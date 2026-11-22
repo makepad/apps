@@ -94,6 +94,16 @@ script_mod! {
                 trail +: {width: theme.prop_trail_width FabTip{text: "Remove the override: back to what it inherits" reset := Reset{}}}
             }
         }
+        // A pick whose short list says what each choice is for: its menu is as wide as those
+        // words, not the field (the menu stays inside the window).
+        PickNotes := Setting{
+            row := PropDropDownRow{
+                value := mod.widgets.FabTip{width: Fill text: ""
+                    pick := PropDropDown{popup_menu: mod.widgets.PopupMenu{width: Fit}}
+                }
+                trail +: {width: theme.prop_trail_width FabTip{text: "Remove the override: back to what it inherits" reset := Reset{}}}
+            }
+        }
     }
 
     mod.widgets.FabSlicerPanelBase = #(FabSlicerPanel::register_widget(vm))
@@ -942,6 +952,7 @@ impl FabSlicerRows {
                     SettingKind::Bool => live_id!(Bool),
                     SettingKind::Number { .. } => live_id!(Num),
                     SettingKind::Choice(c) if c.len() <= TAB_CHOICES && s.common.is_empty() => live_id!(Choice),
+                    SettingKind::Choice(_) if !s.common.is_empty() => live_id!(PickNotes),
                     SettingKind::Choice(_) => live_id!(Pick),
                 };
                 let Some(w) = self.item(cx, ids.row, template) else { continue };

@@ -318,7 +318,9 @@ fn slicer_rows_commit_to_the_project_and_undo() {
         let before = project(&app);
         let combo = Selector::role(Role::ComboBox).name(control_name(pattern));
         app.locator(combo.clone()).expand();
-        app.locator(Selector::role(Role::MenuItem).name("Lightning: least plastic, only holds up the top")).wait_visible();
+        let noted = app.locator(Selector::role(Role::MenuItem).name("Lightning: least plastic, only holds up the top")).wait_visible().snapshot().bounds;
+        let field = app.locator(combo.clone()).snapshot().bounds;
+        assert!(noted.w > field.w, "the short list's notes are cut to the field: its menu is {} wide, the field {}", noted.w, field.w);
         assert!(!app.widget_snapshot().nodes().iter().any(|n| n.visible() && n.role == Role::MenuItem && n.name == "Honeycomb"), "Honeycomb belongs under More");
         app.locator(combo.clone()).select_option("More patterns…");
         app.locator(Selector::role(Role::MenuItem).name("Honeycomb")).wait_visible();

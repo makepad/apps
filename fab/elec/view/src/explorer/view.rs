@@ -874,6 +874,34 @@ impl ExplorerView {
         self.rows = Arc::new(rows);
         self.unit = unit;
         self.rebind_selection(cx);
+        self.forget_sheet(cx);
+        let opts = self.layout_opts();
+        self.layout_jobs.request(cx, design, unit, SheetHints::default(), None, None, Keep::default(), self.gen, opts);
+        self.draw_bg.redraw(cx);
+    }
+
+    /// Show the empty sheet: the host's design has no unit with parts (a plate with no circuit),
+    /// so the unit shown before must not stay on the sheet. The selection, the card and the live
+    /// wiring go with it, and a layout still on its way is for that unit and is dropped (`gen`).
+    fn unload(&mut self, cx: &mut Cx) {
+        self.close_value_edit(cx);
+        self.copied = None;
+        self.release(cx);
+        self.selected.clear();
+        self.card = None;
+        self.card_press = None;
+        self.gen += 1;
+        self.design_gen = self.gen;
+        self.design = None;
+        self.followed = None;
+        self.rows = Arc::default();
+        self.unit = 0;
+        self.forget_sheet(cx);
+        self.draw_bg.redraw(cx);
+    }
+
+    /// Forget everything laid out, revealed, hovered or held on the sheet shown before.
+    fn forget_sheet(&mut self, cx: &mut Cx) {
         self.sheet_design = None;
         self.probe_lit = None;
         self.sheet_rows = Arc::default();
@@ -917,9 +945,6 @@ impl ExplorerView {
         self.frame = NextFrame::default();
         self.shift = [0, 0];
         self.refit_after_layout = false;
-        let opts = self.layout_opts();
-        self.layout_jobs.request(cx, design, unit, SheetHints::default(), None, None, Keep::default(), self.gen, opts);
-        self.draw_bg.redraw(cx);
     }
 
     /// Set the bench shown by the host's bench view; new probes go to it.

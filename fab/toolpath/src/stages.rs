@@ -754,7 +754,7 @@ impl<'a> PartPlan<'a> {
                 let period = infill::tpms_period(p.sparse_pattern, spacing / p.density).expect("adaptive infill has a TPMS period");
                 let outlines: Vec<_> = self.outline.iter().map(Slot::get).collect();
                 let layers: Vec<_> = self.heights.iter().zip(&outlines).map(|(&(z, h), o)| (z, h, o.as_slice())).collect();
-                self.grade.put(grade::graded(&layers, adaptive, p.density, period));
+                self.grade.put_arc(grade::graded_shared(&layers, adaptive, p.density, period));
             }
             Stage::Infill => {
                 let _t = prof::scope(prof::Stage::Infill);

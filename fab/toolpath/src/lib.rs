@@ -989,9 +989,10 @@ pub fn plan_window(ctl: par::Ctl, oi: usize, o: &ObjectInput, job: &Job, heights
 }
 
 /// Contours read by a model window. Painted sources additionally read the
-/// whole part to discover their region streams; a vase always plans whole.
+/// whole part to discover their region streams; a vase always plans whole, and adaptive density
+/// grades by the whole part's depth.
 pub fn plan_reads(p: &Params, lo: usize, hi: usize, n: usize) -> (usize, usize) {
-    if p.exp.vase.is_some() { return (0, n); }
+    if p.exp.vase.is_some() || p.sparse_opts.adaptive.is_some() { return (0, n); }
     let hi = hi.min(n);
     if lo >= hi { return (hi, hi); }
     plan_context(p, lo, hi, n)

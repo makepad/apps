@@ -74,6 +74,8 @@ pub struct PrintSetting {
     /// One short line: what it does.
     pub hint: &'static str,
     pub kind: SettingKind,
+    /// Choices shown first in the dropdown, in order, with a note on when to use each.
+    pub common: &'static [(&'static str, &'static str)],
     /// The value when neither the profile nor the project has one.
     pub default: &'static str,
     /// Folded away until asked for.
@@ -94,6 +96,14 @@ const SPARSE: &[(&str, &str)] = &[
     ("tri-hexagon", "Tri-hexagon"), ("adaptivecubic", "Adaptive cubic"), ("supportcubic", "Support cubic"), ("honeycomb", "Honeycomb"), ("3dhoneycomb", "3D honeycomb"),
     ("lightning", "Lightning"), ("hilbertcurve", "Hilbert curve"), ("archimedeanchords", "Archimedean chords"), ("octagramspiral", "Octagram spiral"), ("concentric", "Concentric"),
 ];
+const COMMON_SPARSE: &[(&str, &str)] = &[
+    ("gyroid", "strong in every direction, the all-rounder"),
+    ("cubic", "strong and quick"),
+    ("grid", "simple and fast"),
+    ("lightning", "least plastic, only holds up the top"),
+    ("adaptivecubic", "saves plastic in big parts"),
+    ("zig-zag", "fastest"),
+];
 const SURFACE: &[(&str, &str)] = &[
     ("monotonic", "Monotonic"), ("monotonicline", "Monotonic line"), ("zig-zag", "Rectilinear"), ("alignedrectilinear", "Aligned rectilinear"), ("concentric", "Concentric"),
     ("hilbertcurve", "Hilbert curve"), ("archimedeanchords", "Archimedean chords"), ("octagramspiral", "Octagram spiral"),
@@ -104,17 +114,17 @@ const TOP_SURFACE: &[(&str, &str)] = &[
 ];
 
 const fn row(group: SettingGroup, key: &'static str, label: &'static str, hint: &'static str, kind: SettingKind, default: &'static str) -> PrintSetting {
-    PrintSetting { group, mode: "", key, label, hint, kind, default, advanced: false, scope: SettingScope::Object, needs: "" }
+    PrintSetting { group, mode: "", key, label, hint, kind, common: &[], default, advanced: false, scope: SettingScope::Object, needs: "" }
 }
 const fn adv(group: SettingGroup, key: &'static str, label: &'static str, hint: &'static str, kind: SettingKind, default: &'static str) -> PrintSetting {
-    PrintSetting { group, mode: "", key, label, hint, kind, default, advanced: true, scope: SettingScope::Object, needs: "" }
+    PrintSetting { group, mode: "", key, label, hint, kind, common: &[], default, advanced: true, scope: SettingScope::Object, needs: "" }
 }
 /// A row of a mode: under `mode`, shown while `needs` is on ("" for the mode's own switch).
 const fn mode(group: SettingGroup, mode: &'static str, needs: &'static str, key: &'static str, label: &'static str, hint: &'static str, kind: SettingKind, default: &'static str) -> PrintSetting {
-    PrintSetting { group, mode, key, label, hint, kind, default, advanced: true, scope: SettingScope::Object, needs }
+    PrintSetting { group, mode, key, label, hint, kind, common: &[], default, advanced: true, scope: SettingScope::Object, needs }
 }
 const fn plate(group: SettingGroup, key: &'static str, label: &'static str, hint: &'static str, kind: SettingKind, default: &'static str, why: &'static str) -> PrintSetting {
-    PrintSetting { group, mode: "", key, label, hint, kind, default, advanced: false, scope: SettingScope::Plate(why), needs: "" }
+    PrintSetting { group, mode: "", key, label, hint, kind, common: &[], default, advanced: false, scope: SettingScope::Plate(why), needs: "" }
 }
 
 use SettingGroup::{Infill, Material, Quality, Speed, Support, TopBottom, Walls};
@@ -159,7 +169,7 @@ pub const PRINT_SETTINGS: &[PrintSetting] = &[
     mode(Walls, "Arc overhangs", "fab_arc_overhangs", "fab_arc_overhang_speed", "Arc speed", "Speed of the arcs", num(1.0, 15.0, 0.5, "mm/s"), "5"),
     // ---- Infill ----
     row(Infill, "sparse_infill_density", "Density", "How full the inside is: more is stronger, slower and heavier", num(0.0, 100.0, 1.0, "%"), "20%"),
-    row(Infill, "sparse_infill_pattern", "Pattern", "The shape of the fill inside", SettingKind::Choice(SPARSE), "gyroid"),
+    PrintSetting { common: COMMON_SPARSE, ..row(Infill, "sparse_infill_pattern", "Pattern", "The shape of the fill inside", SettingKind::Choice(SPARSE), "gyroid") },
     row(Infill, "infill_direction", "Direction", "Angle of the fill lines", num(0.0, 360.0, 1.0, "°"), "45"),
     adv(Infill, "infill_wall_overlap", "Wall overlap", "How far the fill reaches into the walls", num(0.0, 100.0, 1.0, "%"), "15%"),
     adv(Infill, "sparse_infill_line_width", "Line width (0 = default)", "Width of the infill lines", num(0.0, 2.0, 0.01, "mm"), "0.4"),
@@ -372,6 +382,10 @@ mod tests {
         for s in PRINT_SETTINGS {
             assert_eq!(PRINT_SETTINGS.iter().filter(|o| o.key == s.key).count(), 1, "{} twice", s.key);
             assert!(!s.label.is_empty() && !s.hint.is_empty(), "{}", s.key);
+            for (i, (value, _)) in s.common.iter().enumerate() {
+                assert!(matches!(s.kind, SettingKind::Choice(c) if c.iter().any(|(v, _)| v == value)), "{} has no choice {value}", s.key);
+                assert!(!s.common[..i].iter().any(|(v, _)| v == value), "{} lists {value} twice among its common choices", s.key);
+            }
             if !s.needs.is_empty() {
                 let parent = print_setting(s.needs).unwrap_or_else(|| panic!("{} needs {}", s.key, s.needs));
                 assert_eq!(parent.group, s.group, "{}", s.key);

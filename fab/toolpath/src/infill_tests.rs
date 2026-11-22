@@ -120,7 +120,7 @@ fn expectation(p: Sparse) -> Option<(f64, f64, f64)> {
         Sparse::Grid => (1.0, 0.1, 1.0),
         Sparse::Triangles | Sparse::TriHexagon | Sparse::Cubic => (1.0, 0.1, 2.0),
         Sparse::Lattice2d => (1.0, 0.1, 2.0),
-        Sparse::Gyroid => (1.0, 0.15, 1.0),
+        Sparse::Gyroid | Sparse::TpmsD | Sparse::TpmsFk => (1.0, 0.15, 1.0),
         // Folded transition layers run up to √2 longer.
         Sparse::CrossHatch => (1.15, 0.3, 1.0),
         Sparse::Hilbert | Sparse::ArchimedeanChords | Sparse::OctagramSpiral => (1.0, 0.12, 1.0),
@@ -156,6 +156,99 @@ fn every_sparse_pattern_density_containment_coverage() {
         }
     }
     eprintln!("{report}");
+}
+
+/// Mark vertices covered by each target segment, searching only its x interval.
+fn gyroid_vertices_match(from: &crate::clipper::Pieces, to: &crate::clipper::Pieces) -> bool {
+    let mut vertices: Vec<_> = from.pts.iter().map(|&pt| (pt, false)).collect();
+    vertices.sort_unstable_by_key(|v| v.0.x);
+    let tol = scaled(0.02);
+    for i in 0..to.len() {
+        for w in to.piece(i).windows(2) {
+            let (a, b) = (w[0], w[1]);
+            let lo = vertices.partition_point(|v| v.0.x < a.x.min(b.x) - tol);
+            let hi = vertices.partition_point(|v| v.0.x <= a.x.max(b.x) + tol);
+            for (p, hit) in &mut vertices[lo..hi] {
+                if !*hit && p.y >= a.y.min(b.y) - tol && p.y <= a.y.max(b.y) + tol {
+                    *hit = dist_point_segment(*p, a, b) <= tol as f64;
+                }
+            }
+        }
+    }
+    vertices.iter().all(|v| v.1)
+}
+
+#[test]
+fn tpms_sections_follow_the_field_and_meet_the_walls() {
+    use crate::clipper::{Clipper, Pieces, FREE};
+    use crate::patterns::{gyroid, GYROID_PERIOD};
+    use crate::tpms::{Tpms, DIAMOND_PERIOD, FISCHER_KOCH_PERIOD};
+    use std::f64::consts::TAU;
+
+    let r = region(38.0);
+    let mut clip = Clipper::new(&r);
+    let pivot = Pt::new(0, 0);
+    let base = S / D;
+    let mut closed_fk = false;
+    for li in [0, 6, 11] {
+        let z = 0.2 * (li + 1) as f64;
+        for (surface, period, pattern) in [
+            (Tpms::Gyroid, 2.0 * GYROID_PERIOD * base, None),
+            (Tpms::Diamond, DIAMOND_PERIOD * base, Some(Sparse::TpmsD)),
+            (Tpms::FischerKoch, FISCHER_KOCH_PERIOD * base, Some(Sparse::TpmsFk)),
+        ] {
+            let height = if pattern.is_none() { z - period / 4.0 } else { z };
+            let (pieces, loops) = surface.contours(&mut clip, pivot, height, period);
+            assert!(!pieces.is_empty(), "{surface:?} L{li}: no wall-to-wall contours");
+            if let Some(pat) = pattern {
+                assert!(pieces.ea.iter().chain(&pieces.eb).all(|&e| e != FREE), "{pat:?} L{li}: clipped contour has a free end");
+                for stroke in run(pat, &r, &Aux::None, li) {
+                    if stroke.closed {
+                        let ring = Polygon::new(stroke.pts);
+                        assert!(ring.perimeter() >= 4.0 * stroke.width * SCALE, "{pat:?} L{li}: printed a dot-sized loop");
+                        closed_fk |= pat == Sparse::TpmsFk;
+                    } else {
+                        for p in [stroke.pts[0], *stroke.pts.last().unwrap()] {
+                            assert!(clip.boundary_within(p, scaled(0.01)) <= scaled(0.005) as f64, "{pat:?} L{li}: stroke end {p:?} inside the region");
+                        }
+                    }
+                }
+            } else {
+                let mut analytic = Pieces::default();
+                gyroid(&mut clip, z, base, pivot, &mut analytic);
+                assert!(loops.is_empty(), "gyroid L{li}: found a closed loop between analytic waves");
+                assert!(gyroid_vertices_match(&pieces, &analytic), "gyroid L{li}: contour vertex over 0.02 mm from analytic lines");
+                assert!(gyroid_vertices_match(&analytic, &pieces), "gyroid L{li}: analytic vertex over 0.02 mm from contour lines");
+                let reference = analytic.length_mm();
+                assert!((pieces.length_mm() - reference).abs() <= 0.01 * reference, "gyroid L{li}: raw lengths differ by over 1%");
+            }
+
+            // Independent textbook field and its in-plane gradient per mm. Include the
+            // vertices clipping creates on the outer wall and the wall of the hole.
+            let k = TAU / period;
+            let (sz, cz) = (k * height).sin_cos();
+            let field = |x: f64, y: f64| {
+                let (x, y) = (k * x, k * y);
+                let (sx, cx) = x.sin_cos();
+                let (sy, cy) = y.sin_cos();
+                match surface {
+                    Tpms::Gyroid => sx * cy + sy * cz + sz * cx,
+                    Tpms::Diamond => sx * sy * sz + sx * cy * cz + cx * sy * cz + cx * cy * sz,
+                    Tpms::FischerKoch => (2.0 * x).cos() * sy * cz + cx * (2.0 * y).cos() * sz + sx * cy * (2.0 * k * height).cos(),
+                }
+            };
+            let delta = 1e-5;
+            for &pt in pieces.pts.iter().chain(loops.iter().flatten()) {
+                let p = pt.sub(pivot);
+                let (x, y) = (p.x_mm(), p.y_mm());
+                let dx = (field(x + delta, y) - field(x - delta, y)) / (2.0 * delta);
+                let dy = (field(x, y + delta) - field(x, y - delta)) / (2.0 * delta);
+                let error = field(x, y).abs() / dx.hypot(dy);
+                assert!(error < 0.005, "{surface:?} L{li}: contour vertex {pt:?} is {error:.6} mm off the zero set");
+            }
+        }
+    }
+    assert!(closed_fk, "Fischer-Koch S: no interior loop survived as a closed stroke");
 }
 
 #[test]

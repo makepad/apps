@@ -89,7 +89,7 @@ const fn num(min: f64, max: f64, step: f64, unit: &'static str) -> SettingKind {
 }
 
 const SPARSE: &[(&str, &str)] = &[
-    ("grid", "Grid"), ("cubic", "Cubic"), ("gyroid", "Gyroid"), ("zig-zag", "Rectilinear"), ("alignedrectilinear", "Aligned rectilinear"), ("line", "Line"),
+    ("grid", "Grid"), ("cubic", "Cubic"), ("gyroid", "Gyroid"), ("tpmsd", "TPMS-D"), ("tpmsfk", "TPMS-FK"), ("zig-zag", "Rectilinear"), ("alignedrectilinear", "Aligned rectilinear"), ("line", "Line"),
     ("zigzag", "Zig zag"), ("crosszag", "Cross zag"), ("lockedzag", "Locked zag"), ("crosshatch", "Crosshatch"), ("2dlattice", "2D lattice"), ("triangles", "Triangles"),
     ("tri-hexagon", "Tri-hexagon"), ("adaptivecubic", "Adaptive cubic"), ("supportcubic", "Support cubic"), ("honeycomb", "Honeycomb"), ("3dhoneycomb", "3D honeycomb"),
     ("lightning", "Lightning"), ("hilbertcurve", "Hilbert curve"), ("archimedeanchords", "Archimedean chords"), ("octagramspiral", "Octagram spiral"), ("concentric", "Concentric"),

@@ -1,0 +1,351 @@
+//! Depth from the part's surfaces, normalised separately in each connected body.
+
+use crate::adaptive::{edt_1d, raster};
+use makepad_fab_slicer::geom::{scaled, unscaled, BBox, ExPolygon, Pt};
+use std::collections::VecDeque;
+
+/// A six-connected solid component, numbered by its first voxel in x-fastest order.
+#[derive(Clone, Copy, Debug)]
+pub struct Body {
+    pub id: u32,
+    pub dmax: f64,
+    pub voxels: usize,
+}
+
+/// Voxel-centred distances to all surfaces, including the walls of closed cavities.
+#[derive(Debug)]
+pub struct Depth {
+    origin: [f64; 3],
+    size: [usize; 3],
+    cell: f64,
+    inv_cell: f64,
+    dist: Vec<f32>,
+    ids: Vec<u32>,
+    bodies: Vec<Body>,
+    // Indexed by body id. Outside and ungraded bodies have scale zero.
+    scale: Vec<f64>,
+}
+
+impl Depth {
+    /// Each outline covers (lo, hi] in mm. The intervals are ordered by height.
+    pub fn new(layers: &[(f64, f64, &[ExPolygon])], min_depth: f64) -> Depth {
+        let mut bb = BBox::empty();
+        for &(_, _, outline) in layers {
+            for e in outline { bb.merge(&e.bbox()); }
+        }
+        if bb.is_empty() {
+            return Depth { origin: [0.0; 3], size: [0; 3], cell: 0.5, inv_cell: 2.0,
+                dist: Vec::new(), ids: Vec::new(), bodies: Vec::new(), scale: vec![0.0] };
+        }
+        let bottom = layers[0].0;
+        let span = [unscaled(bb.max.x - bb.min.x), unscaled(bb.max.y - bb.min.y), layers[layers.len() - 1].1 - bottom];
+        let cell = (span[0] * span[1] * span[2] / 4_000_000.0).cbrt().max(0.5);
+        let size = span.map(|mm| (mm / cell).ceil() as usize + 2);
+        let origin = [bb.min.x_mm() - cell, bb.min.y_mm() - cell, bottom - cell];
+        let mut dist = vec![0.0; size[0] * size[1] * size[2]];
+        seed_layers(&mut dist, size, cell, bb.min, layers);
+        surface_distance(&mut dist, size, cell as f32);
+        let (ids, bodies) = label_bodies(&dist, size);
+        let mut scale = Vec::with_capacity(bodies.len() + 1);
+        scale.push(0.0);
+        scale.extend(bodies.iter().map(|b| if b.dmax < min_depth { 0.0 } else { 1.0 / b.dmax }));
+        Depth { origin, size, cell, inv_cell: 1.0 / cell, dist, ids, bodies, scale }
+    }
+
+    pub fn cell(&self) -> f64 { self.cell }
+
+    /// Lower corner of voxel (0, 0, 0) in mm and voxel counts in x, y, z.
+    pub fn grid(&self) -> ([f64; 3], [usize; 3]) { (self.origin, self.size) }
+
+    pub fn bodies(&self) -> &[Body] { &self.bodies }
+
+    // Integer coordinates here are voxel centres. Beyond the outermost centres
+    // the padding gives both distance and id zero, including on an empty grid.
+    #[inline]
+    fn coordinates(&self, p: [f64; 3]) -> Option<[f64; 3]> {
+        let q = std::array::from_fn(|a| (p[a] - self.origin[a]) * self.inv_cell - 0.5);
+        (0..3).all(|a| q[a] >= 0.0 && q[a] < self.size[a] as f64 - 1.0).then_some(q)
+    }
+
+    #[inline]
+    fn interpolate(&self, q: [f64; 3]) -> f32 {
+        let [x, y, z] = q.map(|v| v as usize);
+        let [nx, ny, _] = self.size;
+        let i = (z * ny + y) * nx + x;
+        let (fx, fy, fz) = ((q[0] - x as f64) as f32, (q[1] - y as f64) as f32, (q[2] - z as f64) as f32);
+        let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+        let row = |i: usize| lerp(self.dist[i], self.dist[i + 1], fx);
+        let plane = |i: usize| lerp(row(i), row(i + nx), fy);
+        lerp(plane(i), plane(i + nx * ny), fz)
+    }
+
+    /// Trilinear distance in mm. Voxel centres outside the solid have distance zero.
+    #[inline]
+    pub fn depth(&self, p: [f64; 3]) -> f32 {
+        self.coordinates(p).map_or(0.0, |q| self.interpolate(q))
+    }
+
+    /// Normalised depth and the id of the voxel containing p (zero outside).
+    #[inline]
+    pub fn at(&self, p: [f64; 3]) -> (f64, u32) {
+        let Some(q) = self.coordinates(p) else { return (0.0, 0) };
+        let [x, y, z] = q.map(|v| (v + 0.5) as usize);
+        let id = self.ids[(z * self.size[1] + y) * self.size[0] + x];
+        let scale = self.scale[id as usize];
+        let t = if scale == 0.0 { 0.0 } else { (self.interpolate(q) as f64 * scale).clamp(0.0, 1.0) };
+        (t, id)
+    }
+}
+
+// Only write the interior of the padded grid. A gap, a hole, or an empty
+// outline stays a zero seed.
+fn seed_layers(dist: &mut [f32], [nx, ny, nz]: [usize; 3], cell: f64, min: Pt, layers: &[(f64, f64, &[ExPolygon])]) {
+    let (width, height) = (nx - 2, ny - 2);
+    if width == 0 || height == 0 { return; }
+    let mut mask = vec![false; width * height];
+    let raster_cell = scaled(cell); // Fixed-point XY coordinates, in nanometres.
+    let bottom = layers[0].0;
+    let centre = |z: usize| bottom + (z as f64 - 0.5) * cell;
+    let plane = nx * ny;
+    let mut z = 1;
+    for &(lo, hi, outline) in layers {
+        while z < nz - 1 && centre(z) <= lo { z += 1; }
+        let start = z;
+        while z < nz - 1 && centre(z) <= hi { z += 1; }
+        if start == z || outline.is_empty() { continue; }
+        mask.fill(false);
+        raster(outline, min.x, min.y, raster_cell, width, height, &mut mask);
+        for slab in dist[start * plane..z * plane].chunks_exact_mut(plane) {
+            for (row, mask_row) in slab[nx..].chunks_exact_mut(nx).zip(mask.chunks_exact(width)) {
+                for (d, &inside) in row[1..nx - 1].iter_mut().zip(mask_row) {
+                    if inside { *d = f32::INFINITY; }
+                }
+            }
+        }
+    }
+}
+
+// Exact squared EDT along x, y, z. Convert to wall distance on the last scatter.
+fn surface_distance(dist: &mut [f32], [nx, ny, nz]: [usize; 3], cell: f32) {
+    let (mut v, mut zz, mut tmp) = (Vec::new(), Vec::new(), Vec::new());
+    let mut line = Vec::with_capacity(ny.max(nz));
+    let plane = nx * ny;
+    for slab in dist.chunks_exact_mut(plane) {
+        for row in slab.chunks_exact_mut(nx) { edt_1d(row, cell, &mut v, &mut zz, &mut tmp); }
+        for x in 0..nx {
+            line.clear();
+            line.extend(slab.chunks_exact(nx).map(|row| row[x]));
+            edt_1d(&mut line, cell, &mut v, &mut zz, &mut tmp);
+            for (row, &d) in slab.chunks_exact_mut(nx).zip(&line) { row[x] = d; }
+        }
+    }
+    for xy in 0..plane {
+        line.clear();
+        line.extend(dist.chunks_exact(plane).map(|slab| slab[xy]));
+        edt_1d(&mut line, cell, &mut v, &mut zz, &mut tmp);
+        for (slab, &d) in dist.chunks_exact_mut(plane).zip(&line) {
+            slab[xy] = (d.sqrt() - 0.5 * cell).max(0.0);
+        }
+    }
+}
+
+fn label_bodies(dist: &[f32], [nx, ny, _]: [usize; 3]) -> (Vec<u32>, Vec<Body>) {
+    let mut ids = vec![0; dist.len()];
+    let mut bodies = Vec::new();
+    let mut queue = VecDeque::new();
+    let plane = nx * ny;
+    for start in 0..dist.len() {
+        if dist[start] == 0.0 || ids[start] != 0 { continue; }
+        let id = bodies.len() as u32 + 1;
+        let mut body = Body { id, dmax: 0.0, voxels: 0 };
+        ids[start] = id;
+        queue.push_back(start);
+        while let Some(i) = queue.pop_front() {
+            body.voxels += 1;
+            body.dmax = body.dmax.max(dist[i] as f64);
+            // Only inside voxels enter the queue, so all six neighbours exist.
+            for n in [i - 1, i + 1, i - nx, i + nx, i - plane, i + plane] {
+                if dist[n] > 0.0 && ids[n] == 0 {
+                    ids[n] = id;
+                    queue.push_back(n);
+                }
+            }
+        }
+        bodies.push(body);
+    }
+    (ids, bodies)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use makepad_fab_slicer::geom::Polygon;
+    use std::f64::consts::TAU;
+
+    fn rectangle(x0: f64, y0: f64, x1: f64, y1: f64) -> ExPolygon {
+        ExPolygon::new(Polygon::rect(Pt::from_mm(x0, y0), Pt::from_mm(x1, y1)))
+    }
+
+    fn with_hole(mut outer: ExPolygon, lo: f64, hi: f64) -> ExPolygon {
+        let mut hole = Polygon::rect(Pt::from_mm(lo, lo), Pt::from_mm(hi, hi));
+        hole.reverse();
+        outer.holes.push(hole);
+        outer
+    }
+
+    fn extrude(outline: &[ExPolygon], count: usize, min_depth: f64) -> Depth {
+        let layers: Vec<_> = (0..count).map(|i| (i as f64 * 0.2, (i + 1) as f64 * 0.2, outline)).collect();
+        Depth::new(&layers, min_depth)
+    }
+
+    fn sphere(stride: usize) -> Depth {
+        // Keep the middle cut of each group of 1 or 3 original 0.2 mm layers.
+        let cuts: Vec<_> = (0..150).step_by(stride).map(|i| {
+            let z = ((i + stride / 2) as f64 + 0.5) * 0.2;
+            let r = (225.0 - (z - 15.0).powi(2)).sqrt();
+            let pts = (0..96).map(|j| {
+                let (sin, cos) = (TAU * j as f64 / 96.0).sin_cos();
+                Pt::from_mm(r * cos, r * sin)
+            }).collect();
+            ExPolygon::new(Polygon::new(pts))
+        }).collect();
+        let layers: Vec<_> = cuts.iter().enumerate().map(|(j, cut)| {
+            ((j * stride) as f64 * 0.2, ((j + 1) * stride) as f64 * 0.2, std::slice::from_ref(cut))
+        }).collect();
+        Depth::new(&layers, 0.0)
+    }
+
+    fn check_sphere_depth(field: &Depth, tolerance: f64) {
+        // Same probes for both layer strides, including both poles and the equator.
+        for axis in 0..3 {
+            for offset in [-14.5_f64, -7.5, 0.0, 7.5, 14.5] {
+                let mut p = [0.0, 0.0, 15.0];
+                p[axis] += offset;
+                let want = 15.0 - offset.abs();
+                let d = field.depth(p) as f64;
+                assert!((d - want).abs() <= tolerance, "sphere depth at {p:?}: measured {d}, expected {want} within {tolerance} mm");
+            }
+        }
+    }
+
+    #[test]
+    fn sphere_grades_from_core_to_surface() {
+        let field = sphere(1);
+        let tolerance = 1.5 * field.cell();
+        check_sphere_depth(&field, tolerance);
+        assert_eq!(field.bodies().len(), 1, "sphere must be one body");
+        let dmax = field.bodies()[0].dmax;
+        assert!((dmax - 15.0).abs() <= tolerance, "sphere maximum depth {dmax} must approximate its radius");
+        let (half, id) = field.at([7.5, 0.0, 15.0]);
+        assert_eq!(id, 1, "half-radius point must belong to the sphere");
+        assert!((half - 0.5).abs() <= 0.1, "normalised half-radius depth {half} must be near one half");
+        let mut last = field.at([0.0, 0.0, 15.0]).0;
+        for i in 1..=64 {
+            let x = i as f64 * 0.25;
+            let t = field.at([x, 0.0, 15.0]).0;
+            assert!(t <= last, "sphere grade rose from {last} to {t} going outwards at x={x}");
+            last = t;
+        }
+        for p in [[12.0, 12.0, 15.0], [16.0, 0.0, 15.0], [0.0, 0.0, -1.0], [0.0, 0.0, 31.0]] {
+            assert_eq!(field.at(p), (0.0, 0), "outside point {p:?} must have zero grade and id");
+            assert_eq!(field.depth(p), 0.0, "depth away from the sphere must vanish at {p:?}");
+        }
+    }
+
+    #[test]
+    fn sphere_at_every_third_layer_keeps_its_physical_depth() {
+        let field = sphere(3);
+        let cut_gap = 3.0 * 0.2;
+        check_sphere_depth(&field, 1.5 * field.cell() + 0.5 * cut_gap);
+    }
+
+    #[test]
+    fn box_is_limited_by_its_short_axis() {
+        let field = extrude(&[rectangle(0.0, 0.0, 40.0, 20.0)], 50, 0.0);
+        assert_eq!(field.cell(), 0.5, "box must use the minimum voxel width");
+        assert_eq!(field.grid(), ([-0.5; 3], [82, 42, 22]), "grid must include one padding voxel on each side");
+        assert_eq!(field.bodies().len(), 1, "solid box must be one body");
+        let dmax = field.bodies()[0].dmax;
+        assert!((dmax - 5.0).abs() <= 1.5 * field.cell(), "box maximum depth {dmax} must approximate half its height");
+        // At the lower corner only one of eight samples is inside, at depth 0.25.
+        assert_eq!(field.depth([0.0; 3]), 0.25 / 8.0, "corner depth must interpolate across all three axes");
+        let outside = [-0.125, 10.0, 5.0];
+        assert_eq!(field.depth(outside), 0.0625, "wall interpolation must extend into the adjacent outside voxel");
+        assert_eq!(field.at(outside), (0.0, 0), "the containing outside voxel must determine the id and grade");
+    }
+
+    #[test]
+    fn separate_cubes_have_their_own_depth_and_id() {
+        let field = extrude(&[rectangle(30.0, 0.0, 40.0, 10.0), rectangle(0.0, 0.0, 10.0, 10.0)], 50, 0.0);
+        assert_eq!(field.bodies().len(), 2, "separate cubes must give two bodies");
+        for (i, body) in field.bodies().iter().enumerate() {
+            let id = i as u32 + 1;
+            assert_eq!(body.id, id, "cube ids must follow voxel order despite reversed outline order");
+            assert_eq!(body.voxels, 20 * 20 * 20, "cube {id} must count each inside voxel once");
+            assert!((body.dmax - 5.0).abs() <= 1.5 * field.cell(), "cube {id} maximum depth {} must approximate half its side", body.dmax);
+            let (t, at_id) = field.at([5.0 + 30.0 * i as f64, 5.0, 5.0]);
+            assert_eq!(at_id, id, "cube centre must have its body's id");
+            assert!((t - 1.0).abs() < 1e-12, "cube {id} must reach full grade at its centre");
+        }
+        assert_eq!(field.at([20.0, 5.0, 5.0]), (0.0, 0), "gap between the cubes must be outside");
+    }
+
+    #[test]
+    fn closed_cavity_seeds_distance() {
+        let solid = [rectangle(0.0, 0.0, 30.0, 30.0)];
+        let hollow = [with_hole(solid[0].clone(), 10.0, 20.0)];
+        let layers: Vec<_> = (0..150).map(|i| {
+            let outline = if (50..100).contains(&i) { &hollow[..] } else { &solid[..] };
+            (i as f64 * 0.2, (i + 1) as f64 * 0.2, outline)
+        }).collect();
+        let field = Depth::new(&layers, 0.0);
+        assert_eq!(field.bodies().len(), 1, "solid around a closed cavity must stay connected");
+        assert_eq!(field.at([15.0; 3]), (0.0, 0), "centre of the closed cavity must be outside");
+        for p in [[9.0, 15.0, 15.0], [15.0, 15.0, 9.0], [15.0, 15.0, 21.0]] {
+            let d = field.depth(p) as f64;
+            assert!((d - 1.0).abs() <= 1.5 * field.cell(), "cavity wall must set the 1 mm depth at {p:?}, got {d}");
+        }
+    }
+
+    #[test]
+    fn shallow_plate_keeps_its_body_without_grading() {
+        let field = extrude(&[rectangle(0.0, 0.0, 100.0, 100.0)], 15, 2.0);
+        assert_eq!(field.bodies().len(), 1, "shallow plate must still have one body");
+        let dmax = field.bodies()[0].dmax;
+        assert!(dmax > 0.0 && dmax < 2.0, "ungraded plate must retain its physical maximum depth, got {dmax}");
+        let cell = field.cell();
+        let (_, [nx, ny, nz]) = field.grid();
+        for z in 1..nz - 1 {
+            for y in 1..ny - 1 {
+                for x in 1..nx - 1 {
+                    let p = [x, y, z].map(|i| (i as f64 - 0.5) * cell);
+                    assert_eq!(field.at(p), (0.0, 1), "plate must be ungraded throughout its body, including {p:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn square_tube_excludes_its_bore() {
+        let tube = with_hole(rectangle(0.0, 0.0, 40.0, 40.0), 8.0, 32.0);
+        let field = extrude(&[tube], 150, 0.0);
+        assert_eq!(field.bodies().len(), 1, "four walls of the tube must be connected");
+        assert_eq!(field.at([20.0, 20.0, 15.0]), (0.0, 0), "tube bore must have zero grade and outside id");
+        assert_eq!(field.depth([20.0, 20.0, 15.0]), 0.0, "depth must vanish in the middle of the bore");
+        let (t, id) = field.at([4.0, 20.0, 15.0]);
+        assert!(t > 0.0 && id == 1, "solid tube wall must belong to the graded body");
+    }
+
+    #[test]
+    fn interval_endpoints_gaps_and_edge_contacts() {
+        let left = [rectangle(-0.5, 0.0, 0.0, 0.5)];
+        let right = [rectangle(0.0, 0.0, 0.5, 0.5)];
+        let layers = [(2.0, 2.25, &left[..]), (2.75, 3.5, &left[..]), (3.5, 4.0, &right[..])];
+        let field = Depth::new(&layers, 0.25);
+        assert_eq!(field.bodies().len(), 3, "neither an uncovered slab nor an edge contact may join bodies");
+        assert_eq!(field.at([-0.25, 0.25, 2.25]), (1.0, 1), "closed upper endpoint must fill the slab and grade at the threshold");
+        assert_eq!(field.at([-0.25, 0.25, 2.75]), (0.0, 0), "open lower endpoint must leave the gap outside");
+        assert_eq!(field.at([-0.25, 0.25, 3.25]), (1.0, 2), "body after the gap must have the next id");
+        assert_eq!(field.at([0.25, 0.25, 3.75]), (1.0, 3), "edge-touching voxel must have its own id");
+    }
+}

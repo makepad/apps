@@ -50,6 +50,7 @@ pub mod support_paint;
 pub mod support_rules;
 pub mod texture;
 pub mod tpms;
+pub mod warp;
 pub mod tree;
 pub mod walls;
 pub mod witness;

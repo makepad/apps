@@ -483,6 +483,19 @@ fn import_sparse_pattern(values: &mut Config, notes: &mut Vec<String>) {
     }
 }
 
+/// An adaptive infill mode of Orca's that Fab does not build yet is kept as written and named
+/// in the import's notes: a TPMS pattern does not slice with it until it is changed.
+fn import_adaptive_mode(values: &Config, notes: &mut Vec<String>) {
+    let Some(stored) = values.map.get("adaptive_infill_mode") else { return };
+    let modes = match stored {
+        Value::Scalar(s) => std::slice::from_ref(s),
+        Value::Vector(v) => v.as_slice(),
+    };
+    for mode in modes.iter().filter(|m| !matches!(m.as_str(), "disabled" | "distance_warp")) {
+        notes.push(format!("adaptive infill mode {mode:?} is not built in Fab yet: kept, set it to disabled or distance_warp before slicing a TPMS pattern"));
+    }
+}
+
 /// Settle each preset against the profiles the user has installed: a
 /// project's preset becomes its parent plus the keys it marks as changed
 /// (the rest follow the parent, as the project's own app reads it); a preset
@@ -529,6 +542,7 @@ pub fn settle(batch: &mut ImportBatch, store: &ProfileStore, source: &str) {
             ip.report.unknown.retain(|k| p.values.has(k));
         }
         import_sparse_pattern(&mut p.values, &mut ip.notes);
+        import_adaptive_mode(&p.values, &mut ip.notes);
         if store.path_of(&p.name).is_none() {
             continue;
         }
@@ -641,6 +655,21 @@ mod tests {
                 assert_eq!(p.preset.values.str("sparse_infill_pattern"), expected, "{name}: {source}");
                 assert_eq!(p.notes, notes, "{name}: {source}");
             }
+        }
+    }
+
+    #[test]
+    fn unbuilt_adaptive_modes_are_kept_and_named() {
+        let store = ProfileStore::open(&[], &[]);
+        for (mode, noted) in [("lobes", true), ("normal_z", true), ("distance_warp", false), ("disabled", false)] {
+            let mut batch = ImportBatch { tree: "OrcaSlicer".into(), ..ImportBatch::default() };
+            let json = format!(r#"{{"type":"process","name":"Graded","sparse_infill_pattern":"gyroid","adaptive_infill_mode":"{mode}"}}"#);
+            one_preset(json.as_bytes(), "process.json", &mut batch);
+            settle(&mut batch, &store, "test");
+            let p = batch.presets.iter().find(|p| p.preset.name == "Graded").unwrap();
+            assert_eq!(p.preset.values.str("adaptive_infill_mode"), mode, "{mode} is kept as written");
+            let notes: Vec<_> = noted.then(|| format!("adaptive infill mode {mode:?} is not built in Fab yet: kept, set it to disabled or distance_warp before slicing a TPMS pattern")).into_iter().collect();
+            assert_eq!(p.notes, notes, "the notes for {mode}");
         }
     }
 

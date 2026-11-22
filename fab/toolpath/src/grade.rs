@@ -204,6 +204,9 @@ impl Graded {
         warp.guard(p, sparse);
         let stretch = warp.cells(p).iter().map(|s| s.sigma1).fold(1.0, f64::max);
         let scales = warp.scales().to_vec();
+        for (body, s) in scales.iter().enumerate().filter(|(_, s)| **s < 1.0) {
+            eprintln!("adaptive density: grading reduced to {s:.2} of what was asked in body {body}, so its lines neither fold nor crowd");
+        }
         Graded { warp, stretch, scales, ms: start.elapsed().as_secs_f64() * 1000.0 }
     }
 }

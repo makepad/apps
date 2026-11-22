@@ -252,6 +252,116 @@ fn tpms_sections_follow_the_field_and_meet_the_walls() {
 }
 
 #[test]
+fn graded_tpms_cube_sections() {
+    use crate::clipper::{Clipper, Pieces, FREE};
+    use crate::grade::{graded, Adaptive, Depth};
+    use crate::patterns::GYROID_PERIOD;
+    use crate::tpms::{DIAMOND_PERIOD, FISCHER_KOCH_PERIOD};
+    use crate::warp::Gradient;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    let (sparse, interior, h) = (0.2, 0.1, 0.2);
+    let base = S / sparse;
+    let period = 2.0 * GYROID_PERIOD * base;
+    let square = |lo, hi| [ExPolygon::new(Polygon::rect(Pt::from_mm(lo, lo), Pt::from_mm(hi, hi)))];
+    let outline = square(0.0, 30.0);
+    let layers: Vec<_> = (1..=150).map(|i| (i as f64 * h, h, &outline[..])).collect();
+    let build = |i| Arc::new(graded(&layers, &Adaptive { interior: i, gradient: Gradient::Linear }, sparse, period));
+    let g = build(interior);
+    let aux = Aux::Warp(Arc::clone(&g));
+    let zero = Aux::Warp(build(sparse));
+    // The constant outline occupies one slab. Sample the same voxel-centred t as the builder.
+    let depth = Depth::new(&[(0.0, 30.0, &outline)], period);
+    let shell = |t: f64| (t >= 0.5) as usize;
+    let wall = 0.5;
+    let region = square(wall, 30.0 - wall);
+    let clip = Clipper::new(&region);
+    let pivot = bbox_of(&outline).center();
+    let o = opts();
+    let as_pieces = |strokes: &[Stroke]| {
+        let mut pieces = Pieces::default();
+        for s in strokes {
+            pieces.push(&s.pts, FREE, FREE);
+            if s.closed { pieces.push(&[*s.pts.last().unwrap(), s.pts[0]], FREE, FREE); }
+        }
+        pieces
+    };
+    let mut failures = Vec::new();
+    let mut report = format!("stretch {:.5}, scales {:?}, build {:.2} ms\n", g.stretch, g.scales, g.ms);
+    for (pat, band) in [(Sparse::Gyroid, period), (Sparse::TpmsD, DIAMOND_PERIOD * base), (Sparse::TpmsFk, FISCHER_KOCH_PERIOD * base)] {
+        let first = layers.partition_point(|l| l.0 < 15.0 - band / 2.0);
+        let end = layers.partition_point(|l| l.0 < 15.0 + band / 2.0);
+        // Two shells, outside and inside half the depth: a TPMS section's own density varies at
+        // the scale of its period, so shells much smaller than a few periods only measure that.
+        let mut area = [0.0; 2];
+        let mut asked = [0.0; 2];
+        let mut lengths = [0.0; 2];
+        let mut plain_lengths = [0.0; 2];
+        let mut times = Vec::new();
+        for li in first..end {
+            let z = layers[li].0;
+            // Omit optional wall runs so the measured length comes from the TPMS section.
+            let inp = SparseIn { region: &region, width: 0.45, spacing: S, density: sparse,
+                ctx: Ctx { li, z, pivot, dir: 0.0 }, anchor: 0.0, max: 0.0, reach: 0.0, bridge_loop: false, height: h };
+            let timed = |aux| {
+                let start = Instant::now();
+                let strokes = infill::sparse(pat, &o, aux, &inp);
+                (strokes, start.elapsed().as_secs_f64() * 1000.0)
+            };
+            let (warped, warped_ms) = timed(&aux);
+            let (plain, plain_ms) = timed(&Aux::None);
+            times.push((li, warped_ms, plain_ms));
+            if warped.is_empty() { failures.push(format!("{pat:?} L{li}: empty warped section")); }
+            for s in &warped {
+                if s.closed {
+                    let mm = length(std::slice::from_ref(s));
+                    if mm < 4.0 * s.width { failures.push(format!("{pat:?} L{li}: closed stroke only {mm:.5} mm")); }
+                } else {
+                    for p in [s.pts[0], *s.pts.last().unwrap()] {
+                        let gap = clip.boundary_within(p, scaled(30.0)) / SCALE;
+                        if gap > 0.005 { failures.push(format!("{pat:?} L{li}: open end {p:?} is {gap:.5} mm from the wall")); }
+                    }
+                }
+            }
+            let identity = as_pieces(&infill::sparse(pat, &o, &zero, &inp));
+            let uniform = as_pieces(&plain);
+            let exact = identity.pts == uniform.pts && identity.span == uniform.span;
+            if !exact && !(gyroid_vertices_match(&identity, &uniform) && gyroid_vertices_match(&uniform, &identity)) {
+                failures.push(format!("{pat:?} L{li}: zero warp and plain strokes differ by over 0.02 mm"));
+            }
+
+            // Shift the 0.5 mm sample grid across the band so square depth shells do not
+            // always round outwards or inwards. Each sample still covers exactly 0.25 mm².
+            let phase = ((li - first) as f64 + 0.5) / (end - first) as f64;
+            let side = ((30.0 - 2.0 * wall) / 0.5) as usize;
+            for j in 0..side { for i in 0..side {
+                let t = depth.at([wall + (i as f64 + phase) * 0.5, wall + (j as f64 + phase) * 0.5, z]).0;
+                area[shell(t)] += 0.25;
+                asked[shell(t)] += 0.25 * Gradient::Linear.density(sparse, interior, t) / sparse;
+            }}
+            for (strokes, bins) in [(&warped, &mut lengths), (&plain, &mut plain_lengths)] {
+                for (a, b) in segments(strokes) {
+                    let p = lerp(a, b, 0.5);
+                    bins[shell(depth.at([p.x_mm(), p.y_mm(), z]).0)] += a.dist(b) / SCALE;
+                }
+            }
+        }
+        let ratio = |i: usize| lengths[i] / plain_lengths[i];
+        let want = |i: usize| asked[i] / area[i];
+        let total = lengths.iter().sum::<f64>() / plain_lengths.iter().sum::<f64>();
+        let want_total = asked.iter().sum::<f64>() / area.iter().sum::<f64>();
+        let band = format!("{pat:?} layers {first}..{end}");
+        report += &format!("{band}: outer shell {:.4} (asked {:.4}), inner shell {:.4} (asked {:.4}), total {total:.4} (asked {want_total:.4})\n  (layer, warped ms, plain ms) {times:.3?}\n",
+            ratio(0), want(0), ratio(1), want(1));
+        if !(ratio(1) <= ratio(0) - 0.1) { failures.push(format!("{band}: the inner shell is not sparser than the outer one")); }
+        if !((ratio(1) - want(1)).abs() <= 0.12) { failures.push(format!("{band}: the inner shell's density misses the asked one")); }
+        if !((total - want_total).abs() <= 0.05) { failures.push(format!("{band}: the layers' plastic misses the asked mean")); }
+    }
+    assert!(failures.is_empty(), "{}\n{report}", failures.join("\n"));
+}
+
+#[test]
 fn cross_layer_patterns_follow_the_surfaces() {
     let r = region(38.0);
     let (sparse, fill, heights) = object(&r, 60);

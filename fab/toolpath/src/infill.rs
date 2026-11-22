@@ -8,6 +8,7 @@
 use crate::adaptive::{Field, Seeds};
 use crate::clipper::{link, Clipper, Pieces};
 use crate::fill::{self, RawSeg};
+use crate::grade;
 use crate::pattern::{Sparse, Surface};
 use crate::patterns::{self, Ctx};
 use crate::tpms::{self, Tpms};
@@ -16,6 +17,7 @@ use makepad_fab_slicer::clip::difference_ex;
 use makepad_fab_slicer::geom::*;
 use makepad_fab_slicer::offset::{offset_ex, DEFAULT_MITER};
 use std::f64::consts::{FRAC_PI_2, TAU};
+use std::sync::Arc;
 
 /// Settings of the sparse patterns beyond the pattern name.
 #[derive(Clone, Debug)]
@@ -76,6 +78,8 @@ pub enum Aux {
     Lightning(Vec<Vec<(Pt, Pt)>>),
     /// Distance field of adaptive or support cubic.
     Field(Field),
+    /// Guarded displacement field shared by the part's TPMS layers.
+    Warp(Arc<grade::Graded>),
 }
 
 /// Prepare cross-layer data for a block window: `sparse` and `fill` are its
@@ -199,7 +203,7 @@ pub fn sparse(pattern: Sparse, o: &SparseOpts, aux: &Aux, inp: &SparseIn) -> Vec
             }
             open(curves(&pieces), &mut out);
         }
-        Sparse::Gyroid => {
+        Sparse::Gyroid if !matches!(aux, Aux::Warp(_)) => {
             let mut clip = Clipper::new(inp.region);
             let mut pieces = Pieces::default();
             patterns::gyroid(&mut clip, ctx.z, base, ctx.pivot, &mut pieces);
@@ -208,13 +212,21 @@ pub fn sparse(pattern: Sparse, o: &SparseOpts, aux: &Aux, inp: &SparseIn) -> Vec
             // the wall up to the longest join, so a layer prints as one run, as in the reference.
             open(fill::chain_pieces(inp.region, &pieces, inp.max, inp.anchor, None), &mut out);
         }
-        Sparse::TpmsD | Sparse::TpmsFk => {
-            let (surface, period) = if pattern == Sparse::TpmsD {
-                (Tpms::Diamond, tpms::DIAMOND_PERIOD * base)
-            } else {
-                (Tpms::FischerKoch, tpms::FISCHER_KOCH_PERIOD * base)
+        Sparse::Gyroid | Sparse::TpmsD | Sparse::TpmsFk => {
+            let (surface, period, z) = match pattern {
+                Sparse::Gyroid => {
+                    let period = 2.0 * patterns::GYROID_PERIOD * base;
+                    (Tpms::Gyroid, period, ctx.z - period / 4.0)
+                }
+                Sparse::TpmsD => (Tpms::Diamond, tpms::DIAMOND_PERIOD * base, ctx.z),
+                _ => (Tpms::FischerKoch, tpms::FISCHER_KOCH_PERIOD * base, ctx.z),
             };
-            let (pieces, loops) = surface.contours(&mut Clipper::new(inp.region), ctx.pivot, ctx.z, period);
+            let mut clip = Clipper::new(inp.region);
+            let (pieces, loops) = if let Aux::Warp(g) = aux {
+                surface.warped_contours(&mut clip, ctx.pivot, z, period, &g.warp.layer(ctx.z), g.stretch)
+            } else {
+                surface.contours(&mut clip, ctx.pivot, z, period)
+            };
             open(fill::chain_pieces(inp.region, &pieces, inp.max, inp.anchor, None), &mut out);
             for pts in loops {
                 let ring = Polygon::new(pts);

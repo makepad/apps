@@ -274,6 +274,18 @@ fn windows_equal_whole_layers_through_tops_bottoms_bridges_and_every_experimenta
     assert!(mode_paths(&whole, exp::mode::IRONING) > 0, "no ironing paths");
 }
 
+/// Adaptive density grades by the whole part's depth: a window reads every layer, and windows
+/// equal the whole plan.
+#[test]
+fn adaptive_density_windows_read_the_whole_part_and_equal_the_whole_plan() {
+    let field = |x: f64, y: f64, z: f64| ((x - 100.0).abs() - 12.0).max((y - 100.0).abs() - 12.0).max((z - 12.0).abs() - 12.0);
+    let o = ObjectInput { overrides: Vec::new(), name: "graded cube".into(), source: Box::new(SdfSource::new(Arc::new(field), ([88.0, 88.0, 0.0], [112.0, 112.0, 24.0]))), filament: 0 };
+    let job = job(&[("sparse_infill_pattern", "gyroid"), ("adaptive_infill_mode", "distance_warp")]);
+    let n = plan_heights(&o, &job).len();
+    assert_eq!(plan_reads(&Params::from_job(&job, 0), n / 2, n / 2 + 1, n), (0, n), "an adaptive window reads every layer");
+    check_windows(&o, &job);
+}
+
 #[test]
 fn windows_and_separate_tree_supports_equal_the_whole_plan() {
     let job = job(&[("enable_support", "1"), ("support_threshold_angle", "30"), ("support_type", "tree(auto)"), ("support_style", "tree_organic"), ("support_top_z_distance", "0.2"), ("support_bottom_z_distance", "0.2"), ("support_line_width", "0.4"), ("support_base_pattern", "rectilinear"), ("support_interface_pattern", "rectilinear")]);

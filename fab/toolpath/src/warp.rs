@@ -13,7 +13,7 @@ impl Default for Weights {
     fn default() -> Self { Weights { a: 8.0, surface: 8.0, b: 1.0 } }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Gradient { Linear, Quadratic, Exponential }
 
 impl Gradient {

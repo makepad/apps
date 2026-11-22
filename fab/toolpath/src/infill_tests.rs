@@ -6,7 +6,11 @@
 use crate::infill::{self, Aux, SparseIn, SparseOpts, Stroke};
 use crate::pattern::{Sparse, Surface};
 use crate::patterns::Ctx;
+use crate::plate_tests::{input, job};
+use crate::{check, par, plan_one, ObjectInput, ObjectPlan, Role};
+use makepad_fab_settings::machine::Job;
 use makepad_fab_slicer::geom::*;
+use makepad_fab_slicer::sdf::SdfSource;
 
 const S: f64 = 0.407; // 0.45 bead at 0.2 mm
 const D: f64 = 0.15;
@@ -24,6 +28,7 @@ fn region(size: f64) -> Vec<ExPolygon> {
 
 fn opts() -> SparseOpts {
     SparseOpts {
+        adaptive: None,
         shift_step: 0.4,
         rotate_step: 0.0,
         lattice: [(-45f64).to_radians(), 45f64.to_radians()],
@@ -445,4 +450,85 @@ fn unknown_pattern_is_an_error() {
     assert!(Sparse::parse("cubbic").is_none());
     assert!(Surface::parse("hilbertcurve").is_some());
     assert!(Surface::parse("grid").is_none());
+}
+
+fn cube() -> ObjectInput {
+    let field = |x: f64, y: f64, z: f64| (x - 12.0).abs().max((y - 12.0).abs()).max((z - 12.0).abs()) - 12.0;
+    input(Box::new(SdfSource::new(std::sync::Arc::new(field), ([0.0; 3], [24.0; 3]))))
+}
+
+fn gyroid_job() -> Job {
+    let mut j = job("classic");
+    j.cfg.set_str("sparse_infill_density", "20%");
+    j.cfg.set_str("sparse_infill_pattern", "gyroid");
+    j
+}
+
+fn plan_cube(cube: &ObjectInput, j: &Job) -> ObjectPlan {
+    check(j).expect("the cube's infill settings must pass validation");
+    plan_one(par::Ctl::default(), 0, cube, j).expect("the cube must plan to completion")
+}
+
+fn assert_same_layers(a: &ObjectPlan, b: &ObjectPlan, case: &str) {
+    assert_eq!(a.layers.len(), b.layers.len(), "{case} changed the layer count");
+    for (k, (a, b)) in a.layers.iter().zip(&b.layers).enumerate() {
+        assert!(format!("{a:?}") == format!("{b:?}"), "{case} changed the plan at layer {k}");
+    }
+}
+
+#[test]
+fn inactive_adaptive_settings_preserve_the_plan() {
+    let cube = cube();
+    // A 6 mm slab: no body a period deep, so nothing grades.
+    let field = |x: f64, y: f64, z: f64| ((x - 12.0).abs() - 12.0).max((y - 12.0).abs() - 12.0).max((z - 3.0).abs() - 3.0);
+    let slab = input(Box::new(SdfSource::new(std::sync::Arc::new(field), ([0.0; 3], [24.0, 24.0, 6.0]))));
+    let base = gyroid_job();
+    for (part, name, pattern, mode) in [(&cube, "cube", "gyroid", "disabled"), (&cube, "cube", "grid", "distance_warp"), (&slab, "slab", "gyroid", "distance_warp")] {
+        let mut j = base.clone();
+        j.cfg.set_str("sparse_infill_pattern", pattern);
+        let plain = plan_cube(part, &j);
+        j.cfg.set_str("adaptive_infill_mode", mode);
+        j.cfg.set_str("adaptive_infill_interior_density", "5%");
+        j.cfg.set_str("adaptive_infill_gradient", "exponential");
+        assert_same_layers(&plain, &plan_cube(part, &j), &format!("{mode} on the {name}'s {pattern}"));
+    }
+}
+
+#[test]
+fn distance_warp_reduces_the_cubes_sparse_infill() {
+    let cube = cube();
+    let mut j = gyroid_job();
+    let lengths = |plan: &ObjectPlan| -> Vec<f64> {
+        plan.layers.iter().map(|(_, _, layer)| {
+            layer.islands.iter().flat_map(|i| &i.fills).filter(|p| p.role == Role::SparseInfill).map(|p| p.length_mm()).sum()
+        }).collect()
+    };
+    let plain = lengths(&plan_cube(&cube, &j));
+    j.cfg.set_str("adaptive_infill_mode", "distance_warp");
+    j.cfg.set_str("adaptive_infill_interior_density", "10%");
+    j.cfg.set_str("adaptive_infill_gradient", "linear");
+    let planned = plan_cube(&cube, &j);
+    assert_same_layers(&planned, &plan_cube(&cube, &j), "repeating the distance_warp slice");
+    let graded = lengths(&planned);
+    assert_eq!(graded.len(), plain.len(), "grading changed the cube's layer count");
+    let (total, baseline) = (graded.iter().sum::<f64>(), plain.iter().sum::<f64>());
+    assert!(total < baseline, "graded sparse infill used {total} mm across the cube, plain used {baseline} mm");
+    for k in graded.len() / 3..2 * graded.len() / 3 {
+        assert!(graded[k] > 0.0 && graded[k] < plain[k], "middle layer {k} must retain shorter sparse infill, graded {} mm, plain {} mm", graded[k], plain[k]);
+    }
+}
+
+#[test]
+fn adaptive_settings_are_checked_for_tpms() {
+    let mut j = gyroid_job();
+    j.cfg.set_str("adaptive_infill_mode", "lobes");
+    let err = check(&j).expect_err("gyroid must refuse the unbuilt lobes mode");
+    assert!(err.contains("adaptive_infill_mode \"lobes\" is not built in Fab yet (built: disabled, distance_warp)"), "unbuilt mode diagnostic: {err}");
+    j.cfg.set_str("sparse_infill_pattern", "grid");
+    check(&j).expect("grid must ignore the lobes mode");
+    j.cfg.set_str("sparse_infill_pattern", "gyroid");
+    j.cfg.set_str("adaptive_infill_mode", "distance_warp");
+    j.cfg.set_str("adaptive_infill_interior_density", "0%");
+    let err = check(&j).expect_err("distance_warp must refuse zero interior density");
+    assert!(err.contains("adaptive_infill_interior_density \"0%\""), "zero interior density diagnostic: {err}");
 }

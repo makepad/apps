@@ -518,7 +518,7 @@ sparse_infill_filament	int	process		0
 sparse_infill_lattice_angle_1	float	process		-45	
 sparse_infill_lattice_angle_2	float	process		45	
 sparse_infill_line_width	float	process		0.4	
-sparse_infill_pattern	enum	process		cubic	concentric/zig-zag/grid/line/cubic/triangles/tri-hexagon/gyroid/honeycomb/adaptivecubic/alignedrectilinear/3dhoneycomb/hilbertcurve/archimedeanchords/octagramspiral/supportcubic/lightning/crosshatch/zigzag/crosszag/lockedzag/2dlattice
+sparse_infill_pattern	enum	process		cubic	concentric/zig-zag/grid/line/cubic/triangles/tri-hexagon/gyroid/honeycomb/adaptivecubic/alignedrectilinear/3dhoneycomb/hilbertcurve/archimedeanchords/octagramspiral/supportcubic/lightning/crosshatch/zigzag/crosszag/lockedzag/2dlattice/tpmsd/tpmsfk
 sparse_infill_speed	floats	process	process-variant	100	
 spiral_mode	bool	process		0	
 spiral_mode_max_xy_smoothing	float_or_percent	process		200%	

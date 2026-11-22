@@ -10,6 +10,7 @@ use crate::clipper::{link, Clipper, Pieces};
 use crate::fill::{self, RawSeg};
 use crate::pattern::{Sparse, Surface};
 use crate::patterns::{self, Ctx};
+use crate::tpms::{self, Tpms};
 use makepad_fab_settings::machine::Job;
 use makepad_fab_slicer::clip::difference_ex;
 use makepad_fab_slicer::geom::*;
@@ -206,6 +207,21 @@ pub fn sparse(pattern: Sparse, o: &SparseOpts, aux: &Aux, inp: &SparseIn) -> Vec
             // up to two half-periods apart (the two branches pair up): their ends join along
             // the wall up to the longest join, so a layer prints as one run, as in the reference.
             open(fill::chain_pieces(inp.region, &pieces, inp.max, inp.anchor, None), &mut out);
+        }
+        Sparse::TpmsD | Sparse::TpmsFk => {
+            let (surface, period) = if pattern == Sparse::TpmsD {
+                (Tpms::Diamond, tpms::DIAMOND_PERIOD * base)
+            } else {
+                (Tpms::FischerKoch, tpms::FISCHER_KOCH_PERIOD * base)
+            };
+            let (pieces, loops) = surface.contours(&mut Clipper::new(inp.region), ctx.pivot, ctx.z, period);
+            open(fill::chain_pieces(inp.region, &pieces, inp.max, inp.anchor, None), &mut out);
+            for pts in loops {
+                let ring = Polygon::new(pts);
+                if ring.perimeter() >= 4.0 * w * SCALE {
+                    out.push(Stroke { pts: ring.pts, closed: true, width: w });
+                }
+            }
         }
         Sparse::Honeycomb => {
             let mut clip = Clipper::new(inp.region);

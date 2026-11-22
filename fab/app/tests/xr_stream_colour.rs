@@ -8,7 +8,9 @@
 //! The dumped picture is the first one packed after the XR pass has drawn the painted part: the
 //! test asks for it then (`MAKEPAD_XR_REMOTE_DUMP_AT=asked`, a `dump-request` file in the dump
 //! folder), counted in pictures. A fixed 300th picture came before the scene had drawn on a box
-//! with two cores, and its blank band failed the half-cover check (11-22).
+//! with two cores, and its blank band failed the half-cover check (11-22). The decoder measures
+//! that very picture (its pts, in the left eye's stream alone), so a scene still settling compares
+//! like with like.
 //!
 //! The test sets the variables itself and starts its own synthetic headset on the native GPU.
 
@@ -70,7 +72,7 @@ fn coloured(app: TestApp, request: &std::path::Path) {
     wait_poll(&app, || {
         if let Ok(t) = app.log_since(seq) {
             seq = t.last_seq;
-            log_seen.extend(t.lines.iter().filter(|l| l.contains("xr selftest: decoded") || l.contains("xr host: dumped") || l.contains("tile")).cloned());
+            log_seen.extend(t.lines.iter().filter(|l| l.contains("xr selftest: ") || l.contains("xr host: dump") || l.contains("tile")).cloned());
             for l in &t.lines {
                 if let Some(n) = l.split("fab xr pass: left eye ").nth(1).and_then(|r| r.split(" solid px, ").nth(1)).and_then(|r| r.split(' ').next()).and_then(|n| n.parse::<usize>().ok()) {
                     best = best.max(n);
@@ -81,6 +83,9 @@ fn coloured(app: TestApp, request: &std::path::Path) {
         if best >= 50 && !asked {
             std::fs::write(request, b"").expect("the dump request is written");
             asked = true;
+        }
+        if let Some(l) = log_seen.iter().find(|l| l.contains("the dumped picture was not decoded") || l.contains("xr host: dump: ")) {
+            panic!("the dumped picture was not measured: {l}");
         }
         if asked && log_seen.iter().any(|l| l.contains("xr selftest: decoded")) && log_seen.iter().any(|l| l.contains("xr host: dumped")) {
             let find = |what: &str| log_seen.iter().find(|l| l.contains(what)).cloned().unwrap_or_default();

@@ -19,6 +19,10 @@
 //! that part. With its case off, a click on the resistor's body in the device view (seen from
 //! the top) selects the resistor again.
 //!
+//! Last, back in the Schematic workspace, an example with no circuit (Bistable switch) opened
+//! from File > Examples must empty the sheet (11-22 acceptance: the sheet kept the tone box's
+//! circuit and its parts count while the status bar said there was no circuit on the plate).
+//!
 //! HAL offscreen (`MAKEPAD_HAL_BACKEND=offscreen`), native GPU, no window.
 
 use makepad_strict_json::Value;
@@ -200,6 +204,15 @@ fn a_click_selects_a_part_in_place_and_its_value_is_typed_in_the_card() {
         let (x, y) = resistor_at.expect("the resistor's place in the device view");
         app.press_at(x, y).release();
         wait_until(&app, "the device view's click selecting the resistor", || ringed(&app) == Some(vec![resistor.clone()]));
+
+        // Back in the Schematic workspace, an example with no circuit opened from the File menu
+        // empties the sheet: the schematic says no parts, not the tone box's.
+        workspace_row::press(&app, "Schematic");
+        wait_until(&app, "the tone box's schematic again", || !schematic(&app).is_empty() && !schematic(&app).starts_with("0 parts"));
+        app.locator(Selector::role(Role::Button).name("File")).wait_visible().press();
+        app.locator(Selector::role(Role::MenuItem).name("Examples")).wait_visible().press();
+        app.locator(Selector::role(Role::MenuItem).name("Bistable switch")).wait_visible().press();
+        wait_until(&app, "the empty sheet of an example with no circuit", || schematic(&app) == "0 parts, 0 nets");
     });
     let cleanup = std::fs::remove_dir_all(&dir);
     result.unwrap();

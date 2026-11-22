@@ -754,6 +754,15 @@ mod tests {
             let shear95 = p95(stats.iter().map(|s| s.shear).collect());
             let shear_max = stats.iter().map(|s| s.shear).fold(0.0, f64::max);
             eprintln!("{name:7} {asked:10.6} {got:8.6} {core:8.6} {top:8.6} {shear95:9.6} {shear_max:9.6} {:10} {ms:8.2}", warp.iterations);
+            // Banding: between face neighbours the density steps no more than asked, plus 5 %.
+            let mut jump: f64 = 0.0;
+            for (i, s) in stats.iter().enumerate() {
+                let [x, y, z] = coords(i, n);
+                for (step, more) in [(1, x + 1 < n[0]), (n[0], y + 1 < n[1]), (n[0] * n[1], z + 1 < n[2])] {
+                    if more { jump = jump.max((stats[i + step].got - s.got).abs() - (stats[i + step].asked - s.asked).abs()); }
+                }
+            }
+            assert!(jump <= 0.05, "{name}: neighbouring cells' density steps {jump} more than asked");
             if name == "plate" {
                 // A plate cannot grade across its thickness without shearing its layers apart
                 // (the shear grows with width over thickness), so the solve keeps it nearer the

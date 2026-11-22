@@ -1,8 +1,15 @@
 //! Depth from the part's surfaces, normalised separately in each connected body.
 
 use crate::adaptive::{edt_1d, raster};
-use makepad_fab_slicer::geom::{scaled, unscaled, BBox, ExPolygon, Pt};
+use crate::warp;
+use makepad_fab_slicer::geom::{bbox_of, scaled, unscaled, BBox, ExPolygon, Pt};
 use std::collections::VecDeque;
+use std::time::Instant;
+
+/// Depth voxel width in mm for a part's bounding box.
+pub fn cell_for(span: [f64; 3]) -> f64 {
+    (span[0] * span[1] * span[2] / 4_000_000.0).cbrt().max(0.5)
+}
 
 /// A six-connected solid component, numbered by its first voxel in x-fastest order.
 #[derive(Clone, Copy, Debug)]
@@ -39,7 +46,7 @@ impl Depth {
         }
         let bottom = layers[0].0;
         let span = [unscaled(bb.max.x - bb.min.x), unscaled(bb.max.y - bb.min.y), layers[layers.len() - 1].1 - bottom];
-        let cell = (span[0] * span[1] * span[2] / 4_000_000.0).cbrt().max(0.5);
+        let cell = cell_for(span);
         let size = span.map(|mm| (mm / cell).ceil() as usize + 2);
         let origin = [bb.min.x_mm() - cell, bb.min.y_mm() - cell, bottom - cell];
         let mut dist = vec![0.0; size[0] * size[1] * size[2]];
@@ -174,6 +181,86 @@ fn label_bodies(dist: &[f32], [nx, ny, _]: [usize; 3]) -> (Vec<u32>, Vec<Body>) 
         bodies.push(body);
     }
     (ids, bodies)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Adaptive {
+    /// Interior density as a factor (0.1 means 10%).
+    pub interior: f64,
+    pub gradient: warp::Gradient,
+}
+
+#[derive(Debug)]
+pub struct Graded {
+    pub warp: warp::Warp,
+    pub stretch: f64,
+    pub scales: Vec<f64>,
+    pub ms: f64,
+}
+
+impl Graded {
+    fn solve(p: &warp::Problem, sparse: f64, start: Instant) -> Graded {
+        let mut warp = warp::Warp::solve(p, &warp::Weights::default());
+        warp.guard(p, sparse);
+        let stretch = warp.cells(p).iter().map(|s| s.sigma1).fold(1.0, f64::max);
+        let scales = warp.scales().to_vec();
+        Graded { warp, stretch, scales, ms: start.elapsed().as_secs_f64() * 1000.0 }
+    }
+}
+
+/// Build a part's warp from its ordered (print Z, height, mid-layer outline) slices.
+pub fn graded(layers: &[(f64, f64, &[ExPolygon])], a: &Adaptive, sparse: f64, period: f64) -> Graded {
+    let start = Instant::now();
+    let empty = || Graded::solve(&warp::Problem {
+        grid: warp::Grid { origin: [0.0; 3], cell: 1.0, n: [1; 3] },
+        solid: &[false], t: &[0.0], delta: &[0.0],
+    }, sparse, start);
+    let mut bb = BBox::empty();
+    for &(_, _, outline) in layers { bb.merge(&bbox_of(outline)); }
+    if bb.is_empty() { return empty(); }
+    let bottom = layers[0].0 - layers[0].1;
+    let top = layers[layers.len() - 1].0;
+    let span = [unscaled(bb.max.x - bb.min.x), unscaled(bb.max.y - bb.min.y), top - bottom];
+    let mean_h = layers.iter().map(|l| l.1).sum::<f64>() / layers.len() as f64;
+    let stride = ((cell_for(span) / mean_h).floor() as usize).max(1);
+    let mut cuts = layers.iter().step_by(stride).map(|&(z, h, outline)| (z - h / 2.0, outline)).peekable();
+    let mut entries = Vec::new();
+    let mut lo = bottom;
+    while let Some((z, outline)) = cuts.next() {
+        let hi = cuts.peek().map_or(top, |&(next, _)| (z + next) * 0.5);
+        entries.push((lo, hi, outline));
+        lo = hi;
+    }
+    let depth = Depth::new(&entries, period);
+    // Every body is solved, a shallow one with no shrink: on its own it keeps v = 0, so the
+    // extension of a graded neighbour's field never reaches into it.
+    let mut fade = vec![None; depth.bodies().len() + 1];
+    for body in depth.bodies() {
+        let u = (body.dmax / period - 1.0).clamp(0.0, 1.0);
+        fade[body.id as usize] = Some(u * u * (3.0 - 2.0 * u));
+    }
+    if !fade.iter().any(|f| f.is_some_and(|f| f > 0.0)) { return empty(); }
+
+    // Half a period resolves any profile a body thick enough to grade can hold; v is smooth
+    // between. At most about 30 k cells keeps the solve of a large part short.
+    let cell = (span[0] * span[1] * span[2] / 30_000.0).cbrt().max(0.5 * period).max(1.0);
+    let grid = warp::Grid { origin: [bb.min.x_mm(), bb.min.y_mm(), bottom], cell, n: span.map(|s| (s / cell).ceil() as usize) };
+    let count = grid.n.iter().product();
+    let mut solid = Vec::with_capacity(count);
+    let mut t = Vec::with_capacity(count);
+    let mut delta = Vec::with_capacity(count);
+    let [nx, ny, nz] = grid.n;
+    let centre = |axis: usize, i: usize| grid.origin[axis] + (i as f64 + 0.5) * cell;
+    for z in 0..nz { for y in 0..ny { for x in 0..nx {
+        let (value, id) = depth.at([centre(0, x), centre(1, y), centre(2, z)]);
+        let body_fade = fade[id as usize];
+        solid.push(body_fade.is_some());
+        t.push(value as f32);
+        delta.push(body_fade.map_or(0.0, |f| warp::shrink(a.gradient, sparse, a.interior, value, f)));
+    }}}
+    drop(depth);
+    if !solid.iter().any(|&s| s) { return empty(); }
+    Graded::solve(&warp::Problem { grid, solid: &solid, t: &t, delta: &delta }, sparse, start)
 }
 
 #[cfg(test)]

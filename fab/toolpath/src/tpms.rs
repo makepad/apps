@@ -1,6 +1,7 @@
 //! Plane sections of periodic infill surfaces. Field coordinates are mm from the object pivot.
 
 use crate::clipper::{Clipper, Pieces, FREE};
+use crate::warp;
 use makepad_fab_slicer::geom::*;
 use std::f64::consts::TAU;
 
@@ -55,15 +56,29 @@ impl Tpms {
         }
     }
 
+    fn value(self, x: Wave, y: Wave, z: Wave) -> f64 {
+        self.coefficients(y, z).at(x)
+    }
+
+    fn cells(self) -> f64 {
+        match self {
+            Tpms::Gyroid => 32.0,
+            Tpms::Diamond => 24.0,
+            Tpms::FischerKoch => 40.0,
+        }
+    }
+
     /// Contour the uniform surface at print height `z` and full period `period`, both in mm.
     pub fn contours(self, clip: &mut Clipper, pivot: Pt, z: f64, period: f64) -> (Pieces, Vec<Vec<Pt>>) {
-        let cells = match self {
-            Tpms::Gyroid => 32,
-            Tpms::Diamond => 24,
-            Tpms::FischerKoch => 40,
-        };
         let k = TAU / period;
-        contour(clip, pivot, period / cells as f64, &Uniform { surface: self, k, z: Wave::new(k * z) })
+        contour(clip, pivot, period / self.cells(), &Uniform { surface: self, k, z: Wave::new(k * z) })
+    }
+
+    /// Resolve the shortest local wavelength using the guarded warp's largest stretch.
+    pub fn warped_contours(self, clip: &mut Clipper, pivot: Pt, z: f64, period: f64, layer: &warp::Layer, stretch: f64) -> (Pieces, Vec<Vec<Pt>>) {
+        let k = TAU / period;
+        let field = Warped { surface: self, k, z: Wave::new(k * z), layer, pivot_mm: (pivot.x_mm(), pivot.y_mm()) };
+        contour(clip, pivot, period / (self.cells() * stretch.max(1.0)), &field)
     }
 }
 
@@ -96,7 +111,32 @@ impl LayerField for Uniform {
     }
 
     fn point(&self, x: f64, y: f64) -> f64 {
-        self.surface.coefficients(Wave::new(self.k * y), self.z).at(self.column(x))
+        self.surface.value(self.column(x), Wave::new(self.k * y), self.z)
+    }
+}
+
+struct Warped<'a> {
+    surface: Tpms,
+    k: f64,
+    z: Wave,
+    layer: &'a warp::Layer,
+    pivot_mm: (f64, f64),
+}
+
+impl LayerField for Warped<'_> {
+    type Column = f64;
+
+    fn column(&self, x: f64) -> f64 { x }
+
+    fn row(&self, columns: &[f64], y: f64, values: &mut [f64]) {
+        for (v, &x) in values.iter_mut().zip(columns) {
+            *v = self.point(x, y);
+        }
+    }
+
+    fn point(&self, x: f64, y: f64) -> f64 {
+        let [vx, vy] = self.layer.at(x + self.pivot_mm.0, y + self.pivot_mm.1);
+        self.surface.value(Wave::new(self.k * (x - vx)), Wave::new(self.k * (y - vy)), self.z)
     }
 }
 

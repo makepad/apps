@@ -479,15 +479,18 @@ fn assert_same_layers(a: &ObjectPlan, b: &ObjectPlan, case: &str) {
 #[test]
 fn inactive_adaptive_settings_preserve_the_plan() {
     let cube = cube();
+    // A 6 mm slab: no body a period deep, so nothing grades.
+    let field = |x: f64, y: f64, z: f64| ((x - 12.0).abs() - 12.0).max((y - 12.0).abs() - 12.0).max((z - 3.0).abs() - 3.0);
+    let slab = input(Box::new(SdfSource::new(std::sync::Arc::new(field), ([0.0; 3], [24.0, 24.0, 6.0]))));
     let base = gyroid_job();
-    for (pattern, mode) in [("gyroid", "disabled"), ("grid", "distance_warp")] {
+    for (part, name, pattern, mode) in [(&cube, "cube", "gyroid", "disabled"), (&cube, "cube", "grid", "distance_warp"), (&slab, "slab", "gyroid", "distance_warp")] {
         let mut j = base.clone();
         j.cfg.set_str("sparse_infill_pattern", pattern);
-        let plain = plan_cube(&cube, &j);
+        let plain = plan_cube(part, &j);
         j.cfg.set_str("adaptive_infill_mode", mode);
         j.cfg.set_str("adaptive_infill_interior_density", "5%");
         j.cfg.set_str("adaptive_infill_gradient", "exponential");
-        assert_same_layers(&plain, &plan_cube(&cube, &j), &format!("{mode} on {pattern}"));
+        assert_same_layers(&plain, &plan_cube(part, &j), &format!("{mode} on the {name}'s {pattern}"));
     }
 }
 

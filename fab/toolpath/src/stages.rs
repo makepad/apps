@@ -1233,7 +1233,8 @@ impl<'a> PartPlan<'a> {
         let aux_start = aux_held.as_ref().map_or(0, |a| a.0);
         // the part's own sparse's (0), or a regions' fill's (its index + 1)
         let aux_of = |slot: usize| aux_held.as_ref().and_then(|a| a.1.get(slot)).unwrap_or(&no_aux);
-        let warp = p.sparse_opts.adaptive.map(|_| infill::Aux::Warp(self.grade.get()));
+        // A part with no body thick enough to grade keeps the plain pattern, as with the mode off.
+        let warp = p.sparse_opts.adaptive.map(|_| self.grade.get()).filter(|g| g.graded).map(infill::Aux::Warp);
         let own_aux = warp.as_ref().unwrap_or_else(|| aux_of(0));
         let lower = if k > 0 { Some(self.outline[k - 1].get()) } else { None };
         let solid_angle = p.infill_direction + if index % 2 == 1 { std::f64::consts::FRAC_PI_2 } else { 0.0 };

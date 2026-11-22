@@ -196,10 +196,12 @@ pub struct Graded {
     pub stretch: f64,
     pub scales: Vec<f64>,
     pub ms: f64,
+    /// Whether any body is thick enough to grade: without one the infill keeps the plain pattern.
+    pub graded: bool,
 }
 
 impl Graded {
-    fn solve(p: &warp::Problem, sparse: f64, start: Instant) -> Graded {
+    fn solve(p: &warp::Problem, sparse: f64, start: Instant, graded: bool) -> Graded {
         let mut warp = warp::Warp::solve(p, &warp::Weights::default());
         warp.guard(p, sparse);
         let stretch = warp.cells(p).iter().map(|s| s.sigma1).fold(1.0, f64::max);
@@ -207,7 +209,7 @@ impl Graded {
         for (body, s) in scales.iter().enumerate().filter(|(_, s)| **s < 1.0) {
             eprintln!("adaptive density: grading reduced to {s:.2} of what was asked in body {body}, so its lines neither fold nor crowd");
         }
-        Graded { warp, stretch, scales, ms: start.elapsed().as_secs_f64() * 1000.0 }
+        Graded { warp, stretch, scales, ms: start.elapsed().as_secs_f64() * 1000.0, graded }
     }
 }
 
@@ -217,7 +219,7 @@ pub fn graded(layers: &[(f64, f64, &[ExPolygon])], a: &Adaptive, sparse: f64, pe
     let empty = || Graded::solve(&warp::Problem {
         grid: warp::Grid { origin: [0.0; 3], cell: 1.0, n: [1; 3] },
         solid: &[false], t: &[0.0], delta: &[0.0],
-    }, sparse, start);
+    }, sparse, start, false);
     let mut bb = BBox::empty();
     for &(_, _, outline) in layers { bb.merge(&bbox_of(outline)); }
     if bb.is_empty() { return empty(); }
@@ -263,7 +265,7 @@ pub fn graded(layers: &[(f64, f64, &[ExPolygon])], a: &Adaptive, sparse: f64, pe
     }}}
     drop(depth);
     if !solid.iter().any(|&s| s) { return empty(); }
-    Graded::solve(&warp::Problem { grid, solid: &solid, t: &t, delta: &delta }, sparse, start)
+    Graded::solve(&warp::Problem { grid, solid: &solid, t: &t, delta: &delta }, sparse, start, true)
 }
 
 #[cfg(test)]

@@ -1448,7 +1448,8 @@ fn relayed_opts() -> PartOpts {
 ///   lands nothing by its charge: a verdict is made again every plan, never kept with a test. The
 ///   buffer's pair still lands there, by the band figure alone (`round::band_figure`): its
 ///   transfer to its export prices a split at the band's top over the bar. The final linear
-///   reader's import lands by band only when its own node is declared heard;
+///   reader's import lands by band only when its own node is declared heard. Probing it during
+///   a run changes that landing when the plan made behind the sound goes in;
 /// - run in rounds, the pad rising at two places in a sample: the diode's block lands on the jump
 ///   the buffer passes on, and its node's peak is the one it takes straight from the pad, within a
 ///   millivolt (split, or landed with no event passed on, it overshoots by up to 2.7 V more);
@@ -1491,6 +1492,54 @@ fn a_jump_relayed_through_a_block_lands_along_its_path() {
         assert_eq!((import.lands, import.by_band), (heard, heard),
             "the final linear reader should land by band exactly when n is declared heard (heard={heard}): {}", p.report);
     }
+    // Keep the probe's plan queued while the old cut plays. Returning the job makes the next
+    // round start deterministic without tying the proof to the speed of a helper.
+    let mut c = relayed_pad("linear", Pad, true, 10.0 * SAMPLE48);
+    c.declare_heard("vdd");
+    let signals = ValuePlan { nets: vec!["0".into(), "vdd".into(), "n".into()], pins: vec![Vec::new()], pin_net: vec![None], ..ValuePlan::default() };
+    let node = signals.nets.iter().position(|name| name == "n").expect("the linear reader's node has a net signal");
+    let mut rows = vec![true; signals.nets.len() + signals.pins.len()];
+    rows[node] = false;
+    let live_spec = LiveSpec { heard: true, playing: true, sample_rate: 48e3, round: 8,
+        replan: Replan { edit: SAMPLE48, lead: SAMPLE48, slow: f64::INFINITY, ..Replan::default() }, ..spec(SAMPLE48, SAMPLE48) };
+    let mut live = LiveSim::new(c, signals, 1, live_spec).expect("the live linear rig starts");
+    let (queue, queued) = mpsc::channel();
+    live.set_checks(Some(Helpers { count: 1, post: Arc::new(move |job| {
+        if fab_elec_sim::rounds::behind() { queue.send(job).expect("the proof keeps the behind queue open"); } else { job(); }
+    }) }), false);
+    live.set_planner(Some(Box::new(BlockPlanner { opts: relayed_opts(), states: StateCache::default(), pool: None }))).expect("the live linear rig plans");
+    let lands = |sim: &LiveSim| {
+        let plan = sim.round_plan().expect("the linear rig stays in rounds");
+        let reader = sim.block_of("n").expect("a live block owns the linear reader's node") as u32;
+        let q = plan.couplings.iter().position(|c| c.from.0 != 0 && c.to.iter().any(|(r, _)| *r == reader))
+            .expect("the live linear reader imports the buffer's export");
+        plan.lands.binary_search(&(q as u32, reader)).is_ok()
+    };
+    let mut record = Record::default();
+    record.begin(&live.solver().unknowns);
+    let round = live.round_len();
+    let first = live.stats().plans;
+    live.apply(LiveCmd::SetWhole(rows.clone().into()));
+    advance(&mut live, 2.0 * round, &mut record);
+    assert_eq!(live.stats().plans, first, "probing ground, a declared output and a pin row must leave the plan in force");
+    assert!(!lands(&live), "the unprobed linear reader must start with its relayed import split");
+    rows[node] = true;
+    live.apply(LiveCmd::SetWhole(rows.into()));
+    advance(&mut live, 6.0 * round, &mut record);
+    assert!(!lands(&live), "the old cut must keep playing while the probe's plan is queued");
+    let job = queued.try_recv().expect("the live probe must post its plan behind the sound even after a cheap plan");
+    job();
+    advance(&mut live, 7.0 * round, &mut record);
+    assert!(lands(&live), "the installed probe plan must land the relayed import into the linear reader");
+    assert_eq!(live.stats().plans_helped, 1, "the checker must make the probe plan");
+    live.apply(LiveCmd::SetWhole(Arc::from([])));
+    assert!(live.circuit().nodes.iter().any(|n| n.name == "vdd" && n.heard), "clearing the views must keep the design's declared output heard");
+    advance(&mut live, 10.0 * round, &mut record);
+    let job = queued.try_recv().expect("clearing the probe must re-judge the linear reader behind the sound");
+    job();
+    advance(&mut live, 11.0 * round, &mut record);
+    assert!(!lands(&live), "the live linear reader must split again after its probe is cleared");
+
     // the node's peak in rounds, and how its block restarted
     let run = |source: RelaySource, buffered: bool, at: f64| {
         let spec = LiveSpec { rate: f64::INFINITY, playing: false, max_step: SAMPLE48, res: SAMPLE48, trace: false, pipeline: false, edge_restarts: true, ..LiveSpec::default() };

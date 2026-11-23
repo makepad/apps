@@ -7,8 +7,9 @@ use fab_elec_sim::circuit::{Boundary, BoundaryKind, CtlKind};
 use fab_elec_sim::cosim::{Bus, CoRun, CoSim, CoSimDevice, CoSimPin, CoState, StepTo, Watch};
 use fab_elec_sim::live::{Latest, LiveCmd, Terminal, ValuePlan};
 use fab_elec_sim::livesim::{run_live, LiveSim, LiveSpec, Replan, Snapshots};
+use fab_elec_sim::analysis::op::operating_point;
 use fab_elec_sim::analysis::partition::Land;
-use fab_elec_sim::rounds::{seed_from, Block, Chain as Tree, Coupling, Helpers, Lag, Planner, Post, RoundPlan};
+use fab_elec_sim::rounds::{seed_from, Block, Chain as Tree, Coupling, Helpers, HolderPort, Lag, Planner, Post, RoundPlan};
 use fab_elec_sim::stamp::UnknownInfo;
 use fab_elec_sim::{GpioParams, ModelKind, PinMode, PinPull, Record, SimCircuit, SimDiag, Sink, SinkState, Solver, Source, Wave};
 use std::sync::{mpsc, Arc, Mutex};
@@ -204,13 +205,38 @@ enum Draw {
     Steady,
 }
 
+/// Whether `fed_back`'s block 1 stands beside `i0`'s holder through a holder port (`held_port`),
+/// and so what a new cut can carry of its memory.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Port {
+    Bare,
+    /// The devices behind the port are the same under either cut: the new port takes the old
+    /// one's memory.
+    Same,
+    /// With `Draw::Steady`, whose devices the new cut moves into block 1: the devices behind the
+    /// new port are more than the old one's, and its memory starts at its equilibrium with what
+    /// it reads at the go-in. `ge1` sits in block 0, reading `l` a round late, so what block 1
+    /// hears of `i0` through its port reaches the oscillator.
+    Moved,
+}
+
+/// `Port`'s holder port in block 1: `i0`'s holder as a fit sees it, 390 k onto 10 nF, with 1 mH
+/// in series.
+fn held_port() -> HolderPort {
+    HolderPort { block: 1, name: "i0#port0".into(), rb: 390e3, tau: 3.9e-3, l: 1e-3, ..HolderPort::default() }
+}
+
 /// Block 0, a listener `l` on the timing node, a listener `m` on `l` that drives nothing, and the
-/// draw out of `i0`, so the oscillator's timing hangs on a current block 0 takes back late.
-fn fed_back(draw: Draw) -> SimCircuit {
+/// draw out of `i0` (with `Port::Moved`, `ge1`'s too), so the oscillator's timing hangs on a
+/// current block 0 takes back late.
+fn fed_back(draw: Draw, port: Port) -> SimCircuit {
     let mut c = control();
     listener(&mut c, "l", "i0", "l");
     listener(&mut c, "m", "l", "m");
     drawn(&mut c, draw);
+    if port == Port::Moved {
+        drawn(&mut c, Draw::Follows);
+    }
     c
 }
 
@@ -233,11 +259,14 @@ fn drawn(c: &mut SimCircuit, draw: Draw) {
 /// through it (an edit on a loop, with this plan's no proof, takes the run out of rounds and back
 /// in fresh, which hides a go-in). A plan from a snapshot after `EDIT` puts `m` in block 1 beside
 /// `l` (and `Draw::Steady`'s devices), unless the cut is `kept`: a new block 1 at stage 1 still,
-/// whose draw block 0 reads a round or two back.
+/// whose draw block 0 reads a round or two back. With a port, the new cut's block 1 stands at an
+/// operating point at the plan's instant, as a planner that measured it leaves it: its port not
+/// yet fed, so its memory holds the whole draw.
 #[derive(Clone)]
 struct FedBack {
     kept: bool,
     draw: Draw,
+    port: Port,
 }
 
 impl Planner for FedBack {
@@ -254,6 +283,10 @@ impl Planner for FedBack {
         if self.draw == Draw::Steady && !steady_in_1 {
             drawn(&mut b0, Draw::Steady);
         }
+        if self.port == Port::Moved {
+            held(&mut b0, "bl0", "l");
+            drawn(&mut b0, Draw::Follows);
+        }
         let drive = match self.draw {
             Draw::Follows => -FED * v("l"),
             Draw::Steady if steady_in_1 => -FED * v("vb"),
@@ -263,6 +296,10 @@ impl Planner for FedBack {
         b0.devices.boundary.push(Boundary { name: "ii0".into(), node, kind: BoundaryKind::Current, v0: drive });
         let mut b1 = SimCircuit::new();
         held(&mut b1, "bi", "i0");
+        if self.port != Port::Bare {
+            let node = b1.node("i0");
+            b1.devices.boundary.push(Boundary { name: held_port().name, node, kind: BoundaryKind::Port { of: 0, second: false }, v0: 0.0 });
+        }
         listener(&mut b1, "l", "i0", "l");
         if self.draw == Draw::Follows || steady_in_1 {
             drawn(&mut b1, self.draw);
@@ -274,7 +311,8 @@ impl Planner for FedBack {
             held(&mut b2, "bl", "l");
             listener(&mut b2, "m", "l", "m");
         }
-        let blocks: Vec<(SimCircuit, &[&str])> = if two { vec![(b0, &[][..]), (b1, &["i0"][..])] } else { vec![(b0, &[][..]), (b1, &["i0"][..]), (b2, &["l"][..])] };
+        let cut0: &[&str] = if self.port == Port::Moved { &["l"] } else { &[] };
+        let blocks: Vec<(SimCircuit, &[&str])> = if two { vec![(b0, cut0), (b1, &["i0"][..])] } else { vec![(b0, cut0), (b1, &["i0"][..]), (b2, &["l"][..])] };
         let mut plan = RoundPlan::default();
         let mut solvers = Vec::new();
         for (k, (mut c, cut)) in blocks.into_iter().enumerate() {
@@ -282,6 +320,15 @@ impl Planner for FedBack {
             let mut s = Solver::new(&c)?;
             let mut own = seed_from(&mut s, whole);
             own.retain(|&(l, _)| !cut.contains(&s.unknowns[l as usize].name.as_str()));
+            if k == 1 && self.port != Port::Bare {
+                let p = held_port();
+                for (key, v) in [("r", p.r), ("rb", p.rb), ("tau", p.tau), ("l", p.l)] {
+                    assert!(s.set_param(&p.name, key, v), "the port takes its {key}");
+                }
+                if two {
+                    operating_point(&mut s, false)?;
+                }
+            }
             plan.blocks.push(Block { name: format!("block {k}"), stage: k as u32, own });
             solvers.push(s);
         }
@@ -291,7 +338,13 @@ impl Planner for FedBack {
         if !two {
             plan.couplings.push(coupling((1, at(1, "l")), (2, "bl"), Lag::Same));
         }
+        if self.port == Port::Moved {
+            plan.couplings.push(coupling((1, at(1, "l")), (0, "bl0"), Lag::Round));
+        }
         plan.couplings.push(coupling((1, at(1, "bi#branch")), (0, "ii0"), Lag::Round));
+        if self.port != Port::Bare {
+            plan.ports.push(HolderPort { coupling: plan.couplings.len() as u32 - 1, ..held_port() });
+        }
         Ok(Some((plan, solvers)))
     }
 }
@@ -705,16 +758,19 @@ fn rising(record: &Record, name: &str, level: f64, from: f64) -> Vec<f64> {
 /// - `Draw::Steady`: the devices behind the new block 1's draw are more than the old one's, so no
 ///   old history is that draw; block 0 reads it as the devices draw it at the go-in, never a value
 ///   no block solved.
+/// - `Port::Same` and `Port::Moved`: block 1 stands beside `i0`'s holder through a port, whose
+///   memory the new block 1 takes from the old one, or with other devices behind it starts at its
+///   equilibrium, its stepper's first point taken again from that state: never the plan's state.
 #[test]
 fn a_new_cut_reads_its_couplings_as_the_old_cut_left_them() {
     let mut figures = Vec::new();
-    for draw in [Draw::Follows, Draw::Steady] {
+    for (draw, port) in [(Draw::Follows, Port::Bare), (Draw::Steady, Port::Bare), (Draw::Follows, Port::Same), (Draw::Steady, Port::Moved)] {
         for pipeline in [true, false] {
             let mut live = spec(SAMPLE, pipeline, true);
             (live.replan.edit, live.replan.lead) = (1e-3, 0.5e-3);
             let go = |kept: bool| {
-                let mut sim = LiveSim::new(fed_back(draw), ValuePlan::default(), 1, live.clone()).expect("the operating point converges");
-                sim.set_planner(Some(Box::new(FedBack { kept, draw }))).expect("the plan installs");
+                let mut sim = LiveSim::new(fed_back(draw, port), ValuePlan::default(), 1, live.clone()).expect("the operating point converges");
+                sim.set_planner(Some(Box::new(FedBack { kept, draw, port }))).expect("the plan installs");
                 let halve = LiveCmd::SetParam { generation: 1, device: "rm".into(), key: "value".into(), value: 5e3 };
                 assert!(sim.apply(LiveCmd::At(EDIT, Box::new(halve))), "the timed edit keeps the run");
                 let mut record = Record::default();
@@ -727,7 +783,7 @@ fn a_new_cut_reads_its_couplings_as_the_old_cut_left_them() {
             let ((cut, cut_blocks), (kept, kept_blocks)) = (go(false), go(true));
             let (a, b) = (rising(&cut, "o0", 2.5, EDIT), rising(&kept, "o0", 2.5, EDIT));
             let worst = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max);
-            let what = format!("{draw:?}, pipeline {pipeline}");
+            let what = format!("{draw:?}, {port:?}, pipeline {pipeline}");
             eprintln!("{what}: {cut_blocks} blocks at the stop with the new cut, {kept_blocks} kept; o0 rises at {a:?} s with the new cut, {b:?} s kept: worst {:.3} us", worst * 1e6);
             figures.push((what, cut_blocks, kept_blocks, a, b, worst));
         }

@@ -1163,9 +1163,6 @@ pub(crate) enum Before<'a> {
 fn install_new(r: &mut Run, memories: &[(u32, Option<f64>)], t: f64) {
     let mut cx = r.s.base_cx();
     (cx.tran, cx.t) = (true, t);
-    // a fold reads its timed rows once per instant (`TierPlan`), and it read this one before the
-    // first feed: built again, as after an edit of a folded device
-    r.s.tiers = None;
     for &(m, v) in memories {
         if let Some(v) = v {
             r.s.x[m as usize] = v;
@@ -3628,10 +3625,7 @@ impl Rounds {
             install_new(rounds.runs[*b].as_mut().expect("a block is in its place between rounds"), memories, t0);
         }
         for &b in refit.iter().filter(|&&b| fresh.iter().all(|f| f.0 != b)) {
-            let r = rounds.runs[b].as_mut().expect("a block is in its place between rounds");
-            // the first feed changed what the fold read at this instant (`install_new`)
-            r.s.tiers = None;
-            take_first_again(r, t0);
+            take_first_again(rounds.runs[b].as_mut().expect("a block is in its place between rounds"), t0);
         }
         Ok(rounds)
     }

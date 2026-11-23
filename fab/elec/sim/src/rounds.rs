@@ -35,7 +35,7 @@
 use crate::analysis::partition::Land;
 use crate::analysis::tran::{Accepted, Restarts, Stepper};
 use crate::circuit::SimCircuit;
-use crate::dev::boundary::Table;
+use crate::dev::boundary::{FeedPoint, Table};
 use crate::livesim::Taps;
 use crate::newton::{SimDiag, Solver, Stats};
 use crate::stamp::UnkKind;
@@ -429,6 +429,39 @@ pub struct RoundPlan {
     /// The holder's ports (`HolderPort`, `plan_blocks`): one per return in the hub form, in its
     /// consumer's block. Empty from a planner that makes none.
     pub ports: Vec<HolderPort>,
+    /// The corrections to late voltage boundaries beside ghosts.
+    pub echoes: Vec<Echo>,
+    /// One runtime gain feed per exported echo (`Echo::gain`), in echo order. The planner and physical
+    /// circuit paths traverse `couplings` alone.
+    pub gain_couplings: Vec<GainCoupling>,
+}
+
+/// The response of the physical export `of` to a unit on its import's branch row.
+/// The round runner feeds it to the echo with the delay of that same export.
+#[derive(Clone, Debug)]
+pub struct GainCoupling {
+    pub of: u32,
+    pub branch: u32,
+    pub to: (u32, String),
+    pub initial: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Echo {
+    /// The ghost's block and the correcting boundary instance in it.
+    pub block: u32,
+    pub name: String,
+    /// The coupling feeding the ghost's far node late.
+    pub of: u32,
+    /// This block's voltage export as read on time by the block exporting `of`.
+    pub coupling: u32,
+    /// The static gain: the whole correction of a static echo (the middle of its range over the
+    /// plan's states), and an exported one's before its first gain feed (the fixed start's).
+    pub g: f64,
+    /// Its gain coupling (`RoundPlan::gain_couplings`) when the plan's screen exports it
+    /// (`analysis::round::screen_echoes`); none for a static echo, which costs no export and no
+    /// solve.
+    pub gain: Option<u32>,
 }
 
 /// A consumer's stand-in for the block that holds a node it returns its current into
@@ -479,6 +512,15 @@ pub struct Chain {
 }
 
 impl RoundPlan {
+    /// Window identities across a replan. A gain is distinguished from the voltage and
+    /// the other entries of its inverse row by the far block's local branch unknown.
+    fn window_sources(&self) -> impl Iterator<Item = (u32, u32, Option<u32>)> + '_ {
+        self.couplings.iter().map(|c| (c.from.0, c.from.1, None)).chain(self.gain_couplings.iter().map(|g| {
+            let (far, x) = self.couplings[g.of as usize].from;
+            (far, x, Some(g.branch))
+        }))
+    }
+
     /// A stage's place in the pipeline (`slot_of` with its `unpipelined`).
     pub fn slot(&self, stage: u32) -> u32 {
         slot_of(stage, &self.unpipelined)
@@ -492,8 +534,13 @@ impl RoundPlan {
 
     /// Whether `other` cuts the circuit as this one does: the same blocks in order, at the same
     /// stages, solving the same unknowns, the same couplings (their rho aside), the same sums, the
-    /// same ghosts and the same stages unpipelined.
+    /// same ghosts, echoes (including their gains) and stages unpipelined.
     pub fn same_cut(&self, other: &RoundPlan) -> bool {
+        self.echoes == other.echoes && self.same_partition(other)
+    }
+
+    /// The partition the map judges, before the echo gains are fitted.
+    pub(crate) fn same_partition(&self, other: &RoundPlan) -> bool {
         self.blocks.len() == other.blocks.len()
             && self.blocks.iter().zip(&other.blocks).all(|(a, b)| a.name == b.name && a.stage == b.stage && a.own == b.own)
             && self.couplings.len() == other.couplings.len()
@@ -949,19 +996,33 @@ pub(crate) fn check(plan: &RoundPlan, solvers: &[Solver], whole: &Solver) -> Res
             }
         }
     }
+    for e in &plan.echoes {
+        let pair = plan.couplings.get(e.of as usize).zip(plan.couplings.get(e.coupling as usize));
+        let Some((back, own)) = pair else { return fail(format!("{} names a missing coupling", e.name)) };
+        if back.lag != Lag::Round || !back.to.iter().any(|to| to.0 == e.block) || own.from.0 != e.block
+            || own.lag != Lag::Same || !own.to.iter().any(|to| to.0 == back.from.0) {
+            return fail(format!("{} needs an on-time export from block {} and a late voltage back from its reader", e.name, e.block));
+        }
+        let s = &solvers[e.block as usize];
+        if s.find_device(&e.name).and_then(|(b, i)| s.banks[b].param(i, "g")).is_none() {
+            return fail(format!("{} has no echo gain in block {}", e.name, e.block));
+        }
+    }
     Ok(())
 }
 
 /// What running rounds hand the rounds of a plan that cuts the run anew (`Rounds::into_parts`,
 /// `Rounds::new`): the round count with block 0's recent round ends, so late reads go on cutting
-/// where they did, and each coupling's history by its exporter (block, local unknown), for the
+/// where they did, and each coupling's history by its exporter (block, local unknown, and
+/// the import's branch for a gain), for the
 /// couplings of the blocks the plan keeps; and per chain tree its born export by its exporter, its
 /// roots and members, and its counts (`Shadows::seen`), which a tree the plan keeps carries on.
 pub(crate) struct Carry {
     ctl_done: u64,
     ends: VecDeque<(u64, f64)>,
     start: f64,
-    windows: Vec<((u32, u32), Window)>,
+    windows: Vec<((u32, u32, Option<u32>), Window)>,
+    echoes: Vec<(u32, String)>,
     chains: Vec<((u32, u32), Vec<u32>, Vec<u32>, ChainJumps)>,
 }
 
@@ -979,6 +1040,116 @@ fn port_into(s: &mut Solver, p: &HolderPort) -> bool {
     true
 }
 
+/// Installs the signed gain in a retained solver if it differs from the plan.
+fn echo_into(s: &mut Solver, e: &Echo) -> bool {
+    let Some((bank, i)) = s.find_device(&e.name) else { return false };
+    let exported = if e.gain.is_some() { 1.0 } else { 0.0 };
+    let g = s.banks[bank].param(i, "g") != Some(e.g) && s.set_param(&e.name, "g", e.g);
+    let read = s.banks[bank].param(i, "exported") != Some(exported) && s.set_param(&e.name, "exported", exported);
+    g || read
+}
+
+/// One echo's finite live feeds, in the far reader's time. `next` is the start of the
+/// earliest interval this echo can still need, already shifted by its own delay.
+#[derive(Clone)]
+struct EchoTrack {
+    delay: f64,
+    next: f64,
+    feeds: VecDeque<(f64, f64, Arc<Table>)>,
+    /// If the oldest time still readable was a feed's end, keep that one shared knot.
+    endpoint: Option<FeedPoint>,
+}
+
+impl EchoTrack {
+    fn table(&self, t0: f64, end: f64) -> Table {
+        let (lo, hi) = (t0 - self.delay, end - self.delay);
+        let first = self.feeds.partition_point(|f| f.1 < lo);
+        let mut covered = lo;
+        let mut out = Table::empty();
+        for (start, stop, table) in self.feeds.iter().skip(first) {
+            if *start > covered { break; }
+            let start = if *stop == lo { lo } else { *start };
+            if out.t.is_empty() {
+                if let Some(p) = self.endpoint.filter(|p| p.t == start) { out.push_feed_point(p); }
+            }
+            out.append_feed(table, start, *stop);
+            covered = *stop;
+            if covered >= hi { return out; }
+        }
+        // A partial history cannot cancel the delayed export for this round.
+        Table::empty()
+    }
+}
+
+#[derive(Clone, Default)]
+struct EchoHistory {
+    tracks: Vec<EchoTrack>,
+    /// The echoes that need the table for (far reader, same-round coupling).
+    inputs: BTreeMap<(usize, u32), Vec<usize>>,
+    /// The echoes to feed in each block that has any.
+    blocks: BTreeMap<usize, Vec<usize>>,
+    oldest: f64,
+}
+
+impl EchoHistory {
+    fn new(plan: &RoundPlan, delays: &[Vec<f64>], start: f64) -> Option<Box<Self>> {
+        if plan.echoes.is_empty() { return None; }
+        let mut history = Box::new(Self::default());
+        for (i, e) in plan.echoes.iter().enumerate() {
+            let back = &plan.couplings[e.of as usize];
+            let at = back.to.iter().position(|t| t.0 == e.block).expect("echo belongs to a late reader");
+            let delay = delays[e.of as usize][at];
+            history.inputs.entry((back.from.0 as usize, e.coupling)).or_default().push(i);
+            history.blocks.entry(e.block as usize).or_default().push(i);
+            history.tracks.push(EchoTrack { delay, next: start - delay, feeds: VecDeque::new(), endpoint: None });
+        }
+        history.trim();
+        Some(history)
+    }
+
+    fn record(&mut self, b: usize, c: u32, t0: f64, end: f64, table: &Arc<Table>) {
+        // The install feed can have the first live round's t0, but spans no stepped interval.
+        if !end.is_finite() { return; }
+        if let Some(indices) = self.inputs.get(&(b, c)) {
+            for &i in indices {
+                let track = &mut self.tracks[i];
+                let feeds = &mut track.feeds;
+                if feeds.back().is_some_and(|f| f.0 == t0) {
+                    feeds.pop_back();
+                }
+                if end > self.oldest {
+                    feeds.push_back((t0, end, table.clone()));
+                } else if end == self.oldest {
+                    track.endpoint = Some(table.feed_point(end));
+                }
+            }
+        }
+    }
+
+    fn completed(&mut self, b: usize, end: f64) {
+        if let Some(indices) = self.blocks.get(&b) {
+            for &i in indices {
+                let track = &mut self.tracks[i];
+                track.next = end - track.delay;
+            }
+            self.trim();
+        }
+    }
+
+    fn trim(&mut self) {
+        self.oldest = self.tracks.iter().map(|tr| tr.next).fold(f64::INFINITY, f64::min);
+        for tr in &mut self.tracks {
+            if tr.endpoint.is_some_and(|p| p.t < self.oldest) { tr.endpoint = None; }
+            while tr.feeds.front().is_some_and(|f| f.1 <= self.oldest) {
+                let (_, end, table) = tr.feeds.pop_front().expect("feed ends at or before oldest");
+                if end == self.oldest {
+                    tr.endpoint = Some(table.feed_point(end));
+                }
+            }
+        }
+    }
+}
+
 /// What a read of a coupling's window depends on beyond the reader (`Read::table`): the pipeline,
 /// the round's length, block 0's recorded ends of round and the rounds' start.
 struct Read<'a> {
@@ -989,6 +1160,31 @@ struct Read<'a> {
 }
 
 impl Read<'_> {
+    /// Last exporter time visible to this reader. Use the recorded round end so a helper
+    /// that has already exported another round cannot change this read.
+    fn cut(&self, m: u64, end: f64, delay: f64) -> f64 {
+        if !self.pipeline { return f64::INFINITY; }
+        let lag = (delay / self.round).round() as u64;
+        if lag == 0 { end } else { round_end(self.ends, self.start, m.saturating_sub(lag)) }
+    }
+
+    /// The inverse row is sampled at the far solver's knots. Only feed it if the
+    /// visible window spans the whole delayed interval.
+    fn gain_table(&self, w: &Window, t0: f64, end: f64, m: u64, delay: f64) -> Table {
+        if !end.is_finite() { return Table::empty(); }
+        let cut = self.cut(m, end, delay);
+        let past = w.t.partition_point(|&t| t <= cut);
+        let lo = t0 - delay;
+        if past == 0 { return Table::empty(); }
+        let (first, last) = (w.t[0], w.t[past - 1]);
+        // Shifting a shared endpoint into reader time can round onto that endpoint
+        // even when subtracting the delay rounds just outside the far window.
+        if (first > lo && first + delay > t0) || (last < end - delay && last + delay < end) {
+            return Table::empty();
+        }
+        w.table_range(w.read_from(lo).min(past - 1), past)
+    }
+
     /// What a reader of window `w` takes for round `m` from `t0` to `end` at `delay`: its points
     /// (through the exporter's end of the round read, in the pipeline), on the reader's `grid` its
     /// jumps split unless the read `lands`, and with `crossings_as_data` the exporter's crossings
@@ -996,17 +1192,8 @@ impl Read<'_> {
     /// holder's table this way, so the two read the same. O(the points read).
     #[allow(clippy::too_many_arguments)]
     fn table(&self, w: &Window, t0: f64, end: f64, m: u64, delay: f64, grid: f64, lands: bool, crossings_as_data: bool) -> (Table, u32) {
-        let mut points = if self.pipeline {
-            // In the pipeline an exporter may have run further: a read takes its points through its
-            // own end of the round read, this round's for a `Same` read, and for a read `l` rounds
-            // late block 0's recorded end of round m - l (which also covers shortened rounds and
-            // rounding).
-            let lag = (delay / self.round).round() as u64;
-            let cut = if lag == 0 { end } else { round_end(self.ends, self.start, m.saturating_sub(lag)) };
-            w.table_to(t0 - delay - grid, cut)
-        } else {
-            w.table(t0 - delay - grid)
-        };
+        let from = t0 - delay - grid;
+        let mut points = if self.pipeline { w.table_to(from, self.cut(m, end, delay)) } else { w.table(from) };
         let mut jumps = 0;
         if let Some((fed, n)) = points.split(grid, delay, t0, None, end, end).filter(|_| !lands) {
             jumps = n;
@@ -1238,7 +1425,7 @@ const CHAIN_FIRST: u64 = 8;
 const CHAIN_STALE: u64 = 64;
 
 /// A block's round as it ran (`Shadows`): its points' times, its exports point by point (in
-/// `Run::exports` order) and its own values point by point (in `Run::own` order).
+/// `Rounds::exports` order) and its own values point by point (in `Run::own` order).
 /// Its own crossings (`CROSSING`): how many, and the time of the last (minus infinity for none).
 #[derive(Clone)]
 struct Ran {
@@ -1417,12 +1604,12 @@ impl Tree {
             if !mb.feeds.is_empty() {
                 run.st.breaks_changed(&run.s);
             }
-            let exp0: Vec<f64> = run.exports.iter().map(|&l| run.s.x[l as usize]).collect();
+            let exp0 = run.exp0();
             let own0: Vec<f64> = run.own.iter().map(|&(l, _)| run.s.x[l as usize]).collect();
             run.round(end, true);
             let figures = run.failed.is_none().then(|| figures(run, t0, end, &exp0, &own0, &mb.ran, &mb.ranges, peak)).filter(|f| f.0.iter().all(|x| !x.is_nan()));
             failed = figures.is_none();
-            let n = run.exports.len();
+            let n = run.export_width();
             for &(w, j) in &mb.outs {
                 pass_on(&mut passed[w].1, &run.rec, n, j, true, edges, |_, _| {});
             }
@@ -1606,7 +1793,8 @@ fn figures(run: &Run, t0: f64, end: f64, exp0: &[f64], own0: &[f64], ran: &Ran, 
     let (span, rec) = ((end - t0).max(f64::MIN_POSITIVE), &run.rec);
     let n = exp0.len();
     let (mut exp_mean, mut exp_most) = (0.0f64, 0.0f64);
-    for (j, &v0) in exp0.iter().enumerate() {
+    // Gains travel in the records but only circuit exports are judged.
+    for (j, &v0) in exp0[..run.exports.len()].iter().enumerate() {
         let (area, most, _) = differ(t0, (v0, v0), &ran.t, &|p| ran.exp[p * n + j], &rec.t, &|p| rec.exp[p * n + j]);
         let range = ranges.get(j).map_or(0.0, |r| r.1 - r.0);
         let scale = if range > 0.0 { range } else { peak };
@@ -2100,7 +2288,7 @@ impl Shadow {
         if !feeds.is_empty() {
             run.st.breaks_changed(&run.s);
         }
-        let exp0: Vec<f64> = run.exports.iter().map(|&l| run.s.x[l as usize]).collect();
+        let exp0 = run.exp0();
         let own0: Vec<f64> = run.own.iter().map(|&(l, _)| run.s.x[l as usize]).collect();
         run.round(end, true);
         let figures = run.failed.is_none().then(|| figures(&run, t0, end, &exp0, &own0, &ran, &ranges, peak).0).filter(|f| f.iter().all(|x| !x.is_nan()));
@@ -2317,6 +2505,7 @@ struct Rec {
     /// Per point its own unknowns' values (`Run::own` order), its pins' currents and its exports.
     vals: Vec<f64>,
     pin_i: Vec<f64>,
+    /// One row per time, with the physical exports followed by the far block's gain columns.
     exp: Vec<f64>,
     /// Its edge points that carry the end of a source edge their jump ran over (`Accepted::edge_end`):
     /// the point and the end, in point order.
@@ -2449,6 +2638,55 @@ struct MergeFlight {
     rx: mpsc::Receiver<Option<MergeJob>>,
 }
 
+/// The far block's gain columns, in record order after the physical exports.
+/// One transposed solve per far node fills them after each accepted step, including in replays.
+/// The planner and circuit physics use only the physical exports.
+#[derive(Clone, Default)]
+struct GainExports {
+    nodes: Vec<u32>,
+    branches: Vec<u32>,
+    /// Indices in `nodes` and `branches` for each exported gain column.
+    entries: Vec<(usize, usize)>,
+    initial: Vec<f64>,
+    out: Vec<f64>,
+    /// One inverse row, ground-indexed.
+    z: Vec<f64>,
+}
+
+impl GainExports {
+    fn install(&mut self, node: u32, branch: u32, initial: f64) {
+        fn index(ids: &mut Vec<u32>, id: u32) -> usize {
+            ids.iter().position(|&v| v == id).unwrap_or_else(|| {
+                ids.push(id);
+                ids.len() - 1
+            })
+        }
+        let row = index(&mut self.nodes, node);
+        let col = index(&mut self.branches, branch);
+        self.entries.push((row, col));
+        self.initial.push(initial);
+        self.out.resize(self.nodes.len() * self.branches.len(), 0.0);
+    }
+
+    /// Fill every point emitted by one successful step from its returned factor.
+    fn finish_step(&mut self, s: &mut Solver, points: &mut [f64], width: usize) {
+        self.z.resize(s.n + 1, 0.0);
+        let nb = self.branches.len();
+        for (j, &node) in self.nodes.iter().enumerate() {
+            s.gain_row(node, &mut self.z);
+            for (i, &branch) in self.branches.iter().enumerate() {
+                self.out[j * nb + i] = self.z[branch as usize];
+            }
+        }
+        let first = width - self.entries.len();
+        for point in points.chunks_exact_mut(width) {
+            for (gain, &(row, col)) in point[first..].iter_mut().zip(&self.entries) {
+                *gain = self.out[row * self.branches.len() + col];
+            }
+        }
+    }
+}
+
 /// A block running: its solver beside its stepper, its map, its pins and its record.
 #[derive(Clone)]
 pub(crate) struct Run {
@@ -2463,6 +2701,7 @@ pub(crate) struct Run {
     pin_scratch: Vec<f64>,
     /// The local unknowns other blocks read, by its exports' order (`Rounds::exports`).
     exports: Vec<u32>,
+    gain_exports: Option<Box<GainExports>>,
     rec: Rec,
     /// Its wall a round, ns, smoothed: what orders it among its stage's (`Rounds::order`).
     cost: f64,
@@ -2497,7 +2736,7 @@ impl Run {
         let cost = 1e3 * own.len() as f64;
         let (changes, set) = (st.restarts.change, own.len());
         Run {
-            s, st, own, set, taps, pins: ids, pin_scratch: vec![0.0; pins], exports: Vec::new(), rec: Rec::default(), cost,
+            s, st, own, set, taps, pins: ids, pin_scratch: vec![0.0; pins], exports: Vec::new(), gain_exports: None, rec: Rec::default(), cost,
             first_ns: 0, first_n: 0, later_ns: 0, later_n: 0, worker_ns: 0, worker_rounds: 0, helper_ns: 0, helper_rounds: 0,
             changes, kink: false, edited: false, failed: None, shadow_take: false, shadow: None, hub: Vec::new(),
         }
@@ -2509,6 +2748,16 @@ impl Run {
     pub(crate) fn kept(old: Run, own: Vec<(u32, u32)>, taps: Taps, pins: usize) -> Run {
         let Run { s, st, kink, edited, .. } = old;
         Run { kink, edited, ..Run::new(s, st, own, taps, pins) }
+    }
+
+    fn export_width(&self) -> usize {
+        self.exports.len() + self.gain_exports.as_ref().map_or(0, |g| g.initial.len())
+    }
+
+    fn exp0(&self) -> Vec<f64> {
+        let mut values: Vec<_> = self.exports.iter().map(|&l| self.s.x[l as usize]).collect();
+        if let Some(g) = &self.gain_exports { values.extend_from_slice(&g.initial); }
+        values
     }
 
     /// One `Stepper::step` (at most to `t_end`), its points recorded; with hub reads (fed when
@@ -2529,8 +2778,10 @@ impl Run {
 
     /// One `Stepper::step`, its points recorded and, with `SCREEN`, the hub reads screened at each.
     fn step_with<const SCREEN: bool>(&mut self, t_end: f64) -> Result<(), SimDiag> {
-        let Run { s, st, own, taps, pins, pin_scratch, exports, rec, changes, kink, hub, .. } = self;
+        let width = self.export_width();
+        let Run { s, st, own, taps, pins, pin_scratch, exports, gain_exports, rec, changes, kink, hub, .. } = self;
         let with_pins = rec.pins;
+        let start = rec.exp.len();
         let now = st.restarts.change;
         let crossings = st.restarts.crossing;
         let stepped = st.step(s, t_end, &mut |sv: &Solver, a: &Accepted| {
@@ -2544,6 +2795,7 @@ impl Run {
             rec.flags.push((u8::from(a.event && !fed) * EVENT) | (u8::from(fed) * RELAYED) | (u8::from(fed_edge) * RELAYED_EDGE) | (u8::from(a.coarse) * COARSE) | (u8::from(jump) * JUMP));
             rec.vals.extend(own.iter().map(|&(l, _)| sv.x[l as usize]));
             rec.exp.extend(exports.iter().map(|&l| sv.x[l as usize]));
+            if let Some(g) = gain_exports.as_ref() { rec.exp.extend_from_slice(&g.initial); }
             if SCREEN {
                 HubRead::screen(hub, &sv.x, a.t);
             }
@@ -2552,6 +2804,11 @@ impl Run {
                 rec.pin_i.extend(pins.iter().map(|&p| pin_scratch[p as usize]));
             }
         });
+        if stepped.is_ok() && rec.exp.len() > start {
+            if let Some(g) = gain_exports {
+                g.finish_step(s, &mut rec.exp[start..], width);
+            }
+        }
         if st.restarts.crossing != crossings {
             if let Some(f) = rec.flags.last_mut() {
                 *f |= CROSSING;
@@ -2833,9 +3090,12 @@ pub(crate) struct Rounds {
     couplings: Vec<Coupling>,
     /// Each reader's delay in seconds, in the order of `Coupling::to`.
     delays: Vec<Vec<f64>>,
+    /// Only the live owner records here, as it feeds a tracked import.
+    echo_history: Option<Box<EchoHistory>>,
     windows: Vec<Window>,
-    /// Per block, the couplings it exports (its `Run::exports` order) and those it reads.
+    /// Per block, all window indices in record order (physical exports, then gains).
     exports: Vec<Vec<u32>>,
+    /// Physical imports only. Gain tables are fed alongside their echo histories.
     imports: Vec<Vec<u32>>,
     /// The open round's start and its end on the grid (`end_after`): block 0 steps no further.
     t0: f64,
@@ -2904,6 +3164,27 @@ impl Rounds {
                 r.st.restart(&r.s);
             }
         }
+        // A kept solver can still have a live table for an echo the new fit pruned.
+        if let Some((old, same)) = &carry {
+            for (k, previous) in same.iter().enumerate() {
+                let Some(previous) = previous else { continue };
+                for (_, name) in old.echoes.iter().filter(|(b, _)| *b as usize == *previous) {
+                    if plan.echoes.iter().any(|e| e.block as usize == k && &e.name == name) { continue; }
+                    let r = &mut runs[k];
+                    let empty = Arc::new(Table::empty());
+                    r.s.feed(name, empty.clone(), 0.0);
+                    r.s.feed(&format!("{name}#gain"), empty, 0.0);
+                    r.s.set_param(name, "g", 0.0);
+                    r.st.restart(&r.s);
+                }
+            }
+        }
+        for e in &plan.echoes {
+            let r = &mut runs[e.block as usize];
+            if echo_into(&mut r.s, e) {
+                r.st.restart(&r.s);
+            }
+        }
         for (g, shares) in &plan.sums {
             for &(b, l) in shares {
                 runs[b as usize].own.push((l, *g));
@@ -2916,7 +3197,7 @@ impl Rounds {
             pins0: vec![0.0; r.pins.len()], pins: false, cur: 0,
         }).collect();
         let (mut exports, mut imports) = (vec![Vec::new(); runs.len()], vec![Vec::new(); runs.len()]);
-        let mut windows = Vec::with_capacity(plan.couplings.len());
+        let mut windows = Vec::with_capacity(plan.couplings.len() + plan.gain_couplings.len());
         for (c, k) in plan.couplings.iter().enumerate() {
             let r = &mut runs[k.from.0 as usize];
             r.exports.push(k.from.1);
@@ -2930,6 +3211,25 @@ impl Rounds {
                 }
             }
         }
+        let exported: Vec<&Echo> = plan.echoes.iter().filter(|e| e.gain.is_some()).collect();
+        if exported.len() != plan.gain_couplings.len() || exported.iter().enumerate().any(|(i, e)| e.gain != Some(i as u32)) {
+            return Err(SimDiag::setup("round plan: each exported echo needs its own gain coupling, in echo order".into()));
+        }
+        for (gain, echo) in plan.gain_couplings.iter().zip(exported) {
+            if gain.of != echo.of || gain.to.0 != echo.block {
+                return Err(SimDiag::setup(format!("round plan: the gain for {} must follow its voltage into block {}", echo.name, echo.block)));
+            }
+            let (far, x) = plan.couplings[gain.of as usize].from;
+            let r = &mut runs[far as usize];
+            if !r.s.unknowns.get(gain.branch as usize).is_some_and(|u| u.kind == UnkKind::Current) {
+                return Err(SimDiag::setup(format!("round plan: the gain for {} needs an import branch in block {far}", echo.name)));
+            }
+            r.gain_exports.get_or_insert_with(Box::default).install(x, gain.branch, gain.initial);
+            exports[far as usize].push(windows.len() as u32);
+            let mut w = Window::default();
+            w.push(r.st.t(), gain.initial, false, false);
+            windows.push(w);
+        }
         let loops = runs.iter().enumerate().map(|(k, r)| {
             let reads: Vec<&str> = plan.couplings.iter().flat_map(|c| &c.to).filter(|t| t.0 as usize == k).map(|t| t.1.as_str()).collect();
             on_loop(&r.s, &reads, &r.exports, &plan.switches)
@@ -2941,7 +3241,7 @@ impl Rounds {
             close_points: 0, close_gap: [0; 3], close_same_block: 0, close_pairs: BTreeMap::new(),
             stop: f64::INFINITY,
         };
-        let delays = plan.couplings.iter().map(|k| k.to.iter().map(|&(to, _)| match k.lag {
+        let delays: Vec<Vec<f64>> = plan.couplings.iter().map(|k| k.to.iter().map(|&(to, _)| match k.lag {
             Lag::Same => 0.0,
             Lag::Round => round * plan.lag_rounds(k.from.0 as usize, to as usize, pipeline) as f64,
         }).collect()).collect();
@@ -2950,7 +3250,7 @@ impl Rounds {
         let voltage = plan.couplings.iter().map(|k| unknown(k).kind == UnkKind::Voltage).collect();
         let late_at = plan.couplings.iter().map(|k| k.to.iter().map(|&(to, _)| k.cut_of(to).and_then(|c| plan.cut_nodes.get(&c).cloned()).unwrap_or_else(|| unknown(k).name.clone())).collect()).collect();
         let readers = (0..runs.len() as u32).filter(|&b| imports[b as usize].iter().any(|&c| plan.couplings[c as usize].lag == Lag::Round)).collect();
-        let range = windows.iter().map(|w| (w.v[0], w.v[0])).collect();
+        let range = windows[..plan.couplings.len()].iter().map(|w| (w.v[0], w.v[0])).collect();
         let hub = Hub::new(&plan.ports, &runs);
         let mut rounds = Rounds {
             runs: runs.into_iter().map(|r| Some(Box::new(r))).collect(), done: vec![0; stages.len()], stages, slot,
@@ -2959,13 +3259,14 @@ impl Rounds {
             queue: VecDeque::new(), ctl_done: 0, flight: InFlight(None), ends: VecDeque::new(), start: t0, failed: None,
             round, shuffle: None, checks: None, posted: (0, false), packs_last: 0, pipeline, edges: false, hub_screen: false, own_bound: None,
             own: vec![false; plan.blocks.len()], grids: vec![0.0; plan.blocks.len()], plain: None, heard: Vec::new(), heard_by: vec![false; plan.blocks.len()].into(), n: 0,
+            echo_history: EchoHistory::new(plan, &delays, t0),
             couplings: plan.couplings.clone(), delays, windows, exports, imports, t0, end: t0,
             sums, cut: plan.clone(),
             loops, reprove: vec![false; plan.blocks.len()], marker: None, keep: None, sigs,
             hold: f64::INFINITY, breach: None, voltage, late_at, shadows: Shadows::new(readers, range, plan.chains.len()), hub,
         };
         if let Some((carry, same)) = carry {
-            let Carry { ctl_done, ends, start, windows, chains } = carry;
+            let Carry { ctl_done, ends, start, windows, chains, .. } = carry;
             // a chain tree whose born export, roots and members the plan keeps carries on its
             // counts: the first jumps are for a tree new to the run (Fable's chain-shadow answer)
             let old = |r: u32| same.get(r as usize).copied().flatten().map(|j| j as u32);
@@ -2979,9 +3280,9 @@ impl Rounds {
                     rounds.shadows.fresh = (rounds.shadows.fresh.0 + 1, rounds.shadows.fresh.1 - 1);
                 }
             }
-            for (c, k) in plan.couplings.iter().enumerate() {
-                let Some(j) = same.get(k.from.0 as usize).copied().flatten() else { continue };
-                if let Some((_, w)) = windows.iter().find(|(from, _)| *from == (j as u32, k.from.1)) {
+            for (c, (b, x, branch)) in plan.window_sources().enumerate() {
+                let Some(j) = same.get(b as usize).copied().flatten() else { continue };
+                if let Some((_, w)) = windows.iter().find(|(from, _)| *from == (j as u32, x, branch)) {
                     rounds.windows[c] = w.clone();
                 }
             }
@@ -3024,6 +3325,26 @@ impl Rounds {
         }).collect()
     }
 
+    /// Replay the far block's actual reads. A gap sends an empty table to clear the echo.
+    fn echo_tables(&self, b: usize, t0: f64, end: f64, m: u64) -> Vec<(String, Arc<Table>, f64)> {
+        let Some(h) = &self.echo_history else { return Vec::new() };
+        let Some(indices) = h.blocks.get(&b) else { return Vec::new() };
+        let read = Read { pipeline: self.pipeline, round: self.round, ends: &self.ends, start: self.start };
+        let mut feeds = Vec::with_capacity(2 * indices.len());
+        for &i in indices {
+            let tr = &h.tracks[i];
+            let table = if end.is_finite() { tr.table(t0, end) } else { Table::empty() };
+            let echo = &self.cut.echoes[i];
+            feeds.push((echo.name.clone(), Arc::new(table), tr.delay));
+            let Some(gi) = echo.gain.map(|g| g as usize) else { continue };
+            let gain = &self.cut.gain_couplings[gi];
+            let w = &self.windows[self.couplings.len() + gi];
+            let table = read.gain_table(w, t0, end, m, tr.delay);
+            feeds.push((gain.to.1.clone(), Arc::new(table), tr.delay));
+        }
+        feeds
+    }
+
     /// What block `b`'s feed for round `m` takes from the shadows before it reads: whether the round
     /// is run again (`shadow_wants`) and whether a long chain tree follows it (`Shadows::follow`).
     /// O(the rounds taken).
@@ -3044,6 +3365,7 @@ impl Rounds {
         // a block on its own bound follows its imports: their crossings are data to it
         let crossings_as_data = self.own[b];
         let ports = self.port_tables(b, t0, end, m);
+        let echoes = self.echo_tables(b, t0, end, m);
         let run = self.runs[b].as_deref_mut().expect("a block is fed in its place");
         // a split reads a sample further back: the knots of a jump's line before the round
         let grid = if self.edges { run.st.grid() } else { 0.0 };
@@ -3057,6 +3379,14 @@ impl Rounds {
         let mut splits = Vec::new();
         // a long tree's member in a round it follows keeps what the run fed it (`follows`)
         let mut fed = Vec::new();
+        for (name, table, delay) in echoes {
+            if !run.s.feed(&name, table.clone(), delay) {
+                refused.get_or_insert_with(|| name.clone());
+            }
+            if follows {
+                fed.push((name, delay, table));
+            }
+        }
         for &c in &self.imports[b] {
             let k = &self.couplings[c as usize];
             let mut table = None;
@@ -3075,6 +3405,15 @@ impl Rounds {
                 });
                 if !run.s.feed(name, table.clone(), delay) {
                     refused.get_or_insert_with(|| name.clone());
+                } else if let Some(h) = self.echo_history.as_mut() {
+                    h.record(b, c, t0, end, table);
+                    // The snapshot already has the feeds through mark_keep. Include later stages'
+                    // live reads up to the marked instant as those stages catch up.
+                    if let Some(keep) = self.keep.as_deref_mut().filter(|k| end <= k.t) {
+                        if let Some(snapshot) = keep.rounds.echo_history.as_mut() {
+                            snapshot.record(b, c, t0, end, table);
+                        }
+                    }
                 }
                 if self.hub_screen {
                     self.hub.read(&mut run.hub, b, name, table, delay);
@@ -3171,6 +3510,9 @@ impl Rounds {
     /// O(points).
     fn export(&mut self, b: usize, m: u64) {
         let run = self.runs[b].as_deref_mut().expect("a block exports in its place");
+        if let Some(h) = self.echo_history.as_mut() {
+            h.completed(b, run.st.t());
+        }
         let taken = run.shadow.take();
         if let Some(o) = self.shadows.open.iter_mut().find(|o| o.b as usize == b && o.m == m && o.ran.is_none()) {
             o.run = o.run.take().or(taken);
@@ -3179,7 +3521,7 @@ impl Rounds {
             // export a later stage joins to the round's tree included)
             if o.trees > 0 {
                 let from = o.t0 - self.round;
-                for &q in &self.exports[b] {
+                for &q in &self.exports[b][..run.exports.len()] {
                     if self.cut.chains.iter().any(|ch| ch.pairs.iter().any(|p| p.0 == q)) {
                         o.before.push((q, self.windows[q as usize].since(from)));
                     }
@@ -3189,10 +3531,18 @@ impl Rounds {
         if let Some(f) = self.shadows.follow.iter_mut().find(|f| f.b as usize == b && f.m == m && f.ran.is_none()) {
             f.ran = Some(Arc::new(Ran::of(&run.rec)));
         }
-        let (rec, n) = (&mut run.rec, run.exports.len());
+        let n = run.export_width();
+        let rec = &mut run.rec;
         let mut breach = None;
         for (j, &c) in self.exports[b].iter().enumerate() {
             let w = &mut self.windows[c as usize];
+            if j >= run.exports.len() {
+                let gain = &self.cut.gain_couplings[c as usize - self.couplings.len()];
+                // The same extra held knot as X when the physical export relays a short edge.
+                let relays = self.cut.lands.iter().any(|&(q, _)| q == gain.of);
+                pass_on(w, rec, n, j, relays, self.edges, |_, _| {});
+                continue;
+            }
             // a coupling the plan lands a jump through passes an imported event on
             let relays = self.cut.lands.iter().any(|&(q, _)| q == c);
             let from = w.t.last().copied().unwrap_or(f64::NEG_INFINITY);
@@ -3299,7 +3649,7 @@ impl Rounds {
                 for &(k, _) in &self.couplings[c as usize].to {
                     if !reach[k as usize] {
                         reach[k as usize] = true;
-                        todo.extend_from_slice(&self.exports[k as usize]);
+                        todo.extend(self.exports[k as usize].iter().copied().take_while(|&q| (q as usize) < self.couplings.len()));
                     }
                 }
             }
@@ -3391,6 +3741,13 @@ impl Rounds {
             }
         }
         self.cut.ports = ports.to_vec();
+        // same_cut includes the echo gains, so these are the renewing plan's gains too.
+        for e in &self.cut.echoes {
+            let b = self.runs[e.block as usize].as_deref_mut().expect("a block is in its place between rounds");
+            if echo_into(&mut b.s, e) {
+                b.st.restart(&b.s);
+            }
+        }
     }
 
     /// A plan that cuts the run as it runs (`runs_cut`) brings its proof, made from the run's
@@ -3460,9 +3817,10 @@ impl Rounds {
     /// Taken apart for a plan that cuts the run anew: what its rounds carry on (`Carry`) and the
     /// runs, in block order, every block in its place (`settle` first).
     pub(crate) fn into_parts(self) -> (Carry, Vec<Run>) {
-        let windows = self.couplings.iter().map(|k| k.from).zip(self.windows).collect();
+        let windows = self.cut.window_sources().zip(self.windows).collect();
+        let echoes = self.cut.echoes.iter().map(|e| (e.block, e.name.clone())).collect();
         let chains = self.cut.chains.iter().zip(self.shadows.seen).map(|(ch, seen)| (self.couplings[ch.born as usize].from, ch.roots.clone(), ch.members.clone(), seen)).collect();
-        let carry = Carry { ctl_done: self.ctl_done, ends: self.ends, start: self.start, windows, chains };
+        let carry = Carry { ctl_done: self.ctl_done, ends: self.ends, start: self.start, windows, chains, echoes };
         (carry, self.runs.into_iter().map(|r| *r.expect("a block is in its place between rounds")).collect())
     }
 
@@ -3647,7 +4005,7 @@ impl Rounds {
                 let table = Arc::new(points);
                 feeds.extend(k.to.iter().filter(|t| t.0 as usize == b).map(|t| (t.1.clone(), table.clone())));
             }
-            let ranges = self.exports[b].iter().map(|&c| self.shadows.range[c as usize]).collect();
+            let ranges = self.exports[b].iter().take(run.exports.len()).map(|&c| self.shadows.range[c as usize]).collect();
             let peak = if self.hold.is_finite() { self.hold / crate::livesim::HOLD } else { 1.0 };
             jobs.push(Shadow { b: id, m, burst, t0, run, feeds, ran, ranges, peak, bar: self.shadow_bar(b) });
         }
@@ -3892,7 +4250,7 @@ impl Rounds {
                 }
                 let outs = windows.iter().enumerate().filter(|(_, w)| self.couplings[w.0 as usize].from.0 == r)
                     .filter_map(|(w, x)| self.exports[r as usize].iter().position(|&c| c == x.0).map(|e| (w, e))).collect();
-                let ranges = self.exports[r as usize].iter().map(|&c| self.shadows.range[c as usize]).collect();
+                let ranges = self.exports[r as usize].iter().take(run.exports.len()).map(|&c| self.shadows.range[c as usize]).collect();
                 let mut later = Vec::with_capacity(long as usize);
                 for j in 1..=long {
                     match followed(&self.shadows.follow, r, m + j) {
@@ -4840,6 +5198,12 @@ impl Rounds {
     /// The rounds as they stand at a round start with every stage caught up, from block 0 as it
     /// is: the later stages' blocks to come (`pass_keep`), no work out, no merge side yet.
     fn skeleton(&self) -> Rounds {
+        let mut echo_history = self.echo_history.clone();
+        if let Some(h) = echo_history.as_mut() {
+            let end = self.ctl().st.t();
+            for tr in &mut h.tracks { tr.next = end - tr.delay; }
+            h.trim();
+        }
         Rounds {
             runs: self.runs.iter().enumerate().map(|(k, r)| if k == 0 { r.clone() } else { None }).collect(),
             id: self.id, side: None, pins: self.pins, merge_flight: InFlight(None), rows: MergeRows::default(),
@@ -4848,7 +5212,7 @@ impl Rounds {
             ends: self.ends.clone(), start: self.start, failed: None, round: self.round, shuffle: self.shuffle, checks: self.checks.clone(), posted: (0, false), packs_last: self.packs_last,
             pipeline: self.pipeline, edges: self.edges, hub_screen: self.hub_screen, own_bound: self.own_bound.clone(), own: self.own.clone(), grids: self.grids.clone(),
             plain: self.plain, heard: self.heard.clone(), heard_by: self.heard_by.clone(), n: self.n, couplings: self.couplings.clone(),
-            delays: self.delays.clone(), windows: self.windows.clone(), exports: self.exports.clone(),
+            delays: self.delays.clone(), echo_history, windows: self.windows.clone(), exports: self.exports.clone(),
             imports: self.imports.clone(), t0: self.t0, end: self.end, sums: self.sums.clone(), cut: self.cut.clone(),
             loops: self.loops.clone(), reprove: self.reprove.clone(), marker: self.marker.clone(), keep: None,
             sigs: self.sigs.clone(), hold: self.hold, breach: None, voltage: self.voltage.clone(), late_at: self.late_at.clone(),

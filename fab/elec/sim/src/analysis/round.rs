@@ -17,6 +17,18 @@
 //!   test picks which way is read in the same round: the one whose late read forces the smaller
 //!   error (the stiff side's `tau` against the soft side's `gain`). The other way is read one round
 //!   late.
+//!
+//!   An echo corrects a ghost's late far-node voltage `X(t-D)` as the local voltage `x_s(t)`
+//!   moves away from the value `u_far` the far block read. The ghost sees
+//!   `X(t-D) + g (x_s(t) - u_far(t-D))`. At each accepted step the far block exports `g`
+//!   from the inverse row for `X`, at the column of its voltage import's branch. The echo reads
+//!   that gain `D` late. A gap in the far block's read history or gain table clears the correction
+//!   for the round.
+//!   An echo the size screen would export at a reader whose own crossings set a pitch corrects a
+//!   cut that pitch hears. Once the plan passes its round map, such a cut's reader and far block
+//!   merge instead unless the far block is the plan's longest, where stepping at the reader's
+//!   crossings would land on the round (`merge_pitch_cuts`, Fable's Q22 option (c)); the plan is
+//!   then taken again from there.
 //! - Reading a branch current across islands cannot be a boundary voltage, and a same-round cycle
 //!   cannot be ordered: such islands merge, and the report says why.
 //! - Block 0 is the control island (every GPIO pad), alone at stage 0: nothing it reads is late.
@@ -82,7 +94,7 @@ use crate::analysis::partition::{hz, Land, PartOpts};
 use crate::circuit::{Boundary, BoundaryKind, SimCircuit};
 use crate::newton::{SimDiag, Solver};
 use crate::num::C64;
-use crate::rounds::{fan_out, flipped, hold_switches, lag_rounds, seed_from, slot_of, switches, Block, CarriedPlan, CarryRefused, Chain, Coupling, Fanned, Helpers, HolderPort, Lag, Planner, RoundPlan, Unit, Warm};
+use crate::rounds::{fan_out, flipped, hold_switches, lag_rounds, seed_from, slot_of, switches, Block, CarriedPlan, CarryRefused, Chain, Coupling, Echo, Fanned, GainCoupling, Helpers, HolderPort, Lag, Planner, RoundPlan, Unit, Warm};
 use crate::sparse::Layout;
 use crate::stamp::{EvalCx, Stamps, UnkKind};
 use std::cell::RefCell;
@@ -541,7 +553,10 @@ fn plan_in_states(ckt: &SimCircuit, whole: &Solver, t: f64, opts: &PartOpts, cac
     let mut groups: Vec<Vec<usize>> = Vec::new();
     type ShapeKey = (Vec<usize>, Option<usize>, Vec<(usize, usize)>);
     let mut proven: Option<(ShapeKey, Built, RoundMap, RoundProof)> = None;
-    let (built, taken, proof) = loop {
+    // the plan-time test of each import (A-K1 revisit) on each plan that passes its map, which the
+    // pitch rule reads (`merge_pitch_cuts`)
+    let mut table_ms = 0.0;
+    let (built, taken, proof, table, relay) = loop {
         let (placed, stages) = placed_stages(whole, &devs, &island, &cuts, &mut root, zero, &h, &mut log);
         if stages.len() < 2 {
             let Some((r, z, n, j)) = settled.take() else { return Ok(None) };
@@ -611,7 +626,14 @@ fn plan_in_states(ckt: &SimCircuit, whole: &Solver, t: f64, opts: &PartOpts, cac
         if proven.as_ref().is_some_and(|(key, ..)| *key == shape_key(&mut root)) {
             let (_, built, taken, proof) = proven.take().expect("this shape passed");
             map.states = taken.states;
-            break (built, taken, proof);
+            let table_start = Instant::now();
+            let (table, relay) = charge_hold(&built, whole, &others, t, 0.5 / o.fmax, &o, &own, cache, key);
+            table_ms += table_start.elapsed().as_secs_f64() * 1e3;
+            if merge_pitch_cuts(t, 0.5 / o.fmax, &mut root, &h, &built, &relay, &mut log) {
+                settled = None;
+                continue;
+            }
+            break (built, taken, proof, table, relay);
         }
         let mut built = build(ckt, whole, t, &cuts, &devs, &island, &mut root, &placed, &stages)?;
         // the blocks are built from the circuit as lowered: the values set since, as the run has them
@@ -632,7 +654,7 @@ fn plan_in_states(ckt: &SimCircuit, whole: &Solver, t: f64, opts: &PartOpts, cac
         let (present, present_failed, proof) = round_map(&built, t, &points, o.fmin / 100.0, &h, !keyed, pool)?;
         map.maps += 1;
         let (mut taken, mut failed) = if keyed {
-            let (mut taken, failed) = key_maps(&built, whole, &others, &points, o.fmin / 100.0, &h, if in_force.is_some_and(|p| p.same_cut(&built.plan)) { KEEP } else { 1.0 }, pool, &mut map)?;
+            let (mut taken, failed) = key_maps(&built, whole, &others, &points, o.fmin / 100.0, &h, if in_force.is_some_and(|p| p.same_partition(&built.plan)) { KEEP } else { 1.0 }, pool, &mut map)?;
             taken.include_above(&present, "the present state");
             let (hub, ordinary) = (present.wrong.0 / o.hub_tol, present.wrong_ordinary.0 / o.cut_tol);
             taken.present = if hub >= ordinary { (hub, present.wrong.1.clone()) } else { (ordinary, format!("{}, through ordinary late values", present.wrong_ordinary.1)) };
@@ -717,14 +739,19 @@ fn plan_in_states(ckt: &SimCircuit, whole: &Solver, t: f64, opts: &PartOpts, cac
             ahead = true;
             continue;
         }
-        break (built, taken, proof);
+        let table_start = Instant::now();
+        let (table, relay) = charge_hold(&built, whole, &others, t, 0.5 / o.fmax, &o, &own, cache, key);
+        table_ms += table_start.elapsed().as_secs_f64() * 1e3;
+        // a pitch reader's echo the screen would export: its cut merges where that is estimated
+        // no slower, and the settled plan stands (a later failure merges its pair)
+        if merge_pitch_cuts(t, 0.5 / o.fmax, &mut root, &h, &built, &relay, &mut log) {
+            (settled, proven) = (None, None);
+            continue;
+        }
+        break (built, taken, proof, table, relay);
     };
     map = RoundMap { merges: map.merges, maps: map.maps, ms: map.ms, joins: map.joins, reweighed: map.reweighed, anomalies: map.anomalies,
         states: map.states, key_maps: map.key_maps, kept: map.kept, guard_merges: map.guard_merges, ..taken };
-    // the plan-time test of each import (A-K1 revisit): which land, which split
-    let table_start = Instant::now();
-    let (table, relay) = charge_hold(&built, whole, &others, t, 0.5 / o.fmax, &o, &own, cache, key);
-    let table_ms = table_start.elapsed().as_secs_f64() * 1e3;
     let total = start.elapsed().as_secs_f64() * 1e3;
     let mut report = report(&h, &built, &cuts, &log, &map, [held_ms, total - held_ms - map.ms - table_ms, map.ms, table_ms], &states_line, &table);
     report.push_str(&charge_hold_report(&built, &table, &relay));
@@ -732,7 +759,7 @@ fn plan_in_states(ckt: &SimCircuit, whole: &Solver, t: f64, opts: &PartOpts, cac
     let trees = chains(&built.plan, &built.labels, &table, &relay.steps);
     let born_late = table.iter().filter(|x| x.jumps && !x.lands && built.plan.couplings[x.coupling].lag != Lag::Same).count();
     report.push_str(&chains_report(&built, born_late, &trees));
-    let Built { mut plan, solvers, .. } = built;
+    let Built { mut plan, mut solvers, .. } = built;
     // an import whose jump would be held where its reader charges fast lands (A-K1), and every
     // pair before it on the jump's path: its jumps are not split, and pass on as events
     plan.lands = table.iter().filter(|x| x.lands).map(|x| (x.coupling as u32, x.reader as u32)).collect();
@@ -743,6 +770,7 @@ fn plan_in_states(ckt: &SimCircuit, whole: &Solver, t: f64, opts: &PartOpts, cac
     plan.hub_tol = Some(proof.hub_tol());
     plan.proof = Some(Arc::new(proof));
     name_cuts(&mut plan, &h, &cuts);
+    fit_echoes(&mut plan, &mut solvers, &relay, &mut report);
     // a plan made in the key's states: the next with the key pays no miss, and its cut is kept to
     // build again at other part values
     others.planned.store(true, std::sync::atomic::Ordering::Release);
@@ -829,7 +857,7 @@ pub fn build_carried(ckt: &SimCircuit, whole: &Solver, t: f64, opts: &PartOpts, 
     }
     map.maps += 1;
     map.ms = start.elapsed().as_secs_f64() * 1e3;
-    let Built { mut plan, solvers, .. } = built;
+    let Built { mut plan, mut solvers, .. } = built;
     plan.late_tol = proof.late_tol();
     plan.hub_tol = Some(proof.hub_tol());
     plan.proof = Some(Arc::new(proof));
@@ -841,6 +869,7 @@ pub fn build_carried(ckt: &SimCircuit, whole: &Solver, t: f64, opts: &PartOpts, 
     for line in &fits {
         let _ = writeln!(report, "  {line}");
     }
+    fit_echoes(&mut plan, &mut solvers, &carry.relay, &mut report);
     Ok(Carried::Plan(Box::new(BlockPlan { plan, solvers, map, report, held: h.clone(), tested: carry.tested.clone(), relay: carry.relay.clone(), carry: None })))
 }
 
@@ -1263,6 +1292,25 @@ fn build(ckt: &SimCircuit, whole: &Solver, t: f64, cuts: &[Cut], devs: &[Dev], i
     }
     let name_of = |u: u32| whole.unknowns[u as usize].name.clone();
     let names: Vec<String> = order.iter().map(|&r| name_of(first(r, root) as u32)).collect();
+    // One coupling per exported voltage, read on time only when every importer runs later.
+    // Echoes use these indices before the solvers supply the exporter-local unknowns.
+    let mut by_export: BTreeMap<u32, (Coupling, String)> = BTreeMap::new();
+    for (k, imp) in imports.iter().enumerate() {
+        for (&u, &cut) in imp {
+            let from = owner[u as usize];
+            let (coupling, _) = by_export.entry(u).or_insert_with(|| (Coupling { from: (from as u32, 0), to: Vec::new(), lag: Lag::Same, cuts: Vec::new(), rho: 0.0 }, name_of(u)));
+            coupling.to.push((k as u32, format!("{}#in", name_of(u))));
+            // each reader across its own cut: one value's readers can each have one
+            if let Some(c) = cut {
+                coupling.cuts.push((k as u32, c));
+                coupling.rho = coupling.rho.max(cuts[c as usize].rho);
+            }
+            if stages[&order[from]] >= stages[&order[k]] {
+                coupling.lag = Lag::Round;
+            }
+        }
+    }
+    let mut echoes = Vec::new();
     let mut subs = Vec::with_capacity(order.len());
     let mut ghosts: BTreeMap<String, Vec<(u32, String)>> = BTreeMap::new();
     for k in 0..order.len() {
@@ -1287,6 +1335,23 @@ fn build(ckt: &SimCircuit, whole: &Solver, t: f64, cuts: &[Cut], devs: &[Dev], i
             let name = name_of(u);
             let node = sub.node(&name);
             sub.devices.boundary.push(Boundary { name: format!("{name}#in"), node, kind: BoundaryKind::Voltage, v0: whole.x[u as usize] });
+        }
+        if !ghosts_of[k].is_empty() {
+            let far: BTreeSet<u32> = ghosts_of[k].iter().flat_map(|&d| devs[d].loaded.iter().copied())
+                .filter(|u| imports[k].contains_key(u)).collect();
+            // The voltage couplings come first in this order, followed by the hub returns.
+            for (of, (&f, (back, far_name))) in by_export.iter().enumerate() {
+                if back.lag == Lag::Same || !far.contains(&f) || !back.to.iter().any(|to| to.0 as usize == k) { continue; }
+                let input = format!("{far_name}#in");
+                let boundary = sub.devices.boundary.iter().position(|b| b.name == input && b.kind == BoundaryKind::Voltage).expect("ghost imports its far node");
+                for (q, (&u, (c, own))) in by_export.iter().enumerate() {
+                    if c.from.0 as usize != k || c.lag != Lag::Same || !c.to.iter().any(|to| to.0 == back.from.0) { continue; }
+                    let node = sub.node(own);
+                    let name = format!("{far_name}#echo{node}");
+                    sub.devices.boundary.push(Boundary { name: name.clone(), node, kind: BoundaryKind::Echo { of: boundary as u32 }, v0: whole.x[u as usize] });
+                    echoes.push(Echo { block: k as u32, name, of: of as u32, coupling: q as u32, g: 0.0, gain: None });
+                }
+            }
         }
         subs.push(sub);
     }
@@ -1328,28 +1393,17 @@ fn build(ckt: &SimCircuit, whole: &Solver, t: f64, cuts: &[Cut], devs: &[Dev], i
             subs[k].devices.boundary.push(Boundary { name: format!("{name}#ret{j}"), node, kind: BoundaryKind::Current, v0 });
             return_from.push((j, br, format!("{name}#ret{j}"), c));
         }
+        // Append the gain feeds after the physical boundaries so their instance indices stay fixed.
+        let boundaries = &mut subs[k].devices.boundary;
+        let gains: Vec<_> = boundaries.iter().enumerate().filter(|(_, b)| matches!(b.kind, BoundaryKind::Echo { .. }))
+            .map(|(i, b)| Boundary { name: format!("{}#gain", b.name), node: 0, kind: BoundaryKind::EchoGain { echo: i as u32 }, v0: 0.0 }).collect();
+        boundaries.extend(gains);
         solvers[k] = Some(make(k, &subs[k], &mut owns)?);
     }
     let solvers: Vec<Solver> = solvers.into_iter().map(|s| s.expect("every block built")).collect();
     let blocks: Vec<Block> = order.iter().enumerate().map(|(k, r)| Block { name: names[k].clone(), stage: stages[r], own: std::mem::take(&mut owns[k]) }).collect();
-    // couplings: one per exported unknown, to every block that imports it; read in the same round
-    // only when every importer runs at a later stage
-    let mut by_export: BTreeMap<u32, (Coupling, String)> = BTreeMap::new();
-    for (k, imp) in imports.iter().enumerate() {
-        for (&u, &cut) in imp {
-            let from = owner[u as usize];
-            let local = solvers[from].unknown(&name_of(u)).unwrap_or(0);
-            let (coupling, _) = by_export.entry(u).or_insert_with(|| (Coupling { from: (from as u32, local), to: Vec::new(), lag: Lag::Same, cuts: Vec::new(), rho: 0.0 }, name_of(u)));
-            coupling.to.push((k as u32, format!("{}#in", name_of(u))));
-            // each reader across its own cut: one value's readers can each have one
-            if let Some(c) = cut {
-                coupling.cuts.push((k as u32, c));
-                coupling.rho = coupling.rho.max(cuts[c as usize].rho);
-            }
-            if blocks[from].stage >= blocks[k].stage {
-                coupling.lag = Lag::Round;
-            }
-        }
+    for (&u, (coupling, _)) in &mut by_export {
+        coupling.from.1 = solvers[coupling.from.0 as usize].unknown(&name_of(u)).unwrap_or(0);
     }
     // the late values, and which are currents returned in the hub form
     let (mut couplings, mut labels): (Vec<Coupling>, Vec<String>) = by_export.into_values().unzip();
@@ -1378,18 +1432,18 @@ fn build(ckt: &SimCircuit, whole: &Solver, t: f64, cuts: &[Cut], devs: &[Dev], i
             sums.push((u, shares));
         }
     }
-    let bounds = subs.iter().zip(&solvers).map(|(sub, s)| sub.devices.boundary.iter().map(|b| Bound {
+    let bounds = subs.iter().zip(&solvers).map(|(sub, s)| sub.devices.boundary.iter().filter(|b| !matches!(b.kind, BoundaryKind::EchoGain { .. })).map(|b| Bound {
         name: b.name.clone(),
         kind: b.kind,
         node: s.unknown(&sub.nodes[b.node as usize].name).unwrap_or(0),
         branch: match b.kind {
             BoundaryKind::Voltage => s.unknown(&format!("{}#branch", b.name)).unwrap_or(0),
             BoundaryKind::Port { of } => s.unknown(&format!("{}#branch", sub.devices.boundary[of as usize].name)).unwrap_or(0),
-            BoundaryKind::Current => 0,
+            BoundaryKind::Current | BoundaryKind::Echo { .. } | BoundaryKind::EchoGain { .. } => 0,
         },
         w: if matches!(b.kind, BoundaryKind::Port { .. }) { s.unknown(&format!("{}#w", b.name)).unwrap_or(0) } else { 0 },
     }).collect()).collect();
-    Ok(Built { plan: RoundPlan { blocks, couplings, sums, ghosts, switches: Vec::new(), proof: None, late_tol: Vec::new(), hub_tol: None, unpipelined: Vec::new(), cuts: Vec::new(), cut_nodes: BTreeMap::new(), lands: Vec::new(), chains: Vec::new(), ports: plan_ports }, solvers, roots: order, bounds, hub, labels })
+    Ok(Built { plan: RoundPlan { blocks, couplings, sums, ghosts, echoes, gain_couplings: Vec::new(), switches: Vec::new(), proof: None, late_tol: Vec::new(), hub_tol: None, unpipelined: Vec::new(), cuts: Vec::new(), cut_nodes: BTreeMap::new(), lands: Vec::new(), chains: Vec::new(), ports: plan_ports }, solvers, roots: order, bounds, hub, labels })
 }
 
 /// The round map's points: the held step's band, then the matrix a step at the band's top solves
@@ -1578,6 +1632,198 @@ fn round_map(b: &Built, t: f64, points: &[(C64, String)], dc_alt: f64, h: &Held,
 /// is fitted over: there it takes at least nine tenths of every late entry of the holder's returns
 /// (`fit_ports`).
 const PORT_FIT: f64 = 0.1;
+
+/// A static echo's bar in a reader with switches of the circuit's own (it sets a pitch), as a
+/// share of `cut_tol`: the pitch proof's 0.002 c at the scale drum16 measured, where its hats'
+/// mid-range static echoes, 2.07e-5 summed at an oscillator, move the pitch about 0.03 c. Too
+/// tight only exports more gain rows, which costs speed and never accuracy.
+pub const ECHO_PITCH_SHARE: f64 = 1.0 / 2000.0;
+
+/// The bar a reader's static echoes are judged against together (`screen_echoes`): `cut_tol`,
+/// or `ECHO_PITCH_SHARE` of it where the reader holds a switch of the circuit's own.
+pub fn echo_bar(cut_tol: f64, crossings: bool) -> f64 {
+    if crossings { cut_tol * ECHO_PITCH_SHARE } else { cut_tol }
+}
+
+/// The size screen (Fable's Q22 follow-up 2): per echo its reader, its bar (`echo_bar`) and its
+/// size, `(g_hi - g_lo) / 2 x S`: what a mid-range constant gain can leave wrong at the ghost's far
+/// node, per volt of the followed export's swing, times `S`, the reader's own export's response to
+/// that node. Per reader, from the smallest up, an echo is static while the sizes taken stay under
+/// the reader's bar with it, else exported. A constant gain is size 0, always static. In order of
+/// `sizes`; O(echoes log echoes).
+pub fn screen_echoes(sizes: &[(u32, f64, f64)]) -> Vec<bool> {
+    let mut order: Vec<usize> = (0..sizes.len()).collect();
+    order.sort_by(|&a, &b| sizes[a].0.cmp(&sizes[b].0).then(sizes[a].2.total_cmp(&sizes[b].2)).then(a.cmp(&b)));
+    let mut out = vec![false; sizes.len()];
+    let (mut reader, mut taken) = (None, 0.0);
+    for i in order {
+        let (r, bar, size) = sizes[i];
+        if reader != Some(r) {
+            (reader, taken) = (Some(r), 0.0);
+        }
+        if taken + size <= bar {
+            taken += size;
+            out[i] = true;
+        }
+    }
+    out
+}
+
+/// One echo as the size screen judges it (`screen`): its index in `RoundPlan::echoes`, its gain's
+/// range over the plan's states, its reader's bar and its size, and whether it is static.
+struct Screened {
+    echo: usize,
+    r: EchoResponse,
+    bar: f64,
+    size: f64,
+    stat: bool,
+}
+
+/// The size screen (`screen_echoes`) on `plan`'s echoes from the import tests' figures (`Relay`):
+/// an echo whose gain stays under 1e-3 in every state is dropped, and one with no reader
+/// response is exported. In the order of `plan.echoes`.
+fn screen(plan: &RoundPlan, relay: &Relay) -> Vec<Screened> {
+    let mut kept = Vec::new();
+    for (i, e) in plan.echoes.iter().enumerate() {
+        let (q, of) = (e.coupling as usize, e.of as usize);
+        let far = plan.couplings[of].from.0 as usize;
+        let r = relay.echo_responses.get(&(q, far, of)).copied().unwrap_or_default();
+        // Even a zero static fit can have an appreciable gain in another state.
+        if r.min.abs().max(r.max.abs()) < 1e-3 {
+            continue;
+        }
+        let sense = relay.echo_sense.get(&(of, e.block as usize, q)).copied();
+        let (bar, size) = match sense {
+            Some((s, bar)) => (bar, 0.5 * (r.max - r.min).abs() * s.min.abs().max(s.max.abs())),
+            None => (0.0, f64::INFINITY),
+        };
+        kept.push((i, r, bar, size));
+    }
+    let sizes: Vec<(u32, f64, f64)> = kept.iter().map(|&(i, _, bar, size)| (plan.echoes[i].block, bar, size)).collect();
+    kept.into_iter().zip(screen_echoes(&sizes)).map(|((echo, r, bar, size), stat)| Screened { echo, r, bar, size, stat }).collect()
+}
+
+/// Install each ghost's gain from its own export through the far reader to its late import, and
+/// screen it (`screen`): a static echo keeps the middle of its gain's range over the plan's
+/// states, with no export and no solve; an exported one is fed the far block's gain at each step,
+/// and the fixed start's until its first feed.
+fn fit_echoes(plan: &mut RoundPlan, solvers: &mut [Solver], relay: &Relay, report: &mut String) {
+    let screened = screen(plan, relay);
+    let mut echoes: Vec<Option<Echo>> = std::mem::take(&mut plan.echoes).into_iter().map(Some).collect();
+    for Screened { echo, r, bar, size, stat } in screened {
+        let mut e = echoes[echo].take().expect("each echo is screened once");
+        let (k, of, q) = (e.block as usize, e.of as usize, e.coupling as usize);
+        let back = &plan.couplings[of];
+        let far = back.from.0 as usize;
+        let node = &solvers[k].unknowns[plan.couplings[q].from.1 as usize].name;
+        let (_, input) = back.to.iter().find(|to| to.0 == e.block).expect("echo corrects its own import");
+        let lag = plan.lag_rounds(far, k, true);
+        let how = if stat { "static" } else { "exported" };
+        let judged = if size.is_finite() { format!("size {size:.1e} against {bar:.0e}") } else { "no reader response".to_string() };
+        let _ = writeln!(report, "  {} on {input} in block {k} follows {node} with g {:.3e}..{:.3e} over {} states (fixed start {:.3e}), {judged}: {how}, read {lag} rounds late",
+            e.name, r.min, r.max, r.states, r.static_g);
+        e.g = if stat { 0.5 * (r.min + r.max) } else { r.static_g };
+        if e.g != 0.0 {
+            solvers[k].set_param(&e.name, "g", e.g);
+        }
+        if stat {
+            solvers[k].set_param(&e.name, "exported", 0.0);
+        } else {
+            let (_, boundary) = plan.couplings[q].to.iter().find(|to| to.0 as usize == far).expect("echo follows an import of the far block");
+            let branch = solvers[far].unknown(&format!("{boundary}#branch")).expect("voltage import has a branch row");
+            e.gain = Some(plan.gain_couplings.len() as u32);
+            plan.gain_couplings.push(GainCoupling { of: e.of, branch, to: (e.block, format!("{}#gain", e.name)), initial: e.g });
+        }
+        plan.echoes.push(e);
+    }
+}
+
+/// The pitch rule (Fable's Q22 option (c)), on a plan `b` that passed its round map: an echo the
+/// size screen would export (`screen`) at a reader holding a switch of the circuit's own, whose
+/// crossings set a pitch (`Relay::switching`), corrects a cut that pitch hears, so its reader's
+/// and its far block's islands merge instead, unless a far block it would join is the plan's
+/// longest (`off_the_pole`, on each block's factor work, `block_work`). A merge makes the far
+/// block step at the pitch reader's crossings, which no static price sees; on the longest block
+/// that lands directly on the round, and off it the stages the merge saves absorb it. The echoes
+/// group by the blocks they would join, and each group merges into `root` or stays; `log` says
+/// which and why. Whether any merged. O(echoes + each block's factor).
+fn merge_pitch_cuts(t: f64, h_step: f64, root: &mut [usize], h: &Held, b: &Built, relay: &Relay, log: &mut Vec<String>) -> bool {
+    let nb = b.plan.blocks.len();
+    let mut group: Vec<usize> = (0..nb).collect();
+    let (mut count, mut far_of) = (vec![0usize; nb], vec![false; nb]);
+    for s in screen(&b.plan, relay).iter().filter(|s| !s.stat) {
+        let e = &b.plan.echoes[s.echo];
+        let (k, far) = (e.block as usize, b.plan.couplings[e.of as usize].from.0 as usize);
+        if !relay.switching.get(k).copied().unwrap_or(false) {
+            continue;
+        }
+        let (x, y) = (find(&mut group, k), find(&mut group, far));
+        group[x.max(y)] = x.min(y);
+        count[k] += 1;
+        far_of[far] = true;
+    }
+    // per group (by its smallest block): its blocks, its pitch readers, their exported echoes and
+    // the far blocks they follow
+    let mut groups: BTreeMap<usize, (Vec<usize>, Vec<usize>, usize, Vec<usize>)> = BTreeMap::new();
+    for k in 0..nb {
+        let e = groups.entry(find(&mut group, k)).or_default();
+        e.0.push(k);
+        if count[k] > 0 {
+            e.1.push(k);
+            e.2 += count[k];
+        }
+        if far_of[k] {
+            e.3.push(k);
+        }
+    }
+    groups.retain(|_, g| g.0.len() > 1);
+    if groups.is_empty() {
+        return false;
+    }
+    let Some(prices) = b.solvers.iter().map(|s| block_work(s, t, h_step)).collect::<Option<Vec<usize>>>() else {
+        log.push("the pitch rule keeps its echoes: a block of the plan has no factor at its state".into());
+        return false;
+    };
+    let pole = (0..nb).max_by_key(|&k| prices[k]).expect("a plan has blocks");
+    let named = |ks: &[usize]| ks.iter().map(|&k| format!("{} {}", b.plan.blocks[k].name, prices[k])).collect::<Vec<_>>().join(", ");
+    let mut any = false;
+    for (blocks, pitch, echoes, far) in groups.into_values() {
+        let what = format!("{echoes} echoes the size screen would export at {} (whose crossings set a pitch), following {}", named(&pitch), named(&far));
+        let longest = format!("{} {} multiply-subtracts a refactor and a solve", b.plan.blocks[pole].name, prices[pole]);
+        if off_the_pole(&prices, &far) {
+            log.push(format!("{what}: merged, off the plan's longest block ({longest})"));
+            for w in blocks.windows(2) {
+                merge(root, b.roots[w[0]], b.roots[w[1]], "the pitch rule, as above", h, log);
+            }
+            any = true;
+        } else {
+            log.push(format!("{what}, stay: a far block is the plan's longest ({longest}), where stepping at their crossings lands on the round"));
+        }
+    }
+    any
+}
+
+/// The pitch rule's guard (`merge_pitch_cuts`): a pitch reader's cut merges unless one of the far
+/// blocks it would join (`far`, indices into `prices`, each block's price) is the plan's longest
+/// block, ties included. O(blocks).
+pub fn off_the_pole(prices: &[usize], far: &[usize]) -> bool {
+    let longest = prices.iter().copied().max().unwrap_or(0);
+    far.iter().all(|&k| prices[k] < longest)
+}
+
+/// A built block's price (`merge_pitch_cuts`): the multiply-subtracts its step
+/// matrix (trapezoidal at `h`, linearised at its state at `t`) takes to refactor and solve once
+/// (`SparseLu::work`), or a dense LU's `n^3 / 3 + n^2`. None when the matrix does not factor.
+fn block_work(s: &Solver, t: f64, h: f64) -> Option<usize> {
+    let (g, c, _) = linearise(s, t);
+    let a: Vec<f64> = g.iter().zip(&c).map(|(g, c)| g + 2.0 / h * c).collect();
+    let mut lu = s.layout.lu::<f64>();
+    lu.factor(&a).ok()?;
+    Some(match lu.work() {
+        Some((_, refactor, solve)) => refactor + solve,
+        None => s.n.pow(3) / 3 + s.n * s.n,
+    })
+}
 
 /// Fits each holder port of `b` (`HolderPort`) to its holder's driving-point impedance at the
 /// node, over the map's band and the step's matrix (`fit_port`), and sets it in the port's block
@@ -1805,12 +2051,13 @@ impl Seedable {
     }
 }
 
-/// The hash of a plan's structure as built, before its proof: its blocks, couplings, sums, ghosts
-/// and unpipelined stages (`Others::maps`).
+/// The fields populated by build, stage placement and port fitting, before the proof.
+/// The gain transports attached to a finished plan have no part in shape reuse.
 fn structure_of(plan: &RoundPlan) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    format!("{plan:?}").hash(&mut h);
+    let shape = (&plan.blocks, &plan.couplings, &plan.sums, &plan.ghosts, &plan.unpipelined, &plan.ports, &plan.echoes);
+    format!("{shape:?}").hash(&mut h);
     h.finish()
 }
 
@@ -2288,6 +2535,7 @@ impl Shape {
                         x[bound.w as usize] = C64::new(-rb, 0.0);
                     }
                     (BoundaryKind::Port { .. }, None) => {}
+                    (BoundaryKind::Echo { .. } | BoundaryKind::EchoGain { .. }, _) => return None,
                     (BoundaryKind::Current, _) => x[bound.node as usize] = C64::new(1.0, 0.0),
                 }
                 lu.solve(&mut x[1..]);
@@ -2624,6 +2872,14 @@ pub struct ChargeHold {
 #[derive(Clone, Debug, Default)]
 pub struct Relay {
     pub transfers: Vec<(usize, usize, usize, f64)>,
+    /// Echo candidates' signed responses, keyed by (input coupling, far reader, output coupling).
+    pub echo_responses: BTreeMap<(usize, usize, usize), EchoResponse>,
+    /// Each echo's reader: its own export's signed response to the ghost's import, keyed by (ghost
+    /// coupling, reader, followed export), and the reader's bar for its static echoes (`echo_bar`).
+    pub echo_sense: BTreeMap<(usize, usize, usize), (EchoResponse, f64)>,
+    /// Per block: whether it holds a switch of the circuit's own, whose crossings set a pitch
+    /// (`echo_bar`, `merge_pitch_cuts`).
+    pub switching: Vec<bool>,
     pub followed: usize,
     pub cut: usize,
     pub blocks: usize,
@@ -2947,7 +3203,28 @@ fn charge_hold(b: &Built, whole: &Solver, others: &Others, t: f64, h: f64, o: &P
             }
         }
     }
+    // A ghost can follow a block that no born jump reached. Rehearse it for the echoes
+    // after the landing decisions, reusing the test wherever the relay already made it.
+    for e in &b.plan.echoes {
+        let (q, of) = (e.coupling as usize, e.of as usize);
+        let r = b.plan.couplings[of].from.0 as usize;
+        let x = tested[r].get_or_insert_with(|| test_block(b, whole, others, t, h, r, &imports[r], &exports[r], cache, key));
+        let i = imports[r].iter().position(|&(_, c)| c == q).expect("echo follows a voltage import");
+        let j = exports[r].iter().position(|&(c, _)| c == of).expect("echo corrects a voltage export");
+        relay.echo_responses.insert((q, r, of), x.table.gains[i][j]);
+    }
+    // and each echo's reader, for the size screen: its own export's response to its ghost's import
+    for e in &b.plan.echoes {
+        let (q, of, k) = (e.coupling as usize, e.of as usize, e.block as usize);
+        let x = tested[k].get_or_insert_with(|| test_block(b, whole, others, t, h, k, &imports[k], &exports[k], cache, key));
+        let i = imports[k].iter().position(|&(_, c)| c == of);
+        let j = exports[k].iter().position(|&(c, _)| c == q);
+        if let Some(g) = i.zip(j).and_then(|(i, j)| x.table.gains.get(i)?.get(j)) {
+            relay.echo_sense.insert((of, k, q), (*g, echo_bar(o.cut_tol, switching[k])));
+        }
+    }
     relay.steps = steps.iter().map(|&((r, i), (r2, i2))| ((imports[r][i].1, r), (imports[r2][i2].1, r2))).collect();
+    relay.switching = switching;
     (out, relay)
 }
 
@@ -3023,12 +3300,14 @@ fn test_block(b: &Built, whole: &Solver, others: &Others, t: f64, h: f64, r: usi
     key_bits.u64s(nodes.iter().map(|&u| u as u64));
     key_bits.u64s(branches.iter().map(|&j| j as u64));
     key_bits.u64s(rows.iter().map(|&j| j as u64));
+    let echo_gains = !b.plan.echoes.is_empty();
+    if echo_gains { key_bits.u64(1); }
     let reader_key = key_bits.key();
     let kept = if keep { cache.table(reader_key, key) } else { None };
     let made = kept.is_none();
     let table = kept.unwrap_or_else(|| {
         let held: Vec<bool> = first.iter().map(|&k| states[k].2).collect();
-        let made = Arc::new(test_reader(s0, &coords, &lins, &held, &nodes, &branches, &rows, h));
+        let made = Arc::new(test_reader(s0, &coords, &lins, &held, &nodes, &branches, &rows, h, echo_gains));
         if keep {
             cache.put_table(reader_key, key, made.clone());
         }
@@ -3040,12 +3319,13 @@ fn test_block(b: &Built, whole: &Solver, others: &Others, t: f64, h: f64, r: usi
 /// One block's import test (`charge_hold`) on its distinct linearisations `lins` (`held`: whether
 /// the hold is read in each), its voltage nodes, the branches of its imports and the rows of its
 /// exports, in order.
-fn test_reader(s0: &Solver, coords: &(Vec<u32>, Vec<u32>), lins: &[(Vec<f64>, Vec<f64>)], held: &[bool], nodes: &[usize], branches: &[usize], rows: &[usize], h: f64) -> ReaderTable {
+fn test_reader(s0: &Solver, coords: &(Vec<u32>, Vec<u32>), lins: &[(Vec<f64>, Vec<f64>)], held: &[bool], nodes: &[usize], branches: &[usize], rows: &[usize], h: f64, echo_gains: bool) -> ReaderTable {
     let n = s0.n;
     // per import and node: the largest charge and its linearisation; per node: the largest hold and its
     let mut charge: Vec<Vec<(f64, usize)>> = vec![vec![(0.0, 0); n]; branches.len()];
     let mut hold: Vec<(f64, usize)> = vec![(0.0, 0); n];
     let mut transfer: Vec<Vec<f64>> = vec![vec![0.0; rows.len()]; branches.len()];
+    let mut gains = if echo_gains { vec![vec![EchoResponse::default(); rows.len()]; branches.len()] } else { Vec::new() };
     let mut unjudged = false;
     let mut judged = vec![true; lins.len()];
     let mut trap = s0.layout.lu::<f64>();
@@ -3092,6 +3372,14 @@ fn test_reader(s0: &Solver, coords: &(Vec<u32>, Vec<u32>), lins: &[(Vec<f64>, Ve
             for (o, &row) in rows.iter().enumerate() {
                 let v: Vec<f64> = [0.0, 0.0].into_iter().chain(grid.iter().map(|x| x[row])).collect();
                 let tr = 0.5 * (1..v.len() - 1).map(|m| (v[m + 1] - 2.0 * v[m] + v[m - 1]).abs()).sum::<f64>();
+                if echo_gains {
+                    let g = &mut gains[i][o];
+                    let response = v[v.len() - 1];
+                    if tr > transfer[i][o] { g.static_g = response; }
+                    g.min = if g.states == 0 { response } else { g.min.min(response) };
+                    g.max = if g.states == 0 { response } else { g.max.max(response) };
+                    g.states += 1;
+                }
                 transfer[i][o] = transfer[i][o].max(tr);
             }
         }
@@ -3130,7 +3418,7 @@ fn test_reader(s0: &Solver, coords: &(Vec<u32>, Vec<u32>), lins: &[(Vec<f64>, Ve
             u => Judged { q: charge[i][u].0, node: u, q_at: charge[i][u].1, hold: hold[u].0, hold_at: hold[u].1, figure: best.0 },
         }
     }).collect();
-    ReaderTable { imports, transfer, unjudged }
+    ReaderTable { imports, transfer, gains, unjudged }
 }
 
 /// One block's import test as kept (`StateCache::table`, `charge_hold`): per voltage import, in
@@ -3140,7 +3428,18 @@ fn test_reader(s0: &Solver, coords: &(Vec<u32>, Vec<u32>), lins: &[(Vec<f64>, Ve
 pub(crate) struct ReaderTable {
     imports: Vec<Judged>,
     transfer: Vec<Vec<f64>>,
+    gains: Vec<Vec<EchoResponse>>,
     unjudged: bool,
+}
+
+/// An import's signed final response at one export. The static fit is the response
+/// at peak transient transfer. The extrema cover all successfully rehearsed linearisations.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EchoResponse {
+    pub static_g: f64,
+    pub min: f64,
+    pub max: f64,
+    pub states: usize,
 }
 
 /// One import's figure in a reader's test (`ReaderTable`): its charge, node and the linearisation

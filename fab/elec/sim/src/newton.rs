@@ -961,6 +961,18 @@ impl Solver {
         list.iter().map(|&s| s as usize).chain(all)
     }
 
+    /// Row `node` of the inverse of the last solved matrix, in ground-indexed scratch: one
+    /// transposed solve. A voltage import's branch entry gives the response to raising its
+    /// boundary value.
+    pub fn gain_row(&mut self, node: u32, z: &mut [f64]) {
+        debug_assert_eq!(z.len(), self.n + 1);
+        z.fill(0.0);
+        if node != 0 {
+            z[node as usize] = 1.0;
+            self.lu.solve_transposed(&mut z[1..]);
+        }
+    }
+
     /// Applies the stiff error filter `C (G + a0 C)^-1 a0` to a charge error. `a0 e` is
     /// its current defect; the solve turns that into an error of `x`, and `C` turns it back
     /// into charge, so the row tolerances are unchanged. Valid only while the LU holds this

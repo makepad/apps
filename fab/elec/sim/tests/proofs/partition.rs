@@ -6,7 +6,7 @@
 use fab_elec_sim::analysis::held::held;
 use fab_elec_sim::analysis::op::operating_point;
 use fab_elec_sim::analysis::partition::{partition, PartOpts};
-use fab_elec_sim::analysis::round::{circuit_opts, plan_blocks, BlockPlanner};
+use fab_elec_sim::analysis::round::{circuit_opts, echo_bar, off_the_pole, plan_blocks, screen_echoes, BlockPlanner, CUT_TOL};
 use fab_elec_sim::live::{LiveCmd, ValuePlan};
 use fab_elec_sim::livesim::{LiveSim, LiveSpec, Replan};
 use fab_elec_sim::rounds::{Lag, Planner, RoundPlan};
@@ -555,4 +555,43 @@ fn a_test_made_stale_in_its_own_pass_is_judged_again_on_its_consumer_as_grown() 
     assert!(island("a") == island("b"), "b joins a, whose cut it fails: {report}");
     assert!(island("rail") != island("a"), "tested again on a and b together, the supply passes and keeps its own island: {report}");
     assert!(report.contains("the cut at rail fails") && report.contains("tested again"), "the supply's test on a alone fails and waits: {report}");
+}
+
+/// The echo screen on drum16's figures, as its 24 kHz plan measured them (`screen_echoes`, each
+/// echo's size the half range of its gain over the plan's states times its reader's response):
+/// - at an oscillator, a reader with switches of its own, the hats' `mix` and `hi` echoes (gains
+///   3.18e-2..7.21e-2 and 5.02e-2..9.04e-2, read through 5.14e-4) stay exported. At the old
+///   pitch bar, `CUT_TOL / 100`, both went static, and their mid-range gains put the hats about
+///   0.03 c off;
+/// - the cymbal's `hats.sum` echo (-3.38e-3..-2.63e-3 through 2.02e-5, a reader with no switch)
+///   and the mixer's `SUM` echo at a voice with a switch (-7.78e-3..-7.72e-3 through 7.15e-5) are
+///   static, as is a gain that never moves.
+///
+/// And the pitch rule's long-pole guard on those exported echoes (`off_the_pole`), on each block's
+/// factor work (refactor and solve multiply-subtracts) as the plans printed it:
+/// - at 24 kHz the hats follow CHAT (474) and CYM (148), off the longest block, VBUS (720): the
+///   cut merges, and on the Mac the merged plan ran 307.7 us a round against the echo's 333;
+/// - at 48 kHz they follow VREF (1807), the longest (VBUS 712): the echo stays. Merged, VREF
+///   stepped at the hats' crossings and cost 83 us a round on the Mac against the echo's 57.
+#[test]
+fn the_echo_screen_keeps_drum16s_hats_exported() {
+    let size = |lo: f64, hi: f64, sense: f64| 0.5 * (hi - lo) * sense;
+    let (osc, cym, chat) = (echo_bar(CUT_TOL, true), echo_bar(CUT_TOL, false), echo_bar(CUT_TOL, true));
+    let echoes = [
+        ("hats.mix", (5, osc, size(3.181e-2, 7.209e-2, 5.143e-4)), false),
+        ("hats.hi", (5, osc, size(5.021e-2, 9.044e-2, 5.143e-4)), false),
+        ("hats.sum", (9, cym, size(-3.379e-3, -2.626e-3, 2.016e-5)), true),
+        ("SUM", (10, chat, size(-7.777e-3, -7.722e-3, 7.154e-5)), true),
+        ("mix.wv", (11, cym, size(5.920e-1, 5.920e-1, 6.473e-4)), true),
+    ];
+    let sizes: Vec<(u32, f64, f64)> = echoes.iter().map(|e| e.1).collect();
+    for ((name, _, want), got) in echoes.iter().zip(screen_echoes(&sizes)) {
+        assert_eq!(got, *want, "{name}: static {got}, want {want} ({sizes:?})");
+    }
+    // VBUS, mcu.xtal1, KICK, snare.hiss, LTOM, hats.metal.a[2..5], CYM, CHAT, SNARE, LINE
+    let at24 = [720, 257, 80, 73, 72, 26, 26, 26, 26, 148, 474, 605, 26];
+    assert!(off_the_pole(&at24, &[9, 10]), "24 kHz: CYM and CHAT are off VBUS, the longest block, so the hats' cut merges ({at24:?})");
+    // VBUS, mcu.xtal1, hats.metal.a[2..5], VREF, LINE
+    let at48 = [712, 257, 26, 26, 26, 26, 1807, 13];
+    assert!(!off_the_pole(&at48, &[6]), "48 kHz: VREF is the longest block, so the hats' echo stays ({at48:?})");
 }

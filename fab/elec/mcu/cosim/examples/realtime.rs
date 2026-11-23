@@ -43,7 +43,9 @@
 //! and the basis for A-N9b across rates. In rounds it judges past the first plan and the read's
 //! settling time, with the start reported separately. A second candidate take checks what the
 //! merged points inside a period contribute. With `ELEC_TAKE_SELF=1` as well, it runs the reference
-//! twice, applies both judges and compares both nets' delivered frames by bits.
+//! twice, applies both judges and compares both nets' delivered frames by bits. With
+//! `ELEC_SHIP_PLAN=1` (bar B's split, at the shipping settings) its run in rounds holds the plan
+//! in force to the shipping plan's blocks and stages (`SHIP_PLAN`).
 //! Fast's bars against that reference (`ELEC_RATE=48000`, res
 //! 100 us): the worst pitch (between the triggers) at most 0.28 cents off, the LINE third-octave band furthest off at
 //! most 1.682 dB (1.65 dB until the bypass corner fix, #6659, made the bypass correct and moved
@@ -963,6 +965,14 @@ impl<const N: usize> Sink for TakeSink<'_, N> {
         }
     }
 }
+
+/// drum16's board planned at the shipping settings (Fast's 100 us at the audio rate, the heard
+/// band, the board's own declarations): its blocks and its stages. Every user's run plays this
+/// plan, and the planner's tests plan at other steps, so bar B's split holds its plan to it
+/// (`ELEC_SHIP_PLAN`): the supplies in block 0, the voices beside the MCU on stage 1, the snare
+/// after its noise and the line out last. A planner change that moves it retakes the realtime
+/// take and sets it again.
+const SHIP_PLAN: (usize, usize) = (8, 4);
 
 #[derive(Default)]
 struct DrumRun<'a> {
@@ -2397,6 +2407,16 @@ fn drum(secs: f64, run: DrumRun<'_>) -> (Rec, Vec<String>) {
         }
     }
     let wall = start.elapsed() - taken.iter().map(|&(d, _)| d).sum::<Duration>();
+    // board-acc's reference arm runs whole; its candidate in rounds is the one held
+    if std::env::var_os("ELEC_SHIP_PLAN").is_some() && rounds.is_some() {
+        assert!((res - 100e-6).abs() < 1e-12 && sample_rate == AUDIO_SAMPLE_RATE && band == heard,
+            "ELEC_SHIP_PLAN: a run in rounds at the shipping settings (res 100 us, {AUDIO_SAMPLE_RATE} Hz, the heard band), not res {res} s, {sample_rate} Hz, band {band} Hz");
+        let plan = sim.round_plan().expect("ELEC_SHIP_PLAN: the board runs in rounds at the shipping settings");
+        let stages = plan.blocks.iter().map(|b| b.stage as usize + 1).max().unwrap_or(0);
+        let shape: Vec<String> = plan.blocks.iter().map(|b| format!("{} (stage {})", b.name, b.stage)).collect();
+        assert_eq!((plan.blocks.len(), stages), SHIP_PLAN, "the shipping plan is {} blocks over {} stages: {shape:?}", SHIP_PLAN.0, SHIP_PLAN.1);
+        println!("board-acc ship plan: {} blocks over {stages} stages, as shipped", plan.blocks.len());
+    }
     if take {
         sink.ended(sim.t());
         sink.idle();

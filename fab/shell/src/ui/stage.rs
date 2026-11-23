@@ -539,35 +539,16 @@ script_mod! {
             // clear of the area's nub in the corner (38 wide) on both sides, so the switch stays
             // centred
             padding: Inset{top: 10 left: 48 right: 48}
-            // The switch in the middle, the plate's mode left of it and the view bar right of it:
-            // the two sides share the width alike, so the switch stays where it is whatever they
-            // hold. A held job keeps only the mode (it has no other look); Mechanics has its own
-            // bar, which starts with the mode.
+            // The switch in the middle and the view bar right of it: an empty side on the left
+            // as wide as the bar's, so the switch stays where it is whatever the bar holds. The
+            // plate's mode is the caption's workspace tabs; a held job has no other look, so the
+            // row is empty then; Mechanics has its own bar.
             modes_row := View{
                 width: Fill
                 height: Fit
                 flow: Right
                 align: Align{y: 0.5}
-                mode_side := View{
-                    width: Fill
-                    height: Fit
-                    flow: Right
-                    align: Align{x: 1.0 y: 0.5}
-                    mode_card := Float{
-                        flow: Right
-                        margin: Inset{right: 6}
-                        padding: 2
-                        FabTip{ text: "What the plate is for: Design edits it, Mechanics runs it in a physics sim, Monitor shows the printer's job. It stays as it is across workspaces."
-                            plate_mode := mod.widgets.FabDropdownButton{
-                                height: 24
-                                a11y: {label: "Plate mode"}
-                                tag: @fab_plate_mode
-                                owner: @fab_plate_mode
-                                label +: { text: "Design" }
-                            }
-                        }
-                    }
-                }
+                View{ width: Fill height: Fit }
                 render_modes := Float{
                     a11y: {role: "radio_group" label: "Render mode"}
                     flow: Right
@@ -1722,17 +1703,6 @@ impl Widget for FabStage {
         if let Some(g) = v.slider(cx, ids!(render_row.see_row.see_glow)).slided(actions) {
             cx.action(ShellAction::SetSeeGlow(g as f32));
         }
-        // the plate's mode: a menu of the three, the one in force ticked
-        if let Some(anchor) = dropdown_clicked(actions, live_id!(fab_plate_mode)) {
-            let row = |mode: PlateMode, label: &str| MenuItem::new(LiveId(live_id!(fab_plate_mode).0 ^ (mode as u64 + 1)), label).radio(state.ui.in_mode(mode));
-            let items = vec![row(PlateMode::Design, "Design"), row(PlateMode::Mechanics, "Mechanics"), row(PlateMode::Monitor, "Monitor")];
-            open_menu(cx, live_id!(fab_plate_mode), items, anchor, MenuPlace::Below);
-        }
-        if let Some(pick) = menu_picked(actions, live_id!(fab_plate_mode)) {
-            if let Some(mode) = [PlateMode::Design, PlateMode::Mechanics, PlateMode::Monitor].into_iter().find(|m| pick.0 == live_id!(fab_plate_mode).0 ^ (*m as u64 + 1)) {
-                cx.action(ShellAction::SetPlateMode(mode));
-            }
-        }
         let modes = v.view(cx, ids!(render_row.render_modes));
         if modes.radio_button(cx, ids!(rm_normal)).clicked(actions) {
             cx.action(ShellAction::SetRenderMode(state.normal_mode()));
@@ -1851,12 +1821,6 @@ impl Widget for FabStage {
                     v.widget(cx, id).set_visible(cx, !mechanics);
                 }
                 v.view(cx, ids!(mechanics_ui)).set_visible(cx, mechanics);
-                let name = match plate_mode {
-                    Some(PlateMode::Mechanics) => "Mechanics",
-                    Some(PlateMode::Monitor) => "Monitor",
-                    _ => "Design",
-                };
-                v.widget(cx, ids!(render_row.plate_mode.label)).set_text(cx, name);
             }
             let mech_tool = mechanics.then_some(state.mech.tool);
             if self.draw_keys.mechanics_tool != mech_tool {
@@ -1909,8 +1873,8 @@ impl Widget for FabStage {
             if self.draw_keys.chrome != Some(chrome) {
                 self.draw_keys.chrome = Some(chrome);
                 v.view(cx, ids!(model_ui.bottom)).set_visible(cx, !slice);
-                // The sim's view has no slice (its bar holds the mode); a job Monitor holds has no other
-                // look, the mode stays.
+                // The sim's view has no slice (it has its own bar); a job Monitor holds has no other
+                // look.
                 v.view(cx, ids!(render_row)).set_visible(cx, !mechanics && lead);
                 v.view(cx, ids!(render_row.render_modes)).set_visible(cx, looks);
                 v.view(cx, ids!(render_row.view_bar)).set_visible(cx, looks);

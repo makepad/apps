@@ -5362,7 +5362,7 @@ pub enum ShellAction {
     /// Turn a 3D model source on or off. EasyEDA on shows its warning instead; it turns on only
     /// with [`ShellAction::AcceptEasyEda`], the person's press on the warning.
     SetModelSource(crate::model_sources::ModelSource, bool),
-    /// The plate's mode, set where it is (the plate's own row): the workspace stays.
+    /// The plate's mode, set in the workspace shown (the workspace tool's `mode`): the workspace stays.
     SetPlateMode(PlateMode),
     /// The person accepted EasyEDA's warning: EasyEDA's models are on, and the time is kept.
     AcceptEasyEda,

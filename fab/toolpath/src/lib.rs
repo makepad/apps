@@ -1045,12 +1045,29 @@ pub fn plan_reads(p: &Params, lo: usize, hi: usize, n: usize) -> (usize, usize) 
 }
 
 /// A window's contour context once its warp is available. A vase still plans whole. Callers
-/// supplying paint must also cover its region streams or position-paint skin.
+/// supplying paint must also cover its region streams or position-paint skin ([`paint_reads`]).
 pub fn plan_reads_held(p: &Params, lo: usize, hi: usize, n: usize) -> (usize, usize) {
     if p.exp.vase.is_some() { return (0, n); }
     let hi = hi.min(n);
     if lo >= hi { return (hi, hi); }
     plan_context(p, lo, hi, n)
+}
+
+/// The layers whose middles lie within `d` (mm) of layer `k`'s middle, below and above.
+pub(crate) fn skin_span(heights: &[(f64, f64)], d: f64, k: usize) -> (usize, usize) {
+    let mid = |j: usize| heights[j].0 - 0.5 * heights[j].1;
+    let z = mid(k);
+    let lo = (0..k).rev().take_while(|&j| mid(j) >= z - d).last().unwrap_or(k);
+    let hi = (k + 1..heights.len()).take_while(|&j| mid(j) <= z + d).last().unwrap_or(k);
+    (lo, hi)
+}
+
+/// The contours a window of a part painted by position reads besides its context: the layers
+/// within the paint's skin of its own, whose outlines bound each layer's inside.
+pub fn paint_reads(p: &Params, heights: &[(f64, f64)], lo: usize, hi: usize) -> (usize, usize) {
+    let hi = hi.min(heights.len());
+    if lo >= hi || p.paint_inside_cell.is_none() { return (lo.min(hi), hi); }
+    (skin_span(heights, p.paint_skin, lo).0, skin_span(heights, p.paint_skin, hi - 1).1 + 1)
 }
 
 /// The outline after XY compensation and non-planar clipping, used by model

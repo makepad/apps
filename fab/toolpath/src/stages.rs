@@ -1560,16 +1560,13 @@ impl<'a> PartPlan<'a> {
         if self.paint_at.is_none() || params.first(k) {
             return None;
         }
-        let mid = |j: usize| self.heights[j].0 - 0.5 * self.heights[j].1;
         let (n, d) = (self.heights.len(), params.paint_skin);
         let (bottom, top) = (self.heights[0].0 - self.heights[0].1, self.heights[n - 1].0);
-        let z = mid(k);
+        let z = self.heights[k].0 - 0.5 * self.heights[k].1;
         if z - d <= bottom || z + d >= top {
             return None;
         }
-        let lo = (0..k).rev().take_while(|&j| mid(j) >= z - d).last().unwrap_or(k);
-        let hi = (k + 1..n).take_while(|&j| mid(j) <= z + d).last().unwrap_or(k);
-        Some((lo, hi))
+        Some(crate::skin_span(&self.heights, d, k))
     }
 
     /// Layer `k`'s inside, deeper under the part's surface than the paint's skin: its outline

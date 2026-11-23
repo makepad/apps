@@ -60,7 +60,7 @@ use makepad_fab_slicer::nonplanar::{NpBox, NpPlan, NpSettings};
 use makepad_fab_slicer::sdf::{PlaneSlope, SdfParams, SdfSource, Slab, SlopeMap};
 use makepad_fab_slicer::source::{ContourSource, MeshSource, PaintAt};
 use makepad_fab_toolpath::stages::{self, PartPlan, PlateCtl, PlatePart, PlateRun, Task};
-use makepad_fab_toolpath::{contours_some, grade, grade_key, is_support_key, par, plan_one, plan_reads, plan_reads_held, regions_bytes, solve_grade, Emit, ObjectInput, ObjectLayer, ObjectPlan, Params, Toolpaths, DROPPED_TIPS};
+use makepad_fab_toolpath::{contours_some, grade, grade_key, is_support_key, par, paint_reads, plan_one, plan_reads, plan_reads_held, regions_bytes, solve_grade, Emit, ObjectInput, ObjectLayer, ObjectPlan, Params, Toolpaths, DROPPED_TIPS};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -4297,14 +4297,15 @@ async fn run(shared: &Arc<Shared>, snap: &Snapshot, phase: &std::sync::atomic::A
         let params = &part_params[i];
         let (a, b) = if params.exp.vase.is_some() { (0, total) } else { (a, b) };
         let src = &slots[i].src;
-        let painted = src.painted();
-        let position_paint = (painted || held) && src.paint_at().is_some();
-        let (ra, rb) = if painted && !position_paint {
+        let position_paint = src.paint_at().is_some();
+        let (ra, rb) = if src.painted() && !position_paint {
             (0, total)
-        } else if held && !position_paint {
-            // Position paint's skin window can reach beyond the held warp's contour context.
-            plan_reads_held(params, a, b, total)
-        } else { plan_reads(params, a, b, total) };
+        } else {
+            let (ra, rb) = if held { plan_reads_held(params, a, b, total) } else { plan_reads(params, a, b, total) };
+            // Paint by position reads the outlines within its skin, which can reach past the context.
+            let (pa, pb) = if position_paint { paint_reads(params, &heights[i], a, b) } else { (ra, rb) };
+            (ra.min(pa), rb.max(pb))
+        };
         (a, b, ra, rb)
     };
     let regions_at = |i: usize, k: usize, t: Option<&Trace>| -> Regions {
@@ -6586,51 +6587,71 @@ mod tests {
         assert!(r.gcode == fresh1.gcode, "the incremental slice differs from the fresh one");
     }
 
+    /// A top-layers edit of an adaptive part keeps its warp: it solves none, and its viewed layer
+    /// plans from the window's own contours. The parts: a cube, and a field post painted by
+    /// position whose paint skin reaches past the window's shell context (a field part asserts
+    /// that it is given every contour it reads).
     #[test]
     fn a_shell_edit_reuses_the_parts_warp_for_its_viewed_layer() {
-        let mut p = plate();
-        p.parts.truncate(1);
-        p.parts[0].mesh = cube([96.0, 96.0, 0.0], [8.0; 3]);
-        let p = Arc::new(p);
-        let mut setup = setup().keep(&[0]);
-        for (k, v) in [("sparse_infill_pattern", "gyroid"), ("adaptive_infill_mode", "lobes"), ("sparse_infill_density", "40%"),
-            ("layer_height", "0.25"), ("initial_layer_print_height", "0.25"), ("top_shell_layers", "4")] {
-            setup.process.values.set_str(k, v);
-        }
-        let (e, rx) = engine();
-        let input = |id, s| LiveInput::ready(1, id, s, p.clone(), Arc::new(Vec::new()));
-        e.settle(1, input(1, setup.clone()));
-        let _ = settled(&rx, 1);
-        idle(&e);
-        let solves = grade::solves();
-        let cached = || {
-            let c = e.shared.caches.lock().unwrap();
-            let (key, warp) = c.grades[0].as_ref().expect("the finished revision keeps its part's warp");
-            assert!(warp.graded, "the adaptive cube must have a graded interior");
-            (*key, Arc::downgrade(warp))
-        };
-        let (key, first) = cached();
-        let planned = e.layers_computed();
-        setup.process.values.set_str("top_shell_layers", "5");
-        e.settle(2, input(2, setup));
-        let mut first_cut = None;
-        loop {
-            match rx.recv().expect("the edited revision settles") {
-                LiveEvent::PartCut { part: 0, layers, stale, .. } if first_cut.is_none() => {
-                    let pending: usize = stale.iter().map(|&(lo, hi)| (hi - lo) as usize).sum();
-                    first_cut = Some((layers.len(), pending));
-                }
-                LiveEvent::Settled { tag: 2, result, .. } => { result.expect("the shell edit slices"); break; }
-                _ => {}
+        use makepad_csg_sdf::SdfNode;
+        let mut cube_plate = plate();
+        cube_plate.parts.truncate(1);
+        cube_plate.parts[0].mesh = cube([96.0, 96.0, 0.0], [8.0; 3]);
+        // A 12 mm post 20 mm tall (model Y up), a ball of tool 2 on its +X wall.
+        let shape = Arc::new(SdfShape { root: SdfNode::Box { size: [12.0, 20.0, 12.0], radius: 0.0 }, min: [-6.5, -10.5, -6.5], max: [6.5, 10.5, 6.5], materials: Vec::new() });
+        let local = Arc::new(cube([-6.0, -6.0, 0.0], [12.0, 12.0, 20.0]));
+        let mut mesh = (*local).clone();
+        mesh.translate([150.0, 120.0, 0.0]);
+        let post = Plate { excluded: Vec::new(), settings: Vec::new(), parts: vec![Part { paint: Some(ball_paint([156.0, 120.0, 10.0])), object: "post".into(), name: "post".into(), filament: 1, color: [1.0; 4], mesh, ..Default::default() }] };
+        let place = [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, -1.0, 0.0], [0.0, 1.0, 0.0, 10.0]];
+        let frames = Arc::new(vec![Frame { local, offset: [150.0, 120.0, 0.0], field: Some(PartField::new(shape, place)) }]);
+        // Each viewed at its middle, where the post's paint skin lies inside it both ways.
+        for (name, p, frames, mut setup, focus) in [("cube", cube_plate, None, setup().keep(&[0]), 4.0), ("painted post", post, Some(frames), (*setup()).clone(), 10.0)] {
+            let p = Arc::new(p);
+            for (k, v) in [("sparse_infill_pattern", "gyroid"), ("adaptive_infill_mode", "lobes"), ("sparse_infill_density", "40%"),
+                ("layer_height", "0.25"), ("initial_layer_print_height", "0.25"), ("top_shell_layers", "4"), ("fab_paint_skin_depth", "4")] {
+                setup.process.values.set_str(k, v);
             }
+            let (e, rx) = engine();
+            e.set_focus_z(Some(focus));
+            let input = |id, s| {
+                let mut i = LiveInput::ready(1, id, s, p.clone(), Arc::new(Vec::new()));
+                i.frames = frames.clone();
+                i
+            };
+            e.settle(1, input(1, setup.clone()));
+            let _ = settled(&rx, 1);
+            idle(&e);
+            let solves = grade::solves();
+            let cached = || {
+                let c = e.shared.caches.lock().unwrap();
+                let (key, warp) = c.grades[0].as_ref().expect("the finished revision keeps its part's warp");
+                assert!(warp.graded, "the adaptive {name} must have a graded interior");
+                (*key, Arc::downgrade(warp))
+            };
+            let (key, first) = cached();
+            let planned = e.layers_computed();
+            setup.process.values.set_str("top_shell_layers", "5");
+            e.settle(2, input(2, setup));
+            let mut first_cut = None;
+            loop {
+                match rx.recv().expect("the edited revision settles") {
+                    LiveEvent::PartCut { part: 0, layers, stale, .. } if first_cut.is_none() => {
+                        let pending: usize = stale.iter().map(|&(lo, hi)| (hi - lo) as usize).sum();
+                        first_cut = Some((layers.len(), pending));
+                    }
+                    LiveEvent::Settled { tag: 2, result, .. } => { result.expect("the shell edit slices"); break; }
+                    _ => {}
+                }
+            }
+            idle(&e);
+            let (total, pending) = first_cut.expect("the shell edit publishes a focus cut");
+            assert!(0 < pending && pending < total, "the {name}'s warm focus cut must trace a proper window before publishing it ({pending} of {total} pending)");
+            assert!(e.layers_computed() > planned, "the {name}'s shell edit must replan model layers");
+            assert_eq!(grade::solves(), solves, "the {name}'s shell edit must solve no warp");
+            let (new_key, second) = cached();
+            assert!(key == new_key && first.ptr_eq(&second), "the revised {name} must keep the same keyed warp");
         }
-        idle(&e);
-        let (total, pending) = first_cut.expect("the shell edit publishes a focus cut");
-        assert!(0 < pending && pending < total, "the warm focus cut must trace a proper window before publishing it ({pending} of {total} pending)");
-        assert!(e.layers_computed() > planned, "the shell edit must replan model layers");
-        assert_eq!(grade::solves(), solves, "the shell edit must solve no warp");
-        let (new_key, second) = cached();
-        assert!(key == new_key && first.ptr_eq(&second), "the revised part must keep the same keyed warp");
     }
 
     /// With a cross-layer pattern (lightning, adaptive cubic) an edit reaches

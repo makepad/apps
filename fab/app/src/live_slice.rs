@@ -755,13 +755,18 @@ impl LiveOwner {
                     self.held.store(false, Ordering::Release);
                     guarded(&mut state, work, work.publish);
                 } else {
-                    self.held.store(true, Ordering::Release);
+                    #[cfg(test)]
+                    gates::reach("owner holds");
+                    self.held.store(true, Ordering::SeqCst);
                 }
             }
             let _depth = shot_depth::enter();
             let mut inbox = self.inbox.lock().unwrap();
-            let due = !paced || self.taken.load(Ordering::Acquire);
-            if inbox.msgs.iter().any(Msg::now) || (due && !inbox.msgs.is_empty()) {
+            let due = !paced || self.taken.load(Ordering::SeqCst);
+            // A view that took the newest publication while this owner was holding what it
+            // applied found nothing held and asked for nothing: what is held is due now.
+            let unpublished = state.unpublished != Unpublished::default();
+            if inbox.msgs.iter().any(Msg::now) || (due && (unpublished || !inbox.msgs.is_empty())) {
                 msgs = std::mem::take(&mut inbox.msgs);
                 continue;
             }
@@ -776,7 +781,7 @@ impl LiveOwner {
     /// A view took the newest publication: true when one is held for it (its caller posts
     /// [`Msg::Took`]).
     fn took(&self) -> bool {
-        !self.taken.swap(true, Ordering::AcqRel) && self.held.load(Ordering::Acquire)
+        !self.taken.swap(true, Ordering::SeqCst) && self.held.load(Ordering::SeqCst)
     }
 }
 
@@ -3703,6 +3708,44 @@ mod tests {
         let mut paths = LivePaths::default();
         paths.add_with(index as usize, z, &layer, 0, 1.0, makepad_fab_slice::live_paths::Kept::All);
         paths
+    }
+
+    /// A view that takes the newest publication while the owner decides to hold what it applied
+    /// finds nothing held and asks for nothing: the owner sees the take and publishes before it
+    /// parks, rather than leaving it for a next event (none comes once a slice is done).
+    #[test]
+    fn a_take_while_the_owner_holds_what_it_applied_gets_it_out() {
+        const STUCK: std::time::Duration = std::time::Duration::from_secs(5);
+        let owner = LiveOwner::new();
+        let published = std::sync::atomic::AtomicUsize::new(0);
+        // a part's layer is applied; a message for now publishes on its own (as the checks' do)
+        let handle = |l: &mut LiveState, m: Msg| match m {
+            Msg::Part(e) => apply_queued(l, e),
+            _ => {
+                published.fetch_add(1, Ordering::Relaxed);
+                owner.taken.store(false, Ordering::Release);
+            }
+        };
+        let publish = |l: &mut LiveState| {
+            l.unpublished = Unpublished::default();
+            published.fetch_add(1, Ordering::Relaxed);
+            owner.taken.store(false, Ordering::Release);
+        };
+        let work = Work { handle: &handle, publish: &publish, lost: &|why: String| panic!("the state was lost: {why}") };
+        let state = owner.inbox.lock().unwrap().state.take().expect("the state is parked");
+        let (arrived, go) = gates::arm("owner holds");
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                gates::mark();
+                owner.run(state, vec![Msg::Part(event_of((2, 11, 1, 0, 0, 0))), Msg::StartView], true, &work);
+            });
+            arrived.recv_timeout(STUCK).expect("the owner holds the layer it applied");
+            assert!(!owner.took(), "the view takes the newest with nothing held yet: it asks for nothing");
+            drop(go);
+        });
+        assert_eq!(published.load(Ordering::Relaxed), 2, "the layer applied before the take goes out before the owner parks");
+        let inbox = owner.inbox.into_inner().unwrap();
+        assert!(inbox.state.is_some_and(|l| l.unpublished == Unpublished::default()), "nothing waits for a next event");
     }
 
     /// A queued event's identity, as the test made it: (kind, content key, revision, layer, region,

@@ -3012,8 +3012,9 @@ impl LiveSim {
         }
         // a new cut: the blocks it shares with the running one run on, their histories and their
         // couplings' histories whole (A-R3); the others start from the present state with their
-        // histories cut. A kept control block keeps the attached process, its watches and warm
-        // starts: no handover
+        // steppers' histories cut, their exports' histories taken from the old cut's exports of
+        // the same quantity (`Rounds::new`). A kept control block keeps the attached process, its
+        // watches and warm starts: no handover
         self.settle_rounds();
         let same = match (&self.core.rounds, &got) {
             (Some(r), Some((_, solvers))) => r.same_blocks(solvers),

@@ -491,8 +491,8 @@ fn import_adaptive_mode(values: &Config, notes: &mut Vec<String>) {
         Value::Scalar(s) => std::slice::from_ref(s),
         Value::Vector(v) => v.as_slice(),
     };
-    for mode in modes.iter().filter(|m| !matches!(m.as_str(), "disabled" | "distance_warp")) {
-        notes.push(format!("adaptive infill mode {mode:?} is not built in Fab yet: kept, set it to disabled or distance_warp before slicing a TPMS pattern"));
+    for mode in modes.iter().filter(|m| !matches!(m.as_str(), "disabled" | "distance_warp" | "lobes")) {
+        notes.push(format!("adaptive infill mode {mode:?} is not built in Fab yet: kept, set it to disabled, distance_warp or lobes before slicing a TPMS pattern"));
     }
 }
 
@@ -661,14 +661,14 @@ mod tests {
     #[test]
     fn unbuilt_adaptive_modes_are_kept_and_named() {
         let store = ProfileStore::open(&[], &[]);
-        for (mode, noted) in [("lobes", true), ("normal_z", true), ("distance_warp", false), ("disabled", false)] {
+        for (mode, noted) in [("smooth_blend", true), ("normal_z", true), ("lobes", false), ("distance_warp", false), ("disabled", false)] {
             let mut batch = ImportBatch { tree: "OrcaSlicer".into(), ..ImportBatch::default() };
             let json = format!(r#"{{"type":"process","name":"Graded","sparse_infill_pattern":"gyroid","adaptive_infill_mode":"{mode}"}}"#);
             one_preset(json.as_bytes(), "process.json", &mut batch);
             settle(&mut batch, &store, "test");
             let p = batch.presets.iter().find(|p| p.preset.name == "Graded").unwrap();
             assert_eq!(p.preset.values.str("adaptive_infill_mode"), mode, "{mode} is kept as written");
-            let notes: Vec<_> = noted.then(|| format!("adaptive infill mode {mode:?} is not built in Fab yet: kept, set it to disabled or distance_warp before slicing a TPMS pattern")).into_iter().collect();
+            let notes: Vec<_> = noted.then(|| format!("adaptive infill mode {mode:?} is not built in Fab yet: kept, set it to disabled, distance_warp or lobes before slicing a TPMS pattern")).into_iter().collect();
             assert_eq!(p.notes, notes, "the notes for {mode}");
         }
     }

@@ -60,11 +60,13 @@ impl SparseOpts {
     pub fn from_job(job: &Job, nozzle: f64, lw: f64) -> SparseOpts {
         let width = |k: &str| crate::line_width(job, k, nozzle, lw);
         let pattern = job.s("sparse_infill_pattern");
+        let mode = job.s("adaptive_infill_mode");
         let locked = pattern == "lockedzag";
         SparseOpts {
-            adaptive: (job.s("adaptive_infill_mode") == "distance_warp" && is_tpms(pattern)).then(|| grade::Adaptive {
+            adaptive: (matches!(mode, "distance_warp" | "lobes") && is_tpms(pattern)).then(|| grade::Adaptive {
                 interior: if job.cfg.has("adaptive_infill_interior_density") { job.f("adaptive_infill_interior_density") / 100.0 } else { 0.1 },
                 gradient: adaptive_gradient(job).expect("toolpath::check the adaptive infill gradient before planning"),
+                lobes: mode == "lobes",
             }),
             shift_step: job.f("infill_shift_step").max(0.0),
             rotate_step: job.f("infill_rotate_step").to_radians(),

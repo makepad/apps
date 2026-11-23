@@ -272,10 +272,16 @@ fn graded_tpms_cube_sections() {
     let square = |lo, hi| [ExPolygon::new(Polygon::rect(Pt::from_mm(lo, lo), Pt::from_mm(hi, hi)))];
     let outline = square(0.0, 30.0);
     let layers: Vec<_> = (1..=150).map(|i| (i as f64 * h, h, &outline[..])).collect();
-    let build = |i| Arc::new(graded(&layers, &Adaptive { interior: i, gradient: Gradient::Linear }, sparse, period));
-    let g = build(interior);
+    let build = |i, lobes| Arc::new(graded(&layers, &Adaptive { interior: i, gradient: Gradient::Linear, lobes }, sparse, period));
+    let g = build(interior, false);
+    let lobes = build(interior, true);
+    for z in [0.0, 7.3, 15.0, 29.8] { for y in [0.4, 11.7, 26.0] { for x in [1.1, 15.0, 30.0] {
+        let p = [x, y, z];
+        let (a, b) = (g.warp.at(p), lobes.warp.at(p));
+        assert_eq!(a.map(f64::to_bits), b.map(f64::to_bits), "30 mm cube warp at {p:?}: distance {a:?}, lobes {b:?}");
+    }}}
     let aux = Aux::Warp(Arc::clone(&g));
-    let zero = Aux::Warp(build(sparse));
+    let zero = Aux::Warp(build(sparse, false));
     // The constant outline occupies one slab. Sample the same voxel-centred t as the builder.
     let depth = Depth::new(&[(0.0, 30.0, &outline)], period);
     let shell = |t: f64| (t >= 0.5) as usize;
@@ -509,6 +515,8 @@ fn distance_warp_reduces_the_cubes_sparse_infill() {
     j.cfg.set_str("adaptive_infill_gradient", "linear");
     let planned = plan_cube(&cube, &j);
     assert_same_layers(&planned, &plan_cube(&cube, &j), "repeating the distance_warp slice");
+    j.cfg.set_str("adaptive_infill_mode", "lobes");
+    assert_same_layers(&planned, &plan_cube(&cube, &j), "grading a single-lobe cube with lobes");
     let graded = lengths(&planned);
     assert_eq!(graded.len(), plain.len(), "grading changed the cube's layer count");
     let (total, baseline) = (graded.iter().sum::<f64>(), plain.iter().sum::<f64>());
@@ -522,10 +530,14 @@ fn distance_warp_reduces_the_cubes_sparse_infill() {
 fn adaptive_settings_are_checked_for_tpms() {
     let mut j = gyroid_job();
     j.cfg.set_str("adaptive_infill_mode", "lobes");
-    let err = check(&j).expect_err("gyroid must refuse the unbuilt lobes mode");
-    assert!(err.contains("adaptive_infill_mode \"lobes\" is not built in Fab yet (built: disabled, distance_warp)"), "unbuilt mode diagnostic: {err}");
+    check(&j).expect("gyroid must accept lobes");
+    let adaptive = SparseOpts::from_job(&j, 0.4, 0.45).adaptive;
+    assert!(adaptive.is_some_and(|a| a.lobes), "gyroid must plan the selected lobes mode, got {adaptive:?}");
+    j.cfg.set_str("adaptive_infill_mode", "normal_z");
+    let err = check(&j).expect_err("gyroid must refuse the unbuilt normal_z mode");
+    assert!(err.contains("adaptive_infill_mode \"normal_z\" is not built in Fab yet (built: disabled, distance_warp, lobes)"), "unbuilt mode diagnostic: {err}");
     j.cfg.set_str("sparse_infill_pattern", "grid");
-    check(&j).expect("grid must ignore the lobes mode");
+    check(&j).expect("grid must ignore the normal_z mode");
     j.cfg.set_str("sparse_infill_pattern", "gyroid");
     j.cfg.set_str("adaptive_infill_mode", "distance_warp");
     j.cfg.set_str("adaptive_infill_interior_density", "0%");

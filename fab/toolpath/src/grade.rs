@@ -1,4 +1,4 @@
-//! Depth from the part's surfaces, normalised separately in each connected body.
+//! Depth from the part's surfaces, normalised per body or per persistent lobe.
 
 use crate::adaptive::{edt_1d, raster};
 use crate::warp;
@@ -22,6 +22,17 @@ pub struct Body {
     pub voxels: usize,
 }
 
+/// A lobe of a body: the voxels whose depth rises to one maximum.
+#[derive(Clone, Copy, Debug)]
+pub struct Lobe {
+    pub body: u32,
+    pub peak: f64,
+    pub voxels: usize,
+}
+
+/// A lobe's maximum stands at least a quarter of its depth (and two cells) above the neck to a deeper one.
+const LOBE_RISE: f64 = 0.25;
+
 /// Voxel-centred distances to all surfaces, including the walls of closed cavities.
 #[derive(Debug)]
 pub struct Depth {
@@ -34,6 +45,9 @@ pub struct Depth {
     bodies: Vec<Body>,
     // Indexed by body id. Outside and ungraded bodies have scale zero.
     scale: Vec<f64>,
+    lobes: Vec<Lobe>,
+    // Positive only in multi-lobe bodies. Empty if there are none.
+    lobe_norm: Vec<f32>,
 }
 
 impl Depth {
@@ -45,7 +59,7 @@ impl Depth {
         }
         if bb.is_empty() {
             return Depth { origin: [0.0; 3], size: [0; 3], cell: 0.5, inv_cell: 2.0,
-                dist: Vec::new(), ids: Vec::new(), bodies: Vec::new(), scale: vec![0.0] };
+                dist: Vec::new(), ids: Vec::new(), bodies: Vec::new(), scale: vec![0.0], lobes: Vec::new(), lobe_norm: Vec::new() };
         }
         let bottom = layers[0].0;
         let span = [unscaled(bb.max.x - bb.min.x), unscaled(bb.max.y - bb.min.y), layers[layers.len() - 1].1 - bottom];
@@ -59,7 +73,7 @@ impl Depth {
         let mut scale = Vec::with_capacity(bodies.len() + 1);
         scale.push(0.0);
         scale.extend(bodies.iter().map(|b| if b.dmax < min_depth { 0.0 } else { 1.0 / b.dmax }));
-        Depth { origin, size, cell, inv_cell: 1.0 / cell, dist, ids, bodies, scale }
+        Depth { origin, size, cell, inv_cell: 1.0 / cell, dist, ids, bodies, scale, lobes: Vec::new(), lobe_norm: Vec::new() }
     }
 
     pub fn cell(&self) -> f64 { self.cell }
@@ -68,6 +82,26 @@ impl Depth {
     pub fn grid(&self) -> ([f64; 3], [usize; 3]) { (self.origin, self.size) }
 
     pub fn bodies(&self) -> &[Body] { &self.bodies }
+
+    /// Grade each persistent maximum to its own peak, smoothing over a radius in mm.
+    pub fn with_lobes(mut self, smooth: f64) -> Depth {
+        let (labels, lobes) = label_lobes(&self.dist, &self.ids, self.size, self.cell);
+        self.lobes = lobes;
+        let mut counts = vec![0usize; self.bodies.len() + 1];
+        for lobe in &self.lobes { counts[lobe.body as usize] += 1; }
+        if counts.iter().any(|&n| n >= 2) {
+            self.lobe_norm = labels.into_iter().map(|id| {
+                if id == 0 { return 0.0; }
+                let lobe = &self.lobes[id as usize - 1];
+                if counts[lobe.body as usize] >= 2 { lobe.peak as f32 } else { 0.0 }
+            }).collect();
+            let radius = ((smooth / self.cell).round() as usize).max(1);
+            smooth_lobe_norm(&mut self.lobe_norm, self.size, radius);
+        }
+        self
+    }
+
+    pub fn lobes(&self) -> &[Lobe] { &self.lobes }
 
     // Integer coordinates here are voxel centres. Beyond the outermost centres
     // the padding gives both distance and id zero, including on an empty grid.
@@ -95,15 +129,35 @@ impl Depth {
         self.coordinates(p).map_or(0.0, |q| self.interpolate(q))
     }
 
+    #[inline]
+    fn voxel(&self, q: [f64; 3]) -> usize {
+        let [x, y, z] = q.map(|v| (v + 0.5) as usize);
+        (z * self.size[1] + y) * self.size[0] + x
+    }
+
+    /// Normalising depth in mm, zero outside and in bodies too shallow to grade.
+    #[inline]
+    pub fn norm(&self, p: [f64; 3]) -> f64 {
+        let Some(q) = self.coordinates(p) else { return 0.0 };
+        let i = self.voxel(q);
+        let id = self.ids[i] as usize;
+        if self.scale[id] == 0.0 { return 0.0; }
+        let peak = self.lobe_norm.get(i).copied().unwrap_or(0.0);
+        if peak > 0.0 { peak as f64 } else { self.bodies[id - 1].dmax }
+    }
+
     /// Normalised depth and the id of the voxel containing p (zero outside).
     #[inline]
     pub fn at(&self, p: [f64; 3]) -> (f64, u32) {
         let Some(q) = self.coordinates(p) else { return (0.0, 0) };
-        let [x, y, z] = q.map(|v| (v + 0.5) as usize);
-        let id = self.ids[(z * self.size[1] + y) * self.size[0] + x];
+        let i = self.voxel(q);
+        let id = self.ids[i];
         let scale = self.scale[id as usize];
-        let t = if scale == 0.0 { 0.0 } else { (self.interpolate(q) as f64 * scale).clamp(0.0, 1.0) };
-        (t, id)
+        if scale == 0.0 { return (0.0, id); }
+        let d = self.interpolate(q) as f64;
+        let peak = self.lobe_norm.get(i).copied().unwrap_or(0.0);
+        let t = if peak > 0.0 { d / peak as f64 } else { d * scale };
+        (t.clamp(0.0, 1.0), id)
     }
 }
 
@@ -186,11 +240,121 @@ fn label_bodies(dist: &[f32], [nx, ny, _]: [usize; 3]) -> (Vec<u32>, Vec<Body>) 
     (ids, bodies)
 }
 
+fn lobe_root(parent: &mut [u32], mut r: u32) -> u32 {
+    while parent[r as usize] != r {
+        let next = parent[parent[r as usize] as usize];
+        parent[r as usize] = next;
+        r = next;
+    }
+    r
+}
+
+fn label_lobes(dist: &[f32], ids: &[u32], [nx, ny, _]: [usize; 3], cell: f64) -> (Vec<u32>, Vec<Lobe>) {
+    let mut order: Vec<_> = (0..dist.len()).filter(|&i| dist[i] > 0.0).collect();
+    // Positive float bits sort by depth. The stable sort visits equal depths in voxel order.
+    order.sort_by_key(|&i| std::cmp::Reverse(dist[i].to_bits()));
+    let plane = nx * ny;
+    let mut labels = vec![0; dist.len()];
+    let mut parent = vec![0];
+    let mut peak = vec![0.0];
+    let mut adjacent = [0; 26];
+    for i in order {
+        let d = dist[i] as f64;
+        let mut deepest = i;
+        let mut count = 0;
+        let mut last_label = 0;
+        // Padding surrounds every inside voxel. The centre still has label zero.
+        for slab in [i - plane, i, i + plane] { for row in [slab - nx, slab, slab + nx] {
+            for n in row - 1..=row + 1 {
+                let label = labels[n];
+                if label == 0 || ids[n] != ids[i] { continue; }
+                if dist[n] > dist[deepest] || (dist[n] == dist[deepest] && n < deepest) { deepest = n; }
+                // Most voxels see just one label. A repeated root at a neck can
+                // harmlessly be linked to the same top more than once.
+                if label != last_label {
+                    adjacent[count] = label;
+                    count += 1;
+                    last_label = label;
+                }
+            }
+        }}
+        labels[i] = match &mut adjacent[..count] {
+            [] => {
+                let root = parent.len() as u32;
+                parent.push(root);
+                peak.push(d);
+                root
+            }
+            [only] => lobe_root(&mut parent, *only),
+            neighbours => {
+                for r in neighbours.iter_mut() { *r = lobe_root(&mut parent, *r); }
+                // Roots were created in descending peak order, lower id first at a tie.
+                let top = *neighbours.iter().min().unwrap();
+                for &r in neighbours.iter() {
+                    let p = peak[r as usize];
+                    if r != top && p - d < (2.0 * cell).max(LOBE_RISE * p) { parent[r as usize] = top; }
+                }
+                lobe_root(&mut parent, labels[deepest])
+            }
+        };
+    }
+
+    // Renumber by first voxel after all bumps have merged.
+    let mut number = vec![0; parent.len()];
+    let mut lobes = Vec::new();
+    for (i, label) in labels.iter_mut().enumerate() {
+        if *label == 0 { continue; }
+        let root = lobe_root(&mut parent, *label) as usize;
+        if number[root] == 0 {
+            lobes.push(Lobe { body: ids[i], peak: peak[root], voxels: 0 });
+            number[root] = lobes.len() as u32;
+        }
+        *label = number[root];
+        lobes[*label as usize - 1].voxels += 1;
+    }
+    (labels, lobes)
+}
+
+fn smooth_lobe_norm(norm: &mut [f32], size: [usize; 3], radius: usize) {
+    // Only multi-lobe bodies contribute and receive. Two such bodies closer than the
+    // radius may blend a little. Carry sums and counts through all axes before dividing.
+    let mut sums: Vec<_> = norm.iter().map(|&v| (v as f64, (v > 0.0) as usize)).collect();
+    let mut line = Vec::new();
+    let mut stride = 1;
+    for len in size {
+        let r = radius.min(len - 1);
+        for block in sums.chunks_exact_mut(len * stride) {
+            for start in 0..stride {
+                line.clear();
+                line.extend(block[start..].iter().step_by(stride).copied());
+                let (mut sum, mut count) = (0.0, 0);
+                for &(v, n) in &line[..r] { sum += v; count += n; }
+                for (i, out) in block[start..].iter_mut().step_by(stride).enumerate() {
+                    if i > r {
+                        let (v, n) = line[i - r - 1];
+                        sum -= v; count -= n;
+                    }
+                    if i + r < len {
+                        let (v, n) = line[i + r];
+                        sum += v; count += n;
+                    }
+                    *out = (sum, count);
+                }
+            }
+        }
+        stride *= len;
+    }
+    for (v, (sum, count)) in norm.iter_mut().zip(sums) {
+        if *v > 0.0 { *v = (sum / count as f64) as f32; }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Adaptive {
     /// Interior density as a factor (0.1 means 10%).
     pub interior: f64,
     pub gradient: warp::Gradient,
+    pub lobes: bool,
 }
 
 #[derive(Debug)]
@@ -225,7 +389,7 @@ const RECENT_PARTS: usize = 8;
 /// [`graded`], shared by every plan of the same outlines and settings.
 pub fn graded_shared(layers: &[(f64, f64, &[ExPolygon])], a: &Adaptive, sparse: f64, period: f64) -> Arc<Graded> {
     let mut h = DefaultHasher::new();
-    (a.interior.to_bits(), a.gradient, sparse.to_bits(), period.to_bits()).hash(&mut h);
+    (a.interior.to_bits(), a.gradient, a.lobes, sparse.to_bits(), period.to_bits()).hash(&mut h);
     for &(z, height, outline) in layers {
         (z.to_bits(), height.to_bits(), outline.len()).hash(&mut h);
         for ring in outline.iter().flat_map(|e| std::iter::once(&e.contour).chain(&e.holes)) {
@@ -267,15 +431,25 @@ pub fn graded(layers: &[(f64, f64, &[ExPolygon])], a: &Adaptive, sparse: f64, pe
         entries.push((lo, hi, outline));
         lo = hi;
     }
-    let depth = Depth::new(&entries, period);
+    let mut depth = Depth::new(&entries, period);
+    if a.lobes {
+        depth = depth.with_lobes(0.5 * period);
+    }
+    if !depth.lobe_norm.is_empty() {
+        let mut by_body: Vec<_> = depth.lobes().iter().collect();
+        by_body.sort_unstable_by(|a, b| a.body.cmp(&b.body).then_with(|| b.peak.total_cmp(&a.peak)));
+        for lobes in by_body.chunk_by(|a, b| a.body == b.body).filter(|s| s.len() >= 2) {
+            let peaks = lobes.iter().map(|l| format!("{:.1}", l.peak)).collect::<Vec<_>>().join(" and ");
+            eprintln!("adaptive density: body {} graded as {} lobes, deepest {peaks} mm", lobes[0].body, lobes.len());
+        }
+    }
     // Every body is solved, a shallow one with no shrink: on its own it keeps v = 0, so the
     // extension of a graded neighbour's field never reaches into it.
-    let mut fade = vec![None; depth.bodies().len() + 1];
-    for body in depth.bodies() {
-        let u = (body.dmax / period - 1.0).clamp(0.0, 1.0);
-        fade[body.id as usize] = Some(u * u * (3.0 - 2.0 * u));
-    }
-    if !fade.iter().any(|f| f.is_some_and(|f| f > 0.0)) { return empty(); }
+    let fade = |norm: f64| {
+        let u = (norm / period - 1.0).clamp(0.0, 1.0);
+        u * u * (3.0 - 2.0 * u)
+    };
+    if !depth.bodies().iter().any(|b| fade(b.dmax) > 0.0) { return empty(); }
 
     // Half a period resolves any profile a body thick enough to grade can hold; v is smooth
     // between. At most about 30 k cells keeps the solve of a large part short.
@@ -288,11 +462,11 @@ pub fn graded(layers: &[(f64, f64, &[ExPolygon])], a: &Adaptive, sparse: f64, pe
     let [nx, ny, nz] = grid.n;
     let centre = |axis: usize, i: usize| grid.origin[axis] + (i as f64 + 0.5) * cell;
     for z in 0..nz { for y in 0..ny { for x in 0..nx {
-        let (value, id) = depth.at([centre(0, x), centre(1, y), centre(2, z)]);
-        let body_fade = fade[id as usize];
-        solid.push(body_fade.is_some());
+        let p = [centre(0, x), centre(1, y), centre(2, z)];
+        let (value, id) = depth.at(p);
+        solid.push(id != 0);
         t.push(value as f32);
-        delta.push(body_fade.map_or(0.0, |f| warp::shrink(a.gradient, sparse, a.interior, value, f)));
+        delta.push(if id == 0 { 0.0 } else { warp::shrink(a.gradient, sparse, a.interior, value, fade(depth.norm(p))) });
     }}}
     drop(depth);
     if !solid.iter().any(|&s| s) { return empty(); }
@@ -351,6 +525,28 @@ mod tests {
         }
     }
 
+    fn check_single_lobe(field: Depth, shape: &str) {
+        let (origin, size) = field.grid();
+        let mut probes = Vec::new();
+        for z in 0..=6 { for y in 0..=6 { for x in 0..=6 {
+            let p = std::array::from_fn(|a| origin[a] + size[a] as f64 * field.cell() * [x, y, z][a] as f64 / 6.0);
+            probes.push((p, field.at(p)));
+        }}}
+        let field = field.with_lobes(2.5);
+        assert_eq!(field.lobes().len(), 1, "{shape} must have one lobe, found {:?}", field.lobes());
+        for (p, (t, id)) in probes {
+            let (lt, lid) = field.at(p);
+            assert_eq!((lt.to_bits(), lid), (t.to_bits(), id), "{shape} grade and body at {p:?}: lobes ({lt}, {lid}), distance ({t}, {id})");
+            let expected = if id == 0 { 0.0 } else { field.bodies()[0].dmax };
+            assert_eq!(field.norm(p), expected, "{shape} normalising depth at {p:?} in body {id}");
+        }
+    }
+
+    #[test]
+    fn cube_has_one_lobe() {
+        check_single_lobe(extrude(&[rectangle(0.0, 0.0, 30.0, 30.0)], 150, 0.0), "30 mm cube");
+    }
+
     #[test]
     fn sphere_grades_from_core_to_surface() {
         let field = sphere(1);
@@ -373,6 +569,80 @@ mod tests {
             assert_eq!(field.at(p), (0.0, 0), "outside point {p:?} must have zero grade and id");
             assert_eq!(field.depth(p), 0.0, "depth away from the sphere must vanish at {p:?}");
         }
+        check_single_lobe(field, "sphere");
+    }
+
+    fn density_factor(warp: &warp::Warp, p: [f64; 3]) -> f64 {
+        let step = 0.05; // mm, within a solver cell at each core
+        let derivative = |axis: usize| {
+            let (mut lo, mut hi) = (p, p);
+            lo[axis] -= step;
+            hi[axis] += step;
+            let (lo, hi) = (warp.at(lo), warp.at(hi));
+            [(hi[0] - lo[0]) / (2.0 * step), (hi[1] - lo[1]) / (2.0 * step)]
+        };
+        let ([xx, yx], [xy, yy]) = (derivative(0), derivative(1));
+        let (a, b, c, d) = (1.0 - xx, -xy, -yx, 1.0 - yy);
+        // For J = I - G, (sigma1 + sigma2)^2 = ||J||_F^2 + 2 |det J|.
+        0.5 * (a * a + b * b + c * c + d * d + 2.0 * (a * d - b * c).abs()).sqrt()
+    }
+
+    #[test]
+    fn lobe_persistence_at_a_neck() {
+        // A depth profile along one padded row. The 1.75 peak rises less than two cells
+        // and the 10 peak less than a quarter. The 8 peak rises exactly a quarter.
+        let start = 9 * 3 + 9 + 1;
+        let mut dist = [0.0; 9 * 3 * 3];
+        dist[start..start + 7].copy_from_slice(&[1.75, 1.0, 8.0, 6.0, 10.0, 7.75, 12.0]);
+        let ids = dist.map(|d| (d > 0.0) as u32);
+        let (labels, lobes) = label_lobes(&dist, &ids, [9, 3, 3], 0.5);
+        assert_eq!(&labels[start..start + 7], &[1, 1, 1, 2, 2, 2, 2], "sub-threshold bumps must join the persistent peaks in first-voxel order: {lobes:?}");
+        let peaks: Vec<_> = lobes.iter().map(|l| (l.peak, l.voxels)).collect();
+        assert_eq!(peaks, [(8.0, 3), (12.0, 4)], "each surviving peak must count its merged bumps, got {peaks:?}");
+    }
+
+    #[test]
+    fn unequal_dumbbell_grades_each_lobe_to_its_core() {
+        let (h, sparse) = (0.2, 0.2);
+        let period = 2.0 * crate::patterns::GYROID_PERIOD * (0.407 / sparse);
+        let big = rectangle(0.0, 0.0, 40.0, 40.0);
+        let small = rectangle(50.0, 8.0, 74.0, 32.0);
+        let both = [big.clone(), small.clone()];
+        let joined = [big.clone(), rectangle(40.0, 17.0, 50.0, 23.0), small];
+        let layers: Vec<_> = (0..200).map(|i| {
+            let outline = if (45..75).contains(&i) { &joined[..] } else if i < 120 { &both[..] } else { std::slice::from_ref(&big) };
+            ((i + 1) as f64 * h, h, outline)
+        }).collect();
+        let intervals: Vec<_> = layers.iter().map(|&(z, h, outline)| (z - h, z, outline)).collect();
+        let (big, small, neck) = ([20.0, 20.0, 20.0], [62.0, 20.0, 12.0], [45.0, 20.0, 12.0]);
+        let field = Depth::new(&intervals, period);
+        let (big_d, small_d) = (field.at(big).0, field.at(small).0);
+        let neck_d = (field.at(neck).0, field.norm(neck));
+        let field = field.with_lobes(0.5 * period);
+        let (big_l, small_l) = (field.at(big).0, field.at(small).0);
+        let lobes = field.lobes();
+        eprintln!("dumbbell {lobes:?}, neck (t, norm mm): distance {neck_d:?}, lobes {:?}", (field.at(neck).0, field.norm(neck)));
+        assert_eq!(field.bodies().len(), 1, "the neck must connect both cubes, found {:?}", field.bodies());
+        assert_eq!(lobes.len(), 2, "the two cores must survive the neck, found {lobes:?}");
+        assert_eq!(lobes.iter().map(|l| l.voxels).sum::<usize>(), field.bodies()[0].voxels, "the two lobes must cover the body: {lobes:?}");
+        for (lobe, want) in lobes.iter().zip([20.0, 12.0]) {
+            assert!((lobe.peak - want).abs() <= 1.5 * field.cell(), "lobe peak {} must be within 1.5 cells of {want} mm", lobe.peak);
+        }
+        let blended = (40..=124).map(|i| field.norm([i as f64 * 0.5, 20.0, 12.0]))
+            .find(|&n| n > lobes[1].peak && n < lobes[0].peak);
+        assert!(blended.is_some(), "the neck must blend peaks {} and {} mm, found {blended:?}", lobes[0].peak, lobes[1].peak);
+        assert!(small_l >= 0.95 && (small_d - 12.0 / 20.0).abs() <= 0.1, "small core t must reach its lobe peak: lobes {small_l}, distance {small_d}");
+        assert!(big_l >= 0.95 && big_d >= 0.95, "big core t must reach the peak both ways: lobes {big_l}, distance {big_d}");
+        drop(field);
+
+        let build = |lobes| graded(&layers, &Adaptive { interior: 0.1, gradient: warp::Gradient::Linear, lobes }, sparse, period);
+        let (distance, lobes) = (build(false), build(true));
+        let (big_d, small_d) = (density_factor(&distance.warp, big), density_factor(&distance.warp, small));
+        let (big_l, small_l) = (density_factor(&lobes.warp, big), density_factor(&lobes.warp, small));
+        eprintln!("dumbbell factors (big, small): distance ({big_d:.5}, {small_d:.5}), scales {:?}, {:.2} ms; lobes ({big_l:.5}, {small_l:.5}), scales {:?}, {:.2} ms",
+            distance.scales, distance.ms, lobes.scales, lobes.ms);
+        assert!(small_d - small_l >= 0.1, "small core density factor must drop by at least 0.1: distance {small_d}, lobes {small_l}");
+        assert!((big_d - big_l).abs() <= 0.05, "big core density factors must agree within 0.05: distance {big_d}, lobes {big_l}");
     }
 
     #[test]
@@ -436,6 +706,7 @@ mod tests {
         assert_eq!(field.bodies().len(), 1, "shallow plate must still have one body");
         let dmax = field.bodies()[0].dmax;
         assert!(dmax > 0.0 && dmax < 2.0, "ungraded plate must retain its physical maximum depth, got {dmax}");
+        assert_eq!(field.norm([50.0, 50.0, 1.5]), 0.0, "the shallow plate with peak {dmax} must have zero normalising depth");
         let cell = field.cell();
         let (_, [nx, ny, nz]) = field.grid();
         for z in 1..nz - 1 {

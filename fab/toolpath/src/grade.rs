@@ -6,7 +6,8 @@ use makepad_fab_slicer::geom::{bbox_of, scaled, unscaled, BBox, ExPolygon, Pt};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
 /// Depth voxel width in mm for a part's bounding box.
@@ -380,36 +381,54 @@ impl Graded {
     }
 }
 
-/// The warps of the parts planned last, by their input: a live slice plans a part window by
-/// window, each window a new plan of the same outlines, which then shares one build. A part
-/// that has dropped out is only built again.
+/// The newest solves stay alive between plans. A part can hold its warp for longer.
 static RECENT: Mutex<VecDeque<(u64, Arc<Graded>)>> = Mutex::new(VecDeque::new());
 const RECENT_PARTS: usize = 8;
+static HELD: Mutex<Vec<(u64, Weak<Graded>)>> = Mutex::new(Vec::new());
+static SOLVES: AtomicUsize = AtomicUsize::new(0);
 
-/// [`graded`], shared by every plan of the same outlines and settings.
-pub fn graded_shared(layers: &[(f64, f64, &[ExPolygon])], a: &Adaptive, sparse: f64, period: f64) -> Arc<Graded> {
-    let mut h = DefaultHasher::new();
-    (a.interior.to_bits(), a.gradient, a.lobes, sparse.to_bits(), period.to_bits()).hash(&mut h);
-    for &(z, height, outline) in layers {
-        (z.to_bits(), height.to_bits(), outline.len()).hash(&mut h);
-        for ring in outline.iter().flat_map(|e| std::iter::once(&e.contour).chain(&e.holes)) {
-            ring.pts.len().hash(&mut h);
-            for p in &ring.pts { (p.x, p.y).hash(&mut h); }
-        }
+/// How many times a warp was built, including solves of shallow parts.
+pub fn solves() -> usize { SOLVES.load(Ordering::Relaxed) }
+
+/// The warp built for this input, while any plan, part or recent solve holds it.
+pub fn held(key: u64) -> Option<Arc<Graded>> {
+    HELD.lock().unwrap().iter().find(|(k, _)| *k == key)?.1.upgrade()
+}
+
+fn hold(key: u64, g: Arc<Graded>) -> Arc<Graded> {
+    let mut held = HELD.lock().unwrap();
+    // Two parts may have solved the same input concurrently. Both take the first warp.
+    if let Some(existing) = held.iter().find(|(k, _)| *k == key).and_then(|(_, w)| w.upgrade()) {
+        return existing;
     }
-    let key = h.finish();
-    if let Some((_, g)) = RECENT.lock().unwrap().iter().find(|(k, _)| *k == key) {
-        return g.clone();
-    }
-    let g = Arc::new(graded(layers, a, sparse, period));
     let mut recent = RECENT.lock().unwrap();
     recent.push_front((key, g.clone()));
     recent.truncate(RECENT_PARTS);
+    held.retain(|(_, w)| w.strong_count() != 0);
+    held.push((key, Arc::downgrade(&g)));
     g
+}
+
+/// [`graded`], shared by every plan of the same outlines and settings.
+pub fn graded_shared(key: Option<u64>, layers: &[(f64, f64, &[ExPolygon])], a: &Adaptive, sparse: f64, period: f64) -> Arc<Graded> {
+    let key = key.unwrap_or_else(|| {
+        let mut h = DefaultHasher::new();
+        (a.interior.to_bits(), a.gradient, a.lobes, sparse.to_bits(), period.to_bits()).hash(&mut h);
+        for &(z, height, outline) in layers {
+            (z.to_bits(), height.to_bits(), outline.len()).hash(&mut h);
+            for ring in outline.iter().flat_map(|e| std::iter::once(&e.contour).chain(&e.holes)) {
+                ring.pts.len().hash(&mut h);
+                for p in &ring.pts { (p.x, p.y).hash(&mut h); }
+            }
+        }
+        h.finish()
+    });
+    held(key).unwrap_or_else(|| hold(key, Arc::new(graded(layers, a, sparse, period))))
 }
 
 /// Build a part's warp from its ordered (print Z, height, mid-layer outline) slices.
 pub fn graded(layers: &[(f64, f64, &[ExPolygon])], a: &Adaptive, sparse: f64, period: f64) -> Graded {
+    SOLVES.fetch_add(1, Ordering::Relaxed);
     let start = Instant::now();
     let empty = || Graded::solve(&warp::Problem {
         grid: warp::Grid { origin: [0.0; 3], cell: 1.0, n: [1; 3] },

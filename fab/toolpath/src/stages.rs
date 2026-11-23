@@ -306,6 +306,8 @@ pub struct PartPlan<'a> {
     capture: Option<Vec<Mutex<GivenLayer>>>,
     used: Mutex<GivenUse>,
     outline: Vec<Slot<Vec<ExPolygon>>>,
+    grade_key: Option<u64>,
+    held_grade: Option<Arc<grade::Graded>>,
     grade: Slot<grade::Graded>,
     streams: OnceLock<Vec<Stream>>,
     /// Finished layers put before the streams are known (stream, layer, layers): they go in
@@ -332,7 +334,8 @@ impl<'a> PartPlan<'a> {
             let _ = streams.set(vec![Stream::new(o.filament, params.clone(), n)]);
         }
         let xy = XyComp::of(&own, o);
-        let lift = if own.cfg.i64_at("raft_layers", 0) > 0 { params.raft_lift } else { 0.0 };
+        let lift = params.raft_lift;
+        let grade_key = grade_key_for(o, &params, xy, &heights);
         let zones: Vec<Zone> = if params.exp.vase.is_some() { Vec::new() } else { o.source.settings_zones().into_iter().map(|z| Zone { set: ZoneSet::of(&z.values), region: z.region }).collect() };
         let fills = region_fills(&params, &zones);
         let zone_at = (0..if zones.is_empty() { 0 } else { n }).map(|_| Slot::default()).collect();
@@ -358,6 +361,8 @@ impl<'a> PartPlan<'a> {
             capture: None,
             used: Mutex::default(),
             outline: (0..n).map(|_| Slot::default()).collect(),
+            grade_key,
+            held_grade: grade_key.and_then(grade::held),
             grade: Slot::default(),
             streams,
             finished_early: Mutex::default(),
@@ -513,6 +518,7 @@ impl<'a> PartPlan<'a> {
         match t.stage {
             Stage::Trace => {}
             Stage::Outline => d.push(trace(k)),
+            Stage::Grade if self.held_grade.is_some() => {}
             Stage::Supports | Stage::Grade => d.extend((0..n).map(outline)),
             // The streams' tasks it adds read the traces and outlines it holds.
             Stage::Regions => d.extend((0..n).flat_map(|j| [outline(j), trace(j)])),
@@ -748,13 +754,14 @@ impl<'a> PartPlan<'a> {
             }
             Stage::Grade => {
                 let _t = prof::scope(prof::Stage::Infill);
-                let p = &self.params;
-                let adaptive = p.sparse_opts.adaptive.as_ref().expect("only adaptive TPMS infill requests a grade");
-                let spacing = flow::spacing(p.w_sparse, p.layer_height);
-                let period = infill::tpms_period(p.sparse_pattern, spacing / p.density).expect("adaptive infill has a TPMS period");
-                let outlines: Vec<_> = self.outline.iter().map(Slot::get).collect();
-                let layers: Vec<_> = self.heights.iter().zip(&outlines).map(|(&(z, h), o)| (z, h, o.as_slice())).collect();
-                self.grade.put_arc(grade::graded_shared(&layers, adaptive, p.density, period));
+                let g = self.held_grade.clone().unwrap_or_else(|| {
+                    let p = &self.params;
+                    let adaptive = p.sparse_opts.adaptive.as_ref().expect("only adaptive TPMS infill requests a grade");
+                    let outlines: Vec<_> = self.outline.iter().map(Slot::get).collect();
+                    let layers: Vec<_> = self.heights.iter().zip(&outlines).map(|(&(z, h), o)| (z, h, o.as_slice())).collect();
+                    grade::graded_shared(self.grade_key, &layers, adaptive, p.density, grade_period(p))
+                });
+                self.grade.put_arc(g);
             }
             Stage::Infill => {
                 let _t = prof::scope(prof::Stage::Infill);

@@ -801,51 +801,61 @@ fn a_new_cut_reads_its_couplings_as_the_old_cut_left_them() {
     }
 }
 
-/// Where `a_go_in_from_whole_stepping_reads_a_charge_as_it_flows` plans again: four samples into
-/// a round, on a charging ramp of `i0` further than the longest read back (two rounds) from
-/// either of its switches (o0 rises at 4.99 ms and falls at 6.48 ms).
+/// Where `a_go_in_from_whole_stepping_reads_a_charge_as_it_flows` plans again after stepping
+/// whole: four samples into a round, on a charging ramp of `i0` further than the longest read back
+/// (two rounds) from either of its switches (o0 rises at 4.99 ms and falls at 6.48 ms).
 const GO_IN: f64 = 548.0 * SAMPLE;
 
+/// Where it plans again at the instant it leaves rounds: a round end on the same ramp.
+const AT_LEAVE: f64 = 576.0 * SAMPLE;
+
 /// A go-in from a run stepping whole reads a boundary as its devices draw it: `fed_back` with
-/// `Draw::Charge` in rounds, its planner taken away at the round end before `GO_IN`
-/// (`LiveSim::set_planner`), stepped whole for four samples, and planned again at `GO_IN`. Block
-/// 0 reads `cb`'s draw a round back (two in the pipeline). For those rounds the go-in holds the
-/// draw as it flows then, at the timing node's rate in the run stepping whole, never at the
-/// plan's 0. The oscillator's rising edges after it keep within 1 us of a run that stays in
-/// rounds, the pipeline on and off; at the plan's 0 they are 4.4 us off (1.9 us without the
-/// pipeline). What is left (0.4 us, 0.1 us) is the hold itself: a run stepping whole has no
-/// history for the reads back across the go-in.
+/// `Draw::Charge` in rounds, planned again from the run stepping whole. Either its planner is
+/// taken away at the round end before `GO_IN` (`LiveSim::set_planner`), it steps whole for four
+/// samples and it plans again at `GO_IN`; or its planner comes again at `AT_LEAVE`, in rounds,
+/// so that it leaves them and goes in at that instant, its whole stepper holding only the rates
+/// the blocks hand it as it resumes. Block 0 reads `cb`'s draw a round back (two in the
+/// pipeline). For those rounds the go-in holds the draw as it flows then, at the timing node's
+/// rate, never at the plan's 0. The oscillator's rising edges after it keep within 1 us of a run
+/// that stays in rounds, the pipeline on and off. At the plan's 0 they are 4.4 us off after the
+/// whole steps (1.9 us without the pipeline), and at the leave at a resume's zero rates 2.0 us
+/// (1.9 us). What is left (0.4 us and 0.3 us, 0.1 us without the pipeline) is the hold itself: a
+/// run stepping whole has no history for the reads back across the go-in.
 #[test]
 fn a_go_in_from_whole_stepping_reads_a_charge_as_it_flows() {
     let mut figures = Vec::new();
-    for pipeline in [true, false] {
-        let live = spec(SAMPLE, pipeline, true);
-        let go = |again: bool| {
-            let planner = || Some(Box::new(FedBack { kept: true, draw: Draw::Charge, port: Port::Bare }) as Box<dyn Planner>);
-            let mut sim = LiveSim::new(fed_back(Draw::Charge, Port::Bare), ValuePlan::default(), 1, live.clone()).expect("the operating point converges");
-            sim.set_planner(planner()).expect("the plan installs");
-            let mut record = Record::default();
-            record.begin(&sim.solver().unknowns);
-            for stop in [GO_IN - 12.0 * SAMPLE, GO_IN, FED_STOP] {
-                while sim.t() < stop {
-                    sim.advance(stop, None, &mut record).unwrap_or_else(|d| panic!("the charged chain steps: {d}"));
+    for (whole, at) in [(true, GO_IN), (false, AT_LEAVE)] {
+        for pipeline in [true, false] {
+            let live = spec(SAMPLE, pipeline, true);
+            let go = |again: bool| {
+                let planner = || Some(Box::new(FedBack { kept: true, draw: Draw::Charge, port: Port::Bare }) as Box<dyn Planner>);
+                let mut sim = LiveSim::new(fed_back(Draw::Charge, Port::Bare), ValuePlan::default(), 1, live.clone()).expect("the operating point converges");
+                sim.set_planner(planner()).expect("the plan installs");
+                let mut record = Record::default();
+                record.begin(&sim.solver().unknowns);
+                let stops = if whole { vec![at - 12.0 * SAMPLE, at, FED_STOP] } else { vec![at, FED_STOP] };
+                for stop in stops {
+                    while sim.t() < stop {
+                        sim.advance(stop, None, &mut record).unwrap_or_else(|d| panic!("the charged chain steps: {d}"));
+                    }
+                    if again && stop < FED_STOP {
+                        sim.set_planner(if stop == at { planner() } else { None }).expect("the planner goes, and comes again");
+                    }
                 }
-                if again && stop < FED_STOP {
-                    sim.set_planner(if stop == GO_IN { planner() } else { None }).expect("the planner goes, and comes again");
-                }
-            }
-            (record, sim.blocks())
-        };
-        let ((again, again_blocks), (stays, stays_blocks)) = (go(true), go(false));
-        let (a, b) = (rising(&again, "o0", 2.5, GO_IN), rising(&stays, "o0", 2.5, GO_IN));
-        let worst = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max);
-        eprintln!("pipeline {pipeline}: {again_blocks} blocks planned again, {stays_blocks} staying; o0 rises at {a:?} s planned again, {b:?} s staying: worst {:.3} us", worst * 1e6);
-        figures.push((pipeline, again_blocks, stays_blocks, a, b, worst));
+                (record, sim.blocks())
+            };
+            let ((again, again_blocks), (stays, stays_blocks)) = (go(true), go(false));
+            let (a, b) = (rising(&again, "o0", 2.5, at), rising(&stays, "o0", 2.5, at));
+            let worst = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max);
+            let how = if whole { "after four samples whole" } else { "at the leave" };
+            eprintln!("{how}, pipeline {pipeline}: {again_blocks} blocks planned again, {stays_blocks} staying; o0 rises at {a:?} s planned again, {b:?} s staying: worst {:.3} us", worst * 1e6);
+            figures.push((how, pipeline, again_blocks, stays_blocks, a, b, worst));
+        }
     }
-    for (pipeline, again_blocks, stays_blocks, a, b, worst) in figures {
-        assert_eq!((again_blocks, stays_blocks), (3, 3), "pipeline {pipeline}: both runs end in the plan's rounds");
-        assert!(a.len() == b.len() && a.len() >= 3, "pipeline {pipeline}: o0 rises as often after the go-in as staying: {a:?}, {b:?}");
-        assert!(worst < 1e-6, "pipeline {pipeline}: o0's edges keep within 1 us of the run staying in rounds through a go-in from whole stepping: {:.3} us off", worst * 1e6);
+    for (how, pipeline, again_blocks, stays_blocks, a, b, worst) in figures {
+        assert_eq!((again_blocks, stays_blocks), (3, 3), "{how}, pipeline {pipeline}: both runs end in the plan's rounds");
+        assert!(a.len() == b.len() && a.len() >= 3, "{how}, pipeline {pipeline}: o0 rises as often after the go-in as staying: {a:?}, {b:?}");
+        assert!(worst < 1e-6, "{how}, pipeline {pipeline}: o0's edges keep within 1 us of the run staying in rounds through a go-in from whole stepping: {:.3} us off", worst * 1e6);
     }
 }
 

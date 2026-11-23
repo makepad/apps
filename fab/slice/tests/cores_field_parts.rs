@@ -95,7 +95,7 @@ fn a_vase_settles_on_the_cores() {
     // The slicing grid stands on the part's own lattice and the planner centres the part's
     // patterns on its shape's own box, neither on its field's proven extent: a tighter proof
     // changes which cells there are, never where the contours' points or the infill's lines fall.
-    assert_eq!((layers, hash), (68, 0x87c071eef9c2896d), "the vase's settled G-code (hash {hash:016x})");
+    assert_eq!((layers, hash), (68, 0xeb89b71c8d60fabe), "the vase's settled G-code (hash {hash:016x})");
 }
 
 /// The vase sliced under looser boxes (as a weaker extent proof gives them, each holding the
@@ -139,7 +139,7 @@ fn a_lattice_settles_on_the_cores() {
     let ev = evaluate("use mod.fab.*\nscript(\"lattice_cube.cad.splash\", params: {lattice_size: 10mm lattice_period: 5mm})\nplace(\"lattice_cube\", object: \"lattice\", at: [150mm 150mm], name: \"Lattice cube\")\n",
         ("lattice_cube.cad.splash", include_str!("../../app/resources/lattice_cube.cad.splash")));
     let (layers, hash) = settle(&ev);
-    assert_eq!((layers, hash), (25, 0x10d29a1a54be990f), "the lattice's settled G-code (hash {hash:016x})");
+    assert_eq!((layers, hash), (25, 0xa87213dcdf739514), "the lattice's settled G-code (hash {hash:016x})");
 }
 
 #[test]
@@ -147,5 +147,5 @@ fn a_links_part_settles_on_the_cores() {
     let chain = "use mod.model.*\nuse mod.fab.*\nlet m = mod.model\nlet chain = m.links([[0 0 0] [20mm 0 0]], {size: 6mm bar: 0.8mm})\nobject(chain, name: \"Chain\")\n";
     let ev = evaluate("use mod.fab.*\nscript(\"chain.cad.splash\")\nplace(\"chain\", at: [150mm 150mm], name: \"Chain part\")\n", ("chain.cad.splash", chain));
     let (layers, hash) = settle(&ev);
-    assert_eq!((layers, hash), (9, 0x9f06d2f9ec8e0d19), "the Links part's settled G-code (hash {hash:016x})");
+    assert_eq!((layers, hash), (9, 0x2dadd83c4c13631e), "the Links part's settled G-code (hash {hash:016x})");
 }

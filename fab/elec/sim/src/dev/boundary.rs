@@ -15,7 +15,58 @@ pub struct Table {
     pub edges: Vec<u32>,
 }
 
+/// One knot and its breakpoint marks, including a feed endpoint kept after its table expires.
+#[derive(Clone, Copy)]
+pub(crate) struct FeedPoint {
+    pub t: f64,
+    v: f64,
+    event: bool,
+    edge: bool,
+}
+
 impl Table {
+    pub(crate) fn empty() -> Table {
+        Table { t: Vec::new(), v: Vec::new(), events: Vec::new(), edges: Vec::new() }
+    }
+
+    fn knot(&self, i: usize) -> FeedPoint {
+        FeedPoint { t: self.t[i], v: self.v[i], event: self.events.binary_search(&(i as u32)).is_ok(), edge: self.edges.binary_search(&(i as u32)).is_ok() }
+    }
+
+    pub(crate) fn feed_point(&self, t: f64) -> FeedPoint {
+        let i = self.t.partition_point(|&at| at < t);
+        if self.t.get(i) == Some(&t) { self.knot(i) } else { FeedPoint { t, v: self.value(t), event: false, edge: false } }
+    }
+
+    pub(crate) fn push_feed_point(&mut self, p: FeedPoint) {
+        if self.t.last() != Some(&p.t) {
+            self.t.push(p.t);
+            self.v.push(p.v);
+        }
+        let i = (self.t.len() - 1) as u32;
+        if p.event && self.events.last() != Some(&i) { self.events.push(i); }
+        if p.edge && self.edges.last() != Some(&i) { self.edges.push(i); }
+    }
+
+    /// Append the part of a live feed used from `start` through `end`. Adjacent feeds share
+    /// one endpoint. The ending feed supplied the value there; the new feed supplies every
+    /// representable time after it, including the other side of a next-float jump.
+    pub(crate) fn append_feed(&mut self, feed: &Table, start: f64, end: f64) {
+        let left = feed.feed_point(start);
+        let changed = self.t.last() == Some(&start) && self.v.last() != Some(&left.v);
+        self.push_feed_point(left);
+        let from = feed.t.partition_point(|&t| t <= start);
+        let past = feed.t.partition_point(|&t| t < end);
+        let after = start.next_up();
+        if changed && after < end && feed.t.get(from) != Some(&after) {
+            self.push_feed_point(feed.feed_point(after));
+        }
+        for i in from..past {
+            self.push_feed_point(feed.knot(i));
+        }
+        if end > start { self.push_feed_point(feed.feed_point(end)); }
+    }
+
     /// Linear interpolation, holding the endpoint values outside the table (zero if empty).
     pub fn value(&self, t: f64) -> f64 {
         if self.t.is_empty() {
@@ -250,9 +301,21 @@ pub struct Port {
     pub l: f64,
 }
 
+#[derive(Clone)]
+struct EchoSlot {
+    inst: usize,
+    /// Index in the remappable slot list, after the fixed eight-slot records.
+    slot: usize,
+    g: f64,
+    /// The boundary that receives this echo's gain table, if present.
+    gain: Option<usize>,
+    /// Whether the stamp reads that table (an exported gain) or keeps `g` (a static echo).
+    exported: bool,
+}
+
 /// Terminals are node, ground for every kind. A current boundary injects into the node, so
 /// its node terminal current is negative; a voltage boundary's branch flows into the source; a
-/// port carries none.
+/// port or echo carries none.
 #[derive(Clone)]
 pub struct BoundaryBank {
     pub inst: Vec<Boundary>,
@@ -260,6 +323,8 @@ pub struct BoundaryBank {
     br: Vec<Unk>,
     /// Per voltage boundary, its port, if it has one.
     ports: Vec<Option<Port>>,
+    /// Each voltage boundary's echoes, in instance order. Empty in a circuit without echoes.
+    echoes: Vec<Vec<EchoSlot>>,
     /// Eight slots per instance: a voltage boundary's four, then its port's (branch, branch),
     /// (branch, w), (w, w), (w, branch); unused slots are the trash cell.
     slots: Vec<u32>,
@@ -271,7 +336,7 @@ const SLOTS: usize = 8;
 impl BoundaryBank {
     pub fn new(inst: Vec<Boundary>) -> Self {
         let tables = vec![None; inst.len()];
-        BoundaryBank { inst, br: Vec::new(), ports: Vec::new(), slots: Vec::new(), tables }
+        BoundaryBank { inst, br: Vec::new(), ports: Vec::new(), echoes: Vec::new(), slots: Vec::new(), tables }
     }
 
     fn value(&self, i: usize, cx: &EvalCx) -> f64 {
@@ -284,10 +349,12 @@ impl BoundaryBank {
         self.ports.get(i).copied().flatten()
     }
 
-    /// The tables that make breakpoints: a port's is its own branch current as the holder counts
-    /// it, which moves where the node it stands beside does, and lands nothing of its own.
+    /// Only voltage and current imports land events. The tables correcting a voltage
+    /// boundary are sampled at the steps the circuit already takes.
     fn breaking(&self) -> impl Iterator<Item = &(Arc<Table>, f64)> {
-        self.tables.iter().zip(&self.inst).filter(|(_, b)| !matches!(b.kind, BoundaryKind::Port { .. })).filter_map(|(t, _)| t.as_ref())
+        self.tables.iter().zip(&self.inst)
+            .filter(|(_, b)| matches!(b.kind, BoundaryKind::Voltage | BoundaryKind::Current))
+            .filter_map(|(t, _)| t.as_ref())
     }
 
     fn eval_iter(&mut self, x: &[f64], cx: &EvalCx, st: &mut Stamps, insts: impl Iterator<Item = usize>) {
@@ -317,9 +384,24 @@ impl BoundaryBank {
                         st.q[w] += p.tau * x[w];
                         st.c[s[6] as usize] += p.tau;
                     }
+                    if let Some(echoes) = self.echoes.get(i) {
+                        for e in echoes {
+                            if self.tables[e.inst].is_none() { continue; }
+                            // A gain has no source scaling. Before its first feed use the static
+                            // fit. An empty gain table marks a gap and supplies zero for the round.
+                            let g = e.gain.filter(|_| e.exported).and_then(|i| self.tables[i].as_ref()).map_or(e.g, |(table, delay)| {
+                                let t = if cx.tran { cx.t } else { 0.0 };
+                                table.value(t - delay)
+                            });
+                            if g != 0.0 {
+                                st.f[br] -= g * (x[self.inst[e.inst].node as usize] - self.value(e.inst, cx));
+                                st.g[self.slots[e.slot] as usize] -= g;
+                            }
+                        }
+                    }
                 }
                 BoundaryKind::Current => st.i2(GND, b.node, self.value(i, cx)),
-                BoundaryKind::Port { .. } => {}
+                BoundaryKind::Port { .. } | BoundaryKind::Echo { .. } | BoundaryKind::EchoGain { .. } => {}
             }
         }
     }
@@ -333,16 +415,22 @@ impl Bank for BoundaryBank {
         let i = match self.inst[inst].kind {
             BoundaryKind::Voltage => x[self.br[inst] as usize],
             BoundaryKind::Current => -self.value(inst, cx),
-            BoundaryKind::Port { .. } => 0.0,
+            BoundaryKind::Port { .. } | BoundaryKind::Echo { .. } | BoundaryKind::EchoGain { .. } => 0.0,
         };
         out[..2].copy_from_slice(&[i, -i]);
     }
     fn kind(&self) -> &'static str {
         "boundary"
     }
-    fn tier(&self, _i: usize) -> Tier {
-        // A first feed can arrive after the tier plan was built, without a value edit.
-        Tier::Timed
+    fn tier(&self, i: usize) -> Tier {
+        if matches!(self.inst[i].kind, BoundaryKind::EchoGain { .. }) { return Tier::Fixed; }
+        // An echo's first feed (or a gap) changes the voltage row's Jacobian after setup.
+        // Timed folds a constant Jacobian, so evaluate that row and its echo slots on each load.
+        if matches!(self.inst[i].kind, BoundaryKind::Echo { .. }) || self.echoes.get(i).is_some_and(|es| !es.is_empty()) {
+            Tier::Iterate
+        } else {
+            Tier::Timed
+        }
     }
     fn len(&self) -> usize {
         self.inst.len()
@@ -351,11 +439,15 @@ impl Bank for BoundaryBank {
         &self.inst[i].name
     }
     fn inst_unks(&self, i: usize, out: &mut Vec<Unk>) {
+        if matches!(self.inst[i].kind, BoundaryKind::EchoGain { .. }) { return; }
         out.extend_from_slice(&[self.inst[i].node, GND]);
         if self.inst[i].kind == BoundaryKind::Voltage {
             out.push(self.br[i]);
             if let Some(p) = self.ports[i] {
                 out.push(p.w);
+            }
+            if let Some(es) = self.echoes.get(i) {
+                out.extend(es.iter().map(|e| self.inst[e.inst].node));
             }
         }
     }
@@ -363,6 +455,12 @@ impl Bank for BoundaryBank {
         if self.inst[i].kind == BoundaryKind::Voltage {
             let n = if self.ports[i].is_some() { SLOTS } else { 4 };
             out.extend_from_slice(&self.slots[i * SLOTS..i * SLOTS + n]);
+            if let Some(es) = self.echoes.get(i) {
+                out.extend(es.iter().map(|e| self.slots[e.slot]));
+            }
+        } else if let BoundaryKind::Echo { of } = self.inst[i].kind {
+            let e = self.echoes[of as usize].iter().find(|e| e.inst == i).expect("echo has a slot");
+            out.push(self.slots[e.slot]);
         }
     }
     fn setup(&mut self, topo: &mut Topology) -> Result<(), String> {
@@ -389,6 +487,29 @@ impl Bank for BoundaryBank {
             } else {
                 self.br.push(0);
                 self.slots.extend_from_slice(&[0; SLOTS]);
+            }
+        }
+        // Bank::slots hands every request to the layout in one slice. Keep the variable-length
+        // echo records separately, pointing into the tail of that slice for their remapped slots.
+        for (inst, b) in self.inst.iter().enumerate() {
+            if let BoundaryKind::Echo { of } = b.kind {
+                if !self.inst.get(of as usize).is_some_and(|v| v.kind == BoundaryKind::Voltage) {
+                    return Err(format!("{}: an echo belongs to a voltage boundary", b.name));
+                }
+                if self.echoes.is_empty() {
+                    self.echoes.resize_with(self.inst.len(), Vec::new);
+                }
+                self.echoes[of as usize].push(EchoSlot { inst, slot: self.slots.len(), g: 0.0, gain: None, exported: true });
+                self.slots.push(topo.slot(self.br[of as usize], b.node));
+            }
+        }
+        for (i, b) in self.inst.iter().enumerate() {
+            if let BoundaryKind::EchoGain { echo } = b.kind {
+                let Some(BoundaryKind::Echo { of }) = self.inst.get(echo as usize).map(|b| b.kind) else {
+                    return Err(format!("{}: a gain table belongs to an echo", b.name));
+                };
+                let e = self.echoes[of as usize].iter_mut().find(|e| e.inst == echo as usize).expect("echo has a slot");
+                e.gain = Some(i);
             }
         }
         Ok(())
@@ -428,15 +549,40 @@ impl Bank for BoundaryBank {
     }
     fn varies_after(&self, t: f64) -> bool {
         // Interpolation still varies after the last event, up to the last accepted point.
-        self.tables.iter().flatten().any(|(table, delay)| table.t.last().is_some_and(|&last| last + delay > t))
+        // A gain is read only alongside a live echo history, which covers that round.
+        self.tables.iter().zip(&self.inst).any(|(feed, b)| {
+            !matches!(b.kind, BoundaryKind::EchoGain { .. })
+                && feed.as_ref().is_some_and(|(table, delay)| table.t.last().is_some_and(|&last| last + delay > t))
+        })
     }
     fn feed(&mut self, inst: usize, table: Arc<Table>, delay: f64) -> bool {
-        self.tables[inst] = Some((table, delay));
+        // An empty feed clears a previous echo when the live history has a gap.
+        self.tables[inst] = if table.t.is_empty() && matches!(self.inst[inst].kind, BoundaryKind::Echo { .. }) {
+            None
+        } else {
+            Some((table, delay))
+        };
         true
     }
-    /// A port's impedance (`r`, `rb`, `tau`, `l`) and its value before a table (`v0`), on the
-    /// port's own instance.
+    /// A port's impedance (`r`, `rb`, `tau`, `l`) and initial value (`v0`), or an echo's static
+    /// gain (`g`) and whether it reads an exported gain (`exported`, 1 or 0). Switching that
+    /// drops the gain table, so a newly exported gain starts from `g` until its first feed.
     fn set_param(&mut self, inst: usize, key: &str, v: f64) -> bool {
+        if let BoundaryKind::Echo { of } = self.inst[inst].kind {
+            let Some(e) = self.echoes.get_mut(of as usize).and_then(|es| es.iter_mut().find(|e| e.inst == inst)) else { return false };
+            match key {
+                "g" => e.g = v,
+                "exported" => {
+                    let exported = v != 0.0;
+                    if exported != e.exported {
+                        e.exported = exported;
+                        if let Some(i) = e.gain { self.tables[i] = None; }
+                    }
+                }
+                _ => return false,
+            }
+            return true;
+        }
         let BoundaryKind::Port { of } = self.inst[inst].kind else { return false };
         if key == "v0" {
             self.inst[inst].v0 = v;
@@ -453,6 +599,14 @@ impl Bank for BoundaryBank {
         true
     }
     fn param(&self, inst: usize, key: &str) -> Option<f64> {
+        if let BoundaryKind::Echo { of } = self.inst[inst].kind {
+            let e = self.echoes.get(of as usize)?.iter().find(|e| e.inst == inst)?;
+            return match key {
+                "g" => Some(e.g),
+                "exported" => Some(if e.exported { 1.0 } else { 0.0 }),
+                _ => None,
+            };
+        }
         let BoundaryKind::Port { of } = self.inst[inst].kind else { return None };
         if key == "v0" {
             return Some(self.inst[inst].v0);

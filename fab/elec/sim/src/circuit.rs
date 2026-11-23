@@ -596,6 +596,12 @@ pub enum BoundaryKind {
     /// impedance is set as parameters (`r`, `rb`, `tau`, `l`: `r + rb / (1 + s tau) + s l`), all
     /// zero until then, where the boundary holds its value. It stamps nothing of its own.
     Port { of: u32 },
+    /// Corrects voltage boundary `of` (an index into this circuit's boundaries) by `g` times
+    /// its own node's voltage less the delayed table of that node as the far block read it.
+    /// The gain defaults to zero. Without a table the correction is inactive.
+    Echo { of: u32 },
+    /// Table of the dimensionless gain for echo instance `echo`. It owns no unknowns or stamps.
+    EchoGain { echo: u32 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

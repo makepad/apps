@@ -5877,11 +5877,17 @@ pub(crate) mod slice_bench {
             (engine, rx)
         }
         pub(crate) fn recv<T>(&mut self, rx: &std::sync::mpsc::Receiver<T>) -> T {
+            self.recv_or(rx, || false).expect("the next")
+        }
+        /// The next of `rx`, or none once `idle` (asked every frame, before `rx`) holds and nothing came.
+        pub(crate) fn recv_or<T>(&mut self, rx: &std::sync::mpsc::Receiver<T>, idle: impl Fn() -> bool) -> Option<T> {
             let start = Instant::now();
             loop {
+                let idle = idle();
                 match rx.try_recv() {
-                    Ok(value) => return value,
+                    Ok(value) => return Some(value),
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => panic!("engine disconnected"),
+                    Err(std::sync::mpsc::TryRecvError::Empty) if idle => return None,
                     Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 }
                 assert!(start.elapsed().as_secs() < 180, "the engine answers");
@@ -5966,6 +5972,12 @@ pub(crate) mod slice_bench {
         app.print.settings = setup.settings.clone();
         app.print.status = SliceStatus::Running { progress: 0.0, stage: String::new() };
         apply(&mut app.print, &PrintAction::Preview(true));
+        // An edit's run waits after each part's viewed layers (its first band) until the view has
+        // taken every publication of them: what the view draws before the rest of the plate is
+        // there does not race the engine, which on a quiet machine can finish before the view's
+        // first look.
+        let mut paced = edit.then(crate::live_slice::gates::pace_runs);
+        let mut held = false;
         if edit {
             printing.live_input(&mut app.print, Some(ev), Arc::from([]), None);
             assert_eq!(printing.gen, 9, "an edit is not a Print generation");
@@ -5975,13 +5987,33 @@ pub(crate) mod slice_bench {
         }
         let mut live_complete = false;
         loop {
-            let (at, what, preview, result) = runtime.recv(&rx);
+            // While the run is held no event may come: the view takes the newest publication on
+            // every frame, as the app's views do, until it took all of what came.
+            let next = match paced.as_ref().filter(|_| held) {
+                Some(_) => runtime.recv_or(&rx, || {
+                    if let Some(live) = live.as_ref() {
+                        let _ = live.latest();
+                    }
+                    crate::live_slice::gates::publications_taken()
+                }),
+                None => Some(runtime.recv(&rx)),
+            };
+            let Some((at, what, preview, result)) = next else {
+                assert!(out.shown.iter().any(|f| f.1 > 0), "the view draws the plate's first bands while the rest is to come: {:?}", out.shown);
+                // the rest of the plate comes
+                paced = None;
+                continue;
+            };
             let s = (at - t0).as_secs_f64();
             // The view takes the newest publication as the app's views do, on every frame (each
             // event here stands for one): the next waits for that. A take that finds the newest
             // being stored tries again on the next, as a view's does.
             if let Some(live) = live.as_ref() {
                 let _ = live.latest();
+            }
+            if what == "run held" {
+                held = true;
+                continue;
             }
             if edit && live_complete {
                 assert!(!what.starts_with("layers ") && what != "cut", "the requested settle reuses every cut and plan");
@@ -6048,6 +6080,7 @@ pub(crate) mod slice_bench {
             }
         }
         *crate::live_slice::OBSERVE.lock().unwrap() = None;
+        assert!(!edit || (held && paced.is_none()), "the edit's run waited after its first band, as the test paces it, and went on");
         out.rebuilds = crate::live_slice::REBUILDS[0].load(Ordering::Relaxed) - r0;
         drop(live);
         out
@@ -6078,8 +6111,9 @@ pub(crate) mod slice_bench {
         makepad_fab_toolpath::par::set_threads(makepad_fab_toolpath::par::budget_threads(std::thread::available_parallelism().map_or(4, |n| n.get())).min(8));
         // The engine streams the plate in bands, at any speed: several bands each end between a
         // tenth and nine tenths of the plate's layers. The view takes them at its own pace, so
-        // how many of them a publication holds depends on the machine; its first holds part of
-        // the plate, never all of it, and its last holds every layer.
+        // how many of them a publication holds depends on the machine; the run waits after its
+        // first band until the view took it (`app_slice_of`), so the first drawn holds part of
+        // the plate, never all of it, and the last holds every layer.
         let streams = |r: &AppSlice, what: &str| {
             let all: usize = r.bands.iter().sum();
             let mut sum = 0;

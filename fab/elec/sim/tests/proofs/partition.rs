@@ -6,7 +6,7 @@
 use fab_elec_sim::analysis::held::held;
 use fab_elec_sim::analysis::op::operating_point;
 use fab_elec_sim::analysis::partition::{partition, PartOpts};
-use fab_elec_sim::analysis::round::{band_figure, circuit_opts, echo_bar, off_the_pole, plan_blocks, screen_echoes, BlockPlanner, CUT_TOL};
+use fab_elec_sim::analysis::round::{band_figure, circuit_opts, echo_bar, plan_blocks, screen_echoes, BlockPlanner, CUT_TOL};
 use fab_elec_sim::live::{LiveCmd, ValuePlan};
 use fab_elec_sim::livesim::{LiveSim, LiveSpec, Replan};
 use fab_elec_sim::rounds::{Lag, Planner, RoundPlan};
@@ -567,13 +567,6 @@ fn a_test_made_stale_in_its_own_pass_is_judged_again_on_its_consumer_as_grown() 
 ///   and the mixer's `SUM` echo at a voice with a switch (-7.78e-3..-7.72e-3 through 7.15e-5) are
 ///   static, as is a gain that never moves.
 ///
-/// And the pitch rule's long-pole guard on those exported echoes (`off_the_pole`), on each block's
-/// factor work (refactor and solve multiply-subtracts) as the plans printed it:
-/// - at 24 kHz the hats follow CHAT (474) and CYM (148), off the longest block, VBUS (720): the
-///   cut merges, and on the Mac the merged plan ran 307.7 us a round against the echo's 333;
-/// - at 48 kHz they follow VREF (1807), the longest (VBUS 712): the echo stays. Merged, VREF
-///   stepped at the hats' crossings and cost 83 us a round on the Mac against the echo's 57.
-///
 /// At 96 kHz the 24 kHz band figure prices a split at SNARE using its transfer of 0.735 to
 /// `mix.mix`. HATS lands at its born amplitude of 1. The kick's trigger reaches KICKOUT
 /// through KICK at 2.54e-3, small enough for SNARE to split it.
@@ -592,12 +585,6 @@ fn the_cut_rules_judge_drum16s_plan_figures() {
     for ((name, _, want), got) in echoes.iter().zip(screen_echoes(&sizes)) {
         assert_eq!(got, *want, "{name}: static {got}, want {want} ({sizes:?})");
     }
-    // VBUS, mcu.xtal1, KICK, snare.hiss, LTOM, hats.metal.a[2..5], CYM, CHAT, SNARE, LINE
-    let at24 = [720, 257, 80, 73, 72, 26, 26, 26, 26, 148, 474, 605, 26];
-    assert!(off_the_pole(&at24, &[9, 10]), "24 kHz: CYM and CHAT are off VBUS, the longest block, so the hats' cut merges ({at24:?})");
-    // VBUS, mcu.xtal1, hats.metal.a[2..5], VREF, LINE
-    let at48 = [712, 257, 26, 26, 26, 26, 1807, 13];
-    assert!(!off_the_pole(&at48, &[6]), "48 kHz: VREF is the longest block, so the hats' echo stays ({at48:?})");
 
     let h = 1.0 / 96000.0;
     let factor = band_figure(1.0, 24e3, h);

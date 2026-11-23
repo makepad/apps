@@ -389,7 +389,7 @@ struct Placed {
 }
 
 /// A boundary source of a block: its name, kind, local node and branch (0 for a current; a holder
-/// port's is its voltage boundary's), and a port's memory `w` (0 for the others).
+/// port's is its voltage boundary's), and its port memories (0 for each absent memory).
 #[derive(Clone)]
 struct Bound {
     name: String,
@@ -397,6 +397,7 @@ struct Bound {
     node: u32,
     branch: u32,
     w: u32,
+    w2: u32,
 }
 
 /// A built plan before its round map.
@@ -1370,14 +1371,16 @@ fn build(ckt: &SimCircuit, whole: &Solver, t: f64, cuts: &[Cut], devs: &[Dev], i
     }
     // each hub consumer's holder port at the node it returns its current into (`HolderPort`):
     // inert until it is fitted (`fit_ports`), its first value the return's
-    let mut ports: Vec<(usize, String, usize, u32)> = Vec::new();
+    let mut ports = Vec::new();
     for (k, taken) in returns.iter().enumerate() {
         for &(c, j) in taken {
             let name = name_of(cuts[c as usize].node);
             let Some(of) = subs[j].devices.boundary.iter().position(|b| b.name == format!("{name}#in")) else { continue };
             let node = subs[j].devices.boundary[of].node;
-            subs[j].devices.boundary.push(Boundary { name: format!("{name}#port{k}"), node, kind: BoundaryKind::Port { of: of as u32 }, v0: 0.0 });
-            ports.push((j, format!("{name}#port{k}"), k, c));
+            let second = ckt.find_node(&name).is_some_and(|n| ckt.nodes[n as usize].supply);
+            let port = HolderPort { block: j as u32, name: format!("{name}#port{k}"), second, ..HolderPort::default() };
+            subs[j].devices.boundary.push(Boundary { name: port.name.clone(), node, kind: BoundaryKind::Port { of: of as u32, second }, v0: 0.0 });
+            ports.push((k, c, port));
         }
     }
     // the solvers, each block after the blocks whose returns it takes, so each return's first value
@@ -1427,8 +1430,8 @@ fn build(ckt: &SimCircuit, whole: &Solver, t: f64, cuts: &[Cut], devs: &[Dev], i
         let consumer = order[j];
         let rho = cuts[c as usize].soft.iter().filter(|&(&s, _)| find(root, s) == consumer).map(|(_, &r)| r).fold(0.0, f64::max);
         couplings.push(Coupling { from: (j as u32, br), to: vec![(holder as u32, name)], lag: Lag::Round, cuts: vec![(holder as u32, c)], rho });
-        if let Some((_, port, _, _)) = ports.iter().find(|p| p.0 == j && p.2 == holder && p.3 == c) {
-            plan_ports.push(HolderPort { block: j as u32, name: port.clone(), coupling: (couplings.len() - 1) as u32, ..HolderPort::default() });
+        if let Some((_, _, port)) = ports.iter().find(|(k, cut, p)| *k == holder && *cut == c && p.block as usize == j) {
+            plan_ports.push(HolderPort { coupling: (couplings.len() - 1) as u32, ..port.clone() });
         }
         labels.push(format!("the return at {} from block {j} ({})", name_of(cuts[c as usize].node), names[j]));
         hub.push(Some(name_of(cuts[c as usize].node)));
@@ -1451,10 +1454,11 @@ fn build(ckt: &SimCircuit, whole: &Solver, t: f64, cuts: &[Cut], devs: &[Dev], i
         node: s.unknown(&sub.nodes[b.node as usize].name).unwrap_or(0),
         branch: match b.kind {
             BoundaryKind::Voltage => s.unknown(&format!("{}#branch", b.name)).unwrap_or(0),
-            BoundaryKind::Port { of } => s.unknown(&format!("{}#branch", sub.devices.boundary[of as usize].name)).unwrap_or(0),
+            BoundaryKind::Port { of, .. } => s.unknown(&format!("{}#branch", sub.devices.boundary[of as usize].name)).unwrap_or(0),
             BoundaryKind::Current | BoundaryKind::Echo { .. } | BoundaryKind::EchoGain { .. } => 0,
         },
         w: if matches!(b.kind, BoundaryKind::Port { .. }) { s.unknown(&format!("{}#w", b.name)).unwrap_or(0) } else { 0 },
+        w2: if matches!(b.kind, BoundaryKind::Port { second: true, .. }) { s.unknown(&format!("{}#w2", b.name)).unwrap_or(0) } else { 0 },
     }).collect()).collect();
     Ok(Built { plan: RoundPlan { blocks, couplings, sums, ghosts, echoes, gain_couplings: Vec::new(), switches: Vec::new(), proof: None, late_tol: Vec::new(), hub_tol: None, unpipelined: Vec::new(), cuts: Vec::new(), cut_nodes: BTreeMap::new(), lands: Vec::new(), land_steps: Vec::new(), chains: Vec::new(), ports: plan_ports }, solvers, roots: order, bounds, hub, labels })
 }
@@ -1884,7 +1888,7 @@ fn fit_ports(b: &mut Built, t: f64, base: Option<(&Seed, &Solver)>, points: &[(C
         };
         let resp = shape.respond(k, &load, 0..points.len());
         // one fit a node: every return into it sees the same impedance
-        let mut done: Vec<(String, Option<(f64, f64, f64, f64, f64, usize)>)> = Vec::new();
+        let mut done: Vec<(String, Option<(PortZ, f64, usize)>)> = Vec::new();
         for i in 0..b.plan.ports.len() {
             let Some((_, hj)) = at[i].filter(|a| a.0 == k) else { continue };
             let node = b.hub[b.plan.ports[i].coupling as usize].clone().unwrap_or_default();
@@ -1893,29 +1897,31 @@ fn fit_ports(b: &mut Built, t: f64, base: Option<(&Seed, &Solver)>, points: &[(C
                 None => {
                     let fit: Vec<(usize, C64)> = (0..points.len()).filter(|&p| port_point(points, p, shape.band))
                         .filter_map(|p| Some((p, resp[p].as_ref()?[hj].as_ref()?.drive))).filter(|(_, z)| z.norm() > 0.0 && z.norm().is_finite()).collect();
-                    let found = fit_port(&fit.iter().map(|&(p, z)| (points[p].0, z)).collect::<Vec<_>>(), step).map(|(r, rb, tau, l, worst, w)| (r, rb, tau, l, worst, fit[w].0));
+                    let second = b.plan.ports[i].second;
+                    let found = fit_port(&fit.iter().map(|&(p, z)| (points[p].0, z)).collect::<Vec<_>>(), step, second)
+                        .map(|(z, worst, w)| (z, worst, fit[w].0));
                     let consumers = b.plan.ports.iter().zip(&at).filter(|(p, a)| a.is_some_and(|a| a.0 == k) && b.hub[p.coupling as usize].as_deref() == Some(node.as_str())).count();
                     log.push(match found {
-                        Some((r, rb, tau, l, worst, p)) if worst <= PORT_FIT => format!("the holder of {node} (block {k}) stands beside its {consumers} consumers as {}, leaving at most {:.1} % of its impedance (at {})",
-                            one_port(r, rb, tau, l), worst * 100.0, points[p].1),
-                        Some((r, rb, tau, l, worst, p)) => format!("the holder of {node} (block {k}) fits no one-port within {PORT_FIT} (the nearest, {}, leaves {:.0} % at {}): its {consumers} consumers' returns are read bare",
-                            one_port(r, rb, tau, l), worst * 100.0, points[p].1),
+                        Some((z, worst, p)) if worst <= PORT_FIT => format!("the holder of {node} (block {k}) stands beside its {consumers} consumers as {}, leaving at most {:.1} % of its impedance (at {})",
+                            one_port(z), worst * 100.0, points[p].1),
+                        Some((z, worst, p)) => format!("the holder of {node} (block {k}) fits no one-port within {PORT_FIT} (the nearest, {}, leaves {:.0} % at {}): its {consumers} consumers' returns are read bare",
+                            one_port(z), worst * 100.0, points[p].1),
                         None => format!("the holder of {node} (block {k}) has no impedance to fit: its {consumers} consumers' returns are read bare"),
                     });
-                    let kept = found.filter(|f| f.4 <= PORT_FIT);
+                    let kept = found.filter(|f| f.1 <= PORT_FIT);
                     done.push((node, kept));
                     kept
                 }
             };
-            let Some((r, rb, tau, l, _, _)) = fitted else { continue };
+            let Some((z, _, _)) = fitted else { continue };
             let port = &mut b.plan.ports[i];
-            (port.r, port.rb, port.tau, port.l) = (r, rb, tau, l);
+            (port.r, port.rb, port.tau, port.rb2, port.tau2, port.l) = (z.r, z.rb, z.tau, z.rb2, z.tau2, z.l);
             let (block, name) = (port.block as usize, port.name.clone());
-            for (key, v) in [("r", r), ("rb", rb), ("tau", tau), ("l", l)] {
+            for (key, v) in port.params() {
                 b.solvers[block].set_param(&name, key, v);
             }
             if let Some(j) = b.bounds[block].iter().position(|x| x.name == name) {
-                shape.port_z[block][j] = Some((r, rb, l));
+                shape.port_z[block][j] = Some(z);
             }
         }
     }
@@ -1927,10 +1933,28 @@ fn port_point(points: &[(C64, String)], p: usize, band: f64) -> bool {
     p + 1 == points.len() || (p > 0 && in_band(points[p].0, band))
 }
 
-/// A holder port's impedance at `s`: `r + rb / (1 + s tau) + s l`.
-fn port_z(s: C64, r: f64, rb: f64, tau: f64, l: f64) -> C64 {
+/// The fitted impedance shared by the holder's consumers and checked again on a re-proof.
+#[derive(Clone, Copy, Default)]
+struct PortZ {
+    r: f64,
+    rb: f64,
+    tau: f64,
+    rb2: f64,
+    tau2: f64,
+    l: f64,
+}
+
+impl From<&HolderPort> for PortZ {
+    fn from(p: &HolderPort) -> Self {
+        PortZ { r: p.r, rb: p.rb, tau: p.tau, rb2: p.rb2, tau2: p.tau2, l: p.l }
+    }
+}
+
+/// A holder port's impedance at `s`: `r + rb / (1 + s tau) + rb2 / (1 + s tau2) + s l`.
+fn port_z(s: C64, p: PortZ) -> C64 {
     let one = C64::new(1.0, 0.0);
-    C64::new(r, 0.0) + C64::new(rb, 0.0) / (one + s.scale(tau)) + s.scale(l)
+    let z = C64::new(p.r, 0.0) + C64::new(p.rb, 0.0) / (one + s.scale(p.tau)) + s.scale(p.l);
+    if p.rb2 > 0.0 { z + C64::new(p.rb2, 0.0) / (one + s.scale(p.tau2)) } else { z }
 }
 
 /// `fit_ports` for a plan from the run or a fixed start: from a fixed start the fit at the key's
@@ -1950,8 +1974,8 @@ fn fit_ports_keyed(b: &mut Built, t: f64, others: &Others, whole: &Solver, point
     let key = structure_of(&b.plan);
     let kept = others.ports.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
     if let Some((ports, lines)) = kept {
-        for p in ports.iter().filter(|p| p.r + p.rb + p.l > 0.0) {
-            for (k, v) in [("r", p.r), ("rb", p.rb), ("tau", p.tau), ("l", p.l)] {
+        for p in ports.iter().filter(|p| p.r + p.rb + p.rb2 + p.l > 0.0) {
+            for (k, v) in p.params() {
                 b.solvers[p.block as usize].set_param(&p.name, k, v);
             }
         }
@@ -1964,25 +1988,32 @@ fn fit_ports_keyed(b: &mut Built, t: f64, others: &Others, whole: &Solver, point
     others.ports.lock().unwrap_or_else(|e| e.into_inner()).insert(key, (b.plan.ports.clone(), log[from..].to_vec()));
 }
 
-/// A fitted one-port in words: `r + rb || C` or `r + L`.
-fn one_port(r: f64, rb: f64, tau: f64, l: f64) -> String {
-    if l > 0.0 {
-        format!("{r:.3e} ohm and {l:.3e} H in series")
-    } else if rb > 0.0 {
-        format!("{r:.3e} ohm and {rb:.3e} ohm || {:.3e} F in series", tau / rb)
-    } else {
-        format!("{r:.3e} ohm")
+/// A fitted one-port in words, with each parallel RC section expressed in ohms and farads.
+fn one_port(p: PortZ) -> String {
+    let mut words = format!("{:.3e} ohm", p.r);
+    for (rb, tau) in [(p.rb, p.tau), (p.rb2, p.tau2)] {
+        if rb > 0.0 {
+            let _ = write!(words, " and {rb:.3e} ohm || {:.3e} F", tau / rb);
+        }
     }
+    if p.l > 0.0 { let _ = write!(words, " and {:.3e} H", p.l); }
+    if p.rb > 0.0 || p.rb2 > 0.0 || p.l > 0.0 { words.push_str(" in series"); }
+    words
 }
 
 /// A passive one-port fitted to a driving-point impedance `z` at points `s` (the map's band and
 /// the step's matrix), weighed to `|z|`: `r + rb / (1 + s tau)` with `r, rb >= 0` and the memory
 /// no faster than the `step` (a faster one rings under the trapezoid), or `r + s l` with
-/// `r, l >= 0` (a rail behind a buffer: an inductance in the band). Each is a least-squares fit in
-/// its two values, the first over a grid of `tau` from the step up, 20 a decade over twelve
-/// decades. The form that leaves least at its worst point wins: `(r, rb, tau, l)`, that worst share
-/// of `|z|`, and its point's index in `s`. None with no point. O(points x the grid).
-fn fit_port(fit: &[(C64, C64)], step: f64) -> Option<(f64, f64, f64, f64, f64, usize)> {
+/// `r, l >= 0` (a rail behind a buffer: an inductance in the band); at a declared supply
+/// (`second`) also `r + rb / (1 + s tau) + rb2 / (1 + s tau2)`, with `rb, rb2 >= 0` (a rail's
+/// local and bulk capacitance, each behind its own resistance). Each is a least-squares fit in its
+/// linear values, its time constants searched from the step up: one `tau` over a grid of 20 a
+/// decade over twelve decades; a pair over every pair of every eighth of those, then by a pattern
+/// search from the best (a pair's local minimum is not the single `tau`'s: that one sits between
+/// the pair's). The form that leaves least at its worst point wins: its impedance, that worst
+/// share of `|z|`, and its point's index in `s`. None with no point. O(points x (the grid + the
+/// coarse grid's pairs)).
+fn fit_port(fit: &[(C64, C64)], step: f64, second: bool) -> Option<(PortZ, f64, usize)> {
     if fit.is_empty() {
         return None;
     }
@@ -2008,9 +2039,9 @@ fn fit_port(fit: &[(C64, C64)], step: f64) -> Option<(f64, f64, f64, f64, f64, u
         }
         (b >= 0.0 && a.is_finite() && b.is_finite()).then_some((a, b))
     };
-    let mut best: Option<(f64, f64, f64, f64, f64, usize)> = None;
-    let mut take = |cand: (f64, f64, f64, f64, f64, usize)| {
-        if best.is_none_or(|b| cand.4 < b.4) {
+    let mut best: Option<(PortZ, f64, usize)> = None;
+    let mut take = |cand: (PortZ, f64, usize)| {
+        if best.is_none_or(|b| cand.1 < b.1) {
             best = Some(cand);
         }
     };
@@ -2018,15 +2049,101 @@ fn fit_port(fit: &[(C64, C64)], step: f64) -> Option<(f64, f64, f64, f64, f64, u
         let tau = step * 10f64.powf(k as f64 / 20.0);
         let g = move |s: C64| C64::new(1.0, 0.0) / (C64::new(1.0, 0.0) + s.scale(tau));
         if let Some((r, rb)) = solve(&g) {
-            let (w, at) = worst(&|s| port_z(s, r, rb, tau, 0.0));
-            take((r, rb, tau, 0.0, w, at));
+            let z = PortZ { r, rb, tau, ..PortZ::default() };
+            let (w, at) = worst(&|s| port_z(s, z));
+            take((z, w, at));
         }
     }
     if let Some((r, l)) = solve(&|s| s) {
-        let (w, at) = worst(&|s| port_z(s, r, 0.0, 0.0, l));
-        take((r, 0.0, 0.0, l, w, at));
+        let z = PortZ { r, l, ..PortZ::default() };
+        let (w, at) = worst(&|s| port_z(s, z));
+        take((z, w, at));
+    }
+    if second {
+        let one = C64::new(1.0, 0.0);
+        // least squares in (r, rb, rb2) of `z ~ r + rb / (1 + s t1) + rb2 / (1 + s t2)`, rows
+        // weighed by 1/|z|; a negative `r` refitted as zero; None for a negative section or a
+        // singular pair
+        let pair = |t1: f64, t2: f64| -> Option<(PortZ, f64, usize)> {
+            let (mut a, mut b) = ([[0.0f64; 3]; 3], [0.0f64; 3]);
+            for &(s, z) in fit {
+                let w2 = 1.0 / (z.norm() * z.norm());
+                let f = [one, one / (one + s.scale(t1)), one / (one + s.scale(t2))];
+                for i in 0..3 {
+                    for j in 0..3 {
+                        a[i][j] += w2 * (f[i].re * f[j].re + f[i].im * f[j].im);
+                    }
+                    b[i] += w2 * (f[i].re * z.re + f[i].im * z.im);
+                }
+            }
+            let mut x = solve3(a, b)?;
+            if x[0] < 0.0 {
+                let d = a[1][1] * a[2][2] - a[1][2] * a[2][1];
+                if !(d.abs() > 1e-12 * a[1][1] * a[2][2]) {
+                    return None;
+                }
+                x = [0.0, (b[1] * a[2][2] - b[2] * a[1][2]) / d, (a[1][1] * b[2] - a[2][1] * b[1]) / d];
+            }
+            if !(x[1] >= 0.0 && x[2] >= 0.0 && x.iter().all(|v| v.is_finite())) {
+                return None;
+            }
+            let z = PortZ { r: x[0], rb: x[1], tau: t1, rb2: x[2], tau2: t2, l: 0.0 };
+            let (w, at) = worst(&|s| port_z(s, z));
+            Some((z, w, at))
+        };
+        // every pair of a coarse grid, every eighth time constant of the one-section grid; then
+        // a pattern search from the best, each time constant moved up or down by a factor that
+        // starts at the coarse grid's step and is square-rooted where neither moves, to 1.001
+        let coarse: Vec<f64> = (0..=240).step_by(8).map(|k| step * 10f64.powf(k as f64 / 20.0)).collect();
+        let mut found: Option<((PortZ, f64, usize), f64, f64)> = None;
+        for (i, &t1) in coarse.iter().enumerate() {
+            for &t2 in &coarse[i + 1..] {
+                if let Some(f) = pair(t1, t2).filter(|f| found.is_none_or(|b| f.1 < b.0 .1)) {
+                    found = Some((f, t1, t2));
+                }
+            }
+        }
+        if let Some(mut b) = found {
+            let mut factor = 10f64.powf(8.0 / 20.0);
+            while factor > 1.001 {
+                let mut moved = false;
+                for which in 0..2 {
+                    for d in [factor, 1.0 / factor] {
+                        let (t1, t2) = if which == 0 { (b.1 * d, b.2) } else { (b.1, b.2 * d) };
+                        if t1 >= t2 || t1 < step {
+                            continue;
+                        }
+                        if let Some(f) = pair(t1, t2).filter(|f| f.1 < b.0 .1) {
+                            (b, moved) = ((f, t1, t2), true);
+                        }
+                    }
+                }
+                if !moved {
+                    factor = factor.sqrt();
+                }
+            }
+            take(b.0);
+        }
     }
     best
+}
+
+/// `a x = b` for three unknowns by Cramer's rule; None where `a` is singular to its diagonal.
+fn solve3(a: [[f64; 3]; 3], b: [f64; 3]) -> Option<[f64; 3]> {
+    let det = |m: &[[f64; 3]; 3]| m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+    let d = det(&a);
+    if !(d.abs() > 1e-12 * a[0][0] * a[1][1] * a[2][2]) {
+        return None;
+    }
+    let mut x = [0.0; 3];
+    for (k, x) in x.iter_mut().enumerate() {
+        let mut m = a;
+        for i in 0..3 {
+            m[i][k] = b[i];
+        }
+        *x = det(&m) / d;
+    }
+    Some(x)
 }
 
 /// What a map found, and failing, the two blocks to merge and why (`Shape::fold`).
@@ -2287,11 +2404,11 @@ impl RoundProof {
         // an edited holder still within its ports' fit bar, else the plan is made again with a
         // fresh fit (`fit_ports`)
         let points = &self.shape.points;
-        for &(k, j, (r, rb, tau, l), ref node) in &self.shape.port_fits {
+        for &(k, j, port, ref node) in &self.shape.port_fits {
             let Some(e) = edited.iter().position(|x| x.0 == k) else { continue };
             let worst = (0..n).filter(|&p| port_point(points, p, self.shape.band)).filter_map(|p| {
                 let z = fresh[e][p].as_ref()?[j].as_ref()?.drive;
-                (z.norm() > 0.0 && z.norm().is_finite()).then(|| ((z - port_z(points[p].0, r, rb, tau, l)).norm() / z.norm(), p))
+                (z.norm() > 0.0 && z.norm().is_finite()).then(|| ((z - port_z(points[p].0, port)).norm() / z.norm(), p))
             }).fold((0.0f64, 0usize), |m, x| if x.0 > m.0 { x } else { m });
             if worst.0 > PORT_FIT {
                 return Err(format!("the holder of {node} (block {k}) no longer fits its port within {PORT_FIT}: it leaves {:.0} % at {}; the plan is made again with a fresh fit", worst.0 * 100.0, points[worst.1].1));
@@ -2440,13 +2557,13 @@ struct Shape {
     mine: Vec<Vec<(u32, usize)>>,
     /// Per row of `M` that is a returned current: the (block, boundary) it is taken at.
     drives: Vec<Vec<(usize, usize)>>,
-    /// Per block, per boundary: a holder port's impedance `(r, rb, l)` as the plan fitted it
+    /// Per block, per boundary: a holder port's impedance as the plan fitted it
     /// (`RoundPlan::ports`), what a unit of its value moves its rows by (`respond`).
-    port_z: Vec<Vec<Option<(f64, f64, f64)>>>,
+    port_z: Vec<Vec<Option<PortZ>>>,
     /// Each fitted holder port's holder, the boundary its returns are taken at, its impedance
-    /// `(r, rb, tau, l)` and its node: what a re-proof checks the holder against again
+    /// and its node: what a re-proof checks the holder against again
     /// (`RoundProof::reprove`).
-    port_fits: Vec<(usize, usize, (f64, f64, f64, f64), String)>,
+    port_fits: Vec<(usize, usize, PortZ, String)>,
 }
 
 impl Shape {
@@ -2485,14 +2602,14 @@ impl Shape {
             feed.insert((p.block, p.name.as_str()), p.coupling as usize);
         }
         let port_z = b.bounds.iter().enumerate().map(|(k, bounds)| bounds.iter().map(|x| {
-            b.plan.ports.iter().find(|p| p.block as usize == k && p.name == x.name).map(|p| (p.r, p.rb, p.l))
+            b.plan.ports.iter().find(|p| p.block as usize == k && p.name == x.name).map(PortZ::from)
         }).collect()).collect();
-        let mut port_fits: Vec<(usize, usize, (f64, f64, f64, f64), String)> = Vec::new();
-        for p in b.plan.ports.iter().filter(|p| p.r + p.rb + p.l > 0.0) {
+        let mut port_fits: Vec<(usize, usize, PortZ, String)> = Vec::new();
+        for p in b.plan.ports.iter().filter(|p| p.r + p.rb + p.rb2 + p.l > 0.0) {
             let Some((holder, name)) = couplings[p.coupling as usize].to.first() else { continue };
             let Some(j) = b.bounds[*holder as usize].iter().position(|x| x.name == *name) else { continue };
             if !port_fits.iter().any(|f| (f.0, f.1) == (*holder as usize, j)) {
-                port_fits.push((*holder as usize, j, (p.r, p.rb, p.tau, p.l), b.hub[p.coupling as usize].clone().unwrap_or_default()));
+                port_fits.push((*holder as usize, j, PortZ::from(p), b.hub[p.coupling as usize].clone().unwrap_or_default()));
             }
         }
         let mut export: HashMap<(u32, u32), usize> = HashMap::new();
@@ -2547,11 +2664,12 @@ impl Shape {
                 x.fill(C64::ZERO_C);
                 match (bound.kind, *port) {
                     (BoundaryKind::Voltage, _) => x[bound.branch as usize] = C64::new(1.0, 0.0),
-                    // a unit of the port's value: `+(r + s l)` on the branch row, `+rb` on the
-                    // memory's, as the residuals take it
-                    (BoundaryKind::Port { .. }, Some((r, rb, l))) => {
-                        x[bound.branch as usize] = -(C64::new(r, 0.0) + sp.scale(l));
-                        x[bound.w as usize] = C64::new(-rb, 0.0);
+                    // A unit of the port's value adds r + s l to the branch residual and
+                    // the section's resistance to each memory residual.
+                    (BoundaryKind::Port { .. }, Some(z)) => {
+                        x[bound.branch as usize] = -(C64::new(z.r, 0.0) + sp.scale(z.l));
+                        x[bound.w as usize] = C64::new(-z.rb, 0.0);
+                        if bound.w2 != 0 { x[bound.w2 as usize] = C64::new(-z.rb2, 0.0); }
                     }
                     (BoundaryKind::Port { .. }, None) => {}
                     (BoundaryKind::Echo { .. } | BoundaryKind::EchoGain { .. }, _) => return None,

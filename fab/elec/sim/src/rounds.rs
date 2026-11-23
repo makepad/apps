@@ -471,7 +471,7 @@ pub struct Echo {
 /// (`BoundaryKind::Port`, Fable's Q3 answer): fed its own return as the holder reads it, the same
 /// table at the same delay (`Rounds::feed`), so the node moves at once by what the holder will do a
 /// round later. Its impedance is the holder's driving-point impedance at the node, fitted over the
-/// map's points (`r + rb / (1 + s tau) + s l`); all zero where none fits, and the port holds the
+/// map's points (`r + rb / (1 + s tau) + rb2 / (1 + s tau2) + s l`); all zero where none fits, and the port holds the
 /// node as the holder exported it.
 ///
 /// It stands on the consumer's side only, for its own draw. The holder still reads every
@@ -485,10 +485,24 @@ pub struct HolderPort {
     pub name: String,
     /// The return's coupling, read by the holder alone.
     pub coupling: u32,
+    /// A declared supply gives this port a second RC memory, even before the fit.
+    pub second: bool,
     pub r: f64,
     pub rb: f64,
     pub tau: f64,
+    /// Resistance of the second parallel RC section, zero when unused.
+    pub rb2: f64,
+    /// Time constant in seconds of the second parallel RC section.
+    pub tau2: f64,
     pub l: f64,
+}
+
+impl HolderPort {
+    /// The impedance parameters accepted by this port's boundary.
+    pub(crate) fn params(&self) -> impl Iterator<Item = (&'static str, f64)> {
+        [("r", self.r), ("rb", self.rb), ("tau", self.tau), ("l", self.l), ("rb2", self.rb2), ("tau2", self.tau2)]
+            .into_iter().take(if self.second { 6 } else { 4 })
+    }
 }
 
 /// An export a jump is born on that some reader splits, and the tree its jumps reach (the relay
@@ -1106,14 +1120,13 @@ pub(crate) struct Carry {
 /// (`HolderPort`); true when it changed.
 fn port_into(s: &mut Solver, p: &HolderPort) -> bool {
     let Some((bank, i)) = s.find_device(&p.name) else { return false };
-    let z = [("r", p.r), ("rb", p.rb), ("tau", p.tau), ("l", p.l)];
-    if z.iter().all(|&(key, v)| s.banks[bank].param(i, key) == Some(v)) {
-        return false;
+    let mut changed = false;
+    for (key, v) in p.params() {
+        if s.banks[bank].param(i, key).is_some_and(|old| old != v) {
+            changed |= s.set_param(&p.name, key, v);
+        }
     }
-    for (key, v) in z {
-        s.set_param(&p.name, key, v);
-    }
-    true
+    changed
 }
 
 /// Installs the signed gain in a retained solver if it differs from the plan.

@@ -6,12 +6,12 @@
 use fab_elec_sim::analysis::held::held;
 use fab_elec_sim::analysis::op::operating_point;
 use fab_elec_sim::analysis::partition::{partition, PartOpts};
-use fab_elec_sim::analysis::round::{band_figure, circuit_opts, echo_bar, off_the_pole, plan_blocks, screen_echoes, BlockPlanner, CUT_TOL};
+use fab_elec_sim::analysis::round::{band_figure, circuit_opts, echo_bar, plan_blocks, screen_echoes, BlockPlanner, CUT_TOL};
 use fab_elec_sim::live::{LiveCmd, ValuePlan};
 use fab_elec_sim::livesim::{LiveSim, LiveSpec, Replan};
 use fab_elec_sim::rounds::{Lag, Planner, RoundPlan};
 use fab_elec_sim::stamp::UnkKind;
-use fab_elec_sim::{CtlKind, ModelKind, Record, SimCircuit, SimDiag, Sink, Solver, Source, Wave};
+use fab_elec_sim::{CtlKind, GpioParams, ModelKind, PinMode, Record, SimCircuit, SimDiag, Sink, Solver, Source, Wave};
 use std::sync::{Arc, Mutex};
 
 fn two_voices() -> SimCircuit {
@@ -567,13 +567,6 @@ fn a_test_made_stale_in_its_own_pass_is_judged_again_on_its_consumer_as_grown() 
 ///   and the mixer's `SUM` echo at a voice with a switch (-7.78e-3..-7.72e-3 through 7.15e-5) are
 ///   static, as is a gain that never moves.
 ///
-/// And the pitch rule's long-pole guard on those exported echoes (`off_the_pole`), on each block's
-/// factor work (refactor and solve multiply-subtracts) as the plans printed it:
-/// - at 24 kHz the hats follow CHAT (474) and CYM (148), off the longest block, VBUS (720): the
-///   cut merges, and on the Mac the merged plan ran 307.7 us a round against the echo's 333;
-/// - at 48 kHz they follow VREF (1807), the longest (VBUS 712): the echo stays. Merged, VREF
-///   stepped at the hats' crossings and cost 83 us a round on the Mac against the echo's 57.
-///
 /// At 96 kHz the 24 kHz band figure prices a split at SNARE using its transfer of 0.735 to
 /// `mix.mix`. HATS lands at its born amplitude of 1. The kick's trigger reaches KICKOUT
 /// through KICK at 2.54e-3, small enough for SNARE to split it.
@@ -592,12 +585,6 @@ fn the_cut_rules_judge_drum16s_plan_figures() {
     for ((name, _, want), got) in echoes.iter().zip(screen_echoes(&sizes)) {
         assert_eq!(got, *want, "{name}: static {got}, want {want} ({sizes:?})");
     }
-    // VBUS, mcu.xtal1, KICK, snare.hiss, LTOM, hats.metal.a[2..5], CYM, CHAT, SNARE, LINE
-    let at24 = [720, 257, 80, 73, 72, 26, 26, 26, 26, 148, 474, 605, 26];
-    assert!(off_the_pole(&at24, &[9, 10]), "24 kHz: CYM and CHAT are off VBUS, the longest block, so the hats' cut merges ({at24:?})");
-    // VBUS, mcu.xtal1, hats.metal.a[2..5], VREF, LINE
-    let at48 = [712, 257, 26, 26, 26, 26, 1807, 13];
-    assert!(!off_the_pole(&at48, &[6]), "48 kHz: VREF is the longest block, so the hats' echo stays ({at48:?})");
 
     let h = 1.0 / 96000.0;
     let factor = band_figure(1.0, 24e3, h);
@@ -606,4 +593,67 @@ fn the_cut_rules_judge_drum16s_plan_figures() {
     assert!(snare > 1.0, "HATS into SNARE should land at its born amplitude, got {snare} times the bar");
     let kickout = 2.54e-3 * snare;
     assert!(kickout < 1.0, "KICKOUT into SNARE should stay split at the kick's relayed amplitude, got {kickout} times the bar");
+}
+
+/// A Schmitt-trigger RC oscillator (timing node `i`, 390 k onto 10 nF) whose output `o` drives an
+/// RC ladder through 100 k at `m0`: `LADDER` sections of 1 k and 10 nF, read at its far end by a
+/// listener `out`. A transistor whose base a pad drives through 100 k loads `m0` through 10 k, so
+/// the pad's level sets how much of `o` reaches `m0`.
+fn pitch_ladder() -> SimCircuit {
+    let mut c = SimCircuit::new();
+    c.model("lo", ModelKind::Sw, &[("vt", 2.35), ("vh", 0.5), ("ron", 50.0), ("roff", 1e9)]);
+    c.model("hi", ModelKind::Sw, &[("vt", -2.35), ("vh", 0.5), ("ron", 50.0), ("roff", 1e9)]);
+    c.model("qn", ModelKind::Npn, &[("is", 1e-14), ("bf", 200.0)]);
+    c.v("vs", "v0", "0", Source::dc(5.0));
+    c.sw("slo", "o", "0", "i", "0", "lo", false);
+    c.sw("shi", "v0", "o", "0", "i", "hi", true);
+    c.r("rf", "o", "i", 390e3);
+    c.c("ct", "i", "0", 10e-9);
+    c.c("co", "o", "0", 10e-12);
+    c.r("rm", "o", "m0", 100e3);
+    c.c("cm", "m0", "0", 1e-9);
+    for k in 0..LADDER {
+        c.r(&format!("rl{k}"), &format!("m{k}"), &format!("m{}", k + 1), 1e3);
+        c.c(&format!("cl{k}"), &format!("m{}", k + 1), "0", 10e-9);
+    }
+    c.v("vdd", "vdd", "0", Source::dc(3.3));
+    let pad = GpioParams { r_on_h: 25.0, r_on_l: 25.0, r_pull: 40e3, r_leak: 1e12, t_edge: 5e-9, vih: 0.55, vil: 0.45 };
+    c.gpio("pa0", "pad", "vdd", "0", pad, PinMode::OutLow);
+    c.r("rb", "pad", "b", 100e3);
+    c.q("qg", "g", "b", "0", "qn");
+    c.r("rg", "m0", "g", 10e3);
+    c.vctl("gout", CtlKind::Vccs, "0", "out", &format!("m{LADDER}"), "0", 1e-4);
+    c.r("rout", "out", "0", 10e3);
+    c.c("cout", "out", "0", 1e-9);
+    c
+}
+
+/// `pitch_ladder`'s sections: enough that its block's refactor and solve take the plan's most
+/// multiply-subtracts.
+const LADDER: usize = 40;
+
+/// The pitch rule (`merge_pitch_cuts`) on `pitch_ladder`: the cut at `o` puts the oscillator
+/// before the ladder, which reads `o` in the same round while the oscillator reads `m0` late,
+/// corrected by an echo through `rm`'s ghost in its block. The pad's level moves the echo's gain by
+/// more than a reader with switches of its own may keep static, so the size screen would export
+/// it, and the oscillator's and the ladder's islands merge: one block solves `i`, `o` and `m0`.
+/// The ladder's block is the plan's longest (a refactor and a solve 140 multiply-subtracts, the
+/// oscillator's 108), where the rule once kept the cut: the echo corrects the oscillator's late
+/// copy of `m0` for its own moves only, and an event of the ladder's block would reach its
+/// crossings late.
+#[test]
+fn a_pitch_readers_cut_merges_where_its_far_block_is_the_longest() {
+    let c = pitch_ladder();
+    let opts = PartOpts { min_island: 2, ..VOICE_OPTS };
+    let mut whole = Solver::new(&c).expect("the ladder builds");
+    operating_point(&mut whole, false).expect("the ladder has an operating point");
+    let plan = plan_blocks(&c, &whole, 0.0, &opts).expect("the ladder plans").expect("the ladder splits");
+    let rule = plan.report.lines().find(|l| l.contains("(whose crossings set a pitch)"));
+    assert!(rule.is_some_and(|l| l.contains(" at o ") && l.contains("following m0") && l.contains(": merged")), "the oscillator's echo of m0 merges its cut: {}", plan.report);
+    let block = |name: &str| plan.plan.blocks.iter().position(|b| b.own.iter().any(|&(_, g)| whole.unknowns[g as usize].name == name))
+        .unwrap_or_else(|| panic!("a block solves {name}: {}", plan.report));
+    let merged = block("o");
+    assert!(block("i") == merged && block("m0") == merged && block(&format!("m{LADDER}")) == merged, "one block solves the oscillator and the ladder: {}", plan.report);
+    let solves = |k: usize| plan.plan.blocks[k].own.len();
+    assert!((0..plan.plan.blocks.len()).all(|k| k == merged || solves(k) < solves(merged)), "the merged block is the plan's longest: {}", plan.report);
 }

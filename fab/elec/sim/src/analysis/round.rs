@@ -26,9 +26,9 @@
 //!   for the round.
 //!   An echo the size screen would export at a reader whose own crossings set a pitch corrects a
 //!   cut that pitch hears. Once the plan passes its round map, such a cut's reader and far block
-//!   merge instead unless the far block is the plan's longest, where stepping at the reader's
-//!   crossings would land on the round (`merge_pitch_cuts`, Fable's Q22 option (c)); the plan is
-//!   then taken again from there.
+//!   merge instead (`merge_pitch_cuts`, Fable's Q22 option (c)); the plan is then taken again from
+//!   there. The echo corrects the reader's late copy for its own moves, not for the far block's: an
+//!   event there (a switch, a gate) reaches the reader late and moves its crossings for good.
 //! - Reading a branch current across islands cannot be a boundary voltage, and a same-round cycle
 //!   cannot be ordered: such islands merge, and the report says why.
 //! - Block 0 is the control island (every GPIO pad), alone at stage 0: nothing it reads is late.
@@ -638,7 +638,7 @@ fn plan_in_states(ckt: &SimCircuit, whole: &Solver, t: f64, opts: &PartOpts, cac
             let table_start = Instant::now();
             let (table, relay) = charge_hold(&built, whole, &others, t, 0.5 / o.fmax, &o, &own, cache, key);
             table_ms += table_start.elapsed().as_secs_f64() * 1e3;
-            if merge_pitch_cuts(t, 0.5 / o.fmax, &mut root, &h, &built, &relay, &mut log) {
+            if merge_pitch_cuts(&mut root, &h, &built, &relay, &mut log) {
                 settled = None;
                 continue;
             }
@@ -751,9 +751,9 @@ fn plan_in_states(ckt: &SimCircuit, whole: &Solver, t: f64, opts: &PartOpts, cac
         let table_start = Instant::now();
         let (table, relay) = charge_hold(&built, whole, &others, t, 0.5 / o.fmax, &o, &own, cache, key);
         table_ms += table_start.elapsed().as_secs_f64() * 1e3;
-        // a pitch reader's echo the screen would export: its cut merges where that is estimated
-        // no slower, and the settled plan stands (a later failure merges its pair)
-        if merge_pitch_cuts(t, 0.5 / o.fmax, &mut root, &h, &built, &relay, &mut log) {
+        // a pitch reader's echo the screen would export: its cut merges, and the settled plan stands
+        // (a later failure merges its pair)
+        if merge_pitch_cuts(&mut root, &h, &built, &relay, &mut log) {
             (settled, proven) = (None, None);
             continue;
         }
@@ -1764,13 +1764,13 @@ fn fit_echoes(plan: &mut RoundPlan, solvers: &mut [Solver], relay: &Relay, repor
 /// The pitch rule (Fable's Q22 option (c)), on a plan `b` that passed its round map: an echo the
 /// size screen would export (`screen`) at a reader holding a switch of the circuit's own, whose
 /// crossings set a pitch (`Relay::switching`), corrects a cut that pitch hears, so its reader's
-/// and its far block's islands merge instead, unless a far block it would join is the plan's
-/// longest (`off_the_pole`, on each block's factor work, `block_work`). A merge makes the far
-/// block step at the pitch reader's crossings, which no static price sees; on the longest block
-/// that lands directly on the round, and off it the stages the merge saves absorb it. The echoes
-/// group by the blocks they would join, and each group merges into `root` or stays; `log` says
-/// which and why. Whether any merged. O(echoes + each block's factor).
-fn merge_pitch_cuts(t: f64, h_step: f64, root: &mut [usize], h: &Held, b: &Built, relay: &Relay, log: &mut Vec<String>) -> bool {
+/// and its far block's islands merge instead. The echo corrects the reader's late copy of the far
+/// node for the reader's own moves; an event of the far block reaches it late and moves its
+/// crossings for good (drum16 at 48 kHz: a hit stepped the hats 15 to 26 us). The merged block
+/// steps at the reader's crossings, which no static price sees, even where it is the plan's
+/// longest. The echoes group by the blocks they would join and each group merges into `root`;
+/// `log` says which. Whether any merged. O(echoes).
+fn merge_pitch_cuts(root: &mut [usize], h: &Held, b: &Built, relay: &Relay, log: &mut Vec<String>) -> bool {
     let nb = b.plan.blocks.len();
     let mut group: Vec<usize> = (0..nb).collect();
     let (mut count, mut far_of) = (vec![0usize; nb], vec![false; nb]);
@@ -1800,52 +1800,14 @@ fn merge_pitch_cuts(t: f64, h_step: f64, root: &mut [usize], h: &Held, b: &Built
         }
     }
     groups.retain(|_, g| g.0.len() > 1);
-    if groups.is_empty() {
-        return false;
-    }
-    let Some(prices) = b.solvers.iter().map(|s| block_work(s, t, h_step)).collect::<Option<Vec<usize>>>() else {
-        log.push("the pitch rule keeps its echoes: a block of the plan has no factor at its state".into());
-        return false;
-    };
-    let pole = (0..nb).max_by_key(|&k| prices[k]).expect("a plan has blocks");
-    let named = |ks: &[usize]| ks.iter().map(|&k| format!("{} {}", b.plan.blocks[k].name, prices[k])).collect::<Vec<_>>().join(", ");
-    let mut any = false;
-    for (blocks, pitch, echoes, far) in groups.into_values() {
-        let what = format!("{echoes} echoes the size screen would export at {} (whose crossings set a pitch), following {}", named(&pitch), named(&far));
-        let longest = format!("{} {} multiply-subtracts a refactor and a solve", b.plan.blocks[pole].name, prices[pole]);
-        if off_the_pole(&prices, &far) {
-            log.push(format!("{what}: merged, off the plan's longest block ({longest})"));
-            for w in blocks.windows(2) {
-                merge(root, b.roots[w[0]], b.roots[w[1]], "the pitch rule, as above", h, log);
-            }
-            any = true;
-        } else {
-            log.push(format!("{what}, stay: a far block is the plan's longest ({longest}), where stepping at their crossings lands on the round"));
+    let named = |ks: &[usize]| ks.iter().map(|&k| b.plan.blocks[k].name.as_str()).collect::<Vec<_>>().join(", ");
+    for (blocks, pitch, echoes, far) in groups.values() {
+        log.push(format!("{echoes} echoes the size screen would export at {} (whose crossings set a pitch), following {}: merged", named(pitch), named(far)));
+        for w in blocks.windows(2) {
+            merge(root, b.roots[w[0]], b.roots[w[1]], "the pitch rule, as above", h, log);
         }
     }
-    any
-}
-
-/// The pitch rule's guard (`merge_pitch_cuts`): a pitch reader's cut merges unless one of the far
-/// blocks it would join (`far`, indices into `prices`, each block's price) is the plan's longest
-/// block, ties included. O(blocks).
-pub fn off_the_pole(prices: &[usize], far: &[usize]) -> bool {
-    let longest = prices.iter().copied().max().unwrap_or(0);
-    far.iter().all(|&k| prices[k] < longest)
-}
-
-/// A built block's price (`merge_pitch_cuts`): the multiply-subtracts its step
-/// matrix (trapezoidal at `h`, linearised at its state at `t`) takes to refactor and solve once
-/// (`SparseLu::work`), or a dense LU's `n^3 / 3 + n^2`. None when the matrix does not factor.
-fn block_work(s: &Solver, t: f64, h: f64) -> Option<usize> {
-    let (g, c, _) = linearise(s, t);
-    let a: Vec<f64> = g.iter().zip(&c).map(|(g, c)| g + 2.0 / h * c).collect();
-    let mut lu = s.layout.lu::<f64>();
-    lu.factor(&a).ok()?;
-    Some(match lu.work() {
-        Some((_, refactor, solve)) => refactor + solve,
-        None => s.n.pow(3) / 3 + s.n * s.n,
-    })
+    !groups.is_empty()
 }
 
 /// Fits each holder port of `b` (`HolderPort`) to its holder's driving-point impedance at the

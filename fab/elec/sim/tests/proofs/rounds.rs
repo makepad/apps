@@ -5,7 +5,7 @@ use fab_elec_sim::cosim::{Bus, CoRun, CoSim, CoSimDevice, CoSimPin, CoState, Ste
 use fab_elec_sim::live::{Latest, LiveCmd, ValuePlan};
 use fab_elec_sim::livesim::{run_live, LiveSim, LiveSpec, Replan, Snapshots};
 use fab_elec_sim::circuit::{Boundary, BoundaryKind, CtlKind};
-use fab_elec_sim::rounds::{end_shift, seed_from, Block, Coupling, EndRecord, EndShift, Helpers, Lag, Planner, Post, RoundPlan, Warm, SHADOW_ACT, SHADOW_FIGURES};
+use fab_elec_sim::rounds::{end_shift, seed_from, Block, Coupling, EndRecord, EndShift, Helpers, HolderPort, Lag, Planner, Post, RoundPlan, Warm, SHADOW_ACT, SHADOW_FIGURES};
 use fab_elec_sim::analysis::partition::{Land, PartOpts};
 use fab_elec_sim::analysis::round::{plan_blocks, plan_blocks_kept, warm_plan, BlockPlan, BlockPlanner, RoundMap};
 use fab_elec_sim::analysis::states::StateCache;
@@ -1061,7 +1061,8 @@ fn rail_crosstalk_between_blocks_is_right_in_size_and_one_round_late() {
     }
 }
 
-/// Three voices on one supply: 5 V behind 10 ohm with 22 uF on the rail, declared a supply. Each
+/// Three voices on one supply: 5 V behind 10 ohm with 22 uF on the rail and a bulk 100 uF behind
+/// 4.7 ohm (two RC sections as the holder stands, at about 64 us and 1.6 ms), declared a supply. Each
 /// voice is a Schmitt-trigger RC oscillator (rf onto 10 nF, its timing node starting empty) and a
 /// second section buffering the oscillator's output into 10 kohm; both sections' switches draw
 /// from the rail.
@@ -1072,6 +1073,8 @@ fn shared_rail_voices() -> SimCircuit {
     c.v("vs", "vs", "0", Source::dc(5.0));
     c.r("rs", "vs", "rail", 10.0);
     c.c("crail", "rail", "0", 22e-6);
+    c.r("rbulk", "rail", "bulk", 4.7);
+    c.c("cbulk", "bulk", "0", 100e-6);
     c.declare_supply("rail");
     for k in 0..3 {
         let n = |s: &str| format!("{s}{k}");
@@ -1107,6 +1110,8 @@ impl Planner for Listening {
 /// buffer's block's draw, returned a round late, not a read of the oscillator by the rail's block.
 /// - The plan: the rail alone in block 0, and each voice (its oscillator and its buffer) a block
 ///   apart from the others, with nothing merged by the round map.
+/// - The rail's holder stands beside each voice as two RC sections (`HolderPort::second`, a
+///   declared supply), leaving at most 0.5 % of its impedance.
 /// - In Fast at the live settings, each oscillator's period in rounds is the whole run's within
 ///   0.1 %, and the run names the block each net is solved in (`LiveSim::block_of`) as the plan.
 #[test]
@@ -1125,6 +1130,12 @@ fn voices_whose_switches_draw_from_a_shared_supply_each_run_in_a_block_of_their_
     }
     assert!(voices[0] != voices[1] && voices[1] != voices[2] && voices[0] != voices[2] && plan.plan.blocks.len() == 4 && plan.map.merges == 0,
         "each voice is a block of its own, with nothing merged: {voices:?}, {report}");
+    let ports: Vec<&HolderPort> = plan.plan.ports.iter().filter(|p| p.name.starts_with("rail#port")).collect();
+    assert!(ports.len() == 3 && ports.iter().all(|p| p.second && p.rb > 0.0 && p.rb2 > 0.0 && p.tau < p.tau2),
+        "each voice stands beside the rail's holder as two RC sections: {:?}, {report}", ports.iter().map(|p| (p.r, p.rb, p.tau, p.rb2, p.tau2, p.l)).collect::<Vec<_>>());
+    let left: f64 = report.lines().find(|l| l.contains("the holder of rail")).and_then(|l| l.split("leaving at most ").nth(1)).and_then(|l| l.split(" %").next())
+        .and_then(|v| v.trim().parse().ok()).unwrap_or_else(|| panic!("the report says what the rail's port leaves: {report}"));
+    assert!(left <= 0.5, "the rail's two-section port leaves at most 0.5 % of its holder's impedance: {left} %, {report}");
     let (whole_run, one) = run(shared_rail_voices(), None, None, 9, spec(SAMPLE, SAMPLE), None, None);
     let (split, sim) = run(shared_rail_voices(), Some(Box::new(Listening)), None, 9, spec(SAMPLE, SAMPLE), None, None);
     assert_eq!(sim.blocks(), 4, "the run steps the rail and the three voices apart");

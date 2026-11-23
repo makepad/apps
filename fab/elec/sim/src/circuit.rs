@@ -595,9 +595,10 @@ pub enum BoundaryKind {
     /// boundaries): a one-port standing in for the circuit that holds the node, driven by the
     /// boundary's branch current less this source's value (the same current as the holder has
     /// counted it), so the node moves at once by what the holder will do a round later. Its
-    /// impedance is set as parameters (`r`, `rb`, `tau`, `l`: `r + rb / (1 + s tau) + s l`), all
-    /// zero until then, where the boundary holds its value. It stamps nothing of its own.
-    Port { of: u32 },
+    /// impedance is `r + rb / (1 + s tau) + s l`. At a declared supply, `second` adds
+    /// `rb2 / (1 + s tau2)`. The parameters start at zero, where the boundary holds its value.
+    /// It stamps nothing of its own.
+    Port { of: u32, second: bool },
     /// Corrects voltage boundary `of` (an index into this circuit's boundaries) by `g` times
     /// its own node's voltage less the delayed table of that node as the far block read it.
     /// The gain defaults to zero. Without a table the correction is inactive.

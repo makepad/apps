@@ -287,24 +287,28 @@ impl Table {
     }
 }
 
-/// A voltage boundary's holder port (`BoundaryKind::Port`): the port's instance, its memory's
-/// unknown `w`, and its impedance `r + rb / (1 + s tau) + s l`. With `e` the branch current less
-/// the port's value, the branch row reads `v(node) - value - r e - w - l de/dt = 0` and the memory's
-/// `tau dw/dt + w - rb e = 0`: all zero, the boundary holds its value and `w` stays at zero.
+/// A voltage boundary's holder port (`BoundaryKind::Port`). With `e` the branch current less
+/// the port's value, the branch row reads `v(node) - value - r e - w - w2 - l de/dt = 0`.
+/// The memories obey `tau dw/dt + w - rb e = 0` and `tau2 dw2/dt + w2 - rb2 e = 0`.
+/// Only a port at a declared supply has the second memory.
 #[derive(Clone, Copy, Debug)]
 pub struct Port {
     pub own: u32,
     pub w: Unk,
+    /// Zero on a port with just the first memory.
+    pub w2: Unk,
     pub r: f64,
     pub rb: f64,
     pub tau: f64,
+    pub rb2: f64,
+    pub tau2: f64,
     pub l: f64,
 }
 
 #[derive(Clone)]
 struct EchoSlot {
     inst: usize,
-    /// Index in the remappable slot list, after the fixed eight-slot records.
+    /// Index in the remappable slot list, after the fixed records.
     slot: usize,
     g: f64,
     /// The boundary that receives this echo's gain table, if present.
@@ -325,13 +329,13 @@ pub struct BoundaryBank {
     ports: Vec<Option<Port>>,
     /// Each voltage boundary's echoes, in instance order. Empty in a circuit without echoes.
     echoes: Vec<Vec<EchoSlot>>,
-    /// Eight slots per instance: a voltage boundary's four, then its port's (branch, branch),
-    /// (branch, w), (w, w), (w, branch); unused slots are the trash cell.
+    /// Eleven slots per instance. A voltage boundary takes four, followed by (branch, branch)
+    /// and three per memory: (branch, w), (w, w), (w, branch). Unused slots are the trash cell.
     slots: Vec<u32>,
     tables: Vec<Option<(Arc<Table>, f64)>>,
 }
 
-const SLOTS: usize = 8;
+const SLOTS: usize = 11;
 
 impl BoundaryBank {
     pub fn new(inst: Vec<Boundary>) -> Self {
@@ -383,6 +387,16 @@ impl BoundaryBank {
                         st.g[s[7] as usize] -= p.rb;
                         st.q[w] += p.tau * x[w];
                         st.c[s[6] as usize] += p.tau;
+                        if p.w2 != 0 {
+                            let w2 = p.w2 as usize;
+                            st.f[br] -= x[w2];
+                            st.g[s[8] as usize] -= 1.0;
+                            st.f[w2] += x[w2] - p.rb2 * e;
+                            st.g[s[9] as usize] += 1.0;
+                            st.g[s[10] as usize] -= p.rb2;
+                            st.q[w2] += p.tau2 * x[w2];
+                            st.c[s[9] as usize] += p.tau2;
+                        }
                     }
                     if let Some(echoes) = self.echoes.get(i) {
                         for e in echoes {
@@ -445,6 +459,7 @@ impl Bank for BoundaryBank {
             out.push(self.br[i]);
             if let Some(p) = self.ports[i] {
                 out.push(p.w);
+                if p.w2 != 0 { out.push(p.w2); }
             }
             if let Some(es) = self.echoes.get(i) {
                 out.extend(es.iter().map(|e| self.inst[e.inst].node));
@@ -453,7 +468,11 @@ impl Bank for BoundaryBank {
     }
     fn inst_slots(&self, i: usize, out: &mut Vec<u32>) {
         if self.inst[i].kind == BoundaryKind::Voltage {
-            let n = if self.ports[i].is_some() { SLOTS } else { 4 };
+            let n = match self.ports[i] {
+                Some(p) if p.w2 != 0 => SLOTS,
+                Some(_) => 8,
+                None => 4,
+            };
             out.extend_from_slice(&self.slots[i * SLOTS..i * SLOTS + n]);
             if let Some(es) = self.echoes.get(i) {
                 out.extend(es.iter().map(|e| self.slots[e.slot]));
@@ -466,13 +485,14 @@ impl Bank for BoundaryBank {
     fn setup(&mut self, topo: &mut Topology) -> Result<(), String> {
         self.ports = vec![None; self.inst.len()];
         for (own, b) in self.inst.iter().enumerate() {
-            if let BoundaryKind::Port { of } = b.kind {
+            if let BoundaryKind::Port { of, second } = b.kind {
                 let ok = self.inst.get(of as usize).is_some_and(|v| v.kind == BoundaryKind::Voltage);
                 if !ok || self.ports[of as usize].is_some() {
                     return Err(format!("{}: a port belongs to one voltage boundary of its own", b.name));
                 }
                 let w = topo.internal(&b.name, "w");
-                self.ports[of as usize] = Some(Port { own: own as u32, w, r: 0.0, rb: 0.0, tau: 0.0, l: 0.0 });
+                let w2 = if second { topo.internal(&b.name, "w2") } else { 0 };
+                self.ports[of as usize] = Some(Port { own: own as u32, w, w2, r: 0.0, rb: 0.0, tau: 0.0, rb2: 0.0, tau2: 0.0, l: 0.0 });
             }
         }
         for (i, b) in self.inst.iter().enumerate() {
@@ -480,9 +500,15 @@ impl Bank for BoundaryBank {
                 let br = topo.branch(&b.name);
                 self.br.push(br);
                 self.slots.extend_from_slice(&[topo.slot(b.node, br), topo.slot(GND, br), topo.slot(br, b.node), topo.slot(br, GND)]);
-                match self.ports[i] {
-                    Some(p) => self.slots.extend_from_slice(&[topo.slot(br, br), topo.slot(br, p.w), topo.slot(p.w, p.w), topo.slot(p.w, br)]),
-                    None => self.slots.extend_from_slice(&[0; 4]),
+                if let Some(p) = self.ports[i] {
+                    self.slots.extend_from_slice(&[topo.slot(br, br), topo.slot(br, p.w), topo.slot(p.w, p.w), topo.slot(p.w, br)]);
+                    if p.w2 != 0 {
+                        self.slots.extend_from_slice(&[topo.slot(br, p.w2), topo.slot(p.w2, p.w2), topo.slot(p.w2, br)]);
+                    } else {
+                        self.slots.extend_from_slice(&[0; 3]);
+                    }
+                } else {
+                    self.slots.extend_from_slice(&[0; SLOTS - 4]);
                 }
             } else {
                 self.br.push(0);
@@ -564,7 +590,8 @@ impl Bank for BoundaryBank {
         };
         true
     }
-    /// A port's impedance (`r`, `rb`, `tau`, `l`) and initial value (`v0`), or an echo's static
+    /// A port's impedance (`r`, `rb`, `tau`, `l`, and with a second memory `rb2`, `tau2`)
+    /// and initial value (`v0`), or an echo's static
     /// gain (`g`) and whether it reads an exported gain (`exported`, 1 or 0). Switching that
     /// drops the gain table, so a newly exported gain starts from `g` until its first feed.
     fn set_param(&mut self, inst: usize, key: &str, v: f64) -> bool {
@@ -583,7 +610,7 @@ impl Bank for BoundaryBank {
             }
             return true;
         }
-        let BoundaryKind::Port { of } = self.inst[inst].kind else { return false };
+        let BoundaryKind::Port { of, .. } = self.inst[inst].kind else { return false };
         if key == "v0" {
             self.inst[inst].v0 = v;
             return true;
@@ -593,6 +620,8 @@ impl Bank for BoundaryBank {
             "r" => p.r = v,
             "rb" => p.rb = v,
             "tau" => p.tau = v,
+            "rb2" if p.w2 != 0 => p.rb2 = v,
+            "tau2" if p.w2 != 0 => p.tau2 = v,
             "l" => p.l = v,
             _ => return false,
         }
@@ -607,7 +636,7 @@ impl Bank for BoundaryBank {
                 _ => None,
             };
         }
-        let BoundaryKind::Port { of } = self.inst[inst].kind else { return None };
+        let BoundaryKind::Port { of, .. } = self.inst[inst].kind else { return None };
         if key == "v0" {
             return Some(self.inst[inst].v0);
         }
@@ -616,6 +645,8 @@ impl Bank for BoundaryBank {
             "r" => Some(p.r),
             "rb" => Some(p.rb),
             "tau" => Some(p.tau),
+            "rb2" if p.w2 != 0 => Some(p.rb2),
+            "tau2" if p.w2 != 0 => Some(p.tau2),
             "l" => Some(p.l),
             _ => None,
         }

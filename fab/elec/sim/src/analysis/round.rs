@@ -92,8 +92,8 @@
 //!   A landing reader keeps an event when the export steps by at least the voltage those figures
 //!   require. Named landings and unjudged figures keep every event.
 //!   The band figure uses the reader's voltage exports and the nets it owns that the design's
-//!   output parts or bench voltage probes read. A net heard only by a probe added during a run
-//!   is still outside this test.
+//!   output parts or bench voltage probes read. A live probe adds its net to the test when the
+//!   run re-plans behind the sound.
 
 use crate::analysis::held::{accuracy_band, bar_failed, held_states, in_band, judge, late_wrong, recirculated, weight, Bar, Held, Others, Seed, STABILITY};
 use crate::analysis::states::{self, StateCache};

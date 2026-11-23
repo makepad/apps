@@ -1098,13 +1098,63 @@ fn drawn_now(s: &Solver, x: u32, rates: &BTreeMap<String, f64>, t: f64) -> Optio
     Some(-sum)
 }
 
+/// A running holder port's memories at its block's newest point (`Rounds::into_parts`): its
+/// block, its name, the devices behind its boundary, and its `w` and `w2` (`port_memories`).
+struct PortMemory {
+    block: u32,
+    name: String,
+    behind: BTreeSet<String>,
+    w: [Option<f64>; 2],
+}
+
+/// Holder port `p`'s memories in its block's solver `s` (`<port>#w`, and `#w2` at a declared
+/// supply), with the devices behind its boundary (the `quantity` of its return's branch).
+fn port_memories(s: &Solver, p: &HolderPort, couplings: &[Coupling]) -> Option<(BTreeSet<String>, [Option<u32>; 2])> {
+    let branch = couplings.get(p.coupling as usize)?.from.1;
+    let Some(Quantity::Current(_, behind)) = quantity(s, branch) else { return None };
+    let w = s.unknown(&format!("{}#w", p.name))?;
+    Some((behind, [Some(w), s.unknown(&format!("{}#w2", p.name))]))
+}
+
+/// Block `r`, new at a go-in that cuts the run anew, as the go-in installs it, after its first
+/// feed (`Rounds::new`). A holder port's memories are no whole-circuit unknowns, so the plan
+/// left them as it made them: each of `memories` takes the value given, from the same running
+/// port, or with none its equilibrium with what the port reads now (`w = rb e`: the memory's row
+/// is linear in it with unit slope, so that is where the row's static part is zero). Then the
+/// stepper's first point is taken again from that state, the charges with it (`tau w`, and
+/// `-l e` behind an inductance), so the first step integrates from the go-in and not from the
+/// plan. O(the block's devices).
+fn install_new(r: &mut Run, memories: &[(u32, Option<f64>)], t: f64) {
+    let mut cx = r.s.base_cx();
+    (cx.tran, cx.t) = (true, t);
+    // a fold reads its timed rows once per instant (`TierPlan`), and it read this one before the
+    // first feed: built again, as after an edit of a folded device
+    r.s.tiers = None;
+    for &(m, v) in memories {
+        if let Some(v) = v {
+            r.s.x[m as usize] = v;
+        }
+    }
+    if memories.iter().any(|(_, v)| v.is_none()) {
+        r.s.load(&cx);
+        for &(m, _) in memories.iter().filter(|(_, v)| v.is_none()) {
+            r.s.x[m as usize] -= r.s.f[m as usize];
+        }
+    }
+    r.s.load(&cx);
+    let first = r.st.hist.pts.front_mut().expect("a resumed stepper has its first point");
+    first.x.copy_from_slice(&r.s.x);
+    first.q.copy_from_slice(&r.s.q);
+}
+
 /// What running rounds hand a new cut (`Rounds::into_parts`, `Rounds::new`). A kept block
 /// carries its windows by exporter (block, local unknown, and the import's branch for a gain).
 /// The other blocks take recent points through the present from old exports of the same
 /// quantity; where there is no exact match they start at the present alone, a current as its
-/// devices draw it then (`drawn_now`, at the running blocks' `rates`). Block 0's recent
-/// round ends go with the round count so late reads go on cutting where they did. A kept chain
-/// tree carries its counts (`Shadows::seen`) by its born export, roots and members.
+/// devices draw it then (`drawn_now`, at the running blocks' `rates`). Their holder ports take
+/// the running ports' memories (`ports`), else their equilibrium (`install_new`). Block 0's
+/// recent round ends go with the round count so late reads go on cutting where they did. A kept
+/// chain tree carries its counts (`Shadows::seen`) by its born export, roots and members.
 pub(crate) struct Carry {
     ctl_done: u64,
     ends: VecDeque<(u64, f64)>,
@@ -1112,6 +1162,8 @@ pub(crate) struct Carry {
     windows: Vec<((u32, u32, Option<u32>), Window, Option<Quantity>)>,
     /// Each running block's own unknowns' rates at its newest point, by name.
     rates: BTreeMap<String, f64>,
+    /// The running holder ports' memories at their blocks' newest points.
+    ports: Vec<PortMemory>,
     echoes: Vec<(u32, String)>,
     chains: Vec<((u32, u32), Vec<u32>, Vec<u32>, ChainJumps)>,
 }
@@ -3266,8 +3318,11 @@ impl Rounds {
     /// (`same_blocks`) keeps its windows whole.
     /// A new block takes a node voltage's recent history or the sum of the old draws covering
     /// exactly its boundary's devices, including the value at this instant. Its other exports
-    /// start at the present alone. The round count goes on where block 0's kept round ends
-    /// reach the plan's latest read (else it starts again, as for a run stepping whole).
+    /// start at the present alone. Its holder ports take the memories of the same running port
+    /// (its name and the devices behind it), else their equilibrium, and after the first feed its
+    /// stepper's first point is taken again from that state (`install_new`). The round count goes
+    /// on where block 0's kept round ends reach the plan's latest read (else it starts again, as
+    /// for a run stepping whole).
     /// Each boundary source gets its first feed here. A source that takes no feed is named.
     pub(crate) fn new(plan: &RoundPlan, mut runs: Vec<Run>, round: f64, pipeline: bool, carry: Option<(Carry, &[Option<usize>])>) -> Result<Rounds, SimDiag> {
         let mut stages: Vec<Vec<u32>> = Vec::new();
@@ -3395,8 +3450,11 @@ impl Rounds {
             loops, reprove: vec![false; plan.blocks.len()], marker: None, keep: None, sigs,
             hold: f64::INFINITY, breach: None, voltage, late_at, shadows: Shadows::new(readers, range, plan.chains.len()), hub,
         };
+        // per block new at a go-in that cuts the run anew, its holder ports' memories and the values
+        // they take (`install_new`, after the first feed)
+        let mut fresh: Vec<(usize, Vec<(u32, Option<f64>)>)> = Vec::new();
         if let Some((carry, same)) = carry {
-            let Carry { ctl_done, ends, start, windows, rates, chains, .. } = carry;
+            let Carry { ctl_done, ends, start, windows, rates, ports, chains, .. } = carry;
             // a chain tree whose born export, roots and members the plan keeps carries on its
             // counts: the first jumps are for a tree new to the run (Fable's chain-shadow answer)
             let old = |r: u32| same.get(r as usize).copied().flatten().map(|j| j as u32);
@@ -3476,6 +3534,29 @@ impl Rounds {
                 let names = missing.into_iter().collect::<Vec<_>>().join(", ");
                 eprintln!("fab-elec live: the new cut starts {names} at the present (a current as its devices draw it): no old export of the same quantity");
             }
+            let mut rested = BTreeSet::new();
+            for b in (0..rounds.runs.len()).filter(|&b| old(b as u32).is_none()) {
+                let r = rounds.runs[b].as_ref().expect("a block is in its place between rounds");
+                let mut memories = Vec::new();
+                for p in plan.ports.iter().filter(|p| p.block as usize == b) {
+                    let Some((behind, unks)) = port_memories(&r.s, p, &plan.couplings) else { continue };
+                    // the same consumer's port: its name, and the same devices behind it
+                    let same = ports.iter().find(|o| !kept.contains(&(o.block as usize)) && o.name == p.name && o.behind == behind);
+                    for (k, m) in unks.iter().enumerate() {
+                        let Some(m) = *m else { continue };
+                        let v = same.and_then(|o| o.w[k]);
+                        if v.is_none() {
+                            rested.insert(p.name.as_str());
+                        }
+                        memories.push((m, v));
+                    }
+                }
+                fresh.push((b, memories));
+            }
+            if !rested.is_empty() {
+                let names = rested.into_iter().collect::<Vec<_>>().join(", ");
+                eprintln!("fab-elec live: the new cut starts the memories of {names} at their equilibrium: no running port of the same consumer");
+            }
             let need = (ctl_done + 1).saturating_sub((latest / round).round() as u64);
             if !pipeline || need == 0 || ends.front().is_some_and(|e| e.0 <= need) {
                 rounds.done = vec![ctl_done; rounds.stages.len()];
@@ -3487,6 +3568,9 @@ impl Rounds {
             if let Some(name) = rounds.feed(b, t0, f64::INFINITY, rounds.ctl_done + 1, None) {
                 return Err(SimDiag::setup(format!("round plan: {name} in block {b} takes no table: not a boundary source")));
             }
+        }
+        for (b, memories) in &fresh {
+            install_new(rounds.runs[*b].as_mut().expect("a block is in its place between rounds"), memories, t0);
         }
         Ok(rounds)
     }
@@ -4021,9 +4105,15 @@ impl Rounds {
                 rates.insert(r.s.unknowns[l as usize].name.clone(), xdot.get(l as usize).copied().unwrap_or(0.0));
             }
         }
+        let ports = self.cut.ports.iter().filter_map(|p| {
+            let r = self.runs[p.block as usize].as_ref().expect("a block is in its place between rounds");
+            let (behind, unks) = port_memories(&r.s, p, &self.cut.couplings)?;
+            let x = r.st.newest_x();
+            Some(PortMemory { block: p.block, name: p.name.clone(), behind, w: unks.map(|u| u.map(|u| x[u as usize])) })
+        }).collect();
         let echoes = self.cut.echoes.iter().map(|e| (e.block, e.name.clone())).collect();
         let chains = self.cut.chains.iter().zip(self.shadows.seen).map(|(ch, seen)| (self.couplings[ch.born as usize].from, ch.roots.clone(), ch.members.clone(), seen)).collect();
-        let carry = Carry { ctl_done: self.ctl_done, ends: self.ends, start: self.start, windows, rates, chains, echoes };
+        let carry = Carry { ctl_done: self.ctl_done, ends: self.ends, start: self.start, windows, rates, ports, chains, echoes };
         (carry, self.runs.into_iter().map(|r| *r.expect("a block is in its place between rounds")).collect())
     }
 

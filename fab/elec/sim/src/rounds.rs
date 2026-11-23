@@ -1177,8 +1177,17 @@ fn install_new(r: &mut Run, memories: &[(u32, Option<f64>)], t: f64) {
             r.s.x[m as usize] -= r.s.f[m as usize];
         }
     }
+    take_first_again(r, t);
+}
+
+/// Run `r`'s stepper's first point (its newest, after a resume or a restart) taken again from its
+/// solver's state at `t`, the charges with it: the first step integrates from the values the
+/// block holds now, not the ones it held when the point was taken. O(the block's devices).
+fn take_first_again(r: &mut Run, t: f64) {
+    let mut cx = r.s.base_cx();
+    (cx.tran, cx.t) = (true, t);
     r.s.load(&cx);
-    let first = r.st.hist.pts.front_mut().expect("a resumed stepper has its first point");
+    let first = r.st.hist.pts.front_mut().expect("a stepper has its newest point");
     first.x.copy_from_slice(&r.s.x);
     first.q.copy_from_slice(&r.s.q);
 }
@@ -3379,11 +3388,14 @@ impl Rounds {
         for r in &mut runs {
             r.set = r.own.len();
         }
-        // a block kept from the cut before runs on with its ports as the plan fitted them now
+        // a block kept from the cut before runs on with its ports as the plan fitted them now, its
+        // first point taken again after the first feed (`take_first_again`)
+        let mut refit = BTreeSet::new();
         for p in &plan.ports {
             let r = &mut runs[p.block as usize];
             if port_into(&mut r.s, p) {
                 r.st.restart(&r.s);
+                refit.insert(p.block as usize);
             }
         }
         // A kept solver can still have a live table for an echo the new fit pruned.
@@ -3614,6 +3626,12 @@ impl Rounds {
         }
         for (b, memories) in &fresh {
             install_new(rounds.runs[*b].as_mut().expect("a block is in its place between rounds"), memories, t0);
+        }
+        for &b in refit.iter().filter(|&&b| fresh.iter().all(|f| f.0 != b)) {
+            let r = rounds.runs[b].as_mut().expect("a block is in its place between rounds");
+            // the first feed changed what the fold read at this instant (`install_new`)
+            r.s.tiers = None;
+            take_first_again(r, t0);
         }
         Ok(rounds)
     }
@@ -4048,12 +4066,16 @@ impl Rounds {
 
     /// A plan that cuts the run as it runs (`runs_cut`) brings its holder ports as fitted at the
     /// run's state: each block whose port it fits otherwise takes the new impedance and restarts
-    /// its step, as after an edit. Between rounds. O(ports).
+    /// its step, as after an edit, its newest point's charges taken again with the new impedance
+    /// (`take_first_again`: `tau w` and `-l e` are the port's state, which a refit does not
+    /// move). Between rounds. O(ports), and O(the block's devices) per block refitted.
     pub(crate) fn renew_ports(&mut self, ports: &[HolderPort]) {
         for p in ports {
             let b = self.runs[p.block as usize].as_deref_mut().expect("a block is in its place between rounds");
             if port_into(&mut b.s, p) {
                 b.st.restart(&b.s);
+                let t = b.st.t();
+                take_first_again(b, t);
             }
         }
         self.cut.ports = ports.to_vec();

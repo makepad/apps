@@ -5485,6 +5485,26 @@ impl Rounds {
         }
     }
 
+    /// The blocks' rates at their newest points into `xdot`, by the whole circuit's unknowns as
+    /// `compose` puts their values: for a whole stepper resumed from them, whose resume starts
+    /// at zero rates. O(the blocks' unknowns).
+    pub(crate) fn compose_rates(&self, xdot: &mut [f64]) {
+        for &g in &self.sums {
+            xdot[g as usize] = 0.0;
+        }
+        for r in self.runs() {
+            let rates = &r.st.hist.newest().xdot;
+            for (j, &(l, g)) in r.own.iter().enumerate() {
+                let v = rates.get(l as usize).copied().unwrap_or(0.0);
+                if j < r.set {
+                    xdot[g as usize] = v;
+                } else {
+                    xdot[g as usize] += v;
+                }
+            }
+        }
+    }
+
     /// Marks the end of the round block 0 has finished (where the run stands at a round start)
     /// for a snapshot of every block there in `whole`, `compose`'s, bit for bit: block 0 now,
     /// each later stage as it exports that round (`pass_marker`), a stage already past it now.

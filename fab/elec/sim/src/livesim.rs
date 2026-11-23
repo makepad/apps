@@ -2442,6 +2442,9 @@ impl LiveSim {
         let t = r.ctl().st.t();
         r.compose(&mut self.core.s);
         self.core.st = Stepper::resume(&mut self.core.s, t, self.spec.max_step);
+        // the rates go with the state: a go-in at this instant draws through a capacitor at them
+        // (`whole_rates`), and the pins' currents published from here include its current
+        r.compose_rates(&mut self.core.st.hist.pts[0].xdot);
         Self::settle_stepper(&mut self.core.s, &mut self.core.st, &self.spec, self.period);
         if !ctl_kept {
             self.after_handover();

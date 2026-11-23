@@ -3522,12 +3522,18 @@ mod tests {
     use fab_elec_fixtures::ledctl;
     use std::time::{Duration, Instant};
 
+    /// How long a test waits on the host before it calls the host hung. Every wait ends as soon
+    /// as the host gets there; this bound only stops one that never does, so it is minutes, not
+    /// seconds: a slow box is no failed test. On a loaded box (four test jobs beside these, 10 GB
+    /// in use) a plate's first snapshot took over 60 s, where it takes under 5 s on a quiet one.
+    const HANG_GUARD: Duration = Duration::from_secs(300);
+
     /// The AI's text change through the host as the app sends it (`fab.elec_text`), pumped until
     /// it is answered: whether it did what it asked, its answer, and the cues sent meanwhile.
     fn ai_text(host: &mut ElecHost, cx: &mut Cx, doc: &str, rev: u64, change: fab_elec_host::doc_actions::TextChange, id: u64) -> (bool, String, Vec<ElecOutsideEdit>) {
         let ask = TextAsk { doc: doc.into(), rev, change };
         let mut sent = cx.capture_actions(|cx| host.run_text(cx, ask, By::Ai { turn: 0, call: id }, Some(id)));
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + HANG_GUARD;
         let mut cues = Vec::new();
         loop {
             cues.extend(sent.iter().filter_map(|a| a.downcast_ref::<ElecOutsideEdit>()).cloned());
@@ -4489,7 +4495,7 @@ bench("press", {circuit: "ledavr"}, fn(b, c) {
         let (item, comp) = (placed.id, placed.comp);
         let mut host = ElecHost::start(&mut cx, 0, None, ledctl_plate(), Arc::default(), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
         let next_scene = |host: &mut ElecHost, cx: &mut Cx, what: &str| {
-            let deadline = Instant::now() + Duration::from_secs(60);
+            let deadline = Instant::now() + HANG_GUARD;
             loop {
                 host.event(cx, &Event::Signal);
                 if let Some(scene) = host.take_scene() {
@@ -4505,7 +4511,7 @@ bench("press", {circuit: "ledavr"}, fn(b, c) {
         };
         let sel = Sel::Comp(CompRef { board: unit, comp });
         let loaded = next_scene(&mut host, &mut cx, "loaded");
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + HANG_GUARD;
         while host.driver.snap().is_none() {
             host.event(&mut cx, &Event::Signal);
             assert!(Instant::now() < deadline, "the loaded design's snapshot never came");
@@ -4549,7 +4555,7 @@ bench("press", {circuit: "ledavr"}, fn(b, c) {
         host.act(&mut cx, ViewAction::CommitPreview);
         let back = host.take_poses().expect("a refused drop poses its bodies back at once");
         assert_eq!(pose_of(&back).map(|pose| pose.t), Some(body_at(&loaded)), "a refused drop's poses are the committed ones again");
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + HANG_GUARD;
         while !host.driver.snap().and_then(|snap| snap.last_refusal.as_ref()).is_some_and(|refusal| refusal.sample == Some(tag)) {
             host.event(&mut cx, &Event::Signal);
             assert!(Instant::now() < deadline, "the drop on a changing bed got no refusal under its tag");
@@ -4569,7 +4575,7 @@ bench("press", {circuit: "ledavr"}, fn(b, c) {
         let _cx = crate::cx_shared();
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let until = |host: &mut ElecHost, cx: &mut Cx, what: &str, done: &mut dyn FnMut(&mut ElecHost) -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(60);
+            let deadline = Instant::now() + HANG_GUARD;
             loop {
                 host.event(cx, &Event::Signal);
                 if done(host) {
@@ -4610,7 +4616,7 @@ bench("press", {circuit: "ledavr"}, fn(b, c) {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let mut host = ElecHost::start(&mut cx, 0, None, ledctl_plate(), Arc::default(), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
         let pump = |host: &mut ElecHost, cx: &mut Cx, what: &str, done: &dyn Fn(&ElecHost) -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(60);
+            let deadline = Instant::now() + HANG_GUARD;
             while !done(host) {
                 host.event(cx, &Event::Signal);
                 // An event that delivers past the deadline still got there: look before giving up.
@@ -4671,7 +4677,7 @@ bench("press", {circuit: "ledavr"}, fn(b, c) {
         ].into_iter().map(|(file, text)| (file.to_string(), Arc::<str>::from(text))).collect());
         let mut host = ElecHost::start(&mut cx, 1, None, bed.clone(), Arc::default(), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
         let idle = |host: &mut ElecHost, cx: &mut Cx, what: &str| {
-            let deadline = Instant::now() + Duration::from_secs(60);
+            let deadline = Instant::now() + HANG_GUARD;
             loop {
                 host.event(cx, &Event::Signal);
                 if !host.busy() && host.driver.snap().is_some() {
@@ -4799,7 +4805,7 @@ bench("press", {circuit: "ledavr"}, fn(b, c) {
         ].into_iter().map(|(file, text)| (file.to_string(), Arc::<str>::from(text))).collect());
         let mut host = ElecHost::start(&mut cx, 1, None, bed.clone(), Arc::default(), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
         let idle = |host: &mut ElecHost, cx: &mut Cx, what: &str| {
-            let deadline = Instant::now() + Duration::from_secs(60);
+            let deadline = Instant::now() + HANG_GUARD;
             loop {
                 host.event(cx, &Event::Signal);
                 if !host.busy() && host.driver.snap().is_some() && host.engine_calls.is_empty() && host.read_calls.is_empty() && host.held_calls.is_empty()
@@ -4971,7 +4977,7 @@ bench("press", {circuit: "ledavr"}, fn(b, c) {
         let answers = deliver(&mut host, &mut cx, "elec.sim.probe", &[("target", net.as_str())], 14);
         assert!(matches!(answers.as_slice(), [(14, false, text)] if text.contains("not running")), "a probe before any run is refused: {answers:?}");
         let mut stepped = deliver(&mut host, &mut cx, "elec.sim.step", &[("dt", "1ms")], 15);
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + HANG_GUARD;
         while stepped.is_empty() {
             let sent = cx.capture_actions(|cx| {
                 host.event(cx, &Event::Signal);
@@ -5026,7 +5032,7 @@ bench("press", {circuit: "ledavr"}, fn(b, c) {
             answers.extend(host.take_answers());
         }
         fn until(host: &mut ElecHost, cx: &mut Cx, answers: &mut Vec<(u64, bool, String)>, what: &str, done: &dyn Fn(&ElecHost, &[(u64, bool, String)]) -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(60);
+            let deadline = Instant::now() + HANG_GUARD;
             loop {
                 pump(host, cx, &Event::Signal, answers);
                 if done(host, answers) {
@@ -5126,7 +5132,7 @@ bench("press", {circuit: "ledavr"}, fn(b, c) {
             "the probe is the bench's step, written in the bench's text: {probed:?}");
         assert!(host.driver.snap().and_then(|snap| snap.benches.first()).is_some_and(|bench| bench.out.probes.iter().any(|probe| probe.of.target == "3V3")),
             "the bench probes the rail");
-        call(&mut host, &mut cx, &mut answers, "elec.capture.run", &[("trigger", "level"), ("level", "3V"), ("to", "1ms"), ("timeout", "60s")], 7);
+        call(&mut host, &mut cx, &mut answers, "elec.capture.run", &[("trigger", "level"), ("level", "3V"), ("to", "1ms"), ("timeout", &format!("{}s", HANG_GUARD.as_secs()))], 7);
         until(&mut host, &mut cx, &mut answers, "the capture's answer", &|_, answers| answers.iter().any(|a| a.0 == 7));
         let captured = answers_of(&answers, 7);
         let [(7, true, text)] = captured.as_slice() else { panic!("the capture answers once, done: {captured:?}") };
@@ -5147,7 +5153,7 @@ bench("press", {circuit: "ledavr"}, fn(b, c) {
         // passes, and every LED's current is judged, LED0's as the run publishes it (the 4.7k above
         // dims every LED below its bounds). All nine rows answer at the default budget: whole rows
         // when they fit (their numbers' lengths vary with the run), else compact ones.
-        call(&mut host, &mut cx, &mut answers, "elec.expect.run", &[("repeats", "1"), ("timeout", "60s")], 9);
+        call(&mut host, &mut cx, &mut answers, "elec.expect.run", &[("repeats", "1"), ("timeout", &format!("{}s", HANG_GUARD.as_secs()))], 9);
         until(&mut host, &mut cx, &mut answers, "the expectations' answer", &|_, answers| answers.iter().any(|a| a.0 == 9));
         let judged = answers_of(&answers, 9);
         let [(9, true, text)] = judged.as_slice() else { panic!("the expectations' run answers once: {judged:?}") };
@@ -5391,7 +5397,7 @@ bench("board", {circuit: "handheld"}, fn(b, c) {
         ].into_iter().map(|(file, text)| (file.to_string(), Arc::<str>::from(text))).collect());
         let mut host = ElecHost::start(&mut cx, 1, None, bed.clone(), Arc::default(), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
         let idle = |host: &mut ElecHost, cx: &mut Cx, what: &str| {
-            let deadline = Instant::now() + Duration::from_secs(60);
+            let deadline = Instant::now() + HANG_GUARD;
             loop {
                 host.event(cx, &Event::Signal);
                 if !host.busy() && host.driver.snap().is_some() {
@@ -5540,7 +5546,7 @@ bench("board", {circuit: "handheld"}, fn(b, c) {
         crate::chat::register_elec_actions();
         let read = |host: &mut ElecHost, cx: &mut Cx, name: &str, args: &[(&str, &str)], id: u64| {
             host.run_action(cx, name, args.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), By::Ai { turn: 0, call: id }, Some(id));
-            let deadline = Instant::now() + Duration::from_secs(60);
+            let deadline = Instant::now() + HANG_GUARD;
             loop {
                 if let Some((_, ok, text)) = host.take_answers().into_iter().find(|answer| answer.0 == id) {
                     return (ok, text);
@@ -5615,13 +5621,13 @@ bench("board", {circuit: "handheld"}, fn(b, c) {
         let idle = |host: &mut ElecHost, cx: &mut Cx| {
             // The wait is for the engine's state; the deadline only stops a hung engine, as long
             // as the host's other engine waits allow.
-            let deadline = Instant::now() + Duration::from_secs(60);
+            let deadline = Instant::now() + HANG_GUARD;
             loop {
                 host.event(cx, &Event::Signal);
                 if !host.busy() && host.driver.snap().is_some() {
                     return;
                 }
-                assert!(Instant::now() < deadline, "hang guard (60 s, not a timing check): the engine never reached idle with a snapshot (busy {}, snapshot {})",
+                assert!(Instant::now() < deadline, "hang guard, not a timing check: the engine never reached idle with a snapshot (busy {}, snapshot {})",
                     host.busy(), host.driver.snap().is_some());
                 std::thread::sleep(Duration::from_millis(2));
             }
@@ -5703,13 +5709,13 @@ test_t1()
         let idle = |host: &mut ElecHost, cx: &mut Cx| {
             // The wait is for the engine's state; the deadline only stops a hung engine, as long
             // as the host's other engine waits allow.
-            let deadline = Instant::now() + Duration::from_secs(60);
+            let deadline = Instant::now() + HANG_GUARD;
             loop {
                 host.event(cx, &Event::Signal);
                 if !host.busy() && host.driver.snap().is_some() {
                     return;
                 }
-                assert!(Instant::now() < deadline, "hang guard (60 s, not a timing check): the engine never reached idle with a snapshot (busy {}, snapshot {})",
+                assert!(Instant::now() < deadline, "hang guard, not a timing check: the engine never reached idle with a snapshot (busy {}, snapshot {})",
                     host.busy(), host.driver.snap().is_some());
                 std::thread::sleep(Duration::from_millis(2));
             }

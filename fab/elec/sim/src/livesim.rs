@@ -2925,7 +2925,7 @@ impl LiveSim {
         // plan's proof
         if let (Some(r), Some((plan, solvers))) = (&mut self.core.rounds, &got) {
             if r.runs_cut(plan, solvers) {
-                r.renew_proof(plan.proof.clone());
+                r.renew_proof(plan);
                 // its holder ports as fitted at the run's state now
                 if r.ports_differ(&plan.ports) {
                     self.settle_rounds();

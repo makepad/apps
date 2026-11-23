@@ -87,6 +87,13 @@
 //!   where that round is estimated no slower than merging (`round_estimate`); otherwise its two
 //!   blocks merge. The plan is then built once and mapped once; a cut the built plan reads later
 //!   than its places said (`late_cuts`) merges too, counted as an anomaly.
+//! - The imports' test (`charge_hold`, A-K1) lands a jump when its charge times hold or the cost
+//!   of a step-wide ramp at the top of the judged band exceeds the import's bar at that amplitude.
+//!   A landing reader keeps an event when the export steps by at least the voltage those figures
+//!   require. Named landings and unjudged figures keep every event.
+//!   The band figure uses the reader's voltage exports and the nets it owns that the design's
+//!   output parts or bench voltage probes read. A net heard only by a probe added during a run
+//!   is still outside this test.
 
 use crate::analysis::held::{accuracy_band, bar_failed, held_states, in_band, judge, late_wrong, recirculated, weight, Bar, Held, Others, Seed, STABILITY};
 use crate::analysis::states::{self, StateCache};
@@ -138,6 +145,7 @@ pub struct Carry {
     zero: Option<usize>,
     unpipelined: Vec<u32>,
     lands: Vec<(u32, u32)>,
+    land_steps: Vec<f64>,
     chains: Vec<Chain>,
     tested: Vec<ChargeHold>,
     relay: Relay,
@@ -178,7 +186,7 @@ impl BlockPlanner {
     /// under `CUT_TOL` and a return into block 0 under a tenth of the block's swing, islands of at
     /// least 8 unknowns; no pool until the host gives one.
     pub fn for_run(sim: &crate::livesim::LiveSim, band: f64) -> BlockPlanner {
-        BlockPlanner { opts: PartOpts { never_cut: Vec::new(), land: Vec::new(), cut_tol: CUT_TOL, hub_tol: 0.1, fmin: 10.0, fmax: 0.5 / sim.step_cap(), band, per_octave: 4, min_island: 8, control: Vec::new(), supplies: Vec::new(), round: sim.round_len() }, states: StateCache::default(), pool: None }
+        BlockPlanner { opts: PartOpts { never_cut: Vec::new(), land: Vec::new(), cut_tol: CUT_TOL, hub_tol: 0.1, fmin: 10.0, fmax: 0.5 / sim.step_cap(), band, per_octave: 4, min_island: 8, control: Vec::new(), supplies: Vec::new(), heard: Vec::new(), round: sim.round_len() }, states: StateCache::default(), pool: None }
     }
 }
 
@@ -413,8 +421,8 @@ fn find(root: &mut [usize], mut i: usize) -> usize {
 }
 
 /// Cuts `ckt`, as `whole` holds it at time `t`, into blocks. `None` for Exact, or when the plan
-/// that passes the round map has a single stage. `opts.control` gains every GPIO pad and
-/// `opts.supplies` every node the circuit declares a supply.
+/// that passes the round map has a single stage. `circuit_opts` adds the circuit's control nodes,
+/// declared supplies and heard nets to the plan options.
 pub fn plan_blocks(ckt: &SimCircuit, whole: &Solver, t: f64, opts: &PartOpts) -> Result<Option<BlockPlan>, SimDiag> {
     plan_blocks_kept(ckt, whole, t, opts, &StateCache::default(), None, None)
 }
@@ -762,8 +770,9 @@ fn plan_in_states(ckt: &SimCircuit, whole: &Solver, t: f64, opts: &PartOpts, cac
     let Built { mut plan, mut solvers, .. } = built;
     // an import whose jump would be held where its reader charges fast lands (A-K1), and every
     // pair before it on the jump's path: its jumps are not split, and pass on as events
-    plan.lands = table.iter().filter(|x| x.lands).map(|x| (x.coupling as u32, x.reader as u32)).collect();
-    plan.lands.sort_unstable();
+    let mut landed: Vec<_> = table.iter().filter(|x| x.lands).map(|x| ((x.coupling as u32, x.reader as u32), x.step)).collect();
+    landed.sort_unstable_by_key(|&(pair, _)| pair);
+    (plan.lands, plan.land_steps) = landed.into_iter().unzip();
     plan.chains = trees;
     plan.switches = if other.is_some() { user } else { Vec::new() };
     plan.late_tol = proof.late_tol();
@@ -775,7 +784,7 @@ fn plan_in_states(ckt: &SimCircuit, whole: &Solver, t: f64, opts: &PartOpts, cac
     // build again at other part values
     others.planned.store(true, std::sync::atomic::Ordering::Release);
     let carry = others.base().is_some().then(|| Arc::new(Carry {
-        h: h.clone(), cuts, island, root, zero, unpipelined: plan.unpipelined.clone(), lands: plan.lands.clone(), chains: plan.chains.clone(),
+        h: h.clone(), cuts, island, root, zero, unpipelined: plan.unpipelined.clone(), lands: plan.lands.clone(), land_steps: plan.land_steps.clone(), chains: plan.chains.clone(),
         tested: table.clone(), relay: relay.clone(), land: o.land.clone(),
     }));
     if let Some(c) = &carry {
@@ -828,6 +837,7 @@ pub fn build_carried(ckt: &SimCircuit, whole: &Solver, t: f64, opts: &PartOpts, 
     }
     built.plan.unpipelined = carry.unpipelined.clone();
     built.plan.lands = carry.lands.clone();
+    built.plan.land_steps = carry.land_steps.clone();
     built.plan.chains = carry.chains.clone();
     built.plan.switches = if other.is_some() { user.clone() } else { Vec::new() };
     name_cuts(&mut built.plan, h, cuts);
@@ -874,7 +884,7 @@ pub fn build_carried(ckt: &SimCircuit, whole: &Solver, t: f64, opts: &PartOpts, 
 }
 
 /// `opts` with the circuit's own facts added: every GPIO pad and timing cell output to `control`,
-/// every node it declares a supply to `supplies`.
+/// every declared supply to `supplies` and every declared heard net to `heard`.
 pub fn circuit_opts(ckt: &SimCircuit, opts: &PartOpts) -> PartOpts {
     let mut o = opts.clone();
     for node in ckt.devices.gpio.iter().map(|g| g.pad).chain(ckt.devices.cell.iter().map(|c| c.out)) {
@@ -883,9 +893,12 @@ pub fn circuit_opts(ckt: &SimCircuit, opts: &PartOpts) -> PartOpts {
             o.control.push(name.clone());
         }
     }
-    for node in ckt.nodes.iter().filter(|n| n.supply) {
-        if !o.supplies.contains(&node.name) {
+    for node in &ckt.nodes {
+        if node.supply && !o.supplies.contains(&node.name) {
             o.supplies.push(node.name.clone());
+        }
+        if node.heard && !o.heard.contains(&node.name) {
+            o.heard.push(node.name.clone());
         }
     }
     o
@@ -1443,7 +1456,7 @@ fn build(ckt: &SimCircuit, whole: &Solver, t: f64, cuts: &[Cut], devs: &[Dev], i
         },
         w: if matches!(b.kind, BoundaryKind::Port { .. }) { s.unknown(&format!("{}#w", b.name)).unwrap_or(0) } else { 0 },
     }).collect()).collect();
-    Ok(Built { plan: RoundPlan { blocks, couplings, sums, ghosts, echoes, gain_couplings: Vec::new(), switches: Vec::new(), proof: None, late_tol: Vec::new(), hub_tol: None, unpipelined: Vec::new(), cuts: Vec::new(), cut_nodes: BTreeMap::new(), lands: Vec::new(), chains: Vec::new(), ports: plan_ports }, solvers, roots: order, bounds, hub, labels })
+    Ok(Built { plan: RoundPlan { blocks, couplings, sums, ghosts, echoes, gain_couplings: Vec::new(), switches: Vec::new(), proof: None, late_tol: Vec::new(), hub_tol: None, unpipelined: Vec::new(), cuts: Vec::new(), cut_nodes: BTreeMap::new(), lands: Vec::new(), land_steps: Vec::new(), chains: Vec::new(), ports: plan_ports }, solvers, roots: order, bounds, hub, labels })
 }
 
 /// The round map's points: the held step's band, then the matrix a step at the band's top solves
@@ -1643,6 +1656,12 @@ pub const ECHO_PITCH_SHARE: f64 = 1.0 / 2000.0;
 /// or `ECHO_PITCH_SHARE` of it where the reader holds a switch of the circuit's own.
 pub fn echo_bar(cut_tol: f64, crossings: bool) -> f64 {
     if crossings { cut_tol * ECHO_PITCH_SHARE } else { cut_tol }
+}
+
+/// Fable's rule 1 prices a split that crosses a jump as a ramp a step wide. The ramp costs
+/// `(w h)^2 / 8` of the jump's content at angular frequency `w`, with transfer `t` to the export.
+pub fn band_figure(t: f64, f_top: f64, h: f64) -> f64 {
+    t * ((2.0 * PI * f_top * h).powi(2) / 8.0)
 }
 
 /// The size screen (Fable's Q22 follow-up 2): per echo its reader, its bar (`echo_bar`) and its
@@ -2856,11 +2875,19 @@ pub struct ChargeHold {
     /// and the import's bar.
     pub figure: f64,
     pub bar: f64,
+    /// The import's largest transfer to a voltage export or heard net of its reader, zero for an untested reader.
+    pub t: f64,
+    /// The import's own band figure before carry, volts per volt of the jump.
+    pub band: f64,
     /// The largest amplitude a born jump reaches this import with along a path that passes no block
     /// twice, volts per volt born (1 where it is born, 0 where no path reaches it); and the verdict
     /// (`RoundPlan::lands`) after the relay rule, named landings and late-loop splits.
     pub amp: f64,
     pub lands: bool,
+    /// The smallest export step this pair lands, in volts. Zero for split, named or unjudged pairs.
+    pub step: f64,
+    /// Whether this pair lands only by the band figure, including a figure carried back to it.
+    pub by_band: bool,
 }
 
 /// The relay rule's count over a plan (`charge_hold`): per tested block, each voltage import's
@@ -2872,6 +2899,8 @@ pub struct ChargeHold {
 #[derive(Clone, Debug, Default)]
 pub struct Relay {
     pub transfers: Vec<(usize, usize, usize, f64)>,
+    /// The top of the judged band in Hz and the split's factor there (`band_figure` at unit transfer).
+    pub band_at: (f64, f64),
     /// Echo candidates' signed responses, keyed by (input coupling, far reader, output coupling).
     pub echo_responses: BTreeMap<(usize, usize, usize), EchoResponse>,
     /// Each echo's reader: its own export's signed response to the ghost's import, keyed by (ghost
@@ -2987,30 +3016,30 @@ fn can_jump(b: &Built, o: &PartOpts, switching: &[bool], q: usize) -> bool {
 ///   unit charge put on the node, followed `HOLD_STEPS` backward Euler steps: what the node still
 ///   holds;
 /// - the figure: per import, the largest charge times the largest hold on its node;
-/// - the transfer `T` of each import to each voltage export: the export's grid values from rest,
+/// - the transfer `T` of each import to each voltage export or owned heard net: its grid values from rest,
 ///   through the ramp and three flat steps, half their summed absolute second differences, at its
 ///   largest over the states (an ideal buffer of gain g: |g|; an RC much slower than the step:
 ///   about h / tau).
 /// From each import a jump is born on (`can_jump`) at amplitude 1, the paths: through a block, an
 /// import's amplitude times its transfer to an export reaches that export's readers, never a block
 /// twice, followed while at least a thousandth of the next import's bar. A block is tested when a
-/// path reaches it. Each reached pair starts with `G = figure / bar`; each backward pass takes the
-/// larger of its G and, for each step out of it into a pair that lands, the step's transfer times
-/// that pair's G, until no G grows or once a block. A pair lands where `amp x G > 1` and passes the
-/// jump on as an event (`Run::step`'s `RELAYED`): a pair before a landed one lands only when the
-/// jump it carries is strong enough to need to, and every pair this lands the old rule (every pair
-/// before a landed one) lands too, since only a landed pair's G is carried back. Once
-/// the rule finishes, a chain a run landed (`PartOpts::land`) adds its born pairs and the pairs
+/// path reaches it. Each reached pair starts with two figures divided by its bar, charge times hold
+/// and `band_figure` at its largest transfer to an export or heard net. Each carries back independently
+/// from a downstream pair where amplitude times that figure exceeds one. The upstream pair takes the larger of its
+/// figure and the step's transfer times the downstream figure, until no figure grows or once a block.
+/// Only a same-round downstream import carries the band figure back. A pair lands where its amplitude
+/// times either figure exceeds one and passes the jump on as an event (`Run::step`'s `RELAYED`).
+/// Once the rule finishes, a chain a run landed (`PartOpts::land`) adds its born pairs and the pairs
 /// on same-round paths from them to the coupling the held member read. A landed pair read a
 /// round late whose reader reaches its exporter through landed pairs would return its event
 /// every round: it is split, and counted.
 /// A state whose linearisation of the block is another's to the bit is that one's test, taken
 /// once (the first state named). In states kept by key (a fixed start), a block's test is kept by
 /// everything it reads (`ReaderTable`, `StateCache::table`): its distinct linearisations, its
-/// shape, its imports and exports and the step; a plan whose block has them all takes it,
+/// shape, its imports, export and heard rows, and the step; a plan whose block has them all takes it,
 /// whatever else changed. The amplitudes and verdicts are made again every plan.
 /// Planning only. Per block tested: a linearisation a state; per distinct one not kept, one
-/// factorisation and two solves an import (four with exports), then one more factorisation and
+/// factorisation and two solves an import (four with export or heard rows), then one more factorisation and
 /// `HOLD_STEPS` solves a charged node.
 fn charge_hold(b: &Built, whole: &Solver, others: &Others, t: f64, h: f64, o: &PartOpts, own: &[String], cache: &StateCache, key: u64) -> (Vec<ChargeHold>, Relay) {
     let switching: Vec<bool> = b.solvers.iter().map(|s| own.iter().any(|d| s.find_device(d).is_some())).collect();
@@ -3022,6 +3051,11 @@ fn charge_hold(b: &Built, whole: &Solver, others: &Others, t: f64, h: f64, o: &P
     let exports: Vec<Vec<(usize, usize)>> = (0..nb).map(|r| b.plan.couplings.iter().enumerate()
         .filter(|(_, c)| c.from.0 as usize == r && b.solvers[r].unknowns[c.from.1 as usize].kind == UnkKind::Voltage)
         .map(|(q, c)| (q, c.from.1 as usize - 1)).collect()).collect();
+    let heard_names: BTreeSet<&str> = o.heard.iter().map(String::as_str).collect();
+    let heard: Vec<bool> = whole.unknowns.iter().map(|u| u.kind == UnkKind::Voltage && heard_names.contains(u.name.as_str())).collect();
+    let heard_rows: Vec<Vec<usize>> = b.plan.blocks.iter().map(|block| {
+        block.own.iter().filter(|&&(_, global)| heard[global as usize]).map(|&(local, _)| local as usize - 1).collect()
+    }).collect();
     let bar = |q: usize| if b.hub[q].is_some() { o.hub_tol } else { o.cut_tol };
     let mut tested: Vec<Option<Tested>> = (0..nb).map(|_| None).collect();
     // the paths from each born jump, deepest first: (block, its import, amplitude, the blocks passed)
@@ -3045,7 +3079,7 @@ fn charge_hold(b: &Built, whole: &Solver, others: &Others, t: f64, h: f64, o: &P
             continue;
         }
         amp[r][i] = a;
-        let x = tested[r].get_or_insert_with(|| test_block(b, whole, others, t, h, r, &imports[r], &exports[r], cache, key));
+        let x = tested[r].get_or_insert_with(|| test_block(b, whole, others, t, h, r, &imports[r], &exports[r], &heard_rows[r], cache, key));
         let transfer = &x.table.transfer[i];
         for (e, &(q2, _)) in exports[r].iter().enumerate() {
             let a2 = a * transfer[e];
@@ -3070,35 +3104,47 @@ fn charge_hold(b: &Built, whole: &Solver, others: &Others, t: f64, h: f64, o: &P
         }
     }
     let figure = |r: usize, i: usize| tested[r].as_ref().map_or(0.0, |x| if x.table.unjudged { f64::INFINITY } else { x.table.imports[i].figure });
+    let f_top = o.band.min(o.fmax);
+    let factor = band_figure(1.0, f_top, h);
+    relay.band_at = (f_top, factor);
+    let peak_transfer = |r: usize, i: usize| tested[r].as_ref().map_or(0.0, |x| x.table.transfer[i].iter().copied().fold(0.0, f64::max));
     let mut gain: Vec<Vec<f64>> = imports.iter().enumerate().map(|(r, imps)| {
         imps.iter().enumerate().map(|(i, &(_, q))| {
             if amp[r][i] > 0.0 { figure(r, i) / bar(q) } else { 0.0 }
         }).collect()
     }).collect();
-    // Read the previous pass so each pass extends the downstream figure by one step.
-    let mut previous = Vec::new();
-    for _ in 0..nb {
-        previous.clone_from(&gain);
-        let mut changed = false;
-        for (&((r, i), (r2, i2)), &transfer) in steps.iter().zip(&step_transfers) {
-            // only a pair that lands carries its G back: a pair split at its own amplitude passes
-            // nothing on, even to a pair a stronger path reached (one it could not go on from)
-            if amp[r2][i2] * previous[r2][i2] <= 1.0 {
-                continue;
+    let mut band: Vec<Vec<f64>> = imports.iter().enumerate().map(|(r, imps)| {
+        imps.iter().enumerate().map(|(i, &(_, q))| {
+            if amp[r][i] > 0.0 { peak_transfer(r, i) * factor / bar(q) } else { 0.0 }
+        }).collect()
+    }).collect();
+    // Each figure carries independently. Only the band pass stops at a late coupling.
+    for (values, same_round_only) in [(&mut gain, false), (&mut band, true)] {
+        // Read the previous pass so each pass extends the downstream figure by one step.
+        let mut previous = Vec::new();
+        for _ in 0..nb {
+            previous.clone_from(values);
+            let mut changed = false;
+            for (&((r, i), (r2, i2)), &transfer) in steps.iter().zip(&step_transfers) {
+                // Only a pair that lands at its own amplitude carries this figure back.
+                if amp[r2][i2] * previous[r2][i2] <= 1.0 || (same_round_only && b.plan.couplings[imports[r2][i2].1].lag != Lag::Same) {
+                    continue;
+                }
+                let carried = transfer * previous[r2][i2];
+                // A zero transfer into an infinite figure gives NaN and cannot raise this pair's figure.
+                if carried > values[r][i] {
+                    values[r][i] = carried;
+                    changed = true;
+                }
             }
-            let carried = transfer * previous[r2][i2];
-            // A zero transfer into an infinite figure gives NaN and cannot raise this pair's G.
-            if carried > gain[r][i] {
-                gain[r][i] = carried;
-                changed = true;
+            if !changed {
+                break;
             }
-        }
-        if !changed {
-            break;
         }
     }
-    let mut lands: Vec<Vec<bool>> = amp.iter().zip(&gain).map(|(amps, gains)| {
-        amps.iter().zip(gains).map(|(&a, &g)| a * g > 1.0).collect()
+    let by_charge = |r: usize, i: usize| amp[r][i] * gain[r][i] > 1.0;
+    let mut lands: Vec<Vec<bool>> = amp.iter().enumerate().map(|(r, amps)| {
+        amps.iter().enumerate().map(|(i, &a)| by_charge(r, i) || a * band[r][i] > 1.0).collect()
     }).collect();
     // A conviction adds the born pairs and every same-round path from them to its target.
     let coupling = |(r, i): (usize, usize)| imports[r][i].1;
@@ -3149,6 +3195,9 @@ fn charge_hold(b: &Built, whole: &Solver, others: &Others, t: f64, h: f64, o: &P
             relay.by_name.insert((imports[r][i].1, r));
         }
     }
+    let by_band: Vec<Vec<bool>> = imports.iter().enumerate().map(|(r, imps)| {
+        imps.iter().enumerate().map(|(i, &(_, q))| lands[r][i] && !by_charge(r, i) && !relay.by_name.contains(&(q, r))).collect()
+    }).collect();
     // a landed pair read a round late that closes a loop through landed pairs: split
     let from = |q: usize| b.plan.couplings[q].from.0 as usize;
     loop {
@@ -3182,8 +3231,14 @@ fn charge_hold(b: &Built, whole: &Solver, others: &Others, t: f64, h: f64, o: &P
     let mut out = Vec::new();
     for (r, imps) in imports.iter().enumerate() {
         for (i, &(_, q)) in imps.iter().enumerate() {
+            let t = peak_transfer(r, i);
+            let step = if lands[r][i] && !relay.by_name.contains(&(q, r)) && gain[r][i].is_finite() && band[r][i].is_finite() {
+                1.0 / gain[r][i].max(band[r][i])
+            } else {
+                0.0
+            };
             let row = ChargeHold { coupling: q, reader: r, jumps: can_jump(b, o, &switching, q), made: false, q: 0.0, node: String::new(), q_in: String::new(), hold: 0.0,
-                hold_in: String::new(), figure: 0.0, bar: bar(q), amp: amp[r][i], lands: lands[r][i] };
+                hold_in: String::new(), figure: 0.0, bar: bar(q), t, band: t * factor, amp: amp[r][i], lands: lands[r][i], step, by_band: lands[r][i] && by_band[r][i] };
             out.push(match &tested[r] {
                 None => row,
                 Some(x) => {
@@ -3208,7 +3263,7 @@ fn charge_hold(b: &Built, whole: &Solver, others: &Others, t: f64, h: f64, o: &P
     for e in &b.plan.echoes {
         let (q, of) = (e.coupling as usize, e.of as usize);
         let r = b.plan.couplings[of].from.0 as usize;
-        let x = tested[r].get_or_insert_with(|| test_block(b, whole, others, t, h, r, &imports[r], &exports[r], cache, key));
+        let x = tested[r].get_or_insert_with(|| test_block(b, whole, others, t, h, r, &imports[r], &exports[r], &heard_rows[r], cache, key));
         let i = imports[r].iter().position(|&(_, c)| c == q).expect("echo follows a voltage import");
         let j = exports[r].iter().position(|&(c, _)| c == of).expect("echo corrects a voltage export");
         relay.echo_responses.insert((q, r, of), x.table.gains[i][j]);
@@ -3216,7 +3271,7 @@ fn charge_hold(b: &Built, whole: &Solver, others: &Others, t: f64, h: f64, o: &P
     // and each echo's reader, for the size screen: its own export's response to its ghost's import
     for e in &b.plan.echoes {
         let (q, of, k) = (e.coupling as usize, e.of as usize, e.block as usize);
-        let x = tested[k].get_or_insert_with(|| test_block(b, whole, others, t, h, k, &imports[k], &exports[k], cache, key));
+        let x = tested[k].get_or_insert_with(|| test_block(b, whole, others, t, h, k, &imports[k], &exports[k], &heard_rows[k], cache, key));
         let i = imports[k].iter().position(|&(_, c)| c == of);
         let j = exports[k].iter().position(|&(c, _)| c == q);
         if let Some(g) = i.zip(j).and_then(|(i, j)| x.table.gains.get(i)?.get(j)) {
@@ -3236,10 +3291,10 @@ struct Tested {
     names: Vec<String>,
 }
 
-/// Block `r`'s import test (`charge_hold`) on its voltage `imports` (boundary, coupling) and
-/// `exports` (coupling, row), in the states that reach it: taken from `cache` by its key where the
-/// states are kept, made otherwise.
-fn test_block(b: &Built, whole: &Solver, others: &Others, t: f64, h: f64, r: usize, imports: &[(usize, usize)], exports: &[(usize, usize)], cache: &StateCache, key: u64) -> Tested {
+/// Block `r`'s import test (`charge_hold`) on its voltage `imports` (boundary, coupling),
+/// `exports` (coupling, row) and owned heard rows, in the states that reach it. When the states
+/// are kept the reader's key can take its table from `cache`.
+fn test_block(b: &Built, whole: &Solver, others: &Others, t: f64, h: f64, r: usize, imports: &[(usize, usize)], exports: &[(usize, usize)], heard_rows: &[usize], cache: &StateCache, key: u64) -> Tested {
     // the run's states move with the run: a test in them is made every time
     let keep = others.base_seed().is_some();
     let s0 = &b.solvers[r];
@@ -3289,9 +3344,10 @@ fn test_block(b: &Built, whole: &Solver, others: &Others, t: f64, h: f64, r: usi
     }
     let nodes: Vec<usize> = (0..s0.n).filter(|&i| s0.unknowns[i + 1].kind == UnkKind::Voltage).collect();
     let branches: Vec<usize> = imports.iter().map(|&(j, _)| b.bounds[r][j].branch as usize).collect();
-    let rows: Vec<usize> = exports.iter().map(|&(_, row)| row).collect();
+    // Path steps and echo gains index the exports at the front. The band figure takes all rows.
+    let rows: Vec<usize> = exports.iter().map(|&(_, row)| row).chain(heard_rows.iter().copied()).collect();
     // everything else the test reads: the shape, the step, the nodes, the imports' branches and
-    // the exports' rows
+    // the export and heard rows
     let coords = s0.layout.coords();
     key_bits.u64(s0.n as u64);
     key_bits.u64(h.to_bits());
@@ -3318,7 +3374,7 @@ fn test_block(b: &Built, whole: &Solver, others: &Others, t: f64, h: f64, r: usi
 
 /// One block's import test (`charge_hold`) on its distinct linearisations `lins` (`held`: whether
 /// the hold is read in each), its voltage nodes, the branches of its imports and the rows of its
-/// exports, in order.
+/// exports followed by its owned heard rows.
 fn test_reader(s0: &Solver, coords: &(Vec<u32>, Vec<u32>), lins: &[(Vec<f64>, Vec<f64>)], held: &[bool], nodes: &[usize], branches: &[usize], rows: &[usize], h: f64, echo_gains: bool) -> ReaderTable {
     let n = s0.n;
     // per import and node: the largest charge and its linearisation; per node: the largest hold and its
@@ -3423,7 +3479,7 @@ fn test_reader(s0: &Solver, coords: &(Vec<u32>, Vec<u32>), lins: &[(Vec<f64>, Ve
 
 /// One block's import test as kept (`StateCache::table`, `charge_hold`): per voltage import, in
 /// order, the figure's parts, each state by its place among the block's distinct linearisations,
-/// and its transfer to each voltage export; and whether a state could not judge it.
+/// and its transfer to each voltage export and owned heard net; and whether a state could not judge it.
 #[derive(Debug)]
 pub(crate) struct ReaderTable {
     imports: Vec<Judged>,
@@ -3498,7 +3554,7 @@ impl Bits {
 }
 
 /// The plan-time test's lines in a plan's report (`charge_hold`): the blocks a born jump's paths
-/// reach, the pairs that land (and of them those that land for a landed pair after them or by name), the largest
+/// reach, the pairs that land (including those that land for a later pair, by band or by name), the largest
 /// hazard split; the pairs that land and the largest split, with their figure's parts; the largest
 /// transfers.
 fn charge_hold_report(b: &Built, table: &[ChargeHold], relay: &Relay) -> String {
@@ -3508,9 +3564,11 @@ fn charge_hold_report(b: &Built, table: &[ChargeHold], relay: &Relay) -> String 
     let born = reached.iter().filter(|x| x.jumps).count();
     let lands = reached.iter().filter(|x| x.lands).count();
     let named = relay.by_name.len();
-    let passed = reached.iter().filter(|x| x.lands && hazard(x) <= 1.0 && !relay.by_name.contains(&(x.coupling, x.reader))).count();
+    let passed = reached.iter().filter(|x| x.lands && !x.by_band && hazard(x) <= 1.0 && !relay.by_name.contains(&(x.coupling, x.reader))).count();
+    let by_band = reached.iter().filter(|x| x.lands && x.by_band).count();
+    let (f_top, factor) = relay.band_at;
     let split = reached.iter().filter(|x| !x.lands).max_by(|a, c| hazard(a).total_cmp(&hazard(c)));
-    let _ = writeln!(out, "fast charge, slow hold: {} imports into {} blocks tested ({born} born, {} reached along {} path steps, {} cut under a thousandth of the bar); {lands} land ({passed} for a landed pair after them, {named} by name), {} split, {} split for a late loop; {} imports not reached; largest amp x figure split: {}",
+    let _ = writeln!(out, "fast charge, slow hold: {} imports into {} blocks tested ({born} born, {} reached along {} path steps, {} cut under a thousandth of the bar); {lands} land ({passed} for a landed pair after them, {by_band} by the band figure, {named} by name), {} split, {} split for a late loop; band figure at {f_top:.0} Hz, factor {factor:.3}; {} imports not reached; largest amp x figure split: {}",
         reached.len(), relay.blocks, reached.len() - born, relay.followed, relay.cut, reached.len() - lands, relay.loops, table.len() - reached.len(),
         split.map_or("none".into(), |x| format!("{:.2e} against {:.0e} ({} into block {} {})", x.amp * x.figure, x.bar, b.labels[x.coupling], x.reader, b.plan.blocks[x.reader].name)));
     if !relay.named.is_empty() || !relay.absent.is_empty() {
@@ -3523,9 +3581,10 @@ fn charge_hold_report(b: &Built, table: &[ChargeHold], relay: &Relay) -> String 
     }
     reached.sort_by(|a, c| c.lands.cmp(&a.lands).then(hazard(c).total_cmp(&hazard(a))));
     for x in reached.iter().take(lands.max(12)) {
-        let _ = writeln!(out, "  {} into block {} {}{}: amp {:.2e} x figure {:.2e} = {:.2e} V/V against {:.0e} ({}); charge {:.2e} C/V at {} ({}), hold {:.2e} V/C ({})",
+        let step = if x.lands { format!("; lands steps over {:.1e} V", x.step) } else { String::new() };
+        let _ = writeln!(out, "  {} into block {} {}{}: amp {:.2e} x figure {:.2e} = {:.2e} V/V against {:.0e} ({}); band T {:.2e} x amp = {:.2e}{step}; charge {:.2e} C/V at {} ({}), hold {:.2e} V/C ({})",
             b.labels[x.coupling], x.reader, b.plan.blocks[x.reader].name, if x.jumps { " (born)" } else { "" }, x.amp, x.figure, x.amp * x.figure, x.bar,
-            if x.lands { "lands" } else { "split" }, x.q, x.node, x.q_in, x.hold, x.hold_in);
+            if x.lands { "lands" } else { "split" }, x.t, x.amp * x.band, x.q, x.node, x.q_in, x.hold, x.hold_in);
     }
     let mut transfers: Vec<&(usize, usize, usize, f64)> = relay.transfers.iter().collect();
     transfers.sort_by(|a, c| c.3.total_cmp(&a.3));

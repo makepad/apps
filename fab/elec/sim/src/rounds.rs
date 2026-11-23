@@ -419,10 +419,13 @@ pub struct RoundPlan {
     /// when a value read across it leaves what the circuit can hold (`Rounds::blame`).
     pub cut_nodes: BTreeMap<u32, String>,
     /// The imports that land, as (coupling, reader block), ascending (`plan_blocks`, by the plan-time
-    /// test of each import, A-K1): their jumps reach the reader as they are, never split onto its
-    /// grid (`Table::split`), and stay instants it lands on when it is on its own bound. Empty from a
-    /// planner that tests none: every import split.
+    /// test of each import, A-K1). Their jumps reach the reader at the recorded points. Events at
+    /// or over the pair's step bar stay instants it lands on. Other imports split onto its grid
+    /// (`Table::split`). Empty from a planner that tests none.
     pub lands: Vec<(u32, u32)>,
+    /// In `lands` order, the smallest step of the export's value across an event for which the
+    /// reader lands it, in volts. Under it the reader takes the event as a plain point.
+    pub land_steps: Vec<f64>,
     /// The chain shadow's trees (`plan_blocks`, `Chain`): one per export a jump is born on that
     /// some reader splits. Empty from a planner that tests none.
     pub chains: Vec<Chain>,
@@ -512,6 +515,11 @@ pub struct Chain {
 }
 
 impl RoundPlan {
+    /// The step bar for a landing read, or `None` for a split read.
+    fn land_step(&self, coupling: u32, reader: u32) -> Option<f64> {
+        self.lands.binary_search(&(coupling, reader)).ok().map(|i| self.land_steps[i])
+    }
+
     /// Window identities across a replan. A gain is distinguished from the voltage and
     /// the other entries of its inverse row by the far block's local branch unknown.
     fn window_sources(&self) -> impl Iterator<Item = (u32, u32, Option<u32>)> + '_ {
@@ -1182,24 +1190,28 @@ impl Read<'_> {
         if (first > lo && first + delay > t0) || (last < end - delay && last + delay < end) {
             return Table::empty();
         }
-        w.table_range(w.read_from(lo).min(past - 1), past)
+        w.table_range(w.read_from(lo).min(past - 1), past, None)
     }
 
     /// What a reader of window `w` takes for round `m` from `t0` to `end` at `delay`: its points
     /// (through the exporter's end of the round read, in the pipeline), on the reader's `grid` its
-    /// jumps split unless the read `lands`, and with `crossings_as_data` the exporter's crossings
-    /// plain points (`Rounds::feed`); and how many jumps it split. A holder's port takes its
-    /// holder's table this way, so the two read the same. O(the points read).
+    /// jumps split unless the pair lands steps at or over `land_step`. With `crossings_as_data`
+    /// a split read takes the exporter's crossings as plain points (`Rounds::feed`). Also gives
+    /// how many jumps it split. A holder's port takes its holder's table this way. O(the points read).
     #[allow(clippy::too_many_arguments)]
-    fn table(&self, w: &Window, t0: f64, end: f64, m: u64, delay: f64, grid: f64, lands: bool, crossings_as_data: bool) -> (Table, u32) {
+    fn table(&self, w: &Window, t0: f64, end: f64, m: u64, delay: f64, grid: f64, land_step: Option<f64>, crossings_as_data: bool) -> (Table, u32) {
         let from = t0 - delay - grid;
-        let mut points = if self.pipeline { w.table_to(from, self.cut(m, end, delay)) } else { w.table(from) };
+        let cut = self.pipeline.then(|| self.cut(m, end, delay));
+        let mut points = w.table(from, cut, land_step);
+        if land_step.is_some() {
+            return (points, 0);
+        }
         let mut jumps = 0;
-        if let Some((fed, n)) = points.split(grid, delay, t0, None, end, end).filter(|_| !lands) {
+        if let Some((fed, n)) = points.split(grid, delay, t0, None, end, end) {
             jumps = n;
             points = fed;
         }
-        if crossings_as_data && !lands && !points.edges.is_empty() {
+        if crossings_as_data && !points.edges.is_empty() {
             let edges = std::mem::take(&mut points.edges);
             points.events.retain(|i| edges.binary_search(i).is_err());
         }
@@ -1213,11 +1225,10 @@ impl Read<'_> {
 struct Window {
     t: Vec<f64>,
     v: Vec<f64>,
-    events: Vec<u32>,
-    /// The events that are crossings of the exporting block.
-    edges: Vec<u32>,
-    /// Points marked as events by the point after them (`mark_newest`), ascending.
-    jumps: Vec<u32>,
+    /// Recorded events, ascending: point, step to the next recorded value, and whether an edge.
+    events: Vec<(u32, f64, bool)>,
+    /// Points marked as events by the point after them (`mark_newest`) and the step to it, ascending.
+    jumps: Vec<(u32, f64)>,
     /// Edge points whose jump ran over a source edge shorter than the resolution, and its end
     /// (`Accepted::edge_end`), where the export does not relay it (`pass_on`): a read that lands
     /// the jump takes it (`landed_to`). Ascending.
@@ -1229,19 +1240,18 @@ struct Window {
 impl Window {
     /// The newest point is an event (where a value may jump), marked by the next point: a read
     /// whose points end at it never sees the mark (`table_range`).
-    fn mark_newest(&mut self) {
-        let n = self.t.len() as u32;
-        if n > 0 && self.jumps.last() != Some(&(n - 1)) {
-            self.jumps.push(n - 1);
+    fn mark_newest(&mut self, restart: f64) {
+        if let Some(&v) = self.v.last() {
+            let i = (self.v.len() - 1) as u32;
+            if self.jumps.last().is_none_or(|p| p.0 != i) {
+                self.jumps.push((i, (restart - v).abs()));
+            }
         }
     }
 
-    fn push(&mut self, t: f64, v: f64, event: bool, edge: bool) {
-        if event {
-            self.events.push(self.t.len() as u32);
-        }
-        if event && edge {
-            self.edges.push(self.t.len() as u32);
+    fn push(&mut self, t: f64, v: f64, event_step: Option<f64>, edge: bool) {
+        if let Some(step) = event_step {
+            self.events.push((self.t.len() as u32, step, edge));
         }
         self.t.push(t);
         self.v.push(v);
@@ -1265,31 +1275,27 @@ impl Window {
         if k > 0 {
             self.t.drain(..k);
             self.v.drain(..k);
-            self.events.retain(|&e| e as usize >= k);
-            self.events.iter_mut().for_each(|e| *e -= k as u32);
-            self.edges.retain(|&e| e as usize >= k);
-            self.edges.iter_mut().for_each(|e| *e -= k as u32);
-            self.jumps.retain(|&e| e as usize >= k);
-            self.jumps.iter_mut().for_each(|e| *e -= k as u32);
-            self.ends.retain(|e| e.0 as usize >= k);
-            self.ends.iter_mut().for_each(|e| e.0 -= k as u32);
+            self.events.retain(|e| e.0 as usize >= k);
+            self.events.iter_mut().for_each(|e| e.0 -= k as u32);
+            for marks in [&mut self.jumps, &mut self.ends] {
+                marks.retain(|e| e.0 as usize >= k);
+                marks.iter_mut().for_each(|e| e.0 -= k as u32);
+            }
         }
     }
 
     /// The points a reader can use through the exporter's round end.
     fn table_to(&self, t: f64, cut: f64) -> Table {
-        let k = self.read_from(t);
-        let e = self.t.partition_point(|&at| at <= cut).max(k + 1).min(self.t.len());
-        self.table_range(k, e)
+        self.table(t, Some(cut), None)
     }
 
     /// The window from the last point at or before `t`, as it stands: what a chain tree's shadow
     /// points follow (`Open::before`). O(its points).
     fn since(&self, t: f64) -> Window {
         let k = self.read_from(t);
-        let from = |p: &[u32]| p.iter().filter(|&&i| i as usize >= k).map(|&i| i - k as u32).collect();
-        let ends = self.ends.iter().filter(|e| e.0 as usize >= k).map(|&(i, end)| (i - k as u32, end)).collect();
-        Window { t: self.t[k..].to_vec(), v: self.v[k..].to_vec(), events: from(&self.events), edges: from(&self.edges), jumps: from(&self.jumps), ends, trimmed: self.trimmed }
+        let events = self.events.iter().filter(|e| e.0 as usize >= k).map(|&(i, step, edge)| (i - k as u32, step, edge)).collect();
+        let from = |p: &[(u32, f64)]| p.iter().filter(|e| e.0 as usize >= k).map(|&(i, v)| (i - k as u32, v)).collect();
+        Window { t: self.t[k..].to_vec(), v: self.v[k..].to_vec(), events, jumps: from(&self.jumps), ends: from(&self.ends), trimmed: self.trimmed }
     }
 
     /// `table_to` as a read that lands the window's jumps takes it: after each edge point the end
@@ -1298,7 +1304,7 @@ impl Window {
     fn landed_to(&self, t: f64, cut: f64) -> Table {
         let k = self.read_from(t);
         let e = self.t.partition_point(|&at| at <= cut).max(k + 1).min(self.t.len());
-        let mut table = self.table_range(k, e);
+        let mut table = self.table_range(k, e, None);
         for &(i, end) in self.ends.iter().rev() {
             let i = i as usize;
             if i < k || i + 1 >= e {
@@ -1316,24 +1322,37 @@ impl Window {
         table
     }
 
-    /// The points a read from `t` on takes.
-    fn table(&self, t: f64) -> Table {
-        self.table_range(self.read_from(t), self.t.len())
+    /// The points a read from `t` takes through its cut, or through the newest point without one.
+    fn table(&self, t: f64, cut: Option<f64>, land_step: Option<f64>) -> Table {
+        let k = self.read_from(t);
+        let e = cut.map_or(self.t.len(), |cut| self.t.partition_point(|&at| at <= cut).max(k + 1).min(self.t.len()));
+        self.table_range(k, e, land_step)
     }
 
     /// Points `k..e` as a table. A point's mark by the point after it counts only with that point
     /// in the table: what a read sees of its last point is fixed when the exporter reaches it, never
-    /// by how far it has run since. A marked point is an event and no edge.
-    fn table_range(&self, k: usize, e: usize) -> Table {
-        fn within(points: &[u32], k: usize, to: usize) -> impl Iterator<Item = u32> + '_ {
-            points.iter().copied().filter(move |&i| (k..to).contains(&(i as usize)))
+    /// by how far it has run since. A marked point takes the restart's step and is no edge.
+    /// A landing read takes a step under its bar as a plain data point.
+    fn table_range(&self, k: usize, e: usize, land_step: Option<f64>) -> Table {
+        let jumps = &self.jumps[self.jumps.partition_point(|p| (p.0 as usize) < k)..];
+        let jumps = &jumps[..jumps.partition_point(|p| (p.0 as usize) < e.saturating_sub(1))];
+        let under = |step| land_step.is_some_and(|bar| step < bar);
+        let mut events = Vec::new();
+        let mut edges = Vec::new();
+        for &(i, step, edge) in self.events.iter().skip_while(|p| (p.0 as usize) < k).take_while(|p| (p.0 as usize) < e) {
+            if under(step) || jumps.binary_search_by_key(&i, |p| p.0).is_ok() {
+                continue;
+            }
+            events.push(i - k as u32);
+            if edge {
+                edges.push(i - k as u32);
+            }
         }
-        let jumps: Vec<u32> = within(&self.jumps, k, e.saturating_sub(1)).collect();
-        let mut events: Vec<u32> = within(&self.events, k, e).chain(jumps.iter().copied()).collect();
-        events.sort_unstable();
-        events.dedup();
-        let edges = within(&self.edges, k, e).filter(|i| jumps.binary_search(i).is_err()).map(|i| i - k as u32).collect();
-        Table { t: self.t[k..e].to_vec(), v: self.v[k..e].to_vec(), events: events.into_iter().map(|i| i - k as u32).collect(), edges }
+        if !jumps.is_empty() {
+            events.extend(jumps.iter().filter(|p| !under(p.1)).map(|p| p.0 - k as u32));
+            events.sort_unstable();
+        }
+        Table { t: self.t[k..e].to_vec(), v: self.v[k..e].to_vec(), events, edges }
     }
 }
 
@@ -2005,30 +2024,31 @@ fn shift_back(t0: f64, end: f64, own0: &[f64], volt: &[bool], r: &EndRecord, c: 
 }
 
 /// A block's round's points of its export `j` (of `n`) onto that export's window, as the readers
-/// take them: a restart's point marks the one before it (the importers land on its instant, as on
-/// an edge: past it a value may jump, not follow the slope before it); an event stays one, and a
-/// point the block landed on an imported event alone (`RELAYED`) is one where the export `relays`
-/// it and the value moves to the next point. With `edges`, a crossing or a relayed switching instant
-/// is an edge; a relayed corner is a plain event. Where the export relays, the end of the source
-/// edge a jump ran over follows its edge point at that point's level,
-/// so a block that lands the jump takes its first step to there (`Bank::jump_step`). `each` sees
-/// each recorded point's time and value before it is appended. O(points).
+/// take them. Each event carries its step to the next recorded value, infinite when that point
+/// is missing. A restart marks the point before it with the step to the restart. A landing reader
+/// keeps the mark at or over its step bar. An imported event alone (`RELAYED`) passes on where
+/// the export `relays` it and the value moves to the next point. With `edges`, a crossing or a
+/// relayed switching instant is an edge and a relayed corner is a plain event. Where the export
+/// relays, the end of the source edge a jump ran over follows at the edge point's level, so a
+/// block that lands the jump takes its first step to there (`Bank::jump_step`). `each` sees each
+/// recorded point's time and value before it is appended. O(points).
 fn pass_on(w: &mut Window, rec: &Rec, n: usize, j: usize, relays: bool, edges: bool, mut each: impl FnMut(f64, f64)) {
     let mut ends = rec.ends.iter().peekable();
     for (p, &t) in rec.t.iter().enumerate() {
         let v = rec.exp[p * n + j];
         if rec.flags[p] & JUMP != 0 {
-            w.mark_newest();
+            w.mark_newest(v);
         }
-        let relayed = relays && rec.flags[p] & RELAYED != 0 && rec.exp.get((p + 1) * n + j).is_none_or(|&next| next != v);
+        let next = rec.exp.get((p + 1) * n + j);
+        let relayed = relays && rec.flags[p] & RELAYED != 0 && next.is_none_or(|&next| next != v);
         let event = rec.flags[p] & EVENT != 0 || relayed;
         let edge = edges && (rec.flags[p] & CROSSING != 0 || relayed && rec.flags[p] & RELAYED_EDGE != 0);
         each(t, v);
-        w.push(t, v, event, edge);
+        w.push(t, v, event.then(|| next.map_or(f64::INFINITY, |&next| (next - v).abs())), edge);
         if let Some(&(_, end)) = ends.next_if(|&&(q, _)| q as usize == p) {
             if end > t && rec.t.get(p + 1).is_some_and(|&next| end < next) {
                 if relays {
-                    w.push(end, v, false, false);
+                    w.push(end, v, None, false);
                 } else {
                     w.ends.push(((w.t.len() - 1) as u32, end));
                 }
@@ -2490,8 +2510,9 @@ const JUMP: u8 = 4;
 const CROSSING: u8 = 8;
 /// The point was a landing on an imported event alone (`relayed`): an event only in the windows of
 /// the couplings the plan lands a jump through (`RoundPlan::lands`), and there only where the
-/// value moves to the next point. A relayed switching instant passes on as an edge (`RELAYED_EDGE`),
-/// a relayed corner as a plain event. The plan lands no such chain that closes a loop (`charge_hold`).
+/// value moves to the next point. A landing reader keeps the event at or over its step bar:
+/// a relayed switching instant as an edge (`RELAYED_EDGE`), a relayed corner as a plain event.
+/// The plan lands no such chain that closes a loop (`charge_hold`).
 const RELAYED: u8 = 16;
 /// The point landed on imported switching instants alone: where the export relays it, it passes
 /// on as an edge so its readers restart as at a switching instant.
@@ -3203,7 +3224,7 @@ impl Rounds {
             r.exports.push(k.from.1);
             exports[k.from.0 as usize].push(c as u32);
             let mut w = Window::default();
-            w.push(r.st.t(), r.s.x[k.from.1 as usize], false, false);
+            w.push(r.st.t(), r.s.x[k.from.1 as usize], None, false);
             windows.push(w);
             for (to, _) in &k.to {
                 if !imports[*to as usize].contains(&(c as u32)) {
@@ -3227,7 +3248,7 @@ impl Rounds {
             r.gain_exports.get_or_insert_with(Box::default).install(x, gain.branch, gain.initial);
             exports[far as usize].push(windows.len() as u32);
             let mut w = Window::default();
-            w.push(r.st.t(), gain.initial, false, false);
+            w.push(r.st.t(), gain.initial, None, false);
             windows.push(w);
         }
         let loops = runs.iter().enumerate().map(|(k, r)| {
@@ -3318,9 +3339,9 @@ impl Rounds {
                 Some(_) => 0.0,
                 None => self.grids[holder as usize],
             };
-            let lands = self.cut.lands.binary_search(&(c, holder)).is_ok();
+            let land_step = self.cut.land_step(c, holder);
             let read = Read { pipeline: self.pipeline, round: self.round, ends: &self.ends, start: self.start };
-            let (points, _) = read.table(&self.windows[c as usize], t0, end, m, delay, grid, lands, self.own[holder as usize]);
+            let (points, _) = read.table(&self.windows[c as usize], t0, end, m, delay, grid, land_step, self.own[holder as usize]);
             Some((p.name.clone(), Arc::new(points), delay))
         }).collect()
     }
@@ -3391,7 +3412,7 @@ impl Rounds {
             let k = &self.couplings[c as usize];
             let mut table = None;
             let mut split = false;
-            let lands = self.cut.lands.binary_search(&(c, b as u32)).is_ok();
+            let land_step = self.cut.land_step(c, b as u32);
             for ((to, name), &delay) in k.to.iter().zip(&self.delays[c as usize]) {
                 if *to as usize != b {
                     continue;
@@ -3399,7 +3420,7 @@ impl Rounds {
                 // Every source in this block reads this coupling with the same stage delay.
                 let table = table.get_or_insert_with(|| {
                     let read = Read { pipeline: self.pipeline, round: self.round, ends: &self.ends, start: self.start };
-                    let (points, jumps) = read.table(&self.windows[c as usize], t0, end, m, delay, grid, lands, crossings_as_data);
+                    let (points, jumps) = read.table(&self.windows[c as usize], t0, end, m, delay, grid, land_step, crossings_as_data);
                     split = jumps > 0;
                     Arc::new(points)
                 });
@@ -3750,10 +3771,12 @@ impl Rounds {
         }
     }
 
-    /// A plan that cuts the run as it runs (`runs_cut`) brings its proof, made from the run's
-    /// state after every edit: it replaces the one kept.
-    pub(crate) fn renew_proof(&mut self, proof: Option<Arc<crate::analysis::round::RoundProof>>) {
-        self.cut.proof = proof;
+    /// A plan that cuts the run as it runs (`runs_cut`) brings its proof and its landed pairs' step
+    /// bars, made from the run's state after every edit: they replace the ones kept. The windows
+    /// keep each event's step, so the next read screens by the new bars.
+    pub(crate) fn renew_proof(&mut self, plan: &RoundPlan) {
+        self.cut.proof = plan.proof.clone();
+        self.cut.land_steps = plan.land_steps.clone();
     }
 
     /// Every block, in block order. Between rounds every block is in its place.
@@ -3794,7 +3817,8 @@ impl Rounds {
 
     /// Whether these rounds already run `plan` with `solvers`: the same cut (`RoundPlan::same_cut`),
     /// the same imports landing (`RoundPlan::lands`: a chain landed, or an import the plan's test
-    /// lands now, is a plan that goes in) and each block's solver with the same unknowns and the
+    /// lands now, is a plan that goes in; their step bars are renewed with the proof,
+    /// `renew_proof`) and each block's solver with the same unknowns and the
     /// same instances, by name, read with the blocks anywhere (`BlockSig`). O(unknowns + instances).
     pub(crate) fn runs_cut(&self, plan: &RoundPlan, solvers: &[Solver]) -> bool {
         self.cut.same_cut(plan) && self.cut.lands == plan.lands && solvers.len() == self.sigs.len() && self.sigs.iter().zip(solvers).all(|(sig, s)| sig.matches(s))
@@ -3993,8 +4017,10 @@ impl Rounds {
             let mut feeds = Vec::new();
             for &c in self.imports[b].iter().filter(late) {
                 let k = &self.couplings[c as usize];
-                let mut points = self.windows[c as usize].table_to(t0 - grid, end);
-                let lands = self.cut.lands.binary_search(&(c, b as u32)).is_ok();
+                // screened by the reader's step bar as its live read was, so only lateness differs
+                let land_step = self.cut.land_step(c, b as u32);
+                let mut points = self.windows[c as usize].table(t0 - grid, Some(end), land_step);
+                let lands = land_step.is_some();
                 if let Some((fed, _)) = points.split(grid, 0.0, t0, None, end, end).filter(|_| !lands) {
                     points = fed;
                 }

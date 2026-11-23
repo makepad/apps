@@ -1030,7 +1030,7 @@ struct Declared {
 impl Declared {
     /// The planner's bars (`plan_blocks` with the live ones).
     fn opts(&self) -> fab_elec_sim::analysis::partition::PartOpts {
-        fab_elec_sim::analysis::partition::PartOpts { never_cut: self.never_cut.clone(), land: self.land.clone(), cut_tol: fab_elec_sim::analysis::round::CUT_TOL, hub_tol: 0.1, fmin: 10.0, fmax: self.fmax, band: self.band, per_octave: 4, min_island: 8, control: Vec::new(), supplies: Vec::new(), round: self.round }
+        fab_elec_sim::analysis::partition::PartOpts { never_cut: self.never_cut.clone(), land: self.land.clone(), cut_tol: fab_elec_sim::analysis::round::CUT_TOL, hub_tol: 0.1, fmin: 10.0, fmax: self.fmax, band: self.band, per_octave: 4, min_island: 8, control: Vec::new(), supplies: Vec::new(), heard: Vec::new(), round: self.round }
     }
 
     /// The circuit with `only` declared its supplies instead of the board's.
@@ -2320,7 +2320,7 @@ fn drum(secs: f64, run: DrumRun<'_>) -> (Rec, Vec<String>) {
     if attrib {
         use fab_elec_sim::analysis::attrib::Attribution;
         use fab_elec_sim::analysis::partition::{partition, PartOpts};
-        let opts = PartOpts { never_cut: Vec::new(), land: Vec::new(), cut_tol: fab_elec_sim::analysis::round::CUT_TOL, hub_tol: 0.1, fmin: 10.0, fmax: 0.5 / max_step, band: f64::INFINITY, per_octave: 4, min_island: 8, control: Vec::new(), supplies: Vec::new(), round: 32.0 * max_step };
+        let opts = PartOpts { never_cut: Vec::new(), land: Vec::new(), cut_tol: fab_elec_sim::analysis::round::CUT_TOL, hub_tol: 0.1, fmin: 10.0, fmax: 0.5 / max_step, band: f64::INFINITY, per_octave: 4, min_island: 8, control: Vec::new(), supplies: Vec::new(), heard: Vec::new(), round: 32.0 * max_step };
         let p = partition(&lowered.circuit, &opts).unwrap_or_else(|e| panic!("the board partitions: {}", e.message));
         let blocks: Vec<Vec<String>> = p.border_blocks(&DRUM_BORDER).expect("the border nets exist").iter()
             .map(|b| b.iter().map(|&u| p.names[u].clone()).collect()).collect();
@@ -3621,7 +3621,7 @@ fn board_accuracy(secs: f64, ress: &[f64], ref_reltol: f64) {
 
 fn partitions(b: &Board) {
     use fab_elec_sim::analysis::partition::{partition, PartOpts};
-    let opts = |fmax: f64, control: Vec<String>| PartOpts { never_cut: Vec::new(), land: Vec::new(), cut_tol: fab_elec_sim::analysis::round::CUT_TOL, hub_tol: 0.1, fmin: 10.0, fmax, band: f64::INFINITY, per_octave: 4, min_island: 8, control, supplies: Vec::new(), round: 16.0 / fmax };
+    let opts = |fmax: f64, control: Vec<String>| PartOpts { never_cut: Vec::new(), land: Vec::new(), cut_tol: fab_elec_sim::analysis::round::CUT_TOL, hub_tol: 0.1, fmin: 10.0, fmax, band: f64::INFINITY, per_octave: 4, min_island: 8, control, supplies: Vec::new(), heard: Vec::new(), round: 16.0 / fmax };
     let report = |title: &str, c: &SimCircuit, o: PartOpts| {
         let t = Instant::now();
         let p = partition(c, &o);
@@ -3673,7 +3673,7 @@ fn helds(b: &Board, shares: bool) {
     impl Sink for Nothing {
         fn point(&mut self, _at: f64, _outer: Option<f64>, _x: &[f64]) {}
     }
-    let opts = |fmax: f64, control: Vec<String>| PartOpts { never_cut: Vec::new(), land: Vec::new(), cut_tol: fab_elec_sim::analysis::round::CUT_TOL, hub_tol: 0.1, fmin: 10.0, fmax, band: f64::INFINITY, per_octave: 4, min_island: 8, control, supplies: Vec::new(), round: 16.0 / fmax };
+    let opts = |fmax: f64, control: Vec<String>| PartOpts { never_cut: Vec::new(), land: Vec::new(), cut_tol: fab_elec_sim::analysis::round::CUT_TOL, hub_tol: 0.1, fmin: 10.0, fmax, band: f64::INFINITY, per_octave: 4, min_island: 8, control, supplies: Vec::new(), heard: Vec::new(), round: 16.0 / fmax };
     let show = |title: &str, ckt: &SimCircuit, s: &Solver, t: f64, o: &PartOpts| {
         match held(s, t, &circuit_opts(ckt, o)) {
             Ok(h) => {

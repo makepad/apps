@@ -23,6 +23,8 @@ pub struct NodeInfo {
     /// code that built the circuit: a round plan may take its consumers' currents a round late
     /// there (`analysis::round`). It is the design's intent, never a value.
     pub supply: bool,
+    /// The design declares that the circuit's outputs read this node. The flag records intent, never a value.
+    pub heard: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1207,7 +1209,7 @@ impl SimCircuit {
         let mut index = HashMap::new();
         index.insert("0".to_string(), GND);
         SimCircuit {
-            nodes: vec![NodeInfo { name: "0".into(), ic: None, nodeset: None, supply: false }],
+            nodes: vec![NodeInfo { name: "0".into(), ic: None, nodeset: None, supply: false, heard: false }],
             devices: Banks::default(),
             models: Vec::new(),
             opts: Options::default(),
@@ -1246,11 +1248,15 @@ impl SimCircuit {
     /// value: an independent source's waveform, a GPIO's mode, and a resistor's (finite, non-zero),
     /// capacitor's or inductor's (one no mutual couples) value. A resistor's thermal noise source
     /// (`#noise`) follows its value in a live run with its draws kept, so its new density is not
-    /// listed. Empty when equal; `None` when anything else differs (a node, a model, a device
-    /// added, moved or renamed, another field). O(devices).
+    /// listed. A node's heard flag (`NodeInfo::heard`) is what the plan weighs, not the circuit:
+    /// a probe that only adds one keeps the run, and the run keeps its plan's heard nets until a
+    /// change reaches its planner. Empty when equal; `None` when anything else differs (a node, a
+    /// model, a device added, moved or renamed, another field). O(devices).
     pub fn value_changes(&self, new: &SimCircuit) -> Option<Vec<Change>> {
         let (a, b) = (&self.devices, &new.devices);
-        if self.nodes != new.nodes || self.models != new.models || self.opts != new.opts || self.temp_c != new.temp_c
+        let same_nodes = self.nodes.len() == new.nodes.len()
+            && self.nodes.iter().zip(&new.nodes).all(|(old, new)| NodeInfo { heard: new.heard, ..old.clone() } == *new);
+        if !same_nodes || self.models != new.models || self.opts != new.opts || self.temp_c != new.temp_c
             || a.k != b.k || a.ctl != b.ctl || a.b != b.b || a.sw != b.sw
             || a.d != b.d || a.q != b.q || a.reg != b.reg || a.m != b.m || a.j != b.j || a.o != b.o || a.boundary != b.boundary || a.cell != b.cell
             || a.r.len() != b.r.len() || a.c.len() != b.c.len() || a.l.len() != b.l.len()
@@ -1313,7 +1319,7 @@ impl SimCircuit {
             return n;
         }
         let n = self.nodes.len() as Node;
-        self.nodes.push(NodeInfo { name: name.to_string(), ic: None, nodeset: None, supply: false });
+        self.nodes.push(NodeInfo { name: name.to_string(), ic: None, nodeset: None, supply: false, heard: false });
         self.index.insert(name.to_string(), n);
         n
     }
@@ -1340,6 +1346,14 @@ impl SimCircuit {
         let n = self.node(node);
         if n != GND {
             self.nodes[n as usize].supply = true;
+        }
+    }
+
+    /// Declares a voltage node heard by the circuit's outputs (`NodeInfo::heard`). Ground is never heard.
+    pub fn declare_heard(&mut self, node: &str) {
+        let n = self.node(node);
+        if n != GND {
+            self.nodes[n as usize].heard = true;
         }
     }
 

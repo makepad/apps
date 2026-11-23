@@ -185,6 +185,117 @@ impl Planner for Landing {
     }
 }
 
+/// `fed_back`'s load on the timing node: block 1 draws this many siemens of its control out of
+/// `i0`. Weak, so the shadow rounds accept the read back (at 1 uS a late read moves the
+/// oscillator's edges across a round's end, and the shadow refuses the cut on the crossing count).
+const FED: f64 = 2e-7;
+/// Where `fed_back`'s runs stop: a few of its periods past the plan after `EDIT`.
+const FED_STOP: f64 = 16e-3;
+
+/// What `fed_back`'s block 1 draws from the timing node, and so what a new cut can carry over.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Draw {
+    /// `ge1` draws `FED` of `l`, in block 1 under either cut: the old block's window has the
+    /// same devices behind it, and the new cut takes its history.
+    Follows,
+    /// `gx` draws `FED` of a 2.5 V source `vb`, both in block 0 until the new cut moves them into
+    /// block 1: the old window behind `bi` has fewer devices than the new one, and the new cut
+    /// seeds it from its devices at the go-in.
+    Steady,
+}
+
+/// Block 0, a listener `l` on the timing node, a listener `m` on `l` that drives nothing, and the
+/// draw out of `i0`, so the oscillator's timing hangs on a current block 0 takes back late.
+fn fed_back(draw: Draw) -> SimCircuit {
+    let mut c = control();
+    listener(&mut c, "l", "i0", "l");
+    listener(&mut c, "m", "l", "m");
+    drawn(&mut c, draw);
+    c
+}
+
+/// `draw`'s devices in `c`.
+fn drawn(c: &mut SimCircuit, draw: Draw) {
+    match draw {
+        Draw::Follows => {
+            c.vctl("ge1", CtlKind::Vccs, "i0", "0", "l", "0", FED);
+        }
+        Draw::Steady => {
+            c.v("vb", "vb", "0", Source::dc(2.5));
+            c.vctl("gx", CtlKind::Vccs, "i0", "0", "vb", "0", FED);
+        }
+    }
+}
+
+/// `fed_back` in three blocks, one a stage: block 0 the control block, taking block 1's draw from
+/// `i0` back late at `ii0`; block 1 `l`, reading `i0` in the same round; block 2 `m`, reading `l`
+/// in the same round. Block 2 is a leaf: an edit of it reaches no loop, so the run stays in rounds
+/// through it (an edit on a loop, with this plan's no proof, takes the run out of rounds and back
+/// in fresh, which hides a go-in). A plan from a snapshot after `EDIT` puts `m` in block 1 beside
+/// `l` (and `Draw::Steady`'s devices), unless the cut is `kept`: a new block 1 at stage 1 still,
+/// whose draw block 0 reads a round or two back.
+#[derive(Clone)]
+struct FedBack {
+    kept: bool,
+    draw: Draw,
+}
+
+impl Planner for FedBack {
+    fn plan(&mut self, ckt: &SimCircuit, whole: &Solver, t: f64) -> Result<Option<(RoundPlan, Vec<Solver>)>, SimDiag> {
+        let v = |node: &str| whole.x[whole.unknown(node).expect("the cut node is in the whole circuit") as usize];
+        let held = |c: &mut SimCircuit, name: &str, node: &str| {
+            let (v0, node) = (v(node), c.node(node));
+            c.devices.boundary.push(Boundary { name: name.into(), node, kind: BoundaryKind::Voltage, v0 });
+        };
+        let two = !self.kept && t > EDIT;
+        // `Draw::Steady`'s devices: in block 0 under the old cut, in block 1 under the new
+        let steady_in_1 = two && self.draw == Draw::Steady;
+        let mut b0 = control();
+        if self.draw == Draw::Steady && !steady_in_1 {
+            drawn(&mut b0, Draw::Steady);
+        }
+        let drive = match self.draw {
+            Draw::Follows => -FED * v("l"),
+            Draw::Steady if steady_in_1 => -FED * v("vb"),
+            Draw::Steady => 0.0,
+        };
+        let node = b0.node("i0");
+        b0.devices.boundary.push(Boundary { name: "ii0".into(), node, kind: BoundaryKind::Current, v0: drive });
+        let mut b1 = SimCircuit::new();
+        held(&mut b1, "bi", "i0");
+        listener(&mut b1, "l", "i0", "l");
+        if self.draw == Draw::Follows || steady_in_1 {
+            drawn(&mut b1, self.draw);
+        }
+        let mut b2 = SimCircuit::new();
+        if two {
+            listener(&mut b1, "m", "l", "m");
+        } else {
+            held(&mut b2, "bl", "l");
+            listener(&mut b2, "m", "l", "m");
+        }
+        let blocks: Vec<(SimCircuit, &[&str])> = if two { vec![(b0, &[][..]), (b1, &["i0"][..])] } else { vec![(b0, &[][..]), (b1, &["i0"][..]), (b2, &["l"][..])] };
+        let mut plan = RoundPlan::default();
+        let mut solvers = Vec::new();
+        for (k, (mut c, cut)) in blocks.into_iter().enumerate() {
+            c.opts = ckt.opts.clone();
+            let mut s = Solver::new(&c)?;
+            let mut own = seed_from(&mut s, whole);
+            own.retain(|&(l, _)| !cut.contains(&s.unknowns[l as usize].name.as_str()));
+            plan.blocks.push(Block { name: format!("block {k}"), stage: k as u32, own });
+            solvers.push(s);
+        }
+        let at = |k: usize, name: &str| solvers[k].unknown(name).unwrap_or_else(|| panic!("block {k} solves {name}"));
+        let coupling = |from: (u32, u32), to: (u32, &str), lag: Lag| Coupling { from, to: vec![(to.0, to.1.into())], lag, cuts: Vec::new(), rho: 0.0 };
+        plan.couplings.push(coupling((0, at(0, "i0")), (1, "bi"), Lag::Same));
+        if !two {
+            plan.couplings.push(coupling((1, at(1, "l")), (2, "bl"), Lag::Same));
+        }
+        plan.couplings.push(coupling((1, at(1, "bi#branch")), (0, "ii0"), Lag::Round));
+        Ok(Some((plan, solvers)))
+    }
+}
+
 /// Toggles pin 0 every 50 us from high at t = 0; armed (`LiveCmd::CoStep`), its next run stops.
 #[derive(Clone)]
 struct Toggle {
@@ -572,6 +683,59 @@ fn an_edit_and_a_handover_find_the_pipeline_at_one_instant() {
             assert!(behind.iter().any(|v| gain(v) > 0.9), "{how}: a publication past the edit's front with the stages behind, still the old circuit, says it was not stepped with it: {:?}",
                 behind.iter().map(|v| (v.t, gain(v))).collect::<Vec<_>>());
         }
+    }
+}
+
+/// `name`'s rising crossings of `level` after `from`, interpolated between the accepted points.
+fn rising(record: &Record, name: &str, level: f64, from: f64) -> Vec<f64> {
+    let o = record.v(name);
+    (1..record.at.len())
+        .filter(|&n| record.at[n] > from && o[n - 1] < level && o[n] >= level)
+        .map(|n| record.at[n - 1] + (record.at[n] - record.at[n - 1]) * (level - o[n - 1]) / (o[n] - o[n - 1]))
+        .collect()
+}
+
+/// A new cut reads its couplings as the old cut left them: in `fed_back`, `m`'s load halves at
+/// `EDIT` and the plan after it puts `m` in a new block 1 beside `l`, whose draw from the timing
+/// node block 0 reads back a round late (two in the pipeline). From the edit on, the oscillator's
+/// rising edges keep within 1 us of a run whose plans keep the old cut (`FedBack::kept`), the
+/// pipeline on and off, whichever the draw:
+/// - `Draw::Follows`: block 0 reads, for the rounds it reads back across the go-in, what the old
+///   block 1 drew, as through a re-cut that keeps its blocks.
+/// - `Draw::Steady`: the devices behind the new block 1's draw are more than the old one's, so no
+///   old history is that draw; block 0 reads it as the devices draw it at the go-in, never a value
+///   no block solved.
+#[test]
+fn a_new_cut_reads_its_couplings_as_the_old_cut_left_them() {
+    let mut figures = Vec::new();
+    for draw in [Draw::Follows, Draw::Steady] {
+        for pipeline in [true, false] {
+            let mut live = spec(SAMPLE, pipeline, true);
+            (live.replan.edit, live.replan.lead) = (1e-3, 0.5e-3);
+            let go = |kept: bool| {
+                let mut sim = LiveSim::new(fed_back(draw), ValuePlan::default(), 1, live.clone()).expect("the operating point converges");
+                sim.set_planner(Some(Box::new(FedBack { kept, draw }))).expect("the plan installs");
+                let halve = LiveCmd::SetParam { generation: 1, device: "rm".into(), key: "value".into(), value: 5e3 };
+                assert!(sim.apply(LiveCmd::At(EDIT, Box::new(halve))), "the timed edit keeps the run");
+                let mut record = Record::default();
+                record.begin(&sim.solver().unknowns);
+                while sim.t() < FED_STOP {
+                    sim.advance(FED_STOP, None, &mut record).unwrap_or_else(|d| panic!("the fed-back chain steps: {d}"));
+                }
+                (record, sim.blocks())
+            };
+            let ((cut, cut_blocks), (kept, kept_blocks)) = (go(false), go(true));
+            let (a, b) = (rising(&cut, "o0", 2.5, EDIT), rising(&kept, "o0", 2.5, EDIT));
+            let worst = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max);
+            let what = format!("{draw:?}, pipeline {pipeline}");
+            eprintln!("{what}: {cut_blocks} blocks at the stop with the new cut, {kept_blocks} kept; o0 rises at {a:?} s with the new cut, {b:?} s kept: worst {:.3} us", worst * 1e6);
+            figures.push((what, cut_blocks, kept_blocks, a, b, worst));
+        }
+    }
+    for (what, cut_blocks, kept_blocks, a, b, worst) in figures {
+        assert_eq!((cut_blocks, kept_blocks), (2, 3), "{what}: the new cut goes in, the kept one runs on");
+        assert!(a.len() == b.len() && a.len() >= 3, "{what}: o0 rises as often after the edit with the new cut as kept: {a:?}, {b:?}");
+        assert!(worst < 1e-6, "{what}: o0's edges keep within 1 us of the kept cut's through the go-in: {:.3} us off", worst * 1e6);
     }
 }
 

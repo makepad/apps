@@ -40,7 +40,7 @@ use crate::livesim::Taps;
 use crate::newton::{SimDiag, Solver, Stats};
 use crate::stamp::UnkKind;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -1033,17 +1033,85 @@ pub(crate) fn check(plan: &RoundPlan, solvers: &[Solver], whole: &Solver) -> Res
     Ok(())
 }
 
-/// What running rounds hand the rounds of a plan that cuts the run anew (`Rounds::into_parts`,
-/// `Rounds::new`): the round count with block 0's recent round ends, so late reads go on cutting
-/// where they did, and each coupling's history by its exporter (block, local unknown, and
-/// the import's branch for a gain), for the
-/// couplings of the blocks the plan keeps; and per chain tree its born export by its exporter, its
-/// roots and members, and its counts (`Shadows::seen`), which a tree the plan keeps carries on.
+/// A node voltage, or a voltage boundary's branch current and the devices drawing it.
+enum Quantity {
+    Voltage(String),
+    Current(String, BTreeSet<String>),
+}
+
+/// The quantity exported at unknown `x`: a block exports node voltages and its voltage
+/// boundaries' branches, nothing of a device's own. The devices behind a voltage boundary include
+/// every instance touching its node, even one that only reads it as a control.
+fn quantity(s: &Solver, x: u32) -> Option<Quantity> {
+    let u = &s.unknowns[x as usize];
+    if u.kind == UnkKind::Voltage {
+        return Some(Quantity::Voltage(u.name.clone()));
+    }
+    let node = boundary_node(s, x)?;
+    let mut unks = Vec::new();
+    let mut behind = BTreeSet::new();
+    for bank in s.banks.iter().filter(|bank| bank.kind() != "boundary") {
+        for i in 0..bank.len() {
+            unks.clear();
+            bank.inst_unks(i, &mut unks);
+            if unks.contains(&node) { behind.insert(bank.inst_name(i).to_owned()); }
+        }
+    }
+    Some(Quantity::Current(u.name.clone(), behind))
+}
+
+/// The node of the voltage boundary whose branch is unknown `x` in `s`, if it is one.
+fn boundary_node(s: &Solver, x: u32) -> Option<u32> {
+    let owner = s.unknowns[x as usize].name.strip_suffix("#branch")?;
+    let boundary = s.banks.iter().find(|bank| bank.kind() == "boundary")?;
+    let mut unks = Vec::new();
+    boundary.inst_unks(boundary.find(owner)?, &mut unks);
+    // Only a voltage boundary has its branch after the node and ground.
+    (unks.get(2) == Some(&x)).then_some(unks[0])
+}
+
+/// What the devices of `s` draw through voltage boundary branch `x` at `t`, at `s.x` with each
+/// unknown's rate taken by name from `rates` (the old cut's, none for a name it lacks): minus the
+/// currents into every other instance's terminals at the boundary's node, as the node's current
+/// balance takes the branch. None where `x` is no such branch. O(the block's instances).
+fn drawn_now(s: &Solver, x: u32, rates: &BTreeMap<String, f64>, t: f64) -> Option<f64> {
+    let node = boundary_node(s, x)?;
+    let xdot: Vec<f64> = s.unknowns.iter().map(|u| rates.get(&u.name).copied().unwrap_or(0.0)).collect();
+    let mut cx = s.base_cx();
+    (cx.tran, cx.t) = (true, t);
+    let (mut unks, mut into, mut sum) = (Vec::new(), Vec::new(), 0.0);
+    for bank in &s.banks {
+        let n = bank.terminals();
+        for i in 0..bank.len() {
+            unks.clear();
+            bank.inst_unks(i, &mut unks);
+            // the boundary itself: its branch is what this finds
+            if bank.kind() == "boundary" && unks.get(2) == Some(&x) {
+                continue;
+            }
+            into.clear();
+            into.resize(n, 0.0);
+            bank.terminal_currents(i, &s.x, &xdot, &cx, &mut into);
+            sum += unks.iter().take(n).zip(&into).filter(|(u, _)| **u == node).map(|(_, i)| i).sum::<f64>();
+        }
+    }
+    Some(-sum)
+}
+
+/// What running rounds hand a new cut (`Rounds::into_parts`, `Rounds::new`). A kept block
+/// carries its windows by exporter (block, local unknown, and the import's branch for a gain).
+/// The other blocks take recent points through the present from old exports of the same
+/// quantity; where there is no exact match they start at the present alone, a current as its
+/// devices draw it then (`drawn_now`, at the running blocks' `rates`). Block 0's recent
+/// round ends go with the round count so late reads go on cutting where they did. A kept chain
+/// tree carries its counts (`Shadows::seen`) by its born export, roots and members.
 pub(crate) struct Carry {
     ctl_done: u64,
     ends: VecDeque<(u64, f64)>,
     start: f64,
-    windows: Vec<((u32, u32, Option<u32>), Window)>,
+    windows: Vec<((u32, u32, Option<u32>), Window, Option<Quantity>)>,
+    /// Each running block's own unknowns' rates at its newest point, by name.
+    rates: BTreeMap<String, f64>,
     echoes: Vec<(u32, String)>,
     chains: Vec<((u32, u32), Vec<u32>, Vec<u32>, ChainJumps)>,
 }
@@ -1273,6 +1341,31 @@ impl Window {
     /// The first point a read at `t` or later needs: the last at or before `t`.
     fn first(&self, t: f64) -> usize {
         self.t.partition_point(|&at| at <= t).saturating_sub(1)
+    }
+
+    /// The value at `t`, linear between points and held at either end.
+    fn value(&self, t: f64) -> f64 {
+        let i = self.first(t);
+        if t <= self.t[i] || i + 1 == self.t.len() { return self.v[i]; }
+        self.v[i] + (self.v[i + 1] - self.v[i]) * (t - self.t[i]) / (self.t[i + 1] - self.t[i])
+    }
+
+    /// A new cut's export through `t0`, on the union of its old exports' recent point times.
+    fn from_history(old: &[&Window], t0: f64, span: f64) -> Window {
+        let mut times = Vec::new();
+        for w in old {
+            let from = w.t.partition_point(|&t| t < t0 - span);
+            let end = w.t.partition_point(|&t| t < t0);
+            times.extend_from_slice(&w.t[from..end]);
+        }
+        times.sort_unstable_by(f64::total_cmp);
+        times.dedup();
+        times.push(t0);
+        let mut window = Window::default();
+        for t in times {
+            window.push(t, old.iter().map(|w| w.value(t)).sum(), None, false);
+        }
+        window
     }
 
     /// `first` for a read from `t`, which the trim must have left whole.
@@ -3168,11 +3261,14 @@ pub(crate) struct Rounds {
 }
 
 impl Rounds {
-    /// The rounds of a checked plan (`check`), its blocks standing at one instant. Every boundary
-    /// source is fed its export's present value; false names one that takes no feed. With `carry`
-    /// (from the running rounds, and per block the running block it keeps: `same_blocks`), a kept
-    /// block's couplings keep their histories, and the round count goes on where block 0's kept
-    /// round ends reach the plan's latest read (else it starts again, as for a run stepping whole).
+    /// The rounds of a checked plan (`check`), its blocks standing at one instant. From a run
+    /// stepping whole, each export starts at the present. With `carry`, a kept block
+    /// (`same_blocks`) keeps its windows whole.
+    /// A new block takes a node voltage's recent history or the sum of the old draws covering
+    /// exactly its boundary's devices, including the value at this instant. Its other exports
+    /// start at the present alone. The round count goes on where block 0's kept round ends
+    /// reach the plan's latest read (else it starts again, as for a run stepping whole).
+    /// Each boundary source gets its first feed here. A source that takes no feed is named.
     pub(crate) fn new(plan: &RoundPlan, mut runs: Vec<Run>, round: f64, pipeline: bool, carry: Option<(Carry, &[Option<usize>])>) -> Result<Rounds, SimDiag> {
         let mut stages: Vec<Vec<u32>> = Vec::new();
         for (k, b) in plan.blocks.iter().enumerate().skip(1) {
@@ -3300,7 +3396,7 @@ impl Rounds {
             hold: f64::INFINITY, breach: None, voltage, late_at, shadows: Shadows::new(readers, range, plan.chains.len()), hub,
         };
         if let Some((carry, same)) = carry {
-            let Carry { ctl_done, ends, start, windows, chains, .. } = carry;
+            let Carry { ctl_done, ends, start, windows, rates, chains, .. } = carry;
             // a chain tree whose born export, roots and members the plan keeps carries on its
             // counts: the first jumps are for a tree new to the run (Fable's chain-shadow answer)
             let old = |r: u32| same.get(r as usize).copied().flatten().map(|j| j as u32);
@@ -3316,11 +3412,70 @@ impl Rounds {
             }
             for (c, (b, x, branch)) in plan.window_sources().enumerate() {
                 let Some(j) = same.get(b as usize).copied().flatten() else { continue };
-                if let Some((_, w)) = windows.iter().find(|(from, _)| *from == (j as u32, x, branch)) {
+                if let Some((_, w, _)) = windows.iter().find(|(from, _, _)| *from == (j as u32, x, branch)) {
                     rounds.windows[c] = w.clone();
                 }
             }
             let latest = rounds.delays.iter().flatten().fold(0.0f64, |a, &d| a.max(d));
+            let span = latest + round;
+            let kept: BTreeSet<usize> = same.iter().flatten().copied().collect();
+            let mut voltages = BTreeMap::new();
+            let mut currents = BTreeMap::new();
+            for ((b, _, _), w, q) in &windows {
+                if kept.contains(&(*b as usize)) { continue; }
+                match q {
+                    Some(Quantity::Voltage(name)) => { voltages.entry(name.as_str()).or_insert(w); }
+                    Some(Quantity::Current(name, behind)) => {
+                        currents.entry(name.as_str()).or_insert_with(Vec::new).push((behind, w));
+                    }
+                    None => {}
+                }
+            }
+            let mut missing = BTreeSet::new();
+            for (c, k) in plan.couplings.iter().enumerate() {
+                let (b, x) = k.from;
+                if old(b).is_some() { continue; }
+                let r = rounds.runs[b as usize].as_ref().expect("a block is in its place between rounds");
+                let mut matched = Vec::new();
+                let (name, current) = match quantity(&r.s, x) {
+                    Some(Quantity::Voltage(name)) => {
+                        matched.extend(voltages.get(name.as_str()).copied());
+                        (name, false)
+                    }
+                    Some(Quantity::Current(name, mut behind)) => {
+                        if let Some(parts) = currents.get(name.as_str()) {
+                            // Each device must be taken exactly once across all the old draws.
+                            if parts.iter().all(|(devices, _)| devices.iter().all(|d| behind.remove(d))) && behind.is_empty() {
+                                matched.extend(parts.iter().map(|&(_, w)| w));
+                            }
+                        }
+                        (name, true)
+                    }
+                    None => continue,
+                };
+                let t0 = rounds.windows[c].t[0];
+                if !matched.is_empty() {
+                    rounds.windows[c] = Window::from_history(&matched, t0, span);
+                } else if current {
+                    // a branch no whole-circuit unknown is: the go-in seeded nothing there
+                    let now = drawn_now(&r.s, x, &rates, t0).expect("a current quantity is a boundary's branch");
+                    rounds.windows[c].v[0] = now;
+                    missing.insert(name);
+                } else {
+                    missing.insert(name);
+                    continue;
+                }
+                let w = &rounds.windows[c];
+                let now = w.v[w.v.len() - 1];
+                rounds.shadows.range[c] = w.v.iter().fold((now, now), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+                if current {
+                    rounds.runs[b as usize].as_mut().expect("a block is in its place between rounds").s.x[x as usize] = now;
+                }
+            }
+            if !missing.is_empty() {
+                let names = missing.into_iter().collect::<Vec<_>>().join(", ");
+                eprintln!("fab-elec live: the new cut starts {names} at the present (a current as its devices draw it): no old export of the same quantity");
+            }
             let need = (ctl_done + 1).saturating_sub((latest / round).round() as u64);
             if !pipeline || need == 0 || ends.front().is_some_and(|e| e.0 <= need) {
                 rounds.done = vec![ctl_done; rounds.stages.len()];
@@ -3854,10 +4009,21 @@ impl Rounds {
     /// Taken apart for a plan that cuts the run anew: what its rounds carry on (`Carry`) and the
     /// runs, in block order, every block in its place (`settle` first).
     pub(crate) fn into_parts(self) -> (Carry, Vec<Run>) {
-        let windows = self.cut.window_sources().zip(self.windows).collect();
+        let windows = self.cut.window_sources().zip(self.windows).map(|(source, w)| {
+            let (b, x, branch) = source;
+            let r = self.runs[b as usize].as_ref().expect("a block is in its place between rounds");
+            (source, w, if branch.is_none() { quantity(&r.s, x) } else { None })
+        }).collect();
+        let mut rates = BTreeMap::new();
+        for r in self.runs.iter().flatten() {
+            let xdot = &r.st.hist.newest().xdot;
+            for &(l, _) in &r.own {
+                rates.insert(r.s.unknowns[l as usize].name.clone(), xdot.get(l as usize).copied().unwrap_or(0.0));
+            }
+        }
         let echoes = self.cut.echoes.iter().map(|e| (e.block, e.name.clone())).collect();
         let chains = self.cut.chains.iter().zip(self.shadows.seen).map(|(ch, seen)| (self.couplings[ch.born as usize].from, ch.roots.clone(), ch.members.clone(), seen)).collect();
-        let carry = Carry { ctl_done: self.ctl_done, ends: self.ends, start: self.start, windows, chains, echoes };
+        let carry = Carry { ctl_done: self.ctl_done, ends: self.ends, start: self.start, windows, rates, chains, echoes };
         (carry, self.runs.into_iter().map(|r| *r.expect("a block is in its place between rounds")).collect())
     }
 

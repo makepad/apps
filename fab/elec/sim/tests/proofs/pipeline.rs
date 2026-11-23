@@ -172,6 +172,7 @@ impl Planner for Landing {
         Ok(Chain.plan(ckt, whole, t)?.map(|(mut plan, solvers)| {
             if self.landed {
                 plan.lands = vec![(0, 1)];
+                plan.land_steps = vec![0.0];
             } else {
                 plan.chains = vec![Tree { born: 0, name: "i0".into(), roots: vec![1], pairs: vec![(0, 1)], labels: vec!["i0".into()], members: vec![1], cut_late: 0 }];
             }

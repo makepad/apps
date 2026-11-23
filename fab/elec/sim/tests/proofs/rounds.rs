@@ -1000,7 +1000,7 @@ fn rail() -> SimCircuit {
     c
 }
 
-const RAIL_OPTS: PartOpts = PartOpts { never_cut: Vec::new(), land: Vec::new(), cut_tol: 1e-3, hub_tol: 0.1, fmin: 10.0, fmax: 48e3, band: f64::INFINITY, per_octave: 4, min_island: 1, control: Vec::new(), supplies: Vec::new(), round: 32.0 / 96e3 };
+const RAIL_OPTS: PartOpts = PartOpts { never_cut: Vec::new(), land: Vec::new(), cut_tol: 1e-3, hub_tol: 0.1, fmin: 10.0, fmax: 48e3, band: f64::INFINITY, per_octave: 4, min_island: 1, control: Vec::new(), supplies: Vec::new(), heard: Vec::new(), round: 32.0 / 96e3 };
 
 /// The block planner's plan (`plan_blocks`).
 #[derive(Clone)]
@@ -1091,7 +1091,7 @@ fn shared_rail_voices() -> SimCircuit {
 
 /// The block planner at the host's listening settings: a band to 24 kHz, islands under 8 unknowns
 /// joining their single reader.
-const LISTEN_OPTS: PartOpts = PartOpts { never_cut: Vec::new(), land: Vec::new(), cut_tol: 1e-3, hub_tol: 0.1, fmin: 10.0, fmax: 24e3, band: f64::INFINITY, per_octave: 4, min_island: 8, control: Vec::new(), supplies: Vec::new(), round: 32.0 / 48e3 };
+const LISTEN_OPTS: PartOpts = PartOpts { never_cut: Vec::new(), land: Vec::new(), cut_tol: 1e-3, hub_tol: 0.1, fmin: 10.0, fmax: 24e3, band: f64::INFINITY, per_octave: 4, min_island: 8, control: Vec::new(), supplies: Vec::new(), heard: Vec::new(), round: 32.0 / 48e3 };
 
 #[derive(Clone)]
 struct Listening;
@@ -1392,7 +1392,7 @@ fn a_hub_readers_late_term_is_its_draws_step_through_the_pad() {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum RelaySource { Pad, Switched }
+enum RelaySource { Pad, Switched, WeakSwitch }
 
 /// A pad `pa` (5 V) rising at `at` and high for a millisecond in two, read by `reader`: a diode
 /// into a capacitor charged within a tenth of a sample and held (10 M), or a resistor into a
@@ -1403,10 +1403,12 @@ enum RelaySource { Pad, Switched }
 fn relayed_pad(reader: &str, source: RelaySource, buffered: bool, at: f64) -> SimCircuit {
     let mut c = SimCircuit::new();
     c.v("supply", "vdd", "0", Source::dc(5.0));
-    let params = if source == RelaySource::Switched { GpioParams { t_edge: 1e-3, ..PARAMS } } else { PARAMS };
+    let params = if source == RelaySource::Pad { PARAMS } else { GpioParams { t_edge: 1e-3, ..PARAMS } };
     c.gpio("pa", "a", "vdd", "0", params, PinMode::Pwm { period: 2e-3, high: 1e-3, origin: at });
-    let export = if source == RelaySource::Switched {
-        c.model("hi", ModelKind::Sw, &[("vt", 2.0), ("vh", 0.25), ("ron", 1.0), ("roff", 1e9)]);
+    let export = if source != RelaySource::Pad {
+        // The weak switch drives the same 25 ohm load through 25 M: at 5 V its output is at most 5 uV.
+        let ron = if source == RelaySource::WeakSwitch { 25e6 } else { 1.0 };
+        c.model("hi", ModelKind::Sw, &[("vt", 2.0), ("vh", 0.25), ("ron", ron), ("roff", 1e9)]);
         c.sw("sdrive", "vdd", "swout", "a", "0", "hi", false);
         c.r("rpull", "swout", "0", 25.0);
         "swout"
@@ -1435,7 +1437,7 @@ const SAMPLE48: f64 = 1.0 / 48e3;
 
 fn relayed_opts() -> PartOpts {
     PartOpts { never_cut: Vec::new(), land: Vec::new(), cut_tol: fab_elec_sim::analysis::round::CUT_TOL, hub_tol: 0.1, fmin: 10.0, fmax: 0.5 / SAMPLE48, band: f64::INFINITY, per_octave: 4, min_island: 1, control: Vec::new(),
-        supplies: Vec::new(), round: 8.0 * SAMPLE48 }
+        supplies: Vec::new(), heard: Vec::new(), round: 8.0 * SAMPLE48 }
 }
 
 /// A jump relayed through a block lands along its whole path, and passes on as an event (the relay
@@ -1443,7 +1445,10 @@ fn relayed_opts() -> PartOpts {
 /// - planned: the pad's import into the buffer's block charges nothing, but the buffer's export
 ///   into the diode's block would be held, so both land; the buffer's test is kept by its matrices,
 ///   and with a linear reader after it instead, the next plan takes that test from before and
-///   lands nothing: a verdict is made again every plan, never kept with a test;
+///   lands nothing by its charge: a verdict is made again every plan, never kept with a test. The
+///   buffer's pair still lands there, by the band figure alone (`round::band_figure`): its
+///   transfer to its export prices a split at the band's top over the bar. The final linear
+///   reader's import lands by band only when its own node is declared heard;
 /// - run in rounds, the pad rising at two places in a sample: the diode's block lands on the jump
 ///   the buffer passes on, and its node's peak is the one it takes straight from the pad, within a
 ///   millivolt (split, or landed with no event passed on, it overshoots by up to 2.7 V more);
@@ -1454,40 +1459,56 @@ fn relayed_opts() -> PartOpts {
 /// - the buffer relays the pad's corner as a plain event. When the pad drives a switch, naming
 ///   `swout` to `x` lands the diode block's import and it restarts at the relayed instant as at
 ///   an edge. Naming `swout` to itself counts one born pair by name. The diode's import then
-///   lands only if its own weighted figure exceeds its bar.
+///   lands only if its own weighted charge or band figure exceeds its bar. A weak switch still
+///   crosses, but its relayed step under the diode reader's step bar causes no edge restart.
 #[test]
 fn a_jump_relayed_through_a_block_lands_along_its_path() {
-    use RelaySource::{Pad, Switched};
+    use RelaySource::{Pad, Switched, WeakSwitch};
     let cache = StateCache::default();
-    let plan = |reader: &str| {
-        let c = relayed_pad(reader, Pad, true, 10.0 * SAMPLE48);
+    let plan = |reader: &str, heard: bool| {
+        let mut c = relayed_pad(reader, Pad, true, 10.0 * SAMPLE48);
+        if heard {
+            c.declare_heard("n");
+        }
         let sim = LiveSim::new(c.clone(), ValuePlan::default(), 1, spec(SAMPLE48, SAMPLE48)).expect("the rig's operating point converges");
         plan_blocks_kept(&c, sim.solver(), sim.t(), &relayed_opts(), &cache, None, None).expect("the rig plans").expect("the rig splits")
     };
-    let diode = plan("diode");
+    let diode = plan("diode", false);
     let reader = (0..diode.solvers.len()).find(|&k| diode.solvers[k].unknown("n").is_some()).expect("a block holds the diode's node");
     let born: Vec<_> = diode.tested.iter().filter(|x| x.jumps).collect();
     assert!(diode.plan.blocks.len() == 3 && born.len() == 1 && born[0].reader != reader, "three blocks, the pad born into the buffer's block: {}", diode.report);
     assert!(born[0].lands && born[0].figure < born[0].bar && diode.tested.iter().any(|x| x.reader == reader && !x.jumps && x.lands && x.amp * x.figure > x.bar) && diode.plan.lands.len() == 2,
         "the relayed pair lands on its own figure, the born one for it: {}", diode.report);
-    let linear = plan("linear");
+    let linear = plan("linear", false);
     let born: Vec<_> = linear.tested.iter().filter(|x| x.jumps).collect();
     assert!(born.len() == 1 && !born[0].made, "the buffer's test is taken from before, its matrices the same: {}", linear.report);
-    assert!(linear.plan.lands.is_empty() && linear.tested.iter().all(|x| !x.lands), "with a linear reader after the buffer nothing lands: the verdict is made again, not kept with the test: {}", linear.report);
+    assert!(linear.tested.iter().all(|x| !x.lands || x.by_band), "with a linear reader after the buffer nothing lands by its charge: the verdict is made again, not kept with the test: {}", linear.report);
+    assert!(born[0].lands && born[0].by_band, "with a linear reader after the buffer, the pad's jump lands in the buffer by the band figure alone: {}", linear.report);
+    let heard_linear = plan("linear", true);
+    for (p, heard) in [(&linear, false), (&heard_linear, true)] {
+        let import = p.tested.iter().find(|x| !x.jumps && x.amp > 0.0 && p.solvers[x.reader].unknown("n").is_some())
+            .expect("the relayed jump reaches the linear reader that owns n");
+        assert_eq!((import.lands, import.by_band), (heard, heard),
+            "the final linear reader should land by band exactly when n is declared heard (heard={heard}): {}", p.report);
+    }
     // the node's peak in rounds, and how its block restarted
     let run = |source: RelaySource, buffered: bool, at: f64| {
         let spec = LiveSpec { rate: f64::INFINITY, playing: false, max_step: SAMPLE48, res: SAMPLE48, trace: false, pipeline: false, edge_restarts: true, ..LiveSpec::default() };
-        let c = relayed_pad("diode", source, buffered, at);
+        let mut c = relayed_pad("diode", source, buffered, at);
+        if source == WeakSwitch {
+            c.declare_heard("bo");
+        }
         let mut sim = LiveSim::new(c.clone(), ValuePlan::default(), 1, spec).expect("the operating point converges");
         let mut planner = BlockPlanner { opts: relayed_opts(), states: Default::default(), pool: None };
-        if source == Switched {
+        let mut weak_bar = None;
+        if source != Pad {
             // Keep the switch output with its pad. The diode block imports x and solves bo locally.
             planner.opts.control.push("swout".into());
-            planner.opts.land.push(Land { born: "swout".into(), to: "x".into() });
-            let mut born_only = planner.opts.clone();
-            born_only.land[0].to = "swout".into();
-            for opts in [&planner.opts, &born_only] {
-                let p = plan_blocks_kept(&c, sim.solver(), sim.t(), opts, &planner.states, None, None).expect("the switch rig plans").expect("the switch rig splits");
+            // The run uses the last target: the weak switch names only its born pair.
+            let targets: &[&str] = if source == WeakSwitch { &["swout"] } else { &["swout", "x"] };
+            for &to in targets {
+                planner.opts.land = vec![Land { born: "swout".into(), to: to.into() }];
+                let p = plan_blocks_kept(&c, sim.solver(), sim.t(), &planner.opts, &planner.states, None, None).expect("the switch rig plans").expect("the switch rig splits");
                 assert!(p.solvers.len() == 3 && p.solvers[0].find_device("sdrive").is_some(),
                     "the switched rig must split into three blocks with the switch in block 0: {}", p.report);
                 let import = |boundary: &str| p.tested.iter().find(|x| p.plan.couplings[x.coupling].to.iter()
@@ -1500,14 +1521,18 @@ fn a_jump_relayed_through_a_block_lands_along_its_path() {
                 assert!(!relayed.jumps && p.solvers[relayed.reader].find_device("dd").is_some(),
                     "the diode's block must read x as the buffer's relayed export: {}", p.report);
                 let named = p.relay.by_name.contains(&(relayed.coupling, relayed.reader));
-                if opts.land[0].to == "x" {
+                if to == "x" {
                     assert!(relayed.lands && named, "swout to x must land the diode's relayed pair by name: {}", p.report);
                 } else {
                     assert!(!named, "swout to itself must stop before the diode's relayed pair: {}", p.report);
-                    assert_eq!(relayed.lands, relayed.amp * relayed.figure > relayed.bar,
-                        "with only swout named, the diode's relayed pair must land exactly when its own figure is over its bar: {}", p.report);
+                    assert_eq!(relayed.lands, relayed.amp * relayed.figure > relayed.bar || relayed.amp * relayed.band > relayed.bar,
+                        "with only swout named, the diode's relayed pair must land exactly when its own charge or band figure is over its bar: {}", p.report);
                     assert!(p.report.lines().any(|line| line.starts_with("fast charge, slow hold:") && line.contains(", 1 by name)")),
                         "the plan line must count the born swout pair once by name: {}", p.report);
+                    if source == WeakSwitch {
+                        assert!(relayed.lands, "the heard buffer output must make the diode's import a landing read: {}", p.report);
+                        weak_bar = Some(relayed.step);
+                    }
                 }
             }
         }
@@ -1516,9 +1541,18 @@ fn a_jump_relayed_through_a_block_lands_along_its_path() {
         record.begin(&sim.solver().unknowns);
         // a round's points reach the record a round late
         advance(&mut sim, at + 32.0 * SAMPLE48, &mut record);
+        if let Some(bar) = weak_bar {
+            let x = record.v("x");
+            let span = x.iter().copied().fold(f64::NEG_INFINITY, f64::max) - x.iter().copied().fold(f64::INFINITY, f64::min);
+            assert!(0.0 < span && span < bar, "the relayed export must move within the diode reader's step bar: {span:e} V against {bar:e} V");
+        }
         let restarts = sim.block_work().map(|(_, _, work)| {
-            if source == Switched {
+            if source != Pad {
                 assert!(work[0].restarts.crossing > 0, "the switch makes a crossing in the source block: {:?}", work[0].restarts);
+            }
+            if source == WeakSwitch {
+                let buffer = sim.block_of("x").expect("a block exports the buffer input");
+                assert!(work[buffer].restarts.corner_edge > 0, "the named born pair must land the weak crossing before the buffer passes it on");
             }
             work[sim.block_of("n").expect("a block solves the diode's node")].restarts
         });
@@ -1544,6 +1578,9 @@ fn a_jump_relayed_through_a_block_lands_along_its_path() {
     let (_, r) = run(Switched, true, 0.0);
     let r = r.expect("the buffered switch runs in rounds");
     assert!(r.corner > 0 && r.corner_edge == r.corner, "the diode lands every relayed switching instant as an edge: {r:?}");
+    let (_, r) = run(WeakSwitch, true, 0.0);
+    let r = r.expect("the buffered weak switch runs in rounds");
+    assert_eq!(r.corner_edge, 0, "the diode must take a relayed switching step under its bar as data: {r:?}");
 }
 
 /// The block planner, the gains each plan's round map proved recorded.

@@ -6,7 +6,7 @@
 use fab_elec_sim::analysis::held::held;
 use fab_elec_sim::analysis::op::operating_point;
 use fab_elec_sim::analysis::partition::{partition, PartOpts};
-use fab_elec_sim::analysis::round::{circuit_opts, echo_bar, off_the_pole, plan_blocks, screen_echoes, BlockPlanner, CUT_TOL};
+use fab_elec_sim::analysis::round::{band_figure, circuit_opts, echo_bar, off_the_pole, plan_blocks, screen_echoes, BlockPlanner, CUT_TOL};
 use fab_elec_sim::live::{LiveCmd, ValuePlan};
 use fab_elec_sim::livesim::{LiveSim, LiveSpec, Replan};
 use fab_elec_sim::rounds::{Lag, Planner, RoundPlan};
@@ -54,7 +54,7 @@ fn two_voices() -> SimCircuit {
 #[test]
 fn two_voice_partition() {
     let c = two_voices();
-    let opts = PartOpts { never_cut: Vec::new(), land: Vec::new(), cut_tol: 1e-3, hub_tol: 0.1, fmin: 10.0, fmax: 48e3, band: f64::INFINITY, per_octave: 4, min_island: 8, control: vec![], supplies: Vec::new(), round: 32.0 / 96e3 };
+    let opts = PartOpts { never_cut: Vec::new(), land: Vec::new(), cut_tol: 1e-3, hub_tol: 0.1, fmin: 10.0, fmax: 48e3, band: f64::INFINITY, per_octave: 4, min_island: 8, control: vec![], supplies: Vec::new(), heard: Vec::new(), round: 32.0 / 96e3 };
     let p = partition(&c, &opts).unwrap_or_else(|d| panic!("two-voice partition must succeed: {d}"));
     let again = partition(&c, &opts).unwrap_or_else(|d| panic!("repeated two-voice partition must succeed: {d}"));
     assert_eq!(p.report("two voices"), again.report("two voices"), "partition reports must be deterministic");
@@ -89,7 +89,7 @@ fn two_voice_partition() {
 #[test]
 fn two_voice_blocks() {
     let c = two_voices();
-    let opts = PartOpts { never_cut: Vec::new(), land: Vec::new(), cut_tol: 1e-3, hub_tol: 0.1, fmin: 10.0, fmax: 48e3, band: f64::INFINITY, per_octave: 4, min_island: 8, control: vec![], supplies: Vec::new(), round: 32.0 / 96e3 };
+    let opts = PartOpts { never_cut: Vec::new(), land: Vec::new(), cut_tol: 1e-3, hub_tol: 0.1, fmin: 10.0, fmax: 48e3, band: f64::INFINITY, per_octave: 4, min_island: 8, control: vec![], supplies: Vec::new(), heard: Vec::new(), round: 32.0 / 96e3 };
     let mut whole = Solver::new(&c).expect("the two voices build");
     operating_point(&mut whole, false).expect("the two voices have an operating point");
     let plan = plan_blocks(&c, &whole, 0.0, &opts).expect("the two voices plan").expect("the two voices split");
@@ -141,7 +141,7 @@ fn two_voice_blocks() {
 }
 
 /// The two voices' options: each voice and the summer a block (`two_voice_blocks`).
-const VOICE_OPTS: PartOpts = PartOpts { never_cut: Vec::new(), land: Vec::new(), cut_tol: 1e-3, hub_tol: 0.1, fmin: 10.0, fmax: 48e3, band: f64::INFINITY, per_octave: 4, min_island: 8, control: Vec::new(), supplies: Vec::new(), round: 32.0 / 96e3 };
+const VOICE_OPTS: PartOpts = PartOpts { never_cut: Vec::new(), land: Vec::new(), cut_tol: 1e-3, hub_tol: 0.1, fmin: 10.0, fmax: 48e3, band: f64::INFINITY, per_octave: 4, min_island: 8, control: Vec::new(), supplies: Vec::new(), heard: Vec::new(), round: 32.0 / 96e3 };
 
 /// The host's planner (`BlockPlanner`) with the two voices' options, keeping where each plan it
 /// makes holds `rsum0`'s ghost.
@@ -277,7 +277,7 @@ fn pad_voices(listeners: usize) -> SimCircuit {
 /// The bars of the live runs; an island of one unknown joins its single reader (a voice's RC its
 /// amplifier).
 fn pad_opts() -> PartOpts {
-    PartOpts { never_cut: Vec::new(), land: Vec::new(), cut_tol: 1e-3, hub_tol: 0.1, fmin: 10.0, fmax: 48e3, band: f64::INFINITY, per_octave: 4, min_island: 2, control: vec!["pad".into()], supplies: Vec::new(), round: 32.0 / 96e3 }
+    PartOpts { never_cut: Vec::new(), land: Vec::new(), cut_tol: 1e-3, hub_tol: 0.1, fmin: 10.0, fmax: 48e3, band: f64::INFINITY, per_octave: 4, min_island: 2, control: vec!["pad".into()], supplies: Vec::new(), heard: Vec::new(), round: 32.0 / 96e3 }
 }
 
 /// The block planner with the pad as the control set.
@@ -533,7 +533,7 @@ fn coupled_load(reversed: bool) -> SimCircuit {
 ///   together it passes.
 #[test]
 fn a_test_made_stale_in_its_own_pass_is_judged_again_on_its_consumer_as_grown() {
-    let opts = PartOpts { never_cut: Vec::new(), land: Vec::new(), cut_tol: 1e-3, hub_tol: 0.1, fmin: 10.0, fmax: 24e3, band: f64::INFINITY, per_octave: 4, min_island: 1, control: Vec::new(), supplies: Vec::new(), round: 32.0 / 48e3 };
+    let opts = PartOpts { never_cut: Vec::new(), land: Vec::new(), cut_tol: 1e-3, hub_tol: 0.1, fmin: 10.0, fmax: 24e3, band: f64::INFINITY, per_octave: 4, min_island: 1, control: Vec::new(), supplies: Vec::new(), heard: Vec::new(), round: 32.0 / 48e3 };
     let islands = |reversed: bool| -> (Vec<Vec<String>>, bool, String) {
         let c = coupled_load(reversed);
         let mut whole = Solver::new(&c).expect("the load builds");
@@ -573,8 +573,12 @@ fn a_test_made_stale_in_its_own_pass_is_judged_again_on_its_consumer_as_grown() 
 ///   cut merges, and on the Mac the merged plan ran 307.7 us a round against the echo's 333;
 /// - at 48 kHz they follow VREF (1807), the longest (VBUS 712): the echo stays. Merged, VREF
 ///   stepped at the hats' crossings and cost 83 us a round on the Mac against the echo's 57.
+///
+/// At 96 kHz the 24 kHz band figure prices a split at SNARE using its transfer of 0.735 to
+/// `mix.mix`. HATS lands at its born amplitude of 1. The kick's trigger reaches KICKOUT
+/// through KICK at 2.54e-3, small enough for SNARE to split it.
 #[test]
-fn the_echo_screen_keeps_drum16s_hats_exported() {
+fn the_cut_rules_judge_drum16s_plan_figures() {
     let size = |lo: f64, hi: f64, sense: f64| 0.5 * (hi - lo) * sense;
     let (osc, cym, chat) = (echo_bar(CUT_TOL, true), echo_bar(CUT_TOL, false), echo_bar(CUT_TOL, true));
     let echoes = [
@@ -594,4 +598,12 @@ fn the_echo_screen_keeps_drum16s_hats_exported() {
     // VBUS, mcu.xtal1, hats.metal.a[2..5], VREF, LINE
     let at48 = [712, 257, 26, 26, 26, 26, 1807, 13];
     assert!(!off_the_pole(&at48, &[6]), "48 kHz: VREF is the longest block, so the hats' echo stays ({at48:?})");
+
+    let h = 1.0 / 96000.0;
+    let factor = band_figure(1.0, 24e3, h);
+    assert!((factor - 0.308).abs() < 1e-3, "the 24 kHz band factor at a 96 kHz sample rate should be 0.308, got {factor}");
+    let snare = band_figure(0.735, 24e3, h) / CUT_TOL;
+    assert!(snare > 1.0, "HATS into SNARE should land at its born amplitude, got {snare} times the bar");
+    let kickout = 2.54e-3 * snare;
+    assert!(kickout < 1.0, "KICKOUT into SNARE should stay split at the kick's relayed amplitude, got {kickout} times the bar");
 }

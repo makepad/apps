@@ -29,12 +29,12 @@ pub fn check(job: &Job) -> Result<(), String> {
     if crate::infill::is_tpms(job.s("sparse_infill_pattern")) {
         let key = "adaptive_infill_mode";
         let mode = job.s(key);
-        if job.cfg.has(key) && !matches!(mode, "disabled" | "distance_warp") {
+        if job.cfg.has(key) && !matches!(mode, "disabled" | "distance_warp" | "lobes") {
             let documented = &options().get(key).unwrap().enum_values;
             let why = if documented.iter().any(|v| v == mode) {
-                "is not built in Fab yet (built: disabled, distance_warp)"
+                "is not built in Fab yet (built: disabled, distance_warp, lobes)"
             } else {
-                "(expected disabled, distance_warp)"
+                "(expected disabled, distance_warp, lobes)"
             };
             bad.push(format!("{key} \"{mode}\" {why}"));
         }

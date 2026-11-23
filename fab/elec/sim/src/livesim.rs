@@ -49,7 +49,7 @@ use crate::cosim::{Bus, CoAudio, CoRun, CoSim, CoSimDevice, StepTo};
 use crate::input::InputSet;
 use crate::live::{GridFrame, Latest, LiveCmd, LiveValues, ValuePlan};
 use crate::newton::{Rescue, SimDiag, Solver};
-use crate::rounds::{Carry, CheckPost, Checks, Helpers, MergeRows, OverWhy, PackCount, Planner, Rounds, Run};
+use crate::rounds::{Before, Carry, CheckPost, Checks, Helpers, MergeRows, OverWhy, PackCount, Planner, Rounds, Run};
 use crate::stamp::UnknownInfo;
 use crate::spill::LogicSpill;
 use crate::budget::RECORD_FINE_BYTES;
@@ -2381,7 +2381,12 @@ impl LiveSim {
             Run::new(s, st, b.own.clone(), taps, pins)
         }).collect();
         let pipeline = self.spec.pipeline && self.spec.res > 0.0;
-        let mut rounds = Rounds::new(&plan, runs, f64::from(self.spec.round.max(1)) * self.period, pipeline, carry)?;
+        // a run stepping whole hands its rates: a boundary draws through a capacitor at them
+        let before = match carry {
+            Some((carry, same)) => Before::Rounds(carry, same),
+            None => Before::Whole(crate::rounds::whole_rates(&self.core.s, &self.core.st)),
+        };
+        let mut rounds = Rounds::new(&plan, runs, f64::from(self.spec.round.max(1)) * self.period, pipeline, before)?;
         if let Some(node) = rounds.reads_late_at(&self.core.refused) {
             return Err(SimDiag::setup(format!("round plan: it reads a value late at {node}, which the run refused (a value read late there left what the circuit can hold)")));
         }

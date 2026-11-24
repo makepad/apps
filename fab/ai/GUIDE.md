@@ -82,6 +82,8 @@ An error names `file:line:col: part (Builder): message`. On an exact part, the l
 
 Every edit answers `built` first: the plate's parts and joints, then what the edit added or changed, sizes in the model frame. Hold it against what was asked (how many parts, each size, the joints) and say what differs before anything else. Section `checks`.
 
+Every check answers `check: @pass`, `@fail` or `@not_checked` with `why`, and `not_checked` lists what it left out: tell the person which checks did not run and why. A number comes from a check or `fab.measure`, never from a picture: a render judges shape only. Before you trust a check you wrote, plant a fault with `dry_run` and see it fail.
+
 `fab.render`, `fab.section`, `fab.measure`, `fab.check_mesh` after each big step; `fab.exact` for an exact body's true volume, area, edges and faces; `fab.check` before you finish. Tune with `set(...)` rather than rebuild; `dry_run: true` builds without committing.
 
 ## Sections
@@ -730,7 +732,7 @@ let back = m.bond(spine, segs)
 
 - Jointed parts are one object: emitting any of them (or none) puts the whole
   assembly on the plate, its bodies as laid out, placed and dropped together.
-- The loop: `fab.joints` (every joint ok, fuse risk, gaps, where the parts
+- The loop: `fab.joints` (`check: @pass` when every joint is free, fuse risk, gaps, where the parts
   touch, fixes) -> `fab.simulate` scenario `shake` (`articulates`, `binding`)
   and `hang` (`hangs_right`) -> fix and repeat. Clearance joints swing
   freely: they do not hold a pose (`pose` shows `pose_drift`).
@@ -753,6 +755,18 @@ built: {parts: 3 joints: 1
 - `volume_mm3: pending` is a field body's volume, read from its field in the background once the build is in. It is not a failure: `fab.inspect` has it then.
 
 Read it first and hold it against what was asked: a missing or extra part, a size off by a factor (radius for diameter, cm for mm), a joint that did not take. Say what differs before you go on.
+
+### Pass, fail or not checked
+
+Each check leads with `check`: `@pass` (it ran and holds), `@fail` (it ran and does not), or `@not_checked` with `why` (it could not run: no joints to check, a slice that failed). A list's rows carry their own (each joint, each weave part), and `not_checked` lists the checks an answer left out and why:
+
+- `fab.check`: fails on an error of the plate's checks or of the mesh findings. Unsliced it leaves out the sliced checks (`{slice: true}` runs them) and the mesh findings of field parts, which their slice checks.
+- `fab.check_mesh`: fails on an error finding (an open mesh).
+- `fab.joints`, `fab.weave`: fail when a joint or a weave part is not free; `@not_checked` with none. `fab.weave` leaves out the sliced beads unless `as_printed: true`.
+- `fab.measure {what: "thread_fit"}`: passes when the thread fits; `verdict` says how it fails (`tight`, `binds`, `loose`, `mismatch`).
+- `fab.measure {what: "mass"}`: its `base` passes when the part stands on its base as modelled.
+
+Report every `@not_checked` and every `not_checked` row with its why: a check that did not run is not a pass. Numbers come from these checks and from `fab.measure`, never from a render, which judges shape only. A check you wrote yourself is trusted once it has failed on purpose: plant the fault with `dry_run` (a size it must catch) and see it fail, then build without it.
 
 <!-- section: threads -->
 ## threads
@@ -815,7 +829,7 @@ m.fill(m.sphere({radius: 12mm}), Material{albedo: [0.8 0.1 0.1]})
   Mail keeps one width per column and one depth per row (that is what keeps
   every link interlocked), so it grades along x and y, not in rings; keep
   bridges under 10 mm (half size up to about 6.5 mm).
-- The loop: `fab.weave` (ok, one piece, no loose links, gaps in and across
+- The loop: `fab.weave` (`check: @pass`, one piece, no loose links, gaps in and across
   layers, bridges, fixes; `{"as_printed":true}` slices it and adds `support`
   (islands with nothing of their own link below, unanchored overhangs, steep
   facets needing support) and `mobility` (`moves`: every link prints as its

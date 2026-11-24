@@ -137,7 +137,7 @@ pub fn manifest() -> ServiceManifest {
         ))
         .with_tool(ToolDef::new(
             "check",
-            "Check printability of the current plate, or of the test prints while the Slicer slices them. Returns severity counts and up to 40 problems with printer-mm locations and fix hints. With slice=true, use the app's current print setup for thin_wall, cantilever, bridge, mid_air, uncovered_overhang, support_blocked, support_unreached, support_inside, support_locked, support_unremovable, support_low_hold, support_rule, empty_layer and flow checks and estimates.",
+            "Check printability of the current plate, or of the test prints while the Slicer slices them. Leads with check: @pass or @fail (an error) and not_checked: what it left out and why (unsliced: the sliced checks). Returns severity counts and up to 40 problems with printer-mm locations and fix hints. With slice=true, use the app's current print setup for thin_wall, cantilever, bridge, mid_air, uncovered_overhang, support_blocked, support_unreached, support_inside, support_locked, support_unremovable, support_low_hold, support_rule, empty_layer and flow checks and estimates.",
             schema(r#""slice":{"type":"boolean","description":"Include sliced analysis using the current Print editor setup (default false)."}"#, &[]),
             Risk::Read,
         ))
@@ -257,7 +257,7 @@ pub fn manifest() -> ServiceManifest {
         ))
         .with_tool(ToolDef::new(
             "measure",
-            "Saved rulers: action add takes points ([x,y,z] mm in plate coordinates), optional kind (default distance) and name; set takes index and optional points/name (null clears name); remove takes index. Mutations require request_id and expected and are undoable; inspect lists rulers. Without action, measure in the model frame: what=size (bounds and volume of solids), clearance (the smallest gap between solids a and b, or overlap), distance (between points or solids a and b), wall (thickness at the surface point nearest 'at' on 'object', optionally along 'dir'), angle (between the faces at points a and b of 'object'), edge (the feature edge nearest 'at' on 'object': length, and radius and centre when it is circular), faces (the faces at points a and b of 'object': their distance when parallel, else the angle), thread_fit (a threaded rod on solid a and a threaded hole on solid b: radial clearance against what this printer needs, and a verdict), mass (each printed solid, or 'object': its grams as the job prints it from the filament's density, walls, shells and infill, its centre of mass, its inertia about that centre, and whether it stands on its base as modelled, Y up, with the tilt that tips it and which way; 'outline': true adds the base's outline; the person sees the centre of mass marked in the view as you read it). Points are [x, y, z] mm.",
+            "Saved rulers: action add takes points ([x,y,z] mm in plate coordinates), optional kind (default distance) and name; set takes index and optional points/name (null clears name); remove takes index. Mutations require request_id and expected and are undoable; inspect lists rulers. Without action, measure in the model frame: what=size (bounds and volume of solids), clearance (the smallest gap between solids a and b, or overlap), distance (between points or solids a and b), wall (thickness at the surface point nearest 'at' on 'object', optionally along 'dir'), angle (between the faces at points a and b of 'object'), edge (the feature edge nearest 'at' on 'object': length, and radius and centre when it is circular), faces (the faces at points a and b of 'object': their distance when parallel, else the angle), thread_fit (a threaded rod on solid a and a threaded hole on solid b: radial clearance against what this printer needs, a check that passes when it fits, and a verdict), mass (each printed solid, or 'object': its grams as the job prints it from the filament's density, walls, shells and infill, its centre of mass, its inertia about that centre, and whether it stands on its base as modelled, Y up, with the tilt that tips it and which way; 'outline': true adds the base's outline; the person sees the centre of mass marked in the view as you read it). Points are [x, y, z] mm.",
             schema(&format!(r#"{REQ_PROP},{HEAD_PROP},"action":{{"type":"string","enum":["add","set","remove"]}},"index":{{"type":"integer","minimum":0}},"points":{{"type":"array","items":{{"type":"array","items":{{"type":"number"}},"minItems":3,"maxItems":3}}}},"kind":{{"type":"string"}},"name":{{"type":["string","null"]}},"dry_run":{{"type":"boolean"}},"what":{{"type":"string","enum":["size","clearance","distance","wall","angle","edge","faces","thread_fit","mass"]}},"outline":{{"type":"boolean"}},"object":{{"type":"string"}},"a":{{}},"b":{{}},"at":{{"type":"array","items":{{"type":"number"}}}},"dir":{{"type":"array","items":{{"type":"number"}}}}"#), &[]),
             Risk::Act,
         ))
@@ -275,13 +275,13 @@ pub fn manifest() -> ServiceManifest {
         ))
         .with_tool(ToolDef::new(
             "check_mesh",
-            "Check printed solids' meshes (default: all): closed and manifold, separate shells and specks (boolean slivers), sliver triangles, the thinnest wall, thin features under two line widths and weak necks (a cross-section far smaller than above and below), with model-frame locations and fixes.",
+            "Check printed solids' meshes (default: all), leading with check: @pass or @fail (an error finding): closed and manifold, separate shells and specks (boolean slivers), sliver triangles, the thinnest wall, thin features under two line widths and weak necks (a cross-section far smaller than above and below), with model-frame locations and fixes.",
             schema(r#""object":{"type":"string"}"#, &[]),
             Risk::Read,
         ))
         .with_tool(ToolDef::new(
             "joints",
-            "Check every joint (m.hinge, m.ball, m.slider, m.bearing, m.chain) as printed in place: the clearance it was built with, the smallest gap between its parts and where, the in-layer gap, the area printed over the other part by empty layers (one layer or less fuses), the fused-joint risk, the limits where the parts touch, whether a ball is held, and one-line fixes. ok: every joint is free to move.",
+            "Check every joint (m.hinge, m.ball, m.slider, m.bearing, m.chain) as printed in place: the clearance it was built with, the smallest gap between its parts and where, the in-layer gap, the area printed over the other part by empty layers (one layer or less fuses), the fused-joint risk, the limits where the parts touch, whether a ball is held, and one-line fixes. check: @pass when every joint is free to move, @fail when one is not, @not_checked (with why) when no object has joints.",
             schema("", &[]),
             Risk::Read,
         ))
@@ -293,7 +293,7 @@ pub fn manifest() -> ServiceManifest {
         ))
         .with_tool(ToolDef::new(
             "weave",
-            "Check every chain and chainmail (m.links, m.mail, m.drape) as printed in place from its links' exact geometry: link and interlock counts, whether it is one piece (no loose links), the smallest gap between links in a layer and across layers (one empty layer fuses) and where, the longest bridge and the leg angle, painted links, and one-line fixes. ok: every link prints free and interlocked. as_printed: true also slices the plate and checks the real beads (no bead reaches another link, nothing bridges two links).",
+            "Check every chain and chainmail (m.links, m.mail, m.drape) as printed in place from its links' exact geometry: link and interlock counts, whether it is one piece (no loose links), the smallest gap between links in a layer and across layers (one empty layer fuses) and where, the longest bridge and the leg angle, painted links, and one-line fixes. check: @pass when every link prints free and interlocked (@not_checked without a weave; not_checked lists the sliced beads unless as_printed). as_printed: true also slices the plate and checks the real beads (no bead reaches another link, nothing bridges two links).",
             schema(r#""as_printed":{"type":"boolean"}"#, &[]),
             Risk::Read,
         ))
@@ -1106,12 +1106,14 @@ fn issue_value(i: &fab_printability::Issue) -> S {
     ])
 }
 
-/// Answer-first, bounded tool output; the report itself is never truncated.
+/// Answer-first, bounded tool output; the report itself is never truncated. It leads with its
+/// check: pass with no errors, else fail.
 pub fn check_value(report: &fab_printability::Report) -> S {
     let [errors, warnings, info] = report.counts();
     let mut issues: Vec<_> = report.issues.iter().collect();
     issues.sort_by_key(|i| i.severity);
     obj(vec![
+        checks::Check::of(errors == 0).fields().remove(0),
         ("errors", int(errors)),
         ("warnings", int(warnings)),
         ("info", int(info)),
@@ -3364,12 +3366,31 @@ impl Session {
                 };
                 let report = fab_printability::analyse_plate(&ev.machine, &ev.plate, &self.eval.materials);
                 let mut answer = check_value(&report);
+                let sliced = args.get("slice").and_then(Value::as_bool) == Some(true);
+                let mut skipped: Vec<(String, String)> = Vec::new();
                 // The mesh's own findings: specks, thin features, weak necks (model frame). A test
                 // print's are its model's: it has no mesh of its own to read them from.
                 let lw = self.eval.materials.line_width;
                 if let Some((findings, _)) = (!self.test_mode).then(|| inspect::mesh_findings(&Value::Obj(Vec::new()), &ev, &mut self.eval, lw, false).ok()).flatten() {
+                    if checks::has_error(&findings) {
+                        checks::lead(&mut answer, checks::Check::Fail.fields());
+                    }
                     if let (S::Object(_, fields), false) = (&mut answer, findings.is_empty()) {
                         fields.push(("mesh_findings".into(), arr(findings)));
+                    }
+                }
+                // what this answer did not check: the slice's checks, and the field parts the
+                // mesh findings leave to them
+                if !sliced {
+                    let fields: Vec<&str> = ev.plate.parts.iter().enumerate().filter(|(i, _)| ev.fields.get(*i).is_some_and(Option::is_some)).map(|(_, p)| p.object.as_str()).collect();
+                    if !fields.is_empty() && !self.test_mode {
+                        skipped.push((format!("mesh findings of {}", fields.join(", ")), "a field part is checked on its slice: fab.check {slice: true}".into()));
+                    }
+                    skipped.push(("sliced checks (thin walls, bridges, cantilevers, mid-air, supports, empty layers, flow)".into(), "they read a slice: fab.check {slice: true}".into()));
+                }
+                if !skipped.is_empty() {
+                    if let S::Object(_, fields) = &mut answer {
+                        fields.insert(1, ("not_checked".into(), checks::not_checked(&skipped)));
                     }
                 }
                 Reply { images: Vec::new(), ok: true, text: out::text(&answer), update: None, render: if args.get("slice").and_then(Value::as_bool) == Some(true) { Some(RenderRequest::CheckSlice) } else { None } }

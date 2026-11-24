@@ -1,5 +1,6 @@
 //! What the AI reads to check its own work. `built`: what an edit built, read in the model's own
-//! frame, so the AI holds it against what was asked before anything else.
+//! frame, so the AI holds it against what was asked before anything else. [`Check`]: every check
+//! answers pass, fail or not checked, and a check that did not run says why.
 
 use crate::out::{arr, int, line, mm3, n, name, obj, s, S};
 use fab_model::eval::{Engine, Evaluated};
@@ -93,4 +94,48 @@ pub fn built_value(before: Option<&Evaluated>, ev: &Evaluated, all: bool) -> S {
         fields.push(("volume_pending", s("a field body's volume is read from its field in the background once the build is in; fab.inspect has it then. Pending is not a failure.")));
     }
     obj(fields)
+}
+
+/// A check's answer: it ran and passed, it ran and failed, or it did not run, with why.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Check {
+    Pass,
+    Fail,
+    NotChecked(String),
+}
+
+impl Check {
+    /// Pass or fail.
+    pub fn of(pass: bool) -> Check {
+        if pass { Check::Pass } else { Check::Fail }
+    }
+
+    /// `check: @pass` or `@fail`, or `check: @not_checked` and its `why`.
+    pub fn fields(&self) -> Vec<(&'static str, S)> {
+        match self {
+            Check::Pass => vec![("check", name("pass"))],
+            Check::Fail => vec![("check", name("fail"))],
+            Check::NotChecked(why) => vec![("check", name("not_checked")), ("why", s(why))],
+        }
+    }
+}
+
+/// What did not run, each with why: `[{check why}]`.
+pub fn not_checked(rows: &[(String, String)]) -> S {
+    arr(rows.iter().map(|(check, why)| line(obj(vec![("check", s(check)), ("why", s(why))]))))
+}
+
+/// `answer` (an object) led by `fields`: a check's answer says its verdict first. A field it
+/// already has of the same name moves to the front with the new value.
+pub fn lead(answer: &mut S, fields: Vec<(&str, S)>) {
+    let S::Object(_, have) = answer else { return };
+    for (key, value) in fields.into_iter().rev() {
+        have.retain(|(k, _)| k != key);
+        have.insert(0, (key.to_string(), value));
+    }
+}
+
+/// Whether any of a check's findings (`{severity ..}` rows) is an error.
+pub fn has_error(findings: &[S]) -> bool {
+    findings.iter().any(|f| matches!(f, S::Object(_, fields) if fields.iter().any(|(k, v)| k == "severity" && matches!(v, S::Str(x) | S::Name(x) if x == "error"))))
 }

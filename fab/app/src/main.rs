@@ -5068,8 +5068,9 @@ impl MatchEvent for App {
                 }
                 if let print::PrintEvent::Checked { id, report, error } = ev {
                     let mut value = fab_ai::check_value(report);
+                    // a slice that failed checked nothing of its own: the answer is the model's checks
                     if let (fab_ai::out::S::Object(_, fields), Some(error)) = (&mut value, error) {
-                        fields.push(("slice_error".into(), fab_ai::out::s(error.clone())));
+                        fields.insert(1, ("not_checked".into(), fab_ai::checks::not_checked(&[("sliced checks".into(), format!("the slice failed: {error}"))])));
                     }
                     self.calls.finish(*id, chat::Answer { ok: error.is_none(), text: fab_ai::out::text(&value), images: Vec::new() });
                 }

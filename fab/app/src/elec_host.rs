@@ -1122,7 +1122,7 @@ impl ElecHost {
                 }
             }
             // The built-in fabrication profiles a board's `factory("..")` line names (its DRC limits).
-            let engine = Engine::new(design, Arc::new(fab_elec_cam::builtin_factories()), steps, logged, "demo".into())
+            let engine = Engine::new_held(design, Arc::new(fab_elec_cam::builtin_factories()), steps, logged, "demo".into())
                 .with_app_tools()
                 .with_mesh_keys(keys)
                 .with_library_keys(library);

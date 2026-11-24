@@ -22,7 +22,7 @@ mod refusal;
 pub use answer::{gesture_sample, job_sample};
 pub use docs::Docs;
 pub use driver::{Driver, Drained, HostTx};
-pub use engine::{Engine, FillJob, Step, Written};
+pub use engine::{CheckJob, Engine, FillJob, Step, Written};
 pub use eval::{EvalJob, EvalDone, EvalOut, MISTAKE};
 pub use inbox::{circuits_named, CircuitChange, Cmd, DocSet, Inbox, Mailbox, Outcome, Sample, TaskResult, Ticket, CASE_KEEPOUT};
 pub use plan::{route_plan, Plan, Resolver, RouteStart};

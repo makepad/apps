@@ -13,7 +13,7 @@ pub(in crate::explorer) fn snapshot(design: Arc<Design>) -> DesignSnapshot {
         design, preview: None, preview_tag: None, preview_by: None, created: vec![], last_commit: None,
         sheets: vec![], proposal: None, job: None, conn: vec![], rules: vec![], fills: vec![], sysnets: None,
         export: vec![], violations: Tagged { unit: None, of: StateOf::Committed, generation: 0, value: Arc::new(vec![]) },
-        awaiting: Arc::new(vec![]), last_refusal: None, stale: StageFlags::NONE, head: String::new(),
+        awaiting: Arc::new(vec![]), checking: vec![], last_refusal: None, stale: StageFlags::NONE, head: String::new(),
         benches: Arc::default(), source_map: None, docs: None, catalog: None,
     }
 }

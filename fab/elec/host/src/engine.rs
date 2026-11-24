@@ -6,7 +6,7 @@ use crate::{circuits_named, CircuitChange, Cmd, CASE_KEEPOUT, DocSet, EvalDone, 
 use fab_elec_board::{zone, Board, BoardDelta, BoardOp, Factories, ItemKind, Origin, RuleMatrix, ZoneFill};
 use fab_elec_circuit::{CheckKind, Circuit, CircuitOp, Violation};
 use fab_elec_core::{BoardId, Canon, CompRef, ContentHash, DocId, FeatureRef, ItemId, Seg, Sel, Severity};
-use fab_elec_design::engines::{self, BoardResults, DesignResults, FillTask};
+use fab_elec_design::engines::{self, BoardResults, CheckTask, DesignResults, FillTask};
 use fab_elec_design::ops::{DesignApplied, DesignOpError};
 use fab_elec_design::{AssetBytes, AssetStep, By, Design, DesignOp, EntryKind, FileOp, OpEntry, OpLog, Place, Resolved, TextEdit, TextStep};
 use fab_elec_lang::{BenchView, DocKind, Evaluated, Libs, SourceMap, SourceRange, Sources, UnitState};
@@ -70,6 +70,10 @@ pub struct Engine {
     redo_mark: u64,
     /// The fill job running per zone: the generation and rules it fills with.
     in_flight: HashMap<(BoardId, ItemId), (u64, Arc<RuleMatrix>)>,
+    /// The whole-board checks job running per unit: the generation and fills it checks. At most
+    /// one per unit: a running pool task cannot be stopped, so a pass an edit overtook runs to its
+    /// end and is dropped before the current one starts, and stale passes never pile up.
+    checks_in_flight: HashMap<BoardId, (u64, Arc<Vec<ZoneFill>>)>,
     head: String,
     /// Weak avoids forcing `Arc::make_mut` to clone items; with only weak refs it moves the board, invalidating the cached pointer.
     board_hashes: std::cell::RefCell<Vec<(BoardId, Weak<Board>, ContentHash)>>,
@@ -218,6 +222,32 @@ pub struct FillJob {
     pub preview: Option<u64>,
 }
 
+/// The whole-board checks a unit owes after a board-first load (`engines::owed_checks`), for a
+/// pool task: connectivity and DRC over the board with every fill exact. Off the strand, so
+/// commands apply while it runs; an edit or fill since makes its result stale, and the merge
+/// drops it (`engines::merge_checks`).
+#[derive(Clone)]
+pub struct CheckJob {
+    pub task: CheckTask,
+    pub board: Arc<Board>,
+    pub rules: Arc<RuleMatrix>,
+    pub fills: Arc<Vec<ZoneFill>>,
+}
+
+impl CheckJob {
+    pub fn run(&self) -> TaskResult {
+        let (conn, drc) = engines::whole_board_checks(&self.board, &self.rules, &self.fills);
+        TaskResult::Checks {
+            unit: self.task.unit,
+            generation: self.task.generation,
+            rules: self.rules.clone(),
+            fills: self.fills.clone(),
+            conn,
+            drc,
+        }
+    }
+}
+
 impl FillJob {
     /// The job's tile plan: compute each tile with `tile` (any thread, any order), then `finish`.
     pub fn plan(&self) -> zone::FillPlan {
@@ -318,6 +348,8 @@ impl<C: Fn() -> bool, D: FnOnce(TaskResult)> Tiled<C, D> {
 pub struct Step {
     /// At most one committed evaluation and one preview evaluation to start on the pool.
     pub evals: Vec<EvalJob>,
+    /// Whole-board checks to start on the pool, one per unit that owes them and runs none.
+    pub checks: Vec<CheckJob>,
     /// The engine holds commands or runs an evaluation, so undo tops may still move; the host counts as busy.
     pub waiting: bool,
     /// Fill jobs to start on the pool (latest wins per zone).
@@ -375,9 +407,22 @@ fn sharp_notes(sample: &Sample) -> Option<(BoardId, Vec<Violation>)> {
 
 impl Engine {
     /// `steps` supplies numbers, including early reservations; `logged` tracks logged entries.
-    /// Load is the one time the strand computes full results, including fills inline.
+    /// The full results, fills included, computed inline: for tools and tests that need exact
+    /// results at once. A host loading a design for a person uses [`Engine::new_held`].
     pub fn new(design: Design, factories: Arc<Factories>, steps: Arc<AtomicU64>, logged: Arc<AtomicU64>, head: String) -> Engine {
         let results = engines::full_with(&design, &factories);
+        Engine::with_results(design, results, factories, steps, logged, head)
+    }
+
+    /// A design loaded board first (`engines::load_held`): every board's copper at once, its
+    /// zones owed to the pool, connectivity and DRC once after the last fill merges. The first
+    /// step hands the owed fills to the pool (`Driver::load` runs it).
+    pub fn new_held(design: Design, factories: Arc<Factories>, steps: Arc<AtomicU64>, logged: Arc<AtomicU64>, head: String) -> Engine {
+        let results = engines::load_held(&design, &factories);
+        Engine::with_results(design, results, factories, steps, logged, head)
+    }
+
+    fn with_results(design: Design, results: DesignResults, factories: Arc<Factories>, steps: Arc<AtomicU64>, logged: Arc<AtomicU64>, head: String) -> Engine {
         let mut engine = Engine {
             design: Arc::new(design), results, routed: BTreeMap::new(), factories, preview: None, log: OpLog::default(),
             jobs: 0, waiting_route: None,
@@ -385,7 +430,7 @@ impl Engine {
             last_refusal: None, last_commit: None, refusals: 0,
             preview_seq: Arc::new(AtomicU64::new(0)), resolvers: Vec::new(),
             sheets: Vec::new(),
-            case: BTreeMap::new(), case_sorted: Vec::new(), steps, logged, redo_mark: 0, in_flight: HashMap::new(), head,
+            case: BTreeMap::new(), case_sorted: Vec::new(), steps, logged, redo_mark: 0, in_flight: HashMap::new(), checks_in_flight: HashMap::new(), head,
             notes: BTreeMap::new(), notes_sorted: Vec::new(), commit_notes: HashMap::new(),
             mesh_keys: BTreeMap::new(), library_keys: BTreeMap::new(), library_changed: false, own_assets: BTreeMap::new(),
             board_hashes: std::cell::RefCell::new(Vec::new()),
@@ -500,6 +545,7 @@ impl Engine {
         let mut queue = std::mem::take(&mut self.held);
         queue.extend(cmds.into_iter().map(|(_, cmd)| Queued { cmd, sample: None, seq: None }));
         let mut fill_results = Vec::new();
+        let mut checks_merged = false;
         let mut evaluated = false;
         let mut preview_changed = false;
         // Adoption precedes commands and fills, so held commands can run in this step.
@@ -511,6 +557,15 @@ impl Engine {
                     } else if self.eval.as_ref().is_some_and(|job| job.id == done.id) {
                         evaluated = true;
                         changed |= self.finish_eval(*done, &mut queue, &mut deltas, &mut rejected, &mut outcomes);
+                    }
+                }
+                TaskResult::Checks { unit, generation, rules, fills, conn, drc } => {
+                    if self.checks_in_flight.get(&unit).is_some_and(|(g, f)| *g == generation && Arc::ptr_eq(f, &fills)) {
+                        self.checks_in_flight.remove(&unit);
+                    }
+                    if let Some(results) = engines::merge_checks(&self.results, unit, generation, &rules, &fills, conn, drc) {
+                        self.results = results;
+                        checks_merged = true;
                     }
                 }
                 fill => fill_results.push(fill),
@@ -1289,7 +1344,7 @@ impl Engine {
                 merged = true;
             }
         }
-        if merged {
+        if merged || checks_merged {
             publish(self.make_snapshot(StageFlags::NONE));
         }
 
@@ -1312,6 +1367,18 @@ impl Engine {
                 prev: results.fills[f].clone(), delta: results.pending.debt.clone(),
                 preview: None,
             });
+        }
+
+        let mut checks = Vec::new();
+        for task in engines::owed_checks(&self.results) {
+            let Ok(i) = self.results.boards.binary_search_by_key(&task.unit, |b| b.unit) else { continue };
+            let results = &self.results.boards[i];
+            if self.checks_in_flight.contains_key(&task.unit) {
+                continue;
+            }
+            let Some(board) = self.design.unit(task.unit).and_then(|u| u.board.as_ref()) else { continue };
+            self.checks_in_flight.insert(task.unit, (task.generation, results.fills.clone()));
+            checks.push(CheckJob { task, board: board.clone(), rules: results.rules.clone(), fills: results.fills.clone() });
         }
 
         if self.eval.is_none() && self.eval_blocked() {
@@ -1395,7 +1462,7 @@ impl Engine {
         }
         // Keep retired snapshots, answers and samples alive through every publish and all engine work.
         drop((dead, dead_answers, dead_samples));
-        Step { fills, routes, bases, evals, waiting, rejected, outcomes, undo, redo, docs }
+        Step { fills, checks, routes, bases, evals, waiting, rejected, outcomes, undo, redo, docs }
     }
 
     /// Evaluation serialises circuit/bench commits and history, but never blocks board previews.
@@ -1965,6 +2032,7 @@ impl Engine {
     }
 
     /// Cost: O(units) lookup; the hash is cached per board `Arc`. A gesture's base never waits for fills.
+    /// A job's does, and for a board's whole-board checks too: its connectivity is from before them.
     fn base_of(&self, unit: BoardId) -> Option<Base> {
         let board = self.design.unit(unit)?.board.as_ref()?.clone();
         let results = self.results.boards.iter().find(|b| b.unit == unit)?;
@@ -1976,7 +2044,7 @@ impl Engine {
             fills: results.fills.clone(),
             delta: None,
             hash: self.board_hash(unit)?,
-            exact: results.pending.zones.is_empty(),
+            exact: results.pending.zones.is_empty() && !results.pending.whole,
         })
     }
 
@@ -2078,6 +2146,10 @@ impl Engine {
             if !b.pending.zones.is_empty() {
                 stale = stale.with(StageFlags::FILLS);
             }
+            // Results owing their whole board run connectivity and DRC after the last fill.
+            if b.pending.whole {
+                stale = stale.with(StageFlags::CONNECT).with(StageFlags::DRC);
+            }
         }
         if let Some(preview) = &self.preview {
             let mut committed = self.results.boards.iter().peekable();
@@ -2094,9 +2166,11 @@ impl Engine {
             }
         }
         let (of, results) = self.preview.as_ref().map_or((StateOf::Committed, &self.results), |p| (StateOf::Preview, &p.results));
-        let mut awaiting: Vec<_> = results.boards.iter().flat_map(|b| {
+        // A board that owes its whole-board checks shows none of its findings yet (`engines::violations`).
+        let mut awaiting: Vec<_> = results.boards.iter().filter(|b| !b.pending.whole).flat_map(|b| {
             b.drc.iter().filter(move |v| engines::awaits_refill(b, v)).map(|v| v.id)
         }).collect();
+        let checking = results.boards.iter().filter(|b| b.pending.whole).map(|b| b.unit).collect();
         awaiting.sort_unstable();
         awaiting.dedup();
         let checks = engines::violations(results);
@@ -2147,6 +2221,7 @@ impl Engine {
             }),
             violations: Tagged { unit: None, of, generation: results.generation, value: Arc::new(violations) },
             awaiting: Arc::new(awaiting),
+            checking,
             last_refusal: self.last_refusal.clone(),
             export: vec![], proposal: self.preview.as_ref().and_then(|p| p.sample.proposal.clone()), head: self.head.clone(), stale,
             job: None,

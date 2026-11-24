@@ -166,7 +166,7 @@ pub struct BoardChecks {
     #[rust]
     violations_gen: u64,
     #[rust]
-    rows_key: Option<(u64, usize, BoardId)>,
+    rows_key: Option<(u64, usize, BoardId, bool)>,
     #[rust]
     rows: Vec<CheckRow>,
     /// The header for `rows`, made in the same pass; set on the label each draw, as the rows are,
@@ -285,13 +285,16 @@ impl BoardChecks {
         self.violations.as_ref().map(|v| (self.violations_gen, v.clone(), self.awaiting.clone()))
     }
 
-    // Filtering, ordering and text preparation happen only on a generation, awaiting or unit change.
+    // Filtering, ordering and text preparation happen only on a generation, awaiting, unit or
+    // checking change.
     fn sync_rows(&mut self, cx: &mut Cx) {
         let violations = self.violations(cx);
+        // The unit's board findings come with its whole-board checks (none are listed before them).
+        let checking = self.unit.is_some_and(|unit| cx.get_global_ref::<ElecLive>().is_some_and(|live| live.snap.checking(unit)));
         let key = self
             .unit
             .zip(violations.as_ref())
-            .map(|(unit, (generation, _, awaiting))| (*generation, Arc::as_ptr(awaiting) as usize, unit));
+            .map(|(unit, (generation, _, awaiting))| (*generation, Arc::as_ptr(awaiting) as usize, unit, checking));
         if self.rows_key == key {
             return;
         }
@@ -378,6 +381,9 @@ impl BoardChecks {
         // The ratsnest draws each one; the header still says the board is not done.
         if unconnected != 0 {
             counts.push(format!("{unconnected} unconnected"));
+        }
+        if checking {
+            counts.push("checking…".into());
         }
         let title = if !self.title.is_empty() { self.title.as_str() } else if self.circuit { "Check" } else { "Checks" };
         let header = if counts.is_empty() {

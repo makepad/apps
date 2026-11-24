@@ -569,9 +569,9 @@ struct PaneState {
     violations_awaiting: Arc<Vec<u64>>,
     violations_gen: u64,
     /// Resolved once per (findings generation, awaiting list, drawn geometry generation, unit,
-    /// preview proposal awaiting a wave).
+    /// preview proposal awaiting a wave, whether the unit waits for its whole-board checks).
     marks: Vec<CheckMark>,
-    marks_key: Option<(u64, usize, u64, BoardId, usize)>,
+    marks_key: Option<(u64, usize, u64, BoardId, usize, bool)>,
     /// `set_light`'s choice; `None` follows the theme's ground.
     light: Option<bool>,
     /// The host named the unit (`set_unit`); otherwise the pane follows the electronics host.
@@ -2275,11 +2275,16 @@ impl BoardPane {
         self.st.landing().is_some() && self.takes_picture(cx, &draw.board)
     }
 
-    /// The connectivity the ratsnest draws: the host snapshot's for this unit, or `set_conn`'s.
+    /// The connectivity the ratsnest, the route line and Route selected read: the host snapshot's
+    /// for this unit, or `set_conn`'s. None while the unit waits for its whole-board checks: its
+    /// connectivity so far is the board's without its pours, so no line or count is drawn from it.
     fn conn(&self, cx: &mut Cx) -> Option<Arc<Connectivity>> {
         let unit = self.st.unit?;
         if cx.has_global::<ElecLive>() {
             let snap = &cx.get_global::<ElecLive>().snap;
+            if snap.checking(unit) {
+                return None;
+            }
             return snap.of(&snap.conn, unit).map(|t| t.value.clone());
         }
         self.st.conn.clone()
@@ -2714,9 +2719,11 @@ impl BoardPane {
                 && !p.last;
             follows.then_some((p, snap.live()))
         });
+        // The checks' merge keeps the findings' generation: the flag alone tells it apart.
+        let checking = |unit| cx.get_global_ref::<ElecLive>().is_some_and(|live| live.snap.checking(unit));
         let key = drawn.zip(violations.as_ref()).map(|(draw, (generation, _, awaiting))| {
             let proposal = wave.map_or(0, |(p, _)| Arc::as_ptr(p) as usize);
-            (*generation, Arc::as_ptr(awaiting) as usize, draw.geom_gen, draw.unit, proposal)
+            (*generation, Arc::as_ptr(awaiting) as usize, draw.geom_gen, draw.unit, proposal, checking(draw.unit))
         });
         if key == self.st.marks_key {
             return;
@@ -3109,11 +3116,12 @@ impl Widget for BoardPane {
             let shown = self.st.drawn.as_ref().map(|d| (d.unit, d.gen, Arc::as_ptr(&d.geom)));
             let current = self.st.unit.and_then(|u| BoardDraws::current(cx, u)).map(|d| (d.unit, d.gen, Arc::as_ptr(&d.geom)));
             // New findings matter only over a drawn board (the marks resolve against it).
-            let findings = self.violations(cx).map(|(generation, _, awaiting)| (generation, Arc::as_ptr(&awaiting) as usize));
+            let checking = self.st.unit.is_some_and(|unit| cx.get_global_ref::<ElecLive>().is_some_and(|live| live.snap.checking(unit)));
+            let findings = self.violations(cx).map(|(generation, _, awaiting)| (generation, Arc::as_ptr(&awaiting) as usize, checking));
             // The route line hides while a job runs on this board and returns when it ends.
             let line = shown.is_some() && self.route_line_key(cx) != self.route_line.key();
             if current.is_some() && current != shown
-                || shown.is_some() && findings != self.st.marks_key.map(|key| (key.0, key.1))
+                || shown.is_some() && findings != self.st.marks_key.map(|key| (key.0, key.1, key.5))
                 || self.st.landing().is_some()
                 || line
             {
@@ -3338,7 +3346,7 @@ mod tests {
             design, preview: None, preview_tag: None, preview_by: None, created: vec![], last_commit: None,
             sheets: vec![], proposal: None, job: None, conn: vec![], rules: vec![], fills: vec![], sysnets: None, export: vec![], benches: Arc::default(),
             violations: Tagged { unit: None, of: StateOf::Committed, generation: 0, value: Arc::new(vec![]) },
-            awaiting: Arc::new(vec![]), last_refusal: None, stale: StageFlags::default(), head: String::new(),
+            awaiting: Arc::new(vec![]), checking: vec![], last_refusal: None, stale: StageFlags::default(), head: String::new(),
             source_map: None, docs: None, catalog: None,
         }
     }

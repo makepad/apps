@@ -604,9 +604,7 @@ impl Session {
         }
         let request_id = str_arg(args, "request_id").map_or_else(|| self.next_request_id(TOOL), str::to_string);
         let base = self.slices.as_ref().and_then(|src| src.made(&ev)).map(|paths| Arc::new(crate::volumes::VolumeBase::of(paths, &ev)));
-        // an AI's fix that breaks a number the person gave is refused (`m.expect`)
-        let gate = self.expects_gate(Some(&ev), true);
-        match self.model.apply_gated(&mut self.eval, &request_id, expected, &changes, cancelled, &gate) {
+        match self.commit_changes(&request_id, expected, &changes, cancelled, true) {
             Ok((applied, built)) => {
                 makepad_error_log::flight::mark_ab("fab.strength.apply", &words, done.len() as u64, 0);
                 if let Some(base) = base {

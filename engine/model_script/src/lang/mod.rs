@@ -1444,6 +1444,16 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
                 };
                 self.skipped(id, BrepOp::Shell { thickness: f.len("thickness")?, open }, source)
             }
+            "BrepPull" => {
+                let source = brep_child(self, "source", f.need("source")?)?;
+                let face = self.selector_face(&f, "face", f.need("face")?)?;
+                let by = f.len("by")?;
+                // (a pull by nothing leaves the body as it is: a drag passing 0)
+                if by == 0.0 {
+                    return self.placed(&f, source);
+                }
+                self.skipped(id, BrepOp::Pull { face, by }, source)
+            }
             "BrepOffset" => {
                 let source = brep_child(self, "source", f.need("source")?)?;
                 Op::Brep { op: BrepOp::Offset { distance: f.len("distance")? }, inputs: vec![source] }

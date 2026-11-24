@@ -364,6 +364,11 @@ pub const PROTOS: &[Proto] = &[
         f("thickness", "Wall", Kind::Length, true, 0.1 * MM, 100.0 * MM, 0.1 * MM, ""),
         o("open", "Open", Kind::Choice(&["top", "bottom", "closed"]), false, "@top (default), @bottom, @closed, or faces by name: body.front or [body.top body.front]"),
     ], example: "m.brep.shell(body, 2mm, {open: @top})" },
+    Proto { name: "BrepPull", call: "pull", args: &["source"], group: Group::Brep, help: "Moves a flat face of a body along its normal by `by`, as a press-pull: the face's outline (its holes too) swept out and joined on, or swept in and cut away below 0. The moved face keeps the face's names; the rest keep theirs; a result that is no closed solid is refused.", fields: &[
+        SOURCE,
+        o("face", "Face", Kind::Faces, true, "the flat face, by name: body.top"),
+        f("by", "By", Kind::Length, true, -500.0 * MM, 500.0 * MM, 0.1 * MM, "out of the material; into it below 0"),
+    ], example: "m.brep.pull(body, {face: body.top by: 5mm})" },
     Proto { name: "BrepOffset", call: "offset", args: &["source", "distance"], group: Group::Brep, help: "Grows a body by distance along its normals; negative shrinks it.", fields: &[
         SOURCE,
         f("distance", "Distance", Kind::Length, true, -100.0 * MM, 100.0 * MM, 0.1 * MM, ""),

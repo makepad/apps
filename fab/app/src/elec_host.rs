@@ -410,14 +410,9 @@ enum FromEngine {
     Scene { seq: u64, scene: Arc<ElecScene>, committed: bool },
 }
 
-/// Per board unit of `design`: the case checks of that board against the case parts in `ev`,
-/// as Checks rows. A unit with no case gets an empty list, which clears its old findings.
-fn case_findings(ev: &Evaluated, design: &Design) -> Vec<(BoardId, u64, Vec<Violation>)> {
-    case_results(ev, design).into_iter().map(|(unit, generation, _, findings)| (unit, generation, findings)).collect()
-}
-
-/// `case_findings`, with whether each board has case parts on the plate (the requirements'
-/// `case(u).fits` says "no case" from it, not "fits").
+/// Per board unit of `design`: whether the board has case parts in `ev` (the requirements'
+/// `case(u).fits` says "no case" from it, not "fits"), and the case checks of that board against
+/// them as Checks rows. A unit with no case gets an empty list, which clears its old findings.
 fn case_results(ev: &Evaluated, design: &Design) -> Vec<(BoardId, u64, bool, Vec<Violation>)> {
     design.units.iter().filter_map(|unit| {
         let board = unit.board.as_deref()?;
@@ -6311,8 +6306,8 @@ test_t1()
         assert!(mech.covered < mech.envelope[0], "the header is the tallest part, and a lid need not cover it");
         let lid_top = solids.iter().filter(|solid| solid.name == "Lid").flat_map(|solid| solid.positions.iter().map(|p| p[2])).fold(f64::MIN, f64::max);
         assert!(lid_top < header_top, "the lid ({lid_top} mm) stays under the header's top ({header_top} mm)");
-        let findings = case_findings(&ev, &design);
-        let (_, _, found) = findings.iter().find(|(id, ..)| *id == unit.id).expect("the board has its case findings");
+        let findings = case_results(&ev, &design);
+        let (_, _, _, found) = findings.iter().find(|(id, ..)| *id == unit.id).expect("the board has its case findings");
         let loud: Vec<_> = found.iter().filter(|v| v.severity != fab_elec_core::Severity::Info)
             .map(|v| format!("{:?} {:?}: {}: {}", v.kind, v.severity, v.rule, v.message)).collect();
         assert!(loud.is_empty(), "the case checks find no errors or warnings: {loud:#?}");
@@ -6885,8 +6880,9 @@ object(board_solid(pcb, board_bodies("ledctl"), case.frame), name: "Board")
         let (_, built) = model.apply(&mut evaluator, "case", head, &changes, None).expect("the framed case builds");
         let (_, ev) = built.expect("the first placement evaluates the case");
         assert_eq!(case_solids(&ev, &unit.name).len(), 2, "case setup: the base and assembled lid resolve through their board frames");
-        let findings = case_findings(&ev, &design);
-        let (_, found_generation, found) = findings.iter().find(|(unit, _, _)| *unit == id).expect("passing case: unit 0 has an entry");
+        let findings = case_results(&ev, &design);
+        let (_, found_generation, cased, found) = findings.iter().find(|(unit, ..)| *unit == id).expect("passing case: unit 0 has an entry");
+        assert!(*cased, "passing case: the board has its case on the plate");
         assert_eq!(*found_generation, generation, "passing case: findings carry the board's generation");
         assert!(found.is_empty(), "passing case: the fixture has no case findings: {found:#?}");
 
@@ -6906,14 +6902,14 @@ object(board_solid(pcb, board_bodies("ledctl"), case.frame), name: "Board")
         design.generation += 2;
         model.set_env(inputs.env());
         let (_, mut rebuilt) = model.evaluate(&mut evaluator, None).expect("the taller board rebuilds");
-        let findings = case_findings(&rebuilt, &design);
-        let (_, found_generation, found) = findings.iter().find(|(unit, _, _)| *unit == id).expect("taller body: unit 0 has an entry");
+        let findings = case_results(&rebuilt, &design);
+        let (_, found_generation, _, found) = findings.iter().find(|(unit, ..)| *unit == id).expect("taller body: unit 0 has an entry");
         assert_eq!(*found_generation, new_generation, "taller body: findings use the new board generation, not the design generation");
         let body = Sel::Feature(FeatureRef::Body(CompRef { board: id, comp: usb }));
         assert!(found.iter().any(|v| v.kind == CheckKind::Mech && v.severity == Severity::Error && v.items.contains(&body)), "taller body: the receptacle has a mechanical error against the assembled lid: {found:#?}");
 
         rebuilt.objects.clear();
-        let cleared = case_findings(&rebuilt, &design);
-        assert_eq!(cleared, vec![(id, new_generation, vec![])], "removed case: a board without case frames sends an empty list to clear old findings");
+        let cleared = case_results(&rebuilt, &design);
+        assert_eq!(cleared, vec![(id, new_generation, false, vec![])], "removed case: a board without case frames has no case and sends an empty list to clear old findings");
     }
 }

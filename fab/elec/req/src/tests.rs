@@ -185,3 +185,45 @@ fn judges_pass_fail_unknown_waived_and_stale() {
     assert_eq!((s("size"), s("far"), s("time"), s("tight")), (Status::Pass, Status::Fail, Status::Pass, Status::Fail), "0.05 mm for lengths, 1% for times, tol when given");
     assert_eq!(report.row("tight").unwrap().bound, "4 h ±1 min");
 }
+
+/// Why: `elec.req.add`, `.remove`, `.waive` and `.unwaive` write one statement each, leave the rest
+/// of the document as it was, and refuse what would not read as asked.
+#[test]
+fn writes_each_statement_as_one_edit() {
+    let doc = |text: &str| {
+        let (doc, errors) = read(DocId(3), text);
+        assert!(errors.is_empty(), "{text}\nreads without mistakes: {errors:?}");
+        doc
+    };
+    let ledctl = doc(LEDCTL);
+    let names = |d: &ReqDoc| d.requirements.iter().map(|r| r.name.clone()).collect::<Vec<_>>();
+
+    let added = write::add(LEDCTL, &ledctl, "under 25 g", "board(\"ledctl\").layers", Some("{max: 4}")).unwrap();
+    let after = doc(&added);
+    assert_eq!(names(&after).last().map(String::as_str), Some("under 25 g"), "the new requirement follows the last one");
+    assert!(added.find("under 25 g").unwrap() < added.find("waive(").unwrap(), "it goes before the waivers, after the requirements");
+    assert_eq!(added.replace("require(\"under 25 g\", board(\"ledctl\").layers, {max: 4})\n", ""), LEDCTL, "nothing else moves");
+    assert!(write::add(LEDCTL, &ledctl, "two layers", "board(\"ledctl\").layers", None).unwrap_err().contains("there already"), "a name is unique");
+    for measure in ["board(\"ledctl\").layers, {max: 2})\nrequire(\"y\", board(\"ledctl\").layers, {max: 2}", "board(\"ledctl\").layers, {max: 2})\nrequire(\"y\", board(\"ledctl\").layers"] {
+        let smuggled = write::add(LEDCTL, &ledctl, "x", measure, None);
+        assert!(smuggled.unwrap_err().contains("does not read as one requirement"), "a measure that opens a second statement, read or not, is refused: {measure}");
+    }
+    assert_eq!(write::add("", &doc(""), "two layers", "board(\"b\").layers", Some("{max: 2}")).unwrap(), "require(\"two layers\", board(\"b\").layers, {max: 2})\n", "the first statement of an empty document");
+
+    let removed = doc(&write::remove(LEDCTL, &ledctl, "prints in 3 hours").unwrap());
+    assert!(!names(&removed).iter().any(|n| n == "prints in 3 hours") && removed.waivers.is_empty(), "remove takes its waiver with it");
+    assert_eq!(removed.requirements.len(), ledctl.requirements.len() - 1, "one requirement goes");
+    assert!(write::remove(LEDCTL, &ledctl, "fits a 6 x 4 case").unwrap_err().contains("\"fits a 60 x 40 case\""), "an unknown name lists the names there are");
+
+    let waived = doc(&write::waive(LEDCTL, &ledctl, "LEDs light", "the bench is not wired yet").unwrap());
+    assert_eq!(waived.waivers.iter().map(|w| (w.name.as_str(), w.reason.as_str())).collect::<Vec<_>>(),
+        [("prints in 3 hours", "first prototype: time is no concern"), ("LEDs light", "the bench is not wired yet")], "a new waiver goes at the end");
+    let rewaived = doc(&write::waive(LEDCTL, &ledctl, "prints in 3 hours", "a slow printer is fine").unwrap());
+    assert_eq!(rewaived.waivers.len(), 1, "a second waiver of the same requirement replaces its reason");
+    assert_eq!(rewaived.waivers[0].reason, "a slow printer is fine");
+    assert!(write::waive(LEDCTL, &ledctl, "LEDs light", "  ").unwrap_err().starts_with("reason:"), "a waiver needs a reason");
+
+    let unwaived = write::unwaive(LEDCTL, &ledctl, "prints in 3 hours").unwrap();
+    assert!(doc(&unwaived).waivers.is_empty() && !unwaived.contains("waive("), "unwaive removes the statement and its line");
+    assert!(write::unwaive(LEDCTL, &ledctl, "two layers").unwrap_err().contains("not waived"), "only a waived requirement unwaives");
+}

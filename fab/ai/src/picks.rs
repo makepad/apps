@@ -220,6 +220,9 @@ pub struct Picks {
     dropped: Vec<String>,
     /// The exact bodies read on the build `on`, by printed object (`None`: not exact).
     exact: Vec<(String, Option<Arc<fab_model::eval::ExactBody>>)>,
+    /// Those read on the build before, until the picks follow the newer one: what a renamed
+    /// solid's key was called.
+    before: Vec<(String, Option<Arc<fab_model::eval::ExactBody>>)>,
 }
 
 /// What is asked for: a pick named by the AI, or by the view's ray.
@@ -728,8 +731,8 @@ impl Session {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             _ => false,
         };
-        if !current {
-            self.picks.exact.clear();
+        if !current && !self.picks.exact.is_empty() {
+            self.picks.before = std::mem::take(&mut self.picks.exact);
         }
         if let Some((_, b)) = self.picks.exact.iter().find(|(o, _)| o == object) {
             return Ok(b.clone());
@@ -1001,7 +1004,9 @@ impl Session {
 
     /// The picks follow a build: each described again by its names on the new build (its point
     /// snapped back onto the surface); a pick whose solid is gone drops, and the next read says
-    /// why. Another document on the bed clears them. Per build: one description per pick.
+    /// why. A name through a solid renamed by a step written after it (`r.face(..)` once `r` is
+    /// `r_chamfer` and `r` a pull of it) reads the new name. Another document on the bed clears
+    /// them. Per build: one description per pick (two for a renamed one).
     pub fn picks_follow_build(&mut self) {
         if self.picks.switched != self.switched {
             self.picks.switched = self.switched;
@@ -1020,15 +1025,26 @@ impl Session {
             return;
         }
         self.picks.on = self.shown_last();
-        self.picks.exact.clear();
+        let mut before = std::mem::take(&mut self.picks.exact);
+        if before.is_empty() {
+            before = std::mem::take(&mut self.picks.before);
+        }
+        self.picks.before.clear();
         if self.picks.list.is_empty() {
             return;
         }
         let list = std::mem::take(&mut self.picks.list);
         let mut changed = false;
         for old in list {
-            let want = Want { kind: old.kind, solids: old.solids.clone(), at: old.at.map(|a| a.0), named: old.named.clone() };
-            match self.describe(&want) {
+            let mut want = Want { kind: old.kind, solids: old.solids.clone(), at: old.at.map(|a| a.0), named: old.named.clone() };
+            let mut described = self.describe(&want);
+            if described.is_err() {
+                if let Some(named) = old.named.as_ref().and_then(|n| self.renamed(&before, &old.object, n)) {
+                    want.named = Some(named);
+                    described = self.describe(&want).or(described);
+                }
+            }
+            match described {
                 Ok(mut pick) => {
                     pick.id = old.id.clone();
                     changed |= pick != old;
@@ -1043,6 +1059,39 @@ impl Session {
         if changed {
             self.picks.rev += 1;
         }
+    }
+
+    /// Name `named` of object `object` on the build before (its exact body in `before`) read with
+    /// the solids since renamed (a key whose solid has another id now); None when none was.
+    fn renamed(&mut self, before: &[(String, Option<Arc<fab_model::eval::ExactBody>>)], object: &str, named: &Named) -> Option<Named> {
+        let old = before.iter().find(|(o, _)| o == object)?.1.clone()?;
+        let new = self.exact_body(object).ok()??;
+        let ids: Vec<(&str, &str)> = old.parts.iter().filter_map(|(k, was)| new.parts.get(k).filter(|now| *now != was).map(|now| (was.as_str(), now.as_str()))).collect();
+        if ids.is_empty() {
+            return None;
+        }
+        // each solid's id read through (`r.` in `r.face(..)`) the id it has now
+        let rename = |t: &str| {
+            let mut out = String::with_capacity(t.len());
+            let mut rest = t;
+            while let Some(c) = rest.chars().next() {
+                if c.is_alphabetic() || c == '_' {
+                    let n = rest.find(|ch: char| !(ch.is_alphanumeric() || ch == '_')).unwrap_or(rest.len());
+                    let word = &rest[..n];
+                    let dotted = rest[n..].starts_with('.');
+                    out.push_str(ids.iter().find(|(was, _)| dotted && *was == word).map_or(word, |(_, now)| now));
+                    rest = &rest[n..];
+                } else {
+                    out.push(c);
+                    rest = &rest[c.len_utf8()..];
+                }
+            }
+            out
+        };
+        Some(match named {
+            Named::Face(t) => Named::Face(rename(t)),
+            Named::Edge([a, b]) => Named::Edge([rename(a), rename(b)]),
+        })
     }
 
     fn picks_value(&mut self) -> S {

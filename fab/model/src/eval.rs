@@ -510,6 +510,7 @@ pub fn lost_words(proto: &str) -> (&'static str, &'static str, &'static str) {
     match proto {
         "BrepChamfer" => ("chamfer", "edge", "bevel"),
         "BrepShell" => ("shell", "face", "leave open"),
+        "BrepPull" => ("pull", "face", "pull"),
         _ => ("fillet", "edge", "round"),
     }
 }
@@ -3002,7 +3003,7 @@ impl Evaluator {
                 };
                 let names = match &p.graph.node(node).op {
                     Op::Brep { op: BrepOp::Fillet { edges, .. } | BrepOp::Chamfer { edges, .. }, .. } => !edges.named.is_empty(),
-                    Op::Brep { op: BrepOp::Shell { open: Open::Faces(_), .. }, .. } => true,
+                    Op::Brep { op: BrepOp::Shell { open: Open::Faces(_), .. } | BrepOp::Pull { .. }, .. } => true,
                     _ => false,
                 };
                 if !names || seen.contains(&node) {

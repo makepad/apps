@@ -657,7 +657,11 @@ pub fn selector_site(p: &Program, id: &str, index: usize) -> Result<SelectorSite
             found.ok_or_else(gone)?
         }
         Some(None) => {
-            let field = if s.proto == "BrepShell" { "open" } else { "edges" };
+            let field = match s.proto {
+                "BrepShell" => "open",
+                "BrepPull" => "face",
+                _ => "edges",
+            };
             let mut list = field_at(p, s, field)?.ok_or_else(gone)?.loc().clone();
             // a name: the list its top-level `let` binds (a fn's own name is its own)
             if let Some(Kind::Ident(name)) = syn.node(&list).map(|n| &n.kind).filter(|k| matches!(k, Kind::Ident(n) if !n.contains('.'))) {

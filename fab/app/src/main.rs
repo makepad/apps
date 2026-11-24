@@ -28,6 +28,7 @@ mod marks;
 mod mass;
 mod picks;
 mod round;
+mod since;
 mod mech_check;
 mod mech_flex;
 mod mech_loose;
@@ -356,6 +357,8 @@ pub struct App {
     /// each answer in the chat.
     #[rust]
     turn_undo: turn_undo::TurnUndo,
+    /// What the person changed since the AI's last turn: told with their next line.
+    since: since::Since,
     #[rust]
     turn_layouts: Vec<TurnLayout>,
     /// The document and layout histories and temporary layout the chat's turn buttons reflect.
@@ -2285,8 +2288,16 @@ impl App {
                 self.turn_undo.committed(turn, step);
             }
         }
+        let switched = done.status.switched != self.status.switched;
         self.status = done.status.clone();
         self.follow_turn();
+        // another document: its history is new; else the person's steps since the AI's last turn
+        if switched {
+            self.since.mark(&self.status.steps, false);
+            self.chat.refresh();
+        } else if self.since.follow(&self.status.steps, &|seq| self.turn_undo.made(seq)) {
+            self.chat.refresh();
+        }
         // The electronics engine edits the bed's documents: another bed, another load.
         if let Some(elec) = &mut self.elec {
             elec.reload(cx, self.status.switched, bed_plate(&self.status), self.status.docs.clone(), self.status.elec_assets.clone());
@@ -6416,6 +6427,9 @@ impl ChatHost for App {
 
     fn chat_turn_started(&mut self, cx: &mut Cx, _turn: u64) {
         self.mass_turn_started(cx);
+        // the line took what the person changed: the next one tells what comes after
+        self.since.mark(&self.status.steps, true);
+        self.chat.refresh();
     }
 
     fn chat_call(&mut self, cx: &mut Cx, tool: &str, args: Value) -> u64 {
@@ -6777,6 +6791,11 @@ impl ChatHost for App {
             if notice.standing {
                 target.context.push_str(" (stands until its cause is gone)");
             }
+        }
+        // what they changed by hand since the AI's last turn
+        if !self.since.words.is_empty() {
+            target.context.push('\n');
+            target.context.push_str(&self.since.words);
         }
         // and what they picked, as chips
         target.attachments = picks::attachments(&self.picks);

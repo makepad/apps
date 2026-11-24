@@ -1,6 +1,7 @@
 //! What the AI reads to check its own work. `built`: what an edit built, read in the model's own
 //! frame, so the AI holds it against what was asked before anything else. [`Check`]: every check
-//! answers pass, fail or not checked, and a check that did not run says why.
+//! answers pass, fail or not checked, and a check that did not run says why. The person's numbers
+//! (`m.expect`): how each build judges them, and what an edit changed of them.
 
 use crate::out::{arr, int, line, mm3, n, name, obj, s, S};
 use fab_model::eval::{Engine, Evaluated};
@@ -90,6 +91,9 @@ pub fn built_value(before: Option<&Evaluated>, ev: &Evaluated, all: bool) -> S {
         ("objects", arr(objects)),
         (if all || before.is_none() { "bodies" } else { "changed" }, arr(bodies)),
     ];
+    if let Some(expects) = expects_value(ev, false) {
+        fields.push(("expects", expects));
+    }
     if pending {
         fields.push(("volume_pending", s("a field body's volume is read from its field in the background once the build is in; fab.inspect has it then. Pending is not a failure.")));
     }
@@ -138,4 +142,71 @@ pub fn lead(answer: &mut S, fields: Vec<(&str, S)>) {
 /// Whether any of a check's findings (`{severity ..}` rows) is an error.
 pub fn has_error(findings: &[S]) -> bool {
     findings.iter().any(|f| matches!(f, S::Object(_, fields) if fields.iter().any(|(k, v)| k == "severity" && matches!(v, S::Str(x) | S::Name(x) if x == "error"))))
+}
+
+/// A judged expect's verdict as a check's.
+pub fn of_verdict(v: fab_model::expect::Verdict) -> Check {
+    match v {
+        fab_model::expect::Verdict::Pass => Check::Pass,
+        fab_model::expect::Verdict::Fail => Check::Fail,
+        fab_model::expect::Verdict::NotChecked(why) => Check::NotChecked(why),
+    }
+}
+
+/// One judged expect: its check, its name, where it is written and what each want saw.
+pub fn expect_row(j: &fab_model::expect::Judged) -> S {
+    let mut row = of_verdict(j.verdict()).fields();
+    row.push(("expect", s(&j.expect.name)));
+    row.push(("instance", s(&j.instance)));
+    row.push(("at", s(format!("{}:{}", j.file, j.expect.loc.map_or(1, |l| l.0)))));
+    row.push(("seen", arr((0..j.expect.wants.len()).map(|k| s(j.seen_words(k))))));
+    line(obj(row))
+}
+
+/// The person's numbers (`m.expect`) as `ev` judged them; None without any. `all` (fab.check): a
+/// row each. Else (an edit's `built`): the counts, and a row for each that did not pass.
+pub fn expects_value(ev: &Evaluated, all: bool) -> Option<S> {
+    use fab_model::expect::Verdict;
+    if ev.expects.is_empty() {
+        return None;
+    }
+    if all {
+        return Some(arr(ev.expects.iter().map(expect_row)));
+    }
+    let verdicts: Vec<Verdict> = ev.expects.iter().map(|j| j.verdict()).collect();
+    let mut fields = vec![
+        ("pass", int(verdicts.iter().filter(|v| **v == Verdict::Pass).count())),
+        ("fail", int(verdicts.iter().filter(|v| **v == Verdict::Fail).count())),
+        ("not_checked", int(verdicts.iter().filter(|v| matches!(v, Verdict::NotChecked(_))).count())),
+    ];
+    let open: Vec<S> = ev.expects.iter().zip(&verdicts).filter(|(_, v)| **v != Verdict::Pass).map(|(j, _)| expect_row(j)).collect();
+    if !open.is_empty() {
+        fields.push(("not_passing", arr(open)));
+    }
+    Some(obj(fields))
+}
+
+/// What a batch did to the person's numbers (`m.expect`), script by script, one plain line each
+/// ([`fab_model::expect::changes`]): the AI says so in its reply.
+pub fn expects_changed(before: &fab_model::program::Compiled, after: &fab_model::program::Compiled) -> Vec<String> {
+    let scripts = |c: &fab_model::program::Compiled| {
+        let mut by_file: Vec<(String, Vec<fab_model::expect::Expect>)> = Vec::new();
+        for i in &c.instances {
+            if !by_file.iter().any(|(f, _)| *f == i.script.file) {
+                by_file.push((i.script.file.clone(), i.script.expects.clone()));
+            }
+        }
+        by_file
+    };
+    let (was, now) = (scripts(before), scripts(after));
+    let mut lines = Vec::new();
+    for (file, expects) in &now {
+        let old = was.iter().find(|(f, _)| f == file).map_or(&[][..], |(_, e)| e.as_slice());
+        lines.extend(fab_model::expect::changes(old, expects));
+    }
+    // a script the batch removed takes its expects with it
+    for (_, expects) in was.iter().filter(|(f, _)| !now.iter().any(|(g, _)| g == f)) {
+        lines.extend(fab_model::expect::changes(expects, &[]));
+    }
+    lines
 }

@@ -32,6 +32,7 @@ pub mod program;
 pub mod project;
 mod test_prints;
 pub mod study;
+pub mod expect;
 pub mod thicken;
 pub mod volumes;
 pub mod veins;
@@ -1476,6 +1477,22 @@ impl FabModel {
         changes: &[Change],
         cancelled: Option<&dyn Fn() -> bool>,
     ) -> Result<(Applied, Option<(Compiled, Evaluated)>), ApplyError> {
+        self.apply_gated(eval, request_id, expected, changes, cancelled, &|_| None)
+    }
+
+    /// [`Self::apply`], refused when `refuse` finds fault with the batch's build: an AI's edit that
+    /// breaks a number the person gave (`m.expect`, [`expect::newly_failing`]). The refusal is a
+    /// build error (`refuse`'s, at its line); nothing commits and the inspection tools keep the
+    /// build before it.
+    pub fn apply_gated(
+        &mut self,
+        eval: &mut Evaluator,
+        request_id: &str,
+        expected: Head,
+        changes: &[Change],
+        cancelled: Option<&dyn Fn() -> bool>,
+        refuse: &dyn Fn(&Evaluated) -> Option<eval::Failure>,
+    ) -> Result<(Applied, Option<(Compiled, Evaluated)>), ApplyError> {
         let fingerprint = Self::fingerprint(expected, changes);
         if let Some(r) = self.receipts.iter().find(|r| r.request_id == request_id) {
             if r.fingerprint != fingerprint {
@@ -1492,7 +1509,12 @@ impl FabModel {
         let before_compiled = self.compile().ok();
         let before: Vec<String> = before_compiled.as_ref().map(|c| parts(c)).unwrap_or_default();
         let (state, c) = self.edited(changes)?;
+        let inspected = eval.inspected();
         let (c, ev) = eval.evaluate_compiled(c, cancelled).map_err(ApplyError::Build)?;
+        if let Some(f) = refuse(&ev) {
+            eval.put_back(inspected);
+            return Err(ApplyError::Build(f));
+        }
         let added: Vec<String> = parts(&c).into_iter().filter(|s| !before.contains(s)).collect();
         let mut changed: Vec<String> = Vec::new();
         let mut note = |id: String| {

@@ -203,7 +203,7 @@ pub fn manifest() -> ServiceManifest {
         ))
         .with_tool(ToolDef::new(
             "apply",
-            "Edit an object script with Splash statements (see the edits property). Its instances rebuild and the view updates; edits that do not build commit nothing and name the file, line, column and solid. Returns the new head, then `built` (the plate's part and joint counts; each object it changed with its size, and each body it added or changed with its engine, size and volume, model frame: hold it against what was asked first), what changed per part and the plate summary. dry_run builds without committing.",
+            "Edit an object script with Splash statements (see the edits property). Its instances rebuild and the view updates; edits that do not build commit nothing and name the file, line, column and solid. Returns the new head, then `built` (the plate's part and joint counts; each object it changed with its size, and each body it added or changed with its engine, size and volume, model frame: hold it against what was asked first; `expects`: the person's numbers, m.expect), `expects_changed` when the batch changed one (say so), what changed per part and the plate summary. A batch that makes one of the person's m.expect numbers fail is refused at its line. dry_run builds without committing (and reports such a failure).",
             schema(&apply_props, &["request_id", "expected", "edits"]),
             Risk::Act,
         ))
@@ -3064,9 +3064,13 @@ impl Session {
             }
             (c, ev)
         });
-        // what it built leads, so the AI reads it first
-        if let Some((_, ev)) = &built {
+        // what it built leads, so the AI reads it first; then what it changed of the person's numbers
+        if let Some((c, ev)) = &built {
             fields.insert(fields.len().min(1), ("built", checks::built_value(self.last.as_deref(), ev, false)));
+            let changed = self.compiled.as_deref().map(|before| checks::expects_changed(before, c)).unwrap_or_default();
+            if !changed.is_empty() {
+                fields.insert(fields.len().min(2), ("expects_changed", arr(changed.into_iter().map(s))));
+            }
         }
         let update = built.map(|(c, ev)| self.keep(c, ev));
         if let Some(ev) = &self.last {
@@ -3164,11 +3168,12 @@ impl Session {
     /// and the desktop's tools both commit through it.
     pub fn place_parts(&mut self, moves: &[PartMove]) -> Reply {
         let request_id = self.next_request_id("place");
-        self.place_parts_request(moves, &request_id, self.model.head(), false, None)
+        self.place_parts_request(moves, &request_id, self.model.head(), false, false, None)
     }
 
-    /// The placement transaction shared by direct moves and tools, including previews.
-    fn place_parts_request(&mut self, moves: &[PartMove], request_id: &str, expected: Head, dry_run: bool, cancelled: Option<&dyn Fn() -> bool>) -> Reply {
+    /// The placement transaction shared by direct moves and tools, including previews. `by_ai`: a
+    /// move that breaks a number the person gave (`m.expect`) is refused; a person's commits.
+    fn place_parts_request(&mut self, moves: &[PartMove], request_id: &str, expected: Head, dry_run: bool, by_ai: bool, cancelled: Option<&dyn Fn() -> bool>) -> Reply {
         let changes = match self.place_changes(moves, true) {
             Ok(changes) => changes,
             Err(why) => return why,
@@ -3183,7 +3188,7 @@ impl Session {
                 Err(e) => self.apply_error(e),
             };
         }
-        match self.model.apply(&mut self.eval, request_id, expected, &changes, cancelled) {
+        match self.model.apply_gated(&mut self.eval, request_id, expected, &changes, cancelled, &|next| if by_ai { fab_model::expect::newly_failing(Some(&ev), next) } else { None }) {
             Ok((applied, built)) => self.commit_reply(vec![
                 ("head", s(applied.head.text())), ("replayed", flag(applied.replayed)),
                 ("changed", arr(applied.changed.iter().map(s))),
@@ -3300,7 +3305,7 @@ impl Session {
             return Reply::err("'normal' is zero; give the face's nonzero outward plate normal from fab.surface or fab.pick");
         }
         let Some(movement) = lay_flat_move(&ev, object, normal) else { return Reply::err("the part has no placed bounds; inspect the plate again") };
-        self.place_parts_request(&[movement], request_id, expected, args.get("dry_run").and_then(Value::as_bool) == Some(true), cancelled)
+        self.place_parts_request(&[movement], request_id, expected, args.get("dry_run").and_then(Value::as_bool) == Some(true), true, cancelled)
     }
 
     fn instance_arg(&self, args: &Value) -> Result<String, String> {
@@ -3377,6 +3382,20 @@ impl Session {
                     }
                     if let (S::Object(_, fields), false) = (&mut answer, findings.is_empty()) {
                         fields.push(("mesh_findings".into(), arr(findings)));
+                    }
+                }
+                // the person's numbers: a failing one fails the check, one not read is left out
+                if let Some(rows) = checks::expects_value(&ev, true) {
+                    if ev.expects.iter().any(|j| j.verdict() == fab_model::expect::Verdict::Fail) {
+                        checks::lead(&mut answer, checks::Check::Fail.fields());
+                    }
+                    for j in &ev.expects {
+                        if let fab_model::expect::Verdict::NotChecked(why) = j.verdict() {
+                            skipped.push((format!("m.expect \"{}\" ({})", j.expect.name, j.instance), why));
+                        }
+                    }
+                    if let S::Object(_, fields) = &mut answer {
+                        fields.push(("expects".into(), rows));
                     }
                 }
                 // what this answer did not check: the slice's checks, and the field parts the
@@ -3746,8 +3765,12 @@ impl Session {
                 let before = self.last.clone();
                 if args.get("dry_run").and_then(Value::as_bool) == Some(true) {
                     return match self.model.preview(&mut self.eval, &edits, cancelled) {
-                        Ok((_, _, ev)) => {
+                        Ok((_, c, ev)) => {
                             let mut fields = vec![("dry_run", flag(true)), ("committed", flag(false)), ("built", checks::built_value(before.as_deref(), &ev, false))];
+                            let changed = self.compiled.as_deref().map(|was| checks::expects_changed(was, &c)).unwrap_or_default();
+                            if !changed.is_empty() {
+                                fields.push(("expects_changed", arr(changed.into_iter().map(s))));
+                            }
                             if let Some(b) = &before {
                                 fields.push(("diff", plate_diff(b, &ev)));
                             }
@@ -3757,7 +3780,8 @@ impl Session {
                         Err(e) => self.apply_error(e),
                     };
                 }
-                match self.model.apply(&mut self.eval, request_id, expected, &edits, cancelled) {
+                // an edit that breaks a number the person gave is refused, as a build error at it
+                match self.model.apply_gated(&mut self.eval, request_id, expected, &edits, cancelled, &|ev| fab_model::expect::newly_failing(before.as_deref(), ev)) {
                     Ok((applied, built)) => {
                         let mut fields = vec![
                             ("head", s(applied.head.text())),

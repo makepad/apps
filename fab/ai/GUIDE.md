@@ -80,9 +80,11 @@ An error names `file:line:col: part (Builder): message`. On an exact part, the l
 
 ## Check your work
 
-Every edit answers `built` first: the plate's parts and joints, then what the edit added or changed, sizes in the model frame. Hold it against what was asked (how many parts, each size, the joints) and say what differs before anything else. Section `checks`.
+Every edit answers `built` first: parts, joints, what it added or changed (model frame). Hold it against what was asked (count, sizes, joints); say what differs first. Section `checks`.
 
-Every check answers `check: @pass`, `@fail` or `@not_checked` with `why`, and `not_checked` lists what it left out: tell the person which checks did not run and why. A number comes from a check or `fab.measure`, never from a picture: a render judges shape only. Before you trust a check you wrote, plant a fault with `dry_run` and see it fail.
+Checks answer `check: @pass`, `@fail` or `@not_checked` with `why`; tell the person what did not run. Numbers come from checks or `fab.measure`, never pictures. Plant a fault with `dry_run` before trusting a check you wrote.
+
+Write each number the person states as `m.expect("8 mm hole", hole, {x: 8mm})`; an edit that breaks one is refused. Change one only when they ask, and say so.
 
 `fab.render`, `fab.section`, `fab.measure`, `fab.check_mesh` after each big step; `fab.exact` for an exact body's true volume, area, edges and faces; `fab.check` before you finish. Tune with `set(...)` rather than rebuild; `dry_run: true` builds without committing.
 
@@ -767,6 +769,31 @@ Each check leads with `check`: `@pass` (it ran and holds), `@fail` (it ran and d
 - `fab.joints`, `fab.weave`: fail when a joint or a weave part is not free; `@not_checked` with none. `fab.weave` leaves out the sliced beads unless `as_printed: true`.
 - `fab.measure {what: "thread_fit"}`: passes when the thread fits; `verdict` says how it fails (`tight`, `binds`, `loose`, `mismatch`).
 - `fab.measure {what: "mass"}`: its `base` passes when the part stands on its base as modelled.
+
+### The person's numbers: m.expect
+
+A number the person states is theirs: write it into the script beside the shape, once, in their words, and every build judges it.
+
+```splash
+let plate = m.box({size: [60mm 6mm 40mm] at: [0, 3mm, 0]})
+let hole = m.cylinder({radius: 4mm height: 20mm})
+let holes = for x in [-25mm, -20mm, 20mm, 25mm] { m.cylinder({radius: 1.5mm height: 20mm at: [x 0 15mm]}) }
+let bracket = m.subtract(m.subtract(plate, hole), holes)
+object(bracket)
+m.expect("8 mm hole", hole, {x: 8mm z: 8mm})
+m.expect("4 mounting holes", holes, {count: 4})
+m.expect("spans a 60 mm rail", bracket, {x: {min: 60mm}})
+m.expect("at least 5 mm thick", bracket, {wall: {min: 5mm} at: [0, 6mm, -10mm]})
+m.expect("about 14 cm3", bracket, {volume_mm3: {min: 13000 max: 15000}})
+```
+
+- A name (the person's words), the solid or list of solids it checks (a cut, a hole, a body), and what is wanted: `x y z` (its size in the model frame), `volume_mm3`, `count` (how many solids the list has), `wall` (the thickness straight in from the surface point nearest `at`). Each is a value (lengths within `tol`, default 0.05 mm; a volume within 1%) or `{min max}`.
+- Write the person's numbers only. A number you work out (a clearance, a mass) is checked from the geometry: `fab.measure`, `fab.joints`.
+- Each edit's `built` counts them (`expects: {pass fail not_checked}`) and lists the ones that did not pass with what they saw; `fab.check` lists them all and fails on one that fails.
+- An edit of yours that makes one fail is refused like a build error, at its line, with what it saw: fix the edit. A person's own edits (a drag, the panel, the code) commit, and the failure shows with the part's warnings.
+- Change an expect only when the person asked for that number to change, and say so in your reply: the edit's answer has `expects_changed` with a line for it (``changed the person's check `8 mm hole`: x 8 mm → 10 mm``); repeat that line.
+- Not checked, with why: a field solid's size (read it with `fab.measure`), a drag's or picture's draft (judged when it is built in full), a `wall` point off the surface.
+- Plant a fault: a `dry_run` of an edit that breaks the expect (the hole at 10 mm) must answer it as failing before you trust it.
 
 Report every `@not_checked` and every `not_checked` row with its why: a check that did not run is not a pass. Numbers come from these checks and from `fab.measure`, never from a render, which judges shape only. A check you wrote yourself is trusted once it has failed on purpose: plant the fault with `dry_run` (a size it must catch) and see it fail, then build without it.
 

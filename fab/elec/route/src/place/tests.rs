@@ -27,6 +27,11 @@ impl Rng {
 }
 
 fn board(name: &str) -> Arc<Board> {
+    fixture(name).0
+}
+
+/// A fixture's hand-placed board with its circuit.
+fn fixture(name: &str) -> (Arc<Board>, Arc<fab_elec_circuit::Circuit>) {
     let design = if name == "ledctl" {
         fab_elec_fixtures::ledctl()
     } else {
@@ -39,8 +44,9 @@ fn board(name: &str) -> Arc<Board> {
         fab_elec_lang::evaluate(&sources, &fab_elec_lang::std_libs())
             .unwrap_or_else(|diags| panic!("{name} evaluates: {diags:?}")).design
     };
-    design.units.iter().filter_map(|unit| unit.board.as_ref()).find(|b| !b.placed.is_empty())
-        .unwrap_or_else(|| panic!("{name} contains a hand-placed board")).clone()
+    design.units.iter().find(|unit| unit.board.as_ref().is_some_and(|b| !b.placed.is_empty()))
+        .map(|unit| (unit.board.clone().expect("a board"), unit.circuit.clone()))
+        .unwrap_or_else(|| panic!("{name} contains a hand-placed board"))
 }
 
 /// Two independent LED anode nets give an analytic check on both costs, including same-side
@@ -84,10 +90,10 @@ fn check_fixed_parts(mut board: Board) {
 }
 
 #[test]
-fn problem_and_cost() {
+fn problem_cost_and_legalise() {
     for name in ["ledavr", "ledctl", "tonebox", "handheld", "drum16-placed"] {
         let started = Instant::now();
-        let board = board(name);
+        let (board, circuit) = fixture(name);
         eprintln!("{name} evaluation {:.3}s", started.elapsed().as_secs_f64());
         let problem = PlaceProblem::new(&board, &[]);
         assert_eq!(problem, PlaceProblem::new(&board, &[]), "{name}: deterministic problem build");
@@ -95,6 +101,7 @@ fn problem_and_cost() {
             check_crossing(&board, problem.clone());
             check_fixed_parts((*board).clone());
         }
+        check_legalise(name, &board, &circuit, &problem);
         let mut poses: Vec<_> = problem.movables.iter().map(|m| m.start).collect();
         let mut cost = Cost::new(&problem, &poses);
         let initial = cost.terms();
@@ -233,4 +240,87 @@ fn placement_agrees_with_drc() {
             posed.placed[i].side = board.placed[i].side;
         }
     }
+}
+
+
+/// The movables at `poses` on a copy of the board; `gone` movables are taken off it.
+fn posed(board: &Board, problem: &PlaceProblem, poses: &[Pose], gone: &[usize]) -> Board {
+    let mut posed = board.clone();
+    for (m, pose) in problem.movables.iter().zip(poses) {
+        let p = posed.placed.iter_mut().find(|p| p.id == m.item).expect("a movable is on the board");
+        (p.at, p.rot, p.side) = (pose.at, pose.rot, pose.side);
+    }
+    let gone: Vec<_> = gone.iter().map(|&i| problem.movables[i].item).collect();
+    posed.placed.retain(|p| !gone.contains(&p.id));
+    posed.reindex();
+    posed
+}
+
+/// No courtyard or keepout finding (as DRC), and every movable in the region.
+fn legal(name: &str, case: &str, board: &Board, problem: &PlaceProblem, edge: &[fab_elec_core::CompId]) {
+    use fab_elec_board::placement::{PlacementIndex, Region};
+    let index = PlacementIndex::new(board, None);
+    let pairs: Vec<_> = index.courtyard_pairs().iter().map(|(a, b, _)| format!("{}/{}", a.refdes, b.refdes)).collect();
+    assert!(pairs.is_empty(), "{name} {case}: legal: no courtyards overlap: {pairs:?}");
+    assert!(index.keepout_pairs().is_empty(), "{name} {case}: legal: no body in a keepout");
+    let region = Region::new(board, fab_elec_board::resolve_rules(board, None).edge()).expect("the fixture has an outline");
+    for m in &problem.movables {
+        let Some(p) = board.placed_item(m.item) else { continue };
+        assert!(region.holds(p, p.at, p.rot, p.side, edge.contains(&m.comp)), "{name} {case}: legal: {} sits in the outline, pads clear of the edge", p.refdes);
+    }
+}
+
+/// Identity, jitter, pinning and no room, on one fixture's hand placement.
+fn check_legalise(name: &str, board: &Board, circuit: &fab_elec_circuit::Circuit, problem: &PlaceProblem) {
+    let opts = LegalOpts { edge: edge_parts(circuit), ..LegalOpts::default() };
+    let hand: Vec<_> = problem.movables.iter().map(|m| m.start).collect();
+    let mut poses = hand.clone();
+    assert_eq!(legalise(board, problem, &mut poses, &opts), LegalReport::default(), "{name}: identity: a legal hand placement moves nothing");
+
+    // Every part jittered by up to 2 mm, then legalised: legal, and each part near where it was.
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    let mut jittered = hand.clone();
+    let mut jitter = 0.0;
+    for pose in &mut jittered {
+        let (dx, dy) = (rng.below(4_000_001) as f64 - 2e6, rng.below(4_000_001) as f64 - 2e6);
+        let scale = (2e6 / dx.hypot(dy)).min(1.0);
+        let d = P::new((dx * scale) as i32, (dy * scale) as i32);
+        pose.at = pose.at.add(d);
+        jitter += (d.x as f64).hypot(d.y as f64);
+    }
+    let mut poses = jittered.clone();
+    let report = legalise(board, problem, &mut poses, &opts);
+    assert!(report.unplaced.is_empty(), "{name} jittered: every part finds room: {:?}", report.unplaced);
+    legal(name, "jittered", &posed(board, problem, &poses, &[]), problem, &opts.edge);
+    let moved: f64 = poses.iter().zip(&jittered).map(|(a, b)| (a.at.x as f64 - b.at.x as f64).hypot(a.at.y as f64 - b.at.y as f64)).sum();
+    let n = poses.len() as f64;
+    assert!(moved <= 1.5 * jitter, "{name}: minimal movement: mean move {:.3} mm over 1.5 x mean jitter {:.3} mm", moved / n / 1e6, jitter / n / 1e6);
+    if name != "ledctl" { return }
+
+    // A small part dropped on the largest: unpinned, the small one moves off; pinned, it stays
+    // and the large one makes room.
+    let area = |i: usize| match &problem.movables[i].shape { BodyShape::Courtyard(c) => c.area(), BodyShape::Bounds(_) => 0.0 };
+    let big = (0..hand.len()).max_by(|&a, &b| area(a).total_cmp(&area(b))).expect("movables");
+    let small = (0..hand.len()).filter(|&i| area(i) > 0.0).min_by(|&a, &b| area(a).total_cmp(&area(b))).expect("movables");
+    for pinned in [false, true] {
+        let mut poses = hand.clone();
+        poses[small].at = hand[big].at;
+        let dropped = poses[small];
+        let opts = LegalOpts { pin: if pinned { vec![problem.movables[small].comp] } else { vec![] }, ..opts.clone() };
+        let report = legalise(board, problem, &mut poses, &opts);
+        assert!(report.unplaced.is_empty(), "drop pinned {pinned}: every part finds room");
+        let (stays, moves) = if pinned { (small, big) } else { (big, small) };
+        assert_eq!(poses[stays].at, if pinned { dropped.at } else { hand[big].at }, "drop pinned {pinned}: the {} part stays", if pinned { "pinned" } else { "large" });
+        assert!(report.moved.iter().any(|m| m.0 == moves), "drop pinned {pinned}: the other part moves");
+        legal(name, &format!("drop pinned {pinned}"), &posed(board, problem, &poses, &[]), problem, &opts.edge);
+    }
+
+    // No room: a 20 x 15 mm board holds what fits, legally; the rest is listed.
+    let mut small = board.clone();
+    let at = small.outline_bbox().min;
+    small.outline = vec![fab_elec_core::Contour::rect(at, at.add(P::new(20_000_000, 15_000_000)), 0)];
+    let mut poses = hand.clone();
+    let report = legalise(&small, problem, &mut poses, &opts);
+    assert!(!report.unplaced.is_empty() && report.unplaced.len() < poses.len(), "no room: some parts fit and some do not: {} unplaced", report.unplaced.len());
+    legal(name, "no room", &posed(&small, problem, &poses, &report.unplaced), problem, &opts.edge);
 }

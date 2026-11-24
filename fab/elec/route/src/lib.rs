@@ -18,7 +18,7 @@
 //! - `verify`: the verifier every engine runs on what it adds;
 //! - `check`: the check of a change against a checked board state (the worker's proposal check,
 //!   the organic judge's);
-//! - `problem`: `RouteProblem`, `RNet`, the plan order, the `Autorouter` and `Legaliser` traits;
+//! - `problem`: `RouteProblem`, `RNet`, the plan order, the `Autorouter` trait;
 //! - `grid`: the tiled occupancy grid, its A* and blockers searches, and `lift` to geometry;
 //! - `embed`: the band embedder (E6 2): a drawn reference made legal on its own side of each
 //!   obstacle (`make_legal`) and pulled taut (`tighten`), with octagonal hulls (`Octi`);
@@ -55,7 +55,7 @@ pub mod world;
 
 pub use channel::{route_channel, RouteHandle, RouteInbox, Work, QUEUE_DEPTH};
 pub use gesture::{Gesture, GestureId, GestureKind, GestureSample, Leg, Mode, Posture, Style, WidthRule, Xform};
-pub use problem::{problem, scope_nets, Autorouter, End, Legaliser, RNet, RStack, RouteProblem, Terminal};
+pub use problem::{problem, scope_nets, Autorouter, End, RNet, RStack, RouteProblem, Terminal};
 pub use progress::{JobPhase, NetStatus, Progress, RetryWhy};
 pub use proposal::{
     BlockCause, Blocked, Checked, Collision, Explanation, HeadAnswer, JobId, JobStatus, ProposalId, ProposalSource, RouteEvent,

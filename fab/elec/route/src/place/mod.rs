@@ -3,9 +3,13 @@
 //! this model and use the board's shared placement checks for candidate poses.
 
 mod cost;
+mod free;
+mod legal;
 mod problem;
 
 pub use cost::{Cost, CostTerms};
+pub use free::Free;
+pub use legal::{edge_parts, legalise, LegalOpts, LegalReport};
 pub use problem::{BodyShape, Movable, Obstacle, PNet, PinRef, PlaceProblem, Pose};
 
 #[cfg(test)]

@@ -941,6 +941,8 @@ impl Default for Demos {
 pub struct Session {
     pub model: FabModel,
     pub eval: Evaluator,
+    /// This session owns the build on the bed. The B-rep engine evicts its accepted builds' bodies last.
+    pub holds_bodies: bool,
     /// Where the project is saved, once it is.
     pub path: Option<PathBuf>,
     /// The folder for new projects and exports.
@@ -1684,7 +1686,16 @@ impl Session {
         let mut eval = Evaluator::new(machine);
         // the calibrated filament sets kept (one that cannot be read, fab.colour_read names)
         eval.calibrated = Arc::new(fab_model::colour_sets::load_all(&documents).0);
-        Session { test_mode: false, test_bed: None, marks: Default::default(), picks: Default::default(), volume_bases: BTreeMap::new(), weak_memo: Arc::default(), strength_before: None, tubes_memo: Arc::default(), plan_memo: Arc::default(), orient_was: None, strength_head: None, model: FabModel::new("Untitled"), eval, path: None, documents, last: None, compiled: None, draft: None, serial: 0, params: None, autosaved: autosave::Snapshot::default(), store: None, plate: None, demo: None, thumb: None, thumb_autosaved: false, saved: None, made_waiting: None, made_last: None, plates_rev: 0, demos: Demos::default(), env_for: None, switched: 0, kept: Vec::new(), built_head: None, print_setup: None, support_memo: Default::default(), slices: None, joint_checks: None, by_person: false, outside_edits: BTreeMap::new() }
+        Session { holds_bodies: false, test_mode: false, test_bed: None, marks: Default::default(), picks: Default::default(), volume_bases: BTreeMap::new(), weak_memo: Arc::default(), strength_before: None, tubes_memo: Arc::default(), plan_memo: Arc::default(), orient_was: None, strength_head: None, model: FabModel::new("Untitled"), eval, path: None, documents, last: None, compiled: None, draft: None, serial: 0, params: None, autosaved: autosave::Snapshot::default(), store: None, plate: None, demo: None, thumb: None, thumb_autosaved: false, saved: None, made_waiting: None, made_last: None, plates_rev: 0, demos: Demos::default(), env_for: None, switched: 0, kept: Vec::new(), built_head: None, print_setup: None, support_memo: Default::default(), slices: None, joint_checks: None, by_person: false, outside_edits: BTreeMap::new() }
+    }
+
+    /// The accepted build's meshes stay in this session's evaluator; the bed's also tells the
+    /// process's B-rep engine, which every session shares.
+    fn keep_bodies(&mut self) {
+        self.eval.keep_meshes(self.compiled.as_deref());
+        if self.holds_bodies {
+            fab_model::eval::keep_exact_bodies(self.compiled.as_deref());
+        }
     }
 
     fn keep(&mut self, c: Compiled, ev: Evaluated) -> (Arc<Compiled>, Arc<Evaluated>) {
@@ -1693,6 +1704,7 @@ impl Session {
         self.last = Some(ev.clone());
         self.draft = None;
         self.built_head = Some(self.model.head().content);
+        self.keep_bodies();
         (c, ev)
     }
 
@@ -2553,6 +2565,7 @@ impl Session {
                 self.compiled = Some(c);
                 self.last = Some(ev.clone());
                 self.built_head = Some(self.model.head().content);
+                self.keep_bodies();
                 Ok(ev)
             }
             None => self.rebuild(),
@@ -2608,6 +2621,7 @@ impl Session {
                 };
                 let (compiled, last, built_head, mapped, inspected) = was;
                 (self.compiled, self.last, self.built_head, self.eval.mapped) = (compiled, last, built_head, mapped);
+                self.keep_bodies();
                 self.eval.put_back(inspected);
                 if let Some(at) = kept {
                     self.kept.insert(at.min(self.kept.len()), doc);

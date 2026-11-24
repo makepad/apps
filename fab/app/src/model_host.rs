@@ -1635,6 +1635,7 @@ impl HostState {
     fn init(&mut self) {
         let machine = crate::print::CheckSetup::fab_defaults().machine().expect("Fab defaults have a valid machine");
         let mut session = Session::new(machine, documents_dir());
+        session.holds_bodies = true;
         session.model.set_steps(self.steps.clone(), self.logged.clone());
         // The scripts' standard env: a case script reads its board whether or not the
         // Electronics workspace has started (that host replaces the env with its own boards),

@@ -61,6 +61,48 @@ fn code_tabs_list_the_plate_then_placed_scripts_then_their_paint_files() {
 }
 
 #[test]
+fn the_bed_keeps_its_exact_bodies_through_previews_and_thumbnails() {
+    let mut bed = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    bed.holds_bodies = true;
+    let file = "bars.cad.splash";
+    let bars = "let width = param(2mm, min: 1mm, max: 5mm)
+let bars = for i in 1..12 {
+    m.brep.box({size: [width, i * 1mm, 3mm] at: [i * 7mm, 0, 0]})
+}
+object(bars, name: \"Bars\")
+";
+    bed.model = FabModel::with_script("Bars", file, &format!("{PRELUDE}{bars}"));
+    bed.rebuild().expect("the committed bars build");
+    let head = bed.compiled.clone().unwrap();
+    let original = [Change::Param { instance: "bars".into(), name: "width".into(), value: None }];
+    let kept = |session: &Session| session.model.bodies_built(&original, &head);
+    assert!(kept(&bed), "every committed box and placement starts in the engine");
+
+    // Each width builds eleven different boxes, each with a nonidentity placement.
+    let keys = |c: &Compiled| fab_model::eval::exact_keys(c, &head).expect("the bars are all exact");
+    let mut versions: std::collections::HashSet<_> = keys(&head).into_iter().collect();
+    for width in [3.0, 4.0] {
+        let (draft, _, _) = bed.preview_param("bars/width", &PValue::Num(width), None).expect("the parameter draft builds");
+        versions.extend(keys(&draft));
+    }
+    assert!(versions.len() > 64, "the three widths must exceed the distinct-body budget");
+    assert!(kept(&bed), "the parameter drafts must leave every committed step built");
+
+    let tile = |width| format!("{PRELUDE}let tile = m.brep.box({{size: [{width}mm 2mm 1mm]}})\nobject(tile)\n");
+    bed.preview_source(file, &tile(13), None).expect("the source preview builds").expect("the source differs");
+    let mut painter = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    painter.model = FabModel::with_script("Tile", "tile.cad.splash", &tile(14));
+    painter.rebuild().expect("the thumbnail builds");
+    assert!(kept(&bed), "an unflagged preview must leave the bed protected at the next eviction");
+
+    // Force another eviction after the painter has accepted its own build.
+    painter.preview_source("tile.cad.splash", &tile(15), None).expect("the fresh box builds").expect("the source differs");
+    let survived = kept(&bed);
+    fab_model::eval::keep_exact_bodies(None);
+    assert!(survived, "accepting a thumbnail must leave every step of the bed's build protected");
+}
+
+#[test]
 fn project_tab_previews_commits_replaces_and_reports_parse_lines() {
     let mut session = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
     let script = "use mod.model.*\nuse mod.fab.*\nlet m = mod.model\nlet cube = m.box({size: [10mm 10mm 10mm]})\nobject(cube)\n";

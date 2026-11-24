@@ -42,6 +42,7 @@ pub mod gesture;
 pub mod grid;
 pub mod head;
 pub mod organic;
+pub mod place;
 pub mod problem;
 pub mod progress;
 pub mod proposal;

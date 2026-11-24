@@ -39,6 +39,8 @@ use crate::connect::{pieces, ConnItem, Connectivity};
 use crate::geom::Copper;
 use crate::index::{piece_clearance, PKey, Piece, PieceIndex, PieceKind};
 use crate::ops::BoardDelta;
+use crate::placement::PlacementIndex;
+pub use crate::placement::bands_overlap;
 use crate::rules::{RuleMatrix, RuleRef};
 use crate::text::{footprint_text, text_bound, text_strokes};
 use crate::zone::{class_of, TileKey, ZoneFill};
@@ -1227,7 +1229,7 @@ pub fn drc(
         }
     }
 
-    board_checks(board, rules, &keepouts, scope, region, &mut out);
+    board_checks(board, rules, keepouts, scope, region, &mut out);
     connectivity_checks(board, conn, &mut out);
     let zone_polys = |zone: ItemId| {
         pcs.iter().filter_map(move |c| match (c.item, &c.shape) {
@@ -1496,7 +1498,7 @@ pub fn drc_indexed(
         }
     }
 
-    board_checks(board, rules, &board_keepouts(board), scope, region, &mut out);
+    board_checks(board, rules, board_keepouts(board), scope, region, &mut out);
     connectivity_checks(board, conn, &mut out);
     let zone_polys = |zone: ItemId| {
         index.pieces(zone).filter_map(|piece| piece.copper()).filter_map(|c| match &c.shape {
@@ -1584,9 +1586,9 @@ fn ordered_sels(a: PieceSel, b: PieceSel) -> (PieceSel, PieceSel) {
 }
 
 // Owner, area, copper layers, what it forbids, the side of a footprint's keepout, the height band.
-type DrcKeepout = (ItemId, Shape, LayerSet, Forbid, Option<Side>, Option<(Nm, Nm)>);
+pub(crate) type DrcKeepout = (ItemId, Shape, LayerSet, Forbid, Option<Side>, Option<(Nm, Nm)>);
 
-const KEEPOUT_MESSAGE: &str = "inside a keepout that forbids it";
+pub(crate) const KEEPOUT_MESSAGE: &str = "inside a keepout that forbids it";
 
 /// Does a keepout with height band `z` catch copper? Copper lies on the board surface, so a band
 /// that starts above it (a light pipe's) forbids bodies only. `None` is every height.
@@ -1594,16 +1596,7 @@ pub fn reaches_copper(z: Option<(Nm, Nm)>) -> bool {
     z.map_or(true, |(lo, _)| lo <= 0)
 }
 
-/// Do two height bands overlap with positive length? A missing band is every height, so an
-/// unknown body or an unbounded keepout never hides a breach.
-pub fn bands_overlap(a: Option<(Nm, Nm)>, b: Option<(Nm, Nm)>) -> bool {
-    match (a, b) {
-        (Some((a0, a1)), Some((b0, b1))) => a0.max(b0) < a1.min(b1),
-        _ => true,
-    }
-}
-
-fn board_keepouts(board: &Board) -> Vec<DrcKeepout> {
+pub(crate) fn board_keepouts(board: &Board) -> Vec<DrcKeepout> {
     let mut keepouts: Vec<_> = board
         .keepouts
         .iter()
@@ -1626,7 +1619,7 @@ fn board_keepouts(board: &Board) -> Vec<DrcKeepout> {
 fn board_checks(
     board: &Board,
     rules: &RuleMatrix,
-    keepouts: &[DrcKeepout],
+    keepouts: Vec<DrcKeepout>,
     scope: Option<BBox>,
     region: Option<BBox>,
     out: &mut Vec<Violation>,
@@ -1634,82 +1627,15 @@ fn board_checks(
     silk_checks(board, rules, scope, region, out);
     let in_scope = |b: &BBox| scope.is_none_or_box(b);
     let at_ok = |p: P| in_region(region, p);
-    // Nonempty courtyards in board coordinates, indexed for both placement checks.
-    let courtyards: Vec<_> = board
-        .placed
-        .iter()
-        .filter_map(|p| {
-            // The placement box contains the courtyard, so rejecting it cannot discard an in-scope courtyard.
-            if p.footprint.courtyard.is_empty() || !in_scope(&p.bbox()) {
-                return None;
-            }
-            let Shape::Poly(area) = p.shape_to_board(&Shape::Poly(p.footprint.courtyard.clone())) else { return None };
-            let bb = area.bbox();
-            (!area.is_empty() && in_scope(&bb)).then_some((p, area, bb))
-        })
-        .collect();
-    let courtyard_index = Index::build(courtyards.iter().enumerate().map(|(i, (_, _, bb))| (*bb, i as u32)).collect());
-
-    // Keepouts that forbid other footprints on their side use positive courtyard area, and a
-    // positive overlap of the body's height band with the keepout's.
-    let mut pairs: Vec<(Sel, Sel, P, String)> = Vec::new();
-    for (owner, area, layers, forbid, side, z) in keepouts {
-        if !forbid.has(Forbid::FOOTPRINTS) {
-            continue;
-        }
-        let Shape::Poly(area) = area else { continue };
-        courtyard_index.query(area.bbox(), |_, j| {
-            let (p, courtyard, _) = &courtyards[j as usize];
-            let same_side = side.map_or_else(
-                || layers.has(if p.side == Side::Top { LayerId::F_CU } else { LayerId::B_CU }),
-                |s| s == p.side,
-            );
-            if p.id != *owner && same_side && bands_overlap(*z, p.body_z) {
-                let overlap = courtyard.intersection(area);
-                if !overlap.is_empty() && overlap.area() > 0.0 {
-                    let message = match (p.body_z, *z) {
-                        (Some((b0, b1)), Some((k0, k1))) => format!(
-                            "body {}-{} mm high reaches into the keepout's {}-{} mm band",
-                            mm3(b0),
-                            mm3(b1),
-                            mm3(k0),
-                            mm3(k1)
-                        ),
-                        _ => KEEPOUT_MESSAGE.into(),
-                    };
-                    pairs.push((Sel::Item(board.unit, p.id), Sel::Item(board.unit, *owner), overlap.bbox().center(), message));
-                }
-            }
-            ControlFlow::Continue(())
-        });
-    }
-    pairs.sort();
-    pairs.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
-    for (sx, sy, at, message) in pairs {
+    let placement = PlacementIndex::with_keepouts(board, scope, keepouts);
+    for (part, owner, at, message) in placement.keepout_pairs() {
         if at_ok(at) {
+            let sx = Sel::Item(board.unit, part);
+            let sy = Sel::Item(board.unit, owner);
             out.push(keepout_violation(board, rules, &sx, &sy, at, message));
         }
     }
-
-    // Same-side courtyard overlaps; touching edges alone are legal.
-    let mut pairs = Vec::new();
-    for (i, (a, area, bb)) in courtyards.iter().enumerate() {
-        courtyard_index.query(*bb, |_, j| {
-            let j = j as usize;
-            let (b, other, _) = &courtyards[j];
-            if j > i && a.side == b.side {
-                let overlap = area.intersection(other);
-                if !overlap.is_empty() && overlap.area() > 0.0 {
-                    let (a, b) = if a.id <= b.id { (*a, *b) } else { (*b, *a) };
-                    pairs.push((a, b, overlap.bbox().center()));
-                }
-            }
-            ControlFlow::Continue(())
-        });
-    }
-    pairs.sort_by_key(|(a, b, at)| (a.id, b.id, *at));
-    pairs.dedup_by_key(|(a, b, _)| (a.id, b.id));
-    for (a, b, at) in pairs {
+    for (a, b, at) in placement.courtyard_pairs() {
         if at_ok(at) {
             out.push(courtyard_violation(board, a, b, at));
         }
@@ -2138,11 +2064,11 @@ fn limit_hint(rules: &RuleMatrix, rule: RuleRef, hint: &str) -> String {
     }
 }
 
-fn mm3(v: Nm) -> String {
+pub(crate) fn mm3(v: Nm) -> String {
     format!("{:.3}", v as f64 / 1e6)
 }
 
-trait ScopeBox {
+pub(crate) trait ScopeBox {
     fn is_none_or_box(&self, b: &BBox) -> bool;
 }
 

@@ -910,6 +910,8 @@ pub fn drc(
     let mut pairs: Vec<(&Sel, &Sel)> = Vec::new();
     let mut pair_gap_pairs: Vec<(&Sel, &Sel)> = Vec::new();
     for (i, a) in pcs.iter().enumerate() {
+        // Gives the host's pool a turn when due: a large board's full check ran for seconds.
+        fab_elec_core::pace::pace();
         let ab = boxes[i];
         if !in_scope(&ab) {
             continue;
@@ -937,6 +939,7 @@ pub fn drc(
     pairs.sort();
     pairs.dedup();
     for (sx, sy) in pairs {
+        fab_elec_core::pace::pace();
         // the worst piece pair of the two items decides the finding; pieces further apart than
         // any clearance cannot be closer than theirs
         let mut worst: Option<PairFault> = None;
@@ -964,6 +967,7 @@ pub fn drc(
     pair_gap_pairs.sort();
     pair_gap_pairs.dedup();
     for (sx, sy) in pair_gap_pairs {
+        fab_elec_core::pace::pace();
         // All segments choose the same worst fault in full and regional runs.
         let mut worst: Option<PairFault> = None;
         for &i in &by_sel[sx] {
@@ -1016,6 +1020,7 @@ pub fn drc(
     edge_items.sort();
     edge_items.dedup();
     for s in edge_items {
+        fab_elec_core::pace::pace();
         let mut worst: Option<(Nm, P)> = None;
         for &i in &by_sel[s] {
             if let Some(g) = piece_edge(&pcs[i], boxes[i]) {
@@ -1047,6 +1052,7 @@ pub fn drc(
     let copper = board.copper_set();
     let mut via_in_pad_pairs = Vec::new();
     for (i, (item, shape, _)) in drills.iter().enumerate() {
+        fab_elec_core::pace::pace();
         let ConnItem::Via(id) = item else { continue };
         let bb = drill_boxes[i];
         if !in_scope(&bb) {
@@ -1079,6 +1085,7 @@ pub fn drc(
     // copper clearance from another item's drilled hole
     let mut pairs: Vec<(&Sel, &Sel)> = Vec::new();
     for (i, c) in pcs.iter().enumerate() {
+        fab_elec_core::pace::pace();
         let cb = boxes[i];
         if !in_scope(&cb) {
             continue;
@@ -1100,6 +1107,7 @@ pub fn drc(
     pairs.sort();
     pairs.dedup();
     for (sx, sy) in pairs {
+        fab_elec_core::pace::pace();
         // Check every piece in both directions so a delta chooses the same worst as a full run.
         let mut worst: Option<PairFault> = None;
         for (copper_sel, drill_sel) in [(sx, sy), (sy, sx)] {
@@ -1130,6 +1138,7 @@ pub fn drc(
     // spacing between drilled holes
     let mut pairs: Vec<(&Sel, &Sel, PairFault)> = Vec::new();
     for (i, (item, circle, _)) in drills.iter().enumerate() {
+        fab_elec_core::pace::pace();
         let ab = circle.bbox();
         if !in_scope(&ab) {
             continue;
@@ -1168,6 +1177,7 @@ pub fn drc(
     let keepout_index = Index::build(keepout_boxes.iter().enumerate().map(|(i, b)| (*b, i as u32)).collect());
     let mut pairs: Vec<(&Sel, &Sel)> = Vec::new();
     for (i, c) in pcs.iter().enumerate() {
+        fab_elec_core::pace::pace();
         let cb = boxes[i];
         if !in_scope(&cb) {
             continue;
@@ -1188,6 +1198,7 @@ pub fn drc(
     pairs.sort();
     pairs.dedup();
     for (sx, sy) in pairs {
+        fab_elec_core::pace::pace();
         // All pieces and owned keepouts choose the same fault in a full or delta run.
         let mut worst: Option<PairFault> = None;
         for &i in &by_sel[sx] {
@@ -1264,6 +1275,7 @@ pub fn drc_indexed(
     let mut keepout_pairs = BTreeSet::new();
 
     visit_index(index, scope, |piece| {
+        fab_elec_core::pace::pace();
         if let Some(a) = active_copper(piece, &stale) {
             let sa = PieceSel::new(board, a.item);
             index.query(a.layer, piece.bbox.inflate(max_c.max(1)), |other| {
@@ -1349,6 +1361,7 @@ pub fn drc_indexed(
 
     let mut out = Vec::new();
     for (sx, sy) in clearance_pairs {
+        fab_elec_core::pace::pace();
         let mut worst: Option<PairFault> = None;
         for (pa, a) in sx.copper(index, board, &stale) {
             let reach = pa.bbox.inflate(max_c);
@@ -1371,6 +1384,7 @@ pub fn drc_indexed(
     }
 
     for (sx, sy) in pair_gap_pairs {
+        fab_elec_core::pace::pace();
         let mut worst: Option<PairFault> = None;
         for (pa, a) in sx.copper(index, board, &stale) {
             for (pb, b) in sy.copper(index, board, &stale) {
@@ -1389,6 +1403,7 @@ pub fn drc_indexed(
     }
 
     for sel in edge_items {
+        fab_elec_core::pace::pace();
         let mut worst: Option<(Nm, P)> = None;
         for (piece, c) in sel.copper(index, board, &stale) {
             let cb = piece.bbox;
@@ -1412,6 +1427,7 @@ pub fn drc_indexed(
     }
 
     for (sx, sy) in hole_pairs {
+        fab_elec_core::pace::pace();
         let mut worst: Option<PairFault> = None;
         for (copper_sel, drill_sel) in [(&sx, &sy), (&sy, &sx)] {
             for (copper_piece, c) in copper_sel.copper(index, board, &stale) {

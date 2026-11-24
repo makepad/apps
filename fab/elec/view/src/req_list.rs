@@ -92,10 +92,12 @@ script_mod! {
                 }
                 waiver := View{width: Fill height: Fill flow: Right align: Align{y: 0.5} spacing: 4 visible: false
                     why := Line{width: Fill height: Fill a11y: {label_for: @reason}}
-                    Tip{text: "Enter to waive, Escape to cancel" reason := Field{empty_text: "Reason"}}
+                    reason_tip := Tip{reason := Field{empty_text: "Reason (Enter to waive)"}}
                 }
                 Tip{text: "Measure: run the bench or open the Slicer" measure := Press{text: "Measure" visible: false}}
                 Tip{text: "Waive: count it as met for your reason" waive := Press{text: "Waive"}}
+                Tip{text: "Accept: waive it for the proposed reason" accept := Press{text: "Accept" visible: false}}
+                Tip{text: "Decline: take the proposal out" decline := Press{text: "Decline" visible: false}}
                 Tip{text: "Unwaive: judge this requirement again" unwaive := Press{text: "Unwaive" visible: false}}
                 menu := Popover{
                     width: 25 height: 23 trigger: mod.widgets.Manual
@@ -179,10 +181,13 @@ impl Template {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 struct RowControls {
     name: String,
     waived: bool,
+    /// A met row has nothing to waive: it offers no Waive.
+    passing: bool,
+    proposed: Option<String>,
     measure: Option<ReqAction>,
 }
 
@@ -194,12 +199,24 @@ impl RowControls {
             (Status::Unknown(_), Evidence::Print) => Some(ReqAction::Slicer),
             _ => None,
         };
-        Self { name: row.name.clone(), waived: matches!(row.status, Status::Waived { .. }), measure }
+        Self {
+            name: row.name.clone(), waived: matches!(row.status, Status::Waived { .. }), passing: row.status == Status::Pass,
+            proposed: row.proposed.clone(), measure,
+        }
+    }
+
+    fn offers_waive(&self) -> bool { !self.waived && !self.passing && self.proposed.is_none() }
+
+    fn accept(&self) -> Option<ReqAction> {
+        self.proposed.as_deref().map(|reason| self.waiver(reason))
+    }
+
+    fn unwaive(&self) -> ReqAction {
+        ReqAction::run("elec.req.unwaive", vec![("name".into(), self.name.clone())])
     }
 
     fn waiver(&self, reason: &str) -> ReqAction {
         let mut args = vec![("name".into(), self.name.clone())];
-        if self.waived { return ReqAction::run("elec.req.unwaive", args); }
         args.push(("reason".into(), reason.into()));
         ReqAction::run("elec.req.waive", args)
     }
@@ -212,7 +229,7 @@ impl RowControls {
 fn header(report: &Report) -> String {
     let (met, total) = report.met_count();
     let mut text = format!("{met} of {total} met");
-    for (n, status) in [(report.fail, "failing"), (report.unknown, "unknown"), (report.waived, "waived")] {
+    for (n, status) in [(report.fail, "failing"), (report.unknown, "unknown"), (report.waived, "waived"), (report.proposed, "proposed")] {
         if n > 0 {
             use std::fmt::Write;
             write!(text, ", {n} {status}").unwrap();
@@ -249,6 +266,9 @@ impl RowText {
                 Ink::Muted
             }
         };
+        if let Some(reason) = &row.proposed {
+            detail.push_str(&format!(" · proposed waiver: {reason}"));
+        }
         if row.stale && !matches!(&row.status, Status::Unknown(why) if why.starts_with("stale:")) {
             detail.push_str(" · stale");
         }
@@ -310,11 +330,16 @@ impl ReqItem {
         self.focus_reason = edit;
         self.view.widget(cx, ids!(summary)).set_visible(cx, !edit);
         self.view.widget(cx, ids!(waiver)).set_visible(cx, edit);
-        self.view.button(cx, ids!(waive)).set_visible(cx, !edit && !self.controls.waived);
+        self.view.button(cx, ids!(waive)).set_visible(cx, !edit && self.controls.offers_waive());
+        let proposal = !edit && !self.controls.waived && self.controls.proposed.is_some();
+        self.view.button(cx, ids!(accept)).set_visible(cx, proposal);
+        self.view.button(cx, ids!(decline)).set_visible(cx, proposal);
         self.view.button(cx, ids!(unwaive)).set_visible(cx, !edit && self.controls.waived);
         self.view.button(cx, ids!(measure)).set_visible(cx, !edit && self.controls.measure.is_some());
         if edit {
-            self.view.label(cx, ids!(why)).set_text(cx, &format!("Why {} is waived", self.controls.name));
+            let why = format!("Why {} is waived", self.controls.name);
+            self.view.label(cx, ids!(why)).set_text(cx, &why);
+            self.view.tip(cx, ids!(reason_tip)).set_text(&why);
             let reason = self.view.text_input(cx, ids!(reason));
             reason.set_text(cx, "");
         }
@@ -341,7 +366,7 @@ impl Widget for ReqItem {
             _ => {}
         }
         if self.over != was_over || matches!(event, Event::KeyFocus(_)) || menu.opened(&actions) || menu.closed(&actions) {
-            let focused = self.key_focus(cx) || [ids!(waive), ids!(unwaive), ids!(measure), ids!(reason), ids!(more)]
+            let focused = self.key_focus(cx) || [ids!(waive), ids!(unwaive), ids!(accept), ids!(decline), ids!(measure), ids!(reason), ids!(more)]
                 .into_iter().any(|id| self.view.widget(cx, id).key_focus(cx));
             self.view.widget(cx, ids!(more)).set_visible(cx, self.over || focused || menu.is_open());
         }
@@ -362,8 +387,10 @@ impl Widget for ReqItem {
             } else if self.editing {
                 reason.returned(&actions).filter(|(reason, _)| !reason.trim().is_empty())
                     .map(|(reason, _)| self.controls.waiver(&reason))
-            } else if self.view.button(cx, ids!(unwaive)).clicked(&actions) {
-                Some(self.controls.waiver(""))
+            } else if self.view.button(cx, ids!(accept)).clicked(&actions) {
+                self.controls.accept()
+            } else if self.view.button(cx, ids!(decline)).clicked(&actions) || self.view.button(cx, ids!(unwaive)).clicked(&actions) {
+                Some(self.controls.unwaive())
             } else if self.view.button(cx, ids!(measure)).clicked(&actions) {
                 self.controls.measure.clone()
             } else { None };
@@ -648,7 +675,7 @@ impl Widget for ReqList {
                 let (text, controls) = &self.rows[i];
                 let Some(item) = list.item(cx, LiveId(i as u64), id!(Row)) else { continue };
                 if let Some(mut row) = item.borrow_mut::<ReqItem>() {
-                    if row.controls.name != controls.name || row.controls.waived != controls.waived || row.controls.measure != controls.measure {
+                    if row.controls != *controls {
                         if row.controls.name != controls.name { row.view.popover(cx, ids!(menu)).close(cx); }
                         row.controls = controls.clone();
                         row.edit_reason(cx, false);
@@ -694,7 +721,8 @@ require("case clears", case("ledctl").fits)
 require("two layers", board("ledctl").layers, {max: 2})
 require("under 40 g", print.filament, {max: 40g})
 require("starts up", bench("bringup"))
-waive("two layers", "prototype stackup")"#;
+waive("two layers", "prototype stackup")
+propose_waiver("DRC clean", "prototype run")"#;
         let doc = DocId(3);
         let (req, mistakes) = read(doc, text);
         assert!(mistakes.is_empty(), "the example requirements must parse: {mistakes:?}");
@@ -718,11 +746,11 @@ waive("two layers", "prototype stackup")"#;
             at: (1..=6).map(|line| (Arc::from("ledctl.req.splash"), line)).collect(),
             mistakes: Vec::new(),
         };
-        assert_eq!(header(&shown.report), "2 of 6 met, 1 failing, 3 unknown, 1 waived", "only pass and waived count as met");
+        assert_eq!(header(&shown.report), "2 of 6 met, 1 failing, 3 unknown, 1 waived, 1 proposed", "the header counts the proposal separately and the proposed failure still fails");
         assert_eq!(header(&Report::default()), "0 of 0 met", "the header omits zero status counts");
         let expected = [
             ("fits the case", "50 x 30 mm, max 60 x 40 mm", "board outline · ledctl.req.splash:1", Ink::Ok, Ink::Ok),
-            ("DRC clean", "2, max 0", "checks · ledctl.req.splash:2", Ink::Error, Ink::Error),
+            ("DRC clean", "2, max 0", "checks · proposed waiver: prototype run · ledctl.req.splash:2", Ink::Error, Ink::Error),
             ("case clears", "holds", "case checks · the case checks have not run on ledctl yet · case checks run on each plate build · ledctl.req.splash:3", Ink::Warning, Ink::Warning),
             ("two layers", "4, max 2", "board · waived: prototype stackup · ledctl.req.splash:4", Ink::Muted, Ink::Muted),
             ("under 40 g", "35 g, max 40 g", "slice · stale: the plate changed since the slice · ledctl.req.splash:5", Ink::Warning, Ink::Dim),
@@ -769,9 +797,14 @@ waive("two layers", "prototype stackup")"#;
             assert_eq!(controls.remove(), catalog("elec.req.remove", &[("name", name)]), "{name}'s menu removes that row");
             if name == "two layers" {
                 assert!(controls.waived, "a waived row offers Unwaive in place of Waive");
-                assert_eq!(controls.waiver(""), catalog("elec.req.unwaive", &[("name", name)]), "Unwaive names the waived row");
+                assert_eq!(controls.unwaive(), catalog("elec.req.unwaive", &[("name", name)]), "Unwaive names the waived row");
+            } else if name == "DRC clean" {
+                assert!(!controls.offers_waive(), "the proposed row offers no Waive");
+                assert_eq!(controls.accept(), Some(catalog("elec.req.waive", &[("name", name), ("reason", "prototype run")])),
+                    "Accept grants the waiver with exactly its proposed reason");
+                assert_eq!(controls.unwaive(), catalog("elec.req.unwaive", &[("name", name)]), "Decline removes the proposal by name");
             } else {
-                assert!(!controls.waived, "{name} offers Waive with a reason");
+                assert_eq!(controls.offers_waive(), row.status != Status::Pass, "{name} offers Waive with a reason unless it is met");
                 assert_eq!(controls.waiver("prototype"), catalog("elec.req.waive", &[("name", name), ("reason", "prototype")]),
                     "{name} sends the person's reason");
             }

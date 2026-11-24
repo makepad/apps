@@ -525,6 +525,9 @@ pub struct ElecHost {
     case_check_rx: ToUIReceiver<CaseChecked>,
     /// The requirements' judging on the pool (`judge_requirements`): latest wins.
     req_task: Option<TaskHandle<()>>,
+    /// Every document starts at the load's initial revision. Adding its presence advances it
+    /// once, even if an undo has already taken it back out by the time the caller reads its reply.
+    doc_load_rev: u64,
     /// Replaced with each judging, so an older report never lands after a newer one.
     req_rx: ToUIReceiver<Option<fab_elec_view::ReqShown>>,
     /// What only the app knows for the requirements: the newest case run asked for and the
@@ -920,8 +923,8 @@ struct TextDone {
     rev: u64,
     lines: Vec<std::ops::Range<usize>>,
     compiled: Result<(), String>,
-    /// The document's id, where a refusal's mistake may be.
-    id: fab_elec_core::DocId,
+    /// The existing document's id, where a refusal's mistake may be. A new document has no prior id.
+    id: Option<fab_elec_core::DocId>,
     /// A circuit, blocks, bench or part document's change, committed only once it evaluates
     /// (`Driver::checked_text`): the text it makes, where its mistake is when it is refused.
     /// None for firmware, checked by its build.
@@ -1073,6 +1076,7 @@ impl ElecHost {
             case_check_task: None,
             case_check_rx: ToUIReceiver::default(),
             req_task: None,
+            doc_load_rev: 0,
             req_rx: ToUIReceiver::default(),
             req_app: Default::default(),
             req_benches: Vec::new(),
@@ -1774,6 +1778,7 @@ impl ElecHost {
             match message {
                 Drained::Snapshot { snap, first } => {
                     if first {
+                        self.doc_load_rev = snap.docs.as_ref().and_then(|d| d.texts.first()).map_or(0, |d| d.rev);
                         log!("electronics: the engine's first snapshot {:.0} ms after the host started", (Cx::monotonic_now() - self.started) * 1e3);
                         if let Some((mut edit, before)) = self.edit_pending.take() {
                             let changes = before.map(|before| fab_elec_view::live::edit_diff::design_changes(&before, &snap.design, &edit.lines)).unwrap_or_default();
@@ -2490,6 +2495,8 @@ impl ElecHost {
                 return;
             }
             let Some(next) = self.held_calls.front() else { return };
+            // A call queued behind the first Add must see the newly committed document.
+            if self.engine_calls.iter().any(|c| c.name == fab_elec_host::req_actions::REQ_ADD.name) { return; }
             if next.bed != self.bed {
                 let held = self.held_calls.pop_front().expect("a front call");
                 self.refuse_form(cx, held.call, add_form(held.name, held.by, &held.args), "another plate went on the bed while the call waited: nothing was applied".into());
@@ -2607,10 +2614,18 @@ impl ElecHost {
                 let docs = snap.docs.clone().unwrap_or_default();
                 let person = !matches!(held.by, By::Ai { .. });
                 match fab_elec_host::req_actions::req_edit(&docs, held.name, &held.args, person) {
-                    Ok((doc, rev, text)) => {
+                    Ok(fab_elec_host::req_actions::ReqEdit::Text { doc, rev, text }) => {
                         held.text = Some(TextAsk { doc, rev, change: fab_elec_host::doc_actions::TextChange::Whole(text) });
                         let snap = snap.clone();
                         self.text_call(cx, held, &snap);
+                    }
+                    Ok(fab_elec_host::req_actions::ReqEdit::New { doc, text }) => {
+                        let lines = vec![0..text.lines().count()];
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        self.driver.docs(vec![DocSet::Add { name: doc.clone(), text: text.into() }], format!("Add {doc}"), held.by, tx);
+                        let text = TextDone { form_name: add_form(held.name, held.by, &held.args).map(str::to_owned),
+                            doc, rev: self.doc_load_rev, lines, compiled: Ok(()), id: None, evaluated: None };
+                        self.engine_calls.push(EngineCall { call: held.call, name: held.name, rx, text: Some(text), scope: None, before: None });
                     }
                     Err(why) => self.refuse_form(cx, held.call, add_form(held.name, held.by, &held.args), why),
                 }
@@ -2745,7 +2760,7 @@ impl ElecHost {
                     self.driver.text(check.doc, check.rev, vec![checked.edit], label, check.by, tx);
                 }
                 let text = TextDone {
-                    form_name: check.form_name, doc: check.name, rev: check.rev, lines: checked.lines, compiled: checked.compiled, id: check.doc, evaluated: checked.evaluated,
+                    form_name: check.form_name, doc: check.name, rev: check.rev, lines: checked.lines, compiled: checked.compiled, id: Some(check.doc), evaluated: checked.evaluated,
                 };
                 self.engine_calls.push(EngineCall { call: check.call, name: ELEC_TEXT, rx, text: Some(text), scope: None, before });
             }
@@ -2941,16 +2956,20 @@ impl ElecHost {
                         });
                     }
                     use fab_ai::out;
-                    // A build of the new text replaces the running image, which starts the run over;
-                    // an evaluated document's change moves the run as typing it does.
-                    let firmware_built = text.evaluated.is_none() && text.compiled.is_ok();
-                    let (state, effect) = self.take_effect(if firmware_built { CircuitChange::Structure } else { circuit });
-                    let take = out::obj(vec![("state", out::name(state)), ("effect", out::name(effect))]);
                     let lines = text.lines.iter().map(|lines| out::line(out::arr([out::int(lines.start + 1), out::int(lines.end)])));
                     let mut fields = vec![
                         ("seq", out::int(seq)), ("label", out::s(label)), ("doc", out::s(text.doc)), ("rev", out::int(text.rev + 1)),
                         ("lines", out::arr(lines)),
                     ];
+                    if text.id.is_none() {
+                        self.answer_edit(call, seq, fields, before);
+                        continue;
+                    }
+                    // A build of the new text replaces the running image, which starts the run over;
+                    // an evaluated document's change moves the run as typing it does.
+                    let firmware_built = text.evaluated.is_none() && text.compiled.is_ok();
+                    let (state, effect) = self.take_effect(if firmware_built { CircuitChange::Structure } else { circuit });
+                    let take = out::obj(vec![("state", out::name(state)), ("effect", out::name(effect))]);
                     if text.evaluated.is_some() {
                         fields.push(("evaluated", out::flag(true)));
                         if !made.is_empty() {
@@ -3057,11 +3076,11 @@ impl ElecHost {
         let message = refusal.text.strip_prefix(fab_elec_host::MISTAKE).unwrap_or(&refusal.text);
         let mut row = Vec::new();
         if let Some(&Sel::Source { doc, start, .. }) = refusal.site.as_ref() {
-            let other = (doc != text.id).then(|| self.driver.snap().and_then(|snap| snap.docs.as_ref()
+            let other = (Some(doc) != text.id).then(|| self.driver.snap().and_then(|snap| snap.docs.as_ref()
                 .and_then(|docs| docs.texts.iter().find(|held| held.doc == doc).map(|held| (held.name.clone(), held.text.clone()))))).flatten();
             let located = match other {
                 Some((name, held)) => Some((name, line_col(&held, start as usize))),
-                None if doc == text.id => text.evaluated.as_ref().map(|new| (text.doc.clone(), line_col(new, start as usize))),
+                None if Some(doc) == text.id => text.evaluated.as_ref().map(|new| (text.doc.clone(), line_col(new, start as usize))),
                 None => None,
             };
             if let Some((name, (line, col))) = located {
@@ -5233,6 +5252,31 @@ bench("press", {circuit: "ledavr"}, fn(b, c) {
         idle(&mut host, &mut cx, "settled on the other bed");
         let answers = host.take_answers();
         assert!(matches!(answers.as_slice(), [(9, _, _)]), "a call caught by a reload is answered once: {answers:?}");
+
+        let args = vec![("name".into(), "quick print".into()), ("measure".into(), "print.time".into()), ("bound".into(), "{max: 1h}".into())];
+        host.settled = true;
+        host.run_action(&mut cx, "elec.req.add", args, By::Ai { turn: 0, call: 20 }, Some(20));
+        idle(&mut host, &mut cx, "create the first requirements document");
+        let name = "ledctl.req.splash";
+        let stored = host.driver.snap().unwrap().docs.as_ref().unwrap().texts.iter().find(|d| d.name == name)
+            .expect("the first Add puts the requirements document in the engine");
+        let (seq, rev) = (host.undo_step().unwrap(), stored.rev);
+        let answers = host.take_answers();
+        let [(20, true, answer)] = answers.as_slice() else { panic!("the Docs ticket answers once with success: {answers:?}"); };
+        let answer = makepad_script::syntax::parse_value(answer).unwrap();
+        let field = |key| &answer.field(key).unwrap().value;
+        assert_eq!((field("seq").number(), field("rev").number()), (Some(seq as f64), Some(rev as f64)),
+            "the reply identifies the undo step and actual revision of the new document");
+        assert_eq!((field("label").string(), field("doc").string()), (Some("Add ledctl.req.splash"), Some(name)),
+            "the reply names the creation step and its document");
+        let [range] = field("lines").items().unwrap() else { panic!("the first statement changes one line range"); };
+        assert_eq!(range.items().unwrap().iter().map(|n| n.number()).collect::<Vec<_>>(), [Some(1.), Some(1.)],
+            "the first statement starts and ends on line one");
+        host.undo(&mut cx);
+        idle(&mut host, &mut cx, "undo document creation");
+        assert!(host.driver.snap().unwrap().docs.as_ref().unwrap().texts.iter().all(|d| d.name != name),
+            "one undo removes the newly created requirements document");
+
     }
 
     /// The AI hears what its edit did (stage 2). Its Play is the transport's own action, the

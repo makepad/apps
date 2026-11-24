@@ -14,7 +14,7 @@ impl ElecEditor {
     /// The editor that shows a design document, by its name's kind: a circuit or its sheets in the
     /// Schematic, a board's layout on the Board, firmware in the Firmware, a bench in the Bench.
     /// None for the documents no one editor shows (parts, blocks, system links, cables, export
-    /// profiles, custom views).
+    /// profiles, custom views, requirements: those have their own panel, not an editor of the design).
     pub fn of_doc(name: &str) -> Option<Self> {
         use fab_elec_lang::DocKind as K;
         match K::of_name(name)? {
@@ -22,7 +22,7 @@ impl ElecEditor {
             K::Board => Some(Self::Board),
             K::Firmware => Some(Self::Firmware),
             K::Bench => Some(Self::Bench),
-            K::System | K::Cable | K::Part | K::Blocks | K::Profile | K::View => None,
+            K::System | K::Cable | K::Part | K::Blocks | K::Profile | K::View | K::Requirements => None,
         }
     }
 }

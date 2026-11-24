@@ -3,6 +3,7 @@
 //! schematic, board, 3D, instruments). Views never touch source text.
 
 pub mod board;
+pub mod bom;
 pub mod canvas;
 pub mod explorer;
 pub mod firmware;

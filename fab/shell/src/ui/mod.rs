@@ -22,6 +22,7 @@ pub mod library_float;
 pub mod library_panel;
 pub mod checks_panel;
 pub mod requirements_panel;
+pub mod bom_panel;
 pub mod board_controls;
 pub mod paint_panel;
 pub mod jobs_panel;
@@ -98,6 +99,7 @@ pub fn script_mod(vm: &mut ScriptVm) {
     library_panel::script_mod(vm);
     checks_panel::script_mod(vm);
     requirements_panel::script_mod(vm);
+    bom_panel::script_mod(vm);
     board_controls::script_mod(vm);
     paint_panel::script_mod(vm);
     jobs_panel::script_mod(vm);

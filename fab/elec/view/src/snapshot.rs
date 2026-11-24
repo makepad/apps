@@ -357,6 +357,7 @@ pub struct ElecLive {
     /// The project's requirements, judged on the pool by the app; None while the project has no
     /// requirements document. The same Arc until a judged input changes.
     pub requirements: Option<Arc<ReqShown>>,
+    pub bom: Option<Arc<crate::bom::Shown>>,
 }
 
 /// The project's requirements as the Requirements editor and the bar's chip show them
@@ -381,7 +382,7 @@ pub enum ElecPanel {
 
 impl ElecLive {
     pub fn new(snap: Arc<DesignSnapshot>) -> ElecLive {
-        ElecLive { snap, gesture: None, sim: SimLive::default(), states: Vec::new(), title: String::new(), chosen_bench: None, check: None, opened: None, traces: Arc::default(), shown_unit: None, requirements: None }
+        ElecLive { snap, gesture: None, sim: SimLive::default(), states: Vec::new(), title: String::new(), chosen_bench: None, check: None, opened: None, traces: Arc::default(), shown_unit: None, requirements: None, bom: None }
     }
 
     pub fn run_bench(&self) -> Option<&fab_elec_lang::BenchView> {

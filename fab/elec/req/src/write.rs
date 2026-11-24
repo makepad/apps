@@ -44,27 +44,33 @@ pub fn remove(text: &str, doc: &ReqDoc, name: &str) -> Result<String, String> {
     Ok(cut(text, cuts))
 }
 
-/// `text` with the requirement named `name` waived for `reason`, the person's: its waiver's reason
-/// replaced when it has one, else `waive(name, reason)` at the end.
-pub fn waive(text: &str, doc: &ReqDoc, name: &str, reason: &str) -> Result<String, String> {
+/// `text` with the requirement named `name` waived for `reason`. The person's (`proposed` false)
+/// is `waive(name, reason)`, taking the place of its waiver or proposal: accepting a proposal is
+/// this. The AI's is `propose_waiver(name, reason)`, taking the place of an earlier proposal; it
+/// waives nothing until the person accepts it, and a requirement the person waived is refused.
+/// The new statement goes at the end.
+pub fn waive(text: &str, doc: &ReqDoc, name: &str, reason: &str, proposed: bool) -> Result<String, String> {
     let req = find(doc, name)?;
     let reason = reason.trim();
     if reason.is_empty() {
         return Err("reason: a waiver needs the person's reason".into());
     }
-    let statement = format!("waive({}, {})", quote(&req.name), quote(reason));
-    Ok(match doc.waivers.iter().find(|w| w.name == req.name) {
-        Some(w) => format!("{}{}{}", &text[..w.span.start as usize], statement, &text[w.span.end as usize..]),
-        None => insert_line(text, text.len(), &statement),
-    })
+    if proposed && doc.waivers.iter().any(|w| w.name == req.name && !w.proposed) {
+        return Err(format!("name: the person waived {:?} already", req.name));
+    }
+    let word = if proposed { "propose_waiver" } else { "waive" };
+    let statement = format!("{word}({}, {})", quote(&req.name), quote(reason));
+    let cuts = doc.waivers.iter().filter(|w| w.name == req.name && (!proposed || w.proposed)).map(|w| line_of(text, w.span.clone())).collect();
+    Ok(insert_line(&cut(text, cuts), usize::MAX, &statement))
 }
 
-/// `text` without the waivers of the requirement named `name`.
+/// `text` without the waivers and proposed waivers of the requirement named `name` (declining a
+/// proposal is this).
 pub fn unwaive(text: &str, doc: &ReqDoc, name: &str) -> Result<String, String> {
     let req = find(doc, name)?;
     let cuts: Vec<_> = doc.waivers.iter().filter(|w| w.name == req.name).map(|w| line_of(text, w.span.clone())).collect();
     if cuts.is_empty() {
-        return Err(format!("name: {:?} is not waived", req.name));
+        return Err(format!("name: {:?} is not waived, and no waiver is proposed for it", req.name));
     }
     Ok(cut(text, cuts))
 }
@@ -85,8 +91,9 @@ fn line_end(text: &str, at: usize) -> usize {
     text[at..].find('\n').map_or(text.len(), |i| at + i)
 }
 
-/// `statement` as a line of its own after `at`, a line end.
+/// `statement` as a line of its own after `at`, a line end (past the end: at the end).
 fn insert_line(text: &str, at: usize, statement: &str) -> String {
+    let at = at.min(text.len());
     let (head, tail) = text.split_at(at);
     let head = if at == text.len() { head.trim_end() } else { head };
     match (head.is_empty(), tail.is_empty()) {

@@ -73,6 +73,8 @@ pub enum Editor {
     /// Where the 3D models of electronics parts may come from, and every external resource's
     /// licence.
     ModelSources,
+    /// The project's targets and the evidence for each verdict.
+    Requirements,
 }
 
 /// The kinds of editor the app's gates ask about: a sim, a host or a park follows whether an
@@ -96,7 +98,7 @@ pub const MENU: [(&str, &[Editor]); 7] = [
     ("Plate data", &[Editor::Plates, Editor::Parts, Editor::Part, Editor::Parameters, Editor::Paint, Editor::Features, Editor::Code]),
     ("Print", &[Editor::Slicer, Editor::Overrides, Editor::TestPrints, Editor::Settings, Editor::Printer, Editor::Calibrate, Editor::Camera, Editor::Jobs]),
     ("Analysis", &[Editor::Slice, Editor::Strength, Editor::Force, Editor::Mechanics, Editor::Performance]),
-    ("Electronics", &[Editor::Circuit, Editor::Board, Editor::Library, Editor::Checks, Editor::Bench, Editor::BoardControls, Editor::Scope, Editor::Transport, Editor::Firmware]),
+    ("Electronics", &[Editor::Circuit, Editor::Board, Editor::Library, Editor::Checks, Editor::Requirements, Editor::Bench, Editor::BoardControls, Editor::Scope, Editor::Transport, Editor::Firmware]),
     ("Experimental", &[Editor::Arm, Editor::ArmCell, Editor::ArmCompare, Editor::Scan, Editor::ScanView]),
     ("Settings", &[Editor::ModelSources]),
 ];
@@ -121,7 +123,7 @@ const fn def(editor: Editor, tab: LiveId, kind: LiveId, name: &'static str, titl
 }
 
 /// Every editor, in [`Editor`]'s order.
-pub const EDITORS: [EditorDef; 37] = [
+pub const EDITORS: [EditorDef; 38] = [
     def(Editor::Viewport, live_id!(tab_viewport), live_id!(Viewport), "Plate", "Plate", true),
     def(Editor::Device, live_id!(tab_device), live_id!(Device), "3D view", "3D view", false),
     def(Editor::Plates, live_id!(tab_plates), live_id!(Plates), "Plates", "Plates", false),
@@ -159,6 +161,7 @@ pub const EDITORS: [EditorDef; 37] = [
     def(Editor::Jobs, live_id!(tab_jobs), live_id!(Jobs), "Jobs", "Jobs", false),
     def(Editor::Performance, live_id!(tab_performance), live_id!(Performance), "Performance", "Performance", false),
     def(Editor::ModelSources, live_id!(tab_model_sources), live_id!(ModelSources), "Model sources", "Model sources", false),
+    def(Editor::Requirements, live_id!(tab_requirements), live_id!(Requirements), "Requirements", "Requirements", false),
 ];
 
 // The table is in the enum's order, so an editor finds its row by its discriminant; each editor
@@ -221,7 +224,7 @@ impl Editor {
             Editor::Arm | Editor::ArmCell | Editor::ArmCompare => Some(Family::Arm),
             Editor::Scan | Editor::ScanView => Some(Family::Scan),
             Editor::Device | Editor::Board | Editor::Circuit | Editor::Bench | Editor::Scope | Editor::Transport | Editor::Firmware
-            | Editor::Library | Editor::Checks | Editor::BoardControls => Some(Family::Electronics),
+            | Editor::Library | Editor::Checks | Editor::Requirements | Editor::BoardControls => Some(Family::Electronics),
             _ => None,
         }
     }

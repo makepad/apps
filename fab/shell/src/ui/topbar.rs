@@ -8,7 +8,7 @@
 //!
 //! Left: the cube, the app's menus (File, Edit, View, Help), the document's name and
 //! state and undo / redo, followed by the person's workspace tabs (Cmd+1-9) and the
-//! temporary layout's tab ([`crate::ui::workspace_tabs`]). Right: the job strip, the headset,
+//! temporary layout's tab ([`crate::ui::workspace_tabs`]). Right: requirements, the job strip, the headset,
 //! the code toggle, the AI column and Print. The right side is laid out first and the row ends where
 //! it starts: a job's line on the strip narrows the row (it scrolls), it never pushes Print off
 //! the window. Cost: one rect read per draw of the row.
@@ -27,6 +27,8 @@ use crate::ui::editors::Editor;
 use crate::ui::shell::ShowPanel;
 use crate::ui::workspace_tabs::{FabWorkspaceTabs, WorkspaceTabAction};
 use crate::workspaces::{ListOp, Origin, ShownBy, WorkspaceId};
+use fab_elec_view::ReqShown;
+use makepad_widgets_core::tip::TipWidgetRefExt;
 use makepad_widgets_core::*;
 
 /// The caption's menus: owner id and items.
@@ -87,6 +89,17 @@ script_mod! {
                 flow: Right
                 align: Align{x: 1.0 y: 0.5}
                 spacing: 2
+                requirements_tip := FabTip{
+                    requirements := mod.widgets.FabButton{
+                        visible: false height: 24
+                        draw_text +: {
+                            failing: instance(0.0) unknown: instance(0.0)
+                            get_color: fn() {
+                                return fab.color_ok.mix(fab.color_warning, self.unknown).mix(fab.color_error, self.failing)
+                            }
+                        }
+                    }
+                }
                 jobs := View{
                     width: Fit height: Fill
                     align: Align{y: 0.5}
@@ -173,6 +186,9 @@ pub fn handle_actions(cx: &mut Cx, bar: &WidgetRef, actions: &Actions, state: &A
     }
     if bar.button(cx, ids!(left.redo)).clicked(actions) {
         cx.action(ShellAction::Command("redo".into()));
+    }
+    if bar.button(cx, ids!(right.requirements)).clicked(actions) {
+        cx.action(ShowPanel(Editor::Requirements));
     }
     if bar.button(cx, ids!(right.print)).clicked(actions) {
         cx.action(ShowPanel(Editor::Printer));
@@ -350,6 +366,24 @@ impl Caption {
             }),
             design: state.ui.kind() == Workspace::Design,
             code: state.ui.code_shown(),
+        }
+    }
+}
+
+/// The app compares report Arc pointers in its caption update after non-draw events.
+/// Only a different report or a reapplied caption changes this button and its tooltip.
+pub fn sync_requirements(cx: &mut Cx, bar: &WidgetRef, shown: Option<&ReqShown>) {
+    let chip = bar.button(cx, ids!(right.requirements));
+    chip.set_visible(cx, shown.is_some());
+    if let Some(shown) = shown {
+        let report = &shown.report;
+        let (met, total) = report.met_count();
+        chip.set_text(cx, &format!("Requirements {met}/{total}"));
+        bar.tip(cx, ids!(right.requirements_tip)).set_text(&format!("What the project requires: {met} of {total} met"));
+        if let Some(mut button) = chip.borrow_mut() {
+            button.draw_text.set_dyn_instance(cx, id!(failing), &[u8::from(report.fail > 0) as f32]);
+            button.draw_text.set_dyn_instance(cx, id!(unknown), &[u8::from(report.unknown > 0) as f32]);
+            button.redraw(cx);
         }
     }
 }

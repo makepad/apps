@@ -221,6 +221,7 @@ script_mod! {
                 Parameters := FabParametersPanel{}
                 Library := FabLibraryPanel{}
                 Checks := FabChecksPanel{}
+                Requirements := FabRequirementsPanel{}
                 BoardControls := FabBoardControlsPanel{}
                 Paint := FabPaintPanel{}
                 Jobs := FabJobsPanel{}

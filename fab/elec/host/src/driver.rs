@@ -20,7 +20,7 @@ use fab_elec_design::{By, Design, DesignOp, TextEdit};
 use fab_elec_route::{route_channel, GestureId, GestureSample, JobId, JobPhase, JobStatus, Method, ProposalSource, RouteEvent, RouteHandle, RouteMetrics, RouteRequest, RouteWorker, Spawn};
 use fab_elec_view::{DesignSnapshot, ElecLive, JobEnd, Refusal, RouteJobState, StageFlags, ViewAction};
 use makepad_widgets_core::makepad_platform::thread::{
-    CancellationToken, Class, SignalToUI, Strand, TaskHandle, TaskPool, ThreadOptions, ThreadSpawner,
+    checkpoint_when_due, CancellationToken, Class, SignalToUI, Strand, TaskHandle, TaskPool, ThreadOptions, ThreadSpawner,
     Ticket as TaskTicket, ToUIReceiver, ToUISender,
 };
 use makepad_widgets_core::{log, Cx};
@@ -198,6 +198,9 @@ pub struct Driver<X: Send + 'static> {
 impl<X: Send + 'static> Driver<X> {
     /// An empty host loop using the project's shared number and logged-entry counters.
     pub fn new(cx: &mut Cx, steps: Arc<AtomicU64>, logged: Arc<AtomicU64>) -> Self {
+        // Board computations on the engine strand (a large board's full fill) give the pool a turn
+        // when due. The strand takes its state out of its lock while a job runs.
+        fab_elec_core::pace::install_pace(|| { let _ = checkpoint_when_due(); });
         Self {
             mailbox: Mailbox::default(),
             strand: Strand::with_state(&cx.task_pool(), "elec engines", None::<Engine>),

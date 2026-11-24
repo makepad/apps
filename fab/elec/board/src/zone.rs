@@ -1488,14 +1488,19 @@ pub fn changed_box(before: &ZoneFill, after: &ZoneFill) -> BBox {
 }
 
 /// Every zone's fill, in id order. Builds one piece index for all zones.
-/// Computes each zone's [`FillPlan::full`] tiles in order, then assembles its result.
+/// Computes each zone's [`FillPlan::full`] tiles in order, then assembles its result. Gives the
+/// host's pool a turn before each tile ([`fab_elec_core::pace`]): a large board's zone took 1.9 s
+/// at a 2-core share, one tile up to 1 s.
 pub fn fill_all(board: &Board, rules: &RuleMatrix) -> Vec<ZoneFill> {
     let index = PieceIndex::build(board, &[]);
     let mut zones: Vec<_> = board.zones.iter().collect();
     zones.sort_by_key(|zone| zone.id);
     zones.into_iter().map(|zone| {
         let plan = FillPlan::full(board, rules, zone.id, &index);
-        let tiles = (0..plan.len()).map(|i| plan.tile(board, rules, &index, i)).collect();
+        let tiles = (0..plan.len()).map(|i| {
+            fab_elec_core::pace::pace();
+            plan.tile(board, rules, &index, i)
+        }).collect();
         plan.finish(tiles)
     }).collect()
 }
@@ -2407,7 +2412,13 @@ pub(crate) mod tests {
             filled.layer(LayerId::inner(2)).expect("second inner fill").set().contains(centre),
             "the second inner layer covers the drill centre beyond the blind via's span",
         );
+        // The only hook installed in this test binary: a host's pool, counted.
+        static TURNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        fn turn() { TURNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+        fab_elec_core::pace::install_pace(turn);
+        let turns = TURNS.load(std::sync::atomic::Ordering::Relaxed);
         assert_eq!(fill_all(&board, &rules), vec![filled], "the shared-index fill agrees on every copper layer");
+        assert!(TURNS.load(std::sync::atomic::Ordering::Relaxed) > turns, "the full fill gives the host's pool a turn between its tiles");
     }
 
     fn check_seams(fill: &ZoneFill) {

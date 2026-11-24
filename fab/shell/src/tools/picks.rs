@@ -200,13 +200,14 @@ pub fn on_strip(view: Rect, picks: &[PickView], pos: DVec2) -> bool {
 
 /// The commands that act on the picks there are, right of the kind filter's strip: each one's box
 /// and its palette command. Round for an exact part's edges or chains, a crease or an edit's
-/// edges; Chamfer for exact edges alone.
+/// edges; Chamfer for exact edges alone; Pull for an exact part's face.
 pub fn commands(view: Rect, picks: &[PickView]) -> Vec<(Rect, &'static str, &'static str)> {
     let exact = picks.iter().any(|p| p.kind == "edge" || p.kind == "chain");
     let field = picks.iter().any(|p| p.kind == "crease" || p.kind == "edges");
+    let face = picks.iter().any(|p| p.kind == "face");
     let mut x = strip(view).last().map_or(view.pos.x + 104.0, |(r, _)| r.pos.x + r.size.x + 16.0);
     let y = view.pos.y + view.size.y - 36.0;
-    [("Round", "round", exact || field), ("Chamfer", "chamfer", exact)]
+    [("Round", "round", exact || field), ("Chamfer", "chamfer", exact), ("Pull", "pull", face)]
         .into_iter()
         .filter(|(.., on)| *on)
         .map(|(label, command, _)| {

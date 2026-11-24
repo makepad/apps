@@ -612,7 +612,7 @@ pub struct App {
     #[rust]
     round: Option<round::RoundCmd>,
     #[rust]
-    round_ask: Option<u64>,
+    round_ask: Option<(u64, fab_ai::round::Op)>,
     #[rust]
     round_rev: u64,
     /// The job of a typed commit refused for a lost selector: its strip line goes with the draft.
@@ -1365,8 +1365,9 @@ impl App {
                 cx.action(ShellAction::ShowCode(!self.state.ui.code_shown()));
                 Handled
             }
-            "round" | "chamfer" => {
-                self.round_start(cx, n == "chamfer");
+            "round" | "chamfer" | "pull" => {
+                use fab_ai::round::Op;
+                self.round_start(cx, if n == "round" { Op::Round } else if n == "chamfer" { Op::Chamfer } else { Op::Pull });
                 Handled
             }
             "insert selector" => {

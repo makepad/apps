@@ -54,6 +54,7 @@ pub const COMMANDS: &[(&str, &str, Option<Key>)] = &[
     ("insert selector", "Insert the Picks' Selectors in the Code", None),
     ("round", "Round the Picked Edges", None),
     ("chamfer", "Chamfer the Picked Edges", None),
+    ("pull", "Pull the Picked Face", None),
     ("drop to plate", "Drop to Plate", None),
     ("arrange plate", "Arrange Plate", None),
     ("toggle overhangs", "Overhangs", None),

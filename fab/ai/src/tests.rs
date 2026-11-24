@@ -1364,6 +1364,38 @@ fn a_filleted_bracket_through_the_tools() {
     let h = head(&s);
     let r = tool_ok(&mut s, "apply", &[("request_id", "rs"), ("expected", &h), ("script", "block.cad.splash"), ("edits", "set(b.size, [50mm 20mm 30mm])")]);
     assert!(s.last.as_ref().unwrap().drifted.is_empty() && !r.text.contains("lost"), "the round holds its edge through a size change: {}", r.text);
+    // fab.pull on a face, as the view's Pull drags it: the box's size and centre move together,
+    // so the face across stays (`at` written where the box had none); the slab cut off the top
+    // pulled out of the material is a thinner slab, its written centre set; a bore's wall pulled
+    // out of the material is a smaller bore; a fillet's face no value moves is refused.
+    let pull = |s: &mut Session, face: &str, by: Option<f64>| {
+        let r = s.call("select", &args(&format!(r#"{{"set":[{{"solid":"block/r","select":"{face}"}}]}}"#)), None);
+        assert!(r.ok, "{}", r.text);
+        s.call("pull", &args(&by.map_or("{}".into(), |by| format!(r#"{{"by":{by}}}"#))), None)
+    };
+    let face_y = |s: &mut Session, face: &str| {
+        let b = s.exact_body("block/r").unwrap().unwrap();
+        b.faces.iter().find(|f| crate::inspect::face_holds(&b, f.id, face)).map(|f| f.at[1]).unwrap()
+    };
+    let plan = pull(&mut s, "b.bottom", None);
+    assert!(plan.ok && plan.text.contains("set(b.size.1, 20mm + <by>)") && plan.text.contains("field(b, at, [0, -<by> / 2, 0])") && plan.text.contains("pulls `b.bottom` out"), "{}", plan.text);
+    let r = pull(&mut s, "b.bottom", Some(4.0));
+    let src = s.model.source("block.cad.splash").unwrap().to_string();
+    assert!(r.ok && src.contains("size: [50mm 24mm 30mm]") && src.contains("at: [0, -2mm, 0]"), "the bottom out 4 mm, the centre down 2: {}\n{src}", r.text);
+    assert!((face_y(&mut s, "b.bottom") + 14.0).abs() < 1e-6 && (face_y(&mut s, "cut.box.bottom") - 8.0).abs() < 1e-6, "the bottom moved, the top stayed");
+    let r = pull(&mut s, "cut.box.bottom", Some(2.0));
+    let src = s.model.source("block.cad.splash").unwrap().to_string();
+    assert!(r.ok && src.contains("m.brep.box({size: [60mm 2mm 60mm] at: [0 11mm 0]})"), "the cut slab thinner, its centre up: {}\n{src}", r.text);
+    assert!((face_y(&mut s, "cut.box.bottom") - 10.0).abs() < 1e-6 && (face_y(&mut s, "b.bottom") + 14.0).abs() < 1e-6, "the top moved out, the bottom stayed");
+    let r = pull(&mut s, "bore.wall", Some(1.0));
+    let src = s.model.source("block.cad.splash").unwrap().to_string();
+    assert!(r.ok && src.contains("m.brep.cylinder({radius: 4mm"), "a cut's wall out of the material: {}\n{src}", r.text);
+    let blend = {
+        let b = s.exact_body("block/r").unwrap().unwrap();
+        b.faces.iter().flat_map(|f| f.names.iter()).map(|n| crate::inspect::written(n, &b.parts)).find(|n| n.starts_with("r.face(")).expect("the round's face")
+    };
+    let r = pull(&mut s, &blend, None);
+    assert!(!r.ok && r.text.contains("no written value moves"), "{}", r.text);
     // Selectors written off the step's line: one a script fn's call passes (named again where the
     // call writes it), one in the list a top-level `let` binds (its item there), and one a fn's
     // body writes, named again there in that code's names for every call.

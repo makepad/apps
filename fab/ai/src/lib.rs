@@ -14,7 +14,7 @@ use fab_model::params::{self, PValue, PartParams};
 use fab_model::program::{Compiled, Script, ScriptEnv};
 use fab_model::project::write_atomic;
 use fab_model::{project, script_file, ApplyError, Change, Edit, FabModel, Head, HistoryAction, PlaceArg};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use fab_plate::machine::{nozzle_word, Machine};
 use fab_plate::{stl, threemf};
 use fab_elec_design::action::{self, ActionDef, FieldKind, Risk as ActionRisk};
@@ -1382,6 +1382,56 @@ fn colors_text(ev: &Evaluated) -> String {
         }
     }
     if lines.is_empty() { "No placed parts.".into() } else { lines.join("\n") }
+}
+
+/// The per-part machine issues that printability reports as `outside_bed` errors, at the
+/// center of the same checked bounds. Excluded placements have no printability report.
+fn off_bed_parts(ev: &Evaluated) -> impl Iterator<Item = (&fab_plate::Part, &fab_plate::machine::PartReport, &fab_plate::machine::Issue)> {
+    use fab_plate::machine::Issue;
+    ev.plate.placed_parts().zip(&ev.reports).filter_map(|(part, report)| {
+        let issue = report.issues.iter().find(|i| matches!(i, Issue::OffBed | Issue::BelowPlate { .. } | Issue::KeepOut { .. }))?;
+        Some((part, report, issue))
+    })
+}
+
+fn newly_off_bed(before: Option<&Evaluated>, next: &Evaluated) -> Option<fab_model::eval::Failure> {
+    let mut outside = off_bed_parts(next).peekable();
+    outside.peek()?;
+    // Match by placed name. If two placements share a label, their instance/solid IDs
+    // distinguish them so an existing error cannot excuse a new one on its namesake.
+    let mut ambiguous = HashSet::new();
+    for ev in before.into_iter().chain([next]) {
+        let mut seen = HashSet::new();
+        for part in ev.plate.placed_parts() {
+            if !seen.insert(part.name.as_str()) {
+                ambiguous.insert(part.name.as_str());
+            }
+        }
+    }
+    fn key<'a>(part: &'a fab_plate::Part, ambiguous: &HashSet<&str>) -> (&'a str, Option<&'a str>) {
+        (&part.name, ambiguous.contains(part.name.as_str()).then_some(part.object.as_str()))
+    }
+    let previous: HashSet<_> = before.into_iter().flat_map(off_bed_parts)
+        .map(|(part, _, _)| key(part, &ambiguous)).collect();
+    let (part, report, issue) = outside.find(|(part, _, _)| !previous.contains(&key(part, &ambiguous)))?;
+    let [x, y, z] = report.bounds.center();
+    let bed = &next.machine.bed;
+    let (width, depth) = (bed.width(), bed.depth());
+    let hint = match [(x, width), (y, depth), (z, next.machine.max_height)].into_iter().find(|(at, size)| at.abs() > 10.0 * size) {
+        Some((at, _)) => format!("lengths need a unit (for example {}); a bare number is metres", out::text(&mm(at / 1000.0))),
+        None => {
+            let action = match issue {
+                fab_plate::machine::Issue::BelowPlate { .. } => "drop its base onto",
+                fab_plate::machine::Issue::KeepOut { .. } => "move it clear of the keep-out zone on",
+                _ => "move the whole part inside",
+            };
+            format!("{action} the {width} × {depth} mm bed")
+        }
+    };
+    Some(fab_model::eval::Failure {
+        file: String::new(), line: 1, col: 1, id: part.object.clone(), op: "place".into(), lost: None,
+        message: format!("place would put {} off the bed, at [{x:.2} {y:.2} {z:.2}] mm: {hint}", part.name),
+    })
 }
 
 /// The plate as the AI reads it.
@@ -3074,12 +3124,59 @@ impl Session {
         }
     }
 
-    /// What refuses an AI's edit whose build breaks a number the person gave (`m.expect`) where it
-    /// held in `before`: nothing for the person's own calls ([`Self::by_person`]). `one_shot`: a
+    /// Refuse an AI edit that newly breaks a number the person gave (`m.expect`) or puts a part
+    /// off the bed. The person's own calls pass ([`Self::by_person`]). `one_shot`: a
     /// tool's edit (strengthen, orient, volumes), whose refusal says to change the expect first.
     pub(crate) fn expects_gate<'a>(&self, before: Option<&'a Evaluated>, one_shot: bool) -> impl Fn(&Evaluated) -> Option<fab_model::eval::Failure> + use<'a> {
         let person = self.by_person;
-        move |next| if person { None } else { fab_model::expect::newly_failing(before, next, one_shot) }
+        move |next| if person { None } else { fab_model::expect::newly_failing(before, next, one_shot).or_else(|| newly_off_bed(before, next)) }
+    }
+
+    /// A placement report has no source span. On a refusal, point into the submitted script
+    /// or edits when its statement can be identified. Edits have their own line numbering.
+    fn placement_source(&self, failure: &mut fab_model::eval::Failure, args: &Value, changes: &[Change]) {
+        use makepad_script::syntax::{self, Kind};
+        let Some((instance, solid)) = fab_model::program::split_id(&failure.id) else { return };
+        let input = str_arg(args, "edits");
+        let (file, text) = match (input, changes) {
+            (Some(edits), _) => ("edits", edits),
+            (None, [Change::Script { file, edit: Edit::Program { source } } | Change::AddInstance { file, source: Some(source), .. }]) => (file.as_str(), source.as_str()),
+            _ => return,
+        };
+        if input.is_none() {
+            failure.file = file.to_string();
+            if let Some(old) = self.model.source(file) {
+                // A replacement of existing source: where its edit starts, including when the
+                // changed length came from a parameter on another line than the part itself.
+                let at = text.chars().zip(old.chars()).take_while(|(a, b)| a == b).map(|(c, _)| c.len_utf8()).sum();
+                (failure.line, failure.col) = makepad_model_script::lang::names::Names::line_col_of(text, at);
+                return;
+            }
+        }
+        let Ok(tree) = syntax::parse(text) else { return };
+        let object = self.compiled.as_ref().and_then(|c| c.object(&failure.id)).map_or(solid, |(_, o)| o.name.as_str());
+        let mut matches = tree.statements().iter().filter(|stmt| {
+            if input.is_none() {
+                return stmt.let_name() == Some(solid);
+            }
+            if tree.statements().len() == 1 { return true; }
+            let Some(args) = stmt.call("place") else { return false };
+            let field = |key| args.iter().find_map(|arg| match &arg.kind {
+                Kind::Entry { name, value, .. } if name == key => Some(value.as_ref()),
+                _ => None,
+            });
+            let (base, link) = fab_model::program::split_link(instance);
+            let target = args.first().and_then(|arg| arg.string());
+            let same_instance = match field("link") {
+                None => target == Some(instance),
+                Some(value) => target == Some(base) && value.number() == Some(f64::from(link)),
+            };
+            same_instance && field("object").is_none_or(|arg| arg.string() == Some(object))
+        });
+        if let (Some(stmt), None) = (matches.next(), matches.next()) {
+            failure.file = file.to_string();
+            (failure.line, failure.col) = makepad_model_script::lang::names::Names::line_col_of(text, stmt.span.start);
+        }
     }
 
     fn apply_error(&self, e: ApplyError) -> Reply {
@@ -3218,7 +3315,7 @@ impl Session {
     }
 
     /// The placement transaction shared by direct moves and tools, including previews. `by_ai`: a
-    /// move that breaks a number the person gave (`m.expect`) is refused; a person's commits.
+    /// move goes through the same gate as a scripted AI placement.
     fn place_parts_request(&mut self, moves: &[PartMove], request_id: &str, expected: Head, dry_run: bool, by_ai: bool, cancelled: Option<&dyn Fn() -> bool>) -> Reply {
         let changes = match self.place_changes(moves, true) {
             Ok(changes) => changes,
@@ -3822,7 +3919,6 @@ impl Session {
                         Err(e) => self.apply_error(e),
                     };
                 }
-                // an edit that breaks a number the person gave is refused, as a build error at it
                 let gate = self.expects_gate(before.as_deref(), false);
                 match self.model.apply_gated(&mut self.eval, request_id, expected, &edits, cancelled, &gate) {
                     Ok((applied, built)) => {
@@ -3836,6 +3932,11 @@ impl Session {
                             fields.push(("diff", plate_diff(b, e)));
                         }
                         self.commit_reply(fields, built)
+                    }
+                    // the off-bed gate's refusal has no source position yet: find its statement
+                    Err(ApplyError::Build(mut f)) if f.op == "place" && f.file.is_empty() => {
+                        self.placement_source(&mut f, args, &edits);
+                        self.apply_error(ApplyError::Build(f))
                     }
                     Err(e) => self.apply_error(e),
                 }

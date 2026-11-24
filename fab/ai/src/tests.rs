@@ -314,8 +314,37 @@ fn an_apply_keeps_an_unnamed_objects_placement() {
     assert!(r.ok, "{}", r.text);
     let instance = s.model.project().scripts[0].name.clone();
     let h = head(&s);
+    let batch = |at| format!("place(\"{instance}\", object: \"box@6\", at: [50mm 50mm])\n  place(\"{instance}\", object: \"lid\", at: [{at}])");
+    let r = call(&mut s, "place", &[("request_id", "bare"), ("expected", &h), ("edits", &batch("109.5 160"))]);
+    assert!(!r.ok, "a placement in metres must be refused: {}", r.text);
+    assert_eq!(head(&s), h, "the refused batch must leave the head unchanged");
+    assert!(r.text.contains("put lid off the bed"), "the refusal must name the affected part: {}", r.text);
+    assert!(r.text.contains("109500") && r.text.contains("160000"), "the refusal must give the evaluated position in mm: {}", r.text);
+    assert!(r.text.contains("109.5mm") && r.text.contains("a bare number is metres"), "the refusal must explain how to write the intended length: {}", r.text);
+    assert!(r.text.contains("edits:2:3:"), "the refusal must point to the offending placement in the batch: {}", r.text);
+    let r = call(&mut s, "place", &[("request_id", "mm"), ("expected", &h), ("edits", &batch("109.5mm 160mm"))]);
+    assert!(r.ok, "the same placement in mm must succeed: {}", r.text);
+    assert_ne!(head(&s), h, "the corrected placement must advance the head");
+
+    let h = head(&s);
+    let near = format!("place(\"{instance}\", object: \"lid\", at: [350mm 160mm])");
+    let r = call(&mut s, "place", &[("request_id", "edge"), ("expected", &h), ("edits", &near)]);
+    assert!(!r.ok && r.text.contains("350 × 320 mm bed") && !r.text.contains("metres"), "an ordinary overhang must give the bed size: {}", r.text);
+    s.by_person = true;
+    let r = call(&mut s, "place", &[("request_id", "person"), ("expected", &h), ("edits", &near)]);
+    s.by_person = false;
+    assert!(r.ok, "a person can leave the lid over the bed edge: {}", r.text);
+    assert!(s.last.as_ref().unwrap().printability.issues.iter().any(|i| i.kind == "outside_bed" && i.severity == fab_printability::Severity::Error),
+        "the person's placement must leave an outside_bed error on the plate");
+    let h = head(&s);
+    let file = &s.model.project().scripts[0].file;
+    let extra = format!("script(\"{file}\", name: \"second\")\nplace(\"second\", object: \"lid\", at: [400mm 160mm])");
+    let r = call(&mut s, "place", &[("request_id", "second"), ("expected", &h), ("edits", &extra)]);
+    assert!(!r.ok && r.text.contains("second/lid"), "a new off-bed lid must be refused even though the first lid is off the bed: {}", r.text);
+    assert_eq!(head(&s), h, "the refused placement must also roll back the new instance");
     let r = call(&mut s, "place", &[("request_id", "b"), ("expected", &h), ("edits", &format!("place(\"{instance}\", object: \"box@6\", at: [60mm 70mm])"))]);
-    assert!(r.ok, "{}", r.text);
+    assert!(r.ok, "an existing off-bed lid must allow a move of the other part: {}", r.text);
+    assert_ne!(head(&s), h, "the other part's move must commit");
     let placed = |s: &Session| (s.model.project_text(), s.last.as_ref().unwrap().plate.parts.iter().map(|p| (p.object.clone(), p.mesh.bounds().center())).collect::<Vec<_>>());
     let before = placed(&s);
     assert!(before.0.contains("box@6") && before.1.len() == 2, "{before:?}");

@@ -51,6 +51,7 @@ use fab_elec_view::instruments::bench_setup::{BenchCheck, CheckBench};
 use fab_elec_view::live::views::{changed_lines, EditOrigin, ElecEditor, ElecOutsideEdit};
 use fab_elec_view::{board_rows, board_texels, part_rows, sheet_rows, sheet_texels, with_flash, DesignSnapshot, ElecLive, ItemStates, SheetIndex, StatesOf, ViewAction, ViewState};
 use fab_elec_view::board::BoardDraws;
+use fab_elec_view::req_list::{AddRefused, ReqAction};
 use fab_model::eval::Evaluated;
 use fab_model::program::ScriptEnv;
 use makepad_widgets::makepad_platform::thread::{to_ui_oneshot, Class, TaskHandle, ToUIOneshotReceiver, ToUIReceiver};
@@ -858,6 +859,12 @@ struct ActionCall {
     text: Option<TextAsk>,
 }
 
+/// A person's pending Add form is identified by the requirement name it is waiting to see.
+fn add_form<'a>(action: &str, by: By, args: &'a [(String, String)]) -> Option<&'a str> {
+    if by != By::Person || action != "elec.req.add" { return None; }
+    args.iter().find(|(k, _)| k == "name").map(|(_, v)| v.trim())
+}
+
 /// `fab.elec_text`: a change of a document's text, held in order with the catalog calls
 /// (`ElecHost::run_text`).
 pub const ELEC_TEXT: &str = "fab.elec_text";
@@ -908,6 +915,7 @@ fn shown_findings(snap: &fab_elec_view::DesignSnapshot) -> Vec<u64> {
 /// A text change the engine commits: its document, the revision it was made for, each edit's
 /// lines in the new text (0-based) and whether it compiled (Err: why it was not compiled).
 struct TextDone {
+    form_name: Option<String>,
     doc: String,
     rev: u64,
     lines: Vec<std::ops::Range<usize>>,
@@ -923,6 +931,7 @@ struct TextDone {
 /// A text change on its check: what goes to the engine once it passes, and the check's result
 /// (Err: the call's whole answer, nothing committed).
 struct TextCheck {
+    form_name: Option<String>,
     call: Option<u64>,
     by: By,
     /// Whether the AI's answer waits for the findings on this edit's commit.
@@ -1553,6 +1562,20 @@ impl ElecHost {
         }
     }
 
+    fn ensure_sim(&mut self) {
+        if self.sim.is_none() {
+            let mut sim = SimHost::new();
+            // the firmware glue reads every lowering this host takes in: the host knows it from the
+            // start, so a first lowering taken in by the step that asked for it (before the glue's
+            // first frame) still waits for its firmware's first build
+            sim.cosim_building(None, false);
+            for (&id, rows) in &self.sim_probes {
+                sim.act(&SimAction::Probes { id, rows: rows.clone() });
+            }
+            self.sim = Some(sim);
+        }
+    }
+
     /// An action batch's wants of the bench (the transport and shown scopes), then every SimAction and
     /// the shared time cursor (ViewAction::Cursor) to the bench, if it is made. The first want
     /// makes it (it lowers on the pool and plays), and the run it plays is the transport's from then
@@ -1595,17 +1618,7 @@ impl ElecHost {
             }
         }
         let wanted = !self.sim_wants.is_empty();
-        if wanted && self.sim.is_none() {
-            let mut sim = SimHost::new();
-            // the firmware glue reads every lowering this host takes in: the host knows it from the
-            // start, so a first lowering taken in by the step that asked for it (before the glue's
-            // first frame) still waits for its firmware's first build
-            sim.cosim_building(None, false);
-            for (&id, rows) in &self.sim_probes {
-                sim.act(&SimAction::Probes { id, rows: rows.clone() });
-            }
-            self.sim = Some(sim);
-        }
+        if wanted { self.ensure_sim(); }
         self.sync_bench(cx);
         let Some(sim) = self.sim.as_mut() else { return };
         if let Some(resume) = &mut self.resume_after_failure {
@@ -1663,6 +1676,29 @@ impl ElecHost {
                 if let fab_elec_view::board::tools::BoardStripAction::Export(unit) = action {
                     let name = self.driver.snap().and_then(|snap| snap.design.unit(*unit)).map(|unit| unit.name.clone());
                     self.run_action(cx, "elec.export", name.map(|name| ("board".to_string(), name)).into_iter().collect(), By::Person, None);
+                }
+            }
+            for action in actions.iter().filter_map(|a| a.as_widget_action()?.action.downcast_ref::<ReqAction>()) {
+                match action {
+                    ReqAction::Slicer => cx.action(fab::ui::shell::ShowPanel(fab::ui::editors::Editor::Slicer)),
+                    ReqAction::Run { action, args, bench } => {
+                        if let Some(name) = bench {
+                            let Some(live) = cx.get_global_ref::<ElecLive>() else { continue };
+                            if !fab_elec_view::snapshot::run_bench(&live.snap.benches, Some(name)).is_some_and(|b| b.out.name == *name) { continue; }
+                            let name: Arc<str> = Arc::from(name.as_str());
+                            let project = live.title.clone();
+                            cx.get_global::<ElecLive>().chosen_bench = Some(name.clone());
+                            cx.action(fab_elec_view::live::transport::BenchChosen { project, name });
+                            self.ensure_sim();
+                            self.sync_bench(cx);
+                            // Mark the chosen lowering wanted before the counted check can read the old one.
+                            if let (Some(sim), Some(design)) = (self.sim.as_mut(), self.driver.sim_design()) {
+                                sim.commit(design);
+                            }
+                            cx.new_next_frame();
+                        }
+                        self.run_action(cx, action, args.clone(), By::Person, None);
+                    }
                 }
             }
             // EXPECTATIONS' Check bench: the person's `elec.bench.run`; Stop check stops it
@@ -2021,7 +2057,8 @@ impl ElecHost {
                 // committed generation (or a value-only preview's: a value dragged is heard while it
                 // moves), steps and uploads its rows into ElecLive.sim.
                 let can_run = self.resume_after_failure.is_none();
-                if can_run && !self.sim_wants.is_empty() && sim.frame(cx, design, matches!(event, Event::NextFrame(_))) {
+                let waiting_for_bench = self.check.as_ref().is_some_and(|c| c.generation.is_none());
+                if can_run && (!self.sim_wants.is_empty() || waiting_for_bench) && sim.frame(cx, design, matches!(event, Event::NextFrame(_))) {
                     cx.new_next_frame();
                 }
                 changed |= self.firmware.frame(cx, sim, snap, &self.assets, can_run);
@@ -2369,7 +2406,7 @@ impl ElecHost {
             return self.answer(call, Err(format!("no electronics action {name}")));
         };
         if let Err(diag) = def.check_args(&args) {
-            return self.answer(call, Err(diag.message));
+            return self.refuse_form(cx, call, add_form(name, by, &args), diag.message);
         }
         self.held_calls.push_back(ActionCall { name: def.name, args, by, call, bed: self.bed, text: None });
         self.release_calls(cx);
@@ -2405,6 +2442,13 @@ impl ElecHost {
         std::mem::take(&mut self.answers)
     }
 
+    fn refuse_form(&mut self, cx: &mut Cx, call: Option<u64>, form: Option<&str>, why: String) {
+        if let Some(name) = form {
+            cx.action(AddRefused { name: name.into(), why: why.clone() });
+        }
+        self.answer(call, Err(why));
+    }
+
     fn answer(&mut self, call: Option<u64>, result: Result<String, String>) {
         if let Some(call) = call {
             match result {
@@ -2438,7 +2482,7 @@ impl ElecHost {
     fn release_calls(&mut self, cx: &mut Cx) {
         loop {
             // A text change on its check goes to the engine before anything behind it.
-            if self.text_check.is_some() && !self.send_text() {
+            if self.text_check.is_some() && !self.send_text(cx) {
                 return;
             }
             // A Scope tool's call on its worker: what comes after it waits for its answer.
@@ -2448,7 +2492,7 @@ impl ElecHost {
             let Some(next) = self.held_calls.front() else { return };
             if next.bed != self.bed {
                 let held = self.held_calls.pop_front().expect("a front call");
-                self.answer(held.call, Err("another plate went on the bed while the call waited: nothing was applied".into()));
+                self.refuse_form(cx, held.call, add_form(held.name, held.by, &held.args), "another plate went on the bed while the call waited: nothing was applied".into());
                 continue;
             }
             // The take's save (`elec.capture.save` without a capture) is the host's: the record
@@ -2567,7 +2611,7 @@ impl ElecHost {
                         let snap = snap.clone();
                         self.text_call(cx, held, &snap);
                     }
-                    Err(why) => self.answer(held.call, Err(why)),
+                    Err(why) => self.refuse_form(cx, held.call, add_form(held.name, held.by, &held.args), why),
                 }
                 continue;
             }
@@ -2593,32 +2637,35 @@ impl ElecHost {
     /// `release_calls` sends it on. O(documents) on the UI thread.
     fn text_call(&mut self, cx: &mut Cx, held: ActionCall, snap: &DesignSnapshot) {
         use fab_elec_host::doc_actions::{find_doc, find_edits, kind_word};
+        let form_name = add_form(held.name, held.by, &held.args).map(str::to_owned);
+        let refused = |host: &mut Self, cx: &mut Cx, why| host.refuse_form(cx, held.call, form_name.as_deref(), why);
         let ask = held.text.expect("a text call holds its change");
         let Some(docs) = snap.docs.as_deref() else {
-            return self.answer(held.call, Err("the plate's electronics documents are not loaded".into()));
+            return refused(self, cx, "the plate's electronics documents are not loaded".into());
         };
         let doc = match find_doc(docs, &ask.doc) {
             Ok(doc) => doc.clone(),
-            Err(why) => return self.answer(held.call, Err(why)),
+            Err(why) => return refused(self, cx, why),
         };
         use fab_elec_lang::DocKind;
         let kind = DocKind::of_name(&doc.name);
         let evaluate = match kind {
             Some(DocKind::Firmware | DocKind::Requirements) => false,
             Some(DocKind::Circuit | DocKind::Blocks | DocKind::Bench | DocKind::Part) => true,
-            _ => return self.answer(held.call, Err(format!("{} is a {} document: fab.elec_text changes firmware, circuit, blocks, bench, part and requirements documents; fab.elec_edit's actions change the rest",
-                doc.name, kind_word(&doc.name)))),
+            _ => return refused(self, cx, format!("{} is a {} document: fab.elec_text changes firmware, circuit, blocks, bench, part and requirements documents; fab.elec_edit's actions change the rest",
+                doc.name, kind_word(&doc.name))),
         };
         if doc.rev != ask.rev {
-            return self.answer(held.call, Err(format!("{} changed since rev {}: it is at rev {} now; read it again with elec.doc.read", doc.name, ask.rev, doc.rev)));
+            return refused(self, cx, format!("{} changed since rev {}: it is at rev {} now; read it again with elec.doc.read", doc.name, ask.rev, doc.rev));
         }
         let checks = held.call.is_some() && matches!(held.by, By::Ai { .. })
             && matches!(kind, Some(DocKind::Circuit | DocKind::Blocks | DocKind::Part));
         let check = (kind == Some(DocKind::Firmware)).then(|| self.firmware.check_input(&doc.name));
         let requirements = kind == Some(DocKind::Requirements);
         let (name, rev, base) = (doc.name.clone(), doc.rev, doc.text.clone());
+        let for_form = form_name.is_some();
         let job = move || -> Result<TextChecked, String> {
-            let refuse = |why: String| format!("{{error: {}}}", fab_ai::out::quote(&why));
+            let refuse = |why: String| if for_form { why } else { format!("{{error: {}}}", fab_ai::out::quote(&why)) };
             let found = find_edits(&base, &ask.change).map_err(refuse)?;
             if requirements {
                 fab_elec_host::req_actions::check_text(doc.doc, &name, &base, &found.text).map_err(refuse)?;
@@ -2647,16 +2694,16 @@ impl ElecHost {
         match cx.task_pool().submit_named(Class::Interactive, "elec text check", move || { let _ = tx.send(job()); }) {
             Ok(task) => {
                 task.detach();
-                self.text_check = Some(TextCheck { call: held.call, by: held.by, checks, bed: held.bed, doc: doc.doc, name: doc.name, rev, rx, result: None });
+                self.text_check = Some(TextCheck { form_name, call: held.call, by: held.by, checks, bed: held.bed, doc: doc.doc, name: doc.name, rev, rx, result: None });
             }
-            Err(error) => self.answer(held.call, Err(format!("the check could not start: {error}; nothing was committed"))),
+            Err(error) => refused(self, cx, format!("the check could not start: {error}; nothing was committed")),
         }
     }
 
     /// The text change on its check, once its result is here: refused (its answer), or sent to
     /// the engine as one text step when edits are taken. True when it is done with and the calls
     /// behind it may go. O(edits).
-    fn send_text(&mut self) -> bool {
+    fn send_text(&mut self, cx: &mut Cx) -> bool {
         let taken = self.settled && self.outside.is_none() && !self.driver.previewing();
         let snap = self.driver.snap();
         let quiet = snap.is_some_and(|snap| self.checks_quiet(snap));
@@ -2666,6 +2713,7 @@ impl ElecHost {
             check.result = Some(match check.rx.try_recv() {
                 Ok(result) => result,
                 Err(TryRecvError::Empty) => return false,
+                Err(TryRecvError::Disconnected) if check.form_name.is_some() => Err("The check stopped before it answered.".into()),
                 Err(TryRecvError::Disconnected) => Err("{error: \"the check stopped before it answered: nothing was committed\"}".into()),
             });
         }
@@ -2674,10 +2722,11 @@ impl ElecHost {
         }
         let check = self.text_check.take().expect("a text check");
         if check.bed != bed {
-            self.answer(check.call, Err("another plate went on the bed while the call waited: nothing was applied".into()));
+            self.refuse_form(cx, check.call, check.form_name.as_deref(), "another plate went on the bed while the call waited: nothing was applied".into());
             return true;
         }
         match check.result.expect("a checked text change") {
+            Err(why) if check.form_name.is_some() => self.refuse_form(cx, check.call, check.form_name.as_deref(), why),
             Err(text) => {
                 if let Some(call) = check.call {
                     self.answers.push((call, false, text));
@@ -2693,7 +2742,7 @@ impl ElecHost {
                     self.driver.text(check.doc, check.rev, vec![checked.edit], label, check.by, tx);
                 }
                 let text = TextDone {
-                    doc: check.name, rev: check.rev, lines: checked.lines, compiled: checked.compiled, id: check.doc, evaluated: checked.evaluated,
+                    form_name: check.form_name, doc: check.name, rev: check.rev, lines: checked.lines, compiled: checked.compiled, id: check.doc, evaluated: checked.evaluated,
                 };
                 self.engine_calls.push(EngineCall { call: check.call, name: ELEC_TEXT, rx, text: Some(text), scope: None, before });
             }
@@ -2853,6 +2902,15 @@ impl ElecHost {
                 Err(TryRecvError::Disconnected) => Err(()),
             };
             let EngineCall { call, name, text, scope, before, .. } = self.engine_calls.remove(at);
+            if let Some(name) = text.as_ref().and_then(|t| t.form_name.as_ref()) {
+                let why = match &outcome {
+                    Ok(Outcome::Refused(r)) => Some(r.text.as_str()),
+                    Ok(Outcome::Previewed { .. }) => Some("The Add became a preview."),
+                    Err(()) => Some("The plate changed before the requirement was added."),
+                    Ok(Outcome::Done { .. }) => None,
+                };
+                if let Some(why) = why { cx.action(AddRefused { name: name.clone(), why: why.into() }); }
+            }
             if let Some(edit) = scope {
                 match &outcome {
                     Ok(Outcome::Done { seq, sites, .. }) => self.scope_done(*seq, sites.clone(), edit),

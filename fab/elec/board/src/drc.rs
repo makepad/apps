@@ -795,6 +795,32 @@ fn courtyard_violation(board: &Board, a: &crate::Placed, b: &crate::Placed, at: 
     .hint("move one part")
 }
 
+fn through_violation(board: &Board, drilled: &crate::Placed, b: &crate::Placed, at: P) -> Violation {
+    Violation::new(
+        CheckKind::CourtyardOverlap,
+        Severity::Error,
+        Some(board.unit),
+        vec![Sel::Item(board.unit, drilled.id), Sel::Item(board.unit, b.id)],
+        "courtyard",
+        format!("through-hole pads of {} come out under the courtyard of {} on the other side", drilled.refdes, b.refdes),
+    )
+    .at(at)
+    .hint("move one part")
+}
+
+fn outline_violation(board: &Board, part: &crate::Placed, at: P) -> Violation {
+    Violation::new(
+        CheckKind::CourtyardOverlap,
+        Severity::Error,
+        Some(board.unit),
+        vec![Sel::Item(board.unit, part.id)],
+        "courtyard",
+        format!("the courtyard of {} leaves the board outline", part.refdes),
+    )
+    .at(at)
+    .hint("move it inside, or fix it to an edge if it overhangs on purpose")
+}
+
 struct SilkFault {
     gap: Nm,
     at: P,
@@ -1638,6 +1664,16 @@ fn board_checks(
     for (a, b, at) in placement.courtyard_pairs() {
         if at_ok(at) {
             out.push(courtyard_violation(board, a, b, at));
+        }
+    }
+    for (a, b, at) in placement.through_pairs() {
+        if at_ok(at) {
+            out.push(through_violation(board, a, b, at));
+        }
+    }
+    for (part, at) in placement.outside_outline() {
+        if at_ok(at) {
+            out.push(outline_violation(board, part, at));
         }
     }
 
@@ -3015,6 +3051,48 @@ mod tests {
         Arc::make_mut(&mut board.placed[1].footprint).courtyard = PolySet::new();
         let result = run(&board, None);
         assert!(!result.violations.iter().any(|v| v.kind == CheckKind::CourtyardOverlap), "an empty courtyard never overlaps");
+
+        // A through-hole pin and its joint come out on the far side, under whatever sits there.
+        let courtyard_findings = |board: &Board| -> Vec<Violation> {
+            run(board, None).violations.into_iter().filter(|v| v.kind == CheckKind::CourtyardOverlap).collect()
+        };
+        let mut thru = footprint.as_ref().clone();
+        thru.pads[0].kind = PadKind::Thru;
+        thru.pads[0].stack = PadStack::thru(PadShape::Circle { d: 500_000 });
+        thru.pads[0].drill = Some(fab_elec_parts::Drill { size: P::new(300_000, 300_000), offset: P::ZERO });
+        board.placed[1].footprint = Arc::new(thru);
+        board.placed[1].side = Side::Bottom;
+        board.placed[1].at.x = 12_500_000;
+        let found = courtyard_findings(&board);
+        assert_eq!(found.len(), 1, "a bottom part's through-hole pad under a top courtyard is one finding");
+        assert_eq!(found[0].items, vec![Sel::Item(board.unit, board.placed[0].id), Sel::Item(board.unit, board.placed[1].id)], "the finding selects both parts");
+        assert_eq!(found[0].message, "through-hole pads of U2 come out under the courtyard of U1 on the other side", "the message says which part is drilled");
+        board.placed[0].side = Side::Bottom;
+        board.placed[1].side = Side::Top;
+        assert_eq!(courtyard_findings(&board).len(), 1, "the rule holds with the sides swapped");
+        board.placed[0].side = Side::Top;
+        board.placed[1].side = Side::Bottom;
+        board.placed[0].footprint = board.placed[1].footprint.clone();
+        assert_eq!(courtyard_findings(&board).len(), 1, "two through-hole parts each under the other are one finding");
+        board.placed[0].footprint = footprint.clone();
+        board.placed[1].at.x = 13_500_000;
+        assert!(courtyard_findings(&board).is_empty(), "a through-hole pad beside the far courtyard is no finding");
+        board.placed[1].footprint = footprint.clone();
+        board.placed[1].at.x = 12_500_000;
+        assert!(courtyard_findings(&board).is_empty(), "a surface pad under a courtyard on the other side is no finding");
+
+        // The courtyard stays inside the outline, unless the circuit fixes the part to an edge.
+        board.placed[1].side = Side::Top;
+        board.placed[1].at = P::new(19_500_000, 6_000_000);
+        let found = courtyard_findings(&board);
+        assert_eq!(found.len(), 1, "a courtyard past the outline is one finding");
+        assert_eq!(found[0].items, vec![Sel::Item(board.unit, board.placed[1].id)], "the finding names the part");
+        assert_eq!(found[0].message, "the courtyard of U2 leaves the board outline", "the finding says what is wrong");
+        assert!(found[0].at.is_some_and(|at| at.x > 20_000_000), "the finding points outside the outline");
+        board.edge_parts = vec![CompId(1)];
+        assert!(courtyard_findings(&board).is_empty(), "a part fixed to an edge may overhang");
+        board.edge_parts.clear();
+        board.placed[1].at = P::new(13_500_000, 12_000_000);
 
         board.placed[1].footprint = footprint.clone();
         Arc::make_mut(&mut board.placed[0].footprint).keepouts.push(Keepout {

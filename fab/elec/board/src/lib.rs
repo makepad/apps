@@ -32,7 +32,7 @@ use fab_elec_core::{
     canon_enum, canon_struct, canon_tags, Angle, BBox, BlockId, ClassId, CompId, Contour, FeatureRef, ItemId, LayerId, LayerSet, NetId, Nm,
     OnTrack, Path, PolySet, SolverId, Side, P,
 };
-use fab_elec_circuit::{Circuit, Intent, NetClass};
+use fab_elec_circuit::{Circuit, Intent, NetClass, Target};
 use fab_elec_parts::{Footprint, Forbid, Gfx, ThermalRule, ZoneConnect};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -98,6 +98,9 @@ pub struct Board {
     pub classes: Vec<NetClass>,
     /// The circuit's differential pairs mirrored (`Intent::Pair`, in intent order).
     pub pairs: Vec<NetPair>,
+    /// The circuit's parts fixed to an edge mirrored (`edge_parts_of`): their courtyards may
+    /// overhang the outline.
+    pub edge_parts: Vec<CompId>,
     pub placed: Vec<Placed>,
     pub tracks: Vec<Track>,
     pub vias: Vec<Via>,
@@ -119,10 +122,36 @@ pub struct Board {
     /// Derived, kept by the op path like `index`; see `RingIndex`.
     pub rings: RingIndex,
 }
-canon_struct!(Board {
-    unit, name, stackup, outline, nets, classes, pairs, placed, tracks, vias, zones, keepouts, holes,
-    cutouts, graphics, texts, tunings, rules
-});
+// Additive: `edge_parts` is written only when there are some, so a board without keeps its hash.
+impl fab_elec_core::canon::Canon for Board {
+    fn canon(&self, w: &mut fab_elec_core::canon::Writer) {
+        let Board {
+            unit, name, stackup, outline, nets, classes, pairs, edge_parts, placed, tracks, vias, zones, keepouts,
+            holes, cutouts, graphics, texts, tunings, rules, generation: _, next_item: _, index: _, rings: _,
+        } = self;
+        unit.canon(w);
+        name.canon(w);
+        stackup.canon(w);
+        outline.canon(w);
+        nets.canon(w);
+        classes.canon(w);
+        pairs.canon(w);
+        placed.canon(w);
+        tracks.canon(w);
+        vias.canon(w);
+        zones.canon(w);
+        keepouts.canon(w);
+        holes.canon(w);
+        cutouts.canon(w);
+        graphics.canon(w);
+        texts.canon(w);
+        tunings.canon(w);
+        rules.canon(w);
+        if !edge_parts.is_empty() {
+            edge_parts.canon(w);
+        }
+    }
+}
 
 /// Where a board item came from (E4 Q7, ARCHITECTURE 5.7).
 #[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
@@ -162,6 +191,20 @@ pub struct NetPair {
     pub gap: Option<Nm>,
 }
 canon_struct!(NetPair { p, n, gap });
+
+/// The parts a circuit fixes to an edge (`fixed(part, {edge: ..})`), a block's parts with it,
+/// sorted.
+pub fn edge_parts_of(c: &Circuit) -> Vec<CompId> {
+    let mut parts = std::collections::BTreeSet::new();
+    for intent in &c.intents {
+        let Intent::Fixed { t, edge: Some(_), .. } = intent else { continue };
+        match *t {
+            Target::Comp(comp) | Target::Pin(comp, _) => { parts.insert(comp); }
+            Target::Block(b) => parts.extend(c.block_comps(b)),
+        }
+    }
+    parts.into_iter().collect()
+}
 
 /// The circuit's differential pairs in intent order.
 pub fn pairs_of(c: &Circuit) -> Vec<NetPair> {
@@ -715,11 +758,12 @@ impl Board {
     pub fn new(unit: fab_elec_core::BoardId, name: &str) -> Board {
         Board { unit, name: name.into(), stackup: Stackup::standard_2_layer(), rules: Rules::standard(), ..Board::default() }
     }
-    /// Mirror the circuit's nets, classes and differential pairs.
+    /// Mirror the circuit's nets, classes, differential pairs and edge parts.
     pub fn mirror(&mut self, c: &Circuit) {
         self.nets = c.nets.iter().map(|n| BoardNet { name: n.name.clone(), class: n.class }).collect();
         self.classes = c.classes.clone();
         self.pairs = pairs_of(c);
+        self.edge_parts = edge_parts_of(c);
     }
     pub fn copper_count(&self) -> u8 {
         self.stackup.copper().len() as u8

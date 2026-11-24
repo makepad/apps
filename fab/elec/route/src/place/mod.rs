@@ -9,7 +9,8 @@ mod problem;
 
 pub use cost::{Cost, CostTerms};
 pub use free::Free;
-pub use legal::{edge_parts, legalise, LegalOpts, LegalReport};
+pub use fab_elec_board::edge_parts_of as edge_parts;
+pub use legal::{legalise, LegalOpts, LegalReport};
 pub use problem::{BodyShape, Movable, Obstacle, PNet, PinRef, PlaceProblem, Pose};
 
 #[cfg(test)]

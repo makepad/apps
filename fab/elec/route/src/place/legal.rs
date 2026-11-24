@@ -4,7 +4,6 @@
 use super::free::Free;
 use super::{BodyShape, PlaceProblem, Pose};
 use fab_elec_board::Board;
-use fab_elec_circuit::{Circuit, Intent, Target};
 use fab_elec_core::{CompId, Nm};
 use std::collections::BTreeSet;
 
@@ -15,7 +14,8 @@ pub struct LegalOpts {
     /// Parts that keep their spot if it is legal against what does not move, ahead of the rest:
     /// a part the person just dropped. The others move round them.
     pub pin: Vec<CompId>,
-    /// Parts fixed to an edge (`edge_parts`): their bodies may overhang the outline.
+    /// Parts fixed to an edge beyond the board's own (`Board::edge_parts`): their bodies may
+    /// overhang the outline.
     pub edge: Vec<CompId>,
 }
 
@@ -39,19 +39,6 @@ impl LegalReport {
     }
 }
 
-/// The parts a circuit fixes to an edge (`fixed(part, {edge: ..})`), a block's parts with it.
-pub fn edge_parts(circuit: &Circuit) -> Vec<CompId> {
-    let mut parts = BTreeSet::new();
-    for intent in &circuit.intents {
-        let Intent::Fixed { t, edge: Some(_), .. } = intent else { continue };
-        match *t {
-            Target::Comp(c) | Target::Pin(c, _) => { parts.insert(c); }
-            Target::Block(b) => parts.extend(circuit.block_comps(b)),
-        }
-    }
-    parts.into_iter().collect()
-}
-
 /// Make `poses` (one per movable) legal. Pinned parts go first: each keeps its spot when that
 /// is legal against what does not move, or takes the nearest legal one. Then every other part
 /// that is legal where it is stays, larger parts first (then by `CompId`), so a legal board
@@ -61,7 +48,8 @@ pub fn edge_parts(circuit: &Circuit) -> Vec<CompId> {
 pub fn legalise(board: &Board, problem: &PlaceProblem, poses: &mut [Pose], opts: &LegalOpts) -> LegalReport {
     assert_eq!(poses.len(), problem.movables.len(), "one pose per movable");
     let moving: BTreeSet<_> = problem.movables.iter().map(|m| m.item).collect();
-    let edge = problem.movables.iter().filter(|m| opts.edge.contains(&m.comp)).map(|m| m.item).collect();
+    let edge = problem.movables.iter().filter(|m| opts.edge.contains(&m.comp) || board.edge_parts.contains(&m.comp))
+        .map(|m| m.item).collect();
     let mut free = Free::new(board, &moving, edge);
     let area = |i: usize| match &problem.movables[i].shape {
         BodyShape::Courtyard(c) => c.area(),

@@ -173,6 +173,7 @@ fn agrees(
     }
     let mut actual: Vec<_> = index.pose_conflicts(p.id, p.at, p.rot, p.side).map(|hit| match hit {
         Conflict::Courtyard { other, at } => (other, at, None),
+        Conflict::Through { other, at } => (other, at, None),
         Conflict::Keepout { owner, at, message } => (owner, at, Some(message)),
     }).collect();
     actual.sort();
@@ -263,6 +264,8 @@ fn legal(name: &str, case: &str, board: &Board, problem: &PlaceProblem, edge: &[
     let pairs: Vec<_> = index.courtyard_pairs().iter().map(|(a, b, _)| format!("{}/{}", a.refdes, b.refdes)).collect();
     assert!(pairs.is_empty(), "{name} {case}: legal: no courtyards overlap: {pairs:?}");
     assert!(index.keepout_pairs().is_empty(), "{name} {case}: legal: no body in a keepout");
+    let through: Vec<_> = index.through_pairs().iter().map(|(a, b, _)| format!("{}/{}", a.refdes, b.refdes)).collect();
+    assert!(through.is_empty(), "{name} {case}: legal: no through-hole pad under a body on the far side: {through:?}");
     let region = Region::new(board, fab_elec_board::resolve_rules(board, None).edge()).expect("the fixture has an outline");
     for m in &problem.movables {
         let Some(p) = board.placed_item(m.item) else { continue };
@@ -324,3 +327,4 @@ fn check_legalise(name: &str, board: &Board, circuit: &fab_elec_circuit::Circuit
     assert!(!report.unplaced.is_empty() && report.unplaced.len() < poses.len(), "no room: some parts fit and some do not: {} unplaced", report.unplaced.len());
     legal(name, "no room", &posed(&small, problem, &poses, &report.unplaced), problem, &opts.edge);
 }
+

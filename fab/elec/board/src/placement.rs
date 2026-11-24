@@ -35,6 +35,26 @@ fn pads_at(p: &Placed, at: P, rot: Angle, side: Side) -> impl Iterator<Item = Sh
     })
 }
 
+/// Where a part's drilled pads come out on the far side of the board at a pose: each pad's
+/// copper on the far layer and its hole. A through-hole pin and its joint stand there, under
+/// whatever sits on that side. Empty for a part without a drilled pad.
+pub fn through_at(p: &Placed, at: P, rot: Angle, side: Side) -> PolySet {
+    let shapes: Vec<PolySet> = p.footprint.pads.iter().filter_map(|pad| Some((pad, pad.drill.as_ref()?))).flat_map(|(pad, d)| {
+        let c = pad.at.add(d.offset.rotated(pad.rot));
+        let hole = if d.size.x == d.size.y {
+            Shape::Circle { c, r: d.size.x / 2 }
+        } else {
+            Shape::Oval { c, half: P::new(d.size.x / 2, d.size.y / 2), rot: pad.rot }
+        };
+        // Footprints are drawn from the top: their far layer is the back copper.
+        pad.stack.shape_on(LayerId::B_CU).map(|s| s.shape(pad.at, pad.rot)).into_iter().chain([hole])
+    }).map(|s| {
+        let s = if side == Side::Bottom { s.mirrored_x(0) } else { s };
+        s.rotated_about(P::ZERO, rot).translated(at).to_polyset(ARC_ERR)
+    }).collect();
+    PolySet::union_all(&shapes)
+}
+
 /// The box of the part's pads about its origin, at a rotation and side.
 pub fn pads_box(p: &Placed, rot: Angle, side: Side) -> BBox {
     pads_at(p, P::ZERO, rot, side).fold(BBox::EMPTY, |b, s| b.union(s.bbox()))
@@ -64,6 +84,9 @@ pub fn bands_overlap(a: Option<(Nm, Nm)>, b: Option<(Nm, Nm)>) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Conflict {
     Courtyard { other: ItemId, at: P },
+    /// Drilled pads under a body on the far side: the part's own under `other`'s, or `other`'s
+    /// under the part's.
+    Through { other: ItemId, at: P },
     Keepout { owner: ItemId, at: P, message: String },
 }
 
@@ -119,6 +142,21 @@ struct Courtyard<'a> {
     bbox: BBox,
 }
 
+/// A part's drilled pads where they come out (`through_at`), on its `far` side.
+struct Through<'a> {
+    part: &'a Placed,
+    far: Side,
+    area: PolySet,
+    bbox: BBox,
+}
+
+impl<'a> Through<'a> {
+    fn at(part: &'a Placed, at: P, rot: Angle, side: Side) -> Option<Self> {
+        let area = through_at(part, at, rot, side);
+        (!area.is_empty()).then(|| Through { part, far: side.flipped(), bbox: area.bbox(), area })
+    }
+}
+
 /// A snapshot of the board's placement geometry. The scope selects courtyards as in
 /// incremental DRC. A keepout can reach an in-scope courtyard from outside the scope.
 pub struct PlacementIndex<'a> {
@@ -130,6 +168,9 @@ pub struct PlacementIndex<'a> {
     // Whole-board DRC queries the courtyard tree for each keepout. Only pose queries need
     // the reverse index, so DRC keeps its original build cost even on a keepout-heavy board.
     keepout_index: OnceLock<Index<usize>>,
+    throughs: Vec<Through<'a>>,
+    // Only pose queries look a body up among the drilled pads.
+    through_index: OnceLock<Index<usize>>,
     /// Placer mode: a part without a courtyard takes its footprint's box.
     boxes: bool,
 }
@@ -163,7 +204,16 @@ impl<'a> PlacementIndex<'a> {
             let Shape::Poly(area) = area else { return None };
             Some(Keepout { owner, area, layers, side, z })
         }).collect();
-        Self { board, scope, courts, court_index, keepouts, keepout_index: OnceLock::new(), boxes }
+        let throughs = board.placed.iter().filter(|part| !out.contains(&part.id) && scope.is_none_or_box(&part.bbox()))
+            .filter_map(|part| Through::at(part, part.at, part.rot, part.side)).collect();
+        Self {
+            board, scope, courts, court_index, keepouts, keepout_index: OnceLock::new(), throughs,
+            through_index: OnceLock::new(), boxes,
+        }
+    }
+
+    fn through_index(&self) -> &Index<usize> {
+        self.through_index.get_or_init(|| Index::build(self.throughs.iter().enumerate().map(|(i, t)| (t.bbox, i)).collect()))
     }
 
     fn keepout_index(&self) -> &Index<usize> {
@@ -188,6 +238,12 @@ impl<'a> PlacementIndex<'a> {
                 index.insert(area.bbox(), self.keepouts.len());
             }
             self.keepouts.push(Keepout { owner: id, area, layers: k.layers, side: Some(side), z: None });
+        }
+        if let Some(t) = Through::at(part, at, rot, side) {
+            if let Some(index) = self.through_index.get_mut() {
+                index.insert(t.bbox, self.throughs.len());
+            }
+            self.throughs.push(t);
         }
     }
 
@@ -247,11 +303,49 @@ impl<'a> PlacementIndex<'a> {
         pairs
     }
 
+    /// Parts whose drilled pads come out under another part's courtyard on the far side, as
+    /// (the drilled part, the other, a point in both), in DRC order. Each pair once: two
+    /// through-hole parts on opposite sides can each be under the other, and DRC names a
+    /// finding by its parts.
+    pub fn through_pairs(&self) -> Vec<(&'a Placed, &'a Placed, P)> {
+        let mut pairs = Vec::new();
+        for t in &self.throughs {
+            self.court_index.query(t.bbox, |_, j| {
+                let c = &self.courts[j];
+                if c.side == t.far && c.part.id != t.part.id {
+                    if let Some(at) = overlap(&t.area, &c.area) {
+                        pairs.push((t.part, c.part, at));
+                    }
+                }
+                ControlFlow::Continue(())
+            });
+        }
+        let key = |a: &Placed, b: &Placed| (a.id.min(b.id), a.id.max(b.id));
+        pairs.sort_by_key(|(a, b, at)| (key(a, b), *at));
+        pairs.dedup_by_key(|(a, b, _)| key(a, b));
+        pairs
+    }
+
+    /// Parts whose courtyard leaves the board outline, each with a point outside it. A part
+    /// fixed to an edge (`Board::edge_parts`) may overhang; a board without an outline has none.
+    pub fn outside_outline(&self) -> Vec<(&'a Placed, P)> {
+        if self.board.outline.is_empty() { return Vec::new() }
+        let outline = self.board.outline_polyset(ARC_ERR);
+        let outline_box = exact_box(&outline);
+        let mut out: Vec<_> = self.courts.iter().filter(|c| {
+            self.board.edge_parts.binary_search(&c.part.comp).is_err() && !inside(&c.area, &outline, outline_box)
+        }).map(|c| (c.part, c.area.difference(&outline).bbox().center())).collect();
+        out.sort_by_key(|(p, _)| p.id);
+        out.dedup_by_key(|(p, _)| p.id);
+        out
+    }
+
     /// Test one replacement pose against this snapshot. Both its courtyard and its own
     /// keepouts move. The part's old geometry can never conflict with the replacement.
     pub fn pose_conflicts(&self, id: ItemId, at: P, rot: Angle, side: Side) -> impl Iterator<Item = Conflict> {
         let mut hits = Vec::new();
         let mut courts = Vec::new();
+        let mut throughs = Vec::new();
         if let Some(part) = self.board.placed_item(id) {
             let area = body_at(part, at, rot, side, self.boxes);
             let bbox = area.bbox();
@@ -269,6 +363,26 @@ impl<'a> PlacementIndex<'a> {
                     }
                     ControlFlow::Continue(())
                 });
+                self.through_index().query(bbox, |_, i| {
+                    let t = &self.throughs[i];
+                    if t.far == side && t.part.id != id {
+                        if let Some(at) = overlap(&area, &t.area) {
+                            throughs.push((t.part.id, at));
+                        }
+                    }
+                    ControlFlow::Continue(())
+                });
+            }
+            if let Some(t) = Through::at(part, at, rot, side) {
+                self.court_index.query(t.bbox, |_, i| {
+                    let c = &self.courts[i];
+                    if c.side == t.far && c.part.id != id {
+                        if let Some(at) = overlap(&t.area, &c.area) {
+                            throughs.push((c.part.id, at));
+                        }
+                    }
+                    ControlFlow::Continue(())
+                });
             }
             for k in part.footprint.keepouts.iter().filter(|k| k.forbid.has(Forbid::FOOTPRINTS)) {
                 let moved = Keepout {
@@ -279,16 +393,21 @@ impl<'a> PlacementIndex<'a> {
         }
         dedup_keepouts(&mut hits);
         courts.sort_unstable();
+        // Once per other part, either way round, as `through_pairs` counts them.
+        throughs.sort_unstable();
+        throughs.dedup_by_key(|t| t.0);
         hits.into_iter().map(move |(body, owner, at, message)| Conflict::Keepout {
             owner: if owner == id { body } else { owner }, at, message,
         }).chain(courts.into_iter().map(|(other, at)| Conflict::Courtyard { other, at }))
+            .chain(throughs.into_iter().map(|(other, at)| Conflict::Through { other, at }))
     }
 }
 
 /// Where a part may sit on the board: its body inside the outline (a part fixed to an edge may
 /// overhang it), its pads' copper inside the outline less the edge rule (DRC's edge clearance),
-/// and its body clear of the board's holes on either side. DRC reports the first and the last
-/// of these as nothing yet; the placer keeps all three.
+/// and its body clear of the board's holes on either side. DRC reports the first
+/// (`PlacementIndex::outside_outline`) and the second (edge clearance), not yet the third; the
+/// placer keeps all three.
 pub struct Region {
     outline: PolySet,
     /// The outline when it is exactly a box: containment is then a box test.

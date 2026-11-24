@@ -323,9 +323,19 @@ fn content_hash(state: &State) -> [u8; 32] {
 }
 
 /// The first problem of a script that does not evaluate.
-fn first(file: &str, diags: Vec<Diag>) -> Failure {
+fn first(file: &str, error: impl Into<lang::EvalError>) -> Failure {
+    let (diags, imports) = match error.into() {
+        lang::EvalError::Imports(d) => (d, true),
+        lang::EvalError::Document(d) => (d, false),
+    };
     let mut f = diags.first().map(Failure::program).unwrap_or(Failure { lost: None, file: String::new(), line: 1, col: 1, id: String::new(), op: String::new(), message: "the script does not evaluate".into() });
-    f.file = file.to_string();
+    if imports {
+        // The project editor's text has a one-line header before its ordered imports.
+        f.line += 1;
+        f.message = format!("project {}", f.message);
+    } else {
+        f.file = file.to_string();
+    }
     f
 }
 
@@ -428,8 +438,13 @@ impl Scripts {
 }
 
 /// Everything a script compile reads, including only the host inputs its calls can name.
-fn script_key(file: &str, source: &str, assets: &Arc<program::Assets>, facets: &Arc<program::FacetAssets>, pictures: &Arc<picture::Pictures>, context: &program::CompileContext, env: &ScriptEnv, overrides: &[((u32, u32), f64)], scripts: &BTreeMap<String, String>, solved: &program::Solved, skip: &[String]) -> [u8; 32] {
+fn script_key(file: &str, source: &str, assets: &Arc<program::Assets>, facets: &Arc<program::FacetAssets>, pictures: &Arc<picture::Pictures>, context: &program::CompileContext, env: &ScriptEnv, overrides: &[((u32, u32), f64)], state: &State, solved: &program::Solved, skip: &[String]) -> [u8; 32] {
     let mut h = Sha256::new();
+    h.update(&(state.project.imports.len() as u64).to_le_bytes());
+    for import in state.project.imports.iter() {
+        h.update(&(import.len() as u64).to_le_bytes());
+        h.update(import.as_bytes());
+    }
     // The solids a draft builds as their input.
     for id in skip {
         h.update(&[2]);
@@ -448,7 +463,7 @@ fn script_key(file: &str, source: &str, assets: &Arc<program::Assets>, facets: &
     h.update(&[0]);
     h.update(source.as_bytes());
     // The paint files it can read.
-    for (f, t) in scripts.iter().filter(|(f, _)| program::is_paint_file(f)) {
+    for (f, t) in state.scripts.iter().filter(|(f, _)| program::is_paint_file(f)) {
         h.update(&[1]);
         h.update(f.as_bytes());
         h.update(&[0]);
@@ -766,18 +781,20 @@ impl FabModel {
     }
 
     /// One script with these parameter values, compiled once.
-    /// `scripts` are the state's files: the paint files a script reads come from them.
+    /// The project's imports and the paint files a script reads both come from `state`.
     /// `skip`: the solids it builds as their input ([`Self::preview`]).
-    fn script(&self, file: &str, source: &str, names: Option<Arc<lang::names::Names>>, overrides: &[((u32, u32), f64)], scripts: &BTreeMap<String, String>, skip: &[String]) -> Result<Arc<Script>, Failure> {
+    fn script(&self, file: &str, source: &str, names: Option<Arc<lang::names::Names>>, overrides: &[((u32, u32), f64)], state: &State, skip: &[String]) -> Result<Arc<Script>, Failure> {
         let solved = self.solved.get(file).cloned().unwrap_or_default();
-        let key = script_key(file, source, &self.assets, &self.facets, &self.pictures, &self.context, &self.env, overrides, scripts, &solved, skip);
+        let key = script_key(file, source, &self.assets, &self.facets, &self.pictures, &self.context, &self.env, overrides, state, &solved, skip);
         // The key holds the inputs the syntax names; a read it could not see (a library fn reading
         // one, an aliased call) is caught here, so a cached compile never outlives its inputs.
         let same = |s: &Script| s.program.inputs_read.iter().all(|k| self.env.inputs.stamp(k) == s.env.inputs.stamp(k));
         if let Some(s) = self.cache.lock().unwrap().get(&key).filter(|s| same(s)) {
             return Ok(s);
         }
-        let s = Arc::new(program::compile_with(file, source, names, &self.assets, &self.facets, &self.pictures, &self.context, &self.env, overrides.iter().copied().collect(), &solved, skip, &|f| scripts.get(f).cloned()).map_err(|d| first(file, d))?);
+        let mut env = self.env.clone();
+        env.imports = state.project.imports.clone();
+        let s = Arc::new(program::compile_document(file, source, names, &self.assets, &self.facets, &self.pictures, &self.context, env, overrides.iter().copied().collect(), &solved, skip, &HashMap::new(), &|f| state.scripts.get(f).cloned()).map_err(|d| first(file, d))?);
         if !s.program.inputs_read.is_empty() {
             let seen = input_reads(source, &self.env);
             for read in s.program.inputs_read.iter().filter(|r| self.env.gives(&r.0) && !seen.contains(r)) {
@@ -792,7 +809,7 @@ impl FabModel {
     fn compile_ref(&self, state: &State, sref: &ScriptRef, skip: &[String]) -> Result<Arc<Script>, Failure> {
         let fail = |file: &str, message: String| Failure { lost: None, file: file.to_string(), line: 1, col: 1, id: String::new(), op: String::new(), message };
         let Some(source) = state.scripts.get(&sref.file) else { return Err(fail(&sref.file, format!("'{}' is not open in the project", sref.file))) };
-        let base = self.script(&sref.file, source, None, &[], &state.scripts, skip)?;
+        let base = self.script(&sref.file, source, None, &[], state, skip)?;
         let mut overrides = Vec::with_capacity(sref.params.len());
         for (name, v) in &sref.params {
             let Some((_, loc)) = base.param(name) else {
@@ -802,7 +819,7 @@ impl FabModel {
             overrides.push((loc, *v));
         }
         overrides.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok(if overrides.is_empty() { base } else { self.script(&sref.file, source, Some(base.program.names.clone()), &overrides, &state.scripts, skip)? })
+        Ok(if overrides.is_empty() { base } else { self.script(&sref.file, source, Some(base.program.names.clone()), &overrides, state, skip)? })
     }
 
     /// A state compiled: every instance's script with its values, and its placements.
@@ -958,7 +975,7 @@ impl FabModel {
 
     pub fn compile_script(&self, file: &str) -> Result<Arc<Script>, Failure> {
         let source = self.state.scripts.get(file).ok_or_else(|| Failure { lost: None, file: file.into(), line: 1, col: 1, id: String::new(), op: String::new(), message: format!("no script '{file}'") })?;
-        self.script(file, source, None, &[], &self.state.scripts, &[])
+        self.script(file, source, None, &[], &self.state, &[])
     }
 
     /// Evaluate the current project.
@@ -1018,7 +1035,7 @@ impl FabModel {
                         let roots: Vec<&str> = program::ROOTS.iter().map(|r| r.name).collect();
                         lang::edit::add(&source, code, before.as_deref(), &roots).map_err(invalid)?
                     } else if edit.names_solids() {
-                        let s = self.script(file, &source, None, &[], &state.scripts, &[]).map_err(|f| if index == 0 { ApplyError::Build(f) } else { invalid(format!("follows changes that leave {file} not evaluating: {f}")) })?;
+                        let s = self.script(file, &source, None, &[], &state, &[]).map_err(|f| if index == 0 { ApplyError::Build(f) } else { invalid(format!("follows changes that leave {file} not evaluating: {f}")) })?;
                         lang::edit::apply(&s.program, edit).map_err(invalid)?
                     } else {
                         match edit {
@@ -1030,7 +1047,7 @@ impl FabModel {
                                 format!("{}{text}{}", &source[..range.start], &source[range.end..])
                             }
                             other => {
-                                let s = self.script(file, &source, None, &[], &state.scripts, &[]).map_err(ApplyError::Build)?;
+                                let s = self.script(file, &source, None, &[], &state, &[]).map_err(ApplyError::Build)?;
                                 lang::edit::apply(&s.program, other).map_err(invalid)?
                             }
                         }
@@ -1387,9 +1404,9 @@ impl FabModel {
                 continue;
             }
             // A script that does not build says so when the state compiles.
-            let Ok(after) = self.script(file, source, None, &[], &state.scripts, &[]) else { continue };
+            let Ok(after) = self.script(file, source, None, &[], &state, &[]) else { continue };
             let before = match was {
-                Some(was) if was != source => self.script(file, was, None, &[], &self.state.scripts, &[]).ok(),
+                Some(was) if was != source => self.script(file, was, None, &[], &self.state, &[]).ok(),
                 _ => None,
             };
             let tool = changes.iter().any(|c| matches!(c, Change::Script { file: f, edit } if f == file && !matches!(edit, Edit::Program { .. })));
@@ -1408,7 +1425,7 @@ impl FabModel {
             let mut emitted: Vec<(String, Vec<String>)> = Vec::new();
             for sref in state.project.scripts.iter().filter(|r| edited.contains(&&r.file)) {
                 let Some(source) = state.scripts.get(&sref.file) else { continue };
-                if let Ok(s) = self.script(&sref.file, source, None, &[], &state.scripts, &[]) {
+                if let Ok(s) = self.script(&sref.file, source, None, &[], &state, &[]) {
                     emitted.push((sref.name.clone(), s.objects.iter().map(|o| o.name.clone()).collect()));
                 }
             }

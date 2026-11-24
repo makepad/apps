@@ -61,6 +61,7 @@ use std::sync::Arc;
 
 /// A project's file extension (`demo.fab.splash`).
 pub const EXTENSION: &str = "fab.splash";
+const DEFAULT_IMPORT: &str = "use mod.fab.*";
 pub const MESH_EXTENSION: &str = "mesh";
 pub const FACETS_EXTENSION: &str = "facets";
 pub const MEMORY_EXTENSION: &str = "eeprom";
@@ -335,8 +336,10 @@ impl ColorDef {
 }
 
 /// The project: its scripts, linked placements and saved rulers.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Project {
+    /// Top-level `use` statements, in source order, shared with the object scripts.
+    pub imports: Arc<[String]>,
     pub scripts: Vec<ScriptRef>,
     /// One per emitted object the project places (objects without one are free).
     pub places: Vec<Placement>,
@@ -348,6 +351,24 @@ pub struct Project {
     pub settings: Vec<(String, String)>,
     /// The print colours, in order.
     pub colors: Vec<ColorDef>,
+}
+
+impl Default for Project {
+    fn default() -> Self {
+        Self { imports: Arc::from([DEFAULT_IMPORT.to_string()]), scripts: Vec::new(), places: Vec::new(), measures: Vec::new(), test_prints: Vec::new(), settings: Vec::new(), colors: Vec::new() }
+    }
+}
+
+impl std::fmt::Debug for Project {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // content_hash uses this representation. Keep saved hashes for the usual project.
+        let mut project = f.debug_struct("Project");
+        if !matches!(self.imports.as_ref(), [u] if u == DEFAULT_IMPORT) {
+            project.field("imports", &self.imports);
+        }
+        project.field("scripts", &self.scripts).field("places", &self.places).field("measures", &self.measures)
+            .field("test_prints", &self.test_prints).field("settings", &self.settings).field("colors", &self.colors).finish()
+    }
 }
 
 impl Project {
@@ -414,6 +435,13 @@ pub fn parse(text: &str) -> Result<Project, Vec<Diag>> {
         return Err(vec![diag(s.loc, "a project (.fab.splash) holds no geometry: model it in an object script (.cad.splash) and place that with script(...)")]);
     }
     let mut project = Project::default();
+    let syntax = &program.names.syntax;
+    let imports: Vec<_> = syntax.statements().iter()
+        .filter(|s| matches!(s.kind, makepad_script::syntax::Kind::Use { .. }))
+        .map(|s| syntax.text(s).to_string()).collect();
+    if !imports.is_empty() {
+        project.imports = imports.into();
+    }
     let mut errors = Vec::new();
     for root in &program.roots {
         let r = match root.kind {
@@ -1029,11 +1057,19 @@ fn settings_text(settings: &[(String, String)]) -> String {
 
 /// Write a project. `unit` says how an instance's parameter is written (its script's literal).
 pub fn write(project: &Project, unit: &dyn Fn(&str, &str) -> Unit) -> String {
-    let mut out = String::from("// A Fab project: object scripts placed on the plate.\nuse mod.fab.*\n\n");
+    let mut out = String::from("// A Fab project: object scripts placed on the plate.\n");
+    for import in project.imports.iter() {
+        out.push_str(import);
+        out.push('\n');
+    }
+    out.push('\n');
+    // With selective imports the generated project calls may need their module path.
+    let fab = if project.imports.iter().any(|u| u == DEFAULT_IMPORT) { "" } else { "mod.fab." };
     if !project.settings.is_empty() {
-        out.push_str(&format!("settings({})\n\n", settings_text(&project.settings)));
+        out.push_str(&format!("{fab}settings({})\n\n", settings_text(&project.settings)));
     }
     for c in &project.colors {
+        out.push_str(fab);
         out.push_str(&color_text(c));
         out.push('\n');
     }
@@ -1041,7 +1077,7 @@ pub fn write(project: &Project, unit: &dyn Fn(&str, &str) -> Unit) -> String {
         out.push('\n');
     }
     for s in &project.scripts {
-        out.push_str(&format!("script({}", quote(&s.file)));
+        out.push_str(&format!("{fab}script({}", quote(&s.file)));
         if s.name != stem(&s.file) {
             out.push_str(&format!(", name: {}", quote(&s.name)));
         }
@@ -1115,11 +1151,11 @@ pub fn write(project: &Project, unit: &dyn Fn(&str, &str) -> Unit) -> String {
         if !p.supports.is_empty() {
             args.push(supports_text(&p.supports));
         }
-        out.push_str(&format!("place({})\n", args.join(", ")));
+        out.push_str(&format!("{fab}place({})\n", args.join(", ")));
     }
     for m in &project.measures {
         let points = m.points.iter().map(|p| format!("[{}mm, {}mm, {}mm]", num(p[0]), num(p[1]), num(p[2]))).collect::<Vec<_>>().join(", ");
-        out.push_str(&format!("measure(points: [{points}], kind: @{}", m.kind));
+        out.push_str(&format!("{fab}measure(points: [{points}], kind: @{}", m.kind));
         if let Some(name) = &m.name {
             out.push_str(&format!(", name: {}", quote(name)));
         }
@@ -1127,7 +1163,7 @@ pub fn write(project: &Project, unit: &dyn Fn(&str, &str) -> Unit) -> String {
     }
     for t in &project.test_prints {
         let three = |v: [f64; 3]| format!("[{}mm, {}mm, {}mm]", num(v[0]), num(v[1]), num(v[2]));
-        out.push_str(&format!("test_print({}, instance: {}, object: {}", quote(&t.name), quote(&t.instance), quote(&t.object)));
+        out.push_str(&format!("{fab}test_print({}, instance: {}, object: {}", quote(&t.name), quote(&t.instance), quote(&t.object)));
         if t.link > 0 {
             out.push_str(&format!(", link: {}", t.link));
         }

@@ -9,7 +9,7 @@
 //! and root calls take.
 
 use super::protos::{self, PROTOS};
-use super::{input_key, Diag, Input, Inputs, Library, RecordValue, Refusal, RootFn};
+use super::{input_key, Diag, EvalError, Input, Options, RecordValue, Refusal, RootFn};
 use makepad_script::*;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
@@ -679,7 +679,6 @@ fn install(vm: &mut ScriptVm, module: ScriptObject, ext: ScriptObject, ctx: Shar
 pub struct Evaluated {
     pub host: Box<ScriptVmHost<(), ()>>,
     pub bx: Option<Box<ScriptVmBase>>,
-    pub errors: Vec<Diag>,
     /// The parser's warnings on the document: it runs, but likely not as written to
     /// (`[0 0 -30]` is two items).
     pub warnings: Vec<Diag>,
@@ -781,11 +780,33 @@ fn eval_input(vm: &mut ScriptVm, c: &Shared, key: &(String, String), input: &Inp
     read
 }
 
+/// Run just the inherited statements, so the VM retains the sources of live globs.
+fn import_scope(vm: &mut ScriptVm, imports: &[String]) -> Result<ScriptObject, EvalError> {
+    const FILE: &str = "<inherited imports>";
+    let source = imports.join("\n");
+    vm.eval(ScriptMod::new("", "", FILE, 1, 0, &source, &[]));
+    let errors: Vec<_> = vm.take_error_records().iter().map(|e| {
+        if let Some(loc) = e.loc().filter(|l| l.file() == FILE) {
+            let line = loc.line().max(1);
+            let text = source.lines().nth(line as usize - 1).unwrap_or("").trim();
+            Diag { line, col: loc.col() + 1, message: format!("inherited import `{text}`: {}", e.message()) }
+        } else {
+            Diag { line: 1, col: 1, message: format!("inherited imports: {}", e.text()) }
+        }
+    }).collect();
+    if !errors.is_empty() {
+        return Err(EvalError::Imports(errors));
+    }
+    vm.capture_errors();
+    vm.end_scope_of(FILE).ok_or_else(|| EvalError::Imports(vec![Diag { line: 1, col: 1, message: "inherited imports have no evaluation scope".into() }]))
+}
+
 /// Evaluate a document in a fresh VM with `mod.model`.
-pub fn evaluate(source: &str, extension: &str, roots: &[RootFn], overrides: HashMap<(u32, u32), f64>, libraries: &[Library], inputs: &Inputs) -> Evaluated {
+pub fn evaluate(source: &str, opts: &Options, imports: &[String]) -> Result<Evaluated, EvalError> {
+    let (extension, roots, libraries, inputs) = (opts.extension, opts.roots, opts.libraries, opts.inputs);
     let mut host = Box::new(ScriptVmHost::new((), ()));
     let bx = Box::new(ScriptVmBase::new());
-    let ctx: Shared = std::rc::Rc::new(RefCell::new(Ctx { overrides, ..Default::default() }));
+    let ctx: Shared = std::rc::Rc::new(RefCell::new(Ctx { overrides: opts.overrides.clone(), ..Default::default() }));
     let mut vm = ScriptVm { host: host.host_context(), bx };
     vm.set_script_domain("model");
     let module = vm.new_module(id!(model));
@@ -892,14 +913,21 @@ pub fn evaluate(source: &str, extension: &str, roots: &[RootFn], overrides: Hash
     let mut errors: Vec<_> = vm.take_errors().iter().map(|e| diag_of(e)).collect();
     errors.extend(library_errors);
     // A broken environment cannot run the document; keep its original diagnostics.
-    let instructions = if errors.is_empty() {
-        vm.capture_errors();
+    if !errors.is_empty() {
+        return Err(EvalError::Document(errors));
+    }
+    vm.capture_errors();
+    // The imports run before the limit: a top-level body's return ends the budget it ran under.
+    let parent = if imports.is_empty() { None } else { Some(import_scope(&mut vm, imports)?) };
+    vm.with_instruction_limit(EVAL_LIMIT as u64, |vm| {
         // Rows count from 1 like an editor's lines; columns from 0.
-        vm.with_instruction_limit(EVAL_LIMIT as u64, |vm| vm.eval(ScriptMod::new("", "", &(DOC_FILE), 1, 0, &(source), &[])));
-        vm.last_limit_consumed()
-    } else {
-        0
-    };
+        let document = ScriptMod::new("", "", DOC_FILE, 1, 0, source, &[]);
+        match parent {
+            Some(parent) => vm.eval_in_scope(document, parent),
+            None => vm.eval(document),
+        }
+    });
+    let instructions = vm.last_limit_consumed();
     errors.extend(vm.take_errors().iter().map(|e| diag_of(e)).map(|mut d| {
         // An `m.<name>` call that is no builder: what Fab calls it.
         if let Some(name) = d.message.strip_prefix("method ").and_then(|m| m.strip_suffix(" not found on object")) {
@@ -910,13 +938,16 @@ pub fn evaluate(source: &str, extension: &str, roots: &[RootFn], overrides: Hash
         }
         d
     }));
+    if !errors.is_empty() {
+        return Err(EvalError::Document(errors));
+    }
     // Placed as the runtime's errors are ([`loc_of_ip`]).
     let warnings = vm.take_warning_records().iter().filter_map(|w| {
         let loc = w.loc().filter(|loc| loc.file().ends_with(DOC_FILE))?;
         Some(Diag { line: loc.line().max(1), col: loc.col() + 1, message: w.message().to_string() })
     }).collect();
     let bx = vm.bx;
-    Evaluated { host, bx: Some(bx), errors, warnings, ctx, instructions }
+    Ok(Evaluated { host, bx: Some(bx), warnings, ctx, instructions })
 }
 
 /// Reads VM values into [`V`]s.

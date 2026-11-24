@@ -553,6 +553,8 @@ pub struct App {
     print_frame_time: Option<f64>,
     #[rust]
     caption: Option<Caption>,
+    #[rust]
+    caption_requirements: Option<Arc<fab_elec_view::ReqShown>>,
     /// Request ids of Fab's own edits.
     #[rust]
     #[rust]
@@ -5997,6 +5999,14 @@ impl AppMain for App {
         // it, whose redraws re-record it (redraws in the draw itself are not seen).
         if !matches!(event, Event::Draw(_)) {
             let caption = Caption::of(&self.state);
+            let requirements = cx.get_global_ref::<fab_elec_view::ElecLive>().and_then(|live| live.requirements.as_ref());
+            let report_changed = self.caption.is_none()
+                || requirements.map(Arc::as_ptr) != self.caption_requirements.as_ref().map(Arc::as_ptr);
+            if report_changed {
+                self.caption_requirements = requirements.cloned();
+                let bar = self.ui.widget(cx, ids!(caption));
+                fab::ui::topbar::sync_requirements(cx, &bar, self.caption_requirements.as_deref());
+            }
             if self.caption.as_ref() != Some(&caption) {
                 let bar = self.ui.widget(cx, ids!(caption));
                 fab::ui::topbar::sync(cx, &bar, &caption);

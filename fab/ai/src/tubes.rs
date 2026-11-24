@@ -919,10 +919,7 @@ impl Session {
             let object = ev.plate.parts[k].object.clone();
             let changes = self.place_changes(&[orient_move(&ev.plate.parts[k], &turn)], false).map_err(|reply| reply.text)?;
             let request_id = str_arg(args, "request_id").map_or_else(|| self.next_request_id(ORIENT_TOOL), str::to_string);
-            // an AI's turn that breaks a number the person gave is refused (`m.expect`)
-            let was = self.last.clone();
-            let gate = self.expects_gate(was.as_deref(), true);
-            return match self.model.apply_gated(&mut self.eval, &request_id, expected, &changes, cancelled, &gate) {
+            return match self.commit_changes(&request_id, expected, &changes, cancelled, true) {
                 Ok((applied, built)) => {
                     makepad_error_log::flight::mark_ab("fab.orient.apply", &object, tubes.len() as u64, 0);
                     self.orient_was = Some(OrientWas { tubes: tubes.clone(), turn });

@@ -12,7 +12,7 @@ use crate::plate_scene;
 use crate::review::{self, PreparedReview};
 use fab::api::PlateView;
 use fab::model::Scene;
-use fab_ai::{RenderRequest, Session};
+use fab_ai::{Author, RenderRequest, Session};
 use fab_model::eval::Evaluated;
 use fab_model::params::PValue;
 use fab_model::program::ScriptEnv;
@@ -53,9 +53,8 @@ pub enum Job {
     /// Mesh the field parts too (Mesh shading) or not: the plate built again.
     MeshFields(bool),
     ExactDetail(f64),
-    /// A `fab.*` tool call (`tool` is the short name). `person`: the person's own, from Fab's panels
-    /// (a fix they ticked), not the AI's: an edit of it that breaks one of their numbers commits.
-    Call { id: u64, tool: String, args: Value, person: bool },
+    /// A `fab.*` tool call (`tool` is the short name).
+    Call { id: u64, tool: String, args: Value },
     /// Open a project (`.fab.splash`), or an object script (`.cad.splash`) as a new project.
     Open { id: u64, path: PathBuf },
     ImportFile { id: u64, path: PathBuf, new_plate: bool },
@@ -75,8 +74,7 @@ pub enum Job {
     /// Place object script files on the plate (dropped `.cad.splash` files), arranged, as one
     /// undo step.
     AddScripts { id: u64, paths: Vec<PathBuf> },
-    /// Put a mesh the AI hub made of a picture on the plate, as one undo step (`id`: the
-    /// call it answers; `render`: with a render of it for the caller).
+    /// Put a mesh made from a picture on the plate as one undo step. AI calls get a render.
     ImportMesh { id: u64, made: Box<crate::img2mesh::Made>, render: bool },
     /// Repair an imported mesh on this worker, with one undo step and a status job.
     MakePrintable { id: u64, object: String, opts: Value, render: bool },
@@ -417,7 +415,8 @@ impl std::fmt::Debug for Done {
 
 /// A job on its way to the worker, with the job strip's job for it (made when it was
 /// queued, so the wait for the worker shows too and a cancel before it starts is instant).
-type Queued = (Job, Option<JobHandle>);
+/// The author travels with the work even when a tool needs a dedicated job.
+type Queued = (Job, Option<JobHandle>, Author);
 
 pub struct ModelHost {
     /// Numbers come from this shared counter; a reservation takes one early.
@@ -431,7 +430,7 @@ pub struct ModelHost {
     setup_version: Version,
     overhang_list_version: Version,
     /// Jobs a failure can be retried for: what to queue again.
-    retry: HashMap<JobId, Job>,
+    retry: HashMap<JobId, (Job, Author)>,
     /// Tool calls' jobs, by call id (the chat's progress reads them).
     call_jobs: HashMap<u64, JobId>,
     /// The jobs that build the model (open, edit, rebuild, refine), oldest first: the
@@ -472,7 +471,7 @@ pub struct ModelHost {
     docs_newest: Arc<Mutex<HashMap<u64, u64>>>,
     docs_seq: u64,
     /// Document replacements waiting for the electronics host's last documents.
-    held: Vec<(Job, Option<String>)>,
+    held: Vec<(Job, Option<String>, Author)>,
     barrier: bool,
     replacing: Arc<AtomicUsize>,
     switched_now: Arc<AtomicU64>,
@@ -1245,7 +1244,7 @@ fn tool_job(id: u64, tool: &str, args: Value) -> Job {
             return Job::MakePrintable { id, object, opts: args, render: true };
         }
     }
-    Job::Call { id, tool: tool.into(), args, person: false }
+    Job::Call { id, tool: tool.into(), args }
 }
 
 /// `fab.supports {verdicts: true}`: each piece's way out, a search too slow for the model worker. It
@@ -1424,7 +1423,7 @@ fn job_call_id(job: &Job) -> Option<u64> {
 /// input fails the same way.
 fn retry_copy(job: &Job) -> Option<Job> {
     match job {
-        Job::Call { tool, args, .. } if tool == "export" || tool == "save" => Some(Job::Call { id: 0, tool: tool.clone(), args: args.clone(), person: false }),
+        Job::Call { tool, args, .. } if tool == "export" || tool == "save" => Some(Job::Call { id: 0, tool: tool.clone(), args: args.clone() }),
         Job::Open { path, .. } => Some(Job::Open { id: 0, path: path.clone() }),
         Job::ImportFile { path, new_plate, .. } => Some(Job::ImportFile { id: 0, path: path.clone(), new_plate: *new_plate }),
         Job::AddScripts { paths, .. } => Some(Job::AddScripts { id: 0, paths: paths.clone() }),
@@ -2078,9 +2077,10 @@ impl HostState {
         }
     }
 
-    fn process(&mut self, (job, mut running): Queued, ticket: Ticket) {
+    fn process(&mut self, (job, mut running, author): Queued, ticket: Ticket) {
         let Self { session, xr, overhangs, scenes, grows, pool, plates_seen, list_reads, docs_newest, .. } = self;
-        let mut session = session.as_mut().expect("model initialized before jobs");
+        let mut authored = session.as_mut().expect("model initialized before jobs").as_author(author);
+        let mut session = &mut *authored;
         Cx::post_action(HostAction::Ready);
         // A job cancelled while it waited never starts.
         if running.as_ref().is_some_and(|j| j.is_cancelled()) {
@@ -2474,12 +2474,7 @@ impl HostState {
                 }
                 return;
             }
-            Job::Call { id, tool, args, person } => {
-                session.by_person = person;
-                let reply = session.call(&tool, &args, None);
-                session.by_person = false;
-                (id, reply)
-            }
+            Job::Call { id, tool, args } => (id, session.call(&tool, &args, None)),
             Job::ServeXr => {
                 *xr = true;
                 if let Some(ev) = &session.last {
@@ -3185,21 +3180,21 @@ impl ModelHost {
     }
 
     fn queue(&mut self, job: Job) {
+        self.queue_as(job, Author::Person);
+    }
+
+    fn queue_as(&mut self, job: Job, author: Author) {
         let title = job_title(&job);
-        self.queue_titled(job, title);
+        self.queue_inner(job, title, author, false);
     }
 
-    fn queue_titled(&mut self, job: Job, title: Option<String>) {
-        self.queue_inner(job, title, false);
-    }
-
-    fn queue_inner(&mut self, job: Job, title: Option<String>, counted: bool) {
+    fn queue_inner(&mut self, job: Job, title: Option<String>, author: Author, counted: bool) {
         if replaces_document(&job) {
             if !counted {
                 self.replacing.fetch_add(1, Ordering::AcqRel);
             }
             if self.barrier {
-                self.held.push((job, title));
+                self.held.push((job, title, author));
                 return;
             }
         }
@@ -3225,7 +3220,7 @@ impl ModelHost {
         }
         if let Some(h) = &handle {
             if let Some(copy) = retry_copy(&job) {
-                self.retry.insert(h.id(), copy);
+                self.retry.insert(h.id(), (copy, author));
             }
             if let Some(id) = job_call_id(&job) {
                 self.call_jobs.insert(id, h.id());
@@ -3240,10 +3235,10 @@ impl ModelHost {
         self.retry.retain(|id, _| held.contains(id));
         self.call_jobs.retain(|_, id| held.contains(id));
         self.build_jobs.retain(|id| held.contains(id));
-        self.queue_with(job, handle);
+        self.queue_with(job, handle, author);
     }
 
-    fn queue_with(&mut self, job: Job, handle: Option<JobHandle>) {
+    fn queue_with(&mut self, job: Job, handle: Option<JobHandle>, author: Author) {
         if let Some(h) = &handle {
             let mut words = self.words.lock().unwrap();
             h.stage(words.waiting(), None, None);
@@ -3275,7 +3270,7 @@ impl ModelHost {
                     h.cancelled();
                 }
             } else {
-                state.run((job, handle), ticket);
+                state.run((job, handle, author), ticket);
             }
             state.switched_now.store(state.session.as_ref().map_or(0, |s| s.switched), Ordering::Release);
             if replacing {
@@ -3289,8 +3284,8 @@ impl ModelHost {
     pub fn hold_document_changes(&mut self, held: bool) {
         self.barrier = held;
         if !held {
-            for (job, title) in std::mem::take(&mut self.held) {
-                self.queue_inner(job, title, true);
+            for (job, title, author) in std::mem::take(&mut self.held) {
+                self.queue_inner(job, title, author, true);
             }
         }
     }
@@ -3308,16 +3303,16 @@ impl ModelHost {
 
     /// Queue a failed job again (the job strip's Retry). False when it cannot be retried.
     pub fn retry(&mut self, job: JobId) -> bool {
-        let Some(copy) = self.retry.remove(&job) else { return false };
+        let Some((copy, author)) = self.retry.remove(&job) else { return false };
         let id = self.reserve_call_id();
         let copy = match copy {
-            Job::Call { tool, args, person, .. } => Job::Call { id, tool, args, person },
+            Job::Call { tool, args, .. } => Job::Call { id, tool, args },
             Job::Open { path, .. } => Job::Open { id, path },
             Job::ImportFile { path, new_plate, .. } => Job::ImportFile { id, path, new_plate },
             Job::AddScripts { paths, .. } => Job::AddScripts { id, paths },
             other => other,
         };
-        self.queue(copy);
+        self.queue_as(copy, author);
         true
     }
 
@@ -3354,26 +3349,19 @@ impl ModelHost {
     /// An AI call by the id it was given when it was asked for (it waited for a gesture to end).
     pub fn chat_call_as(&mut self, id: u64, tool: &str, args: Value) {
         let title = format!("AI: {}", tool_title(tool));
-        self.queue_titled(tool_job(id, tool, args), Some(title));
+        self.queue_inner(tool_job(id, tool, args), Some(title), Author::Ai, false);
     }
 
-    /// Queue a tool call; its answer comes back as `HostAction::Done` with this id.
+    /// Queue a tool call from the app. Its answer comes back as `HostAction::Done` with this id.
     pub fn call(&mut self, tool: &str, args: Value) -> u64 {
         let id = self.reserve_call_id();
         self.queue(tool_job(id, tool, args));
         id
     }
 
-    /// [`Self::call`] on the person's behalf, from Fab's own panels (a fix they ticked): an edit of
-    /// it that breaks one of their numbers (`m.expect`) commits, as their other edits do.
+    /// A tool invoked from Fab's own panels, such as a fix the person ticked.
     pub fn call_as_person(&mut self, tool: &str, args: Value) -> u64 {
-        let id = self.reserve_call_id();
-        let job = match tool_job(id, tool, args) {
-            Job::Call { id, tool, args, .. } => Job::Call { id, tool, args, person: true },
-            other => other,
-        };
-        self.queue(job);
-        id
+        self.call(tool, args)
     }
 
     /// App-owned read tools use the same id space without queuing model work.
@@ -3544,9 +3532,10 @@ impl ModelHost {
         id
     }
 
-    /// Put a mesh made from a picture on the plate (`id`: a reserved call id).
-    pub fn import_mesh(&mut self, id: u64, made: crate::img2mesh::Made, render: bool) {
-        self.queue(Job::ImportMesh { id, made: Box::new(made), render });
+    /// The completed image request has a chat call id for an agent and none for the Parts panel.
+    pub fn import_mesh(&mut self, id: u64, made: crate::img2mesh::Made, has_chat_call: bool) {
+        let author = if has_chat_call { Author::Ai } else { Author::Person };
+        self.queue_as(Job::ImportMesh { id, made: Box::new(made), render: has_chat_call }, author);
     }
 
     pub fn make_printable(&mut self, object: &str) -> u64 {
@@ -3718,14 +3707,14 @@ mod scene_tests {
             state.docs_newest.lock().unwrap().insert(bed, 2);
             let before = state.session.as_ref().unwrap().model.docs().clone();
             let base = Arc::new(crate::elec_host::electronics(&before));
-            state.process((job(1, texts("older board a\n"), base.clone()), None), Ticket::none());
+            state.process((job(1, texts("older board a\n"), base.clone()), None, Author::Person), Ticket::none());
             assert_eq!(state.session.as_ref().unwrap().model.docs(), &before, "an older queued set is skipped");
             assert_eq!(state.docs_newest.lock().unwrap().get(&bed), Some(&2), "the newest set keeps its turn");
             let current = job(2, docs.clone(), base.clone());
             assert!(job_title(&current).is_none() && !builds_model(&current) && !shapes_model(&current), "documents have no title or rebuild");
             assert!(!left_at_quit(&current) && loads(&current).is_none() && retry_copy(&current).is_none(), "documents must be saved, without a load or retry");
             assert_eq!(class_of(&current), Class::Visible);
-            state.process((current, None), Ticket::none());
+            state.process((current, None, Author::Person), Ticket::none());
             assert!(!state.docs_newest.lock().unwrap().contains_key(&bed), "the newest set consumed its turn");
             let s = state.session.as_mut().unwrap();
             assert_eq!(s.model.docs(), &docs, "documents reach their current bed");
@@ -3740,7 +3729,7 @@ mod scene_tests {
             let before_rejected = state.session.as_ref().unwrap().model.docs().clone();
             let rejected = texts("board a over an unseen change\n");
             state.docs_newest.lock().unwrap().insert(bed, 3);
-            state.process((job(3, rejected.clone(), base), None), Ticket::none());
+            state.process((job(3, rejected.clone(), base), None, Author::Person), Ticket::none());
             let kept = store.kept_aside(&a);
             assert!(Arc::ptr_eq(state.session.as_ref().unwrap().model.docs(), &before_rejected)
                 && kept.len() == 1
@@ -3755,7 +3744,7 @@ mod scene_tests {
             let base = Arc::new(crate::elec_host::electronics(s.model.docs()));
             let moved = texts("board a moved again\n");
             state.docs_newest.lock().unwrap().insert(bed, 4);
-            state.process((job(4, moved.clone(), base), None), Ticket::none());
+            state.process((job(4, moved.clone(), base), None, Author::Person), Ticket::none());
             let s = state.session.as_mut().unwrap();
             assert!(s.model.docs().get("notes.txt").map(|text| text.as_ref()) == Some("the bed's notes\n")
                 && crate::elec_host::same_files(&crate::elec_host::electronics(s.model.docs()), &moved),
@@ -3768,7 +3757,7 @@ mod scene_tests {
             assert_eq!(s.model.docs(), &b_docs, "the other plate has its own board");
             let late = texts("late board a, text intact\n");
             state.docs_newest.lock().unwrap().insert(bed, 5);
-            state.process((job(5, late.clone(), moved), None), Ticket::none());
+            state.process((job(5, late.clone(), moved), None, Author::Person), Ticket::none());
             assert_eq!(state.session.as_ref().unwrap().model.docs(), &b_docs, "late documents never reach the other plate");
             let kept = store.kept_aside(&a);
             assert_eq!(kept.len(), 2, "late documents are kept in their original plate's folder beside the rejected write");
@@ -4114,7 +4103,7 @@ mod person_first {
             Job::Edit { id: 0, edits: Vec::new() },
             Job::Param { id: 0, key: "height".into(), value: PValue::Num(1.0), fallback: None, asked: Instant::now() },
             Job::Source { id: 0, file: "part.cad.splash".into(), text: String::new(), param: None },
-            Job::Call { id: 0, tool: "script".into(), args: Value::Null, person: false },
+            Job::Call { id: 0, tool: "script".into(), args: Value::Null },
             Job::Open { id: 0, path: PathBuf::from("plate") },
             Job::Reload { id: 0 },
         ]

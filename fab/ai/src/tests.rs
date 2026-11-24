@@ -330,9 +330,8 @@ fn an_apply_keeps_an_unnamed_objects_placement() {
     let near = format!("place(\"{instance}\", object: \"lid\", at: [350mm 160mm])");
     let r = call(&mut s, "place", &[("request_id", "edge"), ("expected", &h), ("edits", &near)]);
     assert!(!r.ok && r.text.contains("350 × 320 mm bed") && !r.text.contains("metres"), "an ordinary overhang must give the bed size: {}", r.text);
-    s.by_person = true;
-    let r = call(&mut s, "place", &[("request_id", "person"), ("expected", &h), ("edits", &near)]);
-    s.by_person = false;
+    let person = args(&format!(r#"{{"request_id":"person","expected":"{h}","edits":{}}}"#, quoted(&near)));
+    let r = s.as_author(Author::Person).call("place", &person, None);
     assert!(r.ok, "a person can leave the lid over the bed edge: {}", r.text);
     assert!(s.last.as_ref().unwrap().printability.issues.iter().any(|i| i.kind == "outside_bed" && i.severity == fab_printability::Severity::Error),
         "the person's placement must leave an outside_bed error on the plate");
@@ -345,7 +344,10 @@ fn an_apply_keeps_an_unnamed_objects_placement() {
     let r = call(&mut s, "place", &[("request_id", "b"), ("expected", &h), ("edits", &format!("place(\"{instance}\", object: \"box@6\", at: [60mm 70mm])"))]);
     assert!(r.ok, "an existing off-bed lid must allow a move of the other part: {}", r.text);
     assert_ne!(head(&s), h, "the other part's move must commit");
-    let placed = |s: &Session| (s.model.project_text(), s.last.as_ref().unwrap().plate.parts.iter().map(|p| (p.object.clone(), p.mesh.bounds().center())).collect::<Vec<_>>());
+    let h = head(&s);
+    let drag = s.place_parts(&[PartMove { object: format!("{instance}/lid"), delta: [[1.0, 0.0, 0.0, 30.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]] }]);
+    assert!(drag.ok && head(&s) != h, "a drag further off the bed commits: the app's direct moves are the person's: {}", drag.text);
+    let placed =|s: &Session| (s.model.project_text(), s.last.as_ref().unwrap().plate.parts.iter().map(|p| (p.object.clone(), p.mesh.bounds().center())).collect::<Vec<_>>());
     let before = placed(&s);
     assert!(before.0.contains("box@6") && before.1.len() == 2, "{before:?}");
     let h = head(&s);
@@ -357,6 +359,32 @@ fn an_apply_keeps_an_unnamed_objects_placement() {
     let zones: Vec<_> = s.last.as_ref().unwrap().plate.parts.iter().map(|p| p.paint.as_ref().map_or(0, |sp| sp.settings.len())).collect();
     assert!(zones.contains(&1), "{zones:?}");
     assert_eq!(placed(&s), before, "{src}");
+}
+
+#[test]
+fn an_off_bed_pull_is_refused_only_for_the_ai() {
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let empty = s.model.content();
+    let source = format!("{PRELUDE}let b = m.brep.box({{size: [4mm 4mm 4mm]}})\nobject(b)\n");
+    let r = s.commit("add", vec![Change::AddInstance {
+        file: "block.cad.splash".into(), source: Some(source), name: Some("block".into()), at: Some([347.0, 160.0]),
+    }]);
+    assert!(r.ok, "the box must commit just inside the right edge: {}", r.text);
+    let placed = s.model.head();
+    let r = s.call("select", &args(r#"{"set":[{"solid":"block/b","select":"b.right"}]}"#), None);
+    assert!(r.ok, "the right face must be selectable: {}", r.text);
+    let changes = s.pull_plan(&[]).expect("the selected box face must have a pull plan").template.changes(8.0);
+    let r = s.call("pull", &args(r#"{"by":8}"#), None);
+    assert!(!r.ok && r.text.contains("off the bed"), "the AI pull must be refused for crossing the bed edge: {}", r.text);
+    assert_eq!(s.model.head(), placed, "the refused pull must leave the head at the box placement");
+
+    let r = s.undo_redo(HistoryAction::Undo);
+    assert!(r.ok && s.model.content() == empty, "one undo after refusal must take back the box placement: {}", r.text);
+    let r = s.undo_redo(HistoryAction::Redo);
+    assert!(r.ok && s.model.content() == placed.content, "redo must restore the box before the pull: {}", r.text);
+    let r = s.commit("pull", changes);
+    assert!(r.ok, "the same pull through the app's direct commit must succeed: {}", r.text);
+    assert!(s.last.as_ref().unwrap().plate.parts[0].bounds().max[0] > 350.0, "the person's pull must leave the box beyond the right edge");
 }
 
 /// The code panel commits its whole text (`set_source`): a line typed above an object known
@@ -2889,7 +2917,7 @@ fn the_persons_numbers_hold_the_ai_to_them() {
     let fix = format!(r#"[{{"spot":"{}","fix":"thicken","to":12}}]"#, st::text_of(arm, "id"));
     let r = st::strengthen(&mut f, &fix);
     assert!(!r.ok && r.text.contains("no wider than 100.4 mm") && r.text.contains("change the expect first if the person asked for this"), "a tool's fix is refused, and says what to do: {}", r.text);
-    f.by_person = true;
-    let r = st::strengthen(&mut f, &fix);
+    let person = args(&format!(r#"{{"expected":"{}","fixes":{fix}}}"#, head(&f)));
+    let r = f.as_author(Author::Person).call(strengthen::TOOL, &person, None);
     assert!(r.ok && built(&r.text).contains("fail: 1"), "the person's own fix commits, the failure shown: {}", r.text);
 }

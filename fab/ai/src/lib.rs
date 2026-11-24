@@ -938,6 +938,33 @@ impl Default for Demos {
     }
 }
 
+/// The origin of a model edit, carried from the tool or app entry through its commits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Author {
+    Person,
+    Ai,
+}
+
+/// The session while an app or tool call holds it. Nested calls inherit its author.
+#[must_use]
+pub struct AuthoredSession<'a> {
+    session: &'a mut Session,
+    previous: Option<Author>,
+}
+
+impl std::ops::Deref for AuthoredSession<'_> {
+    type Target = Session;
+    fn deref(&self) -> &Session { self.session }
+}
+
+impl std::ops::DerefMut for AuthoredSession<'_> {
+    fn deref_mut(&mut self) -> &mut Session { self.session }
+}
+
+impl Drop for AuthoredSession<'_> {
+    fn drop(&mut self) { self.session.author = self.previous; }
+}
+
 pub struct Session {
     pub model: FabModel,
     pub eval: Evaluator,
@@ -1021,9 +1048,8 @@ pub struct Session {
     strength_head: Option<Head>,
     /// The joint checks of `last` (by content hash and instance).
     joint_checks: Option<([u8; 32], String, Arc<Vec<makepad_csg_mech::JointCheck>>)>,
-    /// The call in hand is the person's own, from Fab's panels (a fix they ticked), not the AI's:
-    /// an edit of it that breaks one of their numbers (`m.expect`) commits ([`Self::expects_gate`]).
-    pub by_person: bool,
+    /// The current call's author. Outside a call, direct edits belong to the person.
+    author: Option<Author>,
     /// The files of plates' working copies read back this session that were not as Fab wrote
     /// them, each taken as it reads (by plate id; one line naming each): the plate list says so.
     pub outside_edits: BTreeMap<String, Vec<String>>,
@@ -1736,7 +1762,7 @@ impl Session {
         let mut eval = Evaluator::new(machine);
         // the calibrated filament sets kept (one that cannot be read, fab.colour_read names)
         eval.calibrated = Arc::new(fab_model::colour_sets::load_all(&documents).0);
-        Session { holds_bodies: false, test_mode: false, test_bed: None, marks: Default::default(), picks: Default::default(), volume_bases: BTreeMap::new(), weak_memo: Arc::default(), strength_before: None, tubes_memo: Arc::default(), plan_memo: Arc::default(), orient_was: None, strength_head: None, model: FabModel::new("Untitled"), eval, path: None, documents, last: None, compiled: None, draft: None, serial: 0, params: None, autosaved: autosave::Snapshot::default(), store: None, plate: None, demo: None, thumb: None, thumb_autosaved: false, saved: None, made_waiting: None, made_last: None, plates_rev: 0, demos: Demos::default(), env_for: None, switched: 0, kept: Vec::new(), built_head: None, print_setup: None, support_memo: Default::default(), slices: None, joint_checks: None, by_person: false, outside_edits: BTreeMap::new() }
+        Session { holds_bodies: false, test_mode: false, test_bed: None, marks: Default::default(), picks: Default::default(), volume_bases: BTreeMap::new(), weak_memo: Arc::default(), strength_before: None, tubes_memo: Arc::default(), plan_memo: Arc::default(), orient_was: None, strength_head: None, model: FabModel::new("Untitled"), eval, path: None, documents, last: None, compiled: None, draft: None, serial: 0, params: None, autosaved: autosave::Snapshot::default(), store: None, plate: None, demo: None, thumb: None, thumb_autosaved: false, saved: None, made_waiting: None, made_last: None, plates_rev: 0, demos: Demos::default(), env_for: None, switched: 0, kept: Vec::new(), built_head: None, print_setup: None, support_memo: Default::default(), slices: None, joint_checks: None, author: None, outside_edits: BTreeMap::new() }
     }
 
     /// The accepted build's meshes stay in this session's evaluator; the bed's also tells the
@@ -1974,7 +2000,7 @@ impl Session {
                 Err(e) => return (Reply::err(e), None),
             }
         }
-        match self.model.apply(&mut self.eval, &request_id, head, &changes, None) {
+        match self.commit_changes(&request_id, head, &changes, None, true) {
             Ok((applied, built)) => (self.commit_reply(vec![("head", s(applied.head.text())), ("changed", arr(applied.changed.iter().map(s)))], built), None),
             Err(e) => {
                 let p = Self::source_problem(file, &e);
@@ -2259,7 +2285,7 @@ impl Session {
         if let Some(facets) = self.model.facets.get(name) {
             own.model.facets = Arc::new(HashMap::from([(name.to_string(), facets.clone())]));
         }
-        let reply = own.commit("image", changes);
+        let reply = own.as_author(self.commit_author()).commit("image", changes);
         if !reply.ok {
             return Err(reply.text);
         }
@@ -2272,11 +2298,21 @@ impl Session {
         Ok(())
     }
 
-    /// Commit `changes` as one undo step (the app's direct edits).
+    /// Bind the originating author to every commit made while the job holds the session.
+    pub fn as_author(&mut self, author: Author) -> AuthoredSession<'_> {
+        let previous = self.author.replace(author);
+        AuthoredSession { session: self, previous }
+    }
+
+    fn commit_author(&self) -> Author {
+        self.author.unwrap_or(Author::Person)
+    }
+
+    /// Commit `changes` as one undo step with the current author.
     pub fn commit(&mut self, what: &str, changes: Vec<Change>) -> Reply {
         let request_id = self.next_request_id(what);
         let head = self.model.head();
-        match self.model.apply(&mut self.eval, &request_id, head, &changes, None) {
+        match self.commit_changes(&request_id, head, &changes, None, true) {
             Ok((applied, built)) => self.commit_reply(vec![("head", s(applied.head.text())), ("changed", arr(applied.changed.iter().map(s)))], built),
             Err(e) => self.apply_error(e),
         }
@@ -3124,12 +3160,18 @@ impl Session {
         }
     }
 
-    /// Refuse an AI edit that newly breaks a number the person gave (`m.expect`) or puts a part
-    /// off the bed. The person's own calls pass ([`Self::by_person`]). `one_shot`: a
-    /// tool's edit (strengthen, orient, volumes), whose refusal says to change the expect first.
-    pub(crate) fn expects_gate<'a>(&self, before: Option<&'a Evaluated>, one_shot: bool) -> impl Fn(&Evaluated) -> Option<fab_model::eval::Failure> + use<'a> {
-        let person = self.by_person;
-        move |next| if person { None } else { fab_model::expect::newly_failing(before, next, one_shot).or_else(|| newly_off_bed(before, next)) }
+    /// Apply one batch to the model. Only history restores a build by another path.
+    /// `one_shot` selects the refusal wording for tools that cannot also edit the expect.
+    fn commit_changes(
+        &mut self, request_id: &str, expected: Head, changes: &[Change], cancelled: Option<&dyn Fn() -> bool>, one_shot: bool,
+    ) -> Result<(fab_model::Applied, Option<(Compiled, Evaluated)>), ApplyError> {
+        let author = self.commit_author();
+        let before = self.last.as_deref();
+        let expects_gate = |next: &Evaluated| match author {
+            Author::Person => None,
+            Author::Ai => fab_model::expect::newly_failing(before, next, one_shot).or_else(|| newly_off_bed(before, next)),
+        };
+        self.model.apply_gated(&mut self.eval, request_id, expected, changes, cancelled, &expects_gate)
     }
 
     /// A placement report has no source span. On a refusal, point into the submitted script
@@ -3311,12 +3353,11 @@ impl Session {
     /// and the desktop's tools both commit through it.
     pub fn place_parts(&mut self, moves: &[PartMove]) -> Reply {
         let request_id = self.next_request_id("place");
-        self.place_parts_request(moves, &request_id, self.model.head(), false, false, None)
+        self.place_parts_request(moves, &request_id, self.model.head(), false, None)
     }
 
-    /// The placement transaction shared by direct moves and tools, including previews. `by_ai`: a
-    /// move goes through the same gate as a scripted AI placement.
-    fn place_parts_request(&mut self, moves: &[PartMove], request_id: &str, expected: Head, dry_run: bool, by_ai: bool, cancelled: Option<&dyn Fn() -> bool>) -> Reply {
+    /// The placement transaction shared by direct moves and tools, including previews.
+    fn place_parts_request(&mut self, moves: &[PartMove], request_id: &str, expected: Head, dry_run: bool, cancelled: Option<&dyn Fn() -> bool>) -> Reply {
         let changes = match self.place_changes(moves, true) {
             Ok(changes) => changes,
             Err(why) => return why,
@@ -3331,8 +3372,7 @@ impl Session {
                 Err(e) => self.apply_error(e),
             };
         }
-        let gate = self.expects_gate(Some(&ev), false);
-        match self.model.apply_gated(&mut self.eval, request_id, expected, &changes, cancelled, &|next| if by_ai { gate(next) } else { None }) {
+        match self.commit_changes(request_id, expected, &changes, cancelled, false) {
             Ok((applied, built)) => self.commit_reply(vec![
                 ("head", s(applied.head.text())), ("replayed", flag(applied.replayed)),
                 ("changed", arr(applied.changed.iter().map(s))),
@@ -3449,7 +3489,7 @@ impl Session {
             return Reply::err("'normal' is zero; give the face's nonzero outward plate normal from fab.surface or fab.pick");
         }
         let Some(movement) = lay_flat_move(&ev, object, normal) else { return Reply::err("the part has no placed bounds; inspect the plate again") };
-        self.place_parts_request(&[movement], request_id, expected, args.get("dry_run").and_then(Value::as_bool) == Some(true), true, cancelled)
+        self.place_parts_request(&[movement], request_id, expected, args.get("dry_run").and_then(Value::as_bool) == Some(true), cancelled)
     }
 
     fn instance_arg(&self, args: &Value) -> Result<String, String> {
@@ -3484,8 +3524,15 @@ impl Session {
         }
     }
 
-    /// Answer one tool call (`tool` is the short name: `apply`, `render`, ...).
+    /// Answer a tool call. Standalone callers enter as AI. The app's jobs carry their author.
     pub fn call(&mut self, tool: &str, args: &Value, cancelled: Option<&dyn Fn() -> bool>) -> Reply {
+        match self.author {
+            Some(_) => self.dispatch(tool, args, cancelled),
+            None => self.as_author(Author::Ai).dispatch(tool, args, cancelled),
+        }
+    }
+
+    fn dispatch(&mut self, tool: &str, args: &Value, cancelled: Option<&dyn Fn() -> bool>) -> Reply {
         if !matches!(tool, "guide" | "board" | "printer" | "print" | "slice" | "force" | "new" | "save" | "import" | "plates" | "workspace" | "workspace_edit" | "show") && (self.last.is_none() || self.compiled.is_none()) {
             if let Err(e) = self.rebuild() {
                 if !matches!(tool, "inspect" | "apply" | "script" | "history") {
@@ -3919,8 +3966,7 @@ impl Session {
                         Err(e) => self.apply_error(e),
                     };
                 }
-                let gate = self.expects_gate(before.as_deref(), false);
-                match self.model.apply_gated(&mut self.eval, request_id, expected, &edits, cancelled, &gate) {
+                match self.commit_changes(request_id, expected, &edits, cancelled, false) {
                     Ok((applied, built)) => {
                         let mut fields = vec![
                             ("head", s(applied.head.text())),

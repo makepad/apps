@@ -95,7 +95,7 @@ pub struct State {
 #[derive(Clone, Debug)]
 struct Step {
     state: State,
-    label: String,
+    label: Arc<str>,
     /// Its number from the window's step counter, taken at its commit.
     seq: u64,
 }
@@ -757,7 +757,11 @@ impl FabModel {
     }
     /// Labels of the undo steps, oldest first.
     pub fn undo_labels(&self) -> impl Iterator<Item = &str> {
-        self.undo.iter().map(|s| s.label.as_str())
+        self.undo.iter().map(|s| &*s.label)
+    }
+    /// The undo steps, oldest first: each one's number and label.
+    pub fn undo_steps(&self) -> impl DoubleEndedIterator<Item = (u64, &Arc<str>)> + ExactSizeIterator {
+        self.undo.iter().map(|s| (s.seq, &s.label))
     }
 
     /// One script with these parameter values, compiled once.
@@ -1575,7 +1579,7 @@ impl FabModel {
     fn commit(&mut self, state: State, label: String) {
         let old = std::mem::replace(&mut self.state, state);
         let seq = self.steps.fetch_add(1, SeqCst) + 1;
-        self.undo.push_back(Step { state: old, label, seq });
+        self.undo.push_back(Step { state: old, label: label.into(), seq });
         self.logged.fetch_max(seq, SeqCst);
         if self.undo.len() > MAX_HISTORY {
             self.undo.pop_front();

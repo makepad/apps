@@ -335,6 +335,9 @@ pub struct Status {
     /// What is picked in the view ([`fab_ai::picks`]), and its revision: the view and the chat's
     /// chips follow it, whoever picked (the person, the AI, an outside agent).
     pub picks: (u64, Arc<Vec<fab_ai::picks::Pick>>),
+    /// The model history's undo steps, oldest first, by number with their labels: what the
+    /// person changed since the AI's last turn is read from them ([`crate::since`]).
+    pub steps: crate::since::Steps,
 }
 
 #[derive(Debug)]
@@ -558,7 +561,26 @@ fn status_after_job(previous_switch: u64, s: &mut Session) -> Status {
         elec_assets: s.model.elec_assets().clone(),
         elec_memory: s.model.elec_memory().clone(),
         picks: (s.picks.rev, Arc::new(s.picks.list.clone())),
+        steps: undo_steps(&s.model),
     }
+}
+
+thread_local! {
+    /// The steps the last status carried, by the history's length and newest step.
+    static STEPS: std::cell::RefCell<(usize, Option<u64>, crate::since::Steps)> = Default::default();
+}
+
+/// The model's undo steps for a status: built again only when the history moved (O(its steps),
+/// a label is shared, not copied), else the last ones.
+fn undo_steps(model: &fab_model::FabModel) -> crate::since::Steps {
+    let key = (model.undo_steps().len(), model.undo_steps().next_back().map(|(seq, _)| seq));
+    STEPS.with(|cell| {
+        let mut cell = cell.borrow_mut();
+        if (cell.0, cell.1) != key {
+            *cell = (key.0, key.1, Arc::new(model.undo_steps().map(|(seq, label)| (seq, label.clone())).collect()));
+        }
+        cell.2.clone()
+    })
 }
 
 /// A grown part's shape, or none: built, and the plate told. Only a level done (`settled`) asks for

@@ -31,7 +31,8 @@
 //! The job-map mutex covers only inserts, lookups and removals; progress locks cover field reads
 //! or swaps, the basis recipe mutex covers only taking the recipe, and the outbox lock covers
 //! superseding and pushing events. Builds, routes and checks run outside these locks, as does the
-//! UI wake callback. Jobs that need one basis at once wait on its `OnceLock`, on pool threads only.
+//! UI wake callback. Jobs that need one basis at once wait on its `ComputeOnce`, on pool threads
+//! only and without their CPU permit, so the job building it paces like any other.
 //! The UI never waits for work.
 //!
 //! Cost on the thread: a non-global base updates the unit's world in O(delta log n); the first
@@ -67,6 +68,7 @@ use fab_elec_core::{BoardId, ContentHash, NetId};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
+use makepad_core_util::once::ComputeOnce;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
@@ -102,7 +104,7 @@ struct Unit {
 /// needs it, on that job's pool thread, never on the worker's thread.
 struct BasisCell {
     recipe: Mutex<Option<Recipe>>,
-    built: OnceLock<Basis>,
+    built: ComputeOnce<Basis>,
 }
 
 enum Recipe {
@@ -114,7 +116,7 @@ enum Recipe {
 
 impl BasisCell {
     fn new(recipe: Recipe) -> BasisCell {
-        BasisCell { recipe: Mutex::new(Some(recipe)), built: OnceLock::new() }
+        BasisCell { recipe: Mutex::new(Some(recipe)), built: ComputeOnce::new() }
     }
 
     fn get(&self) -> &Basis {
@@ -122,8 +124,8 @@ impl BasisCell {
             heavy("basis");
             let recipe = self.recipe.lock().unwrap_or_else(|e| e.into_inner()).take().expect("an unbuilt basis has its recipe");
             // the recipe's guard is gone before any build, or any wait on the previous basis; other
-            // route jobs block on this initialiser, so the build never parks for the host's pool
-            fab_elec_core::pace::unpaced(|| match recipe {
+            // route jobs wait for this build off the CPU, so it gives the host's pool its turns
+            match recipe {
                 Recipe::Full(base) => {
                     let index = PieceIndex::build(&base.board, &base.fills);
                     let violations = drc(&base.board, &base.conn, &base.rules, &base.fills, None).violations;
@@ -138,7 +140,7 @@ impl BasisCell {
                         drc_indexed(&previous.violations, &index, &base.board, &base.conn, &base.rules, &delta, &[]);
                     Basis { index, violations: Arc::new(violations) }
                 }
-            })
+            }
         })
     }
 }

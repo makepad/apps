@@ -2545,3 +2545,37 @@ fn dragged_scripts_preview_the_plate_their_drop_commits() {
     assert!(ev.warnings.iter().any(|w| w.starts_with("no room") && w.contains("slab")), "{:?}", ev.warnings);
 }
 
+
+/// Every edit's answer leads with what it built: the plate's part and joint counts, then only the
+/// objects and bodies the edit changed (model frame sizes, engine, volume), so a large plate's edit
+/// stays small; `fab.inspect` lists every body, and a dry run says what it would build.
+#[test]
+fn edits_lead_with_what_they_built() {
+    let dir = std::env::temp_dir().join(format!("fab-ai-built-{}", std::process::id()));
+    let mut s = Session::new(Machine::dual_nozzle_350(), dir.clone());
+    s.rebuild().unwrap();
+    let h = head(&s);
+    let program = "use mod.model.*\nuse mod.fab.*\nlet m = mod.model\nlet a = m.box({size: [20mm, 6mm, 20mm] at: [0, 3mm, 0]})\nlet b = m.box({size: [20mm, 6mm, 20mm] at: [22mm, 3mm, 0]})\nlet pa = m.union(a, m.cylinder({radius: 4mm height: 6mm at: [11mm, 3mm, 0]}))\nlet pb = m.union(b, m.cylinder({radius: 4mm height: 6mm at: [11mm, 3mm, 0]}))\nlet h = m.hinge(pa, pb, {at: [11mm, 0, 0]})\nobject(pa)\nlet tag = m.box({size: [8mm, 2mm, 12mm] at: [0, 1mm, 40mm]})\nobject(tag)\n";
+    let r = tool_ok(&mut s, "script", &[("request_id", "a"), ("expected", &h), ("source", program)]);
+    let at = |key: &str| r.text.find(&format!("\n    {key}:")).unwrap_or(usize::MAX);
+    assert!(at("built") < at("diff").min(at("plate")), "built leads the answer: {}", r.text);
+    let built = r.text[at("built")..at("plate")].to_string();
+    assert!(built.contains("parts: 3") && built.contains("joints: 1"), "the hinged pair and the tag, one joint: {built}");
+    assert!(built.contains("size: [8mm, 2mm, 12mm]") && built.contains("engine: @mesh") && built.contains("volume_mm3: 192"), "the tag's model-frame size and volume: {built}");
+    // an edit of the tag lists the tag alone, with the counts
+    let instance = s.model.project().scripts[0].name.clone();
+    let h = head(&s);
+    let r = tool_ok(&mut s, "apply", &[("request_id", "b"), ("expected", &h), ("edits", "set(tag.size, [8mm 2mm 16mm])")]);
+    let at = |key: &str| r.text.find(&format!("\n    {key}:")).unwrap_or(usize::MAX);
+    let built = r.text[at("built")..at("diff").min(at("plate"))].to_string();
+    assert!(built.contains("parts: 3") && built.contains("joints: 1") && built.contains("changed:"), "{built}");
+    assert!(built.contains(&format!("\"{instance}/tag\"")) && built.contains("size: [8mm, 2mm, 16mm]"), "the changed tag: {built}");
+    assert!(!built.contains(&format!("\"{instance}/pa\"")) && !built.contains(&format!("\"{instance}/pb\"")), "unchanged bodies stay out: {built}");
+    // a dry run says what it would build; inspect lists every body
+    let r = mutation(&mut s, "apply", "c", &format!("\"edits\":{},\"dry_run\":true", quoted("set(tag.size, [8mm 4mm 16mm])")));
+    assert!(r.ok && r.text.contains("committed: false") && r.text.contains("built:") && r.text.contains("size: [8mm, 4mm, 16mm]"), "{}", r.text);
+    let r = s.call("inspect", &args(r#"{"program":false}"#), None);
+    let built = &r.text[r.text.find("built:").unwrap()..r.text.find("\n    project:").unwrap()];
+    assert!(built.contains("bodies:") && built.contains(&format!("\"{instance}/pa\"")) && built.contains(&format!("\"{instance}/pb\"")) && built.contains(&format!("\"{instance}/tag\"")), "{built}");
+    std::fs::remove_dir_all(&dir).ok();
+}

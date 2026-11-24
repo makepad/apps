@@ -3,7 +3,7 @@
 A **project** (`name.fab.splash`) places **object scripts** (`name.cad.splash`). A script is a Splash program: builder calls bound by `let`, then `object(part)`. It is a dynamic STL, rebuilt from its parameters. `fab.script` writes a script, `fab.apply` edits one, `fab.place` edits the project; a batch that does not build commits nothing and names file, line, column and part. More: `fab.guide {section: "name"}` (sections at the end).
 
 - `fab.import(path: "part.3mf", new_plate: false)` adds mesh files as project parts with Size parameters and painted facets; `new_plate: true` opens a new plate.
-- `fab.plates {action: "list"}` lists every plate (id, name, file, last edited, `modified`: edits its file lacks yet) and the demos (key, title); `{action: "open", id}` puts a plate on the bed as it was left, `{action: "open", demo: "noise_vase"}` a demo as it ships, `"duplicate"` copies one, `"rename"` (with `name`) and `"remove"` (off the list, files kept). Section: plates.
+- `fab.plates` lists, opens, copies, renames and removes plates and opens the demos: section plates.
 
 ## Units and frames
 
@@ -70,7 +70,7 @@ m.fill(other, brown)
 object([head, lock, other], name: "bust")
 ```
 
-`fab.inspect` and `fab.tree` list such objects under `objects`: each body (its plate part) with its `engine` (`@mesh`, `@exact`, `@field`), and the object's `volume_mm3`. `volume_from` says where the volume comes from: the slice's layers once the plate is sliced (an overlap counts once), else the bodies' own volumes summed (an overlap counts once per body; `pending` while a field body's is still being read). If the slice's checks (`fab.check {slice: true}`) say `object X prints its bodies apart: <why>`, its bodies print as separate parts, with walls and double prints where they overlap.
+`fab.inspect` and `fab.tree` list such objects under `objects`, with their bodies' engines and volume: section project.
 
 Handles are opaque: no operators, no fields but an exact part's faces; numbers and vectors stay values. Builders take one options object, operations take inputs first (`m.fillet(part, radius, {edges})`). Every part takes `at`, `rotate` (X, Y, Z, or `{to: [x y z]}`: its Y turned onto that direction), `scale` (a sweep's `scale` is its own). Parts are named by their `let` (`bracket`, `holes[1]`, inner calls `b.fillet`); nothing prints unless `object(part)`. Exact builders: `box sphere cylinder torus extrude revolve sweep loft union subtract intersect fillet chamfer shell offset mirror` under `m.brep`. Edge selectors, all engines: `@all`, `{top: true}`, `{bottom: true}`, `{y: [a b]}`, `{within: [[min] [max]]}`, `{dir: @y}`, `{kind: @circle}`, `{convex: true}`, `{concave: true}`, `{min_length: 2mm}`, `{near: [x y z]}`, or a list (any of them).
 
@@ -80,11 +80,13 @@ An error names `file:line:col: part (Builder): message`. On an exact part, the l
 
 ## Check your work
 
+Every edit answers `built` first: the plate's parts and joints, then what the edit added or changed, sizes in the model frame. Hold it against what was asked (how many parts, each size, the joints) and say what differs before anything else. Section `checks`.
+
 `fab.render`, `fab.section`, `fab.measure`, `fab.check_mesh` after each big step; `fab.exact` for an exact body's true volume, area, edges and faces; `fab.check` before you finish. Tune with `set(...)` rather than rebuild; `dry_run: true` builds without committing.
 
 ## Sections
 
-`project`, `params`, `edit`, `field`, `plates`, `workflow`, `print`, `paint` (colour, fills, support block and enforce), `find` (a part with no name, by looking), `supports`, `force`, `joints`, `threads`, `weave`, `printability`, `printer`, `image`, `compare`, `annotate`, `host` (panels, generated parts, host keys, frames), `embed` (a nut, a magnet or a board printed into a part), `melt` (heat-set inserts melted into a part after the print), `elec` (circuits, boards, routing, checks, fabrication files, the bench), `names` (other CAD tools' words: patterns, split, helix, hull, gears, mates), `vocabulary` (every builder and its fields, from the code, a group at a time).
+`project`, `params`, `edit`, `field`, `plates`, `workflow`, `print`, `paint` (colour, fills, support block and enforce), `find` (a part with no name, by looking), `supports`, `force`, `joints`, `checks` (what an edit built, what each check answers), `threads`, `weave`, `printability`, `printer`, `image`, `compare`, `annotate`, `host` (panels, generated parts, host keys, frames), `embed` (a nut, a magnet or a board printed into a part), `melt` (heat-set inserts melted into a part after the print), `elec` (circuits, boards, routing, checks, fabrication files, the bench), `names` (other CAD tools' words: patterns, split, helix, hull, gears, mates), `vocabulary` (every builder and its fields, from the code, a group at a time).
 
 <!-- section: project -->
 ## project
@@ -212,6 +214,8 @@ instance: "figure", object: "body", at: [0mm, 0mm, 80mm], size: [30mm, 30mm, 30m
 and `size` in the part's frame.
 
 Objects without a position are arranged on the bed; every object drops onto the plate. The left nozzle reaches X 0-325 and 320 mm high, the right X 25-350 and 325 mm.
+
+`fab.inspect` and `fab.tree` list the objects that print several bodies as one (`object([..])`) under `objects`: each body (its plate part) with its `engine` (`@mesh`, `@exact`, `@field`), and the object's `volume_mm3`. `volume_from` says where the volume comes from: the slice's layers once the plate is sliced (an overlap counts once), else the bodies' own volumes summed (an overlap counts once per body; `pending` while a field body's is still being read). If the slice's checks (`fab.check {slice: true}`) say `object X prints its bodies apart: <why>`, its bodies print as separate parts, with walls and double prints where they overlap.
 
 <!-- section: params -->
 ## params
@@ -730,6 +734,25 @@ let back = m.bond(spine, segs)
   touch, fixes) -> `fab.simulate` scenario `shake` (`articulates`, `binding`)
   and `hang` (`hangs_right`) -> fix and repeat. Clearance joints swing
   freely: they do not hold a pose (`pose` shows `pose_drift`).
+
+<!-- section: checks -->
+## checks
+
+### What an edit built
+
+Every edit (`fab.apply`, `fab.script`, `fab.place`, `fab.fill`, `fab.history`, a dry run) answers `built` before anything else:
+
+```splash
+built: {parts: 3 joints: 1
+    objects: [{instance: "box", parts: 3, joints: 1, size: [42mm, 6mm, 56mm]}]
+    changed: [{part: "box/tag", engine: @mesh, size: [8mm, 2mm, 16mm], volume_mm3: 256.0}]}
+```
+
+- `parts` and `joints` count the whole plate; `objects` are the script instances the edit changed, each with its size over all its bodies; `changed` lists each body it added or changed with its engine, size and volume. Bodies it left alone are not listed (`diff` has the deltas); `fab.inspect`'s `built` lists every body under `bodies`.
+- Sizes are the model frame's (Y up, `[x y z]` as the script writes them), not the bed's: a part laid flat on the bed still reads its height as y. `placed_scale` says a placement scales it on the bed.
+- `volume_mm3: pending` is a field body's volume, read from its field in the background once the build is in. It is not a failure: `fab.inspect` has it then.
+
+Read it first and hold it against what was asked: a missing or extra part, a size off by a factor (radius for diameter, cm for mm), a joint that did not take. Say what differs before you go on.
 
 <!-- section: threads -->
 ## threads

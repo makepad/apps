@@ -1467,9 +1467,15 @@ fn a_sweeps_scale_sizes_it_along_the_way() {
     let src = "use mod.model.*\nuse mod.fab.*\nlet m = mod.model\nlet path = [[0, 0, 0] [0, 10mm, 0] [0, 40mm, 0]]\nlet lock = m.brep.sweep({sketch: Circle{radius: 1mm} path: path scale: [1.2 0.8 0.5]})\nlet horn = m.brep.sweep({sketch: Circle{radius: 1mm} path: path scale: 0.2})\nlet rod = m.sweep({sketch: Circle{radius: 1mm} path: path scale: 0.5})\nplace(lock)\nplace(horn)\nplace(rod)\n";
     let p = eval(src).unwrap();
     let op = |name: &str| &p.graph.node(p.solid(name).unwrap().node).op;
-    let Op::Brep { op: BrepOp::Sweep { path, scale, .. }, .. } = op("lock") else { panic!("lock: {:?}", op("lock")) };
+    let exact_sweep = |name: &str| {
+        let Op::Brep { op: BrepOp::Place { at, rotate, scale }, inputs } = op(name) else { panic!("{name} needs its own exact placement") };
+        assert_eq!((*at, *rotate, *scale), ([0.0; 3], [0.0; 3], [1.0; 3]), "{name}'s sweep scale must leave its placement at identity");
+        let [sweep] = inputs.as_slice() else { panic!("{name} must place one sweep") };
+        &p.graph.node(*sweep).op
+    };
+    let Op::Brep { op: BrepOp::Sweep { path, scale, .. }, .. } = exact_sweep("lock") else { panic!("lock needs an exact sweep") };
     assert_eq!((path.len(), scale.as_slice()), (3, &[1.2, 0.8, 0.5][..]));
-    let Op::Brep { op: BrepOp::Sweep { scale, .. }, .. } = op("horn") else { panic!("horn: {:?}", op("horn")) };
+    let Op::Brep { op: BrepOp::Sweep { scale, .. }, .. } = exact_sweep("horn") else { panic!("horn needs an exact sweep") };
     assert_eq!(scale.len(), 3);
     assert!((scale[0] - 1.0).abs() < 1e-12 && (scale[1] - 0.8).abs() < 1e-12 && (scale[2] - 0.2).abs() < 1e-12, "{scale:?}");
     let Op::Sweep { scale, .. } = op("rod") else { panic!("rod: {:?}", op("rod")) };

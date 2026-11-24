@@ -69,7 +69,7 @@ use makepad_csg_graph::{Align, BoolMode, BrepOp, SplitPiece, SplitPins, Font, Sd
 use makepad_csg_mech::weave::{self, Frame, SquareLink, Weave, WeaveProfile};
 use names::Names;
 use protos::{Kind, Proto};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -632,7 +632,7 @@ pub fn evaluate_skipping(source: &str, opts: &Options, prior: Option<Arc<Names>>
         }
         let named_lines = part_names.iter().filter(|n| n.contains('@')).cloned().collect();
         let fn_calls = fn_calls(&names, &ctx.parts, &part_names);
-        let mut l = Lower { reader, graph: Graph::new(), solids: Vec::new(), notes: Vec::new(), memo: HashMap::new(), bodies: HashMap::new(), lowering: Vec::new(), roots: std::collections::HashSet::new(), names: &names, part_names: &part_names, pieces: ctx.parts.iter().map(|p| p.piece).collect(), fn_calls: &fn_calls, named_lines, unit: opts.unit, assets: opts.assets, images: opts.images, materials: Vec::new(), material_filaments: HashMap::new(), weave: opts.weave, texture_lib: ctx.texture.as_ref().map(|r| r.as_object()), solved: &opts.solved, stress_requests: Vec::new(), grow_requests: Vec::new(), veins_requests: Vec::new(), generated: opts.generated, panels: Vec::new(), gen_requests: Vec::new(), gen_ids: HashMap::new(), skip };
+        let mut l = Lower { reader, graph: Graph::new(), solids: Vec::new(), notes: Vec::new(), memo: HashMap::new(), scaled_holes: HashMap::new(), bodies: HashMap::new(), lowering: Vec::new(), roots: std::collections::HashSet::new(), names: &names, part_names: &part_names, pieces: ctx.parts.iter().map(|p| p.piece).collect(), fn_calls: &fn_calls, named_lines, unit: opts.unit, assets: opts.assets, images: opts.images, materials: Vec::new(), material_filaments: HashMap::new(), weave: opts.weave, texture_lib: ctx.texture.as_ref().map(|r| r.as_object()), solved: &opts.solved, stress_requests: Vec::new(), grow_requests: Vec::new(), veins_requests: Vec::new(), generated: opts.generated, panels: Vec::new(), gen_requests: Vec::new(), gen_ids: HashMap::new(), skip };
         for call in &ctx.roots {
             for (_, value) in &call.args {
                 let v = l.reader.read(*value);
@@ -789,6 +789,8 @@ struct Lower<'a, 'v, 'b> {
     graph: Graph,
     solids: Vec<Solid>,
     memo: HashMap<usize, usize>,
+    /// Hole steps drilled under a scaled placement, by the placement key they bypassed.
+    scaled_holes: HashMap<csg_graph::Key, HashSet<NodeId>>,
     /// Each part's distance field before its placement, by part: lowered once, however many
     /// blends take it.
     bodies: HashMap<usize, (SdfNode, ([f64; 3], [f64; 3]))>,
@@ -1447,20 +1449,20 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
             }
             "BrepFillet" => {
                 let source = brep_child(self, "source", f.need("source")?)?;
-                let op = BrepOp::Fillet { radius: f.len("radius")?, edges: self.edges(&f)? };
+                let op = BrepOp::Fillet { radius: f.len("radius")?, edges: self.edges(&f, source)? };
                 self.skipped(id, op, source)
             }
             "BrepChamfer" => {
                 let source = brep_child(self, "source", f.need("source")?)?;
-                let op = BrepOp::Chamfer { size: f.len("size")?, edges: self.edges(&f)? };
+                let op = BrepOp::Chamfer { size: f.len("size")?, edges: self.edges(&f, source)? };
                 self.skipped(id, op, source)
             }
             "BrepShell" => {
                 let source = brep_child(self, "source", f.need("source")?)?;
                 let is_face = |v: &V| matches!(v, V::Obj(o) if o.proto.as_deref() == Some("Face"));
                 let open = match f.get("open") {
-                    Some(v) if is_face(v) => Open::Faces(vec![self.selector_face(&f, "open", v)?]),
-                    Some(V::Arr(list)) if !list.is_empty() && list.iter().all(is_face) => Open::Faces(list.iter().map(|v| self.selector_face(&f, "open", v)).collect::<Res<_>>()?),
+                    Some(v) if is_face(v) => Open::Faces(vec![self.selector_face(&f, "open", v, source)?]),
+                    Some(V::Arr(list)) if !list.is_empty() && list.iter().all(is_face) => Open::Faces(list.iter().map(|v| self.selector_face(&f, "open", v, source)).collect::<Res<_>>()?),
                     _ => match f.choice("open", "top")? {
                         "bottom" => Open::Bottom,
                         "closed" => Open::Closed,
@@ -1471,7 +1473,7 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
             }
             "BrepPull" => {
                 let source = brep_child(self, "source", f.need("source")?)?;
-                let face = self.selector_face(&f, "face", f.need("face")?)?;
+                let face = self.selector_face(&f, "face", f.need("face")?, source)?;
                 let by = f.len("by")?;
                 // (a pull by nothing leaves the body as it is: a drag passing 0)
                 if by == 0.0 {
@@ -1613,11 +1615,11 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
             "Thread" => Op::Thread { diameter: f.len("diameter")?, pitch: f.opt_len("pitch")?, length: f.len("length")?, clearance: f.opt_len("clearance")?.unwrap_or(0.0), left: f.flag("left", false)?, runout: f.opt_len("runout")?, internal: f.flag("internal", false)? },
             "Fillet" => {
                 let source = field_child(self, "source")?;
-                Op::Fillet { source, radius: f.len("radius")?, edges: self.edges(&f)? }
+                Op::Fillet { source, radius: f.len("radius")?, edges: self.edges(&f, source)? }
             }
             "Chamfer" => {
                 let source = field_child(self, "source")?;
-                Op::Chamfer { source, size: f.len("size")?, edges: self.edges(&f)? }
+                Op::Chamfer { source, size: f.len("size")?, edges: self.edges(&f, source)? }
             }
             "Hole" | "BrepHole" => {
                 let exact = f.proto.name == "BrepHole";
@@ -1633,21 +1635,37 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
                 let depth = f.opt_len("depth")?;
                 let at = f.points3("at")?;
                 if exact {
-                    let mut on = f.get("on").map(|v| self.selector_face(&f, "on", v)).transpose()?;
-                    let hole = |on| BrepOp::Hole { kind, diameter, depth, at, dir, on };
-                    // A placed body is drilled in its own frame, before its placement: its holes'
-                    // points are the body's and move with it.
+                    let mut on = f.get("on").map(|v| self.selector_face(&f, "on", v, source)).transpose()?;
+                    let hole = |at, dir, on| BrepOp::Hole { kind, diameter, depth, at, dir, on };
+                    // A scaled cut is always re-placed, so its scale is explicit on the outer
+                    // node. Use the written factors to distinguish even a near-unit scale.
                     match &self.graph.node(source).op {
-                        Op::Brep { op: BrepOp::Place { at: moved, rotate, scale }, inputs } if inputs.len() == 1 => {
+                        Op::Brep { op: BrepOp::Place { at: moved, rotate, scale }, inputs } if *scale != [1.0; 3] && inputs.len() == 1 => {
                             let (placed, inner) = (BrepOp::Place { at: *moved, rotate: *rotate, scale: *scale }, inputs[0]);
+                            let origin = self.graph.node(source).key;
                             if let Some(face) = &mut on {
-                                face_before_place(face, &self.graph.node(source).key, &self.graph.node(inner).key);
+                                face_before_place(face, &origin, &self.graph.node(inner).key);
                             }
-                            let drilled = self.skipped(id, hole(on), inner);
+                            let drilled = self.skipped(id, hole(at, dir, on), inner);
                             let drilled = self.push(&f, drilled)?;
+                            // Known residual: scaling the drill with the body bypasses the
+                            // source's placement names. Diagnose their later use at the selector.
+                            if matches!(self.graph.node(drilled).op, Op::Brep { op: BrepOp::Hole { .. }, .. }) {
+                                self.scaled_holes.entry(origin).or_default().insert(drilled);
+                            }
                             Op::Brep { op: placed, inputs: vec![drilled] }
                         }
-                        _ => self.skipped(id, hole(on), source),
+                        _ => {
+                            let frame = csg_graph::eval::drill_frame(&self.graph, source);
+                            let rotate = |v: P3| frame.map(|r| r[0] * v[0] + r[1] * v[1] + r[2] * v[2]);
+                            let mut points = at;
+                            for p in &mut points {
+                                let v = rotate(*p);
+                                *p = std::array::from_fn(|i| v[i] + frame[i][3]);
+                            }
+                            let dir = dir.or_else(|| on.is_none().then_some([0.0, -1.0, 0.0])).map(rotate);
+                            self.skipped(id, hole(points, dir, on), source)
+                        }
                     }
                 } else {
                     Op::Hole { source, kind, diameter, depth, at, dir: dir.unwrap_or([0.0, -1.0, 0.0]) }
@@ -1972,12 +1990,16 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
             }
             None => None,
         };
-        if at.is_none() && rotate.is_none() && scale.is_none() {
+        let exact = matches!(self.graph.node(node).op, Op::Brep { .. });
+        // Each exact solid names its faces at its own placement. A hole drilled under
+        // scale or a skipped step already ends in one.
+        if at.is_none() && rotate.is_none() && scale.is_none()
+            && (!exact || matches!(self.graph.node(node).op, Op::Brep { op: BrepOp::Place { .. }, .. })) {
             return Ok(node);
         }
         let (at, rotate, scale) = (at.unwrap_or([0.0; 3]), rotate.unwrap_or([0.0; 3]), scale.unwrap_or([1.0; 3]));
         // A placed body stays a body: the exact ops that follow can still read it.
-        if matches!(self.graph.node(node).op, Op::Brep { .. }) {
+        if exact {
             return self.push(&f, Op::Brep { op: BrepOp::Place { at, rotate, scale }, inputs: vec![node] });
         }
         self.push(&f, Op::Transform { source: node, at, rotate, scale })
@@ -2794,8 +2816,8 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
     }
 
     /// A face a B-rep step selects by, its place recorded ([`Solid::selectors`]).
-    fn selector_face(&mut self, f: &Fields, key: &str, v: &V) -> Res<FaceName> {
-        let name = self.face_name(f, key, v)?;
+    fn selector_face(&mut self, f: &Fields, key: &str, v: &V, input: NodeId) -> Res<FaceName> {
+        let name = self.face_name(f, key, v, input)?;
         // A face its part names (`b.top`) was made with the part, at the part's call: no site
         // of its own ([`edit::selector_site`] finds it in the field).
         let made = v.obj().and_then(|o| o.loc);
@@ -2804,8 +2826,29 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
         Ok(name)
     }
 
+    /// Whether a drill under scale bypassed this origin on the way to the selector's input.
+    /// A union can also bring the original placement back through another operand.
+    fn lost_to_scaled_hole(&self, input: NodeId, origin: &csg_graph::Key) -> bool {
+        let Some(holes) = self.scaled_holes.get(origin) else { return false };
+        let mut pending = vec![input];
+        let mut seen = HashSet::new();
+        let mut drilled = false;
+        while let Some(node) = pending.pop() {
+            if !seen.insert(node) {
+                continue;
+            }
+            let step = self.graph.node(node);
+            if &step.key == origin {
+                return false;
+            }
+            drilled |= holes.contains(&node);
+            pending.extend(step.op.inputs());
+        }
+        drilled
+    }
+
     /// A script face takes its role and the key of its solid's own exact step, through tags.
-    fn face_name(&mut self, f: &Fields, key: &str, v: &V) -> Res<FaceName> {
+    fn face_name(&mut self, f: &Fields, key: &str, v: &V, input: NodeId) -> Res<FaceName> {
         let o = match v {
             V::Obj(o) if o.proto.as_deref() == Some("Face") => o.clone(),
             other => return f.err(format!("'{key}' takes faces of exact parts (b.top, r.face(m.edge(b.top, b.front))), not {}", other.describe())),
@@ -2823,6 +2866,9 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
             }
         }
         let origin = self.graph.node(node).key;
+        if self.lost_to_scaled_hole(input, &origin) {
+            return f.err("a hole on a scaled placement takes the body's own face names with it; select the face before the hole, or place without scale");
+        }
         let role = match o.get("role") {
             Some(V::Id(r)) => r.clone(),
             _ => return f.err(format!("'{key}': a face without its role")),
@@ -2833,20 +2879,20 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
                 _ => return f.err(format!("'{key}': a side is e.side(i)")),
             },
             "blend" => {
-                let a = self.face_name(f, key, o.get("a").unwrap_or(&V::Nil))?;
-                let b = self.face_name(f, key, o.get("b").unwrap_or(&V::Nil))?;
+                let a = self.face_name(f, key, o.get("a").unwrap_or(&V::Nil), input)?;
+                let b = self.face_name(f, key, o.get("b").unwrap_or(&V::Nil), input)?;
                 let (a, b) = if a <= b { (a, b) } else { (b, a) };
                 Role::Blend(Box::new(a), Box::new(b))
             }
             "corner" => {
                 let Some(V::Arr(list)) = o.get("round") else { return f.err(format!("'{key}': a corner is r.corner(a, b, c)")) };
-                let mut round = list.iter().map(|v| self.face_name(f, key, v)).collect::<Res<Vec<_>>>()?;
+                let mut round = list.iter().map(|v| self.face_name(f, key, v, input)).collect::<Res<Vec<_>>>()?;
                 round.sort();
                 round.dedup();
                 Role::Corner(round)
             }
             "inner" => Role::Inner(match o.get("outer") {
-                Some(v) => Some(Box::new(self.face_name(f, key, v)?)),
+                Some(v) => Some(Box::new(self.face_name(f, key, v, input)?)),
                 None => None,
             }),
             r => match FaceRole::from_name(r) {
@@ -2857,7 +2903,7 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
         Ok(FaceName { origin, role })
     }
 
-    fn edges(&mut self, f: &Fields) -> Res<EdgeSel> {
+    fn edges(&mut self, f: &Fields, input: NodeId) -> Res<EdgeSel> {
         let unit = self.unit;
         let one = |v: &V| -> Res<EdgeFilter> {
             let V::Obj(o) = v else { return f.err(format!("an edge selector is @all or {{top: true ...}}, not {}", v.describe())) };
@@ -2920,8 +2966,8 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
             match v {
                 // `m.edge(a, b, {near chain})`: an exact edge by its two faces.
                 V::Obj(o) if o.proto.as_deref() == Some("Edge") => {
-                    let a = self.face_name(f, "edges", o.get("a").unwrap_or(&V::Nil))?;
-                    let b = self.face_name(f, "edges", o.get("b").unwrap_or(&V::Nil))?;
+                    let a = self.face_name(f, "edges", o.get("a").unwrap_or(&V::Nil), input)?;
+                    let b = self.face_name(f, "edges", o.get("b").unwrap_or(&V::Nil), input)?;
                     let near = match o.get("near") {
                         Some(p) => Some(f.p3_of("m.edge near", p)?),
                         None => None,

@@ -1394,6 +1394,7 @@ pub fn tool_title(tool: &str) -> String {
         fab_ai::compare::TOOL => "Comparing with the picture".to_string(),
         "simulate" => "Simulating the mechanism".to_string(),
         "joints" => "Sizing the joints".to_string(),
+        fab_ai::interference::TOOL => "Looking for parts that collide".to_string(),
         "check" | "check_mesh" => "Checking the plate".to_string(),
         "make_printable" => "Making it printable".to_string(),
         "overhangs" => "Finding the overhangs".to_string(),

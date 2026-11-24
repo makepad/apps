@@ -721,6 +721,40 @@ fn pick_names_what_a_pixel_shows() {
     assert!(r.ok && s.model.source("doll.cad.splash").unwrap().contains("let doll = m.blend([torso head], 1.5mm)"), "a hard union becomes a blend: {}", r.text);
 }
 
+/// `fab.interference`: a lid hinged to an arm swings, at one end of its travel, through a post bonded
+/// to the arm; at rest nothing meets. It is found at that pose, as deep as it goes in, while the
+/// hinge's own two parts and the bond are left out by design; a post the lid only touches passes,
+/// and a plate where nothing moves is not checked.
+#[test]
+fn parts_that_meet_in_their_travel_are_found_where_they_meet() {
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    s.rebuild().unwrap();
+    let r = call(&mut s, "interference", &[]);
+    assert!(r.ok && r.text.replace(char::is_whitespace, "").starts_with("{check:@not_checked") && r.text.contains("nothing moves"), "no joints, not checked: {}", r.text);
+    // the lid is 6 mm square and reaches 29 mm from the pin; the post's crossbar is 6 mm square
+    let lidded = |bar_z: f64| format!("use mod.model.*\nuse mod.fab.*\nlet m = mod.model\nlet arm = m.union(m.box({{size: [38mm 6mm 4mm] at: [-11mm 3mm 0]}}), m.cylinder({{radius: 4mm height: 6mm at: [11mm 3mm 0]}}))\nlet lid = m.union(m.box({{size: [26mm 6mm 6mm] at: [27mm 3mm 0]}}), m.cylinder({{radius: 4mm height: 6mm at: [11mm 3mm 0]}}))\nlet post = m.union(m.box({{size: [8mm 6mm {stem}mm] at: [0 3mm {half}mm]}}), m.box({{size: [44mm 6mm 6mm] at: [18mm 3mm {bar_z}mm]}}))\nlet swing = m.hinge(arm, lid, {{at: [11mm 0 0] lower: -90° upper: 90°}})\nlet fixed = m.bond(arm, [post])\nobject(arm, name: \"arm\")\n", stem = bar_z + 3.0, half = (bar_z + 3.0) / 2.0);
+    let h = head(&s);
+    tool_ok(&mut s, "script", &[("request_id", "a"), ("expected", &h), ("source", &lidded(21.0))]);
+    let r = call(&mut s, "interference", &[]);
+    let flat = r.text.replace(char::is_whitespace, "");
+    assert!(r.ok && flat.starts_with("{check:@fail"), "an overlap fails the check: {}", r.text);
+    let rows: Vec<&str> = flat.split("{a:").skip(1).filter(|row| row.contains("depth:")).collect();
+    assert_eq!(rows.len(), 1, "one pair meets, at one end: {}", r.text);
+    assert!(rows[0].contains("/lid\"") && rows[0].contains("/post\""), "the lid and the post: {}", rows[0]);
+    assert!(rows[0].contains("pose:\"swingat90°\"") || rows[0].contains("pose:\"swingat-90°\""), "at the end of the hinge's travel, not at rest: {}", rows[0]);
+    let depth: f64 = rows[0].split("depth:").nth(1).and_then(|d| d.split("mm").next()).and_then(|d| d.parse().ok()).unwrap_or(f64::NAN);
+    assert!((depth - 6.0).abs() < 0.1, "as deep as the lid goes through the crossbar (6 mm): {depth}");
+    assert!(flat.contains("why:\"ajoint'sowntwoparts") && flat.contains("why:\"bonded"), "the hinge's own parts and the bond are left out, with why: {}", r.text);
+    assert!(flat.contains("poses:[\"rest\",\"swingat-90°\",\"swingat90°\"]"), "rest, then each end: {}", r.text);
+    // the crossbar moved out to where the lid's end only touches it
+    let h = head(&s);
+    tool_ok(&mut s, "script", &[("request_id", "b"), ("expected", &h), ("source", &lidded(32.0))]);
+    let r = call(&mut s, "interference", &[]);
+    assert!(r.ok && r.text.replace(char::is_whitespace, "").starts_with("{check:@pass") && r.text.contains("overlaps: []"), "touching is not an overlap: {}", r.text);
+    let r = call(&mut s, "interference", &[("object", "nothing")]);
+    assert!(!r.ok && r.text.contains("has no joints"), "{}", r.text);
+}
+
 /// The AI's loop on a jointed chain: write it, check its joints, run it, read the verdicts.
 /// (The mechanics themselves, including a two-armed ball-and-hinge puppet, are csg_mech's tests.)
 #[test]

@@ -86,7 +86,7 @@ Checks answer `check: @pass`, `@fail` or `@not_checked` with `why`; tell the per
 
 Write each number the person states as `m.expect("8 mm hole", hole, {x: 8mm})`; an edit that breaks one is refused. Change one only when they ask, and say so.
 
-`fab.render`, `fab.section`, `fab.measure`, `fab.check_mesh` after each big step; `fab.exact` for an exact body's true volume, area, edges and faces; `fab.check` before you finish. Tune with `set(...)` rather than rebuild; `dry_run: true` builds without committing.
+`fab.render`, `fab.section`, `fab.measure`, `fab.check_mesh` after each big step; `fab.interference` after editing a jointed object; `fab.exact` for an exact body's true volume, area, edges and faces; `fab.check` before you finish. Tune with `set(...)` rather than rebuild; `dry_run: true` builds without committing.
 
 ## Sections
 
@@ -737,7 +737,8 @@ let back = m.bond(spine, segs)
 - Jointed parts are one object: emitting any of them (or none) puts the whole
   assembly on the plate, its bodies as laid out, placed and dropped together.
 - The loop: `fab.joints` (`check: @pass` when every joint is free, fuse risk, gaps, where the parts
-  touch, fixes) -> `fab.simulate` scenario `shake` (`articulates`, `binding`)
+  touch, fixes) -> `fab.interference` (the other parts that collide, at rest or with a joint at an
+  end of its travel: each pair's depth, where and in which pose) -> `fab.simulate` scenario `shake` (`articulates`, `binding`)
   and `hang` (`hangs_right`) -> fix and repeat. Clearance joints swing
   freely: they do not hold a pose (`pose` shows `pose_drift`).
 
@@ -767,6 +768,7 @@ Each check leads with `check`: `@pass` (it ran and holds), `@fail` (it ran and d
 - `fab.check`: fails on an error of the plate's checks or of the mesh findings. Unsliced it leaves out the sliced checks (`{slice: true}` runs them) and the mesh findings of field parts, which their slice checks.
 - `fab.check_mesh`: fails on an error finding (an open mesh).
 - `fab.joints`, `fab.weave`: fail when a joint or a weave part is not free; `@not_checked` with none. `fab.weave` leaves out the sliced beads unless `as_printed: true`.
+- `fab.interference`: fails when two parts of a jointed object overlap, at rest or with one joint at an end of its travel (its limits, else where its parts touch). Each overlap gives the two parts, `depth`, `at` (model frame, posed) and `pose` (`"lid at 90°"`): move or trim one of them, or narrow the joint's limits. A joint's own two parts and a part and what it is bonded to are `skipped`, with why (`fab.joints` checks a joint's own parts). `@not_checked` when nothing moves.
 - `fab.measure {what: "thread_fit"}`: passes when the thread fits; `verdict` says how it fails (`tight`, `binds`, `loose`, `mismatch`).
 - `fab.measure {what: "mass"}`: its `base` passes when the part stands on its base as modelled.
 

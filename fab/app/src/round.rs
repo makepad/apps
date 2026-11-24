@@ -174,7 +174,7 @@ impl App {
                 self.state.params.dragging = None;
                 live_slice::set_drag_live(false);
                 // a value where the model is (a box closed unchanged) commits nothing
-                let unchanged = (v - r.plan.value).abs() < 1e-9 || (v <= 0.0 && r.plan.then.is_some());
+                let unchanged = (v - r.plan.value).abs() < 1e-9 || (r.op != Op::Pull && v <= 0.0 && r.plan.then.is_some());
                 if unchanged {
                     self.state.params.pending.retain(|(k, _)| *k != key);
                     self.param_action(cx, &P::Cancel { object: object.clone() });
@@ -216,8 +216,9 @@ impl App {
             if let Some(then) = r.plan.then.take() {
                 r.plan.template = then;
             }
-            // a pull's face moved: its handle and values are read again where it is now
-            if r.op == Op::Pull {
+            // a pull's face moved by its values: its handle and values are read again where it is
+            // now (a pull step's own `by`, set as it is, drags on from here)
+            if r.op == Op::Pull && !matches!(r.plan.template.writes, fab_model::params::Writes::Set { .. }) {
                 let picks = r.plan.picks.clone();
                 if let Some(host) = &mut self.host {
                     self.round_ask = Some((host.round_plan(picks, Op::Pull), Op::Pull));

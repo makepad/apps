@@ -1265,6 +1265,65 @@ fn guide_placements_apply() {
 
 /// The AI's tool flow on an exact part, as a model would run it (a stand-in for the model):
 /// read the guide, write a bracket, read its edges, fillet by what it read, bolt it, check it.
+/// A flat face no written value moves, pulled by a step of its own (`m.brep.pull`), as fab.pull
+/// writes it: the part keeps its name and its volume grows by the face's prism; a face with a
+/// hole that borders a fillet pulls, its hole running on; a pull below 0 cuts through; a result
+/// that is no solid is refused and nothing is committed.
+#[test]
+fn a_face_pulled_by_a_step_of_its_own() {
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    s.rebuild().unwrap();
+    let h = head(&s);
+    let source = format!("{PRELUDE}let plate = m.brep.box({{size: [40mm 10mm 30mm]}})\nlet bore = m.brep.cylinder({{radius: 4mm height: 30mm at: [-10mm 0 0]}})\nlet boss = m.brep.box({{size: [10mm 4mm 10mm] at: [10mm 7mm 0]}})\nlet body = m.brep.subtract(m.brep.union(plate, boss), bore)\nlet round = m.brep.fillet(body, 2mm, {{edges: m.edge(plate.top, plate.back)}})\nlet r = m.brep.chamfer(round, 1mm, {{edges: m.edge(plate.top, plate.front)}})\nobject(r)\n");
+    tool_ok(&mut s, "script", &[("request_id", "a"), ("expected", &h), ("script", "slab.cad.splash"), ("source", &source)]);
+    let object = |s: &Session| s.last.as_ref().unwrap().plate.parts.iter().find(|p| p.object.starts_with("slab/")).map(|p| p.object.clone()).unwrap();
+    let body = |s: &mut Session| {
+        let o = object(s);
+        s.exact_body(&o).unwrap().unwrap()
+    };
+    let area = |b: &fab_model::eval::ExactBody, face: &str| b.faces.iter().filter(|f| crate::inspect::face_holds(b, f.id, face)).map(|f| f.size).sum::<f64>();
+    // The bottom pulled in past the top leaves nothing: refused, nothing committed.
+    let h = head(&s);
+    let r = call(&mut s, "apply", &[("request_id", "z"), ("expected", &h), ("script", "slab.cad.splash"), ("edits", "let gone = m.brep.pull(r, {face: plate.bottom by: -30mm})\nunobject(r)\nobject(gone)")]);
+    assert!(!r.ok && r.text.contains("empty") && head(&s) == h, "an empty result is refused: {}", r.text);
+    // The chamfer's flat face: no value moves it, so fab.pull writes a pull step on the body.
+    let bevel = "r.face(m.edge(plate.top, plate.front))";
+    let b = body(&mut s);
+    let (v0, a0) = (b.measure.volume, area(&b, bevel));
+    let r = s.call("select", &args(&format!(r#"{{"set":[{{"solid":"slab/r","select":"{bevel}"}}]}}"#)), None);
+    assert!(r.ok, "{}", r.text);
+    let plan = s.call("pull", &args("{}"), None);
+    assert!(plan.ok && plan.text.contains("after(r)") && plan.text.contains(&format!("let r = m.brep.pull(r, {{face: {bevel} by: <by>}})")) && plan.text.contains("`r` becomes its pull"), "{}", plan.text);
+    let r = s.call("pull", &args(r#"{"by":2}"#), None);
+    let src = s.model.source("slab.cad.splash").unwrap().to_string();
+    assert!(r.ok && src.contains("let r = m.brep.pull(r_chamfer, {face: r_chamfer.face(m.edge(plate.top, plate.front)) by: 2mm})") && object(&s) == "slab/r", "the body becomes its pull, the part keeps its name: {}\n{src}", r.text);
+    let b = body(&mut s);
+    assert!((b.measure.volume - v0 - 2.0 * a0).abs() < 1e-3 * a0, "the face's prism joined on: {} -> {}, face {a0} mm²", v0, b.measure.volume);
+    assert!(area(&b, "r_chamfer.face(m.edge(plate.top, plate.front))") > 0.0, "the moved face keeps its name");
+    // The pick follows the face through the rename; pulled again, the step's `by` moves: no
+    // second pull.
+    let r = s.call("select", &args("{}"), None);
+    assert!(r.ok && r.text.contains("label: \"r_chamfer.face(m.edge(plate.top, plate.front))\"") && !r.text.contains("dropped"), "the pick reads the renamed face: {}", r.text);
+    let r = s.call("pull", &args(r#"{"by":1}"#), None);
+    let src = s.model.source("slab.cad.splash").unwrap().to_string();
+    assert!(r.ok && src.contains("by: 3mm})") && src.matches("m.brep.pull(").count() == 1, "a pulled face pulled again moves its step: {}\n{src}", r.text);
+    let b = body(&mut s);
+    assert!((b.measure.volume - v0 - 3.0 * a0).abs() < 1e-3 * a0, "3 mm in all: {} -> {}", v0, b.measure.volume);
+    // The top: a hole through it, a fillet along one edge; pulled out it keeps both, the bore
+    // running on through what it grew by.
+    let (v1, a1) = (b.measure.volume, area(&b, "plate.top"));
+    let h = head(&s);
+    tool_ok(&mut s, "apply", &[("request_id", "b"), ("expected", &h), ("script", "slab.cad.splash"), ("edits", "let up = m.brep.pull(r, {face: plate.top by: 3mm})\nunobject(r)\nobject(up)")]);
+    let b = body(&mut s);
+    assert!((b.measure.volume - v1 - 3.0 * a1).abs() < 1e-3 * a1 && area(&b, "plate.top") > 0.0 && area(&b, "bore.wall") > 0.0, "the top out 3 mm with its hole: {} -> {}, top {a1} mm²", v1, b.measure.volume);
+    // The boss's top pulled 20 mm in: through the boss and the plate, a square hole.
+    let (v2, a2) = (b.measure.volume, area(&b, "boss.top"));
+    let h = head(&s);
+    tool_ok(&mut s, "apply", &[("request_id", "c"), ("expected", &h), ("script", "slab.cad.splash"), ("edits", "let through = m.brep.pull(up, {face: boss.top by: -20mm})\nunobject(up)\nobject(through)")]);
+    let b = body(&mut s);
+    assert!((v2 - b.measure.volume - a2 * 14.0).abs() < 1e-3 * a2, "the boss and the plate under it cut away: {} -> {}", v2, b.measure.volume);
+}
+
 #[test]
 fn a_filleted_bracket_through_the_tools() {
     let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());

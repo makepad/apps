@@ -72,7 +72,7 @@ object([head, lock, other], name: "bust")
 
 `fab.inspect` and `fab.tree` list such objects under `objects`: each body (its plate part) with its `engine` (`@mesh`, `@exact`, `@field`), and the object's `volume_mm3`. `volume_from` says where the volume comes from: the slice's layers once the plate is sliced (an overlap counts once), else the bodies' own volumes summed (an overlap counts once per body; `pending` while a field body's is still being read). If the slice's checks (`fab.check {slice: true}`) say `object X prints its bodies apart: <why>`, its bodies print as separate parts, with walls and double prints where they overlap.
 
-Handles are opaque: no operators, no fields but an exact part's faces; numbers and vectors stay values. Builders take one options object, operations take inputs first (`m.fillet(part, radius, {edges})`). Every part takes `at`, `rotate` (X, Y, Z, or `{to: [x y z]}`: its Y turned onto that direction), `scale` (a sweep's `scale` is its own). Parts are named by their `let` (`bracket`, `holes[1]`, inner calls `b.fillet`); nothing prints unless `object(part)`. Exact builders: `box sphere cylinder torus extrude revolve sweep loft union subtract intersect fillet chamfer shell offset mirror` under `m.brep`. Edge selectors, all engines: `@all`, `{top: true}`, `{bottom: true}`, `{y: [a b]}`, `{within: [[min] [max]]}`, `{dir: @y}`, `{kind: @circle}`, `{convex: true}`, `{concave: true}`, `{min_length: 2mm}`, `{near: [x y z]}`, or a list (any of them).
+Handles are opaque: no operators, no fields but an exact part's faces; numbers and vectors stay values. Builders take one options object, operations take inputs first (`m.fillet(part, radius, {edges})`). Every part takes `at`, `rotate` (X, Y, Z, or `{to: [x y z]}`: its Y turned onto that direction), `scale` (a sweep's `scale` is its own). Parts are named by their `let` (`bracket`, `holes[1]`, inner calls `b.fillet`); nothing prints unless `object(part)`. Exact builders: `box sphere cylinder torus extrude revolve sweep loft union subtract intersect fillet chamfer shell offset pull mirror` under `m.brep`. Edge selectors, all engines: `@all`, `{top: true}`, `{bottom: true}`, `{y: [a b]}`, `{within: [[min] [max]]}`, `{dir: @y}`, `{kind: @circle}`, `{convex: true}`, `{concave: true}`, `{min_length: 2mm}`, `{near: [x y z]}`, or a list (any of them).
 
 ## Errors
 
@@ -298,6 +298,8 @@ remove("vase_tall")
 Each batch is one undo step. Pass the head from `fab.inspect` (or the last
 answer) as `expected` and a fresh `request_id`. A new object: `fab.script` with
 the whole source (and a new `script` file name). Answers are Splash values.
+
+On an exact part, what the person picks takes one-number gestures, the same as theirs: `fab.round` (edges), `fab.pull` (a face: the values that make it, else `m.brep.pull(b, {face: b.top by: 5mm})`, out or in below 0, its holes with it). A new step makes the part's body that step and keeps the part's name.
 
 <!-- section: field -->
 ## field

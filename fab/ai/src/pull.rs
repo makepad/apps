@@ -14,9 +14,12 @@
 //! its radius made smaller).
 //!
 //! A value written as a number is set where it is, a declared parameter set as that parameter;
-//! a value worked out from others is refused, naming what it is made of. A face no written value
-//! moves on its own (a side of an extrude, a fillet's face) is refused, saying so. The plan is
-//! read from the pick, the exact body and the committed program; nothing is built for it.
+//! a value worked out from others is refused, naming what it is made of. A flat face no written
+//! value moves on its own (a side of an extrude, a face of a boolean's cut) is pulled by a step
+//! of its own: the part's body becomes `m.brep.pull(body, {face: <face> by: d})` right after
+//! what it was (`Edit::After`, the part keeping its name), and once that is written, its `by`.
+//! A curved face no value moves is refused. The plan is read from the pick, the exact body and
+//! the committed program; nothing is built for it.
 use crate::picks::{Kind, Named, Pick};
 use crate::round::{mm_arg, site_or_param, unit, written, Plan};
 use crate::{inspect, Reply, Session};
@@ -107,7 +110,7 @@ impl Session {
         let named = inspect::face_named(&b, face.id, name).ok_or_else(|| format!("the part has no face `{name}` any more"))?;
         let sid = b.parts.get(&named.origin).cloned().ok_or_else(|| format!("`{name}` comes from no solid of the script"))?;
         let Role::Named(role) = &named.role else {
-            return Err(format!("no written value moves `{name}` on its own (it is made where two faces meet or from another face)"));
+            return self.pull_step(p, name, face.normal);
         };
         let role = role.name();
         let c = self.compiled.clone().ok_or("nothing is built yet")?;
@@ -122,7 +125,9 @@ impl Session {
         let fields = edit::call_fields(syn, &call, proto);
         let src = inst.script.source();
         let node_text = |path: &str| path_node(syn, &fields, path).map(|n| crate::round::text(src, n).trim().to_string());
-        let d = drive(solid.proto, role, &node_text).ok_or_else(|| format!("no written value of `{sid}` ({}) moves `{name}` on its own", proto.call))?;
+        let Some(d) = drive(solid.proto, role, &node_text) else {
+            return self.pull_step(p, name, face.normal);
+        };
         if d.centre.is_some() && node_text("rotate").is_some() {
             return Err(format!("`{sid}` is turned (`rotate:`): its size and `at` move along different axes, so pulling `{name}` would move the faces beside it"));
         }
@@ -196,6 +201,70 @@ impl Session {
             value: 0.0,
             min: least.min(0.0),
             max: most.max(0.0),
+            step: 0.1,
+            at,
+            dir,
+            picks: vec![p.id.clone()],
+        })
+    }
+
+    /// A flat face no written value moves: a pull step of its own on the part's body (`by` the
+    /// face's travel), the body keeping its name; once written, its `by`.
+    fn pull_step(&mut self, p: &Pick, name: &str, normal: Option<[f64; 3]>) -> Result<Plan, String> {
+        if normal.is_none() {
+            return Err(format!("no written value moves `{name}` on its own, and only a flat face pulls by a step of its own: `{name}` is curved"));
+        }
+        let c = self.compiled.clone().ok_or("nothing is built yet")?;
+        let (inst, emitted) = c.object(&p.object).ok_or_else(|| format!("no object '{}'", p.object))?;
+        let solid = &inst.script.program.solids[emitted.solid];
+        if !solid.named || solid.call.is_some() {
+            return Err(format!("`{}` has no `let` of its own at the top level: name its body to pull `{name}`", solid.id));
+        }
+        let sid = solid.id.clone();
+        // the face the part's own pull step moves: that step's `by`, not a second pull
+        let mut again = None;
+        if solid.proto == "BrepPull" {
+            let program = &inst.script.program;
+            let proto = makepad_model_script::lang::protos::proto(solid.proto).ok_or_else(|| format!("`{sid}` has no builder"))?;
+            let call = edit::part_call(program, solid)?;
+            let syn = &program.names.syntax;
+            let fields = edit::call_fields(syn, &call, proto);
+            let src = inst.script.source();
+            if path_node(syn, &fields, "face").is_some_and(|n| crate::round::text(src, n).trim() == name) {
+                let params = self.params()?;
+                again = site_or_param(&params, inst, &sid, "by", path_node(syn, &fields, "by"))?;
+            }
+        }
+        let (at, dir) = match p.at {
+            Some((q, n)) => (q, unit(normal.unwrap_or(n)).unwrap_or([0.0, 1.0, 0.0])),
+            None => (p.bounds.map_or([0.0; 3], |(lo, hi)| [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0]), unit(normal.unwrap_or([0.0, 1.0, 0.0])).unwrap_or([0.0, 1.0, 0.0])),
+        };
+        let file = inst.script.file.clone();
+        if let Some((writes, base)) = again {
+            return Ok(Plan {
+                object: p.object.clone(),
+                label: "Pull".into(),
+                says: format!("pulls `{name}` out (in, below 0): `{sid}`'s by"),
+                template: Template { file, kind: PKind::Length, writes: Writes::Many(vec![Linked { writes, base, rate: 1.0 }]) },
+                then: None,
+                value: 0.0,
+                min: -MOST,
+                max: MOST,
+                step: 0.1,
+                at,
+                dir,
+                picks: vec![p.id.clone()],
+            });
+        }
+        Ok(Plan {
+            object: p.object.clone(),
+            label: "Pull".into(),
+            says: format!("pulls `{name}` out (in, below 0): `{sid}` becomes its pull"),
+            template: Template { file: file.clone(), kind: PKind::Length, writes: Writes::After { solid: sid.clone(), code: format!("m.brep.pull({sid}, {{face: {name} by: {AT_VALUE}}})") } },
+            then: Some(Template { file, kind: PKind::Length, writes: Writes::Set { site: format!("{sid}.by") } }),
+            value: 0.0,
+            min: -MOST,
+            max: MOST,
             step: 0.1,
             at,
             dir,

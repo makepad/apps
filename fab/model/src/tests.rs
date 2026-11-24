@@ -8,7 +8,6 @@ const F: &str = "t.cad.splash";
 #[test]
 fn a_script_rebuilds_only_for_the_inputs_it_reads() {
     let m = FabModel::new("test");
-    let scripts = BTreeMap::new();
     let solved = program::Solved::new();
     let inputs = |b1: u8, b2: Option<u8>| lang::Inputs {
         kinds: vec!["board".into()],
@@ -19,7 +18,7 @@ fn a_script_rebuilds_only_for_the_inputs_it_reads() {
         lazy: None,
     };
     let env = ScriptEnv::new(Vec::new(), inputs(1, Some(2)));
-    let key = |source: &str, env: &ScriptEnv| script_key(F, source, &m.assets, &m.facets, &m.pictures, &m.context, env, &[], &scripts, &solved, &[]);
+    let key = |source: &str, env: &ScriptEnv| script_key(F, source, &m.assets, &m.facets, &m.pictures, &m.context, env, &[], m.state(), &solved, &[]);
     let literal = src("let b = board(\"b1\")");
     assert_eq!(key(&literal, &env), key(&literal, &env.clone()), "unchanged inputs keep the cached compile");
     assert_eq!(key(&literal, &env), key(&literal, &ScriptEnv::new(Vec::new(), inputs(1, Some(3)))), "an unread input's hash does not invalidate the compile");
@@ -1164,8 +1163,36 @@ fn a_field_parts_cutter_has_its_box_and_moves() {
 /// script placed twice with other parameter values is two instances.
 #[test]
 fn a_project_saves_its_scripts_and_loads_back() {
-    let (mut m, mut e) = setup();
-    program(&mut m, &mut e, "r1", "let size = param(20mm, min: 5mm, max: 80mm)\nlet cube = m.box({size: [size size size]})\nobject(cube)\n");
+    let text = "// A Fab project: object scripts placed on the plate.\nuse mod.fab.*\nuse mod.model.param\n\nscript(\"t.cad.splash\")\n";
+    let body = "let size = param(20mm, min: 5mm, max: 80mm)\nlet cube = m.box({size: [size size size]})\nobject(cube)\n";
+    let source = format!("let m = mod.model\n{body}");
+    let mut m = FabModel::load("test", text, [(F.to_string(), source.clone())].into()).expect("the project with two imports parses");
+    assert_eq!(m.project_text(), text, "the project's ordered imports round-trip verbatim");
+    let implicit = project::parse("mod.fab.script(\"t.cad.splash\")\n").expect("a project can use qualified calls");
+    assert_eq!(project::write(&implicit, &|_, _| project::Unit::Plain), text.replace("use mod.model.param\n", ""), "a project with no use statements saves the usual Fab import");
+    let script = m.compile_script(F).expect("object and param resolve through the project's imports");
+    assert!(script.object("cube").is_some(), "the inherited object call emits the named cube");
+    assert_eq!(script.source(), source, "the compiled object script retains its own source");
+
+    let mut state = m.state().clone();
+    state.scripts.insert(F.to_string(), format!("{source}    m.param(\"invalid\")\n"));
+    let err = m.compile_ref(&state, &state.project.scripts[0], &[]).expect_err("the invalid param call must report a script error");
+    assert!(err.file == F && err.message.contains("param needs a number"), "the error belongs to the failing object script: {err}");
+    assert_eq!((err.line, err.col), (5, 12), "the error points to m.param's opening parenthesis in the script's own text");
+
+    state.scripts.insert(F.to_string(), source);
+    state.project = project::parse("use mod.model.param\nmod.fab.script(\"t.cad.splash\")\n").expect("a selective import project parses");
+    let err = m.compile_ref(&state, &state.project.scripts[0], &[]).expect_err("removing the Fab import must invalidate the compiled cube");
+    assert!(err.file == F && err.message.contains("variable object not found"), "the script reports the missing import: {err}");
+    state.scripts.insert(F.to_string(), src("let param = 2mm\nlet cube = m.box({size: [param param param]})\nobject(cube)\n"));
+    let explicit = m.compile_ref(&state, &state.project.scripts[0], &[]).expect("a script with its own use lines still builds");
+    assert!(explicit.object("cube").is_some(), "the script's own Fab import and shadowing let build the cube");
+
+    state.project = project::parse("let project_math = mod.math\nuse project_math.*\nmod.fab.script(\"t.cad.splash\")\n").expect("the import resolves in its original project");
+    let err = m.compile_ref(&state, &state.project.scripts[0], &[]).expect_err("the import alone cannot resolve a project-local let");
+    assert!(err.file.is_empty() && err.message.contains("use project_math.*"), "an invalid inherited import identifies the project and statement: {err}");
+
+    let mut e = Evaluator::new(Machine::dual_nozzle_350());
     let (_, c, ev) = apply(&mut m, &mut e, "r2", vec![
         Change::AddInstance { file: F.into(), source: None, name: Some("big".into()), at: Some([250.0, 100.0]) },
         Change::Param { instance: "big".into(), name: "size".into(), value: Some(0.04) },
@@ -3488,7 +3515,7 @@ m.expect("material", body, {volume_mm3: {min: 11000 max: 13000}})
 m.expect("volume", body, {volume_mm3: 12000})
 m.expect("wall", body, {wall: 2mm at: [0 10mm 30mm] tol: 0.2mm})
 "#].concat());
-    let preview = m.script(F, &edited, None, &[], &m.state.scripts, &[]).expect("the edited checks compile");
+    let preview = m.script(F, &edited, None, &[], &m.state, &[]).expect("the edited checks compile");
     let after = &preview.expects;
     let fan = &after[1].wants[0];
     assert_eq!(describe(fan), "at least 60.4 mm", "a lower bound keeps its fractional millimetres");

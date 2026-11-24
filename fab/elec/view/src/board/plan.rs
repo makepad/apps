@@ -1,10 +1,11 @@
 //! Pure key-action plans over a committed design.
 
 use fab_elec_board::text::{arrange_references, LabelBlocker};
-use fab_elec_board::{Area, Board, BoardOp, Field, Flash, Item, Origin, Tent, Via, ViaKind, Zone, ZoneSettings};
+use fab_elec_board::{Anchor, Area, Board, BoardOp, Field, Flash, Item, Origin, Placed, Tent, Via, ViaKind, Zone, ZoneSettings};
 use fab_elec_circuit::NetKind;
-use fab_elec_core::{BBox, BoardId, ItemId, LayerId, LayerSet, NetId, Nm, PolySet, P};
-use fab_elec_design::{Design, DesignOp, PartRef, Place};
+use fab_elec_core::{Angle, BBox, BoardId, CompId, ItemId, LayerId, LayerSet, NetId, Nm, PolySet, Side, P};
+use fab_elec_design::{Design, DesignOp, PartRef, Place, Resolved};
+use std::collections::{HashMap, HashSet};
 
 /// A key action's result: the ops to commit as one undo step and its label.
 #[derive(Clone, PartialEq, Debug)]
@@ -199,6 +200,248 @@ pub fn zone(design: &Design, unit: BoardId, area: BBox, net: Option<NetId>, laye
         origin: Origin::Authored,
     };
     Ok(Plan { ops: vec![DesignOp::Board { unit, op: BoardOp::Add(Item::Zone(zone)) }], label: format!("Zone {name} on {layer_name}") })
+}
+
+/// The courtyard silhouette in board coordinates, including bottom-side mirroring. Imported
+/// footprints can lack a courtyard; use their placement extent in that case.
+pub(super) fn courtyard_box(part: &Placed) -> BBox {
+    let bounds = BBox::of_points(part.footprint.courtyard.rings().flatten().map(|&p| part.to_board(p)));
+    if bounds.is_empty() { part.bbox() } else { bounds }
+}
+
+pub(super) fn part_refusal(part: &Placed) -> Option<String> {
+    if part.locked { return Some(format!("{} is locked", part.refdes)); }
+    match part.origin {
+        Origin::Block { detached: false, .. } => Some(format!("{} belongs to a block", part.refdes)),
+        Origin::Derived { .. } => Some(format!("{} follows another board", part.refdes)),
+        _ => None,
+    }
+}
+
+/// The unique parts in selection order. Resolve the whole selection before planning any move.
+struct Parts<'a> {
+    board: &'a Board,
+    selected: Vec<&'a Placed>,
+}
+
+impl<'a> Parts<'a> {
+    fn new(design: &'a Design, unit: BoardId, ids: &[CompId]) -> Result<Self, String> {
+        let unit = design.unit(unit).ok_or("no board here")?;
+        let board = unit.board.as_deref().ok_or("no board here")?;
+        let placed: HashMap<_, _> = board.placed.iter().map(|part| (part.comp, part)).collect();
+        let mut seen = HashSet::new();
+        let mut selected = Vec::new();
+        for id in ids.iter().filter(|id| seen.insert(**id)) {
+            let part = placed.get(id).copied().ok_or_else(|| {
+                let name = unit.circuit.comps.iter().find(|c| c.id == *id).map_or("part", |c| c.refdes.as_str());
+                format!("{name} is not placed")
+            })?;
+            if let Some(why) = part_refusal(part) { return Err(why); }
+            selected.push(part);
+        }
+        Ok(Self { board, selected })
+    }
+
+    // Twice the pivot coordinates retain half-nanometre centres until the final grid rounding.
+    fn pivot(&self) -> Result<(i64, i64), String> {
+        match self.selected.as_slice() {
+            [] => Err("select a placed part".into()),
+            [part] => Ok((2 * i64::from(part.at.x), 2 * i64::from(part.at.y))),
+            parts => {
+                let b = parts.iter().fold(BBox::EMPTY, |b, p| b.union(courtyard_box(p)));
+                Ok((i64::from(b.min.x) + i64::from(b.max.x), i64::from(b.min.y) + i64::from(b.max.y)))
+            }
+        }
+    }
+
+    fn named(&self, verb: &str) -> String {
+        let names: Vec<_> = self.selected.iter().take(2).map(|p| p.refdes.as_str()).collect();
+        let mut label = format!("{verb} {}", names.join(", "));
+        if self.selected.len() > 2 {
+            label.push_str(&format!(" (+{})", self.selected.len() - 2));
+        }
+        label
+    }
+
+    fn finish(&self, changes: PartChanges, label: String) -> Result<Resolved, String> {
+        if changes.ops.is_empty() {
+            return Err("nothing would change".into());
+        }
+        let unit = self.board.unit;
+        let mut ops: Vec<_> = changes.ops.into_iter().map(|op| DesignOp::Board { unit, op }).collect();
+        // The batch snaps retained ends to their pads. Only a change of side can take a
+        // pad off the track's layer; through-hole pads can keep their anchor across a flip.
+        if !changes.flipped.is_empty() {
+            let (copper, layers) = (self.board.copper_set(), self.board.copper_count());
+            for track in &self.board.tracks {
+                let mut ends = track.ends;
+                for end in &mut ends {
+                    let Anchor::Pad { placed, pad } = *end else { continue };
+                    if changes.flipped.get(&placed).is_some_and(|p| !p.pad_layers(pad, copper, layers).has(track.layer)) {
+                        *end = Anchor::Free;
+                    }
+                }
+                if ends != track.ends {
+                    ops.push(DesignOp::Board { unit, op: BoardOp::SetField { item: track.id, field: Field::Ends(ends) } });
+                }
+            }
+        }
+        let ids: Vec<_> = self.selected.iter().map(|p| p.id).collect();
+        ops.extend(label_ops(unit, self.board, &ops, &ids));
+        Ok(Resolved { ops, label, place: vec![] })
+    }
+}
+
+#[derive(Default)]
+struct PartChanges {
+    ops: Vec<BoardOp>,
+    flipped: HashMap<ItemId, Placed>,
+}
+
+impl PartChanges {
+    fn pose(&mut self, part: &Placed, dx: i64, dy: i64, rot: Angle, side: Side) -> Result<(), String> {
+        if (dx, dy, rot, side) == (0, 0, part.rot, part.side) { return Ok(()); }
+        let nm = |v| Nm::try_from(v).map_err(|_| format!("{} would move outside the board coordinate range", part.refdes));
+        let at = P::new(nm(i64::from(part.at.x) + dx)?, nm(i64::from(part.at.y) + dy)?);
+        let by = P::new(nm(dx)?, nm(dy)?);
+        if by != P::ZERO {
+            self.ops.push(BoardOp::Move { item: part.id, by });
+        }
+        if rot != part.rot {
+            self.ops.push(BoardOp::SetField { item: part.id, field: Field::Rot(rot) });
+        }
+        if side != part.side {
+            self.ops.push(BoardOp::SetField { item: part.id, field: Field::Side(side) });
+            self.flipped.insert(part.id, Placed { at, rot, side, ..part.clone() });
+        }
+        Ok(())
+    }
+}
+
+/// Rotate about the anchor of one part or the combined courtyard centre of several.
+pub fn rotate(design: &Design, unit: BoardId, ids: &[CompId], by: Angle) -> Result<Resolved, String> {
+    let parts = Parts::new(design, unit, ids)?;
+    let (cx, cy) = parts.pivot()?;
+    let (sin, cos) = by.sin_cos();
+    let mut changes = PartChanges::default();
+    if by != Angle::ZERO {
+        for part in &parts.selected {
+            let x = f64::from(part.at.x) - cx as f64 / 2.0;
+            let y = f64::from(part.at.y) - cy as f64 / 2.0;
+            let dx = ((cos - 1.0) * x - sin * y).round() as i64;
+            let dy = (sin * x + (cos - 1.0) * y).round() as i64;
+            changes.pose(part, dx, dy, part.rot.add(by), part.side)?;
+        }
+    }
+    parts.finish(changes, parts.named("Rotate"))
+}
+
+/// Reflect across the vertical pivot line. In to_board the local mirror precedes rotation:
+/// reflecting the result swaps the side and negates that rotation (M R(a) = R(-a) M).
+pub fn flip(design: &Design, unit: BoardId, ids: &[CompId]) -> Result<Resolved, String> {
+    let parts = Parts::new(design, unit, ids)?;
+    let (cx, _) = parts.pivot()?;
+    let mut changes = PartChanges::default();
+    for part in &parts.selected {
+        changes.pose(part, cx - 2 * i64::from(part.at.x), 0, part.rot.neg(), part.side.flipped())?;
+    }
+    parts.finish(changes, parts.named("Flip"))
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Edge { Left, Right, Top, Bottom, CentreX, CentreY }
+
+impl Edge {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Left => "left", Self::Right => "right", Self::Top => "top", Self::Bottom => "bottom",
+            Self::CentreX => "centre_x", Self::CentreY => "centre_y",
+        }
+    }
+
+    fn coordinate(self, b: BBox) -> Nm {
+        match self {
+            Self::Left => b.min.x, Self::Right => b.max.x, Self::Top => b.max.y, Self::Bottom => b.min.y,
+            Self::CentreX => b.center().x, Self::CentreY => b.center().y,
+        }
+    }
+}
+
+/// Bring each selected courtyard edge or centre line to the matching line of their union.
+pub fn align(design: &Design, unit: BoardId, ids: &[CompId], edge: Edge) -> Result<Resolved, String> {
+    let parts = Parts::new(design, unit, ids)?;
+    let changes = align_changes(&parts.selected, edge)?;
+    parts.finish(changes, format!("Align {} parts {}", parts.selected.len(), edge.name().replace('_', " ")))
+}
+
+fn align_changes(selected: &[&Placed], edge: Edge) -> Result<PartChanges, String> {
+    let n = selected.len();
+    if n < 2 { return Err("select at least two parts to align".into()); }
+    let boxes: Vec<_> = selected.iter().map(|p| courtyard_box(p)).collect();
+    let target = edge.coordinate(boxes.iter().copied().fold(BBox::EMPTY, BBox::union));
+    let mut changes = PartChanges::default();
+    for (part, b) in selected.iter().zip(boxes) {
+        let delta = i64::from(target) - i64::from(edge.coordinate(b));
+        let (dx, dy) = match edge {
+            Edge::Left | Edge::Right | Edge::CentreX => (delta, 0),
+            Edge::Top | Edge::Bottom | Edge::CentreY => (0, delta),
+        };
+        changes.pose(part, dx, dy, part.rot, part.side)?;
+    }
+    Ok(changes)
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Axis { X, Y }
+
+impl Axis {
+    pub fn name(self) -> &'static str { match self { Self::X => "x", Self::Y => "y" } }
+}
+
+/// Keep the two outer parts (ordered by courtyard centre) and equalise the signed gaps.
+/// Round cumulative gap distances so an indivisible nanometre never accumulates across a row.
+pub fn distribute(design: &Design, unit: BoardId, ids: &[CompId], axis: Axis) -> Result<Resolved, String> {
+    let parts = Parts::new(design, unit, ids)?;
+    let changes = distribute_changes(&parts.selected, axis)?;
+    parts.finish(changes, format!("Distribute {} parts along {}", parts.selected.len(), axis.name()))
+}
+
+fn distribute_changes(selected: &[&Placed], axis: Axis) -> Result<PartChanges, String> {
+    let n = selected.len();
+    if n < 3 { return Err("select at least three parts to distribute".into()); }
+    let mut spans: Vec<_> = selected.iter().map(|&part| {
+        let b = courtyard_box(part);
+        let (lo, hi) = match axis { Axis::X => (b.min.x, b.max.x), Axis::Y => (b.min.y, b.max.y) };
+        (part, i64::from(lo), i64::from(hi))
+    }).collect();
+    spans.sort_by_key(|(part, lo, hi)| (lo + hi, *lo, part.id));
+    let inner = &spans[1..n - 1];
+    let widths: i64 = inner.iter().map(|(_, lo, hi)| hi - lo).sum();
+    let gaps = spans[n - 1].1 - spans[0].2 - widths;
+    let mut cursor = spans[0].2;
+    let mut changes = PartChanges::default();
+    for (i, &(part, lo, hi)) in inner.iter().enumerate() {
+        let offset = (gaps as f64 * (i + 1) as f64 / (n - 1) as f64).round() as i64;
+        let delta = cursor + offset - lo;
+        let (dx, dy) = match axis { Axis::X => (delta, 0), Axis::Y => (0, delta) };
+        changes.pose(part, dx, dy, part.rot, part.side)?;
+        cursor += hi - lo;
+    }
+    Ok(changes)
+}
+
+/// The strip tests movement only when it opens the flyout, without cloning the board or arranging labels.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Arrangement { Align(Edge), Distribute(Axis) }
+
+impl Arrangement {
+    pub(super) fn available(self, parts: &[&Placed]) -> bool {
+        let changes = match self {
+            Self::Align(edge) => align_changes(parts, edge),
+            Self::Distribute(axis) => distribute_changes(parts, axis),
+        };
+        changes.is_ok_and(|c| !c.ops.is_empty())
+    }
 }
 
 /// The gap between parts placed side by side, and below the board.
@@ -400,6 +643,132 @@ mod tests {
         assert!(labels.iter().any(|op| matches!(op,
             DesignOp::Board { op: BoardOp::SetField { item, field: Field::Label(FpTextKind::Reference, Some(_)) }, .. } if *item == part.id)),
             "the via moved onto {}'s label moves the label: {labels:?}", part.refdes);
+    }
+
+    #[test]
+    fn placed_part_transforms_and_undo() {
+        let mut design = fab_elec_fixtures::ledctl();
+        let index = design.units.iter().position(|u| u.board.is_some()).unwrap();
+        let unit = design.units[index].id;
+        // Keep the three footprints under test and both ends of the LED's track. Other
+        // rows of LEDs would only repeat the label-arrangement work on every assertion.
+        let paths = ["usb.j", "mcu.dbg", "lamps[0].d"];
+        let fixture = Arc::make_mut(design.units[index].board.as_mut().unwrap());
+        fixture.placed.retain(|p| paths.contains(&p.path.as_str()) || p.path == "lamps[0].r");
+        let led = fixture.placed.iter().find(|p| p.path == paths[2]).unwrap().id;
+        fixture.tracks.retain(|t| t.ends.iter().any(|a| a.item() == Some(led)));
+        fixture.reindex();
+        let board = design.units[index].board.clone().unwrap();
+        // Different footprints in increasing X order, a bottom-side header and a routed LED.
+        let parts = paths.map(|path|
+            board.placed.iter().find(|p| p.path == path).expect("ledctl places the selected part"));
+        let ids = parts.map(|p| p.comp);
+        let bounds = |part: &Placed| BBox::of_points(
+            part.footprint.courtyard.rings().flatten().map(|&point| part.to_board(point)));
+        let whole = parts.iter().map(|p| bounds(p)).fold(BBox::EMPTY, BBox::union);
+        assert!(!whole.is_empty(), "the fixture supplies physical courtyard edges");
+        let apply = |edit: Resolved| {
+            let mut changed = design.clone();
+            let applied = changed.apply_all(&edit.ops, false).expect("the edit applies through the user's path");
+            let after = changed.unit(unit).unwrap().board.clone().unwrap();
+            let [step] = applied.as_slice() else { panic!("{} must be one board batch", edit.label) };
+            changed.apply_all(&step.inverse(), true).expect("the single inverse applies");
+            let restored = Arc::make_mut(changed.units[index].board.as_mut().unwrap());
+            restored.generation = board.generation; // undo advances this counter
+            assert_eq!(&*restored, &*board, "one undo of {} restores the board, including all reference labels", edit.label);
+            after
+        };
+
+        let solo = apply(rotate(&design, unit, &ids[..1], Angle::deg(-37.0)).unwrap());
+        let p = solo.placed_item(parts[0].id).unwrap();
+        assert_eq!(p.at, parts[0].at, "a single rotation keeps the part's own anchor");
+        assert_eq!(p.rot, parts[0].rot.add(Angle::deg(-37.0)), "a negative rotation turns clockwise");
+
+        let edit = rotate(&design, unit, &ids, Angle::QUARTER).unwrap();
+        assert_eq!(edit.label, format!("Rotate {}, {} (+1)", parts[0].refdes, parts[1].refdes), "the group label names and counts the parts");
+        let after = apply(edit);
+        let old_track = &board.tracks[0];
+        let end = old_track.ends.iter().position(|a| a.item() == Some(parts[2].id)).expect("the LED has an anchored track");
+        let Anchor::Pad { placed, pad } = old_track.ends[end] else { panic!("the LED track ends on its pad") };
+        let rotated_track = &after.tracks[0];
+        let endpoint = if end == 0 { rotated_track.path.start } else { rotated_track.path.end() };
+        assert_eq!(rotated_track.ends[end], old_track.ends[end], "rotation retains the LED pad anchor");
+        assert_eq!(Some(endpoint), after.placed_item(placed).unwrap().pad_at(pad), "the anchored copper follows the rotated pad");
+        let cx = (f64::from(whole.min.x) + f64::from(whole.max.x)) / 2.0;
+        let cy = (f64::from(whole.min.y) + f64::from(whole.max.y)) / 2.0;
+        for old in parts {
+            let new = after.placed_item(old.id).unwrap();
+            let expected = P::from_f(cx + cy - f64::from(old.at.y), cy - cx + f64::from(old.at.x));
+            assert_eq!(new.at, expected, "{} orbits the centre of the combined courtyards counter-clockwise", old.refdes);
+            assert_eq!(new.rot, old.rot.add(Angle::QUARTER), "{} also turns a quarter turn", old.refdes);
+        }
+        for group in [&ids[1..2], &ids[..]] {
+            let flipped = apply(flip(&design, unit, group).unwrap());
+            if group.contains(&parts[2].comp) {
+                let track = &flipped.tracks[0];
+                assert_eq!(track.ends[end], Anchor::Free, "flipping the SMD LED frees its old-layer track end");
+                assert!(fab_elec_board::dangling_ends(&flipped, track)[end], "the released SMD track end is Dangling");
+            }
+            let twice_x = if group.len() == 1 { 2 * parts[1].at.x } else { whole.min.x + whole.max.x };
+            for &id in group {
+                let old = board.placed_of(id).unwrap();
+                let new = flipped.placed_of(id).unwrap();
+                assert_eq!(new.side, old.side.flipped(), "{} switches board side", old.refdes);
+                for pad in &old.footprint.pads {
+                    let was = old.to_board(pad.at);
+                    assert_eq!(new.to_board(pad.at), P::new(twice_x - was.x, was.y),
+                        "flipping {} mirrors each pad about the selection's vertical axis", old.refdes);
+                }
+            }
+        }
+        for edge in [Edge::Left, Edge::CentreY] {
+            let after = apply(align(&design, unit, &ids, edge).unwrap());
+            for old in parts {
+                let new = after.placed_item(old.id).unwrap();
+                let b = bounds(new);
+                match edge {
+                    Edge::Left => assert_eq!((b.min.x, new.at.y), (whole.min.x, old.at.y), "left edges align with only horizontal moves"),
+                    Edge::CentreY => assert_eq!((b.center().y, new.at.x), (whole.center().y, old.at.x), "centre lines align with only vertical moves"),
+                    _ => unreachable!(),
+                }
+                assert_eq!((new.rot, new.side), (old.rot, old.side), "alignment preserves each pose's orientation");
+            }
+        }
+        let after = apply(distribute(&design, unit, &[ids[2], ids[0], ids[1]], Axis::X).unwrap());
+        let [first, middle, last] = parts.map(|p| after.placed_item(p.id).unwrap());
+        assert_eq!((first.at, last.at), (parts[0].at, parts[2].at), "distribution keeps both outer anchors fixed");
+        let (a, b, c) = (bounds(first), bounds(middle), bounds(last));
+        assert!(((b.min.x - a.max.x) - (c.min.x - b.max.x)).abs() <= 1, "courtyard gaps agree to the nanometre grid");
+        assert_eq!((middle.at.y, middle.rot, middle.side), (parts[1].at.y, parts[1].rot, parts[1].side), "distribute x moves only along x");
+
+        assert!(align(&design, unit, &[ids[0], ids[0]], Edge::Top).unwrap_err().contains("two"), "two mentions of one part cannot align");
+        assert!(distribute(&design, unit, &ids[..2], Axis::Y).unwrap_err().contains("three"), "distribution needs three distinct parts");
+        assert!(rotate(&design, unit, &ids, Angle::deg(360.0)).unwrap_err().contains("nothing"), "a whole turn creates no undo step");
+        let mutable = Arc::make_mut(design.units[index].board.as_mut().unwrap());
+        mutable.placed.iter_mut().find(|p| p.comp == ids[1]).unwrap().locked = true;
+        assert_eq!(flip(&design, unit, &ids).unwrap_err(), format!("{} is locked", parts[1].refdes), "one locked part refuses the whole selection");
+        design.apply(&DesignOp::Board { unit, op: BoardOp::Remove(parts[0].id) }, false).unwrap();
+        assert_eq!(rotate(&design, unit, &ids[..1], Angle::QUARTER).unwrap_err(), format!("{} is not placed", parts[0].refdes), "an unplaced part is named");
+
+        // A non-cardinal placement on the nm grid: the distant pad distinguishes adjacent
+        // micro-degree rotations, and the near pad lies on a half-nanometre rounding boundary.
+        let board = Arc::make_mut(design.units[index].board.as_mut().unwrap());
+        let part = board.placed.iter_mut().find(|p| p.comp == ids[2]).unwrap();
+        part.at = P::ZERO;
+        part.rot = Angle::deg(30.0);
+        part.side = Side::Top;
+        let pads = &mut Arc::make_mut(&mut part.footprint).pads;
+        pads[0].at = P::new(0, 1_000_001);
+        pads[1].at = P::new(100_000_000, 0);
+        let pad_centres = |p: &Placed| [0, 1].map(|i| p.pad_at(fab_elec_core::PadIx(i)).unwrap());
+        let mirrored = pad_centres(part).map(|p| p.mirrored_x(0));
+        let edit = flip(&design, unit, &ids[2..]).expect("a 30-degree placement can flip about its anchor");
+        design.apply_all(&edit.ops, false).unwrap();
+        let flipped = design.unit(unit).unwrap().board.as_ref().unwrap().placed_of(ids[2]).unwrap();
+        for (actual, expected) in pad_centres(flipped).into_iter().zip(mirrored) {
+            assert!(actual.x.abs_diff(expected.x) <= 1 && actual.y.abs_diff(expected.y) <= 1,
+                "30-degree pad positions round independently to the nm grid: {actual:?} must be within 1 nm per axis of {expected:?}");
+        }
     }
 
     #[test]

@@ -6,6 +6,7 @@
 //! to the caller.
 
 mod answer;
+mod board_actions;
 mod docs;
 mod driver;
 pub mod doc_actions;

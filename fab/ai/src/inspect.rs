@@ -615,13 +615,17 @@ pub fn exact_value(name_of: &str, b: &fab_model::eval::ExactBody) -> S {
 /// and an example, for the guide.
 pub fn vocabulary(group: &str) -> Result<String, String> {
     use makepad_model_script::lang::protos::{Group, PROTOS};
-    let groups = [Group::Primitive, Group::Generator, Group::Mechanical, Group::Text, Group::Modify, Group::Combine, Group::Field, Group::Brep, Group::Joint, Group::Weave, Group::Lighten, Group::Sketch, Group::Shape, Group::Segment, Group::Look, Group::Study];
+    let groups = [Group::Primitive, Group::Generator, Group::Mechanical, Group::Text, Group::Modify, Group::Combine, Group::Field, Group::Brep, Group::Joint, Group::Weave, Group::Lighten, Group::Sketch, Group::Shape, Group::Segment, Group::Look, Group::Study, Group::Handle];
+    let names = |prefix: &str| groups.iter().map(|g| match g.aliases() {
+        [] => g.name().to_string(),
+        aliases => format!("{} ({prefix}{})", g.name(), aliases.join(" or ")),
+    }).collect::<Vec<_>>().join(", ");
+    let group = group.trim();
     if group.is_empty() {
-        let names: Vec<&str> = groups.iter().map(|g| g.name()).collect();
-        return Ok(format!("Ask for `vocabulary <group>`: {}. A builder's fields are required first, then optional (?).", names.join(", ")));
+        return Ok(format!("Ask for `vocabulary <group>`: {}. A builder's fields are required first, then optional (?).", names("")));
     }
-    let Some(g) = groups.iter().find(|g| g.name() == group).copied() else {
-        return Err(format!("no vocabulary group '{group}'"));
+    let Some(g) = groups.iter().copied().find(|g| g.name().eq_ignore_ascii_case(group) || g.aliases().iter().any(|alias| alias.eq_ignore_ascii_case(group))) else {
+        return Err(format!("no vocabulary group '{}'; the groups are: {}", group.escape_debug(), names("also ")));
     };
     let mut out = String::new();
     for p in PROTOS.iter().filter(|p| p.group == g) {

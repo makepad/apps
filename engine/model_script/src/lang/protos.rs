@@ -193,6 +193,13 @@ impl Group {
             Group::Study => "study",
         }
     }
+
+    pub fn aliases(self) -> &'static [&'static str] {
+        match self {
+            Group::Brep => &["brep"],
+            _ => &[],
+        }
+    }
 }
 
 /// One prototype.

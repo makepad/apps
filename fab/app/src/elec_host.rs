@@ -906,7 +906,7 @@ struct EngineCall {
 struct CheckWait {
     call: Option<u64>,
     seq: u64,
-    fields: Vec<(&'static str, fab_ai::out::S)>,
+    fields: Vec<(String, fab_ai::out::S)>,
     before: Vec<u64>,
 }
 
@@ -1342,8 +1342,8 @@ impl ElecHost {
         // a placement committed before the reload is answered without its checks
         for CheckWait { call, mut fields, .. } in std::mem::take(&mut self.check_waits) {
             use fab_ai::out;
-            fields.push(("checks", out::obj(vec![("current", out::flag(false)), ("why", out::s("the plate's electronics loaded again before the checks ran"))])));
-            self.answer(call, Ok(out::text(&out::obj(fields))));
+            fields.push(("checks".into(), out::obj(vec![("current", out::flag(false)), ("why", out::s("the plate's electronics loaded again before the checks ran"))])));
+            self.answer(call, Ok(out::text(&out::S::Object(None, fields))));
         }
         self.gens.clear();
         self.done_seq = 0;
@@ -2574,12 +2574,14 @@ impl ElecHost {
 
     /// An edit's answer, catalog action or text change alike: sent now, or, with `before` (an AI
     /// edit of what the checks read, sent when they were quiet), held until every check has run on
-    /// its commit `seq`; `finish_checks` then adds `checks`. O(1).
-    fn answer_edit(&mut self, call: Option<u64>, seq: u64, fields: Vec<(&'static str, fab_ai::out::S)>, before: Option<Vec<u64>>) {
+    /// its commit `seq`; `finish_checks` then adds `checks`. O(answer fields).
+    fn answer_edit(&mut self, call: Option<u64>, seq: u64, fields: Vec<(&str, fab_ai::out::S)>, notes: Vec<(String, String)>, before: Option<Vec<u64>>) {
         use fab_ai::out;
+        let mut fields: Vec<_> = fields.into_iter().map(|(key, value)| (key.to_owned(), value)).collect();
+        fields.extend(notes.into_iter().map(|(key, value)| (key, out::S::Verbatim(value))));
         match before {
             Some(before) => self.check_waits.push(CheckWait { call, seq, fields, before }),
-            None => self.answer(call, Ok(out::text(&out::obj(fields)))),
+            None => self.answer(call, Ok(out::text(&out::S::Object(None, fields)))),
         }
     }
 
@@ -3054,7 +3056,7 @@ impl ElecHost {
                 }
             }
             match outcome {
-                Ok(Outcome::Done { seq, label, sites, created, by, circuit, .. }) if text.is_some() => {
+                Ok(Outcome::Done { seq, label, sites, created, by, circuit, notes, .. }) if text.is_some() => {
                     self.done_seq = self.done_seq.max(seq);
                     if let By::Ai { turn, .. } = by {
                         self.turn_steps.push((turn, seq));
@@ -3078,7 +3080,7 @@ impl ElecHost {
                         ("lines", out::arr(lines)),
                     ];
                     if text.id.is_none() {
-                        self.answer_edit(call, seq, fields, before);
+                        self.answer_edit(call, seq, fields, notes, before);
                         continue;
                     }
                     // A build of the new text replaces the running image, which starts the run over;
@@ -3098,9 +3100,9 @@ impl ElecHost {
                         }
                     }
                     fields.push(("take", take));
-                    self.answer_edit(call, seq, fields, before);
+                    self.answer_edit(call, seq, fields, notes, before);
                 }
-                Ok(Outcome::Done { seq, label, created, by, targets, circuit, .. }) => {
+                Ok(Outcome::Done { seq, label, created, by, targets, circuit, notes, .. }) => {
                     self.done_seq = self.done_seq.max(seq);
                     if let By::Ai { turn, .. } = by {
                         self.turn_steps.push((turn, seq));
@@ -3126,7 +3128,7 @@ impl ElecHost {
                     if name == fab_elec_host::edit_actions::ROUTE.name {
                         fields.push(("route", self.route_summary()));
                     }
-                    self.answer_edit(call, seq, fields, before);
+                    self.answer_edit(call, seq, fields, notes, before);
                 }
                 // A text change the engine refused (the document moved on, another load) says
                 // what to do next in the AI's words.
@@ -3237,8 +3239,8 @@ impl ElecHost {
             if new.len() > listed {
                 checks.push(("more", out::s(format!("{} more new findings: elec.check.list lists them", new.len() - listed))));
             }
-            fields.push(("checks", out::obj(checks)));
-            self.answer(call, Ok(out::text(&out::obj(fields))));
+            fields.push(("checks".into(), out::obj(checks)));
+            self.answer(call, Ok(out::text(&out::S::Object(None, fields))));
         }
     }
 

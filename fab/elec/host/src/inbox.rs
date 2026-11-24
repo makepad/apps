@@ -161,6 +161,8 @@ pub enum Outcome {
         targets: Vec<Sel>,
         /// The effect of this commit on the simulated circuit.
         circuit: CircuitChange,
+        /// Extra answer fields (key, Splash value text) supplied by this edit's resolver.
+        notes: Vec<(String, String)>,
     },
     /// The sample accepted as the live preview.
     Previewed { tag: u64 },

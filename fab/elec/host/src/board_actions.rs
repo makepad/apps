@@ -1,9 +1,9 @@
 //! Board placement edits. The Board strip, keys and catalog share the plans in the view.
 use crate::edit_actions::{arg, check_tool, error, find_part, units, Args, PART_PLACE};
-use crate::{Docs, Plan};
-use fab_elec_core::{Angle, BoardId, CompId, Diag};
+use crate::{legal_plan::{legal_plan, PlacementEdit, LEGALISE}, Docs, Plan};
+use fab_elec_core::{Angle, CompId, Diag};
 use fab_elec_design::action::{ActionDef, FieldDef, FieldKind, Risk};
-use fab_elec_design::Design;
+use fab_elec_design::{Design, Unit};
 use fab_elec_view::board::plan::{self, Axis, Edge};
 
 const PARTS: FieldDef = FieldDef {
@@ -22,13 +22,13 @@ const ROTATE: ActionDef = ActionDef {
     fields: &[PARTS, FieldDef {
         name: "by", kind: FieldKind::Num { unit: "deg" }, required: false, default: "90",
         help: "Degrees counter-clockwise. Use a negative angle to turn clockwise.",
-    }, UNIT],
+    }, LEGALISE, UNIT],
 };
 
 const FLIP: ActionDef = ActionDef {
     name: "elec.part.flip", label: "Flip parts", group: "Board", risk: Risk::Edit, keys: "B",
     help: "Switch board sides and mirror left-right about the part's anchor or the group's courtyard centre. Anchored ends follow pads on their layer. An SMD pad leaving that layer releases its end, which checks can report as Dangling.",
-    returns: PART_PLACE.returns, inputs: &[], fields: &[PARTS, UNIT],
+    returns: PART_PLACE.returns, inputs: &[], fields: &[PARTS, LEGALISE, UNIT],
 };
 
 const ALIGN: ActionDef = ActionDef {
@@ -38,7 +38,7 @@ const ALIGN: ActionDef = ActionDef {
     fields: &[PARTS, FieldDef {
         name: "edge", kind: FieldKind::Choice(&["left", "right", "top", "bottom", "centre_x", "centre_y"]),
         required: true, default: "", help: "The edge or centre line of the selection to align to.",
-    }, UNIT],
+    }, LEGALISE, UNIT],
 };
 
 const DISTRIBUTE: ActionDef = ActionDef {
@@ -48,25 +48,25 @@ const DISTRIBUTE: ActionDef = ActionDef {
     fields: &[PARTS, FieldDef {
         name: "axis", kind: FieldKind::Choice(&["x", "y"]), required: true, default: "",
         help: "The board axis along which to space the parts.",
-    }, UNIT],
+    }, LEGALISE, UNIT],
 };
 
 pub(crate) static ACTIONS: &[ActionDef] = &[ROTATE, FLIP, ALIGN, DISTRIBUTE];
 
-fn parts(design: &Design, tool: &str, action: &ActionDef, args: &Args) -> Result<(BoardId, Vec<CompId>), Diag> {
+fn parts<'a>(design: &'a Design, tool: &str, action: &ActionDef, args: &Args) -> Result<(&'a Unit, Vec<CompId>), Diag> {
     check_tool(tool, action, args)?;
     let scope = units(design, args)?;
     let text = arg(args, "parts").expect("required field checked").trim();
     let text = text.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(text);
-    let mut board = None;
+    let mut board: Option<&Unit> = None;
     let mut parts = Vec::new();
     for name in text.split(|c: char| c == ',' || c.is_whitespace()).map(|s| s.trim_matches('"')).filter(|s| !s.is_empty()) {
         let (unit, comp) = find_part(scope, "parts", name)?
             .ok_or_else(|| error("parts", format_args!("no part {name}; elec.design.read lists them")))?;
-        if board.is_some_and(|id| id != unit.id) {
+        if board.is_some_and(|other| other.id != unit.id) {
             return Err(error("parts", "select parts on one board"));
         }
-        board = Some(unit.id);
+        board = Some(unit);
         parts.push(comp.id);
     }
     Ok((board.ok_or_else(|| error("parts", "name at least one part"))?, parts))
@@ -77,12 +77,14 @@ pub(crate) fn rotate(design: &Design, _: Option<&Docs>, tool: &str, args: &Args)
     let by = arg(args, "by").unwrap_or("90").trim();
     let degrees = by.strip_suffix("deg").or_else(|| by.strip_suffix('°')).unwrap_or(by).trim_end()
         .parse::<f64>().ok().filter(|n| n.is_finite()).ok_or_else(|| error("by", "expected an angle in degrees"))?;
-    plan::rotate(design, unit, &ids, Angle::deg(degrees % 360.0)).map(Plan::Edit).map_err(|why| error("parts", why))
+    let edit = plan::rotate(design, unit.id, &ids, Angle::deg(degrees % 360.0)).map_err(|why| error("parts", why))?;
+    legal_plan(unit, args, edit, PlacementEdit::Group(&ids))
 }
 
 pub(crate) fn flip(design: &Design, _: Option<&Docs>, tool: &str, args: &Args) -> Result<Plan, Diag> {
     let (unit, ids) = parts(design, tool, &FLIP, args)?;
-    plan::flip(design, unit, &ids).map(Plan::Edit).map_err(|why| error("parts", why))
+    let edit = plan::flip(design, unit.id, &ids).map_err(|why| error("parts", why))?;
+    legal_plan(unit, args, edit, PlacementEdit::Group(&ids))
 }
 
 pub(crate) fn align(design: &Design, _: Option<&Docs>, tool: &str, args: &Args) -> Result<Plan, Diag> {
@@ -92,7 +94,8 @@ pub(crate) fn align(design: &Design, _: Option<&Docs>, tool: &str, args: &Args) 
         "centre_x" => Edge::CentreX, "centre_y" => Edge::CentreY,
         _ => unreachable!("choice checked"),
     };
-    plan::align(design, unit, &ids, edge).map(Plan::Edit).map_err(|why| error("parts", why))
+    let edit = plan::align(design, unit.id, &ids, edge).map_err(|why| error("parts", why))?;
+    legal_plan(unit, args, edit, PlacementEdit::Group(&ids))
 }
 
 pub(crate) fn distribute(design: &Design, _: Option<&Docs>, tool: &str, args: &Args) -> Result<Plan, Diag> {
@@ -100,5 +103,6 @@ pub(crate) fn distribute(design: &Design, _: Option<&Docs>, tool: &str, args: &A
     let axis = match arg(args, "axis").expect("required field checked").trim().trim_start_matches('@') {
         "x" => Axis::X, "y" => Axis::Y, _ => unreachable!("choice checked"),
     };
-    plan::distribute(design, unit, &ids, axis).map(Plan::Edit).map_err(|why| error("parts", why))
+    let edit = plan::distribute(design, unit.id, &ids, axis).map_err(|why| error("parts", why))?;
+    legal_plan(unit, args, edit, PlacementEdit::Group(&ids))
 }

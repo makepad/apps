@@ -2014,7 +2014,9 @@ fn part_place_plans_the_panes_drag_or_tray_drop_and_places_the_footprint() {
     };
     let mut ops = vec![DesignOp::Board { unit, op: BoardOp::Move { item: placed.id, by: at.sub(placed.at) } }];
     ops.extend(label_ops(unit, board(&engine), &ops, &[placed.id]));
-    assert_eq!(plan(&engine, &args).expect("the placed resistor can move"),
+    let mut exact = args.clone();
+    exact.push(("legalise".into(), "@off".into()));
+    assert_eq!(plan(&engine, &exact).expect("the placed resistor can move"),
         Resolved { ops, place: vec![], label: format!("Move {}", placed.refdes) },
         "moving a placed part plans the pane's displacement and affected labels together");
     for (field, value, reason) in [
@@ -2039,7 +2041,7 @@ fn part_place_plans_the_panes_drag_or_tray_drop_and_places_the_footprint() {
         place: vec![Place { unit, part: PartRef::Path(placed.path.clone()), at, rot: None, side: None }],
         label: format!("Place {}", placed.refdes),
     };
-    assert_eq!(plan(&engine, &args).expect("the tray resistor can be dropped"), drop, "an ordinary drop keeps the pane's placement defaults");
+    assert_eq!(plan(&engine, &exact).expect("the tray resistor can be dropped"), drop, "an ordinary drop keeps the pane's placement defaults");
     let args = tool_args([("part", &placed.path), ("at", "[34mm, 25mm]"), ("rot", "-90deg"), ("side", "@bottom")]);
     let requested = Place { rot: Some(Angle::deg(-90.0)), side: Some(Side::Bottom), ..drop.place[0].clone() };
     assert_eq!(plan(&engine, &args).expect("a tray drop accepts a rotation and side"),
@@ -2050,6 +2052,74 @@ fn part_place_plans_the_panes_drag_or_tray_drop_and_places_the_footprint() {
         "the engine acknowledges one committed placement with no circuit change");
     let after = board(&engine).placed.iter().find(|p| p.comp == placed.comp).expect("the committed footprint is on the board");
     assert_eq!((after.at, after.rot, after.side), (at, Angle::deg(-90.0), Side::Bottom), "the board adopts the requested anchor, rotation and side");
+}
+
+#[test]
+fn part_place_and_rotate_report_the_correction_from_the_requested_pose() {
+    use fab_elec_board::placement::{body_at, placed_courtyard, PlacementIndex};
+
+    let (engine, mailbox, ..) = setup();
+    let mut engine = engine.with_app_tools();
+    let placed = |engine: &Engine, path: &str| board(engine).placed.iter().find(|p| p.path == path)
+        .expect("the fixture part is placed").clone();
+    let part = placed(&engine, "mcu.boot_r");
+    let mcu = placed(&engine, "mcu.u");
+    let point = |at: P| format!("[{}mm {}mm]", f64::from(at.x) / 1e6, f64::from(at.y) / 1e6);
+    let invoke = |engine: &mut Engine, tool: &str, args| {
+        let ticket = Ticket(engine.log().entries.len() as u64 + 1);
+        mailbox.push(Cmd::Invoke { tool: tool.into(), args, preview: false, by: By::Ai { turn: 1, call: ticket.0 }, ticket });
+        let done = until_answer(engine, &mailbox);
+        assert!(done.rejected.is_empty(), "{tool} commits its requested pose: {:?}", done.rejected);
+        let [(answered, Outcome::Done { notes, .. })] = done.outcomes.as_slice() else { panic!("{tool} must answer once") };
+        assert_eq!(*answered, ticket, "the placement report belongs to the committing call");
+        notes.clone()
+    };
+    let clear = |engine: &Engine| PlacementIndex::new(board(engine), None).courtyard_pairs().is_empty();
+
+    // Drop from the tray first, then exercise the existing part's Move op on the same board.
+    mailbox.push(commit(vec![DesignOp::Board { unit: board(&engine).unit, op: BoardOp::Remove(part.id) }], "Return resistor to tray"));
+    let removed = until_answer(&mut engine, &mailbox);
+    assert!(removed.rejected.is_empty() && board(&engine).placed_of(part.comp).is_none(), "the resistor starts in the tray");
+    let wish = point(mcu.at);
+    let args = tool_args([("part", part.path.as_str()), ("at", &wish)]);
+    let notes = invoke(&mut engine, "elec.part.place", args.clone());
+    let landed = placed(&engine, &part.path);
+    assert_ne!(landed.at, mcu.at, "a tray drop onto the MCU moves the resistor off its anchor");
+    assert!(clear(&engine), "the legalised drop leaves no courtyard pair");
+    assert_eq!(placed(&engine, &mcu.path).at, mcu.at, "the MCU remains fixed");
+    let row = format!(r#"[{{part: "{}" moved_mm: {:.3}}}]"#, part.refdes, landed.at.dist(mcu.at) / 1e6);
+    assert_eq!(notes, [("legalised".into(), row)], "the committed answer names the resistor and its displacement in mm to three decimals");
+
+    let mut exact = args.clone();
+    exact.push(("legalise".into(), "@off".into()));
+    let notes = invoke(&mut engine, "elec.part.place", exact);
+    assert_eq!(placed(&engine, &part.path).at, mcu.at, "off keeps the exact requested anchor");
+    assert!(notes.is_empty() && !clear(&engine), "off leaves the requested overlap and has no correction to report");
+    invoke(&mut engine, "elec.part.place", args);
+    assert_eq!(placed(&engine, &part.path).at, landed.at, "moving the placed resistor takes the same nearest spot as its tray drop");
+
+    // Alongside the last lamp resistor, leave a gap that the boot resistor's long side would cross.
+    let neighbour = placed(&engine, "lamps[7].r");
+    let turned = landed.rot.add(Angle::deg(90.0));
+    let reach = |rot| -body_at(&landed, P::ZERO, rot, landed.side, false).bbox().min.y;
+    let edge = placed_courtyard(&neighbour).bbox().max.y;
+    let overlap = P::new(neighbour.at.x, edge + reach(landed.rot) - mm(0.01));
+    let near = tool_args([("part", &part.path), ("at", &point(overlap))]);
+    let plan = fab_elec_host::edit_actions::part_place(engine.design(), engine.docs(), "elec.part.place", &near);
+    assert!(matches!(plan, Ok(Plan::Noted { notes, .. }) if notes.iter().any(|(key, _)| key == "legalised")),
+        "the resolver corrects a 0.01 mm courtyard overlap and says so");
+
+    let beside = P::new(neighbour.at.x, edge + (reach(landed.rot) + reach(turned)) / 2);
+    let notes = invoke(&mut engine, "elec.part.place", tool_args([("part", &part.path), ("at", &point(beside))]));
+    assert_eq!(placed(&engine, &part.path).at, beside, "a legal request lands exactly beside the neighbour");
+    assert!(notes.is_empty() && clear(&engine), "the legal move has no legalised entry or courtyard overlap");
+    assert!(body_at(&landed, beside, turned, landed.side, false).bbox().intersects(&placed_courtyard(&neighbour).bbox()),
+        "the uncorrected turn would overlap the neighbouring resistor");
+    let notes = invoke(&mut engine, "elec.part.rotate", tool_args([("parts", &part.path)]));
+    let rotated = placed(&engine, &part.path);
+    assert_eq!((rotated.rot, rotated.side), (turned, landed.side), "the corrected turn keeps the requested angle and side");
+    assert!(rotated.at != beside && clear(&engine), "rotation about the anchor adds a move to clear the neighbour");
+    assert!(notes.iter().any(|(key, _)| key == "legalised"), "the rotation answer reports its correction");
 }
 
 #[test]

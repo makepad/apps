@@ -7,6 +7,7 @@
 
 mod answer;
 mod board_actions;
+mod legal_plan;
 mod docs;
 mod driver;
 pub mod doc_actions;

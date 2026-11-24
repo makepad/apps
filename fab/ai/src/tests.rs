@@ -1369,8 +1369,9 @@ fn a_face_pulled_by_a_step_of_its_own() {
 /// fab.hole and fab.shell write them (the view's Hole and Shell write the same): each the part's
 /// body made its step, the part keeping its name, the pick following. The hole's point is the
 /// body's own, so moving the body moves its hole; shelled again, a shell's wall is set. Two
-/// identical parts as two objects each read their own names; a body that holds the same box
-/// twice has its copies' faces share names, and Pull, Hole, Shell and Round by them refuse.
+/// identical parts as two objects each read their own names, as do two copies of one box in one
+/// body; a body that holds the same part twice (an anonymous mirror) has its copies' faces share
+/// names, and Pull, Hole, Shell and Round by them refuse.
 #[test]
 fn holes_and_shells_from_picks() {
     let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
@@ -1430,10 +1431,21 @@ fn holes_and_shells_from_picks() {
     let h = head(&s);
     let r = s.call("apply", &args(&format!(r#"{{"request_id":"cup","expected":"{h}","script":"cut.cad.splash","edits":"let cup = m.brep.cylinder({{radius: 10mm height: 20mm at: [0 0 60mm]}})\nlet mug = m.brep.shell(cup, 12mm, {{open: cup.top}})\nobject(mug)"}}"#)), None);
     assert!(!r.ok && r.text.contains("a wall of 12 mm") && head(&s) == h, "a hand-written wall thicker than the part is refused in words: {}", r.text);
-    // leg2's top is named as leg1's (the same box twice): an edit by that name could land on
-    // leg1, so none is made.
-    let r = s.call("select", &args(r#"{"set":[{"solid":"cut/legs","select":"leg1.top","at":[20,5,0]},{"solid":"cut/legs","select":"m.edge(leg1.top, leg1.front)"}]}"#), None);
-    assert!(r.ok, "{}", r.text);
+    // leg2 is the same box as leg1: its top, pointed at, reads as leg2's own, and a pull by it
+    // grows leg2 alone (a box's own face is pulled by its size).
+    let r = s.call("select", &args(r#"{"set":[{"solid":"cut/legs","kind":"face","at":[20,5,0]}]}"#), None);
+    assert!(r.ok && r.text.contains("label: \"leg2.top\""), "the pick names leg2's own top: {}", r.text);
+    let before = body(&mut s, "cut/legs").measure.volume;
+    let r = s.call("pull", &args(r#"{"by":2}"#), None);
+    assert!(r.ok && r.text.contains("changed: [\"cut/leg2\"]") && src(&s).contains("let leg1 = m.brep.box({size: [10mm 10mm 10mm] at: [-20mm 0 0]})"), "the pull changes leg2, not leg1: {}\n{}", r.text, src(&s));
+    let added = body(&mut s, "cut/legs").measure.volume - before;
+    assert!((added - 200.0).abs() < 0.01, "one 10 x 10 top up 2 mm, not both: {added}");
+    // leg1 and its anonymous mirror: the one body holds leg1 twice, every name of the copy is
+    // leg1's, and an edit by it could land on the other copy, so none is made.
+    let h = head(&s);
+    tool_ok(&mut s, "apply", &[("request_id", "pair"), ("expected", &h), ("script", "cut.cad.splash"), ("edits", "let pair = m.brep.union(leg1, m.brep.mirror(leg1, {plane: @yz keep: false}))\nobject(pair)")]);
+    let r = s.call("select", &args(r#"{"set":[{"solid":"cut/pair","kind":"face","at":[20,5,0]},{"solid":"cut/pair","select":"m.edge(leg1.top, leg1.front)"}]}"#), None);
+    assert!(r.ok && r.text.contains("label: \"leg1.top\""), "{}", r.text);
     let h = head(&s);
     for (tool, value) in [("pull", r#"{"by":2}"#), ("hole", r#"{"diameter":2}"#), ("shell", r#"{"thickness":1}"#), ("round", r#"{"radius":1}"#)] {
         let r = s.call(tool, &args(value), None);

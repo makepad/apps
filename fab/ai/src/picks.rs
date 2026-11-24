@@ -247,11 +247,14 @@ struct IdAt {
     node: SdfNode,
 }
 
-/// The solid face `face` of exact printed object `object` comes from: the part named first in its
-/// names (`b` of `b.top`, the fillet of a blend).
+/// The solid face `face` of exact printed object `object` comes from: the part of the name a pick
+/// takes (`b` of `b.top`, the fillet of a blend), else of its outermost part's name (an
+/// anonymous one).
 fn exact_feature(b: &fab_model::eval::ExactBody, face: u32, object: &str) -> Option<String> {
-    let name = b.faces.iter().find(|f| f.id == face)?.names.first()?;
-    let id = b.parts.get(&name.origin)?;
+    let names = &b.faces.iter().find(|f| f.id == face)?.names;
+    let outer = || names.iter().filter_map(|n| b.order.iter().position(|k| *k == n.origin)).min().map(|i| b.order[i]);
+    let key = inspect::face_names(b, face).first().map(|n| n.origin).or_else(outer)?;
+    let id = b.parts.get(&key)?;
     Some(match object.rsplit_once('/') {
         Some((instance, _)) => fab_model::program::part_id(instance, id),
         None => id.clone(),

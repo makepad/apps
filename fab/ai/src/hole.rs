@@ -22,19 +22,6 @@ const NOTHING: &str = "pick the spot on a flat face of an exact part to drill fi
 const LEAST: f64 = 0.3;
 const MOST: f64 = 100.0;
 
-/// The placement a body's step `node` ends in (under any tags): the 3x4 matrix that puts the
-/// body's own frame where the script has it.
-fn placement(graph: &makepad_csg_graph::Graph, mut node: makepad_csg_graph::NodeId) -> Option<[[f64; 4]; 3]> {
-    use makepad_csg_graph::{BrepOp, Op};
-    loop {
-        match &graph.node(node).op {
-            Op::Tag { source, .. } => node = *source,
-            Op::Brep { op: BrepOp::Place { at, rotate, scale }, .. } => return Some(makepad_csg_graph::eval::transform_matrix(*at, *rotate, *scale)),
-            _ => return None,
-        }
-    }
-}
-
 /// Point `w` that placement `m` put somewhere, back in the body's own frame (None: `m` flattens).
 fn unplace(m: &[[f64; 4]; 3], w: [f64; 3]) -> Option<[f64; 3]> {
     let d = [w[0] - m[0][3], w[1] - m[1][3], w[2] - m[2][3]];
@@ -76,7 +63,8 @@ impl Session {
         // the spot: where the face was pointed at, else a point of the face; written in the
         // body's own frame
         let at = p.at.map_or(face.at, |(q, _)| q);
-        let own = placement(&inst.script.program.graph, solid.node).and_then(|m| unplace(&m, at)).unwrap_or(at);
+        let frame = makepad_csg_graph::eval::drill_frame(&inst.script.program.graph, solid.node);
+        let own = unplace(&frame, at).unwrap_or(at);
         let spot = format!("[{} {} {}]", mm(own[0]), mm(own[1]), mm(own[2]));
         let deep = depth.map_or(String::new(), |d| format!(" depth: {}", mm(d)));
         let code = format!("m.brep.hole({sid}, {{on: {name} at: {spot} diameter: {AT_VALUE}{deep}}})");

@@ -2592,22 +2592,54 @@ object(legs)
         face.names.iter().find(|n| n.origin == place && owns_top(n)).cloned().unwrap_or_else(|| panic!("{leg}.top must carry its placement's name"))
     };
 
-    let (_, c, _) = program(&mut m, &mut e, "base", LEGS);
-    let base = exact(&e, "t/legs");
-    let [left_box, left_place] = box_keys(&c, "leg1");
-    let right_keys = box_keys(&c, "leg2");
-    assert_eq!(left_box, right_keys[0], "both identical boxes must use one generator key");
-    let box_top = FaceName { origin: left_box, role: Role::Named(Face::Top) };
-    assert_eq!(base.faces.iter().filter(|f| f.names.contains(&box_top)).count(), 2, "both placed tops must retain the shared box name");
-    top(&base, "leg1", left_place, -20.0);
-    let leg2_top = top(&base, "leg2", right_keys[1], 20.0);
+    let face_at = |body: &eval::ExactBody, name: &FaceName| {
+        let mut faces = body.faces.iter().filter(|f| f.names.contains(name));
+        let face = faces.next().unwrap_or_else(|| panic!("the moved face must retain {name:?}"));
+        assert!(faces.next().is_none(), "the moved face's name must select just one face");
+        face.at
+    };
+    let mut check_pair = |case: &str, script: &str, left_x| {
+        let (_, c, ev) = program(&mut m, &mut e, case, script);
+        let base = exact(&e, "t/legs");
+        let [left_box, left_place] = box_keys(&c, "leg1");
+        let right_keys = box_keys(&c, "leg2");
+        assert_eq!(left_box, right_keys[0], "both identical boxes must use one generator key");
+        let box_top = FaceName { origin: left_box, role: Role::Named(Face::Top) };
+        assert_eq!(base.faces.iter().filter(|f| f.names.contains(&box_top)).count(), 2, "both placed tops must retain the shared box name");
+        top(&base, "leg1", left_place, left_x);
+        let leg2_top = top(&base, "leg2", right_keys[1], 20.0);
+        let parts = params::model(&c, &ev);
+        for axis in 0..3 {
+            let key = format!("t/leg1.size.{axis}");
+            assert!(parts.iter().flat_map(|p| &p.params).any(|q| q.key == key), "{case} must expose the box size parameter {key}");
+        }
 
-    // Ask with the edited recipe before evaluating it, so a rebuild cannot make the check pass.
-    let resized = LEGS.replacen("10mm 40mm", "12mm 40mm", 1);
-    let (_, edited) = m.edited(&[sc(Edit::Program { source: src(&resized) })]).expect("resizing leg1 compiles");
-    let edited_right = box_keys(&edited, "leg2");
-    assert_eq!(edited_right, right_keys, "resizing leg1 must preserve leg2's generator and placement keys");
-    assert!(makepad_csg_brep_model::engine().built(&edited_right), "leg2's generator and placement must already be built after the edit");
+        // Ask with the edited recipe before evaluating it, so a rebuild cannot make the check pass.
+        let resized = script.replacen("10mm 40mm", "12mm 40mm", 1);
+        let (_, edited) = m.edited(&[sc(Edit::Program { source: src(&resized) })]).expect("resizing leg1 compiles");
+        let edited_right = box_keys(&edited, "leg2");
+        assert_eq!(edited_right, right_keys, "resizing leg1 must preserve leg2's generator and placement keys");
+        assert!(makepad_csg_brep_model::engine().built(&edited_right), "leg2's generator and placement must already be built after the edit");
+
+        let rounded = script.replace("object(legs)", "let round = m.brep.fillet(legs, 1mm, {edges: m.edge(leg2.top, leg2.front)})\nobject(round)");
+        program(&mut m, &mut e, &format!("{case} fillet"), &rounded);
+        let round = exact(&e, "t/round");
+        let removed = base.measure.volume - round.measure.volume;
+        let one_edge = (1.0 - PI / 4.0) * 10.0;
+        assert!((removed - one_edge).abs() < one_edge * 1e-3, "the fillet must remove one edge's {one_edge} mm³, removed {removed} mm³");
+        assert!(round.faces.iter().any(|f| f.normal.is_none() && (f.at[0] - 20.0).abs() < 1e-3), "the rounded face must be on leg2");
+        (base, leg2_top, resized)
+    };
+    let (base, leg2_top, resized) = check_pair("two written placements", LEGS, -20.0);
+    let mixed = LEGS.replace(" at: [-20mm 0 0]", "");
+    let (mixed_base, mixed_top, _) = check_pair("unplaced leg1", &mixed, 0.0);
+    let pulled = mixed.replace("object(legs)", "let up = m.brep.pull(legs, {face: leg2.top by: 5mm})\nobject(up)");
+    program(&mut m, &mut e, "pull one leg", &pulled);
+    let up = exact(&e, "t/up");
+    let added = up.measure.volume - mixed_base.measure.volume;
+    assert!((added - 500.0).abs() < 1e-3, "pulling one 10 × 10 top by 5 mm must add 500 mm³, added {added}");
+    let at = face_at(&up, &mixed_top);
+    assert!((at[0] - 20.0).abs() < 1e-3 && (at[1] - 25.0).abs() < 1e-3, "leg2.top must move to y=25 on leg2, found {at:?}");
 
     for (case, script) in [
         ("leg1 resized", resized),
@@ -2623,14 +2655,6 @@ object(legs)
     let (_, c, _) = program(&mut m, &mut e, "leg2 moved", &moved);
     top(&exact(&e, "t/legs"), "leg2", box_keys(&c, "leg2")[1], 30.0);
 
-    let rounded = LEGS.replace("object(legs)", "let round = m.brep.fillet(legs, 1mm, {edges: m.edge(leg2.top, leg2.front)})\nobject(round)");
-    program(&mut m, &mut e, "fillet one leg", &rounded);
-    let round = exact(&e, "t/round");
-    let removed = base.measure.volume - round.measure.volume;
-    let one_edge = (1.0 - PI / 4.0) * 10.0;
-    assert!((removed - one_edge).abs() < one_edge * 1e-3, "the fillet must remove one edge's {one_edge} mm³, removed {removed} mm³");
-    assert!(round.faces.iter().any(|f| f.normal.is_none() && f.at[0] > 0.0), "the rounded face must be on leg2");
-
     let drilled = LEGS.replace("let legs = m.brep.union(leg1, leg2)",
         "let leg2h = m.brep.hole(leg2, {on: leg2.top at: [0 20mm 0] diameter: 2mm})\nlet legs = m.brep.union(leg1, leg2h)");
     program(&mut m, &mut e, "drill placed leg", &drilled);
@@ -2640,6 +2664,52 @@ object(legs)
     assert!((removed - through).abs() < through * 1e-3, "the through hole must remove {through} mm³, removed {removed} mm³");
     assert!(body.faces.iter().any(|f| (f.at[0] - 20.0).abs() < 1e-3 && f.names.iter().any(|n| n.role == Role::Named(Face::Wall))),
         "the through hole must have a named wall at x=20 on leg2");
+
+    let block = |placement: &str| format!("let b = m.brep.box({{size: [10mm 40mm 10mm] {placement}}})\n");
+    let pull_front = "let p = m.brep.pull(h, {face: b.front by: 1mm})\nobject(p)\n";
+    for (case, placement, selector, x) in [
+        ("unplaced drilled box", "", "on: b.top", 0.0),
+        ("placed drilled box", "at: [20mm 0 0]", "on: b.top", 20.0),
+        ("rotated drilled box", "at: [20mm 0 0] rotate: [0 0 90deg]", "", 20.0),
+    ] {
+        let script = format!("{}let h = m.brep.hole(b, {{{selector} at: [0 20mm 0] diameter: 2mm}})\n{pull_front}", block(placement));
+        let (_, c, _) = program(&mut m, &mut e, case, &script);
+        let drilled = exact(&e, "t/h");
+        let pulled = exact(&e, "t/p");
+        let removed = 4000.0 - drilled.measure.volume;
+        let added = pulled.measure.volume - drilled.measure.volume;
+        assert!((removed - through).abs() < through * 1e-3, "{case}: the through hole must remove 40π mm³, removed {removed}");
+        assert!((added - 400.0).abs() < 0.01, "{case}: pulling the intact front by 1 mm must add 400 mm³, added {added}");
+        let front = FaceName { origin: box_keys(&c, "b")[1], role: Role::Named(Face::Front) };
+        let at = face_at(&pulled, &front);
+        assert!((at[0] - x).abs() < 1e-3 && (at[2] - 6.0).abs() < 1e-3, "{case}: b.front must reach x={x}, z=6, found {at:?}");
+        if selector.is_empty() {
+            let p = prog(&c);
+            let steps = brep_steps(&p.graph, p.solid("h").unwrap().node);
+            let axis = steps.iter().find_map(|s| match &s.op { BrepOp::Hole { dir, .. } => *dir, _ => None }).expect("the rotated default drill axis");
+            assert!((axis[0] - 1.0).abs() < 1e-12 && axis[1].abs() < 1e-12 && axis[2].abs() < 1e-12, "the box's inward -Y must drill along model +X, got {axis:?}");
+        }
+    }
+
+    let chain = format!("{}let h = m.brep.hole(b, {{at: [-2mm 20mm 0] diameter: 2mm}})\nlet h2 = m.brep.hole(h, {{at: [2mm 20mm 0] dir: [0, -1, 0] diameter: 2mm}})\nobject(h2)\n", block("at: [20mm 0 0]"));
+    program(&mut m, &mut e, "two holes in the same frame", &chain);
+    let twice = exact(&e, "t/h2");
+    let removed = 4000.0 - twice.measure.volume;
+    assert!((removed - 2.0 * through).abs() < 2.0 * through * 1e-3, "both through holes must cut the placed box, removed {removed} mm³");
+    for x in [18.0, 22.0] {
+        assert!(twice.faces.iter().any(|f| (f.at[0] - x).abs() < 1e-3 && f.names.iter().any(|n| n.role == Role::Named(Face::Wall))),
+            "the chain must have a drilled wall at model x={x}");
+    }
+
+    let scaled = format!("{}let h = m.brep.hole(b, {{on: b.top at: [0 20mm 0] diameter: 2mm}})\n", block("scale: 2"));
+    program(&mut m, &mut e, "scale the drilled box", &format!("{scaled}object(h)\n"));
+    let removed = 8.0 * 4000.0 - exact(&e, "t/h").measure.volume;
+    assert!((removed - 8.0 * through).abs() < 8.0 * through * 1e-3, "the hole's volume must scale with the box, removed {removed} mm³");
+    let edit = sc(Edit::Program { source: src(&format!("{scaled}{pull_front}")) });
+    let error = m.edited(&[edit]).err().expect("a scaled hole must refuse the lost source face while lowering").to_string();
+    assert!(error.contains("a hole on a scaled placement takes the body's own face names with it; select the face before the hole, or place without scale"), "{error}");
+    let restored = format!("{scaled}let both = m.brep.union(h, b)\n{}", pull_front.replace("pull(h,", "pull(both,"));
+    assert!(m.edited(&[sc(Edit::Program { source: src(&restored) })]).is_ok(), "a union that also contains the source placement must still accept b.front");
 
     let bosses = "let bosses = for x in [-9mm, -3mm, 3mm, 9mm] {
     m.brep.cylinder({radius: 1mm height: 2mm at: [x, 0, 0]})

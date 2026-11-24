@@ -441,15 +441,64 @@ pub fn written(n: &makepad_csg_graph::edges::FaceName, parts: &std::collections:
         Role::Inner(None) => format!("{of}.inner()"),
         Role::Inner(Some(outer)) => format!("{of}.inner({})", written(outer, parts)),
         Role::Blend(a, b) => format!("{of}.face(m.edge({}))", list(&[a, b])),
-        Role::Corner(round) => format!("{of}.corner({})", list(&round.iter().collect::<Vec<_>>())),
+        Role::Corner(_) => format!("{of}.corner({})", list(&corner_faces(n, parts))),
     }
 }
 
-/// The name that picks a face: the first only it holds on the body, else its first.
+/// The names a corner is written with: those of its faces the script can write (each face holds
+/// its part's name and its builder's), else all.
+fn corner_faces<'n>(n: &'n makepad_csg_graph::edges::FaceName, parts: &std::collections::HashMap<makepad_csg_graph::Key, String>) -> Vec<&'n makepad_csg_graph::edges::FaceName> {
+    let makepad_csg_graph::edges::Role::Corner(round) = &n.role else { return Vec::new() };
+    let some: Vec<_> = round.iter().filter(|x| writable(x, parts)).collect();
+    if some.is_empty() { round.iter().collect() } else { some }
+}
+
+/// Whether the script can write name `n`: every part it comes from is a part the script names
+/// (`leg2`; not a builder under its part's placement, nor an anonymous call inside another).
+pub(crate) fn writable(n: &makepad_csg_graph::edges::FaceName, parts: &std::collections::HashMap<makepad_csg_graph::Key, String>) -> bool {
+    use makepad_csg_graph::edges::Role;
+    let named = parts.get(&n.origin).is_some_and(|id| !id.is_empty() && !id.starts_with(|c: char| c.is_ascii_digit()) && id.chars().all(|c| c.is_alphanumeric() || c == '_'));
+    named && match &n.role {
+        Role::Inner(Some(outer)) => writable(outer, parts),
+        Role::Blend(a, c) => writable(a, parts) && writable(c, parts),
+        Role::Corner(round) => round.iter().any(|x| writable(x, parts)),
+        _ => true,
+    }
+}
+
+/// The steps name `n` comes from as written: its own and its faces' (a corner's written ones).
+fn origins(n: &makepad_csg_graph::edges::FaceName, parts: &std::collections::HashMap<makepad_csg_graph::Key, String>, out: &mut Vec<makepad_csg_graph::Key>) {
+    use makepad_csg_graph::edges::Role;
+    out.push(n.origin);
+    match &n.role {
+        Role::Inner(Some(outer)) => origins(outer, parts, out),
+        Role::Blend(a, c) => {
+            origins(a, parts, out);
+            origins(c, parts, out);
+        }
+        Role::Corner(_) => corner_faces(n, parts).into_iter().for_each(|x| origins(x, parts, out)),
+        _ => {}
+    }
+}
+
+/// Face `face`'s names the script can write, in the order a pick takes them: from steps the body
+/// holds once first (a step it holds twice names every copy), then the outermost part's first.
+/// Never by the names' own order: they are sorted by key.
+pub(crate) fn face_names(b: &fab_model::eval::ExactBody, face: u32) -> Vec<&makepad_csg_graph::edges::FaceName> {
+    let Some(f) = b.faces.iter().find(|f| f.id == face) else { return Vec::new() };
+    let mut names: Vec<_> = f.names.iter().filter(|n| writable(n, &b.parts)).collect();
+    names.sort_by_cached_key(|n| {
+        let mut keys = Vec::new();
+        origins(n, &b.parts, &mut keys);
+        (keys.iter().any(|k| b.repeated.contains(k)), b.order.iter().position(|k| *k == n.origin))
+    });
+    names
+}
+
+/// The name that picks a face: its first in [`face_names`]' order. One every copy shares only
+/// when it has no other (the edits then refuse it, [`shared_name`]).
 pub(crate) fn face_pick(b: &fab_model::eval::ExactBody, face: u32) -> Option<String> {
-    let f = b.faces.iter().find(|f| f.id == face)?;
-    let only = f.names.iter().find(|n| b.faces.iter().filter(|g| g.names.contains(n)).count() == 1);
-    only.or(f.names.first()).map(|n| written(n, &b.parts))
+    face_names(b, face).first().map(|n| written(n, &b.parts))
 }
 
 /// Whether face `face` holds the name a script writes as `name`.
@@ -488,29 +537,17 @@ pub(crate) fn edge_text(a: &str, c: &str, near: Option<[f64; 3]>, chain: bool) -
     if options.is_empty() { format!("m.edge({a}, {c})") } else { format!("m.edge({a}, {c}, {{{}}})", options.join(" ")) }
 }
 
-/// Why an edit by the name `name` face `face` holds must not be made: the name comes from a step
-/// the body holds more than once (the same box twice, each placed), so it names every copy's
-/// face and an edit by it could land on another copy. None: the name is this face's own.
+/// Why an edit by the name `name` face `face` holds must not be made: the name comes from a part
+/// the body holds more than once (a part and its anonymous mirror, two equal unplaced boxes), so
+/// it names every copy's face and an edit by it could land on another copy. None: the name is
+/// this face's own.
 pub(crate) fn shared_name(b: &fab_model::eval::ExactBody, face: u32, name: &str) -> Option<String> {
-    use makepad_csg_graph::edges::{FaceName, Role};
-    fn origins(n: &FaceName, out: &mut Vec<makepad_csg_graph::Key>) {
-        out.push(n.origin);
-        match &n.role {
-            Role::Inner(Some(outer)) => origins(outer, out),
-            Role::Blend(a, c) => {
-                origins(a, out);
-                origins(c, out);
-            }
-            Role::Corner(round) => round.iter().for_each(|x| origins(x, out)),
-            _ => {}
-        }
-    }
     let n = face_named(b, face, name)?;
     let mut keys = Vec::new();
-    origins(n, &mut keys);
+    origins(n, &b.parts, &mut keys);
     let key = keys.into_iter().find(|k| b.repeated.contains(k))?;
     let part = b.parts.get(&key).map_or("?", String::as_str);
-    Some(format!("two faces share the name `{name}`: this body holds the same `{part}` more than once, and an edit by that name could land on the other copy, so nothing was changed (give the copies different values to tell them apart)"))
+    Some(format!("two faces share the name `{name}`: this body holds the same `{part}` more than once, and an edit by that name could land on the other copy, so nothing was changed (give each copy a `let` of its own, placed where it goes)"))
 }
 
 /// The name face `face` holds that the script writes as `text`.
@@ -549,8 +586,16 @@ pub fn exact_value(name_of: &str, b: &fab_model::eval::ExactBody) -> S {
         if let Some(normal) = e.normal {
             f.push(("normal", at(normal)));
         }
-        if !e.names.is_empty() {
-            f.push(("names", arr(e.names.iter().map(|n| s(&written(n, &b.parts))))));
+        // the names the script can write, the one a pick takes first
+        let mut names: Vec<String> = Vec::new();
+        for n in face_names(b, e.id) {
+            let n = written(n, &b.parts);
+            if !names.contains(&n) {
+                names.push(n);
+            }
+        }
+        if !names.is_empty() {
+            f.push(("names", arr(names.iter().map(|n| s(n)))));
         }
         obj(f)
     });

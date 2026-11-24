@@ -1811,7 +1811,7 @@ fn merge_pitch_cuts(root: &mut [usize], h: &Held, b: &Built, relay: &Relay, log:
 }
 
 /// Fits each holder port of `b` (`HolderPort`) to its holder's driving-point impedance at the
-/// node, over the map's band and the step's matrix (`fit_port`), and sets it in the port's block
+/// node, at DC, in the band and at the step's matrix (`fit_port`), and sets it in the port's block
 /// and the plan. The impedance is taken where the plan's map is judged: from a fixed start at the
 /// key's base (`base`: its seed and the whole circuit), so a plan made again on the key fits the
 /// same ports and keeps its maps (`Others::maps`); else at the state the blocks were built in. The holders go in an order where a
@@ -1857,15 +1857,30 @@ fn fit_ports(b: &mut Built, t: f64, base: Option<(&Seed, &Solver)>, points: &[(C
             let fitted = match done.iter().find(|d| d.0 == node) {
                 Some(d) => d.1,
                 None => {
+                    // A holder singular at DC has no DC impedance to fit. Use its band and step points.
                     let fit: Vec<(usize, C64)> = (0..points.len()).filter(|&p| port_point(points, p, shape.band))
-                        .filter_map(|p| Some((p, resp[p].as_ref()?[hj].as_ref()?.drive))).filter(|(_, z)| z.norm() > 0.0 && z.norm().is_finite()).collect();
+                        .filter_map(|p| Some((p, resp[p].as_ref()?[hj].as_ref().filter(|r| !r.floor)?.drive)))
+                        .filter(|(_, z)| z.norm() > 0.0 && z.norm().is_finite()).collect();
+                    let slowest = fit.iter().map(|&(p, _)| points[p].0)
+                        .filter(|s| s.re == 0.0 && s.im > 0.0).map(|s| s.im)
+                        .min_by(f64::total_cmp).map_or(f64::INFINITY, f64::recip);
                     let second = b.plan.ports[i].second;
-                    let found = fit_port(&fit.iter().map(|&(p, z)| (points[p].0, z)).collect::<Vec<_>>(), step, second)
+                    let found = fit_port(&fit.iter().map(|&(p, z)| (points[p].0, z)).collect::<Vec<_>>(), step, second, slowest)
                         .map(|(z, worst, w)| (z, worst, fit[w].0));
                     let consumers = b.plan.ports.iter().zip(&at).filter(|(p, a)| a.is_some_and(|a| a.0 == k) && b.hub[p.coupling as usize].as_deref() == Some(node.as_str())).count();
                     log.push(match found {
-                        Some((z, worst, p)) if worst <= PORT_FIT => format!("the holder of {node} (block {k}) stands beside its {consumers} consumers as {}, leaving at most {:.1} % of its impedance (at {})",
-                            one_port(z), worst * 100.0, points[p].1),
+                        Some((z, worst, p)) if worst <= PORT_FIT => {
+                            let mut line = format!("the holder of {node} (block {k}) stands beside its {consumers} consumers as {}, leaving at most {:.1} % of its impedance (at {})",
+                                one_port(z), worst * 100.0, points[p].1);
+                            if second && z.rb2 == 0.0 {
+                                if slowest.is_finite() {
+                                    let _ = write!(line, "; one section: no second within the band's lowest point (a time constant up to {slowest:.3e} s) fits better");
+                                } else {
+                                    line.push_str("; one section: no second fits better with the available points");
+                                }
+                            }
+                            line
+                        }
                         Some((z, worst, p)) => format!("the holder of {node} (block {k}) fits no one-port within {PORT_FIT} (the nearest, {}, leaves {:.0} % at {}): its {consumers} consumers' returns are read bare",
                             one_port(z), worst * 100.0, points[p].1),
                         None => format!("the holder of {node} (block {k}) has no impedance to fit: its {consumers} consumers' returns are read bare"),
@@ -1890,9 +1905,9 @@ fn fit_ports(b: &mut Built, t: f64, base: Option<(&Seed, &Solver)>, points: &[(C
 }
 
 /// Whether a holder port is fitted at point `p` of the map's `points` (`fit_ports`): the step's
-/// matrix (the last) and the band's points but DC.
+/// matrix (the last), the band's points, and DC.
 fn port_point(points: &[(C64, String)], p: usize, band: f64) -> bool {
-    p + 1 == points.len() || (p > 0 && in_band(points[p].0, band))
+    p + 1 == points.len() || in_band(points[p].0, band)
 }
 
 /// The fitted impedance shared by the holder's consumers and checked again on a re-proof.
@@ -1963,8 +1978,8 @@ fn one_port(p: PortZ) -> String {
     words
 }
 
-/// A passive one-port fitted to a driving-point impedance `z` at points `s` (the map's band and
-/// the step's matrix), weighed to `|z|`: `r + rb / (1 + s tau)` with `r, rb >= 0` and the memory
+/// A passive one-port fitted to a driving-point impedance `z` at DC (when available), the band's
+/// points and the step's matrix, weighed to `|z|`: `r + rb / (1 + s tau)` with `r, rb >= 0` and the memory
 /// no faster than the `step` (a faster one rings under the trapezoid), or `r + s l` with
 /// `r, l >= 0` (a rail behind a buffer: an inductance in the band); at a declared supply
 /// (`second`) also `r + rb / (1 + s tau) + rb2 / (1 + s tau2)`, with `rb, rb2 >= 0` (a rail's
@@ -1972,10 +1987,13 @@ fn one_port(p: PortZ) -> String {
 /// linear values, its time constants searched from the step up: one `tau` over a grid of 20 a
 /// decade over twelve decades; a pair over every pair of every eighth of those, then by a pattern
 /// search from the best (a pair's local minimum is not the single `tau`'s: that one sits between
-/// the pair's). The form that leaves least at its worst point wins: its impedance, that worst
+/// the pair's). Both time constants of a pair are bounded by `slowest`, the reciprocal of the
+/// lowest fitted positive angular frequency. The band cannot resolve a slower section. With DC
+/// pinned, it could only correct DC on a time scale too long for the run.
+/// The form that leaves least at its worst point wins: its impedance, that worst
 /// share of `|z|`, and its point's index in `s`. None with no point. O(points x (the grid + the
 /// coarse grid's pairs)).
-fn fit_port(fit: &[(C64, C64)], step: f64, second: bool) -> Option<(PortZ, f64, usize)> {
+fn fit_port(fit: &[(C64, C64)], step: f64, second: bool, slowest: f64) -> Option<(PortZ, f64, usize)> {
     if fit.is_empty() {
         return None;
     }
@@ -2056,7 +2074,7 @@ fn fit_port(fit: &[(C64, C64)], step: f64, second: bool) -> Option<(PortZ, f64, 
         // every pair of a coarse grid, every eighth time constant of the one-section grid; then
         // a pattern search from the best, each time constant moved up or down by a factor that
         // starts at the coarse grid's step and is square-rooted where neither moves, to 1.001
-        let coarse: Vec<f64> = (0..=240).step_by(8).map(|k| step * 10f64.powf(k as f64 / 20.0)).collect();
+        let coarse: Vec<f64> = (0..=240).step_by(8).map(|k| step * 10f64.powf(k as f64 / 20.0)).filter(|&tau| tau <= slowest).collect();
         let mut found: Option<((PortZ, f64, usize), f64, f64)> = None;
         for (i, &t1) in coarse.iter().enumerate() {
             for &t2 in &coarse[i + 1..] {
@@ -2072,7 +2090,7 @@ fn fit_port(fit: &[(C64, C64)], step: f64, second: bool) -> Option<(PortZ, f64, 
                 for which in 0..2 {
                     for d in [factor, 1.0 / factor] {
                         let (t1, t2) = if which == 0 { (b.1 * d, b.2) } else { (b.1, b.2 * d) };
-                        if t1 >= t2 || t1 < step {
+                        if t1 >= t2 || t1 < step || t2 > slowest {
                             continue;
                         }
                         if let Some(f) = pair(t1, t2).filter(|f| f.1 < b.0 .1) {
@@ -2269,6 +2287,8 @@ fn key_maps(b: &Built, whole: &Solver, others: &Arc<Others>, points: &[(C64, Str
 struct Resp {
     drive: C64,
     out: Vec<C64>,
+    /// True when the block's matrix was singular at DC and the band's floor supplied this response.
+    floor: bool,
 }
 
 /// A block's responses over the map's points: at each, None where its matrix is singular, else
@@ -2369,7 +2389,8 @@ impl RoundProof {
         for &(k, j, port, ref node) in &self.shape.port_fits {
             let Some(e) = edited.iter().position(|x| x.0 == k) else { continue };
             let worst = (0..n).filter(|&p| port_point(points, p, self.shape.band)).filter_map(|p| {
-                let z = fresh[e][p].as_ref()?[j].as_ref()?.drive;
+                // A holder singular at DC has no DC impedance to check. Re-prove its band and step points.
+                let z = fresh[e][p].as_ref()?[j].as_ref().filter(|r| !r.floor)?.drive;
                 (z.norm() > 0.0 && z.norm().is_finite()).then(|| ((z - port_z(points[p].0, port)).norm() / z.norm(), p))
             }).fold((0.0f64, 0usize), |m, x| if x.0 > m.0 { x } else { m });
             if worst.0 > PORT_FIT {
@@ -2616,7 +2637,8 @@ impl Shape {
         let mut x = vec![C64::ZERO_C; load.n + 1];
         points.map(|p| {
             let sp = self.points[p].0;
-            if lu.factor(&load.at[p]).is_err() && !(sp.re == 0.0 && sp.im == 0.0 && lu.factor(&load.floor).is_ok()) {
+            let floor = lu.factor(&load.at[p]).is_err();
+            if floor && !(sp.re == 0.0 && sp.im == 0.0 && lu.factor(&load.floor).is_ok()) {
                 return None;
             }
             Some(self.bounds[k].iter().zip(&self.wants[k]).zip(&self.port_z[k]).map(|((bound, &want), port)| {
@@ -2639,7 +2661,7 @@ impl Shape {
                 }
                 lu.solve(&mut x[1..]);
                 x[0] = C64::ZERO_C;
-                Some(Resp { drive: x[bound.node as usize], out: self.mine[k].iter().map(|&(u, _)| x[u as usize]).collect() })
+                Some(Resp { drive: x[bound.node as usize], out: self.mine[k].iter().map(|&(u, _)| x[u as usize]).collect(), floor })
             }).collect())
         }).collect()
     }

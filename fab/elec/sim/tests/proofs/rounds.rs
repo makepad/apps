@@ -1061,20 +1061,22 @@ fn rail_crosstalk_between_blocks_is_right_in_size_and_one_round_late() {
     }
 }
 
-/// Three voices on one supply: 5 V behind 10 ohm with 22 uF on the rail and a bulk 100 uF behind
-/// 4.7 ohm (two RC sections as the holder stands, at about 64 us and 1.6 ms), declared a supply. Each
-/// voice is a Schmitt-trigger RC oscillator (rf onto 10 nF, its timing node starting empty) and a
-/// second section buffering the oscillator's output into 10 kohm; both sections' switches draw
-/// from the rail.
-fn shared_rail_voices() -> SimCircuit {
+/// Three voices on one supply: 5 V behind 10 ohm, declared a supply. With `bulk` the rail holds
+/// 22 uF and a bulk 100 uF behind 4.7 ohm (two RC sections as the holder stands, at about 64 us and
+/// 1.6 ms); without, the rail is flat, 10 ohm at every frequency. Each voice is a Schmitt-trigger
+/// RC oscillator (rf onto 10 nF, its timing node starting empty) and a second section buffering
+/// the oscillator's output into 10 kohm; both sections' switches draw from the rail.
+fn shared_rail_voices(bulk: bool) -> SimCircuit {
     let mut c = SimCircuit::new();
     c.model("lo", ModelKind::Sw, &[("vt", 2.35), ("vh", 0.5), ("ron", 50.0), ("roff", 1e9)]);
     c.model("hi", ModelKind::Sw, &[("vt", -2.35), ("vh", 0.5), ("ron", 50.0), ("roff", 1e9)]);
     c.v("vs", "vs", "0", Source::dc(5.0));
     c.r("rs", "vs", "rail", 10.0);
-    c.c("crail", "rail", "0", 22e-6);
-    c.r("rbulk", "rail", "bulk", 4.7);
-    c.c("cbulk", "bulk", "0", 100e-6);
+    if bulk {
+        c.c("crail", "rail", "0", 22e-6);
+        c.r("rbulk", "rail", "bulk", 4.7);
+        c.c("cbulk", "bulk", "0", 100e-6);
+    }
     c.declare_supply("rail");
     for k in 0..3 {
         let n = |s: &str| format!("{s}{k}");
@@ -1112,13 +1114,17 @@ impl Planner for Listening {
 ///   apart from the others, with nothing merged by the round map.
 /// - The rail's holder stands beside each voice as two RC sections (`HolderPort::second`, a
 ///   declared supply), leaving at most 0.5 % of its impedance.
+/// - Each port is the holder's 10 ohm at DC within 1 %, and a pair's time constants are no
+///   slower than the band's lowest point. So too on a flat rail (no capacitors, 10 ohm at every
+///   frequency), which stays in block 0: there the pair has nothing to fit, and the band's lowest
+///   point is all that bounds its search.
 /// - In Fast at the live settings, each oscillator's period in rounds is the whole run's within
 ///   0.1 %, and the run names the block each net is solved in (`LiveSim::block_of`) as the plan.
 #[test]
 fn voices_whose_switches_draw_from_a_shared_supply_each_run_in_a_block_of_their_own() {
-    let mut whole = Solver::new(&shared_rail_voices()).expect("the voices build");
+    let mut whole = Solver::new(&shared_rail_voices(true)).expect("the voices build");
     fab_elec_sim::analysis::op::operating_point(&mut whole, false).expect("the voices have an operating point");
-    let plan = plan_blocks(&shared_rail_voices(), &whole, 0.0, &LISTEN_OPTS).expect("the voices plan").expect("the voices split");
+    let plan = plan_blocks(&shared_rail_voices(true), &whole, 0.0, &LISTEN_OPTS).expect("the voices plan").expect("the voices split");
     let report = &plan.report;
     let block_of = |name: &str| plan.plan.blocks.iter().position(|b| b.own.iter().any(|&(_, g)| whole.unknowns[g as usize].name == name))
         .unwrap_or_else(|| panic!("a block solves {name}: {report}"));
@@ -1136,8 +1142,27 @@ fn voices_whose_switches_draw_from_a_shared_supply_each_run_in_a_block_of_their_
     let left: f64 = report.lines().find(|l| l.contains("the holder of rail")).and_then(|l| l.split("leaving at most ").nth(1)).and_then(|l| l.split(" %").next())
         .and_then(|v| v.trim().parse().ok()).unwrap_or_else(|| panic!("the report says what the rail's port leaves: {report}"));
     assert!(left <= 0.5, "the rail's two-section port leaves at most 0.5 % of its holder's impedance: {left} %, {report}");
-    let (whole_run, one) = run(shared_rail_voices(), None, None, 9, spec(SAMPLE, SAMPLE), None, None);
-    let (split, sim) = run(shared_rail_voices(), Some(Box::new(Listening)), None, 9, spec(SAMPLE, SAMPLE), None, None);
+    // at DC the capacitors are open and the holder is the supply's 10 ohm; a pair's sections are
+    // no slower than the band's lowest point
+    let slowest = 1.0 / (2.0 * std::f64::consts::PI * LISTEN_OPTS.fmin);
+    let pinned = |ports: &[&HolderPort], rail: &str, report: &str| {
+        for p in ports {
+            assert!(((p.r + p.rb + p.rb2) / 10.0 - 1.0).abs() < 0.01 && (p.tau2 == 0.0 || (p.tau <= slowest && p.tau2 <= slowest)),
+                "the {rail} rail's port is its holder's 10 ohm at DC within 1 %, a pair's time constants up to {slowest:.3e} s: {:?}, {report}",
+                (p.r, p.rb, p.tau, p.rb2, p.tau2, p.l));
+        }
+    };
+    pinned(&ports, "bulk", report);
+    let mut flat = Solver::new(&shared_rail_voices(false)).expect("the flat rail's voices build");
+    fab_elec_sim::analysis::op::operating_point(&mut flat, false).expect("the flat rail's voices have an operating point");
+    let plan = plan_blocks(&shared_rail_voices(false), &flat, 0.0, &LISTEN_OPTS).expect("the flat rail's voices plan").expect("the flat rail's voices split");
+    let report = &plan.report;
+    let rail = plan.plan.blocks.iter().position(|b| b.own.iter().any(|&(_, g)| flat.unknowns[g as usize].name == "rail"));
+    let ports: Vec<&HolderPort> = plan.plan.ports.iter().filter(|p| p.name.starts_with("rail#port")).collect();
+    assert!(rail == Some(0) && ports.len() == 3, "the flat rail is block 0, with a port beside each voice: {rail:?}, {report}");
+    pinned(&ports, "flat", report);
+    let (whole_run, one) = run(shared_rail_voices(true), None, None, 9, spec(SAMPLE, SAMPLE), None, None);
+    let (split, sim) = run(shared_rail_voices(true), Some(Box::new(Listening)), None, 9, spec(SAMPLE, SAMPLE), None, None);
     assert_eq!(sim.blocks(), 4, "the run steps the rail and the three voices apart");
     // the run says where it solves each net (`LiveSim::block_of`) as the plan does
     assert_eq!((one.block_of("rail"), sim.block_of("rail"), sim.block_of("no such net")), (None, Some(0), None),

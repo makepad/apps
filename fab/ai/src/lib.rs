@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex};
 pub mod annotate;
 mod autosave;
 pub mod camera;
+pub mod checks;
 pub mod compare;
 pub mod edits;
 pub mod img2mesh;
@@ -201,7 +202,7 @@ pub fn manifest() -> ServiceManifest {
         ))
         .with_tool(ToolDef::new(
             "apply",
-            "Edit an object script with Splash statements (see the edits property). Its instances rebuild and the view updates; edits that do not build commit nothing and name the file, line, column and solid. Returns the new head, what changed per part and the plate summary. dry_run builds without committing.",
+            "Edit an object script with Splash statements (see the edits property). Its instances rebuild and the view updates; edits that do not build commit nothing and name the file, line, column and solid. Returns the new head, then `built` (the plate's part and joint counts; each object it changed with its size, and each body it added or changed with its engine, size and volume, model frame: hold it against what was asked first), what changed per part and the plate summary. dry_run builds without committing.",
             schema(&apply_props, &["request_id", "expected", "edits"]),
             Risk::Act,
         ))
@@ -1198,7 +1199,6 @@ pub fn objects_value(ev: &Evaluated, sliced: Option<&[f64]>) -> Option<S> {
 /// has no mesh: its size, volume and field say what changed.
 pub fn plate_diff(before: &Evaluated, after: &Evaluated) -> S {
     let size = |p: &fab_plate::Part| p.bounds().size();
-    let key = |ev: &Evaluated, i: usize| ev.fields.get(i).and_then(Option::as_ref).map(|f| f.key);
     let mut added = Vec::new();
     let mut changed = Vec::new();
     for (i, p) in after.plate.parts.iter().enumerate() {
@@ -1208,11 +1208,7 @@ pub fn plate_diff(before: &Evaluated, after: &Evaluated) -> S {
                 let q = &before.plate.parts[j];
                 let (sp, sq) = (size(p), size(q));
                 let (vp, vq) = (part_volume(after, i), part_volume(before, j));
-                let volume_moved = match (vp, vq) {
-                    (Some(Some(vp)), Some(Some(vq))) => (vp - vq).abs() > 1e-3,
-                    _ => vp != vq,
-                };
-                if (0..3).any(|i| (sp[i] - sq[i]).abs() > 1e-3) || volume_moved || p.mesh.triangles.len() != q.mesh.triangles.len() || key(after, i) != key(before, j) {
+                if checks::part_moved(before, j, after, i) {
                     let mut fields = vec![("part", s(&p.object)), ("size", mm3(sp)), ("size_delta", mm3(std::array::from_fn(|i| sp[i] - sq[i])))];
                     if let Some(vp) = vp {
                         fields.push(("volume_mm3", volume_value(vp)));
@@ -3059,6 +3055,10 @@ impl Session {
             }
             (c, ev)
         });
+        // what it built leads, so the AI reads it first
+        if let Some((_, ev)) = &built {
+            fields.insert(fields.len().min(1), ("built", checks::built_value(self.last.as_deref(), ev, false)));
+        }
         let update = built.map(|(c, ev)| self.keep(c, ev));
         if let Some(ev) = &self.last {
             fields.push(("plate", plate_value(ev)));
@@ -3543,6 +3543,9 @@ impl Session {
                     ("can_undo", flag(self.model.can_undo())),
                     ("can_redo", flag(self.model.can_redo())),
                 ];
+                if let Some(ev) = &self.last {
+                    fields.push(("built", checks::built_value(None, ev, true)));
+                }
                 if let Some(p) = &self.path {
                     fields.push(("path", s(p.display().to_string())));
                 }
@@ -3715,7 +3718,7 @@ impl Session {
                 if args.get("dry_run").and_then(Value::as_bool) == Some(true) {
                     return match self.model.preview(&mut self.eval, &edits, cancelled) {
                         Ok((_, _, ev)) => {
-                            let mut fields = vec![("dry_run", flag(true)), ("committed", flag(false))];
+                            let mut fields = vec![("dry_run", flag(true)), ("committed", flag(false)), ("built", checks::built_value(before.as_deref(), &ev, false))];
                             if let Some(b) = &before {
                                 fields.push(("diff", plate_diff(b, &ev)));
                             }

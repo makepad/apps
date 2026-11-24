@@ -199,7 +199,9 @@ fn thread_fit(args: &Value, c: &Compiled, eval: &Evaluator) -> Result<S, String>
     if rod_pitch < 2.0 * profile.nozzle {
         note.push_str(&format!("; a {rod_pitch} mm pitch is under two {} mm nozzle widths, so the flanks barely resolve", profile.nozzle));
     }
+    // the check: whether it turns by hand and holds; `verdict` says how it fails
     Ok(obj(vec![
+        crate::checks::Check::of(verdict == "fits").fields().remove(0),
         ("verdict", s(verdict)),
         ("radial_clearance", r(radial)),
         ("needs", r(free)),
@@ -325,7 +327,7 @@ fn finding(kind: &str, severity: &str, object: &str, at: Option<Vec3d>, message:
 /// necks (a cross-section much smaller than above and below it).
 pub fn check_mesh(args: &Value, ev: &Evaluated, eval: &mut Evaluator, line_width: f64) -> Result<S, String> {
     let (findings, rows) = mesh_findings(args, ev, eval, line_width, true)?;
-    Ok(obj(vec![("frame", s("model (mm, Y up)")), ("line_width", r(line_width)), ("findings", arr(findings)), ("solids", arr(rows))]))
+    Ok(obj(vec![crate::checks::Check::of(!crate::checks::has_error(&findings)).fields().remove(0), ("frame", s("model (mm, Y up)")), ("line_width", r(line_width)), ("findings", arr(findings)), ("solids", arr(rows))]))
 }
 
 /// The mesh check's findings and its per-solid rows.

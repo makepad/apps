@@ -222,8 +222,12 @@ fn check_answers_are_splash_with_a_cap_and_slice_routing() {
     assert!(reply.ok && reply.render.is_none(), "{}", reply.text);
     let v = makepad_script::syntax::parse_value(&reply.text).expect("the answer is a Splash value");
     assert_eq!(v.field("errors").and_then(|f| f.value.number()), Some(0.0));
+    // it leads with its check, and says what it did not check and why
+    assert!(reply.text.trim_start_matches(['{', ' ', '\n']).starts_with("check: @pass"), "the check leads: {}", reply.text);
+    assert!(reply.text.contains("not_checked:") && reply.text.contains("sliced checks") && reply.text.contains("why: \"they read a slice: fab.check {slice: true}\""), "{}", reply.text);
     let reply = session.call("check", &args(r#"{"slice":true}"#), None);
     assert_eq!(reply.render, Some(RenderRequest::CheckSlice));
+    assert!(!reply.text.contains("sliced checks"), "asked to slice, the sliced checks are not left out: {}", reply.text);
     let mut report = fab_printability::Report::default();
     for i in 0..47 {
         report.issues.push(fab_printability::Issue {
@@ -723,12 +727,15 @@ fn pick_names_what_a_pixel_shows() {
 fn ai_loop_chain_checks_and_runs() {
     let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
     s.rebuild().unwrap();
+    let r = call(&mut s, "joints", &[]);
+    assert!(r.ok && r.text.trim_start_matches(['{', ' ', '\n']).starts_with("check: @not_checked") && r.text.contains("why: \"no object has joints"), "no joints, nothing checked, and why: {}", r.text);
     let h = head(&s);
     let src = "use mod.model.*\nuse mod.fab.*\nlet m = mod.model\nlet links = for i in 0..3 { m.box({size: [12mm 6mm 5mm] at: [i * 12mm + 6mm 3mm 0]}) }\nlet chain = m.chain(links)\nm.anchor(links[0], {at: [2.5mm 3mm 0]})\n";
     let r = call(&mut s, "script", &[("request_id", "p"), ("expected", &h), ("source", src)]);
     assert!(r.ok, "{}", r.text);
     let r = call(&mut s, "joints", &[]);
-    assert!(r.ok && r.text.replace(char::is_whitespace, "").starts_with("{\"ok\":true"), "fab.joints: {}", r.text);
+    let joints = r.text.replace(char::is_whitespace, "");
+    assert!(r.ok && joints.starts_with("{check:@pass") && joints.matches("check:@pass").count() == 3, "fab.joints, the whole and each joint: {}", r.text);
     for scenario in ["hang", "shake"] {
         let r = call(&mut s, "simulate", &[("scenario", scenario)]);
         let t = r.text.replace(char::is_whitespace, "");
@@ -749,11 +756,11 @@ fn ai_loop_weave_checks_and_runs() {
     let r = call(&mut s, "weave", &[]);
     println!("fab.weave {:.0} ms: {} chars\n{}", t.elapsed().as_secs_f64() * 1e3, r.text.len(), r.text);
     let compact = r.text.replace(char::is_whitespace, "");
-    assert!(r.ok && compact.starts_with("{\"ok\":true") && compact.contains("pieces:1"), "{}", r.text);
+    assert!(r.ok && compact.starts_with("{check:@pass") && compact.contains("pieces:1") && compact.contains("check:\"theslicedbeads\""), "passes, and leaves out the sliced beads: {}", r.text);
     let t = std::time::Instant::now();
     let r = s.call("weave", &args("{\"as_printed\":true}"), None);
     println!("fab.weave as printed {:.0} ms:\n{}", t.elapsed().as_secs_f64() * 1e3, r.text);
-    assert!(r.ok && r.text.replace(char::is_whitespace, "").starts_with("{\"ok\":true"), "{}", r.text);
+    assert!(r.ok && r.text.replace(char::is_whitespace, "").starts_with("{check:@pass") && !r.text.contains("not_checked"), "as printed, nothing left out: {}", r.text);
     for scenario in ["drape", "hang", "drop"] {
         let r = call(&mut s, "simulate", &[("scenario", scenario), ("seconds", "3")]);
         println!("fab.simulate {scenario}: {}", r.text);
@@ -854,7 +861,7 @@ fn volume_mail_prints_without_support() {
     let r = s.call("weave", &args("{\"as_printed\":true}"), None);
     println!("fab.weave volume as printed {:.0} ms:\n{}", t.elapsed().as_secs_f64() * 1e3, r.text);
     let compact = r.text.replace(char::is_whitespace, "");
-    assert!(r.ok && compact.starts_with("{\"ok\":true") && compact.contains("moves:true") && compact.contains("free:true"), "{}", r.text);
+    assert!(r.ok && compact.starts_with("{check:@pass") && compact.contains("moves:true") && compact.contains("free:true"), "{}", r.text);
     let r = call(&mut s, "simulate", &[("scenario", "drop"), ("seconds", "2")]);
     println!("fab.simulate volume drop: {}", r.text);
     assert!(r.ok && r.text.replace(char::is_whitespace, "").contains("holds_together:true"), "{}", r.text);
@@ -1289,7 +1296,7 @@ fn a_filleted_bracket_through_the_tools() {
     assert!(exact.text.contains("cylinder") || exact.text.contains("cone"), "{}", exact.text);
     // The mesh tools take it as they take any part.
     let mesh = tool_ok(&mut s, "check_mesh", &[]);
-    assert!(mesh.text.contains("closed: true") || !mesh.text.contains("closed: false"), "{}", mesh.text);
+    assert!(mesh.text.contains("check: @pass") && (mesh.text.contains("closed: true") || !mesh.text.contains("closed: false")), "{}", mesh.text);
     let size = tool_ok(&mut s, "measure", &[("what", "size"), ("object", "bracket/bracket")]);
     assert!(size.text.contains("exact_volume_mm3"), "{}", size.text);
     // What it weighs and how it balances, as Fab prints it without a job.
@@ -1297,7 +1304,7 @@ fn a_filleted_bracket_through_the_tools() {
     assert!(mass.ok, "{}", mass.text);
     let mass = mass.text;
     assert!(mass.contains("grams:") && mass.contains("centre_of_mass") && mass.contains("principal") && mass.contains("Fab's defaults"), "{mass}");
-    assert!(mass.contains("stands: true") && mass.contains("tip_angle") && mass.contains("outline"), "an L on its long foot stands: {mass}");
+    assert!(mass.contains("check: @pass") && mass.contains("stands: true") && mass.contains("tip_angle") && mass.contains("outline"), "an L on its long foot stands: {mass}");
     // Round the outer bend by the two faces it joins, as read: the names hold through the bolts' cut.
     let h = head(&s);
     tool_ok(&mut s, "apply", &[("request_id", "n"), ("expected", &h), ("edits", "let outer = m.brep.fillet(bracket, 2mm, {edges: m.edge(body.side(0), body.side(5))})\nunobject(bracket)\nobject(outer)")]);
@@ -1841,12 +1848,12 @@ fn the_guides_bolt_and_nut_builds_clean_and_checks_its_fit() {
     assert!(check.replace(char::is_whitespace, "").contains("errors:0"), "{check}");
 
     let fit = tool_ok(&mut s, "measure", &[("what", "thread_fit"), ("a", "bolts/bolt"), ("b", "bolts/nut")]).text;
-    assert!(fit.contains("verdict: \"fits\"") && fit.contains("untested"), "0.3 mm on an M8: {fit}");
+    assert!(fit.contains("check: @pass") && fit.contains("verdict: \"fits\"") && fit.contains("untested"), "0.3 mm on an M8: {fit}");
     let h = head(&s);
     let tighter = source.replace("param(0.3mm", "param(0.2mm");
     tool_ok(&mut s, "script", &[("request_id", "b"), ("expected", &h), ("script", "bolts.cad.splash"), ("source", &tighter)]);
     let fit = tool_ok(&mut s, "measure", &[("what", "thread_fit"), ("a", "bolts/nut"), ("b", "bolts/bolt")]).text;
-    assert!(fit.contains("verdict: \"tight\""), "0.2 mm on an M8: {fit}");
+    assert!(fit.contains("check: @fail") && fit.contains("verdict: \"tight\""), "0.2 mm on an M8: {fit}");
 
     // A size the table does not have says which it does.
     let h = head(&s);

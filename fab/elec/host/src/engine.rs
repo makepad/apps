@@ -37,6 +37,8 @@ pub struct Engine {
     /// Invoke callers wait until their evaluated sample is shown or refused; route callers
     /// keep their job tag until a commit or refusal answers them.
     preview_tickets: BTreeMap<u64, (Ticket, String)>,
+    /// Answer fields waiting for the resolved commit, including while it is evaluated or retried.
+    answer_notes: HashMap<Ticket, Vec<(String, String)>>,
     /// A later drop can report the exact refusal of this sample.
     refused_preview: Option<(u64, Arc<Refusal>)>,
     /// Shared with the driver's pane samples, so tool and pane previews never reuse a seq.
@@ -436,7 +438,7 @@ impl Engine {
         let mut engine = Engine {
             design: Arc::new(design), results, routed: BTreeMap::new(), factories, preview: None, log: OpLog::default(),
             jobs: 0, waiting_route: None,
-            preview_job: None, preview_next: None, preview_tickets: BTreeMap::new(), refused_preview: None,
+            preview_job: None, preview_next: None, preview_tickets: BTreeMap::new(), answer_notes: HashMap::new(), refused_preview: None,
             last_refusal: None, last_commit: None, refusals: 0,
             preview_seq: Arc::new(AtomicU64::new(0)), resolvers: Vec::new(),
             sheets: Vec::new(),
@@ -718,25 +720,9 @@ impl Engine {
                             Err(Refused { text: format!("no plan function for {prefix} yet"), site: None })
                         }
                     };
-                    match resolved {
-                        Ok(Plan::Edit(Resolved { ops, place, label })) if want_preview => {
-                            if let Some((tag, old_ticket, label)) = preview_ticket.take() {
-                                rejected.push(self.refuse(label, "invoke", Some(tag), Refused {
-                                    text: "the preview was replaced before it became live; ask again".into(), site: None,
-                                }));
-                                self.refusal_outcome(Some(old_ticket), &mut outcomes);
-                                refusal_changed = true;
-                            }
-                            let seq = self.preview_seq.fetch_add(1, SeqCst) + 1;
-                            let tag = next_tag();
-                            preview_ticket = Some((tag, ticket, label.clone()));
-                            let circuits = circuits_named(&self.design, &ops);
-                            preview = Some(Sample { seq, tag, ops, place, label, by, proposal: None, notes: vec![], circuits, expect: None });
-                        }
-                        Ok(Plan::Edit(Resolved { ops, place, label })) => queue.push_front(Queued {
-                            cmd: Cmd::Commit { circuits: circuits_named(&self.design, &ops), ops, place, label, expect: None, by, ticket: Some(ticket) },
-                            sample: None, seq: None,
-                        }),
+                    let (Resolved { ops, place, label }, notes) = match resolved {
+                        Ok(Plan::Edit(edit)) => (edit, Vec::new()),
+                        Ok(Plan::Noted { edit, notes }) => (edit, notes),
                         Ok(Plan::Route(mut job)) => {
                             self.jobs += 1;
                             job.job = JobId(self.jobs);
@@ -767,12 +753,36 @@ impl Engine {
                                     refusal_changed = true;
                                 }
                             }
+                            continue;
                         }
                         Err(refused) => {
                             rejected.push(self.refuse(tool, "invoke", None, refused));
                             self.refusal_outcome(Some(ticket), &mut outcomes);
                             refusal_changed = true;
+                            continue;
                         }
+                    };
+                    let circuits = circuits_named(&self.design, &ops);
+                    if want_preview {
+                        if let Some((tag, old_ticket, label)) = preview_ticket.take() {
+                            rejected.push(self.refuse(label, "invoke", Some(tag), Refused {
+                                text: "the preview was replaced before it became live; ask again".into(), site: None,
+                            }));
+                            self.refusal_outcome(Some(old_ticket), &mut outcomes);
+                            refusal_changed = true;
+                        }
+                        let seq = self.preview_seq.fetch_add(1, SeqCst) + 1;
+                        let tag = next_tag();
+                        preview_ticket = Some((tag, ticket, label.clone()));
+                        preview = Some(Sample { seq, tag, ops, place, label, by, proposal: None, notes: vec![], circuits, expect: None });
+                    } else {
+                        if !notes.is_empty() {
+                            self.answer_notes.insert(ticket, notes);
+                        }
+                        queue.push_front(Queued {
+                            cmd: Cmd::Commit { circuits, ops, place, label, expect: None, by, ticket: Some(ticket) },
+                            sample: None, seq: None,
+                        });
                     }
                 }
                 Cmd::RouteBase { unit } => {
@@ -1951,8 +1961,9 @@ impl Engine {
     }
 
     /// Share the exact published refusal with the command's caller.
-    fn refusal_outcome(&self, ticket: Option<Ticket>, outcomes: &mut Vec<(Ticket, Outcome)>) {
+    fn refusal_outcome(&mut self, ticket: Option<Ticket>, outcomes: &mut Vec<(Ticket, Outcome)>) {
         if let (Some(ticket), Some(refusal)) = (ticket, &self.last_refusal) {
+            self.answer_notes.remove(&ticket);
             outcomes.push((ticket, Outcome::Refused(refusal.clone())));
         }
     }
@@ -1986,7 +1997,8 @@ impl Engine {
         if let Some(ticket) = ticket {
             let targets = op_targets(&entry.ops);
             let circuit = text_change.unwrap_or_else(|| circuit_change(&entry.ops));
-            outcomes.push((ticket, Outcome::Done { seq: entry.seq, label: entry.label.clone(), created, sites, by: entry.by, targets, circuit }));
+            let notes = self.answer_notes.remove(&ticket).unwrap_or_default();
+            outcomes.push((ticket, Outcome::Done { seq: entry.seq, label: entry.label.clone(), created, sites, by: entry.by, targets, circuit, notes }));
         }
     }
 

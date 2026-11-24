@@ -625,10 +625,10 @@ fn tags_tickets_and_authors_reach_the_snapshot_and_the_caller() {
     let expected_sites: Vec<_> = entry.text.adds.iter().map(|(_, doc, span)| Sel::Source {
         doc: *doc, start: span.start, end: span.end,
     }).collect();
-    assert!(matches!(committed.outcomes.as_slice(), [(Ticket(5), Outcome::Done { seq, label, created, sites, by, targets, circuit: CircuitChange::None })]
+    assert!(matches!(committed.outcomes.as_slice(), [(Ticket(5), Outcome::Done { seq, label, created, sites, by, targets, circuit: CircuitChange::None, notes })]
         if *seq == entry.seq && label == "ticketed move" && *created == expected_created && *sites == expected_sites && *by == By::Person
-            && *targets == [Sel::Item(unit, part.id)]),
-        "the caller gets its ticket, logged sequence, label, author, every written board statement and the moved part");
+            && *targets == [Sel::Item(unit, part.id)] && notes.is_empty()),
+        "the caller gets its ticket, logged sequence, label, author, every written board statement and the moved part, with no resolver notes");
     let snapshot = published.last().expect("the ticketed commit publishes a snapshot");
     assert_eq!(snapshot.last_commit.as_ref().expect("the ordinary commit is retained").tag, None,
         "an ordinary commit has no preview tag");

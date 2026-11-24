@@ -15,6 +15,8 @@ pub type Resolver = fn(&Design, Option<&Docs>, &str, &[(String, String)]) -> Res
 pub enum Plan {
     /// Design edits to commit or preview together.
     Edit(Resolved),
+    /// An edit with extra answer fields (key, Splash value text) for its successful commit.
+    Noted { edit: Resolved, notes: Vec<(String, String)> },
     /// A job to hand to the route worker.
     Route(RouteJob),
 }

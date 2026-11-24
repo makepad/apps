@@ -1,13 +1,13 @@
 //! Schematic and board actions shared by Fab's action catalog and engine.
 
-use crate::{Docs, Plan};
+use crate::{legal_plan::{legal_plan, PlacementEdit, LEGALISE}, Docs, Plan};
 use fab_elec_board::{BoardOp, ItemKind};
 use fab_elec_circuit::{CheckKind, CircuitOp, Component, Measure, QtyUnit, Violation};
 use fab_elec_core::{Angle, CompRef, Diag, FeatureRef, NetRef, PinIx, PinRef, Sel, Severity, Side, P};
 use fab_elec_design::action::{ActionDef, FieldDef, FieldKind, Risk};
 use fab_elec_design::{Design, DesignOp, LinkKind, PartRef, Place, Resolved, SysOp, Unit};
 use fab_elec_lang::{board_doc::read_point_mm, map::site_text, units::parse_value};
-use fab_elec_view::board::{plan::label_ops, tray::placement_op};
+use fab_elec_view::board::tray::placement_op;
 use fab_elec_view::{DesignSnapshot, StageFlags};
 use makepad_widgets_core::makepad_script::syntax::write::quote;
 use std::collections::HashSet;
@@ -46,7 +46,12 @@ pub const PART_PLACE: ActionDef = ActionDef {
     label: "Place or move part",
     group: "Board",
     help: "Place an unplaced part as dropping it from the tray does, or move a placed part as dragging it does. Rotation and side apply on first placement. A placed part keeps its rotation and side. Pad-anchored track ends follow the move. Its answer's checks name a track end it left off copper as a new Dangling finding and a connection it broke as a new Unconnected one, as the board marks them.",
-    returns: EDIT_RETURNS,
+    returns: "seq: int  the step it committed
+label: text  its name in the undo history
+legalised: [{..}]  parts shifted from their requested spots, when any
+  part: text  the part reference
+  moved_mm: num  distance from the requested spot in millimetres
+no_room: [text]  parts left where asked because there was no legal spot, when any",
     fields: &[
         FieldDef {
             name: "part", kind: FieldKind::Text, required: true, default: "",
@@ -64,7 +69,7 @@ pub const PART_PLACE: ActionDef = ActionDef {
             name: "side", kind: FieldKind::Choice(&["top", "bottom"]), required: false, default: "",
             help: "Board side for a new placement. Omit for the tray's default.",
         },
-        UNIT,
+        LEGALISE, UNIT,
     ],
     inputs: &[], risk: Risk::Edit, keys: "",
 };
@@ -390,21 +395,22 @@ pub fn part_place(design: &Design, _docs: Option<&Docs>, tool: &str, args: &[(St
         if side.is_some_and(|s| s != placed.side) {
             return Err(error("side", format_args!("{refdes} is placed and keeps its side; only at moves it")));
         }
-        if at == placed.at { return Err(error("at", format_args!("{refdes} is there already"))); }
         let delta = |a: i32, b| a.checked_sub(b).ok_or_else(|| error("at", "move is outside the board coordinate range"));
         let by = P::new(delta(at.x, placed.at.x)?, delta(at.y, placed.at.y)?);
-        let mut ops = vec![DesignOp::Board { unit: unit.id, op: BoardOp::Move { item: placed.id, by } }];
-        ops.extend(label_ops(unit.id, board, &ops, &[placed.id]));
-        return Ok(Plan::Edit(Resolved { ops, place: vec![], label: format!("Move {refdes}") }));
+        let ops = vec![DesignOp::Board { unit: unit.id, op: BoardOp::Move { item: placed.id, by } }];
+        let plan = legal_plan(unit, args, Resolved { ops, place: vec![], label: format!("Move {refdes}") }, PlacementEdit::Move(placed.id))?;
+        if at == placed.at && matches!(plan, Plan::Edit(_)) {
+            return Err(error("at", format_args!("{refdes} is there already")));
+        }
+        return Ok(plan);
     }
-    if placement_op(design, unit.id, comp.id, at, rot.unwrap_or(Angle::ZERO), side.unwrap_or(Side::Top)).is_none() {
-        return Err(error("part", format_args!("{refdes} has no footprint to place")));
-    }
-    Ok(Plan::Edit(Resolved {
+    let drop = placement_op(design, unit.id, comp.id, at, rot.unwrap_or(Angle::ZERO), side.unwrap_or(Side::Top))
+        .ok_or_else(|| error("part", format_args!("{refdes} has no footprint to place")))?;
+    legal_plan(unit, args, Resolved {
         ops: vec![],
         place: vec![Place { unit: unit.id, part: PartRef::Path(comp.path.clone()), at, rot, side }],
         label: format!("Place {refdes}"),
-    }))
+    }, PlacementEdit::Tray(&drop))
 }
 
 /// Read in circuit order. Each included unit indexes its placements and pins once. Part and prefix

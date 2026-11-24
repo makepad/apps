@@ -187,11 +187,32 @@ fn held_fills_converge_to_full() {
         (tasks[0].clone(), r.rules.clone(), r.fills.clone(), conn, drc)
     };
     let (task, rules, fills, conn, drc) = run_checks(&held, &d);
-    // An edit while the checks run: the pass made before it is stale.
-    let applied = d.apply(&DesignOp::Board { unit: BoardId(0), op: ops[1].1.clone() }, false).expect("an edit applies while the checks run");
-    let DesignApplied::Board { applied, .. } = applied else { panic!("the edit returns a board delta") };
-    held = engines::update_held(&held, &d, &[(BoardId(0), applied.delta)], &factories);
-    assert!(engines::merge_checks(&held, task.unit, task.generation, &rules, &fills, conn, drc).is_none(), "checks overtaken by an edit are dropped");
+    let (base, base_board) = (held.boards[0].clone(), d.units[0].board.clone().expect("the fixture has a board"));
+    // Edits while the checks run (a track widened, then removed, and a zone removed): the pass
+    // made before them is overtaken and does not merge as it is.
+    let edit = |d: &mut fab_elec_design::Design, held: &engines::DesignResults, op: &BoardOp| {
+        let applied = d.apply(&DesignOp::Board { unit: BoardId(0), op: op.clone() }, false).expect("an edit applies while the checks run");
+        let DesignApplied::Board { applied, .. } = applied else { panic!("the edit returns a board delta") };
+        engines::update_held(held, d, &[(BoardId(0), applied.delta)], &factories)
+    };
+    for (_, op) in [&ops[1], &ops[3], &ops[4]] {
+        held = edit(&mut d, &held, op);
+    }
+    assert!(held.boards[0].pending.whole, "edits while the checks run join the whole-board record");
+    assert!(engines::merge_checks(&held, task.unit, task.generation, &rules, &fills, conn.clone(), drc.clone()).is_none(),
+        "checks overtaken by an edit do not merge as they are");
+    // They merge under the edits since, before the edits' refills merge (those stay owed) or after
+    // (the refills join at once); either way no second pass runs and the end equals full.
+    let early = engines::rebase_checks(&held, &d, &base, &base_board, conn.clone(), drc.clone(), &factories).expect("overtaken checks rebase");
+    assert!(!early.boards[0].pending.whole && engines::owed_checks(&early).is_empty(), "a rebased unit owes no whole-board checks");
+    assert_eq!(fill_all_owed(early, &d), engines::full(&d), "checks rebased before the edits' refills, then the refills: full");
+    held = fill_all_owed(held, &d);
+    let late = engines::rebase_checks(&held, &d, &base, &base_board, conn.clone(), drc.clone(), &factories).expect("overtaken checks rebase after the refills");
+    assert!(late.boards[0].pending.zones.is_empty(), "the refills the results hold join the rebased results at once");
+    assert_eq!(late, engines::full(&d), "checks rebased after the edits' refills: full");
+    // A rules change while they run re-resolves the rules: they run again.
+    held = edit(&mut d, &held, &ops[5].1);
+    assert!(engines::rebase_checks(&held, &d, &base, &base_board, conn, drc, &factories).is_none(), "checks overtaken by a rules change do not rebase");
     held = fill_all_owed(held, &d);
     let (task, rules, fills, conn, drc) = run_checks(&held, &d);
     held = engines::merge_checks(&held, task.unit, task.generation, &rules, &fills, conn, drc).expect("current checks merge");

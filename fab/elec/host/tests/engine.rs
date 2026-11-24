@@ -230,20 +230,20 @@ fn board_first_load_fills_then_checks_once() {
     assert!(engine.results().boards[0].pending.whole, "the edit joins the whole-board record");
     let mut routes = moved.routes;
 
-    // The pass made before the edit is stale. It runs to its end (a running pool task cannot be
-    // stopped) and no second pass starts beside it; once it is dropped, the current one starts,
-    // and the load ends exact.
+    // The pass made before the edit is overtaken. It runs to its end (a running pool task cannot
+    // be stopped) and no second pass starts beside it; it then merges under the edit since, so the
+    // load ends exact without another pass.
     for job in &moved.fills {
         mailbox.result(job.run());
     }
     let refilled = engine.step(mailbox.take(), &mut |snapshot| published.push(snapshot));
     assert!(!moved.fills.is_empty() && refilled.checks.is_empty(), "the edit's refill merges, and no pass starts while the overtaken one runs");
-    routes.extend(refilled.routes);
+    assert!(engine.results().boards[0].pending.whole && routes.is_empty() && refilled.routes.is_empty(),
+        "no route starts while the unit owes its checks");
     mailbox.result(pass.run());
     let mut next = engine.step(mailbox.take(), &mut |snapshot| published.push(snapshot));
-    assert!(engine.results().boards[0].pending.whole, "checks overtaken by an edit do not merge");
-    assert_eq!(next.checks.len(), 1, "with the overtaken pass dropped, the current one starts");
-    assert!(routes.is_empty() && next.routes.is_empty(), "no route starts while the unit owes its checks");
+    assert!(!engine.results().boards[0].pending.whole && next.checks.is_empty(), "the overtaken pass merges under the edit: no pass runs again");
+    routes.extend(next.routes.iter().cloned());
     for _ in 0..4 {
         if next.fills.is_empty() && next.checks.is_empty() {
             break;

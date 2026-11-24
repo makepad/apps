@@ -70,10 +70,9 @@ pub struct Engine {
     redo_mark: u64,
     /// The fill job running per zone: the generation and rules it fills with.
     in_flight: HashMap<(BoardId, ItemId), (u64, Arc<RuleMatrix>)>,
-    /// The whole-board checks job running per unit: the generation and fills it checks. At most
-    /// one per unit: a running pool task cannot be stopped, so a pass an edit overtook runs to its
-    /// end and is dropped before the current one starts, and stale passes never pile up.
-    checks_in_flight: HashMap<BoardId, (u64, Arc<Vec<ZoneFill>>)>,
+    /// The whole-board checks job running per unit, at most one: a running pool task cannot be
+    /// stopped, and a pass an edit overtook merges under the edits since (`engines::rebase_checks`).
+    checks_in_flight: HashMap<BoardId, CheckStart>,
     head: String,
     /// Weak avoids forcing `Arc::make_mut` to clone items; with only weak refs it moves the board, invalidating the cached pointer.
     board_hashes: std::cell::RefCell<Vec<(BoardId, Weak<Board>, ContentHash)>>,
@@ -222,10 +221,19 @@ pub struct FillJob {
     pub preview: Option<u64>,
 }
 
+/// What a running whole-board checks job started from: its generation and fills (which identify
+/// its result), the unit's results then and the board it checks, for `engines::rebase_checks`.
+struct CheckStart {
+    generation: u64,
+    fills: Arc<Vec<ZoneFill>>,
+    base: BoardResults,
+    board: Arc<Board>,
+}
+
 /// The whole-board checks a unit owes after a board-first load (`engines::owed_checks`), for a
 /// pool task: connectivity and DRC over the board with every fill exact. Off the strand, so
-/// commands apply while it runs; an edit or fill since makes its result stale, and the merge
-/// drops it (`engines::merge_checks`).
+/// commands apply while it runs. Its result merges as it is (`engines::merge_checks`), or under
+/// the edits that landed while it ran (`engines::rebase_checks`).
 #[derive(Clone)]
 pub struct CheckJob {
     pub task: CheckTask,
@@ -560,10 +568,12 @@ impl Engine {
                     }
                 }
                 TaskResult::Checks { unit, generation, rules, fills, conn, drc } => {
-                    if self.checks_in_flight.get(&unit).is_some_and(|(g, f)| *g == generation && Arc::ptr_eq(f, &fills)) {
-                        self.checks_in_flight.remove(&unit);
-                    }
-                    if let Some(results) = engines::merge_checks(&self.results, unit, generation, &rules, &fills, conn, drc) {
+                    let started = self.checks_in_flight.get(&unit).is_some_and(|c| c.generation == generation && Arc::ptr_eq(&c.fills, &fills))
+                        .then(|| self.checks_in_flight.remove(&unit)).flatten();
+                    // Checks an edit overtook merge under the board's changes since they started.
+                    let merged = engines::merge_checks(&self.results, unit, generation, &rules, &fills, conn.clone(), drc.clone())
+                        .or_else(|| started.and_then(|c| engines::rebase_checks(&self.results, &self.design, &c.base, &c.board, conn, drc, &self.factories)));
+                    if let Some(results) = merged {
                         self.results = results;
                         checks_merged = true;
                     }
@@ -1377,7 +1387,7 @@ impl Engine {
                 continue;
             }
             let Some(board) = self.design.unit(task.unit).and_then(|u| u.board.as_ref()) else { continue };
-            self.checks_in_flight.insert(task.unit, (task.generation, results.fills.clone()));
+            self.checks_in_flight.insert(task.unit, CheckStart { generation: task.generation, fills: results.fills.clone(), base: results.clone(), board: board.clone() });
             checks.push(CheckJob { task, board: board.clone(), rules: results.rules.clone(), fills: results.fills.clone() });
         }
 

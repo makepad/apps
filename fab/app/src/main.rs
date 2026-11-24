@@ -3824,7 +3824,7 @@ impl App {
         if let (Some(host), false) = (&mut self.host, fixes.is_empty()) {
             view.busy = Some(fab::ui::strength::APPLYING);
             let args = vec![("expected", json::s(head.text())), ("fixes", json::Value::Arr(fixes))];
-            self.strength_call = Some(host.call(fab_ai::strengthen::TOOL, json::obj(args)));
+            self.strength_call = Some(host.call_as_person(fab_ai::strengthen::TOOL, json::obj(args)));
         }
     }
 
@@ -3838,7 +3838,7 @@ impl App {
         let numbers = |p: [f64; 3]| json::Value::Arr(p.iter().map(|x| json::Value::F64(*x)).collect());
         let one = json::obj(vec![("object", json::s(object)), ("name", json::s(name)), ("at", numbers(at)), ("size", numbers(size))]);
         if let Some(host) = &mut self.host {
-            self.strength_test = Some(host.call("test_print", json::obj(vec![
+            self.strength_test = Some(host.call_as_person("test_print", json::obj(vec![
                 ("request_id", json::s(format!("strength-test-{id}-{}", head.text()))),
                 ("expected", json::s(head.text())),
                 ("action", json::s("add")),
@@ -4534,7 +4534,7 @@ impl App {
                     args.push(("feature", json::s(feature)));
                 }
                 if let Some(host) = &mut self.host {
-                    self.volume_call = Some(host.call(fab_ai::volumes::TOOL, json::obj(args)));
+                    self.volume_call = Some(host.call_as_person(fab_ai::volumes::TOOL, json::obj(args)));
                 }
                 cx.redraw_all();
             }
@@ -5075,8 +5075,9 @@ impl MatchEvent for App {
                 }
                 if let print::PrintEvent::Checked { id, report, error } = ev {
                     let mut value = fab_ai::check_value(report);
+                    // a slice that failed checked nothing of its own: the answer is the model's checks
                     if let (fab_ai::out::S::Object(_, fields), Some(error)) = (&mut value, error) {
-                        fields.push(("slice_error".into(), fab_ai::out::s(error.clone())));
+                        fields.insert(1, ("not_checked".into(), fab_ai::checks::not_checked(&[("sliced checks".into(), format!("the slice failed: {error}"))])));
                     }
                     self.calls.finish(*id, chat::Answer { ok: error.is_none(), text: fab_ai::out::text(&value), images: Vec::new() });
                 }

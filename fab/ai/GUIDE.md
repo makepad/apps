@@ -3,7 +3,7 @@
 A **project** (`name.fab.splash`) places **object scripts** (`name.cad.splash`). A script is a Splash program: builder calls bound by `let`, then `object(part)`. It is a dynamic STL, rebuilt from its parameters. `fab.script` writes a script, `fab.apply` edits one, `fab.place` edits the project; a batch that does not build commits nothing and names file, line, column and part. More: `fab.guide {section: "name"}` (sections at the end).
 
 - `fab.import(path: "part.3mf", new_plate: false)` adds mesh files as project parts with Size parameters and painted facets; `new_plate: true` opens a new plate.
-- `fab.plates {action: "list"}` lists every plate (id, name, file, last edited, `modified`: edits its file lacks yet) and the demos (key, title); `{action: "open", id}` puts a plate on the bed as it was left, `{action: "open", demo: "noise_vase"}` a demo as it ships, `"duplicate"` copies one, `"rename"` (with `name`) and `"remove"` (off the list, files kept). Section: plates.
+- `fab.plates` lists, opens, copies, renames and removes plates and opens the demos: section plates.
 
 ## Units and frames
 
@@ -70,7 +70,7 @@ m.fill(other, brown)
 object([head, lock, other], name: "bust")
 ```
 
-`fab.inspect` and `fab.tree` list such objects under `objects`: each body (its plate part) with its `engine` (`@mesh`, `@exact`, `@field`), and the object's `volume_mm3`. `volume_from` says where the volume comes from: the slice's layers once the plate is sliced (an overlap counts once), else the bodies' own volumes summed (an overlap counts once per body; `pending` while a field body's is still being read). If the slice's checks (`fab.check {slice: true}`) say `object X prints its bodies apart: <why>`, its bodies print as separate parts, with walls and double prints where they overlap.
+`fab.inspect` and `fab.tree` list such objects under `objects`, with their bodies' engines and volume: section project.
 
 Handles are opaque: no operators, no fields but an exact part's faces; numbers and vectors stay values. Builders take one options object, operations take inputs first (`m.fillet(part, radius, {edges})`). Every part takes `at`, `rotate` (X, Y, Z, or `{to: [x y z]}`: its Y turned onto that direction), `scale` (a sweep's `scale` is its own). Parts are named by their `let` (`bracket`, `holes[1]`, inner calls `b.fillet`); nothing prints unless `object(part)`. Exact builders: `box sphere cylinder torus extrude revolve sweep loft union subtract intersect fillet chamfer shell offset pull hole mirror` under `m.brep`. Edge selectors, all engines: `@all`, `{top: true}`, `{bottom: true}`, `{y: [a b]}`, `{within: [[min] [max]]}`, `{dir: @y}`, `{kind: @circle}`, `{convex: true}`, `{concave: true}`, `{min_length: 2mm}`, `{near: [x y z]}`, or a list (any of them).
 
@@ -80,11 +80,17 @@ An error names `file:line:col: part (Builder): message`. On an exact part, the l
 
 ## Check your work
 
-`fab.render`, `fab.section`, `fab.measure`, `fab.check_mesh` after each big step; `fab.exact` for an exact body's true volume, area, edges and faces; `fab.check` before you finish. Tune with `set(...)` rather than rebuild; `dry_run: true` builds without committing.
+Every edit answers `built` first: parts, joints, what it added or changed (model frame). Hold it against what was asked (count, sizes, joints); say what differs first. Section `checks`.
+
+Checks answer `check: @pass`, `@fail` or `@not_checked` with `why`; tell the person what did not run. Numbers come from checks or `fab.measure`, never pictures. Plant a fault with `dry_run` before trusting a check you wrote.
+
+Write each number the person states as `m.expect("8 mm hole", hole, {x: 8mm})`; an edit that breaks one is refused. Change one only when they ask, and say so.
+
+`fab.render`, `fab.section`, `fab.measure`, `fab.check_mesh` after each big step; `fab.interference` after editing a jointed object; `fab.exact` for an exact body's true volume, area, edges and faces; `fab.check` before you finish. Tune with `set(...)` rather than rebuild; `dry_run: true` builds without committing.
 
 ## Sections
 
-`project`, `params`, `edit`, `field`, `plates`, `workflow`, `print`, `paint` (colour, fills, support block and enforce), `find` (a part with no name, by looking), `supports`, `force`, `joints`, `threads`, `weave`, `printability`, `printer`, `image`, `compare`, `annotate`, `host` (panels, generated parts, host keys, frames), `embed` (a nut, a magnet or a board printed into a part), `melt` (heat-set inserts melted into a part after the print), `elec` (circuits, boards, routing, checks, fabrication files, the bench), `names` (other CAD tools' words: patterns, split, helix, hull, gears, mates), `vocabulary` (every builder and its fields, from the code, a group at a time).
+`project`, `params`, `edit`, `field`, `plates`, `workflow`, `print`, `paint` (colour, fills, support block and enforce), `find` (a part with no name, by looking), `supports`, `force`, `joints`, `checks` (what an edit built, what each check answers), `threads`, `weave`, `printability`, `printer`, `image`, `compare`, `annotate`, `host` (panels, generated parts, host keys, frames), `embed` (a nut, a magnet or a board printed into a part), `melt` (heat-set inserts melted into a part after the print), `elec` (circuits, boards, routing, checks, fabrication files, the bench), `names` (other CAD tools' words: patterns, split, helix, hull, gears, mates), `vocabulary` (every builder and its fields, from the code, a group at a time).
 
 <!-- section: project -->
 ## project
@@ -212,6 +218,8 @@ instance: "figure", object: "body", at: [0mm, 0mm, 80mm], size: [30mm, 30mm, 30m
 and `size` in the part's frame.
 
 Objects without a position are arranged on the bed; every object drops onto the plate. The left nozzle reaches X 0-325 and 320 mm high, the right X 25-350 and 325 mm.
+
+`fab.inspect` and `fab.tree` list the objects that print several bodies as one (`object([..])`) under `objects`: each body (its plate part) with its `engine` (`@mesh`, `@exact`, `@field`), and the object's `volume_mm3`. `volume_from` says where the volume comes from: the slice's layers once the plate is sliced (an overlap counts once), else the bodies' own volumes summed (an overlap counts once per body; `pending` while a field body's is still being read). If the slice's checks (`fab.check {slice: true}`) say `object X prints its bodies apart: <why>`, its bodies print as separate parts, with walls and double prints where they overlap.
 
 <!-- section: params -->
 ## params
@@ -728,10 +736,68 @@ let back = m.bond(spine, segs)
 
 - Jointed parts are one object: emitting any of them (or none) puts the whole
   assembly on the plate, its bodies as laid out, placed and dropped together.
-- The loop: `fab.joints` (every joint ok, fuse risk, gaps, where the parts
-  touch, fixes) -> `fab.simulate` scenario `shake` (`articulates`, `binding`)
+- The loop: `fab.joints` (`check: @pass` when every joint is free, fuse risk, gaps, where the parts
+  touch, fixes) -> `fab.interference` (the other parts that collide, at rest or with a joint at an
+  end of its travel: each pair's depth, where and in which pose) -> `fab.simulate` scenario `shake` (`articulates`, `binding`)
   and `hang` (`hangs_right`) -> fix and repeat. Clearance joints swing
   freely: they do not hold a pose (`pose` shows `pose_drift`).
+
+<!-- section: checks -->
+## checks
+
+### What an edit built
+
+Every edit (`fab.apply`, `fab.script`, `fab.place`, `fab.fill`, `fab.history`, a dry run) answers `built` before anything else:
+
+```splash
+built: {parts: 3 joints: 1
+    objects: [{instance: "box", parts: 3, joints: 1, size: [42mm, 6mm, 56mm]}]
+    changed: [{part: "box/tag", engine: @mesh, size: [8mm, 2mm, 16mm], volume_mm3: 256.0}]}
+```
+
+- `parts` and `joints` count the whole plate; `objects` are the script instances the edit changed, each with its size over all its bodies; `changed` lists each body it added or changed with its engine, size and volume. Bodies it left alone are not listed (`diff` has the deltas); `fab.inspect`'s `built` lists every body under `bodies`.
+- Sizes are the model frame's (Y up, `[x y z]` as the script writes them), not the bed's: a part laid flat on the bed still reads its height as y. `placed_scale` says a placement scales it on the bed.
+- `volume_mm3: pending` is a field body's volume, read from its field in the background once the build is in. It is not a failure: `fab.inspect` has it then.
+
+Read it first and hold it against what was asked: a missing or extra part, a size off by a factor (radius for diameter, cm for mm), a joint that did not take. Say what differs before you go on.
+
+### Pass, fail or not checked
+
+Each check leads with `check`: `@pass` (it ran and holds), `@fail` (it ran and does not), or `@not_checked` with `why` (it could not run: no joints to check, a slice that failed). A list's rows carry their own (each joint, each weave part), and `not_checked` lists the checks an answer left out and why:
+
+- `fab.check`: fails on an error of the plate's checks or of the mesh findings. Unsliced it leaves out the sliced checks (`{slice: true}` runs them) and the mesh findings of field parts, which their slice checks.
+- `fab.check_mesh`: fails on an error finding (an open mesh).
+- `fab.joints`, `fab.weave`: fail when a joint or a weave part is not free; `@not_checked` with none. `fab.weave` leaves out the sliced beads unless `as_printed: true`.
+- `fab.interference`: fails when two parts of a jointed object overlap, at rest or with one joint at an end of its travel (its limits, else where its parts touch). Each overlap gives the two parts, `depth`, `at` (model frame, posed) and `pose` (`"lid at 90°"`): move or trim one of them, or narrow the joint's limits. A joint's own two parts and a part and what it is bonded to are `skipped`, with why (`fab.joints` checks a joint's own parts). `@not_checked` when nothing moves.
+- `fab.measure {what: "thread_fit"}`: passes when the thread fits; `verdict` says how it fails (`tight`, `binds`, `loose`, `mismatch`).
+- `fab.measure {what: "mass"}`: its `base` passes when the part stands on its base as modelled.
+
+### The person's numbers: m.expect
+
+A number the person states is theirs: write it into the script beside the shape, once, in their words, and every build judges it.
+
+```splash
+let plate = m.box({size: [60mm 6mm 40mm] at: [0, 3mm, 0]})
+let hole = m.cylinder({radius: 4mm height: 20mm})
+let holes = for x in [-25mm, -20mm, 20mm, 25mm] { m.cylinder({radius: 1.5mm height: 20mm at: [x 0 15mm]}) }
+let bracket = m.subtract(m.subtract(plate, hole), holes)
+object(bracket)
+m.expect("8 mm hole", hole, {x: 8mm z: 8mm})
+m.expect("4 mounting holes", holes, {count: 4})
+m.expect("spans a 60 mm rail", bracket, {x: {min: 60mm}})
+m.expect("at least 5 mm thick", bracket, {wall: {min: 5mm} at: [0, 6mm, -10mm]})
+m.expect("about 14 cm3", bracket, {volume_mm3: {min: 13000 max: 15000}})
+```
+
+- A name (the person's words), the solid or list of solids it checks (a cut, a hole, a body), and what is wanted: `x y z` (its size in the model frame), `volume_mm3`, `count` (how many solids the list has), `wall` (the thickness straight in from the surface point nearest `at`). Each is a value (lengths within `tol`, default 0.05 mm; a volume within 1%) or `{min max}`.
+- Write the person's numbers only. A number you work out (a clearance, a mass) is checked from the geometry: `fab.measure`, `fab.joints`.
+- Each edit's `built` counts them (`expects: {pass fail not_checked}`) and lists the ones that did not pass with what they saw; `fab.check` lists them all and fails on one that fails.
+- An edit of yours that makes one fail is refused like a build error, at its line, with what it saw: fix the edit. A tool's edit (`fab.strengthen`, `fab.orient`, `fab.settings_volume`) is refused the same way: if the person asked for this, change the expect first in an edit of its own (it says so), then run the tool. A person's own edits (a drag, the panel, the code) commit, and the failure shows with the part's warnings.
+- Change an expect only when the person asked for that number to change, and say so in your reply: the edit's answer has `expects_changed` with a line for it (``changed the person's check `8 mm hole`: x 8 mm → 10 mm``); repeat that line.
+- Not checked, with why: a field solid's volume (baked after the build) and wall (`fab.measure`), a drag's or picture's draft (judged when it is built in full), a `wall` point off the surface. A field's size is read from its proven extent.
+- Plant a fault: a `dry_run` of an edit that breaks the expect (the hole at 10 mm) must answer it as failing before you trust it.
+
+Report every `@not_checked` and every `not_checked` row with its why: a check that did not run is not a pass. Numbers come from these checks and from `fab.measure`, never from a render, which judges shape only. A check you wrote yourself is trusted once it has failed on purpose: plant the fault with `dry_run` (a size it must catch) and see it fail, then build without it.
 
 <!-- section: threads -->
 ## threads
@@ -794,7 +860,7 @@ m.fill(m.sphere({radius: 12mm}), Material{albedo: [0.8 0.1 0.1]})
   Mail keeps one width per column and one depth per row (that is what keeps
   every link interlocked), so it grades along x and y, not in rings; keep
   bridges under 10 mm (half size up to about 6.5 mm).
-- The loop: `fab.weave` (ok, one piece, no loose links, gaps in and across
+- The loop: `fab.weave` (`check: @pass`, one piece, no loose links, gaps in and across
   layers, bridges, fixes; `{"as_printed":true}` slices it and adds `support`
   (islands with nothing of their own link below, unanchored overhangs, steep
   facets needing support) and `mobility` (`moves`: every link prints as its

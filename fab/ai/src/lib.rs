@@ -27,12 +27,14 @@ use std::sync::{Arc, Mutex};
 pub mod annotate;
 mod autosave;
 pub mod camera;
+pub mod checks;
 pub mod compare;
 pub mod edits;
 pub mod img2mesh;
 pub mod import;
 pub use import::NewPart;
 pub mod inspect;
+pub mod interference;
 pub mod layer_overhangs;
 pub mod mass;
 pub mod mech;
@@ -138,7 +140,7 @@ pub fn manifest() -> ServiceManifest {
         ))
         .with_tool(ToolDef::new(
             "check",
-            "Check printability of the current plate, or of the test prints while the Slicer slices them. Returns severity counts and up to 40 problems with printer-mm locations and fix hints. With slice=true, use the app's current print setup for thin_wall, cantilever, bridge, mid_air, uncovered_overhang, support_blocked, support_unreached, support_inside, support_locked, support_unremovable, support_low_hold, support_rule, empty_layer and flow checks and estimates.",
+            "Check printability of the current plate, or of the test prints while the Slicer slices them. Leads with check: @pass or @fail (an error) and not_checked: what it left out and why (unsliced: the sliced checks). Returns severity counts and up to 40 problems with printer-mm locations and fix hints. With slice=true, use the app's current print setup for thin_wall, cantilever, bridge, mid_air, uncovered_overhang, support_blocked, support_unreached, support_inside, support_locked, support_unremovable, support_low_hold, support_rule, empty_layer and flow checks and estimates.",
             schema(r#""slice":{"type":"boolean","description":"Include sliced analysis using the current Print editor setup (default false)."}"#, &[]),
             Risk::Read,
         ))
@@ -204,7 +206,7 @@ pub fn manifest() -> ServiceManifest {
         ))
         .with_tool(ToolDef::new(
             "apply",
-            "Edit an object script with Splash statements (see the edits property). Its instances rebuild and the view updates; edits that do not build commit nothing and name the file, line, column and solid. Returns the new head, what changed per part and the plate summary. dry_run builds without committing.",
+            "Edit an object script with Splash statements (see the edits property). Its instances rebuild and the view updates; edits that do not build commit nothing and name the file, line, column and solid. Returns the new head, then `built` (the plate's part and joint counts; each object it changed with its size, and each body it added or changed with its engine, size and volume, model frame: hold it against what was asked first; `expects`: the person's numbers, m.expect), `expects_changed` when the batch changed one (say so), what changed per part and the plate summary. A batch that makes one of the person's m.expect numbers fail is refused at its line. dry_run builds without committing (and reports such a failure).",
             schema(&apply_props, &["request_id", "expected", "edits"]),
             Risk::Act,
         ))
@@ -258,7 +260,7 @@ pub fn manifest() -> ServiceManifest {
         ))
         .with_tool(ToolDef::new(
             "measure",
-            "Saved rulers: action add takes points ([x,y,z] mm in plate coordinates), optional kind (default distance) and name; set takes index and optional points/name (null clears name); remove takes index. Mutations require request_id and expected and are undoable; inspect lists rulers. Without action, measure in the model frame: what=size (bounds and volume of solids), clearance (the smallest gap between solids a and b, or overlap), distance (between points or solids a and b), wall (thickness at the surface point nearest 'at' on 'object', optionally along 'dir'), angle (between the faces at points a and b of 'object'), edge (the feature edge nearest 'at' on 'object': length, and radius and centre when it is circular), faces (the faces at points a and b of 'object': their distance when parallel, else the angle), thread_fit (a threaded rod on solid a and a threaded hole on solid b: radial clearance against what this printer needs, and a verdict), mass (each printed solid, or 'object': its grams as the job prints it from the filament's density, walls, shells and infill, its centre of mass, its inertia about that centre, and whether it stands on its base as modelled, Y up, with the tilt that tips it and which way; 'outline': true adds the base's outline; the person sees the centre of mass marked in the view as you read it). Points are [x, y, z] mm.",
+            "Saved rulers: action add takes points ([x,y,z] mm in plate coordinates), optional kind (default distance) and name; set takes index and optional points/name (null clears name); remove takes index. Mutations require request_id and expected and are undoable; inspect lists rulers. Without action, measure in the model frame: what=size (bounds and volume of solids), clearance (the smallest gap between solids a and b, or overlap), distance (between points or solids a and b), wall (thickness at the surface point nearest 'at' on 'object', optionally along 'dir'), angle (between the faces at points a and b of 'object'), edge (the feature edge nearest 'at' on 'object': length, and radius and centre when it is circular), faces (the faces at points a and b of 'object': their distance when parallel, else the angle), thread_fit (a threaded rod on solid a and a threaded hole on solid b: radial clearance against what this printer needs, a check that passes when it fits, and a verdict), mass (each printed solid, or 'object': its grams as the job prints it from the filament's density, walls, shells and infill, its centre of mass, its inertia about that centre, and whether it stands on its base as modelled, Y up, with the tilt that tips it and which way; 'outline': true adds the base's outline; the person sees the centre of mass marked in the view as you read it). Points are [x, y, z] mm.",
             schema(&format!(r#"{REQ_PROP},{HEAD_PROP},"action":{{"type":"string","enum":["add","set","remove"]}},"index":{{"type":"integer","minimum":0}},"points":{{"type":"array","items":{{"type":"array","items":{{"type":"number"}},"minItems":3,"maxItems":3}}}},"kind":{{"type":"string"}},"name":{{"type":["string","null"]}},"dry_run":{{"type":"boolean"}},"what":{{"type":"string","enum":["size","clearance","distance","wall","angle","edge","faces","thread_fit","mass"]}},"outline":{{"type":"boolean"}},"object":{{"type":"string"}},"a":{{}},"b":{{}},"at":{{"type":"array","items":{{"type":"number"}}}},"dir":{{"type":"array","items":{{"type":"number"}}}}"#), &[]),
             Risk::Act,
         ))
@@ -276,14 +278,20 @@ pub fn manifest() -> ServiceManifest {
         ))
         .with_tool(ToolDef::new(
             "check_mesh",
-            "Check printed solids' meshes (default: all): closed and manifold, separate shells and specks (boolean slivers), sliver triangles, the thinnest wall, thin features under two line widths and weak necks (a cross-section far smaller than above and below), with model-frame locations and fixes.",
+            "Check printed solids' meshes (default: all), leading with check: @pass or @fail (an error finding): closed and manifold, separate shells and specks (boolean slivers), sliver triangles, the thinnest wall, thin features under two line widths and weak necks (a cross-section far smaller than above and below), with model-frame locations and fixes.",
             schema(r#""object":{"type":"string"}"#, &[]),
             Risk::Read,
         ))
         .with_tool(ToolDef::new(
             "joints",
-            "Check every joint (m.hinge, m.ball, m.slider, m.bearing, m.chain) as printed in place: the clearance it was built with, the smallest gap between its parts and where, the in-layer gap, the area printed over the other part by empty layers (one layer or less fuses), the fused-joint risk, the limits where the parts touch, whether a ball is held, and one-line fixes. ok: every joint is free to move.",
+            "Check every joint (m.hinge, m.ball, m.slider, m.bearing, m.chain) as printed in place: the clearance it was built with, the smallest gap between its parts and where, the in-layer gap, the area printed over the other part by empty layers (one layer or less fuses), the fused-joint risk, the limits where the parts touch, whether a ball is held, and one-line fixes. check: @pass when every joint is free to move, @fail when one is not, @not_checked (with why) when no object has joints.",
             schema("", &[]),
+            Risk::Read,
+        ))
+        .with_tool(ToolDef::new(
+            interference::TOOL,
+            "Whether a jointed object's parts collide anywhere in their travel: every pair of its parts at rest, then with each joint at each end of its travel (its limits, else where fab.joints finds its parts touch; a free turn at quarter turns), the others at rest. Each overlap: the two parts, depth (mm), at (where they overlap deepest, model frame with the pose applied) and pose (\"rest\", \"lid at 90°\"). A joint's own two parts, a part and what it is bonded to are left out (skipped, with why): fab.joints checks a joint's own parts. Leads with check: @pass, @fail on any overlap, @not_checked (with why) when nothing moves. Run it after an edit to an object with joints.",
+            schema(r#""object":{"type":"string","description":"The jointed object (its instance); default: every one."}"#, &[]),
             Risk::Read,
         ))
         .with_tool(ToolDef::new(
@@ -294,7 +302,7 @@ pub fn manifest() -> ServiceManifest {
         ))
         .with_tool(ToolDef::new(
             "weave",
-            "Check every chain and chainmail (m.links, m.mail, m.drape) as printed in place from its links' exact geometry: link and interlock counts, whether it is one piece (no loose links), the smallest gap between links in a layer and across layers (one empty layer fuses) and where, the longest bridge and the leg angle, painted links, and one-line fixes. ok: every link prints free and interlocked. as_printed: true also slices the plate and checks the real beads (no bead reaches another link, nothing bridges two links).",
+            "Check every chain and chainmail (m.links, m.mail, m.drape) as printed in place from its links' exact geometry: link and interlock counts, whether it is one piece (no loose links), the smallest gap between links in a layer and across layers (one empty layer fuses) and where, the longest bridge and the leg angle, painted links, and one-line fixes. check: @pass when every link prints free and interlocked (@not_checked without a weave; not_checked lists the sliced beads unless as_printed). as_printed: true also slices the plate and checks the real beads (no bead reaches another link, nothing bridges two links).",
             schema(r#""as_printed":{"type":"boolean"}"#, &[]),
             Risk::Read,
         ))
@@ -1011,6 +1019,9 @@ pub struct Session {
     strength_head: Option<Head>,
     /// The joint checks of `last` (by content hash and instance).
     joint_checks: Option<([u8; 32], String, Arc<Vec<makepad_csg_mech::JointCheck>>)>,
+    /// The call in hand is the person's own, from Fab's panels (a fix they ticked), not the AI's:
+    /// an edit of it that breaks one of their numbers (`m.expect`) commits ([`Self::expects_gate`]).
+    pub by_person: bool,
     /// The files of plates' working copies read back this session that were not as Fab wrote
     /// them, each taken as it reads (by plate id; one line naming each): the plate list says so.
     pub outside_edits: BTreeMap<String, Vec<String>>,
@@ -1119,12 +1130,14 @@ fn issue_value(i: &fab_printability::Issue) -> S {
     ])
 }
 
-/// Answer-first, bounded tool output; the report itself is never truncated.
+/// Answer-first, bounded tool output; the report itself is never truncated. It leads with its
+/// check: pass with no errors, else fail.
 pub fn check_value(report: &fab_printability::Report) -> S {
     let [errors, warnings, info] = report.counts();
     let mut issues: Vec<_> = report.issues.iter().collect();
     issues.sort_by_key(|i| i.severity);
     obj(vec![
+        checks::Check::of(errors == 0).fields().remove(0),
         ("errors", int(errors)),
         ("warnings", int(warnings)),
         ("info", int(info)),
@@ -1219,7 +1232,6 @@ pub fn objects_value(ev: &Evaluated, sliced: Option<&[f64]>) -> Option<S> {
 /// has no mesh: its size, volume and field say what changed.
 pub fn plate_diff(before: &Evaluated, after: &Evaluated) -> S {
     let size = |p: &fab_plate::Part| p.bounds().size();
-    let key = |ev: &Evaluated, i: usize| ev.fields.get(i).and_then(Option::as_ref).map(|f| f.key);
     let mut added = Vec::new();
     let mut changed = Vec::new();
     for (i, p) in after.plate.parts.iter().enumerate() {
@@ -1229,11 +1241,7 @@ pub fn plate_diff(before: &Evaluated, after: &Evaluated) -> S {
                 let q = &before.plate.parts[j];
                 let (sp, sq) = (size(p), size(q));
                 let (vp, vq) = (part_volume(after, i), part_volume(before, j));
-                let volume_moved = match (vp, vq) {
-                    (Some(Some(vp)), Some(Some(vq))) => (vp - vq).abs() > 1e-3,
-                    _ => vp != vq,
-                };
-                if (0..3).any(|i| (sp[i] - sq[i]).abs() > 1e-3) || volume_moved || p.mesh.triangles.len() != q.mesh.triangles.len() || key(after, i) != key(before, j) {
+                if checks::part_moved(before, j, after, i) {
                     let mut fields = vec![("part", s(&p.object)), ("size", mm3(sp)), ("size_delta", mm3(std::array::from_fn(|i| sp[i] - sq[i])))];
                     if let Some(vp) = vp {
                         fields.push(("volume_mm3", volume_value(vp)));
@@ -1676,7 +1684,7 @@ impl Session {
         let mut eval = Evaluator::new(machine);
         // the calibrated filament sets kept (one that cannot be read, fab.colour_read names)
         eval.calibrated = Arc::new(fab_model::colour_sets::load_all(&documents).0);
-        Session { test_mode: false, test_bed: None, marks: Default::default(), picks: Default::default(), volume_bases: BTreeMap::new(), weak_memo: Arc::default(), strength_before: None, tubes_memo: Arc::default(), plan_memo: Arc::default(), orient_was: None, strength_head: None, model: FabModel::new("Untitled"), eval, path: None, documents, last: None, compiled: None, draft: None, serial: 0, params: None, autosaved: autosave::Snapshot::default(), store: None, plate: None, demo: None, thumb: None, thumb_autosaved: false, saved: None, made_waiting: None, made_last: None, plates_rev: 0, demos: Demos::default(), env_for: None, switched: 0, kept: Vec::new(), built_head: None, print_setup: None, support_memo: Default::default(), slices: None, joint_checks: None, outside_edits: BTreeMap::new() }
+        Session { test_mode: false, test_bed: None, marks: Default::default(), picks: Default::default(), volume_bases: BTreeMap::new(), weak_memo: Arc::default(), strength_before: None, tubes_memo: Arc::default(), plan_memo: Arc::default(), orient_was: None, strength_head: None, model: FabModel::new("Untitled"), eval, path: None, documents, last: None, compiled: None, draft: None, serial: 0, params: None, autosaved: autosave::Snapshot::default(), store: None, plate: None, demo: None, thumb: None, thumb_autosaved: false, saved: None, made_waiting: None, made_last: None, plates_rev: 0, demos: Demos::default(), env_for: None, switched: 0, kept: Vec::new(), built_head: None, print_setup: None, support_memo: Default::default(), slices: None, joint_checks: None, by_person: false, outside_edits: BTreeMap::new() }
     }
 
     fn keep(&mut self, c: Compiled, ev: Evaluated) -> (Arc<Compiled>, Arc<Evaluated>) {
@@ -3052,6 +3060,14 @@ impl Session {
         }
     }
 
+    /// What refuses an AI's edit whose build breaks a number the person gave (`m.expect`) where it
+    /// held in `before`: nothing for the person's own calls ([`Self::by_person`]). `one_shot`: a
+    /// tool's edit (strengthen, orient, volumes), whose refusal says to change the expect first.
+    pub(crate) fn expects_gate<'a>(&self, before: Option<&'a Evaluated>, one_shot: bool) -> impl Fn(&Evaluated) -> Option<fab_model::eval::Failure> + use<'a> {
+        let person = self.by_person;
+        move |next| if person { None } else { fab_model::expect::newly_failing(before, next, one_shot) }
+    }
+
     fn apply_error(&self, e: ApplyError) -> Reply {
         let mut fields = vec![("error", s(e.to_string())), ("head", s(self.model.head().text()))];
         if let ApplyError::Build(f) = &e {
@@ -3080,6 +3096,14 @@ impl Session {
             }
             (c, ev)
         });
+        // what it built leads, so the AI reads it first; then what it changed of the person's numbers
+        if let Some((c, ev)) = &built {
+            fields.insert(fields.len().min(1), ("built", checks::built_value(self.last.as_deref(), ev, false)));
+            let changed = self.compiled.as_deref().map(|before| checks::expects_changed(before, c)).unwrap_or_default();
+            if !changed.is_empty() {
+                fields.insert(fields.len().min(2), ("expects_changed", arr(changed.into_iter().map(s))));
+            }
+        }
         let update = built.map(|(c, ev)| self.keep(c, ev));
         if let Some(ev) = &self.last {
             fields.push(("plate", plate_value(ev)));
@@ -3176,11 +3200,12 @@ impl Session {
     /// and the desktop's tools both commit through it.
     pub fn place_parts(&mut self, moves: &[PartMove]) -> Reply {
         let request_id = self.next_request_id("place");
-        self.place_parts_request(moves, &request_id, self.model.head(), false, None)
+        self.place_parts_request(moves, &request_id, self.model.head(), false, false, None)
     }
 
-    /// The placement transaction shared by direct moves and tools, including previews.
-    fn place_parts_request(&mut self, moves: &[PartMove], request_id: &str, expected: Head, dry_run: bool, cancelled: Option<&dyn Fn() -> bool>) -> Reply {
+    /// The placement transaction shared by direct moves and tools, including previews. `by_ai`: a
+    /// move that breaks a number the person gave (`m.expect`) is refused; a person's commits.
+    fn place_parts_request(&mut self, moves: &[PartMove], request_id: &str, expected: Head, dry_run: bool, by_ai: bool, cancelled: Option<&dyn Fn() -> bool>) -> Reply {
         let changes = match self.place_changes(moves, true) {
             Ok(changes) => changes,
             Err(why) => return why,
@@ -3195,7 +3220,8 @@ impl Session {
                 Err(e) => self.apply_error(e),
             };
         }
-        match self.model.apply(&mut self.eval, request_id, expected, &changes, cancelled) {
+        let gate = self.expects_gate(Some(&ev), false);
+        match self.model.apply_gated(&mut self.eval, request_id, expected, &changes, cancelled, &|next| if by_ai { gate(next) } else { None }) {
             Ok((applied, built)) => self.commit_reply(vec![
                 ("head", s(applied.head.text())), ("replayed", flag(applied.replayed)),
                 ("changed", arr(applied.changed.iter().map(s))),
@@ -3312,7 +3338,7 @@ impl Session {
             return Reply::err("'normal' is zero; give the face's nonzero outward plate normal from fab.surface or fab.pick");
         }
         let Some(movement) = lay_flat_move(&ev, object, normal) else { return Reply::err("the part has no placed bounds; inspect the plate again") };
-        self.place_parts_request(&[movement], request_id, expected, args.get("dry_run").and_then(Value::as_bool) == Some(true), cancelled)
+        self.place_parts_request(&[movement], request_id, expected, args.get("dry_run").and_then(Value::as_bool) == Some(true), true, cancelled)
     }
 
     fn instance_arg(&self, args: &Value) -> Result<String, String> {
@@ -3380,12 +3406,45 @@ impl Session {
                 };
                 let report = fab_printability::analyse_plate(&ev.machine, &ev.plate, &self.eval.materials);
                 let mut answer = check_value(&report);
+                let sliced = args.get("slice").and_then(Value::as_bool) == Some(true);
+                let mut skipped: Vec<(String, String)> = Vec::new();
                 // The mesh's own findings: specks, thin features, weak necks (model frame). A test
                 // print's are its model's: it has no mesh of its own to read them from.
                 let lw = self.eval.materials.line_width;
                 if let Some((findings, _)) = (!self.test_mode).then(|| inspect::mesh_findings(&Value::Obj(Vec::new()), &ev, &mut self.eval, lw, false).ok()).flatten() {
+                    if checks::has_error(&findings) {
+                        checks::lead(&mut answer, checks::Check::Fail.fields());
+                    }
                     if let (S::Object(_, fields), false) = (&mut answer, findings.is_empty()) {
                         fields.push(("mesh_findings".into(), arr(findings)));
+                    }
+                }
+                // the person's numbers: a failing one fails the check, one not read is left out
+                if let Some(rows) = checks::expects_value(&ev, true) {
+                    if ev.expects.iter().any(|j| j.verdict() == fab_model::expect::Verdict::Fail) {
+                        checks::lead(&mut answer, checks::Check::Fail.fields());
+                    }
+                    for j in &ev.expects {
+                        if let fab_model::expect::Verdict::NotChecked(why) = j.verdict() {
+                            skipped.push((format!("m.expect \"{}\" ({})", j.expect.name, j.instance), why));
+                        }
+                    }
+                    if let S::Object(_, fields) = &mut answer {
+                        fields.push(("expects".into(), rows));
+                    }
+                }
+                // what this answer did not check: the slice's checks, and the field parts the
+                // mesh findings leave to them
+                if !sliced {
+                    let fields: Vec<&str> = ev.plate.parts.iter().enumerate().filter(|(i, _)| ev.fields.get(*i).is_some_and(Option::is_some)).map(|(_, p)| p.object.as_str()).collect();
+                    if !fields.is_empty() && !self.test_mode {
+                        skipped.push((format!("mesh findings of {}", fields.join(", ")), "a field part is checked on its slice: fab.check {slice: true}".into()));
+                    }
+                    skipped.push(("sliced checks (thin walls, bridges, cantilevers, mid-air, supports, empty layers, flow)".into(), "they read a slice: fab.check {slice: true}".into()));
+                }
+                if !skipped.is_empty() {
+                    if let S::Object(_, fields) = &mut answer {
+                        fields.insert(1, ("not_checked".into(), checks::not_checked(&skipped)));
                     }
                 }
                 Reply { images: Vec::new(), ok: true, text: out::text(&answer), update: None, render: if args.get("slice").and_then(Value::as_bool) == Some(true) { Some(RenderRequest::CheckSlice) } else { None } }
@@ -3437,14 +3496,7 @@ impl Session {
                 if cancelled.is_some_and(|c| c()) {
                     return Reply::err("cancelled");
                 }
-                let checks = match &self.joint_checks {
-                    Some((content, instance, checks)) if *content == ev.content && *instance == mech_state.instance => checks.clone(),
-                    _ => {
-                        let checks = Arc::new(mech_state.check(&|| false));
-                        self.joint_checks = Some((ev.content, mech_state.instance.clone(), checks.clone()));
-                        checks
-                    }
-                };
+                let checks = self.joint_checks_of(&ev, &mech_state);
                 if tool == "joints" {
                     return Reply::ok(mech::check_value(Some(&mech_state), &checks));
                 }
@@ -3567,6 +3619,9 @@ impl Session {
                     ("can_undo", flag(self.model.can_undo())),
                     ("can_redo", flag(self.model.can_redo())),
                 ];
+                if let Some(ev) = &self.last {
+                    fields.push(("built", checks::built_value(None, ev, true)));
+                }
                 if let Some(p) = &self.path {
                     fields.push(("path", s(p.display().to_string())));
                 }
@@ -3738,8 +3793,12 @@ impl Session {
                 let before = self.last.clone();
                 if args.get("dry_run").and_then(Value::as_bool) == Some(true) {
                     return match self.model.preview(&mut self.eval, &edits, cancelled) {
-                        Ok((_, _, ev)) => {
-                            let mut fields = vec![("dry_run", flag(true)), ("committed", flag(false))];
+                        Ok((_, c, ev)) => {
+                            let mut fields = vec![("dry_run", flag(true)), ("committed", flag(false)), ("built", checks::built_value(before.as_deref(), &ev, false))];
+                            let changed = self.compiled.as_deref().map(|was| checks::expects_changed(was, &c)).unwrap_or_default();
+                            if !changed.is_empty() {
+                                fields.push(("expects_changed", arr(changed.into_iter().map(s))));
+                            }
                             if let Some(b) = &before {
                                 fields.push(("diff", plate_diff(b, &ev)));
                             }
@@ -3749,7 +3808,9 @@ impl Session {
                         Err(e) => self.apply_error(e),
                     };
                 }
-                match self.model.apply(&mut self.eval, request_id, expected, &edits, cancelled) {
+                // an edit that breaks a number the person gave is refused, as a build error at it
+                let gate = self.expects_gate(before.as_deref(), false);
+                match self.model.apply_gated(&mut self.eval, request_id, expected, &edits, cancelled, &gate) {
                     Ok((applied, built)) => {
                         let mut fields = vec![
                             ("head", s(applied.head.text())),
@@ -3848,6 +3909,7 @@ impl Session {
             tubes::ORIENT_TOOL => self.orient_tool(args, cancelled),
             strength_plan::TOOL => self.strength_plan_tool(args, cancelled),
             strengthen::TOOL => self.strengthen_tool(args, cancelled),
+            interference::TOOL => self.interference_tool(args, cancelled),
             supports::VIEW_TOOL => self.overhang_view_tool(args, cancelled),
             "supports" => self.supports_tool(args, cancelled),
             compare::TOOL => compare::tool(self, args),

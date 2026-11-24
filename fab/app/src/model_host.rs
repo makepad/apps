@@ -53,8 +53,9 @@ pub enum Job {
     /// Mesh the field parts too (Mesh shading) or not: the plate built again.
     MeshFields(bool),
     ExactDetail(f64),
-    /// A `fab.*` tool call (`tool` is the short name).
-    Call { id: u64, tool: String, args: Value },
+    /// A `fab.*` tool call (`tool` is the short name). `person`: the person's own, from Fab's panels
+    /// (a fix they ticked), not the AI's: an edit of it that breaks one of their numbers commits.
+    Call { id: u64, tool: String, args: Value, person: bool },
     /// Open a project (`.fab.splash`), or an object script (`.cad.splash`) as a new project.
     Open { id: u64, path: PathBuf },
     ImportFile { id: u64, path: PathBuf, new_plate: bool },
@@ -1240,7 +1241,7 @@ fn tool_job(id: u64, tool: &str, args: Value) -> Job {
             return Job::MakePrintable { id, object, opts: args, render: true };
         }
     }
-    Job::Call { id, tool: tool.into(), args }
+    Job::Call { id, tool: tool.into(), args, person: false }
 }
 
 /// `fab.supports {verdicts: true}`: each piece's way out, a search too slow for the model worker. It
@@ -1393,6 +1394,7 @@ pub fn tool_title(tool: &str) -> String {
         fab_ai::compare::TOOL => "Comparing with the picture".to_string(),
         "simulate" => "Simulating the mechanism".to_string(),
         "joints" => "Sizing the joints".to_string(),
+        fab_ai::interference::TOOL => "Looking for parts that collide".to_string(),
         "check" | "check_mesh" => "Checking the plate".to_string(),
         "make_printable" => "Making it printable".to_string(),
         "overhangs" => "Finding the overhangs".to_string(),
@@ -1418,7 +1420,7 @@ fn job_call_id(job: &Job) -> Option<u64> {
 /// input fails the same way.
 fn retry_copy(job: &Job) -> Option<Job> {
     match job {
-        Job::Call { tool, args, .. } if tool == "export" || tool == "save" => Some(Job::Call { id: 0, tool: tool.clone(), args: args.clone() }),
+        Job::Call { tool, args, .. } if tool == "export" || tool == "save" => Some(Job::Call { id: 0, tool: tool.clone(), args: args.clone(), person: false }),
         Job::Open { path, .. } => Some(Job::Open { id: 0, path: path.clone() }),
         Job::ImportFile { path, new_plate, .. } => Some(Job::ImportFile { id: 0, path: path.clone(), new_plate: *new_plate }),
         Job::AddScripts { paths, .. } => Some(Job::AddScripts { id: 0, paths: paths.clone() }),
@@ -2404,7 +2406,7 @@ impl HostState {
                 }
                 return;
             }
-            Job::Call { id, tool, args } if tool == "board" => {
+            Job::Call { id, tool, args, .. } if tool == "board" => {
                 let docs = session.model.docs().clone();
                 let assets = session.model.elec_assets().clone();
                 let running = running.take();
@@ -2430,7 +2432,7 @@ impl HostState {
                 }
                 return;
             }
-            Job::Call { id, tool, args } if tool == "align" => {
+            Job::Call { id, tool, args, .. } if tool == "align" => {
                 // Read only, off this thread: the boss search and the fit run on the pool with the
                 // plate as built and the scripts as they stand.
                 let docs = session.model.docs().clone();
@@ -2467,7 +2469,12 @@ impl HostState {
                 }
                 return;
             }
-            Job::Call { id, tool, args } => (id, session.call(&tool, &args, None)),
+            Job::Call { id, tool, args, person } => {
+                session.by_person = person;
+                let reply = session.call(&tool, &args, None);
+                session.by_person = false;
+                (id, reply)
+            }
             Job::ServeXr => {
                 *xr = true;
                 if let Some(ev) = &session.last {
@@ -3262,7 +3269,7 @@ impl ModelHost {
         let Some(copy) = self.retry.remove(&job) else { return false };
         let id = self.reserve_call_id();
         let copy = match copy {
-            Job::Call { tool, args, .. } => Job::Call { id, tool, args },
+            Job::Call { tool, args, person, .. } => Job::Call { id, tool, args, person },
             Job::Open { path, .. } => Job::Open { id, path },
             Job::ImportFile { path, new_plate, .. } => Job::ImportFile { id, path, new_plate },
             Job::AddScripts { paths, .. } => Job::AddScripts { id, paths },
@@ -3312,6 +3319,18 @@ impl ModelHost {
     pub fn call(&mut self, tool: &str, args: Value) -> u64 {
         let id = self.reserve_call_id();
         self.queue(tool_job(id, tool, args));
+        id
+    }
+
+    /// [`Self::call`] on the person's behalf, from Fab's own panels (a fix they ticked): an edit of
+    /// it that breaks one of their numbers (`m.expect`) commits, as their other edits do.
+    pub fn call_as_person(&mut self, tool: &str, args: Value) -> u64 {
+        let id = self.reserve_call_id();
+        let job = match tool_job(id, tool, args) {
+            Job::Call { id, tool, args, .. } => Job::Call { id, tool, args, person: true },
+            other => other,
+        };
+        self.queue(job);
         id
     }
 
@@ -4053,7 +4072,7 @@ mod person_first {
             Job::Edit { id: 0, edits: Vec::new() },
             Job::Param { id: 0, key: "height".into(), value: PValue::Num(1.0), fallback: None, asked: Instant::now() },
             Job::Source { id: 0, file: "part.cad.splash".into(), text: String::new(), param: None },
-            Job::Call { id: 0, tool: "script".into(), args: Value::Null },
+            Job::Call { id: 0, tool: "script".into(), args: Value::Null, person: false },
             Job::Open { id: 0, path: PathBuf::from("plate") },
             Job::Reload { id: 0 },
         ]

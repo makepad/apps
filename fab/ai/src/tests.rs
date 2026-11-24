@@ -222,8 +222,12 @@ fn check_answers_are_splash_with_a_cap_and_slice_routing() {
     assert!(reply.ok && reply.render.is_none(), "{}", reply.text);
     let v = makepad_script::syntax::parse_value(&reply.text).expect("the answer is a Splash value");
     assert_eq!(v.field("errors").and_then(|f| f.value.number()), Some(0.0));
+    // it leads with its check, and says what it did not check and why
+    assert!(reply.text.trim_start_matches(['{', ' ', '\n']).starts_with("check: @pass"), "the check leads: {}", reply.text);
+    assert!(reply.text.contains("not_checked:") && reply.text.contains("sliced checks") && reply.text.contains("why: \"they read a slice: fab.check {slice: true}\""), "{}", reply.text);
     let reply = session.call("check", &args(r#"{"slice":true}"#), None);
     assert_eq!(reply.render, Some(RenderRequest::CheckSlice));
+    assert!(!reply.text.contains("sliced checks"), "asked to slice, the sliced checks are not left out: {}", reply.text);
     let mut report = fab_printability::Report::default();
     for i in 0..47 {
         report.issues.push(fab_printability::Issue {
@@ -717,18 +721,55 @@ fn pick_names_what_a_pixel_shows() {
     assert!(r.ok && s.model.source("doll.cad.splash").unwrap().contains("let doll = m.blend([torso head], 1.5mm)"), "a hard union becomes a blend: {}", r.text);
 }
 
+/// `fab.interference`: a lid hinged to an arm swings, at one end of its travel, through a post bonded
+/// to the arm; at rest nothing meets. It is found at that pose, as deep as it goes in, while the
+/// hinge's own two parts and the bond are left out by design; a post the lid only touches passes,
+/// and a plate where nothing moves is not checked.
+#[test]
+fn parts_that_meet_in_their_travel_are_found_where_they_meet() {
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    s.rebuild().unwrap();
+    let r = call(&mut s, "interference", &[]);
+    assert!(r.ok && r.text.replace(char::is_whitespace, "").starts_with("{check:@not_checked") && r.text.contains("nothing moves"), "no joints, not checked: {}", r.text);
+    // the lid is 6 mm square and reaches 29 mm from the pin; the post's crossbar is 6 mm square
+    let lidded = |bar_z: f64| format!("use mod.model.*\nuse mod.fab.*\nlet m = mod.model\nlet arm = m.union(m.box({{size: [38mm 6mm 4mm] at: [-11mm 3mm 0]}}), m.cylinder({{radius: 4mm height: 6mm at: [11mm 3mm 0]}}))\nlet lid = m.union(m.box({{size: [26mm 6mm 6mm] at: [27mm 3mm 0]}}), m.cylinder({{radius: 4mm height: 6mm at: [11mm 3mm 0]}}))\nlet post = m.union(m.box({{size: [8mm 6mm {stem}mm] at: [0 3mm {half}mm]}}), m.box({{size: [44mm 6mm 6mm] at: [18mm 3mm {bar_z}mm]}}))\nlet swing = m.hinge(arm, lid, {{at: [11mm 0 0] lower: -90° upper: 90°}})\nlet fixed = m.bond(arm, [post])\nobject(arm, name: \"arm\")\n", stem = bar_z + 3.0, half = (bar_z + 3.0) / 2.0);
+    let h = head(&s);
+    tool_ok(&mut s, "script", &[("request_id", "a"), ("expected", &h), ("source", &lidded(21.0))]);
+    let r = call(&mut s, "interference", &[]);
+    let flat = r.text.replace(char::is_whitespace, "");
+    assert!(r.ok && flat.starts_with("{check:@fail"), "an overlap fails the check: {}", r.text);
+    let rows: Vec<&str> = flat.split("{a:").skip(1).filter(|row| row.contains("depth:")).collect();
+    assert_eq!(rows.len(), 1, "one pair meets, at one end: {}", r.text);
+    assert!(rows[0].contains("/lid\"") && rows[0].contains("/post\""), "the lid and the post: {}", rows[0]);
+    assert!(rows[0].contains("pose:\"swingat90°\"") || rows[0].contains("pose:\"swingat-90°\""), "at the end of the hinge's travel, not at rest: {}", rows[0]);
+    let depth: f64 = rows[0].split("depth:").nth(1).and_then(|d| d.split("mm").next()).and_then(|d| d.parse().ok()).unwrap_or(f64::NAN);
+    assert!((depth - 6.0).abs() < 0.1, "as deep as the lid goes through the crossbar (6 mm): {depth}");
+    assert!(flat.contains("why:\"ajoint'sowntwoparts") && flat.contains("why:\"bonded"), "the hinge's own parts and the bond are left out, with why: {}", r.text);
+    assert!(flat.contains("poses:[\"rest\",\"swingat-90°\",\"swingat90°\"]"), "rest, then each end: {}", r.text);
+    // the crossbar moved out to where the lid's end only touches it
+    let h = head(&s);
+    tool_ok(&mut s, "script", &[("request_id", "b"), ("expected", &h), ("source", &lidded(32.0))]);
+    let r = call(&mut s, "interference", &[]);
+    assert!(r.ok && r.text.replace(char::is_whitespace, "").starts_with("{check:@pass") && r.text.contains("overlaps: []"), "touching is not an overlap: {}", r.text);
+    let r = call(&mut s, "interference", &[("object", "nothing")]);
+    assert!(!r.ok && r.text.contains("has no joints"), "{}", r.text);
+}
+
 /// The AI's loop on a jointed chain: write it, check its joints, run it, read the verdicts.
 /// (The mechanics themselves, including a two-armed ball-and-hinge puppet, are csg_mech's tests.)
 #[test]
 fn ai_loop_chain_checks_and_runs() {
     let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
     s.rebuild().unwrap();
+    let r = call(&mut s, "joints", &[]);
+    assert!(r.ok && r.text.trim_start_matches(['{', ' ', '\n']).starts_with("check: @not_checked") && r.text.contains("why: \"no object has joints"), "no joints, nothing checked, and why: {}", r.text);
     let h = head(&s);
     let src = "use mod.model.*\nuse mod.fab.*\nlet m = mod.model\nlet links = for i in 0..3 { m.box({size: [12mm 6mm 5mm] at: [i * 12mm + 6mm 3mm 0]}) }\nlet chain = m.chain(links)\nm.anchor(links[0], {at: [2.5mm 3mm 0]})\n";
     let r = call(&mut s, "script", &[("request_id", "p"), ("expected", &h), ("source", src)]);
     assert!(r.ok, "{}", r.text);
     let r = call(&mut s, "joints", &[]);
-    assert!(r.ok && r.text.replace(char::is_whitespace, "").starts_with("{\"ok\":true"), "fab.joints: {}", r.text);
+    let joints = r.text.replace(char::is_whitespace, "");
+    assert!(r.ok && joints.starts_with("{check:@pass") && joints.matches("check:@pass").count() == 3, "fab.joints, the whole and each joint: {}", r.text);
     for scenario in ["hang", "shake"] {
         let r = call(&mut s, "simulate", &[("scenario", scenario)]);
         let t = r.text.replace(char::is_whitespace, "");
@@ -749,11 +790,11 @@ fn ai_loop_weave_checks_and_runs() {
     let r = call(&mut s, "weave", &[]);
     println!("fab.weave {:.0} ms: {} chars\n{}", t.elapsed().as_secs_f64() * 1e3, r.text.len(), r.text);
     let compact = r.text.replace(char::is_whitespace, "");
-    assert!(r.ok && compact.starts_with("{\"ok\":true") && compact.contains("pieces:1"), "{}", r.text);
+    assert!(r.ok && compact.starts_with("{check:@pass") && compact.contains("pieces:1") && compact.contains("check:\"theslicedbeads\""), "passes, and leaves out the sliced beads: {}", r.text);
     let t = std::time::Instant::now();
     let r = s.call("weave", &args("{\"as_printed\":true}"), None);
     println!("fab.weave as printed {:.0} ms:\n{}", t.elapsed().as_secs_f64() * 1e3, r.text);
-    assert!(r.ok && r.text.replace(char::is_whitespace, "").starts_with("{\"ok\":true"), "{}", r.text);
+    assert!(r.ok && r.text.replace(char::is_whitespace, "").starts_with("{check:@pass") && !r.text.contains("not_checked"), "as printed, nothing left out: {}", r.text);
     for scenario in ["drape", "hang", "drop"] {
         let r = call(&mut s, "simulate", &[("scenario", scenario), ("seconds", "3")]);
         println!("fab.simulate {scenario}: {}", r.text);
@@ -854,7 +895,7 @@ fn volume_mail_prints_without_support() {
     let r = s.call("weave", &args("{\"as_printed\":true}"), None);
     println!("fab.weave volume as printed {:.0} ms:\n{}", t.elapsed().as_secs_f64() * 1e3, r.text);
     let compact = r.text.replace(char::is_whitespace, "");
-    assert!(r.ok && compact.starts_with("{\"ok\":true") && compact.contains("moves:true") && compact.contains("free:true"), "{}", r.text);
+    assert!(r.ok && compact.starts_with("{check:@pass") && compact.contains("moves:true") && compact.contains("free:true"), "{}", r.text);
     let r = call(&mut s, "simulate", &[("scenario", "drop"), ("seconds", "2")]);
     println!("fab.simulate volume drop: {}", r.text);
     assert!(r.ok && r.text.replace(char::is_whitespace, "").contains("holds_together:true"), "{}", r.text);
@@ -1419,7 +1460,7 @@ fn a_filleted_bracket_through_the_tools() {
     assert!(exact.text.contains("cylinder") || exact.text.contains("cone"), "{}", exact.text);
     // The mesh tools take it as they take any part.
     let mesh = tool_ok(&mut s, "check_mesh", &[]);
-    assert!(mesh.text.contains("closed: true") || !mesh.text.contains("closed: false"), "{}", mesh.text);
+    assert!(mesh.text.contains("check: @pass") && (mesh.text.contains("closed: true") || !mesh.text.contains("closed: false")), "{}", mesh.text);
     let size = tool_ok(&mut s, "measure", &[("what", "size"), ("object", "bracket/bracket")]);
     assert!(size.text.contains("exact_volume_mm3"), "{}", size.text);
     // What it weighs and how it balances, as Fab prints it without a job.
@@ -1427,7 +1468,7 @@ fn a_filleted_bracket_through_the_tools() {
     assert!(mass.ok, "{}", mass.text);
     let mass = mass.text;
     assert!(mass.contains("grams:") && mass.contains("centre_of_mass") && mass.contains("principal") && mass.contains("Fab's defaults"), "{mass}");
-    assert!(mass.contains("stands: true") && mass.contains("tip_angle") && mass.contains("outline"), "an L on its long foot stands: {mass}");
+    assert!(mass.contains("check: @pass") && mass.contains("stands: true") && mass.contains("tip_angle") && mass.contains("outline"), "an L on its long foot stands: {mass}");
     // Round the outer bend by the two faces it joins, as read: the names hold through the bolts' cut.
     let h = head(&s);
     tool_ok(&mut s, "apply", &[("request_id", "n"), ("expected", &h), ("edits", "let outer = m.brep.fillet(bracket, 2mm, {edges: m.edge(body.side(0), body.side(5))})\nunobject(bracket)\nobject(outer)")]);
@@ -1971,12 +2012,12 @@ fn the_guides_bolt_and_nut_builds_clean_and_checks_its_fit() {
     assert!(check.replace(char::is_whitespace, "").contains("errors:0"), "{check}");
 
     let fit = tool_ok(&mut s, "measure", &[("what", "thread_fit"), ("a", "bolts/bolt"), ("b", "bolts/nut")]).text;
-    assert!(fit.contains("verdict: \"fits\"") && fit.contains("untested"), "0.3 mm on an M8: {fit}");
+    assert!(fit.contains("check: @pass") && fit.contains("verdict: \"fits\"") && fit.contains("untested"), "0.3 mm on an M8: {fit}");
     let h = head(&s);
     let tighter = source.replace("param(0.3mm", "param(0.2mm");
     tool_ok(&mut s, "script", &[("request_id", "b"), ("expected", &h), ("script", "bolts.cad.splash"), ("source", &tighter)]);
     let fit = tool_ok(&mut s, "measure", &[("what", "thread_fit"), ("a", "bolts/nut"), ("b", "bolts/bolt")]).text;
-    assert!(fit.contains("verdict: \"tight\""), "0.2 mm on an M8: {fit}");
+    assert!(fit.contains("check: @fail") && fit.contains("verdict: \"tight\""), "0.2 mm on an M8: {fit}");
 
     // A size the table does not have says which it does.
     let h = head(&s);
@@ -2675,3 +2716,92 @@ fn dragged_scripts_preview_the_plate_their_drop_commits() {
     assert!(ev.warnings.iter().any(|w| w.starts_with("no room") && w.contains("slab")), "{:?}", ev.warnings);
 }
 
+
+/// Every edit's answer leads with what it built: the plate's part and joint counts, then only the
+/// objects and bodies the edit changed (model frame sizes, engine, volume), so a large plate's edit
+/// stays small; `fab.inspect` lists every body, and a dry run says what it would build.
+#[test]
+fn edits_lead_with_what_they_built() {
+    let dir = std::env::temp_dir().join(format!("fab-ai-built-{}", std::process::id()));
+    let mut s = Session::new(Machine::dual_nozzle_350(), dir.clone());
+    s.rebuild().unwrap();
+    let h = head(&s);
+    let program = "use mod.model.*\nuse mod.fab.*\nlet m = mod.model\nlet a = m.box({size: [20mm, 6mm, 20mm] at: [0, 3mm, 0]})\nlet b = m.box({size: [20mm, 6mm, 20mm] at: [22mm, 3mm, 0]})\nlet pa = m.union(a, m.cylinder({radius: 4mm height: 6mm at: [11mm, 3mm, 0]}))\nlet pb = m.union(b, m.cylinder({radius: 4mm height: 6mm at: [11mm, 3mm, 0]}))\nlet h = m.hinge(pa, pb, {at: [11mm, 0, 0]})\nobject(pa)\nlet tag = m.box({size: [8mm, 2mm, 12mm] at: [0, 1mm, 40mm]})\nobject(tag)\n";
+    let r = tool_ok(&mut s, "script", &[("request_id", "a"), ("expected", &h), ("source", program)]);
+    let at = |key: &str| r.text.find(&format!("\n    {key}:")).unwrap_or(usize::MAX);
+    assert!(at("built") < at("diff").min(at("plate")), "built leads the answer: {}", r.text);
+    let built = r.text[at("built")..at("plate")].to_string();
+    assert!(built.contains("parts: 3") && built.contains("joints: 1"), "the hinged pair and the tag, one joint: {built}");
+    assert!(built.contains("size: [8mm, 2mm, 12mm]") && built.contains("engine: @mesh") && built.contains("volume_mm3: 192"), "the tag's model-frame size and volume: {built}");
+    // an edit of the tag lists the tag alone, with the counts
+    let instance = s.model.project().scripts[0].name.clone();
+    let h = head(&s);
+    let r = tool_ok(&mut s, "apply", &[("request_id", "b"), ("expected", &h), ("edits", "set(tag.size, [8mm 2mm 16mm])")]);
+    let at = |key: &str| r.text.find(&format!("\n    {key}:")).unwrap_or(usize::MAX);
+    let built = r.text[at("built")..at("diff").min(at("plate"))].to_string();
+    assert!(built.contains("parts: 3") && built.contains("joints: 1") && built.contains("changed:"), "{built}");
+    assert!(built.contains(&format!("\"{instance}/tag\"")) && built.contains("size: [8mm, 2mm, 16mm]"), "the changed tag: {built}");
+    assert!(!built.contains(&format!("\"{instance}/pa\"")) && !built.contains(&format!("\"{instance}/pb\"")), "unchanged bodies stay out: {built}");
+    // a dry run says what it would build; inspect lists every body
+    let r = mutation(&mut s, "apply", "c", &format!("\"edits\":{},\"dry_run\":true", quoted("set(tag.size, [8mm 4mm 16mm])")));
+    assert!(r.ok && r.text.contains("committed: false") && r.text.contains("built:") && r.text.contains("size: [8mm, 4mm, 16mm]"), "{}", r.text);
+    let r = s.call("inspect", &args(r#"{"program":false}"#), None);
+    let built = &r.text[r.text.find("built:").unwrap()..r.text.find("\n    project:").unwrap()];
+    assert!(built.contains("bodies:") && built.contains(&format!("\"{instance}/pa\"")) && built.contains(&format!("\"{instance}/pb\"")) && built.contains(&format!("\"{instance}/tag\"")), "{built}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A number the person gave (`m.expect`) holds the AI's edits to it: an edit that breaks it is
+/// refused at its line with what it saw, a dry run reports it, an edit that changes it says so
+/// plainly, and the person's own edit commits with it failing (a warning, and fab.check fails).
+#[test]
+fn the_persons_numbers_hold_the_ai_to_them() {
+    let dir = std::env::temp_dir().join(format!("fab-ai-expect-{}", std::process::id()));
+    let mut s = Session::new(Machine::dual_nozzle_350(), dir.clone());
+    s.rebuild().unwrap();
+    let source = |r: &str, x: &str| format!("use mod.model.*\nuse mod.fab.*\nlet m = mod.model\nlet hole = m.cylinder({{radius: {r} height: 20mm at: [0, 5mm, 0]}})\nlet body = m.subtract(m.box({{size: [20mm, 10mm, 20mm] at: [0, 5mm, 0]}}), hole)\nobject(body)\nm.expect(\"8 mm hole\", hole, {{x: {x}}})\n");
+    let h = head(&s);
+    let r = tool_ok(&mut s, "script", &[("request_id", "a"), ("expected", &h), ("source", &source("4mm", "8mm"))]);
+    let built = |text: &str| text[text.find("built:").unwrap()..].to_string();
+    assert!(built(&r.text).contains("expects:") && built(&r.text).contains("pass: 1") && !built(&r.text).contains("not_passing"), "the 8 mm hole holds: {}", r.text);
+    // the AI widens the hole: refused at the expect's line, with what it saw; nothing commits
+    let h = head(&s);
+    let r = call(&mut s, "apply", &[("request_id", "b"), ("expected", &h), ("edits", "set(hole.radius, 5mm)")]);
+    assert!(!r.ok && r.text.contains(":7:") && r.text.contains("8 mm hole") && r.text.contains("x is 10 mm"), "refused, named: {}", r.text);
+    assert_eq!(head(&s), h, "a refused edit commits nothing");
+    // its dry run reports the failure and refuses nothing
+    let r = mutation(&mut s, "apply", "c", &format!("\"edits\":{},\"dry_run\":true", quoted("set(hole.radius, 5mm)")));
+    assert!(r.ok && r.text.contains("committed: false") && built(&r.text).contains("fail: 1") && r.text.contains("x 10 mm, asked 8 mm"), "the planted fault fails: {}", r.text);
+    // the person asked for a 10 mm hole: the hole and its expect change together, and the answer says so
+    let h = head(&s);
+    let r = tool_ok(&mut s, "script", &[("request_id", "d"), ("expected", &h), ("source", &source("5mm", "10mm"))]);
+    assert!(r.text.contains("expects_changed") && r.text.contains("changed the person's check `8 mm hole`: x 8 mm → 10 mm"), "said plainly: {}", r.text);
+    assert!(built(&r.text).contains("pass: 1"), "{}", r.text);
+    // the person's own edit commits though it breaks the number, and says so
+    let file = s.model.project().scripts[0].file.clone();
+    let (r, problem) = s.set_source(&file, &source("6mm", "10mm"));
+    assert!(r.ok && problem.is_none(), "a person's edit commits: {}", r.text);
+    assert!(s.last.as_ref().unwrap().warnings.iter().any(|w| w.contains("8 mm hole") && w.contains(":7:")), "a warning at its line: {:?}", s.last.as_ref().unwrap().warnings);
+    let check = tool_ok(&mut s, "check", &[]).text;
+    assert!(check.trim_start_matches(['{', ' ', '\n']).starts_with("check: @fail") && check.contains("expects:") && check.contains("x 12 mm, asked 10 mm"), "fab.check fails on it: {check}");
+    // an expect already failing does not block an AI edit that leaves it as it was
+    let h = head(&s);
+    let r = call(&mut s, "apply", &[("request_id", "e"), ("expected", &h), ("edits", "let tag = m.box({size: [5mm 2mm 5mm] at: [30mm, 1mm, 0]})\nobject(tag)")]);
+    assert!(r.ok, "an unrelated edit commits: {}", r.text);
+    std::fs::remove_dir_all(&dir).ok();
+    // a one-shot tool's fix is an AI edit too: an arm thickened past the person's width is refused
+    // and says to change the expect first; the same fix ticked in the person's own panel commits
+    use crate::strengthen::tests as st;
+    let (mut f, engine) = st::plate(&format!("{}m.expect(\"no wider than 100.4 mm\", figure, {{x: {{max: 100.4mm}}}})\n", st::FIGURE));
+    let held = &f.last.as_ref().unwrap().expects;
+    assert!(held.len() == 1 && held[0].verdict() == fab_model::expect::Verdict::Pass, "a field's width is read from its proven extent: {held:?}");
+    st::slice(&f, &engine);
+    let list = st::spots(&st::find(&mut f, r#"{"min_thickness":12}"#));
+    let arm = list.iter().find(|spot| st::text_of(spot, "where") == "armL").unwrap_or_else(|| panic!("no armL in {list:?}"));
+    let fix = format!(r#"[{{"spot":"{}","fix":"thicken","to":12}}]"#, st::text_of(arm, "id"));
+    let r = st::strengthen(&mut f, &fix);
+    assert!(!r.ok && r.text.contains("no wider than 100.4 mm") && r.text.contains("change the expect first if the person asked for this"), "a tool's fix is refused, and says what to do: {}", r.text);
+    f.by_person = true;
+    let r = st::strengthen(&mut f, &fix);
+    assert!(r.ok && built(&r.text).contains("fail: 1"), "the person's own fix commits, the failure shown: {}", r.text);
+}

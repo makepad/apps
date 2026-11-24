@@ -3266,6 +3266,97 @@ fn a_study_is_kept_in_the_script_and_never_touches_the_shape() {
     }
 }
 
+/// The person's numbers keep their solids and lines, judge a measurement and explain an edit.
+#[test]
+fn an_expect_is_parsed_judged_and_its_changes_said() {
+    use crate::expect::{changes, describe, judge, Measure, Verdict};
+    let (mut m, mut e) = setup();
+    let plain = "let hole = m.cylinder({radius: 4mm height: 12mm})
+let holes = for i in 0..4 { m.cylinder({radius: 1mm height: 12mm at: [i * 4mm, 0, 0]}) }
+let body = m.subtract(m.box({size: [61mm 3mm 64mm]}), hole)
+object(body)
+";
+    let checked = [plain, r#"m.expect("8 mm hole", hole, {x: 8mm z: 8mm})
+m.expect("4 holes", holes, {count: 4})
+"#].concat();
+    let (_, c, ev) = program(&mut m, &mut e, "checked", &checked);
+    // the build judges them on what it made: the hole's own mesh (model frame), the list's length
+    let judged: Vec<(&str, Verdict)> = ev.expects.iter().map(|j| (j.expect.name.as_str(), j.verdict())).collect();
+    assert_eq!(judged, [("8 mm hole", Verdict::Pass), ("4 holes", Verdict::Pass)], "both hold on the build: {:?}", ev.expects);
+    assert!((ev.expects[0].seen[0].as_ref().unwrap() - 8.0).abs() < 0.05, "the hole is read from its own mesh: {:?}", ev.expects[0].seen);
+    // a wider hole fails at its line: a person's edit commits with a warning, an AI's would be refused
+    let head = m.head();
+    let wider = src(&checked.replace("radius: 4mm height: 12mm", "radius: 5mm height: 12mm"));
+    let (_, built) = m.apply(&mut e, "wider", head, &[sc(Edit::Program { source: wider })], None).expect("a person's edit commits");
+    let (_, after) = built.expect("it builds");
+    assert!(after.warnings.iter().any(|w| w.contains(":9:") && w.contains("m.expect \"8 mm hole\" fails: x is 10 mm, asked 8 mm")), "a warning at its line: {:?}", after.warnings);
+    let refused = crate::expect::newly_failing(Some(&ev), &after, false).expect("it fails where it held");
+    assert!(refused.line == 9 && refused.to_string().contains("It is the person's number"), "{refused}");
+    assert!(crate::expect::newly_failing(Some(&after), &after, false).is_none(), "one already failing is not refused again");
+    let script = &c.instances[0].script;
+    let before = &script.expects;
+    let [hole, holes] = before.as_slice() else { panic!("the script must keep both checks: {before:?}") };
+    assert_eq!([hole.name.as_str(), holes.name.as_str()], ["8 mm hole", "4 holes"], "the checks keep the person's words in script order");
+    assert_eq!([hole.loc.map(|p| p.0), holes.loc.map(|p| p.0)], [Some(9), Some(10)], "each check keeps its own source line");
+    let ids = |indices: &[usize]| indices.iter().map(|&i| script.program.solids[i].id.as_str()).collect::<Vec<_>>();
+    assert_eq!(ids(&hole.solids), ["hole"], "the size check points at the named hole");
+    assert_eq!(ids(&holes.solids), ["holes[0]", "holes[1]", "holes[2]", "holes[3]"], "the count keeps every solid in loop order");
+    let [x, z] = hole.wants.as_slice() else { panic!("the hole must have two wants") };
+    assert_eq!((&x.measure, &z.measure), (&Measure::X, &Measure::Z), "the checks name the two model axes");
+    assert_eq!((x.value, z.value, x.tol), (Some(8.0), Some(8.0), 0.05), "lengths and their default tolerance are in millimetres");
+    assert_eq!(judge(x, Ok(8.02)), Verdict::Pass, "a size within tolerance passes");
+    assert_eq!(judge(x, Ok(8.2)), Verdict::Fail, "a size outside tolerance fails");
+    assert_eq!(judge(x, Err("why".into())), Verdict::NotChecked("why".into()), "a missing measurement keeps its reason");
+    let count = &holes.wants[0];
+    assert_eq!(count.measure, Measure::Count, "the number of holes is a count");
+    assert_eq!((judge(count, Ok(4.0)), judge(count, Ok(4.01))), (Verdict::Pass, Verdict::Fail), "a count has no tolerance");
+    assert_eq!([describe(x), describe(count)], ["8 mm", "4"], "only the length carries millimetres");
+
+    let edited = src(&[plain, r#"m.expect("8 mm hole", hole, {x: 10mm z: 10mm})
+m.expect("fits a 60 mm fan", body, {x: {min: 60.4mm}})
+m.expect("material", body, {volume_mm3: {min: 11000 max: 13000}})
+m.expect("volume", body, {volume_mm3: 12000})
+m.expect("wall", body, {wall: 2mm at: [0 10mm 30mm] tol: 0.2mm})
+"#].concat());
+    let preview = m.script(F, &edited, None, &[], &m.state.scripts, &[]).expect("the edited checks compile");
+    let after = &preview.expects;
+    let fan = &after[1].wants[0];
+    assert_eq!(describe(fan), "at least 60.4 mm", "a lower bound keeps its fractional millimetres");
+    assert_eq!((judge(fan, Ok(60.0)), judge(fan, Ok(60.5))), (Verdict::Fail, Verdict::Pass), "a minimum admits only sizes at or above it");
+    let range = &after[2].wants[0];
+    assert_eq!(describe(range), "11000 to 13000 mm³", "a volume range carries cubic millimetres");
+    assert_eq!((judge(range, Ok(13000.0 + 5e-10)), judge(range, Ok(13000.1))), (Verdict::Pass, Verdict::Fail), "the upper bound allows rounding noise");
+    let volume = &after[3].wants[0];
+    assert_eq!((judge(volume, Ok(12120.0)), judge(volume, Ok(11879.0))), (Verdict::Pass, Verdict::Fail), "a volume target allows one percent");
+    let wall = &after[4].wants[0];
+    assert!(matches!(wall.measure, Measure::Wall { at } if at == [0.0, 10.0, 30.0]), "the wall point is in model millimetres");
+    assert_eq!((judge(wall, Ok(2.15)), judge(wall, Ok(2.25))), (Verdict::Pass, Verdict::Fail), "a wall uses the written length tolerance");
+    assert_eq!(changes(before, &after[..2]), [
+        "changed the person's check `8 mm hole`: x 8 mm → 10 mm, z 8 mm → 10 mm",
+        "removed the person's check `4 holes`",
+        "added the check `fits a 60 mm fan`: x at least 60.4 mm",
+    ], "each changed, removed or added check gets one line");
+    assert!(changes(before, before).is_empty(), "unchanged checks stay quiet");
+    let mut axes = hole.clone();
+    axes.wants[1].measure = Measure::Y;
+    axes.wants[1].value = Some(4.0);
+    assert_eq!(changes(&before[..1], &[axes]), ["changed the person's check `8 mm hole`: z dropped, y 4 mm added"], "a check lists dropped and added measures");
+
+    for (bad, says) in [
+        ("m.expect(solid: hole, want: {x: 8mm})", "give it the person's words first"),
+        ("m.expect(\"diameter\", 4, {x: 8mm})", "the second argument is the solid"),
+        ("m.expect(\"diameter\", hole, {diam: 8mm})", "unknown key 'diam'"),
+        ("m.expect(\"wall\", body, {wall: {min: 2mm}})", "wall needs at: [x y z]"),
+        ("m.expect(\"point\", body, {x: 8mm at: [0 0 0]})", "needs wall"),
+        ("m.expect(\"number\", holes, {count: {max: 3.5}})", "count.max must be a whole number"),
+    ] {
+        let head = m.head();
+        let err = m.apply(&mut e, "bad", head, &[sc(Edit::Program { source: src(&format!("{plain}{bad}\n")) })], None).err().expect("a malformed check must refuse the edit");
+        let err = err.to_string();
+        assert!(err.contains(":9:") && err.contains("m.expect: ") && err.contains(says), "{bad} must say '{says}' at line 9: {err}");
+    }
+}
+
 /// The demo bracket carries its study: the wall's screw holes held, the shelf pushed down.
 #[test]
 fn the_bracket_script_carries_its_study() {

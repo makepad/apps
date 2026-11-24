@@ -96,6 +96,9 @@ pub enum Job {
     /// Commit structured changes of the project and its scripts as one undo step (a direct
     /// plate edit).
     Edit { id: u64, edits: Vec<fab_model::Change> },
+    /// What a round of the picks (`picks`, none: all) would write, and its handle
+    /// ([`fab_ai::round::Plan`]); answered as [`HostAction::RoundPlan`].
+    RoundPlan { id: u64, picks: Vec<String>, chamfer: bool },
     /// Resolve a complete deletion selection against the worker's current head.
     DeleteParts { id: u64, objects: Vec<String>, scripts: bool },
     /// Edits of the test prints, against the plate as it stands: the list's, the fields', the
@@ -207,6 +210,9 @@ pub type ThumbnailSlot = Arc<Mutex<Option<ThumbnailFrame>>>;
 #[derive(Clone, Debug)]
 pub enum PreviewReq {
     Param { key: String, value: PValue },
+    /// A command's batch at a dragged value (a round on a pick), as its commit would make it:
+    /// `key` names the command for the answer.
+    Changes { key: String, value: PValue, changes: Vec<fab_model::Change> },
     Source { file: String, text: String },
     Drop { paths: Vec<PathBuf> },
 }
@@ -373,6 +379,8 @@ pub enum HostAction {
     XrPlate(Mutex<Option<crate::xr::PreparedPlate>>),
     /// A live preview of the code panel's text.
     Preview(Box<PreviewDone>),
+    /// The plan of a round asked with [`ModelHost::round_plan`] (`id`), or why there is none.
+    RoundPlan { id: u64, plan: Box<Result<fab_ai::round::Plan, String>> },
     /// A field a part asked for was solved: queue it for the model ([`ModelHost::solved`]).
     Solved(Mutex<Option<Box<Solved>>>),
     /// A grown part has a new shape: queue it for the model ([`ModelHost::grown`]).
@@ -915,7 +923,7 @@ fn job_title(job: &Job) -> Option<String> {
         Job::SaveView { .. } => return None,
         Job::MeshFields(true) => "Meshing the field parts".to_string(),
         Job::ExactDetail(_) => "Refining the exact parts".to_string(),
-        Job::MakeCalibration { .. } | Job::MeshFields(false) | Job::Thumbnail(_) | Job::Painted(_) | Job::PrintSetup(_) | Job::Mapped(_) | Job::PatternsGrown | Job::BendsMeasured(_) | Job::Overhangs(_) | Job::TestMode(_) | Job::OverhangList { .. } | Job::EncodeSheets { .. } | Job::ServeXr | Job::Preview { .. } | Job::Solved(_) | Job::SetEnv { .. } | Job::Docs { .. } | Job::Memory { .. } | Job::Grown(_) | Job::GrownSettled(_) => return None,
+        Job::MakeCalibration { .. } | Job::MeshFields(false) | Job::Thumbnail(_) | Job::Painted(_) | Job::PrintSetup(_) | Job::Mapped(_) | Job::PatternsGrown | Job::BendsMeasured(_) | Job::Overhangs(_) | Job::TestMode(_) | Job::OverhangList { .. } | Job::EncodeSheets { .. } | Job::ServeXr | Job::Preview { .. } | Job::Solved(_) | Job::SetEnv { .. } | Job::Docs { .. } | Job::Memory { .. } | Job::Grown(_) | Job::GrownSettled(_) | Job::RoundPlan { .. } => return None,
     })
 }
 
@@ -2448,7 +2456,7 @@ impl HostState {
             Job::Preview { gen, req, asked, stops, since } => {
                 let started = std::time::Instant::now();
                 let (key, mut line) = match &req {
-                    PreviewReq::Param { key, .. } => (key.clone(), None),
+                    PreviewReq::Param { key, .. } | PreviewReq::Changes { key, .. } => (key.clone(), None),
                     PreviewReq::Source { .. } => ("source".to_string(), None),
                     PreviewReq::Drop { .. } => (DROP_PREVIEW.to_string(), None),
                 };
@@ -2457,9 +2465,12 @@ impl HostState {
                 // exact body: each newer value is compiled once to know, on this thread as it waits.
                 let building = match &req {
                     PreviewReq::Param { key, value } => Some((key.as_str(), value)),
-                    PreviewReq::Source { .. } | PreviewReq::Drop { .. } => None,
+                    PreviewReq::Source { .. } | PreviewReq::Drop { .. } | PreviewReq::Changes { .. } => None,
                 };
-                let built_value = building.map(|(_, v)| v.clone());
+                let built_value = match &req {
+                    PreviewReq::Changes { value, .. } => Some(value.clone()),
+                    _ => building.map(|(_, v)| v.clone()),
+                };
                 let logged = std::env::var_os("FAB_PARAM_LOG").is_some();
                 if let (Some((key, value)), true) = (building, logged) {
                     log!("fab param building {key} = {value:?} gen {gen}");
@@ -2493,6 +2504,7 @@ impl HostState {
                         }
                     },
                     PreviewReq::Drop { paths } => session.preview_script_files(paths, Some(&stop)),
+                    PreviewReq::Changes { changes, .. } => session.preview_changes(changes, Some(&stop)),
                 };
                 // One that failed once stopped says nothing of its value: the stop may be why, and
                 // what stopped it answers for itself.
@@ -2583,6 +2595,11 @@ impl HostState {
                 let eval = reply.update.as_ref().map_or(0.0, |e| e.1.millis);
                 log!("fab: parameter {key}: {} in {:.0} ms (evaluation {eval:.0} ms){}", if reply.ok { "committed" } else { reply.text.as_str() }, started.elapsed().as_secs_f64() * 1000.0, capped.as_ref().map(|(value, _)| format!(" (capped at {value:?})")).unwrap_or_default());
                 (id, reply)
+            }
+            Job::RoundPlan { id, picks, chamfer } => {
+                let plan = session.round_plan(&picks, chamfer);
+                Cx::post_action(HostAction::RoundPlan { id, plan: Box::new(plan) });
+                return;
             }
             Job::Edit { id, edits } => {
                 let reply = session.commit("edit", edits);
@@ -2897,6 +2914,22 @@ impl ModelHost {
         *self.preview_stops.newest.lock().unwrap() = Some((self.preview_gen, key.clone(), value.clone()));
         self.queue(Job::Preview { gen: self.preview_gen, req: PreviewReq::Param { key, value }, asked: std::time::Instant::now(), stops: self.preview_stops.clone(), since: self.preview_stops.count.load(Ordering::Acquire) });
         self.preview_gen
+    }
+
+    /// A command's batch at a dragged value, evaluated, not committed: only the newest is.
+    pub fn preview_changes(&mut self, key: String, value: PValue, changes: Vec<fab_model::Change>) -> u64 {
+        self.preview_gen += 1;
+        *self.preview_stops.newest.lock().unwrap() = None;
+        self.queue(Job::Preview { gen: self.preview_gen, req: PreviewReq::Changes { key, value, changes }, asked: std::time::Instant::now(), stops: self.preview_stops.clone(), since: self.preview_stops.count.load(Ordering::Acquire) });
+        self.preview_gen
+    }
+
+    /// What a round of the picks would write and where its handle sits; the answer comes back
+    /// as [`HostAction::RoundPlan`].
+    pub fn round_plan(&mut self, picks: Vec<String>, chamfer: bool) -> u64 {
+        let id = self.reserve_call_id();
+        self.queue(Job::RoundPlan { id, picks, chamfer });
+        id
     }
 
     /// Live project, script or paint text: only the newest is evaluated.

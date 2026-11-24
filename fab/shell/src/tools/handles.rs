@@ -253,6 +253,10 @@ pub struct FabShapeHandles {
     /// The parameter being typed into (double-click), and where.
     #[rust]
     editing: Option<(String, usize, String, DVec2)>,
+    /// The command at a pick whose value box was opened ([`crate::params::CommandView::rev`]):
+    /// a new command opens its box once.
+    #[rust]
+    command_rev: u64,
     /// Press position for a feature pick (a click that is not a drag).
     #[rust]
     press: Option<DVec2>,
@@ -301,7 +305,11 @@ pub fn handle_shape(h: &ParamHandle) -> HandleShape {
 }
 
 /// The parameters whose handles show for a part.
-pub fn shown_params<'a>(state: &AppState, pp: &'a PartParamsView) -> Vec<&'a ParamView> {
+pub fn shown_params<'a>(state: &'a AppState, pp: &'a PartParamsView) -> Vec<&'a ParamView> {
+    // a command at a pick on this part (Round): its handle alone
+    if let Some(c) = state.params.command.as_ref().filter(|c| c.object == pp.object && c.param.handle.is_some()) {
+        return vec![&c.param];
+    }
     let with = |p: &&ParamView| p.handle.is_some() && !p.detail && !p.derived;
     if let Some(focus) = &state.params.focus {
         let v: Vec<&ParamView> = pp.params.iter().filter(with).filter(|p| p.objects.iter().any(|o| o == focus)).collect();
@@ -699,7 +707,7 @@ impl FabShapeHandles {
                 if self.last_pick.is_some_and(|p| (pos - p).length() >= 4.0) {
                     self.last_pick = None;
                 }
-                let on_strip = super::picks::strip(self.area.rect(cx)).iter().any(|(r, _)| r.contains(pos));
+                let on_strip = super::picks::on_strip(self.area.rect(cx), &state.picks.list, pos);
                 let ray = (self.hover.is_none() && state.picks.other.is_none() && !on_strip).then(|| self.pick_ray(cx, state, pos));
                 let view = (*state.view.camera(self.pane), self.area.rect(cx));
                 cx.action(PickAction::Hover(ray.map(|(from, dir, pixel)| super::picks::Hover { from, dir, pixel, at: pos, view })));
@@ -712,8 +720,8 @@ impl FabShapeHandles {
             }
             ViewportInputKind::PointerDown { button: PointerButton::Primary, pos, mods, tap_count } => {
                 // Select Other open: this press closes it (a row's press is the overlay's); the
-                // kind filter's strip and a handle take their own presses.
-                let on_strip = super::picks::strip(self.area.rect(cx)).iter().any(|(r, _)| r.contains(pos));
+                // kind filter's strip, a command's box and a handle take their own presses.
+                let on_strip = super::picks::on_strip(self.area.rect(cx), &state.picks.list, pos);
                 if state.picks.other.is_some() || on_strip || (self.target_at(pos).is_some() && !self.on_last_pick(state, pos)) {
                     self.held = None;
                     return;
@@ -743,6 +751,20 @@ impl FabShapeHandles {
     /// A press where the last click picked, the pointer not moved off since (Edit shape mode).
     fn on_last_pick(&self, state: &AppState, pos: DVec2) -> bool {
         super::picks::active(state) && self.last_pick.is_some_and(|p| (pos - p).length() < 4.0)
+    }
+
+    /// A new command at a pick (Round) opens its value box by its handle, once: drag the handle
+    /// or type the value.
+    fn open_command_box(&mut self, cx: &mut Cx, scope: &mut Scope) {
+        let Some(state) = scope.data.get::<AppState>() else { return };
+        let Some(c) = state.params.command.as_ref().filter(|c| c.rev != self.command_rev) else { return };
+        if self.drag.is_some() || self.editing.is_some() { return; }
+        let (Some(i), Some(at)) = (Self::wanted(state), self.shapes.iter().find(|s| matches!(&s.target, Target::HandleGrip { key, .. } if *key == c.param.key)).map(|s| s.at)) else { return };
+        self.command_rev = c.rev;
+        self.editing = Some((c.param.key.clone(), i, c.object.clone(), at));
+        self.editor.set_value(cx, c.param.value.num().unwrap_or(0.0));
+        self.editor.begin_edit(cx);
+        self.draw_prim.redraw(cx);
     }
 
     pub(crate) fn handle_viewport_input(&mut self, cx: &mut Cx, input: &ViewportInput, state: &mut AppState) {
@@ -824,6 +846,7 @@ impl Widget for FabShapeHandles {
         if self.next_frame.is_event(event).is_some() {
             self.draw_prim.redraw(cx);
         }
+        self.open_command_box(cx, scope);
         let Some(state) = scope.data.get_mut::<AppState>() else { return };
         // A press held still in the Edit shape mode: Select Other at the pointer, and no click.
         if self.hold.is_event(event).is_some() {
@@ -831,6 +854,13 @@ impl Widget for FabShapeHandles {
                 let (from, dir, pixel) = self.pick_ray(cx, state, at);
                 cx.action(super::picks::PickAction::Other { from, dir, pixel, at, add });
             }
+        }
+        // A press on a grip while typing: the typing ends (what was typed and not entered goes)
+        // and the grip drags at once.
+        if self.editing.is_some() && matches!(event, Event::MouseDown(e) if e.button.is_primary() && self.target_at(e.abs).is_some()) {
+            cx.set_key_focus(Area::Empty);
+            self.editing = None;
+            self.draw_prim.redraw(cx);
         }
         // The typed value of a double-clicked handle.
         if let Some((key, part, object, _)) = self.editing.clone() {
@@ -841,8 +871,12 @@ impl Widget for FabShapeHandles {
             if let Some(v) = ended {
                 self.editing = None;
                 let Some(state) = scope.data.get::<AppState>() else { return };
-                if let Some(p) = state.params.part(part).and_then(|pp| pp.param(&key)) {
-                    Self::commit(cx, &object, &key, ParamValue::Num(clamp_value(p, v)));
+                // (a box left on the value it opened with commits nothing: a command's opens at a
+                // value below its range)
+                if let Some(p) = state.params.part(part).and_then(|pp| state.params.param_of(pp, &key)) {
+                    if state.params.shown_value(p).num().is_none_or(|was| (was - v).abs() > 1e-9) {
+                        Self::commit(cx, &object, &key, ParamValue::Num(clamp_value(p, v)));
+                    }
                 }
                 self.draw_prim.redraw(cx);
             } else if !self.editor.is_interacting() {
@@ -872,7 +906,7 @@ impl Widget for FabShapeHandles {
                 let Some(target) = self.target_at(fe.abs) else { return };
                 match target {
                     Target::Count { key, delta } => {
-                        if let Some(p) = pp.param(&key) {
+                        if let Some(p) = state.params.param_of(&pp, &key) {
                             if let ParamValue::Num(v) = p.value {
                                 let nv = clamp_value(p, v + delta);
                                 if nv != v {
@@ -882,7 +916,8 @@ impl Widget for FabShapeHandles {
                         }
                     }
                     Target::HandleGrip { key, grip } => {
-                        let Some(p) = pp.param(&key) else { return };
+                        let Some(p) = state.params.param_of(&pp, &key).cloned() else { return };
+                        let p = &p;
                         if fe.tap_count >= 2 && p.kind.is_numeric() {
                             // Type a value in.
                             let at = self.shapes.iter().find(|s| s.target == Target::HandleGrip { key: key.clone(), grip }).map(|s| s.at).unwrap_or(fe.abs);
@@ -915,7 +950,8 @@ impl Widget for FabShapeHandles {
             }
             Hit::FingerMove(fe) => {
                 let Some(mut drag) = self.drag.clone() else { return };
-                let Some(p) = pp.param(&drag.key) else { return };
+                let Some(p) = state.params.param_of(&pp, &drag.key).cloned() else { return };
+                let p = &p;
                 let Some(h) = &p.handle else { return };
                 let ptr = self.pointer(cx, state, fe.abs);
                 let view = Self::view_dir(state, self.pane);
@@ -1074,7 +1110,7 @@ impl Widget for FabShapeHandles {
                     None => None,
                 });
                 if let Some((key, grip, value, snapped)) = shown {
-                    if let Some(p) = pp.param(&key) {
+                    if let Some(p) = state.params.param_of(&pp, &key) {
                         let v = value.unwrap_or_else(|| state.params.shown_value(p));
                         let at = self.shapes.iter().find(|s| match &s.target {
                             Target::HandleGrip { key: k, grip: g } => *k == key && *g == grip,
@@ -1092,6 +1128,18 @@ impl Widget for FabShapeHandles {
                             self.label(cx, at, &text);
                         }
                     }
+                }
+            }
+        }
+        // a command at a pick (Round): what its value does, under its handle; its box opens once
+        if let Some(c) = &state.params.command {
+            if let Some(at) = self.shapes.iter().find(|s| matches!(&s.target, Target::HandleGrip { key, .. } if *key == c.param.key)).map(|s| s.at) {
+                // (a drag's value takes the pointer's label)
+                if self.drag.is_none() {
+                    self.label(cx, at + dvec2(0.0, 26.0), &c.says);
+                }
+                if c.rev != self.command_rev {
+                    self.next_frame = cx.new_next_frame();
                 }
             }
         }

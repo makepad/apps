@@ -212,6 +212,7 @@ impl App {
                 self.state.picks.lit = None;
             }
             self.picks = picks.clone();
+            self.round_picks(cx);
             self.chat.refresh();
             fab::ui::redraw(cx, &[ids!(tool_overlay), ids!(viewport)]);
             // a click on a draft that lost a selector names it again

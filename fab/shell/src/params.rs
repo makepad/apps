@@ -356,6 +356,24 @@ pub struct ParamState {
     /// A part's mass and balance while the panel's row for it is open or the AI read it: the
     /// panel's figures and the view's centre-of-mass marker, never shown otherwise.
     pub mass: Option<MassShown>,
+    /// A command's value at a pick (Round, Chamfer) while it lasts: its part's handles give way to
+    /// its handle.
+    pub command: Option<CommandView>,
+}
+
+/// A command's one number at a pick (Round, Chamfer): dragged at a handle there or typed in its
+/// box, shown as a parameter of the part it is on while the command lasts. Its key
+/// (`<instance>/@round`) is no site of the script: the app writes each value through the
+/// command's own change.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CommandView {
+    /// The printed object it is on (`instance/object`).
+    pub object: String,
+    pub param: ParamView,
+    /// What the value does, in words by the handle.
+    pub says: String,
+    /// Moves when a command starts: its box opens once.
+    pub rev: u64,
 }
 
 /// The centre-of-mass marker the view shows: the AI's read, or the panel's while its Mass and
@@ -538,6 +556,14 @@ impl ParamState {
         self.parts.get(index)
     }
 
+    /// Part `pp`'s parameter `key`, or the command's when it is on that part.
+    pub fn param_of<'a>(&'a self, pp: &'a PartParamsView, key: &str) -> Option<&'a ParamView> {
+        match &self.command {
+            Some(c) if c.param.key == key && c.object == pp.object => Some(&c.param),
+            _ => pp.param(key),
+        }
+    }
+
     /// A value is being edited, from its press or first keystroke until its rebuild is in.
     pub fn is_editing(&self) -> bool {
         self.input_active || self.dragging.is_some() || !self.pending.is_empty() || self.rebuilding.is_some()
@@ -617,6 +643,8 @@ pub enum ParamAction {
     Commit { object: String, key: String, value: ParamValue },
     /// A drag was cancelled: back to the committed plate.
     Cancel { object: String },
+    /// The command at a pick ends (Esc): its handle goes, its value as committed.
+    EndCommand,
     /// A feature of part `object` (`feature`, its `instance/solid`) moved, turned or scaled by
     /// the view's gizmo, from where the drag began: its placement in its script, shown live like
     /// a value while `done` is false, one undo step when let go.

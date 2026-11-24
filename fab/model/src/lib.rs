@@ -337,6 +337,7 @@ fn label_of(changes: &[Change]) -> String {
         Edit::Operand { solid, code } => format!("{solid} takes {code}"),
         Edit::Remove { solid } => format!("remove {solid}"),
         Edit::Rename { solid, to } => format!("rename {solid} to {to}"),
+        Edit::After { solid, .. } => format!("build on {solid}"),
         Edit::Move { solid, to } => format!("move {solid} to {to}"),
         Edit::RootArg { solid, name, .. } => format!("{solid} {name}"),
         Edit::Root { kind, solid, add } => format!("{}{kind} {solid}", if *add { "" } else { "un" }),
@@ -1499,7 +1500,7 @@ impl FabModel {
             match ch {
                 Change::Script { file, edit } => {
                     let solid = match edit {
-                        Edit::Field { solid, .. } | Edit::Unset { solid, .. } | Edit::Replace { solid, .. } | Edit::Operand { solid, .. } | Edit::Remove { solid } | Edit::RootArg { solid, .. } | Edit::Root { solid, .. } => Some(solid.clone()),
+                        Edit::Field { solid, .. } | Edit::Unset { solid, .. } | Edit::Replace { solid, .. } | Edit::Operand { solid, .. } | Edit::Remove { solid } | Edit::RootArg { solid, .. } | Edit::Root { solid, .. } | Edit::After { solid, .. } => Some(solid.clone()),
                         Edit::Rename { to, .. } => Some(to.clone()),
                         Edit::Set { site, .. } => Some(site.split('.').next().unwrap_or(site).to_string()),
                         _ => None,

@@ -439,9 +439,9 @@ impl ToolController for ToolSet {
 
                 match state.tool {
                     Tool::Select => {
-                        // A click on the pick kind filter's strip is the strip's: the part
-                        // under it stays picked.
-                        if crate::tools::picks::active(state) && crate::tools::picks::strip(input.rect).iter().any(|(r, _)| r.contains(pos)) {
+                        // A click on the pick kind filter's strip or a command's box is theirs:
+                        // the part under it stays picked.
+                        if crate::tools::picks::active(state) && crate::tools::picks::on_strip(input.rect, &state.picks.list, pos) {
                             return InputResponse::consumed();
                         }
                         if state.ui.lay_flat && !mods.shift {
@@ -563,6 +563,11 @@ impl ToolController for ToolSet {
                         }
                     }
                     KeyCode::Escape => {
+                        // a command at a pick (Round) ends first
+                        if state.params.command.is_some() {
+                            cx.action(crate::params::ParamAction::EndCommand);
+                            return InputResponse::consumed();
+                        }
                         if state.ui.lay_flat {
                             state.ui.lay_flat = false;
                             self.down = None;

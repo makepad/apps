@@ -289,6 +289,23 @@ fn edits_splice_exactly_the_bytes_they_change() {
     assert_eq!(removed, EDIT_SRC.replace("let a = m.box", "let c = m.box").replace("let b = m.cylinder({radius: 2mm height: 30mm})\nlet c = m.subtract(a, b)\n", ""));
     let renamed = edited(Edit::Rename { solid: "b".into(), to: "bore".into() }).unwrap();
     assert!(renamed.contains("let bore = m.cylinder") && renamed.contains("m.subtract(a, bore)"), "{renamed}");
+    let after = |solid: &str, code: &str| Edit::After { solid: solid.into(), code: code.into() };
+    let rounded = edited(after("c", "m.fillet(c, 1mm)")).unwrap();
+    assert_eq!(rounded, EDIT_SRC.replace("let c = m.subtract(a, b)\n", "let c_subtract = m.subtract(a, b)\nlet c = m.fillet(c_subtract, 1mm)\n"), "the code becomes c, right after what c was (now named by its kind), and d reads it");
+    let placed = edited(after("d", "m.fillet(d, 1mm)")).unwrap();
+    assert_eq!(placed, EDIT_SRC.replace("let d = m.fillet(c,", "let d_fillet = m.fillet(c,").replace("place(d,", "let d = m.fillet(d_fillet, 1mm)\nplace(d,"), "the placed part keeps its name");
+    let again = edit::apply(&eval(&placed).unwrap(), &after("d", "m.fillet(d, 2mm)")).unwrap();
+    assert!(again.contains("let d_fillet2 = m.fillet(d_fillet, 1mm)\nlet d = m.fillet(d_fillet2, 2mm)\nplace(d,"), "a taken name is numbered: {again}");
+    let p = eval(EDIT_SRC).unwrap();
+    for (id, code, why) in [("missing", "c", "top level"), ("h", "h", "no solid"), ("c", "m.fillet(", "`m.fillet(` does not parse")] {
+        let result = edit::apply(&p, &after(id, code));
+        assert!(result.as_ref().is_err_and(|e| e.contains(why)), "after({id}) with `{code}` should explain '{why}': {result:?}");
+    }
+    let src = "use mod.model.*\nuse mod.fab.*\nlet m = mod.model\nlet b = m.brep.box({size: [4mm 4mm 4mm]})\nlet f = m.brep.fillet(b, 0.5mm, {edges: m.edge(b.top, b.front)})\nplace(f)\nplace(b, name: \"block\")\nm.fixed(b)\nlet b = b\nplace(b)\n";
+    let out = edit::apply(&eval(src).unwrap(), &after("b", "m.brep.fillet(b, 1mm, {edges: m.edge(b.bottom, b.back)})")).unwrap();
+    assert!(out.contains("let b_box = m.brep.box({size: [4mm 4mm 4mm]})\nlet b = m.brep.fillet(b_box, 1mm, {edges: m.edge(b_box.bottom, b_box.back)})\nlet f = m.brep.fillet(b, 0.5mm, {edges: m.edge(b_box.top, b_box.front)})"), "the code reads what b was, the later plain read reads b, the face names follow the box: {out}");
+    assert!(out.ends_with("place(b, name: \"block\")\nm.fixed(b)\nlet b = b\nplace(b)\n"), "the roots and a shadowing let keep reading b: {out}");
+    eval(&out).expect("the edited program with renamed face names evaluates");
     let at = edited(Edit::RootArg { kind: "place".into(), solid: "d".into(), name: "at".into(), code: Some("[30mm, 40mm]".into()) }).unwrap();
     assert!(at.ends_with("place(d, at: [30mm, 40mm])\n"), "{at}");
     let fil = edited(Edit::RootArg { kind: "place".into(), solid: "d".into(), name: "filament".into(), code: Some("2".into()) }).unwrap();

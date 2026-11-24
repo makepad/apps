@@ -1999,14 +1999,66 @@ pub fn is_helical(c: &Compiled, instance: &str, solid: &str) -> bool {
 /// nothing committed): what a ghost builds while the parameter moves.
 pub fn with_value(c: &Compiled, parts: &[PartParams], key: &str, value: &PValue) -> Result<Script, String> {
     let (inst, _) = split_id(key).and_then(|(i, site)| Some((c.instance(i)?, site))).ok_or_else(|| format!("no instance for '{key}'"))?;
+    with_change(inst, &edit(c, parts, key, value)?)
+}
+
+/// Instance `inst`'s script with one value change made, compiled (nothing evaluated, nothing
+/// committed): a parameter pinned at its value, or one edit of its source.
+pub fn with_change(inst: &Instance, change: &Change) -> Result<Script, String> {
     let s = &inst.script;
-    match edit(c, parts, key, value)? {
+    match change {
         Change::Param { name, value, .. } => compile_pinned(s, s.source(), value.map(|v| (name.as_str(), v))),
         Change::Script { edit, .. } => {
-            let source = makepad_model_script::lang::edit::apply(&s.program, &edit)?;
+            let source = makepad_model_script::lang::edit::apply(&s.program, edit)?;
             compile_pinned(s, &source, None)
         }
         _ => Err("not a parameter".into()),
+    }
+}
+
+/// Where a [`Template`]'s code takes its value.
+pub const AT_VALUE: &str = "%value%";
+
+/// How a command writes the one number it drags (a round on a pick): at each value the change
+/// its commit makes, which a preview builds without committing. A number the script already
+/// holds is set where it is; one it does not hold yet comes with the code that writes it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Template {
+    pub file: String,
+    pub kind: Kind,
+    pub writes: Writes,
+}
+
+/// What a [`Template`] changes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Writes {
+    /// A value site of the script, as `fab.params` keys it without its instance
+    /// (`joined.radius`, `body.radius`).
+    Set { site: String },
+    /// A declared parameter of `instance`.
+    Param { instance: String, name: String },
+    /// One field of a solid's call written or added (`radius:` on a box that had none).
+    Field { solid: String, field: String },
+    /// A solid's code replaced by `code` ([`AT_VALUE`] where the value goes): a hard union
+    /// rewritten as its blend.
+    Replace { solid: String, code: String },
+    /// `code`, written on `solid`, becomes `solid` ([`Edit::After`]): a fillet of a body's picked
+    /// edges, the part keeping its name.
+    After { solid: String, code: String },
+}
+
+impl Template {
+    /// The change that writes `v` (display units: millimetres for a length).
+    pub fn change(&self, v: f64) -> Change {
+        let text = fresh(self.kind, v);
+        let script = |edit: Edit| Change::Script { file: self.file.clone(), edit };
+        match &self.writes {
+            Writes::Set { site } => script(Edit::Set { site: site.clone(), value: text }),
+            Writes::Param { instance, name } => Change::Param { instance: instance.clone(), name: name.clone(), value: Some(script_value(self.kind, v)) },
+            Writes::Field { solid, field } => script(Edit::Field { solid: solid.clone(), field: field.clone(), code: text }),
+            Writes::Replace { solid, code } => script(Edit::Replace { solid: solid.clone(), code: code.replace(AT_VALUE, &text) }),
+            Writes::After { solid, code } => script(Edit::After { solid: solid.clone(), code: code.replace(AT_VALUE, &text) }),
+        }
     }
 }
 

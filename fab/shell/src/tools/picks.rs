@@ -192,6 +192,32 @@ pub fn strip(view: Rect) -> Vec<(Rect, PickKind)> {
         .collect()
 }
 
+/// Whether `pos` is on the kind filter's strip or a command's box: a press there is theirs, not
+/// the view's.
+pub fn on_strip(view: Rect, picks: &[PickView], pos: DVec2) -> bool {
+    strip(view).iter().any(|(r, _)| r.contains(pos)) || commands(view, picks).iter().any(|(r, ..)| r.contains(pos))
+}
+
+/// The commands that act on the picks there are, right of the kind filter's strip: each one's box
+/// and its palette command. Round for an exact part's edges or chains, a crease or an edit's
+/// edges; Chamfer for exact edges alone.
+pub fn commands(view: Rect, picks: &[PickView]) -> Vec<(Rect, &'static str, &'static str)> {
+    let exact = picks.iter().any(|p| p.kind == "edge" || p.kind == "chain");
+    let field = picks.iter().any(|p| p.kind == "crease" || p.kind == "edges");
+    let mut x = strip(view).last().map_or(view.pos.x + 104.0, |(r, _)| r.pos.x + r.size.x + 16.0);
+    let y = view.pos.y + view.size.y - 36.0;
+    [("Round", "round", exact || field), ("Chamfer", "chamfer", exact)]
+        .into_iter()
+        .filter(|(.., on)| *on)
+        .map(|(label, command, _)| {
+            let w = label.len() as f64 * 6.5 + 18.0;
+            let r = Rect { pos: dvec2(x, y), size: dvec2(w, 22.0) };
+            x += w + 4.0;
+            (r, label, command)
+        })
+        .collect()
+}
+
 /// Picks are made in the Edit shape mode of the Select tool, in Design.
 pub fn active(state: &AppState) -> bool {
     state.ui.gizmo == GizmoMode::Shape && state.tool == Tool::Select && state.ui.in_mode(PlateMode::Design)

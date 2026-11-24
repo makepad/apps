@@ -2391,6 +2391,17 @@ impl ElecHost {
                 self.pool_read(cx, held.call, move || fab_elec_host::edit_actions::check_list(&snap, &held.args).map_err(|diag| diag.message));
                 continue;
             }
+            // The requirements, held against what the design and its checks measure.
+            if next.name == fab_elec_host::req_actions::REQ_LIST.name {
+                let held = self.held_calls.pop_front().expect("a front call");
+                let snap = snap.clone();
+                self.pool_read(cx, held.call, move || {
+                    use fab_elec_host::req_actions::{design_facts, req_list};
+                    let docs = snap.docs.clone().unwrap_or_default();
+                    req_list(&docs, &design_facts(&snap), &held.args).map_err(|diag| diag.message)
+                });
+                continue;
+            }
             // The Library panel's entries.
             if next.name == fab_elec_host::sheet_actions::LIBRARY_LIST.name {
                 let held = self.held_calls.pop_front().expect("a front call");
@@ -2436,10 +2447,11 @@ impl ElecHost {
     }
 
     /// Start a text call's check on the pool (`fab.elec_text`): its document by name, at the
-    /// revision it read: firmware, circuit, blocks, bench or part. The change is found in that revision's
-    /// text. A firmware document's new text is compiled as the running bench builds it; with
-    /// nothing here to build it, it is committed unchecked and the answer says so. Any other goes
-    /// to the engine to be evaluated first, and only text that adds no mistake is committed.
+    /// revision it read: firmware, circuit, blocks, bench, part or requirements. The change is found
+    /// in that revision's text. A firmware document's new text is compiled as the running bench
+    /// builds it; with nothing here to build it, it is committed unchecked and the answer says so.
+    /// A requirements document's is read, refused when it adds a mistake, and never evaluated. Any
+    /// other goes to the engine to be evaluated first, and only text that adds no mistake is committed.
     /// `release_calls` sends it on. O(documents) on the UI thread.
     fn text_call(&mut self, cx: &mut Cx, held: ActionCall, snap: &DesignSnapshot) {
         use fab_elec_host::doc_actions::{find_doc, find_edits, kind_word};
@@ -2454,9 +2466,9 @@ impl ElecHost {
         use fab_elec_lang::DocKind;
         let kind = DocKind::of_name(&doc.name);
         let evaluate = match kind {
-            Some(DocKind::Firmware) => false,
+            Some(DocKind::Firmware | DocKind::Requirements) => false,
             Some(DocKind::Circuit | DocKind::Blocks | DocKind::Bench | DocKind::Part) => true,
-            _ => return self.answer(held.call, Err(format!("{} is a {} document: fab.elec_text changes firmware, circuit, blocks, bench and part documents; fab.elec_edit's actions change the rest",
+            _ => return self.answer(held.call, Err(format!("{} is a {} document: fab.elec_text changes firmware, circuit, blocks, bench, part and requirements documents; fab.elec_edit's actions change the rest",
                 doc.name, kind_word(&doc.name)))),
         };
         if doc.rev != ask.rev {
@@ -2464,11 +2476,15 @@ impl ElecHost {
         }
         let checks = held.call.is_some() && matches!(held.by, By::Ai { .. })
             && matches!(kind, Some(DocKind::Circuit | DocKind::Blocks | DocKind::Part));
-        let check = (!evaluate).then(|| self.firmware.check_input(&doc.name));
+        let check = (kind == Some(DocKind::Firmware)).then(|| self.firmware.check_input(&doc.name));
+        let requirements = kind == Some(DocKind::Requirements);
         let (name, rev, base) = (doc.name.clone(), doc.rev, doc.text.clone());
         let job = move || -> Result<TextChecked, String> {
             let refuse = |why: String| format!("{{error: {}}}", fab_ai::out::quote(&why));
             let found = find_edits(&base, &ask.change).map_err(refuse)?;
+            if requirements {
+                fab_elec_host::req_actions::check_text(doc.doc, &name, &base, &found.text).map_err(refuse)?;
+            }
             let compiled = match check {
                 None => Ok(()),
                 Some(Ok(mut input)) => {

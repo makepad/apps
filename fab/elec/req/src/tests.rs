@@ -91,8 +91,11 @@ fn facts() -> Facts {
             }),
         }],
         print: Some(PrintFacts { current: true, at: 9.0, seconds: 4.0 * 3600.0 + 12.0 * 60.0, grams: 38.5 }),
+        producers: EVERY_PRODUCER,
     }
 }
+
+const EVERY_PRODUCER: Producers = Producers { cases: true, benches: true, print: true };
 
 #[test]
 fn judges_pass_fail_unknown_waived_and_stale() {
@@ -131,7 +134,14 @@ fn judges_pass_fail_unknown_waived_and_stale() {
     }
     assert!(matches!(&empty.row("fits a 60 x 40 case").unwrap().status, Status::Unknown(why) if why.contains("no unit named \"ledctl\"")), "says the unit is missing");
     assert!(matches!(&empty.row("LEDs light").unwrap().status, Status::Unknown(why) if why.contains("no bench named")), "says the bench is missing");
-    assert!(matches!(&empty.row("under 40 g of filament").unwrap().status, Status::Unknown(why) if why.contains("slice")), "says to slice");
+    assert!(matches!(&empty.row("under 40 g of filament").unwrap().status, Status::Unknown(why) if why == "the slice estimate is not read here"),
+        "a host without the slicer says so, never \"not sliced\"");
+    let unread = Facts { producers: Producers::default(), ..facts() };
+    for (name, why) in [("sits in its case", "the case checks are not read here"), ("LEDs light", "Check bench results are not read here")] {
+        assert!(matches!(&judge(&docs, &unread).row(name).unwrap().status, Status::Unknown(w) if w == why), "{name}: a producer this host does not read answers {why:?}");
+    }
+    let unsliced = judge(&docs, &Facts { producers: EVERY_PRODUCER, ..Facts::default() });
+    assert!(matches!(&unsliced.row("under 40 g of filament").unwrap().status, Status::Unknown(why) if why.contains("not sliced yet")), "with the slicer and no slice, says to slice");
     assert!(!empty.met());
 
     // Checks still running: their rows are unknown and stale; a fixed DRC then passes.

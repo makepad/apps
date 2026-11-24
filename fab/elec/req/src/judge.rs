@@ -19,6 +19,18 @@ pub struct Facts {
     pub benches: Vec<BenchFacts>,
     /// The slice estimate; None before the plate was sliced.
     pub print: Option<PrintFacts>,
+    /// Which producers outside the design this host reads.
+    pub producers: Producers,
+}
+
+/// Which of the producers that run outside the design the host reads: the case checks, the
+/// bench's counted check, the slice estimate. A requirement on one it does not read answers
+/// unknown, "not read here", never "not run" (a host without the app's case, bench or slicer).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Producers {
+    pub cases: bool,
+    pub benches: bool,
+    pub print: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -370,6 +382,9 @@ fn measure(m: &Measure, facts: &Facts) -> Measured {
             if let Err(why) = board(facts, u) {
                 return Measured::unknown(why, "case checks", Focus::Case(u.clone()));
             }
+            if !facts.producers.cases {
+                return Measured::unknown("the case checks are not read here", "case checks", Focus::Case(u.clone()));
+            }
             match facts.cases.iter().find(|c| c.unit == *u).filter(|c| c.has_case) {
                 None => Measured::unknown(format!("{u} has no case on this plate"), "case checks", Focus::Case(u.clone())),
                 Some(c) => {
@@ -392,6 +407,9 @@ fn measure(m: &Measure, facts: &Facts) -> Measured {
                 let why = if names.is_empty() { format!("the design has no bench named {b:?}: it has none") } else { format!("the design has no bench named {b:?}; it has {}", names.join(", ")) };
                 return Measured::unknown(why, "Check bench", focus);
             };
+            if !facts.producers.benches {
+                return Measured::unknown("Check bench results are not read here", "Check bench", focus);
+            }
             let Some(run) = &bench.run else { return Measured::unknown(format!("not checked yet: run Check bench on {b}"), "Check bench", focus) };
             let got = match m {
                 Measure::BenchExpect { expect, .. } => match run.outcomes.iter().find(|o| o.name == *expect) {
@@ -418,6 +436,9 @@ fn measure(m: &Measure, facts: &Facts) -> Measured {
             out
         }
         Measure::PrintTime | Measure::PrintFilament => {
+            if !facts.producers.print {
+                return Measured::unknown("the slice estimate is not read here", "slice", Focus::Print);
+            }
             let Some(p) = &facts.print else { return Measured::unknown("not sliced yet: slice the plate to measure", "slice", Focus::Print) };
             let v = if *m == Measure::PrintTime { p.seconds } else { p.grams };
             let mut out = Measured::new(Got::Value(Value::Scalar(v)), "slice", Focus::Print);

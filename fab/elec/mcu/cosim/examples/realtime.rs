@@ -70,7 +70,8 @@
 //! `ELEC_RATE` picks the run's Hz; `ELEC_HELPERS=0` steps it whole (default: in rounds on the
 //! host's pool, `ELEC_HELPERS=host`).
 //! `ELEC_STEPS_A_PERIOD=<n>` caps a Fast board step at 1/n of its sample period for n >= 2,
-//! keeping its sample rate and noise spacing.
+//! keeping its sample rate and noise spacing; its rounds keep the plan made at the shipping step,
+//! so bar A's split at the quarter step plays the plan that ships.
 //! `board <secs> <res us,..> snapshot` takes a snapshot of the
 //! run (`LiveSim::snapshot`) at each return from `advance` and prints what one costs: microseconds and
 //! the bytes it allocates (counted by the example's allocator), and a restore's microseconds.
@@ -2249,9 +2250,13 @@ fn drum(secs: f64, run: DrumRun<'_>) -> (Rec, Vec<String>) {
     // drum16 has an audio output: the host's default rate for it
     let sample_rate = drum_rate(reference);
     let mut max_step = defaults.max_step;
+    // the step the plan is made at: the shipping step (`LiveSim::step_cap` at the default bound)
+    // when `ELEC_STEPS_A_PERIOD` steps finer, the run's own step otherwise
+    let mut plan_step = None;
     if res > 0.0 && sample_rate.is_finite() && sample_rate > 0.0 {
         if let Some(n) = std::env::var("ELEC_STEPS_A_PERIOD").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n >= 2) {
             max_step = max_step.min(1.0 / (sample_rate * n as f64));
+            plan_step = Some(defaults.max_step.min(1.0 / sample_rate));
         }
     }
     let spec = LiveSpec {
@@ -2270,7 +2275,11 @@ fn drum(secs: f64, run: DrumRun<'_>) -> (Rec, Vec<String>) {
         print!("{}", plan.report());
     }
     let max_step = sim.step_cap();
+    let plan_step = plan_step.unwrap_or(max_step);
     println!("  sample rate {:.1} kHz: steps of at most {:.2} us", sim.sample_rate() / 1e3, max_step * 1e6);
+    if plan_step != max_step && rounds.is_some() {
+        println!("  planned at the shipping step, {:.2} us: the rounds play the plan that ships", plan_step * 1e6);
+    }
     sim.attach(Some(device));
     // `ELEC_HELPERS=host`: in rounds on the host's pool, a run's work where the host's live bench
     // puts it (`host_pool`); the planner's work goes to its background jobs too
@@ -2392,7 +2401,7 @@ fn drum(secs: f64, run: DrumRun<'_>) -> (Rec, Vec<String>) {
                 let (born, to) = entry.split_once('>').unwrap_or((entry, entry));
                 Land { born: born.to_string(), to: to.to_string() }
             }).collect()).unwrap_or_default();
-            sim.set_planner(Some(Box::new(Declared { fmax: 0.5 / max_step, band, never_cut: Vec::new(), land, round: sim.round_len(), only: declared.clone(), handovers: handovers.clone(), states: plan_states(), pool: plan_pool.clone(), carry: std::env::var_os("ELEC_CARRY").is_some() && !carry_source }))).unwrap_or_else(|d| panic!("the round plan installs: {d}"));
+            sim.set_planner(Some(Box::new(Declared { fmax: 0.5 / plan_step, band, never_cut: Vec::new(), land, round: sim.round_len(), only: declared.clone(), handovers: handovers.clone(), states: plan_states(), pool: plan_pool.clone(), carry: std::env::var_os("ELEC_CARRY").is_some() && !carry_source }))).unwrap_or_else(|d| panic!("the round plan installs: {d}"));
             // A synchronous first plan is already in rounds. Only a deferred plan calls started.
             if take && sim.block_work().is_some() {
                 sink.started();

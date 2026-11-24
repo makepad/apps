@@ -215,15 +215,28 @@ fn writes_each_statement_as_one_edit() {
     assert_eq!(removed.requirements.len(), ledctl.requirements.len() - 1, "one requirement goes");
     assert!(write::remove(LEDCTL, &ledctl, "fits a 6 x 4 case").unwrap_err().contains("\"fits a 60 x 40 case\""), "an unknown name lists the names there are");
 
-    let waived = doc(&write::waive(LEDCTL, &ledctl, "LEDs light", "the bench is not wired yet").unwrap());
+    let waived = doc(&write::waive(LEDCTL, &ledctl, "LEDs light", "the bench is not wired yet", false).unwrap());
     assert_eq!(waived.waivers.iter().map(|w| (w.name.as_str(), w.reason.as_str())).collect::<Vec<_>>(),
         [("prints in 3 hours", "first prototype: time is no concern"), ("LEDs light", "the bench is not wired yet")], "a new waiver goes at the end");
-    let rewaived = doc(&write::waive(LEDCTL, &ledctl, "prints in 3 hours", "a slow printer is fine").unwrap());
+    let rewaived = doc(&write::waive(LEDCTL, &ledctl, "prints in 3 hours", "a slow printer is fine", false).unwrap());
     assert_eq!(rewaived.waivers.len(), 1, "a second waiver of the same requirement replaces its reason");
     assert_eq!(rewaived.waivers[0].reason, "a slow printer is fine");
-    assert!(write::waive(LEDCTL, &ledctl, "LEDs light", "  ").unwrap_err().starts_with("reason:"), "a waiver needs a reason");
+    assert!(write::waive(LEDCTL, &ledctl, "LEDs light", "  ", false).unwrap_err().starts_with("reason:"), "a waiver needs a reason");
 
     let unwaived = write::unwaive(LEDCTL, &ledctl, "prints in 3 hours").unwrap();
     assert!(doc(&unwaived).waivers.is_empty() && !unwaived.contains("waive("), "unwaive removes the statement and its line");
     assert!(write::unwaive(LEDCTL, &ledctl, "two layers").unwrap_err().contains("not waived"), "only a waived requirement unwaives");
+
+    // The AI proposes a waiver; only the person's own waive waives.
+    let proposed_text = write::waive(LEDCTL, &ledctl, "DRC clean", "routing comes next", true).unwrap();
+    assert!(proposed_text.ends_with("propose_waiver(\"DRC clean\", \"routing comes next\")\n"), "the AI's waiver is a proposal: {proposed_text}");
+    let proposed = doc(&proposed_text);
+    let judged = judge(std::slice::from_ref(&proposed), &facts());
+    let row = judged.row("DRC clean").unwrap();
+    assert!(!matches!(row.status, Status::Waived { .. }) && row.proposed.as_deref() == Some("routing comes next") && judged.proposed == 1,
+        "a proposal waives nothing; the row carries it: {row:?}");
+    let accepted = doc(&write::waive(&proposed_text, &proposed, "DRC clean", "routing comes next", false).unwrap());
+    assert_eq!(accepted.waivers.iter().filter(|w| w.name == "DRC clean").map(|w| w.proposed).collect::<Vec<_>>(), [false], "the person's waive takes the proposal's place");
+    assert_eq!(write::unwaive(&proposed_text, &proposed, "DRC clean").unwrap(), LEDCTL, "declining takes the proposal out");
+    assert!(write::waive(LEDCTL, &ledctl, "prints in 3 hours", "faster", true).unwrap_err().contains("the person waived"), "the AI proposes nothing over the person's waiver");
 }

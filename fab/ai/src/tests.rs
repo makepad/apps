@@ -1425,6 +1425,11 @@ fn holes_and_shells_from_picks() {
     assert!(r.ok && src(&s).contains("m.brep.shell(b_box, 3mm, {open: b_box.top})") && src(&s).matches("m.brep.shell(").count() == 1, "one shell, its wall 3 mm: {}\n{}", r.text, src(&s));
     let v = body(&mut s, "cut/b").measure.volume;
     assert!((24000.0 - 34.0 * 17.0 * 24.0 - v).abs() < 1.0, "walls of 3 mm: {v}");
+    // A wall written by hand that the part has no room for (12 mm in a cup of radius 10): refused
+    // in words, nothing committed.
+    let h = head(&s);
+    let r = s.call("apply", &args(&format!(r#"{{"request_id":"cup","expected":"{h}","script":"cut.cad.splash","edits":"let cup = m.brep.cylinder({{radius: 10mm height: 20mm at: [0 0 60mm]}})\nlet mug = m.brep.shell(cup, 12mm, {{open: cup.top}})\nobject(mug)"}}"#)), None);
+    assert!(!r.ok && r.text.contains("a wall of 12 mm") && head(&s) == h, "a hand-written wall thicker than the part is refused in words: {}", r.text);
     // leg2's top is named as leg1's (the same box twice): an edit by that name could land on
     // leg1, so none is made.
     let r = s.call("select", &args(r#"{"set":[{"solid":"cut/legs","select":"leg1.top","at":[20,5,0]},{"solid":"cut/legs","select":"m.edge(leg1.top, leg1.front)"}]}"#), None);

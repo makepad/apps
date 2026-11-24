@@ -11,9 +11,15 @@
 //! new statement drags that statement's own value; a pull is planned again where its face is now
 //! (its value the face's travel from there). Esc ends it.
 //!
+//! The kernel's verdict is the drag's stop, as for a part's value ([`fab::params::DragCap`]): past
+//! a value whose draft was refused the drag holds at the last that built, and the values between
+//! are tried; a value let go before its draft said is committed by the worker, or, refused, the
+//! nearest that builds ([`model_host::Job::Command`]), and the view says where it was held.
+//!
 //! Cost: nothing at rest; per drag step one change written and the existing preview or live
 //! compile; the command's handle is one more parameter drawn. The plan is one worker call when the
-//! command starts.
+//! command starts. A refused value costs its draft and up to a dozen more on the worker (the
+//! search halves the span to the value's precision); the UI thread does no more.
 
 use super::*;
 use fab_ai::round::Op;
@@ -120,7 +126,7 @@ impl App {
             site: None,
             setting: None,
         };
-        self.state.params.command = Some(fab::params::CommandView { object: p.object.clone(), param, says: p.says.clone(), rev: self.round_rev });
+        self.state.params.command = Some(fab::params::CommandView { object: p.object.clone(), param, says: p.says.replace('`', ""), rev: self.round_rev });
         cx.redraw_all();
     }
 
@@ -131,6 +137,9 @@ impl App {
         }
         self.round_ask = None;
         if let Some(r) = self.round.take() {
+            if self.drag_cap.as_ref().is_some_and(|c| c.key() == r.key) {
+                self.forget_drag();
+            }
             self.state.params.pending.retain(|(k, _)| *k != r.key);
             if self.state.params.dragging.as_ref().is_some_and(|(k, _)| *k == r.key) {
                 self.state.params.dragging = None;
@@ -158,7 +167,21 @@ impl App {
             P::Preview { object, key, value } if *key == r.key => {
                 let Some(v) = value.num() else { return true };
                 let mut changes = r.plan.template.changes(v);
+                let start = fab::params::ParamValue::Num(r.plan.value);
                 let key = key.clone();
+                // The drag learns how far the command builds, as a part's value's drag does: past a
+                // value the kernel refused it holds at the last that built, and the values between
+                // are tried (`cap_step`), so it stops where the kernel says, on any part.
+                if self.drag_cap.as_ref().is_none_or(|c| c.key() != key.as_str()) {
+                    self.forget_drag();
+                    self.shown_ok = Some((key.clone(), start.clone()));
+                    self.drag_cap = Some(fab::params::DragCap::new(&key, &start));
+                }
+                if let Some(hold) = self.drag_cap.as_ref().and_then(|c| c.blocked(value)) {
+                    self.state.params.cap(&key, hold, Cx::time_now(), true);
+                    cx.redraw_all();
+                    return true;
+                }
                 self.state.params.dragging = Some((key.clone(), value.clone()));
                 live_slice::set_drag_live(true);
                 self.state.params.set_pending(&key, value.clone());
@@ -174,7 +197,19 @@ impl App {
                 true
             }
             P::Commit { object, key, value } if *key == r.key => {
-                let Some(v) = value.num() else { return true };
+                let Some(mut v) = value.num() else { return true };
+                // let go past where the drag found the kernel's stop: the last value that built
+                let cap = self.drag_cap.take().filter(|c| c.key() == key.as_str());
+                if let Some(hold) = cap.as_ref().and_then(|c| c.blocked(value)).and_then(|h| h.num()) {
+                    v = hold;
+                }
+                // let go before its draft said: refused, the worker searches back toward the
+                // nearest value the drag saw build (or where the model is) for the kernel's stop
+                let good = cap.as_ref().and_then(|c| c.hold_for(value).num()).unwrap_or(r.plan.value);
+                let (from, template) = (r.plan.value, r.plan.template.clone());
+                let decimals = fab::params::precision(if r.plan.template.kind == fab_model::params::Kind::Radius { fab::params::ParamKind::Radius } else { fab::params::ParamKind::Length }, r.plan.step);
+                self.held = None;
+                self.shown_ok = None;
                 let key = key.clone();
                 self.state.params.dragging = None;
                 live_slice::set_drag_live(false);
@@ -186,6 +221,7 @@ impl App {
                     return true;
                 }
                 let changes = r.plan.template.changes(v);
+                let value = &fab::params::ParamValue::Num(v);
                 self.state.params.set_pending(&key, value.clone());
                 let field = self.field_drawn(object) && changes.len() == 1;
                 if field {
@@ -197,7 +233,7 @@ impl App {
                 self.preview_asks.clear();
                 let Some(host) = &mut self.host else { return true };
                 self.preview_floor = host.cancel_preview();
-                let id = host.edit(changes);
+                let id = if field { host.edit(changes) } else { host.command(template, v, from, good, decimals) };
                 if let Some(r) = &mut self.round {
                     r.commit = Some((id, v));
                 }
@@ -208,12 +244,26 @@ impl App {
         }
     }
 
+    /// The changes the command's value `v` writes, when `key` is its handle's: a drag's probe of
+    /// the values between one that built and one that did not builds them as its draft.
+    pub(super) fn round_changes(&self, key: &str, v: f64) -> Option<Vec<fab_model::Change>> {
+        self.round.as_ref().filter(|r| r.key == key).map(|r| r.plan.template.changes(v))
+    }
+
+    /// The command's parameter as its handle shows it, when `key` is its handle's.
+    pub(super) fn round_param_view(&self, key: &str) -> Option<&fab::params::ParamView> {
+        self.state.params.command.as_ref().map(|c| &c.param).filter(|p| p.key == key)
+    }
+
     /// A worker job ended: the command's commit, when it is that. Committed, the value is the
     /// script's own (a new statement's radius drags from here); refused, the view says why.
     pub(super) fn round_done(&mut self, cx: &mut Cx, done: &model_host::Done) {
         let Some(r) = &mut self.round else { return };
         let Some((_, v)) = r.commit.filter(|(id, _)| *id == done.id) else { return };
         r.commit = None;
+        // refused where it was let go, committed where the kernel stops: that value, and why
+        let held = done.capped.as_ref().and_then(|(c, why)| Some((c.num()?, why.clone())));
+        let v = held.as_ref().map_or(v, |(c, _)| *c);
         let key = r.key.clone();
         self.state.params.pending.retain(|(k, _)| *k != key);
         if done.ok {
@@ -233,6 +283,8 @@ impl App {
                     self.round_ask = Some((host.round_plan(picks, Op::Pull), Op::Pull));
                 }
             }
+            // (said with the plate it built, which stands its own notice first)
+            self.round_said = held.map(|(c, why)| format!("{} capped at {} mm: {}", r.plan.label, c, fab::params::round_numbers(&fab::params::failure_reason(&model_host::reason(&why)), 1)));
             self.state.ui.notices.clear(NoticeView::Plate);
         } else {
             self.state.ui.notices.say(NoticeView::Plate, format!("{} not committed: {}", r.plan.label, model_host::reason(&done.text)));

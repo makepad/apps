@@ -2555,6 +2555,22 @@ impl ElecHost {
                 self.text_call(cx, held, &snap);
                 continue;
             }
+            // A requirement's add, remove, waive or unwaive: its document's new text, sent on as
+            // that document's text step (one undo step; refused when it adds a mistake).
+            // O(requirements text) here.
+            if fab_elec_host::req_actions::is_req_edit(next.name) {
+                let mut held = self.held_calls.pop_front().expect("a front call");
+                let docs = snap.docs.clone().unwrap_or_default();
+                match fab_elec_host::req_actions::req_edit(&docs, held.name, &held.args) {
+                    Ok((doc, rev, text)) => {
+                        held.text = Some(TextAsk { doc, rev, change: fab_elec_host::doc_actions::TextChange::Whole(text) });
+                        let snap = snap.clone();
+                        self.text_call(cx, held, &snap);
+                    }
+                    Err(why) => self.answer(held.call, Err(why)),
+                }
+                continue;
+            }
             let checks = next.call.is_some() && matches!(next.by, By::Ai { .. })
                 && fab_elec_design::action::find(next.name).is_some_and(|def| def.answers_checks());
             if checks && !self.checks_quiet(snap) {

@@ -66,6 +66,7 @@ fab-elec-mcu-s3       = { path = "fab/elec/mcu/s3" }
 fab-elec-mcu-xtensa   = { path = "fab/elec/mcu/xtensa" }
 fab-elec-mech         = { path = "fab/elec/mech" }
 fab-elec-parts        = { path = "fab/elec/parts" }
+fab-elec-req          = { path = "fab/elec/req" }
 fab-elec-route        = { path = "fab/elec/route" }
 fab-elec-sim          = { path = "fab/elec/sim" }
 fab-elec-simhost      = { path = "fab/elec/simhost" }

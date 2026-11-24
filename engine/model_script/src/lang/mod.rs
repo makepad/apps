@@ -1091,6 +1091,31 @@ impl<'o> Fields<'o> {
     }
 }
 
+/// Express a selector on a placed body in the names its input carries before placement.
+fn face_before_place(name: &mut FaceName, placed: &csg_graph::Key, input: &csg_graph::Key) {
+    if name.origin == *placed {
+        name.origin = *input;
+    }
+    match &mut name.role {
+        Role::Blend(a, b) => {
+            face_before_place(a, placed, input);
+            face_before_place(b, placed, input);
+            if a > b {
+                std::mem::swap(a, b);
+            }
+        }
+        Role::Corner(faces) => {
+            for face in faces.iter_mut() {
+                face_before_place(face, placed, input);
+            }
+            faces.sort();
+            faces.dedup();
+        }
+        Role::Inner(Some(face)) => face_before_place(face, placed, input),
+        Role::Named(_) | Role::Side(_) | Role::Inner(None) => {}
+    }
+}
+
 /// A mirror plane by its choice name: `xz` flips Y, `xy` flips Z, anything else (`yz`) X.
 fn mirror_plane(name: &str) -> MirrorPlane {
     match name {
@@ -1608,18 +1633,21 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
                 let depth = f.opt_len("depth")?;
                 let at = f.points3("at")?;
                 if exact {
-                    let on = f.get("on").map(|v| self.selector_face(&f, "on", v)).transpose()?;
-                    let hole = BrepOp::Hole { kind, diameter, depth, at, dir, on };
+                    let mut on = f.get("on").map(|v| self.selector_face(&f, "on", v)).transpose()?;
+                    let hole = |on| BrepOp::Hole { kind, diameter, depth, at, dir, on };
                     // A placed body is drilled in its own frame, before its placement: its holes'
                     // points are the body's and move with it.
                     match &self.graph.node(source).op {
                         Op::Brep { op: BrepOp::Place { at: moved, rotate, scale }, inputs } if inputs.len() == 1 => {
                             let (placed, inner) = (BrepOp::Place { at: *moved, rotate: *rotate, scale: *scale }, inputs[0]);
-                            let drilled = self.skipped(id, hole, inner);
+                            if let Some(face) = &mut on {
+                                face_before_place(face, &self.graph.node(source).key, &self.graph.node(inner).key);
+                            }
+                            let drilled = self.skipped(id, hole(on), inner);
                             let drilled = self.push(&f, drilled)?;
                             Op::Brep { op: placed, inputs: vec![drilled] }
                         }
-                        _ => self.skipped(id, hole, source),
+                        _ => self.skipped(id, hole(on), source),
                     }
                 } else {
                     Op::Hole { source, kind, diameter, depth, at, dir: dir.unwrap_or([0.0, -1.0, 0.0]) }
@@ -2752,9 +2780,6 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
         })
     }
 
-    /// A face named in the script (`b.top`, `r.face(m.edge(b.top, b.front))`, `s.inner()`) as the
-    /// exact engine names it: the step of the part it is of (its builder's, through a placement)
-    /// and its role there.
     /// A B-rep step's op, or (its solid skipped, [`evaluate_skipping`]) its input as it is.
     fn skipped(&self, id: &str, op: BrepOp, source: NodeId) -> Op {
         let op = if self.skip.iter().any(|s| s == id) { BrepOp::Place { at: [0.0; 3], rotate: [0.0; 3], scale: [1.0; 3] } } else { op };
@@ -2779,6 +2804,7 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
         Ok(name)
     }
 
+    /// A script face takes its role and the key of its solid's own exact step, through tags.
     fn face_name(&mut self, f: &Fields, key: &str, v: &V) -> Res<FaceName> {
         let o = match v {
             V::Obj(o) if o.proto.as_deref() == Some("Face") => o.clone(),
@@ -2792,7 +2818,6 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
         loop {
             match &self.graph.node(node).op {
                 Op::Tag { source, .. } => node = *source,
-                Op::Brep { op: BrepOp::Place { .. }, inputs } if inputs.len() == 1 => node = inputs[0],
                 Op::Brep { .. } => break,
                 _ => return f.err(format!("'{key}': {} is not an exact part; faces by name are on m.brep parts", self.solids[index].id)),
             }

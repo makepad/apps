@@ -2037,28 +2037,52 @@ pub enum Writes {
     Set { site: String },
     /// A declared parameter of `instance`.
     Param { instance: String, name: String },
-    /// One field of a solid's call written or added (`radius:` on a box that had none).
-    Field { solid: String, field: String },
+    /// One field of a solid's call written or added as `code` ([`AT_VALUE`] where the value
+    /// goes): `radius:` on a box that had none, `at: [0, %value%, 0]`.
+    Field { solid: String, field: String, code: String },
     /// A solid's code replaced by `code` ([`AT_VALUE`] where the value goes): a hard union
     /// rewritten as its blend.
     Replace { solid: String, code: String },
     /// `code`, written on `solid`, becomes `solid` ([`Edit::After`]): a fillet of a body's picked
     /// edges, the part keeping its name.
     After { solid: String, code: String },
+    /// Several sites, each written `base + rate * value`: a box's face pulled out, its size and
+    /// its centre moving together so the opposite face stays.
+    Many(Vec<Linked>),
+}
+
+/// One site of [`Writes::Many`]: written `base + rate * value`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Linked {
+    pub writes: Writes,
+    pub base: f64,
+    pub rate: f64,
 }
 
 impl Template {
-    /// The change that writes `v` (display units: millimetres for a length).
-    pub fn change(&self, v: f64) -> Change {
+    /// The changes that write `v` (display units: millimetres for a length): one batch.
+    pub fn changes(&self, v: f64) -> Vec<Change> {
+        let mut out = Vec::new();
+        self.write(&self.writes, v, &mut out);
+        out
+    }
+
+    fn write(&self, writes: &Writes, v: f64, out: &mut Vec<Change>) {
         let text = fresh(self.kind, v);
         let script = |edit: Edit| Change::Script { file: self.file.clone(), edit };
-        match &self.writes {
+        out.push(match writes {
             Writes::Set { site } => script(Edit::Set { site: site.clone(), value: text }),
             Writes::Param { instance, name } => Change::Param { instance: instance.clone(), name: name.clone(), value: Some(script_value(self.kind, v)) },
-            Writes::Field { solid, field } => script(Edit::Field { solid: solid.clone(), field: field.clone(), code: text }),
+            Writes::Field { solid, field, code } => script(Edit::Field { solid: solid.clone(), field: field.clone(), code: code.replace(AT_VALUE, &text) }),
             Writes::Replace { solid, code } => script(Edit::Replace { solid: solid.clone(), code: code.replace(AT_VALUE, &text) }),
             Writes::After { solid, code } => script(Edit::After { solid: solid.clone(), code: code.replace(AT_VALUE, &text) }),
-        }
+            Writes::Many(sites) => {
+                for l in sites {
+                    self.write(&l.writes, l.base + l.rate * v, out);
+                }
+                return;
+            }
+        });
     }
 }
 

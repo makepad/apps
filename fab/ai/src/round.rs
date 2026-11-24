@@ -50,13 +50,13 @@ pub struct Plan {
     pub picks: Vec<String>,
 }
 
-fn unit(a: [f64; 3]) -> Option<[f64; 3]> {
+pub(crate) fn unit(a: [f64; 3]) -> Option<[f64; 3]> {
     let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
     (l > 1e-9).then(|| [a[0] / l, a[1] / l, a[2] / l])
 }
 
 /// A length argument in mm: a number, or text such as `2mm`.
-fn mm_arg(v: &Value) -> Option<f64> {
+pub(crate) fn mm_arg(v: &Value) -> Option<f64> {
     match v {
         Value::F64(x) if x.is_finite() => Some(*x),
         Value::Int(i) => Some(*i as f64),
@@ -66,30 +66,104 @@ fn mm_arg(v: &Value) -> Option<f64> {
 }
 
 /// What a template writes, as fab.apply takes it, the value written as `v`.
-fn written(t: &Template, v: &str) -> String {
-    match &t.writes {
+pub(crate) fn written(t: &Template, v: &str) -> String {
+    writes(&t.writes, v)
+}
+
+fn writes(w: &Writes, v: &str) -> String {
+    match w {
         Writes::Set { site } => format!("set({site}, {v})"),
         Writes::Param { name, .. } => format!("set({name}, {v})"),
-        Writes::Field { solid, field } => format!("field({solid}, {field}, {v})"),
+        Writes::Field { solid, field, code } => format!("field({solid}, {field}, {})", code.replace(AT_VALUE, v)),
         Writes::Replace { solid, code } => format!("replace({solid}, {})", code.replace(AT_VALUE, v)),
         Writes::After { solid, code } => format!("after({solid})\nlet {solid} = {}", code.replace(AT_VALUE, v)),
+        // each site at its own value: `base + rate * v`
+        Writes::Many(sites) => sites.iter().map(|l| writes(&l.writes, &linked(l, v))).collect::<Vec<_>>().join("\n"),
     }
 }
 
+/// A linked site's value in words for the value `v`: `20mm + v`, `-v / 2`.
+fn linked(l: &fab_model::params::Linked, v: &str) -> String {
+    let by = match l.rate {
+        r if (r - 1.0).abs() < 1e-9 => v.to_string(),
+        r if (r + 1.0).abs() < 1e-9 => format!("-{v}"),
+        r if (r - 0.5).abs() < 1e-9 => format!("{v} / 2"),
+        r if (r + 0.5).abs() < 1e-9 => format!("-{v} / 2"),
+        r => format!("{r} * {v}"),
+    };
+    if l.base.abs() < 1e-9 { by } else { format!("{}mm + {by}", fmt_mm(l.base)) }
+}
+
+fn fmt_mm(v: f64) -> String {
+    let t = format!("{v:.3}");
+    t.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// The number value site `sid.path` holds as fab.params lists it: set where it is, a declared
+/// parameter's name set as that parameter, anything worked out refused (none: not written).
+pub(crate) fn site_or_param(params: &[fab_model::params::PartParams], inst: &fab_model::program::Instance, sid: &str, path: &str, node: Option<&makepad_script::syntax::Node>) -> Result<Option<(Writes, f64)>, String> {
+    let param = |key: &str| params.iter().flat_map(|pp| pp.params.iter()).find(|q| q.key == key);
+    let key = fab_model::program::part_id(&inst.name, &format!("{sid}.{path}"));
+    if let Some(q) = param(&key).filter(|q| !q.derived) {
+        return Ok(Some((Writes::Set { site: format!("{sid}.{path}") }, q.value.num().unwrap_or(0.0))));
+    }
+    let Some(node) = node else { return Ok(None) };
+    // a number written as it is (`1mm`, `0`)
+    let written = text(inst.script.source(), node).trim();
+    if let Ok(v) = written.strip_suffix("mm").unwrap_or(written).trim().parse::<f64>() {
+        return Ok(Some((Writes::Set { site: format!("{sid}.{path}") }, v)));
+    }
+    if let Some(name) = node.ident().filter(|n| inst.script.param(n).is_some()) {
+        let key = fab_model::program::part_id(&inst.name, name);
+        let value = param(&key).and_then(|q| q.value.num()).unwrap_or(0.0);
+        return Ok(Some((Writes::Param { instance: inst.name.clone(), name: name.to_string() }, value)));
+    }
+    Err(format!("`{sid}`'s {path} is worked out (`{}`): change the values it is made of", text(inst.script.source(), node).trim()))
+}
+
 /// The text of node `n` of `src`.
-fn text<'a>(src: &'a str, n: &makepad_script::syntax::Node) -> &'a str {
+pub(crate) fn text<'a>(src: &'a str, n: &makepad_script::syntax::Node) -> &'a str {
     &src[n.span.clone()]
 }
 
+/// A command at the picks, by the one number it drags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    Round,
+    Chamfer,
+    Pull,
+}
+
+/// The picks a tool call names (`picks`: an id or a list; none: all of them).
+pub(crate) fn pick_ids(args: &Value) -> Vec<String> {
+    match args.get("picks") {
+        None => Vec::new(),
+        Some(Value::Str(id)) => vec![id.clone()],
+        Some(v) => v.as_arr().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
+    }
+}
+
 impl Session {
+    /// The plan of command `op` on picks `ids` (none: all of them).
+    pub fn command_plan(&mut self, ids: &[String], op: Op) -> Result<Plan, String> {
+        match op {
+            Op::Round | Op::Chamfer => self.round_plan(ids, op == Op::Chamfer),
+            Op::Pull => self.pull_plan(ids),
+        }
+    }
+
+    /// Picks `ids` as the build now has them (none: all of them).
+    pub(crate) fn chosen_picks(&mut self, ids: &[String]) -> Result<Vec<Pick>, String> {
+        self.picks_follow_build();
+        if ids.is_empty() {
+            return Ok(self.picks.list.clone());
+        }
+        ids.iter().map(|id| self.picks.list.iter().find(|p| &p.id == id).cloned().ok_or_else(|| format!("no pick '{id}'"))).collect()
+    }
+
     /// The round of picks `ids` (none: all of them); `chamfer` bevels exact edges instead.
     pub fn round_plan(&mut self, ids: &[String], chamfer: bool) -> Result<Plan, String> {
-        self.picks_follow_build();
-        let picks: Vec<Pick> = if ids.is_empty() {
-            self.picks.list.clone()
-        } else {
-            ids.iter().map(|id| self.picks.list.iter().find(|p| &p.id == id).cloned().ok_or_else(|| format!("no pick '{id}'"))).collect::<Result<_, _>>()?
-        };
+        let picks = self.chosen_picks(ids)?;
         let edges: Vec<&Pick> = picks.iter().filter(|p| matches!(p.kind, Kind::Edge | Kind::Chain)).collect();
         if !edges.is_empty() {
             return self.round_exact(&edges, chamfer);
@@ -160,7 +234,6 @@ impl Session {
     fn round_field(&mut self, p: &Pick) -> Result<Plan, String> {
         let c = self.compiled.clone().ok_or("nothing is built yet")?;
         let params = self.params()?;
-        let param = |key: &str| params.iter().flat_map(|pp| pp.params.iter()).find(|q| q.key == key).cloned();
         let (at, normal) = self.handle_spot(p, &c);
         let plan = |template: Template, then: Option<Template>, value: f64, says: String| Plan {
             object: p.object.clone(),
@@ -176,26 +249,7 @@ impl Session {
             dir: unit(normal).unwrap_or([0.0, 1.0, 0.0]),
             picks: vec![p.id.clone()],
         };
-        // The number a value site holds as fab.params lists it: set where it is, a declared
-        // parameter's name set as that parameter, anything worked out refused.
-        let site_or_param = |inst: &fab_model::program::Instance, sid: &str, field: &str, node: Option<&makepad_script::syntax::Node>| -> Result<Option<(Writes, f64)>, String> {
-            let key = fab_model::program::part_id(&inst.name, &format!("{sid}.{field}"));
-            if let Some(q) = param(&key).filter(|q| !q.derived) {
-                return Ok(Some((Writes::Set { site: format!("{sid}.{field}") }, q.value.num().unwrap_or(0.0))));
-            }
-            let Some(node) = node else { return Ok(None) };
-            // a number written as it is (`1mm`, `0`)
-            let written = text(inst.script.source(), node).trim();
-            if let Ok(v) = written.strip_suffix("mm").unwrap_or(written).trim().parse::<f64>() {
-                return Ok(Some((Writes::Set { site: format!("{sid}.{field}") }, v)));
-            }
-            if let Some(name) = node.ident().filter(|n| inst.script.param(n).is_some()) {
-                let key = fab_model::program::part_id(&inst.name, name);
-                let value = param(&key).and_then(|q| q.value.num()).unwrap_or(0.0);
-                return Ok(Some((Writes::Param { instance: inst.name.clone(), name: name.to_string() }, value)));
-            }
-            Err(format!("`{sid}`'s {field} is worked out (`{}`): change the values it is made of", text(inst.script.source(), node).trim()))
-        };
+        let site_or_param = |inst: &fab_model::program::Instance, sid: &str, field: &str, node: Option<&makepad_script::syntax::Node>| site_or_param(&params, inst, sid, field, node);
         match p.kind {
             Kind::Crease => {
                 let [a, b] = [&p.solids[0], p.solids.get(1).ok_or("a crease names two solids")?];
@@ -253,7 +307,7 @@ impl Session {
                     Some((writes, value)) => Ok(plan(template(writes), None, value, says)),
                     None => {
                         let then = template(Writes::Set { site: format!("{sid}.radius") });
-                        Ok(plan(template(Writes::Field { solid: sid.clone(), field: "radius".into() }), Some(then), 0.0, says))
+                        Ok(plan(template(Writes::Field { solid: sid.clone(), field: "radius".into(), code: AT_VALUE.into() }), Some(then), 0.0, says))
                     }
                 }
             }
@@ -313,11 +367,7 @@ impl Session {
     /// The AI's round: the picks (`picks`, default all), `radius` (mm; a chamfer's size with
     /// `chamfer: true`) committed as one undo step; without `radius`, what it would write.
     pub(crate) fn round_tool(&mut self, args: &Value) -> Reply {
-        let ids: Vec<String> = match args.get("picks") {
-            None => Vec::new(),
-            Some(Value::Str(id)) => vec![id.clone()],
-            Some(v) => v.as_arr().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
-        };
+        let ids = pick_ids(args);
         let chamfer = matches!(args.get("chamfer"), Some(Value::Bool(true)));
         let plan = match self.round_plan(&ids, chamfer) {
             Ok(plan) => plan,
@@ -332,6 +382,6 @@ impl Session {
         if !(low..=plan.max).contains(&radius) {
             return Reply::err(format!("{} takes {low} to {} mm", plan.label.to_lowercase(), plan.max));
         }
-        self.commit(TOOL, vec![plan.template.change(radius)])
+        self.commit(TOOL, plan.template.changes(radius))
     }
 }

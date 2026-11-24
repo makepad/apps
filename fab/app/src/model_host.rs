@@ -96,9 +96,9 @@ pub enum Job {
     /// Commit structured changes of the project and its scripts as one undo step (a direct
     /// plate edit).
     Edit { id: u64, edits: Vec<fab_model::Change> },
-    /// What a round of the picks (`picks`, none: all) would write, and its handle
+    /// What a command at the picks (`picks`, none: all) would write, and its handle
     /// ([`fab_ai::round::Plan`]); answered as [`HostAction::RoundPlan`].
-    RoundPlan { id: u64, picks: Vec<String>, chamfer: bool },
+    RoundPlan { id: u64, picks: Vec<String>, op: fab_ai::round::Op },
     /// Resolve a complete deletion selection against the worker's current head.
     DeleteParts { id: u64, objects: Vec<String>, scripts: bool },
     /// Edits of the test prints, against the plate as it stands: the list's, the fields', the
@@ -2618,8 +2618,8 @@ impl HostState {
                 log!("fab: parameter {key}: {} in {:.0} ms (evaluation {eval:.0} ms){}", if reply.ok { "committed" } else { reply.text.as_str() }, started.elapsed().as_secs_f64() * 1000.0, capped.as_ref().map(|(value, _)| format!(" (capped at {value:?})")).unwrap_or_default());
                 (id, reply)
             }
-            Job::RoundPlan { id, picks, chamfer } => {
-                let plan = session.round_plan(&picks, chamfer);
+            Job::RoundPlan { id, picks, op } => {
+                let plan = session.command_plan(&picks, op);
                 Cx::post_action(HostAction::RoundPlan { id, plan: Box::new(plan) });
                 return;
             }
@@ -2946,11 +2946,11 @@ impl ModelHost {
         self.preview_gen
     }
 
-    /// What a round of the picks would write and where its handle sits; the answer comes back
-    /// as [`HostAction::RoundPlan`].
-    pub fn round_plan(&mut self, picks: Vec<String>, chamfer: bool) -> u64 {
+    /// What command `op` at the picks would write and where its handle sits; the answer comes
+    /// back as [`HostAction::RoundPlan`].
+    pub fn round_plan(&mut self, picks: Vec<String>, op: fab_ai::round::Op) -> u64 {
         let id = self.reserve_call_id();
-        self.queue(Job::RoundPlan { id, picks, chamfer });
+        self.queue(Job::RoundPlan { id, picks, op });
         id
     }
 

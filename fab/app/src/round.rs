@@ -1,20 +1,22 @@
-//! Round and Chamfer on the picks: one number, dragged at a handle on the pick or typed in its
-//! box. The worker reads the plan from the picks ([`fab_ai::round::Plan`]); its template writes
-//! the change for any value, so each drag step previews the batch the release commits (one
-//! `FabModel::apply`, one undo step), and the AI's `fab.round` writes the same.
+//! Round, Chamfer and Pull on the picks: one number, dragged at a handle on the pick or typed in
+//! its box. The worker reads the plan from the picks ([`fab_ai::round::Plan`]); its template
+//! writes the changes for any value, so each drag step previews the batch the release commits
+//! (one `FabModel::apply`, one undo step), and the AI's `fab.round` and `fab.pull` write the same.
 //!
 //! The command shows as a parameter of the part it is on (`<instance>/@round`,
 //! [`fab::params::CommandView`]): the part's handles give way to its arrow, which drags out of the
 //! material from the pick, one millimetre of value per millimetre. A part drawn from its field
 //! follows the drag in its field (compiled live, nothing meshed); any other builds a draft of the
 //! batch on the model worker, the newest value only. After its first commit a round that wrote a
-//! new statement drags that statement's own value. Esc ends it.
+//! new statement drags that statement's own value; a pull is planned again where its face is now
+//! (its value the face's travel from there). Esc ends it.
 //!
 //! Cost: nothing at rest; per drag step one change written and the existing preview or live
 //! compile; the command's handle is one more parameter drawn. The plan is one worker call when the
 //! command starts.
 
 use super::*;
+use fab_ai::round::Op;
 
 /// The command's site in its key.
 pub(super) const SITE: &str = "@round";
@@ -24,6 +26,7 @@ const ARROW_MM: f64 = 4.0;
 
 /// The command while it lasts.
 pub(super) struct RoundCmd {
+    op: Op,
     plan: fab_ai::round::Plan,
     /// The key its handle's value goes by.
     key: String,
@@ -32,23 +35,22 @@ pub(super) struct RoundCmd {
 }
 
 impl App {
-    /// Round (or bevel) the picks: the worker plans it, the handle shows when the plan is in.
-    pub(super) fn round_start(&mut self, cx: &mut Cx, chamfer: bool) {
+    /// Round, bevel or pull the picks: the worker plans it, the handle shows when the plan is in.
+    pub(super) fn round_start(&mut self, cx: &mut Cx, op: Op) {
         if self.picks.is_empty() {
-            fab::tools::session::with(|s| s.hint = "Pick what to round first (E): an edge, or a crease or an edit's edges on a part drawn from its field".into());
+            let hint = if op == Op::Pull { "Pick a face of an exact part to pull first (E)" } else { "Pick what to round first (E): an edge, or a crease or an edit's edges on a part drawn from its field" };
+            fab::tools::session::with(|s| s.hint = hint.into());
             fab::ui::redraw(cx, &[ids!(tool_overlay)]);
             return;
         }
         self.round_end(cx);
         let Some(host) = &mut self.host else { return };
-        self.round_ask = Some(host.round_plan(Vec::new(), chamfer));
+        self.round_ask = Some((host.round_plan(Vec::new(), op), op));
     }
 
     /// The worker's plan for the round asked as `id`.
     pub(super) fn round_planned(&mut self, cx: &mut Cx, id: u64, plan: &Result<fab_ai::round::Plan, String>) {
-        if self.round_ask != Some(id) {
-            return;
-        }
+        let Some((_, op)) = self.round_ask.filter(|(ask, _)| *ask == id) else { return };
         self.round_ask = None;
         let plan = match plan {
             Ok(plan) => plan.clone(),
@@ -67,8 +69,11 @@ impl App {
         cx.action(ShellAction::SetTool(Tool::Select));
         cx.action(StageAction::Gizmo(GizmoMode::Shape));
         fab::tools::session::with(|s| s.hint = String::new());
-        self.round = Some(RoundCmd { plan, key, commit: None });
-        self.round_rev += 1;
+        // planned again after a commit (a pull, where its face is now): its box stays as it was
+        if !self.round.as_ref().is_some_and(|r| r.op == op && r.plan.picks == plan.picks) {
+            self.round_rev += 1;
+        }
+        self.round = Some(RoundCmd { op, plan, key, commit: None });
         self.round_view(cx);
     }
 
@@ -147,15 +152,16 @@ impl App {
         match a {
             P::Preview { object, key, value } if *key == r.key => {
                 let Some(v) = value.num() else { return true };
-                let change = r.plan.template.change(v);
+                let mut changes = r.plan.template.changes(v);
                 let key = key.clone();
                 self.state.params.dragging = Some((key.clone(), value.clone()));
                 live_slice::set_drag_live(true);
                 self.state.params.set_pending(&key, value.clone());
-                if self.field_drawn(object) {
-                    self.request_live_with(&key, value, Some(change));
+                // (a field part follows one change live; a batch of several builds a draft)
+                if self.field_drawn(object) && changes.len() == 1 {
+                    self.request_live_with(&key, value, changes.pop());
                 } else if let Some(host) = &mut self.host {
-                    let gen = host.preview_changes(key.clone(), param_view::model_value(value), vec![change]);
+                    let gen = host.preview_changes(key.clone(), param_view::model_value(value), changes);
                     self.preview_asks.insert(gen, (key, value.clone()));
                     self.preview_latest = gen;
                 }
@@ -174,11 +180,11 @@ impl App {
                     self.param_action(cx, &P::Cancel { object: object.clone() });
                     return true;
                 }
-                let change = r.plan.template.change(v);
+                let changes = r.plan.template.changes(v);
                 self.state.params.set_pending(&key, value.clone());
-                let field = self.field_drawn(object);
+                let field = self.field_drawn(object) && changes.len() == 1;
                 if field {
-                    self.request_live_with(&key, value, Some(change.clone()));
+                    self.request_live_with(&key, value, changes.first().cloned());
                 } else {
                     // the view waits for a mesh part's rebuild; a field part's view is current
                     self.state.params.rebuilding = Some(fab::params::Rebuilding { object: object.clone(), since: Cx::time_now() });
@@ -186,7 +192,7 @@ impl App {
                 self.preview_asks.clear();
                 let Some(host) = &mut self.host else { return true };
                 self.preview_floor = host.cancel_preview();
-                let id = host.edit(vec![change]);
+                let id = host.edit(changes);
                 if let Some(r) = &mut self.round {
                     r.commit = Some((id, v));
                 }
@@ -209,6 +215,13 @@ impl App {
             r.plan.value = v;
             if let Some(then) = r.plan.then.take() {
                 r.plan.template = then;
+            }
+            // a pull's face moved: its handle and values are read again where it is now
+            if r.op == Op::Pull {
+                let picks = r.plan.picks.clone();
+                if let Some(host) = &mut self.host {
+                    self.round_ask = Some((host.round_plan(picks, Op::Pull), Op::Pull));
+                }
             }
             self.state.ui.notices.clear(NoticeView::Plate);
         } else {

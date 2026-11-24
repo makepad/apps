@@ -12,7 +12,7 @@
 //! A snapshot hook releases the host's mirrors before the replaced snapshot is retired. Hosts
 //! with work between draining and kicking call those methods separately; otherwise use `event`.
 
-use crate::{circuits_named, gesture_sample, job_sample, Cmd, Engine, Inbox, Mailbox, Outcome, RouteStart, Sample, Step, TaskResult, Ticket, Written};
+use crate::{circuits_named, gesture_sample, job_sample, Cmd, DocSet, Engine, Inbox, Mailbox, Outcome, RouteStart, Sample, Step, TaskResult, Ticket, Written};
 use fab_elec_board::RuleMatrix;
 use fab_elec_core::{BoardId, ContentHash, DocId, ItemId};
 use fab_elec_circuit::CircuitOp;
@@ -709,6 +709,17 @@ impl<X: Send + 'static> Driver<X> {
         self.kick();
     }
 
+    /// Queue a document-set change as one undo step and route its outcome to its caller.
+    pub fn docs(&mut self, set: Vec<DocSet>, label: String, by: By, reply: Sender<Outcome>) {
+        self.keep_job();
+        self.tickets += 1;
+        let ticket = Ticket(self.tickets);
+        self.replies.insert(ticket, reply);
+        self.tools.insert(ticket, label.clone());
+        self.mailbox.push(Cmd::Docs { set, label, by, ticket: Some(ticket) });
+        self.kick();
+    }
+
     /// As [`Driver::text`], committed only once the changed documents evaluate with no new
     /// mistake (`Cmd::CheckedText`): a caller's change of a circuit, bench or part document.
     pub fn checked_text(&mut self, doc: DocId, base_rev: u64, edits: Vec<TextEdit>, label: String, by: By, reply: Sender<Outcome>) {
@@ -1261,6 +1272,12 @@ mod tests {
         assert_eq!(driver.undo_step(), Some(1), "a dropped receiver does not stop the invoked commit's step");
         assert!(driver.replies.is_empty() && driver.tools.is_empty(), "a closed caller is removed after its outcome");
         assert!(!driver.busy(), "the completed step leaves the driver idle despite the closed reply channel");
+
+        let (reply, receiver) = std::sync::mpsc::channel();
+        driver.docs(vec![DocSet::Add { name: "first.req.splash".into(), text: "".into() }], "Add requirements".into(), By::Person, reply);
+        finish(&mut driver, &mut cx);
+        assert!(matches!(receiver.try_recv(), Ok(Outcome::Refused(r)) if r.label == "Add requirements")
+            && driver.replies.is_empty() && driver.tools.is_empty(), "a Docs refusal reaches its caller and releases its ticket");
 
         driver.act(ViewAction::Preview { notes: vec![], tag: 101, ops: vec![], place: vec![], label: "first pane".into() });
         finish(&mut driver, &mut cx);

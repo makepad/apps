@@ -22,6 +22,7 @@ pub mod drc;
 pub mod geom;
 pub mod index;
 pub mod ops;
+pub mod placement;
 pub mod rings;
 pub mod rules;
 pub mod text;

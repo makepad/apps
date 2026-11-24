@@ -21,6 +21,7 @@
 
 mod judge;
 mod read;
+pub mod write;
 #[cfg(test)]
 mod tests;
 
@@ -53,11 +54,15 @@ pub struct Requirement {
 }
 
 /// `waive(name, reason)`: the person accepts a requirement that is not met, and says why.
+/// `propose_waiver(name, reason)`: the AI proposes one; it waives nothing until the person
+/// accepts it, which writes their own `waive`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Waiver {
     pub name: String,
     pub reason: String,
     pub span: Range<u32>,
+    /// A proposal, waiting for the person.
+    pub proposed: bool,
 }
 
 /// What a requirement measures. Units are named by the unit's (circuit's) name.

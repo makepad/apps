@@ -25,6 +25,7 @@ pass: int
 fail: int
 unknown: int  each says why, and what would measure it
 waived: int
+proposed: int  waivers proposed for the person to accept or decline; absent when none
 total: int  requirements over every page
 next: int  the from of the next page, when more remain
 mistakes: [{..}]  what the requirements documents get wrong: a statement with an error is left out until it is fixed
@@ -41,6 +42,7 @@ requirements: [{..}]  in document order
   why: text  why it is unknown, and what would measure it
   stale: bool  true when the value is from before the newest change; the status is then unknown
   reason: text  a waived requirement's reason, the person's
+  proposed: text  the reason of a waiver proposed for the person to accept or decline; it waives nothing yet
   was: choice pass|fail|unknown  a waived requirement's status without its waiver
   doc: text  its document
   line: int  where it is written",
@@ -51,7 +53,106 @@ requirements: [{..}]  in document order
     inputs: &[], risk: Risk::Read, keys: "",
 };
 
-pub static ACTIONS: &[ActionDef] = &[REQ_LIST];
+/// What a requirement edit answers: its document's text step, as `fab.elec_text` answers one.
+const EDIT_RETURNS: &str = "seq: int  the edit's step
+label: text
+doc: text  the requirements document changed
+rev: int  its revision after the change
+lines: [[int]]  the lines changed, each [first last] from 1";
+
+const NAME: FieldDef = FieldDef {
+    name: "name", kind: FieldKind::Text, required: true, default: "",
+    help: "The requirement's name, the person's words, as elec.req.list gives it.",
+};
+
+pub const REQ_ADD: ActionDef = ActionDef {
+    name: "elec.req.add",
+    label: "Add requirement",
+    group: "Requirements",
+    help: "Add a requirement to the project's requirements document, in the person's words: what Fab measures and its bound, as Splash text. Write only numbers the person gave. It goes in after the last requirement, one undo step; refused, located, when it does not read as one requirement.",
+    returns: EDIT_RETURNS,
+    fields: &[
+        NAME,
+        FieldDef {
+            name: "measure", kind: FieldKind::Text, required: true, default: "",
+            help: "What Fab measures, as Splash: board(\"u\").size | .layers | .parts | .unplaced | .unrouted; checks(@erc|@drc|@system|@route|@case|@custom|@all, {unit: \"u\"}).errors | .warnings (the unit optional); case(\"u\").fits; bench(\"b\"); bench(\"b\").expect(\"e\"); print.time; print.filament.",
+        },
+        FieldDef {
+            name: "bound", kind: FieldKind::Text, required: false, default: "",
+            help: "The bound, as Splash: {max: 2}, {min: 3.0V}, {max: [60mm 40mm]}, {max: 3h}, {max: 40g}. None for case fits and benches, which hold or not.",
+        },
+    ],
+    inputs: &[], risk: Risk::Edit, keys: "",
+};
+
+pub const REQ_REMOVE: ActionDef = ActionDef {
+    name: "elec.req.remove",
+    label: "Remove requirement",
+    group: "Requirements",
+    help: "Remove a requirement and its waiver from its document, when the person asks. One undo step.",
+    returns: EDIT_RETURNS,
+    fields: &[NAME],
+    inputs: &[], risk: Risk::Edit, keys: "",
+};
+
+pub const REQ_WAIVE: ActionDef = ActionDef {
+    name: "elec.req.waive",
+    label: "Waive requirement",
+    group: "Requirements",
+    help: "Waive a requirement for the person's reason, only when they say so, in their words. From the AI it is a proposal: the row shows it, the person accepts or declines it in the Requirements editor, and until they accept it waives nothing; say so in your reply. Proposing again replaces the reason. One undo step.",
+    returns: EDIT_RETURNS,
+    fields: &[NAME, FieldDef {
+        name: "reason", kind: FieldKind::Text, required: true, default: "",
+        help: "Why the person accepts it unmet, in their words.",
+    }],
+    inputs: &[], risk: Risk::Edit, keys: "",
+};
+
+pub const REQ_UNWAIVE: ActionDef = ActionDef {
+    name: "elec.req.unwaive",
+    label: "Unwaive requirement",
+    group: "Requirements",
+    help: "Take a requirement's waiver out: it is judged again like any other. One undo step.",
+    returns: EDIT_RETURNS,
+    fields: &[NAME],
+    inputs: &[], risk: Risk::Edit, keys: "",
+};
+
+pub static ACTIONS: &[ActionDef] = &[REQ_LIST, REQ_ADD, REQ_REMOVE, REQ_WAIVE, REQ_UNWAIVE];
+
+/// Whether `action` is one of the requirement edits [`req_edit`] writes.
+pub fn is_req_edit(action: &str) -> bool {
+    [REQ_ADD.name, REQ_REMOVE.name, REQ_WAIVE.name, REQ_UNWAIVE.name].contains(&action)
+}
+
+/// A requirement edit (`elec.req.add`, `.remove`, `.waive`, `.unwaive`) as its document's new
+/// text: (document name, the revision it was written from, the text). The named requirement's
+/// document, or for an add the first requirements document. The caller sends it on as that
+/// document's text step, which refuses a text that adds a mistake. O(requirements text).
+/// `person`: the person's own edit; an AI's waive is a proposal ([`fab_elec_req::write::waive`]).
+pub fn req_edit(docs: &DocsView, action: &str, args: &[(String, String)], person: bool) -> Result<(String, u64, String), String> {
+    use fab_elec_req::write;
+    let arg = |key: &str| args.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
+    let texts: Vec<&fab_elec_view::DocText> = docs.texts.iter().filter(|t| DocKind::of_name(&t.name) == Some(DocKind::Requirements)).collect();
+    let Some(&first) = texts.first() else {
+        return Err("the project has no requirements document yet: a <project>.req.splash in the project folder holds them".into());
+    };
+    let name = arg("name").unwrap_or("").trim();
+    let read = |t: &fab_elec_view::DocText| fab_elec_req::read(t.doc, &t.text).0;
+    let target = match action == REQ_ADD.name {
+        true => first,
+        false => texts.iter().copied().find(|t| read(t).requirements.iter().any(|r| r.name == name)).unwrap_or(first),
+    };
+    let doc = read(target);
+    let text = match action {
+        "elec.req.add" => write::add(&target.text, &doc, name, arg("measure").unwrap_or(""), arg("bound")),
+        "elec.req.remove" => write::remove(&target.text, &doc, name),
+        "elec.req.waive" => write::waive(&target.text, &doc, name, arg("reason").unwrap_or(""), !person),
+        "elec.req.unwaive" => write::unwaive(&target.text, &doc, name),
+        _ => Err(format!("{action} is not a requirements edit")),
+    }?;
+    Ok((target.name.clone(), target.rev, text))
+}
 
 /// Requirements listed per page of `elec.req.list`.
 const REQ_PAGE: usize = 40;
@@ -224,6 +325,9 @@ pub fn req_list(docs: &DocsView, facts: &Facts, args: &[(String, String)]) -> Re
     let mut out = String::new();
     write!(out, "{{met: {} documents: {documents} pass: {} fail: {} unknown: {} waived: {} total: {total}",
         total > 0 && report.met(), report.pass, report.fail, report.unknown, report.waived).unwrap();
+    if report.proposed > 0 {
+        write!(out, " proposed: {}", report.proposed).unwrap();
+    }
     let end = total.min(from.saturating_add(REQ_PAGE));
     if end < total {
         write!(out, " next: {end}").unwrap();
@@ -257,6 +361,9 @@ pub fn req_list(docs: &DocsView, facts: &Facts, args: &[(String, String)]) -> Re
         if let Some(reason) = reason {
             write!(out, " reason: {} was: {}", quote(reason), status.word()).unwrap();
         }
+        if let Some(proposed) = &row.proposed {
+            write!(out, " proposed: {}", quote(proposed)).unwrap();
+        }
         let (doc, line) = located(docs, &[Sel::Source { doc: row.doc, start: row.span.start, end: row.span.end }]);
         write!(out, " doc: {} line: {line}}} ", quote(doc)).unwrap();
     }
@@ -267,9 +374,18 @@ pub fn req_list(docs: &DocsView, facts: &Facts, args: &[(String, String)]) -> Re
 /// A requirements document's new text, for `fab.elec_text`: refused when it adds a mistake the
 /// text it replaces did not have (each located, one per line), so a person's half-typed line
 /// does not stop an edit elsewhere. O(text).
-pub fn check_text(doc: DocId, name: &str, before: &str, after: &str) -> Result<(), String> {
-    let (_, was) = fab_elec_req::read(doc, before);
-    let (_, now) = fab_elec_req::read(doc, after);
+pub fn check_text(doc: DocId, name: &str, before: &str, after: &str, ai: bool) -> Result<(), String> {
+    let (old_doc, was) = fab_elec_req::read(doc, before);
+    let (new_doc, now) = fab_elec_req::read(doc, after);
+    // Only the person waives: an AI's text may propose a waiver, take one out, or leave them be.
+    if ai {
+        let granted = |d: &ReqDoc| d.waivers.iter().filter(|w| !w.proposed).map(|w| (w.name.clone(), w.reason.clone())).collect::<Vec<_>>();
+        let before = granted(&old_doc);
+        if let Some(w) = new_doc.waivers.iter().find(|w| !w.proposed && !before.contains(&(w.name.clone(), w.reason.clone()))) {
+            return Err(format!("{name}:{}: only the person waives: write propose_waiver({}, {}) for them to accept, or ask them",
+                line_of(after, w.span.start as usize), quote(&w.name), quote(&w.reason)));
+        }
+    }
     let mut old: Vec<&str> = was.iter().map(|d| d.message.as_str()).collect();
     let added: Vec<String> = now.iter().filter(|d| {
         match old.iter().position(|m| *m == d.message) {
@@ -410,9 +526,37 @@ mod tests {
         let broken = format!("{}require(\"thin\", board(\"ledctl\").volume, {{max: 1}})\n", fab_elec_fixtures::LEDCTL_REQ);
         let answer = req_list(&self::docs(&broken), &design_facts(&snap), &[]).unwrap();
         assert!(answer.contains("total: 11 mistakes: [{doc: \"ledctl.req.splash\" line: 14 severity: error message: "), "the broken statement is left out and located: {answer}");
-        let refused = check_text(DocId(9), NAME, fab_elec_fixtures::LEDCTL_REQ, &broken).unwrap_err();
+        let refused = check_text(DocId(9), NAME, fab_elec_fixtures::LEDCTL_REQ, &broken, true).unwrap_err();
         assert!(refused.starts_with("ledctl.req.splash:14: "), "a change that adds a mistake is refused, located: {refused}");
         let elsewhere = broken.replace("{max: 2}", "{max: 4}");
-        assert_eq!(check_text(DocId(9), NAME, &broken, &elsewhere), Ok(()), "a mistake already there does not stop an edit elsewhere");
+        assert_eq!(check_text(DocId(9), NAME, &broken, &elsewhere, true), Ok(()), "a mistake already there does not stop an edit elsewhere");
+
+        // The edits: each its document's new text, from the revision it read; what does not read
+        // is refused before anything is sent.
+        let args = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
+        let (doc, rev, added) = req_edit(&docs, "elec.req.add", &args(&[("name", "fits a tin"), ("measure", "board(\"ledctl\").size"), ("bound", "{max: [80mm 50mm]}")]), false).unwrap();
+        assert_eq!((doc.as_str(), rev), (NAME, 0), "an add writes the requirements document, from the revision it read");
+        let (after, _) = super::report(&self::docs(&added), &design_facts(&snap));
+        assert_eq!((status(&after, "fits a tin"), after.rows.len()), (&Status::Pass, 12), "the added requirement is judged with the rest");
+        let refused = req_edit(&docs, "elec.req.add", &args(&[("name", "x"), ("measure", "board(\"ledctl\").volume"), ("bound", "{max: 1}")]), false).unwrap_err();
+        assert!(refused.contains("does not read as one requirement"), "a measure the reader does not know is refused: {refused}");
+        let (_, _, waived) = req_edit(&docs, "elec.req.waive", &args(&[("name", "DRC clean"), ("reason", "routing comes next")]), true).unwrap();
+        let (after, _) = super::report(&self::docs(&waived), &design_facts(&snap));
+        assert!(matches!(status(&after, "DRC clean"), Status::Waived { reason, .. } if reason == "routing comes next"), "a waiver with the person's reason");
+        let (_, _, proposed) = req_edit(&docs, "elec.req.waive", &args(&[("name", "DRC clean"), ("reason", "routing comes next")]), false).unwrap();
+        let (after, _) = super::report(&self::docs(&proposed), &design_facts(&snap));
+        let row = after.row("DRC clean").unwrap();
+        assert!(row.status == Status::Fail && row.proposed.as_deref() == Some("routing comes next"), "an AI's waive is a proposal: the row still fails: {row:?}");
+        assert!(req_list(&self::docs(&proposed), &design_facts(&snap), &[]).unwrap().contains("proposed: \"routing comes next\""), "the list shows the proposal");
+        let smuggled = check_text(DocId(9), NAME, fab_elec_fixtures::LEDCTL_REQ, &waived, true).unwrap_err();
+        assert!(smuggled.contains("only the person waives"), "an AI text change that writes a waiver is refused: {smuggled}");
+        assert_eq!(check_text(DocId(9), NAME, fab_elec_fixtures::LEDCTL_REQ, &waived, false), Ok(()), "the person's own text may waive");
+        assert_eq!(check_text(DocId(9), NAME, fab_elec_fixtures::LEDCTL_REQ, &proposed, true), Ok(()), "an AI text change may propose");
+        let (_, _, unwaived) = req_edit(&self::docs(&waived), "elec.req.unwaive", &args(&[("name", "DRC clean")]), true).unwrap();
+        assert_eq!(unwaived, fab_elec_fixtures::LEDCTL_REQ, "unwaive undoes waive's text");
+        let (_, _, removed) = req_edit(&docs, "elec.req.remove", &args(&[("name", "two layers")]), false).unwrap();
+        assert!(!removed.contains("two layers") && removed.len() < fab_elec_fixtures::LEDCTL_REQ.len(), "remove takes the statement's line");
+        assert!(req_edit(&DocsView::default(), "elec.req.add", &args(&[("name", "x"), ("measure", "print.time")]), false).unwrap_err().contains("no requirements document"),
+            "a project without a requirements document says where they go");
     }
 }

@@ -87,6 +87,27 @@ impl std::fmt::Display for Diag {
     }
 }
 
+/// Which source produced the diagnostics when a document inherits imports.
+#[derive(Debug)]
+pub enum EvalError {
+    Imports(Vec<Diag>),
+    Document(Vec<Diag>),
+}
+
+impl EvalError {
+    pub fn diagnostics(self) -> Vec<Diag> {
+        match self {
+            Self::Imports(d) | Self::Document(d) => d,
+        }
+    }
+}
+
+impl From<Vec<Diag>> for EvalError {
+    fn from(d: Vec<Diag>) -> Self {
+        Self::Document(d)
+    }
+}
+
 /// A root call the host offers (`place(solid, at: ..)`): its name and argument names.
 #[derive(Clone, Copy, Debug)]
 pub struct RootFn {
@@ -604,14 +625,22 @@ pub fn evaluate_with_names(source: &str, opts: &Options, prior: Option<Arc<Names
 /// draft whose statement lost its selector builds as if that statement were not there; the
 /// solid keeps its id, line and selectors).
 pub fn evaluate_skipping(source: &str, opts: &Options, prior: Option<Arc<Names>>, skip: &[String]) -> Result<Program, Vec<Diag>> {
-    let names = match prior.filter(|names| names.syntax.source() == source) {
-        Some(names) => names,
-        None => names_of(source)?,
-    };
-    let mut ev = vm::evaluate(source, opts.extension, opts.roots, opts.overrides.clone(), opts.libraries, opts.inputs);
-    if !ev.errors.is_empty() {
-        return Err(ev.errors.clone());
+    opts.evaluate_with_imports(source, &[], prior, skip).map_err(EvalError::diagnostics)
+}
+
+impl Options<'_> {
+    /// Evaluate with the enclosing document's ordered `use` statements in a parent scope.
+    pub fn evaluate_with_imports(&self, source: &str, imports: &[String], prior: Option<Arc<Names>>, skip: &[String]) -> Result<Program, EvalError> {
+        let names = match prior.filter(|names| names.syntax.source() == source) {
+            Some(names) => names,
+            None => names_of(source)?,
+        };
+        let ev = vm::evaluate(source, self, imports)?;
+        lower_program(ev, self, names, skip).map_err(EvalError::Document)
     }
+}
+
+fn lower_program(mut ev: vm::Evaluated, opts: &Options, names: Arc<Names>, skip: &[String]) -> Result<Program, Vec<Diag>> {
     let ctx = ev.ctx.clone();
     let instructions = ev.instructions;
     let mut part_names = part_names(&names, &ctx.borrow().parts);

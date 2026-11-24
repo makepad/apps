@@ -132,6 +132,19 @@ pub enum Op {
     Round,
     Chamfer,
     Pull,
+    Hole,
+    Shell,
+}
+
+/// What a command that wrote its step goes on setting, in words (`` sets `r`'s by ``).
+pub fn step_words(t: &Template) -> Option<String> {
+    match &t.writes {
+        Writes::Set { site } => {
+            let (sid, field) = site.split_once('.')?;
+            Some(format!("sets `{sid}`'s {field}"))
+        }
+        _ => None,
+    }
 }
 
 /// The picks a tool call names (`picks`: an id or a list; none: all of them).
@@ -149,6 +162,8 @@ impl Session {
         match op {
             Op::Round | Op::Chamfer => self.round_plan(ids, op == Op::Chamfer),
             Op::Pull => self.pull_plan(ids),
+            Op::Hole => self.hole_plan(ids, None),
+            Op::Shell => self.shell_plan(ids),
         }
     }
 
@@ -187,6 +202,17 @@ impl Session {
         let solid = &program.solids[emitted.solid];
         if !solid.named || solid.call.is_some() {
             return Err(format!("`{}` has no `let` of its own at the top level: name its body to round its edges", solid.id));
+        }
+        // (an edge by a name the body's copies share would round every copy's)
+        if let Some(b) = self.exact_body(&object)? {
+            for p in edges {
+                let Some(crate::picks::Named::Edge(pair)) = &p.named else { continue };
+                for name in pair {
+                    if let Some(why) = b.faces.iter().find(|f| inspect::face_holds(&b, f.id, name)).and_then(|f| inspect::shared_name(&b, f.id, name)) {
+                        return Err(why);
+                    }
+                }
+            }
         }
         let selectors: Vec<String> = edges.iter().map(|p| p.selector.clone().ok_or_else(|| format!("pick {} has no name a script can write", p.id))).collect::<Result<_, _>>()?;
         let (op, field, label) = if chamfer { ("chamfer", "size", "Chamfer") } else { ("fillet", "radius", "Round") };

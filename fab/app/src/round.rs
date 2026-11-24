@@ -38,7 +38,12 @@ impl App {
     /// Round, bevel or pull the picks: the worker plans it, the handle shows when the plan is in.
     pub(super) fn round_start(&mut self, cx: &mut Cx, op: Op) {
         if self.picks.is_empty() {
-            let hint = if op == Op::Pull { "Pick a face of an exact part to pull first (E)" } else { "Pick what to round first (E): an edge, or a crease or an edit's edges on a part drawn from its field" };
+            let hint = match op {
+                Op::Pull => "Pick a face of an exact part to pull first (E)",
+                Op::Hole => "Pick the spot on a flat face of an exact part to drill first (E)",
+                Op::Shell => "Pick the faces of an exact part to leave open first (E)",
+                Op::Round | Op::Chamfer => "Pick what to round first (E): an edge, or a crease or an edit's edges on a part drawn from its field",
+            };
             fab::tools::session::with(|s| s.hint = hint.into());
             fab::ui::redraw(cx, &[ids!(tool_overlay)]);
             return;
@@ -109,7 +114,7 @@ impl App {
             declared: false,
             derived: false,
             detail: false,
-            hint: p.says.clone(),
+            hint: p.says.replace('`', ""),
             objects: vec![p.object.clone()],
             handle,
             site: None,
@@ -214,6 +219,10 @@ impl App {
         if done.ok {
             r.plan.value = v;
             if let Some(then) = r.plan.then.take() {
+                // its words now say the step it wrote (the face's old name is gone with it)
+                if let Some(words) = fab_ai::round::step_words(&then) {
+                    r.plan.says = words;
+                }
                 r.plan.template = then;
             }
             // a pull's face moved by its values: its handle and values are read again where it is

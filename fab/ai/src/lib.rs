@@ -40,7 +40,9 @@ pub mod mass;
 pub mod mech;
 pub mod out;
 pub mod picks;
+pub mod hole;
 pub mod pull;
+pub mod shell;
 pub mod round;
 pub mod overrides;
 pub mod plates;
@@ -326,6 +328,18 @@ pub fn manifest() -> ServiceManifest {
             pull::TOOL,
             "Pull (press-pull) the face the person picked along its normal, as their Pull command does, by `by` mm (out; in below 0). It writes the values that make the face, each moved as far: a box's size on that axis and its centre `at` by half, so the opposite face stays (`at` written where there was none); a cylinder's height and centre (top, bottom) or radius (wall, with a cone's top_radius); a sphere's radius; an extrude's height (twice the travel when pulled both ways). A number is set where it is, a declared param as that param; a value worked out from others is refused, naming it. A flat face no written value moves (an extrude's side, a chamfer's face, a face a boolean cut) gets a pull step of its own: the part's body becomes `m.brep.pull(body, {face: .. by: ..})`, keeping its name, and pulled again that step's by moves; a result that is no closed solid is refused; a curved face no value moves (a fillet's) is refused. Without by: what it would write and its range (nothing changes). With by: committed, one undo step.",
             schema(r#""picks":{"description":"A pick's id (p3), or a list; the face picked last is pulled; default all the picks."},"by":{"description":"How far the face moves in mm (a number or \"2mm\"); in below 0. Leave it out to see the plan."}"#, &[]),
+            Risk::Act,
+        ))
+        .with_tool(ToolDef::new(
+            hole::TOOL,
+            "Drill a hole where the person picked a flat face of an exact part (the spot they pointed at, else the face's own point), as their Hole command does: the part's body becomes `m.brep.hole(body, {on: <face> at: [x y z] diameter: d})`, keeping its name; it starts on the face wherever the face goes, and runs through the part unless `depth` is given. Counterbores and countersinks: fab.apply on that statement (kind, bore_diameter, sink_diameter). Without diameter: what it would write (nothing changes). With diameter: committed, one undo step.",
+            schema(r#""picks":{"description":"A pick's id (p3), or a list; the face picked last is drilled; default all the picks."},"diameter":{"description":"Across, in mm (a number or \"3.4mm\"). Leave it out to see the plan."},"depth":{"description":"How deep in mm; leave it out for a hole through."}"#, &[]),
+            Risk::Act,
+        ))
+        .with_tool(ToolDef::new(
+            shell::TOOL,
+            "Hollow the exact part the person picked faces of, open at those faces, as their Shell command does: the part's body becomes `m.brep.shell(body, thickness, {open: [faces]})`, keeping its name; a part that is a shell already has its wall set. Without thickness: what it would write (nothing changes). With thickness: committed, one undo step.",
+            schema(r#""picks":{"description":"A pick's id (p3), or a list; their faces are left open; default all the picks."},"thickness":{"description":"The wall in mm (a number or \"2mm\"). Leave it out to see the plan."}"#, &[]),
             Risk::Act,
         ))
         .with_tool(ToolDef::new(
@@ -3377,6 +3391,8 @@ impl Session {
             picks::TOOL => self.select_tool(args),
             round::TOOL => self.round_tool(args),
             pull::TOOL => self.pull_tool(args),
+            hole::TOOL => self.hole_tool(args),
+            shell::TOOL => self.shell_tool(args),
             volumes::TOOL => self.settings_volume_tool(args, cancelled),
             volumes::FIT_TOOL => self.fit_tool(args, cancelled),
             "make_printable" => match str_arg(args, "object") {

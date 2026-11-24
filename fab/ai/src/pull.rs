@@ -108,6 +108,9 @@ impl Session {
         let b = self.exact_body(&p.object)?.ok_or_else(|| format!("`{}` is not an exact part: pull takes an exact part's face", p.object))?;
         let face = b.faces.iter().find(|f| inspect::face_holds(&b, f.id, name)).ok_or_else(|| format!("the part has no face `{name}` any more"))?;
         let named = inspect::face_named(&b, face.id, name).ok_or_else(|| format!("the part has no face `{name}` any more"))?;
+        if let Some(why) = inspect::shared_name(&b, face.id, name) {
+            return Err(why);
+        }
         let sid = b.parts.get(&named.origin).cloned().ok_or_else(|| format!("`{name}` comes from no solid of the script"))?;
         let Role::Named(role) = &named.role else {
             return self.pull_step(p, name, face.normal);

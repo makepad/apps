@@ -376,6 +376,9 @@ pub struct ExactBody {
     /// The script's name of each part a face name comes from, by its step's key: `b` of
     /// `b.top`.
     pub parts: HashMap<makepad_csg_graph::Key, String>,
+    /// The steps the body holds more than once (the same box twice, each placed): their faces
+    /// share names, so a name of theirs picks every copy.
+    pub repeated: Vec<makepad_csg_graph::Key>,
 }
 
 /// One solid of the program after evaluation.
@@ -514,6 +517,7 @@ pub fn lost_words(proto: &str) -> (&'static str, &'static str, &'static str) {
         "BrepChamfer" => ("chamfer", "edge", "bevel"),
         "BrepShell" => ("shell", "face", "leave open"),
         "BrepPull" => ("pull", "face", "pull"),
+        "BrepHole" => ("hole", "face", "drill"),
         _ => ("fillet", "edge", "round"),
     }
 }
@@ -2066,25 +2070,54 @@ impl Evaluator {
         let measure = measure.map_err(|f| f.message)?;
         let (edges, faces) = self.graph.brep_entities(graph, node).ok_or("not an exact body")?.map_err(|f| f.message)?;
         // Each part's own steps: its builder's and its placement's (a placed body keeps its faces'
-        // names).
-        let mut parts = HashMap::new();
+        // names), named from the object down: a step two parts share (the same box twice, one of
+        // them placed) is named by the part this object reaches it through first.
+        // (a step taken from under a part's placement, as a hole drilled in the body's own frame,
+        // is still that part's)
+        let mut by_node: HashMap<makepad_csg_graph::NodeId, Vec<&String>> = HashMap::new();
         for (&solid, id) in last[g].nodes.iter().zip(&last[g].ids) {
             let mut at = solid;
             loop {
-                match &graph.node(at).op {
-                    makepad_csg_graph::Op::Tag { source, .. } => at = *source,
-                    makepad_csg_graph::Op::Brep { op, inputs } => {
-                        parts.entry(graph.node(at).key).or_insert_with(|| id.clone());
-                        match (op, inputs.first()) {
-                            (makepad_csg_graph::BrepOp::Place { .. }, Some(input)) => at = *input,
-                            _ => break,
-                        }
-                    }
-                    _ => break,
+                by_node.entry(at).or_default().push(id);
+                let next = match &graph.node(at).op {
+                    makepad_csg_graph::Op::Tag { source, .. } => Some(*source),
+                    makepad_csg_graph::Op::Brep { op: makepad_csg_graph::BrepOp::Place { .. }, inputs } => inputs.first().copied(),
+                    _ => None,
+                };
+                match next {
+                    Some(n) => at = n,
+                    None => break,
                 }
             }
         }
-        Ok(Some(ExactBody { measure, edges, faces, parts }))
+        let mut parts = HashMap::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut queue = std::collections::VecDeque::from([node]);
+        while let Some(at) = queue.pop_front() {
+            if !seen.insert(at) {
+                continue;
+            }
+            queue.extend(graph.node(at).op.inputs());
+            if let (Some(ids), makepad_csg_graph::Op::Brep { .. }) = (by_node.get(&at), &graph.node(at).op) {
+                parts.entry(graph.node(at).key).or_insert_with(|| ids[0].to_string());
+            }
+        }
+        // How often the body holds each step: its paths from the object, summed by key (a node's
+        // inputs come before it, so from the object down is by falling index).
+        let mut paths: HashMap<makepad_csg_graph::NodeId, u64> = HashMap::from([(node, 1)]);
+        let mut order: Vec<makepad_csg_graph::NodeId> = seen.into_iter().collect();
+        order.sort_unstable_by(|a, b| b.cmp(a));
+        let mut times: HashMap<makepad_csg_graph::Key, u64> = HashMap::new();
+        for n in order {
+            let here = paths.get(&n).copied().unwrap_or(0);
+            *times.entry(graph.node(n).key).or_default() += here;
+            for i in graph.node(n).op.inputs() {
+                *paths.entry(i).or_default() += here;
+            }
+        }
+        let mut repeated: Vec<_> = times.into_iter().filter(|(_, t)| *t > 1).map(|(k, _)| k).collect();
+        repeated.sort_unstable();
+        Ok(Some(ExactBody { measure, edges, faces, parts, repeated }))
     }
 
     /// Solids `names` of a compiled script as model-frame meshes (positions, triangles),
@@ -3013,7 +3046,7 @@ impl Evaluator {
                 };
                 let names = match &p.graph.node(node).op {
                     Op::Brep { op: BrepOp::Fillet { edges, .. } | BrepOp::Chamfer { edges, .. }, .. } => !edges.named.is_empty(),
-                    Op::Brep { op: BrepOp::Shell { open: Open::Faces(_), .. } | BrepOp::Pull { .. }, .. } => true,
+                    Op::Brep { op: BrepOp::Shell { open: Open::Faces(_), .. } | BrepOp::Pull { .. } | BrepOp::Hole { on: Some(_), .. }, .. } => true,
                     _ => false,
                 };
                 if !names || seen.contains(&node) {

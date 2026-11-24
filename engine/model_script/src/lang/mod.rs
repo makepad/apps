@@ -1594,22 +1594,36 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
                 let source = field_child(self, "source")?;
                 Op::Chamfer { source, size: f.len("size")?, edges: self.edges(&f)? }
             }
-            "Hole" => {
-                let source = field_child(self, "source")?;
+            "Hole" | "BrepHole" => {
+                let exact = f.proto.name == "BrepHole";
+                let source = if exact { brep_child(self, "source", f.need("source")?)? } else { field_child(self, "source")? };
                 let kind = match f.choice("kind", "simple")? {
                     "counterbore" => HoleKind::Counterbore { bore_diameter: f.len("bore_diameter")?, bore_depth: f.len("bore_depth")? },
                     "countersink" => HoleKind::Countersink { sink_diameter: f.len("sink_diameter")?, angle: f.opt_angle("angle")?.unwrap_or(90.0) },
                     "tapped" => HoleKind::Tapped { pitch: f.opt_len("pitch")?, clearance: f.opt_len("clearance")?.unwrap_or(0.15 * self.unit / 1000.0) },
                     _ => HoleKind::Simple,
                 };
-                let dir = match f.get("dir") {
-                    Some(v) => {
-                        let a = f.nums("dir", v, 3)?;
-                        [a[0], a[1], a[2]]
+                let dir = f.get("dir").map(|v| f.nums("dir", v, 3).map(|a| [a[0], a[1], a[2]])).transpose()?;
+                let diameter = f.len("diameter")?;
+                let depth = f.opt_len("depth")?;
+                let at = f.points3("at")?;
+                if exact {
+                    let on = f.get("on").map(|v| self.selector_face(&f, "on", v)).transpose()?;
+                    let hole = BrepOp::Hole { kind, diameter, depth, at, dir, on };
+                    // A placed body is drilled in its own frame, before its placement: its holes'
+                    // points are the body's and move with it.
+                    match &self.graph.node(source).op {
+                        Op::Brep { op: BrepOp::Place { at: moved, rotate, scale }, inputs } if inputs.len() == 1 => {
+                            let (placed, inner) = (BrepOp::Place { at: *moved, rotate: *rotate, scale: *scale }, inputs[0]);
+                            let drilled = self.skipped(id, hole, inner);
+                            let drilled = self.push(&f, drilled)?;
+                            Op::Brep { op: placed, inputs: vec![drilled] }
+                        }
+                        _ => self.skipped(id, hole, source),
                     }
-                    None => [0.0, -1.0, 0.0],
-                };
-                Op::Hole { source, kind, diameter: f.len("diameter")?, depth: f.opt_len("depth")?, at: f.points3("at")?, dir }
+                } else {
+                    Op::Hole { source, kind, diameter, depth, at, dir: dir.unwrap_or([0.0, -1.0, 0.0]) }
+                }
             }
             "HoleRow" => {
                 let from = f.p3("from")?;
@@ -1917,7 +1931,8 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
     /// Placement also applies when a boolean passes a single operand through.
     fn placed(&mut self, f: &Fields, node: NodeId) -> Res<NodeId> {
         // Placement: scale, then rotate, then move.
-        let at = f.opt_p3("at")?;
+        // An exact hole's `at` places the cutters on its source.
+        let at = if f.proto.name == "BrepHole" { None } else { f.opt_p3("at")? };
         let rotate = f.rotation("rotate")?;
         // A part with a scale of its own (a sweep's sizes along the way) takes no placement scale.
         let scale = match f.get("scale") {

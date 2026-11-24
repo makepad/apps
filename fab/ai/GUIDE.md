@@ -72,7 +72,7 @@ object([head, lock, other], name: "bust")
 
 `fab.inspect` and `fab.tree` list such objects under `objects`, with their bodies' engines and volume: section project.
 
-Handles are opaque: no operators, no fields but an exact part's faces; numbers and vectors stay values. Builders take one options object, operations take inputs first (`m.fillet(part, radius, {edges})`). Every part takes `at`, `rotate` (X, Y, Z, or `{to: [x y z]}`: its Y turned onto that direction), `scale` (a sweep's `scale` is its own). Parts are named by their `let` (`bracket`, `holes[1]`, inner calls `b.fillet`); nothing prints unless `object(part)`. Exact builders: `box sphere cylinder torus extrude revolve sweep loft union subtract intersect fillet chamfer shell offset pull mirror` under `m.brep`. Edge selectors, all engines: `@all`, `{top: true}`, `{bottom: true}`, `{y: [a b]}`, `{within: [[min] [max]]}`, `{dir: @y}`, `{kind: @circle}`, `{convex: true}`, `{concave: true}`, `{min_length: 2mm}`, `{near: [x y z]}`, or a list (any of them).
+Handles are opaque: no operators, no fields but an exact part's faces; numbers and vectors stay values. Builders take one options object, operations take inputs first (`m.fillet(part, radius, {edges})`). Every part takes `at`, `rotate` (X, Y, Z, or `{to: [x y z]}`: its Y turned onto that direction), `scale` (a sweep's `scale` is its own). Parts are named by their `let` (`bracket`, `holes[1]`, inner calls `b.fillet`); nothing prints unless `object(part)`. Exact builders: `box sphere cylinder torus extrude revolve sweep loft union subtract intersect fillet chamfer shell offset pull hole mirror` under `m.brep`. Edge selectors, all engines: `@all`, `{top: true}`, `{bottom: true}`, `{y: [a b]}`, `{within: [[min] [max]]}`, `{dir: @y}`, `{kind: @circle}`, `{convex: true}`, `{concave: true}`, `{min_length: 2mm}`, `{near: [x y z]}`, or a list (any of them).
 
 ## Errors
 
@@ -307,7 +307,7 @@ Each batch is one undo step. Pass the head from `fab.inspect` (or the last
 answer) as `expected` and a fresh `request_id`. A new object: `fab.script` with
 the whole source (and a new `script` file name). Answers are Splash values.
 
-On an exact part, what the person picks takes one-number gestures, the same as theirs: `fab.round` (edges), `fab.pull` (a face: the values that make it, else `m.brep.pull(b, {face: b.top by: 5mm})`, out or in below 0, its holes with it). A new step makes the part's body that step and keeps the part's name.
+On an exact part, what the person picks takes one-number gestures, the same as theirs: `fab.round` (edges), `fab.pull` (a face: the values that make it, else `m.brep.pull(b, {face: b.top by: 5mm})`, out or in below 0, its holes with it), `fab.hole` (`m.brep.hole(b, {on: b.top at: [5mm 10mm 0] diameter: 4mm})`, from that face wherever it goes, through unless given a depth; `h.wall`, a blind one's `h.floor`), `fab.shell` (open at the picked faces). Each makes the part's body its step and keeps the part's name.
 
 <!-- section: field -->
 ## field

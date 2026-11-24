@@ -1365,6 +1365,77 @@ fn a_face_pulled_by_a_step_of_its_own() {
     assert!((v2 - b.measure.volume - a2 * 14.0).abs() < 1e-3 * a2, "the boss and the plate under it cut away: {} -> {}", v2, b.measure.volume);
 }
 
+/// A hole drilled where a face was pointed at, and a part shelled open at its picked faces, as
+/// fab.hole and fab.shell write them (the view's Hole and Shell write the same): each the part's
+/// body made its step, the part keeping its name, the pick following. The hole's point is the
+/// body's own, so moving the body moves its hole; shelled again, a shell's wall is set. Two
+/// identical parts as two objects each read their own names; a body that holds the same box
+/// twice has its copies' faces share names, and Pull, Hole, Shell and Round by them refuse.
+#[test]
+fn holes_and_shells_from_picks() {
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    s.rebuild().unwrap();
+    let h = head(&s);
+    let source = format!("{PRELUDE}let b = m.brep.box({{size: [40mm 20mm 30mm]}})\nlet c = m.brep.box({{size: [40mm 20mm 30mm] at: [60mm 0 0]}})\nlet leg1 = m.brep.box({{size: [10mm 10mm 10mm] at: [-20mm 0 0]}})\nlet leg2 = m.brep.box({{size: [10mm 10mm 10mm] at: [20mm 0 0]}})\nlet legs = m.brep.union(leg1, leg2)\nobject(b)\nobject(c)\nobject(legs)\n");
+    tool_ok(&mut s, "script", &[("request_id", "a"), ("expected", &h), ("script", "cut.cad.splash"), ("source", &source)]);
+    let body = |s: &mut Session, object: &str| s.exact_body(object).unwrap().unwrap();
+    let src = |s: &Session| s.model.source("cut.cad.splash").unwrap().to_string();
+    let pi = std::f64::consts::PI;
+    // A hole where c's top was pointed at (plate frame x 65), written in c's own frame: 4 mm
+    // across, through.
+    let r = s.call("select", &args(r#"{"set":[{"solid":"cut/c","select":"c.top","at":[65,10,0]}]}"#), None);
+    assert!(r.ok, "c's top is c's own, not b's: {}", r.text);
+    let plan = s.call("hole", &args("{}"), None);
+    assert!(plan.ok && plan.text.contains("let c = m.brep.hole(c, {on: c.top at: [5mm 10mm 0mm] diameter: <diameter>})") && plan.text.contains("through"), "the hole's plan: {}", plan.text);
+    let r = s.call("hole", &args(r#"{"diameter":4}"#), None);
+    assert!(r.ok && src(&s).contains("let c = m.brep.hole(c_box, {on: c_box.top at: [5mm 10mm 0mm] diameter: 4mm})"), "the body becomes its hole: {}\n{}", r.text, src(&s));
+    let v = body(&mut s, "cut/c").measure.volume;
+    assert!((24000.0 - pi * 4.0 * 20.0 - v).abs() < 1.0, "a hole 4 mm across through 20 mm: {v}");
+    let r = s.call("select", &args("{}"), None);
+    assert!(r.ok && r.text.contains("label: \"c_box.top\"") && !r.text.contains("dropped"), "the pick follows its face: {}", r.text);
+    // The hole's own wall is a curved face: it takes no hole.
+    let r = s.call("select", &args(r#"{"set":[{"solid":"cut/c","select":"c.wall"}]}"#), None);
+    assert!(r.ok, "the hole's wall has its name: {}", r.text);
+    let r = s.call("hole", &args(r#"{"diameter":2}"#), None);
+    assert!(!r.ok && r.text.contains("a hole starts on a flat face: `c.wall` is curved"), "{}", r.text);
+    // c moved 30 mm: its hole goes with it.
+    let h = head(&s);
+    tool_ok(&mut s, "apply", &[("request_id", "b"), ("expected", &h), ("script", "cut.cad.splash"), ("edits", "set(c_box.at.0, 90mm)")]);
+    let c = body(&mut s, "cut/c");
+    let wall = c.faces.iter().find(|f| f.normal.is_none() && crate::inspect::face_holds(&c, f.id, "c.wall")).expect("the hole's wall");
+    assert!((wall.at[0] - 95.0).abs() < 2.01 && wall.at[2].abs() < 2.01, "the hole moved with its body to x 95: {:?}", wall.at);
+    // b shelled open at its top, 2 mm walls: the cavity 36 x 18 x 26.
+    let r = s.call("select", &args(r#"{"set":[{"solid":"cut/b","select":"b.top"}]}"#), None);
+    assert!(r.ok, "{}", r.text);
+    let plan = s.call("shell", &args("{}"), None);
+    assert!(plan.ok && plan.text.contains("let b = m.brep.shell(b, <thickness>, {open: b.top})"), "the shell's plan: {}", plan.text);
+    // A wall past half the box's 20 mm would leave nothing inside: refused, nothing written.
+    let r = s.call("shell", &args(r#"{"thickness":12}"#), None);
+    assert!(!r.ok && r.text.contains("shell takes 0.1 to 9.9 mm here") && !src(&s).contains("m.brep.shell("), "a wall thicker than half the part: {}", r.text);
+    let r = s.call("shell", &args(r#"{"thickness":2}"#), None);
+    assert!(r.ok && src(&s).contains("let b = m.brep.shell(b_box, 2mm, {open: b_box.top})"), "the body becomes its shell: {}\n{}", r.text, src(&s));
+    let v = body(&mut s, "cut/b").measure.volume;
+    assert!((24000.0 - 36.0 * 18.0 * 26.0 - v).abs() < 1.0, "walls of 2 mm, open at the top: {v}");
+    // Shelled again from a face of the shell: its wall, set where it is.
+    let r = s.call("select", &args(r#"{"set":[{"solid":"cut/b","select":"b_box.front"}]}"#), None);
+    assert!(r.ok, "{}", r.text);
+    let plan = s.call("shell", &args("{}"), None);
+    assert!(plan.ok && plan.text.contains("a shell already") && plan.text.contains("set(b.thickness, <thickness>)"), "a shell's wall: {}", plan.text);
+    let r = s.call("shell", &args(r#"{"thickness":3}"#), None);
+    assert!(r.ok && src(&s).contains("m.brep.shell(b_box, 3mm, {open: b_box.top})") && src(&s).matches("m.brep.shell(").count() == 1, "one shell, its wall 3 mm: {}\n{}", r.text, src(&s));
+    let v = body(&mut s, "cut/b").measure.volume;
+    assert!((24000.0 - 34.0 * 17.0 * 24.0 - v).abs() < 1.0, "walls of 3 mm: {v}");
+    // leg2's top is named as leg1's (the same box twice): an edit by that name could land on
+    // leg1, so none is made.
+    let r = s.call("select", &args(r#"{"set":[{"solid":"cut/legs","select":"leg1.top","at":[20,5,0]},{"solid":"cut/legs","select":"m.edge(leg1.top, leg1.front)"}]}"#), None);
+    assert!(r.ok, "{}", r.text);
+    let h = head(&s);
+    for (tool, value) in [("pull", r#"{"by":2}"#), ("hole", r#"{"diameter":2}"#), ("shell", r#"{"thickness":1}"#), ("round", r#"{"radius":1}"#)] {
+        let r = s.call(tool, &args(value), None);
+        assert!(!r.ok && r.text.contains("two faces share the name `leg1.") && head(&s) == h, "{tool} by a name two copies share is refused: {}", r.text);
+    }
+}
+
 #[test]
 fn a_filleted_bracket_through_the_tools() {
     let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());

@@ -660,6 +660,7 @@ pub fn selector_site(p: &Program, id: &str, index: usize) -> Result<SelectorSite
             let field = match s.proto {
                 "BrepShell" => "open",
                 "BrepPull" => "face",
+                "BrepHole" => "on",
                 _ => "edges",
             };
             let mut list = field_at(p, s, field)?.ok_or_else(gone)?.loc().clone();

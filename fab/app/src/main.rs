@@ -1365,9 +1365,16 @@ impl App {
                 cx.action(ShellAction::ShowCode(!self.state.ui.code_shown()));
                 Handled
             }
-            "round" | "chamfer" | "pull" => {
+            "round" | "chamfer" | "pull" | "hole" | "shell" => {
                 use fab_ai::round::Op;
-                self.round_start(cx, if n == "round" { Op::Round } else if n == "chamfer" { Op::Chamfer } else { Op::Pull });
+                let op = match n.as_str() {
+                    "round" => Op::Round,
+                    "chamfer" => Op::Chamfer,
+                    "pull" => Op::Pull,
+                    "hole" => Op::Hole,
+                    _ => Op::Shell,
+                };
+                self.round_start(cx, op);
                 Handled
             }
             "insert selector" => {

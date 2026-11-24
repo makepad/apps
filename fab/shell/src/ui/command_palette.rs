@@ -55,6 +55,8 @@ pub const COMMANDS: &[(&str, &str, Option<Key>)] = &[
     ("round", "Round the Picked Edges", None),
     ("chamfer", "Chamfer the Picked Edges", None),
     ("pull", "Pull the Picked Face", None),
+    ("hole", "Drill a Hole at the Picked Face", None),
+    ("shell", "Shell, Open at the Picked Faces", None),
     ("drop to plate", "Drop to Plate", None),
     ("arrange plate", "Arrange Plate", None),
     ("toggle overhangs", "Overhangs", None),

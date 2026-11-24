@@ -2684,4 +2684,19 @@ fn the_persons_numbers_hold_the_ai_to_them() {
     let r = call(&mut s, "apply", &[("request_id", "e"), ("expected", &h), ("edits", "let tag = m.box({size: [5mm 2mm 5mm] at: [30mm, 1mm, 0]})\nobject(tag)")]);
     assert!(r.ok, "an unrelated edit commits: {}", r.text);
     std::fs::remove_dir_all(&dir).ok();
+    // a one-shot tool's fix is an AI edit too: an arm thickened past the person's width is refused
+    // and says to change the expect first; the same fix ticked in the person's own panel commits
+    use crate::strengthen::tests as st;
+    let (mut f, engine) = st::plate(&format!("{}m.expect(\"no wider than 100.4 mm\", figure, {{x: {{max: 100.4mm}}}})\n", st::FIGURE));
+    let held = &f.last.as_ref().unwrap().expects;
+    assert!(held.len() == 1 && held[0].verdict() == fab_model::expect::Verdict::Pass, "a field's width is read from its proven extent: {held:?}");
+    st::slice(&f, &engine);
+    let list = st::spots(&st::find(&mut f, r#"{"min_thickness":12}"#));
+    let arm = list.iter().find(|spot| st::text_of(spot, "where") == "armL").unwrap_or_else(|| panic!("no armL in {list:?}"));
+    let fix = format!(r#"[{{"spot":"{}","fix":"thicken","to":12}}]"#, st::text_of(arm, "id"));
+    let r = st::strengthen(&mut f, &fix);
+    assert!(!r.ok && r.text.contains("no wider than 100.4 mm") && r.text.contains("change the expect first if the person asked for this"), "a tool's fix is refused, and says what to do: {}", r.text);
+    f.by_person = true;
+    let r = st::strengthen(&mut f, &fix);
+    assert!(r.ok && built(&r.text).contains("fail: 1"), "the person's own fix commits, the failure shown: {}", r.text);
 }

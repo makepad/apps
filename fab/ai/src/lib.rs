@@ -998,6 +998,9 @@ pub struct Session {
     strength_head: Option<Head>,
     /// The joint checks of `last` (by content hash and instance).
     joint_checks: Option<([u8; 32], String, Arc<Vec<makepad_csg_mech::JointCheck>>)>,
+    /// The call in hand is the person's own, from Fab's panels (a fix they ticked), not the AI's:
+    /// an edit of it that breaks one of their numbers (`m.expect`) commits ([`Self::expects_gate`]).
+    pub by_person: bool,
     /// The files of plates' working copies read back this session that were not as Fab wrote
     /// them, each taken as it reads (by plate id; one line naming each): the plate list says so.
     pub outside_edits: BTreeMap<String, Vec<String>>,
@@ -1660,7 +1663,7 @@ impl Session {
         let mut eval = Evaluator::new(machine);
         // the calibrated filament sets kept (one that cannot be read, fab.colour_read names)
         eval.calibrated = Arc::new(fab_model::colour_sets::load_all(&documents).0);
-        Session { test_mode: false, test_bed: None, marks: Default::default(), picks: Default::default(), volume_bases: BTreeMap::new(), weak_memo: Arc::default(), strength_before: None, tubes_memo: Arc::default(), plan_memo: Arc::default(), orient_was: None, strength_head: None, model: FabModel::new("Untitled"), eval, path: None, documents, last: None, compiled: None, draft: None, serial: 0, params: None, autosaved: autosave::Snapshot::default(), store: None, plate: None, demo: None, thumb: None, thumb_autosaved: false, saved: None, made_waiting: None, made_last: None, plates_rev: 0, demos: Demos::default(), env_for: None, switched: 0, kept: Vec::new(), built_head: None, print_setup: None, support_memo: Default::default(), slices: None, joint_checks: None, outside_edits: BTreeMap::new() }
+        Session { test_mode: false, test_bed: None, marks: Default::default(), picks: Default::default(), volume_bases: BTreeMap::new(), weak_memo: Arc::default(), strength_before: None, tubes_memo: Arc::default(), plan_memo: Arc::default(), orient_was: None, strength_head: None, model: FabModel::new("Untitled"), eval, path: None, documents, last: None, compiled: None, draft: None, serial: 0, params: None, autosaved: autosave::Snapshot::default(), store: None, plate: None, demo: None, thumb: None, thumb_autosaved: false, saved: None, made_waiting: None, made_last: None, plates_rev: 0, demos: Demos::default(), env_for: None, switched: 0, kept: Vec::new(), built_head: None, print_setup: None, support_memo: Default::default(), slices: None, joint_checks: None, by_person: false, outside_edits: BTreeMap::new() }
     }
 
     fn keep(&mut self, c: Compiled, ev: Evaluated) -> (Arc<Compiled>, Arc<Evaluated>) {
@@ -3036,6 +3039,14 @@ impl Session {
         }
     }
 
+    /// What refuses an AI's edit whose build breaks a number the person gave (`m.expect`) where it
+    /// held in `before`: nothing for the person's own calls ([`Self::by_person`]). `one_shot`: a
+    /// tool's edit (strengthen, orient, volumes), whose refusal says to change the expect first.
+    pub(crate) fn expects_gate<'a>(&self, before: Option<&'a Evaluated>, one_shot: bool) -> impl Fn(&Evaluated) -> Option<fab_model::eval::Failure> + use<'a> {
+        let person = self.by_person;
+        move |next| if person { None } else { fab_model::expect::newly_failing(before, next, one_shot) }
+    }
+
     fn apply_error(&self, e: ApplyError) -> Reply {
         let mut fields = vec![("error", s(e.to_string())), ("head", s(self.model.head().text()))];
         if let ApplyError::Build(f) = &e {
@@ -3188,7 +3199,8 @@ impl Session {
                 Err(e) => self.apply_error(e),
             };
         }
-        match self.model.apply_gated(&mut self.eval, request_id, expected, &changes, cancelled, &|next| if by_ai { fab_model::expect::newly_failing(Some(&ev), next) } else { None }) {
+        let gate = self.expects_gate(Some(&ev), false);
+        match self.model.apply_gated(&mut self.eval, request_id, expected, &changes, cancelled, &|next| if by_ai { gate(next) } else { None }) {
             Ok((applied, built)) => self.commit_reply(vec![
                 ("head", s(applied.head.text())), ("replayed", flag(applied.replayed)),
                 ("changed", arr(applied.changed.iter().map(s))),
@@ -3781,7 +3793,8 @@ impl Session {
                     };
                 }
                 // an edit that breaks a number the person gave is refused, as a build error at it
-                match self.model.apply_gated(&mut self.eval, request_id, expected, &edits, cancelled, &|ev| fab_model::expect::newly_failing(before.as_deref(), ev)) {
+                let gate = self.expects_gate(before.as_deref(), false);
+                match self.model.apply_gated(&mut self.eval, request_id, expected, &edits, cancelled, &gate) {
                     Ok((applied, built)) => {
                         let mut fields = vec![
                             ("head", s(applied.head.text())),

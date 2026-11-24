@@ -3323,10 +3323,11 @@ pub fn tagged_field(n: &makepad_csg_graph::SdfNode, id: u32) -> Option<makepad_c
 }
 
 /// Instance `inst`'s `m.expect` statements judged on its build: each named solid read from its
-/// mesh as the build made it (model frame, mm; an operand's mesh is in the build's cache). A field
-/// solid is not meshed for it (that is read on demand, by `fab.measure`), and a draft (a drag's, a
-/// picture's) is judged when it is built in full: those answer not checked, with why. O(expects)
-/// lookups, and for `wall` one ray per expect.
+/// mesh as the build made it (model frame, mm; an operand's mesh is in the build's cache), a field
+/// solid's size from its proven extent (the proof the layout makes for a part, shared with it). A
+/// field's volume and wall are not read here (its volume is baked in the background, `fab.measure`
+/// reads its wall), and a draft (a drag's, a picture's) is judged when it is built in full: those
+/// answer not checked, with why. O(expects) lookups, and for `wall` one ray per expect.
 fn judge_expects(mesher: &mut makepad_csg_graph::Evaluator, graph: &Graph, nodes: &[NodeId], inst: &crate::program::Instance, cancelled: Option<&dyn Fn() -> bool>) -> Vec<crate::expect::Judged> {
     use crate::expect::{judge, Judged, Measure};
     use makepad_csg_math::Vec3d;
@@ -3334,7 +3335,8 @@ fn judge_expects(mesher: &mut makepad_csg_graph::Evaluator, graph: &Graph, nodes
     let draft = mesher.draft != 1.0;
     let mut out = Vec::new();
     for e in &inst.script.expects {
-        let mut meshes: Option<Result<Vec<(String, Arc<TriMesh>)>, String>> = None;
+        // each named solid: its mesh, or a field's proven box (model frame)
+        let mut meshes: Option<Result<Vec<(String, Result<Arc<TriMesh>, Bounds>)>, String>> = None;
         let mut seen = Vec::new();
         for w in &e.wants {
             let read = match &w.measure {
@@ -3345,14 +3347,16 @@ fn judge_expects(mesher: &mut makepad_csg_graph::Evaluator, graph: &Graph, nodes
                         e.solids.iter().map(|&k| {
                             let id = &p.solids[k].id;
                             let node = *nodes.get(k).ok_or_else(|| format!("`{id}` was not built"))?;
-                            if field_of(graph, node, id).is_some() {
-                                return Err(format!("`{id}` is a field: its size is read on demand, with fab.measure {{what: \"size\"}}"));
+                            if let Some((_, shape)) = field_of(graph, node, id) {
+                                const MODEL: [[f64; 4]; 3] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+                                let key = shape.key();
+                                return field_extent(&shape, key, &MODEL).map(|b| (id.clone(), Err(b))).ok_or_else(|| format!("`{id}` is empty"));
                             }
                             let mesh = mesher.mesh(graph, node, cancelled).map_err(|f| format!("`{id}` did not mesh: {}", f.message))?;
                             if mesh.triangles.is_empty() {
                                 return Err(format!("`{id}` is empty"));
                             }
-                            Ok((id.clone(), mesh))
+                            Ok((id.clone(), Ok(mesh)))
                         }).collect()
                     });
                     match ms {
@@ -3360,18 +3364,32 @@ fn judge_expects(mesher: &mut makepad_csg_graph::Evaluator, graph: &Graph, nodes
                         Ok(ms) => match m {
                             Measure::X | Measure::Y | Measure::Z => {
                                 let k = match m { Measure::X => 0, Measure::Y => 1, _ => 2 };
-                                let (lo, hi) = ms.iter().map(|(_, m)| m.bounding_box()).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), b| (lo.min([b.min.x, b.min.y, b.min.z][k]), hi.max([b.max.x, b.max.y, b.max.z][k])));
+                                let span = |r: &Result<Arc<TriMesh>, Bounds>| match r {
+                                    Ok(m) => {
+                                        let b = m.bounding_box();
+                                        ([b.min.x, b.min.y, b.min.z][k], [b.max.x, b.max.y, b.max.z][k])
+                                    }
+                                    Err(b) => (b.min[k], b.max[k]),
+                                };
+                                let (lo, hi) = ms.iter().map(|(_, r)| span(r)).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), (a, b)| (lo.min(a), hi.max(b)));
                                 Ok(hi - lo)
                             }
+                            _ if ms.iter().any(|(_, r)| r.is_err()) => {
+                                let id = ms.iter().find(|(_, r)| r.is_err()).map_or("", |(id, _)| id.as_str());
+                                Err(match m {
+                                    Measure::VolumeMm3 => format!("`{id}` is a field: its volume is baked in the background once the build is in (fab.inspect has it then)"),
+                                    _ => format!("`{id}` is a field: its wall is read with fab.measure {{what: \"wall\"}}"),
+                                })
+                            }
                             // signed: an inside-out mesh would read negative, and fail plainly
-                            Measure::VolumeMm3 => Ok(ms.iter().map(|(_, m)| m.triangles.iter().map(|t| {
+                            Measure::VolumeMm3 => Ok(ms.iter().filter_map(|(_, r)| r.as_ref().ok()).map(|m| m.triangles.iter().map(|t| {
                                 let (a, b, c) = (m.vertices[t[0] as usize], m.vertices[t[1] as usize], m.vertices[t[2] as usize]);
                                 a.dot(b.cross(c))
                             }).sum::<f64>() / 6.0).sum()),
                             // straight in from the surface point nearest `at`, on the nearest solid
                             Measure::Wall { at } => {
                                 let at = Vec3d { x: at[0], y: at[1], z: at[2] };
-                                let near = ms.iter().filter_map(|(_, m)| {
+                                let near = ms.iter().filter_map(|(_, r)| r.as_ref().ok()).filter_map(|m| {
                                     let bvh = makepad_csg_mesh::bvh::Bvh::build(m);
                                     let (d, q, tri) = bvh.closest(at)?;
                                     Some((d, q, tri, bvh, m))

@@ -377,8 +377,10 @@ fn seen_text(m: &Measure, v: f64) -> String {
 
 /// The first expect of `after` that fails where it did not fail in `before` (the build it follows;
 /// matched by instance and name), as a build error at its line: an AI's edit that breaks a number
-/// the person gave is refused, and says so. One already failing stays a warning.
-pub fn newly_failing(before: Option<&crate::eval::Evaluated>, after: &crate::eval::Evaluated) -> Option<crate::eval::Failure> {
+/// the person gave is refused, and says what to do. One already failing stays a warning.
+/// `one_shot`: the edit is a tool's (strengthen, orient, volumes), which cannot change an expect in
+/// the same batch: the expect changes first, in an edit of its own.
+pub fn newly_failing(before: Option<&crate::eval::Evaluated>, after: &crate::eval::Evaluated, one_shot: bool) -> Option<crate::eval::Failure> {
     let failed_before = |j: &Judged| before.is_some_and(|b| b.expects.iter().any(|k| k.instance == j.instance && k.expect.name == j.expect.name && k.verdict() == Verdict::Fail));
     let j = after.expects.iter().find(|j| j.verdict() == Verdict::Fail && !failed_before(j))?;
     let (line, col) = j.expect.loc.unwrap_or((1, 1));
@@ -389,6 +391,9 @@ pub fn newly_failing(before: Option<&crate::eval::Evaluated>, after: &crate::eva
         id: String::new(),
         op: String::new(),
         lost: None,
-        message: format!("{}. It is the person's number: keep it, or change the expect in the same batch only if they asked for that number to change, and say so", j.fails_with()),
+        message: match one_shot {
+            false => format!("{}. It is the person's number: keep it, or change the expect in the same batch only if they asked for that number to change, and say so", j.fails_with()),
+            true => format!("{}. It is the person's number: change the expect first if the person asked for this (an edit of its own, which says so), then run the tool again", j.fails_with()),
+        },
     })
 }

@@ -3244,9 +3244,9 @@ m.expect("4 holes", holes, {count: 4})
     let (_, built) = m.apply(&mut e, "wider", head, &[sc(Edit::Program { source: wider })], None).expect("a person's edit commits");
     let (_, after) = built.expect("it builds");
     assert!(after.warnings.iter().any(|w| w.contains(":9:") && w.contains("m.expect \"8 mm hole\" fails: x is 10 mm, asked 8 mm")), "a warning at its line: {:?}", after.warnings);
-    let refused = crate::expect::newly_failing(Some(&ev), &after).expect("it fails where it held");
+    let refused = crate::expect::newly_failing(Some(&ev), &after, false).expect("it fails where it held");
     assert!(refused.line == 9 && refused.to_string().contains("It is the person's number"), "{refused}");
-    assert!(crate::expect::newly_failing(Some(&after), &after).is_none(), "one already failing is not refused again");
+    assert!(crate::expect::newly_failing(Some(&after), &after, false).is_none(), "one already failing is not refused again");
     let script = &c.instances[0].script;
     let before = &script.expects;
     let [hole, holes] = before.as_slice() else { panic!("the script must keep both checks: {before:?}") };

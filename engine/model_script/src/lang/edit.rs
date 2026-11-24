@@ -35,6 +35,12 @@ pub enum Edit {
     Remove { solid: String },
     /// Rename a named solid's `let` and every use of the name.
     Rename { solid: String, to: String },
+    /// `code`, written on `solid`, becomes `solid`: `let solid = code` goes right after the
+    /// top-level `let` that bound it, so the part, its placement and every later plain read keep
+    /// the name and read the new solid. What `solid` was takes a free name after its kind
+    /// (`body_union`, `body_fillet2`), read by the new code and by every later dotted read (`body.top`
+    /// names a face of what it was). See [`after`].
+    After { solid: String, code: String },
     /// Move a solid to a sibling's slot (an operand list or top-level statements), or a numbered
     /// statement to another's (`fill#3` to `fill#1`'s).
     Move { solid: String, to: String },
@@ -1165,6 +1171,57 @@ fn collapse(syn: Syntax, call: &Loc, keep: &Loc, gone: &[String]) -> Result<Synt
     Ok(syn)
 }
 
+/// `code` becomes `id` ([`Edit::After`]): its `let` goes right after `id`'s, which takes
+/// [`after_base`]'s name; the new code and the later dotted reads read that (a face of what `id`
+/// was keeps its name with it), later plain reads go on reading `id`, now the new solid, so the
+/// part keeps its id, its placement and what is set on it. Later reads stop at a `let` binding
+/// `id` again.
+fn after(p: &Program, id: &str, code: &str) -> Result<String, String> {
+    let syn = &p.names.syntax;
+    let i = let_stmt(syn, id).ok_or_else(|| e(format!("'{id}' has no `let` of its own at the top level: name it first")))?;
+    if p.solid(id).is_none() {
+        return Err(e(format!("'{id}' is no solid")));
+    }
+    let new = syntax::parse(code).map_err(|x| format!("`{}` does not parse: {}", code.trim(), x.message))?;
+    let was = after_base(syn, id);
+    // A read of `id` (`all`) or a path through it (`id.top`): its `id` reads `was`.
+    let reads_was = |node: &Node, src: &str, all: bool, out: &mut Vec<syntax::edit::Replace>| {
+        let Some(rest) = node.ident().and_then(|n| n.strip_prefix(id)) else { return };
+        if (rest.starts_with('.') || (all && rest.is_empty())) && src.get(node.span.clone()).is_some_and(|t| t.starts_with(id)) {
+            out.push(syntax::edit::Replace::new(node.span.start..node.span.start + id.len(), was.clone()));
+        }
+    };
+    let Kind::Let { pattern_span, .. } = &syn.statements()[i].kind else { unreachable!() };
+    let mut edits = vec![syntax::edit::Replace::new(pattern_span.clone(), was.clone())];
+    for stmt in &syn.statements()[i + 1..] {
+        stmt.walk(&Loc::default(), &mut |_, node| reads_was(node, syn.source(), false, &mut edits));
+        if matches!(&stmt.kind, Kind::Let { names, .. } if names.iter().any(|n| n == id)) {
+            break;
+        }
+    }
+    let mut own = Vec::new();
+    new.walk(&mut |_, node: &Node| reads_was(node, new.source(), true, &mut own));
+    let code = new.apply(&own).map_err(edit_err)?.source().trim().to_string();
+    let renamed = syn.apply(&edits).map_err(edit_err)?;
+    let at = if i + 1 == renamed.statements().len() { At::End } else { At::Before(i + 1) };
+    renamed.insert_statement(&Loc::default(), at, &format!("let {id} = {code}")).map(|x| x.syntax.source().to_string()).map_err(edit_err)
+}
+
+/// The free name what `id` was takes in [`after`]: `id` and its kind (`body_union`), numbered
+/// when taken (`body_fillet2`); `id_base` when its value is no call.
+fn after_base(syn: &Syntax, id: &str) -> String {
+    let kind = let_value(syn, id)
+        .and_then(|at| match &syn.node(&at)?.kind {
+            Kind::Call { callee, .. } => callee.ident()?.rsplit('.').next().map(str::to_string),
+            _ => None,
+        })
+        .filter(|k| valid_name(&format!("{id}_{k}")))
+        .unwrap_or_else(|| "base".into());
+    let base = format!("{id}_{kind}");
+    let free = |n: &str| valid_name(n) && !syn.statements().iter().any(|s| defined(s) == Some(n));
+    std::iter::once(base.clone()).chain((2..).map(|k| format!("{base}{k}"))).find(|n| free(n)).unwrap()
+}
+
 /// Apply one edit to an evaluated program: the new source.
 pub fn apply(p: &Program, edit: &Edit) -> Result<String, String> {
     let syn = &p.names.syntax;
@@ -1276,6 +1333,7 @@ pub fn apply(p: &Program, edit: &Edit) -> Result<String, String> {
             });
             syn.apply(&edits).map(|x| x.source().to_string()).map_err(|x| x.message)
         }
+        Edit::After { solid: id, code } => after(p, id, code),
         Edit::RootArg { kind, solid: id, name, code } => {
             let s = solid(p, id)?;
             let index = p.solids.iter().position(|x| std::ptr::eq(x, s)).unwrap();

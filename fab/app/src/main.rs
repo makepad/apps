@@ -27,6 +27,7 @@ mod live_slice;
 mod marks;
 mod mass;
 mod picks;
+mod round;
 mod mech_check;
 mod mech_flex;
 mod mech_loose;
@@ -604,6 +605,13 @@ pub struct App {
     /// A draft showing whose statements lost their selector: the next pick names one again.
     #[rust]
     repick: Option<picks::RePick>,
+    /// Round or Chamfer on the picks, while it lasts; the plan asked for it; how many started.
+    #[rust]
+    round: Option<round::RoundCmd>,
+    #[rust]
+    round_ask: Option<u64>,
+    #[rust]
+    round_rev: u64,
     /// The job of a typed commit refused for a lost selector: its strip line goes with the draft.
     #[rust]
     draft_job: Option<makepad_widgets::jobs::JobId>,
@@ -1354,6 +1362,10 @@ impl App {
                 cx.action(ShellAction::ShowCode(!self.state.ui.code_shown()));
                 Handled
             }
+            "round" | "chamfer" => {
+                self.round_start(cx, n == "chamfer");
+                Handled
+            }
             "insert selector" => {
                 self.insert_selectors(cx);
                 Handled
@@ -2054,6 +2066,8 @@ impl App {
 
     /// One undo or redo press, queued in the shared order whichever pane has the focus.
     fn history_step(&mut self, cx: &mut Cx, undo: bool) {
+        // a command at a pick ends: what it drags may be undone
+        self.round_end(cx);
         self.undo_order.press(undo);
         self.pump_history(cx);
     }
@@ -2210,6 +2224,7 @@ impl App {
     }
 
     fn host_done(&mut self, cx: &mut Cx, done: &model_host::Done) {
+        self.round_done(cx, done);
         live_slice::load_over(done.id);
         self.picks_done(cx, done);
         self.mass_done(cx, done);
@@ -2853,6 +2868,9 @@ impl App {
         if !matches!(a, P::Hover(_) | P::Focus(_)) {
             self.startup_monitor_done = true;
         }
+        if self.round_param(cx, a) {
+            return;
+        }
         match a {
             P::Hover(k) => {
                 if self.state.params.hover != *k {
@@ -2975,6 +2993,8 @@ impl App {
                 self.param_job = Some(id);
                 self.param_commit = Some(ParamCommit { id, key: key.clone(), said, value: param_view::model_value(&asked) });
             }
+            // the command at a pick (Round) ends: its handle goes
+            P::EndCommand => self.round_end(cx),
             P::Cancel { .. } => {
                 self.forget_drag();
                 self.state.params.dragging = None;
@@ -3480,6 +3500,12 @@ impl App {
     /// Build the ghost of the tool bodies `key` shapes at `value` (newest request wins).
     /// The plate's distance-field parts at a dragged value (compiled, not meshed).
     fn request_live(&mut self, key: &str, value: &fab::params::ParamValue) {
+        self.request_live_with(key, value, None);
+    }
+
+    /// [`Self::request_live`] with the change that writes the value when no parameter holds it
+    /// (a command's at a pick).
+    fn request_live_with(&mut self, key: &str, value: &fab::params::ParamValue, change: Option<fab_model::Change>) {
         let (Some(live), Some((program, model)), Some(ev), Some(host)) = (&self.live, &self.program, &self.plate, &self.host) else { return };
         // each field part's whole placement: the live shape is the model's, before a stretch
         let parts: Vec<(String, [[f64; 4]; 3])> = ev.plate.placed_parts().enumerate().filter_map(|(i, p)| ev.placed_field(i).map(|f| (p.object.clone(), f.to_printer))).collect();
@@ -3489,7 +3515,7 @@ impl App {
         self.live_gen += 1;
         // the slice of the old value stops now; the new fields' input restarts it
         live_slice::shape_changed();
-        live.request(sdf_live::LiveRequest { gen: self.live_gen, program: program.clone(), model: model.clone(), ev: ev.clone(), key: key.to_string(), value: param_view::model_value(value), parts, asked: std::time::Instant::now(), grow_runs: host.grow_runs.clone() });
+        live.request(sdf_live::LiveRequest { gen: self.live_gen, program: program.clone(), model: model.clone(), ev: ev.clone(), key: key.to_string(), value: param_view::model_value(value), change, parts, asked: std::time::Instant::now(), grow_runs: host.grow_runs.clone() });
     }
 
     /// Distance-field parts' live fields resliced: the committed plate with the sculpted
@@ -5171,6 +5197,9 @@ impl MatchEvent for App {
                     }
                     HostAction::Preview(p) => {
                         self.host_preview(cx, p);
+                    }
+                    HostAction::RoundPlan { id, plan } => {
+                        self.round_planned(cx, *id, plan);
                     }
                     HostAction::Solved(solved) => {
                         if let (Some(solved), Some(host)) = (solved.lock().ok().and_then(|mut s| s.take()), self.host.as_mut()) {

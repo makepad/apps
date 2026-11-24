@@ -699,6 +699,22 @@ fn pick_names_what_a_pixel_shows() {
     let first = got[0].0.clone();
     assert_eq!(select(&mut s, &format!(r#"{{"remove":"{first}"}}"#)).len(), 1);
     assert!(select(&mut s, r#"{"clear":true}"#).is_empty());
+    // fab.round, as the view's Round drags it: a blended crease by its blend's radius, a hard
+    // union made a blend; one undo step each.
+    let h = head(&s);
+    tool_ok(&mut s, "script", &[("request_id", "r"), ("expected", &h), ("script", "doll.cad.splash"), ("source", &source)]);
+    select(&mut s, r#"{"set":[["torso","head"]]}"#);
+    let plan = s.call("round", &args("{}"), None);
+    assert!(plan.ok && plan.text.contains("set(doll.radius, <value>)") && plan.text.contains("`doll`'s blend"), "a blended crease rounds by its blend's radius: {}", plan.text);
+    let r = s.call("round", &args(r#"{"radius":"2mm"}"#), None);
+    assert!(r.ok && s.model.source("doll.cad.splash").unwrap().contains("let doll = m.blend([torso head], 2mm)"), "the blend's radius is set: {}", r.text);
+    let r = s.call("round", &args(r#"{"radius":80}"#), None);
+    assert!(!r.ok && r.text.contains("takes 0 to 50 mm"), "a radius out of range is refused: {}", r.text);
+    let h = head(&s);
+    tool_ok(&mut s, "script", &[("request_id", "u"), ("expected", &h), ("script", "doll.cad.splash"), ("source", &source.replace("m.blend([torso head], 1mm)", "m.union(torso, head)"))]);
+    select(&mut s, r#"{"set":[["torso","head"]]}"#);
+    let r = s.call("round", &args(r#"{"radius":1.5}"#), None);
+    assert!(r.ok && s.model.source("doll.cad.splash").unwrap().contains("let doll = m.blend([torso head], 1.5mm)"), "a hard union becomes a blend: {}", r.text);
 }
 
 /// The AI's loop on a jointed chain: write it, check its joints, run it, read the verdicts.
@@ -1332,6 +1348,22 @@ fn a_filleted_bracket_through_the_tools() {
     let named = format!("{}m.edge(b.left, b.front){}", &capped[..site.span.start], &capped[site.span.end..]);
     let (r, problem) = s.set_source("block.cad.splash", &named);
     assert!(r.ok && problem.is_none() && s.draft.is_none(), "named again, it commits: {}", r.text);
+    // fab.round on an edge, as the view's Round drags it: the part's body becomes its fillet, what
+    // it was renamed by its kind; the part keeps its id; one undo step.
+    let r = s.call("select", &args(r#"{"set":[{"solid":"block/r","select":"m.edge(b.left, b.back)"}]}"#), None);
+    assert!(r.ok, "{}", r.text);
+    let plan = s.call("round", &args("{}"), None);
+    assert!(plan.ok && plan.text.contains("after(r)") && plan.text.contains("let r = m.brep.fillet(r, <value>, {edges: m.edge(") && plan.text.contains("rounds 1 edge of `r`: `r` becomes its fillet"), "{}", plan.text);
+    let chamfer = s.call("round", &args(r#"{"chamfer":true}"#), None);
+    assert!(chamfer.ok && chamfer.text.contains("let r = m.brep.chamfer(r, <value>,"), "a chamfer bevels the same edges: {}", chamfer.text);
+    let r = s.call("round", &args(r#"{"radius":2}"#), None);
+    let src = s.model.source("block.cad.splash").unwrap().to_string();
+    assert!(r.ok && src.contains("let r_fillet = m.brep.fillet(cut, 1mm,") && src.contains("let r = m.brep.fillet(r_fillet, 2mm, {edges: m.edge(") && src.contains("object(r)\n"), "the body becomes its round, what it was is r_fillet: {}\n{src}", r.text);
+    assert!(s.last.as_ref().unwrap().plate.parts.iter().any(|p| p.object == "block/r"), "the part is still block/r");
+    // an upstream size change: the round stays on its edge
+    let h = head(&s);
+    let r = tool_ok(&mut s, "apply", &[("request_id", "rs"), ("expected", &h), ("script", "block.cad.splash"), ("edits", "set(b.size, [50mm 20mm 30mm])")]);
+    assert!(s.last.as_ref().unwrap().drifted.is_empty() && !r.text.contains("lost"), "the round holds its edge through a size change: {}", r.text);
     // Selectors written off the step's line: one a script fn's call passes (named again where the
     // call writes it), one in the list a top-level `let` binds (its item there), and one a fn's
     // body writes, named again there in that code's names for every call.

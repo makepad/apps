@@ -11,6 +11,8 @@
 //! replace(width, param(30mm, min: 20mm, max: 40mm))   // a top-level `let` of a plain value
 //! remove(lid)
 //! rename(lid, cover)
+//! after(body)                             // the next `let body` becomes body, right after `let body`
+//! let body = m.brep.fillet(body, 2mm, {edges: m.edge(body.top, body.front)})   // what body was is now body_<kind>
 //! set(fill#2.material, red)              // a fill, by number in script order (fab.params lists them)
 //! remove(fill#1)
 //! move(fill#3, fill#1)                   // fill#3 takes fill#1's place: fills paint in order, the last on top
@@ -84,11 +86,21 @@ pub fn parse(text: &str) -> Result<Vec<Edit>, String> {
     let mut out = Vec::new();
     // `before(name)`: where the statements added after it go (else each finds its own place).
     let mut anchor: Option<(String, bool)> = None;
+    let mut after: Option<String> = None;
     for (i, stmt) in tree.statements().iter().enumerate() {
         let at = |m: String| {
             let (line, col) = makepad_model_script::lang::names::Names::line_col_of(src, stmt.span.start);
             format!("edit {} ({line}:{col}): {m}", i + 1)
         };
+        if let Some(solid) = after.take() {
+            match &stmt.kind {
+                Kind::Let { keyword, names, pattern_span, value: Some(value) } if keyword == "let" && names.len() == 1 && src[pattern_span.clone()] == *solid => {
+                    out.push(Edit::After { solid, code: value.text(src).to_string() });
+                    continue;
+                }
+                _ => return Err(at(format!("after({solid}) takes `let {solid} = code` as its next statement: the code becomes {solid}, the part keeping its name"))),
+            }
+        }
         let call = stmt.as_call();
         let args = words(call.map(|(_, a)| a).unwrap_or(&[]));
         let need = |k: usize, what: &str| -> Result<&Word, String> { args.get(k).ok_or_else(|| at(format!("{} takes {what}", call.unwrap().0))) };
@@ -110,6 +122,14 @@ pub fn parse(text: &str) -> Result<Vec<Edit>, String> {
                 anchor = Some((need(0, "(name): the statements added after it go before that name's `let` or `fn`")?.path(src), false));
                 continue;
             }
+            Some("after") => {
+                let [solid] = args.as_slice() else { return Err(at("after takes one solid name, followed by `let name = code` of that name".into())) };
+                if let Some((name, _)) = &anchor {
+                    return Err(at(format!("after cannot follow before({name}) while it places this batch's added statements")));
+                }
+                after = Some(solid.path(src));
+                continue;
+            }
             _ => Edit::Add {
                 code: stmt.text(src).to_string(),
                 before: anchor.as_mut().map(|(name, used)| {
@@ -122,6 +142,9 @@ pub fn parse(text: &str) -> Result<Vec<Edit>, String> {
     }
     if let Some((name, false)) = anchor {
         return Err(format!("before({name}) places the statements added after it: none follows"));
+    }
+    if let Some(solid) = after {
+        return Err(format!("after({solid}) takes `let {solid} = code` as its next statement: none follows"));
     }
     if out.is_empty() {
         return Err("no edits: write Splash statements (set(height, 80mm), let lid = m.box({..}), object(lid), ...)".into());

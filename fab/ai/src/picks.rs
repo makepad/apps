@@ -457,16 +457,16 @@ fn side_words(lo: P3, hi: P3, p: P3, normal: P3) -> String {
 }
 
 /// What a description says of one solid.
-struct Facts {
-    id: String,
-    short: String,
-    builder: String,
+pub(crate) struct Facts {
+    pub(crate) id: String,
+    pub(crate) short: String,
+    pub(crate) builder: String,
     /// `file:line` and the line itself.
     statement: Option<(String, String)>,
     bounds: Option<(P3, P3)>,
     values: Vec<String>,
     /// The solid it is part of, then that one's, outward.
-    parents: Vec<String>,
+    pub(crate) parents: Vec<String>,
     /// The printed object it is in, and that part's index on the plate.
     object: String,
     part: usize,
@@ -497,7 +497,7 @@ fn tol_of(pixel: Option<(f64, f64)>, depth: f64, scale: f64) -> f64 {
 
 impl Session {
     /// Solid `name`'s facts for a description.
-    fn facts(&mut self, name: &str) -> Result<Facts, String> {
+    pub(crate) fn facts(&mut self, name: &str) -> Result<Facts, String> {
         let located = self.locate(name)?;
         let (ev, c) = (self.shown_last().ok_or("nothing is built yet")?, self.shown_compiled().ok_or("nothing is built yet")?);
         let (inst, i) = c.part(&located.name).ok_or_else(|| format!("no solid '{}'", located.name))?;
@@ -723,7 +723,7 @@ impl Session {
 
     /// Printed object `object`'s exact body on this build, read once per build; None when it is
     /// not exact.
-    fn exact_body(&mut self, object: &str) -> Result<Option<Arc<fab_model::eval::ExactBody>>, String> {
+    pub(crate) fn exact_body(&mut self, object: &str) -> Result<Option<Arc<fab_model::eval::ExactBody>>, String> {
         let current = match (&self.picks.on, &self.shown_last()) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             _ => false,

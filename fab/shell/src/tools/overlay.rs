@@ -303,6 +303,14 @@ impl FabToolOverlay {
                 self.draw_panel.draw_abs(cx, r);
                 self.small_text(cx, r.pos + dvec2(9.0, 5.0), kind.label(), if on { vec4(1.0, 1.0, 1.0, 1.0) } else { self.color_measure });
             }
+            // the commands the picks take (Round, Chamfer): the one running lit
+            let running = state.params.command.as_ref().map(|c| c.param.label.as_str());
+            for (r, label, _) in crate::tools::picks::commands(rect, &picks.list) {
+                let on = running == Some(label);
+                self.draw_panel.color = if on { vec4(self.color_accent.x, self.color_accent.y, self.color_accent.z, 0.9) } else { vec4(0.06, 0.06, 0.07, 0.8) };
+                self.draw_panel.draw_abs(cx, r);
+                self.small_text(cx, r.pos + dvec2(9.0, 5.0), label, if on { vec4(1.0, 1.0, 1.0, 1.0) } else { self.color_measure });
+            }
             self.draw_panel.color = vec4(0.06, 0.06, 0.07, 0.92);
         }
         let at = |p: [f64; 3]| proj.project(vec3(p[0] as f32 * 0.001, p[1] as f32 * 0.001, p[2] as f32 * 0.001));
@@ -380,6 +388,10 @@ impl FabToolOverlay {
             if crate::tools::picks::active(state) {
                 if let Some((_, kind)) = crate::tools::picks::strip(self.area.rect(cx)).into_iter().find(|(r, _)| r.contains(e.abs)) {
                     cx.action(PickAction::Filter(kind));
+                    return;
+                }
+                if let Some((.., command)) = crate::tools::picks::commands(self.area.rect(cx), &state.picks.list).into_iter().find(|(r, ..)| r.contains(e.abs)) {
+                    cx.action(crate::api::ShellAction::Command(command.into()));
                     return;
                 }
             }

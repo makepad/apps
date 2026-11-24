@@ -52,6 +52,8 @@ pub const COMMANDS: &[(&str, &str, Option<Key>)] = &[
     ("toggle zones", "Nozzle Zones", None),
     ("toggle code", "Show or Hide the Code", Some(Key::Code)),
     ("insert selector", "Insert the Picks' Selectors in the Code", None),
+    ("round", "Round the Picked Edges", None),
+    ("chamfer", "Chamfer the Picked Edges", None),
     ("drop to plate", "Drop to Plate", None),
     ("arrange plate", "Arrange Plate", None),
     ("toggle overhangs", "Overhangs", None),

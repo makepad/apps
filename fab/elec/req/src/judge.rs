@@ -70,6 +70,8 @@ pub struct FindingFact {
     pub unconnected: bool,
 }
 
+/// One board's case checks, once they have run on it; a board without an entry has not been
+/// checked yet.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CaseFacts {
     pub unit: String,
@@ -385,8 +387,9 @@ fn measure(m: &Measure, facts: &Facts) -> Measured {
             if !facts.producers.cases {
                 return Measured::unknown("the case checks are not read here", "case checks", Focus::Case(u.clone()));
             }
-            match facts.cases.iter().find(|c| c.unit == *u).filter(|c| c.has_case) {
-                None => Measured::unknown(format!("{u} has no case on this plate"), "case checks", Focus::Case(u.clone())),
+            match facts.cases.iter().find(|c| c.unit == *u) {
+                None => Measured::unknown(format!("the case checks have not run on {u} yet"), "case checks", Focus::Case(u.clone())),
+                Some(c) if !c.has_case => Measured::unknown(format!("{u} has no case on this plate"), "case checks", Focus::Case(u.clone())),
                 Some(c) => {
                     let shown = match c.errors.len() {
                         0 => "no case errors".to_owned(),

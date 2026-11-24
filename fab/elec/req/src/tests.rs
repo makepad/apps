@@ -140,6 +140,13 @@ fn judges_pass_fail_unknown_waived_and_stale() {
     for (name, why) in [("sits in its case", "the case checks are not read here"), ("LEDs light", "Check bench results are not read here")] {
         assert!(matches!(&judge(&docs, &unread).row(name).unwrap().status, Status::Unknown(w) if w == why), "{name}: a producer this host does not read answers {why:?}");
     }
+    let case_why = |cases: Vec<CaseFacts>| match &judge(&docs, &Facts { cases, ..facts() }).row("sits in its case").unwrap().status {
+        Status::Unknown(why) => why.clone(),
+        other => panic!("a board without case results is unknown, not {other:?}"),
+    };
+    assert_eq!(case_why(vec![]), "the case checks have not run on ledctl yet", "a board the case checks have not reached");
+    assert_eq!(case_why(vec![CaseFacts { unit: "ledctl".into(), has_case: false, current: true, errors: vec![] }]), "ledctl has no case on this plate",
+        "a board the checks reached that has no case");
     let unsliced = judge(&docs, &Facts { producers: EVERY_PRODUCER, ..Facts::default() });
     assert!(matches!(&unsliced.row("under 40 g of filament").unwrap().status, Status::Unknown(why) if why.contains("not sliced yet")), "with the slicer and no slice, says to slice");
     assert!(!empty.met());

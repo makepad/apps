@@ -412,6 +412,12 @@ enum FromEngine {
 /// Per board unit of `design`: the case checks of that board against the case parts in `ev`,
 /// as Checks rows. A unit with no case gets an empty list, which clears its old findings.
 fn case_findings(ev: &Evaluated, design: &Design) -> Vec<(BoardId, u64, Vec<Violation>)> {
+    case_results(ev, design).into_iter().map(|(unit, generation, _, findings)| (unit, generation, findings)).collect()
+}
+
+/// `case_findings`, with whether each board has case parts on the plate (the requirements'
+/// `case(u).fits` says "no case" from it, not "fits").
+fn case_results(ev: &Evaluated, design: &Design) -> Vec<(BoardId, u64, bool, Vec<Violation>)> {
     design.units.iter().filter_map(|unit| {
         let board = unit.board.as_deref()?;
         let solids = case_solids(ev, &unit.name);
@@ -422,7 +428,7 @@ fn case_findings(ev: &Evaluated, design: &Design) -> Vec<(BoardId, u64, Vec<Viol
             case_checks(&board_mech_with(board, &unit.circuit, &board.drills()), &solids, &opts)
                 .iter().map(|finding| finding.violation(board)).collect()
         };
-        Some((unit.id, board.generation, findings))
+        Some((unit.id, board.generation, !solids.is_empty(), findings))
     }).collect()
 }
 
@@ -449,7 +455,10 @@ fn case_keepouts(ev: &Evaluated, design: &Design) -> Vec<(BoardId, Vec<(String, 
 
 /// What the case checks of one plate build hand to the engine: its findings and its keepouts.
 struct CaseChecked {
-    findings: Vec<(BoardId, u64, Vec<Violation>)>,
+    /// The case run these are of (`AppFacts::case_run`).
+    run: u64,
+    /// Per board: the generation checked, whether the plate has case parts for it, its findings.
+    findings: Vec<(BoardId, u64, bool, Vec<Violation>)>,
     keepouts: Vec<(BoardId, Vec<(String, Vec<Item>)>)>,
 }
 
@@ -517,6 +526,14 @@ pub struct ElecHost {
     req_task: Option<TaskHandle<()>>,
     /// Replaced with each judging, so an older report never lands after a newer one.
     req_rx: ToUIReceiver<Option<fab_elec_view::ReqShown>>,
+    /// What only the app knows for the requirements: the newest case run asked for and the
+    /// whole plate's slice figures (`set_print`); the benches come from `req_benches`.
+    req_app: fab_elec_host::req_actions::AppFacts,
+    /// Per bench by name, its last counted check as facts, with the lowering generation it ran on
+    /// (current while the running lowering is still of that one).
+    req_benches: Vec<(String, u64, fab_elec_req::BenchRun)>,
+    /// The lowering generation the requirements were last judged at, to judge again when it moves.
+    req_lowering: Option<u64>,
     /// New asset names not yet handed to the engine; replacement tasks include all of them.
     pending_assets: fab_model::ElecAssets,
     asset_task: Option<TaskHandle<()>>,
@@ -1048,6 +1065,9 @@ impl ElecHost {
             case_check_rx: ToUIReceiver::default(),
             req_task: None,
             req_rx: ToUIReceiver::default(),
+            req_app: Default::default(),
+            req_benches: Vec::new(),
+            req_lowering: None,
             pending_assets: fab_model::ElecAssets::new(),
             asset_task: None,
             asset_rx: ToUIReceiver::default(),
@@ -1339,6 +1359,7 @@ impl ElecHost {
         let old = self.driver.reset();
         self.case_check_rx = ToUIReceiver::default();
         self.req_rx = ToUIReceiver::default();
+        self.req_benches.clear();
         if cx.get_global_ref::<ElecLive>().is_some() {
             cx.get_global::<ElecLive>().requirements = None;
         }
@@ -1896,8 +1917,16 @@ impl ElecHost {
             for (unit, sets) in checked.keepouts {
                 self.driver.push(Cmd::CaseKeepouts { unit, sets });
             }
-            for (unit, generation, findings) in checked.findings {
-                self.driver.push(Cmd::CaseFindings { unit, generation, findings });
+            for (unit, generation, cased, findings) in checked.findings {
+                self.driver.push(Cmd::CaseFindings { unit, generation, run: checked.run, cased, findings });
+            }
+        }
+        // A counted check is current while the lowering it ran on runs: judge again when it moves.
+        let lowering = self.sim.as_ref().map(SimHost::generation);
+        if lowering != self.req_lowering {
+            self.req_lowering = lowering;
+            if !self.req_benches.is_empty() {
+                self.rejudge(cx);
             }
         }
         if self.outside.is_some() && self.driver.idle() {
@@ -2159,12 +2188,13 @@ impl ElecHost {
             return;
         }
         let snap = snap.clone();
+        let app = self.req_facts();
         let rx = ToUIReceiver::default();
         let tx = rx.sender();
         match cx.task_pool().submit_named(Class::Interactive, "elec requirements", move || {
-            use fab_elec_host::req_actions::{design_facts, shown};
+            use fab_elec_host::req_actions::{app_facts, shown};
             let docs = snap.docs.clone().unwrap_or_default();
-            let judged = shown(&docs, &design_facts(&snap));
+            let judged = shown(&docs, &app_facts(&snap, &app));
             if makepad_widgets::makepad_platform::thread::checkpoint().is_ok() {
                 let _ = tx.send(judged);
             }
@@ -2179,6 +2209,38 @@ impl ElecHost {
         }
     }
 
+    /// Judge the requirements again against the shown snapshot, after one of the app's own facts
+    /// moved (a case run asked for, a counted check, the lowering, the slice figures).
+    fn rejudge(&mut self, cx: &mut Cx) {
+        if let Some(snap) = self.driver.snap().cloned() {
+            self.judge_requirements(cx, &snap);
+        }
+    }
+
+    /// The app's facts for the requirements as of now: a counted check is current while its
+    /// lowering runs. O(benches).
+    fn req_facts(&self) -> fab_elec_host::req_actions::AppFacts {
+        let lowering = self.sim.as_ref().map(SimHost::generation);
+        let benches = self.req_benches.iter().map(|(name, ran_on, run)| {
+            (name.clone(), fab_elec_req::BenchRun { current: run.current && lowering == Some(*ran_on), ..run.clone() })
+        }).collect();
+        fab_elec_host::req_actions::AppFacts { benches, ..self.req_app.clone() }
+    }
+
+    /// The whole plate's slice figures (seconds, grams) as the print state holds them, None while
+    /// the plate has none of its own: on every event, judging again only when they change (the
+    /// last figures stay, stale, once the plate moves on). O(1).
+    pub fn set_print(&mut self, cx: &mut Cx, figures: Option<(f64, f64)>) {
+        let print = match (figures, &self.req_app.print) {
+            (Some((seconds, grams)), Some(held)) if held.current && held.seconds == seconds && held.grams == grams => return,
+            (Some((seconds, grams)), _) => fab_elec_req::PrintFacts { current: true, at: Cx::time_now(), seconds, grams },
+            (None, Some(held)) if held.current => fab_elec_req::PrintFacts { current: false, ..held.clone() },
+            (None, _) => return,
+        };
+        self.req_app.print = Some(print);
+        self.rejudge(cx);
+    }
+
     /// Check the committed boards against a newly built plate on the pool, and take the board
     /// space its case keeps clear; latest build wins.
     pub fn plate_built(&mut self, cx: &mut Cx, ev: Arc<Evaluated>) {
@@ -2186,8 +2248,9 @@ impl ElecHost {
         let design = snap.design.clone();
         let rx = ToUIReceiver::default();
         let tx = rx.sender();
+        let run = self.req_app.case_run.map_or(1, |run| run + 1);
         match cx.task_pool().submit_named(Class::Background, "elec case checks", move || {
-            let checked = CaseChecked { findings: case_findings(&ev, &design), keepouts: case_keepouts(&ev, &design) };
+            let checked = CaseChecked { run, findings: case_results(&ev, &design), keepouts: case_keepouts(&ev, &design) };
             drop(ev);
             drop(design);
             // Cancellation also reaches a task that had already started its checks.
@@ -2200,6 +2263,9 @@ impl ElecHost {
                 if let Some(old) = self.case_check_task.replace(task) {
                     old.cancel();
                 }
+                // The case rows read stale until the snapshot holds this run's findings.
+                self.req_app.case_run = Some(run);
+                self.rejudge(cx);
             }
             Err(error) => log!("electronics case checks: {error}"),
         }
@@ -2450,11 +2516,11 @@ impl ElecHost {
             // The requirements, held against what the design and its checks measure.
             if next.name == fab_elec_host::req_actions::REQ_LIST.name {
                 let held = self.held_calls.pop_front().expect("a front call");
-                let snap = snap.clone();
+                let (snap, app) = (snap.clone(), self.req_facts());
                 self.pool_read(cx, held.call, move || {
-                    use fab_elec_host::req_actions::{design_facts, req_list};
+                    use fab_elec_host::req_actions::{app_facts, req_list};
                     let docs = snap.docs.clone().unwrap_or_default();
-                    req_list(&docs, &design_facts(&snap), &held.args).map_err(|diag| diag.message)
+                    req_list(&docs, &app_facts(&snap, &app), &held.args).map_err(|diag| diag.message)
                 });
                 continue;
             }
@@ -3165,8 +3231,15 @@ impl ElecHost {
                 let text = check_text(&check.shown, &report);
                 let shown = Arc::new(BenchCheck { report: Some(report), ..BenchCheck::clone(&check.shown) });
                 check.shown = shown.clone();
+                let ran_on = check.generation;
                 for call in calls {
                     self.answer(Some(call), Ok(text.clone()));
+                }
+                // The bench's last counted check, for its requirements.
+                if let (Some(ran_on), Some(run)) = (ran_on, fab_elec_host::req_actions::bench_run(&shown, true, Cx::time_now())) {
+                    self.req_benches.retain(|(name, ..)| *name != shown.bench);
+                    self.req_benches.push((shown.bench.clone(), ran_on, run));
+                    self.rejudge(cx);
                 }
                 Self::show_check(cx, Some(shown));
             }

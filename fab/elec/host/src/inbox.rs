@@ -64,10 +64,12 @@ pub enum Cmd {
     /// Factory capabilities by profile name, resolved by the host off the strand.
     SetFactories(Arc<Factories>),
     /// Mechanical case checks of `unit`, computed against that board unit's committed
-    /// `generation`. Replace its previous case findings; ignore a result older than the held one.
-    /// Not logged and not an undo step. O(C log C + waivers) for incoming and held case findings;
-    /// each snapshot adds O(V + C) to merge with the other checks. Nothing runs per frame.
-    CaseFindings { unit: BoardId, generation: u64, findings: Vec<Violation> },
+    /// `generation` in the app's case check `run`; `cased`: the plate had case parts for it.
+    /// Replace its previous case findings; ignore a result older than the held one. Snapshots say
+    /// which run they hold (`DesignSnapshot::cases`). Not logged and not an undo step.
+    /// O(C log C + waivers) for incoming and held case findings; each snapshot adds O(V + C) to
+    /// merge with the other checks. Nothing runs per frame.
+    CaseFindings { unit: BoardId, generation: u64, run: u64, cased: bool, findings: Vec<Violation> },
     /// The board space the plate's case keeps clear on `unit` (its parts' `m.keepouts`
     /// records naming this board), as item sets by record name. Each set replaces the unit's
     /// derived items from `FeatureRef::Panel("case:<name>")`; a `case:` set it does not name is

@@ -13,7 +13,7 @@ use fab_elec_lang::{BenchView, DocKind, Evaluated, Libs, SourceMap, SourceRange,
 use fab_elec_explore::rows::SheetRows;
 use fab_elec_route::{Base, JobId, Reason, RouteJob};
 use fab_elec_view::snapshot::{next_tag, Committed};
-use fab_elec_view::{DesignSnapshot, Refusal, SheetIndex, StageFlags, StateOf, Tagged};
+use fab_elec_view::{CaseHeld, DesignSnapshot, Refusal, SheetIndex, StageFlags, StateOf, Tagged};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{AcqRel, SeqCst}};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -52,7 +52,9 @@ pub struct Engine {
     /// Stable rows and published indices, in committed unit order.
     sheets: Vec<Sheet>,
     /// Committed case findings per unit, sorted by content id.
-    case: BTreeMap<BoardId, (u64, Arc<Vec<Violation>>)>,
+    case: BTreeMap<BoardId, (CaseHeld, Arc<Vec<Violation>>)>,
+    /// What `case` holds, as snapshots publish it (`DesignSnapshot::cases`), rebuilt with `case_sorted`.
+    case_held: Arc<Vec<CaseHeld>>,
     /// Globally sorted and deduplicated on updates, so snapshots only need a linear merge.
     case_sorted: Vec<Violation>,
     /// Session notes from committed edits, kept while their corners remain on the board.
@@ -438,7 +440,7 @@ impl Engine {
             last_refusal: None, last_commit: None, refusals: 0,
             preview_seq: Arc::new(AtomicU64::new(0)), resolvers: Vec::new(),
             sheets: Vec::new(),
-            case: BTreeMap::new(), case_sorted: Vec::new(), steps, logged, redo_mark: 0, in_flight: HashMap::new(), checks_in_flight: HashMap::new(), head,
+            case: BTreeMap::new(), case_held: Arc::default(), case_sorted: Vec::new(), steps, logged, redo_mark: 0, in_flight: HashMap::new(), checks_in_flight: HashMap::new(), head,
             notes: BTreeMap::new(), notes_sorted: Vec::new(), commit_notes: HashMap::new(),
             mesh_keys: BTreeMap::new(), library_keys: BTreeMap::new(), library_changed: false, own_assets: BTreeMap::new(),
             board_hashes: std::cell::RefCell::new(Vec::new()),
@@ -1124,15 +1126,15 @@ impl Engine {
                     }
                     self.factories = factories;
                 }
-                Cmd::CaseFindings { unit, generation, mut findings } => {
-                    if self.case.get(&unit).is_some_and(|(held, _)| *held > generation) {
+                Cmd::CaseFindings { unit, generation, run, cased, mut findings } => {
+                    if self.case.get(&unit).is_some_and(|(held, _)| (held.generation, held.run) > (generation, run)) {
                         continue;
                     }
                     let Some(board) = self.design.unit(unit).and_then(|u| u.board.as_ref()) else { continue };
                     findings.sort_by_key(|v| v.id);
                     let waived: HashSet<_> = board.rules.waivers.iter().map(|w| w.violation).collect();
                     findings.retain(|v| !waived.contains(&v.id));
-                    self.case.insert(unit, (generation, Arc::new(findings)));
+                    self.case.insert(unit, (CaseHeld { unit, generation, run, cased }, Arc::new(findings)));
                     case_changed = true;
                 }
                 Cmd::CaseKeepouts { unit, sets } => {
@@ -1215,6 +1217,7 @@ impl Engine {
             self.case_sorted = self.case.values().flat_map(|(_, findings)| findings.iter()).cloned().collect();
             self.case_sorted.sort_by_key(|v| v.id);
             self.case_sorted.dedup_by_key(|v| v.id);
+            self.case_held = Arc::new(self.case.values().map(|(held, _)| *held).collect());
         }
         if changed {
             // Only commits, undo and redo move the committed design; the preview never does.
@@ -2231,6 +2234,7 @@ impl Engine {
             }),
             violations: Tagged { unit: None, of, generation: results.generation, value: Arc::new(violations) },
             awaiting: Arc::new(awaiting),
+            cases: self.case_held.clone(),
             checking,
             last_refusal: self.last_refusal.clone(),
             export: vec![], proposal: self.preview.as_ref().and_then(|p| p.sample.proposal.clone()), head: self.head.clone(), stale,

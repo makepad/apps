@@ -32,6 +32,7 @@ fab-model = { path = "../model" }
 fab-materials = { path = "../materials" }
 # The electronics host (ARCHITECTURE 2.2).
 fab-elec-host = { path = "../elec/host" }
+fab-elec-req = { path = "../elec/req" }
 fab-elec-cam = { path = "../elec/cam" }
 fab-elec-route = { path = "../elec/route" }
 fab-elec-lang = { path = "../elec/lang" }

@@ -17,7 +17,7 @@ pub mod states;
 pub mod trace;
 
 pub use snapshot::{DesignSnapshot, DocText, DocsView, JobEnd, Refusal, RouteJobState, StageFlags, StateOf, Tagged, ViewAction};
-pub use snapshot::{ElecLive, ElecPanel, ReqShown};
+pub use snapshot::{CaseHeld, ElecLive, ElecPanel, ReqShown};
 pub use states::{board_rows, board_texels, part_rows, sheet_rows, sheet_texels, with_flash, ItemStates, SheetIndex, StatesOf, ViewState};
 
 #[cfg(test)]

@@ -45,7 +45,7 @@ pub const PART_PLACE: ActionDef = ActionDef {
     name: "elec.part.place",
     label: "Place or move part",
     group: "Board",
-    help: "Place an unplaced part as dropping it from the tray does, or move a placed part as dragging it does. Rotation and side apply on first placement. A placed part keeps its rotation and side. Its answer's checks name a track the move left short as a new Dangling finding and a connection it broke as a new Unconnected one, as the board marks them.",
+    help: "Place an unplaced part as dropping it from the tray does, or move a placed part as dragging it does. Rotation and side apply on first placement. A placed part keeps its rotation and side. Pad-anchored track ends follow the move. Its answer's checks name a track end it left off copper as a new Dangling finding and a connection it broke as a new Unconnected one, as the board marks them.",
     returns: EDIT_RETURNS,
     fields: &[
         FieldDef {
@@ -184,6 +184,7 @@ pub static ACTIONS: &[ActionDef] = &[VALUE_SET, PART_PLACE, DESIGN_READ, ROUTE, 
 
 pub fn register_actions() {
     fab_elec_design::action::register(ACTIONS);
+    fab_elec_design::action::register(crate::board_actions::ACTIONS);
     fab_elec_design::action::register(crate::model_actions::ACTIONS);
     fab_elec_design::action::register(crate::doc_actions::ACTIONS);
     fab_elec_design::action::register(crate::sheet_actions::ACTIONS);

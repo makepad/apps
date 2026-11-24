@@ -56,7 +56,7 @@ use super::inst::{PadTemplate, StrokeTemplate, TriTemplate};
 use super::lists::{BoardTextures, BoardUniforms, StreamList};
 use super::heatkey::HeatKey;
 use super::routeline::{cut_words, left_open, pushed, selected_unrouted, still_open, unpushed_words, why_open, LeftOpen, LineButton, LineKey, RouteLine};
-use super::tools::{apply_strip, method_anchor, method_name, strip_presses, Armed, BoardStripAction, BoardTool, StripPress, StripShow, METHODS, STRIP_PARTS};
+use super::tools::{apply_strip, flyout_anchor, method_name, strip_presses, Armed, BoardStripAction, BoardTool, PartEdit, StripPress, StripShow, ARRANGEMENTS, METHODS, STRIP_PARTS};
 use crate::canvas::tools::{draw_bar, draw_strip, over_strip, ToolClicks, STRIP_INSET, STRIP_TOP};
 use super::marks::MarkOverlay;
 use crate::live::flags::ProbeFlags;
@@ -76,14 +76,14 @@ use crate::canvas::{pane::{SavedView2d, ViewOnArrival, BOARD_MAX_PPU, HIT_RADIUS
 use crate::live::probe::{carries_probe, host_bench, probe_key, probe_on_click, probe_target, ProbeGesture};
 use crate::snapshot::{next_tag, DesignSnapshot, ElecLive, RouteJobState, StateOf, ViewAction};
 use crate::{ItemStates, StatesOf};
-use fab_elec_board::{Anchor, Board, BoardOp, ConnItem, Connectivity, Field, Item, ItemKind};
+use fab_elec_board::{Anchor, Board, BoardOp, ConnItem, Connectivity, Field, Item, ItemKind, Placed};
 use fab_elec_circuit::Violation;
 use fab_elec_core::{to_mm, Angle, BoardId, CompId, FeatureRef, ItemId, LayerId, NetId, Nm, Sel, Side, P};
 use fab_elec_design::{BenchOp, Design, DesignOp, Focus, FocusKind, FocusOrigin, PartRef, Place, ProbeOf};
 use fab_elec_route::{GestureKind, JobPhase, Method, Mode, Posture, ProposalSource, Reason, RouteProposal, Tier};
 use fab_elec_sim::heat::HeatField;
 use makepad_widgets_core::{makepad_platform::a11y_tree, SemanticLookup, *};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
 script_mod! {
@@ -507,11 +507,62 @@ fn heat_texels(field: &HeatField, current: Option<u64>) -> Option<Vec<u8>> {
     }).collect())
 }
 
+/// Resolve a selection once when it or the geometry changes. Component selections from
+/// other panes can name an unplaced part; keep its id so the key can explain the refusal.
+fn part_target<'a>(board: &'a Board, sel: &Sel) -> Option<(CompId, Option<&'a Placed>)> {
+    if sel.unit() != Some(board.unit) { return None; }
+    let comp = match sel {
+        Sel::Item(_, item) => {
+            let p = board.placed_item(*item)?;
+            return Some((p.comp, Some(p)));
+        }
+        Sel::Comp(c) | Sel::Feature(FeatureRef::Part(c) | FeatureRef::Body(c) | FeatureRef::Pad(c, _) | FeatureRef::Port(c, _)) => c.comp,
+        Sel::Pin(p) => p.comp,
+        _ => return None,
+    };
+    Some((comp, board.placed_of(comp)))
+}
+
+#[derive(Default)]
+struct PartSelection {
+    ids: Vec<CompId>,
+    items: Vec<ItemId>,
+    transform: bool,
+    arrange: bool,
+}
+
+impl PartSelection {
+    fn new(board: &Board, selected: &[Sel]) -> Self {
+        let mut parts = Self::default();
+        let mut seen = HashSet::new();
+        let mut editable = true;
+        let mut first_box = None;
+        for (comp, placed) in selected.iter().filter_map(|s| part_target(board, s)) {
+            if !seen.insert(comp) { continue; }
+            parts.ids.push(comp);
+            if let Some(p) = placed {
+                parts.items.push(p.id);
+                editable &= plan::part_refusal(p).is_none();
+                if selected.len() >= 2 && !parts.arrange {
+                    let bounds = plan::courtyard_box(p);
+                    parts.arrange = *first_box.get_or_insert(bounds) != bounds;
+                }
+            } else {
+                editable = false;
+            }
+        }
+        parts.transform = editable && !parts.ids.is_empty();
+        parts.arrange &= editable;
+        parts
+    }
+}
+
 #[derive(Default)]
 struct PaneState {
     unit: Option<BoardId>,
     /// Selection labels are resolved only on selection or geometry changes, never per frame.
     selected: Vec<Sel>,
+    parts: PartSelection,
     selection_summary: String,
     /// The shared drawing the lists below were synced from.
     drawn: Option<Arc<BoardDraw>>,
@@ -801,6 +852,7 @@ impl BoardPane {
         if self.st.unit != unit {
             self.st.unit = unit;
             self.st.selected.clear();
+            self.st.parts = PartSelection::default();
             self.st.selection_summary.clear();
             self.st.refit = true;
             self.end_drag(None);
@@ -888,6 +940,9 @@ impl BoardPane {
     /// Refresh names once when the selection or its drawn geometry changes. Component/feature
     /// joins may visit placements here; drawing only reads the resulting bounded string.
     fn selection_summary(&mut self) {
+        self.st.parts = self.st.drawn.as_ref().filter(|d| Some(d.unit) == self.st.unit)
+            .map_or_else(PartSelection::default, |d| PartSelection::new(&d.board, &self.st.selected));
+        self.selection_marks();
         self.st.selection_summary.clear();
         if self.st.selected.is_empty() { return; }
         self.st.selection_summary = format!(", {} selected", self.st.selected.len());
@@ -911,6 +966,19 @@ impl BoardPane {
             self.st.selection_summary.push_str(": ");
             self.st.selection_summary.push_str(&labels.join(", "));
         }
+    }
+
+    /// The selected parts and any chip marks share the pane's emphasis rows. A drag has
+    /// its own rows until it ends. Drawing reads the texture without visiting the selection.
+    fn selection_marks(&mut self) {
+        if self.st.hold().is_some() { return; }
+        let Some(draw) = &self.st.drawn else { return };
+        if self.st.parts.items.is_empty() && self.st.marked.is_empty() && self.st.dims.is_none() { return; }
+        let mut rows: Vec<_> = self.st.parts.items.iter().chain(&self.st.marked)
+            .map(|id| (id.0, [0.0, 1.0, 0.0, 0.0])).collect();
+        rows.sort_unstable_by_key(|row| row.0);
+        rows.dedup_by_key(|row| row.0);
+        self.st.dims.get_or_insert_with(ItemStates::new).write(draw.board.next_item as usize, rows);
     }
 
     /// Light one net of this board in this pane (the host's focused or probed net): its copper
@@ -1369,9 +1437,15 @@ impl BoardPane {
             // Keys while copper is drawn adjust it (V, W, /); S flips Shove; the rest act on what
             // is hovered.
             CanvasInput::Key { code, modifiers, .. } if self.route_key(cx, code, modifiers) => {}
+            CanvasInput::Key { code: KeyCode::KeyR, modifiers, under }
+                if self.st.armed.tool == BoardTool::Select && !(modifiers.control || modifiers.alt || modifiers.logo) => {
+                let by = if modifiers.shift { Angle::QUARTER.neg() } else { Angle::QUARTER };
+                self.edit_parts(cx, PartEdit::Rotate(by), under.as_ref());
+            }
             CanvasInput::Key { code, modifiers, under } if !(modifiers.shift || modifiers.control || modifiers.alt || modifiers.logo) => match code {
                 KeyCode::Delete | KeyCode::Backspace => self.key_delete(cx, under),
                 KeyCode::KeyF => self.key_pour(cx),
+                KeyCode::KeyB if self.st.armed.tool == BoardTool::Select => self.edit_parts(cx, PartEdit::Flip, under.as_ref()),
                 KeyCode::KeyA => self.key_labels(cx),
                 KeyCode::KeyS => self.flip_shove(cx),
                 // The strip's tools: X arms Route, V goes back to Select.
@@ -1400,6 +1474,28 @@ impl BoardPane {
                 let Some(from) = self.st.press_at else { return };
                 let far = |v: f64, lo: f64, hi: f64| if (v - lo).abs() <= (v - hi).abs() { hi } else { lo };
                 self.tool_drag(cx, [far(from[0], rect[0], rect[2]), far(from[1], rect[1], rect[3])], done);
+            }
+            CanvasInput::Click { key: Some(sel @ Sel::Item(_, _)), shift: true, .. }
+                if self.st.armed.tool == BoardTool::Select => {
+                let Some(draw) = &self.st.drawn else { return };
+                let Some((comp, _)) = part_target(&draw.board, &sel) else { return };
+                let mut selected = self.st.selected.clone();
+                if self.st.parts.ids.contains(&comp) {
+                    selected.retain(|s| !part_target(&draw.board, s).is_some_and(|(id, _)| id == comp));
+                } else {
+                    selected.push(sel);
+                }
+                self.set_selection(cx, &selected);
+                match selected.as_slice() {
+                    [] => cx.widget_action(self.uid, ViewAction::Unfocus),
+                    [sel] => cx.widget_action(self.uid, ViewAction::Focus(Focus { kind: FocusKind::Part, sel: sel.clone(), origin: FocusOrigin::Board })),
+                    _ => {}
+                }
+            }
+            CanvasInput::Click { key: None, shift: false, .. } | CanvasInput::Escape
+                if self.st.armed.tool == BoardTool::Select && !self.st.selected.is_empty() => {
+                self.set_selection(cx, &[]);
+                cx.widget_action(self.uid, ViewAction::Unfocus);
             }
             CanvasInput::Click { key: Some(sel @ Sel::Item(unit, item)), at, .. } => {
                 let placed = self.st.drawn.as_ref().and_then(|d| match d.board.locate(item) {
@@ -1496,6 +1592,29 @@ impl BoardPane {
                 self.redraw(cx);
             }
             _ => {}
+        }
+    }
+
+    /// One plan on the committed board per press. The strip acts on the selection;
+    /// only a key without selected parts falls back to the pointer.
+    fn edit_parts(&mut self, cx: &mut Cx, edit: PartEdit, under: Option<&Sel>) {
+        let (Some(unit), Some(design)) = (self.st.unit, self.design(cx)) else { return };
+        let Some(board) = design.unit(unit).and_then(|u| u.board.as_deref()) else { return };
+        let hovered = under.and_then(|sel| part_target(board, sel)).map(|(comp, _)| comp);
+        let parts = if self.st.parts.ids.is_empty() { hovered.as_slice() } else { &self.st.parts.ids };
+        let planned = match edit {
+            PartEdit::Rotate(by) => plan::rotate(&design, unit, parts, by),
+            PartEdit::Flip => plan::flip(&design, unit, parts),
+            PartEdit::Arrange(plan::Arrangement::Align(edge)) => plan::align(&design, unit, parts, edge),
+            PartEdit::Arrange(plan::Arrangement::Distribute(axis)) => plan::distribute(&design, unit, parts, axis),
+        };
+        match planned {
+            Ok(edit) => {
+                self.clear_note(cx);
+                log!("fab.board: {}", edit.label);
+                cx.widget_action(self.uid, ViewAction::Ops { ops: edit.ops, place: edit.place, label: edit.label });
+            }
+            Err(why) => self.note(cx, ChipKind::Refused, why, Vec::new()),
         }
     }
 
@@ -1627,12 +1746,9 @@ impl BoardPane {
         chips.layer.set(vec![Chip { id: 0, kind, text, anchor: ChipAnchor::World { at, dx: 14.0, dy: 14.0 }, align: [0.0, 0.0] }], cx.seconds_since_app_start());
         chips.shown = true;
         chips.timer = cx.start_timeout(NOTE_SECONDS);
-        if !marked.is_empty() && self.st.hold().is_none() {
-            if let Some(count) = self.st.drawn.as_ref().map(|draw| draw.board.next_item as usize) {
-                let rows = marked.iter().map(|item| (item.0, [0.0, 1.0, 0.0, 0.0])).collect();
-                self.st.dims.get_or_insert_with(ItemStates::new).write(count, rows);
-                self.st.marked = marked;
-            }
+        if !marked.is_empty() {
+            self.st.marked = marked;
+            self.selection_marks();
         }
         self.redraw(cx);
     }
@@ -1640,11 +1756,7 @@ impl BoardPane {
     fn clear_note(&mut self, cx: &mut Cx) {
         if !self.st.marked.is_empty() {
             self.st.marked.clear();
-            if self.st.hold().is_none() {
-                if let (Some(dims), Some(count)) = (self.st.dims.as_mut(), self.st.drawn.as_ref().map(|draw| draw.board.next_item as usize)) {
-                    dims.write(count, Vec::new());
-                }
-            }
+            self.selection_marks();
         }
         let Some(chips) = self.st.chips.as_mut().filter(|chips| chips.shown) else { return };
         chips.shown = false;
@@ -2201,9 +2313,7 @@ impl BoardPane {
         self.st.held = None;
         let (previewed, sent) = match &drag {
             Drag::Hold(hold) => {
-                if let Some(dims) = self.st.dims.as_mut() {
-                    dims.write(hold.board.next_item as usize, Vec::new());
-                }
+                self.selection_marks();
                 (hold.previewed, hold.landing.as_ref().is_some_and(|l| l.sent))
             }
             Drag::Route(route) => (true, route.landing.as_ref().is_some_and(|l| l.sent)),
@@ -2574,9 +2684,18 @@ impl BoardPane {
                 self.set_armed(cx, self.st.armed.click(tool, double));
             }
             StripPress::Method => {
-                if let Some(anchor) = method_anchor(cx, &self.tools) {
+                if let Some(anchor) = flyout_anchor(cx, &self.tools, ids!(a_method)) {
                     let rows = METHODS.iter().map(|m| (method_name(*m), *m == self.st.method)).collect();
                     cx.action(BoardStripAction::MethodMenu { rows, anchor });
+                }
+            }
+            StripPress::Part(edit) => self.edit_parts(cx, edit, None),
+            StripPress::ArrangeMenu => {
+                let Some(draw) = self.st.drawn.as_ref().filter(|d| Some(d.unit) == self.st.unit) else { return };
+                if let Some(anchor) = flyout_anchor(cx, &self.tools, ids!(a_arrange)) {
+                    let parts: Vec<_> = self.st.parts.items.iter().filter_map(|id| draw.board.placed_item(*id)).collect();
+                    let enabled = ARRANGEMENTS.map(|(_, action)| self.st.parts.transform && action.available(&parts));
+                    cx.action(BoardStripAction::ArrangeMenu { pane: self.uid, unit: draw.unit, enabled, anchor });
                 }
             }
             StripPress::Shove => self.flip_shove(cx),
@@ -2646,6 +2765,8 @@ impl BoardPane {
             route_all: !running && unrouted > 0,
             route_selected: !running && selected > 0,
             clear_routes: !running && clearable,
+            transform: self.st.parts.transform,
+            arrange: self.st.parts.arrange,
             shove: !self.st.walks,
         }
     }
@@ -3061,10 +3182,16 @@ impl Widget for BoardPane {
         }
         // The method the strip's flyout picked (the host draws the flyout).
         if let Event::Actions(actions) = event {
-            let picked = actions.iter().filter_map(|a| a.downcast_ref::<BoardStripAction>())
-                .filter_map(|a| match a { BoardStripAction::Method(i) => METHODS.get(*i).copied(), _ => None }).last();
-            if let Some(method) = picked {
-                self.set_method(cx, method);
+            for action in actions.iter().filter_map(|a| a.downcast_ref::<BoardStripAction>()) {
+                match action {
+                    BoardStripAction::Method(i) => {
+                        if let Some(&method) = METHODS.get(*i) { self.set_method(cx, method); }
+                    }
+                    BoardStripAction::Arrange { pane, unit, command } if *pane == self.uid && Some(*unit) == self.st.unit => {
+                        self.edit_parts(cx, PartEdit::Arrange(*command), None);
+                    }
+                    _ => {}
+                }
             }
         }
         // The tool strip is over the canvas: its presses, hovers and scrolls are its own.

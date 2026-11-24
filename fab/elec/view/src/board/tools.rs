@@ -13,6 +13,8 @@
 //!   its button ([`BoardStripAction`]); and Shove (S), a switch: copper drawn by hand pushes the
 //!   tracks in its way, or, off, walks round them. The route line keeps a job's progress and its
 //!   Stop and Discard.
+//! - Selection: Rotate (R or Shift+R), Flip (B), and Arrange (align courtyard edges or
+//!   centres and distribute equal gaps). Shift-click adds or removes a part under Select.
 //! - The board: Fill (the ground net poured on the active copper layer, as F does with nothing
 //!   under the pointer), Check rules (the board's Check list beside the strip), Update from the
 //!   circuit (the circuit's parts the board does not place yet, placed beside the board), Export
@@ -26,12 +28,14 @@
 //! - `t_select`, `t_route`, `t_via`, `t_zone`, `t_measure`: the modes.
 //! - `a_route_all`, `a_route_selected`, `a_clear_routes`, `a_method`: routing; `a_shove`, an
 //!   independent toggle (a radio button that turns off on a second click).
+//! - `a_rotate`, `a_flip`, `a_arrange`: the selection.
 //! - `a_fill`, `a_check`, `a_update`, `a_export`: the board.
 //!
 //! Cost: per pointer event one test against the strip's rectangle; per frame the strip's own
 //! draw. Its buttons are written only when what they show changes ([`StripShow`]).
 
-use fab_elec_core::BoardId;
+use super::plan::{Arrangement, Axis, Edge};
+use fab_elec_core::{Angle, BoardId};
 use fab_elec_route::Method;
 use makepad_widgets_core::*;
 
@@ -74,6 +78,8 @@ pub struct StripShow {
     pub route_all: bool,
     pub route_selected: bool,
     pub clear_routes: bool,
+    pub transform: bool,
+    pub arrange: bool,
     /// Drawn copper pushes the tracks in its way.
     pub shove: bool,
 }
@@ -88,6 +94,8 @@ pub enum StripPress {
     ClearRoutes,
     /// The route method's button: its flyout.
     Method,
+    Part(PartEdit),
+    ArrangeMenu,
     /// The Shove switch: it flips.
     Shove,
     Fill,
@@ -95,6 +103,20 @@ pub enum StripPress {
     Update,
     Export,
 }
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum PartEdit { Rotate(Angle), Flip, Arrange(Arrangement) }
+
+pub const ARRANGEMENTS: [(&str, Arrangement); 8] = [
+    ("Align left", Arrangement::Align(Edge::Left)),
+    ("Align right", Arrangement::Align(Edge::Right)),
+    ("Align top", Arrangement::Align(Edge::Top)),
+    ("Align bottom", Arrangement::Align(Edge::Bottom)),
+    ("Align centre x", Arrangement::Align(Edge::CentreX)),
+    ("Align centre y", Arrangement::Align(Edge::CentreY)),
+    ("Distribute x", Arrangement::Distribute(Axis::X)),
+    ("Distribute y", Arrangement::Distribute(Axis::Y)),
+];
 
 /// The route methods in the flyout's order.
 pub const METHODS: [Method; 2] = [Method::Interactive, Method::Organic];
@@ -107,6 +129,8 @@ pub enum BoardStripAction {
     MethodMenu { rows: Vec<(&'static str, bool)>, anchor: Rect },
     /// The flyout's row picked, an index into [`METHODS`].
     Method(usize),
+    ArrangeMenu { pane: WidgetUid, unit: BoardId, enabled: [bool; 8], anchor: Rect },
+    Arrange { pane: WidgetUid, unit: BoardId, command: Arrangement },
     /// Export the board's fabrication files (`elec.export` of this unit, run by the host).
     Export(BoardId),
 }
@@ -125,6 +149,9 @@ pub fn strip_presses(cx: &mut Cx, tools: &WidgetRef, actions: &Actions) -> Vec<S
         (ids!(a_route_selected), StripPress::RouteSelected),
         (ids!(a_clear_routes), StripPress::ClearRoutes),
         (ids!(a_method), StripPress::Method),
+        (ids!(a_rotate), StripPress::Part(PartEdit::Rotate(Angle::QUARTER))),
+        (ids!(a_flip), StripPress::Part(PartEdit::Flip)),
+        (ids!(a_arrange), StripPress::ArrangeMenu),
         (ids!(a_fill), StripPress::Fill),
         (ids!(a_check), StripPress::Check),
         (ids!(a_update), StripPress::Update),
@@ -137,9 +164,9 @@ pub fn strip_presses(cx: &mut Cx, tools: &WidgetRef, actions: &Actions) -> Vec<S
     presses
 }
 
-/// The method button's rectangle, where its flyout opens; None while the strip has none.
-pub fn method_anchor(cx: &Cx, tools: &WidgetRef) -> Option<Rect> {
-    let button = tools.widget(cx, ids!(a_method));
+/// The rectangle of the strip button opening a flyout.
+pub fn flyout_anchor(cx: &Cx, tools: &WidgetRef, id: &[LiveId]) -> Option<Rect> {
+    let button = tools.widget(cx, id);
     button.visible().then(|| button.area().rect(cx)).filter(|rect| rect.size.x > 0.0)
 }
 
@@ -153,6 +180,9 @@ pub fn apply_strip(cx: &mut Cx, tools: &WidgetRef, show: &StripShow) {
         (ids!(a_route_all), show.route_all),
         (ids!(a_route_selected), show.route_selected),
         (ids!(a_clear_routes), show.clear_routes),
+        (ids!(a_rotate), show.transform),
+        (ids!(a_flip), show.transform),
+        (ids!(a_arrange), show.arrange),
     ] {
         tools.widget(cx, id).set_disabled(cx, !on);
     }

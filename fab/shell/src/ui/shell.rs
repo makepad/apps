@@ -17,7 +17,7 @@ use crate::print::trays::DrawFabChip;
 use crate::ui::device3d::FabDevice3d;
 use crate::ui::keymap::{self, ShortcutId as Key};
 use crate::ui::popover::{menu_picked, open_menu, MenuItem, MenuPlace};
-use fab_elec_view::board::tools::BoardStripAction;
+use fab_elec_view::board::tools::{BoardStripAction, ARRANGEMENTS};
 use fab_elec_view::explorer::tools::StripAction;
 use fab_elec_view::board::BoardPane;
 use fab_elec_view::explorer::view::ExplorerView;
@@ -267,7 +267,7 @@ script_mod! {
                                 flow: Down
                                 spacing: 1
                                 a11y: {role: "radio_group" label: "Board modes"}
-                                FabTip{ place: TipPlace.Right text: "Select (V, Esc): pick, and drag to move, a part by its pads too"
+                                FabTip{ place: TipPlace.Right text: "Select (V, Esc): click a part, Shift-click to add or remove a part, or drag to move"
                                     t_select := mod.widgets.FabTool{ a11y: {label: "Select"} draw_icon +: { svg: crate_resource("self://resources/icons/select.svg") } }
                                 }
                                 FabTip{ place: TipPlace.Right text: "Route a track (X): drag copper from a pad or a track's end, once. Double-click (or X twice) keeps it"
@@ -306,6 +306,23 @@ script_mod! {
                             height: Fit
                             flow: Down
                             spacing: 1
+                            selection := View{
+                                width: Fit
+                                height: Fit
+                                flow: Down
+                                spacing: 1
+                                a11y: {role: "group" label: "Selection"}
+                                FabTip{ place: TipPlace.Right text: "Rotate 90° counter-clockwise (R). Shift+R turns clockwise."
+                                    a_rotate := StripAct{ a11y: {label: "Rotate parts"} draw_icon +: { svg: crate_resource("self://resources/icons/rotate.svg") } }
+                                }
+                                FabTip{ place: TipPlace.Right text: "Flip to the other side of the board (B)"
+                                    a_flip := StripAct{ a11y: {label: "Flip parts"} draw_icon +: { svg: crate_resource("self://resources/icons/drag_x.svg") } }
+                                }
+                                FabTip{ place: TipPlace.Right text: "Align or distribute selected parts by their courtyards"
+                                    a_arrange := StripAct{ a11y: {label: "Arrange parts"} draw_icon +: { svg: crate_resource("self://resources/icons/arrange.svg") } }
+                                }
+                            }
+                            mod.widgets.FabToolSep{ width: Fill margin: Inset{top: 3 bottom: 3} }
                             FabTip{ place: TipPlace.Right text: "Fill: pour the ground net over the board on the active copper layer (F pours the net under the pointer)"
                                 a_fill := StripAct{ a11y: {label: "Fill"} draw_icon +: { svg: crate_resource("self://resources/icons/pour.svg") } }
                             }
@@ -700,6 +717,9 @@ pub struct FabShell {
     /// The dock can resume a draw after a child yields.
     #[rust]
     cameras_frame: Option<u64>,
+    /// The Board pane and unit that opened the Arrange menu.
+    #[rust]
+    arrange_from: Option<(WidgetUid, fab_elec_core::BoardId)>,
     /// Whether the shell has enabled the frame monitor for the Performance editor.
     #[rust]
     perf_shown: bool,
@@ -929,20 +949,35 @@ impl FabShell {
         }
     }
 
-    /// The Board's route method flyout: the pane asks with the method in use and the button's
-    /// rectangle, the menu opens to the button's right, and the method picked goes back to the pane.
-    fn method_flyout(&mut self, cx: &mut Cx, actions: &Actions) {
+    /// The Board opens its flyouts beside their buttons. An Arrange pick returns only
+    /// to the pane and board that requested it, even when a second Board view is open.
+    fn board_flyouts(&mut self, cx: &mut Cx, actions: &Actions) {
         for action in actions.iter().filter_map(|a| a.downcast_ref::<BoardStripAction>()) {
-            if let BoardStripAction::MethodMenu { rows, anchor } = action {
-                let items = rows.iter().enumerate()
-                    .map(|(i, (name, on))| MenuItem::new(LiveId(i as u64 + 1), *name).radio(*on)).collect();
-                let at = Rect { pos: dvec2(anchor.pos.x + anchor.size.x + 4.0, anchor.pos.y), size: dvec2(0.0, 0.0) };
-                open_menu(cx, live_id!(board_route_method), items, at, MenuPlace::At);
-            }
+            let (owner, items, anchor) = match action {
+                BoardStripAction::MethodMenu { rows, anchor } => {
+                    let items = rows.iter().enumerate()
+                        .map(|(i, (name, on))| MenuItem::new(LiveId(i as u64 + 1), *name).radio(*on)).collect();
+                    (live_id!(board_route_method), items, anchor)
+                }
+                BoardStripAction::ArrangeMenu { pane, unit, enabled, anchor } => {
+                    self.arrange_from = Some((*pane, *unit));
+                    let items = ARRANGEMENTS.iter().enumerate()
+                        .map(|(i, (name, _))| MenuItem::new(LiveId(i as u64 + 1), *name).enabled_if(enabled[i])).collect();
+                    (live_id!(board_arrange), items, anchor)
+                }
+                _ => continue,
+            };
+            let at = Rect { pos: dvec2(anchor.pos.x + anchor.size.x + 4.0, anchor.pos.y), size: dvec2(0.0, 0.0) };
+            open_menu(cx, owner, items, at, MenuPlace::At);
         }
         if let Some(LiveId(row)) = menu_picked(actions, live_id!(board_route_method)) {
             if let Some(i) = (row as usize).checked_sub(1) {
                 cx.action(BoardStripAction::Method(i));
+            }
+        }
+        if let Some(LiveId(row)) = menu_picked(actions, live_id!(board_arrange)) {
+            if let (Some((pane, unit)), Some((_, command))) = (self.arrange_from.take(), (row as usize).checked_sub(1).and_then(|i| ARRANGEMENTS.get(i))) {
+                cx.action(BoardStripAction::Arrange { pane, unit, command: *command });
             }
         }
     }
@@ -2133,7 +2168,7 @@ impl Widget for FabShell {
                 self.circuit_strip_actions(cx, actions);
                 self.library_prefs(cx, actions, workspaces);
                 self.power_flyout(cx, actions);
-                self.method_flyout(cx, actions);
+                self.board_flyouts(cx, actions);
             }
             // A probe's card, or a wire clicked, on the sheet or the board shows its lane in the Scope.
             for a in actions.iter().filter_map(|a| a.downcast_ref::<fab_elec_view::live::flags::OpenInScope>()) {

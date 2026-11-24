@@ -121,8 +121,9 @@ impl BasisCell {
         self.built.get_or_init(|| {
             heavy("basis");
             let recipe = self.recipe.lock().unwrap_or_else(|e| e.into_inner()).take().expect("an unbuilt basis has its recipe");
-            // the recipe's guard is gone before any build, or any wait on the previous basis
-            match recipe {
+            // the recipe's guard is gone before any build, or any wait on the previous basis; other
+            // route jobs block on this initialiser, so the build never parks for the host's pool
+            fab_elec_core::pace::unpaced(|| match recipe {
                 Recipe::Full(base) => {
                     let index = PieceIndex::build(&base.board, &base.fills);
                     let violations = drc(&base.board, &base.conn, &base.rules, &base.fills, None).violations;
@@ -137,7 +138,7 @@ impl BasisCell {
                         drc_indexed(&previous.violations, &index, &base.board, &base.conn, &base.rules, &delta, &[]);
                     Basis { index, violations: Arc::new(violations) }
                 }
-            }
+            })
         })
     }
 }

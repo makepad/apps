@@ -93,17 +93,19 @@ impl Read<'_> {
                     }
                 }
             }
-            Some(("waive", args)) => {
-                if let Some(w) = self.waive(n, args) {
-                    if out.waivers.iter().any(|o| o.name == w.name) {
-                        self.error::<()>(&args[0], format!("{:?} is waived twice", w.name));
+            Some((word @ ("waive" | "propose_waiver"), args)) => {
+                let proposed = word == "propose_waiver";
+                if let Some(w) = self.waive(n, args, word, proposed) {
+                    if out.waivers.iter().any(|o| o.name == w.name && o.proposed == proposed) {
+                        let twice = if proposed { "has two proposed waivers" } else { "is waived twice" };
+                        self.error::<()>(&args[0], format!("{:?} {twice}", w.name));
                     } else {
                         out.waivers.push(w);
                     }
                 }
             }
             _ => {
-                self.error::<()>(n, "a requirements document holds require(name, measure, bound) and waive(name, reason) statements");
+                self.error::<()>(n, "a requirements document holds require(name, measure, bound), waive(name, reason) and propose_waiver(name, reason) statements");
             }
         }
     }
@@ -149,13 +151,13 @@ impl Read<'_> {
         })
     }
 
-    fn waive(&mut self, n: &Node, args: &[Node]) -> Option<Waiver> {
+    fn waive(&mut self, n: &Node, args: &[Node], word: &str, proposed: bool) -> Option<Waiver> {
         if args.len() != 2 {
-            return self.error(n, "waive takes the requirement's name and the person's reason: waive(\"fits\", \"why\")");
+            return self.error(n, format!("{word} takes the requirement's name and the reason: {word}(\"fits\", \"why\")"));
         }
         let name = self.name(&args[0], "the waived requirement's name")?;
         let reason = self.name(&args[1], "the reason")?;
-        Some(Waiver { name, reason, span: self.span(n) })
+        Some(Waiver { name, reason, span: self.span(n), proposed })
     }
 }
 

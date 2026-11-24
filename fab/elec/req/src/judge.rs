@@ -183,6 +183,8 @@ pub struct Row {
     /// The findings behind it, by stable id.
     pub findings: Vec<u64>,
     pub focus: Focus,
+    /// A waiver the AI proposed, waiting for the person: its reason. It waives nothing.
+    pub proposed: Option<String>,
 }
 
 /// Every requirement of the project, judged, in document order.
@@ -195,6 +197,8 @@ pub struct Report {
     pub fail: usize,
     pub unknown: usize,
     pub waived: usize,
+    /// Rows with a proposed waiver waiting for the person (counted in their own status too).
+    pub proposed: usize,
 }
 
 impl Report {
@@ -255,6 +259,16 @@ pub fn judge(docs: &[ReqDoc], facts: &Facts) -> Report {
     }
     for doc in docs {
         for w in &doc.waivers {
+            if w.proposed {
+                match report.rows.iter_mut().find(|row| row.name == w.name) {
+                    Some(row) => {
+                        row.proposed = Some(w.reason.clone());
+                        report.proposed += 1;
+                    }
+                    None => report.notes.push(Diag::warning(format!("propose_waiver names {:?}, which no requirement is named", w.name), vec![source(doc.doc, &w.span)])),
+                }
+                continue;
+            }
             match report.rows.iter_mut().find(|row| row.name == w.name) {
                 Some(row) if !matches!(row.status, Status::Waived { .. }) => {
                     let was = std::mem::replace(&mut row.status, Status::Pass);
@@ -310,6 +324,7 @@ fn row(doc: DocId, r: &Requirement, facts: &Facts) -> Row {
         measured_at: m.at,
         findings: m.findings,
         focus: m.focus,
+        proposed: None,
     }
 }
 

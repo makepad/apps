@@ -97,6 +97,10 @@ pub enum Job {
     /// Commit structured changes of the project and its scripts as one undo step (a direct
     /// plate edit).
     Edit { id: u64, edits: Vec<fab_model::Change> },
+    /// A command's value committed as the changes its template writes. Refused, the nearest value
+    /// toward `good` (one the drag saw build, or `from`, where the model is) that builds is searched
+    /// and committed, as a part's value is: the kernel's own stop. Nothing commits at `from`.
+    Command { id: u64, template: fab_model::params::Template, value: f64, from: f64, good: f64, decimals: usize },
     /// What a command at the picks (`picks`, none: all) would write, and its handle
     /// ([`fab_ai::round::Plan`]); answered as [`HostAction::RoundPlan`].
     RoundPlan { id: u64, picks: Vec<String>, op: fab_ai::round::Op },
@@ -939,7 +943,7 @@ fn job_title(job: &Job) -> Option<String> {
         Job::Call { tool, .. } => tool_title(tool),
         Job::ImportMesh { made, .. } => format!("Placing {}", made.name),
         Job::MakePrintable { .. } => "Making it printable".to_string(),
-        Job::Param { .. } | Job::Source { .. } | Job::Edit { .. } | Job::DeleteParts { .. } | Job::PaintEdit { .. } | Job::Place { .. } => "Rebuilding the plate".to_string(),
+        Job::Param { .. } | Job::Source { .. } | Job::Edit { .. } | Job::Command { .. } | Job::DeleteParts { .. } | Job::PaintEdit { .. } | Job::Place { .. } => "Rebuilding the plate".to_string(),
         Job::TestPrints { .. } | Job::LayTest { .. } => "Updating the test prints".to_string(),
         Job::History { undo, .. } => if *undo { "Undoing" } else { "Redoing" }.to_string(),
         Job::Quit { .. } => "Saving the plate before quitting".to_string(),
@@ -1142,7 +1146,7 @@ mod load_hold {
 fn builds_model(job: &Job) -> bool {
     match job {
         Job::SetEnv { .. } => true,
-        Job::ImportFile { .. } | Job::Calibration { .. } | Job::Open { .. } | Job::Demo { .. } | Job::Reload { .. } | Job::DeletePlate { .. } | Job::AddScripts { .. } | Job::ImportMesh { .. } | Job::MakePrintable { .. } | Job::Param { .. } | Job::Source { .. } | Job::Edit { .. } | Job::DeleteParts { .. } | Job::PaintEdit { .. } | Job::Place { .. } | Job::History { .. } => true,
+        Job::ImportFile { .. } | Job::Calibration { .. } | Job::Open { .. } | Job::Demo { .. } | Job::Reload { .. } | Job::DeletePlate { .. } | Job::AddScripts { .. } | Job::ImportMesh { .. } | Job::MakePrintable { .. } | Job::Param { .. } | Job::Source { .. } | Job::Edit { .. } | Job::Command { .. } | Job::DeleteParts { .. } | Job::PaintEdit { .. } | Job::Place { .. } | Job::History { .. } => true,
         Job::Call { tool, .. } => matches!(tool.as_str(), "apply" | "script" | "exact" | "edges" | "weave" | "place" | "lay_flat" | "new" | "plates"),
         _ => false,
     }
@@ -1410,7 +1414,7 @@ pub fn tool_title(tool: &str) -> String {
 /// The call id a job answers, when it answers one.
 fn job_call_id(job: &Job) -> Option<u64> {
     match job {
-        Job::ImportFile { id, .. } | Job::Calibration { id, .. } | Job::Call { id, .. } | Job::Open { id, .. } | Job::Demo { id, .. } | Job::Reload { id } | Job::DeletePlate { id, .. } | Job::AddScripts { id, .. } | Job::Place { id, .. } | Job::Param { id, .. } | Job::Source { id, .. } | Job::Edit { id, .. } | Job::DeleteParts { id, .. } | Job::TestPrints { id, .. } | Job::LayTest { id, .. } | Job::PaintEdit { id, .. } | Job::History { id, .. } | Job::ImportMesh { id, .. } | Job::MakePrintable { id, .. } => Some(*id),
+        Job::ImportFile { id, .. } | Job::Calibration { id, .. } | Job::Call { id, .. } | Job::Open { id, .. } | Job::Demo { id, .. } | Job::Reload { id } | Job::DeletePlate { id, .. } | Job::AddScripts { id, .. } | Job::Place { id, .. } | Job::Param { id, .. } | Job::Source { id, .. } | Job::Edit { id, .. } | Job::Command { id, .. } | Job::DeleteParts { id, .. } | Job::TestPrints { id, .. } | Job::LayTest { id, .. } | Job::PaintEdit { id, .. } | Job::History { id, .. } | Job::ImportMesh { id, .. } | Job::MakePrintable { id, .. } => Some(*id),
         _ => None,
     }
 }
@@ -2635,6 +2639,36 @@ impl HostState {
                 log!("fab: edit: {}", if reply.ok { "committed" } else { reply.text.as_str() });
                 (id, reply)
             }
+            Job::Command { id, template, value, from, good, decimals } => {
+                let mut reply = session.commit("edit", template.changes(value));
+                if !reply.ok && !crate::picks::lost_failure(&reply.text) {
+                    let mut why = reason(&reply.text);
+                    let (mut lo, mut hi) = (good, value);
+                    let scale = 10.0_f64.powi(decimals as i32);
+                    for _ in 0..24 {
+                        let mid = (((lo + hi) / 2.0) * scale).round() / scale;
+                        if !((lo < mid && mid < hi) || (hi < mid && mid < lo)) {
+                            break;
+                        }
+                        match session.preview_changes(&template.changes(mid), None) {
+                            Ok(_) => lo = mid,
+                            Err(e) => {
+                                hi = mid;
+                                why = e;
+                            }
+                        }
+                    }
+                    if (lo - from).abs() > 1e-9 {
+                        let again = session.commit("edit", template.changes(lo));
+                        if again.ok {
+                            capped = Some((PValue::Num(lo), why));
+                            reply = again;
+                        }
+                    }
+                }
+                log!("fab: command: {}{}", if reply.ok { "committed" } else { reply.text.as_str() }, capped.as_ref().map(|(v, _)| format!(" (held at {v:?})")).unwrap_or_default());
+                (id, reply)
+            }
             Job::DeleteParts { id, objects, scripts } => {
                 let edits = session.compiled.as_ref().ok_or_else(|| "No plate is ready to edit".to_string())
                     .and_then(|c| crate::plate_edit::delete_edits(c, &objects, scripts));
@@ -3103,6 +3137,13 @@ impl ModelHost {
     pub fn edit(&mut self, edits: Vec<fab_model::Change>) -> u64 {
         let id = self.reserve_call_id();
         self.queue(Job::Edit { id, edits });
+        id
+    }
+
+    /// A command's `value` committed, or where the kernel stops short of it ([`Job::Command`]).
+    pub fn command(&mut self, template: fab_model::params::Template, value: f64, from: f64, good: f64, decimals: usize) -> u64 {
+        let id = self.reserve_call_id();
+        self.queue(Job::Command { id, template, value, from, good, decimals });
         id
     }
 

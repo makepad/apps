@@ -613,6 +613,9 @@ pub struct App {
     round: Option<round::RoundCmd>,
     #[rust]
     round_ask: Option<(u64, fab_ai::round::Op)>,
+    /// What the command's last commit says once its plate shows: where it was held, and why.
+    #[rust]
+    round_said: Option<String>,
     #[rust]
     round_rev: u64,
     /// The job of a typed commit refused for a lost selector: its strip line goes with the draft.
@@ -2520,7 +2523,7 @@ impl App {
         let mut cap_line: Option<String> = source_lost.map(|(file, _)| match self.repick.as_ref().and_then(picks::RePick::hint) {
             Some(hint) => format!("{file} · not committed, a draft: {hint}"),
             None => format!("{file} · not committed: a statement lost its selector, its draft shows"),
-        });
+        }).or_else(|| self.round_said.take());
         if let Some(c) = &commit {
             if done.update.is_some() {
                 if let Some((hold, why)) = &done.capped {
@@ -2868,9 +2871,15 @@ impl App {
             None
         };
         held.next = None;
+        // a command's value is tried as the changes it writes; a part's, as its parameter
+        let changes = next.as_ref().and_then(|(value, _)| self.round_changes(key, value.num()?));
+        let Some(held) = self.held.as_mut() else { return };
         if let (Some((value, is_re_preview)), Some(host)) = (next, &mut self.host) {
             let key = key.to_string();
-            let gen = host.preview_param(key.clone(), param_view::model_value(&value));
+            let gen = match changes {
+                Some(changes) => host.preview_changes(key.clone(), param_view::model_value(&value), changes),
+                None => host.preview_param(key.clone(), param_view::model_value(&value)),
+            };
             self.preview_asks.insert(gen, (key, value));
             self.preview_latest = gen;
             held.next = Some((gen, is_re_preview));
@@ -3507,7 +3516,8 @@ impl App {
     /// A parameter's committed view, or its shown view before the first commit arrives.
     fn param_view(&self, key: &str) -> Option<fab::params::ParamView> {
         self.committed_params.iter().find_map(|pp| pp.param(key))
-            .or_else(|| self.state.params.parts.iter().find_map(|pp| pp.param(key))).cloned()
+            .or_else(|| self.state.params.parts.iter().find_map(|pp| pp.param(key)))
+            .or_else(|| self.round_param_view(key)).cloned()
     }
 
     /// A parameter of the selected part: its part object, key and the value it shows.

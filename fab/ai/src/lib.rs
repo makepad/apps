@@ -34,6 +34,7 @@ pub mod img2mesh;
 pub mod import;
 pub use import::NewPart;
 pub mod inspect;
+pub mod interference;
 pub mod layer_overhangs;
 pub mod mass;
 pub mod mech;
@@ -283,6 +284,12 @@ pub fn manifest() -> ServiceManifest {
             "joints",
             "Check every joint (m.hinge, m.ball, m.slider, m.bearing, m.chain) as printed in place: the clearance it was built with, the smallest gap between its parts and where, the in-layer gap, the area printed over the other part by empty layers (one layer or less fuses), the fused-joint risk, the limits where the parts touch, whether a ball is held, and one-line fixes. check: @pass when every joint is free to move, @fail when one is not, @not_checked (with why) when no object has joints.",
             schema("", &[]),
+            Risk::Read,
+        ))
+        .with_tool(ToolDef::new(
+            interference::TOOL,
+            "Whether a jointed object's parts collide anywhere in their travel: every pair of its parts at rest, then with each joint at each end of its travel (its limits, else where fab.joints finds its parts touch; a free turn at quarter turns), the others at rest. Each overlap: the two parts, depth (mm), at (where they overlap deepest, model frame with the pose applied) and pose (\"rest\", \"lid at 90°\"). A joint's own two parts, a part and what it is bonded to are left out (skipped, with why): fab.joints checks a joint's own parts. Leads with check: @pass, @fail on any overlap, @not_checked (with why) when nothing moves. Run it after an edit to an object with joints.",
+            schema(r#""object":{"type":"string","description":"The jointed object (its instance); default: every one."}"#, &[]),
             Risk::Read,
         ))
         .with_tool(ToolDef::new(
@@ -3473,14 +3480,7 @@ impl Session {
                 if cancelled.is_some_and(|c| c()) {
                     return Reply::err("cancelled");
                 }
-                let checks = match &self.joint_checks {
-                    Some((content, instance, checks)) if *content == ev.content && *instance == mech_state.instance => checks.clone(),
-                    _ => {
-                        let checks = Arc::new(mech_state.check(&|| false));
-                        self.joint_checks = Some((ev.content, mech_state.instance.clone(), checks.clone()));
-                        checks
-                    }
-                };
+                let checks = self.joint_checks_of(&ev, &mech_state);
                 if tool == "joints" {
                     return Reply::ok(mech::check_value(Some(&mech_state), &checks));
                 }
@@ -3893,6 +3893,7 @@ impl Session {
             tubes::ORIENT_TOOL => self.orient_tool(args, cancelled),
             strength_plan::TOOL => self.strength_plan_tool(args, cancelled),
             strengthen::TOOL => self.strengthen_tool(args, cancelled),
+            interference::TOOL => self.interference_tool(args, cancelled),
             supports::VIEW_TOOL => self.overhang_view_tool(args, cancelled),
             "supports" => self.supports_tool(args, cancelled),
             compare::TOOL => compare::tool(self, args),

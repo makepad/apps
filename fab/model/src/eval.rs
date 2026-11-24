@@ -373,9 +373,12 @@ pub struct ExactBody {
     pub measure: makepad_csg_graph::BrepMeasure,
     pub edges: Vec<makepad_csg_graph::BrepEntity>,
     pub faces: Vec<makepad_csg_graph::BrepEntity>,
-    /// The script's name of each part a face name comes from, by its step's key: `b` of
-    /// `b.top`.
+    /// The script's name of each part a face name comes from, by the part's own step's key: `b`
+    /// of `b.top`. Only the steps the script's names resolve to: a part's builder under its
+    /// placement is no part's (two copies of one box share it).
     pub parts: HashMap<makepad_csg_graph::Key, String>,
+    /// The keys of `parts` from the object down: the outermost part first.
+    pub order: Vec<makepad_csg_graph::Key>,
     /// The steps the body holds more than once (the same box twice, each placed): their faces
     /// share names, so a name of theirs picks every copy.
     pub repeated: Vec<makepad_csg_graph::Key>,
@@ -2069,28 +2072,19 @@ impl Evaluator {
         let Some(measure) = self.graph.brep_measure(graph, node) else { return Ok(None) };
         let measure = measure.map_err(|f| f.message)?;
         let (edges, faces) = self.graph.brep_entities(graph, node).ok_or("not an exact body")?.map_err(|f| f.message)?;
-        // Each part's own steps: its builder's and its placement's (a placed body keeps its faces'
-        // names), named from the object down: a step two parts share (the same box twice, one of
-        // them placed) is named by the part this object reaches it through first.
-        // (a step taken from under a part's placement, as a hole drilled in the body's own frame,
-        // is still that part's)
+        // Each part's own step (under its tags, its placement: every exact part has one), the
+        // step its face names resolve to, named from the object down: a step two parts share
+        // (two equal unplaced boxes) is named by the part this object reaches it through first.
         let mut by_node: HashMap<makepad_csg_graph::NodeId, Vec<&String>> = HashMap::new();
         for (&solid, id) in last[g].nodes.iter().zip(&last[g].ids) {
             let mut at = solid;
-            loop {
-                by_node.entry(at).or_default().push(id);
-                let next = match &graph.node(at).op {
-                    makepad_csg_graph::Op::Tag { source, .. } => Some(*source),
-                    makepad_csg_graph::Op::Brep { op: makepad_csg_graph::BrepOp::Place { .. }, inputs } => inputs.first().copied(),
-                    _ => None,
-                };
-                match next {
-                    Some(n) => at = n,
-                    None => break,
-                }
+            while let makepad_csg_graph::Op::Tag { source, .. } = &graph.node(at).op {
+                at = *source;
             }
+            by_node.entry(at).or_default().push(id);
         }
         let mut parts = HashMap::new();
+        let mut outer = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let mut queue = std::collections::VecDeque::from([node]);
         while let Some(at) = queue.pop_front() {
@@ -2099,7 +2093,11 @@ impl Evaluator {
             }
             queue.extend(graph.node(at).op.inputs());
             if let (Some(ids), makepad_csg_graph::Op::Brep { .. }) = (by_node.get(&at), &graph.node(at).op) {
-                parts.entry(graph.node(at).key).or_insert_with(|| ids[0].to_string());
+                let key = graph.node(at).key;
+                if !parts.contains_key(&key) {
+                    parts.insert(key, ids[0].to_string());
+                    outer.push(key);
+                }
             }
         }
         // How often the body holds each step: its paths from the object, summed by key (a node's
@@ -2117,7 +2115,7 @@ impl Evaluator {
         }
         let mut repeated: Vec<_> = times.into_iter().filter(|(_, t)| *t > 1).map(|(k, _)| k).collect();
         repeated.sort_unstable();
-        Ok(Some(ExactBody { measure, edges, faces, parts, repeated }))
+        Ok(Some(ExactBody { measure, edges, faces, parts, order: outer, repeated }))
     }
 
     /// Solids `names` of a compiled script as model-frame meshes (positions, triangles),

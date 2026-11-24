@@ -341,6 +341,20 @@ pub struct ElecLive {
     /// The unit the last Schematic or Board drew: what the Checks editor lists. Each pane writes
     /// it as it draws, only when it changes.
     pub shown_unit: Option<BoardId>,
+    /// The project's requirements, judged on the pool by the app; None while the project has no
+    /// requirements document. The same Arc until a judged input changes.
+    pub requirements: Option<Arc<ReqShown>>,
+}
+
+/// The project's requirements as the Requirements editor and the bar's chip show them
+/// (`fab_elec_req::judge` over what the design, its checks and the app's producers measure).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ReqShown {
+    pub report: fab_elec_req::Report,
+    /// Per row of `report`, the document it is written in and its 1-based line.
+    pub at: Vec<(Arc<str>, usize)>,
+    /// The documents' mistakes and notes in words, each led by its document and line.
+    pub mistakes: Vec<String>,
 }
 
 /// An electronics view asks its host to bring one of the electronics editors forward: a pane's
@@ -354,7 +368,7 @@ pub enum ElecPanel {
 
 impl ElecLive {
     pub fn new(snap: Arc<DesignSnapshot>) -> ElecLive {
-        ElecLive { snap, gesture: None, sim: SimLive::default(), states: Vec::new(), title: String::new(), chosen_bench: None, check: None, opened: None, traces: Arc::default(), shown_unit: None }
+        ElecLive { snap, gesture: None, sim: SimLive::default(), states: Vec::new(), title: String::new(), chosen_bench: None, check: None, opened: None, traces: Arc::default(), shown_unit: None, requirements: None }
     }
 
     pub fn run_bench(&self) -> Option<&fab_elec_lang::BenchView> {

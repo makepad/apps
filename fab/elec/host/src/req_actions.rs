@@ -8,9 +8,10 @@ use fab_elec_core::{Diag, DocId, Sel, Severity};
 use fab_elec_design::action::{ActionDef, FieldDef, FieldKind, Risk};
 use fab_elec_lang::DocKind;
 use fab_elec_req::{BenchFacts, BoardMeasures, CheckFacts, Facts, Family, FindingFact, ReqDoc, Report, Status, UnitFacts};
-use fab_elec_view::{DesignSnapshot, DocsView};
+use fab_elec_view::{DesignSnapshot, DocsView, ReqShown};
 use makepad_widgets_core::makepad_script::syntax::write::quote;
 use std::fmt::Write;
+use std::sync::Arc;
 
 pub const REQ_LIST: ActionDef = ActionDef {
     name: "elec.req.list",
@@ -126,6 +127,24 @@ pub fn report(docs: &DocsView, facts: &Facts) -> (Report, usize) {
     mistakes.append(&mut report.notes);
     report.notes = mistakes;
     (report, read.len())
+}
+
+/// The requirements as the editor and the chip show them; None when the project has no
+/// requirements document. O(text + requirements x facts).
+pub fn shown(docs: &DocsView, facts: &Facts) -> Option<ReqShown> {
+    let (report, documents) = report(docs, facts);
+    if documents == 0 {
+        return None;
+    }
+    let at = report.rows.iter().map(|row| {
+        let (doc, line) = located(docs, &[Sel::Source { doc: row.doc, start: row.span.start, end: row.span.end }]);
+        (Arc::from(doc), line)
+    }).collect();
+    let mistakes = report.notes.iter().map(|note| {
+        let (doc, line) = located(docs, &note.sel);
+        if doc.is_empty() { note.message.clone() } else { format!("{doc}:{line}: {}", note.message) }
+    }).collect();
+    Some(ReqShown { report, at, mistakes })
 }
 
 /// `elec.req.list` over `facts`: totals, the documents' mistakes and one page of rows.

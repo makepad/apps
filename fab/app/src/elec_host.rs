@@ -513,6 +513,10 @@ pub struct ElecHost {
     case_check_task: Option<TaskHandle<()>>,
     /// Replaced with each task so even an already-queued older result cannot win.
     case_check_rx: ToUIReceiver<CaseChecked>,
+    /// The requirements' judging on the pool (`judge_requirements`): latest wins.
+    req_task: Option<TaskHandle<()>>,
+    /// Replaced with each judging, so an older report never lands after a newer one.
+    req_rx: ToUIReceiver<Option<fab_elec_view::ReqShown>>,
     /// New asset names not yet handed to the engine; replacement tasks include all of them.
     pending_assets: fab_model::ElecAssets,
     asset_task: Option<TaskHandle<()>>,
@@ -1042,6 +1046,8 @@ impl ElecHost {
             case_task: None,
             case_check_task: None,
             case_check_rx: ToUIReceiver::default(),
+            req_task: None,
+            req_rx: ToUIReceiver::default(),
             pending_assets: fab_model::ElecAssets::new(),
             asset_task: None,
             asset_rx: ToUIReceiver::default(),
@@ -1308,7 +1314,7 @@ impl ElecHost {
         for unit in self.drawn.drain() {
             BoardDraws::remove(cx, unit);
         }
-        for task in self.case_task.take().into_iter().chain(self.case_check_task.take()).chain(self.scene_task.take().map(|(_, task)| task)).chain(self.asset_task.take()) {
+        for task in self.case_task.take().into_iter().chain(self.case_check_task.take()).chain(self.req_task.take()).chain(self.scene_task.take().map(|(_, task)| task)).chain(self.asset_task.take()) {
             task.cancel();
         }
         if let Some(mut sim) = self.sim.take() {
@@ -1332,6 +1338,10 @@ impl ElecHost {
         self.sim_no_bench_logged = false;
         let old = self.driver.reset();
         self.case_check_rx = ToUIReceiver::default();
+        self.req_rx = ToUIReceiver::default();
+        if cx.get_global_ref::<ElecLive>().is_some() {
+            cx.get_global::<ElecLive>().requirements = None;
+        }
         self.asset_rx = ToUIReceiver::default();
         self.pending_assets.clear();
         self.case = CaseInputs::default();
@@ -1876,6 +1886,12 @@ impl ElecHost {
                 self.poses_out = Some(moved_poses(snap.live(), &still).into());
             }
         }
+        while let Ok(shown) = self.req_rx.try_recv() {
+            if cx.get_global_ref::<ElecLive>().is_some() {
+                cx.get_global::<ElecLive>().requirements = shown.map(Arc::new);
+                makepad_widgets::SignalToUI::set_ui_signal();
+            }
+        }
         while let Ok(checked) = self.case_check_rx.try_recv() {
             for (unit, sets) in checked.keepouts {
                 self.driver.push(Cmd::CaseKeepouts { unit, sets });
@@ -1894,6 +1910,7 @@ impl ElecHost {
         if changed {
             if let Some(snap) = self.driver.show(cx) {
                 self.publish_boards(cx, &snap);
+                self.judge_requirements(cx, &snap);
                 #[cfg(debug_assertions)]
                 self.check_row_owners(cx);
             }
@@ -2120,6 +2137,45 @@ impl ElecHost {
         }) {
             Ok(task) => self.scene_task = Some((seq, task)),
             Err(error) => log!("electronics scene for the plate: {error}"),
+        }
+    }
+
+    /// Judge the project's requirements against a newly shown snapshot on the pool, latest wins
+    /// (`ElecLive::requirements`); a project without a requirements document clears them at once.
+    /// At most one job per shown snapshot. O(documents) here; the facts and the judging,
+    /// O(requirements text + units x parts + findings), on the pool.
+    fn judge_requirements(&mut self, cx: &mut Cx, snap: &Arc<DesignSnapshot>) {
+        use fab_elec_lang::DocKind;
+        let has = snap.docs.as_ref().is_some_and(|docs| docs.texts.iter().any(|text| DocKind::of_name(&text.name) == Some(DocKind::Requirements)));
+        if !has {
+            if let Some(task) = self.req_task.take() {
+                task.cancel();
+            }
+            self.req_rx = ToUIReceiver::default();
+            if cx.get_global_ref::<ElecLive>().is_some_and(|live| live.requirements.is_some()) {
+                cx.get_global::<ElecLive>().requirements = None;
+                makepad_widgets::SignalToUI::set_ui_signal();
+            }
+            return;
+        }
+        let snap = snap.clone();
+        let rx = ToUIReceiver::default();
+        let tx = rx.sender();
+        match cx.task_pool().submit_named(Class::Interactive, "elec requirements", move || {
+            use fab_elec_host::req_actions::{design_facts, shown};
+            let docs = snap.docs.clone().unwrap_or_default();
+            let judged = shown(&docs, &design_facts(&snap));
+            if makepad_widgets::makepad_platform::thread::checkpoint().is_ok() {
+                let _ = tx.send(judged);
+            }
+        }) {
+            Ok(task) => {
+                self.req_rx = rx;
+                if let Some(old) = self.req_task.replace(task) {
+                    old.cancel();
+                }
+            }
+            Err(error) => log!("electronics requirements: {error}"),
         }
     }
 

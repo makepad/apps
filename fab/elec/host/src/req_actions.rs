@@ -1,0 +1,304 @@
+//! The project's requirements (`*.req.splash`, `fab_elec_req`) held against what the design and
+//! its checks measure: `elec.req.list`, and the reading check of a requirements document's text.
+//! The host gathers the design's facts; the app adds the case, bench and slice facts it reads.
+
+use crate::edit_actions::check_family;
+use fab_elec_circuit::{CheckKind, Violation};
+use fab_elec_core::{Diag, DocId, Sel, Severity};
+use fab_elec_design::action::{ActionDef, FieldDef, FieldKind, Risk};
+use fab_elec_lang::DocKind;
+use fab_elec_req::{BenchFacts, BoardMeasures, CheckFacts, Facts, Family, FindingFact, ReqDoc, Report, Status, UnitFacts};
+use fab_elec_view::{DesignSnapshot, DocsView};
+use makepad_widgets_core::makepad_script::syntax::write::quote;
+use std::fmt::Write;
+
+pub const REQ_LIST: ActionDef = ActionDef {
+    name: "elec.req.list",
+    label: "List requirements",
+    group: "Requirements",
+    help: "The project's requirements, the person's targets in their words, each held against what Fab measures: pass, fail, unknown with why, or waived with the person's reason. Unknown never counts as met. Read it after an edit and before saying the work is done.",
+    returns: "met: bool  true when the project has requirements and none fails or is unknown (a waived one counts as met)
+documents: int  the requirements documents read; 0: the project has none
+pass: int
+fail: int
+unknown: int  each says why, and what would measure it
+waived: int
+total: int  requirements over every page
+next: int  the from of the next page, when more remain
+mistakes: [{..}]  what the requirements documents get wrong: a statement with an error is left out until it is fixed
+  doc: text
+  line: int
+  severity: choice error|warning
+  message: text
+requirements: [{..}]  in document order
+  name: text  the person's words
+  status: choice pass|fail|unknown|waived
+  value: text  what was measured, with its unit (52 x 31 mm); absent when nothing was
+  bound: text  the bound in words (max 60 x 40 mm, holds)
+  source: text  what measures it: board outline, board, checks, case checks, Check bench, slice
+  why: text  why it is unknown, and what would measure it
+  stale: bool  true when the value is from before the newest change; the status is then unknown
+  reason: text  a waived requirement's reason, the person's
+  was: choice pass|fail|unknown  a waived requirement's status without its waiver
+  doc: text  its document
+  line: int  where it is written",
+    fields: &[FieldDef {
+        name: "from", kind: FieldKind::Int { min: 0, max: i64::MAX }, required: false, default: "0",
+        help: "The first requirement of the page: a reply's next.",
+    }],
+    inputs: &[], risk: Risk::Read, keys: "",
+};
+
+pub static ACTIONS: &[ActionDef] = &[REQ_LIST];
+
+/// Requirements listed per page of `elec.req.list`.
+const REQ_PAGE: usize = 40;
+
+/// Every requirements document of `docs`, read, with the mistakes found in them. O(text).
+pub fn requirements(docs: &DocsView) -> (Vec<ReqDoc>, Vec<Diag>) {
+    let mut read = Vec::new();
+    let mut mistakes = Vec::new();
+    for text in docs.texts.iter().filter(|text| DocKind::of_name(&text.name) == Some(DocKind::Requirements)) {
+        let (doc, errors) = fab_elec_req::read(text.doc, &text.text);
+        read.push(doc);
+        mistakes.extend(errors);
+    }
+    (read, mistakes)
+}
+
+/// What the design and its checks measure, from the shown state (the preview's when one is live),
+/// as `elec.check.list` reads it. The case, bench and slice producers are the app's: this marks
+/// none of them read, and lists the benches by name only. O(units + findings + benches).
+pub fn design_facts(snap: &DesignSnapshot) -> Facts {
+    let design = snap.live();
+    let units = design.units.iter().map(|unit| UnitFacts {
+        unit: unit.name.clone(),
+        board: unit.board.as_ref().map(|board| {
+            let outline = board.outline_bbox();
+            let size = (!outline.is_empty()).then(|| [
+                (f64::from(outline.max.x) - f64::from(outline.min.x)) * 1e-9,
+                (f64::from(outline.max.y) - f64::from(outline.min.y)) * 1e-9,
+            ]);
+            BoardMeasures {
+                size,
+                layers: u32::from(board.copper_count()),
+                parts: board.placed.len() as u32,
+                unplaced: fab_elec_view::board::tray::unplaced(design, unit.id).len() as u32,
+            }
+        }),
+    }).collect();
+    // A finding that waits for a pour's refill is not shown yet: the checks are not current
+    // until it is, so no requirement passes on a list that may still grow.
+    let mut pending: Vec<String> = crate::edit_actions::pending_checks(snap.stale).into_iter().map(str::to_owned).collect();
+    if !snap.awaiting.is_empty() {
+        pending.push("pour refills".into());
+    }
+    let unit_of = |v: &Violation| v.unit.or_else(|| v.items.iter().find_map(Sel::unit)).and_then(|id| design.unit(id)).map(|u| u.name.clone());
+    let findings = snap.violations.value.iter()
+        .filter(|v| snap.awaiting.binary_search(&v.id).is_err())
+        .map(|v| FindingFact {
+            id: v.id,
+            unit: unit_of(v),
+            family: match check_family(&v.kind) {
+                "erc" => Family::Erc,
+                "system" => Family::System,
+                "route" => Family::Route,
+                "custom" => Family::Custom,
+                _ => Family::Drc,
+            },
+            severity: v.severity,
+            unconnected: matches!(v.kind, CheckKind::Unconnected),
+        })
+        .collect();
+    Facts {
+        units,
+        checks: Some(CheckFacts { current: pending.is_empty(), pending, findings }),
+        benches: snap.benches.iter().map(|bench| BenchFacts { bench: bench.out.name.clone(), run: None }).collect(),
+        ..Facts::default()
+    }
+}
+
+/// The project's requirements judged against `facts`, with the documents' own mistakes first
+/// among the notes. O(text + requirements x facts).
+pub fn report(docs: &DocsView, facts: &Facts) -> (Report, usize) {
+    let (read, mut mistakes) = requirements(docs);
+    let mut report = fab_elec_req::judge(&read, facts);
+    mistakes.append(&mut report.notes);
+    report.notes = mistakes;
+    (report, read.len())
+}
+
+/// `elec.req.list` over `facts`: totals, the documents' mistakes and one page of rows.
+/// O(text + requirements x facts).
+pub fn req_list(docs: &DocsView, facts: &Facts, args: &[(String, String)]) -> Result<String, Diag> {
+    REQ_LIST.check_args(args)?;
+    let from = args.iter().find(|(key, _)| key == "from").map_or(Ok(0), |(_, text)| text.trim().replace('_', "").parse::<usize>())
+        .map_err(|_| Diag::error("from: expected a requirement index", vec![]))?;
+    let (report, documents) = report(docs, facts);
+    let total = report.rows.len();
+    let mut out = String::new();
+    write!(out, "{{met: {} documents: {documents} pass: {} fail: {} unknown: {} waived: {} total: {total}",
+        total > 0 && report.met(), report.pass, report.fail, report.unknown, report.waived).unwrap();
+    let end = total.min(from.saturating_add(REQ_PAGE));
+    if end < total {
+        write!(out, " next: {end}").unwrap();
+    }
+    if !report.notes.is_empty() {
+        out.push_str(" mistakes: [");
+        for note in &report.notes {
+            let (doc, line) = located(docs, &note.sel);
+            let severity = if note.severity == Severity::Error { "error" } else { "warning" };
+            write!(out, "{{doc: {} line: {line} severity: {severity} message: {}}} ", quote(doc), quote(&note.message)).unwrap();
+        }
+        out.push(']');
+    }
+    out.push_str(" requirements: [");
+    for row in report.rows.get(from..end).unwrap_or_default() {
+        write!(out, "{{name: {} status: {}", quote(&row.name), row.status.word()).unwrap();
+        if let Some(value) = &row.value {
+            write!(out, " value: {}", quote(value)).unwrap();
+        }
+        write!(out, " bound: {} source: {}", quote(&row.bound), quote(row.source)).unwrap();
+        let (status, reason) = match &row.status {
+            Status::Waived { reason, was } => (&**was, Some(reason)),
+            status => (status, None),
+        };
+        if let Status::Unknown(why) = status {
+            write!(out, " why: {}", quote(why)).unwrap();
+        }
+        if row.stale {
+            out.push_str(" stale: true");
+        }
+        if let Some(reason) = reason {
+            write!(out, " reason: {} was: {}", quote(reason), status.word()).unwrap();
+        }
+        let (doc, line) = located(docs, &[Sel::Source { doc: row.doc, start: row.span.start, end: row.span.end }]);
+        write!(out, " doc: {} line: {line}}} ", quote(doc)).unwrap();
+    }
+    out.push_str("]}");
+    Ok(out)
+}
+
+/// A requirements document's new text, for `fab.elec_text`: refused when it adds a mistake the
+/// text it replaces did not have (each located, one per line), so a person's half-typed line
+/// does not stop an edit elsewhere. O(text).
+pub fn check_text(doc: DocId, name: &str, before: &str, after: &str) -> Result<(), String> {
+    let (_, was) = fab_elec_req::read(doc, before);
+    let (_, now) = fab_elec_req::read(doc, after);
+    let mut old: Vec<&str> = was.iter().map(|d| d.message.as_str()).collect();
+    let added: Vec<String> = now.iter().filter(|d| {
+        match old.iter().position(|m| *m == d.message) {
+            Some(at) => { old.swap_remove(at); false }
+            None => true,
+        }
+    }).map(|d| {
+        let line = d.sel.iter().find_map(|sel| match sel {
+            Sel::Source { start, .. } => Some(line_of(after, *start as usize)),
+            _ => None,
+        });
+        match line {
+            Some(line) => format!("{name}:{line}: {}", d.message),
+            None => format!("{name}: {}", d.message),
+        }
+    }).collect();
+    if added.is_empty() { Ok(()) } else { Err(added.join("\n")) }
+}
+
+/// The document and 1-based line a selection names, by its first source site.
+fn located<'a>(docs: &'a DocsView, sel: &[Sel]) -> (&'a str, usize) {
+    sel.iter().find_map(|sel| match sel {
+        Sel::Source { doc, start, .. } => docs.texts.iter().find(|text| text.doc == *doc).map(|text| (text.name.as_str(), line_of(&text.text, *start as usize))),
+        _ => None,
+    }).unwrap_or(("", 0))
+}
+
+fn line_of(text: &str, at: usize) -> usize {
+    text.as_bytes()[..at.min(text.len())].iter().filter(|&&b| b == b'\n').count() + 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Cmd, Engine, Mailbox};
+    use fab_elec_board::{BoardOp, Factories};
+    use fab_elec_core::{BoardId, Contour, P};
+    use fab_elec_design::{By, DesignOp};
+    use fab_elec_view::DocText;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::Arc;
+
+    const NAME: &str = "ledctl.req.splash";
+
+    fn docs(text: &str) -> DocsView {
+        DocsView { texts: vec![DocText { doc: DocId(9), name: NAME.into(), text: text.into(), rev: 0 }], ..DocsView::default() }
+    }
+
+    fn status<'a>(report: &'a Report, name: &str) -> &'a Status {
+        &report.row(name).unwrap_or_else(|| panic!("{name} is listed")).status
+    }
+
+    /// Why: `elec.req.list` holds each requirement against what the design and its checks
+    /// measure, an edit moves the rows it touches, a check still running never passes, and a
+    /// document's mistakes are located and refused only when an edit adds them.
+    #[test]
+    fn lists_requirements_against_the_design_and_its_checks() {
+        let design = fab_elec_fixtures::ledctl();
+        let unit = BoardId(0);
+        let outline = design.unit(unit).and_then(|u| u.board.as_ref()).expect("ledctl has a board").outline_bbox();
+        let mut engine = Engine::new(design, Arc::new(Factories::new()), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), "fixture".into());
+        let snap = engine.snapshot();
+        let docs = docs(fab_elec_fixtures::LEDCTL_REQ);
+        let unconnected = snap.violations.value.iter().filter(|v| matches!(v.kind, CheckKind::Unconnected)).count();
+        assert!(unconnected > 0 && snap.stale == Default::default(), "fixture setup: ledctl's checks have run and leave nets to route");
+
+        let (report, documents) = report(&docs, &design_facts(&snap));
+        assert_eq!(documents, 1);
+        let row = |name: &str| report.row(name).unwrap();
+        assert_eq!((status(&report, "fits a 60 x 40 case"), row("fits a 60 x 40 case").value.as_deref()), (&Status::Pass, Some("50 x 30 mm")), "the outline's box is the size");
+        for name in ["two layers", "every part placed", "ERC clean"] {
+            assert_eq!(status(&report, name), &Status::Pass, "{name}: the board and the ERC findings measure it");
+        }
+        assert_eq!((status(&report, "fully routed"), row("fully routed").value.clone()), (&Status::Fail, Some(unconnected.to_string())), "unrouted counts the board's Unconnected findings");
+        assert_eq!(status(&report, "DRC clean"), &Status::Fail, "the unrouted nets are DRC errors");
+        assert_eq!(status(&report, "sits in its case"), &Status::Unknown("the case checks are not read here".into()), "the host alone does not read the case checks");
+        assert!(matches!(status(&report, "prints in 3 hours"), Status::Waived { was, .. } if matches!(**was, Status::Unknown(_))), "a waiver keeps what the row would be");
+
+        let answer = req_list(&docs, &design_facts(&snap), &[]).unwrap();
+        assert!(answer.starts_with("{met: false documents: 1 pass: 4 fail: 2 unknown: 4 waived: 1 total: 11 requirements: ["), "totals lead, no page left: {answer}");
+        assert!(answer.contains("{name: \"fits a 60 x 40 case\" status: pass value: \"50 x 30 mm\" bound: \"max 60 x 40 mm\" source: \"board outline\" doc: \"ledctl.req.splash\" line: 2}"), "a row in words, with where it is written: {answer}");
+        assert!(answer.contains("reason: \"first prototype: time is no concern\" was: unknown"), "a waived row gives the person's reason: {answer}");
+        let page = req_list(&docs, &design_facts(&snap), &[("from".into(), "10".into())]).unwrap();
+        assert_eq!((page.matches("{name: ").count(), page.contains("next:")), (1, false), "from pages the rows: {page}");
+
+        // A larger outline: the size row fails at once; the checks rows wait for a check still
+        // running, showing their last count.
+        let wide = Contour::rect(outline.min, P::new(outline.min.x + 70_000_000, outline.min.y + 50_000_000), 0);
+        let mailbox = Mailbox::default();
+        mailbox.push(Cmd::Commit {
+            by: By::Person, ticket: None, place: vec![], label: "Outline".into(), circuits: vec![], expect: None,
+            ops: vec![DesignOp::Board { unit, op: BoardOp::SetOutline(vec![wide]) }],
+        });
+        let step = engine.step(mailbox.take(), &mut |_| {});
+        assert!(step.rejected.is_empty(), "the outline edit is taken");
+        let edited = engine.snapshot();
+        let (after, _) = super::report(&docs, &design_facts(&edited));
+        assert_eq!((status(&after, "fits a 60 x 40 case"), after.row("fits a 60 x 40 case").unwrap().value.as_deref()), (&Status::Fail, Some("70 x 50 mm")), "the outline edit flips the size row");
+        // While DRC runs, the snapshot the engine publishes has that stage stale.
+        let mut running = DesignSnapshot::clone(&edited);
+        running.stale = fab_elec_view::StageFlags::DRC;
+        let (after, _) = super::report(&docs, &design_facts(&running));
+        let drc = after.row("DRC clean").unwrap();
+        assert!(matches!(&drc.status, Status::Unknown(why) if why.contains("still running")) && drc.stale && drc.value.is_some(),
+            "a check still running makes its rows unknown, with the last count shown: {:?}", drc);
+        assert_eq!(status(&after, "ERC clean"), &drc.status, "every checks row waits for the checks, a passing one too");
+
+        // Mistakes: located; an edit is refused only for one it adds.
+        let broken = format!("{}require(\"thin\", board(\"ledctl\").volume, {{max: 1}})\n", fab_elec_fixtures::LEDCTL_REQ);
+        let answer = req_list(&self::docs(&broken), &design_facts(&snap), &[]).unwrap();
+        assert!(answer.contains("total: 11 mistakes: [{doc: \"ledctl.req.splash\" line: 14 severity: error message: "), "the broken statement is left out and located: {answer}");
+        let refused = check_text(DocId(9), NAME, fab_elec_fixtures::LEDCTL_REQ, &broken).unwrap_err();
+        assert!(refused.starts_with("ledctl.req.splash:14: "), "a change that adds a mistake is refused, located: {refused}");
+        let elsewhere = broken.replace("{max: 2}", "{max: 4}");
+        assert_eq!(check_text(DocId(9), NAME, &broken, &elsewhere), Ok(()), "a mistake already there does not stop an edit elsewhere");
+    }
+}

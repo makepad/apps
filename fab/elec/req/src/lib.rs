@@ -24,7 +24,7 @@ mod read;
 #[cfg(test)]
 mod tests;
 
-pub use judge::{judge, BenchFacts, BenchRun, CaseFacts, CheckFacts, Facts, FindingFact, Focus, Outcome, PrintFacts, Report, Row, Status, UnitFacts, BoardMeasures, Verdict};
+pub use judge::{judge, BenchFacts, BenchRun, CaseFacts, CheckFacts, Facts, FindingFact, Focus, Outcome, PrintFacts, Producers, Report, Row, Status, UnitFacts, BoardMeasures, Verdict};
 pub use read::{read, units};
 
 use fab_elec_core::DocId;
@@ -93,14 +93,18 @@ pub enum Family {
     Erc,
     Drc,
     System,
+    /// The sharp corners a drag kept, as `elec.check.list` names them.
+    Route,
     Case,
     Custom,
     All,
 }
 
 impl Family {
-    pub const SPELLINGS: [(&'static str, Family); 6] =
-        [("erc", Family::Erc), ("drc", Family::Drc), ("system", Family::System), ("case", Family::Case), ("custom", Family::Custom), ("all", Family::All)];
+    pub const SPELLINGS: [(&'static str, Family); 7] = [
+        ("erc", Family::Erc), ("drc", Family::Drc), ("system", Family::System), ("route", Family::Route),
+        ("case", Family::Case), ("custom", Family::Custom), ("all", Family::All),
+    ];
 
     pub fn spelling(self) -> &'static str {
         Self::SPELLINGS.iter().find(|(_, f)| *f == self).map(|(s, _)| *s).unwrap_or("all")

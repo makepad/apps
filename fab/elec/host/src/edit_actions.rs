@@ -188,6 +188,7 @@ pub fn register_actions() {
     fab_elec_design::action::register(crate::doc_actions::ACTIONS);
     fab_elec_design::action::register(crate::sheet_actions::ACTIONS);
     fab_elec_design::action::register(crate::bench_actions::ACTIONS);
+    fab_elec_design::action::register(crate::req_actions::ACTIONS);
     fab_elec_lang::sys_actions::register_actions();
 }
 
@@ -479,7 +480,7 @@ pub fn design_read(design: &Design, args: &[(String, String)]) -> Result<String,
 const CHECK_PAGE: usize = 40;
 
 /// The family a check belongs to, as `elec.check.list` names it.
-fn check_family(kind: &CheckKind) -> &'static str {
+pub(crate) fn check_family(kind: &CheckKind) -> &'static str {
     use CheckKind::*;
     match kind {
         PinConflict | UndrivenInput | PowerNotDriven | UnconnectedPin | SinglePinNet | DuplicateRefdes
@@ -580,7 +581,7 @@ fn sel_text(design: &Design, sel: &Sel) -> String {
 }
 
 /// The stages still running on the shown design, by name; empty when every check is current.
-fn pending_checks(stale: StageFlags) -> Vec<&'static str> {
+pub(crate) fn pending_checks(stale: StageFlags) -> Vec<&'static str> {
     [
         (StageFlags::EVAL, "evaluation"), (StageFlags::ENGINE, "engine"), (StageFlags::CONNECT, "connectivity"),
         (StageFlags::FILLS, "fills"), (StageFlags::DRC, "drc"), (StageFlags::MECH, "mechanical"),

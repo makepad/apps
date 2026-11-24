@@ -222,7 +222,7 @@ fn measure(n: &Node, text: &str) -> Result<Measure, String> {
 fn checks_args(args: &[Node]) -> Result<(Family, Option<String>), String> {
     let family_of = |n: &Node| {
         n.name().and_then(|s| Family::SPELLINGS.iter().find(|(f, _)| *f == s).map(|(_, f)| *f))
-            .ok_or_else(|| "checks(..) takes a family: @erc, @drc, @system, @case, @custom or @all".to_owned())
+            .ok_or_else(|| "checks(..) takes a family: @erc, @drc, @system, @route, @case, @custom or @all".to_owned())
     };
     match args {
         [f] => Ok((family_of(f)?, None)),

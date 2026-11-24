@@ -5639,6 +5639,8 @@ impl AppMain for App {
             if elec.event(cx, event) && self.state.ui.shows(Family::Electronics) {
                 fab::ui::redraw_now(cx, &self.ui, &[ids!(viewport)]);
             }
+            // The slice figures the requirements read (`print.time`, `print.filament`).
+            elec.set_print(cx, self.state.print.whole_figures);
         }
         let file = self.status.path.as_deref().filter(|_| !self.status.bed.as_ref().is_some_and(|(_, demo)| *demo));
         self.mic.handle_event(cx, event, self.elec.as_mut().and_then(elec_host::ElecHost::sim_mut), self.status.switched, file);

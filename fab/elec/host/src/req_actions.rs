@@ -7,7 +7,8 @@ use fab_elec_circuit::{CheckKind, Violation};
 use fab_elec_core::{Diag, DocId, Sel, Severity};
 use fab_elec_design::action::{ActionDef, FieldDef, FieldKind, Risk};
 use fab_elec_lang::DocKind;
-use fab_elec_req::{BenchFacts, BoardMeasures, CheckFacts, Facts, Family, FindingFact, ReqDoc, Report, Status, UnitFacts};
+use fab_elec_req::{BenchFacts, BenchRun, BoardMeasures, CaseFacts, CheckFacts, Facts, Family, FindingFact, Outcome, PrintFacts, Producers, ReqDoc, Report, Status, UnitFacts, Verdict};
+use fab_elec_view::instruments::bench_setup::BenchCheck;
 use fab_elec_view::{DesignSnapshot, DocsView, ReqShown};
 use makepad_widgets_core::makepad_script::syntax::write::quote;
 use std::fmt::Write;
@@ -69,7 +70,8 @@ pub fn requirements(docs: &DocsView) -> (Vec<ReqDoc>, Vec<Diag>) {
 
 /// What the design and its checks measure, from the shown state (the preview's when one is live),
 /// as `elec.check.list` reads it. The case, bench and slice producers are the app's: this marks
-/// none of them read, and lists the benches by name only. O(units + findings + benches).
+/// none of them read, and lists the benches by name only ([`app_facts`] adds them).
+/// O(units + findings + benches).
 pub fn design_facts(snap: &DesignSnapshot) -> Facts {
     let design = snap.live();
     let units = design.units.iter().map(|unit| UnitFacts {
@@ -100,7 +102,9 @@ pub fn design_facts(snap: &DesignSnapshot) -> Facts {
         .map(|v| FindingFact {
             id: v.id,
             unit: unit_of(v),
+            // The case checks' findings are Mech findings of rule `case.*` (`fab_elec_mech::checks`).
             family: match check_family(&v.kind) {
+                _ if v.rule.starts_with("case.") => Family::Case,
                 "erc" => Family::Erc,
                 "system" => Family::System,
                 "route" => Family::Route,
@@ -117,6 +121,68 @@ pub fn design_facts(snap: &DesignSnapshot) -> Facts {
         benches: snap.benches.iter().map(|bench| BenchFacts { bench: bench.out.name.clone(), run: None }).collect(),
         ..Facts::default()
     }
+}
+
+/// What only the app knows, as its producers last reported it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AppFacts {
+    /// The newest case check run the app asked for (one per plate build); None before the first.
+    pub case_run: Option<u64>,
+    /// Per bench by name, its last counted check ([`bench_run`]), `current` as of now.
+    pub benches: Vec<(String, BenchRun)>,
+    /// The whole plate's slice figures; `current` false once the plate changed after them.
+    pub print: Option<PrintFacts>,
+}
+
+/// [`design_facts`] with the app's producers, every one read. A board's case results come from
+/// the snapshot (`DesignSnapshot::cases`, with its case findings): current when they are of the
+/// newest case run and the board's committed generation, so a result is never read against
+/// findings the snapshot does not hold yet. Their errors are the board's case findings of error
+/// severity. O(design_facts + case boards x findings + benches).
+pub fn app_facts(snap: &DesignSnapshot, app: &AppFacts) -> Facts {
+    let mut facts = design_facts(snap);
+    let findings = facts.checks.as_ref().map_or(&[][..], |checks| checks.findings.as_slice());
+    let cases = snap.cases.iter().filter_map(|held| {
+        let unit = snap.design.unit(held.unit)?;
+        let board = unit.board.as_ref()?;
+        let errors = findings.iter()
+            .filter(|f| f.family == Family::Case && f.severity == Severity::Error && f.unit.as_deref() == Some(unit.name.as_str()))
+            .map(|f| f.id).collect();
+        Some(CaseFacts { unit: unit.name.clone(), has_case: held.cased, current: app.case_run == Some(held.run) && held.generation == board.generation, errors })
+    }).collect();
+    facts.cases = cases;
+    for bench in &mut facts.benches {
+        bench.run = app.benches.iter().find(|(name, _)| *name == bench.bench).map(|(_, run)| run.clone());
+    }
+    facts.print = app.print.clone();
+    facts.producers = Producers { cases: true, benches: true, print: true };
+    facts
+}
+
+/// A bench's counted check (Check bench, `elec.bench.run`) as requirement facts: each
+/// expectation's final outcome and its value as the bench writes it. An expectation the run did
+/// not reach is not judged, never a pass. None while the check runs. O(expectations).
+pub fn bench_run(check: &BenchCheck, current: bool, at: f64) -> Option<BenchRun> {
+    use fab_elec_bench::expect::Outcome as Judged;
+    use fab_elec_circuit::{QtyUnit, Quantity};
+    let report = check.report.as_ref()?;
+    let text = |si: f64, unit: &str| {
+        let unit = match unit { "V" => QtyUnit::Volt, "A" => QtyUnit::Ampere, "W" => QtyUnit::Watt, "Hz" => QtyUnit::Hertz, "s" => QtyUnit::Second, _ => QtyUnit::Count };
+        if unit == QtyUnit::Count { format!("{si}") } else { fab_elec_lang::units::literal_text(&Quantity { si, unit }) }
+    };
+    let outcomes = check.expects.iter().enumerate().map(|(i, expect)| {
+        let state = report.states.get(i);
+        Outcome {
+            name: expect.name.clone(),
+            verdict: match state.map(|state| state.outcome()) {
+                Some(Judged::Pass) => Verdict::Pass,
+                Some(Judged::Fail) => Verdict::Fail,
+                Some(Judged::NotJudged) | None => Verdict::NotJudged,
+            },
+            value: state.filter(|state| state.value.is_finite()).map(|state| text(state.value, expect.unit())),
+        }
+    }).collect();
+    Some(BenchRun { current, at, outcomes })
 }
 
 /// The project's requirements judged against `facts`, with the documents' own mistakes first
@@ -281,6 +347,35 @@ mod tests {
         assert_eq!(status(&report, "DRC clean"), &Status::Fail, "the unrouted nets are DRC errors");
         assert_eq!(status(&report, "sits in its case"), &Status::Unknown("the case checks are not read here".into()), "the host alone does not read the case checks");
         assert!(matches!(status(&report, "prints in 3 hours"), Status::Waived { was, .. } if matches!(**was, Status::Unknown(_))), "a waiver keeps what the row would be");
+
+        // The app's producers: the case run the snapshot holds, the bench's last counted check
+        // and the slice figures.
+        let generation = snap.design.unit(unit).and_then(|u| u.board.as_ref()).unwrap().generation;
+        let mut cased = DesignSnapshot::clone(&snap);
+        cased.cases = Arc::new(vec![fab_elec_view::CaseHeld { unit, generation, run: 3, cased: true }]);
+        // (the engine made from a design alone has no documents, so no bench views: take ledctl's)
+        let bringup = fab_elec_fixtures::ledctl_eval().benches.into_iter().find(|b| b.name == "bringup").expect("ledctl's bench");
+        let expects = bringup.expects.clone();
+        cased.benches = Arc::new(vec![fab_elec_lang::BenchView { out: bringup, edits: vec![], insert: fab_elec_lang::BenchEdit::Literal }]);
+        let judged = |verdict, value: f64| fab_elec_bench::expect::CheckState { verdict, done: true, value, at: 1e-3, failed: None, worst: 0.0, sel: vec![] };
+        let states = expects.iter().map(|e| if e.name == "3V3 up" { judged(fab_elec_bench::expect::Verdict::Pass, 3.3) } else { judged(fab_elec_bench::expect::Verdict::Pending, f64::NAN) }).collect();
+        let counted = fab_elec_bench::BenchReport { states, diags: vec![], points: 10, t: 0.02, error: None, rescues: vec![], stopped: false };
+        let check = BenchCheck { bench: "bringup".into(), expects: expects.clone(), tstop: 0.02, report: None, earlier: false, reached: Default::default() };
+        assert_eq!(bench_run(&check, true, 5.0), None, "a check still running gives no run");
+        let run = bench_run(&BenchCheck { report: Some(counted), ..check }, true, 5.0).expect("a finished check");
+        assert_eq!(run.outcomes.iter().map(|o| (o.name.as_str(), o.verdict, o.value.as_deref())).find(|o| o.0 == "3V3 up"), Some(("3V3 up", Verdict::Pass, Some("3.3V"))), "a judged expectation, its value as the bench writes it");
+        assert!(run.outcomes.iter().filter(|o| o.name != "3V3 up").all(|o| o.verdict == Verdict::NotJudged && o.value.is_none()), "an expectation the run did not reach is not judged");
+        let app = AppFacts { case_run: Some(3), benches: vec![("bringup".into(), run.clone())], print: Some(PrintFacts { current: true, at: 6.0, seconds: 2.5 * 3600.0, grams: 45.0 }) };
+        let (with_app, _) = super::report(&docs, &app_facts(&cased, &app));
+        assert_eq!(status(&with_app, "sits in its case"), &Status::Pass, "the newest case run on this board, without case errors, fits");
+        assert_eq!((status(&with_app, "3V3 holds"), with_app.row("3V3 holds").unwrap().value.as_deref()), (&Status::Pass, Some("3.3V")), "one expectation of the counted check");
+        assert!(matches!(status(&with_app, "LEDs light"), Status::Unknown(why) if why.contains("not judged")), "a bench with expectations not reached is unknown, never a pass");
+        assert_eq!((status(&with_app, "under 40 g of filament"), with_app.row("under 40 g of filament").unwrap().stale), (&Status::Fail, false), "the slice figures are read");
+        let newer = AppFacts { case_run: Some(4), ..app.clone() };
+        let (asked, _) = super::report(&docs, &app_facts(&cased, &newer));
+        assert!(matches!(status(&asked, "sits in its case"), Status::Unknown(why) if why.starts_with("stale:")), "a newer case run not in the snapshot yet makes the case row stale");
+        let (unchecked, _) = super::report(&docs, &app_facts(&snap, &app));
+        assert!(matches!(status(&unchecked, "sits in its case"), Status::Unknown(why) if why.contains("have not run on ledctl")), "a board the snapshot holds no case run for is not checked yet");
 
         let answer = req_list(&docs, &design_facts(&snap), &[]).unwrap();
         assert!(answer.starts_with("{met: false documents: 1 pass: 4 fail: 2 unknown: 4 waived: 1 total: 11 requirements: ["), "totals lead, no page left: {answer}");

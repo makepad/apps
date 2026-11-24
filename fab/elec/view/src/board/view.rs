@@ -3473,7 +3473,7 @@ mod tests {
             design, preview: None, preview_tag: None, preview_by: None, created: vec![], last_commit: None,
             sheets: vec![], proposal: None, job: None, conn: vec![], rules: vec![], fills: vec![], sysnets: None, export: vec![], benches: Arc::default(),
             violations: Tagged { unit: None, of: StateOf::Committed, generation: 0, value: Arc::new(vec![]) },
-            awaiting: Arc::new(vec![]), checking: vec![], last_refusal: None, stale: StageFlags::default(), head: String::new(),
+            awaiting: Arc::new(vec![]), cases: Arc::default(), checking: vec![], last_refusal: None, stale: StageFlags::default(), head: String::new(),
             source_map: None, docs: None, catalog: None,
         }
     }

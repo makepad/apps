@@ -175,6 +175,17 @@ pub struct RouteJobState {
     pub open: Arc<Vec<(NetId, Reason)>>,
 }
 
+/// The case checks a snapshot's case findings come from, for one board (`Cmd::CaseFindings`):
+/// the board generation they ran on, the app's run (one per plate build it checks) and whether
+/// the plate had case parts for the board. A board without one has not been case checked.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct CaseHeld {
+    pub unit: BoardId,
+    pub generation: u64,
+    pub run: u64,
+    pub cased: bool,
+}
+
 /// What every view reads.
 #[derive(Clone, Debug)]
 pub struct DesignSnapshot {
@@ -208,6 +219,8 @@ pub struct DesignSnapshot {
     pub export: Vec<Tagged<Arc<Export>>>,
     /// Every check's findings (ERC, DRC, system ERC, the rest), sorted by id.
     pub violations: Tagged<Arc<Vec<Violation>>>,
+    /// Per case-checked board, the case checks its case findings in `violations` come from, by unit.
+    pub cases: Arc<Vec<CaseHeld>>,
     /// Ids of `violations` that await a zone's refill: they name a zone whose fill is still pending in the shown
     /// results. Views show them as pending, not as violations. Sorted.
     pub awaiting: Arc<Vec<u64>>,

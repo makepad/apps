@@ -5,7 +5,7 @@ use fab_elec_design::engines::FillTask;
 use fab_elec_design::{engines, BenchOp, By, Design, DesignOp, PartRef, Place, Resolved};
 use fab_elec_fixtures::ledctl;
 use fab_elec_host::{route_plan, CircuitChange, Cmd, Docs, Engine, FillJob, Mailbox, Outcome, Plan, Sample, TaskResult, Ticket};
-use fab_elec_view::{DesignSnapshot, StageFlags, StateOf};
+use fab_elec_view::{CaseHeld, DesignSnapshot, StageFlags, StateOf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -829,7 +829,7 @@ fn case_findings_join_the_checks_and_follow_their_unit() {
     };
     let mut published = Vec::new();
 
-    mailbox.push(Cmd::CaseFindings { unit, generation, findings: findings.clone() });
+    mailbox.push(Cmd::CaseFindings { unit, generation, run: 1, cased: true, findings: findings.clone() });
     let joined = engine.step(mailbox.take(), &mut |snapshot| published.push(snapshot));
     assert!(joined.rejected.is_empty(), "case findings are accepted for the committed board generation");
     let both = published.last().expect("accepted case findings publish a snapshot").clone();
@@ -842,9 +842,11 @@ fn case_findings_join_the_checks_and_follow_their_unit() {
     assert!(engine.log().entries.is_empty(), "case findings do not enter the op log");
     assert_eq!((joined.undo, joined.redo), (None, None), "case findings do not create an undo or redo step");
     assert_eq!(steps.load(SeqCst), 40, "case findings do not allocate a project step number");
+    assert!(initial.cases.is_empty(), "a board not case checked yet has no held case run");
+    assert_eq!(*both.cases, vec![CaseHeld { unit, generation, run: 1, cased: true }], "the snapshot names the case run its case findings come from");
     published.clear();
 
-    mailbox.push(Cmd::CaseFindings { unit, generation: generation - 1, findings: vec![] });
+    mailbox.push(Cmd::CaseFindings { unit, generation: generation - 1, run: 1, cased: true, findings: vec![] });
     engine.step(mailbox.take(), &mut |snapshot| published.push(snapshot));
     assert_eq!(engine.snapshot().violations.value, both.violations.value, "an older case result changes no Checks findings");
     assert!(published.is_empty(), "an ignored older case result publishes no change");
@@ -857,10 +859,11 @@ fn case_findings_join_the_checks_and_follow_their_unit() {
     assert_eq!(preview.violations.of, StateOf::Preview, "case findings preserve the preview violations tag");
     published.clear();
 
-    mailbox.push(Cmd::CaseFindings { unit, generation: generation + 1, findings: vec![findings[0].clone()] });
+    mailbox.push(Cmd::CaseFindings { unit, generation: generation + 1, run: 1, cased: true, findings: vec![findings[0].clone()] });
     engine.step(mailbox.take(), &mut |snapshot| published.push(snapshot));
     let replaced = published.last().expect("newer case findings publish a snapshot");
     assert_eq!(case_findings(replaced), vec![findings[0].clone()], "a newer case result replaces both findings with exactly one");
+    assert_eq!(replaced.cases.first().map(|held| held.generation), Some(generation + 1), "the held case run follows the newer result");
     assert!(replaced.preview.is_some(), "a case result leaves the live preview in place");
     published.clear();
 
@@ -874,17 +877,17 @@ fn case_findings_join_the_checks_and_follow_their_unit() {
     assert!(waived.rejected.is_empty(), "the board rules accept a content-id waiver");
     assert!(published.iter().all(|s| case_findings(s).is_empty()), "a committed waiver clears the held case finding at once, before the next case rebuild");
     published.clear();
-    mailbox.push(Cmd::CaseFindings { unit, generation: generation + 1, findings: vec![findings[0].clone()] });
+    mailbox.push(Cmd::CaseFindings { unit, generation: generation + 1, run: 1, cased: true, findings: vec![findings[0].clone()] });
     engine.step(mailbox.take(), &mut |snapshot| published.push(snapshot));
     assert!(case_findings(published.last().expect("the case result publishes a snapshot")).is_empty(), "a case result with the waived content id leaves no case finding");
     assert_eq!(engine.log().entries.len(), 1, "only the SetRules commit enters history");
     published.clear();
 
-    mailbox.push(Cmd::CaseFindings { unit, generation: generation + 2, findings: vec![findings[1].clone(), findings[1].clone()] });
+    mailbox.push(Cmd::CaseFindings { unit, generation: generation + 2, run: 1, cased: true, findings: vec![findings[1].clone(), findings[1].clone()] });
     engine.step(mailbox.take(), &mut |snapshot| published.push(snapshot));
     assert_eq!(case_findings(published.last().expect("the unwaived case result publishes")), vec![findings[1].clone()], "a different unwaived content id remains visible exactly once even when repeated");
     published.clear();
-    mailbox.push(Cmd::CaseFindings { unit, generation: generation + 3, findings: vec![] });
+    mailbox.push(Cmd::CaseFindings { unit, generation: generation + 3, run: 1, cased: true, findings: vec![] });
     engine.step(mailbox.take(), &mut |snapshot| published.push(snapshot));
     assert!(case_findings(published.last().expect("the empty case result publishes")).is_empty(), "an empty result at a newer generation clears the remaining case finding");
 }

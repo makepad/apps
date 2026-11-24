@@ -39,6 +39,7 @@ pub mod mass;
 pub mod mech;
 pub mod out;
 pub mod picks;
+pub mod pull;
 pub mod round;
 pub mod overrides;
 pub mod plates;
@@ -312,6 +313,12 @@ pub fn manifest() -> ServiceManifest {
             round::TOOL,
             "Round (or chamfer) what the person picked, as their Round and Chamfer commands do, by one number. An exact (m.brep) part's picked edges and chains (one part): its body becomes its fillet, `let body = m.brep.fillet(body_union, r, {edges: ..})` right after what it was, now named by its kind (body_union), so the part keeps its name (chamfer: m.brep.chamfer, the size). A crease on a part drawn from its field: the joining statement's blend radius (a hard union or subtract becomes m.blend or m.carve). An edit's own edges on a field part: a box's radius, which rounds all its edges. Without radius: what it would write and the value now (nothing changes). With radius (mm): committed, one undo step. Once a round is written, change its value with fab.apply set(part.radius, v) (part.size for a chamfer) rather than rounding again.",
             schema(r#""picks":{"description":"A pick's id (p3), or a list; default all the picks."},"radius":{"description":"The radius in mm (a number or \"2mm\"); a chamfer's size. Leave it out to see the plan."},"chamfer":{"type":"boolean","description":"Bevel the exact edges instead of rounding them."}"#, &[]),
+            Risk::Act,
+        ))
+        .with_tool(ToolDef::new(
+            pull::TOOL,
+            "Pull (press-pull) the face the person picked along its normal, as their Pull command does, by `by` mm (out; in below 0). It writes the values that make the face, each moved as far: a box's size on that axis and its centre `at` by half, so the opposite face stays (`at` written where there was none); a cylinder's height and centre (top, bottom) or radius (wall, with a cone's top_radius); a sphere's radius; an extrude's height (twice the travel when pulled both ways). A number is set where it is, a declared param as that param; a value worked out from others is refused, naming it. A face no written value moves on its own (an extrude's side, a fillet's face) is refused. Without by: what it would write and its range (nothing changes). With by: committed, one undo step.",
+            schema(r#""picks":{"description":"A pick's id (p3), or a list; the face picked last is pulled; default all the picks."},"by":{"description":"How far the face moves in mm (a number or \"2mm\"); in below 0. Leave it out to see the plan."}"#, &[]),
             Risk::Act,
         ))
         .with_tool(ToolDef::new(
@@ -3343,6 +3350,7 @@ impl Session {
             "annotate" => self.annotate_tool(args),
             picks::TOOL => self.select_tool(args),
             round::TOOL => self.round_tool(args),
+            pull::TOOL => self.pull_tool(args),
             volumes::TOOL => self.settings_volume_tool(args, cancelled),
             volumes::FIT_TOOL => self.fit_tool(args, cancelled),
             "make_printable" => match str_arg(args, "object") {

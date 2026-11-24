@@ -1959,6 +1959,22 @@ pub fn exact_keys(c: &Compiled, head: &Compiled) -> Option<Vec<makepad_csg_graph
     (!keys.is_empty()).then_some(keys)
 }
 
+/// Give the worker the exact steps of the build on the bed. An empty bed releases its keys.
+pub fn keep_exact_bodies(compiled: Option<&Compiled>) {
+    let mut keys = std::collections::HashSet::new();
+    for inst in compiled.into_iter().flat_map(|c| &c.instances) {
+        let p = &inst.script.program;
+        // Visit the results first. Their recipes already include the solids they were made from.
+        for s in p.solids.iter().rev() {
+            let node = p.graph.node(s.node);
+            if matches!(node.op, makepad_csg_graph::Op::Brep { .. }) && !keys.contains(&node.key) {
+                keys.extend(makepad_csg_graph::eval::brep_steps(&p.graph, s.node).into_iter().map(|step| step.key));
+            }
+        }
+    }
+    makepad_csg_brep_model::engine().keep(keys.into_iter().collect());
+}
+
 /// An exact part's slicer mesh at `chord` (mm), cut from the engine's body of the part when a
 /// slice asks.
 fn print_mesh(steps: Vec<makepad_csg_graph::BrepStep>, m: [[f64; 4]; 3], chord: f64) -> fab_plate::PrintMesh {
@@ -2141,6 +2157,12 @@ impl Evaluator {
     /// a build after it does not come on the bed (its job was cancelled once it was built).
     pub fn inspected(&self) -> Inspected {
         Inspected(self.last.clone())
+    }
+
+    /// Keep the meshes of `compiled`, the build the person has, in this evaluator's cache however
+    /// long a drag's drafts run, so letting go where it started shows it again at once.
+    pub fn keep_meshes(&mut self, compiled: Option<&Compiled>) {
+        self.graph.keep(compiled.into_iter().flat_map(|c| &c.instances).flat_map(|i| i.script.program.graph.nodes.iter().map(|n| n.key)));
     }
 
     pub fn put_back(&mut self, was: Inspected) {

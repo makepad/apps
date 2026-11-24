@@ -2559,6 +2559,106 @@ fn an_exact_hole_drills_from_its_face() {
     }
 }
 
+#[test]
+fn placed_copies_name_their_own_faces() {
+    use makepad_csg_graph::edges::{Face, FaceName, Role};
+    use makepad_csg_graph::eval::brep_steps;
+    use makepad_csg_graph::BrepOp;
+    use std::collections::BTreeSet;
+    use std::f64::consts::PI;
+
+    const LEGS: &str = "let leg1 = m.brep.box({size: [10mm 40mm 10mm] at: [-20mm 0 0]})
+let leg2 = m.brep.box({size: [10mm 40mm 10mm] at: [20mm 0 0]})
+let legs = m.brep.union(leg1, leg2)
+object(legs)
+";
+    let (mut m, mut e) = setup();
+    let exact = |e: &Evaluator, solid: &str| e.object_exact(solid).unwrap().unwrap_or_else(|| panic!("{solid} must be exact"));
+    let box_keys = |c: &Compiled, leg: &str| {
+        let p = prog(c);
+        let steps = brep_steps(&p.graph, p.solid(leg).expect("the script names the leg").node);
+        let [generator, place] = steps.as_slice() else { panic!("{leg} must have a box and a placement") };
+        assert!(matches!(generator.op, BrepOp::Box { .. }) && matches!(place.op, BrepOp::Place { .. }), "{leg} must place a box");
+        [generator.key, place.key]
+    };
+    let top = |body: &eval::ExactBody, leg: &str, place, x: f64| {
+        let owns_top = |n: &FaceName| n.role == Role::Named(Face::Top)
+            && body.parts.get(&n.origin).map(String::as_str) == Some(leg)
+            && !body.repeated.contains(&n.origin);
+        let faces: Vec<_> = body.faces.iter().filter(|f| f.names.iter().any(owns_top)).collect();
+        assert_eq!(faces.len(), 1, "{leg}.top must name exactly one face");
+        let face = faces[0];
+        assert!((face.at[0] - x).abs() < 1e-3, "{leg}.top must be at x={x}, found {:?}", face.at);
+        face.names.iter().find(|n| n.origin == place && owns_top(n)).cloned().unwrap_or_else(|| panic!("{leg}.top must carry its placement's name"))
+    };
+
+    let (_, c, _) = program(&mut m, &mut e, "base", LEGS);
+    let base = exact(&e, "t/legs");
+    let [left_box, left_place] = box_keys(&c, "leg1");
+    let right_keys = box_keys(&c, "leg2");
+    assert_eq!(left_box, right_keys[0], "both identical boxes must use one generator key");
+    let box_top = FaceName { origin: left_box, role: Role::Named(Face::Top) };
+    assert_eq!(base.faces.iter().filter(|f| f.names.contains(&box_top)).count(), 2, "both placed tops must retain the shared box name");
+    top(&base, "leg1", left_place, -20.0);
+    let leg2_top = top(&base, "leg2", right_keys[1], 20.0);
+
+    // Ask with the edited recipe before evaluating it, so a rebuild cannot make the check pass.
+    let resized = LEGS.replacen("10mm 40mm", "12mm 40mm", 1);
+    let (_, edited) = m.edited(&[sc(Edit::Program { source: src(&resized) })]).expect("resizing leg1 compiles");
+    let edited_right = box_keys(&edited, "leg2");
+    assert_eq!(edited_right, right_keys, "resizing leg1 must preserve leg2's generator and placement keys");
+    assert!(makepad_csg_brep_model::engine().built(&edited_right), "leg2's generator and placement must already be built after the edit");
+
+    for (case, script) in [
+        ("leg1 resized", resized),
+        ("leg0 added", format!("let leg0 = m.brep.box({{size: [10mm 40mm 10mm] at: [-40mm 0 0]}})\n{}", LEGS.replace("union(leg1, leg2)", "union(leg0, [leg1, leg2])"))),
+        ("union swapped", LEGS.replace("union(leg1, leg2)", "union(leg2, leg1)")),
+        ("leg1 rounded", LEGS.replace("let legs = m.brep.union(leg1,", "let leg1r = m.brep.fillet(leg1, 1mm)\nlet legs = m.brep.union(leg1r,")),
+    ] {
+        let (_, c, _) = program(&mut m, &mut e, case, &script);
+        let name = top(&exact(&e, "t/legs"), "leg2", box_keys(&c, "leg2")[1], 20.0);
+        assert_eq!(name, leg2_top, "{case} must preserve the name of leg2.top");
+    }
+    let moved = LEGS.replace("at: [20mm", "at: [30mm");
+    let (_, c, _) = program(&mut m, &mut e, "leg2 moved", &moved);
+    top(&exact(&e, "t/legs"), "leg2", box_keys(&c, "leg2")[1], 30.0);
+
+    let rounded = LEGS.replace("object(legs)", "let round = m.brep.fillet(legs, 1mm, {edges: m.edge(leg2.top, leg2.front)})\nobject(round)");
+    program(&mut m, &mut e, "fillet one leg", &rounded);
+    let round = exact(&e, "t/round");
+    let removed = base.measure.volume - round.measure.volume;
+    let one_edge = (1.0 - PI / 4.0) * 10.0;
+    assert!((removed - one_edge).abs() < one_edge * 1e-3, "the fillet must remove one edge's {one_edge} mm³, removed {removed} mm³");
+    assert!(round.faces.iter().any(|f| f.normal.is_none() && f.at[0] > 0.0), "the rounded face must be on leg2");
+
+    let drilled = LEGS.replace("let legs = m.brep.union(leg1, leg2)",
+        "let leg2h = m.brep.hole(leg2, {on: leg2.top at: [0 20mm 0] diameter: 2mm})\nlet legs = m.brep.union(leg1, leg2h)");
+    program(&mut m, &mut e, "drill placed leg", &drilled);
+    let body = exact(&e, "t/legs");
+    let removed = base.measure.volume - body.measure.volume;
+    let through = PI * 40.0;
+    assert!((removed - through).abs() < through * 1e-3, "the through hole must remove {through} mm³, removed {removed} mm³");
+    assert!(body.faces.iter().any(|f| (f.at[0] - 20.0).abs() < 1e-3 && f.names.iter().any(|n| n.role == Role::Named(Face::Wall))),
+        "the through hole must have a named wall at x=20 on leg2");
+
+    let bosses = "let bosses = for x in [-9mm, -3mm, 3mm, 9mm] {
+    m.brep.cylinder({radius: 1mm height: 2mm at: [x, 0, 0]})
+}
+let row = m.brep.union(bosses[0], [bosses[1], bosses[2], bosses[3]])
+object(row)
+";
+    program(&mut m, &mut e, "four placed bosses", bosses);
+    let row = exact(&e, "t/row");
+    let mut origins = BTreeSet::new();
+    for x in [-9.0, -3.0, 3.0, 9.0] {
+        let walls: BTreeSet<_> = row.faces.iter().filter(|f| (f.at[0] - x).abs() <= 1.0)
+            .flat_map(|f| &f.names).filter(|n| n.role == Role::Named(Face::Wall) && !row.repeated.contains(&n.origin))
+            .map(|n| n.origin).collect();
+        assert_eq!(walls.len(), 1, "the boss at x={x} must carry one placement-specific wall name");
+        assert!(origins.insert(*walls.first().unwrap()), "the boss at x={x} must have its own wall name");
+    }
+}
+
 /// An exact body through the whole path: Splash builders, graph, worker, plate; failures land at the line.
 #[test]
 fn brep_parts_build_on_the_plate() {

@@ -190,6 +190,7 @@ pub fn register_actions() {
     fab_elec_design::action::register(crate::sheet_actions::ACTIONS);
     fab_elec_design::action::register(crate::bench_actions::ACTIONS);
     fab_elec_design::action::register(crate::req_actions::ACTIONS);
+    fab_elec_design::action::register(crate::bom_actions::ACTIONS);
     fab_elec_lang::sys_actions::register_actions();
 }
 

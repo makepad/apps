@@ -15,6 +15,7 @@ pub mod model_actions;
 pub mod sheet_actions;
 pub mod bench_actions;
 pub mod req_actions;
+pub mod bom_actions;
 mod inbox;
 mod engine;
 mod eval;

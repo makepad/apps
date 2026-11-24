@@ -522,6 +522,14 @@ pub struct ElecHost {
     case_check_task: Option<TaskHandle<()>>,
     /// Replaced with each task so even an already-queued older result cannot win.
     case_check_rx: ToUIReceiver<CaseChecked>,
+    bom_task: Option<TaskHandle<()>>,
+    bom_rx: ToUIReceiver<Arc<fab_elec_view::bom::Shown>>,
+    bom_design: Option<Arc<Design>>,
+    bom_group: bool,
+    bom_quantity: i64,
+    rates: Option<Result<Arc<fab_elec_bom::Rates>, String>>,
+    rates_task: Option<TaskHandle<()>>,
+    rates_rx: ToUIReceiver<Result<Arc<fab_elec_bom::Rates>, String>>,
     /// The requirements' judging on the pool (`judge_requirements`): latest wins.
     req_task: Option<TaskHandle<()>>,
     /// Replaced with each judging, so an older report never lands after a newer one.
@@ -1008,6 +1016,7 @@ const EXPORT_VALIDATE: &str = "elec.export.validate";
 /// The reads `run_action` answers from the committed design, by action name.
 fn read_of(name: &str) -> Option<fn(&Design, &[(String, String)]) -> Result<String, fab_elec_core::Diag>> {
     match name {
+        "elec.bom.read" => Some(fab_elec_host::bom_actions::bom_read),
         "elec.design.read" => Some(fab_elec_host::edit_actions::design_read),
         _ => None,
     }
@@ -1063,6 +1072,8 @@ impl ElecHost {
             case_task: None,
             case_check_task: None,
             case_check_rx: ToUIReceiver::default(),
+            bom_task: None, bom_rx: Default::default(), bom_design: None, bom_group: true, bom_quantity: 10,
+            rates: None, rates_task: None, rates_rx: Default::default(),
             req_task: None,
             req_rx: ToUIReceiver::default(),
             req_app: Default::default(),
@@ -1114,6 +1125,7 @@ impl ElecHost {
             notices: Vec::new(),
             scope: Default::default(),
         };
+        host.read_rates(cx);
         host.load(cx, docs, assets, None);
         host
     }
@@ -1150,6 +1162,7 @@ impl ElecHost {
             // The built-in fabrication profiles a board's `factory("..")` line names (its DRC limits).
             let engine = Engine::new_held(design, Arc::new(fab_elec_cam::builtin_factories()), steps, logged, "demo".into())
                 .with_app_tools()
+                .with_resolver("elec.bom.field.set", fab_elec_host::bom_actions::field_set)
                 .with_mesh_keys(keys)
                 .with_library_keys(library);
             match docs {
@@ -1334,7 +1347,7 @@ impl ElecHost {
         for unit in self.drawn.drain() {
             BoardDraws::remove(cx, unit);
         }
-        for task in self.case_task.take().into_iter().chain(self.case_check_task.take()).chain(self.req_task.take()).chain(self.scene_task.take().map(|(_, task)| task)).chain(self.asset_task.take()) {
+        for task in self.case_task.take().into_iter().chain(self.case_check_task.take()).chain(self.req_task.take()).chain(self.bom_task.take()).chain(self.scene_task.take().map(|(_, task)| task)).chain(self.asset_task.take()) {
             task.cancel();
         }
         if let Some(mut sim) = self.sim.take() {
@@ -1359,8 +1372,11 @@ impl ElecHost {
         let old = self.driver.reset();
         self.case_check_rx = ToUIReceiver::default();
         self.req_rx = ToUIReceiver::default();
+        self.bom_rx = Default::default();
+        self.bom_design = None;
         self.req_benches.clear();
         if cx.get_global_ref::<ElecLive>().is_some() {
+            cx.get_global::<ElecLive>().bom = None;
             cx.get_global::<ElecLive>().requirements = None;
         }
         self.asset_rx = ToUIReceiver::default();
@@ -1658,6 +1674,19 @@ impl ElecHost {
                     out::text(&out::obj(vec![("playing", out::flag(true))]))
                 }));
             }
+            for request in actions.iter().filter_map(|a| a.downcast_ref::<fab_elec_view::bom::Request>()) {
+                use fab_elec_view::bom::Request;
+                match request {
+                    Request::Edit { line, key, text } => {
+                        let mut args = vec![("parts".into(), line.clone()), ("key".into(), key.clone())];
+                        if let Some(text) = text { args.push(("text".into(), text.clone())); }
+                        self.run_action(cx, "elec.bom.field.set", args, By::Person, None);
+                    }
+                    Request::Reload => self.read_rates(cx),
+                    Request::Group(group) => { self.bom_group = *group; self.bom_design = None; }
+                    Request::Quantity(q) => { self.bom_quantity = *q; self.bom_design = None; }
+                }
+            }
             // The board strip's Export: the person's `elec.export` of the pane's board.
             for action in actions.iter().filter_map(|action| action.downcast_ref::<fab_elec_view::board::tools::BoardStripAction>()) {
                 if let fab_elec_view::board::tools::BoardStripAction::Export(unit) = action {
@@ -1907,6 +1936,11 @@ impl ElecHost {
                 self.poses_out = Some(moved_poses(snap.live(), &still).into());
             }
         }
+        if let Ok(rates) = self.rates_rx.try_recv() {
+            self.rates = Some(rates);
+            self.rates_task = None;
+            self.bom_design = None;
+        }
         while let Ok(shown) = self.req_rx.try_recv() {
             if cx.get_global_ref::<ElecLive>().is_some() {
                 cx.get_global::<ElecLive>().requirements = shown.map(Arc::new);
@@ -1942,6 +1976,19 @@ impl ElecHost {
                 self.judge_requirements(cx, &snap);
                 #[cfg(debug_assertions)]
                 self.check_row_owners(cx);
+            }
+        }
+        // The committed design, as elec.bom.read reads: a drag's previews would rebuild the sheet
+        // and the board facts on every step.
+        if let Some(design) = self.driver.snap().map(|s| s.design.clone()) {
+            if self.rates.is_some() && self.bom_design.as_ref().is_none_or(|old| !Arc::ptr_eq(old, &design)) {
+                self.build_bom(cx, design);
+            }
+        }
+        if let Ok(shown) = self.bom_rx.try_recv() {
+            if cx.has_global::<ElecLive>() {
+                cx.get_global::<ElecLive>().bom = Some(shown);
+                cx.redraw_all();
             }
         }
         // a flash fades a step each frame: every unit's states are written again until it ends
@@ -2166,6 +2213,65 @@ impl ElecHost {
         }) {
             Ok(task) => self.scene_task = Some((seq, task)),
             Err(error) => log!("electronics scene for the plate: {error}"),
+        }
+    }
+
+    fn read_rates(&mut self, cx: &mut Cx) {
+        let rx = ToUIReceiver::default();
+        let tx = rx.sender();
+        self.rates = None;
+        self.rates_rx = rx;
+        if let Some(task) = self.rates_task.take() { task.cancel(); }
+        match cx.task_pool().submit_named(Class::Interactive, "BOM rates", move || {
+            use fab_elec_bom::Rates;
+            let path = makepad_fab_settings::home::user_home().join(".makepad/fab/rates.json");
+            let rates = match std::fs::read_to_string(path) {
+                Ok(text) => Rates::from_json(&text).map_err(|e| format!("rates.json: {e}")),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Rates::example()),
+                Err(e) => Err(format!("rates.json: {e}")),
+            };
+            let _ = tx.send(rates.map(Arc::new));
+        }) {
+            Ok(task) => self.rates_task = Some(task),
+            Err(e) => { self.rates = Some(Err(e.to_string())); self.bom_design = None; }
+        }
+    }
+
+    /// Reuse sheets and measured geometry when just the quantity or the profile changed.
+    /// Replacing the receiver prevents a superseded worker from publishing an older result.
+    fn build_bom(&mut self, cx: &mut Cx, design: Arc<Design>) {
+        use fab_elec_view::bom::{cost_text, Shown, UnitShown};
+        let Some(rates) = self.rates.clone() else { return };
+        let previous = cx.get_global_ref::<ElecLive>().and_then(|live| live.bom.clone()).filter(|s| Arc::ptr_eq(&s.design, &design));
+        let (grouped, quantity) = (self.bom_group, self.bom_quantity);
+        let rx = ToUIReceiver::default();
+        let tx = rx.sender();
+        let requested = design.clone();
+        match cx.task_pool().submit_named(Class::Interactive, "board bill of materials", move || {
+            let mut view = fab_elec_bom::SheetView::default();
+            view.cam.group_symbols = grouped;
+            let mut units = Vec::new();
+            for unit in &design.units {
+                let Some(board) = &unit.board else { continue };
+                if makepad_widgets::makepad_platform::thread::checkpoint().is_err() { return; }
+                let cached = previous.as_ref().and_then(|s| s.units.iter().find(|u| u.unit == unit.id));
+                let facts = cached.map(|u| u.facts.clone()).unwrap_or_else(|| Arc::new(fab_elec_bom::BoardFacts::from_board(board)));
+                let sheet = cached.filter(|_| previous.as_ref().is_some_and(|s| s.grouped == grouped)).map(|u| u.sheet.clone())
+                    .unwrap_or_else(|| Arc::new(fab_elec_bom::sheet(&design, unit.id, &view).expect("the board unit being visited")));
+                let cost = match &rates {
+                    Ok(r) => cost_text(&fab_elec_bom::estimate_board(&facts, r, quantity)),
+                    Err(why) => format!("Board fabrication unavailable · {why}\nParts are not estimated."),
+                };
+                units.push(UnitShown { unit: unit.id, name: unit.name.clone(), sheet, facts, cost });
+            }
+            let _ = tx.send(Arc::new(Shown { design, units, grouped, quantity }));
+        }) {
+            Ok(task) => {
+                if let Some(old) = self.bom_task.replace(task) { old.cancel(); }
+                self.bom_design = Some(requested);
+                self.bom_rx = rx;
+            }
+            Err(e) => log!("electronics BOM: {e}"),
         }
     }
 
@@ -2513,6 +2619,13 @@ impl ElecHost {
                 self.pool_read(cx, held.call, move || fab_elec_host::edit_actions::check_list(&snap, &held.args).map_err(|diag| diag.message));
                 continue;
             }
+            if next.name == fab_elec_host::bom_actions::COST_READ.name {
+                let Some(rates) = self.rates.clone() else { return };
+                let held = self.held_calls.pop_front().expect("a front call");
+                let design = snap.design.clone();
+                self.pool_read(cx, held.call, move || fab_elec_host::bom_actions::cost_read(&design, rates?.as_ref(), &held.args).map_err(|d| d.message));
+                continue;
+            }
             // The requirements, held against what the design and its checks measure.
             if next.name == fab_elec_host::req_actions::REQ_LIST.name {
                 let held = self.held_calls.pop_front().expect("a front call");
@@ -2837,6 +2950,14 @@ impl ElecHost {
                 Err(TryRecvError::Disconnected) => Err(()),
             };
             let EngineCall { call, name, text, scope, before, .. } = self.engine_calls.remove(at);
+            if name == "elec.bom.field.set" && call.is_none() {
+                let result = match &outcome {
+                    Ok(Outcome::Done { label, .. }) => Ok(label.clone()),
+                    Ok(Outcome::Refused(refusal)) => Err(refusal.text.clone()),
+                    _ => Err("BOM edit did not complete".into()),
+                };
+                cx.action(fab_elec_view::bom::EditResult(result));
+            }
             if let Some(edit) = scope {
                 match &outcome {
                     Ok(Outcome::Done { seq, sites, .. }) => self.scope_done(*seq, sites.clone(), edit),

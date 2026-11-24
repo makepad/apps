@@ -393,6 +393,27 @@ fn cmp_text(a: &str, b: &str) -> std::cmp::Ordering { natural_cmp(&a.to_lowercas
 /// A table's cells and refs can also feed a factory profile; use `write_table` for reference quoting.
 /// An empty variant is the base variant; the caller selects dialog current-variant via `plan_files`.
 pub fn build_table(document: &BomDocument, options: &ResolvedBomOptions, variant: &str) -> BomTable {
+    BomTable {
+        header: options.view.fields.iter().filter(|f| f.show).map(|f| f.label.clone()).collect(),
+        delimiter: options.format.field_delimiter.chars().next().unwrap_or(','),
+        rows: build_rows(document, options, variant, |row, _| row),
+    }
+}
+
+/// A live row retains the identities used by CAM, even when two symbols share a reference.
+pub struct MemberRow {
+    pub row: BomRow,
+    pub paths: Vec<String>,
+}
+
+pub fn build_rows_with_paths(document: &BomDocument, options: &ResolvedBomOptions, variant: &str) -> Vec<MemberRow> {
+    build_rows(document, options, variant, |row, group| MemberRow {
+        row, paths: group.iter().map(|item| item.symbol_id.clone()).collect(),
+    })
+}
+
+fn build_rows<R>(document: &BomDocument, options: &ResolvedBomOptions, variant: &str,
+    finish: impl Fn(BomRow, &[&BomItem]) -> R) -> Vec<R> {
     let view = &options.view;
     let all_fields = document.available_fields();
     let mut seen = BTreeSet::new();
@@ -431,16 +452,15 @@ pub fn build_table(document: &BomDocument, options: &ResolvedBomOptions, variant
         let order = cmp_text(a, b).then_with(|| cmp_text(&ga[0].field("Reference"), &gb[0].field("Reference")));
         if view.sort_asc { order } else { order.reverse() }
     });
-    BomTable {
-        header: view.fields.iter().filter(|f| f.show).map(|f| f.label.clone()).collect(),
-        delimiter: options.format.field_delimiter.chars().next().unwrap_or(','),
-        rows: sorted.iter().enumerate().map(|(index, (_, group))| BomRow {
+    sorted.iter().enumerate().map(|(index, (_, group))| {
+        let row = BomRow {
             refs: group.iter().map(|item| item.field("Reference")).collect(),
             cells: view.fields.iter().filter(|f| f.show).map(|f| {
                 if f.name == "${ITEM_NUMBER}" { (index + 1).to_string() } else { cell(group, &f.name) }
             }).collect(),
-        }).collect(),
-    }
+        };
+        finish(row, group)
+    }).collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

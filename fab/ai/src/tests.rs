@@ -1022,15 +1022,29 @@ fn guide_fits_in_tool_results() {
     assert!(core.len() < 8 * 1024, "the core is {} bytes", core.len());
     let names = core.rsplit("## Sections").next().unwrap().to_string();
     let listed: Vec<&str> = names.split('`').skip(1).step_by(2).collect();
-    assert!(listed.len() >= 10, "{listed:?}");
+    assert!(listed.len() >= 10, "the core must list the guide sections: {listed:?}");
     let vocabulary = guide_section(Some("vocabulary")).unwrap();
-    let groups: Vec<String> = vocabulary.split(": ").nth(1).unwrap().split(". ").next().unwrap().split(", ").map(|g| format!("vocabulary {g}")).collect();
-    assert!(groups.len() > 8, "{vocabulary}");
+    let (_, index) = vocabulary.split_once(": ").expect("the vocabulary index must introduce the group list");
+    let (index, _) = index.split_once(". ").expect("the vocabulary group list must end before the field instructions");
+    assert!(index.split(", ").any(|entry| entry == "exact (brep)"), "the index must show brep beside exact: {index}");
+    let groups: Vec<String> = index.split(", ").map(|entry| {
+        let name = entry.split_once(" (").map_or(entry, |(name, _)| name);
+        format!("vocabulary {name}")
+    }).collect();
+    assert!(groups.len() > 8, "the vocabulary index must list the builder groups: {index}");
     for name in listed.iter().copied().chain(groups.iter().map(String::as_str)) {
-        let text = guide_section(Some(name)).unwrap_or_else(|e| panic!("{e}"));
+        let text = guide_section(Some(name)).unwrap_or_else(|e| panic!("listed section '{name}' must resolve: {e}"));
         assert!(text.len() < LIMIT, "section {name} is {} bytes", text.len());
     }
-    assert!(guide_section(Some("nothing")).is_err());
+    let exact = guide_section(Some("vocabulary exact")).expect("the canonical exact group must resolve");
+    for name in ["vocabulary brep", "vocabulary Brep "] {
+        let text = guide_section(Some(name)).unwrap_or_else(|e| panic!("alias '{name}' must resolve: {e}"));
+        assert_eq!(text, exact, "alias '{name}' must return the same builders as exact");
+    }
+    let error = guide_section(Some("vocabulary unknown\ngroup")).expect_err("an unknown vocabulary group must be refused");
+    assert!(error.contains("exact (also brep)"), "the unknown-group error must name exact and its alias: {error}");
+    assert_eq!(error.lines().count(), 1, "the unknown-group error must fit on one line");
+    assert!(guide_section(Some("nothing")).is_err(), "an unknown guide section must be refused");
 }
 
 /// What the guide names is what the code has, both ways.

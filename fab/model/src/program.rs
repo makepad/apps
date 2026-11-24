@@ -21,6 +21,8 @@
 //!   of every solid (`crate::paint`).
 //! - `m.fixed`, `m.force`, `m.pressure`, `m.torque`: the force study, where the part is held
 //!   and loaded, kept out of every solid (`crate::study`).
+//! - `m.expect(name, solid, {x y z volume_mm3 count wall})`: a number the person gave, judged on
+//!   every build (`crate::expect`).
 //!
 //! A script is a dynamic mesh file: the project places it (an **instance**, with its own
 //! parameter values) and each object it emits gets its own placement. Each instance is
@@ -205,6 +207,8 @@ pub const ROOTS: &[RootFn] = &[
     RootFn { name: "force", args: &["region", "newtons"], model: true },
     RootFn { name: "pressure", args: &["region", "mpa"], model: true },
     RootFn { name: "torque", args: &["region", "nmm"], model: true },
+    // The person's numbers: a solid's size, volume, count or wall, judged on every build (`crate::expect`).
+    RootFn { name: "expect", args: &["name", "solid", "want"], model: true },
 ];
 
 /// The statements that mark a solid as an area of the plate rather than something printed: the
@@ -372,6 +376,8 @@ pub struct Script {
     pub paint_files: Arc<HashMap<String, String>>,
     /// Each emitted object's force study (`crate::study`), by object name; none without one.
     pub study: HashMap<String, Arc<crate::study::Study>>,
+    /// The person's checks in the order the script makes them.
+    pub expects: Vec<crate::expect::Expect>,
     /// The fields its graded and grown parts were compiled with (a recompile with moved values uses
     /// the same); a part without one asks in `program.stress_requests` or `program.grow_requests`.
     pub solved: Solved,
@@ -606,7 +612,8 @@ pub(crate) fn compile_generated(file: &str, source: &str, names: Option<Arc<lang
     let paint = crate::paint::compile(&program, &objects, assets, facets, pictures, &reading)?;
     let paint_files = Arc::new(read.into_inner());
     let study = crate::study::compile(&program, &objects)?;
-    Ok(Script { file: file.to_string(), program, assets: assets.clone(), facets: facets.clone(), pictures: pictures.clone(), context: *context, env: env.clone(), objects, panel, paint, paint_files, study, solved: solved.clone(), overrides, skip: skip.to_vec(), generated: generated.clone(), generated_key: [0; 32] })
+    let expects = crate::expect::compile(&program)?;
+    Ok(Script { file: file.to_string(), program, assets: assets.clone(), facets: facets.clone(), pictures: pictures.clone(), context: *context, env: env.clone(), objects, panel, paint, paint_files, study, expects, solved: solved.clone(), overrides, skip: skip.to_vec(), generated: generated.clone(), generated_key: [0; 32] })
 }
 
 pub fn compile(file: &str, source: &str, assets: &Arc<Assets>, facets: &Arc<FacetAssets>, pictures: &Arc<crate::picture::Pictures>, context: &CompileContext, files: &dyn Fn(&str) -> Option<String>) -> Result<Script, Vec<Diag>> {

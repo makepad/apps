@@ -2586,3 +2586,43 @@ fn edits_lead_with_what_they_built() {
     assert!(built.contains("bodies:") && built.contains(&format!("\"{instance}/pa\"")) && built.contains(&format!("\"{instance}/pb\"")) && built.contains(&format!("\"{instance}/tag\"")), "{built}");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// A number the person gave (`m.expect`) holds the AI's edits to it: an edit that breaks it is
+/// refused at its line with what it saw, a dry run reports it, an edit that changes it says so
+/// plainly, and the person's own edit commits with it failing (a warning, and fab.check fails).
+#[test]
+fn the_persons_numbers_hold_the_ai_to_them() {
+    let dir = std::env::temp_dir().join(format!("fab-ai-expect-{}", std::process::id()));
+    let mut s = Session::new(Machine::dual_nozzle_350(), dir.clone());
+    s.rebuild().unwrap();
+    let source = |r: &str, x: &str| format!("use mod.model.*\nuse mod.fab.*\nlet m = mod.model\nlet hole = m.cylinder({{radius: {r} height: 20mm at: [0, 5mm, 0]}})\nlet body = m.subtract(m.box({{size: [20mm, 10mm, 20mm] at: [0, 5mm, 0]}}), hole)\nobject(body)\nm.expect(\"8 mm hole\", hole, {{x: {x}}})\n");
+    let h = head(&s);
+    let r = tool_ok(&mut s, "script", &[("request_id", "a"), ("expected", &h), ("source", &source("4mm", "8mm"))]);
+    let built = |text: &str| text[text.find("built:").unwrap()..].to_string();
+    assert!(built(&r.text).contains("expects:") && built(&r.text).contains("pass: 1") && !built(&r.text).contains("not_passing"), "the 8 mm hole holds: {}", r.text);
+    // the AI widens the hole: refused at the expect's line, with what it saw; nothing commits
+    let h = head(&s);
+    let r = call(&mut s, "apply", &[("request_id", "b"), ("expected", &h), ("edits", "set(hole.radius, 5mm)")]);
+    assert!(!r.ok && r.text.contains(":7:") && r.text.contains("8 mm hole") && r.text.contains("x is 10 mm"), "refused, named: {}", r.text);
+    assert_eq!(head(&s), h, "a refused edit commits nothing");
+    // its dry run reports the failure and refuses nothing
+    let r = mutation(&mut s, "apply", "c", &format!("\"edits\":{},\"dry_run\":true", quoted("set(hole.radius, 5mm)")));
+    assert!(r.ok && r.text.contains("committed: false") && built(&r.text).contains("fail: 1") && r.text.contains("x 10 mm, asked 8 mm"), "the planted fault fails: {}", r.text);
+    // the person asked for a 10 mm hole: the hole and its expect change together, and the answer says so
+    let h = head(&s);
+    let r = tool_ok(&mut s, "script", &[("request_id", "d"), ("expected", &h), ("source", &source("5mm", "10mm"))]);
+    assert!(r.text.contains("expects_changed") && r.text.contains("changed the person's check `8 mm hole`: x 8 mm → 10 mm"), "said plainly: {}", r.text);
+    assert!(built(&r.text).contains("pass: 1"), "{}", r.text);
+    // the person's own edit commits though it breaks the number, and says so
+    let file = s.model.project().scripts[0].file.clone();
+    let (r, problem) = s.set_source(&file, &source("6mm", "10mm"));
+    assert!(r.ok && problem.is_none(), "a person's edit commits: {}", r.text);
+    assert!(s.last.as_ref().unwrap().warnings.iter().any(|w| w.contains("8 mm hole") && w.contains(":7:")), "a warning at its line: {:?}", s.last.as_ref().unwrap().warnings);
+    let check = tool_ok(&mut s, "check", &[]).text;
+    assert!(check.trim_start_matches(['{', ' ', '\n']).starts_with("check: @fail") && check.contains("expects:") && check.contains("x 12 mm, asked 10 mm"), "fab.check fails on it: {check}");
+    // an expect already failing does not block an AI edit that leaves it as it was
+    let h = head(&s);
+    let r = call(&mut s, "apply", &[("request_id", "e"), ("expected", &h), ("edits", "let tag = m.box({size: [5mm 2mm 5mm] at: [30mm, 1mm, 0]})\nobject(tag)")]);
+    assert!(r.ok, "an unrelated edit commits: {}", r.text);
+    std::fs::remove_dir_all(&dir).ok();
+}

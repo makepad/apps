@@ -452,6 +452,9 @@ pub struct Evaluated {
     pub hands: Vec<Vec<[f64; 3]>>,
     /// Each instance's joints applied: its jointed parts, for the joint checks and the sim.
     pub mech: Vec<Arc<crate::mech::Mech>>,
+    /// Each instance's `m.expect` statements judged against what it built ([`crate::expect`]), in
+    /// instance and script order.
+    pub expects: Vec<crate::expect::Judged>,
     /// The plate parts made of separate links (chains, chainmail), for their checks, the sim and the view.
     pub weaves: Vec<crate::weave::WeavePart>,
     /// The print profile it was built for (joints and links are sized from it).
@@ -2258,6 +2261,7 @@ impl Evaluator {
         let mut warnings = Vec::new();
         let mut built: Vec<Last> = Vec::with_capacity(c.instances.len());
         let mut mechs: Vec<Mech> = Vec::new();
+        let mut expects: Vec<crate::expect::Judged> = Vec::new();
         // The print colours: the project's, and an implicit one for what names none.
         let mut colors = c.colors.clone();
         let mut part_colors: Vec<String> = Vec::new();
@@ -2548,6 +2552,11 @@ impl Evaluator {
                 }
             }
             warnings.splice(notes_end..notes_end, pinless);
+            // the person's numbers, judged on what was just built; a failing one is also a warning
+            // at its line (a person's edit commits with it, an AI edit is refused by its caller)
+            let judged = judge_expects(&mut self.graph, &graph, &nodes, inst, cancelled);
+            warnings.extend(judged.iter().filter(|j| j.verdict() == crate::expect::Verdict::Fail).map(|j| j.says()));
+            expects.extend(judged);
             built.push(Last { graph, nodes, solids: p.solids.iter().map(|s| part_id(&inst.name, &s.id)).collect(), ids: p.solids.iter().map(|s| s.id.clone()).collect() });
         }
         if parts.is_empty() && c.instances.iter().any(|i| !i.script.program.solids.is_empty()) {
@@ -2968,6 +2977,7 @@ impl Evaluator {
             excluded_studies,
             hands,
             mech: mechs.into_iter().map(Arc::new).collect(),
+            expects,
             weaves,
             profile: self.profile.clone(),
             colors,
@@ -3309,6 +3319,82 @@ pub fn tagged_field(n: &makepad_csg_graph::SdfNode, id: u32) -> Option<makepad_c
         N::Id { of, .. } | N::Material { of, .. } | N::Bone { of, .. } | N::Shell { of, .. } | N::Round { of, .. } | N::Sculpt { of, .. } | N::Texture { of, .. } => tagged_field(of, id),
         _ => None,
     }
+}
+
+/// Instance `inst`'s `m.expect` statements judged on its build: each named solid read from its
+/// mesh as the build made it (model frame, mm; an operand's mesh is in the build's cache). A field
+/// solid is not meshed for it (that is read on demand, by `fab.measure`), and a draft (a drag's, a
+/// picture's) is judged when it is built in full: those answer not checked, with why. O(expects)
+/// lookups, and for `wall` one ray per expect.
+fn judge_expects(mesher: &mut makepad_csg_graph::Evaluator, graph: &Graph, nodes: &[NodeId], inst: &crate::program::Instance, cancelled: Option<&dyn Fn() -> bool>) -> Vec<crate::expect::Judged> {
+    use crate::expect::{judge, Judged, Measure};
+    use makepad_csg_math::Vec3d;
+    let p = &inst.script.program;
+    let draft = mesher.draft != 1.0;
+    let mut out = Vec::new();
+    for e in &inst.script.expects {
+        let mut meshes: Option<Result<Vec<(String, Arc<TriMesh>)>, String>> = None;
+        let mut seen = Vec::new();
+        for w in &e.wants {
+            let read = match &w.measure {
+                Measure::Count => Ok(e.solids.len() as f64),
+                _ if draft => Err("a draft (a drag or a picture): judged when it is built in full".to_string()),
+                m => {
+                    let ms = meshes.get_or_insert_with(|| {
+                        e.solids.iter().map(|&k| {
+                            let id = &p.solids[k].id;
+                            let node = *nodes.get(k).ok_or_else(|| format!("`{id}` was not built"))?;
+                            if field_of(graph, node, id).is_some() {
+                                return Err(format!("`{id}` is a field: its size is read on demand, with fab.measure {{what: \"size\"}}"));
+                            }
+                            let mesh = mesher.mesh(graph, node, cancelled).map_err(|f| format!("`{id}` did not mesh: {}", f.message))?;
+                            if mesh.triangles.is_empty() {
+                                return Err(format!("`{id}` is empty"));
+                            }
+                            Ok((id.clone(), mesh))
+                        }).collect()
+                    });
+                    match ms {
+                        Err(why) => Err(why.clone()),
+                        Ok(ms) => match m {
+                            Measure::X | Measure::Y | Measure::Z => {
+                                let k = match m { Measure::X => 0, Measure::Y => 1, _ => 2 };
+                                let (lo, hi) = ms.iter().map(|(_, m)| m.bounding_box()).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), b| (lo.min([b.min.x, b.min.y, b.min.z][k]), hi.max([b.max.x, b.max.y, b.max.z][k])));
+                                Ok(hi - lo)
+                            }
+                            // signed: an inside-out mesh would read negative, and fail plainly
+                            Measure::VolumeMm3 => Ok(ms.iter().map(|(_, m)| m.triangles.iter().map(|t| {
+                                let (a, b, c) = (m.vertices[t[0] as usize], m.vertices[t[1] as usize], m.vertices[t[2] as usize]);
+                                a.dot(b.cross(c))
+                            }).sum::<f64>() / 6.0).sum()),
+                            // straight in from the surface point nearest `at`, on the nearest solid
+                            Measure::Wall { at } => {
+                                let at = Vec3d { x: at[0], y: at[1], z: at[2] };
+                                let near = ms.iter().filter_map(|(_, m)| {
+                                    let bvh = makepad_csg_mesh::bvh::Bvh::build(m);
+                                    let (d, q, tri) = bvh.closest(at)?;
+                                    Some((d, q, tri, bvh, m))
+                                }).min_by(|a, b| a.0.total_cmp(&b.0));
+                                match near {
+                                    None => Err("no surface to measure from".into()),
+                                    Some((d, _, _, _, _)) if d > 1.0 => Err(format!("`at` is {d:.2} mm off the surface: give a point on it")),
+                                    Some((_, q, tri, bvh, m)) => {
+                                        let n = m.triangle_normal(tri as usize);
+                                        bvh.ray(q - n * 1e-6, n * -1.0, 1e4, Some(tri)).map(|(t, _)| t).ok_or_else(|| "the ray found no far side (is the solid closed?)".to_string())
+                                    }
+                                }
+                            }
+                            Measure::Count => unreachable!("counted above"),
+                        },
+                    }
+                }
+            };
+            seen.push(read);
+        }
+        let verdicts = e.wants.iter().zip(&seen).map(|(w, s)| judge(w, s.clone())).collect();
+        out.push(Judged { instance: inst.name.clone(), file: inst.script.file.clone(), expect: e.clone(), seen, verdicts });
+    }
+    out
 }
 
 /// A node's distance field under rigid moves and uniform scales (in the model frame).
@@ -4443,6 +4529,7 @@ impl Evaluated {
             excluded_studies: Vec::new(),
             hands: vec![Vec::new(); n],
             mech: Vec::new(),
+            expects: Vec::new(),
             weaves: Vec::new(),
             profile: self.profile.clone(),
             colors: self.colors.clone(),

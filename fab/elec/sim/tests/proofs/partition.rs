@@ -321,8 +321,10 @@ fn lerp(at: &[f64], v: &[f64], t: f64) -> f64 {
 ///   times in Exact, three in Fast) and twice the voice's rho of its swing, the pad's late load;
 ///   read a round late it would be off by most of the swing.
 /// - With seven listeners each passes its share and the pad's test, but together their loops return
-///   a third of the pad's swing: the round map merges listeners into block 0 (which then reads
-///   voice 0 in the same round and takes it) until the rest pass; voice 1 stays apart.
+///   a third of the pad's swing. A listener's loop reaches it through voice 0's output, read in the
+///   same round, where no port at the pad carries it: the round map merges listeners into voice
+///   0's block, whose port then carries their loops, until the rest pass. The pad stays alone in
+///   block 0; voice 1 stays apart.
 #[test]
 fn a_pads_consumers_read_it_in_the_same_round_and_the_round_map_merges_a_loop() {
     let mut whole = Solver::new(&pad_voices(0)).expect("the pad's circuit builds");
@@ -388,9 +390,13 @@ fn a_pads_consumers_read_it_in_the_same_round_and_the_round_map_merges_a_loop() 
     assert!(g * g <= 0.1 && go * go <= 1e-3, "the plan that runs passes the round map: loop gains {g:.2e} and {go:.2e} a round: {report}");
     let block_of = |name: &str| plan.plan.blocks.iter().position(|b| b.own.iter().any(|&(_, g)| whole.unknowns[g as usize].name == name))
         .unwrap_or_else(|| panic!("a block solves {name}: {report}"));
-    let joined = (0..7).filter(|k| block_of(&format!("l{k}")) == 0).count();
-    assert!(block_of("pad") == 0 && block_of("out0") == 0 && (1..7).contains(&joined) && block_of("out1") != 0,
-        "listeners join block 0 until the rest pass, which then holds voice 0; voice 1 stays apart: {report}");
+    let voice = block_of("out0");
+    let listeners: Vec<usize> = (0..7).map(|k| block_of(&format!("l{k}"))).collect();
+    let joined = listeners.iter().filter(|&&b| b == voice).count();
+    assert!(block_of("pad") == 0 && voice != 0 && block_of("out1") != voice && !listeners.contains(&0) && joined >= 1,
+        "listeners join voice 0's block, the pad alone in block 0 and voice 1 apart: {report}");
+    let carried = report.lines().filter(|l| l.starts_with("  the islands of ") && l.ends_with("read in the same round: the two blocks merge")).count();
+    assert_eq!(carried, joined, "each listener that joins voice 0 does so for the loop its output carries: {report}");
 }
 
 /// A pad behind its driver's 25 ohm, loaded through 10 ohm at `mid` by 50 ohm, so heavily that

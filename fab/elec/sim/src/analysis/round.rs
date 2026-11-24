@@ -48,7 +48,9 @@
 //!   and it names none), and a group of small blocks the link's blocks hold is unbinned; the
 //!   rest settle again from where settling began, and the plan is mapped once more. A link that
 //!   touches nothing settled is the start's own: the plan goes back to where settling began, is
-//!   mapped and merged there until it passes, and settles again. A settled plan of a single
+//!   mapped and merged there until it passes, and settles again; when the start had passed, the
+//!   failure is in what settled, and every settled item comes out (a run logs it when the link is
+//!   a return's carried path, which names no supply). A settled plan of a single
 //!   stage takes every settled item out. A shape that passed its map is never mapped again.
 //! - The round map proves the plan's loops; accuracy is the held step's per-cut tests. A per-cut
 //!   rho does not see a loop that closes through another block's gain. Each value read a round
@@ -71,7 +73,10 @@
 //!   Otherwise the entry `(i, j)` of the failing map that maximises `w_i |M_ij| x_j` (`x = A^n 1`,
 //!   `w = 1^T A^n`), the heaviest link of the dominant loop, names the late value `j` whose two
 //!   blocks (where it is solved and where it comes in) merge, and the map is taken again; one
-//!   block always passes. The largest row sum of `|M|` (sensitivity) and each late value's largest
+//!   block always passes. A return into a hub node is carried by the port its block holds for the
+//!   node, unless most of the entry reaches that block through a boundary that reads another
+//!   block's export in the same round (`carried`): that block passes the return on within the
+//!   round, so it and the return's block merge instead. The largest row sum of `|M|` (sensitivity) and each late value's largest
 //!   entry from a return in the hub form (it follows that node with that gain) are printed and
 //!   gate nothing.
 //! - The held step takes its cuts at the present state and tests them in other states made from a
@@ -681,7 +686,7 @@ fn plan_in_states(ckt: &SimCircuit, whole: &Solver, t: f64, opts: &PartOpts, cac
         taken.late_rounds = late_rounds;
         if let (None, Some(l)) = (&failed, late) {
             map.anomalies += 1;
-            failed = Some(Fail { from: l.from, other: l.to, why: format!("{} (an anomaly: re-weighed before the build, it passed)", l.why), cuts: Vec::new() });
+            failed = Some(Fail { from: l.from, other: l.to, why: format!("{} (an anomaly: re-weighed before the build, it passed)", l.why), cuts: Vec::new(), carried: false });
         }
         // and with those switches flipped, stability only (where a device may saturate): a press
         // keeps the proof
@@ -720,10 +725,16 @@ fn plan_in_states(ckt: &SimCircuit, whole: &Solver, t: f64, opts: &PartOpts, cac
                 }
             }
             let mut unbin: Vec<_> = groups.iter().filter(|g| [ra, rb].contains(&find(&mut root, g[0]))).collect();
-            if keep_out.is_empty() && unbin.is_empty() && proven.is_some() {
-                // the start passed, so the failure is in what settled
+            // the start passed, so the failure is in what settled; a pair carried along a return's
+            // path names neither the supply nor the group, so all of them come out (it costs speed,
+            // never the proof): logged, so a board that meets it is seen
+            let all = keep_out.is_empty() && unbin.is_empty() && proven.is_some();
+            if all {
                 keep_out.extend(&supplies);
                 unbin.extend(&groups);
+            }
+            if all && f.carried && (!supplies.is_empty() || !groups.is_empty()) {
+                eprintln!("fab-elec plan: at t = {t:.4} s every supply stays out of block 0 and every group of small blocks is unbinned: the settled plan's map fails on a pair carried along a return's path, which names none of them ({})", f.why);
             }
             ahead = !keep_out.is_empty() || !unbin.is_empty();
             let action = if ahead {
@@ -2130,9 +2141,10 @@ fn solve3(a: [[f64; 3]; 3], b: [f64; 3]) -> Option<[f64; 3]> {
 type Found = (RoundMap, Option<Fail>);
 
 /// A failed map: the two blocks to merge (where the late value is solved and where it
-/// comes in), why, and the cuts the heaviest link's two late values are read across.
+/// comes in, or a return's block and the block whose export carries it there: `carried`), why,
+/// and the cuts the heaviest link's two late values are read across.
 #[derive(Clone, Debug)]
-pub(crate) struct Fail { from: usize, other: usize, why: String, cuts: Vec<u32> }
+pub(crate) struct Fail { from: usize, other: usize, why: String, cuts: Vec<u32>, carried: bool }
 
 /// A block's solver with where its unknowns and devices are in the whole circuit's solver, to put
 /// it in a state taken there (`Seed::put`): (local, whole) unknowns, and per device of the whole
@@ -2483,7 +2495,9 @@ struct PointGains {
     wrongs_above: Option<[f64; 2]>,
     sensitivity: f64,
     follows: Vec<(f64, usize)>,
-    worst: Option<(f64, usize, f64, f64, (usize, usize, f64), String)>,
+    /// A failure here: its figure over its bar, the test, the gain, what it gets wrong, the
+    /// heaviest link, its row's largest terms, and the blocks a return's path names (`carried`).
+    worst: Option<(f64, usize, f64, f64, (usize, usize, f64), String, Option<(usize, usize, usize)>)>,
 }
 
 /// What `Shape::point` works in, kept by each thread that maps (a pool's worker, a helper or the
@@ -2797,9 +2811,41 @@ impl Shape {
             let mut row: Vec<(usize, f64)> = m[link.0 * r..(link.0 + 1) * r].iter().enumerate().map(|(j, v)| (j, v.norm())).filter(|&(_, a)| a > 0.0).collect();
             row.sort_by(|a, c| c.1.total_cmp(&a.1));
             let top = row.iter().take(3).map(|&(j, a)| format!("{} {a:.1e}", self.labels[lagged[j]])).collect::<Vec<_>>().join(", ");
-            out.worst = Some((ratio, test, *g, wrong, link, top));
+            let path = if hub[link.0] { self.carried(at, ev, scale, r, (link.0, link.1)) } else { None };
+            out.worst = Some((ratio, test, *g, wrong, link, top, path));
         }
         out
+    }
+
+    /// Where most of entry `(i, j)` of `M` reaches the block that exports row `i`, a return into a
+    /// hub node: the boundary of that block whose term in the entry is the largest. When that
+    /// boundary reads another block's export in the same round, that block passes the late value on
+    /// within the round (it reads the node and drives what the return's block reads), and no port
+    /// at the node carries it: (the return's block, that block, the export's coupling). For the
+    /// node's own read it is the holder, which merges as any late value's two blocks do. None when
+    /// the largest part is the late value itself (the port's term) or no boundary carries it.
+    /// O(the block's boundaries).
+    fn carried(&self, at: &[&Vec<Option<Resp>>], ev: &[C64], scale: &[f64], r: usize, (i, j): (usize, usize)) -> Option<(usize, usize, usize)> {
+        let q = self.lagged[i];
+        let k = self.couplings[q].from.0 as usize;
+        let a = self.mine[k].iter().position(|&(_, e)| e == self.export_of[q])?;
+        let mut best: Option<(f64, usize)> = None;
+        for (b, fed) in self.fed[k].iter().enumerate() {
+            let Some(q2) = *fed else { continue };
+            let input = match self.row[q2] {
+                Some(i2) if i2 == j => C64::new(1.0 / scale[i2], 0.0),
+                Some(_) => continue,
+                None => ev[self.export_of[q2] * r + j],
+            };
+            let Some(resp) = at[k][b].as_ref() else { continue };
+            let term = (resp.out[a] * input).norm() * scale[i];
+            if best.is_none_or(|x| term > x.0) {
+                best = Some((term, q2));
+            }
+        }
+        let (_, q2) = best?;
+        let by = self.couplings[q2].from.0 as usize;
+        (self.row[q2].is_none() && by != k).then_some((k, by, q2))
     }
 
     /// The map of its points in order (`point`): the largest gains and where, the followers, and
@@ -2819,7 +2865,7 @@ impl Shape {
         let mut follows: Vec<(f64, usize, usize)> = vec![(0.0, 0, 0); r];
         // the worst failure: (its figure over its bar, the test, the point, the gain, what it gets
         // wrong, the link, its row's terms)
-        let mut worst: Option<(f64, usize, usize, f64, f64, (usize, usize, f64), String)> = None;
+        let mut worst: Option<(f64, usize, usize, f64, f64, (usize, usize, f64), String, Option<(usize, usize, usize)>)> = None;
         for (p, out) in outs.enumerate() {
             let Some(out) = out else {
                 map.singular += 1;
@@ -2849,9 +2895,9 @@ impl Shape {
                     *g = (at, p);
                 }
             }
-            if let Some((ratio, test, g, wrong, link, top)) = out.worst {
+            if let Some((ratio, test, g, wrong, link, top, path)) = out.worst {
                 if !worst.as_ref().is_some_and(|w| w.0 >= ratio) {
-                    worst = Some((ratio, test, p, g, wrong, link, top));
+                    worst = Some((ratio, test, p, g, wrong, link, top, path));
                 }
             }
         }
@@ -2863,23 +2909,30 @@ impl Shape {
             .map(|i| (self.labels[lagged[i]].clone(), self.hub[lagged[follows[i].1]].clone().unwrap_or_default(), follows[i].0, points[follows[i].2].1.clone())).collect();
         followers.sort_by(|a, c| c.2.total_cmp(&a.2));
         map.followers = followers;
-        let Some((_, test, p, g, wrong, (i, j, a), top)) = worst else { return (map, None) };
+        let Some((_, test, p, g, wrong, (i, j, a), top, path)) = worst else { return (map, None) };
         // the late value `j`'s two blocks: where it is solved and where it comes in, so that it is read
-        // late no more
+        // late no more; or, for a return whose path names them (`carried`), its block and the block
+        // whose export carries it there
         let late = &couplings[lagged[j]];
-        let from = late.from.0 as usize;
-        let other = late.to.first().map_or(from, |t| t.0 as usize);
+        let (from, other) = match path {
+            Some((k, b, _)) => (k, b),
+            None => (late.from.0 as usize, late.to.first().map_or(late.from.0 as usize, |t| t.0 as usize)),
+        };
         let what = match test {
             0 => format!("the loop gain {g:.2e} a round at {}, over the stability bar {STABILITY}", points[p].1),
             1 => format!("the loop gain {g:.2e} a round at {}, wrong by {wrong:.1e} read late, over the bar {:.0e}", points[p].1, self.hub_tol),
             _ => format!("the loop gain through ordinary late values {g:.2e} a round at {}, wrong by {wrong:.1e} read late, over the bar {:.0e}", points[p].1, self.cut_tol),
         };
-        let why = format!("the round map: {what}; the heaviest link: {} takes {a:.1e} of {} in a round; that row's largest terms: {top}",
+        let mut why = format!("the round map: {what}; the heaviest link: {} takes {a:.1e} of {} in a round; that row's largest terms: {top}",
             self.labels[lagged[i]], self.labels[lagged[j]]);
-        let mut cuts: Vec<u32> = couplings[lagged[i]].cuts.iter().chain(&late.cuts).map(|r| r.1).collect();
+        if let Some((_, _, q)) = path {
+            let _ = write!(why, "; most of it reaches the return's block through {}, read in the same round: the two blocks merge", self.labels[q]);
+        }
+        let through = path.map(|(_, _, q)| &couplings[q].cuts);
+        let mut cuts: Vec<u32> = couplings[lagged[i]].cuts.iter().chain(through.unwrap_or(&late.cuts)).map(|r| r.1).collect();
         cuts.sort_unstable();
         cuts.dedup();
-        (map, Some(Fail { from, other, why, cuts }))
+        (map, Some(Fail { from, other, why, cuts, carried: path.is_some() }))
     }
 }
 

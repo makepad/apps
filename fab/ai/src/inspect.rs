@@ -486,6 +486,31 @@ pub(crate) fn edge_text(a: &str, c: &str, near: Option<[f64; 3]>, chain: bool) -
     if options.is_empty() { format!("m.edge({a}, {c})") } else { format!("m.edge({a}, {c}, {{{}}})", options.join(" ")) }
 }
 
+/// Why an edit by the name `name` face `face` holds must not be made: the name comes from a step
+/// the body holds more than once (the same box twice, each placed), so it names every copy's
+/// face and an edit by it could land on another copy. None: the name is this face's own.
+pub(crate) fn shared_name(b: &fab_model::eval::ExactBody, face: u32, name: &str) -> Option<String> {
+    use makepad_csg_graph::edges::{FaceName, Role};
+    fn origins(n: &FaceName, out: &mut Vec<makepad_csg_graph::Key>) {
+        out.push(n.origin);
+        match &n.role {
+            Role::Inner(Some(outer)) => origins(outer, out),
+            Role::Blend(a, c) => {
+                origins(a, out);
+                origins(c, out);
+            }
+            Role::Corner(round) => round.iter().for_each(|x| origins(x, out)),
+            _ => {}
+        }
+    }
+    let n = face_named(b, face, name)?;
+    let mut keys = Vec::new();
+    origins(n, &mut keys);
+    let key = keys.into_iter().find(|k| b.repeated.contains(k))?;
+    let part = b.parts.get(&key).map_or("?", String::as_str);
+    Some(format!("two faces share the name `{name}`: this body holds the same `{part}` more than once, and an edit by that name could land on the other copy, so nothing was changed (give the copies different values to tell them apart)"))
+}
+
 /// The name face `face` holds that the script writes as `text`.
 pub(crate) fn face_named<'b>(b: &'b fab_model::eval::ExactBody, face: u32, text: &str) -> Option<&'b makepad_csg_graph::edges::FaceName> {
     b.faces.iter().find(|f| f.id == face)?.names.iter().find(|n| written(n, &b.parts) == text)

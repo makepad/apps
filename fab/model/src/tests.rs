@@ -2513,6 +2513,52 @@ fn the_vase_mouth_is_open_in_its_sections_and_mesh() {
     }
 }
 
+#[test]
+fn an_exact_hole_drills_from_its_face() {
+    use makepad_csg_graph::edges::{Face, Role};
+    use std::f64::consts::PI;
+
+    let (mut m, mut e) = setup();
+    let block = |height| format!("m.brep.box({{size: [40mm {height}mm 30mm]}})");
+    let drill = |body: &str, opts: &str| format!("let b = {body}\nlet h = m.brep.hole(b, {{diameter: 4mm {opts}}})\nobject(h)\n");
+    let top = "on: b.top at: [5mm 0 0]";
+    let blind = format!("{top} depth: 4mm");
+    let shaft_area = PI * 2.0 * 2.0;
+    let bore = "kind: @counterbore bore_diameter: 8mm bore_depth: 2mm depth: 6mm at: [[5mm, -5mm, 0] [-5mm, -5mm, 0]] dir: [0 2 0]";
+    let sink = "kind: @countersink sink_diameter: 8mm angle: 60deg depth: 6mm on: b.front at: [5mm 0 0]";
+    let taper = (4.0 - 2.0) / 30f64.to_radians().tan();
+    let frustum = PI * taper * (4.0 * 4.0 + 4.0 * 2.0 + 2.0 * 2.0) / 3.0;
+    for (case, height, opts, volume) in [
+        ("through", 10, top, shaft_area * 10.0),
+        ("blind", 10, blind.as_str(), shaft_area * 4.0),
+        ("blind follows the taller box", 20, blind.as_str(), shaft_area * 4.0),
+        ("two counterbores", 10, bore, 2.0 * (PI * 4.0 * 4.0 * 2.0 + shaft_area * 4.0)),
+        ("countersink on the front", 10, sink, frustum + shaft_area * (6.0 - taper)),
+    ] {
+        program(&mut m, &mut e, case, &drill(&block(height), opts));
+        let exact = e.object_exact("t/h").unwrap().unwrap_or_else(|| panic!("{case}: drilling must keep the part exact"));
+        let removed = 40.0 * f64::from(height) * 30.0 - exact.measure.volume;
+        assert!((removed - volume).abs() < volume * 1e-3, "{case}: expected to remove {volume} mm³, removed {removed} mm³");
+        if case == "blind" {
+            let owns = |f: &makepad_csg_graph::BrepEntity, face| {
+                f.names.iter().any(|n| n.role == Role::Named(face) && exact.parts.get(&n.origin).map(String::as_str) == Some("h"))
+            };
+            assert!(exact.faces.iter().any(|f| f.normal.is_none() && owns(f, Face::Wall)), "the cylindrical wall must be named h.wall");
+            assert!(exact.faces.iter().any(|f| owns(f, Face::Floor) && f.normal.is_some() && (f.at[0] - 5.0).abs() < 1e-3 && (f.at[1] - 1.0).abs() < 1e-3),
+                "the blind floor at the drilled point must be named h.floor");
+        }
+    }
+
+    for (case, body, opts, words) in [
+        ("tapped", block(10), "on: b.top at: [5mm 0 0] kind: @tapped", "a tapped hole on an exact part is not made yet: drill the tap size as a simple hole, or use m.hole on a field part"),
+        ("curved start", "m.brep.cylinder({radius: 8mm height: 10mm})".into(), "on: b.wall at: [8mm 0 0]", "a hole starts on a flat face"),
+    ] {
+        let edit = sc(Edit::Program { source: src(&drill(&body, opts)) });
+        let error = m.apply(&mut e, case, m.head(), &[edit], None).expect_err(case).to_string();
+        assert!(error.contains(words), "{case}: expected '{words}', got '{error}'");
+    }
+}
+
 /// An exact body through the whole path: Splash builders, graph, worker, plate; failures land at the line.
 #[test]
 fn brep_parts_build_on_the_plate() {

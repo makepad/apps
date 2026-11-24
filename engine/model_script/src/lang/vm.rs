@@ -229,6 +229,7 @@ fn brep_faces(proto: &str) -> (&'static [&'static str], &'static [&'static str])
         "BrepLoft" => (&["start", "end"], &[]),
         "BrepFillet" | "BrepChamfer" => (&[], &["face", "corner"]),
         "BrepShell" => (&[], &["inner"]),
+        "BrepHole" => (&["wall", "floor"], &[]),
         // Each half's face on the cut (on an exact part).
         "Split" => (&["cut"], &[]),
         _ => (&[], &[]),

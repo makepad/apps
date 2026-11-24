@@ -179,15 +179,24 @@ pub fn pixel(cam: &Camera, rect: Rect) -> [f64; 2] {
 /// The kind filter's strip in the view while picks are made: each kind's box (window points)
 /// along the view's bottom left, right of the tool rail and the Edit shape strip.
 pub fn strip(view: Rect) -> Vec<(Rect, PickKind)> {
-    let mut x = view.pos.x + 104.0;
-    let y = view.pos.y + view.size.y - 36.0;
-    PickKind::ALL
-        .iter()
-        .map(|k| {
-            let w = k.label().len() as f64 * 6.5 + 18.0;
+    let widths = PickKind::ALL.iter().map(|k| k.label().len() as f64 * 6.5 + 18.0);
+    flow(view, view.pos.x + 104.0, view.pos.y + view.size.y - 36.0, widths).into_iter().zip(PickKind::ALL.iter().copied()).collect()
+}
+
+/// Boxes of `widths` laid left to right from `x` on the row at `y`, a row up where one would
+/// pass the view's right edge: the strip wraps as the view narrows.
+fn flow(view: Rect, mut x: f64, mut y: f64, widths: impl Iterator<Item = f64>) -> Vec<Rect> {
+    let left = view.pos.x + 104.0;
+    let right = view.pos.x + view.size.x - 8.0;
+    widths
+        .map(|w| {
+            if x + w > right && x > left {
+                x = left;
+                y -= 26.0;
+            }
             let r = Rect { pos: dvec2(x, y), size: dvec2(w, 22.0) };
             x += w + 4.0;
-            (r, *k)
+            r
         })
         .collect()
 }
@@ -200,23 +209,18 @@ pub fn on_strip(view: Rect, picks: &[PickView], pos: DVec2) -> bool {
 
 /// The commands that act on the picks there are, right of the kind filter's strip: each one's box
 /// and its palette command. Round for an exact part's edges or chains, a crease or an edit's
-/// edges; Chamfer for exact edges alone; Pull for an exact part's face.
+/// edges; Chamfer for exact edges alone; Pull, Hole and Shell for an exact part's faces.
 pub fn commands(view: Rect, picks: &[PickView]) -> Vec<(Rect, &'static str, &'static str)> {
     let exact = picks.iter().any(|p| p.kind == "edge" || p.kind == "chain");
     let field = picks.iter().any(|p| p.kind == "crease" || p.kind == "edges");
     let face = picks.iter().any(|p| p.kind == "face");
-    let mut x = strip(view).last().map_or(view.pos.x + 104.0, |(r, _)| r.pos.x + r.size.x + 16.0);
-    let y = view.pos.y + view.size.y - 36.0;
-    [("Round", "round", exact || field), ("Chamfer", "chamfer", exact), ("Pull", "pull", face)]
+    let (x, y) = strip(view).last().map_or((view.pos.x + 104.0, view.pos.y + view.size.y - 36.0), |(r, _)| (r.pos.x + r.size.x + 16.0, r.pos.y));
+    let on: Vec<(&str, &str)> = [("Round", "round", exact || field), ("Chamfer", "chamfer", exact), ("Pull", "pull", face), ("Hole", "hole", face), ("Shell", "shell", face)]
         .into_iter()
         .filter(|(.., on)| *on)
-        .map(|(label, command, _)| {
-            let w = label.len() as f64 * 6.5 + 18.0;
-            let r = Rect { pos: dvec2(x, y), size: dvec2(w, 22.0) };
-            x += w + 4.0;
-            (r, label, command)
-        })
-        .collect()
+        .map(|(label, command, _)| (label, command))
+        .collect();
+    flow(view, x, y, on.iter().map(|(label, _)| label.len() as f64 * 6.5 + 18.0)).into_iter().zip(on).map(|(r, (label, command))| (r, label, command)).collect()
 }
 
 /// Picks are made in the Edit shape mode of the Select tool, in Design.

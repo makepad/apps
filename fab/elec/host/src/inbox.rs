@@ -180,6 +180,16 @@ pub enum TaskResult {
         /// The live preview's sample seq the fill was made for; None: the committed results.
         preview: Option<u64>,
     },
+    /// A pool task's whole-board checks of the unit's board at `generation` over `rules` and
+    /// `fills` (kept, so the merge can tell they are still the unit's by `Arc` identity).
+    Checks {
+        unit: BoardId,
+        generation: u64,
+        rules: Arc<RuleMatrix>,
+        fills: Arc<Vec<ZoneFill>>,
+        conn: Arc<fab_elec_board::Connectivity>,
+        drc: Arc<Vec<Violation>>,
+    },
 }
 
 #[derive(Default)]
@@ -247,6 +257,12 @@ impl Mailbox {
 
     pub fn take(&self) -> Inbox {
         std::mem::take(&mut *self.lock())
+    }
+
+    /// A command or a preview sample waits: work a person waits on, not only task results.
+    pub fn has_commands(&self) -> bool {
+        let inbox = self.lock();
+        !inbox.cmds.is_empty() || inbox.preview.is_some()
     }
 
     /// Retired snapshots, answers and samples alone do not count as waiting work.

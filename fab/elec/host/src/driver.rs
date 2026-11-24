@@ -154,6 +154,8 @@ pub struct Driver<X: Send + 'static> {
     snap: Option<Arc<DesignSnapshot>>,
     /// Per key, the planning task and the token that stops its queued tiles.
     fills: HashMap<(BoardId, ItemId, bool), (TaskHandle<()>, CancellationToken)>,
+    /// Per unit, the whole-board checks task and the generation it checks.
+    checks: HashMap<BoardId, (u64, TaskHandle<()>)>,
     /// Independent commit and preview evaluations; IDs keep late results from clearing newer handles.
     eval_task: Option<(u64, TaskHandle<()>)>,
     preview_task: Option<(u64, TaskHandle<()>)>,
@@ -208,6 +210,7 @@ impl<X: Send + 'static> Driver<X> {
             rx: ToUIReceiver::default(),
             snap: None,
             fills: HashMap::new(),
+            checks: HashMap::new(),
             eval_task: None,
             preview_task: None,
             waiting: false,
@@ -289,6 +292,13 @@ impl<X: Send + 'static> Driver<X> {
             *state = Some(engine);
             if let Some(engine) = state {
                 let _ = tx.0.send(Msg::Snapshot(engine.snapshot()));
+                // A design loaded board first owes its fills: a first step hands them to the pool.
+                if !fab_elec_design::engines::owed(engine.results()).is_empty() {
+                    let step = engine.step(Inbox::default(), &mut |snap| {
+                        let _ = tx.0.send(Msg::Snapshot(snap));
+                    });
+                    let _ = tx.0.send(Msg::Step(step));
+                }
             }
         }));
     }
@@ -309,6 +319,9 @@ impl<X: Send + 'static> Driver<X> {
         for (_, (task, tiles)) in self.fills.drain() {
             task.cancel();
             tiles.cancel();
+        }
+        for (_, (_, task)) in self.checks.drain() {
+            task.cancel();
         }
         self.fill_inputs.clear();
         if let Some((_, task)) = self.eval_task.take() {
@@ -583,6 +596,21 @@ impl<X: Send + 'static> Driver<X> {
                             Err(error) => log!("electronics fill: {error}"),
                         }
                     }
+                    for job in step.checks {
+                        let (unit, generation) = (job.task.unit, job.task.generation);
+                        let tx = self.rx.sender();
+                        // Off the strand: commands apply while a board's whole-board checks run.
+                        match cx.task_pool().submit_named(Class::Visible, "elec checks", move || {
+                            let _ = tx.send(Msg::Fill(job.run()));
+                        }) {
+                            Ok(task) => {
+                                if let Some((_, old)) = self.checks.insert(unit, (generation, task)) {
+                                    old.cancel();
+                                }
+                            }
+                            Err(error) => log!("electronics checks: {error}"),
+                        }
+                    }
                     for job in step.evals {
                         let id = job.id;
                         let preview = job.preview.is_some();
@@ -607,6 +635,11 @@ impl<X: Send + 'static> Driver<X> {
                             if self.fill_inputs.get(&key).is_some_and(|(g, r, p)| *g == *generation && r.ptr_eq(&Arc::downgrade(rules)) && p == preview) {
                                 self.fills.remove(&key);
                                 self.fill_inputs.remove(&key);
+                            }
+                        }
+                        TaskResult::Checks { unit, generation, .. } => {
+                            if self.checks.get(unit).is_some_and(|(g, _)| *g == *generation) {
+                                self.checks.remove(unit);
                             }
                         }
                         TaskResult::Eval(done) => {
@@ -713,7 +746,10 @@ impl<X: Send + 'static> Driver<X> {
         }
         let mailbox = self.mailbox.clone();
         let tx = self.rx.sender();
-        self.job = Some(self.strand.submit(Class::Interactive, TaskTicket::none(), move |state| {
+        // A person waits on commands and previews; a step that only merges task results (fills,
+        // checks, evaluations) is what the view shows next, not an answer to input.
+        let class = if mailbox.has_commands() { Class::Interactive } else { Class::Visible };
+        self.job = Some(self.strand.submit(class, TaskTicket::none(), move |state| {
             // A failed load leaves the inbox intact; only an engine may take it.
             if let Some(engine) = state {
                 let step = engine.step(mailbox.take(), &mut |snap| {

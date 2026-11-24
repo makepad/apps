@@ -211,6 +211,11 @@ pub struct DesignSnapshot {
     /// Ids of `violations` that await a zone's refill: they name a zone whose fill is still pending in the shown
     /// results. Views show them as pending, not as violations. Sorted.
     pub awaiting: Arc<Vec<u64>>,
+    /// Board units whose connectivity and DRC wait for their whole-board checks (a design just
+    /// loaded, a new unit): their `conn` is the board's without its pours, and `violations` holds
+    /// none of their DRC. Views show such a unit as checking, not its ratsnest or unrouted count.
+    /// Sorted; empty once every unit's checks merged.
+    pub checking: Vec<BoardId>,
     /// The newest refused edit, kept until the next accepted edit.
     pub last_refusal: Option<Arc<Refusal>>,
     pub stale: StageFlags,
@@ -233,6 +238,10 @@ impl DesignSnapshot {
     /// The state views edit and the AI checks: the preview when one is live.
     pub fn live(&self) -> &Arc<Design> {
         self.preview.as_ref().unwrap_or(&self.design)
+    }
+    /// Whether `unit` waits for its whole-board checks (`checking`). O(log units).
+    pub fn checking(&self, unit: BoardId) -> bool {
+        self.checking.binary_search(&unit).is_ok()
     }
     /// The newest per-unit result of `list` for `unit`, preferring one computed from the live state.
     pub fn of<'a, T>(&self, list: &'a [Tagged<T>], unit: BoardId) -> Option<&'a Tagged<T>> {

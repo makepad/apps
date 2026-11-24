@@ -187,6 +187,87 @@ fn inbox_and_engine_step() {
 }
 
 #[test]
+fn board_first_load_fills_then_checks_once() {
+    let design = ledctl();
+    let unit = BoardId(0);
+    let via = design.unit(unit).expect("the fixture has unit 0").board.as_ref().expect("unit 0 has a board").vias[0].clone();
+    let factories = Arc::new(Factories::new());
+    let mut engine = Engine::new_held(design, factories.clone(), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), "fixture".into())
+        .with_resolver("elec.route", route_plan);
+    let owed = engines::owed(engine.results());
+    assert!(!owed.is_empty(), "a board-first load owes the fixture's zone fill");
+    let loaded = engine.snapshot();
+    for stage in [StageFlags::FILLS, StageFlags::CONNECT, StageFlags::DRC] {
+        assert!(loaded.stale.has(stage), "the loaded snapshot marks fills, connectivity and DRC stale until the checks merge");
+    }
+    assert_eq!(loaded.checking, vec![unit], "views show the loaded unit as checking until its whole-board checks merge");
+    let unchecked = engine.results().boards[0].drc.clone();
+    assert!(loaded.violations.value.iter().all(|v| unchecked.iter().all(|u| u.id != v.id)),
+        "no finding of the board without its pours is shown");
+    let mailbox = Mailbox::default();
+    let mut published = Vec::new();
+    let first = engine.step(mailbox.take(), &mut |snapshot| published.push(snapshot));
+    assert_eq!(first.fills.iter().map(|job| &job.task).collect::<Vec<_>>(), owed.iter().collect::<Vec<_>>(), "the first step starts every owed fill");
+    assert!(first.checks.is_empty(), "no checks run while a fill is owed");
+    for job in &first.fills {
+        mailbox.result(job.run());
+    }
+    let filled = engine.step(mailbox.take(), &mut |snapshot| published.push(snapshot));
+    assert_eq!(filled.checks.len(), 1, "after the last fill the step starts the unit's whole-board checks on the pool");
+    let pass = filled.checks[0].clone();
+
+    // A command queued while the checks run applies in the next step, before the pass merges:
+    // the pass runs off the strand.
+    let at = |engine: &Engine| engine.design().unit(unit).unwrap().board.as_ref().unwrap().vias.iter().find(|v| v.id == via.id).unwrap().at;
+    let by = P::mm(0.3, -0.2);
+    mailbox.push(Cmd::Commit { by: By::Person, ticket: None, place: vec![], ops: vec![DesignOp::Board { unit, op: BoardOp::Move { item: via.id, by } }], label: "move via".into(), circuits: vec![], expect: None });
+    // A route asked meanwhile waits for the checks: until they merge, the connectivity is the
+    // board's without its pours.
+    mailbox.push(Cmd::Invoke { tool: "elec.route".into(), args: vec![], preview: false, by: By::Person, ticket: Ticket(1) });
+    let moved = engine.step(mailbox.take(), &mut |snapshot| published.push(snapshot));
+    assert!(moved.rejected.is_empty(), "the move applies while the checks run");
+    assert_eq!(at(&engine), via.at.add(by), "the command applied before the pass's result arrived");
+    assert!(engine.results().boards[0].pending.whole, "the edit joins the whole-board record");
+    let mut routes = moved.routes;
+
+    // The pass made before the edit is stale. It runs to its end (a running pool task cannot be
+    // stopped) and no second pass starts beside it; once it is dropped, the current one starts,
+    // and the load ends exact.
+    for job in &moved.fills {
+        mailbox.result(job.run());
+    }
+    let refilled = engine.step(mailbox.take(), &mut |snapshot| published.push(snapshot));
+    assert!(!moved.fills.is_empty() && refilled.checks.is_empty(), "the edit's refill merges, and no pass starts while the overtaken one runs");
+    routes.extend(refilled.routes);
+    mailbox.result(pass.run());
+    let mut next = engine.step(mailbox.take(), &mut |snapshot| published.push(snapshot));
+    assert!(engine.results().boards[0].pending.whole, "checks overtaken by an edit do not merge");
+    assert_eq!(next.checks.len(), 1, "with the overtaken pass dropped, the current one starts");
+    assert!(routes.is_empty() && next.routes.is_empty(), "no route starts while the unit owes its checks");
+    for _ in 0..4 {
+        if next.fills.is_empty() && next.checks.is_empty() {
+            break;
+        }
+        for job in &next.fills {
+            mailbox.result(job.run());
+        }
+        for job in &next.checks {
+            mailbox.result(job.run());
+        }
+        next = engine.step(mailbox.take(), &mut |snapshot| published.push(snapshot));
+        routes.extend(next.routes.iter().cloned());
+    }
+    let full = engines::full_with(engine.design(), &factories);
+    assert_eq!(engine.results(), &full, "a board-first load with an edit during its checks ends equal to full results");
+    let last = published.last().expect("the merged checks publish");
+    assert!(last.stale.is_empty() && last.checking.is_empty(), "the merged checks leave no stage stale and no unit checking");
+    assert_eq!(*last.violations.value, engines::violations(&full), "the merged checks show the board's findings");
+    assert_eq!(routes.len(), 1, "the route asked during the load starts once, after the checks merge");
+    assert!(routes[0].base.exact && Arc::ptr_eq(&routes[0].base.conn, &engine.results().boards[0].conn),
+        "the route starts from the merged connectivity");
+}
+
+#[test]
 fn router_inputs_drop_with_a_reason() {
     let mailbox = Mailbox::default();
     let design = ledctl();

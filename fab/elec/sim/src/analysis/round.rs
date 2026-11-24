@@ -48,7 +48,9 @@
 //!   and it names none), and a group of small blocks the link's blocks hold is unbinned; the
 //!   rest settle again from where settling began, and the plan is mapped once more. A link that
 //!   touches nothing settled is the start's own: the plan goes back to where settling began, is
-//!   mapped and merged there until it passes, and settles again. A settled plan of a single
+//!   mapped and merged there until it passes, and settles again; when the start had passed, the
+//!   failure is in what settled, and every settled item comes out (a run logs it when the link is
+//!   a return's carried path, which names no supply). A settled plan of a single
 //!   stage takes every settled item out. A shape that passed its map is never mapped again.
 //! - The round map proves the plan's loops; accuracy is the held step's per-cut tests. A per-cut
 //!   rho does not see a loop that closes through another block's gain. Each value read a round
@@ -71,7 +73,10 @@
 //!   Otherwise the entry `(i, j)` of the failing map that maximises `w_i |M_ij| x_j` (`x = A^n 1`,
 //!   `w = 1^T A^n`), the heaviest link of the dominant loop, names the late value `j` whose two
 //!   blocks (where it is solved and where it comes in) merge, and the map is taken again; one
-//!   block always passes. The largest row sum of `|M|` (sensitivity) and each late value's largest
+//!   block always passes. A return into a hub node is carried by the port its block holds for the
+//!   node, unless most of the entry reaches that block through a boundary that reads another
+//!   block's export in the same round (`carried`): that block passes the return on within the
+//!   round, so it and the return's block merge instead. The largest row sum of `|M|` (sensitivity) and each late value's largest
 //!   entry from a return in the hub form (it follows that node with that gain) are printed and
 //!   gate nothing.
 //! - The held step takes its cuts at the present state and tests them in other states made from a
@@ -681,7 +686,7 @@ fn plan_in_states(ckt: &SimCircuit, whole: &Solver, t: f64, opts: &PartOpts, cac
         taken.late_rounds = late_rounds;
         if let (None, Some(l)) = (&failed, late) {
             map.anomalies += 1;
-            failed = Some(Fail { from: l.from, other: l.to, why: format!("{} (an anomaly: re-weighed before the build, it passed)", l.why), cuts: Vec::new() });
+            failed = Some(Fail { from: l.from, other: l.to, why: format!("{} (an anomaly: re-weighed before the build, it passed)", l.why), cuts: Vec::new(), carried: false });
         }
         // and with those switches flipped, stability only (where a device may saturate): a press
         // keeps the proof
@@ -720,10 +725,16 @@ fn plan_in_states(ckt: &SimCircuit, whole: &Solver, t: f64, opts: &PartOpts, cac
                 }
             }
             let mut unbin: Vec<_> = groups.iter().filter(|g| [ra, rb].contains(&find(&mut root, g[0]))).collect();
-            if keep_out.is_empty() && unbin.is_empty() && proven.is_some() {
-                // the start passed, so the failure is in what settled
+            // the start passed, so the failure is in what settled; a pair carried along a return's
+            // path names neither the supply nor the group, so all of them come out (it costs speed,
+            // never the proof): logged, so a board that meets it is seen
+            let all = keep_out.is_empty() && unbin.is_empty() && proven.is_some();
+            if all {
                 keep_out.extend(&supplies);
                 unbin.extend(&groups);
+            }
+            if all && f.carried && (!supplies.is_empty() || !groups.is_empty()) {
+                eprintln!("fab-elec plan: at t = {t:.4} s every supply stays out of block 0 and every group of small blocks is unbinned: the settled plan's map fails on a pair carried along a return's path, which names none of them ({})", f.why);
             }
             ahead = !keep_out.is_empty() || !unbin.is_empty();
             let action = if ahead {
@@ -2130,9 +2141,10 @@ fn solve3(a: [[f64; 3]; 3], b: [f64; 3]) -> Option<[f64; 3]> {
 type Found = (RoundMap, Option<Fail>);
 
 /// A failed map: the two blocks to merge (where the late value is solved and where it
-/// comes in), why, and the cuts the heaviest link's two late values are read across.
+/// comes in, or a return's block and the block whose export carries it there: `carried`), why,
+/// and the cuts the heaviest link's two late values are read across.
 #[derive(Clone, Debug)]
-pub(crate) struct Fail { from: usize, other: usize, why: String, cuts: Vec<u32> }
+pub(crate) struct Fail { from: usize, other: usize, why: String, cuts: Vec<u32>, carried: bool }
 
 /// A block's solver with where its unknowns and devices are in the whole circuit's solver, to put
 /// it in a state taken there (`Seed::put`): (local, whole) unknowns, and per device of the whole
@@ -2920,7 +2932,7 @@ impl Shape {
         let mut cuts: Vec<u32> = couplings[lagged[i]].cuts.iter().chain(through.unwrap_or(&late.cuts)).map(|r| r.1).collect();
         cuts.sort_unstable();
         cuts.dedup();
-        (map, Some(Fail { from, other, why, cuts }))
+        (map, Some(Fail { from, other, why, cuts, carried: path.is_some() }))
     }
 }
 

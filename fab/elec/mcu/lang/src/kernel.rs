@@ -78,7 +78,7 @@ fn normalize_expr(e: &mut Expr, result: &str) {
         ExprKind::Neg(a) | ExprKind::Not(a) | ExprKind::Field(a, _) => normalize_expr(a, result),
         ExprKind::Call(_, args) | ExprKind::ArrayList(args) => { for a in args { normalize_expr(a, result); } }
         ExprKind::StructLit(_, fields) => { for (_, e) in fields { normalize_expr(e, result); } }
-        ExprKind::Lambda(_) | ExprKind::Num(..) | ExprKind::Bool(_) | ExprKind::Ident(_) | ExprKind::Unreadable(_) => {}
+        ExprKind::Lambda(_) | ExprKind::Num(..) | ExprKind::Bool(_) | ExprKind::Ident(_) | ExprKind::Str(_) | ExprKind::Unreadable(_) => {}
     }
 }
 
@@ -132,7 +132,7 @@ fn returns_value_in(e: &Expr) -> bool {
         ExprKind::Neg(a) | ExprKind::Not(a) | ExprKind::Field(a, _) => returns_value_in(a),
         ExprKind::Call(_, args) | ExprKind::ArrayList(args) => args.iter().any(returns_value_in),
         ExprKind::StructLit(_, fields) => fields.iter().any(|(_, e)| returns_value_in(e)),
-        ExprKind::Lambda(_) | ExprKind::Num(..) | ExprKind::Bool(_) | ExprKind::Ident(_) | ExprKind::Unreadable(_) => false,
+        ExprKind::Lambda(_) | ExprKind::Num(..) | ExprKind::Bool(_) | ExprKind::Ident(_) | ExprKind::Str(_) | ExprKind::Unreadable(_) => false,
     }
 }
 

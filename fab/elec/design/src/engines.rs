@@ -68,7 +68,7 @@ pub struct Pending {
     /// The results started from nothing (a load, a new unit) and owe their whole board: no
     /// connectivity or DRC has run with a fill. Merges only swap fills in and edits join the
     /// record; once no fill is owed, the whole-board checks are (`owed_checks`), and their merge
-    /// (`merge_checks`) makes the results exact.
+    /// (`merge_checks`, or `rebase_checks` when edits landed while they ran) ends the record.
     pub whole: bool,
 }
 
@@ -349,6 +349,60 @@ pub fn merge_checks(
     next.conn = conn;
     next.drc = drc;
     next.pending = Pending::default();
+    Some(out)
+}
+
+/// Merge whole-board checks an edit overtook: `conn` and `drc` were computed over `base_board`
+/// with the fills and rules of `base`, the unit's results when the checks started (owing their
+/// whole board, no fill owed). Those results with the checks are exact for `base_board`; the
+/// board's changes since (`BoardDelta::between`) then go through the incremental path an edit
+/// after a load takes (`update_copper`, pass A), and each zone they reach takes the fill `prev`
+/// holds for it: merged at once when that fill is exact (`merge_fill`, pass B), still owed at
+/// `prev`'s generation when its refill runs. The unit then owes no whole-board checks again,
+/// however many edits landed while they ran. `None` when `prev` no longer owes them, or its rules
+/// are not `base`'s or the changes are global (a factory, rules, stackup, outline or net change):
+/// the checks run again.
+/// Cost: O(items) for the delta, pass A over it, pass B per reached zone; no full pass.
+pub fn rebase_checks(
+    prev: &DesignResults,
+    d: &Design,
+    base: &BoardResults,
+    base_board: &Board,
+    conn: Arc<Connectivity>,
+    drc: Arc<Vec<Violation>>,
+    factories: &Factories,
+) -> Option<DesignResults> {
+    let i = prev.boards.iter().position(|b| b.unit == base.unit)?;
+    let current = &prev.boards[i];
+    if !current.pending.whole || !base.pending.whole || !base.pending.zones.is_empty()
+        || base.generation != base_board.generation || !Arc::ptr_eq(&current.rules, &base.rules) {
+        return None;
+    }
+    let unit = d.unit(base.unit)?;
+    let board = unit.board.as_ref()?;
+    let since = BoardDelta::between(base_board, board);
+    if since.global {
+        return None;
+    }
+    let exact = BoardResults { conn, drc, pending: Pending::default(), ..base.clone() };
+    let mut next = update_copper(Some(&exact), unit, board, &since, factories);
+    // A reached zone whose refill is still running stays owed from where `prev` owes it, so that
+    // fill still merges.
+    let mut ready = Vec::new();
+    for (zone, generation) in &mut next.pending.zones {
+        match current.pending.zones.binary_search_by_key(&*zone, |(id, _)| *id) {
+            Ok(at) => *generation = current.pending.zones[at].1,
+            Err(_) => ready.extend(current.fills.binary_search_by_key(&*zone, |f| f.zone).ok().map(|at| current.fills[at].clone())),
+        }
+    }
+    let mut out = prev.clone();
+    out.boards[i] = next;
+    for fill in ready {
+        let (zone, rules) = (fill.zone, out.boards[i].rules.clone());
+        if let Some(merged) = merge_fill(&out, d, base.unit, zone, board.generation, &rules, fill) {
+            out = merged;
+        }
+    }
     Some(out)
 }
 

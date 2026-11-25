@@ -269,7 +269,7 @@ fn edited(edit: edit::Edit) -> Result<String, String> {
 
 #[test]
 fn edits_splice_exactly_the_bytes_they_change() {
-    use edit::Edit;
+    use edit::{Anchor, Edit};
     let set = |site: &str, value: &str| edited(Edit::Set { site: site.into(), value: value.into() });
     assert_eq!(set("h", "25mm").unwrap(), EDIT_SRC.replace("param(20mm", "param(25mm"));
     assert_eq!(set("b.radius", "2.5mm").unwrap(), EDIT_SRC.replace("radius: 2mm", "radius: 2.5mm"));
@@ -282,8 +282,15 @@ fn edits_splice_exactly_the_bytes_they_change() {
     assert!(field.contains("height: 30mm segments: 64}") || field.contains("height: 30mm, segments: 64}"), "{field}");
     let opts = edited(Edit::Field { solid: "d".into(), field: "edges".into(), code: "{top: true}".into() }).unwrap();
     assert!(opts.contains("m.fillet(c, 0.5mm, {edges: {top: true}})"), "{opts}");
-    let add = edited(Edit::Add { code: "let lid = m.box({size: [10mm 2mm 10mm]})".into(), before: None }).unwrap();
+    let add = edited(Edit::Add { code: "let lid = m.box({size: [10mm 2mm 10mm]})".into(), at: Anchor::Auto }).unwrap();
     assert!(add.contains("let lid = m.box({size: [10mm 2mm 10mm]})\nplace(d"), "{add}");
+    let after_def = |src: &str, code: &str, name: &str, nth| edit::add(src, code, &Anchor::After { name: name.into(), nth }, &["object"]);
+    let src = "fn base() { 1 }\nlet end = 2\n";
+    let first = after_def(src, "object(a)", "base", 0).unwrap();
+    assert_eq!(after_def(&first, "object(b)", "base", 1).unwrap(), "fn base() { 1 }\nobject(a)\nobject(b)\nlet end = 2\n", "the second addition belongs two slots past the definition");
+    assert_eq!(after_def(&first, "object(b)", "base", 0).unwrap(), "fn base() { 1 }\nobject(b)\nobject(a)\nlet end = 2\n", "a fresh after(base) restarts immediately below base");
+    assert_eq!(after_def(src, "object(a)", "base", usize::MAX).unwrap(), format!("{src}object(a)\n"), "an offset past the last statement appends");
+    assert_eq!(after_def(src, "object(a)", "missing", 0).unwrap_err(), "no statement `let missing` or `fn missing`", "an unknown after-anchor names the missing definition");
     // A cutter's delete leaves the subtract with nothing to do: its base, under its name.
     let removed = edited(Edit::Remove { solid: "b".into() }).unwrap();
     assert_eq!(removed, EDIT_SRC.replace("let a = m.box", "let c = m.box").replace("let b = m.cylinder({radius: 2mm height: 30mm})\nlet c = m.subtract(a, b)\n", ""));
@@ -446,15 +453,16 @@ fn examples_parse_to_the_items_they_show() {
 /// that name; and definitions a later edit reads earlier move up to it, with what they read.
 #[test]
 fn added_statements_go_before_their_use() {
+    use edit::Anchor;
     let src = "let m = mod.model\nlet a = m.box({size: [k(1) 2mm 2mm]})\nobject(a)\n";
     let roots = ["object"];
-    assert_eq!(edit::add(src, "fn k(x) { x * 1mm }", None, &roots).unwrap(), "let m = mod.model\nfn k(x) { x * 1mm }\nlet a = m.box({size: [k(1) 2mm 2mm]})\nobject(a)\n");
-    assert!(edit::add(src, "use mod.math.*", None, &roots).unwrap().starts_with("use mod.math.*\nlet m"));
+    assert_eq!(edit::add(src, "fn k(x) { x * 1mm }", &Anchor::Auto, &roots).unwrap(), "let m = mod.model\nfn k(x) { x * 1mm }\nlet a = m.box({size: [k(1) 2mm 2mm]})\nobject(a)\n");
+    assert!(edit::add(src, "use mod.math.*", &Anchor::Auto, &roots).unwrap().starts_with("use mod.math.*\nlet m"));
     let with_use = "use mod.model.*\nlet m = mod.model\nobject(a)\n";
-    assert!(edit::add(with_use, "use mod.math.*", Some("m"), &roots).unwrap().starts_with("use mod.model.*\nuse mod.math.*\nlet m"));
-    assert!(edit::add(src, "let w = 2mm", None, &roots).unwrap().contains("let w = 2mm\nobject(a)"), "nothing reads it: before the object");
-    assert!(edit::add(src, "let w = 2mm", Some("a"), &roots).unwrap().contains("let w = 2mm\nlet a"));
-    assert!(edit::add(src, "let w = 2mm", Some("b"), &roots).unwrap_err().contains("no statement `let b` or `fn b`"));
+    assert!(edit::add(with_use, "use mod.math.*", &Anchor::Before("m".into()), &roots).unwrap().starts_with("use mod.model.*\nuse mod.math.*\nlet m"));
+    assert!(edit::add(src, "let w = 2mm", &Anchor::Auto, &roots).unwrap().contains("let w = 2mm\nobject(a)"), "nothing reads it: before the object");
+    assert!(edit::add(src, "let w = 2mm", &Anchor::Before("a".into()), &roots).unwrap().contains("let w = 2mm\nlet a"));
+    assert!(edit::add(src, "let w = 2mm", &Anchor::Before("b".into()), &roots).unwrap_err().contains("no statement `let b` or `fn b`"));
     let late = "let a = m.box({size: [k(1) 2mm 2mm]})\nobject(a)\nfn j(x) { x }\nfn k(x) { j(x) * 1mm }\n";
     let placed = edit::place_defs(late, &["k".into(), "j".into()]).unwrap();
     assert_eq!(placed, "fn j(x) { x }\nfn k(x) { j(x) * 1mm }\nlet a = m.box({size: [k(1) 2mm 2mm]})\nobject(a)\n");

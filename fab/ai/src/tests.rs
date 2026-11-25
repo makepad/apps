@@ -1414,6 +1414,33 @@ fn apply_adds_statements_before_their_use() {
     let h = head(&s);
     let r = call(&mut s, "apply", &[("request_id", "e"), ("expected", &h), ("edits", "before(base)")]);
     assert!(!r.ok && r.text.contains("none follows"), "{}", r.text);
+
+    let rim = "let rim = m.sphere({radius: 5mm at: [0 4mm 0]})";
+    let bore = "let bore = m.cylinder({radius: 1mm height: 12mm})";
+    let edits = format!("before(knob)\nafter(base)\n{rim}\n{bore}\nreplace(toy, m.subtract(m.union(base, rim), bore))");
+    let r = call(&mut s, "apply", &[("request_id", "f"), ("expected", &h), ("edits", &edits)]);
+    assert!(r.ok, "the batch adding both helpers and replacing toy must build: {}", r.text);
+    let text = s.model.source("toy.cad.splash").unwrap();
+    let helpers: Vec<_> = text.lines().skip_while(|line| !line.starts_with("let base = ")).skip(1).take(2).collect();
+    assert_eq!(helpers, [rim, bore], "both additions belong immediately after base in written order: {text}");
+    assert!(text.contains("let toy = m.subtract(m.union(base, rim), bore)"), "the replacement must read both helpers: {text}");
+
+    let h = head(&s);
+    let r = call(&mut s, "apply", &[("request_id", "g"), ("expected", &h), ("edits", "after(base)\nlet base = m.union(base, m.sphere({radius: 2mm}))")]);
+    assert!(r.ok, "the same-name let must build on base: {}", r.text);
+    let text = s.model.source("toy.cad.splash").unwrap();
+    assert!(text.contains("let base_box = m.box(") && text.contains("let base = m.union(base_box,"), "the new base must read the original box by its free name: {text}");
+
+    let why = edits::parse("after(base)").unwrap_err();
+    assert!(why.contains("let base = code") && why.contains("statements to add after base") && why.contains("none follows"), "a trailing after must explain both forms: {why}");
+    let why = edits::parse("before(knob)\nafter(base)\nlet base = base").unwrap_err();
+    assert!(why.contains("cannot follow before(knob)"), "an active before must still refuse the build-on form: {why}");
+    let parsed = edits::parse("after(base)\nobject(a)\nreplace(spare, 4mm)\nobject(b)\nafter(base)\nobject(c)").unwrap();
+    let offsets: Vec<_> = parsed.iter().filter_map(|edit| match edit {
+        Edit::Add { at: fab_model::Anchor::After { nth, .. }, .. } => Some(*nth),
+        _ => None,
+    }).collect();
+    assert_eq!(offsets, [0, 1, 0], "replace skips the count and a fresh after(base) restarts it");
 }
 
 /// fab.params unfiltered is a summary (declared params in full, each solid's name and count);

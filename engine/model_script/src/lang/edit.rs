@@ -9,6 +9,21 @@ use super::{Arg, Program, Root, Solid};
 use makepad_script::syntax::{self, At, Kind, Loc, Node, Syntax};
 use std::ops::Range;
 
+/// Where to insert an added top-level statement.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Anchor {
+    /// Place the statement with its imports, before its first reader, or before the first root call.
+    Auto,
+    /// Place an addition before the named definition (imports still join the other imports).
+    Before(String),
+    /// Place additions in order after the named definition.
+    After {
+        name: String,
+        /// Additions since this anchor, from zero. Removing or moving intervening statements shifts where the rest go.
+        nth: usize,
+    },
+}
+
 /// One edit of a program.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Edit {
@@ -20,9 +35,8 @@ pub enum Edit {
     Field { solid: String, field: String, code: String },
     /// Remove one field of a solid's object.
     Unset { solid: String, field: String },
-    /// Insert a statement (`let lid = m.box({..})`) before a named solid's statement,
-    /// or before the first root call.
-    Add { code: String, before: Option<String> },
+    /// Insert a top-level statement at its anchor.
+    Add { code: String, at: Anchor },
     /// Replace a solid's code (its node) with other code; for a top-level `let` that names a
     /// value and no solid, its expression (`replace(width, param(30mm, ..))`).
     Replace { solid: String, code: String },
@@ -230,18 +244,21 @@ pub fn defines(code: &str) -> Option<String> {
 
 /// `source` with the statement `code` added where it can work, read from the syntax alone (no
 /// evaluation: what it is added for may not evaluate without it): a `use` after the file's other
-/// `use`s (first when it has none); with `before`, before the statement that defines that name;
+/// `use`s (first when it has none); an explicit after-anchor counts from its definition,
+/// and a before-anchor puts other statements before its definition;
 /// a `let` or `fn` before the first statement that reads its name; else before the first root
 /// call (`roots`: their names), else at the end.
-pub fn add(source: &str, code: &str, before: Option<&str>, roots: &[&str]) -> Result<String, String> {
+pub fn add(source: &str, code: &str, at: &Anchor, roots: &[&str]) -> Result<String, String> {
     let syn = syntax::parse(source).map_err(|x| x.message)?;
     let added = syntax::parse(code).map_err(|x| format!("`{}` does not parse: {}", code.trim(), x.message))?;
     let statements = syn.statements();
     let first_root = || statements.iter().position(|s| s.as_call().is_some_and(|(callee, _)| roots.contains(&callee)));
-    let index = match (before, added.statements().first().map(|s| (&s.kind, defined(s)))) {
+    let definition = |name: &str| def_stmt(&syn, name).ok_or_else(|| e(format!("no statement `let {name}` or `fn {name}`")));
+    let index = match (at, added.statements().first().map(|s| (&s.kind, defined(s)))) {
+        (Anchor::After { name, nth }, _) => (definition(name)? + 1).saturating_add(*nth),
         (_, Some((Kind::Use { .. }, _))) => statements.iter().rposition(|s| matches!(s.kind, Kind::Use { .. })).map_or(0, |i| i + 1),
-        (Some(name), _) => def_stmt(&syn, name).ok_or_else(|| e(format!("no statement `let {name}` or `fn {name}`")))?,
-        (None, Some((_, Some(name)))) => first_reader(&syn, name).or_else(first_root).unwrap_or(statements.len()),
+        (Anchor::Before(name), _) => definition(name)?,
+        (Anchor::Auto, Some((_, Some(name)))) => first_reader(&syn, name).or_else(first_root).unwrap_or(statements.len()),
         _ => first_root().unwrap_or(statements.len()),
     };
     let at = if index >= statements.len() { At::End } else { At::Before(index) };
@@ -1319,7 +1336,7 @@ pub fn apply(p: &Program, edit: &Edit) -> Result<String, String> {
                 None => Err(e(format!("'{id}' has no written operands"))),
             }
         }
-        Edit::Add { code, before } => add(p.source(), code, before.as_deref(), &p.roots.iter().map(|r| r.kind).collect::<Vec<_>>()),
+        Edit::Add { code, at } => add(p.source(), code, at, &p.roots.iter().map(|r| r.kind).collect::<Vec<_>>()),
         Edit::Remove { solid: id } => remove(p, id),
         Edit::Rename { solid: id, to } => {
             if let Some(s) = p.solid(id).filter(|s| !s.named && !is_call_value(s)) {

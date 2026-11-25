@@ -61,7 +61,7 @@ script_mod! {
             }
         }
         Num := Setting{
-            row := PropNumberRow{
+            row := FabNumberRow{
                 value := mod.widgets.FabTip{width: Fill text: ""
                     // The sheet gives every number field a taller minimum than a property row (and the row's
                     // own height is fixed): the field takes the row's height, so its text centres in it.

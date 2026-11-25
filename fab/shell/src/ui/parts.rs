@@ -404,7 +404,7 @@ script_mod! {
                     frame := ToolIcon{ a11y: {label: "Frame plate"} draw_icon +: { svg: crate_resource("self://resources/icons/fit.svg") } }
                 }
             }
-            pack_gap := PropNumberRow{
+            pack_gap := FabNumberRow{
                 height: 24
                 label +: {text: "Gap"}
                 value +: {num +: {a11y: {label: "Arrange gap"} min: 0.0 max: 0.0 step: 0.5 precision: 1 suffix: " mm"}}
@@ -632,70 +632,78 @@ script_mod! {
                             value +: {anchor := PropDropDown{width: Fill labels: ["Origin" "Centre" "Corner"] a11y: {label: "Position anchor"}}}
                         }
                         xy := PropStack{
-                            x := PropNumberRow{
+                            x := FabNumberRow{
                                 label +: {text: "Position X"}
                                 value +: {num +: {a11y: {label: "X"} min: -50.0 max: #(ORIGIN_FIELD_MAX) step: 0.5 snap: 5.0 precision: 1 suffix: " mm"}}
                             }
-                            y := PropNumberRow{
+                            y := FabNumberRow{
                                 label +: {text: "Y"}
                                 value +: {num +: {a11y: {label: "Y"} min: -50.0 max: #(ORIGIN_FIELD_MAX) step: 0.5 snap: 5.0 precision: 1 suffix: " mm"}}
                             }
                         }
                         rs := View{width: Fill height: Fit flow: Down spacing: theme.prop_row_gap
-                            rot := PropNumberRow{
+                            rot := FabNumberRow{
                                 label +: {text: "Turn"}
                                 value +: {num +: {a11y: {label: "Turn"} min: -360.0 max: 360.0 step: 1.0 snap: 15.0 precision: 0 suffix: "°"}}
                             }
-                            scale := PropNumberRow{
-                                label +: {text: "Scale X"}
-                                value +: {num +: {a11y: {label: "Scale X"} min: 1.0 max: 1000.0 step: 1.0 snap: 10.0 precision: 1 suffix: " %"}}
-                                trail +: {width: 26 lock := mod.widgets.FabIconCheck{ a11y: {label: "Keep proportions"} width: 24 height: 22 padding: Inset{left: 4 right: 4 top: 3 bottom: 3} draw_icon +: { svg: crate_resource("self://resources/icons/link.svg") } }}
-                            }
-                            scale_y := PropNumberRow{
-                                label +: {text: "Y"}
-                                value +: {num +: {a11y: {label: "Scale Y"} min: 1.0 max: 1000.0 step: 1.0 snap: 10.0 precision: 1 suffix: " %"}}
-                            }
-                            scale_z := PropNumberRow{
-                                label +: {text: "Z"}
-                                value +: {num +: {a11y: {label: "Scale Z"} min: 1.0 max: 1000.0 step: 1.0 snap: 10.0 precision: 1 suffix: " %"}}
+                            // One block, like Position's: the three fields share the lock's column and
+                            // move under their labels together.
+                            sxyz := PropStack{
+                                scale := FabNumberRow{
+                                    label +: {text: "Scale X"}
+                                    value +: {num +: {a11y: {label: "Scale X"} min: 1.0 max: 1000.0 step: 1.0 snap: 10.0 precision: 1 suffix: " %"}}
+                                    trail +: {width: 26 lock := mod.widgets.FabIconCheck{ a11y: {label: "Keep proportions"} width: 24 height: 22 padding: Inset{left: 4 right: 4 top: 3 bottom: 3} draw_icon +: { svg: crate_resource("self://resources/icons/link.svg") } }}
+                                }
+                                scale_y := FabNumberRow{
+                                    label +: {text: "Y"}
+                                    value +: {num +: {a11y: {label: "Scale Y"} min: 1.0 max: 1000.0 step: 1.0 snap: 10.0 precision: 1 suffix: " %"}}
+                                    trail +: {width: 26}
+                                }
+                                scale_z := FabNumberRow{
+                                    label +: {text: "Z"}
+                                    value +: {num +: {a11y: {label: "Scale Z"} min: 1.0 max: 1000.0 step: 1.0 snap: 10.0 precision: 1 suffix: " %"}}
+                                    trail +: {width: 26}
+                                }
                             }
                         }
-                        // The part's actions as a light strip; Delete keeps to the far end.
+                        // The part's actions as a light strip; Delete keeps to the far end. The other
+                        // actions wrap onto more lines when the panel narrows, so none drops off.
                         buttons := View{
                             width: Fill height: Fit flow: Right spacing: 2 margin: Inset{top: 4}
-                            align: Align{x: 0.0 y: 0.5}
-                            FabTip{text: "Drop to plate"
-                                drop := mod.widgets.FabActionButton{
-                                    a11y: {label: "Drop to plate"}
-                                    draw_icon +: {svg: crate_resource("self://resources/icons/drop.svg")}
+                            align: Align{x: 0.0 y: 0.0}
+                            View{width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 2
+                                FabTip{text: "Drop to plate"
+                                    drop := mod.widgets.FabActionButton{
+                                        a11y: {label: "Drop to plate"}
+                                        draw_icon +: {svg: crate_resource("self://resources/icons/drop.svg")}
+                                    }
+                                }
+                                FabTip{text: #(keymap::tooltip(Key::DuplicateLinked))
+                                    duplicate_linked := mod.widgets.FabActionButton{
+                                        a11y: {label: "Duplicate linked"}
+                                        draw_icon +: {svg: crate_resource("self://resources/icons/duplicate_linked.svg")}
+                                    }
+                                }
+                                FabTip{text: #(keymap::tooltip(Key::DuplicateCopy))
+                                    duplicate_copy := mod.widgets.FabActionButton{
+                                        a11y: {label: "Duplicate"}
+                                        draw_icon +: {svg: crate_resource("self://resources/icons/duplicate.svg")}
+                                    }
+                                }
+                                FabTip{text: "Frame in view"
+                                    frame := mod.widgets.FabActionButton{
+                                        a11y: {label: "Frame in view"}
+                                        draw_icon +: {svg: crate_resource("self://resources/icons/fit.svg")}
+                                    }
+                                }
+                                FabTip{text: "Make printable"
+                                    make_printable := mod.widgets.FabActionButton{
+                                        visible: false
+                                        a11y: {label: "Make printable"}
+                                        draw_icon +: {svg: crate_resource("self://resources/icons/cube.svg")}
+                                    }
                                 }
                             }
-                            FabTip{text: #(keymap::tooltip(Key::DuplicateLinked))
-                                duplicate_linked := mod.widgets.FabActionButton{
-                                    a11y: {label: "Duplicate linked"}
-                                    draw_icon +: {svg: crate_resource("self://resources/icons/duplicate_linked.svg")}
-                                }
-                            }
-                            FabTip{text: #(keymap::tooltip(Key::DuplicateCopy))
-                                duplicate_copy := mod.widgets.FabActionButton{
-                                    a11y: {label: "Duplicate"}
-                                    draw_icon +: {svg: crate_resource("self://resources/icons/duplicate.svg")}
-                                }
-                            }
-                            FabTip{text: "Frame in view"
-                                frame := mod.widgets.FabActionButton{
-                                    a11y: {label: "Frame in view"}
-                                    draw_icon +: {svg: crate_resource("self://resources/icons/fit.svg")}
-                                }
-                            }
-                            FabTip{text: "Make printable"
-                                make_printable := mod.widgets.FabActionButton{
-                                    visible: false
-                                    a11y: {label: "Make printable"}
-                                    draw_icon +: {svg: crate_resource("self://resources/icons/cube.svg")}
-                                }
-                            }
-                            View{width: Fill height: 1}
                             FabTip{text: "Delete"
                                 delete := mod.widgets.FabActionButton{
                                     a11y: {label: "Delete"}
@@ -2014,7 +2022,7 @@ impl Widget for FabPartPanel {
         let p = &state.plate.parts[index];
         let object = &p.object;
         let v = &self.view;
-        if v.radio_button(cx, ids!(body.transform.rs.scale.trail.lock)).clicked(actions) {
+        if v.radio_button(cx, ids!(body.transform.rs.sxyz.scale.trail.lock)).clicked(actions) {
             state.ui.scale_locked = !state.ui.scale_locked;
             crate::ui::redraw(cx, &[ids!(tab_part)]);
         }
@@ -2025,9 +2033,9 @@ impl Widget for FabPartPanel {
         let x = v.value_input(cx, ids!(body.transform.xy.x.value.num));
         let y = v.value_input(cx, ids!(body.transform.xy.y.value.num));
         let scales = [
-            v.value_input(cx, ids!(body.transform.rs.scale.value.num)),
-            v.value_input(cx, ids!(body.transform.rs.scale_y.value.num)),
-            v.value_input(cx, ids!(body.transform.rs.scale_z.value.num)),
+            v.value_input(cx, ids!(body.transform.rs.sxyz.scale.value.num)),
+            v.value_input(cx, ids!(body.transform.rs.sxyz.scale_y.value.num)),
+            v.value_input(cx, ids!(body.transform.rs.sxyz.scale_z.value.num)),
         ];
         // While a number scrubs, the part follows through the placement preview.
         let about = mm_to_world([o[0], o[1], p.min_mm[2]]);
@@ -2128,10 +2136,10 @@ impl Widget for FabPartPanel {
                 v.value_input(cx, ids!(body.transform.xy.x.value.num)).set_value(cx, self.shown_xy[0]);
                 v.value_input(cx, ids!(body.transform.xy.y.value.num)).set_value(cx, self.shown_xy[1]);
                 v.value_input(cx, ids!(body.transform.rs.rot.value.num)).set_value(cx, p.rotate);
-                v.value_input(cx, ids!(body.transform.rs.scale.value.num)).set_value(cx, p.scale[0] * 100.0);
-                v.value_input(cx, ids!(body.transform.rs.scale_y.value.num)).set_value(cx, p.scale[1] * 100.0);
-                v.value_input(cx, ids!(body.transform.rs.scale_z.value.num)).set_value(cx, p.scale[2] * 100.0);
-                let lock = v.radio_button(cx, ids!(body.transform.rs.scale.trail.lock));
+                v.value_input(cx, ids!(body.transform.rs.sxyz.scale.value.num)).set_value(cx, p.scale[0] * 100.0);
+                v.value_input(cx, ids!(body.transform.rs.sxyz.scale_y.value.num)).set_value(cx, p.scale[1] * 100.0);
+                v.value_input(cx, ids!(body.transform.rs.sxyz.scale_z.value.num)).set_value(cx, p.scale[2] * 100.0);
+                let lock = v.radio_button(cx, ids!(body.transform.rs.sxyz.scale.trail.lock));
                 if lock.active(cx) != state.ui.scale_locked {
                     lock.set_active(cx, state.ui.scale_locked, Animate::No);
                 }

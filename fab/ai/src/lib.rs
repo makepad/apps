@@ -165,6 +165,12 @@ pub fn manifest() -> ServiceManifest {
             Risk::Read,
         ))
         .with_tool(ToolDef::new(
+            "colour_mode",
+            "Read the plate viewport’s colour mode and its explanation. Supply a mode to select it for the app.",
+            schema(r#""mode":{"type":"string","enum":["model","material"]}"#, &[]),
+            Risk::Act,
+        ))
+        .with_tool(ToolDef::new(
             "force",
             "A part's force study as Design's Force view solves it (linear elastic, the part as it will print: walls, skins, infill, weak layers), the same numbers and words the view and the Force panel show. Its fixtures and loads as the script writes them, each with its region (area, centre, normal; model mm, model frame); all act together in one study. Then the safety factor against the printed material (margin included, its readings in `safety_factor_read`; none while the cell sizes disagree: `verdict` apart), the safety factor near the fixtures, thin features the cells cannot resolve, the largest von Mises and principal stress (MPa) and where, the largest movement (mm) and where, and the weakest point and its factor; `buckling`: the factor on all the loads at which the part bows out sideways (said only where the cell sizes agree, `factor` nil otherwise), found after the stresses on a job of its own (`state` running until then: call again), stale after an edit until the next study; `rows` are the panel's lines word for word, `status` its state line. Shows the Force view (it studies the selected part, else the one studied last, else the plate's first; `object` selects one) and answers once the study is up to date with the plate as it stands, so call it after an edit to read the new answer. Only in Design. Fixtures and loads are script statements: guide section force.",
             schema(r#""object":{"type":"string","description":"The plate part to study (its name as fab.inspect lists the placements); it is selected. Default: the part the Force view studies."}"#, &[]),
@@ -365,8 +371,8 @@ pub fn manifest() -> ServiceManifest {
         ))
         .with_tool(ToolDef::new(
             "render",
-            "Render the plate as image sheets for you to look at. Without arguments: eight views (four perspective volume views, front/side/near-top/underside). 'views' picks up to 8 by name (front, back, left, right, top, bottom, iso, iso_back, iso_left, iso_right, low, underside, or \"yaw,pitch\" degrees), 'object' shows one or more printed solids only. With one object, 'step' shows it as built at that step of its fab.tree history. 'focus' frames every view on a region: a box [[x y z] [x y z]] or a ball {at: [x y z] radius: r} in plate mm; a solid's name (\"doll/head\", or head) frames that solid wherever its object sits; {mark: 2} frames the person's mark; {object: \"doll/head\" at: [x y z] radius: r} or {object: .. box: [[..] [..]]} is in that solid's model frame. 'distance' (mm, 1 to 5000, camera to the middle of what it frames) and 'fov' (degrees, 5 to 120; default 42) set the camera; by default it fits what it frames. 'ortho': true draws every view in parallel projection at one scale, with a scale bar and a mm grid (the label gives a view's width in mm). 'colours': \"spools\" shows the loaded trays' colours, not the design's. The picture budget goes to the views asked: one view comes back about 1000 px square, two or four 500, eight 370; each sheet's label says its views' size. The answer's 'cameras' maps a view's pixel to a ray. Field parts are traced from their fields, so a close-up shows the true surface. 'supports': true draws the planned supports. 'test_print': a piece. Example, a head close-up: {object: \"doll/figure\" views: [\"35,-15\"] focus: {at: [150 160 95] radius: 25} fov: 30}.",
-            schema(r#""views":{"type":"array","items":{"type":"string"}},"object":{"description":"A printed part: its solid id (instance/solid) or its name from object(.., name:). Accepts a list of parts."},"step":{"type":"string","description":"A step id from fab.tree for the one object to render."},"test_print":{"description":"A test print's name, or a list: its piece alone, cut and closed, where it is on the model. While the Slicer slices test prints, a render with none of object, volume, spot and tubes shows those pieces on the bed, 'supports' too."},"on_bed":{"type":"boolean","description":"With test_print: where the pieces print."},"with_plate":{"type":"boolean","description":"With test_print: the whole plate, the piece's surface tinted."},"volume":{"description":"A print settings volume's name, or a list: the part's surface inside it comes out tinted."},"spot":{"description":"A row of the last fab.weak_spots, or a list: the part's surface there comes out tinted."},"tubes":{"type":"boolean","description":"The last fab.tubes list drawn on the part: each tube green lying flat to red standing, its axis past its ends, a ring in the layers' plane across it, and its name and angle written on the picture."},"focus":{"description":"What every view frames: [[x y z] [x y z]] or {at: [x y z], radius: mm} in plate mm; a solid's name (\"doll/head\"); or {object: solid, at: [x y z], radius: mm} / {object: solid, box: [[..] [..]]} in that solid's model frame."},"distance":{"type":"number","description":"mm from the camera to the middle of what it frames (1 to 5000); default: what fits."},"fov":{"type":"number","description":"Field of view, degrees (5 to 120); default 42."},"ortho":{"type":"boolean","description":"Parallel projection at one scale for every view, with a scale bar and a mm grid; default false."},"colours":{"type":"string","enum":["design","spools"],"description":"design (default): the model's own colours and paint; spools: the colours of the trays its print colours map to."},"supports":{"type":"boolean"},"marks":{"type":"boolean","description":"Draw the person's marks in the views (default true while there are marks); focus {mark: N} frames mark N."}"#, &[]),
+            "Render the plate as image sheets for you to look at. Without arguments: eight views (four perspective volume views, front/side/near-top/underside). 'views' picks up to 8 by name (front, back, left, right, top, bottom, iso, iso_back, iso_left, iso_right, low, underside, or \"yaw,pitch\" degrees), 'object' shows one or more printed solids only. With one object, 'step' shows it as built at that step of its fab.tree history. 'focus' frames every view on a region: a box [[x y z] [x y z]] or a ball {at: [x y z] radius: r} in plate mm; a solid's name (\"doll/head\", or head) frames that solid wherever its object sits; {mark: 2} frames the person's mark; {object: \"doll/head\" at: [x y z] radius: r} or {object: .. box: [[..] [..]]} is in that solid's model frame. 'distance' (mm, 1 to 5000, camera to the middle of what it frames) and 'fov' (degrees, 5 to 120; default 42) set the camera; by default it fits what it frames. 'ortho': true draws every view in parallel projection at one scale, with a scale bar and a mm grid (the label gives a view's width in mm). 'colours' selects model or material colours for this render. Omit it to use the live viewport mode. The picture budget goes to the views asked: one view comes back about 1000 px square, two or four 500, eight 370; each sheet's label says its views' size. The answer's 'cameras' maps a view's pixel to a ray. Field parts are traced from their fields, so a close-up shows the true surface. 'supports': true draws the planned supports. 'test_print': a piece. Example, a head close-up: {object: \"doll/figure\" views: [\"35,-15\"] focus: {at: [150 160 95] radius: 25} fov: 30}.",
+            schema(r#""views":{"type":"array","items":{"type":"string"}},"object":{"description":"A printed part: its solid id (instance/solid) or its name from object(.., name:). Accepts a list of parts."},"step":{"type":"string","description":"A step id from fab.tree for the one object to render."},"test_print":{"description":"A test print's name, or a list: its piece alone, cut and closed, where it is on the model. While the Slicer slices test prints, a render with none of object, volume, spot and tubes shows those pieces on the bed, 'supports' too."},"on_bed":{"type":"boolean","description":"With test_print: where the pieces print."},"with_plate":{"type":"boolean","description":"With test_print: the whole plate, the piece's surface tinted."},"volume":{"description":"A print settings volume's name, or a list: the part's surface inside it comes out tinted."},"spot":{"description":"A row of the last fab.weak_spots, or a list: the part's surface there comes out tinted."},"tubes":{"type":"boolean","description":"The last fab.tubes list drawn on the part: each tube green lying flat to red standing, its axis past its ends, a ring in the layers' plane across it, and its name and angle written on the picture."},"focus":{"description":"What every view frames: [[x y z] [x y z]] or {at: [x y z], radius: mm} in plate mm; a solid's name (\"doll/head\"); or {object: solid, at: [x y z], radius: mm} / {object: solid, box: [[..] [..]]} in that solid's model frame."},"distance":{"type":"number","description":"mm from the camera to the middle of what it frames (1 to 5000); default: what fits."},"fov":{"type":"number","description":"Field of view, degrees (5 to 120); default 42."},"ortho":{"type":"boolean","description":"Parallel projection at one scale for every view, with a scale bar and a mm grid; default false."},"colours":{"type":"string","enum":["model","material"],"description":"Use model or mapped spool colours for this render. Defaults to the live viewport mode."},"supports":{"type":"boolean"},"marks":{"type":"boolean","description":"Draw the person's marks in the views (default true while there are marks); focus {mark: N} frames mark N."}"#, &[]),
             Risk::Read,
         ))
         .with_tool(ToolDef::new(
@@ -731,6 +737,10 @@ pub(crate) fn frame_scale(m: &[[f64; 4]; 3]) -> f64 {
 /// solid frames its box on the plate, and one with an `object` is in that solid's model frame:
 /// `locate` says where a solid is.
 fn camera_arg(args: &Value, locate: &dyn Fn(&str) -> Result<Located, String>, mark_box: &dyn Fn(u32) -> Result<([f64; 3], [f64; 3]), String>) -> Result<Camera, String> {
+    camera_in_colours(args, fab_plate::ColourMode::Model, locate, mark_box)
+}
+
+fn camera_in_colours(args: &Value, live_colours: fab_plate::ColourMode, locate: &dyn Fn(&str) -> Result<Located, String>, mark_box: &dyn Fn(u32) -> Result<([f64; 3], [f64; 3]), String>) -> Result<Camera, String> {
     let number = |v: &Value| match v {
         Value::F64(f) if f.is_finite() => Some(*f),
         Value::Int(i) => Some(*i as f64),
@@ -812,11 +822,19 @@ fn camera_arg(args: &Value, locate: &dyn Fn(&str) -> Result<Located, String>, ma
             }
         }
     }
-    let colours = match args.get("colours").map(|v| v.as_str()) {
-        None => Colours::Design,
-        Some(Some("design")) => Colours::Design,
-        Some(Some("spools")) => Colours::Spools,
-        Some(_) => return Err("'colours' is \"design\" (the model's own colours, the default) or \"spools\" (the loaded trays' colours)".into()),
+    let requested = match args.get("colours") {
+        None => live_colours,
+        // Older saved tool calls used these spellings.
+        Some(v) if v.as_str() == Some("spools") => fab_plate::ColourMode::Material,
+        Some(v) if v.as_str() == Some("design") => fab_plate::ColourMode::Model,
+        Some(v) => v.as_str().and_then(fab_plate::ColourMode::from_key).ok_or(match live_colours {
+            fab_plate::ColourMode::Model => "'colours' takes 'model' (the model's own colours, the default) or 'material' (the mapped spools)",
+            fab_plate::ColourMode::Material => "'colours' takes 'model' (the model's own colours) or 'material' (the mapped spools, the default)",
+        })?,
+    };
+    let colours = match requested {
+        fab_plate::ColourMode::Model => Colours::Design,
+        fab_plate::ColourMode::Material => Colours::Spools,
     };
     Ok(Camera { focus, distance, fov, ortho, colours })
 }
@@ -2510,6 +2528,16 @@ impl Session {
         self.last.iter().chain(self.kept.iter().filter_map(|d| d.built.as_ref().map(|b| &b.1)))
     }
 
+    /// Set the display mode for future builds and recolour the one on the bed.
+    pub fn set_colour_view(&mut self, mode: fab_plate::ColourMode, linked: bool) -> Option<Arc<Evaluated>> {
+        self.eval.colour_mode = mode;
+        self.eval.printer_linked = linked;
+        let ev = self.last.as_mut()?;
+        if ev.colour_mode == mode && ev.printer_linked == linked { return None; }
+        Arc::make_mut(ev).set_colour_view(mode, linked);
+        Some(ev.clone())
+    }
+
     /// The app's colour mapping for the plate on the bed: its parts and paint take it without a
     /// rebuild, and its printability is checked again. None for the mapping it already shows (or
     /// with nothing built).
@@ -2750,7 +2778,10 @@ impl Session {
             built,
         };
         let shown = match reuse {
-            Some((c, ev, _)) => {
+            Some((c, mut ev, _)) => {
+                if ev.colour_mode != self.eval.colour_mode || ev.printer_linked != self.eval.printer_linked {
+                    Arc::make_mut(&mut ev).set_colour_view(self.eval.colour_mode, self.eval.printer_linked);
+                }
                 // in its own colours, as they were last mapped for it, not the plate's before it:
                 // the app maps this plate's next and sends the mapping only when it has moved
                 self.eval.mapped = ev.mapped.clone();
@@ -4244,7 +4275,7 @@ impl Session {
                     Ok(objects) => objects,
                     Err(e) => return Reply::err(e),
                 };
-                let camera = match camera_arg(args, &|name| self.locate(name), &|n| self.mark_box(n)) {
+                let camera = match camera_in_colours(args, self.eval.colour_mode, &|name| self.locate(name), &|n| self.mark_box(n)) {
                     Ok(camera) => camera,
                     Err(e) => return Reply::err(e),
                 };
@@ -4353,10 +4384,19 @@ impl Session {
                 };
                 let bytes = match format {
                     "stl" => stl::plate_to_stl(&ev.plate),
-                    _ => match threemf::plate_to_3mf(&ev.plate, &threemf::Info { title: self.model.name.clone(), designer: String::new() }) {
-                        Ok(b) => b,
-                        Err(e) => return Reply::err(e.to_string()),
-                    },
+                    _ => {
+                        let mut plate = std::borrow::Cow::Borrowed(&ev.plate);
+                        for (i, name) in ev.part_colors.iter().take(ev.plate.parts.len()).enumerate() {
+                            let rgb = fab_model::eval::shown_color(&ev.colors, &ev.mapped.inks, name);
+                            if plate.parts[i].color[..3] != rgb {
+                                plate.to_mut().parts[i].color[..3].copy_from_slice(&rgb);
+                            }
+                        }
+                        match threemf::plate_to_3mf(&plate, &threemf::Info { title: self.model.name.clone(), designer: String::new() }) {
+                            Ok(b) => b,
+                            Err(e) => return Reply::err(e.to_string()),
+                        }
+                    }
                 };
                 if let Some(dir) = path.parent() {
                     let _ = std::fs::create_dir_all(dir);
@@ -4390,7 +4430,15 @@ impl Session {
 #[cfg(test)]
 #[test]
 fn the_manifest_holds() {
-    manifest().validate().expect("the fab service's manifest");
+    let manifest = manifest();
+    manifest.validate().expect("the fab service's manifest");
+    for (tool, argument) in [("colour_mode", "mode"), ("render", "colours")] {
+        let definition = manifest.tools.iter().find(|t| t.name == tool).unwrap();
+        let schema = makepad_model::json::parse(definition.parameters.as_bytes()).unwrap();
+        let choices = schema.get("properties").unwrap().get(argument).unwrap().get("enum").unwrap().as_arr().unwrap();
+        assert_eq!(choices.iter().filter_map(Value::as_str).collect::<Vec<_>>(), ["model", "material"]);
+        assert!(schema.get("required").unwrap().as_arr().unwrap().iter().all(|v| v.as_str() != Some(argument)));
+    }
 }
 
 #[cfg(test)]

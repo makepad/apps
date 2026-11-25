@@ -311,8 +311,7 @@ fn paint_tools(p: &mut Option<Arc<PartPaint>>, tools: &HashMap<String, (u32, usi
     }
 }
 
-/// The colour a print colour shows: its material's (`inks`), unless it has an override, else
-/// its own default.
+/// The colour a print colour prints with as far as Fab knows. Pictures and print metadata use it.
 pub fn shown_color(colors: &[fab_plate::PrintColor], inks: &HashMap<String, [f32; 3]>, name: &str) -> [f32; 3] {
     match colors.iter().find(|c| c.name == name) {
         Some(c) => c.rgb.or_else(|| inks.get(name).copied()).unwrap_or(c.fallback),
@@ -320,12 +319,19 @@ pub fn shown_color(colors: &[fab_plate::PrintColor], inks: &HashMap<String, [f32
     }
 }
 
-/// The colour a print colour asks for in the design: its override, else its design colour, else
-/// its own default; what a render shows unless it is asked for the trays' colours.
+/// The model colour the person picked, falling back to the design colour and then its default.
 pub fn design_color(colors: &[fab_plate::PrintColor], name: &str) -> [f32; 3] {
     match colors.iter().find(|c| c.name == name) {
         Some(c) => c.rgb.or(c.design).unwrap_or(c.fallback),
         None => [0.8, 0.8, 0.78],
+    }
+}
+
+/// The colour the whole plate's selected view gives a print colour.
+pub fn display_color(colors: &[fab_plate::PrintColor], inks: &HashMap<String, [f32; 3]>, mode: fab_plate::ColourMode, name: &str) -> [f32; 3] {
+    match mode {
+        fab_plate::ColourMode::Model => design_color(colors, name),
+        fab_plate::ColourMode::Material => inks.get(name).copied().unwrap_or(fab_plate::UNMAPPED_RGB),
     }
 }
 
@@ -504,6 +510,9 @@ pub struct Evaluated {
     pub part_colors: Vec<String>,
     /// The material colours and job tools it was mapped with (`Evaluator::mapped`).
     pub mapped: Arc<Mapped>,
+    pub colour_mode: fab_plate::ColourMode,
+    /// An unlinked viewport can still have a saved loadout for print calculations.
+    pub printer_linked: bool,
     /// How its parts' display meshes show ([`View`]).
     pub view: View,
     /// Per placed part (printed, then excluded): the body its display mesh follows the view
@@ -724,7 +733,7 @@ impl PartPaint {
         if cut.is_empty() {
             return 0;
         }
-        let colors: Vec<(&[f32; 3], &Option<String>)> = self.colors.iter().map(|c| (&c.rgb, &c.color)).collect();
+        let colors: Vec<_> = self.colors.iter().map(|c| &c.color).collect();
         let text = format!("{:?}|{:?}|{:?}|{:?}", cut, colors, self.settings, self.to_printer);
         text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)) | 1
     }
@@ -776,7 +785,10 @@ impl PartPaint {
         use fab_paint_field::strokes::BRICK;
         use fab_paint_field::Changes;
         let same_frame = (0..3).all(|r| (0..4).all(|c| self.to_printer[r][c].to_bits() == old.to_printer[r][c].to_bits()));
-        if !same_frame || self.colors != old.colors || self.settings != old.settings {
+        fn assignments(c: &fab_plate::paint::PaintColor) -> (Option<&str>, Option<u32>, Option<usize>) {
+            (c.color.as_deref(), c.filament, c.nozzle)
+        }
+        if !same_frame || !self.colors.iter().map(assignments).eq(old.colors.iter().map(assignments)) || self.settings != old.settings {
             return None;
         }
         let (now, was) = (&self.program, &old.program);
@@ -1255,65 +1267,73 @@ impl Evaluated {
         analyse_plate(&self.machine, &self.plate, &self.fields, materials)
     }
 
-    /// Map the print colours anew (`Evaluator::mapped`): parts and paint show their material
-    /// colours where a colour has no override, and print with their tools. Nothing is rebuilt.
+    /// Update the printer mapping, including the tools that slice each named colour.
     pub fn set_mapped(&mut self, mapped: Arc<Mapped>) {
-        self.mapped = mapped.clone();
-        let colors = self.colors.clone();
-        self.recolor(&|name| shown_color(&colors, &mapped.inks, name));
+        self.mapped = mapped;
+        let tools = job_tools(&self.mapped, &self.colors, &self.plate.parts, &self.part_colors);
+        self.plate.map_colors(&self.part_colors, &|n| tools.get(n).copied());
+        for paint in self.paint.iter_mut().chain(&mut self.excluded_paint).flatten() {
+            for c in &mut Arc::make_mut(paint).colors {
+                c.map(&|n| tools.get(n).copied());
+            }
+        }
+        for p in self.plate.excluded.iter_mut().filter_map(|e| e.paint.as_mut()) {
+            for c in &mut Arc::make_mut(p).colors {
+                c.map(&|n| tools.get(n).copied());
+            }
+        }
+        self.recolor();
     }
 
-    /// The plate in its design colours ([`design_color`]), not the trays': what a render shows of
-    /// the paint and the parts. Their tools stay as mapped.
-    pub fn in_design_colors(&self) -> Evaluated {
+    pub fn set_colour_mode(&mut self, mode: fab_plate::ColourMode) {
+        self.set_colour_view(mode, self.printer_linked);
+    }
+
+    pub fn set_colour_view(&mut self, mode: fab_plate::ColourMode, linked: bool) {
+        if self.colour_mode != mode || self.printer_linked != linked {
+            self.colour_mode = mode;
+            self.printer_linked = linked;
+            self.recolor();
+        }
+    }
+
+    pub fn in_colours(&self, mode: fab_plate::ColourMode) -> Self {
         let mut ev = self.clone();
-        let colors = self.colors.clone();
-        ev.recolor(&|name| design_color(&colors, name));
+        ev.set_colour_mode(mode);
         ev
     }
 
-    /// Parts and paint shown in `shown`'s colour for each print colour, printed with the tools
-    /// of the mapping.
-    fn recolor(&mut self, shown: &dyn Fn(&str) -> [f32; 3]) {
-        let tools = job_tools(&self.mapped, &self.colors, &self.plate.parts, &self.part_colors);
-        let n = self.plate.parts.len();
-        for i in 0..n + self.plate.excluded.len() {
-            let Some(name) = self.part_colors.get(i) else { break };
+    fn recolor(&mut self) {
+        let empty = HashMap::new();
+        let inks = if self.printer_linked { &self.mapped.inks } else { &empty };
+        let shown = |name: &str| display_color(&self.colors, inks, self.colour_mode, name);
+        let parts = self.plate.parts.iter_mut().map(|p| (p, None))
+            .chain(self.plate.excluded.iter_mut().map(|e| (&mut e.part, e.paint.as_mut())));
+        let paints = self.paint.iter_mut().chain(&mut self.excluded_paint);
+        for (((part, excluded), paint), name) in parts.zip(paints).zip(&self.part_colors) {
             let own = shown(name);
-            let recolor = |colors: &mut Vec<fab_plate::paint::PaintColor>| {
-                for (k, c) in colors.iter_mut().enumerate() {
-                    c.rgb = if k == 0 { own } else { c.color.as_deref().map_or(own, shown) };
-                    c.map(&|n| tools.get(n).copied());
+            part.color[..3].copy_from_slice(&own);
+            let recolor = |colors: &mut [fab_plate::paint::PaintColor]| {
+                for c in colors {
+                    c.rgb = c.color.as_deref().map_or(own, &shown);
                 }
             };
-            if i < n {
-                let part = &mut self.plate.parts[i];
-                part.color = [own[0], own[1], own[2], 1.0];
-                if let Some(Some(p)) = self.paint.get_mut(i) {
-                    let mut q = (**p).clone();
-                    recolor(&mut q.colors);
-                    if let Some(sp) = &mut part.paint {
-                        sp.colors = q.colors.clone();
-                        sp.key = q.key();
+            if let Some(p) = paint {
+                let p = Arc::make_mut(p);
+                recolor(&mut p.colors);
+                if let Some((_, palette)) = &mut p.seen {
+                    for (entry, c) in palette.iter_mut().zip(&p.colors) {
+                        *entry = c.rgb;
                     }
-                    *p = Arc::new(q);
-                }
-            } else {
-                let ex = &mut self.plate.excluded[i - n];
-                ex.part.color = [own[0], own[1], own[2], 1.0];
-                if let Some(p) = &mut ex.paint {
-                    let mut q = (**p).clone();
-                    recolor(&mut q.colors);
-                    *p = Arc::new(q);
-                }
-                if let Some(Some(p)) = self.excluded_paint.get_mut(i - n) {
-                    let mut q = (**p).clone();
-                    recolor(&mut q.colors);
-                    *p = Arc::new(q);
                 }
             }
+            if let Some(sp) = &mut part.paint {
+                recolor(&mut sp.colors);
+            }
+            if let Some(p) = excluded {
+                recolor(&mut Arc::make_mut(p).colors);
+            }
         }
-        self.plate.map_colors(&self.part_colors, &|n| tools.get(n).copied());
     }
 
     /// The print colour of a placed part (printed, then excluded).
@@ -1606,6 +1626,9 @@ pub struct Evaluator {
     /// The print colours on the printer (material colours, job tools), from the app's
     /// colour mapping.
     pub mapped: Arc<Mapped>,
+    pub colour_mode: fab_plate::ColourMode,
+    /// An unlinked viewport can still have a saved loadout for print calculations.
+    pub printer_linked: bool,
     /// The calibrated filament sets kept ([`crate::colour_sets`]): what pictures print with.
     pub calibrated: Arc<crate::colour_sets::Sets>,
     /// A live drag's draft: that instance's SDF fields and shell cavities mesh at this many
@@ -2063,7 +2086,7 @@ const IDENTITY3: [[f64; 4]; 3] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0
 impl Evaluator {
     pub fn new(machine: Machine) -> Evaluator {
         let graph = makepad_csg_graph::Evaluator::with_brep(makepad_csg_brep_model::engine());
-        Evaluator { memory_guard: None, machine, profile: Default::default(), materials: Default::default(), mapped: Default::default(), calibrated: Default::default(), draft: None, mesh_fields: false, picture: false, patterns_wait: true, evaluations: 0, gate: None, print_chord: default_print_chord(), rim: Rim::default(), view: View { chord: graph.brep_chord, meshes: false }, graph, last: None, last_parts: Vec::new(), generated: Default::default(), complete: false, evaluated: None }
+        Evaluator { memory_guard: None, machine, profile: Default::default(), materials: Default::default(), mapped: Default::default(), colour_mode: Default::default(), printer_linked: true, calibrated: Default::default(), draft: None, mesh_fields: false, picture: false, patterns_wait: true, evaluations: 0, gate: None, print_chord: default_print_chord(), rim: Rim::default(), view: View { chord: graph.brep_chord, meshes: false }, graph, last: None, last_parts: Vec::new(), generated: Default::default(), complete: false, evaluated: None }
     }
 
     /// A solid of the last evaluated project (`instance/solid`) as a model-frame mesh.
@@ -2415,6 +2438,8 @@ impl Evaluator {
         let mut part_colors: Vec<String> = Vec::new();
         let mapped = self.mapped.clone();
         let inks = &mapped.inks;
+        let empty = HashMap::new();
+        let view_inks = if self.printer_linked { inks } else { &empty };
         // The build's steps on the job it works for ([`Steps`]); deep code (the B-rep kernel)
         // reports inside the step it runs in.
         let mut steps = Steps::new(c, self.gate.take(), cancelled);
@@ -2553,7 +2578,7 @@ impl Evaluator {
                         FIRST_COLOUR.into()
                     }
                 };
-                let (mut part, rm) = self.part(&id, &label, placed, shown_color(&colors, inks, &color), m.as_deref(), printer_box, &mut warnings);
+                let (mut part, rm) = self.part(&id, &label, placed, display_color(&colors, view_inks, self.colour_mode, &color), m.as_deref(), printer_box, &mut warnings);
                 // Reading optics costs O(1) per solid. Each emitted body carries its own record,
                 // including an insert; an object list does not share its first body's optics.
                 part.optics = p.solids[placed.solid].optics.map(|o| fab_plate::Optics {
@@ -2740,7 +2765,7 @@ impl Evaluator {
             .collect();
         // What each part's paint prints with, before the layout places it.
         let mut picture_errors = Vec::new();
-        let plans: Vec<Option<PaintPlan>> = parts
+        let mut plans: Vec<Option<PaintPlan>> = parts
             .iter()
             .zip(&part_src)
             .map(|(part, (ii, s))| {
@@ -2791,12 +2816,20 @@ impl Evaluator {
                 let colors: Vec<fab_plate::paint::PaintColor> = std::iter::once(own)
                     .chain(op.palette.iter().map(|w| {
                         let name = swatch_color(&placed.paint, w, &mut colors);
-                        fab_plate::paint::PaintColor { rgb: shown_color(&colors, inks, &name), color: Some(name), filament: None, nozzle: None }
+                        fab_plate::paint::PaintColor { rgb: display_color(&colors, view_inks, self.colour_mode, &name), color: Some(name), filament: None, nozzle: None }
                     }))
                     .collect();
                 Some(PaintPlan { op, pictures, colors })
             })
             .collect();
+        // All swatches are known now, including a design colour first supplied by another part.
+        for ((part, name), plan) in parts.iter_mut().zip(&part_colors).zip(&mut plans) {
+            let own = display_color(&colors, view_inks, self.colour_mode, name);
+            part.color[..3].copy_from_slice(&own);
+            if let Some(plan) = plan {
+                plan.colors[0].rgb = own;
+            }
+        }
         // Each object stands where every nozzle its colours print with reaches.
         let nozzles = object_nozzles(&plans, &part_colors, &printed, &attached, &part_group, &colors, &mapped);
         let (model_to_plate, frames, in_part, rest_gaps, unplaced) = layout(&self.machine, &self.rim, by_object, gap, &mut parts, &mut render, &placements, &part_group, &nozzles, &part_fields, &part_rests, &part_solids, &attached, layer_height(&c.settings), &mut |shape, key, m| extent_of(shape, key, m));
@@ -3138,6 +3171,8 @@ impl Evaluator {
             colors,
             part_colors,
             mapped: self.mapped.clone(),
+            colour_mode: self.colour_mode,
+            printer_linked: self.printer_linked,
             taken: self.taken(c),
             drifted: Vec::new(),
             lost: Vec::new(),
@@ -4469,7 +4504,7 @@ mod paint_change_tests {
     /// A paint stroke drawn on a strokes layer changes the paint only near it: outside the
     /// heights [`PartPaint::changed_since`] gives, every sample (slot and distance) is the old
     /// paint's.
-    /// A recoloured slot changes it anywhere.
+    /// A display recolour preserves the sliced regions.
     #[test]
     fn a_paint_stroke_changes_the_paint_near_it_only() {
         let mut log = Strokes::new();
@@ -4499,7 +4534,7 @@ mod paint_change_tests {
             }
         }
         assert!(outside > 10_000, "{outside} samples outside the change");
-        assert!(paint(&log, 0.5).changed_since(&new).is_none(), "a recoloured slot repaints anywhere");
+        assert_eq!(paint(&log, 0.5).changed_since(&new), Some(Vec::new()), "display RGB changes no printed region");
     }
 
     /// A pattern grown anew in a boxed region (another seed) changes the paint only in that box:
@@ -4736,6 +4771,8 @@ impl Evaluated {
             colors: self.colors.clone(),
             part_colors,
             mapped: self.mapped.clone(),
+            colour_mode: self.colour_mode,
+            printer_linked: self.printer_linked,
             view: self.view,
             shapes: vec![None; n],
             viewed: vec![false; n],

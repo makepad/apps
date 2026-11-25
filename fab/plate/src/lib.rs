@@ -21,6 +21,41 @@ pub mod threemf;
 
 pub use settings::*;
 
+/// How the plate displays its print colours.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ColourMode {
+    #[default]
+    Model,
+    Material,
+}
+
+impl ColourMode {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Model => "model",
+            Self::Material => "material",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key.trim() {
+            "model" => Some(Self::Model),
+            "material" => Some(Self::Material),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Model => "Model colours",
+            Self::Material => "Material colours",
+        }
+    }
+}
+
+/// The viewport's missing spool colour, sRGB #e04040 in linear light.
+pub const UNMAPPED_RGB: [f32; 3] = [0.7454042, 0.05126946, 0.05126946];
+
 /// An indexed triangle mesh in millimetres. Triangles wind counter-clockwise
 /// seen from outside (outward normals by the right-hand rule).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -332,10 +367,9 @@ pub struct Part {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PrintColor {
     pub name: String,
-    /// The design colour (linear RGB) when it is set apart from the material's (an override);
-    /// `None`: the colour of the material it maps to.
+    /// The model colour the person picked (linear RGB).
     pub rgb: Option<[f32; 3]>,
-    /// The colour shown when it has no override and no mapped material reports one.
+    /// Its default model colour when neither a picked nor a design colour is known.
     pub fallback: [f32; 3],
     /// The colour the design asks for without an override (the albedo of a painted material
     /// that prints as it): what picks its tray. `None`: any colour of the material type.

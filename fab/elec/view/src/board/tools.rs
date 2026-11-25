@@ -5,7 +5,7 @@
 //!
 //! - Modes: Select (V); Route a track (X) draws copper from a pad or a track's end (a press on
 //!   anything else starts nothing); Via places a via where it is clicked, on the net of the copper
-//!   there (a drag under it is Select's); Zone, Outline, Keepout and Cutout drag rectangles; Measure drags a ruler
+//!   there (a drag under it is Select's); Zone, Outline, Keepout and Cutout drag rectangles or click polygon vertices; Measure drags a ruler
 //!   between two points.
 //! - Routing, acting at once: Route all, Route selected (the selection's unrouted nets), Clear routes
 //!   (`plan::clear_routes`), and the route method (Straight, the grid router's tracks at 45 degree
@@ -67,6 +67,12 @@ pub enum BoardTool {
     Cutout,
     /// A ruler between two points.
     Measure,
+}
+
+impl BoardTool {
+    pub(super) fn draws_shape(self) -> bool {
+        matches!(self, Self::Zone | Self::Outline | Self::Keepout | Self::Cutout)
+    }
 }
 
 /// The Board pane's armed tool.

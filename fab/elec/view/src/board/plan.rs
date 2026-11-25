@@ -455,20 +455,17 @@ pub fn cutout(design: &Design, unit: BoardId, contour: &[P], name: &str) -> Resu
     Ok(Plan { ops: vec![DesignOp::Board { unit, op: BoardOp::Add(Item::Cutout(item)) }], label })
 }
 
-/// The Zone tool's drag: a copper zone over the rectangle `area` on `layer`, of `net` (the copper
-/// where the drag started) or else the circuit's ground. One `BoardOp::Add`, below every zone it
+/// The Zone tool's rectangle or polygon on `layer`, of `net` (the copper at its first press)
+/// or else the circuit's ground. One `BoardOp::Add`, below every zone it
 /// overlaps (priority 0). `Err` is the chip text.
-pub fn zone(design: &Design, unit: BoardId, area: BBox, net: Option<NetId>, layer: LayerId) -> Result<Plan, String> {
+pub fn zone(design: &Design, unit: BoardId, points: &[P], net: Option<NetId>, layer: LayerId) -> Result<Plan, String> {
     let board = design.unit(unit).and_then(|unit| unit.board.as_ref()).ok_or_else(|| "no board here".to_owned())?;
     let layer_name = layer.name();
     if !board.copper_set().has(layer) {
         return Err(format!("{layer_name} is not a copper layer: draw zones on copper"));
     }
-    let shape = PolySet::rect(area);
-    if shape.is_empty() {
-        return Err("drag a rectangle: a zone needs some area".to_owned());
-    }
-    let net = net.or_else(|| ground_net(design, unit)).ok_or_else(|| "no net for the zone: start the drag on copper, or give the circuit a ground net".to_owned())?;
+    let shape = PolySet::from_ring_nonzero(drawn_ring(points)?);
+    let net = net.or_else(|| ground_net(design, unit)).ok_or_else(|| "no net for the zone: start on copper, or give the circuit a ground net".to_owned())?;
     let name = net_name(board, net);
     let zone = Zone {
         id: ItemId(board.next_item),

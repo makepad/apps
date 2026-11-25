@@ -242,13 +242,72 @@ object(bracket)
     // ---- a committed edit that keeps the step's id keeps it shown, in its new words ----
     app.locator(Selector::role(Role::ListItem).name(second)).select();
     wait_name(&app, "Showing step 2 of 3");
+    let before = head_of(&text(&call(&app, "inspect", r#"{"program":false}"#).expect("inspect")));
+    app.press_key(KeyCode::ReturnKey);
+    wait_name(&app, "Editing step 2 of 3: Round 2 mm · Esc: done");
+    let radius = Selector::role(Role::SpinButton).name("Radius");
+    let controls = app.widget_snapshot().nodes();
+    let radii: Vec<_> = controls.iter().filter(|w| w.visible() && w.node.role == Role::SpinButton && w.node.name == "Radius").collect();
+    assert_eq!(radii.len(), 1, "only the round's radius is shown");
+    assert_eq!(radii[0].node.range.unwrap().now, 2.0, "the 4 mm hole's radius is filtered out");
+    app.locator(radius.clone()).set_value(3);
+    wait_name(&app, "Step 2 of 3: Round 3 mm, eased,");
+    wait_name(&app, "Editing step 2 of 3: Round 3 mm · Esc: done");
+    wait_name(&app, "Showing step 2 of 3");
+    let after = head_of(&text(&call(&app, "inspect", r#"{"program":false}"#).expect("inspect")));
+    let generation = |head: &str| fab_model::Head::parse(head).unwrap().0;
+    assert_eq!(generation(&after), generation(&before) + 1, "the radius edit committed once");
+    app.press_key(KeyCode::Escape);
+    let hole = Selector::role(Role::DisclosureButton).name("Hole");
+    app.locator(hole).wait_visible().expand();
+    wait_poll(&app, || {
+        let nodes = app.widget_snapshot().nodes();
+        nodes.iter().any(|w| w.node.role == Role::SpinButton && w.node.name == "Radius" && w.node.range.is_some_and(|r| r.now == 4.0))
+            .then_some(()).ok_or_else(|| "Esc should restore the hole's 4 mm radius row".to_string())
+    });
+    app.locator(Selector::id("undo").nth(0)).press();
+    wait_name(&app, "Step 2 of 3: Round 2 mm, eased,");
+    assert_eq!(fab_model::Head::parse(&head_of(&text(&call(&app, "inspect", "{}").unwrap()))).unwrap().1,
+        fab_model::Head::parse(&before).unwrap().1, "one undo restores the exact pre-edit document");
+
+    // A code edit can keep the step and connect its radius to a later cutter.
     let code = script(&inspect(&app)).field("source").and_then(|f| f.value.string()).expect("the script source").to_string();
-    let rounder = code.replace("fillet(base, 2mm)", "fillet(base, 3mm)");
+    let rounder = code.replace("let eased = m.brep.fillet(base, 2mm)", "let r = param(3mm, min: 1mm, max: 4mm, label: \"Round radius\")\nlet eased = m.brep.fillet(base, r)")
+        .replace("height: 50mm", "height: (4mm - r) * 50");
     assert_ne!(rounder, code, "the round's radius is in the code: {code}");
     retype(&app, &rounder);
     let (renamed, _) = wait_poll(&app, || step_chips(&app).into_iter().find(|(name, _)| name.starts_with("Step 2 of 3: Round 3 mm")).ok_or_else(|| format!("the chip does not say 3 mm yet: {:?}", step_chips(&app))));
     assert!(renamed.contains(", eased,"), "the step is the same solid: {renamed}");
     wait_name(&app, "Showing step 2 of 3");
+    app.locator(Selector::role(Role::ListItem).name(renamed)).select();
+    app.press_key(KeyCode::ReturnKey);
+    wait_name(&app, "Editing step 2 of 3: Round 3 mm");
+    let round_radius = Selector::role(Role::SpinButton).name("Round radius");
+    let before = head_of(&text(&call(&app, "inspect", "{}").unwrap()));
+    // The round itself fits at 4 mm. Its cut's cylinder now has zero height.
+    app.locator(round_radius.clone()).wait_visible().set_value(4);
+    wait_poll(&app, || step_chips(&app).into_iter().find(|(name, _)| name.starts_with("Step 3 of 3: Cut") && name.contains("breaks: "))
+        .ok_or_else(|| format!("the downstream cut should name its failure: {:?}", step_chips(&app))));
+    wait_name(&app, "Round 4 mm would break step 3 (Cut, bracket):");
+    assert_eq!(head_of(&text(&call(&app, "inspect", "{}").unwrap())), before, "a refused typed value adds no undo step");
+    app.locator(round_radius.clone()).set_value(2);
+    wait_name(&app, "Editing step 2 of 3: Round 2 mm");
+    assert!(!step_chip(&app, 3, 3).0.contains("breaks: "), "a good commit clears the cut's failure");
+
+    // Drag to the same failure. Only releasing it commits the greatest buildable tenth.
+    let row = app.locator(round_radius);
+    let width = row.snapshot().node.bounds.w as f64;
+    let before = head_of(&text(&call(&app, "inspect", "{}").unwrap()));
+    let mut drag = row.press_and_drag();
+    drag.move_by(width, 0.0);
+    wait_name(&app, "Showing step 2 of 3");
+    assert_eq!(head_of(&text(&call(&app, "inspect", "{}").unwrap())), before, "the live drag adds no history");
+    drag.release();
+    wait_name(&app, "Round held at 3.9 mm: 4 mm would break step 3 (Cut, bracket):");
+    wait_name(&app, "Editing step 2 of 3: Round 3.9 mm");
+    assert!(step_chip(&app, 3, 3).0.contains("breaks: "), "the failure mark survives the held value's plate refresh");
+    app.press_key(KeyCode::Escape);
+    wait_poll(&app, || (!step_chip(&app, 3, 3).0.contains("breaks: ")).then_some(()).ok_or_else(|| "Esc should clear the held value's failure mark".to_string()));
 }
 
 /// The app main thread's CPU budget per wait; the runtime also detects idle hangs.

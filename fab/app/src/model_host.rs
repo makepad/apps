@@ -85,7 +85,7 @@ pub enum Job {
     /// Move parts as one undo step (a headset grab, a desktop move).
     Place { id: u64, moves: Vec<fab_ai::PartMove> },
     /// Set a parameter as one undo step (the part panel, a shape handle, the headset).
-    Param { id: u64, key: String, value: PValue, fallback: Option<(PValue, usize)>, asked: std::time::Instant },
+    Param { id: u64, key: String, value: PValue, fallback: Option<(PValue, usize)>, step: Option<String>, asked: std::time::Instant },
     Link { id: u64, key: String, code: String },
     /// Evaluate a live parameter or source preview, committing nothing. `since` is the count
     /// of `stops` when it was asked: a stop after it ends the build.
@@ -2670,9 +2670,9 @@ impl HostState {
                 source_problem = problem;
                 (id, reply)
             }
-            Job::Param { id, key, value, fallback, asked } => {
+            Job::Param { id, key, value, fallback, step, asked } => {
                 let started = std::time::Instant::now();
-                let mut reply = session.set_param(&key, &value);
+                let mut reply = session.set_param_at_step(&key, &value, step.as_deref());
                 // a lost selector is no cap: its draft shows and a pick names the selector again
                 if !reply.ok && !crate::picks::lost_failure(&reply.text) {
                     if let Some((good, decimals)) = fallback {
@@ -2692,7 +2692,7 @@ impl HostState {
                         } else {
                             good
                         };
-                        let again = session.set_param(&key, &best);
+                        let again = session.set_param_at_step(&key, &best, step.as_deref());
                         if again.ok {
                             capped = Some((best, why));
                             reply = again;
@@ -3265,9 +3265,9 @@ impl ModelHost {
     }
 
     /// Set a parameter as one undo step; the answer comes back as `HostAction::Done`.
-    pub fn set_param(&mut self, key: &str, value: PValue, fallback: Option<(PValue, usize)>) -> u64 {
+    pub fn set_param(&mut self, key: &str, value: PValue, fallback: Option<(PValue, usize)>, step: Option<String>) -> u64 {
         let id = self.reserve_call_id();
-        self.queue(Job::Param { id, key: key.to_string(), value, fallback, asked: std::time::Instant::now() });
+        self.queue(Job::Param { id, key: key.to_string(), value, fallback, step, asked: std::time::Instant::now() });
         id
     }
 
@@ -4347,7 +4347,7 @@ mod person_first {
         vec![
             Job::Place { id: 0, moves: Vec::new() },
             Job::Edit { id: 0, edits: Vec::new() },
-            Job::Param { id: 0, key: "height".into(), value: PValue::Num(1.0), fallback: None, asked: Instant::now() },
+            Job::Param { id: 0, key: "height".into(), value: PValue::Num(1.0), fallback: None, step: None, asked: Instant::now() },
             Job::Link { id: 0, key: "post.radius".into(), code: "wall * 2".into() },
             Job::Source { id: 0, file: "part.cad.splash".into(), text: String::new(), param: None },
             Job::Call { id: 0, tool: "script".into(), args: Value::Null },

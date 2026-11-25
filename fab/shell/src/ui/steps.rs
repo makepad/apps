@@ -42,6 +42,8 @@ pub struct StepChip {
     pub drift: Option<String>,
     /// Its draft statement lost its selector.
     pub lost: Option<String>,
+    /// Why the last attempted step edit could not build this step.
+    pub broken: Option<String>,
 }
 
 /// What the strip shows. The app fills it on each commit and selection change; chips are
@@ -55,6 +57,8 @@ pub struct StepsState {
     pub chips: Vec<StepChip>,
     /// The chip the person marked; none: at the end, the whole part.
     pub marker: Option<usize>,
+    /// The marked step whose parameter rows are being edited.
+    pub editing: Option<usize>,
     /// The chip whose preview is being built.
     pub busy: Option<usize>,
     /// The chip whose preview the view shows.
@@ -68,6 +72,8 @@ pub struct StepsState {
 pub enum StepsAction {
     /// Preview chip `i`; none goes back to the end (the whole part).
     Show(Option<usize>),
+    /// Edit this chip's values, or finish editing the marked step.
+    Edit(Option<usize>),
     /// The pointer is over badge `.1` of chip `.0`: its first operand lights up in the view.
     HoverBadge(Option<(usize, usize)>),
 }
@@ -157,6 +163,9 @@ pub fn chip_name(c: &StepChip, of: usize) -> String {
     for b in &c.badges {
         name.push_str(&format!(", {b}"));
     }
+    if let Some(why) = &c.broken {
+        name.push_str(&format!(", breaks: {why}"));
+    }
     name
 }
 
@@ -178,6 +187,9 @@ fn chip_tip(c: &StepChip) -> String {
     }
     if c.off {
         tip.push_str(" · bypassed");
+    }
+    if let Some(why) = &c.broken {
+        tip.push_str(&format!(" · breaks: {why}"));
     }
     tip
 }
@@ -242,6 +254,7 @@ struct Hit1 {
 #[derive(Clone, Copy, PartialEq)]
 enum Over {
     Chip(usize),
+    Edit(usize),
     Previous,
     Next,
     ScrollBack,
@@ -313,6 +326,8 @@ pub struct FabStepsPanel {
     #[rust]
     buttons: [Rect; 4],
     #[rust]
+    pencil: Option<Rect>,
+    #[rust]
     rect: Rect,
     /// The state as last drawn, for the a11y tree and the keys.
     #[rust]
@@ -365,9 +380,9 @@ impl FabStepsPanel {
     fn over(&self, abs: DVec2) -> Option<Over> {
         let tier = self.form?;
         if tier == Tier::Stepper {
-            return if self.buttons[0].contains(abs) { Some(Over::Previous) } else if self.buttons[1].contains(abs) { Some(Over::Next) } else { None };
-        }
-        if tier == Tier::Icons {
+            if self.buttons[0].contains(abs) { return Some(Over::Previous); }
+            if self.buttons[1].contains(abs) { return Some(Over::Next); }
+        } else if tier == Tier::Icons {
             if self.buttons[2].contains(abs) {
                 return Some(Over::ScrollBack);
             }
@@ -375,7 +390,15 @@ impl FabStepsPanel {
                 return Some(Over::ScrollForward);
             }
         }
+        if self.pencil.is_some_and(|r| r.contains(abs)) {
+            return Some(Over::Edit(position(self.seen.marker, self.seen.chips.len())));
+        }
         self.hits.iter().position(|h| h.rect != self.rect && h.rect.contains(abs)).map(Over::Chip)
+    }
+
+    fn draw_pencil(&mut self, cx: &mut Cx2d, rect: Rect) {
+        self.draw_note.draw_abs(cx, dvec2(rect.pos.x + 2.0, rect.pos.y + 3.0), "✎");
+        self.pencil = Some(rect);
     }
 
     fn show(&mut self, cx: &mut Cx, to: Option<usize>) {
@@ -399,10 +422,11 @@ impl Widget for FabStepsPanel {
                 bounds: makepad_platform::a11y::semantic_rect(self.hits.get(n).map_or(self.rect, |h| h.rect)),
                 pos_in_set: n as u32 + 1,
                 set_size: of as u32,
-                actions: a11y_tree::Actions::PRESS | a11y_tree::Actions::SELECT,
+                actions: a11y_tree::Actions::PRESS | a11y_tree::Actions::SELECT | a11y_tree::Actions::CUSTOM,
+                custom_actions: vec!["edit".into()],
                 ..Default::default()
             };
-            if self.seen.shown.map_or(n + 1 == of, |shown| shown == n) {
+            if self.seen.editing.or(self.seen.shown).map_or(n + 1 == of, |shown| shown == n) {
                 node.states.set(a11y_tree::States::SELECTED, true);
             }
             makepad_platform::a11y::set_string(&mut node.name, &chip_name(chip, of));
@@ -424,11 +448,17 @@ impl Widget for FabStepsPanel {
 
     fn handle_action(&mut self, cx: &mut Cx, request: &a11y_tree::ActionRequest, _scope: &mut Scope) -> a11y_tree::ActionResult {
         use a11y_tree::{ActionResult, Actions};
+        let Some(key) = cx.a11y.action_part_key(request.node) else { return ActionResult::Unhandled };
+        let len = self.seen.chips.len();
+        if request.action == Actions::CUSTOM && (1..=len as u64).contains(&key)
+            && matches!(&request.arg, a11y_tree::ActionArg::Custom(name) if name == "edit") {
+            cx.set_key_focus(self.area);
+            cx.action(StepsAction::Edit(Some(key as usize - 1)));
+            return ActionResult::Handled;
+        }
         if request.action != Actions::PRESS && request.action != Actions::SELECT {
             return ActionResult::Unhandled;
         }
-        let Some(key) = cx.a11y.action_part_key(request.node) else { return ActionResult::Unhandled };
-        let len = self.seen.chips.len();
         let to = match key {
             PREVIOUS_KEY => step(self.seen.marker, len, -1),
             NEXT_KEY => step(self.seen.marker, len, 1),
@@ -454,7 +484,7 @@ impl Widget for FabStepsPanel {
         match event.hits(cx, self.area) {
             Hit::FingerHoverIn(fe) | Hit::FingerHoverOver(fe) => {
                 let over = self.over(fe.abs);
-                let chip = match over { Some(Over::Chip(i)) => Some(i), _ => None };
+                let chip = match over { Some(Over::Chip(i) | Over::Edit(i)) => Some(i), _ => None };
                 if over.is_some() { cx.set_cursor(MouseCursor::Hand); }
                 let badge = chip.and_then(|i| self.hits[i].badges.iter().position(|b| b.contains(fe.abs)).map(|b| (i, b)));
                 if chip != self.hover {
@@ -483,6 +513,8 @@ impl Widget for FabStepsPanel {
             Hit::FingerDown(fe) if fe.device.is_primary_hit() => {
                 cx.set_key_focus(self.area);
                 match self.over(fe.abs) {
+                    Some(Over::Edit(i)) => cx.action(StepsAction::Edit(Some(i))),
+                    Some(Over::Chip(i)) if fe.tap_count == 2 => cx.action(StepsAction::Edit(Some(i))),
                     Some(Over::Chip(i)) => {
                         self.pressed = true;
                         self.scrub = Some(i);
@@ -515,6 +547,14 @@ impl Widget for FabStepsPanel {
             }
             Hit::KeyDown(k) if len > 0 => {
                 let to = match k.key_code {
+                    KeyCode::ReturnKey => {
+                        cx.action(StepsAction::Edit(Some(position(self.seen.marker, len))));
+                        None
+                    }
+                    KeyCode::Escape if self.seen.editing.is_some() => {
+                        cx.action(StepsAction::Edit(None));
+                        None
+                    }
                     KeyCode::ArrowLeft => Some(step(self.seen.marker, len, -1)),
                     KeyCode::ArrowRight => Some(step(self.seen.marker, len, 1)),
                     KeyCode::Home => Some(target(0, len)),
@@ -536,6 +576,7 @@ impl Widget for FabStepsPanel {
         cx.add_rect_area(&mut self.area, rect);
         self.rect = rect;
         self.hits.clear();
+        self.pencil = None;
         let Some(state) = scope.data.get::<AppState>() else { return DrawStep::done() };
         let s = state.steps.clone();
         if (s.part != self.seen.part || s.chips != self.seen.chips) && (self.hover.take().is_some() | self.hover_badge.take().is_some()) {
@@ -560,13 +601,14 @@ impl Widget for FabStepsPanel {
         let lead = lead_w + 12.0;
         struct Cost { words: f64, value: f64, pills: Vec<f64>, count: f64 }
         let mut costs = Vec::with_capacity(len);
-        for c in &s.chips {
+        for (i, c) in s.chips.iter().enumerate() {
             let verb = self.width_of(cx, false, &c.verb);
             let value = c.value.as_deref().map_or(0.0, |v| self.width_of(cx, false, v));
             let id = self.width_of(cx, true, &c.id);
             let pills: Vec<f64> = c.badges.iter().map(|b| self.width_of(cx, true, b) + 10.0).collect();
             let count = if c.folded > 0 { self.width_of(cx, true, &format!("×{}", c.folded)) } else { 0.0 };
             let words = PAD + ICON + GAP + verb + if c.value.is_some() { GAP + value } else { 0.0 } + GAP * 1.5 + id + PAD;
+            let words = words + if i == at { ICON + GAP } else { 0.0 };
             costs.push(Cost { words, value, pills, count });
         }
         let pill_total = |c: &Cost| c.pills.iter().map(|p| GAP + p).sum::<f64>();
@@ -601,17 +643,29 @@ impl Widget for FabStepsPanel {
             }
             let text = format!("{}/{} {}{}", c.n, len, c.verb, c.value.as_ref().map(|v| format!(" {v}")).unwrap_or_default());
             self.draw_verb.color = ink;
-            let room = (next.pos.x - prev.pos.x - ARROW_W - 4.0).max(0.0);
-            cx.begin_turtle(Walk::abs_rect(Rect { pos: dvec2(prev.pos.x + ARROW_W + 4.0, rect.pos.y), size: dvec2(room, ROW_H) }), Layout::default().with_clip(true, true));
+            let body = Rect { pos: dvec2(prev.pos.x + ARROW_W, top), size: dvec2((next.pos.x - prev.pos.x - ARROW_W).max(0.0), h) };
+            if s.editing == Some(at) || c.broken.is_some() {
+                self.draw_chip.fill = self.color_selected;
+                self.draw_chip.ring = if c.broken.is_some() { self.color_error } else { self.color_marker };
+                self.draw_chip.ring_width = 1.0;
+                self.draw_chip.radius = 3.0;
+                self.draw_chip.draw_abs(cx, body);
+            }
+            let room = (body.size.x - 4.0 - ICON - GAP).max(0.0);
+            cx.begin_turtle(Walk::abs_rect(Rect { pos: dvec2(body.pos.x + 4.0, rect.pos.y), size: dvec2(room, ROW_H) }), Layout::default().with_clip(true, true));
             self.draw_verb.draw_abs(cx, dvec2(prev.pos.x + ARROW_W + 4.0, mid - 8.0), &text);
             cx.end_turtle();
+            self.draw_note.color = ink;
+            self.draw_pencil(cx, Rect { pos: dvec2(next.pos.x - ICON - GAP, top), size: dvec2(ICON + GAP, h) });
             if s.busy == Some(at) {
                 self.draw_chip.fill = vec4(self.color_marker.x, self.color_marker.y, self.color_marker.z, busy_alpha);
                 self.draw_chip.ring = vec4(0.0, 0.0, 0.0, 0.0);
                 self.draw_chip.radius = 2.0;
-                self.draw_chip.draw_abs(cx, Rect { pos: dvec2(next.pos.x - 8.0, mid - 2.0), size: dvec2(4.0, 4.0) });
+                self.draw_chip.draw_abs(cx, Rect { pos: dvec2(next.pos.x - 5.0, top + 2.0), size: dvec2(4.0, 4.0) });
             }
             self.hits = vec![Hit1 { rect, badges: Vec::new() }; len];
+            self.hits[at].rect = body;
+            self.draw_note.color = muted;
             if s.busy.is_some() {
                 cx.new_next_frame();
             }
@@ -630,7 +684,7 @@ impl Widget for FabStepsPanel {
             item_w.push(match form {
                 Tier::Words => c.words + pill_total(c),
                 Tier::Value => short(i, c),
-                _ => PAD + ICON + PAD,
+                _ => PAD + ICON + PAD + if i == at { ICON + GAP } else { 0.0 },
             });
         }
         // The icon form scrolls to keep the marker's chip in view, between its arrows.
@@ -659,9 +713,9 @@ impl Widget for FabStepsPanel {
             let body_w = match form { Tier::Words => costs[i].words, _ => w };
             let body = Rect { pos: dvec2(x, top), size: dvec2(body_w, h) };
             let alpha = dim(i <= at);
-            let on = s.shown.map_or(i + 1 == len, |shown| i == shown);
+            let on = s.editing.or(s.shown).map_or(i + 1 == len, |shown| i == shown);
             self.draw_chip.fill = if on { self.color_selected } else if self.hover == Some(i) { self.color_hover } else { vec4(0.0, 0.0, 0.0, 0.0) };
-            self.draw_chip.ring = if c.lost.is_some() { self.color_error } else if c.drift.is_some() { self.color_check } else { vec4(0.0, 0.0, 0.0, 0.0) };
+            self.draw_chip.ring = if c.broken.is_some() || c.lost.is_some() { self.color_error } else if s.editing == Some(i) { self.color_marker } else if c.drift.is_some() { self.color_check } else { vec4(0.0, 0.0, 0.0, 0.0) };
             self.draw_chip.ring_width = 1.5;
             self.draw_chip.radius = 3.0;
             self.draw_chip.draw_abs(cx, body);
@@ -700,6 +754,10 @@ impl Widget for FabStepsPanel {
                 self.draw_chip.fill = text_color;
                 self.draw_chip.ring = vec4(0.0, 0.0, 0.0, 0.0);
                 self.draw_chip.draw_abs(cx, Rect { pos: dvec2(body.pos.x + PAD, mid), size: dvec2((body.size.x - 2.0 * PAD).max(0.0), 1.0) });
+            }
+            if i == at {
+                self.draw_note.color = ink;
+                self.draw_pencil(cx, Rect { pos: dvec2(body.pos.x + body.size.x - ICON - GAP, top), size: dvec2(ICON + GAP, h) });
             }
             if s.busy == Some(i) {
                 self.draw_chip.fill = vec4(self.color_marker.x, self.color_marker.y, self.color_marker.z, busy_alpha);
@@ -788,13 +846,14 @@ mod tests {
     fn a_chip_is_named_with_what_marks_it() {
         let chip = StepChip {
             n: 3, id: "rounded".into(), verb: "Round".into(), value: Some("1 mm".into()), line: 31, badges: vec!["+gussets ×2".into()], folded: 2,
-            off: true, made_in: Some("leg".into()), shared_with: vec!["lid".into()], drift: Some("2 edges".into()), lost: Some("a face".into()),
+            off: true, made_in: Some("leg".into()), shared_with: vec!["lid".into()], drift: Some("2 edges".into()), lost: Some("a face".into()), broken: Some("edge vanished".into()),
         };
         assert_eq!(
             chip_name(&chip, 6),
-            "Step 3 of 6: Round 1 mm, rounded, line 31, bypassed, made by leg(), also lid, selector changed: 2 edges, lost its selector: a face, +gussets ×2",
+            "Step 3 of 6: Round 1 mm, rounded, line 31, bypassed, made by leg(), also lid, selector changed: 2 edges, lost its selector: a face, +gussets ×2, breaks: edge vanished",
             "the name says step, words, let name, line, then each mark in order"
         );
+        assert!(chip_tip(&chip).ends_with("breaks: edge vanished"));
         let plain = StepChip { n: 1, id: "base".into(), verb: "Box".into(), line: 2, ..Default::default() };
         assert_eq!(chip_name(&plain, 6), "Step 1 of 6: Box, base, line 2", "a plain chip has no marks");
     }

@@ -48,6 +48,8 @@ pub struct AreasAction(pub u64, pub Arc<Vec<MarkedArea>>);
 pub struct StepRequest {
     pub gen: u64,
     pub program: Arc<fab_model::program::Compiled>,
+    pub model: Arc<Vec<PartParams>>,
+    pub value: Option<(String, PValue)>,
     /// The plate the part is on: its whole mesh and frame, and what else is shown.
     pub plate: Arc<fab_model::eval::Evaluated>,
     /// The scene's name.
@@ -113,7 +115,15 @@ impl GhostWorker {
             let cancelled = || stale.is_stale();
             let Some(inst) = req.program.instance(&req.instance) else { return };
             let Some(frame) = req.plate.placed_frame(req.part).copied() else { return };
-            let render = match eval.step_render(&inst.script, req.solid, &frame, Some(&cancelled)) {
+            let render = match &req.value {
+                Some((key, value)) => params::with_value(&req.program, &req.model, key, value).and_then(|script| {
+                    let id = &inst.script.program.solids[req.solid].id;
+                    let solid = script.program.solids.iter().position(|s| &s.id == id).ok_or_else(|| format!("no solid {id}"))?;
+                    eval.step_render(&script, solid, &frame, Some(&cancelled))
+                }),
+                None => eval.step_render(&inst.script, req.solid, &frame, Some(&cancelled)),
+            };
+            let render = match render {
                 Ok(render) => render,
                 Err(e) => {
                     if !stale.is_stale() {

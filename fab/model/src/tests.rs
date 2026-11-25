@@ -202,15 +202,21 @@ object(block)
     let inline = steps::object_steps(&script, "inset");
     assert_eq!(inline[0].1.iter().map(|s| (s.id.as_str(), s.verb.as_ref())).collect::<Vec<_>>(), [("inset.box", "Box"), ("inset", "Round")], "the inline box keeps its own id and step");
 
-    let after = |code: &str| sc(Edit::After { solid: "block".into(), code: code.into() });
+    let after = |solid: &str, code: &str| sc(Edit::After { solid: solid.into(), code: code.into() });
     let (_, compiled) = model.edited(&[
-        after("m.brep.fillet(block, 1mm)"),
-        after("m.brep.shell(block, 0.5mm)"),
+        after("block", "m.brep.fillet(block, 1mm, {edges: m.edge(block.top, block.front)})"),
+        after("block", "m.brep.chamfer(block, 1mm, {edges: m.edge(block_box.bottom, block_box.back)})"),
+        after("block_fillet", "m.brep.fillet(block_fillet, 1mm, {edges: m.edge(block_box.top, block_box.back)})"),
+        after("block_fillet2", "m.brep.fillet(block_fillet2, 1mm, {edges: m.edge(block_box.bottom, block_box.front)})"),
+        after("block", "m.brep.shell(block, 0.5mm)"),
         Change::Param { instance: "t".into(), name: "edge".into(), value: Some(0.003) },
     ]).expect("the tool edits and parameter override compile through the model");
     let script = &compiled.instances[0].script;
     let edited = steps::object_steps(script, "block");
-    assert_eq!(edited[0].1.iter().map(|s| (s.id.as_str(), s.verb.as_ref())).collect::<Vec<_>>(), [("block_box", "Box"), ("block_fillet", "Round"), ("block", "Shell")], "After renames the earlier solids and keeps the body's history in build order");
+    assert_eq!(edited[0].1.iter().map(|s| (s.id.as_str(), s.verb.as_ref())).collect::<Vec<_>>(), [
+        ("block_box", "Box"), ("block_fillet3", "Round"), ("block_fillet2", "Round"),
+        ("block_fillet", "Round"), ("block_chamfer", "Chamfer"), ("block", "Shell"),
+    ], "After numbers repeated fillets, names a different kind for its own builder, and keeps the steps in build order");
     assert_eq!(steps::object_steps(script, "bracket")[0].1[2].value.as_deref(), Some("3 mm"), "the headline follows this instance's current param value");
 
     let rollback = |solid: &str, to: &str| sc(Edit::Truncate { solid: solid.into(), to: to.into() });
@@ -245,6 +251,30 @@ object(block)
     let mut other = FabModel::with_script("test", F, &shared);
     let err = other.apply(&mut eval, "shared removed step", other.head(), &[rollback("bracket", "rounded")], None).unwrap_err();
     assert!(err.to_string().contains(&format!("line {line} reads braced: roll back would leave it unbound")), "{err}");
+}
+
+#[test]
+fn a_refused_insert_names_the_committed_step_that_lost_its_edge() {
+    let (mut model, mut eval) = setup();
+    let (_, compiled, _) = program(&mut model, &mut eval, "build", r#"let hole = m.brep.cylinder({radius: 2mm height: 40mm})
+let a = m.brep.box({size: [40mm 20mm 30mm]})
+let b = m.brep.fillet(a, 1mm, {edges: m.edge(a.top, a.front)})
+let c = m.brep.subtract(b, hole)
+object(c)
+"#);
+    let steps = steps::part_steps(&compiled, "t/c");
+    assert_eq!(steps.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["a", "b", "c"], "the committed spine has three adjacent builders");
+    let head = model.head();
+    let cut_top = sc(Edit::After { solid: "a".into(), code: "m.brep.subtract(a, m.brep.box({size: [60mm 4mm 60mm] at: [0 10mm 0]}))".into() });
+    let err = model.apply(&mut eval, "cut top", head, &[cut_top], None).expect_err("the insert takes away the edge b rounds");
+    let ApplyError::Build(f) = err else { panic!("the downstream fillet should refuse the build: {err}") };
+    assert_eq!(model.head(), head, "a refused insert leaves the committed history intact");
+    assert!(f.id == "b" && f.lost.is_some(), "the evaluator names the fillet whose edge was lost: {f}");
+    assert_eq!(steps::step_of_line(&steps, f.line), Some(2), "the candidate's fillet line points at c in the committed source");
+    assert_eq!(steps::step_of_failure(&steps, f.line, Some(&f.id)), Some(1), "the solid id points back to b despite the inserted line");
+    assert_eq!(steps::step_of_failure(&steps, steps[0].line, Some("hole")), Some(2), "the hole's badge attributes its failure to the cut");
+    assert_eq!(steps::step_of_failure(&steps, f.line, None), Some(2), "a program error uses its line");
+    assert_eq!(steps::step_of_failure(&steps, f.line, Some("new_solid")), Some(2), "an id absent from the committed steps also uses its line");
 }
 
 #[test]

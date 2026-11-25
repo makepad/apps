@@ -4364,7 +4364,11 @@ impl App {
         let (place, why) = failure.split_once(": ")?;
         let (line, col) = place.strip_prefix(script.as_str())?.strip_prefix(':')?.split_once(':')?;
         col.parse::<u32>().ok()?;
-        let j = fab_model::steps::step_of_line(&self.step_view.steps, line.parse().ok()?)?;
+        let solid = why.split_once(" (").and_then(|(id, rest)| {
+            let (op, _) = rest.split_once("): ")?;
+            (!id.is_empty() && !id.contains(char::is_whitespace) && !op.is_empty() && !op.contains(['(', ')'])).then_some(id)
+        });
+        let j = fab_model::steps::step_of_failure(&self.step_view.steps, line.parse().ok()?, solid)?;
         let broken = steps.chips.get(j)?;
         let param = params.iter().flat_map(|part| &part.params).find(|p| p.key == commit.key)?;
         let asked = fab_model::steps::value_text(param, &commit.value, true);

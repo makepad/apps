@@ -262,6 +262,10 @@ pub struct Keepout {
     pub board: String,
     /// This names the thing keeping the space clear, with one record per thing.
     pub name: String,
+    /// The host key of the port whose part carries this record, if any.
+    pub feature: Option<String>,
+    /// A room reserves its outline only against other rooms.
+    pub room: bool,
     /// This is the outline in the board's own frame, in kernel units, with the board's
     /// x and y coordinates.
     pub area: Vec<[f64; 2]>,

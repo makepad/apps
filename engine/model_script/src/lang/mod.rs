@@ -26,7 +26,8 @@
 //! A solid reserves board space with `keepouts: [..]` or
 //! `m.keepouts(part, [..])`. These records stay on that solid; their outlines use the
 //! board's own coordinates. The height band is measured outward from the surface named
-//! by `side: @top | @bottom`, defaulting to `@top`.
+//! by `side: @top | @bottom`, defaulting to `@top`. An optional `feature` key ties the
+//! record to its port's part. A record with `room: true` reserves space only against other rooms.
 //!
 //! Units: the VM holds lengths in metres and angles in radians (`150mm`,
 //! `90°`); `Options::unit` scales lengths into the kernel's (1000 for a
@@ -419,6 +420,10 @@ pub struct Keepout {
     pub board: String,
     /// This names the thing keeping the space clear, with one record per thing.
     pub name: String,
+    /// The host key of the port whose part carries this record, if any.
+    pub feature: Option<String>,
+    /// A room reserves its outline only against other rooms.
+    pub room: bool,
     /// This is the outline in the board's own frame, in kernel units, with the board's
     /// x and y coordinates.
     pub area: Vec<[f64; 2]>,
@@ -1021,8 +1026,8 @@ impl<'o> Fields<'o> {
                 _ => return self.err("'keepouts' must contain {board name area z} records"),
             };
             for (key, _) in &obj.fields {
-                if !matches!(key.as_str(), "board" | "name" | "area" | "side" | "z") {
-                    return self.err(format!("'keepouts.{key}' is not a field (fields: board, name, area, side, z)"));
+                if !matches!(key.as_str(), "board" | "name" | "area" | "side" | "z" | "feature" | "room") {
+                    return self.err(format!("'keepouts.{key}' is not a field (fields: board, name, area, side, z, feature, room)"));
                 }
             }
             let text = |key: &str| -> Res<String> {
@@ -1033,6 +1038,12 @@ impl<'o> Fields<'o> {
             };
             let board = text("board")?;
             let name = text("name")?;
+            let feature = obj.get("feature").map(|_| text("feature")).transpose()?;
+            let room = match obj.get("room") {
+                None => false,
+                Some(V::Bool(b)) => *b,
+                Some(_) => return self.err("'keepouts.room' must be true or false"),
+            };
             let side = match obj.get("side") {
                 None => KeepoutSide::Top,
                 Some(V::Id(s)) if s == "top" => KeepoutSide::Top,
@@ -1056,7 +1067,7 @@ impl<'o> Fields<'o> {
             if !z.iter().all(|n| n.is_finite()) || z[0] >= z[1] {
                 return self.err("'keepouts.z' must be two finite numbers [low, high] with low < high in kernel units");
             }
-            Ok(Keepout { board, name, area, side, z })
+            Ok(Keepout { board, name, feature, room, area, side, z })
         }).collect()
     }
     /// A `rotate` in degrees about X, then Y, then Z: three angles, or `{to: [x y z]}`, the

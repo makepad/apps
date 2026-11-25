@@ -357,7 +357,7 @@ pub struct FabXr {
     #[rust]
     far_tiers: FarTiers,
     #[rust]
-    overlay_palette: PrintPalette,
+    live_palette: PrintPalette,
     /// A rebuilt plate to install at the next XR frame.
     #[rust]
     pending: Option<PreparedPlate>,
@@ -1905,6 +1905,7 @@ impl FabXr {
             if let Some(pv) = &live.preview {
                 let mode = state.map_or(0.0, |s| s.print.play.color.shader_mode());
                 let frame = PrintFrame {
+                    colours: state.map(|s| s.view.colours).unwrap_or_default(),
                     preview: pv.clone(),
                     cut: fab::print::RunCut::all(&pv.beads),
                     travel_count: 0,
@@ -1926,13 +1927,13 @@ impl FabXr {
                     lit: None,
                     closed: Vec::new(),
                 };
-                draw_print_placed(cx3d, &frame, &mut self.print_palette, place, &xr_sdf_light(), (&mut self.draw_path, &mut self.draw_far, &mut self.far_tiers), &mut self.draw_head);
+                draw_print_placed(cx3d, &frame, &mut self.live_palette, place, &xr_sdf_light(), (&mut self.draw_path, &mut self.draw_far, &mut self.far_tiers), &mut self.draw_head);
             } else {
-                draw_overlay_placed(cx3d, &live.contours.all, &mut self.overlay_palette, place, [0.0, lit, lit + 1.0], None, &mut self.draw_overlay.draw_vars);
+                draw_overlay_placed(cx3d, &live.contours.all, &mut self.live_palette, place, [0.0, lit, lit + 1.0], None, &mut self.draw_overlay.draw_vars);
             }
             if markers_on {
                 if let Some(m) = &live.markers {
-                    draw_overlay_placed(cx3d, m, &mut self.overlay_palette, place, [0.0, lit, 0.0], None, &mut self.draw_overlay.draw_vars);
+                    draw_overlay_placed(cx3d, m, &mut self.live_palette, place, [0.0, lit, 0.0], None, &mut self.draw_overlay.draw_vars);
                 }
             }
         }
@@ -1954,12 +1955,12 @@ impl FabXr {
         if !slice_mode && !in_mech && markers_on && !grabbing {
             // printability on the model: the plate's markers
             if let Some(m) = state.and_then(|s| s.print.markers()) {
-                draw_overlay_placed(cx3d, m, &mut self.overlay_palette, place, [0.0, 1e9, 0.0], None, &mut self.draw_overlay.draw_vars);
+                draw_overlay_placed(cx3d, m, &mut self.live_palette, place, [0.0, 1e9, 0.0], None, &mut self.draw_overlay.draw_vars);
             }
         } else if !slice_mode && !in_mech && markers_on && grabbing {
             // while parts move: the live slice's printability once it has it
             if let Some(m) = self.live_shown.as_ref().and_then(|l| l.markers.as_ref()) {
-                draw_overlay_placed(cx3d, m, &mut self.overlay_palette, place, [0.0, 1e9, 0.0], None, &mut self.draw_overlay.draw_vars);
+                draw_overlay_placed(cx3d, m, &mut self.live_palette, place, [0.0, 1e9, 0.0], None, &mut self.draw_overlay.draw_vars);
             }
         }
         if !self.check.on {

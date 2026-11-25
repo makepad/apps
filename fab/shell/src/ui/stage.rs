@@ -791,7 +791,7 @@ struct StageDrawKeys {
     chrome: Option<ChromeKey>,
     /// The three slice tips and toggles and this pane's orthographic toggle.
     view_bar: Option<ViewBarKey>,
-    colours: Option<(fab_plate::ColourMode, bool, usize, bool, bool, crate::print::ColorBy, bool, f64, f64)>,
+    colours: Option<(fab_plate::ColourMode, (usize, bool), bool, usize, bool, bool, crate::print::ColorBy, bool, f64, f64)>,
     /// Space above the navigation gizmo for the current colour controls, measured after layout.
     colour_clearance: f64,
     /// The board tip and toggle, including the scan for boards and their visibility.
@@ -2099,7 +2099,7 @@ impl Widget for FabStage {
             let compact = width < 320.0;
             let stacked = width < 220.0;
             let colours = state.view.colours;
-            let key = (colours, p.printer.is_some(), state.view.missing_spool_colours, slice, held, p.play.color, p.finish, width, strip);
+            let key = (colours, state.colour_notice_tools(), p.printer.is_some(), state.view.missing_spool_colours, slice, held, p.play.color, p.finish, width, strip);
             if self.draw_keys.colours != Some(key) {
                 self.draw_keys.colours = Some(key);
                 measure_colours = true;

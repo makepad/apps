@@ -241,8 +241,7 @@ impl ColorBy {
 pub struct JobMaterial {
     /// The filament preset its tray's material resolves to (in Fab defaults: a label only).
     pub preset: String,
-    /// Its colour (linear RGBA) as Sliced and Print draw it: the colour its tray reports,
-    /// else its print colour's own colour.
+    /// Its print-side linear RGBA, from the linked tray or the unmapped red.
     pub color: [f32; 4],
     /// The nozzle it prints with (the machine's index: left 0, right 1).
     pub nozzle: usize,
@@ -491,6 +490,34 @@ impl PreviewMelt {
     }
 }
 
+/// Both views of the same filament slots. A saved job can predate the model palette.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ToolColours {
+    pub material: Vec<[f32; 4]>,
+    pub model: Vec<[f32; 4]>,
+    /// Zero-based slots shared by several model colours.
+    pub shared_tools: Vec<usize>,
+}
+
+impl ToolColours {
+    pub fn shown(&self, mode: fab_plate::ColourMode) -> &[[f32; 4]] {
+        match mode {
+            fab_plate::ColourMode::Model if !self.model.is_empty() => &self.model,
+            _ => &self.material,
+        }
+    }
+
+    /// The job slots which actually printed, in their slice order.
+    pub fn for_tools(&self, tools: &[usize]) -> Self {
+        let [r, g, b] = fab_plate::UNMAPPED_RGB;
+        Self {
+            material: tools.iter().map(|&i| self.material.get(i).copied().unwrap_or([r, g, b, 1.0])).collect(),
+            model: tools.iter().map(|&i| self.model.get(i).copied().unwrap_or([0.8, 0.8, 0.78, 1.0])).collect(),
+            shared_tools: tools.iter().enumerate().filter_map(|(slot, tool)| self.shared_tools.contains(tool).then_some(slot)).collect(),
+        }
+    }
+}
+
 /// A sliced plate ready to play.
 pub struct PrintPreview {
     /// A test plate's pieces, one per test print: none for a whole plate.
@@ -529,7 +556,7 @@ pub struct PrintPreview {
     pub bounds: [[f32; 3]; 2],
     /// Commanded speed range of the extrusions (mm/s).
     pub speed_range: [f32; 2],
-    pub filament_colors: Vec<[f32; 4]>,
+    pub colours: ToolColours,
     pub roles: Vec<PreviewRole>,
     /// The feature table's rows after the roles: time at the tool changes.
     pub changes: Vec<PreviewChange>,
@@ -985,7 +1012,7 @@ impl PrintPreview {
     }
 
     /// The palette texture's texels (see [`palette`]).
-    pub fn palette(&self) -> Vec<f32> {
+    pub fn palette(&self, mode: fab_plate::ColourMode) -> Vec<f32> {
         let mut data = vec![0.5f32; palette::WIDTH * 4];
         let mut put = |i: usize, c: [f32; 4]| data[i * 4..i * 4 + 4].copy_from_slice(&c);
         for r in &self.roles {
@@ -993,7 +1020,7 @@ impl PrintPreview {
                 put(palette::ROLES + r.id as usize, r.color);
             }
         }
-        for (i, c) in self.filament_colors.iter().take(palette::FILAMENT_COUNT).enumerate() {
+        for (i, c) in self.colours.shown(mode).iter().take(palette::FILAMENT_COUNT).enumerate() {
             put(palette::FILAMENTS + i, *c);
         }
         put(palette::NOZZLES, NOZZLE_COLORS[0]);
@@ -2181,7 +2208,7 @@ mod tests {
             grown: None,
             bounds: [[0.0; 3], [10.0, 0.0, 0.6]],
             speed_range: [100.0, 100.0],
-            filament_colors: vec![[1.0; 4]],
+            colours: ToolColours { material: vec![[1.0; 4]], model: vec![[1.0; 4]], ..Default::default() },
             roles: Vec::new(),
             changes: Vec::new(),
             timeline: Arc::new(Still),
@@ -2212,7 +2239,7 @@ mod tests {
         assert_eq!(p.cut_at(99.0).count(), 6);
         assert_eq!(p.layer_at(0.5), 0);
         assert_eq!(p.layer_at(4.0), 2);
-        assert_eq!(p.palette().len(), palette::WIDTH * 4);
+        assert_eq!(p.palette(fab_plate::ColourMode::Model).len(), palette::WIDTH * 4);
     }
 
     #[test]

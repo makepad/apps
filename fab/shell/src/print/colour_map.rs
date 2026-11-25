@@ -50,7 +50,7 @@ script_mod! {
             picker := mod.widgets.ColorPicker{ width: Fill popover: false with_alpha: false }
             buttons := View{
                 width: Fill height: Fit flow: Right spacing: 6
-                material := mod.widgets.FabButton{ text: "Use the material's colour" }
+                material := mod.widgets.FabButton{ text: "Use the design colour" }
                 Filler{}
                 done := mod.widgets.FabButton{ text: "Done" }
             }
@@ -351,7 +351,7 @@ impl FabColorLink {
                 } else {
                     self.editing = Some(name.to_string());
                     if let Some(e) = self.editor(cx) {
-                        e.label(cx, ids!(title)).set_text(cx, &format!("{}: its design colour (Normal view; the slice shows the spool's colour)", row.name));
+                        e.label(cx, ids!(title)).set_text(cx, &format!("{}: model colour", row.name));
                         e.color_picker(cx, ids!(picker)).set_color(cx, to_srgb(row.design));
                         e.button(cx, ids!(buttons.material)).set_enabled(cx, row.over.is_some());
                     }
@@ -585,7 +585,7 @@ impl Widget for FabColorLink {
             self.draw_small.color = if unassigned { self.color_error } else if row.mismatch.is_some() { self.color_warning } else { self.color_dim };
             self.draw_small.color.w *= alpha;
             let material = if row.unassigned() { "pick one".into() } else { material_text(&row) };
-            let material = ellipsis(cx, &self.draw_small, &material, slot_room);
+            let material = ellipsis(cx, &self.draw_small, &format!("Spool · {material}"), slot_room);
             self.draw_small.draw_abs(cx, dvec2(tx, sy + 20.0), &material);
             self.draw_small.color = self.color_dim;
             self.draw_small.draw_abs(cx, dvec2(slot.pos.x + slot.size.x - chevron_w + 2.0, sy + 11.0), "▾");
@@ -607,7 +607,7 @@ impl Widget for FabColorLink {
             }
             self.draw_small.color = self.color_dim;
             self.draw_small.color.w *= alpha;
-            let how = ellipsis(cx, &self.draw_small, how_word(&row), room);
+            let how = ellipsis(cx, &self.draw_small, &format!("Model · {}", how_word(&row)), room);
             self.draw_small.draw_abs(cx, dvec2(name_x, y + 20.0), &how);
             if !row.warnings.is_empty() {
                 let wr = Rect { pos: dvec2(x + line.size.x - WARN - 4.0, y + (ROW_H - WARN) * 0.5), size: dvec2(WARN, WARN) };

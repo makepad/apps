@@ -121,8 +121,6 @@ pub enum PrintEvent {
     Packaged { id: u64, result: Packaged },
     /// The saved jobs, read when Fab starts.
     JobsRead(Vec<(JobMeta, SavedState)>),
-    /// Saved jobs past their bounds went from the disk.
-    JobsPruned(Vec<String>),
     /// A job's preview, made from its package.
     JobPreview { id: String, result: Result<Arc<PrintPreview>, String> },
     /// A queued job's package, read back and checked against the installed profile for its start.
@@ -850,10 +848,7 @@ impl Printing {
                 loadout: std::fs::read_to_string(loadout_path()).ok(),
             });
             Cx::post_action(PrintEvent::VirtualPrinters((*saved).clone()));
-            let dir = jobs::jobs_dir();
-            let gone = jobs::prune(&dir);
-            if !gone.is_empty() { log!("fab jobs: past their bounds, removed {}", gone.join(", ")); }
-            Cx::post_action(PrintEvent::JobsRead(jobs::read_all(&dir)));
+            Cx::post_action(PrintEvent::JobsRead(jobs::read_all(&jobs::jobs_dir())));
             let dirs = ProfileStore::default_data_dirs();
             let imports = makepad_fab_settings::import::fab_profile_dir();
             let mut layout_revision = 0;
@@ -1198,13 +1193,6 @@ impl Printing {
                 fab::print::follow::printer_changed(state, now);
                 true
             }
-            PrintEvent::JobsPruned(gone) => {
-                state.follow.jobs.retain(|j| !gone.contains(&j.meta.id));
-                if state.follow.picked.as_ref().is_some_and(|id| gone.contains(id)) {
-                    state.follow.picked = None;
-                }
-                true
-            }
             PrintEvent::JobPreview { id, result } => {
                 let Some(job) = state.follow.job_of_mut(id) else { return false };
                 job.loading = false;
@@ -1248,14 +1236,11 @@ impl Printing {
             let (now, wall) = (Cx::time_now(), jobs::wall_now());
             let unsaved = std::mem::take(&mut state.follow.unsaved);
             let saves: Vec<(String, SavedState)> = unsaved.into_iter().filter_map(|id| state.follow.job_of(&id).filter(|j| j.state != JobState::Preparing).map(|j| (id, j.saved(now, wall)))).collect();
-            let ended = saves.iter().any(|(_, s)| s.state.ended());
             let dir = dir();
             crate::live_slice::run_shown("fab job state", move || {
                 for (id, saved) in &saves {
                     if let Err(e) = jobs::save_state(&dir, id, saved) { log!("fab jobs: {id} could not be saved: {e}"); }
                 }
-                let gone = if ended { jobs::prune(&dir) } else { Vec::new() };
-                if !gone.is_empty() { Cx::post_action(PrintEvent::JobsPruned(gone)); }
             });
         }
         let f = &state.follow;
@@ -1527,7 +1512,7 @@ impl Printing {
                         state.sending = Some(sliced.name.clone());
                         // Monitor shows this very slice from now on, and follows it.
                         let destination = state.links.picked.clone();
-                        let meta = Arc::new(job_meta(&sliced, &destination, &state.print_options, state.accepted_errors()));
+                        let meta = Arc::new(job_meta(&sliced, &destination, state.printer.as_deref(), &state.print_options, state.accepted_errors()));
                         if !meta.accepted.is_empty() {
                             log!("fab print: printed anyway: {}", jobs::accepted_line(&meta.accepted));
                         }
@@ -3550,11 +3535,13 @@ fn build_preview_of_layers(
 
 /// What Print commits about a slice, besides its package; `accepted`: the printability errors the
 /// person printed it anyway with.
-fn job_meta(sliced: &Sliced, destination: &PrinterChoice, options: &fab_printer_link::PrintOptions, accepted: Vec<jobs::Accepted>) -> JobMeta {
+fn job_meta(sliced: &Sliced, destination: &PrinterChoice, snapshot: Option<&fab_printer_link::Snapshot>, options: &fab_printer_link::PrintOptions, accepted: Vec<jobs::Accepted>) -> JobMeta {
     let (r, created) = (&sliced.settled, jobs::wall_now());
     JobMeta {
         id: JobMeta::new_id(&sliced.name, created),
         printer: destination.id(),
+        virtual_printer: matches!(destination, PrinterChoice::Virtual(_)) || snapshot.is_some_and(|p| p.virtual_printer),
+        serial_suffix: snapshot.and_then(|p| p.serial_suffix.clone()),
         name: sliced.name.clone(),
         created,
         planned: sliced.preview.total,
@@ -4975,7 +4962,8 @@ m.fill(m.box({size: [7mm 0.3mm 4mm] at: [0 0.22mm 0]}), Material{albedo: #f02020
             assert_eq!(job.colours, displayed, "the Material preview shows only reported ink");
             let res = makepad_fab_slice::live::slice_frames(&setup, &input.plate, input.frames.as_deref().unwrap(), &input.paint, None).unwrap();
             let sliced = finish_test_slice(job, setup, res, &input.plate);
-            let meta = job_meta(&sliced, &destination, &state.print_options, Vec::new());
+            let meta = job_meta(&sliced, &destination, state.printer.as_deref(), &state.print_options, Vec::new());
+            assert!(meta.virtual_printer, "confirm captures the virtual destination");
             assert_eq!(meta.used.len(), 2, "both painted filaments printed");
             assert_eq!(meta.colours, expected, "held jobs retain the actual print colours");
             assert_eq!(meta.model_colours.len(), 2);
@@ -6713,7 +6701,9 @@ pub(crate) mod slice_bench {
         let dir = std::env::temp_dir().join(format!("fab-job-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let destination = PrinterChoice::Real("test".into());
-        let meta = job_meta(sliced, &destination, &fab_printer_link::PrintOptions::default(), Vec::new());
+        let snapshot = fab_printer_link::Snapshot { serial_suffix: Some("0001".into()), ..Default::default() };
+        let meta = job_meta(sliced, &destination, Some(&snapshot), &fab_printer_link::PrintOptions::default(), Vec::new());
+        assert_eq!(meta.serial_suffix.as_deref(), Some("0001"), "confirm captures the reported suffix");
         // The app packages a job and previews a package on its workers, never on its UI thread,
         // which this test's thread is (it made the runtime's Cx): a fan-out is refused there.
         fn off_ui<T: Send>(f: impl FnOnce() -> T + Send) -> T {

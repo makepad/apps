@@ -8,9 +8,9 @@
 //! - `plate/`: the plate's scripts as they were;
 //! - `state.txt`: where the job is now, the only file that changes.
 //!
-//! A job appears whole: its folder is written under another name and then renamed. The running and
-//! queued jobs always stay; of the ended ones the newest [`KEEP_ENDED`] stay, up to
-//! [`KEEP_ENDED_BYTES`]. A queued job starts only on a person's press: the plate has to be cleared.
+//! A job appears whole when its temporary folder is renamed. Startup discards interrupted writes.
+//! Committed jobs stay in the print history until the person deletes them. A queued job starts
+//! only when the person confirms the plate has been cleared.
 //!
 //! Main-loop cost: none on disk (workers read and write it), a list scan per printer report.
 
@@ -18,11 +18,7 @@ use super::*;
 use fab_printer_link::model::TrayId;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-
-/// The ended jobs kept, newest first.
-pub const KEEP_ENDED: usize = 20;
-/// What the ended jobs may hold on disk; the newest always stays.
-pub const KEEP_ENDED_BYTES: u64 = 2 << 30;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const FORMAT: &str = "1";
 const PACKAGE: &str = "package.gcode.3mf";
@@ -49,6 +45,10 @@ pub struct JobMeta {
     pub name: String,
     /// The confirmed destination. Jobs saved before the printer picker have none.
     pub printer: Option<String>,
+    /// Whether the confirmed destination uses a virtual printer link.
+    pub virtual_printer: bool,
+    /// The serial suffix shown by the confirmed link, when available.
+    pub serial_suffix: Option<String>,
     /// Wall-clock seconds of the press of Print.
     pub created: f64,
     /// Print time and printer routines inside it (s).
@@ -152,7 +152,7 @@ pub fn same_printer(configured: &str, printer_model: &str) -> bool {
 }
 
 impl JobMeta {
-    /// Older jobs could only have gone to a configured printer.
+    /// Jobs saved without a destination could only have gone to a configured printer.
     pub fn for_printer(&self, choice: &PrinterChoice) -> bool {
         match (self.printer.as_deref(), choice) {
             (None, PrinterChoice::Real(_)) => true,
@@ -162,10 +162,25 @@ impl JobMeta {
         }
     }
 
+    pub(super) fn for_report(&self, printer: &PrinterChoice, report: &fab_printer_link::Snapshot) -> bool {
+        self.virtual_printer == report.virtual_printer && self.for_printer(printer)
+            && self.serial_suffix.as_ref().zip(report.serial_suffix.as_ref()).is_none_or(|(saved, reported)| saved == reported)
+    }
+
     /// A new job's folder name: ordered by time, readable, unique per press.
     pub fn new_id(name: &str, created: f64) -> String {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let now_ms = (created * 1000.0) as u64;
+        let mut last = LAST.load(Ordering::Relaxed);
+        let stamp = loop {
+            let next = now_ms.max(last + 1);
+            match LAST.compare_exchange_weak(last, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break next,
+                Err(actual) => last = actual,
+            }
+        };
         let safe: String = name.chars().take(48).map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
-        format!("{:014}-{safe}", (created * 1000.0) as u64)
+        format!("{stamp:014}-{safe}")
     }
 
     fn text(&self) -> String {
@@ -186,6 +201,10 @@ impl JobMeta {
         }
         if let Some(id) = &self.printer {
             out.push_str(&format!("printer={}\n", one_line(id)));
+        }
+        out.push_str(&format!("virtual={}\n", self.virtual_printer));
+        if let Some(suffix) = &self.serial_suffix {
+            out.push_str(&format!("serial={}\n", one_line(suffix)));
         }
         for preset in &self.filament_presets {
             out.push_str(&format!("filament_preset={}\n", one_line(preset)));
@@ -236,6 +255,11 @@ impl JobMeta {
             id: id.to_string(),
             name: get("name")?.to_string(),
             printer: get("printer").map(str::to_string),
+            virtual_printer: match get("virtual") {
+                Some(flag) => flag.parse().ok()?,
+                None => get("printer").is_some_and(|id| id.starts_with("virtual:")),
+            },
+            serial_suffix: get("serial").map(str::to_string),
             created: num("created")?,
             planned: num("planned")?,
             prepare: num("prepare")?,
@@ -397,30 +421,8 @@ pub fn read_all(dir: &Path) -> Vec<(JobMeta, SavedState)> {
             out.push((meta, state));
         }
     }
-    out.sort_by(|a, b| b.0.created.total_cmp(&a.0.created));
+    out.sort_by(|a, b| b.0.created.total_cmp(&a.0.created).then_with(|| b.0.id.cmp(&a.0.id)));
     out
-}
-
-fn folder_bytes(path: &Path) -> u64 {
-    let Ok(entries) = std::fs::read_dir(path) else { return 0 };
-    entries.flatten().map(|e| match e.metadata() {
-        Ok(m) if m.is_dir() => folder_bytes(&e.path()),
-        Ok(m) => m.len(),
-        Err(_) => 0,
-    }).sum()
-}
-
-/// Removes the ended jobs past the bounds, oldest first; returns their ids.
-pub fn prune(dir: &Path) -> Vec<String> {
-    let (mut kept, mut bytes, mut gone) = (0, 0, Vec::new());
-    for (meta, _) in read_all(dir).iter().filter(|(_, s)| s.state.ended()) {
-        kept += 1;
-        bytes += folder_bytes(&dir.join(&meta.id));
-        if (kept > KEEP_ENDED || bytes > KEEP_ENDED_BYTES) && kept > 1 && remove(dir, &meta.id).is_ok() {
-            gone.push(meta.id.clone());
-        }
-    }
-    gone
 }
 
 /// A job Fab holds: what is on disk, and its preview while it is wanted.
@@ -480,7 +482,7 @@ mod tests {
     fn meta(id: &str, created: f64) -> JobMeta {
         JobMeta {
             id: id.into(), name: "lattice cube".into(), created, planned: 7225.5, prepare: 321.25, layers: 174, max_z: 34.8, tool_changes: 3,
-            printer: None,
+            printer: Some("printer:bench".into()), virtual_printer: false, serial_suffix: Some("0001".into()),
             filament_mm: vec![1000.5, 0.0], filament_g: vec![3.25, 0.0], used: vec![0], trays: vec![Some(TrayId { ams: 1, slot: 2 }), None],
             unknown_spool_tools: vec![1], model_colours: vec![[1.0, 0.0, 0.0, 1.0], [0.0, 0.2, 0.0, 1.0]], shared_colour_tools: vec![0],
             colours: vec![[0.5, 0.25, 1.0, 1.0], [0.1, 0.2, 0.3, 1.0]], labels: vec![12, 345], flow_calibration: true, timelapse: false,
@@ -499,6 +501,13 @@ mod tests {
     }
 
     #[test]
+    fn same_millisecond_job_ids_increase() {
+        let first = JobMeta::new_id("cube", 100.5);
+        let second = JobMeta::new_id("cube", 100.5);
+        assert!(second > first, "successive presses in one millisecond need increasing folder ids: {first}, {second}");
+    }
+
+    #[test]
     fn printer_reports_only_reconcile_their_own_jobs() {
         use fab_printer_link::{JobStage, JobStatus, Snapshot, model::PrinterState};
 
@@ -510,10 +519,15 @@ mod tests {
         let text = job.text();
         assert_eq!(text.lines().filter(|l| l.starts_with("printer=")).collect::<Vec<_>>(), ["printer=printer:bench"], "one configured destination line");
         assert_eq!(JobMeta::parse("a", &text).unwrap(), job, "the destination round-trips with the job");
-        let old = JobMeta::parse("old", &text.replace("printer=printer:bench\n", "")).unwrap();
+        let old = JobMeta::parse("old", &text.replace("printer=printer:bench\n", "").replace("virtual=false\n", "")).unwrap();
+        assert!(!old.virtual_printer, "a job saved without a destination used a real link");
         assert_eq!(old.printer, None, "an earlier record has no destination");
-        let other = JobMeta { id: "b".into(), printer: b.id(), ..job.clone() };
+        let other = JobMeta { id: "b".into(), printer: b.id(), virtual_printer: true, ..job.clone() };
+        assert!(text.lines().any(|l| l == "virtual=false") && other.text().lines().any(|l| l == "virtual=true"));
+        assert_eq!(JobMeta::parse("b", &other.text()).unwrap(), other, "the virtual link survives a restart");
         assert_eq!(other.printer.as_deref(), Some("virtual:bench"), "the virtual destination has its own namespace");
+        let legacy_virtual = JobMeta::parse("legacy-virtual", &other.text().replace("virtual=true\n", "")).unwrap();
+        assert!(legacy_virtual.virtual_printer, "the virtual: destination identifies a job saved before the virtual flag");
 
         let sent = SavedState { state: JobState::Sent, ..Default::default() };
         let mut p = PrintState::default();
@@ -526,7 +540,7 @@ mod tests {
             p.links.picked = choice.clone();
             let state = PrinterState { gcode_state: Some(gcode.into()), job_name: name.map(str::to_string), total_layers: layers, ..Default::default() };
             let job = tracker.map(|stage| JobStatus { name: "cube".into(), file: String::new(), stage });
-            p.printer = Some(Arc::new(Snapshot { state: Arc::new(state), model: model.into(), job, job_sends: 1, ..Default::default() }));
+            p.printer = Some(Arc::new(Snapshot { state: Arc::new(state), model: model.into(), job, job_sends: 1, virtual_printer: matches!(choice, PrinterChoice::Virtual(_)), ..Default::default() }));
             follow::printer_changed(p, 10.0);
         };
         let report = |p: &mut PrintState, choice: &PrinterChoice, gcode: &str, tracker| publish(p, choice, gcode, "H2D", Some("cube"), Some(4), tracker);
@@ -540,6 +554,9 @@ mod tests {
         assert_eq!(p.follow.jobs[0].state, JobState::Sent, "B's terminal tracker leaves A printing");
         assert_eq!(p.follow.jobs[1].state, JobState::Finished, "B's terminal tracker finishes B's copy");
         assert_eq!(p.follow.shown().unwrap().meta.id, "b", "B's finished card shows B's saved job");
+        p.follow.jobs.push(CommittedJob::restored(legacy_virtual, sent.clone(), 10.0, 10.0));
+        report(&mut p, &b, "FINISH", None);
+        assert_eq!(p.follow.job_of("legacy-virtual").unwrap().state, JobState::Finished, "a virtual FINISH ends its restored legacy job");
 
         report(&mut p, &a, "RUNNING", None);
         let before = p.follow.jobs[0].saved(10.0, 10.0);
@@ -594,8 +611,10 @@ mod tests {
         let m = meta("a", 100.5);
         let saved = SavedState { state: JobState::Sent, started: Some(100.5), ..Default::default() };
         commit(&dir, &m, &saved, b"the package", &BTreeMap::from([("dir/plate.fab.splash".to_string(), "text".to_string())])).unwrap();
-        let old = m.text().lines().filter(|l| !l.starts_with("model_colours=") && !l.starts_with("shared_colour_tools=") && !l.starts_with("unknown_spool_tools=")).collect::<Vec<_>>().join("\n");
+        assert!(m.text().lines().any(|l| l == "serial=0001"), "only the panel suffix is written");
+        let old = m.text().lines().filter(|l| !l.starts_with("serial=") && !l.starts_with("model_colours=") && !l.starts_with("shared_colour_tools=") && !l.starts_with("unknown_spool_tools=")).collect::<Vec<_>>().join("\n");
         let old = JobMeta::parse("old", &old).expect("legacy record");
+        assert_eq!(old.serial_suffix, None, "records without a suffix still load");
         assert!(old.model_colours.is_empty() && old.unknown_spool_tools.is_empty());
         assert_eq!(old.colours, m.colours);
         let mut state = crate::AppState::default();
@@ -636,21 +655,37 @@ mod tests {
     }
 
     #[test]
-    fn only_ended_jobs_past_the_bound_go() {
-        let dir = folder("prune");
-        let ended = SavedState { state: JobState::Finished, ..Default::default() };
-        for i in 0..KEEP_ENDED + 3 {
-            commit(&dir, &meta(&format!("old{i}"), 100.0 + i as f64), &ended, b"p", &BTreeMap::new()).unwrap();
+    fn startup_keeps_every_job_newest_first() {
+        let dir = folder("history");
+        let mut expected = Vec::new();
+        for i in 0..26 {
+            // Two presses per millisecond also exercise the tie-break when reloading a folder.
+            let created = 100.0 + (i / 2) as f64;
+            let id = JobMeta::new_id("cube", created);
+            let printer = if i % 2 == 0 { "printer:bench" } else { "printer:spare" };
+            let job = JobMeta { printer: Some(printer.into()), ..meta(&id, created) };
+            let state = match i { 0 => JobState::Sent, 1 => JobState::Queued, _ => JobState::Finished };
+            let saved = SavedState { state, ..Default::default() };
+            commit(&dir, &job, &saved, b"package", &BTreeMap::new()).unwrap();
+            expected.push((job, saved));
         }
-        // Older than all of them: what is running or queued always stays.
-        commit(&dir, &meta("running", 1.0), &SavedState { state: JobState::Sent, ..Default::default() }, b"p", &BTreeMap::new()).unwrap();
-        commit(&dir, &meta("queued", 2.0), &SavedState { state: JobState::Queued, ..Default::default() }, b"p", &BTreeMap::new()).unwrap();
-        let mut gone = prune(&dir);
-        gone.sort();
-        assert_eq!(gone, vec!["old0", "old1", "old2"]);
-        let left: Vec<String> = read_all(&dir).into_iter().map(|(m, _)| m.id).collect();
-        assert_eq!(left.len(), KEEP_ENDED + 2);
-        assert!(left.iter().any(|id| id == "running") && left.iter().any(|id| id == "queued"));
+        expected.reverse();
+        let interrupted = dir.join(".writing-interrupted");
+        std::fs::create_dir(&interrupted).unwrap();
+        let all = read_all(&dir);
+        assert_eq!(all.len(), expected.len(), "startup keeps the full history and both live jobs");
+        assert_eq!(all, expected, "both printers' jobs reload newest first with their saved states");
+        assert!(!interrupted.exists(), "startup removes the interrupted write");
+        let mut state = PrintState::default();
+        for (meta, saved) in all {
+            assert_eq!(read_package(&dir, &meta.id).unwrap(), b"package", "the package for {} survives startup", meta.id);
+            state.follow.jobs.push(CommittedJob::restored(meta, saved, 0.0, 0.0));
+        }
+        let listed = job_list::rows(&state, 0.0);
+        let (history, queued_and_running) = expected.split_at(24);
+        let display_order = queued_and_running.iter().rev().chain(history);
+        assert!(listed.iter().map(|row| &row.id).eq(display_order.map(|(meta, _)| &meta.id)),
+            "the list shows the running job, the queued job and all 24 finished jobs newest first");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

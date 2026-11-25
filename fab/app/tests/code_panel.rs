@@ -320,5 +320,47 @@ object(bracket)
     assert_eq!(step_chips(&app).len(), 3);
 }
 
+#[makepad_test]
+fn round_at_a_marked_step_and_undo(app: TestApp) {
+    app.locator(Selector::role(Role::Window)).wait_visible();
+    // A marked box with another box added later. Plan with a named step pick, then run
+    // the person's Round command. The viewport hit and the ghost miss are checked live.
+    let before = head_of(&text(&wait_poll(&app, || call(&app, "inspect", "{}"))));
+    let source = "use mod.model.*\nuse mod.fab.*\nlet m = mod.model\nlet leg1 = m.brep.box({size: [10mm 10mm 10mm] at: [-20mm 0 0]})\nlet leg2 = m.brep.box({size: [10mm 10mm 10mm] at: [20mm 0 0]})\nlet bracket = m.brep.union(leg1, leg2)\nobject(bracket)\n";
+    let batch = format!(r#"{{"request_id":"step-round","expected":{before:?},"script":"block.cad.splash","source":{}}}"#, Value::Str(source.to_string()).to_json());
+    let reply = text(&call(&app, "script", &batch).expect("two legs"));
+    let committed = head_of(&reply);
+    assert_eq!(script(&inspect(&app)).field("source").unwrap().value.string(), Some(source), "the two-leg fixture is the committed script: {reply}");
+    show_tab(&app, "Features");
+    let root = wait_poll(&app, || app.widget_snapshot().nodes().into_iter()
+        .find(|w| w.visible() && w.node.role == Role::ListItem && w.node.name.ends_with("bracket level 1"))
+        .map(|w| w.node.name).ok_or_else(|| "no root feature for the two legs".to_string()));
+    app.locator(Selector::role(Role::ListItem).name(root)).select();
+    let (first, _) = step_chip(&app, 1, 2);
+    app.locator(Selector::role(Role::ListItem).name(first)).select();
+    wait_name(&app, "Showing step 1 of 2");
+    let pick = text(&call(&app, "select", r#"{"set":{"solid":"block/bracket","on":"leg1","select":"m.edge(leg1.front, leg1.top)"}}"#).expect("select on leg1"));
+    assert!(pick.contains("block/leg1"), "the edge is on the marked leg: {pick}");
+    app.press_key(KeyCode::F3);
+    app.type_text("Round the Picked Edges");
+    app.press_key(KeyCode::ReturnKey);
+    wait_name(&app, "Round handle value");
+    app.type_text("1");
+    app.press_key(KeyCode::ReturnKey);
+    wait_name(&app, "Showing step 2 of 3");
+    let (rounded, selected) = step_chip(&app, 2, 3);
+    assert!(selected && rounded.contains("Round 1 mm, leg1"), "the marker shows the new round at the reborn leg1: {rounded}");
+    let edited = inspect(&app);
+    let code = script(&edited).field("source").unwrap().value.string().unwrap();
+    assert!(code.contains("let leg1_box = m.brep.box") && code.contains("let leg1 = m.brep.fillet(leg1_box, 1mm"), "Round inserts at the marked leg: {code}");
+    app.locator(Selector::id("undo").nth(0)).press();
+    wait_name(&app, "Showing step 1 of 2");
+    let (original, selected) = step_chip(&app, 1, 2);
+    assert!(selected && original.starts_with("Step 1 of 2: Box") && original.contains(", leg1,"), "undo shows the box where Round began: {original}");
+    let restored = inspect(&app);
+    assert_eq!(script(&restored).field("source").unwrap().value.string(), Some(source), "one undo restores the exact script");
+    assert_eq!(fab_model::Head::parse(restored.field("head").unwrap().value.string().unwrap()).unwrap().1, fab_model::Head::parse(&committed).unwrap().1, "one undo restores the same content");
+}
+
 /// The app main thread's CPU budget per wait; the runtime also detects idle hangs.
 const HANG: Duration = Duration::from_secs(300);

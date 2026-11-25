@@ -63,6 +63,8 @@ pub struct StepsState {
     pub busy: Option<usize>,
     /// The chip whose preview the view shows.
     pub shown: Option<usize>,
+    /// The installed committed step scene's revision. Cleared for requests and drafts.
+    pub installed: Option<u64>,
     /// Why a marked step does not show in the view (it shows in Design's model view only).
     pub preview_off: Option<&'static str>,
 }
@@ -171,12 +173,16 @@ pub fn chip_name(c: &StepChip, of: usize) -> String {
     name
 }
 
+pub fn fn_tool_reason(name: &str) -> String {
+    format!("This step is made inside fn `{name}` and has no statement of its own. Change `{name}`, or build on what it returns.")
+}
+
 /// What a chip's tip says: its words and what the chip is marked with.
 fn chip_tip(c: &StepChip) -> String {
     let mut tip = format!("{}{}", c.verb, c.value.as_ref().map(|v| format!(" {v}")).unwrap_or_default());
     tip.push_str(&format!(" · {} · line {}", c.id, c.line));
     if let Some(f) = &c.made_in {
-        tip.push_str(&format!(" · made by {f}()"));
+        tip.push_str(&format!(" · {}", fn_tool_reason(f)));
     }
     if !c.shared_with.is_empty() {
         tip.push_str(&format!(" · also {}", c.shared_with.join(", ")));

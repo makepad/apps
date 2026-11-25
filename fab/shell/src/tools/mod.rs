@@ -442,7 +442,7 @@ impl ToolController for ToolSet {
                     Tool::Select => {
                         // A click on the pick kind filter's strip or a command's box is theirs:
                         // the part under it stays picked.
-                        if crate::tools::picks::active(state) && crate::tools::picks::on_strip(input.rect, &state.picks.list, pos) {
+                        if crate::tools::picks::active(state) && (state.steps.marker.is_some() || crate::tools::picks::on_strip(picks::strip_view(state, self.pane, input.rect), &state.picks.list, pos)) {
                             return InputResponse::consumed();
                         }
                         if state.ui.lay_flat && !mods.shift {

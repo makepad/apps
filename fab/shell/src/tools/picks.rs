@@ -156,6 +156,7 @@ pub struct Repeat {
 /// One command offered in the open ring and the chip that follows the pointer.
 #[derive(Clone, Debug)]
 pub struct MenuItem {
+    pub disabled: bool,
     /// The compass slot the command occupies.
     pub slot: u8,
     /// The name on the pill.
@@ -237,6 +238,7 @@ pub struct PickState {
 /// depth, the window point, and the view it rests on (camera and rect).
 #[derive(Clone, Copy, Debug)]
 pub struct Hover {
+    pub scene: SceneHit,
     pub from: V3,
     pub dir: V3,
     pub pixel: [f64; 2],
@@ -263,16 +265,23 @@ pub struct Under {
     pub tick: Option<(V3, V3)>,
 }
 
+/// A hit (or miss) on the scene installed when the pointer event arrived.
+#[derive(Clone, Copy, Debug)]
+pub struct SceneHit {
+    pub revision: u64,
+    pub hit: Option<crate::model::RayHit>,
+}
+
 /// What the view asks of the app (which asks the model worker).
 #[derive(Clone, Debug)]
 pub enum PickAction {
     /// A click: the pointer's ray (plate mm), plate mm per pixel at the eye and per mm of depth,
     /// Shift (adds, or takes off what is picked), a double click (the body).
-    At { from: V3, dir: V3, pixel: [f64; 2], add: bool, body: bool },
+    At { scene: SceneHit, from: V3, dir: V3, pixel: [f64; 2], add: bool, body: bool },
     /// The pointer rests; None: it left.
     Hover(Option<Hover>),
     /// Press and hold: Select Other at `at`.
-    Other { from: V3, dir: V3, pixel: [f64; 2], at: DVec2, add: bool },
+    Other { scene: SceneHit, from: V3, dir: V3, pixel: [f64; 2], at: DVec2, add: bool },
     /// Select Other's row `n` was chosen; None: it closed.
     Row(Option<usize>),
     /// A kind for the filter.
@@ -287,6 +296,14 @@ pub fn pixel(cam: &Camera, rect: Rect) -> [f64; 2] {
     } else {
         [0.0, 2.0 * ((cam.fov_y_deg as f64).to_radians() * 0.5).tan() / h]
     }
+}
+
+/// The pick controls share the bottom of the lead viewport with the marked step's status bar.
+pub fn strip_view(state: &AppState, pane: PaneId, mut view: Rect) -> Rect {
+    if state.steps.shown.is_some() && pane == state.view.lead_plate() {
+        view.size.y -= 32.0;
+    }
+    view
 }
 
 /// The kind filter's strip in the view while picks are made: each kind's box (window points)
@@ -330,16 +347,20 @@ pub fn commands(view: Rect, picks: &[PickView]) -> Vec<(Rect, &'static str, &'st
         .into_iter().zip(on).map(|(r, entry)| (r, entry.label, entry.command)).collect()
 }
 
+pub fn modelling_command(name: &str) -> bool {
+    name == "repeat last" || PICK_COMMANDS.iter().any(|entry| entry.strip && entry.command == name)
+}
+
 /// The ring commands that take the current picks, including a compatible Repeat Last.
 pub fn menu_items(picks: &[PickView], repeat: Option<&Repeat>) -> Vec<MenuItem> {
     let mut items = Vec::new();
     for entry in PICK_COMMANDS.iter().filter(|entry| entry.takes(picks)) {
         let (_, words, _) = COMMANDS.iter().find(|row| row.0 == entry.command).expect("a pick command has a palette label");
-        items.push(MenuItem { slot: entry.slot, label: entry.label.into(), command: entry.command, words: (*words).into() });
+        items.push(MenuItem { disabled: false, slot: entry.slot, label: entry.label.into(), command: entry.command, words: (*words).into() });
     }
     if let Some(repeat) = repeat.filter(|r| items.iter().any(|item| item.command == r.command)) {
         items.insert(0, MenuItem {
-            slot: 0, label: format!("Repeat {}", repeat.words), command: "repeat last",
+            disabled: false, slot: 0, label: format!("Repeat {}", repeat.words), command: "repeat last",
             words: format!("Repeat {} on the picks", repeat.words),
         });
     }

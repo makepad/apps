@@ -56,12 +56,27 @@ pub struct StepRequest {
     pub name: String,
     pub instance: String,
     /// The step's solid in the instance's script.
-    pub solid: usize,
+    pub solid: String,
     /// The placed part, an index into `plate`'s parts.
     pub part: usize,
     /// The step's number and the part's step count, for the log.
     pub n: usize,
     pub of: usize,
+}
+
+impl StepRequest {
+    fn render(&self, eval: &mut fab_model::eval::Evaluator, cancelled: &dyn Fn() -> bool) -> Result<fab_plate::RenderMesh, String> {
+        let inst = self.program.instance(&self.instance).ok_or_else(|| format!("no instance {}", self.instance))?;
+        let frame = self.plate.placed_frame(self.part).ok_or("the placed part is gone")?;
+        let render = |eval: &mut fab_model::eval::Evaluator, script: &fab_model::program::Script| {
+            let i = script.program.solids.iter().position(|s| s.id == self.solid).ok_or_else(|| format!("no solid {}", self.solid))?;
+            eval.step_render(script, i, frame, Some(cancelled))
+        };
+        match &self.value {
+            Some((key, value)) => render(eval, &params::with_value(&self.program, &self.model, key, value)?),
+            None => render(eval, &inst.script),
+        }
+    }
 }
 
 /// A step's plate and scene, ready to show.
@@ -113,17 +128,7 @@ impl GhostWorker {
         self.strand.submit(Class::Interactive, ticket, move |eval| {
             let started = std::time::Instant::now();
             let cancelled = || stale.is_stale();
-            let Some(inst) = req.program.instance(&req.instance) else { return };
-            let Some(frame) = req.plate.placed_frame(req.part).copied() else { return };
-            let render = match &req.value {
-                Some((key, value)) => params::with_value(&req.program, &req.model, key, value).and_then(|script| {
-                    let id = &inst.script.program.solids[req.solid].id;
-                    let solid = script.program.solids.iter().position(|s| &s.id == id).ok_or_else(|| format!("no solid {id}"))?;
-                    eval.step_render(&script, solid, &frame, Some(&cancelled))
-                }),
-                None => eval.step_render(&inst.script, req.solid, &frame, Some(&cancelled)),
-            };
-            let render = match render {
+            let render = match req.render(eval, &cancelled) {
                 Ok(render) => render,
                 Err(e) => {
                     if !stale.is_stale() {
@@ -272,4 +277,28 @@ fn feature_edges(pos: &[[f64; 3]], tris: &[[u32; 3]]) -> Vec<[u32; 2]> {
         .collect();
     out.sort_unstable();
     out
+}
+
+#[cfg(test)]
+mod step_tests {
+    use super::*;
+
+    #[test]
+    fn command_draft_renders_the_rebound_step_in_the_committed_placement() {
+        let machine = fab_plate::machine::Machine::dual_nozzle_350();
+        let mut session = fab_ai::Session::new(machine.clone(), std::env::temp_dir());
+        let file = "block.cad.splash";
+        let src = format!("{}let left = m.brep.box({{size: [20mm 20mm 20mm]}})\nlet right = m.brep.box({{size: [10mm 10mm 10mm] at: [40mm 0 0]}})\nlet legs = m.brep.union(left, right)\nobject(legs)\n", fab_model::program::EMPTY);
+        let plate = session.replace_model(fab_model::FabModel::with_script("block", file, &src), None).unwrap();
+        let whole = plate.render[0].indices.clone();
+        let compiled = session.compiled.clone().unwrap();
+        let (draft, _, model) = session.preview_changes(&[fab_model::Change::Script { file: file.into(), edit: makepad_model_script::lang::edit::Edit::After { solid: "left".into(), code: "m.brep.fillet(left, 1mm)".into() } }], None).unwrap();
+        let mut eval = fab_model::eval::Evaluator::new(machine);
+        let mut req = StepRequest { gen: 1, program: compiled, model, value: None, plate, name: "block".into(), instance: "block".into(), solid: "left".into(), part: 0, n: 1, of: 2 };
+        let original = req.render(&mut eval, &|| false).unwrap();
+        req.program = draft;
+        let rounded = req.render(&mut eval, &|| false).unwrap();
+        assert!(rounded.indices.len() > original.indices.len(), "the draft resolves left at its new index and shows the added fillet");
+        assert_eq!(req.plate.render[0].indices, whole, "the committed whole-part mesh remains the ghost through the drag");
+    }
 }

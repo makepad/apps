@@ -3725,7 +3725,9 @@ impl FabViewport {
             return resp.consumed;
         }
         if matches!(kind, ViewportInputKind::PointerDown { .. } | ViewportInputKind::PointerMove { .. } | ViewportInputKind::PointerUp { .. } | ViewportInputKind::HoverOut) {
-            self.pointer_input = Some(input);
+            self.pointer_input = Some(if matches!(kind, ViewportInputKind::PointerMove { buttons: 0, .. }) && crate::tools::picks::active(state) {
+                ViewportInput { hit: state.view.hover, ..input }
+            } else { input });
         }
         let brush_controls = (state.ui.paint_radius, crate::tools::paint::erasing(state), state.ui.sculpt_radius, crate::tools::sculpt::operation(state));
         let mut resp = self.navigator.handle(cx, &input, state);
@@ -5788,10 +5790,13 @@ fn pick_ray_where(state: &AppState, pane: PaneId, ray: &crate::model::query::Ray
     let field = state.sdf.as_ref().map(|l| l.borrow());
     let poses = state.pane_poses(pane);
     let shown = |id| state.is_visible(id) && !state.plate.is_context(id) && !state.is_ghost_under(poses, id) && !state.case_hidden_in(pane, id);
+    // A marked part is drawn from its installed step mesh, including when the
+    // final part also has a field registered with the viewport.
+    let step = state.steps.shown.and(state.steps.part.as_ref()).and_then(|id| state.plate.parts.iter().find(|p| &p.object == id)?.element);
     let field_hit = field.as_ref().and_then(|l| {
         let o = [ray.origin.x as f64 * 1000.0, ray.origin.y as f64 * 1000.0, ray.origin.z as f64 * 1000.0];
         let d = [ray.dir.x as f64, ray.dir.y as f64, ray.dir.z as f64];
-        let (element, h) = l.pick(state, o, d, &shown)?;
+        let (element, h) = l.pick(state, o, d, &|id| Some(id) != step && shown(id))?;
         let t = (h.t * 0.001) as f32;
         let normal = vec3(h.normal[0] as f32, h.normal[1] as f32, h.normal[2] as f32);
         // facing the ray origin, as the mesh pick's
@@ -5799,7 +5804,7 @@ fn pick_ray_where(state: &AppState, pane: PaneId, ray: &crate::model::query::Ray
         // no triangle: the hit is on the field
         Some(RayHit { element, batch: u32::MAX, triangle: u32::MAX, t, point: ray.origin + ray.dir * t, normal, bary: [0.0, 0.0] })
     }).filter(|h| keep.is_none_or(|keep| keep(h.point)));
-    let pickable = |id| shown(id) && !field.as_ref().is_some_and(|l| l.picks(state, id));
+    let pickable = |id| shown(id) && (Some(id) == step || !field.as_ref().is_some_and(|l| l.picks(state, id)));
     let nearer = |a: Option<RayHit>, b: Option<RayHit>| match (a, b) {
         (Some(a), Some(b)) => Some(if b.t < a.t { b } else { a }),
         (a, b) => a.or(b),

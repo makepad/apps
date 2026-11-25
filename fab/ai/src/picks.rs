@@ -222,6 +222,34 @@ impl Pick {
     }
 }
 
+/// The viewport's installed step surface hit, in the step's model frame (mm).
+#[derive(Clone, Debug)]
+pub struct ViewHit {
+    pub object: String,
+    pub on: String,
+    pub at: P3,
+    pub normal: P3,
+    /// Model displacement per plate mm along the viewing ray.
+    pub dir: P3,
+    pub depth: f64,
+    /// Model mm per pixel at the hit.
+    pub pixel: f64,
+}
+
+/// Private host operations for the person's view.
+pub enum ViewPick {
+    Point { hit: Option<ViewHit>, kind: String, gesture: Gesture },
+    Select(Value),
+    Retain(Option<String>),
+}
+
+#[derive(Clone, Copy)]
+pub enum Gesture {
+    Click { add: bool },
+    Hover,
+    Along,
+}
+
 /// The picks of the document on the bed.
 #[derive(Default)]
 pub struct Picks {
@@ -577,6 +605,10 @@ impl Session {
 
     /// A pick of `want` described: what to write, what it is, where.
     fn describe(&mut self, want: &Want) -> Result<Pick, String> {
+        self.describe_hit(want, None)
+    }
+
+    fn describe_hit(&mut self, want: &Want, normal: Option<P3>) -> Result<Pick, String> {
         let first = self.facts(&want.solids[0])?;
         let second = match want.solids.get(1) {
             Some(b) => Some(self.facts(b)?),
@@ -588,8 +620,9 @@ impl Session {
         // A step supplies its own surface. Field features of a whole part snap to their individual solids.
         let surface = if want.on == object { &first.id } else { &want.on };
         let root = if want.on == object { self.part_field(part) } else { None };
-        let at = match want.at {
-            Some(p) => {
+        let at = match (want.at, normal) {
+            (Some(p), Some(n)) => Some((p, n)),
+            (Some(p), None) => {
                 let q = match (want.kind, &root) {
                     (Kind::Crease | Kind::Body, Some(root)) => {
                         let q = onto(root, p);
@@ -599,7 +632,7 @@ impl Session {
                 };
                 q.or(Some((p, [0.0, 1.0, 0.0])))
             }
-            None => None,
+            (None, _) => None,
         };
         let solids: Vec<String> = std::iter::once(first.id.clone()).chain(second.as_ref().map(|b| b.id.clone())).collect();
         let wall_there = match (&root, at) {
@@ -933,20 +966,7 @@ impl Session {
             }
             None => {
                 // an exact part: the face there, the edge near it and its chain, first
-                if let Some(b) = self.exact_body(&hit.object)? {
-                    if let Some(at) = self.eval.object_exact_at(&hit.object, hit.point, 3.0 * tol)? {
-                        let row = |kind: Kind, named: Named| (Want { on: hit.object.clone(), kind, solids: vec![hit.object.clone()], at: Some(hit.point), named: Some(named) }, hit.depth);
-                        if let Some(face) = at.face.and_then(|f| inspect::face_pick(&b, f)) {
-                            rows.push(row(Kind::Face, Named::Face(face)));
-                        }
-                        if let Some(pair) = at.edge.and_then(|id| b.edges.iter().find(|e| e.id == id)).and_then(|e| inspect::edge_pair(&b, e)) {
-                            rows.push(row(Kind::Edge, Named::Edge(pair.clone())));
-                            if at.chain.len() > 1 {
-                                rows.push(row(Kind::Chain, Named::Edge(pair)));
-                            }
-                        }
-                    }
-                }
+                rows = self.exact_rows(&hit.object, &hit.object, hit.point, hit.depth, tol)?;
                 let exact_rows = rows.len();
                 let model = self.params()?;
                 if let Some(pp) = model.iter().find(|pp| pp.part == hit.part) {
@@ -961,6 +981,30 @@ impl Session {
             }
         }
         rows.push((Want { on: hit.object.clone(), kind: Kind::Body, solids: vec![hit.object.clone()], at: Some(hit.point), named: None }, hit.depth));
+        Ok(rows)
+    }
+
+    fn exact_rows(&mut self, object: &str, on: &str, at_point: P3, depth: f64, tol: f64) -> Result<Vec<(Want, f64)>, String> {
+        let mut rows = Vec::new();
+        if let Some(b) = self.exact_body(on)? {
+            if let Some(at) = self.eval.object_exact_at(on, at_point, 3.0 * tol)? {
+                let row = |kind: Kind, named: Named| (Want { on: on.to_string(), kind, solids: vec![object.to_string()], at: Some(at_point), named: Some(named) }, depth);
+                if let Some(face) = at.face.and_then(|f| inspect::face_pick(&b, f)) {
+                    rows.push(row(Kind::Face, Named::Face(face)));
+                }
+                if let Some(pair) = at.edge.and_then(|id| b.edges.iter().find(|e| e.id == id)).and_then(|e| inspect::edge_pair(&b, e)) {
+                    rows.push(row(Kind::Edge, Named::Edge(pair.clone())));
+                    if at.chain.len() > 1 {
+                        rows.push(row(Kind::Chain, Named::Edge(pair)));
+                    }
+                }
+                if on != object {
+                    if let Some(id) = at.face.and_then(|f| exact_feature(&b, f, on)) {
+                        rows.push((Want { kind: Kind::Feature, on: on.into(), solids: vec![id], at: Some(at_point), named: None }, depth));
+                    }
+                }
+            }
+        }
         Ok(rows)
     }
 
@@ -989,7 +1033,7 @@ impl Session {
     /// part not drawn from its field the feature; the printed object itself is the body), two
     /// names (the crease where they meet), or `{solid, at, kind}` (`at`: a model point, snapped
     /// onto the surface; `kind` defaults to spot; `solids` for a crease).
-    fn want_of(&mut self, v: &Value) -> Result<Want, String> {
+    fn want_of(&mut self, v: &Value, view_row: bool) -> Result<Want, String> {
         let kind_for = |me: &Session, f: &Facts| {
             if f.id == f.object { Kind::Body } else if me.part_field(f.part).is_some() { Kind::Edit } else { Kind::Feature }
         };
@@ -1044,7 +1088,7 @@ impl Session {
                 if (kind == Kind::Crease) != (solids.len() == 2) {
                     return Err("a crease names two solids, every other pick one".into());
                 }
-                if matches!(kind, Kind::Face | Kind::Edge | Kind::Chain) || (at.is_some() && v.get("on").is_some() && matches!(kind, Kind::Feature | Kind::Edit)) {
+                if matches!(kind, Kind::Face | Kind::Edge | Kind::Chain) || (!view_row && at.is_some() && v.get("on").is_some() && matches!(kind, Kind::Feature | Kind::Edit)) {
                     let p = at.ok_or("a face, edge or chain is named by 'select' (as fab.exact writes it), or pointed at with 'at'")?;
                     // a point the AI names has no pixel: an edge within a millimetre
                     return self.exact_want(&first.object, &on, p, Some(kind), 1.0 / 3.0)?.ok_or_else(|| format!("`{}` is not an exact part with named faces: pick a feature or a spot", short(&on)));
@@ -1153,9 +1197,147 @@ impl Session {
         })
     }
 
-    fn picks_value(&mut self) -> S {
+    fn view_rows(&mut self, rows: Vec<(Want, f64)>, normal: Option<P3>) -> S {
+        let mut out = Vec::new();
+        for (want, depth) in rows {
+            let Ok(p) = self.describe_hit(&want, normal.filter(|_| want.kind != Kind::Feature)) else { continue };
+            let mut f = vec![("kind", s(p.kind.name())), ("label", s(&p.label)), ("depth", mm(depth))];
+            let mut spec = vec![("kind", s(p.kind.name())), ("solids", arr(p.solids.iter().map(s)))];
+            if p.on != p.object {
+                spec.push(("on", s(&p.on)));
+            }
+            if let Some((at, _)) = p.at {
+                spec.push(("at", arr(at.iter().map(|x| n(*x)))));
+            }
+            if let Some(sel) = &p.selector {
+                spec.push(("select", s(sel)));
+            }
+            f.push(("pick", obj(spec)));
+            out.push(obj(f));
+        }
+        obj(vec![("rows", arr(out))])
+    }
+
+    fn point_result(&mut self, want: Option<Want>, gesture: Gesture, normal: Option<P3>, drain: bool) -> Result<S, String> {
+        if matches!(gesture, Gesture::Hover) {
+            // the view draws what a click would take: its outline too
+            return Ok(match want {
+                Some(w) => {
+                    let pick = self.describe_hit(&w, normal)?;
+                    let mut f = vec![("hover", pick.value())];
+                    if !pick.outline.is_empty() {
+                        f.push(("outline", arr(pick.outline.iter().map(|line| arr(line.iter().map(|p| arr(p.iter().map(|x| n(*x)))))))));
+                    }
+                    // the view's own: the features it tints, a crease's tick
+                    if !pick.tint.is_empty() {
+                        f.push(("tint", arr(pick.tint.iter().map(|(id, w)| arr([int(*id), n(*w as f64)])))));
+                    }
+                    if let Some((p, d)) = pick.tick {
+                        f.push(("tick", arr([arr(p.iter().map(|x| n(*x))), arr(d.iter().map(|x| n(*x)))])));
+                    }
+                    obj(f)
+                }
+                None => obj(vec![("hover", S::Nil)]),
+            });
+        }
+        let adding = matches!(gesture, Gesture::Click { add: true });
+        let Some(want) = want else {
+            if !adding && !self.picks.list.is_empty() {
+                self.picks.list.clear();
+                self.picks.rev += 1;
+            }
+            return Ok(self.picks_value(drain));
+        };
+        let pick = self.describe_hit(&want, normal)?;
+        if !adding {
+            self.picks.list.clear();
+        }
+        // Picking what is picked again takes it off (Shift), or keeps it alone.
+        let again = self.picks.list.iter().position(|p| p.on == pick.on && p.kind == pick.kind && p.solids == pick.solids && p.selector == pick.selector);
+        match again {
+            Some(i) if adding => {
+                self.picks.list.remove(i);
+                self.picks.rev += 1;
+            }
+            _ => self.add_pick(pick),
+        }
+        Ok(self.picks_value(drain))
+    }
+
+    /// Drop picks of a surface the person has left. Only an AI read consumes the reasons.
+    fn retain_picks_for_view(&mut self, target: Option<&str>) {
+        let before = self.picks.list.len();
+        self.picks.list.retain(|p| {
+            let keep = p.on == target.unwrap_or(&p.object);
+            if !keep {
+                self.picks.dropped.push(format!("{} ({} {}): marker moved from {} to {}", p.id, p.kind.name(), p.label, p.on, target.unwrap_or("the whole part")));
+            }
+            keep
+        });
+        if self.picks.list.len() != before {
+            self.picks.rev += 1;
+        }
+    }
+
+    /// A host operation, never dispatched by tool name. A marked view supplies its own hit.
+    pub fn view_pick(&mut self, request: ViewPick) -> Reply {
+        self.picks_follow_build();
+        let result = match request {
+            ViewPick::Retain(on) => {
+                self.retain_picks_for_view(on.as_deref());
+                Ok(S::Nil)
+            }
+            ViewPick::Select(args) => self.select(&args, false),
+            ViewPick::Point { hit, kind, gesture } => self.view_point(hit.as_ref(), &kind, gesture),
+        };
+        match result {
+            Ok(v) => Reply::ok(v),
+            Err(e) => Reply::err(e),
+        }
+    }
+
+    fn view_point(&mut self, hit: Option<&ViewHit>, filter: &str, gesture: Gesture) -> Result<S, String> {
+        let Some(hit) = hit else {
+            return if matches!(gesture, Gesture::Along) { Ok(self.view_rows(Vec::new(), None)) } else { self.point_result(None, gesture, None, false) };
+        };
+        let on = self.pick_step(&hit.object, &hit.on)?;
+        let tol = NEAR_PX * hit.pixel;
+        let want = |kind| Want { on: on.clone(), kind, solids: vec![hit.object.clone()], at: Some(hit.at), named: None };
+        if matches!(gesture, Gesture::Along) {
+            let mut rows = self.exact_rows(&hit.object, &on, hit.at, hit.depth, tol)?;
+            let first_feature = rows.len();
+            let c = self.shown_compiled().ok_or("nothing is built yet")?;
+            let ev = self.shown_last().ok_or("nothing is built yet")?;
+            let (inst, k) = c.part(&on).ok_or("the shown step is gone")?;
+            let solids = &inst.script.program.solids;
+            let mut inputs = solids[k].inputs.clone();
+            let mut seen = std::collections::HashSet::new();
+            let from = add_scaled(hit.at, hit.dir, -hit.depth);
+            while let Some(i) = inputs.pop() {
+                if !seen.insert(i) { continue; }
+                inputs.extend_from_slice(&solids[i].inputs);
+                let id = fab_model::program::part_id(&inst.name, &solids[i].id);
+                if rows[..first_feature].iter().any(|(w, _)| w.kind == Kind::Feature && w.solids[0] == id) { continue; }
+                let Some((lo, hi)) = ev.objects.iter().find(|o| o.name == id).and_then(|o| o.bounds) else { continue };
+                if let Some((t, _)) = slab(from, hit.dir, lo, hi) {
+                    rows.push((Want { solids: vec![id], at: Some(add_scaled(from, hit.dir, t.max(0.0))), ..want(Kind::Feature) }, t));
+                }
+            }
+            rows[first_feature..].sort_by(|a, b| a.1.total_cmp(&b.1));
+            rows.push((want(Kind::Body), hit.depth));
+            return Ok(self.view_rows(rows, Some(hit.normal)));
+        }
+        let kind = Kind::parse(filter);
+        let w = match kind {
+            Some(k @ (Kind::Body | Kind::Spot)) => Some(want(k)),
+            _ => self.exact_want(&hit.object, &on, hit.at, kind, tol)?,
+        };
+        self.point_result(w, gesture, Some(hit.normal), false)
+    }
+
+    fn picks_value(&mut self, drain: bool) -> S {
         let mut f = vec![("picks", arr(self.picks.list.iter().map(Pick::value)))];
-        if !self.picks.dropped.is_empty() {
+        if drain && !self.picks.dropped.is_empty() {
             f.push(("dropped", arr(std::mem::take(&mut self.picks.dropped).into_iter().map(s))));
         }
         if self.picks.list.is_empty() {
@@ -1171,13 +1353,13 @@ impl Session {
     /// (Select Other's rows).
     pub(crate) fn select_tool(&mut self, args: &Value) -> Reply {
         self.picks_follow_build();
-        match self.select(args) {
+        match self.select(args, true) {
             Ok(v) => Reply::ok(v),
             Err(e) => Reply::err(e),
         }
     }
 
-    fn select(&mut self, args: &Value) -> Result<S, String> {
+    fn select(&mut self, args: &Value, drain: bool) -> Result<S, String> {
         if args.get("camera").is_some() && args.get("on").is_some() {
             return Err("a pixel picks what the view shows: name the step's face with 'select', or point at it with 'at'".into());
         }
@@ -1213,65 +1395,11 @@ impl Session {
         if let Some((from, dir, pixel)) = ray {
             if args.get("along").and_then(Value::as_bool) == Some(true) {
                 let rows = self.along(from, dir, pixel)?;
-                let mut out = Vec::new();
-                for (want, depth) in rows {
-                    let Ok(p) = self.describe(&want) else { continue };
-                    let mut f = vec![("kind", s(p.kind.name())), ("label", s(&p.label)), ("depth", mm(depth))];
-                    let mut spec = vec![("kind", s(p.kind.name())), ("solids", arr(p.solids.iter().map(s)))];
-                    if let Some((at, _)) = p.at {
-                        spec.push(("at", arr(at.iter().map(|x| n(*x)))));
-                    }
-                    if let Some(sel) = &p.selector {
-                        spec.push(("select", s(sel)));
-                    }
-                    f.push(("pick", obj(spec)));
-                    out.push(obj(f));
-                }
-                return Ok(obj(vec![("rows", arr(out))]));
+                return Ok(self.view_rows(rows, None));
             }
             let want = self.want_at_ray(from, dir, pixel, kind)?;
-            if args.get("hover").and_then(Value::as_bool) == Some(true) {
-                // the view draws what a click would take: its outline too
-                return Ok(match want {
-                    Some(w) => {
-                        let pick = self.describe(&w)?;
-                        let mut f = vec![("hover", pick.value())];
-                        if !pick.outline.is_empty() {
-                            f.push(("outline", arr(pick.outline.iter().map(|line| arr(line.iter().map(|p| arr(p.iter().map(|x| n(*x)))))))));
-                        }
-                        // the view's own: the features it tints, a crease's tick
-                        if !pick.tint.is_empty() {
-                            f.push(("tint", arr(pick.tint.iter().map(|(id, w)| arr([int(*id), n(*w as f64)])))));
-                        }
-                        if let Some((p, d)) = pick.tick {
-                            f.push(("tick", arr([arr(p.iter().map(|x| n(*x))), arr(d.iter().map(|x| n(*x)))])));
-                        }
-                        obj(f)
-                    }
-                    None => obj(vec![("hover", S::Nil)]),
-                });
-            }
-            let Some(want) = want else {
-                if !adding && !self.picks.list.is_empty() {
-                    self.picks.list.clear();
-                    self.picks.rev += 1;
-                }
-                return Ok(self.picks_value());
-            };
-            let pick = self.describe(&want)?;
-            if !adding {
-                self.picks.list.clear();
-            }
-            // Picking what is picked again takes it off (Shift), or keeps it alone.
-            let again = self.picks.list.iter().position(|p| p.on == pick.on && p.kind == pick.kind && p.solids == pick.solids && p.selector == pick.selector);
-            match again {
-                Some(i) if adding => {
-                    self.picks.list.remove(i);
-                    self.picks.rev += 1;
-                }
-                _ => self.add_pick(pick),
-            }
-            return Ok(self.picks_value());
+            let gesture = if args.get("hover").and_then(Value::as_bool) == Some(true) { Gesture::Hover } else { Gesture::Click { add: adding } };
+            return self.point_result(want, gesture, None, drain);
         }
         if let Some(r) = args.get("remove") {
             let ids: Vec<&str> = match r {
@@ -1284,19 +1412,19 @@ impl Session {
                 return Err(format!("no pick {}: the picks are {}", ids.join(", "), self.picks.list.iter().map(|p| p.id.as_str()).collect::<Vec<_>>().join(", ")));
             }
             self.picks.rev += 1;
-            return Ok(self.picks_value());
+            return Ok(self.picks_value(drain));
         }
         if args.get("clear").and_then(Value::as_bool) == Some(true) {
             if !self.picks.list.is_empty() {
                 self.picks.list.clear();
                 self.picks.rev += 1;
             }
-            return Ok(self.picks_value());
+            return Ok(self.picks_value(drain));
         }
         let (list, replace) = match (args.get("set"), args.get("add")) {
             (Some(list), _) => (list, true),
             (None, Some(list)) if !matches!(list, Value::Bool(_)) => (list, false),
-            _ => return Ok(self.picks_value()),
+            _ => return Ok(self.picks_value(drain)),
         };
         // a list of picks, or one
         let items: Vec<&Value> = match list {
@@ -1307,7 +1435,7 @@ impl Session {
         let mut picks = Vec::new();
         let mut problems = Vec::new();
         for (i, item) in items.iter().enumerate() {
-            match self.want_of(item).and_then(|w| self.describe(&w)) {
+            match self.want_of(item, !drain).and_then(|w| self.describe(&w)) {
                 Ok(p) => picks.push(p),
                 Err(e) => problems.push(format!("pick {}: {e}", i + 1)),
             }
@@ -1322,6 +1450,6 @@ impl Session {
         for p in picks {
             self.add_pick(p);
         }
-        Ok(self.picks_value())
+        Ok(self.picks_value(drain))
     }
 }

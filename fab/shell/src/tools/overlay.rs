@@ -321,7 +321,8 @@ impl FabToolOverlay {
         let picks = &state.picks;
         // the kind filter, while picks are made
         if crate::tools::picks::active(state) {
-            for (r, kind) in crate::tools::picks::strip(rect) {
+            let controls = picks::strip_view(state, self.pane, rect);
+            for (r, kind) in crate::tools::picks::strip(controls) {
                 let on = kind == picks.filter;
                 self.draw_panel.color = if on { vec4(self.color_accent.x, self.color_accent.y, self.color_accent.z, 0.9) } else { vec4(0.06, 0.06, 0.07, 0.8) };
                 self.draw_panel.draw_abs(cx, r);
@@ -329,11 +330,12 @@ impl FabToolOverlay {
             }
             // the commands the picks take (Round, Chamfer): the one running lit
             let running = state.params.command.as_ref().map(|c| c.param.label.as_str());
-            for (r, label, _) in crate::tools::picks::commands(rect, &picks.list) {
+            let blocked = state.pick_tool_block_reason().is_some();
+            for (r, label, _) in crate::tools::picks::commands(controls, &picks.list) {
                 let on = running == Some(label);
                 self.draw_panel.color = if on { vec4(self.color_accent.x, self.color_accent.y, self.color_accent.z, 0.9) } else { vec4(0.06, 0.06, 0.07, 0.8) };
                 self.draw_panel.draw_abs(cx, r);
-                self.small_text(cx, r.pos + dvec2(9.0, 5.0), label, if on { vec4(1.0, 1.0, 1.0, 1.0) } else { self.color_measure });
+                self.small_text(cx, r.pos + dvec2(9.0, 5.0), label, if blocked { vec4(0.55, 0.55, 0.55, 1.0) } else if on { vec4(1.0, 1.0, 1.0, 1.0) } else { self.color_measure });
             }
             self.draw_panel.color = vec4(0.06, 0.06, 0.07, 0.92);
         }
@@ -419,7 +421,8 @@ impl FabToolOverlay {
         for (slot, rect, lines) in &menu.layout.pills {
             let hot = menu.hot == Some(*slot);
             let panel = if hot { self.color_accent } else { dark };
-            let text = if hot { white } else { self.color_measure };
+            let disabled = menu.items.iter().any(|item| item.slot == *slot && item.disabled);
+            let text = if disabled { vec4(0.55, 0.55, 0.55, 1.0) } else if hot { white } else { self.color_measure };
             self.menu_pill(cx, *rect, lines, panel, text);
         }
         // what the stroke will do: its words beside the hot pill, away from the hub
@@ -451,11 +454,12 @@ impl FabToolOverlay {
         // a press on the kind filter's strip sets it
         if let Event::MouseDown(e) = event {
             if crate::tools::picks::active(state) {
-                if let Some((_, kind)) = crate::tools::picks::strip(self.area.rect(cx)).into_iter().find(|(r, _)| r.contains(e.abs)) {
+                let controls = picks::strip_view(state, self.pane, self.area.rect(cx));
+                if let Some((_, kind)) = crate::tools::picks::strip(controls).into_iter().find(|(r, _)| r.contains(e.abs)) {
                     cx.action(PickAction::Filter(kind));
                     return;
                 }
-                if let Some((.., command)) = crate::tools::picks::commands(self.area.rect(cx), &state.picks.list).into_iter().find(|(r, ..)| r.contains(e.abs)) {
+                if let Some((.., command)) = crate::tools::picks::commands(controls, &state.picks.list).into_iter().find(|(r, ..)| r.contains(e.abs)) {
                     cx.action(crate::api::ShellAction::Command(command.into()));
                     return;
                 }
@@ -1118,6 +1122,7 @@ impl Widget for FabToolOverlay {
                     role: a11y_tree::Role::MenuItem, bounds: makepad_platform::a11y::semantic_rect(*rect),
                     pos_in_set: i as u32 + 1, ..Default::default()
                 };
+                node.states.set(a11y_tree::States::DISABLED, item.disabled);
                 makepad_platform::a11y::set_string(&mut node.name, &item.label);
                 makepad_platform::a11y::set_string(&mut node.description, &item.words);
                 out.push((MENU + 1 + *slot as u64, Some(MENU), node));

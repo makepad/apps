@@ -2022,6 +2022,10 @@ impl Widget for FabPartPanel {
         let p = &state.plate.parts[index];
         let object = &p.object;
         let v = &self.view;
+        if v.button(cx, ids!(body.transform.buttons.frame)).clicked(actions) {
+            cx.action(ShellAction::FrameSelected);
+        }
+        if state.slice_blocks_edits() { return; }
         if v.radio_button(cx, ids!(body.transform.rs.sxyz.scale.trail.lock)).clicked(actions) {
             state.ui.scale_locked = !state.ui.scale_locked;
             crate::ui::redraw(cx, &[ids!(tab_part)]);
@@ -2093,9 +2097,6 @@ impl Widget for FabPartPanel {
         if v.button(cx, ids!(body.transform.buttons.duplicate_copy)).clicked(actions) {
             duplicate_selected(cx, state, true);
         }
-        if v.button(cx, ids!(body.transform.buttons.frame)).clicked(actions) {
-            cx.action(ShellAction::FrameSelected);
-        }
         if v.button(cx, ids!(body.transform.buttons.delete)).clicked(actions) {
             delete_selected(cx, state);
         }
@@ -2124,6 +2125,11 @@ impl Widget for FabPartPanel {
                 v.widget(cx, ids!(body.params_row)).set_visible(cx, !state.ui.on_screen(crate::ui::editors::Editor::Parameters));
                 v.button(cx, ids!(body.transform.buttons.make_printable)).set_visible(cx, p.imported_mesh);
                 let can_dup = !state.slice_blocks_edits();
+                for id in [ids!(body.transform.xy), ids!(body.transform.rs), ids!(body.transform.anchor)] {
+                    v.widget(cx, id).set_visible(cx, can_dup);
+                }
+                v.button(cx, ids!(body.transform.buttons.drop)).set_enabled(cx, can_dup);
+                v.button(cx, ids!(body.transform.buttons.delete)).set_enabled(cx, can_dup);
                 v.button(cx, ids!(body.transform.buttons.duplicate_linked)).set_enabled(cx, can_dup);
                 v.button(cx, ids!(body.transform.buttons.duplicate_copy)).set_enabled(cx, can_dup);
                 v.label(cx, ids!(body.ident.size)).set_text(cx, &if p.triangles == 0 { format!("{} · SDF", size_text(&p)) } else { format!("{} · {} triangles", size_text(&p), p.triangles) });

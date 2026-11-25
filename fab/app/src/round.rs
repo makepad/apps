@@ -74,7 +74,7 @@ impl App {
     /// Start a command on the picks. True when a new plan was requested from the worker.
     pub(super) fn round_start(&mut self, cx: &mut Cx, op: Op) -> bool {
         self.round_again = None;
-        if self.picks.is_empty() {
+        if self.state.picks.list.is_empty() {
             let hint = match op {
                 Op::Pull => "Pick a face of an exact part to pull first (E)",
                 Op::Hole => "Pick the spot on a flat face of an exact part to drill first (E)",
@@ -87,7 +87,7 @@ impl App {
         }
         self.round_end(cx);
         let Some(host) = &mut self.host else { return false };
-        self.round_ask = Some((host.round_plan(Vec::new(), op), op));
+        self.round_ask = Some((host.round_plan(self.state.picks.list.iter().map(|p| p.id.clone()).collect(), op), op));
         true
     }
 
@@ -181,6 +181,12 @@ impl App {
             return;
         }
         self.round_ask = None;
+        if self.step_view.command_draft {
+            if let Some(host) = &mut self.host {
+                self.preview_floor = host.cancel_preview();
+            }
+            self.restore_committed(cx);
+        }
         if let Some(r) = self.round.take() {
             if self.drag_cap.as_ref().is_some_and(|c| c.key() == r.key) {
                 self.forget_drag();
@@ -198,8 +204,19 @@ impl App {
     /// build lost does not: a rounded edge is gone, its round's value still drags).
     pub(super) fn round_picks(&mut self, cx: &mut Cx) {
         let Some(r) = &self.round else { return };
-        if self.picks.iter().any(|p| !r.plan.picks.contains(&p.id)) {
+        if self.state.picks.list.iter().any(|p| !r.plan.picks.contains(&p.id)) {
             self.round_end(cx);
+        }
+    }
+
+    fn suspend_step_picking(&mut self) {
+        if self.state.steps.marker.is_some() && !self.step_view.command_draft {
+            self.step_view.command_draft = true;
+            self.step_view.gen += 1;
+            self.step_view.committed_gen = None;
+            self.state.steps.installed = None;
+            self.forget_view_points();
+            self.filter_view_picks();
         }
     }
 
@@ -231,10 +248,11 @@ impl App {
                 live_slice::set_drag_live(true);
                 self.state.params.set_pending(&key, value.clone());
                 // (a field part follows one change live; a batch of several builds a draft)
-                if self.field_drawn(object) && changes.len() == 1 {
+                self.suspend_step_picking();
+                if self.state.steps.marker.is_none() && self.field_drawn(object) && changes.len() == 1 {
                     self.request_live_with(&key, value, changes.pop());
                 } else if let Some(host) = &mut self.host {
-                    let gen = host.preview_changes(key.clone(), param_view::model_value(value), changes);
+                    let gen = host.preview_changes(key.clone(), param_view::model_value(value), changes, self.state.steps.marker.is_some());
                     self.preview_asks.insert(gen, (key, value.clone()));
                     self.preview_latest = gen;
                 }
@@ -268,7 +286,8 @@ impl App {
                 let changes = r.plan.template.changes(v);
                 let value = &fab::params::ParamValue::Num(v);
                 self.state.params.set_pending(&key, value.clone());
-                let field = self.field_drawn(object) && changes.len() == 1;
+                self.suspend_step_picking();
+                let field = self.state.steps.marker.is_none() && self.field_drawn(object) && changes.len() == 1;
                 if field {
                     self.request_live_with(&key, value, changes.first().cloned());
                 } else {

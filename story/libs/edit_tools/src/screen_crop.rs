@@ -1,6 +1,6 @@
 //! Crop keys for showing an app run on a device screen of another shape
 //! (motion3d `Device{crop: …}`, `Seq3D{crop: …}`): the run's focus track
-//! (`run.json`, CUTS.md §7.1) through the reframe camera (§7.2), so a
+//! (`run.json`) through the reframe camera, so a
 //! 16:9 run on a phone follows the action instead of stretching or
 //! showing only its centre.
 

@@ -1,4 +1,4 @@
-//! Build identity and the render cache key (CUTS.md §6.4 step 1, §6.5).
+//! Build identity and the render cache key.
 //!
 //! A run's render is fresh while its cache key — run revision, build
 //! identity, output format, platform (Makepad) commit — is the one a new

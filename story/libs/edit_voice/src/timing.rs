@@ -1,6 +1,6 @@
-//! A take's word times (CUTS.md §8.2), from the best source that gives a
-//! usable answer: the TTS's own timings (§9 P8), forced alignment of the
-//! known text against the take (§9 P9), else the take's speech envelope.
+//! A take's word times, from the best source that gives a
+//! usable answer: the TTS's own timings, forced alignment of the
+//! known text against the take, else the take's speech envelope.
 //! A source's answer is used only when it has exactly the text's words, in
 //! order, inside the take.
 

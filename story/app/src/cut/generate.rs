@@ -1,4 +1,4 @@
-//! Generate (CUTS.md §10.2–§10.4): the AI video maker, driven from the chat.
+//! Generate: the AI video maker, driven from the chat.
 //!
 //! The chat (`chat.rs`) is the one place to ask for something to be made. A
 //! request ("a 30 s 9:16 launch video for Notes, voiceover") is answered
@@ -940,7 +940,7 @@ impl crate::StoryApp {
     }
 
     /// The Generate loop's turn in the page pump: its calls go to Stage's
-    /// control API (CUTS.md §10.4), the same tools Claude Code reaches
+    /// control API, the same tools Claude Code reaches
     /// over MCP, so every change is an undoable, autosaved edit.
     pub(crate) fn pump_generate(&mut self, cx: &mut Cx) {
         if !self.video_cut.generate.headless_checked {

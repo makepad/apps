@@ -1,7 +1,7 @@
 //! Frame rates a cut is made or exported at: the presets (film, PAL, NTSC
 //! and their fractional rates, high rates) and any other the person types.
 //! Every rate renders natively: a cut's frame n is drawn at t = n / fps
-//! on locked time (CUTS.md §10).
+//! on locked time.
 
 /// The presets: what the pickers list, in order.
 pub const RATES: [(&str, f64); 12] = [

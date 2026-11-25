@@ -1,4 +1,4 @@
-//! The rendering kit (CUTS.md §10.2): every VFX a motion graphic or an
+//! The rendering kit: every VFX a motion graphic or an
 //! edit clip needs, as GPU passes on Makepad's pipeline, each a pure
 //! function of `t` and keyable parameters.
 //!

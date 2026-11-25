@@ -1,6 +1,6 @@
-//! The cut node types (CUTS.md §3.2). Every parameter is authored: an
+//! The cut node types. Every parameter is authored: an
 //! edit changes only by source edits, never by live endpoints, so a render
-//! is a pure function of the source (§3.3). Frame and audio ports carry the
+//! is a pure function of the source. Frame and audio ports carry the
 //! shared `stage.frame` and `stage.audio` types.
 //!
 //! `ParamDescriptor` has no `animatable` flag yet; [`animatable`] is the
@@ -26,7 +26,7 @@ pub const MAX_LAYERS: u32 = MAX_SEQUENCE;
 pub const PRELUDE: &str = include_str!("prelude.splash");
 
 /// Whether `param` of cut node `node` (its registered type name) may be
-/// written as `keys(...)`: the `*` parameters of §3.2.
+/// written as `keys(...)`: its animatable parameters.
 pub fn animatable(node: &str, param: &str) -> bool {
     matches!((node, param),
         ("Clip" | "Still", "opacity")
@@ -104,7 +104,7 @@ pub fn register_document(registry: &mut Registry) -> Result<(), String> {
     let source_in = || num("in", 0.0, "Source time at the span's start, in seconds, or `marker(@name, offset)` of the app run it plays.");
     let fit = || ident("fit", "fill", "@fill crops to cover, @fit letterboxes, @none places 1:1 centred. A source of the output's size is always 1:1.");
     let opacity = || num("opacity", 1.0, "How much of the picture shows, 0..1. Animatable.");
-    // Every audio source's gain, pan, fades and ducking (§8.1).
+    // Every audio source's gain, pan, fades and ducking.
     let audio_params = || vec![
         num("gain", 1.0, "Linear gain. Animatable."), num("pan", 0.0, "-1 left .. 1 right. Animatable."),
         num("fade_in", 0.0, "Seconds of fade from silence at the start."), num("fade_out", 0.0, "Seconds of fade to silence at the end."),
@@ -145,7 +145,7 @@ pub fn register_document(registry: &mut Registry) -> Result<(), String> {
         node("Stack", "Composes ordered layers over transparent, the first at the bottom.",
             vec![param("blend", Literal::Arr(Vec::new()), "Per-layer blend, in layer order: @normal, @add, @screen or @multiply. Missing entries are @normal."), span()],
             vec![input("layers", FRAME, true)], vec![output("frame", FRAME)]),
-        node("Reframe", "Crops a moving window out of a large picture for another aspect ratio (§7).",
+        node("Reframe", "Crops a moving window out of a large picture for another aspect ratio.",
             vec![param("aspect", Literal::Null, "`[w, h]`; nil is the output's aspect."),
                 param("crop", Literal::Null, "`[x, y, w, h]` in source pixels, usually `keys(...)` the solver wrote. Animatable."),
                 ident("mode", "auto", "@auto re-solves `crop` from `focus`; @keys keeps the authored crop."),
@@ -155,12 +155,12 @@ pub fn register_document(registry: &mut Registry) -> Result<(), String> {
         node("AudioClip", "Audio on the timeline, mixed offline for renders.",
             with(vec![src("The exact source: `asset(id, rev)` of Audio or Video, or `run(id, rev, render_id, render_rev)`."), source_in(), span()], audio_params()),
             vec![], vec![output("audio", AUDIO)]),
-        node("VoiceOver", "Spoken lines: the text is the truth, each line's take is a pinned Audio asset placed at the line's start (§8.2).",
+        node("VoiceOver", "Spoken lines: the text is the truth, each line's take is a pinned Audio asset placed at the line's start.",
             with(vec![param("voice", Literal::Null, "`{engine: @kokoro id: \"bm_daniel\" speed: 1.0}`; @indextts takes `reference: asset(id, rev)`."),
                 param("lines", Literal::Arr(Vec::new()), "`[line(text, at, take, key), …]`: `at` is edit seconds or `marker(@name, offset)` of `run`."),
                 param("run", Literal::Null, "The app run whose markers the lines use; nil is the one run the cut's clips play.")], audio_params()),
             vec![], vec![output("audio", AUDIO)]),
-        node("Subtitles", "Captions of an audio source, burned in word by word (§8.3): a VoiceOver's script, else its transcript.",
+        node("Subtitles", "Captions of an audio source, burned in word by word: a VoiceOver's script, else its transcript.",
             vec![ident("style", "none", "The kinetic-text preset (e.g. \"karaoke/pop\")."),
                 param("anchor", Literal::Null, "`vec2(x, y)` in output fractions, kept inside `safe`; nil is vec2(0.5, 0.8)."),
                 ident("safe", "none", "Safe-zone preset: @reels, @tiktok, @shorts or @none."),
@@ -169,7 +169,7 @@ pub fn register_document(registry: &mut Registry) -> Result<(), String> {
                 param("language", Literal::Str("en".into()), "The spoken language, for transcribing."),
                 num("font_size", 64.0, "Size in output pixels. Animatable."), span()],
             vec![input("source", AUDIO, false)], vec![output("frame", FRAME)]),
-        node("Generate", "A part of the timeline piped through an AI Hub generation flow and played as a clip (§10.5): its chosen take stretched over its span, its input while it has none, and its input outside its span.",
+        node("Generate", "A part of the timeline piped through an AI Hub generation flow and played as a clip: its chosen take stretched over its span, its input while it has none, and its input outside its span.",
             vec![span(),
                 param("flow", Literal::Null, "The FLOW preset that generates: `preset(\"bundled:image-to-video\")`."),
                 param("frame_at", Literal::Null, "Image-to-video: the cut second whose input frame starts the clip. Nil: video-to-video over the span."),
@@ -181,7 +181,7 @@ pub fn register_document(registry: &mut Registry) -> Result<(), String> {
                 param("takes", Literal::Arr(Vec::new()), "`[take(asset(id, rev), seed, key, seconds, model), …]`: every generated result, pinned."),
                 num("take", 0.0, "The index of the take the clip plays.")],
             vec![input("input", FRAME, false)], vec![output("frame", FRAME)]),
-        node("Graphic", "A Motion document (a `Motion` asset: text, shapes, SVG, images, shaders, 3D, UI) drawn over its span, its clock starting at the span's start (§10.2).",
+        node("Graphic", "A Motion document (a `Motion` asset: text, shapes, SVG, images, shaders, 3D, UI) drawn over its span, its clock starting at the span's start.",
             vec![src("The exact document: `asset(id, rev)` of a Motion asset."), span(),
                 ident("fit", "fit", "How the document's own size sits in the output: @fit letterboxes, @fill crops to cover, @none places 1:1 centred. Equal sizes are 1:1."),
                 param("params", Literal::Null, "`{name: value}`: the document's inputs (text, numbers, `\"#rrggbb\"` colours, `[x, y]`, `asset(id, rev)`)."),

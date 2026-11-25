@@ -1,4 +1,4 @@
-//! Motion graphics in cuts (CUTS.md §10.2): `Graphic` nodes load, pin
+//! Motion graphics in cuts: `Graphic` nodes load, pin
 //! their documents, and draw as `DrawKind::Graphic` on their own clock.
 
 use makepad_story_cut::graphic::InputValue;

@@ -133,9 +133,9 @@ makepad-stage-audio-media = { path = "engine/audio_media" }
 makepad-stage-asset-stream = { path = "stage/libs/asset_stream" }
 makepad-stage-audio-wave = { path = "stage/libs/audio_wave" }
 makepad-stage-live-video = { path = "stage/libs/live_video" }
-# The rendering kit: every VFX as keyable GPU passes (CUTS.md §10.2).
+# The rendering kit: every VFX as keyable GPU passes.
 makepad-stage-render-kit = { path = "engine/render_kit" }
-# Motion graphics: AI-authored Splash documents drawn on the GPU (CUTS.md §10.2).
+# Motion graphics: AI-authored Splash documents drawn on the GPU.
 makepad-motion        = { path = "engine/motion" }
 # The document font table: families, files, licences, where the files are.
 makepad-doc-fonts     = { path = "engine/fonts" }
@@ -147,7 +147,7 @@ makepad-kinetic-type-live = { path = "engine/kinetic_type" }
 # The kinetic type kits by name (Motion, the VJ, Sandbox).
 makepad-kinetic-kits  = { path = "engine/kinetic_kits" }
 # 3D motion graphics at three.js level: the Scene3D layer's scene graph,
-# geometry, materials, lights, GLB animation and post (CUTS.md §10.2).
+# geometry, materials, lights, GLB animation and post.
 makepad-stage-motion3d = { path = "engine/motion3d" }
 makepad-stage-vj-fx   = { path = "stage/libs/vj_fx" }
 # The content expansion interface and the two packs on it: the VJ effects
@@ -191,18 +191,18 @@ makepad-product-tools = { path = "libs/product_tools" }
 makepad-story-cut     = { path = "story/libs/cut" }
 # Decks: slides of looping cuts with transitions, live apps and demo steps (DECK).
 makepad-story-deck    = { path = "story/libs/deck" }
-# Voiceovers, word timings, transcripts and subtitle sidecars (CUTS.md §8).
+# Voiceovers, word timings, transcripts and subtitle sidecars.
 makepad-story-edit-voice = { path = "story/libs/edit_voice" }
-# The EDIT page's Generate agent: tools, loop, transcript and authoring guide (CUTS.md §10.2).
+# The EDIT page's Generate agent: tools, loop, transcript and authoring guide.
 makepad-story-video-agent = { path = "story/libs/video_agent" }
-# Audio as animation data: beats, onsets, energy, bands, sections; voice pitch, pauses, word emphasis (CUTS.md §10.3).
+# Audio as animation data: beats, onsets, energy, bands, sections; voice pitch, pauses, word emphasis.
 makepad-story-audio-features = { path = "story/libs/audio_features" }
 # The edit renderer: locked-time frames, MP4 and the EDIT preview.
 makepad-story-edit-render = { path = "story/libs/edit_render" }
 # The agent loop CLI and library: inspect, frame, strip, onion, timeline,
-# audio analyze, draft renders (CUTS.md §10.2).
+# audio analyze, draft renders.
 makepad-story-edit-tools = { path = "story/libs/edit_tools" }
-# App runs: the AppRun script executor, focus track and publisher (CUTS.md §6).
+# App runs: the AppRun script executor, focus track and publisher.
 makepad-story-app-run = { path = "story/libs/app_run" }
 makepad-story-production = { path = "story/libs/production" }
 # The evaluation harness for AI-generated videos (`makepad-video-eval`).

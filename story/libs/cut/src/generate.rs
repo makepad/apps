@@ -1,4 +1,4 @@
-//! Generative segments (CUTS.md §10.5): a part of the timeline piped
+//! Generative segments: a part of the timeline piped
 //! through an AI Hub generation flow and played as a clip.
 //!
 //! ```splash
@@ -133,7 +133,7 @@ pub enum Staleness {
     Unkeyed,
 }
 
-/// What a Generate segment is now (the render bar's states, §10.5).
+/// What a Generate segment is now (the render bar's states).
 #[derive(Clone, Debug, PartialEq)]
 pub enum GenState {
     /// No take yet: plays its input.
@@ -229,8 +229,8 @@ pub fn settings_digest(gen: &GenerateNode, seed: u64, model: &str) -> u64 {
     hash.0
 }
 
-/// The key of a take of `gen` made with `seed` by `model` (CUTS.md §10.5
-/// "Cache key"): `gk1-<input><settings>`, two 64-bit halves, so a changed
+/// The key of a take of `gen` made with `seed` by `model` (its cache
+/// key): `gk1-<input><settings>`, two 64-bit halves, so a changed
 /// key tells whether the input or the settings moved.
 pub fn generate_key(eval: &CutEval<'_>, gen: &GenerateNode, seed: u64, model: &str) -> String {
     format!("{KEY_VERSION}-{:016x}{:016x}", input_digest(eval, gen), settings_digest(gen, seed, model))
@@ -395,7 +395,7 @@ impl Chunk {
 }
 
 /// Cut `length` seconds into chunks a model with a maximum of `max`
-/// seconds per job can make (§10.5 "Long spans"). Consecutive chunks
+/// seconds per job can make (a long span is made in chunks). Consecutive chunks
 /// overlap by at least `overlap` (clamped to half a chunk) so the seams can
 /// be blended; all chunks have one length, spread evenly. A span no longer
 /// than `max` is one chunk.
@@ -519,7 +519,7 @@ pub struct BlendPart {
 
 /// The cut that plays `parts` one after another over `length` seconds,
 /// each stretched over its chunk, dissolving across every overlap
-/// (§10.5 "blended at the seams"). Rendered, it is the take.
+/// (blended at the seams). Rendered, it is the take.
 pub fn blend_edit_source(parts: &[BlendPart], length: f64, width: u32, height: u32, fps: f64, fit: Fit) -> String {
     let fit = match fit {
         Fit::Fill => "fill",

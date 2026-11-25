@@ -1,5 +1,5 @@
-//! Story's live implementation of the AI control API (CUTS.md §10.4,
-//! `makepad-studio-api`): the tool registry's handlers over the CUT and
+//! Story's live implementation of the AI control API
+//! (`makepad-studio-api`): the tool registry's handlers over the CUT and
 //! DECK pages, the generation studio, the library and app runs. The status,
 //! document tree, library, effect, kernel and generation tools are
 //! `makepad-product-tools`'s, over this window's [`Documents`] (the deck on
@@ -11,7 +11,7 @@
 //! - **AI services, MCP and CLI**: the service ports in `cut::chat` call
 //!   the same host through the process's makepad-remote `app` service.
 //!
-//! **CUT is the target** (CUTS.md §1 principle 5): every mutating tool
+//! **CUT is the target**: every mutating tool
 //! acts on the cut open in the CUT page, through the page's own
 //! operations (`ops::apply`, the same source-preserving patchers), and
 //! lands as one step on the page's undo stack, visible at once. The ops run
@@ -2201,7 +2201,7 @@ fn register(registry: &mut Registry<Handler>) {
             registry.register(name, *handler);
         }
     }
-    // G1's generative segments (CUTS.md §10.5): this Stage's own tools.
+    // G1's generative segments: this Stage's own tools.
     let generate: &[(&str, Handler)] = &[
         ("generate_add", |ctx, args| generate_tool(ctx, "generate_add", args)),
         ("generate_run", |ctx, args| generate_tool(ctx, "generate_run", args)),

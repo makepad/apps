@@ -1,4 +1,4 @@
-//! The executor (CUTS.md §6.4, §6.6): build the app, launch it hidden at
+//! The executor: build the app, launch it hidden at
 //! the run's output, record the script, write `run.mp4` and `run.json`.
 //! Validate mode runs the same script at 5 fps after resolving its targets
 //! against the launch dump, and publishes nothing.
@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-/// Validate mode's frame rate (§6.6).
+/// Validate mode's frame rate.
 pub const VALIDATE_FPS: u32 = 5;
 pub const RUN_JSON_FORMAT: &str = "makepad-app-run/1";
 
@@ -227,7 +227,7 @@ pub fn execute(source: &str, mut opts: RunOptions) -> Result<RunResult, String> 
         ("failures", script.runner.track.failures_json()),
         ("capture", json::obj(vec![("hash", json::s(&hash)), ("frames", Value::Int(captured as i64))])),
     ]);
-    // §6.4: a validation next to a full run of the same directory is
+    // A validation next to a full run of the same directory is
     // compared with it (marks on the script's schedule).
     let sibling = out_dir.join(if opts.validate { "run.json" } else { "validate.json" });
     if let Some(other) = std::fs::read(&sibling).ok().and_then(|b| json::parse_depth(&b, 32).ok()) {
@@ -262,7 +262,7 @@ fn record_run(
     out_dir: &Path,
     stem: &str,
 ) -> Result<(Script, Vec<String>), String> {
-    // §6.4 step 3: exact pixels or nothing.
+    // Exact pixels or nothing.
     let px = session.window_px()?;
     if px != (output.width, output.height) {
         return Err(format!(
@@ -413,7 +413,7 @@ pub fn check_targets(doc: &AppRunDoc, rows: &[crate::driver::Row]) -> Result<Vec
 }
 
 /// How two runs of one script differ in their marks: the determinism
-/// check validate mode makes against a full run (§6.4). A wait lasts as
+/// check validate mode makes against a full run. A wait lasts as
 /// many frames as the app needs to settle or show something, so at 5 fps it
 /// is longer than at 60, and so is the spacing that keeps two presses on
 /// one spot from becoming a double click; marks are therefore compared on

@@ -1,4 +1,4 @@
-//! Voiceovers and subtitles for Stage's edits (CUTS.md §8.2, §8.3).
+//! Voiceovers and subtitles for Stage's edits.
 //!
 //! - [`synth`]: a line's take from TTS (Kokoro by default, IndexTTS opt-in).
 //! - [`timing`]: the take's word times, in order of preference: the TTS's
@@ -32,7 +32,8 @@ pub use synth::{generate_line, Take, VoiceError};
 pub use timing::{word_timings, ForcedAligner, TimingSource};
 
 /// Whether `line` needs (re)generating in `voice`: it has no take, or its
-/// take was made for other text or another voice (§8.2, the §6.5 model).
+/// take was made for other text or another voice (as with an app run's
+/// render, a take is redone only when what it was made from changed).
 pub fn stale(line: &VoiceLine, voice: &VoiceSpec) -> bool {
     line.stale(voice)
 }

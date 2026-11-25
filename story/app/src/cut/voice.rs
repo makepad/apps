@@ -1,4 +1,4 @@
-//! Voiceovers on the CUT page (CUTS.md §8.2): lines as blocks on their
+//! Voiceovers on the CUT page: lines as blocks on their
 //! track, their words edited in the inspector, and takes spoken on the
 //! media worker and pinned into the line. The text is the truth: a line
 //! whose words or voice changed since its take shows as stale until it is

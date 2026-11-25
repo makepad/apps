@@ -1,4 +1,4 @@
-//! Takes and transcripts in the library (CUTS.md §8.2, §8.3).
+//! Takes and transcripts in the library.
 //!
 //! - A take is an `Audio` asset: the WAV plus its word times as the
 //!   `Lyrics` side-channel (`vj-lyrics` v5). Its tags carry its

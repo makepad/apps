@@ -27,7 +27,7 @@ pub struct FrameTime {
     /// Output frame rate (for the motion-blur shutter).
     pub fps: f32,
     /// The edit time of the layer's t = 0 (audio features are read on the
-    /// edit's clock, CUTS.md §10.3).
+    /// edit's clock).
     pub edit_offset: f32,
 }
 

@@ -1,4 +1,4 @@
-# 3D motion graphics (CUTS.md §10.2 Scene3D): a Splash-authored scene graph
+# 3D motion graphics (the Scene3D layer): a Splash-authored scene graph
 # evaluated as a pure function of `t` — groups and cameras, procedural and
 # extruded geometry, 3D type, instancing, particles and fat lines, PBR /
 # physical / toon / matcap / custom shader materials, lights with soft

@@ -1,4 +1,4 @@
-//! The CUT page (CUTS.md §4): a timeline editor over one cut's Splash.
+//! The CUT page: a timeline editor over one cut's Splash.
 //!
 //! Top: the library (lanes VIDEO, IMAGE, AUDIO, CUTS, APP RUNS and the
 //! bundled effects and transitions, as a thumbnail grid), the viewer at the
@@ -43,7 +43,7 @@ mod cut_structure;
 mod cut_panel;
 mod generate;
 mod new_video;
-// Generative segments (CUTS.md §10.5): the GENERATE section and its jobs.
+// Generative segments: the GENERATE section and its jobs.
 mod generate_segments;
 pub(crate) mod ops;
 pub(crate) mod open_doc;
@@ -54,7 +54,7 @@ mod render;
 mod rates;
 mod render_ui;
 use makepad_story_cut::source;
-// The AI control API's host (CUTS.md §10.4): a child of this page so it
+// The AI control API's host: a child of this page so it
 // drives the page's own session and ops.
 #[path = "../studio_api_host.rs"]
 mod studio_api_host;
@@ -888,7 +888,7 @@ const LANES: [(LiveId, PageLane); 10] = [
     (live_id!(cut_lane_trans), PageLane::Transitions),
 ];
 
-/// A new cut: one picture stack and the output (CUTS.md §3).
+/// A new cut: one picture stack and the output.
 pub fn template(width: u32, height: u32, label: &str) -> String {
     format!(
         "use mod.flow.*\nuse mod.cut.*\n\n// The picture: every video block, bottom first.\nlet main = Stack{{layers: []}}\nlet out = CutOutput{{frame: main.out(@frame) audio: []}}\n\nFlow{{\n    kind: @cut\n    label: {}\n    output: {{width: {width} height: {height} fps: {fps}}}\n    duration: 30.0\n    bpm: 120\n    main, out\n}}\n",
@@ -913,7 +913,7 @@ struct FolderOpen {
     reload: bool,
 }
 
-/// A render of a saved cut revision on its way (CUTS.md §9).
+/// A render of a saved cut revision on its way.
 struct Rendering {
     /// The library revision rendered; `None`: a folder cut (its files are
     /// its saved state; its render is a file, never published).
@@ -1174,7 +1174,7 @@ fn exact(asset: &AssetRef) -> Option<AssetRevisionRef> {
 }
 
 /// An app run clip's exact reference: the run revision and the render it
-/// pins (CUTS.md §3.1).
+/// pins.
 fn run_ref(run: &AssetRevisionRef, render: &AssetRevisionRef) -> RunRef {
     RunRef { id: run.asset_id.to_string(), rev: run.revision.to_string(), render_id: render.asset_id.to_string(), render: render.revision.to_string() }
 }
@@ -2775,7 +2775,7 @@ impl VideoCut {
             KeyCode::KeyS if cmd => self.save(cx),
             KeyCode::KeyS => self.skim_off = !self.skim_off,
             KeyCode::KeyT if cmd => self.add_default_transitions(),
-            // ⌃R: generate the selection's takes (in/out), ⇧⌃R: generate all (§10.5).
+            // ⌃R: generate the selection's takes (in/out), ⇧⌃R: generate all.
             KeyCode::KeyR if key.modifiers.control && !key.modifiers.logo => self.generate_selection(key.modifiers.shift),
             KeyCode::KeyT => self.op(CutOp::AddTitle { start: self.playhead, text: "Title".into() }),
             KeyCode::KeyV => self.add_voice_line(),
@@ -3894,7 +3894,7 @@ impl VideoCut {
         if self.render_failed.is_some() {
             return controls::RenderLook::Failed;
         }
-        // Renders are ephemeral (CUTS.md §10.1): the button shares.
+        // Renders are ephemeral: the button shares.
         controls::RenderLook::Idle
     }
 
@@ -4340,7 +4340,7 @@ impl VideoCut {
             let (eval, sizes) = self.eval(&doc);
             sketch(&eval.frame_plan(t), &|media| sizes.get(media).copied())
         });
-        // A new revision is a new renderer (CUTS.md §9, cut_render).
+        // A new revision is a new renderer (a render is of one exact revision).
         let renderer = (self.rendered != Some(revision)).then(|| {
             let job = CutJob { doc: doc.clone(), marks: HashMap::new(), resolver: Box::new(store::LazyStoreMedia::new()), audio: false };
             Box::new(RenderPreview::new(cx, job).with_sound()) as Box<dyn PreviewSource>

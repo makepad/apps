@@ -1,4 +1,4 @@
-# The evaluation harness for AI-generated videos (CUTS.md §10.2): a fixed
+# The evaluation harness for AI-generated videos: a fixed
 # benchmark of briefs, run through the in-app generator headlessly against
 # a chosen model, measured (inspect, render, safe zones, motion density,
 # brief conformance) and judged by a vision review against the written

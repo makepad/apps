@@ -1,4 +1,4 @@
-//! The cut renderer (CUTS.md §3.3, §8, §10, §11): a cut drawn frame by frame
+//! The cut renderer: a cut drawn frame by frame
 //! on locked time. [`engine`] loads a cut (every exact reference resolved
 //! on a worker, effects built on the pool) and records frame `t` into
 //! offscreen passes once the exact clip frames it shows have arrived;

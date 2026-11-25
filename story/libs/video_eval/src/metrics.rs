@@ -59,7 +59,7 @@ impl CutFacts {
                 _ => {}
             }
         }
-        // Graphic nodes are kept apart from `nodes` (CUTS.md §10.2).
+        // Graphic nodes are kept apart from `nodes`.
         f.graphics = doc.graphics.len() as u32;
         f.nodes += f.graphics;
         f

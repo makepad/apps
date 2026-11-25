@@ -1,4 +1,4 @@
-//! Motion graphics in a cut (CUTS.md §10.2): `Graphic{src: asset(id, rev)
+//! Motion graphics in a cut: `Graphic{src: asset(id, rev)
 //! span: [s, l] fit: @fit params: {headline: "Hi" accent: "#ff5a36"}}`
 //! draws a Motion document (a `Motion` asset) over its span, its clock
 //! starting at the span's start. `params` fill the document's declared

@@ -25,7 +25,7 @@ pub fn closest<'a>(wrong: &str, names: impl IntoIterator<Item = &'a str>) -> Opt
 // Audio
 // ---------------------------------------------------------------------------
 
-/// A per-frame audio feature a value can follow (CUTS.md §10.3). The host
+/// A per-frame audio feature a value can follow. The host
 /// supplies precomputed curves, so a frame stays a pure function of `t`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AudioFeature {
@@ -66,8 +66,8 @@ impl AudioFeature {
     }
 }
 
-/// The host's audio analysis. `t` is the EDIT's global time (CUTS.md
-/// §10.3 "Time domains"): a pulse on every beat stays on the beat wherever
+/// The host's audio analysis. `t` is the EDIT's global time (audio is
+/// read on the edit's clock, not the clip's): a pulse on every beat stays on the beat wherever
 /// the clip sits. A render samples precomputed analysis; inside the live VJ
 /// graph the host binds the same features to the live transport and levels.
 /// A missing source reads 0.

@@ -1,4 +1,4 @@
-// CUTS.md §8: music ducked under a voiceover with subtitles.
+// Music ducked under a voiceover with subtitles.
 use mod.flow.*
 use mod.cut.*
 

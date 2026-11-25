@@ -1,4 +1,4 @@
-//! Audio as animation data (CUTS.md §10.3).
+//! Audio as animation data.
 //!
 //! What a Motion document, the edit's musical and spoken time references
 //! (`beat(n)`, `bar(n, b)`, `onset(n)`, `section(@drop)`, `word(@voice, i)`)

@@ -69,7 +69,7 @@ script_mod! {
         }
     }
 
-    // The encoder's picture of the output (an export, CUTS.md §9), drawn
+    // The encoder's picture of the output (an export), drawn
     // into a target of its own after the output. `enc`: the encoded size,
     // how many output pixels a side each encoded pixel averages (1, or 2
     // for a half-size render) and whether the picture's primaries are not
@@ -598,7 +598,7 @@ impl Compositor {
                     pass.begin(cx, transparent);
                     self.draws.title.text_style.font_size = *font_size as f32;
                     if let Some(karaoke) = karaoke {
-                        // A caption (§8.3). `@movie` (the default): the
+                        // A caption. `@movie` (the default): the
                         // whole line, in rows that fit the safe region's
                         // width, centred on the anchor and kept inside it, white over a soft shadow,
                         // no word-by-word progression. `karaoke/…`
@@ -612,7 +612,7 @@ impl Compositor {
                             karaoke.words.clone()
                         };
                         let title = &mut self.draws.title;
-                        // The caption's safe region in pixels (§8.3, the
+                        // The caption's safe region in pixels (the
                         // platform bands kept clear); none: the frame.
                         let (fw, fh) = (op.size.0 as f64, op.size.1 as f64);
                         let safe = if karaoke.safe[2] > 0.0 && karaoke.safe[3] > 0.0 {

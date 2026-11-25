@@ -1,4 +1,4 @@
-//! A voiceover line's take (CUTS.md §8.2): the line's text spoken by its
+//! A voiceover line's take: the line's text spoken by its
 //! voice, with word times. Kokoro-82M by default (Apache-2.0 weights, 24
 //! kHz); IndexTTS voice cloning behind the `indextts` feature (bilibili
 //! Model Use License: restricted, review before production or commercial
@@ -140,7 +140,7 @@ impl Synthesizer {
         Self { paths, ..Self::default() }
     }
 
-    /// Word times from forced alignment when the engine gives none (§9 P9).
+    /// Word times from forced alignment when the engine gives none.
     pub fn with_aligner(mut self, aligner: Box<dyn ForcedAligner + Send>) -> Self {
         self.aligner = Some(aligner);
         self

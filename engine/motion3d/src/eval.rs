@@ -22,7 +22,7 @@ pub struct EvalInput<'a> {
     pub aspect: f32,
     pub audio: &'a dyn AudioSource,
     /// The edit time of the scene's t = 0 (audio is sampled on the edit's
-    /// clock, CUTS.md §10.3).
+    /// clock).
     pub edit_offset: f32,
 }
 

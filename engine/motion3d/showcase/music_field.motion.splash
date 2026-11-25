@@ -2,7 +2,7 @@ use mod.motion.*; use mod.scene; use mod.post
 // An instanced field that plays the music: 12 000 prisms rise with the
 // bass in a ring wave from the centre, glow on the hats, and a hero shape
 // pulses on every beat. Audio is sampled on the edit's clock, so the pulses
-// stay on the grid wherever this clip sits (CUTS.md §10.3).
+// stay on the grid wherever this clip sits.
 Motion{
     size: vec2(1920, 1080)
     duration: 8.0

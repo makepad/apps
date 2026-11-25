@@ -1,4 +1,4 @@
-//! Source-preserving writes of a cut (CUTS.md §4 "Save").
+//! Source-preserving writes of a cut: a save changes only the text of what was edited.
 //!
 //! Nodes are added, removed and rewired through the flow crate's patchers
 //! (`patch_add_nodes_closure_with_registry`, `patch_inputs_…`,
@@ -10,7 +10,7 @@
 //! or a comment, so every other byte of the cut stays as written.
 //!
 //! Parameter values (spans, `in`, `track`, the header) have no flow patcher
-//! yet (CUTS.md §4 asks for one); [`Patcher::set_params`] replaces exactly
+//! yet (the timeline wants one); [`Patcher::set_params`] replaces exactly
 //! the value text of each field and proves the result: the cut loads, and
 //! its graph equals the old graph with those parameters set.
 //!

@@ -1,4 +1,4 @@
-//! Word times without a model (CUTS.md §8.2, third choice): the take's
+//! Word times without a model (the last of its three sources): the take's
 //! speech envelope says where the voice starts, stops and pauses; the words
 //! of the known text are spread over the voiced time in proportion to their
 //! length, and a word boundary near a pause moves onto it.

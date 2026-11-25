@@ -1,4 +1,4 @@
-//! The generate bar under the ruler (CUTS.md §10.5), Generate selection (⌃R)
+//! The generate bar under the ruler, Generate selection (⌃R)
 //! and Generate all (⇧⌃R), and the render's settings, file copy and result
 //! lines (the settings are the `render_cut` card's).
 
@@ -40,7 +40,7 @@ pub struct RenderUi {
 }
 
 impl VideoCut {
-    /// Generate bands (§10.5) say their state: generating (with progress),
+    /// Generate bands say their state: generating (with progress),
     /// needs generation, or an old take.
     pub(super) fn with_generate_states(&self, mut projection: super::project::Projection) -> super::project::Projection {
         use super::generate_segments::SegmentState as Gen;

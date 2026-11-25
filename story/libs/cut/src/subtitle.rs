@@ -1,4 +1,4 @@
-//! Captions (CUTS.md §8.3): timed words broken into short captions, the
+//! Captions: timed words broken into short captions, the
 //! word-by-word highlight at a time, and where a caption may sit inside a
 //! platform's safe zone. Pure: the same captions are burned into frames and
 //! written as SRT and WebVTT sidecars.
@@ -170,7 +170,7 @@ pub const CAPTION_MAX_LINES: usize = 2;
 /// The smallest fraction of its authored size a caption shrinks to.
 pub const CAPTION_MIN_SCALE: f64 = 0.6;
 
-/// Where a caption goes (§8.3 `@movie`): strictly inside the safe zone.
+/// Where a caption goes (`@movie`): strictly inside the safe zone.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CaptionPlacement {
     /// The caption block's centre, in output fractions.

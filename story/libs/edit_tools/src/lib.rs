@@ -1,4 +1,4 @@
-//! The agent loop over edits and motion documents (CUTS.md §10.2): the
+//! The agent loop over edits and motion documents: the
 //! commands a person or an AI agent runs while writing a cut, each with a
 //! short human report and a machine-readable one (`strict_json::Value`).
 //!

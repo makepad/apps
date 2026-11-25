@@ -1,4 +1,4 @@
-//! Generative segments on the CUT page (CUTS.md §10.5): a clip or a part
+//! Generative segments on the CUT page: a clip or a part
 //! of the timeline piped through a FLOW preset on the LAN's AI Hub nodes
 //! (image-to-video, and video-to-video as keyframes of the input chunk by
 //! chunk), each result a pinned `Video` take of a `Generate` node.
@@ -181,7 +181,7 @@ pub(super) fn video_presets(infos: &[PresetInfo]) -> Vec<VideoPreset> {
     }).collect()
 }
 
-/// A segment's state for the render bar and the take switcher (§10.5).
+/// A segment's state for the render bar and the take switcher.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SegmentState {
     NeedsGeneration(GenState),
@@ -1453,8 +1453,8 @@ fn generate_for<'d>(doc: &'d CutDoc, selected: Option<&str>, playhead: f64) -> O
 }
 
 impl VideoCut {
-    /// The render bar's generative segments (CUTS.md §10.5 "one render
-    /// system"): every Generate's span and state.
+    /// The render bar's generative segments (rendered by the same system as
+    /// the rest of the cut): every Generate's span and state.
     pub(super) fn generate_segments(&self) -> Vec<Segment> {
         let Some(session) = &self.session else { return Vec::new() };
         let doc = &session.doc;
@@ -1473,7 +1473,7 @@ impl VideoCut {
         }).unwrap_or_default()
     }
 
-    /// The viewer's badge at edit time `t` (CUTS.md §10.5: a segment
+    /// The viewer's badge at edit time `t` (a segment
     /// without a current take shows its input, badged): `(node, text)`.
     fn generate_badge(&self, t: f64) -> Option<(String, String)> {
         self.generate_segments().into_iter().find(|segment| segment.start <= t && t < segment.end).and_then(|segment| match segment.state {
@@ -1533,7 +1533,7 @@ impl VideoCut {
     }
 
     /// Generate every segment that needs it and overlaps `[t0, t1)` (Render
-    /// Selection / Render All, §10.5).
+    /// Selection / Render All).
     pub(super) fn generate_range(&mut self, cx: &mut Cx, t0: f64, t1: f64, count: usize) -> usize {
         let wanted: Vec<String> = self.generate_segments().into_iter()
             .filter(|segment| matches!(segment.state, SegmentState::NeedsGeneration(_)) && segment.start < t1 && t0 < segment.end)
@@ -1693,8 +1693,8 @@ pub(super) fn handle_actions(page: &mut VideoCut, cx: &mut Cx, ui: &WidgetRef, a
 
 // ------------------------------------------------------------------ AI tools
 
-/// The control API's generative-segment tools (CUTS.md §10.4 family
-/// "Assets / generation"), in A1's registry format. Stage registers them
+/// The control API's generative-segment tools (its "Assets / generation"
+/// family), in A1's registry format. Stage registers them
 /// with `Registry::add_local`, handled by [`call_tool`].
 /// Run tool `name` with `args` (the host's handler for the catalogue's generate tools).
 /// `generate_run` answers at once with the job id: the job runs on the
@@ -1844,7 +1844,7 @@ impl StoryApp {
         self.video_cut.generate_segments()
     }
 
-    /// Render Selection / Render All (§10.5): generate `count` takes of
+    /// Render Selection / Render All: generate `count` takes of
     /// every segment in `[t0, t1)` that needs generation; how many.
     pub fn generate_range(&mut self, cx: &mut Cx, t0: f64, t1: f64, count: usize) -> usize {
         self.video_cut.generate_range(cx, t0, t1, count)

@@ -1,5 +1,5 @@
 //! Real filmstrips for clips whose picture is drawn, not decoded: motion
-//! graphics (`Graphic`, CUTS.md §10.2) and nested cuts (compound clips).
+//! graphics (`Graphic`) and nested cuts (compound clips).
 //! Each such clip is rendered alone, as a tiny edit holding only its own
 //! node at a small output size, at a few of its local times, through the
 //! same cut_render engine as the viewer (locked time, the frame grid).

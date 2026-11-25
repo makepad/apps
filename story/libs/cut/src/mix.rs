@@ -1,4 +1,4 @@
-//! The cut's mix (CUTS.md §8.1, §10): every sound of a cut, from
+//! The cut's mix: every sound of a cut, from
 //! decoded PCM, at its gain and pan per sample (keys, fades and ducking
 //! included), band-limited resampled into 48 kHz stereo, in pieces of any
 //! size (the export pushes one video frame's worth at a time); and the
@@ -27,7 +27,7 @@ const MEASURE_BLOCK: usize = SAMPLE_RATE as usize;
 /// Shared with the encoder worker.
 pub struct AudioMix {
     pub doc: Arc<CutDoc>,
-    /// The cut with every cut it nests (§3.1); `None` evaluates `doc`
+    /// The cut with every cut it nests; `None` evaluates `doc`
     /// alone.
     pub tree: Option<Arc<CutTree>>,
     pub marks: HashMap<RunRef, HashMap<String, f64>>,

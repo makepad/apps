@@ -117,7 +117,7 @@ pub enum StoreJob {
     Details { reference: AssetRevisionRef, edit: bool, tree: Option<TreeDocument> },
     /// The page's pane sizes: read them (`None`) or write them.
     Layout(Option<String>),
-    /// Publish a finished render of `edit` (CUTS.md §2).
+    /// Publish a finished render of `edit`.
     PublishRender { edit: AssetRevisionRef, path: Option<String>, render: Box<RenderResult>, title: String },
 }
 
@@ -769,7 +769,7 @@ fn document_noun(kind: AssetKind) -> &'static str {
 }
 
 /// Publish a new revision of a cut or a deck whose dependencies are every
-/// revision its source names (CUTS.md §2, §4).
+/// revision its source names.
 fn save(client: &mut AssetClient, request: &SaveRequest) -> Result<AssetRevisionRef, String> {
     let mut dependencies = Vec::new();
     for dep in &request.deps {
@@ -865,7 +865,7 @@ impl makepad_story_edit_render::MediaResolver for LazyStoreMedia {
         self.inner()?.run_data(run)
     }
 
-    /// A Graphic's Motion document (§10.2), for the viewer and renders.
+    /// A Graphic's Motion document, for the viewer and renders.
     fn motion_source(&mut self, motion: &AssetRef) -> Result<String, String> {
         if let Some(found) = makepad_story_edit_render::media::folder::text(motion) { return found; }
         self.inner()?.motion_source(motion)

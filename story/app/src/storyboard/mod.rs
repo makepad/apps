@@ -1,4 +1,4 @@
-//! The storyboard (CUTS.md §10.2, §10.4, §10.6): a 2D board beside the
+//! The storyboard: a 2D board beside the
 //! CUT page's timeline where the person and the AI work out the video's
 //! story. Time runs across, rows run down (story, visuals, voiceover,
 //! music, references); the items are scene cards, notes and references.

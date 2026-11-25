@@ -1,4 +1,4 @@
-//! Generative segments (CUTS.md §10.5): the Generate node's loading, its
+//! Generative segments: the Generate node's loading, its
 //! plan, keys and staleness, and the helper edits the host renders.
 
 use makepad_story_cut::generate::*;

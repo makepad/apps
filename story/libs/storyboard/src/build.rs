@@ -8,7 +8,7 @@
 //!   line goes stale until it is spoken again); a deleted card deletes its
 //!   blocks and, if the person chooses, closes the gap; a reference added
 //!   with role `@use` goes on the timeline; one with `@generate` becomes a
-//!   generative segment (CUTS.md §10.5) through the same tools as the
+//!   generative segment through the same tools as the
 //!   Generate page's; a new voiceover note becomes a line.
 //! - **Judgement** (a card's text, mood or look changed, a new scene card)
 //!   becomes a small scoped task for the AI with only that scene's context

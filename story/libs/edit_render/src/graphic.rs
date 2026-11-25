@@ -1,4 +1,4 @@
-//! Motion graphics in the cut renderer (CUTS.md §10.2): the compositor's
+//! Motion graphics in the cut renderer: the compositor's
 //! `DrawKind::Graphic` ops (a `Graphic` node's Motion document, or a
 //! `Title` lowered to the built-in "title" document) drawn by
 //! `makepad_motion_draw::MotionDraw` into the op's texture, on the
@@ -336,7 +336,7 @@ impl FilmLoad {
     }
 }
 
-/// The cut's voiceovers and songs as graphics hear them (§10.3): each
+/// The cut's voiceovers and songs as graphics hear them: each
 /// VoiceOver node's placed lines and word times, on the cut's clock, so
 /// `word(@vo, …)`, `line(@vo, …)` and `voice(@vo)` follow the takes; each
 /// song clip's sung words (`voice(@clip)`) and its analysis (`music(@clip)`:
@@ -746,7 +746,7 @@ impl Graphics {
         self.frames.clear();
     }
 
-    /// The cut's timing and signals, on the cut's clock (§10.3).
+    /// The cut's timing and signals, on the cut's clock.
     /// The song clips' analysed pictures on the cut's clock, for every
     /// graphic.
     pub fn set_audio_tracks(&mut self, tracks: HashMap<String, Arc<makepad_audio_reactive::AudioTrack>>) {

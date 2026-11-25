@@ -197,7 +197,7 @@ impl CutPreview {
     }
 
     /// Inside Stage: every clip load holds a slot of the VJ decks' decoder
-    /// `budget` (CUTS.md §11), and at most `max_loads` are open at once.
+    /// `budget`, and at most `max_loads` are open at once.
     pub fn with_budget(cx: &mut Cx, job: CutJob, budget: Arc<VideoBudget>, max_loads: usize) -> Self {
         Self::with_options(cx, job, EngineOptions { max_loads, budget: Some(Box::new(budget)) })
     }

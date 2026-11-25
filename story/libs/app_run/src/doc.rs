@@ -1,4 +1,4 @@
-//! `AppRunDoc::load`: evaluate an `AppRun{...}` file (CUTS.md §6.1) and
+//! `AppRunDoc::load`: evaluate an `AppRun{...}` file and
 //! check its header, collecting every problem with its source location.
 //!
 //! The file is ordinary Splash: `use mod.apprun.*` brings in the `AppRun`
@@ -465,7 +465,7 @@ mod tests {
 
 AppRun{
     label: "Notes: create a note"
-    app: "notes"                     // shared app registry id (§6.3)
+    app: "notes"                     // shared app registry id
     args: ["--demo"]
     output: {width: 1080 height: 1920 dpi_scale: 3.0 fps: 60}
     theme: "dark"

@@ -1,4 +1,4 @@
-//! The cut model's invariants (CUTS.md §4), checked after every op in
+//! The cut model's invariants, checked after every op in
 //! debug builds and tests:
 //!
 //! 1. Every node's picture is read at most once: an effect or transition

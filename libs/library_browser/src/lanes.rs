@@ -42,7 +42,7 @@ pub const POSTER_PENDING: &str = "poster-pending";
 /// Tree files are opened through their project card, with its pinned context.
 pub const TREE_FILE: &str = "tree-file";
 
-/// The page's library lanes (CUTS.md §4).
+/// The page's library lanes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum LibLane {
     #[default]
@@ -114,7 +114,7 @@ impl LibLane {
     }
 }
 
-/// A source's render (CUTS.md §2): none, one made from an older revision,
+/// A source's render: none, one made from an older revision,
 /// or one of the current head.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RenderState {

@@ -1,4 +1,4 @@
-# The edit renderer (CUTS.md §3.3, §9): an edit evaluated frame by frame on
+# The edit renderer: an edit evaluated frame by frame on
 # locked time into its own passes, read back and encoded to MP4 with its
 # audio mixed offline; the same compositor gives the EDIT page real preview
 # frames. A library the host drives from its draw, plus `makepad-edit-render`,
@@ -45,7 +45,7 @@ makepad-content-packs = { path = "../../../../apps/engine/content_packs" }
 makepad-stage-vj-pack = { path = "../../../../apps/stage/libs/vj_pack", optional = true }
 makepad-kinetic-pack = { path = "../../../../apps/stage/libs/kinetic_pack", optional = true }
 # Exact clip frames: `ReadVideo{at}` is the frame at or before `at`; Stage's
-# decoder budget, shared with the VJ decks (CUTS.md §11).
+# decoder budget, shared with the VJ decks.
 makepad-stage-asset-stream = { path = "../../../../apps/stage/libs/asset_stream" }
 # Whole-clip PCM for the offline mixdown.
 makepad-stage-audio-media = { path = "../../../../apps/engine/audio_media" }
@@ -64,7 +64,7 @@ makepad-stage-motion3d = { path = "../../../../apps/engine/motion3d", default-fe
 # Models a Scene3D places build in Stage's model host: an export waits for them.
 makepad-stage-model-host = { path = "../../../../apps/engine/model_host", optional = true }
 # A song's beats, onsets, energy and bands for the graphics that read it
-# (`music(@clip)`, CUTS.md §10.3).
+# (`music(@clip)`).
 makepad-story-audio-features = { path = "../audio_features" }
 # The song clips' pictures kinetic type and effects read (AudioTrack).
 makepad-audio-reactive = { path = "../../../../../libs/audio_reactive" }

@@ -178,7 +178,7 @@ pub enum Role {
     Reference,
     /// Goes into the video as it is.
     Use,
-    /// Source material for a generative segment (CUTS.md §10.5).
+    /// Source material for a generative segment.
     Generate,
 }
 
@@ -205,7 +205,7 @@ pub struct AssetRef {
     pub revision: String,
 }
 
-/// How a generative segment is made from a picture (CUTS.md §10.5).
+/// How a generative segment is made from a picture.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Gen {
     /// The reference item it starts from (a scene card's; a reference with

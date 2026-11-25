@@ -1,4 +1,4 @@
-// CUTS.md §10.5: a clip with an effect, piped through a video generator
+// A generative segment: a clip with an effect, piped through a video generator
 // over part of its span; the take plays stretched over the segment.
 use mod.flow.*
 use mod.cut.*

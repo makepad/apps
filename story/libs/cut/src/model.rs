@@ -1,6 +1,6 @@
 //! The typed edit model: what `CutDoc::load` extracts from an evaluated
 //! `kind: @cut` flow. Every value here is a plain copy of the Splash source;
-//! the source stays the document's truth (CUTS.md §1).
+//! the source stays the document's truth.
 
 use makepad_flow::{Graph, Loc};
 
@@ -37,7 +37,7 @@ pub enum DiagnosticKind {
     InvalidParam,
     /// A transition does not have both of its inputs, or has no timing.
     TransitionInputs,
-    /// More clips are active at one time than the decoders allow (§10).
+    /// More clips are active at one time than the decoders allow.
     TooManyClips,
     /// The wiring loops back on itself, or a cut nests itself (directly
     /// or through other edits).
@@ -69,7 +69,7 @@ pub struct AssetRef {
 
 /// An app run script revision and the render (a `Video` asset and revision)
 /// the cut pins: `run(id, rev, render_id, render_rev)`. Re-running never
-/// moves a cut (§6.5).
+/// moves a cut.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RunRef {
     pub id: String,
@@ -88,7 +88,7 @@ pub enum MediaRef {
     MissingOptional(String),
 }
 
-/// A clip's `in:`: seconds, or a marker of the run it plays (§3.1).
+/// A clip's `in:`: seconds, or a marker of the run it plays.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SourceTime {
     Seconds(f64),
@@ -160,7 +160,7 @@ impl Ease {
 
 /// One key: at `t` (seconds from the node's span start) the value is `v`;
 /// `ease` shapes the segment that arrives at this key from the previous one.
-/// `pinned` (`@pin`, §3.1) marks a key the author placed; solvers keep it.
+/// `pinned` (`@pin`) marks a key the author placed; solvers keep it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct KeyPoint<const N: usize> {
     pub t: f64,
@@ -204,7 +204,7 @@ impl<const N: usize> Keys<N> {
     }
 }
 
-/// An animatable parameter: a constant or keys (§3.1).
+/// An animatable parameter: a constant or keys.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Animated<const N: usize> {
     Const([f64; N]),
@@ -293,7 +293,7 @@ pub enum EffectRef {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum ReframeMode {
-    /// The solver writes `crop` from the focus track (§7.2).
+    /// The solver writes `crop` from the focus track.
     #[default]
     Auto,
     /// `crop` is authored; the solver leaves it alone.
@@ -309,7 +309,7 @@ pub struct Wire {
     pub port: String,
 }
 
-/// How an audio source enters the mix besides gain and pan (§8.1):
+/// How an audio source enters the mix besides gain and pan:
 /// linear fades at its ends and ducking under other sources.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct AudioShape {
@@ -369,7 +369,7 @@ impl VoiceEngine {
     }
 }
 
-/// `voice: {engine: @kokoro id: "bm_daniel" speed: 1.0}` (§8.2).
+/// `voice: {engine: @kokoro id: "bm_daniel" speed: 1.0}`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VoiceSpec {
     pub engine: VoiceEngine,
@@ -407,8 +407,8 @@ impl VoiceSpec {
 }
 
 /// The key of a take of `text` in `voice`: equal keys mean the same
-/// speech, so a line whose take was made under another key is stale
-/// (§8.2). Whitespace runs count as one space; a stable 64-bit FNV-1a, so
+/// speech, so a line whose take was made under another key is stale.
+/// Whitespace runs count as one space; a stable 64-bit FNV-1a, so
 /// keys written into sources stay valid across builds.
 pub fn take_key(voice: &VoiceSpec, text: &str) -> String {
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -470,7 +470,7 @@ impl SpokenLine {
 pub enum CutNodeKind {
     /// `audio`: whether the video's soundtrack is mixed (`Clip{audio: …}`;
     /// on by default for library videos, off for app runs). `nested`: `src`
-    /// is `cut(id, rev)`, a compound clip (§3.1) whose picture and sound are
+    /// is `cut(id, rev)`, a compound clip whose picture and sound are
     /// that cut's, evaluated at the clip's source time; `src` is then
     /// `MediaRef::Asset` of the cut revision (see
     /// [`CutNodeKind::nested_edit`]). `subtitles`: a compound clip shows its
@@ -494,10 +494,10 @@ pub enum CutNodeKind {
     /// (and before any solve) shows the largest centred window.
     Reframe { input: Option<Wire>, aspect: Option<[f64; 2]>, crop: Option<Animated<4>>, mode: ReframeMode, focus: Option<MediaRef>, safe: SafeZone },
     AudioClip { src: MediaRef, source_in: SourceTime, gain: Animated<1>, pan: Animated<1>, shape: AudioShape },
-    /// Spoken lines, each with its own take placed at the line's start
-    /// (§8.2). `run` is the app run whose markers the lines' `at` use.
+    /// Spoken lines, each with its own take placed at the line's start.
+    /// `run` is the app run whose markers the lines' `at` use.
     VoiceOver { voice: VoiceSpec, lines: Vec<VoiceLine>, run: Option<RunRef>, gain: Animated<1>, pan: Animated<1>, shape: AudioShape },
-    /// Captions of `source` (§8.3): a VoiceOver's own script and timings,
+    /// Captions of `source`: a VoiceOver's own script and timings,
     /// else `transcript` (a text asset of the source's words). `anchor` is
     /// in output fractions and is kept inside `safe`.
     Subtitles { source: Option<Wire>, style: String, anchor: [f64; 2], safe: SafeZone, max_words: u32, transcript: Option<AssetRef>, language: String, font_size: Animated<1> },
@@ -693,11 +693,11 @@ pub struct OutputFormat {
     pub height: u32,
     pub fps: f64,
     /// `loudness: -14`: the integrated loudness (LUFS) the mix is
-    /// normalized to; `None` leaves the mix as authored (§8.1).
+    /// normalized to; `None` leaves the mix as authored.
     pub loudness: Option<f64>,
     /// `alpha: true`: the picture keeps its transparency (an overlay: a
     /// lower third, a title over other footage) and is written as HEVC
-    /// with alpha, where the OS encoder writes it (§9).
+    /// with alpha, where the OS encoder writes it.
     pub alpha: bool,
     /// `matrix: @bt709 | @bt601 | @bt2020` (default BT.709): the colour the
     /// export is written and tagged in. BT.601 is the SD (525 line)
@@ -756,15 +756,15 @@ pub struct CutDoc {
     /// without `conn(id, …)`. A graph → source patcher writes those entries
     /// back plain. Synthetic ids lie above every authored id of that Stack.
     pub synthetic_layers: Vec<(String, u64)>,
-    /// The `Generate` nodes (CUTS.md §10.5), in source order. They are
+    /// The `Generate` nodes, in source order. They are
     /// kept apart from `nodes` so every match over [`CutNodeKind`] keeps
     /// compiling; wires name them like any node, and the frame plan,
     /// [`crate::dependencies`] and the graph include them.
     pub generates: Vec<crate::generate::GenerateNode>,
-    /// The `Graphic` nodes (CUTS.md §10.2), in source order, kept apart
+    /// The `Graphic` nodes, in source order, kept apart
     /// from `nodes` like `generates`.
     pub graphics: Vec<crate::graphic::GraphicNode>,
-    /// Spans written in musical or spoken time (§10.3); `with_timing`
+    /// Spans written in musical or spoken time; `with_timing`
     /// re-places them against the music's grid and the voice timings.
     pub time_bindings: Vec<crate::timing::TimeBinding>,
 }
@@ -852,7 +852,7 @@ impl CutDoc {
     }
 
     /// Compound clips whose pinned edit revision is no longer that cut's
-    /// head (§6.5: "edit changed"; the clip moves only on Update):
+    /// head ("edit changed"; the clip moves only on Update):
     /// `(node id, pinned, head revision)`. `head_of` answers a cut asset
     /// id's current head revision, `None` when unknown (not reported).
     pub fn stale_nested(&self, head_of: &dyn Fn(&str) -> Option<String>) -> Vec<(String, AssetRef, String)> {

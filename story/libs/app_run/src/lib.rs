@@ -1,4 +1,4 @@
-//! App runs (CUTS.md §6, §7.1): a typed Splash script that launches a
+//! App runs: a typed Splash script that launches a
 //! Makepad app from the shared registry, drives it on the virtual clock and
 //! records it in process at an exact pixel size.
 //!

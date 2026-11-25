@@ -1,4 +1,4 @@
-//! Musical and spoken time in cuts (CUTS.md §10.3): a node's `span` may
+//! Musical and spoken time in cuts: a node's `span` may
 //! start at `beat(n)`, `bar(n, beat)`, `downbeat(n)`, `onset(n)` /
 //! `onset(@name)`, `section(@name)` or `word(@voice, i)` (each with an
 //! offset in seconds) and last `beats(x)`. The same references and

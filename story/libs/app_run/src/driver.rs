@@ -1,4 +1,4 @@
-//! The only I/O of a call (CUTS.md §6): what the [`Runner`](crate::runner::Runner)
+//! The only I/O of a call: what the [`Runner`](crate::runner::Runner)
 //! asks of the app it drives. [`Session`](crate::session::Session) implements
 //! it over the remote routes on the virtual clock; DECK implements it over
 //! a hosted live app on the real clock. The runner's call semantics (cursor

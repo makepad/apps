@@ -1,5 +1,5 @@
 //! The timeline and the preview sketch as projections of an `CutDoc`
-//! (CUTS.md §4: "the timeline is a projection of it"). Pure.
+//! (the source is the truth; the timeline is a projection of it). Pure.
 
 use super::ops::Lane;
 use makepad_story_cut::{Animated, AudioShape, DrawKind, CutDoc, CutEval, CutNode, CutNodeKind, EffectRef, FramePlan, MediaRef, Slot, SourceTime, Span};
@@ -51,7 +51,7 @@ pub struct Block {
     pub length: f64,
     /// Absolute times of this block's keyframes.
     pub keys: Vec<f64>,
-    /// Its media is not in the library any more (CUTS.md §2: retired
+    /// Its media is not in the library any more (retired
     /// media shows red).
     pub broken: bool,
     /// A voiceover line whose take is missing or made for other words.
@@ -67,14 +67,14 @@ pub struct Block {
     pub app_run: bool,
     /// A compound clip: another cut nested (`Clip{src: cut(…)}`).
     pub nested: bool,
-    /// A motion graphic (`Graphic{src: asset(…)}`, CUTS.md §10.2): opens
+    /// A motion graphic (`Graphic{src: asset(…)}`): opens
     /// into its layers like a compound clip.
     pub graphic: bool,
     /// An effect's clip, and its place in the clip's effects (0 = next to
     /// the clip): its band's row in the rail.
     pub wraps: Option<String>,
     pub level: u32,
-    /// A Generate's band (§10.5): drawn violet, with its state; `progress`
+    /// A Generate's band: drawn violet, with its state; `progress`
     /// while it generates (the page fills these in).
     pub generate: bool,
     pub progress: Option<f64>,
@@ -371,7 +371,7 @@ pub fn project(eval: &CutEval, titles: &HashMap<String, String>, retired: &dyn F
             fx: false, app_run: false, nested: false, graphic: true, wraps: None, level: 0, generate: false, progress: None,
         });
     }
-    // Generate segments (§10.5): a band on the rail over the clip they
+    // Generate segments: a band on the rail over the clip they
     // wrap (above its effects), or over the range on V1.
     for gen in &doc.generates {
         let base = super::ops::chain_base(doc, &gen.id);
@@ -457,7 +457,7 @@ fn walk(plan: &FramePlan, slot: Slot, opacity: f64, size_of: &dyn Fn(&MediaRef) 
             });
         }
         DrawKind::Text { text, position, font_size, .. } => items.push(SketchItem::Text { text: text.clone(), position: *position, font_size: *font_size }),
-        // A motion graphic (§10.2): its name, as the sketch shows effects.
+        // A motion graphic: its name, as the sketch shows effects.
         DrawKind::Graphic { .. } => items.push(SketchItem::Caption { text: "GRAPHIC".into() }),
         DrawKind::App { app, .. } => items.push(SketchItem::Caption { text: format!("APP {app}") }),
         DrawKind::Code { label, .. } => items.push(SketchItem::Caption { text: format!("CODE {label}") }),

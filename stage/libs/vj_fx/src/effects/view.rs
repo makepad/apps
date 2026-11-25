@@ -1668,7 +1668,7 @@ impl VjFxView {
         self.run_frame_tick(cx);
     }
 
-    /// THE SEEKABLE CLOCK (edit renders, CUTS.md §3.3): put the document
+    /// THE SEEKABLE CLOCK (edit renders, where a frame depends only on its time): put the document
     /// at `local_time` seconds of host time and at `beat` beats, instead of
     /// integrating a step. `local_time` is scaled by the document's `speed`
     /// and the host's `speed_scale` exactly as [`VjFxView::tick_manual`]

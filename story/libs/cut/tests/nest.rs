@@ -1,4 +1,4 @@
-//! Nested edits (CUTS.md §3.1): compound clips, their evaluation inside
+//! Nested edits: compound clips, their evaluation inside
 //! the parent, cycles, depth and staleness.
 
 use makepad_story_cut::*;

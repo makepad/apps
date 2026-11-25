@@ -1,7 +1,7 @@
 //! A Graphic's Motion document from a real library (over sockets): the
 //! store resolver reads a published `Motion` asset's source the way the
 //! Stage host's resolver does, and the graphics' sources resolve for the
-//! renderer (CUTS.md §10.2).
+//! renderer.
 
 use makepad_asset_client::{ApiEndpoints, AssetClient, ClientConfig, PublishBundle, PublishBundleFile, PublishRights, PublishThumbnail};
 use makepad_asset_data::{AssetKind, FileRole, MediaType, ThumbnailMedia};

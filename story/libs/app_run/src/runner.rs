@@ -1,4 +1,4 @@
-//! One implementation of the call semantics (CUTS.md §6.2), as a
+//! One implementation of the call semantics, as a
 //! poll-driven state machine over a [`Driver`].
 //!
 //! `runner.begin(call)` queues a [`Call`]; `runner.poll(driver, now)` runs
@@ -39,7 +39,7 @@ const REAL_TIME_WORK: [&str; 3] = ["pool", "loads", "shaders"];
 const REAL_TIME_WAIT: Duration = Duration::from_secs(30);
 /// A pointer press lasts this long (at least one frame).
 const PRESS_TIME: f64 = 0.05;
-/// Key down and up are 3 frames apart at 60 fps (§6.2): this long, and at
+/// Key down and up are 3 frames apart at 60 fps: this long, and at
 /// least one frame at any rate.
 const KEY_TIME: f64 = 3.0 / 60.0;
 /// After a release, drop or key up the app gets this long (one frame at

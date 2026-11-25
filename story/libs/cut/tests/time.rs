@@ -1,4 +1,4 @@
-//! Musical and spoken time in cuts (CUTS.md §10.3): spans written as
+//! Musical and spoken time in cuts: spans written as
 //! `beat(n)`, `section(@name)`, `word(@voice, i)` and `beats(x)` load on a
 //! steady grid at the cut's `bpm` and re-place against the host's timing
 //! with `CutDoc::with_timing` (the resolver Motion documents use).

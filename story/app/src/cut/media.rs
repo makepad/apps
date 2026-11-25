@@ -1,5 +1,5 @@
 //! The CUT page's media worker: loudness outlines of the sounds on the
-//! timeline, and voiceover takes (CUTS.md §8.2) generated and published.
+//! timeline, and voiceover takes generated and published.
 //! Both are slow (a whole decode; a TTS model), so they run here rather
 //! than on the asset worker that serves the library. One long-lived
 //! thread; bounded channels both ways.

@@ -1,4 +1,4 @@
-//! The evaluation harness for AI-generated videos (CUTS.md §10.2).
+//! The evaluation harness for AI-generated videos.
 //!
 //! A fixed benchmark of briefs ([`bench`]) is run through a headless
 //! generator ([`contract`]), each result is measured ([`metrics`], through

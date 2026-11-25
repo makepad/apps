@@ -1,7 +1,7 @@
 //! Where a cut's exact references live on disk.
 //!
-//! A cut names media only as `asset(id, rev)` and `run(id, rev, render)`
-//! (CUTS.md §1.2). Before a frame is drawn every one of them is resolved,
+//! A cut names media only as `asset(id, rev)` and `run(id, rev, render)`.
+//! Before a frame is drawn every one of them is resolved,
 //! on a worker, to a local file of a known kind; aliases are never
 //! followed. [`StoreMedia`] resolves through the asset store (Stage);
 //! [`LocalMedia`] is a fixed table (the standalone renderer, tests, CI).
@@ -49,23 +49,22 @@ pub trait MediaResolver: Send {
     fn resolve(&mut self, media: &MediaRef) -> Result<ResolvedMedia, String>;
     /// The Splash source of a library `VjEffect` revision.
     fn effect_source(&mut self, effect: &AssetRef) -> Result<String, String>;
-    /// A voice take's length and word times (its `Lyrics` file, §8.2).
+    /// A voice take's length and word times (its `Lyrics` file).
     /// `None` when the resolver has none; the line then uses estimates.
     fn take_info(&mut self, _take: &AssetRef) -> Result<Option<TakeInfo>, String> {
         Ok(None)
     }
-    /// The Splash source of a cut revision a compound clip nests (§3.1
-    /// `cut(id, rev)`).
+    /// The Splash source of a cut revision a compound clip nests
+    /// (`cut(id, rev)`).
     fn cut_source(&mut self, edit: &AssetRef) -> Result<String, String> {
         Err(format!("nested cut {} cannot be resolved here", edit.id))
     }
-    /// A transcript's timed lines (a `Data` asset of `vj-lyrics` v5 JSON,
-    /// §8.3). `None` when the resolver has none; its captions are empty.
+    /// A transcript's timed lines (a `Data` asset of `vj-lyrics` v5 JSON).
+    /// `None` when the resolver has none; its captions are empty.
     fn transcript(&mut self, _transcript: &AssetRef) -> Result<Option<Vec<SpokenLine>>, String> {
         Ok(None)
     }
-    /// The Splash source of a `Motion` asset revision a `Graphic` draws
-    /// (§10.2).
+    /// The Splash source of a `Motion` asset revision a `Graphic` draws.
     fn motion_source(&mut self, motion: &AssetRef) -> Result<String, String> {
         Err(format!("Motion asset {} cannot be resolved here", motion.id))
     }
@@ -75,7 +74,7 @@ pub trait MediaResolver: Send {
     fn asset_bytes(&mut self, asset: &AssetRef) -> Result<(Vec<u8>, &'static str), String> {
         Err(format!("asset {} cannot be read here", asset.id))
     }
-    /// An app run render's run.json (§6: its marks, focus track and
+    /// An app run render's run.json (its marks, focus track and
     /// widgets), `None` when the resolver has none.
     fn run_data(&mut self, _run: &RunRef) -> Result<Option<Vec<u8>>, String> {
         Ok(None)

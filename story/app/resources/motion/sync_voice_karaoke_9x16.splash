@@ -2,7 +2,7 @@ use mod.motion.*
 // VOICE KARAOKE, 9:16 — the portrait cut of sync_voice_karaoke: the line
 // wraps in the safe column at 104 px. Original notes follow.
 // VOICE KARAOKE — speech-synced kinetic type from the voiceover's own word
-// timings (CUTS.md §10.3). The line being spoken sits large in the middle;
+// timings. The line being spoken sits large in the middle;
 // words already said turn ink, the word being said is lit in the accent
 // and pops 25% as it starts, words to come wait at 35%. When the voice
 // moves to its next line, the next line replaces this one.

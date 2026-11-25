@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DocKind {
-    /// A `Flow{kind: @cut …}` (CUTS.md §3).
+    /// A `Flow{kind: @cut …}`.
     Cut,
-    /// A `Motion{…}` document (§10.2).
+    /// A `Motion{…}` document.
     Motion,
 }
 
@@ -315,8 +315,8 @@ fn runs_of(doc: &CutDoc) -> Vec<RunRef> {
     runs
 }
 
-/// The marks of the cut's app runs from their `run.json` files (CUTS.md
-/// §6.4: `marks` is `name → output frame`, at `output.fps`), given as
+/// The marks of the cut's app runs from their `run.json` files (`marks`
+/// is `name → output frame`, at `output.fps`), given as
 /// `<render asset id>=<run.json>`: `name → seconds` per run.
 pub fn run_marks(doc: &CutDoc, pairs: &[String]) -> Result<HashMap<RunRef, HashMap<String, f64>>, String> {
     let runs = runs_of(doc);

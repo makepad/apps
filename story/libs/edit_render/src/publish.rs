@@ -1,7 +1,7 @@
-//! Publishing a finished render (CUTS.md §2): an ordinary `Video` asset
+//! Publishing a finished render: an ordinary `Video` asset
 //! whose one dependency is the cut revision it was rendered from, under
 //! the cut's render alias, through the asset lane's render helpers, with
-//! its captions (§8.3). Runs on a worker (blocking client calls).
+//! its captions. Runs on a worker (blocking client calls).
 //!
 //! The video is streamed from its file (never whole in memory). Every
 //! Subtitles node's captions are two files of the render, `CaptionsSrt` and
@@ -31,7 +31,7 @@ pub fn publish_edit_render(client: &mut AssetClient, edit: AssetRevisionRef, pat
     if manifest.asset_id != edit.asset_id || manifest.kind != if path.is_some() { AssetKind::Tree } else { AssetKind::Cut } {
         return Err(format!("{} is not a revision of cut {}", edit.revision, edit.asset_id));
     }
-    // The render must be of exactly this revision's source (§1.2): the
+    // The render must be of exactly this revision's source: the
     // dependency and the alias would otherwise lie.
     let cut_manifest = if let Some(path) = path {
         use makepad_asset_data::tree::TreeResolver;

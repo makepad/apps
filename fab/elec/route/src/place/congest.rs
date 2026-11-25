@@ -23,13 +23,13 @@ use fab_elec_parts::Forbid;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Maximum clipped hand-route length / positive capacity over the fully routed handheld
-/// (204 tracks) and ledavr (71) boards at 1.2 and 2.4 mm. Handheld's 1.2 mm cell centred at
-/// (21.0, 16.2) mm contains 3,678,375 nm of track at 4,800,000 nm capacity, or 0.766328125.
-/// At 1.2 mm two handheld cells and five ledavr cells contain track with zero modeled capacity
-/// (undefined ratio). At 2.4 mm neither board has one. Ledctl is partial (8 tracks) and
-/// drum16-placed has no tracks. Both are excluded from calibration.
-pub const ETA: (i64, i64) = (3_678_375, 4_800_000);
+/// The fraction of a cell's capacity a router fills: the highest clipped hand-route length over
+/// positive capacity on the fully routed handheld (204 tracks) and ledavr (71) boards, measured at
+/// `default_cell`. Handheld's cell centred at (25.2, 22.8) mm holds 17,710,778 nm of track at
+/// 32,280,666 nm capacity, 0.549 (ledavr's highest is 0.336). Ledctl is partly routed (8 tracks)
+/// and drum16-placed has none; both are left out. It holds at that cell size only: smaller cells
+/// reach higher fractions (0.766 at half the size), so another size needs its own measurement.
+pub const ETA: (i64, i64) = (17_710_778, 32_280_666);
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct CongestionMap {
@@ -57,8 +57,11 @@ fn pitch_and_clearance(board: &Board) -> (Nm, Nm) {
     (rules.track_min(key.class) + clearance, clearance)
 }
 
+/// The map's cell, the size `ETA` was measured at: eight track pitches, at least 2 mm. At half
+/// that, the clearance-grown boxes of fine-pitch pads merge, and cells that hold routed track show
+/// no capacity (two on the hand-routed handheld, five on ledavr); at this size none do.
 pub fn default_cell(board: &Board) -> Nm {
-    pitch_and_clearance(board).0.saturating_mul(4).max(1_000_000)
+    pitch_and_clearance(board).0.saturating_mul(8).max(2_000_000)
 }
 
 impl CongestionMap {
@@ -340,6 +343,8 @@ fn grid(lo: Nm, hi: Nm, cell: Nm) -> Vec<Nm> {
     (0..=count).map(|i| (i64::from(lo) + i * i64::from(cell)).min(i64::from(hi)) as Nm).collect()
 }
 
+/// The map of `poses` in square cells of `cell` from the outline box's lower left. Overflow is
+/// calibrated for `default_cell` (`ETA`).
 pub fn congestion(board: &Board, problem: &PlaceProblem, poses: &[Pose], cell: Nm) -> CongestionMap {
     assert!(cell > 0 && poses.len() == problem.movables.len());
     let (pitch, clearance) = pitch_and_clearance(board);

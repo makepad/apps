@@ -86,7 +86,7 @@ use fab::ui::stage::StageAction;
 use fab::ui::topbar::Caption;
 use fab::workspaces::{ListOp, WorkspaceId, Workspaces};
 use makepad_ai_services::wire::{ServiceManifest, TaskAction, TaskCard, ToolResult};
-use makepad_app_shell::chat::{self as shell_chat, ChatDock, ChatHost};
+use makepad_app_shell::chat::{self as shell_chat, ChatCaller, ChatDock, ChatHost};
 use makepad_model::json::{self, Value};
 use model_host::{HostAction, ModelHost, Status};
 use undo_order::{Target, Tops, UndoOrder};
@@ -375,9 +375,9 @@ pub struct App {
     /// Pending history presses, routed after the preceding press settles.
     #[rust]
     undo_order: UndoOrder,
-    /// The person's turn of the chat call being dispatched (`ChatHost::chat_turn_call`).
+    /// The caller being dispatched by `ChatHost::chat_turn_call`.
     #[rust]
-    chat_turn: u64,
+    chat_caller: ChatCaller,
     /// The AI's turns and their steps, for Edit > Undo the AI's Last Turn and the buttons under
     /// each answer in the chat.
     #[rust]
@@ -1019,7 +1019,7 @@ impl App {
     }
 
     /// `fab.elec_read` / `fab.elec_edit` call `id`: its `action` with its `args` run through
-    /// the electronics host as the AI (`ElecHost::run_action`), the path a person's command takes
+    /// the electronics host as the caller (`ElecHost::run_action`), the path a person's command takes
     /// too. `help` answers an action's entry from the catalog. The answer comes through
     /// `elec_answers`; a call that cannot start is answered here. Cost: O(args).
     fn elec_call(&mut self, cx: &mut Cx, id: u64, tool: &str, args: &Value) {
@@ -1068,7 +1068,7 @@ impl App {
         self.send_typing();
         self.start_elec(cx);
         if let Some(elec) = &mut self.elec {
-            elec.run_action(cx, action, fields, fab_elec_design::By::Ai { turn: self.chat_turn, call: id }, Some(id));
+            elec.run_action(cx, action, fields, electronics_actor(self.chat_caller, id), Some(id));
         }
         self.elec_answers();
     }
@@ -1115,7 +1115,7 @@ impl App {
         self.start_elec(cx);
         if let Some(elec) = &mut self.elec {
             let ask = crate::elec_host::TextAsk { doc: doc.to_string(), rev, change };
-            elec.run_text(cx, ask, fab_elec_design::By::Ai { turn: self.chat_turn, call: id }, Some(id));
+            elec.run_text(cx, ask, electronics_actor(self.chat_caller, id), Some(id));
         }
         self.elec_answers();
     }
@@ -6107,7 +6107,13 @@ fn bed_plate(status: &Status) -> Option<String> {
     status.bed.as_ref().filter(|(_, demo)| !demo).map(|(id, _)| id.clone())
 }
 
-/// An AI call that puts another document on the bed.
+fn electronics_actor(caller: ChatCaller, call: u64) -> fab_elec_design::By {
+    match caller {
+        ChatCaller::Turn(turn) => fab_elec_design::By::Ai { turn, call },
+        ChatCaller::Outside => fab_elec_design::By::Agent { call },
+    }
+}
+
 /// A tool argument as the Splash text an electronics action reads: a string as it is, a number
 /// or a flag as its text, a list as `[a b]` of its items.
 fn splash_arg(value: &Value) -> String {
@@ -6118,6 +6124,7 @@ fn splash_arg(value: &Value) -> String {
     }
 }
 
+/// An AI call that puts another document on the bed.
 fn switches_bed(tool: &str, args: &Value) -> bool {
     match tool {
         "new" => true,
@@ -7071,17 +7078,18 @@ impl ChatHost for App {
         chat::services()
     }
 
-    /// The turn goes with the call: its electronics steps carry it (`By::Ai`), and its model
-    /// steps are matched to it when they land (`App::host_done`).
-    fn chat_turn_call(&mut self, cx: &mut Cx, tool: &str, args: Value, turn: u64) -> u64 {
-        self.chat_turn = turn;
+    /// Electronics steps carry the caller. Conversation calls also link model steps to the turn.
+    fn chat_turn_call(&mut self, cx: &mut Cx, tool: &str, args: Value, caller: ChatCaller) -> u64 {
+        let previous = std::mem::replace(&mut self.chat_caller, caller);
         let weighs = chat::short_tool(tool) == "measure" && args.get("what").and_then(Value::as_str) == Some("mass");
         let id = self.chat_call(cx, tool, args);
-        self.chat_turn = 0;
+        self.chat_caller = previous;
         if weighs {
             self.mass_ai_calls.push(id);
         }
-        self.turn_undo.call(id, turn);
+        if let ChatCaller::Turn(turn) = caller {
+            self.turn_undo.call(id, turn);
+        }
         self.follow_turn();
         id
     }
@@ -7147,10 +7155,10 @@ impl ChatHost for App {
             // change before it applied, so it starts from (or reads) that one's result
             if (tool != "workspace" && self.hand.down()) || self.layout_in_flight || !self.held_layout.is_empty() {
                 let hand = self.hand.down();
-                self.held_layout.push_back(HeldLayout { id, turn: self.chat_turn, tool, args, since: Cx::time_now(), hand });
+                self.held_layout.push_back(HeldLayout { id, turn: self.chat_caller.turn().unwrap_or(0), tool, args, since: Cx::time_now(), hand });
                 return id;
             }
-            let answer = self.workspace_answer(cx, &tool, &args, self.chat_turn, None);
+            let answer = self.workspace_answer(cx, &tool, &args, self.chat_caller.turn().unwrap_or(0), None);
             self.calls.finish(id, answer);
             return id;
         }

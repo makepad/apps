@@ -2,6 +2,8 @@
 fn journal_links_a_ledctl_session_and_rebuilds_each_revision() {
     use crate::journal::{self, Plate};
     use fab_elec_host::doc_actions::TextChange;
+    use makepad_ai_services::wire::CallOrigin;
+    use makepad_app_shell::chat::ChatCaller;
     use makepad_strict_json::Value;
     use std::fs;
 
@@ -22,9 +24,25 @@ fn journal_links_a_ledctl_session_and_rebuilds_each_revision() {
     assert_eq!(host.design().unwrap().units[0].board.as_ref().unwrap().stackup.thickness, 1_200_000);
     assert!(host.take_answers().is_empty());
 
-    host.run_action(&mut cx, "elec.rules.set", vec![("clearance".into(),"0.31".into())], By::Ai { turn: 9, call: 12 }, Some(12));
+    let ai = crate::electronics_actor(ChatCaller::from_origin(CallOrigin::Conversation, 9), 12);
+    host.run_action(&mut cx, "elec.rules.set", vec![("clearance".into(),"0.31".into())], ai, Some(12));
     idle(&mut host, &mut cx, "AI rules");
     assert!(host.take_answers().iter().any(|(id,ok,_)| *id == 12 && *ok));
+    assert!(matches!(host.take_turn_steps().as_slice(), [(9, _)]), "the conversation edit belongs to turn 9");
+
+    let agent = crate::electronics_actor(ChatCaller::from_origin(CallOrigin::Remote, 9), 13);
+    let sent = cx.capture_actions(|cx| {
+        host.run_action(cx, "elec.part.place", vec![("part".into(), "lamps[0].r".into()), ("at".into(), "[31mm 22mm]".into())], agent, Some(13));
+        idle(&mut host, cx, "remote move");
+    });
+    let answers = host.take_answers();
+    assert!(matches!(answers.as_slice(), [(13, true, text)] if text.contains("checks:") && text.contains("new: [") && text.contains("gone: ")
+        && (text.contains("check: \"Dangling\"") || text.contains("check: \"Unconnected\""))),
+        "the agent's move must answer with the before/after checks for the track it disconnected");
+    assert!(host.take_turn_steps().is_empty(), "a remote edit during turn 9 must add no conversation undo step");
+    let cues: Vec<_> = sent.iter().filter_map(|a| a.downcast_ref::<ElecOutsideEdit>()).collect();
+    assert!(matches!(cues.as_slice(), [cue] if cue.origin == EditOrigin::Agent && cue.origin.cue(&cue.label) == format!("Agent: {}", cue.label)),
+        "the remote edit must emit one pane cue labelled with the agent");
 
     host.run_action(&mut cx, "elec.req.add", vec![("name".into(),"two layers".into()), ("measure".into(),"board(\"ledctl\").layers".into()),
         ("bound".into(),"{max: 2}".into())], By::Person, None);
@@ -61,7 +79,12 @@ fn journal_links_a_ledctl_session_and_rebuilds_each_revision() {
     let kind = |r: &Value, k: &str| r.get("kind").and_then(Value::as_str) == Some(k);
     let num = |r: &Value, k: &str| r.get(k).and_then(Value::as_u64).unwrap();
     let calls: Vec<_> = rows.iter().filter(|r| kind(r,"call")).collect();
-    assert_eq!(calls.len(), 5);
+    assert_eq!(calls.len(), 6);
+    let remote = calls.iter().find(|r| r.get("action").and_then(Value::as_str) == Some("elec.part.place")).expect("journal must contain the remote move");
+    let actor = remote.get("actor").expect("the journal must record the remote caller");
+    assert_eq!(actor.get("kind").and_then(Value::as_str), Some("agent"), "the journal must name the outside agent as actor");
+    assert_eq!(actor.get("call").and_then(Value::as_u64), Some(13), "the actor must carry the remote call id");
+    assert!(actor.get("turn").is_none(), "the journal must give the outside agent no conversation turn");
     assert_eq!(rows.iter().filter(|r| kind(r,"done")).count(), calls.len());
     for call in calls {
         let id = num(call,"id");
@@ -75,7 +98,7 @@ fn journal_links_a_ledctl_session_and_rebuilds_each_revision() {
             assert_eq!(num(call.get("actor").unwrap(),"turn"), 9);
         }
     }
-    assert_eq!(rows.iter().filter(|r| kind(r,"effect")).count(),4);
+    assert_eq!(rows.iter().filter(|r| kind(r,"effect")).count(),5);
     assert_eq!(rows.iter().filter(|r| kind(r,"reload")).count(),1);
     let undo = rows.iter().find(|r| kind(r,"history")).unwrap();
     for (bound, folder, expected) in [(Some(num(undo,"order") - 1), "before", before_undo), (None, "after", sources(&host))] {

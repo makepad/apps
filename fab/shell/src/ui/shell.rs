@@ -23,7 +23,7 @@ use fab_elec_view::board::BoardPane;
 use fab_elec_view::explorer::view::ExplorerView;
 use fab_elec_view::instruments::logic_view::LogicScope;
 use fab_elec_view::live::controls_strip::{ControlsStripAction, ElecControlsStrip};
-use fab_elec_view::live::views::{ElecEditor, ElecOutsideEdit};
+use fab_elec_view::live::views::{EditOrigin, ElecEditor, ElecOutsideEdit};
 use crate::workspaces::{ListOp, ShownBy, WorkspaceDef, WorkspaceId, Workspaces};
 use crate::ui::areas::{present, AreaId, AreaTree, DockMap, DropAt, Instance, Moving, Present, Side, WorkspaceOp, GHOST_TAB};
 use crate::ui::editors::{Editor, MENU};
@@ -1524,7 +1524,7 @@ impl FabShell {
     fn outline_edited(&mut self, cx: &mut Cx, edit: &ElecOutsideEdit) {
         let kinds: Vec<LiveId> = edit.editors.iter().map(|e| elec_editor(*e).kind()).collect();
         if let Some(mut nubs) = self.view.widget(cx, ids!(area_nubs)).borrow_mut::<FabAreaNotches>() {
-            nubs.light(cx, &kinds, edit.origin == fab_elec_view::live::views::EditOrigin::Ai);
+            nubs.light(cx, &kinds, matches!(edit.origin, EditOrigin::Ai | EditOrigin::Agent));
         }
     }
 

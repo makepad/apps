@@ -1,5 +1,5 @@
 //! Desktop command entry. Evaluates the saved plate and its electronics synchronously.
-use crate::elec_host::{plate_project, CaseBridge, CaseUpdate};
+use crate::{elec_export, elec_host::{plate_project, CaseBridge, CaseUpdate}};
 use fab_elec_circuit::{CheckKind, Violation};
 use fab_elec_core::{Diag, Sel, Severity};
 use fab_elec_host::{req_actions::{self, AppFacts}, Docs, Engine, Mailbox};
@@ -144,6 +144,47 @@ struct Output<'a> {
 }
 
 impl Output<'_> {
+    fn export(&mut self, snap: &DesignSnapshot, folder: &Path, board: Option<&str>) -> io::Result<u8> {
+        let unit = match fab_elec_host::edit_actions::board_unit(&snap.design, "--board", board) {
+            Ok(unit) => unit,
+            Err(diag) => {
+                let names = snap.design.units.iter().filter(|u| u.board.is_some()).map(|u| u.name.as_str()).collect::<Vec<_>>();
+                let why = if board.is_none() && names.len() > 1 {
+                    format!("choose a unit with --board: {}", names.join(", "))
+                } else { diag.message };
+                self.stage("export", "error", &why, vec![])?;
+                return Ok(2);
+            }
+        };
+        let job = elec_export::ExportJob::from_snapshot(snap, unit, None, elec_export::Folder::NewOrEmpty(folder.to_owned()));
+        let written = match elec_export::export(job) {
+            Ok(written) => written,
+            Err(why) => {
+                self.stage("export", "error", &why, vec![])?;
+                return Ok(2);
+            }
+        };
+        let last = written.last.expect("a completed export identifies its board and profile");
+        let mut failures = Vec::new();
+        for check in written.validation.failures() {
+            let file = folder.join(&check.file);
+            writeln!(self.stderr, "{}: {}", file.display(), check.cause)?;
+            failures.push(obj(vec![("file", s(&check.file)), ("reason", s(&check.cause))]));
+        }
+        let (code, status, verdict) = if failures.is_empty() {
+            (0, "passed", "ok".into())
+        } else {
+            (1, "failed", format!("failed: {} problems", failures.len()))
+        };
+        let message = format!("{} files to {} ({}), validation {verdict}", written.manifest.len(), folder.display(), last.profile);
+        let manifest = written.manifest.into_iter().map(|(name, size)| obj(vec![("name", s(name)), ("size", Value::Int(size as i64))])).collect();
+        self.stage("export", status, &message, vec![
+            ("board", s(&unit.name)), ("profile", s(last.profile)), ("folder", s(folder.to_string_lossy())),
+            ("manifest", Value::Arr(manifest)), ("validation_failures", Value::Arr(failures)),
+        ])?;
+        Ok(code)
+    }
+
     fn req(&mut self, snap: &DesignSnapshot, app: &AppFacts) -> io::Result<u8> {
         let docs = snap.docs.clone().unwrap_or_default();
         let shown = req_actions::shown(&docs, &req_actions::app_facts(snap, app)).unwrap_or_default();
@@ -247,7 +288,8 @@ fn run(args: Vec<OsString>, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
     let mut code = 0;
     let mut check = false;
     let mut req = false;
-    let mut export = false;
+    let mut export = None;
+    let mut board = None;
     let mut flags = args.iter().skip(usize::from(project.is_some())).peekable();
     let mut invalid = None;
     while let Some(flag) = flags.next() {
@@ -255,14 +297,18 @@ fn run(args: Vec<OsString>, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
             Some("--check") => check = true,
             Some("--json") => (),
             Some("--req") => req = true,
-            Some("--export") => {
-                export = true;
-                flags.next_if(|a| !a.to_string_lossy().starts_with("--"));
+            Some("--export") if export.is_none() => {
+                export = flags.next_if(|a| !a.is_empty() && !a.to_string_lossy().starts_with("--")).map(PathBuf::from);
+                if export.is_none() { invalid = Some("--export requires a destination directory".into()); break }
             }
-            Some("--board") if export => { flags.next_if(|a| !a.to_string_lossy().starts_with("--")); }
+            Some("--board") if board.is_none() => {
+                board = flags.next_if(|a| !a.to_string_lossy().starts_with("--")).and_then(|a| a.to_str()).filter(|s| !s.trim().is_empty());
+                if board.is_none() { invalid = Some("--board requires a unit name".into()); break }
+            }
             _ => { invalid = Some(format!("unexpected argument {}", flag.to_string_lossy())); break }
         }
     }
+    if invalid.is_none() && board.is_some() && export.is_none() { invalid = Some("--board requires --export <dir>".into()); }
     if project.is_none() { invalid = Some("expected --headless <project.fab.splash>".into()); }
     if let Some(why) = invalid {
         out.stage("arguments", "error", &why, vec![])?;
@@ -284,12 +330,11 @@ fn run(args: Vec<OsString>, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
                 if req {
                     code = code.max(out.req(&snap, &app)?);
                 }
+                if let Some(folder) = &export {
+                    code = code.max(out.export(&snap, folder, board)?);
+                }
             }
         }
-    }
-    if export {
-        out.stage("export", "error", "--export not built yet", vec![])?;
-        code = 2;
     }
     let path = project.as_deref().map(|p| p.to_string_lossy());
     let commit = fab_commit();
@@ -352,6 +397,95 @@ mod tests {
         stdout.lines().map(|line| makepad_strict_json::parse(line.as_bytes()).unwrap()).collect()
     }
 
+    fn check_exports(project: &Path, scratch: &Path, snap: &DesignSnapshot) {
+        let folder = scratch.join("fabrication");
+        let dest = folder.to_str().unwrap();
+        let (code, stdout, stderr) = command(project, &["--check", "--req", "--export", dest, "--json"]);
+        assert_eq!(code, 1, "{stdout} {stderr}");
+        let stages = json_lines(&stdout);
+        assert_eq!(stages.iter().map(|r| r.get("stage").and_then(Value::as_str).unwrap()).collect::<Vec<_>>(),
+            ["evaluate", "check", "req", "export", "summary"]);
+        let export = &stages[3];
+        assert_eq!(export.get("status"), Some(&s("passed")));
+        assert_eq!(export.get("board"), Some(&s("ledctl")));
+        assert_eq!(export.get("profile"), Some(&s(fab_elec_cam::PROFILES[0])));
+        assert!(export.get("validation_failures").and_then(Value::as_arr).unwrap().is_empty());
+        let manifest = export.get("manifest").and_then(Value::as_arr).unwrap();
+        let files = fs::read_dir(&folder).unwrap().map(|entry| {
+            let entry = entry.unwrap();
+            (entry.file_name().into_string().unwrap(), entry.metadata().unwrap().len())
+        }).collect::<BTreeMap<_, _>>();
+        let declared = manifest.iter().map(|file| (
+            file.get("name").and_then(Value::as_str).unwrap().to_owned(),
+            file.get("size").and_then(Value::as_u64).unwrap(),
+        )).collect::<BTreeMap<_, _>>();
+        assert_eq!(manifest.len(), files.len());
+        assert_eq!(declared, files);
+        assert!(files.keys().any(|name| name.ends_with(".zip")));
+
+        let unit = snap.design.unit_by_name("ledctl").unwrap();
+        let fills = elec_export::committed_fills(snap, unit.id);
+        assert!(!fills.is_empty(), "the ledctl export must include its settled pours");
+        let last = elec_export::LastExport { unit: unit.id, profile: fab_elec_cam::PROFILES[0].into(), folder: folder.clone() };
+        let disk = elec_export::validate(&snap.design, &fills, &last).unwrap();
+        assert!(disk.validation.ok(), "{:?}", disk.validation.failures().collect::<Vec<_>>());
+
+        fs::write(folder.join("README.txt"), "keep this version").unwrap();
+        let before = contents(&folder);
+        let (code, _, stderr) = command(project, &["--export", dest]);
+        assert_eq!(code, 2);
+        assert!(stderr.contains("new or empty directory"));
+        assert_eq!(contents(&folder), before);
+        let absent = scratch.join("missing-parent/plots");
+        assert_eq!(command(project, &["--export", absent.to_str().unwrap()]).0, 2);
+        assert!(!absent.parent().unwrap().exists(), "only the requested directory may be created");
+        assert_eq!(command(project, &["--export", "--json"]).0, 2);
+
+        // A second board has its own factory and two placed parts sharing a reference.
+        // CAM writes the placement table but its rows cannot both match the same pose.
+        let docs = project::elec_dir(project);
+        let circuit = docs.join("daughter.ckt.splash");
+        let pcb = docs.join("daughter.pcb.splash");
+        fs::write(&circuit, "use mod.elec.*\nuse mod.std.*\nlet e = mod.elec\n\
+            let a = e.r(1kohm, nil, nil, {package: \"0402\" ref: \"R.Pair\"})\n\
+            let b = e.r(2kohm, nil, nil, {package: \"0402\" ref: \"R.Pair\"})\n").unwrap();
+        fs::write(&pcb, format!("board(\"daughter\")\nfactory(\"{}\")\n\
+            outline([[[0mm, 0mm], [20mm, 0mm], [20mm, 20mm], [0mm, 20mm], [0mm, 0mm]]])\n\
+            place(\"a\", [5mm, 5mm])\nplace(\"b\", [15mm, 15mm])\n", fab_elec_cam::PROFILES[1])).unwrap();
+        let other = scratch.join("selected");
+        let dest = other.to_str().unwrap();
+        let (code, _, stderr) = command(project, &["--export", dest]);
+        assert_eq!(code, 2, "{stderr}");
+        assert!(stderr.lines().any(|l| l.contains("--board") && l.contains("ledctl") && l.contains("daughter")));
+        let (code, _, stderr) = command(project, &["--export", dest, "--board", "missing"]);
+        assert_eq!(code, 2);
+        assert!(stderr.contains("no unit named missing"));
+        assert!(!other.exists());
+
+        fs::create_dir(&other).unwrap();
+        let (code, stdout, stderr) = command(project, &["--export", dest, "--board", "ledctl"]);
+        assert_eq!(code, 0, "{stdout} {stderr}");
+        assert!(stdout.lines().any(|l| l == format!("export: {} files to {dest} ({}), validation ok", files.len(), last.profile)));
+        let invalid = scratch.join("invalid");
+        let (code, stdout, stderr) = command(project, &["--export", invalid.to_str().unwrap(), "--board", "daughter", "--json"]);
+        assert_eq!(code, 1, "{stdout} {stderr}");
+        let stages = json_lines(&stdout);
+        let failed = &stages[1];
+        assert_eq!(failed.get("status"), Some(&s("failed")));
+        assert_eq!(failed.get("profile"), Some(&s(fab_elec_cam::PROFILES[1])));
+        let failures = failed.get("validation_failures").and_then(Value::as_arr).unwrap();
+        assert!(failures.iter().any(|f| f.get("file") == Some(&s("daughter-pos.csv")) && f.get("reason").and_then(Value::as_str).unwrap().contains("R.Pair")));
+        for failure in failures {
+            let name = failure.get("file").and_then(Value::as_str).unwrap();
+            let why = failure.get("reason").and_then(Value::as_str).unwrap();
+            assert!(stderr.contains(&format!("{}: {why}", invalid.join(name).display())));
+        }
+        assert!(invalid.join("daughter-pos.csv").is_file());
+        assert!(!invalid.join("daughter-A.zip").exists());
+        fs::remove_file(circuit).unwrap();
+        fs::remove_file(pcb).unwrap();
+    }
+
     #[test]
     fn saved_plate_reports_its_committed_findings_without_writing() {
         struct Scratch(PathBuf);
@@ -362,7 +496,9 @@ mod tests {
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         fs::create_dir(&dir).unwrap();
         let scratch = Scratch(dir);
-        let path = scratch.0.join("ledctl.fab.splash");
+        let project_dir = scratch.0.join("project");
+        fs::create_dir(&project_dir).unwrap();
+        let path = project_dir.join("ledctl.fab.splash");
         fs::write(&path, "use mod.fab.*\n").unwrap();
         let (code, stdout, _) = command(&path, &["--check"]);
         assert_eq!(code, 0, "{stdout}");
@@ -390,7 +526,7 @@ mod tests {
             fs::write(docs.join(&doc.name), &*doc.text).unwrap();
         }
         fs::write(&requirements, fab_elec_fixtures::LEDCTL_REQ).unwrap();
-        let before = contents(&scratch.0);
+        let before = contents(&project_dir);
         let (code, stdout, stderr) = command(&path, &[]);
         assert_eq!(code, 0, "{stdout} {stderr}");
         let commit = fab_commit();
@@ -455,11 +591,11 @@ mod tests {
         }
         assert!(stderr.contains("ledctl.req.splash:5: fully routed: fail:") && stderr.contains("ledctl.req.splash:7: DRC clean: fail:"));
         assert!(stderr.contains("not checked yet: run Check bench on bringup") && stderr.contains("not sliced yet: slice the plate"));
-        let (code, stdout, stderr) = command(&path, &["--req", "--export", "out"]);
-        assert_eq!(code, 2);
+        let (code, stdout, stderr) = command(&path, &["--req"]);
+        assert_eq!(code, 1, "{stdout} {stderr}");
         assert!(stdout.lines().any(|l| l == format!("req: {met} of {total} met ({} failed, {} unknown, {} waived)", judge.fail, judge.unknown, judge.waived)));
-        assert!(stderr.contains("--export not built yet"));
-        assert_eq!(contents(&scratch.0), before);
+        check_exports(&path, &scratch.0, &settled);
+        assert_eq!(contents(&project_dir), before);
 
         let bad_req = docs.join("broken.req.splash");
         fs::write(&bad_req, "// Malformed second document beside the complete fixture.\nrequire(\"broken\", ]").unwrap();
@@ -477,20 +613,20 @@ mod tests {
         fs::remove_file(bad_req).unwrap();
 
         fs::write(docs.join("broken.ckt.splash"), "circuit(\n").unwrap();
-        let mixed = contents(&scratch.0);
+        let mixed = contents(&project_dir);
         let (code, stdout, stderr) = command(&path, &["--check", "--json"]);
         assert_eq!(code, 2);
         assert!(stderr.contains("unit broken did not evaluate"), "{stderr}");
         let stages = json_lines(&stdout);
         assert_eq!(stages.len(), 2);
         assert_eq!(stages[0].get("status").and_then(Value::as_str), Some("error"));
-        assert_eq!(contents(&scratch.0), mixed);
+        assert_eq!(contents(&project_dir), mixed);
 
-        assert_eq!(command(&scratch.0.join("missing.fab.splash"), &[]).0, 2);
+        assert_eq!(command(&project_dir.join("missing.fab.splash"), &[]).0, 2);
         fs::write(&path, "place(\n").unwrap();
-        let broken = contents(&scratch.0);
+        let broken = contents(&project_dir);
         assert_eq!(command(&path, &[]).0, 2);
-        assert_eq!(contents(&scratch.0), broken);
+        assert_eq!(contents(&project_dir), broken);
 
         // A non-stock name forces the CAD script to use this plate's board during open.
         // Leaving object unspecified makes the project loader compile the script right there.
@@ -502,14 +638,14 @@ mod tests {
             fs::write(docs.join(format!("panel5.{ext}.splash")), source).unwrap();
         }
         fs::write(&path, "use mod.fab.*\nscript(\"case.cad.splash\", name: \"case\")\nplace(\"case\")\n").unwrap();
-        fs::write(scratch.0.join("case.cad.splash"), "use mod.model.*\nuse mod.fab.*\nlet shell = enclosure(board(\"panel5\"), {})\nobject(shell.base, name: \"Base\")\n").unwrap();
-        let cased = contents(&scratch.0);
+        fs::write(project_dir.join("case.cad.splash"), "use mod.model.*\nuse mod.fab.*\nlet shell = enclosure(board(\"panel5\"), {})\nobject(shell.base, name: \"Base\")\n").unwrap();
+        let cased = contents(&project_dir);
         let (engine, app) = evaluate(&path).unwrap();
         let snap = engine.snapshot();
         assert_eq!(snap.design.units[0].name, "panel5");
         assert!(snap.cases.iter().any(|case| case.cased && case.unit == snap.design.units[0].id));
         assert!(req_actions::app_facts(&snap, &app).cases.iter().any(|case| case.unit == "panel5" && case.has_case && case.current));
         assert!(fab_elec_host::edit_actions::checks_current(&snap) && snap.awaiting.is_empty());
-        assert_eq!(contents(&scratch.0), cased);
+        assert_eq!(contents(&project_dir), cased);
     }
 }

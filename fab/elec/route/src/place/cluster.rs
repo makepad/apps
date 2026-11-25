@@ -1,5 +1,7 @@
 //! What holds parts together beyond their nets: the block instance each part belongs to, the
 //! decoupling capacitor each IC power pin gets, and the circuit's `near` intents.
+//! Replication pairs the movable members of repeated blocks by relative path and footprint.
+//! Indexing their paths and selecting disjoint outermost instances costs O(parts log parts).
 
 use super::{PinRef, PlaceProblem};
 use fab_elec_board::Board;
@@ -7,6 +9,120 @@ use fab_elec_circuit::{Circuit, Intent, NetKind, Target};
 use fab_elec_core::{CompId, Nm, PadIx};
 use fab_elec_parts::{PartKind, PinKind};
 use std::collections::{BTreeMap, BTreeSet};
+
+/// A block's relative component paths, with a footprint at each leaf. Interning the branches
+/// lets a parent reuse its children's signatures even in deeply nested instances.
+#[derive(Default)]
+struct MemberPaths<'a> {
+    footprint: Option<&'a str>,
+    children: BTreeMap<&'a str, Self>,
+    signature: Option<(usize, usize)>, // height, interned id
+}
+
+impl<'a> MemberPaths<'a> {
+    fn insert(&mut self, path: &'a str, subtree: Self) {
+        let mut node = self;
+        for name in path.trim_start_matches('.').split('.') {
+            node.signature = None;
+            node = node.children.entry(name).or_default();
+        }
+        if node.children.is_empty() && node.footprint.is_none() {
+            *node = subtree;
+        } else {
+            // A directly named part and a child block can share a path prefix.
+            node.signature = None;
+            node.footprint = node.footprint.or(subtree.footprint);
+            for (name, child) in subtree.children { node.insert(name, child) }
+        }
+    }
+
+    fn signature(&mut self, known: &mut BTreeMap<(Option<&'a str>, Vec<(&'a str, usize)>), usize>) -> (usize, usize) {
+        if let Some(sig) = self.signature { return sig }
+        let mut height = 0;
+        let children = self.children.iter_mut().map(|(&name, child)| {
+            let (h, id) = child.signature(known);
+            height = height.max(h + 1);
+            (name, id)
+        }).collect();
+        let next = known.len();
+        let id = *known.entry((self.footprint, children)).or_insert(next);
+        self.signature = Some((height, id));
+        (height, id)
+    }
+}
+
+/// Matching instances of the same definition, in first-component order. Members of each
+/// instance are movable indices in relative path order. A nonmovable excludes its whole block.
+pub fn identical_instances(circuit: &Circuit, problem: &PlaceProblem) -> Vec<Vec<Vec<usize>>> {
+    let n = circuit.tree.len();
+    let movable: BTreeMap<_, _> = problem.movables.iter().enumerate().map(|(m, p)| (p.comp, m)).collect();
+    let mut direct = vec![Vec::new(); n];
+    let mut children = vec![Vec::new(); n];
+    let mut paths: Vec<_> = (0..n).map(|_| Some(MemberPaths::default())).collect();
+    for c in &circuit.comps {
+        let b = c.block.ix();
+        let (Some(&m), Some(fp)) = (movable.get(&c.id), &c.part.footprint) else { paths[b] = None; continue };
+        direct[b].push(m);
+        if let Some(tree) = &mut paths[b] {
+            if let Some(path) = c.path.strip_prefix(&circuit.tree[b].path) {
+                tree.insert(path, MemberPaths { footprint: Some(&fp.name), ..MemberPaths::default() });
+            } else {
+                paths[b] = None;
+            }
+        }
+    }
+
+    // Each subtree contains exactly block_comps(b), including through unnamed definitions.
+    let mut known = BTreeMap::new();
+    let mut candidates = BTreeMap::new();
+    let mut order: Vec<_> = (0..n).collect();
+    order.sort_unstable_by_key(|&b| std::cmp::Reverse(circuit.tree[b].path.len()));
+    for b in order {
+        let block = &circuit.tree[b];
+        let mut subtree = paths[b].take();
+        if let Some(tree) = &mut subtree {
+            if tree.children.is_empty() { continue }
+            if let Some(def) = block.def {
+                let (height, sig) = tree.signature(&mut known);
+                candidates.entry((std::cmp::Reverse(height), def, sig)).or_insert_with(Vec::new).push(b);
+            }
+        }
+        if let Some(parent) = block.parent {
+            let p = parent.ix();
+            children[p].push(b);
+            match (subtree, block.path.strip_prefix(&circuit.tree[p].path)) {
+                (Some(tree), Some(path)) => { if let Some(parent) = &mut paths[p] { parent.insert(path, tree) } }
+                _ => paths[p] = None,
+            }
+        }
+    }
+
+    // A nonempty child's relative paths are shorter than its parent's. Select taller matches
+    // first, then collect and sort only the members that will actually be returned.
+    let mut covered = vec![false; n];
+    let mut groups = Vec::new();
+    for mut blocks in candidates.into_values() {
+        blocks.retain(|&b| !covered[b]);
+        if blocks.len() < 2 { continue }
+        let mut group = Vec::new();
+        for block in blocks {
+            let mut stack = vec![block];
+            let mut members = Vec::new();
+            while let Some(b) = stack.pop() {
+                covered[b] = true;
+                members.append(&mut direct[b]);
+                stack.extend_from_slice(&children[b]);
+            }
+            let first = members.iter().map(|&m| problem.movables[m].comp).min().expect("a nonempty instance");
+            members.sort_unstable_by_key(|&m| &circuit.comps[problem.movables[m].comp.ix()].path);
+            group.push((first, members));
+        }
+        group.sort_unstable_by_key(|instance| instance.0);
+        groups.push((group[0].0, group.into_iter().map(|(_, members)| members).collect()));
+    }
+    groups.sort_unstable_by_key(|group| group.0);
+    groups.into_iter().map(|(_, group)| group).collect()
+}
 
 /// A point a part is pulled to once the part it names stands on the board.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

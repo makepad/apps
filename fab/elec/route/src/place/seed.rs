@@ -49,7 +49,7 @@
 //! adds one map (O(nets x cells in their boxes + pads)) and, per part, O(cells in its region x
 //! cells under it); the rounds are few, since each must lower an integer overflow.
 
-use super::cluster::{clusters, identical_instances, Clusters, Pull};
+use super::cluster::{clusters, identical_instances, Clusters, Instance, Pull};
 use crate::worker::Spawn;
 use super::congest::{congestion, default_cell, pitch, CongestionMap};
 use super::free::Free;
@@ -103,6 +103,7 @@ pub enum ConformStatus {
     SkippedUnplaced,
     SkippedMixedSides,
     SkippedFixed,
+    HeldApart,
 }
 fab_elec_core::canon_tags!(ConformStatus);
 
@@ -398,7 +399,7 @@ impl ConformSearch {
 
     /// Each rotation is scored on the union of the body's nets, counting each net once.
     /// Earlier copies have their trial poses and later copies still have their original nets.
-    fn trial(&self, poses: &[Pose], copies: &[Vec<usize>], anchor: usize, exemplar: usize) -> Option<Vec<Pose>> {
+    fn trial(&self, poses: &[Pose], copies: &[Vec<usize>], anchor: &GroupAnchor, exemplar: usize) -> Option<Vec<Pose>> {
         let problem = &self.problem;
         let moving = problem.movables.iter().map(|mv| mv.item).collect();
         let mut free = Free::new(&self.board, &moving, BTreeSet::new());
@@ -410,6 +411,25 @@ impl ConformSearch {
         for (m, mv) in problem.movables.iter().enumerate() {
             if !group.contains(&m) { free.put(mv.item, poses[m]) }
         }
+        let anchor = match anchor {
+            GroupAnchor::Free(index) => *index,
+            GroupAnchor::Held(frames) => {
+                let mut trial = poses.to_vec();
+                for (copy, &frame) in copies.iter().zip(frames) {
+                    for (&m, &source) in copy.iter().zip(&copies[exemplar]) {
+                        let pose = in_copy(poses[source], frames[exemplar], frame);
+                        let id = problem.movables[m].item;
+                        if pose.side != poses[m].side || !free.fits(id, pose) { return None }
+                        free.put(id, pose);
+                        trial[m] = pose;
+                    }
+                }
+                // Preserve every near that held before the group, including between copies.
+                if self.nears.iter().any(|n| n.holds(|e| self.bounds(e, |m| poses[m]))
+                    && !n.holds(|e| self.bounds(e, |m| trial[m]))) { return None }
+                return Some(trial)
+            }
+        };
         let reference = poses[copies[exemplar][anchor]];
         let offsets: Vec<_> = copies[exemplar].iter().map(|&m| {
             let p = poses[m];
@@ -458,7 +478,7 @@ struct GroupTrials {
     search: Arc<ConformSearch>,
     copies: Vec<Vec<usize>>,
     poses: Vec<Pose>,
-    anchor: usize,
+    anchor: GroupAnchor,
     cell: Nm,
 }
 
@@ -472,7 +492,7 @@ struct Candidate {
 impl GroupTrials {
     fn evaluate(&self, index: usize) -> Option<Candidate> {
         let search = &self.search;
-        let trial = search.trial(&self.poses, &self.copies, self.anchor, index)?;
+        let trial = search.trial(&self.poses, &self.copies, &self.anchor, index)?;
         Some(Candidate {
             members: self.copies.iter().flatten().map(|&m| trial[m]).collect(),
             over: congestion(&search.board, &search.problem, &trial, self.cell).over(),
@@ -488,66 +508,78 @@ fn conform(
     poses: &mut [Pose], report: &mut SeedReport, mut over: i64, watch: &mut dyn SeedWatch,
     pool: Option<&Arc<dyn Spawn>>,
 ) {
-    let groups = identical_instances(circuit, problem);
+    let groups = identical_instances(board, circuit);
     if groups.is_empty() { return }
     let search = Arc::new(ConformSearch::new(board, circuit, problem, report, halos, grid));
     let cell = default_cell(board);
     let mut wirelength = search.wirelength(poses);
     let mut broken = search.broken(poses);
+    let movable: BTreeMap<_, _> = problem.movables.iter().enumerate().map(|(m, p)| (p.comp, m)).collect();
+    let mut standing = BTreeMap::new();
+    for p in &board.placed {
+        match movable.get(&p.comp) {
+            None => { standing.insert(p.comp, Pose::from(p)); }
+            Some(&m) if intents.stays.contains(&p.comp) => { standing.insert(p.comp, poses[m]); }
+            _ => {}
+        }
+    }
+    let edges: BTreeSet<_> = edge_slots(board, circuit).into_iter().map(|s| s.0)
+        .filter(|c| !intents.stays.contains(c)).collect();
     let of = groups.len();
     for (index, copies) in groups.into_iter().enumerate() {
-        let blocks: Vec<_> = copies.iter().map(|copy| copy_block(circuit, problem, copy)).collect();
+        let blocks: Vec<_> = copies.iter().map(|copy| copy.block).collect();
         if !watch.matching(index, of, blocks[0]) { break }
         let start = Instant::now();
         let mut row = ConformRow {
-            blocks, copies: copies.len(), members_per_copy: copies[0].len(), exemplar: None, passed: 0,
+            blocks, copies: copies.len(), members_per_copy: copies[0].members.len(), exemplar: None, passed: 0,
             status: ConformStatus::NoSpot, delta_over: None, delta_wirelength: None,
             moved: 0, farthest_move: 0, wall_time: Duration::ZERO, trial_time: Duration::ZERO,
         };
-        if copies.iter().flatten().any(|m| report.unplaced.binary_search(m).is_ok()) {
-            row.status = ConformStatus::SkippedUnplaced;
-        } else if copies.iter().any(|c| c.iter().any(|&m| poses[m].side != poses[c[0]].side)) {
-            row.status = ConformStatus::SkippedMixedSides;
-        } else if copies.iter().flatten().any(|&m| {
-            let comp = problem.movables[m].comp;
-            intents.stays.contains(&comp) || intents.edges.contains_key(&comp)
-        }) {
-            row.status = ConformStatus::SkippedFixed;
+        let members = copies.iter().flat_map(|copy| &copy.members);
+        let setup = if members.clone().filter_map(|c| movable.get(c)).any(|m| report.unplaced.binary_search(m).is_ok()) {
+            Err(ConformStatus::SkippedUnplaced)
+        } else if members.clone().any(|c| edges.contains(c)) {
+            Err(ConformStatus::SkippedFixed)
         } else {
-            let anchor = (0..row.members_per_copy).min_by_key(|&k| std::cmp::Reverse(problem.movables[copies[0][k]].pads.len())).unwrap();
-            let group = Arc::new(GroupTrials { search: search.clone(), poses: poses.to_vec(), copies, anchor, cell });
-            let work = group.clone();
-            let trials = exemplar_trials(row.copies, pool, move |index| {
-                let start = Instant::now();
-                (work.evaluate(index), start.elapsed())
-            });
-            // A complete trial places every member; the unplaced count is invariant. Rank passing
-            // trials first, or report the lowest-overflow refusal when none passes.
-            let best = trials.into_iter().enumerate().filter_map(|(index, slot)| {
-                let (candidate, time) = slot?;
-                row.trial_time += time;
-                let candidate = candidate?;
-                let status = if candidate.broken > broken { ConformStatus::RefusedNear }
-                    else if candidate.over > over { ConformStatus::RefusedOver }
-                    else { ConformStatus::Kept };
-                row.passed += usize::from(status == ConformStatus::Kept);
-                Some((index, status, candidate))
-            }).min_by_key(|(index, status, c)| (*status != ConformStatus::Kept, c.over, c.wirelength, *index));
+            group_anchor(&copies, problem, poses, &movable, &standing)
+        };
+        match setup {
+            Err(status) => row.status = status,
+            Ok((anchor, copies)) => {
+                let group = Arc::new(GroupTrials { search: search.clone(), poses: poses.to_vec(), copies, anchor, cell });
+                let work = group.clone();
+                let trials = exemplar_trials(row.copies, pool, move |index| {
+                    let start = Instant::now();
+                    (work.evaluate(index), start.elapsed())
+                });
+                // A complete trial places every member; the unplaced count is invariant. Rank passing
+                // trials first, or report the lowest-overflow refusal when none passes.
+                let best = trials.into_iter().enumerate().filter_map(|(index, slot)| {
+                    let (candidate, time) = slot?;
+                    row.trial_time += time;
+                    let candidate = candidate?;
+                    let status = if candidate.broken > broken { ConformStatus::RefusedNear }
+                        else if candidate.over > over { ConformStatus::RefusedOver }
+                        else { ConformStatus::Kept };
+                    row.passed += usize::from(status == ConformStatus::Kept);
+                    Some((index, status, candidate))
+                }).min_by_key(|(index, status, c)| (*status != ConformStatus::Kept, c.over, c.wirelength, *index));
 
-            if let Some((index, status, best)) = best {
-                row.exemplar = Some(index);
-                row.status = status;
-                row.delta_over = Some(best.over - over);
-                row.delta_wirelength = Some(best.wirelength - wirelength);
-                for (&m, pose) in group.copies.iter().flatten().zip(best.members) {
-                    if poses[m] != pose {
-                        row.moved += 1;
-                        let dist = (poses[m].at.dist2(pose.at) as f64).sqrt().round() as i64;
-                        row.farthest_move = row.farthest_move.max(dist);
+                if let Some((index, status, best)) = best {
+                    row.exemplar = Some(index);
+                    row.status = status;
+                    row.delta_over = Some(best.over - over);
+                    row.delta_wirelength = Some(best.wirelength - wirelength);
+                    for (&m, pose) in group.copies.iter().flatten().zip(best.members) {
+                        if poses[m] != pose {
+                            row.moved += 1;
+                            let dist = (poses[m].at.dist2(pose.at) as f64).sqrt().round() as i64;
+                            row.farthest_move = row.farthest_move.max(dist);
+                        }
+                        if status == ConformStatus::Kept { poses[m] = pose }
                     }
-                    if status == ConformStatus::Kept { poses[m] = pose }
+                    if status == ConformStatus::Kept { (over, wirelength, broken) = (best.over, best.wirelength, best.broken) }
                 }
-                if status == ConformStatus::Kept { (over, wirelength, broken) = (best.over, best.wirelength, best.broken) }
             }
         }
         row.wall_time = start.elapsed();
@@ -557,21 +589,63 @@ fn conform(
     }
 }
 
-/// The deepest block that holds every member of `copy`: the copy's block instance.
-fn copy_block(circuit: &Circuit, problem: &PlaceProblem, copy: &[usize]) -> BlockId {
-    let chain = |m: usize| {
-        let mut chain = vec![circuit.comps[problem.movables[m].comp.ix()].block];
-        while let Some(parent) = circuit.tree[chain[chain.len() - 1].ix()].parent { chain.push(parent) }
-        chain.reverse();
-        chain
-    };
-    let mut common = chain(copy[0]);
-    for &m in &copy[1..] {
-        let other = chain(m);
-        let same = common.iter().zip(&other).take_while(|(a, b)| a == b).count();
-        common.truncate(same);
+/// The frame for a copy: a searched member, or the standing pose of each copy's first held member.
+enum GroupAnchor {
+    Free(usize),
+    Held(Vec<Pose>),
+}
+
+/// Transport a pose between anchor frames. Mirroring in local X reverses the relative turn.
+/// Compose the two turns before rotating so identical frames preserve even non-cardinal poses.
+fn in_copy(pose: Pose, from: Pose, to: Pose) -> Pose {
+    let offset = pose.at.sub(from.at);
+    if from.side == to.side {
+        let turn = to.rot.sub(from.rot);
+        Pose { at: to.at.add(offset.rotated(turn)), rot: pose.rot.add(turn), side: pose.side }
+    } else {
+        let turn = to.rot.add(from.rot);
+        Pose { at: to.at.add(offset.mirrored_x(0).rotated(turn)), rot: turn.sub(pose.rot), side: pose.side.flipped() }
     }
-    *common.last().expect("every block descends from the root")
+}
+
+/// Resolve each copy's free movables and the frame they share with the exemplar.
+fn group_anchor(
+    copies: &[Instance], problem: &PlaceProblem, poses: &[Pose], movable: &BTreeMap<CompId, usize>,
+    standing: &BTreeMap<CompId, Pose>,
+) -> Result<(GroupAnchor, Vec<Vec<usize>>), ConformStatus> {
+    let first = &copies[0].members;
+    let anchor = first.iter().position(|c| standing.contains_key(c));
+    let mut frames = Vec::new();
+    let mut free = Vec::new();
+    for copy in copies {
+        let mut members = Vec::new();
+        for (&c, &reference) in copy.members.iter().zip(first) {
+            if standing.contains_key(&c) != standing.contains_key(&reference) {
+                return Err(ConformStatus::SkippedFixed)
+            }
+            if !standing.contains_key(&c) { members.push(movable[&c]) }
+        }
+        if let Some(a) = anchor {
+            frames.push(standing[&copy.members[a]]);
+        } else if members.iter().any(|&m| poses[m].side != poses[members[0]].side) {
+            return Err(ConformStatus::SkippedMixedSides)
+        }
+        free.push(members);
+    }
+    if anchor.is_some() {
+        for (copy, &frame) in copies.iter().zip(&frames) {
+            for (&c, reference) in copy.members.iter().zip(first) {
+                if let Some(&pose) = standing.get(reference) {
+                    if standing[&c] != in_copy(pose, frames[0], frame) { return Err(ConformStatus::HeldApart) }
+                }
+            }
+        }
+        Ok((GroupAnchor::Held(frames), free))
+    } else {
+        let a = (0..first.len()).min_by_key(|&k| std::cmp::Reverse(problem.movables[free[0][k]].pads.len()))
+            .expect("a nonempty copy");
+        Ok((GroupAnchor::Free(a), free))
+    }
 }
 
 /// What the circuit says of where its parts go.

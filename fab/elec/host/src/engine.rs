@@ -430,6 +430,10 @@ fn place_notes(design: &Design, sample: &Sample) -> Option<Vec<(String, String)>
     let circuit = design.unit(proposal.unit).map(|unit| unit.circuit.clone());
     let refdes = |comp: CompId| quote(&circuit.as_ref().and_then(|c| c.comps.get(comp.ix())).map_or_else(|| format!("#{}", comp.0), |c| c.refdes.clone()));
     let mut notes = vec![("placed".to_owned(), place.placed.to_string())];
+    notes.push(("box_share".to_owned(), format!("{}.{:03}", place.box_permille / 1000, place.box_permille % 1000)));
+    if place.held > 0 {
+        notes.push(("panel_held".to_owned(), format!("{{count: {} why: {}}}", place.held, quote(crate::board_actions::PANEL_HELD_REASON))));
+    }
     if !place.no_room.is_empty() {
         let names: Vec<_> = place.no_room.iter().map(|&comp| refdes(comp)).collect();
         notes.push(("no_room".to_owned(), format!("[{}]", names.join(" "))));
@@ -460,6 +464,7 @@ fn place_notes(design: &Design, sample: &Sample) -> Option<Vec<(String, String)>
                 ConformStatus::SkippedUnplaced => Some("part_without_room"),
                 ConformStatus::SkippedMixedSides => Some("two_sides"),
                 ConformStatus::SkippedFixed => Some("fixed_part"),
+                ConformStatus::HeldApart => Some("held_apart"),
             };
             row += &why.map_or_else(|| " kept: true".to_owned(), |why| format!(" kept: false why: {}", quote(why)));
             if let (Some(over), Some(length)) = (group.overflow, group.wirelength) {

@@ -177,6 +177,11 @@ pub struct RouteMetrics {
 pub struct PlaceMetrics {
     /// Parts in the job's scope that went on a legal spot.
     pub placed: u32,
+    /// Standing panel parts left out of the requested scope.
+    pub held: u32,
+    /// Placed courtyards' bounding box area in thousandths of the outline's box area.
+    /// Zero when the outline has no box area.
+    pub box_permille: u32,
     /// Parts in scope with no legal spot: a part the job brought goes in the row under the board,
     /// one already on it stays where it was.
     pub no_room: Vec<CompId>,
@@ -198,7 +203,7 @@ pub struct PlaceMetrics {
     /// group in the order it took them.
     pub conformed: Vec<Conformed>,
 }
-canon_struct!(PlaceMetrics { placed, no_room, wirelength, overflow, rounds, ripped, hand, fix_rounds, conformed });
+canon_struct!(PlaceMetrics { placed, no_room, wirelength, overflow, rounds, ripped, hand, fix_rounds, conformed, held, box_permille });
 
 /// One group of repeated blocks (copies of one block definition) and what the seed's conform did
 /// with it: the copies arranged like one of them, or why not. Lengths in nm.

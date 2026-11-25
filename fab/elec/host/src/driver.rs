@@ -2099,7 +2099,8 @@ mod tests {
     /// and with nothing left to place the call is refused with what to do instead.
     #[test]
     fn a_place_job_brings_the_circuit_parts_onto_the_board() {
-        use fab_elec_board::placement::PlacementIndex;
+        use fab_elec_board::placement::{placed_courtyard, PlacementIndex};
+        use fab_elec_route::place::Pose;
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let steps = Arc::new(AtomicU64::new(0));
         let logged = Arc::new(AtomicU64::new(0));
@@ -2172,7 +2173,7 @@ mod tests {
         });
         let snap = driver.snap().expect("the placed board is shown");
         let state = snap.job.as_ref().expect("the finished job keeps its state");
-        assert!(matches!(state.status.phase, JobPhase::Seed { .. }) && (state.status.total, state.status.routed) == (4, 4),
+        assert!(matches!(state.status.phase, JobPhase::Seed { .. } | JobPhase::Match { .. }) && (state.status.total, state.status.routed) == (4, 4),
             "the job shows as placing the four parts: {:?}", state.status);
         assert!(placed_inside(snap), "the four parts are committed on legal spots inside the outline");
         assert!(on_spot(snap), "the button fixed to a spot is brought onto it, turned as the spot says");
@@ -2192,6 +2193,7 @@ mod tests {
         let Some(Outcome::Done { notes, .. }) = answer else { panic!("the AI's place answers Done") };
         assert!(notes.iter().any(|(key, value)| key == "placed" && value == "4") && notes.iter().any(|(key, _)| key == "wirelength_mm"),
             "the answer counts the parts placed and their wirelength: {notes:?}");
+        assert!(notes.iter().all(|(key, _)| key != "panel_held"), "bringing parts holds none of the four: {notes:?}");
         assert!(placed_inside(driver.snap().expect("the AI's placement is shown")), "the AI's place lands the parts as the person's did");
         assert!(on_spot(driver.snap().expect("the AI's placement is shown")), "the AI's place brings the button onto its spot too");
 
@@ -2201,9 +2203,14 @@ mod tests {
         assert!(matches!(receiver.try_recv(), Ok(Outcome::Refused(why)) if why.text.contains("all: true")),
             "with every part placed the call is refused and says how to place again");
 
-        // Placing the whole board again arranges the eight lamps like one of them, says so per
-        // group, and one undo takes it all back.
-        let whole = board_hash(&driver.snap().expect("the AI's placement is shown").design);
+        // Every part now stands inside the outline. A whole-board place keeps the panel poses.
+        let snap = driver.snap().expect("the AI's placement is shown");
+        let whole = board_hash(&snap.design);
+        let placed_unit = snap.design.unit(unit).unwrap();
+        let board = placed_unit.board.as_deref().unwrap();
+        let panel: Vec<_> = placed_unit.circuit.comps.iter().filter(|c| c.part.body.as_ref().is_some_and(|b| !b.ports.is_empty()))
+            .map(|c| (c.id, Pose::from(board.placed_of(c.id).unwrap()))).collect();
+        let committed = |driver: &Driver<()>| driver.snap().and_then(|snap| snap.design.unit(unit)?.board.clone()).expect("the board stays");
         let (reply, receiver) = mpsc::channel();
         driver.invoke("elec.place".into(), vec![("mode".into(), "@place".into()), ("all".into(), "true".into())], false, By::Ai { turn: 1, call: 3 }, reply);
         finish(&mut driver, &mut cx);
@@ -2214,19 +2221,38 @@ mod tests {
         });
         let Some(Outcome::Done { notes, .. }) = answer else { panic!("placing the whole board answers Done") };
         let lamps: Vec<_> = (0..8).map(|i| format!("\"lamps[{i}]\"")).collect();
-        let lamps = format!("[{{copies: [{}] parts_each: 2 like: \"lamps[", lamps.join(" "));
-        assert!(notes.iter().any(|(key, rows)| key == "conformed" && rows.starts_with(&lamps) && rows.contains(" kept: true ")),
-            "the answer names the lamps' group, the lamp the others follow, and that it was kept: {notes:?}");
+        let lamps = format!("{{copies: [{}] parts_each: 2 ", lamps.join(" "));
+        assert!(notes.iter().any(|(key, rows)| key == "conformed" && rows.contains(&lamps)),
+            "the answer includes the eight lamps as one group: {notes:?}");
+        let reason = "the panel parts the case is built round stay where they stand; panel: @free places them too";
+        let expected = format!("{{count: {} why: \"{reason}\"}}", panel.len());
+        assert!(notes.iter().any(|(key, value)| key == "panel_held" && value == &expected),
+            "the answer explains how many standing panel parts were held: {notes:?}");
+        let placed = committed(&driver);
+        for (comp, pose) in panel {
+            assert_eq!(Pose::from(placed.placed_of(comp).unwrap()), pose, "held panel part {comp:?}");
+        }
+        let courts = placed.placed.iter().fold(fab_elec_core::BBox::EMPTY, |b, p| b.union(placed_courtyard(p).bbox()));
+        let area = |b: fab_elec_core::BBox| b.width() as f64 * b.height() as f64;
+        let share = format!("{:.3}", area(courts) / area(placed.outline_bbox()));
+        assert!(notes.iter().any(|(key, value)| key == "box_share" && value == &share),
+            "the answer gives the placed courtyard box's share of the outline: {notes:?}");
         driver.undo();
         settle(&mut driver, &mut cx);
         assert_eq!(board_hash(&driver.snap().expect("the undone board is shown").design), whole, "one undo takes the whole placement back");
 
-        let committed = |driver: &Driver<()>| driver.snap().and_then(|snap| snap.design.unit(unit)?.board.clone()).expect("the board stays");
         let before = committed(&driver);
         let hand = before.tracks.iter().find(|t| t.id == id).cloned().expect("the hand-drawn track is on the board");
         let led_at = before.placed_item(led_id).map(|p| (p.at, p.rot, p.side));
+        let mut args = vec![("mode".into(), "@place".into()), ("parts".into(), "lamps[3].d".into())];
         let (reply, receiver) = mpsc::channel();
-        driver.invoke("elec.place".into(), vec![("mode".into(), "@place".into()), ("parts".into(), "lamps[3].d".into())], false, By::Ai { turn: 1, call: 4 }, reply);
+        driver.invoke("elec.place".into(), args.clone(), false, By::Ai { turn: 1, call: 4 }, reply);
+        finish(&mut driver, &mut cx);
+        assert!(matches!(receiver.try_recv(), Ok(Outcome::Refused(why)) if why.text.contains("held: 1") && why.text.contains(reason)),
+            "naming just the LED explains the hold and how to free it");
+        args.push(("panel".into(), "@free".into()));
+        let (reply, receiver) = mpsc::channel();
+        driver.invoke("elec.place".into(), args, false, By::Ai { turn: 1, call: 5 }, reply);
         finish(&mut driver, &mut cx);
         let mut answer = None;
         show(&mut driver, &mut cx, &wakes, |_, _| {

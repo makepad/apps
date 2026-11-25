@@ -23,9 +23,10 @@ use super::{seed_watched, ConformRow, Cost, PlaceProblem, Pose, SeedOpts, SeedRo
 use crate::progress::{JobPhase, Progress};
 use crate::request::PlaceJob;
 use crate::solution::{Conformed, HandCopper, PlaceMetrics};
+use fab_elec_board::placement::placed_courtyard;
 use fab_elec_board::text::{arrange_references, LABEL_NEAR};
 use fab_elec_board::{Anchor, Board, BoardOp, Field, Item, ItemKind, Origin, Placed};
-use fab_elec_core::{BlockId, CompId, ItemId};
+use fab_elec_core::{BBox, BlockId, CompId, ItemId};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -59,7 +60,7 @@ pub(crate) fn run(
     progress.set_phase(JobPhase::Seed { round: 0 });
     let mut poses = start.clone();
     let opts = SeedOpts { demand: true, ..SeedOpts::default() };
-    let mut watch = Watch { base, add: &add, problem: &problem, start: &start, progress, offer, last: None, matching: false };
+    let mut watch = Watch { base, held: job.held, add: &add, problem: &problem, start: &start, progress, offer, last: None, matching: false };
     let report = seed_watched(&board, &job.circuit, &problem, &mut poses, &opts, &mut watch, Some(&pool));
     let (step, mut last) = watch.last.take().expect("the seed tells of its first seeding");
     if !report.conformed.is_empty() {
@@ -73,6 +74,7 @@ pub(crate) fn run(
 /// round, or which group of repeated blocks the seed is matching.
 struct Watch<'a> {
     base: &'a Board,
+    held: u32,
     add: &'a [Placed],
     problem: &'a PlaceProblem,
     start: &'a [Pose],
@@ -85,7 +87,7 @@ struct Watch<'a> {
 
 impl SeedWatch for Watch<'_> {
     fn kept(&mut self, round: &SeedRound) -> bool {
-        let made = Arc::new(proposal(self.base, self.add, self.problem, self.start, round));
+        let made = Arc::new(proposal(self.base, self.add, self.problem, self.start, round, self.held));
         let step = round.round as u32;
         self.progress.set_placed(made.metrics.placed, made.metrics.no_room.len() as u32);
         (self.offer)(step, made.clone(), false);
@@ -116,7 +118,7 @@ fn conformed(row: &ConformRow) -> Conformed {
 /// room where the host put it, in the row under the board), then the pose fields of each part
 /// that moved, then the removal of the unlocked copper their pads anchor (`branches`), then the
 /// reference labels within `LABEL_NEAR` of the parts placed.
-fn proposal(base: &Board, add: &[Placed], problem: &PlaceProblem, start: &[Pose], round: &SeedRound) -> PlaceOffer {
+fn proposal(base: &Board, add: &[Placed], problem: &PlaceProblem, start: &[Pose], round: &SeedRound, held: u32) -> PlaceOffer {
     let no_room: BTreeSet<usize> = round.unplaced.iter().copied().collect();
     let movable = |id| problem.movables.iter().position(|m| m.item == id);
     let mut ops = Vec::with_capacity(add.len());
@@ -175,7 +177,13 @@ fn proposal(base: &Board, add: &[Placed], problem: &PlaceProblem, start: &[Pose]
         let parts: Vec<_> = after.placed.iter().filter(|p| near.iter().any(|b| b.intersects(&p.bbox()))).map(|p| p.id).collect();
         ops.extend(arrange_references(&after, &parts, &[]).ops);
     }
+    let courts = after.placed.iter().fold(BBox::EMPTY, |b, p| b.union(placed_courtyard(p).bbox()));
+    let area = |b: BBox| i128::from(b.width()) * i128::from(b.height());
+    let outline = area(after.outline_bbox());
+    let share = (1000 * area(courts) + outline / 2).checked_div(outline).unwrap_or(0);
     let metrics = PlaceMetrics {
+        held,
+        box_permille: u32::try_from(share).unwrap_or(u32::MAX),
         placed: (problem.movables.len() - no_room.len()) as u32,
         no_room: no_room.iter().map(|&m| problem.movables[m].comp).collect(),
         wirelength: Cost::new(problem, round.poses).terms().wirelength,

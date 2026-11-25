@@ -1,12 +1,12 @@
 //! What holds parts together beyond their nets: the block instance each part belongs to, the
 //! decoupling capacitor each IC power pin gets, and the circuit's `near` intents.
-//! Replication pairs the movable members of repeated blocks by relative path and footprint.
+//! Replication pairs the placed members of repeated blocks by relative path and footprint.
 //! Indexing their paths and selecting disjoint outermost instances costs O(parts log parts).
 
 use super::{PinRef, PlaceProblem};
 use fab_elec_board::Board;
 use fab_elec_circuit::{Circuit, Intent, NetKind, Target};
-use fab_elec_core::{CompId, Nm, PadIx};
+use fab_elec_core::{BlockId, CompId, Nm, PadIx};
 use fab_elec_parts::{PartKind, PinKind};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -51,21 +51,28 @@ impl<'a> MemberPaths<'a> {
     }
 }
 
-/// Matching instances of the same definition, in first-component order. Members of each
-/// instance are movable indices in relative path order. A nonmovable excludes its whole block.
-pub fn identical_instances(circuit: &Circuit, problem: &PlaceProblem) -> Vec<Vec<Vec<usize>>> {
+/// One placed copy of a repeated block. Members are paired by relative component path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Instance {
+    pub block: BlockId,
+    pub members: Vec<CompId>,
+}
+
+/// Matching instances of the same definition, in first-component order. Members may be
+/// movable or standing obstacles. A missing placement excludes the incomplete block.
+pub fn identical_instances(board: &Board, circuit: &Circuit) -> Vec<Vec<Instance>> {
     let n = circuit.tree.len();
-    let movable: BTreeMap<_, _> = problem.movables.iter().enumerate().map(|(m, p)| (p.comp, m)).collect();
+    let placed: BTreeMap<_, _> = board.placed.iter().map(|p| (p.comp, p)).collect();
     let mut direct = vec![Vec::new(); n];
     let mut children = vec![Vec::new(); n];
     let mut paths: Vec<_> = (0..n).map(|_| Some(MemberPaths::default())).collect();
     for c in &circuit.comps {
         let b = c.block.ix();
-        let (Some(&m), Some(fp)) = (movable.get(&c.id), &c.part.footprint) else { paths[b] = None; continue };
-        direct[b].push(m);
+        let Some(part) = placed.get(&c.id) else { paths[b] = None; continue };
+        direct[b].push(c.id);
         if let Some(tree) = &mut paths[b] {
             if let Some(path) = c.path.strip_prefix(&circuit.tree[b].path) {
-                tree.insert(path, MemberPaths { footprint: Some(&fp.name), ..MemberPaths::default() });
+                tree.insert(path, MemberPaths { footprint: Some(&part.footprint.name), ..MemberPaths::default() });
             } else {
                 paths[b] = None;
             }
@@ -113,9 +120,9 @@ pub fn identical_instances(circuit: &Circuit, problem: &PlaceProblem) -> Vec<Vec
                 members.append(&mut direct[b]);
                 stack.extend_from_slice(&children[b]);
             }
-            let first = members.iter().map(|&m| problem.movables[m].comp).min().expect("a nonempty instance");
-            members.sort_unstable_by_key(|&m| &circuit.comps[problem.movables[m].comp.ix()].path);
-            group.push((first, members));
+            let first = members.iter().copied().min().expect("a nonempty instance");
+            members.sort_unstable_by_key(|c| &circuit.comps[c.ix()].path);
+            group.push((first, Instance { block: circuit.tree[block].id, members }));
         }
         group.sort_unstable_by_key(|instance| instance.0);
         groups.push((group[0].0, group.into_iter().map(|(_, members)| members).collect()));

@@ -1933,10 +1933,24 @@ impl Session {
     /// Set one parameter as one undo step: the part panel, the view's handles and the headset
     /// all commit through here (the same change path the AI uses).
     pub fn set_param(&mut self, key: &str, value: &PValue) -> Reply {
-        match self.param_edit(key, value) {
-            Ok(c) => self.commit("param", vec![c]),
-            Err(e) => Reply::err(e),
-        }
+        self.set_param_at_step(key, value, None)
+    }
+
+    /// A step editor supplies the feature's name. Use the value being committed here
+    /// so a capped drag records its held value in history.
+    pub fn set_param_at_step(&mut self, key: &str, value: &PValue, step: Option<&str>) -> Reply {
+        let change = match self.param_edit(key, value) {
+            Ok(change) => change,
+            Err(e) => return Reply::err(e),
+        };
+        // param_edit resolved the key against this committed parameter model.
+        let label = step.and_then(|step| {
+            let p = self.params.as_ref()?.1.iter().flat_map(|part| &part.params).find(|p| p.key == key)?;
+            let old = fab_model::steps::value_text(p, &p.value, false);
+            let new = fab_model::steps::value_text(p, value, true);
+            Some(format!("{step}: {old} → {new}"))
+        });
+        self.commit_labeled("param", vec![change], label)
     }
 
     /// Link a field to declared parameters as one undo step.
@@ -2385,9 +2399,13 @@ impl Session {
 
     /// Commit `changes` as one undo step with the current author.
     pub fn commit(&mut self, what: &str, changes: Vec<Change>) -> Reply {
+        self.commit_labeled(what, changes, None)
+    }
+
+    fn commit_labeled(&mut self, what: &str, changes: Vec<Change>, label: Option<String>) -> Reply {
         let request_id = self.next_request_id(what);
         let head = self.model.head();
-        match self.commit_changes(&request_id, head, &changes, None, true) {
+        match self.commit_changes_labeled(&request_id, head, &changes, None, true, label) {
             Ok((applied, built)) => self.commit_reply(vec![("head", s(applied.head.text())), ("changed", arr(applied.changed.iter().map(s)))], built),
             Err(e) => self.apply_error(e),
         }
@@ -3240,13 +3258,19 @@ impl Session {
     fn commit_changes(
         &mut self, request_id: &str, expected: Head, changes: &[Change], cancelled: Option<&dyn Fn() -> bool>, one_shot: bool,
     ) -> Result<(fab_model::Applied, Option<(Compiled, Evaluated)>), ApplyError> {
+        self.commit_changes_labeled(request_id, expected, changes, cancelled, one_shot, None)
+    }
+
+    fn commit_changes_labeled(
+        &mut self, request_id: &str, expected: Head, changes: &[Change], cancelled: Option<&dyn Fn() -> bool>, one_shot: bool, label: Option<String>,
+    ) -> Result<(fab_model::Applied, Option<(Compiled, Evaluated)>), ApplyError> {
         let author = self.commit_author();
         let before = self.last.as_deref();
         let expects_gate = |next: &Evaluated| match author {
             Author::Person => None,
             Author::Ai => fab_model::expect::newly_failing(before, next, one_shot).or_else(|| newly_off_bed(before, next)),
         };
-        self.model.apply_gated(&mut self.eval, request_id, expected, changes, cancelled, &expects_gate)
+        self.model.apply_gated_labeled(&mut self.eval, request_id, expected, changes, cancelled, &expects_gate, label)
     }
 
     /// A placement report has no source span. On a refusal, point into the submitted script

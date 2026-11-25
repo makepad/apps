@@ -140,7 +140,9 @@ fn part_steps_follow_the_written_build_and_model_edits() {
     let source = src(r#"let edge = param(5mm, min: 1mm, max: 6mm)
 let profile = Rect{size: [12mm 12mm]}
 let l = m.brep.extrude({sketch: profile height: 8mm})
-let eased = m.brep.fillet(l, 0.1cm)
+let eased = m.brep.fillet(
+    l, 0.1cm
+)
 let rounded = m.brep.fillet(eased, edge)
 let gussets = for x in [-1, 1] { m.brep.box({size: [2mm 2mm 2mm] at: [x * 6mm, 0, 0]}) }
 let braced = m.brep.union(rounded, gussets)
@@ -177,6 +179,15 @@ object(block)
         assert!(line.starts_with(&format!("let {} =", step.id)), "step {} points to its own builder line", step.n);
     }
     assert!(spine.windows(2).all(|w| w[0].line < w[1].line), "the bracket's lines follow its construction");
+    assert_eq!(spine[0].end_line, spine[0].line, "a single-line builder ends on its own line");
+    let round = &spine[1];
+    assert_eq!(round.end_line, round.line + 2);
+    for line in round.line..=round.end_line {
+        assert_eq!(steps::step_of_line(spine, line), Some(1), "line {line} belongs to the multiline round");
+    }
+    assert_eq!(steps::step_of_line(spine, 1), Some(0), "before the first builder");
+    assert_eq!(steps::step_of_line(spine, spine[2].end_line + 1), Some(3), "an operand between steps points to its join");
+    assert_eq!(steps::step_of_line(spine, spine.last().unwrap().end_line + 1), None, "after the last step");
     assert_eq!(spine[0].shared_with, ["Pair"], "the base names the other object built on it");
     let pair = steps::object_steps(&script, "Pair");
     assert_eq!(pair.len(), 2, "a multi-body object has a history for each body");

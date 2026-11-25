@@ -77,6 +77,8 @@ pub struct Step {
     pub value: Option<String>,
     /// One-based source line (one when no location was recorded).
     pub line: u32,
+    /// One-based inclusive last line of the builder's statement.
+    pub end_line: u32,
     /// The solid's source bytes when it has a site in the script.
     pub range: Option<Range<usize>>,
     /// Boolean operand badges, in order of first use.
@@ -87,6 +89,31 @@ pub struct Step {
     pub made_in: Option<String>,
     /// Other emitted objects whose bodies depend on this solid, in emission order.
     pub shared_with: Vec<String>,
+}
+
+/// The step containing a diagnostic line, or the first step starting after it.
+pub fn step_of_line(steps: &[Step], line: u32) -> Option<usize> {
+    steps.iter().position(|s| (s.line..=s.end_line).contains(&line))
+        .or_else(|| steps.iter().position(|s| s.line > line))
+}
+
+/// A parameter as the step's diagnostic or undo label shows it. A change of a value
+/// spells its unit once, after the second number.
+pub fn value_text(p: &params::Param, value: &params::PValue, with_unit: bool) -> String {
+    use params::PValue;
+    let number = |x| params::write_like("", Kind::Number, x);
+    let text = match value {
+        PValue::Num(x) => number(if p.kind == Kind::Ratio { x * 100.0 } else { *x }),
+        PValue::Point(coords) => coords.iter().map(|x| number(*x)).collect::<Vec<_>>().join(", "),
+        PValue::Bool(on) => return if *on { "on" } else { "off" }.into(),
+        PValue::Choice(i) => return p.choices.get(*i).map(|(label, _)| label.clone()).unwrap_or_default(),
+        PValue::Profile(points) => return format!("{} points", points.len()),
+    };
+    match (with_unit, p.unit.as_str()) {
+        (false, _) | (_, "") => text,
+        (_, "°") => text + "°",
+        (_, unit) => format!("{text} {unit}"),
+    }
 }
 
 fn branches(solids: &[Solid], solid: &Solid, call: &str) -> Vec<Branch> {
@@ -227,6 +254,10 @@ impl<'a> History<'a> {
             });
             let shared_with = self.users.get(&i).into_iter().flatten()
                 .copied().filter(|name| Some(*name) != object).map(str::to_string).collect();
+            let line = solid.loc.map_or(1, |(line, _)| line);
+            let end_line = solid.span.as_ref().map_or(line, |span| {
+                line + syn.source()[span.clone()].matches('\n').count() as u32
+            });
             result.push(Step {
                 n: 0,
                 id: solid.id.clone(),
@@ -234,7 +265,8 @@ impl<'a> History<'a> {
                 verb: verb(call),
                 call,
                 value,
-                line: solid.loc.map_or(1, |(line, _)| line),
+                line,
+                end_line,
                 range: solid.span.clone(),
                 uses: branches(&program.solids, solid, call),
                 off: solid.off,

@@ -1520,6 +1520,14 @@ impl FabModel {
         cancelled: Option<&dyn Fn() -> bool>,
         refuse: &dyn Fn(&Evaluated) -> Option<eval::Failure>,
     ) -> Result<(Applied, Option<(Compiled, Evaluated)>), ApplyError> {
+        self.apply_gated_labeled(eval, request_id, expected, changes, cancelled, refuse, None)
+    }
+
+    /// Apply the same gated batch with a caller-supplied undo label.
+    pub fn apply_gated_labeled(
+        &mut self, eval: &mut Evaluator, request_id: &str, expected: Head, changes: &[Change],
+        cancelled: Option<&dyn Fn() -> bool>, refuse: &dyn Fn(&Evaluated) -> Option<eval::Failure>, label: Option<String>,
+    ) -> Result<(Applied, Option<(Compiled, Evaluated)>), ApplyError> {
         let fingerprint = Self::fingerprint(expected, changes);
         if let Some(r) = self.receipts.iter().find(|r| r.request_id == request_id) {
             if r.fingerprint != fingerprint {
@@ -1615,7 +1623,7 @@ impl FabModel {
         }
         // An edit that leaves the project as it was is no undo step.
         if state != self.state {
-            self.commit(state, label_of(changes));
+            self.commit(state, label.unwrap_or_else(|| label_of(changes)));
         }
         let reply = Applied { head: self.head, replayed: false, added, changed };
         self.receipts.push_back(Receipt { request_id: request_id.into(), fingerprint, reply: reply.clone() });

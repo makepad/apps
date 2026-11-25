@@ -20,6 +20,7 @@ use crate::ui::parts::active_part;
 use makepad_widgets_core::widget_tree::CxWidgetExt;
 use makepad_widgets_core::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 script_mod! {
     use mod.prelude.fab.*
@@ -412,6 +413,8 @@ pub struct FabParamPanel {
     #[rust]
     shown_part: Option<String>,
     #[rust]
+    step_rows: Option<Arc<StepRows>>,
+    #[rust]
     tool_shown: bool,
     #[rust]
     pointer_inside: bool,
@@ -538,10 +541,10 @@ fn not_in_effect(state: &AppState, pp: &PartParamsView, p: &ParamView) -> bool {
 /// The groups of a part's parameters in panel order (declared first), with their rows: the
 /// picked print settings volume's size and place (`volumes`: its settings are the Slicer
 /// panel's rows), or all but any volume's.
-fn grouped<'a>(state: &AppState, pp: &'a PartParamsView, volumes: bool) -> Vec<(String, Vec<&'a ParamView>)> {
+fn grouped<'a>(state: &AppState, params: &'a [ParamView], volumes: bool) -> Vec<(String, Vec<&'a ParamView>)> {
     let mut out: Vec<(String, Vec<&ParamView>)> = Vec::new();
     let picked = if volumes { picked_volume(state) } else { None };
-    let all = pp.params.iter().filter(|p| match &picked {
+    let all = params.iter().filter(|p| match &picked {
         Some(v) => p.objects.iter().any(|o| o == v) && p.setting.is_none(),
         None => !volumes && !in_volume(state, p),
     });
@@ -569,7 +572,43 @@ fn grouped<'a>(state: &AppState, pp: &'a PartParamsView, volumes: bool) -> Vec<(
     out
 }
 
+/// Prepared once when the edited step or its committed parameter model changes.
+struct StepRows {
+    part: Arc<PartParamsView>,
+    index: usize,
+    heading: String,
+    params: Vec<ParamView>,
+}
+
 impl FabParamPanel {
+    fn rows_for_step(&mut self, state: &AppState, part: &Arc<PartParamsView>) -> Option<Arc<StepRows>> {
+        let steps = &state.steps;
+        let Some(index) = steps.editing.filter(|_| !self.volumes && steps.part.as_ref() == Some(&part.object)) else {
+            self.step_rows = None;
+            return None;
+        };
+        if let Some(rows) = &self.step_rows {
+            if index == rows.index && Arc::ptr_eq(part, &rows.part) { return Some(rows.clone()); }
+        }
+        let chip = steps.chips.get(index)?;
+        let (instance, _) = part.object.split_once('/')?;
+        let feature = format!("{instance}/{}", chip.id);
+        let value = chip.value.as_ref().map(|v| format!(" {v}")).unwrap_or_default();
+        let heading = format!("Editing step {} of {}: {}{value} · Esc: done", chip.n, steps.chips.len(), chip.verb);
+        let mut params: Vec<_> = part.params.iter().filter(|p| p.objects.contains(&feature)).cloned().collect();
+        for p in params.iter_mut().filter(|p| p.declared) {
+            for other in steps.chips.iter().filter(|s| s.n != chip.n) {
+                if p.objects.iter().any(|o| o.split_once('/') == Some((instance, other.id.as_str()))) {
+                    if !p.hint.is_empty() { p.hint.push_str(" · "); }
+                    p.hint.push_str(&format!("also read by {} (step {})", other.verb, other.n));
+                }
+            }
+        }
+        let rows = Arc::new(StepRows { part: part.clone(), index, heading, params });
+        self.step_rows = Some(rows.clone());
+        Some(rows)
+    }
+
     /// Tell the view a number here is pressed or being typed in.
     fn set_input_active(cx: &mut Cx, scope: &mut Scope, active: bool) {
         if let Some(state) = scope.data.get_mut::<AppState>() {
@@ -801,7 +840,11 @@ impl Widget for FabParamPanel {
                 let state = scope.data.get::<AppState>()?;
                 if state.params.dragging.is_some() { return None; }
                 let (id, _, rect) = self.rows.iter().find(|(_, kind, _)| matches!(kind, RowKind::Param(k) if k == key))?;
-                Some((*id, *rect, Self::part(state)?.param(key)?.hint.clone()))
+                let p = match &self.step_rows {
+                    Some(rows) => rows.params.iter().find(|p| p.key == *key)?,
+                    None => pp.param(key)?,
+                };
+                Some((*id, *rect, p.hint.clone()))
             });
             match hint {
                 Some((id, rect, hint)) => self.hint.hover(cx, self.uid, Some((id, rect, hint.as_str()))),
@@ -953,6 +996,7 @@ impl Widget for FabParamPanel {
         // A ghost that is fading has done its work.
         self.tool_shown = !self.volumes && state.params.ghost.as_ref().is_some_and(|g| g.fade_from.is_none() && !g.bodies.is_empty());
         let Some(pp) = Self::part(state).cloned() else {
+            self.step_rows = None;
             cx.begin_turtle(walk, self.layout);
             cx.end_turtle_with_area(&mut self.area);
             return DrawStep::done();
@@ -977,8 +1021,15 @@ impl Widget for FabParamPanel {
             self.open.insert(g.to_string());
         }
         cx.begin_turtle(walk, self.layout);
-        let groups = grouped(state, &pp, self.volumes);
-        if !pp.readout.is_empty() && !self.volumes {
+        let editing = self.rows_for_step(state, &pp);
+        let groups = grouped(state, editing.as_ref().map_or(&pp.params, |rows| &rows.params), self.volumes);
+        if let Some(rows) = &editing {
+            if let Some(w) = self.item(cx, live_id!(param_edit_step), live_id!(Hint)) {
+                w.label(cx, ids!(text)).set_text(cx, &rows.heading);
+                w.draw_all(cx, &mut Scope::empty());
+                self.rows.push((live_id!(param_edit_step), RowKind::Hint, w.area().rect(cx)));
+            }
+        } else if !pp.readout.is_empty() && !self.volumes {
             if let Some(w) = self.item(cx, live_id!(param_readout), live_id!(Hint)) {
                 w.label(cx, ids!(text)).set_text(cx, &pp.readout);
                 w.draw_all(cx, &mut Scope::empty());
@@ -986,14 +1037,14 @@ impl Widget for FabParamPanel {
             }
         }
         let grow: Vec<&str> = state.params.grow_lines.iter().filter(|l| l.object == pp.object).map(|l| l.text.as_str()).collect();
-        if !grow.is_empty() && !self.volumes {
+        if !grow.is_empty() && !self.volumes && editing.is_none() {
             if let Some(w) = self.item(cx, live_id!(param_grow), live_id!(Hint)) {
                 w.label(cx, ids!(text)).set_text(cx, &grow.join("\n"));
                 w.draw_all(cx, &mut Scope::empty());
                 self.rows.push((live_id!(param_grow), RowKind::Hint, w.area().rect(cx)));
             }
         }
-        if groups.is_empty() && !self.volumes {
+        if groups.is_empty() && !self.volumes && editing.is_none() {
             if let Some(w) = self.item(cx, live_id!(param_hint), live_id!(Hint)) {
                 w.label(cx, ids!(text)).set_text(cx, "This part has no shape parameters (an imported mesh). Ask the AI to rebuild it as a program to tune it here.");
                 w.draw_all(cx, &mut Scope::empty());
@@ -1004,7 +1055,7 @@ impl Widget for FabParamPanel {
             let gk = RowKind::Group(group.clone());
             let gid = row_id(&gk);
             // (the picked volume's one group always shows its rows)
-            let open = self.volumes || self.open.contains(&group);
+            let open = self.volumes || editing.is_some() || self.open.contains(&group);
             let Some(section) = self.item(cx, gid, live_id!(Group)) else { continue };
             if !self.applied.get(&gid).is_some_and(|c| c.shows_group(&group)) {
                 section.label(cx, ids!(hdr.title)).set_text(cx, &group);
@@ -1125,7 +1176,7 @@ impl Widget for FabParamPanel {
                 }
             }
         }
-        if !self.volumes {
+        if !self.volumes && editing.is_none() {
             self.draw_mass(cx, state, &pp);
         }
         cx.end_turtle_with_area(&mut self.area);

@@ -1572,6 +1572,10 @@ impl App {
         // The plate's bare keys. Mechanics has its own above; Electronics parks the plate, and its
         // sheet and board take their tool keys themselves (W, L, Q, B, P, A, V ...).
         let model_keys = !self.state.ui.in_mode(PlateMode::Mechanics) && !self.state.ui.shows(Family::Electronics);
+        if plain && model_keys && ke.key_code == KeyCode::Escape && self.state.steps.editing.is_some() {
+            cx.action(fab::ui::steps::StepsAction::Edit(None));
+            return true;
+        }
         if plain && model_keys && ke.key_code == KeyCode::Escape && self.state.steps.marker.is_some() && self.state.tool == Tool::Select {
             cx.action(fab::ui::steps::StepsAction::Show(None));
             return true;
@@ -2541,6 +2545,7 @@ impl App {
         }
 
         let commit = if self.param_commit.as_ref().is_some_and(|c| c.id == done.id) { self.param_commit.take() } else { None };
+        let step_edit = self.step_view.edit_job.take_if(|id| *id == done.id).is_some();
         // A drag that left a statement without its selector stays a draft, shown and marked,
         // until a pick names the selector again: its commit refused, nothing goes back.
         let lost_draft = !done.ok && commit.is_some() && picks::lost_failure(&done.text);
@@ -2596,6 +2601,9 @@ impl App {
             // controls show what the model holds (a refusal says why below).
             if done.update.is_none() && !lost_draft {
                 self.restore_committed(cx);
+                if let Some(i) = self.state.steps.editing.filter(|_| step_edit && dragging.is_none()) {
+                    self.request_step(i, None);
+                }
                 self.drop_ghost();
                 self.slice_live_fields(cx);
             }
@@ -2788,12 +2796,26 @@ impl App {
             }
             self.committed_notice = problems.join(" · ");
             self.state.ui.notices.stand(NoticeView::Plate, self.committed_notice.clone());
-            if let Some(m) = cap_line.take() {
-                self.state.ui.notices.say(NoticeView::Plate, m);
-            }
             self.notice_is_preview = false;
             self.ui.window(cx, ids!(main_window)).set_title(cx, &format!("{} · Fab", self.status.name));
             self.refresh_steps(cx, true);
+        }
+        // A held value can bring a new plate. Mark its rebuilt chips, after refresh_steps.
+        let step_notice = commit.as_ref().filter(|_| step_edit && !lost_draft).and_then(|commit| {
+            if let Some((held, why)) = &done.capped {
+                self.mark_broken_step(commit, why, Some(held))
+            } else if !done.ok {
+                self.mark_broken_step(commit, &model_host::reason(&done.text), None)
+            } else {
+                None
+            }
+        });
+        if let Some(message) = step_notice {
+            self.state.ui.notices.say(NoticeView::Plate, message);
+        } else if done.update.is_some() {
+            if let Some(message) = cap_line.take() {
+                self.state.ui.notices.say(NoticeView::Plate, message);
+            }
         } else if !done.ok && !self.calls.pending.contains_key(&done.id) && !self.host.as_ref().and_then(|h| h.call_job(done.id)).and_then(|j| makepad_widgets::jobs::board().get(j)).is_some_and(|j| j.shown_elsewhere) {
             // A command of Fab's own failed: say why (a job shown in a place of its own, a load
             // on the view's progress card, says it there, and a cancelled load leaves the bed's
@@ -3002,7 +3024,10 @@ impl App {
                 self.request_ghost(key, value);
                 // A part drawn from its field shows the live value in its field; any other
                 // part (or one shown as its mesh): its instance rebuilt in draft (newest wins).
-                if self.field_drawn(object) {
+                let steps = &self.state.steps;
+                if let Some(i) = steps.editing.filter(|i| steps.marker == Some(*i) && steps.preview_off.is_none()) {
+                    self.request_step(i, Some((key.clone(), param_view::model_value(value))));
+                } else if self.field_drawn(object) {
                     self.request_live(key, value);
                 } else if let Some(host) = &mut self.host {
                     let gen = host.preview_param(key.clone(), param_view::model_value(value));
@@ -3058,7 +3083,9 @@ impl App {
                 // A preview still to come is older than the commit: never shown over it. One
                 // building the value let go goes on: the commit reads what it builds.
                 self.preview_floor = host.commit_preview(key, &param_view::model_value(&asked));
-                let id = host.set_param(key, param_view::model_value(&asked), good.map(|g| (param_view::model_value(&g), decimals)));
+                let steps = &self.state.steps;
+                let step = steps.editing.and_then(|i| steps.chips.get(i)).map(|c| format!("{} ({})", c.verb, c.id));
+                let id = host.set_param(key, param_view::model_value(&asked), good.map(|g| (param_view::model_value(&g), decimals)), step);
                 self.param_job = Some(id);
                 self.param_commit = Some(ParamCommit { id, key: key.clone(), said, value: param_view::model_value(&asked) });
             }
@@ -3093,6 +3120,9 @@ impl App {
                     self.preview_floor = host.cancel_preview();
                 }
                 self.restore_committed(cx);
+                if let Some(i) = self.state.steps.editing {
+                    self.request_step(i, None);
+                }
                 self.drop_ghost();
                 // A drag that resliced live: the committed plate again.
                 self.slice_live_fields(cx);
@@ -3102,6 +3132,9 @@ impl App {
                     self.state.params.rebuilding = None;
                 }
             }
+        }
+        if matches!(a, P::Commit { .. } | P::Link { .. }) && self.state.steps.editing.is_some() {
+            self.step_view.edit_job = self.param_job;
         }
         if matches!(a, P::Hover(_) | P::Focus(_) | P::Preview { .. }) {
             // Live parameter values and ghosts appear in the viewport and part panel; the handles (the picked print settings box among them) in this frame.
@@ -4138,7 +4171,8 @@ impl App {
         let instance = part.as_deref().and_then(fab_model::program::split_id).map(|(i, _)| i.to_string()).unwrap_or_default();
         let name = part.as_ref().and_then(|p| self.state.plate.parts.iter().find(|x| x.object == *p)).map(|p| p.name.clone()).unwrap_or_default();
         let s = &self.state.source;
-        let chips: Vec<StepChip> = steps.iter().map(|st| StepChip {
+        let old = &self.state.steps;
+        let chips: Vec<StepChip> = steps.iter().enumerate().map(|(i, st)| StepChip {
             n: st.n,
             id: st.id.clone(),
             verb: st.verb.to_string(),
@@ -4151,8 +4185,10 @@ impl App {
             shared_with: st.shared_with.clone(),
             drift: s.drifted.iter().find(|(p, _)| *p == fab_model::program::part_id(&instance, &st.id)).map(|(_, what)| what.clone()),
             lost: s.lost.iter().find(|(file, id, _)| *file == s.file && *id == st.id).map(|(_, _, what)| what.clone()),
+            broken: if !plate_changed && part == old.part {
+                old.chips.get(i).filter(|c| c.id == st.id).and_then(|c| c.broken.clone())
+            } else { None },
         }).collect();
-        let old = &self.state.steps;
         let same = old.part == part && old.name == name && old.chips == chips;
         if same && !plate_changed {
             return;
@@ -4160,12 +4196,19 @@ impl App {
         // the marker's step, where it is now
         let marker = (old.part == part).then_some(old.marker).flatten()
             .and_then(|i| old.chips.get(i))
-            .and_then(|c| chips.iter().position(|n| n.id == c.id))
-            .and_then(|j| target(j, chips.len()));
+            .and_then(|c| chips.iter().position(|n| n.id == c.id));
+        let editing = marker.filter(|_| old.editing.is_some());
+        let marker = editing.or_else(|| marker.and_then(|j| target(j, chips.len())));
         let was_shown = old.shown.is_some() || old.busy.is_some();
+        if editing.is_none() {
+            self.end_step_edit(cx);
+        }
         self.step_view.steps = steps;
-        self.state.steps = StepsState { part, name, chips, ..Default::default() };
+        self.state.steps = StepsState { part, name, chips, editing, ..Default::default() };
         self.mark_step(cx, marker);
+        if let Some(i) = editing {
+            self.edit_step(cx, i);
+        }
         // the view keeps showing the step it showed until the rebuilt one arrives
         if was_shown && self.state.steps.busy.is_some() {
             self.state.steps.shown = marker;
@@ -4177,6 +4220,9 @@ impl App {
     /// there once its mesh is made, or says why it does not.
     fn mark_step(&mut self, cx: &mut Cx, to: Option<usize>) {
         let before = self.state.steps.marker;
+        if self.state.steps.editing.is_some() && self.state.steps.editing != to {
+            self.end_step_edit(cx);
+        }
         self.state.steps.marker = to;
         if before != to {
             self.chat.refresh();
@@ -4191,14 +4237,21 @@ impl App {
             return;
         }
         self.state.steps.preview_off = None;
-        let (Some((program, _)), Some(plate), Some(ghosts)) = (self.program.as_ref(), self.plate.as_ref(), self.ghosts.as_ref()) else { return };
+        self.request_step(i, None);
+    }
+
+    fn request_step(&mut self, i: usize, value: Option<(String, fab_model::params::PValue)>) {
+        let (Some((program, model)), Some(plate), Some(ghosts)) = (self.program.as_ref(), self.plate.as_ref(), self.ghosts.as_ref()) else { return };
         let Some(part) = self.state.steps.part.clone() else { return };
         let (Some(index), Some(step), Some((instance, _))) = (plate.plate.parts.iter().position(|p| p.object == part), self.step_view.steps.get(i), fab_model::program::split_id(&part)) else { return };
         self.step_view.gen += 1;
-        self.state.steps.busy = Some(i);
+        // A rejected drag value posts no mesh. Keep the last good step visible.
+        self.state.steps.busy = value.is_none().then_some(i);
         ghosts.step(ghost::StepRequest {
             gen: self.step_view.gen,
             program: program.clone(),
+            model: model.clone(),
+            value,
             plate: plate.clone(),
             name: self.status.name.clone(),
             instance: instance.to_string(),
@@ -4212,6 +4265,7 @@ impl App {
     /// Go back to the whole part: a step still being made is dropped, and the plate's parts and
     /// scene come back where a step's had replaced them.
     fn leave_step_view(&mut self, cx: &mut Cx) {
+        self.end_step_edit(cx);
         self.step_view.gen += 1;
         if let Some(ghosts) = &self.ghosts {
             ghosts.cancel_steps();
@@ -4279,12 +4333,63 @@ impl App {
         log!("fab steps: step {}/{} of {} shown: mesh {:.0} ms, scene {:.0} ms, swap {:.0} ms", made.n, made.of, part, made.mesh_ms, made.scene_ms, started.elapsed().as_secs_f64() * 1e3);
     }
 
+    fn edit_step(&mut self, cx: &mut Cx, i: usize) {
+        let steps = &self.state.steps;
+        if steps.marker != Some(i) || steps.preview_off.is_some() { return; }
+        let (Some(chip), Some((instance, _))) = (steps.chips.get(i), steps.part.as_deref().and_then(fab_model::program::split_id)) else { return };
+        let feature = fab_model::program::part_id(instance, &chip.id);
+        self.state.steps.editing = Some(i);
+        self.param_action(cx, &fab::params::ParamAction::Focus(Some(feature)));
+        self.ui.redraw(cx);
+    }
+
+    fn end_step_edit(&mut self, cx: &mut Cx) {
+        if self.state.steps.editing.take().is_some() {
+            self.step_view.edit_job = None;
+            for chip in &mut self.state.steps.chips { chip.broken = None; }
+            self.param_action(cx, &fab::params::ParamAction::Focus(None));
+            self.ui.redraw(cx);
+        }
+    }
+
+    /// Attribute a parameter failure to the statement in this part's script. A probe can
+    /// return its location directly, while a refused commit wraps it in a build error.
+    fn mark_broken_step(&mut self, commit: &ParamCommit, failure: &str, held: Option<&fab_model::params::PValue>) -> Option<String> {
+        let steps = &self.state.steps;
+        let edited = steps.chips.get(steps.editing?)?;
+        let (instance, _) = fab_model::program::split_id(steps.part.as_deref()?)?;
+        let (program, params) = self.program.as_ref()?;
+        let script = &program.instance(instance)?.script.file;
+        let failure = failure.strip_prefix("the project would not build, nothing committed: ").unwrap_or(failure);
+        let (place, why) = failure.split_once(": ")?;
+        let (line, col) = place.strip_prefix(script.as_str())?.strip_prefix(':')?.split_once(':')?;
+        col.parse::<u32>().ok()?;
+        let j = fab_model::steps::step_of_line(&self.step_view.steps, line.parse().ok()?)?;
+        let broken = steps.chips.get(j)?;
+        let param = params.iter().flat_map(|part| &part.params).find(|p| p.key == commit.key)?;
+        let asked = fab_model::steps::value_text(param, &commit.value, true);
+        let change = match held {
+            Some(v) => format!("{} held at {}: {asked}", edited.verb, fab_model::steps::value_text(param, v, true)),
+            None => format!("{} {asked}", edited.verb),
+        };
+        let notice = format!("{change} would break step {} ({}, {}): {why}", broken.n, broken.verb, broken.id);
+        for chip in &mut self.state.steps.chips { chip.broken = None; }
+        self.state.steps.chips[j].broken = Some(why.to_string());
+        Some(notice)
+    }
+
     /// What the Steps editor asks for.
     fn steps_action(&mut self, cx: &mut Cx, a: &fab::ui::steps::StepsAction) {
         use fab::ui::code::SourceAction as S;
         use fab::ui::steps::StepsAction as A;
         match a {
-            A::Show(to) => {
+            A::Edit(None) => {
+                if let Some(i) = self.state.steps.editing {
+                    self.end_step_edit(cx);
+                    self.mark_step(cx, fab::ui::steps::target(i, self.state.steps.chips.len()));
+                }
+            }
+            A::Show(to) | A::Edit(to) => {
                 if let Some(chip) = to.and_then(|i| self.state.steps.chips.get(i)) {
                     // Selected as a click on its Features row is: its line lights up in the code.
                     let (id, line) = (chip.id.clone(), chip.line);
@@ -4303,6 +4408,9 @@ impl App {
                     }
                 }
                 self.mark_step(cx, *to);
+                if let A::Edit(Some(i)) = a {
+                    self.edit_step(cx, *i);
+                }
             }
             A::HoverBadge(over) => {
                 let id = over.and_then(|(chip, badge)| {
@@ -7203,6 +7311,8 @@ struct TestView {
 /// stays on it and Design shows the model.
 #[derive(Default)]
 struct StepView {
+    /// Parameter job submitted in this edit. Leaving edit drops its diagnostic.
+    edit_job: Option<u64>,
     /// Tells the newest step asked for from any before it.
     gen: u64,
     /// The scene of the step showing.

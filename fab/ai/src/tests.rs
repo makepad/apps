@@ -1487,6 +1487,13 @@ fn params_filter_by_solid_and_prefix() {
     assert!(!r.ok && r.text.contains("no solid 'tail'"), "{}", r.text);
     let r = call(&mut s, "params", &[("part", "toy/head")]);
     assert!(!r.ok && r.text.contains("solid: \\\"toy/head\\\""), "{}", r.text);
+    // a step editor's commit names the step and the change in history; any other keeps the edit's own label
+    let r = s.set_param_at_step("toy/w", &PValue::Num(40.0), Some("Blend (toy)"));
+    assert!(r.ok, "{}", r.text);
+    assert_eq!(s.model.undo_labels().last(), Some("Blend (toy): 30 → 40 mm"), "the step's undo label");
+    let r = s.set_param("toy/w", &PValue::Num(35.0));
+    assert!(r.ok, "{}", r.text);
+    assert_ne!(s.model.undo_labels().last(), Some("Blend (toy): 40 → 35 mm"), "no step, no step label");
 }
 
 /// The guide's project statements apply, each on a fresh project.

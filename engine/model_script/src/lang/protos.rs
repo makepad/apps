@@ -850,10 +850,10 @@ pub const PROTOS: &[Proto] = &[
         f("shift", "Profile shift", Kind::Number, false, -1.0, 1.0, 0.05, ""),
         f("angle", "Angle", Kind::Angle, false, -360.0 * DEG, 360.0 * DEG, 1.0 * DEG, "turns the teeth"), AT2,
     ], example: "Gear2D{module: 1.5mm teeth: 17}" },
-    Proto { name: "Path", call: "", args: &[], group: Group::Shape, help: "A closed outline drawn segment by segment from `from`.", fields: &[
+    Proto { name: "Path", call: "", args: &[], group: Group::Shape, help: "A closed outline drawn from `from`. Write segments as children in order, named with := if wanted, or supply a segs list.", fields: &[
         o("from", "Start", Kind::Point2, false, "default [0 0]"),
-        o("segs", "Segments", Kind::Segments, true, "[LineTo{to} ArcTo{to r} RoundCorner{r} ...]"), AT2,
-    ], example: "Path{from: [0 0] segs: [LineTo{to: [30mm 0]} RoundCorner{r: 3mm} LineTo{to: [30mm 20mm]} ArcTo{to: [0 20mm] r: 15mm}]}" },
+        o("segs", "Segments", Kind::Segments, false, "[LineTo{to} ArcTo{to r} RoundCorner{r} ...]"), AT2,
+    ], example: "Path{from: [0 0] base := LineTo{to: [30mm 0]} RoundCorner{r: 3mm} right := LineTo{to: [30mm 20mm]} ArcTo{to: [0 20mm] r: 15mm}}" },
     Proto { name: "LineTo", call: "", args: &[], group: Group::Segment, help: "A line to a point.", fields: &[o("to", "To", Kind::Point2, true, "")], example: "LineTo{to: [10mm 0]}" },
     Proto { name: "LineBy", call: "", args: &[], group: Group::Segment, help: "A line by an offset.", fields: &[o("by", "By", Kind::Point2, true, "")], example: "LineBy{by: [10mm 0]}" },
     Proto { name: "Horizontal", call: "", args: &[], group: Group::Segment, help: "Horizontally by d.", fields: &[f("d", "Distance", Kind::Length, true, -1000.0 * MM, 1000.0 * MM, 0.5 * MM, "")], example: "Horizontal{d: 10mm}" },

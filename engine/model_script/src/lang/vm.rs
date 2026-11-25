@@ -49,6 +49,8 @@ pub struct Obj {
     pub proto: Option<String>,
     pub fields: Vec<(String, V)>,
     pub items: Vec<V>,
+    /// Own named and unnamed children in written order, as needed by a Path.
+    pub children: Vec<(Option<String>, V)>,
     pub loc: Option<(u32, u32)>,
 }
 
@@ -308,16 +310,28 @@ fn face_methods(vm: &mut ScriptVm) -> ScriptObject {
         let face = new_face(heap, me, id_lut!(corner), &[(id_lut!(round), list.into())]);
         made_here(vm, face)
     });
-    vm.add_method(on, id_lut!(side), script_args!(index = NIL), |vm, args| {
-        let me = arg(vm, args, id!(self));
-        let index = arg(vm, args, id_lut!(index));
-        let ok = index.as_number().is_some_and(|i| i >= 0.0 && i.fract() == 0.0);
-        if !is_a(vm.bx.heap_ref(), me, id_lut!(Part)) || !ok {
-            return script_err_invalid_args!(vm.trap(), "the side made from sketch segment i (0 the first): e.side(2)");
-        }
-        let face = new_face(vm.bx.heap_mut(), me, id_lut!(side), &[(id_lut!(index), index)]);
-        made_here(vm, face)
-    });
+    // On a part without numbered sides the segment form still reaches lowering, which
+    // can point to the generator that owns the Path.
+    for (method, numbered) in [(id_lut!(side), true), (id_lut!(segment_side), false)] {
+        vm.add_method(on, method, script_args!(index = NIL), move |vm, args| {
+            let me = arg(vm, args, id!(self));
+            let value = arg(vm, args, id_lut!(index));
+            let key = if value.as_object().is_some() {
+                id_lut!(seg)
+            } else if numbered && value.as_number().is_some_and(|i| i >= 0.0 && i.fract() == 0.0) {
+                id_lut!(index)
+            } else if !numbered && value.as_number().is_some() {
+                return script_err_invalid_args!(vm.trap(), "side(i) is a side of the extrude or revolve that drew the sketch: write it on that part, e.g. body.side(2)");
+            } else {
+                return script_err_invalid_args!(vm.trap(), "the side made from a sketch segment: e.side(2) or e.side(section.base)");
+            };
+            if !is_a(vm.bx.heap_ref(), me, id_lut!(Part)) {
+                return script_err_invalid_args!(vm.trap(), "a side belongs to a part: e.side(2) or e.side(section.base)");
+            }
+            let face = new_face(vm.bx.heap_mut(), me, id_lut!(side), &[(key, value)]);
+            made_here(vm, face)
+        });
+    }
     vm.add_method(on, id_lut!(inner), script_args!(outer = NIL), |vm, args| {
         let me = arg(vm, args, id!(self));
         let outer = arg(vm, args, id_lut!(outer));
@@ -534,6 +548,7 @@ fn install(vm: &mut ScriptVm, module: ScriptObject, ext: ScriptObject, ctx: Shar
         made_here(vm, edge.into())
     });
     let methods = face_methods(vm);
+    let segment_side = vm.bx.heap_ref().value(methods, id_lut!(segment_side).into(), NoTrap);
     let method_fns: Vec<(LiveId, ScriptValue)> = ["face", "corner", "side", "inner"].iter().map(|m| (lut_id(m), vm.bx.heap_ref().value(methods, lut_id(m).into(), NoTrap))).collect();
     ctx.borrow_mut().keep.push(vm.bx.heap_mut().new_object_ref(methods));
     // `m.brep.box(..)`: the exact engine's builders under their own name, like the others.
@@ -544,7 +559,10 @@ fn install(vm: &mut ScriptVm, module: ScriptObject, ext: ScriptObject, ctx: Shar
         let tag = lut_id(p.name);
         let (roles, made) = brep_faces(p.name);
         let mirror = p.name == "BrepMirror";
-        let made: Vec<(LiveId, ScriptValue)> = method_fns.iter().filter(|(m, _)| made.iter().any(|n| lut_id(n) == *m)).cloned().collect();
+        let mut made: Vec<(LiveId, ScriptValue)> = method_fns.iter().filter(|(m, _)| made.iter().any(|n| lut_id(n) == *m)).cloned().collect();
+        if !made.iter().any(|(m, _)| *m == id_lut!(side)) {
+            made.push((id_lut!(side), segment_side));
+        }
         let module = if p.group == protos::Group::Brep { brep } else { module };
         // Arguments: the call's own in order, the options object, then every field by name.
         let mut keys: Vec<&'static str> = p.args.to_vec();
@@ -997,7 +1015,7 @@ impl<'a, 'b> Reader<'a, 'b> {
     fn read_part(&mut self, o: ScriptObject, index: usize) -> V {
         match self.read_object(o, 0) {
             V::Obj(obj) if obj.part.is_none() => {
-                let obj = Arc::new(Obj { ident: obj.ident, part: Some(index), proto: obj.proto.clone(), fields: obj.fields.clone(), items: obj.items.clone(), loc: obj.loc });
+                let obj = Arc::new(Obj { ident: obj.ident, part: Some(index), proto: obj.proto.clone(), fields: obj.fields.clone(), items: obj.items.clone(), children: obj.children.clone(), loc: obj.loc });
                 self.seen.insert(o, obj.clone());
                 V::Obj(obj)
             }
@@ -1087,23 +1105,23 @@ impl<'a, 'b> Reader<'a, 'b> {
             at = self.vm.bx.heap_ref().proto(obj).as_object();
         }
         let mut proto = None;
-        let mut raw: Vec<(String, ScriptValue)> = Vec::new();
-        let mut items = Vec::new();
+        let mut raw = Vec::new();
+        let mut field_names = std::collections::HashSet::new();
+        let mut children = Vec::new();
         for (level, obj) in chain.iter().enumerate() {
             let heap = self.vm.heap();
-            let mut fields: Vec<(String, ScriptValue)> = Vec::new();
-            heap.map_entries(*obj).iter().for_each(|e| fields.push((key_string(e.key), e.value)));
+            let mut fields: Vec<_> = heap.map_entries(*obj).iter().map(|e| (key_string(e.key), e.value, None)).collect();
             for index in 0..heap.vec_len(*obj) {
                 let entry = heap.vec_key_value(*obj, index, NoTrap);
-                if entry.key.is_nil() {
-                    if level == 0 {
-                        items.push(entry.value);
-                    }
-                } else {
-                    fields.push((key_string(entry.key), entry.value));
+                let name = (!entry.key.is_nil()).then(|| key_string(entry.key));
+                if level == 0 {
+                    children.push((name.clone(), entry.value));
+                }
+                if let Some(name) = name {
+                    fields.push((name, entry.value, (level == 0).then_some(index)));
                 }
             }
-            for (key, value) in fields {
+            for (key, value, child) in fields {
                 if key == "__proto" {
                     if proto.is_none() {
                         proto = value.as_id().map(id_string);
@@ -1114,20 +1132,27 @@ impl<'a, 'b> Reader<'a, 'b> {
                 if level > 0 && proto.is_some() {
                     continue;
                 }
-                if !raw.iter().any(|(k, _)| *k == key) {
-                    raw.push((key, value));
+                if field_names.insert(key.clone()) {
+                    raw.push((key, value, child));
                 }
             }
         }
-        if raw.is_empty() && proto.is_none() && !items.is_empty() {
-            return V::Arr(items.into_iter().map(|v| self.read_depth(v, depth + 1)).collect());
+        if raw.is_empty() && proto.is_none() && children.iter().any(|(k, _)| k.is_none()) {
+            return V::Arr(children.into_iter().filter(|(k, _)| k.is_none()).map(|(_, v)| self.read_depth(v, depth + 1)).collect());
         }
         let loc = self.loc_of(object);
         let ident = self.next;
         self.next += 1;
-        let fields: Vec<(String, V)> = raw.into_iter().map(|(key, value)| (key, self.read_depth(value, depth + 1))).collect();
-        let items: Vec<V> = items.into_iter().map(|v| self.read_depth(v, depth + 1)).collect();
-        let obj = Arc::new(Obj { ident, part: None, proto, fields, items, loc });
+        let children: Vec<_> = children.into_iter().map(|(key, value)| (key, self.read_depth(value, depth + 1))).collect();
+        let fields = raw.into_iter().map(|(key, value, child)| {
+            let value = match child {
+                Some(i) => children[i].1.clone(),
+                None => self.read_depth(value, depth + 1),
+            };
+            (key, value)
+        }).collect();
+        let items = children.iter().filter(|(key, _)| key.is_none()).map(|(_, value)| value.clone()).collect();
+        let obj = Arc::new(Obj { ident, part: None, proto, fields, items, children, loc });
         self.seen.insert(object, obj.clone());
         V::Obj(obj)
     }

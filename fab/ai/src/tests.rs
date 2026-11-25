@@ -1825,7 +1825,7 @@ fn a_filleted_bracket_through_the_tools() {
     assert!(r.ok && src.contains("m.brep.cylinder({radius: 4mm"), "a cut's wall out of the material: {}\n{src}", r.text);
     let blend = {
         let b = s.exact_body("block/r").unwrap().unwrap();
-        b.faces.iter().flat_map(|f| f.names.iter()).map(|n| crate::inspect::written(n, &b.parts)).find(|n| n.starts_with("r.face(")).expect("the round's face")
+        b.faces.iter().flat_map(|f| f.names.iter()).map(|n| crate::inspect::written(n, &b.parts, &b.sides)).find(|n| n.starts_with("r.face(")).expect("the round's face")
     };
     let r = pull(&mut s, &blend, None);
     assert!(!r.ok && r.text.contains("no written value moves"), "{}", r.text);
@@ -1855,6 +1855,16 @@ fn a_filleted_bracket_through_the_tools() {
     let named = format!("{}{text}{}", &capped[..body.span.start], &capped[body.span.end..]);
     let (r, problem) = s.set_source("fns.cad.splash", &named);
     assert!(r.ok && problem.is_none() && s.draft.is_none(), "named again in the fn, it commits: {}", r.text);
+    let h = head(&s);
+    let section = format!("{PRELUDE}let section = Path{{from: [0 0] base := LineTo{{to: [40mm 0]}} LineTo{{to: [40mm 20mm]}} LineTo{{to: [0 20mm]}}}}\nlet body = m.brep.extrude({{sketch: section height: 10mm}})\nobject(body)\n");
+    tool_ok(&mut s, "script", &[("request_id", "section"), ("expected", &h), ("script", "section.cad.splash"), ("source", &section)]);
+    for (at, selector, index) in [("[20,5,0]", "body.side(section.base)", 0), ("[40,5,-10]", "body.side(1)", 1)] {
+        let pick = s.call("select", &args(&format!(r#"{{"set":[{{"solid":"section/body","kind":"face","at":{at}}}]}}"#)), None);
+        assert!(pick.ok, "the point selects a side face: {}", pick.text);
+        let written = s.picks.list.last().and_then(|p| p.written.as_ref()).expect("the face pick carries a structured selector");
+        assert_eq!(written.text(|id| Some(id.to_string())).unwrap(), selector, "a named side uses its segment and an unnamed side its index");
+        assert_eq!(written.text(|_| Some("local_body".into())).unwrap(), format!("local_body.side({index})"), "a renamed part uses a side available in its new scope");
+    }
 }
 
 /// fab.fill paints a feature by name: one m.fill statement, the shape untouched.

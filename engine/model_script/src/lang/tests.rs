@@ -1541,6 +1541,82 @@ fn voronoi_foam_is_one_piece_with_its_web() {
     assert_eq!(reached, total, "a piece of the foam or web is loose");
 }
 
+#[test]
+fn path_children_and_segment_side_selectors() {
+    const HEAD: &str = "use mod.model.*\nlet m = mod.model\n";
+    const CHILDREN: &str = "Path{from: [0 0]\n    base := LineTo{to: [40mm 0]}\n    RoundCorner{r: 2mm}\n    right := LineTo{to: [40mm 20mm]}\n    cap := ArcTo{to: [0 20mm] r: 20mm}\n}";
+    const LIST: &str = "Path{from: [0 0] segs: [LineTo{to: [40mm 0]} RoundCorner{r: 2mm} LineTo{to: [40mm 20mm]} ArcTo{to: [0 20mm] r: 20mm}]}";
+    let script = |path: &str| format!("{HEAD}let section = {path}\nlet body = m.brep.extrude({{sketch: section height: 10mm}})\n");
+    let shape = |p: &Program| {
+        let steps = csg_graph::eval::brep_steps(&p.graph, p.solid("body").unwrap().node);
+        let BrepOp::Extrude { sketch, .. } = &steps[0].op else { panic!("body must extrude the section") };
+        sketch.shapes[0].clone()
+    };
+    let children = eval(&script(CHILDREN)).expect("named and unnamed children lower");
+    let listed = eval(&script(LIST)).expect("a generated segment list still lowers");
+    assert_eq!(shape(&children), shape(&listed), "children and segs describe the same Path");
+    let Shape::Path { segs, .. } = shape(&children) else { panic!("the extrude retains its Path") };
+    assert!(matches!(&segs[..], [Seg::Line(_), Seg::Fillet(_), Seg::Line(_), Seg::ArcRadius { .. }]), "the unnamed corner stays between base and right");
+    let sides = |p: &Program| p.solid("body").unwrap().sides.clone();
+    assert_eq!(sides(&children), [Some("base".into()), None, Some("right".into()), Some("cap".into()), None], "side names include the unnamed corner and implicit closing line");
+    assert_eq!(sides(&listed), vec![None; 5], "list entries and the closing line are unnamed");
+    for (path, line, message) in [
+        (CHILDREN.replace("from: [0 0]", "segs: []"), 3, "a Path takes its segments as children or as segs: [..], not both"),
+        (CHILDREN.replace("base :=", "start :="), 4, "a segment can't be named `start`: the Path uses that name; call it base, lip, ..."),
+        (CHILDREN.replace("RoundCorner{r: 2mm}", "Circle{radius: 2mm}"), 5, "'Circle' is not a path segment"),
+        (CHILDREN.replace("RoundCorner{r: 2mm}", "bad := 42"), 5, "'42' is not a path segment"),
+    ] {
+        let errors = eval(&script(&path)).err().expect("an invalid Path is refused");
+        assert!(errors.iter().any(|d| d.line == line && d.col > 1 && d.message.contains(message)), "locate {message} on line {line}: {errors:?}");
+    }
+    const ROUND: &str = "let r = m.brep.fillet(body, 1mm, {edges: m.edge(body.top, body.side(section.base))})\n";
+    let face = |p: &Program| {
+        let steps = csg_graph::eval::brep_steps(&p.graph, p.solid("r").unwrap().node);
+        let edge = steps.iter().find_map(|s| match &s.op { BrepOp::Fillet { edges, .. } => edges.named.first(), _ => None }).unwrap();
+        let selected = [&edge.a, &edge.b].into_iter().find(|f| matches!(f.role, Role::Side(_))).expect("the edge includes the selected side");
+        selected.clone()
+    };
+    let src = script(CHILDREN) + ROUND;
+    let named = face(&eval(&src).expect("a named segment selects its side"));
+    let indexed = face(&eval(&src.replace("side(section.base)", "side(0)")).expect("a numbered side still compiles"));
+    assert_eq!(named, indexed, "both forms produce the same complete face name");
+    let shifted = src.replace("base :=", "LineBy{by: [0 5mm]} base :=");
+    assert_eq!(face(&eval(&shifted).unwrap()).role, Role::Side(1), "inserting before base moves its side index");
+    for sketch in ["Sketch{shapes: [section Circle{radius: 1mm}]}", "[section]"] {
+        let p = eval(&src.replace("sketch: section", &format!("sketch: {sketch}"))).unwrap();
+        assert_eq!(face(&p).role, Role::Side(0), "a hand-written selector resolves against the first Path of {sketch}");
+        assert!(sides(&p).is_empty(), "a sketch or list exposes no writable Path child names");
+    }
+    let revolve = src.replace("m.brep.extrude({sketch: section height: 10mm})", "m.brep.revolve({sketch: section angle: 90deg})").replace("body.top", "body.start");
+    let p = eval(&revolve).expect("a revolved Path names its sides");
+    assert_eq!(face(&p).role, Role::Side(0), "a revolve resolves the segment against its own Path");
+    assert_eq!(sides(&p), sides(&children), "a direct Path has the same side names on a revolve");
+    let wrong = src.clone() + "let bad = m.brep.pull(r, {face: r.side(section.base) by: 1mm})\n";
+    let numbered = src.clone() + "let bad = m.brep.pull(r, {face: r.side(2) by: 1mm})\n";
+    let later = src.replace("sketch: section", "sketch: [Circle{radius: 1mm} section]");
+    let stride = format!("{HEAD}let stride = LineBy{{by: [0 5mm]}}\nlet section = Path{{segs: [LineTo{{to: [10mm 0]}} stride stride LineTo{{to: [0 10mm]}}]}}\nlet body = m.brep.extrude({{sketch: section height: 10mm}})\n");
+    let unique = stride.replace("stride stride", "stride");
+    let aliases = stride.replace("segs: [LineTo{to: [10mm 0]} stride stride LineTo{to: [0 10mm]}]", "a := stride b := stride LineTo{to: [0 10mm]}");
+    let p = eval(&aliases).expect("a segment can occur twice without a selector");
+    let body = p.solid("body").unwrap();
+    assert_eq!(&body.sides[..2], &[Some("a".into()), Some("b".into())], "both child names remain in the side table");
+    assert!(body.side_name(0).is_none() && body.side_name(1).is_none(), "an ambiguous object cannot be written as a unique side selector");
+    let select_stride = ROUND.replace("section.base", "stride");
+    assert_eq!(face(&eval(&(unique + &select_stride)).unwrap()).role, Role::Side(1), "a segment object in a generated list names its side");
+    let repeated = stride + &select_stride;
+    let repeated_path = src.replace("sketch: section", "sketch: [section Circle{radius: 1mm} section]");
+    for (bad, message) in [
+        (wrong, "side(section.base) names a side of the extrude that drew section: write it on that part, e.g. body.side(section.base)"),
+        (numbered, "side(i) is a side of the extrude or revolve that drew the sketch: write it on that part, e.g. body.side(2)"),
+        (later, "side(section.base): put section first in its sketch, or name the side by number"),
+        (repeated, "stride makes sides 1 and 2: name the side by number, e.g. body.side(1)"),
+        (repeated_path, "section.base makes sides 0 and 6: name the side by number, e.g. body.side(0)"),
+    ] {
+        let errors = eval(&bad).err().expect("an unresolved or ambiguous segment is refused");
+        assert!(errors.iter().any(|d| d.line as usize == bad.lines().count() && d.col > 1 && d.message.contains(message)), "locate the selector diagnostic {message}: {errors:?}");
+    }
+}
+
 /// A sweep's `scale` is its size along the way: an exact sweep's one per path point, or the end's
 /// reached evenly; no sweep takes it again as a placement scale.
 #[test]

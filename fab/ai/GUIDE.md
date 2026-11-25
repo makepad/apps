@@ -349,6 +349,10 @@ let figure = m.blend([body arm hand], 1.5mm)
 object(figure)
 ```
 
+Name a segment inside a `Path` with `:=`, for example `base := LineTo{to: [40mm 0]}`.
+With `let body = m.brep.extrude({sketch: section height: 10mm})`, pick that side with
+`body.side(section.base)`. Inserting a segment earlier in `section` keeps the pick on the side made by `base`.
+
 Inside `m.blend` and `m.carve`, `m.extrude` and `m.revolve` of a sketch are exact fields too (a
 draft is a bound): draw a flat outline with `Path` and `SplineTo` and blend it like any field part.
 

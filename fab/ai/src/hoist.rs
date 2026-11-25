@@ -49,7 +49,7 @@ impl<'p> Own<'p> {
         let outermost = |n: &&FaceName| b.order.iter().position(|k| *k == n.origin);
         // a copy named by a `let` (or hoisted already)
         if let Some(n) = f.names.iter().filter(copy).filter(|n| inspect::writable(n, &b.parts)).min_by_key(outermost) {
-            return Ok(inspect::written(n, &b.parts));
+            return Ok(inspect::written(n, &b.parts, &b.sides));
         }
         let inline = |n: &&FaceName| b.parts.get(&n.origin).and_then(|id| self.program.solid(id)).is_some_and(|s| !s.named && s.call.is_none() && s.span.is_some());
         let Some(n) = f.names.iter().filter(copy).filter(inline).min_by_key(outermost).cloned() else { return Err(why) };
@@ -57,9 +57,11 @@ impl<'p> Own<'p> {
         let taken: Vec<&str> = self.hoists.iter().map(|(_, to)| to.as_str()).collect();
         let to = edit::hoist_name(self.program, &id, &taken).ok_or_else(|| why.clone())?;
         edit::apply(self.program, &edit::Edit::Rename { solid: id.clone(), to: to.clone() }).map_err(|e| format!("{why}. Its copy takes no `let` of its own here: {e}"))?;
-        Arc::make_mut(&mut self.body).parts.insert(n.origin, to.clone());
+        let body = Arc::make_mut(&mut self.body);
+        body.parts.insert(n.origin, to.clone());
+        body.sides.remove(&n.origin);
         self.hoists.push((id, to));
-        Ok(inspect::written(&n, &self.body.parts))
+        Ok(inspect::written(&n, &self.body.parts, &self.body.sides))
     }
 
     /// The selector a tool writes the edge where faces named `a` and `c` meet by (of several

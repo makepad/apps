@@ -43,6 +43,7 @@ pub mod grid;
 pub mod head;
 pub mod meander;
 pub mod organic;
+pub mod pair;
 pub mod place;
 pub mod problem;
 pub mod progress;

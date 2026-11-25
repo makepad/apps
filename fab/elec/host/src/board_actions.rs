@@ -76,6 +76,75 @@ const PLACE: ActionDef = ActionDef {
     ],
 };
 
+pub(crate) const PAIR_ROUTE: ActionDef = ActionDef {
+    name: "elec.pair.route", label: "Route differential pair", group: "Board", risk: Risk::Edit, keys: "",
+    help: "Route both tracks of a declared pair through centreline waypoints on one copper layer. A blocked pair ends together at the last legal station. Both tracks commit in one undo step.",
+    returns: "seq: int  committed undo step
+label: text  its name in the undo history
+side: text  p_left or n_left looking along the route
+p_start_stub: num  P start escape in mm
+p_end_stub: num  P end escape in mm
+n_start_stub: num  N start escape in mm
+n_end_stub: num  N end escape in mm
+p_uncoupled: num  new P length outside coupling in mm
+n_uncoupled: num  new N length outside coupling in mm
+p_length: num  resulting whole P length in mm
+n_length: num  resulting whole N length in mm
+skew: num  absolute difference of the whole-net lengths in mm
+blocked_leg: text  net that stopped a partial pair
+need: num  envelope plus clearances at the obstruction in mm
+reason: text  what blocked the partial pair",
+    inputs: &[], fields: &[UNIT,
+        FieldDef { name: "pair", kind: FieldKind::Text, required: true, default: "", help: "Name of either net of a declared differential pair." },
+        FieldDef { name: "from", kind: FieldKind::Text, required: true, default: "", help: "Start at a part.pin, part:pad, or a board point [x y] in mm on a pair pad or track end." },
+        FieldDef { name: "to", kind: FieldKind::Text, required: true, default: "", help: "Arrival pin, pad or point. An open point ends both legs at one station." },
+        FieldDef { name: "waypoints", kind: FieldKind::Points, required: false, default: "", help: "Ordered spine points [[x y] [x y]] in mm." },
+        FieldDef { name: "layer", kind: FieldKind::Layer, required: false, default: "", help: "One copper layer, inferred from the endpoints when omitted." },
+    ],
+};
+
+pub(crate) fn pair_route(design: &Design, _: Option<&Docs>, tool: &str, args: &Args) -> Result<Plan, Diag> {
+    use fab_elec_route::pair::{Endpoint, Route};
+    use fab_elec_lang::board_doc::read_point_mm;
+    check_tool(tool, &PAIR_ROUTE, args)?;
+    let unit = board_unit(design, "unit", arg(args, "unit"))?;
+    let board = unit.board.as_ref().ok_or_else(|| error("unit", "this unit has no board"))?;
+    let name = arg(args, "pair").ok_or_else(|| error("pair", "expected a pair net"))?;
+    let net = board.net(name).ok_or_else(|| error("pair", format!("{} has no net {name}", unit.name)))?;
+    let endpoint = |field| {
+        let text = arg(args, field).ok_or_else(|| error(field, "expected a part pin or board point"))?;
+        if let Some(p) = read_point_mm(text) { return Ok(Endpoint::Point(p)); }
+        let (part, pin) = text.rsplit_once(':').or_else(|| text.rsplit_once('.'))
+            .ok_or_else(|| error(field, "expected part.pin, part:pad or a point [x y] in mm"))?;
+        let (_, comp) = find_part(std::slice::from_ref(unit), field, part)?
+            .ok_or_else(|| error(field, format!("no part {part}")))?;
+        let placed = board.placed_of(comp.id).ok_or_else(|| error(field, format!("{part} is not placed")))?;
+        let pad = if text.contains(':') { placed.footprint.pad(pin) } else {
+            comp.part.pin(pin).and_then(|p| comp.part.pin_def(p))
+                .and_then(|p| p.pads.iter().find_map(|no| placed.footprint.pad(no)))
+        }.ok_or_else(|| error(field, format!("{text} has no board pad")))?;
+        Ok(Endpoint::Anchor(fab_elec_board::Anchor::Pad { placed: placed.id, pad }))
+    };
+    let mut waypoints = Vec::new();
+    if let Some(text) = arg(args, "waypoints") {
+        let list = text.trim().strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+            .ok_or_else(|| error("waypoints", "expected [[x y] [x y]] in mm"))?;
+        let mut rest = list.trim();
+        while !rest.is_empty() {
+            let end = rest.find(']').ok_or_else(|| error("waypoints", "expected a point [x y]"))?;
+            let point = read_point_mm(&rest[..=end]).ok_or_else(|| error("waypoints", "invalid waypoint in mm"))?;
+            waypoints.push(point);
+            rest = rest[end+1..].trim_start();
+            if let Some(next) = rest.strip_prefix(',') { rest = next.trim_start(); }
+        }
+    }
+    let layer = arg(args,"layer").map(|s| fab_elec_core::LayerId::parse(s.trim_start_matches('@'))
+        .ok_or_else(|| error("layer", "expected one copper layer; pair vias come next"))).transpose()?;
+    Ok(Plan::Job(Job::Pair(fab_elec_route::request::PairJob {
+        job: JobId(0), unit: unit.id, route: Route { net, from: endpoint("from")?, to: endpoint("to")?, waypoints, layer },
+    })))
+}
+
 pub(crate) const TUNE: ActionDef = ActionDef {
     name: "elec.net.tune", label: "Tune net length", group: "Board", risk: Risk::Edit, keys: "",
     help: "Lengthen one track span with clearance-checked 45-degree folds. The worker measures the whole net including via barrels and commits what fits in one undo step.",
@@ -362,7 +431,7 @@ pub(crate) fn board_shape(design: &Design, _: Option<&Docs>, tool: &str, args: &
     Ok(Plan::Edit(fab_elec_design::Resolved { ops: edit.ops, label: edit.label, place: Vec::new() }))
 }
 
-pub(crate) static ACTIONS: &[ActionDef] = &[ROTATE, FLIP, ALIGN, DISTRIBUTE, PLACE, NET_LENGTH, TUNE, STITCH, OUTLINE, KEEPOUT, CUTOUT];
+pub(crate) static ACTIONS: &[ActionDef] = &[ROTATE, FLIP, ALIGN, DISTRIBUTE, PLACE, NET_LENGTH, TUNE, PAIR_ROUTE, STITCH, OUTLINE, KEEPOUT, CUTOUT];
 
 fn parts<'a>(design: &'a Design, tool: &str, action: &ActionDef, args: &Args) -> Result<(&'a Unit, Vec<CompId>), Diag> {
     check_tool(tool, action, args)?;

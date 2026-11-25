@@ -164,6 +164,14 @@ pub struct TuneJob {
     pub circuit: Arc<Circuit>,
 }
 
+/// A single atomic differential route on the unit's worker base.
+#[derive(Clone, PartialEq, Debug)]
+pub struct PairJob {
+    pub job: JobId,
+    pub unit: BoardId,
+    pub route: crate::pair::Route,
+}
+
 /// `elec.place`.
 #[derive(Clone, PartialEq, Debug)]
 pub struct PlaceJob {
@@ -206,6 +214,7 @@ pub enum RouteRequest {
     Restyle(RestyleJob),
     Place(PlaceJob),
     Tune(TuneJob),
+    Pair(PairJob),
     /// `elec.route.explain`.
     Explain { unit: BoardId, net: NetId },
     /// Stop a job at its next transaction boundary; its last proposal is legal.

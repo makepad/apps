@@ -536,6 +536,25 @@ fn sharp_notes(sample: &Sample) -> Option<(BoardId, Vec<Violation>)> {
 /// sample. O(parts without room + parts with hand-drawn copper taken off).
 fn job_notes(design: &Design, sample: &Sample) -> Option<Vec<(String, String)>> {
     let proposal = sample.proposal.as_ref()?;
+    if let Some(pair) = &proposal.pair {
+        let mut notes = vec![("side".into(), quote(match pair.side {
+            fab_elec_route::pair::Side::PLeft => "p_left",
+            fab_elec_route::pair::Side::NLeft => "n_left",
+        }))];
+        for (field, nm) in [("p_start_stub", pair.p_stubs[0]), ("p_end_stub", pair.p_stubs[1]),
+            ("n_start_stub", pair.n_stubs[0]), ("n_end_stub", pair.n_stubs[1]),
+            ("p_uncoupled", pair.p_uncoupled), ("n_uncoupled", pair.n_uncoupled),
+            ("p_length", pair.p_length), ("n_length", pair.n_length), ("skew", pair.skew)] {
+            notes.push((field.into(), format!("{:.6}", nm as f64 / 1e6)));
+        }
+        if let Some(blocked) = pair.blocked {
+            let board = design.unit(proposal.unit)?.board.as_ref()?;
+            notes.push(("blocked_leg".into(), quote(&board.nets.get(blocked.leg.ix())?.name)));
+            notes.push(("need".into(), format!("{:.6}", blocked.need as f64 / 1e6)));
+            notes.push(("reason".into(), quote(blocked.source.reason())));
+        }
+        return Some(notes);
+    }
     if let Some(Ok(tune)) = &proposal.metrics.tune {
         let mut notes = Vec::new();
         for (field, nm) in [("reached", Some(tune.reached)), ("target", Some(tune.target)),
@@ -780,6 +799,7 @@ impl Engine {
             .with_resolver(crate::board_actions::KEEPOUT.name, crate::board_actions::board_shape)
             .with_resolver(crate::board_actions::CUTOUT.name, crate::board_actions::board_shape)
             .with_results_resolver(&crate::board_actions::STITCH, crate::board_actions::stitch)
+            .with_resolver(crate::board_actions::PAIR_ROUTE.name, crate::board_actions::pair_route)
             .with_resolver(crate::board_actions::TUNE.name, crate::board_actions::tune)
             .with_resolver("elec.place", crate::board_actions::place)
             .with_resolver("elec.part.body.set", crate::model_actions::body_set)

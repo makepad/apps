@@ -453,7 +453,8 @@ impl<X: Send + 'static> Driver<X> {
                 let seq = self.next_seq();
                 let running = self.router.as_mut().and_then(|router| router.job.as_mut())
                     .expect("the answer matches the running job");
-                let refusal = answer.metrics.tune.as_ref().and_then(|result| result.as_ref().err()).cloned();
+                let refusal = answer.metrics.tune.as_ref().and_then(|result| result.as_ref().err())
+                    .or(answer.metrics.pair_refusal.as_ref()).cloned();
                 if refusal.is_some() {
                     self.mailbox.retire_answer(answer);
                 } else {
@@ -584,18 +585,23 @@ impl<X: Send + 'static> Driver<X> {
                         debug_assert!(router.job.as_ref().is_none_or(|old| old.ended), "a route starts only after the running job was kept");
                         let (id, unit, hash) = (job.id(), job.unit(), base.hash);
                         router.held.insert(base.unit, base.hash);
-                        route_request(router, RouteRequest::Base(base));
-                        route_request(router, job.request());
                         router.job = Some(RunningJob {
                             id, tag: id.tag(), unit, base: hash, by, reserved, seq: None, ended: false,
                         });
                         self.job_metrics = None;
                         // A place job's line counts parts from its first moment; its scope names them.
                         let (phase, scope, method) = match &job {
+                            Job::Pair(job) => {
+                                let mut nets = vec![job.route.net];
+                                if let Some((mate, _)) = base.rules.partner(job.route.net) { nets.push(mate); }
+                                (JobPhase::Nets, RouteScope::Nets(nets), Method::default())
+                            }
                             Job::Tune(job) => (JobPhase::Nets, RouteScope::Nets(vec![job.tune.net]), Method::default()),
                             Job::Route(job) => (JobPhase::Nets, job.scope.clone(), job.method),
                             Job::Place(job) => (JobPhase::Seed { round: 0 }, RouteScope::Parts(job.scope.clone()), Method::default()),
                         };
+                        route_request(router, RouteRequest::Base(base));
+                        route_request(router, job.request());
                         self.job_state = Some(Arc::new(RouteJobState {
                             status: JobStatus {
                                 job: id, unit, phase, current: None, routed: 0, failed: 0, total: 0,
@@ -1419,8 +1425,105 @@ e.match_length([n,x], {tol: 0.02mm})
         thread.join().unwrap();
     }
 
+    #[test]
+    fn catalog_pair_route_commits_both_pad_anchored_legs_and_undo_restores_the_source() {
+        use fab_elec_circuit::CheckKind;
+        let mut sources = fab_elec_lang::Sources::new();
+        sources.add("pair.ckt.splash", r#"use mod.elec.*
+let e = mod.elec
+let p = e.net({name: "P"})
+let n = e.net({name: "N"})
+let a = e.r(1kohm, p, n)
+let b = e.r(1kohm, p, n)
+e.pair(p, n, {gap: 0.6mm})
+"#).unwrap();
+        let pcb = r#"board("pair")
+outline([[[0mm 0mm] [40mm 0mm] [40mm 30mm] [0mm 30mm] [0mm 0mm]]])
+place("a", [10mm 5mm])
+place("b", [25mm 20mm], {rot: -90deg})
+"#;
+        let doc = sources.add("pair.pcb.splash", pcb).unwrap();
+        let evaluated = fab_elec_lang::evaluate(&sources, &fab_elec_lang::std_libs()).unwrap();
+        let (design, docs) = crate::Docs::from_evaluated(sources, evaluated);
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (steps, logged) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let mut driver = Driver::<()>::new(&mut cx, steps.clone(), logged.clone());
+        driver.load(&mut cx, None, move |_| {
+            Engine::new(design, Arc::new(Factories::new()), steps, logged, "pair".into())
+                .with_docs(docs).with_app_tools()
+        });
+        finish(&mut driver, &mut cx);
+        let (woke, wakes) = mpsc::channel();
+        let (handle, inbox) = route_channel(move || { let _ = woke.send(()); });
+        let thread = std::thread::spawn(move || RouteWorker::new(inbox, Arc::new(OwnThreads)).run());
+        driver.router = Some(Router::new(handle));
+        let route = |driver: &mut Driver<()>, cx: &mut Cx, to: &str, waypoints: &str| {
+            let (reply, recv) = mpsc::channel();
+            let args = [("pair", "N"), ("from", "a:1"), ("to", to), ("waypoints", waypoints)]
+                .map(|(k,v)| (k.to_owned(), v.to_owned())).to_vec();
+            driver.invoke("elec.pair.route".into(), args, false, By::Ai { turn: 1, call: 1 }, reply);
+            finish(driver, cx);
+            let mut answer = None;
+            show(driver, cx, &wakes, |_, _| { answer = recv.try_recv().ok(); answer.is_some() });
+            match answer {
+                Some(Outcome::Done { notes, .. }) => notes,
+                Some(Outcome::Refused(r)) => panic!("pair route refused: {}", r.text),
+                _ => panic!("expected the pair to commit"),
+            }
+        };
+        let notes = route(&mut driver, &mut cx, "b:2", "[[10 20]]");
+        let snap = driver.snap().unwrap();
+        let board = snap.design.units[0].board.as_ref().unwrap();
+        assert_eq!(board.tracks.len(), 2);
+        let pair = board.pairs[0];
+        let spacing = pair.gap.unwrap() + (board.tracks[0].w + board.tracks[1].w) / 2;
+        assert_eq!((board.tracks[0].net, board.tracks[1].net), (pair.p, pair.n));
+        assert!(board.tracks.iter().all(|t| t.ends.iter().all(|a| matches!(a, fab_elec_board::Anchor::Pad { .. }))));
+        let lengths = fab_elec_board::length::net_lengths(board, &snap.of(&snap.conn, board.unit).unwrap().value, &[pair.p,pair.n]);
+        let skew = (lengths[&pair.p].nm - lengths[&pair.n].nm).abs();
+        assert!(skew > 0);
+        assert!(notes.contains(&("skew".into(), format!("{:.6}", skew as f64 / 1e6))));
+        assert!(snap.violations.value.iter().all(|v| !matches!(v.kind, CheckKind::PairGap | CheckKind::Clearance | CheckKind::Short)));
+        let text = |snap: &DesignSnapshot| snap.docs.as_ref().unwrap().texts.iter().find(|d| d.doc == doc).unwrap().text.clone();
+        let written = text(snap);
+        assert_eq!(written.matches("track(").count(), 2);
+        let reloaded = fab_elec_lang::board_doc::lower(doc, &written, &snap.design.units[0].circuit, None).unwrap();
+        assert_eq!(reloaded.board.tracks, board.tracks);
+        driver.undo();
+        settle(&mut driver, &mut cx);
+        let undone = driver.snap().unwrap();
+        assert!(undone.design.units[0].board.as_ref().unwrap().tracks.is_empty());
+        assert_eq!(text(undone).as_ref(), pcb);
+        assert!(driver.undo_step().is_none());
+
+        // The same room, one lattice step apart. Only a verified worker offer
+        // gets a report through the catalog and commits its two tracks.
+        for short_by in [1, 0] {
+            let x = 10. + f64::from(2 * spacing - short_by) / 1e6;
+            let notes = route(&mut driver, &mut cx, &format!("[{x:.6} 13]"),
+                &format!("[[10 15] [20 15] [20 7] [{x:.6} 7]]"));
+            let board = driver.snap().unwrap().design.units[0].board.as_ref().unwrap();
+            assert_eq!(board.tracks.len(), 2);
+            let field = |key: &str| notes.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
+            if short_by == 1 {
+                assert_eq!(field("reason"), Some("\"the pair's own earlier run\""));
+                assert!(field("blocked_leg").is_some() && field("need").is_some());
+                assert!(board.tracks.iter().all(|t| t.path.end().y < fab_elec_core::mm(13.)));
+            } else {
+                assert!(field("blocked_leg").is_none() && field("reason").is_none());
+                assert!(board.tracks.iter().all(|t| t.path.end().y == fab_elec_core::mm(13.)));
+            }
+            driver.undo();
+            settle(&mut driver, &mut cx);
+            assert_eq!(text(driver.snap().unwrap()).as_ref(), pcb);
+        }
+        drop(driver);
+        thread.join().unwrap();
+    }
+
     fn route_answer(source: ProposalSource, base_hash: ContentHash, ops: Vec<BoardOp>) -> RouteProposal {
         RouteProposal {
+            pair: None,
             id: ProposalId(0),
             source,
             unit: BoardId(0),

@@ -4219,6 +4219,7 @@ mod tests {
             let mut board = (*base).clone();
             board.apply_all(&ops).unwrap();
             let proposal = Arc::new(RouteProposal {
+                pair: None,
                 id: Default::default(), source: ProposalSource::Job { job, step }, unit: board.unit,
                 base_generation: base.generation, base_hash: Default::default(), ops, checked: None,
                 metrics: fab_elec_route::RouteMetrics { place: Some(Default::default()), ..Default::default() },

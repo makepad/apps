@@ -28,6 +28,7 @@ pub enum Job {
     /// `elec.place` with `@place`.
     Place(PlaceJob),
     Tune(fab_elec_route::request::TuneJob),
+    Pair(fab_elec_route::request::PairJob),
 }
 
 impl Job {
@@ -36,6 +37,7 @@ impl Job {
             Job::Route(job) => job.job,
             Job::Place(job) => job.job,
             Job::Tune(job) => job.job,
+            Job::Pair(job) => job.job,
         }
     }
 
@@ -44,6 +46,7 @@ impl Job {
             Job::Route(job) => job.unit,
             Job::Place(job) => job.unit,
             Job::Tune(job) => job.unit,
+            Job::Pair(job) => job.unit,
         }
     }
 
@@ -53,6 +56,7 @@ impl Job {
             Job::Route(job) => job.job = id,
             Job::Place(job) => job.job = id,
             Job::Tune(job) => job.job = id,
+            Job::Pair(job) => job.job = id,
         }
     }
 
@@ -62,6 +66,7 @@ impl Job {
             Job::Route(job) => RouteRequest::Route(job.clone()),
             Job::Place(job) => RouteRequest::Place(job.clone()),
             Job::Tune(job) => RouteRequest::Tune(job.clone()),
+            Job::Pair(job) => RouteRequest::Pair(job.clone()),
         }
     }
 }

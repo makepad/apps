@@ -210,6 +210,37 @@ pub fn replay(base: Base, job: &RouteJob, steps: Vec<u32>) -> Vec<RouteProposal>
     proposals
 }
 
+/// A release can commit any final gesture proposal that carries ops. A track-to-mate
+/// collision already found by the verifier must therefore reach the pane as a refusal.
+/// Intermediate shove and Finish tiers may still clear it before release.
+pub(crate) fn gesture_event(base: &Base, proposal: RouteProposal) -> RouteEvent {
+    if proposal.last && !proposal.verified && !proposal.collisions.is_empty() && !base.board.pairs.is_empty() {
+        let track_net = |sel: &Sel| {
+            let Sel::Item(unit, id) = sel else { return None };
+            if *unit != base.unit { return None; }
+            for op in &proposal.ops {
+                if let BoardOp::Add(fab_elec_board::Item::Track(t)) | BoardOp::Replace(fab_elec_board::Item::Track(t)) = op {
+                    if t.id == *id { return Some(t.net); }
+                }
+            }
+            let (fab_elec_board::ItemKind::Track, i) = base.board.locate(*id)? else { return None };
+            base.board.tracks.get(i).map(|t| t.net)
+        };
+        if let ProposalSource::Gesture { id, seq, .. } = proposal.source {
+            for hit in &proposal.collisions {
+                if let (Some(a), Some(b)) = (track_net(&hit.a), track_net(&hit.b)) {
+                    if base.rules.partner(a).is_some_and(|(mate, gap)| mate == b && gap > 0) {
+                        return RouteEvent::Refused(SampleRefused { id, seq, unit: base.unit, cause: SampleCause::Invalid,
+                            text: format!("the tracks would violate their pair gap ({:.6} mm, need {:.6} mm)",
+                                f64::from(hit.gap)/1e6, f64::from(hit.need)/1e6) });
+                    }
+                }
+            }
+        }
+    }
+    RouteEvent::Proposal(proposal)
+}
+
 /// The route worker: one long-lived thread owns each unit's newest committed base, takes bases
 /// first and samples in turn with the other commands, and runs jobs on `Spawn` over `Arc` snapshots.
 pub struct RouteWorker {
@@ -292,6 +323,7 @@ impl RouteWorker {
                     self.unavailable(job.job, job.unit, "not available yet");
                 }
                 Work::Request(RouteRequest::Tune(job)) => self.tune(job),
+                Work::Request(RouteRequest::Pair(job)) => self.pair(job),
                 Work::Request(RouteRequest::Place(job)) => self.place(job),
             }
         }
@@ -330,7 +362,7 @@ impl RouteWorker {
             Answer::Proposal(proposal) => {
                 let hand = (sample.gesture.finish && matches!(sample.gesture.kind, GestureKind::Route)).then(|| proposal.clone());
                 // The stretch answer goes first: the Finish is published after it.
-                self.publisher.publish(RouteEvent::Proposal(proposal));
+                self.publisher.publish(gesture_event(&unit.base, proposal));
                 if let Some(hand) = hand {
                     let progress = Arc::new(Progress::new());
                     if let Some(old) = live.finishing.replace(progress.clone()) {
@@ -343,7 +375,7 @@ impl RouteWorker {
                         let id = ProposalId(next_proposal.fetch_add(1, Ordering::Relaxed));
                         let finished = head::finish(&base, &world, basis.get(), &sample, &hand, id, &progress);
                         if !progress.cancelled() {
-                            publisher.publish(RouteEvent::Proposal(finished));
+                            publisher.publish(gesture_event(&base, finished));
                         }
                     }));
                 }
@@ -366,7 +398,7 @@ impl RouteWorker {
         let (id, seq, inbox) = (live.sample.id, live.sample.seq, &self.inbox);
         let stale = || inbox.waiting_sample().is_some_and(|(other, newer)| other != id || newer > seq);
         if let Some((full, _)) = head::shove_step_until(&unit.base, &unit.world, &mut live.state, || ProposalId(next.fetch_add(1, Ordering::Relaxed)), &stale) {
-            self.publisher.publish(RouteEvent::Proposal(full));
+            self.publisher.publish(gesture_event(&unit.base, full));
         }
     }
 
@@ -466,6 +498,41 @@ impl RouteWorker {
         }));
     }
 
+    fn pair(&self, job: crate::request::PairJob) {
+        let Some(unit) = self.units.get(&job.unit) else {
+            self.unavailable(job.job, job.unit, "no committed board for this unit");
+            return;
+        };
+        let publisher = self.publisher.clone();
+        let emit: Emit = Arc::new(move |p| publisher.publish(RouteEvent::Proposal(p)));
+        let output = unit.output(job.job, self.next_proposal.clone(), emit);
+        let world = unit.world.clone();
+        self.spawn.spawn(Box::new(move || {
+            let base = &output.base;
+            let id = ProposalId(output.next_proposal.fetch_add(1, Ordering::Relaxed));
+            let name = base.board.nets.get(job.route.net.ix()).map_or("pair", |n| n.name.as_str());
+            let mut offer = no_proposal(id, job.job, base.unit, (base.board.generation, base.hash), format!("Route pair {name}"));
+            let request = crate::pair::Request { route: &job.route, connectivity: &base.conn };
+            match crate::pair::plan(&base.board, &base.rules, &crate::World::new(&world), request) {
+                Ok(plan) => {
+                    offer.ops = plan.ops();
+                    // The endpoint at a free station is deliberately open. Skew is reported
+                    // on the resulting pair and can be corrected by tuning the shorter leg.
+                    output.check_into(&mut offer, |v| !matches!(v.kind, CheckKind::Dangling | CheckKind::Skew | CheckKind::Length));
+                    if offer.verified {
+                        offer.pair = Some(plan.report);
+                    } else {
+                        offer.ops.clear();
+                        offer.checked = None;
+                        offer.metrics.pair_refusal = Some(format!("{}: the proposed pair failed board verification", offer.label));
+                    }
+                }
+                Err(reason) => offer.metrics.pair_refusal = Some(reason),
+            }
+            (output.emit)(offer);
+        }));
+    }
+
     fn tune(&self, job: crate::request::TuneJob) {
         let Some(unit) = self.units.get(&job.unit) else {
             self.unavailable(job.job, job.unit, "no committed board for this unit");
@@ -526,6 +593,7 @@ impl RouteWorker {
 /// (generation, hash) the worker holds.
 fn no_proposal(id: ProposalId, job: JobId, unit: BoardId, (base_generation, base_hash): (u64, ContentHash), label: String) -> RouteProposal {
     RouteProposal {
+        pair: None,
         id,
         source: ProposalSource::Job { job, step: 0 },
         unit,
@@ -720,6 +788,7 @@ impl JobOutput {
 
     fn publish(&self, step: u32, solution: &RouteSolution, last: bool) {
         let mut proposal = RouteProposal {
+            pair: None,
             id: ProposalId(self.next_proposal.fetch_add(1, Ordering::Relaxed)),
             source: ProposalSource::Job { job: self.job, step },
             unit: self.base.unit,

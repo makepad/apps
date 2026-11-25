@@ -242,6 +242,7 @@ mod tests {
     }
     fn proposal(source: ProposalSource) -> RouteEvent {
         RouteEvent::Proposal(RouteProposal {
+            pair: None,
             id: ProposalId(0),
             source,
             unit: BoardId(0),

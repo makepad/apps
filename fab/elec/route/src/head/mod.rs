@@ -478,6 +478,7 @@ pub(super) fn proposal(
         }
     }
     RouteProposal {
+        pair: None,
         id, source, unit: base.unit, base_generation: base.board.generation, base_hash: base.hash,
         ops, checked: None, metrics, verified: collisions.is_empty(), collisions, open: Vec::new(), head: Some(head),
         solve_us: started.elapsed().as_micros().min(u32::MAX as u128) as u32,

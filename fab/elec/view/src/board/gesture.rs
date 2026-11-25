@@ -408,6 +408,7 @@ mod tests {
 
     fn answer(routing: &Routing, seq: u64, tier: Tier) -> Arc<RouteProposal> {
         Arc::new(RouteProposal {
+            pair: None,
             id: ProposalId(1),
             source: ProposalSource::Gesture { id: routing.id, seq, tier },
             unit: routing.g.unit,

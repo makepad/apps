@@ -150,6 +150,11 @@ fn check_pair_with(
     short_of(gap, need.gap).then(|| PairFault { gap, need, at: overlap_centre(ab.inflate(need.gap), bb) })
 }
 
+/// The pair-gap verdict for two route-world copper pieces, using the same measurement as DRC.
+pub fn check_pair_gap(rules: &RuleMatrix, a: &Copper, b: &Copper) -> Option<PairFault> {
+    check_pair_gap_with(rules, a, b, || clearance(&a.shape, &b.shape))
+}
+
 /// A pair-gap fault between track pieces on one layer, using the caller's exact distance.
 fn check_pair_gap_with(
     rules: &RuleMatrix,

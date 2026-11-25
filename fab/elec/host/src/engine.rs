@@ -3,7 +3,7 @@
 use crate::docs::Docs;
 use crate::eval::place_ops;
 use crate::{circuits_named, CircuitChange, Cmd, CASE_KEEPOUT, DocSet, EvalDone, EvalJob, EvalOut, Inbox, Job, Outcome, Plan, Resolver, RouteStart, Sample, TaskResult, Ticket};
-use fab_elec_board::{zone, Board, BoardDelta, BoardOp, Factories, ItemKind, Origin, RuleMatrix, ZoneFill};
+use fab_elec_board::{zone, Board, BoardDelta, BoardOp, Factories, ItemKind, Origin, PortRoom, RuleMatrix, ZoneFill};
 use fab_elec_circuit::{CheckKind, Circuit, CircuitOp, Violation};
 use fab_elec_core::{BlockId, BoardId, Canon, CompId, CompRef, ContentHash, DocId, FeatureRef, ItemId, Seg, Sel, Severity};
 use fab_elec_design::engines::{self, BoardResults, CheckTask, DesignResults, FillTask};
@@ -57,6 +57,8 @@ pub struct Engine {
     sheets: Vec<Sheet>,
     /// Committed case findings per unit, sorted by content id.
     case: BTreeMap<BoardId, (CaseHeld, Arc<Vec<Violation>>)>,
+    /// The last case room publication for each board, including an evaluated empty list.
+    case_rooms: BTreeMap<BoardId, CaseRooms>,
     /// What `case` holds, as snapshots publish it (`DesignSnapshot::cases`), rebuilt with `case_sorted`.
     case_held: Arc<Vec<CaseHeld>>,
     /// Globally sorted and deduplicated on updates, so snapshots only need a linear merge.
@@ -477,6 +479,11 @@ fn place_notes(design: &Design, sample: &Sample) -> Option<Vec<(String, String)>
     Some(notes)
 }
 
+struct CaseRooms {
+    generation: u64,
+    ports: Vec<PortRoom>,
+}
+
 impl Engine {
     /// `steps` supplies numbers, including early reservations; `logged` tracks logged entries.
     /// The full results, fills included, computed inline: for tools and tests that need exact
@@ -502,7 +509,7 @@ impl Engine {
             last_refusal: None, last_commit: None, refusals: 0,
             preview_seq: Arc::new(AtomicU64::new(0)), resolvers: Vec::new(),
             sheets: Vec::new(),
-            case: BTreeMap::new(), case_held: Arc::default(), case_sorted: Vec::new(), steps, logged, redo_mark: 0, in_flight: HashMap::new(), checks_in_flight: HashMap::new(), head,
+            case: BTreeMap::new(), case_rooms: BTreeMap::new(), case_held: Arc::default(), case_sorted: Vec::new(), steps, logged, redo_mark: 0, in_flight: HashMap::new(), checks_in_flight: HashMap::new(), head,
             notes: BTreeMap::new(), notes_sorted: Vec::new(), commit_notes: HashMap::new(),
             mesh_keys: BTreeMap::new(), library_keys: BTreeMap::new(), library_changed: false, own_assets: BTreeMap::new(),
             board_hashes: std::cell::RefCell::new(Vec::new()),
@@ -593,6 +600,11 @@ impl Engine {
 
     pub fn results(&self) -> &DesignResults {
         &self.results
+    }
+
+    /// The evaluated board generation and part-frame rooms from its latest case publication.
+    pub fn case_rooms(&self, unit: BoardId) -> Option<(u64, &[PortRoom])> {
+        self.case_rooms.get(&unit).map(|r| (r.generation, r.ports.as_slice()))
     }
 
     pub fn log(&self) -> &OpLog {
@@ -1216,8 +1228,9 @@ impl Engine {
                     self.case.insert(unit, (CaseHeld { unit, generation, run, cased }, Arc::new(findings)));
                     case_changed = true;
                 }
-                Cmd::CaseKeepouts { unit, sets } => {
+                Cmd::CaseKeepouts { unit, generation, sets, rooms } => {
                     let Some(board) = self.design.unit(unit).and_then(|u| u.board.as_ref()) else { continue };
+                    self.case_rooms.insert(unit, CaseRooms { generation, ports: rooms });
                     let named = |name: &str| sets.iter().any(|(set, _)| set == name);
                     let mut gone: Vec<FeatureRef> = Vec::new();
                     for keepout in &board.keepouts {
@@ -1280,6 +1293,7 @@ impl Engine {
             }
             let before = self.case.len();
             self.case.retain(|unit, _| self.design.unit(*unit).is_some_and(|u| u.board.is_some()));
+            self.case_rooms.retain(|unit, _| self.design.unit(*unit).is_some_and(|u| u.board.is_some()));
             case_changed |= self.case.len() != before;
             // A waiver committed with the rules applies to the held findings at once, not at the
             // next case rebuild (a rules edit moves no case input). O(C + waivers).

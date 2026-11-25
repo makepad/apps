@@ -188,6 +188,17 @@ fn el_rests(pcb, frame, inset, reach) {
     return out
 }
 
+// The supports and their board outlines use the same facets around the column.
+let el_support_segments = 48
+fn el_support_keepout(records, board, name, side, at, d, height) {
+    if (board ?? "") == "" || height <= 0 { return }
+    let area = for i in 0..el_support_segments {
+        let a = 360deg * i / el_support_segments
+        [at[0] + d / 2 * cos(a), at[1] + d / 2 * sin(a)]
+    }
+    records.push({board: board name: name side: side area: area z: [0, height]})
+}
+
 // ---- pieces
 
 // The board as a part, in place: its outline (cutouts and holes through it) as a slab, and each
@@ -248,7 +259,7 @@ fn standoff(base, spec) {
     let insert = if s == nil { @none } else { spec.insert ?? @heat_set }
     let d = spec.d ?? (if s == nil { 4mm } else { if insert == @heat_set { s.heat_set.boss } else { s.boss } })
     let top = base[1] + spec.height
-    let column = m.cylinder({radius: d / 2 height: spec.height + 0.01mm at: [base[0], base[1] + spec.height / 2 - 0.005mm, base[2]]})
+    let column = m.cylinder({radius: d / 2 segments: el_support_segments height: spec.height + 0.01mm at: [base[0], base[1] + spec.height / 2 - 0.005mm, base[2]]})
     if insert == @heat_set {
         let name = if spec.name == nil { nil } else { s.heat_set.size + " insert " + spec.name }
         let i = mod.fab.heat_insert(s.heat_set.size, {at: [base[0], top, base[2]] boss: false name: name})
@@ -269,7 +280,7 @@ fn boss(foot, roof, spec) {
     let s = el_screw_of(spec.screw)
     let h = roof - foot[1]
     let d = spec.d ?? (if s == nil { 4mm } else { s.boss })
-    let column = m.cylinder({radius: d / 2 height: h at: [foot[0], foot[1] + h / 2, foot[2]]})
+    let column = m.cylinder({radius: d / 2 segments: el_support_segments height: h at: [foot[0], foot[1] + h / 2, foot[2]]})
     if s == nil { return {add: column cut: []} }
     let bore = m.cylinder({radius: s.clear / 2 height: h + 2mm at: [foot[0], foot[1] + h / 2, foot[2]]})
     // the cone starts 0.3mm inside the bore so the two cross, never meet edge to edge
@@ -981,9 +992,10 @@ fn snap_lip(shell, spec) {
 // object; pipes the light pipes (light_block's), each to be emitted as a later body of the lid's
 // object (object([case.lid] + for p in case.pipes { p.pipe }, ..)), legends the legends' fills
 // (lid_legends'), each to be emitted the same way when the legends should stand out in another
-// filament (without them the words stay engraved), refused why a group of LEDs got no pipes; base and lid as they print, the lid and board in place (the lid and lid_on keep
-// the light blocks' board space clear: light_block's keepouts), and the numbers
-// the checks and the pieces read. Base, lid and lid_on carry the board's frame (el_case_frame),
+// filament (without them the words stay engraved), refused why a group of LEDs got no pipes; base
+// and lid as they print, the lid and board in place. The base reserves board space for its standoffs
+// and rest pins, the lid and lid_on for their posts, corner pressers and light blocks.
+// Base, lid and lid_on carry the board's frame (el_case_frame),
 // so the host finds them and maps them into the board's frame whatever they are named.
 // base_shell and lid_shell are in place, with those frames and every cut but their ports;
 // base_ports holds the port cutters and joint notches, or a cable port's exit cuts;
@@ -1106,6 +1118,9 @@ fn enclosure(pcb, opts) {
     }
     for c in joint_notches { base_ports.push(c) }
     let inserts = []
+    let base_keepouts = []
+    let lid_keepouts = []
+    let above_board = roof_in - board_top
     for k in 0..pcb.holes.len() {
         let h = pcb.holes[k]
         let fx = fixings[k]
@@ -1114,27 +1129,31 @@ fn enclosure(pcb, opts) {
         let own = el_hole_opts(opts.holes ?? [], h.name)
         let foot = standoff([at[0], floor - 0.01mm, at[2]], {height: so_h + 0.01mm d: fx.d screw: fx.screw insert: fx.insert floor: floor name: h.name})
         base_adds.push(el_link(foot.add, feature))
+        el_support_keepout(base_keepouts, frame.board, "Standoff " + h.name, @bottom, h.at, fx.d, so_h)
         for c in foot.cut { base_cuts.push(el_link(c, feature)) }
         if foot.insert != nil { inserts.push(foot.insert) }
         if !(own.post ?? true) {
             continue
         }
         if fasten == @snaps || fx.screw == nil {
-            let post = m.cylinder({radius: fx.post_d / 2 height: top - board_top - 0.01mm at: [at[0], (board_top + top - 0.01mm) / 2, at[2]]})
+            let post = m.cylinder({radius: fx.post_d / 2 segments: el_support_segments height: top - board_top - 0.01mm at: [at[0], (board_top + top - 0.01mm) / 2, at[2]]})
             lid_adds.push(el_link(post, feature))
         } else {
             let post = boss([at[0], board_top, at[2]], top - 0.01mm, {d: fx.post_d screw: fx.screw})
             lid_adds.push(el_link(post.add, feature))
             for c in post.cut { lid_cuts.push(el_link(c, feature)) }
         }
+        el_support_keepout(lid_keepouts, frame.board, "Lid post " + h.name, @top, h.at, fx.post_d, above_board)
     }
     // The board's corners no screw holds: a pin under each and a presser over it.
     let rest_d = 4mm
     let rests = if (opts.rests ?? @auto) == @auto { el_rests(pcb, frame, 2.5mm, 12mm) } else { opts.rests }
     for p in rests {
         let at = el_at(frame, p)
-        base_adds.push(m.cylinder({radius: rest_d / 2 height: frame.y0 - floor + 0.02mm at: [at[0], (floor + frame.y0) / 2, at[2]]}))
-        lid_adds.push(m.cylinder({radius: rest_d / 2 height: top - board_top - 0.01mm at: [at[0], (board_top + top) / 2, at[2]]}))
+        base_adds.push(m.cylinder({radius: rest_d / 2 segments: el_support_segments height: frame.y0 - floor + 0.02mm at: [at[0], (floor + frame.y0) / 2, at[2]]}))
+        lid_adds.push(m.cylinder({radius: rest_d / 2 segments: el_support_segments height: top - board_top - 0.01mm at: [at[0], (board_top + top) / 2, at[2]]}))
+        el_support_keepout(base_keepouts, frame.board, "Rest pin", @bottom, p, rest_d, so_h)
+        el_support_keepout(lid_keepouts, frame.board, "Corner presser", @top, p, rest_d, above_board)
     }
     for spec in opts.vents ?? [] {
         let piece = vent(shell, spec)
@@ -1225,11 +1244,11 @@ fn enclosure(pcb, opts) {
     let lid_on = if lid_ports.len() == 0 { lid_shell } else {
         m.subtract(lid_shell, lid_ports, {frame: el_case_frame(pcb, frame, "lid")})
     }
-    // The lid keeps its light blocks' board space clear, wherever a script emits it: the host
-    // reserves that space on the board, so DRC finds a part placed under a block.
-    if piped.keepouts.len() != 0 {
-        m.keepouts(lid, piped.keepouts)
-        m.keepouts(lid_on, piped.keepouts)
+    if base_keepouts.len() != 0 { m.keepouts(base, base_keepouts) }
+    for block in piped.keepouts { lid_keepouts.push(block) }
+    if lid_keepouts.len() != 0 {
+        m.keepouts(lid, lid_keepouts)
+        m.keepouts(lid_on, lid_keepouts)
     }
     // The press pins print beside the lid, each standing on its shaft's top.
     let pins = []

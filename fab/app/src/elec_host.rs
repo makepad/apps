@@ -440,7 +440,11 @@ fn case_keepouts(ev: &Evaluated, design: &Design) -> Vec<(BoardId, Vec<(String, 
     design.units.iter().filter(|unit| unit.board.is_some()).map(|unit| {
         let mut sets: BTreeMap<String, Vec<Item>> = BTreeMap::new();
         for record in records.iter().filter(|record| record.board == unit.name) {
-            let item = case_keepout(&record.name, &record.area, record.z);
+            let side = match record.side {
+                fab_plate::KeepoutSide::Top => fab_elec_core::Side::Top,
+                fab_plate::KeepoutSide::Bottom => fab_elec_core::Side::Bottom,
+            };
+            let item = case_keepout(&record.name, &record.area, side, record.z);
             let set = sets.entry(record.name.clone()).or_default();
             if !set.contains(&item) {
                 set.push(item);
@@ -6328,6 +6332,18 @@ test_t1()
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    fn apply_case_keepouts(ev: &Evaluated, design: &Design) -> Design {
+        let mut held = design.clone();
+        for (unit, sets) in case_keepouts(ev, design) {
+            for (name, items) in sets {
+                assert!(items.iter().all(|i| matches!(i, Item::Keepout(k) if k.reason == name)), "the set is named for its keepouts");
+                let from = FeatureRef::Panel(format!("{}{name}", fab_elec_host::CASE_KEEPOUT));
+                held.set_derived(unit, &from, items).expect("the keepouts apply").expect("the board takes the set");
+            }
+        }
+        held
+    }
+
     /// Why: the user's end goal for the suite is the LED chaser's board in a printed enclosure
     /// (11-17). The demo's case builds round its own board: its base, lid and the button's press
     /// pin print, the board rides in the base off the print, and the case checks (fit, reach,
@@ -6392,41 +6408,71 @@ test_t1()
             .map(|v| format!("{:?} {:?}: {}: {}", v.kind, v.severity, v.rule, v.message)).collect();
         assert!(loud.is_empty(), "the case checks find no errors or warnings: {loud:#?}");
 
-        // The lid reserves its light block's board space: one derived keepout over D1..D8. DRC
-        // spares them (they sit under the block), the tallest part moved under it is an error, and
-        // the case never reads it back: board(..) and its bodies are the same with it.
-        use fab_elec_board::Origin;
-        use fab_elec_core::FeatureRef;
+        use fab_elec_circuit::CheckKind;
+        use fab_elec_core::{mm, LayerId, LayerSet, Side};
         use fab_elec_design::engines;
-        let keepouts = case_keepouts(&ev, &design);
-        let (_, sets) = keepouts.iter().find(|(id, _)| *id == unit.id).expect("the board has its case keepouts");
-        let [(name, items)] = sets.as_slice() else { panic!("one light block on the board: {sets:?}") };
-        let [Item::Keepout(block)] = items.as_slice() else { panic!("the block is one keepout: {items:?}") };
+
+        let held = apply_case_keepouts(&ev, &design);
+        let held_board = held.unit(unit.id).unwrap().board.as_deref().unwrap();
+        let records = &held_board.keepouts;
+        let blocks: Vec<_> = records.iter().filter(|k| k.reason.starts_with("Light pipe block ")).collect();
+        let [block] = blocks.as_slice() else { panic!("the LEDs share one light block: {blocks:?}") };
         let leds: Vec<P> = mech.ports.iter().filter(|port| port.kind == fab_elec_parts::BodyPortKind::Light).map(|port| P::new(port.at[0], port.at[1])).collect();
-        assert!(leds.len() == 8 && leds.iter().all(|&at| block.area.contains(at)), "the block's keepout covers D1..D8: {name}");
-        let from = FeatureRef::Panel(format!("{}{name}", fab_elec_host::CASE_KEEPOUT));
-        let mut held = design.clone();
-        held.set_derived(unit.id, &from, items.clone()).expect("the keepout applies").expect("the board takes it");
-        let reserved = |design: &Design| {
-            let board = design.unit(unit.id).and_then(|u| u.board.as_deref()).expect("the demo has a board");
-            let id = board.keepouts.iter().find(|k| k.origin == Origin::Derived { from: from.clone() }).expect("the board holds the block's keepout").id;
-            engines::full(design).boards.iter().flat_map(|b| b.drc.iter())
-                .filter(|v| v.items.contains(&Sel::Item(unit.id, id))).map(|v| (v.items.clone(), v.message.clone())).collect::<Vec<_>>()
+        assert!(leds.len() == 8 && leds.iter().all(|&at| block.area.contains(at)), "the block's keepout covers D1..D8");
+        let top = LayerSet::of(&[LayerId::F_CU]);
+        let bottom = LayerSet::of(&[LayerId::B_CU]);
+        assert_eq!(block.layers, top, "the light block keeps the top side clear");
+        let roof = block.z.expect("the block has a band").1;
+        // Both holes hold the right edge. The two free corners on the left each get a
+        // presser and a pin, with one record for each support even after grouping by name.
+        let corners = [P::mm(2.5, 2.5), P::mm(2.5, 27.5)];
+        assert_eq!(mech.holes.len(), 2, "the demo's board has its two mounting holes");
+        let check_supports = |name: &str, points: &[P], layers, height, diameter| {
+            let supports: Vec<_> = records.iter().filter(|k| k.reason == name).collect();
+            assert_eq!(supports.len(), points.len(), "{name} count");
+            for &at in points {
+                let k = supports.iter().find(|k| k.area.bbox().center() == at).expect(name);
+                let bounds = k.area.bbox();
+                assert_eq!((bounds.width(), bounds.height()), (i64::from(diameter), i64::from(diameter)), "{name} footprint");
+                assert!(!k.area.contains(bounds.min), "{name} follows the round column");
+                assert_eq!(k.layers, layers, "{name} side");
+                assert_eq!(k.z, Some((0, height)), "{name} band");
+            }
         };
-        assert!(reserved(&held).is_empty(), "DRC spares the LEDs under the block: {:?}", reserved(&held));
+        check_supports("Corner presser", &corners, top, roof, mm(4.0));
+        check_supports("Rest pin", &corners, bottom, mm(4.6), mm(4.0));
+        for h in &mech.holes {
+            check_supports(&format!("Lid post {}", h.name), &[h.at], top, roof, mm(6.0));
+            check_supports(&format!("Standoff {}", h.name), &[h.at], bottom, mm(4.6), mm(8.0));
+        }
+
+        let reserved = |design: &Design, id| {
+            engines::full(design).boards.iter().flat_map(|b| b.drc.iter())
+                .filter(|v| v.items.contains(&Sel::Item(unit.id, id)))
+                .cloned().collect::<Vec<_>>()
+        };
+        let found = reserved(&held, block.id);
+        assert!(found.is_empty(), "DRC spares the LEDs under the block: {found:?}");
         let inputs = |design: &Design| {
             let unit = design.unit(unit.id).expect("the demo's board unit");
             let board = unit.board.as_deref().expect("the demo has a board");
             let inputs = board_inputs(&unit.name, board, &unit.circuit, &board.drills());
             (inputs.board.hash, inputs.bodies.hash)
         };
-        assert_eq!(inputs(&held), inputs(&design), "board(..) and its bodies are the same with the keepout");
-        let tall = board.placed.iter().max_by_key(|p| p.body_z.map(|(_, top)| top)).expect("the board has parts");
-        let by = block.area.bbox().center().sub(tall.at);
-        held.apply(&DesignOp::Board { unit: unit.id, op: BoardOp::Move { item: tall.id, by } }, true).expect("the tallest part moves");
-        let found = reserved(&held);
-        assert!(found.iter().any(|(items, _)| items.contains(&Sel::Item(unit.id, tall.id))),
-            "{} under the block reaches into its keepout: {found:?}", tall.path);
+        assert_eq!(inputs(&held), inputs(&design), "all the case keepouts leave board(..) and its bodies identical");
+        let tall = board.placed.iter().filter(|p| p.side == Side::Top).max_by_key(|p| p.body_z.map(|(_, top)| top)).expect("the board has top parts");
+        let presser = records.iter().find(|k| k.reason == "Corner presser" && k.area.contains(corners[0])).expect("a presser over the first free corner");
+        for target in [*block, presser] {
+            let mut moved = held.clone();
+            let by = target.area.bbox().center().sub(tall.at);
+            moved.apply(&DesignOp::Board { unit: unit.id, op: BoardOp::Move { item: tall.id, by } }, true).expect("the tallest part moves");
+            let found = reserved(&moved, target.id);
+            let hit = found.iter().find(|v| v.kind == CheckKind::Keepout && v.items.contains(&Sel::Item(unit.id, tall.id)))
+                .unwrap_or_else(|| panic!("{} in {} gives a keepout finding for both items: {found:?}", tall.path, target.reason));
+            if target.id == presser.id {
+                assert!(hit.message.contains(&presser.reason), "the finding should name {}: {}", presser.reason, hit.message);
+            }
+        }
     }
 
     /// The AI reads the plate's board facts as Splash values through the case language.

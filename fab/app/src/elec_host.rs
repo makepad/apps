@@ -6759,13 +6759,41 @@ test_t1()
             }
             V::Obj(Arc::new(makepad_model_script::lang::Obj { ident: 0, part: None, proto: None, fields, items: Vec::new(), children: Vec::new(), loc: None }))
         };
-        let three = V::Arr(vec![moved(lights[0], "A", 0.0, 0.0), moved(lights[0], "B", 2.2, 0.0), moved(lights[0], "C", 0.3, 4.0)]);
-        let flip = plan.plan(three).unwrap_or_else(|e| panic!("the plan is called on the three LEDs: {e:?}"));
+        let ports_at = |sites: &[(&str, f64, f64)]| V::Arr(sites.iter().map(|&(label, x, y)| moved(lights[0], label, x, y)).collect());
+        let three = [("A", 0.0, 0.0), ("B", 2.2, 0.0), ("C", 0.3, 4.0)];
+        let flip = plan.plan(ports_at(&three)).unwrap_or_else(|e| panic!("the plan is called on the three LEDs: {e:?}"));
         assert_eq!((flip.refused_pipes, flip.made_pipes), (3, 0), "the entire group loses its pipes");
         assert_eq!(flip.refused.len(), 1, "{name}: the three LEDs form one group that is refused: {:?}", flip.refused);
         assert!(["A and B", "B and A"].iter().any(|pair| flip.refused[0].contains(
             &format!("The light pipes of {pair} would leave less than two 0.4mm lines of lid between them"))),
             "{name}: the refusal is the generator's own: {:?}", flip.refused);
+
+        // Compare each named polygon relative to its LED in the board's own units.
+        let check_rooms = |answer: &PlanAnswer, sites: &[(&str, f64, f64)], hx: f64, hy: f64| {
+            let rooms: Vec<_> = answer.keepouts.iter().filter(|k| k.room).collect();
+            assert_eq!(rooms.len(), sites.len());
+            for &(led, x, y) in sites {
+                let room = rooms.iter().find(|k| k.name == format!("Light pipe room {led}")).expect("each LED has its room");
+                let centre = P::mm(x, y);
+                let offsets: Vec<_> = room.area.iter().map(|&[x, y]| P::mm(x, y).sub(centre)).collect();
+                assert_eq!(offsets, [P::mm(-hx, -hy), P::mm(hx, -hy), P::mm(hx, hy), P::mm(-hx, hy)], "{name}: room of {led}");
+            }
+        };
+        let horizontal = [("A", 10.0, 2.5), ("B", 12.2, 2.5), ("C", 14.4, 2.5)];
+        check_rooms(&flip, &three, 1.4, 1.0);
+        check_rooms(&plan.plan(ports_at(&horizontal)).unwrap(), &horizontal, 1.0, 1.4);
+
+        for (row, hx, hy) in [("x", 1.0, 1.4), ("y", 1.4, 1.0)] {
+            plan.call.args.iter_mut().find(|(key, _)| key == "spec").unwrap().1 = V::record(vec![("row", V::Id(row.into()))]);
+            for sites in [&three[..], &horizontal, &three[..1]] {
+                let answer = plan.plan(ports_at(sites)).unwrap();
+                check_rooms(&answer, sites, hx, hy);
+                if row == "x" {
+                    assert_eq!(answer.made_pipes as usize, sites.len());
+                    assert!(answer.refused.is_empty());
+                }
+            }
+        }
     }
 
     fn check_led_port_rooms(ev: &Evaluated, design: &Design, publication: &CaseKeepouts) {
@@ -7084,8 +7112,7 @@ test_t1()
 
     #[test]
     fn the_led_chaser_case_rooms_resolve_on_ledctl() {
-        let mut model = fab_model::FabModel::with_script("case", "case.cad.splash",
-            r#"use mod.model.*
+        let source = r#"use mod.model.*
 use mod.fab.*
 let case = enclosure(board("ledctl"), {pipes: {}})
 object(case.base, name: "Base")
@@ -7096,8 +7123,21 @@ for p in case.pipes {
     lid.push(p.pipe)
 }
 object(lid, name: "Lid")
-"#);
+"#;
+        let mut model = fab_model::FabModel::with_script("case", "case.cad.splash", source);
         model.set_env(script_env());
+        for row in ["@z", r#""x""#, "nil"] {
+            let invalid = source.replace("pipes: {}", &format!("pipes: {{row: {row}}}"));
+            let mut case = fab_model::FabModel::with_script("case", "case.cad.splash", &invalid);
+            case.set_env(model.env().clone());
+            let Err(error) = case.compile() else { panic!("the case accepted row: {row}") };
+            let mut location = error.message.splitn(4, ':');
+            assert_eq!(location.next(), Some("enclosure.splash"), "{error}");
+            for _ in 0..2 {
+                assert!(location.next().and_then(|n| n.parse::<u32>().ok()).is_some_and(|n| n > 0), "{error}");
+            }
+            assert_eq!(location.next().map(str::trim), Some("assertion failed: pipes.row must be @x or @y"));
+        }
         let mut evaluator = fab_model::eval::Evaluator::new(fab_plate::machine::Machine::dual_nozzle_350());
         let (_, ev) = model.evaluate(&mut evaluator, None).expect("the controller's piped lid builds");
         let design = design();

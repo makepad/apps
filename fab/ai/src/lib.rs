@@ -494,13 +494,15 @@ pub fn manifest() -> ServiceManifest {
 /// `elec_read` reads the design the editors show and the live bench; `elec_run` drives the bench
 /// as its transport does (never the design, no undo step); `elec_edit` edits the design as a
 /// person does in an editor, one undo step a call; `elec_export` writes files outside the
-/// project once the person approves the call. The board read stays `fab.board`
+/// project once the person approves the call. `elec_external` writes entries to the person's
+/// library with per-entry approval. The board read stays `fab.board`
 /// (`fab_elec_mech::read`).
-pub const ELEC_TOOLS: [(&str, &[ActionRisk], Risk); 4] = [
+pub const ELEC_TOOLS: [(&str, &[ActionRisk], Risk); 5] = [
     ("elec_read", &[ActionRisk::Read], Risk::Read),
     ("elec_run", &[ActionRisk::Run], Risk::Act),
     ("elec_edit", &[ActionRisk::Edit, ActionRisk::Preview], Risk::Act),
     ("elec_export", &[ActionRisk::External], Risk::Request),
+    ("elec_external", &[ActionRisk::Library], Risk::Request),
 ];
 
 /// The electronics tool that changes a document's text as typing in its code pane does: one
@@ -564,8 +566,9 @@ pub fn elec_action_help(def: &ActionDef) -> String {
 /// registered `ActionDef` shows up in the tool its risk maps to, with no edit here. A tool with
 /// no registered action (outside the app, which registers them) is left out. O(catalog).
 fn with_elec_tools(mut manifest: ServiceManifest) -> ServiceManifest {
-    const INTRO: [(&str, &str); 4] = [
+    const INTRO: [(&str, &str); 5] = [
         ("elec_read", "Read Fab Electronics: the design its editors show and the live bench. Read elec.design.read before an edit: the edit actions name parts by reference (R1) or path (mcu.boot_r). elec.check.list says what ERC and DRC find. elec.net.length gives routed track lengths and pair or group differences against their tolerances. After an edit, elec.sim.status with wait: <its seq> answers once the run has it, so a measurement after it reads the new circuit."),
+        ("elec_external", "Propose a dated offline price library entry with its source URL. The person reviews this individual entry in the BOM tab before it is written."),
         ("elec_export", "Write Fab Electronics' fabrication files (Gerber, drill, BOM, placement, the zip) and check each one read back against the board. The person approves the call first, and can change its arguments."),
         ("elec_run", "Drive Fab Electronics' bench as its transport does: play, pause and rate. It never changes the design and makes no undo step."),
         ("elec_edit", "Edit Fab Electronics as a person does in its editors: each call is one undo step, the edit shows where it lands, and a playing take re-renders with it. The answer's take says what the edit does to the run: state playing, held or none; effect retune, restart or none. An edit of the board, the circuit or the system answers once every check has run on it, and its checks say what it changed for them: the new findings, errors first, and how many are gone. When the project has requirements, an edit answers once they are judged on it too, with requirements: met as elec.req.list gives it, changed (each row whose status the edit moved: name, was, now, value, bound, why) and waiting (rows whose value waits for its producer to run again, with why). An edit that changes the person's requirements also answers requirements_changed: say each line to the person."),

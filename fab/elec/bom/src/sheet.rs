@@ -1,3 +1,4 @@
+use crate::prices::Sourcing;
 use fab_elec_cam::bom_export::{build_rows_with_paths, BomFormat, BomView, ResolvedBomOptions, SymbolScope};
 use fab_elec_cam::tables::{assembly_view, bom_from_board, bom_from_circuit};
 use fab_elec_circuit::{Circuit, Component};
@@ -38,8 +39,20 @@ pub struct BomSheet {
     pub lines: Vec<(usize, Option<usize>)>,
 }
 
+/// Purchasing data stays attached to its member even when a custom view merges unlike parts.
+#[derive(Clone, Debug)]
+pub struct Member {
+    pub path: String,
+    pub reference: String,
+    pub part: Sourcing,
+    pub footprint: String,
+    pub dnp: bool,
+    pub assembly_class: Option<String>,
+}
+
 #[derive(Debug)]
 pub struct BomRow {
+    pub members: Vec<Member>,
     pub cells: Vec<String>,
     pub refs: Vec<String>,
     pub paths: Vec<String>,
@@ -119,9 +132,14 @@ pub fn sheet(design: &Design, unit: BoardId, view: &SheetView) -> Result<BomShee
         let mut comps = Vec::new();
         let mut inherited = BTreeSet::new();
         let mut dnp = true;
+        let mut members = Vec::with_capacity(built.paths.len());
         for path in &built.paths {
             let item = items[path.as_str()];
             dnp &= item.attributes.dnp;
+            let field = |k| item.fields.get(k).cloned().unwrap_or_default();
+            members.push(Member { path: path.clone(), reference: item.reference.clone(), dnp: item.attributes.dnp,
+                part: Sourcing { mpn: field("mpn"), supplier: field("supplier"), supplier_part: field("supplier_part") },
+                footprint: item.footprint.clone(), assembly_class: item.fields.get("assembly_class").filter(|v| !v.is_empty()).cloned() });
             for (field, check) in [("mpn", "no MPN"), ("supplier_part", "no supplier part")] {
                 if item.fields.get(field).is_none_or(|v| v.trim().is_empty()) { checks.insert(check); }
             }
@@ -152,7 +170,7 @@ pub fn sheet(design: &Design, unit: BoardId, view: &SheetView) -> Result<BomShee
             Alternate { number, mpn, supplier, supplier_part, note, ai, key: line_key(&unit.name, &paths),
                 refs: parts.iter().map(|(_, r, _)| r.clone()).collect(), comps: parts.into_iter().map(|(c, _, _)| c).collect(), read_only: None }
         }).collect();
-        BomRow { alternates, read_only: None, cells: built.row.cells, refs: built.row.refs, qty: built.paths.len(), paths: built.paths,
+        BomRow { members, alternates, read_only: None, cells: built.row.cells, refs: built.row.refs, qty: built.paths.len(), paths: built.paths,
             comps, dnp, key, checks, fields, inherited }
     }).collect();
     let mut lines = Vec::new();

@@ -80,11 +80,11 @@ pub fn assembly_view() -> BomView {
         ("Value", "Value", true), ("Footprint", "Footprint", true), ("mpn", "MPN", true),
         ("supplier", "Supplier", false), ("supplier_part", "Supplier part", true),
         ("Description", "Description", false), ("${DNP}", "DNP", true),
-        (LCSC_PART, "LCSC Part #", true),
+        (LCSC_PART, "LCSC Part #", true), (SUPPLIER_KEY, "Supplier key", true),
     ];
     BomView {
         fields: columns.into_iter().map(|(name, label, group_by)| BomField {
-            name: name.into(), label: label.into(), group_by, show: name != LCSC_PART,
+            name: name.into(), label: label.into(), group_by, show: !matches!(name, LCSC_PART | SUPPLIER_KEY),
         }).collect(),
         sort_field: "Reference".into(), filter_scope: FilterScope::Visible, ..BomView::default()
     }
@@ -92,6 +92,7 @@ pub fn assembly_view() -> BomView {
 
 pub(crate) const ASSEMBLY_REFS: &str = "${ASSEMBLY_REFS}";
 pub(crate) const LCSC_PART: &str = "${LCSC_PART}";
+pub(crate) const SUPPLIER_KEY: &str = "${SUPPLIER_KEY}";
 pub(crate) const PLACED_FOOTPRINT: &str = "${PLACED_FOOTPRINT}";
 
 const BOM_COLUMN_ALIASES: &[(&[&str], &str)] = &[
@@ -170,7 +171,7 @@ fn merged_fields(comp: &Component) -> BTreeMap<String, String> {
 
 /// Resolve the LCSC number once so the displayed column and the group key cannot disagree.
 pub(crate) fn lcsc_number(fields: &BTreeMap<String, String>) -> &str {
-    if fields.get("supplier").is_some_and(|supplier| supplier.eq_ignore_ascii_case("lcsc")) {
+    if fields.get("supplier").is_some_and(|supplier| supplier.trim().eq_ignore_ascii_case("lcsc")) {
         return fields.get("supplier_part").map_or("", String::as_str);
     }
     fields.iter().find(|(name, _)| name.eq_ignore_ascii_case("lcsc")).map_or("", |(_, value)| value.as_str())

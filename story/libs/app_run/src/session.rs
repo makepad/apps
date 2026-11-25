@@ -142,12 +142,21 @@ impl Session {
         let log = Arc::new(Mutex::new(String::new()));
         let stdout = child.stdout.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>);
         let stderr = child.stderr.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>);
-        for pipe in [stdout, stderr].into_iter().flatten() {
+        let pid = child.id();
+        let (started, socket) = std::sync::mpsc::channel();
+        for (pipe, mut started) in [(stdout, None), (stderr, Some(started))] {
+            let Some(pipe) = pipe else { continue };
             let (log, file) = (log.clone(), file.clone());
             // One reader per pipe for the child's lifetime; it ends at EOF.
             std::thread::spawn(move || {
                 for line in BufReader::new(pipe).lines().map_while(Result::ok) {
                     let _ = writeln!(file.lock().unwrap(), "{line}");
+                    if let Some(tx) = &started {
+                        if let Some(path) = parse_startup(&line, pid) {
+                            let _ = tx.send(path);
+                            started = None;
+                        }
+                    }
                     let mut log = log.lock().unwrap();
                     log.push_str(&line);
                     log.push('\n');
@@ -163,12 +172,10 @@ impl Session {
         }
         let watchdog = spawn_watchdog(child.id());
         let mut session = Session { child, watchdog, remote: Remote::new(), log, output: spec.output, closed: false };
-        let pid = session.child.id();
         let deadline = Instant::now() + Duration::from_secs(90);
         loop {
-            let socket = session.log.lock().unwrap().lines().find_map(|line| parse_startup(line, pid));
-            if let Some(socket) = socket {
-                session.remote.connect(&socket)?;
+            if let Ok(path) = socket.try_recv() {
+                session.remote.connect(&path)?;
                 break;
             }
             if !session.alive() {

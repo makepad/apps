@@ -77,16 +77,11 @@ impl Remote {
     }
 }
 
-/// `[makepad-remote] pid=PID app=APP socket=PATH` of our child: the socket (the rest of the
-/// line, so a path may hold spaces).
+/// The socket from our child's startup line.
 pub fn parse_startup(line: &str, pid: u32) -> Option<String> {
-    let rest = line.strip_prefix("[makepad-remote] pid=")?;
-    let (actual, rest) = rest.split_once(' ')?;
-    if actual.parse::<u32>().ok()? != pid {
-        return None;
-    }
-    let socket = rest.split_once(" socket=")?.1.trim();
-    (!socket.is_empty()).then(|| socket.to_string())
+    let (actual, _, socket) = makepad_remote::parse_startup_line(line)?;
+    if actual != pid { return None; }
+    socket.into_os_string().into_string().ok()
 }
 
 /// A number field of a JSON object as f64 (ints and floats).

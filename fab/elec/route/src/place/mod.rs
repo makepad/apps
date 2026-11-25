@@ -13,7 +13,7 @@ mod seed;
 
 pub use cluster::{clusters, identical_instances, Clusters, Instance, Pull};
 pub use cost::{Cost, CostTerms};
-pub use free::Free;
+pub use free::{rooms_overlap, Free};
 pub use fab_elec_board::edge_parts_of as edge_parts;
 pub use legal::{legalise, LegalOpts, LegalReport};
 pub use problem::{BodyShape, Movable, Obstacle, PNet, PinRef, PlaceProblem, Pose};

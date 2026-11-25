@@ -533,7 +533,7 @@ fn place_job_brings_parts_onto_legal_spots_and_cancels() {
     handle.request(RouteRequest::Base(base.clone())).unwrap();
     let mut job = PlaceJob {
         job: JobId(1), unit: base.unit, scope: add.iter().map(|p| p.comp).collect(), mode: PlaceMode::Place, held: 0,
-        add: add.clone(), circuit: unit.circuit.clone(),
+        rooms: Vec::new(), add: add.clone(), circuit: unit.circuit.clone(),
     };
     handle.request(RouteRequest::Place(job.clone())).unwrap();
     let (stream, statuses) = job_stream(&handle, &wakes, job.job);
@@ -580,7 +580,9 @@ fn place_job_brings_parts_onto_legal_spots_and_cancels() {
 /// tracks to its expander.
 #[test]
 fn placing_a_part_again_rips_only_the_copper_it_needs() {
-    use fab_elec_board::Origin;
+    use fab_elec_board::{BoardKeepout, CarriedKeepout, Origin, PortRoom};
+    use fab_elec_core::{BBox, FeatureRef, LayerSet, PolySet, Side};
+    use fab_elec_parts::Forbid;
     use fab_elec_route::{PlaceJob, PlaceMode};
     use std::collections::BTreeSet;
     let sources = fab_elec_fixtures::docs("handheld").expect("handheld is a stock project");
@@ -588,7 +590,7 @@ fn placing_a_part_again_rips_only_the_copper_it_needs() {
         .unwrap_or_else(|diags| panic!("handheld evaluates: {diags:?}")).design;
     let unit = design.units.iter().find(|u| u.board.as_ref().is_some_and(|b| !b.placed.is_empty()))
         .expect("fixture setup: handheld has a placed board");
-    let board = unit.board.clone().expect("a board");
+    let mut board = unit.board.clone().expect("a board");
     let mcu = board.placed.iter().find(|p| p.refdes == "U1").expect("fixture setup: handheld's U1").clone();
     let unlocked = |locked: bool, origin: &Origin| !locked && matches!(origin, Origin::Solved { .. } | Origin::Authored);
     let nets: BTreeSet<_> = mcu.pad_nets.iter().flatten().copied().collect();
@@ -599,6 +601,20 @@ fn placing_a_part_again_rips_only_the_copper_it_needs() {
     let hand_anchored = board.tracks.iter().filter(|t| !t.locked && matches!(t.origin, Origin::Authored)).filter(at_mcu).count();
     assert!(!anchored.is_empty() && hand_anchored > 0, "fixture setup: router and hand-drawn tracks reach U1's pads");
 
+    // A small band at the MCU's centre must follow it through the worker's copper retries.
+    let from = FeatureRef::Generated("Cover at U1".into());
+    let port = PortRoom { comp: mcu.comp, room: None, keepout: Some(CarriedKeepout {
+        from: from.clone(), area: PolySet::rect(BBox::new(P::mm(-0.05, 0.0), P::mm(0.1, 0.08))),
+        band: (mm(1.0), mm(2.0)), side: Side::Top,
+    }) };
+    let published = port.placed(mcu.at).keepout.unwrap();
+    let scratch = Arc::make_mut(&mut board);
+    let cover = scratch.alloc_id();
+    scratch.keepouts.push(BoardKeepout {
+        id: cover, area: published.area, layers: LayerSet::one(LayerId::F_CU.on(published.side)), forbid: Forbid::FOOTPRINTS,
+        reason: "Cover".into(), origin: Origin::Derived { from }, z: Some(published.band),
+    });
+    scratch.reindex();
     let base = base_of(board.clone());
     let (wake, wakes) = mpsc::channel();
     let (handle, inbox) = route_channel(move || {
@@ -608,11 +624,20 @@ fn placing_a_part_again_rips_only_the_copper_it_needs() {
     let worker = thread::spawn(move || worker.run());
     handle.request(RouteRequest::Base(base.clone())).unwrap();
     let job = PlaceJob {
-        job: JobId(1), unit: base.unit, scope: vec![mcu.comp], mode: PlaceMode::Place, held: 0, add: Vec::new(), circuit: unit.circuit.clone(),
+        job: JobId(1), unit: base.unit, scope: vec![mcu.comp], mode: PlaceMode::Place, held: 0, rooms: vec![port], add: Vec::new(), circuit: unit.circuit.clone(),
     };
     handle.request(RouteRequest::Place(job.clone())).unwrap();
     let (stream, _) = job_stream(&handle, &wakes, job.job);
     let last = stream.last().expect("a job ends with its final proposal");
+    for proposal in &stream {
+        let checked = &proposal.checked.as_ref().expect("a place proposal applies").board;
+        let owner = checked.placed_of(mcu.comp).unwrap();
+        let source = board.keepouts.iter().find(|k| k.id == cover).unwrap();
+        let actual = checked.keepouts.iter().find(|k| k.id == cover).unwrap();
+        assert_eq!(actual.area, source.area.translated(owner.at.sub(mcu.at)), "the worker checks the cover at the offered MCU pose");
+        assert_eq!(actual.layers, source.layers);
+        assert_eq!(actual.z, source.z);
+    }
     let checked = last.checked.as_ref().expect("a place proposal applies");
     let had = drc(&base.board, &base.conn, &base.rules, &base.fills, None).violations;
     let new: Vec<_> = new_or_worse(&had, &FindingNets::of(&base.board, &base.conn), &checked.violations, &FindingNets::of(&checked.board, &checked.conn))

@@ -32,7 +32,7 @@
 //! its new scope, recording length and stimulus for the next lowering.
 
 use fab::api::NoticeView;
-use fab_elec_board::{Board, BoardOp, Item, ItemKind, PortRoom, ZoneFill};
+use fab_elec_board::{Board, BoardOp, CarriedKeepout, Item, ItemKind, PortRoom, ZoneFill};
 use fab_elec_core::{BoardId, CompRef, FeatureRef, ItemId, Sel, Xform3, P};
 use fab_elec_design::{By, Design, DesignOp, FocusKind};
 use fab_elec_route::GestureKind;
@@ -436,8 +436,17 @@ struct CaseKeepouts {
     rooms: Vec<PortRoom>,
 }
 
-/// Build a complete publication per board on the pool. Board keepouts are grouped by name,
-/// and each port's records by component and port index across printed and excluded parts.
+/// Fixed records share a set by name. A resolved port key has no slash. Escape leading
+/// @ in fixed names so even a fixed name spelling a port's whole key remains distinct.
+fn case_set(name: &str, port: Option<&str>) -> String {
+    match port {
+        Some(key) => format!("@{key}/{name}"),
+        None if name.starts_with('@') => format!("@{name}"),
+        None => name.into(),
+    }
+}
+
+/// Build a complete publication per board across printed and excluded parts.
 fn case_keepouts(ev: &Evaluated, design: &Design) -> Vec<CaseKeepouts> {
     let records: Vec<&fab_plate::Keepout> = ev.plate.parts.iter().chain(ev.plate.excluded.iter().map(|x| &x.part))
         .flat_map(|part| &part.keepouts).collect();
@@ -454,32 +463,35 @@ fn case_keepouts(ev: &Evaluated, design: &Design) -> Vec<CaseKeepouts> {
                 fab_plate::KeepoutSide::Bottom => fab_elec_core::Side::Bottom,
             };
             let item = case_keepout(&record.name, &record.area, side, record.z);
-            if let Some(key) = record.feature.as_deref() {
+            let port = record.feature.as_deref().and_then(|key| {
                 let port = match fab_elec_mech::keys::feature_of_key(key) {
-                    Some(FeatureRef::Port(c, index)) if c.board == unit.id => placed.get(&c.comp).map(|&part| (part, index)),
+                    Some(FeatureRef::Port(c, index)) if c.board == unit.id => placed.get(&c.comp).map(|&part| (part, index, key)),
                     _ => None,
                 };
-                if let Some((part, index)) = port {
-                    let (_, port) = ports.entry((part.comp, index)).or_insert_with(|| (part, PortRoom { comp: part.comp, room: None, keepout: None }));
-                    let Item::Keepout(k) = &item else { unreachable!() };
-                    if record.room {
-                        port.room = Some(k.area.clone());
-                    } else {
-                        port.keepout = k.z.map(|band| (k.area.clone(), band, side));
-                    }
-                } else if missing.insert((&record.name, key)) {
+                if port.is_none() && missing.insert((&record.name, key)) {
                     // The case was built round a part the board no longer places there: no room
                     // to carry, but the solid it printed still stands in the board's space.
                     log!("electronics: case record '{}' on '{}' names no placed port '{}': no room is carried for it", record.name, unit.name, key);
                 }
-                if record.room { continue }
+                port
+            });
+            let key = port.map(|(_, _, key)| key);
+            let port = port.map(|(part, index, _)| &mut ports.entry((part.comp, index))
+                .or_insert_with(|| (part, PortRoom { comp: part.comp, room: None, keepout: None })).1);
+            let Item::Keepout(k) = &item else { unreachable!() };
+            if record.room {
+                if let Some(port) = port { port.room = Some(k.area.clone()); }
+                continue;
             }
-            let set = sets.entry(record.name.clone()).or_default();
-            if !set.contains(&item) {
-                set.push(item);
+            let name = case_set(&record.name, key);
+            if let Some(port) = port {
+                let from = FeatureRef::Panel(format!("{}{name}", fab_elec_host::CASE_KEEPOUT));
+                port.keepout = k.z.map(|band| CarriedKeepout { from, area: k.area.clone(), band, side });
             }
+            let set = sets.entry(name).or_default();
+            if !set.contains(&item) { set.push(item); }
         }
-        let rooms = ports.into_values().map(|(p, port)| port.in_part_frame(p.at, p.rot, p.side)).collect();
+        let rooms = ports.into_values().map(|(p, port)| port.relative_to(p.at)).collect();
         Some(CaseKeepouts { unit: unit.id, generation: board.generation, sets: sets.into_iter().collect(), rooms })
     }).collect()
 }
@@ -6513,7 +6525,10 @@ test_t1()
         let mut held = design.clone();
         for CaseKeepouts { unit, sets, .. } in publications {
             for (name, items) in sets {
-                assert!(items.iter().all(|i| matches!(i, Item::Keepout(k) if k.reason == name)), "the set is named for its keepouts");
+                let key = name.strip_prefix("@elec:port:").and_then(|s| s.split_once('/'));
+                assert!(items.iter().all(|i| matches!(i, Item::Keepout(k) if key.map_or_else(
+                    || case_set(&k.reason, None) == name, |(_, reason)| k.reason == reason))),
+                    "each keepout keeps its record name as its reason");
                 let from = FeatureRef::Panel(format!("{}{name}", fab_elec_host::CASE_KEEPOUT));
                 held.set_derived(unit, &from, items).expect("the keepouts apply").expect("the board takes the set");
             }
@@ -6530,6 +6545,14 @@ test_t1()
         assert_eq!(publication.rooms.len(), 8, "one port room per LED on {}", unit.name);
         assert!(publication.rooms.iter().all(|r| r.room.is_some() && r.keepout.is_some()), "each LED carries both records");
         let mut owners = HashSet::new();
+        // Republish the same board-axis records with each LED turned a quarter turn.
+        let mut turned = design.clone();
+        let turned_unit = turned.units.iter_mut().find(|u| u.id == unit.id).unwrap();
+        for p in &mut Arc::make_mut(turned_unit.board.as_mut().unwrap()).placed {
+            if publication.rooms.iter().any(|port| port.comp == p.comp) { p.rot = p.rot.add(Angle::QUARTER); }
+        }
+        let turned = case_keepouts(ev, &turned).into_iter().find(|p| p.unit == unit.id).unwrap();
+        assert_eq!(turned.rooms, publication.rooms, "a quarter turn preserves each port's board orientation");
         let by = P::mm(3.0, -2.0);
         for record in ev.plate.parts.iter().chain(ev.plate.excluded.iter().map(|x| &x.part)).flat_map(|p| &p.keepouts)
             .filter(|k| k.board == unit.name) {
@@ -6540,26 +6563,124 @@ test_t1()
             owners.insert(part.comp);
             let port = publication.rooms.iter().find(|r| r.comp == part.comp).expect(key);
             let area = PolySet::from_ring_nonzero(record.area.iter().map(|p| P::mm(p[0], p[1])).collect());
-            let turned = area.rotated_about(part.at, Angle::QUARTER).translated(by);
+            let moved = area.translated(by);
             for (placed, expected) in [
-                (port.placed(part.at, part.rot, part.side), area),
-                (port.placed(part.at.add(by), part.rot.add(Angle::QUARTER), part.side), turned),
+                (port.placed(part.at), area),
+                (port.placed(part.at.add(by)), moved),
             ] {
                 if record.room {
                     assert_eq!(placed.room, Some(expected), "{} follows its LED", record.name);
                 } else {
                     let side = match record.side { fab_plate::KeepoutSide::Top => Side::Top, fab_plate::KeepoutSide::Bottom => Side::Bottom };
-                    assert_eq!(placed.keepout, Some((expected, (mm(record.z[0]), mm(record.z[1])), side)), "{} follows its LED", record.name);
+                    assert_eq!(placed.keepout, Some(CarriedKeepout {
+                        from: FeatureRef::Panel(format!("{}{}", fab_elec_host::CASE_KEEPOUT, case_set(&record.name, Some(key)))),
+                        area: expected, band: (mm(record.z[0]), mm(record.z[1])), side,
+                    }), "{} follows its LED and identifies its derived set", record.name);
                 }
             }
         }
         assert_eq!(owners.len(), 8, "the records resolve to eight distinct placed LEDs");
     }
 
+    /// Run the ordinary worker and its proposal checks, serially for the comparison.
+    fn run_place_trial(base: fab_elec_route::Base, job: fab_elec_route::PlaceJob) -> fab_elec_route::RouteProposal {
+        use fab_elec_route::{route_channel, RouteEvent, RouteRequest, RouteWorker, Spawn};
+        struct Serial;
+        impl Spawn for Serial {
+            fn spawn(&self, task: Box<dyn FnOnce() + Send>) { task(); }
+        }
+        let (wake, wakes) = std::sync::mpsc::channel();
+        let (handle, inbox) = route_channel(move || { let _ = wake.send(()); });
+        let worker = std::thread::spawn(move || RouteWorker::new(inbox, Arc::new(Serial)).run());
+        handle.request(RouteRequest::Base(base)).unwrap();
+        handle.request(RouteRequest::Place(job)).unwrap();
+        let last = loop {
+            wakes.recv().unwrap();
+            if let Some(RouteEvent::Proposal(p)) = handle.try_recv() {
+                if p.last { break p }
+            }
+        };
+        drop(handle);
+        worker.join().unwrap();
+        last
+    }
+
+    fn compare_room_placements(empty: &Design, base: &fab_elec_route::Base, job: &fab_elec_route::PlaceJob,
+        model: &mut fab_model::FabModel, evaluator: &mut fab_model::eval::Evaluator) {
+        fn pairs(board: &Board, ports: &[PortRoom]) -> Vec<String> {
+            let rooms: Vec<_> = ports.iter().filter_map(|port| {
+                let p = board.placed_of(port.comp).expect("the proposal places the port owner");
+                Some((&p.refdes, port.placed(p.at).room?))
+            }).collect();
+            let mut pairs = Vec::new();
+            for (i, (a, area)) in rooms.iter().enumerate() {
+                for (b, other) in &rooms[..i] {
+                    if fab_elec_route::place::rooms_overlap(area, other) { pairs.push(format!("{b}/{a}")); }
+                }
+            }
+            pairs
+        }
+        for enabled in [false, true] {
+            let mut trial = job.clone();
+            if !enabled { trial.rooms.clear(); }
+            let proposal = run_place_trial(base.clone(), trial.clone());
+            let checked = &proposal.checked.as_ref().expect("the worker checked the placement").board;
+            for port in &trial.rooms {
+                let p = checked.placed_of(port.comp).unwrap();
+                let carried = port.placed(p.at).keepout.unwrap();
+                let source = fab_elec_board::Origin::Derived { from: carried.from };
+                let mut members = checked.keepouts.iter().filter(|k| k.origin == source);
+                let member = members.next().expect("the checked board carries the port's keepout");
+                assert!(members.next().is_none(), "one checked keepout for this source");
+                assert_eq!(member.area, carried.area);
+                assert_eq!(member.z, Some(carried.band));
+                assert_eq!(member.layers, fab_elec_core::LayerSet::one(fab_elec_core::LayerId::F_CU.on(carried.side)));
+            }
+            let metrics = proposal.metrics.place.as_ref().unwrap();
+            let mut placed = empty.clone();
+            Arc::make_mut(placed.units[0].board.as_mut().unwrap()).apply_all(&proposal.ops).unwrap();
+            let board = placed.units[0].board.as_ref().unwrap();
+            let name = &placed.units[0].name;
+            for port in &job.rooms {
+                if let Some(p) = board.placed_of(port.comp) {
+                    eprintln!("{name} rooms={enabled} {} at=({:.6}, {:.6}) mm rot={} side={:?}",
+                        p.refdes, fab_elec_core::to_mm(p.at.x), fab_elec_core::to_mm(p.at.y), p.rot.degrees(), p.side);
+                }
+            }
+            let carried_pairs = pairs(board, &job.rooms);
+            let snapshot = placed.clone();
+            model.set_env(LazyBoards::env(Arc::new(LazyBoards::new(move || snapshot.clone()))));
+            let (_, ev) = model.evaluate(evaluator, None).expect("rebuild the case on the proposed poses");
+            let published = case_keepouts(&ev, &placed);
+            let rebuilt_pairs = pairs(board, &published[0].rooms);
+            let rebuilt = apply_case_keepouts(published, &placed);
+            let checks = fab_elec_design::engines::full(&rebuilt);
+            let case_ids: BTreeSet<_> = rebuilt.units[0].board.as_ref().unwrap().keepouts.iter()
+                .filter(|k| matches!(&k.origin, fab_elec_board::Origin::Derived { from: FeatureRef::Panel(s) } if s.starts_with(fab_elec_host::CASE_KEEPOUT)))
+                .map(|k| Sel::Item(base.unit, k.id)).collect();
+            let conflicts = checks.boards.iter().flat_map(|b| b.drc.iter()).filter(|v|
+                v.kind == fab_elec_circuit::CheckKind::Keepout && v.items.iter().any(|item| case_ids.contains(item)))
+                .map(|v| v.message.as_str()).collect::<Vec<_>>();
+            eprintln!("{name} rooms={enabled} carried_pairs={carried_pairs:?} rebuilt_pairs={rebuilt_pairs:?} pipes={} case_keepout_conflicts={} {conflicts:?} unplaced={:?} weighted_hpwl_mm={:.6} verified={}",
+                case_pipes(&ev, name).len(), conflicts.len(), metrics.no_room, metrics.wirelength as f64 / 1e6, proposal.verified);
+        }
+    }
+
     #[test]
     fn the_led_chaser_case_rooms_resolve_on_ledctl() {
         let mut model = fab_model::FabModel::with_script("case", "case.cad.splash",
-            "use mod.model.*\nuse mod.fab.*\nlet case = enclosure(board(\"ledctl\"), {pipes: {}})\nobject(case.lid, name: \"Lid\")\n");
+            r#"use mod.model.*
+use mod.fab.*
+let case = enclosure(board("ledctl"), {pipes: {}})
+object(case.base, name: "Base")
+let lid = [case.lid]
+let clear = Material{albedo: [0.9 0.92 0.9] name: "Clear"}
+for p in case.pipes {
+    mod.model.fill(p.pipe, clear)
+    lid.push(p.pipe)
+}
+object(lid, name: "Lid")
+"#);
         model.set_env(script_env());
         let mut evaluator = fab_model::eval::Evaluator::new(fab_plate::machine::Machine::dual_nozzle_350());
         let (_, ev) = model.evaluate(&mut evaluator, None).expect("the controller's piped lid builds");
@@ -6567,6 +6688,73 @@ test_t1()
         let publications = case_keepouts(&ev, &design);
         let [publication] = publications.as_slice() else { panic!("one publication for the controller") };
         check_led_port_rooms(&ev, &design, publication);
+        let expected = publication.rooms.clone();
+        // A later board can lose a port while its printed block still stands.
+        let missing = expected[0].comp;
+        let mut later = design.clone();
+        let board = Arc::make_mut(later.units[0].board.as_mut().unwrap());
+        board.placed.retain(|p| p.comp != missing);
+        board.reindex();
+        let later = case_keepouts(&ev, &later);
+        assert_eq!(later[0].rooms.len(), 7);
+        assert!(later[0].rooms.iter().all(|p| p.comp != missing));
+        let old = expected[0].keepout.as_ref().unwrap();
+        let mut fixed_sets = publication.sets.clone();
+        let (key, items) = fixed_sets.iter_mut().find(|(key, _)| old.from == FeatureRef::Panel(format!("{}{key}", fab_elec_host::CASE_KEEPOUT))).unwrap();
+        let [Item::Keepout(k)] = items.as_slice() else { panic!("one block per port") };
+        *key = case_set(&k.reason, None);
+        fixed_sets.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(later[0].sets, fixed_sets, "the missing port's block becomes a fixed set with the same reason and area");
+
+        // Repeat the publication with a common display name for every solid. The fixed
+        // records share one set, and the eight port features still have eight other sets.
+        let mut same_name = ev;
+        for part in same_name.plate.parts.iter_mut().chain(same_name.plate.excluded.iter_mut().map(|x| &mut x.part)) {
+            for k in part.keepouts.iter_mut().filter(|k| !k.room) { k.name = "Cover".into(); }
+        }
+        let published = case_keepouts(&same_name, &design);
+        let sets = &published[0].sets;
+        assert_eq!(sets.len(), 9);
+        assert!(sets.iter().any(|(key, _)| key == "Cover"));
+        assert!(sets.iter().flat_map(|(_, items)| items).all(|i| matches!(i, Item::Keepout(k) if k.reason == "Cover")));
+        assert_eq!(published[0].rooms.iter().map(|p| &p.keepout.as_ref().unwrap().from).collect::<BTreeSet<_>>().len(), 8);
+
+        // Both trials bring every footprint through the host's ordinary tray path.
+        // Use the same published sets on each empty board, including the old LED blocks.
+        let mut empty = design.clone();
+        let board = Arc::make_mut(empty.units[0].board.as_mut().unwrap());
+        board.placed.clear();
+        board.tracks.clear();
+        board.vias.clear();
+        board.reindex();
+        let mut engine = Engine::new(empty.clone(), Arc::new(Factories::new()), Arc::default(), Arc::default(), "place".into()).with_app_tools();
+        let mailbox = fab_elec_host::Mailbox::default();
+        // A job may already be waiting when the publication reaches the strand.
+        mailbox.push(Cmd::Invoke {
+            tool: "elec.place".into(), args: vec![("mode".into(), "@place".into()), ("all".into(), "true".into()), ("panel".into(), "@free".into())],
+            by: By::Person, preview: false, ticket: fab_elec_host::Ticket(1),
+        });
+        let evaluated = publication.generation;
+        for CaseKeepouts { unit, generation, sets, rooms } in publications {
+            mailbox.push(Cmd::CaseKeepouts { unit, generation, sets, rooms });
+        }
+        loop {
+            let step = engine.step(mailbox.take(), &mut |_| {});
+            assert!(step.rejected.is_empty(), "the place job starts: {:?}", step.rejected);
+            if let [start] = step.routes.as_slice() {
+                let fab_elec_host::Job::Place(job) = &start.job else { panic!("a place job") };
+                assert_ne!(start.base.board.generation, evaluated, "applying the sets advanced the board");
+                assert_eq!(job.rooms, expected, "the job carries all eight rooms with their block geometry and set names");
+                assert_eq!(job.rooms.iter().map(|p| &p.keepout.as_ref().unwrap().from).collect::<BTreeSet<_>>().len(), 8);
+                assert!(start.base.board.placed.is_empty());
+                assert_eq!(job.add.len(), design.units[0].board.as_ref().unwrap().placed.len());
+                compare_room_placements(&empty, &start.base, job, &mut model, &mut evaluator);
+                break;
+            }
+            assert!(!step.fills.is_empty() || !step.checks.is_empty(), "the job can only be waiting for its committed base");
+            for fill in step.fills { mailbox.result(fill.run()); }
+            for check in step.checks { mailbox.result(check.run()); }
+        }
     }
 
     /// Why: the user's end goal for the suite is the LED chaser's board in a printed enclosure

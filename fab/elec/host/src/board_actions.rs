@@ -169,7 +169,7 @@ fn place_job(design: &Design, unit: &Unit, named: Vec<CompId>, all: bool, hold_p
         )));
     }
     Ok(Plan::Job(Job::Place(PlaceJob {
-        job: JobId(0), unit: unit.id, scope: scope.into_iter().collect(), mode: PlaceMode::Place, held, add, circuit: unit.circuit.clone(),
+        job: JobId(0), unit: unit.id, scope: scope.into_iter().collect(), mode: PlaceMode::Place, held, rooms: Vec::new(), add, circuit: unit.circuit.clone(),
     })))
 }
 

@@ -3,7 +3,7 @@
 
 use super::free::Free;
 use super::{BodyShape, PlaceProblem, Pose};
-use fab_elec_board::Board;
+use fab_elec_board::{Board, PortRoom};
 use fab_elec_core::{CompId, Nm};
 use std::collections::BTreeSet;
 
@@ -17,11 +17,13 @@ pub struct LegalOpts {
     /// Parts fixed to an edge beyond the board's own (`Board::edge_parts`): their bodies may
     /// overhang the outline.
     pub edge: Vec<CompId>,
+    /// Port geometry relative to its owner's position in board axes.
+    pub rooms: Vec<PortRoom>,
 }
 
 impl Default for LegalOpts {
     fn default() -> Self {
-        Self { grid: 50_000, pin: Vec::new(), edge: Vec::new() }
+        Self { grid: 50_000, pin: Vec::new(), edge: Vec::new(), rooms: Vec::new() }
     }
 }
 
@@ -50,7 +52,7 @@ pub fn legalise(board: &Board, problem: &PlaceProblem, poses: &mut [Pose], opts:
     let moving: BTreeSet<_> = problem.movables.iter().map(|m| m.item).collect();
     let edge = problem.movables.iter().filter(|m| opts.edge.contains(&m.comp) || board.edge_parts.contains(&m.comp))
         .map(|m| m.item).collect();
-    let mut free = Free::new(board, &moving, edge);
+    let mut free = Free::with_rooms(board, &moving, edge, &opts.rooms);
     let area = |i: usize| match &problem.movables[i].shape {
         BodyShape::Courtyard(c) => c.area(),
         BodyShape::Bounds(b) => b.width() as f64 * b.height() as f64,

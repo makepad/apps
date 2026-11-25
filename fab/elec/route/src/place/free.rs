@@ -1,17 +1,33 @@
 //! The nearest legal spot for one part, against what stays put and what is placed so far.
-//! Legal is the board's own definition: `PlacementIndex::pose_conflicts` (as DRC) and `Region`.
+//! The board's placement checks apply to bodies. Port rooms meet only other parts' rooms.
 
 use super::Pose;
-use fab_elec_board::placement::{body_at, exact_box, hole_cores, pads_box, PlacementIndex, Region};
-use fab_elec_board::{resolve_rules, Board, Placed};
+use fab_elec_board::placement::{body_at, exact_box, hole_cores, pads_box, Conflict, PlacementIndex, Region};
+use fab_elec_board::{resolve_rules, Board, Placed, PortRoom};
 use fab_elec_circuit::Edge;
-use fab_elec_core::{BBox, ItemId, Nm, P};
-use std::collections::BTreeSet;
+use fab_elec_core::{BBox, ItemId, Nm, PolySet, P};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// The generator allows an intersection up to 0.001 mm wide on either axis.
+/// Test each connected intersection so gaps and holes between rooms stay free.
+pub fn rooms_overlap(a: &PolySet, b: &PolySet) -> bool {
+    const TOL: i64 = 1_000;
+    let wide = |bounds: BBox| bounds.width() > TOL && bounds.height() > TOL;
+    let (aa, bb) = (a.bbox(), b.bbox());
+    let common = BBox {
+        min: P::new(aa.min.x.max(bb.min.x), aa.min.y.max(bb.min.y)),
+        max: P::new(aa.max.x.min(bb.max.x), aa.max.y.min(bb.max.y)),
+    };
+    wide(common) && (exact_box(a).is_some() && exact_box(b).is_some()
+        || a.intersection(b).polygons().iter().any(|p| wide(BBox::of_points(p.outer.iter().copied()))))
+}
 
 pub struct Free<'a> {
     board: &'a Board,
     index: PlacementIndex<'a>,
     region: Option<Region>,
+    local_rooms: BTreeMap<ItemId, Vec<&'a PolySet>>,
+    standing_rooms: Vec<(ItemId, PolySet)>,
     /// Parts fixed to an edge: their bodies may overhang the outline.
     edge: BTreeSet<ItemId>,
     /// Room each part's courtyard box keeps round it in a spaced search, the most any part keeps,
@@ -22,8 +38,22 @@ pub struct Free<'a> {
 impl<'a> Free<'a> {
     /// Everything but `moving` is an obstacle; each moving part counts once it is `put`.
     pub fn new(board: &'a Board, moving: &BTreeSet<ItemId>, edge: BTreeSet<ItemId>) -> Self {
+        Self::with_rooms(board, moving, edge, &[])
+    }
+
+    pub fn with_rooms(board: &'a Board, moving: &BTreeSet<ItemId>, edge: BTreeSet<ItemId>, ports: &'a [PortRoom]) -> Self {
+        let mut local_rooms = BTreeMap::<_, Vec<_>>::new();
+        let mut standing_rooms = Vec::new();
+        for port in ports {
+            let (Some(room), Some(part)) = (&port.room, board.placed_of(port.comp)) else { continue };
+            if moving.contains(&part.id) {
+                local_rooms.entry(part.id).or_default().push(room);
+            } else {
+                standing_rooms.push((part.id, room.translated(part.at)));
+            }
+        }
         let region = Region::new(board, resolve_rules(board, None).edge());
-        Self { board, index: PlacementIndex::without(board, moving), region, edge, halo: None }
+        Self { board, index: PlacementIndex::with_carried_keepouts(board, moving, ports), region, local_rooms, standing_rooms, edge, halo: None }
     }
 
     /// Spaced searches keep `halo(part)` round each part's courtyard box, the halos of two
@@ -38,11 +68,28 @@ impl<'a> Free<'a> {
     pub fn fits(&self, id: ItemId, pose: Pose) -> bool {
         let Some(part) = self.board.placed_item(id) else { return false };
         self.region.as_ref().is_none_or(|r| r.holds(part, pose.at, pose.rot, pose.side, self.edge.contains(&id)))
-            && self.index.pose_conflicts(id, pose.at, pose.rot, pose.side).next().is_none()
+            && self.blocker(id, pose).is_none()
+    }
+
+    /// The other item preventing a fit inside the legal region.
+    pub(super) fn blocker(&self, id: ItemId, pose: Pose) -> Option<ItemId> {
+        self.index.pose_conflicts(id, pose.at, pose.rot, pose.side).next().map(|c| match c {
+            Conflict::Courtyard { other, .. } | Conflict::Through { other, .. } => other,
+            Conflict::Hole { hole, .. } => hole,
+            Conflict::Keepout { owner, .. } => owner,
+        }).or_else(|| {
+            self.local_rooms.get(&id)?.iter().find_map(|r| {
+                let area = r.translated(pose.at);
+                self.standing_rooms.iter().find(|(other, b)| *other != id && rooms_overlap(&area, b)).map(|(other, _)| *other)
+            })
+        })
     }
 
     pub fn put(&mut self, id: ItemId, pose: Pose) {
         self.index.place(id, pose.at, pose.rot, pose.side);
+        if let Some(rooms) = self.local_rooms.get(&id) {
+            self.standing_rooms.extend(rooms.iter().map(|r| (id, r.translated(pose.at))));
+        }
     }
 
     /// The legal spot nearest `pose.at` for the part at that rotation and side, by squared
@@ -97,6 +144,8 @@ impl<'a> Free<'a> {
         let body_exact = exact_box(&shape).is_some();
         let body = shape.bbox();
         let body = if body.is_empty() { BBox::point(P::ZERO) } else { body };
+        let room_boxes: Vec<_> = self.local_rooms.get(&id).into_iter().flatten()
+            .map(|r| r.bbox()).filter(|b| !b.is_empty()).collect();
         let pads = pads_box(part, pose.rot, pose.side);
         let cores = hole_cores(part, pose.rot, pose.side);
         let reach_cores = cores.iter().fold(BBox::EMPTY, |b, c| b.union(*c));
@@ -129,7 +178,13 @@ impl<'a> Free<'a> {
         if line.is_some() && halo.is_none() && accept(want) && self.fits(id, Pose { at: want, ..pose }) { return Some(want) }
         // Past `reach` the window holds everything: no obstacle or edge is left to find.
         let world = self.region.as_ref().map_or(BBox::EMPTY, Region::outline_box).union(self.index.bounds()).union(BBox::point(want));
-        let world = BBox::new(world.min.sub(body.max), world.max.sub(body.min));
+        let mut world = BBox::new(world.min.sub(body.max), world.max.sub(body.min));
+        for own in &room_boxes {
+            for (_, room) in &self.standing_rooms {
+                let b = room.bbox();
+                if !b.is_empty() { world = world.union(BBox::new(b.min.sub(own.max), b.max.sub(own.min))); }
+            }
+        }
         let reach = [world.min, world.max, P::new(world.min.x, world.max.y), P::new(world.max.x, world.min.y)].iter()
             .map(|c| (f64::from(c.x) - f64::from(want.x)).hypot(f64::from(c.y) - f64::from(want.y)).ceil() as i64).max().unwrap_or(0);
         let grid = i64::from(grid.max(1));
@@ -141,6 +196,12 @@ impl<'a> Free<'a> {
                 xs.extend([o.min.x - own.max.x, o.max.x - own.min.x]);
                 ys.extend([o.min.y - own.max.y, o.max.y - own.min.y]);
             };
+            for &own in &room_boxes {
+                for (_, room) in &self.standing_rooms {
+                    let b = room.bbox();
+                    if !b.is_empty() { abut(b, own); }
+                }
+            }
             let r32 = r.min(i64::from(i32::MAX / 4)) as Nm;
             let window = BBox::new(P::new(want.x.saturating_sub(r32), want.y.saturating_sub(r32)), P::new(want.x.saturating_add(r32), want.y.saturating_add(r32)));
             let near = BBox::new(window.min.add(body.min), window.max.add(body.max));

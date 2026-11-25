@@ -50,7 +50,7 @@
 
 use crate::auto::GridRouter;
 use crate::channel::{Publisher, RouteInbox, Work};
-use crate::check::{check, refilled, Basis, State};
+use crate::check::{check, refilled, Basis, Outcome, State};
 use crate::gesture::{GestureKind, GestureSample};
 use crate::head::{self, Answer, GestureState};
 use crate::problem::{problem, scope_nets, Autorouter, RouteProblem};
@@ -58,17 +58,17 @@ use crate::progress::{NetStatus, Progress};
 use crate::proposal::{
     Checked, Explanation, JobId, JobStatus, ProposalId, ProposalSource, RouteEvent, RouteProposal, SampleCause, SampleRefused,
 };
-use crate::place::job::PlaceOffer;
+use crate::place::job::{branches, PlaceOffer, Takes};
 use crate::request::{Base, Effort, Engine, Method, PlaceJob, PlaceMode, RouteJob, RouteRequest, RouteScope};
 use crate::solution::{Reason, RouteMetrics, RouteSolution};
 use crate::solvers;
 use crate::world::RBase;
 use fab_elec_board::drc::drc_indexed;
-use fab_elec_board::{drc, BoardDelta, IndexChange, Origin, PieceIndex, ZoneFill};
+use fab_elec_board::{drc, Board, BoardDelta, BoardOp, IndexChange, OpError, Origin, PieceIndex, ZoneFill};
 use fab_elec_circuit::{CheckKind, Violation};
-use fab_elec_core::{BoardId, ContentHash, NetId};
+use fab_elec_core::{BoardId, ContentHash, ItemId, NetId, Sel};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU32, Ordering};
 use makepad_core_util::once::ComputeOnce;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -723,6 +723,12 @@ impl JobOutput {
     /// findings that `counts`, and whether it is verified (none), or a label saying the ops did not
     /// apply.
     fn check_into(&self, proposal: &mut RouteProposal, counts: fn(&Violation) -> bool) {
+        let checked = self.check_ops(&proposal.ops);
+        Self::fill_checked(proposal, checked, counts);
+    }
+
+    /// `ops` applied to a copy of the base and checked there.
+    fn check_ops(&self, ops: &[BoardOp]) -> Result<(Board, Outcome), OpError> {
         let mut board = (*self.base.board).clone();
         let basis = self.basis.get();
         let state = State {
@@ -734,8 +740,14 @@ impl JobOutput {
             // the base's connectivity may hold zones over updates this job never saw
             since: &IndexChange::all(),
         };
-        match check(&mut board, &proposal.ops, &state) {
-            Ok(out) => {
+        check(&mut board, ops, &state).map(|out| (board, out))
+    }
+
+    /// `proposal`'s `checked`, the new findings that `counts`, and whether it is verified (none),
+    /// or a label saying the ops did not apply.
+    fn fill_checked(proposal: &mut RouteProposal, checked: Result<(Board, Outcome), OpError>, counts: fn(&Violation) -> bool) {
+        match checked {
+            Ok((board, out)) => {
                 proposal.metrics.new_violations = out.new.iter().filter(|&&i| counts(&out.violations[i])).count() as u32;
                 proposal.verified = proposal.metrics.new_violations == 0;
                 proposal.checked = Some(Arc::new(Checked {
@@ -749,16 +761,37 @@ impl JobOutput {
     }
 
     /// A place job's proposal, checked as a route's is: its ops applied to a copy of the base and
-    /// DRC run near them; `verified` means no new finding.
+    /// DRC run near them; `verified` means no new finding. The router's copper that a new finding
+    /// names (a part's new spot collides with it, or a via the removals left joining one layer) is
+    /// removed with what hangs on it (`branches`) and the proposal checked again, until no new
+    /// finding names any: the router lays it again. Authored and locked copper stay, and a finding
+    /// on them stays. Each round removes copper, so the rounds end; one check each, and none
+    /// when the first check finds nothing new.
     fn publish_place(&self, step: u32, place: &PlaceOffer, last: bool) {
         let mut proposal = no_proposal(
             ProposalId(self.next_proposal.fetch_add(1, Ordering::Relaxed)), self.job, self.base.unit,
             (self.base.board.generation, self.base.hash), if last { "place" } else { "place (partial)" }.into(),
         );
         (proposal.source, proposal.last, proposal.ops) = (ProposalSource::Job { job: self.job, step }, last, place.ops.clone());
-        proposal.metrics.place = Some(place.metrics.clone());
+        let mut metrics = place.metrics.clone();
         // Placing makes connections for the router: an unrouted one is the job's purpose, not a fault.
-        self.check_into(&mut proposal, |v| v.kind != CheckKind::Unconnected);
+        let counts: fn(&Violation) -> bool = |v| v.kind != CheckKind::Unconnected;
+        let mut checked = self.check_ops(&proposal.ops);
+        let mut removed: BTreeSet<ItemId> = proposal.ops.iter().filter_map(|op| match op { BoardOp::Remove(id) => Some(*id), _ => None }).collect();
+        while let Ok((_, out)) = &checked {
+            let seeds: Vec<ItemId> = out.new.iter().map(|&i| &out.violations[i]).filter(|v| counts(v))
+                .flat_map(|v| v.items.iter().filter_map(|s| match s { Sel::Item(_, id) => Some(*id), _ => None }))
+                .collect();
+            let more: Vec<ItemId> = branches(&self.base.board, seeds, Takes::Solved).into_iter().filter(|id| !removed.contains(id)).collect();
+            if more.is_empty() { break }
+            metrics.ripped += more.len() as u32;
+            metrics.fix_rounds += 1;
+            removed.extend(more.iter().copied());
+            proposal.ops.extend(more.into_iter().map(BoardOp::Remove));
+            checked = self.check_ops(&proposal.ops);
+        }
+        proposal.metrics.place = Some(metrics);
+        Self::fill_checked(&mut proposal, checked, counts);
         (self.emit)(proposal);
     }
 }

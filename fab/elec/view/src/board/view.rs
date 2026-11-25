@@ -62,7 +62,7 @@ use super::draw::{
 use super::inst::{PadTemplate, StrokeTemplate, TriTemplate};
 use super::lists::{BoardTextures, BoardUniforms, StreamList};
 use super::heatkey::HeatKey;
-use super::routeline::{cut_words, left_open, pushed, selected_unrouted, still_open, unpushed_words, why_open, LeftOpen, LineButton, LineKey, RouteLine};
+use super::routeline::{cut_words, left_open, pushed, selected_unrouted, still_open, unpushed_words, why_open, HandLine, LeftOpen, LineButton, LineKey, RouteLine};
 use super::tools::{apply_strip, flyout_anchor, method_name, strip_presses, Armed, BoardStripAction, BoardTool, PartEdit, StripPress, StripShow, Tidying, ARRANGEMENTS, METHODS, STRIP_PARTS};
 use crate::canvas::tools::{draw_bar, draw_strip, over_strip, ToolClicks, STRIP_INSET, STRIP_TOP};
 use super::marks::MarkOverlay;
@@ -2579,8 +2579,9 @@ impl BoardPane {
     /// names; None without a host or before a picture.
     fn route_line_key(&mut self, cx: &mut Cx) -> Option<LineKey> {
         let job = self.route_job(cx);
-        if let Some((job, _)) = job.as_ref().filter(|(job, _)| job.end.is_none()) {
-            return Some(LineKey::Job { status: job.status, organic: job.method == Method::Organic });
+        if let Some((job, partial)) = job.as_ref().filter(|(job, _)| job.end.is_none()) {
+            let hand = partial.as_ref().and_then(|p| p.metrics.place.as_ref()).map_or_else(HandLine::default, |m| HandLine::of(&m.hand));
+            return Some(LineKey::Job { status: job.status, organic: job.method == Method::Organic, hand });
         }
         let unit = self.st.unit?;
         let (committed, preview_shown) = {
@@ -3258,9 +3259,10 @@ impl BoardPane {
         }
         let board = self.st.drawn.as_ref().map(|draw| draw.board.clone());
         let name_of = |net: NetId| board.as_ref().and_then(|b| b.nets.get(net.ix())).map(|n| n.name.clone());
+        let part_of = |comp: CompId| board.as_ref().and_then(|b| b.placed_of(comp)).map(|p| p.refdes.clone());
         let why = self.st.left_open.as_ref().map_or(&[][..], |left| &left.why[..]);
         let line_rect = self.right_of_strip(rect);
-        self.route_line.draw(cx, line_rect, key, &self.st.still_open, why, name_of, &theme);
+        self.route_line.draw(cx, line_rect, key, &self.st.still_open, why, name_of, part_of, &theme);
         self.draw_drag(cx, &theme, active, &base);
         self.draw_keys(cx, &theme, active, &base, rect);
         self.draw_tool_marks(cx, rect);

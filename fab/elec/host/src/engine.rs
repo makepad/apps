@@ -5,7 +5,7 @@ use crate::eval::place_ops;
 use crate::{circuits_named, CircuitChange, Cmd, CASE_KEEPOUT, DocSet, EvalDone, EvalJob, EvalOut, Inbox, Job, Outcome, Plan, Resolver, RouteStart, Sample, TaskResult, Ticket};
 use fab_elec_board::{zone, Board, BoardDelta, BoardOp, Factories, ItemKind, Origin, RuleMatrix, ZoneFill};
 use fab_elec_circuit::{CheckKind, Circuit, CircuitOp, Violation};
-use fab_elec_core::{BoardId, Canon, CompRef, ContentHash, DocId, FeatureRef, ItemId, Seg, Sel, Severity};
+use fab_elec_core::{BoardId, Canon, CompId, CompRef, ContentHash, DocId, FeatureRef, ItemId, Seg, Sel, Severity};
 use fab_elec_design::engines::{self, BoardResults, CheckTask, DesignResults, FillTask};
 use fab_elec_design::ops::{DesignApplied, DesignOpError};
 use fab_elec_design::{AssetBytes, AssetStep, By, Design, DesignOp, EntryKind, FileOp, OpEntry, OpLog, Place, Resolved, TextEdit, TextStep};
@@ -419,19 +419,18 @@ fn sharp_notes(sample: &Sample) -> Option<(BoardId, Vec<Violation>)> {
 }
 
 /// A place job's answer fields (Splash values) from its proposal's metrics: the parts placed, those
-/// without room by reference, the wirelength and demand overflow in mm, the demand rounds kept and
-/// the tracks and vias it took off. `None` for any other sample. O(parts without room).
+/// without room by reference, the wirelength and demand overflow in mm, the demand rounds kept,
+/// the tracks and vias it took off, and of those the hand-drawn ones by part. `None` for any other
+/// sample. O(parts without room + parts with hand-drawn copper taken off).
 fn place_notes(design: &Design, sample: &Sample) -> Option<Vec<(String, String)>> {
     let proposal = sample.proposal.as_ref()?;
     let place = proposal.metrics.place.as_ref()?;
     let mm = |nm: i64| format!("{:.3}", nm as f64 / 1e6);
+    let circuit = design.unit(proposal.unit).map(|unit| unit.circuit.clone());
+    let refdes = |comp: CompId| quote(&circuit.as_ref().and_then(|c| c.comps.get(comp.ix())).map_or_else(|| format!("#{}", comp.0), |c| c.refdes.clone()));
     let mut notes = vec![("placed".to_owned(), place.placed.to_string())];
     if !place.no_room.is_empty() {
-        let circuit = design.unit(proposal.unit).map(|unit| unit.circuit.clone());
-        let names: Vec<_> = place.no_room.iter().map(|comp| {
-            let refdes = circuit.as_ref().and_then(|c| c.comps.get(comp.ix())).map_or_else(|| format!("#{}", comp.0), |c| c.refdes.clone());
-            quote(&refdes)
-        }).collect();
+        let names: Vec<_> = place.no_room.iter().map(|&comp| refdes(comp)).collect();
         notes.push(("no_room".to_owned(), format!("[{}]", names.join(" "))));
     }
     notes.push(("wirelength_mm".to_owned(), mm(place.wirelength)));
@@ -439,6 +438,10 @@ fn place_notes(design: &Design, sample: &Sample) -> Option<Vec<(String, String)>
     notes.push(("demand_rounds".to_owned(), place.rounds.to_string()));
     if place.ripped > 0 {
         notes.push(("ripped".to_owned(), place.ripped.to_string()));
+    }
+    if !place.hand.is_empty() {
+        let parts: Vec<_> = place.hand.iter().map(|h| format!("{{part: {} tracks: {} vias: {}}}", refdes(h.comp), h.tracks, h.vias)).collect();
+        notes.push(("hand_drawn_removed".to_owned(), format!("[{}]", parts.join(" "))));
     }
     Some(notes)
 }

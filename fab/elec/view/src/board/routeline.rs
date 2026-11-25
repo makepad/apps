@@ -20,8 +20,8 @@ use super::theme::BoardTheme;
 use crate::snapshot::{JobEnd, RouteJobState};
 use fab_elec_board::{Board, BoardOp, Connectivity, Item, ItemKind};
 use fab_elec_circuit::Measure;
-use fab_elec_core::{CompRef, FeatureRef, ItemId, NetId, Sel, P};
-use fab_elec_route::{scope_nets, JobId, JobPhase, JobStatus, Reason};
+use fab_elec_core::{CompId, CompRef, FeatureRef, ItemId, NetId, Sel, P};
+use fab_elec_route::{scope_nets, HandCopper, JobId, JobPhase, JobStatus, Reason};
 use makepad_widgets_core::*;
 
 script_mod! {
@@ -91,9 +91,51 @@ pub enum LineKey {
     /// No job runs: `unrouted` nets of the board, `selected` of them in the selection, and the
     /// finished job whose open nets the line names (`LeftOpen`), while the board is as it left it.
     Idle { unrouted: usize, selected: usize, left: Option<JobId> },
-    /// A route job running on the board, `organic` for the organic method. Compared by value, so
-    /// every status the worker publishes rebuilds the words.
-    Job { status: JobStatus, organic: bool },
+    /// A route job running on the board, `organic` for the organic method, and the hand-drawn
+    /// copper its shown proposal takes off. Compared by value, so every status the worker
+    /// publishes rebuilds the words.
+    Job { status: JobStatus, organic: bool, hand: HandLine },
+}
+
+/// The hand-drawn tracks and vias a running place job's proposal takes off, from how many parts,
+/// and the part when it is one: the line says so while Discard can still keep them.
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+pub struct HandLine {
+    pub tracks: u32,
+    pub vias: u32,
+    pub parts: u32,
+    pub part: Option<CompId>,
+}
+
+impl HandLine {
+    /// From a place proposal's metrics.
+    pub fn of(hand: &[HandCopper]) -> HandLine {
+        HandLine {
+            tracks: hand.iter().map(|h| h.tracks).sum(),
+            vias: hand.iter().map(|h| h.vias).sum(),
+            parts: hand.len() as u32,
+            part: hand.first().map(|h| h.comp),
+        }
+    }
+
+    /// "Removes 3 hand-drawn tracks from U1; Discard keeps them", or None when it takes none off.
+    fn words(self, part_of: impl Fn(CompId) -> Option<String>) -> Option<String> {
+        if self.tracks + self.vias == 0 {
+            return None;
+        }
+        let count = |n: u32, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+        let what = match (self.tracks, self.vias) {
+            (t, 0) => format!("{} hand-drawn {}", t, if t == 1 { "track" } else { "tracks" }),
+            (0, v) => format!("{} hand-drawn {}", v, if v == 1 { "via" } else { "vias" }),
+            (t, v) => format!("{} and {}", count(t, "hand-drawn track", "hand-drawn tracks"), count(v, "via", "vias")),
+        };
+        let from = match self.part.and_then(part_of) {
+            Some(name) if self.parts == 1 => name,
+            _ => count(self.parts, "part", "parts"),
+        };
+        let them = if self.tracks + self.vias == 1 { "it" } else { "them" };
+        Some(format!("Removes {what} from {from}; Discard keeps {them}"))
+    }
 }
 
 /// The line's words and buttons (at most three).
@@ -307,10 +349,10 @@ pub fn still_open(left: &LeftOpen, generation: u64, conn: &Connectivity) -> Vec<
 /// The words for `key`, or None when the line shows nothing. `left` holds the nets the key's
 /// finished job left open and `why` its reasons, in words, for those it gave one; `name_of` names
 /// a net of the board.
-pub fn line_text(key: LineKey, left: &[NetId], why: &[(NetId, String)], name_of: impl Fn(NetId) -> Option<String>) -> Option<LineText> {
+pub fn line_text(key: LineKey, left: &[NetId], why: &[(NetId, String)], name_of: impl Fn(NetId) -> Option<String>, part_of: impl Fn(CompId) -> Option<String>) -> Option<LineText> {
     let nets = |n: u32| if n == 1 { "net" } else { "nets" };
     match key {
-        LineKey::Job { status: s, organic } => {
+        LineKey::Job { status: s, organic, hand } => {
             let open = if s.failed > 0 { format!(", {} open", s.failed) } else { String::new() };
             // an organic job's grid pass lays straight copper first: the line says what it makes
             let method = if organic { "Organic: " } else { "" };
@@ -342,6 +384,7 @@ pub fn line_text(key: LineKey, left: &[NetId], why: &[(NetId, String)], name_of:
                     let mut chars = label.chars();
                     chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
                 }
+                (JobPhase::Seed { .. }, ..) => hand.words(part_of).unwrap_or_default(),
                 _ => String::new(),
             };
             Some(LineText { line, note, buttons: vec![(LineButton::Stop, "Stop"), (LineButton::Discard, "Discard")] })
@@ -459,9 +502,9 @@ impl RouteLine {
     /// Draw the line for `key` at the top centre of `pane`; nothing for None or a key without words.
     /// `left` holds the nets the key's finished job left open; `name_of` names a net of the shown
     /// board.
-    pub fn draw(&mut self, cx: &mut Cx2d, pane: Rect, key: Option<LineKey>, left: &[NetId], why: &[(NetId, String)], name_of: impl Fn(NetId) -> Option<String>, theme: &BoardTheme) {
+    pub fn draw(&mut self, cx: &mut Cx2d, pane: Rect, key: Option<LineKey>, left: &[NetId], why: &[(NetId, String)], name_of: impl Fn(NetId) -> Option<String>, part_of: impl Fn(CompId) -> Option<String>, theme: &BoardTheme) {
         if self.key != key || self.left != left {
-            self.text = key.and_then(|key| line_text(key, left, why, name_of));
+            self.text = key.and_then(|key| line_text(key, left, why, name_of, part_of));
             self.key = key;
             self.left = left.to_vec();
         }
@@ -594,7 +637,8 @@ mod tests {
 
     #[test]
     fn the_line_offers_routing_the_unrouted_nets_and_the_selection() {
-        let line_text = |key| super::line_text(key, &[], &[], |n: NetId| [(NetId(3), "SCL"), (NetId(5), "GND")].iter().find(|(id, _)| *id == n).map(|(_, name)| (*name).to_owned()));
+        let line_text = |key| super::line_text(key, &[], &[], |n: NetId| [(NetId(3), "SCL"), (NetId(5), "GND")].iter().find(|(id, _)| *id == n).map(|(_, name)| (*name).to_owned()),
+            |c: CompId| (c == CompId(7)).then(|| "U1".to_owned()));
         assert_eq!(line_text(LineKey::Idle { unrouted: 0, selected: 0, left: None }), None, "a fully routed board shows no line");
         let one = line_text(LineKey::Idle { unrouted: 1, selected: 0, left: None }).expect("an unrouted net shows the line");
         assert_eq!((one.line.as_str(), one.buttons.as_slice()), ("1 net unrouted", &[(LineButton::RouteAll, "Route all")][..]),
@@ -611,7 +655,7 @@ mod tests {
             job: JobId(1), unit: BoardId(0), phase: JobPhase::Nets, current: Some(NetId(3)), routed: 4, failed: 0,
             total: 9, attempt: 0, retry: None, blocked_by: None,
         };
-        let job = |status: JobStatus| line_text(LineKey::Job { status, organic: false });
+        let job = |status: JobStatus| line_text(LineKey::Job { status, organic: false, hand: HandLine::default() });
         let running = job(status).expect("a running job has a line");
         assert_eq!((running.line.as_str(), running.note.as_str()), ("Routing SCL: 4 of 9 nets", ""), "running: the net and the progress");
         assert_eq!(running.buttons.iter().map(|(b, _)| *b).collect::<Vec<_>>(), [LineButton::Stop, LineButton::Discard],
@@ -626,7 +670,7 @@ mod tests {
         assert_eq!(job(JobStatus { total: 1, routed: 0, ..status }).unwrap().line, "Routing SCL: 0 of 1 net", "one net is singular");
         assert_eq!(job(JobStatus { total: 0, routed: 0, current: None, ..status }).unwrap().line, "Starting the route",
             "before the worker has counted its nets the line says the route starts, not 0 of 0");
-        let organic = |status: JobStatus| line_text(LineKey::Job { status, organic: true });
+        let organic = |status: JobStatus| line_text(LineKey::Job { status, organic: true, hand: HandLine::default() });
         assert_eq!(organic(JobStatus { total: 0, routed: 0, current: None, ..status }).unwrap().line, "Organic: Starting the route",
             "an organic job says so from its first moment");
         assert_eq!(organic(status).unwrap().line, "Organic: Routing SCL: 4 of 9 nets", "an organic job's grid pass says it is organic");
@@ -638,6 +682,15 @@ mod tests {
             "a demand round counts the parts placed and those without room");
         assert_eq!(placing(1, 9, 0).buttons.iter().map(|(b, _)| *b).collect::<Vec<_>>(), [LineButton::Stop, LineButton::Discard],
             "a place job stops and discards as a route does");
+        let seed = JobStatus { phase: JobPhase::Seed { round: 1 }, current: None, ..status };
+        let hand = |hand: HandLine| line_text(LineKey::Job { status: seed, organic: false, hand }).unwrap().note;
+        assert_eq!(placing(1, 9, 0).note, "", "a place that takes no hand-drawn copper off adds no note");
+        assert_eq!(hand(HandLine::of(&[HandCopper { comp: CompId(7), tracks: 3, vias: 0 }])), "Removes 3 hand-drawn tracks from U1; Discard keeps them",
+            "the hand-drawn tracks a place takes off are counted against their part");
+        assert_eq!(hand(HandLine::of(&[HandCopper { comp: CompId(7), tracks: 1, vias: 0 }])), "Removes 1 hand-drawn track from U1; Discard keeps it",
+            "one hand-drawn track is singular");
+        assert_eq!(hand(HandLine::of(&[HandCopper { comp: CompId(7), tracks: 2, vias: 1 }, HandCopper { comp: CompId(9), tracks: 1, vias: 0 }])),
+            "Removes 3 hand-drawn tracks and 1 via from 2 parts; Discard keeps them", "several parts are counted, vias apart");
 
         let design = ledctl();
         let board = design.units.iter().find_map(|u| u.board.as_deref()).expect("ledctl has a board");
@@ -669,20 +722,20 @@ mod tests {
         let key = |left| LineKey::Idle { unrouted: 6, selected: 0, left };
         let four = [NetId(3), NetId(5), NetId(6), NetId(8)];
         let why = [(NetId(3), "no path. Blocked by GND; try clearing their routes and routing again".to_owned())];
-        assert_eq!(line_text(key(Some(JobId(4))), &four, &why, name_of).unwrap().note, "Still open after the last route: SCL, GND, VBUS and 1 more",
+        assert_eq!(line_text(key(Some(JobId(4))), &four, &why, name_of, |_| None).unwrap().note, "Still open after the last route: SCL, GND, VBUS and 1 more",
             "the open nets are named, the first three and a count of the rest");
-        assert_eq!(line_text(key(Some(JobId(4))), &four[..1], &[], name_of).unwrap().note, "Still open after the last route: SCL", "one open net");
-        assert_eq!(line_text(key(Some(JobId(4))), &four[..1], &[], name_of).unwrap().buttons.iter().map(|(b, _)| *b).collect::<Vec<_>>(),
+        assert_eq!(line_text(key(Some(JobId(4))), &four[..1], &[], name_of, |_| None).unwrap().note, "Still open after the last route: SCL", "one open net");
+        assert_eq!(line_text(key(Some(JobId(4))), &four[..1], &[], name_of, |_| None).unwrap().buttons.iter().map(|(b, _)| *b).collect::<Vec<_>>(),
             [LineButton::RouteAll, LineButton::Reroute], "the nets a route left open can be re-routed");
-        assert_eq!(line_text(LineKey::Idle { unrouted: 6, selected: 1, left: Some(JobId(4)) }, &four[..1], &[], name_of).unwrap()
+        assert_eq!(line_text(LineKey::Idle { unrouted: 6, selected: 1, left: Some(JobId(4)) }, &four[..1], &[], name_of, |_| None).unwrap()
             .buttons.iter().map(|(b, _)| *b).collect::<Vec<_>>(), [LineButton::RouteAll, LineButton::Reroute, LineButton::RouteSelected],
             "Route selected, which comes and goes with the selection, comes last, so Re-route never moves with it");
-        assert!(line_text(key(None), &four, &why, name_of).unwrap().buttons.iter().all(|(b, _)| *b != LineButton::Reroute),
+        assert!(line_text(key(None), &four, &why, name_of, |_| None).unwrap().buttons.iter().all(|(b, _)| *b != LineButton::Reroute),
             "without nets a route left open there is nothing to re-route");
-        assert_eq!(line_text(key(Some(JobId(4))), &four[..1], &why, name_of).unwrap().note,
+        assert_eq!(line_text(key(Some(JobId(4))), &four[..1], &why, name_of, |_| None).unwrap().note,
             "SCL: no path. Blocked by GND; try clearing their routes and routing again", "one open net with its reason says why and what to try");
-        assert_eq!(line_text(key(None), &four, &why, name_of).unwrap().note, "", "no finished job, no note");
-        assert_eq!(line_text(key(Some(JobId(4))), &[], &why, name_of).unwrap().note, "", "a job that left nothing open adds no note");
+        assert_eq!(line_text(key(None), &four, &why, name_of, |_| None).unwrap().note, "", "no finished job, no note");
+        assert_eq!(line_text(key(Some(JobId(4))), &[], &why, name_of, |_| None).unwrap().note, "", "a job that left nothing open adds no note");
 
         let design = ledctl();
         let board = design.units.iter().find_map(|u| u.board.as_deref()).expect("ledctl has a board");

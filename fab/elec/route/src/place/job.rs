@@ -1,25 +1,30 @@
 //! `elec.place`'s job (`PlaceMode::Place`), on a pool thread. The parts the job brings are added
 //! to a copy of the base board, every part in scope is seeded by routing demand
 //! (`seed_watched`), and each seeding kept becomes a proposal: the brought parts' adds, the pose
-//! fields of the parts that moved, the removal of their nets' solved, unlocked tracks and vias (a
-//! part placed again voids the routes the router laid for it; the router lays them again, while
-//! authored copper, locked copper and pours stay), and the reference labels near them arranged
-//! again as a drop arranges them (`arrange_references`). The first seeding is offered as soon as it
-//! stands, each demand round kept replaces it, and the last is offered again as final. A cancel
-//! ends the rounds at the next one and the final is the last offered: every offer is legal.
+//! fields of the parts that moved, the removal of the unlocked copper that served their pads, and
+//! the reference labels near them arranged again as a drop arranges them (`arrange_references`).
+//! The removal is the `branches` from each track a moved pad anchors: a part whose pose changes
+//! voids the routes laid to its old spot, and the router lays them again, while the rest of each
+//! net, locked copper and pours stay. Hand-drawn copper goes too, counted by part
+//! (`PlaceMetrics::hand`), and the commit is one undo step, which brings it back. The worker then
+//! removes the router's copper the parts' new spots collide with, by the same walk (see
+//! `RouteWorker`'s `publish_place`). The first seeding is offered as soon as it stands, each demand
+//! round kept replaces it, and the last is offered again as final. A cancel ends the rounds at the
+//! next one and the final is the last offered: every offer is legal.
 //!
 //! Cost: one board clone with the brought parts added, the problem's build and the seed's own (see
-//! `seed`); each offer adds O(movables + tracks + vias) for its ops, O(pins) for its wirelength,
-//! and one more board clone with the ops applied for the label pass near the parts it moved.
+//! `seed`); each offer adds O(movables + tracks + vias) for its ops, O(tracks) per part placed
+//! again for its branches, O(pins) for its wirelength, and one more board clone with the ops
+//! applied for the label pass near the parts it moved.
 
 use super::{seed_watched, Cost, PlaceProblem, Pose, SeedOpts, SeedRound};
 use crate::progress::{JobPhase, Progress};
 use crate::request::PlaceJob;
-use crate::solution::PlaceMetrics;
+use crate::solution::{HandCopper, PlaceMetrics};
 use fab_elec_board::text::{arrange_references, LABEL_NEAR};
-use fab_elec_board::{Board, BoardOp, Field, Item, Origin, Placed};
-use fab_elec_core::NetId;
-use std::collections::BTreeSet;
+use fab_elec_board::{Anchor, Board, BoardOp, Field, Item, ItemKind, Origin, Placed};
+use fab_elec_core::{CompId, ItemId};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// One proposal of a place job: its ops against the base and its metrics.
@@ -69,8 +74,8 @@ pub(crate) fn run(
 
 /// The ops and metrics of one seeding kept: the brought parts first (each on its spot, or without
 /// room where the host put it, in the row under the board), then the pose fields of each part
-/// that moved, then the solved, unlocked tracks and vias of the nets those parts have, then the reference
-/// labels within `LABEL_NEAR` of the parts placed.
+/// that moved, then the removal of the unlocked copper their pads anchor (`branches`), then the
+/// reference labels within `LABEL_NEAR` of the parts placed.
 fn proposal(base: &Board, add: &[Placed], problem: &PlaceProblem, start: &[Pose], round: &SeedRound) -> PlaceOffer {
     let no_room: BTreeSet<usize> = round.unplaced.iter().copied().collect();
     let movable = |id| problem.movables.iter().position(|m| m.item == id);
@@ -83,13 +88,14 @@ fn proposal(base: &Board, add: &[Placed], problem: &PlaceProblem, start: &[Pose]
         }
         ops.push(BoardOp::Add(Item::Placed(part)));
     }
-    let mut nets: BTreeSet<NetId> = BTreeSet::new();
     let mut moved: Vec<_> = add.iter().map(|p| p.id).collect();
+    let mut again: Vec<(ItemId, CompId)> = Vec::new();
     for (m, (from, to)) in start.iter().zip(round.poses).enumerate() {
         let item = problem.movables[m].item;
         let Some(placed) = base.placed_item(item) else { continue };
         if from == to || no_room.contains(&m) { continue }
         moved.push(item);
+        again.push((item, placed.comp));
         if from.side != to.side {
             ops.push(BoardOp::SetField { item, field: Field::Side(to.side) });
         }
@@ -99,13 +105,30 @@ fn proposal(base: &Board, add: &[Placed], problem: &PlaceProblem, start: &[Pose]
         if from.at != to.at {
             ops.push(BoardOp::SetField { item, field: Field::At(to.at) });
         }
-        nets.extend(placed.pad_nets.iter().flatten().copied());
     }
-    let before = ops.len();
-    let rip = |locked: bool, origin: &Origin, net| !locked && matches!(origin, Origin::Solved { .. }) && nets.contains(&net);
-    ops.extend(base.tracks.iter().filter(|t| rip(t.locked, &t.origin, t.net)).map(|t| BoardOp::Remove(t.id)));
-    ops.extend(base.vias.iter().filter(|v| rip(v.locked, &v.origin, v.net)).map(|v| BoardOp::Remove(v.id)));
-    let ripped = (ops.len() - before) as u32;
+    // Part by part, so each hand-drawn piece is counted against the part it was laid to.
+    let mut rip: BTreeSet<ItemId> = BTreeSet::new();
+    let mut hand = Vec::new();
+    for &(item, comp) in &again {
+        let anchored = base.tracks.iter()
+            .filter(|t| t.ends.iter().any(|e| matches!(e, Anchor::Pad { placed, .. } if *placed == item)))
+            .map(|t| t.id);
+        let mine: Vec<ItemId> = branches(base, anchored, Takes::Unlocked).into_iter().filter(|id| !rip.contains(id)).collect();
+        let (mut tracks, mut vias) = (0, 0);
+        for &id in &mine {
+            match base.locate(id) {
+                Some((ItemKind::Track, i)) if matches!(base.tracks[i].origin, Origin::Authored) => tracks += 1,
+                Some((ItemKind::Via, i)) if matches!(base.vias[i].origin, Origin::Authored) => vias += 1,
+                _ => {}
+            }
+        }
+        if tracks + vias > 0 {
+            hand.push(HandCopper { comp, tracks, vias });
+        }
+        rip.extend(mine);
+    }
+    let ripped = rip.len() as u32;
+    ops.extend(rip.into_iter().map(BoardOp::Remove));
     let mut after = base.clone();
     if after.apply_all(&ops).is_ok() {
         let near: Vec<_> = moved.iter().filter_map(|&id| after.placed_item(id)).map(|p| p.bbox().inflate(LABEL_NEAR)).collect();
@@ -119,6 +142,85 @@ fn proposal(base: &Board, add: &[Placed], problem: &PlaceProblem, start: &[Pose]
         overflow: round.overflow.unwrap_or(0),
         rounds: round.round as u32,
         ripped,
+        hand,
+        fix_rounds: 0,
     };
     PlaceOffer { ops, metrics }
+}
+
+/// Which copper a walk of `branches` may remove: unlocked, and of an origin it names.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Takes {
+    /// The router's copper only.
+    Solved,
+    /// The router's and the author's: copper anchored to a part placed again was laid for its
+    /// old spot, whoever laid it.
+    Unlocked,
+}
+
+/// The copper that serves only what `seeds` start: each seed track or via that `takes` allows
+/// and, from it, the copper its removal would leave hanging: the via at a track's end that at
+/// most one other track meets (a via the route passes through, or a stub) with that track, and
+/// the tracks anchored on a removed track. A via that two or more other tracks still meet, all on
+/// one layer, joins nothing across layers any more: it goes alone, and those tracks stay joined
+/// where they meet. A pad, a via that still joins layers, a host track the branch joins, and
+/// copper `takes` does not allow end the walk, so the rest of each net stays. O(tracks) for the
+/// anchor maps, then O(the branches' items) lookups.
+pub(crate) fn branches(board: &Board, seeds: impl IntoIterator<Item = ItemId>, takes: Takes) -> BTreeSet<ItemId> {
+    let allowed = |locked: bool, origin: &Origin| !locked && match takes {
+        Takes::Solved => matches!(origin, Origin::Solved { .. }),
+        Takes::Unlocked => matches!(origin, Origin::Solved { .. } | Origin::Authored),
+    };
+    let rippable = |id: ItemId| match board.locate(id) {
+        Some((ItemKind::Track, i)) => allowed(board.tracks[i].locked, &board.tracks[i].origin),
+        Some((ItemKind::Via, i)) => allowed(board.vias[i].locked, &board.vias[i].origin),
+        _ => false,
+    };
+    let layer = |id: ItemId| match board.locate(id) {
+        Some((ItemKind::Track, i)) => Some(board.tracks[i].layer),
+        _ => None,
+    };
+    let (mut on_via, mut on_track) = (BTreeMap::<ItemId, Vec<ItemId>>::new(), BTreeMap::<ItemId, Vec<ItemId>>::new());
+    for t in &board.tracks {
+        for end in t.ends {
+            match end {
+                Anchor::Via(v) => on_via.entry(v).or_default().push(t.id),
+                Anchor::Track { id, .. } => on_track.entry(id).or_default().push(t.id),
+                _ => {}
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    let mut stack: Vec<ItemId> = seeds.into_iter().filter(|&id| rippable(id)).collect();
+    loop {
+        while let Some(id) = stack.pop() {
+            if !out.insert(id) { continue }
+            match board.locate(id) {
+                Some((ItemKind::Track, _)) => stack.extend(on_track.get(&id).into_iter().flatten().copied().filter(|&s| rippable(s))),
+                Some((ItemKind::Via, _)) => stack.extend(on_via.get(&id).into_iter().flatten().copied().filter(|&t| rippable(t))),
+                _ => {}
+            }
+        }
+        // Each via a removed track met, judged by the tracks left on it once the walk settles (a
+        // later branch can take one of them): repeated until no via changes.
+        let met: BTreeSet<ItemId> = out.iter().filter_map(|&id| match board.locate(id) {
+            Some((ItemKind::Track, i)) => Some(board.tracks[i].ends),
+            _ => None,
+        }).flatten().filter_map(|end| match end { Anchor::Via(v) => Some(v), _ => None })
+            .filter(|v| !out.contains(v) && rippable(*v)).collect();
+        let mut changed = false;
+        for v in met {
+            let left: Vec<ItemId> = on_via.get(&v).into_iter().flatten().copied().filter(|o| !out.contains(o)).collect();
+            if left.len() <= 1 {
+                if left.iter().all(|&o| rippable(o)) {
+                    stack.push(v);
+                    changed = true;
+                }
+            } else if left.iter().all(|&o| layer(o) == layer(left[0])) {
+                out.insert(v);
+                changed = true;
+            }
+        }
+        if !changed { return out }
+    }
 }

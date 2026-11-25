@@ -1595,9 +1595,9 @@ fn holes_and_shells_from_picks() {
     let r = s.call("select", &args(r#"{"set":[{"solid":"cut/c","select":"c.top","at":[65,10,0]}]}"#), None);
     assert!(r.ok, "c's top is c's own, not b's: {}", r.text);
     let plan = s.call("hole", &args("{}"), None);
-    assert!(plan.ok && plan.text.contains("let c = m.brep.hole(c, {on: c.top at: [5mm 10mm 0mm] diameter: <diameter>})") && plan.text.contains("through"), "the hole's plan: {}", plan.text);
+    assert!(plan.ok && plan.text.contains("let c = m.brep.hole(c, {on: c.top at: [5mm, 10mm, 0mm] diameter: <diameter>})") && plan.text.contains("through"), "the hole's plan: {}", plan.text);
     let r = s.call("hole", &args(r#"{"diameter":4}"#), None);
-    assert!(r.ok && src(&s).contains("let c = m.brep.hole(c_box, {on: c_box.top at: [5mm 10mm 0mm] diameter: 4mm})"), "the body becomes its hole: {}\n{}", r.text, src(&s));
+    assert!(r.ok && src(&s).contains("let c = m.brep.hole(c_box, {on: c_box.top at: [5mm, 10mm, 0mm] diameter: 4mm})"), "the body becomes its hole: {}\n{}", r.text, src(&s));
     let v = body(&mut s, "cut/c").measure.volume;
     assert!((24000.0 - pi * 4.0 * 20.0 - v).abs() < 1.0, "a hole 4 mm across through 20 mm: {v}");
     let r = s.call("select", &args("{}"), None);
@@ -1656,18 +1656,26 @@ fn holes_and_shells_from_picks() {
     let r = s.call("select", &args(r#"{"set":[{"solid":"cut/pair","kind":"face","at":[20,5,0]},{"solid":"cut/pair","kind":"edge","at":[20,5,5]}]}"#), None);
     assert!(r.ok && r.text.contains("label: \"leg1.top\""), "{}", r.text);
     let h = head(&s);
-    for (tool, writes) in [("pull", "m.brep.pull(pair, {face: leg1_mirror.top by: <by>})"), ("hole", "{on: leg1_mirror.top at: [20mm 5mm 0mm] diameter: <diameter>}"), ("shell", "{open: leg1_mirror.top}"), ("round", "{edges: m.edge(leg1_mirror.front, leg1_mirror.top)}")] {
+    for (tool, writes) in [("pull", "m.brep.pull(pair, {face: leg1_mirror.top by: <by>})"), ("hole", "{on: leg1_mirror.top at: [20mm, 5mm, 0mm] diameter: <diameter>}"), ("shell", "{open: leg1_mirror.top}"), ("round", "{edges: m.edge(leg1_mirror.front, leg1_mirror.top)}")] {
         let r = s.call(tool, &args("{}"), None);
         assert!(r.ok && r.text.contains("rename(pair.mirror, leg1_mirror)") && r.text.contains(writes) && head(&s) == h, "{tool} names the copy first and writes by its own names: {}", r.text);
     }
     let v = body(&mut s, "cut/pair").measure.volume;
     let r = s.call("hole", &args(r#"{"diameter":2}"#), None);
-    assert!(r.ok && src(&s).contains("let leg1_mirror = m.brep.mirror(leg1, {plane: @yz keep: false})\nlet pair_union = m.brep.union(leg1, leg1_mirror)\nlet pair = m.brep.hole(pair_union, {on: leg1_mirror.top at: [20mm 5mm 0mm] diameter: 2mm})"), "the copy takes its `let`, the hole its name: {}\n{}", r.text, src(&s));
+    assert!(r.ok && src(&s).contains("let leg1_mirror = m.brep.mirror(leg1, {plane: @yz keep: false})\nlet pair_union = m.brep.union(leg1, leg1_mirror)\nlet pair = m.brep.hole(pair_union, {on: leg1_mirror.top at: [20mm, 5mm, 0mm] diameter: 2mm})"), "the copy takes its `let`, the hole its name: {}\n{}", r.text, src(&s));
     let drilled = v - body(&mut s, "cut/pair").measure.volume;
     assert!((drilled - pi * 10.0).abs() < 0.5, "one copy drilled through its 10 mm, not both: {drilled}");
     // Named now: the copy's edge is written by its own names, with nothing to hoist.
     let r = s.call("round", &args("{}"), None);
     assert!(r.ok && r.text.contains("m.edge(leg1_mirror.front, leg1_mirror.top)") && !r.text.contains("rename("), "the named copy's edge: {}", r.text);
+    // Drill up from the mirrored bottom, clear of the first hole.
+    let r = s.call("select", &args(r#"{"set":[{"solid":"cut/pair","kind":"face","at":[20,-5,-3]}]}"#), None);
+    assert!(r.ok, "{}", r.text);
+    let before = body(&mut s, "cut/pair").measure.volume;
+    let r = s.call("hole", &args(r#"{"diameter":2}"#), None);
+    assert!(r.ok && src(&s).contains("on: leg1_mirror.bottom at: [20mm, -5mm, -3mm] diameter: 2mm"), "the hole starts below the origin: {}\n{}", r.text, src(&s));
+    let drilled = before - body(&mut s, "cut/pair").measure.volume;
+    assert!((drilled - pi * 10.0).abs() < 0.5, "a second 2 mm hole through 10 mm: {drilled}");
     // leg1's own top has no name the other copy lacks: still refused.
     let r = s.call("select", &args(r#"{"set":[{"solid":"cut/pair","kind":"face","at":[-20,5,0]}]}"#), None);
     assert!(r.ok, "{}", r.text);

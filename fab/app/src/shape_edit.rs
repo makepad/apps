@@ -33,6 +33,7 @@ use fab_plate::machine::Rect;
 use fab_plate::Bounds;
 use makepad_model_script::lang::edit::{call_fields, part_call};
 use makepad_model_script::lang::{protos, Program, Solid};
+use makepad_script::syntax::write::list;
 
 /// Where the object sits: its model-to-plate frame (row-major 3x4, mm) and its box on the plate.
 pub struct Placed {
@@ -128,7 +129,7 @@ pub fn split(inst: &Instance, target: &str, at: &Placed, bed: &Rect) -> Result<(
         let r = (v * 10_000.0).round() / 10_000.0;
         if r == 0.0 { 0.0 } else { r }
     };
-    let opts = format!("{{center: [{}, {}, {}] normal: [{} {} {}]}}", mm(center[0]), mm(center[1]), mm(center[2]), dir(normal[0]), dir(normal[1]), dir(normal[2]));
+    let opts = format!("{{center: {} normal: {}}}", list(center.map(mm)), list(normal.map(|v| dir(v).to_string())));
     let mut edits = vec![Edit::Root { kind: "object".into(), solid: target.to_string(), add: false }];
     // The slab alone cut the part: its base splits. Else the rest of the part does.
     let sole = slab.filter(|&c| field_code(p, s, "b").is_ok_and(|b| b.trim_matches(|ch: char| ch == '[' || ch == ']' || ch.is_whitespace()) == p.solids[c].id));

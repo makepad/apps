@@ -66,7 +66,7 @@ impl Session {
         let at = p.at.map_or(face.at, |(q, _)| q);
         let frame = makepad_csg_graph::eval::drill_frame(&inst.script.program.graph, solid.node);
         let own = unplace(&frame, at).unwrap_or(at);
-        let spot = format!("[{} {} {}]", mm(own[0]), mm(own[1]), mm(own[2]));
+        let spot = makepad_script::syntax::write::list(own.map(mm));
         let deep = depth.map_or(String::new(), |d| format!(" depth: {}", mm(d)));
         let code = format!("m.brep.hole({sid}, {{on: {name} at: {spot} diameter: {AT_VALUE}{deep}}})");
         let file = inst.script.file.clone();

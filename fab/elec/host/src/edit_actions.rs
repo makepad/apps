@@ -9,7 +9,7 @@ use fab_elec_design::{Design, DesignOp, LinkKind, PartRef, Place, Resolved, SysO
 use fab_elec_lang::{board_doc::read_point_mm, map::site_text, units::parse_value};
 use fab_elec_view::board::tray::placement_op;
 use fab_elec_view::{DesignSnapshot, StageFlags};
-use makepad_widgets_core::makepad_script::syntax::write::quote;
+use makepad_widgets_core::makepad_script::syntax::write::{list, quote};
 use std::collections::HashSet;
 use std::fmt::Write;
 
@@ -684,7 +684,7 @@ pub fn finding_text(design: &Design, v: &Violation) -> String {
         write!(out, " fix: {}", quote(&v.fix_hint)).unwrap();
     }
     if let Some(at) = v.at {
-        write!(out, " at: [{} {}]", mm_text(at.x.into()), mm_text(at.y.into())).unwrap();
+        write!(out, " at: {}", list([mm_text(at.x.into()), mm_text(at.y.into())])).unwrap();
     }
     out.push_str(" items: [");
     for sel in &v.items {

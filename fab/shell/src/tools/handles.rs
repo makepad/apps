@@ -260,6 +260,12 @@ pub struct FabShapeHandles {
     /// The parameter being typed into (double-click), and where.
     #[rust]
     editing: Option<(String, usize, String, DVec2)>,
+    /// The typed box's name on the semantic tree: its handle's value.
+    #[rust]
+    editor_name: String,
+    /// A refused value's reason, kept at the handle once its box closes: the tip's end.
+    #[rust]
+    refusal: Timer,
     /// The command at a pick whose value box was opened ([`crate::params::CommandView::rev`]):
     /// a new command opens its box once.
     #[rust]
@@ -893,7 +899,9 @@ impl FabShapeHandles {
             _ => (0.0, 0.0),
         };
         let names = state.params.part(part).map(|pp| named_values(pp)).unwrap_or_else(|| Arc::from(Vec::new()));
-        self.editor.set_names(cx, names, false);
+        self.editor.set_names(cx, names, p.links);
+        self.editor.set_formula(cx, p.formula.as_deref());
+        self.editor_name = format!("{} handle value", p.label);
         self.editor.set_value(cx, p.value.num().unwrap_or(0.0) * scale);
         self.editor.begin_edit(cx);
     }
@@ -961,7 +969,17 @@ impl Widget for FabShapeHandles {
         node.set_size = self.nodes.len() as u32;
     }
 
-    fn semantics_parts(&self, _cx: &Cx, out: &mut Vec<(u64, Option<u64>, a11y_tree::Node)>) {
+    fn semantics_parts(&self, cx: &Cx, out: &mut Vec<(u64, Option<u64>, a11y_tree::Node)>) {
+        // A double-clicked handle's typed box, as the box itself says it (its value, what it
+        // reads or why it refuses). Typing reaches it by key focus, so the node takes no actions.
+        if self.editing.is_some() {
+            let mut node = a11y_tree::Node::default();
+            self.editor.semantics(cx, &mut node);
+            makepad_platform::a11y::set_string(&mut node.name, &self.editor_name);
+            node.bounds = makepad_platform::a11y::semantic_rect(self.editor.area().rect(cx));
+            node.actions = a11y_tree::Actions::empty();
+            out.push((u64::MAX - 2, None, node));
+        }
         // the print settings box drawn: its size on the plate as drawn
         if let Some((object, size, rect)) = &self.drawn_box {
             let mut node = a11y_tree::Node { role: a11y_tree::Role::Image, bounds: makepad_platform::a11y::semantic_rect(*rect), ..Default::default() };
@@ -1033,6 +1051,9 @@ impl Widget for FabShapeHandles {
             self.editing = None;
             self.draw_prim.redraw(cx);
         }
+        if self.refusal.is_event(event).is_some() {
+            cx.widget_action(self.uid, makepad_widgets_core::tip::TipAction::HoverOut);
+        }
         // The typed value of a double-clicked handle.
         if let Some((key, part, object, _)) = self.editing.clone() {
             let uid = self.editor.widget_uid();
@@ -1046,13 +1067,26 @@ impl Widget for FabShapeHandles {
                 // value below its range)
                 if let Some(p) = state.params.part(part).and_then(|pp| state.params.param_of(pp, &key)) {
                     let v = v / typed_scale(p);
-                    if state.params.shown_value(p).num().is_none_or(|was| (was - v).abs() > 1e-9) {
+                    if let Some((value, code)) = typed_formula(p, &actions, uid) {
+                        cx.action(ParamAction::Link { object, key, code, value: within_limits(p, value / typed_scale(p)) });
+                    } else if p.formula.is_some() || state.params.shown_value(p).num().is_none_or(|was| (was - v).abs() > 1e-9) {
                         Self::commit(cx, &object, &key, ParamValue::Num(within_limits(p, v)));
                     }
                 }
                 self.draw_prim.redraw(cx);
             } else if !self.editor.is_interacting() {
                 self.editing = None;
+                // A press elsewhere closed a box that refused its text: nothing commits, and the
+                // reason stays where the box was as long as a panel box keeps its own.
+                if let Some(reason) = self.editor.refusal() {
+                    use makepad_widgets_core::tip::{TipAction, TipRequest};
+                    let mut request = TipRequest::plain(reason.to_string(), self.editor.area().rect(cx));
+                    request.delay_secs = 0.0;
+                    request.intent = makepad_widgets_core::badge::BadgeIntent::Error;
+                    cx.widget_action(self.uid, TipAction::HoverInWith(request));
+                    cx.stop_timer(self.refusal);
+                    self.refusal = cx.start_timeout(makepad_widgets_core::value_input::INVALID_LINGER_SECS);
+                }
                 self.draw_prim.redraw(cx);
             }
             // A press elsewhere ends typing: the editor commits on its own focus loss.

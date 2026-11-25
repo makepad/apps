@@ -94,6 +94,8 @@ pub fn views(model: &[PartParams], ev: &Evaluated) -> Vec<Arc<PartParamsView>> {
                 kind: kind(p.kind),
                 unit: p.unit.clone(),
                 value: value(&p.value),
+                formula: p.formula.clone(),
+                links: fab_model::params::can_link(p),
                 min: p.min,
                 max: p.max,
                 limits: p.limits,

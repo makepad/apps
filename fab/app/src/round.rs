@@ -153,6 +153,8 @@ impl App {
             kind: r.kind(),
             unit: "mm".into(),
             value: fab::params::ParamValue::Num(p.value),
+            formula: None,
+            links: false,
             min: p.min,
             max: p.max,
             // a command's range is its kernel's: values past it do not build

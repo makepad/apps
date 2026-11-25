@@ -909,7 +909,13 @@ impl Widget for FabParamPanel {
                                 // written one)
                                 let sign = self.plate_sign(p);
                                 if let Some(v) = num.ended(&actions) {
-                                    commit(cx, ParamValue::Num(within_limits(p, pct(sign * v))));
+                                    // (a row shown against its written sign takes numbers only: its
+                                    // formula would be written with the shown sign)
+                                    if let Some((value, code)) = typed_formula(p, actions, num.widget_uid()).filter(|_| sign > 0.0) {
+                                        cx.action(ParamAction::Link { object: object.clone(), key: key.clone(), code, value: within_limits(p, pct(sign * value)) });
+                                    } else {
+                                        commit(cx, ParamValue::Num(within_limits(p, pct(sign * v))));
+                                    }
                                 } else if let Some(v) = num.changed(&actions) {
                                     preview(cx, ParamValue::Num(within_limits(p, pct(sign * v))));
                                 }
@@ -1043,7 +1049,9 @@ impl Widget for FabParamPanel {
                     }
                     (ParamValue::Num(x), _) => {
                         let num = w.value_input(cx, ids!(num));
-                        num.set_names(cx, names.clone(), false);
+                        let links = p.links && self.plate_sign(p) > 0.0;
+                        num.set_names(cx, names.clone(), links);
+                        num.set_formula(cx, p.formula.as_deref().filter(|_| links));
                         if !num.borrow().is_some_and(|n| n.is_interacting()) {
                             num.set_value(cx, if p.kind == ParamKind::Ratio { x * 100.0 } else { *x });
                         }

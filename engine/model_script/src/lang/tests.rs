@@ -377,6 +377,27 @@ fn a_negative_array_item_needs_commas() {
         let err = turned(written).unwrap_err();
         assert!(err.contains(says), "{written}: {err}");
     }
+
+    let fillet = |near: &str| format!("let m = mod.model\nlet b = m.brep.box({{size: [10mm 10mm 10mm]}})\nlet shelled = m.brep.fillet(b, 0.8mm, {{edges: [\n    {{near: [{near}]}}\n]}})\n");
+    let mismatch = "BrepFillet: 'edges.near' must be 3 numbers [..], not a list of 2";
+    let errors = eval(&fillet("0mm 40mm -25mm")).err().expect("the two-item near selector must fail lowering");
+    let [error, warning] = errors.as_slice() else { panic!("the field error must precede the retained warning: {errors:?}") };
+    assert_eq!((error.line, error.col), (3, 28), "the primary error must stay at the fillet call's opening parenthesis");
+    assert_eq!((warning.line, warning.col), (4, 22), "the secondary diagnostic must point at the minus on the next line");
+    assert!(warning.message.contains("`40mm, -25mm`"), "the warning must show how to separate the negative coordinate: {warning}");
+    assert_eq!(error.message, format!("{mismatch}. Array warning at {warning}"), "the first error Fab sends must include the located repair");
+
+    let plain = fillet("0mm 40mm");
+    let errors = eval(&plain).err().expect("an ordinary two-item near selector must fail lowering");
+    assert_eq!(errors, [Diag { line: 3, col: 28, message: mismatch.into() }], "a size mismatch without the warning must be unchanged");
+    let separate = plain.replace("let shelled", "let pair = [3 -1]; let shelled");
+    let errors = eval(&separate).err().expect("a warning in a different statement cannot fix the near selector");
+    assert_eq!(errors[0].message, mismatch, "a different statement on the call's line must not be cited");
+    assert!(errors.iter().skip(1).any(|d| d.message.contains("`3, -1`")), "the separate warning must still be retained");
+
+    let errors = eval("let pair = [3 -1]\nmissing_function()").err().expect("an unknown function must fail VM evaluation");
+    assert_eq!(errors[0].line, 2, "the VM error must remain first");
+    assert!(errors.iter().skip(1).any(|d| (d.line, d.col) == (1, 15) && d.message.contains("`3, -1`")), "VM failures must retain the document's located minus warning too");
 }
 
 /// The parser warns at a `-` that reads like a negative item (`[10mm 10mm 12mm -2mm]` is three

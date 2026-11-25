@@ -36,8 +36,8 @@
 //! cycle; they end when one does not lower the map's overflow, and the best is kept.
 //!
 //! Mates in repeated blocks with held anchors try their packed offsets on the bare panel.
-//! Winners stand from the start of round zero and each later pass if the comparison against
-//! plain round zero keeps them (unplaced, then broken nears, then overflow).
+//! When seats fit, run through conform with and without them. The finished layouts compete on
+//! unplaced parts, broken nears, held groups alike, then overflow. Only the winner is offered.
 //!
 //! After the demand rounds, conform tries each copy of a freely movable repeated block as the exemplar for
 //! the whole group. Each body stays near its existing anchor and preserves held near limits.
@@ -96,7 +96,7 @@ pub struct SeedReport {
     pub decoupling: Vec<(CompId, CompId)>,
     /// The demand rounds kept after the first seeding (`SeedOpts::demand`).
     pub rounds: usize,
-    /// The two round-zero measurements when any seats were proposed.
+    /// The two finished layouts when any seats were proposed.
     pub seat_guard: Option<SeatGuard>,
     /// Decisions in group order, up to cancellation. Timings measure this run.
     pub conformed: Vec<ConformRow>,
@@ -112,6 +112,7 @@ pub enum ConformStatus {
     SkippedMixedSides,
     SkippedFixed,
     HeldApart,
+    RefusedAlike,
 }
 fab_elec_core::canon_tags!(ConformStatus);
 
@@ -119,6 +120,7 @@ fab_elec_core::canon_tags!(ConformStatus);
 pub struct RoundScore {
     pub unplaced: Vec<usize>,
     pub broken: usize,
+    pub alike: usize,
     pub over: i64,
 }
 
@@ -135,6 +137,7 @@ impl SeatGuard {
         for (order, refusal) in [
             (a.unplaced.len().cmp(&b.unplaced.len()), ConformStatus::SkippedUnplaced),
             (a.broken.cmp(&b.broken), ConformStatus::RefusedNear),
+            (b.alike.cmp(&a.alike), ConformStatus::RefusedAlike),
             (a.over.cmp(&b.over), ConformStatus::RefusedOver),
         ] {
             match order {
@@ -144,6 +147,27 @@ impl SeatGuard {
             }
         }
         ConformStatus::Kept
+    }
+
+    pub fn explanation(&self) -> String {
+        let (name, other, a, b) = if self.decision() == ConformStatus::Kept {
+            ("seats", "without seats", &self.seated, &self.plain)
+        } else {
+            ("plain", "with seats", &self.plain, &self.seated)
+        };
+        let reason = if a.unplaced.len() != b.unplaced.len() {
+            format!("{} fewer unplaced", b.unplaced.len() - a.unplaced.len())
+        } else if a.broken != b.broken {
+            format!("{} fewer broken near intents", b.broken - a.broken)
+        } else if a.alike != b.alike {
+            let n = a.alike - b.alike;
+            format!("{n} more {} alike", if n == 1 { "group" } else { "groups" })
+        } else if a.over == b.over {
+            "end scores tied".into()
+        } else {
+            "as many groups alike".into()
+        };
+        format!("{name} kept: {reason}; over {:.2} mm against {:.2} mm {other}", a.over as f64 / 1e6, b.over as f64 / 1e6)
     }
 }
 
@@ -189,7 +213,7 @@ pub struct ConformRow {
     /// Held mates tried before round zero, in the order of their first packed exemplar.
     pub seat_trial: Option<SeatTrial>,
     /// Signed nm, relative to the board before this group. For seats, both deltas compare the
-    /// whole seated and plain round zero. Includes refused complete trials.
+    /// whole seated and plain end states. Includes refused complete trials.
     pub delta_over: Option<i64>,
     pub delta_wirelength: Option<i64>,
     /// Changed poses in that trial and the largest translation in nm.
@@ -248,6 +272,8 @@ pub struct SeedRound<'a> {
 /// What a seed tells as it goes ([`seed_watched`]). A closure over [`SeedRound`] hears only the
 /// seedings kept.
 pub trait SeedWatch {
+    /// Poll cancellation while comparing layouts, before offering either one.
+    fn cancelled(&self) -> bool { false }
     /// The first seeding, each demand round kept and each conform group kept. False ends the seed
     /// at these poses.
     fn kept(&mut self, round: &SeedRound) -> bool;
@@ -260,6 +286,62 @@ impl<F: FnMut(&SeedRound) -> bool> SeedWatch for F {
     fn kept(&mut self, round: &SeedRound) -> bool { self(round) }
 }
 
+/// Hold proposals until the guard knows which layout to show. Cancellation still reaches
+/// each demand round and conform group, independently of the proposals.
+enum SeedEvent {
+    Kept { round: usize, poses: Vec<Pose>, unplaced: Vec<usize>, overflow: Option<i64> },
+    Matching(usize, usize, BlockId),
+}
+
+struct Recording<'a> {
+    watch: &'a dyn SeedWatch,
+    events: Vec<SeedEvent>,
+}
+
+impl SeedWatch for Recording<'_> {
+    fn kept(&mut self, s: &SeedRound) -> bool {
+        if self.watch.cancelled() { return false }
+        self.events.push(SeedEvent::Kept { round: s.round, poses: s.poses.to_vec(), unplaced: s.unplaced.to_vec(), overflow: s.overflow });
+        true
+    }
+
+    fn matching(&mut self, group: usize, of: usize, first: BlockId) -> bool {
+        if self.watch.cancelled() { return false }
+        self.events.push(SeedEvent::Matching(group, of, first));
+        true
+    }
+}
+
+fn replay(events: &[SeedEvent], report: &mut SeedReport, poses: &mut [Pose], watch: &mut dyn SeedWatch) {
+    let mut rows = 0;
+    let mut last = None;
+    for event in events {
+        let keep_going = match event {
+            SeedEvent::Kept { round, poses: snapshot, unplaced, overflow } => {
+                let s = SeedRound { round: *round, poses: snapshot, unplaced, overflow: *overflow };
+                let more = watch.kept(&s);
+                last = Some(s);
+                more
+            }
+            &SeedEvent::Matching(group, of, first) => {
+                let more = watch.matching(group, of, first);
+                rows = group + usize::from(more);
+                more
+            }
+        };
+        if !keep_going {
+            report.conformed.truncate(rows);
+            report.seat_guard = None;
+            break
+        }
+    }
+    if let Some(s) = last {
+        poses.copy_from_slice(s.poses);
+        report.rounds = s.round;
+        report.unplaced = s.unplaced.to_vec();
+    }
+}
+
 /// Place every movable of `problem` afresh into `poses` (one per movable; a pose's side is kept
 /// unless a `side` intent names one, its point and rotation are not). Parts the circuit fixes to a
 /// spot keep their pose; those it fixes to an edge (`edge_slots`) take one on it. Locked parts are
@@ -269,19 +351,13 @@ pub fn seed(board: &Board, circuit: &Circuit, problem: &PlaceProblem, poses: &mu
 }
 
 /// [`seed`], telling `watch` of the first seeding, each demand round and each conform group kept,
-/// and of each conform group as it starts. Returning false ends the job at the poses just reported. With a pool, the calling worker and
-/// its helpers share the exemplar trials. Without one, the caller runs them in copy order.
+/// and of each conform group as it starts. With proposed seats these events come from the
+/// winning pipeline. Cancellation during comparison leaves the input poses and offers nothing.
+/// Returning false during an offer stops at those poses. A pool shares the exemplar trials
+/// with the calling worker; without one, the caller runs the copies in order.
 pub fn seed_watched(
     board: &Board, circuit: &Circuit, problem: &PlaceProblem, poses: &mut [Pose], opts: &SeedOpts,
     watch: &mut dyn SeedWatch, pool: Option<&Arc<dyn Spawn>>,
-) -> SeedReport {
-    seed_with_seats(board, circuit, problem, poses, opts, watch, pool, true)
-}
-
-// The unseated control uses the same pass, demand judge and free-group conform.
-pub(super) fn seed_with_seats(
-    board: &Board, circuit: &Circuit, problem: &PlaceProblem, poses: &mut [Pose], opts: &SeedOpts,
-    watch: &mut dyn SeedWatch, pool: Option<&Arc<dyn Spawn>>, enable_seats: bool,
 ) -> SeedReport {
     assert_eq!(poses.len(), problem.movables.len(), "one pose per movable");
     let found = clusters(board, circuit, problem);
@@ -300,16 +376,17 @@ pub(super) fn seed_with_seats(
     }
     // A part fixed to a spot stands on it, turned as the spot says (`spots_of`, which DRC checks
     // as `Board::spots`): it keeps that pose as any part that stays does.
+    let mut start_poses = poses.to_vec();
     for spot in &fab_elec_board::spots_of(circuit) {
         if let Some(m) = problem.movables.iter().position(|mv| mv.comp == spot.comp) {
-            (poses[m].at, poses[m].rot) = spot.pose(poses[m].rot);
+            (start_poses[m].at, start_poses[m].rot) = spot.pose(start_poses[m].rot);
         }
     }
     let edges = edge_slots(board, circuit).into_iter().filter(|(comp, ..)| !stays.contains(comp)).filter_map(|(comp, edge, rot)| {
         let m = problem.movables.iter().position(|mv| mv.comp == comp)?;
         let part = board.placed_item(problem.movables[m].item)?;
-        let side = sides.get(&comp).copied().unwrap_or(poses[m].side);
-        let rot = rot.unwrap_or_else(|| edge_rotation(part, circuit.comps[comp.ix()].part.body.as_ref(), side, edge, poses[m].rot));
+        let side = sides.get(&comp).copied().unwrap_or(start_poses[m].side);
+        let rot = rot.unwrap_or_else(|| edge_rotation(part, circuit.comps[comp.ix()].part.body.as_ref(), side, edge, start_poses[m].rot));
         Some((comp, (edge, rot)))
     }).collect();
     let intents = Intents { stays, sides, edges };
@@ -319,7 +396,7 @@ pub(super) fn seed_with_seats(
         let mut best: Option<(SeedReport, Vec<Pose>)> = None;
         loop {
             let first: Vec<_> = retry.iter().chain(priority).copied().collect();
-            let mut trial = poses.to_vec();
+            let mut trial = start_poses.clone();
             let report = pass(board, problem, &found, &intents, seats, bodies, &first, &mut trial, opts.grid, halos, map, &opts.rooms);
             let new: Vec<usize> = report.unplaced.iter().copied().filter(|u| !retry.contains(u)).collect();
             let done = report.unplaced.is_empty() || new.is_empty();
@@ -332,96 +409,124 @@ pub(super) fn seed_with_seats(
         best.expect("one pass ran")
     };
     let none = Bodies::new();
-    let mut bodies = Bodies::new();
     let plain = BTreeMap::new();
+    let mut bodies = Bodies::new();
     let mut seats = BTreeMap::new();
     let mut seat_rows = BTreeMap::new();
+    let mut held_groups = BTreeMap::new();
     let mut seat_search = None;
-    if !opts.halos.is_empty() || opts.demand {
-        let groups = if enable_seats { identical_instances(board, circuit) } else { Vec::new() };
-        let layout = GroupLayout::new(board, circuit, problem, &intents, poses);
-        let held: Vec<_> = groups.iter().filter_map(|copies| {
-            let (GroupAnchor::Held(frames), mates) = layout.anchor(copies, problem, poses).ok()? else { return None };
-            (!mates[0].is_empty()).then_some((copies, frames, mates))
-        }).collect();
-        let priority: Vec<_> = held.iter().flat_map(|(_, _, mates)| mates.iter().flatten().copied()).collect();
-        let (packed_report, packed) = run(None, &BTreeMap::new(), &none, &priority, &plain);
-        if opts.demand && !held.is_empty() {
-            let search = ConformSearch::new(board, circuit, problem, &packed_report, &BTreeMap::new(), opts);
-            let mut standing: BTreeMap<_, _> = problem.movables.iter().enumerate()
-                .filter(|(_, mv)| intents.stays.contains(&mv.comp)).map(|(m, _)| (m, packed[m])).collect();
-            for (copies, frames, mates) in held {
-                let start = Instant::now();
-                let trial = search.try_seats(copies, &frames, &mates, &packed, &packed_report.unplaced, &intents.sides, &mut standing);
-                let row = ConformRow::from_seat_trial(copies, trial, start.elapsed());
-                seat_rows.insert(copies[0].block, (row, mates));
-            }
-            standing.retain(|&m, _| !intents.stays.contains(&problem.movables[m].comp));
-            seats = standing;
-            seat_search = Some(search);
-        }
-        // A decoupling capacitor keeps the packed offset from its IC.
+    let layout = (!opts.halos.is_empty() || opts.demand).then(|| GroupLayout::new(board, circuit, problem, &intents, &start_poses));
+    // A decoupling capacitor keeps the packed offset from its IC, on each run.
+    let packed_bodies = |packed: &[Pose], layout: &GroupLayout| {
+        let mut bodies = Bodies::new();
         for &(cap, ic) in &found.decoupling {
             let (Some(&c), Some(&i)) = (layout.movable.get(&cap), layout.movable.get(&ic)) else { continue };
             let (pc, pi) = (packed[c], packed[i]);
             if pc.side != pi.side || intents.stays.contains(&ic) { continue }
             bodies.entry(i).or_default().push((c, pc.at.sub(pi.at).rotated(pi.rot.neg()), pc.rot.sub(pi.rot)));
         }
-    }
-    let run = |map: Option<&CongestionMap>, halos: &BTreeMap<ItemId, Nm>, seats: &BTreeMap<usize, Pose>| {
-        run(map, halos, if halos.is_empty() { &none } else { &bodies }, &[], seats)
+        bodies
     };
-    let (mut report, mut trial) = run(None, &opts.halos, &plain);
-    fn told<'a>(report: &'a SeedReport, trial: &'a [Pose], overflow: Option<i64>) -> SeedRound<'a> {
-        SeedRound { round: report.rounds, poses: trial, unplaced: &report.unplaced, overflow }
+    if let Some(layout) = &layout {
+        let groups = identical_instances(board, circuit);
+        let held: Vec<_> = groups.iter().filter_map(|copies| {
+            let (GroupAnchor::Held(frames), mates) = layout.anchor(copies, problem, &start_poses).ok()? else { return None };
+            Some((copies, HeldMates { frames, mates }))
+        }).collect();
+        let priority: Vec<_> = held.iter().flat_map(|(_, group)| group.mates.iter().flatten().copied()).collect();
+        let (packed_report, packed) = run(None, &BTreeMap::new(), &none, &priority, &plain);
+        if opts.demand && !priority.is_empty() {
+            let search = ConformSearch::new(board, circuit, problem, &packed_report, &BTreeMap::new(), opts);
+            let mut standing: BTreeMap<_, _> = problem.movables.iter().enumerate()
+                .filter(|(_, mv)| intents.stays.contains(&mv.comp)).map(|(m, _)| (m, packed[m])).collect();
+            for (copies, group) in held {
+                if !group.mates[0].is_empty() {
+                    let start = Instant::now();
+                    let trial = search.try_seats(copies, &group.frames, &group.mates, &packed, &packed_report.unplaced, &intents.sides, &mut standing);
+                    seat_rows.insert(copies[0].block, ConformRow::from_seat_trial(copies, trial, start.elapsed()));
+                }
+                held_groups.insert(copies[0].block, group);
+            }
+            standing.retain(|&m, _| !intents.stays.contains(&problem.movables[m].comp));
+            seats = standing;
+            seat_search = Some(search);
+        }
+        bodies = packed_bodies(&packed, layout);
     }
-    // Each round seeds with the map of the round before, and is kept while it lowers the map's
-    // overflow (a non-negative integer, so the rounds end) and leaves no more parts without room.
-    if opts.demand {
+
+    let pipeline = |bodies: &Bodies, seats: &BTreeMap<usize, Pose>, rows: &BTreeMap<BlockId, ConformRow>, watch: &mut dyn SeedWatch| {
+        let run = |map: Option<&CongestionMap>, halos: &BTreeMap<ItemId, Nm>| {
+            run(map, halos, if halos.is_empty() { &none } else { bodies }, &[], seats)
+        };
+        let (mut report, mut trial) = run(None, &opts.halos);
+        if !opts.demand {
+            watch.kept(&SeedRound { round: 0, poses: &trial, unplaced: &report.unplaced, overflow: None });
+            return (report, trial, 0)
+        }
         let (cell, pitch) = (default_cell(board), pitch(board));
         let mut map = congestion(board, problem, &trial, cell);
-        let mut guard = None;
-        if let Some(search) = seat_search.filter(|_| !seats.is_empty()) {
-            let (seated_report, seated) = run(None, &opts.halos, &seats);
-            let seated_map = congestion(board, problem, &seated, cell);
-            let score = |report: &SeedReport, poses: &[Pose], map: &CongestionMap| RoundScore {
-                unplaced: report.unplaced.clone(), broken: search.broken(poses), over: map.over(),
-            };
-            let comparison = SeatGuard { plain: score(&report, &trial, &map), seated: score(&seated_report, &seated, &seated_map) };
-            let decision = comparison.decision();
-            let delta_wire = search.wirelength(&seated) - search.wirelength(&trial);
-            for (row, mates) in seat_rows.values_mut().filter(|(row, _)| row.status == ConformStatus::Kept) {
-                row.status = decision;
-                row.delta_over = Some(seated_map.over() - map.over());
-                row.delta_wirelength = Some(delta_wire);
-                for &m in mates.iter().flatten() { row.measure_move(trial[m], seated[m]); }
-            }
-            if decision == ConformStatus::Kept {
-                (report, trial, map) = (seated_report, seated, seated_map);
-            } else {
-                seats.clear();
-            }
-            guard = Some(comparison);
-        }
         let mut halos = opts.halos.clone();
-        while watch.kept(&told(&report, &trial, Some(map.over()))) {
+        // Each round reads its predecessor's map and is kept while it lowers overflow
+        // and leaves no more parts without room.
+        let over = loop {
+            if !watch.kept(&SeedRound { round: report.rounds, poses: &trial, unplaced: &report.unplaced, overflow: Some(map.over()) }) {
+                break map.over()
+            }
             let mut next_halos = halos.clone();
             raise(board, problem, &trial, &map, pitch, &mut next_halos);
-            let (next_report, next) = run(Some(&map), &next_halos, &seats);
+            let (next_report, next) = run(Some(&map), &next_halos);
             let next_map = congestion(board, problem, &next, cell);
             if next_map.over() >= map.over() || next_report.unplaced.len() > report.unplaced.len() {
-                conform(board, circuit, problem, &intents, &halos, opts, &mut trial, &mut report, map.over(), seat_rows, watch, pool);
-                break
+                break conform(board, circuit, problem, &intents, &halos, opts, &mut trial, &mut report, map.over(), rows, watch, pool)
             }
             let rounds = report.rounds + 1;
             (report, trial, map) = (SeedReport { rounds, ..next_report }, next, next_map);
             halos = next_halos;
+        };
+        (report, trial, over)
+    };
+
+    let Some(search) = seat_search.filter(|_| !seats.is_empty()) else {
+        let (report, trial, _) = pipeline(&bodies, &plain, &seat_rows, watch);
+        poses.copy_from_slice(&trial);
+        return report
+    };
+    let record = |bodies: &Bodies, seats: &BTreeMap<usize, Pose>, rows: &BTreeMap<BlockId, ConformRow>| {
+        let mut recording = Recording { watch, events: Vec::new() };
+        let (report, trial, over) = pipeline(bodies, seats, rows, &mut recording);
+        let score = RoundScore {
+            unplaced: report.unplaced.clone(), broken: search.broken(&trial), over,
+            alike: held_groups.values().filter(|g| g.alike(&trial, &report.unplaced)).count(),
+        };
+        (report, trial, score, recording.events)
+    };
+    let (seated_report, seated, seated_score, seated_events) = record(&bodies, &seats, &seat_rows);
+    if watch.cancelled() { return SeedReport::default() }
+    // The ordinary packed pass supplies the unseated run's IC/capacitor offsets.
+    let plain_bodies = if found.decoupling.is_empty() { Bodies::new() } else {
+        let (_, packed) = run(None, &BTreeMap::new(), &none, &[], &plain);
+        packed_bodies(&packed, layout.as_ref().expect("seats have a group layout"))
+    };
+    if watch.cancelled() { return SeedReport::default() }
+    let (plain_report, unseated, plain_score, plain_events) = record(&plain_bodies, &plain, &BTreeMap::new());
+    if watch.cancelled() { return SeedReport::default() }
+
+    let guard = SeatGuard { seated: seated_score, plain: plain_score };
+    let decision = guard.decision();
+    let (mut report, events) = if decision == ConformStatus::Kept { (seated_report, seated_events) } else { (plain_report, plain_events) };
+    let delta_wire = search.wirelength(&seated) - search.wirelength(&unseated);
+    for row in &mut report.conformed {
+        let Some(mut seat_row) = seat_rows.remove(&row.blocks[0]) else { continue };
+        if seat_row.status == ConformStatus::Kept {
+            seat_row.status = decision;
+            seat_row.delta_over = Some(guard.seated.over - guard.plain.over);
+            seat_row.delta_wirelength = Some(delta_wire);
+            for &m in held_groups[&row.blocks[0]].mates.iter().flatten() { seat_row.measure_move(unseated[m], seated[m]); }
         }
-        report.seat_guard = guard;
-    } else {
-        watch.kept(&told(&report, &trial, None));
+        *row = seat_row;
     }
-    poses.copy_from_slice(&trial);
+    report.seat_guard = Some(guard);
+    replay(&events, &mut report, poses, watch);
     report
 }
 
@@ -701,12 +806,21 @@ impl ConformSearch {
     }
 }
 
-#[cfg(test)]
-pub(super) fn end_score(board: &Board, circuit: &Circuit, problem: &PlaceProblem, poses: &[Pose], report: &SeedReport) -> RoundScore {
-    let search = ConformSearch::new(board, circuit, problem, report, &BTreeMap::new(), &SeedOpts::default());
-    RoundScore {
-        unplaced: report.unplaced.clone(), broken: search.broken(poses),
-        over: congestion(board, problem, poses, default_cell(board)).over(),
+/// The same final-pose test scores both runs. A copy can be the exemplar even if
+/// transporting from a different, non-cardinal frame would round by a nanometre.
+struct HeldMates {
+    frames: Vec<Pose>,
+    mates: Vec<Vec<usize>>,
+}
+
+impl HeldMates {
+    fn alike(&self, poses: &[Pose], unplaced: &[usize]) -> bool {
+        !self.mates.iter().flatten().any(|m| unplaced.binary_search(m).is_ok())
+            && self.mates.iter().zip(&self.frames).any(|(source, &from)| {
+                self.mates.iter().zip(&self.frames).all(|(copy, &to)| {
+                    source.iter().zip(copy).all(|(&a, &b)| poses[b] == in_copy(poses[a], from, to))
+                })
+            })
     }
 }
 
@@ -742,11 +856,11 @@ impl GroupTrials {
 #[allow(clippy::too_many_arguments)]
 fn conform(
     board: &Board, circuit: &Circuit, problem: &PlaceProblem, intents: &Intents, halos: &BTreeMap<ItemId, Nm>, opts: &SeedOpts,
-    poses: &mut [Pose], report: &mut SeedReport, mut over: i64, mut seat_rows: BTreeMap<BlockId, (ConformRow, Vec<Vec<usize>>)>, watch: &mut dyn SeedWatch,
+    poses: &mut [Pose], report: &mut SeedReport, mut over: i64, seat_rows: &BTreeMap<BlockId, ConformRow>, watch: &mut dyn SeedWatch,
     pool: Option<&Arc<dyn Spawn>>,
-) {
+) -> i64 {
     let groups = identical_instances(board, circuit);
-    if groups.is_empty() { return }
+    if groups.is_empty() { return over }
     let search = Arc::new(ConformSearch::new(board, circuit, problem, report, halos, opts));
     let cell = default_cell(board);
     let mut wirelength = search.wirelength(poses);
@@ -761,9 +875,9 @@ fn conform(
     for (index, copies) in groups.into_iter().enumerate() {
         let block = copies[0].block;
         if !watch.matching(index, of, block) { break }
-        if let Some((row, _)) = seat_rows.remove(&block) {
+        if let Some(row) = seat_rows.get(&block) {
             // These poses already stood (or were refused) at round zero.
-            if !tell(row, report, poses, over, watch) { break }
+            if !tell(row.clone(), report, poses, over, watch) { break }
             continue
         }
         let start = Instant::now();
@@ -824,6 +938,7 @@ fn conform(
         row.wall_time = start.elapsed();
         if !tell(row, report, poses, over, watch) { break }
     }
+    over
 }
 
 struct GroupLayout {

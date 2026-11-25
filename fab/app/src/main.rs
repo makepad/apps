@@ -559,10 +559,11 @@ pub struct App {
     #[rust]
     #[rust]
     plate_revision: u64,
-    /// Eyes toggled and not in the plate yet: (the edit's job, object, printed). They show at
-    /// once; the model and the slice catch up behind them.
+    /// Eyes and hides toggled and not in the plate yet: (the edit's job, object, its flag). They
+    /// show at once and hold over every plate that comes before their job's own, an earlier
+    /// evaluation's included; the model and the slice catch up behind them.
     #[rust]
-    eyes: Vec<(u64, String, bool)>,
+    eyes: Vec<(u64, String, Eye)>,
     /// A whole live revision's print time is estimated after 300 ms without a newer input.
     #[rust]
     estimate_timer: Timer,
@@ -2354,8 +2355,10 @@ impl App {
         if let (true, None, Some(ev)) = (eye_job, &done.update, &self.plate) {
             for p in &mut self.state.plate.parts {
                 p.printed = ev.plate.parts.iter().any(|m| m.object == p.object);
+                p.hidden = ev.plate.placed_parts().position(|m| m.object == p.object).and_then(|i| ev.placed_handles(i)).is_some_and(|h| h.hidden);
             }
             self.show_eyes();
+            self.state.sync_plate_elements();
             self.plate_revision += 1;
             self.state.plate.revision = self.plate_revision;
             cx.redraw_all();
@@ -2654,8 +2657,8 @@ impl App {
             switch_watch::mark("plate info");
             // Until its scene installs, the parts are the old scene's elements: a selected part
             // stays selected, and the code panel on its script (with the caret where it was).
-            self.state.sync_plate_elements();
             self.show_eyes();
+            self.state.sync_plate_elements();
             // a committed plate: its fields are the truth once no drag is live
             if self.state.params.dragging.is_none() {
                 self.state.params.sdf_live.clear();
@@ -4649,7 +4652,7 @@ impl App {
                 if let (false, Some(host)) = (edits.is_empty(), &mut self.host) {
                     let job = host.edit(edits);
                     if let PartAction::SetPrint { objects, print } = a {
-                        self.eyes.extend(objects.iter().map(|object| (job, object.clone(), *print)));
+                        self.eyes.extend(objects.iter().map(|object| (job, object.clone(), Eye::Print(*print))));
                         self.show_eyes();
                         self.plate_revision += 1;
                         self.state.plate.revision = self.plate_revision;
@@ -4657,6 +4660,7 @@ impl App {
                     }
                     // the eye answers at once; the evaluation's own flags follow with the edit
                     if let PartAction::SetHidden { objects, hidden } = a {
+                        self.eyes.extend(objects.iter().map(|object| (job, object.clone(), Eye::Hidden(*hidden))));
                         for part in self.state.plate.parts.iter_mut().filter(|p| objects.contains(&p.object)) {
                             part.hidden = *hidden;
                             if let Some(e) = part.element {
@@ -4673,10 +4677,15 @@ impl App {
     }
 
     /// The eyes on their way to the model, on the plate as shown.
+    /// In job order, so the last toggle of a part wins; before `sync_plate_elements`, which
+    /// hides the scene's elements of the hidden parts.
     fn show_eyes(&mut self) {
-        for (_, object, print) in &self.eyes {
+        for (_, object, eye) in &self.eyes {
             if let Some(p) = self.state.plate.parts.iter_mut().find(|p| p.object == *object) {
-                p.printed = *print;
+                match *eye {
+                    Eye::Print(print) => p.printed = print,
+                    Eye::Hidden(hidden) => p.hidden = hidden,
+                }
             }
         }
     }
@@ -5435,6 +5444,13 @@ impl MatchEvent for App {
             self.ui.redraw(cx);
         }
     }
+}
+
+/// A part's flag toggled ahead of its edit ([`App::show_eyes`]): printed, or hidden from the views.
+#[derive(Clone, Copy, Debug)]
+enum Eye {
+    Print(bool),
+    Hidden(bool),
 }
 
 /// The plate's parts, inserts and solids as the caption counts them:

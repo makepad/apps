@@ -537,7 +537,10 @@ pub struct ElecHost {
     /// once, even if an undo has already taken it back out by the time the caller reads its reply.
     doc_load_rev: u64,
     /// Replaced with each judging, so an older report never lands after a newer one.
-    req_rx: ToUIReceiver<Option<fab_elec_view::ReqShown>>,
+    req_rx: ToUIReceiver<ReqJudged>,
+    /// The newest judging that came back: what the editor and the chip show, and what an AI
+    /// edit's answer compares its commit against (`req_before`, `finish_reqs`).
+    req_judged: Option<ReqJudged>,
     /// What only the app knows for the requirements: the newest case run asked for and the
     /// whole plate's slice figures (`set_print`); the benches come from `req_benches`.
     req_app: fab_elec_host::req_actions::AppFacts,
@@ -912,15 +915,45 @@ struct EngineCall {
     /// An AI edit of what the checks read: the findings shown when it was sent, by stable id, sorted. Its answer
     /// waits for the checks to run on it and says what it changed for them (`CheckWait`).
     before: Option<Vec<u64>>,
+    /// An AI edit of a project with requirements, or one that writes them: the rows shown when it
+    /// was sent (`req_before`). Its answer waits for the requirements judged on its commit.
+    reqs: Option<Vec<fab_elec_host::req_actions::ReqMark>>,
 }
 
-/// An AI edit's answer, held until every check has run on its commit `seq`, then sent with the
-/// findings that are new since `before` and how many the edit cleared.
+/// An AI edit's answer, held until every check has run on its commit `seq` (with the findings
+/// that are new since `before` and how many the edit cleared) and its requirements are judged on
+/// it (with what it changed for them, against `reqs`).
 struct CheckWait {
     call: Option<u64>,
     seq: u64,
     fields: Vec<(String, fab_ai::out::S)>,
-    before: Vec<u64>,
+    /// The findings shown when it was sent; None once its `checks` are in, or when it has none.
+    before: Option<Vec<u64>>,
+    /// The requirement rows shown when it was sent; None once its `requirements` are in, or when
+    /// the project has none.
+    reqs: Option<Vec<fab_elec_host::req_actions::ReqMark>>,
+    /// It answers with `checks`: its requirements are judged on a snapshot its checks ran on.
+    checks: bool,
+}
+
+/// One judging of the requirements: the commit and whether every check had run on the snapshot
+/// it judged, and what it found (None: the project has no requirements).
+#[derive(Clone)]
+struct ReqJudged {
+    seq: u64,
+    checks: bool,
+    shown: Option<Arc<fab_elec_view::ReqShown>>,
+}
+
+/// The commit a snapshot shows; 0 before the first.
+fn commit_seq(snap: &DesignSnapshot) -> u64 {
+    snap.last_commit.as_ref().map_or(0, |commit| commit.seq)
+}
+
+/// Whether the project has a requirements document. O(documents).
+fn has_requirements(snap: &DesignSnapshot) -> bool {
+    use fab_elec_lang::DocKind;
+    snap.docs.as_ref().is_some_and(|docs| docs.texts.iter().any(|text| DocKind::of_name(&text.name) == Some(DocKind::Requirements)))
 }
 
 /// The findings the Checks pane shows (not those waiting for a pour's refill), by stable id,
@@ -945,6 +978,9 @@ struct TextDone {
     /// (`Driver::checked_text`): the text it makes, where its mistake is when it is refused.
     /// None for firmware, checked by its build.
     evaluated: Option<Arc<str>>,
+    /// What an AI's requirements text does to the person's requirements, one line each, for it
+    /// to say (`requirements_changed` in its answer).
+    said: Vec<String>,
 }
 
 /// A text change on its check: what goes to the engine once it passes, and the check's result
@@ -971,6 +1007,8 @@ struct TextChecked {
     compiled: Result<(), String>,
     /// The new text of a change the engine evaluates before committing it (`TextDone::evaluated`).
     evaluated: Option<Arc<str>>,
+    /// `TextDone::said`.
+    said: Vec<String>,
 }
 
 /// `elec.flash.ask`: the Firmware pane's Flash to row brought forward for the person, and what
@@ -1098,6 +1136,7 @@ impl ElecHost {
             req_task: None,
             doc_load_rev: 0,
             req_rx: ToUIReceiver::default(),
+            req_judged: None,
             req_app: Default::default(),
             req_benches: Vec::new(),
             req_lowering: None,
@@ -1355,9 +1394,14 @@ impl ElecHost {
             self.answer(Some(call), Err("the plate's electronics loaded again: the run started over".into()));
         }
         // a placement committed before the reload is answered without its checks
-        for CheckWait { call, mut fields, .. } in std::mem::take(&mut self.check_waits) {
+        for CheckWait { call, mut fields, before, reqs, .. } in std::mem::take(&mut self.check_waits) {
             use fab_ai::out;
-            fields.push(("checks".into(), out::obj(vec![("current", out::flag(false)), ("why", out::s("the plate's electronics loaded again before the checks ran"))])));
+            if before.is_some() {
+                fields.push(("checks".into(), out::obj(vec![("current", out::flag(false)), ("why", out::s("the plate's electronics loaded again before the checks ran"))])));
+            }
+            if reqs.is_some() {
+                fields.push(("requirements".into(), out::obj(vec![("current", out::flag(false)), ("why", out::s("the plate's electronics loaded again before the requirements were judged"))])));
+            }
             self.answer(call, Ok(out::text(&out::S::Object(None, fields))));
         }
         self.gens.clear();
@@ -1395,6 +1439,7 @@ impl ElecHost {
         let old = self.driver.reset();
         self.case_check_rx = ToUIReceiver::default();
         self.req_rx = ToUIReceiver::default();
+        self.req_judged = None;
         self.bom_rx = Default::default();
         self.bom_design = None;
         self.req_benches.clear();
@@ -2006,11 +2051,17 @@ impl ElecHost {
             self.rates_task = None;
             self.bom_design = None;
         }
-        while let Ok(shown) = self.req_rx.try_recv() {
+        let mut judged = false;
+        while let Ok(newer) = self.req_rx.try_recv() {
             if cx.get_global_ref::<ElecLive>().is_some() {
-                cx.get_global::<ElecLive>().requirements = shown.map(Arc::new);
+                cx.get_global::<ElecLive>().requirements = newer.shown.clone();
                 makepad_widgets::SignalToUI::set_ui_signal();
             }
+            self.req_judged = Some(newer);
+            judged = true;
+        }
+        if judged {
+            self.finish_reqs();
         }
         while let Ok(checked) = self.case_check_rx.try_recv() {
             for (unit, sets) in checked.keepouts {
@@ -2346,9 +2397,8 @@ impl ElecHost {
     /// At most one job per shown snapshot. O(documents) here; the facts and the judging,
     /// O(requirements text + units x parts + findings), on the pool.
     fn judge_requirements(&mut self, cx: &mut Cx, snap: &Arc<DesignSnapshot>) {
-        use fab_elec_lang::DocKind;
-        let has = snap.docs.as_ref().is_some_and(|docs| docs.texts.iter().any(|text| DocKind::of_name(&text.name) == Some(DocKind::Requirements)));
-        if !has {
+        let (seq, checks) = (commit_seq(snap), fab_elec_host::edit_actions::checks_current(snap));
+        if !has_requirements(snap) {
             if let Some(task) = self.req_task.take() {
                 task.cancel();
             }
@@ -2357,6 +2407,8 @@ impl ElecHost {
                 cx.get_global::<ElecLive>().requirements = None;
                 makepad_widgets::SignalToUI::set_ui_signal();
             }
+            self.req_judged = Some(ReqJudged { seq, checks, shown: None });
+            self.finish_reqs();
             return;
         }
         let snap = snap.clone();
@@ -2368,7 +2420,7 @@ impl ElecHost {
             let docs = snap.docs.clone().unwrap_or_default();
             let judged = shown(&docs, &app_facts(&snap, &app));
             if makepad_widgets::makepad_platform::thread::checkpoint().is_ok() {
-                let _ = tx.send(judged);
+                let _ = tx.send(ReqJudged { seq, checks, shown: judged.map(Arc::new) });
             }
         }) {
             Ok(task) => {
@@ -2611,17 +2663,46 @@ impl ElecHost {
             && !self.engine_calls.iter().any(|call| call.before.is_some())
     }
 
-    /// An edit's answer, catalog action or text change alike: sent now, or, with `before` (an AI
-    /// edit of what the checks read, sent when they were quiet), held until every check has run on
-    /// its commit `seq`; `finish_checks` then adds `checks`. O(answer fields).
-    fn answer_edit(&mut self, call: Option<u64>, seq: u64, fields: Vec<(&str, fab_ai::out::S)>, notes: Vec<(String, String)>, before: Option<Vec<u64>>) {
+    /// Whether an AI edit may go to the engine as far as the requirements go: the project has
+    /// none, or those shown were judged on the latest commit and no other edit waits for its own,
+    /// so the rows its answer compares against are the ones its commit starts from
+    /// (`req_before`). O(engine calls + waits).
+    fn reqs_quiet(&self, snap: &DesignSnapshot) -> bool {
+        !has_requirements(snap) || (self.req_judged.as_ref().is_some_and(|judged| judged.seq == commit_seq(snap))
+            && self.check_waits.iter().all(|wait| wait.reqs.is_none()) && !self.engine_calls.iter().any(|call| call.reqs.is_some()))
+    }
+
+    /// The requirement rows an AI edit's answer compares its commit against: those shown now.
+    /// None when nobody hears the answer, or when the project has no requirements and the edit
+    /// writes none. O(requirements).
+    fn req_before(&self, heard: bool, writes: bool) -> Option<Vec<fab_elec_host::req_actions::ReqMark>> {
+        if !heard {
+            return None;
+        }
+        match self.req_judged.as_ref().and_then(|judged| judged.shown.as_ref()) {
+            Some(shown) => Some(fab_elec_host::req_actions::marks(&shown.report)),
+            None => writes.then(Vec::new),
+        }
+    }
+
+    /// An edit's answer, catalog action or text change alike: sent now, or held. With `before` (an
+    /// AI edit of what the checks read, sent when they were quiet) until every check has run on its
+    /// commit `seq`, when `finish_checks` adds `checks`; with `reqs` (an AI edit of a project with
+    /// requirements, sent when they were quiet) until they are judged on it, when `finish_reqs`
+    /// adds `requirements`. O(answer fields).
+    fn answer_edit(&mut self, call: Option<u64>, seq: u64, fields: Vec<(&str, fab_ai::out::S)>, notes: Vec<(String, String)>, before: Option<Vec<u64>>,
+        reqs: Option<Vec<fab_elec_host::req_actions::ReqMark>>) {
         use fab_ai::out;
         let mut fields: Vec<_> = fields.into_iter().map(|(key, value)| (key.to_owned(), value)).collect();
         fields.extend(notes.into_iter().map(|(key, value)| (key, out::S::Verbatim(value))));
-        match before {
-            Some(before) => self.check_waits.push(CheckWait { call, seq, fields, before }),
-            None => self.answer(call, Ok(out::text(&out::S::Object(None, fields)))),
+        if before.is_none() && reqs.is_none() {
+            self.answer(call, Ok(out::text(&out::S::Object(None, fields))));
+            return;
         }
+        let checks = before.is_some();
+        self.check_waits.push(CheckWait { call, seq, fields, before, reqs, checks });
+        // the requirements judged on this commit may be in already
+        self.finish_reqs();
     }
 
     /// Start the held calls that can go now, in arrival order: one that must wait keeps the ones
@@ -2749,6 +2830,11 @@ impl ElecHost {
             if !self.settled || self.outside.is_some() || self.driver.previewing() {
                 return;
             }
+            // An AI edit's answer says what it did to the requirements: it starts from rows judged
+            // on the latest commit, and from no other edit's.
+            if next.call.is_some() && matches!(next.by, By::Ai { .. }) && !self.reqs_quiet(snap) {
+                return;
+            }
             if next.name == ELEC_TEXT {
                 let held = self.held_calls.pop_front().expect("a front call");
                 let snap = snap.clone();
@@ -2770,11 +2856,13 @@ impl ElecHost {
                     }
                     Ok(fab_elec_host::req_actions::ReqEdit::New { doc, text }) => {
                         let lines = vec![0..text.lines().count()];
+                        let said = if person { Vec::new() } else { fab_elec_host::req_actions::requirements_changed("", &text) };
+                        let reqs = self.req_before(held.call.is_some() && !person, true);
                         let (tx, rx) = std::sync::mpsc::channel();
                         self.driver.docs(vec![DocSet::Add { name: doc.clone(), text: text.into() }], format!("Add {doc}"), held.by, tx);
                         let text = TextDone { form_name: add_form(held.name, held.by, &held.args).map(str::to_owned),
-                            doc, rev: self.doc_load_rev, lines, compiled: Ok(()), id: None, evaluated: None };
-                        self.engine_calls.push(EngineCall { call: held.call.map(EngineCaller::Chat), name: held.name, rx, text: Some(text), scope: None, before: None });
+                            doc, rev: self.doc_load_rev, lines, compiled: Ok(()), id: None, evaluated: None, said };
+                        self.engine_calls.push(EngineCall { call: held.call.map(EngineCaller::Chat), name: held.name, rx, text: Some(text), scope: None, before: None, reqs });
                     }
                     Err(why) => self.refuse_form(cx, held.call, add_form(held.name, held.by, &held.args), why),
                 }
@@ -2787,13 +2875,14 @@ impl ElecHost {
             }
             let held = self.held_calls.pop_front().expect("a front call");
             let before = checks.then(|| shown_findings(snap));
+            let reqs = self.req_before(held.call.is_some() && matches!(held.by, By::Ai { .. }), false);
             let (tx, rx) = std::sync::mpsc::channel();
             self.driver.invoke(held.name.to_string(), held.args, false, held.by, tx);
             let call = match held.tidy {
                 Some(unit) => Some(EngineCaller::Tidy { bed: held.bed, unit }),
                 None => held.call.map(EngineCaller::Chat),
             };
-            self.engine_calls.push(EngineCall { call, name: held.name, rx, text: None, scope: None, before });
+            self.engine_calls.push(EngineCall { call, name: held.name, rx, text: None, scope: None, before, reqs });
         }
     }
 
@@ -2841,6 +2930,8 @@ impl ElecHost {
             if requirements {
                 fab_elec_host::req_actions::check_text(doc.doc, &name, &base, &found.text, ai).map_err(refuse)?;
             }
+            // what an AI's text does to the person's requirements, for it to say
+            let said = if requirements && ai { fab_elec_host::req_actions::requirements_changed(&base, &found.text) } else { Vec::new() };
             let compiled = match check {
                 None => Ok(()),
                 Some(Ok(mut input)) => {
@@ -2859,7 +2950,7 @@ impl ElecHost {
             // One replacement, as the pane's typing sends: one revision on, one undo step.
             let edit = fab_elec_design::TextEdit::trimmed(doc.doc, &base, &found.text);
             let evaluated = evaluate.then(|| Arc::from(found.text.as_str()));
-            Ok(TextChecked { edit, lines: found.lines, compiled, evaluated })
+            Ok(TextChecked { edit, lines: found.lines, compiled, evaluated, said })
         };
         let (tx, rx) = to_ui_oneshot();
         match cx.task_pool().submit_named(Class::Interactive, "elec text check", move || { let _ = tx.send(job()); }) {
@@ -2905,6 +2996,8 @@ impl ElecHost {
             }
             Ok(checked) => {
                 let before = check.checks.then(|| shown_findings(snap.expect("quiet checks have a snapshot")));
+                let writes = fab_elec_lang::DocKind::of_name(&check.name) == Some(fab_elec_lang::DocKind::Requirements);
+                let reqs = self.req_before(check.call.is_some() && matches!(check.by, By::Ai { .. }), writes);
                 let (tx, rx) = std::sync::mpsc::channel();
                 let label = format!("Edit {}", check.name);
                 if checked.evaluated.is_some() {
@@ -2914,8 +3007,9 @@ impl ElecHost {
                 }
                 let text = TextDone {
                     form_name: check.form_name, doc: check.name, rev: check.rev, lines: checked.lines, compiled: checked.compiled, id: Some(check.doc), evaluated: checked.evaluated,
+                    said: checked.said,
                 };
-                self.engine_calls.push(EngineCall { call: check.call.map(EngineCaller::Chat), name: ELEC_TEXT, rx, text: Some(text), scope: None, before });
+                self.engine_calls.push(EngineCall { call: check.call.map(EngineCaller::Chat), name: ELEC_TEXT, rx, text: Some(text), scope: None, before, reqs });
             }
         }
         true
@@ -3072,7 +3166,7 @@ impl ElecHost {
                 }
                 Err(TryRecvError::Disconnected) => Err(()),
             };
-            let EngineCall { call, name, text, scope, before, .. } = self.engine_calls.remove(at);
+            let EngineCall { call, name, text, scope, before, reqs, .. } = self.engine_calls.remove(at);
             let call = match call {
                 Some(EngineCaller::Chat(id)) => Some(id),
                 Some(EngineCaller::Tidy { bed, unit }) => {
@@ -3130,8 +3224,11 @@ impl ElecHost {
                         ("seq", out::int(seq)), ("label", out::s(label)), ("doc", out::s(text.doc)), ("rev", out::int(text.rev + 1)),
                         ("lines", out::arr(lines)),
                     ];
+                    if !text.said.is_empty() {
+                        fields.push(("requirements_changed", out::arr(text.said.into_iter().map(out::s))));
+                    }
                     if text.id.is_none() {
-                        self.answer_edit(call, seq, fields, notes, before);
+                        self.answer_edit(call, seq, fields, notes, before, reqs);
                         continue;
                     }
                     // A build of the new text replaces the running image, which starts the run over;
@@ -3151,7 +3248,7 @@ impl ElecHost {
                         }
                     }
                     fields.push(("take", take));
-                    self.answer_edit(call, seq, fields, notes, before);
+                    self.answer_edit(call, seq, fields, notes, before, reqs);
                 }
                 Ok(Outcome::Done { seq, label, created, by, targets, circuit, notes, .. }) => {
                     self.done_seq = self.done_seq.max(seq);
@@ -3179,7 +3276,7 @@ impl ElecHost {
                     if name == fab_elec_host::edit_actions::ROUTE.name {
                         fields.push(("route", self.route_summary()));
                     }
-                    self.answer_edit(call, seq, fields, notes, before);
+                    self.answer_edit(call, seq, fields, notes, before, reqs);
                 }
                 // A text change the engine refused (the document moved on, another load) says
                 // what to do next in the AI's words.
@@ -3271,13 +3368,14 @@ impl ElecHost {
         use fab_ai::out;
         let Some(snap) = self.driver.snap().cloned() else { return };
         let at = snap.last_commit.as_ref().map_or(0, |commit| commit.seq);
-        if !fab_elec_host::edit_actions::checks_current(&snap) || !self.check_waits.iter().any(|wait| wait.seq <= at) {
+        if !fab_elec_host::edit_actions::checks_current(&snap) || !self.check_waits.iter().any(|wait| wait.before.is_some() && wait.seq <= at) {
             return;
         }
         let shown = shown_findings(&snap);
-        let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.check_waits).into_iter().partition(|wait| wait.seq <= at);
+        let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.check_waits).into_iter().partition(|wait| wait.before.is_some() && wait.seq <= at);
         self.check_waits = waiting;
-        for CheckWait { call, mut fields, before, .. } in ready {
+        for mut wait in ready {
+            let before = wait.before.take().expect("a wait for its checks");
             let mut new: Vec<&fab_elec_circuit::Violation> = snap.violations.value.iter()
                 .filter(|v| shown.binary_search(&v.id).is_ok() && before.binary_search(&v.id).is_err()).collect();
             new.sort_by(|a, b| b.severity.cmp(&a.severity).then(a.id.cmp(&b.id)));
@@ -3290,7 +3388,34 @@ impl ElecHost {
             if new.len() > listed {
                 checks.push(("more", out::s(format!("{} more new findings: elec.check.list lists them", new.len() - listed))));
             }
-            fields.push(("checks".into(), out::obj(checks)));
+            wait.fields.push(("checks".into(), out::obj(checks)));
+            if wait.reqs.is_some() {
+                self.check_waits.push(wait);
+            } else {
+                self.answer(wait.call, Ok(out::text(&out::S::Object(None, wait.fields))));
+            }
+        }
+        self.finish_reqs();
+    }
+
+    /// Answer the AI edits whose checks are in and whose requirements are judged on their commit
+    /// (on a snapshot their checks ran on, for one that answers `checks`): the answer gains
+    /// `requirements`, what the edit changed for them against the rows shown when it was sent
+    /// (`req_actions::req_delta`). O(requirements) per answer; nothing while none is ready.
+    fn finish_reqs(&mut self) {
+        use fab_ai::out;
+        let Some(ReqJudged { seq, checks, shown }) = self.req_judged.clone() else { return };
+        let ready = |wait: &CheckWait| wait.before.is_none() && wait.reqs.is_some() && wait.seq <= seq && (checks || !wait.checks);
+        if !self.check_waits.iter().any(ready) {
+            return;
+        }
+        let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.check_waits).into_iter().partition(ready);
+        self.check_waits = waiting;
+        for CheckWait { call, mut fields, reqs, .. } in ready {
+            let reqs = reqs.expect("a wait for its requirements");
+            if let Some(delta) = fab_elec_host::req_actions::req_delta(&reqs, shown.as_ref().map(|shown| &shown.report)) {
+                fields.push(("requirements".into(), out::S::Verbatim(delta)));
+            }
             self.answer(call, Ok(out::text(&out::S::Object(None, fields))));
         }
     }
@@ -5476,6 +5601,28 @@ bench("press", {circuit: "ledavr"}, fn(b, c) {
         idle(&mut host, &mut cx, "undo document creation");
         assert!(host.driver.snap().unwrap().docs.as_ref().unwrap().texts.iter().all(|d| d.name != name),
             "one undo removes the newly created requirements document");
+
+        // Each AI edit's answer says what it did to the person's requirements once they are judged
+        // on its commit, and an AI change of a requirement's own text says so in lines to repeat.
+        let args = vec![("name".into(), "two layers".into()), ("measure".into(), r#"board("ledctl").layers"#.into()), ("bound".into(), "{max: 2}".into())];
+        host.run_action(&mut cx, "elec.req.add", args, By::Ai { turn: 0, call: 21 }, Some(21));
+        idle(&mut host, &mut cx, "the AI's first requirement");
+        let answers = host.take_answers();
+        assert!(matches!(answers.as_slice(), [(21, true, text)] if text.contains("requirements: {met: true changed: [{name: \"two layers\" was: new now: pass")
+            && text.contains("requirements_changed: [\"added the requirement `two layers`: board(\\\"ledctl\\\").layers {max: 2}\"]")),
+            "the first requirement's answer judges it on its commit and says it was added: {answers:?}");
+        let rev = host.driver.snap().unwrap().docs.as_ref().unwrap().texts.iter().find(|d| d.name == name).expect("the requirements document").rev;
+        let tighter = fab_elec_host::doc_actions::TextChange::Replace(vec![("{max: 2}".into(), "{max: 1}".into())]);
+        let (ok, text, _) = ai_text(&mut host, &mut cx, name, rev, tighter, 22);
+        assert!(ok && text.contains("requirements_changed: [\"changed the person's requirement `two layers`: {max: 2} → {max: 1}\"]")
+            && text.contains("requirements: {met: false changed: [{name: \"two layers\" was: pass now: fail"),
+            "a bound the AI's text moved is said, and the row it fails is in the answer: {text}");
+        host.run_action(&mut cx, "elec.part.place", with(&[("part", "lamps[0].r"), ("at", "[31mm 22mm]")]), By::Ai { turn: 0, call: 23 }, Some(23));
+        idle(&mut host, &mut cx, "the AI's move with requirements");
+        let answers = host.take_answers();
+        assert!(matches!(answers.as_slice(), [(23, true, text)] if text.contains("checks: {") && text.contains("requirements: {met: false")
+            && !text.contains("two layers") && !text.contains("requirements_changed")),
+            "an edit of the board answers with its checks and the requirements judged after them, naming no row it left alone: {answers:?}");
 
     }
 

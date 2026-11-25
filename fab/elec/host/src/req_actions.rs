@@ -58,7 +58,9 @@ const EDIT_RETURNS: &str = "seq: int  the edit's step
 label: text
 doc: text  the requirements document changed
 rev: int  its revision after the change
-lines: [[int]]  the lines changed, each [first last] from 1";
+lines: [[int]]  the lines changed, each [first last] from 1
+requirements_changed: [text]  what the edit did to the person's requirements: say each line to the person
+requirements: {..}  once judged on the edit, as every elec edit answers it: met, changed, waiting";
 
 const NAME: FieldDef = FieldDef {
     name: "name", kind: FieldKind::Text, required: true, default: "",
@@ -383,6 +385,105 @@ pub fn req_list(docs: &DocsView, facts: &Facts, args: &[(String, String)]) -> Re
     Ok(out)
 }
 
+/// A requirement as an edit's answer compares it before and after: its status word, and whether
+/// its value waits for its producer to run again (stale).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReqMark {
+    pub name: String,
+    pub word: &'static str,
+    pub stale: bool,
+}
+
+/// Each row of `report` as [`req_delta`] compares it, in report order. O(rows).
+pub fn marks(report: &Report) -> Vec<ReqMark> {
+    report.rows.iter().map(|row| ReqMark { name: row.name.clone(), word: row.status.word(), stale: row.stale }).collect()
+}
+
+/// The `requirements` field of an AI edit's answer, in `elec.req.list`'s words: the rows shown
+/// when the edit was sent (`before`) against the report judged on its commit (None: the project
+/// has no requirements now). `met` as `elec.req.list` gives it; `changed`, each row whose status
+/// the edit moved (`was: new` for a row it wrote, `now: removed` for one it took out), with its
+/// value, bound and an unknown's why; `waiting`, each row not waived whose value is from before
+/// the edit until its producer runs again (the checks, the case checks, Check bench, the slice),
+/// with why. A row that only went stale waits; it is not counted as changed. None when there are
+/// no requirements before or after. O(rows log rows).
+pub fn req_delta(before: &[ReqMark], after: Option<&Report>) -> Option<String> {
+    let rows = after.map_or(&[][..], |report| report.rows.as_slice());
+    if before.is_empty() && rows.is_empty() {
+        return None;
+    }
+    let was: std::collections::HashMap<&str, &ReqMark> = before.iter().map(|mark| (mark.name.as_str(), mark)).collect();
+    let (mut changed, mut waiting) = (Vec::new(), Vec::new());
+    for row in rows {
+        let why = match &row.status {
+            Status::Unknown(why) => Some(why.as_str()),
+            _ => None,
+        };
+        if row.stale && !matches!(row.status, Status::Waived { .. }) {
+            let why = why.map_or("", |why| why.strip_prefix("stale: ").unwrap_or(why));
+            waiting.push(format!("{{name: {} why: {}}}", quote(&row.name), quote(why)));
+            continue;
+        }
+        let from = was.get(row.name.as_str()).map_or("new", |mark| mark.word);
+        if from == row.status.word() {
+            continue;
+        }
+        let mut line = format!("{{name: {} was: {from} now: {}", quote(&row.name), row.status.word());
+        if let Some(value) = &row.value {
+            write!(line, " value: {}", quote(value)).unwrap();
+        }
+        write!(line, " bound: {}", quote(&row.bound)).unwrap();
+        if let Some(why) = why {
+            write!(line, " why: {}", quote(why)).unwrap();
+        }
+        line.push('}');
+        changed.push(line);
+    }
+    let now: std::collections::HashSet<&str> = rows.iter().map(|row| row.name.as_str()).collect();
+    for mark in before.iter().filter(|mark| !now.contains(mark.name.as_str())) {
+        changed.push(format!("{{name: {} was: {} now: removed}}", quote(&mark.name), mark.word));
+    }
+    let mut out = format!("{{met: {}", !rows.is_empty() && after.is_some_and(Report::met));
+    if !changed.is_empty() {
+        write!(out, " changed: [{}]", changed.join(" ")).unwrap();
+    }
+    if !waiting.is_empty() {
+        write!(out, " waiting: [{}]", waiting.join(" ")).unwrap();
+    }
+    out.push('}');
+    Some(out)
+}
+
+/// What a requirements document's new text does to the person's requirements, one plain line
+/// each, for the AI to say in its reply as it says `expects_changed`: a requirement added, taken
+/// out, or measured or bounded otherwise; a waiver proposed or taken out. Statements that do not
+/// read are not compared (the text's check refuses the ones a change adds). O(text).
+pub fn requirements_changed(before: &str, after: &str) -> Vec<String> {
+    let (was, _) = fab_elec_req::read(DocId(0), before);
+    let (now, _) = fab_elec_req::read(DocId(0), after);
+    let stated = |r: &fab_elec_req::Requirement| if r.bound_text.is_empty() { r.measure_text.clone() } else { format!("{} {}", r.measure_text, r.bound_text) };
+    let mut lines = Vec::new();
+    for r in &now.requirements {
+        match was.requirements.iter().find(|w| w.name == r.name) {
+            None => lines.push(format!("added the requirement `{}`: {}", r.name, stated(r))),
+            Some(w) if w.measure_text != r.measure_text => lines.push(format!("changed the person's requirement `{}`: {} → {}", r.name, stated(w), stated(r))),
+            Some(w) if w.bound_text != r.bound_text => lines.push(format!("changed the person's requirement `{}`: {} → {}", r.name, w.bound_text, r.bound_text)),
+            Some(_) => {}
+        }
+    }
+    for w in was.requirements.iter().filter(|w| !now.requirements.iter().any(|r| r.name == w.name)) {
+        lines.push(format!("took out the person's requirement `{}`: {}", w.name, stated(w)));
+    }
+    let same = |a: &fab_elec_req::Waiver, b: &fab_elec_req::Waiver| a.name == b.name && a.reason == b.reason && a.proposed == b.proposed;
+    for v in now.waivers.iter().filter(|v| v.proposed && !was.waivers.iter().any(|w| same(w, v))) {
+        lines.push(format!("proposed waiving `{}` because {}: the person accepts or declines it", v.name, v.reason));
+    }
+    for w in was.waivers.iter().filter(|w| !w.proposed && !now.waivers.iter().any(|v| same(v, w))) {
+        lines.push(format!("took out the person's waiver of `{}` ({})", w.name, w.reason));
+    }
+    lines
+}
+
 /// A requirements document's new text, for `fab.elec_text`: refused when it adds a mistake the
 /// text it replaces did not have (each located, one per line), so a person's half-typed line
 /// does not stop an edit elsewhere. O(text).
@@ -525,6 +626,10 @@ mod tests {
         let edited = engine.snapshot();
         let (after, _) = super::report(&docs, &design_facts(&edited));
         assert_eq!((status(&after, "fits a 60 x 40 case"), after.row("fits a 60 x 40 case").unwrap().value.as_deref()), (&Status::Fail, Some("70 x 50 mm")), "the outline edit flips the size row");
+        // An edit's answer says what it moved: the rows shown when it was sent against its commit's.
+        let delta = req_delta(&marks(&report), Some(&after)).expect("requirements before and after");
+        assert!(delta.starts_with("{met: false changed: [{name: \"fits a 60 x 40 case\" was: pass now: fail value: \"70 x 50 mm\" bound: \"max 60 x 40 mm\"}]")
+            && delta.matches("was:").count() == 1, "only the row the edit moved, with its value and bound: {delta}");
         // While DRC runs, the snapshot the engine publishes has that stage stale.
         let mut running = DesignSnapshot::clone(&edited);
         running.stale = fab_elec_view::StageFlags::DRC;
@@ -533,6 +638,10 @@ mod tests {
         assert!(matches!(&drc.status, Status::Unknown(why) if why.contains("still running")) && drc.stale && drc.value.is_some(),
             "a check still running makes its rows unknown, with the last count shown: {:?}", drc);
         assert_eq!(status(&after, "ERC clean"), &drc.status, "every checks row waits for the checks, a passing one too");
+        let delta = req_delta(&marks(&report), Some(&after)).unwrap();
+        assert!(delta.contains("waiting: [") && delta.contains("{name: \"DRC clean\" why: \"") && delta.contains("{name: \"ERC clean\" why: \"")
+            && !delta.contains("name: \"DRC clean\" was:") && !delta.contains("name: \"ERC clean\" was:"),
+            "rows whose producer runs again wait, with why; going stale is no change: {delta}");
 
         // Mistakes: located; an edit is refused only for one it adds.
         let broken = format!("{}require(\"thin\", board(\"ledctl\").volume, {{max: 1}})\n", fab_elec_fixtures::LEDCTL_REQ);
@@ -554,6 +663,11 @@ mod tests {
         assert_eq!((doc.as_str(), rev), (NAME, 0), "an add writes the requirements document, from the revision it read");
         let (after, _) = super::report(&self::docs(&added), &design_facts(&snap));
         assert_eq!((status(&after, "fits a tin"), after.rows.len()), (&Status::Pass, 12), "the added requirement is judged with the rest");
+        assert!(req_delta(&marks(&report), Some(&after)).unwrap().contains("changed: [{name: \"fits a tin\" was: new now: pass value: \"50 x 30 mm\""),
+            "a row the edit wrote is new");
+        assert_eq!(requirements_changed(fab_elec_fixtures::LEDCTL_REQ, &added), ["added the requirement `fits a tin`: board(\"ledctl\").size {max: [80mm 50mm]}"],
+            "the AI says what it added");
+        assert_eq!(req_delta(&[], None), None, "no requirements before or after: no field");
         let refused = req_edit(&docs, "elec.req.add", &args(&[("name", "x"), ("measure", "board(\"ledctl\").volume"), ("bound", "{max: 1}")]), false).unwrap_err();
         assert!(refused.contains("does not read as one requirement"), "a measure the reader does not know is refused: {refused}");
         let (_, _, waived) = edit(req_edit(&docs, "elec.req.waive", &args(&[("name", "DRC clean"), ("reason", "routing comes next")]), true).unwrap());
@@ -572,6 +686,15 @@ mod tests {
         assert_eq!(unwaived, fab_elec_fixtures::LEDCTL_REQ, "unwaive undoes waive's text");
         let (_, _, removed) = edit(req_edit(&docs, "elec.req.remove", &args(&[("name", "two layers")]), false).unwrap());
         assert!(!removed.contains("two layers") && removed.len() < fab_elec_fixtures::LEDCTL_REQ.len(), "remove takes the statement's line");
+        let (gone, _) = super::report(&self::docs(&removed), &design_facts(&snap));
+        assert!(req_delta(&marks(&report), Some(&gone)).unwrap().contains("{name: \"two layers\" was: pass now: removed}"), "a row the edit took out is removed");
+        // What the AI's text does to the person's requirements, in lines it repeats.
+        let bounded = fab_elec_fixtures::LEDCTL_REQ.replace("layers, {max: 2}", "layers, {max: 4}");
+        assert_eq!(requirements_changed(fab_elec_fixtures::LEDCTL_REQ, &bounded), ["changed the person's requirement `two layers`: {max: 2} → {max: 4}"], "a bound moved");
+        assert_eq!(requirements_changed(fab_elec_fixtures::LEDCTL_REQ, &removed), ["took out the person's requirement `two layers`: board(\"ledctl\").layers {max: 2}"], "a requirement taken out");
+        assert_eq!(requirements_changed(fab_elec_fixtures::LEDCTL_REQ, &proposed), ["proposed waiving `DRC clean` because routing comes next: the person accepts or declines it"], "a proposal");
+        assert_eq!(requirements_changed(&waived, fab_elec_fixtures::LEDCTL_REQ), ["took out the person's waiver of `DRC clean` (routing comes next)"], "a waiver taken out");
+        assert!(requirements_changed(fab_elec_fixtures::LEDCTL_REQ, fab_elec_fixtures::LEDCTL_REQ).is_empty(), "the same text says nothing");
         let project = DocsView { texts: ["part.part.splash", "ledctl.ckt.splash", "aux.ckt.splash"].iter().enumerate()
             .map(|(i, name)| DocText { doc: DocId(i as u32), name: (*name).into(), rev: 0, text: "".into() }).collect(),
             ..Default::default() };

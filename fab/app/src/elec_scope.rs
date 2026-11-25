@@ -363,7 +363,7 @@ impl ElecHost {
             let (tx, rx) = std::sync::mpsc::channel();
             self.driver.invoke("elec.bench.probe".to_string(), args, false, by, tx);
             let edit = ScopeEdit { reply, bench: name, removed, was };
-            self.engine_calls.push(EngineCall { call: None, name: "elec.bench.probe", rx, text: None, scope: Some(edit), before: None });
+            self.engine_calls.push(EngineCall { call: None, name: "elec.bench.probe", rx, text: None, scope: Some(edit), before: None, reqs: None });
         }
     }
 

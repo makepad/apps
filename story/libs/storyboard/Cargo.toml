@@ -20,10 +20,11 @@ publish = false
 name = "makepad_story_storyboard"
 
 [dependencies]
+makepad-splash-syntax = { path = "../../../libs/splash_syntax" }
 makepad-strict-json = { path = "../../../../../libs/strict_json" }
-# The tool table's types (ToolSpec, Family) the storyboard tools are written in.
-makepad-studio-api = { path = "../../../../apps/libs/studio_api" }
 
 [dev-dependencies]
+# Checks the storyboard tools against the shared registry.
+makepad-studio-api = { path = "../../../../apps/libs/studio_api" }
 # Proves a written board is Splash: it evaluates in the real VM.
 makepad-script = { path = "../../../../../platform/script" }

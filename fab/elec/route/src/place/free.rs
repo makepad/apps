@@ -4,6 +4,7 @@
 use super::Pose;
 use fab_elec_board::placement::{body_at, exact_box, hole_cores, pads_box, PlacementIndex, Region};
 use fab_elec_board::{resolve_rules, Board};
+use fab_elec_circuit::Edge;
 use fab_elec_core::{BBox, ItemId, Nm, P};
 use std::collections::BTreeSet;
 
@@ -46,9 +47,19 @@ impl<'a> Free<'a> {
     /// exact test. Cost: per window, O(k^2 log k) for k obstacles in it, plus one exact test per
     /// candidate tried.
     pub fn nearest(&self, id: ItemId, pose: Pose, grid: Nm) -> Option<P> {
-        if self.fits(id, pose) { return Some(pose.at) }
+        self.search(id, pose, grid, None)
+    }
+
+    /// The legal spot nearest `pose.at` on `edge` of the outline's box: the part flush against
+    /// it (its body's box meets that side, or its pads' box the inset's), sliding along it only.
+    /// None when the board has no outline or the edge no room for the part.
+    pub fn nearest_on_edge(&self, id: ItemId, pose: Pose, grid: Nm, edge: Edge) -> Option<P> {
+        self.search(id, pose, grid, Some(edge))
+    }
+
+    fn search(&self, id: ItemId, pose: Pose, grid: Nm, line: Option<Edge>) -> Option<P> {
+        if line.is_none() && self.fits(id, pose) { return Some(pose.at) }
         let part = self.board.placed_item(id)?;
-        let want = pose.at;
         let shape = body_at(part, P::ZERO, pose.rot, pose.side, true);
         let body_exact = exact_box(&shape).is_some();
         let body = shape.bbox();
@@ -71,6 +82,18 @@ impl<'a> Free<'a> {
             }
             if allowed.min.x > allowed.max.x || allowed.min.y > allowed.max.y { return None }
         }
+        // On an edge, the anchor is where the part's far side meets it, and only the other axis
+        // is searched.
+        let want = match line {
+            None => pose.at,
+            Some(_) if self.region.is_none() => return None,
+            Some(Edge::Left) => P::new(allowed.min.x, pose.at.y),
+            Some(Edge::Right) => P::new(allowed.max.x, pose.at.y),
+            Some(Edge::Bottom) => P::new(pose.at.x, allowed.min.y),
+            Some(Edge::Top) => P::new(pose.at.x, allowed.max.y),
+        };
+        let (fixed_x, fixed_y) = (matches!(line, Some(Edge::Left | Edge::Right)), matches!(line, Some(Edge::Bottom | Edge::Top)));
+        if line.is_some() && self.fits(id, Pose { at: want, ..pose }) { return Some(want) }
         // Past `reach` the window holds everything: no obstacle or edge is left to find.
         let world = self.region.as_ref().map_or(BBox::EMPTY, Region::outline_box).union(self.index.bounds()).union(BBox::point(want));
         let world = BBox::new(world.min.sub(body.max), world.max.sub(body.min));
@@ -117,6 +140,8 @@ impl<'a> Free<'a> {
                 let d = dx * dx + dy * dy;
                 if d > tried && d <= i128::from(r) * i128::from(r) { points.push((d, y, x)) }
             };
+            if fixed_x { xs = vec![want.x] }
+            if fixed_y { ys = vec![want.y] }
             xs.sort_unstable();
             xs.dedup();
             ys.sort_unstable();
@@ -137,8 +162,9 @@ impl<'a> Free<'a> {
             for &x in xs {
                 column(x, &mut ys.iter().copied(), &mut keep);
             }
-            let lattice_ys: Vec<Nm> = lattice(window.min.y, window.max.y).collect();
-            for x in lattice(window.min.x, window.max.x) {
+            let lattice_ys: Vec<Nm> = if fixed_y { vec![want.y] } else { lattice(window.min.y, window.max.y).collect() };
+            let lattice_xs: Vec<Nm> = if fixed_x { vec![want.x] } else { lattice(window.min.x, window.max.x).collect() };
+            for &x in &lattice_xs {
                 column(x, &mut lattice_ys.iter().copied(), &mut keep);
             }
             points.sort_unstable();

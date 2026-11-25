@@ -147,6 +147,12 @@ pub struct Frame {
     pub field: Option<PartField>,
 }
 
+/// The class displacement takes the representative's vertices to the copy's local mesh.
+/// Adding the copy's frame offset places them on the bed.
+fn copy_plan_offset(copy_offset: Pt, class_displacement: Pt) -> Pt {
+    copy_offset.add(class_displacement)
+}
+
 /// A pure SDF part: its live typed shape (model coordinates, kernels as
 /// compiled in this process) and the rigid map from model coordinates to its
 /// frame's (like [`Frame::local`]). `content` (the shape's key, map, colour states and box)
@@ -3857,7 +3863,7 @@ async fn run(shared: &Arc<Shared>, snap: &Snapshot, phase: &std::sync::atomic::A
             let (i, r) = (ms[k], ms[r]);
             if r != i && filaments[r] == filaments[i] && input.plate.parts[r].print == input.plate.parts[i].print && no_trees_key(&input.plate.parts[r]) == no_trees_key(&input.plate.parts[i]) {
                 let rep = slots[r].clone();
-                let off = rep.off.add(d);
+                let off = copy_plan_offset(slots[i].off, d);
                 let sliced = Frame { offset: [off.x_mm(), off.y_mm(), 0.0], ..rep.sliced.clone() };
                 slots[i] = Slot { off, sliced, ..rep };
             }
@@ -5351,7 +5357,7 @@ pub fn slice_frames(setup: &JobSetup, plate: &Plate, frames: &[Frame], paint: &[
     let off = |i: usize| Pt::from_mm(frames[i].offset[0], frames[i].offset[1]);
     let placed = (0..objects.len()).map(|i| {
         let (r, d) = classes[i];
-        (plans[r].clone().expect("planned"), off(r).add(d))
+        (plans[r].clone().expect("planned"), copy_plan_offset(off(i), d))
     }).collect();
     let tp = makepad_fab_toolpath::merge_named(placed, &names);
     let boxes: Vec<_> = tp.objects.iter().map(|o| (o.min, o.max)).collect();

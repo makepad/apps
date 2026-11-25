@@ -466,8 +466,9 @@ const PLACE_GAP: Nm = 2_000_000;
 
 /// Update from the circuit: every part of the circuit the board does not place yet
 /// (`tray::unplaced`), placed in rows under the board's outline, left to right from its left edge,
-/// a new row once a row reaches the outline's width (at least 40 mm). One undo step. `Err` is the
-/// chip text when every part is on the board already.
+/// a new row once a row reaches the outline's width (at least 40 mm); a part the circuit fixes to a
+/// spot goes on its spot (`spots_of`). One undo step. `Err` is the chip text when every part is
+/// on the board already.
 /// Cost: O(parts) once per press.
 pub fn place_unplaced(design: &Design, unit: BoardId) -> Result<(Vec<Place>, String), String> {
     let board_unit = design.unit(unit).ok_or_else(|| "no board here".to_owned())?;
@@ -482,8 +483,14 @@ pub fn place_unplaced(design: &Design, unit: BoardId) -> Result<(Vec<Place>, Str
     let width = if outline.is_empty() { 0 } else { outline.width() }.max(40_000_000);
     let (mut x, mut y, mut row) = (left, top, 0i64);
     let mut places = Vec::with_capacity(parts.len());
+    let spots = fab_elec_board::spots_of(&board_unit.circuit);
     for part in &parts {
         let Some(comp) = board_unit.circuit.comps.iter().find(|c| c.id == part.comp) else { continue };
+        // A part fixed to a spot goes on it, turned as the spot says.
+        if let Some(spot) = spots.iter().find(|s| s.comp == comp.id) {
+            places.push(Place { unit, part: PartRef::Path(comp.path.clone()), at: spot.at, rot: spot.rot, side: None });
+            continue;
+        }
         let (w, h) = (part.bbox.width().max(1), part.bbox.height().max(1));
         if x > left && x + w > left + width {
             (x, y, row) = (left, y + row + gap, 0);

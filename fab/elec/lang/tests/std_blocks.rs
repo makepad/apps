@@ -1,6 +1,6 @@
-use fab_elec_board::{resolve_rules, NetPair};
+use fab_elec_board::{resolve_rules, NetPair, Spot};
 use fab_elec_circuit::{BlockDefId, Intent, RefKind, Target};
-use fab_elec_core::{mm, um, BlockId, Canon, Sel, Severity};
+use fab_elec_core::{mm, um, Angle, BlockId, Canon, Sel, Severity, P};
 use fab_elec_lang::{evaluate, std_libs, Sources, UnitState};
 
 fn sources(name: &str, text: &str) -> Sources {
@@ -85,6 +85,31 @@ e.connect(b, n)
             "{call}: the diagnostic selects the offending pair call: {diag:?}"
         );
     }
+}
+
+#[test]
+fn a_spot_fixes_one_part_and_the_board_mirrors_it() {
+    let libs = std_libs();
+    let fixture = include_str!("../../fixtures/tonebox.ckt.splash");
+    let spot = "e.fixed(key, {at: [20mm, 10mm] rot: 90deg})";
+    let ev = evaluate(&sources("tonebox.ckt.splash", &format!("{fixture}\n{spot}\n")), &libs)
+        .unwrap_or_else(|errors| panic!("a spot on a part evaluates:\n{errors:#?}"));
+    let circuit = &ev.design.units[0].circuit;
+    let key = circuit.comps.iter().find(|c| c.path == "key").expect("tonebox: the key is a part").id;
+    let board = ev.design.units[0].board.as_deref().expect("tonebox: the circuit unit has a board");
+    assert_eq!(board.spots, vec![Spot { comp: key, at: P::new(mm(20.0), mm(10.0)), rot: Some(Angle::QUARTER) }],
+        "the board mirrors the spot, in nanometres and micro-degrees");
+
+    let call = "e.fixed(usb, {at: [1mm, 1mm]})";
+    let mut src = Sources::new();
+    let doc = src.add("tonebox.ckt.splash", format!("{fixture}\n{call}\n")).expect("a circuit document name");
+    let errors = evaluate(&src, &libs).expect_err("a spot on a block must be refused");
+    assert_eq!(errors.len(), 1, "a spot on a block: exactly one diagnostic, got {errors:?}");
+    assert!(errors[0].message.starts_with("e.fixed:") && errors[0].message.contains("at: a spot fixes one part"),
+        "the diagnostic says a spot is one part's: {:?}", errors[0]);
+    let start = (fixture.len() + 1) as u32;
+    assert!(errors[0].sel.contains(&Sel::Source { doc, start, end: start + call.len() as u32 }),
+        "the diagnostic selects the call: {:?}", errors[0]);
 }
 
 #[test]

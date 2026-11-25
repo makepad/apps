@@ -184,6 +184,13 @@ pub fn seed_watched(
             _ => {}
         }
     }
+    // A part fixed to a spot stands on it, turned as the spot says (`spots_of`, which DRC checks
+    // as `Board::spots`): it keeps that pose as any part that stays does.
+    for spot in &fab_elec_board::spots_of(circuit) {
+        if let Some(m) = problem.movables.iter().position(|mv| mv.comp == spot.comp) {
+            (poses[m].at, poses[m].rot) = spot.pose(poses[m].rot);
+        }
+    }
     let edges = edge_slots(board, circuit).into_iter().filter(|(comp, ..)| !stays.contains(comp)).filter_map(|(comp, edge, rot)| {
         let m = problem.movables.iter().position(|mv| mv.comp == comp)?;
         let part = board.placed_item(problem.movables[m].item)?;
@@ -569,7 +576,7 @@ fn copy_block(circuit: &Circuit, problem: &PlaceProblem, copy: &[usize]) -> Bloc
 
 /// What the circuit says of where its parts go.
 struct Intents {
-    /// Parts that keep their pose: fixed to a spot.
+    /// Parts that keep their pose: fixed (to a spot, they stand on it).
     stays: BTreeSet<CompId>,
     /// Parts a `side` intent puts on a side.
     sides: BTreeMap<CompId, Side>,

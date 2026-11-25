@@ -47,7 +47,7 @@ use crate::zone::{class_of, TileKey, ZoneFill};
 use crate::{Anchor, Board, ItemKind, Placed, Track, Zone, ARC_ERR};
 use fab_elec_circuit::{CheckKind, Measure, Violation};
 use fab_elec_core::{
-    clearance, BBox, Canon, CompId, CompRef, FeatureRef, Index, ItemId, LayerId, LayerSet, NetId, Nm, PadIx, PolySet,
+    clearance, Angle, BBox, Canon, CompId, CompRef, FeatureRef, Index, ItemId, LayerId, LayerSet, NetId, Nm, PadIx, PolySet,
     Seg, Sel, Severity, Shape, Side, Writer, P,
 };
 use fab_elec_core::{dist::core_distance, shape::Core};
@@ -834,6 +834,21 @@ fn outline_violation(board: &Board, part: &crate::Placed, at: P) -> Violation {
     )
     .at(at)
     .hint("move it inside, or fix it to an edge if it overhangs on purpose")
+}
+
+fn spot_violation(board: &Board, part: &crate::Placed, spot: &crate::Spot) -> Violation {
+    let (at, rot) = spot.pose(part.rot);
+    let pose = |at: P, rot: Angle| format!("({}, {}) mm turned {}°", mm3(at.x), mm3(at.y), rot.degrees());
+    Violation::new(
+        CheckKind::FixedSpot,
+        Severity::Error,
+        Some(board.unit),
+        vec![Sel::Item(board.unit, part.id)],
+        "fixed spot",
+        format!("{} is fixed at {} but stands at {}", part.refdes, pose(at, rot), pose(part.at, part.rot)),
+    )
+    .at(part.at)
+    .hint("move it back to its spot, or change the spot in the circuit")
 }
 
 struct SilkFault {
@@ -1694,6 +1709,13 @@ fn board_checks(
     for (part, at) in placement.outside_outline() {
         if at_ok(at) {
             out.push(outline_violation(board, part, at));
+        }
+    }
+    // A part the circuit fixes to a spot stands there: O(spots) lookups.
+    for spot in &board.spots {
+        let Some(part) = board.placed_of(spot.comp) else { continue };
+        if !spot.holds(part) && in_scope(&part.bbox()) && at_ok(part.at) {
+            out.push(spot_violation(board, part, spot));
         }
     }
 
@@ -3113,6 +3135,30 @@ mod tests {
         assert!(courtyard_findings(&board).is_empty(), "a part fixed to an edge may overhang");
         board.edge_parts.clear();
         board.placed[1].at = P::new(13_500_000, 12_000_000);
+
+        // A part the circuit fixes to a spot stands there; elsewhere, or turned, is one finding.
+        let spot_findings = |board: &Board| -> Vec<Violation> {
+            run(board, None).violations.into_iter().filter(|v| v.kind == CheckKind::FixedSpot).collect()
+        };
+        let hash = |board: &Board| board.content_hash();
+        let unspotted = hash(&board);
+        board.spots = vec![crate::Spot { comp: CompId(1), at: board.placed[1].at, rot: None }];
+        assert_ne!(hash(&board), unspotted, "a spot is part of the board's hash");
+        assert!(spot_findings(&board).is_empty(), "a part on its spot, any turn, is no finding");
+        board.spots[0].rot = Some(Angle::QUARTER);
+        let found = spot_findings(&board);
+        assert_eq!(found.len(), 1, "a part on its spot but turned otherwise is one finding");
+        assert_eq!(found[0].items, vec![Sel::Item(board.unit, board.placed[1].id)], "the finding names the part");
+        assert_eq!(found[0].message, "U2 is fixed at (13.500, 12.000) mm turned 90° but stands at (13.500, 12.000) mm turned 0°",
+            "the finding gives the spot and where the part stands");
+        board.placed[1].rot = Angle::QUARTER;
+        assert!(spot_findings(&board).is_empty(), "turned as its spot says, it is no finding");
+        board.placed[1].at.x += 1;
+        assert_eq!(spot_findings(&board).len(), 1, "a nanometre off its spot is a finding");
+        board.placed[1].at.x -= 1;
+        board.placed[1].rot = Angle::ZERO;
+        board.spots.clear();
+        assert_eq!(hash(&board), unspotted, "a board without spots keeps its hash");
 
         // A body keeps off the board's holes, on either side.
         let hole = board.alloc_id();

@@ -2194,6 +2194,10 @@ fn fixed(c: Shared) -> Native {
                 }
                 if let Some(p) = o.get("at") {
                     at = Some(point(p).ok_or_else(|| format!("at: expected [x, y], got {}", p.describe()))?);
+                    // A spot is one part's: a block's parts cannot all stand on it.
+                    if matches!(t, Tgt::Inst(_)) {
+                        return Err("at: a spot fixes one part: name the part, not the block".into());
+                    }
                 }
                 if let Some(r) = o.get("rot") {
                     rot = Some(Angle::rad(r.num().ok_or_else(|| format!("rot: expected an angle, got {}", r.describe()))?));

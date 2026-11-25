@@ -1093,3 +1093,71 @@ fn tiled_fill_jobs_match_serial() {
         }
     }
 }
+
+#[test]
+fn net_length_reads_pairs_groups_and_requested_nets_from_committed_copper() {
+    use makepad_widgets_core::makepad_script::syntax::{self, Node};
+
+    let mut docs = fab_elec_lang::Sources::new();
+    docs.add("lengths.ckt.splash", r#"
+use mod.elec.*
+let e = mod.elec
+let p = e.net({name: "P"})
+let n = e.net({name: "N"})
+let q = e.net({name: "Q"})
+let x = e.net({name: "X"})
+let a = e.r(1kohm, q, x)
+let b = e.r(1kohm, q, x)
+let c = e.r(1kohm, q, x)
+e.pair(p, n, {skew: 0.1mm})
+e.match_length([n, p, q], {tol: 0.25mm})
+"#).unwrap();
+    docs.add("lengths.pcb.splash", r#"board("lengths")
+outline([[[0mm, 0mm], [24mm, 0mm], [24mm, 24mm], [0mm, 24mm], [0mm, 0mm]]])
+track("P", "F.Cu", 0.2mm, [[1mm, 1mm], [6mm, 1mm]])
+track("N", "F.Cu", 0.2mm, [[1mm, 3mm], [5mm, 3mm]])
+track("Q", "F.Cu", 0.2mm, [[1mm, 5mm], [3mm, 5mm]])
+track("Q", "F.Cu", 0.2mm, [[4mm, 5mm], [5mm, 5mm]])
+place("a", [3mm, 16mm])
+place("b", [8mm, 16mm])
+place("c", [13mm, 16mm])
+"#).unwrap();
+    let ev = fab_elec_lang::evaluate(&docs, &fab_elec_lang::std_libs()).unwrap();
+    let engine = Engine::new(ev.design, Arc::new(Factories::new()), Arc::default(), Arc::default(), "lengths".into());
+    let mut snap = (*engine.snapshot()).clone();
+    // A live preview with no tracks must not replace committed lengths in a read.
+    let mut preview = (*snap.design).clone();
+    Arc::make_mut(preview.units[0].board.as_mut().unwrap()).tracks.clear();
+    snap.preview = Some(Arc::new(preview));
+    fn field<'a>(node: &'a Node, key: &str) -> &'a Node { &node.field(key).unwrap().value }
+    let answer = Engine::net_length(&snap, &[("unit".into(), "lengths".into())]).unwrap();
+    let doc = syntax::parse(&answer).unwrap();
+    let obj = &doc.statements()[0];
+    assert_eq!(field(obj, "measurement").string(), Some("track length; vias not counted"));
+    let nets = field(obj, "nets").items().unwrap();
+    assert_eq!(nets.len(), 3);
+    let row = |name| nets.iter().find(|row| field(row, "net").string() == Some(name)).unwrap();
+    let n = row("N");
+    assert_eq!(field(n, "length_nm").number(), Some(4_000_000.0));
+    assert_eq!(field(n, "partial").ident(), Some("false"));
+    assert_eq!(field(n, "branched").ident(), Some("false"));
+    let matches = field(n, "matches").items().unwrap();
+    assert_eq!(matches.len(), 2);
+    for (i, tol, status) in [(0, 100_000.0, "broken"), (1, 250_000.0, "partial")] {
+        assert_eq!(field(&matches[i], "reference").string(), Some("P"));
+        assert_eq!(field(&matches[i], "difference_nm").number(), Some(1_000_000.0));
+        assert_eq!(field(&matches[i], "tolerance_nm").number(), Some(tol));
+        assert_eq!(field(&matches[i], "status").name(), Some(status));
+    }
+    let q = row("Q");
+    assert_eq!(field(q, "partial").ident(), Some("true"));
+    assert_eq!(field(q, "branched").ident(), Some("true"));
+    assert_eq!(field(q, "length_nm").number(), Some(3_000_000.0));
+    let answer = Engine::net_length(&snap, &[("nets".into(), "[X]".into())]).unwrap();
+    let doc = syntax::parse(&answer).unwrap();
+    let nets = field(&doc.statements()[0], "nets").items().unwrap();
+    assert_eq!(nets.len(), 1);
+    assert_eq!(field(&nets[0], "net").string(), Some("X"));
+    assert!(field(&nets[0], "matches").items().unwrap().is_empty());
+    assert!(Engine::net_length(&snap, &[("nets".into(), "missing".into())]).is_err());
+}

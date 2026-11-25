@@ -21,6 +21,7 @@ pub mod connect;
 pub mod drc;
 pub mod geom;
 pub mod index;
+pub mod length;
 pub mod ops;
 pub mod placement;
 pub mod rings;
@@ -44,6 +45,7 @@ pub use rules::{apply_capabilities, resolve_rules, resolve_rules_with, Capabilit
 pub use geom::{Copper, DrillHole};
 pub use rings::{RingIndex, Rings};
 pub use index::{IndexChange, PKey, Piece, PieceIndex, PieceKind};
+pub use length::LengthMatch;
 pub use zone::{
     changed_box, fill, fill_all, fill_update, fill_update_indexed, reaches, FillLattice, FillLayer, FillPlan,
     FillTile, PolyRef, TileKey, TileLabels, ZoneFill,
@@ -98,6 +100,8 @@ pub struct Board {
     pub classes: Vec<NetClass>,
     /// The circuit's differential pairs mirrored (`Intent::Pair`, in intent order).
     pub pairs: Vec<NetPair>,
+    /// Routed track length matches, in circuit intent order.
+    pub length_matches: Vec<LengthMatch>,
     /// The circuit's parts fixed to an edge mirrored (`edge_parts_of`): their courtyards may
     /// overhang the outline.
     pub edge_parts: Vec<CompId>,
@@ -124,12 +128,12 @@ pub struct Board {
     /// Derived, kept by the op path like `index`; see `RingIndex`.
     pub rings: RingIndex,
 }
-// Additive: `edge_parts` and `spots` are written only when there are some, so a board without
+// Additive: `edge_parts`, `spots` and `length_matches` are written only when there are some, so a board without
 // keeps its hash.
 impl fab_elec_core::canon::Canon for Board {
     fn canon(&self, w: &mut fab_elec_core::canon::Writer) {
         let Board {
-            unit, name, stackup, outline, nets, classes, pairs, edge_parts, spots, placed, tracks, vias, zones, keepouts,
+            unit, name, stackup, outline, nets, classes, pairs, length_matches, edge_parts, spots, placed, tracks, vias, zones, keepouts,
             holes, cutouts, graphics, texts, tunings, rules, generation: _, next_item: _, index: _, rings: _,
         } = self;
         unit.canon(w);
@@ -156,6 +160,10 @@ impl fab_elec_core::canon::Canon for Board {
         if !spots.is_empty() {
             w.tag(1);
             spots.canon(w);
+        }
+        if !length_matches.is_empty() {
+            w.tag(2);
+            length_matches.canon(w);
         }
     }
 }
@@ -836,11 +844,15 @@ impl Board {
     pub fn new(unit: fab_elec_core::BoardId, name: &str) -> Board {
         Board { unit, name: name.into(), stackup: Stackup::standard_2_layer(), rules: Rules::standard(), ..Board::default() }
     }
-    /// Mirror the circuit's nets, classes, differential pairs, edge parts and spots.
+    /// Mirror the circuit's nets, classes, differential pairs, length matches, edge parts and spots.
     pub fn mirror(&mut self, c: &Circuit) {
         self.nets = c.nets.iter().map(|n| BoardNet { name: n.name.clone(), class: n.class }).collect();
         self.classes = c.classes.clone();
         self.pairs = pairs_of(c);
+        self.length_matches = c.intents.iter().filter_map(|intent| match intent {
+            Intent::LengthMatch { nets, tol } => Some(LengthMatch { nets: nets.clone(), tol: *tol }),
+            _ => None,
+        }).collect();
         self.edge_parts = edge_parts_of(c);
         self.spots = spots_of(c);
     }

@@ -366,7 +366,7 @@ pub struct DrcResult {
 /// Connectivity findings are replaced in full: changed joins can affect items outside the delta's
 /// region, including a via whose joined-layer count changes through a zone fill.
 fn is_connectivity(k: &CheckKind) -> bool {
-    matches!(k, CheckKind::Short | CheckKind::Unconnected | CheckKind::DanglingVia | CheckKind::PourNeck)
+    matches!(k, CheckKind::Short | CheckKind::Unconnected | CheckKind::DanglingVia | CheckKind::PourNeck | CheckKind::Length | CheckKind::Skew)
 }
 
 /// The previous list with an update folded in (matched and sorted by content id).
@@ -1857,7 +1857,48 @@ fn silk_checks(
     }
 }
 
+fn length_checks(board: &Board, conn: &Connectivity, out: &mut Vec<Violation>) {
+    use crate::length::{difference_text, net_lengths};
+    if board.length_matches.is_empty() { return; }
+    let lengths = net_lengths(board, conn, &[]);
+    let name = |id: NetId| board.nets.get(id.ix()).map_or("?", |n| n.name.as_str());
+    let sel = |net| Sel::Net(fab_elec_core::NetRef { board: board.unit, net });
+    for group in &board.length_matches {
+        let Some(comparison) = group.compare(&lengths) else { continue };
+        let tol = i64::from(group.tol);
+        if !comparison.complete || comparison.spread <= tol { continue; }
+        let reference = lengths[&comparison.reference];
+        let rule = format!("length match {:?} within {tol} nm", group.nets.iter().map(|&n| name(n)).collect::<Vec<_>>());
+        let mut report = |kind, items, diff, at: Option<P>, message| {
+            let mut finding = Violation::new(kind, Severity::Error, Some(board.unit), items, &rule, message)
+                .hint("lengthen the shorter net, or relax the tolerance");
+            if let Ok(actual) = Nm::try_from(diff) {
+                finding = finding.measures(Measure::Len(actual), Measure::Len(group.tol));
+            }
+            finding.at = at.or(reference.at);
+            out.push(finding);
+        };
+        if let [a, b] = group.nets.as_slice() {
+            if let Some(pair) = board.pairs.iter().find(|p| (p.p == *a && p.n == *b) || (p.p == *b && p.n == *a)) {
+                let (actual, allowed) = difference_text(comparison.spread, group.tol);
+                report(CheckKind::Skew, vec![sel(pair.p), sel(pair.n)], comparison.spread, lengths[a].at,
+                    format!("{} and {} differ by {actual}; the pair allows {allowed}", name(pair.p), name(pair.n)));
+                continue;
+            }
+        }
+        for &n in &group.nets {
+            let diff = reference.nm - lengths[&n].nm;
+            if diff > tol {
+                let (actual, allowed) = difference_text(diff, group.tol);
+                report(CheckKind::Length, vec![sel(n)], diff, lengths[&n].at,
+                    format!("{} is {actual} shorter than {}; the match allows {allowed}", name(n), name(comparison.reference)));
+            }
+        }
+    }
+}
+
 fn connectivity_checks(board: &Board, conn: &Connectivity, out: &mut Vec<Violation>) {
+    length_checks(board, conn, out);
     let unit = Some(board.unit);
     // connectivity, always in full
     let mut joined_layers: HashMap<ItemId, LayerSet> = HashMap::new();

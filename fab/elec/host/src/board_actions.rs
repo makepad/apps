@@ -75,7 +75,87 @@ const PLACE: ActionDef = ActionDef {
     ],
 };
 
-pub(crate) static ACTIONS: &[ActionDef] = &[ROTATE, FLIP, ALIGN, DISTRIBUTE, PLACE];
+pub(crate) const NET_LENGTH: ActionDef = ActionDef {
+    name: "elec.net.length", label: "Net lengths", group: "Board", risk: Risk::Read, keys: "",
+    help: "Routed track length; vias not counted. Read every net in a length match, or name nets to measure. A match is checked only when every member is fully routed.",
+    returns: "unit: text
+measurement: text  track length; vias not counted
+nets: [{..}]
+  net: text
+  length_nm: int  total routed track length in nanometres
+  partial: bool  routing is incomplete
+  branched: bool  the net has more than two pins
+  matches: [{..}]
+    nets: [text]
+    reference: text  the longest member
+    difference_nm: int  the reference length minus this net's length
+    tolerance_nm: int
+    status: choice partial|within|broken  the state of the whole match",
+    inputs: &[], fields: &[UNIT, FieldDef { name: "nets", kind: FieldKind::Text, required: false, default: "",
+        help: "Net names on this board, comma-separated or as a list. Omit for every matched net." }],
+};
+
+pub(crate) fn net_length(snap: &fab_elec_view::DesignSnapshot, args: &Args) -> Result<String, Diag> {
+    use fab_elec_board::length::LengthReadout;
+    use makepad_widgets_core::makepad_script::syntax::write::{list, quote};
+    use std::fmt::Write;
+
+    NET_LENGTH.check_args(args)?;
+    let unit = board_unit(&snap.design, "unit", arg(args, "unit"))?;
+    let board = unit.board.as_deref().expect("board_unit selects a board");
+    let conn = snap.conn.iter().find(|c| c.of == fab_elec_view::StateOf::Committed && c.unit == Some(unit.id))
+        .filter(|c| !snap.checking(unit.id) && c.value.generation == board.generation)
+        .ok_or_else(|| error("unit", "board connectivity is still being checked"))?;
+    let mut requested = Vec::new();
+    if let Some(text) = arg(args, "nets") {
+        let text = text.trim();
+        let resolve = |name: &str| board.net(name)
+            .ok_or_else(|| error("nets", format_args!("{} has no net {name}", unit.name)));
+        if let Some(net) = board.net(text) {
+            requested.push(net);
+        } else if text.starts_with('[') {
+            use makepad_widgets_core::makepad_script::syntax;
+            let invalid = || error("nets", "expected a list of net names");
+            let doc = syntax::parse(text).map_err(|_| invalid())?;
+            let [array] = doc.statements() else { return Err(invalid()) };
+            for entry in array.items().ok_or_else(invalid)? {
+                let name = entry.string().or_else(|| entry.ident()).or_else(|| entry.name()).ok_or_else(invalid)?;
+                requested.push(resolve(name)?);
+            }
+        } else {
+            for name in text.split(',').map(str::trim) {
+                requested.push(resolve(name)?);
+            }
+        }
+    } else {
+        requested.extend(board.length_matches.iter().flat_map(|m| m.nets.iter().copied()));
+    }
+    let mut seen = BTreeSet::new();
+    requested.retain(|n| seen.insert(*n));
+    let read = LengthReadout::new(board, &unit.circuit, &conn.value, &requested);
+    let mut memberships = std::collections::HashMap::<_, Vec<String>>::new();
+    let name = |n: fab_elec_core::NetId| quote(&board.nets[n.ix()].name);
+    for group in &board.length_matches {
+        let Some(cmp) = group.compare(&read.lengths) else { continue };
+        let members = list(group.nets.iter().copied().map(name));
+        let status = if !cmp.complete { "partial" } else if cmp.spread > i64::from(group.tol) { "broken" } else { "within" };
+        for &n in &group.nets {
+            let diff = read.lengths[&cmp.reference].nm - read.lengths[&n].nm;
+            memberships.entry(n).or_default().push(format!(
+                "{{nets: {members} reference: {} difference_nm: {diff} tolerance_nm: {} status: @{status}}}", name(cmp.reference), group.tol));
+        }
+    }
+    let mut out = format!("{{unit: {} measurement: {} nets: [", quote(&unit.name), quote("track length; vias not counted"));
+    for n in requested {
+        let length = read.lengths[&n];
+        write!(out, "{{net: {} length_nm: {} partial: {} branched: {} matches: {}}} ",
+            name(n), length.nm, length.partial, read.branched.contains(&n), list(memberships.remove(&n).unwrap_or_default())).unwrap();
+    }
+    out.push_str("]}");
+    Ok(out)
+}
+
+pub(crate) static ACTIONS: &[ActionDef] = &[ROTATE, FLIP, ALIGN, DISTRIBUTE, PLACE, NET_LENGTH];
 
 fn parts<'a>(design: &'a Design, tool: &str, action: &ActionDef, args: &Args) -> Result<(&'a Unit, Vec<CompId>), Diag> {
     check_tool(tool, action, args)?;

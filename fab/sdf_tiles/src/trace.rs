@@ -3139,14 +3139,20 @@ mod tests {
         pool.submit_named(Class::Visible, "a load", move || load.store(true, Ordering::Release)).unwrap().detach();
         let waiting = Instant::now();
         while !started.load(Ordering::Acquire) {
-            assert!(waiting.elapsed() < Duration::from_secs(60), "the load found no worker while the head moved");
+            assert!(waiting.elapsed() < Duration::from_secs(60), "the load found no worker while the head moved; {}", pool.summary());
             turn_head(&mut parts);
         }
         // the next looks' pieces still come
         let revs: Vec<u64> = parts.iter().map(Tiles::drawn_rev).collect();
         let going = Instant::now();
         while parts.iter().zip(&revs).any(|(t, rev)| t.drawn_rev() == *rev) {
-            assert!(going.elapsed() < Duration::from_secs(120), "the head's looks stopped at the load");
+            assert!(
+                going.elapsed() < Duration::from_secs(120),
+                "the head's looks stopped at the load ({} of {} parts wait for a new look); {}",
+                parts.iter().zip(&revs).filter(|(t, rev)| t.drawn_rev() == **rev).count(),
+                parts.len(),
+                pool.summary()
+            );
             turn_head(&mut parts);
         }
         // a camera that keeps moving, its looks at a person's job's class
@@ -3160,7 +3166,13 @@ mod tests {
         let revs: Vec<u64> = parts.iter().map(Tiles::drawn_rev).collect();
         let moving = Instant::now();
         while parts.iter().zip(&revs).any(|(t, rev)| t.drawn_rev() == *rev) {
-            assert!(moving.elapsed() < Duration::from_secs(120), "the moving camera's looks never came");
+            assert!(
+                moving.elapsed() < Duration::from_secs(120),
+                "the moving camera's looks never came ({} of {} parts wait for a new look); {}",
+                parts.iter().zip(&revs).filter(|(t, rev)| t.drawn_rev() == **rev).count(),
+                parts.len(),
+                pool.summary()
+            );
             turn_camera(&mut parts);
         }
         let started = Arc::new(AtomicBool::new(false));
@@ -3168,13 +3180,19 @@ mod tests {
         pool.submit_named(Class::Interactive, "a person's job", move || job.store(true, Ordering::Release)).unwrap().detach();
         let waiting = Instant::now();
         while !started.load(Ordering::Acquire) {
-            assert!(waiting.elapsed() < Duration::from_secs(60), "a person's job found no worker while the camera moved");
+            assert!(waiting.elapsed() < Duration::from_secs(60), "a person's job found no worker while the camera moved; {}", pool.summary());
             turn_camera(&mut parts);
         }
         let revs: Vec<u64> = parts.iter().map(Tiles::drawn_rev).collect();
         let going = Instant::now();
         while parts.iter().zip(&revs).any(|(t, rev)| t.drawn_rev() == *rev) {
-            assert!(going.elapsed() < Duration::from_secs(120), "the camera's looks stopped at the job");
+            assert!(
+                going.elapsed() < Duration::from_secs(120),
+                "the camera's looks stopped at the job ({} of {} parts wait for a new look); {}",
+                parts.iter().zip(&revs).filter(|(t, rev)| t.drawn_rev() == **rev).count(),
+                parts.len(),
+                pool.summary()
+            );
             turn_camera(&mut parts);
         }
     }

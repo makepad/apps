@@ -32,6 +32,10 @@ clear-sky atmosphere engine (`engine/hdri`), the asset data model (`engine/asset
 model scripts (`engine/model_script`), the app shell (`libs/app_shell`), the explorer's motion
 kit (`libs/explore_kit`) and the studio registry (`libs/studio_api`).
 
+`story/libs/storyboard` is the storyboard: the 2D board where a person and the AI work out a video's
+story before the cut is made from it, written as plain Splash data and read with every byte range
+kept. It is the first part of Makepad Story to move here; Makepad Work's content model builds on it.
+
 ## Building
 
 This repository has no Cargo workspace of its own. It builds inside a Makepad checkout, where its

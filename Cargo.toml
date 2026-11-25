@@ -111,3 +111,7 @@ makepad-app-shell     = { path = "libs/app_shell" }
 makepad-app-synth     = { path = "synth" }
 makepad-explore-kit   = { path = "libs/explore_kit" }
 makepad-studio-api    = { path = "libs/studio_api" }
+
+# Makepad Story's crates and the engine crates it shares with Stage and Work, moved here with Story.
+# Storyboards: the 2D board the edit is made from, its diffs and incremental edit updates.
+makepad-story-storyboard = { path = "story/libs/storyboard" }

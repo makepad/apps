@@ -14,7 +14,7 @@
 
 use crate::{circuits_named, gesture_sample, job_sample, Cmd, DocSet, Engine, Inbox, Job, Mailbox, Outcome, RouteStart, Sample, Step, TaskResult, Ticket, Written};
 use fab_elec_board::RuleMatrix;
-use fab_elec_core::{BoardId, ContentHash, DocId, ItemId};
+use fab_elec_core::{BoardId, CompId, ContentHash, DocId, ItemId, NetId};
 use fab_elec_circuit::CircuitOp;
 use fab_elec_design::{By, Design, DesignOp, TextEdit};
 use fab_elec_route::{route_channel, GestureId, GestureSample, JobId, JobPhase, JobStatus, Method, ProposalSource, RouteEvent, RouteHandle, RouteMetrics, RouteRequest, RouteScope, RouteWorker, Spawn};
@@ -925,7 +925,7 @@ impl<X: Send + 'static> Driver<X> {
 
     /// Before an edit while a route job runs: stop it and keep what it has routed as one undo step,
     /// so the edit lands on top of the route (the mailbox orders the keep's commit before the edit).
-    fn keep_job(&mut self) {
+    pub fn keep_job(&mut self) {
         if let Some((_, id)) = self.parked { self.stop_job(id); }
         if let Some(id) = self.router.as_ref().and_then(|router| router.job.as_ref())
             .filter(|job| !job.ended).map(|job| job.id) {
@@ -973,31 +973,8 @@ impl<X: Send + 'static> Driver<X> {
                     }
                 }
             }
-            ViewAction::Route { unit, nets, method, reroute } => {
-                // By name, as every route caller does, from the board the person saw. Nobody waits
-                // on the reply: the job's state in the snapshot carries its progress and outcome.
-                let board = self.snap.as_ref().and_then(|snap| snap.design.unit(unit)).and_then(|u| u.board.clone());
-                let args = route_args(unit, &nets, method, reroute, board.as_deref())?;
-                let (reply, _) = std::sync::mpsc::channel();
-                self.invoke("elec.route".into(), args, false, By::Person, reply);
-            }
-            ViewAction::Place { unit, parts, all, free_panel } => {
-                // By name, as the AI calls it; nobody waits on the reply (the job's state shows it).
-                let unit = self.snap.as_ref().and_then(|snap| snap.design.unit(unit))?;
-                let mut args = vec![("unit".to_owned(), unit.name.clone()), ("mode".to_owned(), "@place".to_owned())];
-                if !parts.is_empty() {
-                    let names: Vec<_> = parts.iter().filter_map(|c| unit.circuit.comps.get(c.ix())).map(|c| c.path.clone()).collect();
-                    args.push(("parts".to_owned(), names.join(",")));
-                }
-                if all {
-                    args.push(("all".to_owned(), "true".to_owned()));
-                }
-                if free_panel {
-                    args.push(("panel".to_owned(), "@free".to_owned()));
-                }
-                let (reply, _) = std::sync::mpsc::channel();
-                self.invoke("elec.place".into(), args, false, By::Person, reply);
-            }
+            // The app submits these presses through its catalog and binds the job's ticket there.
+            ViewAction::Route { .. } | ViewAction::Place { .. } => return None,
             ViewAction::StopRoute(id) => {
                 self.stop_job(id);
             }
@@ -1144,13 +1121,12 @@ impl<X: Send + 'static> Driver<X> {
     }
 }
 
-/// The `elec.route` arguments of a pane's route: the unit, the nets by name on `board` (none: every
-/// unrouted net) and the method unless it is the default. None when nets are named and the board is
-/// gone. O(nets).
-fn route_args(unit: BoardId, nets: &[fab_elec_core::NetId], method: Method, reroute: bool, board: Option<&fab_elec_board::Board>) -> Option<Vec<(String, String)>> {
+/// The pane's Route call, naming the selected nets from the shown design. An empty selection
+/// routes every unrouted net. A selection whose board is gone cannot be submitted.
+pub fn route_action(design: Option<&Design>, unit: BoardId, nets: &[NetId], method: Method, reroute: bool) -> Option<(&'static str, Vec<(String, String)>)> {
     let mut args = vec![("unit".to_owned(), unit.0.to_string())];
     if !nets.is_empty() {
-        let board = board?;
+        let board = design?.unit(unit)?.board.as_deref()?;
         let names: Vec<&str> = nets.iter().filter_map(|net| board.nets.get(net.ix())).map(|net| net.name.as_str()).collect();
         args.push(("nets".to_owned(), names.join(",")));
     }
@@ -1161,7 +1137,24 @@ fn route_args(unit: BoardId, nets: &[fab_elec_core::NetId], method: Method, rero
     if reroute {
         args.push(("reroute".to_owned(), "true".to_owned()));
     }
-    Some(args)
+    Some((crate::edit_actions::ROUTE.name, args))
+}
+
+/// The pane's Place call, naming the board and the selected component paths from the shown design.
+pub fn place_action(design: Option<&Design>, unit: BoardId, parts: &[CompId], all: bool, free_panel: bool) -> Option<(&'static str, Vec<(String, String)>)> {
+    let unit = design?.unit(unit)?;
+    let mut args = vec![("unit".to_owned(), unit.name.clone()), ("mode".to_owned(), "@place".to_owned())];
+    if !parts.is_empty() {
+        let names: Vec<_> = parts.iter().filter_map(|id| unit.circuit.comps.get(id.ix())).map(|c| c.path.as_str()).collect();
+        args.push(("parts".to_owned(), names.join(",")));
+    }
+    if all {
+        args.push(("all".to_owned(), "true".to_owned()));
+    }
+    if free_panel {
+        args.push(("panel".to_owned(), "@free".to_owned()));
+    }
+    Some(("elec.place", args))
 }
 
 #[cfg(test)]
@@ -1443,18 +1436,17 @@ e.match_length([n,x], {tol: 0.02mm})
     fn a_panes_route_names_its_nets_method_and_reroute_for_the_resolver() {
         let design = ledctl();
         let unit = design.units.iter().find(|unit| unit.board.is_some()).expect("fixture setup: ledctl has a board unit");
-        let board = unit.board.as_deref().expect("the unit's board");
         let nets = [NetId(0), NetId(1)];
         for (method, named, reroute) in [(Method::Interactive, &nets[..], false), (Method::Organic, &[][..], false), (Method::Organic, &nets[..], true)] {
-            let args = route_args(unit.id, named, method, reroute, Some(board)).expect("the board is there");
-            let crate::Plan::Job(Job::Route(job)) = crate::route_plan(&design, None, "elec.route", &args).expect("the pane's arguments resolve") else {
+            let (name, args) = route_action(Some(&design), unit.id, named, method, reroute).expect("the board is there");
+            let crate::Plan::Job(Job::Route(job)) = crate::route_plan(&design, None, name, &args).expect("the pane's arguments resolve") else {
                 panic!("elec.route plans a route job");
             };
             assert_eq!((job.unit, job.method, job.reroute), (unit.id, method, reroute), "the job routes the pane's board by the pane's method, re-routing when asked ({args:?})");
             let want = if named.is_empty() { RouteScope::All } else { RouteScope::Nets(named.to_vec()) };
             assert_eq!(job.scope, want, "named nets are routed by name, none means every unrouted net");
         }
-        assert!(route_args(unit.id, &nets, Method::Organic, false, None).is_none(), "named nets on a board that is gone route nothing");
+        assert!(route_action(None, unit.id, &nets, Method::Organic, false).is_none(), "named nets on a board that is gone route nothing");
     }
 
     #[test]
@@ -2250,7 +2242,12 @@ e.match_length([n,x], {tol: 0.02mm})
             scope_nets(board, &conn.value, &RouteScope::All).into_iter().take(2).collect::<Vec<_>>()
         };
         assert_eq!(nets.len(), 2, "fixture setup: ledctl has two open nets");
+        let ticket = driver.next_ticket();
         assert!(driver.act(ViewAction::Route { unit, nets: nets.clone(), method: Method::Interactive, reroute: false }).is_none(), "a route is not a broadcast action");
+        assert_eq!(driver.next_ticket(), ticket, "only the host submits the Route press");
+        let (name, args) = route_action(driver.snap().map(|s| s.design.as_ref()), unit, &nets, Method::Interactive, false).unwrap();
+        let (reply, receiver) = mpsc::channel();
+        driver.invoke(name.into(), args, false, By::Person, reply);
         finish(&mut driver, &mut cx);
         let id = driver.router.as_ref().and_then(|router| router.job.as_ref()).map(|job| job.id)
             .expect("the pane's route starts a job on ledctl's exact fills");
@@ -2281,6 +2278,7 @@ e.match_length([n,x], {tol: 0.02mm})
         let snap = driver.snap().expect("the committed route is shown");
         assert!(snap.proposal.is_none(), "the finished route is committed, not previewed");
         assert_ne!(board_hash(&snap.design), before, "the finished route commits its copper");
+        assert!(matches!(receiver.try_recv(), Ok(Outcome::Done { by: By::Person, .. })), "the board's Route answers its own ticket");
         drop(driver);
         thread.join().expect("the route worker exits when its channel closes");
     }
@@ -2402,7 +2400,12 @@ e.match_length([n,x], {tol: 0.02mm})
             board.placed_of(spot.comp).is_some_and(|p| spot.holds(p))
         };
 
+        let ticket = driver.next_ticket();
         assert!(driver.act(ViewAction::Place { unit, parts: vec![], all: false, free_panel: false }).is_none(), "a place is not a broadcast action");
+        assert_eq!(driver.next_ticket(), ticket, "only the host submits the Place press");
+        let (name, args) = place_action(driver.snap().map(|s| s.design.as_ref()), unit, &[], false, false).unwrap();
+        let (reply, receiver) = mpsc::channel();
+        driver.invoke(name.into(), args, false, By::Person, reply);
         finish(&mut driver, &mut cx);
         assert!(driver.router.as_ref().and_then(|router| router.job.as_ref()).is_some(), "the person's Place starts a job");
         show(&mut driver, &mut cx, &wakes, |driver, snap| {
@@ -2415,6 +2418,7 @@ e.match_length([n,x], {tol: 0.02mm})
         assert!(placed_inside(snap), "the four parts are committed on legal spots inside the outline");
         assert!(on_spot(snap), "the button fixed to a spot is brought onto it, turned as the spot says");
         assert!(snap.proposal.is_none(), "the finished place is committed, not previewed");
+        assert!(matches!(receiver.try_recv(), Ok(Outcome::Done { by: By::Person, .. })), "the board's Place answers its own ticket");
 
         driver.undo();
         settle(&mut driver, &mut cx);

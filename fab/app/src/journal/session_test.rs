@@ -82,6 +82,33 @@ fn journal_links_a_ledctl_session_and_rebuilds_each_revision() {
     idle(&mut host, &mut cx, "outside reload");
     assert!(sources(&host) == external);
 
+    let snap = host.driver.snap().unwrap();
+    let board = snap.design.units[0].board.as_ref().unwrap();
+    let unit = board.unit;
+    let conn = snap.conn.iter().find(|conn| conn.unit == Some(unit) && conn.of == fab_elec_view::StateOf::Committed).unwrap();
+    let net = *conn.value.unrouted.first().expect("ledctl has a net for the Route button");
+    let net_name = board.nets[net.ix()].name.clone();
+    let unit_number = unit.0.to_string();
+    let led_path = "lamps[3].d";
+    let led = snap.design.units[0].circuit.comp(led_path).unwrap().id;
+    let place = |free_panel| ViewAction::Place { unit, parts: vec![led], all: false, free_panel };
+    let mut presses = Vec::new();
+    for (press, action, args, commits) in [
+        (ViewAction::Route { unit, nets: vec![net], method: fab_elec_route::Method::Interactive, reroute: false },
+            "elec.route", vec![("unit", unit_number.as_str()), ("nets", net_name.as_str())], true),
+        (place(true), "elec.place", vec![("unit", "ledctl"), ("mode", "@place"), ("parts", led_path), ("panel", "@free")], true),
+        (place(false), "elec.place", vec![("unit", "ledctl"), ("mode", "@place"), ("parts", led_path)], false),
+    ] {
+        let before = host.undo_step();
+        host.act(&mut cx, press);
+        idle(&mut host, &mut cx, action);
+        let after = host.undo_step();
+        assert_eq!(after != before, commits, "Route and free placement commit; the standing panel LED is held");
+        assert!(host.take_answers().is_empty(), "a board button has no chat recipient");
+        let args = args.into_iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect::<Vec<_>>();
+        presses.push((action, journal::arguments(&args), after.filter(|_| commits)));
+    }
+
     let raw = "{\"clearance\":";
     let reason = "the arguments do not parse: unexpected end of input";
     journal::Call::refused(&plate, agent, "fab.apply", "remote-malformed", raw, reason);
@@ -91,7 +118,18 @@ fn journal_links_a_ledctl_session_and_rebuilds_each_revision() {
     let kind = |r: &Value, k: &str| r.get("kind").and_then(Value::as_str) == Some(k);
     let num = |r: &Value, k: &str| r.get(k).and_then(Value::as_u64).unwrap();
     let calls: Vec<_> = rows.iter().filter(|r| kind(r,"call")).collect();
-    assert_eq!(calls.len(), 7);
+    assert_eq!(calls.len(), 7 + presses.len());
+    for (action, args, seq) in presses {
+        let matching: Vec<_> = calls.iter().filter(|call| call.get("action").and_then(Value::as_str) == Some(action)
+            && call.get("args") == Some(&args)).collect();
+        let [call] = matching.as_slice() else { panic!("each board press must record its catalog action and arguments exactly once") };
+        assert_eq!(call.get("actor").and_then(|actor| actor.get("kind")).and_then(Value::as_str), Some("person"));
+        let id = num(call, "id");
+        let done = rows.iter().find(|row| kind(row, "done") && num(row, "id") == id).expect("every board press must finish");
+        assert_eq!(done.get("outcome").and_then(Value::as_str), Some(if seq.is_some() { "ok" } else { "refused" }));
+        let seqs: Vec<_> = done.get("seqs").unwrap().as_arr().unwrap().iter().map(|s| s.as_u64().unwrap()).collect();
+        assert_eq!(seqs, seq.into_iter().collect::<Vec<_>>(), "a press records the undo step its job actually committed");
+    }
     let outer = calls.iter().filter(|r| r.get("action").and_then(Value::as_str) == Some("fab.elec_edit")).count();
     assert_eq!(outer, 1, "the electronics tool must have one outer call");
     assert!(calls.iter().all(|r| r.get("action").and_then(Value::as_str) != Some("elec.rules.set")),
@@ -120,7 +158,7 @@ fn journal_links_a_ledctl_session_and_rebuilds_each_revision() {
             assert_eq!(num(call.get("actor").unwrap(),"turn"), 9);
         }
     }
-    assert_eq!(rows.iter().filter(|r| kind(r,"effect")).count(),5);
+    assert_eq!(rows.iter().filter(|r| kind(r,"effect")).count(),7);
     assert_eq!(rows.iter().filter(|r| kind(r,"reload")).count(),1);
     let undo = rows.iter().find(|r| kind(r,"history")).unwrap();
     for (bound, folder, expected) in [(Some(num(undo,"order") - 1), "before", before_undo), (None, "after", sources(&host))] {

@@ -26,7 +26,7 @@ mod refusal;
 
 pub use answer::{gesture_sample, job_sample};
 pub use docs::Docs;
-pub use driver::{Driver, Drained, HostTx};
+pub use driver::{place_action, route_action, Driver, Drained, HostTx};
 pub use engine::{CheckJob, Engine, FillJob, JournalEvent, JournalSink, JournalStep, Step, Written};
 pub use eval::{EvalJob, EvalDone, EvalOut, MISTAKE};
 pub use inbox::{circuits_named, CircuitChange, Cmd, DocSet, Inbox, Mailbox, Outcome, Sample, TaskResult, Ticket, CASE_KEEPOUT};

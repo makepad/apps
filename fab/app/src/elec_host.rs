@@ -2941,9 +2941,17 @@ impl ElecHost {
     }
 
     /// A view's action: one mailbox push (or UI-only state).
-    pub fn act(&mut self, _cx: &mut Cx, action: ViewAction) {
+    pub fn act(&mut self, cx: &mut Cx, action: ViewAction) {
         let taken = self.settled && self.outside.is_none();
         match &action {
+            ViewAction::Route { unit, nets, method, reroute } => {
+                let job = fab_elec_host::route_action(self.design().map(Arc::as_ref), *unit, nets, *method, *reroute);
+                return self.queue_board_job(cx, job);
+            }
+            ViewAction::Place { unit, parts, all, free_panel } => {
+                let job = fab_elec_host::place_action(self.design().map(Arc::as_ref), *unit, parts, *all, *free_panel);
+                return self.queue_board_job(cx, job);
+            }
             ViewAction::Ops { .. } | ViewAction::Preview { .. } if !taken => {
                 self.drop_edit("an edit");
                 return;
@@ -3002,6 +3010,14 @@ impl ElecHost {
         }
         // Hover stays in pane uniforms; the time cursor reaches the bench through `event`
         // (SimHost::handle_actions), which sees every action.
+    }
+
+    fn queue_board_job(&mut self, cx: &mut Cx, job: Option<(&str, Vec<(String, String)>)>) {
+        if let Some((name, args)) = job {
+            // Keep the previous job's partial now, even when the queue is waiting on its preview.
+            self.driver.keep_job();
+            self.queue_action(cx, name, args, By::Person, None);
+        }
     }
 
     /// Run a catalog action (`fab_elec_design::action`) as `by`: the one path the AI's tools and

@@ -12,6 +12,9 @@ mod size;
 pub use size::expanded_size;
 
 /// A value and the bytes it was written in.
+///
+/// Dropping a tree and walking it recursively also use stack. Walk and drop
+/// it on a thread with at least as much available stack as the parsing thread.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Node {
     pub start: usize,
@@ -29,8 +32,8 @@ pub enum Kind {
     Color(u32),
     Bool(bool),
     Nil,
-    /// A value whose nesting exceeded the reader's limit. Its source range is complete.
-    TooDeep,
+    /// The complete original text of a value whose nesting exceeded the reader's limit.
+    TooDeep(String),
     /// A bare name: a reference to a `let`.
     Name(String),
     Arr(Vec<Node>),
@@ -136,7 +139,7 @@ impl Node {
             Kind::Color(_) => "a colour".into(),
             Kind::Bool(b) => format!("{b}"),
             Kind::Nil => "nil".into(),
-            Kind::TooDeep => "a value nested too deeply".into(),
+            Kind::TooDeep(_) => "a value nested too deeply".into(),
             Kind::Name(s) => format!("the name `{s}`"),
             Kind::Arr(items) => format!("an array of {}", items.len()),
             Kind::Obj { ty: Some(ty), .. } => format!("a {ty}{{…}}"),
@@ -146,19 +149,11 @@ impl Node {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Limits {
-    /// The root is at depth zero. Increasing this requires more parser stack.
-    pub max_depth: usize,
-}
-
-impl Default for Limits {
-    fn default() -> Self {
-        // Native arm64 release frames: value uses 576 bytes, object adds 400.
-        // The deepest path costs 976 bytes per level. Keeping the original 32
-        // levels adds 30.5 KiB of stack above the root, within 32 KiB.
-        Self { max_depth: 32 }
-    }
+    /// Optional additional limit, with the root at depth zero. By default
+    /// the available stack alone determines how deeply the reader descends.
+    pub max_depth: Option<usize>,
 }
 
 struct Parser<'a> {
@@ -166,6 +161,7 @@ struct Parser<'a> {
     bytes: &'a [u8],
     at: usize,
     limits: Limits,
+    stack_floor: usize,
     single_value: bool,
     errors: Vec<(usize, String)>,
 }
@@ -185,7 +181,13 @@ pub fn parse(src: &str) -> Parsed {
 
 /// Read a document with a caller-selected nesting limit.
 pub fn parse_with(src: &str, limits: Limits) -> Parsed {
-    let mut parser = Parser::new(src, limits, false);
+    let marker = 0u8;
+    let origin = std::hint::black_box(&marker) as *const u8 as usize;
+    parse_with_budget(src, limits, origin, makepad_stack_budget::native_stack_budget(origin))
+}
+
+fn parse_with_budget(src: &str, limits: Limits, origin: usize, budget: usize) -> Parsed {
+    let mut parser = Parser::new(src, limits, false, origin, budget);
     let mut stmts = Vec::new();
     loop {
         parser.skip_space();
@@ -243,7 +245,9 @@ pub fn parse_with(src: &str, limits: Limits) -> Parsed {
 
 /// Read exactly one value, allowing only comments and whitespace around it.
 pub fn read_value(src: &str) -> Result<Node, Vec<(usize, String)>> {
-    let mut parser = Parser::new(src, Limits::default(), true);
+    let marker = 0u8;
+    let origin = std::hint::black_box(&marker) as *const u8 as usize;
+    let mut parser = Parser::new(src, Limits::default(), true, origin, makepad_stack_budget::native_stack_budget(origin));
     parser.skip(false);
     let value = parser.value(0);
     parser.skip(false);
@@ -257,8 +261,9 @@ pub fn read_value(src: &str) -> Result<Node, Vec<(usize, String)>> {
 }
 
 impl<'a> Parser<'a> {
-    fn new(src: &'a str, limits: Limits, single_value: bool) -> Self {
-        Self { src, bytes: src.as_bytes(), at: 0, limits, single_value, errors: Vec::new() }
+    fn new(src: &'a str, limits: Limits, single_value: bool, origin: usize, budget: usize) -> Self {
+        let stack_floor = origin.saturating_sub(budget);
+        Self { src, bytes: src.as_bytes(), at: 0, limits, stack_floor, single_value, errors: Vec::new() }
     }
 
     fn error(&mut self, message: &str) {
@@ -317,12 +322,13 @@ impl<'a> Parser<'a> {
             self.error("a value is missing at the end");
             return None;
         };
-        let too_deep = depth > self.limits.max_depth;
+        let here = std::hint::black_box(&start) as *const usize as usize;
+        let too_deep = here <= self.stack_floor || self.limits.max_depth.is_some_and(|max| depth > max);
         if too_deep {
             self.error("values nest too deeply");
         }
         let kind = match byte {
-            b'[' | b'{' if too_deep => self.skip_group()?,
+            b'[' | b'{' if too_deep => return self.skip_group(start),
             b'"' => Kind::Str(self.string()?),
             b'@' => {
                 self.at += 1;
@@ -373,9 +379,9 @@ impl<'a> Parser<'a> {
                 let word = self.peek_word().to_string();
                 self.at += word.len();
                 let after = self.at;
-                // A literal's surrounding commas cannot join two values into a call or object.
+                // A comma separates values, even when an object follows a bare name.
                 let errors_before_lookahead = self.errors.len();
-                self.skip(!self.single_value);
+                self.skip(false);
                 self.errors.truncate(errors_before_lookahead);
                 match (word.as_str(), self.bytes.get(self.at)) {
                     ("true", _) => {
@@ -390,7 +396,7 @@ impl<'a> Parser<'a> {
                         self.at = after;
                         Kind::Nil
                     }
-                    (_, Some(b'{' | b'(')) if too_deep => self.skip_group()?,
+                    (_, Some(b'{' | b'(')) if too_deep => return self.skip_group(start),
                     (_, Some(b'{')) => self.object(Some(word), depth)?,
                     (_, Some(b'(')) => {
                         self.at += 1;
@@ -431,11 +437,19 @@ impl<'a> Parser<'a> {
                 return None;
             }
         };
-        Some(Node { start, end: self.at, kind: if too_deep { Kind::TooDeep } else { kind } })
+        if too_deep {
+            Some(self.placeholder(start))
+        } else {
+            Some(Node { start, end: self.at, kind })
+        }
+    }
+
+    fn placeholder(&self, start: usize) -> Node {
+        Node { start, end: self.at, kind: Kind::TooDeep(self.src[start..self.at].into()) }
     }
 
     /// Consume the balanced group at the cursor without building its nodes.
-    fn skip_group(&mut self) -> Option<Kind> {
+    fn skip_group(&mut self, start: usize) -> Option<Node> {
         let open = self.at;
         let mut closers = Vec::new();
         while let Some(&byte) = self.bytes.get(self.at) {
@@ -450,7 +464,7 @@ impl<'a> Parser<'a> {
                     }
                     if closers.is_empty() {
                         self.at += 1;
-                        return Some(Kind::TooDeep);
+                        return Some(self.placeholder(start));
                     }
                 }
                 b'"' => {
@@ -586,6 +600,56 @@ pub fn line_col(src: &str, offset: usize) -> (usize, usize) {
 }
 
 // ------------------------------------------------------------- literals
+
+/// Write a parsed value as canonical Splash. A depth placeholder keeps its
+/// original spelling, including any comments and spacing inside the subtree.
+pub fn write_value(node: &Node) -> String {
+    fn list(out: &mut String, open: char, items: &[Node], close: char) {
+        out.push(open);
+        for (i, item) in items.iter().enumerate() {
+            if i != 0 { out.push_str(", "); }
+            write(out, item);
+        }
+        out.push(close);
+    }
+
+    fn write(out: &mut String, node: &Node) {
+        match &node.kind {
+            Kind::Num(n) => out.push_str(&n.to_string()),
+            Kind::Str(s) => out.push_str(&string_literal(s)),
+            Kind::Tag(tag) => { out.push('@'); out.push_str(tag); }
+            Kind::Color(rgba) => out.push_str(&color_literal(*rgba)),
+            Kind::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Kind::Nil => out.push_str("nil"),
+            Kind::TooDeep(text) | Kind::Name(text) => out.push_str(text),
+            Kind::Arr(items) => list(out, '[', items, ']'),
+            Kind::Call { name, args } => {
+                out.push_str(name);
+                list(out, '(', args, ')');
+            }
+            Kind::Obj { ty, fields, .. } => {
+                if let Some(ty) = ty { out.push_str(ty); }
+                out.push('{');
+                for (i, field) in fields.iter().enumerate() {
+                    if i != 0 { out.push(' '); }
+                    let name = field.name.as_bytes();
+                    if name.first().is_some_and(|b| ident_start(*b)) && name.iter().all(|b| ident_byte(*b)) {
+                        out.push_str(&field.name);
+                    } else {
+                        out.push_str(&string_literal(&field.name));
+                    }
+                    out.push_str(": ");
+                    write(out, &field.value);
+                }
+                out.push('}');
+            }
+        }
+    }
+
+    let mut out = String::new();
+    write(&mut out, node);
+    out
+}
 
 pub fn string_literal(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
@@ -771,15 +835,48 @@ mod tests {
     fn overdeep_subtree_keeps_its_range_and_the_reader_continues() {
         let quoted = r#""\"})✓""#;
         let cut = format!("Box /* ( */ {{x: f({} {quoted} // )]\n {} )}}", "[".repeat(4096), "]".repeat(4096));
-        let src = format!("let doc = [Wrap{{cut: {cut}}} 7]\nNext{{ok: true}}");
-        let parsed = parse_with(&src, Limits { max_depth: 1 });
+        let src = format!("let doc = [Wrap{{cut: {cut}}}, 7]\nNext{{ok: true}}");
+        let parsed = parse_with(&src, Limits { max_depth: Some(1) });
         let items = parsed.stmts[0].value.arr().unwrap();
         let node = items[0].field("cut").unwrap();
-        assert_eq!(node.kind, Kind::TooDeep);
+        assert!(matches!(&node.kind, Kind::TooDeep(text) if text == &cut));
         assert_eq!(&src[node.start..node.end], cut);
         assert_eq!(parsed.errors, [(node.start, "values nest too deeply".into())]);
         assert_eq!(items[1].num(), Some(7.0));
         assert_eq!(parsed.stmts[1].value.ty(), Some("Next"));
+        let expected = src.clone();
+        drop(src);
+        assert_eq!(format!("let doc = {}\n{}", write_value(&parsed.stmts[0].value),
+                           write_value(&parsed.stmts[1].value)), expected);
+    }
+
+    #[test]
+    fn nesting_follows_the_descent_budget() {
+        fn leaf(parsed: &Parsed) -> &Node {
+            let mut node = &parsed.stmts[0].value;
+            while let Kind::Arr(items) = &node.kind { node = &items[0]; }
+            node
+        }
+
+        let src = format!("{}nil{}", "[".repeat(256), "]".repeat(256));
+        let marker = 0u8;
+        let origin = std::hint::black_box(&marker) as *const u8 as usize;
+        let small = parse_with_budget(&src, Limits::default(), origin, 32 * 1024);
+        let cut = leaf(&small);
+        assert!(matches!(cut.kind, Kind::TooDeep(_)));
+        assert_eq!(small.errors, [(cut.start, "values nest too deeply".into())]);
+
+        let large = parse_with_budget(&src, Limits::default(), origin, 4 * 1024 * 1024);
+        assert!(large.errors.is_empty());
+        assert!(matches!(leaf(&large).kind, Kind::Nil));
+
+        // On platforms without OS stack bounds the default uses the small fallback budget.
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple", windows))]
+        {
+            let default = parse(&src);
+            assert!(default.errors.is_empty());
+            assert!(matches!(leaf(&default).kind, Kind::Nil));
+        }
     }
 
     #[test]
@@ -866,6 +963,10 @@ mod tests {
 
     #[test]
     fn literals_round_trip() {
+        let src = r#"f(@tag, #aabbcc, false, nil, "a\"b", 0.000001234, [bare, {"two words": mod.x}])"#;
+        let parsed = parse(src);
+        assert!(parsed.errors.is_empty());
+        assert_eq!(write_value(&parsed.stmts[0].value), src);
         for text in ["plain", "quote \" and \\ back", "line\nbreak\ttab", "ünïcødé ✓"] {
             let parsed = parse(&format!("let a = {}", string_literal(text)));
             assert_eq!(parsed.stmts[0].value.str(), Some(text));

@@ -7,3 +7,6 @@ publish = false
 
 [lib]
 name = "makepad_splash_syntax"
+
+[dependencies]
+makepad-stack-budget = { path = "../../../../libs/stack_budget" }

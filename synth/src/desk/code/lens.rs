@@ -357,7 +357,7 @@ fn loose_knobs(source: &str, outline: &Outline, node: &str, ty: &str, skip: &[&s
 /// A shader instrument's knobs as its params declare them (label, range,
 /// curve, unit): the written ones first, then the rest in declaration
 /// order, `MAX_KNOBS` at most. Choices are left to the panel.
-fn shader_knobs(source: &str, outline: &Outline, node: &str, def: &makepad_score_live::model::ShaderDef) -> Vec<Knob> {
+fn shader_knobs(source: &str, outline: &Outline, node: &str, def: &makepad_score_live::model::CheckedShader) -> Vec<Knob> {
     let shader = &def.shader;
     let mut knobs: Vec<(bool, Knob)> = (0..shader.param_count())
         .map(|index| {
@@ -821,8 +821,8 @@ pub fn build(doc: &ScoreDoc, source: &str, outline: &Outline, folds: &Folds, p: 
                             (synth_modules(source, outline, name, &layer), Vec::new())
                         }
                         Some(InstKind::Drums { slots, .. }) => (Vec::new(), pads(slots)),
-                        Some(InstKind::Shader { shader, .. }) => {
-                            let knobs = shader_knobs(source, outline, name, shader);
+                        Some(InstKind::Shader { .. }) => {
+                            let knobs = doc.shader(name).map(|s| shader_knobs(source, outline, name, s)).unwrap_or_default();
                             let modules = if knobs.is_empty() { Vec::new() } else { vec![Module { title: "SOUND".into(), tip: String::new(), graph: Graph::None, knobs, rank: 3, picks: Vec::new() }] };
                             (modules, Vec::new())
                         }

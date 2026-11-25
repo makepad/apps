@@ -1073,7 +1073,7 @@ impl Desk {
     /// plays it; until then the desk says so.
     fn pump_gm(&mut self, cx: &mut Cx, ui: &WidgetRef) {
         use makepad_score_live::gm_font;
-        let wants = self.doc.as_ref().is_some_and(ScoreDoc::plays_gm_font);
+        let wants = self.doc.as_ref().is_some_and(|doc| doc.plays_gm_font());
         let have = *self.gm_known.get_or_insert_with(gm_font::installed);
         if wants && have && !gm_font::registered() && self.samples_asked.insert(gm_font::FONT.to_string()) {
             self.jobs.spawn(cx, Class::Visible, || gm_font::ensure().map(|()| makepad_strict_json::obj(vec![("loaded", makepad_strict_json::Value::Int(1))])));
@@ -1083,7 +1083,7 @@ impl Desk {
             ui.view(cx, ids!(score_gm)).set_visible(cx, missing);
         }
         let have_patches = *self.patches_known.get_or_insert_with(|| makepad_score_live::tandem_library::active().is_some());
-        let no_patches = !have_patches && self.doc.as_ref().is_some_and(ScoreDoc::lacks_patch_library);
+        let no_patches = !have_patches && self.doc.as_ref().is_some_and(|doc| doc.lacks_patch_library());
         if ui.view(cx, ids!(score_no_patches)).visible() != no_patches {
             ui.view(cx, ids!(score_no_patches)).set_visible(cx, no_patches);
         }

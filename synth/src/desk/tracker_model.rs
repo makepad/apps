@@ -680,7 +680,7 @@ pub fn played_parts(source: &str) -> Played {
     } else {
         doc.arrange.iter().filter_map(|n| doc.sections.iter().find(|s| &s.name == n)).map(|s| s.bars * bar).sum()
     }.min(MAX_BEATS);
-    let mut composer = Composer::new(loaded);
+    let mut composer = Composer::new(loaded.into_evaluated());
     let mut events = Vec::new();
     let mut until = 0.0;
     while until < end {

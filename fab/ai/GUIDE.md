@@ -285,7 +285,7 @@ is any expression, a multi-line `for` too, and may read what an earlier replace 
 An added statement goes where it works, in any order in the batch: a `use` with the
 imports, a `let` or `fn` above the first statement that reads it (`replace(hair, m.tube({curves:
 for i in 0..12 { lock(i * 30°) }}))`, then `fn lock(a) {..}` and `use mod.math.*`, builds);
-`before(base)` puts the statements added after it above `base`. A part a script fn makes
+`before(base)` puts additions above `base`. With `after(base)`, an immediately following `let base = code` builds on `base`. Otherwise additions go just below its definition in written order until the next anchor. A part a script fn makes
 (`let bow = loop(..)`) is its call: `replace(bow, loop(..))`, `remove(bow)` and `rename` edit that
 call and its `let`, never the fn's code, which every call shares. Its values are what the call
 passes: `set(bow.len, 22mm)` sets the argument for the fn's `len`, and a field the fn writes from a

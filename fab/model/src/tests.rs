@@ -580,7 +580,7 @@ fn a_batch_that_does_not_build_commits_nothing() {
     let head = m.head();
     let before = m.source(F).unwrap().to_string();
     // A program error names its line and column.
-    let err = m.apply(&mut e, "r2", head, &[sc(Edit::Add { code: "let ball = m.union(m.sphere({radius: 5mm}), nothing)".into(), before: None })], None).unwrap_err();
+    let err = m.apply(&mut e, "r2", head, &[sc(Edit::Add { code: "let ball = m.union(m.sphere({radius: 5mm}), nothing)".into(), at: Anchor::Auto })], None).unwrap_err();
     match err {
         ApplyError::Build(f) => {
             assert_eq!((f.file.as_str(), f.line), (F, 8), "{f}");
@@ -1269,7 +1269,7 @@ fn ids_come_from_lets_and_paths_and_survive_value_edits() {
     let (_, c2, _) = apply(&mut m, &mut e, "r2", vec![sc(Edit::Set { site: "plate.extrude.height".into(), value: "5mm".into() })]);
     assert_eq!(prog(&c2).solids.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ids);
     // Inserting before keeps every id too.
-    let (_, c3, _) = apply(&mut m, &mut e, "r3", vec![sc(Edit::Add { code: "let spare = m.box({size: [5mm 5mm 5mm]})".into(), before: Some("plate".into()) })]);
+    let (_, c3, _) = apply(&mut m, &mut e, "r3", vec![sc(Edit::Add { code: "let spare = m.box({size: [5mm 5mm 5mm]})".into(), at: Anchor::Before("plate".into()) })]);
     for id in &ids {
         assert!(prog(&c3).solid(id).is_some(), "{id}");
     }
@@ -1540,7 +1540,7 @@ fn an_imported_mesh_takes_booleans_and_smooth_blends() {
     assert!((plate.mesh.volume() - want).abs() < 0.02 * want, "the bore is cut: volume {} for {want}", plate.mesh.volume());
     // A missing mesh names the meshes there are.
     let head = model.head();
-    let err = model.apply(&mut e, "m2", head, &[sc(Edit::Add { code: "let x = m.import(\"dog\")".into(), before: None }), sc(Edit::Add { code: "object(x)".into(), before: None })], None).unwrap_err();
+    let err = model.apply(&mut e, "m2", head, &[sc(Edit::Add { code: "let x = m.import(\"dog\")".into(), at: Anchor::Auto }), sc(Edit::Add { code: "object(x)".into(), at: Anchor::Auto })], None).unwrap_err();
     assert!(err.to_string().contains("no mesh 'dog'") && err.to_string().contains("figure"), "{err}");
 }
 
@@ -1573,7 +1573,7 @@ fn an_added_statement_keeps_an_unnamed_objects_placement() {
     let centre = |ev: &Evaluated| ev.plate.parts.iter().find(|p| p.object.ends_with(&name)).map(|p| p.mesh.bounds().center());
     let placed = (m.project_text(), centre(&ev).expect("placed"));
     for code in ["m.support_block(m.box({size: [5mm 5mm 5mm] at: [0 5mm 0]}))", "let peg = m.cylinder({radius: 1mm height: 4mm})"] {
-        let (_, c, ev) = apply(&mut m, &mut e, code, vec![sc(Edit::Add { code: code.into(), before: None })]);
+        let (_, c, ev) = apply(&mut m, &mut e, code, vec![sc(Edit::Add { code: code.into(), at: Anchor::Auto })]);
         let script = m.source(F).unwrap();
         assert!(script.contains(code), "{script}");
         assert_eq!(c.instances[0].script.objects[1].name, name, "{script}");
@@ -1628,11 +1628,11 @@ fn an_added_loop_let_evaluates() {
     let (mut m, mut e) = setup();
     program(&mut m, &mut e, "r1", BRACKET);
     let add = "let pegs = for i in 0..3 { m.cylinder({radius: 1mm height: 5mm at: [i * 4mm, 0, 0]}) }";
-    let (_, c, _) = apply(&mut m, &mut e, "r2", vec![sc(Edit::Add { code: add.into(), before: None })]);
+    let (_, c, _) = apply(&mut m, &mut e, "r2", vec![sc(Edit::Add { code: add.into(), at: Anchor::Auto })]);
     assert!(prog(&c).solid("pegs[2]").is_some(), "{}", m.source(F).unwrap());
     let (mut m, mut e) = setup();
     program(&mut m, &mut e, "r1", "let plate = m.box({size: [10mm 2mm 10mm]})\n");
-    let (_, c, _) = apply(&mut m, &mut e, "r2", vec![sc(Edit::Add { code: add.into(), before: None })]);
+    let (_, c, _) = apply(&mut m, &mut e, "r2", vec![sc(Edit::Add { code: add.into(), at: Anchor::Auto })]);
     assert!(prog(&c).solid("pegs[2]").is_some(), "{}", m.source(F).unwrap());
 }
 

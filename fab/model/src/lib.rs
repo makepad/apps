@@ -38,7 +38,7 @@ pub mod volumes;
 pub mod veins;
 pub mod weave;
 
-pub use makepad_model_script::lang::edit::Edit;
+pub use makepad_model_script::lang::edit::{Anchor, Edit};
 pub use makepad_model_script::lang::{self, Diag};
 
 use eval::{Evaluated, Evaluator, Failure};
@@ -1033,10 +1033,10 @@ impl FabModel {
                         None if program::is_paint_file(file) && matches!(edit, Edit::Program { .. }) => String::new(),
                         None => return Err(invalid(format!("no script '{file}' in the project"))),
                     };
-                    let new = if let Edit::Add { code, before } = edit {
+                    let new = if let Edit::Add { code, at } = edit {
                         added.entry(file.clone()).or_default().extend(lang::edit::defines(code));
                         let roots: Vec<&str> = program::ROOTS.iter().map(|r| r.name).collect();
-                        lang::edit::add(&source, code, before.as_deref(), &roots).map_err(invalid)?
+                        lang::edit::add(&source, code, at, &roots).map_err(invalid)?
                     } else if edit.names_solids() {
                         let s = self.script(file, &source, None, &[], &state, &[]).map_err(|f| if index == 0 { ApplyError::Build(f) } else { invalid(format!("follows changes that leave {file} not evaluating: {f}")) })?;
                         lang::edit::apply(&s.program, edit).map_err(invalid)?

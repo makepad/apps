@@ -8,7 +8,7 @@
 
 use fab::ui::code::{FeatureRow, SourceState, SourceTab, SETTINGS_KIND};
 use fab_model::program::{part_id, Compiled, Instance};
-use fab_model::{Change, Edit};
+use fab_model::{Anchor, Change, Edit};
 use makepad_model_script::lang::protos::{self, Group, PROTOS};
 use std::sync::Arc;
 
@@ -442,7 +442,7 @@ pub fn with_op(inst: &Instance, name: &str, selected: Option<&str>) -> Option<(V
         "Form" => FORM_EXAMPLE,
         _ => p.example,
     };
-    let mut edits = vec![Edit::Add { code: format!("let {id} = {example}"), before: None }];
+    let mut edits = vec![Edit::Add { code: format!("let {id} = {example}"), at: Anchor::Auto }];
     let local = selected.and_then(|s| s.strip_prefix(&format!("{}/", inst.name))).filter(|_| p.field("source").is_some());
     if let Some(src) = local {
         edits.push(Edit::Field { solid: id.clone(), field: "source".into(), code: src.to_string() });
@@ -451,7 +451,7 @@ pub fn with_op(inst: &Instance, name: &str, selected: Option<&str>) -> Option<(V
         }
     }
     if p.field("source").is_none() || local.is_some() {
-        edits.push(Edit::Add { code: format!("object({id})"), before: None });
+        edits.push(Edit::Add { code: format!("object({id})"), at: Anchor::Auto });
     }
     let file = inst.script.file.clone();
     Some((edits.into_iter().map(|edit| Change::Script { file: file.clone(), edit }).collect(), part_id(&inst.name, &id)))

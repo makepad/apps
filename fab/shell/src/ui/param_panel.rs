@@ -296,7 +296,7 @@ impl FabProfileEditorRef {
 #[derive(Clone, Debug, PartialEq)]
 enum RowConfig {
     Group { title: String },
-    Param { template: LiveId, kind: ParamKind, label: String, unit: String, range: [f64; 4], bounded: bool, choices: Vec<String>, points: usize },
+    Param { template: LiveId, kind: ParamKind, label: String, unit: String, range: [f64; 4], bounded: bool, reach: bool, choices: Vec<String>, points: usize },
 }
 
 impl RowConfig {
@@ -308,6 +308,7 @@ impl RowConfig {
             unit: p.unit.clone(),
             range: Self::range(p),
             bounded: Self::bounded(p),
+            reach: reach_only(p),
             choices: p.choices.clone(),
             points: Self::points(p),
         }
@@ -316,9 +317,9 @@ impl RowConfig {
     /// `p` configures the row as this: compared in place, since every row asks on every frame
     /// of a drag (`of` copies the strings).
     fn shows(&self, p: &ParamView) -> bool {
-        let RowConfig::Param { template, kind, label, unit, range, bounded, choices, points } = self else { return false };
+        let RowConfig::Param { template, kind, label, unit, range, bounded, reach, choices, points } = self else { return false };
         *template == template_for(p) && *kind == p.kind && *label == p.label && *unit == p.unit && *range == Self::range(p)
-            && *bounded == Self::bounded(p) && *choices == p.choices && *points == Self::points(p)
+            && *bounded == Self::bounded(p) && *reach == reach_only(p) && *choices == p.choices && *points == Self::points(p)
     }
 
     fn shows_group(&self, group: &str) -> bool {
@@ -417,6 +418,10 @@ pub struct FabParamPanel {
     /// The hover tooltip of a row's hint; never inline, so hovering moves nothing.
     #[rust]
     hint: PropHint,
+    /// The names the shown part's boxes read (its declared parameters), by the part view they
+    /// were taken from: built once per parameter model, not per frame.
+    #[rust]
+    names: Option<(usize, std::sync::Arc<[makepad_script::syntax::quantity::NamedValue]>)>,
 }
 
 impl ScriptHook for FabParamPanel {
@@ -600,6 +605,8 @@ impl FabParamPanel {
         let (min, max, step) = (p.min, p.max, p.step);
         let snapv = snap_step(p, p.value.num().unwrap_or(1.0), false);
         let bounded = p.declared && p.kind.is_numeric() && p.max > p.min;
+        // a range nothing declared scales the drag; a typed number goes past it
+        let reach = reach_only(p);
         match template_for(p) {
             t if t == live_id!(Num) || t == live_id!(Seed) => {
                 let mut num = w.widget(cx, ids!(num));
@@ -611,7 +618,7 @@ impl FabParamPanel {
                 let prec = if p.kind == ParamKind::Ratio { (prec - 2.0).max(0.0) } else { prec };
                 w.label(cx, ids!(label)).set_text(cx, &label);
                 crate::ui::print_settings::name_control(cx, &num, &label, "spin_button");
-                script_apply_eval!(cx, num, { min: #(mn) max: #(mx) step: #(st) snap: #(sn) precision: #(prec) suffix: #(suf) show_fill: #(bounded) });
+                script_apply_eval!(cx, num, { min: #(mn) max: #(mx) step: #(st) snap: #(sn) precision: #(prec) suffix: #(suf) show_fill: #(bounded) reach_only: #(reach) });
             }
             t if t == live_id!(Bool) => {
                 let mut c = w.widget(cx, ids!(check));
@@ -642,7 +649,7 @@ impl FabParamPanel {
                     let mut num = row.widget(cx, ids!(num));
                     crate::ui::print_settings::name_control(cx, &num, name, "spin_button");
                     let suf = suf.clone();
-                    script_apply_eval!(cx, num, {min: #(min) max: #(max) step: #(step) snap: #(1.0) precision: #(prec) suffix: #(suf)});
+                    script_apply_eval!(cx, num, {min: #(min) max: #(max) step: #(step) snap: #(1.0) precision: #(prec) suffix: #(suf) reach_only: #(reach)});
                     row.set_visible(cx, i < n);
                 }
             }
@@ -667,7 +674,9 @@ impl FabParamPanel {
         match plate_axis(p).filter(|_| self.volumes) {
             Some(a) => {
                 let (min, max) = if a.sign < 0.0 { (-p.max, -p.min) } else { (p.min, p.max) };
-                ParamView { label: a.label, min, max, ..p.clone() }
+                let [lo, hi] = p.limits;
+                let limits = if a.sign < 0.0 { [hi.map(|x| -x), lo.map(|x| -x)] } else { [lo, hi] };
+                ParamView { label: a.label, min, max, limits, ..p.clone() }
             }
             None => p.clone(),
         }
@@ -900,9 +909,9 @@ impl Widget for FabParamPanel {
                                 // written one)
                                 let sign = self.plate_sign(p);
                                 if let Some(v) = num.ended(&actions) {
-                                    commit(cx, ParamValue::Num(clamp_value(p, pct(sign * v))));
+                                    commit(cx, ParamValue::Num(within_limits(p, pct(sign * v))));
                                 } else if let Some(v) = num.changed(&actions) {
-                                    preview(cx, ParamValue::Num(clamp_value(p, pct(sign * v))));
+                                    preview(cx, ParamValue::Num(within_limits(p, pct(sign * v))));
                                 }
                             }
                         }
@@ -946,6 +955,11 @@ impl Widget for FabParamPanel {
         if new_part {
             self.shown_part = Some(pp.object.clone());
         }
+        let at = std::sync::Arc::as_ptr(&pp) as usize;
+        if self.names.as_ref().is_none_or(|(was, _)| *was != at) {
+            self.names = Some((at, named_values(&pp)));
+        }
+        let names = self.names.as_ref().map(|(_, n)| n.clone()).unwrap_or_else(|| std::sync::Arc::from(Vec::new()));
         open_declared(new_part, pp.params.iter().filter(|p| p.declared).map(|p| p.group.as_str()), &mut self.seen, &mut self.open);
         // A part that declares nothing: its own object's fields.
         if new_part && !pp.params.iter().any(|p| p.declared) {
@@ -1029,6 +1043,7 @@ impl Widget for FabParamPanel {
                     }
                     (ParamValue::Num(x), _) => {
                         let num = w.value_input(cx, ids!(num));
+                        num.set_names(cx, names.clone(), false);
                         if !num.borrow().is_some_and(|n| n.is_interacting()) {
                             num.set_value(cx, if p.kind == ParamKind::Ratio { x * 100.0 } else { *x });
                         }
@@ -1059,6 +1074,7 @@ impl Widget for FabParamPanel {
                     (ParamValue::Point(c), _) => {
                         for (i, axis) in [ids!(x.value.num), ids!(y.value.num), ids!(z.value.num)].into_iter().enumerate() {
                             let num = w.value_input(cx, axis);
+                            num.set_names(cx, names.clone(), false);
                             if !num.borrow().is_some_and(|n| n.is_interacting()) {
                                 num.set_value(cx, c.get(i).copied().unwrap_or(0.0));
                             }

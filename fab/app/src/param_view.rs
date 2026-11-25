@@ -96,6 +96,7 @@ pub fn views(model: &[PartParams], ev: &Evaluated) -> Vec<Arc<PartParamsView>> {
                 value: value(&p.value),
                 min: p.min,
                 max: p.max,
+                limits: p.limits,
                 step: p.step,
                 choices: p.choices.iter().map(|(l, _)| l.clone()).collect(),
                 declared: p.declared,

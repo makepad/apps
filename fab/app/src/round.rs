@@ -155,6 +155,8 @@ impl App {
             value: fab::params::ParamValue::Num(p.value),
             min: p.min,
             max: p.max,
+            // a command's range is its kernel's: values past it do not build
+            limits: [Some(p.min), Some(p.max)],
             step: p.step,
             choices: Vec::new(),
             declared: false,

@@ -226,8 +226,12 @@ pub struct ParamView {
     pub kind: ParamKind,
     pub unit: String,
     pub value: ParamValue,
+    /// How far a drag reaches; where nothing was declared it scales the drag and limits nothing.
     pub min: f64,
     pub max: f64,
+    /// The bounds a value is held to (declared by the script or the builder); a side with none
+    /// takes any value.
+    pub limits: [Option<f64>; 2],
     pub step: f64,
     pub choices: Vec<String>,
     pub declared: bool,
@@ -812,6 +816,41 @@ pub fn clamp_value(p: &ParamView, x: f64) -> f64 {
     } else {
         x
     }
+}
+
+/// A value as the parameter takes it from a typed number or a box: a count whole, held to its
+/// declared limits only. A drag's reach (`min`, `max`) limits a drag, never a typed number.
+pub fn within_limits(p: &ParamView, x: f64) -> f64 {
+    let x = if matches!(p.kind, ParamKind::Count | ParamKind::Seed) { x.round() } else { x };
+    let [lo, hi] = p.limits;
+    x.max(lo.unwrap_or(f64::NEG_INFINITY)).min(hi.unwrap_or(f64::INFINITY))
+}
+
+/// `p`'s `min` and `max` are only a drag's reach: its box takes a typed value past them.
+pub fn reach_only(p: &ParamView) -> bool {
+    p.max > p.min && p.limits != [Some(p.min), Some(p.max)]
+}
+
+/// The names a part's value boxes read: its declared parameters, as its script holds them
+/// (metres, radians, a fraction), so `wall * 2` typed in a box means what it means in the script.
+pub fn named_values(pp: &PartParamsView) -> Arc<[makepad_script::syntax::quantity::NamedValue]> {
+    use makepad_script::syntax::quantity::{Measure, NamedValue};
+    pp.params
+        .iter()
+        .filter(|p| p.declared)
+        .filter_map(|p| {
+            let x = p.value.num()?;
+            let name = p.key.rsplit('/').next().unwrap_or(&p.key).to_string();
+            let (value, measure) = match p.kind {
+                ParamKind::Length | ParamKind::Radius | ParamKind::Diameter => (x / 1000.0, Measure::Length),
+                ParamKind::Angle => (x.to_radians(), Measure::Angle),
+                ParamKind::Ratio => (x, Measure::Fraction),
+                ParamKind::Count | ParamKind::Number | ParamKind::Seed => (x, Measure::Plain),
+                _ => return None,
+            };
+            Some(NamedValue { name, label: p.label.clone(), value, measure })
+        })
+        .collect()
 }
 
 /// The snap points a value passes between `a` and `b` (for haptic ticks).

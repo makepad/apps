@@ -1313,6 +1313,15 @@ fn parameters_drive_solids_and_carry_kinds_handles_and_edits() {
     let find = |k: &str| pp.params.iter().find(|p| p.key == k).unwrap_or_else(|| panic!("no {k}: {:?}", pp.params.iter().map(|p| &p.key).collect::<Vec<_>>()));
     let h = find("t/h");
     assert!(h.declared && h.kind == params::Kind::Length && h.min == 5.0 && h.max == 100.0 && h.label == "Height", "{h:?}");
+    // Declared bounds are limits; a range nothing declared is only a drag's reach, never a limit,
+    // and the AI is told the limits alone.
+    assert_eq!(h.limits, [Some(5.0), Some(100.0)], "the declared bounds hold a set value");
+    let wall = find("t/wall");
+    assert!(wall.max > wall.min && wall.limits == [None, None], "an undeclared range is reach only: {wall:?}");
+    let text = params::model_text(&model, &ev, true);
+    let line = |k: &str| text.lines().find(|l| l.contains(&format!("key: \"{k}\""))).unwrap_or_else(|| panic!("no {k} in {text}")).to_string();
+    assert!(line("t/h").contains("min: 5mm max: 100mm"), "{}", line("t/h"));
+    assert!(!line("t/wall").contains("max:"), "{}", line("t/wall"));
     // The arrow's tip moves half a millimetre per millimetre of height (a centred cylinder).
     match &h.anchor {
         Some(params::Anchor::Linear { to, rate, .. }) => assert!((to[1] - 15.0).abs() < 1e-9 && (rate - 0.5).abs() < 1e-6, "{to:?} {rate}"),

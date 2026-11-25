@@ -179,6 +179,10 @@ pub struct Driver<X: Send + 'static> {
     value_preview: Option<u64>,
     router: Option<Router>,
     job_state: Option<Arc<RouteJobState>>,
+    parked: Option<(Ticket, JobId)>,
+    /// A start can already be in the inbox when the person cancels the parked job.
+    cancelled_wait: Option<JobId>,
+    place_notice: Option<String>,
     /// The running or ended job's last proposal's metrics (None until its last proposal), for
     /// the caller's answer: what it routed and left open.
     job_metrics: Option<RouteMetrics>,
@@ -224,6 +228,7 @@ impl<X: Send + 'static> Driver<X> {
             value_preview: None,
             router: None,
             job_state: None,
+            parked: None, cancelled_wait: None, place_notice: None,
             job_metrics: None,
             pool: cx.task_pool(),
             spawner: cx.thread_spawner(),
@@ -352,6 +357,9 @@ impl<X: Send + 'static> Driver<X> {
             router.clear_shown = true;
         }
         self.job_state = None;
+        self.parked = None;
+        self.cancelled_wait = None;
+        self.place_notice = None;
         self.undo = None;
         self.redo = None;
         self.docs_out = None;
@@ -513,6 +521,16 @@ impl<X: Send + 'static> Driver<X> {
                     self.waiting = step.waiting;
                     self.undo = step.undo;
                     self.redo = step.redo;
+                    if let Some((ticket, id, unit)) = step.parked {
+                        self.parked = Some((ticket, id));
+                        self.job_metrics = None;
+                        self.job_state = Some(Arc::new(RouteJobState {
+                            status: JobStatus { job: id, unit, phase: JobPhase::WaitCase, current: None,
+                                routed: 0, failed: 0, total: 0, attempt: 0, retry: None, blocked_by: None },
+                            current_name: None, end: None, scope: Arc::new(RouteScope::Parts(Vec::new())),
+                            method: Method::default(), open: Arc::default(),
+                        }));
+                    }
                     self.answer(step.outcomes);
                     if let Some(docs) = step.docs {
                         self.docs_out = Some(docs);
@@ -531,7 +549,9 @@ impl<X: Send + 'static> Driver<X> {
                             }
                         }
                     }
-                    for RouteStart { ticket: _, by, job, base } in step.routes {
+                    for RouteStart { ticket, by, job, base } in step.routes {
+                        if self.cancelled_wait == Some(job.id()) { continue }
+                        if self.parked == Some((ticket, job.id())) { self.parked = None; }
                         if self.router().is_none() {
                             self.mailbox.push(Cmd::RefusePreview {
                                 seq: self.next_seq(), tag: job.id().tag(), reason: "the route worker could not start".into(),
@@ -749,6 +769,15 @@ impl<X: Send + 'static> Driver<X> {
     /// Deliver and forget only this step's replies; expected O(outcomes) per step.
     fn answer(&mut self, outcomes: Vec<(Ticket, Outcome)>) {
         for (ticket, outcome) in outcomes {
+            if self.parked.is_some_and(|(pending, _)| pending == ticket) {
+                self.parked = None;
+                self.job_state = None;
+            }
+            if let Outcome::Done { notes, .. } = &outcome {
+                if let Some((_, words)) = notes.iter().find(|(key, _)| key == "case") {
+                    self.place_notice = Some(words.clone());
+                }
+            }
             self.tools.remove(&ticket);
             if let Some(reply) = self.replies.remove(&ticket) {
                 let _ = reply.send(outcome);
@@ -839,7 +868,24 @@ impl<X: Send + 'static> Driver<X> {
         if changed { self.show(cx) } else { None }
     }
 
+    fn end_wait(&mut self, id: JobId, discard: bool) -> bool {
+        if !self.parked.is_some_and(|(_, waiting)| waiting == id) { return false }
+        self.parked = None;
+        self.cancelled_wait = Some(id);
+        let seq = self.next_seq();
+        let tag = id.tag();
+        self.mailbox.push(if discard { Cmd::DiscardJob { seq, tag } } else {
+            Cmd::RefusePreview { seq, tag, reason: "placement stopped while waiting for the case; the brought parts were kept".into() }
+        });
+        if discard { self.job_state = None; }
+        else if let Some(state) = &mut self.job_state { Arc::make_mut(state).end = Some(JobEnd::Stopped); }
+        true
+    }
+
+    pub fn take_place_notice(&mut self) -> Option<String> { self.place_notice.take() }
+
     fn stop_job(&mut self, id: JobId) {
+        if self.end_wait(id, false) { return }
         let Some(router) = &mut self.router else { return };
         let Some(job) = router.job.as_mut().filter(|job| job.id == id && !job.ended) else { return };
         let (seq, reserved, tag) = (job.seq, job.reserved, job.tag);
@@ -856,6 +902,7 @@ impl<X: Send + 'static> Driver<X> {
     /// Before an edit while a route job runs: stop it and keep what it has routed as one undo step,
     /// so the edit lands on top of the route (the mailbox orders the keep's commit before the edit).
     fn keep_job(&mut self) {
+        if let Some((_, id)) = self.parked { self.stop_job(id); }
         if let Some(id) = self.router.as_ref().and_then(|router| router.job.as_ref())
             .filter(|job| !job.ended).map(|job| job.id) {
             self.stop_job(id);
@@ -931,11 +978,12 @@ impl<X: Send + 'static> Driver<X> {
                 self.stop_job(id);
             }
             ViewAction::DiscardRoute(id) => {
+                if self.end_wait(id, true) { return None }
                 let Some(router) = &mut self.router else { return None };
                 let Some(job) = router.job.as_ref().filter(|job| job.id == id && !job.ended) else { return None };
                 let (seq, tag) = (job.seq.unwrap_or(job.reserved), job.tag);
                 route_request(router, RouteRequest::Cancel(id));
-                self.mailbox.push(Cmd::RefusePreview { seq, tag, reason: "the route was discarded".into() });
+                self.mailbox.push(Cmd::DiscardJob { seq, tag });
                 router.job = None;
                 self.job_state = None;
             }
@@ -2107,6 +2155,49 @@ mod tests {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let steps = Arc::new(AtomicU64::new(0));
         let logged = Arc::new(AtomicU64::new(0));
+        for (cased, part, cancel) in [(true, "D1", Some(false)), (true, "D1", Some(true)),
+            (false, "D1", None), (true, "R1", None)] {
+            let mut empty = ledctl();
+            let board = Arc::make_mut(empty.units[0].board.as_mut().unwrap());
+            board.placed.clear();
+            board.tracks.clear();
+            board.vias.clear();
+            board.zones.clear();
+            board.reindex();
+            let unit = board.unit;
+            let generation = board.generation;
+            let mut driver = Driver::<()>::new(&mut cx, Arc::default(), Arc::default());
+            driver.load(&mut cx, None, move |_| Engine::new(empty, Arc::new(Factories::new()), Arc::default(),
+                Arc::default(), "place".into()).with_app_tools());
+            finish(&mut driver, &mut cx);
+            let (handle, inbox) = route_channel(|| {});
+            driver.router = Some(Router::new(handle));
+            driver.push(Cmd::CaseFindings { unit, generation, run: 1, cased, findings: vec![] });
+            let (reply, receiver) = mpsc::channel();
+            driver.invoke("elec.place".into(), vec![("mode".into(), "@place".into()), ("parts".into(), part.into())],
+                false, By::Person, reply);
+            finish(&mut driver, &mut cx);
+            let state = driver.job_state.as_ref().expect("placing has a line immediately");
+            let id = state.status.job;
+            if let Some(discard) = cancel {
+                assert_eq!(state.status.phase, JobPhase::WaitCase);
+                assert!(take_work(&inbox).is_empty());
+                assert!(driver.snap().unwrap().design.units[0].board.as_ref().unwrap().placed.len() == 1);
+                driver.act(if discard { ViewAction::DiscardRoute(id) } else { ViewAction::StopRoute(id) });
+                driver.push(Cmd::CaseOutcome { unit, stamp: driver.snap().unwrap().design.generation, reason: None });
+                driver.kick();
+                finish(&mut driver, &mut cx);
+                assert!(take_work(&inbox).is_empty(), "the late case cannot restart a cancelled wait");
+                assert!(matches!(receiver.try_recv(), Ok(Outcome::Refused(_))));
+                assert_eq!(driver.snap().unwrap().design.units[0].board.as_ref().unwrap().placed.len(), usize::from(!discard));
+                assert_eq!(driver.undo_step().is_none(), discard);
+                assert!(driver.redo_step().is_none());
+            } else {
+                assert!(matches!(state.status.phase, JobPhase::Seed { .. }));
+                assert!(take_work(&inbox).iter().any(|work| matches!(work, Work::Request(RouteRequest::Place(job)) if job.add.len() == 1)));
+                assert!(driver.undo_step().is_none());
+            }
+        }
         let taken = ["lamps[0].r", "lamps[1].r", "lamps[2].r", "btn.sw"];
         let mut design = ledctl();
         // The button is fixed to a spot: where it stood, turned a half. Brought, it lands there

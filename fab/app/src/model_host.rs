@@ -123,7 +123,7 @@ pub enum Job {
     Solved(Box<Solved>),
     /// The language's host inputs and libraries (the electronics boards, `board("x")`): set
     /// them and build again; only the scripts reading a moved input recompile.
-    SetEnv { bed: u64, env: ScriptEnv },
+    SetEnv { bed: u64, generation: u64, env: ScriptEnv },
     /// The electronics host's documents for the bed it loaded (`bed` is that
     /// `Session::switched`, `plate` that bed's plate id when it had one), and the electronics
     /// versions they may replace (`bases`). Other bed files stay the model's own.
@@ -313,6 +313,10 @@ pub enum Review {
 /// What the window shows about the document after a job.
 #[derive(Clone, Debug, Default)]
 pub struct Status {
+    /// Identity of the frozen board inputs on this bed. Later CAD edits can rebuild
+    /// under the same inputs even after a newer design has reached the UI.
+    pub board_inputs: std::sync::Weak<makepad_model_script::lang::Inputs>,
+    pub case_generation: Option<u64>,
     pub name: String,
     pub head: Option<Head>,
     /// The newest undo step number, for the shared undo order.
@@ -348,6 +352,7 @@ pub struct Status {
 
 #[derive(Debug)]
 pub enum HostAction {
+    CaseFailed { generation: u64, inputs: std::sync::Weak<makepad_model_script::lang::Inputs>, reason: String },
     Ready,
     /// The quit's save ran ([`Job::Quit`] `id`): the app quits now.
     Quit { id: u64 },
@@ -550,6 +555,7 @@ fn status_after_job(previous_switch: u64, s: &mut Session) -> Status {
         s.compiled.as_ref().map_or(0, |c| c.instances.iter().map(|i| f(&i.script.program)).sum())
     };
     Status {
+        board_inputs: Arc::downgrade(&s.model.env().inputs), case_generation: None,
         name: s.model.name.clone(),
         head: Some(s.model.head()),
         undo: s.model.undo_top(),
@@ -2332,26 +2338,31 @@ impl HostState {
                 }
                 return;
             }
-            Job::SetEnv { bed, env } => {
-                if bed != session.switched {
-                    log!("fab: the electronics boards for bed {bed} arrived after the bed changed (now {}); not applied", session.switched);
-                    return;
-                }
-                session.model.set_env(env);
-                if session.last.is_none() {
-                    return;
-                }
-                let doing = "Updating the electronics boards";
-                let job = JobSpec::new(doing).machine(HERE).start();
-                let built = job.enter(|| session.rebuild());
-                job.finish(&built, false);
-                if let Err(e) = built {
-                    log!("fab: {doing}: {e}");
-                    return;
-                }
-                if let Some(ev) = session.last.clone() {
-                    let scene = scenes.of(session, &ev, *overhangs);
-                    Cx::post_action(HostAction::Done(Box::new(Done { images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(&mut session, ev, scene)), status: status(&mut session), model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None })));
+            Job::SetEnv { bed, generation, env } => {
+                let inputs = Arc::downgrade(&env.inputs);
+                let built = if bed != session.switched {
+                    Err("the plate changed".into())
+                } else {
+                    session.model.set_env(env);
+                    if session.last.is_none() {
+                        Err("nothing has been evaluated yet".into())
+                    } else {
+                        let job = JobSpec::new("Updating the electronics boards").machine(HERE).start();
+                        let built = job.enter(|| session.rebuild());
+                        job.finish(&built, false);
+                        built
+                    }
+                };
+                match built {
+                    Ok(ev) => {
+                        let scene = scenes.of(session, &ev, *overhangs);
+                        let status = Status { case_generation: Some(generation), ..status(&mut session) };
+                        Cx::post_action(HostAction::Done(Box::new(Done { images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(&mut session, ev, scene)), status, model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None })));
+                    }
+                    Err(reason) => {
+                        log!("fab: updating the electronics boards: {reason}");
+                        Cx::post_action(HostAction::CaseFailed { generation, inputs, reason });
+                    }
                 }
                 return;
             }
@@ -3488,8 +3499,8 @@ impl ModelHost {
     }
 
     /// Set the language's host inputs and libraries and rebuild the scripts that read them.
-    pub fn set_env(&mut self, bed: u64, env: ScriptEnv) {
-        self.queue(Job::SetEnv { bed, env });
+    pub fn set_env(&mut self, bed: u64, generation: u64, env: ScriptEnv) {
+        self.queue(Job::SetEnv { bed, generation, env });
     }
 
     /// One queue push, no wait; queued documents for one bed collapse to the newest.

@@ -81,6 +81,8 @@ pub struct CaseFacts {
     pub current: bool,
     /// The error findings of the case checks, by stable id.
     pub errors: Vec<u64>,
+    /// Why the newest case evaluation did not check this board, when it failed.
+    pub failed: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -412,7 +414,9 @@ fn measure(m: &Measure, facts: &Facts) -> Measured {
                         n => format!("{n} case errors"),
                     };
                     let mut out = Measured::new(Got::Holds { ok: c.errors.is_empty(), shown }, "case checks", Focus::Case(u.clone()));
-                    out.stale = (!c.current).then(|| "the case checks have not run on the newest edit".to_owned());
+                    out.stale = (!c.current).then(|| c.failed.as_ref().map_or_else(
+                        || "the case checks have not run on the newest edit".to_owned(),
+                        |why| format!("the case could not be rebuilt: {why}")));
                     out.findings = c.errors.clone();
                     out
                 }

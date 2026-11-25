@@ -78,7 +78,7 @@ fn facts() -> Facts {
                 finding(13, Some("ledctl"), Family::Erc, Severity::Warning, false),
             ],
         }),
-        cases: vec![CaseFacts { unit: "ledctl".into(), has_case: true, current: false, errors: vec![] }],
+        cases: vec![CaseFacts { unit: "ledctl".into(), has_case: true, current: false, errors: vec![], failed: None }],
         benches: vec![BenchFacts {
             bench: "bringup".into(),
             run: Some(BenchRun {
@@ -145,7 +145,7 @@ fn judges_pass_fail_unknown_waived_and_stale() {
         other => panic!("a board without case results is unknown, not {other:?}"),
     };
     assert_eq!(case_why(vec![]), "the case checks have not run on ledctl yet", "a board the case checks have not reached");
-    assert_eq!(case_why(vec![CaseFacts { unit: "ledctl".into(), has_case: false, current: true, errors: vec![] }]), "ledctl has no case on this plate",
+    assert_eq!(case_why(vec![CaseFacts { unit: "ledctl".into(), has_case: false, current: true, errors: vec![], failed: None }]), "ledctl has no case on this plate",
         "a board the checks reached that has no case");
     let unsliced = judge(&docs, &Facts { producers: EVERY_PRODUCER, ..Facts::default() });
     assert!(matches!(&unsliced.row("under 40 g of filament").unwrap().status, Status::Unknown(why) if why.contains("not sliced yet")), "with the slicer and no slice, says to slice");

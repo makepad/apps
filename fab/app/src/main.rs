@@ -5259,10 +5259,15 @@ impl MatchEvent for App {
                             cx.redraw_all();
                         }
                     }
+                    HostAction::CaseFailed { generation, inputs, reason } => {
+                        if let Some(elec) = &mut self.elec {
+                            elec.case_reply(inputs, Some(*generation), Err(reason.clone()));
+                        }
+                    }
                     HostAction::Done(done) => {
                         if done.model_changed {
                             if let (Some(update), Some(elec)) = (&done.update, &mut self.elec) {
-                                elec.plate_built(cx, update.0.clone());
+                                elec.case_reply(&done.status.board_inputs, done.status.case_generation, Ok(update.0.clone()));
                             }
                         }
                         self.host_done(cx, done);
@@ -5728,8 +5733,8 @@ impl AppMain for App {
         self.pump_history(cx);
         // The electronics boards reach the bed plate's scripts.
         if let (Some(elec), Some(host)) = (self.elec.as_mut(), &mut self.host) {
-            if let Some(env) = elec.take_env() {
-                host.set_env(elec.bed(), env);
+            if let Some((stamp, env)) = elec.take_env() {
+                host.set_env(elec.bed(), stamp, env);
             }
         }
         // An edit's preview is motion for the 3D views; its end lets them converge.

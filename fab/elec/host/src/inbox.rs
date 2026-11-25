@@ -57,6 +57,8 @@ pub enum Cmd {
     /// The host refuses sample `seq` instead of committing it (the bed is changing): it ends
     /// like a cancelled one, with one refusal naming `tag` and `reason`.
     RefusePreview { seq: u64, tag: u64, reason: String },
+    /// Discard this job's preview and roll back its bring if that is still the history head.
+    DiscardJob { seq: u64, tag: u64 },
     /// End an applied preview and a waiting sample whose seq is at most `seq`.
     CancelPreview { seq: u64 },
     Undo,
@@ -78,6 +80,9 @@ pub enum Cmd {
     /// `Arc`s) and O(keepouts) to find the held sets, plus `Design::set_derived` per set.
     /// `rooms` replaces the port geometry held for the board `generation` the case evaluated.
     CaseKeepouts { unit: BoardId, generation: u64, sets: Vec<(String, Vec<Item>)>, rooms: Vec<PortRoom> },
+    /// The design generation a model evaluation covered. Its records, when available,
+    /// precede this outcome in the mailbox. An error leaves the last rooms available.
+    CaseOutcome { unit: BoardId, stamp: u64, reason: Option<String> },
 }
 
 /// A whole-document or asset change supplied by another writer.

@@ -957,6 +957,125 @@ fn a_case_keepout_is_derived_kept_through_a_relowering_and_goes_with_the_case() 
     assert!(held(&engine).is_empty(), "a publication without the block (the case gone) removes its keepout");
     assert_eq!(engine.case_rooms(unit), Some((evaluated, [].as_slice())), "an empty publication clears the port rooms");
     assert_eq!(engine.log().entries.len(), 1, "only the rename is in the history");
+    check_bring_history();
+}
+
+/// Keep, split and discard an actual tray bring, including its document and selection ledger.
+fn check_bring_history() {
+    let unit = BoardId(0);
+    let mut sources = fab_elec_fixtures::docs("ledctl").unwrap();
+    let doc = sources.find("ledctl.pcb.splash").unwrap();
+    let stock = &sources.doc(doc).unwrap().text;
+    let without_lamps = stock.lines().filter(|l| l.starts_with("board(") || l.starts_with("outline(")
+        || l.starts_with("place(\"mcu.") || l.starts_with("hole(")).collect::<Vec<_>>().join("\n");
+    sources.apply(&[TextEdit::trimmed(doc, stock, &without_lamps)]).unwrap();
+    for (discard, intervene) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (design, docs) = Docs::load(sources.clone(), fab_elec_lang::std_libs());
+        let mut engine = Engine::new(design, Arc::new(Factories::new()), Arc::default(), Arc::default(), "place".into())
+            .with_docs(docs).with_app_tools();
+        let mailbox = Mailbox::default();
+        let before = texts(&engine);
+        let before_board = board(&engine).content_hash();
+        let generation = board(&engine).generation;
+        let ticket = Ticket(10);
+        mailbox.push(Cmd::CaseFindings { unit, generation, run: 1, cased: true, findings: vec![] });
+        mailbox.push(Cmd::Invoke { tool: "elec.place".into(), args: tool_args([("mode", "@place"), ("parts", "D1,D2")]),
+            by: By::Person, preview: false, ticket });
+        let mut done = step(&mut engine, &mailbox);
+        let bring = engine.log().entries.last().expect("the tray bring committed").seq;
+        let tray = texts(&engine);
+        let tray_board = board(&engine).content_hash();
+        assert_ne!(tray_board, before_board);
+        let led = board(&engine).placed.iter().find(|p| p.refdes == "D1").unwrap().id;
+        let standing = board(&engine).placed[0].id;
+        let (waiting, id, owner) = done.parked.expect("the tray bring is visible");
+        assert_eq!((waiting, owner), (ticket, unit));
+        let stamp = engine.design().generation;
+        mailbox.push(Cmd::CaseOutcome { unit, stamp: stamp - 1, reason: None });
+        loop {
+            assert!(done.routes.is_empty() && done.rejected.is_empty());
+            for fill in done.fills { mailbox.result(fill.run()); }
+            for check in done.checks { mailbox.result(check.run()); }
+            done = step(&mut engine, &mailbox);
+            if done.checks.is_empty() && done.fills.is_empty() { break }
+        }
+        assert!(done.routes.is_empty(), "an exact board and yesterday's publication still wait");
+        let tag = id.tag();
+        // Discard before release, including after an intervening edit. The kept trials
+        // exercise an evaluation at the bring and one that supersedes it.
+        if !discard {
+            let ports: Vec<_> = board(&engine).placed.iter().filter(|p| ["D1", "D2"].contains(&p.refdes.as_str()))
+                .map(|p| PortRoom { comp: p.comp, room: Some(PolySet::rect(BBox::new(P::ZERO, P::mm(1., 2.)))), keepout: None }).collect();
+            if !intervene {
+                mailbox.push(Cmd::CaseKeepouts { unit, generation: board(&engine).generation, sets: vec![], rooms: ports.clone() });
+            }
+            mailbox.push(Cmd::CaseOutcome { unit, stamp: stamp + u64::from(intervene),
+                reason: intervene.then(|| "failed to build the roof".into()) });
+            let released = step(&mut engine, &mailbox);
+            let [start] = released.routes.as_slice() else { panic!("the stamped outcome releases the job") };
+            assert_eq!(start.job.id(), id);
+            let fab_elec_host::Job::Place(job) = &start.job else { panic!("expected a place job") };
+            assert!(job.add.is_empty() && job.scope.len() == 2);
+            if !intervene { assert_eq!(job.rooms, ports); }
+        }
+        if intervene {
+            mailbox.push(move_part(standing, P::mm(1., 0.), "adjust MCU"));
+            assert!(step(&mut engine, &mailbox).rejected.is_empty());
+        }
+        let between = texts(&engine);
+        if discard {
+            mailbox.push(Cmd::DiscardJob { seq: 11, tag });
+            let discarded = step(&mut engine, &mailbox);
+            assert_eq!(discarded.redo, None);
+            if intervene {
+                assert!(matches!(discarded.outcomes.as_slice(), [(_, Outcome::Refused(reason))] if reason.text.contains("adjust MCU")));
+                assert_eq!(texts(&engine), between);
+                assert_eq!(engine.log().head, 2);
+            } else {
+                assert_eq!(texts(&engine), before);
+                assert_eq!(board(&engine).content_hash(), before_board);
+                assert!(engine.log().entries.is_empty());
+                check_board(&engine);
+            }
+            continue;
+        }
+        let ops = [standing, led].into_iter().map(|item| DesignOp::Board { unit, op: BoardOp::Move { item, by: P::mm(1.0, -4.0) } }).collect();
+        mailbox.preview(Sample { seq: 11, tag, ops, place: vec![], label: "keep placement".into(), by: By::Person,
+            proposal: None, notes: vec![], circuits: vec![], expect: None });
+        mailbox.push(Cmd::CommitPreview { seq: 11, tag });
+        let kept = step(&mut engine, &mailbox);
+        assert!(kept.rejected.is_empty(), "{:?}", kept.rejected);
+        assert_eq!(engine.log().head, if intervene { 3 } else { 1 });
+        assert_eq!(engine.log().entries.last().unwrap().label, "keep placement");
+        assert!(matches!(kept.outcomes.as_slice(), [(_, Outcome::Done { seq, notes, .. })]
+            if (*seq == bring) == !intervene && notes.iter().any(|(_, v)| v.contains("adjust MCU")) == intervene));
+        assert!(matches!(kept.outcomes.as_slice(), [(_, Outcome::Done { notes, .. })]
+            if notes.iter().any(|(key, value)| key == "case" && value.contains(if intervene { "failed to build the roof" } else { "waited for the case" }))));
+        let after = texts(&engine);
+        let after_board = board(&engine).content_hash();
+        check_board(&engine);
+        mailbox.push(Cmd::Undo);
+        assert!(step(&mut engine, &mailbox).rejected.is_empty());
+        if intervene {
+            assert_eq!(texts(&engine), between);
+            mailbox.push(Cmd::Undo);
+            step(&mut engine, &mailbox);
+            assert_eq!(texts(&engine), tray);
+            assert_eq!(board(&engine).content_hash(), tray_board);
+            mailbox.push(Cmd::Redo);
+            step(&mut engine, &mailbox);
+        } else {
+            assert_eq!(texts(&engine), before);
+            assert_eq!(board(&engine).content_hash(), before_board);
+            check_board(&engine);
+        }
+        mailbox.push(Cmd::Redo);
+        assert!(step(&mut engine, &mailbox).rejected.is_empty());
+        assert_eq!(texts(&engine), after);
+        assert_eq!(board(&engine).content_hash(), after_board);
+        check_board(&engine);
+    }
+
 }
 
 /// Broken text keeps the usable unit; repairing the same gesture keeps one undo entry.

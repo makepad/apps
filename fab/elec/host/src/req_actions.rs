@@ -243,6 +243,8 @@ pub fn design_facts(snap: &DesignSnapshot) -> Facts {
 pub struct AppFacts {
     /// The newest case check run the app asked for (one per plate build); None before the first.
     pub case_run: Option<u64>,
+    /// The evaluator's reason when the newest case evaluation failed; None once one succeeds.
+    pub case_failed: Option<String>,
     /// Per bench by name, its last counted check ([`bench_run`]), `current` as of now.
     pub benches: Vec<(String, BenchRun)>,
     /// The whole plate's slice figures; `current` false once the plate changed after them.
@@ -263,7 +265,8 @@ pub fn app_facts(snap: &DesignSnapshot, app: &AppFacts) -> Facts {
         let errors = findings.iter()
             .filter(|f| f.family == Family::Case && f.severity == Severity::Error && f.unit.as_deref() == Some(unit.name.as_str()))
             .map(|f| f.id).collect();
-        Some(CaseFacts { unit: unit.name.clone(), has_case: held.cased, current: app.case_run == Some(held.run) && held.generation == board.generation, errors })
+        let current = app.case_run == Some(held.run) && held.generation == board.generation;
+        Some(CaseFacts { unit: unit.name.clone(), has_case: held.cased, current, errors, failed: app.case_failed.clone().filter(|_| !current) })
     }).collect();
     facts.cases = cases;
     for bench in &mut facts.benches {
@@ -594,7 +597,7 @@ mod tests {
         let run = bench_run(&BenchCheck { report: Some(counted), ..check }, true, 5.0).expect("a finished check");
         assert_eq!(run.outcomes.iter().map(|o| (o.name.as_str(), o.verdict, o.value.as_deref())).find(|o| o.0 == "3V3 up"), Some(("3V3 up", Verdict::Pass, Some("3.3V"))), "a judged expectation, its value as the bench writes it");
         assert!(run.outcomes.iter().filter(|o| o.name != "3V3 up").all(|o| o.verdict == Verdict::NotJudged && o.value.is_none()), "an expectation the run did not reach is not judged");
-        let app = AppFacts { case_run: Some(3), benches: vec![("bringup".into(), run.clone())], print: Some(PrintFacts { current: true, at: 6.0, seconds: 2.5 * 3600.0, grams: 45.0 }) };
+        let app = AppFacts { case_run: Some(3), case_failed: None, benches: vec![("bringup".into(), run.clone())], print: Some(PrintFacts { current: true, at: 6.0, seconds: 2.5 * 3600.0, grams: 45.0 }) };
         let (with_app, _) = super::report(&docs, &app_facts(&cased, &app));
         assert_eq!(status(&with_app, "sits in its case"), &Status::Pass, "the newest case run on this board, without case errors, fits");
         assert_eq!((status(&with_app, "3V3 holds"), with_app.row("3V3 holds").unwrap().value.as_deref()), (&Status::Pass, Some("3.3V")), "one expectation of the counted check");
@@ -603,6 +606,12 @@ mod tests {
         let newer = AppFacts { case_run: Some(4), ..app.clone() };
         let (asked, _) = super::report(&docs, &app_facts(&cased, &newer));
         assert!(matches!(status(&asked, "sits in its case"), Status::Unknown(why) if why.starts_with("stale:")), "a newer case run not in the snapshot yet makes the case row stale");
+        let failed = AppFacts { case_failed: Some("roof: no solid".into()), ..newer.clone() };
+        let (failed, _) = super::report(&docs, &app_facts(&cased, &failed));
+        assert!(matches!(status(&failed, "sits in its case"), Status::Unknown(why) if why.contains("the case could not be rebuilt: roof: no solid")),
+            "a failed case evaluation says why on the case row");
+        let (recovered, _) = super::report(&docs, &app_facts(&cased, &AppFacts { case_failed: Some("roof: no solid".into()), ..app.clone() }));
+        assert_eq!(status(&recovered, "sits in its case"), &Status::Pass, "a current case run reads current even beside an old failure");
         let (unchecked, _) = super::report(&docs, &app_facts(&snap, &app));
         assert!(matches!(status(&unchecked, "sits in its case"), Status::Unknown(why) if why.contains("have not run on ledctl")), "a board the snapshot holds no case run for is not checked yet");
 

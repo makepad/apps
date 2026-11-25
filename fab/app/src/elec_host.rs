@@ -38,7 +38,7 @@ use fab_elec_design::{By, Design, DesignOp, FocusKind};
 use fab_elec_route::GestureKind;
 use fab_elec_host::{CircuitChange, Cmd, Docs, DocSet, Drained, Driver, Engine, Inbox, Outcome};
 use fab_elec_lang::BenchView;
-use fab_elec_mech::bridge::{board_inputs, BoardInputs, CaseInputs, LazyBoards};
+use fab_elec_mech::bridge::{board_inputs, CaseInputs, LazyBoards};
 use fab_elec_mech::scene::{moved_poses, scene_of, ElecScene};
 use fab_elec_mech::Pose;
 use fab_elec_mech::{board_mech_with, case_checks, case_pipes, case_solids, CheckOpts};
@@ -55,7 +55,7 @@ use fab_elec_view::board::tools::Tidying;
 use fab_elec_view::req_list::{AddRefused, ReqAction};
 use fab_model::eval::Evaluated;
 use fab_model::program::ScriptEnv;
-use makepad_widgets::makepad_platform::thread::{to_ui_oneshot, Class, TaskHandle, ToUIOneshotReceiver, ToUIReceiver};
+use makepad_widgets::makepad_platform::thread::{to_ui_oneshot, Class, Strand, Ticket as TaskTicket, TaskHandle, ToUIOneshotReceiver, ToUIReceiver};
 use std::sync::mpsc::TryRecvError;
 use makepad_widgets::{log, Actions, Cx, Event, WidgetActionCast};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -405,7 +405,7 @@ enum FromEngine {
     /// The loaded design's boards, sent before the engines run, so the board pane draws them
     /// at once (without fills); the first snapshot follows with the engines' results.
     Loaded { boards: Vec<Arc<Board>> },
-    Case { generation: u64, boards: Vec<BoardInputs> },
+    Case(CaseUpdate),
     /// The plate scene of the live design asked for as `seq` (the loaded design's is 0).
     /// `committed`: built from a design with no preview in it.
     Scene { seq: u64, scene: Arc<ElecScene>, committed: bool },
@@ -496,13 +496,90 @@ fn case_keepouts(ev: &Evaluated, design: &Design) -> Vec<CaseKeepouts> {
     }).collect()
 }
 
-/// What the case checks of one plate build hand to the engine: its findings and its keepouts.
-struct CaseChecked {
-    /// The case run these are of (`AppFacts::case_run`).
+/// One frozen model environment can cover several design generations. The strand
+/// owns both the evaluated plate and the latest design with those board inputs.
+#[derive(Default)]
+struct CaseBridge {
+    inputs: CaseInputs,
+    names: HashSet<String>,
+    read: Option<CaseRead>,
     run: u64,
-    /// Per board: the generation checked, whether the plate has case parts for it, its findings.
-    findings: Vec<(BoardId, u64, bool, Vec<Violation>)>,
-    keepouts: Vec<CaseKeepouts>,
+}
+
+type CaseReply = Result<Arc<Evaluated>, String>;
+type InputId = Weak<makepad_model_script::lang::Inputs>;
+
+struct CaseRead {
+    sent: u64,
+    inputs: InputId,
+    design: Arc<Design>,
+    reply: Option<CaseReply>,
+}
+
+enum CaseUpdate {
+    Set { generation: u64, env: ScriptEnv },
+    /// `failed`: the evaluator's reason when this publication is of a failed evaluation.
+    Checked { run: u64, commands: Vec<Cmd>, failed: Option<String> },
+}
+
+impl CaseBridge {
+    fn cover(&mut self, design: Arc<Design>) -> Option<CaseUpdate> {
+        let mut changed = false;
+        let mut names = HashSet::new();
+        for unit in &design.units {
+            if let Some(board) = &unit.board {
+                names.insert(unit.name.clone());
+                changed |= self.inputs.update(board_inputs(&unit.name, board, &unit.circuit, &board.drills()));
+            }
+        }
+        for gone in self.names.difference(&names) {
+            changed |= self.inputs.remove(gone);
+        }
+        self.names = names;
+        if let Some(read) = self.read.as_mut().filter(|_| !changed) {
+            read.design = design;
+            return self.publish();
+        }
+        let env = self.inputs.env();
+        let generation = design.generation;
+        self.read = Some(CaseRead { sent: generation, inputs: Arc::downgrade(&env.inputs), design, reply: None });
+        Some(CaseUpdate::Set { generation, env })
+    }
+
+    fn reply(&mut self, inputs: &InputId, sent: Option<u64>, reply: CaseReply) -> Option<CaseUpdate> {
+        let read = self.read.as_mut()?;
+        if !inputs.ptr_eq(&read.inputs) || sent.is_some_and(|stamp| stamp != read.sent) { return None }
+        read.reply = Some(reply);
+        self.publish()
+    }
+
+    fn publish(&mut self) -> Option<CaseUpdate> {
+        let read = self.read.as_ref()?;
+        let reply = read.reply.as_ref()?;
+        let design = &read.design;
+        let stamp = design.generation;
+        self.run += 1;
+        let run = self.run;
+        let mut commands = Vec::new();
+        let failed = reply.as_ref().err().cloned();
+        match reply {
+            Ok(ev) => {
+                for CaseKeepouts { unit, generation, sets, rooms } in case_keepouts(ev, design) {
+                    commands.push(Cmd::CaseKeepouts { unit, generation, sets, rooms });
+                }
+                for (unit, generation, cased, findings) in case_results(ev, design) {
+                    commands.push(Cmd::CaseFindings { unit, generation, run, cased, findings });
+                    commands.push(Cmd::CaseOutcome { unit, stamp, reason: (!cased).then(|| "the plate has no case solids for this board".into()) });
+                }
+            }
+            Err(reason) => {
+                for unit in design.units.iter().filter(|unit| unit.board.is_some()) {
+                    commands.push(Cmd::CaseOutcome { unit: unit.id, stamp, reason: Some(reason.clone()) });
+                }
+            }
+        }
+        Some(CaseUpdate::Checked { run, commands, failed })
+    }
 }
 
 /// The size (mm) of the footprint in the plate's XY of the boards `loose` keeps (those no case
@@ -557,14 +634,9 @@ pub struct ElecHost {
     sheet_states: HashMap<BoardId, ItemStates>,
     sheet_states_from: HashMap<BoardId, (Arc<SheetIndex>, Arc<Vec<Violation>>)>,
     view_moved: bool,
-    case: CaseInputs,
-    case_names: HashSet<String>,
-    /// The committed design generation the last case task was started for.
+    case: Strand<CaseBridge>,
     case_seen: u64,
     case_task: Option<TaskHandle<()>>,
-    case_check_task: Option<TaskHandle<()>>,
-    /// Replaced with each task so even an already-queued older result cannot win.
-    case_check_rx: ToUIReceiver<CaseChecked>,
     bom_task: Option<TaskHandle<()>>,
     bom_rx: ToUIReceiver<Arc<fab_elec_view::bom::Shown>>,
     bom_design: Option<Arc<Design>>,
@@ -596,7 +668,7 @@ pub struct ElecHost {
     asset_task: Option<TaskHandle<()>>,
     /// Replaced with each hashing task, so only the newest result can register assets.
     asset_rx: ToUIReceiver<Vec<DocSet>>,
-    env: Option<ScriptEnv>,
+    env: Option<(u64, ScriptEnv)>,
     /// The one scene job on the pool and the seq it builds.
     scene_task: Option<(u64, TaskHandle<()>)>,
     /// The newest plate scene asked for: 0 is the loaded design's (`start`), each live design
@@ -1167,12 +1239,9 @@ impl ElecHost {
             sheet_states: HashMap::new(),
             sheet_states_from: HashMap::new(),
             view_moved: false,
-            case: CaseInputs::default(),
-            case_names: HashSet::new(),
+            case: Strand::with_state(&cx.task_pool(), "electronics case publications", CaseBridge::default()),
             case_seen: 0,
             case_task: None,
-            case_check_task: None,
-            case_check_rx: ToUIReceiver::default(),
             bom_task: None, bom_rx: Default::default(), bom_design: None, bom_group: true, bom_quantity: 10,
             rates: None, rates_task: None, rates_rx: Default::default(),
             req_task: None,
@@ -1456,7 +1525,7 @@ impl ElecHost {
         for unit in self.drawn.drain() {
             BoardDraws::remove(cx, unit);
         }
-        for task in self.case_task.take().into_iter().chain(self.case_check_task.take()).chain(self.req_task.take()).chain(self.bom_task.take()).chain(self.scene_task.take().map(|(_, task)| task)).chain(self.asset_task.take()) {
+        for task in self.case_task.take().into_iter().chain(self.req_task.take()).chain(self.bom_task.take()).chain(self.scene_task.take().map(|(_, task)| task)).chain(self.asset_task.take()) {
             task.cancel();
         }
         if let Some(mut sim) = self.sim.take() {
@@ -1479,7 +1548,6 @@ impl ElecHost {
         }
         self.sim_no_bench_logged = false;
         let old = self.driver.reset();
-        self.case_check_rx = ToUIReceiver::default();
         self.req_rx = ToUIReceiver::default();
         self.req_judged = None;
         self.bom_rx = Default::default();
@@ -1491,8 +1559,7 @@ impl ElecHost {
         }
         self.asset_rx = ToUIReceiver::default();
         self.pending_assets.clear();
-        self.case = CaseInputs::default();
-        self.case_names.clear();
+        self.case.submit(Class::Background, TaskTicket::none(), |state| *state = CaseBridge::default()).detach();
         self.case_seen = 0;
         self.env = None;
         // The new engine's first scene is seq 0 again (`load`); the old receiver is gone.
@@ -1587,7 +1654,7 @@ impl ElecHost {
     pub fn scene_coming(&self) -> bool {
         !self.settled || self.outside.is_some() || self.busy()
             || self.scene_shown.is_none_or(|shown| shown < self.scene_seq)
-            || self.case_task.is_some() || self.case_check_task.as_ref().is_some_and(|task| !task.is_finished()) || self.env.is_some()
+            || self.case_task.as_ref().is_some_and(|task| !task.is_finished()) || self.env.is_some()
     }
 
     /// Whether edits are taken: false while the model's bed is changing (a job that can replace
@@ -1914,6 +1981,7 @@ impl ElecHost {
         if !self.held_calls.is_empty() || self.text_check.is_some() {
             self.release_calls(cx);
         }
+        let mut publications = Vec::new();
         let mut changed = self.driver.drain(cx, &mut |cx, tx, message| {
             match message {
                 Drained::Snapshot { snap, first } => {
@@ -1942,21 +2010,10 @@ impl ElecHost {
                         let generation = design.generation;
                         self.case_seen = generation;
                         let tx = tx.clone();
-                        match cx.task_pool().submit_named(Class::Background, "elec boards to the model", move || {
-                            let boards = design.units.iter().filter_map(|unit| {
-                                unit.board.as_deref().map(|board| board_inputs(&unit.name, board, &unit.circuit, &board.drills()))
-                            }).collect();
-                            // The committed design's reference belongs to this worker, not the UI.
-                            drop(design);
-                            tx.send(FromEngine::Case { generation, boards });
-                        }) {
-                            Ok(task) => {
-                                if let Some(old) = self.case_task.replace(task) {
-                                    old.cancel();
-                                }
-                            }
-                            Err(error) => log!("electronics boards to the model: {error}"),
-                        }
+                        let task = self.case.submit(Class::Background, TaskTicket::none(), move |bridge| {
+                            if let Some(update) = bridge.cover(design) { tx.send(FromEngine::Case(update)); }
+                        });
+                        self.case_task = Some(task);
                     }
                     // The plate scene is the live design's, as the board drawing is
                     // (`publish_boards`): a dragged part's body moves with the preview, not at the
@@ -2000,25 +2057,8 @@ impl ElecHost {
                             return true;
                         }
                     }
-                    FromEngine::Case { generation, boards } => {
-                        if generation != self.case_seen {
-                            return false;
-                        }
-                        self.case_task = None;
-                        let mut inputs_changed = false;
-                        let mut names = HashSet::with_capacity(boards.len());
-                        for board in boards {
-                            names.insert(board.name.clone());
-                            inputs_changed |= self.case.update(board);
-                        }
-                        for name in self.case_names.difference(&names) {
-                            inputs_changed |= self.case.remove(name);
-                        }
-                        self.case_names = names;
-                        if inputs_changed {
-                            self.env = Some(self.case.env());
-                        }
-                    }
+                    FromEngine::Case(CaseUpdate::Set { generation, env }) => self.env = Some((generation, env)),
+                    FromEngine::Case(CaseUpdate::Checked { run, commands, failed }) => publications.push((run, commands, failed)),
                     FromEngine::Scene { seq, scene, committed } => {
                         // One scene job at a time: when this was it, a newer live design asked for
                         // while it ran starts the next after the drain. (The loaded design's
@@ -2105,13 +2145,15 @@ impl ElecHost {
         if judged {
             self.finish_reqs();
         }
-        while let Ok(checked) = self.case_check_rx.try_recv() {
-            for CaseKeepouts { unit, generation, sets, rooms } in checked.keepouts {
-                self.driver.push(Cmd::CaseKeepouts { unit, generation, sets, rooms });
-            }
-            for (unit, generation, cased, findings) in checked.findings {
-                self.driver.push(Cmd::CaseFindings { unit, generation, run: checked.run, cased, findings });
-            }
+        for (run, commands, failed) in publications {
+            self.req_app.case_run = Some(run);
+            // A failed evaluation leaves the case rows stale, saying why, until one succeeds.
+            self.req_app.case_failed = failed;
+            for cmd in commands { self.driver.push(cmd); }
+            self.rejudge(cx);
+        }
+        if let Some(words) = self.driver.take_place_notice() {
+            self.notices.push((NoticeView::Board, Some(words)));
         }
         // A counted check is current while the lowering it ran on runs: judge again when it moves.
         let lowering = self.sim.as_ref().map(SimHost::generation);
@@ -2310,7 +2352,7 @@ impl ElecHost {
     }
 
     /// The model's new host inputs, once per moved board input.
-    pub fn take_env(&mut self) -> Option<ScriptEnv> {
+    pub fn take_env(&mut self) -> Option<(u64, ScriptEnv)> {
         self.env.take()
     }
 
@@ -2507,34 +2549,14 @@ impl ElecHost {
         self.rejudge(cx);
     }
 
-    /// Check the committed boards against a newly built plate on the pool, and take the board
-    /// space its case keeps clear; latest build wins.
-    pub fn plate_built(&mut self, cx: &mut Cx, ev: Arc<Evaluated>) {
-        let Some(snap) = self.driver.snap() else { return };
-        let design = snap.design.clone();
-        let rx = ToUIReceiver::default();
-        let tx = rx.sender();
-        let run = self.req_app.case_run.map_or(1, |run| run + 1);
-        match cx.task_pool().submit_named(Class::Background, "elec case checks", move || {
-            let checked = CaseChecked { run, findings: case_results(&ev, &design), keepouts: case_keepouts(&ev, &design) };
-            drop(ev);
-            drop(design);
-            // Cancellation also reaches a task that had already started its checks.
-            if makepad_widgets::makepad_platform::thread::checkpoint().is_ok() {
-                let _ = tx.send(checked);
-            }
-        }) {
-            Ok(task) => {
-                self.case_check_rx = rx;
-                if let Some(old) = self.case_check_task.replace(task) {
-                    old.cancel();
-                }
-                // The case rows read stale until the snapshot holds this run's findings.
-                self.req_app.case_run = Some(run);
-                self.rejudge(cx);
-            }
-            Err(error) => log!("electronics case checks: {error}"),
-        }
+    /// A model reply, including a CAD edit under the same frozen board inputs. The
+    /// strand matches it to the design those inputs cover, including across reloads.
+    pub fn case_reply(&mut self, inputs: &InputId, stamp: Option<u64>, reply: CaseReply) {
+        let tx = self.driver.sender();
+        let inputs = inputs.clone();
+        self.case_task = Some(self.case.submit(Class::Background, TaskTicket::none(), move |bridge| {
+            if let Some(update) = bridge.reply(&inputs, stamp, reply) { tx.send(FromEngine::Case(update)); }
+        }));
     }
 
     /// A drag's moved bodies at the committed design's poses again: O(moved parts).
@@ -2736,7 +2758,10 @@ impl ElecHost {
         reqs: Option<Vec<fab_elec_host::req_actions::ReqMark>>) {
         use fab_ai::out;
         let mut fields: Vec<_> = fields.into_iter().map(|(key, value)| (key.to_owned(), value)).collect();
-        fields.extend(notes.into_iter().map(|(key, value)| (key, out::S::Verbatim(value))));
+        fields.extend(notes.into_iter().map(|(key, value)| {
+            let field = if matches!(key.as_str(), "case" | "undo") { out::s(value) } else { out::S::Verbatim(value) };
+            (key, field)
+        }));
         if before.is_none() && reqs.is_none() {
             self.answer(call, Ok(out::text(&out::S::Object(None, fields))));
             return;
@@ -6666,6 +6691,138 @@ test_t1()
         }
     }
 
+    /// Why: a place from empty onto a cased board brings its parts, waits for the case to see
+    /// them and places with their rooms, so every LED gets its pipe with no case error and no
+    /// keepout conflict. It drives the same frozen inputs, evaluation, publication, worker and
+    /// kept proposal as a place from the pane; only delivery between their owners is synchronous.
+    fn place_empty_with_case(name: &str, mut model: fab_model::FabModel, evaluator: &mut fab_model::eval::Evaluator) {
+        use fab_elec_host::{Mailbox, RouteStart, Step, Ticket};
+        use fab_elec_core::Severity;
+
+        fn settle(engine: &mut Engine, mail: &Mailbox) -> Step {
+            loop {
+                let step = engine.step(mail.take(), &mut |_| {});
+                assert!(step.rejected.is_empty(), "{:?}", step.rejected);
+                if step.fills.is_empty() && step.checks.is_empty() && step.evals.is_empty() { return step }
+                for job in step.fills { mail.result(job.run()); }
+                for job in step.checks { mail.result(job.run()); }
+                for job in step.evals { mail.result(job.run()); }
+                if !step.routes.is_empty() { return Step { fills: vec![], checks: vec![], evals: vec![], ..step } }
+            }
+        }
+
+        fn publish(bridge: &mut CaseBridge, design: Arc<Design>, model: &mut fab_model::FabModel,
+            evaluator: &mut fab_model::eval::Evaluator, mail: &Mailbox) -> Arc<Evaluated> {
+            let update = match bridge.cover(design.clone()).unwrap() {
+                CaseUpdate::Set { generation, env } => {
+                    let inputs = Arc::downgrade(&env.inputs);
+                    model.set_env(env);
+                    let ev = model.evaluate(evaluator, None).map(|(_, ev)| Arc::new(ev)).map_err(|e| e.to_string());
+                    bridge.reply(&inputs, Some(generation), ev).unwrap()
+                }
+                checked => checked,
+            };
+            let CaseUpdate::Checked { commands, .. } = update else { panic!("the case replied") };
+            for cmd in commands { mail.push(cmd); }
+            bridge.read.as_ref().unwrap().reply.as_ref().unwrap().as_ref().expect("the plate builds").clone()
+        }
+
+        let mut source = fab_elec_fixtures::docs(name).unwrap();
+        let pcb = format!("{name}.pcb.splash");
+        if source.find(&pcb).is_none() {
+            // The fixture set leaves this board out; the demo carries the same file.
+            let &(file, text) = crate::demo_part::demo(name).unwrap().files.iter().find(|(file, _)| *file == pcb).unwrap();
+            source.add(file, text).unwrap();
+        }
+        let doc = source.find(&pcb).unwrap();
+        let before = &source.doc(doc).unwrap().text;
+        // The plate places some panel parts' own objects ("Pin btn.sw", "Knob pitch") and cannot
+        // build without them, so those parts stand; every other part, track and via goes.
+        let plate_parts: Vec<String> = crate::demo_part::demo(name).into_iter().flat_map(|demo| demo.files.iter())
+            .filter(|(file, _)| file.ends_with(".fab.splash"))
+            .flat_map(|(_, text)| text.split("object: \"").skip(1).filter_map(|rest| {
+                let object = rest.split('"').next()?;
+                object.split_once(' ').map(|(_, part)| format!("place(\"{part}\""))
+            })).collect();
+        let empty = before.lines().filter(|line| plate_parts.iter().any(|kept| line.starts_with(kept.as_str()))
+            || !["place(", "track(", "via("].iter().any(|prefix| line.starts_with(prefix)))
+            .collect::<Vec<_>>().join("\n");
+        source.apply(&[fab_elec_design::TextEdit::trimmed(doc, before, &empty)]).unwrap();
+        let (design, docs) = Docs::load(source, fab_elec_lang::std_libs());
+        let unit = design.unit_by_name(name).unwrap().id;
+        assert_eq!(design.unit(unit).unwrap().board.as_ref().unwrap().placed.len(), plate_parts.len());
+        let mut engine = Engine::new(design, Arc::new(Factories::new()), Arc::default(), Arc::default(), "place".into())
+            .with_docs(docs).with_app_tools();
+        let mail = Mailbox::default();
+        let mut bridge = CaseBridge::default();
+        publish(&mut bridge, engine.design().clone(), &mut model, evaluator, &mail);
+        settle(&mut engine, &mail);
+        assert!(engine.case_rooms(unit).unwrap().1.is_empty());
+        let invoke = |ticket| Cmd::Invoke { tool: "elec.place".into(),
+            args: vec![("mode".into(), "@place".into()), ("all".into(), "true".into()), ("panel".into(), "@free".into())],
+            by: By::Person, preview: false, ticket: Ticket(ticket) };
+        mail.push(invoke(1));
+        let brought = engine.step(mail.take(), &mut |_| {});
+        let (_, id, _) = brought.parked.expect("a bring onto a cased board waits for the case");
+        assert!(brought.routes.is_empty() && brought.rejected.is_empty());
+        for job in brought.fills { mail.result(job.run()); }
+        for job in brought.checks { mail.result(job.run()); }
+        publish(&mut bridge, engine.design().clone(), &mut model, evaluator, &mail);
+        let started = settle(&mut engine, &mail);
+        let [RouteStart { job: fab_elec_host::Job::Place(job), base, .. }] = started.routes.as_slice() else { panic!("the published case releases its place") };
+        let lights = |board: &Board, circuit: &fab_elec_circuit::Circuit| board_mech_with(board, circuit, &board.drills()).ports.into_iter()
+            .filter(|p| p.kind == fab_elec_parts::BodyPortKind::Light).map(|p| p.comp).collect::<BTreeSet<_>>();
+        let owners = lights(&base.board, &job.circuit);
+        assert!(job.add.is_empty() && job.rooms.iter().all(|r| r.room.is_some() && r.keepout.is_some()));
+        assert_eq!(job.rooms.iter().map(|r| r.comp).collect::<BTreeSet<_>>(), owners);
+
+        let result = Arc::new(run_place_trial(base.clone(), job.clone()));
+        let metrics = result.metrics.place.as_ref().unwrap();
+        mail.preview(fab_elec_host::job_sample(result.clone(), By::Person, 1).unwrap());
+        mail.push(Cmd::CommitPreview { seq: 1, tag: id.tag() });
+        let kept = engine.step(mail.take(), &mut |_| {});
+        assert!(kept.rejected.is_empty(), "{:?}", kept.rejected);
+        assert!(kept.outcomes.iter().any(|(_, o)| matches!(o, Outcome::Done { notes, .. } if notes.iter().any(|(k, v)| k == "case" && v.contains("waited for the case")))));
+        for job in kept.fills { mail.result(job.run()); }
+        for job in kept.checks { mail.result(job.run()); }
+        let ev = publish(&mut bridge, engine.design().clone(), &mut model, evaluator, &mail);
+        settle(&mut engine, &mail);
+        let design = engine.design();
+        let board = design.unit(unit).unwrap().board.as_ref().unwrap();
+        let case_ids: BTreeSet<_> = board.keepouts.iter().filter(|k| matches!(&k.origin,
+            fab_elec_board::Origin::Derived { from: FeatureRef::Panel(s) } if s.starts_with(fab_elec_host::CASE_KEEPOUT)))
+            .map(|k| Sel::Item(unit, k.id)).collect();
+        let conflicts = fab_elec_design::engines::full(design).boards.iter().flat_map(|b| b.drc.iter()).filter(|v|
+            v.kind == fab_elec_circuit::CheckKind::Keepout && v.items.iter().any(|item| case_ids.contains(item))).count();
+        let errors: Vec<_> = case_results(&ev, design).into_iter().flat_map(|(_, _, _, findings)| findings)
+            .filter(|v| v.severity == Severity::Error).map(|v| v.rule).collect();
+        assert_eq!(case_pipes(&ev, name).len(), owners.len(), "{name}: every LED brought from empty gets its pipe");
+        assert!(errors.is_empty(), "{name}: no case error: {errors:?}");
+        assert_eq!(conflicts, 0, "{name}: no part stands in a case keepout");
+        assert!(metrics.no_room.is_empty(), "{name}: every part placed: {:?}", metrics.no_room);
+
+        // Unchanged board inputs answer at once, against the newer design and with its stamp.
+        let mut same = (**engine.design()).clone();
+        same.generation += 1;
+        let stamp = same.generation;
+        let Some(CaseUpdate::Checked { commands, failed: None, .. }) = bridge.cover(Arc::new(same)) else {
+            panic!("{name}: unchanged inputs publish from the held evaluation at once")
+        };
+        assert!(commands.iter().any(|c| matches!(c, Cmd::CaseOutcome { unit: u, stamp: s, reason: None } if *u == unit && *s == stamp)),
+            "{name}: the outcome carries the newer stamp");
+        assert!(commands.iter().any(|c| matches!(c, Cmd::CaseKeepouts { unit: u, rooms, .. } if *u == unit && !rooms.is_empty())),
+            "{name}: with the rooms of the held evaluation");
+        // A failed evaluation of these inputs answers every board with the evaluator's words.
+        let read = bridge.read.as_ref().unwrap();
+        let (inputs, sent) = (read.inputs.clone(), read.sent);
+        let Some(CaseUpdate::Checked { commands, failed: Some(why), .. }) = bridge.reply(&inputs, Some(sent), Err("roof: no solid".into())) else {
+            panic!("{name}: a failed evaluation is answered")
+        };
+        assert_eq!(why, "roof: no solid");
+        assert!(commands.iter().any(|c| matches!(c, Cmd::CaseOutcome { unit: u, reason: Some(r), .. } if *u == unit && r == "roof: no solid")),
+            "{name}: the waiting place hears why");
+    }
+
     #[test]
     fn the_led_chaser_case_rooms_resolve_on_ledctl() {
         let mut model = fab_model::FabModel::with_script("case", "case.cad.splash",
@@ -6754,6 +6911,11 @@ object(lid, name: "Lid")
             assert!(!step.fills.is_empty() || !step.checks.is_empty(), "the job can only be waiting for its committed base");
             for fill in step.fills { mailbox.result(fill.run()); }
             for check in step.checks { mailbox.result(check.run()); }
+        }
+        place_empty_with_case("ledctl", model, &mut evaluator);
+        for name in ["ledavr", "tonebox"] {
+            let model = crate::demo_part::demo(name).unwrap().model().unwrap();
+            place_empty_with_case(name, model, &mut evaluator);
         }
     }
 

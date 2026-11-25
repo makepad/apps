@@ -467,18 +467,25 @@ pub fn edges_value(mesh: &TriMesh) -> S {
     }))
 }
 
-/// A face name as the script writes it: `b.top`, `e.side(2)`, `s.inner()`, `s.inner(b.front)`,
+/// A face name as the script writes it: `b.top`, `e.side(section.base)` or `e.side(2)`, `s.inner()`, `s.inner(b.front)`,
 /// `r.face(m.edge(b.top, b.front))`, `r.corner(b.top, b.front, b.right)` (`b` the part it
 /// comes from).
-pub fn written(n: &makepad_csg_graph::edges::FaceName, parts: &std::collections::HashMap<makepad_csg_graph::Key, String>) -> String {
+pub fn written(
+    n: &makepad_csg_graph::edges::FaceName,
+    parts: &std::collections::HashMap<makepad_csg_graph::Key, String>,
+    sides: &std::collections::HashMap<makepad_csg_graph::Key, Vec<Option<String>>>,
+) -> String {
     use makepad_csg_graph::edges::Role;
     let of = parts.get(&n.origin).map_or("?", String::as_str);
-    let list = |l: &[&makepad_csg_graph::edges::FaceName]| l.iter().map(|n| written(n, parts)).collect::<Vec<_>>().join(", ");
+    let list = |l: &[&makepad_csg_graph::edges::FaceName]| l.iter().map(|n| written(n, parts, sides)).collect::<Vec<_>>().join(", ");
     match &n.role {
         Role::Named(f) => format!("{of}.{}", f.name()),
-        Role::Side(i) => format!("{of}.side({i})"),
+        Role::Side(i) => match sides.get(&n.origin).and_then(|names| names.get(*i as usize)).and_then(Option::as_deref) {
+            Some(segment) => format!("{of}.side({segment})"),
+            None => format!("{of}.side({i})"),
+        },
         Role::Inner(None) => format!("{of}.inner()"),
-        Role::Inner(Some(outer)) => format!("{of}.inner({})", written(outer, parts)),
+        Role::Inner(Some(outer)) => format!("{of}.inner({})", written(outer, parts, sides)),
         Role::Blend(a, b) => format!("{of}.face(m.edge({}))", list(&[a, b])),
         Role::Corner(_) => format!("{of}.corner({})", list(&corner_faces(n, parts))),
     }
@@ -537,12 +544,12 @@ pub(crate) fn face_names(b: &fab_model::eval::ExactBody, face: u32) -> Vec<&make
 /// The name that picks a face: its first in [`face_names`]' order. One every copy shares only
 /// when it has no other (the edits then refuse it, [`shared_name`]).
 pub(crate) fn face_pick(b: &fab_model::eval::ExactBody, face: u32) -> Option<String> {
-    face_names(b, face).first().map(|n| written(n, &b.parts))
+    face_names(b, face).first().map(|n| written(n, &b.parts, &b.sides))
 }
 
 /// Whether face `face` holds the name a script writes as `name`.
 pub(crate) fn face_holds(b: &fab_model::eval::ExactBody, face: u32, name: &str) -> bool {
-    b.faces.iter().find(|f| f.id == face).is_some_and(|f| f.names.iter().any(|n| written(n, &b.parts) == name))
+    face_named(b, face, name).is_some()
 }
 
 /// The names of an edge's two faces that pick it, in order (`m.edge(a, b)`).
@@ -591,7 +598,10 @@ pub(crate) fn shared_name(b: &fab_model::eval::ExactBody, face: u32, name: &str)
 
 /// The name face `face` holds that the script writes as `text`.
 pub(crate) fn face_named<'b>(b: &'b fab_model::eval::ExactBody, face: u32, text: &str) -> Option<&'b makepad_csg_graph::edges::FaceName> {
-    b.faces.iter().find(|f| f.id == face)?.names.iter().find(|n| written(n, &b.parts) == text)
+    let numeric = std::collections::HashMap::new();
+    b.faces.iter().find(|f| f.id == face)?.names.iter().find(|n| {
+        written(n, &b.parts, &b.sides) == text || (!b.sides.is_empty() && written(n, &b.parts, &numeric) == text)
+    })
 }
 
 /// An exact body's sharp edges, each with its two faces and the selector that picks it
@@ -628,7 +638,7 @@ pub fn exact_value(name_of: &str, b: &fab_model::eval::ExactBody) -> S {
         // the names the script can write, the one a pick takes first
         let mut names: Vec<String> = Vec::new();
         for n in face_names(b, e.id) {
-            let n = written(n, &b.parts);
+            let n = written(n, &b.parts, &b.sides);
             if !names.contains(&n) {
                 names.push(n);
             }

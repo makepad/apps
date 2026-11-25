@@ -377,6 +377,8 @@ pub struct ExactBody {
     /// of `b.top`. Only the steps the script's names resolve to: a part's builder under its
     /// placement is no part's (two copies of one box share it).
     pub parts: HashMap<makepad_csg_graph::Key, String>,
+    /// Side selectors the script can write for each generator, e.g. `section.base` at side 0.
+    pub sides: HashMap<makepad_csg_graph::Key, Vec<Option<String>>>,
     /// The keys of `parts` from the object down: the outermost part first.
     pub order: Vec<makepad_csg_graph::Key>,
     /// The steps the body holds more than once (the same box twice, each placed): their faces
@@ -1548,6 +1550,43 @@ struct Last {
     solids: Vec<String>,
     /// Per solid: its name in the script (`solid`).
     ids: Vec<String>,
+    /// Writable segment references for direct Path profiles, by solid index.
+    sides: HashMap<usize, Vec<Option<String>>>,
+}
+
+/// Qualify direct Path children with the identifier written in the builder's sketch field.
+fn written_sides(p: &Program) -> HashMap<usize, Vec<Option<String>>> {
+    use makepad_model_script::lang::{edit, protos};
+    use makepad_script::syntax::Kind;
+    let syn = &p.names.syntax;
+    p.solids.iter().enumerate().filter_map(|(index, solid)| {
+        if !solid.sides.iter().any(Option::is_some) {
+            return None;
+        }
+        let call = edit::part_call(p, solid).ok()?;
+        let at = edit::call_fields(syn, &call, protos::proto(solid.proto)?).into_iter().find(|(k, _)| k == "sketch")?.1;
+        let value = syn.node(at.loc())?;
+        let profile = value.ident().filter(|id| !id.contains('.'))?;
+        // A pick is written at the document level. A fn may read a document Path,
+        // or a parameter with that same name supplied by a different caller.
+        let mut loc = call;
+        while let Some(parent) = loc.parent().filter(|l| !l.0.is_empty()) {
+            let local = match &syn.node(&parent)?.kind {
+                Kind::Fn { params, .. } => params.iter().any(|q| q.name == profile),
+                Kind::For { binding, .. } => p.source()[binding.clone()].split(|c: char| !c.is_alphanumeric() && c != '_').any(|n| n == profile),
+                Kind::Block(block) => block.stmts[..*loc.0.last()?].iter().any(|stmt| {
+                    matches!(&stmt.kind, Kind::Let { names, .. } if names.iter().any(|n| n == profile))
+                }),
+                _ => false,
+            };
+            if local {
+                return None;
+            }
+            loc = parent;
+        }
+        let names = (0..solid.sides.len()).map(|i| solid.side_name(i).map(|name| format!("{profile}.{name}"))).collect();
+        Some((index, names))
+    }).collect()
 }
 
 /// An [`Evaluator`]'s last build as its inspection tools see it ([`Evaluator::inspected`]).
@@ -2122,15 +2161,16 @@ impl Evaluator {
         // Each part's own step (under its tags, its placement: every exact part has one), the
         // step its face names resolve to, named from the object down: a step two parts share
         // (two equal unplaced boxes) is named by the part this object reaches it through first.
-        let mut by_node: HashMap<makepad_csg_graph::NodeId, Vec<&String>> = HashMap::new();
-        for (&solid, id) in last[g].nodes.iter().zip(&last[g].ids) {
+        let mut by_node = HashMap::new();
+        for (i, &solid) in last[g].nodes.iter().enumerate() {
             let mut at = solid;
             while let makepad_csg_graph::Op::Tag { source, .. } = &graph.node(at).op {
                 at = *source;
             }
-            by_node.entry(at).or_default().push(id);
+            by_node.entry(at).or_insert(i);
         }
         let mut parts = HashMap::new();
+        let mut sides = HashMap::new();
         let mut outer = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let mut queue = std::collections::VecDeque::from([node]);
@@ -2139,10 +2179,13 @@ impl Evaluator {
                 continue;
             }
             queue.extend(graph.node(at).op.inputs());
-            if let (Some(ids), makepad_csg_graph::Op::Brep { .. }) = (by_node.get(&at), &graph.node(at).op) {
+            if let (Some(&i), makepad_csg_graph::Op::Brep { .. }) = (by_node.get(&at), &graph.node(at).op) {
                 let key = graph.node(at).key;
                 if !parts.contains_key(&key) {
-                    parts.insert(key, ids[0].to_string());
+                    parts.insert(key, last[g].ids[i].clone());
+                    if let Some(names) = last[g].sides.get(&i) {
+                        sides.insert(key, names.clone());
+                    }
                     outer.push(key);
                 }
             }
@@ -2162,7 +2205,7 @@ impl Evaluator {
         }
         let mut repeated: Vec<_> = times.into_iter().filter(|(_, t)| *t > 1).map(|(k, _)| k).collect();
         repeated.sort_unstable();
-        Ok(Some(ExactBody { measure, edges, faces, parts, order: outer, repeated }))
+        Ok(Some(ExactBody { measure, edges, faces, parts, sides, order: outer, repeated }))
     }
 
     /// Solids `names` of a compiled script as model-frame meshes (positions, triangles),
@@ -2657,7 +2700,7 @@ impl Evaluator {
             let judged = judge_expects(&mut self.graph, &graph, &nodes, inst, cancelled);
             warnings.extend(judged.iter().filter(|j| j.verdict() == crate::expect::Verdict::Fail).map(|j| j.says()));
             expects.extend(judged);
-            built.push(Last { graph, nodes, solids: p.solids.iter().map(|s| part_id(&inst.name, &s.id)).collect(), ids: p.solids.iter().map(|s| s.id.clone()).collect() });
+            built.push(Last { graph, nodes, solids: p.solids.iter().map(|s| part_id(&inst.name, &s.id)).collect(), ids: p.solids.iter().map(|s| s.id.clone()).collect(), sides: written_sides(p) });
         }
         if parts.is_empty() && c.instances.iter().any(|i| !i.script.program.solids.is_empty()) {
             warnings.push("nothing is on the plate: a script emits its objects with object(name)".into());

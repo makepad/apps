@@ -85,6 +85,8 @@ impl Kind {
 pub struct Written {
     /// The id of each part its names come from, by the key of the part's step.
     pub parts: std::collections::HashMap<makepad_csg_graph::Key, String>,
+    /// Direct Path references for the parts this selector uses in their original scope.
+    pub sides: std::collections::HashMap<makepad_csg_graph::Key, Vec<Option<String>>>,
     pub names: WrittenNames,
 }
 
@@ -118,21 +120,27 @@ impl Written {
                 origins(c, &mut keys);
             }
         }
-        let parts = keys.into_iter().filter_map(|k| Some((k, b.parts.get(&k)?.clone()))).collect();
-        Written { parts, names }
+        let parts: std::collections::HashMap<_, _> = keys.into_iter().filter_map(|k| Some((k, b.parts.get(&k)?.clone()))).collect();
+        let sides = parts.keys().filter_map(|k| Some((*k, b.sides.get(k)?.clone()))).collect();
+        Written { parts, sides, names }
     }
 
     /// The selector with each part's id written as `name` gives it. Err: the id of a part `name`
     /// gives none for.
     pub fn text(&self, name: impl Fn(&str) -> Option<String>) -> Result<String, String> {
         let mut parts = std::collections::HashMap::new();
+        let mut sides = std::borrow::Cow::Borrowed(&self.sides);
         for (key, id) in &self.parts {
-            parts.insert(*key, name(id).ok_or_else(|| id.clone())?);
+            let local = name(id).ok_or_else(|| id.clone())?;
+            if local != *id && sides.contains_key(key) {
+                sides.to_mut().remove(key);
+            }
+            parts.insert(*key, local);
         }
         Ok(match &self.names {
-            WrittenNames::Face(f) => inspect::written(f, &parts),
+            WrittenNames::Face(f) => inspect::written(f, &parts, &sides),
             WrittenNames::Edge([a, c], near, chain) => {
-                let mut pair = [inspect::written(a, &parts), inspect::written(c, &parts)];
+                let mut pair = [inspect::written(a, &parts, &sides), inspect::written(c, &parts, &sides)];
                 pair.sort();
                 inspect::edge_text(&pair[0], &pair[1], *near, *chain)
             }

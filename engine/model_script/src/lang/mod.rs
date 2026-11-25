@@ -456,6 +456,10 @@ pub struct Solid {
     /// The solids this step reads, in argument order, including repeated, shared and
     /// bypassed operands. A value that never lowered to a solid has no entry.
     pub inputs: Vec<usize>,
+    /// The segment names of an exact generator's direct Path, indexed by its side faces.
+    pub sides: Vec<Option<String>>,
+    /// Named children whose name or segment object occurs twice, in ascending side order.
+    ambiguous_sides: Vec<usize>,
     /// Named by a `let`.
     pub named: bool,
     /// Bypassed when used as a boolean operand.
@@ -479,6 +483,14 @@ pub struct Solid {
     /// column of `m.edge(..)` or `b.top`), in the order the step takes them: a lost one's text
     /// is replaced there. `None`: made where no line of the script shows it.
     pub selectors: Vec<Option<(u32, u32)>>,
+}
+
+impl Solid {
+    /// A child name that selects this side unambiguously when written back to the sketch.
+    pub fn side_name(&self, index: usize) -> Option<&str> {
+        let name = self.sides.get(index)?.as_deref()?;
+        self.ambiguous_sides.binary_search(&index).is_err().then_some(name)
+    }
 }
 
 /// A flat part printed in full colour from the loaded filaments (`m.picture`), or the swatch
@@ -630,7 +642,7 @@ pub struct Program {
 /// [`ModuleIsolate`] call's result for one), as a solid's own are read: lengths in `unit` per metre,
 /// the same validation and the same errors.
 pub fn read_keepouts(list: &V, unit: f64) -> Result<Vec<Keepout>, Diag> {
-    let holder = Obj { ident: 0, part: None, proto: None, fields: vec![("keepouts".to_string(), list.clone())], items: Vec::new(), loc: None };
+    let holder = Obj { ident: 0, part: None, proto: None, fields: vec![("keepouts".to_string(), list.clone())], items: Vec::new(), children: Vec::new(), loc: None };
     let proto = &protos::PROTOS[0];
     Fields { obj: &holder, proto, unit }.keepouts().map_err(|mut d| {
         d.message = d.message.strip_prefix(&format!("{}: ", proto.name)).map(str::to_string).unwrap_or(d.message);
@@ -721,7 +733,7 @@ fn lower_program(mut ev: vm::Evaluated, opts: &Options, names: Arc<Names>, skip:
         }
         let named_lines = part_names.iter().filter(|n| n.contains('@')).cloned().collect();
         let fn_calls = fn_calls(&names, &ctx.parts, &part_names);
-        let mut l = Lower { reader, graph: Graph::new(), solids: Vec::new(), notes: Vec::new(), memo: HashMap::new(), scaled_holes: HashMap::new(), bodies: HashMap::new(), lowering: Vec::new(), roots: std::collections::HashSet::new(), names: &names, part_names: &part_names, pieces: ctx.parts.iter().map(|p| p.piece).collect(), fn_calls: &fn_calls, named_lines, unit: opts.unit, assets: opts.assets, images: opts.images, materials: Vec::new(), material_filaments: HashMap::new(), weave: opts.weave, texture_lib: ctx.texture.as_ref().map(|r| r.as_object()), solved: &opts.solved, stress_requests: Vec::new(), grow_requests: Vec::new(), veins_requests: Vec::new(), generated: opts.generated, panels: Vec::new(), gen_requests: Vec::new(), gen_ids: HashMap::new(), skip };
+        let mut l = Lower { reader, graph: Graph::new(), solids: Vec::new(), notes: Vec::new(), memo: HashMap::new(), path_segments: HashMap::new(), profile_paths: HashMap::new(), scaled_holes: HashMap::new(), bodies: HashMap::new(), lowering: Vec::new(), roots: std::collections::HashSet::new(), names: &names, part_names: &part_names, pieces: ctx.parts.iter().map(|p| p.piece).collect(), fn_calls: &fn_calls, named_lines, unit: opts.unit, assets: opts.assets, images: opts.images, materials: Vec::new(), material_filaments: HashMap::new(), weave: opts.weave, texture_lib: ctx.texture.as_ref().map(|r| r.as_object()), solved: &opts.solved, stress_requests: Vec::new(), grow_requests: Vec::new(), veins_requests: Vec::new(), generated: opts.generated, panels: Vec::new(), gen_requests: Vec::new(), gen_ids: HashMap::new(), skip };
         for call in &ctx.roots {
             for (_, value) in &call.args {
                 let v = l.reader.read(*value);
@@ -917,6 +929,10 @@ struct Lower<'a, 'v, 'b> {
     graph: Graph,
     solids: Vec<Solid>,
     memo: HashMap<usize, usize>,
+    /// Local side indices by Path and segment heap identity. A list can reuse an object.
+    path_segments: HashMap<usize, HashMap<usize, Vec<usize>>>,
+    /// Each exact generator's Paths and their starting side indices in the flattened sketch.
+    profile_paths: HashMap<usize, Vec<(usize, Option<usize>)>>,
     /// Hole steps drilled under a scaled placement, by the placement key they bypassed.
     scaled_holes: HashMap<csg_graph::Key, HashSet<NodeId>>,
     /// Each part's distance field before its placement, by part: lowered once, however many
@@ -1215,8 +1231,22 @@ impl<'o> Fields<'o> {
         }
     }
     fn check(&self) -> Res<()> {
+        let mut child_names = HashSet::new();
+        if self.proto.name == "Path" {
+            for (name, child) in &self.obj.children {
+                let Some(name) = name.as_deref() else { continue };
+                if matches!(name, "start" | "from" | "segs" | "at") {
+                    let (line, col) = child.obj().and_then(|o| o.loc).or(self.obj.loc).unwrap_or((1, 1));
+                    return Err(Diag { line, col, message: format!("a segment can't be named `{name}`: the Path uses that name; call it base, lip, ...") });
+                }
+                child_names.insert(name);
+            }
+            if !self.obj.children.is_empty() && self.obj.get("segs").is_some() {
+                return self.err("a Path takes its segments as children or as segs: [..], not both");
+            }
+        }
         for (k, _) in &self.obj.fields {
-            if self.proto.field(k).is_none() {
+            if self.proto.field(k).is_none() && !child_names.contains(k.as_str()) {
                 let mut known: Vec<&str> = self.proto.fields.iter().map(|f| f.key).collect();
                 if self.proto.is_solid() {
                     known.extend(protos::PLACEMENT.iter().map(|f| f.key));
@@ -1231,6 +1261,53 @@ impl<'o> Fields<'o> {
         }
         Ok(())
     }
+}
+
+/// A Path has one side per segment and one more if the last piece leaves a closing line.
+fn path_side_count(start: [f64; 2], segs: &[Seg]) -> usize {
+    let mut at = start;
+    let mut prev = start;
+    for seg in segs {
+        let to = match seg {
+            Seg::Line(to) | Seg::ArcThrough { to, .. } | Seg::ArcRadius { to, .. } | Seg::Tangent(to) => *to,
+            Seg::Spline(points) => points.last().copied().unwrap_or(at),
+            Seg::Rel(d) => [at[0] + d[0], at[1] + d[1]],
+            Seg::H(dx) => [at[0] + dx, at[1]],
+            Seg::V(dy) => [at[0], at[1] + dy],
+            Seg::Polar { len, deg } => [at[0] + len * deg.to_radians().cos(), at[1] + len * deg.to_radians().sin()],
+            Seg::Fillet(_) | Seg::Chamfer(_) => continue,
+        };
+        prev = at;
+        at = to;
+    }
+    let out = [start[0] - at[0], start[1] - at[1]];
+    let closing = out[0].hypot(out[1]);
+    // A final corner can trim the whole closing line. Its incoming and outgoing
+    // directions are those of the untrimmed lines, even after an earlier corner.
+    let trimmed = match segs.last() {
+        Some(Seg::Chamfer(d)) => *d,
+        Some(Seg::Fillet(r)) if closing > 0.0 => {
+            let inc = [at[0] - prev[0], at[1] - prev[1]];
+            let cos = (inc[0] * out[0] + inc[1] * out[1]) / (inc[0].hypot(inc[1]) * closing);
+            r * ((1.0 - cos).max(0.0) / (1.0 + cos).max(1e-12)).sqrt()
+        }
+        _ => 0.0,
+    };
+    segs.len() + usize::from((closing - trimmed).abs() > 1e-9)
+}
+
+/// Number of exact profile pieces preceding a later Path, for a repeated segment's diagnostic.
+fn shape_side_count(shape: &Shape) -> Option<usize> {
+    Some(match shape {
+        Shape::Path { start, segs } => path_side_count(*start, segs),
+        Shape::Rect { corner, chamfer, .. } => if corner.max(*chamfer) > 0.0 { 8 } else { 4 },
+        Shape::Circle { .. } => 1,
+        Shape::Slot { a, b, .. } => if (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-12 { 1 } else { 4 },
+        Shape::Regular { sides, .. } => *sides,
+        Shape::Polygon { points, fillet } => if *fillet > 0.0 { points.len().saturating_mul(2).saturating_sub(1) } else { points.len() },
+        Shape::Offset { of, d } => return shape_side_count(&makepad_csg_cad::sketch::offset_shape(of, *d)?.ok()?),
+        Shape::Ellipse { .. } | Shape::Gear { .. } => return None,
+    })
 }
 
 /// Express a selector on a placed body in the names its input carries before placement.
@@ -1331,7 +1408,7 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
             }
             Some(_) => return self.fields(&obj)?.err("'frame' must be Frame{name at rotate}"),
         };
-        self.solids.push(Solid { id: id.clone(), proto: proto.name, asset: None, node: NodeId(0), loc: obj.loc, span: site.map(|s| s.span), call: self.fn_calls[part].clone(), parent: None, children: Vec::new(), inputs: Vec::new(), named, off, link, label, optics, keepouts, frame, picture: None, selectors: Vec::new() });
+        self.solids.push(Solid { id: id.clone(), proto: proto.name, asset: None, node: NodeId(0), loc: obj.loc, span: site.map(|s| s.span), call: self.fn_calls[part].clone(), parent: None, children: Vec::new(), inputs: Vec::new(), sides: Vec::new(), ambiguous_sides: Vec::new(), named, off, link, label, optics, keepouts, frame, picture: None, selectors: Vec::new() });
         self.memo.insert(part, index);
         self.lowering.push(index);
         let node = self.solid_op(&obj, &id, index);
@@ -2804,11 +2881,36 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
             return f.err(format!("'{key}' has no shapes"));
         }
         let mut shapes = Vec::new();
+        let owner = self.lowering.last().copied().filter(|_| matches!(f.proto.name, "BrepExtrude" | "BrepRevolve"));
+        let mut counted = 0;
+        let mut offset = Some(0);
         for s in list {
+            if let (Some(i), Some(path)) = (owner, s.obj().filter(|o| o.proto.as_deref() == Some("Path"))) {
+                for shape in &shapes[counted..] {
+                    offset = offset.zip(shape_side_count(shape)).map(|(n, count)| n + count);
+                }
+                counted = shapes.len();
+                self.profile_paths.entry(i).or_default().push((path.ident, offset));
+            }
             // SVG path data is as many outlines as it has closed subpaths.
             match s.obj().filter(|o| o.proto.as_deref() == Some("SvgPath")) {
                 Some(o) => shapes.extend(self.svg_path(&self.fields(o)?)?),
                 None => shapes.push(self.shape(s)?),
+            }
+        }
+        if let (Some(i), Some(path), [Shape::Path { start, segs }]) = (owner, v.obj(), shapes.as_slice()) {
+            if path.proto.as_deref() == Some("Path") {
+                let solid = &mut self.solids[i];
+                let indices = &self.path_segments[&path.ident];
+                let mut seen = HashSet::new();
+                let repeated: HashSet<_> = path.children.iter().filter_map(|(name, _)| name.as_deref()).filter(|name| !seen.insert(*name)).collect();
+                for (k, (name, child)) in path.children.iter().enumerate() {
+                    if name.as_deref().is_some_and(|n| repeated.contains(n) || child.obj().is_some_and(|o| indices[&o.ident].len() > 1)) {
+                        solid.ambiguous_sides.push(k);
+                    }
+                    solid.sides.push(name.clone());
+                }
+                solid.sides.resize(path_side_count(*start, segs), None);
             }
         }
         Ok(Sketch::new(shapes))
@@ -2935,10 +3037,33 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
             }
             "Path" => {
                 let start = off(s.opt_p2("from")?);
-                let V::Arr(list) = s.need("segs")? else { return s.err("'segs' is a list of segments") };
-                let mut segs = Vec::new();
-                for g in list {
-                    let Some(go) = g.obj() else { return s.err(format!("a segment is LineTo, ArcTo, ... not {}", g.describe())) };
+                let list: Vec<_> = if o.children.is_empty() {
+                    let V::Arr(list) = s.need("segs")? else { return s.err("'segs' is a list of segments") };
+                    list.iter().collect()
+                } else {
+                    o.children.iter().map(|(_, v)| v).collect()
+                };
+                let mut ids: HashMap<usize, Vec<usize>> = HashMap::new();
+                let mut segs = Vec::with_capacity(list.len());
+                for (i, g) in list.into_iter().enumerate() {
+                    let Some(go) = g.obj() else {
+                        if o.children.is_empty() {
+                            return s.err(format!("a segment is LineTo, ArcTo, ... not {}", g.describe()));
+                        }
+                        let syn = &self.names.syntax;
+                        let loc = self.names.site(o.loc).and_then(|site| edit::loc_at(syn, &site.span))
+                            .and_then(|loc| syn.node(&loc)?.object())
+                            .and_then(|(_, fields)| fields.iter().filter(|f| f.op == ":=" || f.name.is_none()).nth(i))
+                            .map(|field| self.names.line_col(field.value.span.start));
+                        let (line, col) = loc.or(o.loc).unwrap_or((1, 1));
+                        return Err(Diag { line, col, message: format!("'{}' is not a path segment", g.describe()) });
+                    };
+                    let tag = go.proto.as_deref().unwrap_or("object");
+                    if !protos::proto(tag).is_some_and(|p| p.group == protos::Group::Segment) {
+                        let (line, col) = go.loc.or(o.loc).unwrap_or((1, 1));
+                        return Err(Diag { line, col, message: format!("'{tag}' is not a path segment") });
+                    }
+                    ids.entry(go.ident).or_default().push(segs.len());
                     let gf = self.fields(go)?;
                     segs.push(match gf.proto.name {
                         "LineTo" => Seg::Line(off(gf.p2("to")?)),
@@ -2957,6 +3082,7 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
                         other => return gf.err(format!("'{other}' is not a path segment")),
                     });
                 }
+                self.path_segments.insert(o.ident, ids);
                 Shape::Path { start, segs }
             }
             other => return s.err(format!("'{other}' is not a sketch shape")),
@@ -3008,6 +3134,42 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
         drilled
     }
 
+    /// Resolve a segment on the generator whose sketch contains it. The source spelling is
+    /// needed only for a diagnostic; identity decides which side the expression denotes.
+    fn segment_side(&self, f: &Fields, face: &Obj, owner: usize, segment: &Obj) -> Res<Role> {
+        let indices = |path: &usize| self.path_segments.get(path).and_then(|ids| ids.get(&segment.ident));
+        let mut matches = Vec::new();
+        for (path, offset) in self.profile_paths.get(&owner).into_iter().flatten() {
+            if let Some(sides) = indices(path) {
+                matches.extend(sides.iter().map(|&i| (*offset, i)));
+            }
+        }
+        if let [(Some(0), i)] = matches.as_slice() {
+            return Ok(Role::Side(*i as u32));
+        }
+        let syn = &self.names.syntax;
+        let arg = face.loc.and_then(|loc| self.names.call_site(loc)).and_then(|site| edit::loc_at(syn, &site.span))
+            .and_then(|call| syn.node(&call.child(1))).map(|n| &syn.source()[n.span.clone()]).unwrap_or("segment");
+        let path = arg.split_once('.').map_or("its Path", |(p, _)| p);
+        match matches.as_slice() {
+            [] => {
+                let generator = self.solids.iter().enumerate().find(|(i, _)| {
+                    self.profile_paths.get(i).is_some_and(|paths| paths.iter().any(|(p, offset)| *offset == Some(0) && indices(p).is_some()))
+                });
+                let (op, id) = generator.map_or(("extrude", "body"), |(_, s)| (if s.proto == "BrepRevolve" { "revolve" } else { "extrude" }, s.id.as_str()));
+                f.err(format!("side({arg}) names a side of the {op} that drew {path}: write it on that part, e.g. {id}.side({arg})"))
+            }
+            [_] => f.err(format!("side({arg}): put {path} first in its sketch, or name the side by number")),
+            _ => {
+                let Some(sides) = matches.iter().map(|(off, i)| off.map(|o| (o + i).to_string())).collect::<Option<Vec<_>>>() else {
+                    return f.err(format!("{arg} occurs more than once in this profile: name the side by number"));
+                };
+                let (last, others) = sides.split_last().unwrap();
+                f.err(format!("{arg} makes sides {} and {last}: name the side by number, e.g. {}.side({})", others.join(", "), self.solids[owner].id, sides[0]))
+            }
+        }
+    }
+
     /// A script face takes its role and the key of its solid's own exact step, through tags.
     fn face_name(&mut self, f: &Fields, key: &str, v: &V, input: NodeId) -> Res<FaceName> {
         let o = match v {
@@ -3018,6 +3180,7 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
         if self.lowering.contains(&index) {
             return f.err(format!("'{key}': {} cannot name its own faces", self.solids[index].id));
         }
+        let segment_side = o.get("seg").and_then(V::obj).map(|seg| self.segment_side(f, &o, index, seg)).transpose()?;
         let mut node = self.solids[index].node;
         loop {
             match &self.graph.node(node).op {
@@ -3035,9 +3198,10 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
             _ => return f.err(format!("'{key}': a face without its role")),
         };
         let role = match role.as_str() {
-            "side" => match o.get("index") {
-                Some(V::Num(i)) => Role::Side(*i as u32),
-                _ => return f.err(format!("'{key}': a side is e.side(i)")),
+            "side" => match (segment_side, o.get("index")) {
+                (Some(role), _) => role,
+                (_, Some(V::Num(i))) => Role::Side(*i as u32),
+                _ => return f.err(format!("'{key}': a side is e.side(2) or e.side(section.base)")),
             },
             "blend" => {
                 let a = self.face_name(f, key, o.get("a").unwrap_or(&V::Nil), input)?;

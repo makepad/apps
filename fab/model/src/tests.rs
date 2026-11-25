@@ -2745,6 +2745,54 @@ fn an_exact_hole_drills_from_its_face() {
 }
 
 #[test]
+fn a_segment_fillet_stays_on_the_same_geometric_edge() {
+    const PART: &str = "let section = Path{from: [5mm 0]
+    LineTo{to: [12mm 0]}
+    base := LineTo{to: [40mm 2mm]}
+    right := LineTo{to: [40mm 22mm]}
+    LineTo{to: [0 22mm]}
+    LineTo{to: [0 0]}
+}
+let body = m.brep.extrude({sketch: section height: 10mm})
+let r = m.brep.fillet(body, 1mm, {edges: m.edge(body.top, body.side(section.right))})
+object(r)
+";
+    let (mut m, mut e) = setup();
+    let mut round = |label: &str, source: &str| {
+        program(&mut m, &mut e, label, source);
+        e.object_exact("t/r").unwrap().expect("the fillet keeps an exact body")
+    };
+    let named = round("named", PART);
+    let numbered = round("numbered", &PART.replace("side(section.right)", "side(2)"));
+    assert_eq!(named.measure.faces, numbered.measure.faces, "index and segment give the same filleted face count");
+    assert!((named.measure.volume - numbered.measure.volume).abs() < 1e-6, "index and segment remove the same volume");
+    let body_key = |b: &eval::ExactBody| *b.parts.iter().find(|(_, id)| *id == "body").expect("the fillet names its extrude").0;
+    assert_eq!(named.sides[&body_key(&named)][2].as_deref(), Some("section.right"), "the extrude key carries the written segment reference");
+    let centre = |b: &eval::ExactBody| {
+        let mut curves = b.faces.iter().filter(|f| f.normal.is_none());
+        let face = curves.next().expect("rounding the edge introduces a curved face");
+        assert!(curves.next().is_none(), "only the selected straight edge was rounded");
+        face.at
+    };
+    let shifted = PART.replace("    LineTo{to: [12mm 0]}", "    LineBy{by: [0 5mm]}\n    LineTo{to: [12mm 0]}");
+    let still_right = round("insert before right", &shifted);
+    let old_index = round("keep the old number", &shifted.replace("side(section.right)", "side(2)"));
+    let distance = |a: [f64; 3], b: [f64; 3]| (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f64>().sqrt();
+    assert!(distance(centre(&named), centre(&still_right)) < 1e-5, "the rounded face stays at the same geometric centre");
+    assert!(distance(centre(&still_right), centre(&old_index)) > 1.0, "the old number now rounds a different face");
+    assert_eq!(still_right.sides[&body_key(&still_right)][3].as_deref(), Some("section.right"), "the written reference follows the shifted side index");
+    let builder = "m.brep.extrude({sketch: section height: 10mm})";
+    for (label, replacement, can_write) in [
+        ("captured Path", format!("fn make() {{ {builder} }}\nlet body = make()"), true),
+        ("local Path", format!("fn make(section) {{ {builder} }}\nlet body = make(section)"), false),
+        ("field expression", format!("let drawing = {{outline: section}}\nlet body = {}", builder.replace("sketch: section", "sketch: drawing.outline")), false),
+    ] {
+        let b = round(label, &PART.replace(&format!("let body = {builder}"), &replacement));
+        assert_eq!(b.sides.contains_key(&body_key(&b)), can_write, "{label} must give the writer only a reference in scope at the pick");
+    }
+}
+
+#[test]
 fn placed_copies_name_their_own_faces() {
     use makepad_csg_graph::edges::{Face, FaceName, Role};
     use makepad_csg_graph::eval::brep_steps;

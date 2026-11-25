@@ -540,7 +540,7 @@ impl CasePlan {
         let mut args = self.call.args.clone();
         args.retain(|(k, _)| k != "ports");
         args.push(("ports".into(), ports));
-        let record = V::Obj(Arc::new(makepad_model_script::lang::Obj { ident: 0, part: None, proto: None, fields: args, items: Vec::new(), loc: None }));
+        let record = V::Obj(Arc::new(makepad_model_script::lang::Obj { ident: 0, part: None, proto: None, fields: args, items: Vec::new(), children: Vec::new(), loc: None }));
         let V::Obj(plan) = self.isolate.call_named(&self.call.function, &record)? else {
             return Err(vec![Diag { line: 1, col: 1, message: format!("{} gave no record", self.call.function) }]);
         };
@@ -6659,7 +6659,7 @@ test_t1()
                     _ => {}
                 }
             }
-            V::Obj(Arc::new(makepad_model_script::lang::Obj { ident: 0, part: None, proto: None, fields, items: Vec::new(), loc: None }))
+            V::Obj(Arc::new(makepad_model_script::lang::Obj { ident: 0, part: None, proto: None, fields, items: Vec::new(), children: Vec::new(), loc: None }))
         };
         let three = V::Arr(vec![moved(lights[0], "A", 0.0, 0.0), moved(lights[0], "B", 2.2, 0.0), moved(lights[0], "C", 0.3, 4.0)]);
         let flip = plan.plan(three).unwrap_or_else(|e| panic!("the plan is called on the three LEDs: {e:?}"));

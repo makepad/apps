@@ -4,6 +4,7 @@ use crate::docs::Docs;
 use crate::eval::place_ops;
 use crate::{circuits_named, CircuitChange, Cmd, CASE_KEEPOUT, DocSet, EvalDone, EvalJob, EvalOut, Inbox, Job, Outcome, Plan, Resolver, RouteStart, Sample, TaskResult, Ticket};
 use fab_elec_board::{zone, Board, BoardDelta, BoardOp, Factories, ItemKind, Origin, PortRoom, RuleMatrix, ZoneFill};
+use fab_elec_cam::profile_doc::{self, ProfileDef};
 use fab_elec_circuit::{CheckKind, Circuit, CircuitOp, Violation};
 use fab_elec_core::{BlockId, BoardId, Canon, CompId, CompRef, ContentHash, DocId, FeatureRef, ItemId, Seg, Sel, Severity};
 use fab_elec_design::action::ActionDef;
@@ -28,6 +29,7 @@ type ResultsResolver = fn(&Design, &DesignResults, &str, &[(String, String)]) ->
 #[derive(Clone, Copy)]
 enum ActionResolver {
     Plain(Resolver),
+    WithProfiles(fn(&Design, &[ProfileDef], &str, &[(String, String)]) -> Result<Plan, fab_elec_core::Diag>),
     WithResults(&'static ActionDef, ResultsResolver),
     Authored(fn(&Design, Option<&Docs>, &str, &[(String, String)], By) -> Result<Plan, fab_elec_core::Diag>),
 }
@@ -47,6 +49,11 @@ pub struct Engine {
     /// History of the tray commit still owned by each unfinished place request.
     brings: HashMap<Ticket, Bring>,
     factories: Arc<Factories>,
+    base_factories: Arc<Factories>,
+    profiles: Arc<Vec<ProfileDef>>,
+    profile_diags: Arc<Vec<fab_elec_core::Diag>>,
+    profile_inputs: Vec<(DocId, u64)>,
+    profile_view: Weak<fab_elec_view::DocsView>,
     preview: Option<Live>,
     /// One circuit/bench preview runs independently of committed evaluation.
     preview_job: Option<PreviewJob>,
@@ -554,6 +561,16 @@ struct CaseRooms {
     plan: Result<Option<Arc<dyn fab_elec_route::PlacePlan>>, String>,
 }
 
+/// Include the shipped profiles when loading, retaining explicit host capability overrides.
+fn initial_factories(mut supplied: Arc<Factories>) -> Arc<Factories> {
+    for def in profile_doc::builtins() {
+        if !supplied.contains_key(&def.name) {
+            Arc::make_mut(&mut supplied).insert(def.name.clone(), def.caps.clone());
+        }
+    }
+    supplied
+}
+
 impl Engine {
     /// Read committed board lengths from the same connectivity snapshot used by board checks.
     pub fn net_length(snap: &DesignSnapshot, args: &[(String, String)]) -> Result<String, fab_elec_core::Diag> {
@@ -564,6 +581,7 @@ impl Engine {
     /// The full results, fills included, computed inline: for tools and tests that need exact
     /// results at once. A host loading a design for a person uses [`Engine::new_held`].
     pub fn new(design: Design, factories: Arc<Factories>, steps: Arc<AtomicU64>, logged: Arc<AtomicU64>, head: String) -> Engine {
+        let factories = initial_factories(factories);
         let results = engines::full_with(&design, &factories);
         Engine::with_results(design, results, factories, steps, logged, head)
     }
@@ -572,13 +590,15 @@ impl Engine {
     /// zones owed to the pool, connectivity and DRC once after the last fill merges. The first
     /// step hands the owed fills to the pool (`Driver::load` runs it).
     pub fn new_held(design: Design, factories: Arc<Factories>, steps: Arc<AtomicU64>, logged: Arc<AtomicU64>, head: String) -> Engine {
+        let factories = initial_factories(factories);
         let results = engines::load_held(&design, &factories);
         Engine::with_results(design, results, factories, steps, logged, head)
     }
 
     fn with_results(design: Design, results: DesignResults, factories: Arc<Factories>, steps: Arc<AtomicU64>, logged: Arc<AtomicU64>, head: String) -> Engine {
         let mut engine = Engine {
-            design: Arc::new(design), results, routed: BTreeMap::new(), factories, preview: None, log: OpLog::default(),
+            design: Arc::new(design), results, routed: BTreeMap::new(), base_factories: factories.clone(), factories,
+            profiles: Arc::default(), profile_diags: Arc::default(), profile_inputs: Vec::new(), profile_view: Weak::new(), preview: None, log: OpLog::default(),
             waiting_for_fills: VecDeque::new(), fill_wait_notice: None, jobs: 0, waiting_route: None, brings: HashMap::new(),
             preview_job: None, preview_next: None, preview_tickets: BTreeMap::new(), answer_notes: HashMap::new(), refused_preview: None,
             last_refusal: None, last_commit: None, refusals: 0,
@@ -590,6 +610,7 @@ impl Engine {
             board_hashes: std::cell::RefCell::new(Vec::new()),
             docs: None, held: VecDeque::new(), eval: None, evals: 0, typing: None,
         };
+        engine.refresh_profiles(true, &mut BTreeMap::new());
         engine.sync_sheets();
         engine
     }
@@ -599,7 +620,76 @@ impl Engine {
     /// the source map and the documents.
     pub fn with_docs(mut self, docs: Docs) -> Engine {
         self.docs = Some(docs);
+        let mut deltas = BTreeMap::new();
+        self.refresh_profiles(false, &mut deltas);
+        if !deltas.is_empty() {
+            // A full load stays exact. A board-first load leaves its pending work on the pool.
+            let update = if self.results.boards.iter().any(|b| b.pending.whole || !b.pending.zones.is_empty()) {
+                engines::update_held
+            } else {
+                engines::update_with
+            };
+            self.results = update(&self.results, &self.design, &deltas.into_iter().collect::<Vec<_>>(), &self.factories);
+        }
         self
+    }
+
+    /// Rebuild in document and statement order. A change to another document only compares
+    /// profile revisions. An unchanged view costs one pointer comparison on the strand.
+    fn refresh_profiles(&mut self, base_changed: bool, deltas: &mut BTreeMap<BoardId, BoardDelta>) -> bool {
+        let view = self.docs.as_ref().map(Docs::view);
+        if !base_changed && view.is_none_or(|v| self.profile_view.as_ptr() == Arc::as_ptr(v)) { return false; }
+        let documents = view.into_iter().flat_map(|v| &v.texts)
+            .filter(|t| DocKind::of_name(&t.name) == Some(DocKind::Profile));
+        self.profile_view = view.map_or_else(Weak::new, Arc::downgrade);
+        let inputs = documents.clone().map(|t| (t.doc, t.rev));
+        if !base_changed && inputs.clone().eq(self.profile_inputs.iter().copied()) { return false; }
+        self.profile_inputs = inputs.collect();
+
+        let mut profiles = Vec::new();
+        let mut factories = (*self.base_factories).clone();
+        for def in profile_doc::builtins() {
+            if let Some(caps) = factories.get(&def.name) {
+                profiles.push(ProfileDef { caps: caps.clone(), ..def.clone() });
+            }
+        }
+        // Hosts may also supply named minima directly through SetFactories.
+        for (name, caps) in &factories {
+            if !profile_doc::builtins().iter().any(|p| p.name == *name) {
+                profiles.push(ProfileDef { name: name.clone(), tier: None, format: fab_elec_cam::PROFILES[0].into(),
+                    caps: caps.clone(), span: 0..0 });
+            }
+        }
+        let mut names: HashSet<_> = profiles.iter().map(|p| p.name.to_ascii_lowercase()).collect();
+        let mut diags = Vec::new();
+        for text in documents {
+            let (defs, errors) = profile_doc::read(text.doc, &text.text);
+            diags.extend(errors);
+            for mut def in defs {
+                if !names.insert(def.name.to_ascii_lowercase()) {
+                    diags.push(fab_elec_core::Diag::error(format!("factory profile {:?} is already defined", def.name),
+                        vec![Sel::Source { doc: text.doc, start: def.span.start, end: def.span.end }]));
+                    continue;
+                }
+                if let Some(old) = self.factories.get(&def.name).filter(|c| **c == def.caps) {
+                    def.caps = old.clone();
+                }
+                factories.insert(def.name.clone(), def.caps.clone());
+                profiles.push(def);
+            }
+        }
+        for unit in &self.design.units {
+            let (Some(name), Some(board)) = (&unit.factory, &unit.board) else { continue };
+            if self.factories.get(name).map(Arc::as_ptr) != factories.get(name).map(Arc::as_ptr) {
+                engines::merge_delta(deltas.entry(unit.id).or_default(), &BoardDelta {
+                    global: true, bbox: board.outline_bbox(), ..Default::default()
+                });
+            }
+        }
+        if base_changed || factories != *self.factories { self.factories = Arc::new(factories); }
+        self.profiles = Arc::new(profiles);
+        self.profile_diags = Arc::new(diags);
+        true
     }
 
     /// Keep the plate's registered mesh keys for every later circuit adoption.
@@ -631,7 +721,7 @@ impl Engine {
             .with_results_resolver(&crate::board_actions::STITCH, crate::board_actions::stitch)
             .with_resolver("elec.place", crate::board_actions::place)
             .with_resolver("elec.part.body.set", crate::model_actions::body_set)
-            .with_resolver("elec.factory.set", crate::edit_actions::factory_set)
+            .register("elec.factory.set", ActionResolver::WithProfiles(crate::edit_actions::factory_set))
             .with_resolver("elec.stackup.set", crate::board_settings::resolve)
             .with_resolver("elec.rules.set", crate::board_settings::resolve)
             .with_resolver("elec.part.add", crate::sheet_actions::part_add)
@@ -835,7 +925,9 @@ impl Engine {
             }
             applied
         };
+        let mut profiles_changed = false;
         loop {
+            profiles_changed |= self.refresh_profiles(false, &mut deltas);
             let resolver = queue.front().and_then(|call| self.resolver_for(&call.cmd));
             if (matches!(resolver, Some(ActionResolver::WithResults(..))) || (queue.is_empty() && !self.waiting_for_fills.is_empty()))
                 && self.held.is_empty() && !self.eval_blocked() {
@@ -963,6 +1055,7 @@ impl Engine {
                     let resolved = match resolver {
                         Some(resolve) => match resolve {
                             ActionResolver::WithResults(_, f) => f(&self.design, &self.results, &tool, &args),
+                            ActionResolver::WithProfiles(f) => f(&self.design, &self.profiles, &tool, &args),
                             ActionResolver::Plain(f) => f(&self.design, self.docs.as_ref(), &tool, &args),
                             ActionResolver::Authored(f) => f(&self.design, self.docs.as_ref(), &tool, &args, by),
                         }.map_err(|diag| Refused {
@@ -1429,20 +1522,10 @@ impl Engine {
                     }
                 }
                 Cmd::SetFactories(factories) => {
-                    for unit in &self.design.units {
-                        let (Some(name), Some(board)) = (&unit.factory, &unit.board) else { continue };
-                        let same = match (self.factories.get(name), factories.get(name)) {
-                            (Some(old), Some(new)) => Arc::ptr_eq(old, new),
-                            (None, None) => true,
-                            _ => false,
-                        };
-                        if !same {
-                            engines::merge_delta(deltas.entry(unit.id).or_default(), &BoardDelta {
-                                global: true, bbox: board.outline_bbox(), ..Default::default()
-                            });
-                        }
+                    if !Arc::ptr_eq(&self.base_factories, &factories) {
+                        self.base_factories = factories;
+                        profiles_changed |= self.refresh_profiles(true, &mut deltas);
                     }
-                    self.factories = factories;
                 }
                 Cmd::CaseOutcome { unit, stamp, reason } => {
                     if let Some((ticket, _, job)) = &self.waiting_route {
@@ -1673,7 +1756,7 @@ impl Engine {
             self.refusal_outcome(Some(ticket), &mut outcomes);
             refusal_changed = true;
         }
-        if changed || refreshed || preview_changed || case_changed || refusal_changed || self.last_commit != commit_before || !deltas.is_empty()
+        if changed || profiles_changed || refreshed || preview_changed || case_changed || refusal_changed || self.last_commit != commit_before || !deltas.is_empty()
             || self.preview.as_ref().map(|p| p.sample.seq) != preview_before {
             publish(self.make_snapshot(StageFlags::NONE));
             merged = false;
@@ -2593,6 +2676,7 @@ impl Engine {
             out
         };
         Arc::new(DesignSnapshot {
+            profiles: self.profiles.clone(), profile_diags: self.profile_diags.clone(),
             design: self.design.clone(),
             preview: self.preview.as_ref().map(|p| p.design.clone()),
             preview_tag: self.preview.as_ref().map(|p| p.sample.tag),

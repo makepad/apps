@@ -237,6 +237,71 @@ fn catalog_board_shapes_round_trip_through_ledctl_source() {
 }
 
 #[test]
+fn project_factory_follows_text_history_and_exports_ledctl() {
+    use fab_elec_cam::{profile_doc::lookup, tables::{fill_generic_tables, PlacementRules}, ResolvedProfile};
+    use fab_elec_core::ClassId;
+    use fab_elec_design::TextEdit;
+    use fab_elec_lang::UnitState;
+
+    let profile = r#"profile("Pilot", {
+        format: "JLCPCB 2-layer" layers: [2] track: 0.4mm clearance: 0.3mm drill: 0.3mm annular: 0.13mm
+        via_in_pad: false board_min: [5mm 5mm] board_max: [400mm 500mm] thickness: [1.6mm] thickness_tol: 5%
+    })"#;
+    let mut sources = fab_elec_fixtures::docs("ledctl").unwrap();
+    let doc = sources.add("pilot.export.splash", profile).unwrap();
+    let duplicate = sources.add("second.export.splash", format!("// another house\n{}", profile.replace("Pilot", "pilot"))).unwrap();
+    let (design, docs) = Docs::load(sources, fab_elec_lang::std_libs());
+    let unit = design.unit_by_name("ledctl").unwrap().id;
+    assert_eq!(docs.unit_state(unit), Some(&UnitState::Built));
+    assert!(!docs.view().notes.iter().any(|d| d.severity == Severity::Error));
+    let mut engine = Engine::new(design, Arc::default(), Arc::default(), Arc::default(), "profile".into())
+        .with_docs(docs).with_app_tools();
+    let mail = Mailbox::default();
+    let snap = engine.snapshot();
+    let [collision] = snap.profile_diags.as_slice() else { panic!("expected the duplicate: {:?}", snap.profile_diags) };
+    assert!(matches!(collision.sel.as_slice(), [Sel::Source { doc, .. }] if *doc == duplicate));
+    assert_eq!(fab_elec_host::req_actions::located(snap.docs.as_ref().unwrap(), &collision.sel), ("second.export.splash", 2));
+
+    let select = |name: &str| Cmd::Invoke { tool: "elec.factory.set".into(),
+        args: vec![("board".into(), "ledctl".into()), ("profile".into(), name.into())],
+        by: By::Person, preview: false, ticket: Ticket(1) };
+    mail.push(select("unknown"));
+    let rejected = engine.step(mail.take(), &mut |_| {}).rejected;
+    assert_eq!(rejected.len(), 1);
+    for name in ["standard 2-layer", "JLCPCB 2-layer", "Pilot"] { assert!(rejected[0].1.contains(name)); }
+    mail.push(select("PILOT"));
+    let selected = engine.step(mail.take(), &mut |_| {});
+    assert!(matches!(selected.outcomes.as_slice(), [(Ticket(1), Outcome::Done { .. })]), "{:?}", selected.rejected);
+    let min_track = |snap: &DesignSnapshot| snap.of(&snap.rules, unit).unwrap().value.track_min(ClassId(0));
+    assert_eq!(min_track(&engine.snapshot()), 400_000);
+    assert_eq!(engine.design().unit(unit).unwrap().factory.as_deref(), Some("Pilot"));
+    let text = snap.docs.as_ref().unwrap().texts.iter().find(|t| t.doc == doc).unwrap();
+    mail.push(Cmd::Text { doc, base_rev: text.rev, edits: vec![TextEdit::trimmed(doc, profile, &profile.replace("0.4mm", "0.6mm"))],
+        group: None, label: "Pilot track".into(), tag: None, by: By::Person, ticket: None });
+    let changed = engine.step(mail.take(), &mut |_| {});
+    assert!(changed.evals.is_empty() && changed.rejected.is_empty());
+    assert_eq!(min_track(&engine.snapshot()), 600_000);
+    for (cmd, expected) in [(Cmd::Undo, 400_000), (Cmd::Redo, 600_000)] {
+        mail.push(cmd);
+        let step = engine.step(mail.take(), &mut |_| {});
+        assert!(step.evals.is_empty() && step.rejected.is_empty());
+        assert_eq!(min_track(&engine.snapshot()), expected);
+    }
+
+    let snap = engine.snapshot();
+    let board = snap.design.unit(unit).unwrap();
+    let def = lookup(&snap.profiles, board.factory.as_deref().unwrap()).unwrap();
+    let mut resolved = ResolvedProfile::from_definition(def, &board.name, "A");
+    assert_eq!(resolved.capabilities.min_track, min_track(&snap));
+    let pcb = board.board.as_ref().unwrap();
+    fill_generic_tables(&mut resolved, pcb, &board.circuit, &PlacementRules::jlc());
+    let made = fab_elec_cam::export(pcb, &board.circuit, &snap.of(&snap.fills, unit).unwrap().value, &resolved).unwrap();
+    let file = |name: &str| std::str::from_utf8(&made.files.iter().find(|f| f.name == name).unwrap().bytes).unwrap();
+    assert!(file("README.txt").contains("Pilot"));
+    assert!(file("ledctl-bom.csv").lines().next().unwrap().contains("LCSC Part #"));
+}
+
+#[test]
 fn stitch_fill_wait_allows_edits_before_stitching_the_exact_pour() {
     use fab_elec_design::action::{find, Risk};
     fab_elec_host::edit_actions::register_actions();

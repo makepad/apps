@@ -1232,6 +1232,14 @@ fn has_requirements(snap: &DesignSnapshot) -> bool {
     snap.docs.as_ref().is_some_and(|docs| docs.texts.iter().any(|text| DocKind::of_name(&text.name) == Some(DocKind::Requirements)))
 }
 
+/// The factory document's reader errors, shown with the same source lines as requirement errors.
+pub(super) fn profile_mistakes(snap: &DesignSnapshot) -> impl Iterator<Item = String> + '_ {
+    snap.profile_diags.iter().filter_map(|diag| {
+        let (name, line) = fab_elec_host::req_actions::located(snap.docs.as_ref()?, &diag.sel);
+        Some(format!("{name}:{line}: {}", diag.message))
+    })
+}
+
 /// The findings the Checks pane shows (not those waiting for a pour's refill), by stable id,
 /// sorted. O(findings log findings).
 fn shown_findings(snap: &fab_elec_view::DesignSnapshot) -> Vec<u64> {
@@ -1495,9 +1503,8 @@ impl ElecHost {
                     scene_tx.send(FromEngine::Scene { seq: 0, scene, committed: true });
                 }
             }
-            // The built-in fabrication profiles a board's `factory("..")` line names (its DRC limits).
             let fill_tx = tx.clone();
-            let engine = Engine::new_held(design, Arc::new(fab_elec_cam::builtin_factories()), steps, logged, "demo".into())
+            let engine = Engine::new_held(design, Arc::default(), steps, logged, "demo".into())
                 .with_app_tools()
                 .with_fill_wait_notice(move |notice| fill_tx.send(FromEngine::FillWait(notice)))
                 .with_mesh_keys(keys)
@@ -2776,7 +2783,7 @@ impl ElecHost {
     /// O(requirements text + units x parts + findings), on the pool.
     fn judge_requirements(&mut self, cx: &mut Cx, snap: &Arc<DesignSnapshot>) {
         let (seq, checks) = (commit_seq(snap), fab_elec_host::edit_actions::checks_current(snap));
-        if !has_requirements(snap) {
+        if !has_requirements(snap) && snap.profile_diags.is_empty() {
             if let Some(task) = self.req_task.take() {
                 task.cancel();
             }
@@ -2796,7 +2803,10 @@ impl ElecHost {
         match cx.task_pool().submit_named(Class::Interactive, "elec requirements", move || {
             use fab_elec_host::req_actions::{app_facts, shown};
             let docs = snap.docs.clone().unwrap_or_default();
-            let judged = shown(&docs, &app_facts(&snap, &app));
+            let mut judged = shown(&docs, &app_facts(&snap, &app));
+            if !snap.profile_diags.is_empty() {
+                judged.get_or_insert_with(Default::default).mistakes.extend(profile_mistakes(&snap));
+            }
             if makepad_widgets::makepad_platform::thread::checkpoint().is_ok() {
                 let _ = tx.send(ReqJudged { seq, checks, shown: judged.map(Arc::new) });
             }
@@ -3501,8 +3511,7 @@ impl ElecHost {
                     None => return self.export_failed(held.call, "folder: nothing was exported since the plate opened; name the folder".into()),
                 },
             };
-            let fills = elec_export::committed_fills(&snap, last.unit);
-            Box::new(move || elec_export::validate(&design, &fills, &last))
+            Box::new(move || elec_export::validate(&snap, &last))
         };
         let (tx, rx) = to_ui_oneshot();
         match cx.task_pool().submit_named(Class::Interactive, "elec export", move || { let _ = tx.send(job()); }) {

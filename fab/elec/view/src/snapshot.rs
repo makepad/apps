@@ -191,6 +191,10 @@ pub struct CaseHeld {
 pub struct DesignSnapshot {
     /// The committed design (the ghost while a preview is live).
     pub design: Arc<Design>,
+    /// The engine's factories in offer order, with the same capabilities used for the board rules.
+    pub profiles: Arc<Vec<fab_elec_cam::profile_doc::ProfileDef>>,
+    /// Located errors reading the current project factory documents.
+    pub profile_diags: Arc<Vec<Diag>>,
     /// The live preview, drawn over the ghost.
     pub preview: Option<Arc<Design>>,
     /// The tag of the sample shown by the live preview.

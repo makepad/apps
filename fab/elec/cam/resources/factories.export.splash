@@ -1,0 +1,17 @@
+profile("standard 2-layer", {
+    layers: [1 2]
+    track: 0.15mm  clearance: 0.15mm  drill: 0.3mm  annular: 0.13mm
+    via_in_pad: false
+    board_min: [5mm 5mm]  board_max: [400mm 500mm]
+    thickness: [0.8mm 1.0mm 1.6mm]  thickness_tol: 5%
+})
+
+profile("JLCPCB 2-layer", {
+    tier: "standard"
+    format: "JLCPCB 2-layer"
+    layers: [1 2]
+    track: 0.15mm  clearance: 0.15mm  drill: 0.3mm  annular: 0.13mm
+    via_in_pad: false
+    board_min: [5mm 5mm]  board_max: [400mm 500mm]
+    thickness: [0.8mm 1.0mm 1.6mm]  thickness_tol: 5%
+})

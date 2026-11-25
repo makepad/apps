@@ -671,6 +671,7 @@ mod tests {
         sheet.rows[first].cells[4..8].clone_from_slice(&["MPN-42".into(), String::new(), "P-7".into(), String::new()]);
         let sheet = Arc::new(sheet);
         let mut live = ElecLive::new(Arc::new(DesignSnapshot {
+            profiles: Arc::default(), profile_diags: Arc::default(),
             design: design.clone(), preview: None, preview_tag: None, preview_by: None, created: vec![],
             last_commit: None, sheets: vec![], proposal: None, job: None, conn: vec![], rules: vec![], fills: vec![],
             sysnets: None, export: vec![], violations: Tagged { unit: None, of: StateOf::Committed, generation: 0, value: Arc::default() },

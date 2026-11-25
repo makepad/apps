@@ -93,6 +93,7 @@ pub(super) struct SettingsPanel {
     fields: [Field; FIELDS.len()],
     board: Option<Arc<Board>>,
     factory: Option<String>,
+    profiles: Option<Arc<Vec<fab_elec_cam::profile_doc::ProfileDef>>>,
 }
 
 impl SettingsPanel {
@@ -127,10 +128,11 @@ impl SettingsPanel {
             }
             self.board = Some(board.clone());
         }
-        if first || self.factory.as_deref() != factory {
+        let profiles = cx.get_global_ref::<crate::ElecLive>().map(|live| &live.snap.profiles);
+        if first || self.factory.as_deref() != factory || self.profiles.as_ref().map(Arc::as_ptr) != profiles.map(Arc::as_ptr) {
+            self.profiles = profiles.cloned();
             self.factory = factory.map(String::from);
-            // The app gives the engine these same named factory profiles.
-            let caps = factory.and_then(|name| fab_elec_cam::builtin_factories().remove(name));
+            let caps = factory.and_then(|name| self.profiles.as_ref()?.iter().find(|p| p.name == name)).map(|p| &p.caps);
             for setting in [Track, Clearance, Drill, Annular] {
                 let limit = setting.row(cx, panel).widget(cx, ids!(limit));
                 if let Some(c) = &caps {

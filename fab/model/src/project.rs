@@ -1226,6 +1226,10 @@ pub fn write(project: &Project, unit: &dyn Fn(&str, &str) -> Unit) -> String {
 /// The strokes files a script reads, from `dir` (one missing: its layer paints nothing until
 /// the brush makes it).
 pub fn load_strokes(dir: &Path, source: &str, out: &mut BTreeMap<String, Arc<fab_paint_field::Strokes>>) -> Result<(), String> {
+    load_strokes_recording(dir, source, out, &mut |_, _| {})
+}
+
+fn load_strokes_recording(dir: &Path, source: &str, out: &mut BTreeMap<String, Arc<fab_paint_field::Strokes>>, record: &mut dyn FnMut(&str, &[u8])) -> Result<(), String> {
     for f in crate::program::strokes_files(source) {
         script_file_name(&f)?;
         if out.contains_key(&f) {
@@ -1233,6 +1237,7 @@ pub fn load_strokes(dir: &Path, source: &str, out: &mut BTreeMap<String, Arc<fab
         }
         if let Ok(bytes) = std::fs::read(dir.join(&f)) {
             let log = fab_paint_field::Strokes::from_bytes(&bytes).map_err(|e| format!("{}: {e}", dir.join(&f).display()))?;
+            record(&f, &bytes);
             out.insert(f, Arc::new(log));
         }
     }
@@ -1243,6 +1248,11 @@ pub fn load_strokes(dir: &Path, source: &str, out: &mut BTreeMap<String, Arc<fab
 /// files they read.
 #[allow(clippy::type_complexity)]
 pub fn load_scripts(project_path: &Path, project: &Project) -> Result<(BTreeMap<String, String>, BTreeMap<String, Arc<fab_paint_field::Strokes>>), String> {
+    load_scripts_recording(project_path, project, &mut |_, _| {})
+}
+
+#[allow(clippy::type_complexity)]
+fn load_scripts_recording(project_path: &Path, project: &Project, record: &mut dyn FnMut(&str, &[u8])) -> Result<(BTreeMap<String, String>, BTreeMap<String, Arc<fab_paint_field::Strokes>>), String> {
     let dir = project_path.parent().unwrap_or(Path::new("."));
     let mut out = BTreeMap::new();
     let mut strokes = BTreeMap::new();
@@ -1262,7 +1272,7 @@ pub fn load_scripts(project_path: &Path, project: &Project) -> Result<(BTreeMap<
                 }
             }
         }
-        load_strokes(dir, &text, &mut strokes)?;
+        load_strokes_recording(dir, &text, &mut strokes, record)?;
         out.insert(s.file.clone(), text);
     }
     Ok((out, strokes))
@@ -1281,10 +1291,17 @@ pub fn load_with_env<T>(path: &Path, env_for: impl FnOnce(&crate::Docs, &crate::
 {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let project = parse(&text).map_err(|d| d.iter().map(|d| format!("{}:{d}", path.display())).collect::<Vec<_>>().join("\n"))?;
-    let (scripts, strokes) = load_scripts(path, &project)?;
+    let mut files = BTreeMap::new();
+    let (scripts, strokes) = load_scripts_recording(path, &project, &mut |name, bytes| {
+        files.insert(name.to_owned(), Arc::from(bytes));
+    })?;
+    files.extend(scripts.iter().map(|(n, text)| (n.clone(), Arc::from(text.as_bytes()))));
     let file = path.file_name().and_then(|s| s.to_str()).unwrap_or("model");
     let name = file.strip_suffix(&format!(".{EXTENSION}")).unwrap_or(file);
-    let (assets, facets) = load_meshes(path)?;
+    files.insert(file.to_owned(), Arc::from(text.as_bytes()));
+    let (assets, facets) = load_meshes_recording(path, &mut |mesh, bytes| {
+        files.insert(format!("{name}.meshes/{mesh}"), bytes);
+    })?;
     let dir = path.parent().unwrap_or(Path::new("."));
     let shapes = load_grown(dir, &scripts);
     let mut pictures = crate::picture::Pictures::new();
@@ -1292,6 +1309,18 @@ pub fn load_with_env<T>(path: &Path, env_for: impl FnOnce(&crate::Docs, &crate::
         crate::picture::load(dir, text, &mut pictures)?;
     }
     let (docs, elec_assets, memory) = load_elec(path)?;
+    for (file, picture) in &pictures {
+        files.insert(file.clone(), Arc::from(picture.bytes.as_slice()));
+    }
+    for (script, part, stored, _) in &shapes {
+        files.insert(crate::grown::file_name(script, part), stored.bytes.clone());
+    }
+    for (file, text) in &docs {
+        files.insert(format!("{name}.elec/{file}"), Arc::from(text.as_bytes()));
+    }
+    for (file, bytes) in elec_assets.iter().chain(&memory) {
+        files.insert(format!("{name}.elec/{file}"), bytes.clone());
+    }
     let (env, state) = env_for(&docs, &elec_assets)?;
     let mut model = crate::FabModel::load_with_assets(name, &text, scripts, strokes, Arc::new(assets), Arc::new(facets), Arc::new(pictures), env).map_err(|f| f.to_string())?;
     if !docs.is_empty() {
@@ -1307,6 +1336,7 @@ pub fn load_with_env<T>(path: &Path, env_for: impl FnOnce(&crate::Docs, &crate::
         model.set_grown(&file, &part, Some(Arc::new(grid)));
         model.set_stored(&file, &part, Some(Arc::new(stored)));
     }
+    model.opened_files = Some(crate::LoadedProject { manifest: file.to_owned(), files });
     Ok((model, state))
 }
 
@@ -1734,6 +1764,10 @@ pub fn save_meshes(project: &Path, assets: &Assets, facets: &FacetAssets) -> Res
 
 /// The meshes and painted leaves beside a project, read together (no folder: none).
 pub fn load_meshes(project: &Path) -> Result<(Assets, FacetAssets), String> {
+    load_meshes_recording(project, &mut |_, _| {})
+}
+
+fn load_meshes_recording(project: &Path, record: &mut dyn FnMut(&str, Arc<[u8]>)) -> Result<(Assets, FacetAssets), String> {
     let dir = meshes_dir(project);
     let mut out = Assets::new();
     let mut facets = FacetAssets::new();
@@ -1753,6 +1787,7 @@ pub fn load_meshes(project: &Path) -> Result<(Assets, FacetAssets), String> {
             let data = facets_of_bytes(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
             facets.insert(name, Arc::new(data));
         }
+        if let Some(file) = path.file_name().and_then(|n| n.to_str()) { record(file, bytes.into()); }
     }
     Ok((out, facets))
 }

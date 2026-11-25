@@ -988,7 +988,25 @@ impl Drop for AuthoredSession<'_> {
     fn drop(&mut self) { self.session.author = self.previous; }
 }
 
+/// Shared by the model worker and electronics host until a demo becomes a listed plate.
+/// Reserving the identity performs no I/O. Only creating the plate writes its list record.
+#[derive(Default, Debug)]
+pub struct WorkingId(std::sync::OnceLock<String>);
+
+impl WorkingId {
+    pub fn id(&self) -> &str {
+        self.0.get_or_init(|| {
+            static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+            let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            format!("working-{:x}-{:x}-{serial:x}", now.as_nanos(), std::process::id())
+        })
+    }
+}
+
+
 pub struct Session {
+    pub working_id: Arc<WorkingId>,
     pub model: FabModel,
     pub eval: Evaluator,
     /// This session owns the build on the bed. The B-rep engine evicts its accepted builds' bodies last.
@@ -1084,6 +1102,7 @@ pub struct Session {
 
 /// One document with what goes with it: what [`Session::take`] swaps in and out.
 struct Doc {
+    working_id: Arc<WorkingId>,
     model: FabModel,
     path: Option<PathBuf>,
     saved: Option<[u8; 32]>,
@@ -1848,7 +1867,7 @@ impl Session {
         let mut eval = Evaluator::new(machine);
         // the calibrated filament sets kept (one that cannot be read, fab.colour_read names)
         eval.calibrated = Arc::new(fab_model::colour_sets::load_all(&documents).0);
-        Session { holds_bodies: false, test_mode: false, test_bed: None, marks: Default::default(), picks: Default::default(), volume_bases: BTreeMap::new(), weak_memo: Arc::default(), strength_before: None, tubes_memo: Arc::default(), plan_memo: Arc::default(), orient_was: None, strength_head: None, model: FabModel::new("Untitled"), eval, path: None, documents, last: None, compiled: None, draft: None, serial: 0, params: None, autosaved: autosave::Snapshot::default(), store: None, plate: None, demo: None, thumb: None, thumb_autosaved: false, saved: None, made_waiting: None, made_last: None, plates_rev: 0, demos: Demos::default(), env_for: None, switched: 0, kept: Vec::new(), built_head: None, print_setup: None, support_memo: Default::default(), slices: None, joint_checks: None, author: None, outside_edits: BTreeMap::new() }
+        Session { holds_bodies: false, test_mode: false, working_id: Default::default(), test_bed: None, marks: Default::default(), picks: Default::default(), volume_bases: BTreeMap::new(), weak_memo: Arc::default(), strength_before: None, tubes_memo: Arc::default(), plan_memo: Arc::default(), orient_was: None, strength_head: None, model: FabModel::new("Untitled"), eval, path: None, documents, last: None, compiled: None, draft: None, serial: 0, params: None, autosaved: autosave::Snapshot::default(), store: None, plate: None, demo: None, thumb: None, thumb_autosaved: false, saved: None, made_waiting: None, made_last: None, plates_rev: 0, demos: Demos::default(), env_for: None, switched: 0, kept: Vec::new(), built_head: None, print_setup: None, support_memo: Default::default(), slices: None, joint_checks: None, author: None, outside_edits: BTreeMap::new() }
     }
 
     /// The accepted build's meshes stay in this session's evaluator; the bed's also tells the
@@ -2672,6 +2691,15 @@ impl Session {
         autosave::keep_texts_aside(&dir, docs, why)
     }
 
+    fn adopt_working_id(&self, store: &plates::PlateStore, file: Option<PathBuf>, origin: plates::Origin) -> Result<plates::Plate, String> {
+        let id = self.working_id.id().to_owned();
+        std::fs::create_dir_all(store.dir(&id)).map_err(|e| e.to_string())?;
+        let plate = plates::Plate { id, name: self.model.name.clone(), file, saved: String::new(), origin,
+            edited: makepad_civil_time::now_secs(), modified: false, printer: String::new(), removed: false };
+        store.write(&plate)?;
+        Ok(plate)
+    }
+
     /// Commit the plate's working copy, then its settled picture and its record. A document
     /// that is no plate yet becomes one here (see [`Self::forks`]): a demo's first edit makes
     /// the person's own plate, the demo stays as it ships. An empty plate's working copy is
@@ -2683,7 +2711,7 @@ impl Session {
                 return Ok(());
             }
             let origin = self.demo.as_ref().map_or(plates::Origin::Plate, |(key, _)| plates::Origin::Demo(key.clone()));
-            let plate = store.create(&self.model.name, None, String::new(), origin)?;
+            let plate = self.adopt_working_id(&store, None, origin)?;
             store.set_current(Some(&plates::Current::Plate(plate.id.clone())))?;
             self.plate = Some(plate.id);
             self.demo = None;
@@ -2768,6 +2796,7 @@ impl Session {
         // the bed's build as it is, for a switch that does not happen
         let was = (self.compiled.clone(), self.last.clone(), self.built_head, self.eval.mapped.clone(), self.eval.inspected());
         let previous = Doc {
+            working_id: std::mem::replace(&mut self.working_id, doc.working_id),
             model: std::mem::replace(&mut self.model, doc.model),
             path: std::mem::replace(&mut self.path, doc.path),
             saved: std::mem::replace(&mut self.saved, doc.saved),
@@ -2824,7 +2853,7 @@ impl Session {
                 }
                 // the plate (or demo) put aside keeps its history and its build for a switch back
                 // (just autosaved, it is its working copy)
-                let bed = Doc { model: FabModel::new(""), path: None, saved: None, plate: self.plate.clone(), demo: self.demo.clone(), autosaved: autosave::Snapshot::default(), thumb: None, built: None };
+                let bed = Doc { working_id: self.working_id.clone(), model: FabModel::new(""), path: None, saved: None, plate: self.plate.clone(), demo: self.demo.clone(), autosaved: autosave::Snapshot::default(), thumb: None, built: None };
                 if (previous.plate.is_some() || previous.demo.is_some()) && !previous.same(&bed) {
                     self.kept.retain(|d| !d.same(&previous));
                     self.kept.insert(0, previous);
@@ -2844,6 +2873,7 @@ impl Session {
                     _ => None,
                 };
                 let doc = Doc {
+                    working_id: std::mem::replace(&mut self.working_id, previous.working_id),
                     model: std::mem::replace(&mut self.model, previous.model),
                     path: std::mem::replace(&mut self.path, previous.path),
                     saved: std::mem::replace(&mut self.saved, previous.saved),
@@ -2885,7 +2915,7 @@ impl Session {
             },
             None => (None, false),
         };
-        let r = self.take(Doc { model, path, saved, plate: plate.clone(), demo: None, autosaved: autosave::Snapshot::default(), thumb: None, built: None }, None);
+        let r = self.take(Doc { working_id: Default::default(), model, path, saved, plate: plate.clone(), demo: None, autosaved: autosave::Snapshot::default(), thumb: None, built: None }, None);
         // A plate made for a document that does not build is no plate.
         if let (Err(_), Some(store), Some(id), true) = (&r, &self.store, &plate, made) {
             store.forget_new(id);
@@ -2900,7 +2930,7 @@ impl Session {
         let at = self.kept.iter().position(|d| d.plate.is_none() && d.demo.as_ref().is_some_and(|(k, _)| k == key));
         let doc = at.map(|i| self.kept.remove(i)).unwrap_or_else(|| {
             let head = model.head();
-            Doc { model, path: None, saved: None, plate: None, demo: Some((key.to_string(), head)), autosaved: autosave::Snapshot::default(), thumb: None, built: None }
+            Doc { working_id: Default::default(), model, path: None, saved: None, plate: None, demo: Some((key.to_string(), head)), autosaved: autosave::Snapshot::default(), thumb: None, built: None }
         });
         self.take(doc, at)
     }
@@ -2930,7 +2960,7 @@ impl Session {
                     model.name = plate.name.clone();
                 }
                 let thumb = std::fs::read(store.picture(id)).ok().map(Arc::from);
-                Doc { model, path: plate.file.clone(), saved, plate: Some(plate.id.clone()), demo: None, autosaved, thumb, built: None }
+                Doc { working_id: Default::default(), model, path: plate.file.clone(), saved, plate: Some(plate.id.clone()), demo: None, autosaved, thumb, built: None }
             }
             None => {
                 let (model, saved) = match &plate.file {
@@ -2942,7 +2972,7 @@ impl Session {
                     Some(file) => return Err(format!("{} is gone", file.display())),
                     None => (FabModel::new(&plate.name), None),
                 };
-                Doc { model, path: plate.file.clone(), saved, plate: Some(plate.id.clone()), demo: None, autosaved: autosave::Snapshot::default(), thumb: None, built: None }
+                Doc { working_id: Default::default(), model, path: plate.file.clone(), saved, plate: Some(plate.id.clone()), demo: None, autosaved: autosave::Snapshot::default(), thumb: None, built: None }
             }
         } };
         let ev = self.take(doc, at)?;
@@ -3019,7 +3049,7 @@ impl Session {
             // a demo or a fresh document saved is a plate from now on
             let store = self.store.clone().expect("a store");
             let origin = self.demo.take().map_or(plates::Origin::Plate, |(key, _)| plates::Origin::Demo(key));
-            let plate = store.create(&self.model.name, Some(path.clone()), String::new(), origin)?;
+            let plate = self.adopt_working_id(&store, Some(path.clone()), origin)?;
             store.set_current(Some(&plates::Current::Plate(plate.id.clone())))?;
             self.plate = Some(plate.id);
         }
@@ -3037,7 +3067,7 @@ impl Session {
         }
         let model = project::load(&path, self.model.env())?;
         let saved = Some(model.content());
-        self.take(Doc { model, path: Some(path), saved, plate: self.plate.clone(), demo: None, autosaved: autosave::Snapshot::default(), thumb: None, built: None }, None)
+        self.take(Doc { working_id: Default::default(), model, path: Some(path), saved, plate: self.plate.clone(), demo: None, autosaved: autosave::Snapshot::default(), thumb: None, built: None }, None)
     }
 
     /// Open what an earlier run had on the bed ([`Self::left_on_bed`], its writes flushed, then

@@ -32,7 +32,37 @@ enum ActionResolver {
     Authored(fn(&Design, Option<&Docs>, &str, &[(String, String)], By) -> Result<Plan, fab_elec_core::Diag>),
 }
 
+/// The accepted step and its live documents, borrowed only during publication on the
+/// strand. In particular an added document retains the original DocSet::Add text here.
+pub struct JournalStep<'a> {
+    docs: Option<&'a Docs>,
+    step: &'a TextStep,
+}
+
+impl JournalStep<'_> {
+    pub fn texts(&self) -> impl Iterator<Item = (&str, Option<&Arc<str>>)> {
+        let ids: BTreeSet<_> = self.step.edits.iter().map(|e| e.doc)
+            .chain(self.step.present.iter().map(|(id, _)| *id)).collect();
+        ids.into_iter().filter_map(move |id| {
+            let doc = &self.docs?.sources().all_docs()[id.ix()];
+            doc.lib.is_none().then(|| (doc.name.as_str(), (doc.present && doc.is_file()).then_some(&doc.text)))
+        })
+    }
+
+    pub fn assets(&self) -> &[AssetStep] { &self.step.assets }
+}
+
+pub enum JournalEvent<'a> {
+    Effect { ticket: Option<Ticket>, seq: u64, by: By, label: &'a str, changes: JournalStep<'a> },
+    History { undo: bool, before: Option<u64>, after: Option<u64>, changes: JournalStep<'a> },
+}
+
+pub trait JournalSink: Send + Sync {
+    fn receive(&self, event: JournalEvent<'_>);
+}
+
 pub struct Engine {
+    journal: Option<Arc<dyn JournalSink>>,
     design: Arc<Design>,
     results: DesignResults,
     /// Catalog presses waiting for their unit's committed pours. Other edits can pass them.
@@ -578,7 +608,7 @@ impl Engine {
 
     fn with_results(design: Design, results: DesignResults, factories: Arc<Factories>, steps: Arc<AtomicU64>, logged: Arc<AtomicU64>, head: String) -> Engine {
         let mut engine = Engine {
-            design: Arc::new(design), results, routed: BTreeMap::new(), factories, preview: None, log: OpLog::default(),
+            journal: None, design: Arc::new(design), results, routed: BTreeMap::new(), factories, preview: None, log: OpLog::default(),
             waiting_for_fills: VecDeque::new(), fill_wait_notice: None, jobs: 0, waiting_route: None, brings: HashMap::new(),
             preview_job: None, preview_next: None, preview_tickets: BTreeMap::new(), answer_notes: HashMap::new(), refused_preview: None,
             last_refusal: None, last_commit: None, refusals: 0,
@@ -592,6 +622,19 @@ impl Engine {
         };
         engine.sync_sheets();
         engine
+    }
+
+    /// Attach after loading documents. Existing engines pay no per-edit journal cost.
+    pub fn with_journal(mut self, sink: Option<Arc<dyn JournalSink>>) -> Self {
+        self.journal = sink;
+        self
+    }
+
+    fn journal_effect(&mut self, ticket: Option<Ticket>) {
+        if let (Some(journal), Some(entry)) = (&mut self.journal, self.log.entries.last()) {
+            let changes = JournalStep { docs: self.docs.as_ref(), step: &entry.text };
+            journal.receive(JournalEvent::Effect { ticket, seq: entry.seq, by: entry.by, label: &entry.label, changes });
+        }
     }
 
     /// Put the documents `design` was evaluated from in front of the engine ([`Docs::load`]): board
@@ -1108,6 +1151,8 @@ impl Engine {
                                 continue;
                             }
                         };
+                        // doc_set installed the exact DocSet::Add text in Sources. journal_effect
+                        // retains that original Arc while the committed presence step is in hand.
                         let seq = self.steps.fetch_add(1, SeqCst) + 1;
                         self.log.push(OpEntry {
                             seq, by, label, ops: vec![], inverse: vec![], text, text_inverse,
@@ -2174,6 +2219,13 @@ impl Engine {
             }
         }
         self.follow_keys(&text.assets);
+        if let Some(journal) = &mut self.journal {
+            let head = |n: usize| n.checked_sub(1).map(|i| self.log.entries[i].seq);
+            let before = head(self.log.head);
+            let after = head(if undo { self.log.head - 1 } else { self.log.head + 1 });
+            let changes = JournalStep { docs: self.docs.as_ref(), step: text };
+            journal.receive(JournalEvent::History { undo, before, after, changes });
+        }
         Ok(batch)
     }
 
@@ -2314,6 +2366,7 @@ impl Engine {
         }
         let ticket = ticket.or_else(|| tag.filter(|tag| *tag >= JobId(0).tag())
             .and_then(|tag| self.preview_tickets.remove(&tag).map(|(ticket, _)| ticket)));
+        self.journal_effect(ticket);
         let Some(entry) = self.log.entries.last() else { return };
         self.last_commit = Some(Arc::new(Committed { seq: entry.seq, tag, by: entry.by, created: created.clone() }));
         if let Some(ticket) = ticket {
@@ -2338,6 +2391,7 @@ impl Engine {
             unit: place.unit, op: BoardOp::Add(fab_elec_board::Item::Placed(p)),
         }).collect();
         let batch = self.commit(ops, label, None, by, None)?;
+        self.journal_effect(Some(ticket));
         let seq = self.log.entries.last().expect("bring recorded its board edit").seq;
         self.brings.insert(ticket, Bring { seq, before, wait_for: Some(self.design.generation) });
         Ok(Some(batch))

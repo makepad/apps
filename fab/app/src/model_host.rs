@@ -316,6 +316,7 @@ pub enum Review {
 /// What the window shows about the document after a job.
 #[derive(Clone, Debug, Default)]
 pub struct Status {
+    pub(crate) journal: Option<crate::journal::Plate>,
     /// Identity of the frozen board inputs on this bed. Later CAD edits can rebuild
     /// under the same inputs even after a newer design has reached the UI.
     pub board_inputs: std::sync::Weak<makepad_model_script::lang::Inputs>,
@@ -554,12 +555,13 @@ fn status(s: &mut Session) -> Status {
 }
 
 fn status_after_job(previous_switch: u64, s: &mut Session) -> Status {
+    let journal = crate::journal::Plate::opened(s);
     s.picks_follow_build();
     let count = |f: &dyn Fn(&makepad_model_script::lang::Program) -> usize| -> usize {
         s.compiled.as_ref().map_or(0, |c| c.instances.iter().map(|i| f(&i.script.program)).sum())
     };
     Status {
-        board_inputs: Arc::downgrade(&s.model.env().inputs), case_generation: None,
+        journal, board_inputs: Arc::downgrade(&s.model.env().inputs), case_generation: None,
         name: s.model.name.clone(),
         head: Some(s.model.head()),
         undo: s.model.undo_top(),

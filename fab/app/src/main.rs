@@ -13,6 +13,7 @@ mod device_assembly;
 mod motion_link;
 mod head;
 mod img2mesh;
+pub mod journal;
 mod code_edit;
 mod demo_part;
 mod elec_flash;
@@ -704,6 +705,8 @@ pub struct App {
     /// The model host's last save before quitting is on its way ([`App::quit`]): its job id.
     #[rust]
     quitting: Option<u64>,
+    #[rust]
+    journal_quit: journal::Quit,
     /// Commits in flight, keyed by job and file so switching tabs cannot misroute an answer.
     #[rust]
     source_commits: std::collections::BTreeMap<u64, (String, Arc<String>)>,
@@ -1125,7 +1128,7 @@ impl App {
         if self.elec.is_none() {
             let steps = self.host.as_ref().map_or_else(|| Arc::new(AtomicU64::new(0)), |host| host.steps());
             let logged = self.host.as_ref().map_or_else(|| Arc::new(AtomicU64::new(0)), |host| host.logged());
-            let mut elec = elec_host::ElecHost::start(cx, self.status.switched, bed_plate(&self.status), self.status.docs.clone(), self.status.elec_assets.clone(), steps, logged);
+            let mut elec = elec_host::ElecHost::open(cx, self.status.journal.clone(), self.status.switched, bed_plate(&self.status), self.status.docs.clone(), self.status.elec_assets.clone(), steps, logged);
             elec.set_memory(self.status.switched, self.status.elec_memory.clone());
             self.elec = Some(elec);
         }
@@ -2401,7 +2404,7 @@ impl App {
         }
         // The electronics engine edits the bed's documents: another bed, another load.
         if let Some(elec) = &mut self.elec {
-            elec.reload(cx, self.status.switched, bed_plate(&self.status), self.status.docs.clone(), self.status.elec_assets.clone());
+            elec.plate_open(cx, self.status.journal.clone(), self.status.switched, bed_plate(&self.status), self.status.docs.clone(), self.status.elec_assets.clone());
             elec.set_memory(self.status.switched, self.status.elec_memory.clone());
         }
         // Dropped scripts refused: no plate brings them, their preview goes.
@@ -3416,10 +3419,11 @@ impl App {
     /// to the model first, then the model host answers once every edit queued is saved, without
     /// waiting for work that keeps nothing ([`model_host::ModelHost::quit`]), and its answer
     /// quits. The caption's job strip shows a save it waits for; nothing waits on this thread.
-    /// Asked again meanwhile, the app quits at once.
+    /// A second request can leave records behind only after a journal write error.
     fn quit(&mut self, cx: &mut Cx) {
         if self.quitting.is_some() {
-            cx.quit();
+            self.journal_quit.repeat();
+            self.poll_quit(cx);
             return;
         }
         cx.stop_timer(self.source_timer);
@@ -3431,11 +3435,18 @@ impl App {
         self.elec_sync();
         let view = bed_plate(&self.status).map(|plate| (plate, self.plate_view(cx)));
         let Some(host) = &mut self.host else {
-            cx.quit();
+            self.quitting = Some(0);
+            self.journal_quit.saved = true;
+            self.poll_quit(cx);
             return;
         };
         self.quitting = Some(host.quit(view));
         cx.redraw_all();
+    }
+
+    fn poll_quit(&mut self, cx: &mut Cx) {
+        if self.journal_quit.ready() { cx.quit(); }
+        else { cx.new_next_frame(); }
     }
 
     /// Commit the code panel's text (typing rested, or a value gesture ended).
@@ -5699,7 +5710,8 @@ impl MatchEvent for App {
                     HostAction::Ready => {}
                     HostAction::Quit { id } => {
                         if self.quitting == Some(*id) {
-                            cx.quit();
+                            self.journal_quit.saved = true;
+                            self.poll_quit(cx);
                         }
                     }
                     HostAction::OverhangList(result) => {
@@ -6367,19 +6379,20 @@ impl AppMain for App {
             }
         }
         // A quit from the app menu, a signal or the main window's close button waits for the
-        // plate's last save ([`App::quit`]); asked again while it waits, it goes at once.
+        // plate's last save and the journal writers. Repeated close requests follow the same rule.
         match event {
-            Event::QuitRequested(e) if self.quitting.is_none() && self.host.is_some() => {
+            Event::QuitRequested(e) if self.host.is_some() || self.quitting.is_some() => {
                 e.handled.set(true);
                 self.quit(cx);
             }
-            Event::WindowCloseRequested(e) if self.quitting.is_none() && self.host.is_some()
+            Event::WindowCloseRequested(e) if (self.host.is_some() || self.quitting.is_some())
                 && self.ui.window(cx, ids!(main_window)).window_id() == Some(e.window_id) => {
                 e.accept_close.set(false);
                 self.quit(cx);
             }
             _ => {}
         }
+        if self.quitting.is_some() && matches!(event, Event::NextFrame(_) | Event::Signal) { self.poll_quit(cx); }
         // Quit or relaunch: the slow workers end now (each finishes at most the job it runs), so
         // the domain's wait for its threads is short. An end nothing could hold (a relaunch) saves
         // only what the running job saves.

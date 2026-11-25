@@ -4,7 +4,8 @@
 
 use fab_elec_board::{BoardOp, Item};
 use fab_elec_circuit::Measure;
-use fab_elec_core::{canon_enum, canon_struct, CompId, ItemId, LayerId, NetId, Nm, Sel, P};
+use crate::place::ConformStatus;
+use fab_elec_core::{canon_enum, canon_struct, BlockId, CompId, ItemId, LayerId, NetId, Nm, Sel, P};
 
 /// An engine's answer. After any transaction it is legal (E6 0.6): what it adds passes the
 /// verifier, and what is not done is listed in `open`.
@@ -193,8 +194,33 @@ pub struct PlaceMetrics {
     pub hand: Vec<HandCopper>,
     /// The checks after the first that took off router copper a new finding named.
     pub fix_rounds: u32,
+    /// The repeated blocks the seed tried to arrange alike once its rounds stood, one row per
+    /// group in the order it took them.
+    pub conformed: Vec<Conformed>,
 }
-canon_struct!(PlaceMetrics { placed, no_room, wirelength, overflow, rounds, ripped, hand, fix_rounds });
+canon_struct!(PlaceMetrics { placed, no_room, wirelength, overflow, rounds, ripped, hand, fix_rounds, conformed });
+
+/// One group of repeated blocks (copies of one block definition) and what the seed's conform did
+/// with it: the copies arranged like one of them, or why not. Lengths in nm.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Conformed {
+    /// Each copy's block instance, in the order the copies were tried.
+    pub copies: Vec<BlockId>,
+    /// The parts in each copy.
+    pub parts_each: u32,
+    /// The copy the others are arranged like (an index into `copies`); for a refused group the
+    /// trial with the least overflow. None when no copy had room or the group was skipped.
+    pub like: Option<u32>,
+    pub status: ConformStatus,
+    /// What that arrangement changes (for a refused group, would have changed) in the demand
+    /// map's overflow and in the wirelength.
+    pub overflow: Option<i64>,
+    pub wirelength: Option<i64>,
+    /// The parts it moves and the farthest move.
+    pub moved: u32,
+    pub farthest: i64,
+}
+canon_struct!(Conformed { copies, parts_each, like, status, overflow, wirelength, moved, farthest });
 
 /// Hand-drawn tracks and vias a place proposal takes off with a part placed again.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

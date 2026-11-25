@@ -451,10 +451,11 @@ impl RouteWorker {
         let progress = Arc::new(Progress::new().with_status(status_sink(self.publisher.clone(), job.job, job.unit)));
         self.jobs.lock().unwrap_or_else(|e| e.into_inner()).insert(job.job, progress.clone());
         let (jobs, next_proposal) = (self.jobs.clone(), self.next_proposal.clone());
+        let pool = self.spawn.clone();
         self.spawn.spawn(Box::new(move || {
             heavy("place");
             let offer = &mut |step, offer, last| checker.offer(step, Offer::Place(offer), last);
-            if let Err(why) = crate::place::job::run(&base.board, &job, &progress, offer) {
+            if let Err(why) = crate::place::job::run(&base.board, &job, &progress, offer, pool) {
                 let id = ProposalId(next_proposal.fetch_add(1, Ordering::Relaxed));
                 emit(no_proposal(id, job.job, base.unit, (base.board.generation, base.hash), why));
             }

@@ -231,13 +231,23 @@ script_mod! {
     }
 }
 
-#[derive(Script, ScriptHook, Widget)]
+#[derive(Script, Widget)]
 struct BomItem {
     #[deref] view: View,
     #[rust] accessible: String,
     #[rust] prices: Option<Arc<Vec<PriceCell>>>,
     #[rust] bound: Option<(Arc<BomSheet>, usize)>,
     #[rust] compact: Option<bool>,
+}
+
+impl ScriptHook for BomItem {
+    fn on_after_apply(&mut self, _: &mut ScriptVm, apply: &Apply, _: &mut Scope, _: ScriptValue) {
+        if apply.is_reload() {
+            // PortalList reapplied the row template, including its cell labels and layout.
+            self.bound = None;
+            self.compact = None;
+        }
+    }
 }
 
 impl Widget for BomItem {
@@ -249,7 +259,7 @@ impl Widget for BomItem {
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep { self.view.draw_walk(cx, scope, walk) }
 }
 
-#[derive(Script, ScriptHook, Widget)]
+#[derive(Script, Widget)]
 pub struct BomPane {
     #[deref] view: View,
     #[rust] shown: Option<Arc<Shown>>,
@@ -260,6 +270,17 @@ pub struct BomPane {
     #[rust] price_edit: Option<(Arc<fab_elec_design::Design>,PriceKey)>,
     #[rust] edit: Option<(Arc<fab_elec_design::Design>, String, Option<String>)>,
 }
+impl ScriptHook for BomPane {
+    fn on_after_apply(&mut self, _: &mut ScriptVm, apply: &Apply, _: &mut Scope, _: ScriptValue) {
+        if apply.is_reload() {
+            self.shown = None;
+            self.compact = None;
+            self.draft = None;
+            self.review = None;
+        }
+    }
+}
+
 impl BomPane {
     fn active(&self) -> Option<&UnitShown> {
         self.shown.as_ref()?.units.iter().find(|u| Some(u.unit) == self.unit)
@@ -632,5 +653,79 @@ impl Widget for BomPane {
             }
         }
         DrawStep::done()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DesignSnapshot, StageFlags, StateOf, Tagged};
+    use makepad_widgets_core::makepad_draw::cx_draw::CxDraw;
+
+    #[test]
+    fn retained_sheet_rebinds_its_cells_after_a_failed_rebuild() {
+        let design = Arc::new(fab_elec_fixtures::ledctl());
+        let unit = &design.units[0];
+        let mut sheet = fab_elec_bom::sheet(&design, unit.id, &Default::default()).unwrap();
+        let (first, _) = sheet.lines[0];
+        sheet.rows[first].cells[4..8].clone_from_slice(&["MPN-42".into(), String::new(), "P-7".into(), String::new()]);
+        let sheet = Arc::new(sheet);
+        let mut live = ElecLive::new(Arc::new(DesignSnapshot {
+            design: design.clone(), preview: None, preview_tag: None, preview_by: None, created: vec![],
+            last_commit: None, sheets: vec![], proposal: None, job: None, conn: vec![], rules: vec![], fills: vec![],
+            sysnets: None, export: vec![], violations: Tagged { unit: None, of: StateOf::Committed, generation: 0, value: Arc::default() },
+            awaiting: Arc::default(), cases: Arc::default(), checking: vec![], last_refusal: None, stale: StageFlags::NONE,
+            head: String::new(), benches: Arc::default(), source_map: None, docs: None, catalog: None,
+        }));
+        live.bom = Some(Arc::new(Shown {
+            design: design.clone(), quantity: 10, grouped: true, units: vec![UnitShown {
+                unit: unit.id, name: unit.name.clone(), sheet: sheet.clone(), grouped_sheet: sheet.clone(),
+                facts: Arc::new(fab_elec_bom::BoardFacts::from_board(unit.board.as_ref().unwrap())),
+                prepared: None, rates: None, placements: Arc::default(), cost: String::new(), details: String::new(),
+                prices: Arc::default(), book: None, settings: Default::default(),
+            }],
+        }));
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.set_global(live);
+        let (mut pane, template) = cx.with_vm(|vm| {
+            makepad_widgets_core::script_mod_with(vm, Default::default(), &[]);
+            super::script_mod(vm);
+            let value = vm.eval(script! { use mod.widgets.* BomPane{} });
+            (WidgetRef::script_from_value(vm, value), vm.new_object_ref(value.as_object().unwrap()))
+        });
+        let pass = DrawPass::new(&mut cx);
+        let mut list = DrawList2d::new(&mut cx);
+        let size = dvec2(640.0, 720.0);
+        pass.set_size(&mut cx, size);
+        for failed in [false, true] {
+            let failed_job = if failed {
+                let job = jobs::JobSpec::new("Rebuilding the plate").start();
+                let id = job.id();
+                job.fail("method no_such_shape not found", false);
+                // The failed edit keeps the previous sheet. A template reload restores its widget defaults.
+                cx.with_vm(|vm| pane.script_apply(vm, &Apply::Reload, &mut Scope::empty(), template.as_object().into()));
+                Some(id)
+            } else { None };
+            cx.redraw_all();
+            let event = std::mem::take(&mut cx.new_draw_event);
+            {
+                let mut draw = CxDraw::new(&mut cx, &event);
+                let mut frame = Cx2d::new(&mut draw);
+                frame.begin_pass(&pass, Some(1.0));
+                list.begin_always(&mut frame);
+                frame.begin_root_turtle(size, Layout::flow_down());
+                pane.draw_all_unscoped(&mut frame);
+                frame.end_pass_sized_turtle();
+                list.end(&mut frame);
+                frame.end_pass(&pass);
+            }
+            let row = pane.portal_list(&cx, ids!(rows)).item(&mut cx, 0, id!(Row));
+            let cells = row.widget(&cx, ids!(body.fitted.cells));
+            for ((name, _), expected) in EDITABLE.iter().zip(["MPN-42", "—", "P-7", "—"]) {
+                assert_eq!(cells.child(LiveId::from_str(name)).text(), expected, "failed rebuild {failed}, {name}");
+            }
+            assert_eq!(pane.widget(&cx, ids!(tools.title)).text(), format!("{} · {} BOM lines", unit.name, sheet.rows.len()));
+            if let Some(id) = failed_job { jobs::board().dismiss(id); }
+        }
     }
 }

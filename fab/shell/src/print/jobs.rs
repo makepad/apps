@@ -47,6 +47,8 @@ pub struct JobMeta {
     /// Its folder's name.
     pub id: String,
     pub name: String,
+    /// The confirmed destination. Jobs saved before the printer picker have none.
+    pub printer: Option<String>,
     /// Wall-clock seconds of the press of Print.
     pub created: f64,
     /// Print time and printer routines inside it (s).
@@ -139,7 +141,22 @@ fn one_line(s: &str) -> String {
     s.replace(['\n', '\r'], " ")
 }
 
+/// Whether the configured model names the model in the job's slicer profile.
+pub fn same_printer(configured: &str, printer_model: &str) -> bool {
+    makepad_fab_settings::family::of_model(printer_model.trim()).is_some_and(|f| f.same_model(configured, printer_model))
+}
+
 impl JobMeta {
+    /// Older jobs could only have gone to a configured printer.
+    pub fn for_printer(&self, choice: &PrinterChoice) -> bool {
+        match (self.printer.as_deref(), choice) {
+            (None, PrinterChoice::Real(_)) => true,
+            (Some(id), PrinterChoice::Real(name)) => id.strip_prefix("printer:") == Some(name.as_str()),
+            (Some(id), PrinterChoice::Virtual(name)) => id.strip_prefix("virtual:") == Some(name.as_str()),
+            _ => false,
+        }
+    }
+
     /// A new job's folder name: ordered by time, readable, unique per press.
     pub fn new_id(name: &str, created: f64) -> String {
         let safe: String = name.chars().take(48).map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
@@ -156,6 +173,9 @@ impl JobMeta {
             self.flow_calibration, self.timelapse, self.head_offset_x, self.head_lift, self.dual,
             one_line(&self.printer_model), one_line(&self.machine_preset),
         );
+        if let Some(id) = &self.printer {
+            out.push_str(&format!("printer={}\n", one_line(id)));
+        }
         for preset in &self.filament_presets {
             out.push_str(&format!("filament_preset={}\n", one_line(preset)));
         }
@@ -204,6 +224,7 @@ impl JobMeta {
         Some(JobMeta {
             id: id.to_string(),
             name: get("name")?.to_string(),
+            printer: get("printer").map(str::to_string),
             created: num("created")?,
             planned: num("planned")?,
             prepare: num("prepare")?,
@@ -405,10 +426,9 @@ pub struct CommittedJob {
     pub ended_at: Option<f64>,
     /// How far it printed (s of its preview).
     pub reached: f64,
-    /// Read from disk: no link's tracker knows it, the printer's reports alone say how it ends.
+    /// Restored from disk or left on a previous link. Only printer reports can say how it ends.
     pub restored: bool,
-    /// `Snapshot::job_sends` once the link has taken it: what the link's tracker said before
-    /// that was about another job.
+    /// Send number on the current link. Zero means no send tracker owns this job.
     pub link_send: u64,
 }
 
@@ -446,6 +466,7 @@ mod tests {
     fn meta(id: &str, created: f64) -> JobMeta {
         JobMeta {
             id: id.into(), name: "lattice cube".into(), created, planned: 7225.5, prepare: 321.25, layers: 174, max_z: 34.8, tool_changes: 3,
+            printer: None,
             filament_mm: vec![1000.5, 0.0], filament_g: vec![3.25, 0.0], used: vec![0], trays: vec![Some(TrayId { ams: 1, slot: 2 }), None],
             colours: vec![[0.5, 0.25, 1.0, 1.0], [0.1, 0.2, 0.3, 1.0]], labels: vec![12, 345], flow_calibration: true, timelapse: false,
             head_offset_x: 26.5, head_lift: 2.25, dual: true, printer_model: "H2D".into(), machine_preset: "a machine".into(), filament_presets: vec!["one, with a comma".into(), "two".into()],
@@ -460,6 +481,96 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn printer_reports_only_reconcile_their_own_jobs() {
+        use fab_printer_link::{JobStage, JobStatus, Snapshot, model::PrinterState};
+
+        // A config and a virtual printer can share both a name and the file they print.
+        let a = PrinterChoice::Real("bench".into());
+        let b = PrinterChoice::Virtual("bench".into());
+        let spare = PrinterChoice::Real("spare".into());
+        let job = JobMeta { id: "a".into(), name: "cube".into(), layers: 4, printer_model: "Bambu Lab H2D".into(), printer: a.id(), ..Default::default() };
+        let text = job.text();
+        assert_eq!(text.lines().filter(|l| l.starts_with("printer=")).collect::<Vec<_>>(), ["printer=printer:bench"], "one configured destination line");
+        assert_eq!(JobMeta::parse("a", &text).unwrap(), job, "the destination round-trips with the job");
+        let old = JobMeta::parse("old", &text.replace("printer=printer:bench\n", "")).unwrap();
+        assert_eq!(old.printer, None, "an earlier record has no destination");
+        let other = JobMeta { id: "b".into(), printer: b.id(), ..job.clone() };
+        assert_eq!(other.printer.as_deref(), Some("virtual:bench"), "the virtual destination has its own namespace");
+
+        let sent = SavedState { state: JobState::Sent, ..Default::default() };
+        let mut p = PrintState::default();
+        p.set_configured_printers(&["bench".into(), "spare".into()]);
+        let newer = JobMeta { id: "new".into(), ..job.clone() };
+        for meta in [job, other] {
+            p.follow.jobs.push(CommittedJob { meta: Arc::new(meta), state: JobState::Sent, link_send: 1, ..Default::default() });
+        }
+        let publish = |p: &mut PrintState, choice: &PrinterChoice, gcode: &str, model: &str, name: Option<&str>, layers: Option<u32>, tracker: Option<JobStage>| {
+            p.links.picked = choice.clone();
+            let state = PrinterState { gcode_state: Some(gcode.into()), job_name: name.map(str::to_string), total_layers: layers, ..Default::default() };
+            let job = tracker.map(|stage| JobStatus { name: "cube".into(), file: String::new(), stage });
+            p.printer = Some(Arc::new(Snapshot { state: Arc::new(state), model: model.into(), job, job_sends: 1, ..Default::default() }));
+            follow::printer_changed(p, 10.0);
+        };
+        let report = |p: &mut PrintState, choice: &PrinterChoice, gcode: &str, tracker| publish(p, choice, gcode, "H2D", Some("cube"), Some(4), tracker);
+        let running = |p: &PrintState| p.follow.job.as_ref().and_then(|j| j.id.clone());
+        report(&mut p, &b, "RUNNING", None);
+        assert_eq!(running(&p).as_deref(), Some("b"), "B follows its own same-named copy");
+        let rows = job_list::rows(&p, 10.0);
+        assert_eq!(rows[0].state, "Printing", "A's row keeps its saved state while B reports layers");
+        assert!(rows[0].detail.starts_with("bench · "), "A's row names its destination");
+        report(&mut p, &b, "FINISH", Some(JobStage::Finished));
+        assert_eq!(p.follow.jobs[0].state, JobState::Sent, "B's terminal tracker leaves A printing");
+        assert_eq!(p.follow.jobs[1].state, JobState::Finished, "B's terminal tracker finishes B's copy");
+        assert_eq!(p.follow.shown().unwrap().meta.id, "b", "B's finished card shows B's saved job");
+
+        report(&mut p, &a, "RUNNING", None);
+        let before = p.follow.jobs[0].saved(10.0, 10.0);
+        follow::unlink_printer(&mut p, 10.0);
+        assert_eq!(p.follow.jobs[0].saved(10.0, 10.0), before, "switching away preserves A's saved state");
+        p.follow.jobs.push(CommittedJob { meta: Arc::new(newer), state: JobState::Sent, link_send: 1, ..Default::default() });
+        report(&mut p, &a, "FINISH", Some(JobStage::Finished));
+        assert_eq!(p.follow.jobs[0].state, JobState::Sent, "a same-printer relink's reused send number must leave the old job printing");
+        assert_eq!(p.follow.job_of("new").unwrap().state, JobState::Finished, "the new link finishes its own same-named send");
+        assert_eq!(p.follow.jobs[0].link_send, 0, "unlink clears the old send number");
+        report(&mut p, &a, "FINISH", Some(JobStage::Finished));
+        assert_eq!(p.follow.jobs[0].state, JobState::Sent, "a repeated terminal report still belongs to the new send");
+        follow::unlink_printer(&mut p, 10.0);
+
+        let absent = JobMeta { id: "absent".into(), name: "bracket".into(), ..old.clone() };
+        p.follow.jobs.push(CommittedJob::restored(old, sent.clone(), 10.0, 10.0));
+        p.follow.jobs.push(CommittedJob::restored(absent, sent, 10.0, 10.0));
+        report(&mut p, &b, "IDLE", None);
+        assert_eq!(p.follow.jobs[0].state, JobState::Sent, "B's IDLE must leave A's job printing");
+        assert_eq!(p.follow.job_of("old").unwrap().state, JobState::Sent, "a virtual IDLE leaves the old record alone");
+        report(&mut p, &b, "FINISH", None);
+        assert_eq!(p.follow.jobs[0].state, JobState::Sent, "B's same-named FINISH leaves A's detached job printing");
+        assert_eq!(p.follow.job_of("old").unwrap().state, JobState::Sent, "a virtual FINISH leaves the old record alone");
+        report(&mut p, &spare, "IDLE", None);
+        assert_eq!(p.follow.job_of("old").unwrap().state, JobState::Sent, "a second configured printer's IDLE must leave the legacy job printing");
+        assert!(p.follow.shown().is_none(), "an idle printer cannot claim a legacy job for its card");
+        for (model, name, layers) in [("A1", Some("cube"), Some(4)), ("H2D", None, Some(4)), ("H2D", Some("cube"), None), ("H2D", Some("cube"), Some(3)), ("H2D", Some("other"), Some(4))] {
+            publish(&mut p, &spare, "RUNNING", model, name, layers, None);
+            assert_eq!(running(&p), None, "legacy running match needs its model, name and layers: {model}, {name:?}, {layers:?}");
+            publish(&mut p, &spare, "FINISH", model, name, layers, None);
+            assert_eq!(p.follow.job_of("old").unwrap().state, JobState::Sent, "an incomplete or mismatching FINISH leaves the legacy job printing");
+        }
+        report(&mut p, &spare, "RUNNING", None);
+        assert_eq!(running(&p).as_deref(), Some("old"), "the matching model, name and layers pick up the legacy job");
+        report(&mut p, &spare, "FINISH", None);
+        assert_eq!(p.follow.job_of("old").unwrap().state, JobState::Finished, "positive evidence finishes the legacy job with two printers configured");
+        assert_eq!(p.follow.job_of("absent").unwrap().state, JobState::Sent, "that finish says nothing about the other legacy job");
+        p.set_configured_printers(&["spare".into()]);
+        publish(&mut p, &spare, "IDLE", "A1", None, None, None);
+        assert_eq!(p.follow.job_of("absent").unwrap().state, JobState::Sent, "even a sole printer of another model cannot end the legacy job");
+        report(&mut p, &spare, "IDLE", None);
+        assert_eq!(p.follow.job_of("absent").unwrap().state, JobState::EndedUnseen, "the sole configured printer of its model can end a legacy job by absence");
+        report(&mut p, &a, "RUNNING", None);
+        assert_eq!(running(&p).as_deref(), Some("a"), "A picks up its own running job on return");
+        report(&mut p, &a, "FINISH", None);
+        assert_eq!(p.follow.jobs[0].state, JobState::Finished, "A's new link can finish its job without the old tracker");
     }
 
     #[test]

@@ -187,6 +187,149 @@ fn inbox_and_engine_step() {
 }
 
 #[test]
+fn catalog_board_shapes_round_trip_through_ledctl_source() {
+    use fab_elec_core::{BBox, LayerId, LayerSet, PolySet};
+    use fab_elec_design::action::{find, Risk};
+    use fab_elec_lang::board_doc;
+    use fab_elec_parts::Forbid;
+    fab_elec_host::edit_actions::register_actions();
+    let sources = fab_elec_fixtures::docs("ledctl").unwrap();
+    let (design, docs) = Docs::from_evaluated(sources, fab_elec_fixtures::ledctl_eval());
+    let unit = design.units[0].id;
+    let mut engine = Engine::new(design, Arc::new(Factories::new()), Arc::default(), Arc::default(), "shapes".into())
+        .with_docs(docs).with_app_tools();
+    let mail = Mailbox::default();
+    let calls: &[(&str, &[(&str, &str)])] = &[
+        ("elec.board.outline", &[("rect", "51 31 -1 -2")]),
+        ("elec.keepout.add", &[("points", "10 1, 10 4, 12 2"), ("layers", "B.Cu"), ("forbid", "tracks, vias"), ("reason", "antenna")]),
+        ("elec.cutout.add", &[("rect", "15 7 17 8"), ("name", "slot")]),
+        ("elec.keepout.add", &[("rect", "2 3 4 5")]),
+    ];
+    for &(tool, fields) in calls {
+        assert_eq!(find(tool).unwrap().risk, Risk::Edit);
+        let mut args = vec![("unit".into(), "ledctl".into())];
+        args.extend(fields.iter().map(|&(key, text)| (key.into(), text.into())));
+        mail.push(Cmd::Invoke { tool: tool.into(), args, by: By::Person, preview: false, ticket: Ticket(1) });
+        let step = engine.step(mail.take(), &mut |_| {});
+        assert!(matches!(step.outcomes.as_slice(), [(Ticket(1), Outcome::Done { .. })]), "{tool}: {:?}", step.rejected);
+    }
+    let committed = engine.design().unit(unit).unwrap();
+    let docs = engine.docs().unwrap();
+    let written = fab_elec_lang::evaluate(docs.sources(), &fab_elec_lang::std_libs()).unwrap();
+    let reloaded = written.design.unit(unit).unwrap();
+    // A fresh load assigns ids in statement order. Lower with the committed source map as a
+    // document reload does, so the comparison also covers every item id and anchor.
+    let model = committed.board.as_ref().unwrap();
+    let doc = docs.sources().find("ledctl.pcb.splash").unwrap();
+    let ledger = board_doc::Ledger::of_map(docs.map(), unit, doc, model.next_item);
+    let lowered = board_doc::lower(doc, &docs.sources().doc(doc).unwrap().text, &reloaded.circuit, Some(&ledger)).unwrap();
+    assert_eq!(lowered.board.content_hash(), model.content_hash(), "the saved board round-trips with stable item ids");
+    let board = reloaded.board.as_ref().unwrap();
+    assert_eq!(board.outline[0].bbox(), BBox::new(P::mm(-1.0, -2.0), P::mm(51.0, 31.0)));
+    let k = &board.keepouts[board.keepouts.len() - 2];
+    assert_eq!(k.area, PolySet::from_ring_nonzero(vec![P::mm(10.0, 1.0), P::mm(10.0, 4.0), P::mm(12.0, 2.0)]));
+    assert_eq!((k.layers, k.forbid, k.reason.as_str()), (LayerSet::one(LayerId::B_CU), Forbid::TRACKS.with(Forbid::VIAS), "antenna"));
+    let default = board.keepouts.last().unwrap();
+    assert_eq!((default.layers, default.forbid, default.reason.as_str()), (board.copper_set(), Forbid::ALL, ""));
+    let cut = board.cutouts.last().unwrap();
+    assert_eq!(cut.name, "slot");
+    assert_eq!(cut.contour.bbox(), BBox::new(P::mm(15.0, 7.0), P::mm(17.0, 8.0)));
+}
+
+#[test]
+fn stitch_fill_wait_allows_edits_before_stitching_the_exact_pour() {
+    use fab_elec_design::action::{find, Risk};
+    fab_elec_host::edit_actions::register_actions();
+    let action = find("elec.zone.stitch").expect("stitch is in the catalog");
+    assert_eq!(action.risk, Risk::Edit);
+    let sources = fab_elec_fixtures::docs("ledctl").unwrap();
+    let (design, docs) = Docs::from_evaluated(sources, fab_elec_fixtures::ledctl_eval());
+    let unit = &design.units[0];
+    let board = unit.board.clone().unwrap();
+    let ground = board.net("GND").unwrap();
+    let zone = board.zones.iter().find(|z| z.net == Some(ground)).unwrap().id;
+    let args = vec![("unit".to_owned(), unit.name.clone()), ("zone".into(), zone.0.to_string()),
+        ("pitch".into(), "5 mm".into()), ("pad".into(), "0.8 mm".into()), ("drill".into(), "0.4 mm".into())];
+    let planned_sites = |design: &Design| {
+        let exact = engines::full(design);
+        fab_elec_view::board::plan::stitch(design, board.unit, exact.boards.iter().find(|r| r.unit == board.unit).unwrap(),
+            ground, Some(zone), 5_000_000, Some(800_000), Some(400_000)).unwrap().ops.into_iter().map(|op| match op {
+                DesignOp::Board { op: BoardOp::Add(Item::Via(v)), .. } => v.at,
+                _ => panic!("each planned op adds a via"),
+            }).collect::<Vec<_>>()
+    };
+    let sites = planned_sites(&design);
+    let existing = board.vias.iter().find(|via| via.net == ground).unwrap();
+    // Moving this via here first would block the first stitch site by the half-pitch rule.
+    let later_at = sites[0].add(P::mm(1.0, 0.0));
+    let notices = Arc::new(Mutex::new(Vec::new()));
+    let messages = notices.clone();
+    let mut engine = Engine::new_held(design, Arc::new(Factories::new()), Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU64::new(0)), "stitch".into()).with_docs(docs).with_app_tools()
+        .with_fill_wait_notice(move |wait| messages.lock().unwrap().push((wait.unit, wait.action, wait.waiting)));
+    let mail = Mailbox::default();
+    let stitch = |ticket| Cmd::Invoke { tool: action.name.into(), args: args.clone(), preview: false, by: By::Ai { turn: 1, call: 1 }, ticket };
+    let move_via = |ticket| Cmd::Commit { by: By::Person, place: vec![], circuits: vec![], expect: None, ticket: Some(ticket),
+        ops: vec![DesignOp::Board { unit: board.unit, op: BoardOp::Move { item: existing.id, by: later_at.sub(existing.at) } }],
+        label: "move the existing via".into() };
+    mail.push(stitch(Ticket(1)));
+    let waiting = engine.step(mail.take(), &mut |_| {});
+    assert!(waiting.waiting && waiting.outcomes.is_empty() && !waiting.fills.is_empty());
+    mail.push(move_via(Ticket(2)));
+    let moved = engine.step(mail.take(), &mut |_| {});
+    assert!(matches!(moved.outcomes.as_slice(), [(Ticket(2), Outcome::Done { .. })]));
+    assert!(moved.waiting && !moved.fills.is_empty(), "the move applied while the pour still owed a refill");
+    let moved_board = engine.design().unit(board.unit).unwrap().board.clone().unwrap();
+    assert_eq!(moved_board.vias.iter().find(|v| v.id == existing.id).unwrap().at, later_at);
+    assert_eq!(moved_board.vias.len(), board.vias.len());
+    let expected = planned_sites(engine.design());
+    assert!(!expected.contains(&sites[0]), "moving the existing via blocks the old first site");
+    for job in waiting.fills { mail.result(job.run()); }
+    let stale = engine.step(mail.take(), &mut |_| {});
+    assert!(stale.waiting && stale.outcomes.is_empty() && stale.fills.is_empty(), "the old fill cannot release the stitch");
+    for job in moved.fills { mail.result(job.run()); }
+    let step = engine.step(mail.take(), &mut |_| {});
+    assert_eq!(*notices.lock().unwrap(), [(board.unit, action.name, true), (board.unit, action.name, false)]);
+    let snap = engine.snapshot();
+    let stitched = snap.design.unit(board.unit).unwrap().board.as_ref().unwrap();
+    let added = &stitched.vias[board.vias.len()..];
+    assert!(!added.is_empty(), "the two-sided fixture pour accepts sites: {:?}", step.rejected);
+    for via in added {
+        assert_eq!((via.net, via.pad, via.drill), (ground, 800_000, 400_000));
+        assert_eq!((via.at.x % 5_000_000, via.at.y % 5_000_000), (0, 0));
+        assert_eq!(via.origin, fab_elec_board::Origin::Authored);
+    }
+    assert_eq!(added.iter().map(|v| v.at).collect::<Vec<_>>(), expected, "the stitch used the moved board and its exact fills");
+    assert_eq!(stitched.vias.iter().find(|v| v.id == existing.id).unwrap().at, later_at);
+    assert!(matches!(step.outcomes.as_slice(), [(Ticket(1), Outcome::Done { label, .. })]
+        if label == &format!("Stitch GND: {} vias", expected.len())));
+    assert!(engine.step(mail.take(), &mut |_| {}).outcomes.is_empty(), "the catalog call answers exactly once");
+    let written = fab_elec_lang::evaluate(engine.docs().unwrap().sources(), &fab_elec_lang::std_libs()).unwrap();
+    let reloaded = written.design.unit(board.unit).unwrap().board.as_ref().unwrap();
+    assert_eq!(reloaded.vias.iter().map(|v| (v.at, v.drill, v.pad, v.net)).collect::<Vec<_>>(),
+        stitched.vias.iter().map(|v| (v.at, v.drill, v.pad, v.net)).collect::<Vec<_>>());
+    mail.push(Cmd::Undo);
+    engine.step(mail.take(), &mut |_| {});
+    assert_eq!(engine.design().unit(board.unit).unwrap().board.as_ref().unwrap().content_hash(), moved_board.content_hash());
+    mail.push(Cmd::Undo);
+    let restored = engine.step(mail.take(), &mut |_| {});
+    assert_eq!(engine.design().unit(board.unit).unwrap().board.as_ref().unwrap().content_hash(), board.content_hash());
+
+    // Reverse the order in one inbox. Its arriving fills predate the move, so the stitch
+    // must wait for the new pour before deciding whether the first lattice site is free.
+    for fill in restored.fills { mail.result(fill.run()); }
+    mail.push(move_via(Ticket(3)));
+    mail.push(stitch(Ticket(4)));
+    let moved_first = engine.step(mail.take(), &mut |_| {});
+    assert!(matches!(moved_first.outcomes.as_slice(), [(Ticket(3), Outcome::Done { .. })]));
+    assert!(moved_first.waiting && !moved_first.fills.is_empty());
+    for fill in moved_first.fills { mail.result(fill.run()); }
+    let stitched_after = engine.step(mail.take(), &mut |_| {});
+    assert!(matches!(stitched_after.outcomes.as_slice(), [(Ticket(4), Outcome::Done { .. })]));
+    assert!(engine.design().unit(board.unit).unwrap().board.as_ref().unwrap().vias.iter().all(|v| v.at != sites[0]));
+}
+
+#[test]
 fn board_first_load_fills_then_checks_once() {
     let design = ledctl();
     let unit = BoardId(0);

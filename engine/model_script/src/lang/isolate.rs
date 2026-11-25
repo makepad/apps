@@ -224,6 +224,6 @@ pub(super) fn plain(v: &V) -> Result<(), String> {
 impl V {
     /// A record of plain fields, in the order given: what a library function takes as `{k: v ..}`.
     pub fn record(fields: Vec<(&str, V)>) -> V {
-        V::Obj(Arc::new(Obj { ident: 0, part: None, proto: None, fields: fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect(), items: Vec::new(), loc: None }))
+        V::Obj(Arc::new(Obj { ident: 0, part: None, proto: None, fields: fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect(), items: Vec::new(), children: Vec::new(), loc: None }))
     }
 }

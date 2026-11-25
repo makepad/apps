@@ -642,7 +642,7 @@ pub struct Program {
 /// [`ModuleIsolate`] call's result for one), as a solid's own are read: lengths in `unit` per metre,
 /// the same validation and the same errors.
 pub fn read_keepouts(list: &V, unit: f64) -> Result<Vec<Keepout>, Diag> {
-    let holder = Obj { ident: 0, part: None, proto: None, fields: vec![("keepouts".to_string(), list.clone())], items: Vec::new(), loc: None };
+    let holder = Obj { ident: 0, part: None, proto: None, fields: vec![("keepouts".to_string(), list.clone())], items: Vec::new(), children: Vec::new(), loc: None };
     let proto = &protos::PROTOS[0];
     Fields { obj: &holder, proto, unit }.keepouts().map_err(|mut d| {
         d.message = d.message.strip_prefix(&format!("{}: ", proto.name)).map(str::to_string).unwrap_or(d.message);

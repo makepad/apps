@@ -52,6 +52,7 @@ use fab_elec_view::live::views::{changed_lines, EditOrigin, ElecEditor, ElecOuts
 use fab_elec_view::{board_rows, board_texels, part_rows, sheet_rows, sheet_texels, with_flash, DesignSnapshot, ElecLive, ItemStates, SheetIndex, StatesOf, ViewAction, ViewState};
 use fab_elec_view::board::BoardDraws;
 use fab_elec_view::board::tools::Tidying;
+use fab_elec_view::board::view::{FillWaitNotice, StitchPress, StitchDone};
 use fab_elec_view::req_list::{AddRefused, ReqAction};
 use fab_model::eval::Evaluated;
 use fab_model::program::ScriptEnv;
@@ -406,6 +407,7 @@ enum FromEngine {
     /// at once (without fills); the first snapshot follows with the engines' results.
     Loaded { boards: Vec<Arc<Board>> },
     Case(CaseUpdate),
+    FillWait(FillWaitNotice),
     /// The plate scene of the live design asked for as `seq` (the loaded design's is 0).
     /// `committed`: built from a design with no preview in it.
     Scene { seq: u64, scene: Arc<ElecScene>, committed: bool },
@@ -1142,8 +1144,8 @@ struct ActionCall {
     by: By,
     call: Option<u64>,
     bed: u64,
-    /// The board strip waiting for this call, including time in the queue.
-    tidy: Option<BoardId>,
+    /// Where to deliver the engine's outcome once the call leaves the queue.
+    caller: Option<EngineCaller>,
     /// A `fab.elec_text` call's change (its name is [`ELEC_TEXT`]); None for a catalog action.
     text: Option<TextAsk>,
 }
@@ -1173,6 +1175,7 @@ pub struct TextAsk {
 #[derive(Clone, Copy)]
 enum EngineCaller {
     Chat(u64),
+    Stitch(u64),
     Tidy { bed: u64, unit: BoardId },
 }
 
@@ -1493,8 +1496,10 @@ impl ElecHost {
                 }
             }
             // The built-in fabrication profiles a board's `factory("..")` line names (its DRC limits).
+            let fill_tx = tx.clone();
             let engine = Engine::new_held(design, Arc::new(fab_elec_cam::builtin_factories()), steps, logged, "demo".into())
                 .with_app_tools()
+                .with_fill_wait_notice(move |notice| fill_tx.send(FromEngine::FillWait(notice)))
                 .with_mesh_keys(keys)
                 .with_library_keys(library);
             match docs {
@@ -2047,6 +2052,9 @@ impl ElecHost {
                     Request::Quantity(q) => { self.bom_quantity = *q; self.bom_design = None; }
                 }
             }
+            for press in actions.iter().filter_map(|a| a.downcast_ref::<StitchPress>()) {
+                self.queue_action(cx, StitchPress::ACTION, press.args.clone(), By::Person, Some(EngineCaller::Stitch(press.tag)));
+            }
             // Board strip commands run as the person on the pane's board.
             for action in actions.iter().filter_map(|action| action.downcast_ref::<fab_elec_view::board::tools::BoardStripAction>()) {
                 use fab_elec_view::board::tools::BoardStripAction;
@@ -2226,6 +2234,7 @@ impl ElecHost {
                     });
                 }
                 Drained::Host { msg, shown } => match msg {
+                    FromEngine::FillWait(wait) => cx.action(wait),
                     FromEngine::Loaded { boards } => {
                         if !shown {
                             for board in boards {
@@ -2941,17 +2950,19 @@ impl ElecHost {
     fn queue_action(&mut self, cx: &mut Cx, name: &str, args: Vec<(String, String)>, by: By, caller: Option<EngineCaller>) {
         let call = match caller { Some(EngineCaller::Chat(id)) => Some(id), _ => None };
         let Some(def) = fab_elec_design::action::find(name) else {
-            return self.answer(call, Err(format!("no electronics action {name}")));
+            let why = format!("no electronics action {name}");
+            if let Some(EngineCaller::Stitch(tag)) = caller { cx.action(StitchDone { tag, refusal: Some(why.clone()) }); }
+            return self.answer(call, Err(why));
         };
         if let Err(diag) = def.check_args(&args) {
+            if let Some(EngineCaller::Stitch(tag)) = caller { cx.action(StitchDone { tag, refusal: Some(diag.message.clone()) }); }
             return self.refuse_form(cx, call, add_form(name, by, &args), diag.message);
         }
-        let tidy = if let Some(EngineCaller::Tidy { unit, .. }) = caller {
+        if let Some(EngineCaller::Tidy { unit, .. }) = caller {
             if !cx.global::<Tidying>().boards.insert(unit) { return; }
             cx.redraw_all();
-            Some(unit)
-        } else { None };
-        self.held_calls.push_back(ActionCall { name: def.name, args, by, call, bed: self.bed, tidy, text: None });
+        }
+        self.held_calls.push_back(ActionCall { name: def.name, args, by, call, bed: self.bed, caller, text: None });
         self.release_calls(cx);
     }
 
@@ -2961,7 +2972,7 @@ impl ElecHost {
     /// one undo step. It waits behind the calls before it, and the calls after it wait for it.
     /// Cost on the UI: O(1) to hold; the search and the compile run on the pool.
     pub fn run_text(&mut self, cx: &mut Cx, ask: TextAsk, by: By, call: Option<u64>) {
-        self.held_calls.push_back(ActionCall { name: ELEC_TEXT, args: Vec::new(), by, call, bed: self.bed, tidy: None, text: Some(ask) });
+        self.held_calls.push_back(ActionCall { name: ELEC_TEXT, args: Vec::new(), by, call, bed: self.bed, caller: call.map(EngineCaller::Chat), text: Some(ask) });
         self.release_calls(cx);
     }
 
@@ -3077,6 +3088,7 @@ impl ElecHost {
             if self.engine_calls.iter().any(|c| c.name == fab_elec_host::req_actions::REQ_ADD.name) { return; }
             if next.bed != self.bed {
                 let held = self.held_calls.pop_front().expect("a front call");
+                if let Some(EngineCaller::Stitch(tag)) = held.caller { cx.action(StitchDone { tag, refusal: Some("the plate changed before stitching".into()) }); }
                 self.refuse_form(cx, held.call, add_form(held.name, held.by, &held.args), "another plate went on the bed while the call waited: nothing was applied".into());
                 continue;
             }
@@ -3253,10 +3265,7 @@ impl ElecHost {
             let reqs = self.req_before(held.call.is_some() && matches!(held.by, By::Ai { .. }), false);
             let (tx, rx) = std::sync::mpsc::channel();
             self.driver.invoke(held.name.to_string(), held.args, false, held.by, tx);
-            let call = match held.tidy {
-                Some(unit) => Some(EngineCaller::Tidy { bed: held.bed, unit }),
-                None => held.call.map(EngineCaller::Chat),
-            };
+            let call = held.caller;
             self.engine_calls.push(EngineCall { call, name: held.name, rx, text: None, scope: None, before, reqs });
         }
     }
@@ -3544,6 +3553,18 @@ impl ElecHost {
             let EngineCall { call, name, text, scope, before, reqs, .. } = self.engine_calls.remove(at);
             let call = match call {
                 Some(EngineCaller::Chat(id)) => Some(id),
+                Some(EngineCaller::Stitch(tag)) => {
+                    let refusal = match &outcome {
+                        Ok(Outcome::Done { seq, .. }) => {
+                            self.done_seq = self.done_seq.max(*seq);
+                            None
+                        }
+                        Ok(Outcome::Refused(r)) => Some(r.text.clone()),
+                        _ => Some("the board closed before stitching finished".into()),
+                    };
+                    cx.action(StitchDone { tag, refusal });
+                    continue;
+                }
                 Some(EngineCaller::Tidy { bed, unit }) => {
                     if bed == self.bed && cx.global::<Tidying>().boards.remove(&unit) { cx.redraw_all(); }
                     None

@@ -9,6 +9,7 @@ use fab_elec_design::{Design, DesignOp, PartRef, Unit};
 use fab_elec_route::{JobId, PlaceJob, PlaceMode};
 use fab_elec_view::board::plan::{self, Axis, Edge};
 use fab_elec_view::board::tray::placement_op;
+use fab_elec_view::board::view::StitchPress;
 use std::collections::BTreeSet;
 
 const PARTS: FieldDef = FieldDef {
@@ -155,7 +156,52 @@ pub(crate) fn net_length(snap: &fab_elec_view::DesignSnapshot, args: &Args) -> R
     Ok(out)
 }
 
-pub(crate) static ACTIONS: &[ActionDef] = &[ROTATE, FLIP, ALIGN, DISTRIBUTE, PLACE, NET_LENGTH];
+pub(crate) const STITCH: ActionDef = ActionDef {
+    name: StitchPress::ACTION, label: "Stitch pours", group: "Board", risk: Risk::Edit, keys: "",
+    help: "Join overlapping pours of a net with a grid of through vias. Use a zone item id to limit sites to that pour. Existing vias and clearances are respected.",
+    returns: "seq: int  the step it committed
+label: text  the net and number of vias in the undo history",
+    inputs: &[], fields: &[
+        FieldDef { required: true, help: "Board unit name.", ..UNIT },
+        FieldDef { name: "net", kind: FieldKind::Text, required: false, default: "", help: "Net name. Defaults to the zone's net, then the circuit ground." },
+        FieldDef { name: "zone", kind: FieldKind::Int { min: 0, max: u32::MAX as i64 }, required: false, default: "", help: "Zone item id. Omit to stitch all the net's pours." },
+        FieldDef { name: "pitch", kind: FieldKind::Num { unit: "mm" }, required: true, default: "", help: "Grid pitch in millimetres." },
+        FieldDef { name: "pad", kind: FieldKind::Num { unit: "mm" }, required: false, default: "", help: "Via pad diameter in millimetres. Defaults to the net class or board size." },
+        FieldDef { name: "drill", kind: FieldKind::Num { unit: "mm" }, required: false, default: "", help: "Via drill diameter in millimetres. Defaults to the net class or board size." },
+    ],
+};
+
+pub(crate) fn stitch(design: &Design, results: &fab_elec_design::engines::DesignResults,
+    tool: &str, args: &Args) -> Result<Plan, Diag> {
+    check_tool(tool, &STITCH, args)?;
+    let unit = board_unit(design, "unit", arg(args, "unit"))?;
+    let board = unit.board.as_deref().unwrap();
+    let zone = arg(args, "zone").map(|v| v.trim().replace('_', "").parse::<u32>().map(ItemId)
+        .map_err(|_| error("zone", "expected a zone item id"))).transpose()?;
+    let net = match (arg(args, "net"), zone) {
+        (Some(name), _) => board.net(name).ok_or_else(|| error("net", format!("{} has no net {name}", unit.name)))?,
+        (None, Some(id)) => board.zones.iter().find(|z| z.id == id).and_then(|z| z.net)
+            .ok_or_else(|| error("zone", format!("zone {} does not name a pour with a net", id.0)))?,
+        (None, None) => plan::ground_net(design, unit.id).ok_or_else(|| error("net", "name a net or a zone to stitch"))?,
+    };
+    let dimension = |field| -> Result<Option<i32>, Diag> {
+        arg(args, field).map(|text| {
+            let max = f64::from(i32::MAX) / 1e6;
+            let mm = fab_elec_view::board::status::parse_mm(text, 0.0, max)
+                .ok_or_else(|| error(field, "expected a positive length in millimetres"))?;
+            let nm = fab_elec_core::mm(mm);
+            if nm <= 0 { return Err(error(field, "expected a positive length in nanometres")); }
+            Ok(nm)
+        }).transpose()
+    };
+    let fills = results.boards.iter().find(|b| b.unit == unit.id)
+        .ok_or_else(|| error("stitch", format!("the {} pour is refilling: stitch again in a moment", board.nets[net.ix()].name)))?;
+    let edit = plan::stitch(design, unit.id, fills, net, zone, dimension("pitch")?.unwrap(), dimension("pad")?, dimension("drill")?)
+        .map_err(|msg| error("stitch", msg))?;
+    Ok(Plan::Edit(fab_elec_design::Resolved { ops: edit.ops, label: edit.label, place: Vec::new() }))
+}
+
+pub(crate) static ACTIONS: &[ActionDef] = &[ROTATE, FLIP, ALIGN, DISTRIBUTE, PLACE, NET_LENGTH, STITCH];
 
 fn parts<'a>(design: &'a Design, tool: &str, action: &ActionDef, args: &Args) -> Result<(&'a Unit, Vec<CompId>), Diag> {
     check_tool(tool, action, args)?;

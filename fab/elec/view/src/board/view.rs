@@ -218,6 +218,49 @@ fn mean(v: &[f64]) -> f64 {
     }
 }
 
+/// The request tag returns the catalog outcome to the pane that issued it.
+#[derive(Clone, Debug)]
+pub struct StitchPress {
+    pub tag: u64,
+    pub args: Vec<(String, String)>,
+}
+
+impl StitchPress {
+    pub const ACTION: &'static str = "elec.zone.stitch";
+}
+
+#[derive(Clone, Debug)]
+pub struct StitchDone {
+    pub tag: u64,
+    pub refusal: Option<String>,
+}
+
+/// A catalog action started or finished waiting for this board's committed pours.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FillWaitNotice {
+    pub unit: BoardId,
+    pub action: &'static str,
+    pub label: &'static str,
+    pub waiting: bool,
+}
+
+struct PendingStitch {
+    tag: u64,
+    unit: BoardId,
+    net: String,
+    anchor: ChipAnchor,
+    layer: ChipLayer,
+    live: CanvasLive,
+}
+
+impl PendingStitch {
+    fn status(&mut self, cx: &Cx, waiting: bool) {
+        let text = if waiting { format!("waiting for the {} pour to refill", self.net) } else { format!("Stitching {}…", self.net) };
+        self.layer.set(vec![Chip { id: 0, kind: ChipKind::Info, text, anchor: self.anchor, align: [0.0, 0.5] }],
+            cx.seconds_since_app_start());
+    }
+}
+
 /// The Board pane widget (module docs).
 #[derive(Script, ScriptHook, Widget)]
 pub struct BoardPane {
@@ -645,6 +688,8 @@ struct BoardMarquee {
 #[derive(Default)]
 struct PaneState {
     unit: Option<BoardId>,
+    stitch_target: Option<(NetId, Option<ItemId>)>,
+    stitch: Option<PendingStitch>,
     /// Selection labels are resolved only on selection or geometry changes, never per frame.
     selected: Vec<Sel>,
     parts: PartSelection,
@@ -1065,6 +1110,7 @@ impl BoardPane {
         if self.st.selected == selected { return; }
         self.st.selected = selected;
         self.selection_summary();
+        self.sync_stitch_target(cx);
         self.redraw(cx);
     }
 
@@ -1382,6 +1428,7 @@ impl BoardPane {
             BoardDraws::retire(cx, old);
         }
         self.selection_summary();
+        self.sync_stitch_target(cx);
     }
 
     fn layer_shown(&self, l: LayerId) -> bool {
@@ -1938,6 +1985,49 @@ impl BoardPane {
         items.probe_at(at, HIT_RADIUS / self.pane.cam.px_per_unit.max(1e-12)).map(|hit| hit.net)
     }
 
+    fn sync_stitch_target(&mut self, cx: &mut Cx) {
+        let target = self.st.drawn.as_ref().filter(|draw| Some(draw.unit) == self.st.unit).and_then(|draw| {
+            if let [Sel::Item(_, id)] = self.st.selected.as_slice() {
+                if let Some((ItemKind::Zone, i)) = draw.board.locate(*id) {
+                    return draw.board.zones[i].net.map(|net| (net, Some(*id)));
+                }
+            }
+            let net = self.net_at(draw, self.pane.pointer_world()?)?;
+            draw.board.zones.iter().any(|z| z.net == Some(net)).then_some((net, None))
+        });
+        if self.st.stitch_target != target {
+            self.st.stitch_target = target;
+            self.tools.widget(cx, ids!(stitch_options)).set_visible(cx, target.is_some());
+            self.redraw(cx);
+        }
+    }
+
+    fn stitch_pressed(&mut self, cx: &mut Cx) {
+        if self.st.stitch.is_some() { return }
+        let (Some((net, zone)), Some(draw)) = (self.st.stitch_target, self.st.drawn.clone()) else { return };
+        let Some(design) = self.design(cx) else { return };
+        let Some(unit) = design.unit(draw.unit).filter(|unit| Some(unit.id) == self.st.unit) else { return };
+        let Some(network) = draw.board.nets.get(net.ix()) else { return };
+        let pitch = self.tools.widget(cx, ids!(stitch_pitch)).text();
+        let Some(mm) = super::status::parse_mm(&pitch, 0.0, to_mm(Nm::MAX)).filter(|m| fab_elec_core::mm(*m) > 0) else {
+            return self.note(cx, ChipKind::Refused, "enter a positive stitch pitch in millimetres".into(), Vec::new());
+        };
+        let pad = self.via_diameter(cx, unit.id);
+        let drill = self.via_drill(cx, &draw.board, unit.id, Some(net));
+        let mut args = vec![("unit".into(), unit.name.clone()), ("net".into(), network.name.clone()),
+            ("pitch".into(), mm.to_string()), ("pad".into(), to_mm(pad).to_string()), ("drill".into(), to_mm(drill).to_string())];
+        if let Some(id) = zone { args.push(("zone".into(), id.0.to_string())); }
+        self.clear_note(cx);
+        let tag = next_tag();
+        let button = self.tools.widget(cx, ids!(a_stitch)).area().rect(cx);
+        let anchor = ChipAnchor::Screen { at: [self.st.strip_at.pos.x + self.st.strip_at.size.x + 8.0, button.pos.y + button.size.y * 0.5] };
+        let mut pending = PendingStitch { tag, unit: unit.id, net: network.name.clone(), anchor, layer: ChipLayer::default(), live: CanvasLive::off(cx) };
+        pending.status(cx, false);
+        self.st.stitch = Some(pending);
+        self.redraw(cx);
+        cx.action(StitchPress { tag, args });
+    }
+
     /// Pour `net` (else the circuit's ground) over the whole board on the active copper layer: F
     /// with the net under the pointer, the strip's Fill with none. One undo step, or a chip saying
     /// why not.
@@ -2130,8 +2220,12 @@ impl BoardPane {
             }
         }
         let dark = !self.light();
+        let clip = [rect.pos.x as f32, rect.pos.y as f32, (rect.pos.x + rect.size.x) as f32, (rect.pos.y + rect.size.y) as f32];
+        if let Some(stitch) = self.st.stitch.as_mut().filter(|s| Some(s.unit) == self.st.unit) {
+            stitch.layer.draw(cx, &self.pane.cam, clip, Tokens::for_theme(dark), &stitch.live, &mut self.draw_line, &mut self.draw_box, &mut self.draw_text, now);
+            animating |= stitch.layer.animating(now);
+        }
         if let Some(chips) = self.st.chips.as_mut() {
-            let clip = [rect.pos.x as f32, rect.pos.y as f32, (rect.pos.x + rect.size.x) as f32, (rect.pos.y + rect.size.y) as f32];
             chips.layer.draw(cx, &self.pane.cam, clip, Tokens::for_theme(dark), &chips.live, &mut self.draw_line, &mut self.draw_box, &mut self.draw_text, now);
             animating |= chips.layer.animating(now);
         }
@@ -2949,8 +3043,9 @@ impl BoardPane {
     fn fit_strip(&mut self, cx: &mut Cx2d, above: Rect) {
         let mut strip = self.tools.widget(cx, ids!(strip));
         let drawn = strip.area().rect(cx);
-        let column = self.tools.widget(cx, ids!(col_a)).area().rect(cx).size.x;
-        let two = column > 0.0 && drawn.size.x > column * 1.5;
+        let a = self.tools.widget(cx, ids!(col_a)).area().rect(cx);
+        let b = self.tools.widget(cx, ids!(col_b)).area().rect(cx);
+        let two = a.size.x > 0.0 && b.pos.x >= a.pos.x + a.size.x;
         if !two {
             self.st.strip_tall = drawn.size.y;
         }
@@ -3515,6 +3610,22 @@ impl Widget for BoardPane {
         }
         // The method the strip's flyout picked (the host draws the flyout).
         if let Event::Actions(actions) = event {
+            for action in actions {
+                if let Some(wait) = action.downcast_ref::<FillWaitNotice>().filter(|wait| wait.action == StitchPress::ACTION) {
+                    if let Some(stitch) = self.st.stitch.as_mut().filter(|s| s.unit == wait.unit) {
+                        stitch.status(cx, wait.waiting);
+                        self.redraw(cx);
+                    }
+                }
+                if let Some(done) = action.downcast_ref::<StitchDone>() {
+                    if let Some(stitch) = self.st.stitch.take_if(|s| s.tag == done.tag) {
+                        if let Some(why) = done.refusal.as_ref().filter(|_| Some(stitch.unit) == self.st.unit) {
+                            self.note(cx, ChipKind::Refused, why.clone(), Vec::new());
+                        }
+                        self.redraw(cx);
+                    }
+                }
+            }
             for action in actions.iter().filter_map(|a| a.downcast_ref::<BoardStripAction>()) {
                 match action {
                     BoardStripAction::Method(i) => {
@@ -3529,6 +3640,9 @@ impl Widget for BoardPane {
         }
         // The tool strip is over the canvas: its presses, hovers and scrolls are its own.
         let actions = cx.capture_actions(|cx| self.tools.handle_event(cx, event, scope));
+        if self.tools.button(cx, ids!(a_stitch)).clicked(&actions) {
+            self.stitch_pressed(cx);
+        }
         for press in strip_presses(cx, &self.tools, &actions) {
             self.strip_pressed(cx, press);
         }
@@ -3685,6 +3799,9 @@ impl Widget for BoardPane {
         };
         for input in inputs {
             self.input(cx, input);
+        }
+        if matches!(event, Event::MouseMove(_)) {
+            self.sync_stitch_target(cx);
         }
         self.end_marquee(cx);
         // A hovered pour's lit edge follows the pointer (uniforms only).

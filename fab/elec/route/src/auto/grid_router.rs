@@ -13,7 +13,8 @@
 //! have none), then from the whole tree to those, then today's query. An end no search reaches
 //! stays free, and DRC reports it; the net still connects.
 //!
-//! After the first pass, each pass tries every net left `Blocked`, in plan order: a plain
+//! At `Effort::Fast` the job ends after the first pass. At `Effort::Full`, after the first pass,
+//! each pass tries every net left `Blocked`, in plan order: a plain
 //! route first (the board may have changed), then rip its blockers, route it, and reroute the
 //! ripped nets. A net that finds itself blocked only by nets neither attempted nor ripped yet rips
 //! those too and routes on: the attempted net when it meets one blockade after another, and a
@@ -90,6 +91,7 @@ use crate::grid::lift::{lift, Lifted};
 use crate::grid::search::{search_blockers, search_widening, Costs, Query, Rip};
 use crate::grid::{Cell, Grid, GridSpec, ObstacleSource, PlaneId, Probe};
 use crate::problem::{anchor_point, class_track_width, rnet, Autorouter, RNet, RouteProblem, Terminal};
+use crate::request::Effort;
 use crate::progress::{Progress, RetryWhy};
 use crate::solution::{Kept, NetCopper, Reason, RouteSolution, SearchExpansions};
 use crate::solvers;
@@ -162,7 +164,7 @@ impl Autorouter for GridRouter {
         }
         // Cancellation can leave the last planned nets open without an offer.
         r.sol.metrics.work.open_after_first_pass = r.sol.metrics.nets_open;
-        if !progress.cancelled() {
+        if p.effort == Effort::Full && !progress.cancelled() {
             r.rip_up(progress, &mut before);
         }
         r.sol

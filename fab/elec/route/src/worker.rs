@@ -807,7 +807,7 @@ mod tests {
             method: Method::Interactive,
             engine: Engine::Grid,
             style: None,
-            effort: Effort(1),
+            effort: Effort::Full,
             layers: None,
             reroute: false,
         };

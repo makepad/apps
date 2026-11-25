@@ -81,10 +81,10 @@ pub fn route_plan(design: &Design, _docs: Option<&Docs>, tool: &str, args: &[(St
         "organic" => Method::Organic,
         value => return Err(Diag::error(format!("unknown route method `{value}`"), vec![])),
     };
-    let effort = match args.get("effort") {
-        Some(value) => Effort(value.replace('_', "").parse::<u32>()
-            .map_err(|_| Diag::error(format!("invalid effort `{value}`: expected a u32"), vec![]))?),
-        None => Effort::default(),
+    let effort = match args.get("effort").map(|e| e.strip_prefix('@').unwrap_or(e)).unwrap_or("full") {
+        "full" => Effort::Full,
+        "fast" => Effort::Fast,
+        value => return Err(Diag::error(format!("unknown route effort `{value}`: full or fast"), vec![])),
     };
     let reroute = match args.get("reroute").copied() {
         None | Some("false") => false,
@@ -147,8 +147,8 @@ mod tests {
         let part = &unit.circuit.comps[0];
         assert_eq!(route(&design, vec![("parts".into(), part.refdes.clone())]).scope, RouteScope::Parts(vec![part.id]),
             "a refdes becomes its circuit part");
-        let job = route(&design, vec![("method".into(), "organic".into()), ("effort".into(), "3".into())]);
-        assert_eq!((job.method, job.effort), (Method::Organic, Effort(3)), "method and effort are typed");
+        let job = route(&design, vec![("method".into(), "organic".into()), ("effort".into(), "fast".into())]);
+        assert_eq!((job.method, job.effort), (Method::Organic, Effort::Fast), "method and effort are typed");
         assert!(route(&design, vec![("reroute".into(), "true".into())]).reroute, "a re-route is asked by name");
 
         let refused = |tool: &str, args: &[(&str, &str)]| {

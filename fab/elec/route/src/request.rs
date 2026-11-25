@@ -74,15 +74,16 @@ pub enum Engine {
     Named(String),
 }
 
-/// How hard to try: a deterministic number (candidate transactions per open net, via-reduction
-/// retries), never a wall-clock limit (E6 5.4).
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
-pub struct Effort(pub u32);
-
-impl Default for Effort {
-    fn default() -> Self {
-        Effort(4)
-    }
+/// How hard to try: a declared setting that ends at a step of the algorithm, never at a clock
+/// (E6 5.4). `Full` negotiates (rips up and reroutes) until a whole pass opens no fewer nets;
+/// `Fast` routes each net once and stops there: the nets one pass leaves open, with their
+/// blockers, in seconds, for judging a placement that is about to change. A board that routes at
+/// `Full` cannot fail because a caller asked for `Fast`; it shows what is left to negotiate.
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
+pub enum Effort {
+    #[default]
+    Full,
+    Fast,
 }
 
 /// `elec.route`.

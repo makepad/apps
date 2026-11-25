@@ -297,7 +297,7 @@ const WEAVE_SIDES: Field = f("sides", "Sides", Kind::Count, false, 6.0, 32.0, 1.
 
 /// The module's calls that build no part: they answer values (`m.metric`, `m.heat_set`, `m.screw`) or the
 /// part they were given, tagged (`m.link`, `m.optics`, `m.keepouts`).
-pub const VALUE_CALLS: &[&str] = &["metric", "heat_set", "screw", "link", "optics", "keepouts", "edge"];
+pub const VALUE_CALLS: &[&str] = &["metric", "heat_set", "screw", "link", "optics", "keepouts", "host_call", "edge"];
 
 // The two drill operations take the same dimensions. An exact hole also accepts a face.
 macro_rules! hole_fields {

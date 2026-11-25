@@ -541,6 +541,8 @@ fn light_plan(ports, frame, shell, spec) {
 // groups' reasons. A plain extrusion and a block box per channel: O(LEDs) solids, on the evaluator's worker.
 fn light_block(ports, frame, shell, spec) {
     let plan = light_plan(ports, frame, shell, spec)
+    // The host asks light_plan again of a finished arrangement: the call it was made with, less the ports.
+    if (frame.board ?? "") != "" { m.host_call(light_plan, {frame: frame shell: shell spec: spec}, board: frame.board) }
     let adds = []
     let cuts = []
     let pipes = []

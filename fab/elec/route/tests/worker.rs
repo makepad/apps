@@ -532,7 +532,7 @@ fn place_job_brings_parts_onto_legal_spots_and_cancels() {
     let worker = thread::spawn(move || worker.run());
     handle.request(RouteRequest::Base(base.clone())).unwrap();
     let mut job = PlaceJob {
-        job: JobId(1), unit: base.unit, scope: add.iter().map(|p| p.comp).collect(), mode: PlaceMode::Place,
+        job: JobId(1), unit: base.unit, scope: add.iter().map(|p| p.comp).collect(), mode: PlaceMode::Place, held: 0,
         add: add.clone(), circuit: unit.circuit.clone(),
     };
     handle.request(RouteRequest::Place(job.clone())).unwrap();
@@ -608,7 +608,7 @@ fn placing_a_part_again_rips_only_the_copper_it_needs() {
     let worker = thread::spawn(move || worker.run());
     handle.request(RouteRequest::Base(base.clone())).unwrap();
     let job = PlaceJob {
-        job: JobId(1), unit: base.unit, scope: vec![mcu.comp], mode: PlaceMode::Place, add: Vec::new(), circuit: unit.circuit.clone(),
+        job: JobId(1), unit: base.unit, scope: vec![mcu.comp], mode: PlaceMode::Place, held: 0, add: Vec::new(), circuit: unit.circuit.clone(),
     };
     handle.request(RouteRequest::Place(job.clone())).unwrap();
     let (stream, _) = job_stream(&handle, &wakes, job.job);

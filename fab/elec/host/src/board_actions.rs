@@ -9,6 +9,8 @@ use fab_elec_design::{Design, DesignOp, PartRef, Unit};
 use fab_elec_route::{JobId, PlaceJob, PlaceMode};
 use fab_elec_view::board::plan::{self, Axis, Edge};
 use fab_elec_view::board::tray::placement_op;
+use std::cell::LazyCell;
+use std::collections::BTreeSet;
 
 const PARTS: FieldDef = FieldDef {
     name: "parts", kind: FieldKind::Text, required: true, default: "",
@@ -55,16 +57,20 @@ const DISTRIBUTE: ActionDef = ActionDef {
     }, LEGALISE, UNIT],
 };
 
+pub(crate) const PANEL_HELD_REASON: &str = "the panel parts the case is built round stay where they stand; panel: @free places them too";
+
 const PLACE: ActionDef = ActionDef {
     name: "elec.place", label: "Place parts", group: "Board", risk: Risk::Edit, keys: "",
-    help: "Place parts on legal spots; locked parts stay fixed. @legalise moves illegally placed parts to the nearest legal spots. @place is a job that answers when it ends: parts go where their nets and the routing demand pull them, round the parts that stand, and a part with no room goes in the row under the board. A part placed again (its pose changes) takes off the unlocked tracks and vias laid to its old spot, hand-drawn ones included (the answer counts them by part in hand_drawn_removed; one undo brings them back), and the router's copper its new spot collides with; the rest of its nets and locked copper stay: route after placing. Repeated blocks (copies of one block definition, all in scope) are then arranged like one copy, the one that leaves the least overflow, where that leaves no part without room, breaks no near and raises no overflow; conformed has a row per group: its copies, the copy the others follow (like), kept or why not, and the change in overflow and wirelength.",
+    help: "Place parts on legal spots; locked parts stay fixed. @legalise moves illegally placed parts to the nearest legal spots. @place holds the standing panel parts by default and answers when the job ends. The other parts go where their nets and routing demand pull them, and a part with no room goes in the row under the board. A part placed again (its pose changes) takes off the unlocked tracks and vias laid to its old spot, hand-drawn ones included (the answer counts them by part in hand_drawn_removed; one undo brings them back), and the router's copper its new spot collides with; the rest of its nets and locked copper stay: route after placing. Repeated blocks (copies of one block definition) are then arranged like one copy, the one that leaves the least overflow, where that leaves no part without room, breaks no near and raises no overflow; conformed has a row per group: its copies, the copy the others follow (like), kept or why not, and the change in overflow and wirelength.",
     returns: PART_PLACE.returns, inputs: &[],
     fields: &[
-        FieldDef { required: false, help: "Part references or paths, comma-separated. @legalise: empty selects every unlocked part on the board. @place: empty selects the circuit's parts the board does not place yet and those outside its outline; named parts are placed again.", ..PARTS },
+        FieldDef { required: false, help: "Part references or paths, comma-separated. @legalise: empty selects every unlocked part on the board. @place: empty selects the circuit's parts the board does not place yet and those outside its outline; named parts select what to place again, subject to the panel hold.", ..PARTS },
         FieldDef { name: "mode", kind: FieldKind::Choice(&["legalise", "place"]), required: false, default: "legalise",
             help: "legalise: make the current placement legal with the least movement. place: place the parts afresh." },
         FieldDef { name: "all", kind: FieldKind::Bool, required: false, default: "false",
-            help: "@place: place every unlocked part again, and the parts the board does not place yet." },
+            help: "@place: select every unlocked part and bring the parts the board does not place yet. The panel setting applies." },
+        FieldDef { name: "panel", kind: FieldKind::Choice(&["hold", "free"]), required: false, default: "hold",
+            help: "@place: hold keeps the panel parts that stand on the board (those with a body port: keys, pots, jacks, lights, plugs) where they are, since the case is built round them; free places them too." },
         FieldDef { name: "pin", required: false, help: "@legalise: part references or paths to settle first, keeping their spots when legal.", ..PARTS },
         UNIT,
     ],
@@ -108,7 +114,8 @@ pub(crate) fn place(design: &Design, _: Option<&Docs>, tool: &str, args: &Args) 
             Some("true") => true,
             Some(_) => return Err(error("all", "expected true or false")),
         };
-        return place_job(design, unit, ids, all);
+        let hold_panel = arg(args, "panel").is_none_or(|panel| panel.trim().trim_start_matches('@') != "free");
+        return place_job(design, unit, ids, all, hold_panel);
     }
     let (_, pin) = named_parts(std::slice::from_ref(unit), "pin", arg(args, "pin").unwrap_or(""))?;
     legalise_scope(unit, &ids, pin)
@@ -119,10 +126,12 @@ pub(crate) fn place(design: &Design, _: Option<&Docs>, tool: &str, args: &Args) 
 /// and put in the row the tray's own layout gives under the board (`plan::place_unplaced`): where
 /// a part with no room stays. A part the circuit fixes to a spot is brought onto it. Its scope: the parts `named`; with `all`, every part on the board
 /// (the job's problem leaves locked ones fixed); else the parts outside the outline. The brought
-/// parts join the scope unless parts are named and they are not among them.
-/// Cost: O(parts of the unit) and one placement index of the board.
-fn place_job(design: &Design, unit: &Unit, named: Vec<CompId>, all: bool) -> Result<Plan, Diag> {
+/// parts join the scope unless parts are named and they are not among them. By default the panel
+/// parts already standing inside the outline leave the scope before the brought parts join it.
+/// Scope selection costs O(n log n) for n parts and builds at most one placement index.
+fn place_job(design: &Design, unit: &Unit, named: Vec<CompId>, all: bool, hold_panel: bool) -> Result<Plan, Diag> {
     let board = unit.board.as_deref().ok_or_else(|| error("unit", format_args!("{} has no board", unit.name)))?;
+    let named: BTreeSet<_> = named.into_iter().collect();
     let rows = plan::place_unplaced(design, unit.id).map(|(rows, _)| rows).unwrap_or_default();
     let mut add = Vec::with_capacity(rows.len());
     for row in rows {
@@ -135,21 +144,37 @@ fn place_job(design: &Design, unit: &Unit, named: Vec<CompId>, all: bool) -> Res
         part.id = ItemId(board.next_item + add.len() as u32);
         add.push(part);
     }
-    let mut scope: Vec<CompId> = if !named.is_empty() {
+    let outside = LazyCell::new(|| PlacementIndex::new(board, None).outside_outline().into_iter()
+        .map(|(p, _)| p.comp).collect::<BTreeSet<_>>());
+    let mut scope = if !named.is_empty() {
         named
     } else if all {
         board.placed.iter().map(|p| p.comp).collect()
     } else {
-        PlacementIndex::new(board, None).outside_outline().into_iter().map(|(p, _)| p.comp).collect()
+        (*outside).clone()
     };
-    scope.extend(add.iter().map(|p| p.comp).filter(|c| !scope.contains(c)).collect::<Vec<_>>());
+    let mut held = 0;
+    if hold_panel {
+        for part in &board.placed {
+            let panel = unit.circuit.comps.get(part.comp.ix()).and_then(|c| c.part.body.as_ref())
+                .is_some_and(|b| !b.ports.is_empty());
+            if panel && scope.contains(&part.comp) && !outside.contains(&part.comp) {
+                scope.remove(&part.comp);
+                held += 1;
+            }
+        }
+    }
+    scope.extend(add.iter().map(|p| p.comp));
     if scope.is_empty() {
+        if held > 0 {
+            return Err(error("parts", format_args!("panel parts held: {held}. {PANEL_HELD_REASON}")));
+        }
         return Err(error("parts", format_args!(
             "every part of {} is on its board, inside the outline: name parts to place them again, or say all: true", unit.name,
         )));
     }
     Ok(Plan::Job(Job::Place(PlaceJob {
-        job: JobId(0), unit: unit.id, scope, mode: PlaceMode::Place, add, circuit: unit.circuit.clone(),
+        job: JobId(0), unit: unit.id, scope: scope.into_iter().collect(), mode: PlaceMode::Place, held, add, circuit: unit.circuit.clone(),
     })))
 }
 

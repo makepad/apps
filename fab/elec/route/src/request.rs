@@ -125,6 +125,8 @@ pub struct PlaceJob {
     /// The parts to place or legalise, among the board's and `add`'s; empty is every unlocked part.
     pub scope: Vec<CompId>,
     pub mode: PlaceMode,
+    /// Standing panel parts left out of the requested scope.
+    pub held: u32,
     /// Parts of the circuit the board does not place yet, made by the host as the tray's drop
     /// makes them (footprint, pad nets, body band; ids from the base's `next_item` on), each at
     /// its spot in the row under the board: the job places them, and its proposal adds each on the

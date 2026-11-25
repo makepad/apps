@@ -2,8 +2,8 @@
 //! (nothing on the sheet moves); a double-click opens the projected view around it (the reveal),
 //! Escape returns; T/A/F for theme, assembly and fit. The pane owns pan, zoom, hover and semantic
 //! presses.
-//! `item` is a SheetRows row; selection comes from the host's item-state texture
-//! (`electronics/shared/item-state.md`), shared by the sheet and its reveal.
+//! `item` is a SheetRows row. The sheet and reveal use the host's item states
+//! (`electronics/shared/item-state.md`) and preview a held marquee in a pane-local texture.
 //! A host feeds it (`set_design`, `update_design`, `set_live`), or it follows the electronics
 //! host's `ElecLive` on its own (`follow`).
 
@@ -67,12 +67,43 @@ mod paste;
 mod probe_flags;
 use card::{starts_value, Card};
 
+/// A Select press on empty sheet. Once dragged, the band shows the parts its release would
+/// take. Shift adds to the selection at the press, which a cancelled band puts back.
 #[derive(Default)]
 enum Marquee {
     #[default]
     Idle,
     Pressed,
-    Drawing([f64; 4]),
+    Drawing { band: [f64; 4], before: Vec<(u32, String)>, states: Option<crate::ItemStates> },
+}
+
+impl Marquee {
+    /// Look up the unit's sheet index and build the held band's item states. Per move,
+    /// `sheet_texels` takes O(selected + findings' row work + lit log lit), including net scans
+    /// for findings on nets. The write is O(old lit + new lit), plus any storage growth.
+    fn preview(&mut self, cx: &mut Cx, unit: &Unit, parts: &[(u32, String)]) {
+        let Self::Drawing { states, .. } = self else { return };
+        let Some((index, violations)) = cx.get_global_ref::<ElecLive>().and_then(|live| {
+            let sheet = live.snap.of(&live.snap.sheets, unit.id)?;
+            Some((&sheet.value, &live.snap.violations.value))
+        }) else {
+            if let Some(mut old) = states.take() { old.release(cx); }
+            return;
+        };
+        let selected = parts.iter().map(|(node, _)| Sel::Comp(CompRef { board: unit.id, comp: CompId(*node) })).collect();
+        // The band replaces the old focus and a group publishes no emphasis. Outside-edit flashes
+        // are transient. Circuit findings keep their ordinary rows throughout the drag.
+        let view = crate::ViewState { selected, emphasis: Vec::new() };
+        let rows = crate::states::sheet_texels(unit.id, &unit.circuit, unit.board.as_deref(), &index.rows, violations, &view);
+        states.get_or_insert_with(crate::ItemStates::new).write(index.count as usize, rows);
+    }
+
+    /// End the press, release its local texture and return the selection from before the preview.
+    fn finish(&mut self, cx: &mut Cx) -> Option<Vec<(u32, String)>> {
+        let Self::Drawing { before, states, .. } = std::mem::take(self) else { return None };
+        if let Some(mut states) = states { states.release(cx); }
+        Some(before)
+    }
 }
 
 /// Give pin-line presses an item key even where ordinary scene picking sees empty canvas.
@@ -827,6 +858,7 @@ impl ExplorerView {
     /// The holder calls this before dropping the view because Drop has no Cx.
     /// Calling it twice is harmless.
     pub fn release(&mut self, cx: &mut Cx) {
+        let _ = self.marquee.finish(cx);
         if let Some(cmd) = self.live_press.up() { cx.action(SimAction::Cmd(cmd)); }
         if let Some(mut states) = self.press_states.take() { states.release(cx); }
         self.press_from = None;
@@ -865,6 +897,8 @@ impl ExplorerView {
             self.selected.clear();
             self.card = None;
             self.card_press = None;
+        } else {
+            self.end_marquee(cx);
         }
         // Before the first layout: the layout keeps clear the boxes this font's texts cover.
         super::font_metrics::measure_once(cx, &mut self.draw_text);
@@ -913,7 +947,6 @@ impl ExplorerView {
         self.pending_reveal = None;
         self.fit_after_home = false;
         self.pane = CanvasPane::with_max_ppu(SHEET_MAX_PPU);
-        self.marquee = Marquee::Idle;
         self.scene = Scene::default();
         self.legible = 1.0;
         self.legible_pending = true;
@@ -2381,15 +2414,26 @@ impl ExplorerView {
         ByPath::new(&unit.circuit).find(picked.comp.ix(), self.drawn_path(picked)?).map(|n| n as u32)
     }
 
-    /// Select the visible bodies wholly inside the released band. O(parts), including a
-    /// path index if a newer circuit is waiting for layout. Shift keeps the old pick order.
-    fn finish_marquee(&mut self, cx: &mut Cx, rect: [f64; 4], shift: bool) {
-        if self.dirty { return; }
-        let Some(unit) = self.design.as_ref().and_then(|d| d.units.get(self.unit)) else { return };
+    /// The held band shows the visible bodies wholly inside it. Each move and the release scan
+    /// the sheet and reveal's parts for visible bodies, plus the starting selection with Shift.
+    /// `ByPath` builds an O(circuit parts) index only on the first index/path mismatch in that scan.
+    /// Only a release whose selection differs from the press publishes it to the other views.
+    fn marquee(&mut self, cx: &mut Cx, rect: [f64; 4], done: bool, shift: bool) {
+        if matches!(self.marquee, Marquee::Pressed) {
+            self.clear_note();
+            self.marquee = Marquee::Drawing { band: rect, before: self.selected.clone(), states: None };
+        }
+        let Marquee::Drawing { band, before, .. } = &mut self.marquee else { return };
+        *band = rect;
+        let unit = self.design.as_ref().and_then(|d| d.units.get(self.unit));
+        let Some(unit) = unit.filter(|_| !self.dirty) else {
+            if done { self.end_marquee(cx); }
+            return;
+        };
+        let mut selected = if shift { before.clone() } else { Vec::new() };
         let cam = &self.pane.cam;
         let band = cam.rect_to_screen(rect);
         let items = ExplorerItems { sheet: &self.scene, reveal: self.reveal.as_ref(), cam, now: cx.seconds_since_app_start() };
-        let mut selected = if shift { self.selected.clone() } else { Vec::new() };
         let mut seen: std::collections::HashSet<_> = selected.iter().map(|(n, _)| *n).collect();
         let mut paths = ByPath::new(&unit.circuit);
         for item in items.nodes(cam) {
@@ -2399,7 +2443,19 @@ impl ExplorerView {
             let Some(n) = paths.find(picked.comp.ix(), path) else { continue };
             if seen.insert(n as u32) { selected.push((n as u32, path.to_owned())); }
         }
-        self.select_parts(cx, selected);
+        if !done && !self.pinned { self.marquee.preview(cx, unit, &selected); }
+        self.set_selection(cx, selected);
+        if done && self.marquee.finish(cx).is_some_and(|before| self.selected != before) {
+            self.publish_selection(cx);
+        }
+    }
+
+    /// A press ended without committing its band. Restore the pick order from the press locally.
+    fn end_marquee(&mut self, cx: &mut Cx) {
+        if let Some(before) = self.marquee.finish(cx) {
+            self.set_selection(cx, before);
+            self.draw_bg.redraw(cx);
+        }
     }
 
     /// Resolve the pointer once per edit. Q arms its tool when the hit misses both pins and wire ends.
@@ -2576,7 +2632,7 @@ impl ExplorerView {
     fn set_armed(&mut self, cx: &mut Cx, armed: Armed<CircuitTool>) {
         if self.armed.tool != armed.tool || armed.tool == CircuitTool::Select { self.cancel_click(cx); }
         if self.armed != armed {
-            self.marquee = Marquee::Idle;
+            self.end_marquee(cx);
             log!("fab.circuit: tool {:?}{}", armed.tool, if armed.kept { " (kept)" } else { "" });
             self.armed = armed;
             self.draw_bg.redraw(cx);
@@ -3026,15 +3082,7 @@ impl ExplorerView {
                     None => self.drag.release_pinned(now),
                 }
             }
-            CanvasInput::Marquee { rect, done, shift } if !matches!(self.marquee, Marquee::Idle) => {
-                if matches!(self.marquee, Marquee::Pressed) { self.clear_note(); }
-                if done {
-                    self.marquee = Marquee::Idle;
-                    self.finish_marquee(cx, rect, shift);
-                } else {
-                    self.marquee = Marquee::Drawing(rect);
-                }
-            }
+            CanvasInput::Marquee { rect, done, shift } if !matches!(self.marquee, Marquee::Idle) => self.marquee(cx, rect, done, shift),
             CanvasInput::DragStart { key, from, at } => {
                 if self.holding() {
                     if let Some(gesture) = &mut self.gesture { gesture.defer(from); }
@@ -3654,9 +3702,11 @@ impl Widget for ExplorerView {
             None => inputs.iter().any(|input| matches!(input, CanvasInput::Press { key: Sel::Comp(_), down: true })),
         };
         if press {
-            self.marquee = if empty.get() { Marquee::Pressed } else { Marquee::Idle };
+            let pin = items.pin.get();
+            self.end_marquee(cx);
+            if empty.get() { self.marquee = Marquee::Pressed; }
             self.wire_click = original;
-            if let Some(from) = items.pin.get() {
+            if let Some(from) = pin {
                 if matches!(self.armed.tool, CircuitTool::Select | CircuitTool::Wire)
                     && !toggle_part && !self.field_open() && self.carry_armed.is_none() && self.scrub.is_none() {
                     self.begin_wire(cx, from, from);
@@ -3700,8 +3750,7 @@ impl Widget for ExplorerView {
             || matches!(event, Event::KeyDown(key) if key.key_code == KeyCode::Escape)
             || matches!(event, Event::TouchUpdate(e) if e.touches.iter().any(|t| t.state == TouchState::Cancel)));
         if interrupted && !matches!(self.marquee, Marquee::Idle) {
-            self.marquee = Marquee::Idle;
-            self.draw_bg.redraw(cx);
+            self.end_marquee(cx);
             return;
         }
         if interrupted && self.drag.click_to_drop() {
@@ -3720,7 +3769,7 @@ impl Widget for ExplorerView {
             }
             self.input(cx, input);
         }
-        if pressed && !self.pane.pressed() { self.marquee = Marquee::Idle; }
+        if pressed && !self.pane.pressed() { self.end_marquee(cx); }
         // A flying value changes bounds even when its hovered identity is unchanged.
         self.hover_value_box = self.state.hover.and_then(|item| self.value_box(item, now));
         // The pane has set its cursor. Hover resolves once and never previews or lays out (V3).
@@ -3975,7 +4024,10 @@ impl Widget for ExplorerView {
             self.erc_marks.set(1, Vec::new());
         }
         if let Some(items) = self.followed_items(cx) {
-            live.items = items;
+            live.items = match &mut self.marquee {
+                Marquee::Drawing { states: Some(states), .. } => states.texture(cx),
+                _ => items,
+            };
             live.items_on = true;
         }
         let sheet_uniforms = CanvasUniforms {
@@ -4045,7 +4097,7 @@ impl Widget for ExplorerView {
         };
         pin_uniforms.with(tokens, |u| self.drag_pins.draw(cx, &mut self.draw_pin.draw_vars, u, &live));
         self.draw_flag_labels(cx, rect);
-        if let Marquee::Drawing(band) = self.marquee {
+        if let Marquee::Drawing { band, .. } = self.marquee {
             let [r, g, b, a] = tokens.selection;
             self.draw_marquee.color = vec4(r, g, b, a);
             let mut band = self.pane.cam.rect_to_screen(band);

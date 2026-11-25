@@ -13,6 +13,10 @@
 //! clears the selection. Then the control: a double-click on the same part reveals it and the
 //! parts move, so the first check could see a move.
 //!
+//! A drag must show what its drop will take. An agent dragging a band over a row of parts in a
+//! hidden Fab window saw nothing selected. Hold the band to read its selection, cancel it with
+//! Escape, then release the same band and compare its selection with the held one.
+//!
 //! Then the 3D view rings what the other views select and selects what it is clicked on (user,
 //! 11-18: "cross-select with Circuit/Board"): in Board + 3D the device view's recording must name
 //! the resistor the schematic still has selected, and after a click on another part in the board,
@@ -170,7 +174,50 @@ fn a_click_selects_a_part_in_place_and_its_value_is_typed_in_the_card() {
 
         // Escape clears the selection.
         app.press_key(KeyCode::Escape);
-        wait_until(&app, "the selection cleared", || !schematic(&app).contains("selected"));
+        let mut cleared = String::new();
+        wait_until(&app, "the selection cleared", || {
+            cleared = schematic(&app);
+            !cleared.is_empty() && !cleared.contains("selected")
+        });
+
+        // Start on empty sheet above and left of the parts, clear of the strip down the left.
+        let bodies = settled(&app);
+        let panel = app.locator(schematic_panel()).snapshot().bounds;
+        let strip = app.locator(Selector::role(Role::Toolbar).name("Circuit tools")).snapshot().bounds;
+        let (mut left, mut top) = (panel.x + panel.w, panel.y + panel.h);
+        let (mut right, mut bottom) = (panel.x, panel.y);
+        for part in bodies.values() {
+            let (x, y) = part.bounds.center();
+            left = left.min(x);
+            top = top.min(y);
+            right = right.max(x);
+            bottom = bottom.max(y);
+        }
+        let x = (left - 60.0).max(strip.x + strip.w + 2.0).max(panel.x + 2.0);
+        let y = (top - 60.0).max(panel.y + 2.0);
+        let end_x = (right + 60.0).min(panel.x + panel.w - 2.0);
+        let end_y = (bottom + 60.0).min(panel.y + panel.h - 2.0);
+        assert!(x < left && y < top && end_x > right && end_y > bottom,
+            "the sheet has room for a band around the visible parts: panel {panel:?}, strip {strip:?}");
+        let hold_band = || {
+            let mut drag = app.press_at(f64::from(x), f64::from(y));
+            drag.move_by(f64::from(end_x - x), f64::from(end_y - y));
+            drag
+        };
+        let drag = hold_band();
+        let mut held = String::new();
+        wait_until(&app, "a held band shows what it takes before the release", || {
+            held = schematic(&app);
+            held.contains(" selected")
+        });
+        app.press_key(KeyCode::Escape);
+        drag.release();
+        wait_until(&app, "Escape puts the selection from the press back", || schematic(&app) == cleared);
+
+        hold_band().release();
+        wait_until(&app, "the released band takes what the held band showed", || schematic(&app) == held);
+        app.press_key(KeyCode::Escape);
+        wait_until(&app, "Escape clears the released band's selection", || schematic(&app) == cleared);
 
         // The control: a double-click reveals the part, and then the parts do move.
         let start = places(&settled(&app));

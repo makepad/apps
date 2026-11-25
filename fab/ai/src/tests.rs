@@ -2251,6 +2251,73 @@ fn the_guides_bolt_and_nut_builds_clean_and_checks_its_fit() {
     assert!(!r.ok && r.text.contains("M8"), "{}", r.text);
 }
 
+#[test]
+fn fit_seats_a_print_pose_lid_and_measures_each_side_of_its_lip() {
+    use makepad_csg_math::Vec3d;
+
+    let parts = r#"
+let outer = m.box({size: [20mm 10mm 14mm] at: [0 5mm 0]})
+let cavity = m.box({size: [17.6mm 10mm 11.6mm] at: [0 6.2mm 0]})
+let tray = m.subtract(outer, cavity)
+let plate = m.box({size: [20mm 2mm 14mm] at: [30mm 1mm 0]})
+let lip_outer = m.box({size: [17.2mm 3mm 11.2mm] at: [30mm 2.5mm 0]})
+let lip_inner = m.box({size: [14.8mm 5mm 8.8mm] at: [30mm 2.5mm 0]})
+let lip = m.subtract(lip_outer, lip_inner)
+let lid = m.union(plate, lip)
+object(tray)
+object(lid)
+"#;
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    s.model = FabModel::with_script("Case", "case.cad.splash", &format!("{PRELUDE}{parts}"));
+    s.rebuild().expect("the mesh box and upside-down lid should build");
+    let mut measure = |b: &str, at: &str, extra: &str| {
+        let req = format!(r#"{{"what":"fit","a":"case/tray","b":"case/{b}","a_at":{at},"b_at":[30,2,6.5]{extra}}}"#);
+        s.call("measure", &args(&req), None)
+    };
+    let fit = measure("lid", "[9.4,10,0]", "");
+    assert!(fit.ok, "the two seating-face picks should fit: {}", fit.text);
+    let value = makepad_script::syntax::parse_value(&fit.text).expect("the fit reply should be Splash");
+    let field = |k| &value.field(k).expect("missing fitted measurement").value;
+    assert_eq!(field("seat").ident(), Some("true"), "the lid should seat on the rim");
+    assert_eq!(field("overlap_mm3").number(), Some(0.0), "the seated lid should have zero overlap");
+    assert!(value.field("overlap_bounds").is_none(), "a clean seat should have no interference bounds");
+    let pose = field("pose");
+    assert_eq!(pose.field("angle").unwrap().value.number(), Some(180.0), "the upside-down lid needs a half turn");
+    let axis = pose.field("axis").unwrap().value.items().unwrap();
+    assert_eq!(axis[0].number(), Some(1.0), "the half turn should use the first in-plane model axis, X");
+    let point = |p: &makepad_script::syntax::Node| -> Vec3d {
+        let xyz = p.items().expect("a fit point should have three coordinates");
+        let mm = |i: usize| xyz[i].number().expect("a fit coordinate should be a length") * 1000.0;
+        Vec3d::new(mm(0), mm(1), mm(2))
+    };
+    let movement = point(&pose.field("move").unwrap().value);
+    assert!(movement.distance(Vec3d::new(-30.0, 12.0, 0.0)) < 1e-6, "the move after rotation should align the face centres, got {movement:?}");
+    let rows = field("sides").items().unwrap();
+    assert_eq!(rows.len(), 4, "the rectangular lip should have four measured sides");
+    for side in ["+x", "-x", "+z", "-z"] {
+        let row = rows.iter().find(|r| r.field("side").unwrap().value.string() == Some(side))
+            .unwrap_or_else(|| panic!("missing {side} gap: {}", fit.text));
+        let gap = row.field("gap").unwrap().value.number().unwrap() * 1000.0;
+        assert!((gap - 0.2).abs() < 0.01, "{side} lip gap should be 0.2 mm, got {gap} mm");
+        let delta = point(&row.field("to").unwrap().value) - point(&row.field("from").unwrap().value);
+        let direction = match side { "+x" => Vec3d::X, "-x" => -Vec3d::X, "+z" => Vec3d::Z, _ => -Vec3d::Z };
+        assert!(delta.distance(direction * gap) < 1e-6, "{side} witnesses should span the gap from a to posed b, got {delta:?}");
+    }
+    assert!((field("side_gap").number().unwrap() * 1000.0 - 0.2).abs() < 0.01, "the smallest side gap should be 0.2 mm");
+
+    let turned = measure("lid", "[9.4,10,0]", r#","turn":90"#);
+    assert!(turned.ok, "the quarter turn should return an interference measurement: {}", turned.text);
+    let turned = makepad_script::syntax::parse_value(&turned.text).expect("the interference reply should be Splash");
+    let volume = turned.field("overlap_mm3").unwrap().value.number().unwrap();
+    assert!((volume - 11.52).abs() < 0.01, "four 1.2 × 1.2 × 2 mm wall crossings should overlap, got {volume} mm³");
+    assert!(turned.field("overlap_bounds").is_some(), "interference should locate the overlapping material");
+    assert_eq!(turned.field("seat").unwrap().value.ident(), Some("false"), "the crosswise lid cannot seat");
+    let same = measure("tray", "[9.4,10,0]", "");
+    assert!(!same.ok && same.text.contains("same part"), "fitting a part to itself should explain the refusal: {}", same.text);
+    let far = measure("lid", "[9.4,110,0]", "");
+    assert!(!far.ok && far.text.contains("a_at") && far.text.contains("100.000 mm"), "an off-part pick should say which pick and how far: {}", far.text);
+}
+
 fn mutation(s: &mut Session, tool: &str, id: &str, fields: &str) -> Reply {
     let body = format!("{{\"request_id\":{},\"expected\":{},{fields}}}", quoted(id), quoted(&head(s)));
     s.call(tool, &args(&body), None)

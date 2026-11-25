@@ -212,9 +212,48 @@ fn thread_fit(args: &Value, c: &Compiled, eval: &Evaluator) -> Result<S, String>
     ]))
 }
 
+fn fitted_parts(args: &Value, eval: &mut Evaluator) -> Result<S, String> {
+    let solid = |key| args.get(key).and_then(Value::as_str).ok_or_else(|| format!("'{key}' needs a solid id"));
+    let pick = |key| p3(args.get(key)).ok_or_else(|| format!("'{key}' needs a point on the seating face, [x, y, z] in model mm"));
+    let (a, b) = (solid("a")?, solid("b")?);
+    if a == b { return Err("fit needs two different parts; a and b are the same part".into()); }
+    let (a_at, b_at) = (pick("a_at")?, pick("b_at")?);
+    let turn = args.get("turn").map(|v| num(v).ok_or("'turn' needs a finite angle in degrees")).transpose()?.unwrap_or(0.0);
+    let fit = crate::fit::measure(&eval.object_mesh(a)?, &eval.object_mesh(b)?, a_at, b_at, turn)?;
+
+    // Keep small gaps readable down to the contact tolerance; mm() rounds to hundredths.
+    let length = |x: f64| S::Verbatim(format!("{}mm", (x * 1e9).round() / 1e9 + 0.0));
+    let point = |p: Vec3d| arr([p.x, p.y, p.z].map(length));
+    let direction = |p: Vec3d| arr([p.x, p.y, p.z].map(S::Num));
+    let sides = fit.gaps.iter().enumerate().filter_map(|(i, gap)| {
+        let g = gap.as_ref()?;
+        let dir = fit.directions[i];
+        let axis = dir.dominant_axis();
+        let model_axis = [Vec3d::X, Vec3d::Y, Vec3d::Z][axis];
+        let label = if dir.cross(model_axis).length() < 1e-12 {
+            ["x", "y", "z"][axis]
+        } else if i < 2 { "u" } else { "v" };
+        let sign = if i % 2 == 0 { "+" } else { "-" };
+        Some(obj(vec![("side", s(format!("{sign}{label}"))), ("direction", direction(dir)),
+            ("gap", length(g.distance)), ("from", point(g.a)), ("to", point(g.b))]))
+    });
+    let mut fields = vec![
+        ("seat", flag(fit.seat)),
+        ("overlap_mm3", S::Num(fit.overlap_mm3)),
+        ("side_gap", fit.side_gap.map_or(S::Nil, length)),
+        ("sides", arr(sides)),
+        ("pose", obj(vec![("axis", direction(fit.axis)), ("angle", S::Num(fit.degrees)), ("move", point(fit.translation))])),
+    ];
+    if let Some(bb) = fit.overlap_bounds {
+        fields.push(("overlap_bounds", obj(vec![("min", point(bb.min)), ("max", point(bb.max))])));
+    }
+    Ok(obj(fields))
+}
+
 pub fn measure_tool(args: &Value, c: &Compiled, ev: &Evaluated, eval: &mut Evaluator) -> Result<S, String> {
-    let what = args.get("what").and_then(Value::as_str).ok_or("'what' is missing: size, clearance, distance, wall, angle, edge, faces, thread_fit or mass")?;
+    let what = args.get("what").and_then(Value::as_str).ok_or("'what' is missing: size, clearance, distance, wall, angle, edge, faces, fit, thread_fit or mass")?;
     match what {
+        "fit" => fitted_parts(args, eval),
         "thread_fit" => thread_fit(args, c, eval),
         "size" => {
             let mut rows = Vec::new();
@@ -307,7 +346,7 @@ pub fn measure_tool(args: &Value, c: &Compiled, ev: &Evaluated, eval: &mut Evalu
             let gap = measure::plane_distance([pa.x, pa.y, pa.z], [na.x, na.y, na.z], [pb.x, pb.y, pb.z], [nb.x, nb.y, nb.z]);
             Ok(obj(vec![("distance", r(gap.distance)), ("angle", deg(gap.angle_deg)), ("parallel", flag(gap.parallel)), ("from", v3(pa)), ("to", v3(pb))]))
         }
-        other => Err(format!("unknown measurement '{other}' (size, clearance, distance, wall, angle, edge, faces, thread_fit, mass)")),
+        other => Err(format!("unknown measurement '{other}' (size, clearance, distance, wall, angle, edge, faces, fit, thread_fit, mass)")),
     }
 }
 

@@ -182,7 +182,8 @@ omitted fields unchanged; `name: null` clears the name. Remove shifts later
 indices down. Saved syntax is `measure(points: [[10mm 20mm 0mm] [30mm 20mm 0mm]],
 kind: @distance, name: "Gap A")`; `fab.place` can add that statement too.
 Without `action`, `fab.measure {what: ...}` keeps computing geometry measurements
-in the model frame, as before.
+in the model frame, as before. `fab.measure {what: "fit", a: "case/box", b: "case/lid", a_at: [9.4 10 0], b_at: [30 2 6.5]}` seats b on a using a pick on each mating face in its own model mm.
+Optional `turn` twists b about a’s outward normal in degrees. The reply gives the pose, overlap volume and bounds, side gaps (directions from a to b), and whether the faces seat.
 
 `fab.measure {what: "mass", object}` weighs a part as the job prints it (the filament's
 density, walls, shells and infill): its `grams`, `centre_of_mass`, inertia about that centre,

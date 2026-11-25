@@ -387,25 +387,32 @@ script_mod! {
         draw_bg +: { color: fab.color_editor }
         tools := View{
             width: Fill
-            height: 36
-            flow: Right
-            align: Align{x: 0.0 y: 0.5}
-            padding: Inset{left: 8 right: 8 top: 0 bottom: 0}
+            height: Fit
+            flow: Down
+            padding: Inset{left: 8 right: 8 top: 4 bottom: 4}
             spacing: 2
-            FabTip{ text: "Add a shape or import a model"
-                add := mod.widgets.FabDropdownButton{ a11y: {label: "Add"}
-                    tag: @fab_parts_add
-                    owner: @fab_parts_add
-                    height: 26
-                    label +: { text: "Add" }
+            View{width: Fill height: Fit flow: Right{wrap: true} spacing: 2 align: Align{y: 0.5}
+                FabTip{ text: "Add a shape or import a model"
+                    add := mod.widgets.FabDropdownButton{ a11y: {label: "Add"}
+                        tag: @fab_parts_add
+                        owner: @fab_parts_add
+                        height: 26
+                        label +: { text: "Add" }
+                    }
+                }
+                FabTip{ text: #(keymap::tooltip(Key::FrameAll))
+                    frame := ToolIcon{ a11y: {label: "Frame plate"} draw_icon +: { svg: crate_resource("self://resources/icons/fit.svg") } }
                 }
             }
-            Filler{}
-            FabTip{ text: "Arrange every part on the plate"
-                arrange := ToolIcon{ a11y: {label: "Arrange plate"} draw_icon +: { svg: crate_resource("self://resources/icons/arrange.svg") } }
-            }
-            FabTip{ text: #(keymap::tooltip(Key::FrameAll))
-                frame := ToolIcon{ a11y: {label: "Frame plate"} draw_icon +: { svg: crate_resource("self://resources/icons/fit.svg") } }
+            pack_gap := PropNumberRow{
+                height: 24
+                label +: {text: "Gap"}
+                value +: {num +: {a11y: {label: "Arrange gap"} min: 0.0 max: 0.0 step: 0.5 precision: 1 suffix: " mm"}}
+                trail +: {width: 26
+                    FabTip{ text: "Arrange every part on the plate"
+                        arrange := ToolIcon{ a11y: {label: "Arrange plate"} draw_icon +: { svg: crate_resource("self://resources/icons/arrange.svg") } }
+                    }
+                }
             }
         }
         mod.widgets.FabHr{}
@@ -1173,6 +1180,9 @@ impl Widget for FabPartsPanel {
                 cx.action(ShellAction::OpenDemo("motor_mount".into()));
             }
         }
+        if let Some(gap) = self.view.value_input(cx, ids!(tools.pack_gap.value.num)).ended(actions) {
+            cx.action(PartAction::SetArrangeGap(gap));
+        }
         if self.view.button(cx, ids!(tools.arrange)).clicked(actions) {
             cx.action(PartAction::Arrange);
         }
@@ -1183,6 +1193,7 @@ impl Widget for FabPartsPanel {
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         let Some(state) = scope.data.get::<AppState>() else { return self.view.draw_walk(cx, scope, walk) };
+        self.view.value_input(cx, ids!(tools.pack_gap.value.num)).set_value(cx, state.plate.arrange_gap.unwrap_or(8.0));
         self.sync_tree(state);
         self.order.clear();
         self.order.extend(self.tree.iter().enumerate().filter(|(_, r)| !folded(&self.tree, &self.collapsed, r)).map(|(i, _)| i));

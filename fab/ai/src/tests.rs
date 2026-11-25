@@ -227,6 +227,27 @@ fn place_parts_moves_a_part_as_one_undo_step() {
     assert!(xy_near(b.min, 55.0, 30.0), "the new footprint's turned and scaled min corner must meet its target: {b:?}");
     let project = s.model.project_text();
     assert!(project.lines().any(|l| l.contains("place(\"second\"") && l.contains("at:")) && !project.contains("corner:"), "the new instance must save its derived origin: {project}");
+
+    let h = head(&s);
+    let pack = "arrange(gap: 5mm)\nplace(\"cube\", at: @free)\nplace(\"second\", at: @free)";
+    let r = call(&mut s, "place", &[("request_id", "pack"), ("expected", &h), ("edits", pack)]);
+    assert!(r.ok, "the plate edit must free both instances and set their gap: {}", r.text);
+    let project = s.model.project_text();
+    assert!(project.contains("arrange(gap: 5mm)") && project.lines().filter(|l| l.starts_with("place(")).all(|l| !l.contains("at:")), "the saved plate must specify the gap and free both origins: {project}");
+    // Both instances use the same script, so both unturned, unscaled slots have its X width.
+    let check_gap = |s: &Session, slot_width: f64| {
+        let parts = &s.last.as_ref().unwrap().plate.parts;
+        let (a, b) = (parts[0].bounds().center(), parts[1].bounds().center());
+        assert!((a[1] - b[1]).abs() < 0.01, "the free parts must share a shelf row");
+        let gap = (a[0] - b[0]).abs() - slot_width;
+        assert!((gap - 5.0).abs() < 0.01, "the slots must stay 5 mm apart before placement turns and scales: got {gap} mm");
+    };
+    check_gap(&s, 20.0);
+    let h = head(&s);
+    let edit = "replace(cube, m.box({size: [18mm 4mm 32mm]}))";
+    let r = call(&mut s, "apply", &[("request_id", "resize"), ("expected", &h), ("script", "cube.cad.splash"), ("edits", edit)]);
+    assert!(r.ok, "the shape edit on the packed plate must build: {}", r.text);
+    check_gap(&s, 18.0);
 }
 
 #[test]

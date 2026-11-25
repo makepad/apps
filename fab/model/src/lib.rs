@@ -196,6 +196,8 @@ pub enum Change {
     Place { instance: String, object: String, arg: PlaceArg },
     /// The plate's global print settings: these set, those back to the profile.
     PlateSettings { set: Vec<(String, String)>, reset: Vec<String> },
+    /// Set the gap between shelf slots in mm, or remove the project's override.
+    ArrangeGap(Option<f64>),
     /// The print colour named `name`: set to `set` (added when new; a new name renames it and
     /// what names it), or removed (`None`: parts and paint naming it go back to the first).
     Color { name: String, set: Option<project::ColorDef> },
@@ -377,6 +379,7 @@ fn label_of(changes: &[Change]) -> String {
             format!("{what} {object}")
         }
         Change::PlateSettings { .. } => "plate settings".to_string(),
+        Change::ArrangeGap(_) => "arrange gap".to_string(),
         Change::Color { name, set: Some(_) } => format!("colour {name}"),
         Change::Color { name, set: None } => format!("remove colour {name}"),
         Change::RenameColor { from, to } => format!("rename colour {from} to {to}"),
@@ -984,7 +987,7 @@ impl FabModel {
     /// Evaluate the current project.
     pub fn evaluate(&self, eval: &mut Evaluator, cancelled: Option<&dyn Fn() -> bool>) -> Result<(Compiled, Evaluated), Failure> {
         let c = self.compile()?;
-        eval.evaluate_compiled(c, cancelled)
+        eval.evaluate_compiled(c, self.state.project.arrange_gap, cancelled)
     }
 
     /// The project's text (`.fab.splash`), parameter values written in their scripts' units.
@@ -1013,7 +1016,7 @@ impl FabModel {
         }
         // A selection or a file of placed objects is one undo step, however many parts it has.
         let deletion = changes.iter().all(|c| matches!(c, Change::RemoveInstance { .. } | Change::RemoveScript { .. } | Change::Place { arg: PlaceArg::Show(false), .. }));
-        let placement = changes.iter().all(|c| matches!(c, Change::AddInstance { .. } | Change::Place { .. } | Change::PlateSettings { .. }));
+        let placement = changes.iter().all(|c| matches!(c, Change::AddInstance { .. } | Change::Place { .. } | Change::PlateSettings { .. } | Change::ArrangeGap(_)));
         if changes.len() > MAX_BATCH && !deletion && !placement {
             return Err(ApplyError::Invalid { index: MAX_BATCH, message: format!("at most {MAX_BATCH} changes per batch") });
         }
@@ -1190,6 +1193,7 @@ impl FabModel {
                         }
                     }
                 }
+                Change::ArrangeGap(gap) => state.project.arrange_gap = gap.map(project::checked_arrange_gap).transpose().map_err(invalid)?,
                 Change::PlateSettings { set, reset } => {
                     state.project.settings.retain(|(k, _)| !reset.contains(k) && !set.iter().any(|(s, _)| s == k));
                     for (k, v) in set {
@@ -1452,7 +1456,7 @@ impl FabModel {
         let mut skip: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut lost = Vec::new();
         loop {
-            match eval.evaluate_compiled(c, cancelled) {
+            match eval.evaluate_compiled(c, state.project.arrange_gap, cancelled) {
                 Ok((c, mut ev)) => {
                     ev.lost = lost;
                     return Ok((state, c, ev));
@@ -1531,7 +1535,7 @@ impl FabModel {
         let before: Vec<String> = before_compiled.as_ref().map(|c| parts(c)).unwrap_or_default();
         let (state, c) = self.edited(changes)?;
         let inspected = eval.inspected();
-        let (c, ev) = eval.evaluate_compiled(c, cancelled).map_err(ApplyError::Build)?;
+        let (c, ev) = eval.evaluate_compiled(c, state.project.arrange_gap, cancelled).map_err(ApplyError::Build)?;
         if let Some(f) = refuse(&ev) {
             eval.put_back(inspected);
             return Err(ApplyError::Build(f));
@@ -1604,7 +1608,7 @@ impl FabModel {
                         note(i.name.clone());
                     }
                 }
-                Change::AddInstance { .. } | Change::PlateSettings { .. } | Change::Color { .. } => {}
+                Change::AddInstance { .. } | Change::PlateSettings { .. } | Change::ArrangeGap(_) | Change::Color { .. } => {}
             }
         }
         // An edit that leaves the project as it was is no undo step.
@@ -1656,7 +1660,7 @@ impl FabModel {
             HistoryAction::Redo => self.redo.pop(),
         }
         .ok_or(ApplyError::NoHistory)?;
-        let built = self.compile_state(&step.state).and_then(|c| eval.evaluate_compiled(c, cancelled));
+        let built = self.compile_state(&step.state).and_then(|c| eval.evaluate_compiled(c, step.state.project.arrange_gap, cancelled));
         let (c, ev) = match built {
             Ok(x) => x,
             Err(f) => {

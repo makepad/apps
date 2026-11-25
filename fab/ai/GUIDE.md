@@ -112,6 +112,7 @@ place("bracket", at: [150mm 160mm], name: "Bracket", color: "Orange")
   plate; `object:` can be left out when the instance emits one.
   In `fab.place`, use `center: [200mm 160mm]` for the footprint's centre or `corner: [20mm 30mm]`
   for its front-left (min X, min Y). Give one of `at`, `center` or `corner`. The project saves `at`.
+  `arrange(gap: 5mm)` keeps 5 mm between free parts’ slots through shape edits, measured before placement turns and scales, subject to toolhead clearance. `place("lid", at: @free)` puts a part back in the pack.
   `print: false` keeps the placement, settings and paint on the plate, drawn faint,
   and excludes it from slicing and printing. `print: true` includes it again.
   Each linked placement has its own flag: `place("bracket", link: 1, print: false)`

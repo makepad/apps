@@ -1660,6 +1660,17 @@ pub enum PrinterChoice {
     Virtual(String),
 }
 
+impl PrinterChoice {
+    /// The destination saved in the printer picker and in a committed job.
+    pub fn id(&self) -> Option<String> {
+        match self {
+            Self::Real(name) => Some(format!("printer:{name}")),
+            Self::Virtual(name) => Some(format!("virtual:{name}")),
+            Self::None => None,
+        }
+    }
+}
+
 /// Counts shown on the virtual card. Updated on layout changes so drawing never counts trays.
 #[derive(Clone, Copy, Debug)]
 pub struct VirtualControls {

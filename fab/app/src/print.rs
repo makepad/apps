@@ -24,7 +24,7 @@ use fab_model::eval::Evaluated;
 use fab_plate::machine::{nozzle_name, Clearance, Machine, Nozzle, Rect};
 use fab_plate::Plate;
 use fab::print::colours::{self, Mapping, TrayView};
-use fab::print::jobs::{self, CommittedJob, JobMeta, JobState, SavedState};
+use fab::print::jobs::{self, same_printer, CommittedJob, JobMeta, JobState, SavedState};
 use fab_model::eval::Mapped;
 use fab_printer_link::model::TrayId;
 use makepad_fab_gcode::process::Timeline as TimeModel;
@@ -832,7 +832,10 @@ impl Printing {
         state.profiles.note = "Reading the installed slicer profiles…".into();
         // A simulated printer (a file of status reports) stands in for the configured one.
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(path) = fab_printer_link::sim::sim_path() { self.printer = Some(fab_printer_link::PrinterLink::simulate(path)); }
+        if let Some(path) = fab_printer_link::sim::sim_path() {
+            self.printer = Some(fab_printer_link::PrinterLink::simulate(path));
+            state.links.picked = PrinterChoice::Real("Simulated printer".into());
+        }
         let (wake, rx) = std::sync::mpsc::sync_channel(1);
         let pending = Arc::new(std::sync::Mutex::new(ProfileWork::default()));
         self.profiles_worker = Some(ProfilesWorker { wake, pending: pending.clone() });
@@ -940,7 +943,7 @@ impl Printing {
         match ev {
             PrintEvent::Checked { .. } => false,
             PrintEvent::PrinterConfigs { names, presets, loadout } => {
-                state.links.choices = names.iter().map(|n| (PrinterChoice::Real(n.clone()), n.clone())).collect();
+                state.set_configured_printers(names);
                 state.links.presets = presets.iter().map(|p| (p.name.clone(), p.title.clone())).collect();
                 self.factory = presets.clone();
                 if self.loadout_text.is_none() { self.loadout_text = loadout.clone(); }
@@ -1291,6 +1294,7 @@ impl Printing {
         printer.send(fab_printer_link::Command::Print(fab_printer_link::PrintJob { job, trays: meta.trays.clone(), used: meta.used.clone(), options }));
         if let Some(sent) = state.follow.job_of_mut(&meta.id) {
             sent.state = JobState::Sent;
+            sent.restored = false;
             sent.link_send = link_send;
             state.follow.changed(&meta.id);
         }
@@ -1304,6 +1308,9 @@ impl Printing {
         if self.printer.is_none() { return Err("No printer is linked.".into()); }
         if state.sending.is_some() { return Err("A job is being prepared for the printer.".into()); }
         let meta = state.follow.job_of(id).filter(|j| j.state == JobState::Queued).map(|j| j.meta.clone()).ok_or("This job isn't queued any more.")?;
+        if !meta.for_printer(&state.links.picked) {
+            return Err("Link the printer this job was queued for before starting it.".into());
+        }
         let options = fab_printer_link::PrintOptions { flow_calibration: meta.flow_calibration, timelapse: meta.timelapse, plate_clear: true };
         let snapshot = state.printer.as_ref().ok_or("The printer has not reported yet.")?;
         printer_can_start(snapshot, &options)?;
@@ -1365,9 +1372,7 @@ impl Printing {
             PrinterChoice::None => None,
         };
         self.printer = link;
-        if state.printer.take().is_some() {
-            fab::print::follow::printer_changed(state, Cx::time_now());
-        }
+        fab::print::follow::unlink_printer(state, Cx::time_now());
         state.head_moves.clear();
         state.links.title = state.links.choices.iter().find(|(p, _)| p == choice).map(|(_, title)| title.clone()).unwrap_or_default();
         state.links.picked = choice.clone();
@@ -1519,7 +1524,8 @@ impl Printing {
                         log!("fab print: Start print pressed, {} {}", if queue { "queueing" } else { "packaging" }, sliced.name);
                         state.sending = Some(sliced.name.clone());
                         // Monitor shows this very slice from now on, and follows it.
-                        let meta = Arc::new(job_meta(&sliced, &state.print_options, state.accepted_errors()));
+                        let destination = state.links.picked.clone();
+                        let meta = Arc::new(job_meta(&sliced, &destination, &state.print_options, state.accepted_errors()));
                         if !meta.accepted.is_empty() {
                             log!("fab print: printed anyway: {}", jobs::accepted_line(&meta.accepted));
                         }
@@ -1527,7 +1533,7 @@ impl Printing {
                         state.follow.picked = None;
                         state.follow.closed = false;
                         state.follow.on = true;
-                        self.package(sliced, PackageFor::Printer(ToPrinter { destination: state.links.picked.clone(), options: state.print_options, meta, scripts: self.plate_scripts.clone(), queue }), mechs.to_vec());
+                        self.package(sliced, PackageFor::Printer(ToPrinter { destination, options: state.print_options, meta, scripts: self.plate_scripts.clone(), queue }), mechs.to_vec());
                         state.print_blocked = None;
                     }
                     Err(why) => {
@@ -1541,12 +1547,8 @@ impl Printing {
             PrintAction::LinkPrinter(pick) => {
                 let changed = state.links.picked != *pick || (matches!(pick, PrinterChoice::None) && self.printer.is_some());
                 if changed && !self.link_printer(state, pick) { return false; }
-                let picked = match pick {
-                    // A space is outside the real configuration filename alphabet.
-                    PrinterChoice::None => "printer:No printer".into(),
-                    PrinterChoice::Real(n) => format!("printer:{n}"),
-                    PrinterChoice::Virtual(n) => format!("virtual:{n}"),
-                };
+                // A space is outside the real configuration filename alphabet.
+                let picked = pick.id().unwrap_or_else(|| "printer:No printer".into());
                 if let Some(saved) = self.virtuals.as_mut().filter(|s| s.picked.as_ref() != Some(&picked)) {
                     Arc::make_mut(saved).picked = Some(picked);
                     self.save_virtual(false);
@@ -2451,10 +2453,6 @@ fn defaults_settings() -> PrintSettings {
         process: DEFAULT_PROCESS.into(),
         ..Default::default()
     }
-}
-
-fn same_printer(configured: &str, printer_model: &str) -> bool {
-    makepad_fab_settings::family::of_model(printer_model.trim()).is_some_and(|f| f.same_model(configured, printer_model))
 }
 
 /// The heads the linked printer (configured as `configured`) is watched for: those of the
@@ -3503,10 +3501,11 @@ fn build_preview_of_layers(
 
 /// What Print commits about a slice, besides its package; `accepted`: the printability errors the
 /// person printed it anyway with.
-fn job_meta(sliced: &Sliced, options: &fab_printer_link::PrintOptions, accepted: Vec<jobs::Accepted>) -> JobMeta {
+fn job_meta(sliced: &Sliced, destination: &PrinterChoice, options: &fab_printer_link::PrintOptions, accepted: Vec<jobs::Accepted>) -> JobMeta {
     let (r, created) = (&sliced.settled, jobs::wall_now());
     JobMeta {
         id: JobMeta::new_id(&sliced.name, created),
+        printer: destination.id(),
         name: sliced.name.clone(),
         created,
         planned: sliced.preview.total,
@@ -6522,7 +6521,8 @@ pub(crate) mod slice_bench {
         use fab::print::follow::{place, printer_changed};
         let dir = std::env::temp_dir().join(format!("fab-job-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let meta = job_meta(sliced, &fab_printer_link::PrintOptions::default(), Vec::new());
+        let destination = PrinterChoice::Real("test".into());
+        let meta = job_meta(sliced, &destination, &fab_printer_link::PrintOptions::default(), Vec::new());
         // The app packages a job and previews a package on its workers, never on its UI thread,
         // which this test's thread is (it made the runtime's Cx): a fan-out is refused there.
         fn off_ui<T: Send>(f: impl FnOnce() -> T + Send) -> T {
@@ -6551,6 +6551,7 @@ pub(crate) mod slice_bench {
         // press of Start print. The plate slices on and Monitor doesn't move.
         let (now, wall) = (1000.0, meta.created + 600.0);
         let mut p = PrintState::default();
+        p.links.picked = destination;
         p.follow.jobs_read = true;
         p.follow.monitor = true;
         p.follow.jobs.push(CommittedJob::restored(saved[0].0.clone(), saved[0].1.clone(), now, wall));

@@ -66,18 +66,24 @@ fn row_fit(row: f64, switch: f64, bar: f64, see: f64, gizmo_left: f64) -> (bool,
     (wrap, right + NAV_GAP > gizmo_left)
 }
 
-/// What the render row drew: its width and its bottom (from the primary pane's top), the
-/// switch's width as drawn and with its words (kept from its last draw with words), the view
-/// bar's and See-Through's widths, and the gizmo's left edge from the row's.
+/// The render row's parts as they last drew, none of which a narrower or wider view changes: the
+/// stage's width less the row's, the switch's line top and height, the bar's height, the switch's
+/// width with its words and (once drawn so) with icons, one view toggle's width, the bar's width
+/// less its toggles' and the space between them, See-Through's sliders' width and height with
+/// their gap (once drawn), and the gizmo's left edge from the row's right edge.
 #[derive(Clone, Copy, PartialEq)]
-struct RowSeen {
-    row: f64,
-    bottom: f64,
-    switch: f64,
+struct RowParts {
+    inset: f64,
+    top: f64,
+    line: f64,
+    bar_line: f64,
     words: f64,
-    bar: f64,
-    see: f64,
-    gizmo_left: f64,
+    icons: Option<f64>,
+    toggle: f64,
+    bar_pad: f64,
+    spacing: f64,
+    see: Option<(f64, f64)>,
+    gizmo_right: f64,
 }
 const PANE_LABEL_LEFT: f64 = 56.0;
 const PANE_LABEL_PAD: f64 = 10.0;
@@ -906,9 +912,9 @@ pub struct FabStage {
     menu_feature: Option<String>,
     #[rust]
     draw_keys: StageDrawKeys,
-    /// The render row's sizes and the gizmo's place as they last drew (None before the row shows).
+    /// The render row's parts as they last drew (None before the row shows).
     #[rust]
-    row_seen: Option<RowSeen>,
+    row_parts: Option<RowParts>,
     /// The render switch shows icons for its modes (a row too narrow for their words).
     #[rust]
     row_icons: bool,
@@ -960,29 +966,54 @@ fn bound_panes(own: PaneId) -> impl Iterator<Item = (PaneId, &'static [LiveId])>
 }
 
 impl FabStage {
-    /// The render row and the gizmo as they drew in this pass (their areas hold only after the
-    /// draw); None while the row does not show. Seven lookups, after each draw.
-    fn measure_row(&self, cx: &Cx) -> Option<RowSeen> {
+    /// The view bar's toggles that show: the projection's always, the slice's three in Sliced,
+    /// the board's on a plate with a board. Four lookups.
+    fn toggles_shown(&self, cx: &Cx) -> f64 {
+        let bar = self.view.view(cx, ids!(render_row.view_bar));
+        let shown = [ids!(supports_tip), ids!(travel_tip), ids!(parts_tip), ids!(board_tip)].into_iter().filter(|id| bar.widget(cx, *id).visible()).count();
+        1.0 + shown as f64
+    }
+
+    /// The render row's parts as they drew in this pass (their areas hold only after the draw);
+    /// None while the row does not show. About a dozen lookups, after each draw.
+    fn measure_row(&self, cx: &Cx) -> Option<RowParts> {
         let v = &self.view;
-        let row = v.view(cx, ids!(render_row));
-        if !row.visible() {
+        let row_view = v.view(cx, ids!(render_row));
+        if !row_view.visible() {
             return None;
         }
-        let r = row.area().rect(cx);
+        let row = row_view.area().rect(cx);
+        let line = v.view(cx, ids!(render_row.modes_row)).area().rect(cx);
+        let switch = v.view(cx, ids!(render_row.render_modes)).area().rect(cx);
+        let bar_view = v.view(cx, ids!(render_row.view_bar));
+        let bar = bar_view.area().rect(cx);
         let gizmo = v.widget(cx, ids!(primary.nav.nav_col.gizmo)).area().rect(cx);
-        if r.size.x <= 0.0 || gizmo.size.x <= 0.0 {
+        if row.size.x <= 0.0 || switch.size.x <= 0.0 || bar.size.x <= 0.0 || gizmo.size.x <= 0.0 {
             return None;
         }
-        let see = v.view(cx, ids!(render_row.see_row));
-        let switch = v.view(cx, ids!(render_row.render_modes)).area().rect(cx).size.x;
-        Some(RowSeen {
-            row: r.size.x,
-            bottom: r.pos.y + r.size.y - v.view(cx, ids!(primary)).area().rect(cx).pos.y,
-            switch,
-            words: if self.row_icons { self.row_seen.map_or(switch, |s| s.words) } else { switch },
-            bar: v.view(cx, ids!(render_row.view_bar)).area().rect(cx).size.x,
-            see: if see.visible() { see.area().rect(cx).size.x } else { 0.0 },
-            gizmo_left: gizmo.pos.x - r.pos.x,
+        let toggle = bar_view.widget(cx, ids!(ortho)).area().rect(cx).size.x;
+        let spacing = v.widget(cx, ids!(render_row.view_bar)).borrow::<View>().map_or(0.0, |b| b.layout.spacing);
+        let n = self.toggles_shown(cx);
+        let prev = self.row_parts;
+        let see_view = v.view(cx, ids!(render_row.see_row));
+        let see = if see_view.visible() {
+            let s = see_view.area().rect(cx);
+            Some((s.size.x, s.pos.y + s.size.y - (line.pos.y + line.size.y)))
+        } else {
+            prev.and_then(|p| p.see)
+        };
+        Some(RowParts {
+            inset: v.area().rect(cx).size.x - row.size.x,
+            top: line.pos.y - row.pos.y,
+            line: switch.size.y,
+            bar_line: bar.size.y,
+            words: if self.row_icons { prev.map_or(switch.size.x, |p| p.words) } else { switch.size.x },
+            icons: if self.row_icons { Some(switch.size.x) } else { prev.and_then(|p| p.icons) },
+            toggle,
+            bar_pad: bar.size.x - n * toggle - (n - 1.0) * spacing,
+            spacing,
+            see,
+            gizmo_right: row.pos.x + row.size.x - gizmo.pos.x,
         })
     }
 
@@ -1926,56 +1957,6 @@ impl Widget for FabStage {
             } else {
                 0.0
             };
-            // Outside Mechanics the render row shares the view's top with the gizmo: a row that
-            // would reach the gizmo's column (a narrow view) puts the gizmo under it, and a switch
-            // and view bar that do not fit side by side wrap the bar under the switch. From what
-            // the row last drew ([`Self::measure_row`]). Per draw: three lookups.
-            let mut nav_top = NAV_TOP + strip;
-            let fit = self.row_seen.filter(|_| !mechanics && lead && !held).map(|r| (r, row_fit(r.row, r.switch, r.bar, r.see, r.gizmo_left)));
-            let wrap = fit.is_some_and(|(_, (wrap, _))| wrap);
-            // a switch whose words do not fit the row shows its modes as icons (their names stay
-            // in their tips and labels)
-            let icons = fit.is_some_and(|(r, _)| r.words > r.row - 2.0 * ROW_SIDE);
-            if icons != self.row_icons {
-                self.row_icons = icons;
-                let size = if icons { 16.0 } else { 0.0 };
-                for (id, words) in [(ids!(render_row.rm_normal), "Normal"), (ids!(render_row.rm_slice), "Sliced"), (ids!(render_row.rm_force), "Force")] {
-                    let mut segment = v.widget(cx, id);
-                    let text = if icons { "" } else { words };
-                    script_apply_eval!(cx, segment, { text: #(text) icon_walk +: { width: #(size) height: #(size) } });
-                }
-            }
-            if let Some(mut m) = v.widget(cx, ids!(render_row.modes_row)).borrow_mut::<View>() {
-                // wrapped, the switch and the bar each centred on their own line
-                m.layout.flow = if wrap { Flow::Down } else { Flow::right() };
-                m.layout.align.x = if wrap { 0.5 } else { 0.0 };
-            }
-            if let Some(mut side) = v.widget(cx, ids!(render_row.bar_side)).borrow_mut::<View>() {
-                side.layout.align.x = if wrap { 0.5 } else { 0.0 };
-            }
-            if let Some((r, (_, true))) = fit {
-                nav_top = nav_top.max(r.bottom + NAV_GAP);
-            }
-            let nav = v.widget(cx, ids!(primary.nav));
-            let moved = nav.borrow_mut::<View>().is_some_and(|mut nav| {
-                let moved = (nav.layout.padding.top - nav_top).abs() > 0.25;
-                if moved {
-                    nav.layout.padding.top = nav_top;
-                }
-                moved
-            });
-            if moved {
-                nav.redraw(cx);
-            }
-            let overlay = v.widget(cx, ids!(design_overlay.tool_overlay));
-            let lines_moved = overlay.borrow_mut::<crate::tools::overlay::FabToolOverlay>().is_some_and(|mut o| {
-                let moved = (o.nav_top - nav_top).abs() > 0.25;
-                o.nav_top = nav_top;
-                moved
-            });
-            if lines_moved {
-                overlay.redraw(cx);
-            }
             if mechanics {
                 let tools_top = strip.max(MECH_STRIP_ROW) + MECH_TOOLS_GAP;
                 let left = v.widget(cx, ids!(mechanics_ui.left));
@@ -2049,6 +2030,67 @@ impl Widget for FabStage {
                 if show_board.active(cx) != (board == Some(true)) {
                     show_board.set_active(cx, board == Some(true), Animate::No);
                 }
+            }
+            // Outside Mechanics the render row shares the view's top with the gizmo, placed for
+            // this draw's width before anything shows: a row that would reach the gizmo's column
+            // puts the gizmo under it, a switch and view bar that do not fit side by side wrap the
+            // bar under the switch, and a switch whose words do not fit shows icons. The parts'
+            // sizes are what they last drew ([`Self::measure_row`]); a width changes none of them,
+            // so a drag of the panel's edge places every frame exactly. A part not drawn yet counts
+            // as wide (the gizmo under, the bar wrapped). Per draw: about ten lookups.
+            let mut nav_top = NAV_TOP + strip;
+            let width = cx.peek_walk_turtle(walk).size.x;
+            let place = self.row_parts.filter(|_| !mechanics && lead && !held).map(|p| {
+                let row = width - p.inset;
+                let n = self.toggles_shown(cx);
+                let bar = p.bar_pad + n * p.toggle + (n - 1.0).max(0.0) * p.spacing;
+                let icons = p.words > row - 2.0 * ROW_SIDE;
+                let switch = if icons { p.icons.unwrap_or(p.words) } else { p.words };
+                let see_on = v.view(cx, ids!(render_row.see_row)).visible();
+                let see = if see_on { p.see.map_or((row, p.line), |s| s) } else { (0.0, 0.0) };
+                let (wrap, under) = row_fit(row, switch, bar, see.0, row - p.gizmo_right);
+                let lines = if wrap { p.line + p.bar_line } else { p.line.max(p.bar_line) };
+                (icons, wrap, under.then_some(p.top + lines + see.1))
+            });
+            let (icons, wrap, under) = place.unwrap_or((false, false, None));
+            if icons != self.row_icons {
+                self.row_icons = icons;
+                let size = if icons { 16.0 } else { 0.0 };
+                for (id, words) in [(ids!(render_row.rm_normal), "Normal"), (ids!(render_row.rm_slice), "Sliced"), (ids!(render_row.rm_force), "Force")] {
+                    let mut segment = v.widget(cx, id);
+                    let text = if icons { "" } else { words };
+                    script_apply_eval!(cx, segment, { text: #(text) icon_walk +: { width: #(size) height: #(size) } });
+                }
+            }
+            if let Some(mut m) = v.widget(cx, ids!(render_row.modes_row)).borrow_mut::<View>() {
+                // wrapped, the switch and the bar each centred on their own line
+                m.layout.flow = if wrap { Flow::Down } else { Flow::right() };
+                m.layout.align.x = if wrap { 0.5 } else { 0.0 };
+            }
+            if let Some(mut side) = v.widget(cx, ids!(render_row.bar_side)).borrow_mut::<View>() {
+                side.layout.align.x = if wrap { 0.5 } else { 0.0 };
+            }
+            if let Some(bottom) = under {
+                nav_top = nav_top.max(bottom + NAV_GAP);
+            }
+            // a list not drawn yet in this pass draws with the change in it
+            let nav = v.widget(cx, ids!(primary.nav));
+            let moved = nav.borrow_mut::<View>().is_some_and(|mut nav| {
+                let moved = (nav.layout.padding.top - nav_top).abs() > 0.25;
+                nav.layout.padding.top = nav_top;
+                moved
+            });
+            if moved {
+                nav.redraw(cx);
+            }
+            let overlay = v.widget(cx, ids!(design_overlay.tool_overlay));
+            let moved = overlay.borrow_mut::<crate::tools::overlay::FabToolOverlay>().is_some_and(|mut o| {
+                let moved = (o.nav_top - nav_top).abs() > 0.25;
+                o.nav_top = nav_top;
+                moved
+            });
+            if moved {
+                overlay.redraw(cx);
             }
             let gizmo = (design && state.tool == Tool::Select).then_some(state.ui.gizmo);
             let sculpt_on = gizmo == Some(GizmoMode::Sculpt);
@@ -2331,12 +2373,12 @@ impl Widget for FabStage {
             }
         }
         while self.view.draw_walk(cx, scope, walk).is_step() {}
-        // what the render row and the gizmo drew: the next draw places them by it, and a change
-        // draws once more (the gizmo's column never moves sideways and the switch's words width is
-        // kept while it shows icons, so it settles within two draws)
-        let seen = self.measure_row(cx);
-        if seen.is_some() && seen != self.row_seen {
-            self.row_seen = seen;
+        // the render row's parts as they drew: a part that drew a new size (the first draw, a
+        // mode's toggles, See-Through's sliders, the first icons) draws once more by it; a width
+        // alone changes none of them
+        let parts = self.measure_row(cx);
+        if parts.is_some() && parts != self.row_parts {
+            self.row_parts = parts;
             self.view.redraw(cx);
         }
         DrawStep::done()

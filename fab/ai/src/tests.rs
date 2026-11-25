@@ -308,8 +308,19 @@ fn colors_says_what_the_design_asks_where_its_tray_differs() {
     let grey = [0.53, 0.53, 0.53];
     let mapped = fab_model::eval::Mapped { inks: [("Red".to_string(), grey)].into(), tools: [("Red".to_string(), (2, 0))].into() };
     session.map_colours(std::sync::Arc::new(mapped)).expect("mapped anew");
-    let text = session.call("colors", &Value::Obj(Vec::new()), None).text;
-    assert!(text.contains(&format!("\n  1 {} \"Red\" tool 2 (its tray's filament; the design asks #e73f3f)\n", color_hex(grey))), "{text}");
+    // Each mode's hex is what that view shows; the note names the other colour where it differs.
+    use fab_plate::ColourMode::{Material, Model};
+    let tray = " (its tray's filament; the design asks #e73f3f)".to_string();
+    for (mode, linked, shown, note) in [
+        (Model, false, "#e73f3f".to_string(), String::new()),
+        (Model, true, "#e73f3f".to_string(), format!(" (the design's colour; its tray's filament is {})", color_hex(grey))),
+        (Material, true, color_hex(grey), tray),
+        (Material, false, color_hex(fab_plate::UNMAPPED_RGB), " (no linked tray holds it; the design asks #e73f3f)".to_string()),
+    ] {
+        session.set_colour_view(mode, linked);
+        let text = session.call("colors", &Value::Obj(Vec::new()), None).text;
+        assert!(text.contains(&format!("\n  1 {shown} \"Red\" tool 2{note}\n")), "{mode:?} colours, printer linked {linked}: {text}");
+    }
 }
 
 #[test]

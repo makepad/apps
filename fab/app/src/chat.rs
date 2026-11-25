@@ -180,6 +180,7 @@ mod tests {
         };
         let board = fab_elec_mech::read::ACTIONS[0].name;
         assert!(manifest.tool("board").is_some(), "the board read stays fab.board");
+        assert!(offered("elec_read").iter().any(|name| name == "elec.net.length"), "the board length read reaches the read tool");
         assert!(offered("elec_external").contains(&"elec.price.set".to_string()));
         assert!(offered("elec_export").contains(&"elec.export".to_string()));
         let catalog = fab_elec_design::action::catalog();

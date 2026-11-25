@@ -547,6 +547,11 @@ struct CaseRooms {
 }
 
 impl Engine {
+    /// Read committed board lengths from the same connectivity snapshot used by board checks.
+    pub fn net_length(snap: &DesignSnapshot, args: &[(String, String)]) -> Result<String, fab_elec_core::Diag> {
+        crate::board_actions::net_length(snap, args)
+    }
+
     /// `steps` supplies numbers, including early reservations; `logged` tracks logged entries.
     /// The full results, fills included, computed inline: for tools and tests that need exact
     /// results at once. A host loading a design for a person uses [`Engine::new_held`].

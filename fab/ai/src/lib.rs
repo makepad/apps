@@ -567,7 +567,7 @@ pub fn elec_action_help(def: &ActionDef) -> String {
 /// no registered action (outside the app, which registers them) is left out. O(catalog).
 fn with_elec_tools(mut manifest: ServiceManifest) -> ServiceManifest {
     const INTRO: [(&str, &str); 5] = [
-        ("elec_read", "Read Fab Electronics: the design its editors show and the live bench. Read elec.design.read before an edit: the edit actions name parts by reference (R1) or path (mcu.boot_r). elec.check.list says what ERC and DRC find. After an edit, elec.sim.status with wait: <its seq> answers once the run has it, so a measurement after it reads the new circuit."),
+        ("elec_read", "Read Fab Electronics: the design its editors show and the live bench. Read elec.design.read before an edit: the edit actions name parts by reference (R1) or path (mcu.boot_r). elec.check.list says what ERC and DRC find. elec.net.length gives routed track lengths and pair or group differences against their tolerances. After an edit, elec.sim.status with wait: <its seq> answers once the run has it, so a measurement after it reads the new circuit."),
         ("elec_external", "Propose a dated offline price library entry with its source URL. The person reviews this individual entry in the BOM tab before it is written."),
         ("elec_export", "Write Fab Electronics' fabrication files (Gerber, drill, BOM, placement, the zip) and check each one read back against the board. The person approves the call first, and can change its arguments."),
         ("elec_run", "Drive Fab Electronics' bench as its transport does: play, pause and rate. It never changes the design and makes no undo step."),

@@ -3136,10 +3136,11 @@ impl ElecHost {
                 continue;
             }
             // What the Checks pane shows: the snapshot's findings.
-            if next.name == fab_elec_host::edit_actions::CHECK_LIST.name {
+            if next.name == fab_elec_host::edit_actions::CHECK_LIST.name || next.name == "elec.net.length" {
                 let held = self.held_calls.pop_front().expect("a front call");
                 let snap = snap.clone();
-                self.pool_read(cx, held.call, move || fab_elec_host::edit_actions::check_list(&snap, &held.args).map_err(|diag| diag.message));
+                let read = if held.name == "elec.net.length" { fab_elec_host::Engine::net_length } else { fab_elec_host::edit_actions::check_list };
+                self.pool_read(cx, held.call, move || read(&snap, &held.args).map_err(|diag| diag.message));
                 continue;
             }
             if next.name == price_actions::PRICE_SET.name {

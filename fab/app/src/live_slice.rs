@@ -91,8 +91,10 @@ impl std::fmt::Debug for LiveResult {
 pub struct PrintJob {
     pub gen: u64,
     pub settings: fab::print::PrintSettings,
-    /// The colour of each job tool as Sliced and Print draw it (`print::tool_colours`).
+    /// Print-side spool colours, independent of the viewport.
     pub colours: Vec<[f32; 4]>,
+    pub model_colours: Vec<[f32; 4]>,
+    pub shared_tools: Vec<usize>,
     pub machine: fab_plate::machine::Machine,
     pub name: String,
     /// The plate's printed objects, the beads' part indices.
@@ -110,6 +112,12 @@ pub struct PrintJob {
     /// each with the job tool (0-based) its part prints in: the iron takes that filament's print
     /// temperature.
     pub melts: Vec<(fab::print::PreviewMelt, usize)>,
+}
+
+impl PrintJob {
+    pub fn palettes(&self) -> fab::print::ToolColours {
+        fab::print::ToolColours { material: self.colours.clone(), model: self.model_colours.clone(), shared_tools: self.shared_tools.clone() }
+    }
 }
 
 /// A part slot as the views know it: its content's contours and planned layers.
@@ -581,7 +589,7 @@ struct LiveState {
     insert_issues: Option<(u64, Vec<fab_printability::Issue>)>,
     /// The Print editor's slice in flight: its generation, printer and
     /// filament colours ([`Msg::PrintJob`]), until it is answered.
-    print_job: Option<(u64, fab_plate::machine::Machine, Vec<[f32; 4]>)>,
+    print_job: Option<(u64, fab_plate::machine::Machine, fab::print::ToolColours)>,
     /// What the estimate's preview was last told of the plate ([`Hub::plate`]).
     plate: Option<Arc<PlateShot>>,
     /// The publications' tiles, logged per two-second window ([`publish_tiles`]).
@@ -613,7 +621,7 @@ enum Msg {
     Failed { revision: u64, error: String },
     /// The Print editor asked for the slice `gen` on `machine` with these filament colours: the live
     /// tiles stream to it until it is answered.
-    PrintJob { gen: u64, machine: fab_plate::machine::Machine, colours: Vec<[f32; 4]> },
+    PrintJob { gen: u64, machine: fab_plate::machine::Machine, colours: fab::print::ToolColours },
     /// The Print editor's slice settled ([`settle`]).
     Settled { revision: u64, job: PrintJob, result: Result<Arc<makepad_fab_slice::live::Settled>, String>, seconds: f64 },
     /// Its preview is made ([`Msg::Settled`]), and its beads for the live tiles.
@@ -942,7 +950,7 @@ fn offsets(l: &LiveState) -> Arc<[[f32; 2]]> {
 struct ViewSettings {
     layer_height: f64,
     machine: Option<fab_plate::machine::Machine>,
-    colours: Vec<[f32; 4]>,
+    colours: fab::print::ToolColours,
     /// A test plate's input: its pieces say whose each of the slice's moves are.
     tests: Option<makepad_fab_slice::live::MakeInput>,
     /// The heat-set inserts the job melts in after the print ([`PrintJob::melts`]).
@@ -1736,7 +1744,7 @@ pub fn input_revision(input: &SliceInput) -> Option<u64> {
 
 /// What the live view reads a job's slices with.
 fn view_job(job: &PrintJob) {
-    let view = ViewSettings { layer_height: job.settings.layer_height, machine: Some(job.machine.clone()), colours: job.colours.clone(), tests: job.tests.clone(), melts: job.melts.clone() };
+    let view = ViewSettings { layer_height: job.settings.layer_height, machine: Some(job.machine.clone()), colours: job.palettes(), tests: job.tests.clone(), melts: job.melts.clone() };
     drop(hub().view.set(Arc::new(view)));
 }
 
@@ -1786,7 +1794,7 @@ pub fn settle(job: PrintJob, input: SliceInput) {
     let key = if job.check.is_some() { tag | 1 << 63 } else { tag };
     let print = job.check.is_none();
     if print {
-        h.owner.post(Msg::PrintJob { gen: job.gen, machine: job.machine.clone(), colours: job.colours.clone() });
+        h.owner.post(Msg::PrintJob { gen: job.gen, machine: job.machine.clone(), colours: job.palettes() });
     }
     let new = h.jobs.lock().insert(key, job).is_none();
     if print && new {
@@ -3058,7 +3066,7 @@ fn records_taker(revision: u64, kept: Option<Arc<Estimate>>) -> Option<RecordTak
     let mut timed = Some(crate::print::TimedPreview::new(&machine, tests.is_some(), part_offsets));
     let mut fed = std::time::Duration::ZERO;
     // The view's colours and the plate's objects, read once a preview is made.
-    let mut shown: Option<(Vec<[f32; 4]>, Arc<[String]>)> = None;
+    let mut shown: Option<(fab::print::ToolColours, Arc<[String]>)> = None;
     let taken = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let mut grew = 0;
     Some(Box::new(move |streamed| {
@@ -3463,8 +3471,7 @@ impl LiveSlice {
     /// The plate edits start from (each rebuilt plate); transforms reset to none.
     pub fn set_plate(&self, plate: Arc<Evaluated>, layer_height: f64, _materials: fab_printability::Materials) {
         // The UI is the views' only writer: a test plate's input stays as the last job set it.
-        let nf = plate.plate.parts.iter().map(|p| p.filament as usize).max().unwrap_or(1).max(1);
-        let colours = (0..nf).map(|f| plate.plate.parts.iter().find(|p| p.filament as usize == f + 1).map(|p| p.color).unwrap_or([0.8; 4])).collect();
+        let colours = crate::print::tool_colours(&plate, None);
         let view = ViewSettings { layer_height: layer_height.clamp(0.04, 1.0), machine: Some(plate.machine.clone()), colours, tests: view().tests.clone(), melts: crate::print::melt_steps(&plate.plate) };
         drop(hub().view.set(Arc::new(view)));
         hub().released.store(true, Ordering::Relaxed);
@@ -3915,7 +3922,7 @@ mod tests {
         let machine = fab_plate::machine::Machine::dual_nozzle_350();
         let job_of = {
             let machine = machine.clone();
-            move |gen: u64| PrintJob { gen, settings: fab::print::PrintSettings::default(), colours: vec![[0.8; 4]], machine: machine.clone(), name: "block".into(), objects: Arc::from(["block".to_string()]), check: None, fallback: None, catalog: None, tests: None, melts: Vec::new() }
+            move |gen: u64| PrintJob { gen, settings: fab::print::PrintSettings::default(), colours: vec![[0.8; 4]], model_colours: vec![[0.8; 4]], shared_tools: Vec::new(), machine: machine.clone(), name: "block".into(), objects: Arc::from(["block".to_string()]), check: None, fallback: None, catalog: None, tests: None, melts: Vec::new() }
         };
         let job = Arc::new(job_of(0));
         // The edit's plate (an empty one), and the Print editor's (another).
@@ -4110,7 +4117,7 @@ mod tests {
                 Arc::new(move || input_for(plate_id(&ev), &setup, Arc::new(ev.plate.printable()), ev.machine.clone(), Some(&ev.frames), Some(&ev.fields)))
             };
             let input = SliceInput { plate_id: plate_id(&ev), settings_id: setup.id_for(&ev.plate), parts: ev.plate.parts.len(), make };
-            let job = PrintJob { gen: 0, settings: fab::print::PrintSettings::default(), colours: vec![[0.8; 4]], machine: ev.machine.clone(), name: "lost".into(), objects: Arc::from(["block".to_string()]), check: None, fallback: None, catalog: None, tests: None, melts: Vec::new() };
+            let job = PrintJob { gen: 0, settings: fab::print::PrintSettings::default(), colours: vec![[0.8; 4]], model_colours: vec![[0.8; 4]], shared_tools: Vec::new(), machine: ev.machine.clone(), name: "lost".into(), objects: Arc::from(["block".to_string()]), check: None, fallback: None, catalog: None, tests: None, melts: Vec::new() };
             (input, job)
         };
         let (input, job) = block(2);

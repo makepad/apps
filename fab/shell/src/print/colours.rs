@@ -456,7 +456,7 @@ pub struct Row {
     pub name: String,
     /// Printed parts or paint print in it.
     pub used: bool,
-    /// What it shows (linear RGBA): its override, else its material's colour, else its default.
+    /// The editable model swatch (linear RGBA). Clearing the override restores the design colour.
     pub shown: [f32; 4],
     /// What the design asks for: its override, imported design colour, else palette colour.
     pub design: [f32; 3],
@@ -632,9 +632,9 @@ pub fn mapping_tip(row: &Row, heads: &[String]) -> String {
     if row.used && row.unassigned() {
         return UNASSIGNED_TIP.into();
     }
-    let design = format!("Design colour {}.", hex(row.design));
+    let design = format!("Model colour {}.", hex(row.design));
     if let Some([r, g, b, _]) = row.mismatch {
-        return format!("{design} It prints on a {} spool ({}): the slice and the print show the spool's colour; Normal shows the design colour.", colour_word([r, g, b]), hex([r, g, b]));
+        return format!("{design} It prints on a {} spool ({}).", colour_word([r, g, b]), hex([r, g, b]));
     }
     match (&row.pos, &row.tray) {
         (Some(pos), Some(t)) => {
@@ -733,11 +733,7 @@ pub fn resolve(colors: &[PrintColor], used: &[String], layout: Layout, want: &st
             }
         }
         let material = tray.as_ref().and_then(|t| t.colour);
-        let shown = match (c.rgb, material) {
-            (Some(o), _) => [o[0], o[1], o[2], 1.0],
-            (None, Some(m)) => m,
-            (None, None) => [c.fallback[0], c.fallback[1], c.fallback[2], 1.0],
-        };
+        let shown = [design[0], design[1], design[2], 1.0];
         let mismatch = match (c.rgb.or(c.design), material) {
             (Some(o), Some(m)) if dist(o, [m[0], m[1], m[2]]) > VISIBLE_DIFF => Some(m),
             _ => None,

@@ -63,8 +63,13 @@ pub struct JobMeta {
     /// The filaments it prints with (0-based), and the tray that feeds each slot.
     pub used: Vec<usize>,
     pub trays: Vec<Option<TrayId>>,
-    /// The filament colours its preview draws.
+    /// Print-side colours, including the print colour's fallback for an unknown tray.
     pub colours: Vec<[f32; 4]>,
+    /// Tools whose Material preview shows red in place of their print-side colour.
+    pub unknown_spool_tools: Vec<usize>,
+    /// Empty for a job saved before model palettes.
+    pub model_colours: Vec<[f32; 4]>,
+    pub shared_colour_tools: Vec<usize>,
     /// The plate's object label ids, by part: the G-code names parts by these.
     pub labels: Vec<u32>,
     pub flow_calibration: bool,
@@ -164,15 +169,21 @@ impl JobMeta {
     }
 
     fn text(&self) -> String {
-        let colours = self.colours.iter().map(|c| numbers(c)).collect::<Vec<_>>().join(";");
+        let palette = |v: &[[f32; 4]]| v.iter().map(|c| numbers(c)).collect::<Vec<_>>().join(";");
+        let colours = palette(&self.colours);
+        let model_colours = palette(&self.model_colours);
+        let shared_colour_tools = numbers(&self.shared_colour_tools);
         let trays = self.trays.iter().map(|t| t.map_or("-".to_string(), |t| format!("{}:{}", t.ams, t.slot))).collect::<Vec<_>>().join(",");
         let mut out = format!(
-            "format={FORMAT}\nname={}\ncreated={}\nplanned={}\nprepare={}\nlayers={}\nmax_z={}\ntool_changes={}\nfilament_mm={}\nfilament_g={}\nused={}\ntrays={trays}\ncolours={colours}\nlabels={}\nflow_calibration={}\ntimelapse={}\nhead_offset_x={}\nhead_lift={}\ndual={}\nprinter_model={}\nmachine_preset={}\n",
+            "format={FORMAT}\nname={}\ncreated={}\nplanned={}\nprepare={}\nlayers={}\nmax_z={}\ntool_changes={}\nfilament_mm={}\nfilament_g={}\nused={}\ntrays={trays}\ncolours={colours}\nmodel_colours={model_colours}\nshared_colour_tools={shared_colour_tools}\nlabels={}\nflow_calibration={}\ntimelapse={}\nhead_offset_x={}\nhead_lift={}\ndual={}\nprinter_model={}\nmachine_preset={}\n",
             one_line(&self.name), self.created, self.planned, self.prepare, self.layers, self.max_z, self.tool_changes,
             numbers(&self.filament_mm), numbers(&self.filament_g), numbers(&self.used), numbers(&self.labels),
             self.flow_calibration, self.timelapse, self.head_offset_x, self.head_lift, self.dual,
             one_line(&self.printer_model), one_line(&self.machine_preset),
         );
+        if !self.unknown_spool_tools.is_empty() {
+            out.push_str(&format!("unknown_spool_tools={}\n", numbers(&self.unknown_spool_tools)));
+        }
         if let Some(id) = &self.printer {
             out.push_str(&format!("printer={}\n", one_line(id)));
         }
@@ -218,9 +229,9 @@ impl JobMeta {
             "-" => Some(None),
             t => t.split_once(':').and_then(|(a, s)| Some(Some(TrayId { ams: a.parse().ok()?, slot: s.parse().ok()? }))),
         }).collect::<Option<Vec<_>>>()?;
-        let colours = get("colours")?.split(';').filter(|c| !c.is_empty()).map(|c| {
+        let palette = |text: &str| text.split(';').filter(|c| !c.is_empty()).map(|c| {
             parse_numbers::<f32>(c).and_then(|c| <[f32; 4]>::try_from(c).ok())
-        }).collect::<Option<Vec<_>>>()?;
+        }).collect::<Option<Vec<_>>>();
         Some(JobMeta {
             id: id.to_string(),
             name: get("name")?.to_string(),
@@ -235,7 +246,10 @@ impl JobMeta {
             filament_g: parse_numbers(get("filament_g")?)?,
             used: parse_numbers(get("used")?)?,
             trays,
-            colours,
+            colours: palette(get("colours")?)?,
+            unknown_spool_tools: parse_numbers(get("unknown_spool_tools").unwrap_or(""))?,
+            model_colours: palette(get("model_colours").unwrap_or(""))?,
+            shared_colour_tools: parse_numbers(get("shared_colour_tools").unwrap_or(""))?,
             labels: parse_numbers(get("labels")?)?,
             flow_calibration: get("flow_calibration")? == "true",
             timelapse: get("timelapse")? == "true",
@@ -468,6 +482,7 @@ mod tests {
             id: id.into(), name: "lattice cube".into(), created, planned: 7225.5, prepare: 321.25, layers: 174, max_z: 34.8, tool_changes: 3,
             printer: None,
             filament_mm: vec![1000.5, 0.0], filament_g: vec![3.25, 0.0], used: vec![0], trays: vec![Some(TrayId { ams: 1, slot: 2 }), None],
+            unknown_spool_tools: vec![1], model_colours: vec![[1.0, 0.0, 0.0, 1.0], [0.0, 0.2, 0.0, 1.0]], shared_colour_tools: vec![0],
             colours: vec![[0.5, 0.25, 1.0, 1.0], [0.1, 0.2, 0.3, 1.0]], labels: vec![12, 345], flow_calibration: true, timelapse: false,
             head_offset_x: 26.5, head_lift: 2.25, dual: true, printer_model: "H2D".into(), machine_preset: "a machine".into(), filament_presets: vec!["one, with a comma".into(), "two".into()],
             accepted: vec![Accepted { kind: "floating_island".into(), layer: Some(58), count: 5 }, Accepted { kind: "out_of_reach".into(), layer: None, count: 1 }],
@@ -579,6 +594,21 @@ mod tests {
         let m = meta("a", 100.5);
         let saved = SavedState { state: JobState::Sent, started: Some(100.5), ..Default::default() };
         commit(&dir, &m, &saved, b"the package", &BTreeMap::from([("dir/plate.fab.splash".to_string(), "text".to_string())])).unwrap();
+        let old = m.text().lines().filter(|l| !l.starts_with("model_colours=") && !l.starts_with("shared_colour_tools=") && !l.starts_with("unknown_spool_tools=")).collect::<Vec<_>>().join("\n");
+        let old = JobMeta::parse("old", &old).expect("legacy record");
+        assert!(old.model_colours.is_empty() && old.unknown_spool_tools.is_empty());
+        assert_eq!(old.colours, m.colours);
+        let mut state = crate::AppState::default();
+        state.print.follow.monitor = true;
+        state.print.play.color = super::super::ColorBy::Filament;
+        state.print.follow.jobs.push(CommittedJob { meta: Arc::new(old), ..Default::default() });
+        state.print.follow.picked = Some("old".into());
+        assert_eq!(state.colour_notice().as_deref(), Some("This job was saved before model colours were kept: it shows its spool colours"));
+        state.print.follow.jobs.push(CommittedJob { meta: Arc::new(m.clone()), ..Default::default() });
+        state.print.follow.picked = Some(m.id.clone());
+        assert_eq!(state.colour_notice().as_deref(), Some("1 tool prints several model colours; each shows its first"));
+        state.view.colours = fab_plate::ColourMode::Material;
+        assert!(state.colour_notice().is_none(), "the held job has its own spool colours");
         let all = read_all(&dir);
         assert_eq!(all, vec![(m.clone(), saved)]);
         assert_eq!(read_package(&dir, "a").unwrap(), b"the package");

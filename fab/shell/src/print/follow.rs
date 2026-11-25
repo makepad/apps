@@ -612,7 +612,7 @@ pub(crate) mod tests {
             part_layers: Vec::new(),
             chunks: Vec::new(),
             layers, total: 10.0 + count as f64 * 10.0, grown: None,
-            bounds: [[0.0; 3], [10.0, 0.0, 0.8]], speed_range: [100.0, 100.0], filament_colors: vec![[1.0; 4]],
+            bounds: [[0.0; 3], [10.0, 0.0, 0.8]], speed_range: [100.0, 100.0], colours: super::super::ToolColours { material: vec![[1.0; 4]], model: vec![[1.0; 4]], ..Default::default() },
             roles: Vec::new(), changes: Vec::new(), timeline: Arc::new(Still), summary: Vec::new(), pauses: Vec::new(), melts: Vec::new(), modes: Vec::new(), max_z_rate: 0.0, nonplanar: None,
             ghosts: RetainedInstances::new(PREVIEW_SLOTS, Vec::<f32>::new().into()).unwrap(), filament_use: Vec::new(), purges: 0, purge_seconds: 0.0, prepare_seconds: 10.0, id: 7, part_offsets: Arc::from([]), part_objects: Arc::from([]), tools: Vec::new(),
         })

@@ -3,6 +3,7 @@
 //! this model and use the board's shared placement checks for candidate poses.
 
 mod cluster;
+pub mod congest;
 mod cost;
 mod free;
 mod legal;

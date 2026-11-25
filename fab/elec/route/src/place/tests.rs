@@ -496,3 +496,72 @@ fn check_seed(name: &str, board: &Board, circuit: &fab_elec_circuit::Circuit, pr
     assert!(gaps.iter().all(|g| g.0 <= worst_hand), "{name}: spaced seed: each decoupling capacitor sits no farther from its IC than the hand placement's farthest (or 2 mm): (ours, hand) nm {gaps:?}");
     assert!(!small || near_broken(&spaced).is_empty(), "{name}: spaced seed: every near intent holds: {:?}", near_broken(&spaced));
 }
+
+#[test]
+fn congestion_map_readout() {
+    use super::congest::{congestion, default_cell};
+    use fab_elec_core::Contour;
+
+    let board = board("ledctl");
+    let mut problem = PlaceProblem::new(&board, &[]);
+    let poses: Vec<_> = problem.movables.iter().map(|m| m.start).collect();
+    let cell = default_cell(&board);
+    let map = congestion(&board, &problem, &poses, cell);
+    assert_eq!(map, congestion(&board, &problem, &poses, cell), "a second map must be identical");
+
+    let mut pins = vec![0i64; map.w * map.h];
+    let mut hpwl = 0;
+    for net in problem.nets.iter().filter(|n| n.weight > 0) {
+        let mut bb = BBox::EMPTY;
+        for pin in &net.pins {
+            let p = match *pin {
+                PinRef::Fixed(p) => p,
+                PinRef::Mov(m, pad) => problem.movables[m].pad_at(pad, poses[m]),
+            };
+            let x = ((p.x - map.origin.x) / cell) as usize;
+            let y = ((p.y - map.origin.y) / cell) as usize;
+            pins[y * map.w + x] += 1;
+            bb = bb.with(p);
+        }
+        hpwl += (i128::from(bb.width() + bb.height()) * i128::from(net.weight)
+            / i128::from(PNet::UNIT_WEIGHT)) as i64;
+    }
+    let mut wire = 0;
+    for (i, &count) in pins.iter().enumerate() {
+        let local: i64 = map.wire_in(i).iter().map(|&(_, nm)| nm).sum();
+        wire += local;
+        assert_eq!(map.demand[i] - local, count * i64::from(cell), "each pin costs one cell edge in its own cell {i}");
+    }
+    assert_eq!(wire, hpwl, "wire demand must conserve the original weighted half-perimeters");
+
+    let old_len = problem.nets.len();
+    problem.nets.retain(|n| n.weight != 0);
+    assert!(problem.nets.len() < old_len, "ledctl must exercise a zero-weight zone net");
+    assert_eq!(map, congestion(&board, &problem, &poses, cell), "zero-weight nets must add no wire or pin demand");
+
+    // Ledctl's rectangular outline fills its box. Cut away a cell in its empty lower left
+    // corner and half of its neighbour, retaining the original grid and all hand poses.
+    let mut cut = (*board).clone();
+    let at = map.origin.add(P::new(cell, cell));
+    cut.outline.push(Contour::new(fab_elec_core::Path::new(at)
+        .line(at.add(P::new(2 * cell, 0))).line(at.add(P::new(cell, cell)))
+        .line(at.add(P::new(0, cell)))));
+    // Two overlapping track keepouts together fill the next cell on the front layer.
+    let near = at.add(P::new(2 * cell, 0));
+    for (lo, hi) in [(0, 3 * cell / 4), (cell / 4, cell)] {
+        let id = cut.alloc_id();
+        cut.keepouts.push(fab_elec_board::BoardKeepout {
+            id, area: fab_elec_core::PolySet::rect(BBox::new(near.add(P::new(lo, 0)), near.add(P::new(hi, cell)))),
+            layers: fab_elec_core::LayerSet::one(fab_elec_core::LayerId::F_CU),
+            forbid: fab_elec_parts::Forbid::TRACKS, reason: String::new(), origin: fab_elec_board::Origin::Authored, z: None,
+        });
+    }
+    let outside = congestion(&cut, &problem, &poses, cell);
+    let i = map.w + 1;
+    assert!(map.capacity[i] > 0, "cutout starts in a cell with routing capacity");
+    assert!(map.capacity[i + 2] > 0, "keepouts start in a cell with routing capacity");
+    assert_eq!(2 * outside.capacity[i + 2], map.capacity[i + 2], "overlapping keepouts consume their union on one layer");
+    assert_eq!(outside.capacity[i], 0, "a cell wholly outside the outline has zero capacity");
+    assert!(map.capacity[i+1] > 0 && (2 * outside.capacity[i+1] - map.capacity[i+1]).abs()
+        <= board.stackup.copper().len() as i64, "a diagonal cutout removes half its neighbour's capacity, up to layer rounding");
+}

@@ -27,7 +27,7 @@ pub mod virtual_link;
 
 pub use job::{JobStage, JobStatus, PrintJob, PrintOptions};
 pub use virtual_link::{VirtualSetup, VirtualTray};
-pub use link::{Command, CommandState, ConnectionStatus, PrinterLink, Snapshot};
+pub use link::{published, Command, CommandState, ConnectionStatus, PrinterLink, Snapshot};
 
 /// Why print actions are hidden on this platform.
 pub const UNSUPPORTED_PRINTING: &str = "Printing to this printer isn't supported on Windows yet";

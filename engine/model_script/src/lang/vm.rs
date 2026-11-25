@@ -938,14 +938,15 @@ pub fn evaluate(source: &str, opts: &Options, imports: &[String]) -> Result<Eval
         }
         d
     }));
-    if !errors.is_empty() {
-        return Err(EvalError::Document(errors));
-    }
     // Placed as the runtime's errors are ([`loc_of_ip`]).
-    let warnings = vm.take_warning_records().iter().filter_map(|w| {
+    let warnings: Vec<_> = vm.take_warning_records().iter().filter_map(|w| {
         let loc = w.loc().filter(|loc| loc.file().ends_with(DOC_FILE))?;
         Some(Diag { line: loc.line().max(1), col: loc.col() + 1, message: w.message().to_string() })
     }).collect();
+    if !errors.is_empty() {
+        errors.extend(warnings.into_iter().filter(Diag::is_array_minus_warning));
+        return Err(EvalError::Document(errors));
+    }
     let bx = vm.bx;
     Ok(Evaluated { host, bx: Some(bx), warnings, ctx, instructions })
 }

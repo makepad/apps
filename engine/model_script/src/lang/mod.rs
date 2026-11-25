@@ -81,6 +81,18 @@ pub struct Diag {
     pub message: String,
 }
 
+impl Diag {
+    fn is_array_minus_warning(&self) -> bool {
+        self.message.starts_with('`') && self.message.contains("` inside [ ] reads as one value, ")
+    }
+
+    fn is_list_size_mismatch(&self) -> bool {
+        let Some((_, sizes)) = self.message.split_once("' must be ") else { return false };
+        let Some((expected, actual)) = sizes.split_once(" numbers [..], not a list of ") else { return false };
+        expected.parse::<usize>().is_ok() && actual.parse::<usize>().is_ok()
+    }
+}
+
 impl std::fmt::Display for Diag {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "{}:{}: {}", self.line, self.col, self.message)
@@ -725,6 +737,22 @@ fn lower_program(mut ev: vm::Evaluated, opts: &Options, names: Arc<Names>, skip:
             return Err(errors);
         }
         Ok((l.graph, l.material_filaments, l.solids, roots, joints, l.notes, l.stress_requests, l.grow_requests, l.veins_requests, l.panels, l.gen_requests))
+    }).map_err(|mut errors| {
+        ev.warnings.retain(Diag::is_array_minus_warning);
+        if ev.warnings.is_empty() {
+            return errors;
+        }
+        for error in errors.iter_mut().filter(|e| e.is_list_size_mismatch()) {
+            // Fields::nums reports the builder's creation site. Its syntax span also
+            // covers arguments on later lines, up to the end of this particular call.
+            let Some(site) = names.site(Some((error.line, error.col))) else { continue };
+            let span = names.line_col(site.span.start)..names.line_col(site.span.end);
+            for warning in ev.warnings.iter().filter(|w| span.contains(&(w.line, w.col))) {
+                error.message.push_str(&format!(". Array warning at {warning}"));
+            }
+        }
+        errors.append(&mut ev.warnings);
+        errors
     })?;
     let (graph, material_filaments, solids, roots, joints, mut notes, stress_requests, grow_requests, veins_requests, panels, gen_requests) = out;
     notes.splice(0..0, ev.warnings);

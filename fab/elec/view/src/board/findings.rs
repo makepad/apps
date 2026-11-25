@@ -57,7 +57,7 @@ script_mod! {
 
             Lengths := Label{
                 width: Fill height: Fit padding: 3
-                text: "Lengths · track length; vias not counted"
+                text: ""
                 draw_text +: {color: theme.color_label_inner text_style: theme.font_bold{font_size: 9}}
             }
             Match := SolidView{
@@ -189,6 +189,7 @@ pub struct BoardChecks {
     #[live] color_muted: Vec4f,
     #[rust] length_count: usize,
     #[rust] lengths_height: f64,
+    #[rust] lengths_heading: String,
     #[rust]
     unit: Option<BoardId>,
     #[rust]
@@ -277,11 +278,11 @@ fn circuit_lines(violation: &Violation) -> (String, String) {
     (first_line(&violation.message), first_line(&detail))
 }
 
-fn length_rows(snap: &crate::DesignSnapshot, unit: BoardId, rows: &mut Vec<CheckRow>) {
-    let Some(u) = snap.live().unit(unit) else { return };
-    let Some(board) = u.board.as_deref() else { return };
-    if board.length_matches.is_empty() { return; }
-    let Some(conn) = snap.of(&snap.conn, unit) else { return };
+fn length_rows(snap: &crate::DesignSnapshot, unit: BoardId, rows: &mut Vec<CheckRow>) -> Option<String> {
+    let u = snap.live().unit(unit)?;
+    let board = u.board.as_deref()?;
+    if board.length_matches.is_empty() { return None; }
+    let conn = snap.of(&snap.conn, unit)?;
     let read = LengthReadout::new(board, &u.circuit, &conn.value, &[]);
     let pending = snap.checking(unit) || conn.value.generation != board.generation;
     for (i, group) in board.length_matches.iter().enumerate() {
@@ -309,6 +310,7 @@ fn length_rows(snap: &crate::DesignSnapshot, unit: BoardId, rows: &mut Vec<Check
             sels: group.nets.iter().map(|&net| Sel::Net(NetRef { board: unit, net })).collect(),
         });
     }
+    Some(format!("Lengths · {}", read.measurement.text()))
 }
 
 impl BoardChecks {
@@ -368,7 +370,7 @@ impl BoardChecks {
         let mut rows = Vec::new();
         if !self.circuit {
             if let (Some(unit), Some(live)) = (self.unit, cx.get_global_ref::<ElecLive>()) {
-                length_rows(&live.snap, unit, &mut rows);
+                self.lengths_heading = length_rows(&live.snap, unit, &mut rows).unwrap_or_default();
             }
         }
         self.length_count = rows.len();
@@ -544,7 +546,10 @@ impl Widget for BoardChecks {
             };
             if self.length_count != 0 {
                 let start = cx.turtle().pos().y;
-                if let Some(title) = list.item(cx, id!(lengths_heading), id!(Lengths)) { title.draw_all(cx, scope); }
+                if let Some(title) = list.item(cx, id!(lengths_heading), id!(Lengths)) {
+                    title.set_text(cx, &self.lengths_heading);
+                    title.draw_all(cx, scope);
+                }
                 for row in &self.rows[..self.length_count] {
                     if let Some(item) = list.item(cx, LiveId::from_num(1, row.id), id!(Match)) {
                         let nets = item.label(cx, ids!(nets));

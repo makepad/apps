@@ -1133,7 +1133,7 @@ place("c", [13mm, 16mm])
     let answer = Engine::net_length(&snap, &[("unit".into(), "lengths".into())]).unwrap();
     let doc = syntax::parse(&answer).unwrap();
     let obj = &doc.statements()[0];
-    assert_eq!(field(obj, "measurement").string(), Some("track length; vias not counted"));
+    assert_eq!(field(obj, "measurement").string(), Some("track length plus via barrels"));
     let nets = field(obj, "nets").items().unwrap();
     assert_eq!(nets.len(), 3);
     let row = |name| nets.iter().find(|row| field(row, "net").string() == Some(name)).unwrap();
@@ -1160,4 +1160,9 @@ place("c", [13mm, 16mm])
     assert_eq!(field(&nets[0], "net").string(), Some("X"));
     assert!(field(&nets[0], "matches").items().unwrap().is_empty());
     assert!(Engine::net_length(&snap, &[("nets".into(), "missing".into())]).is_err());
+    let board = Arc::make_mut(&mut snap.design).units[0].board.as_mut().unwrap();
+    Arc::make_mut(board).stackup.layers.clear();
+    let answer = Engine::net_length(&snap, &[]).unwrap();
+    let doc = syntax::parse(&answer).unwrap();
+    assert_eq!(field(&doc.statements()[0], "measurement").string(), Some("vias not counted: no stackup"));
 }

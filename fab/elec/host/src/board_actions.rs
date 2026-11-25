@@ -77,12 +77,12 @@ const PLACE: ActionDef = ActionDef {
 
 pub(crate) const NET_LENGTH: ActionDef = ActionDef {
     name: "elec.net.length", label: "Net lengths", group: "Board", risk: Risk::Read, keys: "",
-    help: "Routed track length; vias not counted. Read every net in a length match, or name nets to measure. A match is checked only when every member is fully routed.",
+    help: "Routed track length plus via barrels between anchored copper layers. A span without layer thickness is omitted and reported as “vias not counted: no stackup”. Read every net in a length match, or name nets to measure. A match is checked only when every member is fully routed.",
     returns: "unit: text
-measurement: text  track length; vias not counted
+measurement: text  track length plus via barrels, or “vias not counted: no stackup” when layer thickness is unavailable
 nets: [{..}]
   net: text
-  length_nm: int  total routed track length in nanometres
+  length_nm: int  total routed length in nanometres
   partial: bool  routing is incomplete
   branched: bool  the net has more than two pins
   matches: [{..}]
@@ -145,7 +145,7 @@ pub(crate) fn net_length(snap: &fab_elec_view::DesignSnapshot, args: &Args) -> R
                 "{{nets: {members} reference: {} difference_nm: {diff} tolerance_nm: {} status: @{status}}}", name(cmp.reference), group.tol));
         }
     }
-    let mut out = format!("{{unit: {} measurement: {} nets: [", quote(&unit.name), quote("track length; vias not counted"));
+    let mut out = format!("{{unit: {} measurement: {} nets: [", quote(&unit.name), quote(read.measurement.text()));
     for n in requested {
         let length = read.lengths[&n];
         write!(out, "{{net: {} length_nm: {} partial: {} branched: {} matches: {}}} ",

@@ -1858,7 +1858,7 @@ fn silk_checks(
 }
 
 fn length_checks(board: &Board, conn: &Connectivity, out: &mut Vec<Violation>) {
-    use crate::length::{difference_text, net_lengths};
+    use crate::length::{difference_text, net_lengths, Measurement};
     if board.length_matches.is_empty() { return; }
     let lengths = net_lengths(board, conn, &[]);
     let name = |id: NetId| board.nets.get(id.ix()).map_or("?", |n| n.name.as_str());
@@ -1869,7 +1869,12 @@ fn length_checks(board: &Board, conn: &Connectivity, out: &mut Vec<Violation>) {
         if !comparison.complete || comparison.spread <= tol { continue; }
         let reference = lengths[&comparison.reference];
         let rule = format!("length match {:?} within {tol} nm", group.nets.iter().map(|&n| name(n)).collect::<Vec<_>>());
-        let mut report = |kind, items, diff, at: Option<P>, message| {
+        let mut report = |kind, items, diff, at: Option<P>, mut message: String| {
+            if comparison.measurement == Measurement::NoStackup {
+                message.push_str(" (");
+                message.push_str(comparison.measurement.text());
+                message.push(')');
+            }
             let mut finding = Violation::new(kind, Severity::Error, Some(board.unit), items, &rule, message)
                 .hint("lengthen the shorter net, or relax the tolerance");
             if let Ok(actual) = Nm::try_from(diff) {

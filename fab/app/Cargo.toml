@@ -91,6 +91,7 @@ makepad-fab-slicer = { path = "../slicer" }
 makepad-fab-toolpath = { path = "../toolpath" }
 makepad-civil-time = { path = "../../../../libs/civil_time" }
 makepad-zip-file = { path = "../../../../libs/zip_file" }
+makepad-git = { path = "../../../../libs/git" }
 makepad-strict-json = { path = "../../../../libs/strict_json" }
 makepad-model = { path = "../../../../libs/model" }
 makepad-render = { path = "../../../../libs/render" }

@@ -100,6 +100,30 @@ use std::sync::atomic::AtomicU64;
 // The viewport hands over its picture at the plate list's size: the list's shrink only copies it.
 const _: () = assert!(PICTURE_SIDE == fab_ai::plates::THUMB_SIDE);
 
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+mod headless;
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+mod entry {
+    use super::*;
+    app_main!(App);
+
+    pub(super) fn window() {
+        main();
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn main() -> std::process::ExitCode {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() == Some(std::ffi::OsStr::new("--headless")) {
+        return headless::main(args);
+    }
+    entry::window();
+    std::process::ExitCode::SUCCESS
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 app_main!(App);
 
 /// Counts each thread's allocations, so the live circuit run measures what its snapshots hold

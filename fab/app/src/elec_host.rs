@@ -381,7 +381,7 @@ pub struct DocsWrite {
 /// let the engine resolve re-evaluated units without hashing the assets again.
 /// Cost: one evaluation of the documents, one hash of each asset ([`asset_keys`]) and one listing
 /// of the part library, on the strand.
-fn plate_project(docs: &fab_model::Docs, assets: &fab_model::ElecAssets, part_library: Option<&std::path::Path>)
+pub(super) fn plate_project(docs: &fab_model::Docs, assets: &fab_model::ElecAssets, part_library: Option<&std::path::Path>)
     -> (Design, Option<Docs>, BTreeMap<String, String>, BTreeMap<String, String>)
 {
     if docs.is_empty() {
@@ -631,7 +631,7 @@ impl fab_elec_route::PlacePlanner for CasePlan {
 /// One frozen model environment can cover several design generations. The strand
 /// owns both the evaluated plate and the latest design with those board inputs.
 #[derive(Default)]
-struct CaseBridge {
+pub(super) struct CaseBridge {
     inputs: CaseInputs,
     names: HashSet<String>,
     read: Option<CaseRead>,
@@ -649,14 +649,14 @@ struct CaseRead {
     reply: Option<CaseReply>,
 }
 
-enum CaseUpdate {
+pub(super) enum CaseUpdate {
     Set { generation: u64, env: ScriptEnv },
     /// `failed`: the evaluator's reason when this publication is of a failed evaluation.
     Checked { run: u64, commands: Vec<Cmd>, failed: Option<String> },
 }
 
 impl CaseBridge {
-    fn cover(&mut self, design: Arc<Design>) -> Option<CaseUpdate> {
+    pub(super) fn cover(&mut self, design: Arc<Design>) -> Option<CaseUpdate> {
         let mut changed = false;
         let mut names = HashSet::new();
         for unit in &design.units {
@@ -679,7 +679,7 @@ impl CaseBridge {
         Some(CaseUpdate::Set { generation, env })
     }
 
-    fn reply(&mut self, inputs: &InputId, sent: Option<u64>, reply: CaseReply) -> Option<CaseUpdate> {
+    pub(super) fn reply(&mut self, inputs: &InputId, sent: Option<u64>, reply: CaseReply) -> Option<CaseUpdate> {
         let read = self.read.as_mut()?;
         if !inputs.ptr_eq(&read.inputs) || sent.is_some_and(|stamp| stamp != read.sent) { return None }
         read.reply = Some(reply);

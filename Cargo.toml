@@ -108,5 +108,6 @@ makepad-fab-slice     = { path = "fab/slice" }
 makepad-fab-slicer    = { path = "fab/slicer" }
 makepad-fab-toolpath  = { path = "fab/toolpath" }
 makepad-app-shell     = { path = "libs/app_shell" }
+makepad-app-synth     = { path = "synth" }
 makepad-explore-kit   = { path = "libs/explore_kit" }
 makepad-studio-api    = { path = "libs/studio_api" }

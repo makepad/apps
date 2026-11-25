@@ -629,6 +629,8 @@ impl Engine {
             .with_resolver("elec.place", crate::board_actions::place)
             .with_resolver("elec.part.body.set", crate::model_actions::body_set)
             .with_resolver("elec.factory.set", crate::edit_actions::factory_set)
+            .with_resolver("elec.stackup.set", crate::board_settings::resolve)
+            .with_resolver("elec.rules.set", crate::board_settings::resolve)
             .with_resolver("elec.part.add", crate::sheet_actions::part_add)
             .with_resolver("elec.part.remove", crate::sheet_actions::part_remove)
             .with_resolver("elec.part.rename", crate::sheet_actions::part_rename)

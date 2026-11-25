@@ -1612,10 +1612,12 @@ impl BoardPane {
                 let far = |v: f64, lo: f64, hi: f64| if (v - lo).abs() <= (v - hi).abs() { hi } else { lo };
                 self.tool_drag(cx, [far(from[0], rect[0], rect[2]), far(from[1], rect[1], rect[3])], done);
             }
-            CanvasInput::Click { key: Some(sel @ Sel::Item(_, _)), shift: true, .. }
+            CanvasInput::Click { key: Some(Sel::Item(_, _)), at, shift: true, .. }
                 if self.st.armed.tool == BoardTool::Select => {
-                let Some(draw) = &self.st.drawn else { return };
-                let Some((comp, _)) = part_target(&draw.board, &sel) else { return };
+                let Some(draw) = self.st.drawn.clone() else { return };
+                // On a dense board the topmost item under the press is often copper or a pour:
+                // shift takes the first part under it.
+                let Some((sel, comp)) = self.part_under(&draw, at) else { return };
                 let mut selected = self.st.selected.clone();
                 if self.st.parts.ids.contains(&comp) {
                     selected.retain(|s| !part_target(&draw.board, s).is_some_and(|(id, _)| id == comp));
@@ -1829,6 +1831,15 @@ impl BoardPane {
         let Some(draw) = self.st.drawn.clone() else { return };
         let net = self.pane.pointer_world().and_then(|at| self.net_at(&draw, at));
         self.pour(cx, net);
+    }
+
+    /// The first part under world `at` on the drawn board (`BoardItems::part_at`), as a selection
+    /// and its component: what a shift-click adds or takes away. O(hits).
+    fn part_under(&self, draw: &BoardDraw, at: [f64; 2]) -> Option<(Sel, CompId)> {
+        let order = self.pick_order();
+        let geom = &draw.geom;
+        let items = BoardItems { unit: draw.unit, board: &geom.board, scene: &geom.scene, pick: &geom.pick, items: &geom.items, order: &order };
+        items.part_at(at, HIT_RADIUS / self.pane.cam.px_per_unit.max(1e-12)).map(|(item, comp)| (Sel::Item(draw.unit, item), comp))
     }
 
     /// The net of the copper at world `at` on the drawn board, topmost first. O(hits).

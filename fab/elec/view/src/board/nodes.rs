@@ -12,7 +12,7 @@ use crate::live::flags::{anchor_pin, Anchor, PinSpot};
 use crate::live::probe::probe_label;
 use fab_elec_circuit::Component;
 use fab_elec_board::{Board, Placed};
-use fab_elec_core::{BBox, BoardId, ItemId, LayerId, LayerSet, NetId, Nm, OnTrack, Sel, P};
+use fab_elec_core::{BBox, BoardId, CompId, ItemId, LayerId, LayerSet, NetId, Nm, OnTrack, Sel, P};
 use makepad_widgets_core::{dvec2, makepad_platform::{a11y, a11y_tree}, Rect, SemanticLookup};
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -378,6 +378,15 @@ impl Pressed {
 }
 
 impl BoardItems<'_> {
+    /// The first part under a press at `at`, in the pick's order (`pressed`), though copper, a via
+    /// or a pour lies over it: what a shift-click adds to the selection or takes from it. O(hits).
+    pub(crate) fn part_at(&self, at: [f64; 2], radius: f64) -> Option<(ItemId, CompId)> {
+        self.hit(at, radius).into_iter().find_map(|sel| match sel {
+            Sel::Item(_, item) => self.board.placed_item(item).map(|p| (item, p.comp)),
+            _ => None,
+        })
+    }
+
     /// What a press at `at` takes, first first, within the pick radius `radius` (S8): the copper
     /// the press is inside (a pad, then a via, then the rest, each in pick order), then the body it
     /// is inside, then the copper and bodies within the radius in pick order, pours last (a pour
@@ -687,6 +696,25 @@ mod tests {
         let pressed = items.pressed([to_mm(pad_at.x), to_mm(pad_at.y)], radius);
         assert!(matches!(pressed.first(), Some(Pressed::Copper(h)) if h.tag.role == Role::Pad),
             "inside a pad that track {:?} ends in, the pad comes first: {:?}", track.id, pressed.first());
+
+        // A shift-click takes the part under the press though a track lies over it: on a track
+        // crossing a part's body the pick's first item is the track, and `part_at` is the part.
+        let mut crossed = board.clone();
+        let (body, _) = *boxes.iter().find(|(_, item)| *item == placed.id).expect("the part's body box");
+        let net = board.tracks[0].net;
+        let id = crossed.alloc_id();
+        crossed.tracks.push(fab_elec_board::Track {
+            id, net, layer: LayerId::F_CU, w: to_nm(0.25), widths: None,
+            path: fab_elec_core::Path::new(P::new(body.min.x, body.center().y)).line(P::new(body.max.x, body.center().y)),
+            ends: [fab_elec_board::Anchor::Free, fab_elec_board::Anchor::Free], locked: false, origin: fab_elec_board::Origin::Authored,
+        });
+        crossed.reindex();
+        let scene = scene_of(&crossed, &[]);
+        let mut index = ItemIndex::new(&crossed, &scene);
+        let pick = ScenePick::new(&scene, index.take_bodies());
+        let items = BoardItems { unit: unit.id, board: &crossed, scene: &scene, pick: &pick, items: &index, order: &order };
+        assert_eq!(items.hit(at, radius).first(), Some(&Sel::Item(unit.id, id)), "{}: on the track over its body, the pick's first item is the track", placed.refdes);
+        assert_eq!(items.part_at(at, radius), Some((placed.id, placed.comp)), "{}: a shift-click there takes the part", placed.refdes);
     }
 
     #[test]

@@ -5,7 +5,7 @@ use fab_elec_board::{Anchor, Area, Board, BoardOp, Field, Flash, Item, Origin, P
 use fab_elec_circuit::NetKind;
 use fab_elec_board::placement::PlacementIndex;
 use fab_elec_core::{Angle, BBox, BoardId, CompId, ItemId, LayerId, LayerSet, NetId, Nm, PolySet, Side, P};
-use fab_elec_design::{Design, DesignOp, PartRef, Place, Resolved};
+use fab_elec_design::{Design, DesignOp, PartRef, Place, Resolved, Unit};
 use std::collections::{HashMap, HashSet};
 
 /// A key action's result: the ops to commit as one undo step and its label.
@@ -461,6 +461,50 @@ pub fn place_scope(design: &Design, unit: BoardId, selected: &[CompId]) -> Resul
     Err("every part is on the board: select parts to place them again".to_owned())
 }
 
+/// The parts among `comps` that `elec.place @place` holds unless told `panel: @free`: panel parts
+/// (a body with a port: keys, pots, jacks, lights, plugs) standing on the board inside its
+/// outline, since the case is built round them. Parts the board does not place yet and parts
+/// outside the outline are never held. In `comps` order. Cost: O(comps), plus one placement
+/// index of the board when one of them is a standing panel part.
+pub fn held_panel(unit: &Unit, comps: &[CompId]) -> Vec<CompId> {
+    let Some(board) = unit.board.as_deref() else { return Vec::new() };
+    let panel: Vec<CompId> = comps.iter().copied().filter(|&comp| {
+        board.placed_of(comp).is_some()
+            && unit.circuit.comps.get(comp.ix()).and_then(|c| c.part.body.as_ref()).is_some_and(|body| !body.ports.is_empty())
+    }).collect();
+    if panel.is_empty() {
+        return panel;
+    }
+    let outside: HashSet<CompId> = PlacementIndex::new(board, None).outside_outline().into_iter().map(|(placed, _)| placed.comp).collect();
+    panel.into_iter().filter(|comp| !outside.contains(comp)).collect()
+}
+
+/// What the strip's Place does with a scope (`place_scope`): `send` the place job, holding the
+/// panel parts as the job does, unless every part in it is held (the job would refuse); and
+/// offer "Place them anyway" for the `held` ones, which places the whole scope with the panel
+/// free.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlacePress {
+    pub parts: Vec<CompId>,
+    pub held: Vec<CompId>,
+}
+
+impl PlacePress {
+    /// The strip's Place on board `unit` of `design` with `selected`. O(selected), plus one
+    /// placement index as `place_scope` and `held_panel` need.
+    pub fn of(design: &Design, unit: BoardId, selected: &[CompId]) -> Result<PlacePress, String> {
+        let parts = place_scope(design, unit, selected)?;
+        let held = design.unit(unit).map_or_else(Vec::new, |found| held_panel(found, &parts));
+        Ok(PlacePress { parts, held })
+    }
+
+    /// Whether the job goes now: something in scope is not held (an empty scope is the parts
+    /// off the board, never held).
+    pub fn send(&self) -> bool {
+        self.parts.is_empty() || self.held.len() < self.parts.len()
+    }
+}
+
 /// The gap between parts placed side by side, and below the board.
 const PLACE_GAP: Nm = 2_000_000;
 
@@ -652,6 +696,16 @@ mod tests {
         let first = design.units[0].board.as_ref().expect("the board").placed[at].clone();
         assert_eq!(place_scope(&design, unit, &[first.comp]), Ok(vec![first.comp]), "a selection is placed again by name");
         assert!(place_scope(&design, unit, &[]).is_err(), "with every part on the board inside its outline, Place says so");
+        // The panel parts that stand (an LED, a body with a light port) stay, and the strip
+        // offers to place them anyway: alone, nothing goes; beside a resistor, the job goes too.
+        let comp = |path: &str| design.units[0].circuit.comps.iter().find(|c| c.path == path).map(|c| c.id).expect(path);
+        let (led, other) = (comp("lamps[0].d"), comp("lamps[1].d"));
+        let press = |design: &Design, selected: &[CompId]| PlacePress::of(design, unit, selected).expect("a selection is a scope");
+        let alone = press(&design, &[led, other]);
+        assert_eq!((alone.held.as_slice(), alone.send()), (&[led, other][..], false), "only standing panel parts: nothing goes, both are offered");
+        let beside = press(&design, &[first.comp, led]);
+        assert_eq!((beside.held.as_slice(), beside.send()), (&[led][..], true), "a resistor beside an LED: the job goes, the LED is offered");
+        assert!(press(&design, &[first.comp]).held.is_empty(), "a part with no port is never held");
         let board = Arc::make_mut(design.units[0].board.as_mut().expect("fixture setup: ledctl has a board"));
         let outline = board.outline_bbox();
         board.placed[at].at = P::new(outline.max.x + 20_000_000, outline.max.y + 20_000_000);

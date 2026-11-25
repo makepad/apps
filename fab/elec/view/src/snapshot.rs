@@ -302,9 +302,11 @@ pub enum ViewAction {
     Route { unit: BoardId, nets: Vec<NetId>, method: fab_elec_route::Method, reroute: bool },
     /// The person places parts of board `unit` as a place job (`elec.place` with `@place`): the
     /// `parts` (empty: the circuit's parts the board does not place yet and those outside its
-    /// outline), or with `all` every unlocked part. A running job is stopped first; its progress
-    /// and outcome show in the snapshot's `job`, as a route's do, and Stop and Discard work alike.
-    Place { unit: BoardId, parts: Vec<CompId>, all: bool },
+    /// outline), or with `all` every unlocked part. The panel parts standing on the board stay
+    /// where they are (`plan::held_panel`) unless `free_panel`. A running job is stopped first;
+    /// its progress and outcome show in the snapshot's `job`, as a route's do, and Stop and
+    /// Discard work alike.
+    Place { unit: BoardId, parts: Vec<CompId>, all: bool, free_panel: bool },
     /// Stop the running route job and keep what it has routed so far as one undo step.
     StopRoute(JobId),
     /// Stop the running route job and drop what it routed: nothing is committed.

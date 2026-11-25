@@ -910,7 +910,7 @@ impl<X: Send + 'static> Driver<X> {
                 let (reply, _) = std::sync::mpsc::channel();
                 self.invoke("elec.route".into(), args, false, By::Person, reply);
             }
-            ViewAction::Place { unit, parts, all } => {
+            ViewAction::Place { unit, parts, all, free_panel } => {
                 // By name, as the AI calls it; nobody waits on the reply (the job's state shows it).
                 let unit = self.snap.as_ref().and_then(|snap| snap.design.unit(unit))?;
                 let mut args = vec![("unit".to_owned(), unit.name.clone()), ("mode".to_owned(), "@place".to_owned())];
@@ -920,6 +920,9 @@ impl<X: Send + 'static> Driver<X> {
                 }
                 if all {
                     args.push(("all".to_owned(), "true".to_owned()));
+                }
+                if free_panel {
+                    args.push(("panel".to_owned(), "@free".to_owned()));
                 }
                 let (reply, _) = std::sync::mpsc::channel();
                 self.invoke("elec.place".into(), args, false, By::Person, reply);
@@ -2165,7 +2168,7 @@ mod tests {
             board.placed_of(spot.comp).is_some_and(|p| spot.holds(p))
         };
 
-        assert!(driver.act(ViewAction::Place { unit, parts: vec![], all: false }).is_none(), "a place is not a broadcast action");
+        assert!(driver.act(ViewAction::Place { unit, parts: vec![], all: false, free_panel: false }).is_none(), "a place is not a broadcast action");
         finish(&mut driver, &mut cx);
         assert!(driver.router.as_ref().and_then(|router| router.job.as_ref()).is_some(), "the person's Place starts a job");
         show(&mut driver, &mut cx, &wakes, |driver, snap| {

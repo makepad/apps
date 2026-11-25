@@ -9,7 +9,6 @@ use fab_elec_design::{Design, DesignOp, PartRef, Unit};
 use fab_elec_route::{JobId, PlaceJob, PlaceMode};
 use fab_elec_view::board::plan::{self, Axis, Edge};
 use fab_elec_view::board::tray::placement_op;
-use std::cell::LazyCell;
 use std::collections::BTreeSet;
 
 const PARTS: FieldDef = FieldDef {
@@ -127,7 +126,8 @@ pub(crate) fn place(design: &Design, _: Option<&Docs>, tool: &str, args: &Args) 
 /// a part with no room stays. A part the circuit fixes to a spot is brought onto it. Its scope: the parts `named`; with `all`, every part on the board
 /// (the job's problem leaves locked ones fixed); else the parts outside the outline. The brought
 /// parts join the scope unless parts are named and they are not among them. By default the panel
-/// parts already standing inside the outline leave the scope before the brought parts join it.
+/// parts already standing inside the outline (`plan::held_panel`) leave the scope before the
+/// brought parts join it.
 /// Scope selection costs O(n log n) for n parts and builds at most one placement index.
 fn place_job(design: &Design, unit: &Unit, named: Vec<CompId>, all: bool, hold_panel: bool) -> Result<Plan, Diag> {
     let board = unit.board.as_deref().ok_or_else(|| error("unit", format_args!("{} has no board", unit.name)))?;
@@ -144,24 +144,19 @@ fn place_job(design: &Design, unit: &Unit, named: Vec<CompId>, all: bool, hold_p
         part.id = ItemId(board.next_item + add.len() as u32);
         add.push(part);
     }
-    let outside = LazyCell::new(|| PlacementIndex::new(board, None).outside_outline().into_iter()
-        .map(|(p, _)| p.comp).collect::<BTreeSet<_>>());
     let mut scope = if !named.is_empty() {
         named
     } else if all {
         board.placed.iter().map(|p| p.comp).collect()
     } else {
-        (*outside).clone()
+        PlacementIndex::new(board, None).outside_outline().into_iter().map(|(p, _)| p.comp).collect()
     };
     let mut held = 0;
     if hold_panel {
-        for part in &board.placed {
-            let panel = unit.circuit.comps.get(part.comp.ix()).and_then(|c| c.part.body.as_ref())
-                .is_some_and(|b| !b.ports.is_empty());
-            if panel && scope.contains(&part.comp) && !outside.contains(&part.comp) {
-                scope.remove(&part.comp);
-                held += 1;
-            }
+        let scoped: Vec<CompId> = scope.iter().copied().collect();
+        for comp in plan::held_panel(unit, &scoped) {
+            scope.remove(&comp);
+            held += 1;
         }
     }
     scope.extend(add.iter().map(|p| p.comp));

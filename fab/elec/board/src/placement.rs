@@ -2,7 +2,7 @@
 //! only positive polygon area counts, so abutting courtyards and keepouts are legal.
 
 use crate::drc::{board_keepouts, mm3, DrcKeepout, ScopeBox, KEEPOUT_MESSAGE};
-use crate::{Board, Placed, ARC_ERR};
+use crate::{Board, Hole, Placed, ARC_ERR};
 use fab_elec_core::{Angle, BBox, Index, ItemId, LayerId, LayerSet, Nm, PolySet, Shape, Side, P};
 use fab_elec_parts::Forbid;
 use std::collections::BTreeSet;
@@ -87,6 +87,8 @@ pub enum Conflict {
     /// Drilled pads under a body on the far side: the part's own under `other`'s, or `other`'s
     /// under the part's.
     Through { other: ItemId, at: P },
+    /// The body over a board hole.
+    Hole { hole: ItemId, at: P },
     Keepout { owner: ItemId, at: P, message: String },
 }
 
@@ -142,6 +144,17 @@ struct Courtyard<'a> {
     bbox: BBox,
 }
 
+/// The area a board hole takes on both sides: its copper ring, or the hole itself.
+pub fn hole_area(h: &Hole) -> PolySet {
+    Shape::Circle { c: h.at, r: h.pad.unwrap_or(0).max(h.drill) / 2 }.to_polyset(ARC_ERR)
+}
+
+struct BoardHole {
+    id: ItemId,
+    area: PolySet,
+    bbox: BBox,
+}
+
 /// A part's drilled pads where they come out (`through_at`), on its `far` side.
 struct Through<'a> {
     part: &'a Placed,
@@ -171,6 +184,8 @@ pub struct PlacementIndex<'a> {
     throughs: Vec<Through<'a>>,
     // Only pose queries look a body up among the drilled pads.
     through_index: OnceLock<Index<usize>>,
+    holes: Vec<BoardHole>,
+    hole_index: Index<usize>,
     /// Placer mode: a part without a courtyard takes its footprint's box.
     boxes: bool,
 }
@@ -206,9 +221,14 @@ impl<'a> PlacementIndex<'a> {
         }).collect();
         let throughs = board.placed.iter().filter(|part| !out.contains(&part.id) && scope.is_none_or_box(&part.bbox()))
             .filter_map(|part| Through::at(part, part.at, part.rot, part.side)).collect();
+        let holes: Vec<_> = board.holes.iter().map(|h| {
+            let area = hole_area(h);
+            BoardHole { id: h.id, bbox: area.bbox(), area }
+        }).filter(|h| scope.is_none_or_box(&h.bbox)).collect();
+        let hole_index = Index::build(holes.iter().enumerate().map(|(i, h)| (h.bbox, i)).collect());
         Self {
             board, scope, courts, court_index, keepouts, keepout_index: OnceLock::new(), throughs,
-            through_index: OnceLock::new(), boxes,
+            through_index: OnceLock::new(), holes, hole_index, boxes,
         }
     }
 
@@ -247,11 +267,20 @@ impl<'a> PlacementIndex<'a> {
         }
     }
 
-    /// The boxes a part on `side` keeps clear of near `area`: the bodies on that side and the
-    /// keepouts. They give a search its candidate spots; `pose_conflicts` decides each one.
+    /// The boxes a part on `side` keeps clear of near `area`: the bodies on that side, the
+    /// keepouts, the board's holes and the drilled pads coming out on that side. They give a search its candidate spots; `pose_conflicts`
+    /// decides each one.
     pub fn obstacle_boxes(&self, area: BBox, side: Side, mut f: impl FnMut(BBox)) {
         self.court_index.query(area, |b, i| {
             if self.courts[i].side == side { f(b) }
+            ControlFlow::Continue(())
+        });
+        self.hole_index.query(area, |b, _| {
+            f(b);
+            ControlFlow::Continue(())
+        });
+        self.through_index().query(area, |b, i| {
+            if self.throughs[i].far == side { f(b) }
             ControlFlow::Continue(())
         });
         self.keepout_index().query(area, |b, _| {
@@ -260,9 +289,9 @@ impl<'a> PlacementIndex<'a> {
         });
     }
 
-    /// Everything the snapshot holds, bodies and keepouts.
+    /// Everything the snapshot holds: bodies, keepouts and holes.
     pub fn bounds(&self) -> BBox {
-        self.court_index.bbox().union(self.keepout_index().bbox())
+        self.court_index.bbox().union(self.keepout_index().bbox()).union(self.hole_index.bbox())
     }
 
     fn bodies_in(&self, keepout: &Keepout, hits: &mut Vec<KeepoutHit>) {
@@ -326,6 +355,24 @@ impl<'a> PlacementIndex<'a> {
         pairs
     }
 
+    /// Parts whose body covers a board hole on either side, as (the part, the hole, a point in
+    /// both), in DRC order.
+    pub fn hole_pairs(&self) -> Vec<(&'a Placed, ItemId, P)> {
+        let mut pairs = Vec::new();
+        for h in &self.holes {
+            self.court_index.query(h.bbox, |_, j| {
+                let c = &self.courts[j];
+                if let Some(at) = overlap(&c.area, &h.area) {
+                    pairs.push((c.part, h.id, at));
+                }
+                ControlFlow::Continue(())
+            });
+        }
+        pairs.sort_by_key(|(p, hole, at)| (p.id, *hole, *at));
+        pairs.dedup_by_key(|(p, hole, _)| (p.id, *hole));
+        pairs
+    }
+
     /// Parts whose courtyard leaves the board outline, each with a point outside it. A part
     /// fixed to an edge (`Board::edge_parts`) may overhang; a board without an outline has none.
     pub fn outside_outline(&self) -> Vec<(&'a Placed, P)> {
@@ -346,6 +393,7 @@ impl<'a> PlacementIndex<'a> {
         let mut hits = Vec::new();
         let mut courts = Vec::new();
         let mut throughs = Vec::new();
+        let mut holes = Vec::new();
         if let Some(part) = self.board.placed_item(id) {
             let area = body_at(part, at, rot, side, self.boxes);
             let bbox = area.bbox();
@@ -360,6 +408,12 @@ impl<'a> PlacementIndex<'a> {
                         if let Some(at) = courtyard_hit(&area, side, &c.area, c.side) {
                             courts.push((c.part.id, at));
                         }
+                    }
+                    ControlFlow::Continue(())
+                });
+                self.hole_index.query(bbox, |_, i| {
+                    if let Some(at) = overlap(&area, &self.holes[i].area) {
+                        holes.push((self.holes[i].id, at));
                     }
                     ControlFlow::Continue(())
                 });
@@ -393,6 +447,7 @@ impl<'a> PlacementIndex<'a> {
         }
         dedup_keepouts(&mut hits);
         courts.sort_unstable();
+        holes.sort_unstable();
         // Once per other part, either way round, as `through_pairs` counts them.
         throughs.sort_unstable();
         throughs.dedup_by_key(|t| t.0);
@@ -400,21 +455,19 @@ impl<'a> PlacementIndex<'a> {
             owner: if owner == id { body } else { owner }, at, message,
         }).chain(courts.into_iter().map(|(other, at)| Conflict::Courtyard { other, at }))
             .chain(throughs.into_iter().map(|(other, at)| Conflict::Through { other, at }))
+            .chain(holes.into_iter().map(|(hole, at)| Conflict::Hole { hole, at }))
     }
 }
 
 /// Where a part may sit on the board: its body inside the outline (a part fixed to an edge may
-/// overhang it), its pads' copper inside the outline less the edge rule (DRC's edge clearance),
-/// and its body clear of the board's holes on either side. DRC reports the first
-/// (`PlacementIndex::outside_outline`) and the second (edge clearance), not yet the third; the
-/// placer keeps all three.
+/// overhang it) and its pads' copper inside the outline less the edge rule. DRC reports these as
+/// `PlacementIndex::outside_outline` and edge clearance.
 pub struct Region {
     outline: PolySet,
     /// The outline when it is exactly a box: containment is then a box test.
     outline_box: Option<BBox>,
     inset: PolySet,
     inset_box: Option<BBox>,
-    holes: Vec<PolySet>,
 }
 
 fn exact_box(set: &PolySet) -> Option<BBox> {
@@ -436,10 +489,7 @@ impl Region {
         if board.outline.is_empty() { return None }
         let outline = board.outline_polyset(ARC_ERR);
         let inset = outline.offset(-edge, ARC_ERR);
-        let holes = board.holes.iter().map(|h| {
-            Shape::Circle { c: h.at, r: h.pad.unwrap_or(0).max(h.drill) / 2 }.to_polyset(ARC_ERR)
-        }).collect();
-        Some(Region { outline_box: exact_box(&outline), inset_box: exact_box(&inset), outline, inset, holes })
+        Some(Region { outline_box: exact_box(&outline), inset_box: exact_box(&inset), outline, inset })
     }
 
     pub fn outline_box(&self) -> BBox {
@@ -451,18 +501,10 @@ impl Region {
         self.inset.bbox()
     }
 
-    pub fn hole_boxes(&self) -> impl Iterator<Item = BBox> + '_ {
-        self.holes.iter().map(PolySet::bbox)
-    }
-
     /// Whether `part` at this pose sits in the region.
     pub fn holds(&self, part: &Placed, at: P, rot: Angle, side: Side, edge_part: bool) -> bool {
         let body = body_at(part, at, rot, side, true);
-        if !body.is_empty() {
-            if !edge_part && !inside(&body, &self.outline, self.outline_box) { return false }
-            let bbox = body.bbox();
-            if self.holes.iter().any(|h| h.bbox().intersects(&bbox) && overlap(&body, h).is_some()) { return false }
-        }
+        if !body.is_empty() && !edge_part && !inside(&body, &self.outline, self.outline_box) { return false }
         let pads: Vec<Shape> = pads_at(part, at, rot, side).collect();
         let all = pads.iter().fold(BBox::EMPTY, |b, s| b.union(s.bbox()));
         if all.is_empty() || self.inset_box.is_some_and(|b| b.contains_box(&all)) { return true }

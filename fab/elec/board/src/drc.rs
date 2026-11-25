@@ -808,6 +808,21 @@ fn through_violation(board: &Board, drilled: &crate::Placed, b: &crate::Placed, 
     .hint("move one part")
 }
 
+fn hole_violation(board: &Board, part: &crate::Placed, hole: ItemId, at: P) -> Violation {
+    let name = board.holes.iter().find(|h| h.id == hole).map_or("", |h| h.name.as_str());
+    let what = if name.is_empty() { "a board hole".to_string() } else { format!("the hole {name}") };
+    Violation::new(
+        CheckKind::CourtyardOverlap,
+        Severity::Error,
+        Some(board.unit),
+        vec![Sel::Item(board.unit, part.id), Sel::Item(board.unit, hole)],
+        "courtyard",
+        format!("the courtyard of {} covers {what}", part.refdes),
+    )
+    .at(at)
+    .hint("move the part off the hole")
+}
+
 fn outline_violation(board: &Board, part: &crate::Placed, at: P) -> Violation {
     Violation::new(
         CheckKind::CourtyardOverlap,
@@ -1669,6 +1684,11 @@ fn board_checks(
     for (a, b, at) in placement.through_pairs() {
         if at_ok(at) {
             out.push(through_violation(board, a, b, at));
+        }
+    }
+    for (part, hole, at) in placement.hole_pairs() {
+        if at_ok(at) {
+            out.push(hole_violation(board, part, hole, at));
         }
     }
     for (part, at) in placement.outside_outline() {
@@ -3093,6 +3113,26 @@ mod tests {
         assert!(courtyard_findings(&board).is_empty(), "a part fixed to an edge may overhang");
         board.edge_parts.clear();
         board.placed[1].at = P::new(13_500_000, 12_000_000);
+
+        // A body keeps off the board's holes, on either side.
+        let hole = board.alloc_id();
+        board.holes.push(crate::Hole {
+            id: hole, name: "H1".into(), at: P::new(14_000_000, 12_500_000), drill: 1_000_000, pad: None, net: None,
+            plated: false, origin: Origin::Authored,
+        });
+        let hole_findings = |board: &Board| -> Vec<Violation> {
+            courtyard_findings(board).into_iter().filter(|v| v.items.contains(&Sel::Item(board.unit, hole))).collect()
+        };
+        let found = hole_findings(&board);
+        assert_eq!(found.len(), 1, "a courtyard over a board hole is one finding");
+        assert_eq!(found[0].items, vec![Sel::Item(board.unit, board.placed[1].id), Sel::Item(board.unit, hole)], "the finding selects the part and the hole");
+        assert_eq!(found[0].message, "the courtyard of U2 covers the hole H1", "the finding names the part and the hole");
+        board.placed[1].side = Side::Bottom;
+        assert_eq!(hole_findings(&board).len(), 1, "a hole goes through both sides");
+        board.placed[1].side = Side::Top;
+        board.holes[0].at = P::new(15_200_000, 12_000_000);
+        assert!(hole_findings(&board).is_empty(), "a hole beside the courtyard is no finding");
+        board.holes.clear();
 
         board.placed[1].footprint = footprint.clone();
         Arc::make_mut(&mut board.placed[0].footprint).keepouts.push(Keepout {

@@ -174,6 +174,7 @@ fn agrees(
     let mut actual: Vec<_> = index.pose_conflicts(p.id, p.at, p.rot, p.side).map(|hit| match hit {
         Conflict::Courtyard { other, at } => (other, at, None),
         Conflict::Through { other, at } => (other, at, None),
+        Conflict::Hole { hole, at } => (hole, at, None),
         Conflict::Keepout { owner, at, message } => (owner, at, Some(message)),
     }).collect();
     actual.sort();
@@ -266,6 +267,8 @@ fn legal(name: &str, case: &str, board: &Board, problem: &PlaceProblem, edge: &[
     assert!(index.keepout_pairs().is_empty(), "{name} {case}: legal: no body in a keepout");
     let through: Vec<_> = index.through_pairs().iter().map(|(a, b, _)| format!("{}/{}", a.refdes, b.refdes)).collect();
     assert!(through.is_empty(), "{name} {case}: legal: no through-hole pad under a body on the far side: {through:?}");
+    let holes: Vec<_> = index.hole_pairs().iter().map(|(p, _, _)| p.refdes.clone()).collect();
+    assert!(holes.is_empty(), "{name} {case}: legal: no body over a board hole: {holes:?}");
     let region = Region::new(board, fab_elec_board::resolve_rules(board, None).edge()).expect("the fixture has an outline");
     for m in &problem.movables {
         let Some(p) = board.placed_item(m.item) else { continue };

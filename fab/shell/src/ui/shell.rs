@@ -50,6 +50,7 @@ script_mod! {
             value := mod.widgets.FabInput{width: Fill height: 24}
             swatch := mod.widgets.ColorSwatch{visible: false width: 20 height: 20}
             limit := mod.widgets.FabLabelSmall{visible: false}
+            raised := mod.widgets.FabLabelSmall{visible: false draw_text +: {color: fab.color_warning}}
         }
         refusal := RoundedView{
             visible: false width: Fill height: Fit padding: Inset{left: 5 right: 5 top: 2 bottom: 2}
@@ -386,6 +387,11 @@ script_mod! {
                     settings: mod.widgets.FabFloat{
                         visible: false width: 320 height: Fit flow: Down padding: 11 spacing: 4
                         a11y: {role: "group" label: "Board settings"}
+                        factory := BoardSettingRow{line +: {
+                            caption +: {text: "Factory"}
+                            value +: {visible: false}
+                            picker := PropDropDown{width: Fill height: 24 a11y: {label: "Board factory"}}
+                        }}
                         mod.widgets.FabHeaderLabel{text: "Stackup"}
                         thickness := BoardSettingRow{line +: {
                             caption +: {text: "Thickness (mm)"}

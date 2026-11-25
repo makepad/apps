@@ -204,7 +204,16 @@ fn op_name(op: &BoardOp) -> &'static str {
 /// last statement; a header edit, a touched tuning or an insertion anchored at the headers also
 /// parses the document (20 ms at 10k statements, 550 KB).
 pub fn splice_board(sources: &Sources, map: &SourceMap, before: &Board, circuit: &Circuit, ops: &[BoardOp], factory: Option<Option<String>>) -> Result<SpanEdit, Diag> {
-    let unit = map.locate(&Sel::Unit(before.unit)).ok_or_else(|| Diag::error("the board has no document", vec![Sel::Unit(before.unit)]))?;
+    let mut unit = map.locate(&Sel::Unit(before.unit)).ok_or_else(|| Diag::error("the board has no document", vec![Sel::Unit(before.unit)]))?;
+    // board(..) is optional. Without it the unit selection points at its circuit.
+    if factory.is_some() {
+        if let Some(circuit) = sources.doc(unit.doc).filter(|d| d.kind == DocKind::Circuit) {
+            let stem = circuit.name.strip_suffix(DocKind::Circuit.suffix()).unwrap();
+            if let Some(doc) = sources.find(&format!("{stem}.pcb.splash")) {
+                unit = SourceRange { doc, span: 0..0 };
+            }
+        }
+    }
     let error = |message: String| located(unit.doc, unit.span.clone(), message);
     if unit.doc.0 & LIB_DOC != 0 { return Err(error("library board documents are read-only".into())); }
     let source = sources.doc(unit.doc).ok_or_else(|| error("the board document is missing".into()))?;

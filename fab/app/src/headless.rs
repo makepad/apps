@@ -145,6 +145,10 @@ struct Output<'a> {
 
 impl Output<'_> {
     fn export(&mut self, snap: &DesignSnapshot, folder: &Path, board: Option<&str>) -> io::Result<u8> {
+        if snap.profile_diags.iter().any(|d| d.severity == Severity::Error) {
+            self.stage("export", "error", "invalid factory profile document", vec![])?;
+            return Ok(2);
+        }
         let unit = match fab_elec_host::edit_actions::board_unit(&snap.design, "--board", board) {
             Ok(unit) => unit,
             Err(diag) => {
@@ -241,6 +245,10 @@ impl Output<'_> {
     }
 
     fn check(&mut self, snap: &DesignSnapshot) -> io::Result<u8> {
+        if snap.profile_diags.iter().any(|d| d.severity == Severity::Error) {
+            self.stage("check", "error", "invalid factory profile document", vec![])?;
+            return Ok(2);
+        }
         if snap.docs.is_none() {
             self.stage("check", "not_applicable", "not applicable", vec![("findings", Value::Arr(vec![]))])?;
             return Ok(0);
@@ -501,6 +509,25 @@ mod tests {
         assert_eq!(json_lines(&stdout)[1].get("profile"), Some(&s("Pilot")));
         assert!(fs::read_to_string(pilot.join("README.txt")).unwrap().contains("Pilot"));
         assert!(fs::read_to_string(pilot.join("ledctl-bom.csv")).unwrap().lines().next().unwrap().contains("LCSC Part #"));
+        fs::write(&layout, format!("{original}\nfactory(\"Pilot\")\nrules({{track: 0.10mm}})\n")).unwrap();
+        let (code, stdout, stderr) = command(project, &["--check", "--json"]);
+        assert_eq!(code, 1, "{stdout} {stderr}");
+        let stages = json_lines(&stdout);
+        let check = &stages[1];
+        let warnings: Vec<_> = check.get("findings").unwrap().as_arr().unwrap().iter()
+            .filter(|v| v.get("severity").and_then(Value::as_str) == Some("warning")).collect();
+        assert_eq!(check.get("warnings").and_then(Value::as_u64), Some(warnings.len() as u64));
+        assert_eq!(warnings.iter().filter(|v| v.get("rule").and_then(Value::as_str) == Some("factory:Pilot:track")).count(), 1);
+
+        fs::write(&house, "// Missing capabilities\nprofile(\"Pilot\", {})").unwrap();
+        let invalid_profile = scratch.join("invalid-profile");
+        for flags in [vec!["--check", "--json"], vec!["--export", invalid_profile.to_str().unwrap(), "--json"]] {
+            let (code, stdout, stderr) = command(project, &flags);
+            assert_eq!(code, 2, "{stdout} {stderr}");
+            assert_eq!(json_lines(&stdout)[1].get("status"), Some(&s("error")));
+            assert!(stderr.contains("pilot.export.splash:2:"), "{stderr}");
+        }
+        assert!(!invalid_profile.exists());
         fs::write(layout, original).unwrap();
         fs::remove_file(house).unwrap();
     }

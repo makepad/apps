@@ -82,15 +82,17 @@ pub fn read(doc: DocId, text: &str) -> (Vec<ProfileDef>, Vec<Diag>) {
             // so brackets and profile calls inside comments or strings never start a statement.
             let mut start = 0;
             let mut depth = 0usize;
+            // Tokens are read through their accessors: `LexedToken` is a provided type whose
+            // fields only rustc lays out, so JIT-compiled code never reaches them directly.
             for t in lex_with(text, &units) {
-                let word = &text[t.span.clone()];
-                if t.preceded_by_newline && (depth == 0 || word == "profile") {
-                    let part = &text[start..t.span.start];
+                let word = &text[t.span()];
+                if t.preceded_by_newline() && (depth == 0 || word == "profile") {
+                    let part = &text[start..t.start()];
                     accept(start, part, syntax::parse_with(part, &units));
-                    start = t.span.start;
+                    start = t.start();
                     depth = 0;
                 }
-                match t.token.kind() {
+                match t.token().kind() {
                     ScriptTokenTag::OpenCurly | ScriptTokenTag::OpenRound | ScriptTokenTag::OpenSquare => depth += 1,
                     ScriptTokenTag::CloseCurly | ScriptTokenTag::CloseRound | ScriptTokenTag::CloseSquare => depth = depth.saturating_sub(1),
                     _ => {}

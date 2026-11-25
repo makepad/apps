@@ -2055,7 +2055,7 @@ fn part_place_plans_the_panes_drag_or_tray_drop_and_places_the_footprint() {
 }
 
 #[test]
-fn part_place_and_rotate_report_the_correction_from_the_requested_pose() {
+fn part_place_rotate_and_tidy_report_the_correction_from_the_requested_pose() {
     use fab_elec_board::placement::{body_at, placed_courtyard, PlacementIndex};
 
     let (engine, mailbox, ..) = setup();
@@ -2092,7 +2092,7 @@ fn part_place_and_rotate_report_the_correction_from_the_requested_pose() {
 
     let mut exact = args.clone();
     exact.push(("legalise".into(), "@off".into()));
-    let notes = invoke(&mut engine, "elec.part.place", exact);
+    let notes = invoke(&mut engine, "elec.part.place", exact.clone());
     assert_eq!(placed(&engine, &part.path).at, mcu.at, "off keeps the exact requested anchor");
     assert!(notes.is_empty() && !clear(&engine), "off leaves the requested overlap and has no correction to report");
     invoke(&mut engine, "elec.part.place", args);
@@ -2120,6 +2120,45 @@ fn part_place_and_rotate_report_the_correction_from_the_requested_pose() {
     assert_eq!((rotated.rot, rotated.side), (turned, landed.side), "the corrected turn keeps the requested angle and side");
     assert!(rotated.at != beside && clear(&engine), "rotation about the anchor adds a move to clear the neighbour");
     assert!(notes.iter().any(|(key, _)| key == "legalised"), "the rotation answer reports its correction");
+
+    invoke(&mut engine, "elec.part.place", exact.clone());
+    let overlap = board(&engine).clone();
+    assert!(!clear(&engine), "the exact move gives Tidy an overlapping pair");
+    let notes = invoke(&mut engine, "elec.place", vec![]);
+    assert!(clear(&engine), "tidying the whole board clears every courtyard pair");
+    let tidied = placed(&engine, &part.path);
+    let row = format!(r#"[{{part: "{}" moved_mm: {:.3}}}]"#, part.refdes, tidied.at.dist(mcu.at) / 1e6);
+    assert_eq!(notes, [("legalised".into(), row)], "Tidy reports the corrected part and its displacement");
+    for old in overlap.placed.iter().filter(|p| p.comp != part.comp) {
+        assert_eq!(board(&engine).placed_of(old.comp).unwrap().at, old.at, "Tidy moved {}", old.refdes);
+    }
+    let history = engine.log().entries.len();
+    mailbox.push(Cmd::Invoke { tool: "elec.place".into(), args: vec![], by: By::Person, preview: false, ticket: Ticket(90) });
+    let refused = until_answer(&mut engine, &mailbox);
+    assert!(matches!(refused.outcomes.as_slice(), [(Ticket(90), Outcome::Refused(why))]
+        if why.text == "Every part already sits on a legal spot."), "a legal board explains why Tidy did nothing");
+    assert_eq!(engine.log().entries.len(), history, "a second Tidy adds no undo step");
+
+    invoke(&mut engine, "elec.part.place", exact);
+    // Only the MCU is in scope. The smaller resistor keeps its spot.
+    invoke(&mut engine, "elec.place", tool_args([("parts", &mcu.path)]));
+    assert_eq!(placed(&engine, &part.path).at, mcu.at, "a named scope leaves even a smaller overlapping neighbour fixed");
+    mailbox.push(Cmd::Undo);
+    let undone = until_answer(&mut engine, &mailbox);
+    assert!(undone.rejected.is_empty() && !clear(&engine), "one undo restores the overlapping pair");
+    let both = format!("{},{}", part.refdes, mcu.refdes);
+    invoke(&mut engine, "elec.place", tool_args([("parts", &both), ("pin", &part.path)]));
+    assert!(placed(&engine, &part.path).at == mcu.at && clear(&engine), "the pinned resistor settles before the larger MCU");
+    mailbox.push(Cmd::Undo);
+    assert!(until_answer(&mut engine, &mailbox).rejected.is_empty(), "the pin-prioritised move undoes");
+    let resistor = placed(&engine, &part.path);
+    mailbox.push(commit(vec![DesignOp::Board { unit: overlap.unit, op: BoardOp::SetField {
+        item: resistor.id, field: fab_elec_board::Field::Locked(true),
+    } }], "Lock the overlapping resistor"));
+    assert!(until_answer(&mut engine, &mailbox).rejected.is_empty(), "the lock commits");
+    invoke(&mut engine, "elec.place", tool_args([("parts", &both), ("pin", &mcu.path), ("mode", "@legalise")]));
+    assert_eq!(placed(&engine, &part.path).at, resistor.at, "a named locked resistor stays fixed even against a pinned MCU");
+    assert!(placed(&engine, &mcu.path).at != mcu.at && clear(&engine), "the named MCU clears the lock");
 }
 
 #[test]

@@ -15,7 +15,8 @@
 //!   Stop and Discard.
 //! - Selection: Rotate (R or Shift+R), Flip (B), and Arrange (align courtyard edges or
 //!   centres and distribute equal gaps). Shift-click adds or removes a part under Select.
-//! - The board: Fill (the ground net poured on the active copper layer, as F does with nothing
+//! - The board: Tidy (move illegally placed parts in the selection, or on the whole board when
+//!   no parts are selected), Fill (the ground net poured on the active copper layer, as F does with nothing
 //!   under the pointer), Check rules (the board's Check list beside the strip), Update from the
 //!   circuit (the circuit's parts the board does not place yet, placed beside the board), Export
 //!   (the board's fabrication files, `elec.export`, which the host runs: [`BoardStripAction::Export`]).
@@ -29,18 +30,24 @@
 //! - `a_route_all`, `a_route_selected`, `a_clear_routes`, `a_method`: routing; `a_shove`, an
 //!   independent toggle (a radio button that turns off on a second click).
 //! - `a_rotate`, `a_flip`, `a_arrange`: the selection.
-//! - `a_fill`, `a_check`, `a_update`, `a_export`: the board.
+//! - `a_tidy`, `a_fill`, `a_check`, `a_update`, `a_export`: the board.
 //!
 //! Cost: per pointer event one test against the strip's rectangle; per frame the strip's own
 //! draw. Its buttons are written only when what they show changes ([`StripShow`]).
 
 use super::plan::{Arrangement, Axis, Edge};
-use fab_elec_core::{Angle, BoardId};
+use fab_elec_core::{Angle, BoardId, CompId};
 use fab_elec_route::Method;
 use makepad_widgets_core::*;
 
 /// The strip's parts a pointer over is the strip's.
 pub const STRIP_PARTS: &[&[LiveId]] = &[ids!(strip)];
+
+/// The boards with an outstanding Tidy press on the current plate, shared by their panes.
+#[derive(Default)]
+pub struct Tidying {
+    pub boards: std::collections::HashSet<BoardId>,
+}
 
 /// A mode of the strip.
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
@@ -80,6 +87,7 @@ pub struct StripShow {
     pub clear_routes: bool,
     pub transform: bool,
     pub arrange: bool,
+    pub tidy_busy: bool,
     /// Drawn copper pushes the tracks in its way.
     pub shove: bool,
 }
@@ -98,6 +106,7 @@ pub enum StripPress {
     ArrangeMenu,
     /// The Shove switch: it flips.
     Shove,
+    Tidy,
     Fill,
     Check,
     Update,
@@ -131,6 +140,8 @@ pub enum BoardStripAction {
     Method(usize),
     ArrangeMenu { pane: WidgetUid, unit: BoardId, enabled: [bool; 8], anchor: Rect },
     Arrange { pane: WidgetUid, unit: BoardId, command: Arrangement },
+    /// Tidy selected parts, or all unlocked parts on this board when the selection is empty.
+    Tidy { unit: BoardId, parts: Vec<CompId> },
     /// Export the board's fabrication files (`elec.export` of this unit, run by the host).
     Export(BoardId),
 }
@@ -152,6 +163,7 @@ pub fn strip_presses(cx: &mut Cx, tools: &WidgetRef, actions: &Actions) -> Vec<S
         (ids!(a_rotate), StripPress::Part(PartEdit::Rotate(Angle::QUARTER))),
         (ids!(a_flip), StripPress::Part(PartEdit::Flip)),
         (ids!(a_arrange), StripPress::ArrangeMenu),
+        (ids!(a_tidy), StripPress::Tidy),
         (ids!(a_fill), StripPress::Fill),
         (ids!(a_check), StripPress::Check),
         (ids!(a_update), StripPress::Update),
@@ -176,6 +188,7 @@ pub fn apply_strip(cx: &mut Cx, tools: &WidgetRef, show: &StripShow) {
         tools.radio_button(cx, id).set_active(cx, show.armed.tool == tool, Animate::No);
     }
     tools.radio_button(cx, ids!(a_shove)).set_active(cx, show.shove, Animate::No);
+    tools.button(cx, ids!(a_tidy)).set_loading(cx, show.tidy_busy);
     for (id, on) in [
         (ids!(a_route_all), show.route_all),
         (ids!(a_route_selected), show.route_selected),

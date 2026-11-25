@@ -51,6 +51,7 @@ use fab_elec_view::instruments::bench_setup::{BenchCheck, CheckBench};
 use fab_elec_view::live::views::{changed_lines, EditOrigin, ElecEditor, ElecOutsideEdit};
 use fab_elec_view::{board_rows, board_texels, part_rows, sheet_rows, sheet_texels, with_flash, DesignSnapshot, ElecLive, ItemStates, SheetIndex, StatesOf, ViewAction, ViewState};
 use fab_elec_view::board::BoardDraws;
+use fab_elec_view::board::tools::Tidying;
 use fab_elec_view::req_list::{AddRefused, ReqAction};
 use fab_model::eval::Evaluated;
 use fab_model::program::ScriptEnv;
@@ -861,6 +862,8 @@ struct ActionCall {
     by: By,
     call: Option<u64>,
     bed: u64,
+    /// The board strip waiting for this call, including time in the queue.
+    tidy: Option<BoardId>,
     /// A `fab.elec_text` call's change (its name is [`ELEC_TEXT`]); None for a catalog action.
     text: Option<TextAsk>,
 }
@@ -887,10 +890,16 @@ pub struct TextAsk {
     pub change: fab_elec_host::doc_actions::TextChange,
 }
 
-/// An edit in the engine: the call to answer (None: nobody waits), its action's name, the
+#[derive(Clone, Copy)]
+enum EngineCaller {
+    Chat(u64),
+    Tidy { bed: u64, unit: BoardId },
+}
+
+/// An edit in the engine: the caller to answer (None: nobody waits), its action's name, the
 /// receiver of its one outcome, and for a text change what its answer says beside the commit.
 struct EngineCall {
-    call: Option<u64>,
+    call: Option<EngineCaller>,
     name: &'static str,
     rx: std::sync::mpsc::Receiver<Outcome>,
     text: Option<TextDone>,
@@ -1054,6 +1063,7 @@ impl ElecHost {
     /// The loaded boards are drawn first, without fills.
     /// `steps` supplies numbers, including early reservations; `logged` tracks logged entries.
     pub fn start(cx: &mut Cx, bed: u64, plate: Option<String>, docs: Arc<fab_model::Docs>, assets: Arc<fab_model::ElecAssets>, steps: Arc<AtomicU64>, logged: Arc<AtomicU64>) -> ElecHost {
+        cx.global::<Tidying>().boards.clear();
         let mut host = ElecHost {
             started: Cx::monotonic_now(),
             scene_timed: false,
@@ -1264,6 +1274,7 @@ impl ElecHost {
         self.assets = assets;
         log!("electronics: another document is on the bed; the engine loads its {} electronics documents{}", docs.len(), if docs.is_empty() { " (none: no board)" } else { "" });
         self.bed = bed;
+        cx.global::<Tidying>().boards.clear();
         self.plate = plate;
         // Another plate's bench is a run of its own: a Stop of the one before does not hold it,
         // so the first want (a shown scope, Play) plays it.
@@ -1699,11 +1710,25 @@ impl ElecHost {
                     Request::Quantity(q) => { self.bom_quantity = *q; self.bom_design = None; }
                 }
             }
-            // The board strip's Export: the person's `elec.export` of the pane's board.
+            // Board strip commands run as the person on the pane's board.
             for action in actions.iter().filter_map(|action| action.downcast_ref::<fab_elec_view::board::tools::BoardStripAction>()) {
-                if let fab_elec_view::board::tools::BoardStripAction::Export(unit) = action {
-                    let name = self.driver.snap().and_then(|snap| snap.design.unit(*unit)).map(|unit| unit.name.clone());
-                    self.run_action(cx, "elec.export", name.map(|name| ("board".to_string(), name)).into_iter().collect(), By::Person, None);
+                use fab_elec_view::board::tools::BoardStripAction;
+                match action {
+                    BoardStripAction::Tidy { unit, parts } => {
+                        let Some(unit) = self.driver.snap().and_then(|snap| snap.design.unit(*unit)) else { continue };
+                        let mut args = vec![("unit".into(), unit.name.clone())];
+                        if !parts.is_empty() {
+                            let Some(names) = parts.iter().map(|id| unit.circuit.comps.get(id.ix()).map(|c| c.refdes.as_str()))
+                                .collect::<Option<Vec<_>>>() else { continue };
+                            args.push(("parts".into(), names.join(",")));
+                        }
+                        self.queue_action(cx, "elec.place", args, By::Person, Some(EngineCaller::Tidy { bed: self.bed, unit: unit.id }));
+                    }
+                    BoardStripAction::Export(unit) => {
+                        let name = self.driver.snap().and_then(|snap| snap.design.unit(*unit)).map(|unit| unit.name.clone());
+                        self.run_action(cx, "elec.export", name.map(|name| ("board".to_string(), name)).into_iter().collect(), By::Person, None);
+                    }
+                    _ => {}
                 }
             }
             for action in actions.iter().filter_map(|a| a.as_widget_action()?.action.downcast_ref::<ReqAction>()) {
@@ -2508,13 +2533,23 @@ impl ElecHost {
     /// Cost on the UI: O(args) for the check and one mailbox push or pool submit; nothing per
     /// frame.
     pub fn run_action(&mut self, cx: &mut Cx, name: &str, args: Vec<(String, String)>, by: By, call: Option<u64>) {
+        self.queue_action(cx, name, args, by, call.map(EngineCaller::Chat));
+    }
+
+    fn queue_action(&mut self, cx: &mut Cx, name: &str, args: Vec<(String, String)>, by: By, caller: Option<EngineCaller>) {
+        let call = match caller { Some(EngineCaller::Chat(id)) => Some(id), _ => None };
         let Some(def) = fab_elec_design::action::find(name) else {
             return self.answer(call, Err(format!("no electronics action {name}")));
         };
         if let Err(diag) = def.check_args(&args) {
             return self.refuse_form(cx, call, add_form(name, by, &args), diag.message);
         }
-        self.held_calls.push_back(ActionCall { name: def.name, args, by, call, bed: self.bed, text: None });
+        let tidy = if let Some(EngineCaller::Tidy { unit, .. }) = caller {
+            if !cx.global::<Tidying>().boards.insert(unit) { return; }
+            cx.redraw_all();
+            Some(unit)
+        } else { None };
+        self.held_calls.push_back(ActionCall { name: def.name, args, by, call, bed: self.bed, tidy, text: None });
         self.release_calls(cx);
     }
 
@@ -2524,7 +2559,7 @@ impl ElecHost {
     /// one undo step. It waits behind the calls before it, and the calls after it wait for it.
     /// Cost on the UI: O(1) to hold; the search and the compile run on the pool.
     pub fn run_text(&mut self, cx: &mut Cx, ask: TextAsk, by: By, call: Option<u64>) {
-        self.held_calls.push_back(ActionCall { name: ELEC_TEXT, args: Vec::new(), by, call, bed: self.bed, text: Some(ask) });
+        self.held_calls.push_back(ActionCall { name: ELEC_TEXT, args: Vec::new(), by, call, bed: self.bed, tidy: None, text: Some(ask) });
         self.release_calls(cx);
     }
 
@@ -2735,7 +2770,7 @@ impl ElecHost {
                         self.driver.docs(vec![DocSet::Add { name: doc.clone(), text: text.into() }], format!("Add {doc}"), held.by, tx);
                         let text = TextDone { form_name: add_form(held.name, held.by, &held.args).map(str::to_owned),
                             doc, rev: self.doc_load_rev, lines, compiled: Ok(()), id: None, evaluated: None };
-                        self.engine_calls.push(EngineCall { call: held.call, name: held.name, rx, text: Some(text), scope: None, before: None });
+                        self.engine_calls.push(EngineCall { call: held.call.map(EngineCaller::Chat), name: held.name, rx, text: Some(text), scope: None, before: None });
                     }
                     Err(why) => self.refuse_form(cx, held.call, add_form(held.name, held.by, &held.args), why),
                 }
@@ -2750,7 +2785,11 @@ impl ElecHost {
             let before = checks.then(|| shown_findings(snap));
             let (tx, rx) = std::sync::mpsc::channel();
             self.driver.invoke(held.name.to_string(), held.args, false, held.by, tx);
-            self.engine_calls.push(EngineCall { call: held.call, name: held.name, rx, text: None, scope: None, before });
+            let call = match held.tidy {
+                Some(unit) => Some(EngineCaller::Tidy { bed: held.bed, unit }),
+                None => held.call.map(EngineCaller::Chat),
+            };
+            self.engine_calls.push(EngineCall { call, name: held.name, rx, text: None, scope: None, before });
         }
     }
 
@@ -2872,7 +2911,7 @@ impl ElecHost {
                 let text = TextDone {
                     form_name: check.form_name, doc: check.name, rev: check.rev, lines: checked.lines, compiled: checked.compiled, id: Some(check.doc), evaluated: checked.evaluated,
                 };
-                self.engine_calls.push(EngineCall { call: check.call, name: ELEC_TEXT, rx, text: Some(text), scope: None, before });
+                self.engine_calls.push(EngineCall { call: check.call.map(EngineCaller::Chat), name: ELEC_TEXT, rx, text: Some(text), scope: None, before });
             }
         }
         true
@@ -3030,6 +3069,14 @@ impl ElecHost {
                 Err(TryRecvError::Disconnected) => Err(()),
             };
             let EngineCall { call, name, text, scope, before, .. } = self.engine_calls.remove(at);
+            let call = match call {
+                Some(EngineCaller::Chat(id)) => Some(id),
+                Some(EngineCaller::Tidy { bed, unit }) => {
+                    if bed == self.bed && cx.global::<Tidying>().boards.remove(&unit) { cx.redraw_all(); }
+                    None
+                }
+                None => None,
+            };
             if name == "elec.bom.field.set" && call.is_none() {
                 let result = match &outcome {
                     Ok(Outcome::Done { label, .. }) => Ok(label.clone()),
@@ -5147,6 +5194,49 @@ bench("press", {circuit: "ledavr"}, fn(b, c) {
         assert!(edits(&sent).is_empty(), "another plate on the bed is no edit, whatever its documents");
     }
 
+    fn idle(host: &mut ElecHost, cx: &mut Cx, what: &str) {
+        let deadline = Instant::now() + HANG_GUARD;
+        loop {
+            host.event(cx, &Event::Signal);
+            if !host.busy() && host.driver.snap().is_some() && host.engine_calls.is_empty() && host.read_calls.is_empty() && host.held_calls.is_empty()
+                && host.export_calls.is_empty() && host.check_waits.is_empty() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{what}: the engine reaches idle with its calls answered");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn tidy_press_stays_busy_until_its_commit_or_refusal() {
+        use fab_elec_view::board::tools::BoardStripAction;
+        let _cx = crate::cx_shared();
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        crate::chat::register_elec_actions();
+        let mut host = ElecHost::start(&mut cx, 1, None, ledctl_plate(), Arc::default(), Arc::default(), Arc::default());
+        idle(&mut host, &mut cx, "loaded");
+        let unit = host.design().unwrap().units[0].id;
+        let args = [("part", "mcu.boot_r"), ("at", "[25mm 14mm]"), ("legalise", "@off")];
+        host.run_action(&mut cx, "elec.part.place", args.map(|(k, v)| (k.into(), v.into())).into(), By::Person, None);
+        idle(&mut host, &mut cx, "overlap");
+        let press = || Box::new(BoardStripAction::Tidy { unit, parts: vec![] });
+        for moves in [true, false] {
+            let before = host.undo_step();
+            host.set_settled(false);
+            host.event(&mut cx, &Event::Actions(vec![press(), press()]));
+            assert!(cx.global::<Tidying>().boards.contains(&unit), "the first press shows busy while queued");
+            assert_eq!(host.held_calls.len(), 1, "a repeated press queues no second Tidy");
+            host.set_settled(true);
+            host.release_calls(&mut cx);
+            assert!(cx.global::<Tidying>().boards.contains(&unit), "dispatch keeps the button busy");
+            idle(&mut host, &mut cx, "Tidy answer");
+            assert!(!cx.global::<Tidying>().boards.contains(&unit), "the answer clears busy");
+            assert_eq!(host.undo_step() != before, moves, "only the first Tidy commits");
+        }
+        let snap = host.driver.snap().unwrap();
+        assert_eq!(snap.last_refusal.as_ref().unwrap().text, "Every part already sits on a legal spot.");
+    }
+
     /// The AI's edit tool through the host (`run_action`, stage 1 of the AI edit path): an AI
     /// value edit commits as the part card's edit would, answers its call once with the step it
     /// committed, sends one cue from the commit (its label and its part, origin AI) and undoes
@@ -5163,18 +5253,6 @@ bench("press", {circuit: "ledavr"}, fn(b, c) {
             ("ledctl.bench.splash", include_str!("../../elec/fixtures/ledctl.bench.splash")),
         ].into_iter().map(|(file, text)| (file.to_string(), Arc::<str>::from(text))).collect());
         let mut host = ElecHost::start(&mut cx, 1, None, bed.clone(), Arc::default(), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
-        let idle = |host: &mut ElecHost, cx: &mut Cx, what: &str| {
-            let deadline = Instant::now() + HANG_GUARD;
-            loop {
-                host.event(cx, &Event::Signal);
-                if !host.busy() && host.driver.snap().is_some() && host.engine_calls.is_empty() && host.read_calls.is_empty() && host.held_calls.is_empty()
-                    && host.export_calls.is_empty() && host.check_waits.is_empty() {
-                    return;
-                }
-                assert!(Instant::now() < deadline, "{what}: the engine reaches idle with its calls answered");
-                std::thread::sleep(Duration::from_millis(2));
-            }
-        };
         let cues = |actions: &Actions| -> Vec<ElecOutsideEdit> { actions.iter().filter_map(|a| a.downcast_ref::<ElecOutsideEdit>()).cloned().collect() };
         let resistance = |host: &ElecHost| host.design().expect("a snapshot").units[0].circuit.comp("mcu.boot_r")
             .and_then(|comp| comp.value.as_ref()?.qty).expect("the boot resistor has a resistance").si;

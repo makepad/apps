@@ -77,13 +77,36 @@ pub struct WorkCounts {
     pub retries: u32,
     /// Of `expansions`, the work of attempts that were rolled back.
     pub discarded: u64,
+    /// Grid search expansions, including the first pass and rip-up.
+    pub by_search: SearchExpansions,
+    /// Grid search expansions during rip-up attempts, including their restores.
+    pub by_attempt: AttemptExpansions,
+    /// Nets open at the end of the grid router's first pass.
+    pub open_after_first_pass: u32,
 }
 
-// Additive: `retries` and `discarded` are written only when nonzero, each tagged, so work counts
-// without a rollback keep their hash.
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
+pub struct SearchExpansions {
+    pub widening: u64,
+    pub blockers: u64,
+    pub priced_blockers: u64,
+    pub what_if: u64,
+    pub escape: u64,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
+pub struct AttemptExpansions {
+    pub kept: u64,
+    pub rolled_back: u64,
+    /// Of `rolled_back`, expansions after a net ended its rip loop open with no fresh blockers.
+    pub after_unkeepable: u64,
+}
+
+// Each added counter has its own tag and contributes nothing to the hash when zero.
 impl fab_elec_core::canon::Canon for WorkCounts {
     fn canon(&self, w: &mut fab_elec_core::canon::Writer) {
-        let WorkCounts { expansions, embeds, transactions, rips, retries, discarded } = self;
+        let WorkCounts { expansions, embeds, transactions, rips, retries, discarded,
+            by_search, by_attempt, open_after_first_pass } = self;
         expansions.canon(w);
         embeds.canon(w);
         transactions.canon(w);
@@ -95,6 +118,25 @@ impl fab_elec_core::canon::Canon for WorkCounts {
         if *discarded != 0 {
             w.tag(2);
             discarded.canon(w);
+        }
+        for (tag, count) in [
+            (3, by_search.widening),
+            (4, by_search.blockers),
+            (5, by_search.priced_blockers),
+            (6, by_search.what_if),
+            (7, by_search.escape),
+            (8, by_attempt.kept),
+            (9, by_attempt.rolled_back),
+            (10, by_attempt.after_unkeepable),
+        ] {
+            if count != 0 {
+                w.tag(tag);
+                count.canon(w);
+            }
+        }
+        if *open_after_first_pass != 0 {
+            w.tag(11);
+            open_after_first_pass.canon(w);
         }
     }
 }

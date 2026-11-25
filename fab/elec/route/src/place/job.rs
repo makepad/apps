@@ -111,9 +111,13 @@ pub(crate) fn run(
     let opts = SeedOpts { demand: true, rooms: job.rooms.clone(), ..SeedOpts::default() };
     let mut watch = Watch { base, held: job.held, add: &add, problem: &problem, start: &start, progress, offer, last: None, matching: false };
     let report = seed_watched(&board, &job.circuit, &problem, &mut poses, &opts, &mut watch, Some(&pool));
-    let (step, mut last) = watch.last.take().expect("the seed tells of its first seeding");
+    let Some((step, mut last)) = watch.last.take() else {
+        return Err("placement cancelled before its first proposal".into())
+    };
     if !report.conformed.is_empty() {
-        Arc::make_mut(&mut last).metrics.conformed = report.conformed.iter().map(conformed).collect();
+        let metrics = &mut Arc::make_mut(&mut last).metrics;
+        metrics.conformed = report.conformed.iter().map(conformed).collect();
+        metrics.seat_guard = report.seat_guard.as_ref().map(|g| g.explanation());
     }
     (watch.offer)(step, last, true);
     Ok(())
@@ -135,6 +139,8 @@ struct Watch<'a> {
 }
 
 impl SeedWatch for Watch<'_> {
+    fn cancelled(&self) -> bool { self.progress.cancelled() }
+
     fn kept(&mut self, round: &SeedRound) -> bool {
         let made = Arc::new(proposal(self.base, self.add, self.problem, self.start, round, self.held));
         let step = round.round as u32;
@@ -243,6 +249,7 @@ fn proposal(base: &Board, add: &[Placed], problem: &PlaceProblem, start: &[Pose]
         fix_rounds: 0,
         // the job adds the conform's rows to its final offer
         conformed: Vec::new(),
+        seat_guard: None,
     };
     PlaceOffer { ops, metrics }
 }

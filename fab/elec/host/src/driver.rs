@@ -2278,6 +2278,39 @@ mod tests {
         thread.join().expect("the route worker exits when its channel closes");
     }
 
+    #[test]
+    fn a_place_answer_explains_the_choice_when_the_leds_have_seats() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let steps = Arc::new(AtomicU64::new(0));
+        let logged = Arc::new(AtomicU64::new(0));
+        let design = ledctl();
+        let unit = &design.units[0];
+        let parts = unit.board.as_ref().unwrap().placed.iter()
+            .filter(|p| unit.circuit.comps[p.comp.ix()].part.kind != fab_elec_parts::PartKind::Led)
+            .map(|p| p.path.as_str()).collect::<Vec<_>>().join(" ");
+        let mut driver = Driver::<()>::new(&mut cx, steps.clone(), logged.clone());
+        driver.load(&mut cx, None, move |_| Engine::new(design, Arc::new(Factories::new()), steps, logged, "place".into()).with_app_tools());
+        finish(&mut driver, &mut cx);
+        let (woke, wakes) = mpsc::channel();
+        let (handle, inbox) = route_channel(move || { let _ = woke.send(()); });
+        let thread = std::thread::spawn(move || RouteWorker::new(inbox, Arc::new(OwnThreads)).run());
+        driver.router = Some(Router::new(handle));
+        let (reply, receiver) = mpsc::channel();
+        let args = vec![("mode".into(), "@place".into()), ("panel".into(), "@free".into()), ("parts".into(), parts)];
+        driver.invoke("elec.place".into(), args, false, By::Ai { turn: 1, call: 1 }, reply);
+        finish(&mut driver, &mut cx);
+        let mut answer = None;
+        show(&mut driver, &mut cx, &wakes, |_, _| {
+            answer = receiver.try_recv().ok();
+            answer.is_some()
+        });
+        let Some(Outcome::Done { notes, .. }) = answer else { panic!("placing with standing LEDs answers Done") };
+        let line = &notes.iter().find(|(key, _)| key == "seat_guard").expect("the answer explains the seat guard").1;
+        assert!((line.contains("seats kept:") || line.contains("plain kept:")) && line.contains(" mm against "), "{line}");
+        drop(driver);
+        thread.join().unwrap();
+    }
+
     /// Why: stopping a job commits exactly its shown partial while the worker is still held.
     #[test]
     fn stopping_a_route_job_keeps_what_it_has_routed() {

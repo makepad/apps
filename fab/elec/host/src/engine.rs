@@ -436,6 +436,9 @@ fn place_notes(design: &Design, sample: &Sample) -> Option<Vec<(String, String)>
     if place.held > 0 {
         notes.push(("panel_held".to_owned(), format!("{{count: {} why: {}}}", place.held, quote(crate::board_actions::PANEL_HELD_REASON))));
     }
+    if let Some(line) = &place.seat_guard {
+        notes.push(("seat_guard".to_owned(), quote(line)));
+    }
     if !place.no_room.is_empty() {
         let names: Vec<_> = place.no_room.iter().map(|&comp| refdes(comp)).collect();
         notes.push(("no_room".to_owned(), format!("[{}]", names.join(" "))));
@@ -467,6 +470,7 @@ fn place_notes(design: &Design, sample: &Sample) -> Option<Vec<(String, String)>
                 ConformStatus::SkippedMixedSides => Some("two_sides"),
                 ConformStatus::SkippedFixed => Some("fixed_part"),
                 ConformStatus::HeldApart => Some("held_apart"),
+                ConformStatus::RefusedAlike => Some("fewer_groups_alike"),
             };
             row += &why.map_or_else(|| " kept: true".to_owned(), |why| format!(" kept: false why: {}", quote(why)));
             if let (Some(over), Some(length)) = (group.overflow, group.wirelength) {

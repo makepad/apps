@@ -185,8 +185,8 @@ fn problem_cost_legalise_and_seed() {
             let mut told = Told::default();
             let report = seed_watched(&board, &circuit, &held, &mut poses, &SeedOpts { demand: true, ..SeedOpts::default() },
                 &mut told, Some(&pool));
-            print_seat_trials(name, &board, &circuit, &held, &report, &told);
-            check_unseated_end(name, &board, &circuit, &held, &poses, &report, &pool);
+            print_seat_trials(name, &board, &circuit, &held, &report);
+            check_unseated_end(name, &board, &held, &poses, &report, &told);
         }
         check_legalise(name, &board, &circuit, &problem);
         check_instances(name, &board, &circuit);
@@ -251,6 +251,20 @@ fn lamps_conform_to_their_standing_leds() {
     assert_eq!(report, decisions(seed(&board, &circuit, &problem, &mut serial, &opts)));
     assert_eq!(poses, serial);
     assert!(report.unplaced.is_empty(), "held LEDs: {:?}", report.unplaced);
+    // A stop during comparison ends at its first checkpoint. Neither private run
+    // can publish a partial or change the caller's poses before a winner exists.
+    struct Stop(std::cell::Cell<bool>);
+    impl SeedWatch for Stop {
+        fn cancelled(&self) -> bool { self.0.set(true); true }
+        fn kept(&mut self, _: &SeedRound) -> bool { panic!("offered a private placement") }
+        fn matching(&mut self, _: usize, _: usize, _: fab_elec_core::BlockId) -> bool { panic!("offered a private group") }
+    }
+    let hand: Vec<_> = problem.movables.iter().map(|m| m.start).collect();
+    let mut stopped = hand.clone();
+    let mut stop = Stop(std::cell::Cell::new(false));
+    let partial = seed_watched(&board, &circuit, &problem, &mut stopped, &opts, &mut stop, None);
+    assert!(stop.0.get() && partial.seat_guard.is_none() && partial.conformed.is_empty());
+    assert_eq!(stopped, hand);
     let after = posed(&board, &problem, &poses, &[]);
     legal("ledctl", "held LEDs", &after, &problem, &edge_parts(&circuit));
 
@@ -267,7 +281,7 @@ fn lamps_conform_to_their_standing_leds() {
         (if anchor.side == Side::Bottom { (at.mirrored_x(0), rot.neg()) } else { (at, rot) }, p.side == anchor.side)
     };
     let offsets: Vec<_> = groups[0].iter().map(frame).collect();
-    assert_eq!((row.status, row.copies, row.members_per_copy), (ConformStatus::Kept, 8, 2), "{row:?}");
+    assert_eq!((row.status, row.copies, row.members_per_copy), (report.seat_guard.as_ref().unwrap().decision(), 8, 2), "{row:?}");
     assert!(offsets.iter().all(|p| *p == offsets[0]), "every resistor matches in its LED's frame");
 }
 
@@ -334,38 +348,26 @@ fn two_held_leds_report_the_part_blocking_the_common_seat() {
 }
 
 #[test]
-fn seat_guard_compares_unplaced_then_broken_nears_then_overflow() {
-    use ConformStatus::{Kept, RefusedNear, RefusedOver, SkippedUnplaced};
-    let score = |missing, broken, over| RoundScore { unplaced: (0..missing).collect(), broken, over };
+fn seat_guard_compares_unplaced_then_broken_nears_then_groups_alike_then_overflow() {
+    use ConformStatus::{Kept, RefusedAlike, RefusedNear, RefusedOver, SkippedUnplaced};
+    let score = |missing, broken, alike, over| RoundScore { unplaced: (0..missing).collect(), broken, alike, over };
     for (seated, expected) in [
-        (score(2, 0, 0), SkippedUnplaced), (score(0, 2, 20), Kept),
-        (score(1, 2, 0), RefusedNear), (score(1, 0, 20), Kept),
-        (score(1, 1, 11), RefusedOver), (score(1, 1, 10), Kept),
+        (score(2, 0, 2, 0), SkippedUnplaced), (score(0, 2, 0, 20), Kept),
+        (score(1, 2, 2, 0), RefusedNear), (score(1, 0, 0, 20), Kept),
+        (score(1, 1, 0, 0), RefusedAlike), (score(1, 1, 2, 20), Kept),
+        (score(1, 1, 1, 11), RefusedOver), (score(1, 1, 1, 10), Kept),
     ] {
-        let guard = SeatGuard { plain: score(1, 1, 10), seated };
+        let guard = SeatGuard { plain: score(1, 1, 1, 10), seated };
         assert_eq!(guard.decision(), expected, "{guard:?}");
+        assert!(guard.explanation().starts_with(if expected == Kept { "seats kept" } else { "plain kept" }));
     }
 }
 
 /// Compare the bare-panel candidates with the layout by hand. Only the packed seed supplies
 /// candidates; the authored poses below are read after the seed returns.
 fn print_seat_trials(
-    name: &str, board: &Board, circuit: &fab_elec_circuit::Circuit, problem: &PlaceProblem, report: &SeedReport, told: &Told,
+    name: &str, board: &Board, circuit: &fab_elec_circuit::Circuit, problem: &PlaceProblem, report: &SeedReport,
 ) {
-    let guard = report.seat_guard.as_ref().expect("the held mates have round-zero trials");
-    let decision = guard.decision();
-    for (kind, score) in [("seated", &guard.seated), ("plain", &guard.plain)] {
-        let missing: Vec<_> = score.unplaced.iter().map(|&m| &circuit.comps[problem.movables[m].comp.ix()].path).collect();
-        eprintln!("round 0 {name} {kind}: unplaced {} {missing:?}, broken nears {}, over {} nm, guard {decision:?}",
-            missing.len(), score.broken, score.over);
-    }
-    let kept = if decision == ConformStatus::Kept { &guard.seated } else { &guard.plain };
-    let (unplaced, over) = told.first.as_ref().expect("the seed offered round zero");
-    assert_eq!((unplaced, *over), (&kept.unplaced, kept.over), "{name}: round zero offers the guard's winner");
-    if decision == ConformStatus::Kept {
-        assert!(guard.seated.unplaced.iter().all(|m| guard.plain.unplaced.contains(m)),
-            "{name}: the guard kept seats that displaced a part the plain round placed");
-    }
     let format_pose = |p: Pose| format!("({:+.6},{:+.6},{:.0}°,{:?})",
         p.at.x as f64 / 1e6, p.at.y as f64 / 1e6, p.rot.degrees(), p.side);
     let part = |id| board.placed_item(id).map_or_else(|| format!("{id:?}"), |p| format!("{} ({})", p.path, p.refdes));
@@ -407,21 +409,26 @@ fn print_seat_trials(
     }
 }
 
-/// Run from the same hand and scope, with the same pool, demand rounds and free-group trials.
-fn check_unseated_end(
-    name: &str, board: &Board, circuit: &fab_elec_circuit::Circuit, problem: &PlaceProblem,
-    poses: &[Pose], report: &SeedReport, pool: &Arc<dyn crate::worker::Spawn>,
-) -> RoundScore {
-    let mut plain: Vec<_> = problem.movables.iter().map(|m| m.start).collect();
-    let opts = SeedOpts { demand: true, ..SeedOpts::default() };
-    let control = super::seed::seed_with_seats(board, circuit, problem, &mut plain, &opts, &mut |_: &SeedRound| true, Some(pool), false);
-    assert!(control.seat_guard.is_none() && control.conformed.iter().all(|r| r.seat_trial.is_none()));
-    let seated = super::seed::end_score(board, circuit, problem, poses, report);
-    let plain = super::seed::end_score(board, circuit, problem, &plain, &control);
-    eprintln!("end {name} seated {seated:?} plain {plain:?}");
-    assert!(seated.unplaced.len() <= plain.unplaced.len() && seated.broken <= plain.broken && seated.over <= plain.over,
-        "{name}: end state with seats {seated:?}, without seats {plain:?}");
-    seated
+/// Check the published winner against its actual final offer and the two finished layouts.
+fn check_unseated_end<'a>(
+    name: &str, board: &Board, problem: &PlaceProblem, poses: &[Pose], report: &'a SeedReport, told: &Told,
+) -> &'a RoundScore {
+    use super::congest::{congestion, default_cell};
+    let guard = report.seat_guard.as_ref().expect("the held mates have an end comparison");
+    let (winner, other) = if guard.decision() == ConformStatus::Kept { (&guard.seated, &guard.plain) } else { (&guard.plain, &guard.seated) };
+    let rank = |s: &RoundScore| (s.unplaced.len(), s.broken, std::cmp::Reverse(s.alike), s.over);
+    assert!(rank(winner) <= rank(other));
+    assert_eq!(winner.unplaced, report.unplaced);
+    assert_eq!(winner.over, congestion(board, problem, poses, default_cell(board)).over());
+    assert_eq!(told.last_poses, poses, "the final offer has the winning poses");
+    assert_eq!(told.matched.iter().map(|e| e.2).collect::<Vec<_>>(), report.conformed.iter().map(|r| r.blocks[0]).collect::<Vec<_>>(),
+        "the watch sees each winning group once");
+    for row in report.conformed.iter().filter(|r| r.seat_trial.is_some() && r.passed > 0) {
+        assert_eq!(row.status, guard.decision());
+        assert_eq!(row.delta_over, Some(guard.seated.over - guard.plain.over));
+    }
+    eprintln!("end {name} seated {:?}, plain {:?}, {}", guard.seated, guard.plain, guard.explanation());
+    winner
 }
 
 /// The frozen board has no derived keepouts. Its fifty panel parts already stand.
@@ -436,8 +443,8 @@ fn check_held_panel(board: &Board, circuit: &fab_elec_circuit::Circuit, pool: &A
     let mut poses = hand.clone();
     let mut told = Told::default();
     let report = decisions(seed_watched(board, circuit, &problem, &mut poses, &opts, &mut told, Some(pool)));
-    print_seat_trials("drum16-placed", board, circuit, &problem, &report, &told);
-    let end = check_unseated_end("drum16-placed", board, circuit, &problem, &poses, &report, pool);
+    print_seat_trials("drum16-placed", board, circuit, &problem, &report);
+    let end = check_unseated_end("drum16-placed", board, &problem, &poses, &report, &told);
     assert_eq!(end.broken, 0, "every near holds on the seated panel");
     assert!(report.unplaced.is_empty(), "panel held: {:?}", report.unplaced);
     let after = posed(board, &problem, &poses, &[]);
@@ -457,7 +464,7 @@ fn check_held_panel(board: &Board, circuit: &fab_elec_circuit::Circuit, pool: &A
     ] {
         let row = report.conformed.iter().find(|r| circuit.tree[r.blocks[0].ix()].path == path)
             .unwrap_or_else(|| panic!("{path}: held group missing"));
-        assert_eq!((row.status, row.copies, row.members_per_copy), (ConformStatus::Kept, count, 2), "{path}");
+        assert_eq!((row.status, row.copies, row.members_per_copy), (report.seat_guard.as_ref().unwrap().decision(), count, 2), "{path}");
         let mut offsets = Vec::new();
         for &block in &row.blocks {
             let member = |suffix| {
@@ -760,7 +767,7 @@ fn broken_nears(b: &Board, circuit: &fab_elec_circuit::Circuit) -> Vec<(usize, S
 /// the groups as conform starts them.
 #[derive(Default)]
 struct Told {
-    first: Option<(Vec<usize>, i64)>,
+    last_poses: Vec<Pose>,
     last_round: Option<(usize, Vec<Pose>, i64)>,
     told_over: Vec<i64>,
     matched: Vec<(usize, usize, fab_elec_core::BlockId)>,
@@ -768,7 +775,12 @@ struct Told {
 impl SeedWatch for Told {
     fn kept(&mut self, s: &SeedRound) -> bool {
         let over = s.overflow.expect("demand has a map");
-        self.first.get_or_insert_with(|| (s.unplaced.to_vec(), over));
+        match &self.last_round {
+            None => assert_eq!(s.round, 0),
+            Some((r, ..)) if *r == s.round => assert!(!self.matched.is_empty(), "only a conform decision repeats a round"),
+            Some((r, ..)) => assert!(self.matched.is_empty() && s.round == r + 1, "offers advance in one pipeline"),
+        }
+        s.poses.clone_into(&mut self.last_poses);
         if self.last_round.as_ref().is_none_or(|(r, _, _)| *r != s.round) {
             self.last_round = Some((s.round, s.poses.to_vec(), over));
         } else {

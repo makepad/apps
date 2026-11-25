@@ -180,7 +180,7 @@ pub fn stitch(
     design: &Design, unit: BoardId, fills: &fab_elec_design::engines::BoardResults,
     net: NetId, zone: Option<ItemId>, pitch: Nm, pad: Option<Nm>, drill: Option<Nm>,
 ) -> Result<Plan, String> {
-    use fab_elec_core::{PolyGrid, PQuad, Shape};
+    use fab_elec_core::PQuad;
     use std::collections::{BTreeMap, BTreeSet};
     use std::ops::ControlFlow;
 
@@ -222,33 +222,13 @@ pub fn stitch(
         .map(|(id, pieces)| (id, PolySet::union_all(pieces))).collect();
     let mut sites = BTreeSet::new();
     let mut overlap = false;
-    let axis = |lo: Nm, hi: Nm| {
-        let step = i64::from(pitch);
-        let first = -(-i64::from(lo)).div_euclid(step);
-        (first..=i64::from(hi).div_euclid(step)).map(move |i| (i * step) as Nm)
-    };
     for (a, first) in if zone.is_some() { &scoped } else { &layers } {
         for (b, second) in &layers {
             if a == b || (zone.is_none() && a > b) { continue; }
             let common = first.intersection(second);
             if common.is_empty() { continue; }
             overlap = true;
-            // Distance from the centre to the complement tests the whole pad disk, including
-            // holes. Unioning tiles on each layer first removes the artificial tile seams.
-            let bounds = common.bbox();
-            let outside = PolyGrid::new(PolySet::rect(bounds).difference(&common));
-            for polygon in common.polygons() {
-                let box_ = BBox::of_points(polygon.outer.iter().copied()).inflate(-(pad / 2));
-                if box_.is_empty() { continue; }
-                for y in axis(box_.min.y, box_.max.y) {
-                    for x in axis(box_.min.x, box_.max.x) {
-                        let at = P::new(x, y);
-                        if !outside.collides(&Shape::Circle { c: at, r: 0 }, (pad / 2).max(1)) {
-                            sites.insert(at);
-                        }
-                    }
-                }
-            }
+            stitch_rows(&common, pitch, (pad / 2).max(1), &mut sites);
         }
     }
     if !overlap { return Err(format!("no overlap of {name} pour on two copper layers")); }
@@ -281,6 +261,96 @@ pub fn stitch(
     if ops.is_empty() { return Err(format!("every {name} stitch site is blocked or already stitched")); }
     let label = format!("Stitch {name}: {} {}", ops.len(), if ops.len() == 1 { "via" } else { "vias" });
     Ok(Plan { label, ops })
+}
+
+/// Scan the overlap after the fill tiles have been unioned on each layer. Crossings toggle the
+/// polygon interior; each edge also excludes one interval of pad centres on the row.
+fn stitch_rows(common: &PolySet, pitch: Nm, radius: Nm, sites: &mut std::collections::BTreeSet<P>) {
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum Event { Crossing, BlockStart, BlockEnd }
+
+    let pitch = i64::from(pitch);
+    let radius64 = i64::from(radius);
+    let ceil_col = |x: i64| -(-x).div_euclid(pitch);
+    for polygon in common.polygons() {
+        let bounds = BBox::of_points(polygon.outer.iter().copied()).inflate(-radius);
+        if bounds.is_empty() { continue; }
+        let left = ceil_col(i64::from(bounds.min.x));
+        let right = i64::from(bounds.max.x).div_euclid(pitch);
+        if left > right { continue; }
+        let mut edges = Vec::new();
+        for ring in std::iter::once(&polygon.outer).chain(&polygon.holes) {
+            for (&a, &b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+                edges.push(if a.y <= b.y { (a, b) } else { (b, a) });
+            }
+        }
+        edges.sort_unstable_by_key(|(a, _)| a.y);
+        let mut next = edges.as_slice();
+        let mut active = Vec::<(P, P)>::new();
+        let mut events = Vec::new();
+        for row in ceil_col(i64::from(bounds.min.y))..=i64::from(bounds.max.y).div_euclid(pitch) {
+            let y = row * pitch;
+            let count = next.partition_point(|(a, _)| i64::from(a.y) <= y + radius64);
+            active.extend_from_slice(&next[..count]);
+            next = &next[count..];
+            active.retain(|(_, b)| i64::from(b.y) >= y - radius64);
+            events.clear();
+            for &(a, b) in &active {
+                // The column closest to this segment lies at its crossing with this row, or
+                // at the nearer endpoint if the row misses it. Keep the crossing rational.
+                let dy = i128::from(b.y) - i128::from(a.y);
+                let rise = i128::from(y) - i128::from(a.y);
+                let denominator = dy.max(1) * i128::from(pitch);
+                let numerator = i128::from(a.x) * dy.max(1)
+                    + (i128::from(b.x) - i128::from(a.x)) * rise.clamp(0, dy);
+                if 0 <= rise && rise < dy {
+                    let crossing = -(-numerator).div_euclid(denominator);
+                    events.push(((crossing as i64).clamp(left, right + 1), Event::Crossing));
+                }
+                let lo = left.max(ceil_col(i64::from(a.x.min(b.x)) - radius64));
+                let hi = right.min((i64::from(a.x.max(b.x)) + radius64).div_euclid(pitch));
+                if lo > hi { continue; }
+                let closest = numerator.div_euclid(denominator) as i64;
+                let edge = fab_elec_core::Shape::Segment { a, b, w: 0 };
+                let hits = |col: i64| {
+                    let p = P::new((col * pitch) as Nm, y as Nm);
+                    fab_elec_core::point_clearance(p, &edge) < radius
+                };
+                // A capsule cuts a row in one interval. Either neighbour of the closest
+                // column can witness it. Find its ends with the same rounded gap as collides.
+                let Some(hit) = [closest, closest + 1].into_iter()
+                    .map(|col| col.clamp(lo, hi)).find(|&col| hits(col)) else { continue };
+                let start = first_column(lo, hit, hits);
+                let end = first_column(hit + 1, hi + 1, |col| !hits(col));
+                events.push((start, Event::BlockStart));
+                events.push((end, Event::BlockEnd));
+            }
+            events.sort_unstable();
+            let mut inside = false;
+            let mut blocked = 0isize;
+            let mut from = left;
+            for &(col, event) in &events {
+                if inside && blocked == 0 {
+                    sites.extend((from..col).map(|x| P::new((x * pitch) as Nm, y as Nm)));
+                }
+                match event {
+                    Event::Crossing => inside = !inside,
+                    Event::BlockStart => blocked += 1,
+                    Event::BlockEnd => blocked -= 1,
+                }
+                from = col;
+            }
+        }
+    }
+}
+
+/// First column in [lo, hi) that passes a monotone test, or hi if none does.
+fn first_column(mut lo: i64, mut hi: i64, test: impl Fn(i64) -> bool) -> i64 {
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if test(mid) { hi = mid; } else { lo = mid + 1; }
+    }
+    lo
 }
 
 fn stitch_clear(board: &Board, fills: &fab_elec_design::engines::BoardResults, via: &Via,
@@ -825,6 +895,28 @@ mod tests {
     use super::*;
     use fab_elec_core::{BBox, BlockId, FeatureRef, PolySet, SolverId, P};
     use std::sync::Arc;
+
+    #[test]
+    fn stitch_rows_clear_holes_and_accept_tangent_disks_across_tile_seams() {
+        // Two kept tile pieces meet at x = 0. Their notches join to make a rectangular hole.
+        let rect = |x0, y0, x1, y1| PolySet::rect(BBox::new(P::new(x0, y0), P::new(x1, y1)));
+        let hole = rect(-3, -2, 3, 2);
+        let left = rect(-20, -15, 0, 15).difference(&hole);
+        let right = rect(0, -15, 20, 15).difference(&hole);
+        let mut sites = std::collections::BTreeSet::new();
+        stitch_rows(&PolySet::union_all([&left, &right]), 1, 5, &mut sites);
+
+        // The outer rectangle shrinks by the pad radius. At the hole, the exclusion has
+        // round corners: a 3-4-5 tangent is legal, as is a disk centred across the tile seam.
+        for x in -20_i32..=20 {
+            for y in -15_i32..=15 {
+                let dx = (x.abs() - 3).max(0);
+                let dy = (y.abs() - 2).max(0);
+                let fits = x.abs() <= 15 && y.abs() <= 10 && dx * dx + dy * dy >= 25;
+                assert_eq!(sites.contains(&P::new(x, y)), fits, "disk centred at ({x}, {y})");
+            }
+        }
+    }
 
     #[test]
     fn stitch_uses_kept_copper_and_current_rules_in_one_undo() {

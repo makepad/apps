@@ -48,6 +48,37 @@ const NAV_TOP: f64 = 6.0;
 /// Mechanics' tools.
 const MECH_STRIP_ROW: f64 = 28.0;
 const MECH_TOOLS_GAP: f64 = 12.0;
+/// The render row's side insets (clear of the area's nub), the gap before its view bar, and the
+/// gap it keeps from the gizmo.
+const ROW_SIDE: f64 = 48.0;
+const BAR_GAP: f64 = 6.0;
+const NAV_GAP: f64 = 4.0;
+
+/// Whether the render row's view bar wraps under the switch, and whether the row reaches the
+/// gizmo's column (so the gizmo moves under it), from the row's width and what it holds: the
+/// switch centred, the bar after it (or centred under it when wrapped), See-Through's sliders
+/// centred under both. `gizmo_left` is from the row's left edge.
+fn row_fit(row: f64, switch: f64, bar: f64, see: f64, gizmo_left: f64) -> (bool, bool) {
+    let wrap = switch + BAR_GAP + bar > row - 2.0 * ROW_SIDE;
+    let mid = row / 2.0;
+    let right = if wrap { mid + switch.max(BAR_GAP + bar) / 2.0 } else { mid + switch / 2.0 + BAR_GAP + bar };
+    let right = right.max(mid + see / 2.0);
+    (wrap, right + NAV_GAP > gizmo_left)
+}
+
+/// What the render row drew: its width and its bottom (from the primary pane's top), the
+/// switch's width as drawn and with its words (kept from its last draw with words), the view
+/// bar's and See-Through's widths, and the gizmo's left edge from the row's.
+#[derive(Clone, Copy, PartialEq)]
+struct RowSeen {
+    row: f64,
+    bottom: f64,
+    switch: f64,
+    words: f64,
+    bar: f64,
+    see: f64,
+    gizmo_left: f64,
+}
 const PANE_LABEL_LEFT: f64 = 56.0;
 const PANE_LABEL_PAD: f64 = 10.0;
 /// The chip's small icon (`fab.icon_size_sm`) and its gap to the number.
@@ -569,13 +600,13 @@ script_mod! {
                     padding: 2
                     spacing: 1
                     normal_tip := FabTip{ text: #(format!("The parts, in the look View › Shading sets ({})", keymap::shortcut(Key::SliceView)))
-                        rm_normal := RenderSegment{ text: "Normal" }
+                        rm_normal := RenderSegment{ text: "Normal" a11y: {label: "Normal"} draw_icon +: { svg: crate_resource("self://resources/icons/cube.svg") } }
                     }
                     slice_tip := FabTip{ text: #(format!("The sliced print over the plate: edit and it reslices live ({})", keymap::shortcut(Key::SliceView)))
-                        rm_slice := RenderSegment{ text: "Sliced" }
+                        rm_slice := RenderSegment{ text: "Sliced" a11y: {label: "Sliced"} draw_icon +: { svg: crate_resource("self://resources/icons/layers.svg") } }
                     }
                     force_tip := FabTip{ text: "The selected part's stress as it will print, under the fixtures and loads you put on it: edit and it is studied again"
-                        rm_force := RenderSegment{ text: "Force" }
+                        rm_force := RenderSegment{ text: "Force" a11y: {label: "Force"} draw_icon +: { svg: crate_resource("self://resources/icons/force.svg") } }
                     }
                 }
                 bar_side := View{
@@ -875,6 +906,12 @@ pub struct FabStage {
     menu_feature: Option<String>,
     #[rust]
     draw_keys: StageDrawKeys,
+    /// The render row's sizes and the gizmo's place as they last drew (None before the row shows).
+    #[rust]
+    row_seen: Option<RowSeen>,
+    /// The render switch shows icons for its modes (a row too narrow for their words).
+    #[rust]
+    row_icons: bool,
     #[rust]
     synced: Option<(Tool, GizmoMode, bool, bool, bool, bool, bool, RenderMode, bool, bool, bool)>,
     #[rust]
@@ -923,6 +960,32 @@ fn bound_panes(own: PaneId) -> impl Iterator<Item = (PaneId, &'static [LiveId])>
 }
 
 impl FabStage {
+    /// The render row and the gizmo as they drew in this pass (their areas hold only after the
+    /// draw); None while the row does not show. Seven lookups, after each draw.
+    fn measure_row(&self, cx: &Cx) -> Option<RowSeen> {
+        let v = &self.view;
+        let row = v.view(cx, ids!(render_row));
+        if !row.visible() {
+            return None;
+        }
+        let r = row.area().rect(cx);
+        let gizmo = v.widget(cx, ids!(primary.nav.nav_col.gizmo)).area().rect(cx);
+        if r.size.x <= 0.0 || gizmo.size.x <= 0.0 {
+            return None;
+        }
+        let see = v.view(cx, ids!(render_row.see_row));
+        let switch = v.view(cx, ids!(render_row.render_modes)).area().rect(cx).size.x;
+        Some(RowSeen {
+            row: r.size.x,
+            bottom: r.pos.y + r.size.y - v.view(cx, ids!(primary)).area().rect(cx).pos.y,
+            switch,
+            words: if self.row_icons { self.row_seen.map_or(switch, |s| s.words) } else { switch },
+            bar: v.view(cx, ids!(render_row.view_bar)).area().rect(cx).size.x,
+            see: if see.visible() { see.area().rect(cx).size.x } else { 0.0 },
+            gizmo_left: gizmo.pos.x - r.pos.x,
+        })
+    }
+
     /// Binds the stage to its Plate view once; the shell calls it after each layout load,
     /// before the body hears an event or draws. Plate 0 shows pane 0; a later Plate leases a
     /// pane of its own, at the camera the plate's view file kept for it, else at the lead's.
@@ -1863,7 +1926,36 @@ impl Widget for FabStage {
             } else {
                 0.0
             };
-            let nav_top = NAV_TOP + strip;
+            // Outside Mechanics the render row shares the view's top with the gizmo: a row that
+            // would reach the gizmo's column (a narrow view) puts the gizmo under it, and a switch
+            // and view bar that do not fit side by side wrap the bar under the switch. From what
+            // the row last drew ([`Self::measure_row`]). Per draw: three lookups.
+            let mut nav_top = NAV_TOP + strip;
+            let fit = self.row_seen.filter(|_| !mechanics && lead && !held).map(|r| (r, row_fit(r.row, r.switch, r.bar, r.see, r.gizmo_left)));
+            let wrap = fit.is_some_and(|(_, (wrap, _))| wrap);
+            // a switch whose words do not fit the row shows its modes as icons (their names stay
+            // in their tips and labels)
+            let icons = fit.is_some_and(|(r, _)| r.words > r.row - 2.0 * ROW_SIDE);
+            if icons != self.row_icons {
+                self.row_icons = icons;
+                let size = if icons { 16.0 } else { 0.0 };
+                for (id, words) in [(ids!(render_row.rm_normal), "Normal"), (ids!(render_row.rm_slice), "Sliced"), (ids!(render_row.rm_force), "Force")] {
+                    let mut segment = v.widget(cx, id);
+                    let text = if icons { "" } else { words };
+                    script_apply_eval!(cx, segment, { text: #(text) icon_walk +: { width: #(size) height: #(size) } });
+                }
+            }
+            if let Some(mut m) = v.widget(cx, ids!(render_row.modes_row)).borrow_mut::<View>() {
+                // wrapped, the switch and the bar each centred on their own line
+                m.layout.flow = if wrap { Flow::Down } else { Flow::right() };
+                m.layout.align.x = if wrap { 0.5 } else { 0.0 };
+            }
+            if let Some(mut side) = v.widget(cx, ids!(render_row.bar_side)).borrow_mut::<View>() {
+                side.layout.align.x = if wrap { 0.5 } else { 0.0 };
+            }
+            if let Some((r, (_, true))) = fit {
+                nav_top = nav_top.max(r.bottom + NAV_GAP);
+            }
             let nav = v.widget(cx, ids!(primary.nav));
             let moved = nav.borrow_mut::<View>().is_some_and(|mut nav| {
                 let moved = (nav.layout.padding.top - nav_top).abs() > 0.25;
@@ -1874,6 +1966,15 @@ impl Widget for FabStage {
             });
             if moved {
                 nav.redraw(cx);
+            }
+            let overlay = v.widget(cx, ids!(design_overlay.tool_overlay));
+            let lines_moved = overlay.borrow_mut::<crate::tools::overlay::FabToolOverlay>().is_some_and(|mut o| {
+                let moved = (o.nav_top - nav_top).abs() > 0.25;
+                o.nav_top = nav_top;
+                moved
+            });
+            if lines_moved {
+                overlay.redraw(cx);
             }
             if mechanics {
                 let tools_top = strip.max(MECH_STRIP_ROW) + MECH_TOOLS_GAP;
@@ -2230,7 +2331,33 @@ impl Widget for FabStage {
             }
         }
         while self.view.draw_walk(cx, scope, walk).is_step() {}
+        // what the render row and the gizmo drew: the next draw places them by it, and a change
+        // draws once more (the gizmo's column never moves sideways and the switch's words width is
+        // kept while it shows icons, so it settles within two draws)
+        let seen = self.measure_row(cx);
+        if seen.is_some() && seen != self.row_seen {
+            self.row_seen = seen;
+            self.view.redraw(cx);
+        }
         DrawStep::done()
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::row_fit;
+
+    /// The render row against the gizmo's column, in the sizes Fab draws at: a wide view keeps
+    /// both at the top; the Sliced bar's four toggles reach the gizmo, so it moves under the row;
+    /// a narrow view (the AI panel open) wraps the bar under the switch and moves the gizmo, with
+    /// the switch in words or in icons.
+    #[test]
+    fn render_row_keeps_clear_of_the_gizmo() {
+        assert_eq!(row_fit(581.0, 161.0, 32.0, 0.0, 477.0), (false, false), "wide, Normal");
+        assert_eq!(row_fit(581.0, 161.0, 119.0, 0.0, 477.0), (false, true), "wide, Sliced");
+        assert_eq!(row_fit(581.0, 161.0, 32.0, 400.0, 477.0), (false, true), "wide, See-Through's sliders");
+        assert_eq!(row_fit(216.0, 161.0, 32.0, 0.0, 112.0), (true, true), "narrow, words");
+        assert_eq!(row_fit(216.0, 114.0, 32.0, 0.0, 112.0), (true, true), "narrow, icons");
+    }
+}

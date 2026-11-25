@@ -51,8 +51,30 @@ machine the tests run on:
 
 The following files in `resources/icons/stage-app/` use path data from Lucide.
 
-- `list.svg` uses Lucide's `list` under the ISC licence, copyright 2026 Lucide Icons and Contributors.
-- `chevron.svg`, `fit.svg` and `plus.svg` use Lucide's `chevron-down`, `maximize` and `plus`, respectively.
-  Lucide derived these icons from Feather, copyright 2013–present Cole Bemis, under the MIT licence.
+- `alert.svg` uses Lucide's `circle-alert`.
+- `ask.svg` uses Lucide's `message-circle-question`.
+- `audio.svg` uses Lucide's `audio-lines`.
+- `bytes.svg` uses Lucide's `binary`.
+- `chat.svg` uses Lucide's `sparkles`.
+- `check.svg` uses Lucide's `check`.
+- `chevron.svg` uses Lucide's `chevron-down`.
+- `clock.svg` uses Lucide's `clock`.
+- `fit.svg` uses Lucide's `maximize`.
+- `flow.svg` uses Lucide's `workflow`.
+- `fn.svg` uses Lucide's `braces`.
+- `gen.svg` uses Lucide's `wand-sparkles`.
+- `http.svg` uses Lucide's `globe`.
+- `image.svg` uses Lucide's `image`.
+- `input.svg` uses Lucide's `type`.
+- `json.svg` uses Lucide's `braces`.
+- `list.svg` uses Lucide's `list`.
+- `mesh.svg` uses Lucide's `box`.
+- `output.svg` uses Lucide's `square-arrow-out-up-right`.
+- `plus.svg` uses Lucide's `plus`.
+- `text.svg` uses Lucide's `type`.
+- `video.svg` uses Lucide's `film`.
+
+Lucide is under the ISC licence, copyright 2026 Lucide Icons and Contributors.
+Lucide derived these icons from Feather, copyright 2013–present Cole Bemis, under the MIT licence: `circle-alert`, `check`, `chevron-down`, `clock`, `maximize`, `type`, `plus`.
 
 Both full notices are in [LICENSES/Lucide.txt](LICENSES/Lucide.txt).

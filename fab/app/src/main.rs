@@ -4383,6 +4383,17 @@ impl App {
         use fab::ui::code::SourceAction as S;
         use fab::ui::steps::StepsAction as A;
         match a {
+            A::RollBack(i) => {
+                self.end_step_edit(cx);
+                let steps = &self.state.steps;
+                let Some((instance, _)) = steps.part.as_deref().and_then(fab_model::program::split_id) else { return };
+                let Some(inst) = self.program.as_ref().and_then(|(p, _)| p.instance(instance)) else { return };
+                let (Some(last), Some(chip)) = (steps.chips.last(), steps.chips.get(*i)) else { return };
+                if let Some(host) = &mut self.host {
+                    let edit = fab_model::Edit::Truncate { solid: last.id.clone(), to: chip.id.clone() };
+                    host.edit(vec![fab_model::Change::Script { file: inst.script.file.clone(), edit }]);
+                }
+            }
             A::Edit(None) => {
                 if let Some(i) = self.state.steps.editing {
                     self.end_step_edit(cx);

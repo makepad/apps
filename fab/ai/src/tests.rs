@@ -1713,18 +1713,49 @@ fn a_filleted_bracket_through_the_tools() {
     tool_ok(&mut s, "apply", &[("request_id", "b"), ("expected", &h), ("edits", edits)]);
     let reply = tool_ok(&mut s, "tree", &[]);
     let tree = makepad_script::syntax::parse_value(&reply.text).expect("the tree is Splash");
-    let histories = tree.field("steps").and_then(|f| f.value.items()).expect("the tree lists part histories");
-    let part = histories.iter().find(|p| p.field("part").and_then(|f| f.value.string()) == Some("bracket/bracket")).expect("the bracket has a history");
-    let steps = part.field("steps").and_then(|f| f.value.items()).expect("the part lists its steps in order");
-    let rows: Vec<_> = steps.iter().map(|step| {
-        let field = |key| step.field(key).and_then(|f| f.value.string()).expect("each step has its id and verb");
-        (field("id"), field("verb"))
-    }).collect();
+    fn history(tree: &makepad_script::syntax::Node) -> &[makepad_script::syntax::Node] {
+        let histories = tree.field("steps").and_then(|f| f.value.items()).expect("the tree lists part histories");
+        let part = histories.iter().find(|p| p.field("part").and_then(|f| f.value.string()) == Some("bracket/bracket")).expect("the bracket has a history");
+        part.field("steps").and_then(|f| f.value.items()).expect("the part lists its steps in order")
+    }
+    fn step_rows(steps: &[makepad_script::syntax::Node]) -> Vec<(&str, &str)> {
+        steps.iter().map(|step| {
+            let field = |key| step.field(key).and_then(|f| f.value.string()).expect("each step has its id and verb");
+            (field("id"), field("verb"))
+        }).collect()
+    }
+    let steps = history(&tree);
+    let rows = step_rows(steps);
     let compiled = s.compiled.as_ref().unwrap();
     let script = &compiled.instance("bracket").expect("the bracket instance is compiled").script;
     let expected = fab_model::steps::object_steps(script, "bracket");
     assert_eq!(rows, expected[0].1.iter().map(|s| (s.id.as_str(), s.verb.as_ref())).collect::<Vec<_>>(), "the AI reads the same ids and verbs as the person's history");
     assert_eq!(steps.last().and_then(|s| s.field("uses")).and_then(|f| f.value.items()).and_then(|items| items.first()).and_then(|b| b.string()), Some("−bolts ×2"), "the cut names its two bolt tools in one badge");
+    let first = rows[0].0;
+    let preview = tool_ok(&mut s, "render", &[("object", "bracket/bracket"), ("step", first)]);
+    let Some(RenderRequest::Pieces(job)) = preview.render else { panic!("the step needs a sheet of its own evaluated mesh") };
+    let [part] = job.ev.plate.parts.as_slice() else { panic!("the sheet shows one part") };
+    assert_eq!(part.object, "bracket/bracket");
+    let whole = s.last.as_ref().unwrap();
+    let i = printed_part_index(&whole.plate.parts, &part.object).unwrap();
+    assert!(!job.ev.render[0].indices.is_empty() && job.ev.render[0].indices.len() < whole.render[i].indices.len(), "the first extrusion has fewer triangles than the fillet and bolt holes");
+    let missing = call(&mut s, "render", &[("object", "bracket/bracket"), ("step", "bolts")]);
+    assert!(!missing.ok && missing.text.contains("body, corner, bracket"), "{}", missing.text);
+    let missing = call(&mut s, "render", &[("step", first)]);
+    assert!(!missing.ok && missing.text.contains("exactly one object"), "{}", missing.text);
+
+    let middle = rows[1].0;
+    let rollback = format!("rollback(bracket, to: {middle})");
+    assert_eq!(edits::parse(&rollback).unwrap(), edits::parse(&format!("rollback(bracket, {middle})")).unwrap());
+    assert!(edits::parse("rollback(bracket, from: corner)").unwrap_err().contains("rollback(bracket, to: eased)"));
+    let h = head(&s);
+    tool_ok(&mut s, "apply", &[("request_id", "rollback"), ("expected", &h), ("edits", &rollback)]);
+    let short = makepad_script::syntax::parse_value(&tool_ok(&mut s, "tree", &[]).text).unwrap();
+    assert_eq!(step_rows(history(&short)), [rows[0], ("bracket", rows[1].1)]);
+    let h = head(&s);
+    tool_ok(&mut s, "history", &[("action", "undo"), ("expected", &h)]);
+    let restored = makepad_script::syntax::parse_value(&tool_ok(&mut s, "tree", &[]).text).unwrap();
+    assert_eq!(step_rows(history(&restored)), rows);
     let exact = tool_ok(&mut s, "exact", &[("object", "bracket/bracket")]);
     assert!(exact.text.contains("cylinder") || exact.text.contains("cone"), "{}", exact.text);
     // The mesh tools take it as they take any part.

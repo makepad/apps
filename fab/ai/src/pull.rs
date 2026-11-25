@@ -22,6 +22,7 @@
 //! the committed program; nothing is built for it.
 use crate::picks::{Kind, Named, Pick};
 use crate::round::{mm_arg, site_or_param, unit, written, Plan};
+use crate::hoist::Own;
 use crate::{inspect, Reply, Session};
 use fab_model::params::{Kind as PKind, Linked, Template, Writes, AT_VALUE};
 use makepad_csg_graph::edges::Role;
@@ -106,19 +107,29 @@ impl Session {
     fn pull_face(&mut self, p: &Pick) -> Result<Plan, String> {
         let Some(Named::Face(name)) = &p.named else { return Err(NOTHING.into()) };
         let b = self.exact_body(&p.object)?.ok_or_else(|| format!("`{}` is not an exact part: pull takes an exact part's face", p.object))?;
-        let face = b.faces.iter().find(|f| inspect::face_holds(&b, f.id, name)).ok_or_else(|| format!("the part has no face `{name}` any more"))?;
-        let named = inspect::face_named(&b, face.id, name).ok_or_else(|| format!("the part has no face `{name}` any more"))?;
-        if let Some(why) = inspect::shared_name(&b, face.id, name) {
-            return Err(why);
+        let c = self.compiled.clone().ok_or("nothing is built yet")?;
+        let (inst, _) = c.object(&p.object).ok_or_else(|| format!("no object '{}'", p.object))?;
+        // (by its copy's own name, where the body holds the part twice)
+        let mut own = Own::new(&inst.script.program, b);
+        let (face, name) = own.face(name, p.at.map(|(q, _)| q))?;
+        let b = &own.body;
+        let face = b.faces.iter().find(|f| f.id == face).expect("own.face found it");
+        let normal = face.normal;
+        if !own.hoists.is_empty() {
+            // an inline copy named on the way: its builder is every copy's, so a pull step of its
+            // own, once the copy has its `let`
+            let hoists = own.hoists.clone();
+            let mut plan = self.pull_step(p, &name, normal)?;
+            plan.template.writes = Writes::Hoisted { hoists, then: Box::new(plan.template.writes) };
+            return Ok(plan);
         }
+        let named = inspect::face_named(b, face.id, &name).ok_or_else(|| format!("the part has no face `{name}` any more"))?;
         let sid = b.parts.get(&named.origin).cloned().ok_or_else(|| format!("`{name}` comes from no solid of the script"))?;
         let Role::Named(role) = &named.role else {
-            return self.pull_step(p, name, face.normal);
+            return self.pull_step(p, &name, normal);
         };
         let role = role.name();
-        let c = self.compiled.clone().ok_or("nothing is built yet")?;
         let params = self.params()?;
-        let (inst, _) = c.object(&p.object).ok_or_else(|| format!("no object '{}'", p.object))?;
         let (inst, i) = c.part(&fab_model::program::part_id(&inst.name, &sid)).ok_or_else(|| format!("no solid '{sid}'"))?;
         let program = &inst.script.program;
         let solid = &program.solids[i];
@@ -129,7 +140,7 @@ impl Session {
         let src = inst.script.source();
         let node_text = |path: &str| path_node(syn, &fields, path).map(|n| crate::round::text(src, n).trim().to_string());
         let Some(d) = drive(solid.proto, role, &node_text) else {
-            return self.pull_step(p, name, face.normal);
+            return self.pull_step(p, &name, normal);
         };
         if d.centre.is_some() && node_text("rotate").is_some() {
             return Err(format!("`{sid}` is turned (`rotate:`): its size and `at` move along different axes, so pulling `{name}` would move the faces beside it"));

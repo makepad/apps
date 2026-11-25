@@ -296,6 +296,35 @@ fn edits_splice_exactly_the_bytes_they_change() {
     assert_eq!(removed, EDIT_SRC.replace("let a = m.box", "let c = m.box").replace("let b = m.cylinder({radius: 2mm height: 30mm})\nlet c = m.subtract(a, b)\n", ""));
     let renamed = edited(Edit::Rename { solid: "b".into(), to: "bore".into() }).unwrap();
     assert!(renamed.contains("let bore = m.cylinder") && renamed.contains("m.subtract(a, bore)"), "{renamed}");
+
+    fn inline_mirror(p: &Program) -> &str {
+        &p.solids.iter().find(|s| !s.named && s.proto == "BrepMirror").expect("the inline mirror must have a solid id").id
+    }
+    let rename = |id: &str, to: &str| Edit::Rename { solid: id.into(), to: to.into() };
+    let leg = "use mod.model.*\nuse mod.fab.*\nlet m = mod.model\nlet leg = m.brep.box({size: [10mm 10mm 10mm] at: [-20mm 0 0]})\n";
+    let mirror = "m.brep.mirror(leg, {plane: @yz keep: false})";
+    let p = eval(&format!("{leg}let pair = m.brep.union(leg, {mirror})\nplace(pair)\n")).expect("the pair with an inline mirror evaluates");
+    let id = inline_mirror(&p);
+    assert_eq!(edit::hoist_name(&p, id, &[]).as_deref(), Some("leg_mirror"), "the suggested name combines the input and builder");
+    assert_eq!(edit::hoist_name(&p, id, &["leg_mirror"]).as_deref(), Some("leg_mirror2"), "the next hoist in a batch skips its reserved name");
+    assert_eq!(edit::hoist_name(&p, "leg", &[]), None, "a named input already has its own binding");
+    let out = edit::apply(&p, &rename(id, "leg_mirror")).expect("an inline union operand can take a name");
+    assert_eq!(out, format!("{leg}let leg_mirror = {mirror}\nlet pair = m.brep.union(leg, leg_mirror)\nplace(pair)\n"), "only the mirror moves into a binding before the union");
+    eval(&out).expect("the union with the named mirror still evaluates");
+    eval(&format!("{out}let drilled = m.brep.hole(pair, {{on: leg_mirror.top at: [20mm 5mm 0] diameter: 2mm}})\nplace(drilled)\n")).expect("the image alone names its faces as its source does, each its own");
+
+    let later = "fn leg_mirror() { 0 }\nlet [a, leg_mirror2] = [0, 1]\n";
+    let p = eval(&format!("{leg}place({mirror})\n{later}")).expect("a bare root can place an inline mirror");
+    let id = inline_mirror(&p);
+    assert_eq!(edit::apply(&p, &rename(id, "leg_mirror")).unwrap_err(), "'leg_mirror' is not a free name", "a later fn reserves its name for the whole file");
+    assert_eq!(edit::hoist_name(&p, id, &[]).as_deref(), Some("leg_mirror3"), "the suggested name skips the fn and both names bound by a let");
+    let out = edit::apply(&p, &rename(id, "leg_mirror3")).expect("an argument of a bare root call can take a name");
+    assert_eq!(out, format!("{leg}let leg_mirror3 = {mirror}\nplace(leg_mirror3)\n{later}"), "the new binding goes just before the bare root call");
+
+    let p = eval(&format!("{leg}for i in 0..2 {{ place({mirror}) }}\n")).expect("the loop can place inline mirrors");
+    let id = inline_mirror(&p);
+    assert_eq!(edit::apply(&p, &rename(id, "leg_mirror")).unwrap_err(), format!("'{id}' is written inside a loop, which makes one each pass: name it in the loop's code"), "hoisting a loop body must explain that each pass makes a solid");
+
     let after = |solid: &str, code: &str| Edit::After { solid: solid.into(), code: code.into() };
     let rounded = edited(after("c", "m.fillet(c, 1mm)")).unwrap();
     assert_eq!(rounded, EDIT_SRC.replace("let c = m.subtract(a, b)\n", "let c_subtract = m.subtract(a, b)\nlet c = m.fillet(c_subtract, 1mm)\n"), "the code becomes c, right after what c was (now named by its kind), and d reads it");

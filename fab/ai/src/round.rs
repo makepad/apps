@@ -79,6 +79,7 @@ fn writes(w: &Writes, v: &str) -> String {
         Writes::After { solid, code } => format!("after({solid})\nlet {solid} = {}", code.replace(AT_VALUE, v)),
         // each site at its own value: `base + rate * v`
         Writes::Many(sites) => sites.iter().map(|l| writes(&l.writes, &linked(l, v))).collect::<Vec<_>>().join("\n"),
+        Writes::Hoisted { hoists, then } => hoists.iter().map(|(solid, to)| format!("rename({solid}, {to})")).chain(std::iter::once(writes(then, v))).collect::<Vec<_>>().join("\n"),
     }
 }
 
@@ -203,21 +204,23 @@ impl Session {
         if !solid.named || solid.call.is_some() {
             return Err(format!("`{}` has no `let` of its own at the top level: name its body to round its edges", solid.id));
         }
-        // (an edge by a name the body's copies share would round every copy's)
-        if let Some(b) = self.exact_body(&object)? {
-            for p in edges {
-                let Some(crate::picks::Named::Edge(pair)) = &p.named else { continue };
-                for name in pair {
-                    if let Some(why) = b.faces.iter().find(|f| inspect::face_holds(&b, f.id, name)).and_then(|f| inspect::shared_name(&b, f.id, name)) {
-                        return Err(why);
-                    }
+        // (each edge by its faces' copies' own names, where the body holds the part twice: by a
+        // name the copies share it would round every copy's)
+        let mut own = self.exact_body(&object)?.map(|b| crate::hoist::Own::new(program, b));
+        let selectors: Vec<String> = edges
+            .iter()
+            .map(|p| {
+                let selector = p.selector.clone().ok_or_else(|| format!("pick {} has no name a script can write", p.id))?;
+                match (&mut own, &p.named) {
+                    (Some(own), Some(crate::picks::Named::Edge(pair))) => Ok(own.edge(pair, p.at.map(|(q, _)| q), p.kind == Kind::Chain)?.unwrap_or(selector)),
+                    _ => Ok(selector),
                 }
-            }
-        }
-        let selectors: Vec<String> = edges.iter().map(|p| p.selector.clone().ok_or_else(|| format!("pick {} has no name a script can write", p.id))).collect::<Result<_, _>>()?;
+            })
+            .collect::<Result<_, String>>()?;
         let (op, field, label) = if chamfer { ("chamfer", "size", "Chamfer") } else { ("fillet", "radius", "Round") };
         let picked = if selectors.len() == 1 { selectors[0].clone() } else { format!("[{}]", selectors.join(" ")) };
         let code = format!("m.brep.{op}({}, {AT_VALUE}, {{edges: {picked}}})", solid.id);
+        let after = Writes::After { solid: solid.id.clone(), code };
         let file = inst.script.file.clone();
         let kind = if chamfer { PKind::Length } else { PKind::Radius };
         let last = edges[edges.len() - 1];
@@ -244,7 +247,7 @@ impl Session {
             object,
             label: label.into(),
             says,
-            template: Template { file: file.clone(), kind, writes: Writes::After { solid: solid.id.clone(), code } },
+            template: Template { file: file.clone(), kind, writes: own.as_ref().map_or_else(|| after.clone(), |own| own.writes(after.clone())) },
             then: Some(Template { file, kind, writes: Writes::Set { site: format!("{}.{field}", solid.id) } }),
             value: 0.0,
             min: 0.1,

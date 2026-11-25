@@ -1648,17 +1648,32 @@ fn holes_and_shells_from_picks() {
     assert!(r.ok && r.text.contains("changed: [\"cut/leg2\"]") && src(&s).contains("let leg1 = m.brep.box({size: [10mm 10mm 10mm] at: [-20mm 0 0]})"), "the pull changes leg2, not leg1: {}\n{}", r.text, src(&s));
     let added = body(&mut s, "cut/legs").measure.volume - before;
     assert!((added - 200.0).abs() < 0.01, "one 10 x 10 top up 2 mm, not both: {added}");
-    // leg1 and its anonymous mirror: the one body holds leg1 twice, every name of the copy is
-    // leg1's, and an edit by it could land on the other copy, so none is made.
+    // leg1 and its inline mirror: the one body holds leg1 twice and every face of the copy holds
+    // leg1's name, so an edit by it could land on either copy. Each tool names the copy first
+    // (the mirror hoisted into a `let` of its own) and writes by the copy's own names.
     let h = head(&s);
     tool_ok(&mut s, "apply", &[("request_id", "pair"), ("expected", &h), ("script", "cut.cad.splash"), ("edits", "let pair = m.brep.union(leg1, m.brep.mirror(leg1, {plane: @yz keep: false}))\nobject(pair)")]);
-    let r = s.call("select", &args(r#"{"set":[{"solid":"cut/pair","kind":"face","at":[20,5,0]},{"solid":"cut/pair","select":"m.edge(leg1.top, leg1.front)"}]}"#), None);
+    let r = s.call("select", &args(r#"{"set":[{"solid":"cut/pair","kind":"face","at":[20,5,0]},{"solid":"cut/pair","kind":"edge","at":[20,5,5]}]}"#), None);
     assert!(r.ok && r.text.contains("label: \"leg1.top\""), "{}", r.text);
     let h = head(&s);
-    for (tool, value) in [("pull", r#"{"by":2}"#), ("hole", r#"{"diameter":2}"#), ("shell", r#"{"thickness":1}"#), ("round", r#"{"radius":1}"#)] {
-        let r = s.call(tool, &args(value), None);
-        assert!(!r.ok && r.text.contains("two faces share the name `leg1.") && head(&s) == h, "{tool} by a name two copies share is refused: {}", r.text);
+    for (tool, writes) in [("pull", "m.brep.pull(pair, {face: leg1_mirror.top by: <by>})"), ("hole", "{on: leg1_mirror.top at: [20mm 5mm 0mm] diameter: <diameter>}"), ("shell", "{open: leg1_mirror.top}"), ("round", "{edges: m.edge(leg1_mirror.front, leg1_mirror.top)}")] {
+        let r = s.call(tool, &args("{}"), None);
+        assert!(r.ok && r.text.contains("rename(pair.mirror, leg1_mirror)") && r.text.contains(writes) && head(&s) == h, "{tool} names the copy first and writes by its own names: {}", r.text);
     }
+    let v = body(&mut s, "cut/pair").measure.volume;
+    let r = s.call("hole", &args(r#"{"diameter":2}"#), None);
+    assert!(r.ok && src(&s).contains("let leg1_mirror = m.brep.mirror(leg1, {plane: @yz keep: false})\nlet pair_union = m.brep.union(leg1, leg1_mirror)\nlet pair = m.brep.hole(pair_union, {on: leg1_mirror.top at: [20mm 5mm 0mm] diameter: 2mm})"), "the copy takes its `let`, the hole its name: {}\n{}", r.text, src(&s));
+    let drilled = v - body(&mut s, "cut/pair").measure.volume;
+    assert!((drilled - pi * 10.0).abs() < 0.5, "one copy drilled through its 10 mm, not both: {drilled}");
+    // Named now: the copy's edge is written by its own names, with nothing to hoist.
+    let r = s.call("round", &args("{}"), None);
+    assert!(r.ok && r.text.contains("m.edge(leg1_mirror.front, leg1_mirror.top)") && !r.text.contains("rename("), "the named copy's edge: {}", r.text);
+    // leg1's own top has no name the other copy lacks: still refused.
+    let r = s.call("select", &args(r#"{"set":[{"solid":"cut/pair","kind":"face","at":[-20,5,0]}]}"#), None);
+    assert!(r.ok, "{}", r.text);
+    let h = head(&s);
+    let r = s.call("pull", &args(r#"{"by":2}"#), None);
+    assert!(!r.ok && r.text.contains("two faces share the name `leg1.top`") && head(&s) == h, "a pull by a name the copies share is refused: {}", r.text);
 }
 
 #[test]

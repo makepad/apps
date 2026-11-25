@@ -47,7 +47,8 @@ pub enum Edit {
     /// Remove a solid and its uses: a named one's statement, an inline one's written code, and
     /// every place it is used (see [`remove`]); a numbered statement (`fill#2`).
     Remove { solid: String },
-    /// Rename a named solid's `let` and every use of the name.
+    /// Rename a named solid's `let` and every use of the name. Hoist an inline solid into
+    /// `let to = <its code>` just before its top-level statement, so the enclosing call reads `to`.
     Rename { solid: String, to: String },
     /// `code`, written on `solid`, becomes `solid`: `let solid = code` goes right after the
     /// top-level `let` that bound it, so the part, its placement and every later plain read keep
@@ -1239,9 +1240,62 @@ fn after_base(syn: &Syntax, id: &str) -> String {
         })
         .filter(|k| valid_name(&format!("{id}_{k}")))
         .unwrap_or_else(|| "base".into());
-    let base = format!("{id}_{kind}");
-    let free = |n: &str| valid_name(n) && !syn.statements().iter().any(|s| defined(s) == Some(n));
+    free_name(syn, format!("{id}_{kind}"), &[])
+}
+
+fn free_name(syn: &Syntax, base: String, taken: &[&str]) -> String {
+    let free = |n: &str| !taken.contains(&n) && name_is_free(syn, n);
     std::iter::once(base.clone()).chain((2..).map(|k| format!("{base}{k}"))).find(|n| free(n)).unwrap()
+}
+
+fn name_is_free(syn: &Syntax, name: &str) -> bool {
+    valid_name(name) && !syn.statements().iter().any(|s| match &s.kind {
+        Kind::Let { names, .. } => names.iter().any(|n| n == name),
+        _ => defined(s) == Some(name),
+    })
+}
+
+/// A free name for an inline solid, from its first positional input and its builder's name.
+/// Names already chosen for the same batch count as taken.
+pub fn hoist_name(p: &Program, id: &str, taken: &[&str]) -> Option<String> {
+    let s = p.solid(id).filter(|s| !s.named && s.call.is_none())?;
+    let syn = &p.names.syntax;
+    let loc = loc_at(syn, s.span.as_ref()?)?;
+    let (path, args) = syn.node(&loc)?.as_call()?;
+    let kind = path.rsplit('.').next()?;
+    let input = args.iter().find(|a| !matches!(a.kind, Kind::Entry { .. })).and_then(Node::ident).filter(|n| !n.contains('.'));
+    let base = input.map_or_else(|| kind.to_string(), |name| format!("{name}_{kind}"));
+    valid_name(&base).then(|| free_name(syn, base, taken))
+}
+
+/// Give an inline solid its own top-level binding at the statement that uses it.
+fn hoist(p: &Program, s: &Solid, to: &str) -> Result<String, String> {
+    let id = &s.id;
+    if s.call.is_some() {
+        return Err(fn_made(p, s));
+    }
+    let span = s.span.as_ref().ok_or_else(|| e(format!("'{id}' is made by code: edit that code")))?;
+    let syn = &p.names.syntax;
+    if !name_is_free(syn, to) {
+        return Err(e(format!("'{to}' is not a free name")));
+    }
+    let loc = loc_at(syn, span).ok_or_else(|| e(format!("'{id}' has no node")))?;
+    let index = loc.0[0];
+    let mut node = &syn.statements()[index];
+    for (depth, &child) in loc.0[1..].iter().enumerate() {
+        match node.kind {
+            Kind::Call { .. } => {}
+            Kind::Let { .. } if depth == 0 => {}
+            Kind::Entry { .. } | Kind::Array { .. } | Kind::Object { .. } | Kind::Paren { .. } if depth > 0 => {}
+            _ if in_loop(syn, &loc) => return Err(e(format!("'{id}' is written inside a loop, which makes one each pass: name it in the loop's code"))),
+            _ => return Err(e(format!("'{id}' is written inside other code: only a call at the top level can take a `let` of its own"))),
+        }
+        node = node.child(child).unwrap();
+    }
+    let binding = format!("let {to} = {}", node.text(syn.source()));
+    let replaced = syn.replace(&loc, to).map_err(edit_err)?;
+    debug_assert_eq!(replaced.loc.0[0], index);
+    replaced.syntax.insert_statement(&Loc::default(), At::Before(index), &binding).map(|x| x.syntax.source().to_string()).map_err(edit_err)
 }
 
 /// Apply one edit to an evaluated program: the new source.
@@ -1340,7 +1394,7 @@ pub fn apply(p: &Program, edit: &Edit) -> Result<String, String> {
         Edit::Remove { solid: id } => remove(p, id),
         Edit::Rename { solid: id, to } => {
             if let Some(s) = p.solid(id).filter(|s| !s.named && !is_call_value(s)) {
-                return Err(e(format!("'{}' has no name of its own to rename", s.id)));
+                return hoist(p, s, to);
             }
             if !valid_name(to) || let_stmt(syn, to).is_some() {
                 return Err(e(format!("'{to}' is not a free name")));

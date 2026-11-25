@@ -2700,6 +2700,17 @@ impl BoardPane {
                 }
             }
             StripPress::Shove => self.flip_shove(cx),
+            StripPress::Place => {
+                let (Some(unit), Some(design)) = (self.st.unit, self.design(cx)) else { return };
+                match plan::place_scope(&design, unit, &self.st.parts.ids) {
+                    Ok(parts) => {
+                        log!("fab.board: place {} on unit {}", if parts.is_empty() { "the parts not on the board".to_owned() } else { format!("{} parts", parts.len()) }, unit.0);
+                        self.clear_note(cx);
+                        cx.widget_action(self.uid, ViewAction::Place { unit, parts, all: false });
+                    }
+                    Err(why) => self.note(cx, ChipKind::Info, why, Vec::new()),
+                }
+            }
             StripPress::Tidy => {
                 if let Some(unit) = self.st.unit {
                     cx.action(BoardStripAction::Tidy { unit, parts: self.st.parts.ids.clone() });

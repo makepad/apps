@@ -15,8 +15,9 @@
 //!   Stop and Discard.
 //! - Selection: Rotate (R or Shift+R), Flip (B), and Arrange (align courtyard edges or
 //!   centres and distribute equal gaps). Shift-click adds or removes a part under Select.
-//! - The board: Tidy (move illegally placed parts in the selection, or on the whole board when
-//!   no parts are selected), Fill (the ground net poured on the active copper layer, as F does with nothing
+//! - The board: Place (the placer, as a job: the selected parts again, or with none selected the
+//!   parts not on the board yet, `plan::place_scope`), Tidy (move illegally placed parts in the
+//!   selection, or on the whole board when no parts are selected), Fill (the ground net poured on the active copper layer, as F does with nothing
 //!   under the pointer), Check rules (the board's Check list beside the strip), Update from the
 //!   circuit (the circuit's parts the board does not place yet, placed beside the board), Export
 //!   (the board's fabrication files, `elec.export`, which the host runs: [`BoardStripAction::Export`]).
@@ -30,7 +31,7 @@
 //! - `a_route_all`, `a_route_selected`, `a_clear_routes`, `a_method`: routing; `a_shove`, an
 //!   independent toggle (a radio button that turns off on a second click).
 //! - `a_rotate`, `a_flip`, `a_arrange`: the selection.
-//! - `a_tidy`, `a_fill`, `a_check`, `a_update`, `a_export`: the board.
+//! - `a_place`, `a_tidy`, `a_fill`, `a_check`, `a_update`, `a_export`: the board.
 //!
 //! Cost: per pointer event one test against the strip's rectangle; per frame the strip's own
 //! draw. Its buttons are written only when what they show changes ([`StripShow`]).
@@ -106,6 +107,7 @@ pub enum StripPress {
     ArrangeMenu,
     /// The Shove switch: it flips.
     Shove,
+    Place,
     Tidy,
     Fill,
     Check,
@@ -163,6 +165,7 @@ pub fn strip_presses(cx: &mut Cx, tools: &WidgetRef, actions: &Actions) -> Vec<S
         (ids!(a_rotate), StripPress::Part(PartEdit::Rotate(Angle::QUARTER))),
         (ids!(a_flip), StripPress::Part(PartEdit::Flip)),
         (ids!(a_arrange), StripPress::ArrangeMenu),
+        (ids!(a_place), StripPress::Place),
         (ids!(a_tidy), StripPress::Tidy),
         (ids!(a_fill), StripPress::Fill),
         (ids!(a_check), StripPress::Check),

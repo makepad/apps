@@ -3260,7 +3260,7 @@ impl BoardPane {
         let board = self.st.drawn.as_ref().map(|draw| draw.board.clone());
         let name_of = |net: NetId| board.as_ref().and_then(|b| b.nets.get(net.ix())).map(|n| n.name.clone());
         let part_of = |comp: CompId| board.as_ref().and_then(|b| b.placed_of(comp)).map(|p| p.refdes.clone());
-        let design = self.st.design.clone();
+        let design = self.design(cx);
         let block_of = |block: BlockId| {
             let unit = design.as_ref()?.unit(board.as_ref()?.unit)?;
             unit.circuit.tree.get(block.ix()).map(|b| b.path.clone())

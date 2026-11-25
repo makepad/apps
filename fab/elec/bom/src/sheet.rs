@@ -1,5 +1,5 @@
-use fab_elec_cam::bom_export::{build_rows_with_paths, BomField, BomFormat, BomView, FilterScope, ResolvedBomOptions, SymbolScope};
-use fab_elec_cam::tables::{bom_from_board, bom_from_circuit};
+use fab_elec_cam::bom_export::{build_rows_with_paths, BomFormat, BomView, ResolvedBomOptions, SymbolScope};
+use fab_elec_cam::tables::{assembly_view, bom_from_board, bom_from_circuit};
 use fab_elec_circuit::{Circuit, Component};
 use fab_elec_core::{BoardId, CompId};
 use fab_elec_design::Design;
@@ -14,19 +14,8 @@ pub struct SheetView {
 
 impl Default for SheetView {
     fn default() -> Self {
-        let columns = [
-            ("Reference", "Refs", false), ("${QUANTITY}", "Qty", false),
-            ("Value", "Value", true), ("Footprint", "Footprint", true), ("mpn", "MPN", true),
-            ("supplier", "Supplier", false), ("supplier_part", "Supplier part", true),
-            ("Description", "Description", false), ("${DNP}", "DNP", true),
-        ];
         Self {
-            cam: BomView {
-                fields: columns.into_iter().map(|(name, label, group_by)| BomField {
-                    name: name.into(), label: label.into(), group_by, show: true,
-                }).collect(),
-                sort_field: "Reference".into(), filter_scope: FilterScope::Visible, ..BomView::default()
-            },
+            cam: assembly_view(),
             only: None, placed_only: false,
         }
     }
@@ -45,6 +34,8 @@ impl SheetView {
 pub struct BomSheet {
     pub header: Vec<String>,
     pub rows: Vec<BomRow>,
+    /// Display lines in scroll order, indexed once for the virtual list.
+    pub lines: Vec<(usize, Option<usize>)>,
 }
 
 #[derive(Debug)]
@@ -54,6 +45,8 @@ pub struct BomRow {
     pub paths: Vec<String>,
     /// Mechanical footprints may have no corresponding circuit component.
     pub comps: Vec<CompId>,
+    pub alternates: Vec<Alternate>,
+    pub read_only: Option<String>,
     pub qty: usize,
     pub dnp: bool,
     /// Membership frozen at read time, including the unit and each member path.
@@ -62,6 +55,32 @@ pub struct BomRow {
     pub fields: BTreeMap<String, BTreeSet<String>>,
     /// Keys supplied by the part library on at least one member of this row.
     pub inherited: BTreeSet<String>,
+}
+
+/// One distinct sourcing option on this line. Its member paths may be a subset of the fitted row.
+#[derive(Debug)]
+pub struct Alternate {
+    pub number: i64,
+    pub mpn: String,
+    pub supplier: String,
+    pub supplier_part: String,
+    pub note: String,
+    pub ai: bool,
+    pub refs: Vec<String>,
+    pub comps: Vec<CompId>,
+    pub key: String,
+    pub read_only: Option<String>,
+}
+
+pub fn alternate_key(key: &str) -> Option<(i64, &str)> {
+    let (n, field) = key.strip_prefix("alt.")?.split_once('.')?;
+    let number = n.parse::<i64>().ok()?;
+    (number > 0 && n.bytes().all(|b| b.is_ascii_digit()) && !n.starts_with('0')).then_some((number, field))
+}
+
+fn line_key(unit: &str, paths: &[String]) -> String {
+    let identity = std::iter::once(unit).chain(paths.iter().map(String::as_str)).map(makepad_strict_json::s).collect();
+    format!("line:{}", makepad_strict_json::Value::Arr(identity).to_json())
 }
 
 pub fn component<'a>(circuit: &'a Circuit, selector: &str) -> Result<&'a Component, String> {
@@ -92,9 +111,9 @@ pub fn sheet(design: &Design, unit: BoardId, view: &SheetView) -> Result<BomShee
     }
     let items: BTreeMap<_, _> = doc.items.iter().map(|i| (i.symbol_id.as_str(), i)).collect();
     let components: BTreeMap<_, _> = unit.circuit.comps.iter().map(|c| (c.path.as_str(), c)).collect();
-    let placed: BTreeSet<_> = board.into_iter().flat_map(|b| &b.placed).map(|p| p.path.as_str()).collect();
     let header = view.cam.fields.iter().filter(|f| f.show).map(|f| f.label.clone()).collect();
-    let rows = build_rows_with_paths(&doc, &view.options(), "").into_iter().map(|built| {
+    let rows: Vec<_> = build_rows_with_paths(&doc, &view.options(), "").into_iter().map(|built| {
+        let mut alternatives = BTreeMap::<_, Vec<_>>::new();
         let mut checks = BTreeSet::new();
         let mut fields = BTreeMap::<String, BTreeSet<String>>::new();
         let mut comps = Vec::new();
@@ -107,7 +126,7 @@ pub fn sheet(design: &Design, unit: BoardId, view: &SheetView) -> Result<BomShee
                 if item.fields.get(field).is_none_or(|v| v.trim().is_empty()) { checks.insert(check); }
             }
             if item.footprint.trim().is_empty() { checks.insert("no footprint"); }
-            if placed.contains(path.as_str()) {
+            if item.placed {
                 if item.attributes.dnp { checks.insert("placed but DNP"); }
             } else if board.is_some() {
                 checks.insert("in circuit but not placed");
@@ -117,16 +136,31 @@ pub fn sheet(design: &Design, unit: BoardId, view: &SheetView) -> Result<BomShee
             }
             if let Some(c) = components.get(path.as_str()) {
                 comps.push(c.id);
+                for (number, mpn) in item.fields.iter().filter_map(|(k, v)| match alternate_key(k) {
+                    Some((n, "mpn")) => Some((n, v)), _ => None,
+                }) {
+                    let field = |name| item.fields.get(&format!("alt.{number}.{name}")).cloned().unwrap_or_default();
+                    let option = (number, mpn.clone(), field("supplier"), field("supplier_part"), field("note"), field("by") == "AI", field("lcsc"));
+                    alternatives.entry(option).or_default().push((c.id, c.refdes.clone(), c.path.clone()));
+                }
                 inherited.extend(c.part.fields.0.iter().filter(|(k, _)| c.fields.get(k).is_none()).map(|(k, _)| k.clone()));
             }
         }
-        let identity = std::iter::once(&unit.name).chain(&built.paths)
-            .map(|v| makepad_strict_json::s(v.as_str())).collect();
-        let key = format!("line:{}", makepad_strict_json::Value::Arr(identity).to_json());
-        BomRow { cells: built.row.cells, refs: built.row.refs, qty: built.paths.len(), paths: built.paths,
+        let key = line_key(&unit.name, &built.paths);
+        let alternates = alternatives.into_iter().map(|((number, mpn, supplier, supplier_part, note, ai, _), parts)| {
+            let paths = parts.iter().map(|(_, _, p)| p.clone()).collect::<Vec<_>>();
+            Alternate { number, mpn, supplier, supplier_part, note, ai, key: line_key(&unit.name, &paths),
+                refs: parts.iter().map(|(_, r, _)| r.clone()).collect(), comps: parts.into_iter().map(|(c, _, _)| c).collect(), read_only: None }
+        }).collect();
+        BomRow { alternates, read_only: None, cells: built.row.cells, refs: built.row.refs, qty: built.paths.len(), paths: built.paths,
             comps, dnp, key, checks, fields, inherited }
     }).collect();
-    Ok(BomSheet { header, rows })
+    let mut lines = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        lines.push((i, None));
+        lines.extend((0..row.alternates.len()).map(|a| (i, Some(a))));
+    }
+    Ok(BomSheet { header, rows, lines })
 }
 
 /// Decode only explicit paths from a line key. An edit must resolve every one on the current design.

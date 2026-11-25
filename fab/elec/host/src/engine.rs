@@ -21,6 +21,12 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{AcqRel, SeqCst}};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Instant;
 
+#[derive(Clone, Copy)]
+enum ActionResolver {
+    Plain(Resolver),
+    Authored(fn(&Design, Option<&Docs>, &str, &[(String, String)], By) -> Result<Plan, fab_elec_core::Diag>),
+}
+
 pub struct Engine {
     design: Arc<Design>,
     results: DesignResults,
@@ -47,7 +53,7 @@ pub struct Engine {
     refused_preview: Option<(u64, Arc<Refusal>)>,
     /// Shared with the driver's pane samples, so tool and pane previews never reuse a seq.
     preview_seq: Arc<AtomicU64>,
-    resolvers: Vec<(&'static str, Resolver)>,
+    resolvers: Vec<(&'static str, ActionResolver)>,
     /// Set on a refused commit, preview sample, undo or redo; cleared by the next accepted edit.
     /// Cost: one Arc allocation per refusal, O(1) to share in snapshots, nothing per frame.
     last_refusal: Option<Arc<Refusal>>,
@@ -595,7 +601,7 @@ impl Engine {
     /// Fab's route job and the card, sheet, board, bench and system edits available through tool
     /// calls.
     pub fn with_app_tools(self) -> Engine {
-        self.with_resolver("elec.route", crate::route_plan)
+        self.with_bom_tools().with_resolver("elec.route", crate::route_plan)
             .with_resolver("elec.value.set", crate::edit_actions::value_set)
             .with_resolver("elec.part.place", crate::edit_actions::part_place)
             .with_resolver("elec.part.rotate", crate::board_actions::rotate)
@@ -620,8 +626,18 @@ impl Engine {
             .with_resolver("elec.unit", crate::edit_actions::sys_edit)
     }
 
+    pub fn with_bom_tools(self) -> Engine {
+        use crate::bom_actions::*;
+        self.with_resolver(FIELD_SET.name, field_set).with_resolver(DNP_SET.name, dnp_set)
+            .with_resolver(ALT_USE.name, alt_use).register(ALT_ADD.name, ActionResolver::Authored(alt_add))
+    }
+
     /// Register or replace a prefix; O(prefixes) per call, O(registered prefix bytes) per dispatch.
-    pub fn with_resolver(mut self, prefix: &'static str, f: Resolver) -> Engine {
+    pub fn with_resolver(self, prefix: &'static str, f: Resolver) -> Engine {
+        self.register(prefix, ActionResolver::Plain(f))
+    }
+
+    fn register(mut self, prefix: &'static str, f: ActionResolver) -> Engine {
         if let Some((_, resolver)) = self.resolvers.iter_mut().find(|(key, _)| *key == prefix) {
             *resolver = f;
         } else {
@@ -839,7 +855,10 @@ impl Engine {
                         tool.strip_prefix(*prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
                     }).max_by_key(|(prefix, _)| prefix.len()).map(|(_, f)| *f);
                     let resolved = match resolver {
-                        Some(resolve) => resolve(&self.design, self.docs.as_ref(), &tool, &args).map_err(|diag| Refused {
+                        Some(resolve) => match resolve {
+                            ActionResolver::Plain(f) => f(&self.design, self.docs.as_ref(), &tool, &args),
+                            ActionResolver::Authored(f) => f(&self.design, self.docs.as_ref(), &tool, &args, by),
+                        }.map_err(|diag| Refused {
                             site: self.docs.as_ref().and_then(|docs| docs.site_of(&diag)), text: diag.message,
                         }),
                         None => {
@@ -2689,7 +2708,7 @@ fn op_targets(ops: &[DesignOp]) -> Vec<Sel> {
     let mut out: Vec<Sel> = Vec::new();
     for op in ops {
         let sel = match op {
-            DesignOp::Circuit { unit, op: CircuitOp::SetValue { comp, .. } | CircuitOp::SetField { comp, .. } | CircuitOp::SetRef { comp, .. } } => {
+            DesignOp::Circuit { unit, op: CircuitOp::SetValue { comp, .. } | CircuitOp::SetField { comp, .. } | CircuitOp::SetDnp { comp, .. } | CircuitOp::SetRef { comp, .. } } => {
                 Sel::Comp(CompRef { board: *unit, comp: *comp })
             }
             DesignOp::Board { unit, op: BoardOp::Move { item, .. } | BoardOp::SetField { item, .. } | BoardOp::Detach(item) } => Sel::Item(*unit, *item),
@@ -2710,7 +2729,7 @@ fn circuit_change(ops: &[DesignOp]) -> CircuitChange {
         match op {
             DesignOp::Board { .. } => {}
             DesignOp::Circuit {
-                op: CircuitOp::Hint { .. } | CircuitOp::NetStyle { .. } | CircuitOp::SetField { .. } | CircuitOp::SetRef { .. } | CircuitOp::SetBody { .. }, ..
+                op: CircuitOp::Hint { .. } | CircuitOp::NetStyle { .. } | CircuitOp::SetField { .. } | CircuitOp::SetDnp { .. } | CircuitOp::SetRef { .. } | CircuitOp::SetBody { .. }, ..
             } => {}
             DesignOp::Circuit { op: CircuitOp::SetValue { .. }, .. } => change = CircuitChange::Values,
             DesignOp::Circuit { .. } | DesignOp::Bench { .. } | DesignOp::Sys(_) | DesignOp::File(_) => return CircuitChange::Structure,

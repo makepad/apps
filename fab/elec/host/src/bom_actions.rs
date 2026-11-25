@@ -2,11 +2,12 @@
 //! resolves every target before submitting one document transaction.
 use crate::edit_actions::{arg, board_unit, check_tool, error, Args};
 use crate::{Docs, Plan};
-use fab_elec_bom::{estimate_board, sheet, BoardFacts, Figure, Rates, Run, SheetView};
-use fab_elec_circuit::CircuitOp;
-use fab_elec_core::Diag;
+use fab_elec_bom::{estimate_board, sheet, BoardFacts, BomSheet, Figure, Rates, Run, SheetView};
+use fab_elec_circuit::{CircuitOp, Component};
+use fab_elec_core::{BoardId, CompId, CompRef, Diag};
 use fab_elec_design::action::{ActionDef, FieldDef, FieldKind, Risk};
-use fab_elec_design::{Design, DesignOp, Resolved};
+use fab_elec_design::{By, Design, DesignOp, Resolved};
+use fab_elec_lang::splice::SharedCalls;
 use makepad_widgets_core::makepad_script::syntax::write::quote;
 use std::{collections::{BTreeMap, BTreeSet}, fmt::Write};
 
@@ -46,6 +47,27 @@ pub const FIELD_SET: ActionDef = ActionDef {
         text("text", false, "New component override; omit to inherit.")],
     returns: "seq: int\nlabel: text", inputs: &[], risk: Risk::Edit, keys: "",
 };
+const PARTS: FieldDef = text("parts", true, "One line ID, or comma-separated paths or unique refs.");
+pub const DNP_SET: ActionDef = ActionDef {
+    name: "elec.bom.dnp.set", label: "Set do not populate", group: "BOM",
+    help: "Omit or restore the selected parts in the factory BOM and placement file.",
+    fields: &[UNIT, PARTS, FieldDef { name: "dnp", kind: FieldKind::Bool, required: true, default: "", help: "True omits the parts from assembly." }],
+    returns: "seq: int\nlabel: text", inputs: &[], risk: Risk::Edit, keys: "",
+};
+pub const ALT_ADD: ActionDef = ActionDef {
+    name: "elec.bom.alt.add", label: "Add alternate", group: "BOM",
+    help: "Record an alternate for each part in its next free slot. Electrical equivalence is the person's call.",
+    fields: &[UNIT, PARTS, text("mpn", true, "Alternate manufacturer part number."), text("supplier", false, "Supplier."),
+        text("supplier_part", false, "Supplier part number."), text("note", false, "Note about this alternate.")],
+    returns: "seq: int\nlabel: text", inputs: &[], risk: Risk::Edit, keys: "",
+};
+pub const ALT_USE: ActionDef = ActionDef {
+    name: "elec.bom.alt.use", label: "Use alternate", group: "BOM",
+    help: "Swap an alternate with the fitted sourcing fields. Electrical equivalence is the person's call.",
+    fields: &[UNIT, PARTS, FieldDef { name: "alt", kind: FieldKind::Int { min: 1, max: i64::MAX }, required: true, default: "", help: "Alternate slot number." }],
+    returns: "seq: int\nlabel: text", inputs: &[], risk: Risk::Edit, keys: "",
+};
+pub static ASSEMBLY_ACTIONS: &[ActionDef] = &[DNP_SET, ALT_ADD, ALT_USE];
 pub const COST_READ: ActionDef = ActionDef {
     name: "elec.cost.read", label: "Estimate board fabrication", group: "BOM",
     help: "Estimate board fabrication using a dated local rate profile. Each currency has its own subtotal.",
@@ -106,7 +128,7 @@ pub fn bom_read(design: &Design, args: &Args) -> Result<String, Diag> {
         }
         for (name, alternatives) in [("fields", false), ("alts", true)] {
             write!(out, " {name}: {{").unwrap();
-            for (key, values) in row.fields.iter().filter(|(key, _)| !alternatives || key.starts_with("alt.")) {
+            for (key, values) in row.fields.iter().filter(|(key, _)| !alternatives || sheet::alternate_key(key).is_some()) {
                 write!(out, "{}: {} ", quote(key), words(values.iter().map(String::as_str))).unwrap();
             }
             out.push('}');
@@ -129,40 +151,221 @@ fn board_and_line<'a>(design: &'a Design, args: &Args, field: &str)
     Ok((unit, line.map(|(_, paths)| paths)))
 }
 
-pub fn field_set(design: &Design, _docs: Option<&Docs>, tool: &str, args: &Args) -> Result<Plan, Diag> {
-    check_tool(tool, &FIELD_SET, args)?;
-    let parts = arg(args, "parts").unwrap().trim();
-    let key = arg(args, "key").unwrap().trim();
-    if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') ||
-        ["value", "footprint", "refs", "reference", "qty", "quantity", "dnp"].iter().any(|s| key.eq_ignore_ascii_case(s)) {
-        return Err(error("key", "choose an editable text field such as mpn, supplier or supplier_part"));
+/// Where a shared call's instances appear in the canonical grouped BOM.
+pub struct GroupedLines {
+    lines: BTreeMap<CompRef, (std::sync::Arc<str>, bool)>,
+}
+
+fn part_refs(unit: BoardId, comps: &[CompId]) -> Vec<CompRef> {
+    comps.iter().map(|&comp| CompRef { board: unit, comp }).collect()
+}
+
+impl GroupedLines {
+    pub fn new(shared: &SharedCalls, unit: BoardId, sheet: &BomSheet) -> Self {
+        let mut lines = BTreeMap::new();
+        for row in &sheet.rows {
+            let parts = part_refs(unit, &row.comps);
+            let partial = shared.partial_groups(&parts);
+            let mut groups = BTreeSet::new();
+            for part in parts {
+                if let Some(first) = shared.group(part).first() { groups.insert(*first); }
+            }
+            let editable = partial.is_empty();
+            for group in partial { groups.remove(&group[0]); }
+            if !groups.is_empty() {
+                let label: std::sync::Arc<str> = row.refs.join(", ").into();
+                for first in groups { lines.insert(first, (label.clone(), editable)); }
+            }
+        }
+        Self { lines }
     }
+
+    fn reason(&self, design: &Design, group: &[CompRef]) -> String {
+        let names: Vec<_> = group.iter().map(|p| design.unit(p.board).unwrap().circuit.comps[p.comp.ix()].refdes.as_str()).collect();
+        let (last, rest) = names.split_last().expect("a shared call has several instances");
+        let way_out = match self.lines.get(&group[0]) {
+            Some((line, true)) => format!("Edit them together on the {line} line."),
+            Some((_, false)) => "Their line also contains part of another shared expression. Edit this field in the code, or split the expression.".into(),
+            None => "They are on different lines here, so edit this field in the code, or split the expression.".into(),
+        };
+        format!("{} and {last} come from one expression in the code. {way_out}", rest.join(", "))
+    }
+
+    pub fn annotate(&self, design: &Design, unit: BoardId, shared: &SharedCalls, sheet: &mut BomSheet, grouped: bool) {
+        let mut explained = BTreeSet::new();
+        let mut reason = |comps: &[CompId]| {
+            let groups = shared.partial_groups(&part_refs(unit, comps));
+            if groups.is_empty() { return None; }
+            let reasons: Vec<_> = groups.into_iter()
+                .filter(|group| grouped || explained.insert(group[0]))
+                .map(|group| self.reason(design, group)).collect();
+            Some(if reasons.is_empty() { "Shared, see above.".into() } else { reasons.join(" ") })
+        };
+        for row in &mut sheet.rows {
+            row.read_only = reason(&row.comps);
+            for alt in &mut row.alternates { alt.read_only = reason(&alt.comps); }
+        }
+    }
+}
+
+struct Targets<'a> {
+    unit: &'a fab_elec_design::Unit,
+    parts: Vec<&'a Component>,
+    /// A representative component for each shared call, within this unit.
+    group: BTreeMap<CompId, CompId>,
+}
+
+impl Targets<'_> {
+    /// If one instance needs a change, include every selected instance of its call for
+    /// that key. The splicer checks both complete membership and identical intentions.
+    fn edit(&self, desired: Vec<CircuitOp>, verb: &str) -> Result<Plan, Diag> {
+        let mut dirty = BTreeSet::new();
+        let identify = |op: &CircuitOp| match op {
+            CircuitOp::SetField { comp, key, .. } => (*comp, Some(key.clone())),
+            CircuitOp::SetDnp { comp, .. } => (*comp, None),
+            _ => unreachable!("BOM edits change fields or DNP"),
+        };
+        for op in &desired {
+            let (comp, key) = identify(op);
+            let component = &self.unit.circuit.comps[comp.ix()];
+            let changed = match op {
+                CircuitOp::SetField { key, text, .. } => component.fields.get(key) != text.as_deref(),
+                CircuitOp::SetDnp { dnp, .. } => component.dnp != *dnp,
+                _ => unreachable!(),
+            };
+            if changed { dirty.insert((*self.group.get(&comp).unwrap_or(&comp), key)); }
+        }
+        let ops = desired.into_iter().filter(|op| {
+            let (comp, key) = identify(op);
+            dirty.contains(&(*self.group.get(&comp).unwrap_or(&comp), key))
+        }).map(|op| DesignOp::Circuit { unit: self.unit.id, op }).collect::<Vec<_>>();
+        if ops.is_empty() { return Err(error("parts", "the selected components already have that state")); }
+        let refs = self.parts.iter().take(2).map(|c| c.refdes.as_str()).collect::<Vec<_>>().join(", ");
+        let mut label = format!("{verb} of {refs}");
+        if self.parts.len() > 2 { write!(label, " (+{})", self.parts.len() - 2).unwrap(); }
+        Ok(Plan::Edit(Resolved { ops, place: vec![], label }))
+    }
+}
+
+fn targets<'a>(design: &'a Design, docs: Option<&Docs>, args: &Args) -> Result<Targets<'a>, Diag> {
     let (unit, line) = board_and_line(design, args, "parts")?;
     let targets = if let Some(paths) = line {
         let by_path: BTreeMap<_, _> = unit.circuit.comps.iter().map(|c| (c.path.as_str(), c)).collect();
         paths.iter().map(|p| by_path.get(p.as_str()).copied().ok_or_else(|| error("parts", format!("no circuit component at {p}"))))
             .collect::<Result<Vec<_>, _>>()?
     } else {
-        parts.split(',').map(|p| sheet::component(&unit.circuit, p.trim()).map_err(|e| error("parts", e))).collect::<Result<Vec<_>, _>>()?
+        arg(args, "parts").unwrap().split(',').map(|p| sheet::component(&unit.circuit, p.trim()).map_err(|e| error("parts", e))).collect::<Result<Vec<_>, _>>()?
     };
-    let text = arg(args, "text");
     let mut seen = BTreeSet::new();
-    let mut refs = Vec::new();
+    let targets: Vec<_> = targets.into_iter().filter(|c| seen.insert(c.id)).collect();
+    let mut group = BTreeMap::new();
+    if let Some(docs) = docs {
+        let calls = fab_elec_lang::splice::SharedCalls::new(design, docs.map());
+        let parts = targets.iter().map(|c| CompRef { board: unit.id, comp: c.id }).collect::<Vec<_>>();
+        let partial = calls.partial_groups(&parts);
+        if !partial.is_empty() {
+            let grouped = sheet(design, unit.id, &SheetView::default()).map_err(|e| error("unit", e))?;
+            let lines = GroupedLines::new(&calls, unit.id, &grouped);
+            let selected: BTreeSet<_> = parts.iter().copied().collect();
+            let mut reasons = Vec::new();
+            for group in partial {
+                let path = |p: &CompRef| {
+                    let unit = design.unit(p.board).unwrap();
+                    let c = &unit.circuit.comps[p.comp.ix()];
+                    format!("{} ({}/{})", c.refdes, unit.name, c.path)
+                };
+                let omitted = group.iter().filter(|p| !selected.contains(p)).map(path).collect::<Vec<_>>();
+                let requested = group.iter().filter(|p| selected.contains(p)).map(path).collect::<Vec<_>>();
+                reasons.push(format!("{} Selected: {}. Left out: {}.", lines.reason(design, group), requested.join(", "), omitted.join(", ")));
+            }
+            return Err(error("parts", reasons.join(" ")));
+        }
+        for part in parts {
+            if let Some(first) = calls.group(part).first() { group.insert(part.comp, first.comp); }
+        }
+    }
+    Ok(Targets { unit, parts: targets, group })
+}
+
+pub fn field_set(design: &Design, docs: Option<&Docs>, tool: &str, args: &Args) -> Result<Plan, Diag> {
+    check_tool(tool, &FIELD_SET, args)?;
+    let key = arg(args, "key").unwrap().trim();
+    if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') ||
+        ["value", "footprint", "refs", "reference", "qty", "quantity", "dnp"].iter().any(|s| key.eq_ignore_ascii_case(s)) {
+        return Err(error("key", "choose an editable text field such as mpn, supplier or supplier_part"));
+    }
+    let targets = targets(design, docs, args)?;
+    let text = arg(args, "text");
     let mut ops = Vec::new();
-    for c in targets {
-        if !seen.insert(c.id) { continue; }
+    for c in &targets.parts {
         // CAM reads Description before description. Override the actual inherited spelling.
         let field = if key.eq_ignore_ascii_case("description") {
             if c.fields.get("Description").or(c.part.fields.get("Description")).is_some() { "Description" } else { "description" }
         } else { key };
-        if c.fields.get(field) == text { continue; }
-        ops.push(DesignOp::Circuit { unit: unit.id, op: CircuitOp::SetField { comp: c.id, key: field.into(), text: text.map(str::to_owned) } });
-        refs.push(c.refdes.as_str());
+        ops.push(CircuitOp::SetField { comp: c.id, key: field.into(), text: text.map(str::to_owned) });
     }
-    if ops.is_empty() { return Err(error("text", "the selected components already have that field state")); }
-    let mut label = format!("{} {key} of {}", if text.is_some() { "Set" } else { "Clear" }, refs[..refs.len().min(2)].join(", "));
-    if refs.len() > 2 { write!(label, " (+{})", refs.len() - 2).unwrap(); }
-    Ok(Plan::Edit(Resolved { ops, place: vec![], label }))
+    targets.edit(ops, &format!("{} {key}", if text.is_some() { "Set" } else { "Clear" }))
+}
+
+pub fn dnp_set(design: &Design, docs: Option<&Docs>, tool: &str, args: &Args) -> Result<Plan, Diag> {
+    check_tool(tool, &DNP_SET, args)?;
+    let dnp = arg(args, "dnp").unwrap().trim() == "true";
+    let targets = targets(design, docs, args)?;
+    let mut ops = Vec::new();
+    for c in &targets.parts {
+        ops.push(CircuitOp::SetDnp { comp: c.id, dnp });
+    }
+    targets.edit(ops, if dnp { "Set DNP" } else { "Clear DNP" })
+}
+
+pub fn alt_add(design: &Design, docs: Option<&Docs>, tool: &str, args: &Args, by: By) -> Result<Plan, Diag> {
+    check_tool(tool, &ALT_ADD, args)?;
+    if arg(args, "mpn").unwrap().trim().is_empty() { return Err(error("mpn", "enter a manufacturer part number")); }
+    let targets = targets(design, docs, args)?;
+    let mut ops = Vec::new();
+    for c in &targets.parts {
+        let used = c.fields.0.iter().chain(&c.part.fields.0).filter_map(|(k, _)| sheet::alternate_key(k).map(|(n, _)| n)).collect::<BTreeSet<_>>();
+        let mut slot = 1;
+        for n in used {
+            if n != slot { break; }
+            slot += 1;
+        }
+        for key in ["mpn", "supplier", "supplier_part", "note", "by"] {
+            let text = if key == "by" { matches!(by, By::Ai { .. }).then_some("AI") } else { arg(args, key) };
+            if let Some(value) = text {
+                ops.push(CircuitOp::SetField { comp: c.id, key: format!("alt.{slot}.{key}"), text: Some(value.into()) });
+            }
+        }
+    }
+    targets.edit(ops, "Add alternate")
+}
+
+pub fn alt_use(design: &Design, docs: Option<&Docs>, tool: &str, args: &Args) -> Result<Plan, Diag> {
+    check_tool(tool, &ALT_USE, args)?;
+    let slot: i64 = arg(args, "alt").unwrap().trim().replace('_', "").parse().map_err(|e| error("alt", e))?;
+    let targets = targets(design, docs, args)?;
+    let mut ops = Vec::new();
+    for c in &targets.parts {
+        let value = |key: &str| c.fields.get(key).or_else(|| c.part.fields.get(key));
+        if value(&format!("alt.{slot}.mpn")).is_none() {
+            return Err(error("alt", format!("{} has no alternate {slot}", c.path)));
+        }
+        // Unspecified sourcing on the new part must also mask an old library default.
+        let mut set = |key: String, value: Option<&str>| {
+            let text = value.or_else(|| c.part.fields.get(&key).filter(|v| !v.is_empty()).map(|_| ""));
+            ops.push(CircuitOp::SetField { comp: c.id, key, text: text.map(str::to_owned) });
+        };
+        let legacy = c.part.fields.0.iter().chain(&c.fields.0).map(|(k, _)| k.as_str())
+            .filter(|k| k.eq_ignore_ascii_case("lcsc")).min().unwrap_or("lcsc");
+        for (suffix, fitted) in [("mpn","mpn"), ("supplier","supplier"), ("supplier_part","supplier_part"),
+            ("lcsc",legacy), ("note","alt.fitted.note"), ("by","alt.fitted.by")] {
+            let other = format!("alt.{slot}.{suffix}");
+            let previous = value(fitted).or_else(|| (suffix == "mpn").then_some(""));
+            set(fitted.into(), value(&other));
+            set(other, previous);
+        }
+    }
+    targets.edit(ops, &format!("Use alternate {slot}"))
 }
 
 fn figure(f: &Figure) -> String {
@@ -236,7 +439,7 @@ mod tests {
         assert_eq!(estimate.matches("source: \"example, edit me\" date: \"2026-11-24\"").count(), figures);
         let circuit = unit.circuit.clone();
         let mut engine = Engine::new(design, Arc::new(Factories::new()), Arc::default(), Arc::default(), "BOM".into())
-            .with_docs(docs).with_resolver(FIELD_SET.name, field_set);
+            .with_docs(docs).with_bom_tools();
         let mailbox = Mailbox::default();
         let apply = |engine: &mut Engine, cmd| {
             mailbox.push(cmd);
@@ -257,5 +460,106 @@ mod tests {
         }
         apply(&mut engine, Cmd::Undo);
         assert_eq!(engine.design().units[0].circuit, circuit, "one undo restores every component override");
+        let factory_has = |design: &Design, reference: &str, fitted: bool| {
+            use fab_elec_cam::{profile::{FileKind, ResolvedProfile}, tables::{fill_generic_tables, PlacementRules}, ReadBack};
+            let unit = &design.units[0];
+            let board = unit.board.as_deref().unwrap();
+            assert!(board.placed.iter().any(|p| p.refdes == reference));
+            let mut profile = ResolvedProfile::standard_2_layer("ledctl", "A");
+            profile.files.retain(|f| matches!(f.kind, FileKind::Bom | FileKind::Placement));
+            fill_generic_tables(&mut profile, board, &unit.circuit, &PlacementRules::default());
+            let export = fab_elec_cam::export(board, &unit.circuit, &[], &profile).unwrap();
+            assert!(export.validation.ok(), "{:?}", export.validation.failures().collect::<Vec<_>>());
+            for kind in [FileKind::Bom, FileKind::Placement] {
+                let col = if kind == FileKind::Bom { 1 } else { 0 };
+                let (_, _, ReadBack::Table(rows)) = export.read_back.iter().find(|(_, k, _)| *k == kind).unwrap() else { panic!("expected a table") };
+                assert_eq!(rows.iter().skip(1).any(|r| r[col].split(',').any(|r| r == reference)), fitted, "{kind:?}");
+            }
+        };
+        let invoke = |tool: &str, pairs: &[(&str, &str)], by| Cmd::Invoke {
+            tool: tool.into(), args: args(pairs), by, preview: false, ticket: Ticket(2),
+        };
+        apply(&mut engine, invoke(DNP_SET.name, &[("parts", "C1"), ("dnp", "true")], By::Person));
+        assert_eq!(engine.log().head, 1);
+        assert!(engine.design().units[0].circuit.comps.iter().any(|c| c.refdes == "C1" && c.dnp));
+        factory_has(engine.design(), "C1", false);
+        apply(&mut engine, Cmd::Undo);
+        assert_eq!(engine.design().units[0].circuit, circuit);
+        factory_has(engine.design(), "C1", true);
+        let leds = sheet.rows.iter().find(|r| r.refs.first().is_some_and(|r| r == "D1")).unwrap();
+        assert_eq!(leds.qty, 8);
+        let refusal = field_set(engine.design(), engine.docs(), FIELD_SET.name,
+            &args(&[("parts", "D1,D2"), ("key", "mpn"), ("text", "fitted")])).unwrap_err();
+        assert!(refusal.message.contains("D1, D2, D3, D4, D5, D6, D7 and D8 come from one expression in the code."));
+        assert!(refusal.message.contains("Edit them together on the D1, D2, D3, D4, D5, D6, D7, D8 line."));
+        assert!(refusal.message.contains("Selected: D1 (ledctl/lamps[0].d)"));
+        for n in 3..=8 { assert!(refusal.message.contains(&format!("D{n} (")), "{refusal:?}"); }
+
+        let unit = &engine.design().units[0];
+        let shared = SharedCalls::new(engine.design(), engine.docs().unwrap().map());
+        let lines = GroupedLines::new(&shared, unit.id, &sheet);
+        let mut individual = SheetView::default();
+        individual.cam.group_symbols = false;
+        let mut singles = fab_elec_bom::sheet(engine.design(), unit.id, &individual).unwrap();
+        lines.annotate(engine.design(), unit.id, &shared, &mut singles, false);
+        let reason = |name: &str| singles.rows.iter().find(|r| r.refs[0] == name).unwrap().read_only.as_deref().unwrap();
+        assert!(reason("C3").starts_with("C3, C4 and C5 come from one expression in the code. They are on different lines here"));
+        assert!(reason("D1").contains("Edit them together on the D1, D2, D3, D4, D5, D6, D7, D8 line."));
+        for name in ["C4", "C5", "D2", "D8"] { assert_eq!(reason(name), "Shared, see above."); }
+
+        let fitted = |key, text| invoke(FIELD_SET.name, &[("parts", &leds.key), ("key", key), ("text", text)], By::Person);
+        apply(&mut engine, fitted("mpn", "original"));
+        assert_eq!((engine.log().head, engine.log().entries[0].text.edits.len()), (1, 1));
+        let ai = By::Ai { turn: 3, call: 7 };
+        apply(&mut engine, invoke(ALT_ADD.name, &[("parts",&leds.key), ("mpn","spare"), ("supplier","source"), ("note","check voltage")], ai));
+        assert_eq!(engine.log().head, 2);
+        assert_eq!(engine.log().entries[1].text.edits.len(), 1);
+        assert_eq!(engine.log().entries[1].by, ai);
+        let alternates = fab_elec_bom::sheet(engine.design(), engine.design().units[0].id, &SheetView::default()).unwrap();
+        let choice = &alternates.rows.iter().find(|r| r.key == leds.key).unwrap().alternates[0];
+        assert!(choice.ai && choice.key == leds.key && choice.note == "check voltage");
+        let added = engine.design().units[0].circuit.clone();
+        for &comp in &leds.comps {
+            let fields = &added.comps[comp.ix()].fields;
+            assert_eq!(fields.get("alt.1.mpn"), Some("spare"));
+            assert_eq!(fields.get("alt.1.by"), Some("AI"));
+            assert_eq!(fields.get("mpn"), Some("original"));
+        }
+        apply(&mut engine, invoke(ALT_USE.name, &[("parts",&leds.key), ("alt","1")], By::Person));
+        assert_eq!((engine.log().head, engine.log().entries[2].text.edits.len()), (3, 1));
+        for &comp in &leds.comps {
+            let fields = &engine.design().units[0].circuit.comps[comp.ix()].fields;
+            assert_eq!(fields.get("mpn"), Some("spare"));
+            assert_eq!(fields.get("supplier"), Some("source"));
+            assert_eq!(fields.get("alt.1.mpn"), Some("original"));
+            assert_eq!(fields.get("alt.fitted.note"), Some("check voltage"));
+            assert_eq!(fields.get("alt.1.by"), None);
+        }
+        apply(&mut engine, Cmd::Undo);
+        assert_eq!(engine.design().units[0].circuit, added);
+        apply(&mut engine, Cmd::Undo);
+        assert!(engine.design().units[0].circuit.comps.iter().all(|c| c.fields.get("alt.1.mpn").is_none()));
+        apply(&mut engine, Cmd::Undo);
+        assert_eq!(engine.design().units[0].circuit, circuit);
+        apply(&mut engine, invoke(DNP_SET.name, &[("parts",&leds.key), ("dnp","true")], By::Person));
+        assert_eq!((engine.log().head, engine.log().entries[0].text.edits.len()), (1, 1));
+        assert!(leds.comps.iter().all(|c| engine.design().units[0].circuit.comps[c.ix()].dnp));
+        apply(&mut engine, Cmd::Undo);
+        assert_eq!(engine.design().units[0].circuit, circuit);
+        // Same fitted line, different existing alternates: each member uses its own next slot.
+        apply(&mut engine, invoke(ALT_ADD.name, &[("parts","reg.c_in"), ("mpn","first")], By::Person));
+        apply(&mut engine, invoke(ALT_ADD.name, &[("parts",&group.key), ("mpn","second")], By::Person));
+        let options = fab_elec_bom::sheet(engine.design(), engine.design().units[0].id, &SheetView::default()).unwrap();
+        let options = &options.rows.iter().find(|r| r.key == group.key).unwrap().alternates;
+        let slots: Vec<_> = options.iter().filter(|o| o.mpn == "second").collect();
+        assert_eq!(slots.iter().map(|o| o.number).collect::<Vec<_>>(), [1, 2]);
+        assert!(slots.iter().all(|o| !o.ai && o.comps.len() == 1));
+        apply(&mut engine, invoke(ALT_USE.name, &[("parts",&slots[0].key), ("alt","1")], By::Person));
+        let changed = &engine.design().units[0].circuit;
+        assert_eq!(changed.comp("reg.c_out").unwrap().fields.get("mpn"), Some("second"));
+        assert_eq!(changed.comp("reg.c_in").unwrap().fields.get("mpn"), None);
+
+
+
     }
 }

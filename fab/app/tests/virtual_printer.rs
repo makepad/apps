@@ -1,10 +1,11 @@
-//! Open a two-colour plate without hardware, map it to two tools and slice it in Fab.
+//! Open a two-colour plate without hardware, map it to two tools, slice it in Fab and print it on
+//! the virtual printer: Monitor follows the job to its end and the saved job says Finished.
 mod common;
 #[path = "common/workspace_row.rs"]
 mod workspace_row;
 
 use makepad_strict_json::Value;
-use makepad_test::{run_with_config, Selector, TestApp, TestConfig};
+use makepad_test::{run_with_config, Role, Selector, TestApp, TestConfig};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Read the same mapping that the printer panel's colour list shows.
@@ -59,6 +60,22 @@ place("block", object: "block", link: 1, at: [112mm 100mm], name: "Dark block", 
             assert_eq!(row.get("nozzle").and_then(Value::as_str), Some(tool), "{row:?}");
             assert_eq!(row.get("tray").and_then(Value::as_str), Some(tray), "{row:?}");
         }
+        // Print it. The card of a virtual printer offers the speeds: To the end runs the job
+        // through all its stages at once.
+        app.locator(Selector::role(Role::Button).name("Start print")).press();
+        workspace_row::press(&app, "Monitor");
+        app.locator(Selector::all().name("A virtual printer: this print is simulated. Speed")).wait_visible();
+        app.locator(Selector::all().name("Speed to the end")).click();
+        let jobs_dir = dir.join(".makepad/fab/jobs");
+        app.wait_until(|| {
+            // Print writes a job's folder before it is whole: read it once job.txt is there.
+            let done = std::fs::read_dir(&jobs_dir).into_iter().flatten().flatten()
+                .any(|e| !e.file_name().to_string_lossy().starts_with('.') && e.path().join("job.txt").is_file());
+            if !done { return Some("waiting for Print to commit the job".to_string()); }
+            let jobs = fab::print::jobs::read_all(&jobs_dir);
+            let state = jobs.first().map(|(_, saved)| saved.state.clone());
+            (state != Some(fab::print::jobs::JobState::Finished)).then(|| format!("waiting for the saved job to read Finished: {:?}", state.map(|s| s.label())))
+        });
     });
     std::fs::remove_dir_all(dir).unwrap();
     result.unwrap();

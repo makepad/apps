@@ -1581,6 +1581,10 @@ impl Printing {
                 }
                 self.keep_loadout(l);
             }
+            PrintAction::SetVirtualSpeed(speed) => {
+                if let Some(printer) = &self.printer { printer.set_virtual_speed(*speed); }
+                return false;
+            }
             PrintAction::PrinterControl(control) => {
                 use fab_printer_link::Command;
                 if let Some(printer) = &self.printer {
@@ -3576,21 +3580,8 @@ fn job_meta(sliced: &Sliced, destination: &PrinterChoice, snapshot: Option<&fab_
 /// A job's preview, from its package: the G-code through the time model the writer feeds every
 /// line through, then the same preview build as any slice. So it is what the printer has.
 fn preview_of_package(package: &[u8], meta: &JobMeta) -> Result<Arc<PrintPreview>, String> {
-    use makepad_fab_settings::family::{self, Package};
-    let plate;
-    // The job's file as its printer's family sends it: a package holding the plate's G-code, or
-    // the G-code itself.
-    let gcode: &[u8] = match family::of_model(&meta.printer_model).ok_or(family::UNSUPPORTED)?.package {
-        Package::GcodeThreeMf { .. } => {
-            let mut cursor = std::io::Cursor::new(package);
-            let dir = makepad_zip_file::zip_read_central_directory(&mut cursor).map_err(|_| "not a readable package".to_string())?;
-            let header = dir.file_headers.iter().find(|h| h.file_name == "Metadata/plate_1.gcode").ok_or("no plate G-code in the package")?;
-            plate = header.extract(&mut cursor).map_err(|_| "cannot read the plate G-code".to_string())?;
-            &plate
-        }
-        Package::PlainGcode => package,
-    };
-    let text = std::str::from_utf8(gcode).map_err(|_| "the G-code is not text".to_string())?;
+    let gcode = fab_printer_link::package_gcode(&meta.printer_model, package)?;
+    let text = std::str::from_utf8(&gcode).map_err(|_| "the G-code is not text".to_string())?;
     let mut cfg = Config::new();
     for (key, value) in fab_printer_link::safety::header_config(text) {
         let value = makepad_fab_settings::config::parse_text(&key, &value);

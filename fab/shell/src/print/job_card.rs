@@ -58,6 +58,15 @@ script_mod! {
                 remove := mod.widgets.FabButton{ text: "Remove" }
             }
         }
+        // A virtual printer only: its print is simulated, and runs as fast as is asked.
+        virtual_row := View{
+            width: Fill height: Fit flow: Right{wrap: true} spacing: 4 visible: false
+            virtual_note := mod.widgets.FabLabelDim{ width: Fit height: Fit text: "A virtual printer: this print is simulated. Speed" }
+            speed_1 := mod.widgets.FabSegmentTab{ text: "1×" a11y: {label: "Speed 1×"} }
+            speed_10 := mod.widgets.FabSegmentTab{ text: "10×" a11y: {label: "Speed 10×"} }
+            speed_60 := mod.widgets.FabSegmentTab{ text: "60×" a11y: {label: "Speed 60×"} }
+            speed_end := mod.widgets.FabSegmentTab{ text: "To the end" a11y: {label: "Speed to the end"} }
+        }
         start_confirm := View{
             width: Fill height: Fit flow: Down spacing: 6 visible: false
             question := mod.widgets.FabLabel{ width: Fill text: "Is the plate clear? The job starts at once." }
@@ -110,7 +119,15 @@ pub struct JobView {
     pub remove: bool,
     /// Still going: the times tick.
     pub running: bool,
+    /// A virtual printer's job runs at this speed, and the card offers the speeds (None: a
+    /// real printer, whose card has no such control).
+    pub virtual_speed: Option<fab_printer_link::Speed>,
 }
+
+/// The speeds the card offers a virtual printer's job, in the order of its buttons.
+const SPEEDS: [fab_printer_link::Speed; 4] = [
+    fab_printer_link::Speed::Times(1.0), fab_printer_link::Speed::Times(10.0), fab_printer_link::Speed::Times(60.0), fab_printer_link::Speed::ToEnd,
+];
 
 /// What the printer says it is doing while it has a job.
 fn printer_doing(s: &fab_printer_link::model::PrinterState) -> String {
@@ -291,6 +308,7 @@ pub fn job_view(p: &PrintState, now: f64) -> Option<JobView> {
         _ => {}
     }
     v.note = note.join("\n");
+    v.virtual_speed = printer.virtual_printer.then_some(printer.virtual_speed);
     Some(v)
 }
 
@@ -373,6 +391,15 @@ impl FabJobCard {
         v.button(cx, ids!(actions.remove)).set_visible(cx, job.remove);
         let asking = p.follow.confirm_start.is_some() && p.follow.confirm_start == p.follow.picked;
         v.view(cx, ids!(start_confirm)).set_visible(cx, supported && job.start && asking);
+        v.view(cx, ids!(virtual_row)).set_visible(cx, job.virtual_speed.is_some());
+        if let Some(speed) = job.virtual_speed {
+            for (id, offered) in [ids!(speed_1), ids!(speed_10), ids!(speed_60), ids!(speed_end)].into_iter().zip(SPEEDS) {
+                let button = v.radio_button(cx, id);
+                if button.active(cx) != (speed == offered) {
+                    button.set_active(cx, speed == offered, Animate::No);
+                }
+            }
+        }
         if job.running && self.tick.is_empty() {
             self.tick = cx.start_timeout(1.0);
         }
@@ -427,6 +454,9 @@ impl Widget for FabJobCard {
             // the button says what it does: Resume while the job is paused
             let paused = job_view(&state.print, Cx::time_now()).and_then(|j| j.pause) == Some(true);
             cx.action(PrintAction::PrinterControl(if paused { PrinterControl::Resume } else { PrinterControl::Pause }));
+        }
+        if let Some(i) = v.radio_button_set(cx, ids_array!(speed_1, speed_10, speed_60, speed_end)).selected(cx, actions) {
+            cx.action(PrintAction::SetVirtualSpeed(SPEEDS[i]));
         }
         if actions.iter().any(|a| a.downcast_ref::<PrintAction>().is_some()) {
             self.view.redraw(cx);

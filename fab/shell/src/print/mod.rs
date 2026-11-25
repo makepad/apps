@@ -1801,6 +1801,8 @@ pub enum PrintAction {
     CloseJob,
     /// Pause, resume, stop (confirmed), clear the error, list the storage (the app's).
     PrinterControl(PrinterControl),
+    /// How fast a virtual printer runs its job (the app's: it tells the held link).
+    SetVirtualSpeed(fab_printer_link::Speed),
     /// Monitor follows the printer's job (on by default); manual playback turns it off.
     FollowPrinter(bool),
     /// Set what a tray of the offline loadout holds (the app's; a reporting printer's trays

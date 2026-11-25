@@ -9,6 +9,8 @@
 //! - Monitor has its own playback and camera ([`Follow::hidden_play`], [`crate::api::PaneState::hidden_view`]):
 //!   nothing the plate or Design's slice does reaches a job it holds, and nothing done in it
 //!   reaches the other workspaces.
+//! - A virtual printer reports its job's clock (`print_seconds`) and the rate it runs at
+//!   (`print_rate`): the playhead is exactly there, and runs at that rate until the next report.
 //! - The printer reports no position. Every status report re-anchors the playhead: a new layer
 //!   starts at its first move, the first report of a job places it from the time left, and in
 //!   between the clock runs at print speed and waits at the end of the layer for the next
@@ -49,6 +51,10 @@ pub struct PrinterJob {
     pub limit: f64,
     /// Wall-clock seconds of the last report.
     pub synced_at: f64,
+    /// A printer that reports its job's clock exactly (a virtual one) also says how many job
+    /// seconds the clock runs per second until its next report. None: the printer reports no
+    /// clock, and the playhead is Fab's estimate.
+    pub rate: Option<f64>,
     /// The nozzle moves (printing, not paused or in a printer routine).
     pub running: bool,
 }
@@ -57,7 +63,7 @@ impl PrinterJob {
     /// The estimated playhead at `now`.
     pub fn time_at(&self, now: f64) -> f64 {
         if !self.running { return self.time; }
-        (self.time + (now - self.synced_at).max(0.0)).min(self.limit.max(self.time))
+        (self.time + (now - self.synced_at).max(0.0) * self.rate.unwrap_or(1.0)).min(self.limit.max(self.time))
     }
 
     /// The preview's layer index of the printer's layer.
@@ -475,8 +481,10 @@ pub fn printer_changed(state: &mut PrintState, now: f64) -> bool {
             stage: s.stage_name().filter(|_| !printing_stage || gcode != "RUNNING"),
             layer: s.layer.unwrap_or(0), total_layers: s.total_layers.filter(|t| *t > 0),
             progress: s.progress, remaining_minutes: s.remaining_minutes,
-            running: gcode == "RUNNING" && printing_stage && s.layer.unwrap_or(0) > 0,
+            // A reported clock runs while its rate says so, even through a change of filament.
+            running: gcode == "RUNNING" && s.layer.unwrap_or(0) > 0 && s.print_rate.map_or(printing_stage, |rate| rate > 0.0),
             synced_at: now,
+            rate: s.print_seconds.and(s.print_rate),
             ..Default::default()
         };
         let copy = matched.map(|i| &state.follow.jobs[i]);
@@ -488,6 +496,10 @@ pub fn printer_changed(state: &mut PrintState, now: f64) -> bool {
                 let same_job = prev.as_ref().filter(|p| p.id == job.id && p.preview.as_ref().is_some_and(|q| Arc::ptr_eq(q, &pv)));
                 job.time = if job.layer == 0 {
                     0.0
+                } else if let Some(exact) = s.print_seconds {
+                    // The printer's own clock: the playhead is there, and runs on from it.
+                    job.limit = job.limit.max(exact);
+                    exact
                 } else if let Some(p) = same_job.filter(|p| p.layer == job.layer) {
                     // The same layer: the clock carries on.
                     p.time_at(now).clamp(t0, job.limit)
@@ -709,6 +721,41 @@ pub(crate) mod tests {
         // The other way round: job A's own report has its times.
         let snapshot = Snapshot { state: Arc::new(r.apply(br#"{"print":{"msg":1,"subtask_name":"a","layer_num":4}}"#).unwrap().unwrap()), ..Default::default() };
         assert_eq!(layer_line(&s, &snapshot, 150.0).as_deref(), Some("layer 4 / 4: 50.0 s since Start print, planned start 40.0 s, printer 60 %, 12 min left"));
+    }
+
+    /// A virtual printer's reported clock is the playhead, exactly, and runs at its rate; a
+    /// printer that reports none keeps the estimate.
+    #[test]
+    fn a_reported_job_clock_places_the_playhead_exactly() {
+        let mut s = PrintState::default();
+        s.set_preview(preview());
+        s.follow.jobs.push(sent("block", preview(), 0.0));
+        s.follow.monitor = true;
+        let report = |s: &mut PrintState, layer: u32, clock: Option<(f64, f64)>, now: f64| {
+            let status = fab_printer_link::model::PrinterState {
+                gcode_state: Some("RUNNING".into()), job_name: Some("block".into()), layer: Some(layer), total_layers: Some(4),
+                print_seconds: clock.map(|c| c.0), print_rate: clock.map(|c| c.1), ..Default::default()
+            };
+            s.links.picked = PrinterChoice::Real("Sim".into());
+            s.printer = Some(Arc::new(Snapshot { name: "Sim".into(), status: ConnectionStatus::Connected, state: Arc::new(status), ..Default::default() }));
+            printer_changed(s, now)
+        };
+        // Layer 2 of the slice runs from 20 s to 30 s.
+        report(&mut s, 2, Some((22.5, 2.0)), 100.0);
+        assert_eq!(s.follow.live, 22.5, "the printer's clock, not the layer's start or the time left");
+        place(&mut s, 102.0);
+        assert_eq!(s.follow.live, 26.5, "it runs at the reported rate");
+        report(&mut s, 2, Some((27.0, 2.0)), 103.0);
+        assert_eq!(s.follow.live, 27.0, "the next report places it again");
+        place(&mut s, 120.0);
+        assert!(s.follow.live > 29.9 && s.follow.live < 30.0, "it waits at the end of the layer: {}", s.follow.live);
+        report(&mut s, 2, Some((28.0, 0.0)), 130.0);
+        place(&mut s, 140.0);
+        assert_eq!(s.follow.live, 28.0, "a rate of 0 holds it");
+        // A report with no clock is estimated as it always was: a new layer starts at its first move.
+        report(&mut s, 3, None, 150.0);
+        assert_eq!(s.follow.live, 30.0);
+        assert_eq!(s.follow.job.as_ref().unwrap().rate, None);
     }
 
     #[test]

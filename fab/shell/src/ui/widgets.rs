@@ -976,6 +976,10 @@ script_mod! {
         }
     }
 
+    // Fab's number rows: their fields carry units, so a field keeps room for `-360.0 mm`
+    // between its arrow zones before its row puts it under the label.
+    mod.widgets.FabNumberRow = mod.widgets.PropNumberRow{value_min: 84}
+
     // Label-left / value-right row.
     mod.widgets.FabPropRow = View{
         width: Fill

@@ -51,9 +51,9 @@ script_mod! {
                 content := View{width: Fill height: Fit flow: Down spacing: theme.prop_row_gap margin: Inset{left: theme.prop_pad right: theme.prop_pad}}
             }
         }
-        Num := PropNumberRow{value +: {num +: {min: 0.0 max: 0.0 precision: 1}}}
+        Num := FabNumberRow{value +: {num +: {min: 0.0 max: 0.0 precision: 1}}}
         // A seed: its number, and a button that writes a new one.
-        Seed := PropNumberRow{
+        Seed := FabNumberRow{
             value +: {num +: {min: 0.0 max: 0.0 precision: 0}}
             trail +: {width: Fit reseed := mod.widgets.FabFlatButton{text: "Reseed" a11y: {label: "Reseed"}}}
         }
@@ -69,9 +69,9 @@ script_mod! {
         Choice := PropSegmentedRow{}
         Pick := PropDropDownRow{}
         Point := PropStack{
-            x := PropNumberRow{label +: {text: "X"} value +: {num +: {min: 0.0 max: 0.0 precision: 1}}}
-            y := PropNumberRow{label +: {text: "Y"} value +: {num +: {min: 0.0 max: 0.0 precision: 1}}}
-            z := PropNumberRow{label +: {text: "Z"} value +: {num +: {min: 0.0 max: 0.0 precision: 1}}}
+            x := FabNumberRow{label +: {text: "X"} value +: {num +: {min: 0.0 max: 0.0 precision: 1}}}
+            y := FabNumberRow{label +: {text: "Y"} value +: {num +: {min: 0.0 max: 0.0 precision: 1}}}
+            z := FabNumberRow{label +: {text: "Z"} value +: {num +: {min: 0.0 max: 0.0 precision: 1}}}
         }
         Profile := View{
             width: Fill height: Fit flow: Down spacing: 2

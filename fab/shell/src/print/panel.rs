@@ -12,6 +12,7 @@
 //! The panels only edit through [`PrintAction`]s.
 
 use super::*;
+use makepad_fab_settings::virtual_printer::Kind as VirtualKind;
 use crate::api::AppState;
 use crate::ui::popover::{menu_picked, open_menu, ui_actions, FabUiAction, MenuItem, MenuPlace};
 
@@ -161,6 +162,12 @@ script_mod! {
         body := mod.widgets.FabScroll{
             padding: Inset{left: 10 right: 10 top: 10 bottom: 10}
             spacing: 10
+            link := PrintRow{
+                name +: { text: "Printer" }
+                FabTip{width: Fill text: "Choose the printer whose trays Fab uses"
+                    picker := Pick{tag: @printer_link owner: @printer_link}
+                }
+            }
             none := mod.widgets.FabCard{
                 visible: true
                 title := mod.widgets.FabTitleLabel{ text: "" }
@@ -247,6 +254,35 @@ script_mod! {
                 raw := mod.widgets.FabLabelDim{ width: Fill visible: false text: "" }
             }
             job := mod.widgets.FabJobCard{ visible: false }
+            virtual_card := mod.widgets.FabCard{
+                visible: false
+                mod.widgets.FabGroupTitle{text: "VIRTUAL PRINTER"}
+                kind_row := PrintRow{ name +: {text: "Kind"}
+                    FabTip{width: Fill text: "Choose trays feeding nozzles or one spool per tool"
+                        kind := Pick{tag: @virtual_kind owner: @virtual_kind}
+                    }
+                }
+                heads_row := View{width: Fill height: Fit flow: Right{wrap: true} spacing: 6 align: Align{y: 0.5}
+                    mod.widgets.FabLabelDim{text: "Heads" width: 96}
+                    FabTip{text: "Remove one head" minus := mod.widgets.FabButton{text: "−"}}
+                    count := mod.widgets.FabLabel{text: "" width: Fit}
+                    FabTip{text: "Add one head" plus := mod.widgets.FabButton{text: "+"}}
+                }
+                trays_row := View{width: Fill height: Fit flow: Right{wrap: true} spacing: 6 align: Align{y: 0.5}
+                    mod.widgets.FabLabelDim{text: "Trays per nozzle" width: 96}
+                    FabTip{text: "Remove one tray per nozzle" minus := mod.widgets.FabButton{text: "−"}}
+                    count := mod.widgets.FabLabel{text: "" width: Fit}
+                    FabTip{text: "Add one tray per nozzle" plus := mod.widgets.FabButton{text: "+"}}
+                }
+                tpu_row := FabTip{text: "Give TPU its own external feed path"
+                    tpu := mod.widgets.FabCheckBox{text: "Dedicated TPU path"}
+                }
+                FabTip{width: Fill text: "Replace the layout and tray contents with a preset"
+                    reset := Pick{tag: @virtual_reset owner: @virtual_reset label +: {text: "Reset to preset"}}
+                }
+                note := mod.widgets.FabLabelSmall{width: Fill height: Fit flow: Right{wrap: true} text: ""}
+                mod.widgets.FabLabelSmall{width: Fill height: Fit flow: Right{wrap: true} text: "Set slot contents in the trays below or in the colour list."}
+            }
             trays_card := mod.widgets.FabCard{
                 visible: false
                 mod.widgets.FabGroupTitle{ text: "FILAMENT ON THE PRINTER" }
@@ -261,7 +297,7 @@ script_mod! {
 }
 
 /// The card in place of the printer's when none is linked.
-const NO_PRINTER: (&str, &str) = ("No printer linked", "Fab talks to a printer on your network in LAN mode. Add the printer's address and access code in ~/.makepad/fab/printers, then restart Fab. Slicing and export work without one.");
+const NO_PRINTER: (&str, &str) = ("No printer linked.", "Pick a virtual printer above to assign materials, slice and try printing without one, or add your printer's address and access code in ~/.makepad/fab/printers.");
 
 /// Stage, progress, layer, time left, temperatures, storage and errors, as short lines.
 /// The printer's status in a word or two, and its pill's state (0 off, 1 ready, 2 busy, 3 attention).
@@ -616,6 +652,72 @@ pub struct FabPrinterPanel {
 }
 
 impl FabPrinterPanel {
+    /// Set the link label and layout controls from the last pick or layout edit.
+    fn sync_links(&self, cx: &mut Cx, p: &PrintState) {
+        let links = &p.links;
+        let label = if links.title.is_empty() { p.printer.as_ref().map(|p| p.name.as_str()) } else { Some(links.title.as_str()) };
+        self.view.label(cx, ids!(body.link.picker.label)).set_text(cx, label.unwrap_or("No printer"));
+        let card = self.view.view(cx, ids!(body.virtual_card));
+        card.set_visible(cx, links.layout.is_some() && p.resin.is_none());
+        let Some(layout) = links.layout else { return };
+        let nozzles = layout.kind == VirtualKind::Nozzles;
+        card.label(cx, ids!(kind_row.kind.label)).set_text(cx, if nozzles { "Nozzles" } else { "Toolchanger" });
+        card.label(cx, ids!(heads_row.count)).set_text(cx, &layout.heads.to_string());
+        card.button(cx, ids!(heads_row.minus)).set_enabled(cx, layout.heads > 1);
+        card.button(cx, ids!(heads_row.plus)).set_enabled(cx, !nozzles || layout.heads < 2);
+        card.view(cx, ids!(trays_row)).set_visible(cx, nozzles);
+        card.label(cx, ids!(trays_row.count)).set_text(cx, &layout.trays.to_string());
+        card.button(cx, ids!(trays_row.minus)).set_enabled(cx, layout.trays > 0);
+        card.widget(cx, ids!(tpu_row)).set_visible(cx, nozzles);
+        card.check_box(cx, ids!(tpu_row.tpu)).set_active(cx, layout.tpu, Animate::No);
+        card.label(cx, ids!(note)).set_visible(cx, !links.note.is_empty());
+        card.label(cx, ids!(note)).set_text(cx, &links.note);
+    }
+
+    /// Open a picker or turn a control press into one complete layout change.
+    fn link_actions(&self, cx: &mut Cx, actions: &Actions, p: &PrintState) {
+        let links = &p.links;
+        for action in ui_actions(actions) {
+            let FabUiAction::DropdownClicked { tag, anchor } = action else { continue };
+            let items = if *tag == live_id!(printer_link) {
+                links.choices.iter().map(|(choice, title)| MenuItem::new(LiveId::from_str(title), title)
+                    .checked(*choice == links.picked && (*choice != PrinterChoice::None || p.printer.is_none()))).collect()
+            } else if *tag == live_id!(virtual_kind) {
+                let Some(layout) = links.layout else { continue };
+                vec![MenuItem::new(live_id!(nozzles), "Nozzles").checked(layout.kind == VirtualKind::Nozzles),
+                     MenuItem::new(live_id!(toolchanger), "Toolchanger").checked(layout.kind == VirtualKind::Toolchanger)]
+            } else if *tag == live_id!(virtual_reset) {
+                links.presets.iter().map(|(name, title)| MenuItem::new(LiveId::from_str(name), title)).collect()
+            } else { continue };
+            open_menu(cx, *tag, items, *anchor, MenuPlace::Below);
+        }
+        if let Some(id) = menu_picked(actions, live_id!(printer_link)) {
+            if let Some((choice, _)) = links.choices.iter().find(|(_, title)| LiveId::from_str(title) == id) {
+                cx.action(PrintAction::LinkPrinter(choice.clone()));
+            }
+        }
+        let Some(mut l) = links.layout else { return };
+        if let Some(id) = menu_picked(actions, live_id!(virtual_reset)) {
+            if let Some((name, _)) = links.presets.iter().find(|(n, _)| LiveId::from_str(n) == id) {
+                cx.action(PrintAction::ResetVirtual(name.clone()));
+            }
+            return;
+        }
+        let card = self.view.view(cx, ids!(body.virtual_card));
+        if let Some(id) = menu_picked(actions, live_id!(virtual_kind)) {
+            let kind = if id == live_id!(nozzles) { VirtualKind::Nozzles } else { VirtualKind::Toolchanger };
+            if l.kind == kind { return; }
+            l.kind = kind;
+            if kind == VirtualKind::Nozzles { l.heads = l.heads.min(2); l.trays = 1; }
+        } else if card.button(cx, ids!(heads_row.minus)).clicked(actions) { l.heads = l.heads.saturating_sub(1); }
+        else if card.button(cx, ids!(heads_row.plus)).clicked(actions) { l.heads += 1; }
+        else if card.button(cx, ids!(trays_row.minus)).clicked(actions) { l.trays = l.trays.saturating_sub(1); }
+        else if card.button(cx, ids!(trays_row.plus)).clicked(actions) { l.trays += 1; }
+        else if let Some(on) = card.check_box(cx, ids!(tpu_row.tpu)).changed(actions) { l.tpu = on; }
+        else { return; }
+        cx.action(PrintAction::VirtualLayout { kind: l.kind, heads: l.heads, trays: l.trays, tpu: l.tpu });
+    }
+
     fn sync(&mut self, cx: &mut Cx, state: &AppState) {
         let p = &state.print;
         let v = &self.view;
@@ -624,6 +726,7 @@ impl FabPrinterPanel {
             self.asked = p.confirm_asked;
             v.widget(cx, ids!(body)).set_scroll_pos(cx, dvec2(0.0, 0.0));
         }
+        self.sync_links(cx, p);
         if let Some(r) = &p.resin {
             self.sync_resin(cx, state, r);
             return;
@@ -869,6 +972,7 @@ impl Widget for FabPrinterPanel {
             return;
         }
         let Some(state) = scope.data.get::<AppState>() else { return };
+        self.link_actions(cx, actions, &state.print);
         if self.view.view(cx, ids!(body.stats_card)).button(cx, ids!(raw_button)).clicked(actions) {
             self.raw_open = !self.raw_open;
             self.view.redraw(cx);

@@ -189,7 +189,8 @@ fn machine(printer: &VirtualPrinter) -> RawPreset {
         ("machine_max_acceleration_x", "20000"), ("machine_max_acceleration_y", "20000"), ("machine_max_acceleration_z", "1500"), ("machine_max_acceleration_e", "5000"),
         ("machine_max_acceleration_extruding", "20000"), ("machine_max_acceleration_retracting", "5000"), ("machine_max_acceleration_travel", "9000"),
         ("machine_max_jerk_x", "9"), ("machine_max_jerk_y", "9"), ("machine_max_jerk_z", "3"), ("machine_max_jerk_e", "2.5"),
-        ("retraction_length", "0.5"), ("retract_lift_above", "0"),
+        // A parked virtual head retracts the same short length it primes on return.
+        ("retraction_length", "0.5"), ("retract_length_toolchange", "0.5"), ("retract_lift_above", "0"),
     ] { v.set_vec(key, vec![value.into()]); }
     m
 }

@@ -228,8 +228,10 @@ impl Widget for FabPrinterCamera {
         self.draw_bg.draw_abs(cx, rect);
         let printer = scope.data.get::<AppState>().and_then(|s| s.print.printer.clone());
         let text = match &printer {
-            None => "No printer is linked. Add one in ~/.makepad/fab/printers.".to_string(),
+            None => "No printer is linked. Pick a virtual printer in the Printer panel, or add yours in ~/.makepad/fab/printers.".to_string(),
             Some(p) if p.status != fab_printer_link::ConnectionStatus::Connected => format!("{}: {}", p.name, p.status.label()),
+            // A virtual printer has no feed to open; its view of the bed comes in a later update.
+            Some(p) if p.virtual_printer => format!("{} is a virtual printer: it has no camera yet.", p.name),
             Some(p) if !p.state.camera => format!("{} offers no live view (check the camera setting on the printer).", p.name),
             Some(p) => {
                 self.ensure_feed(&p.name);

@@ -1172,6 +1172,8 @@ pub struct PrintState {
     /// Bumped when [`Self::base_values`] change.
     pub base_revision: u64,
     pub profiles: PrintProfiles,
+    /// Available links and the controls for the selected virtual printer.
+    pub links: PrinterPicker,
     pub status: SliceStatus,
     /// The parts of the plate being sliced that won't fit the selected printer (off its bed, or
     /// out of a nozzle's reach): they slice anyway, and this says so beside the slice.
@@ -1649,10 +1651,46 @@ impl PrintState {
     }
 }
 
+/// A link is independent of the machine profile used for slicing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum PrinterChoice {
+    #[default]
+    None,
+    Real(String),
+    Virtual(String),
+}
+
+/// Counts shown on the virtual card. Updated on layout changes so drawing never counts trays.
+#[derive(Clone, Copy, Debug)]
+pub struct VirtualControls {
+    pub kind: makepad_fab_settings::virtual_printer::Kind,
+    pub heads: usize,
+    pub trays: usize,
+    pub tpu: bool,
+}
+
+/// Labels for the link and reset menus, and any reason the last change was refused.
+#[derive(Default)]
+pub struct PrinterPicker {
+    pub choices: Vec<(PrinterChoice, String)>,
+    pub picked: PrinterChoice,
+    /// The selected menu label, shared by successive draws.
+    pub title: String,
+    pub presets: Vec<(String, String)>,
+    pub layout: Option<VirtualControls>,
+    pub note: String,
+}
+
 /// Everything the Print editor asks for. Settings and Slice/Export are the
 /// app's (it owns the slicer); playback is [`apply`]'s.
 #[derive(Clone, Debug)]
 pub enum PrintAction {
+    /// Switch which printer reports to this panel.
+    LinkPrinter(PrinterChoice),
+    /// Change the feed paths of the linked virtual printer.
+    VirtualLayout { kind: makepad_fab_settings::virtual_printer::Kind, heads: usize, trays: usize, tpu: bool },
+    /// Restore a factory layout and its loaded spools to the linked virtual printer.
+    ResetVirtual(String),
     /// Whole plate (false) or the ticked test prints (true): what the Slicer shows, slices and prints.
     TestMode(bool),
     Overhangs(bool),

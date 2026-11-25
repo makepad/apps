@@ -300,7 +300,7 @@ fn tip(state: &AppState, row: &Row, spot: Spot) -> String {
     }
     // An automatic pick moved for the print to change filament less says why.
     let moved = row.moved.as_ref().filter(|m| row.how == How::Auto && !m.stays).map(|mv| format!("Picked automatically for the {} nozzle: {}", m.layout.heads[mv.head].to_ascii_lowercase(), mv.why()));
-    let pick = if m.layout.live { "Press to pick a tray" } else { "Press to pick a tray; right-click to set what its tray holds" };
+    let pick = if m.layout.live && !state.print.printer.as_ref().is_some_and(|p| p.virtual_printer) { "Press to pick a tray" } else { "Press to pick a tray; right-click to set what its tray holds" };
     match spot {
         Spot::Swatch => [Some(mapping_tip(row, &m.layout.heads)), moved].into_iter().flatten().collect::<Vec<_>>().join("\n"),
         Spot::Mapping => [Some(mapping_tip(row, &m.layout.heads)), moved, Some(pick.into())].into_iter().flatten().collect::<Vec<_>>().join("\n"),
@@ -433,14 +433,14 @@ impl Widget for FabColorLink {
         }
         match event.hits(cx, self.area) {
             Hit::FingerDown(_) | Hit::FingerHoverOut(_) => self.hint.clear(cx, uid),
-            // What a tray holds is set by hand only while the printer is not reporting.
+            // An offline or virtual tray's contents can be set by hand.
             Hit::FingerUp(fe) if fe.device.mouse_button().is_some_and(|b| b.is_secondary()) => {
                 if !fe.is_over || fe.cancelled {
                     return;
                 }
                 let Some(state) = scope.data.get::<AppState>() else { return };
                 let m = &state.print.colors;
-                let tray = self.spots.iter().find(|(r, _, spot)| *spot == Spot::Mapping && r.contains(fe.abs)).and_then(|(_, name, _)| m.row(name)).and_then(|row| row.pos).filter(|_| !m.layout.live).and_then(|pos| m.layout.tray(pos));
+                let tray = self.spots.iter().find(|(r, _, spot)| *spot == Spot::Mapping && r.contains(fe.abs)).and_then(|(_, name, _)| m.row(name)).and_then(|row| row.pos).filter(|_| !m.layout.live || state.print.printer.as_ref().is_some_and(|p| p.virtual_printer)).and_then(|pos| m.layout.tray(pos));
                 if let Some(t) = tray {
                     self.tray_editing = Some(t.pos);
                     self.hint.clear(cx, uid);

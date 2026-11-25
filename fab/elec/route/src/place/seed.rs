@@ -5,12 +5,16 @@
 //! end after the other). Otherwise a cluster's parts go on together: the next part is the one of
 //! the current cluster most connected to what stands (by net weight), then the most connected
 //! part of any cluster, ties by more connected pads, then `CompId`. A part keeps its side unless a
-//! `side` intent names one; a part the circuit fixes (to an edge or a spot) keeps its pose. Its wanted point: its first pull that stands (its IC
+//! `side` intent names one; a part the circuit fixes to a spot keeps its pose. Its wanted point: its first pull that stands (its IC
 //! power pin for a decoupling capacitor, a `near` end), else the weighted centre of its nets'
 //! standing pins, else its cluster's standing parts, else the middle of the board. Each of the
 //! four rotations takes `Free::nearest` of that point; the one with the least wirelength on the
 //! part's nets (standing pins only) wins, ties by distance, then rotation. A part keeps its side.
-//! Parts fixed to an edge stay where they are and pull the rest. A part that finds no room (a
+//!
+//! Edge slots: a part the circuit fixes to an edge alone (a block's: its connector) goes on
+//! first, turned to face out across the edge (`edge_rotation`), flush against it, and slides
+//! along it to where what stands pulls it, the edge's middle when nothing does. It then pulls the
+//! rest like any part fixed to a spot. A part that finds no room (a
 //! display that fills half the board, placed last) goes first on a second pass; the pass that
 //! leaves the fewest parts without room wins.
 //!
@@ -20,8 +24,10 @@
 use super::cluster::{clusters, Clusters, Pull};
 use super::free::Free;
 use super::{PNet, PinRef, PlaceProblem, Pose};
-use fab_elec_board::Board;
-use fab_elec_circuit::{Circuit, Intent, Target};
+use fab_elec_board::placement::{body_at, pads_box};
+use fab_elec_board::{Board, Placed};
+use fab_elec_circuit::{Circuit, Edge, Intent, Target};
+use fab_elec_parts::{Body3d, BodyPortKind};
 use fab_elec_core::{Angle, BBox, CompId, Nm, PadIx, Side, P};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -46,8 +52,9 @@ pub struct SeedReport {
 }
 
 /// Place every movable of `problem` afresh into `poses` (one per movable; a pose's side is kept
-/// unless a `side` intent names one, its point and rotation are not). Parts the circuit fixes (to
-/// an edge, `Board::edge_parts`, or to a spot) keep their pose. Locked parts are no movables.
+/// unless a `side` intent names one, its point and rotation are not). Parts the circuit fixes to a
+/// spot keep their pose; those it fixes to an edge (`edge_slots`) take one on it. Locked parts are
+/// no movables.
 pub fn seed(board: &Board, circuit: &Circuit, problem: &PlaceProblem, poses: &mut [Pose], opts: &SeedOpts) -> SeedReport {
     assert_eq!(poses.len(), problem.movables.len(), "one pose per movable");
     let found = clusters(board, circuit, problem);
@@ -55,16 +62,23 @@ pub fn seed(board: &Board, circuit: &Circuit, problem: &PlaceProblem, poses: &mu
         Target::Comp(c) | Target::Pin(c, _) => vec![c],
         Target::Block(b) => circuit.block_comps(b),
     };
-    let mut stays: BTreeSet<CompId> = board.edge_parts.iter().copied().collect();
+    let mut stays = BTreeSet::new();
     let mut sides = BTreeMap::new();
     for intent in &circuit.intents {
         match intent {
-            Intent::Fixed { t, .. } => stays.extend(comps(t)),
+            Intent::Fixed { t, edge, at, .. } if edge.is_none() || at.is_some() => stays.extend(comps(t)),
             Intent::Side { t, side } => sides.extend(comps(t).into_iter().map(|c| (c, *side))),
             _ => {}
         }
     }
-    let intents = Intents { stays, sides };
+    let edges = edge_slots(board, circuit).into_iter().filter(|(comp, ..)| !stays.contains(comp)).filter_map(|(comp, edge, rot)| {
+        let m = problem.movables.iter().position(|mv| mv.comp == comp)?;
+        let part = board.placed_item(problem.movables[m].item)?;
+        let side = sides.get(&comp).copied().unwrap_or(poses[m].side);
+        let rot = rot.unwrap_or_else(|| edge_rotation(part, circuit.comps[comp.ix()].part.body.as_ref(), side, edge, poses[m].rot));
+        Some((comp, (edge, rot)))
+    }).collect();
+    let intents = Intents { stays, sides, edges };
     // A part that found no room goes first on the next pass, while that leaves fewer without room.
     let mut first = Vec::new();
     let mut best: Option<(SeedReport, Vec<Pose>)> = None;
@@ -86,10 +100,59 @@ pub fn seed(board: &Board, circuit: &Circuit, problem: &PlaceProblem, poses: &mu
 
 /// What the circuit says of where its parts go.
 struct Intents {
-    /// Parts that keep their pose: fixed to an edge or a spot.
+    /// Parts that keep their pose: fixed to a spot.
     stays: BTreeSet<CompId>,
     /// Parts a `side` intent puts on a side.
     sides: BTreeMap<CompId, Side>,
+    /// Parts fixed to an edge, with the rotation that faces them out across it.
+    edges: BTreeMap<CompId, (Edge, Angle)>,
+}
+
+/// The parts the circuit's edge intents put on an edge, with the edge and the rotation the intent
+/// names: the part an intent names, or of a block its parts with a plug port (its connectors),
+/// else its part with the most pads. An intent that also names a spot fixes the part there.
+pub(crate) fn edge_slots(board: &Board, circuit: &Circuit) -> Vec<(CompId, Edge, Option<Angle>)> {
+    let plug = |c: CompId| circuit.comps[c.ix()].part.body.as_ref().is_some_and(|b| b.ports.iter().any(|p| p.kind == BodyPortKind::Plug));
+    let mut slots = Vec::new();
+    for intent in &circuit.intents {
+        let Intent::Fixed { t, edge: Some(edge), at: None, rot } = intent else { continue };
+        let parts = match *t {
+            Target::Comp(c) | Target::Pin(c, _) => vec![c],
+            Target::Block(b) => {
+                let all = circuit.block_comps(b);
+                let plugs: Vec<CompId> = all.iter().copied().filter(|&c| plug(c)).collect();
+                if plugs.is_empty() {
+                    all.into_iter().max_by_key(|&c| (board.placed_of(c).map_or(0, |p| p.footprint.pads.len()), std::cmp::Reverse(c))).into_iter().collect()
+                } else {
+                    plugs
+                }
+            }
+        };
+        slots.extend(parts.into_iter().map(|c| (c, *edge, *rot)));
+    }
+    slots
+}
+
+/// The rotation that faces a part out across `edge` on `side`: its plug port's direction out of
+/// the board (within about 45 degrees), else its pads' box inward of its courtyard's; then the
+/// courtyard shallowest across the edge (a header lies along it), then `start`, then the lower angle.
+pub(crate) fn edge_rotation(part: &Placed, body: Option<&Body3d>, side: Side, edge: Edge, start: Angle) -> Angle {
+    let (nx, ny): (i64, i64) = match edge { Edge::Left => (-1, 0), Edge::Right => (1, 0), Edge::Bottom => (0, -1), Edge::Top => (0, 1) };
+    let out = |rot: Angle| body.map_or(f64::MIN, |b| b.ports.iter().filter(|p| p.kind == BodyPortKind::Plug).map(|p| {
+        let d = b.offset.rotate(p.dir);
+        let x = if side == Side::Bottom { -d[0] } else { d[0] };
+        let (sin, cos) = rot.radians().sin_cos();
+        (x * cos - d[1] * sin) * nx as f64 + (x * sin + d[1] * cos) * ny as f64
+    }).fold(f64::MIN, f64::max));
+    let rots = [Angle::ZERO, Angle::QUARTER, Angle::HALF, Angle::deg(270.0)];
+    rots.into_iter().enumerate().max_by_key(|&(k, rot)| {
+        let court = body_at(part, P::ZERO, rot, side, true).bbox();
+        let pads = pads_box(part, rot, side);
+        let (pc, cc) = (pads.center(), court.center());
+        let inward = -(i64::from(pc.x - cc.x) * nx + i64::from(pc.y - cc.y) * ny);
+        let depth = if nx != 0 { court.width() } else { court.height() };
+        (out(rot) > 0.7, inward, -i64::from(depth), rot == start, std::cmp::Reverse(k))
+    }).map_or(start, |(_, rot)| rot)
 }
 
 /// One constructive pass: the parts of `first` in that order, then the rest by pull.
@@ -129,6 +192,24 @@ fn pass(board: &Board, problem: &PlaceProblem, found: &Clusters, intents: &Inten
     }))).collect();
 
     let mut report = SeedReport { decoupling: found.decoupling.clone(), ..SeedReport::default() };
+    // Parts fixed to an edge go first and slide along it to where what stands pulls them (the
+    // edge's middle when nothing does): they are anchors the rest gathers round.
+    for m in 0..n {
+        let Some(&(edge, rot)) = intents.edges.get(&problem.movables[m].comp) else { continue };
+        if placed[m] { continue }
+        let side = intents.sides.get(&problem.movables[m].comp).copied().unwrap_or(poses[m].side);
+        let (want, own) = want(problem, &found.pulls[m], &incident[m], &standing, &placed, poses, &found.of, m, middle);
+        let want = own.map_or(want, |pad| want.sub(problem.movables[m].pad_at(pad, Pose { at: P::ZERO, rot, side })));
+        let pose = Pose { at: want, rot, side };
+        let item = problem.movables[m].item;
+        match free.nearest_on_edge(item, pose, opts.grid, edge).or_else(|| free.nearest(item, pose, opts.grid)) {
+            Some(at) => {
+                placed[m] = true;
+                stand(problem, &incident[m], &mut standing, &mut free, poses, m, Pose { at, ..pose });
+            }
+            None => report.unplaced.push(m),
+        }
+    }
     let mut current = None;
     loop {
         // How strongly what stands holds movable m.
@@ -172,18 +253,23 @@ fn pass(board: &Board, problem: &PlaceProblem, found: &Clusters, intents: &Inten
         }
         match choice {
             Some((_, pose)) => {
-                poses[m] = pose;
                 placed[m] = true;
-                for (i, own) in &incident[m] {
-                    standing[*i] = standing[*i].union(BBox::of_points(own.iter().map(|&pad| problem.movables[m].pad_at(pad, pose))));
-                }
-                free.put(problem.movables[m].item, pose);
+                stand(problem, &incident[m], &mut standing, &mut free, poses, m, pose);
             }
             None => report.unplaced.push(m),
         }
     }
     report.unplaced.sort_unstable();
     report
+}
+
+/// Movable `m` goes on at `pose`: its pins stand, and it is an obstacle.
+fn stand(problem: &PlaceProblem, incident: &[(usize, Vec<PadIx>)], standing: &mut [BBox], free: &mut Free<'_>, poses: &mut [Pose], m: usize, pose: Pose) {
+    poses[m] = pose;
+    for (i, own) in incident {
+        standing[*i] = standing[*i].union(BBox::of_points(own.iter().map(|&pad| problem.movables[m].pad_at(pad, pose))));
+    }
+    free.put(problem.movables[m].item, pose);
 }
 
 /// The point movable `m` is pulled to by what stands, and its own pad that point is for, if any.

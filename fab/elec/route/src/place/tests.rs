@@ -333,31 +333,47 @@ fn check_legalise(name: &str, board: &Board, circuit: &fab_elec_circuit::Circuit
 }
 
 /// The constructive seed from the circuit alone, on each hand-placed fixture: every part finds
-/// room, legally; the circuit's intents hold (a fixed part keeps its pose on its edge, a `side`
-/// intent sets the side, every other part keeps its side, a locked part stays); the nets come out
+/// room, legally; the circuit's intents hold (a part fixed to a spot keeps its pose, one fixed to
+/// an edge sits flush on it facing out from any start, a `side` intent sets the side, every other
+/// part keeps its side, a locked part stays); the nets come out
 /// no longer than 1.6 x the hand placement's; each inferred decoupling capacitor lands by its IC;
 /// and the same input gives the same placement.
 fn check_seed(name: &str, board: &Board, circuit: &fab_elec_circuit::Circuit, problem: &PlaceProblem) {
-    use fab_elec_circuit::{Intent, Target};
+    use fab_elec_circuit::{Edge, Intent, Target};
     use fab_elec_board::placement::placed_courtyard;
+    use fab_elec_board::resolve_rules;
+    use fab_elec_parts::BodyPortKind;
     let comps = |t: &Target| match *t {
         Target::Comp(c) | Target::Pin(c, _) => vec![c],
         Target::Block(b) => circuit.block_comps(b),
     };
-    let fixed: Vec<_> = circuit.intents.iter().filter_map(|i| match i { Intent::Fixed { t, .. } => Some(comps(t)), _ => None }).flatten().collect();
+    // Fixed to a spot (or to nothing more): the part keeps its pose. Fixed to an edge: it takes a slot there.
+    let fixed: Vec<_> = circuit.intents.iter().filter_map(|i| match i {
+        Intent::Fixed { t, edge, at, .. } if edge.is_none() || at.is_some() => Some(comps(t)), _ => None,
+    }).flatten().collect();
+    let slots = super::seed::edge_slots(board, circuit);
+    let slotted: Vec<_> = slots.iter().map(|s| s.0).collect();
+    for intent in &circuit.intents {
+        let Intent::Fixed { t, edge: Some(_), at: None, .. } = intent else { continue };
+        assert!(comps(t).iter().any(|c| slotted.contains(c)), "{name}: what {t:?} fixes to an edge has a part for the edge");
+    }
     let sided: Vec<_> = circuit.intents.iter().filter_map(|i| match i {
         Intent::Side { t, side } => Some(comps(t).into_iter().map(|c| (c, *side)).collect::<Vec<_>>()), _ => None,
     }).flatten().collect();
     // Every fixture fixes its USB connector to an edge; ledctl and handheld put a part on the
     // bottom by intent. Without them the checks below would hold for nothing.
     assert!(!["ledctl", "handheld"].contains(&name) || !sided.is_empty(), "{name}: the fixture has a side intent");
-    assert!(!fixed.is_empty(), "{name}: the fixture fixes a part to an edge");
+    assert!(!slots.is_empty(), "{name}: the fixture fixes a part to an edge");
 
     let hand: Vec<_> = problem.movables.iter().map(|m| m.start).collect();
-    // Each sided part starts on the wrong side: the intent, not the start, decides.
+    // Each sided part starts on the wrong side, and each edge part turned a quarter in the board's
+    // middle: the intents, not the start, decide.
     let side_of = |c| sided.iter().find(|s| s.0 == c).map(|s| s.1);
-    let start: Vec<_> = problem.movables.iter().zip(&hand)
-        .map(|(m, &pose)| Pose { side: side_of(m.comp).map_or(pose.side, Side::flipped), ..pose }).collect();
+    let middle = board.outline_bbox().center();
+    let start: Vec<_> = problem.movables.iter().zip(&hand).map(|(m, &pose)| {
+        let pose = Pose { side: side_of(m.comp).map_or(pose.side, Side::flipped), ..pose };
+        if slotted.contains(&m.comp) { Pose { at: middle, rot: pose.rot.add(Angle::QUARTER), ..pose } } else { pose }
+    }).collect();
     let mut poses = start.clone();
     let report = seed(board, circuit, problem, &mut poses, &SeedOpts::default());
     assert!(report.unplaced.is_empty(), "{name}: seed: every part finds room: {:?}", report.unplaced);
@@ -369,21 +385,34 @@ fn check_seed(name: &str, board: &Board, circuit: &fab_elec_circuit::Circuit, pr
             assert_eq!(poses[i], hand[i], "{name}: seed: {}, fixed by the circuit, keeps its pose", p.refdes);
         }
     }
-    // What a part or block fixed to an edge holds there (a block's connector) reaches the edge.
+    // Each edge part sits flush on its edge (its pads may hold it off by up to the edge rule), and
+    // its plug faces out across it.
     let seeded = posed(board, problem, &poses, &[]);
     let out = seeded.outline_bbox();
-    for intent in &circuit.intents {
-        let Intent::Fixed { t, edge: Some(_), .. } = intent else { continue };
-        let gap = comps(t).iter().filter_map(|&c| seeded.placed_of(c)).map(|p| {
-            let court = placed_courtyard(p).bbox();
-            [court.min.x - out.min.x, out.max.x - court.max.x, court.min.y - out.min.y, out.max.y - court.max.y].into_iter().min().unwrap()
-        }).min().expect("a fixed target is placed");
-        assert!(gap <= 1_000_000, "{name}: seed: what {t:?} fixes to an edge reaches it ({gap} nm in)");
+    let edge_rule = resolve_rules(board, None).edge();
+    for &(comp, edge, _) in &slots {
+        let p = seeded.placed_of(comp).expect("an edge part is placed");
+        let court = placed_courtyard(p).bbox();
+        let (gap, n) = match edge {
+            Edge::Left => (court.min.x - out.min.x, (-1.0, 0.0)),
+            Edge::Right => (out.max.x - court.max.x, (1.0, 0.0)),
+            Edge::Bottom => (court.min.y - out.min.y, (0.0, -1.0)),
+            Edge::Top => (out.max.y - court.max.y, (0.0, 1.0)),
+        };
+        assert!((0..=edge_rule).contains(&gap), "{name}: seed: {} sits flush on its {edge:?} edge ({gap} nm in, edge rule {edge_rule})", p.refdes);
+        let Some(body) = circuit.comps[comp.ix()].part.body.as_ref() else { continue };
+        for port in body.ports.iter().filter(|port| port.kind == BodyPortKind::Plug) {
+            let d = body.offset.rotate(port.dir);
+            let x = if p.side == Side::Bottom { -d[0] } else { d[0] };
+            let (sin, cos) = p.rot.radians().sin_cos();
+            let dir = (x * cos - d[1] * sin, x * sin + d[1] * cos);
+            assert!(dir.0 * n.0 + dir.1 * n.1 > 0.7, "{name}: seed: {}'s plug faces out across its {edge:?} edge: {dir:?}", p.refdes);
+        }
     }
     if name == "ledctl" {
         // A locked part is no movable: it stays, and the rest pack round it.
         let mut locked = board.clone();
-        let k = (0..locked.placed.len()).filter(|&k| !fixed.contains(&locked.placed[k].comp))
+        let k = (0..locked.placed.len()).filter(|&k| !fixed.contains(&locked.placed[k].comp) && !slotted.contains(&locked.placed[k].comp))
             .max_by_key(|&k| (locked.placed[k].footprint.pads.len(), std::cmp::Reverse(k))).expect("parts");
         locked.placed[k].locked = true;
         let kept = locked.placed[k].clone();

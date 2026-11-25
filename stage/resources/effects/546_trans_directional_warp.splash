@@ -1,0 +1,95 @@
+// Ported from https://github.com/gl-transitions/gl-transitions (transitions/directionalwarp.glsl) by pschroen, MIT licence.
+// Original notice, kept as written: "Author: pschroen", "License: MIT".
+//
+// DIRECTIONAL WARP — a soft front sweeps across the frame; behind it
+// deck A collapses toward the centre while deck B unfolds out of it, so
+// the change happens as a warp rather than a wipe. SOFT is the original's
+// `smoothness` (the knob itself, 0..1; rests on 0.1). ANGLE turns the
+// original's `direction` once round across the knob (0 = toward the
+// right, a quarter = up, in the original's y-up space); it rests on
+// 0.375, the original's direction (-1, 1). REACH widens the warp past
+// the soft front: deck A starts to fold in well ahead of it and deck B
+// is still unfolding well behind it (0 = the warp only in the soft band,
+// the stock). WAVE ripples the front along its length (0 = straight, the
+// stock). GLOW lights the front, a bright seam that follows the soft
+// band (0 = none, the stock). All three are gone at both ends of the
+// fader.
+//
+// Port notes (the same in every gl-transitions port): GL's uv runs
+// bottom-up and ours top-down, so the hook works on a flipped y and the
+// gl_from / gl_to helpers flip it back when they sample; `progress` is
+// the fader `t`; the from/to textures are deck A and B.
+// SOFT at 0 would divide by zero in smoothstep; it is floored at 0.0001.
+//
+// The gl-transitions licence, which this port carries with it:
+//
+//   MIT License
+//
+//   Copyright (c) 2017-present gl-transitions contributors
+//
+//   Permission is hereby granted, free of charge, to any person obtaining
+//   a copy of this software and associated documentation files (the
+//   "Software"), to deal in the Software without restriction, including
+//   without limitation the rights to use, copy, modify, merge, publish,
+//   distribute, sublicense, and/or sell copies of the Software, and to
+//   permit persons to whom the Software is furnished to do so, subject to
+//   the following conditions:
+//
+//   The above copyright notice and this permission notice shall be
+//   included in all copies or substantial portions of the Software.
+//
+//   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+//   EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+//   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+//   NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+//   LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+//   OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+//   WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+{
+    name: "Directional Warp"
+    engine: "transition"
+    dials: [
+        {name: "SOFT", bind: "p0", default: 0.1},
+        {name: "ANGLE", bind: "p1", default: 0.375},
+        {name: "REACH", bind: "p4", default: 0.0},
+        {name: "WAVE", bind: "p5", default: 0.0},
+        {name: "GLOW", bind: "p6", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            // REACH, WAVE and GLOW: the warp worked out again from terms of
+            // its own, only while one of them is off its rest and the fader
+            // is between the ends, so the stock warp below stands as it is
+            // and both end frames are the stock's.
+            if (self.user_b.x + self.user_b.y + self.user_b.z) * t * (1.0 - t) > 0.0 {
+                let pp = vec2(uv.x, 1.0 - uv.y)
+                let sm = max(self.user.x, 0.0001)
+                let an = self.user.y * 6.28318530718
+                let dr = vec2(cos(an), sin(an))
+                let vv = dr / (abs(dr.x) + abs(dr.y))
+                let dd = vv.x * 0.5 + vv.y * 0.5
+                let xf = vv.x * pp.x + vv.y * pp.y + self.user_b.y * 0.05 * sin(3.14159265 * t) * sin((vv.x * pp.y - vv.y * pp.x) * 31.4159265)
+                let mk = 1.0 - smoothstep(0.0 - sm, 0.0, xf - (dd - 0.5 + t * (1.0 + sm)))
+                let sw = sm + self.user_b.x * 0.8
+                let mw = 1.0 - smoothstep(0.0 - sw, 0.0, xf - (dd - 0.5 + t * (1.0 + sw)))
+                let cc = vec2(0.5, 0.5)
+                let ca = self.gl_from((pp - cc) * (1.0 - mw) + cc)
+                let cb = self.gl_to((pp - cc) * mw + cc)
+                let col = ca.mix(cb, mk)
+                let g = self.user_b.z * 2.8 * mk * (1.0 - mk)
+                return vec4(col.xyz + (vec3(1.0, 1.0, 1.0) - col.xyz) * g, 1.0)
+            }
+            let p = vec2(uv.x, 1.0 - uv.y)
+            let smoothness = max(self.user.x, 0.0001)
+            let ang = self.user.y * 6.28318530718
+            let dir = vec2(cos(ang), sin(ang))
+            let v = dir / (abs(dir.x) + abs(dir.y))
+            let d = v.x * 0.5 + v.y * 0.5
+            let m = 1.0 - smoothstep(0.0 - smoothness, 0.0, v.x * p.x + v.y * p.y - (d - 0.5 + t * (1.0 + smoothness)))
+            let c = vec2(0.5, 0.5)
+            let a = self.gl_from((p - c) * (1.0 - m) + c)
+            let b = self.gl_to((p - c) * m + c)
+            return a.mix(b, m)
+        }
+    }
+}

@@ -1,0 +1,96 @@
+// TICKER TAPE — the lyric window as one endless tape: every line laid end
+// to end on a single row, a gap between lines, running right to left over
+// a dark band. The band carries an orange diamond at each line break and a
+// centre mark; the letter passing the mark glows orange, and on the
+// downbeat the whole band flashes. The tape kicks forward on every beat,
+// harder with the bass.
+// The band is the text's own glyphs, one per letter, blown up and laid
+// flat behind the tape (their extrusion is the band's height).
+// Dials: SPEED, BAND (the band's height), GAP (between lines), LOUPE (how
+// wide the glowing loupe at the centre mark reaches), LEAN (the letters
+// tip back or forward off the tape), DOWNBEAT (how hard the band flashes
+// on the downbeat), BEAT (how hard the beat kicks the tape and flashes the
+// band: 0 the tape glides with no kick or downbeat flash, 1 full; a light
+// touch by default).
+Kinetic{
+    name: "Ticker Tape"
+    text: "Stage lights up\nEvery voice on the beat\nHold the line"  case: @upper  font: @bold
+    size: 1.0  depth: 0.12  align: @left
+    copies: 3
+    camera: {fov: 30}
+    colors: {bg: #x07080d a: #xf3efe4 b: #x223052 c: #xff9420}
+    dials: {speed: 0.5 band: 0.5 gap: 0.5 loupe: 0.5 lean: 0.5 downbeat: 0.5 beat_amt: 0.25}
+    post: [Glow{threshold: 0.85 strength: 0.55}]
+    glyph: fn(g, o) {
+        let rows = max(g.lines, 1.0)
+        let slot = width + size * 2.0 * knob(gap)
+        let vis = width * 1.25 + size * 4.0
+        let laid = rows * slot
+        let tape = max(laid, vis)
+        // The frame a tall text (several short lines) gets at shapes up to
+        // 21:9: it is framed by its height, wider than its own width.
+        let wide = max(vis, (height * 0.625 + size * 0.3) * 4.8 + width * 0.1 + size * 4.0)
+        let scroll = beat * knob(speed)
+        let run = fract(scroll * laid / (max(g.words, 1.0) * tape)) * tape + pulse * beat_amt * size * 0.55 * (0.5 + bass)
+        if abs(g.copy - 1.0) > 0.5 {
+            // The letters: line k sits k slots along the tape. Copy 0 runs in
+            // -vis/2 .. tape - vis/2; copy 2 is the same letter one tape
+            // away, filling -tape .. -vis/2 and tape - vis/2 .. tape, so the
+            // tape repeats whole across a frame wider than one lap and no
+            // letter leaves or enters in view.
+            let a = g.rest.x + width * 0.5 + g.line * slot - run
+            let x0 = wrap(wrap(a + vis * 0.5, tape) + tape, tape) - vis * 0.5
+            let x = x0 + step(1.5, g.copy) * (tape - 2.0 * tape * step(0.0, x0))
+            let pitch = (height - size) / max(rows - 1.0, 1.0)
+            let rowc = height * 0.5 - size * 0.5 - g.line * pitch
+            let q = x / (size * (1.3 * knob(loupe)))
+            let lit = exp(0.0 - q * q)
+            // The letter at the mark swells a little toward the eye, like a
+            // loupe over the tape.
+            o.pos = vec3(x, g.rest.y - rowc, lit * size * 0.12)
+            o.scale = vec3(1.0 + lit * (0.14 + 0.1 * pulse * beat_amt))
+            o.rot = qx((lean - 0.5) * 1.2)
+            o.attr = vec4(lit, 0.0, 0.0, 0.0)
+        } else {
+            // The band spans the widest frame, its pieces stretched to match.
+            let s = 4.2 * (0.5 + band)
+            o.pos = vec3(((g.index + 0.5) / g.count - 0.5) * wide, 0.0, 0.0 - size * (0.75 * s + 0.4))
+            o.rot = qx(PI * 0.5)
+            o.scale = vec3(s * (wide / vis), s, s)
+            o.attr = vec4(run, 1.0 + rows, tape, slot)
+        }
+    }
+    look: fn() -> vec4 {
+        let down = min((1.0 - step(0.25, self.bar)) * (0.35 + 0.65 * self.pulse) * (self.downbeat() * 2.0) * self.beat_amt(), 1.0)
+        if self.attr.y > 0.5 {
+            let rows = self.attr.y - 1.0
+            let run = self.attr.x
+            let tape = self.attr.z
+            let slot = self.attr.w
+            let gp = 0.2 + 1.6 * clamp(self.p.z, 0.0, 1.0)
+            let tc = modf(modf(self.wpos.x + run, tape) + tape, tape)
+            let k = clamp(floor((tc + gp) / slot + 0.5), 0.0, rows)
+            let dx = tc - (k * slot - gp)
+            let hy = 0.12 * 4.2 * (0.5 + self.p.y) * 0.5
+            let dy = self.wpos.y
+            let dia = 1.0 - smoothstep(0.78, 0.9, (abs(dx) + abs(dy)) / max(hy * 1.1, 0.01))
+            let mark = 1.0 - smoothstep(0.035, 0.07, abs(self.wpos.x))
+            let sheen = 0.8 + 0.25 * clamp(dy / max(hy, 0.01), -1.0, 1.0)
+            // The band carries the spectrum under the tape: bass at the
+            // left, highs at the right, a faint level meter in its body.
+            let fx = clamp(self.wpos.x / max(tape, 1.0) * 1.6 + 0.5, 0.0, 1.0)
+            let lvl = self.audio_fft(fx, 0.0)
+            let meter = smoothstep(0.0, 1.0, lvl) * (1.0 - smoothstep(0.2, 1.0, abs(dy) / max(hy, 0.01)))
+            let flash = (self.col_b.xyz * sheen + self.col_c.xyz * meter * 0.28).mix(self.col_c.xyz * 1.05, down)
+            let rgb = flash + self.col_c.xyz * dia * (1.0 - down) + self.col_a.xyz * dia * down * 0.2 + self.col_c.xyz * mark * 1.4
+            return vec4(rgb, 1.0)
+        }
+        let n = self.n()
+        let key = max(dot(n, vec3(0.30, 0.55, 0.78)), 0.0)
+        let lit = clamp(self.attr.x, 0.0, 1.0)
+        let base = self.col_a.xyz.mix(self.col_c.xyz * 1.15, lit)
+        let grad = 0.9 + 0.18 * (1.0 - self.luv.y)
+        let face = base * grad * (0.6 + 0.5 * key) * (0.4 + 0.6 * self.cap()) + vec3(1.0, 1.0, 1.0) * self.spec(n, self.vd(), 40.0) * 0.2
+        return vec4(face * (1.0 + lit * (0.25 + 0.5 * self.pulse * self.beat_amt())), 1.0)
+    }
+}

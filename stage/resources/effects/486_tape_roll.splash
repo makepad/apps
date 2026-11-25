@@ -1,0 +1,68 @@
+// TAPES — printed tape, strips and ribbon, in one of nine forms the FORM
+// dial picks: TAPE ROLL, a fat roll of tape paying its print out across a
+// dark floor; STRIP PILE, a pile of printed paper strips thrown across a
+// table one after another; CONE RIBBON, one long ribbon of type winding
+// down a twisting funnel; TAPE STREAM, a perforated film tape pulled
+// through a gate one copy at a time between lanes of outlined type;
+// CORDON, barrier tapes strung taut across a dark room, snapping and
+// fluttering; RIBBON CURLS, a scatter of curled paper ribbons that spring
+// in turn; SPRING ROW, a row of coil springs wound from printed tape,
+// struck on the beat; PRINT RUN, a fat roll of printer paper feeding its
+// words away over its top; CURL FIELD, a field of oval loops of tape whose
+// print swooshes round once a bar. Each form keeps its own words, font,
+// picture, grid and glow (`forms:` below); FORM cuts cleanly between them.
+//
+// Dials: FORM (nine equal ranges: TAPE ROLL, STRIP PILE, CONE RIBBON, TAPE
+// STREAM, CORDON, RIBBON CURLS, SPRING ROW, PRINT RUN, CURL FIELD), SPEED
+// (TAPE ROLL: how fast the roll pays its tape out; STRIP PILE: how fast
+// the print runs along the strips; CONE RIBBON: how fast the funnel spins;
+// TAPE STREAM: how often the tape is pulled, every four beats, two or one,
+// and how fast the lanes glide; CORDON, RIBBON CURLS and SPRING ROW: how
+// fast the print runs along the tapes; PRINT RUN: how fast the paper
+// feeds; CURL FIELD: how quickly each swoosh carries its copy round), PUSH
+// (TAPE ROLL: how far the roll moves forward on each beat; 0 = it rolls in
+// place), GIRTH (TAPE ROLL and PRINT RUN: how fat the roll is; SPRING ROW:
+// how fat the springs are), TILT (TAPE ROLL and CURL FIELD: how high the
+// camera looks down), WANDER (STRIP PILE: how far the strips drift; RIBBON
+// CURLS: how far the curls sway and drift), BREADTH (STRIP PILE: how wide
+// the strips are; TAPE STREAM: how big the outline lanes are; RIBBON
+// CURLS: how wide the ribbons are, the coils opening up with them), PACE
+// (STRIP PILE: a new strip every four, two or one beat), CREEP (CONE
+// RIBBON: how fast the type runs up the tape), SWIRL (CONE RIBBON: how far
+// the bulges swell the column and how much it bows), PUNCH (CONE RIBBON:
+// how much of the spin lands on the beat rather than as a steady glide;
+// TAPE STREAM: how hard the pull, soft and long or a short yank with a
+// snap; CORDON: how much of the run lands as a tug on the beat; PRINT RUN:
+// how much of the feed lands as a jump on the beat; CURL FIELD: how much
+// of the run lands as the swoosh and the nudges rather than an even creep;
+// its middle gives every form its own default), FLUTTER (CORDON: how hard
+// the kinks snap and the breeze turns the tapes), SPRING (RIBBON CURLS:
+// how far the curls stretch and wobble when plucked; 0 = still), SQUASH
+// (SPRING ROW: how deep the springs squash on each beat), BEAT (how hard
+// the beat drives the motion: 0 glides with no hits on the beat, 1 the
+// full beat; a light touch by default; on top of PUSH, PUNCH, SPRING and
+// SQUASH. TAPE ROLL: the lunge on each beat; STRIP PILE: the landing, from
+// a shot-in and settle to an even lay-down over its turn, and the shove;
+// CONE RIBBON, CORDON, PRINT RUN and CURL FIELD: the share of the run that
+// lands on the beat (CORDON: and the snapped kinks); TAPE STREAM: the
+// pull, from a yank and hold to an even glide, and the gate's clamp;
+// RIBBON CURLS: the push of the print and the plucks; SPRING ROW: the push
+// of the print and the strikes).
+//
+// Drawn by the kinetic kit `486_tape_roll` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "TAPES"
+    engine: "kinetic"
+    kit: "486_tape_roll"
+    category: "generative"
+    seed: 449
+    text_source: "input"
+    case: "upper"
+    pick_beats: 8
+    color_bg: #x000000
+    color_a: #xffffff
+    color_b: #x111111
+    color_c: #xff0000
+}

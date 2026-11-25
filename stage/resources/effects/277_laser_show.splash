@@ -1,0 +1,72 @@
+// LASER SHOW — six heads on a truss throw fans of beams through haze. The
+// pattern changes every two bars (fans, crossings, a rotating cone, sheet
+// scans, chases) and crossfades on the last half beat; the centre heads
+// answer the kick, the outer ones the hats. On the bar's downbeat the
+// picture punches (engine: lasers + shake/strobe stages).
+//
+// Dials: POWER drives the beams harder, FAN opens the fans wider, SWEEP
+// swings the beams further (the lift still pushes it), HUE turns the beam
+// colours, BEAMS thins or fills each head's fan, WIDTH draws hairline or
+// fat beams, HAZE thins or thickens the haze the light cuts through,
+// HEADS hangs two to ten heads on the truss, FLARE dims or blazes the lens
+// flares.
+{
+    name: "Laser Show"
+    engine: "lasers"
+    category: "generative"
+    seed: 11
+
+    rig: "top"
+    pattern: "auto"
+    pattern_beats: 8
+    heads: "floor(6.5 + 8.0*(p8 - 0.5))"
+    beams: "floor(10.5 + 12.0*(p5 - 0.5))"
+    rig_width: 11
+    rig_height: 4.6
+    reach: 28
+    fan: 60
+    sweep: "0.7 * (0.6 + 0.8 * lift)"
+    width: "0.028 * (0.25 + 1.5*p6)"
+    spread: 0.01
+    haze: "0.7 * pow(4.0, 2.0*p7 - 1.0)"
+    flare: "0.4 + 0.8*(p9 - 0.5)"
+    strobe: 0.0
+
+    p0: "0.5 * kick"
+    fog: 0.0
+    // The lift's push on the sweep lives in the `sweep` key (it rests at
+    // 0.42, the 0.6 x 0.7 the old p2 line rested at), so SWEEP's knob
+    // rests at 0 and adds to it. Mid-knob is the stock show: BEAMS (p5)
+    // 4..16 a head, WIDTH (p6) x0.25..1.75, HAZE (p7) x1/4..4, HEADS
+    // (p8) 2..10, FLARE (p9) 0..0.8.
+    dials: [
+        {name: "POWER", bind: "p0", default: 0.0},
+        {name: "FAN", bind: "p1", default: 0.0},
+        {name: "SWEEP", bind: "p2", default: 0.0},
+        {name: "HUE", bind: "p4", default: 0.0},
+        {name: "BEAMS", bind: "p5", default: 0.5},
+        {name: "WIDTH", bind: "p6", default: 0.5},
+        {name: "HAZE", bind: "p7", default: 0.5},
+        {name: "HEADS", bind: "p8", default: 0.5},
+        {name: "FLARE", bind: "p9", default: 0.5}
+    ]
+
+    color_bg: #x010103
+    color_a: #x19ff5a
+    color_b: #xff1e3c
+    color_c: #xffffff
+
+    post: [
+        Glow{gate: 1 threshold: 0.35 strength: 0.4 radius: 0.75}
+        Shake{p1: "0.35 * kick * step(0.75, 1.0 - bar)" p2: "0.3 * hitpulse"}
+        Strobe{p1: "0.3 * drop * env(phase) + 0.2 * snare * step(0.75, bar)" p2: 0.0}
+    ]
+
+    shader: draw.DrawVjFxLasers {
+        fx_color: fn(t: float, attr: vec4, normal: vec3, wpos: vec3) -> vec4 {
+            let hue = fract(attr.x + self.user_b.x)
+            let beam = self.col_a.mix(self.col_b, step(0.5, fract(hue * 2.0 + 0.25)) * 0.8 + hue * 0.2)
+            return beam.mix(self.col_c, smoothstep(0.7, 1.0, t) * 0.6)
+        }
+    }
+}

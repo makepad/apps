@@ -1,0 +1,24 @@
+// DATE STAMP — today's date as a rubber stamp: the date runs round two
+// concentric rings in stamp-pad red on cream paper, the inner ring turning
+// against the outer one, both stepping one letter per beat. On the first
+// beat of every phrase the stamp comes down — big, then slapped flat with
+// an overshoot — and the ink is patchy, the way a real stamp never quite
+// covers.
+//
+// Drawn by the kinetic kit `341_date_stamp` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "Date Stamp"
+    engine: "kinetic"
+    kit: "341_date_stamp"
+    category: "generative"
+    seed: 71
+    text_source: "date"
+    text: "Saturday 26 September 2026"
+    case: "upper"
+    color_bg: #xefe6d3
+    color_a: #xc4202e
+    color_b: #x8e1420
+    color_c: #xf6efe0
+}

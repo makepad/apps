@@ -1,0 +1,167 @@
+// POPCORN PUFFS: bright cartoon puffs with scalloped edges swallow the
+// frame. Specks pop up all over and swell into little lumps while big
+// scalloped masses push in from the edges, the left first, then the
+// corners, the top and the bottom; the lumps are caught up, the masses
+// merge, and the last of the old picture is a star-shaped hole with a
+// frilled rim near the middle that shrinks to nothing.
+// BAND is how long a sheet of the puffs' colour shows between the two
+// pictures: the puffs play in colour over deck A, then again with deck B
+// in them; at 0 they carry deck B straight away.
+// TURN mirrors and turns it: the left of the dial is as drawn, then
+// mirrored, upside down, and both.
+// GLOW is the strength of the warm glow round the puffs.
+//
+// The puffs are the palette's colour A (white), their rim colour B
+// (a pale grey), the glow colour C (white).
+//
+// PUSH pushes in on deck A as the fader runs (0 = it stays put; 1 = it
+// grows by half). SETTLE brings deck B in zoomed and settles it to its own
+// size by the end (0 = it comes in at its size; 1 = from 1.7 times). DIM
+// darkens deck A as the fader runs, to nearly black by the end (0 = it
+// keeps its light). The two on deck A are nothing at the A end of the
+// fader and the one on deck B is nothing at the B end, so both end frames
+// stay as they are.
+//
+// Pattern taught: a front made of discs. The frame is cut into square
+// cells, each with one disc at a jittered spot. An arrival time per cell
+// (the nearest of a few starting places round the edge, each with its own
+// start, spreading at a fixed speed, plus a five-armed star round the last
+// hole, jittered per cell) says when the cover reaches it; the cell's disc
+// then pops out at half the cell and swells to a little more, so the front
+// is always a row of half-grown discs: a scalloped edge that keeps its
+// frills. A few cells are born early as small two-bump lumps that hardly
+// grow until the front catches them. Each pixel reads its own cell and the
+// eight round it, so it costs nine discs.
+{
+    name: "Popcorn Puffs"
+    engine: "transition"
+    color_a: #xffffff
+    color_b: #xd3d9e1
+    color_c: #xffffff
+    dials: [
+        {name: "BAND", bind: "p0", default: 0.5},
+        {name: "TURN", bind: "p1", default: 0.0},
+        {name: "GLOW", bind: "p2", default: 0.75},
+        {name: "PUSH", bind: "p4", default: 0.0},
+        {name: "SETTLE", bind: "p5", default: 0.0},
+        {name: "DIM", bind: "p6", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        // PUSH and DIM: deck A read again from terms of their own, only
+        // while one of them is off its rest and the fader is between the
+        // ends, so the stock read below stands as it is and both end
+        // frames are the stock's.
+        deck_a: fn(uv: vec2) -> vec4 {
+            let ft = clamp(self.user.w, 0.0, 1.0)
+            if (self.user_b.x + self.user_b.z) * ft * (1.0 - ft) > 0.0 {
+                let w = (uv - vec2(0.5, 0.5)) / (1.0 + 0.5 * self.user_b.x * ft) + vec2(0.5, 0.5)
+                let s = self.tex0.sample(min(max(w, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+                return vec4(s.xyz * (1.0 - 0.85 * self.user_b.z * ft), s.w)
+            }
+            return self.tex0.sample(min(max(uv, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+        }
+        // SETTLE: deck B read the same way.
+        deck_b: fn(uv: vec2) -> vec4 {
+            let ft = clamp(self.user.w, 0.0, 1.0)
+            if self.user_b.y * ft * (1.0 - ft) > 0.0 {
+                let w = (uv - vec2(0.5, 0.5)) / (1.0 + 0.7 * self.user_b.y * (1.0 - ft) * (1.0 - ft)) + vec2(0.5, 0.5)
+                return self.tex1.sample(min(max(w, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+            }
+            return self.tex1.sample(min(max(uv, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+        }
+        h21: fn(c: vec2) -> float {
+            return fract(sin(dot(c, vec2(127.1, 311.7))) * 43758.5453)
+        }
+        // When the cover reaches the point c: masses start at a few places
+        // round the edge, each at its own moment, and spread at speed v
+        // (frame heights per throw); sx stretches the places to the frame.
+        // Late on, the middle closes as a star: its arrival falls off from
+        // the last point more slowly along five arms.
+        arrive: fn(c: vec2, sx: float, v: float) -> float {
+            let mut a = 0.170 + length(c - vec2(-0.95 * sx, -0.08)) / v
+            a = min(a, 0.305 + length(c - vec2(-0.75 * sx, -0.55)) / v)
+            a = min(a, 0.270 + length(c - vec2(0.72 * sx, -0.56)) / v)
+            a = min(a, 0.290 + length(c - vec2(0.95 * sx, -0.12)) / v)
+            a = min(a, 0.320 + length(c - vec2(0.78 * sx, 0.56)) / v)
+            a = min(a, 0.420 + length(c - vec2(-0.45 * sx, 0.56)) / v)
+            a = min(a, 0.380 + length(c - vec2(0.12 * sx, -0.56)) / v)
+            a = min(a, 0.400 + length(c - vec2(0.08 * sx, 0.56)) / v)
+            let h = (c - vec2(0.01 * sx, -0.03)) * vec2(1.2, 1.1) / v
+            let star = 1.03 - 1.0 * min(length(h), 0.38) * (1.0 - 0.3 * cos(5.0 * atan2(h.y, h.x) + 1.0))
+            // Near the middle the star alone says when: the last hole is a
+            // compact five-armed star.
+            return mix(min(a, star), star, smoothstep(0.3, 0.16, length(h)))
+        }
+        // Distance (frame units) to the puffs at fader position u; p from
+        // the centre, cs the cell size.
+        puffs: fn(p: vec2, u: float, cs: float, sx: float, v: float) -> vec2 {
+            let ci = floor(p / cs)
+            let mut d = 9.0
+            let mut rr = cs
+            for j in 0..9 {
+                let fj = float(j)
+                let cell = ci + vec2(fj - 3.0 * floor(fj / 3.0) - 1.0, floor(fj / 3.0) - 1.0)
+                let h1 = self.h21(cell)
+                let h2 = self.h21(cell + vec2(17.3, 9.1))
+                let h3 = self.h21(cell + vec2(5.7, 31.9))
+                let c = (cell + vec2(0.5, 0.5) + (vec2(h1, h2) - vec2(0.5, 0.5)) * 0.7) * cs
+                let arr = self.arrive(c, sx, v) + 0.025 + 0.05 * (h3 - 0.5)
+                let g = clamp((u - arr) / 0.07, 0.0, 1.0)
+                // A few cells are born early, as small lumps (two bumps)
+                // that hardly grow until the front catches them.
+                let early = step(h3, 0.09) * step(arr, 0.75) * clamp((u - 0.1 - 0.3 * h1) / 0.06, 0.0, 1.0) * (0.12 + 0.14 * h2) * (1.0 + 0.8 * smoothstep(0.3, 0.6, u))
+                // A disc pops out at once to half the cell, then swells.
+                let rm = cs * ((0.55 + 0.45 * g) * step(0.0001, g) + 0.15 * smoothstep(0.9, 0.97, u))
+                let re = cs * early
+                let o = vec2(h2 - 0.5, h1 - 0.5) * 2.4 * re
+                let de = min(length(p - c) - re, length(p - c - o) - 0.7 * re) + (1.0 - step(0.0001, re)) * 5.0
+                // Each puff is a clump: a main disc with two smaller bumps
+                // round it, so no plain circle shows.
+                let a1 = h3 * 6.2832
+                let b1 = c + vec2(cos(a1), sin(a1)) * rm * 0.6
+                let b2 = c + vec2(cos(a1 + 2.4), sin(a1 + 2.4)) * rm * 0.55
+                let dm = min(length(p - c) - rm * (0.85 + 0.2 * g * smoothstep(0.55, 0.75, u)), min(length(p - b1) - rm * 0.55, length(p - b2) - rm * 0.5))
+                let dc = min(dm + (1.0 - step(0.0001, rm)) * 5.0, de)
+                // The size of the nearest piece: small lumps get a thinner rim.
+                rr = mix(rr, max(rm, re), step(dc, d))
+                d = min(d, dc)
+            }
+            return vec2(d, rr)
+        }
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            let asp = self.aspect()
+            let px = max(abs(dFdy(uv.y)), 0.00001)
+            // TURN: as drawn, mirrored, upside down, both.
+            let k = floor(clamp(self.user.y, 0.0, 1.0) * 3.0 + 0.5)
+            let mx = 1.0 - 2.0 * (k - 2.0 * floor(k / 2.0))
+            let my = 1.0 - 2.0 * step(1.5, k)
+            let p = vec2((uv.x - 0.5) * asp * mx, (uv.y - 0.5) * my)
+            let hd = 0.5 * sqrt(asp * asp + 1.0)
+            let cs = 0.075 * hd / 1.0198
+            let sx = asp / 1.7778
+            let v = 1.05 * hd / 1.0198
+            let band = clamp(self.user.x, 0.0, 1.0) * 0.5
+            let run = 1.0 - band
+            let gl = clamp(self.user.z, 0.0, 1.0)
+            let b = self.deck_b(uv).xyz
+            let mut c = self.deck_a(uv).xyz
+            for i in 0..2 {
+                let fi = float(i)
+                if fi > 0.5 || band > 0.001 {
+                    let u = clamp((t - band * fi) / run, 0.0, 1.0)
+                    // Exact ends: nothing at u = 0, all fill at u = 1.
+                    let g0 = clamp((u - 0.008) * 60.0, 0.0, 1.0)
+                    let g1 = clamp((u - 0.975) * 60.0, 0.0, 1.0)
+                    let dr = self.puffs(p, u, cs, sx, v)
+                    let d = dr.x
+                    let ow = min(0.0075 * hd / 1.0198, 0.18 * dr.y)
+                    let mf = clamp(0.5 - d / (px * 1.2), 0.0, 1.0) * g0
+                    let mr = clamp(0.5 - (d - ow) / (px * 1.2), 0.0, 1.0) * g0
+                    let halo = exp(0.0 - max(d - ow, 0.0) / (0.014 * hd)) * 0.62 * gl * (1.0 - mr) * g0 * (1.0 - g1)
+                    c = c.mix(self.col_c.xyz, halo).mix(self.col_b.xyz, mr * (1.0 - g1)).mix(self.col_a.xyz.mix(b, fi), max(mf, g1))
+                }
+            }
+            return vec4(c, 1.0)
+        }
+    }
+}

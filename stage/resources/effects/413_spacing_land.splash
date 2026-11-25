@@ -1,0 +1,25 @@
+// SPACING LAND — a credit lockup. Three red chevrons fly in from the right
+// trailing faint echoes, the title rises word by word from under its
+// baseline and the byline under it types on letter by letter while the
+// lockup slides into place. It holds through the phrase, then the byline
+// types off, the title sinks back and the chevrons fly out to the left.
+// The first line is the title, every further line the byline. One phrase
+// every sixteen beats.
+//
+// Drawn by the kinetic kit `413_spacing_land` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "Spacing Land"
+    engine: "kinetic"
+    kit: "413_spacing_land"
+    category: "generative"
+    seed: 376
+    text_source: "input"
+    text: "Video Flux\nBy Makepad"
+    pick_beats: 16
+    color_bg: #x000000
+    color_a: #xffffff
+    color_b: #x8e8e8e
+    color_c: #xff0000
+}

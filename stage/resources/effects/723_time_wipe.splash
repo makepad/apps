@@ -1,0 +1,54 @@
+// TIME WIPE — a gradient wipe from the lab drives the time: what the wipe
+// reaches first stays live, what it reaches last shows DEPTH seconds ago,
+// so any shape wipe becomes a slit-scan (hexagons fill in their order,
+// and a body breaks into hexagon-shaped moments). The wipe is picked by
+// name (the document's `wipe:`; the gallery's WIPE row or a dropped PNG
+// changes it); without one the time runs top to bottom. BANDS steps the
+// time into flat moments (fully left: smooth; then 2 .. 64); FLIP swaps
+// live and past (left half off, right half on). SHIFT moves the live
+// front along the wipe in its own order, with DEPTH ago just behind it,
+// so turning it plays the wipe by hand (fully left and fully right: the
+// wipe as it is); off the left the wipe is read round a loop, so the
+// lab's black and white plateaus swap their order (black, first at 0,
+// now follows white). The picture is the delayed video, so there is no
+// cycle and no transport.
+{
+    name: "Time Wipe"
+    engine: "screen"
+    category: "transform"
+    input0: "test"
+    time_ring: 4
+    wipe: ""
+
+    dials: [
+        {name: "DEPTH", bind: "p0", default: 0.5},
+        {name: "BANDS", bind: "p1", default: 0.0},
+        {name: "FLIP", bind: "p2", default: 0.0},
+        {name: "SHIFT", bind: "p4", default: 0.0}
+    ]
+
+    shader: draw.DrawVjFxScreenRing {
+        fx_color: fn(uv: vec2, content: vec4, cmix: float) -> vec4 {
+            // DEPTH: 0.1 .. 4 seconds back where the wipe arrives last.
+            let depth = 0.1 + 3.9 * clamp(self.user.x, 0.0, 1.0)
+            let mut d = self.wipe_at(uv)
+            // SHIFT: the live front at s along the wipe, DEPTH ago just
+            // behind it; a whole turn over the dial (fully right is fully
+            // left). The step form is used, not fract(d - s): at s = 0 it
+            // gives d back, and the clipped white d = 1 stays 1 where
+            // fract(1 - 0) would send it to 0 (live).
+            let s = fract(clamp(self.user_b.x, 0.0, 1.0))
+            d = d - s + 1.0 - step(s, d)
+            // BANDS: fully left smooth, else 2 .. 64 flat moments.
+            let b = clamp(self.user.y, 0.0, 1.0)
+            let n = floor(2.0 + 62.0 * b * b)
+            if b > 0.02 {
+                d = min(floor(d * n), n - 1.0) / max(n - 1.0, 1.0)
+            }
+            // FLIP: live and past swap places on the right half.
+            d = mix(d, 1.0 - d, step(0.5, self.user.z))
+            let col = self.ring_back(uv, d * depth)
+            return vec4(col.xyz, 1.0)
+        }
+    }
+}

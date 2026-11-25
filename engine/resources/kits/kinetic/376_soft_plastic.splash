@@ -1,0 +1,97 @@
+// SOFT PLASTIC — the line being sung as chunky toy letters in sugared
+// pastels with a stepped, injection-moulded rim: every bar they drop in
+// from above one after another in reading order, land with a squash and a
+// rubbery rebound, and sit shining like moulded plastic until the next
+// bar drops them again. Each letter takes its own pastel off a hue wheel
+// along the line; the sheen lifts on the beat. At full BEAT the line waits
+// as a dim pastel print at the start of the bar, under the drops.
+// Dials: BOUNCE (the rebound after landing), DRIVE (the squash on
+// landing), GLOW (the sheen), DROP (how far the letters fall, appearing
+// in place to twice the height), TILT (how far they lean as they fall,
+// upright to twice), CREAM (how far the pastels wash toward cream, full
+// colour to twice), SPREAD (how far round the hue wheel the line runs,
+// one hue to twice), GLAZE (the pale light through the rims, none to four
+// times), BEAT (how hard the beat drives the drops: 0 each letter drops
+// in at its own moment, spread evenly through the bar, and lands softly,
+// so a letter or two is in the air at a time and the rest of the line
+// sits and reads, with no squash, rebound or sheen lift on the beat; 1
+// the full beat; a light touch by default).
+Kinetic{
+    name: "Soft Plastic"
+    text: "Sweet as candy"  font: @bold
+    size: 1.0  depth: 0.5  bevel: 0.07  bevel_type: @step  bevel_rings: 2
+    wrap: 11.0
+    material: @plastic
+    camera: {height: 1.2}
+    cycle: {beats: 4}
+    copies: 2
+    colors: {bg: #x2b2340 a: #xffc4dd b: #xa9e8ff c: #xfff6c9}
+    dials: {rebound: 0.5 drive: 0.0 glow: 0.5 drop: 0.5 tilt: 0.5 cream: 0.5 spread: 0.5 glaze: 0.5 beat_amt: 0.25}
+    post: [Glow{threshold: 1.0 strength: 0.26}]
+    glyph: fn(g, o) {
+        // BEAT takes the drop off the downbeat: below full BEAT each letter
+        // runs its own bar, lagged by its own share of it (spread evenly, in
+        // a scattered order), and drops at the start of it instead of
+        // waiting its turn in reading order.
+        let calm = 1.0 - beat_amt
+        let gl = fract(grow - fract(floor(g.index + 0.5) * 0.381966) * calm)
+        let tt = g.t * beat_amt
+        // The stock cascade, all landed by two thirds of the bar (the line
+        // then sits for the rest of it, as vj's did).
+        let sw = clamp(gl / 0.68, 0.0, 1.0)
+        let c = cascade(sw, tt, size, drop * 2.0)
+        // Letters still waiting wait well above the frame (no stray feet
+        // peeking in at the top edge).
+        let wait = 1.0 - step(0.0001, sw - tt * 0.7)
+        // After it lands (the sweep past t * 0.7 + 0.3): a damped
+        // rebound and a squash on first contact (both scaled by BEAT).
+        let since = max(gl / 0.68 - tt * 0.7 - 0.3, 0.0) * 0.68
+        let landed = step(0.0001, since)
+        let hop = abs(sin(since * 22.0)) * exp(0.0 - since * 9.0) * landed * size * 0.9 * knob(rebound) * beat_amt
+        let squash = exp(0.0 - since * 30.0) * landed * (0.12 + 0.3 * drive) * beat_amt
+        if g.copy > 0.5 {
+            // THE UNDERPRINT (the second copy, above the default BEAT): the
+            // line waits at rest in a dim pastel under the drop at the start
+            // of the bar, each letter's print going as the letter lands and
+            // the rest shrinking away once the first letters are down, so
+            // the bar never opens on an empty frame.
+            let up = clamp((beat_amt - 0.25) / 0.75, 0.0, 1.0) * (1.0 - landed) * (1.0 - smoothstep(0.3, 0.42, sw))
+            o.pos.z = o.pos.z - size * 0.02
+            o.scale = vec3(min(up * 4.0, 1.0))
+            o.attr = vec4(1.0, 0.0, 0.0, 0.0)
+        } else {
+            o.pos.y = o.pos.y + c.x + hop + wait * size * 6.0
+            o.rot = qz(c.y * (tilt * 2.0))
+            o.scale = vec3(1.0 - squash * 0.5)
+        }
+    }
+    look: fn() -> vec4 {
+        let nn = self.n()
+        let vd = self.vd()
+        // A pastel per letter: the hue wheel washed toward cream.
+        let pastel = self.hue(fract(self.info.x * (0.85 * (self.p_b.z * 2.0)) + 0.55)).mix(self.col_c.xyz, 0.45 * (self.p_b.y * 2.0))
+        let cap = self.cap()
+        let base = (pastel * 0.8).mix(pastel, cap)
+        let uv = vec2(self.luv.x, 1.0 - self.luv.y)
+        let lit = self.finish(3.0, base, cap, nn, vd, self.info.x, uv)
+        let gain = knob(self.p.z)
+        // Soft plastic: light scatters through the rim (a pale fresnel of
+        // the letter's own colour), the feet of the walls sit in a little
+        // occlusion, and a broad soft sheen rides the top of the face.
+        let fres = pow(1.0 - clamp(abs(dot(nn, vd)), 0.0, 1.0), 2.0)
+        let foot = 0.8 + 0.2 * smoothstep(0.0, 0.35, self.luv.y)
+        let sheen = pow(max(nn.y * 0.6 + dot(nn, vd) * 0.4, 0.0), 6.0) * 0.12 * gain * cap
+        let rgb = lit * (0.85 + 0.15 * gain) * foot + pastel.mix(vec3(1.0, 1.0, 1.0), 0.4) * fres * (0.25 * (self.p_b.w * self.p_b.w * 4.0)) + vec3(1.0, 1.0, 1.0) * sheen + pastel * self.pulse * self.beat_amt() * 0.12 * gain
+        // The underprint (attr.x): the letter's pastel, dim and flat.
+        let print = pastel * (0.42 + 0.18 * cap)
+        return vec4(rgb.mix(print, self.attr.x), 1.0)
+    }
+    // A sugared lilac: lighter at the top, a soft glow behind the line.
+    backdrop: fn() -> vec4 {
+        let aspect = self.k_view.x / max(self.k_view.y, 1.0)
+        let c = vec2((self.pos.x - 0.5) * aspect * 0.6, self.pos.y - 0.6)
+        let glow = exp(0.0 - dot(c, c) * 3.0)
+        let g = 1.0 - self.pos.y
+        return vec4(self.col_bg.xyz * (0.8 + 0.35 * g) + self.col_a.xyz * glow * 0.07, 1.0)
+    }
+}

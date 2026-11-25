@@ -1,0 +1,45 @@
+// FEEDBACK CORRIDOR — the channel picture dragged into a rotating zoom corridor by feedback.
+// Dials: TRAIL sets trail length, WARP morphs mirror hall / plain corridor / RGB split, SPIN the turn,
+// DEPTH slows the corridor's zoom or rushes it, BLOOM adds a bloom over the trails (0 = none, the stock).
+// Reacts to the beat pulse and the bar; the channel's picture (input0) is fed back.
+
+// WARP is one continuous remap with flat zones: left of centre is MIRROR HALL (content folded, steadier
+// trails, soft bloom), the centre is the plain corridor, right of centre is VIDEO TRAILS (beat-pumped
+// trails under a flashing RGB split, the default). TRAIL is a multiplier on the pumped amount from the
+// centre rightward and a plain offset on the hall side; SPIN acts the same on both sides.
+{
+    name: "Feedback Corridor"
+    engine: "screen"
+    input0: "test"
+
+    // The defaults are the Video Trails stock look; WARP 0.25 with TRAIL and SPIN at mid-knob is Mirror Hall.
+    // WARP zones (flat zones let a controller hit each old look):
+    //   0.00 - 0.045  full fold     0.045 - 0.23  fold 1.0 down to 0.9     0.23 - 0.27   MIRROR HALL stock
+    //   0.27 - 0.42   fold 0.5 down to 0, then flat
+    //   0.42 - 0.47   the hall fades out; zoom, sway, dim and trail law cross to the corridor's
+    //   0.47 - 0.53   plain corridor (dead zone)
+    //   0.53 - 0.605  the split fades in, then flat    0.605 - 0.73  split 0 up to 0.5
+    //   0.73 - 0.77   VIDEO TRAILS stock (default)     0.77 - 0.97   split 0.5 up to 1, then flat
+    // DEPTH (p4) adds -0.015..0.015 to the corridor's zoom a frame (mid-knob
+    // = stock); BLOOM (p5) adds Glow strength 0..0.35 on top of the hall's
+    // own (rest 0 = stock).
+    dials: [
+        {name: "TRAIL", bind: "p0", default: 0.5},
+        {name: "WARP", bind: "p1", default: 0.75},
+        {name: "SPIN", bind: "p2", default: 0.5},
+        {name: "DEPTH", bind: "p4", default: 0.5},
+        {name: "BLOOM", bind: "p5", default: 0.0}
+    ]
+
+    // The hall gate clamp((0.47-p1)*20.0, 0.0, 1.0) is 1 on the Mirror Hall
+    // side and 0 from the centre rightward; the split gate
+    // clamp((p1-0.53)*20.0, 0.0, 1.0) is its mirror image. The two clamp sums
+    // rebuild the old FOLD and the old SPLIT dial. Mirror at blend 0, chroma
+    // at amount 0 and bloom at strength 0 hand the frame through.
+    post: [
+        Mirror{p1: 0.8 p2: "min(0.9 * (0.2 + 1.6*(clamp((0.395-p1)*4.0, 0.0, 0.5) + clamp((0.23-p1)*0.375, 0.0, 0.5))), 1.0) * clamp((0.47-p1)*20.0, 0.0, 1.0)"}
+        Feedback{amount: "min((0.7 + pulse * 0.25) * (0.25 + 1.5*p0) * (1.0 - clamp((0.47-p1)*20.0, 0.0, 1.0)) + (0.8 + (p0-0.5)*0.34) * clamp((0.47-p1)*20.0, 0.0, 1.0), 0.97)" zoom: "1.02 * (1.0 - clamp((0.47-p1)*20.0, 0.0, 1.0)) + 1.025 * clamp((0.47-p1)*20.0, 0.0, 1.0) + 0.03*(p4 - 0.5)" rotate: "sin(bar * tau) * (0.01 * (1.0 - clamp((0.47-p1)*20.0, 0.0, 1.0)) + 0.012 * clamp((0.47-p1)*20.0, 0.0, 1.0)) + (p2-0.5)*0.04" dim: "0.96 * (1.0 - clamp((0.47-p1)*20.0, 0.0, 1.0)) + 0.95 * clamp((0.47-p1)*20.0, 0.0, 1.0)"}
+        Chroma{p1: "(pulse * 0.6) * (0.2 + 1.6*(clamp((p1-0.605)*4.0, 0.0, 0.5) + clamp((p1-0.77)*2.5, 0.0, 0.5))) * clamp((p1-0.53)*20.0, 0.0, 1.0)" p2: "bar"}
+        Glow{gate: 1 threshold: 0.6 strength: "0.25 * (1.1 * clamp((0.47-p1)*20.0, 0.0, 1.0)) + 0.35*p5" radius: 0.5}
+    ]
+}

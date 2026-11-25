@@ -1,0 +1,182 @@
+// TEXT CYLINDER — the title printed in stripes round a spinning drum: the
+// even rows glide one way, the odd rows click the other way one glyph per
+// kick, a slow wave rolls up the drum and bulges it with the bass, and the
+// drum's flanks sink to black as they turn away. The camera circles the
+// drum very slowly from a little above.
+// Pattern: A PICTURE ON A SURFACE (see 354). The glyphs draw flat into a
+// 4:1 picture (the text fitted); `surface(uv)` bends the grid into an open
+// drum x = R sin(tau u), y = (0.5 - v) H with the rolling bulge, turned
+// whole turns per bar; the look repeats the picture round each row.
+// Dials: ROWS, TURNS (turns per bar: 0, 1 or 2), BULGE, GIRTH (the drum's
+// radius, its bulge with it), RULES (how bright the rules between the rows
+// glow, none to three times), ORBIT (how far out the camera circles the
+// drum), FLANK (how soon the turning-away flank sinks to black), BEAT (how
+// hard the beat drives the drum: 0 the odd rows glide and nothing swells
+// or flares on the beat, 1 a click per kick and the rules flaring; a light
+// touch by default). GIRTH runs 0.2x to 1.4x, ORBIT's camera 0.75x to
+// 1.5x as far out.
+// FIT: the whole drum stays inside 95 % of the frame each way: it shrinks
+// about its centre, true to shape, in a portrait frame or when GIRTH or
+// a close ORBIT would take it past that.
+// The beat's envelope counts at half (`self.pulse * 0.5`: vj_fx's default
+// beat_pulse), times BEAT.
+Kinetic{
+    name: "Text Cylinder"
+    text: "STAGE"  case: @upper  font: @bold
+    depth: 0.0
+    picture: {width: 1024 height: 256 view: 2.0}
+    grid: {u: 96 v: 48}
+    colors: {bg: #x040308 a: #xff6a2a b: #x1a0c30 c: #xfff1d6}
+    dials: {rows: 0.5 turns: 0.5 bulge: 0.5 girth: 0.5 rules: 0.5 orbit: 0.5 flank: 0.5 beat_amt: 0.25}
+    post: [Glow{threshold: 0.92 strength: 0.45}]
+    // The picture: the text fitted to 92 % of its width, its line box to
+    // 90 % of its height (the caps about 60 %), as vj_fx's `fit` layout.
+    glyph: fn(g, o) {
+        let k = min(0.92 * view_w / max(width, 0.001), 0.6 * view_h / max(height, 0.001))
+        o.pos = g.rest * k
+        o.scale = vec3(k)
+    }
+    // The vj orbit rig for a drum of size 3.4: 2.3 reaches out, eye at 0.35,
+    // circling at 0.0105 rad/s with a slow bob.
+    camera_fn: fn(c) {
+        let reach = 3.4 * 0.75
+        let a = time * 0.0105
+        let far = 0.5 + orbit + max(0.5 - orbit, 0.0) * 0.5
+        // A little higher than vj's rig, so the drum's top rim reads.
+        c.eye = vec3(sin(a) * reach * 2.3 * far, 0.6 + sin(time * 0.13) * reach * 0.08, cos(a) * reach * 2.3 * far)
+        c.target = vec3(0.0, 0.0, 0.0)
+        c.fov = 50.0
+    }
+    // The drum: an open cylinder bulged by a wave rolling up it (taller on
+    // the bass, a small floor off the beat when silent), turned whole turns
+    // per bar so the bar wrap is seamless.
+    // FIT: the scale that keeps world point w within (tx, ty) of the view
+    // when the drum shrinks about its centre (d away along the view).
+    fit_pt: fn(w: vec3, tx: float, ty: float, d: float) -> float {
+        let c = self.draw_pass.camera_view * vec4(w.x, w.y, w.z, 1.0)
+        // A point that cannot leave the frame by shrinking (its bound is
+        // never reached) gives a large value.
+        return min(tx * d / max(abs(c.x) + tx * (d + c.z), 0.0001), ty * d / max(abs(c.y) + ty * (d + c.z), 0.0001))
+    }
+    // FIT: the drum's rims (near, far and the side tangents) at its widest
+    // bulge, seen through this frame's camera at the fov of 50 degrees
+    // (0.44299 = tan 25 x 0.95). Its terms are written apart from the
+    // surface's, so the stock surface compiles as it was.
+    fit_whole: fn() -> float {
+        let e = (self.draw_pass.camera_inv * vec4(0.0, 0.0, 0.0, 1.0)).xyz
+        let d = 0.0 - (self.draw_pass.camera_view * vec4(0.0, 0.0, 0.0, 1.0)).z
+        let ty = 0.44299
+        let tx = ty * self.k_view.x / max(self.k_view.y, 1.0)
+        let lift = max(self.audio_env.x, 0.3 + 0.15 * self.pulse)
+        let r = (1.53 + (0.0765 + 0.1275 * lift + 0.085) * (0.2 + 1.6 * clamp(self.p.z, 0.0, 1.0))) * (0.2 + 1.6 * clamp(self.girth(), 0.0, 1.0) - max(self.girth() - 0.5, 0.0) * 0.8)
+        let u = normalize(vec3(e.x, 0.0, e.z))
+        let v = vec3(u.z, 0.0, 0.0 - u.x)
+        let cc = min(r / max(length(vec2(e.x, e.z)), 0.001), 0.99)
+        let n = u * r
+        let m = vec3(0.0 - n.x, 0.0, 0.0 - n.z)
+        let t = u * (r * cc) + v * (r * sqrt(1.0 - cc * cc))
+        let h = vec3(0.0, 1.7, 0.0)
+        let f1 = min(self.fit_pt(n + h, tx, ty, d), self.fit_pt(n - h, tx, ty, d))
+        let f2 = min(self.fit_pt(m + h, tx, ty, d), self.fit_pt(m - h, tx, ty, d))
+        let f3 = min(self.fit_pt(t + h, tx, ty, d), self.fit_pt(t - h, tx, ty, d))
+        return min(1.0, min(f1, min(f2, f3)))
+    }
+    // The same for the pixel stage (a helper binds to one stage).
+    fit_pt_px: fn(w: vec3, tx: float, ty: float, d: float) -> float {
+        let c = self.draw_pass.camera_view * vec4(w.x, w.y, w.z, 1.0)
+        // A point that cannot leave the frame by shrinking (its bound is
+        // never reached) gives a large value.
+        return min(tx * d / max(abs(c.x) + tx * (d + c.z), 0.0001), ty * d / max(abs(c.y) + ty * (d + c.z), 0.0001))
+    }
+    fit_whole_px: fn() -> float {
+        let e = (self.draw_pass.camera_inv * vec4(0.0, 0.0, 0.0, 1.0)).xyz
+        let d = 0.0 - (self.draw_pass.camera_view * vec4(0.0, 0.0, 0.0, 1.0)).z
+        let ty = 0.44299
+        let tx = ty * self.k_view.x / max(self.k_view.y, 1.0)
+        let lift = max(self.audio_env.x, 0.3 + 0.15 * self.pulse)
+        let r = (1.53 + (0.0765 + 0.1275 * lift + 0.085) * (0.2 + 1.6 * clamp(self.p.z, 0.0, 1.0))) * (0.2 + 1.6 * clamp(self.girth(), 0.0, 1.0) - max(self.girth() - 0.5, 0.0) * 0.8)
+        let u = normalize(vec3(e.x, 0.0, e.z))
+        let v = vec3(u.z, 0.0, 0.0 - u.x)
+        let cc = min(r / max(length(vec2(e.x, e.z)), 0.001), 0.99)
+        let n = u * r
+        let m = vec3(0.0 - n.x, 0.0, 0.0 - n.z)
+        let t = u * (r * cc) + v * (r * sqrt(1.0 - cc * cc))
+        let h = vec3(0.0, 1.7, 0.0)
+        let f1 = min(self.fit_pt_px(n + h, tx, ty, d), self.fit_pt_px(n - h, tx, ty, d))
+        let f2 = min(self.fit_pt_px(m + h, tx, ty, d), self.fit_pt_px(m - h, tx, ty, d))
+        let f3 = min(self.fit_pt_px(t + h, tx, ty, d), self.fit_pt_px(t - h, tx, ty, d))
+        return min(1.0, min(f1, min(f2, f3)))
+    }
+    surface: fn(uv: vec2) -> vec3 {
+        let s = 3.4
+        let h = s
+        let y = (0.5 - uv.y) * h
+        let bass = max(self.audio_env.x, 0.3 + 0.3 * (self.pulse * 0.5 * self.beat_amt()))
+        let amp = s * 0.05 * knob(self.p.z) * (0.45 + 0.75 * bass)
+        let ph = y * 6.2831853 * 1.5 / h - fract(self.beat * 0.25) * 6.2831853
+        // The spectrum shapes the profile too: bass swells the foot of the
+        // drum, the highs its top (the newest row of the spectrogram).
+        let fft = self.audio_fft(0.08 + 0.75 * (1.0 - uv.y), 0.0)
+        // FIT shrinks the drum about its centre: x and z through r, y
+        // through h (the bulge's phase still reads the drum's own height).
+        let fit = self.fit_whole()
+        let r = (s * 0.45 + amp * sin(ph) + s * 0.025 * knob(self.p.z) * fft) * ((knob(self.girth()) - max(self.girth() - 0.5, 0.0) * 0.8) * fit)
+        let revs = floor(0.5 + 2.0 * clamp(self.p.y, 0.0, 1.0))
+        let a = uv.x * 6.2831853 + self.bar * 6.2831853 * revs
+        return vec3(sin(a) * r, (0.5 - uv.y) * (h * fit), cos(a) * r)
+    }
+    look: fn() -> vec4 {
+        if self.face < 5.5 {
+            return vec4(1.0, 1.0, 1.0, 1.0)
+        }
+        let rows = floor(2.5 + 6.0 * clamp(self.p.x, 0.0, 1.0))
+        let v = self.luv.y
+        let row = floor(v * rows)
+        let ly = fract(v * rows)
+        let odd = modf(row, 2.0)
+        // The strip is 4:1 and the drum's girth 2.83 heights: copies per row.
+        let reps = max(1.0, floor(2.83 * rows / 4.0 + 0.5))
+        // Even rows glide a copy per bar; odd rows click back a glyph per kick
+        // (below full BEAT the click eases toward a steady glide).
+        let snap0 = 1.0 - pow(1.0 - clamp(self.phase * 4.0, 0.0, 1.0), 3.0)
+        let snap = snap0 + (self.phase - snap0) * (1.0 - self.beat_amt())
+        let click = (modf(floor(self.beat), 12.0) + snap) / 12.0
+        let glide = fract(self.beat * 0.25)
+        let off = glide * (1.0 - odd) - click * odd
+        let u = fract(self.luv.x * reps + off + row * 0.29)
+        let ink = self.ink(vec2(u, 0.06 + 0.88 * ly))
+        let rule = 1.0 - smoothstep(0.0, 0.035, min(ly, 1.0 - ly))
+        let band = self.col_b.xyz * (0.55 + 0.45 * odd)
+        let letter = self.col_c.xyz.mix(self.col_a.xyz, odd * 0.55)
+        // Lacquer: a headlamp toward the eye, a key from the upper left, a
+        // vertical specular streak and a warm fresnel rim; the rules glow.
+        let nn = self.n()
+        let vd = self.vd()
+        let facing = clamp(dot(nn, vd), 0.0, 1.0)
+        let key = max(dot(nn, normalize(vec3(-0.5, 0.45, 0.75))), 0.0)
+        let t = 0.3 + 0.55 * facing + 0.3 * key
+        let sp = pow(max(dot(nn, normalize(normalize(vec3(-0.5, 0.45, 0.75)) + vd)), 0.0), 40.0)
+        let rimc = self.col_a.xyz * pow(1.0 - facing, 3.0) * 0.5
+        let lit0 = band.mix(letter, ink) * t + vec3(1.0, 0.95, 0.9) * sp * (0.35 - 0.2 * ink) + rimc + self.col_a.xyz * rule * (0.7 + 1.2 * (self.pulse * 0.5 * self.beat_amt()))
+        // RULES: the rules' glow, none to three times; the stock line is
+        // kept verbatim and the dial's own line takes over off rest.
+        let rk = (self.rules() * 2.0) * (0.5 + self.rules())
+        let lit = lit0.mix(band.mix(letter, ink) * t + vec3(1.0, 0.95, 0.9) * sp * (0.35 - 0.2 * ink) + rimc + self.col_a.xyz * (rule * rk) * (0.7 + 1.2 * (self.pulse * 0.5 * self.beat_amt())), step(0.0001, abs(self.rules() - 0.5)))
+        // DEPTH: the flank that turns away sinks to black.
+        let cpos = self.eye()
+        // FIT: distances over the fit read the shrunk drum's own near and far.
+        let dcen = length(cpos) / self.fit_whole_px()
+        let d = length(cpos - self.wpos) / self.fit_whole_px()
+        let r = 3.4 * 0.45
+        let z01 = clamp((d - (dcen - r)) / (2.0 * r), 0.0, 1.0)
+        let depth = 1.0 - smoothstep(0.05, 0.62, z01 * knob(self.flank()))
+        return vec4(lit * depth, 1.0)
+    }
+    // A soft violet pool behind the drum, breathing with the level.
+    backdrop: fn() -> vec4 {
+        let aspect = self.k_view.x / max(self.k_view.y, 1.0)
+        let c = vec2((self.pos.x - 0.5) * aspect, (self.pos.y - 0.5) * 1.2)
+        let pool = exp(0.0 - dot(c, c) * 2.2) * (0.35 + 0.25 * self.audio_env.w)
+        return vec4(self.col_bg.xyz + self.col_b.xyz * pool, 1.0)
+    }
+}

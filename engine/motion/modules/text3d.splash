@@ -1,0 +1,1212 @@
+use mod.scene.*; use mod.post
+// Text3D presets: 3D kinetic titles in one line (`Text3D{preset: @chrome_title text: "…"}`), each a Scene3D built round motion3d's Text3D node.
+//
+//   use mod.motion.modules.text3d.*
+//   text3d_presets.chrome_title.build(c, s)     // what a Text3D layer runs (text3d_scene)
+//
+// A preset is data and a function. family, about, best, length (a good layer length in seconds)
+// and after (the kinetic kit whose look it ports) are what the guide says about it; look is the
+// defaults a layer can override (font, weight, background/color/accent, material, depth, bevel and
+// bevel_type, duration of the entrance per unit, by and order of the units, fov, environment, floor,
+// fit, align). build(c, s) fills the scene s from the layer c: c is the resolved layer (its text,
+// font file, colours, material, sizes, the measured block w h bottom and counts lines words letters,
+// the framing distance d, stagger, dur, exit, pulse, aspect, fit, fov, seed, karaoke times), s
+// starts as a camera framing the block and the look's environment, and build sets s.camera,
+// s.environment, s.fog, s.tone, s.stagger, s.ground, s.ground_y, s.replace_text and pushes to
+// s.lights, s.post, s.children; s.text holds extra fields of the title's Text3D node, s.parts its
+// part materials, s.group fields of the group round it. text3d_scene(c) runs the preset and builds
+// the Scene3D; a document can call the presets' functions and edit a copy of one.
+
+let TAU = 6.283185307179586
+let T3_DIGITS = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+
+// The defaults every preset's look starts from.
+let LOOK = {
+    font: "Inter" weight: 900 background: #x0b0d12 color: #xf2f1ea accent: #xff5a36 material: @plastic
+    depth: 0.35 bevel: 0.025 bevel_type: @chamfer duration: 1.0 by: @letter order: @forward fov: 30
+    environment: @studio floor: false fit: 0 align: @center
+}
+
+// An entrance channel from `from` to `to` over `len` seconds from `t0`, eased; with an exit it goes
+// back to `from` after it (ease in cubic).
+let t3_enter_over = fn(c, from, to, ease, t0, len) {
+    if c.has_exit {
+        let x = max(c.exit, t0 + len)
+        return keys([[t0, from], [t0 + len, to, ease], [x, to], [x + clamp(len * 0.6, 0.25, 0.8), from, @ease_in_cubic]])
+    }
+    return keys([[t0, from], [t0 + len, to, ease]])
+}
+// Over the whole entrance.
+let t3_enter = fn(c, from, to, ease) { t3_enter_over(c, from, to, ease, 0.0, c.dur) }
+// Opacity 0 → 1 over the first `share` of the entrance (and out on exit).
+let t3_fade = fn(c, share) { t3_enter_over(c, 0, 1, @ease_out_quad, 0.0, max(c.dur * share, 0.05)) }
+// The framing distance for another field of view.
+let t3_dist = fn(c, fov) {
+    let tn = tan(fov * 0.008726646259971648)
+    return max(c.w / (c.fit * 2.0 * tn * c.aspect), c.h / (0.7 * 2.0 * tn)) + c.depth * 0.5
+}
+// A material by name: motion3d's presets plus neon (emissive tubes, pulsing on the beat with
+// `pulse`), holo (iridescent foil), soft (satin plastic), wire, flat (unlit) and glass (tinted
+// through its depth).
+let t3_material = fn(name, color, pulse) {
+    if name == "neon" {
+        let glow = if pulse > 0.0 { follow_music(@beat, 3.2, 3.2 + 4.0 * pulse) } else { 3.2 }
+        return MeshStandardMaterial{color: color emissive: color emissive_intensity: glow roughness: 0.35}
+    }
+    if name == "holo" { return MeshPhysicalMaterial{color: color metalness: 0.75 roughness: 0.18 iridescence: 1.0 clearcoat: 1.0 clearcoat_roughness: 0.05} }
+    if name == "wire" { return MeshBasicMaterial{color: color wireframe: true} }
+    if name == "flat" { return MeshBasicMaterial{color: color} }
+    if name == "soft" { return MeshPhysicalMaterial{color: color roughness: 0.55 sheen: 0.6 sheen_color: #ffffff clearcoat: 0.2} }
+    if name == "glass" { return MeshPhysicalMaterial{preset: @glass thickness: 1.0 attenuation_color: color} }
+    return MeshPhysicalMaterial{preset: name color: color}
+}
+let t3_rig = fn(s, preset, intensity) { s.lights.push(LightRig{preset: preset intensity: intensity target: vec3(0, 0, 0)}) }
+// Camera shake spikes at `times` (a short kick each).
+let t3_kicks = fn(times, amount) {
+    let points = [[0, 0]]
+    for t in times {
+        points.push([max(t - 0.01, 0.0), 0])
+        points.push([t + 0.02, amount, @ease_out_quad])
+        points.push([t + 0.3, 0, @ease_out_quad])
+    }
+    return keys(points)
+}
+// A side material of a colour and roughness (most presets' walls).
+let t3_side = fn(s, color, roughness) { s.parts.side_material = MeshStandardMaterial{color: color roughness: roughness} }
+// The neon face at `level` glow.
+let t3_neon_face = fn(color, level) { MeshStandardMaterial{color: color emissive: color emissive_intensity: level roughness: 0.35} }
+// A dark wall behind a sign, `z` back.
+let t3_wall = fn(c, s, color, z) {
+    s.children.push(Mesh{geometry: PlaneGeometry{width: c.w * 3.0 + 8.0 height: c.h * 3.0 + 6.0} position: vec3(0, 0, z) material: MeshStandardMaterial{color: color roughness: 0.9}})
+}
+// Emissive on/off flicker keys: dark, on at a, off at b, on at d.
+let t3_buzz = fn(color, a, b, d) { keys([[0, #000000], [a, color, @hold], [b, #000000, @hold], [d, color, @hold]]) }
+// The camera placed so the block's centre lands at (sx, sy) in -1..1 of the frame.
+let t3_place_block = fn(c, s, sx, sy) {
+    let hh = c.d * tan(c.fov * 0.008726646259971648)
+    let hw = hh * c.aspect
+    s.camera = Camera{position: vec3(0.0 - sx * hw, 0.0 - sy * hh, c.d) target: vec3(0.0 - sx * hw, 0.0 - sy * hh, 0) fov: c.fov}
+}
+// A colour as one exact number (r * 65536 + g * 256 + b, 8 bits each) for a ShaderMaterial's
+// `uniforms` (four numbers for now: uniform blocks of any size are compiler item C7), and back
+// in the shader: vec3(floor(v / 65536.0), modf(floor(v / 256.0), 256.0), modf(v, 256.0)) / 255.0.
+let t3_rgb24 = fn(c) { round(c.r * 255.0) * 65536.0 + round(c.g * 255.0) * 256.0 + round(c.b * 255.0) }
+// A worn ink look: the paper shows through the ink where noise thins it (uniforms: the ink, the
+// paper).
+let t3_ink_material = fn(ink, paper) {
+    ShaderMaterial{roughness: 0.95
+        uniforms: {ink: t3_rgb24(ink) paper: t3_rgb24(paper)}
+        // Speckle (a random value per fine cell) over broad blotches (crossed sines): the paper
+        // shows through where both are low.
+        surface: fn(p: vec3, n: vec3, uv: vec2, t: float) -> vec4 {
+            let ink = vec3(floor(self.u_custom.x / 65536.0), modf(floor(self.u_custom.x / 256.0), 256.0), modf(self.u_custom.x, 256.0)) / 255.0
+            let paper = vec3(floor(self.u_custom.y / 65536.0), modf(floor(self.u_custom.y / 256.0), 256.0), modf(self.u_custom.y, 256.0)) / 255.0
+            let g = fract(sin(dot(floor(p.xy * 60.0), vec2(12.9898, 78.233))) * 43758.5453)
+            let k = 0.5 + 0.25 * sin(p.x * 5.0 + sin(p.y * 5.0 * 0.7) * 2.0) + 0.25 * sin(p.y * 5.0 * 1.3 + 1.7)
+            let cover = smoothstep(0.18, 0.34, k * 0.6 + g * 0.4)
+            return vec4(mix(paper, ink, cover), 1.0)
+        }}
+}
+
+// The presets, by name.
+let text3d_presets = {
+    extrude_in: {
+        family: @reveal length: 4 after: "376_soft_plastic"
+        about: "flat letters pull out into chunky toy solids with a rubbery overshoot, from the middle outwards"
+        best: "playful product and app titles, kids and toy brands"
+        look: LOOK{background: #x2b2340 color: #xffc4dd accent: #xa9e8ff material: @plastic depth: 0.5 bevel: 0.03 bevel_type: @step order: @center duration: 0.9 floor: true environment: @softbox}
+        build: fn(c, s) {
+            t3_rig(s, @product, 1.0)
+            s.camera = Camera{position: t3_enter(c, vec3(c.w * 0.1, 0.9, c.d * 1.1), vec3(c.w * 0.04, 0.6, c.d), @ease_out_cubic) target: vec3(0, 0.1, 0) fov: c.fov}
+            s.text.each = {scale: t3_enter(c, vec3(1, 1, 0.02), vec3(1, 1, 1), @ease_out_back) position: t3_enter(c, vec3(0, 0, -0.3), vec3(0, 0, 0), @ease_out_cubic) opacity: t3_fade(c, 0.2)}
+            s.parts.bevel_material = t3_material("plastic", c.accent, c.pulse)
+        }
+    }
+    flip_cascade: {
+        family: @reveal length: 4 after: "318_letter_flip"
+        about: "thick slabs somersault into place one after another with a back-eased landing; cream faces, dark walls, a hot back"
+        best: "energetic openers and chapter cards"
+        look: LOOK{background: #x07060b color: #xfff0d4 accent: #xff5a3c material: @plastic depth: 0.5 bevel: 0.03 duration: 0.8}
+        build: fn(c, s) {
+            t3_rig(s, @three_point, 1.0)
+            s.environment = Environment{preset: @studio intensity: 0.6}
+            s.post.push(post.Bloom{strength: 0.45 threshold: 1.2})
+            s.parts.side_material = MeshStandardMaterial{color: #33245e roughness: 0.5}
+            s.parts.back_material = MeshStandardMaterial{color: c.accent roughness: 0.4}
+            s.parts.bevel_material = MeshStandardMaterial{color: c.accent roughness: 0.3}
+            s.text.each = {rotation: t3_enter(c, vec3(-180, 0, 0), vec3(0, 0, 0), @ease_out_back) opacity: t3_fade(c, 0.15)}
+        }
+    }
+    orbit_reveal: {
+        family: @title length: 5 after: "373_gold_ogee"
+        about: "the camera swings round from the side while the letters rise in; polished gold with an ogee moulding over a black mirror"
+        best: "luxury, fashion and premium product titles"
+        look: LOOK{font: "Playfair Display" background: #x0a0604 color: #xffb73d accent: #xfff0c8 material: @gold depth: 0.35 bevel: 0.03 bevel_type: @ogee duration: 1.4 floor: true}
+        build: fn(c, s) {
+            t3_rig(s, @dramatic, 1.1)
+            s.environment = Environment{preset: @studio intensity: 1.2 rotation: keys([0, -40], [4, 30, @ease_in_out_sine])}
+            let long = c.dur + c.stagger * 8.0
+            s.camera = Camera{orbit: true target: vec3(0, 0, 0) fov: c.fov
+                yaw: t3_enter_over(c, -65, 0, @ease_in_out_cubic, 0.0, long)
+                pitch: t3_enter_over(c, 16, 5, @ease_in_out_cubic, 0.0, long)
+                distance: t3_enter_over(c, c.d * 1.25, c.d, @ease_in_out_cubic, 0.0, long)}
+            s.post.push(post.Bloom{strength: 0.6 threshold: 0.9})
+            s.post.push(post.DepthOfField{focus: c.d aperture: 1.5})
+            s.text.each = {position: t3_enter(c, vec3(0, -0.35, 0), vec3(0, 0, 0), @ease_out_cubic) opacity: t3_fade(c, 0.5)}
+        }
+    }
+    shatter_assemble: {
+        family: @reveal length: 4 after: "410_facet_toss"
+        about: "every letter in shards flying in from all sides and spinning into one piece; deep slabs seen through a long lens"
+        best: "impact moments, sports, a logo that breaks in"
+        look: LOOK{font: "Anton" weight: 400 background: #xe9e4da color: #xff4b3e accent: #x1f8bff material: @plastic depth: 0.6 bevel: 0.02 by: @piece order: @random duration: 1.3 fov: 22 floor: true}
+        build: fn(c, s) {
+            t3_rig(s, @product, 1.0)
+            let back = c.d * 0.85
+            s.camera = Camera{position: vec3(back * 0.25, back * 0.4, back) target: vec3(0, 0, 0) fov: c.fov}
+            s.text.pieces = 7
+            s.parts.side_material = MeshStandardMaterial{color: c.accent roughness: 0.45}
+            s.parts.bevel_material = MeshStandardMaterial{color: #ffc21f roughness: 0.35}
+            // Quartic: fast, and its tail closes the seams within a frame or two of landing (an
+            // exponential tail leaves hairline cracks for longer).
+            s.text.spread = {position: t3_enter(c, vec3(c.w * 0.6 + 3.0, 3.5, 6.0), vec3(0, 0, 0), @ease_out_quart) rotation: t3_enter(c, vec3(360, 360, 180), vec3(0, 0, 0), @ease_out_quart)}
+            s.text.each = {opacity: t3_fade(c, 0.15)}
+        }
+    }
+    slab_stack: {
+        family: @reveal length: 4 after: "319_cascade_drop"
+        about: "heavy words (or lines) drop from above one by one, bounce, and flash on landing"
+        best: "two- or three-line manifesto punches"
+        look: LOOK{font: "Anton" weight: 400 background: #x040303 color: #xfff0cf accent: #xffd27a material: @plastic depth: 0.7 bevel: 0.02 by: @word order: @reverse duration: 1 floor: true}
+        build: fn(c, s) {
+            t3_rig(s, @product, 1.0)
+            s.camera = Camera{position: vec3(0, 0.35, c.d) target: vec3(0, 0.15, 0) fov: c.fov}
+            s.parts.side_material = MeshStandardMaterial{color: #4a2c1c roughness: 0.6}
+            s.text.each = {
+                position: t3_enter(c, vec3(0, 6.0 + c.h, 0), vec3(0, 0, 0), @ease_out_bounce)
+                rotation: t3_enter(c, vec3(0, 0, 12), vec3(0, 0, 0), @ease_out_bounce)
+                opacity: t3_fade(c, 0.05)
+                // A flash as it first lands (about 36% into the bounce).
+                emissive: keys([0, #000000], [c.dur * 0.33, #000000], [c.dur * 0.37, c.accent], [c.dur * 0.8, #000000, @ease_out_quad])
+            }
+        }
+    }
+    neon_sign: {
+        family: @material length: 4 after: "374_neon_tube"
+        about: "thin glowing tubes that buzz on letter by letter against a dark wall, with bloom"
+        best: "night-life, gaming, retro and music titles"
+        look: LOOK{weight: 500 background: #x05020a color: #xff3fa8 accent: #x7af4ff material: @neon depth: 0.06 bevel: 0.012 bevel_type: @round duration: 0.5 environment: @night}
+        build: fn(c, s) {
+            s.lights.push(AmbientLight{intensity: 0.15})
+            s.lights.push(PointLight{color: c.color intensity: 6 position: vec3(0, 0, 1.5) distance: c.w * 1.5 + 3.0})
+            s.environment = Environment{preset: @night intensity: 0.4}
+            s.post.push(post.Bloom{strength: 1.3 radius: 0.6 threshold: 0.6})
+            s.post.push(post.Vignette{amount: 0.35})
+            s.parts.side_material = MeshStandardMaterial{color: #1a0620 metalness: 0.6 roughness: 0.4}
+            s.parts.back_material = MeshStandardMaterial{color: #1a0620}
+            // The dark wall the tubes hang on.
+            s.children.push(Mesh{geometry: PlaneGeometry{width: c.w * 3.0 + 8.0 height: c.h * 3.0 + 6.0} position: vec3(0, 0, -0.25) material: MeshStandardMaterial{color: #120a16 roughness: 0.9}})
+            // The tubes buzz on: dark, a flash, off, on, a drop-out, on.
+            let a = c.dur
+            s.text.each = {opacity: t3_fade(c, 0.05) emissive: keys([0, #000000], [a * 0.1, c.color, @hold], [a * 0.25, #000000, @hold], [a * 0.45, c.color, @hold], [a * 0.7, #000000, @hold], [a * 0.8, c.color, @hold])}
+        }
+    }
+    chrome_title: {
+        family: @title length: 5 after: "338_chrome_text"
+        about: "a heavy chrome title with rolled edges rising out of a mirror floor while the studio light sweeps across it"
+        best: "hero titles, launches and trailers"
+        look: LOOK{background: #x05060a color: #xe9eef7 accent: #x7fd6ff material: @chrome depth: 0.45 bevel: 0.035 bevel_type: @round by: @whole duration: 1.6 floor: true}
+        build: fn(c, s) {
+            t3_rig(s, @rim, 1.0)
+            s.environment = Environment{preset: @studio intensity: 1.3 rotation: keys([0, -60], [c.dur * 2.5 + 2.0, 60, @ease_in_out_sine])}
+            s.camera = Camera{position: t3_enter(c, vec3(0, 0.1, c.d * 1.08), vec3(0, 0.35, c.d), @ease_out_cubic) target: vec3(0, 0.1, 0) fov: c.fov}
+            s.post.push(post.Bloom{strength: 0.4 threshold: 1.0})
+            s.parts.side_material = MeshPhysicalMaterial{preset: @chrome color: #3c4658}
+            s.text.each = {position: t3_enter(c, vec3(0, -0.3, -1.5), vec3(0, 0, 0), @ease_out_cubic) rotation: t3_enter(c, vec3(35, 0, 0), vec3(0, 0, 0), @ease_out_cubic) opacity: t3_fade(c, 0.3)}
+        }
+    }
+    wave_ripple: {
+        family: @loop length: 6 after: "313_wave_line"
+        about: "letters ride a travelling wave, bobbing and tilting with its slope"
+        best: "friendly beds behind talking heads, looping backgrounds"
+        look: LOOK{background: #x05060d color: #xffc84a accent: #x49e6ff material: @plastic depth: 0.35 duration: 0.5}
+        build: fn(c, s) {
+            t3_rig(s, @three_point, 1.0)
+            s.post.push(post.Bloom{strength: 0.35 threshold: 1.1})
+            s.parts.side_material = MeshStandardMaterial{color: #2a1450 roughness: 0.5}
+            s.parts.bevel_material = MeshStandardMaterial{color: c.accent roughness: 0.3}
+            let p = 1.4
+            s.text.each = {
+                position: repeat(keys([0, vec3(0, 0, 0)], [p * 0.5, vec3(0, 0.3, 0.15), @ease_in_out_sine], [p, vec3(0, 0, 0), @ease_in_out_sine]), p)
+                rotation: repeat(keys([0, vec3(0, 0, 0)], [p * 0.25, vec3(-16, 0, 0), @ease_in_out_sine], [p * 0.75, vec3(16, 0, 0), @ease_in_out_sine], [p, vec3(0, 0, 0), @ease_in_out_sine]), p)
+                opacity: t3_fade(c, 1.0)
+            }
+        }
+    }
+    fly_through: {
+        family: @space length: 5 after: "314_text_tunnel"
+        about: "the camera flies down a tunnel of spinning rings of the words and comes out on the title"
+        best: "intros and chapter transitions"
+        look: LOOK{background: #x03030a color: #xfff2c0 accent: #xff4fb0 material: @chrome depth: 0.3 duration: 3 by: @letter}
+        build: fn(c, s) {
+            t3_rig(s, @three_point, 0.8)
+            let rings = 4
+            let pitch = 7.0
+            // The rings stand between the camera's start and its final place.
+            let end = t3_dist(c, 50.0)
+            let start = end + pitch * (rings + 1.5)
+            let fly = c.dur
+            s.camera = Camera{position: t3_enter_over(c, vec3(0, 0, start), vec3(0, 0, end), @ease_in_out_cubic, 0.0, fly) target: t3_enter_over(c, vec3(0, 0, start - 10.0), vec3(0, 0, 0), @ease_in_out_cubic, 0.0, fly) fov: 50}
+            s.environment = Environment{preset: @studio intensity: 1.3}
+            s.fog = Fog{color: c.bg near: 6 far: start + 6.0}
+            s.post.push(post.Bloom{strength: 0.8 threshold: 0.8})
+            // Rings of the words round the flight line, each spinning its own way; the words repeat
+            // until they close the ring.
+            let size = 0.6
+            let radius = max(c.w * size, 3.0)
+            let repeats = max(floor((TAU * radius) / (size * (c.w + 0.8))), 1)
+            var ring_text = ""
+            for i in 0..repeats { ring_text = ring_text + c.one_line + " · " }
+            for k in 0..rings {
+                let dir = if k % 2 == 0 { 1.0 } else { -1.0 }
+                s.children.push(Group3D{position: vec3(0, 0, end + pitch * (k + 1.0)) rotation: spin(vec3(90, 0, 0), vec3(0, 20.0 * dir, 0)) children: [
+                    Text3D{text: ring_text font: c.font weight: c.weight size: size depth: 0.12 tracking: 0.05 path: CircleCurve{radius: radius} material: t3_material("neon", c.accent, c.pulse) by: @letter stagger: 0}
+                ]})
+            }
+            // The title comes on as the camera arrives.
+            s.text.each = {opacity: t3_enter_over(c, 0, 1, @ease_out_quad, fly * 0.55, fly * 0.3) position: t3_enter_over(c, vec3(0, 0, -2), vec3(0, 0, 0), @ease_out_cubic, fly * 0.5, fly * 0.5)}
+        }
+    }
+    text_on_path: {
+        family: @space length: 4 after: "333_letter_ring"
+        about: "the letters slide along a sweeping 3D curve, turning with it, and settle along its middle"
+        best: "journeys, timelines, taglines that travel"
+        look: LOOK{background: #x07071a color: #xff7a3d accent: #x39d7ff material: @plastic depth: 0.2 duration: 2 by: @whole floor: true}
+        build: fn(c, s) {
+            t3_rig(s, @product, 1.0)
+            let w = c.w
+            // An arc whose ends sweep away from the camera; the text settles on its middle.
+            let pts = [[-2.2 * w, -1.6 * w], [-1.1 * w, -0.25 * w], [0.0, 0.0], [1.1 * w, -0.25 * w], [2.2 * w, -1.6 * w]]
+            // Arc length of the curve (for the start that centres the text).
+            var len = 0.0
+            for i in 1..5 { len = len + sqrt(pow(pts[i][0] - pts[i - 1][0], 2.0) + pow(pts[i][1] - pts[i - 1][1], 2.0)) }
+            len = len * 1.02
+            let start = max(0.5 - w * 0.5 / len, 0.0)
+            s.text.path = CatmullRomCurve3{points: [vec3(pts[0][0], 0, pts[0][1]), vec3(pts[1][0], 0, pts[1][1]), vec3(0, 0, 0), vec3(pts[3][0], 0, pts[3][1]), vec3(pts[4][0], 0, pts[4][1])]}
+            s.text.path_start = start
+            s.text.path_offset = t3_enter_over(c, 0.0 - start * len, 0, @ease_out_cubic, 0.0, c.dur)
+            s.text.each = {opacity: t3_fade(c, 0.2)}
+            s.parts.side_material = MeshStandardMaterial{color: c.accent roughness: 0.4}
+            s.camera = Camera{position: vec3(0, c.d * 0.35, c.d * 0.95) target: vec3(0, 0, -0.3 * w) fov: c.fov}
+        }
+    }
+    split_slide: {
+        family: @reveal length: 4 after: "404_shear_poster"
+        about: "alternate words (or lines) slide in from opposite sides, turning flat as they arrive; a poster look"
+        best: "editorial and poster statements of two to four words"
+        look: LOOK{background: #xefe9dc color: #x151515 accent: #xd7261e material: @matte depth: 0.3 by: @word duration: 0.9 floor: true}
+        build: fn(c, s) {
+            t3_rig(s, @product, 1.0)
+            s.environment = Environment{preset: @softbox intensity: 0.8}
+            s.parts.side_material = MeshStandardMaterial{color: c.accent roughness: 0.5}
+            s.text.alternate = {position: t3_enter(c, vec3(c.w * 0.9 + 2.0, 0, 0), vec3(0, 0, 0), @ease_out_expo) rotation: t3_enter(c, vec3(0, -40, 0), vec3(0, 0, 0), @ease_out_expo)}
+            s.text.each = {opacity: t3_fade(c, 0.25)}
+        }
+    }
+    depth_parallax: {
+        family: @reveal length: 5 after: "405_letter_snap"
+        about: "words set at different depths while the camera trucks sideways, so they slide past each other; shallow focus"
+        best: "quiet, cinematic statements over a slow move"
+        look: LOOK{background: #x0a0b10 color: #xf2f1ea accent: #x39d5cf material: @matte depth: 0.25 by: @word duration: 1}
+        build: fn(c, s) {
+            t3_rig(s, @three_point, 1.0)
+            let whole = c.dur + c.stagger * c.words + 3.0
+            s.camera = Camera{position: keys([0, vec3(-c.w * 0.35, 0.25, c.d)], [whole, vec3(c.w * 0.35, 0.25, c.d), @ease_in_out_sine]) target: keys([0, vec3(-c.w * 0.08, 0, 0)], [whole, vec3(c.w * 0.08, 0, 0), @ease_in_out_sine]) fov: c.fov}
+            s.post.push(post.DepthOfField{focus: c.d aperture: 3})
+            s.parts.side_material = MeshStandardMaterial{color: c.accent roughness: 0.5}
+            s.text.alternate = {position: vec3(0, 0, 0.9)}
+            s.text.each = {position: t3_enter(c, vec3(0, -0.4, 0), vec3(0, 0, 0), @ease_out_cubic) opacity: t3_fade(c, 0.6)}
+        }
+    }
+    glass_slab: {
+        family: @material length: 4 after: "375_glass_slab"
+        about: "thick glass letters with cove edges turn to face the camera over moving light bars that refract through them"
+        best: "tech and product titles over light or video"
+        look: LOOK{background: #x060a10 color: #x9fd8ff accent: #x9ff6ff material: @glass depth: 0.55 bevel: 0.04 bevel_type: @cove duration: 1.2 floor: true}
+        build: fn(c, s) {
+            t3_rig(s, @rim, 1.0)
+            s.environment = Environment{preset: @studio intensity: 1.2 rotation: spin(-30, 12)}
+            s.post.push(post.Bloom{strength: 0.55 threshold: 1.0})
+            // A black glass floor: only the bars and the letters show in it.
+            s.ground = {material: MeshStandardMaterial{color: #020305 roughness: 0.2 env_intensity: 0.05} reflectivity: 0.7 reflection_blur: 0.12}
+            s.camera = Camera{position: t3_enter(c, vec3(c.w * 0.18, 0.9, c.d * 1.05), vec3(c.w * 0.1, 0.55, c.d), @ease_out_cubic) target: vec3(0, 0.05, 0) fov: c.fov}
+            // Thick glass, as deep as the letters and tinted by the colour through its thickness, so
+            // the bars behind bend in it.
+            s.parts.side_material = MeshPhysicalMaterial{preset: @glass thickness: c.depth * 2.0 attenuation_color: c.color}
+            // A dark back wall with thin light bars drifting across it: what the glass refracts.
+            let span = c.w * 2.2 + 6.0
+            s.children.push(Mesh{geometry: PlaneGeometry{width: span * 1.6 height: c.h * 4.0 + 8.0} position: vec3(0, 0, -2.6) material: MeshStandardMaterial{color: #06080c roughness: 0.9}})
+            let bars = clamp(round(span / 0.9), 6, 40)
+            for k in 0..bars {
+                let x = (k / (bars - 1.0) - 0.5) * span
+                let col = if k % 3 == 0 { #ff4fb0 } else { c.accent }
+                s.children.push(Mesh{geometry: BoxGeometry{width: 0.07 height: c.h * 3.5 + 6.0 depth: 0.02} position: keys([0, vec3(x - 0.9, 0, -2.5)], [10, vec3(x + 0.9, 0, -2.5)]) rotation: vec3(0, 0, 14) material: MeshBasicMaterial{color: col}})
+            }
+            s.text.each = {rotation: t3_enter(c, vec3(0, 75, 0), vec3(0, 0, 0), @ease_out_cubic) opacity: t3_fade(c, 0.25)}
+        }
+    }
+    puffy_pop: {
+        family: @material length: 3 after: "378_puffy_pop"
+        about: "fat inflatable letters pop in on a spring from the middle and breathe on the beat"
+        best: "playful social posts and stickers"
+        look: LOOK{background: #x1b0b2e color: #xff5fb1 accent: #xffd35c material: @plastic depth: 0.5 bevel: 0.05 bevel_type: @round order: @center duration: 0.9 floor: true}
+        build: fn(c, s) {
+            t3_rig(s, @product, 1.0)
+            s.environment = Environment{preset: @softbox intensity: 1.0}
+            s.text.each = {scale: t3_enter(c, vec3(0.01, 0.01, 0.01), vec3(1, 1, 1), spring(180, 11)) opacity: t3_fade(c, 0.1)}
+            s.parts.bevel_material = t3_material("plastic", c.color, 0.0)
+        }
+    }
+    holo_foil: {
+        family: @loop length: 6 after: "377_holo_foil"
+        about: "letters stamped in holographic foil tilt on a slow wave while the light rolls the spectrum across them"
+        best: "premium loops, collectibles, fashion beds"
+        look: LOOK{background: #x07070b color: #xe8e8ff accent: #xffffff material: @holo depth: 0.3 bevel: 0.03 duration: 0.8}
+        build: fn(c, s) {
+            t3_rig(s, @three_point, 1.0)
+            s.environment = Environment{preset: @studio intensity: 1.5 rotation: spin(0, 40)}
+            s.post.push(post.Bloom{strength: 0.5 threshold: 1.0})
+            let p = 2.4
+            s.text.each = {
+                rotation: repeat(keys([0, vec3(0, -18, 0)], [p * 0.5, vec3(8, 18, 0), @ease_in_out_sine], [p, vec3(0, -18, 0), @ease_in_out_sine]), p)
+                opacity: t3_fade(c, 0.6)
+                position: t3_enter(c, vec3(0, 0, -1), vec3(0, 0, 0), @ease_out_cubic)
+            }
+        }
+    }
+    letter_snap: {
+        family: @reveal length: 3 after: "405_letter_snap"
+        about: "each letter shoots in out of the depth, stretched wide and slanted, and snaps flat into place"
+        best: "fast cuts, trailers and promos"
+        look: LOOK{background: #x0a0b10 color: #xf2f1ea accent: #x39d5cf material: @matte depth: 0.12 bevel: 0 duration: 0.55}
+        build: fn(c, s) {
+            t3_rig(s, @three_point, 1.0)
+            s.parts.side_material = MeshStandardMaterial{color: c.accent roughness: 0.4}
+            s.text.each = {position: t3_enter(c, vec3(0, 0, c.d * 0.35), vec3(0, 0, 0), @ease_out_expo) scale: t3_enter(c, vec3(4, 1, 1), vec3(1, 1, 1), @ease_out_back) opacity: t3_fade(c, 0.15)}
+            s.text.alternate = {rotation: t3_enter(c, vec3(0, 0, 25), vec3(0, 0, 0), @ease_out_back)}
+        }
+    }
+    stand_up: {
+        family: @reveal length: 4 after: "405_letter_snap"
+        about: "letters lie flat like dominoes and stand up one after another with a springy overshoot"
+        best: "upbeat openers and single-word punches"
+        look: LOOK{font: "Anton" weight: 400 background: #x101820 color: #xffd23f accent: #x2a3a4a material: @plastic depth: 0.4 floor: true duration: 0.8}
+        build: fn(c, s) {
+            t3_rig(s, @product, 1.0)
+            s.parts.side_material = MeshStandardMaterial{color: c.accent roughness: 0.5}
+            s.text.each = {rotation: t3_enter(c, vec3(-90, 0, 0), vec3(0, 0, 0), @ease_out_back) opacity: t3_fade(c, 0.1)}
+            s.camera = Camera{position: vec3(0, 0.6, c.d) target: vec3(0, 0, 0) fov: c.fov}
+        }
+    }
+    rush_in: {
+        family: @reveal length: 3 after: "405_letter_snap"
+        about: "letters rush in from behind the camera, huge and fast, and slam into their places"
+        best: "trailers, sport and hype edits"
+        look: LOOK{background: #x08080c color: #xffffff accent: #xff3b30 material: @matte depth: 0.3 duration: 0.6}
+        build: fn(c, s) {
+            t3_rig(s, @three_point, 1.0)
+            s.parts.side_material = MeshStandardMaterial{color: c.accent roughness: 0.4}
+            s.text.each = {position: t3_enter(c, vec3(0, 0, c.d * 0.85), vec3(0, 0, 0), @ease_out_expo) scale: t3_enter(c, vec3(2.5, 2.5, 2.5), vec3(1, 1, 1), @ease_out_expo) opacity: t3_fade(c, 0.1)}
+            s.stagger = 0.06
+        }
+    }
+    word_punch: {
+        family: @reveal length: 4 after: "337_flash_word"
+        about: "each word punches in big and settles, the camera kicking once per word"
+        best: "voice-synced statements, one beat per word"
+        look: LOOK{background: #x0b0b0f color: #xf4f1e8 accent: #xff5a36 material: @plastic depth: 0.35 by: @word duration: 0.45}
+        build: fn(c, s) {
+            t3_rig(s, @three_point, 1.0)
+            s.parts.side_material = MeshStandardMaterial{color: c.accent roughness: 0.45}
+            s.text.each = {scale: t3_enter(c, vec3(2.2, 2.2, 2.2), vec3(1, 1, 1), @ease_out_expo) opacity: t3_fade(c, 0.08)}
+            let times = []
+            for i in 0..max(c.words, 1) { times.push(i * c.stagger + 0.05) }
+            s.camera = Camera{position: vec3(0, 0.1, c.d) target: vec3(0, 0, 0) fov: c.fov shake: t3_kicks(times, 0.05) shake_frequency: 18}
+        }
+    }
+    unfold: {
+        family: @reveal length: 4 after: "404_shear_poster"
+        about: "words swing open from edge-on like pages, one after another"
+        best: "editorial openers, quotes, calm reveals"
+        look: LOOK{font: "Playfair Display" background: #x14110f color: #xf2e6d0 accent: #x8a5a3c material: @ceramic depth: 0.2 by: @word duration: 1}
+        build: fn(c, s) {
+            t3_rig(s, @product, 1.0)
+            s.environment = Environment{preset: @softbox intensity: 0.9}
+            s.parts.side_material = MeshStandardMaterial{color: c.accent roughness: 0.6}
+            s.text.each = {rotation: t3_enter(c, vec3(0, 90, 0), vec3(0, 0, 0), @ease_out_cubic) opacity: t3_fade(c, 0.4)}
+        }
+    }
+    spin_loop: {
+        family: @loop length: 8 after: "316_chrome_round"
+        about: "every letter turns a full circle on its own clock, a wave of spins that loops every 4 s"
+        best: "looping beds, waiting screens, music visuals"
+        look: LOOK{background: #x05070d color: #xe8edf5 accent: #x7fd6ff material: @chrome depth: 0.35 bevel: 0.03 bevel_type: @round duration: 0.6}
+        build: fn(c, s) {
+            t3_rig(s, @rim, 1.0)
+            s.post.push(post.Bloom{strength: 0.4 threshold: 1.0})
+            s.parts.side_material = MeshPhysicalMaterial{preset: @chrome color: #3c4658}
+            // One turn per letter every 4 s; 360° looks like 0°, so it loops.
+            s.text.each = {rotation: repeat(keys([0, vec3(0, 0, 0)], [1.2, vec3(0, 360, 0), @ease_in_out_cubic], [4, vec3(0, 360, 0)]), 4) opacity: t3_fade(c, 0.6)}
+        }
+    }
+    float_drift: {
+        family: @loop length: 10 after: "376_soft_plastic"
+        about: "soft letters float and bob on slow sine waves while the view drifts"
+        best: "ambient beds, wellness, lo-fi backgrounds"
+        look: LOOK{background: #x1d2433 color: #xf6d6e2 accent: #xa9d8ff material: @soft depth: 0.4 bevel: 0.04 bevel_type: @round duration: 1.2 environment: @softbox}
+        build: fn(c, s) {
+            t3_rig(s, @product, 0.9)
+            s.text.each = {
+                position: repeat(keys([0, vec3(0, 0, 0)], [1.6, vec3(0, 0.18, 0.1), @ease_in_out_sine], [3.2, vec3(0, 0, 0), @ease_in_out_sine]), 3.2)
+                rotation: repeat(keys([0, vec3(0, 0, 0)], [2.05, vec3(4, -6, 3), @ease_in_out_sine], [4.1, vec3(0, 0, 0), @ease_in_out_sine]), 4.1)
+                opacity: t3_fade(c, 1.0)
+            }
+            s.group.rotation = pingpong(tween(vec3(0, -7, 0), vec3(0, 7, 0), 0, 6, @ease_in_out_sine), 6)
+            s.stagger = 0.37
+        }
+    }
+    beat_bounce: {
+        family: @loop length: 8 after: "313_wave_line"
+        about: "letters hop and glow on every beat of the music"
+        best: "music videos and beat-synced beds (needs a music track)"
+        look: LOOK{background: #x0a0614 color: #xff4fa0 accent: #x49e6ff material: @plastic depth: 0.35 duration: 0.5}
+        build: fn(c, s) {
+            t3_rig(s, @three_point, 1.0)
+            s.post.push(post.Bloom{strength: 0.7 threshold: 0.9})
+            s.parts.side_material = MeshStandardMaterial{color: c.accent roughness: 0.4}
+            // Hop and glow on the beat (music(@beat) is 1 on each beat, decaying).
+            s.text.each = {position: follow_music(@beat, vec3(0, 0, 0), vec3(0, 0.3, 0)) emissive: follow_music(@beat, #000000, c.color) opacity: t3_fade(c, 0.5)}
+        }
+    }
+    end_card: {
+        family: @title length: 5 after: "342_title_card"
+        about: "a clean title rises a little and holds while the camera pushes in and a light sweeps across"
+        best: "end cards, wordmarks and calls to action (hold it 2 s or more)"
+        look: LOOK{background: #x0c0e12 color: #xf2f1ea accent: #x3a3f4a material: @ceramic depth: 0.25 bevel: 0.02 bevel_type: @round duration: 0.9 by: @whole floor: true}
+        build: fn(c, s) {
+            t3_rig(s, @product, 1.0)
+            s.environment = Environment{preset: @studio intensity: 0.9 rotation: keys([0, -50], [5, 40, @ease_in_out_sine])}
+            s.camera = Camera{position: keys([0, vec3(0, 0.25, c.d * 1.12)], [5, vec3(0, 0.2, c.d), @ease_out_cubic]) target: vec3(0, 0, 0) fov: c.fov}
+            s.parts.side_material = MeshStandardMaterial{color: c.accent roughness: 0.6}
+            s.text.each = {position: t3_enter(c, vec3(0, -0.25, 0), vec3(0, 0, 0), @ease_out_cubic) opacity: t3_fade(c, 0.8)}
+        }
+    }
+    monument: {
+        family: @title length: 6 after: "338_chrome_text"
+        about: "huge stone letters seen from below through haze with dust in the light"
+        best: "epic trailers, history, documentary titles"
+        look: LOOK{font: "Anton" weight: 400 background: #x1a1714 color: #xb9ad9a accent: #xffd9a0 material: @matte depth: 1 bevel: 0.02 duration: 2 by: @whole floor: true fov: 40}
+        build: fn(c, s) {
+            t3_rig(s, @dramatic, 1.2)
+            s.environment = Environment{preset: @overcast intensity: 0.6}
+            s.fog = Fog{color: c.bg near: c.d * 0.6 far: c.d * 3.0}
+            s.camera = Camera{position: keys([0, vec3(-c.w * 0.06, c.bottom + 0.15, c.d * 1.05)], [6, vec3(c.w * 0.06, c.bottom + 0.1, c.d * 0.98), @ease_in_out_sine]) target: vec3(0, c.h * 0.25, 0) fov: c.fov}
+            // Dust hanging in the light.
+            s.children.push(Points{layout: CubeLayout{count: 500 size: vec3(c.w * 1.6, c.h * 2.5, c.d * 0.8) seed: 7} size: 0.03 color: c.accent opacity: 0.45 position: keys([0, vec3(0, 0.2, c.d * 0.2)], [6, vec3(0.3, 0.45, c.d * 0.2)])})
+            s.text.each = {position: t3_enter(c, vec3(0, -0.4, 0), vec3(0, 0, 0), @ease_out_cubic) opacity: t3_fade(c, 0.6)}
+        }
+    }
+    cinematic_serif: {
+        family: @title length: 6 after: "342_title_card"
+        about: "a fine serif title emerges from fog while focus pulls onto it and the camera drifts"
+        best: "film titles, drama, literary quotes"
+        look: LOOK{font: "Cormorant Garamond" weight: 700 background: #x0b0d10 color: #xe9dfc8 accent: #x6b5a44 material: @gold depth: 0.12 bevel: 0.012 bevel_type: @round duration: 2.2 by: @word}
+        build: fn(c, s) {
+            t3_rig(s, @rim, 0.9)
+            s.fog = Fog{color: c.bg near: c.d * 0.7 far: c.d * 2.2}
+            s.camera = Camera{position: keys([0, vec3(-0.3, 0.12, c.d * 1.05)], [6, vec3(0.3, 0.05, c.d), @ease_in_out_sine]) target: vec3(0, 0, 0) fov: c.fov}
+            s.post.push(post.DepthOfField{focus: keys([0, c.d * 0.5], [2.5, c.d, @ease_in_out_cubic]) aperture: 3})
+            s.post.push(post.Bloom{strength: 0.35 threshold: 1.0})
+            s.post.push(post.Vignette{amount: 0.4})
+            s.text.each = {position: t3_enter(c, vec3(0, 0, -1.2), vec3(0, 0, 0), @ease_out_cubic) opacity: t3_fade(c, 1.0)}
+            s.stagger = 0.45
+        }
+    }
+    lower_third_slab: {
+        family: @lower_third length: 5 after: "342_title_card"
+        about: "a name on an accent slab that slides in bottom left, the letters turning to face the camera"
+        best: "speaker names, locations, captions"
+        look: LOOK{background: #x000000 color: #xffffff accent: #xff5a36 material: @matte depth: 0.15 bevel: 0 duration: 0.6 fit: 0.34 align: @left}
+        build: fn(c, s) {
+            t3_rig(s, @product, 1.0)
+            t3_place_block(c, s, -0.86 + c.fit, -0.62)
+            let sw = c.w + 0.9
+            let sh = c.h + 0.55
+            s.children.push(Mesh{geometry: BoxGeometry{width: sw height: sh depth: 0.12} position: vec3(-sw * 0.5, 0, -c.depth * 0.5 - 0.08) pivot: vec3(-sw * 0.5, 0, 0) scale: t3_enter(c, vec3(0.001, 1, 1), vec3(1, 1, 1), @ease_out_expo) material: MeshStandardMaterial{color: c.accent roughness: 0.5}})
+            s.text.each = {
+                rotation: t3_enter_over(c, vec3(0, -70, 0), vec3(0, 0, 0), @ease_out_cubic, 0.15, c.dur)
+                position: t3_enter_over(c, vec3(-0.5, 0, 0), vec3(0, 0, 0), @ease_out_cubic, 0.15, c.dur)
+                opacity: t3_enter_over(c, 0, 1, @ease_out_quad, 0.15, c.dur * 0.4)
+            }
+        }
+    }
+    lower_third_neon: {
+        family: @lower_third length: 5 after: "374_neon_tube"
+        about: "a neon name buzzing on bottom left with a thin glowing underline"
+        best: "gaming, music and night-life captions"
+        look: LOOK{weight: 500 background: #x000000 color: #x3cf4ff accent: #xff2fb4 material: @neon depth: 0.05 bevel: 0 duration: 0.4 fit: 0.3 align: @left environment: @night}
+        build: fn(c, s) {
+            s.lights.push(AmbientLight{intensity: 0.2})
+            s.post.push(post.Bloom{strength: 1.1 radius: 0.5 threshold: 0.6})
+            t3_place_block(c, s, -0.86 + c.fit, -0.62)
+            let bw = c.w + 0.4
+            s.children.push(Mesh{geometry: BoxGeometry{width: bw height: 0.05 depth: 0.05} position: vec3(-bw * 0.5, -c.h * 0.5 - 0.2, 0) pivot: vec3(-bw * 0.5, 0, 0) scale: t3_enter(c, vec3(0.001, 1, 1), vec3(1, 1, 1), @ease_out_expo) material: t3_material("neon", c.accent, c.pulse)})
+            let a = c.dur
+            s.text.each = {opacity: t3_fade(c, 0.05) emissive: t3_buzz(c.color, a * 0.2, a * 0.4, a * 0.7)}
+        }
+    }
+    counter_roll: {
+        family: @number length: 4 after: "340_clock_flip"
+        about: "digits roll into place like an odometer, right to left, in polished gold"
+        best: "stats, prices, milestones (text: \"26.4K\" or in(@value_text))"
+        look: LOOK{font: "Anton" weight: 400 background: #x0a0806 color: #xffc24a accent: #xfff0c8 material: @gold depth: 0.4 bevel: 0.03 bevel_type: @round order: @reverse duration: 1.2 floor: true}
+        build: fn(c, s) {
+            t3_rig(s, @dramatic, 1.1)
+            s.post.push(post.Bloom{strength: 0.55 threshold: 0.9})
+            s.camera = Camera{position: vec3(0, 0.25, c.d) target: vec3(0, 0.05, 0) fov: c.fov}
+            s.text.each = {rotation: t3_enter(c, vec3(-720, 0, 0), vec3(0, 0, 0), @ease_out_cubic) opacity: t3_fade(c, 0.15)}
+            s.stagger = 0.12
+        }
+    }
+    number_slam: {
+        family: @number length: 3 after: "344_pow_burst"
+        about: "the whole figure slams down from above, bounces and shakes the camera"
+        best: "the one big number of a video"
+        look: LOOK{font: "Anton" weight: 400 background: #x120404 color: #xff3b30 accent: #xffd400 material: @plastic depth: 0.6 bevel: 0.03 by: @whole duration: 0.9 floor: true}
+        build: fn(c, s) {
+            t3_rig(s, @product, 1.0)
+            s.parts.side_material = MeshStandardMaterial{color: c.accent roughness: 0.4}
+            s.camera = Camera{position: vec3(0, 0.3, c.d) target: vec3(0, 0.1, 0) fov: c.fov shake: t3_kicks([c.dur * 0.36], 0.12) shake_frequency: 20}
+            s.text.each = {position: t3_enter(c, vec3(0, 6.0 + c.h, 0), vec3(0, 0, 0), @ease_out_bounce) opacity: t3_fade(c, 0.05)}
+        }
+    }
+    counter_flip: {
+        family: @number length: 4 after: "340_clock_flip"
+        about: "split-flap digits flip over several times and land, like a departures board"
+        best: "dates, times, scores, countdown cards"
+        look: LOOK{font: "JetBrains Mono" weight: 700 background: #x101010 color: #xf2f2f2 accent: #x1c1c1c material: @plastic depth: 0.25 bevel: 0.02 duration: 1}
+        build: fn(c, s) {
+            t3_rig(s, @three_point, 1.0)
+            s.parts.side_material = MeshStandardMaterial{color: c.accent roughness: 0.5}
+            s.parts.back_material = MeshStandardMaterial{color: #ffcc00 roughness: 0.4}
+            let d = c.dur
+            s.text.each = {rotation: keys([0, vec3(-540, 0, 0)], [d * 0.3, vec3(-360, 0, 0)], [d * 0.6, vec3(-180, 0, 0)], [d, vec3(0, 0, 0), @ease_out_back]) opacity: t3_fade(c, 0.1)}
+            s.stagger = 0.1
+        }
+    }
+    ring_spin: {
+        family: @space length: 8 after: "333_letter_ring"
+        about: "the words bent round a slowly turning cylinder, seen from a little above"
+        best: "looping titles, brand rings, global/360 themes"
+        look: LOOK{background: #x07071a color: #xff7a3d accent: #x39d7ff material: @plastic depth: 0.18 duration: 0.8}
+        build: fn(c, s) {
+            t3_rig(s, @product, 1.0)
+            let r = max(c.w / TAU * 1.05, 0.8)
+            s.text.layout = @ring
+            s.group.rotation = spin(vec3(0, 18, 0))
+            s.camera = Camera{position: vec3(0, r * 0.9 + 0.6, r * 3.0 + 2.5) target: vec3(0, 0, 0) fov: c.fov}
+            s.parts.side_material = MeshStandardMaterial{color: c.accent roughness: 0.4}
+            s.text.each = {opacity: t3_fade(c, 0.5) position: t3_enter(c, vec3(0, 0.6, 0), vec3(0, 0, 0), @ease_out_cubic)}
+        }
+    }
+    helix_climb: {
+        family: @space length: 8 after: "322_coil_spring"
+        about: "the text wound on a coil the camera glides down while it turns"
+        best: "long lines, lyrics, scrolling statements"
+        look: LOOK{background: #x0a0714 color: #xffb347 accent: #xff3f7a material: @car_paint depth: 0.15 duration: 0.6}
+        build: fn(c, s) {
+            t3_rig(s, @three_point, 1.0)
+            let lines = max(c.lines, 1)
+            let len = c.w * lines + 0.5 * (lines - 1.0)
+            // A wider coil than the kinetic kit's, so neighbouring turns stay apart.
+            let r = max(len / (2.0 * TAU), 2.2)
+            let height = len / (TAU * r) * 2.2
+            s.text.layout = @helix
+            s.text.layout_radius = r
+            s.text.layout_pitch = 2.2
+            s.group.rotation = spin(vec3(0, 14, 0))
+            let dist = r * 3.2 + 3.0
+            s.camera = Camera{position: keys([0, vec3(0, height * 0.5 + 1.0, dist)], [8, vec3(0, -height * 0.5 - 0.5, dist), @ease_in_out_sine]) target: keys([0, vec3(0, height * 0.5, 0)], [8, vec3(0, -height * 0.5, 0), @ease_in_out_sine]) fov: 40}
+            s.text.each = {opacity: t3_fade(c, 0.5)}
+            s.stagger = 0.03
+        }
+    }
+    grid_field: {
+        family: @space length: 5 after: "323_letter_field"
+        about: "letters pop up on a floor grid from the centre out while the camera tilts down over the field"
+        best: "word lists, tags, keyword clouds"
+        look: LOOK{font: "Anton" weight: 400 background: #x0d1117 color: #x58a6ff accent: #x1f2937 material: @plastic depth: 0.2 order: @distance duration: 0.7 floor: true}
+        build: fn(c, s) {
+            t3_rig(s, @product, 1.0)
+            let field = ceil(sqrt(max(c.letters, 1))) * 1.5
+            s.text.layout = @grid
+            s.ground_y = -c.depth * 0.5 - 0.01
+            s.camera = Camera{position: keys([0, vec3(0, field * 1.5 + 2.0, 0.01)], [3, vec3(0, field * 0.75 + 1.0, field * 1.05 + 1.0), @ease_in_out_cubic]) target: vec3(0, 0, 0) fov: c.fov + 10.0}
+            s.parts.side_material = MeshStandardMaterial{color: c.accent roughness: 0.5}
+            s.text.each = {scale: t3_enter(c, vec3(0.01, 0.01, 0.01), vec3(1, 1, 1), @ease_out_back) opacity: t3_fade(c, 0.1)}
+            s.stagger = 0.06
+        }
+    }
+    tunnel_dive: {
+        family: @space length: 6 after: "314_text_tunnel"
+        about: "each word on its own ring down a tunnel the camera dives through"
+        best: "lyrics and fast word sequences, intros"
+        look: LOOK{font: "Anton" weight: 400 background: #x03030a color: #xff4fb0 accent: #xfff2c0 material: @neon depth: 0.12 duration: 0.5}
+        build: fn(c, s) {
+            t3_rig(s, @three_point, 0.6)
+            s.text.layout = @tunnel
+            let words = max(c.words, 1)
+            let end = 0.0 - (words - 1.0) * 4.0
+            let at = words * 0.9 + 1.5
+            s.camera = Camera{position: keys([0, vec3(0, 0, 6)], [at, vec3(0, 0, end + 5.0), @ease_in_out_cubic]) target: keys([0, vec3(0, 0, 0)], [at, vec3(0, 0, end - 1.0), @ease_in_out_cubic]) fov: 60}
+            s.fog = Fog{color: c.bg near: 4 far: 18}
+            s.post.push(post.Bloom{strength: 1.0 threshold: 0.7})
+            s.text.each = {opacity: t3_fade(c, 0.5)}
+            s.stagger = 0.05
+        }
+    }
+    ice: {
+        family: @material length: 4 after: "375_glass_slab"
+        about: "frosted ice letters with cold rims, frost shards settling onto them"
+        best: "winter, cold drinks, calm tech"
+        look: LOOK{background: #x9fb4c8 color: #xe6f6ff accent: #x7fc8ff material: @frosted_glass depth: 0.45 bevel: 0.04 bevel_type: @round duration: 1.2 environment: @overcast floor: true}
+        build: fn(c, s) {
+            t3_rig(s, @product, 1.1)
+            s.environment = Environment{preset: @softbox intensity: 1.5}
+            s.post.push(post.Bloom{strength: 0.5 threshold: 1.0})
+            s.ground = {material: MeshStandardMaterial{color: c.bg roughness: 0.15 env_intensity: 0.2} reflectivity: 0.6 reflection_blur: 0.2}
+            s.text.particles = 700
+            s.text.particle_size = 0.012
+            s.text.particle_spread = t3_enter_over(c, vec3(2.5, 2.5, 2.5), vec3(0, 0, 0), @ease_out_cubic, 0.0, c.dur * 1.2)
+            s.text.particle_opacity = keys([0, 0], [0.3, 1], [c.dur * 1.4, 1], [c.dur * 1.4 + 0.8, 0])
+            s.text.particle_stagger = 0.4
+            s.text.particle_material = MeshBasicMaterial{color: #ffffff}
+            s.text.each = {scale: t3_enter(c, vec3(0.92, 0.92, 0.92), vec3(1, 1, 1), @ease_out_cubic) opacity: t3_fade(c, 0.6)}
+        }
+    }
+    gold_foil: {
+        family: @material length: 4 after: "373_gold_ogee"
+        about: "brushed gold-foil letters with a stamped ogee edge catching a moving light"
+        best: "awards, luxury, celebrations"
+        look: LOOK{font: "Playfair Display" background: #x120d06 color: #xd9a441 accent: #x6b4a14 material: @brushed_metal depth: 0.2 bevel: 0.025 bevel_type: @ogee duration: 1.2 floor: true}
+        build: fn(c, s) {
+            t3_rig(s, @dramatic, 1.1)
+            s.environment = Environment{preset: @studio intensity: 1.3 rotation: keys([0, -70], [5, 50, @ease_in_out_sine])}
+            s.post.push(post.Bloom{strength: 0.6 threshold: 0.9})
+            s.parts.bevel_material = MeshPhysicalMaterial{preset: @gold color: c.color}
+            s.parts.side_material = MeshPhysicalMaterial{preset: @gold color: c.accent}
+            s.text.each = {rotation: t3_enter(c, vec3(0, -40, 0), vec3(0, 0, 0), @ease_out_cubic) opacity: t3_fade(c, 0.4)}
+        }
+    }
+    wireframe: {
+        family: @material length: 4 after: "377_holo_foil"
+        about: "glowing wireframe letters drawn as their triangle mesh, turning in from the side"
+        best: "tech, data, sci-fi and HUD looks"
+        look: LOOK{background: #x020409 color: #x39ffb0 accent: #x0a3a2a material: @wire depth: 0.35 duration: 1}
+        build: fn(c, s) {
+            s.lights.push(AmbientLight{intensity: 0.3})
+            s.post.push(post.Bloom{strength: 1.2 radius: 0.5 threshold: 0.5})
+            s.text.each = {rotation: t3_enter(c, vec3(0, -90, 0), vec3(0, 0, 0), @ease_out_cubic) opacity: t3_fade(c, 0.3)}
+            s.group.rotation = pingpong(tween(vec3(0, -12, 0), vec3(0, 12, 0), 0, 5, @ease_in_out_sine), 5)
+        }
+    }
+    voxel_build: {
+        family: @material length: 4 after: "370_voxel_burst"
+        about: "letters built from little cubes that pop in, in a random order"
+        best: "games, pixel and retro looks, 'building' metaphors"
+        look: LOOK{font: "Anton" weight: 400 background: #x14121c color: #x6ee7b7 accent: #x1e293b material: @plastic depth: 0.3 by: @piece order: @random duration: 0.35 floor: true}
+        build: fn(c, s) {
+            t3_rig(s, @product, 1.0)
+            s.text.voxels = 12
+            s.text.voxel_layers = 2
+            s.text.each = {scale: t3_enter(c, vec3(0.01, 0.01, 0.01), vec3(1, 1, 1), @ease_out_back)}
+            // About 60 cubes a letter, all in within ~1.2 s.
+            s.stagger = 1.2 / (max(c.letters, 1) * 60.0)
+        }
+    }
+    clay: {
+        family: @material length: 4 after: "376_soft_plastic"
+        about: "soft matte clay letters, rounded and squashy, that drop in and squash on landing"
+        best: "friendly explainers, kids, stop-motion feel"
+        look: LOOK{background: #xf1e6d8 color: #xe07a5f accent: #x3d405b material: @matte depth: 0.45 bevel: 0.06 bevel_type: @round duration: 0.8 floor: true environment: @softbox}
+        build: fn(c, s) {
+            t3_rig(s, @product, 1.0)
+            let d = c.dur
+            s.text.each = {
+                position: t3_enter(c, vec3(0, 3, 0), vec3(0, 0, 0), @ease_out_bounce)
+                scale: keys([0, vec3(1, 1, 1)], [d * 0.3, vec3(1, 1, 1)], [d * 0.38, vec3(1.25, 0.7, 1.1), @ease_out_quad], [d * 0.6, vec3(0.95, 1.08, 1), @ease_in_out_sine], [d * 0.85, vec3(1, 1, 1), @ease_in_out_sine])
+                opacity: t3_fade(c, 0.1)
+            }
+        }
+    }
+    particle_form: {
+        family: @particle length: 5 after: "363_particle_dissolve"
+        about: "a cloud of glowing particles streams in and condenses into the letters, which then solidify"
+        best: "magical reveals, brand logos, 'coming together' moments"
+        look: LOOK{background: #x05040c color: #xfff2c0 accent: #xffb347 material: @gold depth: 0.25 bevel: 0.02 duration: 1}
+        build: fn(c, s) {
+            t3_rig(s, @dramatic, 1.0)
+            s.post.push(post.Bloom{strength: 0.9 threshold: 0.7})
+            let fly = c.dur * 1.6
+            s.text.particles = 2500
+            s.text.particle_size = 0.014
+            s.text.particle_spread = t3_enter_over(c, vec3(6, 4, 5), vec3(0, 0, 0), @ease_out_cubic, 0.0, fly)
+            s.text.particle_opacity = keys([0, 0], [0.3, 1], [fly + 0.7, 1], [fly + 1.3, 0])
+            s.text.particle_stagger = 0.6
+            s.text.particle_material = MeshBasicMaterial{color: c.accent blending: @additive}
+            // The letters solidify once the particles have condensed.
+            s.text.each = {opacity: keys([0, 0], [fly + 0.4, 0], [fly + 1.0, 1, @ease_in_out_quad])}
+            s.stagger = 0.0
+        }
+    }
+    particle_dissolve: {
+        family: @particle length: 5 after: "363_particle_dissolve"
+        about: "solid letters hold, then blow away into drifting particles (at `exit_at`, default 2.5 s)"
+        best: "endings, memories, 'gone' moments, transitions out"
+        look: LOOK{background: #x08090d color: #xe8edf5 accent: #x9fd8ff material: @ceramic depth: 0.25 duration: 0.6}
+        build: fn(c, s) {
+            t3_rig(s, @three_point, 1.0)
+            s.post.push(post.Bloom{strength: 0.6 threshold: 0.8})
+            let x = if c.has_exit { c.exit } else { 2.5 }
+            s.text.particles = 2500
+            s.text.particle_size = 0.014
+            s.text.particle_spread = keys([0, vec3(0, 0, 0)], [x, vec3(0, 0, 0)], [x + 2.2, vec3(5, 3, 4), @ease_out_cubic])
+            s.text.particle_opacity = keys([0, 0], [x - 0.05, 0], [x, 1], [x + 2.0, 0])
+            s.text.particle_stagger = 0.6
+            s.text.particle_material = MeshBasicMaterial{color: c.accent blending: @additive}
+            s.text.each = {opacity: keys([0, 0], [0.4, 1], [x, 1], [x + 0.4, 0])}
+            s.stagger = 0.0
+        }
+    }
+    stardust: {
+        family: @particle length: 6 after: "363_particle_dissolve"
+        about: "letters appear inside a slowly swirling field of sparkling dust"
+        best: "dreamy titles, holidays, music intros"
+        look: LOOK{font: "Playfair Display" background: #x06061a color: #xc8b6ff accent: #xffffff material: @holo depth: 0.2 bevel: 0.02 duration: 1.5}
+        build: fn(c, s) {
+            t3_rig(s, @three_point, 1.1)
+            s.environment = Environment{preset: @studio intensity: 1.3}
+            s.post.push(post.Bloom{strength: 1.0 threshold: 0.6})
+            s.text.particles = 1500
+            s.text.particle_size = keys([0, 0.004], [1.5, 0.011, @ease_out_quad])
+            s.text.particle_spread = repeat(keys([0, vec3(4, 2.5, 3)], [3, vec3(3, 3, 4), @ease_in_out_sine], [6, vec3(4, 2.5, 3), @ease_in_out_sine]), 6)
+            s.text.particle_opacity = 0.85
+            s.text.particle_stagger = 1.5
+            s.text.particle_material = MeshBasicMaterial{color: c.accent blending: @additive}
+            s.text.each = {scale: t3_enter(c, vec3(0.85, 0.85, 0.85), vec3(1, 1, 1), @ease_out_cubic) opacity: t3_fade(c, 0.8)}
+        }
+    }
+    neon_tube: {
+        family: @material length: 5 after: "374_neon_tube"
+        about: "real neon: round glowing tubes bent along each letter's centre line, buzzing on, one letter failing"
+        best: "bar and night-life signs, music videos, 'open late' moments"
+        look: LOOK{weight: 500 background: #x06030a color: #xff3fa8 accent: #x2a1030 material: @neon depth: 0 bevel: 0 duration: 0.6 environment: @night}
+        build: fn(c, s) {
+            s.lights.push(AmbientLight{intensity: 0.12})
+            s.lights.push(PointLight{color: c.color intensity: 5 position: vec3(0, 0, 1.2) distance: c.w * 1.5 + 3.0})
+            s.post.push(post.Bloom{strength: 1.4 radius: 0.6 threshold: 0.55})
+            s.post.push(post.Vignette{amount: 0.35})
+            t3_wall(c, s, #120a16, -0.12)
+            // Tubes along the centre lines; a quarter of the letters fail now and then.
+            s.text.tube = 0.032
+            s.text.flicker = 0.25
+            s.text.flicker_speed = 7
+            let a = c.dur
+            s.text.each = {opacity: t3_fade(c, 0.05) emissive: t3_buzz(c.color, a * 0.25, a * 0.45, a * 0.7)}
+        }
+    }
+    neon_outline: {
+        family: @material length: 5 after: "380_neon_stage"
+        about: "a neon tube traced round the outline of heavy letters, like a shop-front sign"
+        best: "bold one-word signs over dark scenes"
+        look: LOOK{font: "Anton" weight: 400 background: #x04060c color: #x3cf4ff accent: #x0c1a24 material: @neon depth: 0 bevel: 0 duration: 0.6 environment: @night}
+        build: fn(c, s) {
+            s.lights.push(AmbientLight{intensity: 0.12})
+            s.post.push(post.Bloom{strength: 1.3 radius: 0.6 threshold: 0.55})
+            t3_wall(c, s, #0a0f16, -0.1)
+            s.text.tube = 0.018
+            s.text.tube_path = @outline
+            s.text.flicker = 0.15
+            s.text.flicker_speed = 6
+            let a = c.dur
+            s.text.each = {opacity: t3_fade(c, 0.05) emissive: t3_buzz(c.color, a * 0.3, a * 0.5, a * 0.75)}
+        }
+    }
+    stamp_tiles: {
+        family: @reveal length: 4 after: "404_shear_poster"
+        about: "each word on a tile that slams onto the wall, squashes, and kicks up a puff of dust (S W E)"
+        best: "acronyms and short word sequences hit on beats"
+        look: LOOK{font: "Anton" weight: 400 background: #xe9e1d0 color: #xfaf6ee accent: #x1f1f24 material: @matte depth: 0.12 bevel: 0.01 by: @word duration: 0.7}
+        build: fn(c, s) {
+            t3_rig(s, @product, 1.0)
+            s.environment = Environment{preset: @softbox intensity: 0.8}
+            let d = c.dur
+            let hit = d * 0.45
+            // The wall the tiles land on.
+            t3_wall(c, s, c.bg, 0.0 - (c.depth * 0.5 + 0.25) - 0.02)
+            s.text.tiles = 0.2
+            s.text.tile_depth = 0.25
+            s.text.tile_radius = 0.1
+            s.text.tile_material = MeshStandardMaterial{color: c.accent roughness: 0.6}
+            // Falls in from the camera side, hits, squashes, settles.
+            s.text.each = {
+                position: keys([0, vec3(0, 0.3, 5)], [hit, vec3(0, 0, 0), @ease_in_quad])
+                scale: keys([0, vec3(1.3, 1.3, 1)], [hit, vec3(1, 1, 1), @ease_in_quad], [hit + 0.06, vec3(1.12, 0.82, 0.7), @ease_out_quad], [hit + 0.2, vec3(0.97, 1.04, 1), @ease_in_out_sine], [d, vec3(1, 1, 1), @ease_in_out_sine])
+                opacity: keys([0, 0], [0.08, 1])
+            }
+            // Dust from the tile edges on impact, on each word's own clock.
+            s.text.particles = 240
+            s.text.particle_source = @tiles
+            s.text.particle_sync = true
+            s.text.particle_stagger = 0.08
+            s.text.particle_size = keys([0, 0.03], [hit, 0.03], [hit + 0.8, 0.06, @ease_out_quad])
+            s.text.particle_spread = keys([0, vec3(0, 0, 0)], [hit, vec3(0, 0, 0)], [hit + 0.8, vec3(0.9, 0.45, 0.5), @ease_out_cubic])
+            s.text.particle_opacity = keys([0, 0], [hit - 0.01, 0], [hit + 0.02, 0.7], [hit + 0.8, 0, @ease_out_quad])
+            s.text.particle_material = MeshBasicMaterial{color: #b8ab92}
+            let times = []
+            for i in 0..max(c.words, 1) { times.push(i * c.stagger + hit) }
+            s.camera = Camera{position: vec3(0, 0.1, c.d) target: vec3(0, 0, 0) fov: c.fov shake: t3_kicks(times, 0.04) shake_frequency: 22}
+            s.stagger = if c.stagger > 0.0 { max(c.stagger, 0.25) } else { 0.3 }
+        }
+    }
+    led_board: {
+        family: @number length: 4 after: "369_led_ticker"
+        about: "a dot-matrix LED face: lit dots over a board of dark dots, lighting up character by character"
+        best: "scoreboards, departure boards, retro stats"
+        look: LOOK{font: "JetBrains Mono" weight: 800 background: #x0d0e0b color: #xff7a1a accent: #x0d0e0b material: @neon depth: 0 bevel: 0 duration: 0.3 environment: @night}
+        build: fn(c, s) {
+            s.lights.push(AmbientLight{intensity: 0.3})
+            s.post.push(post.Bloom{strength: 0.9 radius: 0.4 threshold: 0.6})
+            s.text.led = 0.075
+            s.text.led_size = 0.4
+            s.text.led_unlit = 0.12
+            s.text.each = {opacity: keys([0, 0], [0.02, 1, @hold])}
+            s.stagger = 0.06
+        }
+    }
+    led_roll: {
+        family: @number length: 4 after: "340_clock_flip"
+        about: "LED slot-machine reels: every digit spins and lands, left digit last at `duration`"
+        best: "scores and benchmark figures landing on a word (DV1's face: @led3d)"
+        look: LOOK{font: "JetBrains Mono" weight: 800 background: #x0d0e0b color: #xff7a1a accent: #x0d0e0b material: @neon depth: 0 bevel: 0 duration: 1.2 environment: @night}
+        build: fn(c, s) {
+            s.lights.push(AmbientLight{intensity: 0.3})
+            s.post.push(post.Bloom{strength: 0.9 radius: 0.4 threshold: 0.6})
+            s.replace_text = true
+            let adv = max(c.digit_advance, 0.3) * 1.08
+            // Every character takes one cell, a space a blank one (as on a real board), so padded
+            // columns stay aligned. c.cells: the characters, a space for any whitespace.
+            let cols = max(c.cells.len(), 1)
+            // The drum: ten lines about 1.35 cap heights apart.
+            let r = 10.0 * 1.35 / TAU
+            let face = t3_neon_face(c.color, 2.4)
+            let board = #0d0e0b
+            // The dark board and its unlit dots, behind the window.
+            let bw = cols * adv + 0.5
+            let bh = 1.6
+            s.children.push(Mesh{geometry: PlaneGeometry{width: bw height: bh * 3.0} position: vec3(0, 0, -r - 0.3) material: MeshStandardMaterial{color: board roughness: 0.9}})
+            let pitch = 0.075
+            s.children.push(Points{layout: GridLayout{count: vec3(floor(bw / pitch), floor(bh / pitch), 1) spacing: vec3(pitch, pitch, 1)} size: pitch * 0.55 color: c.color opacity: 0.12 blending: @normal position: vec3(0, 0, 0.02)})
+            // The window: board-coloured shutters above and below the front line.
+            for sign in [1.0, -1.0] {
+                s.children.push(Mesh{geometry: PlaneGeometry{width: bw + 0.2 height: 3} position: vec3(0, sign * (0.62 + 1.5), 0.2) material: MeshBasicMaterial{color: board}})
+            }
+            var di = 0
+            for k in 0..c.cells.len() {
+                let ch = c.cells[k]
+                let x = (k - (cols - 1.0) * 0.5) * adv
+                var d = -1
+                for i in 0..10 { if ch == T3_DIGITS[i] { d = i } }
+                if d >= 0 {
+                    // Lands right to left, the left digit last at `duration`, after two to four
+                    // whole turns.
+                    let land_at = max(c.land - 0.12 * di, 0.2)
+                    let target = 0.0 - d * 36.0
+                    let turns = 2.0 + (k * 7 + 3) % 3
+                    s.children.push(Group3D{position: vec3(x, 0, -r) children: [Group3D{rotation: keys([0, vec3(target - 360.0 * turns, 0, 0)], [land_at, vec3(target, 0, 0), @ease_out_back]) children: [
+                        Text3D{text: "0\n1\n2\n3\n4\n5\n6\n7\n8\n9" font: c.font weight: c.weight size: 1 depth: 0 layout: @reel layout_radius: r led: 0.075 led_size: 0.4 material: face}
+                    ]}]})
+                    di = di + 1
+                } else if ch != " " {
+                    s.children.push(Text3D{text: ch font: c.font weight: c.weight size: 1 depth: 0 position: vec3(x, 0, 0) led: 0.075 led_size: 0.4 material: face})
+                }
+            }
+            let tn = tan(c.fov * 0.008726646259971648)
+            let d = max(cols * adv / (c.fit * 2.0 * tn * c.aspect), 1.2 / (0.7 * 2.0 * tn))
+            s.camera = Camera{position: vec3(0, 0, d) target: vec3(0, 0, 0) fov: c.fov}
+        }
+    }
+    depth_echo: {
+        family: @title length: 3 after: "404_shear_poster"
+        about: "flat type with a stack of echo copies stepping back behind it, so it reads as a 2D poster with depth"
+        best: "one-word statements, chapter words (DEPTH), bold graphic frames"
+        look: LOOK{font: "Anton" weight: 400 background: #x2340d8 color: #xffffff accent: #x8fa5ff material: @flat depth: 0 bevel: 0 by: @whole duration: 0.5 fov: 10}
+        build: fn(c, s) {
+            s.lights.push(AmbientLight{intensity: 1.0})
+            s.tone = @linear
+            // Near-orthographic (a long lens), so the stack reads as flat shapes.
+            s.stagger = 0.0
+            s.text.each = {scale: t3_enter(c, vec3(1.15, 1.15, 1), vec3(1, 1, 1), @ease_out_expo) opacity: t3_fade(c, 0.2)}
+            // The echoes: copies behind, stepping down-right, fading toward the ground.
+            let a = c.accent
+            let b = if c.has_bg { c.bg } else { #000000 }
+            for k in 1..8 {
+                let f = k / 8.0
+                let col = rgb(a.r + (b.r - a.r) * f, a.g + (b.g - a.g) * f, a.b + (b.b - a.b) * f)
+                s.children.push(Text3D{text: c.text font: c.font weight: c.weight size: 1 depth: 0 align: c.align material: MeshBasicMaterial{color: col}
+                    position: t3_enter_over(c, vec3(0, 0, -0.001), vec3(0.05 * k, -0.05 * k, -0.05 * k), @ease_out_cubic, 0.04 * k, c.dur + 0.2)})
+            }
+        }
+    }
+    logo_slam: {
+        family: @title length: 3 after: "344_pow_burst"
+        about: "a very wide heavy wordmark slams in from huge with an orange spark burst; a final '.' is the accent dot"
+        best: "logo stings and end titles (`exit_at` collapses it into the dot)"
+        look: LOOK{font: "Lexend Zetta" weight: 900 background: #x0c0b0a color: #xf2ece0 accent: #xff6a1a material: @matte depth: 0.2 bevel: 0.01 by: @whole duration: 0.35}
+        build: fn(c, s) {
+            t3_rig(s, @product, 1.1)
+            s.post.push(post.Bloom{strength: 0.8 threshold: 0.8})
+            s.replace_text = true
+            let hit = c.dur
+            let face = t3_material(c.material, c.color, c.pulse)
+            // Where the accent dot sits (c.dot_*: measured, so the word stays centred as the whole
+            // mark is).
+            let word_x = if c.has_dot { c.dot_word_x } else { 0.0 }
+            // The mark's scale: slam down from huge; on exit, collapse into the dot.
+            let scale = if c.has_exit {
+                let x = max(c.exit, hit)
+                keys([0, vec3(2.6, 2.6, 2.6)], [hit, vec3(1, 1, 1), @ease_out_expo], [x, vec3(1, 1, 1)], [x + 0.35, vec3(0.01, 0.01, 0.01), @ease_in_expo])
+            } else {
+                t3_enter_over(c, vec3(2.6, 2.6, 2.6), vec3(1, 1, 1), @ease_out_expo, 0.0, hit)
+            }
+            let ox = if c.has_dot { c.dot_x } else { 0.0 }
+            let oy = if c.has_dot { c.dot_y } else { 0.0 }
+            let kids = [Text3D{text: c.dot_word font: c.font weight: c.weight size: 1 depth: c.depth bevel: c.bevel tracking: c.tracking position: vec3(word_x, 0, 0) material: face each: {opacity: t3_fade(c, 0.3)}}]
+            if c.has_dot {
+                kids.push(Text3D{text: "." font: c.font weight: c.weight size: 1 depth: c.depth position: vec3(c.dot_x, c.dot_y, 0) material: MeshStandardMaterial{color: c.accent emissive: c.accent emissive_intensity: 1.5}})
+            }
+            // Sparks: particles on the letters that burst outward on the hit.
+            kids.push(Text3D{text: c.dot_word font: c.font weight: c.weight size: 1 depth: 0 position: vec3(word_x, 0, 0.05) material: MeshBasicMaterial{color: c.accent blending: @additive} each: {opacity: 0}
+                particles: 900 particle_size: keys([0, 0.03], [hit, 0.03], [hit + 0.9, 0.0, @ease_in_quad])
+                particle_spread: keys([0, vec3(0, 0, 0)], [hit, vec3(0, 0, 0)], [hit + 0.9, vec3(5, 3, 2), @ease_out_expo])
+                particle_opacity: keys([0, 0], [hit - 0.01, 0], [hit, 1], [hit + 0.9, 0, @ease_in_quad]) particle_stagger: 0.05})
+            // A node's `pivot` moves its content so the pivot sits at the node's origin: place the
+            // node at the pivot to keep the content where it was (and collapse into the dot on exit).
+            let px = if c.has_exit { ox } else { 0.0 }
+            let py = if c.has_exit { oy } else { 0.0 }
+            let mark = Group3D{scale: scale position: keys([0, vec3(px, py, c.d * 0.3)], [hit, vec3(px, py, 0), @ease_out_expo]) children: kids}
+            if c.has_exit { mark.pivot = vec3(ox, oy, 0) }
+            s.children.push(mark)
+            s.camera = Camera{position: vec3(0, 0.05, c.d) target: vec3(0, 0, 0) fov: c.fov shake: t3_kicks([hit], 0.06) shake_frequency: 22}
+        }
+    }
+    karaoke_slab: {
+        family: @title length: 4 after: "339_karaoke_sweep"
+        about: "wide heavy extruded lyric words: ghosted until sung, the current word lit in the accent, sung words white"
+        best: "lyric films and sung lines (give `word_times` from the vocal, or one word per `stagger`)"
+        look: LOOK{font: "Lexend Zetta" weight: 900 background: #x0a0a0c color: #xffffff accent: #xff6a1a material: @matte depth: 0.35 bevel: 0.015 by: @word duration: 0.5}
+        build: fn(c, s) {
+            t3_rig(s, @three_point, 1.0)
+            s.post.push(post.Bloom{strength: 0.6 threshold: 0.9})
+            var times = []
+            if c.word_times.len() == 0 {
+                let step = if c.stagger > 0.0 { c.stagger } else { 0.5 }
+                for i in 0..max(c.words, 1) { times.push(vec2(0.3 + i * step, 0.3 + (i + 1) * step)) }
+            } else {
+                for t in c.word_times { times.push(vec2(t[0], t[1])) }
+            }
+            s.text.karaoke = times
+            s.text.karaoke_current = if c.has_highlight { c.highlight } else { c.accent }
+            s.text.karaoke_sung = c.color
+            if c.has_ghost { s.text.karaoke_ghost = vec4(c.ghost[0], c.ghost[1], c.ghost[2], c.ghost[3]) }
+            // The words sit still; the fill carries the timing.
+            s.stagger = 0.0
+            s.text.each = {position: t3_enter(c, vec3(0, -0.15, 0), vec3(0, 0, 0), @ease_out_cubic)}
+        }
+    }
+    orbit_text: {
+        family: @space length: 6 after: "333_letter_ring"
+        about: "the words circle round a glowing planet on a tilted ring, turning slowly"
+        best: "gravity, orbits, 'around' metaphors; wrap text round an object (with a Scene3D, use the node's `layout: @ring`)"
+        look: LOOK{font: "Lexend Zetta" weight: 700 background: #x05060a color: #xf2ece0 accent: #xff6a1a material: @matte depth: 0.12 duration: 0.8}
+        build: fn(c, s) {
+            t3_rig(s, @dramatic, 1.0)
+            s.post.push(post.Bloom{strength: 0.9 threshold: 0.8})
+            // The ring closes round the text; the planet fits inside it.
+            let r = max(c.w / TAU * 1.1, 1.6)
+            s.children.push(Mesh{geometry: SphereGeometry{radius: r * 0.62 width_segments: 48 height_segments: 32} material: MeshStandardMaterial{color: #1a1d26 roughness: 0.6 emissive: c.accent emissive_intensity: 0.35 rim_color: c.accent rim_power: 3}})
+            s.text.layout = @ring
+            s.text.layout_radius = r
+            s.group.rotation = add(vec3(-14, 0, 8), spin(vec3(0, 22, 0)))
+            s.text.each = {opacity: t3_fade(c, 0.6)}
+            s.camera = Camera{position: vec3(0, r * 0.55, r * 3.4 + 1.5) target: vec3(0, 0, 0) fov: c.fov}
+        }
+    }
+    arc_badge: {
+        family: @title length: 4 after: "345_badge_seal"
+        about: "type bent along a circular arc over a round emblem, like a badge or a seal"
+        best: "badges, seals, stamps and headings over a circle"
+        look: LOOK{font: "Anton" weight: 400 background: #x101318 color: #xf2f1ea accent: #xd7261e material: @matte depth: 0.12 duration: 0.6 fov: 20}
+        build: fn(c, s) {
+            s.lights.push(AmbientLight{intensity: 0.9})
+            s.lights.push(DirectionalLight{intensity: 1.2 position: vec3(2, 3, 5)})
+            // The arc spans about 150°: its radius from the text's width.
+            let r = max(c.w / 2.6179938779914944, 1.2)
+            s.text.layout = @arc
+            s.text.layout_radius = r
+            s.children.push(Mesh{geometry: CircleGeometry{radius: r * 0.78 segments: 96} position: vec3(0, -r, -0.1) scale: t3_enter(c, vec3(0.01, 0.01, 1), vec3(1, 1, 1), @ease_out_back) material: MeshBasicMaterial{color: c.accent}})
+            s.children.push(Mesh{geometry: RingGeometry{inner_radius: r * 1.36 outer_radius: r * 1.42 theta_segments: 96} position: vec3(0, -r, -0.05) material: MeshBasicMaterial{color: c.color}})
+            s.text.each = {scale: t3_enter(c, vec3(0.01, 0.01, 0.01), vec3(1, 1, 1), @ease_out_back) opacity: t3_fade(c, 0.2)}
+            s.stagger = 0.04
+            // Frame the whole seal (outer ring 1.42 r) with a margin.
+            let tn = tan(c.fov * 0.008726646259971648)
+            let span = r * 1.42 * 2.0 * 1.15
+            let d = max(span / (2.0 * tn), span / (2.0 * tn * c.aspect))
+            s.camera = Camera{position: vec3(0, -r, d) target: vec3(0, -r, 0) fov: c.fov}
+        }
+    }
+    ink_stamp: {
+        family: @reveal length: 3 after: "344_pow_burst"
+        about: "a rubber stamp slams onto paper at a tilt: worn, mottled red ink letters in a ruled border"
+        best: "APPROVED / DENIED moments, forms, documents, verdicts"
+        look: LOOK{font: "Anton" weight: 400 background: #xefe8d8 color: #xc41e1e accent: #xefe8d8 material: @flat depth: 0.02 duration: 0.35 by: @whole fov: 22}
+        build: fn(c, s) {
+            // The ink is a lit surface: this ambient level shows its colour as is.
+            s.lights.push(AmbientLight{intensity: 0.32})
+            s.tone = @linear
+            s.replace_text = true
+            let hit = c.dur
+            let ink = t3_ink_material(c.color, c.bg)
+            // Paper.
+            s.children.push(Mesh{geometry: PlaneGeometry{width: c.w * 4.0 + 8.0 height: c.h * 4.0 + 6.0} position: vec3(0, 0, -0.05) material: MeshBasicMaterial{color: c.bg}})
+            // The stamp: ruled double border and the word, tilted, slamming down.
+            let bw = c.w + 0.7
+            let bh = c.h + 0.55
+            let kids = []
+            for rule in [[0.0, 0.07], [0.14, 0.025]] {
+                let w = bw - rule[0] * 2.0
+                let h = bh - rule[0] * 2.0
+                let t = rule[1]
+                for bar in [[w, t, 0.0, h * 0.5 - t * 0.5], [w, t, 0.0, t * 0.5 - h * 0.5], [t, h, w * 0.5 - t * 0.5, 0.0], [t, h, t * 0.5 - w * 0.5, 0.0]] {
+                    kids.push(Mesh{geometry: BoxGeometry{width: bar[0] height: bar[1] depth: 0.02} position: vec3(bar[2], bar[3], 0) material: ink})
+                }
+            }
+            kids.push(Text3D{text: c.text font: c.font weight: c.weight size: 1 depth: 0.02 align: @center material: ink})
+            s.children.push(Group3D{rotation: vec3(0, 0, -7) scale: keys([0, vec3(1.7, 1.7, 1.7)], [hit, vec3(0.94, 0.94, 1), @ease_in_quad], [hit + 0.08, vec3(1.02, 1.02, 1), @ease_out_quad], [hit + 0.25, vec3(1, 1, 1), @ease_in_out_sine]) opacity: keys([0, 0], [0.05, 1]) children: kids})
+            let tn = tan(c.fov * 0.008726646259971648)
+            let d = max(bw / (c.fit * 2.0 * tn * c.aspect), bh / (0.7 * 2.0 * tn))
+            s.camera = Camera{position: vec3(0, 0, d) target: vec3(0, 0, 0) fov: c.fov shake: t3_kicks([hit], 0.03) shake_frequency: 24}
+        }
+    }
+    banknote: {
+        family: @title length: 4 after: "373_gold_ogee"
+        about: "engraved banknote lettering: fine hatched serif caps with an inked outline over a guilloché ground"
+        best: "money, value, official and archival titles"
+        look: LOOK{font: "Playfair Display" weight: 900 background: #xe8e4d2 color: #x1f4a3a accent: #x9fb89a material: @flat depth: 0.03 duration: 1.2 by: @whole fov: 20}
+        build: fn(c, s) {
+            s.lights.push(AmbientLight{intensity: 0.32})
+            s.tone = @linear
+            s.replace_text = true
+            let ink = c.color
+            let paper = c.bg
+            let tint = c.accent
+            // Guilloché ground: interfering rosette lines in the tint (uniforms: the paper, the tint).
+            s.children.push(Mesh{geometry: PlaneGeometry{width: c.w * 4.0 + 8.0 height: c.h * 4.0 + 6.0} position: vec3(0, 0, -0.06) material: ShaderMaterial{
+                uniforms: {paper: t3_rgb24(paper) tint: t3_rgb24(tint)}
+                surface: fn(p: vec3, n: vec3, uv: vec2, t: float) -> vec4 {
+                    let paper = vec3(floor(self.u_custom.x / 65536.0), modf(floor(self.u_custom.x / 256.0), 256.0), modf(self.u_custom.x, 256.0)) / 255.0
+                    let tint = vec3(floor(self.u_custom.y / 65536.0), modf(floor(self.u_custom.y / 256.0), 256.0), modf(self.u_custom.y, 256.0)) / 255.0
+                    let a = atan2(p.y, p.x)
+                    let r = length(p.xy)
+                    let v = sin(r * 26.0 + sin(a * 14.0) * 1.6)
+                    let u = sin(r * 21.0 - sin(a * 9.0 + 1.0) * 1.9)
+                    let line = max(1.0 - smoothstep(0.0, 0.16, abs(v)), 1.0 - smoothstep(0.0, 0.16, abs(u)))
+                    return vec4(mix(paper, tint, line * 0.8), 1.0)
+                }}})
+            // Engraved letters: fine diagonal hatching in the ink, and an inked outline (uniforms:
+            // the ink, the paper).
+            let hatch = ShaderMaterial{
+                uniforms: {ink: t3_rgb24(ink) paper: t3_rgb24(paper)}
+                surface: fn(p: vec3, n: vec3, uv: vec2, t: float) -> vec4 {
+                    let ink = vec3(floor(self.u_custom.x / 65536.0), modf(floor(self.u_custom.x / 256.0), 256.0), modf(self.u_custom.x, 256.0)) / 255.0
+                    let paper = vec3(floor(self.u_custom.y / 65536.0), modf(floor(self.u_custom.y / 256.0), 256.0), modf(self.u_custom.y, 256.0)) / 255.0
+                    let h = fract((p.y * 1.0 + p.x * 0.35) * 55.0)
+                    let line = 1.0 - smoothstep(0.35, 0.55, h)
+                    return vec4(mix(paper, ink, 0.25 + line * 0.75), 1.0)
+                }}
+            let fade = t3_fade(c, 0.8)
+            s.children.push(Group3D{scale: t3_enter(c, vec3(1.06, 1.06, 1), vec3(1, 1, 1), @ease_out_cubic) children: [
+                Text3D{text: c.text font: c.font weight: c.weight size: 1 depth: 0.02 align: @center material: hatch each: {opacity: fade}}
+                Text3D{text: c.text font: c.font weight: c.weight size: 1 depth: 0 align: @center tube: 0.008 tube_path: @outline tube_sides: 6 position: vec3(0, 0, 0.02) material: MeshBasicMaterial{color: c.color} each: {opacity: fade}}
+            ]})
+            s.camera = Camera{position: vec3(0, 0, t3_dist(c, c.fov)) target: vec3(0, 0, 0) fov: c.fov}
+        }
+    }
+}
+
+// The Scene3D a Text3D layer draws: the preset `c.preset` run for the layer `c` (see the header),
+// then the scene round the title: background, camera, environment, fog, the beat (`music`), tone
+// mapping, post, lights, the floor, the preset's nodes and the title group with its Text3D node.
+let text3d_scene = fn(c) {
+    var preset = nil
+    for name, p in text3d_presets {
+        if name.to_string() == c.preset { preset = p }
+    }
+    let s = {
+        camera: Camera{position: vec3(0, 0, c.d) target: vec3(0, 0, 0) fov: c.fov}
+        environment: Environment{preset: c.environment intensity: 1.0}
+        lights: [] post: [] fog: nil text: {} parts: {} children: [] group: {}
+        floor: c.floor ground: nil ground_y: nil stagger: nil replace_text: false tone: @aces
+    }
+    preset.build(c, s)
+    if c.floor_off { s.floor = false }
+    if c.motion_blur { s.post.push(post.MotionBlur{shutter: 180 samples: 6}) }
+    let scene = Scene3D{camera: s.camera environment: s.environment tone_mapping: s.tone antialias: 2}
+    if c.has_bg { scene.background = c.bg }
+    if s.fog != nil { scene.fog = s.fog }
+    if c.has_music { scene.music = c.music }
+    if s.floor { s.post.push(ContactShadows{opacity: 0.55 blur: 0.25}) }
+    if s.post.len() > 0 { scene.post = s.post }
+    scene.lights = s.lights
+    let children = []
+    if s.floor {
+        let y = if s.ground_y != nil { s.ground_y } else { c.bottom - 0.02 }
+        let ground = Ground{y: y radius: c.d * 3.0}
+        if s.ground == nil {
+            ground.color = c.bg
+            ground.roughness = 0.4
+            ground.reflectivity = 0.35
+            ground.reflection_blur = 0.3
+        } else {
+            for k, v in s.ground { ground[k] = v }
+        }
+        children.push(ground)
+    }
+    for child in s.children { children.push(child) }
+    if !s.replace_text {
+        let stagger = if s.stagger != nil { s.stagger } else { c.stagger }
+        let title = Text3D{text: c.text font: c.font weight: c.weight size: 1 depth: c.depth bevel: c.bevel bevel_type: c.bevel_type
+            tracking: c.tracking line_height: c.line_height align: c.align material: t3_material(c.material, c.color, c.pulse)
+            by: c.by order: c.order stagger: stagger seed: max(c.seed, 1)}
+        for k, v in s.parts { title[k] = v }
+        for k, v in s.text { title[k] = v }
+        let group = Group3D{name: "title" children: [title]}
+        if c.pulse > 0.0 { group.scale = follow_music(@beat, 1, 1.0 + 0.06 * c.pulse) }
+        for k, v in s.group { group[k] = v }
+        children.push(group)
+    }
+    scene.children = children
+    return scene
+}
+
+{text3d_presets: text3d_presets text3d_scene: text3d_scene LOOK: LOOK t3_enter: t3_enter t3_enter_over: t3_enter_over t3_fade: t3_fade t3_material: t3_material}

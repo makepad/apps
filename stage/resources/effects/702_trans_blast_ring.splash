@@ -1,0 +1,214 @@
+// BLAST RING: a thin spiky streak flares up a little above the middle
+// and bursts into a wide cream blast cloud: a few big billows of mixed
+// size, heavy along the bottom, with smaller ones rising on top and
+// pointed fins torn off to the left, each billow with a red crescent low
+// on its right where it sits on the next. The cloud swells over the
+// frame. Then a hole punches open right of the middle inside a ragged red
+// ring, thicker on its lower left and streaked with darker red; the hole
+// rushes out past the edges and the ring breaks into shards that fly off,
+// showing the new picture.
+// CENTRE is where the hole opens, left to right (0.5 = a little right of
+// the middle).
+// SPIKES is how ragged the ring is (0 = a smooth band, 1 = long spikes).
+// GLOW is the strength of the red glow round the cloud and inside the
+// hole's rim.
+//
+// The billows' crescents and the ring are the palette's colour A (red),
+// the billows colour B (cream), the ring's streaks colour C (dark red).
+//
+// PUSH pushes in on deck A as the fader runs (0 = it stays put; 1 = it
+// grows by half). SETTLE brings deck B in zoomed and settles it to its own
+// size by the end (0 = it comes in at its size; 1 = from 1.7 times). DIM
+// darkens deck A as the fader runs, to nearly black by the end (0 = it
+// keeps its light). The two on deck A are nothing at the A end of the
+// fader and the one on deck B is nothing at the B end, so both end frames
+// stay as they are.
+//
+// Pattern taught: a blast cloud and a punched ring. Each billow is a
+// round cone from a fat head to a tail, painted twice back to front: its
+// rim in red, then its face in cream, a little smaller and pulled up and
+// left, so the red is left as a crescent low on its right. Billows are
+// born from an arch out, first as pointed flecks, so the cloud starts as
+// a spiky streak. The ring is read in polar terms round the hole: its
+// inner edge is the hole's radius, its outer edge a lopsided multiple of
+// it plus spikes from a few sines of the angle; darker streaks are bands
+// of angle plus radius, so they spiral rather than ring. Late, a mask of
+// the angle cut into slanted wedges that narrow to points breaks the
+// ring into shards.
+{
+    name: "Blast Ring"
+    engine: "transition"
+    color_a: #xe90000
+    color_b: #xffeb8e
+    color_c: #xa50000
+    dials: [
+        {name: "CENTRE", bind: "p0", default: 0.5},
+        {name: "SPIKES", bind: "p1", default: 0.5},
+        {name: "GLOW", bind: "p2", default: 0.6},
+        {name: "PUSH", bind: "p4", default: 0.0},
+        {name: "SETTLE", bind: "p5", default: 0.0},
+        {name: "DIM", bind: "p6", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        // PUSH and DIM: deck A read again from terms of their own, only
+        // while one of them is off its rest and the fader is between the
+        // ends, so the stock read below stands as it is and both end
+        // frames are the stock's.
+        deck_a: fn(uv: vec2) -> vec4 {
+            let ft = clamp(self.user.w, 0.0, 1.0)
+            if (self.user_b.x + self.user_b.z) * ft * (1.0 - ft) > 0.0 {
+                let w = (uv - vec2(0.5, 0.5)) / (1.0 + 0.5 * self.user_b.x * ft) + vec2(0.5, 0.5)
+                let s = self.tex0.sample(min(max(w, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+                return vec4(s.xyz * (1.0 - 0.85 * self.user_b.z * ft), s.w)
+            }
+            return self.tex0.sample(min(max(uv, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+        }
+        // SETTLE: deck B read the same way.
+        deck_b: fn(uv: vec2) -> vec4 {
+            let ft = clamp(self.user.w, 0.0, 1.0)
+            if self.user_b.y * ft * (1.0 - ft) > 0.0 {
+                let w = (uv - vec2(0.5, 0.5)) / (1.0 + 0.7 * self.user_b.y * (1.0 - ft) * (1.0 - ft)) + vec2(0.5, 0.5)
+                return self.tex1.sample(min(max(w, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+            }
+            return self.tex1.sample(min(max(uv, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+        }
+        // Distance to a cone from a (radius ra) to b (radius rb), round ends.
+        cone: fn(p: vec2, a: vec2, b: vec2, ra: float, rb: float) -> float {
+            let ba = b - a
+            let l = max(length(ba), 0.00001)
+            let h = clamp(dot(p - a, ba) / (l * l), 0.0, 1.0)
+            return length(p - a - ba * h) - mix(ra, rb, h * h * (3.0 - 2.0 * h))
+        }
+        // One billow: head h, tail direction e and length ln (shares of its
+        // head), head and tail radius (shares of R), born at bt. x is its
+        // rim, y its face.
+        egg: fn(p: vec2, o: vec2, R: float, t: float, h: vec2, e: vec2, ln: float, rh: float, rt: float, bt: float, th: float, bd: vec2, ed: vec2) -> vec2 {
+            let g = smoothstep(bt, bt + 0.06, t)
+            let pt = 1.0 - smoothstep(bt + 0.04, bt + 0.13, t)
+            let s = R * g
+            // early the billows sit squeezed onto one thin arch
+            let hc = o + vec2(h.x * (1.0 + 0.1 * pt), mix(h.y, 0.25 * h.x * h.x - 0.15, 0.85 * pt)) * R
+            // early every billow is a thin ragged sliver along the streak
+            let ee = normalize(mix(e, ed, pt))
+            let tc = hc + ee * s * rh * (ln + 2.0 * pt)
+            let r1 = rh * s * (1.0 - 0.78 * pt)
+            let r2 = rt * s * (1.0 - 0.97 * pt)
+            let bc = hc + bd * r1 * 0.62
+            let d = min(self.cone(p, hc, tc, r1, r2), length(p - bc) - r1 * 0.58) + (1.0 - step(0.0001, g)) * 9.0
+            let k = min(r1 * th, 0.045)
+            let pk = p + vec2(0.55, 0.83) * k
+            let f = min(self.cone(pk, hc, tc, r1 - 0.35 * k, max(r2 - 0.35 * k, 0.0)), length(pk - bc) - r1 * 0.58 + 0.35 * k) + (1.0 - step(0.0001, g)) * 9.0
+            return vec2(d, f)
+        }
+        smin: fn(a: float, b: float, k: float) -> float {
+            let h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0)
+            return mix(b, a, h) - k * h * (1.0 - h)
+        }
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            let asp = self.aspect()
+            let px = max(abs(dFdy(uv.y)), 0.00001)
+            let p = vec2((uv.x - 0.5) * asp, uv.y - 0.5)
+            let spk = clamp(self.user.y, 0.0, 1.0)
+            let gl = clamp(self.user.z, 0.0, 1.0)
+            let a = self.deck_a(uv).xyz
+            let b = self.deck_b(uv).xyz
+            let red = self.col_a.xyz
+            let cr = self.col_b.xyz
+            let aa = px * 0.8
+            // THE CLOUD: its middle and size R (height units)
+            let o = vec2(0.1 * (1.0 - smoothstep(0.08, 0.22, t)), -0.06 + 0.12 * smoothstep(0.05, 0.3, t))
+            let R = 0.3 + 1.9 * max(t - 0.04, 0.0)
+            let th = 0.17
+            let mut c = a
+            let mut db = 9.0
+            let e0 = self.egg(p, o, R, t, vec2(-1.0000, 0.0400), vec2(-0.9994, 0.0349), 3.4000, 0.1300, 0.0052, 0.0284, th, vec2(-0.0000, 0.0000), vec2(-0.6618, 0.7497))
+            db = self.smin(db, e0.x, 0.03 * R)
+            let e1 = self.egg(p, o, R, t, vec2(-0.8200, -0.2600), vec2(-0.9781, -0.2079), 3.0000, 0.1000, 0.0040, 0.0367, th, vec2(-0.0000, -0.0000), vec2(-0.8162, 0.5778))
+            db = self.smin(db, e1.x, 0.03 * R)
+            let e2 = self.egg(p, o, R, t, vec2(-0.7800, 0.3800), vec2(-0.9397, 0.3420), 2.8000, 0.1100, 0.0055, 0.0430, th, vec2(-0.0000, 0.0000), vec2(-0.9040, 0.4274))
+            db = self.smin(db, e2.x, 0.03 * R)
+            let e3 = self.egg(p, o, R, t, vec2(-0.2200, -0.5000), vec2(-0.3420, -0.9397), 0.6000, 0.2700, 0.1890, 0.0377, th, vec2(-0.1908, 0.9816), vec2(-0.9998, 0.0223))
+            db = self.smin(db, e3.x, 0.03 * R)
+            let e4 = self.egg(p, o, R, t, vec2(0.4400, -0.4200), vec2(0.5000, -0.8660), 0.5000, 0.1900, 0.1330, 0.0370, th, vec2(-0.9903, -0.1392), vec2(0.8957, 0.4448))
+            db = self.smin(db, e4.x, 0.03 * R)
+            let e5 = self.egg(p, o, R, t, vec2(-0.5200, -0.0800), vec2(-0.9397, -0.3420), 0.5000, 0.3000, 0.2250, 0.0258, th, vec2(-0.5736, 0.8192), vec2(-0.8134, 0.5818))
+            db = self.smin(db, e5.x, 0.03 * R)
+            let e6 = self.egg(p, o, R, t, vec2(0.9800, 0.0000), vec2(0.9659, -0.2588), 0.5000, 0.3600, 0.2880, 0.0296, th, vec2(0.6018, -0.7986), vec2(0.9699, 0.2437))
+            db = self.smin(db, e6.x, 0.03 * R)
+            let e7 = self.egg(p, o, R, t, vec2(0.2000, -0.0600), vec2(0.1736, -0.9848), 0.4000, 0.3400, 0.2720, 0.0265, th, vec2(0.1564, -0.9877), vec2(0.9989, 0.0473))
+            db = self.smin(db, e7.x, 0.03 * R)
+            let e8 = self.egg(p, o, R, t, vec2(-0.1200, -0.2000), vec2(-0.6428, -0.7660), 0.4000, 0.3000, 0.2400, 0.0248, th, vec2(-0.0698, -0.9976), vec2(-0.9990, -0.0448))
+            db = self.smin(db, e8.x, 0.03 * R)
+            let e9 = self.egg(p, o, R, t, vec2(-0.4000, 0.4200), vec2(-0.8660, 0.5000), 0.4000, 0.4200, 0.3570, 0.0459, th, vec2(-0.7314, -0.6820), vec2(-0.9979, -0.0644))
+            db = self.smin(db, e9.x, 0.03 * R)
+            let e10 = self.egg(p, o, R, t, vec2(0.5200, 0.4000), vec2(0.8660, 0.5000), 0.4000, 0.5000, 0.4250, 0.0450, th, vec2(-0.7660, 0.6428), vec2(0.9955, -0.0946))
+            db = self.smin(db, e10.x, 0.03 * R)
+            let e11 = self.egg(p, o, R, t, vec2(-0.0200, 0.5200), vec2(-0.0872, 0.9962), 0.4000, 0.2200, 0.1870, 0.0489, th, vec2(-0.4695, -0.8829), vec2(-0.9797, 0.2006))
+            db = self.smin(db, e11.x, 0.03 * R)
+            // red glow round the cloud while it is small
+            let halo = exp(0.0 - max(db, 0.0) / 0.025) * 0.4 * gl * (1.0 - smoothstep(0.12, 0.25, t)) * step(0.0001, t)
+            c = mix(a, red, halo * step(0.0, db))
+            c = mix(c, red, clamp(0.5 - e0.x / aa, 0.0, 1.0))
+            c = mix(c, cr, clamp(0.5 - e0.y / aa, 0.0, 1.0))
+            c = mix(c, red, clamp(0.5 - e1.x / aa, 0.0, 1.0))
+            c = mix(c, cr, clamp(0.5 - e1.y / aa, 0.0, 1.0))
+            c = mix(c, red, clamp(0.5 - e2.x / aa, 0.0, 1.0))
+            c = mix(c, cr, clamp(0.5 - e2.y / aa, 0.0, 1.0))
+            c = mix(c, red, clamp(0.5 - e3.x / aa, 0.0, 1.0))
+            c = mix(c, cr, clamp(0.5 - e3.y / aa, 0.0, 1.0))
+            c = mix(c, red, clamp(0.5 - e4.x / aa, 0.0, 1.0))
+            c = mix(c, cr, clamp(0.5 - e4.y / aa, 0.0, 1.0))
+            c = mix(c, red, clamp(0.5 - e5.x / aa, 0.0, 1.0))
+            c = mix(c, cr, clamp(0.5 - e5.y / aa, 0.0, 1.0))
+            c = mix(c, red, clamp(0.5 - e6.x / aa, 0.0, 1.0))
+            c = mix(c, cr, clamp(0.5 - e6.y / aa, 0.0, 1.0))
+            c = mix(c, red, clamp(0.5 - e7.x / aa, 0.0, 1.0))
+            c = mix(c, cr, clamp(0.5 - e7.y / aa, 0.0, 1.0))
+            c = mix(c, red, clamp(0.5 - e8.x / aa, 0.0, 1.0))
+            c = mix(c, cr, clamp(0.5 - e8.y / aa, 0.0, 1.0))
+            c = mix(c, red, clamp(0.5 - e9.x / aa, 0.0, 1.0))
+            c = mix(c, cr, clamp(0.5 - e9.y / aa, 0.0, 1.0))
+            c = mix(c, red, clamp(0.5 - e10.x / aa, 0.0, 1.0))
+            c = mix(c, cr, clamp(0.5 - e10.y / aa, 0.0, 1.0))
+            c = mix(c, red, clamp(0.5 - e11.x / aa, 0.0, 1.0))
+            c = mix(c, cr, clamp(0.5 - e11.y / aa, 0.0, 1.0))
+            // THE RING round a hole that punches open right of the middle
+            let hp = vec2((clamp(self.user.x, 0.0, 1.0) - 0.5) * 0.5 * asp + 0.085 * asp, -0.03)
+            let q = p - hp
+            // the hole reaches further to the left, where the frame is further
+            let r = length(vec2(q.x * mix(0.75, 1.0, step(0.0, q.x)), q.y))
+            let ang = atan2(q.y, q.x)
+            let ht = max(t - 0.415, 0.0)
+            let hq = min(ht, 0.15)
+            let Rh = (hq + 22.0 * hq * hq + 0.9 * max(ht - 0.17, 0.0) + 3.0 * smoothstep(0.85, 0.99, t)) * (1.0 + 0.05 * sin(ang * 5.0 + t * 12.0)) - (1.0 - step(0.0001, ht)) * 1.0
+            let lop = 0.5 + 0.5 * cos(ang - 2.3)
+            let sp = pow(max(0.6 * sin(ang * 7.0 + 1.0 + t * 3.0) + 0.4 * sin(ang * 17.0 - 0.5), 0.0), 2.0)
+            let nar = 1.0 - 0.75 * smoothstep(0.57, 0.68, t)
+            let Ro = Rh * (1.0 + (0.16 + 0.2 * lop + (0.1 + 0.6 * spk) * sp) * nar) + 0.03 * step(0.0001, ht)
+            // the ring breaks into shards as it leaves
+            // nine uneven shards: each keeps a slanted wedge of angle that
+            // narrows to a point at both its ends as the ring breaks
+            let rr = clamp((r - Rh) / max(Ro - Rh, 0.001), 0.0, 1.0)
+            let sa = ang * 1.4324 + 0.9 * rr + 0.3 * sin(ang * 3.0)
+            let si = floor(sa)
+            let sj = fract(sin(si * 91.7 + 3.1) * 4375.5)
+            let sf = abs(fract(sa) - 0.5)
+            let brk = smoothstep(0.55 + 0.05 * sj, 0.78 + 0.05 * sj, t)
+            let keep = 0.5 * (1.0 - brk) * (1.0 - 0.95 * brk * pow(abs(2.0 * rr - 1.0), 1.5)) * (0.55 + 0.45 * sj + 0.45 * (1.0 - brk))
+            let dang = (sf - keep) / 1.4324 * max(r, 0.05)
+            let dring = max(max(Rh - r, r - Ro), dang)
+            let inring = clamp(0.5 - dring / aa, 0.0, 1.0)
+            let streak = step(0.55, sin(ang * 3.0 + r / max(Rh, 0.01) * 9.0 - t * 8.0)) * step(0.3, (r - Rh) / max(Ro - Rh, 0.001))
+            // inside the ring's outer edge the new picture shows wherever the ring has broken
+            c = mix(c, b, clamp(0.5 - (r - Ro - 3.0 * smoothstep(0.55, 0.6, t)) / aa, 0.0, 1.0) * step(0.0001, ht))
+            c = mix(c, mix(red, self.col_c.xyz, streak), inring)
+            // the hole shows the new picture, glowing red at its rim
+            let hole = clamp(0.5 - (r - Rh) / aa, 0.0, 1.0)
+            let rim = exp(0.0 - max(Rh - r, 0.0) / 0.05) * 0.55 * gl * (1.0 - smoothstep(0.5, 0.6, t))
+            c = mix(c, mix(b, red, rim), hole)
+            c = mix(c, a, step(t, 0.0))
+            c = mix(c, b, step(1.0, t))
+            return vec4(c, 1.0)
+        }
+    }
+}

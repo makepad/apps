@@ -1,0 +1,171 @@
+// RIBBON SWEEP: a hand-drawn swish and pills. A ribbon of paper colour
+// swishes across the old picture in a long S from one corner to the
+// other and fattens, broken ink lines running inside it. It splits along
+// its length and the two halves slide apart and off the frame. Then dots
+// appear in a slanted row across the middle and grow into tilted pills
+// that run together until the frame is all paper; then pills of the next
+// picture grow the same way over the paper until only it is left.
+// BEND is how deep the S is (left: nearly straight, right: a deep S).
+// FLIP picks one of eight ways round: four mirror images of the whole
+// move, then the same four turned a quarter. PILLS is how
+// many pills across the row, 6 at the left of the dial to 20 at the
+// right. TINT colours the paper of the ribbon and the pills from the
+// palette's paper to a warm yellow (0 = paper). HATCH draws loose ink
+// hatching over the paper in the ink colour (0 = clean). SHADOW gives
+// every pill a cartoon drop shadow on what lies under it (0 = none).
+// BOIL makes the pills' outlines wobble like a hand-drawn line that is
+// drawn anew a dozen times over the throw (0 = steady). The four fade
+// out toward both ends of the fader, and the end frames stay deck A and
+// deck B.
+//
+// The ribbon and the first pills are the palette's colour C; the ink
+// lines are colour B.
+//
+// Pattern taught: a skewed grid. The pills lie along a slanted row but
+// stand at their own tilt, so a pixel's pill is found by sliding it along
+// the tilt onto the row (a cross product gives the distance along the
+// row) and rounding; it reads that pill and the one on either side. The
+// ribbon is the band either side of one curve, cut along its middle into
+// halves that move apart along the curve's normal.
+{
+    name: "Ribbon Sweep"
+    engine: "transition"
+    color_b: #x1a1a1a
+    color_c: #xf4f1ea
+    dials: [
+        {name: "BEND", bind: "p0", default: 0.6},
+        {name: "FLIP", bind: "p1", default: 0.0},
+        {name: "PILLS", bind: "p2", default: 0.4},
+        {name: "TINT", bind: "p4", default: 0.0},
+        {name: "HATCH", bind: "p5", default: 0.0},
+        {name: "SHADOW", bind: "p6", default: 0.0},
+        {name: "BOIL", bind: "p7", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        // Coverage of a row of pills at growth u (0..1), each pill with its
+        // own lag; `seed` gives each row its own pills.
+        pills: fn(p: vec2, u: float, n: float, hx: float, px: float, seed: float) -> float {
+            let row = normalize(vec2(1.0, -0.25))
+            let axis = normalize(vec2(0.32, -1.0))
+            let c0 = vec2(0.0, 0.075)
+            let sp = 2.0 * hx / n
+            let rel = p - c0
+            // Slide along the tilt onto the row: distance along the row.
+            let s = (rel.x * axis.y - rel.y * axis.x) / (row.x * axis.y - row.y * axis.x)
+            let i0 = floor(s / sp + 0.5)
+            let mut best = 9.0
+            for j in 0..3 {
+                let i = i0 + float(j) - 1.0
+                let h = hash22(vec2(i + seed, n))
+                let c = c0 + row * (i * sp + (h.x - 0.5) * sp * 0.3)
+                let q = p - c
+                let along = dot(q, axis)
+                let across = dot(q, vec2(0.0 - axis.y, axis.x))
+                let g = clamp(u * 1.5 - h.y * 0.5, 0.0, 1.0)
+                let r = sp * (0.12 + 0.48 * pow(g, 0.4))
+                let len = (sp * (0.15 + 2.2 * pow(g, 1.5)) + 0.9 * pow(g, 4.0)) * (0.6 + 0.4 * fract(h.x * 7.3))
+                let off = (fract(h.y * 5.1) - 0.5) * len * 0.5
+                let d = length(vec2(across, max(abs(along - off) - len, 0.0))) - r
+                best = min(best, d + (1.0 - step(0.0001, g)) * 9.0)
+            }
+            // Exact ends: none at 0, the whole frame at 1.
+            let m = clamp(0.5 - best / (px * 1.2), 0.0, 1.0)
+            return max(m, step(0.999, u)) * step(0.0001, u)
+        }
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            let asp = self.aspect()
+            let px0 = max(abs(dFdy(uv.y)), 0.00001)
+            // Eight ways: four mirror images, each also turned a quarter
+            // (the move then runs along the frame's short side).
+            let kk = floor(clamp(self.user.y, 0.0, 1.0) * 7.0 + 0.5)
+            // On a portrait frame the move runs along the long side.
+            let tall = step(asp, 1.0)
+            let turned = abs(step(3.5, kk) - tall)
+            let k = kk - 4.0 * turned
+            let fx = 1.0 - 2.0 * (step(0.5, k) - step(1.5, k) + step(2.5, k))
+            let fy = 1.0 - 2.0 * step(1.5, k)
+            let p0 = vec2((uv.x - 0.5) * asp * fx, (uv.y - 0.5) * fy)
+            // Measured in units of the short side, so the layout is the same
+            // as on a landscape frame.
+            let unit = mix(1.0, 1.0 / asp, turned * tall)
+            let p = mix(p0, vec2(p0.y, p0.x), turned) * unit
+            let hx = mix(0.5 * asp, 0.5, turned) * mix(1.0, 1.0 / asp, turned * tall)
+            let px = px0 * unit
+            let bend = clamp(self.user.x, 0.0, 1.0)
+            let n = 6.0 + floor(clamp(self.user.z, 0.0, 1.0) * 14.0)
+            // THE RIBBON (t 0 .. 0.34): an S from the lower left to the upper
+            // right, steep at its ends and flat in the middle.
+            let xs = p.x / hx
+            let ka = 0.14 + 0.1 * (1.0 - bend)
+            let kb = 0.15 + 0.35 * bend
+            let yc = 0.0 - ka * xs - kb * xs * xs * xs
+            let slope = (0.0 - ka - 3.0 * kb * xs * xs) / hx
+            // Signed distance across the curve (positive below it).
+            let v = (p.y - yc) / sqrt(1.0 + slope * slope)
+            let wob = 1.0 + 0.25 * sin(xs * 4.1 + 1.0) + 0.12 * sin(xs * 9.3)
+            let w = 0.23 * smoothstep(0.0, 0.1, t) * wob
+            // The split: the halves slide apart and thin.
+            let spl = smoothstep(0.1, 0.34, t)
+            let move = (0.65 + 0.4 * turned) * pow(spl, 1.3)
+            let hw = w * (1.0 - 0.55 * spl)
+            let gap = 0.004 * step(0.0001, spl)
+            // Each half measured from its own inner edge (0) to its outer
+            // edge (hw).
+            let vu = 0.0 - v - move
+            let vl = v - move
+            let du = max(vu - hw, gap - vu)
+            let dl = max(vl - hw, gap - vl)
+            let live = step(0.0001, t) * (1.0 - smoothstep(0.32, 0.36, t))
+            let mr = clamp(0.5 - min(du, dl) / (px * 1.2), 0.0, 1.0) * live
+            // Ink lines inside each half, broken into lengths.
+            let lw = 0.0045
+            let dash = step(0.3, hash12(vec2(floor(xs * 4.0 + 0.3), 2.0)))
+            let dash2 = step(0.4, hash12(vec2(floor(xs * 3.0 + 0.7), 9.0)))
+            let mut il = 9.0
+            if vu > 0.0 && vu < hw {
+                il = min(abs(vu - hw * 0.35) - lw + (1.0 - dash) * 9.0, abs(vu - hw * 0.8) - lw + (1.0 - dash2) * 9.0)
+            }
+            if vl > 0.0 && vl < hw {
+                il = min(il, min(abs(vl - hw * 0.3) - lw + (1.0 - dash2) * 9.0, abs(vl - hw * 0.78) - lw + (1.0 - dash) * 9.0))
+            }
+            let ink = clamp(0.5 - il / (px * 1.2), 0.0, 1.0) * mr * smoothstep(0.02, 0.06, hw)
+            // THE PILLS: paper pills cover the old picture, then pills of
+            // the next picture cover the paper.
+            let m1 = self.pills(p, clamp((t - 0.34) / 0.2, 0.0, 1.0), n, hx, px, 0.0)
+            let m2 = self.pills(p, clamp((t - 0.54) / 0.4, 0.0, 1.0), n * 0.8, hx, px, 31.0)
+            let b = self.deck_b(uv).xyz
+            let mut c = self.deck_a(uv).xyz.mix(self.col_c.xyz, mr).mix(self.col_b.xyz, ink)
+            c = c.mix(self.col_c.xyz, m1)
+            c = c.mix(b, m2)
+            // TINT, HATCH, SHADOW and BOIL: the pills drawn again over the
+            // same ribbon, only while one of them is off its rest and the
+            // fader is between the ends, so the stock pills above stand as
+            // they are and both end frames are the stock's.
+            if (self.user_b.x + self.user_b.y + self.user_b.z + self.user_b.w) * t * (1.0 - t) > 0.0 {
+                let kfade = sin(3.14159265 * t)
+                let kstep = floor(t * 12.0)
+                let kbo = self.user_b.w * 0.02 * kfade
+                let kp = p + kbo * vec2(snoise2(p * 7.0 + vec2(kstep * 3.1, 1.0)), snoise2(p * 7.0 + vec2(5.0, kstep * 2.3)))
+                let ku1 = clamp((t - 0.34) / 0.2, 0.0, 1.0)
+                let ku2 = clamp((t - 0.54) / 0.4, 0.0, 1.0)
+                let km1 = self.pills(kp, ku1, n, hx, px, 0.0)
+                let km2 = self.pills(kp, ku2, n * 0.8, hx, px, 31.0)
+                let kso = vec2(0.022, 0.0 - 0.032) * self.user_b.z * kfade
+                let ks1 = self.pills(kp - kso, ku1, n, hx, px, 0.0) * step(0.0001, self.user_b.z)
+                let ks2 = self.pills(kp - kso, ku2, n * 0.8, hx, px, 31.0) * step(0.0001, self.user_b.z)
+                let kpaper = self.col_c.xyz.mix(vec3(1.0, 0.78, 0.18), self.user_b.x * kfade)
+                let kh = abs(fract((kp.x * 0.8 + kp.y) / 0.022) - 0.5) * 0.022
+                let kbrk = step(0.35, hash12(vec2(floor((kp.x - kp.y * 0.8) / 0.05), floor((kp.x * 0.8 + kp.y) / 0.022))))
+                let khat = clamp(0.5 - (kh - 0.0022) / (px * 1.2), 0.0, 1.0) * kbrk * self.user_b.y * kfade
+                let kpap = kpaper.mix(self.col_b.xyz, khat)
+                let mut kc = self.deck_a(uv).xyz.mix(kpap, mr).mix(self.col_b.xyz, ink)
+                kc = kc * (1.0 - 0.6 * ks1 * (1.0 - km1))
+                kc = kc.mix(kpap, km1)
+                kc = kc * (1.0 - 0.55 * ks2 * (1.0 - km2))
+                kc = kc.mix(b, km2)
+                return vec4(kc, 1.0)
+            }
+            return vec4(c.mix(b, step(0.9999, t)), 1.0)
+        }
+    }
+}

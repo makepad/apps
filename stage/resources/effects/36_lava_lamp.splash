@@ -1,0 +1,62 @@
+// LAVA LAMP — slow two-tone blobs rolling around each other, swelling at quarter tempo.
+// Dials: PUMP scales the beat pulse, FLARE lowers the bloom threshold, GLOW scales the glow,
+// BLOBS sets how many blobs roll (2..8), SIZE their size (0.5..1.5x), SPREAD how far they roam
+// from the middle (0.9..2.9), SWELL how far they swell on the slow pulse (0..4x), DETAIL the
+// surface's resolution (12..48 cells: faceted to smooth).
+// Calm-ambient metaballs.
+{
+    name: "Lava Lamp"
+    engine: "metaballs"
+    category: "generative"
+    seed: 6
+
+    // BLOBS (p4), SIZE (p5), SPREAD (p6), SWELL (p7) and DETAIL (p8) are
+    // the metaballs kernel keys; mid-knob is the stock lamp.
+    blobs: "floor(5.5 + 6.0*(p4 - 0.5))"
+    grid: "floor(30.5 + 36.0*(p8 - 0.5))"
+    extent: 3.2
+    blob_radius: "0.85 * (0.5 + 1.0*p5)"
+    orbit: "1.9 + 2.0*(p6 - 0.5)"
+    orbit_speed: 0.35
+    beat_swell: "0.25 * (2.0*p7)*(2.0*p7)"
+
+    beat_pulse: "0.25 * (0.2 + 1.6*p0)"
+    beat_rate: 0.25
+    dials: [
+        {name: "PUMP", bind: "p0", default: 0.5},
+        {name: "FLARE", bind: "p1", default: 0.5},
+        {name: "GLOW", bind: "p2", default: 0.5},
+        {name: "BLOBS", bind: "p4", default: 0.5},
+        {name: "SIZE", bind: "p5", default: 0.5},
+        {name: "SPREAD", bind: "p6", default: 0.5},
+        {name: "SWELL", bind: "p7", default: 0.5},
+        {name: "DETAIL", bind: "p8", default: 0.5}
+    ]
+
+    color_bg: #x140408
+    color_a: #xff5533
+    color_b: #xffaa22
+    color_c: #xffe0bb
+
+    cam_orbit: 0.09
+    fog: 0.025
+    glow: "1.15 * (0.25 + 1.5*p2)"
+
+    post: [
+        Glow{gate: 1 threshold: "clamp(0.5 - (p1-0.5)*0.6, 0.02, 0.95)" strength: 0.325 radius: 0.75}
+    ]
+
+    // Inputs: t = height 0..1, attr = (blob, height, blob hue, distance).
+    shader: draw.DrawVjFxMesh {
+        fx_displace: fn(pos: vec3, normal: vec3, attr: vec4) -> vec3 {
+            return vec3(0.0, 0.0, 0.0)
+        }
+
+        fx_color: fn(t: float, attr: vec4, normal: vec3, wpos: vec3) -> vec4 {
+            let base = self.col_a.mix(self.col_b, clamp(attr.z, 0.0, 1.0))
+            let tip = self.col_c * (clamp(t, 0.0, 1.0) * 0.35)
+            let flash = self.col_c * (self.time_beat.w * 0.5)
+            return vec4(base.xyz + tip.xyz + flash.xyz, 1.0)
+        }
+    }
+}

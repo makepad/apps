@@ -1,0 +1,87 @@
+// PIXEL DISSOLVE — the channel picture breaks into a swirl of its own pixels and re-forms.
+// Dials: STYLE picks the look, PIXEL sizes the pixels, GRID sets how many pixels carry the
+// picture (left coarser, right finer), PUMP scales the beat pulse, GLOW lifts the bloom
+// strength, SLAT draws the pixels as flat scanlines (left) or tall bars (right), SQUARE turns
+// the soft round pixels into hard squares.
+// Beat position drives the dissolve; every particle carries one pixel of the channel's picture (input0).
+
+// STYLE walks three looks, each held flat for 0.032 either side of its stop:
+//   0    PIXEL DISSOLVE (the stock look): the particles under a soft bloom.
+//   0.5  DISSOLVE TILT: the same field a touch coarser, then a tilt-shift
+//        band across the middle, so the swirl reads as a miniature.
+//   1    VIDEO SHATTER: fewer, bigger pixels thrown harder, the survivors
+//        torn sideways by a glitch pass on the pulse.
+// Between the stops the sizes, rates and passes cross; the field itself
+// (seed and count, kernel bindings that rebuild the particles when they
+// move) changes at the midpoints.
+
+// Pattern: a kernel param and the seed bound to a dial. `count:` and
+// `seed:` are mesh-kernel keys; as bindings they are evaluated every frame
+// and the particles rebuild only when the value moves, so a resting dial
+// costs nothing.
+{
+    name: "Pixel Dissolve"
+    engine: "particles"
+    category: "transform"
+    mode: "image"
+    seed: "2 + 2 * step(0.25, p1) + 15 * step(0.75, p1)"
+    input0: "test"
+
+    count: "floor((16384 - 6384 * step(0.75, p1)) * pow(16.0, 2.0 * min(p7 - 0.5, 0.0)) * (1.0 + 1.6 * max(p7 - 0.5, 0.0)))"
+    spread: 6.0
+    size: "(0.085 + 0.005 * clamp((p1 - 0.032) / 0.436, 0.0, 1.0) + 0.02 * clamp((p1 - 0.532) / 0.436, 0.0, 1.0)) * (0.4 + 1.2*p4) * pow(4.0, 0.0 - 2.0 * min(p7 - 0.5, 0.0)) / sqrt(1.0 + 1.6 * max(p7 - 0.5, 0.0))"
+    stretch: "pow(4.0, 2.0 * p6 - 1.0)"
+    rate: "0.4 * clamp((p1 - 0.032) / 0.436, 0.0, 1.0)"
+
+    beat_pulse: "(0.4 + 0.2 * clamp((p1 - 0.532) / 0.436, 0.0, 1.0)) * (0.2 + 1.6*p0)"
+    dials: [
+        {name: "STYLE", bind: "p1", default: 0.0},
+        {name: "PIXEL", bind: "p4", default: 0.5},
+        {name: "GRID", bind: "p7", default: 0.5},
+        {name: "PUMP", bind: "p0", default: 0.5},
+        {name: "GLOW", bind: "p2", default: 0.5},
+        {name: "SLAT", bind: "p6", default: 0.5},
+        {name: "SQUARE", bind: "p5", default: 0.0}
+    ]
+
+    color_bg: #x050508
+    color_a: #xffffff
+    color_b: #xffffff
+    color_c: #xffffff
+
+    cam_dist: 7.5
+    cam_height: 0.0
+    cam_orbit: 0.0
+    fog: "0.045 * clamp((p1 - 0.532) / 0.436, 0.0, 1.0)"
+
+    // The tilt band is 0.26 wide on its stop and 4 (wider than the frame:
+    // the picture passes through) elsewhere; the glitch tears only toward
+    // the shatter stop.
+    post: [
+        TiltShift{focus: 0.5 width: "0.26 + 3.74 * (1.0 - clamp((p1 - 0.032) / 0.436, 0.0, 1.0) * (1.0 - clamp((p1 - 0.532) / 0.436, 0.0, 1.0)))" levels: 3}
+        Glitch{p1: 0.6 p2: "pulse * 0.9 * clamp((p1 - 0.532) / 0.436, 0.0, 1.0)"}
+        Glow{gate: 1 threshold: "0.6 - 0.05 * clamp((p1 - 0.532) / 0.436, 0.0, 1.0)" strength: "(0.275 + 0.025 * clamp((p1 - 0.532) / 0.436, 0.0, 1.0)) * (0.25 + 1.5*p2)" radius: 0.5}
+    ]
+
+    // Inputs: t = life 0..1, attr = (id, spawn phase, hue, rnd).
+    shader: draw.DrawVjFxParticles {
+        fx_color: fn(t: float, attr: vec4, normal: vec3, wpos: vec3) -> vec4 {
+            let base = self.col_a.mix(self.col_b, attr.z)
+            let hot = base.xyz + vec3(0.5, 0.4, 0.3) * pow(1.0 - t, 6.0)
+            let fade = (1.0 - t) * smoothstep(0.0, 0.08, t)
+            let boost = 0.85 + self.time_beat.w * 0.9
+            return vec4(hot * boost, fade)
+        }
+
+        fx_sprite: fn(uv: vec2, tint: vec4) -> vec4 {
+            let d = length(uv - vec2(0.5, 0.5)) * 2.0
+            let core = 1.0 - smoothstep(0.0, 0.5, d)
+            let halo = 1.0 - smoothstep(0.15, 1.0, d)
+            // SQUARE: toward a hard square pixel.
+            let q = abs(uv - vec2(0.5, 0.5)) * 2.0
+            let sq = (1.0 - smoothstep(0.75, 0.9, max(q.x, q.y))) * 0.4
+            let a = mix(clamp(core + halo * 0.5, 0.0, 1.0), sq, self.user_b.y) * tint.w
+            return vec4(tint.x * a, tint.y * a, tint.z * a, 0.0)
+        }
+    }
+}

@@ -1,0 +1,131 @@
+// SNAP CUT — the word being sung, hard-cut to a new framing on every beat
+// (or every half beat, or every other beat, doubling when the room is
+// loud): each cut throws the whole word to a hashed size and offset
+// (sometimes aligned left, centre or right), no easing, and the first cut
+// of every bar lands it home, big and centred. The caps and walls swap
+// yellow and pink on alternate cuts.
+// Dials: SIZE RANGE, OFFSET RANGE, SUBDIVISION (half, one, two cuts a
+// beat), TILT RANGE (how far the off-home cuts lean), ZOOM (how big every
+// cut frames the word), FLOOD (how strongly the other colour floods
+// in from the corner), BEAT (how hard the beat cuts it: 0 no cuts, the
+// word gliding smoothly through the same framings at the same pace with no
+// punch, flash or colour swap; 1 the hard cuts; a light touch by default).
+fn cuts() {
+    let q = clamp(subdivision, 0.0, 1.0)
+    let sub = if q < 0.34 { 0.5 } elif q > 0.66 { 2.0 } else { 1.0 }
+    sub * (1.0 + step(0.6, energy))
+}
+// The framing of cut j at `sub` cuts a beat, as the glyph fn frames a cut
+// (for the glide): (scale, x, y, tilt); the first cut of a bar is home.
+fn framing(j, sub) {
+    let per = 4.0 * sub
+    let home = 1.0 - step(1.0, j - floor(j / per) * per)
+    let k0 = wrap(j, 61.0)
+    let h1 = hash1(k0 * 1.31 + 0.17)
+    let h2 = hash1(k0 * 2.77 + 0.53)
+    let h3 = hash1(k0 * 4.19 + 0.91)
+    let k = mix(1.25 + (h1 - 0.5) * 2.0 * 0.6 * knob(size_range), 1.5, home)
+    let reach = size * 2.6 * knob(offset_range)
+    let align = (floor(h3 * 2.99) - 1.0) * width * 0.25 * k
+    let ox = ((h2 - 0.5) * reach + align) * (1.0 - home)
+    let oy = (h3 - 0.5) * reach * 1.1 * (1.0 - home)
+    let tilt = (hash1(k0 * 5.63 + 0.29) - 0.5) * 0.14 * (1.0 - home)
+    vec4(k, ox, oy, tilt)
+}
+// The glide: a uniform cubic B-spline over the framings on a steady clock
+// u in cuts (u = j is near framing j), at `sub` cuts a beat.
+fn glide(u, sub) {
+    let j = floor(u)
+    let f = u - j
+    let ff = f * f
+    let fff = ff * f
+    let r = 1.0 - f
+    (framing(j - 1.0, sub) * (r * r * r) + framing(j, sub) * (3.0 * fff - 6.0 * ff + 4.0) + framing(j + 1.0, sub) * (0.0 - 3.0 * fff + 3.0 * ff + 3.0 * f + 1.0) + framing(j + 2.0, sub) * fff) / 6.0
+}
+Kinetic{
+    name: "Snap Cut"
+    text: "SNAP"  case: @upper  font: @bold
+    size: 1.0  depth: 0.18  bevel: 0.025
+    camera: {dist: 6.5}
+    colors: {bg: #x07070a a: #xfff35c b: #x1d1b2c c: #xff2f7e}
+    dials: {size_range: 0.5 offset_range: 0.5 subdivision: 0.5 tilt_range: 0.5 zoom: 0.5 flood: 0.5 beat_amt: 0.25}
+    post: [Glow{threshold: 1.1 strength: 0.4}]
+    glyph: fn(g, o) {
+        let sub = cuts()
+        let cut = floor(beat * sub)
+        let home = 1.0 - step(1.0 / sub, wrap(beat, 4.0))
+        let k0 = wrap(cut, 61.0)
+        let h1 = hash1(k0 * 1.31 + 0.17)
+        let h2 = hash1(k0 * 2.77 + 0.53)
+        let h3 = hash1(k0 * 4.19 + 0.91)
+        let k = mix(1.25 + (h1 - 0.5) * 2.0 * 0.6 * knob(size_range), 1.5, home)
+        let reach = size * 2.6 * knob(offset_range)
+        let align = (floor(h3 * 2.99) - 1.0) * width * 0.25 * k
+        let ox = ((h2 - 0.5) * reach + align) * (1.0 - home)
+        let oy = (h3 - 0.5) * reach * 1.1 * (1.0 - home)
+        // Each cut lands with a two-frame punch (a hair over size, settling
+        // at once) and a small hashed tilt; the kick drives the punch.
+        let age = (beat * sub - cut) / sub
+        let punch = 1.0 + (0.07 + 0.08 * max(bass, band(0.1))) * exp(0.0 - age * 28.0) * beat_amt
+        let tr = tilt_range * tilt_range * 4.0
+        let tilt = (hash1(k0 * 5.63 + 0.29) - 0.5) * (0.14 * tr) * (1.0 - home)
+        // BEAT under 1 trades the cut for the glide through the same
+        // framings at the same pace: the steady clock runs half a cut behind
+        // the cuts (so it passes each framing mid-cut) at the base rate (the
+        // room's doubling left out, so nothing jumps). Size, x and y run a
+        // third of a cut apart (the tilt half), so their surges between
+        // framings cancel and the glide keeps an even pace through the beat.
+        // At 0 it never cuts.
+        let q = clamp(subdivision, 0.0, 1.0)
+        let sub0 = if q < 0.34 { 0.5 } elif q > 0.66 { 2.0 } else { 1.0 }
+        let u = beat * sub0 - 0.5
+        let gl = vec4(glide(u, sub0).x, glide(u + 0.3333333, sub0).y, glide(u + 0.6666667, sub0).z, glide(u + 0.5, sub0).w * tr)
+        let fr = vec4(k, ox, oy, tilt) * beat_amt + gl * (1.0 - beat_amt)
+        let kp = fr.x * punch * (zoom + 0.5)
+        let px = g.rest.x * kp
+        let py = g.rest.y * kp
+        o.pos = vec3(px * cos(fr.w) - py * sin(fr.w) + fr.y, px * sin(fr.w) + py * cos(fr.w) + fr.z, g.rest.z)
+        o.rot = qz(fr.w)
+        o.scale = vec3(kp)
+        // The yellow / pink swap on alternate cuts fades with BEAT.
+        o.attr = vec4(wrap(cut, 2.0) * beat_amt, age, 0.0, 0.0)
+    }
+    look: fn() -> vec4 {
+        let n = self.n()
+        let vd = self.vd()
+        let key = max(dot(n, normalize(vec3(0.3, 0.5, 0.8))), 0.0)
+        let odd = self.attr.x
+        let face = self.col_a.xyz.mix(self.col_c.xyz, odd)
+        let edge = self.col_c.xyz.mix(self.col_a.xyz, odd)
+        // Poster ink: flat and saturated, a slight sheen down the cap and a
+        // white flash for the first frames of a cut.
+        let grad = 0.94 + 0.14 * (1.0 - self.luv.y)
+        let flash = exp(0.0 - self.attr.y * 50.0) * 0.14 * self.beat_amt()
+        let mut base = face * grad * (0.78 + 0.3 * key) + vec3(1.0, 1.0, 1.0) * (self.spec(n, vd, 30.0) * 0.18 + flash)
+        if self.face > 0.5 { base = edge * (0.3 + 0.5 * key) }
+        if self.face > 2.5 { base = face.mix(vec3(1.0, 1.0, 1.0), 0.35) * (0.6 + 0.6 * key) }
+        return vec4(base, 1.0)
+    }
+    // The ground cuts with the word: a deep wash of the other colour from
+    // one corner, swapping sides on alternate cuts, a hard white frame
+    // flash on the cut.
+    backdrop: fn() -> vec4 {
+        let uv = self.pos
+        let q = clamp(self.p.z, 0.0, 1.0)
+        let mut sub = 1.0
+        if q < 0.34 { sub = 0.5 }
+        if q > 0.66 { sub = 2.0 }
+        let cut = floor(self.beat * sub)
+        // The swap and the flash fade with BEAT.
+        let ba = self.beat_amt()
+        let odd = modf(cut, 2.0) * ba
+        let age = (self.beat * sub - cut) / sub
+        let other = self.col_c.xyz.mix(self.col_a.xyz, odd)
+        let corner = vec2(odd, 1.0)
+        let d = length((uv - corner) * vec2(1.4, 1.0))
+        let wash = exp(0.0 - d * d * 2.2) * (0.16 * (self.flood() * self.flood() * 4.0))
+        let flash = exp(0.0 - age * 40.0) * 0.03 * (1.0 + self.audio_hit.x) * ba
+        let rgb = self.col_bg.xyz + other * wash + vec3(1.0, 1.0, 1.0) * flash
+        return vec4(rgb, 1.0)
+    }
+}

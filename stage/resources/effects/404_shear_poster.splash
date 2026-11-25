@@ -1,0 +1,24 @@
+// SHEAR POSTER — a paragraph set as a poster: the words wrap into a
+// centred block with runs of slashes, hashes and tildes spliced between
+// them as graphic marks, and on every slot some of the words throw
+// themselves into a hard italic — leaning left or right, then standing
+// back up — while the rest hold upright. Each four-bar phrase the poster
+// builds itself on word by word and clears away at the end.
+//
+// Drawn by the kinetic kit `404_shear_poster` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "Shear Poster"
+    engine: "kinetic"
+    kit: "404_shear_poster"
+    category: "generative"
+    seed: 371
+    text_source: "input"
+    text: "LOUD /// COLOURS FOR ### A QUIET ROOM ~~~ WE BUILD IT +++ AGAIN TONIGHT"
+    case: "upper"
+    color_bg: #xefe9dc
+    color_a: #x151515
+    color_b: #x8a8578
+    color_c: #xd7261e
+}

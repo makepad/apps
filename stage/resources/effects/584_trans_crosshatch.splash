@@ -1,0 +1,94 @@
+// Ported from https://github.com/gl-transitions/gl-transitions (transitions/crosshatch.glsl) by pthrasher, MIT licence.
+// Original notice, kept as written: "License: MIT", "Author:
+// pthrasher", "adapted by gre from
+// https://gist.github.com/pthrasher/04fd9a7de4012cbb03f6".
+//
+// CROSSHATCH — deck B scratches in from the middle of the frame as a
+// mesh of hairline rows and columns: each row and each column has its
+// own random start, so the reveal reads as hatching drawn outward, and a
+// short fade at each end of the throw makes the cut in and out soft.
+//
+// THRESH is the original's `threshold` (how far from the centre the
+// hatching reaches per unit of fader), 0.5..5.5 across the knob, resting
+// on 3 at mid-knob. FADE is the original's `fadeEdge`, the length of the
+// soft fade at each end: 0..0.5 across the knob, resting on 0.1 (knob
+// 0.2). The centre stays the original's middle of the frame at rest.
+//
+// After those two: ANGLE turns the hatching, from the original's rows
+// and columns (0) to a true diagonal crosshatch at 45 degrees (1).
+// LINES draws the hatching with thicker strokes: 0 the original's
+// hairlines a pixel wide, 1 broad bands about a twentieth of the frame.
+// ACROSS and DOWN move the centre the hatching grows from: ACROSS from
+// the left edge (0) to the right edge (1), DOWN from the top (0) to the
+// bottom (1), both resting on the middle.
+//
+// Port notes (the same in every gl-transitions port): GL's uv runs
+// bottom-up and ours top-down, so the hook works on a flipped y and the
+// gl_from / gl_to helpers flip it back when they sample; `progress` is
+// the fader `t`; the from/to textures are deck A and B. FADE never quite
+// reaches 0, so its smoothsteps keep two different edges.
+//
+// The gl-transitions licence, which this port carries with it:
+//
+//   MIT License
+//
+//   Copyright (c) 2017-present gl-transitions contributors
+//
+//   Permission is hereby granted, free of charge, to any person obtaining
+//   a copy of this software and associated documentation files (the
+//   "Software"), to deal in the Software without restriction, including
+//   without limitation the rights to use, copy, modify, merge, publish,
+//   distribute, sublicense, and/or sell copies of the Software, and to
+//   permit persons to whom the Software is furnished to do so, subject to
+//   the following conditions:
+//
+//   The above copyright notice and this permission notice shall be
+//   included in all copies or substantial portions of the Software.
+//
+//   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+//   EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+//   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+//   NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+//   LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+//   OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+//   WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+{
+    name: "Crosshatch"
+    engine: "transition"
+    dials: [
+        {name: "THRESH", bind: "p0", default: 0.5},
+        {name: "FADE", bind: "p1", default: 0.2},
+        {name: "ANGLE", bind: "p4", default: 0.0},
+        {name: "LINES", bind: "p5", default: 0.0},
+        {name: "ACROSS", bind: "p6", default: 0.5},
+        {name: "DOWN", bind: "p7", default: 0.5}
+    ]
+    shader: draw.DrawVjFxDuo {
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            // ANGLE, LINES, ACROSS and DOWN: the hatching worked out again
+            // from terms of its own, only while one of them is off its rest
+            // and the fader is between the ends, so the stock hatching below
+            // stands as it is and both end frames are the stock's.
+            if (self.user_b.x + self.user_b.y + abs(self.user_b.z - 0.5) + abs(self.user_b.w - 0.5)) * t * (1.0 - t) > 0.0 {
+                let hp = vec2(uv.x, 1.0 - uv.y)
+                let hth = mix(0.5, 5.5, self.user.x)
+                let hfade = max(self.user.y * 0.5, 0.001)
+                let hdist = distance(vec2(self.user_b.z, 1.0 - self.user_b.w), hp) / hth
+                let ha = self.user_b.x * 0.7853982
+                let hr = vec2(hp.x * cos(ha) - hp.y * sin(ha), hp.x * sin(ha) + hp.y * cos(ha))
+                let hn = 20.0 * pow(40.0, 1.0 - self.user_b.y)
+                let hq = mix(hr, floor(hr * hn) / hn, step(0.0001, self.user_b.y))
+                let hrr = t - min(hash_sin2(vec2(hq.y, 0.0)), hash_sin2(vec2(0.0, hq.x)))
+                let hm = mix(0.0, mix(step(hdist, hrr), 1.0, smoothstep(1.0 - hfade, 1.0, t)), smoothstep(0.0, hfade, t))
+                return self.deck_a(uv).mix(self.deck_b(uv), hm)
+            }
+            let p = vec2(uv.x, 1.0 - uv.y)
+            let threshold = mix(0.5, 5.5, self.user.x)
+            let fade = max(self.user.y * 0.5, 0.001)
+            let dist = distance(vec2(0.5, 0.5), p) / threshold
+            let r = t - min(hash_sin2(vec2(p.y, 0.0)), hash_sin2(vec2(0.0, p.x)))
+            let m = mix(0.0, mix(step(dist, r), 1.0, smoothstep(1.0 - fade, 1.0, t)), smoothstep(0.0, fade, t))
+            return self.deck_a(uv).mix(self.deck_b(uv), m)
+        }
+    }
+}

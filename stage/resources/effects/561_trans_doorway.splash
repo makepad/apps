@@ -1,0 +1,133 @@
+// Ported from https://github.com/gl-transitions/gl-transitions (transitions/doorway.glsl) by gre, MIT licence.
+// Original notice, kept as written: "Author: gre", "License: MIT".
+//
+// DOORWAY — deck A splits down the middle into two doors that slide
+// apart with a touch of perspective, and deck B comes up out of the
+// depth behind them to meet the camera, mirrored in a black floor while
+// it is small. REFLECT is the floor reflection's strength, PERSP how
+// hard the doors foreshorten, both the original's own parameters 0..1
+// across the knob (resting on 0.4 and 0.4). DEPTH is how far back deck B
+// starts (the original's `depth`, 1 to 5 across the knob, resting on 3
+// at mid-knob). The other dials are this port's own. SPLIT moves the
+// seam the doors part at across the frame (a fifth in from the left at
+// 0, from the right at 1, resting at mid on the original's centre).
+// SHADE darkens each door toward its opening edge as it swings (0 =
+// flat, the stock). LIGHT fills the dark room behind the doors with a
+// warm glow from the doorway (0 = black, the stock). FRONT brings deck
+// B in from in front of the camera instead of out of the depth (left
+// half of the knob the original's, the resting position; right half
+// from the front). All four are gone at both ends of the fader.
+//
+// Port notes (the same in every gl-transitions port): GL's uv runs
+// bottom-up and ours top-down, so the hook works on a flipped y and the
+// gl_from / gl_to helpers flip it back when they sample; `progress` is
+// the fader `t`; the from/to textures are deck A and B.
+//
+// The gl-transitions licence, which this port carries with it:
+//
+//   MIT License
+//
+//   Copyright (c) 2017-present gl-transitions contributors
+//
+//   Permission is hereby granted, free of charge, to any person obtaining
+//   a copy of this software and associated documentation files (the
+//   "Software"), to deal in the Software without restriction, including
+//   without limitation the rights to use, copy, modify, merge, publish,
+//   distribute, sublicense, and/or sell copies of the Software, and to
+//   permit persons to whom the Software is furnished to do so, subject to
+//   the following conditions:
+//
+//   The above copyright notice and this permission notice shall be
+//   included in all copies or substantial portions of the Software.
+//
+//   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+//   EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+//   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+//   NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+//   LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+//   OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+//   WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+{
+    name: "Doorway"
+    engine: "transition"
+    dials: [
+        {name: "REFLECT", bind: "p0", default: 0.4},
+        {name: "PERSP", bind: "p1", default: 0.4},
+        {name: "DEPTH", bind: "p2", default: 0.5},
+        {name: "SPLIT", bind: "p4", default: 0.5},
+        {name: "SHADE", bind: "p5", default: 0.0},
+        {name: "LIGHT", bind: "p6", default: 0.0},
+        {name: "FRONT", bind: "p7", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        // The floor mirror: the picture flipped under itself.
+        project: fn(p: vec2) -> vec2 {
+            return vec2(p.x, 0.0 - 1.2 * p.y - 0.02)
+        }
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            // SPLIT, SHADE, LIGHT and FRONT: the doorway worked out again
+            // from terms of its own, only while one of them is off its rest
+            // and the fader is between the ends, so the stock doorway below
+            // stands as it is and both end frames are the stock's.
+            if (abs(self.user_b.x - 0.5) + self.user_b.y + self.user_b.z + self.user_b.w) * t * (1.0 - t) > 0.0 {
+                let q0 = vec2(uv.x, 1.0 - uv.y)
+                let env = sin(t * 3.14159265)
+                let cx = mix(0.2, 0.8, self.user_b.x)
+                let left = 1.0 - step(cx, q0.x)
+                let wd = mix(1.0 - cx, cx, left)
+                let sl = abs(q0.x - cx) / wd - t
+                let mut pf = vec2(0.0 - 1.0, 0.0 - 1.0)
+                let mut dk = 1.0
+                if sl > 0.0 {
+                    let qd = q0 + vec2((2.0 * left - 1.0) * wd * t, 0.0)
+                    let d = 1.0 / (1.0 + self.user.y * t * (1.0 - sl))
+                    pf = vec2(qd.x, (qd.y - d * 0.5) * d + d * 0.5)
+                    dk = 1.0 - self.user_b.y * 0.85 * env * (1.0 - sl)
+                }
+                let dp = mix(1.0, 5.0, self.user.z)
+                let sz = mix(1.0, mix(dp, 1.0 / dp, step(0.5, self.user_b.w)), 1.0 - t)
+                let pt = (q0 - vec2(0.5, 0.5)) * sz + vec2(0.5, 0.5)
+                if inside_open(pf) > 0.5 {
+                    return vec4(self.gl_from(pf).xyz * dk, 1.0)
+                }
+                if inside_open(pt) > 0.5 {
+                    return self.gl_to(pt)
+                }
+                let lv = q0 - vec2(cx, 0.5)
+                let mut c = vec3(1.0, 0.86, 0.66) * (self.user_b.z * 0.8 * env * exp(0.0 - 5.0 * dot(lv, lv)))
+                let pr = vec2(pt.x, 0.0 - 1.2 * pt.y - 0.02)
+                if inside_open(pr) > 0.5 {
+                    c = c + self.gl_to(pr).xyz * (self.user.x * (1.0 - pr.y))
+                }
+                return vec4(c, 1.0)
+            }
+            let p = vec2(uv.x, 1.0 - uv.y)
+            let reflection = self.user.x
+            let perspective = self.user.y
+            let depth = mix(1.0, 5.0, self.user.z)
+            let mut pfr = vec2(0.0 - 1.0, 0.0 - 1.0)
+            let slit = 2.0 * abs(p.x - 0.5) - t
+            if slit > 0.0 {
+                // Each door slides toward its own side.
+                let side = 1.0 - 2.0 * step(0.5, p.x)
+                let q = p + vec2(side * 0.5 * t, 0.0)
+                let d = 1.0 / (1.0 + perspective * t * (1.0 - slit))
+                pfr = vec2(q.x, (q.y - d * 0.5) * d + d * 0.5)
+            }
+            let size = mix(1.0, depth, 1.0 - t)
+            let pto = (p - vec2(0.5, 0.5)) * size + vec2(0.5, 0.5)
+            if inside_open(pfr) > 0.5 {
+                return self.gl_from(pfr)
+            }
+            if inside_open(pto) > 0.5 {
+                return self.gl_to(pto)
+            }
+            let mut c = vec4(0.0, 0.0, 0.0, 1.0)
+            let pr = self.project(pto)
+            if inside_open(pr) > 0.5 {
+                c = c + self.gl_to(pr) * (reflection * (1.0 - pr.y))
+            }
+            return c
+        }
+    }
+}

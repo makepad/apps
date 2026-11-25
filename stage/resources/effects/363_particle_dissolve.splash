@@ -1,0 +1,24 @@
+// PARTICLE DISSOLVE — the line being sung, drawn in thousands of points:
+// it sits crisp and white through the first half of the bar, the kick on
+// beat three blows every point outward off the letters into cyan sparks,
+// and they spring home, overshooting and settling, so the line reads
+// again on the downbeat; the music's energy keeps a restless shimmer on
+// the points at rest.
+//
+// Drawn by the kinetic kit `363_particle_dissolve` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "Particle Dissolve"
+    engine: "kinetic"
+    kit: "363_particle_dissolve"
+    category: "generative"
+    seed: 30
+    text_source: "lyrics"
+    text: "BREAK IT DOWN"
+    case: "upper"
+    color_bg: #x020308
+    color_a: #x33e6ff
+    color_b: #x2a6cff
+    color_c: #xffffff
+}

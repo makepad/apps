@@ -1,0 +1,7 @@
+use mod.motion.*
+// A rubber stamp slams onto the form: worn ink in a ruled border.
+Motion{
+    label: "Ink stamp (3D)"
+    duration: 3.0
+    layers: [Text3D{preset: @ink_stamp text: "APPROVED" fit: 0.5}]
+}

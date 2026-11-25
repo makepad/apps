@@ -1,0 +1,179 @@
+// Ported from https://github.com/gl-transitions/gl-transitions (transitions/FilmBurn.glsl) by Anastasia Dunbar, MIT licence.
+// Original notice, kept as written: "Author: Anastasia Dunbar",
+// "License: MIT".
+//
+// FILM BURN — the reel catches fire between the two shots: warm light
+// leaks bloom and wander over the frame in orange sine-wave bands and
+// drifting hot spots, the picture swims out of focus and breathes in and
+// out, and under the burn deck A snaps over to deck B on a steep
+// sigmoid. Everything is keyed to the fader, so the burn is the same on
+// every pass.
+//
+// SEED picks the burn: the original's `Seed`, 0..10 across the knob,
+// resting on 2.31 (knob 0.231).
+//
+// After it: BURN is how hot the light leaks run, 0 none (a soft blurred
+// cut alone), the resting middle the original's, 1 twice as bright.
+// BLUR is how far the picture swims out of focus, 0 sharp all the way,
+// the resting middle the original's, 1 four times as far. LEAN moves
+// the cut under the burn: 0 deck A holds late, the resting middle the
+// original's half-way snap, 1 deck B arrives early. COLD turns the warm
+// orange leaks to a cold blue (0 = the original's warm burn). All four
+// are gone at both ends of the fader, as the burn itself is.
+//
+// Port notes (the same in every gl-transitions port): GL's uv runs
+// bottom-up and ours top-down, so the hook works on a flipped y and the
+// gl_from / gl_to helpers flip it back when they sample; `progress` is
+// the fader `t`; the from/to textures are deck A and B. The 13 light-
+// leak terms and the 50-tap blur ring are the original's loops (its
+// `degrees()` of an angle already in degrees is kept, as a multiply
+// by 180 / pi since Metal has no degrees(); it is what
+// scatters the ring). At both ends the burn and the blur are multiplied
+// by sin(pi t), so the picture lands on each deck.
+//
+// The gl-transitions licence, which this port carries with it:
+//
+//   MIT License
+//
+//   Copyright (c) 2017-present gl-transitions contributors
+//
+//   Permission is hereby granted, free of charge, to any person obtaining
+//   a copy of this software and associated documentation files (the
+//   "Software"), to deal in the Software without restriction, including
+//   without limitation the rights to use, copy, modify, merge, publish,
+//   distribute, sublicense, and/or sell copies of the Software, and to
+//   permit persons to whom the Software is furnished to do so, subject to
+//   the following conditions:
+//
+//   The above copyright notice and this permission notice shall be
+//   included in all copies or substantial portions of the Software.
+//
+//   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+//   EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+//   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+//   NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+//   LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+//   OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+//   WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+{
+    name: "Film Burn"
+    engine: "transition"
+    dials: [
+        {name: "SEED", bind: "p0", default: 0.231},
+        {name: "BURN", bind: "p4", default: 0.5},
+        {name: "BLUR", bind: "p5", default: 0.5},
+        {name: "LEAN", bind: "p6", default: 0.5},
+        {name: "COLD", bind: "p7", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        sigmoid: fn(x: float, a: float) -> float {
+            if x > 0.5 {
+                return 1.0 - pow(2.0 - x * 2.0, a) / 2.0
+            }
+            return pow(x * 2.0, a) / 2.0
+        }
+        rand1: fn(co: float) -> float {
+            return fract(sin(co * 24.9898 + self.user.x * 10.0) * 43758.5453)
+        }
+        rand2: fn(co: vec2) -> float {
+            return fract(sin(dot(co, vec2(12.9898, 78.233))) * 43758.5453)
+        }
+        apow: fn(a: float, b: float) -> float {
+            return pow(abs(a), b) * sign(b)
+        }
+        smooth_mix: fn(a: float, b: float, c: float) -> float {
+            return mix(a, b, self.sigmoid(c, 2.0))
+        }
+        random: fn(co: vec2, shft: float) -> float {
+            let seed = self.user.x * 10.0
+            let c = co + vec2(10.0, 10.0)
+            let a = fract(sin(dot(c, vec2(12.9898 + floor(shft) * 0.5, 78.233 + seed))) * 43758.5453)
+            let b = fract(sin(dot(c, vec2(12.9898 + floor(shft + 1.0) * 0.5, 78.233 + seed))) * 43758.5453)
+            return self.smooth_mix(a, b, fract(shft))
+        }
+        smooth_random: fn(co: vec2, shft: float) -> float {
+            let lo = self.smooth_mix(self.random(floor(co), shft), self.random(floor(co + vec2(1.0, 0.0)), shft), fract(co.x))
+            let hi = self.smooth_mix(self.random(floor(co + vec2(0.0, 1.0)), shft), self.random(floor(co + vec2(1.0, 1.0)), shft), fract(co.x))
+            return self.smooth_mix(lo, hi, fract(co.y))
+        }
+        // The picture under the burn: A to B on a steep sigmoid.
+        picture: fn(p: vec2, t: float) -> vec4 {
+            return self.gl_from(p).mix(self.gl_to(p), self.sigmoid(t, 10.0))
+        }
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            // BURN, BLUR, LEAN and COLD: the burn worked out again from
+            // terms of its own, only while one of them is off its rest and
+            // the fader is between the ends, so the stock burn below stands
+            // as it is and both end frames are the stock's.
+            if (abs(self.user_b.x - 0.5) + abs(self.user_b.y - 0.5) + abs(self.user_b.z - 0.5) + self.user_b.w) * t * (1.0 - t) > 0.0 {
+                let fq0 = vec2(uv.x, 1.0 - uv.y)
+                let mut ff = 0.0
+                let mut fi = 0.0
+                loop {
+                    if fi > 12.5 {
+                        break
+                    }
+                    ff = ff + sin(fq0.x * self.rand1(fi) * 6.0 + t * 8.0 + self.rand1(fi + 1.43)) * sin(fq0.y * self.rand1(fi + 4.4) * 6.0 + t * 6.0 + self.rand1(fi + 2.4))
+                    let fspot = vec2(self.smooth_random(vec2(t * 1.3, t * 1.3), fi + 1.0), self.smooth_random(vec2(t * 0.5, t * 0.5), fi + 6.25))
+                    ff = ff + 1.0 - clamp(length(fq0 - fspot) * mix(20.0, 70.0, self.rand1(fi)), 0.0, 1.0)
+                    fi = fi + 1.0
+                }
+                ff = (ff + 4.0) / 11.0
+                let fs = sin(t * 3.14159265358979323)
+                let fwarm = vec3(self.apow(ff, 1.0), self.apow(ff * 0.7, 2.0 - fs), self.apow(ff * 0.6, 1.3)) * fs * 2.0 * self.user_b.x
+                let fburn = mix(fwarm, vec3(fwarm.z, fwarm.y, fwarm.x), self.user_b.w)
+                let ftt = pow(t, pow(3.0, 1.0 - 2.0 * self.user_b.z))
+                let fzoom = 1.0 + self.smooth_random(vec2(t * 5.0, t * 5.0), 6.3) * fs * 0.05
+                let fq = (fq0 - vec2(0.5, 0.5)) * fzoom + vec2(0.5, 0.5)
+                let fblur = fs * 0.12 * self.user_b.y * self.user_b.y
+                let mut facc = vec4(0.0, 0.0, 0.0, 0.0)
+                let mut fk = 0.0
+                loop {
+                    if fk > 49.5 {
+                        break
+                    }
+                    let fang = fk / 50.0 * 360.0 * 57.29577951308232
+                    let fo = vec2(cos(fang), sin(fang)) * (self.rand2(vec2(fk, fq.x + fq.y)) + fblur)
+                    facc = facc + self.picture(fq + fo * fblur, ftt)
+                    fk = fk + 1.0
+                }
+                facc = facc / 50.0
+                return vec4(facc.x + fburn.x, facc.y + fburn.y, facc.z + fburn.z, 1.0)
+            }
+            let pi = 3.14159265358979323
+            let p0 = vec2(uv.x, 1.0 - uv.y)
+            // The light leaks: 13 sine bands and 13 wandering hot spots.
+            let mut f = 0.0
+            let mut i = 0.0
+            loop {
+                if i > 12.5 {
+                    break
+                }
+                f = f + sin(p0.x * self.rand1(i) * 6.0 + t * 8.0 + self.rand1(i + 1.43)) * sin(p0.y * self.rand1(i + 4.4) * 6.0 + t * 6.0 + self.rand1(i + 2.4))
+                let spot = vec2(self.smooth_random(vec2(t * 1.3, t * 1.3), i + 1.0), self.smooth_random(vec2(t * 0.5, t * 0.5), i + 6.25))
+                f = f + 1.0 - clamp(length(p0 - spot) * mix(20.0, 70.0, self.rand1(i)), 0.0, 1.0)
+                i = i + 1.0
+            }
+            f = (f + 4.0) / 11.0
+            let s = sin(t * pi)
+            let burn = vec3(self.apow(f, 1.0), self.apow(f * 0.7, 2.0 - s), self.apow(f * 0.6, 1.3)) * s
+            // The picture breathes and swims out of focus.
+            let zoom = 1.0 + self.smooth_random(vec2(t * 5.0, t * 5.0), 6.3) * s * 0.05
+            let p = (p0 - vec2(0.5, 0.5)) * zoom + vec2(0.5, 0.5)
+            let blur = s * 0.03
+            let mut acc = vec4(0.0, 0.0, 0.0, 0.0)
+            let mut k = 0.0
+            loop {
+                if k > 49.5 {
+                    break
+                }
+                let ang = k / 50.0 * 360.0 * 57.29577951308232
+                let q = vec2(cos(ang), sin(ang)) * (self.rand2(vec2(k, p.x + p.y)) + blur)
+                acc = acc + self.picture(p + q * blur, t)
+                k = k + 1.0
+            }
+            acc = acc / 50.0
+            return vec4(acc.x + burn.x, acc.y + burn.y, acc.z + burn.z, 1.0)
+        }
+    }
+}

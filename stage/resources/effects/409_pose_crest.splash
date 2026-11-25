@@ -1,0 +1,25 @@
+// POSE CREST — the console's TEXT field wrapped into a short stack of
+// lines, and every two beats each line is thrown into a new pose drawn
+// from a small library: an arch, a bow-tie taper, a fan of rays, a lean, a
+// zigzag, a diagonal, a wave, a staircase, or plain rest. The letters ease
+// from the pose they hold to the new one — letter after letter, line after
+// line — and hold it until the next change. Behind the type a rounded
+// crest breathes to the size of whatever shape the lines have taken.
+//
+// Drawn by the kinetic kit `409_pose_crest` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "Pose Crest"
+    engine: "kinetic"
+    kit: "409_pose_crest"
+    category: "generative"
+    seed: 47
+    text_source: "input"
+    text: "MAKE SOME NOISE"
+    case: "upper"
+    color_bg: #x0e0b16
+    color_a: #xff5e5b
+    color_b: #x32d3a8
+    color_c: #xfff2d6
+}

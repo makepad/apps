@@ -1,0 +1,503 @@
+// STOCKCHARTS: a procedural candlestick terminal, driven by the beat.
+//
+// The price is a pure function of the beat clock: candle k (committed at
+// exactly `per_beat` candles per beat) moves by a hashed Gaussian step of
+// candle k, its size spiking with the beat envelope over the candle and
+// slammed by a crash cascade (a hashed chance per bar, running most of the
+// bar with doubled volatility and a hard downward bias). The `walk` pass
+// sums the steps over the visible window each frame (plus the moving
+// average's history before it), so there is no state: a seek lands on the
+// same chart, a paused clock holds it, and the buffers keep one size. The
+// LIVE candle grows through its candle period and ticks every frame (a
+// jitter that spikes on the beat); the chart scrolls by the fractional
+// candle clock; the price window fits the visible candles, the one leaving
+// on the left fading out of it, so the scale moves without jumps.
+//
+// The look: crisp, pixel-exact candles (every thin line is at least a
+// pixel wide and anti-aliased at a pixel), bodies with a glassy gradient
+// and an HDR rim, hairline wicks, volume bars along the floor, a glowing
+// moving-average line over a soft area fill, a crosshair and price line
+// with a core and a halo, a price tag on the axis, CRT scanlines and the
+// panic wash. No glyphs: axis ticks are dashes.
+//
+// Keys: candles (96 visible, 16..400), per_beat (1), vol (0.9 % step),
+// drift (0 bias), spike (1.2 beat volatility gain), cascade (0..1 chance
+// per bar), bar (4 beats), width/height (14/7), body_w (0.62 of the
+// pitch), ma (12, 0 = off, <= 64), grid_x (4), grid_y (7), scan (14, 0 =
+// off); new: volume (1: volume bars), area (1: the fill under the average).
+// Bindings: p0 = brightness gain, p1 = crosshair glow, p2 = panic tint.
+// Dials, the stock list (a document with a dials block of its own shows
+// that instead): GAIN (p0), GLOW (p1), PANIC (p2) as bound above, then two
+// in the default fx_color, so a document that writes its own colour writes
+// its own: BURN (p4) lights the candle bodies hotter, the big moves most,
+// FADE (p5) lets the old candles fade out toward the left edge. Both rest
+// at 0, the stock look.
+// Hook: fx_color(t = age 0..1 (1 oldest), attr = (class, age, up/axis,
+// size), normal, wpos) -> vec4; classes 0 body, 1 wick, 2 grid, 3
+// crosshair (attr.z 0 price line, 1 time line, 2 dot), 4 moving average,
+// 5 axis tick (the volume bars and the price tag take the body colour, the
+// area fill the average's).
+// Content (`content:` -> fog.z): the channel video dimmed and scanlined
+// behind the tape (class 6).
+//
+// Vertex channels: pos = world, id = class (+ 7 volume, 8 area, 9 price
+// tag), normal = (quad width, quad height, halo px) for axis-aligned quads
+// / (across x, across y, core half width) for the average, aux = age, uv =
+// quad uv, r0 = up / axis, r1 = move size.
+//
+// Instances: shape = (scan, cascade running, height, width).
+mod.draw.DrawVjFxCharts = mod.draw.DrawVjFxBase{
+    alpha_blend: true
+    depth_write: false
+
+    v_color: varying(vec4f)
+    v_uv: varying(vec2f)
+    v_world: varying(vec3f)
+    // (quad px x, quad px y, core px x, core px y)
+    v_px: varying(vec4f)
+    // (class, halo, up, 0)
+    v_kind: varying(vec4f)
+
+    // Document hook: element colour. t = age 0..1 (1 = oldest), attr =
+    // (class, age, up/axis, size).
+    fx_color: fn(t: float, attr: vec4, normal: vec3, wpos: vec3) -> vec4 {
+        let class = attr.x
+        if class < 0.5 {
+            // Candle body: col_a up / col_b down, big moves burn.
+            let base = self.col_b.mix(self.col_a, step(0.5, attr.z))
+            let burn = 0.75 + attr.w * 0.7 + self.time_beat.w * (1.0 - t) * 0.6
+            // BURN (p4) and FADE (p5), both 0 at rest.
+            let hot = 1.0 + self.user_b.x * (1.2 + attr.w * 3.0)
+            let fade = 1.0 - self.user_b.y * t * 0.95
+            return vec4(base.xyz * (burn * hot), (1.0 - t * 0.55) * fade)
+        }
+        if class < 1.5 {
+            let base = self.col_b.mix(self.col_a, step(0.5, attr.z))
+            let fade = 1.0 - self.user_b.y * t * 0.95
+            return vec4(base.xyz * 0.55, ((1.0 - t * 0.55) * 0.8) * fade)
+        }
+        if class < 2.5 {
+            return vec4(self.col_a.xyz * 0.16, 0.5)
+        }
+        if class < 3.5 {
+            let g = 0.55 + self.user.y * 0.5 + self.time_beat.w * 0.25
+            return vec4(self.col_c.xyz * g, 0.8)
+        }
+        if class < 4.5 {
+            return vec4(self.col_c.xyz * 0.5 + self.col_a.xyz * 0.4, 0.85)
+        }
+        return vec4(self.col_a.xyz * 0.6, 0.9)
+    }
+
+    vertex: fn() {
+        let cls = self.geom.geom_id
+        let age = self.geom.geom_pad
+        let up = self.geom.geom_tail_pad_0
+        let size = self.geom.geom_tail_pad_1
+        let uv = self.geom.geom_uv
+        let nq = self.geom.geom_normal
+        let mut pos = self.geom.geom_pos
+        // Pixels per world unit here (the chart is a plane facing the
+        // camera): the scale that makes every line crisp.
+        let w0 = self.draw_list.view_transform * vec4(pos.x, pos.y, pos.z, 1.0)
+        let v0 = self.draw_pass.camera_view * w0
+        let c1 = self.draw_pass.camera_projection * v0
+        let c2 = self.draw_pass.camera_projection * (v0 + vec4(0.0, 1.0, 0.0, 0.0))
+        let ppw = max(abs(c2.y / c2.w - c1.y / c1.w) * 0.5 * self.view_size.z, 0.001)
+        let mut px = vec4(1.0, 1.0, 100000.0, 100000.0)
+        if cls > 3.5 && cls < 4.5 {
+            // The moving average: centre line in, a core and a halo out.
+            let core = max(nq.z * ppw, 1.1)
+            let half = core + 7.0
+            let side = uv.y * 2.0 - 1.0
+            pos = pos + vec3(nq.x, nq.y, 0.0) * (side * half / ppw)
+            px = vec4(1.0, half * 2.0, 100000.0, core * 2.0)
+        } else {
+            if nq.z > -0.5 {
+                // An axis-aligned quad: at least a pixel, plus its halo.
+                let spx = vec2(abs(nq.x), abs(nq.y)) * ppw
+                let eff = max(spx + vec2(nq.z * 2.0, nq.z * 2.0), vec2(1.25, 1.25))
+                let grow = (eff - spx) * 0.5 / ppw
+                pos = pos + vec3((uv.x * 2.0 - 1.0) * grow.x, (uv.y * 2.0 - 1.0) * grow.y, 0.0)
+                px = vec4(eff.x, eff.y, spx.x, spx.y)
+            }
+        }
+        let world = self.draw_list.view_transform * vec4(pos.x, pos.y, pos.z, 1.0)
+        self.v_world = world.xyz
+        self.v_uv = uv
+        self.v_px = px
+        // The hook's classes: volume bars and the price tag are bodies, the
+        // area fill is the average.
+        let mut hc = cls
+        if cls > 6.5 {
+            hc = 0.0
+            if cls < 8.5 {
+                if cls > 7.5 {
+                    hc = 4.0
+                }
+            }
+        }
+        self.v_color = self.fx_color(age, vec4(hc, age, up, size), vec3(0.0, 0.0, 1.0), world.xyz)
+        self.v_kind = vec4(cls, nq.z, up, 0.0)
+        let view_pos = self.draw_pass.camera_view * world
+        self.vertex_pos = self.draw_pass.camera_projection * view_pos
+        return self.vertex_pos
+    }
+
+    pixel: fn() {
+        let f = self.v_uv
+        let cls = self.v_kind.x
+        let scan = 0.88 + 0.12 * sin(self.v_world.y * self.shape.x * 3.14159265)
+        if cls > 5.5 && cls < 6.5 {
+            // CONTENT BACKDROP: the channel video dimmed and scanlined
+            // behind the tape, drifting a whisper. fog.z pre-gates it.
+            let cm = self.fog.z
+            let uv = vec2(
+                clamp(f.x + sin(self.time_beat.x * 0.11) * 0.012, 0.0, 1.0),
+                clamp(1.0 - f.y + cos(self.time_beat.x * 0.09) * 0.008, 0.0, 1.0)
+            )
+            let tx = self.tex0.sample(uv)
+            let vig = smoothstep(0.0, 0.10, min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y)))
+            let lvl = 0.50 * cm * vig * scan * (1.0 + self.time_beat.w * 0.15)
+            return vec4(tx.xyz * lvl, cm * vig)
+        }
+        // Pixel geometry: e = how far outside the core, in pixels.
+        let d = abs(f - vec2(0.5, 0.5)) * self.v_px.xy
+        let e = d - self.v_px.zw * 0.5
+        let mut cov = clamp(0.5 - e.x, 0.0, 1.0) * clamp(0.5 - e.y, 0.0, 1.0)
+        let out = max(max(e.x, e.y), 0.0)
+        let mut halo = exp(0.0 - out / 3.5) * step(0.5, self.v_kind.y) * (1.0 - cov)
+        let mut rgb = self.v_color.xyz
+        let mut a = self.v_color.w
+        if cls < 0.5 {
+            // Body: a glassy gradient, a bright top, an HDR rim a pixel and
+            // a half wide.
+            let inside = 0.0 - max(e.x, e.y)
+            let rim = clamp(1.8 - inside, 0.0, 1.0)
+            let grad = 0.55 + 0.45 * f.y + 0.35 * smoothstep(0.75, 1.0, f.y)
+            rgb = rgb * (grad + rim * 0.9)
+            halo = halo * 0.35
+        }
+        if cls > 0.5 && cls < 1.5 {
+            rgb = rgb * 1.3
+        }
+        if cls > 1.5 && cls < 2.5 {
+            // Grid: a hairline and a faint phosphor bleed.
+            rgb = rgb * 2.2
+            halo = halo * 0.6
+        }
+        if cls > 2.5 && cls < 3.5 {
+            if self.v_kind.z > 1.5 {
+                // The dot: round, a hot core.
+                let r = length((f - vec2(0.5, 0.5)) * self.v_px.xy)
+                let rr = self.v_px.z * 0.5
+                cov = clamp(0.5 - (r - rr), 0.0, 1.0)
+                halo = exp(0.0 - max(r - rr, 0.0) / 5.0) * (1.0 - cov)
+                rgb = rgb * (1.0 + 1.2 * cov)
+            } else {
+                rgb = rgb * 1.3
+                halo = halo * 0.6
+            }
+        }
+        if cls > 3.5 && cls < 4.5 {
+            // The average: an HDR core and its glow.
+            rgb = rgb * 1.35
+            halo = exp(0.0 - max(e.y, 0.0) / 2.0) * (1.0 - cov) * 0.35
+        }
+        if cls > 6.5 && cls < 7.5 {
+            // Volume: faint bars, brighter at the top.
+            a = a * (0.18 + 0.3 * f.y)
+        }
+        if cls > 7.5 && cls < 8.5 {
+            // Area under the average: a soft gradient to the floor.
+            cov = 1.0
+            halo = 0.0
+            a = a * 0.16 * f.y * f.y
+        }
+        if cls > 8.5 {
+            // The price tag.
+            rgb = rgb * 1.8
+            halo = halo * 0.5
+        }
+        let aa = clamp(cov * a, 0.0, 1.0)
+        let gain = (1.0 + self.user.x) * scan
+        let panic = clamp(self.user.z + self.shape.y * (0.3 + self.time_beat.w * 0.5), 0.0, 1.0)
+        rgb = rgb.mix(vec3(1.0, 0.16, 0.10), panic * 0.55)
+        // Premultiplied: the core over, the halo added.
+        return vec4(rgb * (aa + halo * a * 0.7) * gain, aa)
+    }
+}
+
+{
+    engine: "stockcharts"
+    aliases: ["charts", "candles"]
+    shader: "DrawVjFxCharts"
+    dials: [
+        {name: "GAIN" default: 0.5}, {name: "GLOW" default: 0.5}, {name: "PANIC" default: 0.0},
+        {name: "BURN", bind: "p4", default: 0.0},
+        {name: "FADE", bind: "p5", default: 0.0}
+    ]
+    keys: {bar: "bar_beats"}
+    post: [mod.vjpost_types.Glow{strength: 0.3 threshold: 1.0}]
+
+    // THE WALK: the window's candles, oldest first (64 candles of average
+    // history, then the visible ones, the live one last), then two records
+    // (low, high, price, candle clock fraction) and (cascade, candle clock,
+    // 0, 0). One element: a running sum.
+    walk: Kernel{
+        count: 1
+        per_frame: true
+        candles: param(96, 16, 400)
+        per_beat: param(1, 0.05, 16)
+        vol: param(0.9, 0.01, 8)
+        drift: param(0, -4, 4)
+        spike: param(1.2, 0, 12)
+        cascade: param(0, 0, 1)
+        bar_beats: param(4, 1, 32)
+        ohlc: emit_buffer(4, 480)
+        gauss: fn(k, s) {
+            return (rand01(seed, k, s) + rand01(seed, k, s + 1) + rand01(seed, k, s + 2) - 1.5) * 2.0
+        }
+        element: fn(i) {
+            let n = int(candles)
+            let hist = 64
+            let total = n + hist
+            let cpos = max(beat, 0.0) * per_beat
+            let c_now = int(floor(cpos))
+            let frac = cpos - floor(cpos)
+            let k0 = c_now - (n - 1) - hist
+            let cpb = max(floor(bar_beats * per_beat), 1.0)
+            let pulse_now = pow(1.0 - clamp(phase, 0.0, 1.0), 3.0)
+            let lp = 0.0
+            let lo1 = 1000000000.0
+            let hi1 = -1000000000.0
+            let lo0 = 0.0
+            let hi0 = 0.0
+            let price = 100.0
+            let casc_now = 0.0
+            for j in 0..470 {
+                if j < total {
+                    let k = k0 + j
+                    let kf = float(k)
+                    // The beat envelope over this candle (4 samples).
+                    let pulse = 0.0
+                    for q in 0..4 {
+                        let ph = fract((kf + (float(q) + 0.5) * 0.25) / per_beat)
+                        pulse = pulse + pow(1.0 - ph, 3.0) * 0.25
+                    }
+                    // The crash cascade: armed at a bar's first candle by a
+                    // hashed chance, running three quarters of the bar.
+                    let b = floor(kf / cpb)
+                    let running = rand01(seed, int(b), 101) < cascade && kf - b * cpb < cpb * 0.75
+                    let casc = if running { 1.0 } else { 0.0 }
+                    let boost = (1.0 + spike * pulse) * (1.0 + casc * 1.6)
+                    let bias = drift - casc * 2.6
+                    let sig = 0.004017 * vol * boost
+                    let step_k = gauss(k, 1) * sig + bias * 0.012
+                    let o = lp
+                    let cl = lp + step_k
+                    let reach = 1.0
+                    if k == c_now {
+                        // The live candle: part way through its period, and
+                        // a tick that jitters every frame, harder on the beat.
+                        let env = sqrt(frac * (1.0 - frac)) * 2.0 * (1.0 + spike * pulse_now)
+                        let jit = gradient_noise2(vec2(time * 7.0, kf * 0.37)) * sig * 0.8 * env
+                        cl = lp + step_k * frac + jit
+                        reach = sqrt(frac)
+                        casc_now = casc
+                    }
+                    let hi = max(o, cl) + abs(gauss(k, 5)) * sig * 0.55 * reach
+                    let lo = min(o, cl) - abs(gauss(k, 9)) * sig * 0.55 * reach
+                    let po = 100.0 * exp(o)
+                    let ph = 100.0 * exp(hi)
+                    let pl = 100.0 * exp(lo)
+                    let pc = 100.0 * exp(cl)
+                    emit(ohlc, vec4(po, ph, pl, pc))
+                    if j == hist {
+                        lo0 = pl
+                        hi0 = ph
+                    } elif j > hist {
+                        lo1 = min(lo1, pl)
+                        hi1 = max(hi1, ph)
+                    }
+                    if k == c_now {
+                        price = pc
+                    }
+                    lp = cl
+                }
+            }
+            // The leftmost candle fades out of the fit as it scrolls away.
+            let w0 = 1.0 - frac
+            let lo = min(lo1, mix(lo1, lo0, w0))
+            let hi = max(hi1, mix(hi1, hi0, w0))
+            let pad = max(hi - lo, price * 0.0005) * 0.1
+            emit(ohlc, vec4(lo - pad, hi + pad, price, frac))
+            emit(ohlc, vec4(casc_now, cpos, 0.0, 0.0))
+        }
+    }
+
+    // Paint order = element order (depth writes off): the backdrop, the
+    // grid and axis, per candle its time line, area, volume, wick and
+    // body, then the average, then the crosshair.
+    mesh: Kernel{
+        count: fn() { 26 + candles * 2 + 1 }
+        topology: @quads
+        per_frame: true
+        candles: param(96, 16, 400)
+        vol: param(0.9, 0.01, 8)
+        width: param(14, 2, 60)
+        height: param(7, 1, 40)
+        body_w: param(0.62, 0.1, 0.95)
+        ma: param(12, 0, 64)
+        grid_x: param(4, 0, 64)
+        grid_y: param(7, 0, 24)
+        volume: param(1, 0, 1)
+        area: param(1, 0, 1)
+        ohlc: input(vec4)
+        v: emit_buffer(12, 24)
+        quad: fn(cls, x0, y0, x1, y1, z, age, r0, r1, glow) {
+            let n = vec3(x1 - x0, y1 - y0, glow)
+            emit(v, vec3(x0, y0, z), cls, n, age, vec2(0.0, 0.0), r0, r1)
+            emit(v, vec3(x1, y0, z), cls, n, age, vec2(1.0, 0.0), r0, r1)
+            emit(v, vec3(x1, y1, z), cls, n, age, vec2(1.0, 1.0), r0, r1)
+            emit(v, vec3(x0, y1, z), cls, n, age, vec2(0.0, 1.0), r0, r1)
+        }
+        // Price to y: the band above the volume bars (when they are on).
+        y_of: fn(p, lo, hi, h) {
+            let foot = h * 0.14 * volume
+            return (p - lo) / max(hi - lo, 0.000001) * (h - foot) - h * 0.5 + foot
+        }
+        // The moving average of closes ending at visible candle idx.
+        ma_at: fn(idx, n, nma) {
+            let at = 64 + min(max(idx, 0), n - 1)
+            let s = 0.0
+            for q in 0..64 {
+                if q < nma {
+                    s = s + ohlc[at - int(q)].w
+                }
+            }
+            return s / float(nma)
+        }
+        element: fn(i) {
+            let n = int(candles)
+            let meta = ohlc[n + 64]
+            let meta2 = ohlc[n + 65]
+            let lo = meta.x
+            let hi = meta.y
+            let frac = meta.w
+            let c_now = int(floor(meta2.y))
+            let w = width
+            let h = height
+            let pitch = w / float(n)
+            let x_off = 0.0 - frac * pitch
+            let gy = int(grid_y)
+            let nma = int(ma)
+            if i == 0 {
+                // The content backdrop (invisible standalone).
+                let bw = w * 0.53
+                let bh = h * 0.53
+                quad(6.0, 0.0 - bw, 0.0 - bh, bw, bh, -0.45, 0.0, 0.0, 0.0, -1.0)
+                return
+            }
+            if i <= 25 {
+                let g = i - 1
+                if g <= gy {
+                    let y = (float(g) / float(max(gy, 1)) - 0.5) * h
+                    quad(2.0, 0.0 - w * 0.5, y, w * 0.5, y, 0.0, 0.0, 0.0, 0.0, 1.5)
+                    quad(5.0, w * 0.5 + pitch * 0.4, y - 0.006 * h, w * 0.5 + pitch * 1.6, y + 0.006 * h, 0.0, 0.0, 0.0, 0.0, 0.0)
+                }
+                return
+            }
+            let c = i - 26
+            if c < n {
+                let rec = ohlc[64 + c]
+                let k = c_now - (n - 1) + c
+                let age = 1.0 - (float(c) + 1.0) / float(n)
+                let cx = 0.0 - w * 0.5 + (float(c) + 0.5) * pitch + x_off
+                let up = if rec.w >= rec.x { 1.0 } else { 0.0 }
+                let size = clamp((abs(rec.w - rec.x) / max(rec.x, 0.0001)) / (vol * 0.02 + 0.0001), 0.0, 1.0)
+                // The time grid rides the candle lattice.
+                let gx = max(int(grid_x), 1)
+                if int(grid_x) > 0 && ((k % gx) + gx) % gx == 0 {
+                    let x = cx - pitch * 0.5
+                    quad(2.0, x, 0.0 - h * 0.5, x, h * 0.5, 0.0, 0.0, 1.0, 0.0, 1.5)
+                }
+                if area > 0.5 && nma >= 2 {
+                    let xa = cx - pitch * 0.5
+                    let xb = cx + pitch * 0.5
+                    let ya = y_of(0.5 * (ma_at(c - 1, n, nma) + ma_at(c, n, nma)), lo, hi, h)
+                    let yb = y_of(0.5 * (ma_at(c, n, nma) + ma_at(c + 1, n, nma)), lo, hi, h)
+                    let nn = vec3(0.0, 0.0, -1.0)
+                    let yf = 0.0 - h * 0.5
+                    emit(v, vec3(xa, yf, 0.0), 8.0, nn, age, vec2(0.0, 0.0), 0.0, 0.0)
+                    emit(v, vec3(xb, yf, 0.0), 8.0, nn, age, vec2(1.0, 0.0), 0.0, 0.0)
+                    emit(v, vec3(xb, yb, 0.0), 8.0, nn, age, vec2(1.0, 1.0), 0.0, 0.0)
+                    emit(v, vec3(xa, ya, 0.0), 8.0, nn, age, vec2(0.0, 1.0), 0.0, 0.0)
+                }
+                let bw = pitch * body_w
+                if volume > 0.5 {
+                    let vh = h * (0.01 + 0.11 * size)
+                    quad(7.0, cx - bw * 0.5, 0.0 - h * 0.5, cx + bw * 0.5, 0.0 - h * 0.5 + vh, 0.0, age, up, size, 0.0)
+                }
+                let ww = max(bw * 0.12, pitch * 0.04)
+                quad(1.0, cx - ww * 0.5, y_of(rec.z, lo, hi, h), cx + ww * 0.5, y_of(rec.y, lo, hi, h), 0.0, age, up, size, 0.0)
+                let y0 = y_of(min(rec.x, rec.w), lo, hi, h)
+                let y1 = max(y_of(max(rec.x, rec.w), lo, hi, h), y0 + h * 0.004)
+                quad(0.0, cx - bw * 0.5, y0, cx + bw * 0.5, y1, 0.0, age, up, size, 2.0)
+                return
+            }
+            let m = c - n
+            if m < n {
+                // The average, segment m-1 -> m, joined with mitred ends.
+                if nma < 2 || m < 1 { return }
+                let xs = 0.0 - w * 0.5 + x_off
+                let pa = vec2(xs + (float(m) - 0.5) * pitch, y_of(ma_at(m - 1, n, nma), lo, hi, h))
+                let pb = vec2(xs + (float(m) + 0.5) * pitch, y_of(ma_at(m, n, nma), lo, hi, h))
+                let pp = vec2(xs + (float(m) - 1.5) * pitch, y_of(ma_at(m - 2, n, nma), lo, hi, h))
+                let pn = vec2(xs + (float(m) + 1.5) * pitch, y_of(ma_at(m + 1, n, nma), lo, hi, h))
+                let ta = normalize(pb - pp)
+                let tb = normalize(pn - pa)
+                let na = vec3(0.0 - ta.y, ta.x, h * 0.0016)
+                let nb = vec3(0.0 - tb.y, tb.x, h * 0.0016)
+                let age = 1.0 - (float(m) + 1.0) / float(n)
+                emit(v, vec3(pa.x, pa.y, 0.01), 4.0, na, age, vec2(0.0, 0.0), 0.0, 0.0)
+                emit(v, vec3(pb.x, pb.y, 0.01), 4.0, nb, age, vec2(1.0, 0.0), 0.0, 0.0)
+                emit(v, vec3(pb.x, pb.y, 0.01), 4.0, nb, age, vec2(1.0, 1.0), 0.0, 0.0)
+                emit(v, vec3(pa.x, pa.y, 0.01), 4.0, na, age, vec2(0.0, 1.0), 0.0, 0.0)
+                return
+            }
+            // The crosshair: the price line, the time line, the dot, and
+            // the price tag on the axis (coloured by the live candle).
+            let price = meta.z
+            let ly = y_of(price, lo, hi, h)
+            let lx = 0.0 - w * 0.5 + (float(n) - 0.5) * pitch + x_off
+            let live = ohlc[64 + n - 1]
+            let up = if live.w >= live.x { 1.0 } else { 0.0 }
+            let th = h * 0.0012
+            quad(3.0, 0.0 - w * 0.5, ly - th, w * 0.5 + pitch * 0.3, ly + th, 0.02, 0.0, 0.0, 1.0, 4.0)
+            quad(3.0, lx - th * 0.5, 0.0 - h * 0.5, lx + th * 0.5, h * 0.5, 0.02, 0.0, 1.0, 1.0, 3.0)
+            let r = max(pitch * 0.35, h * 0.012)
+            quad(3.0, lx - r, ly - r, lx + r, ly + r, 0.03, 0.0, 2.0, 1.0, 6.0)
+            quad(9.0, w * 0.5 + pitch * 0.3, ly - h * 0.022, w * 0.5 + pitch * 2.8, ly + h * 0.022, 0.03, 0.0, up, 1.0, 3.0)
+        }
+    }
+
+    frame: Kernel{
+        candles: param(96, 16, 400)
+        width: param(14, 2, 60)
+        height: param(7, 1, 40)
+        scan: param(14, 0, 200)
+        ohlc: input(vec4)
+        shape: output(vec4)
+        frame_target: output(vec4)
+        frame_height: output(f32)
+        element: fn(i) {
+            let n = int(candles)
+            let meta2 = ohlc[n + 65]
+            shape[0] = vec4(scan, meta2.x, height, width)
+            // The terminal framed from the front (documents pin cam_orbit).
+            frame_target[0] = vec4(0.0, 0.0, 0.0, width * 0.72)
+            frame_height[0] = height * 0.12
+        }
+    }
+}

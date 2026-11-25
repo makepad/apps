@@ -1,0 +1,99 @@
+// SLAT SWEEP — the frame splits into slats that run along the travel;
+// every slat fills at once, deck B sweeping in behind deck A under the
+// grille. COUNT sets the slat count, SOFT feathers the edge. ANGLE turns
+// the sweep and its slats together, one full turn in uv space, clockwise
+// on screen: 0 = left to right (the old Slat Sweep R), 0.25 = top to
+// bottom (the old D), 0.5 = right to left (the old L), 0.75 = bottom to
+// top (the old U and the resting position, a bank of level meters
+// rising), 1 = left to right again. Every quarter turn holds flat for
+// 0.02 of travel either side, so it can be hit from a controller;
+// between them the slats lean through the diagonals and the edge still
+// crosses the whole frame in one fader throw. ANGLE sits where DIP was.
+// After those three: CASCADE sends the slats off one after another
+// across the bank instead of all at once, a staircase of meters (0 = all
+// together). SCATTER gives every slat its own lead or lag, a bank of
+// meters at random levels, all of them home at both ends (0 = level).
+// PUSH makes the pictures travel: deck B rides in behind its edge and
+// deck A slides out ahead of it, at 1 a true push (0 = the slats only
+// reveal).
+{
+    name: "Slat Sweep"
+    engine: "transition"
+    dials: [
+        {name: "SOFT", bind: "p0", default: 0.15},
+        {name: "COUNT", bind: "p1", default: 0.5},
+        {name: "ANGLE", bind: "p2", default: 0.75},
+        {name: "CASCADE", bind: "p4", default: 0.0},
+        {name: "SCATTER", bind: "p5", default: 0.0},
+        {name: "PUSH", bind: "p6", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            let n = 5.0 + floor(self.user.y * 15.0)
+            let soft = 0.01 + self.user.x * 0.25
+            // ANGLE: four quarter turns over the dial. `g` is the lean
+            // off the nearest one, flat for 0.08 of a quarter either side.
+            let q = self.user.z * 4.0
+            let i = floor(q + 0.5)
+            let f = q - i
+            let g = max(abs(f) - 0.08, 0.0) / 0.42 * 0.5 * (step(0.0, f) * 2.0 - 1.0)
+            // The quarter turn is picked by plain arithmetic and the trig
+            // is skipped inside a flat zone, so the four old sweeps come
+            // back to the bit.
+            let k = i - 4.0 * step(3.5, i)
+            let bx = abs(k - 2.0) - 1.0
+            let by = 1.0 - abs(k - 1.0)
+            let lean = abs(g)
+            let mut cs = 1.0
+            let mut sn = 0.0
+            if lean > 0.00001 {
+                cs = cos(g * 1.57079633)
+                sn = sin(g * 1.57079633)
+            }
+            let dx = bx * cs - by * sn
+            let dy = by * cs + bx * sn
+            // Direction in uv space, divided by |dx| + |dy|: the edge
+            // clears both corners in one fader throw at every angle.
+            let span = abs(dx) + abs(dy)
+            let sx = dx / span
+            let sy = dy / span
+            let s0 = 0.5 - 0.5 * (sx + sy)
+            let field = uv.x * sx + uv.y * sy + s0
+            // The slats run along the travel, so they are counted across
+            // it. Either sign of the cross axis draws the same grille; this
+            // one reads plain uv.x or uv.y at the quarter turns.
+            let sg = step(0.0, dx - dy) * 2.0 - 1.0
+            let gx = (0.0 - dy) * sg / span
+            let gy = dx * sg / span
+            let g0 = 0.5 - 0.5 * (gx + gy)
+            let cell = fract((uv.x * gx + uv.y * gy + g0) * n)
+            let tt = t * (1.0 + 2.0 * soft) - soft
+            let m = smoothstep(tt - soft, tt + soft, field)
+            let seam = smoothstep(0.0, 0.04, cell) * smoothstep(0.0, 0.04, 1.0 - cell)
+            let c = self.deck_b(uv).mix(self.deck_a(uv), m)
+            let dim = 0.82 + 0.18 * seam
+            let mut o = vec4(c.xyz * dim, 1.0)
+            // CASCADE, SCATTER and PUSH: a second sweep, worked out only
+            // mid-fade with one of them up and from terms of its own, so
+            // the stock sweep above and both end frames stay as they are.
+            if (self.user_b.x + self.user_b.y + self.user_b.z) * t * (1.0 - t) > 0.0 {
+                let across = (uv.x * gx + uv.y * gy + g0) * n
+                let slat = floor(across)
+                let place = clamp((slat + 0.5) / n, 0.0, 1.0)
+                let run = self.user_b.x * 1.5
+                let lag = (fract(sin(slat * 12.9898 + 7.0) * 43758.5453) - 0.5) * self.user_b.y * 0.9
+                let ts = clamp(t * (1.0 + run) - place * run + lag * sin(t * 3.14159265), 0.0, 1.0)
+                let t2 = ts * (1.0 + 2.0 * soft) - soft
+                let m2 = smoothstep(t2 - soft, t2 + soft, field)
+                let w = self.user_b.z / (sx * sx + sy * sy)
+                let ua = uv - vec2(sx, sy) * (ts * w)
+                let ub = uv + vec2(sx, sy) * ((1.0 - ts) * w)
+                let fr = across - slat
+                let sm = smoothstep(0.0, 0.04, fr) * smoothstep(0.0, 0.04, 1.0 - fr)
+                let c2 = self.deck_b(ub).xyz * (1.0 - m2) + self.deck_a(ua).xyz * m2
+                o = vec4(c2 * (0.82 + 0.18 * sm), 1.0)
+            }
+            return o
+        }
+    }
+}

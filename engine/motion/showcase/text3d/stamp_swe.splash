@@ -1,0 +1,7 @@
+use mod.motion.*
+// Stamped tiles: S, W and E slam onto the wall on the beat, squash and puff dust.
+Motion{
+    label: "Stamp tiles (3D)"
+    duration: 4.0 bpm: 120
+    layers: [Text3D{preset: @stamp_tiles text: "S W E" stagger: 0.5 fit: 0.6}]
+}

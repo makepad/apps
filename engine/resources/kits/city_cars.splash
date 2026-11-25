@@ -1,0 +1,892 @@
+// CITY CARS — a garage of everyday vehicles for any driving game: a
+// hatchback, a sedan, a taxi, a sports coupe, a muscle car, a delivery van,
+// a box truck, a city bus and an off-roader. Each is ONE model authored
+// with game.model_new (built once, cached by its program) plus the numbers
+// a game needs to drive it: body size, sim-tier tuning, engine voice,
+// steering-wheel grip, a paint palette.
+//
+//   use mod.libs.city_cars.*
+//   let fleet = cc_fleet("myfleet")            // every type, built once
+//   let t = fleet[0]                           // {type, name, alias, size, dims, ...}
+//   let car = cc_spawn(t, vec3(0, 0, 0), 0.0, {hue: 200})
+//   game.board(0, car)
+//
+// Vehicles face +Z with the wheels' contact at y = 0. Markings are decals
+// (lamps, grilles, shut lines, liveries, plates); the paint is a clear-coat
+// blue key colour, so `hue`/`sat`/`val` on the instance repaint it (sat 0 +
+// val 2.2 = white, sat 0 + val 0.2 = black) while glass, rubber, chrome and
+// lamps keep their own look. No booleans: the wheel arches are the body
+// lofting over each wheel, so a cold build takes a fraction of a second.
+//
+// Types (cc_types()): hatch sedan taxi sports muscle van truck bus offroad.
+// cc_build(name, type) builds one; cc_fleet(prefix) builds them all.
+
+fn cc_opt(v, d) { if v == nil { return d } return v }
+fn cc_smooth(t) { let x = clamp(t, 0.0, 1.0) return x * x * (3.0 - 2.0 * x) }
+
+// A rounded cross-section ring at station z: half width w at the belt,
+// wt at the top, floor y_bot, belt y_mid, top y_top; ex is the corner
+// roundness (0.2 boxy .. 0.5 round).
+let CC_UNITS = []
+// Which level of detail the builders are making: 0 the full car, 1 the mid
+// LOD (coarser rings and stations, a plain cabin, simple wheels), 2 the far
+// LOD: the same hull, glasshouse, pillars, lamps and liveries from coarser
+// rings, a closed body with opaque glass and no interior, and the few
+// materials it needs merged into as few draws as the old box proxy.
+let CC = {lod: 0}
+// The unit ring for a roundness: per point (x shape, y shape, top weight),
+// computed once and shared by every ring of that roundness.
+fn cc_unit(ex) {
+    let n = if CC.lod > 1 { 8 } else if CC.lod > 0 { 12 } else { 20 }
+    for u in CC_UNITS {
+        if u.ex == ex && u.n == n { return u.pts }
+    }
+    let pts = []
+    for i in 0..n {
+        let a = i * 6.2831853 / n
+        let c = cos(a)
+        let s = sin(a)
+        pts.push(vec3(pow(abs(c), ex) * sign(c), pow(abs(s), ex + 0.12) * sign(s), max(s, 0.0)))
+    }
+    CC_UNITS.push({ex: ex, n: n, pts: pts})
+    return pts
+}
+
+// Lofts shade smooth across their ring corners: the far LOD's eight-point
+// rings turn 45 degrees at a corner.
+fn cc_smooth_angle() { if CC.lod > 1 { return 60 } return 40 }
+// Far LOD budgets: square-cornered boxes and at most six sides round a
+// tube, wheel or lamp (a rounded corner is under a pixel from 90 m on).
+fn cc_rad(r) { if CC.lod > 1 { return 0.0 } return r }
+fn cc_seg(n) { if CC.lod > 1 { return min(n, 6) } return n }
+
+fn cc_ring(z, w, wt, y_bot, y_mid, y_top, ex) {
+    let out = []
+    let up = y_top - y_mid
+    let down = y_mid - y_bot
+    let dw = wt - w
+    for u in cc_unit(ex) {
+        let y = if u.y > 0.0 { y_mid + up * u.y } else { y_mid + down * u.y }
+        out.push(vec3((w + dw * u.z) * u.x, y, z))
+    }
+    return out
+}
+
+// ── the types ─────────────────────────────────────────────────────────
+// Body (metres): len, width, sill, hood (bonnet height at the nose), belt
+// (window line), deck (boot height at the tail), roof, ws (windshield base
+// z), rf/rr (roof front/rear z), rw (rear glass base z), nose/tail
+// rounding, ex (section roundness), tumble (glasshouse top / base width).
+// Wheels: r, wb (wheelbase), fz (front axle z), tw (tyre width).
+// Drive: racecar tuning, engine voice, redline.
+fn cc_types() {
+    return [
+        {type: "hatch", title: "Pip Hatch", len: 3.95, width: 1.76, sill: 0.34, hood: 0.78, belt: 0.98, deck: 0.98, roof: 1.49, ws: 0.62, rf: 0.02, rr: -1.28, rw: -1.72,
+         nose: 0.42, tail: 0.28, ex: 0.34, tumble: 0.78, r: 0.31, wb: 2.48, fz: 1.26, tw: 0.2, seats: 4,
+         paint: #x3d7fe0, voice: "inline4", redline: 6900,
+         tune: {power: 1.05, gears: 5, vmax: 50, grip: 1.02, stability_assist: 0.55, drive_front: 1.0, drag: 1.25e-4, roll_balance: 0.55, spring: 1.4, damper: 0.8}},
+        {type: "sedan", title: "Meridian Sedan", len: 4.72, width: 1.84, sill: 0.33, hood: 0.8, belt: 0.98, deck: 0.98, roof: 1.46, ws: 0.95, rf: 0.28, rr: -0.9, rw: -1.45,
+         nose: 0.45, tail: 0.4, ex: 0.36, tumble: 0.77, r: 0.33, wb: 2.82, fz: 1.45, tw: 0.22, seats: 4,
+         paint: #x3d7fe0, voice: "inline4_turbo", redline: 6600,
+         tune: {power: 1.3, gears: 6, vmax: 56, grip: 1.02, stability_assist: 0.55, drive_front: 0.0, drag: 1.1e-4, roll_balance: 0.55, spring: 1.4, damper: 0.8}},
+        {type: "taxi", title: "City Cab", len: 4.72, width: 1.84, sill: 0.33, hood: 0.8, belt: 0.98, deck: 0.98, roof: 1.46, ws: 0.95, rf: 0.28, rr: -0.9, rw: -1.45,
+         nose: 0.45, tail: 0.4, ex: 0.36, tumble: 0.77, r: 0.33, wb: 2.82, fz: 1.45, tw: 0.22, seats: 4,
+         paint: #xf2b705, voice: "electric", redline: 9000,
+         tune: {power: 1.35, gears: 2, vmax: 48, grip: 1.04, stability_assist: 0.6, drive_front: 0.0, drag: 1.1e-4, roll_balance: 0.55, spring: 1.4, damper: 0.8}},
+        {type: "sports", title: "Vela Spider", open: true, len: 4.42, width: 1.96, sill: 0.24, hood: 0.66, belt: 0.84, deck: 0.9, roof: 1.2, ws: 0.62, rf: -0.05, rr: -0.55, rw: -1.6,
+         nose: 0.5, tail: 0.3, ex: 0.4, tumble: 0.7, r: 0.34, wb: 2.6, fz: 1.33, tw: 0.27, seats: 2,
+         paint: #x3d7fe0, voice: "flat6", redline: 8600,
+         tune: {power: 2.25, gears: 6, vmax: 80, grip: 1.16, stability_assist: 0.42, drive_front: 0.0, drag: 0.85e-4, downforce: 0.6e-4, lsd: 0.4, roll_balance: 0.54, spring: 2.0, damper: 0.85}},
+        {type: "muscle", title: "Brute V8", len: 4.95, width: 1.95, sill: 0.33, hood: 0.86, belt: 1.0, deck: 0.98, roof: 1.36, ws: 0.62, rf: -0.12, rr: -0.95, rw: -1.5,
+         nose: 0.3, tail: 0.26, ex: 0.26, tumble: 0.8, r: 0.35, wb: 2.92, fz: 1.62, tw: 0.27, seats: 4,
+         paint: #x3d7fe0, voice: "v8", redline: 6300,
+         tune: {power: 2.35, gears: 5, vmax: 70, grip: 0.92, stability_assist: 0.3, drive_front: 0.0, drag: 1.15e-4, lsd: 0.6, roll_balance: 0.62, spring: 1.5, damper: 0.75}},
+        {type: "van", title: "Porter Van", len: 5.3, width: 2.02, sill: 0.4, hood: 1.02, belt: 1.16, deck: 1.16, roof: 2.28, ws: 1.62, rf: 1.05, rr: -2.45, rw: -2.6,
+         nose: 0.35, tail: 0.12, ex: 0.24, tumble: 0.92, r: 0.34, wb: 3.3, fz: 1.72, tw: 0.22, seats: 2,
+         paint: #xe8e8e4, voice: "diesel", redline: 4600,
+         tune: {power: 1.05, gears: 5, vmax: 42, grip: 0.96, stability_assist: 0.7, drive_front: 1.0, drag: 1.8e-4, roll_balance: 0.55, spring: 1.6, damper: 0.85}},
+        {type: "truck", title: "Titan Box Truck", len: 7.4, width: 2.44, sill: 0.62, hood: 1.5, belt: 1.72, deck: 1.72, roof: 2.72, ws: 3.1, rf: 2.72, rr: 1.95, rw: 1.9,
+         nose: 0.18, tail: 0.1, ex: 0.2, tumble: 0.95, r: 0.5, wb: 4.3, fz: 2.62, tw: 0.3, seats: 2,
+         paint: #x3d7fe0, voice: "diesel", redline: 3400,
+         tune: {power: 1.35, gears: 6, vmax: 33, grip: 0.92, stability_assist: 0.8, drive_front: 0.0, drag: 2.4e-4, roll_balance: 0.55, spring: 2.2, damper: 0.9}},
+        {type: "bus", title: "Metro Bus", len: 12.0, width: 2.55, sill: 0.42, hood: 1.2, belt: 1.2, deck: 1.2, roof: 3.05, ws: 5.9, rf: 5.9, rr: -5.9, rw: -5.9,
+         nose: 0.2, tail: 0.2, ex: 0.2, tumble: 0.96, r: 0.5, wb: 6.0, fz: 3.5, tw: 0.3, seats: 1,
+         paint: #x1f8a55, voice: "diesel", redline: 3000,
+         tune: {power: 1.45, gears: 5, vmax: 30, grip: 0.92, stability_assist: 0.85, drive_front: 0.0, drag: 2.6e-4, roll_balance: 0.55, spring: 2.4, damper: 0.95}},
+        {type: "offroad", title: "Ridge 4x4", len: 4.6, width: 1.96, sill: 0.62, hood: 1.18, belt: 1.34, deck: 1.34, roof: 1.92, ws: 0.9, rf: 0.45, rr: -1.95, rw: -2.1,
+         nose: 0.22, tail: 0.14, ex: 0.24, tumble: 0.9, r: 0.42, wb: 2.72, fz: 1.4, tw: 0.3, seats: 4,
+         paint: #x3d7fe0, voice: "inline6", redline: 6000,
+         tune: {power: 1.65, gears: 5, vmax: 50, grip: 1.06, stability_assist: 0.55, drive_front: 0.45, drag: 1.6e-4, roll_balance: 0.5, spring: 1.1, damper: 0.7}},
+    ]
+}
+
+// Paint choices for traffic (hue rotations of the blue key, plus white,
+// silver and black), as game.city_traffic `colors`.
+fn cc_palette() {
+    return [{hue: 0}, {hue: 150}, {hue: 205}, {hue: 245}, {hue: 290}, {hue: 330}, {hue: 60, sat: 0.7},
+            {hue: 0, sat: 0, val: 2.3}, {hue: 0, sat: 0, val: 2.3}, {hue: 0, sat: 0, val: 1.2}, {hue: 0, sat: 0, val: 0.22}, {hue: 0, sat: 0, val: 0.22}, {hue: 180, sat: 0.35, val: 0.8}]
+}
+
+// A part's own material; on the far LOD a plain matte one in `far` (its
+// colour as it reads from a distance), which the renderer draws in one
+// batch with every other matte far part.
+fn cc_mat(car, opts, far) {
+    if CC.lod > 1 { let material = car.material({color: far, roughness: 0.9}) return material }
+    let material = car.material(opts)
+    return material
+}
+
+// Materials every vehicle shares.
+fn cc_materials(car, t) {
+    if CC.lod > 1 { return cc_far_materials(car, t) }
+    let paint = car.material({color: t.paint, metallic: 0.45, roughness: 0.28, clearcoat: 1.0, flake: 0.35})
+    let trim = car.material({color: #x16171a, roughness: 0.7, pattern: {kind: "noise", color: #x0e0f11, scale: vec2(30, 30), size: 64}})
+    let chrome = car.material({color: #xd6dade, metallic: 1.0, roughness: 0.12})
+    let rubber = car.material({color: #x141416, roughness: 0.92})
+    let alloy = car.material({color: #xb8bcc2, metallic: 0.95, roughness: 0.22})
+    let dark = car.material({color: #x0a0a0c, roughness: 0.9})
+    let seat = car.material({color: #x2a2622, roughness: 0.85, pattern: {kind: "yarn", color: #x1a1714, scale: vec2(40, 40), size: 128}})
+    let dash_mat = car.material({color: #x1c1d20, roughness: 0.6})
+    let screen_mat = car.material({color: #x0a1a20, emissive: #x7fd8ff, emissive_strength: 0.9, roughness: 0.2})
+    let grille_mat = car.material({color: #x18191c, metallic: 0.5, roughness: 0.45, pattern: {kind: "grille", color: #x020203, scale: vec2(22, 7), size: 256}})
+    let headlight = car.material({color: #xfbfbf2, emissive: #xfff4d6, emissive_strength: 3.2, roughness: 0.1})
+    let taillight = car.material({color: #x8a0a0a, emissive: #xff1a10, emissive_strength: 2.6, roughness: 0.2, lamp: "tail"})
+    let amber = car.material({color: #x8a4a0a, emissive: #xff8a10, emissive_strength: 1.2, roughness: 0.2})
+    let seam = car.material({color: #x050506, roughness: 0.8})
+    let plate = car.text_material("VLR", {plate: true, color: #x10131a, background: #xf2f0e6, badge: "plate", resolution: 64})
+    // Glass last: the blended layer draws after every opaque one.
+    let glass = car.material({color: #x1e2c38, alpha: 0.8, metallic: 0.45, roughness: 0.03, double_sided: true})
+    return {paint: paint, trim: trim, chrome: chrome, rubber: rubber, alloy: alloy, dark: dark, seat: seat, dash: dash_mat, screen: screen_mat, grille: grille_mat, headlight: headlight, taillight: taillight, amber: amber, seam: seam, plate: plate, glass: glass, plate_aspect: car.aspect(plate)}
+}
+
+// The far LOD's materials under the same names: the paint exactly as the
+// full car's (the per-copy repaint keys it), opaque glass in the colour the
+// full car's glass over its dark cabin reads as, the lamps as they are, and
+// everything else matte in one shared finish (metal parts in their mean
+// colour), so the far car is five draws: paint, glass, matte, two lamps.
+fn cc_far_materials(car, t) {
+    let paint = car.material({color: t.paint, metallic: 0.45, roughness: 0.28, clearcoat: 1.0, flake: 0.35})
+    let trim = car.material({color: #x16171a, roughness: 0.9})
+    let chrome = car.material({color: #xb4b8bc, roughness: 0.9})
+    let rubber = car.material({color: #x141416, roughness: 0.9})
+    let alloy = car.material({color: #x9a9ea4, roughness: 0.9})
+    let dark = car.material({color: #x0a0a0c, roughness: 0.9})
+    let seat = car.material({color: #x2a2622, roughness: 0.9})
+    let dash_mat = car.material({color: #x1c1d20, roughness: 0.9})
+    let grille_mat = car.material({color: #x0e0f11, roughness: 0.9})
+    let seam = car.material({color: #x050506, roughness: 0.9})
+    let screen_mat = car.material({color: #x0a1a20, roughness: 0.9})
+    let headlight = car.material({color: #xfbfbf2, emissive: #xfff4d6, emissive_strength: 3.2, roughness: 0.1})
+    let taillight = car.material({color: #x8a0a0a, emissive: #xff1a10, emissive_strength: 2.6, roughness: 0.2, lamp: "tail"})
+    let glass = car.material({color: #x2e3a46, metallic: 0.45, roughness: 0.03})
+    return {paint: paint, trim: trim, chrome: chrome, rubber: rubber, alloy: alloy, dark: dark, seat: seat, dash: dash_mat, screen: screen_mat, grille: grille_mat, headlight: headlight, taillight: taillight, seam: seam, glass: glass, plate: nil, amber: nil, plate_aspect: 1.0}
+}
+
+// Tyre, rim, spokes and hub on one wheel object; bound to the drivetrain.
+fn cc_wheel(car, mats, bind, x, z, r, w, spokes, steer) {
+    let sx = sign(x)
+    if CC.lod > 1 {
+        // Far LOD: the tyre and the rim's disc, fixed to the body (a bound
+        // wheel is a part of its own: a draw and a shadow caster per wheel
+        // per car, for a spin no one sees from 90 m).
+        let wheel = car.cylinder({radius: r, height: w, segments: 6, pos: vec3(x, r, z), rot: vec3(0, 0, 90), material: mats.rubber})
+        let rim = car.cylinder({radius: r * 0.68, height: w + 0.01, segments: 6, pos: vec3(x, r, z), rot: vec3(0, 0, 90), material: mats.alloy})
+        return wheel
+    }
+    if CC.lod > 0 {
+        // Mid LOD: a plain tyre and a rim disc, still spinning.
+        let wheel = car.lathe([vec2(r * 0.7, -w * 0.5), vec2(r, -w * 0.4), vec2(r, w * 0.4), vec2(r * 0.7, w * 0.5)], {segments: cc_seg(14), pos: vec3(x, r, z), rot: vec3(0, 0, 90), caps: false, material: mats.rubber})
+        let rim = car.cylinder({radius: r * 0.7, height: w * 0.9, segments: cc_seg(10), rot: vec3(0, 0, 90), parent: wheel, material: mats.alloy})
+        car.wheel(wheel, bind, {radius: r, width: w, steer: steer, travel: 0.12})
+        return wheel
+    }
+    let tyre = [vec2(r * 0.72, -w * 0.5), vec2(r * 0.9, -w * 0.52), vec2(r * 0.98, -w * 0.46), vec2(r, -w * 0.3), vec2(r, w * 0.3), vec2(r * 0.98, w * 0.46), vec2(r * 0.9, w * 0.52), vec2(r * 0.72, w * 0.5)]
+    let wheel = car.lathe(tyre, {segments: cc_seg(28), pos: vec3(x, r, z), rot: vec3(0, 0, 90), caps: false, material: mats.rubber, smooth: 50})
+    let back = car.cylinder({radius: r * 0.72, height: 0.01, segments: cc_seg(18), rot: vec3(0, 0, 90), pos: vec3(-sx * w * 0.4, 0, 0), parent: wheel, material: mats.dark})
+    let rim = car.cylinder({radius: r * 0.68, height: 0.03, segments: cc_seg(24), rot: vec3(0, 0, 90), pos: vec3(sx * w * 0.38, 0, 0), parent: wheel, material: mats.alloy})
+    let well = car.cylinder({radius: r * 0.56, height: 0.01, segments: cc_seg(18), rot: vec3(0, 0, 90), pos: vec3(sx * w * 0.4, 0, 0), parent: wheel, material: mats.dark})
+    for k in 0..spokes {
+        let a = k * 360.0 / spokes
+        let spoke = car.box({size: vec3(0.03, r * 0.5, r * 0.13), pos: vec3(sx * w * 0.41, sin(a * PI / 180.0) * r * 0.3, cos(a * PI / 180.0) * r * 0.3), rot: vec3(a, 0, 0), parent: wheel, material: mats.alloy})
+    }
+    let hub = car.cylinder({radius: r * 0.16, height: 0.05, segments: cc_seg(12), rot: vec3(0, 0, 90), pos: vec3(sx * w * 0.42, 0, 0), parent: wheel, material: mats.chrome})
+    car.wheel(wheel, bind, {radius: r, width: w, steer: steer, travel: 0.12})
+    return wheel
+}
+
+// A dark liner over each axle: the tunnel the arch opens onto, recessed
+// behind the tyres so neither the other wheel nor daylight shows through.
+fn cc_liner(car, mats, z, r, width) {
+    let R = r + 0.07
+    let pts = []
+    let n = if CC.lod > 1 { 3 } else { 12 }
+    for k in 0..(n + 1) {
+        let a = k * PI / n
+        pts.push(vec2(cos(a) * R, r + sin(a) * R))
+    }
+    let liner = car.extrude(pts, {depth: width - 0.34, axis: "x", pos: vec3(0, 0, z), material: mats.dark})
+    return liner
+}
+
+// The cabin, from one set of anchors so the seats, the wheel, the eye and
+// the driver always agree: floor_y is the cabin floor, seat_z the front
+// seats' cushion centre, roof_in the underside of the roof. The hips sit
+// on the cushion (H), the wheel rim is in front of the chest, the dash in
+// front of the wheel, the eye above the hips. Returns the racecar
+// steering_wheel option {pos, radius, tilt, seat} built from the same numbers.
+fn cc_interior(car, mats, t, dx, floor_y, seat_z, roof_in) {
+    let H = floor_y + 0.2
+    let wheel = vec3(dx, H + 0.42, seat_z + 0.52)
+    let inner = t.width - 0.34
+    // The far LOD is closed: no cabin to furnish.
+    if CC.lod > 1 { return {pos: wheel, radius: 0.18, tilt: 25, seat: vec3(dx, H, seat_z)} }
+    let floor_pan = car.box({size: vec3(inner, 0.04, 2.2), pos: vec3(0, floor_y - 0.02, seat_z - 0.2), material: mats.dark})
+    if CC.lod > 0 {
+        // Mid LOD: a dash and the seat shapes, no instruments or wheel rim.
+        let dash = car.box({size: vec3(inner, 0.22, 0.46), pos: vec3(0, min(t.belt - 0.06, wheel.y + 0.1), seat_z + 0.92), material: mats.dash})
+        let rows = [seat_z]
+        if t.seats >= 4 { rows.push(seat_z - 0.8) }
+        for rz in rows {
+            let seats = car.box({size: vec3(inner - 0.2, 0.14, 0.5), pos: vec3(0, H - 0.07, rz), material: mats.seat})
+            let backs = car.box({size: vec3(inner - 0.2, 0.5, 0.1), pos: vec3(0, H + 0.26, rz - 0.3), material: mats.seat})
+        }
+        return {pos: wheel, radius: 0.18, tilt: 25, seat: vec3(dx, H, seat_z)}
+    }
+    let dash = car.box({size: vec3(inner, 0.22, 0.46), radius: cc_rad(0.06), pos: vec3(0, min(t.belt - 0.06, wheel.y + 0.1), seat_z + 0.92), material: mats.dash})
+    let cluster = car.box({size: vec3(0.28, 0.09, 0.02), pos: vec3(dx, wheel.y + 0.14, seat_z + 0.7), rot: vec3(-25, 0, 0), material: mats.screen})
+    let centre_screen = car.box({size: vec3(0.22, 0.14, 0.02), pos: vec3(0, wheel.y + 0.08, seat_z + 0.72), rot: vec3(-25, 0, 0), material: mats.screen})
+    let console = car.box({size: vec3(0.22, 0.2, 0.9), radius: cc_rad(0.04), pos: vec3(0, floor_y + 0.1, seat_z + 0.2), material: mats.dash})
+    let steering = car.torus({radius: 0.18, tube: 0.02, segments: cc_seg(24), sides: 6, pos: wheel, rot: vec3(65, 0, 0), material: mats.dash})
+    let steering_hub = car.box({size: vec3(0.12, 0.08, 0.04), radius: cc_rad(0.02), pos: wheel + vec3(0, 0, 0.01), rot: vec3(-25, 0, 0), material: mats.trim})
+    let column = car.tube([wheel + vec3(0, -0.04, 0.05), vec3(dx, wheel.y - 0.12, seat_z + 0.85)], {radius: 0.03, segments: cc_seg(6), material: mats.dash})
+    car.pivot(steering, "steering_wheel")
+    let rows = [seat_z]
+    if t.seats >= 4 {
+        // The back row sits where the sloping rear glass still clears a
+        // head: slid forward from a full row pitch until it does.
+        let rz = seat_z - 0.92
+        while t["open"] != true && rz < seat_z - 0.62 && cc_roof_at(t, rz - 0.36) < H + 0.8 { rz = rz + 0.04 }
+        rows.push(rz)
+    }
+    for rz in rows {
+        // Under the glass at this row, never above the roof lining.
+        let sloped = t.rr > t.rw + 0.1 && t["open"] != true
+        let head = if sloped { min(roof_in, cc_roof_at(t, rz - 0.36) - 0.04) } else { roof_in }
+        let back_h = min(0.58, head - 0.14 - H + 0.01)
+        for sxs in [1, -1] {
+            let x = sxs * abs(dx)
+            let seat_base = car.box({size: vec3(0.5, 0.14, 0.5), radius: cc_rad(0.05), pos: vec3(x, H - 0.07, rz), material: mats.seat})
+            let seat_back = car.box({size: vec3(0.5, back_h, 0.11), radius: cc_rad(0.05), pos: vec3(x, H + 0.01 + back_h * 0.5, rz - 0.3), rot: vec3(-12, 0, 0), material: mats.seat})
+            let headrest = car.box({size: vec3(0.26, 0.15, 0.09), radius: cc_rad(0.04), pos: vec3(x, min(H + 0.66, head - 0.1), rz - 0.36), material: mats.seat})
+        }
+    }
+    car.socket("cockpit", {pos: vec3(dx, H + 0.68, seat_z - 0.02)})
+    return {pos: wheel, radius: 0.18, tilt: 25, seat: vec3(dx, H, seat_z)}
+}
+
+// Where the open cabin runs (z): from behind the dash to behind the last
+// seat row, never past the rear glass.
+fn cc_cabin_front(t) { return t.ws - 0.1 }
+fn cc_cabin_back(t) {
+    let seat_z = t.ws - 1.05
+    let back = if t.seats >= 4 { seat_z - 1.35 } else { seat_z - 0.5 }
+    return max(back, t.rw + 0.12)
+}
+fn cc_floor(t) { return t.sill + 0.02 }
+
+// The doors: thin panels along each side of the open cabin, their outer
+// face on the body's line, up to the belt.
+fn cc_doors(car, mats, t) {
+    let z0 = cc_cabin_front(t)
+    let z1 = cc_cabin_back(t)
+    let f = cc_floor(t)
+    let doors = []
+    for side in [-1, 1] {
+        let rings = []
+        let n = 8
+        for i in 0..(n + 1) {
+            let z = z0 - i * (z0 - z1) / n
+            let w = cc_hull_width(t, z) - 0.015
+            // Outer face up, inner face down; mirrored on the right so both
+            // rings wind the same way.
+            let outer = []
+            let inner = []
+            for k in 0..5 {
+                let u = k / 4.0
+                outer.push(vec3(side * (w - 0.05 * u * u), f + (t.belt - f) * u, z))
+                inner.push(vec3(side * (w - 0.07 - 0.05 * u * u), f + (t.belt - f) * u, z))
+            }
+            let ring = []
+            if side > 0 {
+                for k in 0..5 { ring.push(outer[k]) }
+                for k in 0..5 { ring.push(inner[4 - k]) }
+            }
+            if side < 0 {
+                for k in 0..5 { ring.push(inner[k]) }
+                for k in 0..5 { ring.push(outer[4 - k]) }
+            }
+            rings.push(ring)
+        }
+        let door = car.loft(rings, {material: mats.paint, caps: true})
+        let wm = cc_hull_width(t, (z0 + z1) * 0.5)
+        let door_card = car.box({size: vec3(0.03, t.belt - f - 0.06, z0 - z1 - 0.1), pos: vec3(side * (wm - 0.1), (t.belt + f) * 0.5, (z0 + z1) * 0.5), material: mats.trim})
+        doors.push(door)
+    }
+    return doors
+}
+
+// Front and rear number plates, each on the part that carries it.
+fn cc_plates(car, mats, front, rear, plate_aspect, front_z, rear_z, y_front, y_rear) {
+    if CC.lod > 1 { return nil }
+    let plate_f = car.decal(front, {pos: vec3(0, y_front, front_z), normal: vec3(0, 0, 1), up: vec3(0, 1, 0), size: vec2(0.11 * plate_aspect, 0.11), depth: 0.3, offset: 0.003, material: mats.plate})
+    let plate_r = car.decal(rear, {pos: vec3(0, y_rear, rear_z), normal: vec3(0, 0, -1), up: vec3(0, 1, 0), size: vec2(0.11 * plate_aspect, 0.11), depth: 0.3, offset: 0.003, material: mats.plate})
+}
+
+// ── cars: one lofted hull over the wheels, a glasshouse, a roof ────────
+fn cc_hull_top(t, z) {
+    let hl = t.len * 0.5
+    // The open cabin: the body stops at the floor, the doors carry the sides.
+    if t["hollow"] == true && z < cc_cabin_front(t) && z > cc_cabin_back(t) { return cc_floor(t) }
+    if z > t.ws { return t.hood + (t.belt - t.hood) * cc_smooth((hl - z) / max(hl - t.ws, 0.1)) }
+    if z < t.rw { return t.deck + (t.belt - t.deck) * cc_smooth((z + hl) / max(t.rw + hl, 0.1)) }
+    return t.belt
+}
+
+fn cc_hull_width(t, z) {
+    let hl = t.len * 0.5
+    let R = if z > 0 { t.nose } else { t.tail }
+    let e = max(0.0, abs(z) - (hl - R)) / R
+    let k = max(0.0, 1.0 - e * e)
+    return t.width * 0.5 * (0.55 + 0.45 * sqrt(k))
+}
+
+fn cc_hull_bottom(t, z) {
+    let hl = t.len * 0.5
+    // Bumpers reach lower than the sills.
+    let y = t.sill - 0.08 * cc_smooth((abs(z) - (hl - 0.7)) / 0.5)
+    // Arches: the body lifts over each wheel.
+    let R = t.r + 0.08
+    for zw in [t.fz, t.fz - t.wb] {
+        let d = z - zw
+        if abs(d) < R { y = max(y, t.r + sqrt(R * R - d * d)) }
+    }
+    return y
+}
+
+// Loft stations nose to tail: 9 cm apart over the arches and the ends,
+// 30 cm along the flanks.
+fn cc_stations(t) {
+    let hl = t.len * 0.5
+    let out = []
+    let z = hl
+    while z > -hl {
+        out.push(z)
+        let dense = abs(z) > hl - 0.35
+        for zw in [t.fz, t.fz - t.wb] { if abs(z - zw) < t.r + 0.18 { dense = true } }
+        if t["hollow"] == true {
+            for zc in [cc_cabin_front(t), cc_cabin_back(t)] { if abs(z - zc) < 0.2 { dense = true } }
+        }
+        z = z - if CC.lod > 1 { if dense { 0.35 } else { 0.9 } } else if CC.lod > 0 { if dense { 0.2 } else { 0.55 } } else { if dense { 0.09 } else { 0.3 } }
+    }
+    out.push(-hl)
+    return out
+}
+
+// A roadster: a raked windscreen in a painted frame, roll hoops behind
+// the seats, no roof.
+fn cc_open_top(car, mats, t, body) {
+    let w = cc_hull_width(t, t.ws) - 0.1
+    let h = 0.36
+    let screen = car.box({size: vec3(w * 2.0 - 0.1, h, 0.02), radius: cc_rad(0.01), pos: vec3(0, t.belt + h * 0.45, t.ws - 0.12), rot: vec3(-58, 0, 0), material: mats.glass})
+    for side in [-1, 1] {
+        let a_pillar = car.tube([vec3(side * w, t.belt - 0.01, t.ws), vec3(side * (w - 0.04), t.belt + h * 0.9, t.ws - 0.3)], {radius: 0.022, segments: cc_seg(8), material: mats.paint})
+        let hoop = car.tube([vec3(side * 0.38 - 0.22, t.belt, t.ws - 1.55), vec3(side * 0.38 - 0.2, t.belt + 0.28, t.ws - 1.58), vec3(side * 0.38 + 0.2, t.belt + 0.28, t.ws - 1.58), vec3(side * 0.38 + 0.22, t.belt, t.ws - 1.55)], {radius: 0.03, segments: cc_seg(8), material: mats.chrome})
+        let mirror = car.sphere({radius: 0.09, scale: vec3(0.8, 0.6, 1.1), segments: cc_seg(12), rings: cc_seg(8), pos: vec3(side * (w + 0.14), t.belt + 0.06, t.ws - 0.2), material: mats.paint})
+    }
+    let screen_top = car.tube([vec3(-w + 0.04, t.belt + h * 0.9, t.ws - 0.3), vec3(w - 0.04, t.belt + h * 0.9, t.ws - 0.3)], {radius: 0.02, segments: cc_seg(6), material: mats.paint})
+    let liner_f = cc_liner(car, mats, t.fz, t.r, t.width)
+    let liner_r = cc_liner(car, mats, t.fz - t.wb, t.r, t.width)
+    let hl = t.len * 0.5
+    let wn = cc_hull_width(t, hl - 0.15)
+    for side in [-1, 1] {
+        let n = vec3(side * 0.35, 0.15, 1.0).normalized()
+        let headlamp = car.decal(body, {pos: vec3(side * wn * 0.66, t.hood - 0.1, hl - 0.05), normal: n, up: vec3(0, 1, 0), size: vec2(0.38, 0.12), depth: 0.4, material: mats.headlight})
+        let nt = vec3(side * 0.35, 0.1, -1.0).normalized()
+        let taillamp = car.decal(body, {pos: vec3(side * wn * 0.7, t.deck - 0.12, -hl + 0.05), normal: nt, up: vec3(0, 1, 0), size: vec2(0.34, 0.12), depth: 0.4, material: mats.taillight})
+    }
+    let grille = car.decal(body, {pos: vec3(0, t.hood - 0.24, hl), normal: vec3(0, 0, 1), up: vec3(0, 1, 0), size: vec2(wn * 0.95, 0.2), depth: 0.4, material: mats.grille})
+}
+
+fn cc_roof_at(t, z) {
+    if z > t.rf { return t.belt + (t.roof - t.belt) * cc_smooth((t.ws - z) / max(t.ws - t.rf, 0.05)) }
+    if z < t.rr { return t.belt + (t.roof - t.belt) * cc_smooth((z - t.rw) / max(t.rr - t.rw, 0.05)) }
+    return t.roof
+}
+
+fn cc_body(car, mats, t) {
+    let hl = t.len * 0.5
+    let rings = []
+    for z in cc_stations(t) {
+        let w = cc_hull_width(t, z)
+        let bot = cc_hull_bottom(t, z)
+        // Inside the open cabin the floor rises over the rear wheel as a tub.
+        let top = max(cc_hull_top(t, z), bot + 0.08)
+        // Round the nose and tail over the last centimetres.
+        let tip = cc_smooth((abs(z) - (hl - 0.12)) / 0.12)
+        top = top - tip * 0.07
+        bot = bot + tip * 0.06
+        rings.push(cc_ring(z, w, w * 0.94, bot, bot + (top - bot) * 0.42, top, t.ex))
+    }
+    let body = car.loft(rings, {material: mats.paint, smooth: cc_smooth_angle(), caps: true})
+    car.collider(body, "hull")
+    let doors = if t["hollow"] == true { cc_doors(car, mats, t) } else { nil }
+    if t["open"] == true { cc_open_top(car, mats, t, body) return {body: body, roof: nil} }
+    // The glasshouse and its roof.
+    let far = CC.lod > 1
+    let cab = []
+    let m = if far { 5 } else { 10 }
+    for i in 0..(m + 1) {
+        let z = t.ws - i * (t.ws - t.rw) / m
+        let w = cc_hull_width(t, z) - 0.06
+        let top = cc_roof_at(t, z)
+        cab.push(cc_ring(z, w, w * t.tumble, t.belt - 0.06, t.belt - 0.02, max(top, t.belt + 0.01), 0.3))
+    }
+    let cabin = car.loft(cab, {material: mats.glass, smooth: cc_smooth_angle(), caps: true})
+    let roof = []
+    let nr = if far { 3 } else { 6 }
+    for i in 0..(nr + 1) {
+        let z = t.rf - 0.02 - i * (t.rf - t.rr - 0.04) / nr
+        let w = (cc_hull_width(t, z) - 0.06) * t.tumble + 0.012
+        roof.push(cc_ring(z, w, w * 0.94, t.roof - 0.07, t.roof - 0.035, t.roof + 0.014, 0.3))
+    }
+    let roof_part = car.loft(roof, {material: mats.paint, smooth: cc_smooth_angle()})
+    // Pillars frame the glass in body colour; a dark B pillar.
+    for side in [-1, 1] {
+        let wa = cc_hull_width(t, t.ws) - 0.06
+        // The pillar tops meet the roof inside the glass's rounded shoulder.
+        let wr = (cc_hull_width(t, t.rf) - 0.06) * t.tumble * 0.86
+        let a_pillar = car.tube([vec3(side * wa, t.belt - 0.01, t.ws), vec3(side * (wa * 0.55 + wr * 0.45), (t.belt + t.roof) * 0.5, (t.ws + t.rf) * 0.5), vec3(side * wr, t.roof - 0.04, t.rf)], {radius: 0.035, segments: cc_seg(8), material: mats.paint})
+        let wc = cc_hull_width(t, t.rw) - 0.06
+        let wq = (cc_hull_width(t, t.rr) - 0.06) * t.tumble * 0.86
+        let c_pillar = car.tube([vec3(side * wc, t.belt - 0.01, t.rw), vec3(side * wq, t.roof - 0.04, t.rr)], {radius: 0.05, segments: cc_seg(8), material: mats.paint})
+        let zb = (t.rf + t.rr) * 0.5 + 0.1
+        let wb = cc_hull_width(t, zb) - 0.06
+        let b_pillar = car.tube([vec3(side * wb, t.belt - 0.02, zb), vec3(side * wb * t.tumble * 0.86, t.roof - 0.05, zb)], {radius: 0.03, segments: cc_seg(6), material: mats.trim})
+        // Mirrors on the doors.
+        // Mirrors, belt chrome and mirror glass: below a pixel on the far LOD.
+        if !far {
+            let mirror = car.sphere({radius: 0.1, scale: vec3(0.8, 0.6, 1.1), segments: 12, rings: 8, pos: vec3(side * (wa + 0.12), t.belt + 0.06, t.ws - 0.12), material: mats.paint})
+            let belt_trim = car.tube([vec3(side * (wa + 0.012), t.belt - 0.02, t.ws - 0.05), vec3(side * (wc + 0.012), t.belt - 0.02, t.rw + 0.05)], {radius: 0.012, segments: cc_seg(6), material: mats.chrome})
+            let mirror_glass = car.box({size: vec3(0.13, 0.08, 0.01), pos: vec3(side * (wa + 0.13), t.belt + 0.06, t.ws - 0.21), material: mats.chrome})
+        }
+    }
+    let liner_f = cc_liner(car, mats, t.fz, t.r, t.width)
+    let liner_r = cc_liner(car, mats, t.fz - t.wb, t.r, t.width)
+    // Shut lines: bonnet, doors, boot.
+    if t["hollow"] == true {
+        for side in [-1, 1] {
+            let zm = (cc_cabin_front(t) + cc_cabin_back(t)) * 0.5
+            let wd = cc_hull_width(t, zm)
+            let f = cc_floor(t)
+            let door_split = car.decal(doors[if side < 0 { 0 } else { 1 }], {pos: vec3(side * wd, (f + t.belt) * 0.5, zm + 0.1), normal: vec3(side, 0, 0), up: vec3(0, 1, 0), size: vec2(0.008, t.belt - f - 0.06), depth: 0.3, material: mats.seam})
+            let handle = car.decal(doors[if side < 0 { 0 } else { 1 }], {pos: vec3(side * wd, t.belt - 0.12, cc_cabin_front(t) - 0.3), normal: vec3(side, 0, 0), up: vec3(0, 1, 0), size: vec2(0.2, 0.035), depth: 0.3, material: mats.chrome})
+        }
+    }
+    if !far { let bonnet_line = car.decal(body, {pos: vec3(0, t.belt, t.ws + 0.1), normal: vec3(0, 1, 0.15), up: vec3(0, 0, -1), size: vec2(t.width * 0.8, 0.008), depth: 0.3, material: mats.seam}) }
+    // Lamps, grille, bumpers.
+    let wn = cc_hull_width(t, hl - 0.15)
+    for side in [-1, 1] {
+        let n = vec3(side * 0.35, 0.15, 1.0).normalized()
+        let headlamp = car.decal(body, {pos: vec3(side * wn * 0.66, t.hood - 0.1, hl - 0.05), normal: n, up: vec3(0, 1, 0), size: vec2(0.38, 0.12), depth: 0.4, material: mats.headlight})
+        if !far { let indicator = car.decal(body, {pos: vec3(side * wn * 0.86, t.hood - 0.22, hl - 0.1), normal: n, up: vec3(0, 1, 0), size: vec2(0.12, 0.04), depth: 0.4, material: mats.amber}) }
+        let nt = vec3(side * 0.35, 0.1, -1.0).normalized()
+        let taillamp = car.decal(body, {pos: vec3(side * wn * 0.7, t.deck - 0.12, -hl + 0.05), normal: nt, up: vec3(0, 1, 0), size: vec2(0.34, 0.12), depth: 0.4, material: mats.taillight})
+    }
+    let grille = car.decal(body, {pos: vec3(0, t.hood - 0.24, hl), normal: vec3(0, 0, 1), up: vec3(0, 1, 0), size: vec2(wn * 0.95, 0.2), depth: 0.4, material: mats.grille})
+    let bumper_f = car.box({size: vec3(t.width * 0.86, 0.12, 0.14), radius: cc_rad(0.05), pos: vec3(0, t.sill + 0.02, hl - 0.1), material: mats.trim})
+    let bumper_r = car.box({size: vec3(t.width * 0.86, 0.12, 0.14), radius: cc_rad(0.05), pos: vec3(0, t.sill + 0.06, -hl + 0.1), material: mats.trim})
+    for side in [-1, 1] {
+        if !far {
+            let sill = car.box({size: vec3(0.05, 0.1, t.wb - 2.0 * t.r - 0.2), radius: cc_rad(0.02), pos: vec3(side * (cc_hull_width(t, 0.0) - 0.01), t.sill + 0.03, t.fz - t.wb * 0.5), material: mats.trim})
+        }
+    }
+    return {body: body, roof: roof_part}
+}
+
+// ── the kit's entry point ─────────────────────────────────────────────
+// cc_build(name, type) -> {type, title, alias, size (racecar body), dims
+// (the model's full extents, for traffic bodies), tune, voice, redline,
+// steering, seats, seat_x}.
+fn cc_find(type) {
+    for t in cc_types() {
+        if t.type == type { return t }
+    }
+    return cc_types()[1]
+}
+
+// One type as three models from the same builders: the far LOD, the mid
+// LOD and the full car, which draws the other two from 30 m and 90 m on
+// (m.lod_models; its shadow is the far one's).
+fn cc_build(name, type) {
+    CC.lod = 2
+    let far = cc_build_level(name + "-far", type, nil).alias
+    CC.lod = 1
+    let mid = cc_build_level(name + "-mid", type, nil)
+    CC.lod = 0
+    let k = cc_build_level(name, type, [{model: mid.alias, distance: 30}, {model: far, distance: 90}])
+    return k
+}
+
+fn cc_build_level(name, type, lods) {
+    let t = cc_find(type)
+    let car = game.model_new(name, {class: "vehicle"})
+    let mats = cc_materials(car, t)
+    let plate = mats.plate_aspect
+    let hl = t.len * 0.5
+    let steering = nil
+    let dx = 0.38
+    let rear_z = t.fz - t.wb
+    let track = t.width * 0.5 - t.tw * 0.5 - 0.05
+    if type == "van" {
+        steering = cc_van(car, mats, t, plate, dx)
+    } else if type == "truck" {
+        steering = cc_truck(car, mats, t, plate, dx)
+    } else if type == "bus" {
+        steering = cc_bus(car, mats, t, plate)
+    } else {
+        // Open cabins behind doors; the far LOD's body is closed.
+        t.hollow = CC.lod < 2
+        let parts = cc_body(car, mats, t)
+        let roof_in = if t["open"] == true { 3.0 } else { t.roof - 0.07 }
+        steering = cc_interior(car, mats, t, dx, cc_floor(t), t.ws - 1.05, roof_in)
+        cc_plates(car, mats, parts.body, parts.body, plate, hl, -hl, t.sill + 0.16, t.deck - 0.28)
+        cc_trim(car, mats, t, type, parts)
+    }
+    let spokes = if type == "sports" { 10 } else if type == "offroad" || type == "truck" || type == "bus" { 6 } else { 5 }
+    let wheel_fl = cc_wheel(car, mats, "front_left", track, t.fz, t.r, t.tw, spokes, 34)
+    let wheel_fr = cc_wheel(car, mats, "front_right", -track, t.fz, t.r, t.tw, spokes, 34)
+    let wheel_rl = cc_wheel(car, mats, "rear_left", track, rear_z, t.r, t.tw, spokes, 0)
+    let wheel_rr = cc_wheel(car, mats, "rear_right", -track, rear_z, t.r, t.tw, spokes, 0)
+    if type == "truck" || type == "bus" {
+        // Twin tyres on the driven axle, turning with it.
+        for w in [[wheel_rl, 1], [wheel_rr, -1]] {
+            let twin = car.lathe([vec2(t.r * 0.72, -t.tw * 0.5), vec2(t.r, -t.tw * 0.3), vec2(t.r, t.tw * 0.3), vec2(t.r * 0.72, t.tw * 0.5)], {segments: cc_seg(24), rot: vec3(0, 0, 90), pos: vec3(-w[1] * (t.tw + 0.03), 0, 0), caps: false, parent: w[0], material: mats.rubber})
+        }
+    }
+    if lods != nil { car.lod_models(lods) }
+    let alias = car.build()
+    let mirror = if type == "bus" || type == "truck" || type == "van" { 0.4 } else { 0.28 }
+    return {type: type, title: t.title, alias: alias, seats: t.seats,
+            size: vec3(t.width, 0.7, t.len), dims: vec3(t.width + mirror, t.roof + 0.05, t.len),
+            tune: t.tune, voice: t.voice, redline: t.redline, steering: steering}
+}
+
+// Type-specific parts and liveries on the lofted cars.
+fn cc_trim(car, mats, t, type, parts) {
+    let hl = t.len * 0.5
+    if type == "taxi" {
+        // The roof sign and a checker band along the flanks.
+        let checker_mat = cc_mat(car, {color: #x111114, roughness: 0.4, clearcoat: 0.6, pattern: {kind: "checker", color: #xf4f2ea, scale: vec2(24, 2), size: 128}}, #x6a6a68)
+        // Far: the lit sign face as its cream plate (the same size).
+        let cab = 5.0164
+        let cab_sign_mat = nil
+        if CC.lod > 1 { let cab_sign_material = car.material({color: #xf4ecc0, roughness: 0.9}) cab_sign_mat = cab_sign_material } else {
+            let cab_sign_material = car.text_material("CITY CAB", {color: #x111114, background: #xfff6c8, badge: "plate", resolution: 64, emissive: #xfff6c8, emissive_strength: 0.6})
+            cab_sign_mat = cab_sign_material
+            cab = car.aspect(cab_sign_mat)
+        }
+        let sign = car.box({size: vec3(0.92, 0.2, 0.24), radius: cc_rad(0.05), pos: vec3(0, t.roof + 0.12, (t.rf + t.rr) * 0.5), material: mats.trim})
+        for s in [1, -1] {
+            let sign_face = car.decal(sign, {pos: vec3(0, t.roof + 0.12, (t.rf + t.rr) * 0.5 + s * 0.12), normal: vec3(0, 0, s), up: vec3(0, 1, 0), size: vec2(0.8, 0.8 / cab), depth: 0.1, offset: 0.003, material: cab_sign_mat})
+            let w = cc_hull_width(t, 0.0)
+            let band = car.decal(parts.body, {pos: vec3(s * w, t.belt - 0.14, -0.1), normal: vec3(s, 0, 0), up: vec3(0, 1, 0), size: vec2(2.6, 0.09), depth: 0.3, material: checker_mat})
+        }
+    }
+    if type == "sports" {
+        let accent_mat = cc_mat(car, {color: #x111214, roughness: 0.35, clearcoat: 0.8}, #x111214)
+        let spoiler = car.extrude([vec2(0.0, 0.0), vec2(-0.22, 0.03), vec2(-0.26, 0.05), vec2(0.0, 0.03)], {depth: t.width * 0.8, axis: "x", pos: vec3(0, t.deck + 0.02, -hl + 0.3), material: accent_mat})
+        for s in [1, -1] {
+            let w = cc_hull_width(t, 0.0)
+            let stripe = car.decal(parts.body, {pos: vec3(s * w, t.sill + 0.16, 0.0), normal: vec3(s, 0, 0), up: vec3(0, 1, 0), size: vec2(2.4, 0.05), depth: 0.3, material: accent_mat})
+            let pipe = car.tube([vec3(s * 0.4, t.sill + 0.04, -hl + 0.2), vec3(s * 0.4, t.sill + 0.04, -hl - 0.03)], {radius: 0.045, segments: cc_seg(12), material: mats.chrome})
+        }
+    }
+    if type == "muscle" {
+        let stripe_mat = cc_mat(car, {color: #xf4f2ea, roughness: 0.3, clearcoat: 1.0}, #xf4f2ea)
+        let scoop = car.box({size: vec3(0.6, 0.09, 0.7), radius: cc_rad(0.04), pos: vec3(0, t.belt - 0.08 + 0.06, t.ws + 0.72), material: mats.paint})
+        let scoop_mouth = car.box({size: vec3(0.5, 0.05, 0.02), pos: vec3(0, t.belt - 0.02 + 0.03, t.ws + 1.07), material: mats.dark})
+        for sx in [-0.16, 0.16] {
+            let hood_stripe = car.decal(parts.body, {pos: vec3(sx, t.hood + 0.1, t.ws + 0.8), normal: vec3(0, 1, 0.2), up: vec3(0, 0, -1), size: vec2(0.18, 1.8), depth: 0.3, material: stripe_mat})
+            let roof_stripe = car.decal(parts.roof, {pos: vec3(sx, t.roof + 0.02, (t.rf + t.rr) * 0.5), normal: vec3(0, 1, 0), up: vec3(0, 0, 1), size: vec2(0.18, t.rf - t.rr), depth: 0.2, material: stripe_mat})
+            let deck_stripe = car.decal(parts.body, {pos: vec3(sx, t.deck + 0.02, -hl + 0.55), normal: vec3(0, 1, 0), up: vec3(0, 0, -1), size: vec2(0.18, 1.0), depth: 0.3, material: stripe_mat})
+        }
+        let bumper_chrome = car.box({size: vec3(t.width * 0.9, 0.08, 0.1), radius: cc_rad(0.03), pos: vec3(0, t.sill + 0.1, hl - 0.04), material: mats.chrome})
+        for s in [1, -1] {
+            let pipe = car.tube([vec3(s * 0.55, t.sill - 0.02, -hl + 0.3), vec3(s * 0.55, t.sill - 0.02, -hl - 0.03)], {radius: 0.05, segments: cc_seg(12), material: mats.chrome})
+        }
+    }
+    if type == "hatch" {
+        let roof_lip = car.box({size: vec3(t.width * 0.6, 0.03, 0.2), radius: cc_rad(0.01), pos: vec3(0, t.roof - 0.01, t.rr - 0.1), rot: vec3(-8, 0, 0), material: mats.paint})
+    }
+    if type == "sedan" {
+        let bumper_chrome = car.box({size: vec3(t.width * 0.7, 0.03, 0.02), pos: vec3(0, t.sill + 0.1, hl - 0.01), material: mats.chrome})
+    }
+    if type == "offroad" {
+        let clad_mat = cc_mat(car, {color: #x2a2c2e, roughness: 0.8, pattern: {kind: "noise", color: #x1a1b1c, scale: vec2(40, 40), size: 64}}, #x222426)
+        // The badge's lettering is below a pixel on the far LOD.
+        let ridge_mat = if CC.lod > 1 { nil } else { let ridge_mat = car.text_material("RIDGE", {color: #xf4f2ea, resolution: 64}) ridge_mat }
+        let ridge = if CC.lod > 1 { 0.0 } else { car.aspect(ridge_mat) }
+        for s in [1, -1] {
+            let w = cc_hull_width(t, 0.0)
+            let clad = car.box({size: vec3(0.06, 0.22, t.len - 1.2), radius: cc_rad(0.03), pos: vec3(s * (w + 0.01), t.sill + 0.1, 0.0), material: clad_mat})
+            for zw in [t.fz, t.fz - t.wb] {
+                let arc = []
+                for k in 0..9 {
+                    let a = (15 + k * 18.75) * PI / 180.0
+                    arc.push(vec3(s * (w + 0.02), t.r + sin(a) * (t.r + 0.1), zw + cos(a) * (t.r + 0.1)))
+                }
+                let flare = car.tube(arc, {radius: 0.05, segments: cc_seg(8), material: clad_mat})
+            }
+            if ridge > 0.0 { let badge = car.decal(parts.body, {pos: vec3(s * w, t.belt - 0.2, t.ws - 0.2), normal: vec3(s, 0, 0), up: vec3(0, 1, 0), size: vec2(0.1 * ridge, 0.1), depth: 0.3, offset: 0.003, material: ridge_mat}) }
+            // Roof rails.
+            let wr = (cc_hull_width(t, 0.0) - 0.06) * t.tumble
+            let rail = car.tube([vec3(s * wr * 0.9, t.roof + 0.02, t.rf - 0.1), vec3(s * wr * 0.9, t.roof + 0.09, t.rf - 0.25), vec3(s * wr * 0.9, t.roof + 0.09, t.rr + 0.2), vec3(s * wr * 0.9, t.roof + 0.02, t.rr + 0.05)], {radius: 0.025, segments: cc_seg(8), material: mats.trim})
+        }
+        for k in 0..3 {
+            let rack = car.box({size: vec3(t.width * 0.72, 0.03, 0.04), pos: vec3(0, t.roof + 0.1, t.rf - 0.4 - k * 0.6), material: mats.trim})
+        }
+        // Bull bar and the spare wheel on the tail gate.
+        let bull_bar = car.tube([vec3(-0.6, t.sill, hl + 0.06), vec3(-0.55, t.hood - 0.1, hl + 0.1), vec3(0.55, t.hood - 0.1, hl + 0.1), vec3(0.6, t.sill, hl + 0.06)], {radius: 0.04, segments: cc_seg(10), material: mats.trim})
+        let spare = car.lathe([vec2(t.r * 0.62, -0.13), vec2(t.r, -0.09), vec2(t.r, 0.09), vec2(t.r * 0.62, 0.13)], {segments: cc_seg(24), pos: vec3(0, t.belt - 0.05, -hl - 0.14), rot: vec3(90, 0, 0), caps: true, material: mats.rubber})
+        let spare_hub = car.cylinder({radius: t.r * 0.6, height: 0.2, segments: cc_seg(16), pos: vec3(0, t.belt - 0.05, -hl - 0.14), rot: vec3(90, 0, 0), material: mats.alloy})
+    }
+}
+
+// The delivery van: a lofted cab and bonnet, a tall cargo box behind it.
+fn cc_van(car, mats, t, plate, dx) {
+    let hl = t.len * 0.5
+    // Far: the logo plate as the orange-and-white it blends to.
+    let parcel = 6.7869
+    let van_logo_mat = nil
+    if CC.lod > 1 { let van_logo_material = car.material({color: #xe58357, roughness: 0.9}) van_logo_mat = van_logo_material } else {
+        let van_logo_material = car.text_material("SWIFTPARCEL", {color: #xf2f0e6, background: #xe0541a, badge: "plate", resolution: 64})
+        van_logo_mat = van_logo_material
+        parcel = car.aspect(van_logo_mat)
+    }
+    let van_band_mat = cc_mat(car, {color: #xe0541a, roughness: 0.4, clearcoat: 0.8}, #xe0541a)
+    // Lower body: nose to tail, arches over the wheels.
+    let rings = []
+    for z in cc_stations(t) {
+        let w = cc_hull_width(t, z)
+        let top = if z > t.ws { t.hood + (t.belt - t.hood) * cc_smooth((hl - z) / (hl - t.ws)) } else { t.belt }
+        let bot = cc_hull_bottom(t, z)
+        rings.push(cc_ring(z, w, w * 0.96, bot, bot + (top - bot) * 0.42, top, t.ex))
+    }
+    let body = car.loft(rings, {material: mats.paint, smooth: cc_smooth_angle(), caps: true})
+    car.collider(body, "hull")
+    // Cab glass: a steep screen and door windows over the front seats.
+    let cab = []
+    for i in 0..9 {
+        let z = t.ws - i * (t.ws - t.rf + 0.6) / 8
+        let w = cc_hull_width(t, z) - 0.04
+        let top = t.belt + (t.roof - t.belt) * cc_smooth((t.ws - z) / (t.ws - t.rf))
+        cab.push(cc_ring(z, w, w * t.tumble, t.belt - 0.06, t.belt - 0.02, max(top, t.belt + 0.01), 0.25))
+    }
+    let cabin = car.loft(cab, {material: mats.glass, smooth: cc_smooth_angle(), caps: true})
+    // The cargo box: from behind the doors to the tail, roof height.
+    let bz0 = t.rf - 0.5
+    let blen = bz0 + hl
+    let cargo = car.box({size: vec3(t.width - 0.06, t.roof - t.belt + 0.06, blen), radius: cc_rad(0.08), pos: vec3(0, (t.roof + t.belt) * 0.5 - 0.03, bz0 - blen * 0.5), material: mats.paint})
+    let cab_roof = car.box({size: vec3(t.width - 0.12, 0.08, t.rf - bz0 + 0.3), radius: cc_rad(0.04), pos: vec3(0, t.roof - 0.02, (t.rf + bz0) * 0.5 + 0.1), material: mats.paint})
+    // The cab's frame: A pillars along the screen, a B pillar where the
+    // door meets the box, a drip rail over the door glass, so the glass
+    // reads as windows in a cab rather than an open hole.
+    for side in [-1, 1] {
+        let wa = cc_hull_width(t, t.ws) - 0.05
+        let wr = (cc_hull_width(t, t.rf) - 0.05) * t.tumble
+        let a_pillar = car.tube([vec3(side * wa, t.belt - 0.02, t.ws - 0.02), vec3(side * wr, t.roof - 0.03, t.rf)], {radius: 0.045, segments: cc_seg(8), material: mats.paint})
+        let wb = cc_hull_width(t, bz0 + 0.12) - 0.05
+        let b_pillar = car.box({size: vec3(0.06, t.roof - t.belt, 0.12), pos: vec3(side * (wb - 0.01), (t.roof + t.belt) * 0.5, bz0 + 0.1), material: mats.paint})
+        let drip = car.tube([vec3(side * wr, t.roof - 0.05, t.rf), vec3(side * (wb - 0.01), t.roof - 0.05, bz0 + 0.1)], {radius: 0.03, segments: cc_seg(6), material: mats.trim})
+    }
+    for side in [-1, 1] {
+        let w = t.width * 0.5 - 0.03
+        let logo = car.decal(cargo, {pos: vec3(side * w, t.belt + 0.55, bz0 - blen * 0.45), normal: vec3(side, 0, 0), up: vec3(0, 1, 0), size: vec2(0.36 * parcel, 0.36), depth: 0.2, offset: 0.003, material: van_logo_mat})
+        let band = car.decal(cargo, {pos: vec3(side * w, t.belt + 0.1, bz0 - blen * 0.5), normal: vec3(side, 0, 0), up: vec3(0, 1, 0), size: vec2(blen - 0.2, 0.12), depth: 0.2, material: van_band_mat})
+        if CC.lod < 2 { let slide_door = car.decal(cargo, {pos: vec3(side * w, (t.roof + t.belt) * 0.5, bz0 - 0.9), normal: vec3(side, 0, 0), up: vec3(0, 1, 0), size: vec2(0.008, t.roof - t.belt - 0.1), depth: 0.2, material: mats.seam}) }
+        let mirror = car.sphere({radius: 0.12, scale: vec3(0.7, 1.2, 0.9), segments: cc_seg(12), rings: cc_seg(8), pos: vec3(side * (t.width * 0.5 + 0.14), t.belt + 0.2, t.ws - 0.2), material: mats.trim})
+        let n = vec3(side * 0.3, 0.1, 1.0).normalized()
+        let headlamp = car.decal(body, {pos: vec3(side * t.width * 0.3, t.hood - 0.08, hl - 0.03), normal: n, up: vec3(0, 1, 0), size: vec2(0.34, 0.14), depth: 0.4, material: mats.headlight})
+        let taillamp = car.box({size: vec3(0.1, 0.4, 0.03), pos: vec3(side * (t.width * 0.5 - 0.1), t.belt + 0.3, -hl - 0.005), material: mats.taillight})
+    }
+    if CC.lod < 2 { let rear_split = car.decal(cargo, {pos: vec3(0, (t.roof + t.belt) * 0.5, -hl), normal: vec3(0, 0, -1), up: vec3(0, 1, 0), size: vec2(0.008, t.roof - t.belt - 0.1), depth: 0.2, material: mats.seam}) }
+    let grille = car.decal(body, {pos: vec3(0, t.hood - 0.22, hl), normal: vec3(0, 0, 1), up: vec3(0, 1, 0), size: vec2(1.1, 0.24), depth: 0.4, material: mats.grille})
+    let bumper_f = car.box({size: vec3(t.width * 0.9, 0.18, 0.16), radius: cc_rad(0.05), pos: vec3(0, t.sill + 0.02, hl - 0.06), material: mats.trim})
+    let bumper_r = car.box({size: vec3(t.width * 0.92, 0.18, 0.14), radius: cc_rad(0.05), pos: vec3(0, t.sill + 0.02, -hl + 0.06), material: mats.trim})
+    let liner_f = cc_liner(car, mats, t.fz, t.r, t.width)
+    let liner_r = cc_liner(car, mats, t.fz - t.wb, t.r, t.width)
+    cc_plates(car, mats, body, cargo, plate, hl, -hl, t.sill + 0.2, t.belt + 0.25)
+    return cc_interior(car, mats, t, dx, t.belt - 0.55, t.ws - 1.1, t.roof - 0.1)
+}
+
+// The box truck: a flat-fronted cab on a ladder frame, a cargo box.
+fn cc_truck(car, mats, t, plate, dx) {
+    let hl = t.len * 0.5
+    // The lettering is left off the far LOD (thin strokes, no plate).
+    let freight_mat = if CC.lod > 1 { nil } else { let freight_mat = car.text_material("COASTLINE FREIGHT", {color: #x1b3a66, resolution: 64}) freight_mat }
+    let freight = if CC.lod > 1 { 0.0 } else { car.aspect(freight_mat) }
+    let box_white_mat = cc_mat(car, {color: #xeeeeea, roughness: 0.45, pattern: {kind: "stripes", color: #xdcdcd8, scale: vec2(1, 40), size: 128}}, #xe6e6e2)
+    let frame_mat = cc_mat(car, {color: #x1c1c1e, roughness: 0.6, metallic: 0.4}, #x1c1c1e)
+    let cab_len = 1.9
+    let cz = hl - cab_len * 0.5
+    // Cab: a rounded box over the front axle; its lower edge clears the
+    // front wheels.
+    // The cab above the belt is a shell: roof, back wall, pillars and the
+    // panels round the glass, so the driver shows through the windows.
+    let cw = t.width - 0.1
+    let z0 = hl - cab_len
+    let wy0 = t.belt + 0.1
+    let wy1 = t.belt + 0.82
+    let gz0 = cz - 0.25
+    let gz1 = cz + 0.65
+    let cab_roof = car.box({size: vec3(cw, 0.14, cab_len), radius: cc_rad(0.07), pos: vec3(0, t.roof - 0.02, cz), material: mats.paint})
+    let cab_back = car.box({size: vec3(cw, t.roof - t.belt, 0.1), radius: cc_rad(0.04), pos: vec3(0, (t.roof + t.belt) * 0.5, z0 + 0.05), material: mats.paint})
+    let cab_sill_f = car.box({size: vec3(cw, wy0 - t.belt + 0.02, 0.1), radius: cc_rad(0.03), pos: vec3(0, (wy0 + t.belt) * 0.5, hl - 0.05), material: mats.paint})
+    let cab_header_f = car.box({size: vec3(cw, t.roof - wy1, 0.1), radius: cc_rad(0.03), pos: vec3(0, (t.roof + wy1) * 0.5, hl - 0.05), material: mats.paint})
+    for side in [-1, 1] {
+        let x = side * (cw * 0.5 - 0.05)
+        let cab_apillar = car.box({size: vec3(0.1, t.roof - t.belt, 0.14), radius: cc_rad(0.03), pos: vec3(side * (cw * 0.5 - 0.07), (t.roof + t.belt) * 0.5, hl - 0.07), material: mats.paint})
+        let cab_rear_side = car.box({size: vec3(0.1, t.roof - t.belt, gz0 - z0), radius: cc_rad(0.03), pos: vec3(x, (t.roof + t.belt) * 0.5, (gz0 + z0) * 0.5), material: mats.paint})
+        let cab_front_side = car.box({size: vec3(0.1, t.roof - t.belt, hl - gz1), radius: cc_rad(0.03), pos: vec3(x, (t.roof + t.belt) * 0.5, (hl + gz1) * 0.5), material: mats.paint})
+        let cab_below_win = car.box({size: vec3(0.1, wy0 - t.belt + 0.02, gz1 - gz0), pos: vec3(x, (wy0 + t.belt) * 0.5, cz + 0.2), material: mats.paint})
+        let cab_above_win = car.box({size: vec3(0.1, t.roof - wy1 + 0.02, gz1 - gz0), pos: vec3(x, (t.roof + wy1) * 0.5, cz + 0.2), material: mats.paint})
+    }
+    let cab_low_f = car.box({size: vec3(t.width - 0.1, t.belt - t.sill, 0.55), radius: cc_rad(0.06), pos: vec3(0, (t.belt + t.sill) * 0.5, hl - 0.28), material: mats.paint})
+    let cab_low_r = car.box({size: vec3(t.width - 0.1, t.belt - 2.0 * t.r - 0.12, cab_len - 0.55), radius: cc_rad(0.06), pos: vec3(0, t.belt - (t.belt - 2.0 * t.r - 0.12) * 0.5, cz - 0.28), material: mats.paint})
+    let screen = car.box({size: vec3(t.width - 0.3, 0.74, 0.03), pos: vec3(0, t.belt + 0.46, hl - 0.05), material: mats.glass})
+    for side in [-1, 1] {
+        let door_glass = car.box({size: vec3(0.02, 0.74, 0.92), pos: vec3(side * (t.width * 0.5 - 0.1), t.belt + 0.46, cz + 0.2), material: mats.glass})
+        let mirror_arm = car.box({size: vec3(0.3, 0.03, 0.03), pos: vec3(side * (t.width * 0.5 + 0.1), t.belt + 0.5, hl - 0.2), material: mats.trim})
+        let mirror = car.box({size: vec3(0.06, 0.34, 0.16), radius: cc_rad(0.02), pos: vec3(side * (t.width * 0.5 + 0.24), t.belt + 0.5, hl - 0.2), material: mats.trim})
+        let headlamp = car.box({size: vec3(0.34, 0.16, 0.03), radius: cc_rad(0.02), pos: vec3(side * (t.width * 0.5 - 0.3), t.sill + 0.35, hl + 0.01), material: mats.headlight})
+        let taillamp = car.box({size: vec3(0.1, 0.3, 0.03), pos: vec3(side * (t.width * 0.5 - 0.1), t.sill + 0.3, -hl + 0.01), material: mats.taillight})
+        let rail = car.box({size: vec3(0.1, 0.22, t.len - 0.4), pos: vec3(side * 0.45, t.sill + 0.1, -0.1), material: frame_mat})
+    }
+    let grille_f = car.box({size: vec3(1.3, 0.4, 0.03), radius: cc_rad(0.02), pos: vec3(0, t.sill + 0.6, hl + 0.005), material: mats.grille})
+    let bumper_f = car.box({size: vec3(t.width - 0.05, 0.22, 0.18), radius: cc_rad(0.05), pos: vec3(0, t.sill + 0.08, hl - 0.05), material: mats.trim})
+    let tank = car.cylinder({radius: 0.26, height: 1.1, segments: cc_seg(16), pos: vec3(0.95, t.sill + 0.1, 0.2), rot: vec3(90, 0, 0), material: mats.chrome})
+    // The box, over the rear axle.
+    let bl = t.len - cab_len - 0.15
+    let bz = hl - cab_len - 0.15 - bl * 0.5
+    let bh = 2.6
+    let cargo = car.box({size: vec3(t.width, bh, bl), radius: cc_rad(0.05), pos: vec3(0, t.sill + 0.3 + bh * 0.5, bz), material: box_white_mat})
+    for side in [-1, 1] {
+        if freight > 0.0 { let freight_part = car.decal(cargo, {pos: vec3(side * t.width * 0.5, t.sill + 0.3 + bh * 0.6, bz), normal: vec3(side, 0, 0), up: vec3(0, 1, 0), size: vec2(0.42 * freight, 0.42), depth: 0.2, offset: 0.003, material: freight_mat}) }
+        let band = car.decal(cargo, {pos: vec3(side * t.width * 0.5, t.sill + 0.55, bz), normal: vec3(side, 0, 0), up: vec3(0, 1, 0), size: vec2(bl - 0.2, 0.14), depth: 0.2, material: mats.paint})
+    }
+    let roller = car.decal(cargo, {pos: vec3(0, t.sill + 0.3 + bh * 0.5, bz - bl * 0.5), normal: vec3(0, 0, -1), up: vec3(0, 1, 0), size: vec2(t.width - 0.2, bh - 0.2), depth: 0.2, material: mats.grille})
+    let underrun = car.box({size: vec3(t.width - 0.2, 0.12, 0.12), pos: vec3(0, t.sill, -hl + 0.1), material: frame_mat})
+    let liner_f = cc_liner(car, mats, t.fz, t.r, t.width)
+    cc_plates(car, mats, bumper_f, cargo, plate, hl + 0.04, -hl, t.sill + 0.08, t.sill + 0.5)
+    return cc_interior(car, mats, t, dx, t.belt - 0.55, hl - 1.25, t.roof - 0.1)
+}
+
+// The city bus: a long low-floor box with a glazed band, doors, a lit
+// destination sign.
+fn cc_bus(car, mats, t, plate) {
+    let hl = t.len * 0.5
+    // Far: the destination board as its dark plate, no lettering.
+    let far = CC.lod > 1
+    let dest = 8.5574
+    let dest_mat = nil
+    let brand = 0.0
+    let brand_mat = nil
+    if far { let dest_material = car.material({color: #x1a1408, roughness: 0.9}) dest_mat = dest_material } else {
+        let dest_material = car.text_material("7  HARBOR LOOP", {color: #xffb020, background: #x0a0a0c, badge: "plate", resolution: 64, emissive: #xffffff, emissive_strength: 1.6})
+        dest_mat = dest_material
+        dest = car.aspect(dest_mat)
+        let brand_material = car.text_material("VELORIA TRANSIT", {color: #xf4f2ea, resolution: 64})
+        brand_mat = brand_material
+        brand = car.aspect(brand_mat)
+    }
+    let bus_white_mat = cc_mat(car, {color: #xeeeeea, roughness: 0.4, clearcoat: 0.6}, #xeeeeea)
+    let top = t.roof
+    let wz = [t.fz, t.fz - t.wb]
+    let R = t.r + 0.1
+    // Lower skirts between and around the wheels; the belt above.
+    let skirt_f = car.box({size: vec3(t.width, t.belt - t.sill, hl - wz[0] - R), radius: cc_rad(0.06), pos: vec3(0, (t.belt + t.sill) * 0.5, (hl + wz[0] + R) * 0.5), material: mats.paint})
+    let skirt_m = car.box({size: vec3(t.width, t.belt - t.sill, (wz[0] - R) - (wz[1] + R)), radius: cc_rad(0.06), pos: vec3(0, (t.belt + t.sill) * 0.5, (wz[0] + wz[1]) * 0.5), material: mats.paint})
+    let skirt_r = car.box({size: vec3(t.width, t.belt - t.sill, (wz[1] - R) + hl), radius: cc_rad(0.06), pos: vec3(0, (t.belt + t.sill) * 0.5, (wz[1] - R - hl) * 0.5), material: mats.paint})
+    let belt = car.box({size: vec3(t.width, 0.3, t.len), radius: cc_rad(0.08), pos: vec3(0, t.belt + 0.15, 0), material: bus_white_mat})
+    // The glazed band: a pane down each side and one across the back, set
+    // in from the belt and roof faces and reaching into both boxes, so no
+    // glass face lies on another surface (a closed glass box shared its
+    // top and bottom faces with the roof and the belt, and its kerb side
+    // with the doors: they z-fought through the glass).
+    let wg = t.width * 0.5 - 0.035
+    let gy = (t.belt + top) * 0.5 + 0.025
+    let gh = top - t.belt - 0.46
+    for side in [-1, 1] {
+        let windows = car.box({size: vec3(0.012, gh, t.len - 0.09), pos: vec3(side * wg, gy, 0.015), material: mats.glass})
+    }
+    let windows_rear = car.box({size: vec3(wg * 2.0, gh, 0.012), pos: vec3(0, gy, -hl + 0.06), material: mats.glass})
+    let roof = car.box({size: vec3(t.width, 0.32, t.len), radius: cc_rad(0.12), pos: vec3(0, top - 0.14, 0), material: bus_white_mat})
+    let roof_pod = car.box({size: vec3(1.6, 0.25, 3.2), radius: cc_rad(0.1), pos: vec3(0, top + 0.1, -2.0), material: bus_white_mat})
+    let screen = car.box({size: vec3(wg * 2.0, top - t.belt - 0.66, 0.04), radius: cc_rad(0.03), pos: vec3(0, (t.belt + top) * 0.5 + 0.07, hl + 0.01), material: mats.glass})
+    let dest_sign = car.decal(roof, {pos: vec3(0, top - 0.14, hl), normal: vec3(0, 0, 1), up: vec3(0, 1, 0), size: vec2(0.2 * dest, 0.2), depth: 0.2, offset: 0.004, material: dest_mat})
+    for side in [-1, 1] {
+        let w = t.width * 0.5
+        if brand > 0.0 { let brand_part = car.decal(skirt_m, {pos: vec3(side * w, (t.belt + t.sill) * 0.5 + 0.05, (wz[0] + wz[1]) * 0.5), normal: vec3(side, 0, 0), up: vec3(0, 1, 0), size: vec2(0.3 * brand, 0.3), depth: 0.2, offset: 0.003, material: brand_mat}) }
+        // Window pillars in the band.
+        let n = 7
+        for k in 0..n {
+            let z = hl - 1.4 - k * (t.len - 2.6) / (n - 1)
+            let post = car.box({size: vec3(0.03, top - t.belt - 0.62, 0.1), pos: vec3(side * (w - 0.005), (t.belt + 0.3 + top - 0.3) * 0.5, z), material: mats.trim})
+        }
+        let mirror = car.box({size: vec3(0.06, 0.4, 0.2), radius: cc_rad(0.03), pos: vec3(side * (w + 0.22), top - 0.8, hl + 0.2), material: mats.trim})
+        let mirror_arm = car.tube([vec3(side * (w - 0.02), top - 0.4, hl - 0.1), vec3(side * (w + 0.22), top - 0.5, hl + 0.2)], {radius: 0.02, segments: cc_seg(6), material: mats.trim})
+        let headlamp = car.box({size: vec3(0.36, 0.14, 0.03), radius: cc_rad(0.02), pos: vec3(side * (w - 0.35), t.sill + 0.35, hl + 0.01), material: mats.headlight})
+        let taillamp = car.box({size: vec3(0.12, 0.5, 0.03), pos: vec3(side * (w - 0.12), t.belt, -hl - 0.01), material: mats.taillight})
+    }
+    // Doors on the kerb side (+x is left... the bus serves the right kerb: -x).
+    for d in [[hl - 1.0, skirt_f], [-0.6, skirt_m]] {
+        let dz = d[0]
+        let door = car.box({size: vec3(0.03, top - t.sill - 0.5, 1.1), pos: vec3(-t.width * 0.5 - 0.005, (top + t.sill) * 0.5 - 0.2, dz), material: mats.glass})
+        if !far { let door_split = car.decal(d[1], {pos: vec3(-t.width * 0.5, (t.belt + t.sill) * 0.5, dz), normal: vec3(-1, 0, 0), up: vec3(0, 1, 0), size: vec2(0.008, t.belt - t.sill - 0.1), depth: 0.2, material: mats.seam}) }
+    }
+    let bumper_f = car.box({size: vec3(t.width - 0.05, 0.25, 0.12), radius: cc_rad(0.05), pos: vec3(0, t.sill + 0.05, hl), material: mats.trim})
+    let bumper_r = car.box({size: vec3(t.width - 0.05, 0.25, 0.12), radius: cc_rad(0.05), pos: vec3(0, t.sill + 0.05, -hl), material: mats.trim})
+    let liner_f = cc_liner(car, mats, wz[0], t.r, t.width)
+    let liner_r = cc_liner(car, mats, wz[1], t.r, t.width)
+    cc_plates(car, mats, bumper_f, bumper_r, plate, hl + 0.06, -hl - 0.06, t.sill + 0.05, t.sill + 0.05)
+    return cc_interior(car, mats, t, 0.72, t.belt - 0.3, hl - 1.3, t.roof - 0.4)
+}
+
+// Every type, built once under `prefix`: [{type, title, alias, ...}].
+fn cc_fleet(prefix) {
+    let out = []
+    for t in cc_types() {
+        out.push(cc_build(prefix + "-" + t.type, t.type))
+    }
+    return out
+}
+
+// Spawn a drivable (sim tier) car of kit entry `k` at pos/yaw, with an
+// optional paint ({hue, sat, val}) and player. Its engine voice and the
+// steering-wheel grip come with it.
+fn cc_spawn(k, pos, yaw, paint) {
+    let t = cc_find(k.type)
+    let o = {pos: pos, yaw: yaw, model: k.alias, size: k.size, headlights: true, steering_wheel: k.steering,
+             redline: k.redline, seats: k.seats}
+    for key in ["power", "gears", "vmax", "grip", "stability_assist", "drive_front", "drag", "downforce", "lsd", "roll_balance", "spring", "damper"] {
+        if k.tune[key] != nil { o[key] = k.tune[key] }
+    }
+    if paint != nil {
+        if paint["hue"] != nil { o.hue = paint["hue"] }
+        if paint["sat"] != nil { o.sat = paint["sat"] }
+        if paint["val"] != nil { o.val = paint["val"] }
+    }
+    let car = game.racecar(o)
+    game.engine_sound(car, {preset: k.voice})
+    return car
+}

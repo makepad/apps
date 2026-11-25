@@ -1,0 +1,117 @@
+// CURL WAVE: the next picture swirls in. Thin crescents of it open
+// round the edge of the frame and wind inward as arms of a spiral that
+// turns and tightens. The arms widen until only a tapering curl of the
+// old picture is left winding into the middle; it thins and is gone.
+// Thin ink lines run along the inside of the old picture's arms. BAND is
+// how long a swirl of paint (in the palette's colour) shows between the
+// two pictures; at 0 deck B swirls straight in over deck A. ARMS is how
+// many arms and which way they wind: 1 to 4 arms across the left half of
+// the dial, then 1 to 4 winding the other way across the right half. CURL is how
+// tightly they wind (left: open sweeps, right: a tight coil).
+// EYE moves the eye of the swirl across the frame, from the left (0) to
+// the right (1); 0.5 keeps it in the middle. It glides out from the
+// middle early in the throw. WOBBLE makes the edges of the arms ripple
+// like liquid (0 = smooth). SPIN turns the swirl further round as it
+// closes, up to about half a turn by the end (0 = the stock turn).
+// The end frames stay deck A and deck B.
+//
+// The paint is the palette's colour A, its ink lines colour C.
+//
+// Pattern taught: a logarithmic spiral in polar space. The phase
+// (angle - CURL x log radius) x arms / turn is constant along each arm,
+// so `fract` of it, turning with the fader, cuts the frame into arms of
+// equal angle. How much of each turn belongs to the new picture grows
+// with the fader and with the radius, so the outside goes first and the
+// arms taper to points. One atan2 and one log per pixel; the width of
+// an arm in screen units is the phase step times 2 pi r / arms, divided
+// by the spiral's slant, which keeps the edges and ink lines crisp.
+{
+    name: "Curl Wave"
+    engine: "transition"
+    color_a: #x2a2a2e
+    color_c: #xffffff
+    dials: [
+        {name: "BAND", bind: "p0", default: 0.0},
+        {name: "ARMS", bind: "p1", default: 0.2},
+        {name: "CURL", bind: "p2", default: 0.5},
+        {name: "EYE", bind: "p4", default: 0.5},
+        {name: "WOBBLE", bind: "p5", default: 0.0},
+        {name: "SPIN", bind: "p6", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        // How much of the frame at p belongs to the incoming layer at
+        // fader u (x), and the ink line inside the outgoing arms (y).
+        swirl: fn(p: vec2, u: float, px: float) -> vec2 {
+            // ARMS: the left half of the dial turns one way, the right half
+            // the other, 1 to 4 arms in each half.
+            let av = clamp(self.user.y, 0.0, 1.0) * 7.99
+            let arms = 1.0 + floor(av - 4.0 * step(4.0, av))
+            let flip = 1.0 - 2.0 * step(4.0, av)
+            let b = mix(0.9, 3.4, clamp(self.user.z, 0.0, 1.0))
+            let c = vec2(0.04, 0.02) * (1.0 - u)
+            let q = vec2((p.x - c.x) * flip, p.y - c.y)
+            let r = max(length(q), 0.0001)
+            let a = atan2(q.y, q.x)
+            let phase = (a - b * log(r) + u * 7.0) * arms / 6.2831853
+            let f = fract(phase)
+            // The new picture's share of each turn: outside first.
+            // Outside first, measured against the frame's half diagonal so every
+            // aspect opens on the same beat.
+            let rc = 0.5 * sqrt(self.aspect() * self.aspect() + 1.0)
+            let share = clamp(u * 1.38 - 0.06 + (r / rc - 0.5) * 0.5, 0.0, 1.0)
+            let share2 = share * share * (3.0 - 2.0 * share)
+            // Screen distance across an arm per unit of phase.
+            let across = 6.2831853 * r / arms / sqrt(1.0 + b * b)
+            // Bands narrower than a pixel are not drawn at all.
+            let d_in = (abs(f - 0.5) - (1.0 - share2) * 0.5) * across + px * 0.7
+            let m = clamp(0.5 + d_in / (px * 1.2), 0.0, 1.0)
+            // An ink line along the inside of the old picture's arm, broken
+            // here and there, on one side only.
+            let lw = 0.0035
+            let inset = 0.018 + 0.01 * (1.0 - share2)
+            let side = (f - 0.5 + (1.0 - share2) * 0.5) * across
+            let brk = step(0.3, hash12(vec2(floor(phase * 3.0 + r * 9.0), floor(u * 12.0))))
+            let ink = clamp(0.5 - (abs(side - inset) - lw) / (px * 1.2), 0.0, 1.0) * (1.0 - m) * brk * step(0.02, 1.0 - share2) * smoothstep(0.02, 0.12, share2) * smoothstep(0.05, 0.12, r)
+            // The ends are exact: all old at 0, all new at 1.
+            let mm = m * step(0.0001, u) * (1.0 - step(0.9999, u)) + step(0.9999, u)
+            return vec2(mm, ink * step(0.0001, u) * (1.0 - step(0.9999, u)))
+        }
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            // EYE, WOBBLE and SPIN: the swirl worked out again from terms of
+            // its own, only while one of them is off its rest and the fader
+            // is between the ends, so the stock swirl below stands as it is
+            // and both end frames are the stock's.
+            if (abs(self.user_b.x - 0.5) + self.user_b.y + self.user_b.z) * t * (1.0 - t) > 0.0 {
+                let kasp = self.aspect()
+                let kp0 = vec2((uv.x - 0.5) * kasp, uv.y - 0.5)
+                let kpx = max(abs(dFdy(uv.y)), 0.00001)
+                let ke = kp0 - vec2((self.user_b.x - 0.5) * 0.55 * kasp, 0.0) * smoothstep(0.0, 0.3, t)
+                let kwob = self.user_b.y * 0.03 * sin(3.14159265 * t)
+                let kq = ke + kwob * vec2(sin(ke.y * 13.0 + t * 11.0), sin(ke.x * 11.0 - t * 9.0))
+                let ka = self.user_b.z * t * 3.1
+                let kr = vec2(kq.x * cos(ka) - kq.y * sin(ka), kq.x * sin(ka) + kq.y * cos(ka))
+                let kband = self.user.x * 0.45
+                let krun = 1.0 - kband
+                let ks1 = self.swirl(kr, clamp(t / krun, 0.0, 1.0), kpx)
+                let mut km3 = ks1.x
+                if kband > 0.001 {
+                    km3 = min(ks1.x, self.swirl(kr, clamp((t - kband) / krun, 0.0, 1.0), kpx).x)
+                }
+                let kc = self.deck_a(uv).xyz * (1.0 - ks1.x) + self.col_a.xyz * (ks1.x - km3) + self.deck_b(uv).xyz * km3
+                return vec4(kc.mix(self.col_c.xyz, ks1.y), 1.0)
+            }
+            let p = vec2((uv.x - 0.5) * self.aspect(), uv.y - 0.5)
+            let px = max(abs(dFdy(uv.y)), 0.00001)
+            let band = self.user.x * 0.45
+            let run = 1.0 - band
+            let s1 = self.swirl(p, clamp(t / run, 0.0, 1.0), px)
+            // The paint layer costs a second pass only when BAND shows it.
+            let mut m3 = s1.x
+            if band > 0.001 {
+                m3 = min(s1.x, self.swirl(p, clamp((t - band) / run, 0.0, 1.0), px).x)
+            }
+            let c = self.deck_a(uv).xyz * (1.0 - s1.x) + self.col_a.xyz * (s1.x - m3) + self.deck_b(uv).xyz * m3
+            return vec4(c.mix(self.col_c.xyz, s1.y), 1.0)
+        }
+    }
+}

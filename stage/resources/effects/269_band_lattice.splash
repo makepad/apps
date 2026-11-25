@@ -1,0 +1,115 @@
+// BAND LATTICE — a wall of little meters. Each cell owns one slice of the
+// spectrum and one moment in time, so the grid reads across as frequency
+// and down as history: a rack of level lamps that plays the last few
+// seconds back at you.
+//
+// Pattern taught: cell coordinates. Quantising uv into a lattice and using
+// the CELL index (not the pixel) to address the audio texture is what
+// turns a smooth reading into hardware — and it costs one sample.
+//
+// THE DIALS: CELLS sets how many lamps fill the rack, DEPTH how many
+// seconds of history the rows hold, BLEED how far a loud band lights its
+// whole column. LIGHT dims (0) or lifts (1) the whole wall, TILT reaches
+// the rack's far edge up to the top of the frame (0) or draws it down a
+// quarter of the way (1), EDGE darkens the frame's edges from not at all
+// (0) to a deep fall-off (1).
+{
+    name: "Band Lattice"
+    engine: "screen"
+    category: "generative"
+    seed: 41
+
+    beat_pulse: 0.6
+    glow: "pow(2.0, 2.0*p4 - 1.0)"
+
+    dials: [
+        {name: "CELLS", bind: "p0", default: 0.5},
+        {name: "DEPTH", bind: "p1", default: 0.5},
+        {name: "BLEED", bind: "p2", default: 0.5},
+        {name: "LIGHT", bind: "p4", default: 0.5},
+        {name: "TILT", bind: "p5", default: 0.5},
+        {name: "EDGE", bind: "p6", default: 0.5}
+    ]
+
+    color_bg: #x05060d
+    color_a: #x2bff9e
+    color_b: #xffc21f
+    color_c: #xff3b3b
+
+    // HDR: a hot lamp is brighter than white; the graph's Glow gives
+    // every lit dome its halo and halation warms the reds.
+    post: [
+        Glow{strength: 0.6 threshold: 1.0 radius: 0.55}
+        Halation{strength: 0.3 threshold: 1.1}
+        Vignette{amount: "0.4 + (p6 - 0.5)*0.8"}
+        Grain{amount: 0.03}
+    ]
+
+    shader: draw.DrawVjFxScreen {
+        // One lamp's level: column f, `age` back in time, floored by the
+        // crawling idle test pattern (an unfed wall still looks alive).
+        lamp_level: fn(f: float, age: float, cx: float, cy: float) -> float {
+            let v = self.audio_fft(f, age)
+            let idle = 0.06 + 0.07 * (0.5 + 0.5 * sin(cx * 0.9 + cy * 0.6 - self.time_beat.x * 2.0))
+            return clamp(max(v, idle), 0.0, 1.0)
+        }
+
+        fx_color: fn(uv: vec2, content: vec4, cmix: float) -> vec4 {
+            let cols = floor(10.0 + 34.0 * clamp(self.user.x, 0.0, 1.0))
+            let rows = floor(6.0 + 20.0 * clamp(self.user.x, 0.0, 1.0))
+            let depth = 0.10 + 0.80 * clamp(self.user.y, 0.0, 1.0)
+            let bleed = clamp(self.user.z, 0.0, 1.0)
+            // THE RACK IN PERSPECTIVE: a lamp wall tilted back from the
+            // viewer; the newest row is nearest (bottom), history recedes
+            // up toward a horizon. q = the wall's own (x, row) coordinate.
+            let horizon = 0.12
+            // TILT stretches the rows between the front rail and the far
+            // edge, so the far edge meets the frame's top (0) or sits near a
+            // quarter down (1); at the mid knob `ty` is the row itself.
+            let ty = uv.y - 0.27 * (clamp(self.user_b.y, 0.0, 1.0) - 0.5) * (1.0 - uv.y)
+            let yy = max(ty - horizon, 0.001) / (1.0 - horizon)
+            let z = 1.0 / (0.35 + 0.65 * yy)
+            let wx = (uv.x - 0.5) * z * 0.85 + 0.5
+            let wy = 1.0 - (z - 1.0) / 1.9
+            let mut rgb = self.col_bg.xyz * (0.6 + 0.8 * exp(0.0 - abs(ty - horizon) * 8.0))
+            if ty > horizon && wx > 0.0 && wx < 1.0 && wy > 0.0 {
+                let cx = floor(wx * cols)
+                let cy = floor((1.0 - wy) * rows)
+                let ix = fract(wx * cols)
+                let iy = fract((1.0 - wy) * rows)
+                let f = (cx + 0.5) / cols
+                let age = ((cy + 0.5) / rows) * depth
+                let m = self.lamp_level(f, age, cx, cy)
+                // The lamp: a glass dome, lit from above-left, glowing from
+                // inside by its level (the meter colour law: green, amber,
+                // red as it climbs).
+                // Cells are taller than wide on screen: round the domes.
+                let p = vec2(ix - 0.5, (iy - 0.5) * 1.7) * 2.0
+                let r = length(p)
+                let dome = smoothstep(0.86, 0.74, r)
+                let nz = sqrt(max(1.0 - r * r, 0.0))
+                let n = vec3(p.x, 0.0 - p.y, nz)
+                let spec = pow(max(dot(n, normalize(vec3(-0.4, 0.5, 0.8))), 0.0), 24.0)
+                let mut lamp = self.col_a.xyz.mix(self.col_b.xyz, smoothstep(0.30, 0.70, m))
+                lamp = lamp.mix(self.col_c.xyz, smoothstep(0.68, 0.95, m))
+                let emit = 0.08 + 2.6 * m * m
+                let core = 0.55 + 0.45 * nz
+                let fade = exp(0.0 - (z - 1.0) * 0.55)
+                rgb = rgb + lamp * (dome * emit * core) * fade
+                rgb = rgb + vec3(1.0, 1.0, 1.0) * spec * dome * 0.35 * fade
+                // The bezel between lamps: dark metal catching the lamp's
+                // light on its rim.
+                let rim = smoothstep(0.74, 0.86, r) * smoothstep(1.02, 0.9, r)
+                rgb = rgb + lamp * rim * emit * 0.12 * fade
+                // BLEED: a loud band lights its whole column like a light
+                // pipe running up the rack.
+                let colhot = self.audio_fft(f, 0.0)
+                let pipe = exp(0.0 - abs(ix - 0.5) * 7.0)
+                rgb = rgb + lamp * (bleed * colhot * colhot * 0.5 * pipe * (1.0 - age)) * fade
+            }
+            // The newest row's rail: a bright bar at the rack's front edge.
+            rgb = rgb + self.col_b.xyz * (exp(0.0 - (1.0 - uv.y) * 40.0) * (0.1 + 1.2 * self.audio_env.w))
+            return vec4(rgb * self.fog.y, 1.0)
+        }
+    }
+}

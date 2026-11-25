@@ -1,0 +1,99 @@
+// TIME RINGS — time by distance or angle around the middle of the
+// frame. On the rings the middle is live; going out, the picture runs
+// back to DEPTH seconds old (0.1 .. 4) across one ring and forward to
+// live across the next, so the rings join without a seam (the corners
+// are DEPTH back at an odd COUNT, live at an even one). The default is
+// three rings, so a body in the middle is cut into moments up to DEPTH
+// apart; COUNT fully left is one smooth ramp, live in the middle and
+// DEPTH back at the corners, which shows only where something moves
+// across it.
+//
+// PATTERN has ten stops, each pattern and then its flipped twin, where
+// live and past swap places: rings (COUNT rings from the middle out;
+// flipped, the middle is DEPTH back); ripple (rings twice as close,
+// travelling outward: on every beat a new pair, a past ring and the
+// live one after it, leaves the middle, fast on the beat and slowing
+// towards the next); clock (COUNT hands sweeping round clockwise, the
+// picture live just ahead of a hand and older round the turn, DEPTH back
+// just behind it, so each hand is a hard cut; flipped, the hands cut the
+// other way); spiral (COUNT arms winding out); diamond (the rings
+// squared off to a diamond). BANDS steps the time into flat bands, each
+// its own moment (fully left: smooth; then 2 .. 64 bands). The host's
+// SPD turns the clock and the spiral; the beat drives the ripple. The
+// picture is the delayed video, so the motion is no cycle and there is
+// no transport.
+{
+    name: "Time Rings"
+    engine: "screen"
+    category: "transform"
+    input0: "test"
+    time_ring: 4
+
+    dials: [
+        {name: "DEPTH", bind: "p0", default: 0.5},
+        {name: "PATTERN", bind: "p1", default: 0.0},
+        {name: "COUNT", bind: "p2", default: 0.3},
+        {name: "BANDS", bind: "p4", default: 0.0}
+    ]
+
+    shader: draw.DrawVjFxScreenRing {
+        // A triangle wave of period 2: 0 at even x, 1 at odd x, so
+        // repeated bands meet without a seam.
+        tri: fn(x: float) -> float {
+            return 1.0 - abs(1.0 - modf(modf(x, 2.0) + 2.0, 2.0))
+        }
+
+        fx_color: fn(uv: vec2, content: vec4, cmix: float) -> vec4 {
+            let t = self.time_beat.x
+            // DEPTH: 0.1 .. 4 seconds back where the time is oldest.
+            let depth = 0.1 + 3.9 * clamp(self.user.x, 0.0, 1.0)
+            // PATTERN: ten stops, rings, ripple, clock, spiral, diamond,
+            // each followed by its flipped twin.
+            let stop = min(floor(clamp(self.user.y, 0.0, 1.0) * 10.0), 9.0)
+            let k = floor(stop * 0.5)
+            let flip = stop - 2.0 * k
+            // COUNT: 1 .. 8 (the default 0.3 is three).
+            let c = 1.0 + min(floor(clamp(self.user.z, 0.0, 1.0) * 8.0), 7.0)
+            let aspect = self.view_size.x
+            let p = vec2((uv.x - 0.5) * aspect, uv.y - 0.5)
+            // r: 0 in the middle, 1 at the corners; th: 0..1 round the turn
+            // (nudged off the exact middle, where atan2 has no angle).
+            let r = length(p) / (0.5 * sqrt(aspect * aspect + 1.0))
+            let th = atan2(p.y, p.x + step(length(p), 0.0)) / 6.2831853 + 0.5
+            let mut d = self.tri(r * c)
+            if k > 0.5 && k < 1.5 {
+                // One whole wave further out on every beat, read from the
+                // beat phase alone: whole beats would add a multiple of two
+                // to the period-2 wave, which is no shift at all, so they
+                // drop out (and the beat count never costs precision on a
+                // long run). The step eases out over the whole beat
+                // (fastest on the beat itself), so the rings move at every
+                // phase and arrive exactly where the next beat starts them
+                // again. The beat is the song's, never the transport's.
+                let z = self.time_beat.z
+                let launch = 1.0 - (1.0 - z) * (1.0 - z)
+                d = self.tri(r * c * 2.0 - 2.0 * launch)
+            }
+            if k > 1.5 && k < 2.5 {
+                let x = th * c - 0.1 * t
+                d = x - floor(x)
+            }
+            if k > 2.5 && k < 3.5 {
+                d = self.tri(2.0 * th * c + 4.0 * r - 0.4 * t)
+            }
+            if k > 3.5 {
+                let rd = (abs(p.x) + abs(p.y)) / (0.5 * aspect + 0.5)
+                d = self.tri(rd * c)
+            }
+            // BANDS: fully left smooth, else 2 .. 64 flat moments.
+            let b = clamp(self.user_b.x, 0.0, 1.0)
+            let n = floor(2.0 + 62.0 * b * b)
+            if b > 0.02 {
+                d = min(floor(d * n), n - 1.0) / max(n - 1.0, 1.0)
+            }
+            d = mix(d, 1.0 - d, flip)
+            let col = self.ring_back(uv, d * depth)
+            return vec4(col.xyz, 1.0)
+        }
+    }
+}

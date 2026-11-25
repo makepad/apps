@@ -1,0 +1,22 @@
+// PUFFY POP — whatever the console's TEXT field says, as fat inflatable
+// letters: every kick blows them up like balloons, the caps domed out and
+// the whole letter swelling, and between the kicks they slowly breathe
+// back down.
+//
+// Drawn by the kinetic kit `378_puffy_pop` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "Puffy Pop"
+    engine: "kinetic"
+    kit: "378_puffy_pop"
+    category: "generative"
+    seed: 97
+    text_source: "input"
+    text: "PUFFY POP"
+    case: "upper"
+    color_bg: #x1b0b2e
+    color_a: #xff5fb1
+    color_b: #xffd35c
+    color_c: #xffffff
+}

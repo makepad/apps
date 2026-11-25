@@ -1,0 +1,88 @@
+// GLOSS SWEEP — a band of light glides across the picture at an angle, the
+// way a highlight runs over a glossy logo or a sheet of glass: it lights
+// the bright parts most, catches the edges of shapes as if they were
+// bevelled, and breaks into a thin rainbow at its rim. It runs once every
+// cycle and the picture rests between. RATE is how often it passes (left:
+// every few seconds, right: twice a second), WIDTH how broad the band is,
+// SHEEN how much rainbow is in it, ANGLE turns the band's path up to 60
+// degrees either way, POWER is how strongly it shines (none at the left,
+// three times at the right), DIM darkens the picture away from the band,
+// and TWIN sends a second, thinner band after the first.
+//
+// Pattern taught: light that knows the picture. Where the band is, the
+// picture's own brightness says how much it shines, and the brightness
+// one step either side of the pixel gives a slope, a stand-in for a bevel:
+// the band brightens the side of every shape that faces the way it runs.
+// The pass is the effect's cycle (`loop_secs`, one pass every 2 s at the
+// default RATE), so a deck can scrub it; another RATE runs the pass
+// faster or slower inside the same cycle.
+{
+    name: "Gloss Sweep"
+    engine: "screen"
+    category: "transform"
+    input0: "test"
+    loop_secs: 2.0
+
+    dials: [
+        {name: "RATE", bind: "p0", default: 0.25},
+        {name: "WIDTH", bind: "p1", default: 0.4},
+        {name: "SHEEN", bind: "p2", default: 0.4},
+        {name: "ANGLE", bind: "p4", default: 0.5},
+        {name: "POWER", bind: "p5", default: 0.5},
+        {name: "DIM", bind: "p6", default: 0.0},
+        {name: "TWIN", bind: "p7", default: 0.0}
+    ]
+
+    color_a: #xffffff
+    color_b: #xfff2d8
+
+    post: [
+        Glow{gate: 1 threshold: 0.85 strength: 0.35 radius: 0.6}
+    ]
+
+    shader: draw.DrawVjFxScreen {
+        fx_color: fn(uv: vec2, content: vec4, cmix: float) -> vec4 {
+            let aspect = clamp(abs(dFdy(uv.y)) / max(abs(dFdx(uv.x)), 0.000001), 0.3, 4.0)
+            let pic = content.xyz
+            // The band runs along -30 degrees, from off the left to off the right.
+            let dir = vec2(0.866, 0.5)
+            // 0.5 passes a second at the default RATE: one per cycle.
+            let rate = 0.15 + 1.4 * clamp(self.user.x, 0.0, 1.0)
+            let cyc = fract(self.cycle.y * rate)
+            // The pass takes the first 60% of the cycle; the rest is rest.
+            let pos = mix(0.0 - 0.7, 1.4, clamp(cyc / 0.6, 0.0, 1.0))
+            let width = 0.03 + 0.2 * clamp(self.user.y, 0.0, 1.0)
+            // ANGLE turns the point the band is measured at, by the tangent
+            // of the half angle (up to 60 degrees), an exact zero at rest.
+            let ta = (clamp(self.user_b.x, 0.0, 1.0) - 0.5) * 1.1547
+            let tn = 1.0 / (1.0 + ta * ta)
+            let q = vec2((uv.x - 0.5) * aspect, uv.y - 0.5)
+            let qt = q + vec2(0.0 - q.x * 2.0 * ta * ta - q.y * 2.0 * ta, q.x * 2.0 * ta - q.y * 2.0 * ta * ta) * tn
+            let d = dot(qt, dir) / max(aspect * 0.5 * dir.x + 0.5 * dir.y, 0.001) - pos + 0.5
+            let band = exp(0.0 - d * d / (width * width))
+            // The bevel: how the brightness climbs toward the band's travel.
+            let o = vec2(abs(dFdx(uv.x)), abs(dFdy(uv.y))) * 2.0
+            let l0 = luma(self.tex0.sample(clamp(uv - dir * o, vec2(0.0, 0.0), vec2(1.0, 1.0))).xyz)
+            let l1 = luma(self.tex0.sample(clamp(uv + dir * o, vec2(0.0, 0.0), vec2(1.0, 1.0))).xyz)
+            let bevel = clamp((l0 - l1) * 6.0, 0.0, 1.0)
+            let shine = band * (0.08 + 0.92 * luma(pic)) + band * bevel * 1.5
+            // A thin rainbow at the band's rim.
+            let rim = exp(0.0 - (abs(d) - width) * (abs(d) - width) / (width * width * 0.15))
+            let hue = hsv2rgb(vec3(fract(d * 2.5 + 0.3), 0.7, 1.0))
+            let sheen = clamp(self.user.z, 0.0, 1.0)
+            let light = self.col_a.xyz.mix(self.col_b.xyz, 0.5) * shine + hue * rim * sheen * 0.45 * (0.1 + 0.9 * luma(pic))
+            let col = pic + light
+            // The new dials compose after the stock look, each an exact zero
+            // at rest. POWER: the light taken away (left) or tripled (right).
+            let pw = clamp(self.user_b.y, 0.0, 1.0) - 0.5
+            let power = light * (pw * (2.0 + 2.0 * step(0.0, pw)))
+            // DIM: the picture away from the band falls toward black.
+            let dim = pic * (clamp(self.user_b.z, 0.0, 1.0) * 0.85 * (1.0 - band))
+            // TWIN: a thinner band a third of the travel behind the first.
+            let d2 = d + 0.3
+            let band2 = exp(0.0 - d2 * d2 / (width * width * 0.3))
+            let twin = self.col_a.xyz.mix(self.col_b.xyz, 0.5) * (band2 * (0.08 + 0.92 * luma(pic)) * clamp(self.user_b.w, 0.0, 1.0))
+            return vec4(col + power - dim + twin, 1.0)
+        }
+    }
+}

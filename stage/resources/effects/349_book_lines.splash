@@ -1,0 +1,24 @@
+// BOOK LINES — a page of a bigger text, one line at a time: every eight
+// beats a random line is drawn from the book and types itself onto the
+// screen, one letter per sixteenth note, each new letter punched in from
+// the front and glowing like a fresh key strike before it settles.
+//
+// Drawn by the kinetic kit `349_book_lines` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "Book Lines"
+    engine: "kinetic"
+    kit: "349_book_lines"
+    category: "generative"
+    seed: 41
+    text_source: "file"
+    text: "The page is blank until the music starts."
+    pick: "random_line"
+    pick_beats: 8
+    text_file: "resources/text/book.txt"
+    color_bg: #x0c0906
+    color_a: #xf1e2c4
+    color_b: #x4a3522
+    color_c: #xffb45a
+}

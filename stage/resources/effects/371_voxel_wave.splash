@@ -1,0 +1,24 @@
+// VOXEL WAVE — whatever the console's TEXT field says, built from cubes
+// and heaving on a travelling wave: every cube rides the swell on its own,
+// so the letters ripple like a flag of blocks; the front layer is lit
+// bright, the layers behind it sink into shadow. When the text changes
+// the cubes of the old words fly to the new ones over two beats.
+//
+// Drawn by the kinetic kit `371_voxel_wave` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "Voxel Wave"
+    engine: "kinetic"
+    kit: "371_voxel_wave"
+    category: "generative"
+    seed: 61
+    text_source: "input"
+    text: "VOXEL WAVE"
+    case: "upper"
+    loop_secs: 2.85599332
+    color_bg: #x02060c
+    color_a: #x59f0ff
+    color_b: #x0b1f3a
+    color_c: #xffffff
+}

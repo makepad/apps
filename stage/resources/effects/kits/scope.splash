@@ -1,0 +1,372 @@
+// SCOPE: a vector oscilloscope, the waveform drawn as a glowing beam.
+// A static strip of beam samples (and optional history traces); the
+// VERTEX STAGE reads `audio_wave` and places every point, so the mesh is
+// built once and never touched again. Figures, morphable by p4:
+// * `xy`: the phase portrait x = s(t), y = s(t - delay): a tone draws an
+//   ellipse, a chord a rosette, noise a cloud, a kick a loop that swells
+//   and collapses;
+// * `polar`: the window wrapped around a circle, radius = base + s(t);
+// * `line`: the classic horizontal trace;
+// * `stereo`: a goniometer, x = L, y = R (rotated by `angle`; 45 degrees
+//   = the M/S view); on a mono source it falls back to the `xy` portrait.
+//
+// The beam is a CRT beam: brightness goes as 1 / beam speed (slow = hot
+// dwell, fast jumps = faint). It is HDR light: a white-hot core that runs
+// past 1 where the beam dwells, a coloured phosphor bloom around it, and a
+// hot spot where the beam is now (the newest sample). A ribbon never gets
+// thinner than about a pixel: finer, it widens and dims, so a fast jump
+// stays a smooth faint line instead of aliasing. Behind the figure sits
+// the scope face: a round bezel ring, a faint graticule with minor ticks,
+// its brightness breathing with the level (`graticule`, 0 = off).
+// `traces` > 1 draws earlier windows behind the live one, receding in
+// depth and cooling in colour.
+//
+// Vertex channels (beam): pos.x = sample t, id = trace, aux = t, uv = (t,
+// trace 0..1), r0 = trace 0..1, r1 = ribbon side +-1, normal.z = 0.
+// Graticule quads: normal = (1, kind, 0) (kind 0 line, 1 ring, 2 tick),
+// pos = the quad's corner in scope units, uv = (across -1..1, along).
+//
+// Keys: mode / mode_b (xy | polar | line | stereo; mode_b defaults to
+// mode), points (1024, 64..4096), traces (1..24), trace_gap (0.05 s),
+// trace_depth (0.6), window (0.06 s), delay_ms (2.2), size (2.4), gain
+// (1.6), agc (0.6), width (0.022), beam (1.0), angle (45), spin (0),
+// turns (1, polar), graticule (0.35). Bindings: p0 gain add, p1 width
+// pump, p2 trace depth add, p4 morph mode -> mode_b. Hook: fx_color(t =
+// heat 0..1, attr = (trace 0..1, sample t, speed, level), normal, wpos).
+//
+// Instances: shape = (mode + 4 * mode_b, points, window, delay) (window
+// and delay in wave-ring units: 0..1 = the 1.365 s ring), flow = (size,
+// gain, agc, width), ext = (traces, trace_gap, trace_depth, beam), ext2 =
+// (angle radians, spin, turns, graticule).
+mod.draw.DrawVjFxScope = mod.draw.DrawVjFxBase{
+    v_attr: varying(vec4f)
+    // (heat, side, fade, kind: 0 beam / 1 graticule / 2 spot)
+    v_misc: varying(vec4f)
+    v_world: varying(vec3f)
+    // (across, along) for the graticule and the spot
+    v_uv: varying(vec2f)
+
+    // Document hook (PIXEL): t = beam heat (dwell) 0..1, attr = (trace
+    // 0..1, sample t, speed, level).
+    fx_color: fn(t: float, attr: vec4, normal: vec3, wpos: vec3) -> vec4 {
+        let beam = self.col_a.mix(self.col_c, smoothstep(0.35, 1.0, t))
+        return beam.mix(self.col_b, clamp(attr.x * 1.2, 0.0, 1.0))
+    }
+
+    // One figure point for mode m from the sample pair (s, sd) at t; lr =
+    // the stereo pair (mode 3 when a stereo source feeds).
+    figure: fn(m: float, t: float, s: float, sd: float, lr: vec2, size: float) -> vec2 {
+        if m > 2.5 {
+            if self.audio_drive.w > 0.5 {
+                return lr * size
+            }
+            return vec2(s, sd) * size
+        }
+        if m < 0.5 {
+            return vec2(s, sd) * size
+        }
+        if m < 1.5 {
+            let th = t * 6.2831853 * self.ext2.z + 1.5707963
+            let r = size * 0.55 * max(1.0 + s * 0.9, 0.05)
+            return vec2(cos(th), sin(th)) * r
+        }
+        return vec2((t - 0.5) * size * 2.6, s * size * 0.8)
+    }
+
+    point_at: fn(t: float, start: float, gain: float, idle_a: float, tw: float) -> vec2 {
+        let win = self.shape.z
+        let dl = self.shape.w
+        let at = start + t * win
+        // Idle figure: a small 2:3 Lissajous off the clock, fading out as
+        // real sound arrives.
+        let ph = tw * 0.7
+        let i1 = idle_a * sin(t * 12.566 + ph)
+        let i2 = idle_a * sin(t * 18.85 + ph * 1.3)
+        let s = self.audio_wave(at) * gain + i1
+        let sd = self.audio_wave(at - dl) * gain + i2
+        let pack = self.shape.x
+        let mb = floor(pack / 4.0)
+        let ma = pack - mb * 4.0
+        let size = self.flow.x
+        let lr = self.audio_wave2(at) * gain + vec2(i1, i2)
+        let pa = self.figure(ma, t, s, sd, lr, size)
+        let pb = self.figure(mb, t, s, sd, lr, size)
+        let p = mix(pa, pb, clamp(self.user_b.x, 0.0, 1.0))
+        let a = self.ext2.x + modf(tw * self.ext2.y, 6.2831853)
+        let cs = cos(a)
+        let sn = sin(a)
+        return vec2(p.x * cs - p.y * sn, p.x * sn + p.y * cs)
+    }
+
+    // View units per screen pixel at view depth z.
+    px_at: fn(z: float) -> float {
+        let c = self.draw_pass.camera_projection * vec4(1.0, 0.0, z, 1.0)
+        let ndc_per_unit = abs(c.x) / max(abs(c.w), 0.0001)
+        return 2.0 / max(ndc_per_unit * self.view_size.y, 0.0001)
+    }
+
+    level: fn() -> float {
+        return clamp(self.audio_env.w * 3.0, 0.0, 1.0)
+    }
+
+    vertex: fn() {
+        let attr = vec4(self.geom.geom_id, self.geom.geom_pad, self.geom.geom_tail_pad_0, self.geom.geom_tail_pad_1)
+        let tw = modf(self.time_beat.x, 628.3185)
+        let rms = self.audio_env.w
+        if self.geom.geom_normal.x > 0.5 {
+            // ---- THE SCOPE FACE: bezel ring, graticule, ticks ----
+            let lp = self.geom.geom_pos.xy * self.flow.x
+            let wp = self.draw_list.view_transform * vec4(lp.x, lp.y, 0.0 - 0.02, 1.0)
+            let vp = self.draw_pass.camera_view * wp
+            // Lines stay at least ~1.5 px wide (dimmed to match).
+            let px = self.px_at(vp.z)
+            let kind = self.geom.geom_normal.y
+            let breathe = 0.75 + 0.25 * self.level() + 0.15 * self.time_beat.w
+            let g = self.ext2.w * breathe * mix(1.0, 1.6, step(0.5, kind)) * self.fog.y
+            self.v_attr = vec4(0.0, 0.0, 0.0, self.level())
+            self.v_uv = self.geom.geom_uv
+            self.v_world = wp.xyz
+            // The quad's half width lives in normal.z (scope units), each
+            // vertex's outward direction in r0 / r1: a minimum pixel width
+            // pushes it out.
+            let hw = self.geom.geom_normal.z * self.flow.x
+            let grow = max(px * 1.5 / max(hw, 0.00001), 1.0)
+            let dir = vec2(self.geom.geom_tail_pad_0, self.geom.geom_tail_pad_1)
+            let off = dir * (hw * (grow - 1.0))
+            self.v_misc = vec4(g / grow, 0.0, px, 1.0)
+            self.vertex_pos = self.draw_pass.camera_projection * vec4(vp.x + off.x, vp.y + off.y, vp.z, vp.w)
+            return self.vertex_pos
+        }
+        let t = attr.y
+        let tr01 = attr.z
+        let side = attr.w
+        // Auto-gain: divide by the running level so quiet and loud passages
+        // both fill the screen; `agc` blends it in.
+        let norm = clamp(rms * 2.2 + 0.08, 0.08, 1.0)
+        let gain = self.flow.y * (1.0 + self.user.x) / mix(1.0, norm * 2.0, self.flow.z)
+        let idle_a = 0.12 * (1.0 - clamp(rms * 10.0, 0.0, 1.0)) * (0.8 + 0.4 * self.time_beat.w)
+        let start = max(1.0 - self.shape.z - self.ext.y * attr.x - 0.0005, self.shape.w)
+        let dt = 1.0 / max(self.shape.y, 1.0)
+        let z = 0.0 - attr.x * self.ext.z * (1.0 + self.user.z)
+        if self.geom.geom_normal.y > 0.5 {
+            // ---- THE SPOT: where the beam is now (live trace only) ----
+            let p = self.point_at(1.0, start, gain, idle_a, tw)
+            let wp = self.draw_list.view_transform * vec4(p.x, p.y, z, 1.0)
+            let vp = self.draw_pass.camera_view * wp
+            let px = self.px_at(vp.z)
+            let r = max(self.flow.w * clamp(1.0 + self.user.y, 0.1, 8.0) * 1.4, px * 4.0) * (1.0 + 0.3 * self.time_beat.w)
+            self.v_attr = vec4(0.0, 1.0, 0.0, self.level())
+            self.v_misc = vec4(1.0, 0.0, 1.0, 2.0)
+            self.v_uv = self.geom.geom_pos.xy * 2.0
+            self.v_world = wp.xyz
+            self.vertex_pos = self.draw_pass.camera_projection * vec4(vp.x + self.geom.geom_pos.x * r * 2.0, vp.y + self.geom.geom_pos.y * r * 2.0, vp.z, vp.w)
+            return self.vertex_pos
+        }
+        // ---- THE BEAM ----
+        let p = self.point_at(t, start, gain, idle_a, tw)
+        let q = self.point_at(t + dt, start, gain, idle_a, tw)
+        let wp = self.draw_list.view_transform * vec4(p.x, p.y, z, 1.0)
+        let wq = self.draw_list.view_transform * vec4(q.x, q.y, z, 1.0)
+        let vp = self.draw_pass.camera_view * wp
+        let vq = self.draw_pass.camera_view * wq
+        let tan_view = vq.xyz - vp.xyz
+        let across = normalize(vec2(0.0 - tan_view.y, tan_view.x) + vec2(0.0001, 0.0))
+        // CRT dwell: brightness ~ 1 / beam speed (world units per sample,
+        // normalised by the figure size).
+        let speed = length(q - p) / max(self.flow.x, 0.01) * max(self.shape.y, 1.0) * 0.02
+        let heat = clamp(0.35 / (speed + 0.12), 0.0, 1.0)
+        let core_w = self.flow.w * clamp(1.0 + self.user.y, 0.1, 8.0) * (1.0 + 0.6 * self.time_beat.w) * (0.7 + 0.5 * heat)
+        let px = self.px_at(vp.z)
+        let w = max(core_w, px * 0.7)
+        // The quad is 2x the core: a tight phosphor bloom lives in the
+        // extra (the wide glow is the post's, off the HDR core).
+        let off = across * (side * w * 2.0)
+        let billboard = vec4(vp.x + off.x, vp.y + off.y, vp.z, vp.w)
+        // Older traces fade and the newest part of the live trace is the
+        // brightest (the phosphor has not decayed yet).
+        let fade = (1.0 - tr01 * 0.85) * (0.55 + 0.45 * t)
+        self.v_attr = vec4(tr01, t, speed, self.level())
+        self.v_misc = vec4(heat, side, fade * core_w / w, 0.0)
+        self.v_uv = vec2(0.0, 0.0)
+        self.v_world = wp.xyz
+        self.vertex_pos = self.draw_pass.camera_projection * billboard
+        return self.vertex_pos
+    }
+
+    pixel: fn() {
+        let kind = self.v_misc.w
+        if kind > 1.5 {
+            // The spot: a white-hot dot in a phosphor bloom.
+            let c = self.fx_color(1.0, self.v_attr, vec3(0.0, 0.0, 1.0), self.v_world)
+            let d2 = dot(self.v_uv, self.v_uv)
+            let core = exp(0.0 - d2 * 30.0) * 1.2
+            let bloom = exp(0.0 - d2 * 6.0) * 0.05
+            let fall = 1.0 - smoothstep(0.8, 1.0, sqrt(d2))
+            let rgb = mix(c.xyz, self.col_c.xyz, 0.6) * core + c.xyz * bloom
+            return vec4(rgb * (fall * self.ext.w * self.fog.y), 0.0)
+        }
+        if kind > 0.5 {
+            // The graticule: a thin line (soft both across and at its
+            // ends), in the beam's cool colour.
+            let c = self.fx_color(0.0, vec4(1.0, 0.0, 0.0, 0.0), vec3(0.0, 0.0, 1.0), self.v_world)
+            let e = abs(self.v_uv.x)
+            let line = 1.0 - smoothstep(0.35, 1.0, e)
+            let ends = smoothstep(0.0, 0.08, self.v_uv.y) * (1.0 - smoothstep(0.92, 1.0, self.v_uv.y))
+            let a = line * ends * self.v_misc.x * 0.22
+            return vec4(mix(c.xyz, self.col_a.xyz, 0.5) * a, 0.0)
+        }
+        let heat = self.v_misc.x
+        let c = self.fx_color(heat, self.v_attr, vec3(0.0, 0.0, 1.0), self.v_world)
+        let e = abs(self.v_misc.y) * 2.0
+        let e2 = e * e
+        // A flat-topped white-hot core (its own anti-aliasing), the
+        // coloured phosphor bloom around it.
+        let core = exp(0.0 - e2 * e2 * 0.9)
+        let bloom = exp(0.0 - e2 * 1.5) * 0.15
+        let edge = 1.0 - smoothstep(1.6, 2.0, e)
+        // Dense beams (more points over the same figure) share the light.
+        let gain = (0.3 + 0.7 * heat) * self.v_misc.z * self.ext.w * self.fog.y * clamp(1024.0 / max(self.shape.y, 64.0), 0.35, 2.0)
+        let hot = mix(c.xyz, self.col_c.xyz, 0.55 * heat) * (core * (0.8 + 0.6 * heat))
+        let rgb = (hot + c.xyz * bloom) * gain * edge
+        return vec4(rgb, 0.0)
+    }
+}
+
+{
+    engine: "scope"
+    aliases: ["oscilloscope", "vectorscope"]
+    shader: "DrawVjFxScope"
+    dials: [{name: "GAIN" default: 0.0}, {name: "BEAM" default: 0.0}, {name: "DEPTH" default: 0.0}, {name: "MORPH" default: 0.0}]
+    backdrop: 0.45
+    front: true
+    enums: {
+        mode: {xy: 0 lissajous: 0 vector: 0 polar: 1 circle: 1 ring: 1 line: 2 trace: 2 wave: 2 stereo: 3 goniometer: 3 lr: 3}
+        mode_b: {xy: 0 lissajous: 0 vector: 0 polar: 1 circle: 1 ring: 1 line: 2 trace: 2 wave: 2 stereo: 3 goniometer: 3 lr: 3}
+    }
+    post: [mod.vjpost_types.Glow{strength: 0.4 threshold: 1.5}]
+
+    // Elements: traces x 17 chunks of 256 samples (a chunk past the end
+    // emits nothing), one spot, then the scope face: 1 bezel ring of 96
+    // segments, 2 axes, 8 grid lines, 40 ticks (one element each).
+    mesh: Kernel{
+        count: fn() { traces * 17 + 1 + 51 }
+        topology: @strip
+        points: param(1024, 64, 4096)
+        traces: param(1, 1, 24)
+        v: emit_buffer(12, 520)
+        // A line from a to b (scope units: the figure is about +-1),
+        // half width hw, as one quad of two strip rows.
+        seg: fn(a: vec2, b: vec2, hw: float, kind: float) {
+            let d = b - a
+            let len = max(length(d), 0.00001)
+            let nrm = vec2(0.0 - d.y, d.x) / len
+            let n = vec3(1.0, kind, hw)
+            emit(v, vec3(a - nrm * hw, 0.0), 0.0, n, 0.0, vec2(-1.0, 0.0), 0.0 - nrm.x, 0.0 - nrm.y)
+            emit(v, vec3(a + nrm * hw, 0.0), 0.0, n, 0.0, vec2(1.0, 0.0), nrm.x, nrm.y)
+            emit(v, vec3(b - nrm * hw, 0.0), 0.0, n, 0.0, vec2(-1.0, 1.0), 0.0 - nrm.x, 0.0 - nrm.y)
+            emit(v, vec3(b + nrm * hw, 0.0), 0.0, n, 0.0, vec2(1.0, 1.0), nrm.x, nrm.y)
+        }
+        element: fn(i) {
+            let nt = int(traces)
+            let np = int(points)
+            let beams = nt * 17
+            if i < beams {
+                let chunk = i % 17
+                let j = i / 17
+                let k0 = chunk * 256
+                if k0 >= np { return }
+                let tr01 = if nt > 1 { float(j) / float(nt - 1) } else { 0.0 }
+                let n = vec3(0.0, 0.0, 0.0)
+                for r in 0..257 {
+                    let k = k0 + int(r)
+                    if k <= np {
+                        let t = float(k) / float(np)
+                        emit(v, vec3(t, 0.0, 0.0), float(j), n, t, vec2(t, tr01), tr01, -1.0)
+                        emit(v, vec3(t, 0.0, 0.0), float(j), n, t, vec2(t, tr01), tr01, 1.0)
+                    }
+                }
+                return
+            }
+            if i == beams {
+                let n = vec3(0.0, 1.0, 0.0)
+                emit(v, vec3(-0.5, -0.5, 0.0), 0.0, n, 1.0, vec2(0.0, 0.0), 0.0, -1.0)
+                emit(v, vec3(0.5, -0.5, 0.0), 0.0, n, 1.0, vec2(1.0, 0.0), 0.0, 1.0)
+                emit(v, vec3(-0.5, 0.5, 0.0), 0.0, n, 1.0, vec2(0.0, 1.0), 0.0, -1.0)
+                emit(v, vec3(0.5, 0.5, 0.0), 0.0, n, 1.0, vec2(1.0, 1.0), 0.0, 1.0)
+                return
+            }
+            let g = i - beams - 1
+            // The face spans +-1.1 figure sizes.
+            let r = 1.1
+            if g == 0 {
+                // The bezel ring: one closed strip of 96 segments, rows
+                // (inner, outer).
+                let hw = 0.006
+                for s in 0..97 {
+                    let a = float(s) / 96.0 * 6.2831853
+                    let d = vec2(cos(a), sin(a))
+                    let n = vec3(1.0, 1.0, hw)
+                    emit(v, vec3(d * (r - hw), 0.0), 0.0, n, 0.0, vec2(-1.0, 0.5), 0.0 - d.x, 0.0 - d.y)
+                    emit(v, vec3(d * (r + hw), 0.0), 0.0, n, 0.0, vec2(1.0, 0.5), d.x, d.y)
+                }
+            } elif g <= 2 {
+                // The two axes, a little brighter than the grid.
+                if g == 1 { seg(vec2(0.0 - r, 0.0), vec2(r, 0.0), 0.004, 1.0) } else { seg(vec2(0.0, 0.0 - r), vec2(0.0, r), 0.004, 1.0) }
+            } elif g <= 10 {
+                // The grid: chords at +-0.37 and +-0.73 inside the ring (clipped
+                // to the circle), 4 per axis.
+                let q = g - 3
+                let axis = q / 4
+                let m = q % 4
+                let off = (if m < 2 { float(m) - 2.0 } else { float(m) - 1.0 }) * 0.3666
+                let h = sqrt(max(r * r - off * off, 0.0))
+                if axis == 0 { seg(vec2(0.0 - h, off), vec2(h, off), 0.0025, 0.0) } else { seg(vec2(off, 0.0 - h), vec2(off, h), 0.0025, 0.0) }
+            } else {
+                // Minor ticks on the axes: 10 per half axis.
+                let q = g - 11
+                let axis = q / 20
+                let m = q % 20
+                let pos = (float(m % 10) + 1.0) / 11.0 * r * (if m < 10 { -1.0 } else { 1.0 })
+                let tl = 0.025
+                if axis == 0 { seg(vec2(pos, 0.0 - tl), vec2(pos, tl), 0.003, 2.0) } else { seg(vec2(0.0 - tl, pos), vec2(tl, pos), 0.003, 2.0) }
+            }
+        }
+    }
+
+    frame: Kernel{
+        mode: param(0, 0, 3)
+        mode_b: param(-1, -1, 3)
+        points: param(1024, 64, 4096)
+        window: param(0.06, 0, 10)
+        delay_ms: param(2.2, 0, 1000)
+        size: param(2.4, 0.1, 40)
+        gain: param(1.6, 0, 40)
+        agc: param(0.6, 0, 1)
+        width: param(0.022, 0.0005, 2)
+        traces: param(1, 1, 24)
+        trace_gap: param(0.05, 0, 10)
+        trace_depth: param(0.6, 0, 20)
+        beam: param(1, 0, 20)
+        angle: param(45, -3600, 3600)
+        spin: param(0, -20, 20)
+        turns: param(1, 0.25, 16)
+        graticule: param(0.35, 0, 4)
+        shape: output(vec4)
+        flow: output(vec4)
+        ext: output(vec4)
+        ext2: output(vec4)
+        frame_target: output(vec4)
+        frame_height: output(f32)
+        element: fn(i) {
+            // The wave ring spans 1.365 s (64 rows x 1024 samples at 48k).
+            let ring = 1.365
+            let mb = if mode_b < 0.0 { mode } else { mode_b }
+            shape[0] = vec4(float(int(mode)) + float(int(mb)) * 4.0, float(int(points)), clamp(window / ring, 0.0005, 0.9), clamp(delay_ms / 1000.0 / ring, 0.0, 0.1))
+            flow[0] = vec4(size, gain, agc, width)
+            ext[0] = vec4(float(int(traces)), clamp(trace_gap / ring, 0.0, 0.5), trace_depth, beam)
+            ext2[0] = vec4(angle * 0.017453293, spin, turns, graticule)
+            frame_target[0] = vec4(0.0, 0.0, 0.0, size * 2.6)
+            frame_height[0] = 0.0
+        }
+    }
+}

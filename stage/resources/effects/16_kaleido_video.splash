@@ -1,0 +1,32 @@
+// KALEIDO VIDEO — the channel picture run through a spinning kaleidoscope with bloom.
+// Dials: SEGMENTS sets the fold count, SPIN scales the pulse-driven rotation, GLOW scales the bloom,
+// TWIST swirls the picture either way before it is folded (spiral arms), FLARE lowers or raises
+// the bloom threshold, SPREAD tightens the bloom or widens it.
+// Reacts to the beat pulse; the channel's picture (input0) is folded.
+
+// Pattern: the fullscreen family has no mesh; the spin (p2) is a binding that re-evaluates every frame.
+{
+    name: "Kaleido Video"
+    engine: "screen"
+    input0: "test"
+
+    // PERFORMANCE DIALS — SEGMENTS rides the fold count directly (p0 0.7 =
+    // today's fold); the others multiply their binding, mid-knob = stock.
+    // TWIST (p4) a swirl of -3..3 rad at the centre before the fold (0 at
+    // mid-knob, where the swirl hands the picture through); FLARE (p5) the
+    // bloom threshold 0.8..0.3; SPREAD (p6) the bloom radius 0.1..0.9.
+    dials: [
+        {name: "SEGMENTS", bind: "p0", default: 0.7},
+        {name: "SPIN", bind: "p1", default: 0.5},
+        {name: "GLOW", bind: "p2", default: 0.5},
+        {name: "TWIST", bind: "p4", default: 0.5},
+        {name: "FLARE", bind: "p5", default: 0.5},
+        {name: "SPREAD", bind: "p6", default: 0.5}
+    ]
+
+    post: [
+        Swirl{p1: "p4 - 0.5" p2: 1.0}
+        Kaleido{p1: "p0" p2: "(0.2 + pulse * 0.8) * (0.2 + 1.6*p1)"}
+        Glow{gate: 1 threshold: "0.55 - 0.5*(p5 - 0.5)" strength: "0.25 * (1.2 * (0.25 + 1.5*p2))" radius: "0.5 + 0.8*(p6 - 0.5)"}
+    ]
+}

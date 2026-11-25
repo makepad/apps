@@ -1,0 +1,305 @@
+// BLAST FLICKER: a small pink cartoon blast puffs up from the floor, a
+// lumpy cloud with a white-hot core, dark hollows and flame tips that
+// curl, swells and bursts; tongues of pink flame over white flood the
+// frame, it flashes white with dark branching streaks, and the frame is
+// pink, flickering with white cracks; then the next picture burns through
+// it in round lumpy holes that open all over, swell and join, until only
+// points of pink are left between them, which shrink to specks.
+// FLIP mirrors it left to right (the blast keeps rising from the floor).
+// BAND holds the pink frame for longer, up to 0.4 of the throw; 0 plays
+// it at the drawn pace. CRACKS is how much of the white cracks are drawn,
+// none at the left of the dial.
+//
+// The blast is the palette's colour A (pink) with colour B (white); the
+// streaks of the flash are colour C.
+//
+// PUSH pushes in on deck A as the fader runs (0 = it stays put; 1 = it
+// grows by half). SETTLE brings deck B in zoomed and settles it to its own
+// size by the end (0 = it comes in at its size; 1 = from 1.7 times). DIM
+// darkens deck A as the fader runs, to nearly black by the end (0 = it
+// keeps its light). The two on deck A are nothing at the A end of the
+// fader and the one on deck B is nothing at the B end, so both end frames
+// stay as they are.
+//
+// Pattern taught: one frame, five drawings. Each stretch of the throw has
+// its own few lines: a lumpy cloud whose radius wobbles with the angle and
+// rises to curled tips (the angle is twisted with the distance, so a tip
+// bends like a flame); tongues and streaks as pointed lenses in cells of
+// angle round a point below the frame; cracks as the edges of a cell
+// pattern (the gap between the nearest and next nearest point), thinned
+// to nothing by one slow noise so only pieces of the network are drawn;
+// holes as one disc and a side lump a cell, born on hashed frames and
+// growing past the cell's reach, so the pink left between them shrinks to
+// concave points. Edges are drawn over each field's own screen gradient.
+{
+    name: "Blast Flicker"
+    engine: "transition"
+    color_a: #xff9aff
+    color_b: #xfffeff
+    color_c: #x472349
+    dials: [
+        {name: "FLIP", bind: "p0", default: 0.0},
+        {name: "BAND", bind: "p1", default: 0.0},
+        {name: "CRACKS", bind: "p2", default: 1.0},
+        {name: "PUSH", bind: "p4", default: 0.0},
+        {name: "SETTLE", bind: "p5", default: 0.0},
+        {name: "DIM", bind: "p6", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        // PUSH and DIM: deck A read again from terms of their own, only
+        // while one of them is off its rest and the fader is between the
+        // ends, so the stock read below stands as it is and both end
+        // frames are the stock's.
+        deck_a: fn(uv: vec2) -> vec4 {
+            let ft = clamp(self.user.w, 0.0, 1.0)
+            if (self.user_b.x + self.user_b.z) * ft * (1.0 - ft) > 0.0 {
+                let w = (uv - vec2(0.5, 0.5)) / (1.0 + 0.5 * self.user_b.x * ft) + vec2(0.5, 0.5)
+                let s = self.tex0.sample(min(max(w, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+                return vec4(s.xyz * (1.0 - 0.85 * self.user_b.z * ft), s.w)
+            }
+            return self.tex0.sample(min(max(uv, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+        }
+        // SETTLE: deck B read the same way.
+        deck_b: fn(uv: vec2) -> vec4 {
+            let ft = clamp(self.user.w, 0.0, 1.0)
+            if self.user_b.y * ft * (1.0 - ft) > 0.0 {
+                let w = (uv - vec2(0.5, 0.5)) / (1.0 + 0.7 * self.user_b.y * (1.0 - ft) * (1.0 - ft)) + vec2(0.5, 0.5)
+                return self.tex1.sample(min(max(w, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+            }
+            return self.tex1.sample(min(max(uv, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+        }
+        rp: fn(f: float, a: float, b: float) -> float {
+            return clamp((f - a) / (b - a), 0.0, 1.0)
+        }
+        turn: fn(p: vec2, a: float) -> vec2 {
+            return vec2(p.x * cos(a) + p.y * sin(a), p.y * cos(a) - p.x * sin(a))
+        }
+        // Distance to an ellipse with semi-axes ab (q in its own axes).
+        oval: fn(q: vec2, ab: vec2) -> float {
+            let e = max(ab, vec2(0.0001, 0.0001))
+            let k = length(q / e)
+            let g = length(q / (e * e))
+            return (k - 1.0) * k / max(g, 0.0001)
+        }
+        // A lumpy cloud round c of radius R: lumps, and tips (sharpness
+        // tp) that bend as the angle is twisted outward.
+        cloud: fn(q: vec2, c: vec2, R: float, tp: float, s: float) -> float {
+            let d = q - c
+            let r = length(d)
+            let a = atan2(d.y, d.x + 0.000001) + 0.45 * (r / max(R, 0.0001) - 0.7)
+            let tip = pow(max(cos(5.0 * a + s), 0.0), 10.0)
+            let rr = R * (0.86 + 0.07 * sin(3.0 * a + 2.0 * s) + 0.05 * sin(7.0 * a - s) + tp * tip)
+            return r - rr + (1.0 - step(0.0001, R)) * 5.0
+        }
+        // A crescent hollow: an oval with a smaller one bitten out of it.
+        hollow: fn(q: vec2, c: vec2, ab: vec2, ang: float) -> float {
+            let o = self.turn(q - c, ang)
+            return max(self.oval(o, ab), 0.0 - self.oval(o - vec2(0.15 * ab.x, 0.55 * ab.y), ab * vec2(0.85, 0.75)))
+        }
+        // Flame tongues fanned round c: n to a turn, joined in a body of
+        // radius rb, each up to lt long, w its angular half width at the
+        // root; each drifts one way and curls back near its pointed tip.
+        flames: fn(q: vec2, c: vec2, n: float, rb: float, lt: float, w: float, seed: float, bnd: float) -> float {
+            let d = q - c
+            let r = length(d)
+            let a = atan2(d.y, d.x + 0.000001)
+            let u = (a / 6.2831853 + 0.5) * n
+            let i0 = floor(u)
+            let mut best = r - rb
+            for k in 0..3 {
+                let i = i0 + float(k) - 1.0
+                let im = i - n * floor(i / n)
+                let h = hash22(vec2(im * 1.73 + seed, seed * 0.37 + 4.1))
+                let h2 = hash22(vec2(im * 2.9 + seed, seed * 1.1 + 8.3))
+                let L = lt * (0.45 + 0.55 * h.y)
+                let x = clamp((r - rb) / max(L, 0.0001), 0.0, 1.0)
+                let ac = ((i + 0.5 + 0.6 * (h.x - 0.5)) / n - 0.5) * 6.2831853 + ((h2.x - 0.5) * 0.9 * x + (h2.y - 0.5) * 1.4 * x * x * x) * bnd
+                let hw = w * (0.5 + 0.9 * fract(h.y * 7.1)) * pow(1.0 - x, 0.9)
+                let da = abs(atan2(sin(a - ac), cos(a - ac)))
+                best = min(best, max(r * sin(min(da, 1.5)) - hw * max(r, rb), r - rb - L))
+            }
+            return best
+        }
+        // Pointed lenses in n cells of angle round s: from radius r0 to
+        // r0 + len (len scaled per cell), half width w, bending by bd.
+        lenses: fn(q: vec2, s: vec2, n: float, r0: float, len: float, w: float, bd: float, seed: float) -> float {
+            let d = q - s
+            let r = length(d)
+            let a = atan2(d.y, d.x + 0.000001)
+            let u = (a / 6.2831853 + 0.5) * n
+            let i0 = floor(u)
+            let mut best = 9.0
+            for k in 0..3 {
+                let i = i0 + float(k) - 1.0
+                let im = i - n * floor(i / n)
+                let h = hash22(vec2(im * 1.73 + seed, seed * 0.37 + 4.1))
+                let ac = ((i + 0.5 + 0.7 * (h.x - 0.5)) / n - 0.5) * 6.2831853 + bd * (h.y - 0.5) * max(r - r0, 0.0)
+                let rs = r0 * (0.85 + 0.3 * h.x)
+                let l = len * (0.55 + 0.45 * h.y)
+                let sx = clamp((r - rs) / max(l, 0.0001), 0.0, 1.0)
+                let hw = w * (0.6 + 0.8 * fract(h.y * 7.1)) * pow(sin(3.1415927 * sx), 0.7)
+                let da = abs(atan2(sin(a - ac), cos(a - ac)))
+                best = min(best, max(r * sin(min(da, 1.5)) - hw, max(rs - r, r - rs - l)))
+            }
+            return best
+        }
+        // White cracks: the edges of a cell pattern, kept in pieces.
+        cracks: fn(q: vec2, seed: float, w: float) -> float {
+            // The lines wander: the plane is bent a little first.
+            let qw = q + 0.035 * vec2(sin(q.y * 11.0 + seed * 1.3), sin(q.x * 9.0 + seed * 2.1))
+            let cs = 0.2
+            let g = floor(qw / cs)
+            let mut d1 = 9.0
+            let mut d2 = 9.0
+            for j in 0..3 {
+                for i in 0..3 {
+                    let c = g + vec2(float(i) - 1.0, float(j) - 1.0)
+                    let h = hash22(c + vec2(seed * 3.1, seed * 1.7 + 9.0))
+                    let dd = length(qw - (c + h) * cs)
+                    d2 = max(min(d2, dd), d1)
+                    d1 = min(d1, dd)
+                }
+            }
+            let sn = snoise2(q * 2.6 + vec2(seed * 5.3, seed * 2.1))
+            let keep = clamp(sn * 1.6 + 0.2, 0.0, 1.0)
+            return 0.5 * (d2 - d1) - w * keep + (1.0 - step(0.001, keep * w)) * 5.0
+        }
+        // The holes the next picture burns through: one round lump and a
+        // smaller one beside it a cell, born on hashed frames.
+        holes: fn(q: vec2, f: float) -> float {
+            let cs = 0.23
+            let g = floor(q / cs)
+            let mut d = 9.0
+            for j in 0..3 {
+                for i in 0..3 {
+                    let c = g + vec2(float(i) - 1.0, float(j) - 1.0)
+                    let h = hash22(c + vec2(13.0, 29.0))
+                    let h2 = hash22(c + vec2(41.0, 7.0))
+                    let o = (c + vec2(0.5, 0.5) + 0.6 * (h - vec2(0.5, 0.5))) * cs
+                    // Born first at the top right, then everywhere.
+                    let born = 15.2 + 0.8 * h2.x + 3.8 * clamp((0.6 - o.x * 0.5 + o.y * 0.7) / 1.2, 0.0, 1.0)
+                    let gr = clamp((f - born) / 2.0, 0.0, 1.0)
+                    let R = cs * (0.48 * pow(gr, 0.5) + 0.36 * pow(self.rp(f, 18.5, 30.0), 1.25))
+                    let ang = 6.2831853 * h2.y
+                    // Three more lumps round it make the hole a lumpy blob.
+                    let lp = o + vec2(cos(ang), sin(ang)) * R * 0.95
+                    let lq = o + vec2(cos(ang + 2.3), sin(ang + 2.3)) * R * 0.9
+                    let lr = o + vec2(cos(ang + 4.1), sin(ang + 4.1)) * R * 0.8
+                    let e = min(min(length(q - o) - R, length(q - lp) - 0.62 * R), min(length(q - lq) - 0.5 * R, length(q - lr) - 0.4 * R))
+                    d = min(d, e + (1.0 - step(0.0001, R)) * 5.0)
+                }
+            }
+            return d
+        }
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            let asp = self.aspect()
+            let px = max(abs(dFdy(uv.y)), 0.00001)
+            let ux = mix(uv.x, 1.0 - uv.x, step(0.5, self.user.x))
+            let hs = 0.5 * sqrt(asp * asp + 1.0) / 1.0198
+            let q = vec2((ux - 0.5) * asp, uv.y - 0.5) / hs
+            let pq = px / hs
+            // The blast rises from the frame's floor, whatever its aspect.
+            let src = vec2(0.0, 0.5 / hs)
+            // The drawn frames: the last, and the pink frame BAND holds
+            // (the pictures swap under it).
+            let fe = 31.0
+            let fb = 13.0
+            let band = clamp(self.user.y, 0.0, 1.0) * 0.4
+            let ta = fb / fe * (1.0 - band)
+            let f = min(t / ta, 1.0) * fb + clamp((t - ta - band) / (1.0 - ta - band), 0.0, 1.0) * (fe - fb)
+            let ck = clamp(self.user.z, 0.0, 1.0)
+            // Masks to fill: white, pink, the dark streaks, and where the
+            // old or new picture shows through them (as distances).
+            let mut dW = 9.0
+            let mut dP = 9.0
+            let mut dK = 9.0
+            let mut dCut = 9.0
+            if f < 6.6 {
+                // THE PUFF: a lumpy pink cloud, a white core, two hollows.
+                let R = 0.06 * self.rp(f, 0.6, 1.0) + 0.1 * self.rp(f, 1.0, 2.0) + 0.07 * self.rp(f, 2.0, 3.0) + 0.06 * self.rp(f, 3.0, 4.0) + 0.05 * self.rp(f, 4.0, 5.0) + 0.22 * self.rp(f, 5.0, 6.0)
+                let c = src + vec2(0.0, -0.03) + vec2(-0.03, -0.03) * self.rp(f, 2.0, 4.0) + vec2(-0.04, -0.01) * self.rp(f, 4.0, 5.0) + vec2(0.12, -0.18) * self.rp(f, 5.0, 6.0)
+                // As it bursts it spreads wide and its tips grow long.
+                let k6 = self.rp(f, 5.0, 6.0)
+                let qs = c + (q - c) / vec2(1.0 + 0.35 * k6, 1.0)
+                dP = self.cloud(qs, c, R, 0.35 + 0.25 * k6, 1.0 + 0.3 * f)
+                // As it bursts, flame tongues lick out of it, up and to the sides.
+                dP = min(dP, self.flames(qs, c + vec2(0.0, 0.3 * R), 13.0, 0.55 * R, R * (0.4 + 1.1 * k6), 0.22, 3.0 + floor(f * 0.5), 1.0) + (1.0 - step(0.001, k6)) * 5.0)
+                // The white inside rises in flame tongues from below.
+                dW = max(self.flames(qs, c + vec2(0.1 * R, 0.75 * R), 9.0, 0.45 * R, R * (1.15 + 0.5 * k6), 0.26, 5.0 + floor(f * 0.5), 1.0), dP + 0.04 * R)
+                dCut = min(self.hollow(qs, c + R * vec2(-0.32, -0.22), R * vec2(0.4, 0.15), -0.9), self.hollow(qs, c + R * vec2(0.45, -0.32), R * vec2(0.2, 0.12), 2.2))
+                dCut = min(dCut, self.hollow(qs, c + R * vec2(0.2, 0.1), R * vec2(0.14, 0.1), 0.4) + (1.0 - step(5.2, f)) * 5.0)
+            } else if f < 8.6 {
+                // THE FLOOD: white fills the frame; tongues of pink flame
+                // rise over it from below the floor, a few dark shards left.
+                dW = length(q - src) - 0.62 - 1.6 * self.rp(f, 6.5, 7.0)
+                let lg = 1.8 + 0.4 * self.rp(f, 6.6, 8.6)
+                // Two fans of tongues, from below the left and below the right.
+                let wf = 0.15 + 0.03 * self.rp(f, 7.0, 8.6)
+                dP = min(self.flames(q, src + vec2(-0.45, 0.3), 24.0, 0.3, lg, wf, 3.0 + floor(f), 1.0), self.flames(q, src + vec2(0.5, 0.35), 24.0, 0.3, lg * 0.9, wf, 23.0 + floor(f), 1.0))
+                let s1 = 1.0 - self.rp(f, 7.5, 8.2)
+                let o1 = self.turn(q - vec2(-0.12, -0.27), -0.55)
+                // Curved slivers, pointed at both ends.
+                let l1 = 0.22 * s1 + 0.0001
+                let k1 = clamp(o1.x / l1, -1.0, 1.0)
+                dCut = max(abs(o1.y + 0.9 * o1.x * o1.x) - 0.035 * s1 * (1.0 - k1 * k1) * (1.0 + 0.4 * k1), abs(o1.x) - l1)
+                let o2 = self.turn(q - vec2(0.75, 0.15), 1.1)
+                let l2 = 0.12 * s1 + 0.0001
+                let k2 = clamp(o2.x / l2, -1.0, 1.0)
+                dCut = min(dCut, max(abs(o2.y - 1.2 * o2.x * o2.x) - 0.024 * s1 * (1.0 - k2 * k2) * (1.0 - 0.4 * k2), abs(o2.x) - l2))
+                dCut = dCut + (1.0 - step(0.01, s1)) * 5.0
+            } else if f < 9.6 {
+                // THE FLASH: white, dark branching streaks.
+                dW = 0.0 - 1.0
+                // Dark streaks: thin flame tongues, S-bent, thick low down
+                // and pointed, and shorter branches starting higher up.
+                let cs9 = src + vec2(0.0, 0.3)
+                let r9 = length(q - cs9)
+                dK = min(self.flames(q, cs9, 15.0, 0.02, 2.1, 0.03, 11.0, 0.35), max(self.flames(q, cs9, 23.0, 0.75, 0.9, 0.022, 17.0, 0.35), 0.77 - r9))
+            } else {
+                // THE PINK FRAME, flickering with white cracks; then the
+                // holes of the next picture.
+                dP = 0.0 - 1.0
+                if f > 14.9 {
+                    dCut = self.holes(q, f)
+                    dP = 0.0 - dCut
+                }
+                // Cracks on the drawn frames, wider on the first; none on
+                // the flat frames between.
+                let on = 1.0 - step(10.5, f) * step(f, 11.5) - step(12.5, f) * step(f, 13.5)
+                let cw = (0.009 + 0.012 * (1.0 - self.rp(f, 9.8, 10.6))) * on * ck * (1.0 - self.rp(f, 19.0, 22.0))
+                if cw > 0.0001 {
+                    dW = max(self.cracks(q, floor(f * 0.5), cw), dP)
+                }
+            }
+            // Exact ends: nothing at 0; at 1 nothing but the next picture.
+            let g0 = (1.0 - min(t * 40.0, 1.0)) * 0.3
+            let g1 = max(t * 40.0 - 39.0, 0.0) * 4.0
+            let sW = dW + g0 + g1
+            let sP = dP + g0 + g1
+            let sK = dK + g0 + g1
+            let gW = clamp(length(vec2(dFdx(sW), dFdy(sW))), pq * 0.5, pq * 3.0)
+            let gP = clamp(length(vec2(dFdx(sP), dFdy(sP))), pq * 0.5, pq * 3.0)
+            let gK = clamp(length(vec2(dFdx(sK), dFdy(sK))), pq * 0.5, pq * 3.0)
+            let gC = clamp(length(vec2(dFdx(dCut), dFdy(dCut))), pq * 0.5, pq * 3.0)
+            let mW = clamp(0.5 - sW / (gW * 1.2), 0.0, 1.0)
+            let mP = clamp(0.5 - sP / (gP * 1.2), 0.0, 1.0)
+            let mK = clamp(0.5 - sK / (gK * 1.2), 0.0, 1.0)
+            let mC = clamp(0.5 - dCut / (gC * 1.2), 0.0, 1.0) * (1.0 - step(9.6, f))
+            let base = self.deck_a(uv).xyz.mix(self.deck_b(uv).xyz, step(fb, f))
+            let mut c = base
+            // The puff paints pink, then its white core; the flood white,
+            // then the pink tongues; the pink frame pink, then cracks.
+            if f < 6.6 {
+                c = c.mix(self.col_a.xyz, mP)
+                c = c.mix(self.col_b.xyz, mW)
+            } else {
+                c = c.mix(self.col_b.xyz, mW * (1.0 - step(9.6, f)))
+                c = c.mix(self.col_a.xyz, mP)
+                c = c.mix(self.col_b.xyz, mW * step(9.6, f))
+            }
+            c = c.mix(self.col_c.xyz, mK)
+            c = c.mix(base, mC)
+            return vec4(c, 1.0)
+        }
+    }
+}

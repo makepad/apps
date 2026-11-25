@@ -1,0 +1,295 @@
+// CITY PLANES — light civil aircraft for any open-world game: a high-wing
+// four-seat tourer, a low-wing two-seat sport plane and a twin-engine
+// commuter. Each is ONE model authored with game.model_new (built once, on
+// the build worker, cached by its program) plus the numbers a game needs to
+// fly it: the body, the sim-tier flight tuning, the engine voice.
+//
+//   use mod.libs.city_planes.*
+//   let hangar = cp_fleet("myplanes")          // every type: [{type, title, alias, ...}]
+//   let p = cp_spawn(hangar[0], vec3(0, 0, 0), 0.0, {hue: 200})
+//   game.board(0, p)
+//
+// Aircraft face +Z with their wheels' contact at y = 0. The fuselage is
+// white; the livery (stripes, fin, wing tips) is the clear-coat blue key
+// colour, so `hue`/`sat`/`val` on the instance repaint it.
+//
+// They fly the engine's sim tier (game.plane({model: "sim"})): lift from
+// airspeed and angle of attack, a stall that drops the nose, ground effect,
+// wheels that roll, brake and steer on a street. The flying keys are the
+// Sandbox's: W/S pitch, A/D roll, Z/X rudder, Shift/Ctrl throttle (hands
+// off = cruise); a pad flies the left stick, the bumpers and the triggers.
+//
+// Types (cp_types()): tourer sport commuter.
+
+// ── shapes ─────────────────────────────────────────────────────────────
+// A fuselage section at station z: half width w, top above and bottom
+// below the centre line yc.
+fn cp_ring(z, w, top, bot, yc) {
+    let pts = []
+    let n = 18
+    for i in 0..n {
+        let a = i * 6.2831853 / n
+        let c = cos(a)
+        let s = sin(a)
+        let h = if s > 0 { top } else { bot }
+        pts.push(vec3(w * pow(abs(c), 0.8) * sign(c), yc + h * pow(abs(s), 0.8) * sign(s), z))
+    }
+    return pts
+}
+
+// An aerofoil section: leading edge at `le`, chord along -Z, thickness t
+// (share of the chord), `up` the section's normal.
+fn cp_foil(le, chord, t, up) {
+    let pts = []
+    let n = 14
+    for i in 0..n {
+        let th = i * 6.2831853 / n
+        let u = 0.5 * (1 + cos(th))
+        let yt = 5 * t * chord * (0.2969 * sqrt(u) - 0.126 * u - 0.3516 * u * u + 0.2843 * u * u * u - 0.1015 * u * u * u * u)
+        let sgn = if sin(th) < 0 { -1 } else { 1 }
+        pts.push(le + vec3(0, 0, -u * chord) + up * (yt * sgn + 0.004 * sgn))
+    }
+    return pts
+}
+
+// A thin hinged surface section: hinge at z0, chord c aft.
+fn cp_flap(x, y, z0, c, th) {
+    return [vec3(x, y + th * 0.5, z0), vec3(x, y + th * 0.15, z0 - c * 0.6), vec3(x, y, z0 - c),
+            vec3(x, y - th * 0.15, z0 - c * 0.6), vec3(x, y - th * 0.5, z0), vec3(x, y, z0 + th * 0.5)]
+}
+
+// The same, standing upright (a rudder): thickness across x, height y.
+fn cp_vflap(y, z0, c, th) {
+    return [vec3(th * 0.5, y, z0), vec3(th * 0.15, y, z0 - c * 0.6), vec3(0, y, z0 - c),
+            vec3(-th * 0.15, y, z0 - c * 0.6), vec3(-th * 0.5, y, z0), vec3(0, y, z0 + th * 0.5)]
+}
+
+// A section moved sideways by dx (a nacelle on a wing).
+fn cp_shift(ring, dx) {
+    let out = []
+    for p in ring { out.push(p + vec3(dx, 0, 0)) }
+    return out
+}
+
+// ── the types ──────────────────────────────────────────────────────────
+// Dimensions in metres. `wing`: "high" (strut braced, above the cabin) or
+// "low"; `engines`: 1 (a nose propeller) or 2 (one on each wing). `fly`
+// is the sim-tier tuning (see game.plane): the numbers that make each fly
+// like itself.
+fn cp_types() {
+    return [
+        {type: "tourer", title: "Skylark Tourer", len: 8.3, span: 11.0, chord: 1.6, wing: "high", engines: 1,
+         fus_w: 0.62, fus_top: 0.72, fus_bot: 0.55, gear: 1.05, voice: "radial",
+         fly: {lift_speed: 17, thrust_weight: 0.38, cruise: 0.65, alpha_stall: 0.3, stall_blend: 0.1, cl0: 0.32, cl_alpha: 4.8,
+               cd0: 0.035, k_induced: 0.07, cm0: 0.04, cm_alpha: -0.95, cm_q: -5.0, cm_de: 0.22,
+               cl_beta: -0.12, cl_p: -0.55, cl_da: 0.06, cn_beta: 0.22, cn_r: -0.6, cn_dr: 0.05, adverse: 0.5,
+               thrust_top: 3.0, ground_effect: 0.6, wheel_brake: 4.0, nose_steer: 0.7, takeoff_boost: 0.35}},
+        {type: "sport", title: "Swift Sport", len: 7.0, span: 8.8, chord: 1.35, wing: "low", engines: 1,
+         fus_w: 0.52, fus_top: 0.6, fus_bot: 0.45, gear: 0.85, voice: "radial",
+         fly: {lift_speed: 19, thrust_weight: 0.5, cruise: 0.65, alpha_stall: 0.28, stall_blend: 0.08, cl0: 0.22, cl_alpha: 4.6,
+               cd0: 0.028, k_induced: 0.08, cm0: 0.03, cm_alpha: -0.8, cm_q: -4.2, cm_de: 0.24,
+               cl_beta: -0.08, cl_p: -0.45, cl_da: 0.085, cn_beta: 0.2, cn_r: -0.55, cn_dr: 0.06, adverse: 0.35,
+               thrust_top: 3.4, ground_effect: 0.55, wheel_brake: 4.5, nose_steer: 0.75, takeoff_boost: 0.35}},
+        {type: "commuter", title: "Coaster Twin", len: 14.5, span: 18.5, chord: 2.2, wing: "high", engines: 2,
+         fus_w: 1.0, fus_top: 1.05, fus_bot: 0.85, gear: 1.25, voice: "radial",
+         fly: {lift_speed: 23, thrust_weight: 0.34, cruise: 0.65, alpha_stall: 0.3, stall_blend: 0.1, cl0: 0.34, cl_alpha: 4.9,
+               cd0: 0.036, k_induced: 0.06, cm0: 0.04, cm_alpha: -1.1, cm_q: -6.5, cm_de: 0.2,
+               cl_beta: -0.12, cl_p: -0.65, cl_da: 0.05, cn_beta: 0.26, cn_r: -0.7, cn_dr: 0.045, adverse: 0.5,
+               thrust_top: 2.8, ground_effect: 0.6, wheel_brake: 3.5, nose_steer: 0.6, takeoff_boost: 0.35}},
+    ]
+}
+
+fn cp_find(type) {
+    for t in cp_types() {
+        if t.type == type { return t }
+    }
+    return cp_types()[0]
+}
+
+// ── the model ──────────────────────────────────────────────────────────
+fn cp_materials(m) {
+    let skin = m.material({color: #xf2f1ec, metallic: 0.2, roughness: 0.38, clearcoat: 0.6})
+    let paint = m.material({color: #x3d7fe0, metallic: 0.35, roughness: 0.3, clearcoat: 1.0})
+    let metal = m.material({color: #x8c9096, metallic: 0.9, roughness: 0.3})
+    let dark = m.material({color: #x1b1c1f, roughness: 0.7})
+    let tyre = m.material({color: #x141416, roughness: 0.92})
+    let prop = m.material({color: #x1b1c1e, roughness: 0.55})
+    let tip = m.material({color: #xf2c230, roughness: 0.5})
+    let disc = m.material({color: #x9aa4ad, roughness: 0.6, alpha: 0.16})
+    let nav_red = m.material({color: #xff2a1a, emissive: #xff2a1a, emissive_strength: 5})
+    let nav_green = m.material({color: #x2aff5a, emissive: #x2aff5a, emissive_strength: 5})
+    let seat = m.material({color: #x2a2622, roughness: 0.85})
+    // Glass last: the blended layer draws after every opaque one.
+    let glass = m.material({color: #x1e2c38, alpha: 0.72, metallic: 0.45, roughness: 0.04, double_sided: true})
+    return {skin: skin, paint: paint, metal: metal, dark: dark, tyre: tyre, prop: prop, tip: tip, disc: disc, nav_red: nav_red, nav_green: nav_green, seat: seat, glass: glass}
+}
+
+// A propeller: spinner, blades and a faint disc, spinning about +Z at `at`.
+fn cp_prop(m, mats, name, at, r) {
+    let propeller = m.cone({radius: r * 0.17, top_radius: 0.02, height: r * 0.33, segments: 16, rot: vec3(90, 0, 0), pos: at, material: mats.paint})
+    for k in 0..2 {
+        let a = k * 180
+        let blade = m.box({size: vec3(0.13, r, 0.04), radius: 0.02, rot: vec3(0, 0, a), pos: vec3(-sin(a * PI / 180) * r * 0.5, cos(a * PI / 180) * r * 0.5, -0.08), material: mats.prop, parent: propeller})
+        let tip = m.box({size: vec3(0.135, 0.12, 0.045), rot: vec3(0, 0, a), pos: vec3(-sin(a * PI / 180) * r * 0.95, cos(a * PI / 180) * r * 0.95, -0.08), material: mats.tip, parent: propeller})
+    }
+    m.pivot(propeller, name, {pivot: vec3(0, 0, -0.08)})
+    let disc = m.cylinder({radius: r, height: 0.02, segments: 28, rot: vec3(90, 0, 0), pos: at + vec3(0, 0, -0.1), material: mats.disc})
+    m.pivot(disc, name + "_disc", {pivot: vec3(0, 0, 0)})
+}
+
+// A wheel on a strut from (x, top, z) down to the ground.
+fn cp_wheel(m, mats, x, z, top, r) {
+    let strut = m.cylinder({radius: 0.05, height: top - r, segments: 8, pos: vec3(x, r + (top - r) * 0.5, z), material: mats.metal})
+    let wheel = m.cylinder({radius: r, height: r * 0.55, segments: 16, rot: vec3(0, 0, 90), pos: vec3(x, r, z), material: mats.tyre})
+    let fairing = m.box({size: vec3(r * 0.8, r * 0.9, r * 2.3), radius: r * 0.35, pos: vec3(x, r * 1.05, z), material: mats.skin})
+    return wheel
+}
+
+fn cp_build(name, type) {
+    let t = cp_find(type)
+    let m = game.model_new(name, {class: "vehicle"})
+    let mats = cp_materials(m)
+    let hl = t.len * 0.5
+    let yc = t.gear + t.fus_bot          // the fuselage centre line
+    let w = t.fus_w
+    // Fuselage: a rounded nose, the cabin, the tail cone rising to the fin.
+    let fuselage = m.loft([
+        cp_ring(hl, w * 0.45, t.fus_top * 0.45, t.fus_bot * 0.5, yc),
+        cp_ring(hl - t.len * 0.06, w * 0.86, t.fus_top * 0.82, t.fus_bot * 0.9, yc),
+        cp_ring(hl - t.len * 0.2, w, t.fus_top, t.fus_bot, yc),
+        cp_ring(hl - t.len * 0.45, w * 0.95, t.fus_top * 0.95, t.fus_bot * 0.9, yc),
+        cp_ring(hl - t.len * 0.7, w * 0.55, t.fus_top * 0.6, t.fus_bot * 0.45, yc + t.fus_top * 0.25),
+        cp_ring(-hl + 0.25, w * 0.2, t.fus_top * 0.3, t.fus_bot * 0.18, yc + t.fus_top * 0.55),
+        cp_ring(-hl, w * 0.06, t.fus_top * 0.1, t.fus_bot * 0.06, yc + t.fus_top * 0.6)], {material: mats.skin, smooth: 40})
+    // A cheat line down each side, in the livery.
+    for s in [-1, 1] {
+        let cheat = m.box({size: vec3(0.02, 0.16, t.len * 0.62), pos: vec3(s * (w * 0.97), yc - t.fus_bot * 0.1, hl - t.len * 0.45), material: mats.paint})
+    }
+    // The cabin's glass: windscreen and side windows.
+    let cab_z = hl - t.len * 0.22
+    let canopy = m.loft([cp_ring(cab_z + 0.15, w * 0.8, 0.05, 0.02, yc + t.fus_top * 0.7),
+                      cp_ring(cab_z - 0.4, w * 0.98, t.fus_top * 0.33, 0.02, yc + t.fus_top * 0.62),
+                      cp_ring(cab_z - t.len * 0.17, w * 0.92, t.fus_top * 0.3, 0.02, yc + t.fus_top * 0.6),
+                      cp_ring(cab_z - t.len * 0.24, w * 0.7, 0.04, 0.02, yc + t.fus_top * 0.62)], {material: mats.glass, smooth: 40})
+    let seat_l = m.box({size: vec3(w * 0.6, 0.5, 0.5), pos: vec3(w * 0.42, yc + 0.15, cab_z - 0.9), material: mats.seat})
+    let seat_r = m.box({size: vec3(w * 0.6, 0.5, 0.5), pos: vec3(-w * 0.42, yc + 0.15, cab_z - 0.9), material: mats.seat})
+    // The wing: above the cabin (with struts) or under the floor.
+    let wy = if t.wing == "high" { yc + t.fus_top * 0.92 } else { yc - t.fus_bot * 0.55 }
+    let wz = cab_z - 0.35
+    let dihedral = if t.wing == "high" { 0.02 } else { 0.07 }
+    for s in [-1, 1] {
+        let root = vec3(s * w * 0.8, wy, wz)
+        let tip = vec3(s * t.span * 0.5, wy + t.span * 0.5 * dihedral, wz - t.chord * 0.12)
+        let wing = m.loft([cp_foil(root, t.chord, 0.14, vec3(0, 1, 0)), cp_foil(tip, t.chord * 0.75, 0.11, vec3(0, 1, 0))], {material: mats.skin, smooth: 30})
+        let wingtip = m.box({size: vec3(0.14, 0.12, t.chord * 0.75), pos: tip + vec3(s * 0.05, 0, -t.chord * 0.36), material: mats.paint})
+        let nav = if s > 0 { mats.nav_red } else { mats.nav_green }
+        let nav_part = m.sphere({radius: 0.06, pos: tip + vec3(s * 0.13, 0, -0.05), material: nav})
+        // Aileron, outboard: hinged on its leading edge.
+        let ax = s * t.span * 0.36
+        let ail = m.loft([cp_flap(s * t.span * 0.24, wy + t.span * 0.24 * dihedral, wz - t.chord * 0.72, t.chord * 0.25, 0.05),
+                           cp_flap(s * t.span * 0.48, wy + t.span * 0.48 * dihedral, wz - t.chord * 0.66, t.chord * 0.2, 0.04)], {material: mats.skin, smooth: 0})
+        m.pivot(ail, "aileron" + s, {pivot: vec3(ax, wy + abs(ax) * dihedral, wz - t.chord * 0.7)})
+        if t.wing == "high" {
+            let strut = m.tube([vec3(s * w * 0.9, yc - t.fus_bot * 0.55, wz - 0.2), vec3(s * t.span * 0.28, wy - 0.05, wz - t.chord * 0.3)], {radius: 0.04, segments: 6, material: mats.metal})
+        }
+        if t.engines == 2 {
+            // A nacelle on each wing with its own propeller.
+            let nx = s * t.span * 0.2
+            let ny = wy - 0.15
+            let nacelle = m.loft([cp_shift(cp_ring(wz + 1.3, 0.12, 0.12, 0.12, ny), nx), cp_shift(cp_ring(wz + 0.9, 0.42, 0.45, 0.45, ny), nx),
+                                   cp_shift(cp_ring(wz - 0.8, 0.4, 0.42, 0.5, ny), nx), cp_shift(cp_ring(wz - 2.0, 0.15, 0.12, 0.2, ny), nx)], {material: mats.skin, smooth: 40})
+            let nacelle_band = m.box({size: vec3(0.86, 0.1, 0.4), pos: vec3(nx, ny + 0.38, wz + 0.4), material: mats.paint})
+            cp_prop(m, mats, "prop" + s, vec3(nx, ny, wz + 1.35), 1.25)
+        }
+    }
+    // Tailplane with elevators, the fin with its rudder.
+    let ty = yc + t.fus_top * 0.55
+    let tz = -hl + t.len * 0.12
+    let stab = t.span * 0.19
+    for s in [-1, 1] {
+        let stab_part = m.loft([cp_foil(vec3(s * w * 0.15, ty, tz + t.chord * 0.55), t.chord * 0.7, 0.1, vec3(0, 1, 0)),
+                            cp_foil(vec3(s * stab, ty, tz + t.chord * 0.38), t.chord * 0.45, 0.09, vec3(0, 1, 0))], {material: mats.skin, smooth: 30})
+        let elev = m.loft([cp_flap(s * w * 0.18, ty, tz - t.chord * 0.15, t.chord * 0.3, 0.05), cp_flap(s * stab, ty, tz - t.chord * 0.07, t.chord * 0.2, 0.04)], {material: mats.paint, smooth: 0})
+        m.pivot(elev, "elev" + s, {pivot: vec3(s * stab * 0.5, ty, tz - t.chord * 0.12)})
+    }
+    let fin_h = t.fus_top * 2.1
+    let fin = m.loft([cp_foil(vec3(0, ty + 0.05, tz + t.chord * 0.75), t.chord * 0.95, 0.1, vec3(1, 0, 0)),
+                   cp_foil(vec3(0, ty + fin_h, tz + t.chord * 0.05), t.chord * 0.5, 0.09, vec3(1, 0, 0))], {material: mats.paint, smooth: 30})
+    let rud = m.loft([cp_vflap(ty + 0.1, tz - t.chord * 0.2, t.chord * 0.32, 0.06),
+                   cp_vflap(ty + fin_h, tz - t.chord * 0.45, t.chord * 0.22, 0.05)], {material: mats.paint, smooth: 0})
+    m.pivot(rud, "rudder", {pivot: vec3(0, ty + fin_h * 0.5, tz - t.chord * 0.3)})
+    // The nose propeller of a single.
+    if t.engines == 1 {
+        cp_prop(m, mats, "prop", vec3(0, yc, hl + 0.12), t.span * 0.088)
+    }
+    // Fixed tricycle gear: the nose wheel and the mains.
+    let wheel_n = cp_wheel(m, mats, 0, hl - t.len * 0.12, yc - t.fus_bot * 0.6, t.gear * 0.24)
+    let main_x = if t.wing == "low" { t.span * 0.12 } else { w * 1.55 }
+    let main_top = if t.wing == "low" { wy } else { yc - t.fus_bot * 0.6 }
+    for s in [-1, 1] {
+        let wheel_m = cp_wheel(m, mats, s * main_x, wz - t.chord * 0.4, main_top, t.gear * 0.3)
+        if t.wing == "high" {
+            let gear_leg = m.tube([vec3(s * w * 0.8, yc - t.fus_bot * 0.6, wz - t.chord * 0.4), vec3(s * main_x, t.gear * 0.3, wz - t.chord * 0.4)], {radius: 0.05, segments: 6, material: mats.metal})
+        }
+    }
+    let alias = m.build()
+    // The moving parts: the stick's surfaces and the spinning propellers.
+    let drives = [
+        {part: "aileron1", channel: "aileron", axis: vec3(1, 0, 0), amount: -20},
+        {part: "aileron-1", channel: "aileron", axis: vec3(1, 0, 0), amount: 20},
+        {part: "elev1", channel: "elevator", axis: vec3(1, 0, 0), amount: 22},
+        {part: "elev-1", channel: "elevator", axis: vec3(1, 0, 0), amount: 22},
+        {part: "rudder", channel: "rudder", axis: vec3(0, 1, 0), amount: 25}]
+    let props = if t.engines == 2 { ["prop1", "prop-1"] } else { ["prop"] }
+    for p in props {
+        drives.push({part: p, channel: "throttle", mode: "spin", axis: vec3(0, 0, 1), amount: 1500, min: 0.3, max: 1})
+        drives.push({part: p + "_disc", channel: "throttle", mode: "scale", min: 0.001, max: 1})
+    }
+    game.model_drives(alias, drives)
+    return {type: type, title: t.title, alias: alias, len: t.len, span: t.span, voice: t.voice, fly: t.fly}
+}
+
+// Every type, built once under `prefix`: [{type, title, alias, ...}].
+fn cp_fleet(prefix) {
+    let out = []
+    for t in cp_types() {
+        out.push(cp_build(prefix + "-plane-" + t.type, t.type))
+    }
+    return out
+}
+
+// The body a plane flies with: the fuselage (narrower than the wings, so it
+// rolls down a street between the parked cars and the pilot reaches the
+// door from beside it), the model drawn at its authored size over it with
+// the wheels on the body's floor. Dense: it outweighs the cars it brushes on
+// a takeoff roll and shoves them aside (forces scale with weight, so it
+// flies the same).
+let CP_BODY = {width_share: 0.24, width_min: 1.8, width_max: 3.6, height: 1.0, length_share: 0.85, density: 2.0}
+fn cp_body(k) {
+    let width = clamp(k.span * CP_BODY.width_share, CP_BODY.width_min, CP_BODY.width_max)
+    return vec3(width, CP_BODY.height, k.len * CP_BODY.length_share)
+}
+
+// Spawn a flyable (sim tier) plane of kit entry `k` at pos (its wheels'
+// contact) facing yaw, with an optional livery ({hue, sat, val}) — parked:
+// engine idle and brakes on until someone climbs in.
+fn cp_spawn(k, pos, yaw, paint) {
+    let body = cp_body(k)
+    let o = {pos: pos + vec3(0, body.y * 0.5 + 0.05, 0), yaw: yaw, size: body, model: "sim", friction: 0.045, density: CP_BODY.density,
+             seat: vec3(0, body.y * 0.5 + 0.35, -body.z * 0.1)}
+    for key in ["lift_speed", "thrust_weight", "cruise", "alpha_stall", "stall_blend", "cl0", "cl_alpha", "cd0", "k_induced",
+                "cm0", "cm_alpha", "cm_q", "cm_de", "cl_beta", "cl_p", "cl_da", "cn_beta", "cn_r", "cn_dr", "adverse",
+                "thrust_top", "ground_effect", "wheel_brake", "nose_steer", "takeoff_boost"] {
+        if k.fly[key] != nil { o[key] = k.fly[key] }
+    }
+    let p = game.plane(o)
+    let look = {model: k.alias, authored: {scale: 1, origin: vec3(0, body.y * 0.5, 0)}}
+    if paint != nil {
+        if paint["hue"] != nil { look.hue = paint["hue"] }
+        if paint["sat"] != nil { look.sat = paint["sat"] }
+        if paint["val"] != nil { look.val = paint["val"] }
+    }
+    game.avatar(p, look)
+    game.engine_sound(p, {preset: k.voice})
+    return p
+}

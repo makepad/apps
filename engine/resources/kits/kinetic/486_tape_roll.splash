@@ -1,0 +1,2577 @@
+// TAPES — printed tape, strips and ribbon, in one of nine forms the FORM
+// dial picks: TAPE ROLL, a fat roll of tape paying its print out across a
+// dark floor; STRIP PILE, a pile of printed paper strips thrown across a
+// table one after another; CONE RIBBON, one long ribbon of type winding
+// down a twisting funnel; TAPE STREAM, a perforated film tape pulled
+// through a gate one copy at a time between lanes of outlined type; CORDON,
+// barrier tapes strung taut across a dark room, snapping and fluttering;
+// RIBBON CURLS, a scatter of curled paper ribbons that spring in turn;
+// SPRING ROW, a row of coil springs wound from printed tape, struck on the
+// beat; PRINT RUN, a fat roll of printer paper feeding its words away over
+// its top; CURL FIELD, a field of oval loops of tape whose print swooshes
+// round once a bar. Each form keeps its own words, font, picture, grid and
+// glow (`forms:` below); FORM cuts cleanly between them.
+// TAPE ROLL: a fat roll of printed white tape lying on a dark floor, the
+// line printed over and over along the tape in black between red arrows,
+// a fine red rule down each edge. The roll turns and pays its tape out
+// from underneath, smoothly and without a stop: the strip runs flat along
+// the floor toward the camera and out of the bottom of the frame, so the
+// words leave the roll at the right and travel to the left, reading in
+// order. On the turning roll the print climbs the front and rolls over the
+// top; its end face shows the layered edge (a fine spiral of tape layers
+// creeping inward as it turns) round a black core printed with a ring of
+// the line, and through the core the line runs round its inside. While the
+// music plays, the roll rolls forward on every beat (a push that eases
+// out) and the camera, following at the roll's average pace, takes it
+// gently back over the beat, so the roll stays whole in the frame; in
+// silence it eases into a steady roll in place. One copy in five is
+// printed in red. A new text stamps onto the tape letter by letter over a
+// beat. Wide, the roll sits right of centre with the strip sweeping to the
+// lower left; tall, the scene turns so the strip comes down the frame.
+// STRIP PILE: a loose pile of long paper strips thrown across a black
+// table at every angle: mostly white paper printed with the line in black,
+// now and then a red strip printed in white, the line repeating along each
+// strip with a small arrow between the repeats and running toward the
+// strip's own left at its own pace, so every strip reads in order. Some
+// strips have a fine rule down both edges, some a dashed tear line down
+// one; the paper bows a little, every strip throws a soft shadow on the
+// strips beneath it, and deeper in the pile the paper is dimmer. Every two
+// beats a new strip lands on top: its cut end shoots in from the strip's
+// right and settles, falling the last bit so its shadow tightens, and the
+// strips beneath give a small shove. The strips under it drift slowly and
+// the oldest sinks into the dark. A new text prints itself along every
+// strip in a quick sweep, the top strips first. Strips are sized by the
+// frame's shorter side and a tall frame gets more standing strips.
+// CONE RIBBON: one long ribbon of type winding down a funnel like a
+// tornado: five and a quarter turns from a wide mouth at the top to a
+// needle point at the foot, the turns closing in and the band narrowing so
+// the type shrinks into the point. Outside it is a white tape with the
+// line in black and a thin red rule along its lower edge, inside a glossy
+// red with the print showing through in white, mirrored. The line runs on
+// along the ribbon turn after turn and creeps up the tape toward the
+// mouth; the funnel spins so the side facing the camera carries the type
+// to the left, every beat landing as a push of the spin on top of a steady
+// glide. Slow bulges swell the column and travel up it, twisting round it,
+// and its axis bows gently, the point drifting round once every eight bars.
+// In a tall frame the funnel shrinks to fit the width and winds more turns.
+// TAPE STREAM: a strip of perforated film tape runs across the middle of
+// the frame, the line printed along it in big white letters, one copy
+// after another, a pair of fine red corner marks standing round the middle
+// as a gate. On the beat the tape is pulled through the gate one copy at a
+// time, a quick yank that snaps the next copy in (a hair past, then back),
+// and holds, so every hold shows one whole copy framed in the middle, lit
+// full white, its neighbours grey; the sprocket holes along both edges
+// show the travel and the gate's corners clamp in as each copy lands.
+// Above and below, the same line streams on in hairline outlines, lane
+// after lane, each smaller and darker than the one inside it and gliding
+// left at its own steady pace, slower the farther out. A new text is on
+// the tape at once; the lanes ink it in from the gate outward over a beat.
+// A whole copy and its gate fit the frame's width; a tall frame gets more
+// lanes.
+// CORDON: barrier tape strung taut across a dark room, the line printed
+// over and over along every tape: nine long tapes at clearly different
+// depths, each tied off beyond the frame, a broad white hero tape almost
+// level across the middle, a big X of a black and a white tape behind it,
+// thinner tapes further back (two running away into the dark, one narrow
+// red one deepest) and two tapes close to the eye cutting opposite
+// corners, their type huge and cropped. White tape: the line in black
+// between black edge bands, a red cross between the repeats; black tape:
+// white print between fine white rules; the red tape: white print. Every
+// tape's print runs toward its own left, a steady glide with a tug on the
+// beat (the even tapes on the beat, the odd ones on the off-beat). Every
+// four beats each tape is snapped from its right end: a kink runs along it
+// to the left, bending and twisting it so the light flashes along the
+// plastic, and a slow breeze keeps the tapes turning. The tapes throw soft
+// shadows on the tapes behind them, the far ones sink into the dark and
+// the camera sways gently over sixteen beats. A new text yanks every tape
+// a whole repeat on and snaps a kink along all of them at once. The hero
+// tape always shows a whole copy of the line; tall, it runs up the frame's
+// diagonal, the black tape crossing it, the thinner tapes stacked behind
+// like rungs.
+// RIBBON CURLS: a loose scatter of curled paper ribbons hanging in the dark
+// at every lean, near ones large and bright, far ones small and greying
+// into the black, each a short ribbon wound into a springy coil of two to
+// three and a half turns, both ends cut in a swallowtail. The face of the
+// coil is white paper printed with the line in black, a small red # between
+// the repeats; the inside is grey paper printed in white, so where the coil
+// turns away the words still read; one ribbon is red, printed in white. On
+// every ribbon the line runs toward its own left at its own pace, a steady
+// glide with a push on every beat. The curls spring in turn: on each beat a
+// quarter of them is plucked, the coil stretching down from its upper end,
+// turning and settling with a damped wobble; the curls sway slowly, and a
+// new text plucks them all at once. Wide, the curls lean across the frame;
+// tall, they stand straighter and wind more turns.
+// SPRING ROW: a row of coil springs wound from printed paper tape standing
+// on a black mirror floor: white tape coiled round invisible columns, the
+// line printed along it in black with a small red # between the repeats, a
+// hairline grey rule along each edge; between the turns the inside of the
+// far side shows dark grey, the print through it mirrored. The springs
+// stand at different heights but their turns run level across the row, and
+// each carries the line on from where its left neighbour's front leaves
+// off, so every row of turns reads across the springs in order; the print
+// runs so the side facing the camera carries the words to the left (a push
+// on every beat on top of a steady glide). On every beat the springs are
+// struck one after another from right to left: each squashes down, springs
+// back a little past its height and settles; the bar's first beat strikes
+// hardest, and a new text gives the whole row a deeper bounce. Each spring
+// stands whole over its dim reflection: wide, four or five springs; square,
+// three; tall, two taller ones.
+// PRINT RUN: a fat roll of dark printer paper close in front of the camera,
+// on a steel axle between two short posts, feeds its paper away over its
+// top: the words climb the front of the roll, roll over its crest and drop
+// behind it onto a black floor, where the sheet runs straight away, the
+// rows shrinking into the dark toward the top of the frame. The line is
+// printed a word to a row, big, the rows reading top to bottom in the order
+// of the words and alternating two greys like ruled computer paper; a
+// tear-off margin punched with feed holes runs down both edges, and where
+// each page ends a red dashed tear line crosses the sheet between two red
+// register marks. The roll turns in line feeds: on every beat the paper
+// jumps on and stops dead. A new text prints at once and a red pass of wet
+// ink runs up the roll and away down the sheet. Wide, the roll fills the
+// lower half; tall, the camera looks down more steeply and the roll shrinks
+// to fit the width.
+// CURL FIELD: a field of oval loops of printed tape standing on edge on a
+// black floor, seen from above at a slant, row behind row into the dark,
+// each row set half a loop over from the one in front. Each loop carries
+// the line round it in black capitals between two fine printed rules,
+// whole copies spaced to close the loop, a small red triangle in every gap
+// pointing the way the print runs and a hairline seam where the cut end
+// overlaps; through the open top the inside of the far wall shows grey,
+// the print mirrored. About one loop in eight is red tape printed in white.
+// The light comes low from the front left and each row shades the walls
+// behind it. The tape runs round every loop like a belt, along the front to
+// the left: on the downbeat of every bar a swoosh carries the next copy
+// round (eased, with a small overshoot), rippling through the field from
+// right to left; then every loop holds the line about centred on its front,
+// nudged on a hair on the other beats. The field glides slowly toward the
+// lower left, a step every sixteen beats; the far rows sink into the dark.
+// A new text arrives with an extra copy's swoosh sweeping in from the
+// right. The loops are sized by the frame's shorter side.
+// Pattern: TAPE ROLL is A PICTURE AND A SCREEN. The glyphs draw the line
+// as a seamless strip (whole copies with a gap across a 16:1 picture);
+// four grid copies make the floor strip, the roll's outer wrap, its end
+// face and the inside of its core, and the look reads the strip along
+// each by the tape's own length.
+// STRIP PILE is A PICTURE AND A SCREEN. The glyphs draw the line once,
+// flat, into a long band; the backdrop lays the pile out strip by strip
+// from the bottom up (each strip's place, angle, width, paper and print
+// from its own number), darkening what lies under each strip's shadow
+// before laying the strip on, and reads the band along each strip.
+// CONE RIBBON is A PICTURE ON A SURFACE. The glyphs draw the line as a
+// seamless strip (whole copies with a gap across a 32:1 picture);
+// `surface(uv)` is the ribbon on a funnel whose radius falls with u (then
+// swells with the swirl) and whose pitch and band width shrink with the
+// radius; the look reads the strip at the type's true proportions from
+// the band's own arc length (in closed form).
+// TAPE STREAM is A PICTURE AND A SCREEN. The glyphs draw the line once,
+// flat, into a long band; the backdrop lays out the tape, the gate and the
+// lanes, reads the band along each (copies by tiling), draws the outlines
+// as a ring of taps (dilate less erode) and blurs the tape along its
+// travel while it is pulled.
+// CORDON is A PICTURE ON A SURFACE. The glyphs draw the line as a seamless
+// strip (whole copies with a gap across a 16:1 picture); nine grid copies
+// are the tapes (a straight band from its table, bent and twisted by the
+// kink and the breeze), and the look reads the strip along each tape by
+// its own length, works out the shadows from the other tapes' planes and
+// prints the bands, rules and crosses.
+// RIBBON CURLS is A PICTURE ON A SURFACE. The glyphs draw the line as a
+// seamless strip (whole copies with a gap across a 32:1 picture); eleven
+// grid copies are the curls, each ribbon wound round its own leaning axis,
+// and the look reads the strip along each ribbon by its arc length.
+// SPRING ROW is A PICTURE ON A SURFACE. The same kind of strip (a gap of
+// 2.6 caps, 32:1); the grid's copies are the springs (0..6) and their
+// reflections (7..13), each a helix of fixed radius whose pitch follows
+// the squash; the look reads the strip by the tape's own length round the
+// column and draws the # in each gap.
+// PRINT RUN is A PICTURE AND A SCREEN. The glyphs draw each word of the
+// line into its own slot of the picture (stacked, each pre-squeezed for a
+// 4:1 row). Five grid copies make the roll, the paper path (the drop
+// behind the roll, the bend, the floor run), the axle and the two posts;
+// the look reads the rows along the paper by the path's own length and
+// the feed. The scene is built for a camera of its own that the vertex
+// stage maps onto the fixed frame camera.
+// CURL FIELD is A PICTURE AND A SCREEN. The glyphs draw the line once,
+// flat, into a long band; the backdrop casts each pixel's ray over a
+// staggered lattice of upright oval loops, meets each loop's outline in
+// closed form (the near wall outside, the far wall inside), paints them
+// far to near, shades each wall by its normal and by a shadow ray against
+// the loop in front, and reads the band along the tape's own length.
+// Dials: FORM (nine equal ranges: TAPE ROLL, STRIP PILE, CONE RIBBON, TAPE
+// STREAM, CORDON, RIBBON CURLS, SPRING ROW, PRINT RUN, CURL FIELD), SPEED
+// (TAPE ROLL: how fast the roll pays its tape out; STRIP PILE: how fast the
+// print runs along the strips; CONE RIBBON: how fast the funnel spins; TAPE
+// STREAM: how often the tape is pulled, every four beats, two or one, and
+// how fast the lanes glide; CORDON, RIBBON CURLS and SPRING ROW: how fast
+// the print runs along the tapes; PRINT RUN: how fast the paper feeds;
+// CURL FIELD: how quickly each swoosh carries its copy round), PUSH (TAPE
+// ROLL: how far the roll moves forward on each beat; 0 = it rolls in
+// place), GIRTH (TAPE ROLL and PRINT RUN: how fat the roll is; SPRING ROW:
+// how fat the springs are), TILT (TAPE ROLL and CURL FIELD: how high the
+// camera looks down), WANDER (STRIP PILE: how far the strips drift; RIBBON
+// CURLS: how far the curls sway and drift), BREADTH (STRIP PILE: how wide
+// the strips are; TAPE STREAM: how big the outline lanes are; RIBBON
+// CURLS: how wide the ribbons are, the coils opening up with them), PACE
+// (STRIP PILE: a new strip every four, two or one beat), CREEP (CONE
+// RIBBON: how fast the type runs up the tape), SWIRL (CONE RIBBON: how far
+// the bulges swell the column and how much it bows), PUNCH (CONE RIBBON:
+// how much of the spin lands on the beat rather than as a steady glide;
+// TAPE STREAM: how hard the pull, soft and long or a short yank with a
+// snap; CORDON: how much of the run lands as a tug on the beat; PRINT RUN:
+// how much of the feed lands as a jump on the beat; CURL FIELD: how much
+// of the run lands as the swoosh and the nudges rather than an even creep;
+// its middle gives every form its own default), FLUTTER (CORDON: how hard
+// the kinks snap and the breeze turns the tapes), SPRING (RIBBON CURLS: how
+// far the curls stretch and wobble when plucked; 0 = still), SQUASH
+// (SPRING ROW: how deep the springs squash on each beat), BEAT (how hard
+// the beat drives the motion: 0 glides with no hits on the beat, 1 the
+// full beat; a light touch by default; on top of PUSH, PUNCH, SPRING and
+// SQUASH. TAPE ROLL: the lunge on each beat; STRIP PILE: the landing,
+// from a shot-in and settle to an even lay-down over its turn, and the
+// shove; CONE RIBBON, CORDON, PRINT RUN and CURL FIELD: the share of the
+// run that lands on the beat (CORDON: and the snapped kinks); TAPE
+// STREAM: the pull, from a yank and hold to an even glide, and the gate's
+// clamp; RIBBON CURLS: the push of the print and the plucks; SPRING ROW:
+// the push of the print and the strikes).
+
+// TAPE ROLL: how many whole copies of the line (plus a gap of 1.8 caps)
+// fill the picture strip.
+fn tr_n(width, height, size, view_w, view_h) {
+    let gap = size * 1.8
+    let k0 = 0.92 * view_h / max(height, 0.001)
+    let n0 = max(floor(view_w / ((width + gap) * k0) + 0.5), 1.0)
+    if view_w / (n0 * (width + gap)) > 1.08 * k0 { n0 + 1.0 } else { n0 }
+}
+// CORDON: how many whole copies of the line (plus a gap of 1.9 caps)
+// fill the picture strip.
+fn ct_n(width, height, size, view_w, view_h) {
+    let gap = size * 1.9
+    let k0 = 0.92 * view_h / max(height, 0.001)
+    let n0 = max(floor(view_w / ((width + gap) * k0) + 0.5), 1.0)
+    if view_w / (n0 * (width + gap)) > 1.08 * k0 { n0 + 1.0 } else { n0 }
+}
+// RIBBON CURLS: how many whole copies of the line (plus a gap of 2.6
+// caps, where the # sits) fill the picture strip.
+fn rc_n(width, height, size, view_w, view_h) {
+    let gap = size * 2.6
+    let k0 = 0.92 * view_h / max(height, 0.001)
+    let n0 = max(floor(view_w / ((width + gap) * k0) + 0.5), 1.0)
+    if view_w / (n0 * (width + gap)) > 1.08 * k0 { n0 + 1.0 } else { n0 }
+}
+// SPRING ROW: how many whole copies of the line (plus a gap of 2.6 caps)
+// fill the picture strip.
+fn sr_n(width, height, size, view_w, view_h) {
+    let gap = size * 2.6
+    let k0 = 0.92 * view_h / max(height, 0.001)
+    let n0 = max(floor(view_w / ((width + gap) * k0) + 0.5), 1.0)
+    if view_w / (n0 * (width + gap)) > 1.08 * k0 { n0 + 1.0 } else { n0 }
+}
+Kinetic{
+    name: "TAPES"
+    text: "MOTION"  case: @upper
+    font: @roboto  weight: 780  axes: {wdth: 82}
+    depth: 0.0  copies: 12
+    picture: {width: 4096 height: 256 view: 2.0}
+    grid: {u: 256 v: 10 copies: 4}
+    colors: {bg: #x000000 a: #xffffff b: #x111111 c: #xff0000}
+    dials: {form: 0.05 speed: 0.5 push: 0.6 girth: 0.5 tilt: 0.5 wander: 0.5 breadth: 0.5 pace: 0.5 creep: 0.5 swirl: 0.5 punch: 0.5 flutter: 0.5 spring: 0.5 squash: 0.5 beat_amt: 0.25}
+    form_dial: @form
+    post: [Glow{threshold: 0.94 strength: 0.12}]
+    forms: [
+        {name: "TAPE ROLL"},
+        {name: "STRIP PILE" text: "PRINTED IN MOTION" font: @roboto weight: 820 axes: {wdth: 88} size: 1.0 copies: 1 picture: {width: 4096 height: 256 view: 1.6} grid: nil colors: {b: #x101010} post: []},
+        {name: "CONE RIBBON" text: "WATCH THE WORDS WHIRL DOWN THE DANCE FLOOR" font: @roboto weight: 820 axes: {wdth: 84} copies: 12 picture: {width: 4096 height: 128 view: 2.0} grid: {u: 420 v: 2} post: [Glow{threshold: 0.92 strength: 0.16}]},
+        {name: "TAPE STREAM" text: "REWIND" font: @roboto weight: 880 axes: {wdth: 38} copies: 1 picture: {width: 4096 height: 384 view: 1.6} grid: nil colors: {b: #x1c1c1c} post: []},
+        {name: "CORDON" text: "MIND THE MOVING TYPE" font: @roboto weight: 820 axes: {wdth: 25} copies: 12 picture: {width: 4096 height: 256 view: 2.0} grid: {u: 384 v: 4 copies: 9} colors: {b: #x1c1c1c} post: [Glow{threshold: 0.9 strength: 0.1}]},
+        {name: "RIBBON CURLS" text: "LETTERS THAT TWIRL" font: @roboto weight: 760 axes: {wdth: 118} copies: 10 picture: {width: 4096 height: 128 view: 2.0} grid: {u: 320 v: 2 copies: 11} colors: {b: #x2b2b2b} post: [Glow{threshold: 0.95 strength: 0.08}]},
+        {name: "SPRING ROW" text: "SPRING INTO MOTION" font: @roboto weight: 760 axes: {wdth: 76} copies: 12 picture: {width: 4096 height: 128 view: 2.0} grid: {u: 512 v: 2 copies: 14} colors: {b: #x0e0e0e} post: [Glow{threshold: 0.93 strength: 0.1}]},
+        {name: "PRINT RUN" text: "UNWIND" font: @roboto weight: 820 axes: {wdth: 128} copies: 1 picture: {width: 4096 height: 2048 view: 2.0} grid: {u: 320 v: 4 copies: 5} colors: {b: #x2a2a2a} post: [Glow{threshold: 0.9 strength: 0.14}]},
+        {name: "CURL FIELD" text: "TWIRLING LETTERING" font: @roboto weight: 800 axes: {wdth: 80} size: 1.0 copies: 1 picture: {width: 4096 height: 256 view: 1.6} grid: nil colors: {b: #x101010} post: []}
+    ]
+    glyph: fn(g, o) {
+        let fm = floor(clamp(form, 0.0, 0.9999) * 9.0)
+        // The record is written once, at the end.
+        let o_color = o.color
+        // TAPE ROLL. The strip: whole copies of the line across the picture.
+        let gap = size * 1.8
+        let n = tr_n(width, height, size, view_w, view_h)
+        let k = view_w / (n * (width + gap))
+        let per = view_w / n
+        let x = 0.0 - view_w * 0.5 + (g.copy + 0.5) * per
+        let show = if g.copy > n - 0.5 { 0.0 } else { 1.0 }
+        // A new text stamps onto the tape letter by letter over a beat.
+        let since = max(time - text_at, 0.0) * bpm / 60.0
+        let a = clamp((since - g.index / max(g.count, 1.0) * 0.75) / 0.22, 0.0, 1.0)
+        let pop = a * a * (3.0 - 2.0 * a) * (1.0 + 0.25 * sin(a * 3.14159))
+        let o_pos = vec3(x + g.rest.x * k, g.rest.y * k, 0.0)
+        let o_scale = vec3(k * show * pop)
+        if fm > 0.5 {
+            if fm < 1.5 {
+                // STRIP PILE. The band: the line once, centred, its caps 0.6
+                // of the band (smaller only when a long line would not fit
+                // the band's length).
+                let k = min(0.6 * view_h / size, 0.96 * view_w / max(width, 0.001))
+                o_pos = vec3(g.rest.x * k, g.rest.y * k, 0.0)
+                o_scale = vec3(k)
+                o_color = vec4(1.0, 1.0, 1.0, 1.0)
+            } elif fm < 2.5 {
+                // CONE RIBBON. The strip: whole copies of the line (text + a
+                // gap of 1.4 caps) across a 32:1 picture, the line box about
+                // 92 % of its height.
+                let gap = size * 1.4
+                let k0 = 0.92 * view_h / max(height, 0.001)
+                let n0 = max(floor(view_w / ((width + gap) * k0) + 0.5), 1.0)
+                let n = if view_w / (n0 * (width + gap)) > 1.08 * k0 { n0 + 1.0 } else { n0 }
+                let k = view_w / (n * (width + gap))
+                let per = view_w / n
+                let x = 0.0 - view_w * 0.5 + (g.copy + 0.5) * per
+                let show = if g.copy > n - 0.5 { 0.0 } else { 1.0 }
+                o_pos = vec3(x + g.rest.x * k, g.rest.y * k, 0.0)
+                o_scale = vec3(k * show)
+            } elif fm < 3.5 {
+                // TAPE STREAM. The band, as STRIP PILE's.
+                let k = min(0.6 * view_h / size, 0.96 * view_w / max(width, 0.001))
+                o_pos = vec3(g.rest.x * k, g.rest.y * k, 0.0)
+                o_scale = vec3(k)
+                o_color = vec4(1.0, 1.0, 1.0, 1.0)
+            } elif fm < 4.5 {
+                // CORDON. The strip: whole copies of the line (a gap of 1.9
+                // caps) across the 16:1 picture.
+                let gap = size * 1.9
+                let n = ct_n(width, height, size, view_w, view_h)
+                let k = view_w / (n * (width + gap))
+                let per = view_w / n
+                let x = 0.0 - view_w * 0.5 + (g.copy + 0.5) * per
+                let show = if g.copy > n - 0.5 { 0.0 } else { 1.0 }
+                o_pos = vec3(x + g.rest.x * k, g.rest.y * k, 0.0)
+                o_scale = vec3(k * show)
+            } elif fm < 5.5 {
+                // RIBBON CURLS. The strip: whole copies of the line (text + a
+                // gap of 2.6 caps) across the 32:1 picture, the line box about
+                // 92 % of its height.
+                let gap = size * 2.6
+                let n = rc_n(width, height, size, view_w, view_h)
+                let k = view_w / (n * (width + gap))
+                let per = view_w / n
+                let x = 0.0 - view_w * 0.5 + (g.copy + 0.5) * per
+                let show = if g.copy > n - 0.5 { 0.0 } else { 1.0 }
+                o_pos = vec3(x + g.rest.x * k, g.rest.y * k, 0.0)
+                o_scale = vec3(k * show)
+            } elif fm < 6.5 {
+                // SPRING ROW. The strip (a gap of 2.6 caps) across the 32:1
+                // picture.
+                let gap = size * 2.6
+                let n = sr_n(width, height, size, view_w, view_h)
+                let k = view_w / (n * (width + gap))
+                let per = view_w / n
+                let x = 0.0 - view_w * 0.5 + (g.copy + 0.5) * per
+                let show = if g.copy > n - 0.5 { 0.0 } else { 1.0 }
+                o_pos = vec3(x + g.rest.x * k, g.rest.y * k, 0.0)
+                o_scale = vec3(k * show)
+            } elif fm < 7.5 {
+                // PRINT RUN. Each word in its own slot, slots stacked down the
+                // picture; the row is 4:1, its caps 0.6 of its height, a long
+                // word narrowed to 0.76 of its width.
+                let nw = max(g.words, 1.0)
+                let sh = view_h / nw
+                let ra = 4.0
+                let m = min(0.6 / max(size, 0.001), 0.76 * ra / max(g.word_w, 0.001))
+                let sx = view_w / ra
+                let rx = (g.rest.x - g.word_c.x) * m
+                let ry = (g.rest.y - g.word_c.y) * m
+                o_pos = vec3(rx * sx, view_h * 0.5 - (g.word + 0.5) * sh + ry * sh, 0.0)
+                o_scale = vec3(g.k * m * sx, g.k * m * sh, g.k * m)
+            } else {
+                // CURL FIELD. The band, as STRIP PILE's.
+                let k = min(0.6 * view_h / size, 0.96 * view_w / max(width, 0.001))
+                o_pos = vec3(g.rest.x * k, g.rest.y * k, 0.0)
+                o_scale = vec3(k)
+                o_color = vec4(1.0, 1.0, 1.0, 1.0)
+            }
+        }
+        o.pos = o_pos
+        o.scale = o_scale
+        o.color = o_color
+    }
+    camera_fn: fn(c) {
+        let fm = floor(clamp(form, 0.0, 0.9999) * 9.0)
+        if fm < 0.5 {
+            // TAPE ROLL: a three-quarter view from the front right, looking
+            // down on the floor, following the roll at its average pace;
+            // share: x = how far the roll has turned (world units), y = the
+            // copies in the strip, z = how far the roll stands ahead of the
+            // camera's steady follow.
+            let pace = 0.35 + 1.1 * clamp(speed, 0.0, 1.0)
+            let dist = 3.0 * clamp(push, 0.0, 1.0)
+            // With music the travel comes as a lunge on each beat (ease out
+            // over 0.4 beat) that the steady follow takes back over the
+            // beat; in silence it eases to an even roll in place. BEAT
+            // scales the lunge (0: an even roll in place).
+            let lv = clamp((energy - 0.02) / 0.08, 0.0, 1.0)
+            let live = lv * lv * (3.0 - 2.0 * lv)
+            let x = clamp(fract(beat) / 0.4, 0.0, 1.0)
+            let e = 1.0 - (1.0 - x) * (1.0 - x) * (1.0 - x)
+            let ahead = dist * live * (e - fract(beat) - 0.4) * beat_amt
+            // The roll turns by the even stream plus its own lead, never
+            // backward.
+            let run = (pace + dist) * beat + ahead
+            let h = 1.8 + 5.0 * clamp(tilt, 0.0, 1.0)
+            c.eye = vec3(6.4, h, 8.6)
+            c.target = vec3(-0.3, 1.2, 2.2)
+            c.fov = 42.0
+            c.share = vec4(run, tr_n(width, height, size, view_w, view_h), ahead, 0.0)
+        } elif fm > 1.5 && fm < 2.5 {
+            // CONE RIBBON: straight in from a little above the mouth; the
+            // frame's half height at the funnel is 3.6.
+            c.eye = vec3(0.0, 1.1, 13.5)
+            c.target = vec3(0.0, 0.05, 0.0)
+            c.fov = 2.0 * atan(3.6 / 13.5) * 57.29578
+        } elif fm > 3.5 && fm < 4.5 {
+            // CORDON: straight in, swaying gently over sixteen beats; the
+            // frame's half height at z = 0 is 3.4. share.x = the copies in
+            // the strip.
+            let ph = beat * 6.2831853 / 16.0
+            c.eye = vec3(0.75 * sin(ph), 0.25 + 0.3 * sin(ph * 2.0 + 0.7), 12.0)
+            c.target = vec3(0.0, 0.0, 0.0)
+            c.fov = 2.0 * atan(3.4 / 12.0) * 57.29578
+            c.share = vec4(ct_n(width, height, size, view_w, view_h), 0.0, 0.0, 0.0)
+        } elif fm > 4.5 && fm < 5.5 {
+            // RIBBON CURLS: straight in; the frame's half height at z = 0 is
+            // 3.6. share.y = the copies in the strip (for the # between them).
+            c.eye = vec3(0.0, 0.0, 15.0)
+            c.target = vec3(0.0, 0.0, 0.0)
+            c.up = vec3(0.0, 1.0, 0.0)
+            c.fov = 2.0 * atan(3.6 / 15.0) * 57.29578
+            c.share = vec4(0.0, rc_n(width, height, size, view_w, view_h), 0.0, 0.0)
+        } elif fm > 5.5 && fm < 6.5 {
+            // SPRING ROW: straight in from a little above; the frame's half
+            // height at the row is 3.6. share: x = the copies in the strip,
+            // y = the cap height as a share of the strip's height.
+            c.eye = vec3(0.0, 1.7, 16.0)
+            c.target = vec3(0.0, -0.1, 0.0)
+            c.fov = 2.0 * atan(3.6 / 16.0) * 57.29578
+            let gap = size * 2.6
+            let n = sr_n(width, height, size, view_w, view_h)
+            let k = view_w / (n * (width + gap))
+            c.share = vec4(n, k * size / max(view_h, 0.001), 0.0, 0.0)
+        } elif fm > 6.5 && fm < 7.5 {
+            // PRINT RUN: the feed in rows, a steady glide plus a jump on
+            // every beat.
+            let rate = 0.1 + 0.8 * clamp(speed, 0.0, 1.0)
+            // (PUNCH: the family's middle, 0.5, is this form's own 0.75;
+            // BEAT on top.)
+            let pk = clamp(punch, 0.0, 1.0)
+            let pu0 = if pk < 0.5 { pk * 1.5 } else { 0.75 + (pk - 0.5) * 0.5 }
+            let pu = pu0 * beat_amt
+            let x = clamp(fract(beat) / 0.42, 0.0, 1.0)
+            let e = x * x * x * (x * (x * 6.0 - 15.0) + 10.0)
+            let rows = rate * (beat * (1.0 - pu) + (floor(beat) + e) * pu)
+            // The frame camera is fixed; the vertex stage brings the scene
+            // into it from the scene's own camera.
+            c.eye = vec3(0.0, 0.0, 10.0)
+            c.target = vec3(0.0, 0.0, 0.0)
+            c.up = vec3(0.0, 1.0, 0.0)
+            c.fov = 40.0
+            c.share = vec4(rows * 1.25, 0.0, 0.0, 0.0)
+        }
+        // STRIP PILE, TAPE STREAM and CURL FIELD keep the default framing
+        // (they draw on the backdrop).
+    }
+
+    // ==== TAPE ROLL ====
+    // ---- the roll (vertex stage) ----
+    // The outer radius (GIRTH).
+    rad_v: fn() -> float {
+        return 1.35 + 0.8 * clamp(self.girth(), 0.0, 1.0)
+    }
+    // The scene placed for the frame's shape.
+    // Wide: as built. Toward tall: the scene turns so the strip comes
+    // down the frame, shrinks about a point on the floor and slides left
+    // and back so the roll stays whole.
+    place_v: fn(p: vec3) -> vec3 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let f = clamp((1.78 - asp) / 1.2175, 0.0, 1.0)
+        let yaw = 0.46 * f
+        let cy = cos(yaw)
+        let sy = sin(yaw)
+        let q = vec3(p.x * cy + p.z * sy, p.y, p.z * cy - p.x * sy)
+        let s = 1.0 - 0.28 * f
+        let piv = vec3(-0.3, 0.0, 2.2)
+        let off = vec3(-0.69, 0.0, 0.72) * (1.3 * f) + vec3(-0.72, 0.0, -0.69) * (3.6 * f)
+        return piv + (q - piv) * s + off
+    }
+    tr_surface: fn(uv: vec2) -> vec3 {
+        let id = floor(self.attr.x + 0.5)
+        let r = self.rad_v()
+        let ri = 0.62
+        let x = uv.y * 2.0 - 1.0
+        let a = uv.x * 6.2831853
+        // The roll stands `ahead` beyond its rest (toward -z).
+        let fw = self.k_share.z
+        let mut p = vec3(x, 0.004, uv.x * uv.x * 48.0 - fw)
+        if id > 0.5 {
+            // The outer wrap: from the foot round the back, over the top
+            // and down the front.
+            p = vec3(x, r - r * cos(a), 0.0 - r * sin(a) - fw)
+        }
+        if id > 1.5 {
+            // The end face toward the camera: core to rim.
+            let rr = mix(ri, r, uv.y)
+            p = vec3(1.004, r + rr * cos(a), rr * sin(a) - fw)
+        }
+        if id > 2.5 {
+            // The inside of the core.
+            p = vec3(x * 1.003, r + ri * cos(a), ri * sin(a) - fw)
+        }
+        return self.place_v(p)
+    }
+    // ---- the print (pixel stage) ----
+    rad_p: fn() -> float {
+        return 1.35 + 0.8 * clamp(self.girth(), 0.0, 1.0)
+    }
+    // A red arrow pointing back along the tape (the way it travels), at
+    // `a` along and `b` across from its centre (world units), `s` its size.
+    arrow: fn(a: float, b: float, s: float) -> float {
+        let ab = abs(b) / s
+        let aa = a / s
+        let d = abs(aa + 0.2 - ab * 0.95) * 0.725
+        let aw = self.fwidth(aa) + 0.0001
+        let line = clamp((0.075 - d) / aw + 0.5, 0.0, 1.0)
+        let span = clamp((0.4 - ab) / aw + 0.5, 0.0, 1.0)
+        return line * span
+    }
+    // The tape's print at `q` along it and `t` across (0..1): x the black
+    // ink, y the red.
+    print: fn(q: float, t: float) -> vec2 {
+        let asp = self.k_pic.x / max(self.k_pic.y, 1.0)
+        let bh = 1.16
+        let per = asp * bh
+        let n = max(self.k_share.y, 1.0)
+        let u = q / per
+        let tv = (t - 0.21) / 0.58
+        let inrow = step(0.0, tv) * step(tv, 1.0)
+        let ink = self.ink(vec2(fract(u), clamp(tv, 0.0, 1.0))) * inrow
+        let cell = u * n
+        let idx = floor(cell)
+        let red = 1.0 - step(0.5, abs(modf(idx + 1000.0, 5.0) - 2.0))
+        // The gap between copies carries an arrow.
+        let ca = (fract(cell + 0.5) - 0.5) * per / n
+        let ar = self.arrow(ca, (t - 0.5) * 2.0, 0.95)
+        // A fine rule down each edge.
+        let fw = self.fwidth(t) + 0.0001
+        let e = min(t, 1.0 - t)
+        let rule = clamp((0.011 - abs(e - 0.075)) / fw + 0.5, 0.0, 1.0)
+        return vec2(ink * (1.0 - red), clamp(ink * red + ar + rule, 0.0, 1.0))
+    }
+    tr_look: fn() -> vec4 {
+        let id = floor(self.attr.x + 0.5)
+        let r = self.rad_p()
+        let ri = 0.62
+        let rc = 1.0
+        let run = self.k_share.x
+        let uv = self.luv
+        let nn = self.n()
+        let vd = self.vd()
+        let kd = normalize(vec3(-0.5, 0.82, 0.38))
+        let diff = max(dot(nn, kd), 0.0)
+        let fill = max(dot(nn, normalize(vec3(0.9, 0.15, 0.35))), 0.0)
+        let sp = pow(max(dot(nn, normalize(kd + vd)), 0.0), 48.0)
+        let black = self.col_b.xyz
+        let red = self.col_c.xyz
+        let white = self.col_a.xyz
+        let mut rgb = vec3(0.0, 0.0, 0.0)
+        if id < 0.5 {
+            // The strip on the floor: q = how far behind the run.
+            let z = uv.x * uv.x * 48.0
+            let pr = self.print(run - z, uv.y)
+            let base = white * (0.3 + 0.62 * diff + 0.12 * fill)
+            let ao = 1.0 - 0.55 * exp(0.0 - z / 0.45)
+            rgb = base.mix(black, pr.x).mix(red * (0.5 + 0.5 * diff), pr.y) * ao
+        } else if id < 1.5 {
+            // The outer wrap.
+            let a = uv.x * 6.2831853
+            let pr = self.print(run + r * a, uv.y)
+            let y = r - r * cos(a)
+            let base = white * (0.26 + 0.62 * diff + 0.14 * fill)
+            let ao = 1.0 - 0.6 * exp(0.0 - y / 0.25)
+            let gloss = sp * 0.3 + pow(max(dot(nn, normalize(kd + vd)), 0.0), 260.0) * 0.5
+            rgb = (base.mix(black, pr.x).mix(red * (0.45 + 0.6 * diff), pr.y) + vec3(1.0, 1.0, 1.0) * gloss) * ao
+            // The edges of the tape roll off a little darker.
+            let edge = min(uv.y, 1.0 - uv.y)
+            rgb = rgb * (0.82 + 0.18 * smoothstep(0.0, 0.03, edge))
+        } else if id < 2.5 {
+            // The end face: the layered edge round the black core.
+            let a = uv.x * 6.2831853 + run / r
+            let rr = mix(ri, r, uv.y)
+            let lit = 0.3 + 0.35 * diff + 0.45 * fill
+            if rr > rc {
+                let th = 0.034
+                let s = (rr - rc) / th + a / 6.2831853
+                let fs = self.fwidth(s) + 0.0001
+                let ln = 1.0 - clamp((abs(fract(s) - 0.5) * 2.0 - 0.7) / (fs * 2.0) + 0.5, 0.0, 1.0)
+                let h = self.hash1(floor(s) * 1.7 + 3.0)
+                let tone = 0.8 + 0.12 * h
+                let shade = tone - 0.3 * (1.0 - ln)
+                // Darker toward the rim and at the core.
+                let rim = 1.0 - 0.25 * smoothstep(r - 0.06, r, rr) - 0.2 * (1.0 - smoothstep(rc, rc + 0.05, rr))
+                rgb = white * shade * lit * rim
+            } else {
+                // The core: a ring of the line, tops inward, reading
+                // counter-clockwise, turning with the roll.
+                let n = max(self.k_share.y, 1.0)
+                let asp = self.k_pic.x / max(self.k_pic.y, 1.0)
+                let hgt = (rc - ri) * 0.62
+                let rm = (rc + ri) * 0.5
+                let m = max(floor(6.2831853 * rm * n / (asp * hgt) + 0.5), 1.0)
+                let u = a / 6.2831853 * m / n
+                let tv = (rr - (rm - hgt * 0.5)) / hgt
+                let inrow = step(0.0, tv) * step(tv, 1.0)
+                let ink = self.ink(vec2(fract(u), clamp(tv, 0.0, 1.0))) * inrow
+                let core = black * 1.4 * lit
+                // The cut ends of the cardboard catch a little light.
+                let fr = self.fwidth(rr) + 0.0001
+                let lip = clamp((0.016 - (rc - rr)) / fr + 0.5, 0.0, 1.0) + clamp((0.016 - (rr - ri)) / fr + 0.5, 0.0, 1.0)
+                rgb = core.mix(white * (0.35 + 0.5 * lit), ink).mix(white * 0.3 * lit, clamp(lip, 0.0, 1.0))
+            }
+        } else {
+            // Inside the core: dark, the line running round it.
+            let n = max(self.k_share.y, 1.0)
+            let asp = self.k_pic.x / max(self.k_pic.y, 1.0)
+            let a = uv.x * 6.2831853 + run / r
+            let hgt = 1.1
+            let m = max(floor(6.2831853 * ri * n / (asp * hgt) + 0.5), 1.0)
+            let u = a / 6.2831853 * m / n
+            let tv = (uv.y - 0.5) * 2.0 / hgt + 0.5
+            let inrow = step(0.0, tv) * step(tv, 1.0)
+            let ink = self.ink(vec2(fract(u), clamp(tv, 0.0, 1.0))) * inrow
+            let deep = 0.35 + 0.65 * smoothstep(0.0, 0.6, uv.y)
+            let base = black * 1.6 * (0.4 + 0.6 * diff + 0.5 * fill)
+            rgb = base.mix(white * 0.32, ink) * deep
+        }
+        return vec4(rgb, 1.0)
+    }
+    // The floor: black, a soft pool of light round the roll and its shadow.
+    tr_backdrop: fn() -> vec4 {
+        let w = self.plane_hit(vec3(0.0, 1.0, 0.0), 0.0)
+        // Back to the roll's own floor (the inverse of place_v).
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let f = clamp((1.78 - asp) / 1.2175, 0.0, 1.0)
+        let yaw = 0.46 * f
+        let s = 1.0 - 0.28 * f
+        let piv = vec3(-0.3, 0.0, 2.2)
+        let off = vec3(-0.69, 0.0, 0.72) * (1.3 * f) + vec3(-0.72, 0.0, -0.69) * (3.6 * f)
+        let q = piv + (w - off - piv) / s
+        let cy = cos(yaw)
+        let sy = sin(yaw)
+        let p = vec3(q.x * cy - q.z * sy, 0.0, q.z * cy + q.x * sy)
+        let r = 1.35 + 0.8 * clamp(self.girth(), 0.0, 1.0)
+        let lx = p.x - 0.6
+        let lz = p.z - 1.2
+        let pool = exp(0.0 - (lx * lx + lz * lz) * 0.03) * 0.16
+        let sx = max(abs(p.x) - 1.0, 0.0)
+        let sz = p.z + self.k_share.z + 0.25 * r
+        let shadow = 1.0 - 0.85 * exp(0.0 - (sx * sx * 6.0 + sz * sz * 1.1 / (r * r)))
+        let g = pool * shadow
+        return vec4(g, g, g * 1.04, 1.0)
+    }
+
+    // ==== STRIP PILE ====
+    // The band's ink at x (caps from the line's left end) and y (caps down
+    // from its middle).
+    band_ink: fn(lx: float, ly: float, pw: float, kc: float, vw: float, vh: float) -> float {
+        let u = 0.5 + (lx - 0.5 * pw) * kc / vw
+        let v = 0.5 + ly * kc / vh
+        let inside = step(0.0, u) * step(u, 1.0) * step(abs(ly), 0.75)
+        return self.ink(vec2(clamp(u, 0.0, 1.0), clamp(v, 0.0, 1.0))) * inside
+    }
+    // Strip k's reading direction (radians, y up). Orientations step
+    // round by the golden angle from strip to strip (a little jitter), so
+    // the pile always crosses itself at every angle: lying ones read to
+    // the right, standing ones up (or down, past the upright), and now
+    // and then a lying one is upside down. A tall frame (port 1) leans
+    // them toward standing.
+    angle_of: fn(k: float, port: float) -> float {
+        let h1 = self.hash1(k * 1.731 + 0.37)
+        let h2 = self.hash1(k * 2.417 + 1.91)
+        let u = fract(k * 0.381966 + 0.18 * h2)
+        let th = (u - 0.5) * 2.0
+        let sg = sign(th)
+        let ta = pow(abs(th), 1.0 - 0.4 * port)
+        let flip = step(h1, 0.13) * step(ta, 0.6)
+        return sg * ta * 1.5708 + flip * 3.14159
+    }
+    // How a landing strip settles: 0 -> 1 over `dur` beats, fast then a
+    // long ease.
+    settle: fn(x: float) -> float {
+        let u = clamp(x, 0.0, 1.0)
+        return 1.0 - pow(1.0 - u, 4.0)
+    }
+    sp_backdrop: fn() -> vec4 {
+        let res = self.k_view.xy
+        let un = min(res.x, res.y)
+        let asp = res.x / max(res.y, 1.0)
+        let port = clamp((1.0 - asp) / 0.45, 0.0, 1.0)
+        // This pixel in units of the frame's shorter side, y up, the
+        // frame's middle at 0.
+        let p0 = vec2((self.pos.x - 0.5) * res.x, (0.5 - self.pos.y) * res.y) / un
+        let ex = 0.5 * res.x / un
+        let ey = 0.5 * res.y / un
+        let reach = sqrt(ex * ex + ey * ey) + 0.35
+        let px = 1.0 / un
+        // ---- the band: the line's length in caps and its mapping.
+        let size = self.k_text.x
+        let pw = self.k_misc.z / max(size, 0.0001)
+        let vh = 1.6 * size
+        let vw = vh * 16.0
+        let kc = min(0.6 * vh / size, 0.96 * vw / max(self.k_misc.z, 0.001)) * size
+        let gap = 2.4
+        let tile_w = pw + gap
+        // ---- the dials
+        let spd = 1.6 * clamp(self.speed(), 0.0, 1.0)
+        let drf = 2.0 * clamp(self.wander(), 0.0, 1.0)
+        let wk = 0.62 + 0.76 * clamp(self.breadth(), 0.0, 1.0)
+        let per = 4.0 / pow(2.0, floor(clamp(self.pace(), 0.0, 1.0) * 2.99))
+        // BEAT: below 1 the landing eases toward an even lay-down over the
+        // strip's whole turn and the shove fades.
+        let ba = self.beat_amt()
+        let calm = 1.0 - ba
+        // ---- the clock: strip k lands at beat k * per; the newest is kf.
+        let bt = self.beat
+        let kf = floor(bt / per)
+        let fp = bt / per - kf
+        // A new text prints along the strips from its arrival.
+        let has = step(0.01, self.k_view.z)
+        let since = (self.time - self.k_view.z) * self.bpm / 60.0
+        // The newest strip's landing shoves the pile a little along its
+        // own travel (to its left), settling.
+        let an = self.angle_of(kf, port)
+        let ab_new = fp * per
+        let shove = 0.012 * exp(0.0 - ab_new * 2.6) * sin(clamp(ab_new / 0.9, 0.0, 1.0) * 3.14159) * step(0.55, ab_new) * ba
+        let shv = vec2(cos(an), sin(an)) * (0.0 - shove)
+        // The light comes from the upper left; shadows fall lower right.
+        let lgt = normalize(vec2(0.0 - 0.55, 0.83))
+        let white = self.col_a.xyz * 0.95
+        let red = self.col_c.xyz
+        let inkc = self.col_b.xyz
+        let mut col = self.col_bg.xyz
+        for i in 0..12 {
+            let fi = float(i)
+            let k = kf - 11.0 + fi
+            // How deep in the pile (0 = just landed) and how long ago it
+            // landed, in beats.
+            let dep = 11.0 - fi + fp
+            let ab = dep * per
+            let h4 = self.hash1(k * 3.137 + 2.71)
+            let h5 = self.hash1(k * 0.577 + 9.13)
+            let h6 = self.hash1(k * 4.441 + 0.53)
+            let h7 = self.hash1(k * 1.299 + 7.77)
+            let h8 = self.hash1(k * 2.903 + 3.33)
+            let h9 = self.hash1(k * 5.113 + 4.19)
+            let h10 = self.hash1(k * 0.731 + 6.61)
+            // Its place: a low-discrepancy scatter over the frame, so the
+            // pile stays even as strips come and go.
+            let cx = (fract(k * 0.7548777 + 0.21 * h4) - 0.5) * 2.0 * ex * 0.92
+            let cy = (fract(k * 0.5698403 + 0.21 * h5) - 0.5) * 2.0 * ey * 0.92
+            // The drift: a slow slide across its width over its life and
+            // a slight wander and turn.
+            let wph = h6 * 6.2832
+            let a = self.angle_of(k, port) + drf * 0.035 * sin(self.time * (0.21 + 0.17 * h7) + wph)
+            let r = vec2(cos(a), sin(a))
+            let up = vec2(0.0 - r.y, r.x)
+            let slide = drf * ((h8 - 0.5) * 0.012 * ab + 0.03 * sin(self.time * (0.17 + 0.13 * h9) + wph * 1.7))
+            let c = vec2(cx, cy) + up * slide
+            // Its width: mostly narrow, every fifth or so a broad one.
+            let big = step(0.8, h9) * (1.0 - step(modf(k + 7000.0, 7.0), 0.5))
+            let w = (0.052 + 0.05 * h10 + big * 0.065) * wk
+            // A gentle bow along its length on some strips.
+            let bend = (h7 - 0.5) * 0.22 * step(0.45, h6)
+            // The landing: the cut end shoots in from the right and
+            // settles; the strip falls the last bit (lift 1 -> 0).
+            // (BEAT below 1: toward an even lay-down over the whole turn.)
+            let ev = clamp(ab / per, 0.0, 1.0)
+            let e0 = self.settle(ab / 1.15)
+            let e = e0 + (ev - e0) * calm
+            let m = (1.0 - e) * 2.0 * reach
+            let lift0 = pow(1.0 - clamp(ab / 1.5, 0.0, 1.0), 2.0)
+            let lift = lift0 + ((1.0 - ev) - lift0) * calm
+            // The oldest sinks into the dark over its last two periods.
+            let alive = 1.0 - smoothstep(10.0, 12.0, dep)
+            // Strips below the newest feel its shove.
+            let q = p0 - c - shv * step(0.5, dep)
+            // ---- the shadow it throws on what lies under it
+            let off = vec2(0.011, 0.0 - 0.017) * (1.0 + 4.0 * lift)
+            let qs = q - off
+            let ss = dot(qs, r)
+            let vs0 = dot(qs, up) - bend * ss * ss
+            let vs = vs0 / sqrt(1.0 + 4.0 * bend * bend * ss * ss)
+            let blur = 0.016 + 0.05 * lift
+            let shw = 1.0 - smoothstep(w - blur, w + blur, abs(vs))
+            let she = smoothstep(0.0 - blur, blur, ss - (m - reach) - vs * 0.32)
+            let shadow = shw * she * alive * (0.55 - 0.25 * lift)
+            col = col * (1.0 - shadow)
+            // ---- the strip
+            let s = dot(q, r)
+            let v0 = dot(q, up) - bend * s * s
+            let v = v0 / sqrt(1.0 + 4.0 * bend * bend * s * s)
+            let covw = clamp((w - abs(v)) / px + 0.5, 0.0, 1.0)
+            let cut = s - (m - reach) - v * 0.32
+            let cove = clamp(cut / px + 0.5, 0.0, 1.0)
+            let cov = covw * cove * alive
+            // The paper: bowed across (brighter on the side toward the
+            // light), its edges a touch darker, dimmer deeper down.
+            let t = v / max(w, 0.0001)
+            let bow = 0.94 + 0.07 * t * dot(up, lgt) - 0.1 * pow(abs(t), 8.0)
+            let deep = 1.0 - 0.035 * dep
+            let isred = step(modf(k + 7000.0, 7.0), 0.5)
+            let paper = white.mix(red, isred) * bow * deep
+            // ---- the print: the line repeating along the strip, running
+            // toward the strip's left at the strip's own pace.
+            let cap = w * 0.9
+            let sp = s - m
+            let run = bt * spd * (0.35 + 0.65 * h5) + h8 * tile_w
+            let ut = sp / cap + run
+            let tile = floor(ut / tile_w)
+            let lx = ut - tile * tile_w
+            let ly = 0.0 - v / cap
+            let ink0 = self.band_ink(lx, ly, pw, kc, vw, vh)
+            // A new text sweeps on along each strip, the top strips first.
+            let sweep = (s / reach) * 0.5 + 0.5
+            let rev = clamp((since * 2.6 - dep * 0.06 - sweep) / 0.12, 0.0, 1.0)
+            let ink = ink0 * mix(1.0, rev, has)
+            // The arrow in the gap between repeats, pointing the way the
+            // print runs.
+            let ax = lx - pw - gap * 0.5
+            let tw = px / cap
+            let tri = max(abs(ly) - 0.3 * clamp((ax + 0.12) / 0.4, 0.0, 1.0), max(0.0 - 0.12 - ax, ax - 0.28))
+            let shaft = max(abs(ly) - 0.06, max(0.1 - ax, ax - 0.62))
+            let arw = 1.0 - smoothstep(0.0 - tw, tw, min(tri, shaft))
+            // Edge marks: a fine rule down both edges, or a dashed tear
+            // line down one, or none.
+            let style = h10 * 3.0
+            let lw = max(0.022 * w, 0.7 * px)
+            let rule = 1.0 - smoothstep(lw - px * 0.5, lw + px * 0.5, abs(abs(v) - w * 0.8))
+            let dash = step(0.5, fract(sp / (cap * 0.32)))
+            let tear = (1.0 - smoothstep(lw - px * 0.5, lw + px * 0.5, abs(v + w * 0.74))) * dash
+            let mark = rule * step(style, 1.4) + tear * step(2.1, style)
+            // White paper: black print, a red arrow, grey marks.
+            // Red paper: white print, a black arrow, dark marks.
+            let fgw = paper.mix(inkc, ink).mix(red * deep, arw).mix(inkc * 1.5 + 0.3 * paper, mark * 0.7)
+            let fgr = paper.mix(white * deep, ink).mix(inkc, arw).mix(inkc, mark * 0.55)
+            let fg = fgw.mix(fgr, isred)
+            col = col.mix(fg, cov)
+        }
+        return vec4(col, 1.0)
+    }
+
+    // ==== CONE RIBBON ====
+    // ---- the funnel (vertex stage) ----
+    // (turns, height, fit, swirl) for the frame's aspect: the funnel (mouth
+    // radius 1.65 plus its widest bulge) fits the frame's width; a tall
+    // frame winds more turns into the height it frees.
+    cone_v: fn() -> vec4 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let sw = 0.8 * clamp(self.swirl(), 0.0, 1.0)
+        let fit = min(1.0, 3.6 * asp * 0.88 / (1.65 * (1.0 + 0.75 * sw) + 0.25))
+        let h = clamp(4.95 / fit, 5.15, 6.9)
+        return vec4(7.5 * h / 5.15, h, fit, sw)
+    }
+    // The spin in turns: a steady glide plus a push on every beat (PUNCH's
+    // share, BEAT on top).
+    whirl_v: fn() -> float {
+        let rate = 0.25 + 1.5 * clamp(self.speed(), 0.0, 1.0)
+        let pu = clamp(self.punch(), 0.0, 1.0) * self.beat_amt()
+        let x = clamp(fract(self.beat) / 0.5, 0.0, 1.0)
+        let e = x * x * x * (x * (x * 6.0 - 15.0) + 10.0)
+        return rate * (self.beat * (1.0 - pu) + (floor(self.beat) + e) * pu) / 8.0
+    }
+    // THE SWIRL (0..1): bulges that the ribbon runs through. Two lobes
+    // twisting round the column (one round, one two-sided), each lit only
+    // in a band that travels up the funnel, and a slow ripple of odd
+    // frequencies so the pattern never repeats exactly. `a` is the angle
+    // round the axis in the room (not along the ribbon), so the bulges keep
+    // their own slow course while the ribbon spins through them.
+    swirl_v: fn(s: float, a: float) -> float {
+        let bt = self.beat
+        let up1 = 0.5 + 0.5 * sin(6.2831853 * (1.15 * s + bt * 0.055))
+        let lo1 = 0.5 + 0.5 * cos(a - 4.4 * s - bt * 0.19)
+        let up2 = 0.5 + 0.5 * sin(6.2831853 * (2.1 * s + bt * 0.083) + 1.7)
+        let lo2 = 0.5 + 0.5 * cos(2.0 * a + 7.1 * s + bt * 0.13 + 0.6)
+        let rip = 0.5 + 0.25 * sin(a + 9.3 * s + bt * 0.31) + 0.25 * sin(2.0 * a - 5.7 * s - bt * 0.23 + 2.1)
+        return 0.62 * up1 * lo1 * lo1 + 0.38 * up2 * lo2 * lo2 + 0.22 * rip * up1 - 0.11
+    }
+    cr_surface: fn(uv: vec2) -> vec3 {
+        let cv = self.cone_v()
+        let t = cv.x
+        let h = cv.y
+        let sw = cv.w
+        let s = uv.x
+        // Radius 1.65 at the mouth down to 0.15 at the point; the pitch
+        // and the band follow f = 0.42 + 0.58 g (g = the radius / 1.65).
+        let c = 0.91
+        let b = 0.58
+        let g = 1.0 - c * s
+        let f = 1.0 - b * c * s
+        let ff = 1.0 - b * c * 0.5
+        let y = h * 0.5 - h * (s - b * c * s * s * 0.5) / ff
+        let ang = s * t * 6.2831853 - self.whirl_v() * 6.2831853
+        // The radius swells where the swirl runs: mostly a share of the
+        // local radius, a little more low down so the thin end writhes too;
+        // the needle itself stays a needle.
+        let d = self.swirl_v(s, ang)
+        let r = 1.65 * (g * (1.0 + sw * d) + 0.1 * sw * d * smoothstep(0.0, 0.25, 1.0 - s))
+        let pitch = h / (t * ff)
+        // The band: 60 % of the pitch, pinched to a point over the last
+        // fifth of a turn; across it runs up the funnel's flare.
+        let tip = smoothstep(0.0, 0.05, 1.0 - s)
+        let w = 0.6 * pitch * f * tip
+        let sl = 1.65 * c * ff / (h * f)
+        let ac = normalize(vec3(sin(ang) * sl, 1.0, cos(ang) * sl))
+        // THE BEND: the column's axis bows gently, held at the mouth and
+        // swinging most toward the point, circling once in 32 beats.
+        let ph = self.beat * 6.2831853 / 32.0 + 1.6 * s
+        let bend = sw * 0.75 * s * s
+        let p0 = vec3(sin(ang) * r + cos(ph) * bend, y, cos(ang) * r + sin(ph) * bend * 0.6) + ac * ((0.5 - uv.y) * w)
+        return vec3(p0.x, p0.y - 0.2, p0.z) * cv.z
+    }
+    // ---- the same for the pixel stage ----
+    cone_p: fn() -> vec4 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let sw = 0.8 * clamp(self.swirl(), 0.0, 1.0)
+        let fit = min(1.0, 3.6 * asp * 0.88 / (1.65 * (1.0 + 0.75 * sw) + 0.25))
+        let h = clamp(4.95 / fit, 5.15, 6.9)
+        return vec4(7.5 * h / 5.15, h, fit, sw)
+    }
+    // `ew` is the rule's edge width (the screen derivative of v, worked
+    // out in the look outside any form branch).
+    cr_look: fn(ew: float) -> vec4 {
+        let cv = self.cone_p()
+        let t = cv.x
+        let h = cv.y
+        let s = self.luv.x
+        let v = self.luv.y
+        let c = 0.91
+        let b = 0.58
+        let a = 1.0 - b
+        let ff = 1.0 - b * c * 0.5
+        let pitch = h / (t * ff)
+        let w0 = 0.6 * pitch
+        // Arc length in band widths from the mouth: the integral of
+        // 2 pi t 1.5 g / (w0 (a + b g)) ds, in closed form.
+        let gi = s / b + a / (b * b * c) * (log(a + b * (1.0 - c * s)) - log(1.0))
+        let tau = 6.2831853 * t * 1.65 * 1.01 / w0 * gi
+        let creep = (0.08 + 0.8 * clamp(self.creep(), 0.0, 1.0)) * self.beat
+        let tu = fract((tau + creep) / 32.0)
+        let tv = (v - 0.19) / 0.62
+        let inb = step(0.0, tv) * step(tv, 1.0)
+        let ink = self.ink(vec2(tu, clamp(tv, 0.0, 1.0))) * inb
+        // Which side the eye sees: the surface normal points into the
+        // funnel, so outside is where it looks away from the eye.
+        let vd = self.vd()
+        let out = step(dot(self.nrm, vd), 0.0)
+        let nn = self.n()
+        let facing = clamp(dot(nn, vd), 0.0, 1.0)
+        let kd = normalize(vec3(-0.55, 0.42, 0.72))
+        let key = max(dot(nn, kd), 0.0)
+        let fill = max(dot(nn, normalize(vec3(0.7, -0.2, 0.6))), 0.0)
+        let sp = pow(max(dot(nn, normalize(kd + vd)), 0.0), 46.0)
+        let sheen = pow(max(dot(nn, normalize(normalize(vec3(0.8, 0.3, 0.5)) + vd)), 0.0), 14.0)
+        // OUTSIDE: white tape, black print, a red rule along the low edge,
+        // greying toward the flanks.
+        let rule = smoothstep(0.905 - ew, 0.905, v) * (1.0 - smoothstep(0.94, 0.94 + ew, v))
+        let edge = 1.0 - smoothstep(0.0, 0.06, min(v, 1.0 - v))
+        let tape = self.col_a.xyz * (0.30 + 0.5 * key + 0.12 * fill + 0.28 * pow(facing, 0.7)) * (1.0 - 0.18 * edge)
+        let mut outside = tape.mix(self.col_b.xyz * (0.6 + 0.4 * key), ink)
+        outside = outside.mix(self.col_c.xyz * (0.55 + 0.5 * key), rule * (1.0 - ink))
+        outside = outside + vec3(1.0, 1.0, 1.0) * (sp * 0.45 + sheen * 0.08)
+        // INSIDE: glossy red, the print through it in white.
+        let red = self.col_c.xyz * (0.22 + 0.55 * key + 0.2 * fill + 0.2 * facing)
+        let mut inside = red.mix(self.col_a.xyz * (0.55 + 0.4 * key), ink * 0.92)
+        inside = inside + vec3(1.0, 0.85, 0.85) * (sp * 0.55 + sheen * 0.12)
+        let rgb = inside.mix(outside, out)
+        return vec4(self.fog(rgb, 0.012), 1.0)
+    }
+    // Black, with the faintest pool behind the funnel.
+    cr_backdrop: fn() -> vec4 {
+        let aspect = self.k_view.x / max(self.k_view.y, 1.0)
+        let q = vec2((self.pos.x - 0.5) * aspect, (self.pos.y - 0.45) * 0.8)
+        let dith = (self.hash1(self.pos.x * 913.7 + self.pos.y * 4171.3 + fract(self.time) * 17.0) - 0.5) / 255.0
+        let pool = exp(0.0 - dot(q, q) * 3.0) * 0.035 + dith
+        return vec4(self.col_bg.xyz + vec3(pool, pool, pool), 1.0)
+    }
+
+    // ==== TAPE STREAM ====
+    // The tape's travel in copies at beat `b`: a pull every `per` beats,
+    // `d` beats long, from a smooth ease (pn 0) to a yank that snaps a hair
+    // past and settles (pn 1). `calm` (1 - BEAT) blends it toward an even
+    // glide at the same pace, a copy every `per` beats.
+    ts_pull: fn(b: float, per: float, d: float, pn: float, calm: float) -> float {
+        let k = floor(b / per)
+        let x = clamp((b - k * per) / d, 0.0, 1.0)
+        let s = x * x * x * (x * (x * 6.0 - 15.0) + 10.0)
+        let u = x * x * (3.0 - 2.0 * x) - 1.0
+        let o = 1.0 + 2.2 * u * u * u + 1.2 * u * u
+        let st = k + mix(s, o, pn)
+        return st + (b / per - st) * calm
+    }
+    // The band's ink at lx (caps from the line's left end) and ly (caps
+    // down from its middle); su, sv: picture uv per cap along and across.
+    ts_ink: fn(lx: float, ly: float, pw: float, su: float, sv: float) -> float {
+        let uv = vec2(0.5 + (lx - 0.5 * pw) * su, 0.5 + ly * sv)
+        let inside = step(abs(ly), 0.78) * step(0.0 - 0.3, lx) * step(lx, pw + 0.3)
+        return self.pic_tex.sample_lod(clamp(uv, vec2(0.0, 0.0), vec2(1.0, 1.0)), 0.0).x * inside
+    }
+    // A rounded box's signed distance.
+    ts_box: fn(q: vec2, hs: vec2, r: float) -> float {
+        let d = abs(q) - (hs - vec2(r, r))
+        return length(max(d, vec2(0.0, 0.0))) + min(max(d.x, d.y), 0.0) - r
+    }
+
+    ts_backdrop: fn() -> vec4 {
+        let res = self.k_view.xy
+        let size = max(self.k_text.x, 0.0001)
+        // ---- the band: the line's length in caps and its mapping.
+        let pw = max(self.k_misc.z / size, 0.5)
+        let vh = 1.6 * size
+        let vw = vh * self.k_pic.x / max(self.k_pic.y, 1.0)
+        let kc = min(0.6 * vh / size, 0.96 * vw / max(self.k_misc.z, 0.001)) * size
+        let su = kc / vw
+        let sv = kc / vh
+        // ---- the frame in the tape's caps (y up, the middle at 0): a
+        // whole copy and its gate fit the width.
+        let cap = min(0.2 * res.y, 0.9 * res.x / (pw + 0.75))
+        let px = 1.0 / cap
+        let x = (self.pos.x - 0.5) * res.x / cap
+        let y = (0.5 - self.pos.y) * res.y / cap
+        let ax = abs(x)
+        let ay = abs(y)
+        let hx = 0.5 * res.x / cap
+        // Screen px per picture px at the tape (the type is sharpened back
+        // to a pixel edge when the band is drawn larger than it was made).
+        let sharp = max(cap / (sv * self.k_pic.y), 1.0)
+        // ---- the dials
+        let sp = clamp(self.speed(), 0.0, 1.0)
+        let per = if sp < 0.3 { 4.0 } else { if sp < 0.75 { 2.0 } else { 1.0 } }
+        let m = 0.5 + sp
+        // (PUNCH: the family's middle, 0.5, is this form's own 0.6.)
+        let pk = clamp(self.punch(), 0.0, 1.0)
+        let pn = if pk < 0.5 { pk * 1.2 } else { 0.6 + (pk - 0.5) * 0.8 }
+        let d = mix(1.4, 0.55, pn) * per * 0.5
+        let bsz = 0.36 + 0.5 * clamp(self.breadth(), 0.0, 1.0)
+        let bt = self.beat
+        // A new text: the outline lanes ink it in from the gate outward.
+        let has = step(0.01, self.k_view.z)
+        let since = max(self.time - self.k_view.z, 0.0) * self.bpm / 60.0
+        // ---- THE TAPE: where it stands and how far it went over the
+        // shutter (for the blur while it is pulled).
+        let gap = 1.6
+        let pp = pw + gap
+        let ba = self.beat_amt()
+        let p0 = self.ts_pull(bt, per, d, pn, 1.0 - ba) * pp
+        let p1 = self.ts_pull(bt - 0.035, per, d, pn, 1.0 - ba) * pp
+        let dv = p0 - p1
+        // The taps are dithered per pixel, so a long blur reads as a smear,
+        // not as a row of ghosts.
+        let dith = fract(sin(dot(self.pos * res, vec2(12.9898, 78.233))) * 43758.5453)
+        // The landing: the gate's corners clamp in as a copy lands.
+        let kb = floor(bt / per)
+        let tl = bt - kb * per - d * 0.62
+        let kick = exp(0.0 - max(tl, 0.0) * 5.0) * step(0.0, tl) * step(0.5, kb + 0.5 * step(0.0, tl)) * ba
+        // ---- the tape's print and holes, blurred along its travel.
+        let mut hero = 0.0
+        let mut hole = 0.0
+        let mut rim = 0.0
+        for i in 0..12 {
+            let xs = x + p0 - dv * (float(i) + dith) / 12.0
+            let lx0 = xs + 0.5 * pw
+            let lx = lx0 - pp * floor(lx0 / pp)
+            let raw = self.ts_ink(lx, 0.0 - y, pw, su, sv)
+            hero = hero + clamp((raw - 0.5) * sharp + 0.5, 0.0, 1.0)
+            // The sprocket holes: a row along each edge, their own pitch.
+            let hp = 0.62
+            let hxl = xs - hp * floor(xs / hp + 0.5)
+            let hd = self.ts_box(vec2(hxl, ay - 0.93), vec2(0.13, 0.085), 0.04)
+            hole = hole + clamp(0.5 - hd / px, 0.0, 1.0)
+            rim = rim + clamp(1.0 - abs(hd + 0.014) / (0.014 + px), 0.0, 1.0)
+        }
+        hero = hero / 12.0
+        hole = hole / 12.0
+        rim = rim / 12.0
+        // ---- THE LANES: hairline outlines streaming above and below the
+        // tape, smaller and darker going out, each at its own pace.
+        let side = if y < 0.0 { 0.0 - 1.0 } else { 1.0 }
+        let mut lk = 0.0 - 1.0
+        let mut lr = 1.0
+        let mut lc = 0.0
+        let mut y0 = 1.12 + 0.2
+        for i in 0..28 {
+            let fi = float(i)
+            let rk = bsz * max(pow(0.88, fi), 0.55)
+            let lh = 1.36 * rk
+            let yc = y0 + lh * 0.5
+            if abs(ay - yc) < lh * 0.5 && lk < 0.0 {
+                lk = fi
+                lr = rk
+                lc = yc
+            }
+            y0 = y0 + lh
+        }
+        let on = step(0.0, lk)
+        let k = max(lk, 0.0)
+        let lgap = 1.1
+        let lp = pw + lgap
+        let h1 = fract(sin((k + 1.0) * 12.9898 + side * 4.13) * 43758.5453)
+        let rate = m * (1.5 * max(pow(0.8, k), 0.3)) * (1.0 + 0.08 * side)
+        let run = bt * rate + h1 * lp
+        let xl0 = x / lr + run
+        let lx = xl0 - lp * floor(xl0 / lp)
+        let ly = (side * lc - y) / lr
+        let r = 0.034 + 0.6 * px / lr
+        let ox = r * su
+        let oy = r * sv
+        let uvl = vec2(0.5 + (lx - 0.5 * pw) * su, 0.5 + ly * sv)
+        let inl = step(abs(ly), 0.8) * step(0.0 - 0.3, lx) * step(lx, pw + 0.3)
+        let t1 = self.pic_tex.sample_lod(uvl + vec2(ox, 0.0), 0.0).x
+        let t2 = self.pic_tex.sample_lod(uvl - vec2(ox, 0.0), 0.0).x
+        let t3 = self.pic_tex.sample_lod(uvl + vec2(0.0, oy), 0.0).x
+        let t4 = self.pic_tex.sample_lod(uvl - vec2(0.0, oy), 0.0).x
+        let t5 = self.pic_tex.sample_lod(uvl + vec2(ox, oy) * 0.7071, 0.0).x
+        let t6 = self.pic_tex.sample_lod(uvl - vec2(ox, oy) * 0.7071, 0.0).x
+        let t7 = self.pic_tex.sample_lod(uvl + vec2(ox, 0.0 - oy) * 0.7071, 0.0).x
+        let t8 = self.pic_tex.sample_lod(uvl - vec2(ox, 0.0 - oy) * 0.7071, 0.0).x
+        let dil = max(max(max(t1, t2), max(t3, t4)), max(max(t5, t6), max(t7, t8)))
+        let ero = min(min(min(t1, t2), min(t3, t4)), min(min(t5, t6), min(t7, t8)))
+        // How far out the lane lies, 0 at the tape to 1 at the frame's
+        // top or bottom edge.
+        let hy = 0.5 * res.y / cap
+        let far = clamp((ay - 1.12) / max(hy - 1.12, 0.5), 0.0, 1.0)
+        let rev = mix(1.0, clamp((since * 3.2 - 1.2 * far - ax / max(hx, 0.5) * 0.8) / 0.3, 0.0, 1.0), has)
+        let outline = clamp((dil - ero) * 1.5, 0.0, 1.0) * inl * on * rev
+        let gk = 0.64 * (1.0 - 0.62 * far)
+        // ---- compose: the lanes, the tape, its holes, the gate, the print.
+        let white = self.col_a.xyz
+        let mut col = self.col_bg.xyz
+        col = col.mix(white * gk, outline)
+        // The tape: dark grey film, a touch lighter in the gate, a fine
+        // light edge down each side.
+        let gw = 0.5 * pw + 0.32 - 0.1 * kick
+        let gh = 0.7 - 0.07 * kick
+        let lit = 1.0 - smoothstep(gw - 0.2, gw + 0.9, ax)
+        let film = self.col_b.xyz * (1.0 + 0.55 * lit) * (1.0 - 0.18 * smoothstep(0.6, 1.12, ay))
+        let tape = clamp((1.12 - ay) / px + 0.5, 0.0, 1.0)
+        col = col.mix(film, tape)
+        let edge = clamp(1.0 - abs(ay - 1.085) / (0.012 + px), 0.0, 1.0)
+        col = col.mix(white * 0.3, edge * tape)
+        col = col.mix(white * 0.24, rim * tape)
+        col = col.mix(self.col_bg.xyz, hole * tape)
+        // The gate: four red corners round the middle copy.
+        let arm = 0.3
+        let th = 0.045
+        let dh = self.ts_box(vec2(ax - (gw - arm * 0.5 + th * 0.5), ay - gh), vec2(arm * 0.5, th * 0.5), 0.0)
+        let dvv = self.ts_box(vec2(ax - gw, ay - (gh - arm * 0.35 + th * 0.5)), vec2(th * 0.5, arm * 0.35), 0.0)
+        let corner = clamp(0.5 - min(dh, dvv) / px, 0.0, 1.0)
+        col = col.mix(self.col_c.xyz, corner)
+        // The print: full white in the gate, grey either side.
+        let bright = mix(0.42, 1.0, 1.0 - smoothstep(gw - 0.15, gw + 0.6, ax))
+        col = col.mix(white * bright, hero * tape)
+        return vec4(col, 1.0)
+    }
+
+    // ==== CORDON ====
+    // ---- the tapes (vertex stage) ----
+    // Tape i's place: x, y wide and x, y tall, in the frame's half width
+    // and half height at its depth.
+    ct_a_v: fn(i: float) -> vec4 {
+        if i < 0.5 { return vec4(0.0, 0.05, 0.0, 0.0) }
+        if i < 1.5 { return vec4(-0.05, 0.12, 0.0, 0.06) }
+        if i < 2.5 { return vec4(0.1, -0.05, 0.1, 0.48) }
+        if i < 3.5 { return vec4(0.9, -0.92, 0.9, -0.92) }
+        if i < 4.5 { return vec4(-0.2, -0.55, -0.2, -0.5) }
+        if i < 5.5 { return vec4(0.2, 0.6, 0.2, 0.74) }
+        if i < 6.5 { return vec4(0.0, -0.3, 0.0, -0.28) }
+        if i < 7.5 { return vec4(0.35, 0.78, 0.3, -0.74) }
+        return vec4(-0.9, 0.92, -0.9, 0.92)
+    }
+    // Its depth z, width (a share of the hero's; 0 = the hero) and angle
+    // wide and tall (degrees, y up).
+    ct_b_v: fn(i: float) -> vec4 {
+        if i < 0.5 { return vec4(1.6, 0.0, 5.0, 60.0) }
+        if i < 1.5 { return vec4(-0.9, 0.86, -31.0, -58.0) }
+        if i < 2.5 { return vec4(-2.4, 0.84, 37.0, -10.0) }
+        if i < 3.5 { return vec4(5.0, 0.72, 58.0, 30.0) }
+        if i < 4.5 { return vec4(-7.0, 0.95, 6.0, 12.0) }
+        if i < 5.5 { return vec4(-8.0, 0.9, -8.0, -16.0) }
+        if i < 6.5 { return vec4(-10.5, 0.55, -18.0, 18.0) }
+        if i < 7.5 { return vec4(-4.0, 0.62, 18.0, -24.0) }
+        return vec4(4.5, 0.8, 60.0, 30.0)
+    }
+    // Its yaw (degrees: its right end runs away from the eye).
+    ct_c_v: fn(i: float) -> vec4 {
+        if i < 3.5 { return vec4(0.0, 0.0, 0.0, 0.0) }
+        if i < 4.5 { return vec4(38.0, 0.0, 0.0, 0.0) }
+        if i < 5.5 { return vec4(-35.0, 0.0, 0.0, 0.0) }
+        return vec4(0.0, 0.0, 0.0, 0.0)
+    }
+    // The hero's width: two copies of the line (one always whole) fit the
+    // length of it the frame shows, no broader than 1.45.
+    ct_hero_v: fn(asp: float, port: float) -> float {
+        let a = (5.0 + 55.0 * port) * 0.0174533
+        let hh = (12.0 - 1.6) * 0.28333
+        let hw = hh * asp
+        let vis = min(2.0 * hw / max(abs(cos(a)), 0.01), 2.0 * hh / max(abs(sin(a)), 0.01)) * 0.92
+        let n = max(self.k_share.x, 1.0)
+        return clamp(vis * n / (2.0 * 16.0 * 0.6), 0.3, 1.45)
+    }
+    // Tape i's width: the hero's own, the others a share of it (never
+    // thinner than a share of 0.6).
+    ct_wid_v: fn(i: float, asp: float, port: float) -> float {
+        let tb = self.ct_b_v(i)
+        let sh = tb.y
+        let hero = self.ct_hero_v(asp, port)
+        if sh < 0.01 {
+            return hero
+        }
+        return max(hero, 0.6) * sh
+    }
+    // Its centre: its place in the frame at its depth, for the frame's shape.
+    ct_cen_v: fn(i: float, asp: float, port: float) -> vec3 {
+        let ta = self.ct_a_v(i)
+        let tb = self.ct_b_v(i)
+        let z = tb.x
+        let hh = (12.0 - z) * 0.28333
+        return vec3((ta.x + (ta.z - ta.x) * port) * hh * asp, (ta.y + (ta.w - ta.y) * port) * hh, z)
+    }
+    // Its angle and yaw (radians).
+    ct_ang_v: fn(i: float, port: float) -> vec2 {
+        let tb = self.ct_b_v(i)
+        let tc = self.ct_c_v(i)
+        return vec2((tb.z + (tb.w - tb.z) * port) * 0.0174533, tc.x * 0.0174533)
+    }
+    ct_surface: fn(uv: vec2) -> vec3 {
+        let i = floor(self.attr.x + 0.5)
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let port = clamp((1.3 - asp) / 0.7375, 0.0, 1.0)
+        let c = self.ct_cen_v(i, asp, port)
+        let hh = (12.0 - c.z) * 0.28333
+        let hw = hh * asp
+        let ay = self.ct_ang_v(i, port)
+        let a = ay.x
+        let yw = ay.y
+        let d = vec3(cos(a) * cos(yw), sin(a), 0.0 - cos(a) * sin(yw))
+        let wv = vec3(0.0 - sin(a) * cos(yw), cos(a), sin(a) * sin(yw))
+        let nv = vec3(d.y * wv.z - d.z * wv.y, d.z * wv.x - d.x * wv.z, d.x * wv.y - d.y * wv.x)
+        let w = self.ct_wid_v(i, asp, port)
+        let len = 4.0 * (hw + hh) + 20.0
+        let s = (uv.x - 0.5) * len
+        let across = (0.5 - uv.y) * w
+        let fl = clamp(self.flutter(), 0.0, 1.0)
+        // The breeze: a slow twist running along the tape.
+        let br = fl * 0.2 * sin(s * 0.55 - self.beat * 0.9 + i * 2.3) * (0.6 + 0.4 * sin(s * 0.21 + self.beat * 0.37 + i))
+        // The kink: every four beats from the tape's own beat it runs in
+        // from the right end and along to the left in about a beat (as hard
+        // as BEAT).
+        let sr = 1.2 * (hw + hh)
+        let cr = 2.0 * sr / 1.1
+        let b4 = self.beat - i
+        let age = b4 - floor(b4 / 4.0) * 4.0
+        let f1 = sr - cr * age
+        let e1 = exp(0.0 - age * 1.3) * smoothstep(0.0, 0.04, age) * self.beat_amt()
+        let x1 = (s - f1) / 1.5
+        let g1 = exp(0.0 - x1 * x1)
+        // A new text snaps a kink along every tape at once.
+        let has = step(0.01, self.k_view.z)
+        let since = max(self.time - self.k_view.z, 0.0) * self.bpm / 60.0
+        let f2 = sr - cr * since
+        let e2 = has * exp(0.0 - since * 1.3) * smoothstep(0.0, 0.04, since)
+        let x2 = (s - f2) / 1.5
+        let g2 = exp(0.0 - x2 * x2)
+        // (The tape's own kink gives way to the new text's.)
+        let e1b = e1 * (1.0 - e2)
+        let bend = fl * w * 0.42 * (e1b * g1 * sin(x1 * 3.4) + e2 * g2 * sin(x2 * 3.4))
+        let tw = br + fl * 1.0 * (e1b * g1 * cos(x1 * 3.4) + e2 * g2 * cos(x2 * 3.4))
+        return c + d * s + wv * (across * cos(tw) + bend) + nv * (across * sin(tw))
+    }
+
+    // ---- the same tables for the pixel stage ----
+    // Tape i's place: x, y wide and x, y tall, in the frame's half width
+    // and half height at its depth.
+    ct_a_p: fn(i: float) -> vec4 {
+        if i < 0.5 { return vec4(0.0, 0.05, 0.0, 0.0) }
+        if i < 1.5 { return vec4(-0.05, 0.12, 0.0, 0.06) }
+        if i < 2.5 { return vec4(0.1, -0.05, 0.1, 0.48) }
+        if i < 3.5 { return vec4(0.9, -0.92, 0.9, -0.92) }
+        if i < 4.5 { return vec4(-0.2, -0.55, -0.2, -0.5) }
+        if i < 5.5 { return vec4(0.2, 0.6, 0.2, 0.74) }
+        if i < 6.5 { return vec4(0.0, -0.3, 0.0, -0.28) }
+        if i < 7.5 { return vec4(0.35, 0.78, 0.3, -0.74) }
+        return vec4(-0.9, 0.92, -0.9, 0.92)
+    }
+    // Its depth z, width (a share of the hero's; 0 = the hero) and angle
+    // wide and tall (degrees, y up).
+    ct_b_p: fn(i: float) -> vec4 {
+        if i < 0.5 { return vec4(1.6, 0.0, 5.0, 60.0) }
+        if i < 1.5 { return vec4(-0.9, 0.86, -31.0, -58.0) }
+        if i < 2.5 { return vec4(-2.4, 0.84, 37.0, -10.0) }
+        if i < 3.5 { return vec4(5.0, 0.72, 58.0, 30.0) }
+        if i < 4.5 { return vec4(-7.0, 0.95, 6.0, 12.0) }
+        if i < 5.5 { return vec4(-8.0, 0.9, -8.0, -16.0) }
+        if i < 6.5 { return vec4(-10.5, 0.55, -18.0, 18.0) }
+        if i < 7.5 { return vec4(-4.0, 0.62, 18.0, -24.0) }
+        return vec4(4.5, 0.8, 60.0, 30.0)
+    }
+    // Its yaw (degrees: its right end runs away from the eye), paper (0
+    // white, 1 black, 2 red), print pace (a share of SPEED) and tug offset
+    // (beats).
+    ct_c_p: fn(i: float) -> vec4 {
+        if i < 0.5 { return vec4(0.0, 0.0, 1.0, 0.0) }
+        if i < 1.5 { return vec4(0.0, 1.0, 0.8, 0.5) }
+        if i < 2.5 { return vec4(0.0, 0.0, 1.15, 0.0) }
+        if i < 3.5 { return vec4(0.0, 0.0, 1.3, 0.5) }
+        if i < 4.5 { return vec4(38.0, 1.0, 0.7, 0.0) }
+        if i < 5.5 { return vec4(-35.0, 0.0, 0.9, 0.5) }
+        if i < 6.5 { return vec4(0.0, 2.0, 1.2, 0.0) }
+        if i < 7.5 { return vec4(0.0, 1.0, 1.0, 0.5) }
+        return vec4(0.0, 1.0, 1.1, 0.0)
+    }
+    // The hero's width: two copies of the line (one always whole) fit the
+    // length of it the frame shows, no broader than 1.45.
+    ct_hero_p: fn(asp: float, port: float) -> float {
+        let a = (5.0 + 55.0 * port) * 0.0174533
+        let hh = (12.0 - 1.6) * 0.28333
+        let hw = hh * asp
+        let vis = min(2.0 * hw / max(abs(cos(a)), 0.01), 2.0 * hh / max(abs(sin(a)), 0.01)) * 0.92
+        let n = max(self.k_share.x, 1.0)
+        return clamp(vis * n / (2.0 * 16.0 * 0.6), 0.3, 1.45)
+    }
+    // Tape i's width: the hero's own, the others a share of it (never
+    // thinner than a share of 0.6).
+    ct_wid_p: fn(i: float, asp: float, port: float) -> float {
+        let tb = self.ct_b_p(i)
+        let sh = tb.y
+        let hero = self.ct_hero_p(asp, port)
+        if sh < 0.01 {
+            return hero
+        }
+        return max(hero, 0.6) * sh
+    }
+    // Its centre: its place in the frame at its depth, for the frame's shape.
+    ct_cen_p: fn(i: float, asp: float, port: float) -> vec3 {
+        let ta = self.ct_a_p(i)
+        let tb = self.ct_b_p(i)
+        let z = tb.x
+        let hh = (12.0 - z) * 0.28333
+        return vec3((ta.x + (ta.z - ta.x) * port) * hh * asp, (ta.y + (ta.w - ta.y) * port) * hh, z)
+    }
+    // Its angle and yaw (radians).
+    ct_ang_p: fn(i: float, port: float) -> vec2 {
+        let tb = self.ct_b_p(i)
+        let tc = self.ct_c_p(i)
+        return vec2((tb.z + (tb.w - tb.z) * port) * 0.0174533, tc.x * 0.0174533)
+    }
+    // A cross of half size `r` at (a, b) from its centre.
+    ct_cross: fn(a: float, b: float, r: float, fw: float) -> float {
+        let d1 = abs(a + b) * 0.7071
+        let d2 = abs(a - b) * 0.7071
+        let bar = clamp((r * 0.2 - min(d1, d2)) / fw + 0.5, 0.0, 1.0)
+        let box = clamp((r - max(abs(a), abs(b))) / fw + 0.5, 0.0, 1.0)
+        return bar * box
+    }
+    ct_look: fn() -> vec4 {
+        let i = floor(self.attr.x + 0.5)
+        let tc = self.ct_c_p(i)
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let port = clamp((1.3 - asp) / 0.7375, 0.0, 1.0)
+        let tb = self.ct_b_p(i)
+        let hh = (12.0 - tb.x) * 0.28333
+        let hw = hh * asp
+        let w = self.ct_wid_p(i, asp, port)
+        let len = 4.0 * (hw + hh) + 20.0
+        let s = (self.luv.x - 0.5) * len
+        let t = self.luv.y
+        let fws = self.fwidth(s) + 0.00001
+        let fwt = self.fwidth(t) + 0.00001
+        // THE RUN: a steady glide plus a tug on the tape's beat (PUNCH);
+        // a new text yanks it a whole repeat on.
+        let pb = 0.6
+        let bh = pb * w
+        let per = 16.0 * bh
+        let n = max(self.k_share.x, 1.0)
+        let rate = (0.6 + 2.4 * clamp(self.speed(), 0.0, 1.0)) * tc.z * bh
+        let pu = clamp(self.punch(), 0.0, 1.0) * self.beat_amt()
+        let bt = self.beat - tc.w
+        let xg = clamp((bt - floor(bt)) / 0.4, 0.0, 1.0)
+        let eg = 1.0 - (1.0 - xg) * (1.0 - xg) * (1.0 - xg)
+        let has = step(0.01, self.k_view.z)
+        let since = max(self.time - self.k_view.z, 0.0) * self.bpm / 60.0
+        let xy = clamp(since / 0.7, 0.0, 1.0)
+        let yank = has * (1.0 - (1.0 - xy) * (1.0 - xy) * (1.0 - xy)) * per / n
+        let run = rate * (bt * (1.0 - pu) + (floor(bt) + eg) * pu) + yank + i * 3.7
+        // THE PRINT: the strip read along the tape, the line in the middle
+        // 60 % of its width; a cross in each gap.
+        let u = (s + run) / per
+        let tv = (t - 0.2) / pb
+        let inrow = step(0.0, tv) * step(tv, 1.0)
+        let ink = self.ink(vec2(fract(u), clamp(tv, 0.0, 1.0))) * inrow
+        let cell = u * n
+        let ca = (fract(cell + 0.5) - 0.5) * per / n
+        let cb = (t - 0.5) * w
+        // The cross fills a share of the gap between the copies.
+        let gfrac = 1.9 * self.k_text.x / max(self.k_misc.z + 1.9 * self.k_text.x, 0.001)
+        let cross = self.ct_cross(ca, cb, min(bh * 0.3, per / n * gfrac * 0.27), fws)
+        // Edge bands (white tape) or fine rules (black and red tape).
+        let e = min(t, 1.0 - t)
+        let band = clamp((0.115 - e) / fwt + 0.5, 0.0, 1.0) * clamp((e - 0.04) / fwt + 0.5, 0.0, 1.0)
+        let rule = clamp((0.012 - abs(e - 0.085)) / fwt + 0.5, 0.0, 1.0)
+        // THE LIGHT: a key from the upper right front, glossy plastic.
+        let nn = self.n()
+        let vd = self.vd()
+        let kd = normalize(vec3(0.3, 0.42, 0.86))
+        let diff = max(dot(nn, kd), 0.0)
+        let fill = max(dot(nn, normalize(vec3(-0.7, -0.1, 0.7))), 0.0)
+        let sp = pow(max(dot(nn, normalize(kd + vd)), 0.0), 36.0)
+        let lit = 0.22 + 0.8 * diff + 0.1 * fill
+        // Shadows from the tapes between this point and the light (the two
+        // near the eye stand out of it and throw none).
+        let p = self.wpos
+        let mut shade = 0.0
+        for j in 0..9 {
+            let fj = float(j)
+            let jc = self.ct_cen_p(fj, asp, port)
+            let ay = self.ct_ang_p(fj, port)
+            let aa = ay.x
+            let yw = ay.y
+            let jd = vec3(cos(aa) * cos(yw), sin(aa), 0.0 - cos(aa) * sin(yw))
+            let jw = vec3(0.0 - sin(aa) * cos(yw), cos(aa), sin(aa) * sin(yw))
+            let jn = vec3(jd.y * jw.z - jd.z * jw.y, jd.z * jw.x - jd.x * jw.z, jd.x * jw.y - jd.y * jw.x)
+            let ww = self.ct_wid_p(fj, asp, port)
+            let den = dot(kd, jn)
+            let tt = dot(jc - p, jn) / (sign(den) * max(abs(den), 0.001))
+            let hit = p + kd * tt
+            let ac = abs(dot(hit - jc, jw))
+            let pen = 0.03 + 0.07 * max(tt, 0.0)
+            let sh = (1.0 - smoothstep(ww * 0.5 - pen, ww * 0.5 + pen, ac)) * smoothstep(0.05, 0.5, tt) * (1.0 - step(abs(fj - i), 0.5)) * step(jc.z, 3.0)
+            shade = max(shade, sh)
+        }
+        // The pool of light in the middle, the far tapes sinking away.
+        let q = self.screen_uv() - vec2(0.5, 0.48)
+        let r2 = (q.x * q.x * asp * asp + q.y * q.y) / max(asp * asp * 0.25 + 0.25, 0.01)
+        let pool = 1.0 - 0.55 * smoothstep(0.08, 1.0, r2)
+        let dist = length(self.eye() - p)
+        let far = 1.0 - 0.6 * smoothstep(11.0, 24.0, dist)
+        let light = lit * (1.0 - 0.62 * shade) * pool * far
+        let gloss = sp * 0.35 * (1.0 - shade) * far
+        // THE PAPER
+        let white = self.col_a.xyz
+        let black = self.col_b.xyz
+        let red = self.col_c.xyz
+        let mut rgb = vec3(0.0, 0.0, 0.0)
+        if tc.y < 0.5 {
+            // White tape: black print and bands, red crosses.
+            let paper = white * 0.92 * light
+            rgb = paper.mix(black * 0.5 * light, clamp(ink + band, 0.0, 1.0)).mix(red * light, cross)
+        } else if tc.y < 1.5 {
+            // Black tape: white print and rules, red crosses.
+            let paper = black * (0.15 + 0.5 * light)
+            rgb = paper.mix(white * 0.86 * light, clamp(ink + rule * 0.8, 0.0, 1.0)).mix(red * light, cross)
+        } else {
+            // Red tape: white print, rules and crosses.
+            let paper = red * light
+            rgb = paper.mix(white * 0.95 * light, clamp(ink + rule + cross, 0.0, 1.0))
+        }
+        rgb = rgb + vec3(1.0, 1.0, 1.0) * gloss
+        // The back of the tape: grey, the print showing through faintly.
+        let back = step(0.0, dot(self.nrm, vd))
+        let rear = (white * 0.32 * light).mix(black * light, ink * 0.3)
+        rgb = rgb.mix(rear, back)
+        // The edges roll off a touch darker.
+        rgb = rgb * (0.86 + 0.14 * smoothstep(0.0, 0.035, e))
+        return vec4(rgb, 1.0)
+    }
+    // Black, the faintest pool of light behind the tapes.
+    ct_backdrop: fn() -> vec4 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let q = vec2((self.pos.x - 0.5) * asp, self.pos.y - 0.48)
+        let dith = (self.hash1(self.pos.x * 913.7 + self.pos.y * 4171.3) - 0.5) / 255.0
+        let g = 0.008 + 0.045 * exp(0.0 - dot(q, q) * 2.2) + dith
+        return vec4(g, g, g, 1.0)
+    }
+
+    // ==== RIBBON CURLS ====
+    // ---- the scatter (vertex stage) ----
+    // Curl `id`: its place (x, y as a share of the frame's half width and
+    // half height, as seen), its depth z and its size.
+    rc_place_v: fn(id: float) -> vec4 {
+        if id < 0.5 { return vec4(-0.60, 0.10, 1.9, 1.0) }
+        if id < 1.5 { return vec4(0.06, -0.12, 2.6, 1.08) }
+        if id < 2.5 { return vec4(0.64, 0.16, 1.3, 0.94) }
+        if id < 3.5 { return vec4(-0.22, 0.52, -0.8, 0.82) }
+        if id < 4.5 { return vec4(0.36, -0.58, -0.5, 0.86) }
+        if id < 5.5 { return vec4(-0.84, -0.60, -2.0, 0.74) }
+        if id < 6.5 { return vec4(0.86, -0.50, -2.6, 0.72) }
+        if id < 7.5 { return vec4(-0.92, 0.74, -3.6, 0.66) }
+        if id < 8.5 { return vec4(0.42, 0.74, -3.2, 0.66) }
+        if id < 9.5 { return vec4(-0.38, -0.86, -4.2, 0.6) }
+        return vec4(0.94, 0.86, -4.6, 0.56)
+    }
+    // Its lean (degrees from upright, + toward the right), its tilt into
+    // the depth (degrees), its turns and its beat (0..3) in the springing.
+    rc_lean_v: fn(id: float) -> vec4 {
+        if id < 0.5 { return vec4(-30.0, 18.0, 2.6, 0.0) }
+        if id < 1.5 { return vec4(36.0, -14.0, 2.4, 2.0) }
+        if id < 2.5 { return vec4(-16.0, -22.0, 2.8, 1.0) }
+        if id < 3.5 { return vec4(54.0, 10.0, 2.5, 3.0) }
+        if id < 4.5 { return vec4(-46.0, 24.0, 2.2, 0.0) }
+        if id < 5.5 { return vec4(40.0, -20.0, 2.4, 1.0) }
+        if id < 6.5 { return vec4(22.0, 26.0, 3.0, 3.0) }
+        if id < 7.5 { return vec4(-12.0, -8.0, 3.2, 2.0) }
+        if id < 8.5 { return vec4(-58.0, 16.0, 2.8, 0.0) }
+        if id < 9.5 { return vec4(62.0, -24.0, 2.5, 2.0) }
+        return vec4(28.0, 12.0, 3.0, 1.0)
+    }
+    // (radius, ribbon width, pitch, turns) for curl `id` in this frame.
+    rc_coil_v: fn(id: float) -> vec4 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let port = clamp((1.0 - asp) / 0.45, 0.0, 1.0)
+        let u0 = pow(min(asp, 1.0), 0.8)
+        let sz = self.rc_place_v(id).w
+        let bw = 0.7 + 0.6 * clamp(self.breadth(), 0.0, 1.0)
+        let w = 0.5 * sz * u0 * bw
+        let r = 0.8 * sz * u0 * (0.85 + 0.15 * bw)
+        return vec4(r, w, 3.3 * w, self.rc_lean_v(id).z * (1.0 + 0.3 * port))
+    }
+    // A pluck: the stretch `x` beats after it, a damped wobble.
+    rc_pluck_v: fn(x: float) -> float {
+        let t = max(x, 0.0)
+        return sin(t * 6.2831853 * 1.35) * exp(0.0 - t * 2.1)
+    }
+    rc_surface: fn(uv: vec2) -> vec3 {
+        let id = floor(self.attr.x + 0.5)
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let port = clamp((1.0 - asp) / 0.45, 0.0, 1.0)
+        let pl = self.rc_place_v(id)
+        let ln = self.rc_lean_v(id)
+        let cv = self.rc_coil_v(id)
+        let r = cv.x
+        let w = cv.y
+        let t = cv.w
+        let lax = t * cv.z
+        let bt = self.beat
+        let wd = clamp(self.wander(), 0.0, 1.0)
+        // The sway: the lean and tilt rock slowly, the curl drifts a little.
+        let phi = (ln.x * (1.0 - 0.3 * port) + wd * 8.0 * sin(bt * 6.2831853 / 32.0 + id * 1.7)) / 57.29578
+        let psi = (ln.y + wd * 12.0 * sin(bt * 6.2831853 / 24.0 + id * 2.3)) / 57.29578
+        let dz = 15.0 - pl.z
+        let u0 = pow(min(asp, 1.0), 0.8)
+        let drift = vec2(sin(bt * 6.2831853 / 40.0 + id * 1.1), cos(bt * 6.2831853 / 36.0 + id * 1.9)) * (0.16 * wd * u0)
+        let c = vec3(pl.x * 3.6 * asp * 0.84 * dz / 15.0 + drift.x, pl.y * 3.6 * 0.84 * dz / 15.0 + drift.y, pl.z)
+        // The springing: this curl is plucked on its beat of every four,
+        // and all of them when a new text arrives (the beat's plucks as
+        // hard as BEAT).
+        let amp = 0.5 * clamp(self.spring(), 0.0, 1.0)
+        let tb = fract((bt - ln.w) / 4.0) * 4.0
+        let since = max(self.time - self.k_view.z, 0.0) * self.bpm / 60.0
+        let ext = amp * (self.rc_pluck_v(tb) * self.beat_amt() + 1.3 * self.rc_pluck_v(since))
+        // The axis and the frame round it (e2 toward the eye).
+        let a = vec3(sin(phi) * cos(psi), cos(phi) * cos(psi), sin(psi))
+        let e2 = normalize(vec3(0.0, 0.0, 1.0) - a * a.z)
+        let e1 = cross(e2, a)
+        // The coil hangs from its upper end (s = 1): a pluck stretches it
+        // down and turns its lower end.
+        let s = uv.x
+        let th = id * 2.1 + 6.2831853 * t * s - ext * 1.6 * (1.0 - s)
+        let za = lax * 0.5 - (1.0 - s) * lax * (1.0 + ext)
+        let nr = e1 * cos(th) + e2 * sin(th)
+        let dth = 6.2831853 * t + ext * 1.6
+        let tg = normalize((e2 * cos(th) - e1 * sin(th)) * (r * dth) + a * (lax * (1.0 + ext)))
+        let bb = cross(nr, tg)
+        return c + nr * r + a * za + bb * ((uv.y - 0.5) * w)
+    }
+
+    // ---- the print (pixel stage) ----
+    rc_size_p: fn(id: float) -> vec4 {
+        // (size, turns, red, pace)
+        if id < 0.5 { return vec4(1.0, 2.6, 0.0, 1.0) }
+        if id < 1.5 { return vec4(1.08, 2.4, 0.0, 0.86) }
+        if id < 2.5 { return vec4(0.94, 2.8, 0.0, 1.14) }
+        if id < 3.5 { return vec4(0.82, 2.5, 1.0, 0.92) }
+        if id < 4.5 { return vec4(0.86, 2.2, 0.0, 1.22) }
+        if id < 5.5 { return vec4(0.74, 2.4, 0.0, 0.8) }
+        if id < 6.5 { return vec4(0.72, 3.0, 0.0, 1.06) }
+        if id < 7.5 { return vec4(0.66, 3.2, 0.0, 0.95) }
+        if id < 8.5 { return vec4(0.66, 2.8, 0.0, 1.18) }
+        if id < 9.5 { return vec4(0.6, 2.5, 0.0, 0.84) }
+        return vec4(0.56, 3.0, 0.0, 1.1)
+    }
+    rc_look: fn() -> vec4 {
+        let id = floor(self.attr.x + 0.5)
+        let sp = self.rc_size_p(id)
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let port = clamp((1.0 - asp) / 0.45, 0.0, 1.0)
+        let u0 = pow(min(asp, 1.0), 0.8)
+        let bw = 0.7 + 0.6 * clamp(self.breadth(), 0.0, 1.0)
+        let w = 0.5 * sp.x * u0 * bw
+        let r = 0.8 * sp.x * u0 * (0.85 + 0.15 * bw)
+        let t = sp.y * (1.0 + 0.3 * port)
+        let pitch = 3.3 * w
+        // The ribbon's length and where this pixel is along it.
+        let len = t * sqrt(39.478418 * r * r + pitch * pitch)
+        let s = self.luv.x
+        let v = self.luv.y
+        let sig = s * len
+        // The print band: the middle 72 % of the ribbon; one picture
+        // height of it in world units.
+        let m = 0.14
+        let ph = w * (1.0 - 2.0 * m)
+        // Which face the eye sees: the normal points out of the coil.
+        let vd = self.vd()
+        let out = step(0.0, dot(self.nrm, vd))
+        // The run: a steady glide and a push on every beat, at this
+        // ribbon's own pace; on each face the line moves toward its left.
+        // BEAT below 1 blends the push toward the steady glide.
+        let rate = (0.25 + 1.9 * clamp(self.speed(), 0.0, 1.0)) * sp.w
+        let x = clamp(fract(self.beat) / 0.5, 0.0, 1.0)
+        let e = x * x * x * (x * (x * 6.0 - 15.0) + 10.0)
+        let clk0 = self.beat * 0.6 + (floor(self.beat) + e) * 0.4
+        let clk = clk0 + (self.beat - clk0) * (1.0 - self.beat_amt())
+        let run = rate * clk + self.hash1(id * 3.17 + 0.4) * 32.0
+        let along = sig / ph
+        let uq = mix(run - along + 11.0, along + run, out)
+        let tu = fract(uq / 32.0)
+        let tv = ((1.0 - v) - m) / (1.0 - 2.0 * m)
+        let inb = step(0.0, tv) * step(tv, 1.0)
+        let ink = self.ink(vec2(tu, clamp(tv, 0.0, 1.0))) * inb
+        // The # in the gap between repeats (picture heights from its
+        // middle), leaning like an italic.
+        let n = max(self.k_share.y, 1.0)
+        let ca = (fract(tu * n + 0.5) - 0.5) * 32.0 / n
+        let cy = 0.5 - tv
+        let aw = self.fwidth(uq) * 0.75 + 0.0001
+        let ah = self.fwidth(tv) * 0.75 + 0.0001
+        let cs = ca - cy * 0.22
+        let bar_h = clamp((0.045 - abs(abs(cy) - 0.13)) / ah + 0.5, 0.0, 1.0) * clamp((0.27 - abs(ca)) / aw + 0.5, 0.0, 1.0)
+        let bar_v = clamp((0.045 - abs(abs(cs) - 0.1)) / aw + 0.5, 0.0, 1.0) * clamp((0.31 - abs(cy)) / ah + 0.5, 0.0, 1.0)
+        let hash = max(bar_h, bar_v)
+        // The light: a key from the upper left, a soft fill from the
+        // lower right, a satin sheen.
+        let nn = self.n()
+        let kd = normalize(vec3(-0.45, 0.62, 0.64))
+        let key = max(dot(nn, kd), 0.0)
+        let fill = max(dot(nn, normalize(vec3(0.7, -0.3, 0.65))), 0.0)
+        let facing = clamp(dot(nn, vd), 0.0, 1.0)
+        let sheen = pow(max(dot(nn, normalize(kd + vd)), 0.0), 30.0)
+        let red = sp.z
+        let white = self.col_a.xyz
+        let grey = self.col_b.xyz
+        let crim = self.col_c.xyz
+        let dark = grey * 0.25
+        // THE FACE: white paper, black print, a red #; the red ribbon:
+        // red paper, white print, a black #.
+        let lit = 0.3 + 0.5 * key + 0.12 * fill + 0.18 * facing
+        let face_w = (white * lit).mix(dark, ink).mix(crim * (0.55 + 0.5 * key), hash)
+        let face_r = (crim * (0.35 + 0.55 * key + 0.15 * facing)).mix(white * (0.7 + 0.3 * key), ink).mix(dark, hash)
+        let face = face_w.mix(face_r, red) + white * sheen * 0.3
+        // THE INSIDE: grey paper, white print, a red #; the red ribbon
+        // darker red.
+        let ins_w = (grey * (0.9 + 1.5 * key + 0.5 * fill)).mix(white * (0.62 + 0.3 * key), ink).mix(crim * (0.5 + 0.4 * key), hash)
+        let ins_r = (crim * (0.22 + 0.3 * key + 0.1 * fill)).mix(white * (0.6 + 0.3 * key), ink).mix(dark, hash)
+        let inside = ins_w.mix(ins_r, red) + white * sheen * 0.12
+        let mut rgb = inside.mix(face, out)
+        // The edges roll off a touch darker; far curls grey into the dark.
+        let edge = min(v, 1.0 - v)
+        rgb = rgb * (0.8 + 0.2 * smoothstep(0.0, 0.06, edge))
+        let dim = 0.38 + 0.62 * smoothstep(-5.2, 2.6, self.wpos.z)
+        rgb = rgb * dim
+        // The swallowtail cut at both ends.
+        let d = min(sig, len - sig) / max(w, 0.0001)
+        let notch = 0.62 * (1.0 - abs(2.0 * v - 1.0))
+        if d < notch {
+            discard()
+        }
+        return vec4(rgb, 1.0)
+    }
+    // Black, with the faintest pool of light behind the scatter.
+    rc_backdrop: fn() -> vec4 {
+        let aspect = self.k_view.x / max(self.k_view.y, 1.0)
+        let q = vec2((self.pos.x - 0.5) * aspect, (self.pos.y - 0.42) * 0.9)
+        let dith = (self.hash1(self.pos.x * 913.7 + self.pos.y * 4171.3 + fract(self.time) * 17.0) - 0.5) / 255.0
+        let pool = exp(0.0 - dot(q, q) * 2.4) * 0.03 + dith
+        return vec4(self.col_bg.xyz + vec3(pool, pool, pool), 1.0)
+    }
+
+    // ==== SPRING ROW ====
+    // ---- the row (vertex stage) ----
+    // (springs, spacing, radius, band) for the frame's shape.
+    sr_row_v: fn() -> vec4 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let n = 2.0 + step(0.75, asp) + step(1.3, asp) + step(2.0, asp)
+        let s = 2.0 * 3.6 * asp * 0.9 / n
+        let tall = 1.0 - step(0.75, asp)
+        let r = min(min(s * (0.27 + 0.16 * clamp(self.girth(), 0.0, 1.0)) * (1.0 + 0.2 * tall), s * 0.48), 1.35)
+        return vec4(n, s, r, r * 0.7)
+    }
+    // How far spring i of n is squashed (0 = at rest, below 0 = stretched):
+    // struck on every beat, the wave running right to left over half a beat,
+    // the bar's first beat hardest; a new text strikes deeper.
+    sr_squash_v: fn(i: float, n: float) -> float {
+        let amp = 0.05 + 0.27 * clamp(self.squash(), 0.0, 1.0)
+        let dl = (n - 1.0 - i) / max(n - 1.0, 1.0) * 0.45
+        let t = self.beat - dl
+        let x = fract(t)
+        let kb = floor(t)
+        let acc = 0.55 + 0.45 * (1.0 - step(0.5, modf(kb + 4000.0, 4.0)))
+        let d = 2.1 * (1.0 - exp(0.0 - x / 0.05)) * exp(0.0 - 4.0 * x) * cos(6.2831853 * x) * (1.0 - smoothstep(0.75, 1.0, x))
+        let has = step(0.01, self.k_view.z)
+        let sn = (self.time - self.k_view.z) * self.bpm / 60.0 - dl
+        let xx = clamp(sn / 1.5, 0.0, 1.0)
+        let bo = 2.1 * (1.0 - exp(0.0 - xx / 0.05)) * exp(0.0 - 4.0 * xx) * cos(6.2831853 * xx) * (1.0 - smoothstep(0.75, 1.0, xx)) * step(0.0, sn) * has
+        // Soft limits: the turns never close right up, nor stretch far.
+        // (The beat's strikes as hard as BEAT; a new text's in full.)
+        let raw = amp * (acc * d * self.beat_amt() + 0.8 * bo)
+        let pos = max(raw, 0.0)
+        let neg = min(raw, 0.0)
+        return pos / (1.0 + pos / 0.6) + neg / (1.0 - neg / 0.12)
+    }
+    sr_surface: fn(uv: vec2) -> vec3 {
+        let id = floor(self.attr.x + 0.5)
+        let refl = step(6.5, id)
+        let i = id - 7.0 * refl
+        let row = self.sr_row_v()
+        let n = row.x
+        let r = row.z
+        let w = row.w
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let pf = clamp((1.0 - asp) / 0.44, 0.0, 1.0)
+        let yf = -2.45 - 0.35 * pf
+        let cx = (i - (n - 1.0) * 0.5) * row.y
+        let h = (4.9 + 0.6 * pf - w) * (0.74 + 0.26 * fract(i * 0.618 + 0.35))
+        let pitch = w / 0.68
+        let turns = h / pitch
+        let a0 = -2.2
+        let sq = self.sr_squash_v(i, n)
+        let a = uv.x * turns * 6.2831853 + a0
+        let y = yf + w * 0.5 + uv.x * h * (1.0 - sq) + (uv.y - 0.5) * w
+        let p = vec3(cx + r * sin(a), mix(y, 2.0 * yf - y, refl), r * cos(a))
+        let hide = step(n - 0.5, i)
+        return mix(p, vec3(0.0, -40.0, 0.0), hide)
+    }
+
+    // ---- the print (pixel stage) ----
+    sr_row_p: fn() -> vec4 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let n = 2.0 + step(0.75, asp) + step(1.3, asp) + step(2.0, asp)
+        let s = 2.0 * 3.6 * asp * 0.9 / n
+        let tall = 1.0 - step(0.75, asp)
+        let r = min(min(s * (0.27 + 0.16 * clamp(self.girth(), 0.0, 1.0)) * (1.0 + 0.2 * tall), s * 0.48), 1.35)
+        return vec4(n, s, r, r * 0.7)
+    }
+    // How far the print has run along spring i (in band widths): a steady
+    // glide and a push on its beat (BEAT below 1 blends the push toward
+    // the steady glide).
+    sr_run_p: fn(i: float, n: float) -> float {
+        let rate = 0.3 + 1.5 * clamp(self.speed(), 0.0, 1.0)
+        let dl = (n - 1.0 - i) / max(n - 1.0, 1.0) * 0.45
+        let t = self.beat - dl
+        let x = clamp(fract(t) / 0.45, 0.0, 1.0)
+        let e = 1.0 - (1.0 - x) * (1.0 - x) * (1.0 - x)
+        let clk0 = t * 0.45 + (floor(t) + e) * 0.55
+        let clk = clk0 + (t - clk0) * (1.0 - self.beat_amt())
+        return rate * (clk + dl)
+    }
+    sr_look: fn() -> vec4 {
+        let id = floor(self.attr.x + 0.5)
+        let refl = step(6.5, id)
+        let i = id - 7.0 * refl
+        let row = self.sr_row_p()
+        let n = row.x
+        let r = row.z
+        let w = row.w
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let pf = clamp((1.0 - asp) / 0.44, 0.0, 1.0)
+        let yf = -2.45 - 0.35 * pf
+        let h = (4.9 + 0.6 * pf - w) * (0.74 + 0.26 * fract(i * 0.618 + 0.35))
+        let pitch = w / 0.68
+        let turns = h / pitch
+        let a0 = -2.2
+        let ang = self.luv.x * turns * 6.2831853
+        let a = ang + a0
+        // The print: the strip read by the tape's length round the column.
+        let hp = 0.62 * w
+        let tile = self.k_pic.x / max(self.k_pic.y, 1.0) * hp
+        let q = ang * r + self.sr_run_p(i, n) * w + i * 3.14159 * r
+        let tu = fract(q / tile)
+        let vv = 1.0 - self.luv.y
+        let tv = (vv - 0.19) / 0.62
+        let inb = step(0.0, tv) * step(tv, 1.0)
+        let ink = self.ink(vec2(tu, clamp(tv, 0.0, 1.0))) * inb
+        // The # in the gap between repeats (cap units from its middle).
+        let nc = max(self.k_share.x, 1.0)
+        let cap = max(self.k_share.y, 0.05) * hp
+        let ca = (fract(tu * nc + 0.5) - 0.5) * tile / nc
+        let hx = ca / cap
+        let hy = (vv - 0.5) * w / cap
+        let lw = 0.085
+        let u1 = abs(hx - 0.19 + 0.16 * hy)
+        let u2 = abs(hx + 0.19 + 0.16 * hy)
+        let du = max(min(u1, u2) - lw, abs(hy) - 0.5)
+        let db = max(min(abs(hy - 0.17), abs(hy + 0.17)) - lw, abs(hx) - 0.42)
+        let dh = min(du, db)
+        let aw = min(self.fwidth(hx) + self.fwidth(hy), 0.5) + 0.0001
+        let hs = clamp(0.5 - dh / aw, 0.0, 1.0)
+        // Which side the eye sees: the outside where the column's outward
+        // normal faces it.
+        let vd = self.vd()
+        let no = vec3(sin(a), 0.0, cos(a))
+        let facing = dot(no, vd)
+        let out = step(0.0, facing)
+        let nn = no * (out * 2.0 - 1.0)
+        let kd = normalize(vec3(-0.45, 0.5, 0.75))
+        let key = max(dot(nn, kd), 0.0)
+        let fill = max(dot(nn, normalize(vec3(0.8, 0.1, 0.6))), 0.0)
+        let fc = abs(facing)
+        let edge = min(self.luv.y, 1.0 - self.luv.y)
+        let lip = 0.8 + 0.2 * smoothstep(0.0, 0.07, edge)
+        // A hairline grey rule printed along each edge of the tape.
+        let ew = self.fwidth(self.luv.y) + 0.0001
+        let rule = clamp((0.009 - abs(edge - 0.075)) / ew + 0.5, 0.0, 1.0)
+        // A soft satin sheen down the column's lit flank.
+        let sh = pow(max(dot(nn, normalize(kd + vd)), 0.0), 22.0)
+        // OUTSIDE: white paper, black print, a red #.
+        let paper = self.col_a.xyz * (0.16 + 0.6 * key + 0.12 * fill + 0.18 * fc) * lip
+        let outside = paper.mix(self.col_a.xyz * (0.42 + 0.2 * key), rule).mix(self.col_b.xyz, ink).mix(self.col_c.xyz * (0.55 + 0.45 * key), hs) + vec3(sh, sh, sh) * 0.12 * (1.0 - ink)
+        // INSIDE: dark grey, the print through it in grey, mirrored.
+        let back = self.col_a.xyz * (0.06 + 0.13 * key + 0.04 * fill) * lip
+        let inside = back.mix(self.col_a.xyz * (0.17 + 0.2 * key), ink * 0.85).mix(self.col_c.xyz * (0.22 + 0.3 * key), hs * 0.8)
+        let mut rgb = inside.mix(outside, out)
+        // The reflection: dim, fading with the depth below the floor.
+        let below = max(yf - self.wpos.y, 0.0)
+        rgb = rgb * mix(1.0, 0.2 * exp(0.0 - below * 1.5), refl)
+        return vec4(rgb, 1.0)
+    }
+    // Black, the faintest pool of light behind the row.
+    sr_backdrop: fn() -> vec4 {
+        let aspect = self.k_view.x / max(self.k_view.y, 1.0)
+        let q = vec2((self.pos.x - 0.5) * aspect, (self.pos.y - 0.45) * 1.1)
+        let dith = (self.hash1(self.pos.x * 913.7 + self.pos.y * 4171.3 + fract(self.time) * 17.0) - 0.5) / 255.0
+        let pool = exp(0.0 - dot(q, q) * 2.0) * 0.03 + dith
+        return vec4(self.col_bg.xyz + vec3(pool, pool, pool), 1.0)
+    }
+
+    // ==== PRINT RUN ====
+    // ---- the scene (vertex stage) ----
+    // The scene's own camera for the frame's shape (eye; w = the zoom onto
+    // the 40 degree frame camera) and its target; the roll's radius, the
+    // axle's height, the paper's width and the row pitch; the paper's
+    // length from the roll.
+    pr_cam_e_v: fn() -> vec4 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let f = clamp((1.78 - asp) / 1.2175, 0.0, 1.0)
+        let g = clamp((asp - 1.78) / 0.56, 0.0, 1.0)
+        let sway = sin(self.beat * 6.2831853 / 32.0) * 0.4
+        let ey = 6.6 + 3.9 * f * f - 0.6 * g
+        let ez = 8.0 + 0.5 * f + 0.4 * g
+        let fov = 33.0 + 29.0 * f * f - 6.0 * g
+        let k = tan(20.0 * 0.0174533) / tan(fov * 0.5 * 0.0174533)
+        return vec4(sway, ey, ez, k)
+    }
+    pr_cam_t_v: fn() -> vec4 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let f = clamp((1.78 - asp) / 1.2175, 0.0, 1.0)
+        let g = clamp((asp - 1.78) / 0.56, 0.0, 1.0)
+        let sway = sin(self.beat * 6.2831853 / 32.0) * 0.1
+        let ty = 0.9 + 2.2 * f * f + 0.4 * g
+        let tz = -6.0 + 0.0 * f + 0.0 * g
+        return vec4(sway, ty, tz, 0.0)
+    }
+    pr_dims_v: fn() -> vec4 {
+        let r = 1.05 + 0.8 * clamp(self.girth(), 0.0, 1.0)
+        return vec4(r, r + 0.25, 5.0, 1.25)
+    }
+    pr_len_v: fn() -> float {
+        let dm = self.pr_dims_v()
+        let a1 = 1.4
+        let rf = 1.0
+        let ly = dm.y + (dm.x + 0.012) * cos(a1)
+        return (ly - rf * (1.0 - cos(a1))) / sin(a1) + rf * a1 + 120.0
+    }
+
+    pr_place_v: fn(p: vec3) -> vec3 {
+        let ce = self.pr_cam_e_v()
+        let ct = self.pr_cam_t_v()
+        let f = normalize(ct.xyz - ce.xyz)
+        let r = normalize(vec3(0.0 - f.z, 0.0, f.x))
+        let u = vec3(r.y * f.z - r.z * f.y, r.z * f.x - r.x * f.z, r.x * f.y - r.y * f.x)
+        let dm = self.pr_dims_v()
+        let v = p * sqrt(3.15 / (2.0 * dm.x + 0.25)) - ce.xyz
+        return vec3(ce.w * dot(v, r), ce.w * dot(v, u), 10.0 - dot(v, f))
+    }
+    // The paper path in (z, y) at s along it from where it leaves the roll
+    // (high on its back): a drop, a bend onto the floor, the run away.
+    pr_path_v: fn(s: float) -> vec2 {
+        let dm = self.pr_dims_v()
+        let a1 = 1.4
+        let rf = 1.0
+        let rr = dm.x + 0.012
+        let lz = rr * sin(a1)
+        let ly = dm.y + rr * cos(a1)
+        let fy = rf * (1.0 - cos(a1))
+        let li = (ly - fy) / sin(a1)
+        let cz = lz + li * cos(a1) + rf * sin(a1)
+        let mut q = vec2(lz + s * cos(a1), ly - s * sin(a1))
+        if s > li {
+            let th = max(a1 - (s - li) / rf, 0.0)
+            q = vec2(cz - rf * sin(th), rf - rf * cos(th))
+        }
+        if s > li + rf * a1 {
+            q = vec2(cz + s - li - rf * a1, 0.0)
+        }
+        return vec2(0.0 - q.x, q.y + 0.006)
+    }
+    pr_surface: fn(uv: vec2) -> vec3 {
+        let id = floor(self.attr.x + 0.5)
+        let dm = self.pr_dims_v()
+        let x = (uv.y - 0.5) * dm.z
+        let a = uv.x * 6.2831853
+        // The roll: a = 0 on top, a quarter turn at the front.
+        let mut p = vec3(x, dm.y + dm.x * cos(a), dm.x * sin(a))
+        if id > 0.5 {
+            let q = self.pr_path_v(uv.x * self.pr_len_v())
+            p = vec3(x, q.y, q.x)
+        }
+        if id > 1.5 {
+            // The axle, out past both posts.
+            let xa = dm.z * 0.5 + 1.0
+            p = vec3((uv.y - 0.5) * 2.0 * xa, dm.y + 0.075 * cos(a), 0.075 * sin(a))
+        }
+        if id > 2.5 {
+            // A post from the floor to the axle, each side.
+            let side = (id - 3.5) * 2.0
+            let xp = (dm.z * 0.5 + 0.75) * side
+            p = vec3(xp + 0.065 * cos(a), uv.y * dm.y, 0.065 * sin(a))
+        }
+        return self.pr_place_v(p)
+    }
+
+    // ---- the print (pixel stage) ----
+    pr_cam_e_p: fn() -> vec4 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let f = clamp((1.78 - asp) / 1.2175, 0.0, 1.0)
+        let g = clamp((asp - 1.78) / 0.56, 0.0, 1.0)
+        let sway = sin(self.beat * 6.2831853 / 32.0) * 0.4
+        let ey = 6.6 + 3.9 * f * f - 0.6 * g
+        let ez = 8.0 + 0.5 * f + 0.4 * g
+        let fov = 33.0 + 29.0 * f * f - 6.0 * g
+        let k = tan(20.0 * 0.0174533) / tan(fov * 0.5 * 0.0174533)
+        return vec4(sway, ey, ez, k)
+    }
+    pr_cam_t_p: fn() -> vec4 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let f = clamp((1.78 - asp) / 1.2175, 0.0, 1.0)
+        let g = clamp((asp - 1.78) / 0.56, 0.0, 1.0)
+        let sway = sin(self.beat * 6.2831853 / 32.0) * 0.1
+        let ty = 0.9 + 2.2 * f * f + 0.4 * g
+        let tz = -6.0 + 0.0 * f + 0.0 * g
+        return vec4(sway, ty, tz, 0.0)
+    }
+    pr_dims_p: fn() -> vec4 {
+        let r = 1.05 + 0.8 * clamp(self.girth(), 0.0, 1.0)
+        return vec4(r, r + 0.25, 5.0, 1.25)
+    }
+    pr_len_p: fn() -> float {
+        let dm = self.pr_dims_p()
+        let a1 = 1.4
+        let rf = 1.0
+        let ly = dm.y + (dm.x + 0.012) * cos(a1)
+        return (ly - rf * (1.0 - cos(a1))) / sin(a1) + rf * a1 + 120.0
+    }
+
+    pr_look: fn() -> vec4 {
+        let id = floor(self.attr.x + 0.5)
+        let dm = self.pr_dims_p()
+        let rad = dm.x
+        let w = dm.z
+        let pp = dm.w
+        // The lights, set in the scene (a key from the upper left and in
+        // front, a fill from the right, a low light from far behind) and
+        // turned into the frame camera's room.
+        let ce = self.pr_cam_e_p()
+        let ct = self.pr_cam_t_p()
+        let cf = normalize(ct.xyz - ce.xyz)
+        let cr = normalize(vec3(0.0 - cf.z, 0.0, cf.x))
+        let cu = vec3(cr.y * cf.z - cr.z * cf.y, cr.z * cf.x - cr.x * cf.z, cr.x * cf.y - cr.y * cf.x)
+        let kv = normalize(vec3(-0.45, 1.0, 0.4))
+        let fv = normalize(vec3(0.8, 0.2, 0.6))
+        let bv = normalize(vec3(0.1, 0.3, -1.0))
+        let kd = normalize(vec3(dot(kv, cr), dot(kv, cu), 0.0 - dot(kv, cf)))
+        let kf = normalize(vec3(dot(fv, cr), dot(fv, cu), 0.0 - dot(fv, cf)))
+        let kb = normalize(vec3(dot(bv, cr), dot(bv, cu), 0.0 - dot(bv, cf)))
+        let nn = self.n()
+        let vd = self.vd()
+        let diff = max(dot(nn, kd), 0.0)
+        let fill = max(dot(nn, kf), 0.0)
+        let hv = normalize(kd + vd)
+        let spec = pow(max(dot(nn, hv), 0.0), 36.0)
+        let gloss = pow(max(dot(nn, hv), 0.0), 220.0)
+        let sheen = pow(max(dot(nn, normalize(kb + vd)), 0.0), 24.0)
+        // Far away the scene sinks into the dark.
+        let dist = length(self.eye() - self.wpos)
+        let fade = exp(0.0 - max(dist - 13.0, 0.0) * 0.04)
+        if id > 1.5 {
+            // The axle and the posts: dark steel, red collars where they
+            // meet and red caps on the axle's ends.
+            let steel = self.col_b.xyz * (0.9 + 2.2 * diff + 0.8 * fill) + vec3(1.0, 1.0, 1.0) * (spec * 0.35 + gloss * 0.6)
+            let mut col = steel
+            if id < 2.5 {
+                let ax = abs((self.luv.y - 0.5) * 2.0 * (w * 0.5 + 1.0))
+                let collar = 1.0 - step(0.12, abs(ax - (w * 0.5 + 0.75)))
+                let cap = step(w * 0.5 + 0.92, ax)
+                col = steel.mix(self.col_c.xyz * (0.5 + 0.6 * diff) + vec3(1.0, 1.0, 1.0) * gloss * 0.4, max(collar, cap))
+            }
+            return vec4(col * fade, 1.0)
+        }
+        let x = (self.luv.y - 0.5) * w
+        // Where along the paper: from where it leaves the roll (0) away
+        // from the camera; on the roll, back round it (negative).
+        let mut sig = self.luv.x * self.pr_len_p()
+        if id < 0.5 {
+            let a = self.luv.x * 6.2831853
+            sig = 0.0 - rad * 6.2831853 * fract((a + 1.4) / 6.2831853)
+        }
+        // The feed moves the print along the paper: q is the print's own
+        // coordinate (rows from the start), smaller further on.
+        let q = self.k_share.x - sig
+        let rowf = q / pp
+        let j = floor(rowf)
+        let t = rowf - j
+        let nw = max(self.k_text.w, 1.0)
+        let wi = j - nw * floor(j / nw)
+        let par = j - 2.0 * floor(j * 0.5)
+        let hw = w * 0.5
+        let ed = hw - abs(x)
+        let mw = 0.34
+        let inm = step(ed, mw)
+        // The print: the row's word from its slot, its top toward the
+        // far end of the paper.
+        let ink = self.ink(vec2(x / w + 0.5, (wi + t) / nw)) * (1.0 - inm)
+        // Feed holes every half row down each margin.
+        let hq = (fract(q / (pp * 0.5)) - 0.5) * pp * 0.5
+        let hx = ed - mw * 0.5
+        let hd = sqrt(hx * hx + hq * hq)
+        let aa = self.fwidth(hd) + 0.0001
+        let hole = clamp((0.07 - hd) / aa + 0.5, 0.0, 1.0)
+        let hrim = clamp((0.085 - hd) / aa + 0.5, 0.0, 1.0) * (1.0 - hole)
+        // The margin's perforation.
+        let pd = abs(ed - mw)
+        let pdash = step(0.42, fract(q / 0.1))
+        let perf = clamp((0.009 - pd) / (self.fwidth(pd) + 0.0001) + 0.5, 0.0, 1.0) * pdash
+        // The page break above each page's first word: a red dashed tear
+        // line and two register marks.
+        let kp = mix(4.0, nw, step(2.5, nw))
+        let jb = floor(rowf + 0.5)
+        let brk = 1.0 - step(0.5, jb - kp * floor(jb / kp))
+        let bq = (rowf - jb) * pp
+        let bd = abs(bq)
+        let ba = self.fwidth(bq) + 0.0001
+        let tear = clamp((0.012 - bd) / ba + 0.5, 0.0, 1.0) * step(0.45, fract(x / 0.16)) * (1.0 - inm)
+        let mx = abs(x) - (hw - mw - 0.3)
+        let md = sqrt(mx * mx + bq * bq)
+        let ma = self.fwidth(md) + 0.0001
+        let ring = clamp((0.013 - abs(md - 0.085)) / ma + 0.5, 0.0, 1.0)
+        let crs = max(clamp((0.008 - abs(mx)) / ma + 0.5, 0.0, 1.0) * step(abs(bq), 0.14), clamp((0.008 - bd) / ma + 0.5, 0.0, 1.0) * step(abs(mx), 0.14))
+        let reg = max(ring, crs) * step(md, 0.16)
+        let red = clamp(max(tear, reg) * brk, 0.0, 1.0)
+        // A new text: a pass of red wet ink runs up the roll and away.
+        let since = max(self.time - self.k_view.z, 0.0) * self.bpm / 60.0
+        let front = 0.0 - 6.0 + since * 9.0
+        let wet = smoothstep(front - 2.4, front - 0.4, sig) * (1.0 - smoothstep(front - 0.4, front, sig))
+        // The paper: two greys row by row, the margin a touch lighter.
+        let tone = mix(0.7, 1.0, par) * mix(1.0, 1.2, inm)
+        let lit = 0.15 + 1.1 * diff + 0.35 * fill
+        let paper = self.col_b.xyz * tone * lit + vec3(1.0, 1.0, 1.0) * (spec * 0.14 + gloss * 0.3 + sheen * 0.12)
+        let white = self.col_a.xyz * (0.55 + 0.4 * diff + 0.2 * fill) + vec3(1.0, 1.0, 1.0) * gloss * 0.1
+        let inkc = white.mix(self.col_c.xyz * (0.7 + 0.3 * diff), wet)
+        let mut rgb = paper.mix(inkc, ink)
+        rgb = rgb.mix(self.col_b.xyz * 2.4 * lit, perf * 0.8)
+        rgb = rgb.mix(self.col_c.xyz * (0.7 + 0.3 * diff), red)
+        rgb = rgb.mix(vec3(0.0, 0.0, 0.0), hole).mix(self.col_b.xyz * 3.0 * lit, hrim * 0.6)
+        // The paper's cut edges catch the light (wider round the roll's
+        // ends, so its turn reads).
+        let ea = self.fwidth(ed) + 0.0001
+        let cw = 0.018 + 0.022 * (1.0 - step(0.5, id))
+        let cut = clamp((cw - ed) / ea + 0.5, 0.0, 1.0)
+        rgb = rgb.mix(self.col_a.xyz * 0.5 * (0.45 + 0.55 * diff), cut)
+        if id < 0.5 {
+            // The roll's crest catches a rim of light against the dark.
+            let fres = pow(1.0 - clamp(abs(dot(nn, vd)), 0.0, 1.0), 3.0)
+            rgb = rgb + vec3(1.0, 1.0, 1.0) * fres * 0.18
+        }
+        return vec4(rgb * fade, 1.0)
+    }
+
+    // ---- the floor (backdrop) ----
+    pr_cam_e_b: fn() -> vec4 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let f = clamp((1.78 - asp) / 1.2175, 0.0, 1.0)
+        let g = clamp((asp - 1.78) / 0.56, 0.0, 1.0)
+        let sway = sin(self.beat * 6.2831853 / 32.0) * 0.4
+        let ey = 6.6 + 3.9 * f * f - 0.6 * g
+        let ez = 8.0 + 0.5 * f + 0.4 * g
+        let fov = 33.0 + 29.0 * f * f - 6.0 * g
+        let k = tan(20.0 * 0.0174533) / tan(fov * 0.5 * 0.0174533)
+        return vec4(sway, ey, ez, k)
+    }
+    pr_cam_t_b: fn() -> vec4 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let f = clamp((1.78 - asp) / 1.2175, 0.0, 1.0)
+        let g = clamp((asp - 1.78) / 0.56, 0.0, 1.0)
+        let sway = sin(self.beat * 6.2831853 / 32.0) * 0.1
+        let ty = 0.9 + 2.2 * f * f + 0.4 * g
+        let tz = -6.0 + 0.0 * f + 0.0 * g
+        return vec4(sway, ty, tz, 0.0)
+    }
+    pr_dims_b: fn() -> vec4 {
+        let r = 1.05 + 0.8 * clamp(self.girth(), 0.0, 1.0)
+        return vec4(r, r + 0.25, 5.0, 1.25)
+    }
+    pr_len_b: fn() -> float {
+        let dm = self.pr_dims_b()
+        let a1 = 1.4
+        let rf = 1.0
+        let ly = dm.y + (dm.x + 0.012) * cos(a1)
+        return (ly - rf * (1.0 - cos(a1))) / sin(a1) + rf * a1 + 120.0
+    }
+
+    pr_backdrop: fn() -> vec4 {
+        let ce = self.pr_cam_e_b()
+        let ct = self.pr_cam_t_b()
+        let f = normalize(ct.xyz - ce.xyz)
+        let r = normalize(vec3(0.0 - f.z, 0.0, f.x))
+        let u = vec3(r.y * f.z - r.z * f.y, r.z * f.x - r.x * f.z, r.x * f.y - r.y * f.x)
+        let da = self.ray(self.pos)
+        let dv = r * (da.x / ce.w) + u * (da.y / ce.w) + f * (0.0 - da.z)
+        let dith = (self.hash1(self.pos.x * 913.7 + self.pos.y * 4171.3 + fract(self.time) * 17.0) - 0.5) / 255.0
+        if dv.y > -0.0001 {
+            return vec4(self.col_bg.xyz + vec3(dith, dith, dith), 1.0)
+        }
+        let dm = self.pr_dims_b()
+        let p = (ce.xyz + dv * ((0.0 - ce.y) / dv.y)) * sqrt((2.0 * dm.x + 0.25) / 3.15)
+        // A long soft pool of light down the sheet's way, the roll's shadow
+        // under it, the posts' feet.
+        let px = p.x * 0.12
+        let pz = (p.z + 6.0) * 0.06
+        let pool = exp(0.0 - (px * px + pz * pz) * 3.0) * 0.07
+        let sx = max(abs(p.x) - dm.z * 0.5, 0.0)
+        let sz = p.z / dm.x
+        let shadow = 1.0 - 0.85 * exp(0.0 - (sx * sx * 5.0 + sz * sz * 1.4))
+        let fx = abs(p.x) - (dm.z * 0.5 + 0.75)
+        let foot = 1.0 - 0.7 * exp(0.0 - (fx * fx + p.z * p.z) * 30.0)
+        let gv = pool * shadow * foot + dith
+        return vec4(self.col_bg.xyz + vec3(gv, gv, gv), 1.0)
+    }
+
+    // ==== CURL FIELD ====
+    // A push: 0..1 over 0..1, fast then easing, with a small overshoot.
+    cf_ease: fn(x: float) -> float {
+        let u = clamp(x, 0.0, 1.0) - 1.0
+        return 1.0 + 2.2 * u * u * u + 1.2 * u * u
+    }
+    // The tape's run in copies at beat x: once a bar a swoosh carries the
+    // next copy round (over `dur` beats, with a small overshoot), and three
+    // small nudges on the other beats bring it exactly one copy on by the
+    // bar's end, so between swooshes every loop holds the line about
+    // centred on its front. `pu` blends it with an even creep of a copy a
+    // bar.
+    cf_run: fn(x: float, pu: float, dur: float) -> float {
+        let eps = 0.04
+        let bar = floor(x * 0.25)
+        let q = x - bar * 4.0
+        let sw = self.cf_ease(q / dur)
+        let nud = self.cf_ease((q - 1.0) / 0.4) + self.cf_ease((q - 2.0) / 0.4) + self.cf_ease((q - 3.0) / 0.4)
+        // The even share creeps on through the hold; the offset centres the
+        // line on the front at the hold's middle (beat 3 of the bar).
+        return bar + (1.0 - pu) * (q + 1.0) * 0.25 + pu * ((1.0 - 3.0 * eps) * sw + eps * nud + eps)
+    }
+    // The band's ink at lx (caps from the line's left end) and ly (caps
+    // down from its middle).
+    cf_ink: fn(lx: float, ly: float, pw: float, kc: float, vw: float, vh: float) -> float {
+        let u = 0.5 + (lx - 0.5 * pw) * kc / vw
+        let v = 0.5 + ly * kc / vh
+        let inside = step(0.0, u) * step(u, 1.0) * step(abs(ly), 0.75)
+        return self.ink(vec2(clamp(u, 0.0, 1.0), clamp(v, 0.0, 1.0))) * inside
+    }
+    // The tape's print at `arc` caps along it and `h` up the band (world
+    // units, 0 at the floor): x the line, y the red triangle in the gap,
+    // z the two printed rules, w the seam. `per` is one copy (caps), `circ`
+    // the whole loop (caps), `ev` a pixel in h.
+    cf_print: fn(arc: float, h: float, per: float, circ: float, pw: float, cap: float, bh: float, kc: float, vw: float, vh: float, ev: float) -> vec4 {
+        let m = arc - per * floor(arc / per)
+        let lx = m - 0.5 * per + 0.5 * pw
+        let ly = (0.5 * bh - h) / cap
+        let ink = self.cf_ink(lx, ly, pw, kc, vw, vh)
+        let tw = clamp(self.fwidth(arc), 0.0001, 0.5)
+        let th = ev / cap
+        // The triangle sits in the middle of the gap, its tip to the left.
+        let ax = if m < 0.5 * per { m } else { m - per }
+        let tri = max(abs(ly) - 0.3 * clamp((ax + 0.27) / 0.54, 0.0, 1.0), max(0.0 - 0.27 - ax, ax - 0.27))
+        let arw = 1.0 - smoothstep(0.0 - max(tw, th), max(tw, th), tri)
+        // A fine rule a little in from each edge.
+        let e = min(h, bh - h)
+        let rule = clamp((0.011 * bh - abs(e - 0.07 * bh)) / ev + 0.5, 0.0, 1.0)
+        // The seam: where the cut end lies over the tape, a hairline across
+        // it between the triangle and the line, a soft shadow after it.
+        let gp = per - pw
+        let ms = arc - circ * floor(arc / circ)
+        let sd = ms - 0.36 * gp
+        let seam = clamp(1.0 - abs(sd) / tw, 0.0, 1.0)
+        let shd = step(0.0, sd) * exp(0.0 - sd / 0.18) * 0.22
+        return vec4(ink, arw, rule, seam + shd)
+    }
+    // Where the point (px, pz) on a loop's outline (centre at 0, flat
+    // front 2a long at z = 1, curled ends of radius 1) lies along its tape,
+    // and the outline's outward normal there: (s, nx, nz). The tape runs
+    // left to right along the front, round the right end, back along the
+    // far side and round the left end.
+    cf_along: fn(px: float, pz: float, a: float) -> vec3 {
+        let ax = abs(px)
+        if ax <= a {
+            if pz >= 0.0 {
+                return vec3(px, 0.0, 1.0)
+            }
+            return vec3(2.0 * a + 3.14159265 - px, 0.0, -1.0)
+        }
+        let ex = ax - a
+        let nn = normalize(vec2(ex, pz) + vec2(0.000001, 0.0))
+        let psi = atan2(ex, pz)
+        if px > 0.0 {
+            return vec3(a + psi, nn.x, nn.y)
+        }
+        return vec3(0.0 - a - psi, 0.0 - nn.x, nn.y)
+    }
+    // A line seen from above, from (ox, oz) (relative to a loop's centre)
+    // along (rx, rz), against the loop's outline: where it enters and
+    // leaves (in the line's own parameter); (big, -big) when it misses
+    // (by more than m: a near miss counts, for the silhouette's edge).
+    cf_cap: fn(ox: float, oz: float, rx: float, rz0: float, a: float, m: float) -> vec2 {
+        let rz = if rz0 < 0.0 { min(rz0, 0.0 - 0.00001) } else { max(rz0, 0.00001) }
+        let big = 100000.0
+        let tP = (1.0 - oz) / rz
+        let tN = (0.0 - 1.0 - oz) / rz
+        let vP = step(abs(ox + rx * tP), a)
+        let vN = step(abs(ox + rx * tN), a)
+        let qa = rx * rx + rz * rz
+        let rxo = ox - a
+        let lxo = ox + a
+        let bR = rx * rxo + rz * oz
+        let bL = rx * lxo + rz * oz
+        let dR = bR * bR - qa * (rxo * rxo + oz * oz - 1.0)
+        let dL = bL * bL - qa * (lxo * lxo + oz * oz - 1.0)
+        let sR = sqrt(max(dR, 0.0))
+        let sL = sqrt(max(dL, 0.0))
+        let tR1 = (0.0 - bR - sR) / qa
+        let tR2 = (0.0 - bR + sR) / qa
+        let tL1 = (0.0 - bL - sL) / qa
+        let tL2 = (0.0 - bL + sL) / qa
+        let nm = qa * (2.0 * m + m * m)
+        let hR = step(0.0 - nm, dR)
+        let hL = step(0.0 - nm, dL)
+        let vR1 = hR * step(a, ox + rx * tR1)
+        let vR2 = hR * step(a, ox + rx * tR2)
+        let vL1 = hL * step(ox + rx * tL1, 0.0 - a)
+        let vL2 = hL * step(ox + rx * tL2, 0.0 - a)
+        let tin = min(min(big + (tP - big) * vP, big + (tN - big) * vN), min(big + (tR1 - big) * vR1, big + (tL1 - big) * vL1))
+        let tout = max(max((tP + big) * vP - big, (tN + big) * vN - big), max((tR2 + big) * vR2 - big, (tL2 + big) * vL2 - big))
+        return vec2(tin, tout)
+    }
+    // How much of the light the loops of the row in front (row j - 1)
+    // and, for a point inside, its own loop keep from the point p on loop
+    // (x, zc): 0 lit .. 1 in shadow. `l3` is toward the light.
+    cf_shadow: fn(p: vec3, l3: vec3, x: float, zc: float, own: float, j: float, dx: float, dz: float, sx: float, a: float, bh: float) -> float {
+        let zo = zc + dz
+        let offo = modf(j - 1.0 + 4096.0, 2.0) * dx * 0.5 + sx
+        let xs = p.x + l3.x / l3.z * (zo - p.z)
+        let io = floor((xs - offo) / dx + 0.5)
+        let xo = io * dx + offo
+        let to = self.cf_cap(p.x - xo, p.z - zo, l3.x, l3.z, a, 0.0)
+        let ye = p.y + l3.y * to.x
+        let so = step(0.0, to.x) * clamp((bh - ye) / (0.04 + 0.1 * max(to.x, 0.0)) + 0.5, 0.0, 1.0)
+        // Inside: the light leaves through the loop's own near wall.
+        let ti = self.cf_cap(p.x - x, p.z - zc, l3.x, l3.z, a, 0.0)
+        let yx = p.y + l3.y * ti.y
+        let si = own * clamp((bh - yx) / (0.04 + 0.1 * max(ti.y, 0.0)) + 0.5, 0.0, 1.0)
+        return max(so, si)
+    }
+    cf_backdrop: fn() -> vec4 {
+        let res = self.k_view.xy
+        let un = min(res.x, res.y)
+        let asp = res.x / max(res.y, 1.0)
+        // This pixel in units of the frame's shorter side, y up, the
+        // frame's middle at 0.
+        let p0 = vec2((self.pos.x - 0.5) * res.x, (0.5 - self.pos.y) * res.y) / un
+        let ex = 0.5 * res.x / un
+        let ey = 0.5 * res.y / un
+        // ---- the camera: dcam from the field's middle, looking down at
+        // th; the shorter side spans tf * dcam there (a tall frame sees
+        // wider). World units are the radius of a loop's curled ends.
+        let th = (24.0 + 32.0 * clamp(self.tilt(), 0.0, 1.0)) * 0.0174533
+        let s = sin(th)
+        let c = cos(th)
+        let dcam = 18.0
+        let tf = mix(0.62, 0.46, smoothstep(0.6, 1.3, asp))
+        let eye = vec3(0.0, dcam * s, dcam * c)
+        let fwd = vec3(0.0, 0.0 - s, 0.0 - c)
+        let upv = vec3(0.0, c, 0.0 - s)
+        let rd = normalize(fwd + vec3(p0.x * tf, 0.0, 0.0) + upv * (p0.y * tf))
+        // A pixel's size at distance t is t * pix.
+        let pix = tf / un
+        let hz = sqrt(rd.x * rd.x + rd.z * rd.z)
+        let down = max(0.0 - rd.y, 0.0005)
+        // ---- a loop: a flat front 2a long between two curled ends of
+        // radius 1, the band bh tall; the tape round it is ln long.
+        let a = 2.1
+        let bh = 0.8
+        let ln = 4.0 * a + 6.2831853
+        // ---- the print: whole copies round the loop, as many as keep one
+        // copy on the front and its curls (at least two), caps about 0.56
+        // of the band (at most 0.7 of it).
+        let size = self.k_text.x
+        let pw = self.k_misc.z / max(size, 0.0001)
+        let vh = 1.6 * size
+        let vw = vh * self.k_pic.x / max(self.k_pic.y, 1.0)
+        let kc = min(0.6 * vh / size, 0.96 * vw / max(self.k_misc.z, 0.001)) * size
+        let g0 = 2.6
+        let n = max(ceil(ln / (2.0 * a + 3.2)), floor(ln / ((pw + g0) * 0.56 * bh) + 0.5))
+        let cap = min(0.7 * bh, ln / (n * (pw + g0)))
+        let per = ln / (n * cap)
+        let circ = ln / cap
+        // ---- the clock: a copy a bar, the swoosh taking `dur` beats.
+        let bt = self.beat
+        let dur = mix(2.0, 0.5, clamp(self.speed(), 0.0, 1.0))
+        // (PUNCH: the family's middle, 0.5, is this form's own 0.85; BEAT
+        // on top.)
+        let pk = clamp(self.punch(), 0.0, 1.0)
+        let pu0 = if pk < 0.5 { pk * 1.7 } else { 0.85 + (pk - 0.5) * 0.3 }
+        let pu = pu0 * self.beat_amt()
+        let since = max(self.time - self.k_view.z, 0.0) * self.bpm / 60.0
+        // ---- the lattice: loops dx apart in a row, rows dz apart, every
+        // other row half a loop over; it glides one diagonal step every 16
+        // beats, toward the camera and to the left.
+        let dx = 2.0 * a + 2.5
+        let dz = 2.5
+        let gl = bt / 16.0
+        let sx = 0.0 - gl * dx * 0.5
+        let sz = gl * dz
+        // The stretch of the ray between the band's top and the floor, and
+        // the rows whose loops can reach it (far to near).
+        let tbot = eye.y / down
+        let ttop = (eye.y - bh) / down
+        let zbot = eye.z + rd.z * tbot
+        let ztop = eye.z + rd.z * ttop
+        let sky = step(0.0, rd.y + 0.0005)
+        let jlo = ceil((sz - ztop - 1.0) / dz)
+        let jhi = floor((sz - zbot + 1.0) / dz)
+        // ---- the light: from the front left, low.
+        let lxz = normalize(vec2(0.0 - 0.55, 0.62))
+        let l3 = normalize(vec3(0.0 - 0.55, 0.55, 0.62))
+        let hv = normalize(l3 - rd)
+        // ---- the floor: black, the faintest pool, darker round the loops.
+        let fp = eye + rd * tbot
+        let pool = 0.07 * exp(0.0 - (fp.x * fp.x * 0.012 + fp.z * fp.z * 0.03)) * (1.0 - sky)
+        let jf = floor((sz - fp.z) / dz + 0.5)
+        let mut fl = 1.0
+        for k in 0..3 {
+            let j = jf + float(k) - 1.0
+            let off = modf(j + 4096.0, 2.0) * dx * 0.5 + sx
+            let i = floor((fp.x - off) / dx + 0.5)
+            let fx = max(abs(fp.x - (i * dx + off)) - a, 0.0)
+            let d = length(vec2(fx, fp.z - (sz - j * dz))) - 1.0
+            let ao = if d < 0.0 { 0.7 } else { 0.75 * exp(0.0 - d / 0.3) }
+            fl = fl * (1.0 - ao)
+        }
+        let mut col = self.col_bg.xyz + vec3(pool, pool, pool) * fl
+        let white = self.col_a.xyz
+        let red = self.col_c.xyz
+        let inkc = self.col_b.xyz
+        // ---- the loops, far to near; in each row the loop the ray is
+        // over at the row's middle and its neighbour on that side, the
+        // farther along the ray first.
+        for k in 0..4 {
+            let j = jhi - float(k)
+            let valid = step(jlo - 0.5, j) * (1.0 - sky)
+            let off = modf(j + 4096.0, 2.0) * dx * 0.5 + sx
+            let zc = sz - j * dz
+            let tcn = (zc - eye.z) / rd.z
+            let xr = eye.x + rd.x * tcn
+            let i0 = floor((xr - off) / dx + 0.5)
+            let side = if xr - off - i0 * dx >= 0.0 { 1.0 } else { -1.0 }
+            let i1 = i0 + side
+            let farfirst = step(0.0, side * rd.x)
+            for m in 0..2 {
+                let fm = float(m)
+                let i = if abs(fm - farfirst) < 0.5 { i1 } else { i0 }
+                let x = i * dx + off
+                let h3 = self.hash1(i * 5.213 + j * 9.731 + 2.29)
+                let isred = step(h3, 0.12)
+                // Where the loop stands in the frame (units of the shorter
+                // side): the wave reaches it from the right, a little later
+                // toward the top.
+                let vl = vec3(x, bh * 0.5, zc) - eye
+                let dv = max(dot(vl, fwd), 0.1)
+                let xs = vl.x / (dv * tf)
+                let ys = dot(vl, upv) / (dv * tf)
+                let dl = clamp((ex - xs) / (2.0 * ex), 0.0, 1.0) * 0.55 + clamp((ys + ey) / (2.0 * ey), 0.0, 1.0) * 0.15
+                // The run of the tape (caps): a copy a bar (whole copies
+                // land centred on the front), a copy more as a new text
+                // comes in.
+                let fresh = self.cf_ease((since - 2.0 * dl) / 2.2)
+                let run = per * (self.cf_run(bt - dl, pu, dur) + fresh + 0.5)
+                // ---- the ray against the loop's outline (seen from above):
+                // how near it passes (for the silhouette's edge), where it
+                // enters (the near wall, outside) and leaves (the far wall,
+                // inside).
+                let ox = eye.x - x
+                let oz = eye.z - zc
+                let xm = ox + rd.x * tcn
+                let ec = vec2(clamp(xm, 0.0 - a, a) - ox, 0.0 - oz)
+                let dn = vec2(rd.x, rd.z) / hz
+                let dmin = abs(ec.x * dn.y - ec.y * dn.x) * step(a, abs(xm))
+                let sidec = clamp((1.0 - dmin) / (tcn * pix) + 0.5, 0.0, 1.0) * valid
+                let tt = self.cf_cap(ox, oz, rd.x, rd.z, a, 2.0 * tcn * pix)
+                let t1 = clamp(tt.x, 0.0, tbot + 50.0)
+                let t2 = clamp(tt.y, 0.0, tbot + 50.0)
+                // The far rows sink into the dark.
+                let fog = clamp(exp(0.0 - (tcn - dcam * 0.85) * 0.09), 0.0, 1.0) * (1.0 - smoothstep(dcam * 2.2, dcam * 3.0, tcn))
+                // ---- the far wall, seen from inside
+                let p2 = eye + rd * t2
+                let y2 = p2.y
+                let ev2 = t2 * pix / max(hz, 0.4)
+                let covb = clamp(y2 / ev2 + 0.5, 0.0, 1.0) * clamp((bh - y2) / ev2 + 0.5, 0.0, 1.0) * sidec
+                let al2 = self.cf_along(p2.x - x, p2.z - zc, a)
+                let arcb = al2.x / cap + run
+                let prb = self.cf_print(arcb, y2, per, circ, pw, cap, bh, kc, vw, vh, ev2)
+                let shb = self.cf_shadow(p2, l3, x, zc, 1.0, j, dx, dz, sx, a, bh)
+                let difb = max(0.0 - (lxz.x * al2.y + lxz.y * al2.z), 0.0) * (1.0 - 0.85 * shb)
+                let aob = 0.5 + 0.5 * smoothstep(0.0, bh, y2)
+                let litb = (0.06 + 0.42 * difb) * aob
+                let backw = white * (0.85 * litb)
+                let backr = red * (0.18 + 0.6 * difb) * aob
+                let mut bcol = backw.mix(backr, isred)
+                bcol = bcol * (1.0 - 0.2 * clamp(prb.x + prb.y * 0.6, 0.0, 1.0)) * (1.0 - 0.3 * clamp(prb.w, 0.0, 1.0))
+                let rimb = clamp(1.0 - abs(y2 - bh) / ev2, 0.0, 1.0)
+                bcol = bcol.mix(white * 0.5, rimb * 0.7)
+                col = col.mix(bcol * fog, covb)
+                // ---- the near wall, outside
+                let p1 = eye + rd * t1
+                let y1 = p1.y
+                let ev1 = t1 * pix / max(hz, 0.4)
+                let covf = clamp(y1 / ev1 + 0.5, 0.0, 1.0) * clamp((bh - y1) / ev1 + 0.5, 0.0, 1.0) * sidec
+                let al1 = self.cf_along(p1.x - x, p1.z - zc, a)
+                let arcf = al1.x / cap + run
+                let prf = self.cf_print(arcf, y1, per, circ, pw, cap, bh, kc, vw, vh, ev1)
+                let shf = self.cf_shadow(p1, l3, x, zc, 0.0, j, dx, dz, sx, a, bh)
+                let dif = max(lxz.x * al1.y + lxz.y * al1.z, 0.0) * (1.0 - 0.8 * shf)
+                let spec = pow(max(al1.y * hv.x + al1.z * hv.z, 0.0), 40.0) * (1.0 - shf)
+                let aof = 1.0 - 0.45 * exp(0.0 - max(y1, 0.0) / (0.12 * bh))
+                let lit = (0.14 + 0.86 * dif) * aof
+                // White tape: black print, a red triangle, black rules.
+                let pap = white * (0.94 * lit)
+                let fw = pap.mix(inkc, prf.x).mix(red * (0.45 + 0.55 * lit), prf.y).mix(inkc, prf.z * 0.85)
+                // Red tape: white print, a black triangle, white rules.
+                let papr = red * (0.18 + 0.82 * dif) * aof
+                let fr = papr.mix(white * (0.3 + 0.7 * lit), prf.x).mix(inkc, prf.y).mix(white * (0.25 + 0.6 * lit), prf.z * 0.7)
+                let mut fcol = fw.mix(fr, isred)
+                fcol = fcol * (1.0 - 0.45 * clamp(prf.w, 0.0, 1.0)) + vec3(1.0, 1.0, 1.0) * (0.12 * spec)
+                let rimf = clamp(1.0 - abs(y1 - bh) / ev1, 0.0, 1.0)
+                fcol = fcol.mix(white * 0.8, rimf * 0.5)
+                col = col.mix(fcol * fog, covf)
+            }
+        }
+        return vec4(col, 1.0)
+    }
+
+    // ==== the hooks ====
+    surface: fn(uv: vec2) -> vec3 {
+        let fm = floor(clamp(self.p.x, 0.0, 0.9999) * 9.0)
+        if fm > 1.5 && fm < 2.5 {
+            return self.cr_surface(uv)
+        }
+        if fm > 3.5 && fm < 4.5 {
+            return self.ct_surface(uv)
+        }
+        if fm > 4.5 && fm < 5.5 {
+            return self.rc_surface(uv)
+        }
+        if fm > 5.5 && fm < 6.5 {
+            return self.sr_surface(uv)
+        }
+        if fm > 6.5 && fm < 7.5 {
+            return self.pr_surface(uv)
+        }
+        return self.tr_surface(uv)
+    }
+    look: fn() -> vec4 {
+        let fm = floor(clamp(self.p.x, 0.0, 0.9999) * 9.0)
+        // STRIP PILE, TAPE STREAM and CURL FIELD: the glyphs into the band.
+        if fm > 0.5 && fm < 1.5 {
+            return vec4(1.0, 1.0, 1.0, self.color.w)
+        }
+        if fm > 2.5 && fm < 3.5 {
+            return vec4(1.0, 1.0, 1.0, self.color.w)
+        }
+        if fm > 7.5 {
+            return vec4(1.0, 1.0, 1.0, self.color.w)
+        }
+        // The glyphs into the strip picture: white.
+        if self.face < 5.5 {
+            if fm > 3.5 && fm < 4.5 {
+                return vec4(1.0, 1.0, 1.0, self.color.w)
+            }
+            return vec4(1.0, 1.0, 1.0, 1.0)
+        }
+        // CONE RIBBON's rule edge (a screen derivative, so out here in
+        // uniform control flow); TAPE ROLL's body comes last.
+        let ew = self.fwidth(self.luv.y) * 1.2
+        if fm > 1.5 && fm < 2.5 {
+            return self.cr_look(ew)
+        }
+        if fm > 3.5 && fm < 4.5 {
+            return self.ct_look()
+        }
+        if fm > 4.5 && fm < 5.5 {
+            return self.rc_look()
+        }
+        if fm > 5.5 && fm < 6.5 {
+            return self.sr_look()
+        }
+        if fm > 6.5 && fm < 7.5 {
+            return self.pr_look()
+        }
+        return self.tr_look()
+    }
+    backdrop: fn() -> vec4 {
+        let fm = floor(clamp(self.p.x, 0.0, 0.9999) * 9.0)
+        if fm < 0.5 {
+            return self.tr_backdrop()
+        }
+        if fm < 1.5 {
+            return self.sp_backdrop()
+        }
+        if fm < 2.5 {
+            return self.cr_backdrop()
+        }
+        if fm < 3.5 {
+            return self.ts_backdrop()
+        }
+        if fm < 4.5 {
+            return self.ct_backdrop()
+        }
+        if fm < 5.5 {
+            return self.rc_backdrop()
+        }
+        if fm < 6.5 {
+            return self.sr_backdrop()
+        }
+        if fm < 7.5 {
+            return self.pr_backdrop()
+        }
+        // CURL FIELD last (its derivatives and hashes after the others
+        // return).
+        return self.cf_backdrop()
+    }
+}

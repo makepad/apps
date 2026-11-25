@@ -1,0 +1,415 @@
+// survival_hud — the parts of a survival round (game.survival + game.survivor):
+// the hotbar, the vitals and their warnings, the compass with the round's
+// fires, beds and graves, the clock with the weather and the date, the wallet,
+// the prompt for the use key, the build readout while a hammer is out, the
+// toasts for everything the round says, and the bag panel (Tab / I) with the
+// crafting list.
+//
+//   use mod.libs.survival_hud.*
+//   survival_hud({vitals: true, compass: true})
+//   survival_hud({currency: "PETALS", clock12: true, title: "POCKETS", stations: false})
+//
+// opts: vitals (true: the gauges and their warnings, and the bag's Eat),
+// currency (a name: the wallet, and the bag's Sell; "" none), compass (true:
+// the heading strip with the round's places), clock12 (true: a 12-hour clock),
+// title (the bag's heading), stations (true: each recipe names its station).
+// Returns the parts by name; each builder below returns one HudPart, so a game
+// can register its own in place of any.
+//
+// Everything binds the survival kit's fields and events by reference
+// (survival.wallet, survival.ev.gain, ...): the parts follow the survivor of
+// the pane they are in, and nothing runs per tick. An on_render reads its
+// rows before its first ui call: a ui call pauses the render, and the rest
+// may run outside the pane's turn. The bag's cards and the
+// crafting list render from survival.slot(i) / survival.recipe(k) when their
+// rows change; their buttons call the bag's verbs (game.survival_hold, move,
+// use, sell, give, craft, scroll), which act for the pane's player.
+// Shared library: edit here and every game that uses it follows.
+
+let BAG_SLOTS = 32
+let HOTBAR_SLOTS = 8
+// Recipes shown at once; < > page through the rest.
+let RECIPE_CARDS = 8
+let SLOT_WIDTH = 132.0
+
+// ── the hotbar ───────────────────────────────────────────────────────────
+
+// A slot's text into table `t` (the `ui` of its on_render): the item and how
+// many (one shows no count).
+fn slot_row(t, r) {
+    t.clear()
+    if r == nil { return }
+    if r.count > 1 { t.row(r.title, r.count) } else { t.row(r.title, "") }
+}
+
+// A hotbar slot is narrow: the item over its count.
+fn hot_row(t, r) {
+    t.clear()
+    if r == nil { return }
+    t.row(r.title)
+    if r.count > 1 { t.row("×" + r.count) } else { t.row("") }
+}
+
+fn hot_card(i) {
+    return HudCard{flow: Down gap: hud.Space.Xs pad: hud.Space.S
+        on_click: || { game.survival_select(i) }
+        HudCaption{text: "" + (i + 1)}
+        HudTable{bind: survival.hotbar zebra: false step: hud.Step.Caption
+            on_render: || {
+                let r = survival.slot(i)
+                hot_row(ui, r)
+                if r != nil && r.active { ui.mark(0) }
+            }
+        }
+    }
+}
+
+// Eight slots along the bottom middle: 1-8 or the wheel hold one (the view's
+// keys), a click on a slot too. Wider than the bottom dock's share of a pane,
+// so it is laid over the whole pane, centred at the bottom. Out of the way
+// while the bag is open.
+fn survival_hotbar_part() {
+    let cards = []
+    for i in 0..HOTBAR_SLOTS { cards.push(hot_card(i)) }
+    return HudPart{dock: hud.Dock.Full priority: 2 unless: survival.bag_open align: Align{x: 0.5 y: 1.0}
+        HudPanel{variant: hud.PanelVariant.Bare pad: hud.Space.M
+            HudMenu{columns: 8.0 cell_width: 90.0 keys: false pad_input: false, ..cards}}}
+}
+
+// ── vitals ───────────────────────────────────────────────────────────────
+
+fn vital(icon, tone, field, low) {
+    return HudPanel{variant: hud.PanelVariant.Bare flow: Right gap: hud.Space.S align: Align{x: 0.0 y: 0.5}
+        HudIcon{icon: icon tone: tone}
+        HudMeter{bind: field tone: tone low: low length: 220.0}}
+}
+
+// Health, stamina, hunger and warmth, each an icon over a gauge.
+fn survival_vitals_part() {
+    return HudPart{dock: hud.Dock.BottomLeft priority: 80
+        HudPanel{gap: hud.Space.S
+            vital(hud.IconName.Heart, hud.Tone.Good, health.frac, 0.25)
+            vital(hud.IconName.Boot, hud.Tone.Warn, survival.stamina_frac, 0.2)
+            vital(hud.IconName.Fish, hud.Tone.Accent, survival.hunger_frac, 0.2)
+            vital(hud.IconName.Flame, hud.Tone.Warn, survival.warmth_frac, 0.2)
+        }}
+}
+
+// One word while its field holds: FREEZING, STARVING, WINDED, WARM, SHELTERED.
+fn survival_state_part(field, word, tone, priority) {
+    return HudPart{dock: hud.Dock.BottomLeft priority: priority when: field
+        HudPanel{variant: hud.PanelVariant.Bare
+            HudText{text: word step: hud.Step.Label tone: tone caps: true}}}
+}
+
+// ── clock, wallet, compass ───────────────────────────────────────────────
+
+// Time of day and the weather word; the date (DAY n, or the calendar's) under.
+fn survival_clock_part(twelve) {
+    let time = HudText{bind: survival.time step: hud.Step.Hero}
+    if twelve {
+        time = HudPanel{variant: hud.PanelVariant.Bare flow: Right gap: hud.Space.Xs align: Align{x: 1.0 y: 1.0}
+            HudText{bind: survival.time12 step: hud.Step.Hero}
+            HudText{bind: survival.ampm step: hud.Step.Label tone: hud.Tone.Muted}}
+    }
+    return HudPart{dock: hud.Dock.TopRight priority: 70
+        HudPanel{align: Align{x: 1.0 y: 0.0}
+            HudPanel{variant: hud.PanelVariant.Bare flow: Right gap: hud.Space.M align: Align{x: 1.0 y: 0.5}
+                clock := time
+                HudText{bind: survival.weather step: hud.Step.Label tone: hud.Tone.Muted}}
+            HudText{bind: survival.date step: hud.Step.Label}}}
+}
+
+// The wallet, under the clock.
+fn survival_wallet_part(currency) {
+    return HudPart{dock: hud.Dock.TopRight priority: 60
+        HudPanel{variant: hud.PanelVariant.Bare flow: Right gap: hud.Space.S align: Align{x: 1.0 y: 0.5}
+            HudIcon{icon: hud.IconName.Coin tone: hud.Tone.Warn}
+            HudNumber{bind: survival.wallet step: hud.Step.Value}
+            HudCaption{text: currency}}}
+}
+
+// The heading strip along the top, with the round's fires, beds and your
+// graves on it.
+fn survival_compass_part() {
+    return HudPart{dock: hud.Dock.Top priority: 40
+        HudCompass{bind: map.heading marks: survival.markers length: 560.0}}
+}
+
+// ── what the round says ──────────────────────────────────────────────────
+
+// Bottom right: what you gained, made, handed over and ate; sales and money;
+// refusals; the game's own toasts.
+fn survival_toasts_part() {
+    return HudPart{dock: hud.Dock.BottomRight priority: 60
+        HudPanel{variant: hud.PanelVariant.Bare gap: hud.Space.Xs align: Align{x: 1.0 y: 1.0}
+            HudToasts{on: [survival.ev.gain, survival.ev.craft] rows: 3.0 length: 360.0 tone: hud.Tone.Good}
+            HudToasts{on: [survival.ev.give, survival.ev.eat, survival.ev.sell] rows: 2.0 length: 360.0 tone: hud.Tone.Accent}
+            HudToasts{on: survival.ev.pay rows: 2.0 length: 360.0 tone: hud.Tone.Warn format: hud.NumFormat.Signed}
+            HudToasts{on: survival.ev.refuse rows: 2.0 length: 360.0 tone: hud.Tone.Bad}
+            HudToasts{on: hud.ev.toast rows: 3.0 length: 360.0}}}
+}
+
+// Top middle: your grave, sleep and waking again; a new day for everyone.
+fn survival_notices_part() {
+    return HudPart{dock: hud.Dock.Top priority: 35
+        HudPanel{variant: hud.PanelVariant.Bare gap: hud.Space.Xs align: Align{x: 0.5 y: 0.0}
+            HudToasts{on: survival.ev.dawn of: hud.EventOf.Any rows: 1.0 length: 520.0 tone: hud.Tone.Accent}
+            HudToasts{on: [survival.ev.grave, survival.ev.sleep, survival.ev.respawn] rows: 2.0 length: 640.0 tone: hud.Tone.Warn step: hud.Step.Label}}}
+}
+
+// What the use key would do (E  OPEN DOOR, E  PICK WOOD, ...), under the aim.
+fn survival_prompt_part() {
+    return HudPart{dock: hud.Dock.Center priority: 30 unless: survival.bag_open
+        HudText{bind: survival.prompt step: hud.Step.Value}}
+}
+
+// ── building ─────────────────────────────────────────────────────────────
+
+// "wood 4/10 · stone 2/5"
+fn cost_text(list) {
+    let out = ""
+    for c in list {
+        if out != "" { out = out + " · " }
+        out = out + c.title + " " + c.have + "/" + c.need
+    }
+    return out
+}
+
+// While a hammer is out: the pieces (the wheel walks them), what the chosen one
+// costs, how well it would stand, the placement note and the keys.
+fn survival_build_part() {
+    return HudPart{dock: hud.Dock.Right priority: 60 when: survival.building unless: survival.bag_open
+        HudPanel{gap: hud.Space.S
+            HudCaption{text: "Build"}
+            HudTable{bind: survival.items watch: survival.piece width: 340.0 weights: [2, 3] zebra: false
+                on_render: || {
+                    let pieces = survival.pieces()
+                    ui.clear()
+                    let sel = 0
+                    for p in pieces { if p.selected { sel = p.piece } }
+                    // Six around the chosen one.
+                    let from = sel - 2
+                    if from > pieces.len() - 6 { from = pieces.len() - 6 }
+                    if from < 0 { from = 0 }
+                    let k = 0
+                    for p in pieces {
+                        if p.piece >= from && p.piece < from + 6 {
+                            ui.row(p.title, cost_text(p.cost))
+                            if p.selected { ui.mark(k) }
+                            k = k + 1
+                        }
+                    }
+                }
+            }
+            HudPanel{variant: hud.PanelVariant.Bare flow: Right gap: hud.Space.S align: Align{x: 0.0 y: 0.5}
+                HudCaption{text: "Support"}
+                HudMeter{bind: survival.support tone: hud.Tone.Good low: 0.3 length: 180.0}}
+            HudText{bind: survival.build_note step: hud.Step.Label tone: hud.Tone.Warn caps: true}
+            HudCaption{text: "LMB place · K rotate · J remove"}
+            HudCaption{text: "Wheel: piece · Esc: put away"}
+        }}
+}
+
+// ── the bag ──────────────────────────────────────────────────────────────
+
+// The stack a button acts on: the one picked up, else the slot last pointed at.
+fn bag_target(p) {
+    if p.held >= 0 { return p.held }
+    if p.cursor < BAG_SLOTS { return p.cursor }
+    return -1
+}
+
+// A slot chosen (click, Enter, the pad's A): pick its stack up, put a held one
+// down there (moving, merging or swapping), or put it back.
+fn bag_pick(i) {
+    let p = survival.panel()
+    game.survival_cursor(i)
+    if p.held < 0 {
+        let r = survival.slot(i)
+        if r != nil && r.item >= 0 { game.survival_hold(i) }
+    } else if p.held == i {
+        game.survival_hold(nil)
+    } else {
+        game.survival_move(p.held, i)
+    }
+}
+
+fn bag_card(i) {
+    // The hotbar's slots carry their key's number.
+    let number = if i < HOTBAR_SLOTS { HudCaption{text: "" + (i + 1)} } else { HudPanel{variant: hud.PanelVariant.Bare} }
+    return HudCard{flow: Down gap: hud.Space.Xs pad: hud.Space.S
+        on_click: || { bag_pick(i) }
+        key := number
+        HudTable{bind: survival.bag watch: survival.held zebra: false weights: [3, 1]
+            on_render: || {
+                let r = survival.slot(i)
+                slot_row(ui, r)
+                if r != nil && r.held { ui.mark(0) }
+            }
+        }
+    }
+}
+
+// A button acting on the bag's target stack, pressable while `when` holds.
+fn bag_button(label, when, act) {
+    return HudButton{text: label when: when on_click: || {
+        let p = survival.panel()
+        let s = bag_target(p)
+        if s >= 0 { act(s) }
+    }}
+}
+
+// Eat one; the last one eaten puts nothing back in the hand.
+fn bag_eat(s) {
+    let r = survival.slot(s)
+    game.survival_use(s)
+    if r != nil && r.count <= 1 { game.survival_hold(nil) }
+}
+
+// A cell that only keeps the grid's columns.
+fn bag_gap() {
+    return HudCard{disabled: true variant: hud.PanelVariant.Bare}
+}
+
+// One recipe of the page: what it makes (and its price), then each input as
+// have/need; lit when it can be made here and now. A click crafts it.
+fn recipe_card(k, stations) {
+    return HudCard{flow: Down gap: hud.Space.Xs pad: hud.Space.S
+        on_click: || {
+            let p = survival.panel()
+            let r = survival.recipe(p.scroll + k)
+            if r != nil {
+                game.survival_cursor(BAG_SLOTS + p.scroll + k)
+                game.survival_craft(r.recipe)
+            }
+        }
+        HudTable{bind: survival.recipes watch: [survival.scroll, survival.bag, survival.wallet] zebra: false weights: [3, 1]
+            on_render: || {
+                let r = survival.recipe(survival.panel().scroll + k)
+                ui.clear()
+                if r == nil { return }
+                let title = if r.count > 1 { r.title + " ×" + r.count } else { r.title }
+                if r.price > 0 { ui.row(title, r.price) } else { ui.row(title, "") }
+                if r.can_craft { ui.mark(0) }
+            }
+        }
+        HudTable{bind: survival.recipes watch: [survival.scroll, survival.bag] zebra: false weights: [3, 2] step: hud.Step.Caption
+            on_render: || {
+                let r = survival.recipe(survival.panel().scroll + k)
+                ui.clear()
+                if r == nil { return }
+                for c in r.inputs { ui.row(c.title, "" + c.have + "/" + c.need) }
+                if stations && r.station != "" { ui.row("at " + r.station, "") }
+            }
+        }
+    }
+}
+
+// The page's place in the list: 1-8 / 17.
+fn recipe_page() {
+    return HudCard{disabled: true flow: Down pad: hud.Space.S
+        HudTable{bind: survival.recipes watch: survival.scroll zebra: false step: hud.Step.Caption
+            on_render: || {
+                let p = survival.panel()
+                ui.clear()
+                if p.recipes == 0 { ui.row("None here") return }
+                let last = p.scroll + RECIPE_CARDS
+                if last > p.recipes { last = p.recipes }
+                ui.row("" + (p.scroll + 1) + "-" + last + " / " + p.recipes)
+            }
+        }
+    }
+}
+
+fn recipe_step(by) {
+    let p = survival.panel()
+    let to = p.scroll + by * RECIPE_CARDS
+    if to < 0 { to = 0 }
+    if to < p.recipes { game.survival_scroll(to) }
+}
+
+// What is picked up (or pointed at): its name, how many, and what it sells for.
+fn bag_info(currency) {
+    return HudTable{bind: survival.bag watch: [survival.held, survival.cursor] width: 520.0 weights: [3, 1, 2] zebra: false
+        on_render: || {
+            let p = survival.panel()
+            let s = bag_target(p)
+            let r = if s >= 0 { survival.slot(s) } else { nil }
+            ui.clear()
+            if r == nil || r.item < 0 { ui.row("Pick a stack: click it") return }
+            let what = if p.held >= 0 { "Moving " + r.title } else { r.title }
+            let sell = if currency != "" && r.value > 0 { "sells " + r.sell } else { "" }
+            ui.row(what, r.count, sell)
+            if p.held >= 0 { ui.mark(0) }
+        }
+    }
+}
+
+// The bag (Tab / I): 32 slots, the hotbar first; Eat, Sell (at a shop), Give
+// (a friend close by), Put back and Close act on the stack picked up (else the
+// slot last chosen); under them the crafting list, a page at a time (the
+// wheel scrolls it). One menu for the pointer and the pad; the keyboard keeps
+// walking (WASD and Space are play), Tab or Esc, B or a click beside it close.
+fn survival_bag_part(opts) {
+    let currency = opts.currency ?? ""
+    let items = []
+    for i in 0..BAG_SLOTS { items.push(bag_card(i)) }
+    let buttons = []
+    if opts.vitals ?? false { buttons.push(bag_button("Eat", nil, |s| { bag_eat(s) })) }
+    if currency != "" { buttons.push(bag_button("Sell", survival.sell_near, |s| { game.survival_sell(s) game.survival_hold(nil) })) }
+    buttons.push(bag_button("Give", survival.friend_near, |s| { game.survival_give(s) game.survival_hold(nil) }))
+    buttons.push(HudButton{text: "Put back" on_click: || { game.survival_hold(nil) }})
+    buttons.push(HudButton{text: "Close" on_click: || { game.survival_bag(false) }})
+    for g in buttons.len()..5 { buttons.push(bag_gap()) }
+    for b in buttons { items.push(b) }
+    items.push(HudButton{text: "<" on_click: || { recipe_step(-1) }})
+    items.push(recipe_page())
+    items.push(HudButton{text: ">" on_click: || { recipe_step(1) }})
+    let stations = opts.stations ?? true
+    for k in 0..RECIPE_CARDS { items.push(recipe_card(k, stations)) }
+    let title = opts.title ?? "Bag"
+    let head = HudPanel{variant: hud.PanelVariant.Bare flow: Right gap: hud.Space.L align: Align{x: 0.0 y: 0.5}
+        HudText{text: title step: hud.Step.Hero caps: true}
+        info := bag_info(currency)}
+    return HudPart{dock: hud.Dock.Full priority: 90 when: survival.bag_open align: Align{x: 0.5 y: 0.5}
+        HudPanel{flow: Down gap: hud.Space.M
+            top := head
+            HudMenu{columns: 8.0 cell_width: SLOT_WIDTH keys: false on_back: || { game.survival_bag(false) }, ..items}
+            HudCaption{text: "Tab close · click: pick up, put down · wheel: recipes · G give to a friend"}
+        }}
+}
+
+// ── everything, one line ─────────────────────────────────────────────────
+
+fn survival_hud(opts) {
+    if opts == nil { opts = {} }
+    let out = {}
+    out.hotbar = survival_hotbar_part()
+    out.clock = survival_clock_part(opts.clock12 ?? false)
+    out.toasts = survival_toasts_part()
+    out.notices = survival_notices_part()
+    out.prompt = survival_prompt_part()
+    out.build = survival_build_part()
+    out.bag = survival_bag_part(opts)
+    for p in [out.hotbar, out.clock, out.toasts, out.notices, out.prompt, out.build, out.bag] { game.hud_part(p) }
+    if opts.vitals ?? false {
+        out.vitals = survival_vitals_part()
+        game.hud_part(out.vitals)
+        game.hud_part(survival_state_part(survival.freezing, "Freezing", hud.Tone.Bad, 79))
+        game.hud_part(survival_state_part(survival.starving, "Starving", hud.Tone.Bad, 78))
+        game.hud_part(survival_state_part(survival.winded, "Winded", hud.Tone.Warn, 77))
+        game.hud_part(survival_state_part(survival.near_fire, "Warm", hud.Tone.Good, 76))
+        game.hud_part(survival_state_part(survival.sheltered, "Sheltered", hud.Tone.Good, 75))
+    }
+    if opts.compass ?? false {
+        out.compass = survival_compass_part()
+        game.hud_part(out.compass)
+    }
+    let currency = opts.currency ?? ""
+    if currency != "" {
+        out.wallet = survival_wallet_part(currency)
+        game.hud_part(out.wallet)
+    }
+    return out
+}

@@ -1,0 +1,86 @@
+// Ported from https://github.com/gl-transitions/gl-transitions (transitions/WaterDrop.glsl) by Paweł Płóciennik, MIT licence.
+// Original notice, kept as written: "Author: Paweł Płóciennik", "License: MIT".
+//
+// WATER DROP — a drop lands in the middle of deck A and its rings spread
+// outward, rippling the picture inside a disc that grows with the fader,
+// while deck B fades in. AMPLITUDE is the original's `amplitude` (ring
+// frequency, 0..60 across the knob, resting at mid = 30), SPEED its
+// `speed` (0..60, resting at mid = 30). DEPTH sets how hard the rings
+// bend the picture: 0 they are gone (a plain fade), the resting middle
+// the original's, 1 twice as deep. AIM moves where the drop lands along
+// the middle line, from the left third (0) through the centre (the
+// resting middle) to the right third (1). RIM lights the leading ring as
+// it spreads (0 = none, the stock). All three are gone at both ends of
+// the fader.
+//
+// Port notes (the same in every gl-transitions port): GL's uv runs
+// bottom-up and ours top-down, so the hook works on a flipped y and the
+// gl_from / gl_to helpers flip it back when they sample; `progress` is
+// the fader `t`; the from/to textures are deck A and B.
+//
+// The gl-transitions licence, which this port carries with it:
+//
+//   MIT License
+//
+//   Copyright (c) 2017-present gl-transitions contributors
+//
+//   Permission is hereby granted, free of charge, to any person obtaining
+//   a copy of this software and associated documentation files (the
+//   "Software"), to deal in the Software without restriction, including
+//   without limitation the rights to use, copy, modify, merge, publish,
+//   distribute, sublicense, and/or sell copies of the Software, and to
+//   permit persons to whom the Software is furnished to do so, subject to
+//   the following conditions:
+//
+//   The above copyright notice and this permission notice shall be
+//   included in all copies or substantial portions of the Software.
+//
+//   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+//   EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+//   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+//   NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+//   LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+//   OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+//   WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+{
+    name: "Water Drop"
+    engine: "transition"
+    dials: [
+        {name: "AMPLITUDE", bind: "p0", default: 0.5},
+        {name: "SPEED", bind: "p1", default: 0.5},
+        {name: "DEPTH", bind: "p4", default: 0.5},
+        {name: "AIM", bind: "p5", default: 0.5},
+        {name: "RIM", bind: "p6", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            // DEPTH, AIM and RIM: the drop worked out again from terms of
+            // its own, only while one of them is off its rest and the fader
+            // is between the ends, so the stock drop below stands as it is
+            // and both end frames are the stock's.
+            if (abs(self.user_b.x - 0.5) + abs(self.user_b.y - 0.5) + self.user_b.z) * t * (1.0 - t) > 0.0 {
+                let pp = vec2(uv.x, 1.0 - uv.y)
+                let cz = vec2(0.5 + (self.user_b.y - 0.5) * 0.66, 0.5)
+                let dv = pp - cz
+                let dl = length(dv)
+                let mut qd = pp
+                if dl <= t {
+                    qd = pp + dv * sin(dl * mix(0.0, 60.0, self.user.x) - t * mix(0.0, 60.0, self.user.y)) * 2.0 * self.user_b.x
+                }
+                let col = self.gl_from(qd).mix(self.gl_to(pp), t)
+                let rg = self.user_b.z * 0.8 * sin(3.14159265 * t) * exp(0.0 - (dl - t) * (dl - t) * 2000.0)
+                return vec4(col.xyz + (vec3(1.0, 1.0, 1.0) - col.xyz) * rg, 1.0)
+            }
+            let p = vec2(uv.x, 1.0 - uv.y)
+            let amplitude = mix(0.0, 60.0, self.user.x)
+            let speed = mix(0.0, 60.0, self.user.y)
+            let dir = p - vec2(0.5, 0.5)
+            let dist = length(dir)
+            let mut q = p
+            if dist <= t {
+                q = p + dir * sin(dist * amplitude - t * speed)
+            }
+            return self.gl_from(q).mix(self.gl_to(p), t)
+        }
+    }
+}

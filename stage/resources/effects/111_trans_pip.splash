@@ -1,0 +1,86 @@
+// PICTURE-IN-PICTURE — deck B inset over deck A.
+// The fader FLIES IT IN: at 0 no inset, at full it sits there; mid-ride
+// it scales in — which makes it a click-autofade-friendly entrance too.
+// Dials, in order: SIZE scales the inset. POSITION walks it through the four
+// corners (0 = top-left, sweep clockwise). FRAME is the width of the
+// hairline border (mid-knob = the stock hairline, 0 = none). SPIN turns
+// the inset as it flies in, up to a whole turn that slows as it lands
+// square at the fader's end (0 = no turn). DIM darkens deck A around the inset as it
+// comes in, so the window stands out (0 = A as it is). SHADOW drops a
+// soft shadow down and to the right of the inset (0 = none). ROUND
+// rounds the inset's corners (0 = square).
+{
+    name: "PiP"
+    engine: "transition"
+    // Overlay semantics: ridden to the fader's end the key STAYS fully
+    // applied (the composite is the destination) — never a snap to
+    // plain B. Zero only at the A end.
+    engage: "ramp"
+    dials: [
+        {name: "SIZE", bind: "p0", default: 0.4},
+        {name: "POSITION", bind: "p1", default: 0.9},
+        {name: "FRAME", bind: "p2", default: 0.5},
+        {name: "SPIN", bind: "p4", default: 0.0},
+        {name: "DIM", bind: "p5", default: 0.0},
+        {name: "SHADOW", bind: "p6", default: 0.0},
+        {name: "ROUND", bind: "p7", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            let a = self.deck_a(uv)
+            let size = (0.2 + self.user.x * 0.4) * t
+            // Corner tour: 0 TL, 0.25 TR, 0.5 BR, 0.75 BL.
+            let q = self.user.y * 4.0
+            let cx = mix(0.02, 0.98 - size, clamp(q, 0.0, 1.0) * step(q, 2.0) + step(2.0, q) * (1.0 - clamp(q - 2.0, 0.0, 1.0)))
+            let cy = mix(0.03, 0.97 - size, clamp(q - 1.0, 0.0, 1.0) * step(q, 3.0) + step(3.0, q) * (1.0 - clamp(q - 3.0, 0.0, 1.0)))
+            let local = vec2((uv.x - cx) / max(size, 0.001), (uv.y - cy) / max(size, 0.001))
+            let inside = step(0.0, local.x) * step(local.x, 1.0) * step(0.0, local.y) * step(local.y, 1.0)
+            let b = self.deck_b(local)
+            // A hairline border so the inset reads as a WINDOW; FRAME
+            // scales its width (mid-knob = the stock hairline, 0 = none).
+            let edge = min(min(local.x, 1.0 - local.x), min(local.y, 1.0 - local.y))
+            let border = step(edge, 0.02 * (self.user.z * 2.0)) * inside
+            let c = a.mix(b, inside * step(0.001, t))
+            let mut o = c.mix(vec4(1.0, 1.0, 1.0, 1.0), border * 0.7)
+            // SPIN, DIM, SHADOW and ROUND: a second inset, worked out only
+            // when one of them is up and from terms of its own, so the
+            // compiler leaves the stock inset above as it is. The window
+            // is a rounded box measured in screen proportion (the height
+            // of the inset is 1), turned about its own centre.
+            if self.user_b.x + self.user_b.y + self.user_b.z + self.user_b.w > 0.0 {
+                let asp = self.aspect()
+                let on = step(0.001, t)
+                let s = max(size, 0.001)
+                let ang = self.user_b.x * (1.0 - t) * (1.0 - t) * 6.2831853
+                let cs = cos(ang)
+                let sn = sin(ang)
+                let dx = (uv.x - cx - 0.5 * size) * asp / s
+                let dy = (uv.y - cy - 0.5 * size) / s
+                let px = cs * dx + sn * dy
+                let py = cs * dy - sn * dx
+                let hx = 0.5 * asp
+                let rad = self.user_b.w * 0.35
+                let ex = abs(px) - hx + rad
+                let ey = abs(py) - 0.5 + rad
+                let sd = length(vec2(max(ex, 0.0), max(ey, 0.0))) + min(max(ex, ey), 0.0) - rad
+                let win = (1.0 - step(0.0, sd)) * on
+                // The shadow: the same box, offset and blurred.
+                let fx = abs(px - 0.12) - hx + rad
+                let fy = abs(py - 0.16) - 0.5 + rad
+                let fd = length(vec2(max(fx, 0.0), max(fy, 0.0))) + min(max(fx, fy), 0.0) - rad
+                let shade = (1.0 - smoothstep(-0.05, 0.3, fd)) * self.user_b.z * 0.85 * on
+                let back = a.xyz * (1.0 - self.user_b.y * 0.8 * t) * (1.0 - shade)
+                let lx = px / asp + 0.5
+                let ly = py + 0.5
+                let pic = self.deck_b(vec2(lx, ly)).xyz
+                // The border as the stock draws it (a share of the inset's
+                // width and height), following the corner where it rounds.
+                let e2 = min(min(min(lx, 1.0 - lx), min(ly, 1.0 - ly)), 0.0 - sd)
+                let rim = step(e2, 0.02 * (self.user.z * 2.0)) * win
+                let mixed = back + (pic - back) * win
+                o = vec4(mixed + (vec3(1.0, 1.0, 1.0) - mixed) * (rim * 0.7), 1.0)
+            }
+            return o
+        }
+    }
+}

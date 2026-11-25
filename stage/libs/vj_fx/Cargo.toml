@@ -1,0 +1,69 @@
+[package]
+name = "makepad-stage-vj-fx"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Private Stage VJ effects library extracted from the donor console"
+
+[lib]
+name = "makepad_stage_vj_fx"
+
+[features]
+default = ["catalog"]
+# The store's effect categories for the bundled library
+# (`seed::preset_category`, makepad-asset-data's `effect_doc` rule). A host
+# that only plays effects (Music, Motion's KineticText) turns it off.
+catalog = ["dep:makepad-asset-data"]
+
+[dependencies]
+makepad-script-compute-sched = { path = "../../../../../platform/script/compute_sched" }
+makepad-widgets = { path = "../../../../../widgets", default-features = false }
+makepad-asset-data = { path = "../../../../apps/engine/asset/data", optional = true }
+# The fx vertex stream every engine writes.
+makepad-geom3d = { path = "../../../../../libs/geom3d" }
+# RSS/Atom feed titles (`text_feed::rss_titles`).
+makepad-html = { path = "../../../../../libs/html" }
+makepad-live-id = { path = "../../../../../libs/live_id" }
+# The wall clock and date text sources: the host's local time.
+makepad-civil-time = { path = "../../../../../libs/civil_time" }
+# Kinetic type: `engine: "kinetic"` documents and `input0: "text"` draw on
+# the kinetic kits (kinetic_host.rs).
+makepad-kinetic-type-live = { path = "../../../engine/kinetic_type" }
+makepad-kinetic-kits = { path = "../../../engine/kinetic_kits" }
+# The shared Splash stdlib (knob, rot2, luma, palette, sd_*, …) documents'
+# shaders call; kernels import the same text (SPLASH-TOKENS.md §5).
+makepad-script-compute = { path = "../../../../../platform/script/compute", features = ["vm"] }
+makepad-tween-script = { path = "../../../../../libs/tween/script" }
+# The render graph: an effect's post (glow, trails, warps, the display
+# transform) is Splash passes it runs (effects/graph_post.rs).
+makepad-render-graph = { path = "../../../../../libs/render_graph" }
+# The audio-reactive input (the sound as a texture and signals) and the
+# music bed the tools play when there is no music.
+makepad-audio-reactive = { path = "../../../../../libs/audio_reactive" }
+# The kernel pool the kits' geometry kernels run on (engine_kit.rs).
+makepad-render-kernels = { path = "../../../../../libs/render_kernels" }
+# Hairlines a kit draws over its mesh (engine_kit.rs `lines:`).
+makepad-render-lines = { path = "../../../../../libs/render_lines" }
+# No depth crate: the depth-map engine's model runs on a worker its host
+# names (effects/depth_host.rs `set_depth_worker`; Stage's `localai`), so the
+# slices that carry this library carry no depth model.
+
+[dev-dependencies]
+# The colours-used tool writes its captures as JPEG (COLORS_USED_SHOTS),
+# with or without the catalog feature.
+jpeg-encoder = { path = "../../../../../libs/jpeg-encoder", version = "0.6.1" }
+# The tool's pixel captures for the parity gate (COLORS_USED_PIXELS /
+# COLORS_USED_COMPARE), compressed.
+makepad-lz4 = { path = "../../../../../libs/lz4" }
+# The gallery's WIPE row picks a wipe in a combobox with typed search (the
+# widgets' `pickers` family). Here and not on the dependency above, so the
+# library itself builds without the family.
+makepad-widgets = { path = "../../../../../widgets", default-features = false, features = ["pickers"] }
+
+# Files this crate reads outside its directory, for the commercial app slices
+# (see the repository README): the bundled effect presets and text sources
+# (include_str! in effects/seed.rs, colors_used.rs, text_sources.rs; the
+# examples and tests read the presets directory).
+[package.metadata.commercial]
+include = ["../../resources/effects", "../../resources/text"]

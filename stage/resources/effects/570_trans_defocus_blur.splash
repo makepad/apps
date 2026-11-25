@@ -1,0 +1,141 @@
+// Ported from https://github.com/gl-transitions/gl-transitions (transitions/DefocusBlur.glsl) by Sergey Kosarevsky, MIT licence.
+// Original notice, kept as written: "Author: Sergey Kosarevsky",
+// "License: MIT", "Ported from
+// https://gist.github.com/corporateshark/b9f8e5675c647e615419", "12-tap
+// Poisson disk", "https://github.com/spite/Wagner/blob/master/fragment-
+// shaders/poisson-disc-blur-fs.glsl".
+//
+// DEFOCUS BLUR — both decks go out of focus together while they cross-
+// fade: the lens racks to its softest at mid-fade and back to sharp as
+// deck B lands, so the change hides in the blur. BLUR is the original's
+// `blurSize`, the Poisson disc radius at mid-fade, 0..0.08 of the frame
+// across the knob, resting on 0.25 (the original 0.02). ZOOM slides
+// the taps along the rays from the middle of the frame, so the blur
+// streaks outward like a zoom pull, longest at the edges (0 = a round
+// disc, the stock). DOUBLE splits the lens into two half-discs pushed
+// apart sideways, a double image (0 = one). TILT keeps a sharp band
+// across the middle and doubles the blur toward the top and bottom, a
+// tilt-shift (0 = even). FLARE lifts the picture toward a warm white as
+// the lens racks open (0 = none). All four swell toward mid-fade and are
+// gone at both ends of the fader.
+//
+// Port notes (the same in every gl-transitions port): GL's uv runs
+// bottom-up and ours top-down, so the hook works on a flipped y and the
+// gl_from / gl_to helpers flip it back when they sample; `progress` is
+// the fader `t`; the from/to textures are deck A and B. Both decks
+// sample the same 13 taps (26 texture reads); the dialled lens takes the
+// same 13 taps, each sampling both decks.
+//
+// The gl-transitions licence, which this port carries with it:
+//
+//   MIT License
+//
+//   Copyright (c) 2017-present gl-transitions contributors
+//
+//   Permission is hereby granted, free of charge, to any person obtaining
+//   a copy of this software and associated documentation files (the
+//   "Software"), to deal in the Software without restriction, including
+//   without limitation the rights to use, copy, modify, merge, publish,
+//   distribute, sublicense, and/or sell copies of the Software, and to
+//   permit persons to whom the Software is furnished to do so, subject to
+//   the following conditions:
+//
+//   The above copyright notice and this permission notice shall be
+//   included in all copies or substantial portions of the Software.
+//
+//   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+//   EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+//   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+//   NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+//   LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+//   OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+//   WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+{
+    name: "Defocus Blur"
+    engine: "transition"
+    dials: [
+        {name: "BLUR", bind: "p0", default: 0.25},
+        {name: "ZOOM", bind: "p4", default: 0.0},
+        {name: "DOUBLE", bind: "p5", default: 0.0},
+        {name: "TILT", bind: "p6", default: 0.0},
+        {name: "FLARE", bind: "p7", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        // The original's 12-tap Poisson disc plus the centre, averaged.
+        blur_a: fn(p: vec2, d: float) -> vec4 {
+            let mut c = self.gl_from(p)
+            c = c + self.gl_from(p + vec2(0.0 - 0.326, 0.0 - 0.406) * d)
+            c = c + self.gl_from(p + vec2(0.0 - 0.840, 0.0 - 0.074) * d)
+            c = c + self.gl_from(p + vec2(0.0 - 0.696, 0.457) * d)
+            c = c + self.gl_from(p + vec2(0.0 - 0.203, 0.621) * d)
+            c = c + self.gl_from(p + vec2(0.962, 0.0 - 0.195) * d)
+            c = c + self.gl_from(p + vec2(0.473, 0.0 - 0.480) * d)
+            c = c + self.gl_from(p + vec2(0.519, 0.767) * d)
+            c = c + self.gl_from(p + vec2(0.185, 0.0 - 0.893) * d)
+            c = c + self.gl_from(p + vec2(0.507, 0.064) * d)
+            c = c + self.gl_from(p + vec2(0.896, 0.412) * d)
+            c = c + self.gl_from(p + vec2(0.0 - 0.322, 0.0 - 0.933) * d)
+            c = c + self.gl_from(p + vec2(0.0 - 0.792, 0.0 - 0.598) * d)
+            return c / 13.0
+        }
+        blur_b: fn(p: vec2, d: float) -> vec4 {
+            let mut c = self.gl_to(p)
+            c = c + self.gl_to(p + vec2(0.0 - 0.326, 0.0 - 0.406) * d)
+            c = c + self.gl_to(p + vec2(0.0 - 0.840, 0.0 - 0.074) * d)
+            c = c + self.gl_to(p + vec2(0.0 - 0.696, 0.457) * d)
+            c = c + self.gl_to(p + vec2(0.0 - 0.203, 0.621) * d)
+            c = c + self.gl_to(p + vec2(0.962, 0.0 - 0.195) * d)
+            c = c + self.gl_to(p + vec2(0.473, 0.0 - 0.480) * d)
+            c = c + self.gl_to(p + vec2(0.519, 0.767) * d)
+            c = c + self.gl_to(p + vec2(0.185, 0.0 - 0.893) * d)
+            c = c + self.gl_to(p + vec2(0.507, 0.064) * d)
+            c = c + self.gl_to(p + vec2(0.896, 0.412) * d)
+            c = c + self.gl_to(p + vec2(0.0 - 0.322, 0.0 - 0.933) * d)
+            c = c + self.gl_to(p + vec2(0.0 - 0.792, 0.0 - 0.598) * d)
+            return c / 13.0
+        }
+        // The dialled lens: one tap at disc offset v, both decks
+        // crossfaded; z slides it along the ray from the centre, o shifts
+        // it sideways (half the taps each way).
+        tap: fn(p: vec2, v: vec2, d: float, z: float, o: vec2, t: float) -> vec4 {
+            let q = p + v * d + (p - vec2(0.5, 0.5)) * (v.x * z) + o
+            return self.gl_from(q).mix(self.gl_to(q), t)
+        }
+        lens: fn(p: vec2, d: float, z: float, o: vec2, t: float) -> vec4 {
+            let n = vec2(0.0, 0.0) - o
+            let mut c = self.tap(p, vec2(0.0, 0.0), d, z, o, t)
+            c = c + self.tap(p, vec2(0.0 - 0.326, 0.0 - 0.406), d, z, n, t)
+            c = c + self.tap(p, vec2(0.0 - 0.840, 0.0 - 0.074), d, z, o, t)
+            c = c + self.tap(p, vec2(0.0 - 0.696, 0.457), d, z, n, t)
+            c = c + self.tap(p, vec2(0.0 - 0.203, 0.621), d, z, o, t)
+            c = c + self.tap(p, vec2(0.962, 0.0 - 0.195), d, z, n, t)
+            c = c + self.tap(p, vec2(0.473, 0.0 - 0.480), d, z, o, t)
+            c = c + self.tap(p, vec2(0.519, 0.767), d, z, n, t)
+            c = c + self.tap(p, vec2(0.185, 0.0 - 0.893), d, z, o, t)
+            c = c + self.tap(p, vec2(0.507, 0.064), d, z, n, t)
+            c = c + self.tap(p, vec2(0.896, 0.412), d, z, o, t)
+            c = c + self.tap(p, vec2(0.0 - 0.322, 0.0 - 0.933), d, z, n, t)
+            c = c + self.tap(p, vec2(0.0 - 0.792, 0.0 - 0.598), d, z, o, t)
+            return c / 13.0
+        }
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            let p = vec2(uv.x, 1.0 - uv.y)
+            // ZOOM, DOUBLE, TILT and FLARE: the lens worked out again from
+            // terms of its own, only while one of them is up and the fader
+            // is between the ends, so the stock lens below stands as it is
+            // and both end frames are the stock's.
+            if (self.user_b.x + self.user_b.y + self.user_b.z + self.user_b.w) * t * (1.0 - t) > 0.0 {
+                let bell = 1.0 - abs(2.0 * t - 1.0)
+                let band = mix(1.0, abs(uv.y - 0.5) * 4.0, self.user_b.z)
+                let c = self.lens(p, mix(0.0, 0.08, self.user.x) * bell * band, self.user_b.x * 0.2 * bell, vec2(self.user_b.y * 0.035 * bell, 0.0), t)
+                let lift = self.user_b.w * 0.4 * bell
+                return vec4(1.0, 1.0, 1.0, 1.0) - (vec4(1.0, 1.0, 1.0, 1.0) - c) * (vec4(1.0, 1.0, 1.0, 1.0) - vec4(lift, lift * 0.85, lift * 0.6, 0.0))
+            }
+            // BLUR: the disc radius at mid-fade, 0..0.08 over the knob.
+            let blur = mix(0.0, 0.08, self.user.x)
+            // Up to full blur at mid-fade, back to sharp at the end.
+            let d = blur * (1.0 - abs(2.0 * t - 1.0))
+            return self.blur_a(p, d).mix(self.blur_b(p, d), t)
+        }
+    }
+}

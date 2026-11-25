@@ -1,0 +1,124 @@
+// Ported from https://github.com/gl-transitions/gl-transitions (transitions/StarWipe.glsl) by Ben Lucas, MIT licence.
+// Original notice, kept as written: "Author: Ben Lucas", "License: MIT".
+//
+// STAR WIPE — deck B opens through a five-point star that grows out of
+// the middle of deck A, its outline traced by a thin white border that
+// runs just ahead of it. BORDER is the border's thickness (0..0.05 of
+// the frame height across the knob, resting on the original's 0.01 at
+// 0.2); ROTATE turns the star (the original's `star_rotation`, 0..1 is
+// one fifth of a turn, which brings the star back on itself; resting on
+// 0.75). The border colour stays the original's white and the star
+// stays centred. The dials after those two are this port's own: POINTS
+// sets how many points the star has, three to eight, resting on the
+// original's five (ROTATE's travel is then one point's share of a turn).
+// SHARP thins the points to spikes (0) or fattens them toward a polygon
+// (1), resting on the original's slope at 0.5. SPIN turns the star while
+// it grows, up to a full turn over the throw (0 = still). A fatter or
+// fewer-pointed star is grown a little further, so t = 1 is still all
+// deck B.
+//
+// Port notes (the same in every gl-transitions port): GL's uv runs
+// bottom-up and ours top-down, so the shape is built on a flipped y;
+// `progress` is the fader `t`; the from/to textures are deck A and B.
+// The original drew the star in uv space, stretched on a wide frame;
+// here x is scaled by `self.aspect()` so the star keeps its points, and
+// its radius is scaled by max(1, 0.45 * aspect) so it still covers the
+// far corners at t = 1 on frames up to 21:9 and beyond (1:1 and 16:9
+// keep the original's radius exactly).
+//
+// The gl-transitions licence, which this port carries with it:
+//
+//   MIT License
+//
+//   Copyright (c) 2017-present gl-transitions contributors
+//
+//   Permission is hereby granted, free of charge, to any person obtaining
+//   a copy of this software and associated documentation files (the
+//   "Software"), to deal in the Software without restriction, including
+//   without limitation the rights to use, copy, modify, merge, publish,
+//   distribute, sublicense, and/or sell copies of the Software, and to
+//   permit persons to whom the Software is furnished to do so, subject to
+//   the following conditions:
+//
+//   The above copyright notice and this permission notice shall be
+//   included in all copies or substantial portions of the Software.
+//
+//   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+//   EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+//   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+//   NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+//   LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+//   OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+//   WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+{
+    name: "Star Wipe"
+    engine: "transition"
+    dials: [
+        {name: "BORDER", bind: "p0", default: 0.2},
+        {name: "ROTATE", bind: "p1", default: 0.75},
+        {name: "POINTS", bind: "p2", default: 0.4},
+        {name: "SHARP", bind: "p4", default: 0.5},
+        {name: "SPIN", bind: "p5", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        rot: fn(v: vec2, a: float) -> vec2 {
+            let c = cos(a)
+            let s = sin(a)
+            return vec2(c * v.x - s * v.y, s * v.x + c * v.y)
+        }
+        // 1 inside the star of `radius` (a negative radius is nowhere).
+        // Each point is folded into its own arm's sector, and the arm is
+        // the wedge |y| < radius + 0.3 x.
+        in_star: fn(p: vec2, radius: float) -> float {
+            let sa = 1.2566370614359172
+            let uc = self.rot(vec2((p.x - 0.5) * self.aspect(), p.y - 0.5), self.user.y * sa)
+            let theta = atan2(uc.y, uc.x) + 3.141592653589793
+            let ur = self.rot(uc, 0.0 - sa * (floor(theta / sa) + 0.5))
+            if ur.y > 0.0 {
+                return 1.0 - step(radius + ur.x * 0.3, ur.y)
+            }
+            return 1.0 - step(ur.y, 0.0 - radius - ur.x * 0.3)
+        }
+        // The same star with its sector `sa`, arm slope and turn given:
+        // inside when |y| < radius + slope x in the arm's own frame.
+        in_star_n: fn(p: vec2, radius: float, sa: float, slope: float, ang: float) -> float {
+            let uc = self.rot(vec2((p.x - 0.5) * self.aspect(), p.y - 0.5), ang)
+            let theta = atan2(uc.y, uc.x) + 3.141592653589793
+            let ur = self.rot(uc, 0.0 - sa * (floor(theta / sa) + 0.5))
+            return 1.0 - step(radius + ur.x * slope, abs(ur.y))
+        }
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            let p = vec2(uv.x, 1.0 - uv.y)
+            let border = self.user.x * 0.05
+            // The star starts a border's width inside nothing and ends a
+            // border's width past the frame, so both ends are clean.
+            let r = ((2.0 * border + 1.0) * t - border) * max(1.0, 0.45 * self.aspect())
+            // POINTS, SHARP and SPIN: a second star, worked out only when
+            // one of them is off its rest and from terms of its own, so the
+            // compiler leaves the original below as it is. The star grows by
+            // however much nearer the middle its inner corners sit than the
+            // original's, so t = 1 still covers the frame.
+            let n = floor(3.5 + self.user.z * 5.0)
+            if abs(n - 5.0) + abs(self.user_b.x - 0.5) + self.user_b.y > 0.0 {
+                let sa = 6.2831853 / n
+                let slope = 0.3 * pow(3.3, self.user_b.x * 2.0 - 1.0)
+                let grow = max(1.0, (sin(sa * 0.5) + slope * cos(sa * 0.5)) / 0.83049)
+                let ang = self.user.y * sa + self.user_b.y * 6.2831853 * clamp(t, 0.0, 1.0)
+                if self.in_star_n(p, r * grow, sa, slope, ang) > 0.5 {
+                    return self.deck_b(uv)
+                }
+                if self.in_star_n(p, (r + border) * grow, sa, slope, ang) > 0.5 {
+                    return vec4(1.0, 1.0, 1.0, 1.0)
+                }
+                return self.deck_a(uv)
+            }
+            if self.in_star(p, r) > 0.5 {
+                return self.deck_b(uv)
+            }
+            if self.in_star(p, r + border) > 0.5 {
+                return vec4(1.0, 1.0, 1.0, 1.0)
+            }
+            return self.deck_a(uv)
+        }
+    }
+}

@@ -1,0 +1,26 @@
+// KALEIDOSCOPE — a word the singer has already sung, folded into a type
+// mandala: the plane is cut into mirrored wedges round the centre, the
+// word tiles each wedge, the whole figure turns one wedge a bar and pumps
+// in and out with the music, every wedge in its own hue. The word swaps
+// on every beat for another one from the song, and the wedge count
+// steps up bar by bar.
+//
+// Drawn by the kinetic kit `367_kaleido_letters` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "Kaleidoscope"
+    engine: "kinetic"
+    kit: "367_kaleido_letters"
+    category: "generative"
+    seed: 34
+    text_source: "lyrics_words"
+    text: "MANDALA"
+    case: "upper"
+    pick: "random_line"
+    pick_beats: 1
+    color_bg: #x04020a
+    color_a: #xff4fa8
+    color_b: #x3fd0ff
+    color_c: #xfff4e0
+}

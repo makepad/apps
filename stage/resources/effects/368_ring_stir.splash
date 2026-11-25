@@ -1,0 +1,26 @@
+// RING STIR — a sung word laid across nested rings, and every beat a
+// spoon goes through it: each ring twists, springs back past centre and
+// settles, the inner ones first and the outer ones a moment later, so
+// the word swirls like liquid and pulls itself straight again before the
+// next beat. The bass sets how hard it is stirred; the kick jolts only
+// the outermost ring.
+//
+// Drawn by the kinetic kit `368_ring_stir` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "Ring Stir"
+    engine: "kinetic"
+    kit: "368_ring_stir"
+    category: "generative"
+    seed: 35
+    text_source: "lyrics_words"
+    text: "STIR"
+    case: "upper"
+    pick: "random_line"
+    pick_beats: 4
+    color_bg: #x05070a
+    color_a: #x2de0c0
+    color_b: #x0d2230
+    color_c: #xf6fff8
+}

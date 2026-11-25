@@ -1,0 +1,498 @@
+// L-SYSTEM: a rewriting program grown into a tube plant, entirely as
+// kernels. The document carries the program as text (`axiom` + `rules`,
+// "S=REPLACEMENT"): `table` finds each symbol's rule, `derive` rewrites the
+// whole string once per iteration (one element per symbol, emitting its
+// replacement: the string is compacted in order), `turtle` walks it (one
+// element per symbol, in order, the turtle and its branch stack in `st`)
+// and emits a segment per F/G, and `mesh` sweeps each segment into a tube
+// (one element per segment and ring copy). Alphabet: F G draw forward, f
+// move, + - yaw, & ^ pitch, / \ roll, [ ] push / pop a branch, ! shrink
+// the radius, ' advance the hue; any other symbol only rewrites.
+//
+// The shader, DrawVjFxMesh, is the mesh family's (grass and metaballs use
+// it too): vertex channels id = branch depth, aux = arc length 0..1 (the
+// growth front and the wind lever), normal = radial, uv = (around, branch
+// hash), r0 = hue, r1 = tube radius (centre = pos - normal * r1).
+mod.draw.DrawVjFxMesh = mod.draw.DrawVjFxBase{
+    backface_culling: false
+    alpha_blend: false
+    depth_write: true
+
+    v_color: varying(vec4f)
+    v_normal: varying(vec3f)
+    v_world: varying(vec3f)
+    v_scr: varying(vec4f)
+
+    // Document hook: extra displacement, world units.
+    fx_displace: fn(pos: vec3, normal: vec3, attr: vec4) -> vec3 {
+        return vec3(0.0, 0.0, 0.0)
+    }
+
+    // Document hook: the look. `t` = the engine's color parameter (arc
+    // from root for l-systems, height for metaballs), `attr` the raw
+    // channels (depth/dominant-blob, arc/height, hue, radius).
+    fx_color: fn(t: float, attr: vec4, normal: vec3, wpos: vec3) -> vec4 {
+        let base = self.col_a.mix(self.col_b, clamp(attr.z, 0.0, 1.0))
+        let tip = self.col_c * (clamp(t, 0.0, 1.0) * 0.35)
+        let flash = self.col_c * (self.time_beat.w * 0.5)
+        return vec4(base.xyz + tip.xyz + flash.xyz, 1.0)
+    }
+
+    vertex: fn() {
+        // A negative radius marks a BUD (a branch end's blossom); the look
+        // sees its size as the radius.
+        let bud = step(self.geom.geom_tail_pad_1, 0.0)
+        let attr = vec4(
+            self.geom.geom_id,
+            self.geom.geom_pad,
+            self.geom.geom_tail_pad_0,
+            abs(self.geom.geom_tail_pad_1)
+        )
+        let depth = attr.x
+        let arc = attr.y
+        let branch = self.geom.geom_uv.y
+        // Growth: the front (anim.z) sweeps outward along arc length;
+        // unborn tube collapses onto its centerline.
+        // Growth floor 0.12: the unborn skeleton stays faintly present,
+        // so a growth loop never shows an empty frame (VJ dead-air law).
+        let center = self.geom.geom_pos - self.geom.geom_normal * attr.w
+        // A bud opens once the front has passed its branch end, and
+        // swells on the beat.
+        let g = mix(clamp((self.anim.z - arc) * 9.0, 0.12, 1.0), clamp((self.anim.z - arc) * 6.0, 0.0, 1.0) * (1.0 + 0.6 * self.time_beat.w), bud)
+        let grown = center + self.geom.geom_normal * (attr.w * g)
+        // Wind: a smooth spatial field sampled at the REST position —
+        // continuous across every joint — with amplitude growing along
+        // the arc (trunk still, tips travel). This is the whole trick.
+        let wf = self.time_beat.x * self.anim.y
+        let bend = self.anim.x * arc * arc * 1.4
+        let wind = vec3(
+            sin(wf + center.y * 0.35 + center.x * 0.20),
+            sin(wf * 0.63 + center.y * 0.27 + 2.1) * 0.3,
+            cos(wf * 0.81 + center.z * 0.33 + center.y * 0.21)
+        ) * bend
+        // Flutter: per-branch phase, tiny amplitude, grows with depth.
+        let flutter = sin(wf * 3.1 + branch * 41.0) * depth * 0.012 * self.anim.x
+        // Twist around Y by height + beat pulse breathing.
+        let tw = self.anim.w * grown.y * 0.35
+        let cs = cos(tw)
+        let sn = sin(tw)
+        let twisted = vec3(
+            grown.x * cs - grown.z * sn,
+            grown.y,
+            grown.x * sn + grown.z * cs
+        )
+        let scale = 1.0 + self.time_beat.w * 0.14
+        let mut pos = twisted * scale + wind + vec3(flutter, 0.0, flutter * 0.7)
+        pos = pos + self.fx_displace(pos, self.geom.geom_normal, attr)
+
+        let world = self.draw_list.view_transform * vec4(pos.x, pos.y, pos.z, 1.0)
+        self.v_world = world.xyz
+        self.v_normal = self.geom.geom_normal
+        let grow_dim = 0.20 + 0.80 * g
+        let look = self.fx_color(arc, attr, self.geom.geom_normal, world.xyz)
+        // Buds glow: the look's colour lifted toward col_c, HDR.
+        let c = vec4(mix(look.xyz, look.xyz * 1.25 + self.col_c.xyz * (0.25 + 0.55 * self.time_beat.w), bud), look.w)
+        // CONTENT COUPLING — the video PAINTED ON THE PLANT. Always
+        // sampled at the REST position, so wind moves the picture with
+        // the geometry instead of smearing it. Two projections, chosen
+        // by the engine on shape.x:
+        //
+        //   0 = FIELD (grass): world xz over the meadow half-extent
+        //       (shape.y) — the clip lies on the ground the blades
+        //       stand in, so the field reads it back as you look
+        //       across it.
+        //   2 = FRONT (l-system): world x over the plant half-extent
+        //       (shape.y) and world y over its HEIGHT (shape.z) — a
+        //       slide projector aimed at the plant. The first pass
+        //       used xz here too, which for a tall thin tree sampled
+        //       one pinhole of the frame and read as a mood, never a
+        //       picture.
+        //
+        // Trunks keep a little of their own colour (arc-weighted), the
+        // tips take the clip. fog.z is host-pre-gated to 0 without real
+        // content: the standalone look stays classic.
+        let mut crgb = c.xyz
+        let cmix = self.has_content * self.fog.z
+        if cmix > 0.001 && abs(self.shape.x - 1.0) > 0.5 {
+            let ext = max(self.shape.y, 0.5)
+            let mut cuv = vec2(twisted.x, twisted.z) / (ext * 2.0) + vec2(0.5, 0.5)
+            if self.shape.x > 1.5 {
+                let hgt = max(self.shape.z, 0.5)
+                cuv = vec2(twisted.x / (ext * 2.0) + 0.5, 1.0 - twisted.y / hgt)
+            }
+            let texel = self.tex0.sample_nearest(
+                clamp(cuv, vec2(0.0, 0.0), vec2(1.0, 1.0)),
+                0.0
+            )
+            let tipness = 0.30 + 0.70 * smoothstep(0.04, 0.45, arc)
+            crgb = mix(crgb, texel.xyz * 1.45, clamp(cmix * 1.35, 0.0, 1.0) * tipness)
+        }
+        // THE GROWTH FRONT: while the sweep is on its way, the tips it is
+        // reaching burn bright (HDR: past 1 for the glow kits).
+        let front = exp(0.0 - pow((self.anim.z - arc) * 14.0, 2.0)) * step(self.anim.z, 1.02) * step(0.02, self.anim.z)
+        crgb = crgb + self.col_c.xyz * (front * 2.2)
+        self.v_color = vec4(crgb * grow_dim, c.w)
+        let view_pos = self.draw_pass.camera_view * world
+        self.vertex_pos = self.draw_pass.camera_projection * view_pos
+        self.v_scr = self.vertex_pos
+        return self.vertex_pos
+    }
+
+    pixel: fn() {
+        let n = normalize(self.v_normal)
+        let cam = self.draw_pass.camera_inv * vec4(0.0, 0.0, 0.0, 1.0)
+        let cam_pos = cam.xyz / max(cam.w, 0.0001)
+        let view_dir = normalize(cam_pos - self.v_world)
+        // Emissive core + rim so the silhouette glows against black; a key
+        // light with light through the thin parts from behind.
+        let rim = pow(1.0 - abs(dot(n, view_dir)), 2.0)
+        let key_dir = normalize(vec3(0.4, 0.8, 0.35))
+        let facing = dot(n, key_dir)
+        let lit = 0.42 + 0.48 * abs(facing) + 0.22 * max(0.0 - facing, 0.0)
+        let d = length(self.v_world - cam_pos)
+        let fog = exp(0.0 - d * self.fog.x)
+        // CONTENT COUPLING, refraction mode (shape.x 1 — metaballs):
+        // the blob surface refracts the live input0 like glass —
+        // screen-space uv bent by the surface normal, strongest face-on
+        // (the rims keep their stock glow, so the silhouette reads).
+        let mut body = self.v_color.xyz * (lit * self.fog.y)
+        let cmix = self.has_content * self.fog.z
+        if cmix > 0.001 && self.shape.x > 0.5 {
+            let ndc = self.v_scr.xy / max(self.v_scr.w, 0.0001)
+            let suv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5)
+            let bent = clamp(
+                suv + vec2(n.x, 0.0 - n.y) * 0.14,
+                vec2(0.0, 0.0),
+                vec2(1.0, 1.0)
+            )
+            let texel = self.tex0.sample(bent)
+            let glass = texel.xyz * ((0.45 + 0.95 * lit) * self.fog.y)
+            body = mix(body, glass, clamp(cmix * 1.2, 0.0, 1.0) * (1.0 - rim * 0.45))
+        }
+        let glow = body + self.col_c.xyz * rim * 0.55
+        // Metaballs (shape.x 1) are glossy: a hot specular off the key
+        // light, HDR so it blooms.
+        let gloss = 1.0 - clamp(abs(self.shape.x - 1.0) * 2.0, 0.0, 1.0)
+        let refl = n * (2.0 * dot(n, view_dir)) - view_dir
+        let spec = pow(max(dot(refl, key_dir), 0.0), 40.0) * 2.6 * gloss
+        let shine = glow + (self.col_c.xyz + vec3(0.6, 0.6, 0.6)) * spec
+        let final_rgb = shine.mix(self.col_bg.xyz, 1.0 - fog)
+        return vec4(final_rgb, 1.0)
+    }
+}
+
+{
+    engine: "lsystem"
+    aliases: ["lsys"]
+    shader: "DrawVjFxMesh"
+    backdrop: 0.45
+    texts: {axiom: "X" rules: ["X=F[+X][-X]FX", "F=FF"]}
+
+    start: Kernel{
+        count: fn() { axiom_records }
+        axiom: input(u32)
+        cur: output(u32)
+        element: fn(i) {
+            cur[i] = axiom[i]
+        }
+    }
+
+    // Per symbol code 0..127: where its replacement starts in `rules` and
+    // how long it is (0: no rule). A line is `S=REPLACEMENT`, spaces around
+    // the symbol and the `=` allowed.
+    table: Kernel{
+        count: 128
+        rules: input(u32)
+        rules_len: param(0, 0, 65536)
+        rule: output(vec2)
+        element: fn(i) {
+            let n = int(rules_len)
+            let state: int = 0
+            let sym: int = 0
+            let at = -1.0
+            let len = 0.0
+            for k in 0..4096 {
+                if k < n {
+                    let c = int(rules[k])
+                    if c == 10 {
+                        state = 0
+                    } elif state == 0 {
+                        if c != 32 {
+                            sym = c
+                            state = 1
+                        }
+                    } elif state == 1 {
+                        if c == 61 {
+                            state = 2
+                        } elif c != 32 {
+                            state = 4
+                        }
+                    } elif state == 2 {
+                        if c != 32 {
+                            state = 3
+                            if sym == i && at < 0.0 {
+                                at = float(k)
+                                len = 1.0
+                            }
+                        }
+                    } elif state == 3 {
+                        if sym == i && at >= 0.0 && float(k) == at + len {
+                            len = len + 1.0
+                        }
+                    }
+                }
+            }
+            rule[i] = if at >= 0.0 { vec2(at, len) } else { vec2(0.0, 0.0) }
+        }
+    }
+
+    // One generation per repeat; the last generation within `budget`
+    // symbols stays.
+    derive: Kernel{
+        count: fn() { cur_records }
+        repeat: fn() { iterations }
+        swap: [@cur, @next]
+        limit: fn() { budget }
+        iterations: param(5, 1, 12)
+        budget: param(60000, 100, 60000)
+        cur: input(u32)
+        rules: input(u32)
+        rule: input(vec2)
+        next: emit_buffer(1, 96)
+        element: fn(i) {
+            let c = int(cur[i])
+            // G draws like F and rewrites by F's rule; the turtle's own
+            // symbols never rewrite.
+            let key = if c == 71 { 70 } else { c }
+            let op = c == 43 || c == 45 || c == 38 || c == 94 || c == 47 || c == 92 || c == 91 || c == 93 || c == 33 || c == 39
+            let r = rule[key % 128]
+            if key < 128 && r.y > 0.0 && !op {
+                let s = int(r.x)
+                let n = int(r.y)
+                for k in 0..96 {
+                    if k < n {
+                        emit(next, rules[s + k])
+                    }
+                }
+            } else {
+                emit(next, cur[i])
+            }
+        }
+    }
+
+    // The turtle: one element per symbol, in order (it writes the shared
+    // state, so it runs on one thread). st[0] is the turtle, st[1 + d] the
+    // branch stack.
+    turtle: Kernel{
+        count: fn() { cur_records + 2 }
+        angle: param(25.7, -360, 360)
+        angle_jitter: param(0, 0, 180)
+        step: param(0.16, 0.0001, 100)
+        radius: param(0.045, 0.00001, 100)
+        radius_decay: param(0.82, 0.01, 4)
+        cur: input(u32)
+        Turtle: record({pos: vec3(0.0) h: vec3(0.0) l: vec3(0.0) u: vec3(0.0) radius: 0.0 depth: 0.0 hue: 0.0 arc: 0.0 branch: 0.0 sp: 0.0 branches: 0.0 max_arc: 0.0})
+        Seg: record({a: vec3(0.0) b: vec3(0.0) l: vec3(0.0) u: vec3(0.0) radius: 0.0 depth: 0.0 hue: 0.0 arc0: 0.0 arc1: 0.0 branch: 0.0})
+        Bud: record({pos: vec3(0.0) h: vec3(0.0) l: vec3(0.0) depth: 0.0 hue: 0.0 arc: 0.0 branch: 0.0})
+        st: output(@Turtle)
+        seg: emit_buffer(@Seg, 1)
+        bud: emit_buffer(@Bud, 1)
+        element: fn(i) {
+            let n = count - 2
+            if i == 0 {
+                let t0 = Turtle{}
+                t0.h = vec3(0.0, 1.0, 0.0)
+                t0.l = vec3(1.0, 0.0, 0.0)
+                t0.u = vec3(0.0, 0.0, 1.0)
+                t0.radius = radius
+                st[0] = t0
+            }
+            if i < n {
+                let t = st[0]
+                let c = int(cur[i])
+                let a = (angle + (rand01(seed, i, 0) * 2.0 - 1.0) * angle_jitter) * 0.017453292
+                let cs = cos(a)
+                let sn = sin(a)
+                if c == 70 || c == 71 {
+                    let e = t.pos + t.h * step
+                    let s = Seg{}
+                    s.a = t.pos
+                    s.b = e
+                    s.l = t.l
+                    s.u = t.u
+                    s.radius = t.radius
+                    s.depth = t.depth
+                    s.hue = t.hue
+                    s.arc0 = t.arc
+                    s.arc1 = t.arc + step
+                    s.branch = t.branch
+                    emit(seg, s)
+                    t.pos = e
+                    t.arc = t.arc + step
+                    t.max_arc = max(t.max_arc, t.arc)
+                } elif c == 102 {
+                    t.pos = t.pos + t.h * step
+                    t.arc = t.arc + step
+                    t.max_arc = max(t.max_arc, t.arc)
+                } elif c == 43 || c == 45 {
+                    let sg = if c == 43 { 1.0 } else { -1.0 }
+                    let h = t.h * cs + t.l * (sn * sg)
+                    t.l = t.l * cs - t.h * (sn * sg)
+                    t.h = h
+                } elif c == 38 || c == 94 {
+                    let sg = if c == 38 { 1.0 } else { -1.0 }
+                    let h = t.h * cs + t.u * (sn * sg)
+                    t.u = t.u * cs - t.h * (sn * sg)
+                    t.h = h
+                } elif c == 47 || c == 92 {
+                    let sg = if c == 47 { 1.0 } else { -1.0 }
+                    let l = t.l * cs + t.u * (sn * sg)
+                    t.u = t.u * cs - t.l * (sn * sg)
+                    t.l = l
+                } elif c == 91 {
+                    st[1 + int(t.sp)] = t
+                    t.sp = t.sp + 1.0
+                    t.branches = t.branches + 1.0
+                    t.depth = t.depth + 1.0
+                    t.branch = rand01(seed, int(t.branches), 7)
+                    t.hue = fract(t.hue + 0.11 + rand01(seed, i, 8) * 0.05)
+                } elif c == 93 {
+                    if t.sp > 0.5 {
+                        // A branch ends here: its bud.
+                        let b = Bud{}
+                        b.pos = t.pos
+                        b.h = t.h
+                        b.l = t.l
+                        b.depth = t.depth
+                        b.hue = t.hue
+                        b.arc = t.arc
+                        b.branch = t.branch
+                        emit(bud, b)
+                        let sp = t.sp - 1.0
+                        let branches = t.branches
+                        let max_arc = t.max_arc
+                        t = st[1 + int(sp)]
+                        t.sp = sp
+                        t.branches = branches
+                        t.max_arc = max_arc
+                    }
+                } elif c == 33 {
+                    t.radius = t.radius * radius_decay
+                } elif c == 39 {
+                    t.hue = fract(t.hue + 0.21)
+                }
+                st[0] = t
+            }
+        }
+    }
+
+    // Each segment of each ring copy: a tube of `sides` quads between its
+    // end rings (the rings of consecutive segments meet flush).
+    mesh: Kernel{
+        count: fn() { seg_records * copies + bud_records * copies }
+        topology: @indexed
+        copies: param(1, 1, 8)
+        sides: param(5, 3, 8)
+        radius: param(0.045, 0.00001, 100)
+        // Blossom size at every branch end, in trunk radii (0: none).
+        bloom: param(1.3, 0, 20)
+        seg_records: param(0, 0, 1000000000)
+        bud_records: param(0, 0, 1000000000)
+        Turtle: record({pos: vec3(0.0) h: vec3(0.0) l: vec3(0.0) u: vec3(0.0) radius: 0.0 depth: 0.0 hue: 0.0 arc: 0.0 branch: 0.0 sp: 0.0 branches: 0.0 max_arc: 0.0})
+        Seg: record({a: vec3(0.0) b: vec3(0.0) l: vec3(0.0) u: vec3(0.0) radius: 0.0 depth: 0.0 hue: 0.0 arc0: 0.0 arc1: 0.0 branch: 0.0})
+        Bud: record({pos: vec3(0.0) h: vec3(0.0) l: vec3(0.0) depth: 0.0 hue: 0.0 arc: 0.0 branch: 0.0})
+        seg: input(@Seg)
+        bud: input(@Bud)
+        st: input(@Turtle)
+        v: emit_buffer(12, 16)
+        ix: emit_buffer(1, 48)
+        element: fn(i) {
+            let nc = max(int(copies), 1)
+            let nseg = int(seg_records)
+            let nbud = int(bud_records)
+            let is_bud = i >= nseg * nc
+            let j = if is_bud { i - nseg * nc } else { i }
+            let per = if is_bud { max(nbud, 1) } else { max(nseg, 1) }
+            let si = j % per
+            let ci = j / per
+            let inv = 1.0 / max(st[0].max_arc, 0.00001)
+            // Ring copies: rotated about y and set out on a ring.
+            let ra = float(ci) / float(nc) * 6.2831853
+            let rs = if nc > 1 { sin(ra) } else { 0.0 }
+            let rc = if nc > 1 { cos(ra) } else { 1.0 }
+            let off = if nc > 1 { vec3(rs * 2.2, 0.0, rc * 2.2) } else { vec3(0.0) }
+            if is_bud {
+                if bloom > 0.0 {
+                    // A blossom: six petals' tips on the branch's own axes
+                    // (an octahedron), radius negative to mark it.
+                    let b = bud[si]
+                    let size = radius * bloom
+                    let u = cross(b.h, b.l)
+                    for k in 0..6 {
+                        let axis = int(k) / 2
+                        let sg = if int(k) % 2 == 0 { 1.0 } else { -1.0 }
+                        let d = if axis == 0 { b.h * (sg * 1.6) } elif axis == 1 { b.l * sg } else { u * sg }
+                        let p = b.pos + b.h * (size * 0.6) + d * size
+                        let q = vec3(p.x * rc + p.z * rs, p.y, p.z * rc - p.x * rs) + off
+                        let dn = normalize(d)
+                        let nr = vec3(dn.x * rc + dn.z * rs, dn.y, dn.z * rc - dn.x * rs)
+                        emit(v, q, b.depth, nr, b.arc * inv, vec2(float(k) / 6.0, b.branch), b.hue, 0.0 - size)
+                    }
+                    // Eight faces: one of each (h, l, u) sign triple.
+                    for f in 0..8 {
+                        let fi = int(f)
+                        emit(ix, fi % 2)
+                        emit(ix, 2 + (fi / 2) % 2)
+                        emit(ix, 4 + (fi / 4) % 2)
+                    }
+                }
+                return
+            }
+            let g = seg[si]
+            let ns = int(sides)
+            for k in 0..8 {
+                if k < ns {
+                    let around = float(k) / float(ns)
+                    let an = around * 6.2831853
+                    let rad = g.l * cos(an) + g.u * sin(an)
+                    let p0 = g.a + rad * g.radius
+                    let p1 = g.b + rad * g.radius
+                    let q0 = vec3(p0.x * rc + p0.z * rs, p0.y, p0.z * rc - p0.x * rs) + off
+                    let q1 = vec3(p1.x * rc + p1.z * rs, p1.y, p1.z * rc - p1.x * rs) + off
+                    let nr = vec3(rad.x * rc + rad.z * rs, rad.y, rad.z * rc - rad.x * rs)
+                    emit(v, q0, g.depth, nr, g.arc0 * inv, vec2(around, g.branch), g.hue, g.radius)
+                    emit(v, q1, g.depth, nr, g.arc1 * inv, vec2(around, g.branch), g.hue, g.radius)
+                }
+            }
+            for k in 0..8 {
+                if k < ns {
+                    let k2 = (k + 1) % ns
+                    emit(ix, 2 * k)
+                    emit(ix, 2 * k2)
+                    emit(ix, 2 * k2 + 1)
+                    emit(ix, 2 * k)
+                    emit(ix, 2 * k2 + 1)
+                    emit(ix, 2 * k + 1)
+                }
+            }
+        }
+    }
+
+    // The content coupling projects input0 from the FRONT over the plant's
+    // half-width and height (shape = (2, half-width, height, 0)); the orbit
+    // rig frames the plant as built.
+    frame: Kernel{
+        shape: output(vec4)
+        frame_target: output(vec4)
+        frame_height: output(f32)
+        element: fn(i) {
+            let ext = max(max(abs(min_x), abs(max_x)), 0.5)
+            shape[0] = vec4(2.0, ext, max(max_y, 0.5), 0.0)
+            let c = vec3(min_x + max_x, min_y + max_y, min_z + max_z) * 0.5
+            let e = vec3(max_x - min_x, max_y - min_y, max_z - min_z)
+            let r = max(length(e), 0.2) * 0.5
+            frame_target[0] = vec4(c.x, c.y, c.z, r * 2.1)
+            frame_height[0] = c.y + r * 0.35
+        }
+    }
+}

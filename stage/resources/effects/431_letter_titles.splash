@@ -1,0 +1,48 @@
+// LETTER TITLES — one title built letter by letter, in one of six forms
+// the FORM dial picks: LETTER SWOOP, STEP BACK, SWITCH ON, CONSTRUCTOR,
+// POUR, SLIVER ZOOM. Each is an eight-beat title phrase: the build, a
+// hold, an exit; a new text restarts the build from its arrival. White
+// type on black, grey echoes and rows, red used sparingly. Every form
+// keeps its own default words, font and case.
+//
+// Dials: FORM (six equal ranges: LETTER SWOOP, STEP BACK, SWITCH ON,
+// CONSTRUCTOR, POUR, SLIVER ZOOM); SPREAD (LETTER SWOOP the space between
+// the echoes on their arcs; STEP BACK, SWITCH ON, CONSTRUCTOR and POUR the
+// space between the rows); SWELL (LETTER SWOOP how high the letters arc,
+// STEP BACK how far the camera steps back: how many rows show, CONSTRUCTOR
+// how far the view pushes in, SLIVER ZOOM how far the letters are blown
+// up); LAG (LETTER SWOOP, CONSTRUCTOR and SLIVER ZOOM the delay from
+// letter to letter, STEP BACK how fast the letters are typed and the delay
+// between the outer rows, SWITCH ON and POUR the delay from row to row);
+// KICK (STEP BACK the beat's flash and nudge in the hold, SLIVER ZOOM how
+// far the beat's letter swells in the hold); LINES (SWITCH ON: more or
+// fewer rows); FLICKER (SWITCH ON: how hard the letters stutter as they
+// strike and as they die); SLOSH (POUR: how hard the surfaces tilt and
+// ripple); BEAT (how hard the beat drives the title: 0 glides with no hits
+// on the beat, 1 the full beat; a light touch by default; the build, hold
+// and exit keep their timing: STEP BACK's camera steps and the rules
+// shooting out glide at the same pace toward 0, SWITCH ON's words stop
+// waiting for the eighth notes and each letter strikes at its own moment,
+// SLIVER ZOOM's cells open evenly as their letters shrink and land without
+// a bounce; the hold's beat moves fade: LETTER SWOOP's breathing fan, STEP
+// BACK's flash and nudge, SWITCH ON's hum, surge and loose bulbs,
+// CONSTRUCTOR's kick and ground line, POUR's nod, SLIVER ZOOM's swell;
+// KICK and FLICKER keep their own ranges under it).
+//
+// Drawn by the kinetic kit `431_letter_titles` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "LETTER TITLES"
+    engine: "kinetic"
+    kit: "431_letter_titles"
+    category: "generative"
+    seed: 394
+    text_source: "input"
+    case: "upper"
+    pick_beats: 8
+    color_bg: #x000000
+    color_a: #xffffff
+    color_b: #x383838
+    color_c: #xff0000
+}

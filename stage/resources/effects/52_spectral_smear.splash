@@ -1,0 +1,26 @@
+// SPECTRAL SMEAR — the picture smears into drifting spectra over a rotating feedback wash and soft blur.
+// Dials: SMEAR sets the chroma displacement, TRAIL lengthens the feedback, SPIN rotates the wash,
+// ZOOM pulls the wash outward, from still trails (0) to twice the stock pull (1), ANGLE turns the
+// smear's direction a quarter turn either way off the bar's sweep.
+// The displacement angle sweeps with the bar; calm-psychedelic register.
+{
+    name: "Spectral Smear"
+    engine: "screen"
+    input0: "test"
+
+    bar_beats: 8
+
+    dials: [
+        {name: "SMEAR", bind: "p0", default: 0.5},
+        {name: "TRAIL", bind: "p1", default: 0.5},
+        {name: "SPIN", bind: "p2", default: 0.5},
+        {name: "ZOOM", bind: "p4", default: 0.5},
+        {name: "ANGLE", bind: "p5", default: 0.5}
+    ]
+
+    post: [
+        Chroma{p1: "0.7 * (0.2 + 1.6*p0)" p2: "bar + (p5 - 0.5)*0.5"}
+        Feedback{amount: "min(0.82 + (p1-0.5)*0.3, 0.97)" zoom: "1.008 + (p4 - 0.5)*0.016" rotate: "0.004 + pulse * 0.006 + (p2-0.5)*0.03" dim: 0.96}
+        Blur{levels: 1}
+    ]
+}

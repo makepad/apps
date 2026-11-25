@@ -1,0 +1,25 @@
+// PLEAT BANNER — the console's TEXT printed row under row across a banner of
+// coloured stripes, and the banner FOLDING: a grid of fold points moves
+// in and out, and every cell of the banner is stretched flat between its
+// four fold points, so the cloth breaks into crisp pleats and the letters
+// crease with it. The pleats step on with the beat — each kick snaps the
+// fold pattern one notch along and it eases in — and where the banner
+// turns its back to the camera it shows plain ink.
+//
+// Drawn by the kinetic kit `356_text_flag` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "Pleat Banner"
+    engine: "kinetic"
+    kit: "356_text_flag"
+    category: "generative"
+    seed: 23
+    text_source: "input"
+    text: "FOLD AND UNFOLD"
+    case: "upper"
+    color_bg: #x0c0d12
+    color_a: #x1f6feb
+    color_b: #xf6c343
+    color_c: #xf8f4ea
+}

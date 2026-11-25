@@ -1,0 +1,586 @@
+// LOOPS — type that runs round for ever on a black frame, in one of two
+// forms the FORM dial picks: SCREEN BOUNCE, the words in a box drifting
+// on a diagonal and bouncing off the frame's edges; SWITCHBACK, the line
+// set along a band that winds across the frame like a hairpin road and
+// keeps locking into a stack of boxes and back. Each form keeps its own
+// words, font and greys (`forms:` below).
+// SCREEN BOUNCE: the idle-screen classic. The deck's words, bold and set
+// in a box of their own, drift across the frame on a straight diagonal at
+// a constant speed and bounce off its edges like a ball off a cushion: a
+// bounce turns only the axis of the edge it meets, both only in a corner,
+// and the box's edge touches the frame's edge exactly at every bounce, in
+// any shape of frame. Every bounce changes the box's colour, always in the
+// same order: white outline and white type, a red plate with white type,
+// a white plate with the type cut out of it, a red outline and red type.
+// Now and then it lands exactly in a corner, always on a downbeat (every
+// eight bars at CORNERS' rest): the box blinks red and white through one
+// beat while a quarter ring and a fan of small # marks run out of the
+// corner from behind it. On every beat a second hairline flashes just
+// inside the box's edge (KICK). Flat, no 3D, no trails.
+// SWITCHBACK: the deck's line set along a fat band that winds across the
+// whole frame: long straight rows from one side to the other, joined at
+// the frame's left and right edges by squared-off bends, so the band
+// snakes from the top of the frame to the bottom. The band is a pair of
+// white hairlines with the line printed along it over and over, each
+// letter standing on the band's centre line and turned to it, so round a
+// corner the letters fan apart; the rows carried back upside down are
+// grey, and a letter brightens as it turns upright round a corner. The
+// band is cut in two down the middle: the hooks on the left make one comb,
+// those on the right another, and on the beat the combs slide past each
+// other half a row (a slow start, a hair of pull-back, a small settle): the
+// rows lock into a stack of closed rounded boxes, then into the winding
+// band again one row further on, for ever. A red tick at every row's end
+// makes a dashed red seam down the middle while the band stands joined; a
+// red dot runs along every hook, the letters it passes white on red, and
+// crosses at the cut only while the band is a road. On every beat a second
+// hairline flashes just inside the band's edges (KICK). In a tall frame the
+// whole design stands up, the rows running up the frame; a square frame
+// gets more, thinner rows.
+// Pattern: both forms draw in the shaders with the camera straight at the
+// text plane (the frame there is 2 units tall and 2 * aspect wide).
+// SCREEN BOUNCE is THE BOUNCE IN THE SHADERS: the camera hands the ink
+// block's centre to the shaders; the box (one size from the frame's
+// shorter side and BOX, the text fitted inside it) runs a triangle wave
+// per axis over the travel left between the edges; per corner period P
+// beats the longer travel is crossed a power of two times (from SPEED) and
+// the shorter the nearest odd number of times that keeps the path near 45
+// degrees, so both axes turn together only every P beats; the deform moves
+// the letters with the box and the backdrop draws the box, the ring and
+// the marks; the loop repeats every 2P beats. SWITCHBACK is THE BAND IN
+// THE SHADERS: the animator tags every letter with its copy and its place
+// along the line; the deform works out the rows, the band and the hooks
+// (one copy = one comb, one of four hook slots that wrap round off the
+// frame, one of up to three copies of the line along the hook), the
+// combs' slide on the beat, and lays each letter rigidly on its hook's
+// centre line; the look greys the letters by how far they are turned over
+// and whitens them under the dot; the backdrop finds the hook under the
+// pixel and draws the hairlines, the ticks, the dot and the kick. Each
+// hook carries two or three whole copies at an even pitch, so the cut
+// always falls between two copies; two moves per cycle (8, 4 or 2 beats
+// from SPEED), the dot one hook a cycle.
+// Dials: FORM (two equal ranges: SCREEN BOUNCE, SWITCHBACK), SPEED (SCREEN
+// BOUNCE: how fast the box drifts, in doublings; SWITCHBACK: a move every
+// four, two or one beat), BOX (SCREEN BOUNCE: the box's size), CORNERS
+// (SCREEN BOUNCE: a corner every 16, 8 or 4 bars), KICK (both: the beat's
+// hairline inside the box's edge or the band's edges), ROWS (SWITCHBACK:
+// two, three or four rows across the frame's shorter side, more in a
+// squarer frame), BEAT (how hard the beat drives the motion: 0 glides with
+// no hits on the beat, 1 the full beat; a light touch by default. Both: the
+// KICK hairline shrinks with it. SCREEN BOUNCE: the corner's blinks fade
+// into the box's own colours and its ring and marks fade; the drift and
+// the colour change at every bounce stay. SWITCHBACK: the combs' moves on
+// the beat blend toward a steady slide at the same pace, the dot crossing
+// the cut as the band joins).
+Kinetic{
+    name: "Loops"
+    text: "FLUX"  case: @upper  font: @bold
+    size: 1.0  depth: 0.0  align: @center  line_gap: 1.1
+    camera: {fov: 30}
+    // Flat: the box, the ring and the marks are drawn by the backdrop at
+    // screen uv where the letters stand under this camera, so a deck's view
+    // gizmo or dolly turning the camera would slide the letters out of
+    // their box. The bounce is the whole move; the view stays this one.
+    flat: true
+    colors: {bg: #x000000 a: #xffffff b: #x1a1a1a c: #xff0000}
+    dials: {form: 0.25 speed: 0.5 box: 0.5 corners: 0.5 kick: 0.4 rows: 0.5 beat_amt: 0.25}
+    form_dial: @form
+    forms: [
+        {name: "SCREEN BOUNCE"},
+        {name: "SWITCHBACK" text: "KEEP IT LOOPING" font: @roboto weight: 780 axes: {wdth: 72} copies: 24 colors: {b: #x6a6a6a}}
+    ]
+    // SCREEN BOUNCE leaves the letters at rest. SWITCHBACK tags every
+    // letter: its copy, its middle along the line and its height over the
+    // line's middle (from the line's ink centre), its line. The record is
+    // written once, at the end.
+    glyph: fn(g, o) {
+        let fm = floor(clamp(form, 0.0, 0.9999) * 2.0)
+        let o_attr = o.attr
+        let o_scale = o.scale
+        let o_rot = o.rot
+        if fm > 0.5 {
+            o_attr = vec4(g.copy, g.rest.x - g.line_c.x, g.rest.y - g.line_c.y, g.line)
+            o_scale = vec3(1.0, 1.0, 1.0)
+            o_rot = vec4(0.0, 0.0, 0.0, 1.0)
+        }
+        o.attr = o_attr
+        o.scale = o_scale
+        o.rot = o_rot
+    }
+    // Both forms: a camera straight down the z axis at the text plane: the
+    // frame there is 2 units tall (fov 30, tan 15 degrees = 0.2679492).
+    // The default framing's target is the ink block's centre: SCREEN
+    // BOUNCE's shaders get it.
+    camera_fn: fn(c) {
+        c.share = vec4(c.target.x, c.target.y, 0.0, 0.0)
+        c.target = vec3(0.0, 0.0, 0.0)
+        c.eye = vec3(0.0, 0.0, 3.7320508)
+        c.up = vec3(0.0, 1.0, 0.0)
+        c.fov = 30.0
+    }
+    // ---- SCREEN BOUNCE ----
+    // The frame on the text plane: (half width, half height, half the
+    // shorter side, world units per pixel).
+    sb_fr: fn() -> vec4 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        return vec4(asp, 1.0, min(asp, 1.0), 2.0 / max(self.k_view.y, 1.0))
+    }
+    // The box: (half width, half height) in the frame, one size from the
+    // frame's shorter side and BOX (0.84 of it wide, 0.4 as high as wide);
+    // the scale that fits the text's ink block inside it with padding
+    // round it; the outline's width.
+    sb_sz: fn() -> vec4 {
+        let fr = self.sb_fr()
+        let cap = self.k_text.x
+        let f = 0.5 + clamp(self.p.z, 0.0, 1.0)
+        let bx = 0.42 * fr.z * f
+        let by = 0.168 * fr.z * f
+        let s = min(bx / max(self.k_misc.z * 0.5 + 0.44 * cap, 0.001), by / max(self.k_misc.w * 0.5 + 0.36 * cap, 0.001))
+        return vec4(bx, by, s, 0.12 * by)
+    }
+    // The crossings per corner period: (x, y, the period in beats). The
+    // longer travel is crossed a power of two times (from SPEED: about
+    // four tenths of the shorter side a beat at rest), the shorter the
+    // nearest odd number of times that keeps the two speeds equal (three
+    // at the least, so it never just runs corner to corner).
+    sb_n: fn() -> vec3 {
+        let fr = self.sb_fr()
+        let sz = self.sb_sz()
+        let lx = 2.0 * (fr.x - sz.x)
+        let ly = 2.0 * (fr.y - sz.y)
+        let cn = clamp(self.p.w, 0.0, 1.0)
+        let per = mix(64.0, mix(32.0, 16.0, step(0.667, cn)), step(0.333, cn))
+        let ll = max(max(lx, ly), 0.0001)
+        let ls = max(min(lx, ly), 0.0001)
+        let v = fr.z * 0.39 * pow(2.0, (clamp(self.p.y, 0.0, 1.0) - 0.5) * 4.0)
+        let nl = clamp(floor(pow(2.0, floor(log(max(per * v / ll, 0.0001)) / 0.6931472 + 0.5)) + 0.5), 1.0, per)
+        let ns = max(2.0 * floor(nl * ll / ls * 0.5) + 1.0, 3.0 - 2.0 * step(1.5, nl))
+        let xl = step(ly, lx)
+        return vec3(mix(ns, nl, xl), mix(nl, ns, xl), per)
+    }
+    // The bounces so far: (their count, the last corner's beat, its side
+    // in x and in y, 0 low 1 high). A corner counts once; the corner count
+    // is read off both axes' counts, so a hair of rounding at a corner
+    // never counts it twice.
+    sb_ev: fn() -> vec4 {
+        let n = self.sb_n()
+        let fx = floor(self.beat * n.x / n.z)
+        let fy = floor(self.beat * n.y / n.z)
+        let c = min(floor((fx + 0.5) / n.x), floor((fy + 0.5) / n.y))
+        let cx = c * n.x
+        let cy = c * n.y
+        return vec4(fx + fy - c, c * n.z, cx - 2.0 * floor(cx * 0.5), cy - 2.0 * floor(cy * 0.5))
+    }
+    // The box now: (centre x, centre y, half width, half height). Each
+    // axis a triangle wave over the travel left between the edges: 0 and
+    // 1 put its edge on the frame's; between them a straight line.
+    sb_box: fn() -> vec4 {
+        let fr = self.sb_fr()
+        let sz = self.sb_sz()
+        let n = self.sb_n()
+        let ux = self.beat * n.x / n.z
+        let uy = self.beat * n.y / n.z
+        let tx = 1.0 - abs(ux - 2.0 * floor(ux * 0.5) - 1.0)
+        let ty = 1.0 - abs(uy - 2.0 * floor(uy * 0.5) - 1.0)
+        return vec4((fr.x - sz.x) * (2.0 * tx - 1.0), (fr.y - sz.y) * (2.0 * ty - 1.0), sz.x, sz.y)
+    }
+    // The colour state (0 white outline, 1 red plate, 2 white plate, 3 red
+    // outline) and the corner's blinks through its first beat, a quarter
+    // beat each (0 none, 1 a red plate with white type, 2 a white plate
+    // with red type), the first never the look it had before the corner.
+    sb_st: fn() -> vec2 {
+        let ev = self.sb_ev()
+        let st = ev.x - 4.0 * floor(ev.x * 0.25 + 0.01)
+        let dt = self.beat - ev.y
+        let q = floor(dt * 4.0) + step(abs(st - 2.0), 0.5)
+        let blink = step(0.0, dt) * (1.0 - step(1.0, dt)) * (1.0 + q - 2.0 * floor(q * 0.5))
+        return vec2(st, blink)
+    }
+    // A # mark at q: centre c, half size m, turned by a.
+    sb_hash: fn(q: vec2, c: vec2, m: float, a: float) -> float {
+        let d = q - c
+        let cs = cos(a)
+        let sn = sin(a)
+        let r = vec2(d.x * cs + d.y * sn, d.y * cs - d.x * sn) / max(m, 0.00001)
+        let t = 0.13
+        let v1 = max(abs(r.x - 0.32 - r.y * 0.12) - t, abs(r.y) - 0.92)
+        let v2 = max(abs(r.x + 0.32 - r.y * 0.12) - t, abs(r.y) - 0.92)
+        let h1 = max(abs(r.y - 0.3) - t, abs(r.x) - 0.88)
+        let h2 = max(abs(r.y + 0.3) - t, abs(r.x) - 0.88)
+        return min(min(v1, v2), min(h1, h2)) * m
+    }
+    // ---- SWITCHBACK ----
+    // The frame on the text plane: (half the long side, half the short
+    // side, 1 when it stands tall, world units per pixel).
+    sw_fr: fn() -> vec4 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        return vec4(max(asp, 1.0), min(asp, 1.0), 1.0 - step(1.0, asp), 2.0 / max(self.k_view.y, 1.0))
+    }
+    // The hooks: (row pitch, band width, corner radius, arm length). The
+    // rows from ROWS across the short side, more as the frame squares up
+    // (six at the most); the band 0.56 of the pitch; the corners just
+    // wider than the band's half; the bends a band's gap in from the
+    // frame's edge.
+    sw_geo: fn() -> vec4 {
+        let fr = self.sw_fr()
+        let base = floor(2.5 + 2.0 * clamp(self.p_b.y, 0.0, 1.0))
+        let rows = min(floor(base * clamp(1.78 / max(fr.x / fr.y, 1.0), 1.0, 1.67) + 0.5), 6.0)
+        let d = 2.0 * fr.y / rows
+        let r = 0.36 * d
+        // A line too long for the band at its full width thins the band
+        // with it, so the type keeps its size against the band.
+        let b0 = 0.56 * d
+        let a0 = fr.x - 0.22 * d - r - 0.5 * b0
+        let lh0 = 2.0 * a0 + 3.1415927 * r + d - 2.0 * r
+        let wc = self.k_misc.z / max(self.k_text.x, 0.0001)
+        let b = max(min(b0, lh0 / (2.0 * (wc + 1.8)) / 0.47), 0.3 * d)
+        let a = fr.x - 0.22 * d - r - 0.5 * b
+        return vec4(d, b, r, a)
+    }
+    // The type on a hook: (the hook's length along its centre line, the
+    // cap height, copies on a hook, the scale from the text to the frame).
+    // Two copies at the least, three when they fit; caps 0.47 of the band
+    // at most, smaller when two copies would not fit.
+    sw_lay: fn() -> vec4 {
+        let g = self.sw_geo()
+        let lh = 2.0 * g.w + 3.1415927 * g.z + g.x - 2.0 * g.z
+        let wc = self.k_misc.z / max(self.k_text.x, 0.0001)
+        let gap = 1.8
+        let cap = min(0.47 * g.y, lh / (2.0 * (wc + gap)))
+        let n = clamp(floor(lh / ((wc + gap) * cap) + 0.001), 2.0, 3.0)
+        return vec4(lh, cap, n, cap / max(self.k_text.x, 0.0001))
+    }
+    // The clock: (moves done, the dot's place along a hook 0..1, the
+    // cycle in beats). Two moves a cycle, each a quarter of it, the first
+    // from beat 0; the dot crosses the cut in the middle of the hold
+    // after the second, while the band stands joined as a road.
+    sw_clk: fn() -> vec3 {
+        let sp = clamp(self.p.y, 0.0, 1.0)
+        let per = mix(8.0, mix(4.0, 2.0, step(0.667, sp)), step(0.333, sp))
+        let c = self.beat / per
+        let ph = c - floor(c)
+        let mu = 0.25
+        let us = 2.0 * floor(c) + self.sw_ease(ph / mu) + self.sw_ease((ph - 0.5) / mu)
+        // BEAT: the moves on the beat blend toward a steady slide at the
+        // same pace (the band joined only as each cycle turns), and the
+        // dot's crossing moves with it to where the band stands joined.
+        let ib = 1.0 - self.beat_amt()
+        let u = us + (2.0 * c - us) * ib
+        let sr = fract(ph - 0.75 - mu * 0.5 - mu * 0.5 * ib + 1.0)
+        return vec3(u, sr, per)
+    }
+    // A move: a slow start with a hair of pull-back, a small settle.
+    sw_ease: fn(x: float) -> float {
+        let t = clamp(x, 0.0, 1.0)
+        let c2 = 1.4
+        if t < 0.5 {
+            let a = 2.0 * t
+            return 0.5 * a * a * ((c2 + 1.0) * a - c2)
+        }
+        let b = 2.0 * t - 2.0
+        return 0.5 * (b * b * ((c2 + 1.0) * b + c2) + 2.0)
+    }
+    // A comb's offset: the right comb (m 1) slides down, the left (m -1)
+    // up, half a row a move; at rest the right hooks' top rows meet the
+    // left hooks' bottom rows (the winding band).
+    sw_off: fn(m: float, u: float, d: float) -> float {
+        return (0.0 - 0.5 * d - 0.5 * d * u) * m
+    }
+    // The centre line of a right hook (its middle at y 0) at s along it:
+    // (point, heading). The top row from the cut outward, a corner, the
+    // flat run down, a corner, the bottom row back to the cut.
+    sw_path: fn(s: float, g: vec4, lh: float) -> vec4 {
+        let d = g.x
+        let r = g.z
+        let a = g.w
+        let h = 0.5 * d
+        let q = 1.5707963 * r
+        if s < a {
+            return vec4(s, h, 1.0, 0.0)
+        }
+        if s < a + q {
+            let th = 1.5707963 - (s - a) / r
+            return vec4(a + r * cos(th), h - r + r * sin(th), sin(th), 0.0 - cos(th))
+        }
+        let s3 = a + q + d - 2.0 * r
+        if s < s3 {
+            return vec4(a + r, h - r - (s - a - q), 0.0, -1.0)
+        }
+        if s < s3 + q {
+            let th = 0.0 - (s - s3) / r
+            return vec4(a + r * cos(th), r - h + r * sin(th), sin(th), 0.0 - cos(th))
+        }
+        return vec4(lh - s, 0.0 - h, -1.0, 0.0)
+    }
+    // A point in the design (rows along x) to the frame: a tall frame
+    // turns the design a quarter turn left, so the rows run up.
+    sw_out: fn(p: vec2, tall: float) -> vec2 {
+        return mix(p, vec2(0.0 - p.y, p.x), tall)
+    }
+    // ... and back.
+    sw_in: fn(q: vec2, tall: float) -> vec2 {
+        return mix(q, vec2(q.y, 0.0 - q.x), tall)
+    }
+    // The letters ride their hooks.
+    sw_deform: fn(p: vec3) -> vec3 {
+        let fr = self.sw_fr()
+        let g = self.sw_geo()
+        let lay = self.sw_lay()
+        let ck = self.sw_clk()
+        let d = g.x
+        let c = floor(self.attr.x + 0.5)
+        let side = step(11.5, c)
+        let m = 1.0 - 2.0 * side
+        let cs = c - 12.0 * side
+        let j = floor(cs / 3.0 + 0.001)
+        let k = cs - 3.0 * j
+        // The slot's hook: four slots a comb, wrapping round off the frame.
+        let off = self.sw_off(m, ck.x, d)
+        let y0 = off + 2.0 * d * j + 4.0 * d
+        let yc = y0 - 8.0 * d * floor(y0 / (8.0 * d)) - 4.0 * d
+        let hk = floor((yc - off) / (2.0 * d) + 0.5)
+        // A text of several lines: copy after copy takes the next line.
+        let nl = max(self.k_text.y, 1.0)
+        let ord = hk * lay.z + k + 1.0
+        let ln = ord - nl * floor(ord / nl)
+        let show = (1.0 - step(lay.z - 0.5, k)) * (1.0 - step(0.5, abs(ln - self.attr.w)))
+        // The letter's middle along the hook, rigid on its centre line.
+        let sc = lay.w
+        let s = (k + 0.5) * lay.x / lay.z + self.attr.y * sc
+        let pa = self.sw_path(s, g, lay.x)
+        let t = vec2(pa.z * m, pa.w)
+        let nn = vec2(0.0 - t.y, t.x)
+        let lx = p.x * sc
+        let ly = (self.attr.z + p.y) * sc
+        let dp = vec2(pa.x * m, pa.y + yc) + t * lx + nn * ly
+        let w = self.sw_out(dp, fr.z)
+        let wp = vec3(w.x, w.y, p.z * sc) * show + vec3(0.0, 0.0, -40.0) * (1.0 - show)
+        return (wp - self.pos) / self.scale
+    }
+    // Where the pixel lies on its hook: (along, across from the centre
+    // line, the dot's cover there, how far from the cut). `q` in the
+    // frame.
+    sw_on: fn(q: vec2, px: float) -> vec4 {
+        let fr = self.sw_fr()
+        let g = self.sw_geo()
+        let lay = self.sw_lay()
+        let ck = self.sw_clk()
+        let dz = self.sw_in(q, fr.z)
+        let m = 1.0 - 2.0 * step(dz.x, 0.0)
+        let xa = abs(dz.x)
+        let d = g.x
+        let r = g.z
+        let a = g.w
+        let h = 0.5 * d
+        let off = self.sw_off(m, ck.x, d)
+        let jj = floor((dz.y - off) / (2.0 * d) + 0.5)
+        let y = dz.y - off - 2.0 * d * jj
+        let lh = lay.x
+        let q4 = 1.5707963 * r
+        let mut s = xa
+        let mut v = y - h
+        if y < 0.0 {
+            s = lh - xa
+            v = 0.0 - y - h
+        }
+        if xa > a {
+            let dx = xa - a
+            if y > h - r {
+                let dd = vec2(dx, y - h + r)
+                s = a + r * (1.5707963 - atan2(dd.y, dd.x))
+                v = length(dd) - r
+            } else if y < r - h {
+                let dd = vec2(dx, y + h - r)
+                s = a + q4 + d - 2.0 * r - r * atan2(dd.y, dd.x)
+                v = length(dd) - r
+            } else {
+                s = a + q4 + h - r - y
+                v = dx - r
+            }
+        }
+        // The dot: a red disc whose middle runs along the centre line (the
+        // line carried on straight past the hook's ends, where the dot of
+        // the hook before or after crosses over while the band stands
+        // joined).
+        let sr = ck.y * lh
+        let lp = vec2(xa, y)
+        let rd = 0.41 * g.y
+        let c0 = self.sw_path(sr, g, lh)
+        let c1 = self.sw_path(sr - lh, g, lh)
+        let c2 = self.sw_path(sr + lh, g, lh)
+        let dd = min(length(lp - c0.xy), min(length(lp - c1.xy), length(lp - c2.xy))) - rd
+        let plate = clamp(0.5 - dd / px, 0.0, 1.0)
+        return vec4(s, v, plate, xa)
+    }
+    // The type: white, grey where the band carries it upside down, white
+    // again on the dot.
+    sw_look: fn() -> vec4 {
+        let fr = self.sw_fr()
+        let g = self.sw_geo()
+        let lay = self.sw_lay()
+        let c = floor(self.attr.x + 0.5)
+        let m = 1.0 - 2.0 * step(11.5, c)
+        let cs = c - 12.0 * step(11.5, c)
+        let k = cs - 3.0 * floor(cs / 3.0 + 0.001)
+        let s = (k + 0.5) * lay.x / lay.z + self.attr.y * lay.w
+        let pa = self.sw_path(s, g, lay.x)
+        // The letter's up in the design: its up is the heading turned left.
+        let up = pa.z * m
+        let lit = smoothstep(-0.6, 0.6, up)
+        let on = self.sw_on(self.wpos.xy, fr.w)
+        let rgb = self.col_b.xyz.mix(self.col_a.xyz, max(lit, on.z))
+        return vec4(rgb, 1.0)
+    }
+    sw_backdrop: fn() -> vec4 {
+        let fr = self.sw_fr()
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let px = fr.w
+        let q = vec2((self.pos.x * 2.0 - 1.0) * asp, 1.0 - self.pos.y * 2.0)
+        let g = self.sw_geo()
+        let on = self.sw_on(q, px)
+        let v = abs(on.y)
+        let hb = 0.5 * g.y
+        let hw = max(0.032 * g.y, 1.2 * px)
+        let mut rgb = self.col_bg.xyz
+        // THE DOT, then the band's two hairlines.
+        rgb = rgb.mix(self.col_c.xyz, on.z)
+        let edge = clamp(0.5 - (abs(v - hb + 0.5 * hw) - 0.5 * hw) / px, 0.0, 1.0)
+        rgb = rgb.mix(self.col_a.xyz, edge)
+        // THE CUT: a red tick across the band at every row's end in the
+        // middle of the frame; joined, the two ends' ticks make one.
+        let tick = clamp(0.5 - (on.w - 1.2 * hw) / px, 0.0, 1.0) * clamp(0.5 - (v - hb) / px, 0.0, 1.0)
+        rgb = rgb.mix(self.col_c.xyz, tick)
+        // THE KICK: a second hairline inside each edge on the beat.
+        let kick = clamp(self.p_b.x * 2.0, 0.0, 1.0) * (self.pulse * self.beat_amt())
+        let ki = clamp(0.5 - (abs(v - hb + 2.6 * hw) - 0.4 * hw) / px, 0.0, 1.0)
+        rgb = rgb.mix(self.col_a.xyz, ki * kick)
+        return vec4(rgb, 1.0)
+    }
+    // ---- the hooks: SWITCHBACK returns first, SCREEN BOUNCE runs after it ----
+    // SCREEN BOUNCE: the letters ride the box, the ink block's centre on
+    // the box's.
+    deform: fn(p: vec3) -> vec3 {
+        if floor(clamp(self.p.x, 0.0, 0.9999) * 2.0) > 0.5 {
+            return self.sw_deform(p)
+        }
+        let b = self.sb_box()
+        let sc = self.sb_sz().z
+        let w = vec3(b.x + (self.pos.x + p.x - self.k_share.x) * sc, b.y + (self.pos.y + p.y - self.k_share.y) * sc, p.z * sc)
+        return (w - self.pos) / self.scale
+    }
+    // SCREEN BOUNCE: the type white, white on the red plate, cut out of
+    // the white plate, red; in the blinks white on red, then red on white.
+    look: fn() -> vec4 {
+        if floor(clamp(self.p.x, 0.0, 0.9999) * 2.0) > 0.5 {
+            return self.sw_look()
+        }
+        let s = self.sb_st()
+        let mut rgb = self.col_a.xyz
+        if s.x > 1.5 {
+            rgb = self.col_bg.xyz
+        }
+        if s.x > 2.5 {
+            rgb = self.col_c.xyz
+        }
+        // BEAT: the corner's blinks fade into the box's own colours.
+        let mut bl = rgb
+        if s.y > 0.5 {
+            bl = self.col_a.xyz
+        }
+        if s.y > 1.5 {
+            bl = self.col_c.xyz
+        }
+        return vec4(bl + (rgb - bl) * (1.0 - self.beat_amt()), 1.0)
+    }
+    backdrop: fn() -> vec4 {
+        if floor(clamp(self.p.x, 0.0, 0.9999) * 2.0) > 0.5 {
+            return self.sw_backdrop()
+        }
+        let fr = self.sb_fr()
+        let fw = fr.w
+        let q = vec2((self.pos.x * 2.0 - 1.0) * fr.x, (1.0 - self.pos.y * 2.0) * fr.y)
+        let mut rgb = self.col_bg.xyz
+        let sz = self.sb_sz()
+        let ev = self.sb_ev()
+        let dt = self.beat - ev.y
+        let bamt = self.beat_amt()
+        // THE BOX: its distance (outer edge 0); it meets the frame's edge.
+        let b = self.sb_box()
+        let dd = abs(q - b.xy) - b.zw
+        let d = length(max(dd, vec2(0.0, 0.0))) + min(max(dd.x, dd.y), 0.0)
+        // THE CORNER: a quarter ring and a fan of # marks out of the
+        // corner, kept off the box (they come out from behind it); BEAT
+        // fades them.
+        if dt < 2.0 {
+            let clear = clamp((d - fr.z * 0.035) / fw + 0.5, 0.0, 1.0)
+            let kc = vec2((ev.z * 2.0 - 1.0) * fr.x, (ev.w * 2.0 - 1.0) * fr.y)
+            let dir = vec2(1.0 - 2.0 * ev.z, 1.0 - 2.0 * ev.w)
+            let u = clamp(dt / 1.5, 0.0, 1.0)
+            let e = 1.0 - pow(1.0 - u, 3.0)
+            let rr = fr.z * (0.2 + 1.25 * e)
+            let th = fr.z * 0.011 * (1.0 - u * 0.5)
+            let dr = abs(length(q - kc) - rr) - th
+            rgb = rgb.mix(self.col_c.xyz, clamp(0.5 - dr / fw, 0.0, 1.0) * (1.0 - u) * clear * bamt)
+            let m = 0.4 * self.k_text.x * sz.z
+            for i in 0..12 {
+                let fi = float(i)
+                let h = fract(sin(fi * 12.9898 + 4.1) * 43758.5453)
+                let h2 = fract(sin(fi * 7.233 + 1.7) * 43758.5453)
+                let a = (fi + 0.25 + 0.5 * h2) / 12.0 * 1.5707963
+                let ui = clamp(dt / (0.9 + 0.6 * h), 0.0, 1.0)
+                let ei = 1.0 - pow(1.0 - ui, 3.0)
+                let r = fr.z * (0.12 + (0.7 + 0.7 * h) * ei)
+                let pc = kc + vec2(dir.x * cos(a), dir.y * sin(a)) * r
+                let mi = m * (0.65 + 0.55 * h2) * (1.0 - smoothstep(0.5, 1.0, ui))
+                let ang = (h - 0.5) * 1.4 + ei * (1.2 + 1.5 * h) * (h2 * 2.0 - 1.0)
+                let dh = self.sb_hash(q, pc, mi, ang)
+                let ink = mix(self.col_c.xyz, self.col_a.xyz, fi - 2.0 * floor(fi * 0.5))
+                rgb = rgb.mix(ink, clamp(0.5 - dh / fw, 0.0, 1.0) * step(0.0001, mi) * clear * bamt)
+            }
+        }
+        // The box drawn: an outline (states 0 and 3) or a plate (1 and 2,
+        // and a blink); on the beat a second hairline inside its edge, in
+        // the outline's colour or cut into the plate (KICK, then BEAT).
+        // Neither moves the box's edge.
+        let st = self.sb_st()
+        let plate = clamp(0.5 - d / fw, 0.0, 1.0)
+        let ow = sz.w
+        let line = clamp(0.5 - max(d, 0.0 - d - ow) / fw, 0.0, 1.0)
+        let mut ink = self.col_a.xyz
+        let mut cov = line
+        let mut pm = 0.0
+        if st.x > 0.5 {
+            ink = self.col_c.xyz
+            cov = plate
+            pm = 1.0
+        }
+        if st.x > 1.5 {
+            ink = self.col_a.xyz
+        }
+        if st.x > 2.5 {
+            ink = self.col_c.xyz
+            cov = line
+            pm = 0.0
+        }
+        let ink0 = ink
+        let cov0 = cov
+        let pm0 = pm
+        if st.y > 0.5 {
+            cov = plate
+            ink = self.col_c.xyz
+            pm = 1.0
+        }
+        if st.y > 1.5 {
+            ink = self.col_a.xyz
+        }
+        let base = rgb
+        rgb = rgb.mix(ink, cov)
+        let hair = clamp(0.5 - max(d + 1.4 * ow, 0.0 - 2.0 * ow - d) / fw, 0.0, 1.0) * clamp(self.p_b.x * 2.0, 0.0, 1.0) * (self.pulse * bamt)
+        rgb = rgb.mix(mix(ink, self.col_bg.xyz, pm), hair)
+        // BEAT: the corner's blinks fade into the box's own colours (the
+        // same box drawn without them).
+        let mut r0 = base.mix(ink0, cov0)
+        r0 = r0.mix(mix(ink0, self.col_bg.xyz, pm0), hair)
+        rgb = rgb + (r0 - rgb) * (1.0 - bamt)
+        return vec4(rgb, 1.0)
+    }
+}

@@ -1,0 +1,259 @@
+// SEAMLESS SPIN — the camera rolls off deck A and the roll carries on into
+// deck B, which turns in from the same side and settles level. The cut is at
+// the fastest moment of the turn, inside its motion blur, so the change of
+// picture reads as one continuous roll. The frame is mirror-tiled, so the
+// turning frame never shows an edge or a gap.
+//
+// MOVE picks the turn in five flat steps: centre ease (half a turn about the
+// middle), centre ease full (a whole turn), centre swing (half a turn that
+// overshoots and swings back), and side ease and side swing (half a turn
+// about a hinge a frame away, so the picture swings round like a door torn
+// off its hinge). ANGLE is where the side spins' hinge sits, a full turn
+// clockwise from 0 = to the right (0.25 = below the frame), with a shelf on
+// each eighth; the centre spins do not use it. TURN is folded at its middle:
+// right turns clockwise, left the other way, and the distance from the
+// middle is how far, from half the move's own turn at the middle to one and
+// a half times it at the ends, its own a quarter from either end.
+//
+// After those three: PUNCH pushes in on the frame toward the cut and back
+// out after it (0 = none, the original). ROLL is folded at its middle:
+// right of it the frame rolls clockwise into the cut and back, left of it
+// the other way (the middle is none, the original). SHAKE jolts the frame
+// around the cut like a handheld camera (0 = none, the original). PUNCH,
+// ROLL and SHAKE are strongest at the cut and gone by both ends of the
+// fader.
+//
+// Pattern taught: a seamless cut on a turn. Before the cut deck A is turned
+// about the hinge by the curve; after it deck B is turned by the curve minus
+// its end, so B lands level while the turn stays one curve across the cut.
+// Motion blur: half the turn over a 320 degree shutter that opens at the
+// frame's time, half held, twelve taps a pixel, each reading the curve at
+// its own time. The fader starts a whole shutter
+// before the move, so mix 0 is deck A untouched and mix 1 deck B untouched.
+{
+    name: "Seamless Spin"
+    engine: "transition"
+    dials: [
+        {name: "MOVE", bind: "p0", default: 0.0},
+        {name: "ANGLE", bind: "p1", default: 0.25},
+        {name: "TURN", bind: "p2", default: 0.75},
+        {name: "PUNCH", bind: "p5", default: 0.0},
+        {name: "ROLL", bind: "p6", default: 0.5},
+        {name: "SHAKE", bind: "p7", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        // One AE keyframe segment: the value at comp time x between the key
+        // (t0, v0) leaving at speed so with influence no and the key (t1, v1)
+        // arriving at speed si with influence ni. Time and value are one cubic
+        // bezier in a parameter s; the time cubic only rises, so halving s
+        // finds the s whose time is x, and the value cubic is read there.
+        bz: fn(x: float, t0: float, v0: float, so: float, no: float, t1: float, v1: float, si: float, ni: float) -> float {
+            let dt = t1 - t0
+            let x1 = t0 + no * dt
+            let x2 = t1 - ni * dt
+            let mut lo = 0.0
+            let mut hi = 1.0
+            let mut i = 0.0
+            loop {
+                if i > 13.5 {
+                    break
+                }
+                let s = 0.5 * (lo + hi)
+                let u = 1.0 - s
+                let xs = u * u * u * t0 + 3.0 * u * s * (u * x1 + s * x2) + s * s * s * t1
+                let below = step(xs, x)
+                lo = mix(lo, s, below)
+                hi = mix(s, hi, below)
+                i = i + 1.0
+            }
+            let s = 0.5 * (lo + hi)
+            let u = 1.0 - s
+            let y1 = v0 + so * no * dt
+            let y2 = v1 - si * ni * dt
+            return u * u * u * v0 + 3.0 * u * s * (u * y1 + s * y2) + s * s * s * v1
+        }
+        // centre ease: the turn, radians
+        m0_rot: fn(x: float) -> float {
+            if x <= 0.16 {
+                return 0.0
+            }
+            if x < 0.44 {
+                return self.bz(x, 0.16, 0.0, 0.0, 0.76845, 0.44, 3.006166, 2.94201, 0.599673)
+            }
+            if x < 0.72 {
+                return self.bz(x, 0.44, 3.006166, 2.94201, 0.154632, 0.72, 3.141593, 0.0, 0.699054)
+            }
+            return 3.141593
+        }
+        // centre ease full: the turn, radians
+        m1_rot: fn(x: float) -> float {
+            if x <= 0.16 {
+                return 0.0
+            }
+            if x < 0.44 {
+                return self.bz(x, 0.16, 0.0, 0.0, 0.76845, 0.44, 6.009849, 5.88159, 0.599673)
+            }
+            if x < 0.72 {
+                return self.bz(x, 0.44, 6.009849, 5.88159, 0.154632, 0.72, 6.283185, 0.0, 0.699054)
+            }
+            return 6.283185
+        }
+        // centre swing: the turn, radians
+        m2_rot: fn(x: float) -> float {
+            if x <= 0.16 {
+                return 0.0
+            }
+            if x < 0.44 {
+                return self.bz(x, 0.16, 0.0, 0.0, 0.728965, 0.44, 3.316126, 1.297884, 0.416999)
+            }
+            if x < 0.64 {
+                return self.bz(x, 0.44, 3.316126, 1.297884, 0.343752, 0.64, 3.123157, (0.0 - 0.195416), 0.355451)
+            }
+            if x < 0.8 {
+                return self.bz(x, 0.64, 3.123157, (0.0 - 0.195416), 0.266518, 0.8, 3.141593, 0.0, 0.668474)
+            }
+            return 3.141593
+        }
+        // side ease: the turn, radians
+        m3_rot: fn(x: float) -> float {
+            if x <= 0.12 {
+                return (0.0 - 0.0)
+            }
+            if x < 0.44 {
+                return self.bz(x, 0.12, (0.0 - 0.0), 0.0, 0.77161, 0.44, 2.979169, 2.960051, 0.552465)
+            }
+            if x < 0.72 {
+                return self.bz(x, 0.44, 2.979169, 2.960051, 0.182297, 0.72, 3.141593, 0.0, 0.528414)
+            }
+            return 3.141593
+        }
+        // side swing: the turn, radians
+        m4_rot: fn(x: float) -> float {
+            if x <= 0.12 {
+                return 0.0
+            }
+            if x < 0.44 {
+                return self.bz(x, 0.12, 0.0, 0.0, 0.765773, 0.44, 3.316126, 1.297884, 0.416999)
+            }
+            if x < 0.64 {
+                return self.bz(x, 0.44, 3.316126, 1.297884, 0.343752, 0.64, 3.123157, (0.0 - 0.195416), 0.355451)
+            }
+            if x < 0.8 {
+                return self.bz(x, 0.64, 3.123157, (0.0 - 0.195416), 0.266518, 0.8, 3.141593, 0.0, 0.668474)
+            }
+            return 3.141593
+        }
+        // The state of move m at comp time x: the turn (radians, clockwise),
+        // and the offset along and across the move's direction (frames).
+        state: fn(m: float, x: float) -> vec4 {
+            if m < 0.5 {
+                return vec4(self.m0_rot(x), 0.0, 0.0, 0.0)
+            }
+            if m < 1.5 {
+                return vec4(self.m1_rot(x), 0.0, 0.0, 0.0)
+            }
+            if m < 2.5 {
+                return vec4(self.m2_rot(x), 0.0, 0.0, 0.0)
+            }
+            if m < 3.5 {
+                return vec4(self.m3_rot(x), 0.0, 0.0, 0.0)
+            }
+            return vec4(self.m4_rot(x), 0.0, 0.0, 0.0)
+        }
+        // The comp-time span the fader runs over for move m: a whole shutter
+        // before its first key to just after its last.
+        span: fn(m: float) -> vec2 {
+            if m < 0.5 {
+                return vec2(0.120444, 0.724)
+            }
+            if m < 1.5 {
+                return vec2(0.120444, 0.724)
+            }
+            if m < 2.5 {
+                return vec2(0.120444, 0.804)
+            }
+            if m < 3.5 {
+                return vec2(0.080444, 0.724)
+            }
+            return vec2(0.080444, 0.804)
+        }
+        // Where move m turns, in frames along and across its direction from
+        // the middle of the frame.
+        pivot: fn(m: float) -> vec2 {
+            if m < 0.5 {
+                return vec2(0.0, 0.0)
+            }
+            if m < 1.5 {
+                return vec2(0.0, 0.0)
+            }
+            if m < 2.5 {
+                return vec2(0.0, 0.0)
+            }
+            if m < 3.5 {
+                return vec2(1.0, 0.0)
+            }
+            return vec2(1.0, 0.0)
+        }
+        // Mirror tiling: 0..1 as it is, 1..2 reflected, and so on both ways.
+        mirror: fn(q: vec2) -> vec2 {
+            let f = q - 2.0 * floor(q * 0.5)
+            return f + step(vec2(1.0, 1.0), f) * (vec2(2.0, 2.0) - 2.0 * f)
+        }
+        // A point turned back by r (r clockwise on screen, y down).
+        unturn: fn(v: vec2, r: float) -> vec2 {
+            let c = cos(r)
+            let s = sin(r)
+            return vec2(v.x * c + v.y * s, v.y * c - v.x * s)
+        }
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            // PUNCH, ROLL and SHAKE: the frame point remapped before the move
+            // reads it, a mix by the dials' distance from rest, so at rest the
+            // move below reads its own uv to the bit.
+            let ksp = self.span(floor(clamp(self.user.x, 0.0, 1.0) * 4.999))
+            let ktc = clamp((0.32 - ksp.x) / (ksp.y - ksp.x), 0.0, 1.0)
+            let kb = exp(0.0 - (t - ktc) * (t - ktc) * 12.0) * clamp(min(t, 1.0 - t) * 10.0, 0.0, 1.0)
+            let kasp = self.aspect()
+            let kc = (uv - vec2(0.5, 0.5)) * vec2(kasp, 1.0)
+            let ka = (self.user_b.z * 2.0 - 1.0) * 0.6 * kb
+            let kr = vec2(kc.x * cos(ka) + kc.y * sin(ka), kc.y * cos(ka) - kc.x * sin(ka)) / (1.0 + 0.8 * self.user_b.y * kb)
+            let ksh = vec2(sin(t * 97.0 + 1.3) + 0.5 * sin(t * 211.0 + 4.0), sin(t * 83.0 + 4.1) + 0.5 * sin(t * 173.0 + 0.7)) * (0.04 * self.user_b.w * kb)
+            let kuv = kr / vec2(kasp, 1.0) + vec2(0.5, 0.5) + ksh
+            let uv = mix(uv, kuv, min(abs(self.user_b.z * 2.0 - 1.0) + self.user_b.y + self.user_b.w, 1.0))
+            let mv = floor(clamp(self.user.x, 0.0, 1.0) * 4.999)
+            let av = clamp(self.user.y, 0.0, 1.0)
+            let snap = floor(av * 8.0 + 0.5) * 0.125
+            let ang = mix(av, snap, step(abs(av - snap), 0.012)) * 6.28318530718
+            let dir = vec2(cos(ang), sin(ang))
+            let side = vec2(0.0 - dir.y, dir.x)
+            // TURN: the side picks the sense, the distance from the middle the
+            // amount, the move's own a quarter from either end.
+            let tv = clamp(self.user.z, 0.0, 1.0)
+            let d = abs(tv * 2.0 - 1.0)
+            let amount = (step(0.5, tv) * 2.0 - 1.0) * (mix(0.5, 1.0, clamp(d * 2.0, 0.0, 1.0)) + max(d - 0.5, 0.0))
+            let sp = self.span(mv)
+            let x = mix(sp.x, sp.y, clamp(t, 0.0, 1.0))
+            let after = step(0.32, x)
+            let fin = self.state(mv, 1.0) * after
+            let held = self.state(mv, x) - fin
+            let pv = self.pivot(mv)
+            let hinge = vec2(0.5, 0.5) + dir * pv.x + side * pv.y
+            let asp = self.aspect()
+            let px = vec2(asp, 1.0)
+            let jit = hash_sin2(uv * 391.7 + vec2(t, t * 1.7))
+            let mut acc = vec3(0.0, 0.0, 0.0)
+            let mut i = 0.0
+            loop {
+                if i > 11.5 {
+                    break
+                }
+                // Half the turn blurred over the long shutter, half held.
+                let r = (self.state(mv, x + 0.035556 * (i + jit) / 12.0).x - fin.x + held.x) * 0.5 * amount
+                let p = (uv - hinge) * px
+                let q = self.unturn(p, r) / px + hinge
+                acc = acc + self.deck_a(self.mirror(q)).xyz * (1.0 - after) + self.deck_b(self.mirror(q)).xyz * after
+                i = i + 1.0
+            }
+            return vec4(acc / 12.0, 1.0)
+        }
+    }
+}

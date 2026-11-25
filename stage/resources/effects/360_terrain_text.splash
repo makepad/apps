@@ -1,0 +1,23 @@
+// TERRAIN TEXT — the track title tiled at an angle and poured diagonally
+// down a jagged landscape built from the sound: every row of the land is
+// a moment of the spectrum, the newest at the horizon, so the peaks roll
+// toward the camera as the music plays; the bass lifts the whole range,
+// the kick shoves the lettering on, ridges burn and valleys go dark.
+//
+// Drawn by the kinetic kit `360_terrain_text` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "Terrain Text"
+    engine: "kinetic"
+    kit: "360_terrain_text"
+    category: "generative"
+    seed: 27
+    text_source: "title"
+    text: "STAGE"
+    case: "upper"
+    color_bg: #x05030a
+    color_a: #xff3b6b
+    color_b: #x1b0f3a
+    color_c: #xfff0c8
+}

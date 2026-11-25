@@ -1,0 +1,2209 @@
+// ECHOES — a word trailed by stacked copies of itself, in one of ten forms
+// the FORM dial picks: OUTLINE ECHO, ECHO STACK, LAYER WAVE, LAYER VORTEX,
+// MIRROR FLIP, LETTER SMEAR, ECHO METER, STOMP, ECHO BOUNCE, MIRROR WORD.
+// Each form keeps its own words, type, picture and palette and moves on its
+// own clock, as below; FORM cuts cleanly between them.
+// OUTLINE ECHO: a word cut from black card with a white keyline, and a
+// stack of its echoes peeling back behind it into depth, one echo landing
+// a beat with a small overshoot until the stack stands six deep; each
+// echo's keyline greyer than the one in front, the last one red. The stack
+// holds and sways as the eye drifts round it, then in the last beat and a
+// half of the sixteen-beat phrase it folds back into the word, the letters
+// pushed apart as it closes and drawn back together as the next stack
+// starts. Front cards hide what is behind them; behind it all a fine grid
+// of dots. In a tall frame the eye looks down more steeply so the stack
+// climbs the frame, and a text of several words stacks one word to a row.
+// ECHO STACK: a solid word at the centre shedding echoes on every beat: a
+// pair leaves it each beat, one rising upright, one sinking mirrored like
+// a reflection, fast off the word and slowing as it goes, squashing a
+// little and fading toward the edge, so the stack packs tighter toward the
+// top and bottom like an accordion. Every echo a black card with a white
+// keyline, the nearer hiding the one behind; the pair that leaves on a
+// bar's first beat carries a red keyline. The word nods on the beat. In a
+// tall frame several words stack one to a row.
+// LAYER WAVE: one word flies a looping figure-eight across the frame and
+// every place it has been in the last two and a half beats stays behind as
+// a copy, a ribbon of the word laid card over card (a new text starts a
+// fresh ribbon). It runs the figure at an even pace, a quarter loop every
+// two beats, the copies folding into a curl at the four tight turns of
+// each loop and stretching out through the middle. Every copy a white word
+// with a black keyline, each older one greyer and a little smaller, the
+// last one red; the word leans into its swing, and every two loops the
+// figure rolls over so the ribbon curls the other way. The figure lies
+// wide and low in a wide frame and stands tall in a square or tall one.
+// LAYER VORTEX: the word zooms up out of the middle past full size (its
+// copies a tunnel of smaller outlines behind it) and settles; then it pulls
+// in to fit a circle and makes one full clockwise turn, slow, fast, slow to
+// land on the bar, its copies, each a moment late and a little smaller and
+// greyer, fanning round the centre into a spinning vortex that winds back
+// into the word as it lands. It breathes out, turns once more the other
+// way, and at the end of the sixteen-beat phrase drops away into the middle
+// and zooms up again. A fine red ring round the vortex shows only while it
+// spins; the vortex always fits the frame's shorter side as a circle.
+// MIRROR FLIP: a word standing on a thin red rule turns over it like a flap
+// on a hinge, one whole turn in a single stroke: on the third beat of a bar
+// it tips toward the eye, speeds through the half turn, where it swings
+// under the rule upside down as its own dimmer reflection, comes up from
+// behind and lands upright, softly, on the downbeat six beats later. The
+// eye leans after it, so the rule rides down and up through the frame. The
+// turn drags a fan of echoes behind it that close up into the word after
+// it lands. In a tall frame several words stack one to a row.
+// LETTER SMEAR: a word whose end letters throw trains of copies of
+// themselves. Every eight beats the letters grow in one after another, set
+// wide apart, while the view pushes in close; the gaps snap shut and the
+// view pulls slowly back. Then the first letter throws a train of copies
+// out to the left and the last letter one to the right, opening out from
+// squeezed thin until they stand about a letter apart, fading to grey down
+// each train, the tip of the right train red. Before the phrase ends the
+// trains sag into hanging arcs, then flatten and pull back into their
+// letters; the clean word holds and shrinks to half its size, and the next
+// phrase grows it back from there, so it never leaves the frame. A single
+// word in a tall frame (or with COLUMN up) stacks one letter to a row and
+// every letter spreads both ways round a drum.
+// ECHO METER: a word punched in from far away, its echoes thrown up and
+// down out of it letter by letter like the bars of a level meter. An
+// eight-beat phrase: the word rushes up from a third of its size and lands
+// with a small kick; behind it every letter throws a column of echoes, a
+// tall one upward and a shorter one downward, each echo a black card with
+// a white keyline greying with distance, the columns opening one after
+// another from the left. From beat two each column pumps like a meter,
+// jumping to its own height on the beat and sinking slowly under a thin
+// red peak mark that holds a moment and falls; every bar's downbeat throws
+// them all high. On beat six the columns snap back into the word, farthest
+// echoes first; in the last beat the word flies at the eye, its letters
+// turning to keylined cards, three fading ghosts behind it. With sound
+// playing each column also follows its part of the spectrum, bass at the
+// left. The columns stand lower in a wide frame and taller in a square or
+// tall one; in a tall frame several words stack one to a row, each with
+// its own columns.
+// STOMP: a word that stomps out of a trail of its own outlines and through
+// the lens, once a bar. The trail of keyline copies crosses the frame on a
+// diagonal from the lower right up to the upper left, set like footprints:
+// every other copy a step to one side and turned a little outward. The
+// copy in the slot at the centre stomps: on the downbeat it fills solid
+// white and jumps toward the eye to nearly twice its size with a hard
+// little overshoot while the trail jolts; through its first beat it
+// flickers on the sixteenths to a red outline, it nods on the next two
+// beats, then on beat three it leaves for the eye ever faster, draining to
+// a white keyline, and passes through the lens on beat four. The trail
+// glides one copy up and the next settles into the slot on the downbeat:
+// left foot, right foot. The copies to come stand in grey keylines, the
+// next one red; the stomped ones stay behind as dim, finer footprints;
+// every beat a flash runs out from the slot along the trail.
+// ECHO BOUNCE: tall condensed letters that drop to a fine grey floor line
+// low in the frame and bounce back up, each trailing a column of hollow
+// outline echoes of itself. On every bar's downbeat the word sits on the
+// floor, red marks flashing under its letters; the letters spring up one
+// after another, braking into place above the middle, the trail
+// stretching down to the floor and packing into the letter as it settles.
+// From beat 2.5 the letters let go one after another and fall, gathering
+// speed, the later ones faster, so every letter hits the floor together on
+// the next downbeat. The first bounce of the eight-beat phrase runs left
+// to right, the second right to left. The letter is solid white, its
+// echoes open white keylines greying as they age. In a tall frame the word
+// stands lower, and a text of several words stacks one word to a row that
+// bounces as one block.
+// MIRROR WORD: a word and its reflection on the blades of a paddle wheel:
+// printed on twelve blades round a level axle just under its feet, it
+// shows upright on the blade square to the eye, mirrored below on the one
+// hanging down, and squashed toward the axle on the blades between, a stack
+// of echoes packed tighter toward the mirror line. Every blade a card with
+// a fine black keyline, white square to the eye, greying edge on, the
+// mirrored side dimmer; the blade opposite the word a black card with a
+// red keyline. A sixteen-beat phrase: the clean word stands alone, the
+// blades fan out of it over the first beat and a half, from beat 2 the
+// wheel rolls a twelfth of a turn on every beat, its front rising, each
+// letter a moment after the one before so a ripple runs through the word
+// left to right, and from beat 14 the blades fold back into the word. A
+// text that wraps turns one wheel per line; in a tall frame several words
+// stack one to a row, each on its own wheel.
+// Pattern: OUTLINE ECHO, ECHO STACK, LAYER WAVE, LAYER VORTEX, MIRROR FLIP,
+// ECHO METER and STOMP are A PICTURE AND A SCREEN: the glyphs draw flat
+// into the form's picture (OUTLINE ECHO, ECHO STACK, MIRROR FLIP and
+// STOMP: the line, the words stacked and a marker carrying the stacked
+// block's aspect; ECHO METER the line and the words stacked, each letter's
+// ink carrying its number over a `|` cut to the letter's column; the
+// others the word once) and the backdrop lays the copies out, newest or
+// nearest first, each one's card and keyline from the picture's ink
+// (OUTLINE ECHO and MIRROR FLIP through their own camera). LETTER SMEAR
+// and MIRROR WORD are COPIES: every letter drawn 17 (64: a wheel of blades
+// of five records each) times, the animator places each record and the
+// vertex `deform` fits the layout to the frame. ECHO BOUNCE is both: its
+// letters draw once into the picture, and on the screen each letter is
+// drawn 16 times (a floor mark, its echoes, itself) placed by the
+// `deform`, each echo's keyline cut from the picture in the look.
+// Dials: FORM (ten equal ranges: OUTLINE ECHO, ECHO STACK, LAYER WAVE,
+// LAYER VORTEX, MIRROR FLIP, LETTER SMEAR, ECHO METER, STOMP, ECHO BOUNCE,
+// MIRROR WORD), ECHOES (every form but STOMP: how many echoes, or how long
+// they last: OUTLINE ECHO three to nine, ECHO STACK an echo's life four to
+// eight beats, LAYER WAVE and LAYER VORTEX the copies, MIRROR FLIP six to
+// eighteen, LETTER SMEAR three to eight copies a side, ECHO METER three to
+// nine up each column, ECHO BOUNCE six to fourteen, MIRROR WORD six to
+// sixteen blades), REACH (how far apart the echoes stand: OUTLINE ECHO
+// their spacing, ECHO STACK how far they travel, LAYER WAVE how far the
+// figure reaches, MIRROR FLIP the beats between echoes, LETTER SMEAR how
+// far apart the copies stand, ECHO METER how high the columns stand, STOMP
+// the gap between copies along the trail, ECHO BOUNCE the time between two
+// echoes), KEYLINE (the line weight: OUTLINE ECHO, ECHO STACK, LAYER WAVE,
+// LAYER VORTEX, ECHO METER, STOMP, ECHO BOUNCE), SWAY (OUTLINE ECHO: how
+// far the eye drifts round), SQUASH (ECHO STACK: how much the echoes
+// flatten), LEAN (LAYER WAVE: how far the word leans into a swing), WIND
+// (LAYER VORTEX: how much smaller the copies get as they wind in), HALO
+// (LAYER VORTEX: the red ring), SETTLE (MIRROR FLIP: the swing past on
+// landing), REFLECT (MIRROR FLIP: how bright the hanging word is; MIRROR
+// WORD: how bright the mirrored side is), DROOP (LETTER SMEAR: how deep the
+// trains sag), COLUMN (LETTER SMEAR: stack the letters round the drum in
+// any frame), BEAT (in the place of the old PUMP: how hard the beat drives
+// the motion: 0 glides with no hits on the beat, 1 the full beat; a light
+// touch by default. OUTLINE ECHO: each echo landing with its overshoot (a
+// steady glide below 1) and the stack's breath; ECHO STACK: the word's nod,
+// and below 1 a new pair fades in instead of popping out of the word; ECHO
+// METER: how hard the columns pump (1 the old full pump; 0 stands them all
+// full, like a still stack) and the word's landing kick; STOMP: the pop,
+// jolt, nod, flicker and flashes, the trail's step (a steady glide below 1,
+// the word riding its copy; its pop glides up, the pass through the lens
+// stays quick); ECHO BOUNCE: the hard landing and kick off the floor (a
+// soft turn at 0) and the red floor marks; MIRROR WORD: the wheel's push
+// on every beat (below 1 each letter takes a short soft step at its own
+// time, spread through the beat, so the word stands and reads); LAYER WAVE,
+// LAYER VORTEX, MIRROR FLIP and LETTER SMEAR move over their phrase and
+// take no beat), STRIDE (STOMP: how far the footprints step aside and turn;
+// none sets them in a straight line), TWIST (MIRROR WORD: how far each
+// letter lags the one before it; none turns the word as one rigid wheel).
+
+// The form FORM picks: 0 OUTLINE ECHO, 1 ECHO STACK, 2 LAYER WAVE, 3 LAYER
+// VORTEX, 4 MIRROR FLIP, 5 LETTER SMEAR, 6 ECHO METER, 7 STOMP, 8 ECHO
+// BOUNCE, 9 MIRROR WORD.
+fn ec_form(x) { min(floor(clamp(x, 0.0, 1.0) * 10.0), 9.0) }
+
+// ---- OUTLINE ECHO (animator)
+fn spread_at(b) {
+    let cb = wrap(b, 16.0)
+    let open = 1.0 - pow(1.0 - clamp(cb / 2.0, 0.0, 1.0), 3.0)
+    let close = clamp((cb - 14.5) / 1.5, 0.0, 1.0)
+    0.24 * (1.0 - open) + 0.24 * close * close
+}
+
+// ---- LETTER SMEAR (animator)
+fn ls_s5(x) {
+    let t = clamp(x, 0.0, 1.0)
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+fn ls_out2(x) {
+    let t = 1.0 - clamp(x, 0.0, 1.0)
+    1.0 - t * t
+}
+fn ls_out3(x) {
+    let t = 1.0 - clamp(x, 0.0, 1.0)
+    1.0 - t * t * t
+}
+fn ls_in3(x) {
+    let t = clamp(x, 0.0, 1.0)
+    t * t * t
+}
+// A letter's size never drops under half: it shrinks to half at the end of
+// the phrase and grows from half at the start (a soft floor, exact above
+// two thirds), so the word stays on screen across the turn.
+fn ls_floor(f) {
+    let hh = max(0.16 - abs(f - 0.5), 0.0) / 0.16
+    max(f, 0.5) + 0.04 * hh * hh
+}
+// The in's clock: (beats since the in began, whether this phrase lets
+// the word go: 1, or holds on for a late text: 0).
+fn ls_clock(time, text_at, bpm, beat) {
+    let p = wrap(beat, 8.0)
+    let s = max(time - text_at, 0.0) * bpm / 60.0
+    let pa = p - s
+    if pa >= 0.0 {
+        vec2(s, 1.0 - step(1.4, pa))
+    } else {
+        if pa > -6.6 { vec2(s, 1.0) } else { vec2(p, 1.0) }
+    }
+}
+// Extra letter spacing (in ems): wide on the way in (opening on from the
+// spacing the last word left at), snapped shut, opened a little while the
+// trains run, shut again, then wide on the way out.
+fn ls_track(u, v, outs, n) {
+    let shut = 0.55 * (1.0 - ls_out3((u - 0.7) / 1.2)) - 0.2 * (1.0 - ls_s5(u / 0.4))
+    let open = 0.34 * clamp(5.0 / max(n - 1.0, 1.0), 0.35, 1.0) * ls_s5((u - 2.5) / 1.6) * (1.0 - outs * ls_s5((v - 6.0) / 1.0))
+    let leave = outs * 0.35 * ls_in3((v - 7.45) / 0.5)
+    shut + open + leave
+}
+// Which train copy c (1..) of a letter belongs to: (side -1 left / +1
+// right, rank along the train, has a train). An end letter that is both
+// first and last sends its copies both ways in turn.
+fn ls_side(c, isl, isr) {
+    let both = isl * isr
+    let odd = step(0.25, fract(c * 0.5))
+    let sd = if both > 0.5 { 1.0 - 2.0 * odd } else { if isl > 0.5 { -1.0 } else { 1.0 } }
+    let k = if both > 0.5 { floor((c + 1.0) * 0.5) } else { c }
+    vec3(sd, k, max(isl, isr))
+}
+// A copy's place on a level train that sags into a hanging arc on the way
+// back: (offset x, offset y, turn, width squeeze; 0 hides it).
+fn ls_train(m, nshow, u, v, outs, dist, th) {
+    let k = m.y
+    let e1 = ls_out2((u - 2.4 - (k - 1.0) * 0.07) / 2.0)
+    let r = outs * ls_s5((v - 5.8 - (nshow - k) * 0.04) / 1.3)
+    let e = e1 * (1.0 - r)
+    let len = k * dist * e
+    let kap = max(th / max(dist, 0.0001), 0.00001)
+    let ax = sin(kap * len) / kap
+    let ay = (1.0 - cos(kap * len)) / kap
+    let sq = mix(0.22, 1.0, ls_s5(e * 1.3))
+    let on = step(k, nshow + 0.5) * step(0.003, e) * m.z
+    vec4(m.x * ax, 0.0 - ay, 0.0 - m.x * kap * len, sq * on)
+}
+
+// ---- ECHO BOUNCE (animator)
+fn eb_q5o(x) {
+    let t = 1.0 - clamp(x, 0.0, 1.0)
+    1.0 - t * t * t * t * t
+}
+fn eb_q5i(x) {
+    let t = clamp(x, 0.0, 1.0)
+    t * t * t * t * t
+}
+fn eb_s3(x) {
+    let t = clamp(x, 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+// Letter k of n at absolute beat b (the text born at beat `born`): (drop
+// 0 at rest .. 1 on the floor, hop in caps (unused, 0), red of its floor
+// mark, 0). A bounce every four beats (a bar): the first of the phrase's
+// two runs left to right, the second right to left. BEAT (bt) blends the
+// hard landing and kick off the floor with a soft turn there, and fades
+// the floor marks.
+fn eb_state(b, born, k, n, st, bt) {
+    let p = wrap(b, 4.0)
+    let pa = born - (b - p)
+    let s = b - born
+    let u = p
+    let outs = 1.0
+    if pa > -0.001 {
+        // Arrived in this bar: bounce from the arrival; fall at its end
+        // only if there is time to stand.
+        u = s
+        outs = 1.0 - step(0.6, pa)
+    } else {
+        // Arrived late in the last bar (which held): stay up.
+        if pa > -3.4 { u = s }
+    }
+    let back = wrap(floor((b + 0.0001) / 4.0), 2.0)
+    let kk = k + (n - 1.0 - 2.0 * k) * step(0.5, back)
+    let tk = kk * st
+    let xr = (u - tk) / 1.0
+    let er = eb_q5o(xr)
+    let h = 1.0 - (er + (eb_s3(xr) - er) * (1.0 - bt))
+    // The fall: letting go one after another, all landing on the downbeat.
+    let f0 = 2.5 + kk * st * 0.85
+    let xf = (p - f0) / max(4.0 - f0, 0.2)
+    let ef = eb_q5i(xf)
+    let hf = outs * (ef + (eb_s3(xf) - ef) * (1.0 - bt))
+    h = max(h, hf)
+    // The floor mark: red from the impact until the letter leaves.
+    let red = 1.0 - clamp((u - tk) / 0.6, 0.0, 1.0)
+    vec4(h, 0.0, red * step(0.0 - 0.001, u) * bt, 0.0)
+}
+
+// ---- MIRROR WORD (animator)
+fn mw_s5(x) {
+    let t = clamp(x, 0.0, 1.0)
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+// The in's clock: (beats since the in began, whether this phrase folds the
+// wheel shut at its end: 1, or rolls on for a late text: 0).
+fn mw_clock(time, text_at, bpm, beat) {
+    let p = wrap(beat, 16.0)
+    let s = max(time - text_at, 0.0) * bpm / 60.0
+    let pa = p - s
+    if pa >= 0.0 {
+        vec2(s, 1.0 - step(2.0, pa))
+    } else {
+        if pa > -14.0 { vec2(s, 1.0) } else { vec2(p, 1.0) }
+    }
+}
+// Steps of the wheel done by beat x of the roll: one a beat, each a quick
+// push that swings a hair past and settles; below full BEAT (bt) the push
+// turns into a short soft step (the letters' steps are spread through the
+// beat by the caller).
+fn mw_steps(x, bt) {
+    let y = max(x, 0.0)
+    let f = fract(y)
+    let e1 = back_out(clamp(f / 0.8, 0.0, 1.0), 0.9)
+    let e0 = mw_s5(f / 0.35)
+    floor(y) + (e1 + (e0 - e1) * (1.0 - bt))
+}
+
+Kinetic{
+    name: "ECHOES"
+    text: "JUMP"  case: @upper  font: @bold
+    depth: 0.0  wrap: 13.0  copies: 3
+    picture: {width: 4096 height: 2048 view: 4.0}
+    colors: {bg: #x000000 a: #xffffff b: #x242424 c: #xff0000}
+    dials: {form: 0.05 echoes: 0.5 reach: 0.5 keyline: 0.5 sway: 0.5 squash: 0.5 lean: 0.5 wind: 0.5 halo: 0.5 settle: 0.5 reflect: 0.5 droop: 0.7 column: 0.0 beat_amt: 0.25 stride: 0.5 twist: 0.5}
+    form_dial: @form
+    forms: [
+        {name: "OUTLINE ECHO"}
+        {name: "ECHO STACK" text: "MOTION TYPE" wrap: 14.0 colors: {b: #x1c1c1c}}
+        {name: "LAYER WAVE" text: "GROOVE" size: 1.0 wrap: nil copies: 1 picture: {width: 2048 height: 512 view: 2.0} colors: {b: #x5a5a5a}}
+        {name: "LAYER VORTEX" text: "SPIN AROUND" font: @roboto axes: {wght: 900 wdth: 112} size: 1.0 wrap: nil copies: 1 picture: {width: 2048 height: 512 view: 2.0} colors: {b: #x6a6a6a}}
+        {name: "MIRROR FLIP" text: "FLUX" wrap: 14.0 colors: {b: #x2a2a2a}}
+        {name: "LETTER SMEAR" text: "ENCORE" font: @roboto weight: 640 axes: {wdth: 100} size: 1.0 align: @center wrap: 400.0 copies: 17 picture: nil camera: {fov: 30} colors: {b: #x383838}}
+        {name: "ECHO METER" text: "LOUDER" font: @roboto weight: 900 axes: {wdth: 25} wrap: 14.0 copies: 4 alphabet: "|" colors: {b: #x3a3a3a}}
+        {name: "STOMP" text: "THUMP" font: @roboto weight: 900 axes: {wdth: 25} wrap: 14.0 colors: {b: #x2e2e2e}}
+        {name: "ECHO BOUNCE" text: "BOUNCING" font: @roboto axes: {wght: 900 wdth: 25 opsz: 144} size: 1.0 align: @center tracking: 0.07 wrap: nil copies: 16 alphabet: "|" picture: {width: 4096 height: 1024 view: 2.0} screen: true camera: {fov: 30} colors: {b: #x5a5a5a}}
+        {name: "MIRROR WORD" text: "KARAOKE" font: @roboto weight: 760 axes: {wdth: 132} size: 1.0 align: @center wrap: 14.0 line_gap: 1.2 copies: 64 picture: nil camera: {fov: 18} colors: {b: #x2e2e2e}}
+    ]
+    glyph: fn(g, o) {
+        let f = ec_form(form)
+        if f < 0.5 || abs(f - 1.0) < 0.5 || abs(f - 4.0) < 0.5 || abs(f - 7.0) < 0.5 {
+            // OUTLINE ECHO, ECHO STACK, MIRROR FLIP, STOMP: THE PICTURE holds the
+            // text twice and a marker. Copy 0: the text as the kit lays it,
+            // fitted into the top half. Copy 1: its words stacked one to a
+            // row, centred, fitted into the bottom half (for tall frames).
+            // Copy 2 of the first glyph: a small square at the left end of
+            // the band between the halves whose colour carries the stacked
+            // block's aspect, so the screen can place it. OUTLINE ECHO
+            // spreads its letters as the stack opens and closes.
+            let fx = if f < 0.5 { 0.72 } else { 0.9 }
+            let half_h = 0.46 * view_h
+            let maxw = 0.001
+            let j = 0.0
+            while j < g.count - 0.5 {
+                maxw = max(maxw, glyphs[int(j)].word_w)
+                j = j + 1.0
+            }
+            let rows = max(g.words, 1.0)
+            let pitch = 1.25 * size
+            let hb = (rows - 1.0) * pitch + size
+            let sp = if f < 0.5 { spread_at(beat) } else { 0.0 }
+            if g.copy < 0.5 {
+                let ka = min(fx * view_w / max(width, 0.001), half_h / max(height, 0.001))
+                o.pos = vec3(g.rest.x * ka * (1.0 + sp), 0.25 * view_h + g.rest.y * ka, 0.0)
+                o.scale = vec3(ka)
+            } else {
+                if g.copy < 1.5 {
+                    let kb = min(fx * view_w / maxw, half_h / hb)
+                    let y = 0.0 - 0.25 * view_h + ((rows - 1.0) * 0.5 - g.word) * pitch * kb
+                    o.pos = vec3((g.rest.x - g.word_c.x) * kb * (1.0 + sp), y + (g.rest.y - g.word_c.y) * kb, 0.0)
+                    o.scale = vec3(kb)
+                } else {
+                    let side = 0.03 * view_h
+                    let on = 1.0 - step(0.5, g.index)
+                    let v = clamp(maxw / hb / 8.0, 0.0, 0.999) * 255.0
+                    o.pos = vec3(0.0 - 0.5 * view_w + 0.03 * view_h, 0.0, 0.0)
+                    o.scale = vec3(side / max(g.size.x, 0.001), side / max(g.size.y, 0.001), 1.0) * on
+                    o.color = vec4(floor(v) / 255.0, fract(v), 1.0, 1.0)
+                }
+            }
+        } else {
+            if f < 3.5 {
+                // LAYER WAVE, LAYER VORTEX: the word once, fitted into
+                // the picture.
+                let k = min(0.94 * view_w / max(width, 0.001), 0.8 * view_h / max(height, 0.001))
+                o.pos = g.rest * k
+                o.scale = vec3(k)
+            } else {
+                if f < 5.5 {
+                    // LETTER SMEAR: every letter and its train (ECHOES 0.5 is
+                    // the old TRAIN 0.4).
+                    let train = max(echoes * 0.8, 0.4 + (echoes - 0.5) * 1.2)
+                    let ck = ls_clock(time, text_at, bpm, beat)
+                    let u = ck.x
+                    let outs = ck.y
+                    let v = wrap(beat, 8.0)
+                    let n = max(g.count, 1.0)
+                    // Drawn in record order: copy 0 first, so the train's tip
+                    // comes first and the letter itself last (on top).
+                    let c = max(g.copies, 1.0) - 1.0 - g.copy
+                    let nl = floor(3.0 + 5.0 * clamp(train, 0.0, 1.0) + 0.5)
+                    let ncol = min(nl + 1.0, 8.0)
+                    // This letter's line and word (first and last index), the
+                    // widest word.
+                    let l0 = 1000000.0
+                    let l1 = -1.0
+                    let w0 = 1000000.0
+                    let w1 = -1.0
+                    let maxw = 0.001
+                    let j = 0.0
+                    while j < n - 0.5 {
+                        let q = glyphs[int(j)]
+                        maxw = max(maxw, q.word_w)
+                        if abs(q.line - g.line) < 0.5 {
+                            l0 = min(l0, q.index)
+                            l1 = max(l1, q.index)
+                        }
+                        if abs(q.word - g.word) < 0.5 {
+                            w0 = min(w0, q.index)
+                            w1 = max(w1, q.index)
+                        }
+                        j = j + 1.0
+                    }
+                    let trk = ls_track(u, v, outs, n) * size
+                    // On a line.
+                    let il = g.index - l0
+                    let bl = vec2(g.rest.x + (il - (l1 - l0) * 0.5) * trk, g.rest.y)
+                    // Stacked: one word to a row, or one letter to a row (a
+                    // single word).
+                    let rows = max(g.words, 1.0)
+                    let col = step(g.words, 1.5) * step(1.5, n) * step(n, 9.5)
+                    let iw = g.index - w0
+                    let brx = g.rest.x - g.word_c.x + (iw - (w1 - w0) * 0.5) * trk
+                    let bry = ((rows - 1.0) * 0.5 - g.word) * 1.3 * size + g.rest.y - g.word_c.y
+                    let bcy = ((n - 1.0) * 0.5 - g.index) * (1.1 * size + trk) + g.rest.y - g.line_c.y
+                    let bs = vec2(mix(brx, 0.0, col), mix(bry, bcy, col))
+                    // In: the letters grow one after another; out: they shrink.
+                    let st = min(0.06, 0.45 / max(n - 1.0, 1.0))
+                    let grow = ls_floor(ls_out3((u - 0.02 - g.index * st) / 0.65)) * ls_floor(1.0 - outs * ls_in3((v - 7.45 - g.index * st * 0.5) / 0.45))
+                    let offl = vec4(0.0, 0.0, 0.0, 1.0)
+                    let offs = vec4(0.0, 0.0, 0.0, 1.0)
+                    let tl = 90.0
+                    let ts = 90.0
+                    if c > 0.5 {
+                        let adv = width / n
+                        let dist = (0.55 + 0.9 * reach) * (adv + 0.34 * clamp(5.0 / max(n - 1.0, 1.0), 0.35, 1.0) * size)
+                        let sag = outs * ls_s5((v - 5.0) / 0.8) * (1.0 - ls_s5((v - 5.8) / 1.0))
+                        let th = 0.42 * droop * sag
+                        let isl = 1.0 - step(0.5, g.index - l0)
+                        let isr = 1.0 - step(0.5, l1 - g.index)
+                        let ml = ls_side(c, isl, isr)
+                        offl = ls_train(ml, nl, u, v, outs, dist, th)
+                        let ms = ls_side(c, 1.0 - step(0.5, g.index - w0), 1.0 - step(0.5, w1 - g.index))
+                        offs = ls_train(ms, nl, u, v, outs, dist, th * step(rows, 1.5))
+                        tl = floor(90.0 * mix(0.8, 0.42, (ml.y - 1.0) / max(nl - 1.0, 1.0)) + 0.5)
+                        ts = floor(90.0 * mix(0.8, 0.42, (ms.y - 1.0) / max(nl - 1.0, 1.0)) + 0.5)
+                        // The red tip: the last copy the text's last letter
+                        // throws right.
+                        let last = 1.0 - step(0.5, n - 1.0 - g.index)
+                        if last * step(0.0, ml.x) * (1.0 - step(0.5, abs(ml.y - nl))) > 0.5 { tl = 99.0 }
+                        // A single word stacked one letter to a row: every
+                        // letter spreads both ways round a drum.
+                        if col > 0.5 {
+                            let mc = ls_side(c, 1.0, 1.0)
+                            // A chain: each copy unfolds from behind the one
+                            // inside it.
+                            let acc = 0.0
+                            let ec = 0.0
+                            let jj = 1.0
+                            while jj < mc.y + 0.5 {
+                                ec = ls_s5((u - 2.4 - (jj - 1.0) * 0.24) / 0.8) * (1.0 - outs * ls_s5((v - 5.8 - (ncol - jj) * 0.14) / 0.7))
+                                acc = acc + ec
+                                jj = jj + 1.0
+                            }
+                            let onc = step(mc.y, ncol + 0.5) * step(0.003, ec)
+                            offs = vec4(mc.x * acc, ec * onc, 0.0, 1.0)
+                            ts = floor(90.0 * mix(0.88, 0.5, (mc.y - 1.0) / max(ncol - 1.0, 1.0)) + 0.5)
+                            if last * step(0.0, mc.x) * (1.0 - step(0.5, abs(mc.y - ncol))) > 0.5 { ts = 99.0 }
+                        }
+                    }
+                    o.pos = vec3(bl.x, bl.y, 0.0)
+                    o.rot = vec4(0.0, 0.0, 0.0, 1.0)
+                    o.scale = vec3(grow * g.k, grow * g.k, 1.0)
+                    o.info = vec4(offl.x, offl.y, bs.x, bs.y)
+                    o.color = vec4(offs.x, offs.y, offl.z, offs.z)
+                    o.attr = vec4(tl * 100.0 + ts, offl.w, offs.w, maxw / max(size, 0.001))
+                } else {
+                    if f < 6.5 {
+                        // ECHO METER:
+                        // THE PICTURE. Copies 0 and 1: the ink of the text as set (top
+                        // half) and of its words stacked one to a row (bottom half), each
+                        // block fitted to its half, rows 1.4 caps apart. Copies 2 and 3:
+                        // each letter's column under that ink (drawn behind it).
+                        let lay = wrap(g.copy, 2.0)
+                        let n = max(g.count, 1.0)
+                        let maxw = 0.001
+                        let j = 0.0
+                        while j < n - 0.5 {
+                            maxw = max(maxw, glyphs[int(j)].word_w)
+                            j = j + 1.0
+                        }
+                        let pitch = 1.4
+                        let rows = max(g.lines, 1.0)
+                        let row = g.line
+                        let rcx = g.line_c.x
+                        let rcy = g.line_c.y
+                        let bw = width
+                        let by = size
+                        if lay > 0.5 {
+                            rows = max(g.words, 1.0)
+                            row = g.word
+                            rcx = g.word_c.x
+                            rcy = g.word_c.y
+                            bw = maxw
+                            by = 0.0 - size
+                        }
+                        let hb = (rows - 1.0) * pitch + 1.0
+                        let k = min(7.36 * size / max(bw, 0.001), 1.84 / hb)
+                        let ry = by + ((rows - 1.0) * 0.5 - row) * pitch * size * k
+                        let code = (g.index + 1.0) / 256.0
+                        let wc = bw / max(size, 0.0001) / 64.0
+                        if g.copy < 1.5 {
+                            o.pos = vec3((g.rest.x - rcx) * k, ry + (g.rest.y - rcy) * k, 0.0)
+                            o.scale = vec3(k, k, k)
+                            o.color = vec4(1.0, code, wc, 1.0)
+                            o.attr = vec4(0.0, 0.0, 0.0, 0.0)
+                        } else {
+                            // The column: half way to the neighbours in the row, a little
+                            // past the row's ends.
+                            let lx = g.rest.x - g.size.x * 0.5
+                            let rx = g.rest.x + g.size.x * 0.5
+                            let x0 = lx - 0.16 * size
+                            let x1 = rx + 0.16 * size
+                            if g.index > 0.5 {
+                                let q = glyphs[int(g.index - 1.0)]
+                                let d = abs(q.line - g.line)
+                                if lay > 0.5 {
+                                    d = abs(q.word - g.word)
+                                }
+                                if d < 0.5 {
+                                    x0 = 0.5 * (lx + q.rest.x + q.size.x * 0.5)
+                                }
+                            }
+                            if g.index < n - 1.5 {
+                                let q = glyphs[int(g.index + 1.0)]
+                                let d = abs(q.line - g.line)
+                                if lay > 0.5 {
+                                    d = abs(q.word - g.word)
+                                }
+                                if d < 0.5 {
+                                    x1 = 0.5 * (rx + q.rest.x - q.size.x * 0.5)
+                                }
+                            }
+                            let cx = (0.5 * (x0 + x1) - rcx) * k
+                            let hw = 0.5 * (x1 - x0) * k
+                            let hh = 0.5 * pitch * size * k
+                            o.shape = alpha0
+                            o.pos = vec3(cx, ry, 0.0 - 2.0 * size)
+                            o.rot = vec4(0.0, 0.0, 0.0, 1.0)
+                            // A canvas well over the column whatever the `|`'s size; the
+                            // look cuts it to the column.
+                            o.scale = vec3(70.0 * hw / max(size, 0.0001), 3.0 * hh / max(size, 0.0001), 1.0)
+                            o.color = vec4(0.0, code, wc, 1.0)
+                            o.attr = vec4(1.0, 0.0, 0.0, 0.0)
+                            // Cut to its own half of the picture too.
+                            o.info = vec4(cx - hw, cx + hw, max(ry - hh, by - size), min(ry + hh, by + size))
+                        }
+                    } else {
+                        if f < 8.5 {
+                            // ECHO BOUNCE:
+                            let n = max(g.count, 1.0)
+                            let nc = max(g.copies, 3.0)
+                            let c = g.copy
+                            // The copy: 0 the floor mark, then the echoes oldest first, the
+                            // letter itself last (on top).
+                            let j = nc - 1.0 - c
+                            let ne = floor(6.0 + 8.0 * clamp(echoes, 0.0, 1.0) + 0.5)
+                            let lag = 0.04 + 0.1 * clamp(reach, 0.0, 1.0)
+                            let st = min(0.07, 0.55 / max(n - 1.0, 1.0))
+                            let born = beat - max(time - text_at, 0.0) * bpm / 60.0
+                            // The widest word and the rows (for the stacked layout).
+                            let maxw = 0.001
+                            let q = 0.0
+                            while q < n - 0.5 {
+                                maxw = max(maxw, glyphs[int(q)].word_w)
+                                q = q + 1.0
+                            }
+                            let rows = max(g.words, 1.0)
+                            // THE PICTURE: the line at rest, as large as fits.
+                            let sp = min(0.94 * view_w / max(width, 0.001), 0.8 * view_h / max(height, 0.001))
+                            let lx = g.rest.x
+                            let ly = g.rest.y - g.line_c.y
+                            // Stacked: one word to a row, centred.
+                            let sx = g.rest.x - g.word_c.x
+                            let sy = ((rows - 1.0) * 0.5 - g.word) * 1.15 * size + g.rest.y - g.word_c.y
+                            let k = g.index
+                            let now = eb_state(beat, born, k, n, st, beat_amt)
+                            let bj = max(beat - max(j, 0.0) * lag, born)
+                            let mine = eb_state(bj, born, k, n, st, beat_amt)
+                            let kind = 0.0
+                            let vis = 1.0
+                            let z = 0.0 - 0.003 * j * size
+                            if j < 0.5 {
+                                kind = 1.0
+                                z = 0.0
+                            }
+                            if c < 0.5 {
+                                kind = 2.0
+                                z = 0.0 - 0.06 * size
+                                // Only while red (and, stacked, only under the bottom row: the
+                                // deform reads the row flag in color.z).
+                                vis = step(0.004, now.z)
+                            }
+                            if kind < 0.5 {
+                                // An echo shows only once it stands apart from its letter.
+                                let apart = abs(mine.x - now.x) * 3.0 + abs(mine.y - now.y)
+                                vis = step(j, ne + 0.5) * step(0.004, apart)
+                            }
+                            let hw = g.size.x * 0.5 * sp
+                            let hh = g.size.y * 0.5 * sp
+                            let px = lx * sp
+                            let py = ly * sp
+                            o.pos = vec3(px, py, z)
+                            o.rot = vec4(0.0, 0.0, 0.0, 1.0)
+                            o.scale = vec3(sp, sp, sp)
+                            o.info = vec4(sx, sy, mine.x, mine.y)
+                            if kind > 1.5 {
+                                o.shape = alpha0
+                                o.color = vec4(g.size.x, now.z, step(rows - 1.5, g.word), 0.0)
+                            } else {
+                                o.color = vec4(0.5 + (px - hw) / max(view_w, 0.001), 0.5 - (py - hh) / max(view_h, 0.001), 0.5 + (px + hw) / max(view_w, 0.001), 0.5 - (py + hh) / max(view_h, 0.001))
+                            }
+                            o.attr = vec4(kind, j / max(ne, 1.0), vis, maxw / max(size, 0.001))
+                        } else {
+                            // MIRROR WORD:
+                            let n = max(g.count, 1.0)
+                            // This letter's line and word ink boxes, the widest word.
+                            let lb = 1000000.0
+                            let ll = 1000000.0
+                            let lr = -1000000.0
+                            let wb = 1000000.0
+                            let maxw = 0.001
+                            let j = 0.0
+                            while j < n - 0.5 {
+                                let q = glyphs[int(j)]
+                                maxw = max(maxw, q.word_w)
+                                if abs(q.line - g.line) < 0.5 {
+                                    lb = min(lb, q.rest.y - q.size.y * 0.5)
+                                    ll = min(ll, q.rest.x - q.size.x * 0.5)
+                                    lr = max(lr, q.rest.x + q.size.x * 0.5)
+                                }
+                                if abs(q.word - g.word) < 0.5 {
+                                    wb = min(wb, q.rest.y - q.size.y * 0.5)
+                                }
+                                j = j + 1.0
+                            }
+                            // THE BLADES: nb of them, evenly round the axle; blade 0 the word,
+                            // the one opposite it red.
+                            // Every blade is five records: its card (ri 0) and the four that
+                            // draw its keyline round it (ri 1..4); past twelve blades, four (a
+                            // keyline of three).
+                            let nb = 2.0 * min(floor(3.0 + 6.0 * clamp(echoes, 0.0, 1.0) + 0.5), 8.0)
+                            let per = 5.0 - step(12.5, nb)
+                            let k = floor(g.copy / per + 0.001)
+                            let ri = g.copy - k * per
+                            let ks = if k > nb * 0.5 + 0.25 { k - nb } else { k }
+                            let phi = TAU * ks / nb
+                            // THE CLOCK: a phrase of sixteen beats; each letter a little after
+                            // the one before it.
+                            let ck = mw_clock(time, text_at, bpm, beat)
+                            let st = clamp(twist, 0.0, 1.0) * min(0.14, 0.8 / max(n - 1.0, 1.0))
+                            let ui = ck.x - g.index * st
+                            let vi = wrap(beat, 16.0) - g.index * st
+                            // Open: the blades fan out of the word over a beat and a half.
+                            let open = back_out(clamp(ui / 1.5, 0.0, 1.0), 1.1)
+                            // Roll: a twelfth of a turn on every beat from beat 2.
+                            // BEAT: below 1 the letters' steps spread evenly through the
+                            // beat (each at its own time, none on the beat), so most of the
+                            // word stands still and reads at every moment.
+                            let dsp = ((g.index + 0.5) / n - g.index * st) * (1.0 - beat_amt)
+                            let rr = mw_steps(ui - 2.0 - dsp, beat_amt)
+                            let c = 0.0
+                            if ck.y > 0.5 && vi > 14.0 {
+                                // Fold: from beat 14 the blades close back into the word, which
+                                // lands upright.
+                                let rc = mw_steps(ui - (vi - 14.0) - 2.0 - dsp, beat_amt)
+                                let rl = floor(rc / 12.0 + 0.5) * 12.0
+                                c = mw_s5((vi - 14.0) / 1.2)
+                                rr = mix(rc, rl, c)
+                            }
+                            let spread = open * (1.0 - c)
+                            let th = phi * spread - rr * TAU / 12.0
+                            let lead = 1.0 - step(0.25, abs(ks))
+                            let show = (1.0 - step(nb - 0.5, k)) * max(lead, step(0.01, spread))
+                            let red = (1.0 - step(0.25, abs(ks - nb * 0.5))) * smoothstep(0.15, 0.6, spread)
+                            o.pos = vec3(0.0, 0.0, 0.0)
+                            o.rot = vec4(0.0, 0.0, 0.0, 1.0)
+                            o.scale = vec3(show, show, show)
+                            o.info = vec4(g.rest.x - (ll + lr) * 0.5, g.rest.y - lb, g.rest.x - g.word_c.x, g.rest.y - wb)
+                            o.color = vec4(g.line, g.word, g.lines, g.words)
+                            o.attr = vec4(th, red, maxw / max(size, 0.001), ri)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    camera_fn: fn(c) {
+        // LETTER SMEAR and ECHO BOUNCE: a fixed eye straight on; MIRROR
+        // WORD: a fixed eye straight on, level with the axle. Their deform
+        // fits the word to the frame. The picture forms keep the default
+        // framing.
+        let f = ec_form(form)
+        if abs(f - 5.0) < 0.5 || abs(f - 8.0) < 0.5 {
+            let d = 12.0 * size
+            c.eye = vec3(0.0, 0.0, d)
+            c.target = vec3(0.0, 0.0, 0.0)
+            c.up = vec3(0.0, 1.0, 0.0)
+            c.fov = 30.0
+            c.share = vec4(d * 0.26794919, 0.0, 0.0, 0.0)
+        }
+        if f > 8.5 {
+            let d = 20.0 * size
+            c.eye = vec3(0.0, 0.0, d)
+            c.target = vec3(0.0, 0.0, 0.0)
+            c.up = vec3(0.0, 1.0, 0.0)
+            c.fov = 18.0
+            c.share = vec4(d * 0.1583844, 0.0, 0.0, 0.0)
+        }
+    }
+
+    // ================= LETTER SMEAR (glyph draw)
+    ls_e5: fn(x: float) -> float {
+        let t = clamp(x, 0.0, 1.0)
+        return t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+    }
+    // The animator's clock again: (beats since the in, lets go, phrase beat).
+    ls_ck: fn() -> vec3 {
+        let p = modf(self.beat, 8.0)
+        let s = max(self.time - self.k_view.z, 0.0) * self.bpm / 60.0
+        let pa = p - s
+        let mut u = p
+        let mut o = 1.0
+        if pa >= 0.0 {
+            u = s
+            o = 1.0 - step(1.4, pa)
+        } else {
+            if pa > -6.6 {
+                u = s
+            }
+        }
+        return vec3(u, o, p)
+    }
+    ls_trk: fn(ck: vec3, n: float) -> float {
+        let a = 1.0 - clamp((ck.x - 0.7) / 1.2, 0.0, 1.0)
+        let shut = 0.55 * a * a * a - 0.2 * (1.0 - self.ls_e5(ck.x / 0.4))
+        let open = 0.34 * clamp(5.0 / max(n - 1.0, 1.0), 0.35, 1.0) * self.ls_e5((ck.x - 2.5) / 1.6) * (1.0 - ck.y * self.ls_e5((ck.z - 6.0) / 1.0))
+        let b = clamp((ck.z - 7.45) / 0.5, 0.0, 1.0)
+        return shut + open + ck.y * 0.35 * b * b * b
+    }
+    // THE FIT: (scale with the zoom, stacked 0/1, letter column 0/1, the
+    // drum's radius) for this frame's shape. ECHOES 0.5 is the old TRAIN
+    // 0.4.
+    ls_fit: fn() -> vec4 {
+        let train = max(self.p.y * 0.8, 0.4 + (self.p.y - 0.5) * 1.2)
+        let aspect = self.k_view.x / max(self.k_view.y, 1.0)
+        let size = self.k_text.x
+        let words = max(self.k_text.w, 1.0)
+        let letters = self.k_text.z / 17.0
+        let hf = max(self.k_share.x, 0.0001)
+        let fw = 2.0 * hf * aspect
+        let fh = 2.0 * hf
+        let w0 = max(self.k_misc.z, size)
+        let st = max(step(aspect, 0.8), step(0.5, self.p_d.x))
+        let colm = st * step(words, 1.5) * step(1.5, letters) * step(letters, 9.5)
+        let ck = self.ls_ck()
+        let trk = self.ls_trk(ck, letters)
+        // One line: a short word leaves the frame room for its trains.
+        let fl = min(mix(0.36, 0.52, smoothstep(6.0, 16.0, letters)) * fw / w0, 0.2 * fh / size)
+        // Word rows.
+        let maxw = max(self.attr.w * size, size)
+        let bh = (words - 1.0) * 1.3 * size + size
+        let fr = min(min(0.62 * fw / maxw, 0.62 * fh / bh), 0.2 * fh / size)
+        // Letter column.
+        let ch = (letters - 1.0) * 1.1 * size + size
+        let nl0 = floor(3.0 + 5.0 * clamp(train, 0.0, 1.0) + 0.5)
+        let nc0 = min(nl0 + 1.0, 8.0)
+        let adv0 = max(self.k_misc.z, size) / max(letters, 1.0)
+        let fc = min(min(0.74 * fh / ch, 0.34 * fw / size), 0.45 * fw / (0.85 * adv0 * nc0 / 1.4 + 0.3 * adv0))
+        let fit = mix(mix(fl, fr, st), fc, colm)
+        // The zoom: in close, then a long slow pull back (never past the frame).
+        let u = ck.x
+        let za = clamp((u - 0.27) / 0.93, 0.0, 1.0)
+        // (From where the last word left off: the first beat's quarter
+        // eases from the plain fit into the close one.)
+        let zin = 1.11 + 0.89 * (1.0 - (1.0 - za) * (1.0 - za)) - 0.11 * (1.0 - self.ls_e5(u / 0.27))
+        let zl = mix(zin, 1.0, self.ls_e5((u - 1.2) / 3.4))
+        let ratio = 1.0 + max(letters - 1.0, 0.0) * trk * size / w0
+        let wnow = mix(w0, maxw, st) * ratio * fit
+        let hnow = mix(size, bh, st) * fit
+        let zlin = min(zl, min(0.94 * fw / wnow, 0.9 * fh / hnow))
+        let chn = (ch + (letters - 1.0) * trk * size) * fit
+        let zcol = min(mix(0.84, 1.0, self.ls_e5((u - 2.4) / 2.0)) + 0.16 * (1.0 - self.ls_e5(u / 0.27)), 0.94 * fh / chn)
+        let z = mix(zlin, zcol, colm)
+        let adv = w0 / max(letters, 1.0)
+        let nl = floor(3.0 + 5.0 * clamp(train, 0.0, 1.0) + 0.5)
+        let ncol = min(nl + 1.0, 8.0)
+        let rad = 0.85 * adv * ncol / 1.4
+        return vec4(fit * z, st, colm, rad)
+    }
+    ls_deform: fn(p: vec3) -> vec3 {
+        let sc = self.scale
+        if abs(sc.x) < 0.00001 || abs(sc.y) < 0.00001 {
+            return p * 0.0
+        }
+        let f = self.ls_fit()
+        let st = f.y
+        let srcx = self.pos.x + (self.info.z - self.pos.x) * st
+        let srcy = self.pos.y + (self.info.w - self.pos.y) * st
+        let mut ox = self.info.x + (self.color.x - self.info.x) * st
+        let mut oy = self.info.y + (self.color.y - self.info.y) * st
+        let mut a = self.color.z + (self.color.w - self.color.z) * st
+        let mut sq = self.attr.y + (self.attr.z - self.attr.y) * st
+        if f.z > 0.5 {
+            // Round a drum: the copies crowd and narrow toward its edges.
+            let train = max(self.p.y * 0.8, 0.4 + (self.p.y - 0.5) * 1.2)
+            let sk = self.color.x
+            let e = self.color.y
+            let nl = floor(3.0 + 5.0 * clamp(train, 0.0, 1.0) + 0.5)
+            let ncol = min(nl + 1.0, 8.0)
+            let phi = abs(sk) * (1.4 / ncol)
+            let sgn = step(0.0, sk) * 2.0 - 1.0
+            ox = sgn * f.w * sin(phi)
+            oy = 0.0
+            a = 0.0
+            sq = 1.0
+            if abs(sk) > 0.001 {
+                sq = max(cos(phi), 0.05) * clamp(1.25 * e, 0.12, 1.0) * step(0.003, e)
+            }
+        }
+        let lx = sc.x * sq * p.x
+        let ly = sc.y * p.y
+        let qx = lx * cos(a) - ly * sin(a)
+        let qy = lx * sin(a) + ly * cos(a)
+        let wx = (srcx + ox + qx) * f.x
+        // While the trains hang, the line rides up to make room for them.
+        let ck = self.ls_ck()
+        let sag = ck.y * self.ls_e5((ck.z - 5.0) / 0.8) * (1.0 - self.ls_e5((ck.z - 5.8) / 1.0))
+        let lift = (1.0 - st) * sag * clamp(self.p_c.w, 0.0, 1.0) * 0.26 * self.k_share.x
+        let wy = (srcy + oy + qy) * f.x + lift
+        return vec3((wx - self.pos.x) / sc.x, (wy - self.pos.y) / sc.y, p.z)
+    }
+    ls_look: fn() -> vec4 {
+        let f = self.ls_fit()
+        let code = self.attr.x
+        let tl = floor(code / 100.0 + 0.001)
+        let ts = code - tl * 100.0
+        let t = tl + (ts - tl) * f.y
+        let mut rgb = self.col_b.xyz.mix(self.col_a.xyz, clamp(t / 90.0, 0.0, 1.0))
+        if t > 98.5 {
+            rgb = self.col_c.xyz
+        }
+        return vec4(rgb, 1.0)
+    }
+
+    // ================= ECHO METER (glyph draw)
+    // Into the picture: the ink as it is, a column cut to its box.
+    em_look: fn() -> vec4 {
+        if self.attr.x > 0.5 {
+            let w = self.wpos
+            if w.x < self.info.x || w.x > self.info.y || w.y < self.info.z || w.y > self.info.w {
+                discard()
+            }
+        }
+        return self.color
+    }
+
+    // ================= ECHO BOUNCE (glyph draw)
+    // THE FIT (vertex stage): (cap in frame heights, stacked 0/1, rest
+    // centre y, floor centre y), in frame heights from the middle, y up.
+    eb_fit: fn() -> vec4 {
+        let aspect = self.k_view.x / max(self.k_view.y, 1.0)
+        let size = self.k_text.x
+        let wl = max(self.k_misc.z, size) / size
+        let ws = max(self.attr.w, 1.0)
+        let rows = max(self.k_text.w, 1.0)
+        let cl = min(0.86 * aspect / wl, 0.18)
+        let bk = (rows - 1.0) * 1.15 + 1.0
+        let cs = min(min(0.86 * aspect / ws, 0.36 / bk), 0.18)
+        let st = step(1.5, rows) * step(aspect, 1.2) * step(cl * 1.15, cs)
+        let c = cl + (cs - cl) * st
+        let bh = c * (1.0 + (bk - 1.0) * st)
+        let yr = min(0.1 * smoothstep(0.75, 1.3, aspect), 0.5 - 0.08 - bh * 0.5 - 0.35 * c)
+        let yf = -0.43 + 0.014 + bh * 0.5
+        return vec4(c, st, yr, yf)
+    }
+    eb_deform: fn(p: vec3) -> vec3 {
+        let sc = max(abs(self.scale.x), 0.00001)
+        let kind = self.attr.x
+        let size = self.k_text.x
+        // The picture: the letters as placed, everything else folded away.
+        let pic = p * step(0.5, kind) * (1.0 - step(1.5, kind))
+        // The screen.
+        let f = self.eb_fit()
+        // A floor mark of an upper row hides while the words stand stacked.
+        let low = 1.0 - step(1.5, kind) * f.y * (1.0 - self.color.z)
+        let vis = self.attr.z * low
+        let hf = max(self.k_share.x, 0.0001)
+        let u = 2.0 * hf
+        let kk = f.x * u / size
+        let line = vec2(self.pos.x / sc, self.pos.y / sc)
+        let base = line + (self.info.xy - line) * f.y
+        let wy0 = (f.z - self.info.z * (f.z - f.w)) * u + self.info.w * size * kk
+        let mut wx = base.x * kk + p.x * kk
+        let mut wy = wy0 + base.y * kk + p.y * kk
+        if kind > 1.5 {
+            // The floor mark: the `|` stretched to a bar under the letter.
+            let uv = self.geom.geom_uv
+            wx = base.x * kk + (uv.x - 0.5) * self.color.x * kk * 1.04
+            wy = (-0.43 + (uv.y - 0.5) * 0.009) * u
+        }
+        let wz = p.z * kk
+        let scr = vec3((wx - self.pos.x) / sc, (wy - self.pos.y) / sc, wz / sc) * vis
+        return pic + (scr - pic) * self.on_screen
+    }
+    // The fit's cap (frame heights) for the pixel stage.
+    eb_cap_px: fn() -> float {
+        let aspect = self.k_view.x / max(self.k_view.y, 1.0)
+        let size = self.k_text.x
+        let wl = max(self.k_misc.z, size) / size
+        let ws = max(self.attr.w, 1.0)
+        let rows = max(self.k_text.w, 1.0)
+        let cl = min(0.86 * aspect / wl, 0.18)
+        let bk = (rows - 1.0) * 1.15 + 1.0
+        let cs = min(min(0.86 * aspect / ws, 0.36 / bk), 0.18)
+        let st = step(1.5, rows) * step(aspect, 1.2) * step(cl * 1.15, cs)
+        return cl + (cs - cl) * st
+    }
+    eb_look: fn() -> vec4 {
+        let kind = self.attr.x
+        if self.on_screen < 0.5 {
+            return vec4(1.0, 1.0, 1.0, 1.0)
+        }
+        if kind > 1.5 {
+            return vec4(self.col_c.xyz, clamp(self.color.y, 0.0, 1.0))
+        }
+        if kind > 0.5 {
+            return vec4(self.col_a.xyz, 1.0)
+        }
+        // AN ECHO: the keyline cut from the picture.
+        let uv = vec2(self.color.x + (self.color.z - self.color.x) * self.luv.x, self.color.y + (self.color.w - self.color.y) * self.luv.y)
+        let size = self.k_text.x
+        let wd = max(self.k_misc.z, 0.001)
+        let ht = max(self.k_misc.w, 0.001)
+        let sp = min(0.94 * 8.0 * size / wd, 0.8 * 2.0 * size / ht)
+        let cap_px = self.eb_cap_px() * self.k_view.y
+        let lw = max(0.006 + 0.02 * clamp(self.p.w, 0.0, 1.0), 1.25 / max(cap_px, 1.0))
+        let dv = lw * sp / 2.0
+        let du = lw * sp / 8.0
+        let c0 = self.pic_tex.sample_lod(uv, 0.0).x
+        let mut er = c0
+        for i in 0..8 {
+            let a = float(i) * 0.7853982
+            er = min(er, self.pic_tex.sample_lod(uv + vec2(cos(a) * du, sin(a) * dv), 0.0).x)
+        }
+        let fill = smoothstep(0.25, 0.6, c0)
+        let line = fill * (1.0 - smoothstep(0.35, 0.75, er))
+        if line < 0.004 {
+            discard()
+        }
+        let age = clamp(self.attr.y, 0.0, 1.0)
+        let rgb = self.col_a.xyz.mix(self.col_b.xyz, pow(age, 0.85))
+        return vec4(rgb, line)
+    }
+
+    // ================= MIRROR WORD (glyph draw)
+    // THE FIT (vertex stage): (scale, stacked 0/1, gap under the feet in
+    // caps, row pitch) for this frame's shape.
+    mw_fit: fn() -> vec4 {
+        let aspect = self.k_view.x / max(self.k_view.y, 1.0)
+        let size = self.k_text.x
+        let hf = max(self.k_share.x, 0.0001)
+        let tall = 1.0 - smoothstep(0.7, 1.2, aspect)
+        let gap = 0.14 + 0.5 * tall
+        let band = 2.0 * (gap + 1.0) * size
+        let pitch = band + 0.5 * size
+        let lines = max(self.color.z, 1.0)
+        let words = max(self.color.w, 1.0)
+        let wl = max(self.k_misc.z, size)
+        let ws = max(self.attr.z * size, size)
+        let hl = (lines - 1.0) * pitch + band
+        let hs = (words - 1.0) * pitch + band
+        let sl = min(min(0.8 * hf * aspect / (wl * 0.5), 0.8 * hf / (hl * 0.5)), 0.42 * hf / size)
+        let ss = min(min(0.8 * hf * aspect / (ws * 0.5), 0.8 * hf / (hs * 0.5)), 0.42 * hf / size)
+        let st = step(1.5, words) * step(aspect, 1.0) * step(sl * 1.1, ss)
+        return vec4(mix(sl, ss, st), st, gap, pitch)
+    }
+    mw_deform: fn(p: vec3) -> vec3 {
+        let f = self.mw_fit()
+        let size = self.k_text.x
+        let st = f.y
+        let rows = mix(self.color.z, self.color.w, st)
+        let row = mix(self.color.x, self.color.y, st)
+        let x = mix(self.info.x, self.info.z, st)
+        let r = mix(self.info.y, self.info.w, st) + f.z * size
+        let ay = ((rows - 1.0) * 0.5 - row) * f.w
+        let th = self.attr.x
+        // A keyline record: the letter pushed a hair out in one of four (or
+        // three) directions in the blade, a hair behind the card (away from the eye).
+        let ring = step(0.5, self.attr.w)
+        let nb = 2.0 * min(floor(3.0 + 6.0 * clamp(self.p.y, 0.0, 1.0) + 0.5), 8.0)
+        let a = (self.attr.w - 1.0) * 6.2831853 / (4.0 - step(12.5, nb))
+        let lw = 0.032 * size * ring
+        let sg = step(0.0, cos(th)) * 2.0 - 1.0
+        let lr = r + p.y + sin(a) * lw
+        let lz = p.z - 0.004 * size * ring * sg
+        let y = lr * cos(th) - lz * sin(th)
+        let z = lr * sin(th) + lz * cos(th)
+        return vec3(x + p.x + cos(a) * lw, ay + y, z) * f.x
+    }
+    mw_look: fn() -> vec4 {
+        let th = self.attr.x
+        let c = cos(th)
+        let red = clamp(self.attr.y, 0.0, 1.0)
+        let refl = 0.25 + 0.6 * clamp(self.p_c.z, 0.0, 1.0)
+        let up = max(c, 0.0)
+        let dn = max(0.0 - c, 0.0)
+        // The card: white square to the eye, greying as the blade turns
+        // edge on, the mirrored side dimmer; brighter toward its outer edge.
+        let tone = pow(up, 0.75) + refl * pow(dn, 0.75)
+        let mut card = self.col_b.xyz.mix(self.col_a.xyz, tone) * mix(0.78, 1.0, self.luv.y)
+        card = card * smoothstep(0.0, 0.25, abs(c))
+        // The red blade: a dark card with a red keyline.
+        card = card.mix(self.col_bg.xyz, red)
+        // The keyline: black, so every card stands clear of the ones behind.
+        let line = self.col_bg.xyz.mix(self.col_c.xyz * mix(0.6, 1.0, abs(c)), red)
+        if self.attr.w > 0.5 {
+            return vec4(line, 1.0)
+        }
+        return vec4(card, 1.0)
+    }
+
+    // The picture forms draw their letters as they are; LETTER SMEAR,
+    // ECHO BOUNCE and MIRROR WORD fit and place their copies.
+    deform: fn(p: vec3) -> vec3 {
+        let fm = min(floor(clamp(self.p.x, 0.0, 1.0) * 10.0), 9.0)
+        let mut r = p
+        if abs(fm - 5.0) < 0.5 {
+            r = self.ls_deform(p)
+        }
+        if abs(fm - 8.0) < 0.5 {
+            r = self.eb_deform(p)
+        }
+        if fm > 8.5 {
+            r = self.mw_deform(p)
+        }
+        return r
+    }
+    look: fn() -> vec4 {
+        let fm = min(floor(clamp(self.p.x, 0.0, 1.0) * 10.0), 9.0)
+        if abs(fm - 5.0) < 0.5 {
+            return self.ls_look()
+        }
+        if abs(fm - 6.0) < 0.5 {
+            return self.em_look()
+        }
+        if abs(fm - 8.0) < 0.5 {
+            return self.eb_look()
+        }
+        if fm > 8.5 {
+            return self.mw_look()
+        }
+        // LAYER WAVE, LAYER VORTEX: the word white.
+        if fm > 1.5 && fm < 3.5 {
+            return vec4(1.0, 1.0, 1.0, 1.0)
+        }
+        // OUTLINE ECHO, ECHO STACK, MIRROR FLIP, STOMP: the text and the
+        // marker.
+        return vec4(self.color.xyz, 1.0)
+    }
+
+    // ================= OUTLINE ECHO, ECHO STACK, MIRROR FLIP, STOMP (backdrop)
+    // The stacked block's aspect (width / height), read from the marker:
+    // the tap with the most ink of a 4 x 4 grid over it.
+    pk_stack_aspect: fn() -> float {
+        let pa = self.k_pic.x / max(self.k_pic.y, 1.0)
+        let c = vec2(0.03 / pa, 0.5)
+        let s = vec2(0.03 / pa, 0.03)
+        let mut best = 0.0
+        let mut val = max(self.k_misc.z, 0.001) / max(self.k_misc.w, 0.001)
+        for j in 0..4 {
+            for i in 0..4 {
+                let t = self.pic_tex.sample_lod(c + vec2((float(i) - 1.5) / 4.0, (float(j) - 1.5) / 4.0) * s, 0.0)
+                if t.w > best && t.w > 0.5 {
+                    best = t.w
+                    val = (floor(t.x / t.w * 255.0 + 0.5) + t.y / t.w) / 255.0 * 8.0
+                }
+            }
+        }
+        return val
+    }
+    // Which layout a frame of this aspect shows: 1 = the stacked words
+    // (only for two words or more, in a frame no wider than 1.2, and only
+    // when it gives bigger letters), 0 = the line.
+    pk_stacked: fn(aspect: float) -> float {
+        let words = self.k_text.w
+        let wd = max(self.k_misc.z, 0.001)
+        let ht = max(self.k_misc.w, 0.001)
+        let cap_a = self.k_text.x / ht * min(aspect / (wd / ht), 1.0)
+        let hb = (max(words, 1.0) - 1.0) * 1.25 + 1.0
+        let cap_b = 1.0 / hb * min(aspect / self.pk_stack_aspect(), 1.0)
+        return step(1.5, words) * step(aspect, 1.2) * step(cap_a * 1.1, cap_b)
+    }
+    // The chosen block in the picture: (uv centre, uv half size); OUTLINE
+    // ECHO fits it to 72 % of the picture's width.
+    oe_block_uv: fn(st: float) -> vec4 {
+        let fx = 0.72
+        let pa = self.k_pic.x / max(self.k_pic.y, 1.0)
+        let aa = max(self.k_misc.z, 0.001) / max(self.k_misc.w, 0.001)
+        let ab = self.pk_stack_aspect()
+        let a_half = vec2(min(fx * 0.5, 0.23 * aa / pa), min(fx * pa * 0.5 / aa, 0.23))
+        let b_half = vec2(min(fx * 0.5, 0.23 * ab / pa), min(fx * pa * 0.5 / ab, 0.23))
+        return mix(vec4(0.5, 0.25, a_half.x, a_half.y), vec4(0.5, 0.75, b_half.x, b_half.y), st)
+    }
+    // ECHO STACK, MIRROR FLIP and STOMP: 90 %.
+    pk_block_uv: fn(st: float) -> vec4 {
+        let fx = 0.9
+        let pa = self.k_pic.x / max(self.k_pic.y, 1.0)
+        let aa = max(self.k_misc.z, 0.001) / max(self.k_misc.w, 0.001)
+        let ab = self.pk_stack_aspect()
+        let a_half = vec2(min(fx * 0.5, 0.23 * aa / pa), min(fx * pa * 0.5 / aa, 0.23))
+        let b_half = vec2(min(fx * 0.5, 0.23 * ab / pa), min(fx * pa * 0.5 / ab, 0.23))
+        return mix(vec4(0.5, 0.25, a_half.x, a_half.y), vec4(0.5, 0.75, b_half.x, b_half.y), st)
+    }
+    // The chosen block's shape: (width / height, cap height / block height).
+    pk_block_shape: fn(st: float) -> vec2 {
+        let wd = max(self.k_misc.z, 0.001)
+        let ht = max(self.k_misc.w, 0.001)
+        let hb = (max(self.k_text.w, 1.0) - 1.0) * 1.25 + 1.0
+        return mix(vec2(wd / ht, self.k_text.x / ht), vec2(self.pk_stack_aspect(), 1.0 / hb), st)
+    }
+
+    // ---- OUTLINE ECHO
+    // Coverage at a point of a card (block heights: x across, y up, the
+    // block ba wide at rest; its letters may spread a quarter wider), no
+    // gradients.
+    oe_cov: fn(q: vec2, ba: float, bu: vec4) -> float {
+        let uv = bu.xy + vec2(q.x / (ba * 0.5) * bu.z, 0.0 - q.y * 2.0 * bu.w)
+        let inside = step(abs(q.x), ba * 0.65) * step(abs(q.y), 0.5)
+        return self.pic_tex.sample_lod(uv, 0.0).x * inside
+    }
+    // How far echo i has peeled back (0..1) at beat b, the phrase's fold
+    // taken out. BEAT (bt) blends its landing (the last half beat, with a
+    // small overshoot) with a steady glide over the whole beat.
+    oe_peel: fn(i: float, b: float, bt: float) -> float {
+        let cb = modf(b, 16.0)
+        let ps = clamp((cb - (i - 0.5)) / 0.5, 0.0, 1.0)
+        let pg = clamp(cb - (i - 1.0), 0.0, 1.0)
+        let u = ps + (pg - ps) * (1.0 - bt) - 1.0
+        let eo = 1.0 + 2.2 * u * u * u + 1.2 * u * u
+        let e = eo + (u + 1.0 - eo) * (1.0 - bt)
+        let c = clamp((cb - 14.5) / 1.5, 0.0, 1.0)
+        return e * (1.0 - c * c * c)
+    }
+    oe_scene: fn(uv: vec2, vp: vec2) -> vec4 {
+        let aspect = vp.x / max(vp.y, 1.0)
+        // The block (the line, or the words stacked in a tall frame), one
+        // unit tall; cs = its cap height.
+        let st = self.pk_stacked(aspect)
+        let bu = self.oe_block_uv(st)
+        let bs = self.pk_block_shape(st)
+        let ba = bs.x
+        let cs = bs.y
+        let half_w = ba * 0.5
+        let half_h = 0.5
+        let n = floor(3.0 + 6.0 * clamp(self.p.y, 0.0, 1.0) + 0.5)
+        // The stack breathes on the beat once it stands.
+        let bt = self.beat_amt()
+        let kick = max(self.pulse * bt, self.audio_hit.x) * smoothstep(5.5, 6.5, modf(self.beat, 16.0))
+        let gapz = 0.2 * knob(self.p.z) * cs * (1.0 + 0.1 * kick)
+        // The eye: drifting round the stack's middle on a 32-beat sway, a
+        // little from above and to the right, following the stack back as
+        // it grows and in as it folds. In a tall frame the eye looks down
+        // more and round less, so the stack climbs the frame.
+        let sw = knob(self.p_b.x)
+        let wide = smoothstep(0.7, 1.3, aspect)
+        let yaw = mix(0.16, 0.55, wide) + mix(0.12, 0.32, wide) * sw * sin(self.beat * 6.2831853 / 32.0)
+        let pitch = mix(0.62, 0.34, wide) + 0.10 * sw * sin(self.beat * 6.2831853 / 16.0 + 1.1)
+        let tan_h = tan(0.5 * 34.0 * 3.14159265 / 180.0)
+        let depth_all = gapz * n * self.oe_peel(max(floor(n * 0.5), 1.0), self.beat, bt)
+        // The eye pulls back while the letters stand spread apart.
+        let cb = modf(self.beat, 16.0)
+        let opn = 1.0 - pow(1.0 - clamp(cb / 2.0, 0.0, 1.0), 3.0)
+        let cls = clamp((cb - 14.5) / 1.5, 0.0, 1.0)
+        let spread = 0.24 * (1.0 - opn) + 0.24 * cls * cls
+        let fit = max(half_w * (1.0 + spread) * mix(1.1, 1.39, wide) / aspect, half_h * 1.7 + 0.6 * cs + depth_all * sin(pitch) * 0.5) / tan_h
+        let target = vec3(0.0, 0.0 - half_h * 0.1, 0.0 - depth_all * 0.72)
+        let eye = target + vec3(sin(yaw) * cos(pitch), sin(pitch), cos(yaw) * cos(pitch)) * fit
+        let fw = normalize(target - eye)
+        let rt = normalize(cross(fw, vec3(0.0, 1.0, 0.0)))
+        let up = cross(rt, fw)
+        let ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0)
+        let dir = normalize(fw + rt * (ndc.x * tan_h * aspect) + up * (ndc.y * tan_h))
+        // THE GROUND: black with a fine dot grid in screen space.
+        let px = 1.0 / vp.y
+        let cell = 0.034
+        let gp = (vec2(uv.x * aspect, uv.y) / cell)
+        let gd = length(fract(gp) - vec2(0.5, 0.5)) * cell
+        let dots = 1.0 - smoothstep(px * 0.9, px * 1.9, gd)
+        let mut rgb = self.col_bg.xyz.mix(self.col_b.xyz, dots)
+        // THE STACK, front to back: each plane's card and keyline; a
+        // covered pixel stops the walk.
+        let lw = 0.024 * knob(self.p.w) * cs
+        let mut acc = 0.0
+        let mut col = vec3(0.0, 0.0, 0.0)
+        let mut i = 0.0
+        loop {
+            if i > n + 0.5 || acc > 0.995 {
+                break
+            }
+            let z = 0.0 - i * gapz * self.oe_peel(i, self.beat, bt)
+            let t = (z - eye.z) / min(dir.z, -0.0001)
+            let h = eye + dir * t
+            let q = h.xy
+            if abs(q.x) < half_w * 1.3 + lw * 2.0 && abs(q.y) < half_h + lw * 2.0 {
+                let c0 = self.oe_cov(q, ba, bu)
+                let mut dil = c0
+                let mut j = 0.0
+                loop {
+                    if j > 11.5 {
+                        break
+                    }
+                    let a = j * 0.5235988
+                    dil = max(dil, self.oe_cov(q + vec2(cos(a), sin(a)) * lw, ba, bu))
+                    j = j + 1.0
+                }
+                let fill = smoothstep(0.35, 0.65, c0)
+                let edge = smoothstep(0.3, 0.6, dil)
+                // Keyline tone: white in front, greying back, the last red.
+                let g = mix(1.0, 0.3, i / max(n, 1.0))
+                let mut line = vec3(g, g, g)
+                if i > n - 0.5 && i > 0.5 {
+                    line = self.col_c.xyz
+                }
+                if i < 0.5 {
+                    line = self.col_a.xyz
+                }
+                let card = vec3(0.0, 0.0, 0.0)
+                let here = line.mix(card, fill)
+                let a = edge
+                col = col + here * a * (1.0 - acc)
+                acc = acc + a * (1.0 - acc)
+            }
+            i = i + 1.0
+        }
+        rgb = rgb * (1.0 - acc) + col
+        return vec4(rgb, 1.0)
+    }
+
+    // ---- ECHO STACK
+    // Coverage at a block-local point (block heights: x across, y up, the
+    // block ba wide and 1 tall), no gradients.
+    es_cov: fn(q: vec2, ba: float, bu: vec4) -> float {
+        let uv = bu.xy + vec2(q.x / (ba * 0.5) * bu.z, 0.0 - q.y * 2.0 * bu.w)
+        let inside = step(abs(q.x), ba * 0.5) * step(abs(q.y), 0.5)
+        return self.pic_tex.sample_lod(uv, 0.0).x * inside
+    }
+    // Card and keyline of one copy at word-local q: x = fill, y = line.
+    es_copy_at: fn(q: vec2, ba: float, bu: vec4, lw: vec2) -> vec2 {
+        let c0 = self.es_cov(q, ba, bu)
+        let mut dil = c0
+        let mut j = 0.0
+        loop {
+            if j > 11.5 {
+                break
+            }
+            let a = j * 0.5235988
+            dil = max(dil, self.es_cov(q + vec2(cos(a), sin(a)) * lw, ba, bu))
+            j = j + 1.0
+        }
+        return vec2(smoothstep(0.35, 0.65, c0), smoothstep(0.3, 0.6, dil))
+    }
+    es_scene: fn(uv: vec2, vp: vec2) -> vec4 {
+        let aspect = vp.x / max(vp.y, 1.0)
+        let p = vec2((uv.x - 0.5) * aspect, 0.5 - uv.y)
+        // The block (the line, or the words stacked in a tall frame) as
+        // large as fits: no wider than 84 % of the frame, its cap no
+        // taller than 17 % of it, the block no taller than 45 %.
+        let st = self.pk_stacked(aspect)
+        let bu = self.pk_block_uv(st)
+        let bs = self.pk_block_shape(st)
+        let ba = bs.x
+        let hs = min(min(0.84 * aspect / ba, 0.17 / bs.y), 0.45)
+        let hw0 = hs * ba * 0.5
+        let hh0 = hs * 0.5
+        let px = 1.0 / vp.y
+        let lw0 = max(0.022 * hs * bs.y, px * 1.4) * knob(self.p.w)
+        // The echoes reach toward the frame's edge, but no further than
+        // six cap heights, so a small word keeps a packed stack.
+        let reach = min(0.5 - hh0 - 0.02, hs * bs.y * 6.0) * clamp(0.55 + 0.45 * self.p.z, 0.0, 1.0)
+        let life = floor(4.0 + 4.0 * clamp(self.p.y, 0.0, 1.0) + 0.5)
+        let sq = 0.42 * knob(self.p_b.y)
+        let ph = fract(self.beat)
+        let b0 = floor(self.beat)
+        let bt = self.beat_amt()
+        let kick = max(self.pulse * bt, self.audio_hit.x)
+        let mut acc = 0.0
+        let mut col = vec3(0.0, 0.0, 0.0)
+        // THE WORD: solid white, nodding on the beat.
+        let nod = 1.0 + 0.03 * kick
+        let qw = p / nod
+        if abs(qw.x) < hw0 + lw0 && abs(qw.y) < hh0 + lw0 {
+            let c = smoothstep(0.35, 0.65, self.es_cov(qw / hs, ba, bu))
+            col = self.col_a.xyz * c
+            acc = c
+        }
+        // THE ECHOES, newest (nearest) first: slot j left the word j
+        // beats ago (plus this beat's phase); up upright, down mirrored.
+        let mut j = 0.0
+        loop {
+            if j > life - 0.5 || acc > 0.995 {
+                break
+            }
+            let age = (j + ph) / life
+            let e = 1.0 - pow(1.0 - age, 2.4)
+            let dy = reach * e
+            let syy = 1.0 - sq * e
+            let sxx = 1.0 - 0.07 * e
+            // Below full BEAT a new pair fades in over its first beat
+            // instead of popping out of the word on the beat.
+            let fi = smoothstep(0.0, 0.12, age * life)
+            let fade = pow(1.0 - age, 1.3) * (fi + (smoothstep(0.0, 1.0, age * life) - fi) * (1.0 - bt))
+            let red = 1.0 - step(0.5, modf(b0 - j + 4000.0, 4.0))
+            let tone = self.col_a.xyz.mix(self.col_c.xyz, red) * fade
+            let lw = vec2(lw0 / sxx, lw0 / syy) / hs
+            let mut s = 0.0
+            loop {
+                if s > 1.5 {
+                    break
+                }
+                let side = 1.0 - 2.0 * s
+                let q = vec2(p.x / sxx, (p.y - side * dy) / syy * side)
+                if abs(q.x) < hw0 + lw.x * 1.5 && abs(q.y) < hh0 + lw.y * 1.5 && acc < 0.995 {
+                    let fl = self.es_copy_at(q / hs, ba, bu, lw)
+                    let here = tone.mix(self.col_bg.xyz, fl.x)
+                    let a = fl.y
+                    col = col + here * a * (1.0 - acc)
+                    acc = acc + a * (1.0 - acc)
+                }
+                s = s + 1.0
+            }
+            j = j + 1.0
+        }
+        let rgb = self.col_bg.xyz * (1.0 - acc) + col
+        return vec4(rgb, 1.0)
+    }
+
+    // ---- MIRROR FLIP
+    // The ease of the turn (0..1 over 0..1): a curve that leaves slowly,
+    // runs fast through the middle and lands softly; x(t) is solved for t
+    // by Newton steps, y(t) = 3t^2 - 2t^3.
+    mf_turn_ease: fn(u: float) -> float {
+        let ca = 0.502
+        let cb = 0.445
+        let mut t = u
+        for k in 0..5 {
+            let it = 1.0 - t
+            let x = 3.0 * ca * t * it * it + 3.0 * cb * t * t * it + t * t * t
+            let dx = 3.0 * ca * it * it + 6.0 * (cb - ca) * t * it + 3.0 * (1.0 - cb) * t * t
+            t = clamp(t - (x - u) / max(dx, 0.1), 0.0, 1.0)
+        }
+        return t * t * (3.0 - 2.0 * t)
+    }
+    // The turn about the rule at beat b (radians): hold upright, then one
+    // whole turn in a single stroke from the third beat to the downbeat
+    // two bars on (six beats), through the hanging half without stopping;
+    // SETTLE swings it a little past upright and back as it lands.
+    mf_turn_at: fn(b: float) -> float {
+        let c = modf(b, 8.0)
+        let u = clamp((c - 2.0) / 6.0, 0.0, 1.0)
+        let r = clamp((u - 0.7) / 0.3, 0.0, 1.0)
+        let sw = sin(3.14159265 * r)
+        let past = 0.06 * clamp(self.p_c.y, 0.0, 1.0) * sw * sw
+        return (self.mf_turn_ease(u) + past) * 6.2831853 + floor(b / 8.0) * 6.2831853
+    }
+    // Coverage at a point of the block's plane (block heights: x across,
+    // y up from the foot), no gradients.
+    mf_cov: fn(x: float, y: float, ba: float, bu: vec4) -> float {
+        let q = vec2(x, y - 0.5)
+        let uv = bu.xy + vec2(q.x / (ba * 0.5) * bu.z, 0.0 - q.y * 2.0 * bu.w)
+        let inside = step(abs(q.x), ba * 0.5) * step(abs(q.y), 0.5)
+        return self.pic_tex.sample_lod(uv, 0.0).x * inside
+    }
+    mf_scene: fn(uv: vec2, vp: vec2) -> vec4 {
+        let aspect = vp.x / max(vp.y, 1.0)
+        // The block (the line, or the words stacked in a tall frame), one
+        // unit tall, standing on its foot on the rule.
+        let st = self.pk_stacked(aspect)
+        let bu = self.pk_block_uv(st)
+        let ba = self.pk_block_shape(st).x
+        let half_w = ba * 0.5
+        let tall = 1.0
+        // The eye: level with the rule, a little above, framing the word
+        // and its hanging reflection.
+        let tan_h = tan(0.5 * 30.0 * 3.14159265 / 180.0)
+        let fit = max(half_w * mix(1.12, 1.3, smoothstep(0.7, 1.3, aspect)) / aspect, tall * 1.45) / tan_h
+        // The eye leans after the word: above the rule while it stands,
+        // below it while it hangs, so the rule rides through the frame.
+        let pitch = 0.16
+        let a_now = self.mf_turn_at(self.beat)
+        let aim = vec3(0.0, tall * 0.28 * cos(a_now), 0.0)
+        let eye = aim + vec3(0.0, sin(pitch) * fit, cos(pitch) * fit)
+        let fw = normalize(aim - eye)
+        let rt = normalize(cross(fw, vec3(0.0, 1.0, 0.0)))
+        let up = cross(rt, fw)
+        let ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0)
+        let dir = normalize(fw + rt * (ndc.x * tan_h * aspect) + up * (ndc.y * tan_h))
+        let px = 1.0 / vp.y
+        // THE RULE: a red hairline through the hinge, fading toward the
+        // frame's sides.
+        let hit0 = eye + dir * (0.0 - eye.z / min(dir.z, -0.00001))
+        let rule_d = abs(hit0.y) / max(length(hit0 - eye), 0.001) / (2.0 * tan_h) * 1.0
+        let rule = (1.0 - smoothstep(px * 0.6, px * 1.6, rule_d)) * (1.0 - smoothstep(0.55, 1.0, abs(ndc.x)))
+        let mut rgb = self.col_bg.xyz.mix(self.col_c.xyz, rule)
+        // THE COPIES: copy 0 is the word, the rest its echoes, each turned
+        // by the angle it had REACH beats per copy earlier.
+        let n = floor(6.0 + 12.0 * clamp(self.p.y, 0.0, 1.0) + 0.5)
+        let lag = 0.2 * knob(self.p.z)
+        let a0 = self.mf_turn_at(self.beat)
+        let refl = 0.3 + 0.5 * clamp(self.p_c.z, 0.0, 1.0)
+        let mut glow = 0.0
+        let mut word_c = 0.0
+        let mut word_l = 1.0
+        let mut i = 0.0
+        loop {
+            if i > n + 0.5 {
+                break
+            }
+            let a = self.mf_turn_at(self.beat - i * lag)
+            // The plane: its up axis turned toward the eye by a.
+            let ay = vec3(0.0, cos(a), sin(a))
+            let nz = vec3(0.0, 0.0 - sin(a), cos(a))
+            let den = dot(dir, nz)
+            let t = 0.0 - dot(eye, nz) / (sign(den) * max(abs(den), 0.00001))
+            if t > 0.0 {
+                let h = eye + dir * t
+                let ly = dot(h, ay)
+                if abs(h.x) < half_w * 1.05 && ly > 0.0 - 0.02 * tall && ly < tall * 1.05 {
+                    let c = self.mf_cov(h.x, ly, ba, bu)
+                    // Hanging under the rule it is a dimmer reflection,
+                    // fading away from the rule.
+                    let hang = 0.5 - 0.5 * cos(a)
+                    let fade_down = 1.0 - 0.75 * hang * clamp(ly / max(tall, 0.001), 0.0, 1.0)
+                    let lit = mix(1.0, refl, hang) * fade_down
+                    if i < 0.5 {
+                        word_c = c
+                        word_l = lit
+                    } else {
+                        // An echo shows only where it has left the word.
+                        let apart = smoothstep(0.02, 0.2, abs(a - a0))
+                        let w = 0.55 * pow(1.0 - i / (n + 1.0), 1.4) * apart
+                        glow = max(glow, c * w * lit)
+                    }
+                }
+            }
+            i = i + 1.0
+        }
+        rgb = rgb.mix(self.col_a.xyz, clamp(glow, 0.0, 1.0))
+        rgb = rgb.mix(self.col_a.xyz * word_l, word_c)
+        return vec4(rgb, 1.0)
+    }
+
+    // ================= LAYER WAVE, LAYER VORTEX (backdrop)
+    // The word's ink at q (text heights from its centre, y up), no
+    // gradients.
+    wd_cov: fn(q: vec2, a: float) -> float {
+        let size = self.k_text.x
+        let view_h = 2.0 * size
+        let view_w = 8.0 * size
+        let wd = max(self.k_misc.z, 0.001)
+        let ht = max(self.k_misc.w, 0.001)
+        let k = min(0.94 * view_w / wd, 0.8 * view_h / ht)
+        let pu = vec2(0.5 + q.x * ht * k / view_w, 0.5 - q.y * ht * k / view_h)
+        let inside = step(abs(q.x), a * 0.5 + 0.02) * step(abs(q.y), 0.56)
+        return self.pic_tex.sample_lod(clamp(pu, vec2(0.0, 0.0), vec2(1.0, 1.0)), 0.0).x * inside
+    }
+
+    // ---- LAYER WAVE
+    // The figure at beat b: (x, y) in reach units. The word runs it at an
+    // even pace, a quarter loop every two beats, easing only as much as
+    // the four tight turns a loop ask (one every second beat) and never
+    // stopping. Lying (st = 0) the long swing is across, standing
+    // (st = 1) it is up and down. Every two loops it rolls over: the
+    // short swing's phase glides half a turn between two far ends,
+    // quickest as the word crosses the middle at full pace, so that
+    // crossing runs straight and the lobes curl the other way after it.
+    lw_fig: fn(b: float, st: float) -> vec2 {
+        let s0 = b * 0.5
+        let s = s0 - 16.0 * floor(s0 / 16.0)
+        let th = 0.7853982 + s * 1.5707963
+        let blk = floor(s / 8.0)
+        let r = clamp(s - blk * 8.0 - 4.5, 0.0, 2.0) * 0.5
+        let chi = 3.1415927 * (blk + r * r * r * (r * (r * 6.0 - 15.0) + 10.0))
+        let lng = sin(th)
+        let sht = sin(2.0 * th - chi) * 0.92
+        if st > 0.5 {
+            return vec2(sht, lng)
+        }
+        return vec2(lng, sht)
+    }
+    lw_backdrop: fn() -> vec4 {
+        let res = self.k_view.xy
+        let aspect = res.x / max(res.y, 1.0)
+        let p = vec2((self.pos.x - 0.5) * aspect, 0.5 - self.pos.y)
+        let px = 1.0 / max(res.y, 1.0)
+        let wd = max(self.k_misc.z, 0.001)
+        let ht = max(self.k_misc.w, 0.001)
+        let a = wd / ht
+        // The word: as big as lets it fly whole (leaning included).
+        let lean_k = 0.45 * knob(self.p_b.z)
+        let h = min(0.15, 0.5 * aspect / (a + lean_k))
+        let w = h * (a + lean_k)
+        let fl = clamp(0.55 + 0.45 * self.p.z, 0.0, 1.0)
+        let ax = max(0.5 * aspect - 0.5 * w - 0.03, 0.0) * fl
+        let ay = max(0.5 - 0.5 * h - 0.05, 0.0) * fl
+        // The figure lies in a wide frame and stands in a square or tall
+        // one, so its long swing always runs along the long side.
+        let st = step(aspect, 1.4)
+        // A copy every 0.08 beat (a 25 fps frame at 120 bpm): each copy
+        // lands where the one before it was, so the ribbon holds still.
+        // Where the swing is long against the word (a tall frame, a long
+        // text) the copies come two or three to the step so the ribbon
+        // stays one dense band; worked out from the frame and the text
+        // only, so a dial never jumps it.
+        let h0 = min(0.15, 0.5 * aspect / a)
+        let reach0 = max(0.5 - 0.5 * h0 - 0.05, 0.0) * 0.775 / h0
+        let kc = clamp(ceil(reach0 / (2.08 + 1.82 * st) - 0.05), 1.0, 3.0)
+        let n = floor(15.0 + 30.0 * clamp(self.p.y, 0.0, 1.0) + 0.5)
+        let last = (n - 1.0) * kc
+        let gap = 0.08 / kc
+        // A new text starts a fresh ribbon: no copy is older than it.
+        let born = self.beat - (self.time - self.k_view.z) * self.bpm / 60.0
+        let lw = max(0.05 * knob(self.p.w), 1.2 * px / h)
+        let mut acc = 0.0
+        let mut col = vec3(0.0, 0.0, 0.0)
+        let mut j = 0.0
+        loop {
+            if j > last + 0.5 || acc > 0.995 || self.beat - j * gap < born - 0.001 {
+                break
+            }
+            let b = self.beat - j * gap
+            let f0 = self.lw_fig(b, st)
+            let c = vec2(f0.x * ax, f0.y * ay)
+            // Lean into the swing (from the sideways speed; a standing
+            // figure sways twice as fast, so half as much).
+            let f1 = self.lw_fig(b + 0.03, st)
+            let f2 = self.lw_fig(b - 0.03, st)
+            let vx = (f1.x - f2.x) / 0.06
+            let lean = clamp(0.0 - vx * 0.22 * (1.0 - 0.5 * st), -1.0, 1.0) * lean_k
+            let age = j / max(last, 1.0)
+            let sc = h * (1.0 - 0.24 * age)
+            let mut q = (p - c) / sc
+            q.x = q.x - lean * q.y
+            if abs(q.x) < a * 0.5 + lw * 2.0 + 0.05 && abs(q.y) < 0.6 + lw * 2.0 {
+                let c0 = self.wd_cov(q, a)
+                let mut dil = c0
+                let mut k = 0.0
+                loop {
+                    if k > 9.5 {
+                        break
+                    }
+                    let an = k * 0.6283185
+                    dil = max(dil, self.wd_cov(q + vec2(cos(an), sin(an)) * lw, a))
+                    k = k + 1.0
+                }
+                let fill = smoothstep(0.35, 0.65, c0)
+                let edge = smoothstep(0.3, 0.6, dil)
+                let g = 1.0 - 0.62 * pow(age, 0.8)
+                let mut tone = self.col_a.xyz * g
+                if j > last - kc + 0.5 {
+                    tone = self.col_c.xyz
+                }
+                let here = self.col_bg.xyz.mix(tone, fill)
+                col = col + here * edge * (1.0 - acc)
+                acc = acc + edge * (1.0 - acc)
+            }
+            j = j + 1.0
+        }
+        return vec4(self.col_bg.xyz * (1.0 - acc) + col, 1.0)
+    }
+
+    // ---- LAYER VORTEX
+    lv_quint: fn(x: float) -> float {
+        let u = clamp(x, 0.0, 1.0)
+        return u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
+    }
+    // The turn at beat b (radians, clockwise negative): one turn over
+    // beats 4..8 of the phrase, back over 10..14.
+    lv_turn: fn(b: float) -> float {
+        let t = b - 16.0 * floor(b / 16.0)
+        return 6.2831853 * (self.lv_quint((t - 10.0) / 4.0) - self.lv_quint((t - 4.0) / 4.0))
+    }
+    // How far the word is pulled into its circle at beat b (0 standing,
+    // 1 spinning).
+    lv_pull: fn(b: float) -> float {
+        let t = b - 16.0 * floor(b / 16.0)
+        let a = smoothstep(3.3, 4.2, t) * (1.0 - smoothstep(8.0, 9.0, t))
+        let c = smoothstep(9.3, 10.2, t) * (1.0 - smoothstep(14.0, 15.0, t))
+        return max(a, c)
+    }
+    // The zoom at beat b: up from nothing past full size and back, and
+    // away into the middle at the end of the phrase.
+    lv_zoom: fn(b: float) -> float {
+        let t = b - 16.0 * floor(b / 16.0)
+        let u = clamp(t / 0.85, 0.0, 1.0)
+        let up = 1.0 - (1.0 - u) * (1.0 - u)
+        let s = clamp((t - 0.85) / 1.4, 0.0, 1.0)
+        let es = 1.0 - (1.0 - s) * (1.0 - s) * (1.0 - s)
+        let inz = mix(up * 1.3, 1.0, es)
+        let o = clamp((t - 15.2) / 0.8, 0.0, 1.0)
+        return inz * (1.0 - o * o * o)
+    }
+    lv_backdrop: fn() -> vec4 {
+        let res = self.k_view.xy
+        let aspect = res.x / max(res.y, 1.0)
+        let p = vec2((self.pos.x - 0.5) * aspect, 0.5 - self.pos.y)
+        let px = 1.0 / max(res.y, 1.0)
+        let wd = max(self.k_misc.z, 0.001)
+        let ht = max(self.k_misc.w, 0.001)
+        let a = wd / ht
+        // Standing: as wide as the frame allows (the zoom's overshoot
+        // included); spinning: the word's diagonal fits the shorter side.
+        let h_stand = min(0.86 * aspect / (a * 1.3), 0.6 / 1.3)
+        let h_spin = 0.9 * min(aspect, 1.0) / sqrt(a * a + 1.0)
+        let n = floor(10.0 + 28.0 * clamp(self.p.y, 0.0, 1.0) + 0.5)
+        let gap = 0.075
+        let wind = 0.42 * knob(self.p_b.w)
+        let lw = max(0.045 * knob(self.p.w), 1.2 * px / h_spin)
+        let mut acc = 0.0
+        let mut col = vec3(0.0, 0.0, 0.0)
+        let mut j = 0.0
+        loop {
+            if j > n - 0.5 || acc > 0.995 {
+                break
+            }
+            let b = self.beat - j * gap
+            let age = j / max(n - 1.0, 1.0)
+            let th = self.lv_turn(b)
+            let pl = self.lv_pull(b)
+            let z = self.lv_zoom(b)
+            // The copies shrink as they wind in, only while it spins.
+            let sc = mix(h_stand, h_spin, pl) * z * (1.0 - wind * age * pl)
+            if sc > 0.0005 {
+                let cs = cos(th)
+                let sn = sin(th)
+                let pr = vec2(p.x * cs + p.y * sn, 0.0 - p.x * sn + p.y * cs)
+                let q = pr / sc
+                let lwq = lw * h_spin / sc
+                if abs(q.x) < a * 0.5 + lwq * 2.0 + 0.05 && abs(q.y) < 0.6 + lwq * 2.0 {
+                    let c0 = self.wd_cov(q, a)
+                    let mut dil = c0
+                    let mut k = 0.0
+                    loop {
+                        if k > 9.5 {
+                            break
+                        }
+                        let an = k * 0.6283185
+                        dil = max(dil, self.wd_cov(q + vec2(cos(an), sin(an)) * lwq, a))
+                        k = k + 1.0
+                    }
+                    let fill = smoothstep(0.35, 0.65, c0)
+                    let edge = smoothstep(0.3, 0.6, dil)
+                    let g = 1.0 - 0.55 * pow(age, 0.7)
+                    let tone = self.col_a.xyz.mix(self.col_b.xyz, 0.35 * (j - 2.0 * floor(j / 2.0)) * step(0.5, j)) * g
+                    let here = self.col_bg.xyz.mix(tone, fill)
+                    col = col + here * edge * (1.0 - acc)
+                    acc = acc + edge * (1.0 - acc)
+                }
+            }
+            j = j + 1.0
+        }
+        // THE RING: a red hairline round the vortex while it spins.
+        let spin = abs(self.lv_turn(self.beat + 0.08) - self.lv_turn(self.beat - 0.08)) / 0.16
+        let rr = 0.5 * h_spin * sqrt(a * a + 1.0) * 1.03
+        let ring = (1.0 - smoothstep(0.7 * px, 1.7 * px, abs(length(p) - rr))) * clamp((spin - 0.4) / 2.2, 0.0, 1.0) * 0.85 * knob(self.p_c.x) * self.lv_pull(self.beat)
+        let back = self.col_bg.xyz.mix(self.col_c.xyz, clamp(ring, 0.0, 1.0))
+        return vec4(back * (1.0 - acc) + col, 1.0)
+    }
+
+    // ---- STOMP
+    // Coverage at a block-local point (block heights: x across, y up, the
+    // block ba wide and 1 tall), no gradients.
+    stp_cov: fn(q: vec2, ba: float, bu: vec4) -> float {
+        let uv = bu.xy + vec2(q.x / (ba * 0.5) * bu.z, 0.0 - q.y * 2.0 * bu.w)
+        let inside = step(abs(q.x), ba * 0.5) * step(abs(q.y), 0.5)
+        return self.pic_tex.sample_lod(uv, 0.0).x * inside
+    }
+    // A copy at block-local q: x = its fill, y = fill and keyline (the ink
+    // grown by lw block heights, twelve taps round the point).
+    stp_copy: fn(q: vec2, ba: float, bu: vec4, lw: float) -> vec2 {
+        let c0 = self.stp_cov(q, ba, bu)
+        let mut dil = c0
+        let mut j = 0.0
+        loop {
+            if j > 11.5 {
+                break
+            }
+            let a = j * 0.5235988
+            dil = max(dil, self.stp_cov(q + vec2(cos(a), sin(a)) * lw, ba, bu))
+            j = j + 1.0
+        }
+        return vec2(smoothstep(0.35, 0.65, c0), smoothstep(0.3, 0.6, dil))
+    }
+    // How far the trail has stepped along at beat b (in copies): one copy a
+    // bar, eased over the bar's last beat to land on the downbeat; BEAT
+    // (bt) blends it with a steady glide of the same rate.
+    stp_steps: fn(b: float, bt: float) -> float {
+        let bar = floor(b / 4.0)
+        let u = b - 4.0 * bar
+        let e = clamp((u - 3.0) / 0.9, 0.0, 1.0)
+        let s = bar + e * e * e * (e * (e * 6.0 - 15.0) + 10.0)
+        return s + ((b - 1.0) * 0.25 - s) * (1.0 - bt)
+    }
+    stp_scene: fn(uv: vec2, vp: vec2) -> vec4 {
+        let aspect = vp.x / max(vp.y, 1.0)
+        let p = vec2((uv.x - 0.5) * aspect, 0.5 - uv.y)
+        let px = 1.0 / max(vp.y, 1.0)
+        // The block (the line, or the words stacked in a tall frame).
+        let st = self.pk_stacked(aspect)
+        let bu = self.pk_block_uv(st)
+        let bs = self.pk_block_shape(st)
+        let ba = bs.x
+        let cs = bs.y
+        // Sizes (frame heights): the stomping word is BIG times a copy; it
+        // stands whole at either side of the footprints, its cap no taller
+        // than a fifth of the frame (a quarter in a very wide one).
+        let big = 1.8
+        let sk = clamp(self.stride(), 0.0, 1.0)
+        let strd = 0.16 * sk
+        let capmax = mix(0.2, 0.24, smoothstep(1.0, 2.4, aspect))
+        let hh = min(min(0.88 * aspect / (ba * (1.0 + 2.0 * strd / big) * 1.08), capmax / cs), 0.42)
+        let hc = hh / big
+        let capc = hc * cs
+        // A copy's ink is a cap tall (the line) or the whole block (the
+        // words stacked); REACH sets the gap between copies, in caps.
+        let inkh = hc * mix(cs, 1.0, st)
+        let pitch = inkh + capc * mix(0.12, 0.62, clamp(self.reach(), 0.0, 1.0))
+        let wc = hc * ba
+        // The step aside: a share of the copy's width, no more than half a
+        // cap on a long line.
+        let side = strd * min(wc, 3.0 * capc)
+        // The footprints' turn, kept small enough on a long line that a
+        // copy's ends never reach the next one.
+        let tilt = min(0.16 * sk, 0.16 * pitch / max(0.5 * wc, 0.001))
+        // The trail runs on a diagonal through the slot, up and to the
+        // left: steep in a tall frame, about corner to corner in a wide one.
+        let slant = clamp(0.55 * aspect + 0.6 * max(aspect - 1.8, 0.0), 0.3, 1.9)
+        let lw0 = max(1.1 * px, 0.026 * capc * knob(self.keyline()))
+        // The clock: bar, beat in the bar, copies stepped.
+        let b = self.beat
+        let bar = floor(b / 4.0)
+        let u = b - 4.0 * bar
+        // BEAT scales the stomp's hits (the pop, jolt, nod, flicker and
+        // flashes) and blends the trail's step with a steady glide.
+        let bt = self.beat_amt()
+        let s = self.stp_steps(b, bt)
+        let yslot = 0.0
+        // The stomp jolts the trail: a drop and a quick settle.
+        let jolt = 0.0 - 0.16 * capc * exp(0.0 - u * 7.0) * cos(u * 26.0) * bt
+        // A flash on every beat runs out from the slot along the trail.
+        let fb = fract(b)
+        let fstr = mix(0.6, 1.0, max(1.0 - step(1.0, u), step(3.0, u)))
+        let mut rgb = self.col_bg.xyz
+        // THE TRAIL: the two copies nearest this pixel.
+        let jf = s + (yslot + jolt - p.y) / pitch
+        let j0 = floor(jf + 0.5)
+        let j1 = j0 + sign(jf - j0 + 0.0001)
+        let lwq = lw0 / hc
+        let mut k = 0.0
+        loop {
+            if k > 1.5 {
+                break
+            }
+            let j = mix(j0, j1, k)
+            let yj = yslot - (j - s) * pitch + jolt
+            // Left and right like footprints: a step aside and a turn
+            // outward, every other copy the other way.
+            let par = j - 2.0 * floor(j * 0.5)
+            let sd = 1.0 - 2.0 * par
+            let dxj = sd * side - slant * (yj - yslot)
+            let aj = 0.0 - sd * tilt
+            let d = vec2(p.x - dxj, p.y - yj)
+            let ca = cos(aj)
+            let sa = sin(aj)
+            let q = vec2(d.x * ca + d.y * sa, d.y * ca - d.x * sa) / hc
+            // Where it stands: n = 0 the copy stomped this bar, 1 the
+            // next (red), more still to come, less stomped before (dim
+            // and finer).
+            let n = j - bar
+            let dy = yslot - yj
+            let mut g = mix(0.8, 0.3, smoothstep(0.0, 0.5, dy))
+            let mut lwj = lwq
+            if n < 0.5 {
+                g = mix(0.34, 0.12, smoothstep(0.0, 0.45, 0.0 - dy))
+                lwj = lwq * 0.75
+            }
+            if abs(n) < 0.5 {
+                let gs = mix(0.9, g, smoothstep(0.0, 1.6, u))
+                g = gs + (g - gs) * (1.0 - bt)
+            }
+            if abs(q.x) < ba * 0.5 + lwj * 2.0 && abs(q.y) < 0.5 + lwj * 2.0 {
+                let fl = self.stp_copy(q, ba, bu, lwj)
+                let ring = clamp(fl.y - fl.x, 0.0, 1.0)
+                let age = fb - 0.06 * abs(j - s)
+                let fl_amt = step(0.0, age) * exp(0.0 - max(age, 0.0) * 4.0) * fstr * bt
+                g = mix(g, 1.0, 0.85 * fl_amt)
+                let mut tone = vec3(g, g, g)
+                if abs(n - 1.0) < 0.5 {
+                    tone = self.col_c.xyz
+                }
+                rgb = rgb.mix(tone, ring)
+            }
+            k = k + 1.0
+        }
+        // THE STOMPING WORD: this bar's copy, popped up BIG times on the
+        // downbeat, then away through the lens from beat three.
+        let par0 = bar - 2.0 * floor(bar * 0.5)
+        let sd0 = 1.0 - 2.0 * par0
+        let hx0 = sd0 * side
+        // Below full BEAT the pop glides up over two beats, the overshoot
+        // fading, and the word fades in over the first beat; the pass
+        // through the lens stays as quick as at full BEAT.
+        let ep = clamp(u / 0.22, 0.0, 1.0)
+        let e = ep + (clamp(u / 2.0, 0.0, 1.0) - ep) * (1.0 - bt) - 1.0
+        let pb = 1.0 + 2.70158 * e * e * e + 1.70158 * e * e
+        let xg = e + 1.0
+        let po = pb + (xg * xg * (3.0 - 2.0 * xg) - pb) * (1.0 - bt)
+        let pop = 1.0 + (big - 1.0) * po
+        // It turns level as it pops (a hair past, and back).
+        let ah = 0.0 - sd0 * tilt * (1.0 - po)
+        let nod = 1.0 + 0.04 * exp(0.0 - fb * 7.0) * step(0.999, u) * (1.0 - step(2.0, u)) * bt
+        let t = clamp((u - 2.0) / 1.0, 0.0, 1.0)
+        let f = pow(t, 2.4)
+        let lens = 1.0 / max(1.0 - f, 0.0005)
+        let hs = hc * pop * nod * lens
+        // It rides its copy along the trail (held in the slot at full BEAT).
+        let ride = (s - bar) * pitch
+        let ctr = vec2(hx0 - slant * (jolt + ride), yslot + jolt + ride) * lens
+        let lws = lw0 * big * min(sqrt(lens), 2.0)
+        let lwh = lws / hs
+        let dh = p - ctr
+        let ch = cos(ah)
+        let sh = sin(ah)
+        let qh = vec2(dh.x * ch + dh.y * sh, dh.y * ch - dh.x * sh) / hs
+        if u < 2.999 && abs(qh.x) < ba * 0.5 + lwh * 2.0 && abs(qh.y) < 0.5 + lwh * 2.0 {
+            let fl = self.stp_copy(qh, ba, bu, lwh)
+            let off = (step(0.25, u) * (1.0 - step(0.5, u)) + step(0.75, u) * (1.0 - step(1.0, u))) * bt
+            let fill_a = (1.0 - off) * (1.0 - smoothstep(2.1, 2.5, lens))
+            let fin = 1.0 - (1.0 - bt) * (1.0 - clamp(u, 0.0, 1.0))
+            let card_a = 1.0 - smoothstep(2.5, 5.0, lens)
+            let mut line = self.col_a.xyz
+            if off > 0.5 {
+                line = self.col_c.xyz
+            }
+            let ring = clamp(fl.y - fl.x, 0.0, 1.0)
+            let hero = (line * ring + self.col_a.xyz * fl.x * fill_a) * fin
+            let alpha = (ring + fl.x * (fill_a + (1.0 - fill_a) * card_a)) * fin
+            rgb = rgb * (1.0 - clamp(alpha, 0.0, 1.0)) + hero
+        }
+        return vec4(rgb, 1.0)
+    }
+
+    // ================= ECHO BOUNCE (backdrop)
+    // The ground: black, with the floor line the letters land on.
+    eb_backdrop: fn() -> vec4 {
+        let res = self.k_view.xy
+        let aspect = res.x / max(res.y, 1.0)
+        let px = 1.0 / max(res.y, 1.0)
+        let y = 0.5 - self.pos.y
+        let x = (self.pos.x - 0.5) * aspect
+        let d = abs(y + 0.43)
+        let rule = 1.0 - smoothstep(px * 0.5, px * 1.4, d)
+        let fade = 1.0 - smoothstep(0.38, 0.5, abs(x) / max(aspect, 0.001))
+        let rgb = self.col_bg.xyz.mix(self.col_b.xyz, rule * fade)
+        return vec4(rgb, 1.0)
+    }
+
+    // ================= ECHO METER (backdrop)
+    // A block's width in caps, read from the column marks at its band's
+    // middle (fb when nothing is there).
+    em_width: fn(v: float, fb: float) -> float {
+        let t = self.pic_tex.sample_nearest(vec2(0.5, v), 0.0)
+        if t.w > 0.5 {
+            return t.z * 64.0
+        }
+        return fb
+    }
+    // The composition of a layout of `rows` rows `wcap` caps wide: (cap
+    // height in frame heights, the room over each row, the room under the
+    // last, the whole height in caps).
+    // The columns stand lower in a wide frame (so the word is bigger) and
+    // taller in a square or tall one; where the word's width limits it,
+    // they grow into the room left over and under (up to half again).
+    em_comp: fn(rows: float, wcap: float, aspect: float) -> vec4 {
+        let U = (1.7 + 1.4 * clamp(self.reach(), 0.0, 1.0)) * mix(1.25, 0.8, smoothstep(0.8, 2.3, aspect))
+        let one = step(rows, 1.5)
+        let ur0 = mix(0.62 * U, U, one)
+        let dr0 = mix(0.42 * U, 0.5 * U, one)
+        let hc0 = rows * (1.0 + ur0) + dr0
+        let hs = min(0.9 / hc0, 0.88 * aspect / max(wcap, 0.3))
+        let gr = clamp((0.9 / hs - rows) / max(hc0 - rows, 0.001), 1.0, 1.5)
+        return vec4(hs, ur0 * gr, dr0 * gr, rows + (hc0 - rows) * gr)
+    }
+    em_hash: fn(a: float, b: float) -> float {
+        return fract(sin(a * 127.1 + b * 311.7) * 43758.5453)
+    }
+    // A column's height on beat b (0.3..1): its own throw and a swell that
+    // wanders along the word; every bar's downbeat throws it high.
+    em_peak: fn(L: float, lf: float, b: float, seed: float) -> float {
+        let h = self.em_hash(L * 1.7 + seed * 13.0 + 3.0, b)
+        let c = self.em_hash(seed * 5.0 + 11.0, b)
+        let hump = 0.5 + 0.5 * cos(6.2831853 * (lf - c))
+        let d = 1.0 - step(0.5, modf(b + 4000.0, 4.0))
+        return max(0.3 + 0.7 * (0.55 * h + 0.45 * hump), (0.78 + 0.22 * h) * d)
+    }
+    // A column's level and its peak mark at beat t: up on the beat in an
+    // eighth of a beat and sinking after; the mark holds most of a beat,
+    // then falls.
+    em_level: fn(L: float, lf: float, t: float, seed: float) -> vec2 {
+        let b = floor(t)
+        let f = t - b
+        let rise = smoothstep(0.0, 0.13, f)
+        let t0 = self.em_peak(L, lf, b, seed)
+        let t1 = self.em_peak(L, lf, b - 1.0, seed)
+        let t2 = self.em_peak(L, lf, b - 2.0, seed)
+        let lev = max(t0 * rise * exp(-0.7 * f), max(t1 * exp(-0.7 * (1.0 + f)), t2 * exp(-0.7 * (2.0 + f))))
+        let pk = max(t0 * rise - 0.55 * max(f - 0.6, 0.0), max(t1 - 0.55 * (f + 0.4), t2 - 0.55 * (f + 1.4)))
+        return vec2(lev, max(pk, lev))
+    }
+    // How far echo k of kn stands out (0..1, a breath past 1 before it
+    // folds): opening after the punch, column by column and nearest first;
+    // folding from beat 5.8, farthest first.
+    em_open: fn(u: float, v: float, outs: float, k: float, kn: float, lf: float) -> float {
+        let a = clamp((u - 0.3 - lf * 0.35 - (k - 1.0) * 0.09) / 0.9, 0.0, 1.0)
+        let ia = 1.0 - a
+        let op = 1.0 - ia * ia * ia * ia * ia
+        let c = clamp((v - 5.8 - (kn - k) * 0.07 - lf * 0.3) / 0.8, 0.0, 1.0) * outs
+        let cl = (1.0 - c * c * c * c) * (1.0 + 0.15 * sin(3.14159265 * min(c * 1.8, 1.0)))
+        return op * cl
+    }
+    // The ink of row rp at row-local q (caps), no gradients.
+    em_cov: fn(q: vec2, rp: vec4, wc: float) -> float {
+        let inside = step(abs(q.x), wc * 0.5 + 0.4) * step(abs(q.y), 0.7)
+        return self.pic_tex.sample_lod(vec2(rp.x + q.x * rp.z, rp.y - q.y * rp.w), 0.0).x * inside
+    }
+    // The ink (x) and its keyline ring lw caps wide (y; only when ring).
+    em_ink: fn(q: vec2, rp: vec4, wc: float, lw: float, ring: float) -> vec2 {
+        if abs(q.x) > wc * 0.5 + 0.4 + lw * 2.0 || abs(q.y) > 0.7 + lw * 2.0 {
+            return vec2(0.0, 0.0)
+        }
+        let c0 = self.em_cov(q, rp, wc)
+        let mut dil = c0
+        if ring > 0.5 {
+            let mut j = 0.0
+            loop {
+                if j > 11.5 {
+                    break
+                }
+                let a = j * 0.5235988
+                dil = max(dil, self.em_cov(q + vec2(cos(a), sin(a)) * lw, rp, wc))
+                j = j + 1.0
+            }
+        }
+        return vec2(smoothstep(0.35, 0.65, c0), smoothstep(0.3, 0.6, dil))
+    }
+
+    em_backdrop: fn() -> vec4 {
+        let res = self.k_view.xy
+        let aspect = res.x / max(res.y, 1.0)
+        let p = vec2((self.pos.x - 0.5) * aspect, 0.5 - self.pos.y)
+        let px = 1.0 / max(res.y, 1.0)
+        let size = max(self.k_text.x, 0.0001)
+        let n = max(floor(self.k_text.z / 4.0 + 0.5), 1.0)
+        // THE LAYOUT: the text as set, or (two words or more in a frame no
+        // wider than 1.2, when it gives bigger letters) its words stacked.
+        let ra = max(self.k_text.y, 1.0)
+        let rb = max(self.k_text.w, 1.0)
+        let wa = self.em_width(0.25, self.k_misc.z / size)
+        let wb = self.em_width(0.75, wa)
+        let ca = self.em_comp(ra, wa, aspect)
+        let cb = self.em_comp(rb, wb, aspect)
+        let st = step(1.5, rb) * step(aspect, 1.2) * step(ca.x * 1.1, cb.x)
+        let R = mix(ra, rb, st)
+        let wc = mix(wa, wb, st)
+        let cm = ca * (1.0 - st) + cb * st
+        let band = 1.0 - 2.0 * st
+        let kp = min(7.36 / max(wc, 0.001), 1.84 / ((R - 1.0) * 1.4 + 1.0))
+        let hs = cm.x
+        let ur = cm.y
+        let dr = cm.z
+        let y0 = 0.5 * cm.w * hs - hs * (ur + 0.5)
+        let rpitch = (1.0 + ur) * hs
+        let yz = y0 - 0.5 * (R - 1.0) * rpitch
+        // THE CLOCK: u = beats since the in began (the phrase's start or
+        // the text's arrival), v = the phrase's beat; a text too late to
+        // hold stays through the next phrase (outs 0 holds the out back).
+        let ph = modf(self.beat, 8.0)
+        let since = max(self.time - self.k_view.z, 0.0) * self.bpm / 60.0
+        let pa = ph - since
+        let mut u = ph
+        let mut outs = 1.0
+        if pa >= 0.0 {
+            u = since
+            outs = 1.0 - step(2.5, pa)
+        } else {
+            if pa > -5.5 {
+                u = since
+            }
+        }
+        let v = ph
+        // THE PUNCH: up from a third of its size, landing with a kick; THE
+        // FLIGHT: through the eye in the last beat.
+        let ai = clamp(u / 0.55, 0.0, 1.0)
+        let ii = 1.0 - ai
+        // BEAT scales the landing kick and the pump (BEAT 1: the old full
+        // PUMP 0.6).
+        let bt = self.beat_amt()
+        let kick = sin(3.14159265 * clamp((u - 0.38) / 0.55, 0.0, 1.0)) * bt
+        let s_in = (1.0 + 0.055 * kick) / (1.0 + 1.86 * ii * ii * ii)
+        let fy = outs * clamp((v - 7.3) / 0.7, 0.0, 1.0)
+        let s_out = 1.0 + 5.0 * fy * fy * fy
+        let sw = s_in * s_out
+        let pc = (p - vec2(0.0, yz * (1.0 - fy))) / sw + vec2(0.0, yz)
+        let card = smoothstep(1.6, 2.8, sw)
+        let lw = max(0.022 * knob(self.keyline()), 1.3 * px / (hs * sw))
+        let aa = px / (hs * sw)
+        let pump = 0.6 * bt
+        let pumpk = clamp(pump * 1.4, 0.0, 1.0) * smoothstep(1.3, 2.3, u)
+        let ext_u = ur - 0.4
+        let ext_d = dr - 0.1
+        // ECHOES counts them for a column of the default height; a taller
+        // column (a tall frame) gets more, so they stand as close.
+        let kn = floor((3.0 + 6.0 * clamp(self.echoes(), 0.0, 1.0)) * max(ext_u / 2.0, 1.0) + 0.5)
+        let mut acc = 0.0
+        let mut col = vec3(0.0, 0.0, 0.0)
+        let mut r = 0.0
+        loop {
+            if r > R - 0.5 || acc > 0.995 {
+                break
+            }
+            let yr = y0 - r * rpitch
+            let last = step(R - 1.5, r)
+            let qx = pc.x / hs
+            let qy = (pc.y - yr) / hs
+            if qy > 0.0 - 1.0 - last * dr && qy < ur + 1.0 && abs(qx) < wc * 0.5 + 0.6 {
+                let rp = vec4(0.5, 0.5 - (band + ((R - 1.0) * 0.5 - r) * 1.4 * kp) / 4.0, kp / 8.0, kp / 4.0)
+                // THE WORD: solid white, a keylined card as it flies.
+                let wd = self.em_ink(vec2(qx, qy), rp, wc, lw, step(0.01, card))
+                let wa_ = mix(wd.x, wd.y, card)
+                let wcol = self.col_a.xyz * (1.0 - wd.x * card)
+                col = col + wcol * wa_ * (1.0 - acc)
+                acc = acc + wa_ * (1.0 - acc)
+                // The column this pixel is in.
+                let cs = self.pic_tex.sample_nearest(vec2(rp.x + qx * rp.z, rp.y), 0.0)
+                if cs.w > 0.5 && acc < 0.995 {
+                    let L = floor(cs.y * 256.0 + 0.5) - 1.0
+                    let lf = L / max(n - 1.0, 1.0)
+                    let mu = self.em_level(L, lf, self.beat, 0.0)
+                    let md = self.em_level(L, lf, self.beat, 1.0)
+                    // With sound playing every column also follows its
+                    // part of the spectrum: bass at the left, highs at
+                    // the right.
+                    let has = smoothstep(0.01, 0.05, self.bands.w)
+                    let bl = mix(mix(self.bands.x, self.bands.y, clamp(lf * 2.0, 0.0, 1.0)), self.bands.z, clamp(lf * 2.0 - 1.0, 0.0, 1.0))
+                    let am = mix(1.0, 0.55 + 0.9 * clamp(bl, 0.0, 1.0), has)
+                    let lu = mix(1.0, min(mu.x * am, 1.0), pumpk)
+                    let ld = mix(1.0, min(md.x * am, 1.0) * 0.85, pumpk)
+                    // THE ECHOES, nearest first, each a black card with a
+                    // keyline greying out along the column.
+                    let mut k = 1.0
+                    loop {
+                        if k > kn + 0.5 || acc > 0.995 {
+                            break
+                        }
+                        let oc = self.em_open(u, v, outs, k, kn, lf)
+                        let g = (k - 1.0) / max(kn - 1.0, 1.0)
+                        let tone = self.col_a.xyz.mix(self.col_b.xyz, g * g * 0.8 + g * 0.2)
+                        let fu = k / kn * ext_u * lu * oc
+                        let q1 = vec2(qx, qy - fu)
+                        if abs(q1.y) < 0.7 + lw * 2.0 && fu > lw {
+                            let e = self.em_ink(q1, rp, wc, lw, 1.0)
+                            let a = e.y * smoothstep(lw, lw * 4.0 + 0.04, fu)
+                            col = col + tone * (1.0 - e.x) * a * (1.0 - acc)
+                            acc = acc + a * (1.0 - acc)
+                        }
+                        let fd = k / kn * ext_d * ld * oc * last
+                        let q2 = vec2(qx, qy + fd)
+                        if abs(q2.y) < 0.7 + lw * 2.0 && fd > lw && acc < 0.995 {
+                            let e = self.em_ink(q2, rp, wc, lw, 1.0)
+                            let a = e.y * smoothstep(lw, lw * 4.0 + 0.04, fd)
+                            col = col + tone * 0.8 * (1.0 - e.x) * a * (1.0 - acc)
+                            acc = acc + a * (1.0 - acc)
+                        }
+                        k = k + 1.0
+                    }
+                    // THE PEAK MARK: a red rule over the column, inset from
+                    // its sides, riding the top echo in and out.
+                    let otop = self.em_open(u, v, outs, kn, kn, lf)
+                    let pku = mix(1.0, min(max(mu.y, mu.x * am), 1.0), pumpk)
+                    let ty = ext_u * pku * otop + 0.64
+                    let th = max(0.036, 1.5 * aa)
+                    let dy = abs(qy - ty)
+                    if dy < th && acc < 0.995 {
+                        let cl = self.pic_tex.sample_nearest(vec2(rp.x + (qx - 0.09) * rp.z, rp.y), 0.0)
+                        let cr = self.pic_tex.sample_nearest(vec2(rp.x + (qx + 0.09) * rp.z, rp.y), 0.0)
+                        let same = step(abs(cl.y - cs.y), 0.001) * step(abs(cr.y - cs.y), 0.001) * step(0.5, cl.w) * step(0.5, cr.w)
+                        let m = (1.0 - smoothstep(0.5 * th - aa, 0.5 * th + aa, dy)) * same * smoothstep(0.75, 1.0, otop)
+                        col = col + self.col_c.xyz * m * (1.0 - acc)
+                        acc = acc + m * (1.0 - acc)
+                    }
+                }
+            }
+            r = r + 1.0
+        }
+        // THE GHOSTS of the flight: three copies a moment behind it, grey.
+        if fy > 0.001 {
+            let mut j = 1.0
+            loop {
+                if j > 3.5 || acc > 0.995 {
+                    break
+                }
+                let fg = clamp((v - 7.3 - j * 0.07) / 0.7, 0.0, 1.0)
+                let sg = s_in * (1.0 + 5.0 * fg * fg * fg)
+                let pg = (p - vec2(0.0, yz * (1.0 - fg))) / sg + vec2(0.0, yz)
+                let cg = smoothstep(1.6, 2.8, sg)
+                let lwg = max(0.022 * knob(self.keyline()), 1.3 * px / (hs * sg))
+                let gt = self.col_a.xyz * (0.62 - 0.14 * j) * smoothstep(0.0, 0.2, fy)
+                let mut r2 = 0.0
+                loop {
+                    if r2 > R - 0.5 {
+                        break
+                    }
+                    let rp = vec4(0.5, 0.5 - (band + ((R - 1.0) * 0.5 - r2) * 1.4 * kp) / 4.0, kp / 8.0, kp / 4.0)
+                    let q = vec2(pg.x / hs, (pg.y - (y0 - r2 * rpitch)) / hs)
+                    let e = self.em_ink(q, rp, wc, lwg, step(0.01, cg))
+                    let a = mix(e.x, e.y, cg)
+                    col = col + gt * (1.0 - e.x * cg) * a * (1.0 - acc)
+                    acc = acc + a * (1.0 - acc)
+                    r2 = r2 + 1.0
+                }
+                j = j + 1.0
+            }
+        }
+        return vec4(self.col_bg.xyz * (1.0 - acc) + col, 1.0)
+    }
+
+    // The screen: each picture form's scene, ECHO BOUNCE its floor line;
+    // LETTER SMEAR and MIRROR WORD plain bg. ECHO METER comes last.
+    backdrop: fn() -> vec4 {
+        let fm = min(floor(clamp(self.p.x, 0.0, 1.0) * 10.0), 9.0)
+        if fm < 0.5 {
+            return self.oe_scene(self.pos, self.k_view.xy)
+        }
+        if fm < 1.5 {
+            return self.es_scene(self.pos, self.k_view.xy)
+        }
+        if fm < 2.5 {
+            return self.lw_backdrop()
+        }
+        if fm < 3.5 {
+            return self.lv_backdrop()
+        }
+        if fm < 4.5 {
+            return self.mf_scene(self.pos, self.k_view.xy)
+        }
+        if fm < 5.5 {
+            return vec4(self.col_bg.xyz, 1.0)
+        }
+        if abs(fm - 7.0) < 0.5 {
+            return self.stp_scene(self.pos, self.k_view.xy)
+        }
+        if abs(fm - 8.0) < 0.5 {
+            return self.eb_backdrop()
+        }
+        if fm > 8.5 {
+            return vec4(self.col_bg.xyz, 1.0)
+        }
+        return self.em_backdrop()
+    }
+}

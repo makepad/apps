@@ -1,0 +1,201 @@
+// BAND STACK — eight painted ribbons stacked down the frame, each a wavy
+// band (a squared-off sine plus a slow meander, the whole wave rolling
+// once a bar) in amber, red and teal, every one casting a flat drop
+// shadow on the bands behind; the text rides every band as a crawling
+// marquee (32 copies: 8 bands x 4 repeats), each letter sitting on its
+// band's wave and tilted with its slope, hidden where a nearer band
+// crosses over it.
+// Upgraded: the waves swell with the bass (the letters ride the same
+// waves), the bands are painted strokes (lighter along the middle,
+// rolled off at the edges, a faint paper grain) that brighten on the
+// kick, and the letters carry a small bevel highlight.
+// Dials: SWELL (wave height), SQUARE (how squared the wave is), SHIFT (how
+// far each band's wave is phased from the one above), BREADTH (how wide
+// each band is, half to one and a half times), SPACING (how far apart the
+// bands sit, 0.6 to 1.4 times), STROKE (how the paint rolls off toward a
+// band's edges, bright edges to deep ones), LEAN (how far the letters tilt
+// with their wave, upright to twice), BEAT (how hard the beat bumps the
+// bands: 0 no swell or flash on the beat, the waves still roll and the
+// words still crawl; 1 the full beat; a light touch by default).
+fn band_wave(x, k, beat, size, swell, square, shift, lo) {
+    let kx = TAU / (size * 9.5)
+    let s = sin(x * kx - fract(beat * 0.25) * TAU + k * 1.1 * knob(shift))
+    let slope = 0.7 + 3.0 * square
+    let shaped = sign(s) * (1.0 - pow(1.0 - min(abs(s), 1.0), slope))
+    let meander = 0.35 * sin(x * kx * 0.41 + k * 0.9 - fract(beat * 0.0625) * TAU)
+    (shaped + meander) * size * 0.66 * knob(swell) * (1.0 + 0.35 * lo)
+}
+Kinetic{
+    name: "Band Stack"
+    text: "RIDE THE BANDS"  case: @upper  font: @bold
+    size: 1.0  depth: 0.05  tracking: 0.08
+    copies: 32
+    camera: {dist: 19.0 height: 0.0 fov: 44}
+    colors: {bg: #x14100d a: #xf2b33d b: #xd8452c c: #x2e6f8e}
+    dials: {swell: 0.5 square: 0.5 shift: 0.5 breadth: 0.5 spacing: 0.5 stroke: 0.5 lean: 0.5 beat_amt: 0.25}
+    glyph: fn(g, o) {
+        // Band k (0 top .. 7 bottom), repeat m along it, crawling left to
+        // right one text width per two bars and wrapping.
+        let k = wrap(g.copy, 8.0)
+        let m = floor(g.copy / 8.0)
+        let period = width + size * 1.4
+        let span = period * 4.0
+        let a = g.rest.x + m * period + fract(beat * 0.125) * period + span * 0.5
+        let x = wrap(a, span) - span * 0.5
+        let y = (3.5 - k) * size * 1.75 * (1.0 + (spacing - 0.5) * 0.8) + band_wave(x, k, beat, size, swell, square, shift, bass)
+        o.pos = vec3(x + (k - 3.5) * size * 0.6, g.rest.y + y, k * 0.02)
+        let d = size * 0.35
+        let dy = band_wave(x + d, k, beat, size, swell, square, shift, bass) - band_wave(x - d, k, beat, size, swell, square, shift, bass)
+        o.rot = qz(atan2(dy, 2.0 * d) * (2.0 * lean))
+        o.attr = vec4(k, 0.0, 0.0, 0.0)
+    }
+    wave_p: fn(x: float, k: float) -> float {
+        let kx = 6.2831853 / 9.5
+        let s = sin(x * kx - fract(self.beat * 0.25) * 6.2831853 + k * 1.1 * knob(self.p.z))
+        let slope = 0.7 + 3.0 * self.p.y
+        let shaped = sign(s) * (1.0 - pow(1.0 - min(abs(s), 1.0), slope))
+        let meander = 0.35 * sin(x * kx * 0.41 + k * 0.9 - fract(self.beat * 0.0625) * 6.2831853)
+        return (shaped + meander) * 0.66 * knob(self.p.x) * (1.0 + 0.35 * self.bands.x)
+    }
+    // 1 inside band k at p (the band shifted by off, for its shadow).
+    band_p: fn(p: vec2, k: float, off: vec2) -> float {
+        let q = p - off
+        let x = q.x - (k - 3.5) * 0.6
+        let d = 0.2
+        let yc = (3.5 - k) * 1.75 * (1.0 + (self.p_b.x - 0.5) * 0.8) + self.wave_p(x, k)
+        let sl = (self.wave_p(x + d, k) - self.wave_p(x - d, k)) / (2.0 * d)
+        let hw = (0.66 + 0.16 * sin(k * 2.3 + 0.5)) * (1.0 + 0.05 * self.pulse * self.beat_amt()) * (0.5 + self.p.w)
+        return step(abs(q.y - yc), hw * sqrt(1.0 + sl * sl))
+    }
+    swatch_p: fn(k: float) -> vec3 {
+        let i = modf(k, 3.0)
+        let mut c = self.col_a.xyz
+        if i > 0.5 {
+            c = self.col_b.xyz
+        }
+        if i > 1.5 {
+            c = self.col_c.xyz
+        }
+        return c
+    }
+    // The bands in front of `below` at p: (colour, 2) where one covers p,
+    // else (shade from their shadows, 0).
+    stack_p: fn(p: vec2, below: float) -> vec4 {
+        let sh = vec2(0.26, -0.26)
+        let mut shade = 1.0
+        let mut k = 7.0
+        loop {
+            if k < below + 0.5 {
+                break
+            }
+            if self.band_p(p, k, vec2(0.0, 0.0)) > 0.5 {
+                return vec4(self.swatch_p(k) * shade, 2.0)
+            }
+            if self.band_p(p, k, sh) > 0.5 {
+                shade = shade * 0.62
+            }
+            k = k - 1.0
+        }
+        return vec4(shade, shade, shade, 0.0)
+    }
+    look: fn() -> vec4 {
+        let key = max(dot(self.n(), vec3(0.3, 0.55, 0.78)), 0.0)
+        let k = floor(self.attr.x + 0.5)
+        let ink = self.swatch_p(k + 1.0)
+        let mut base = ink * (0.88 + 0.22 * key)
+        if self.face > 0.5 {
+            base = ink * (0.4 + 0.25 * key)
+        }
+        let st = self.stack_p(self.wpos.xy, k)
+        let mut rgb = base * st.x
+        if st.w > 1.5 {
+            rgb = st.xyz
+        }
+        return vec4(rgb, 1.0)
+    }
+    // THE STACK behind the letters: every band with its shadow, on the
+    // text plane (z = 0) under this pixel. The backdrop has no helpers, so
+    // the band test is written out here.
+    backdrop: fn() -> vec4 {
+        let p = self.plane_hit(vec3(0.0, 0.0, 1.0), 0.0)
+        let kx = 6.2831853 / 9.5
+        let t4 = fract(self.beat * 0.25) * 6.2831853
+        let t16 = fract(self.beat * 0.0625) * 6.2831853
+        let amp = 0.66 * (0.2 + 1.6 * clamp(self.p.x, 0.0, 1.0)) * (1.0 + 0.35 * self.bands.x)
+        let slope = 0.7 + 3.0 * self.p.y
+        let shift = 1.1 * (0.2 + 1.6 * clamp(self.p.z, 0.0, 1.0))
+        let mut shade = 1.0
+        let mut hit = -1.0
+        let mut edge = 0.0
+        let mut k = 7.0
+        loop {
+            if k < -0.5 {
+                break
+            }
+            // o 0: the band itself, o 1: its shadow.
+            let mut o = 0.0
+            loop {
+                if o > 1.5 {
+                    break
+                }
+                let q = vec2(p.x, p.y) - vec2(0.26, -0.26) * o
+                let x = q.x - (k - 3.5) * 0.6
+                let mut ys = vec3(0.0, 0.0, 0.0)
+                let mut j = 0.0
+                loop {
+                    if j > 2.5 {
+                        break
+                    }
+                    let xx = x + (j - 1.0) * 0.2
+                    let s = sin(xx * kx - t4 + k * shift)
+                    let sw = (sign(s) * (1.0 - pow(1.0 - min(abs(s), 1.0), slope)) + 0.35 * sin(xx * kx * 0.41 + k * 0.9 - t16)) * amp
+                    if j < 0.5 {
+                        ys = vec3(sw, ys.y, ys.z)
+                    }
+                    if abs(j - 1.0) < 0.5 {
+                        ys = vec3(ys.x, sw, ys.z)
+                    }
+                    if j > 1.5 {
+                        ys = vec3(ys.x, ys.y, sw)
+                    }
+                    j = j + 1.0
+                }
+                let sl = (ys.z - ys.x) / 0.4
+                let hw = (0.66 + 0.16 * sin(k * 2.3 + 0.5)) * (1.0 + 0.05 * self.pulse * self.beat_amt()) * (0.5 + self.p.w)
+                let dd = hw * sqrt(1.0 + sl * sl) - abs(q.y - ((3.5 - k) * 1.75 * (1.0 + (self.p_b.x - 0.5) * 0.8) + ys.y))
+                if dd > 0.0 {
+                    if o < 0.5 {
+                        hit = k
+                        edge = dd / sqrt(1.0 + sl * sl)
+                        break
+                    }
+                    shade = shade * 0.62
+                }
+                o = o + 1.0
+            }
+            if hit > -0.5 {
+                break
+            }
+            k = k - 1.0
+        }
+        // PAINT: a faint paper grain everywhere; each band is a little
+        // lighter along its middle and rolls off toward its edges (a
+        // painted stroke, not a flat fill), and flashes on the kick.
+        let grain = (self.hash1(floor(p.x * 90.0) * 17.0 + floor(p.y * 90.0) * 3.1) - 0.5) * 0.018
+        let kick = max(self.audio_hit.x, self.pulse * self.beat_amt() * 0.4)
+        let mut rgb = self.col_bg.xyz * shade * (1.0 + grain * 4.0)
+        if hit > -0.5 {
+            let i = modf(hit, 3.0)
+            let mut c = self.col_a.xyz
+            if i > 0.5 {
+                c = self.col_b.xyz
+            }
+            if i > 1.5 {
+                c = self.col_c.xyz
+            }
+            let stroke = 0.86 + 0.14 * smoothstep(0.0, 0.35, edge) + (0.5 - self.p_b.y) * 0.6 * (1.0 - smoothstep(0.0, 0.35, edge))
+            rgb = c * shade * stroke * (1.0 + 0.06 * kick) + vec3(grain, grain, grain)
+        }
+        return vec4(rgb, 1.0)
+    }
+}

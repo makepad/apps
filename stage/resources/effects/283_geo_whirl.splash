@@ -1,0 +1,72 @@
+// POLYGON WHIRL — the old "whirl" figure as a tunnel (the mandala kit): a
+// polygon, a copy of it turned a little and shrunk until its corners touch
+// the first one's edges, and again, forty times, each layer a step deeper,
+// so the corners trace logarithmic spirals down into the dark. The turn IS
+// the bass: a kick folds the whole nest tighter, a quiet passage lets it
+// relax back to nested rings. Every layer is one slice of the spectrum
+// (outer = low, inner = high), the nest streams toward the eye one layer
+// per beat, and on every downbeat the figure CUTS to a new side count.
+//
+// Dials: FOLD sets how far the bass folds the nest, FLOW how fast it
+// streams toward the eye, FILL the arms between the layers, DEPTH the
+// spacing of the layers down the tunnel (0 lays the nest flat, 2x a long
+// bore), LIGHT the whole scene's light (0.5..1.5x), HALO the bloom round
+// every line (0..3x), SPLIT the colour split toward the corners of the
+// frame (0..20x).
+{
+    name: "Polygon Whirl"
+    engine: "mandala"
+    category: "generative"
+    seed: 3
+
+    figure: "whirl"
+
+    beat_pulse: 0.7
+    // LIGHT (p5): the scene's light gain, 0.5..1.5.
+    glow: "0.5 + p5"
+
+    dials: [
+        {name: "FOLD", bind: "p0", default: 0.5},
+        {name: "FLOW", bind: "p1", default: 0.5},
+        {name: "FILL", bind: "p2", default: 0.5},
+        {name: "DEPTH", bind: "p4", default: 0.5},
+        {name: "LIGHT", bind: "p5", default: 0.5},
+        {name: "HALO", bind: "p6", default: 0.5},
+        {name: "SPLIT", bind: "p7", default: 0.5}
+    ]
+
+    color_bg: #x02030c
+    color_a: #x2ee6ff
+    color_b: #x6a3bff
+    color_c: #xf4fbff
+
+    // The mandala kit's own finish, restated so its levers take dials:
+    // HALO (p6) the glow strength 0..1.8, SPLIT (p7) the colour split at
+    // the corners 0..24 px; mid-knob is the kit's (0.6, 1.2 px).
+    post: [
+        Glow{strength: "0.6*min(2.0*p6, 1.0) + 1.2*max(2.0*p6 - 1.0, 0.0)" threshold: 0.8 radius: 0.7}
+        Aberration{amount: "1.2*min(2.0*p7, 1.0) + 22.8*max(2.0*p7 - 1.0, 0.0)"}
+        Vignette{amount: 0.35 softness: 0.5}
+        Grain{amount: 0.025 size: 1.3}
+    ]
+
+    // THE LOOK'S LAST WORD LIVES HERE: every pixel the kit draws passes
+    // through this grade (c premultiplied, alpha 0 = additive light; part
+    // = which piece of the scene, see the kit's header). Rewrite it to
+    // re-grade the effect; the scene, its motion and the sound keep working.
+    shader: draw.DrawVjFxMandala {
+        fx_color: fn(c: vec4, part: float) -> vec4 {
+            // The beat lifts the light a touch.
+            return vec4(c.xyz * (1.0 + 0.08 * self.time_beat.w), c.w)
+        }
+
+        // DEPTH (p4): the kit's layer corner with its depth step scaled,
+        // 0..2x.
+        whirl_corner: fn(layer: float, j: float, n: float, turn: float, sc: float) -> vec3 {
+            let tau = 6.2831853
+            let a = j / n * tau + layer * turn + self.time_beat.x * 0.05 + 1.5707963
+            let r = 1.15 * pow(sc, layer * 0.4)
+            return vec3(cos(a) * r, sin(a) * r, 0.0 - layer * 0.32 * (2.0 * self.user_b.x))
+        }
+    }
+}

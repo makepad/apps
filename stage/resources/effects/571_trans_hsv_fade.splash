@@ -1,0 +1,98 @@
+// Ported from https://github.com/gl-transitions/gl-transitions (transitions/HSVfade.glsl) by nwoeanhinnogaehr, MIT licence.
+// Original notice, kept as written: "Author: nwoeanhinnogaehr",
+// "License: MIT", "Ported from
+// https://gist.github.com/nwoeanhinnogaehr/b185145363d65751009b", "HSV
+// functions from http://lolengine.net/blog/2013/07/27/rgb-to-hsv-in-
+// glsl".
+//
+// HSV FADE — a crossfade taken in hue, saturation and value instead of
+// red, green and blue: every pixel walks round the colour wheel from
+// deck A's hue to deck B's, so the middle of the fade flares through
+// colours neither deck has. The original has no parameters; the dials
+// are this port's own. SWEEP runs the fade ahead on the left and behind
+// on the right, so the colour walk travels across the frame as a band (0
+// = all at once, the stock). SPIN sends the hue further round the wheel,
+// up to half an extra turn at mid-fade (0 = the plain walk). SAT pushes
+// the middle of the fade toward full saturation (0 = as mixed). DIP dips
+// the value toward black at mid-fade, down to 40% (0 = none). All four
+// swell toward mid-fade and are gone at both ends of the fader.
+//
+// Port notes (the same in every gl-transitions port): GL's uv runs
+// bottom-up and ours top-down, so the hook works on a flipped y and the
+// gl_from / gl_to helpers flip it back when they sample; `progress` is
+// the fader `t`; the from/to textures are deck A and B. The HSV round
+// trip is not exactly the identity (the original's +0.001 guards), so t
+// = 0 and t = 1 return the decks themselves.
+//
+// The gl-transitions licence, which this port carries with it:
+//
+//   MIT License
+//
+//   Copyright (c) 2017-present gl-transitions contributors
+//
+//   Permission is hereby granted, free of charge, to any person obtaining
+//   a copy of this software and associated documentation files (the
+//   "Software"), to deal in the Software without restriction, including
+//   without limitation the rights to use, copy, modify, merge, publish,
+//   distribute, sublicense, and/or sell copies of the Software, and to
+//   permit persons to whom the Software is furnished to do so, subject to
+//   the following conditions:
+//
+//   The above copyright notice and this permission notice shall be
+//   included in all copies or substantial portions of the Software.
+//
+//   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+//   EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+//   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+//   NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+//   LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+//   OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+//   WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+{
+    name: "HSV Fade"
+    engine: "transition"
+    dials: [
+        {name: "SWEEP", bind: "p4", default: 0.0},
+        {name: "SPIN", bind: "p5", default: 0.0},
+        {name: "SAT", bind: "p6", default: 0.0},
+        {name: "DIP", bind: "p7", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        // The lolengine RGB <-> HSV pair, written out without splats.
+        hsv2rgb: fn(c: vec3) -> vec3 {
+            let k = abs(fract(vec3(c.x + 1.0, c.x + 2.0 / 3.0, c.x + 1.0 / 3.0)) * 6.0 - vec3(3.0, 3.0, 3.0))
+            let q = clamp(k - vec3(1.0, 1.0, 1.0), vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0))
+            return mix(vec3(1.0, 1.0, 1.0), q, c.y) * c.z
+        }
+        rgb2hsv: fn(c: vec3) -> vec3 {
+            let p = mix(vec4(c.z, c.y, 0.0 - 1.0, 2.0 / 3.0), vec4(c.y, c.z, 0.0, 0.0 - 1.0 / 3.0), step(c.z, c.y))
+            let q = mix(vec4(p.x, p.y, p.w, c.x), vec4(c.x, p.y, p.z, p.x), step(p.x, c.x))
+            let d = q.x - min(q.w, q.y)
+            return vec3(abs(q.z + (q.w - q.y) / (6.0 * d + 0.001)), d / (q.x + 0.001), q.x)
+        }
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            // The HSV round trip is not the identity (its guards desaturate a
+            // hair), so the two ends are the decks themselves.
+            if t <= 0.0 {
+                return self.deck_a(uv)
+            }
+            if t >= 1.0 {
+                return self.deck_b(uv)
+            }
+            // SWEEP, SPIN, SAT and DIP: the walk worked out again from
+            // terms of its own, only while one of them is up (the fader is
+            // already strictly between the ends here), so the stock walk
+            // below stands as it is.
+            if self.user_b.x + self.user_b.y + self.user_b.z + self.user_b.w > 0.0 {
+                let bell = sin(t * 3.14159265359)
+                let tl = clamp(t + self.user_b.x * bell * (0.5 - uv.x) * 0.9, 0.0, 1.0)
+                let h = mix(self.rgb2hsv(self.deck_a(uv).xyz), self.rgb2hsv(self.deck_b(uv).xyz), tl)
+                let hh = vec3(h.x + self.user_b.y * 0.5 * bell, mix(h.y, 1.0, self.user_b.z * bell), h.z * (1.0 - self.user_b.w * 0.6 * bell))
+                return vec4(self.hsv2rgb(hh), 1.0)
+            }
+            let a = self.rgb2hsv(self.deck_a(uv).xyz)
+            let b = self.rgb2hsv(self.deck_b(uv).xyz)
+            return vec4(self.hsv2rgb(mix(a, b, t)), 1.0)
+        }
+    }
+}

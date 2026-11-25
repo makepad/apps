@@ -1,0 +1,87 @@
+// Ported from https://github.com/gl-transitions/gl-transitions (transitions/windowblinds.glsl) by Fabien Benetou, MIT licence.
+// Original notice, kept as written: "Author: Fabien Benetou", "License: MIT".
+//
+// WINDOW BLINDS — a crossfade seen through venetian blinds: alternate
+// horizontal slats run ahead of the others, and the slats multiply as the
+// fade goes on (from none to a hundred), so the picture shimmers into
+// finer and finer stripes before it settles clean on deck B. The
+// original has no parameters; the dials are this port's. SLATS is how
+// many slats the fade ends on, from about a dozen (0) to eight hundred
+// (1), resting on the original's hundred at 0.5. LEAD is how far ahead
+// the leading slats run: 0 none (a plain crossfade), 0.5 half as fast
+// again (the stock), 1 twice as fast. ANGLE turns the slats from level
+// (0, the stock) to upright (1). SHADOW darkens the edges between the
+// slats as on a real blind, gone again at both ends (0 = none).
+//
+// Port notes (the same in every gl-transitions port): GL's uv runs
+// bottom-up and ours top-down, so the shape is built on a flipped y;
+// `progress` is the fader `t`; the from/to textures are deck A and B.
+//
+// The gl-transitions licence, which this port carries with it:
+//
+//   MIT License
+//
+//   Copyright (c) 2017-present gl-transitions contributors
+//
+//   Permission is hereby granted, free of charge, to any person obtaining
+//   a copy of this software and associated documentation files (the
+//   "Software"), to deal in the Software without restriction, including
+//   without limitation the rights to use, copy, modify, merge, publish,
+//   distribute, sublicense, and/or sell copies of the Software, and to
+//   permit persons to whom the Software is furnished to do so, subject to
+//   the following conditions:
+//
+//   The above copyright notice and this permission notice shall be
+//   included in all copies or substantial portions of the Software.
+//
+//   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+//   EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+//   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+//   NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+//   LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+//   OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+//   WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+{
+    name: "Window Blinds"
+    engine: "transition"
+    dials: [
+        {name: "SLATS", bind: "p0", default: 0.5},
+        {name: "LEAD", bind: "p1", default: 0.5},
+        {name: "ANGLE", bind: "p2", default: 0.0},
+        {name: "SHADOW", bind: "p4", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        // SLATS, LEAD, ANGLE and SHADOW: the blinds again, from terms of
+        // their own, so the stock ones in `trans` stay as they are. The
+        // blend is 0 at t = 0 and settles to exactly 1 at t = 1, and the
+        // shadow fades out at both, so both ends stay clean.
+        blinds2: fn(uv: vec2, t: float) -> vec4 {
+            let f = vec2(uv.x, 1.0 - uv.y)
+            let ang = self.user.z * 1.5707963
+            let across = f.y * cos(ang) + f.x * sin(ang)
+            let count = 100.0 * exp2((self.user.x - 0.5) * 6.0) * t
+            let slat = floor(across * count)
+            let lead = 1.0 - step(0.5, slat - 2.0 * floor(slat * 0.5))
+            let k = t + t * self.user.y * lead
+            let m = k + (t - k) * smoothstep(0.8, 1.0, t)
+            let inner = fract(across * count)
+            let seam = 1.0 - smoothstep(0.0, 0.3, min(inner, 1.0 - inner))
+            let c = self.deck_a(uv).mix(self.deck_b(uv), m).xyz
+            return vec4(c * (1.0 - 0.8 * seam * self.user_b.x * 4.0 * t * (1.0 - t)), 1.0)
+        }
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            let p = vec2(uv.x, 1.0 - uv.y)
+            let mut k = t
+            // Even slats fade half as fast again.
+            if modf(floor(p.y * 100.0 * t), 2.0) < 0.5 {
+                k = k * 1.5
+            }
+            let m = mix(k, t, smoothstep(0.8, 1.0, t))
+            let mut o = self.deck_a(uv).mix(self.deck_b(uv), m)
+            if abs(self.user.x - 0.5) + abs(self.user.y - 0.5) + self.user.z + self.user_b.x > 0.0 {
+                o = self.blinds2(uv, t)
+            }
+            return o
+        }
+    }
+}

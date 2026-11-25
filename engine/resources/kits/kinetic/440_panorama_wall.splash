@@ -1,0 +1,593 @@
+// SPHERES — text round a sphere, in one of three forms the FORM dial picks:
+// TEXT SPHERE, one big sphere wrapped pole to pole in bands of type; SPHERE
+// GRID, a tumbling globe printed with rows of the line, ringed by its line,
+// that pulls back into a lattice of globes; OPENING RINGS, a bracelet of
+// type that unfolds into seven nested rings fanned like a globe's
+// meridians. Each form keeps its own words, font, picture, grid and glow
+// (`forms:` below).
+// TEXT SPHERE: one big sphere on black, centred and whole in the frame,
+// wrapped pole to pole in bands of latitude, white bands with black type
+// and black bands with white type in turn, each band edged inside by a thin
+// keyline in the other colour. Every band carries the line about four
+// times round, so the letters run wide at the equator and narrow toward
+// the poles. The sphere stands still, its north pole leaned a little toward
+// the camera so the bands bow like smiles; the type runs round inside the
+// bands: on the side facing the camera every band moves left, the white
+// bands a word a bar, the black bands at half that pace. Soft light from the
+// left greys the far right, a faint sheen sits on the black bands and a dim
+// rim keeps the silhouette round. The equator band has red keylines.
+// SPHERE GRID: one large globe on black with its ring, whole in the frame
+// and turning a full turn and back; ZOOM pulls the camera back so the
+// globe's neighbours in a lattice of globes, all alike, glide in from
+// beyond the frame until the whole field shows. Each globe is printed with
+// ten rows of the line from pole to pole, the line twice round every row
+// with a black gap between the copies (the polar caps stay black). Every
+// globe tumbles: a roll in the picture plane and a turn about the upright
+// at the same rate, a tumble per bar. Round every globe runs an open ring
+// of the line in small type, tops inward, running round as it goes. The
+// middle globe and every second ring of globes round it tumble one way,
+// the ring between them the other way; the middle globe's front and its
+// ring's foot move left. With STAGGER every row starts a step further along
+// its latitude than the row above. The middle ring carries the red: a
+// small arrow leading its text round.
+// OPENING RINGS: a bracelet of type seen from a little above, its hinge on
+// a slant across the frame: one ring, the line running round it, edged with
+// two red hairlines, the near side reading and the far side showing
+// through mirrored. On the second beat six more rings unfold from it one
+// after another, each a little smaller, swinging up about the slanted
+// diameter with an overshoot, until seven nested rings stand fanned round
+// that hinge like the meridians of a globe, edged in grey. Open, the globe
+// rolls a whole turn about its hinge over two bars and a bit, swaying a
+// little about the upright, while the type runs round every ring,
+// neighbours opposite ways, and the rings breathe on every beat. Then they
+// fold back down into the first ring in turn, the last one first, and the
+// lone ring flips end over end on its hinge, swinging a little aside
+// wherever it would turn edge-on to the eye, before the globe opens again
+// (a sixteen-beat cycle).
+// Pattern: every form is A PICTURE ON A SURFACE. TEXT SPHERE: the glyphs
+// draw one copy of the line (plus a word gap) at the left of a 16:1
+// picture; `surface(uv)` bends the grid into the leaning sphere, sized to
+// the frame's shorter side; the look cuts it into bands and repeats the
+// copy a whole number of times round each band. SPHERE GRID: the glyphs
+// draw one cell of the print across 70 % of the picture's width; grid copy
+// 2k is globe k of a 9 x 9 lattice, copy 2k + 1 its ring; cells beyond the
+// frame are hidden; in between ZOOM 0 and 1 the globes shrink evenly while
+// the lattice closes up, so the neighbours enter from outside the frame.
+// OPENING RINGS: the glyphs draw the line as a seamless 8:1 strip; grid
+// copy k is ring k, swung about the hinge by its own opening plus the
+// globe's roll; a folded ring is hidden; only the letters and hairlines are
+// drawn, so every ring shows through the others. The globe is sized to the
+// frame's shorter side.
+// Dials: FORM (three equal ranges: TEXT SPHERE, SPHERE GRID, OPENING
+// RINGS), SPEED (TEXT SPHERE: how fast the type runs round the bands, 0
+// still, a word a bar at the default, three times that at the top; SPHERE
+// GRID: how fast the globes tumble, a tumble per bar at the default;
+// OPENING RINGS: how fast the type runs round the rings), TURN (SPHERE GRID:
+// the lattice's turn and back per four bars, off below the middle, on from
+// it; OPENING RINGS: the open globe's rolls about its hinge per cycle, 0, 1
+// or 2), TEXT SIZE (TEXT SPHERE: letter height in the band, 0.22..0.64 of
+// it), BAND COUNT (TEXT SPHERE: 5..17 bands, 11 at the default), SHADOW
+// (TEXT SPHERE: how far the light falls off toward the right: an even print
+// at 0, the far side nearly black at 1), ZOOM (SPHERE GRID: one globe at 0, out to the full field at 1),
+// STAGGER (SPHERE GRID: how far each row's start steps along; 0 lines them
+// up), FAN (OPENING RINGS: how far the rings spread, a half globe .. a full
+// one), BAND WIDTH (OPENING RINGS: the band's width), BEAT (how hard the
+// beat drives the motion: 0 glides with no hits on the beat, 1 the full
+// beat; a light touch by default. Only OPENING RINGS has a hit on the beat:
+// the rings' breath on every beat shrinks with it, the cycle's unfold, roll,
+// fold and flip keep their timing; TEXT SPHERE and SPHERE GRID run at a
+// steady pace and do not change). TEXT SPHERE's north pole leans 16
+// degrees toward the camera; other angles come from the deck's view gizmo.
+Kinetic{
+    name: "SPHERES"
+    text: "DANCE FLOOR"  case: @upper  font: @bold
+    depth: 0.0
+    picture: {width: 4096 height: 256 view: 2.0}
+    grid: {u: 256 v: 128}
+    colors: {bg: #x000000 a: #xffffff b: #x0c0c0c c: #xff0000}
+    dials: {form: 0.17 speed: 0.5 turn: 0.5 text_size: 0.5 band_count: 0.5 shadow: 0.5 zoom: 0.0 stagger: 0.5 fan: 0.5 band_w: 0.5 beat_amt: 0.25}
+    form_dial: @form
+    forms: [
+        {name: "TEXT SPHERE"},
+        {name: "SPHERE GRID" text: "PLANET FLUX" font: @inter weight: 500 copies: 12 picture: {width: 2048 height: 192 view: 2.0} grid: {u: 64 v: 32 copies: 162} colors: {b: #x080808} post: [Glow{threshold: 0.92 strength: 0.18}]},
+        {name: "OPENING RINGS" text: "SPIN THE WORLD" font: @roboto weight: 760 axes: {wdth: 78} copies: 12 picture: {width: 2048 height: 256 view: 2.0} grid: {u: 256 v: 2 copies: 7} colors: {b: #x6a6a6a} post: [Glow{threshold: 0.9 strength: 0.22}]}
+    ]
+    glyph: fn(g, o) {
+        let fm = floor(clamp(form, 0.0, 0.9999) * 3.0)
+        // TEXT SPHERE. One copy of the line and a word gap at the left of
+        // the picture, the letters 80 % of its height (a very long line is
+        // set lower so its copy still fits the width). The look repeats
+        // this sum. The record is written once, at the end.
+        let gap = size * 1.0
+        let per = width + gap
+        let k = min(0.8 * view_h / max(height, 0.001), view_w / max(per, 0.001))
+        let x0 = 0.0 - view_w * 0.5 + (0.5 * gap + 0.5 * width) * k
+        let o_pos = vec3(x0 + g.rest.x * k, g.rest.y * k, 0.0)
+        let o_scale = vec3(k, k, k)
+        if fm > 0.5 {
+            if fm < 1.5 {
+                // SPHERE GRID. One cell of the print: n copies of the line
+                // (one for the default, more for a short line) spread over
+                // 70 % of the picture's width, the ink 80 % of its height; a
+                // very long line also gets lower letters rather than ever
+                // narrower ones.
+                let ky0 = 0.8 * view_h / max(height, 0.001)
+                let gap = size * 0.8
+                let span = 0.70 * view_w
+                let n = clamp(floor(span / ((width + gap) * ky0) + 0.5), 1.0, 12.0)
+                let kx = span / max(n * width + (n - 1.0) * gap, 0.001)
+                let ky = min(ky0, kx / 0.6)
+                let cx = 0.0 - span * 0.5 + (g.copy * (width + gap) + width * 0.5) * kx
+                let show = if g.copy > n - 0.5 { 0.0 } else { 1.0 }
+                o_pos = vec3(cx + g.rest.x * kx, g.rest.y * ky, 0.0)
+                o_scale = vec3(kx * show, ky * show, ky * show)
+            } else {
+                // OPENING RINGS. The strip: whole copies of the line (text +
+                // a gap of 1.6 caps) across the picture, the line box about
+                // 72 % of its height.
+                let gap = size * 1.6
+                let k0 = 0.72 * view_h / max(height, 0.001)
+                let n0 = max(floor(view_w / ((width + gap) * k0) + 0.5), 1.0)
+                let n = if view_w / (n0 * (width + gap)) * height > 0.84 * view_h { n0 + 1.0 } else { n0 }
+                let k = view_w / (n * (width + gap))
+                let per = view_w / n
+                let x = 0.0 - view_w * 0.5 + (g.copy + 0.5) * per
+                let show = if g.copy > n - 0.5 { 0.0 } else { 1.0 }
+                o_pos = vec3(x + g.rest.x * k, g.rest.y * k, 0.0)
+                o_scale = vec3(k * show)
+            }
+        }
+        o.pos = o_pos
+        o.scale = o_scale
+    }
+    // A long lens straight at the sphere (TEXT SPHERE, SPHERE GRID: the
+    // view is 5.44 tall at the centre); OPENING RINGS from a little above.
+    camera_fn: fn(c) {
+        let fm = floor(clamp(form, 0.0, 0.9999) * 3.0)
+        if fm < 0.5 {
+            c.eye = vec3(0.0, 0.0, 14.0)
+            c.target = vec3(0.0, 0.0, 0.0)
+            c.up = vec3(0.0, 1.0, 0.0)
+            c.fov = 22.0
+        } elif fm < 1.5 {
+            c.eye = vec3(0.0, 0.0, 14.0)
+            c.target = vec3(0.0, 0.0, 0.0)
+            c.fov = 22.0
+        } else {
+            c.eye = vec3(0.0, 5.4, 12.9)
+            c.target = vec3(0.0, 0.0, 0.0)
+            c.fov = 22.0
+        }
+    }
+    // ---- the hooks ----
+    surface: fn(uv: vec2) -> vec3 {
+        let fm = floor(clamp(self.p.x, 0.0, 0.9999) * 3.0)
+        if fm < 0.5 {
+            return self.ts_surface(uv)
+        }
+        if fm < 1.5 {
+            return self.sg_surface(uv)
+        }
+        return self.or_surface(uv)
+    }
+    look: fn() -> vec4 {
+        if self.face < 5.5 {
+            return vec4(1.0, 1.0, 1.0, 1.0)
+        }
+        let fm = floor(clamp(self.p.x, 0.0, 0.9999) * 3.0)
+        if fm < 0.5 {
+            return self.ts_look()
+        }
+        if fm < 1.5 {
+            return self.sg_look()
+        }
+        return self.or_look()
+    }
+    // ---- TEXT SPHERE ----
+    // The sphere: u round it (the seam behind), v from the north pole down;
+    // its radius 0.45 of the frame's shorter side, the north pole leaned
+    // 16 degrees toward the camera.
+    ts_surface: fn(uv: vec2) -> vec3 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let r = 2.42 * min(asp, 1.0)
+        let lon = (uv.x - 0.5) * 6.2831853
+        let lat = (0.5 - uv.y) * 3.14159265
+        let p = vec3(cos(lat) * sin(lon), sin(lat), cos(lat) * cos(lon))
+        // The lean stays at 16 degrees: the stock line on the dial's value
+        // held at its rest, 0.5 (so it compiles as it did; a constant angle
+        // moved the stock by a channel value).
+        let pt = clamp(mix(self.p_b.y, 0.5, step(0.0001, abs(self.p_b.y - 0.5))), 0.0, 1.0)
+        let deg = if pt < 0.5 { 32.0 * pt } else { 16.0 + 58.0 * (pt - 0.5) }
+        let a = deg * 0.017453293
+        let ca = cos(a)
+        let sa = sin(a)
+        return vec3(p.x, p.y * ca - p.z * sa, p.y * sa + p.z * ca) * r
+    }
+    ts_look: fn() -> vec4 {
+        let uv = self.luv
+        // The bands: an odd count, the middle one on the equator and white,
+        // the colours alternating out from it.
+        let nb = 2.0 * floor(2.0 + 6.0 * clamp(self.p_b.x, 0.0, 1.0) + 0.5) + 1.0
+        let mid = (nb - 1.0) * 0.5
+        let bv = uv.y * nb
+        let b = min(floor(bv), nb - 1.0)
+        let fy = bv - b
+        let rel = b - mid
+        let white = 1.0 - modf(abs(rel), 2.0)
+        let hero = 1.0 - step(0.5, abs(rel))
+        // The picture's copy (the glyph fn's sum): its share of the
+        // picture's width and the letters' share of its height.
+        let size = self.k_text.x
+        let vh = 2.0 * size
+        let vw = vh * self.k_pic.x / max(self.k_pic.y, 1.0)
+        let per = self.k_misc.z + size
+        let k = min(0.8 * vh / max(self.k_misc.w, 0.001), vw / max(per, 0.001))
+        let fw = per * k / vw
+        let hf = max(k * size / vh, 0.001)
+        // TEXT SIZE: the letters' height in the band. Copies round a band:
+        // the whole number nearest the letters' own proportions on the
+        // equator (every band the same count, so the type narrows toward
+        // the poles).
+        let ts = 0.22 + 0.42 * clamp(self.p.w, 0.0, 1.0)
+        let cell = fw * self.k_pic.x / max(self.k_pic.y, 1.0) * ts * (3.14159265 / nb) / hf
+        let reps = max(floor(6.2831853 / max(cell, 0.001) + 0.5), 1.0)
+        // SPEED: a turn every sixteen beats at the default (a word a bar),
+        // the black bands at half pace; the front of every band moves left.
+        let ps = clamp(self.p.y, 0.0, 1.0)
+        let sm = if ps < 0.5 { 2.0 * ps } else { 1.0 + 4.0 * (ps - 0.5) }
+        let turn = self.beat / 16.0 * sm * (0.5 + 0.5 * white)
+        let ux = (uv.x + turn) * reps + b * 0.37
+        let tu = fract(ux)
+        let tv = 0.5 + (fy - 0.5) * hf / ts
+        let inside = step(0.0, tv) * step(tv, 1.0) * step(0.115, fy) * step(fy, 0.885)
+        let px = self.picture(vec2(tu * fw, clamp(tv, 0.0, 1.0)))
+        let raw = clamp(dot(px.xyz, vec3(0.299, 0.587, 0.114)), 0.0, 1.0)
+        let fwi = clamp(abs(dFdx(raw)) + abs(dFdy(raw)), 0.04, 0.5)
+        let cut = smoothstep(0.5 - fwi, 0.5 + fwi, raw)
+        // Squeezed toward a pole the letters close into fine spokes that
+        // thin out before the pole instead of shimmering.
+        let foot = (abs(dFdx(ux)) + abs(dFdy(ux))) * fw * self.k_pic.x
+        let ink0 = mix(cut, raw, smoothstep(0.8, 2.5, foot))
+        let ink = mix(ink0, 0.08, smoothstep(20.0, 80.0, foot)) * inside
+        // The keylines, a little inside both edges of every band, never
+        // thinner than most of a pixel.
+        let ew = max(abs(dFdx(fy)) + abs(dFdy(fy)), 0.0001)
+        let hw = max(0.0085, 0.35 * ew)
+        let dr = min(abs(fy - 0.085), abs(fy - 0.915))
+        let rule = clamp((hw + 0.5 * ew - dr) / ew, 0.0, 1.0)
+        let paper = mix(self.col_b.xyz, self.col_a.xyz, white)
+        let typec = mix(self.col_a.xyz, self.col_bg.xyz, white)
+        let rulec = mix(typec, self.col_c.xyz, hero)
+        let base = mix(mix(paper, typec, ink), rulec, rule)
+        // The light: a key from the left, strong ambient (the lit side
+        // clips to white, the far right greys), a soft sheen up left and a
+        // dim rim on the dark print.
+        let nn = self.n()
+        let vd = self.vd()
+        let kd = normalize(vec3(-0.72, 0.22, 0.66))
+        let dif = max(dot(nn, kd), 0.0)
+        let ndv = clamp(dot(nn, vd), 0.0, 1.0)
+        // SHADOW: the light's floor, 1.04 (an even print) at 0, the stock
+        // 0.62 at rest, 0.2 at 1.
+        let amb = 0.62 + (0.5 - clamp(self.p_b.y, 0.0, 1.0)) * 0.84
+        let sh = min(1.0, amb + dif) * (0.9 + 0.1 * sqrt(ndv))
+        let sp = pow(max(dot(nn, normalize(kd + vd)), 0.0), 36.0)
+        let rim = pow(1.0 - ndv, 3.0)
+        let lum = dot(base, vec3(0.299, 0.587, 0.114))
+        let gloss = (1.0 - lum) * (0.2 * sp + 0.14 * rim)
+        return vec4(base * sh + vec3(gloss, gloss, gloss), 1.0)
+    }
+    // ---- SPHERE GRID (vertex stage) ----
+    // (pitch, globe radius, 0, reach in cells) for the frame and ZOOM. The
+    // view is 5.44 high; a ring reaches 1.27 globe radii.
+    sg_field_v: fn() -> vec4 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let z = clamp(self.p_b.z, 0.0, 1.0)
+        let s = 5.44 * min(asp, 1.0)
+        let hd = 0.5 * 5.44 * sqrt(asp * asp + 1.0)
+        // ZOOM 0: the globe whole in the shorter side; ZOOM 1: the field,
+        // 2.6 cells across the mean side, a globe 0.354 of the pitch.
+        let r0 = s * 0.34
+        let r1 = 5.44 * sqrt(asp) / 2.6 * 0.354
+        let r = r0 * pow(r1 / r0, z)
+        // The lattice closes from just beyond the half diagonal (the
+        // lattice turns) to the field's spacing.
+        let q0 = (hd + 1.27 * r0) / r0 + 0.05
+        let pitch = r * mix(q0, 1.0 / 0.354, z * (2.0 - z))
+        // Cells whose ring can reach the frame's half diagonal.
+        return vec4(pitch, r, 0.0, (hd + 1.27 * r) / pitch)
+    }
+    // The turn: a full turn over the first two bars, back over the last
+    // two, slow out of each end and fast through the middle (TURN: off
+    // below the middle, on from it).
+    sg_turn_v: fn() -> float {
+        let u = self.beat - 16.0 * floor(self.beat / 16.0)
+        let x = clamp(u / 8.0, 0.0, 1.0)
+        let y = clamp((u - 8.0) / 8.0, 0.0, 1.0)
+        let ex = x * x * x / (x * x * x + (1.0 - x) * (1.0 - x) * (1.0 - x))
+        let ey = y * y * y / (y * y * y + (1.0 - y) * (1.0 - y) * (1.0 - y))
+        return 6.2831853 * (ex - ey) * step(0.5, self.p.z)
+    }
+    // The tumble angle: a full tumble per bar at the default SPEED.
+    sg_spin_v: fn() -> float {
+        return self.beat / 4.0 * knob(self.p.y) * 6.2831853
+    }
+    sg_surface: fn(uv: vec2) -> vec3 {
+        let f = self.sg_field_v()
+        let c = floor(self.attr.x + 0.5)
+        let k = floor(c / 2.0 + 0.001)
+        let orbit = c - k * 2.0
+        let j = floor(k / 9.0 + 0.001)
+        let ij = vec2(k - j * 9.0 - 4.0, j - 4.0)
+        if length(ij) > f.w {
+            return vec3(0.0, 0.0, -90.0)
+        }
+        // The middle globe and every second ring round it one way, the
+        // rings between the other way.
+        let ring = max(abs(ij.x), abs(ij.y))
+        let sgn = 1.0 - 2.0 * modf(ring, 2.0)
+        let t = self.sg_turn_v()
+        let ct = cos(t)
+        let st = sin(t)
+        let cen = vec2(ij.x * ct - ij.y * st, ij.x * st + ij.y * ct) * f.x
+        let r = f.y
+        // The ring: a flat band (inner edge 1.15 radii), u from the top
+        // round to the left, its text's tops toward the globe.
+        let ra = uv.x * 6.2831853
+        let rr = r * (1.149 + 0.1125 * uv.y)
+        let wr = vec3(0.0 - sin(ra) * rr, cos(ra) * rr, 0.0)
+        // The globe: latitude and longitude (u = 0 facing the camera), rolled
+        // in the picture plane (anticlockwise on the middle globe), then
+        // turned about the upright by the same angle (its front to the
+        // left), so its poles swing round to face the camera twice a tumble.
+        let lon = uv.x * 6.2831853
+        let lat = (0.5 - uv.y) * 3.1415927
+        let p = vec3(cos(lat) * sin(lon), sin(lat), cos(lat) * cos(lon)) * r
+        let a = self.sg_spin_v() * sgn
+        let ca = cos(a)
+        let sa = sin(a)
+        let q = vec3(p.x * ca - p.y * sa, p.x * sa + p.y * ca, p.z)
+        let wg = vec3(q.x * ca - q.z * sa, q.y, q.z * ca + q.x * sa)
+        let w = mix(wg, wr, orbit)
+        return vec3(cen.x + w.x * ct - w.y * st, cen.y + w.x * st + w.y * ct, w.z)
+    }
+    // ---- SPHERE GRID (pixel stage) ----
+    sg_look: fn() -> vec4 {
+        let c = floor(self.attr.x + 0.5)
+        let k = floor(c / 2.0 + 0.001)
+        let orbit = c - k * 2.0
+        let j = floor(k / 9.0 + 0.001)
+        let ij = vec2(k - j * 9.0 - 4.0, j - 4.0)
+        let hero = 1.0 - step(0.5, length(ij))
+        let ring = max(abs(ij.x), abs(ij.y))
+        let sgn = 1.0 - 2.0 * modf(ring, 2.0)
+        let uv = self.luv
+        if orbit > 0.5 {
+            // The ring: seven repeats of the line with a word's gap, six of
+            // them shown (an open ring), starting at the top and running
+            // round about a third of a turn per bar; the middle ring
+            // clockwise (its upright foot moving left), the next the other way.
+            let head = fract(0.0 - self.beat * 0.034 * sgn)
+            let rel = fract(uv.x - head)
+            let on = 1.0 - step(6.0 / 7.0, rel)
+            let qq = fract(rel * 7.0)
+            let ink = self.ink(vec2(0.0625 + 0.875 * qq, uv.y)) * on
+            // Small light type: the ink a little eroded.
+            let tc = smoothstep(0.3, 0.75, ink)
+            // The middle ring's red arrow, in the gap just ahead of the
+            // text's start, pointing the way it runs.
+            let da = fract(rel + 0.5) - 0.5
+            let ax = (da + 0.02) / 0.0075
+            let ay = abs(uv.y - 0.5) * 2.5
+            let sd = max(ay - (ax + 1.0) * 0.5, abs(ax) - 1.0)
+            let aw = max(self.fwidth(sd), 0.0001)
+            let tri = (1.0 - smoothstep(0.0 - aw, aw, sd)) * hero
+            let cover = max(tc, tri)
+            if cover < 0.02 {
+                discard()
+            }
+            let col = mix(self.col_a.xyz * 0.92, self.col_c.xyz, tri)
+            return vec4(col, cover)
+        }
+        // The globe: ten rows between the polar caps, the cell twice round
+        // each row; each row's start a step further along than the row
+        // above (STAGGER), centred on the equator.
+        let rv = (uv.y - 0.091) / 0.0818
+        let row = floor(rv)
+        let inrow = step(0.0, rv) * (1.0 - step(10.0, rv))
+        let off = (row - 4.5) * 0.1 * clamp(self.p_b.w, 0.0, 1.0)
+        let cu = fract(uv.x * 2.0 - off)
+        let ink = self.ink(vec2(cu, fract(rv))) * inrow
+        // Light from above and in front: the type white at the top, greyer
+        // toward the foot; the ball itself black.
+        let nn = self.n()
+        let kd = normalize(vec3(-0.15, 0.72, 0.68))
+        let key = max(dot(nn, kd), 0.0)
+        let body = self.col_b.xyz * (0.3 + 0.4 * key)
+        let typec = self.col_a.xyz * clamp(0.42 + 0.55 * key, 0.0, 0.95)
+        return vec4(body.mix(typec, ink), 1.0)
+    }
+    // ---- OPENING RINGS (vertex stage) ----
+    // How far ring k (1..6) has swung open at cycle beat u: out from beat
+    // 1 with a back-out ease, staggered, back in from beat 11, the last
+    // ring first.
+    or_open_v: fn(u: float, k: float) -> float {
+        let a = clamp((u - 1.0 - 0.16 * (k - 1.0)) / 1.7, 0.0, 1.0)
+        let ka = a - 1.0
+        let out = 1.0 + 2.4 * ka * ka * ka + 1.4 * ka * ka
+        let b = clamp((u - 10.8 - 0.14 * (6.0 - k)) / 1.3, 0.0, 1.0)
+        let inn = b * b * (3.0 - 2.0 * b)
+        return out * (1.0 - inn)
+    }
+    // (radius, band width) for the frame's aspect.
+    or_dims_v: fn() -> vec2 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let r = 2.12 * min(asp, 1.0)
+        return vec2(r, r * (0.14 + 0.2 * clamp(self.p_c.y, 0.0, 1.0)))
+    }
+    // The ring's point (u round, v across), before the globe's turn.
+    or_ring_v: fn(uv: vec2, k: float, u: float, nrm: float) -> vec3 {
+        let dm = self.or_dims_v()
+        let a = uv.x * 6.2831853
+        // A level bracelet: round the upright, the band across it; each
+        // ring a little smaller than the one before, so they nest.
+        let rk = dm.x * (1.0 - 0.052 * k)
+        let mut p = vec3(sin(a) * rk, (0.5 - uv.y) * dm.y, cos(a) * rk)
+        if nrm > 0.5 {
+            p = vec3(sin(a), 0.0, cos(a))
+        }
+        // Ring k swung about the left-right hinge.
+        let spread = 3.1415927 * (0.55 + 0.9 * clamp(self.p_c.x, 0.0, 1.0))
+        let breath = 1.0 + 0.035 * (self.pulse * self.beat_amt())
+        let th = if k < 0.5 { 0.0 } else { self.or_open_v(u, k) * k / 7.0 * spread * breath }
+        // The lone ring's flip end over end, from beat 13 to 15.
+        let fx = clamp((u - 13.0) / 2.0, 0.0, 1.0)
+        let flip = fx * fx * fx * (fx * (fx * 6.0 - 15.0) + 10.0) * 6.2831853
+        // The open globe rolls about the hinge (TURN: 0, 1 or 2 turns).
+        let rx = clamp((u - 2.2) / 8.6, 0.0, 1.0)
+        let roll = rx * rx * rx * (rx * (rx * 6.0 - 15.0) + 10.0) * 6.2831853 * floor(2.0 * clamp(self.p.z, 0.0, 1.0) + 0.5)
+        let t = th + flip + roll
+        let w = vec3(p.x, p.y * cos(t) - p.z * sin(t), p.y * sin(t) + p.z * cos(t))
+        // The hinge runs on a slant across the frame.
+        let sl = 0.0 - 0.36
+        return vec3(w.x * cos(sl) - w.y * sin(sl), w.x * sin(sl) + w.y * cos(sl), w.z)
+    }
+    // The open globe sways a little about the upright.
+    or_yaw_v: fn(u: float) -> float {
+        let x = clamp((u - 1.4) / 10.8, 0.0, 1.0)
+        return 0.42 * sin(x * 3.1415927) * sin(x * 6.2831853 * 1.5)
+    }
+    // The lone ring's flip passes its axis close by the eye twice, where
+    // the band would close to a hairline circle: there the ring swings up
+    // to 0.6 rad about the upright and back, so its type keeps showing.
+    or_flip_yaw_v: fn(u: float) -> float {
+        let fx = clamp((u - 13.0) / 2.0, 0.0, 1.0)
+        let f = fx * fx * fx * (fx * (fx * 6.0 - 15.0) + 10.0) * 6.2831853
+        let d = f - 1.1977 - 3.1415927 * floor((f - 1.1977) / 3.1415927 + 0.5)
+        return 0.6 * (1.0 - smoothstep(0.25, 0.7, abs(d)))
+    }
+    or_surface: fn(uv: vec2) -> vec3 {
+        let k = floor(self.attr.x + 0.5)
+        let u = self.beat - 16.0 * floor(self.beat / 16.0)
+        let q = self.or_ring_v(uv, k, u, 0.0)
+        let y = self.or_yaw_v(u) + self.or_flip_yaw_v(u)
+        let w = vec3(q.x * cos(y) + q.z * sin(y), q.y, q.z * cos(y) - q.x * sin(y))
+        // A folded ring lies in the first one: hidden.
+        if k > 0.5 && self.or_open_v(u, k) < 0.004 {
+            return vec3(0.0, 0.0, -90.0)
+        }
+        return w
+    }
+    // ---- OPENING RINGS (the same for the pixel stage) ----
+    or_open_p: fn(u: float, k: float) -> float {
+        let a = clamp((u - 1.0 - 0.16 * (k - 1.0)) / 1.7, 0.0, 1.0)
+        let ka = a - 1.0
+        let out = 1.0 + 2.4 * ka * ka * ka + 1.4 * ka * ka
+        let b = clamp((u - 10.8 - 0.14 * (6.0 - k)) / 1.3, 0.0, 1.0)
+        let inn = b * b * (3.0 - 2.0 * b)
+        return out * (1.0 - inn)
+    }
+    or_dims_p: fn() -> vec2 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let r = 2.12 * min(asp, 1.0)
+        return vec2(r, r * (0.14 + 0.2 * clamp(self.p_c.y, 0.0, 1.0)))
+    }
+    or_ring_p: fn(uv: vec2, k: float, u: float, nrm: float) -> vec3 {
+        let dm = self.or_dims_p()
+        let a = uv.x * 6.2831853
+        // A level bracelet: round the upright, the band across it; each
+        // ring a little smaller than the one before, so they nest.
+        let rk = dm.x * (1.0 - 0.052 * k)
+        let mut p = vec3(sin(a) * rk, (0.5 - uv.y) * dm.y, cos(a) * rk)
+        if nrm > 0.5 {
+            p = vec3(sin(a), 0.0, cos(a))
+        }
+        let spread = 3.1415927 * (0.55 + 0.9 * clamp(self.p_c.x, 0.0, 1.0))
+        let breath = 1.0 + 0.035 * (self.pulse * self.beat_amt())
+        let th = if k < 0.5 { 0.0 } else { self.or_open_p(u, k) * k / 7.0 * spread * breath }
+        let fx = clamp((u - 13.0) / 2.0, 0.0, 1.0)
+        let flip = fx * fx * fx * (fx * (fx * 6.0 - 15.0) + 10.0) * 6.2831853
+        // The open globe rolls about the hinge (TURN: 0, 1 or 2 turns).
+        let rx = clamp((u - 2.2) / 8.6, 0.0, 1.0)
+        let roll = rx * rx * rx * (rx * (rx * 6.0 - 15.0) + 10.0) * 6.2831853 * floor(2.0 * clamp(self.p.z, 0.0, 1.0) + 0.5)
+        let t = th + flip + roll
+        let w = vec3(p.x, p.y * cos(t) - p.z * sin(t), p.y * sin(t) + p.z * cos(t))
+        // The hinge runs on a slant across the frame.
+        let sl = 0.0 - 0.36
+        return vec3(w.x * cos(sl) - w.y * sin(sl), w.x * sin(sl) + w.y * cos(sl), w.z)
+    }
+    or_yaw_p: fn(u: float) -> float {
+        let x = clamp((u - 1.4) / 10.8, 0.0, 1.0)
+        return 0.42 * sin(x * 3.1415927) * sin(x * 6.2831853 * 1.5)
+    }
+    // The lone ring's flip passes its axis close by the eye twice, where
+    // the band would close to a hairline circle: there the ring swings up
+    // to 0.6 rad about the upright and back, so its type keeps showing.
+    or_flip_yaw_p: fn(u: float) -> float {
+        let fx = clamp((u - 13.0) / 2.0, 0.0, 1.0)
+        let f = fx * fx * fx * (fx * (fx * 6.0 - 15.0) + 10.0) * 6.2831853
+        let d = f - 1.1977 - 3.1415927 * floor((f - 1.1977) / 3.1415927 + 0.5)
+        return 0.6 * (1.0 - smoothstep(0.25, 0.7, abs(d)))
+    }
+    // The strip's copies across the picture (as the glyph fn lays them).
+    or_strip_n: fn() -> float {
+        let sz = self.k_text.x
+        let tw = self.k_misc.z + sz * 1.6
+        let k0 = 0.72 * 2.0 * sz / max(self.k_misc.w, 0.001)
+        let n0 = max(floor(16.0 * sz / (tw * k0) + 0.5), 1.0)
+        let mut n = n0
+        if 16.0 * sz / (n0 * tw) * self.k_misc.w > 1.68 * sz {
+            n = n0 + 1.0
+        }
+        return n
+    }
+    or_look: fn() -> vec4 {
+        let k = floor(self.attr.x + 0.5)
+        let lead = 1.0 - step(0.5, k)
+        let uv = self.luv
+        let u = self.beat - 16.0 * floor(self.beat / 16.0)
+        let dm = self.or_dims_p()
+        // The type: a whole number of strips round the ring, running
+        // round it, neighbours the opposite way.
+        let a_row = 6.2831853 * dm.x / dm.y
+        let n = self.or_strip_n()
+        let m = max(floor(a_row / 8.0 + 0.5), 1.0)
+        let dir = 1.0 - 2.0 * modf(k, 2.0)
+        let run = self.beat / 16.0 * knob(self.p.y) * dir / m
+        let tu = fract(uv.x * m + run * m)
+        let tv = (uv.y - 0.14) / 0.72
+        let inb = step(0.0, tv) * step(tv, 1.0)
+        let ink = self.ink(vec2(tu, clamp(tv, 0.0, 1.0))) * inb
+        // The hairlines at both edges of the band.
+        let fv = self.fwidth(uv.y)
+        let edge = 1.0 - smoothstep(fv * 0.5, fv * 1.8, min(uv.y, 1.0 - uv.y))
+        let cover = max(ink, edge)
+        if cover < 0.04 {
+            discard()
+        }
+        // The side the eye sees: the outside reads, the inside is mirrored
+        // and dimmer; the far side of the globe sinks into the dark.
+        let q = self.or_ring_p(uv, k, u, 0.0)
+        let qn = self.or_ring_p(uv, k, u, 1.0)
+        let y = self.or_yaw_p(u) + self.or_flip_yaw_p(u)
+        let w = vec3(q.x * cos(y) + q.z * sin(y), q.y, q.z * cos(y) - q.x * sin(y))
+        let wn = vec3(qn.x * cos(y) + qn.z * sin(y), qn.y, qn.z * cos(y) - qn.x * sin(y))
+        let eye = self.eye()
+        let vd = normalize(eye - w)
+        let facing = dot(wn, vd)
+        let outside = step(0.0, facing)
+        let kd = normalize(vec3(-0.4, 0.8, 0.45))
+        let nn = wn * sign(facing)
+        let key = max(dot(nn, kd), 0.0)
+        let sp = pow(max(dot(nn, normalize(kd + vd)), 0.0), 24.0)
+        let d = length(eye - w)
+        let dc = length(eye)
+        let z01 = clamp((d - (dc - dm.x)) / (2.0 * dm.x), 0.0, 1.0)
+        let depth = 1.0 - 0.55 * smoothstep(0.25, 1.0, z01)
+        let lit = (0.62 + 0.3 * key + 0.5 * sp) * mix(0.5, 1.0, outside) * depth
+        let typec = self.col_a.xyz * lit * mix(0.86, 1.0, lead)
+        let linec = mix(self.col_b.xyz * (0.6 + 0.6 * key), self.col_c.xyz * 0.95, lead) * depth * mix(0.7, 1.0, outside)
+        let rgb = mix(typec, linec, edge * (1.0 - ink * 0.5))
+        return vec4(rgb, clamp(cover, 0.0, 1.0))
+    }
+}

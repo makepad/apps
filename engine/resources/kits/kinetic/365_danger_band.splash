@@ -1,0 +1,110 @@
+// TEAR ZONE — two lines of type that hold perfectly still while one side of
+// them shreds: the letters are torn into flickering triangular shards, as
+// if the signal were being ripped off the page, and the torn zone roams —
+// it sweeps from one end of the words to the other across two bars and
+// flares wider on every hit; the shards nearest the tear glow hot.
+// Pattern: A PICTURE AND A SCREEN. The glyphs draw flat into a 4:1
+// picture (the two lines fitted as vj_fx did); the backdrop lays a lattice
+// of triangles over it and each lattice vertex reads the picture from
+// elsewhere (a noise angle, a sigmoid of its distance to the tear point),
+// interpolated per triangle: torn paper, not liquid.
+// Dials: TEAR (how far a torn vertex reads away), CHAOS (angle spread),
+// MESH (lattice resolution), ZONE (how wide the torn zone spreads, 0.4x to
+// 1.6x), SMEAR (how far and how bright the orange ghost a torn shard
+// drags, none to four times as bright), HEAT (how soon a torn shard burns
+// orange, never to twice as soon), SINK (how far down into the lines the
+// tear reaches, above the words to into the second line), BEAT (how hard
+// the beat drives the tear: 0 it roams with no flare or brightening on the
+// beat, 1 the full beat; a light touch by default).
+Kinetic{
+    name: "Tear Zone"
+    text: "HOLD STILL\nIT BREAKS"  case: @upper  font: @bold
+    depth: 0.0
+    picture: {width: 1024 height: 256 view: 2.0}
+    colors: {bg: #x0d0f12 a: #xeef1e6 b: #x23303a c: #xff5a36}
+    dials: {tear: 0.5 chaos: 0.5 mesh: 0.5 zone: 0.5 smear: 0.5 heat: 0.5 sink: 0.5 beat_amt: 0.25}
+    post: [Glow{threshold: 1.0 strength: 0.25}]
+    // The lines stacked as tight as vj_fx's fit (a line box and a little
+    // air apart), the block fitted to 92 % of the width, 90 % of the height.
+    glyph: fn(g, o) {
+        let pitch = 1.45 * size
+        let lines = max(g.lines, 1.0)
+        let k = min(0.92 * view_w / max(width, 0.001), 0.9 * view_h / ((lines - 1.0) * pitch + 1.5 * size))
+        let y = ((lines - 1.0) * 0.5 - g.line) * pitch + (g.rest.y - g.line_c.y)
+        o.pos = vec3(g.rest.x, y, 0.0) * k
+        o.scale = vec3(k)
+    }
+    look: fn() -> vec4 {
+        return vec4(1.0, 1.0, 1.0, 1.0)
+    }
+    h3: fn(p: vec3) -> float {
+        return fract(sin(dot(p, vec3(127.1, 311.7, 74.7))) * 43758.5453)
+    }
+    noise3: fn(p: vec3) -> float {
+        let i = floor(p)
+        let f = p - i
+        let w = f * f * (3.0 - 2.0 * f)
+        let a = mix(self.h3(i), self.h3(i + vec3(1.0, 0.0, 0.0)), w.x)
+        let b = mix(self.h3(i + vec3(0.0, 1.0, 0.0)), self.h3(i + vec3(1.0, 1.0, 0.0)), w.x)
+        let c = mix(self.h3(i + vec3(0.0, 0.0, 1.0)), self.h3(i + vec3(1.0, 0.0, 1.0)), w.x)
+        let d = mix(self.h3(i + vec3(0.0, 1.0, 1.0)), self.h3(i + vec3(1.0, 1.0, 1.0)), w.x)
+        return mix(mix(a, b, w.y), mix(c, d, w.y), w.z)
+    }
+    // The uv offset one lattice vertex carries (text-rect units).
+    vertex_offset: fn(q: vec2) -> vec2 {
+        let tt = self.time * 0.35
+        let drift = vec3(3.0 * cos(tt), 1.5 * sin(tt), 2.0 * sin(tt * 0.61))
+        let n = self.noise3(vec3(q.x * 34.0, q.y * 9.0, 0.0) + drift * 2.0)
+        let ang = (n * 2.0 - 1.0) * 6.2831853 * knob(self.p.y)
+        // The tear point rides a two-bar sine along the words, above them.
+        // It flares wider on every kick and with the level, reaching down
+        // into the second line on the hits.
+        let tp = vec2(0.5 + 0.36 * sin(self.beat * 0.7853982), -0.25 + (self.p_b.z - 0.5) * 0.9)
+        let reach = (0.42 + 0.2 * (self.pulse * 0.6) * self.beat_amt() + 0.26 * clamp(self.audio_hit.x, 0.0, 1.0) + 0.08 * self.audio_env.w) * (1.0 + (self.p.w - 0.5) * 1.2)
+        let d = clamp(1.0 - length((q - tp) * vec2(1.0, 0.45)) / reach, 0.0, 1.0)
+        let d4 = d * d * d * d
+        let e = 1.0 - d
+        let ease = d4 / max(d4 + e * e * e * e, 0.00001)
+        let len = ease * 0.16 * knob(self.p.x)
+        return vec2(cos(ang), sin(ang) * 0.5) * len
+    }
+    backdrop: fn() -> vec4 {
+        let uv = self.pos
+        let aspect = self.k_view.x / max(self.k_view.y, 1.0)
+        // The words' rectangle: 4:1, 92 % of the frame's width, centred.
+        let w = 0.92
+        let h = w * aspect / 4.0
+        let q = vec2((uv.x - 0.5) / w + 0.5, (uv.y - 0.5) / h + 0.5)
+        let cols = floor(18.0 + 90.0 * clamp(self.p.z, 0.0, 1.0))
+        let res = vec2(cols, max(floor(cols / 3.0), 2.0))
+        let gg = q * res
+        let c = floor(gg)
+        let f = gg - c
+        let o00 = self.vertex_offset(c / res)
+        let o11 = self.vertex_offset((c + vec2(1.0, 1.0)) / res)
+        let mut off = vec2(0.0, 0.0)
+        if f.x > f.y {
+            let o10 = self.vertex_offset((c + vec2(1.0, 0.0)) / res)
+            off = o00 * (1.0 - f.x) + o10 * (f.x - f.y) + o11 * f.y
+        } else {
+            let o01 = self.vertex_offset((c + vec2(0.0, 1.0)) / res)
+            off = o00 * (1.0 - f.y) + o01 * (f.y - f.x) + o11 * f.x
+        }
+        let tq = q + off
+        let inside = step(0.0, tq.x) * step(tq.x, 1.0) * step(0.0, tq.y) * step(tq.y, 1.0)
+        let ink = self.ink(clamp(tq, vec2(0.0, 0.0), vec2(1.0, 1.0))) * inside
+        let torn = clamp(length(off) * 18.0, 0.0, 1.0)
+        // A torn shard drags a ghost of itself further along its tear: an
+        // orange fringe where the signal smeared.
+        let gq = q + off * (1.6 * (1.0 + (self.p_b.x - 0.5) * 1.6))
+        let gin = step(0.0, gq.x) * step(gq.x, 1.0) * step(0.0, gq.y) * step(gq.y, 1.0)
+        let ghost = max(self.ink(clamp(gq, vec2(0.0, 0.0), vec2(1.0, 1.0))) * gin - ink, 0.0) * torn
+        let inkc = self.col_a.xyz.mix(self.col_c.xyz * 1.3, min((self.p_b.y * 2.0) * torn, 1.0))
+        let band = step(0.0, q.y) * step(q.y, 1.0) * step(0.0, q.x) * step(q.x, 1.0)
+        let grid = (1.0 - smoothstep(0.0, 0.06, min(f.x, f.y))) * torn * band
+        // The page: a faint vertical falloff so the type sits in light.
+        let lit = 1.0 - 0.35 * abs(uv.y - 0.5)
+        let paper = self.col_bg.xyz * lit + self.col_b.xyz * grid * 0.5 + self.col_c.xyz * (self.p_b.x * self.p_b.x * 4.0) * ghost * 0.45
+        return vec4(paper.mix(inkc, ink) * (1.0 + 0.15 * (self.pulse * 0.6) * self.beat_amt() * torn), 1.0)
+    }
+}

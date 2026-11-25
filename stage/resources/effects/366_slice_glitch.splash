@@ -1,0 +1,24 @@
+// SLICE GLITCH — the console's TEXT field cut into horizontal slices that
+// slide against each other on a sine of their index, each slice pushed
+// further by its own band of the spectrum, the colour channels torn apart
+// by the treble and a few blocks dropping out to negative. Everything
+// snaps back into one clean word on the downbeat; the snare fires a
+// burst of extra slide.
+//
+// Drawn by the kinetic kit `366_slice_glitch` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "Slice Glitch"
+    engine: "kinetic"
+    kit: "366_slice_glitch"
+    category: "generative"
+    seed: 33
+    text_source: "input"
+    text: "GLITCH"
+    case: "upper"
+    color_bg: #x040406
+    color_a: #x2ef2ff
+    color_b: #xff2d8a
+    color_c: #xf4f4f4
+}

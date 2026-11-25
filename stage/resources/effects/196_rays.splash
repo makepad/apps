@@ -1,0 +1,52 @@
+// RAYS — a starburst of light streaks fans out of a movable origin and
+// adds onto the picture; the comb of rays pulses with the beat. COUNT is
+// the number of rays, STRENGTH their brightness, DRIFT the origin's
+// wander pace. REACH lengthens the rays, HAZE fills between them with a
+// broad soft glow, TINT colours them with the picture at their origin.
+{
+    name: "Rays"
+    engine: "screen"
+    category: "transform"
+    input0: "test"
+
+    dials: [
+        {name: "COUNT", bind: "p0", default: 0.5},
+        {name: "STRENGTH", bind: "p1", default: 0.5},
+        {name: "DRIFT", bind: "p2", default: 0.5},
+        {name: "REACH", bind: "p4", default: 0.5},
+        {name: "HAZE", bind: "p5", default: 0.0},
+        {name: "TINT", bind: "p6", default: 0.0}
+    ]
+
+    post: [
+        Glow{gate: 1 threshold: 0.6 strength: 0.2625 radius: 0.5}
+    ]
+
+    shader: draw.DrawVjFxScreen {
+        fx_color: fn(uv: vec2, content: vec4, cmix: float) -> vec4 {
+            let speed = 0.1 + 0.5 * self.user.z
+            let ox = 0.5 + 0.3 * cos(self.time_beat.x * speed)
+            let oy = 0.5 + 0.24 * sin(self.time_beat.x * speed * 0.8)
+            let origin = vec2(ox, oy)
+            let d = uv - origin
+            let r = length(d)
+            let ang = atan2(d.y, d.x)
+            let n = 4.0 + 26.0 * self.user.x
+            let cs = abs(cos(ang * n * 0.5 + self.time_beat.y * 0.03))
+            // HAZE: a broad soft glow between the rays.
+            let comb = pow(cs, 10.0) + self.user_b.y * 0.4 * cs * cs
+            // REACH: the rays' length, short (0) to long (1).
+            let reach = r * (1.5 - self.user_b.x)
+            let falloff = clamp(1.0 - reach * 1.1, 0.0, 1.0)
+            let strength = (0.4 + 1.8 * self.user.y) * (0.5 + 0.5 * self.time_beat.w)
+            let rays = comb * falloff * falloff * strength
+            // TINT: the rays take the colour of the picture at their origin.
+            let src = self.tex0.sample(clamp(origin, vec2(0.0, 0.0), vec2(1.0, 1.0))).xyz
+            let lit = src / max(max(src.x, max(src.y, src.z)), 0.05)
+            let warm = vec3(1.0, 0.95, 0.85)
+            let rc = warm + (lit - warm) * self.user_b.z
+            let out = content.xyz + rc * rays
+            return vec4(out, 1.0)
+        }
+    }
+}

@@ -1,0 +1,203 @@
+// FLASH RIP: the frame flashes pale yellow, then the flash rips like
+// fabric along a slant in two clusters (lower left and upper right) that
+// grow toward each other, with a few loose tears between. Each tear opens
+// as a long lens that runs out first and widens later; its ends and lips
+// are torn into long thin splinters that lie along the slant and trail out
+// to needle points, splinters of neighbouring tears interlocking. The torn
+// shape is a flat deep red, the next picture shows in its pointed dark
+// middle, the red glowing softly into it. The tears join until the flash is
+// left as long pale slivers, which thin to sparks and go, and the new
+// picture stands alone.
+// ANGLE turns the slant of the tears (a full turn over the dial).
+// TEETH is how torn the edges are (0 = clean lenses, 1 = long splinters).
+// GLOW is the strength of the wide soft warm halo the flash casts into
+// the tears.
+//
+// The flash is the palette's colour B (pale yellow), the tears' red colour
+// A, the halo colour C (warm orange).
+//
+// PUSH pushes in on deck A as the fader runs (0 = it stays put; 1 = it
+// grows by half). SETTLE brings deck B in zoomed and settles it to its own
+// size by the end (0 = it comes in at its size; 1 = from 1.7 times). DIM
+// darkens deck A as the fader runs, to nearly black by the end (0 = it
+// keeps its light). The two on deck A are nothing at the A end of the
+// fader and the one on deck B is nothing at the B end, so both end frames
+// stay as they are.
+//
+// Pattern taught: torn edges as threads stacked ACROSS a tear. The frame
+// is turned to the slant and cut into lanes across it (each lane with its
+// own offset) and cells along it; a pixel looks at the four nearest lanes
+// and three cells, each holding one tear born outward from two seed spots.
+// How far a tear's end reaches is a function of the position across it:
+// threads of hashed length, each ending in a needle point (a max of three
+// cusp kernels), so the edge is long splinters along the slant instead of
+// teeth sticking out sideways. The along-slant distance to that reach,
+// divided by its slope, gives a distance for anti-aliasing; a second,
+// shorter reach with a pointed lens gives the dark middle.
+{
+    name: "Flash Rip"
+    engine: "transition"
+    color_a: #xc40e04
+    color_b: #xffff92
+    color_c: #xff8a2a
+    dials: [
+        {name: "ANGLE", bind: "p0", default: 0.0},
+        {name: "TEETH", bind: "p1", default: 0.7},
+        {name: "GLOW", bind: "p2", default: 0.25},
+        {name: "PUSH", bind: "p4", default: 0.0},
+        {name: "SETTLE", bind: "p5", default: 0.0},
+        {name: "DIM", bind: "p6", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        // PUSH and DIM: deck A read again from terms of their own, only
+        // while one of them is off its rest and the fader is between the
+        // ends, so the stock read below stands as it is and both end
+        // frames are the stock's.
+        deck_a: fn(uv: vec2) -> vec4 {
+            let ft = clamp(self.user.w, 0.0, 1.0)
+            if (self.user_b.x + self.user_b.z) * ft * (1.0 - ft) > 0.0 {
+                let w = (uv - vec2(0.5, 0.5)) / (1.0 + 0.5 * self.user_b.x * ft) + vec2(0.5, 0.5)
+                let s = self.tex0.sample(min(max(w, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+                return vec4(s.xyz * (1.0 - 0.85 * self.user_b.z * ft), s.w)
+            }
+            return self.tex0.sample(min(max(uv, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+        }
+        // SETTLE: deck B read the same way.
+        deck_b: fn(uv: vec2) -> vec4 {
+            let ft = clamp(self.user.w, 0.0, 1.0)
+            if self.user_b.y * ft * (1.0 - ft) > 0.0 {
+                let w = (uv - vec2(0.5, 0.5)) / (1.0 + 0.7 * self.user_b.y * (1.0 - ft) * (1.0 - ft)) + vec2(0.5, 0.5)
+                return self.tex1.sample(min(max(w, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+            }
+            return self.tex1.sample(min(max(uv, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+        }
+        h21: fn(c: vec2) -> float {
+            return fract(sin(dot(c, vec2(127.1, 311.7))) * 43758.5453)
+        }
+        // the torn end of a tear, as threads stacked across it: v counts
+        // threads across the tear; each thread is a splinter of its own
+        // length ending in a needle point. x = how far this end reaches
+        // (0..1), y = how steeply it falls off across (for the distance)
+        threads: fn(v: float, sd: float) -> vec2 {
+            let k = floor(v)
+            let mut e = 0.0
+            let mut g = 0.0
+            for m in 0..3 {
+                let kk = k + float(m) - 1.0
+                let hc = self.h21(vec2(kk, sd))
+                let hl = self.h21(vec2(sd + 3.1, kk * 1.7))
+                let x = abs(v - kk - 0.5 - 0.6 * (hc - 0.5)) / 1.1
+                let hk = 0.12 + 0.88 * hl * hl * hl
+                let ek = hk * (1.0 - pow(min(x, 1.0), 0.5))
+                if ek > e {
+                    e = ek
+                    g = hk * 0.5 * pow(max(x, 0.2), -0.5) / 1.1 * step(x, 1.0)
+                }
+            }
+            return vec2(e, g)
+        }
+        // one tear in lane k, cell j along the slant: x = distance to the
+        // torn shape (red splinters and all), y = distance to its dark
+        // middle, both in units of the half diagonal, negative inside
+        tear: fn(s: float, n: float, k: float, j: float, t: float, tl: float) -> vec2 {
+            let h1 = self.h21(vec2(k, j + 0.31))
+            let h2 = self.h21(vec2(k + 7.7, j))
+            let h3 = self.h21(vec2(j + 2.9, k * 1.3))
+            let sc = (j + 0.5 + 0.3 * (h1 - 0.5) + 0.3 * (self.h21(vec2(k, 5.3)) - 0.5)) * 1.1
+            let nc = (k + 0.5 + 0.6 * (h3 - 0.5)) * 0.12
+            // tears open first round two spots (lower left, upper right)
+            // and the rip spreads out from them; a few loose ones between
+            let lf = 0.34 + 0.16 * h3
+            let ds = min(length(vec2(sc + 0.55, nc)), length(vec2(sc - 0.5, nc + 0.15)))
+            let tb = 0.09 + 0.36 * clamp((ds - 0.1) / 0.9, 0.0, 1.0) + 0.04 * h2 - 0.14 * step(h2, 0.1) * step(0.5, ds)
+            let u = max(t - tb, 0.0)
+            // a tear runs out long first, then opens from its middle
+            let L = lf * smoothstep(0.0, 0.12, u) + 0.04 * smoothstep(0.3, 0.6, t)
+            let W = (0.04 + 0.03 * h1) * (1.0 + 0.4 * (1.0 - clamp(ds / 0.5, 0.0, 1.0))) * (0.3 * smoothstep(0.0, 0.05, u) + 0.7 * smoothstep(0.02, 0.22, u)) + 0.06 * smoothstep(0.27, 0.47, t)
+            let ss = s - sc
+            let nn = n - nc - (h2 - 0.5) * 0.16 * ss
+            let y = nn / max(W, 0.0001)
+            let y2 = min(y * y, 0.995)
+            // the threads fan out a little toward the ends
+            let pt = clamp(W * 0.35, 0.008, 0.019) * (1.0 + 0.4 * abs(ss) / max(L, 0.01))
+            let th = self.threads(nn / pt + h1 * 13.0, k * 7.3 + j * 3.1 + step(0.0, ss) * 1.9)
+            // the body is a lens; the splinters run nearly to its lips,
+            // so its long sides are torn too
+            let env = pow(1.0 - y2, 0.5)
+            let denv = abs(y) * pow(1.0 - y2, -0.5) / max(W, 0.0001)
+            let ev2 = pow(1.0 - y2, 0.15)
+            let dev2 = 0.3 * abs(y) * pow(1.0 - y2, -0.85) / max(W, 0.0001)
+            // each end is cut on a slant: one lip runs out further
+            let sk = (fract(h1 * 7.13) - 0.5) * 0.3 * (step(0.0, ss) * 2.0 - 1.0)
+            let sh = max(1.0 + sk * y, 0.25)
+            let dsh = abs(sk) / max(W, 0.0001)
+            let a = 1.0 - 0.75 * tl
+            let b = 1.2 * tl
+            // the torn shape: a body with splinters of their own lengths
+            let ext = L * sh * (a * env + b * th.x * ev2)
+            let g = min(L * (dsh * (a * env + b * th.x * ev2) + sh * (a * denv + b * th.x * dev2 + b * ev2 * th.y / pt)), 12.0)
+            let d = max(max((abs(ss) - ext) / sqrt(1.0 + g * g), abs(ss) - L * 2.0 * (a + b)), abs(nn) - W)
+            // the dark middle: shorter and narrower, splinters cut short
+            let a2 = 1.15 * a
+            let b2 = 0.5 * b
+            // (a pointed lens, so it runs out to points along the slant)
+            let ec = 1.0 - sqrt(y2)
+            let e2 = L * sh * (a2 * ec + b2 * th.x * ev2)
+            let g2 = min(L * (dsh * (a2 * ec + b2 * th.x * ev2) + sh * (a2 / max(W, 0.0001) + b2 * th.x * dev2 + b2 * ev2 * th.y / pt)), 12.0)
+            let dc = max(max((abs(ss) - e2) / sqrt(1.0 + g2 * g2), abs(ss) - L * 2.0 * (a2 + b2)), abs(nn) - 0.74 * W + 0.004)
+            let off = (1.0 - step(0.0001, u)) * 9.0
+            return vec2(d + off, dc + off)
+        }
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            let asp = self.aspect()
+            let px = max(abs(dFdy(uv.y)), 0.00001)
+            let p = vec2((uv.x - 0.5) * asp, uv.y - 0.5)
+            let an = -0.6 + clamp(self.user.x, 0.0, 1.0) * 6.2832
+            let q = vec2(p.x * cos(an) + p.y * sin(an), p.y * cos(an) - p.x * sin(an))
+            // sizes in units of the frame's half diagonal along the slant
+            let hd = 0.5 * sqrt(asp * asp + 1.0) / 1.02
+            let s = q.x / hd
+            let n = q.y / hd
+            let tl = clamp(self.user.y, 0.0, 1.0)
+            let gl = clamp(self.user.z, 0.0, 1.0)
+            // tears from lanes across the slant and cells along it; a
+            // pixel looks at its lane and cell and their neighbours
+            let ki = floor(n / 0.12 - 0.5)
+            let mut dd = 9.0
+            let mut dc = 9.0
+            for m in 0..12 {
+                let fm = float(m)
+                let k = ki + fm - 4.0 * floor(fm / 4.0) - 1.0
+                // each lane has its own offset along the slant
+                let j = floor(s / 1.1 - 0.3 * (self.h21(vec2(k, 5.3)) - 0.5)) + floor(fm / 4.0) - 1.0
+                let T = self.tear(s, n, k, j, t, tl)
+                dd = min(dd, T.x)
+                dc = min(dc, T.y)
+            }
+            // last, the shards thin to splinters and sparks and go
+            let late = 0.025 * smoothstep(0.36, 0.48, t) + 0.1 * smoothstep(0.5, 0.82, t)
+            dd = dd - late
+            dc = dc - late
+            let aa = clamp(length(vec2(dFdx(dd), dFdy(dd))), px / hd, 2.5 * px / hd) * 1.1
+            let dark = clamp(0.5 - dd / aa, 0.0, 1.0)
+            let b = self.deck_b(uv).xyz
+            // red heat: the torn shape is red, its dark middle shows the
+            // next picture, the red glowing softly into it; nothing traces
+            // the outside
+            let dep = max(0.0 - dd, 0.0)
+            let red = (1.0 - smoothstep(-0.002, 0.008, 0.0 - dc)) * (1.0 - smoothstep(0.45, 0.62, t))
+            let inside = mix(b, self.col_a.xyz, red)
+            // a wide soft warm halo from the flash into the dark
+            let glow = exp(0.0 - dep / (0.03 + 0.05 * gl)) * gl * 0.35 * (1.0 - smoothstep(0.62, 0.8, t))
+            let c0 = mix(self.col_b.xyz, mix(inside, self.col_c.xyz, clamp(glow * (1.0 - red), 0.0, 1.0)), dark)
+            let mut c = c0
+            // before the flash, deck A
+            c = mix(self.deck_a(uv).xyz, c, step(0.035, t))
+            // exact ends
+            c = mix(c, b, step(0.86, t))
+            c = mix(c, self.deck_a(uv).xyz, step(t, 0.0))
+            c = mix(c, b, step(1.0, t))
+            return vec4(c, 1.0)
+        }
+    }
+}

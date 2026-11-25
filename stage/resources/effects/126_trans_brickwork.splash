@@ -1,0 +1,67 @@
+// BRICKWORK — offset masonry rows; bricks flip left-to-right in
+// sequence with a small per-brick hash jitter so it never feels
+// metronomic. COLUMNS sets the brick count per row.
+// After those three: FLIP turns each brick over like a card as its moment
+// comes, deck A's face narrowing edge-on and deck B's opening out of it
+// (0 = the bricks fade). SCATTER loosens the order, from the left-to-right
+// run at 0 to bricks flipping in random order at 1. CENTRE starts the run
+// in the middle column, so the bricks flip outward to both sides at 1
+// (0 = from the left).
+{
+    name: "Brickwork"
+    engine: "transition"
+    dials: [
+        {name: "SOFT", bind: "p0", default: 0.15},
+        {name: "COLUMNS", bind: "p1", default: 0.5},
+        {name: "DIP", bind: "p2", default: 0.0},
+        {name: "FLIP", bind: "p4", default: 0.0},
+        {name: "SCATTER", bind: "p5", default: 0.0},
+        {name: "CENTRE", bind: "p6", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            let cols = 5.0 + floor(self.user.y * 9.0)
+            let rows = cols * 0.45
+            let row = floor(uv.y * rows)
+            let offset = modf(row, 2.0) * 0.5
+            let colf = uv.x * cols - offset
+            let col = floor(colf)
+            let cellx = fract(colf)
+            let celly = fract(uv.y * rows)
+            let hash = fract(sin((col + row * 37.0) * 12.9898 + 3.0) * 43758.5453)
+            let field = clamp(col / cols, 0.0, 1.0) * 0.85 + hash * 0.15
+            let soft = 0.02 + self.user.x * 0.2
+            let tt = t * (1.0 + 2.0 * soft) - soft
+            let m = smoothstep(tt - soft, tt + soft, field)
+            let seam = smoothstep(0.0, 0.03, cellx) * smoothstep(0.0, 0.03, 1.0 - cellx) * smoothstep(0.0, 0.06, celly) * smoothstep(0.0, 0.06, 1.0 - celly)
+            let c = self.deck_b(uv).mix(self.deck_a(uv), m)
+            let dip = 1.0 - 4.0 * clamp(t, 0.0, 1.0) * (1.0 - clamp(t, 0.0, 1.0)) * self.user.z * 0.9
+            let dim = dip * (0.85 + 0.15 * seam)
+            let mut o = vec4(c.xyz * dim, 1.0)
+            // FLIP, SCATTER and CENTRE: a second run of bricks, worked out
+            // only mid-fade with one of them up and from terms of its own,
+            // so the stock bricks above and both end frames stay as they are.
+            if (self.user_b.x + self.user_b.y + self.user_b.z) * t * (1.0 - t) > 0.0 {
+                let lr = clamp(col / cols, 0.0, 1.0)
+                let mid = clamp(abs((col + 0.5) / cols - 0.5) * 2.0, 0.0, 1.0)
+                let order = lr + (mid - lr) * self.user_b.z
+                let base = order * 0.85 + hash * 0.15
+                let f2 = base + (hash - base) * self.user_b.y
+                let m2 = smoothstep(tt - soft, tt + soft, f2)
+                // The card: its face narrows to nothing at the turn, and
+                // shows A before it and B after.
+                let wide = 1.0 + (abs(m2 * 2.0 - 1.0) - 1.0) * self.user_b.x
+                let face = step(abs(cellx - 0.5), wide * 0.5)
+                let lx = clamp((cellx - 0.5) / max(wide, 0.001) + 0.5, 0.0, 1.0)
+                let ux = (col + offset + lx) / cols
+                let k = m2 + (step(0.5, m2) - m2) * self.user_b.x
+                let a2 = self.deck_a(vec2(ux, uv.y)).xyz
+                let b2 = self.deck_b(vec2(ux, uv.y)).xyz
+                let shade = face * (1.0 - (1.0 - wide) * 0.6)
+                let c2 = (b2 * (1.0 - k) + a2 * k) * shade
+                o = vec4(c2 * dim, 1.0)
+            }
+            return o
+        }
+    }
+}

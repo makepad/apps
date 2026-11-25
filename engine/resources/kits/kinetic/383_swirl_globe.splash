@@ -1,0 +1,105 @@
+// SWIRL GLOBE — the text tiled twelve by twelve over a slowly tumbling
+// globe, every row of words pushed sideways by the sine of its latitude so
+// the print twists into a swirl, the rows rolling up the globe without end
+// and the far side sinking into deep blue.
+// Pattern: A PICTURE ON A SURFACE (see 354). The glyphs draw the text
+// fitted into a 4:1 picture; `surface(uv)` is the vj globe (radius 1.56,
+// tumbling about its hashed axis, pumping on the beat) and the look SKEWS
+// THE TILING, not the mesh: the tile's u is offset by sin(v) x a gain, so
+// straight rows become spirals.
+// Upgraded: lacquer lighting (key, fill, a tight highlight, a pale
+// fresnel rim), the print brightening on the kick, the swirl breathing
+// with the bass and the globe pumping on the kick.
+// Dials: REPEAT (tiling, 12 x 12 at mid), ROLL (how fast the rows climb),
+// SWIRL (how far the sine skews each latitude), RADIUS (how big the globe
+// is, 0.5x to 1.15x; the whole globe always fits the frame's shorter
+// side), SINK (how far the far side sinks into deep blue, none
+// to twice), BODY (how bright the globe's own blue is under the print,
+// 0.2x to 1.8x), GLOSS (the lacquer's highlight and pale rim, none to four
+// times), ROWS (how many rows of words climb the globe, 0.5x to 1.5x),
+// BEAT (how hard the beat pumps the globe and brightens the print: 0
+// none, the globe pumping only on the kick; 1 full; a light touch by
+// default).
+// (vj pulses are scaled by the preset's beat_pulse, 0.5 here.)
+Kinetic{
+    name: "Swirl Globe"
+    text: "SWIRL"  case: @upper  font: @bold
+    depth: 0.0
+    picture: {width: 1024 height: 256 view: 2.0}
+    grid: {u: 96 v: 48}
+    camera: {dist: 4.5 fov: 50}
+    colors: {bg: #x000514 a: #x0010c8 b: #x3e64ff c: #xffffff}
+    dials: {repeat: 0.5 roll: 0.5 swirl: 0.5 radius: 0.5 sink: 0.5 body: 0.5 gloss: 0.5 rows: 0.5 beat_amt: 0.25}
+    post: [Glow{threshold: 1.0 strength: 0.26}]
+    // The picture: vj's fit layout (the line box 90 % of the height, the
+    // longest line 92 % of the width).
+    glyph: fn(g, o) {
+        let k = min(0.92 * view_w / max(width, 0.001), 0.55 * view_h / max(height, 0.001))
+        o.pos = g.rest * k
+        o.scale = vec3(k)
+    }
+    // The vj orbit rig: reach 1.95 (size 2.6), fly 0.05, alt 0.3.
+    camera_fn: fn(c) {
+        let a = time * 0.0105
+        c.eye = vec3(sin(a) * 4.485, 0.3 + sin(time * 0.13) * 0.156, cos(a) * 4.485)
+        c.target = vec3(0.0, 0.0, 0.0)
+        c.fov = 50.0
+    }
+    // The vj sphere (v = 0 at the north pole), pumped 6 % on the beat and
+    // tumbling about the stock hashed axis at 0.4 x spin x (1 + REPEAT).
+    surface: fn(uv: vec2) -> vec3 {
+        let th = uv.y * 3.14159265
+        let ph = uv.x * 6.2831853
+        // RADIUS: 0.5x to 1x below rest, 1x to 1.15x above. FIT shrinks the
+        // whole globe, true to shape, only when it would leave the frame's
+        // shorter side (a portrait frame, a big RADIUS on a kick): its
+        // diameter stays within 95 % of that side, seen from the rig's
+        // nearest eye (4.48) at the vertical fov of 50 degrees.
+        let rf = min(0.5 + self.p.w, 1.0 + (self.p.w - 0.5) * 0.3)
+        let tf = 0.46631 * 0.95 * min(self.k_view.x / max(self.k_view.y, 1.0), 1.0)
+        let fit = min(1.0, 4.48 * tf / sqrt(1.0 + tf * tf) / (1.56 * rf * (1.0 + 0.02 * self.pulse * self.beat_amt() + 0.04 * self.audio_hit.x)))
+        let q = (vec3(sin(ph) * sin(th), cos(th), cos(ph) * sin(th)) * (rf * fit)) * 1.56 * (1.0 + 0.02 * self.pulse * self.beat_amt() + 0.04 * self.audio_hit.x)
+        let ax = normalize(vec3(0.4217, 0.3572, 0.0582))
+        let w = self.time * 0.35 * (1.0 + clamp(self.p.x, 0.0, 4.0)) * 0.4
+        let c = cos(w)
+        let s = sin(w)
+        let axv = vec3(ax.y * q.z - ax.z * q.y, ax.z * q.x - ax.x * q.z, ax.x * q.y - ax.y * q.x)
+        return q * c + axv * s + ax * (dot(ax, q) * (1.0 - c))
+    }
+    look: fn() -> vec4 {
+        if self.face < 5.5 {
+            return vec4(1.0, 1.0, 1.0, 1.0)
+        }
+        let rep = floor(6.5 + 11.0 * clamp(self.p.x, 0.0, 1.0))
+        // The swirl breathes a little with the bass (a gain, not a clock:
+        // it never runs away).
+        let swirl = 5.0 * knob(self.p.z) * (1.0 + 0.12 * clamp(self.audio_env.x, 0.0, 1.0))
+        let roll = fract(self.time * 0.35 * knob(self.p.y))
+        let tu = fract(self.luv.x * rep + sin(self.luv.y) * swirl)
+        let tv = fract(self.luv.y * (0.5 + self.p_b.w) * rep + roll)
+        let ink = self.ink(vec2(tu, tv))
+        let kick = max(self.audio_hit.x, self.pulse * self.beat_amt() * 0.25)
+        // A glossy lacquered ball: the ground a touch deeper than vj's so
+        // the white print reads, a soft key, a cool fill, a tight
+        // highlight and a fresnel rim of pale blue.
+        let nn = self.n()
+        let vd = self.vd()
+        let ndv = clamp(abs(dot(nn, vd)), 0.0, 1.0)
+        let kd = normalize(vec3(-0.45, 0.65, 0.6))
+        let key = max(dot(nn, kd), 0.0)
+        let fill = max(dot(nn, normalize(vec3(0.7, -0.3, 0.5))), 0.0)
+        let spec = pow(max(dot(nn, normalize(kd + vd)), 0.0), 70.0) * (4.0 * self.p_b.z * self.p_b.z)
+        let fres = pow(1.0 - ndv, 2.5) * (4.0 * self.p_b.z * self.p_b.z)
+        let ground = (self.col_b.xyz * knob(self.p_b.y)) * 0.92
+        let paint = ground.mix(self.col_c.xyz * (1.0 + 0.25 * kick), ink)
+        // THE DEPTH TINT: the far half of the globe goes to deep blue.
+        let eye = self.eye()
+        let dcen = length(eye)
+        let d = length(eye - self.wpos)
+        let r = 1.56
+        let z01 = clamp((d - (dcen - r)) / r, 0.0, 1.0)
+        let tint = paint.mix(self.col_a.xyz, min(smoothstep(0.1, 0.9, z01) * (2.0 * self.p_b.x), 1.0))
+        let lit = tint * (0.62 + 0.3 * key + 0.1 * fill) + vec3(0.85, 0.9, 1.0) * spec * 0.5 + vec3(0.45, 0.6, 1.0) * fres * 0.35
+        return vec4(lit, 1.0)
+    }
+}

@@ -1,0 +1,13 @@
+use mod.motion.*
+// A benchmark board: names on an LED face, scores rolling in on reels.
+Motion{
+    label: "LED scoreboard (3D)"
+    duration: 4.0
+    layers: [
+        Rect{size: vec2(1920, 1080) fill: #0d0e0b}
+        Text3D{preset: @led_board text: "BRUTE" color: #f1ead6 background: @none at: vec2(160, 300) size: vec2(900, 220) fit: 0.9}
+        Text3D{preset: @led_roll text: "57.9" color: #ff7a1a background: @none at: vec2(1100, 300) size: vec2(660, 220) fit: 0.9 duration: 1.4}
+        Text3D{preset: @led_board text: "SPARK" color: #f1ead6 background: @none at: vec2(160, 560) size: vec2(900, 220) fit: 0.9}
+        Text3D{preset: @led_roll text: "10.9" color: #a6ff3d background: @none at: vec2(1100, 560) size: vec2(660, 220) fit: 0.9 duration: 1.8}
+    ]
+}

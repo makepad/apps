@@ -1,0 +1,96 @@
+// LED TICKER — the lines around the one being sung running across a black
+// sign of round amber lamps: the message ticks one lamp to the left on
+// every sixteenth, each lamp bleeds a little into its neighbours, a few
+// lamps are dead, and on the snare the sign drops to half resolution with
+// square lamps for an instant.
+// Pattern: A PICTURE AND A SCREEN. The glyphs draw flat into a 4:1
+// picture (one line, 70 % of its height, from its left edge), and the
+// backdrop is the whole frame, reading the picture as lamps.
+// Dials: DOT PITCH, BLOOM (how far a lit lamp bleeds into its neighbours
+// and haloes, none to twice), DEAD RATE, BULB (how big each lamp is, pin
+// points to lamps that run together), BOARD (how tall the sign stands,
+// 0.7 to 1.3 times), SPEED (how fast the message ticks, frozen to twice),
+// UNLIT (how bright the dark lamps' glass shows, black to twice), HEAT
+// (the white-hot core of a lit lamp, none to four times), BEAT (how hard
+// the beat drives the sign: 0 the message glides across the lamps (each
+// fading between its neighbours) with no flash or resolution drop on the
+// beat (the beat's drop stops below BEAT 0.5; the snare's sound still
+// drops it), 1 a lamp a sixteenth and the full beat; a light touch by
+// default).
+Kinetic{
+    name: "LED Ticker"
+    text: "NOW PLAYING"  case: @upper  font: @bold
+    depth: 0.0
+    picture: {width: 1024 height: 256 view: 2.0}
+    colors: {bg: #x000000 a: #x3a1402 b: #x0b0604 c: #xff8a12}
+    dials: {pitch: 0.5 bloom: 0.5 dead: 0.5 bulb: 0.5 board: 0.5 speed: 0.5 unlit: 0.5 heat: 0.5 beat_amt: 0.25}
+    post: [Glow{threshold: 0.75 strength: 0.7 radius: 0.5}]
+    glyph: fn(g, o) {
+        let k = min(0.7 * view_h / max(height, 0.001), view_w / max(width, 0.001))
+        o.pos = vec3(0.0 - view_w * 0.5 + (g.rest.x + width * 0.5) * k, g.rest.y * k, 0.0)
+        o.scale = vec3(k)
+    }
+    look: fn() -> vec4 {
+        return vec4(1.0, 1.0, 1.0, 1.0)
+    }
+    // Is the lamp in sign cell (cx, cy) lit? `per` cells span one copy of
+    // the strip; the rows show the strip's middle 60 %.
+    lamp_on: fn(cx: float, cy: float, rows: float, per: float) -> float {
+        let tu = fract((cx + 0.5) / per)
+        let tv = 0.2 + 0.6 * (cy + 0.5) / rows
+        return smoothstep(0.35, 0.6, self.ink(vec2(tu, tv)))
+    }
+    backdrop: fn() -> vec4 {
+        let uv = self.pos
+        let sh = 0.4 * (1.0 + (self.p_b.x - 0.5) * 0.6)
+        let sy = (uv.y - 0.5) / sh + 0.5
+        let insign = step(0.0, sy) * step(sy, 1.0)
+        let rows0 = floor(10.5 + 16.0 * clamp(self.p.x, 0.0, 1.0))
+        // The snare (its detector, or every other beat in silence) drops
+        // the sign to half resolution for an instant.
+        let ba = self.beat_amt()
+        let snare = max(modf(floor(self.beat), 2.0) * (1.0 - step(0.06, self.phase)) * step(0.5, ba), step(0.85, self.audio_hit.y) * (1.0 - step(0.12, self.phase)))
+        let rows = floor(rows0 * (1.0 - 0.5 * snare) + 0.5)
+        let cols = rows * 1.7778 / sh
+        let per = rows * 6.6667
+        // A lamp a sixteenth; less BEAT eases the ticks toward an even glide
+        // at the same pace (the lamps stay put, the message fades across).
+        let stepped = modf(floor(self.beat * (4.0 * (self.p_b.y * 2.0))), 4096.0)
+        let glide = stepped + (modf(self.beat * (4.0 * (self.p_b.y * 2.0)), 4096.0) - stepped) * (1.0 - ba)
+        let tick = floor(glide)
+        let tf = glide - tick
+        let x = uv.x * cols + tick
+        let cx = floor(x)
+        let cy = floor(clamp(sy, 0.0, 0.9999) * rows)
+        let fx = fract(x) - 0.5
+        let fy = fract(sy * rows) - 0.5
+        let l0 = self.lamp_on(cx - 1.0, cy, rows, per)
+        let l1 = self.lamp_on(cx, cy, rows, per)
+        let l2 = self.lamp_on(cx + 1.0, cy, rows, per)
+        let l3 = self.lamp_on(cx + 2.0, cy, rows, per)
+        let on = l1 + (l2 - l1) * tf
+        let bleed = ((l0 + (l1 - l0) * tf) + (l2 + (l3 - l2) * tf)) * (0.12 * (self.p.y * 2.0))
+        let cell = floor(uv.x * cols) + cy * 997.0
+        let dead = step(self.hash1(cell + 6.02), 0.03 * knob(self.p.z))
+        let d = length(vec2(fx, fy))
+        let shape = mix(d, max(abs(fx), abs(fy)), snare) * (1.0 + (0.5 - self.p.w) * 0.8)
+        let lamp = 1.0 - smoothstep(0.28, 0.4, shape)
+        let halo = (1.0 - smoothstep(0.2, 0.55, d)) * (0.25 * (self.p.y * 2.0))
+        let flash = self.pulse * self.pulse * 0.5 * ba
+        let level = clamp(on + bleed + flash, 0.0, 1.4) * (1.0 - dead)
+        // A lamp: an amber body, a hot core (only where lit: that is what
+        // the glow catches), a small glint on the lens; unlit lamps are
+        // dark glass with a faint rim.
+        let core = 1.0 - smoothstep(0.0, 0.22, shape)
+        let body = self.col_a.xyz * (0.3 * (self.p_b.z * 2.0)) + self.col_c.xyz * min(level, 1.0) * 0.62
+        let hot = vec3(1.0, 0.6, 0.2) * core * level * level * (0.3 * (self.p_b.w * self.p_b.w * 4.0))
+        let glint = (1.0 - smoothstep(0.0, 0.07, length(vec2(fx + 0.12, fy + 0.14)))) * 0.12
+        let lit = body * (lamp + halo * level) + hot + vec3(glint, glint * 0.8, glint * 0.6) * lamp
+        // The housing: a bezel above and below the sign, a highlight on its
+        // top lip, and the panel's faint vertical falloff.
+        let bez = (step(-0.06, sy) - step(0.0, sy)) + (step(1.0, sy) - step(1.06, sy))
+        let lip = exp(0.0 - pow((sy + 0.06) * 120.0, 2.0)) * 0.18
+        let panel = self.col_b.xyz * (0.8 + 0.4 * (1.0 - abs(sy - 0.5) * 2.0))
+        return vec4((panel + lit) * insign + vec3(0.05, 0.045, 0.04) * bez + vec3(lip, lip * 0.9, lip * 0.8), 1.0)
+    }
+}

@@ -1,0 +1,95 @@
+// WORD CLOUD — the words of the lyric set once each as a cloud, sized by
+// how often they occur (the engine's `layout: @cloud` packs them on a
+// spiral, heaviest in the middle, no two words overlapping), each in its
+// own pastel. On every downbeat every word, and on other beats a hashed
+// third of them, rerolls: it glides over a third of a beat to a new
+// nudge, depth (a nearer word looms bigger) and tilt, springing past its
+// mark a little. One hashed word per beat is the hero: it swells and burns
+// cream-white on the pulse. Every word breathes with its own band of the
+// spectrum, and the cloud jitters with the room's energy.
+// Dials: DENSITY (how tight the cloud packs), WANDER (the drift rate),
+// RANGE (how far heavy and light words differ in depth), LOOM (how far the
+// beat's hero word comes forward), TWIST (how far the words roll off
+// level), PALE (vivid hues .. washed-out pastels), NUDGE (how far each
+// roll throws a word off its place), BEAT (how hard the beat drives the
+// cloud: 0 every word glides evenly from roll to roll with no hero on the
+// beat, 1 the full snap and hero; a light touch by default).
+fn rerolls(w, b) {
+    let bar = 1.0 - step(0.5, wrap(wrap(b, 4.0) + 4.0, 4.0))
+    max(bar, step(hash1(w * 7.13 + wrap(b, 997.0) * 1.37 + 0.4), 0.3))
+}
+// The last beat at or before b on which word w rerolled (up to 3 back).
+fn last_roll(w, b) {
+    if rerolls(w, b) > 0.5 { b } elif rerolls(w, b - 1.0) > 0.5 { b - 1.0 } elif rerolls(w, b - 2.0) > 0.5 { b - 2.0 } elif rerolls(w, b - 3.0) > 0.5 { b - 3.0 } else { b - 3.0 }
+}
+// The first beat after b on which word w rerolls (a downbeat at most 4 on).
+fn next_roll(w, b) {
+    if rerolls(w, b + 1.0) > 0.5 { b + 1.0 } elif rerolls(w, b + 2.0) > 0.5 { b + 2.0 } elif rerolls(w, b + 3.0) > 0.5 { b + 3.0 } else { b + 4.0 }
+}
+fn roll(w, e) {
+    let s = w * 3.17 + wrap(e, 997.0) * 0.731
+    vec4(hash1(s + 1.1) - 0.5, hash1(s + 2.3) - 0.5, (hash1(s + 3.7) - 0.5) * 0.2, 0.9 + 0.22 * hash1(s + 4.9))
+}
+Kinetic{
+    name: "Word Cloud"
+    layout: @cloud
+    text: "sing along with every word tonight the room is singing loud"  case: @lower  font: @bold
+    size: 1.0  depth: 0.22
+    camera: {fov: 50}
+    colors: {bg: #x100b1c a: #xffffff b: #x2b1f45 c: #xfff1c4}
+    dials: {density: 0.5 wander: 0.5 range: 0.5 loom: 0.5 twist: 0.5 pale: 0.5 nudge: 0.5 beat_amt: 0.25}
+    post: [Glow{threshold: 0.95 strength: 0.6}]
+    glyph: fn(g, o) {
+        let w = g.word
+        let b = floor(beat)
+        let cur = last_roll(w, b)
+        let prev = last_roll(w, cur - 1.0)
+        // The glide to the new roll, a small spring past it; with less BEAT
+        // it spreads evenly over the beats until the next roll.
+        let snapped = back_out(clamp((beat - cur) / 0.35, 0.0, 1.0), 1.4)
+        let even = (beat - cur) / (next_roll(w, b) - cur)
+        let m = mix(snapped, even, 1.0 - beat_amt)
+        let rr = mix(roll(w, prev), roll(w, cur), m)
+        let hero = floor(hash1(wrap(b, 997.0) * 1.618 + 0.3) * max(g.words, 1.0))
+        let emph = (1.0 - step(0.5, abs(w - hero))) * beat_amt
+        // Heavy words sit nearer; RANGE spreads them apart in depth.
+        let rng = (range - 0.5) * 2.0 * (g.weight - 0.5)
+        let f = rr.w + rng * 0.3 + emph * (0.25 + 0.15 * pulse) * (loom * 2.0)
+        // Each word breathes with its own band of the spectrum.
+        let lvl = band(0.08 + 0.8 * hash1(w * 2.71 + 0.3))
+        let spread = 1.5 - 0.7 * density
+        let dr = drift(w, time, 1.0 + wander, size, 0.6)
+        let jit = energy * size * 0.05 * sin(time * 23.0 + w * 1.9)
+        let centre = g.word_c * spread + vec3(rr.x * size * (0.2 * (nudge * nudge * 4.0)) + dr.x + jit, rr.y * size * (0.2 * (nudge * nudge * 4.0)) + dr.y, (f - 1.0) * size * 1.8)
+        let grow = 1.0 + emph * 0.12 * pulse + lvl * 0.08
+        let local = (g.rest - g.word_c) * grow
+        let t = rr.z * (twist * twist * 4.0) + dr.z
+        o.pos = centre + vec3(local.x * cos(t) - local.y * sin(t), local.x * sin(t) + local.y * cos(t), local.z)
+        o.scale = vec3(g.k * grow)
+        o.rot = qz(t)
+        o.attr = vec4(hash1(w * 5.3 + 0.7), emph, g.weight, lvl)
+    }
+    look: fn() -> vec4 {
+        let n = self.n()
+        let vd = self.vd()
+        let key = max(dot(n, normalize(vec3(0.3, 0.5, 0.8))), 0.0)
+        let fill = max(dot(n, normalize(vec3(-0.6, -0.3, 0.6))), 0.0)
+        let cap = self.cap()
+        let h = self.attr.x
+        let pastel = self.hue(h).mix(self.col_a.xyz, 0.45 * knob(self.pale()))
+        let breath = 0.8 + 0.2 * sin(self.time * 1.3 + h * 17.0) + 0.25 * self.attr.w
+        let emph = self.attr.y
+        let base = pastel * breath * (0.8 + 0.3 * self.attr.z)
+        let hot = base.mix(self.col_c.xyz * (1.25 + 0.6 * self.pulse), emph)
+        let grad = 0.9 + 0.18 * (1.0 - self.luv.y)
+        let sp = self.spec(n, vd, 36.0) * 0.25
+        let face = (hot * grad * (0.55 + 0.45 * key) + pastel * fill * 0.12 + vec3(sp, sp, sp)) * cap + (self.col_b.xyz * 0.8 + pastel * 0.25) * (1.0 - cap) * (0.6 + 0.5 * key + emph)
+        return vec4(self.fog(face, 0.012), 1.0)
+    }
+    // A deep violet ground, lit from behind the middle of the cloud.
+    backdrop: fn() -> vec4 {
+        let d = length((self.pos - vec2(0.5, 0.52)) * vec2(1.5, 2.0))
+        let glow = exp(0.0 - d * d * 1.4) * (0.10 + 0.05 * self.audio_env.w)
+        return vec4(self.col_bg.xyz + self.col_b.xyz * glow * 2.0, 1.0)
+    }
+}

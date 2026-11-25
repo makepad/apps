@@ -1,0 +1,270 @@
+// PUFF BURST: a cartoon cloud puffs up out of the middle and swells over
+// the frame, a cluster of round puffs that come in one by one, with grey
+// arcs of inner bumps inside them; while the white holds the frame the
+// picture changes, and the next picture then bursts open in the middle as
+// a ragged hole whose edge is bitten by the cloud's bumps, three small
+// holes open round it and are swallowed, and the cloud is pushed out past
+// the edges, leaving a few little puffs of it in the picture that shrink
+// away.
+// The clouds are drawn with a grey rim; with colour B set to colour A
+// they are flat. BAND holds the full white for longer, up to 0.4 of the
+// throw; 0 plays it at the drawn pace. POCKETS is how many little puffs
+// are left behind in the next picture, none at the left of the dial.
+//
+// The cloud is the palette's colour A; the rim and the inner arcs are
+// colour B.
+//
+// PUSH pushes in on deck A as the fader runs (0 = it stays put; 1 = it
+// grows by half). SETTLE brings deck B in zoomed and settles it to its own
+// size by the end (0 = it comes in at its size; 1 = from 1.7 times). DIM
+// darkens deck A as the fader runs, to nearly black by the end (0 = it
+// keeps its light). The two on deck A are nothing at the A end of the
+// fader and the one on deck B is nothing at the B end, so both end frames
+// stay as they are.
+//
+// Pattern taught: a cloud as a union of circles laid out once round a
+// centre, each growing in from its own frame (sharp notches where they
+// meet); an inner arc in each circle on the side away from the middle
+// draws its inner bump. The hole is a
+// ring of arcs in angle biting in (spikes where they meet), and the puffs
+// left behind are two discs each in hashed cells, flying on outward.
+{
+    name: "Puff Burst"
+    engine: "transition"
+    color_a: #xfefefe
+    color_b: #x5b5b5b
+    dials: [
+        {name: "BAND", bind: "p0", default: 0.0},
+        {name: "POCKETS", bind: "p1", default: 1.0},
+        {name: "PUSH", bind: "p4", default: 0.0},
+        {name: "SETTLE", bind: "p5", default: 0.0},
+        {name: "DIM", bind: "p6", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        // PUSH and DIM: deck A read again from terms of their own, only
+        // while one of them is off its rest and the fader is between the
+        // ends, so the stock read below stands as it is and both end
+        // frames are the stock's.
+        deck_a: fn(uv: vec2) -> vec4 {
+            let ft = clamp(self.user.w, 0.0, 1.0)
+            if (self.user_b.x + self.user_b.z) * ft * (1.0 - ft) > 0.0 {
+                let w = (uv - vec2(0.5, 0.5)) / (1.0 + 0.5 * self.user_b.x * ft) + vec2(0.5, 0.5)
+                let s = self.tex0.sample(min(max(w, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+                return vec4(s.xyz * (1.0 - 0.85 * self.user_b.z * ft), s.w)
+            }
+            return self.tex0.sample(min(max(uv, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+        }
+        // SETTLE: deck B read the same way.
+        deck_b: fn(uv: vec2) -> vec4 {
+            let ft = clamp(self.user.w, 0.0, 1.0)
+            if self.user_b.y * ft * (1.0 - ft) > 0.0 {
+                let w = (uv - vec2(0.5, 0.5)) / (1.0 + 0.7 * self.user_b.y * (1.0 - ft) * (1.0 - ft)) + vec2(0.5, 0.5)
+                return self.tex1.sample(min(max(w, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+            }
+            return self.tex1.sample(min(max(uv, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+        }
+        // A ramp from 0 at frame a to 1 at frame b: one key of a track.
+        rp: fn(f: float, a: float, b: float) -> float {
+            return clamp((f - a) / (b - a), 0.0, 1.0)
+        }
+        // Where the edge between cells i - 1 and i of a ring of n lies,
+        // in cells: jittered up to 0.35 of a cell either way.
+        cut: fn(i: float, n: float, seed: float) -> float {
+            let k = i - n * floor(i / n)
+            return i + 0.7 * (hash12(vec2(k * 7.31 + 1.7, seed)) - 0.5)
+        }
+        // The radius, as a share of 1, of a ring of n arcs at angle a: each
+        // arc bulges out (out = 1: notches where cells meet) or bites in
+        // (out = 0: spikes where they meet); dep is how deep the arc of a
+        // full cell is.
+        ring: fn(a: float, n: float, seed: float, dep: float, out: float) -> float {
+            let u = (a / 6.2831853 + 0.5) * n
+            let i0 = floor(u)
+            let b0 = self.cut(i0, n, seed)
+            let b1 = self.cut(i0 + 1.0, n, seed)
+            let bm = self.cut(i0 - 1.0, n, seed)
+            let bp = self.cut(i0 + 2.0, n, seed)
+            let lo_ = step(u, b0)
+            let hi_ = step(b1, u)
+            let lo = mix(mix(b0, bm, lo_), b1, hi_)
+            let hi = mix(mix(b1, b0, lo_), bp, hi_)
+            let k0 = i0 - lo_ + hi_
+            let k = k0 - n * floor(k0 / n)
+            let s = clamp((u - lo) / max(hi - lo, 0.001), 0.0, 1.0)
+            let pr = sqrt(max(1.0 - (2.0 * s - 1.0) * (2.0 * s - 1.0), 0.0))
+            let depth = dep * (hi - lo) * 3.1415927 / n * (0.6 + 0.8 * hash12(vec2(k * 3.17 + 5.3, seed + 11.0)))
+            return 1.0 - depth * mix(pr, 1.0 - pr, out)
+        }
+        // Turn a direction by angle a.
+        turn2: fn(v: vec2, a: float) -> vec2 {
+            return vec2(v.x * cos(a) - v.y * sin(a), v.x * sin(a) + v.y * cos(a))
+        }
+        // A star of n scallops (a hole), radius R to its spikes.
+        star: fn(q: vec2, c: vec2, R: float, n: float, rot: float, dep: float) -> float {
+            let d = q - c
+            let a = atan2(d.y, d.x + 0.000001) + rot
+            let u = a / 6.2831853 * n
+            let s = u - floor(u)
+            let pr = sqrt(max(1.0 - (2.0 * s - 1.0) * (2.0 * s - 1.0), 0.0))
+            return length(d) - R * (1.0 - dep * pr) + (1.0 - step(0.0001, R)) * 5.0
+        }
+        // One circle of the cloud: centre c + R * (px, py), radius R * pr,
+        // in from frame f0; x the circle, y an arc of an inner bump inside
+        // it on the side facing away from the cloud's middle.
+        blob: fn(q: vec2, c: vec2, R: float, f: float, px: float, py: float, pr: float, f0: float) -> vec2 {
+            let g = self.rp(f, f0, f0 + 3.5)
+            let o = q - c - R * vec2(px, py) * (0.6 + 0.4 * g)
+            let rr = R * pr * g
+            let dc = length(o) - rr + (1.0 - step(0.0001, g)) * 5.0
+            let dir = normalize(vec2(px, py) + vec2(0.31, 0.17))
+            // the inner bump's arc, thickest in its middle and tapering to
+            // points at its ends
+            let on = normalize(o + vec2(0.0001, 0.0))
+            let cs = dot(on, dir)
+            let tw = 0.0048 * clamp((cs - 0.3) / 0.5, 0.0, 1.0)
+            let ar = abs(length(o + dir * rr * 0.35) - rr * 0.55) - tw
+            let side = 0.32 - cs
+            let mut ln = max(ar, side * rr)
+            // a small curl hooking in from one end of the arc
+            let nd = vec2(0.0 - dir.y, dir.x)
+            let cc = dir * rr * 0.12 + nd * rr * 0.4
+            let oc = o - cc
+            let cw = 0.004 * clamp(dot(normalize(oc + vec2(0.0001, 0.0)), dir) + 0.2, 0.0, 1.0)
+            let cu = max(abs(length(oc) - rr * 0.16) - cw, 0.0 - dot(oc, nd))
+            ln = min(ln, cu)
+            // and a short dash under the arc
+            let dp = o - dir * rr * 0.05
+            let dl = max(abs(length(dp) - rr * 0.32) - 0.003 * clamp((dot(normalize(dp + vec2(0.0001, 0.0)), dir) - 0.55) / 0.3, 0.0, 1.0), 0.6 - dot(normalize(dp + vec2(0.0001, 0.0)), dir))
+            ln = min(ln, dl)
+            return vec2(dc, ln + (1.0 - step(0.0001, g)) * 5.0)
+        }
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            let asp = self.aspect()
+            let px = max(abs(dFdy(uv.y)), 0.00001)
+            // Everything is drawn on a frame of height 1 at 16:9 and scaled
+            // by the half diagonal, so the clouds reach every corner of any
+            // frame at the same moment.
+            let hs = 0.5 * sqrt(asp * asp + 1.0) / 1.0198
+            let q = vec2((uv.x - 0.5) * asp, uv.y - 0.5) / hs
+            let pq = px / hs
+            // The drawn frames: the last, the one BAND holds, and the
+            // first of the tear (the white holds the frame in between).
+            let fe = 54.0
+            let fb = 30.0
+            let fh = 32.0
+            let band = clamp(self.user.x, 0.0, 1.0) * 0.4
+            let ta = fb / fe * (1.0 - band)
+            let f = min(t / ta, 1.0) * fb + clamp((t - ta - band) / (1.0 - ta - band), 0.0, 1.0) * (fe - fb)
+            let g = f - fh
+            let mut dc = 9.0
+            let mut dl = 9.0
+            if g <= 0.0 {
+                // ONE PUFF: a cluster of circles that buds in the middle, each circle in at its own frame, swelling over the
+                // frame and turning a little.
+                let c = vec2(0.0 - 0.02, 0.02)
+                let R = 0.05 * self.rp(f, 0.5, 2.0) + 0.17 * self.rp(f, 2.0, 8.0) + 0.3 * self.rp(f, 8.0, 14.0) + 0.75 * self.rp(f, 14.0, 18.0)
+                let ro = 0.015 * f
+                let d0 = q - c
+                let qq = c + vec2(d0.x * cos(ro) + d0.y * sin(ro), d0.y * cos(ro) - d0.x * sin(ro))
+                let mut b = self.blob(qq, c, R, f, 0.0, 0.0, 0.55, 0.5)
+                let mut e = self.blob(qq, c, R, f, 0.0 - 0.6, 0.0 - 0.18, 0.46, 1.5)
+                b = vec2(min(b.x, e.x), min(b.y, e.y))
+                e = self.blob(qq, c, R, f, 0.48, 0.12, 0.36, 2.5)
+                b = vec2(min(b.x, e.x), min(b.y, e.y))
+                e = self.blob(qq, c, R, f, 0.0 - 0.18, 0.0 - 0.56, 0.43, 3.0)
+                b = vec2(min(b.x, e.x), min(b.y, e.y))
+                e = self.blob(qq, c, R, f, 0.3, 0.0 - 0.45, 0.33, 4.0)
+                b = vec2(min(b.x, e.x), min(b.y, e.y))
+                e = self.blob(qq, c, R, f, 0.0 - 0.95, 0.22, 0.32, 5.0)
+                b = vec2(min(b.x, e.x), min(b.y, e.y))
+                e = self.blob(qq, c, R, f, 0.08, 0.46, 0.4, 5.5)
+                b = vec2(min(b.x, e.x), min(b.y, e.y))
+                e = self.blob(qq, c, R, f, 0.68, 0.0 - 0.28, 0.24, 6.5)
+                b = vec2(min(b.x, e.x), min(b.y, e.y))
+                e = self.blob(qq, c, R, f, 0.0 - 0.5, 0.52, 0.3, 7.0)
+                b = vec2(min(b.x, e.x), min(b.y, e.y))
+                e = self.blob(qq, c, R, f, 0.8, 0.3, 0.22, 8.0)
+                b = vec2(min(b.x, e.x), min(b.y, e.y))
+                e = self.blob(qq, c, R, f, 0.0 - 0.75, 0.0 - 0.6, 0.27, 8.5)
+                b = vec2(min(b.x, e.x), min(b.y, e.y))
+                dc = b.x
+                // inner arcs only inside the cloud, fading in the white hold
+                dl = max(b.y, b.x + 0.01) + 0.02 * self.rp(f, 15.0, 22.0) + (1.0 - step(f, 22.0)) * 5.0
+            } else {
+                // THE HOLE: a star of scallops bitten by the cloud's bumps.
+                let c = vec2(0.03, 0.02)
+                let Rh = 0.04 * self.rp(g, 0.0, 1.0) + 0.1 * self.rp(g, 1.0, 3.5) + 0.2 * self.rp(g, 3.5, 6.5) + 0.3 * self.rp(g, 6.5, 9.5) + 0.2 * self.rp(g, 9.5, 12.0) + 0.4 * self.rp(g, 12.0, 14.0) + 0.4 * self.rp(g, 14.0, 16.5)
+                let d = q - c
+                // It leans to the bottom right and stays rounder.
+                let dw = d / vec2(1.0 + 0.12 * smoothstep(0.45, 0.85, Rh), 1.0)
+                let a = atan2(dw.y, dw.x + 0.000001)
+                // The scallops stop deepening once the star is half the frame
+                // high, and turn finer, so the last bumps at the edges stay
+                // small.
+                let sc = mix(1.0 - self.ring(a, 7.0, 23.0, 0.75, 0.0), 1.0 - self.ring(a, 15.0, 31.0, 0.85, 0.0), smoothstep(0.5, 0.85, Rh))
+                let mut dh = length(dw) - Rh * (1.0 + 0.12 * cos(a - 0.7)) + min(Rh, 0.5) * sc
+                // Three small holes open round it, one after another, and are
+                // swallowed.
+                let s1 = 0.012 * self.rp(g, 1.5, 2.2) + 0.03 * self.rp(g, 2.2, 5.0)
+                dh = min(dh, self.star(q, vec2(0.36, 0.2), s1, 5.0, 0.9, 0.45))
+                let s2 = 0.012 * self.rp(g, 3.0, 3.6) + 0.025 * self.rp(g, 3.6, 6.5)
+                dh = min(dh, self.star(q, vec2(-0.3, 0.27), s2, 5.0, 0.2, 0.45))
+                let s3 = 0.01 * self.rp(g, 4.5, 5.0) + 0.02 * self.rp(g, 5.0, 7.0)
+                dh = min(dh, self.star(q, vec2(-0.12, -0.33), s3, 4.0, 2.0, 0.45))
+                dc = 0.0 - dh
+                // Little puffs of cloud left in the picture: one or none to
+                // a cell, two discs each, shrinking away on their own clock.
+                let pk = clamp(self.user.y, 0.0, 1.0)
+                if pk > 0.001 {
+                    // Each puff keeps flying outward from the middle once
+                    // the hole has passed it, slowing gently while it
+                    // shrinks; it may leave its cell, so a pixel reads its
+                    // cell and the eight round it.
+                    let cs = 0.2
+                    let cell0 = floor(d / cs + vec2(0.37, 0.61))
+                    for j in 0..3 {
+                        for i in 0..3 {
+                            let cell = cell0 + vec2(float(i) - 1.0, float(j) - 1.0)
+                            let h = hash22(cell + vec2(29.0, 7.0))
+                            let h2 = hash22(cell + vec2(3.0, 71.0))
+                            let pc = (cell - vec2(0.37, 0.61) + vec2(0.5, 0.5) + (h - vec2(0.5, 0.5)) * 0.3) * cs
+                            // When the hole reached it (the hole's radius
+                            // track read backwards), never before frame 26:
+                            // from then it flies on outward and shrinks.
+                            let x = length(pc) * 1.5
+                            let gb = 0.5 * self.rp(x, 0.0, 0.05) + 2.0 * self.rp(x, 0.05, 0.13) + 2.0 * self.rp(x, 0.13, 0.25) + 3.0 * self.rp(x, 0.25, 0.5) + 3.0 * self.rp(x, 0.5, 0.8) + 2.0 * self.rp(x, 0.8, 0.9) + 2.0 * self.rp(x, 0.9, 1.3) + 2.0 * self.rp(x, 1.3, 1.6)
+                            let fly = max(g - max(gb, 7.5), 0.0)
+                            let life = clamp(1.0 - fly / (11.0 + 6.0 * h2.x), 0.0, 1.0)
+                            let keep = step(fract(h.x * 7.13 + h.y * 3.7), 0.36 * pk) * step(0.26, length(pc))
+                            let ra = (0.018 + 0.022 * h2.y) * life * keep * (0.5 + 0.5 * pk)
+                            let ao = 6.2831853 * fract(h2.x * 5.3 + h2.y * 2.9)
+                            let da = (fract(h.y * 5.9 + h2.x) - 0.5) * 0.6
+                            let dir = self.turn2(pc / max(length(pc), 0.0001), da)
+                            let v0 = 0.005 + 0.004 * fract(h.x * 3.3 + h2.y * 1.9)
+                            let pm = pc + dir * v0 * 8.0 * (1.0 - exp(0.0 - fly / 8.0))
+                            let e = d - pm
+                            let dp = min(length(e) - ra, length(e - vec2(cos(ao), sin(ao)) * 0.85 * ra) - 0.7 * ra)
+                            dc = min(dc, dp + (1.0 - step(0.0001, ra)) * 5.0)
+                        }
+                    }
+                }
+            }
+            // Exact ends: no cloud and all deck A at 0, all deck B at 1.
+            let g0 = (1.0 - min(t * 40.0, 1.0)) * 0.3
+            let g1 = max(t * 40.0 - 39.0, 0.0) * 4.0
+            let ds = dc + g0 + g1
+            let gr = clamp(length(vec2(dFdx(ds), dFdy(ds))), pq * 0.5, pq * 3.0)
+            let sm = clamp(0.5 - ds / (gr * 1.2), 0.0, 1.0)
+            // The grey rim and the inner arcs.
+            let rim = abs(ds) - 0.0034
+            let dd = min(rim, max(dl, ds))
+            let gl = clamp(length(vec2(dFdx(dd), dFdy(dd))), pq * 0.5, pq * 3.0)
+            let lm = clamp(0.5 - dd / (gl * 1.2), 0.0, 1.0) * step(dd, 1.0)
+            let bm = step(18.5, f)
+            let mut c = self.deck_a(uv).xyz.mix(self.deck_b(uv).xyz, bm)
+            c = c.mix(self.col_a.xyz, sm)
+            c = c.mix(self.col_b.xyz, lm)
+            return vec4(c, 1.0)
+        }
+    }
+}

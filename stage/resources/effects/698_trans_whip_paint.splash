@@ -1,0 +1,307 @@
+// WHIP PAINT: a dry brush whips the next picture onto the frame. A thin
+// flick of paint lights up near the top, grows into a curved stroke with
+// a fat ragged head, sweeps round to the left, comes down the left side
+// as a broad bow split by a slit, rolls through the bottom corner and runs
+// along the bottom. Then fat brush strokes shoot up and to the right one
+// after another, each its own width, bend and pace, and slide on; the
+// paint closes in from the upper right, its edge a few round-ended dark
+// fingers of the old picture, and they shrink back into the lower left
+// corner. Every edge has a grey rim; thin grey streaks run in the paint.
+// TURN mirrors and turns it: the left of the dial is as drawn, then
+// mirrored, upside down, and both.
+// BRISTLES is how many streaks and slits the brush leaves (0 = none).
+// GLOW is the strength of the soft grey glow along the rims.
+//
+// The paint shows deck B. The rims are the palette's colour B (mid grey),
+// the glow and the streaks colour C (light grey); colour A (white) is the paint's
+// light edge.
+//
+// PUSH pushes in on deck A as the fader runs (0 = it stays put; 1 = it
+// grows by half). SETTLE brings deck B in zoomed and settles it to its own
+// size by the end (0 = it comes in at its size; 1 = from 1.7 times). DIM
+// darkens deck A as the fader runs, to nearly black by the end (0 = it
+// keeps its light). The two on deck A are nothing at the A end of the
+// fader and the one on deck B is nothing at the B end, so both end frames
+// stay as they are.
+//
+// Pattern taught: a brush stroke as the trail of a moving head on a
+// curve given by a formula (an opening ellipse arc), sampled only over
+// the part that shows, so sixteen short segments draw it at any length;
+// each sample carries its own width, and the signed offset across the
+// nearest segment cuts the slit. The cover is read in coordinates turned
+// to the strokes' direction: strokes are uneven lanes with heads that run
+// along it, the closing paint a front that runs back across them, and the
+// old picture's last fingers capsules whose heads ride ahead of the front
+// and shrink. One distance to the paint gives the rim and the glow.
+{
+    name: "Whip Paint"
+    engine: "transition"
+    color_a: #xffffff
+    color_b: #x77777d
+    color_c: #xa9a9af
+    dials: [
+        {name: "TURN", bind: "p0", default: 0.0},
+        {name: "BRISTLES", bind: "p1", default: 0.6},
+        {name: "GLOW", bind: "p2", default: 0.6},
+        {name: "PUSH", bind: "p4", default: 0.0},
+        {name: "SETTLE", bind: "p5", default: 0.0},
+        {name: "DIM", bind: "p6", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        // PUSH and DIM: deck A read again from terms of their own, only
+        // while one of them is off its rest and the fader is between the
+        // ends, so the stock read below stands as it is and both end
+        // frames are the stock's.
+        deck_a: fn(uv: vec2) -> vec4 {
+            let ft = clamp(self.user.w, 0.0, 1.0)
+            if (self.user_b.x + self.user_b.z) * ft * (1.0 - ft) > 0.0 {
+                let w = (uv - vec2(0.5, 0.5)) / (1.0 + 0.5 * self.user_b.x * ft) + vec2(0.5, 0.5)
+                let s = self.tex0.sample(min(max(w, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+                return vec4(s.xyz * (1.0 - 0.85 * self.user_b.z * ft), s.w)
+            }
+            return self.tex0.sample(min(max(uv, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+        }
+        // SETTLE: deck B read the same way.
+        deck_b: fn(uv: vec2) -> vec4 {
+            let ft = clamp(self.user.w, 0.0, 1.0)
+            if self.user_b.y * ft * (1.0 - ft) > 0.0 {
+                let w = (uv - vec2(0.5, 0.5)) / (1.0 + 0.7 * self.user_b.y * (1.0 - ft) * (1.0 - ft)) + vec2(0.5, 0.5)
+                return self.tex1.sample(min(max(w, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+            }
+            return self.tex1.sample(min(max(uv, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+        }
+        h11: fn(x: float) -> float {
+            return fract(sin(x * 127.1 + 4.7) * 43758.5453)
+        }
+        // A tapered stroke from a (width wa) to b (width wb).
+        cone: fn(p: vec2, a: vec2, b: vec2, wa: float, wb: float) -> float {
+            let ba = b - a
+            let h = clamp(dot(p - a, ba) / max(dot(ba, ba), 0.000001), 0.0, 1.0)
+            return length(p - a - ba * h) - mix(wa, wb, h)
+        }
+        // The whip's path: an ellipse arc round a point left of the middle
+        // that opens as it goes, from the top right round the left side to
+        // the bottom. s is 0..1 (and on past 1).
+        wpath: fn(s: float, asp: float) -> vec2 {
+            let th = (0.0 - 0.95) - 3.9 * s
+            let rx = 0.28 + 0.3 * s
+            let ry = 0.28 + 0.36 * min(s, 0.55)
+            return vec2((0.53 + rx * cos(th) - 0.5) * asp, ry * sin(th) - 0.02)
+        }
+        // THE WHIP at drawing f: distance to its paint.
+        whip: fn(p: vec2, f: float, asp: float, br: float) -> float {
+            let sh = pow(clamp(f / 12.0, 0.0, 1.5), 0.75)
+            let ls = 0.05 + 0.6 * smoothstep(1.0, 8.0, f) - 0.35 * smoothstep(10.0, 14.0, f)
+            let st = max(sh - ls, 0.0)
+            let wh = (0.006 + 0.15 * pow(smoothstep(2.0, 11.0, f), 1.5)) * (1.0 - smoothstep(15.0, 19.0, f))
+            let mut d = 9.0
+            let mut a = self.wpath(st, asp)
+            for i in 1..17 {
+                let x1 = float(i) / 16.0
+                let s1 = st + (sh - st) * x1
+                let b = self.wpath(s1, asp)
+                let ba = b - a
+                let l2 = max(dot(ba, ba), 0.0000001)
+                let h = clamp(dot(p - a, ba) / l2, 0.0, 1.0)
+                let x = x1 - (1.0 - h) / 16.0
+                let sx = st + (sh - st) * x
+                // fat at the head, down to nothing at the tail, the head
+                // ragged
+                let nc = floor(sx * 31.0)
+                let nf = fract(sx * 31.0)
+                let rag = step(0.55, self.h11(nc)) * (0.25 + 0.5 * self.h11(nc + 0.5)) * nf
+                let wb = wh * 1.3 * pow(x, 1.1)
+                let w = wb * pow(clamp((1.0 - x) * 5.0, 0.0, 1.0), 0.3) * (1.0 - rag * smoothstep(0.4, 0.85, x))
+                let q = p - a - ba * h
+                let ov = (q.x * ba.y - q.y * ba.x) / sqrt(l2)
+                let mut dd = length(q) - w
+                // the head frays: strands across it end at their own places,
+                // each in a point
+                let ab = clamp(ov / max(wb, 0.0001) * 0.5 + 0.5, 0.0, 0.999) * 4.0
+                let bl = fract(ab)
+                let xe = 0.68 + 0.3 * self.h11(floor(ab) + 3.1)
+                dd = max(dd, (x - xe - 0.12 * (1.0 - abs(2.0 * bl - 1.0))) * (sh - st) * 1.75)
+                // a slit down the middle part, off its centre
+                let oc = w * (0.18 + 0.2 * sin(sx * 9.0 + 1.0))
+                let sw = w * 0.2 * br * smoothstep(0.15, 0.35, x) * (1.0 - smoothstep(0.8, 0.95, x)) * smoothstep(5.0, 8.0, f)
+                dd = max(dd, sw - abs(ov - oc))
+                let oc2 = 0.0 - w * (0.35 + 0.15 * sin(sx * 13.0))
+                let sw2 = w * 0.14 * br * smoothstep(0.45, 0.65, x) * smoothstep(6.0, 9.0, f)
+                dd = max(dd, sw2 - abs(ov - oc2))
+                d = min(d, dd + (1.0 - step(0.0001, w)) * 9.0)
+                a = b
+            }
+            return d
+        }
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            let asp = self.aspect()
+            let px = max(abs(dFdy(uv.y)), 0.00001)
+            let mut p = vec2((uv.x - 0.5) * asp, uv.y - 0.5)
+            let tn = floor(min(clamp(self.user.x, 0.0, 1.0) * 4.0, 3.99))
+            p = p * vec2(1.0 - 2.0 * (tn - 2.0 * floor(tn * 0.5)), 1.0 - 2.0 * floor(tn * 0.5))
+            let br = clamp(self.user.y, 0.0, 1.0)
+            let gl = clamp(self.user.z, 0.0, 1.0)
+            // the clock in drawings 0..29
+            let f = t * 29.0
+            let ex = vec2(0.5 * asp, 0.5)
+            let mut dp = 9.0
+            if f > 0.6 && f < 20.0 {
+                dp = self.whip(p, f, asp, br)
+            }
+            // the cover, turned to the strokes (up and to the right)
+            let dw = vec2(0.906, 0.0 - 0.423)
+            let nw = vec2(0.423, 0.906)
+            let sc = 0.5 * asp + 0.5
+            let u = dot(p, dw) / sc
+            let v = dot(p, nw) / sc
+            let mut sv = 9.0
+            let mut spl = 9.0
+            if f > 13.0 && f < 25.0 {
+                // from drawing 15 on the strokes fan out, each at its own
+                // angle and length, and tear along their length
+                let m = smoothstep(15.2, 16.5, f)
+                for i in 0..7 {
+                    let fi = float(i)
+                    let h1 = self.h11(fi + 0.3)
+                    let h2 = self.h11(fi + 7.1)
+                    let h3 = self.h11(fi + 13.9)
+                    let h5 = self.h11(fi + 29.3)
+                    let pv = 0.5 - fi * 0.27 + 0.13 * (h1 - 0.5)
+                    let de = m * (0.62 * fract(fi * 0.618 + 0.2) - 0.31)
+                    let ru = u + 1.15
+                    let rv = v - pv
+                    let mut uu = u
+                    let mut vv = v
+                    if m > 0.0 {
+                        uu = (0.0 - 1.15) + ru * cos(de) + rv * sin(de)
+                        vv = pv + rv * cos(de) - ru * sin(de)
+                    }
+                    let vc = 0.5 - fi * 0.27 + 0.13 * (h1 - 0.5) + 0.05 * sin(uu * 2.3 + h2 * 6.0) + 0.12 * (h2 - 0.5) * uu * uu + 0.22 * (h1 - 0.5) * uu
+                    let f0 = 12.8 + 0.75 * fi + 1.4 * h2
+                    let g = f - f0
+                    let mut uh = (0.0 - 1.1) + 0.55 * g * (0.8 + 0.4 * h3)
+                    let mut lm = 1.6 + 0.4 * h1
+                    if m > 0.0 {
+                        uh = (0.0 - 1.1) + 0.55 * g * (0.8 + 0.4 * h3) * mix(1.0, 0.6 + 0.8 * h5, m)
+                        lm = (1.6 + 0.4 * h1) * mix(1.0, 0.45 + 0.9 * h5, m)
+                    }
+                    let ut = uh - min(0.45 * max(g, 0.0), lm)
+                    let x = clamp((uu - ut) / max(uh - ut, 0.001), 0.0, 1.0)
+                    let nc = floor(uu * 8.0 + h1 * 5.0)
+                    let saw = step(0.68, self.h11(nc + fi * 3.0)) * smoothstep(0.45, 0.8, x) * fract(uu * 8.0 + h1 * 5.0) * (0.4 + 0.6 * self.h11(nc + 0.7))
+                    let wb = (0.06 + 0.09 * h3) * smoothstep(0.0, 2.5, g) * (1.0 - smoothstep(4.5, 7.0, g))
+                    let w = wb * pow(x, 0.6) * pow(clamp((1.0 - x) * 8.0, 0.0, 1.0), 0.5) * (1.0 - 0.55 * saw * x)
+                    let mut dd = max(abs(vv - vc) - w, max(ut - uu, uu - uh))
+                    // a frayed head: strands, each ending in a point at its
+                    // own place; torn, more strands reaching further back
+                    if m > 0.0 {
+                        let nb = 5.0
+                        let ab = clamp((vv - vc) / max(wb, 0.0001) * 0.5 + 0.5, 0.0, 0.999) * nb
+                        let bl = fract(ab)
+                        let xe = mix(0.62 + 0.3 * self.h11(floor(ab) * 7.0 + fi), 0.3 + 0.65 * self.h11(floor(ab) * 7.0 + fi + 0.5), m)
+                        dd = max(dd, (x - xe - 0.14 * (1.0 - abs(2.0 * bl - 1.0))) * (uh - ut))
+                        // the tears between the strands open toward the head
+                        let gw = 0.3 * m * smoothstep(xe - 0.45, xe, x)
+                        dd = max(dd, (gw - min(bl, 1.0 - bl)) * 2.0 * wb / nb)
+                    } else {
+                        let ab = clamp((vv - vc) / max(wb, 0.0001) * 0.5 + 0.5, 0.0, 0.999) * 3.0
+                        let bl = fract(ab)
+                        let xe = 0.62 + 0.3 * self.h11(floor(ab) * 7.0 + fi)
+                        dd = max(dd, (x - xe - 0.14 * (1.0 - abs(2.0 * bl - 1.0))) * (uh - ut))
+                    }
+                    // a dark sliver down part of it, off its centre
+                    let oc = wb * (0.25 * sin(uu * 3.0 + h2 * 9.0) - 0.1)
+                    let sw = wb * 0.16 * br * smoothstep(0.2, 0.4, x) * (1.0 - smoothstep(0.7 + 0.2 * h3, 0.95, x)) * step(0.3, h2)
+                    dd = max(dd, sw - abs(vv - vc - oc))
+                    sv = min(sv, dd + (1.0 - step(0.0001, w)) * 9.0)
+                    // hairline splinters flying off the head
+                    let hf = m * smoothstep(0.5, 2.0, g) * (1.0 - smoothstep(4.5, 6.5, g)) * br
+                    if hf > 0.0 {
+                    for k in 0..3 {
+                        let fk = float(k)
+                        let hk = self.h11(fi * 3.0 + fk + 51.0)
+                        let s0 = vec2(uh - 0.05 + 0.04 * g * hk, vc + wb * (fk - 1.0) * 0.8)
+                        let s1 = s0 + vec2(0.1 + 0.22 * hk, (hk - 0.5) * 0.06 + (fk - 1.0) * 0.03)
+                        spl = min(spl, self.cone(vec2(uu, vv), s0, s1, 0.0032 * hf, 0.0004))
+                    }
+                    }
+                }
+            }
+            dp = min(dp, sv * sc)
+            // the paint closes in from the upper right; the old picture's
+            // last fingers ride ahead of its front and shrink
+            let fr = 1.0 - 0.22 * (f - 17.0)
+            let mut fg = 9.0
+            if f > 16.0 {
+                // ragged lobes of their own size with frayed, spiky tips
+                for j in 0..7 {
+                    let fj = float(j)
+                    let h1 = self.h11(fj + 21.7)
+                    let h2 = self.h11(fj + 3.3)
+                    let h3 = self.h11(fj + 12.9)
+                    let vc = (0.0 - 0.6) + 0.18 * fj + 0.12 * (h1 - 0.5)
+                    let wf = (0.035 + 0.1 * h2) * (1.0 - smoothstep(25.5, 27.4, f + 0.6 * h1))
+                    let uh = fr + (0.12 + 0.45 * h1) * (1.0 - smoothstep(24.5, 27.4, f))
+                    let nc = floor(u * 15.0 + h2 * 7.0)
+                    let tooth = step(0.6, self.h11(nc + fj * 5.0)) * fract(u * 15.0 + h2 * 7.0) * (0.1 + 0.25 * self.h11(nc + 0.3))
+                    let wc = wf * (1.0 + 1.5 * clamp((uh - u) / max(uh - fr + 0.15, 0.05), 0.0, 1.0)) * (1.0 - tooth)
+                    let q = vec2(u - min(u, uh), v - vc)
+                    let mut dl = length(q) - wc
+                    for b in 0..3 {
+                        let fb = float(b)
+                        let hb = self.h11(fj * 3.0 + fb + 91.0)
+                        let o = vec2(uh - 0.4 * wf, vc + (fb - 1.0) * wf * 0.6)
+                        let tp = o + vec2(wf * (1.0 + 3.5 * hb), (fb - 1.0) * wf * 0.7 + (hb - 0.5) * wf)
+                        dl = min(dl, self.cone(vec2(u, v), o, tp, wf * 0.28, 0.0))
+                    }
+                    fg = min(fg, dl + (1.0 - step(0.0001, wf)) * 9.0)
+                }
+                // a few dark slivers left behind in the paint
+                for k in 0..5 {
+                    let fk = float(k)
+                    let h1 = self.h11(fk + 141.0)
+                    let h2 = self.h11(fk + 157.0)
+                    let sp = vec2((0.0 - 0.6) + 1.2 * h1, (0.0 - 0.5) + 1.0 * fract(h2 + fk * 0.37))
+                    let ws = (0.006 + 0.01 * h2) * step(fr + 0.12, sp.x) * (1.0 - smoothstep(22.5, 26.5, f + h1))
+                    let ls = 0.07 + 0.14 * h1
+                    let sa = sp - vec2(ls, 0.02 * (h2 - 0.5))
+                    let sb = sp + vec2(ls * 0.6, 0.03 * (h1 - 0.5))
+                    fg = min(fg, min(self.cone(vec2(u, v), sp, sa, ws, 0.0), self.cone(vec2(u, v), sp, sb, ws, 0.0)) + (1.0 - step(0.0001, ws)) * 9.0)
+                }
+                dp = min(dp, max(fr - u, 0.0 - fg) * sc)
+            }
+            // after the last drawing nothing of the old picture is left
+            dp = mix(dp, 0.0 - 1.0, step(27.5, f))
+            let aa = px * 1.2
+            let a0 = self.deck_a(uv).xyz
+            let b0 = self.deck_b(uv).xyz
+            let ins = clamp(0.5 - dp / aa, 0.0, 1.0)
+            let mut c = a0
+            // the grey glow and the grey rim on the old picture's side
+            let glow = exp(0.0 - max(dp, 0.0) / 0.018) * (0.25 + 0.6 * gl)
+            c = mix(c, self.col_c.xyz, clamp(glow, 0.0, 1.0) * 0.8)
+            c = mix(c, self.col_b.xyz, clamp(0.5 - (dp - 0.011) / aa, 0.0, 1.0))
+            // the paint: deck B with a light edge just inside the rim
+            let pc = mix(b0, self.col_a.xyz, clamp(0.5 - (0.0 - dp - 0.004) / aa, 0.0, 1.0) * 0.6)
+            c = mix(c, pc, ins)
+            // thin streaks in the paint, each its own length and tilt
+            let lc = vec2(floor(u / 0.3), floor(v / 0.014))
+            let hs = self.h11(lc.x * 13.1 + lc.y * 1.7)
+            let hl = self.h11(lc.x * 5.3 + lc.y * 3.9)
+            let uc = (lc.x + 0.5) * 0.3
+            let vl = (lc.y + 0.5) * 0.014 + (u - uc) * 0.05 * (hl - 0.5)
+            let ln = step(abs(u - uc), 0.06 + 0.1 * hl) * step(hs, 0.11 * br)
+            let sk = clamp(0.5 - (abs(v - vl) * sc - 0.0012) / aa, 0.0, 1.0) * ln
+            let live = 1.0 - smoothstep(24.0, 27.0, f)
+            c = mix(c, self.col_c.xyz, sk * ins * live * 0.55)
+            // the hairline splinters: paint with a soft grey glow, no rim
+            let hd = spl * sc
+            c = mix(c, self.col_c.xyz, clamp(exp(0.0 - max(hd, 0.0) / 0.006) * 0.35 * (1.0 - ins), 0.0, 1.0))
+            c = mix(c, pc, clamp(0.5 - hd / aa, 0.0, 1.0))
+            // exact ends
+            c = mix(c, a0, step(t, 0.0))
+            c = mix(c, b0, step(1.0, t))
+            return vec4(c, 1.0)
+        }
+    }
+}

@@ -1,0 +1,75 @@
+// LANTERN RINGS — the text wound round a stack of rings, two copies of the
+// line per ring, like a paper lantern made of letters. A wave runs round
+// every ring and each letter rides it: pushed out from the axis, lifted,
+// swollen and rolled by the same value. A slower wave bows the stack into
+// a dome, and alternate rings turn opposite ways.
+// Dials: SWAY (how hard the letters ride), DOME, TURN, GIRTH (how wide the
+// lantern stands), SPACING (the gap between the rings), LAMP (how warm the
+// light glows through the far side and behind the rings), BEAT (how hard
+// the beat pumps the wave and the light: 0 none, 1 full; a light touch by
+// default).
+fn shaped(s, slope) { sign(s) * (1.0 - pow(1.0 - min(abs(s), 1.0), slope)) }
+fn ring_wave(c) { sin(c * 0.62 - fract(beat * 0.125) * TAU) }
+Kinetic{
+    name: "Lantern Rings"
+    text: "TURNING LIGHTS"  case: @upper  font: @bold
+    size: 1.0  depth: 0.18  copies: 12
+    camera: {dist: 18.0 height: 3.2 fov: 44}
+    colors: {bg: #x07071a a: #xff7a3d b: #x39d7ff c: #xf4ecff}
+    dials: {sway: 0.5 dome: 0.5 turn: 0.5 girth: 0.5 spacing: 0.5 lamp: 0.5 beat_amt: 0.25}
+    post: [Glow{threshold: 1.0 strength: 0.55}]
+    glyph: fn(g, o) {
+        let r = max(width / TAU, size)
+        let c = floor(g.copy * 0.5)
+        let n = max(floor(g.copies * 0.5), 1.0)
+        let a0 = g.rest.x / r * 0.5 + wrap(g.copy, 2.0) * PI
+        let ph = a0 * 3.0 - fract(beat * 0.25) * TAU
+        let w = shaped(sin(ph), 1.6)
+        // Each ring rides its own band: the bottom ring the bass, the top
+        // the highs (an idle floor on the beat).
+        let lvl = band(0.05 + 0.85 * c / max(n - 1.0, 1.0))
+        let wk = knob(sway) * (0.7 + 0.6 * max(lvl, 0.35 + 0.25 * pulse * beat_amt))
+        let dir = 1.0 - 2.0 * wrap(c, 2.0)
+        let a = a0 + fract(beat * 0.0625 * knob(turn)) * TAU * dir + c * 0.23
+        // The ring sits at r, and every letter stands off it by 1.1 r more.
+        let sp = 1.0 + (spacing - 0.5) * 0.8
+        let rad = r * (2.1 * (girth + 0.5)) + knob(dome) * r * 0.5 * ring_wave(c) + w * size * 0.32 * wk
+        o.pos = vec3(sin(a) * rad, g.rest.y + (c - (n - 1.0) * 0.5) * size * (1.6 * sp) + w * size * 0.2 * wk, cos(a) * rad)
+        o.scale = vec3(1.0 + 0.22 * wk * shaped(sin(ph + wrap(c, 2.0) * PI), 1.6))
+        // Face out of the ring, rolled by the wave, pitched by the dome.
+        let dr = (ring_wave(c + 1.0) - ring_wave(c - 1.0)) * knob(dome) * r * 0.5
+        let tilt = vec3(sin(a), 0.0, cos(a)) * (cos(ph) * 0.22 * knob(sway)) - vec3(cos(a), 0.0, 0.0 - sin(a)) * atan2(dr, 2.0 * size * (1.6 * sp))
+        o.rot = quat_mul(qvec(tilt), qy(a))
+        o.attr = vec4(wrap(c, 3.0), lvl, 0.0, 0.0)
+    }
+    look: fn() -> vec4 {
+        let n = self.n()
+        let vd = self.vd()
+        let key = max(dot(n, normalize(vec3(0.3, 0.6, 0.75))), 0.0)
+        let mut sw = self.col_a.xyz
+        if self.attr.x > 0.5 { sw = self.col_b.xyz }
+        if self.attr.x > 1.5 { sw = self.col_c.xyz }
+        let facing = dot(n, vd)
+        let front = clamp(facing * 0.5 + 0.5, 0.0, 1.0)
+        // Paper lit from inside: letters on the far side of the lantern
+        // glow through warm; the near ones take the key, a soft rim and a
+        // sheen; every ring brightens with its band.
+        let lvl = self.attr.y
+        let through = (1.0 - front) * (0.25 + 0.35 * lvl) * (self.lamp() * self.lamp() * 4.0)
+        let sp = self.spec(n, vd, 30.0) * 0.35
+        let rim = pow(1.0 - clamp(abs(facing), 0.0, 1.0), 3.0) * 0.4
+        let mut base = sw * (0.25 + 0.75 * front) * (0.6 + 0.45 * key + 0.25 * lvl) + vec3(1.0, 0.8, 0.6) * through * 0.5 + (sw + vec3(0.3, 0.3, 0.3)) * rim * front + vec3(sp, sp, sp)
+        if self.face > 0.5 { base = sw.mix(self.col_bg.xyz, 0.7) * (0.7 + 0.6 * key) }
+        return vec4(self.fog(base * (1.0 + self.pulse * self.beat_amt() * 0.25), 0.02), 1.0)
+    }
+    // The lantern's own light: a warm column behind the rings, swelling
+    // with the level, over a deep blue night.
+    backdrop: fn() -> vec4 {
+        let p = (self.pos - vec2(0.5, 0.5)) * vec2(self.k_view.x / max(self.k_view.y, 1.0), 1.0)
+        let col = exp(0.0 - p.x * p.x * 22.0) * exp(0.0 - p.y * p.y * 3.0)
+        let halo = exp(0.0 - dot(p, p) * 4.0)
+        let lvl = 0.6 + 0.4 * self.audio_env.w
+        let rgb = self.col_bg.xyz * (1.0 + halo * 0.8) + self.col_a.xyz * col * (0.10 * (self.lamp() * self.lamp() * 4.0)) * lvl + self.col_b.xyz * halo * 0.03
+        return vec4(rgb, 1.0)
+    }
+}

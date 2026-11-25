@@ -1,0 +1,123 @@
+// Ported from https://github.com/gl-transitions/gl-transitions (transitions/DoomScreenTransition.glsl) by Zeh Fernando, MIT licence.
+// Original notice, kept as written: "Author: Zeh Fernando", "License:
+// MIT".
+//
+// DOOM SCREEN MELT — the 1993 screen wipe: deck A is cut into vertical
+// columns that slide down off the frame, each at its own speed, dripping
+// faster in the middle than at the sides, and deck B is there behind
+// them.
+//
+// BARS is the column count (the original's `bars`), 5..55 across the
+// knob, resting on 30 at mid-knob. AMPLITUDE is the original's `amplitude`,
+// how much faster the fastest columns run, 0..4, resting on 2 at mid-
+// knob. DRIP is the original's `dripScale`, how much the middle runs
+// ahead of the sides, 0..1, resting on 0.5. NOISE is the original's
+// speed noise, how much chance sets each column's speed, 0..0.4,
+// resting on its 0.1 at mid-knob. WAVE is the original's wave frequency,
+// 0 (every column at one speed but for the noise and the drip) to 1,
+// resting on its 0.5 at mid-knob. DIRECTION is the way the picture melts, four
+// flat steps: down (the original's), to the right, up and to the left.
+// SHADOW darkens deck B just past the melting edge, 0 none to 1 a deep
+// shade, as if deck A hung in front of it; it fades out toward the ends
+// of the throw.
+//
+// Port notes (the same in every gl-transitions port): GL's uv runs
+// bottom-up and ours top-down, so the hook works on a flipped y and the
+// gl_from / gl_to helpers flip it back when they sample; `progress` is
+// the fader `t`; the from/to textures are deck A and B. Every column
+// runs at least the full height by the end of the throw, so deck B is
+// whole at t = 1.
+//
+// The gl-transitions licence, which this port carries with it:
+//
+//   MIT License
+//
+//   Copyright (c) 2017-present gl-transitions contributors
+//
+//   Permission is hereby granted, free of charge, to any person obtaining
+//   a copy of this software and associated documentation files (the
+//   "Software"), to deal in the Software without restriction, including
+//   without limitation the rights to use, copy, modify, merge, publish,
+//   distribute, sublicense, and/or sell copies of the Software, and to
+//   permit persons to whom the Software is furnished to do so, subject to
+//   the following conditions:
+//
+//   The above copyright notice and this permission notice shall be
+//   included in all copies or substantial portions of the Software.
+//
+//   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+//   EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+//   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+//   NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+//   LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+//   OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+//   WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+{
+    name: "Doom Screen Melt"
+    engine: "transition"
+    dials: [
+        {name: "BARS", bind: "p0", default: 0.5},
+        {name: "AMPLITUDE", bind: "p1", default: 0.5},
+        {name: "DRIP", bind: "p2", default: 0.5},
+        {name: "NOISE", bind: "p4", default: 0.5},
+        {name: "WAVE", bind: "p5", default: 0.5},
+        {name: "DIRECTION", bind: "p6", default: 0.0},
+        {name: "SHADOW", bind: "p7", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        rand: fn(n: float) -> float {
+            return fract(modf(n * 67123.313, 12.0) * sin(n * 10.3) * cos(n))
+        }
+        wave: fn(n: float, bars: float) -> float {
+            let k = n * 0.5 * 0.1 * bars
+            return cos(k * 0.5) * cos(k * 0.13) * sin((k + 10.0) * 0.3) / 2.0 + 0.5
+        }
+        // The wave at frequency f (the stock's is 0.5); WAVE's.
+        wave_f: fn(n: float, bars: float, f: float) -> float {
+            let k = n * f * 0.1 * bars
+            return cos(k * 0.5) * cos(k * 0.13) * sin((k + 10.0) * 0.3) / 2.0 + 0.5
+        }
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            // NOISE, WAVE, DIRECTION and SHADOW: the melt worked out again from
+            // terms of its own, only while one of them is off its rest and
+            // the fader is between the ends, so the stock melt below stands
+            // as it is and both end frames are the stock's.
+            if (abs(self.user_b.x - 0.5) + abs(self.user_b.y - 0.5) + self.user_b.z + self.user_b.w) * t * (1.0 - t) > 0.0 {
+                let sp = vec2(uv.x, 1.0 - uv.y)
+                // DIRECTION: rows instead of columns for the sideways steps, and
+                // the fall axis flipped for right and up.
+                let sk = min(floor(self.user_b.z * 4.0), 3.0)
+                let srows = step(0.5, fract(sk * 0.5))
+                let sflip = step(0.5, sk) * step(sk, 2.5)
+                let sacross = mix(sp.x, sp.y, srows)
+                let sraw = mix(sp.y, sp.x, srows)
+                let sdown = mix(sraw, 1.0 - sraw, sflip)
+                let sbars = floor(mix(5.0, 55.0, self.user.x) + 0.5)
+                let sbar = floor(sacross * sbars)
+                let sdrip = sin(sbar / (sbars - 1.0) * 3.141592) * self.user.z
+                let spos = mix(self.wave_f(sbar, sbars, self.user_b.y), self.rand(sbar), 0.4 * self.user_b.x * self.user_b.x) + sdrip
+                let sphase = t * (1.0 + spos * self.user.y * 4.0)
+                let sedge = sdown + sphase - 1.0
+                if sedge < 0.0 {
+                    let sy = mix(sdown + sphase, 1.0 - sdown - sphase, sflip)
+                    return self.gl_from(mix(vec2(sacross, sy), vec2(sy, sacross), srows))
+                }
+                let sshade = 1.0 - self.user_b.w * 0.8 * min(t * (1.0 - t) * 8.0, 1.0) * (1.0 - smoothstep(0.0, 0.12, sedge))
+                let sb = self.deck_b(uv)
+                return vec4(sb.x * sshade, sb.y * sshade, sb.z * sshade, sb.w)
+            }
+            let p = vec2(uv.x, 1.0 - uv.y)
+            let bars = floor(mix(5.0, 55.0, self.user.x) + 0.5)
+            let amplitude = self.user.y * 4.0
+            let drip_scale = self.user.z
+            let bar = floor(p.x * bars)
+            let drip = sin(bar / (bars - 1.0) * 3.141592) * drip_scale
+            let pos = mix(self.wave(bar, bars), self.rand(bar), 0.1) + drip
+            let phase = t * (1.0 + pos * amplitude)
+            if phase + p.y < 1.0 {
+                return self.gl_from(vec2(p.x, p.y + phase))
+            }
+            return self.deck_b(uv)
+        }
+    }
+}

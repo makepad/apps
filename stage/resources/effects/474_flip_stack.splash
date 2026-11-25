@@ -1,0 +1,67 @@
+// FLIPS — words on cards, slabs, tiles and sheets that turn over, in one
+// of eight forms the FORM dial picks: FLIP STACK, a stacked lockup of
+// square drums that flip in a rolling cascade; SPIRAL BARS, a twisting
+// tower of square bars that swing half turns; CARD CASCADE, a column of
+// thick cards that turn over one after another; BEND FLIP, one thin sheet
+// that wrings and curls as it turns; HINGE FLAP, a flap board whose letter
+// cards tip and slap down in a ripple; BLOCK SPINE, spines of word blocks
+// spinning in a wrung twist; DOMINOES, a run of thin tiles tipping over
+// like falling dominoes; HOURGLASS, a wall of slabs that pinches into an
+// hourglass as it turns. Each form keeps its own words, font, picture and
+// grid (`forms:` below), and moves on its own clock; FORM cuts cleanly
+// between them.
+//
+// Dials: FORM (eight equal ranges: FLIP STACK, SPIRAL BARS, CARD CASCADE,
+// BEND FLIP, HINGE FLAP, BLOCK SPINE, DOMINOES, HOURGLASS), STAGGER (FLIP
+// STACK: the lag between rows; CARD CASCADE: how far apart the cards
+// turn), SWAY (CARD CASCADE: how far the stack sways; BEND FLIP: the
+// sheet's slow lean and drift; HINGE FLAP: how far the eye drifts round
+// the board), TWIST (SPIRAL BARS: degrees between bars; BEND FLIP: how far
+// the rows run apart; BLOCK SPINE: how deep the spine winds mid-phrase;
+// DOMINOES: how far each tile runs behind the next; HOURGLASS: how far the
+// slabs run apart, a ripple to a deep pinch), TURNS (FLIP STACK: a quarter
+// turn, a turn and a quarter, two and a quarter; HOURGLASS: the spin
+// between landings, a half turn, one and a half, two and a half), GAP
+// (FLIP STACK: the space between rows; BLOCK SPINE: between blocks;
+// HOURGLASS: between slabs), SPEED (SPIRAL BARS: how quickly a bar swings
+// its half turn; HINGE FLAP: how fast a card tips and falls), LEAN (SPIRAL
+// BARS: how far the tower leans; DOMINOES: how far the run turns away into
+// the frame), CRAWL (SPIRAL BARS: how fast the words run round), PACE
+// (CARD CASCADE and BLOCK SPINE: a turn every eight, four or two beats;
+// HINGE FLAP: a ripple every two beats, every beat, every half beat;
+// DOMINOES: a quarter turn every two beats, every beat, twice a beat),
+// BEND (BEND FLIP: how deep the sheet curls), WHIP (BEND FLIP: how often
+// the middle turn is a turn and a half), TOPPLE (DOMINOES: from a steady,
+// even roll to a hard domino tip and rest), BEAT (how hard the beat drives
+// the turns: 1 the full beat; lower, the turns come off the beat, each
+// card, drum, bar or letter at its own time, on a soft ease, so most of
+// the words stand still and read and nothing lands together on a beat; a
+// light touch by default. FLIP STACK: the drums flip one by one in a slow
+// cascade down the stack instead of two cascades landing on the bar;
+// SPIRAL BARS: the waves of half turns start off the bar on a softer
+// swing, the light no longer pulses on the beat; CARD CASCADE: the cascade
+// starts off the beat and spreads, each card turning softly; BEND FLIP and
+// HOURGLASS: the phrase runs a little ahead of the beat, so the edge-on
+// swap misses the downbeat; HINGE FLAP: each letter flips at its own time
+// on its own slower cycle, softly, without the slap, rebound or nod; BLOCK
+// SPINE: the spin stops pulsing on the beat and runs even; DOMINOES: the
+// tiles tip softly on a slower cycle off the beat, without the hard
+// landing and kick).
+//
+// Drawn by the kinetic kit `474_flip_stack` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "FLIPS"
+    engine: "kinetic"
+    kit: "474_flip_stack"
+    category: "generative"
+    seed: 437
+    text_source: "input"
+    case: "upper"
+    pick_beats: 8
+    color_bg: #x000000
+    color_a: #xffffff
+    color_b: #x5c5c5c
+    color_c: #xff0000
+}

@@ -32,9 +32,26 @@ clear-sky atmosphere engine (`engine/hdri`), the asset data model (`engine/asset
 model scripts (`engine/model_script`), the app shell (`libs/app_shell`), the explorer's motion
 kit (`libs/explore_kit`) and the studio registry (`libs/studio_api`).
 
-`story/libs/storyboard` is the storyboard: the 2D board where a person and the AI work out a video's
-story before the cut is made from it, written as plain Splash data and read with every byte range
-kept. It is the first part of Makepad Story to move here; Makepad Work's content model builds on it.
+## Story's engine
+
+Makepad Story, the video and deck editor, is moving here, starting with the engine it shares with
+Stage and Makepad Work:
+
+- **Motion** (`engine/motion`): motion graphics as Splash documents drawn on the GPU (kinetic type,
+  shapes and SVG draw-ons, shader backgrounds, charts, UI mockups, voice- and beat-synced animation),
+  with its authoring guide for people and AI models in `engine/motion/guide/`. Beside it: 3D scenes
+  (`engine/motion3d`), drawing (`engine/motion_draw`), the document fonts (`engine/fonts`), kinetic
+  type and its kits (`engine/kinetic_type`, `engine/kinetic_kits`, `engine/resources/kits`), the
+  rendering kit (`engine/render_kit`) and the content packs (`engine/content_packs`).
+- **Assets** (`engine/asset/{client,store,importer}`, `engine/model_build`, `engine/model_host`,
+  `engine/audio_media`): the asset library, its store and importers, and the model build service.
+- **Stage libraries** (`stage/libs/`): the VJ effects (`vj_fx`, with the effect documents in
+  `stage/resources/effects`), live video, the asset stream, audio waveforms, datamosh and Stage's UI
+  parts.
+- **Storyboards** (`story/libs/storyboard`): the 2D board where a person and the AI work out a
+  video's story before the cut is made from it, written as plain Splash data.
+
+Third-party work these crates use is credited in their `CREDITS.md` files.
 
 ## Building
 

@@ -1,0 +1,23 @@
+// ENDLESS KNOT — the console's TEXT field running for ever along a fat
+// knotted tube: the words repeat a dozen times along it and three times
+// round it, crawling forward without end while the knot turns slowly in
+// the frame, and the far loops sink into the dark behind the near ones.
+//
+// Drawn by the kinetic kit `382_endless_knot` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "Endless Knot"
+    engine: "kinetic"
+    kit: "382_endless_knot"
+    category: "generative"
+    seed: 49
+    text_source: "input"
+    text: "ENDLESS"
+    case: "upper"
+    loop_secs: 2.5
+    color_bg: #x000000
+    color_a: #xffffff
+    color_b: #x050505
+    color_c: #xffe9a8
+}

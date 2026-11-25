@@ -1,0 +1,138 @@
+// GOLDEN MEADOW — a meadow at three hours: late sun on the grass with gusts
+// travelling across the field, a bioluminescent night that flashes on the
+// kick, or a dark June night of fireflies pulled into sync by the music.
+// Dials: SYNC holds the fireflies' blink sync, SCENE picks the hour, GLOW scales the glow, HEIGHT
+// grows the grass short or tall, DENSITY thins or thickens the field, WIND stills or bends the blades,
+// DISTANCE brings the camera in close or pulls it back over the field.
+
+// SCENE walks three looks, each held flat for 0.032 either side of its stop:
+//   0    JUNE FIELD: dark grass under 900 fireflies; the blink phase is
+//        mix(own clock, beat phase, sync), and the sync snaps together at
+//        each bar start and dissolves back into chaos as the bar runs out.
+//   0.5  BIOLUME FIELD: denser, shorter near-black grass whose cyan glow
+//        rides the beat envelope, the bass and the kick.
+//   1    GOLDEN MEADOW (the stock look): nine thousand blades in late sun,
+//        gusts riding the energy and the kick, a tilt-shift band.
+// The field itself (seed, blade count, its size, height and clumping, how
+// many flies) follows SCENE through kernel bindings and is rebuilt at the
+// midpoints between stops; colours, wind, glow and the passes cross over
+// between them. Away from June Field the flies are dark (their body is 0,
+// so sprite, ground pool and the grass-tip flash add nothing) and only 8.
+//
+// The firefly engine draws all three: grass is two straight segments that
+// bend in the one wind field, lit here per vertex (key light and rim). The June and Biolume
+// colours are literals in the hook below; the document's colours are
+// Golden Meadow's, its ground (pass clear and fog) June Field's near-black.
+
+// Pattern: SYNC is the engine's own p0 lever (sync = base + p0): touching
+// it overrides the bar-swell binding with a held sync level. The engine
+// scales the flies' wander by 1 + p1, and SCENE is p1: June Field sits at 0,
+// where the wander is the engine's own.
+{
+    name: "Golden Meadow"
+    engine: "firefly"
+    category: "generative"
+    seed: "61 - 21 * step(0.25, p1) - 31 * step(0.75, p1)"
+
+    flies: "900 - 892 * step(0.25, p1)"
+    blades: "8000 + 3000 * step(0.25, p1) - 2000 * step(0.75, p1) + 12000 * (p5 - 0.5)"
+    area: "9.0 - step(0.25, p1) + step(0.75, p1)"
+    grass_height: "0.85 - 0.15 * step(0.25, p1) + 0.2 * step(0.75, p1) + 0.9 * (p4 - 0.5)"
+    clump: "0.6 + 0.1 * step(0.25, p1) - 0.15 * step(0.75, p1)"
+    fly_height: 1.8
+    fly_size: 0.11
+    sync: 0.18            // base: mostly chaos…
+    p0: "clamp(0.15 + 0.75 * env(bar), 0.0, 0.9)"  // …until the bar hits
+    blink_rate: 0.5
+    blink_sharp: 6.0
+    wander: 0.6
+    moon: 0.3
+
+    // The engine bends a blade by sway x 0.5 at its tip; the grass looks
+    // ask 2.8 times that for the arc they had.
+    sway: "(0.5 * (1.0 - clamp((p1 - 0.032) / 0.436, 0.0, 1.0)) + 1.4 * clamp((p1 - 0.032) / 0.436, 0.0, 1.0) * (1.0 - clamp((p1 - 0.532) / 0.436, 0.0, 1.0)) + 2.8 * (0.6 + 0.6 * energyn + kick * 0.4) * clamp((p1 - 0.532) / 0.436, 0.0, 1.0)) * (0.25 + 1.5*p6)"
+    sway_freq: "0.7 - 0.2 * clamp((p1 - 0.032) / 0.436, 0.0, 1.0) + 0.3 * clamp((p1 - 0.532) / 0.436, 0.0, 1.0)"
+    beat_pulse: "0.5 - 0.25 * clamp((p1 - 0.532) / 0.436, 0.0, 1.0)"
+    glow: "(1.1 * (1.0 - clamp((p1 - 0.032) / 0.436, 0.0, 1.0)) + (0.35 + env(phase) * 1.2 * (0.3 + 0.7 * bassn) + kick * 0.8) * clamp((p1 - 0.032) / 0.436, 0.0, 1.0) * (1.0 - clamp((p1 - 0.532) / 0.436, 0.0, 1.0)) + 1.15 * clamp((p1 - 0.532) / 0.436, 0.0, 1.0)) * (0.25 + 1.5*p2)"
+    // HEIGHT (p4) adds -0.45..+0.45 to every scene's grass height, DENSITY
+    // (p5) -6000..+6000 blades, WIND (p6) scales the sway 0.25..1.75, DISTANCE
+    // (p7) the camera distance 0.5..1.5; mid-knob is each scene as it was.
+    dials: [
+        {name: "SYNC", bind: "p0", default: 0.15},
+        {name: "SCENE", bind: "p1", default: 1.0},
+        {name: "GLOW", bind: "p2", default: 0.5},
+        {name: "HEIGHT", bind: "p4", default: 0.5},
+        {name: "DENSITY", bind: "p5", default: 0.5},
+        {name: "WIND", bind: "p6", default: 0.5},
+        {name: "DISTANCE", bind: "p7", default: 0.5}
+    ]
+
+    color_bg: #x040a06
+    color_a: #x7a5a18
+    color_b: #xffd75a
+    color_c: #xfff2cc
+
+    cam_orbit: "0.05 + 0.02 * clamp((p1 - 0.032) / 0.436, 0.0, 1.0) * (1.0 - clamp((p1 - 0.532) / 0.436, 0.0, 1.0))"
+    // The grass looks are framed as the grass kit framed them: nearer, and
+    // from higher up at the same downward angle.
+    cam_dist: "(9.45 * (1.0 - clamp((p1 - 0.032) / 0.436, 0.0, 1.0)) + (7.6 * (1.0 - clamp((p1 - 0.532) / 0.436, 0.0, 1.0)) + 8.55 * clamp((p1 - 0.532) / 0.436, 0.0, 1.0)) * clamp((p1 - 0.032) / 0.436, 0.0, 1.0)) * (0.5 + p7)"
+    cam_height: "1.4 * (1.0 - clamp((p1 - 0.032) / 0.436, 0.0, 1.0)) + (2.88 * (1.0 - clamp((p1 - 0.532) / 0.436, 0.0, 1.0)) + 3.06 * clamp((p1 - 0.532) / 0.436, 0.0, 1.0)) * clamp((p1 - 0.032) / 0.436, 0.0, 1.0)"
+    fog: "0.05 + 0.005 * clamp((p1 - 0.532) / 0.436, 0.0, 1.0)"
+
+    // The tilt band is 0.34 wide on Golden Meadow and 4 (the picture
+    // passes through) toward the night stops.
+    post: [
+        Glow{gate: 1 threshold: "0.35 - 0.05 * clamp((p1 - 0.032) / 0.436, 0.0, 1.0) + 0.25 * clamp((p1 - 0.532) / 0.436, 0.0, 1.0)" strength: "0.4 + 0.025 * clamp((p1 - 0.032) / 0.436, 0.0, 1.0) - 0.1375 * clamp((p1 - 0.532) / 0.436, 0.0, 1.0)" radius: 0.75}
+        TiltShift{focus: 0.55 width: "0.34 + 3.66 * (1.0 - clamp((p1 - 0.532) / 0.436, 0.0, 1.0))" levels: 2}
+    ]
+
+    // Inputs: blades (attr.y < 1.5) and flies (attr.y >= 2) share one hook.
+    shader: draw.DrawVjFxFirefly {
+        fx_color: fn(t: float, attr: vec4, content: vec4, cmix: float) -> vec4 {
+            let w1 = clamp((self.user.y - 0.032) / 0.436, 0.0, 1.0)
+            let w2 = clamp((self.user.y - 0.532) / 0.436, 0.0, 1.0)
+            if attr.y > 1.5 {
+                // A firefly, June Field's; dark away from it.
+                let mut body = #xaaff44.mix(#xf8ffd0, t * t).xyz
+                if cmix > 0.001 {
+                    body = mix(
+                        body,
+                        content.xyz * (0.75 + 0.85 * t),
+                        clamp(cmix * 1.6, 0.0, 1.0)
+                    )
+                }
+                return vec4(body * (1.0 - w1), 1.0)
+            }
+            // June Field's grass: dark, moonlit at the tips, breathing.
+            let base = #x0a2412.mix(#xaaff44, t * 0.7 + attr.z * 0.15)
+            let moon = self.shape.w * (0.25 + 0.75 * t)
+            let breath = 1.0 + self.time_beat.w * 0.18
+            let june = base.xyz * ((0.16 + moon) * breath * self.fog.y)
+            // The lit grass of Biolume Field and Golden Meadow: a hue
+            // between two colours, a pale tip, a beat flash, lit from a
+            // key light on the blade's side.
+            let ca = #x0a3344.mix(self.col_a, w2)
+            let cb = #x33ffcc.mix(self.col_b, w2)
+            let cc = #xaaffee.mix(self.col_c, w2)
+            let lit_base = ca.mix(cb, clamp(attr.z, 0.0, 1.0)).xyz
+                + cc.xyz * (clamp(t, 0.0, 1.0) * 0.35)
+                + cc.xyz * (self.time_beat.w * 0.5)
+            let facing = dot(self.geom.geom_normal, normalize(vec3(0.4, 0.8, 0.35)))
+            let light = 0.42 + 0.48 * abs(facing) + 0.22 * max(0.0 - facing, 0.0)
+            // The rim: blades seen edge-on glow in the pale colour.
+            let cam = self.draw_pass.camera_inv * vec4(0.0, 0.0, 0.0, 1.0)
+            let view_dir = normalize(cam.xyz / max(cam.w, 0.0001) - self.geom.geom_pos)
+            let rim = pow(1.0 - abs(dot(self.geom.geom_normal, view_dir)), 2.0)
+            let grass = lit_base * (light * self.fog.y) + cc.xyz * (rim * 0.55)
+            return vec4(mix(june, grass, w1), 1.0)
+        }
+
+        fx_sprite: fn(uv: vec2, tint: vec4) -> vec4 {
+            let d = length(uv - vec2(0.5, 0.5)) * 2.0
+            let core = 1.0 - smoothstep(0.0, 0.35, d)
+            let halo = 1.0 - smoothstep(0.08, 1.0, d)
+            let a = clamp(core + halo * 0.6, 0.0, 1.0)
+            return vec4(tint.xyz * a, 0.0)
+        }
+    }
+}

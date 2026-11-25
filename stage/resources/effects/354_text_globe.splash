@@ -1,0 +1,22 @@
+// TEXT GLOBE — the console's TEXT field printed in bands of latitude round
+// a tilted globe: each band runs the words round the world, alternate
+// bands the other way, the whole print turning once a bar and reversing
+// on every snare, while the globe punches toward the camera on the kick.
+//
+// Drawn by the kinetic kit `354_text_globe` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "Text Globe"
+    engine: "kinetic"
+    kit: "354_text_globe"
+    category: "generative"
+    seed: 21
+    text_source: "input"
+    text: "HELLO WORLD"
+    case: "upper"
+    color_bg: #x02040c
+    color_a: #x3ad0ff
+    color_b: #x08214a
+    color_c: #xe8fbff
+}

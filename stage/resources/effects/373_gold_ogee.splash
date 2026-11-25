@@ -1,0 +1,21 @@
+// GOLD OGEE — the song title cast in polished gold with a moulded S-curve
+// edge, the letters turning slowly while the camera circles them, and the
+// highlights flaring across every bevel on the beat.
+//
+// Drawn by the kinetic kit `373_gold_ogee` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "Gold Ogee"
+    engine: "kinetic"
+    kit: "373_gold_ogee"
+    category: "generative"
+    seed: 71
+    text_source: "title"
+    text: "GOLD"
+    case: "upper"
+    color_bg: #x0a0604
+    color_a: #xffb73d
+    color_b: #x3a230c
+    color_c: #xfff0c8
+}

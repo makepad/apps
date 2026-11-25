@@ -1,0 +1,48 @@
+// STACK TITLES II — one title stacked in rows of itself, built up, held
+// and taken down in one of ten forms the FORM dial picks: BLINDS, BLOOM,
+// PUSH UP, PULL BACK, SHEAR, BREACH, BREAKAWAY, GATHER, DIVE IN, GRADIENT.
+// Every form is an eight-beat title phrase (the build, a hold that moves
+// on the beat, the exit); a new text restarts the phrase at once from its
+// arrival. White and grey type on black, red used sparingly (a row, a
+// rail, a floor, blades).
+//
+// Dials: FORM (ten equal ranges: BLINDS, BLOOM, PUSH UP, PULL BACK, SHEAR,
+// BREACH, BREAKAWAY, GATHER, DIVE IN, GRADIENT); SPREAD (the space between
+// the rows, every form but BLOOM; GATHER the field's rows, GRADIENT low
+// tucks the rows behind each other); SWELL (the form's big move, every
+// form but BLOOM and GRADIENT: BLINDS how far the copies turn, PUSH UP how
+// much bigger each row is than the one above it, PULL BACK how huge the
+// word starts, SHEAR how far the staircase leans, BREACH how high the
+// letters leap and how big the ripples run, BREAKAWAY how hard the letters
+// break away, GATHER the drawstring: how far a row's ends trail its
+// middle, DIVE IN how big the word lands); LAG (the delay from row to row,
+// every form but GATHER; PUSH UP how late a word rises into its slot);
+// KICK (BLOOM how far the letters swell as the beat's ring passes, GATHER
+// the beat's echo while the line holds); LINES (BLOOM: how many rows); DIM
+// (GRADIENT: how dark the far rows run); BEAT (how hard the beat drives
+// the phrase: 0 glides with no hits on the beat, 1 the full beat; a light
+// touch by default; the build, hold and exit keep their timing: PUSH UP's
+// half-beat pushes and words rising, PULL BACK's steps and notches and
+// SHEAR's two steps standing up glide at the same pace toward 0, and the
+// hold's beat moves fade: BLINDS' tick, BLOOM's ring, PUSH UP's kick and
+// the floor's hits, SHEAR's nod and light, BREACH's bob, BREAKAWAY's
+// shade, GATHER's echo, DIVE IN's spring, thump and bracket kicks,
+// GRADIENT's light; KICK keeps its own range under it).
+//
+// Drawn by the kinetic kit `430_stack_titles_ii` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "STACK TITLES II"
+    engine: "kinetic"
+    kit: "430_stack_titles_ii"
+    category: "generative"
+    seed: 393
+    text_source: "input"
+    case: "upper"
+    pick_beats: 8
+    color_bg: #x000000
+    color_a: #xffffff
+    color_b: #x5a5a5a
+    color_c: #xff0000
+}

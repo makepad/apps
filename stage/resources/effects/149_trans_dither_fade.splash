@@ -1,0 +1,53 @@
+// DITHER FADE — a stippled crossfade: deck B pops in cell-by-cell through
+// a classic 4x4 ordered-dither (Bayer) threshold, instead of a smooth
+// gradient edge. The dither is a pure function of the PIXEL CELL and the
+// FADER POSITION — never a clock, so a parked fader holds one stable
+// stipple, not a flicker. SIZE sets the cell density, SOFT feathers each
+// cell's pop, FLIP reverses which cells go first.
+// After those three: GRAIN swaps the ordered pattern for a scattered one,
+// each cell's turn drawn from a hash of the cell (0 = the 4x4 Bayer
+// order). SWEEP runs the stipple across the frame from left to right, so
+// the pop travels as a dithered wipe (0 = all over at once). FLASH lights
+// each cell white as it pops, gone again at both ends (0 = none).
+{
+    name: "Dither Fade"
+    engine: "transition"
+    dials: [
+        {name: "SIZE", bind: "p0", default: 0.35},
+        {name: "SOFT", bind: "p1", default: 0.12},
+        {name: "FLIP", bind: "p2", default: 0.0},
+        {name: "GRAIN", bind: "p4", default: 0.0},
+        {name: "SWEEP", bind: "p5", default: 0.0},
+        {name: "FLASH", bind: "p6", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            let density = 24.0 + self.user.x * 120.0
+            let cx = floor(uv.x * density)
+            let cy = floor(uv.y * density / self.aspect())
+            let mut thr = bayer4(vec2(cx, cy))
+            thr = mix(thr, 1.0 - thr, step(0.5, self.user.z))
+            let soft = 0.005 + self.user.y * 0.2
+            let m = smoothstep(thr - soft, thr + soft, clamp(t, 0.0, 1.0))
+            let mut o = self.deck_a(uv).mix(self.deck_b(uv), m)
+            // GRAIN, SWEEP and FLASH: a second stipple, worked out only when
+            // one of them is up and from terms of its own, so the compiler
+            // leaves the stock fade above as it is. Every threshold stays on
+            // the Bayer ladder's span, 1/32 to 31/32, so both ends stay clean.
+            if self.user_b.x + self.user_b.y + self.user_b.z > 0.0 {
+                let tc = clamp(t, 0.0, 1.0)
+                let h = fract(sin(cx * 127.1 + cy * 311.7) * 43758.5453)
+                let rank = (thr * 16.0 - 0.5) / 15.0
+                let r2 = rank + (floor(h * 16.0) / 15.0 - rank) * self.user_b.x
+                let across = clamp((cx + 0.5) / density, 0.0, 1.0)
+                let r3 = r2 + ((r2 + 3.0 * across) * 0.25 - r2) * self.user_b.y
+                let thr2 = (0.5 + 15.0 * r3) / 16.0
+                let m2 = smoothstep(thr2 - soft, thr2 + soft, tc)
+                let flash = max(0.0, 1.0 - abs(tc - thr2) * 12.0) * 4.0 * tc * (1.0 - tc) * self.user_b.z
+                let c2 = self.deck_a(uv).xyz.mix(self.deck_b(uv).xyz, m2)
+                o = vec4(c2 + (vec3(1.0, 1.0, 1.0) - c2) * flash, 1.0)
+            }
+            return o
+        }
+    }
+}

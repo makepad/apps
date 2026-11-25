@@ -1,0 +1,300 @@
+// LIQUID SWIRL: cel-drawn liquid winds and sweeps in and opens on the
+// next picture. Glowing paint curls or sweeps over the frame, the next
+// picture follows inside it a few frames behind, and the walls of paint
+// left between them thin and snap into strings that pull back and go.
+// SHAPE picks the pattern (three stops across the dial):
+//  - left: a SPIRAL OUT, a two-armed curl unrolls from just left of the
+//    middle, turning and fattening until it fills the frame, the next
+//    picture curling out along the middle of its arms a few frames behind;
+//  - middle: a SPIRAL IN, two arms with round heads come in from opposite
+//    corners and wind in toward the middle, fattening, the next picture
+//    running in along the middle of each arm behind its head;
+//  - right: LOOPS, fat strokes drawn in from the edges (an S from the
+//    left, a looping curl from the bottom, a hook from the right), each
+//    carrying a core of the next picture that fattens until they meet.
+// FLIP picks one of four mirror images. SIZE scales the pattern. On a
+// portrait frame the pattern lies along the long side.
+//
+// After those three: GLOW is the glow round the paint's rims and along
+// the edges of the next picture: 0 none (flat cel edges), the resting
+// middle the stock look, 1 twice as bright and reaching further. LINES
+// thickens the scratched lines in the paint: 0 fine sparse lines, 1 dense
+// bright ones. INK draws a dark outline round every edge of the paint and
+// the next picture (0 = none). All three ease back to the stock look
+// toward both ends of the fader.
+//
+// The paint is the palette's colour A with fine scratched lines and a glow
+// in colour C round its rims and along the edges of the next picture.
+//
+// Pattern taught: an even (Archimedean) spiral, r = P times the turns,
+// measured by trying the few turns that pass a pixel, the drawn part a
+// range of turns (its head where the range ends); strokes along cubic
+// curves cut into twelve capsules, drawn in piece by piece.
+// The walls left at the end break where a smooth noise falls under a
+// rising level.
+{
+    name: "Liquid Swirl"
+    engine: "transition"
+    color_a: #x4cffff
+    color_c: #x00e648
+    dials: [
+        {name: "SHAPE", bind: "p0", default: 0.0},
+        {name: "FLIP", bind: "p1", default: 0.0},
+        {name: "SIZE", bind: "p2", default: 0.5},
+        {name: "GLOW", bind: "p4", default: 0.5},
+        {name: "LINES", bind: "p5", default: 0.0},
+        {name: "INK", bind: "p6", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        smin: fn(a: float, b: float, k: float) -> float {
+            let h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0)
+            return mix(b, a, h) - k * h * (1.0 - h)
+        }
+        // Smooth value noise, about one bump per unit.
+        vnoise: fn(p: vec2) -> float {
+            let i = floor(p)
+            let f = fract(p)
+            let w = f * f * (vec2(3.0, 3.0) - f * 2.0)
+            let a = hash12(i)
+            let b = hash12(i + vec2(1.0, 0.0))
+            let c = hash12(i + vec2(0.0, 1.0))
+            let d = hash12(i + vec2(1.0, 1.0))
+            return mix(mix(a, b, w.x), mix(c, d, w.x), w.y)
+        }
+        // The end of every pattern: the walls thin and snap into strings
+        // that pull back and shrink, patch by patch (deck B distance).
+        snap: fn(q: vec2, w: float, u: float, u0: float, sz: float) -> float {
+            let k = smoothstep(u0, 0.97, u)
+            let n = self.vnoise(q * 5.5 / sz + vec2(6.1, 2.4))
+            return min(w, (n - 1.15 * k) * 0.4 - 0.012 * k)
+        }
+        // An even (Archimedean) spiral of two arms round o: arm points for
+        // turns s from s0 to s1 (s = radius / P), width w; x the arm, y the
+        // core of the next picture (width wb, from sb0 to sb1).
+        arms2: fn(o: vec2, P: float, spin: float, s0: float, s1: float, w: float, sb0: float, sb1: float, wb: float) -> vec2 {
+            let r = length(o)
+            let th = atan2(o.y, o.x)
+            let mut dl = 9.0
+            let mut db = 9.0
+            for a in 0..2 {
+                let a0 = th + spin + 3.14159265 * float(a)
+                let base = a0 / 6.2831853 - floor(a0 / 6.2831853)
+                for n in 0..5 {
+                    let s = base + float(n)
+                    let sc = clamp(s, s0, s1)
+                    let ang = sc * 6.2831853 - spin - 3.14159265 * float(a)
+                    let pc = vec2(cos(ang), sin(ang)) * P * sc
+                    let ww = w * smoothstep(0.0, 0.5, sc) * (1.0 + 0.3 * step(s1 - 0.02, sc))
+                    dl = min(dl, length(o - pc) - ww)
+                    let sb = clamp(s, sb0, sb1)
+                    let ab = sb * 6.2831853 - spin - 3.14159265 * float(a)
+                    db = min(db, length(o - vec2(cos(ab), sin(ab)) * P * sb) - wb * smoothstep(0.0, 0.5, sb) + (1.0 - step(0.0001, wb)) * 9.0)
+                }
+            }
+            return vec2(dl, db)
+        }
+        // The same with the far end of each arm tapering to a round point
+        // (for arms that come in head first).
+        arms3: fn(o: vec2, P: float, spin: float, s0: float, s1: float, w: float, sb0: float, sb1: float, wb: float) -> vec2 {
+            let r = length(o)
+            let th = atan2(o.y, o.x)
+            let mut dl = 9.0
+            let mut db = 9.0
+            for a in 0..2 {
+                let a0 = th + spin + 3.14159265 * float(a)
+                let base = a0 / 6.2831853 - floor(a0 / 6.2831853)
+                for n in 0..5 {
+                    let s = base + float(n)
+                    let sc = clamp(s, s0, s1)
+                    let ang = sc * 6.2831853 - spin - 3.14159265 * float(a)
+                    let pc = vec2(cos(ang), sin(ang)) * P * sc
+                    let ww = w * smoothstep(0.0, 0.5, sc) * (0.25 + 0.75 * smoothstep(s1, s1 - 0.45, sc))
+                    dl = min(dl, length(o - pc) - ww)
+                    let sb = clamp(s, sb0, sb1)
+                    let ab = sb * 6.2831853 - spin - 3.14159265 * float(a)
+                    db = min(db, length(o - vec2(cos(ab), sin(ab)) * P * sb) - wb * smoothstep(0.0, 0.5, sb) * smoothstep(sb1, sb1 - 0.5, sb) + (1.0 - step(0.0001, wb)) * 9.0)
+                }
+            }
+            return vec2(dl, db)
+        }
+        // SPIRAL OUT: a two-armed curl unrolls from just left of the middle,
+        // turning and fattening, the next picture curling out along the
+        // middle of its arms a few frames behind.
+        coil: fn(q: vec2, u: float, sz: float) -> vec4 {
+            let o = (q - vec2(0.14, 0.0 - 0.05) * sz) / sz
+            let reach = 0.1 + 2.6 * pow(smoothstep(0.0, 0.85, u), 1.15)
+            let w = 0.02 + 0.045 * smoothstep(0.05, 0.6, u) + 0.12 * smoothstep(0.55, 0.85, u)
+            let wb = (w - 0.024) * smoothstep(0.22, 0.45, u) + 0.16 * smoothstep(0.42, 0.75, u)
+            let d = self.arms2(o, 0.5, 0.0 - 2.4 * u, 0.0, reach, w, 0.0, max(reach - 0.45, 0.0), wb)
+            let fill = 1.2 * pow(smoothstep(0.45, 0.97, u), 1.7)
+            return vec4((d.x - fill) * sz, self.snap(q, (d.y - fill * 0.9) * sz, u, 0.7, sz), 1.0, 9.0)
+        }
+        // SPIRAL IN: two arms with round heads come in from opposite corners
+        // and wind in toward the middle, fattening; the next picture runs in
+        // along the middle of each arm behind its head.
+        whirl: fn(q: vec2, u: float, sz: float, hx: float) -> vec4 {
+            let o = q / sz
+            let s1 = (hx + 0.3) / sz / 0.55
+            let hd = s1 - (s1 + 0.15) * pow(smoothstep(0.0, 0.7, u), 0.85)
+            let w = 0.04 + 0.08 * smoothstep(0.05, 0.5, u) + 0.04 * smoothstep(0.5, 0.85, u)
+            let hb = s1 - (s1 + 0.15) * pow(smoothstep(0.12, 0.82, u), 0.85)
+            let wb = (w - 0.03) * smoothstep(0.15, 0.4, u) + 0.06 * smoothstep(0.55, 0.8, u)
+            let ln = 0.4 + 0.5 * smoothstep(0.1, 0.6, u)
+            let d = self.arms3(o, 0.55, 0.0 - 1.2 * u, max(hd, 0.0), max(hd, 0.0) + ln, w, max(hb, 0.0), max(hb, 0.0) + ln - 0.25, wb)
+            let fill = 1.1 * pow(smoothstep(0.62, 0.97, u), 1.8)
+            return vec4((d.x - fill) * sz, self.snap(q, max(d.y - fill * 0.9, d.x - fill + 0.012) * sz, u, 0.72, sz), 1.0, 9.0)
+        }
+        // One fat stroke along a cubic curve, drawn in to share g of it, w
+        // wide; the next picture's core (wb) follows to share gb.
+        stroke3: fn(q: vec2, a: vec2, b: vec2, c: vec2, d: vec2, g: float, w: float, gb: float, wb: float) -> vec2 {
+            let mut dl = 9.0
+            let mut db = 9.0
+            let mut pa = a
+            for i in 0..12 {
+                let t = float(i + 1) / 12.0
+                let mt = 1.0 - t
+                let pb = a * (mt * mt * mt) + b * (3.0 * mt * mt * t) + c * (3.0 * mt * t * t) + d * (t * t * t)
+                let t0 = float(i) / 12.0
+                let ka = clamp((g - t0) * 12.0, 0.0, 1.0)
+                dl = min(dl, length(q - pa - (pb - pa) * clamp(dot(q - pa, pb - pa) / max(dot(pb - pa, pb - pa), 0.000001), 0.0, ka)) - w + (1.0 - step(0.0001, ka)) * 9.0)
+                let kb = clamp((gb - t0) * 12.0, 0.0, 1.0)
+                db = min(db, length(q - pa - (pb - pa) * clamp(dot(q - pa, pb - pa) / max(dot(pb - pa, pb - pa), 0.000001), 0.0, kb)) - wb + (1.0 - step(0.0001, kb * wb)) * 9.0)
+                pa = pb
+            }
+            return vec2(dl, db)
+        }
+        // LOOPS: three fat strokes drawn in from the edges, an S from the
+        // left, a looping curl from the bottom and a hook from the right,
+        // each carrying a core of the next picture that fattens until they
+        // meet.
+        waves: fn(q: vec2, u: float, sz: float, hx: float) -> vec4 {
+            let k = vec2(hx / 0.889, 1.0)
+            let g1 = smoothstep(0.0, 0.45, u)
+            let g2 = smoothstep(0.08, 0.5, u)
+            let g3 = smoothstep(0.16, 0.55, u)
+            let fat = 0.6 * pow(smoothstep(0.38, 0.82, u), 1.2)
+            let w = 0.085 * sz + fat
+            let wb = 0.05 * sz * smoothstep(0.1, 0.4, u) + fat * 1.02
+            let s1 = self.stroke3(q, vec2(0.0 - 1.0, 0.0 - 0.15) * k, vec2(0.0 - 0.2, 0.0 - 0.85) * k, vec2(0.0 - 0.45, 0.6) * k, vec2(0.3, 0.12) * k, g1, w, g1 - 0.25, wb)
+            let s2 = self.stroke3(q, vec2(0.15, 0.68) * k, vec2(0.95, 0.0 - 0.6) * k, vec2(0.0 - 0.35, 0.0 - 0.7) * k, vec2(0.45, 0.1) * k, g2, w * 0.9, g2 - 0.25, wb * 0.9)
+            let s3 = self.stroke3(q, vec2(1.02, 0.32) * k, vec2(0.3, 0.55) * k, vec2(0.0 - 0.05, 0.0 - 0.05) * k, vec2(0.55, 0.0 - 0.4) * k, g3, w * 0.85, g3 - 0.25, wb * 0.85)
+            let dl = min(min(s1.x, s2.x), s3.x)
+            let db = min(min(s1.y, s2.y), s3.y)
+            return vec4(dl, self.snap(q, db, u, 0.72, sz), 1.0, 9.0)
+        }
+        // Fine scratched lines in the paint, redrawn on every step.
+        hatch: fn(p: vec2, k: float, px: float) -> float {
+            let mut s = 0.0
+            for j in 0..3 {
+                let fj = float(j)
+                let ang = 0.3 + fj * 1.05 + (hash12(vec2(k, fj + 3.0)) - 0.5) * 0.5
+                let dir = vec2(cos(ang), sin(ang))
+                let a = (p.x * (0.0 - dir.y) + p.y * dir.x) / 0.0105
+                let li = floor(a)
+                let along = dot(p, dir) / 0.3 + hash12(vec2(li, fj + k * 1.7)) * 7.0
+                let on = step(0.83, hash12(vec2(li * 0.37 + floor(along) * 5.1, fj + k * 3.3)))
+                let dl = abs(fract(a) - 0.5) * 0.0105
+                s = max(s, on * clamp(1.0 - dl / (px * 0.8), 0.0, 1.0))
+            }
+            return s
+        }
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            let asp = self.aspect()
+            let px0 = max(abs(dFdy(uv.y)), 0.00001)
+            // In units of the short side, the long axis along x.
+            let tall = step(asp, 1.0)
+            let unit = mix(1.0, 1.0 / asp, tall)
+            let p0 = vec2((uv.x - 0.5) * asp, uv.y - 0.5) * unit
+            let pl = mix(p0, vec2(p0.y, p0.x), tall)
+            let hx = 0.5 * max(asp, 1.0 / asp)
+            // FLIP: the four mirror images.
+            let k = floor(clamp(self.user.y, 0.0, 1.0) * 3.0 + 0.5)
+            let fx = 1.0 - 2.0 * (step(0.5, k) - step(1.5, k) + step(2.5, k))
+            let fy = 1.0 - 2.0 * step(1.5, k)
+            let q = vec2(pl.x * fx, pl.y * fy)
+            let px = px0 * unit
+            let sz = mix(0.75, 1.25, clamp(self.user.z, 0.0, 1.0))
+            let shape = floor(clamp(self.user.x, 0.0, 1.0) * 2.0 + 0.5)
+            let mut r = vec4(9.0, 9.0, 1.0, 9.0)
+            if shape < 0.5 {
+                r = self.coil(q, t, sz)
+            } else if shape < 1.5 {
+                r = self.whirl(q, t, sz, hx)
+            } else {
+                r = self.waves(q, t, sz, hx)
+            }
+            return self.paint(uv, q, r, t, px)
+        }
+        // The look: paint with scratched lines and a glow at its rim over
+        // deck A; deck B opens over it with a soft glowing edge; paint
+        // thrown on top (r.w) shows over both.
+        paint: fn(uv: vec2, q: vec2, r: vec4, t: float, px: float) -> vec4 {
+            // GLOW, LINES and INK: the look worked out again from terms of
+            // its own, only while one of them is off its rest and the fader
+            // is between the ends, so the stock look below stands as it is
+            // and both end frames are the stock's. They ease back to rest
+            // toward the ends.
+            if (abs(self.user_b.x - 0.5) + self.user_b.y + self.user_b.z) * t * (1.0 - t) > 0.0 {
+                let en = clamp(min(t, 1.0 - t) * 25.0, 0.0, 1.0)
+                let gk = mix(1.0, self.user_b.x * 2.0, en)
+                let gr = mix(1.0, 0.3 + 1.4 * self.user_b.x, en)
+                let hk = 1.0 + 1.5 * self.user_b.y * en
+                let hd = 1.0 + 1.4 * self.user_b.y * en
+                let iw = 0.011 * self.user_b.z * en
+                let xl = r.x + (1.0 - min(t * 40.0, 1.0)) * 0.3
+                let xb = r.y + (1.0 - min(t * 40.0, 1.0)) * 0.3 - max(t * 40.0 - 39.0, 0.0) * 4.0
+                let xt = r.w + max(t * 40.0 - 38.0, 0.0) * 4.0
+                let wl = clamp(length(vec2(dFdx(xl), dFdy(xl))), px * 0.5, px * 3.0)
+                let wb = clamp(length(vec2(dFdx(xb), dFdy(xb))), px * 0.5, px * 3.0)
+                let wt = clamp(length(vec2(dFdx(xt), dFdy(xt))), px * 0.5, px * 3.0)
+                let ml = clamp(0.5 - xl / (wl * 1.2), 0.0, 1.0)
+                let mb = clamp(0.5 - xb / (wb * 1.2), 0.0, 1.0)
+                let mt = clamp(0.5 - xt / (wt * 1.2), 0.0, 1.0)
+                let rc = self.col_c.xyz
+                let ha = 0.45 * gk * exp(0.0 - max(xl, 0.0) / (0.014 * gr)) * r.z
+                let hb = 0.4 * gk * exp(0.0 - max(0.0 - xb, 0.0) / (0.009 * gr)) * ml
+                let ht = 0.45 * gk * exp(0.0 - max(xt, 0.0) / (0.012 * gr))
+                let sc = self.hatch(q * hd, floor(t * 20.0), px * hd)
+                let fl = self.col_a.xyz.mix(rc, min(0.4 * hk * sc, 1.0))
+                let da = self.deck_a(uv).xyz
+                let dk = self.deck_b(uv).xyz
+                let mut cc = (da + rc * ha).mix(fl, ml)
+                cc = cc.mix(dk + rc * hb, mb)
+                cc = (cc + rc * ht).mix(fl, mt)
+                // INK: a dark line along every edge that shows.
+                let il = clamp(1.0 - (abs(xl) - iw) / wl, 0.0, 1.0) * (1.0 - mb) * (1.0 - mt)
+                let ib = clamp(1.0 - (abs(xb) - iw) / wb, 0.0, 1.0) * (1.0 - mt)
+                let it = clamp(1.0 - (abs(xt) - iw) / wt, 0.0, 1.0)
+                cc = cc * (1.0 - 0.92 * max(max(il, ib), it) * step(0.0001, iw))
+                let lv = step(0.0001, t) * (1.0 - step(0.9999, t))
+                cc = da.mix(cc, lv)
+                return vec4(cc.mix(dk, step(0.9999, t)), 1.0)
+            }
+            // Exact ends: nothing at 0, all deck B at 1.
+            let dl = r.x + (1.0 - min(t * 40.0, 1.0)) * 0.3
+            let db = r.y + (1.0 - min(t * 40.0, 1.0)) * 0.3 - max(t * 40.0 - 39.0, 0.0) * 4.0
+            let al = clamp(length(vec2(dFdx(dl), dFdy(dl))), px * 0.5, px * 3.0)
+            let ab = clamp(length(vec2(dFdx(db), dFdy(db))), px * 0.5, px * 3.0)
+            // Paint on top is gone before the end.
+            let dt = r.w + max(t * 40.0 - 38.0, 0.0) * 4.0
+            let at = clamp(length(vec2(dFdx(dt), dFdy(dt))), px * 0.5, px * 3.0)
+            let liq = clamp(0.5 - dl / (al * 1.2), 0.0, 1.0)
+            let bm = clamp(0.5 - db / (ab * 1.2), 0.0, 1.0)
+            let top = clamp(0.5 - dt / (at * 1.2), 0.0, 1.0)
+            let live = step(0.0001, t) * (1.0 - step(0.9999, t))
+            let rim = self.col_c.xyz
+            let ga = 0.45 * exp(0.0 - max(dl, 0.0) / 0.014) * live * r.z
+            let gb = 0.4 * exp(0.0 - max(0.0 - db, 0.0) / 0.009) * liq * live
+            let gt = 0.45 * exp(0.0 - max(dt, 0.0) / 0.012) * live
+            let hat = self.hatch(q, floor(t * 20.0), px)
+            let fill = self.col_a.xyz.mix(rim, 0.4 * hat)
+            let a = self.deck_a(uv).xyz
+            let b = self.deck_b(uv).xyz
+            let mut c = (a + rim * ga).mix(fill, liq)
+            c = c.mix(b + rim * gb, bm)
+            c = (c + rim * gt).mix(fill, top)
+            c = a.mix(c, live)
+            return vec4(c.mix(b, step(0.9999, t)), 1.0)
+        }
+    }
+}

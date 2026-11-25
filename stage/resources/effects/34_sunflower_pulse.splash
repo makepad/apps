@@ -1,0 +1,64 @@
+// SUNFLOWER PULSE — a golden-angle floret spiral that breathes on the beat.
+// Dials: PUMP scales the beat pulse, FLARE lowers the bloom threshold, GLOW lifts the bloom strength,
+// FLORETS sets how many florets the flower has (600..4600), SPREAD tightens or widens the spiral,
+// SIZE shrinks or swells every floret, HAZE clears the air (left) or sinks the far side of the
+// flower into the dark (right).
+// Reacts to loudness and the kick.
+
+// Pattern: mode "phyllo" is pure placement math — the whole flower is one closed form in the vertex shader.
+{
+    name: "Sunflower Pulse"
+    engine: "particles"
+    category: "generative"
+    mode: "phyllo"
+    seed: 1
+
+    count: "floor(2600.5 + 4000.0*(p4 - 0.5))"
+    spread: "5.5 + 5.0*(p5 - 0.5)"
+    size: "0.16 * (0.25 + 1.5*p6)"
+
+    beat_pulse: "(0.25 + 0.6 * loud + 0.4 * kick) * (0.2 + 1.6*p0)"
+    dials: [
+        {name: "PUMP", bind: "p0", default: 0.5},
+        {name: "FLARE", bind: "p1", default: 0.5},
+        {name: "GLOW", bind: "p2", default: 0.5},
+        {name: "FLORETS", bind: "p4", default: 0.5},
+        {name: "SPREAD", bind: "p5", default: 0.5},
+        {name: "SIZE", bind: "p6", default: 0.5},
+        {name: "HAZE", bind: "p7", default: 0.5}
+    ]
+
+    color_bg: #x0a0704
+    color_a: #xffcc33
+    color_b: #xcc6a1a
+    color_c: #xfff2bb
+
+    cam_dist: 10.0
+    cam_height: 6.5
+    cam_orbit: 0.10
+    // HAZE (p7): the depth fade 0.003..0.12; mid-knob is the stock 0.02.
+    fog: "0.02 * pow(6.0, 2.0*p7 - 1.0)"
+
+    post: [
+        Glow{gate: 1 threshold: "clamp(0.45 - (p1-0.5)*0.6, 0.02, 0.95)" strength: "0.25 * (1.4 * (0.25 + 1.5*p2))" radius: 0.75}
+    ]
+
+    // Inputs: t = life 0..1, attr = (id, spawn phase, hue, rnd).
+    shader: draw.DrawVjFxParticles {
+        fx_color: fn(t: float, attr: vec4, normal: vec3, wpos: vec3) -> vec4 {
+            let base = self.col_a.mix(self.col_b, attr.z)
+            let hot = base.xyz + vec3(0.5, 0.4, 0.3) * pow(1.0 - t, 6.0)
+            let fade = (1.0 - t) * smoothstep(0.0, 0.08, t)
+            let boost = 0.85 + self.time_beat.w * 0.9
+            return vec4(hot * boost, fade)
+        }
+
+        fx_sprite: fn(uv: vec2, tint: vec4) -> vec4 {
+            let d = length(uv - vec2(0.5, 0.5)) * 2.0
+            let core = 1.0 - smoothstep(0.0, 0.5, d)
+            let halo = 1.0 - smoothstep(0.15, 1.0, d)
+            let a = clamp(core + halo * 0.5, 0.0, 1.0) * tint.w
+            return vec4(tint.x * a, tint.y * a, tint.z * a, 0.0)
+        }
+    }
+}

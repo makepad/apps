@@ -1,0 +1,205 @@
+// POSE CREST — a stacked slogan inside a rounded crest: every two beats
+// each line strikes a new pose picked from eight (straight, an arch, a
+// swell toward the ends, a V, a lean, a zig-zag, a ramp, a wave, steps)
+// and eases into it from the last, the letters sweeping across the line
+// and down the lines on a stagger; the crest's rounded frame grows and
+// shrinks to make room for the widest pose, its rim flashing on the beat
+// with a soft halo outside. Each line takes a swatch that steps round
+// the palette every pose.
+// Upgraded: enamel letters (key, fill, a crisp highlight on the bevel),
+// a top-lit panel inside the crest shaded toward its rim, and the rim
+// flash, halo and letter pump driven by the kick and bass.
+// Dials: MOTION (how long a pose takes), STAGGER (the sweep), FORM (how
+// far a pose bends), BORDER (how thick the crest's rim, a quarter to 1.75
+// times), MARGIN (how much room the crest leaves round the words, hugging
+// to twice), ROUNDING (how round the crest's corners, square to twice),
+// INNER (how bright the panel inside the crest, darker than the ground to
+// bright), AURA (the soft halo outside the rim, none to four times), BEAT
+// (how hard the beat drives the poses: 1 every line strikes its pose
+// together just after the beat; below it each letter strikes at its own
+// moment, the sweep spread evenly through the two beats and down the
+// lines on a soft ease, so a few letters move at a time and none on the
+// beat, the swatch drifting with the move and the crest gliding; at 0 no
+// pump or rim flash on the beat; a light touch by default).
+fn pose_pick(slot, line) { floor(hash1(wrap(slot, 512.0) * 3.71 + line * 1.37 + 0.3) * 8.999) }
+// Pose `sh` for a letter at u (-1..1 along its line): (dx, dy, roll, scale).
+fn pose_shape(sh, u, x, index, amt, half, size) {
+    let rr = half * 1.6 / amt
+    let a = x / rr
+    let s = 1.0 - 2.0 * wrap(floor(index + 0.5), 2.0)
+    let w = sin(u * PI)
+    if sh < 0.5 { vec4(0.0, 0.0, 0.0, 1.0) }
+    elif sh < 1.5 { vec4(rr * sin(a) - x, 0.0 - rr * (1.0 - cos(a)) + size * 0.4 * amt, 0.0 - a, 1.0) }
+    elif sh < 2.5 { vec4(0.0, 0.0, 0.0, 1.0 + (abs(u) - 0.45) * 0.7 * amt) }
+    elif sh < 3.5 { vec4(0.0, 0.0 - abs(u) * size * 0.25 * amt, 0.0 - u * 0.55 * amt, 1.0) }
+    elif sh < 4.5 { vec4(u * size * 0.2 * amt, 0.0, 0.0 - 0.3 * amt, 1.0) }
+    elif sh < 5.5 { vec4(0.0, s * size * 0.28 * amt, s * 0.22 * amt, 1.0) }
+    elif sh < 6.5 { vec4(0.0, u * size * 0.7 * amt, 0.0, 1.0) }
+    elif sh < 7.5 { vec4(0.0, w * size * 0.4 * amt, 0.0 - cos(u * PI) * 0.35 * amt, 1.0) }
+    else { vec4(0.0, (floor((u + 1.0) * 2.0 - 0.001) - 1.5) * size * 0.28 * amt, 0.0, 1.0) }
+}
+Kinetic{
+    name: "Pose Crest"
+    text: "MAKE SOME NOISE"  case: @upper  font: @bold
+    size: 1.0  depth: 0.28  bevel: 0.03
+    wrap: 4.8  line_gap: 1.0
+    camera: {dist: 13.0 height: 0.0 fov: 40}
+    colors: {bg: #x0e0b16 a: #xff5e5b b: #x32d3a8 c: #xfff2d6}
+    dials: {motion: 0.5 stagger: 0.5 form: 0.5 border: 0.5 margin: 0.5 rounding: 0.5 inner: 0.5 aura: 0.5 beat_amt: 0.25}
+    post: [Glow{threshold: 1.0 strength: 0.3}]
+    glyph: fn(g, o) {
+        let half = max(width * 0.5, 0.5)
+        let u = clamp(g.rest.x / half, -1.0, 1.0)
+        let lines = max(g.lines, 1.0)
+        // BEAT takes the poses off the beat: below full BEAT each letter
+        // runs its own two beats, lagged by its place in reading order
+        // (along the line, then down the lines), the letters spread evenly
+        // over them, and strikes at their start on a soft ease, so the
+        // sweep runs on through the block at an even pace, a few letters
+        // moving at a time.
+        let calm = 1.0 - beat_amt
+        let bl = beat - (g.index + 0.5) / max(g.count, 1.0) * 2.0 * calm
+        let slot = floor(bl * 0.5)
+        let bt = fract(bl * 0.5) * 2.0
+        let stag = 0.5 * knob(stagger)
+        let delay = ((u * 0.5 + 0.5) * stag * 0.6 + g.line / lines * stag * 0.5) * beat_amt
+        let l = clamp((bt - delay) / max(0.7 * knob(motion), 0.05), 0.0, 1.0)
+        let e = snap(l, 4.0) * beat_amt + l * l * (3.0 - 2.0 * l) * calm
+        let amt = knob(form)
+        let a = pose_shape(pose_pick(slot - 1.0, g.line), u, g.rest.x, g.index, amt, half, size)
+        let b = pose_shape(pose_pick(slot, g.line), u, g.rest.x, g.index, amt, half, size)
+        let p = mix(a, b, e)
+        o.pos = o.pos + vec3(p.x, p.y, 0.0)
+        o.rot = qz(p.z)
+        o.scale = vec3(p.w * (1.0 + pulse * 0.03 * beat_amt + bass * 0.03))
+        // The swatch steps every pose (below full BEAT it drifts from the
+        // last one over the letter's move instead).
+        o.attr = vec4(wrap(g.line + slot, 5.0), wrap(g.line + slot + 4.0, 5.0), (1.0 - e) * calm, 0.0)
+    }
+    swatch: fn(j: float) -> vec3 {
+        if j > 3.5 {
+            return vec3(0.95, 0.45, 0.95)
+        }
+        if j > 2.5 {
+            return vec3(0.5, 0.6, 1.0)
+        }
+        if j > 1.5 {
+            return vec3(1.0, 0.8, 0.25)
+        }
+        if j > 0.5 {
+            return self.col_b.xyz
+        }
+        return self.col_a.xyz
+    }
+    // Enamel letters: a key and a cool fill, a crisp highlight on the
+    // bevel, the sides a deep shade of the swatch.
+    look: fn() -> vec4 {
+        let nn = self.n()
+        let vd = self.vd()
+        let kd = normalize(vec3(0.3, 0.55, 0.78))
+        let key = max(dot(nn, kd), 0.0)
+        let fill = max(dot(nn, normalize(vec3(-0.6, -0.3, 0.6))), 0.0)
+        let spec = pow(max(dot(nn, normalize(kd + vd)), 0.0), 42.0)
+        let sw = self.swatch(floor(self.attr.x + 0.5)).mix(self.swatch(floor(self.attr.y + 0.5)), self.attr.z)
+        let mut base = sw * (0.72 + 0.4 * key + 0.1 * fill)
+        if self.face > 0.5 {
+            base = sw * 0.3 * (0.5 + 0.8 * key + 0.3 * fill)
+        }
+        if self.face > 2.5 {
+            base = self.col_c.xyz * (0.6 + 0.5 * key) + vec3(1.0, 1.0, 1.0) * spec * 0.6
+        }
+        return vec4(base + vec3(1.0, 1.0, 1.0) * spec * 0.2, 1.0)
+    }
+    // THE CREST: a rounded frame round the block, grown by the widest
+    // reach of the poses (sideways by any line, up by the top line's, down
+    // by the bottom line's), easing with them (below full BEAT gliding
+    // through the sweep at an even pace); its rim flashes on the beat
+    // with a soft halo outside. The backdrop has no helpers, so the pose
+    // picks are written out here.
+    backdrop: fn() -> vec4 {
+        // This pixel on the text plane (z = 0).
+        let p = self.text_plane()
+        let tw = self.k_misc.z
+        let th = self.k_misc.w
+        let lines = clamp(floor((th - 1.0) / 1.25 + 1.5), 1.0, 6.0)
+        let ba = self.beat_amt()
+        let slot0 = floor(self.beat * 0.5)
+        let bt = fract(self.beat * 0.5) * 2.0
+        // The frame's progress through this pose: eased just after the
+        // beat at full BEAT, an even glide centred on the letters' sweep
+        // below it (it may run into the pose before or after).
+        let x = clamp((bt - 0.2) / max(0.7 * (0.2 + 1.6 * clamp(self.p.x, 0.0, 1.0)), 0.05), 0.0, 1.0)
+        let rel = x * x * (3.0 - 2.0 * x) * ba + (bt * 0.5 - 0.175) * (1.0 - ba)
+        let ds = floor(rel) * (1.0 - step(1.0, ba))
+        let slot = slot0 + ds
+        let fx = rel - ds
+        let amt = 0.2 + 1.6 * clamp(self.p.z, 0.0, 1.0)
+        let mut ra = vec3(0.0, 0.0, 0.0)
+        let mut rb = vec3(0.0, 0.0, 0.0)
+        let mut i = 0.0
+        loop {
+            if i > lines - 0.5 {
+                break
+            }
+            let top = 1.0 - step(0.5, i)
+            let bot = step(lines - 1.5, i)
+            let mut s2 = 0.0
+            loop {
+                if s2 > 1.5 {
+                    break
+                }
+                let sh = floor(fract(sin((modf(slot - 1.0 + s2, 512.0) * 3.71 + i * 1.37 + 0.3) * 12.9898) * 43758.5453) * 8.999)
+                let mut r = vec3(0.0, 0.0, 0.0)
+                if sh > 0.5 {
+                    r = vec3(-0.2, 0.4, 1.0)
+                }
+                if sh > 1.5 {
+                    r = vec3(0.3, 0.25, 0.25)
+                }
+                if sh > 2.5 {
+                    r = vec3(0.3, 0.3, 0.4)
+                }
+                if sh > 3.5 {
+                    r = vec3(0.4, 0.1, 0.1)
+                }
+                if sh > 4.5 {
+                    r = vec3(0.1, 0.35, 0.35)
+                }
+                if sh > 5.5 {
+                    r = vec3(0.0, 0.7, 0.7)
+                }
+                if sh > 6.5 {
+                    r = vec3(0.1, 0.45, 0.45)
+                }
+                if sh > 7.5 {
+                    r = vec3(0.0, 0.45, 0.45)
+                }
+                r = r * amt
+                if s2 < 0.5 {
+                    ra = vec3(max(ra.x, r.x), max(ra.y, r.y * top), max(ra.z, r.z * bot))
+                } else {
+                    rb = vec3(max(rb.x, r.x), max(rb.y, r.y * top), max(rb.z, r.z * bot))
+                }
+                s2 = s2 + 1.0
+            }
+            i = i + 1.0
+        }
+        let r = ra.mix(rb, fx)
+        let hx = tw * 0.5 + 0.7 * (2.0 * self.p_b.x) + r.x
+        let top = th * 0.5 + 0.6 * (2.0 * self.p_b.x) + r.y
+        let bot = th * 0.5 + 0.6 * (2.0 * self.p_b.x) + r.z
+        let d = sd_round_box(vec2(p.x, p.y - (top - bot) * 0.5), vec2(hx, (top + bot) * 0.5), 0.9 * (2.0 * self.p_b.y))
+        let kick = max(self.audio_hit.x, self.pulse * ba)
+        let rw = 0.06 * (0.25 + 1.5 * self.p.w) * (1.0 + kick * 0.8)
+        let ring = 1.0 - smoothstep(rw, rw + 0.03, abs(d))
+        let inside = 1.0 - smoothstep(0.0, 0.03, d)
+        let halo = exp(0.0 - max(d, 0.0) / 0.35) * 0.25 * (0.6 + kick) * (4.0 * self.p_b.w * self.p_b.w)
+        let bg = self.col_bg.xyz
+        // Inside: a panel lit from the top, a soft shade toward its rim.
+        let panel = (bg * (1.75 + (self.p_b.z - 0.5) * 3.0) + self.col_c.xyz * 0.035) * (1.08 - 0.16 * smoothstep(-2.0, 2.0, 0.0 - p.y)) * (0.88 + 0.12 * smoothstep(-0.9, -0.1, d))
+        let mut rgb = bg.mix(panel, inside)
+        rgb = rgb + self.col_c.xyz * halo * (1.0 - inside) * 0.4
+        rgb = rgb.mix(self.col_c.xyz, ring)
+        return vec4(rgb, 1.0)
+    }
+}

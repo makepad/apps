@@ -1,0 +1,65 @@
+// TILE — the frame repeats across a grid, zoomed and scrolling; a video
+// wall built from one source.
+//
+// Dials, in knob order: COUNT, two tiles across up to eight; ZOOM, the
+// tiles enlarged (right) or shrunk (left); SHIFT, how fast the wall
+// scrolls; ANGLE, the wall turned either way about the frame centre;
+// DEPTH, the wall laid back like a floor, receding to the top (right) or
+// to the bottom (left); STAGGER, the rows of tiles slid sideways into a
+// brick bond (right) or a stepped rake, each row a third of a tile on
+// from the one above (left); WAVE, the rows swaying
+// sideways in a wave that travels once per bar, its sign flipping the
+// wave. ANGLE, DEPTH, STAGGER and WAVE are off at their centre.
+{
+    name: "Tile"
+    engine: "screen"
+    category: "transform"
+    input0: "test"
+
+    dials: [
+        {name: "COUNT", bind: "p0", default: 0.5},
+        {name: "ZOOM", bind: "p1", default: 0.5},
+        {name: "SHIFT", bind: "p2", default: 0.5},
+        {name: "ANGLE", bind: "p4", default: 0.5},
+        {name: "DEPTH", bind: "p5", default: 0.5},
+        {name: "STAGGER", bind: "p6", default: 0.5},
+        {name: "WAVE", bind: "p7", default: 0.5}
+    ]
+
+    post: [
+        Glow{gate: 1 threshold: 0.6 strength: 0.2625 radius: 0.5}
+    ]
+
+    shader: draw.DrawVjFxScreen {
+        fx_color: fn(uv: vec2, content: vec4, cmix: float) -> vec4 {
+            let reps = mix(1.0, 7.0, self.user.x) + 1.0
+            let zoom = 0.2 + 1.6 * self.user.y
+            let shift = modf(self.time_beat.x * 0.06 * (0.2 + 1.6 * self.user.z), 5.0)
+            // ANGLE turns, DEPTH divides by a perspective that grows down
+            // the frame, WAVE sways the rows; each adds a uv correction
+            // that is exactly 0 at rest.
+            // The turn runs in square pixels (x scaled by the frame aspect).
+            let c = uv - vec2(0.5, 0.5)
+            let ta = (self.user_b.x - 0.5) * 1.2
+            let cs = cos(ta)
+            let sn = sin(ta)
+            let asp = max(self.rm.x, 0.01)
+            let ca = vec2(c.x * asp, c.y)
+            let rot = vec2((ca.x * cs - ca.y * sn - ca.x) / asp, ca.x * sn + ca.y * cs - ca.y)
+            let persp = c * (1.0 / (1.0 + (self.user_b.y - 0.5) * 1.6 * c.y) - 1.0)
+            let wave = vec2(sin(uv.y * 12.0 - self.sig.x * 6.2831853) * (self.user_b.w - 0.5) * 0.1, 0.0)
+            let p = uv + (rot + persp + wave)
+            let tp = p * reps / zoom + vec2(shift, shift * 0.6)
+            // STAGGER, right of centre: odd and even tile rows slide apart
+            // into a half-tile brick bond; left of centre: each row steps a
+            // third of a tile on from the one above, a three-row rake (the
+            // scroll wraps three rows at a time, so the rake never jumps).
+            let row = floor(tp.y)
+            let brick = max(self.user_b.z - 0.5, 0.0) * 0.5 * (2.0 * (row - 2.0 * floor(row * 0.5)) - 1.0)
+            let rake = max(0.5 - self.user_b.z, 0.0) * 0.6666667 * (row - 3.0 * floor(row / 3.0))
+            let w = fract(tp + vec2(brick + rake, 0.0))
+            let tex = self.tex0.sample(w)
+            return vec4(tex.xyz, 1.0)
+        }
+    }
+}

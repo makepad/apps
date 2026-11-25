@@ -1,0 +1,135 @@
+// JEWEL MANDALA — an endless zoom through a mandala of eight-point stars.
+// The plane is mapped to log-polar coordinates, where a ring of tiles
+// scaled by a constant factor is just the next row, so a square tiling
+// there becomes a mandala whose rings shrink toward the centre forever,
+// and a zoom is just a scroll. The zoom advances one ring per beat, eased
+// onto the kick. Every star is one cell of the spectrogram: angle is
+// frequency (mirrored, so the mandala stays symmetric), radius is time, so
+// the jewels light up in the shape of the last few seconds of sound. On
+// each downbeat the rows shear into a new spiral (0, 1 or 2 arms per
+// wedge), a cut to a new figure without a blink.
+//
+// Pattern taught: the conformal (log-polar) map. (log r, angle) * n/tau
+// turns rings into rows and zoom into translation, and keeps squares
+// square, so any flat tiling becomes a mandala for free.
+//
+// THE DIALS: ZOOM sets how far each beat dives into the mandala, TILES how
+// many stars fill a ring, SPARK how hot the jewels' cores burn when the
+// sound lights them. FRINGE splits the colours toward the edges from clean
+// (0) to wide (1), LIGHT dims (0) or lifts (1) the whole mandala, EYE
+// shrinks the lamp at the centre to a point (0) or opens it wide (1), GRID
+// draws the lattice the stars sit on as faint hairlines (0) or broad
+// glowing seams (1).
+{
+    name: "Jewel Mandala"
+    engine: "screen"
+    category: "generative"
+    seed: 16
+
+    beat_pulse: 0.8
+    glow: "pow(2.0, 2.0*p5 - 1.0)"
+
+    dials: [
+        {name: "ZOOM", bind: "p0", default: 0.5},
+        {name: "TILES", bind: "p1", default: 0.5},
+        {name: "SPARK", bind: "p2", default: 0.5},
+        {name: "FRINGE", bind: "p4", default: 0.5},
+        {name: "LIGHT", bind: "p5", default: 0.5},
+        {name: "EYE", bind: "p6", default: 0.5},
+        {name: "GRID", bind: "p7", default: 0.5}
+    ]
+
+    color_bg: #x030208
+    color_a: #x21e3ff
+    color_b: #xff2fa0
+    color_c: #xffe9b0
+
+    // The graph's post after the legacy stages' glow: a lens finish: a hair of chromatic fringe toward the edges, the corners fall off.
+    post: [
+        Aberration{amount: "1.5 + (p4 - 0.5)*3.0"}
+        Vignette{amount: 0.35}
+        Grain{amount: 0.02}
+        Glow{gate: 1 threshold: 0.45 strength: 0.3 radius: 1}
+    ]
+
+    shader: draw.DrawVjFxScreen {
+        fx_color: fn(uv: vec2, content: vec4, cmix: float) -> vec4 {
+            let px = max(abs(dFdy(uv.y)), 0.00001)
+            let aspect = px / max(abs(dFdx(uv.x)), 0.00001)
+            let p = vec2((uv.x - 0.5) * aspect, uv.y - 0.5)
+            let tau = 6.2831853
+
+            let beat = self.time_beat.y
+            let ph = self.time_beat.z
+            let pulse = self.time_beat.w
+            let bass = max(self.audio_norm.x, self.audio_hit.x)  // auto-gained bass + kick onset (shared signals)
+            let zoomk = clamp(self.user.x, 0.0, 1.0) * 2.0
+            let n = floor(10.0 + 12.0 * clamp(self.user.y, 0.0, 1.0)) * 2.0
+            let sparkk = clamp(self.user.z, 0.0, 1.0) * 2.0
+
+            let r = max(length(p), 0.0001)
+            let a01 = atan2(p.y, p.x) / tau + 0.5
+
+            // Downbeat cut: a new spiral shear per bar (whole tiles per
+            // turn, so the seam at angle 0 always closes).
+            let bar_i = floor(beat / 4.0 + 0.001)
+            let bar_ph = fract(beat / 4.0 + 0.001)
+            let h = fract(sin(bar_i * 23.17 + 9.0) * 43758.5453)
+            let shear = (floor(h * 3.0) - 1.0) * 0.5
+            // Zoom: one ring per beat eased on the kick; period 2 rings
+            // (the motif alternates), so fract keeps it bounded.
+            let zstep = (floor(beat) + smoothstep(0.0, 0.3, ph)) * (0.25 + 0.75 * zoomk)
+            let zoom = fract(zstep * 0.5) * 2.0
+
+            let u = log(r) * n / tau - zoom
+            let v = a01 * n + u * shear
+            let cell = floor(vec2(u, v))
+            let f2 = vec2(u, v) - cell - 0.5
+            let ring_odd = fract(cell.x * 0.5) * 2.0
+
+            // Eight-point star: a square and the same square turned 45.
+            let q = abs(f2)
+            let sq = max(q.x, q.y)
+            let dm = (q.x + q.y) * 0.7071068
+            let star = min(sq, dm) - 0.30 + 0.07 * ring_odd
+            let star_in = max(sq, dm) - 0.22
+            // Pixel size in tile units grows toward the centre: that is
+            // exactly how much the log map magnifies there.
+            let tpx = px * n / (tau * r)
+            let edge = exp(0.0 - abs(star) / (tpx * 1.1))
+            let fill = smoothstep(tpx, 0.0 - tpx, star)
+            let core = smoothstep(tpx, 0.0 - tpx, star_in)
+
+            // The cell's sound: angle (mirrored) = frequency, radius = age.
+            // Four mirrored wedges, so the sound is laid out as a true mandala.
+            let fa = abs(fract((cell.y + 0.5 - (cell.x + 0.5) * shear) / n * 4.0) * 2.0 - 1.0)
+            // Age from the cell's CENTRE radius, so each jewel is one flat light.
+            let rc = exp((cell.x + 0.5 + zoom) * tau / n)
+            let age = clamp(0.0 - log(rc * 1.6) * 0.45, 0.0, 1.0)
+            let idle = 0.10 + 0.08 * sin(cell.x * 0.9 + fa * 7.0 - beat * 1.5708)
+            let e = max(self.audio_fft(0.06 + fa * 0.88, age) * (1.0 + 0.6 * fa), idle)
+            let lit = smoothstep(0.25, 0.95, e)
+
+            let tint = self.col_a.xyz.mix(self.col_b.xyz, fa).mix(self.col_c.xyz, lit * lit * 0.3)
+            let mut rgb = self.col_bg.xyz
+            rgb = rgb + tint * fill * (0.04 + 0.6 * lit)
+            rgb = rgb + self.col_c.xyz * core * lit * lit * 0.8 * sparkk
+            rgb = rgb + tint * edge * (0.35 + 0.8 * lit)
+            // Hairline grid of the tiling (the lattice the stars sit on).
+            let g = min(0.5 - abs(f2.x), 0.5 - abs(f2.y))
+            // GRID: its seams a quarter to four times as wide (1 at the mid knob).
+            let seam = tpx * pow(4.0, 2.0 * clamp(self.user_b.w, 0.0, 1.0) - 1.0)
+            rgb = rgb + self.col_a.xyz * exp(0.0 - g / seam) * 0.10
+
+            // The eye: tiles go sub-pixel near the centre, so a lamp of
+            // the live bass takes over there.
+            let eye = smoothstep(0.05, 0.015, r)
+            // EYE: the lamp's falloff a quarter to four times as wide (1 at the mid knob).
+            let lamp = pow(4.0, 1.0 - 2.0 * clamp(self.user_b.z, 0.0, 1.0))
+            rgb = rgb * (1.0 - eye) + self.col_c.xyz * exp(0.0 - r * 30.0 * lamp) * (0.3 + 1.1 * bass + 0.4 * pulse)
+            rgb = rgb + self.col_c.xyz * 0.2 * exp(0.0 - bar_ph * 30.0)
+            let vig = 1.0 - 0.5 * smoothstep(0.45, 1.0, r)
+            return vec4(rgb * vig * self.fog.y, 1.0)
+        }
+    }
+}

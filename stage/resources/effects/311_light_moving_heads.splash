@@ -1,0 +1,66 @@
+// MOVING HEADS — a club lighting rig seen from the floor, in real 3D: a
+// truss of moving heads throws volumetric beams down through drifting
+// haze onto a glossy floor, the crowd in silhouette in front (the
+// stagerig kit).
+//
+// The rig runs a real LD's cue stack: every bar it picks a new figure
+// (fan, parallel sweep, cross, chase) and eases into it across the bar's
+// first beat, so the beams move WITH the phrasing. Energy decides how
+// much of the rig is up (quiet = the middle heads, full = the whole
+// truss), the kick punches each beam and lens, a DROP opens the figure,
+// whitens the colours and fires the blinder along the truss, and the
+// crowd raises its hands as the energy builds.
+//
+// Dials: LEVEL the beams' intensity, SWING how far the figures swing,
+// HAZE the haze in the room; HEADS how many heads hang on the truss
+// (6..22), BEAM the spread of each cone (a pencil to a wash), SPREAD the
+// truss's width, HEIGHT how high it hangs, CROWD how many people stand
+// in front (none..80), REACH how far the beams throw.
+{
+    name: "Moving Heads"
+    engine: "stagerig"
+    category: "generative"
+    seed: 11
+
+    show: "heads"
+    heads: "floor(14.5 + 16.0 * (p4 - 0.5))"
+    rig_width: "16.0 + 16.0 * (p6 - 0.5)"
+    rig_height: "7.5 + 6.0 * (p7 - 0.5)"
+    reach: "17.0 + 16.0 * (p9 - 0.5)"
+    beam_width: "0.4 + 0.7 * (p5 - 0.5)"
+    crowd: "floor(60.5 + 120.0 * (p8 - 0.5))"
+    lasers: 0
+
+    beat_pulse: 0.6
+
+    dials: [
+        {name: "LEVEL", bind: "p0", default: 0.5},
+        {name: "SWING", bind: "p1", default: 0.5},
+        {name: "HAZE", bind: "p2", default: 0.5},
+        {name: "HEADS", bind: "p4", default: 0.5},
+        {name: "BEAM", bind: "p5", default: 0.5},
+        {name: "SPREAD", bind: "p6", default: 0.5},
+        {name: "HEIGHT", bind: "p7", default: 0.5},
+        {name: "CROWD", bind: "p8", default: 0.5},
+        {name: "REACH", bind: "p9", default: 0.5}
+    ]
+
+    color_bg: #x020208
+    color_a: #x39c6ff
+    color_b: #xc040ff
+    color_c: #xfff2dc
+
+    // THE LOOK LIVES HERE: a head's beam colour (its cone, its pool on the
+    // floor, its lens), t = its level, attr = (part, head, u, v). The heads
+    // fade a -> b -> a across the rig and whiten as the energy climbs.
+    // Rewrite it and the rig changes colour; the motion, the beat and the
+    // sound keep working, because the block SUBCLASSES the kit's shader.
+    shader: draw.DrawVjFxStage {
+        fx_color: fn(t: float, attr: vec4, normal: vec3, wpos: vec3) -> vec4 {
+            let n = max(self.shape.y, 1.0)
+            let h01 = attr.y / max(n - 1.0, 1.0)
+            let c = self.col_a.mix(self.col_b, abs(fract(h01 * 0.5) * 2.0 - 1.0))
+            return c.mix(self.col_c, 0.25 + 0.5 * self.ext.y)
+        }
+    }
+}

@@ -1,0 +1,144 @@
+// SWITCHBACK — three ribbons of type laid out like switchback roads: long
+// straight runs joined by tight U-turns, each ribbon standing on its edge,
+// stepped one above and behind the other like a flight of steps. The text
+// crawls along every ribbon a step per beat, round the turns and back,
+// always reading the right way round from where the camera stands; the
+// ribbons lean in and out as a slow wave runs along them, and their faces
+// are cut into slats that step through a colour gradient. Where a run
+// shows its back, the back is plain ink.
+// Pattern: A PICTURE ON A SURFACE (see 354), three copies. The glyphs draw
+// the text fitted into a 4:1 picture; `surface(uv)` lays the grid out as
+// an upright strip swept along the switchback path (parametrised by arc
+// length, so letters keep their spacing through the turns), copy
+// `self.attr.x` stepped up and back; the look tiles the picture along it.
+// Dials: CRAWL (the step per beat), LEAN, RUNS (length of the straights),
+// BREADTH (how tall the ribbons stand, the print with them, 0.5x to 1.5x),
+// CLIMB (how far each ribbon steps up from the one below), SLATS (how many
+// slats the faces are cut into), BLEND (how far the slats step from the
+// first colour to the second, none to all the way), GLOSS (the satin's
+// highlight and cool rim, matte to four times), BEAT (how hard the beat
+// drives the crawl: 0 the text glides along at the same pace and the edges
+// stop flaring on the beat, 1 a step per beat; a light touch by default).
+// The beat's envelope counts at half (`self.pulse * 0.5`: vj_fx's default
+// beat_pulse), times BEAT.
+Kinetic{
+    name: "Switchback"
+    text: "SWITCHBACK"  case: @upper  font: @bold
+    depth: 0.0
+    picture: {width: 1024 height: 256 view: 2.0}
+    grid: {u: 1024 v: 8 copies: 3}
+    colors: {bg: #x0e1116 a: #x2fd39a b: #x6f55ff c: #xfbf8f1}
+    dials: {crawl: 0.5 lean: 0.5 runs: 0.5 breadth: 0.5 climb: 0.5 slats: 0.5 blend: 0.5 gloss: 0.5 beat_amt: 0.25}
+    post: [Glow{threshold: 1.0 strength: 0.3}]
+    // The picture: the text fitted (its line box 90 % of the height).
+    glyph: fn(g, o) {
+        let k = min(0.92 * view_w / max(width, 0.001), 0.6 * view_h / max(height, 0.001))
+        o.pos = g.rest * k
+        o.scale = vec3(k)
+    }
+    // The vj orbit rig for this spiral (reach 2.31, alt 2.6, fly 0.05).
+    camera_fn: fn(c) {
+        let reach = 2.31
+        let a = time * 0.0105
+        c.eye = vec3(sin(a) * reach * 2.3, 2.6 + sin(time * 0.13) * reach * 0.08, cos(a) * reach * 2.3)
+        // Aimed at the middle of the stack (the switchback sits left of and
+        // below the origin in this view), a touch further out.
+        c.eye = c.eye * 1.02
+        c.target = vec3(-1.3, -0.5, 0.0)
+        c.fov = 50.0
+    }
+    // The switchback at arc length s: (x, z, tangent x, tangent z). Runs of
+    // length `run`, U-turns of radius `rad`.
+    path: fn(s: float, run: float, rad: float) -> vec4 {
+        let lap = 2.0 * run + 6.2831853 * rad
+        let k = floor(s / lap)
+        let r = s - k * lap
+        let zb = 0.0 - k * 4.0 * rad
+        let mut out = vec4(0.0 - run * 0.5 + r, zb, 1.0, 0.0)
+        if r > run {
+            let th = (r - run) / rad
+            out = vec4(run * 0.5 + rad * sin(th), zb - rad + rad * cos(th), cos(th), 0.0 - sin(th))
+        }
+        if r > run + 3.14159265 * rad {
+            out = vec4(run * 0.5 - (r - run - 3.14159265 * rad), zb - 2.0 * rad, -1.0, 0.0)
+        }
+        if r > 2.0 * run + 3.14159265 * rad {
+            let th = (r - 2.0 * run - 3.14159265 * rad) / rad
+            out = vec4(0.0 - run * 0.5 - rad * sin(th), zb - 3.0 * rad + rad * cos(th), 0.0 - cos(th), 0.0 - sin(th))
+        }
+        return out
+    }
+    // The strip: swept upright along two laps of the path, each section
+    // leaning on a slow wave, ribbon `id` stepped up and back, held at a
+    // three-quarter view against the orbit.
+    surface: fn(uv: vec2) -> vec3 {
+        let s = 2.2
+        let id = self.attr.x
+        let run = s * 1.4 * knob(self.p.z)
+        let rad = s * 0.24
+        let hgt = s * 0.24
+        let total = 2.0 * (2.0 * run + 6.2831853 * rad)
+        let sa = uv.x * total
+        let pth = self.path(sa, run, rad)
+        let lean = 0.35 * knob(self.p.y) * (0.8 + 0.4 * self.audio_env.x) * sin(sa * 1.3 / s - fract(self.beat * 0.125) * 6.2831853 + id * 1.7)
+        let side = vec3(pth.w, 0.0, 0.0 - pth.z)
+        let up = vec3(0.0, cos(lean), 0.0) + side * sin(lean)
+        let off = vec3(0.0, (id - 1.0) * (0.25 + 1.5 * self.p_b.x) * hgt * 1.7, (1.0 - id) * rad * 1.1 + 4.0 * rad - rad * 0.5)
+        let p = vec3(pth.x, 0.0, pth.y) + up * ((0.5 - uv.y) * (hgt * (0.5 + self.p.w))) + off
+        let yaw = self.time * 0.0105 + 0.55
+        return vec3(p.x * cos(yaw) + p.z * sin(yaw), p.y, p.z * cos(yaw) - p.x * sin(yaw))
+    }
+    look: fn() -> vec4 {
+        if self.face < 5.5 {
+            return vec4(1.0, 1.0, 1.0, 1.0)
+        }
+        let s = 2.2
+        let id = floor(self.attr.x + 0.5)
+        let run = s * 1.4 * knob(self.p.z)
+        let rad = s * 0.24
+        let hgt = s * 0.24
+        let sa = self.luv.x * 2.0 * (2.0 * run + 6.2831853 * rad)
+        let sb = sa / (0.5 + self.p.w)
+        // THE CRAWL: a step per beat (a fifth of a copy at mid), eased in;
+        // below full BEAT the step eases toward a steady glide.
+        let fb = floor(self.beat)
+        let e0 = 1.0 - pow(1.0 - clamp((self.beat - fb) * 2.5, 0.0, 1.0), 3.0)
+        let e = e0 + ((self.beat - fb) - e0) * (1.0 - self.beat_amt())
+        let crawl = fract((modf(fb, 40.0) + e) * 0.2 * knob(self.p.x))
+        // One 4:1 copy of the line per four ribbon heights; the side the eye
+        // sees decides the reading direction (the grid's own normal points
+        // out of the back).
+        let tu0 = fract(sb / (hgt * 4.0) - crawl + id * 0.37)
+        let back = step(0.0, dot(self.nrm, self.vd()))
+        let tu = tu0 + (1.0 - 2.0 * tu0) * back
+        let ink = self.ink(vec2(tu, 0.1 + 0.8 * self.luv.y))
+        // SLATS every half ribbon height; the gradient steps per slat.
+        let slat = (0.25 + 1.5 * self.p_b.y) * (sb / (hgt * 0.5))
+        let seam = smoothstep(0.0, 0.06, min(fract(slat), 1.0 - fract(slat)))
+        let g = 0.5 + 0.5 * sin(floor(slat) * 0.23 + id * 1.9 - fract(self.beat * 0.03125) * 6.2831853)
+        let grad = self.col_a.xyz.mix(self.col_b.xyz, min((self.p_b.z * 2.0) * (floor(g * 6.0) / 5.0), 1.0))
+        let face_a = grad.mix(self.col_c.xyz, ink)
+        let face_b = self.col_c.xyz.mix(self.col_bg.xyz * 1.5, ink)
+        // Each slat also lights with its own band of the spectrum as the
+        // gradient steps through it.
+        let lvl = self.audio_fft(fract(floor(slat) * 0.137 + id * 0.3), 0.0)
+        let paint = face_a.mix(face_b, back) * (0.8 + 0.2 * seam) * (1.0 + 0.3 * lvl * (1.0 - back) * (1.0 - ink))
+        // Satin ribbon: a key light, a specular sheen along the ribbon and
+        // a cool rim where it turns edge-on.
+        let nn = self.n()
+        let vd = self.vd()
+        let kd = normalize(vec3(0.35, 0.8, 0.5))
+        let dif = abs(dot(nn, kd))
+        let sp = (self.p_b.w * self.p_b.w * 4.0) * pow(max(abs(dot(nn, normalize(kd + vd))), 0.0), 36.0)
+        let rimv = (self.p_b.w * self.p_b.w * 4.0) * pow(1.0 - abs(dot(nn, vd)), 3.0)
+        let edge = 1.0 - smoothstep(0.0, 0.05, min(self.luv.y, 1.0 - self.luv.y))
+        let rgb = paint * (0.5 + 0.6 * dif) + vec3(1.0, 1.0, 1.0) * sp * 0.3 + self.col_a.xyz * rimv * 0.25 + self.col_c.xyz * edge * (0.25 + 0.5 * (self.pulse * 0.5 * self.beat_amt()))
+        return vec4(self.fog(rgb, 0.02), 1.0)
+    }
+    // A cool gradient: lighter slate at the top of the frame, near black
+    // at the foot, so the stack stands in a room.
+    backdrop: fn() -> vec4 {
+        let g = 1.0 - self.pos.y
+        return vec4(self.col_bg.xyz * (0.7 + 0.7 * g * g) + self.col_b.xyz * g * 0.03, 1.0)
+    }
+}

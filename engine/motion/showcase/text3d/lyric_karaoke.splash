@@ -1,0 +1,9 @@
+use mod.motion.*
+// Lyric film type: wide heavy words ghosted until sung, the current word
+// in the accent. With a voice: `words: voice(@vo) line: i` instead of the
+// hand-given word_times.
+Motion{
+    label: "Karaoke slab (3D)"
+    duration: 4.0
+    layers: [Text3D{preset: @karaoke_slab text: "RIBBON OF SUNRISE" word_times: [[0.3, 1.0], [1.0, 1.6], [1.6, 2.6]] fit: 0.8}]
+}

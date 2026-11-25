@@ -1,0 +1,115 @@
+// MARQUEE RING — standing inside a short ring of amber lamps: the lines
+// around the one being sung run round the band as a dot-matrix marquee,
+// stepping a lamp-width on every sixteenth; a reading light sweeps the
+// words once a bar, the word under it burns amber, the sign pulses on the
+// beat and the whole ring wobbles on the bass.
+// Pattern: A PICTURE ON A SURFACE (see 354) — QUANTISE TWICE. The glyphs
+// draw the text as vj_fx's ticker (one line from the left edge, the line
+// box 70 % of a 4:1 picture) with the word's place in the line written in
+// the ink's green (red = the letters: vj's text channels); `surface(uv)` is
+// the band (radius 2.7, half as tall) seen from inside and tilted. The
+// print is a grid of round lamps — the picture read once at each lamp's
+// CENTRE, the round mask drawn from the fraction inside the cell — and the
+// scroll is a grid in TIME: floor(beat * 4) / 4 moves it in sixteenths
+// (below full BEAT the picture also slides between the steps, so the words
+// and the border chase glide through the lamps).
+// Dials: SPEED (0..2 lamps a sixteenth), DOT PITCH (lamp rows), TILT,
+// BULB (how big each lamp burns, pin points to fat bulbs), UNLIT (how
+// bright the lamps that are off still glow, dark to twice), CURSOR (how hot
+// the reading light burns the word under it, none to twice), AURA (the
+// halo round every lit lamp, none to four times), BEAT (how hard the beat
+// drives the sign: 0 the words glide round and nothing pulses on the beat,
+// 1 a lamp step every sixteenth and the beat's pulse; a light touch by
+// default).
+// (vj pulses are scaled by the preset's beat_pulse, 0.5 here, and BEAT.)
+Kinetic{
+    name: "Marquee Ring"
+    text: "NOW SHOWING TONIGHT"  case: @upper  font: @bold
+    depth: 0.0
+    picture: {width: 1024 height: 256 view: 2.0}
+    grid: {u: 128 v: 8}
+    camera: {dist: 3.0 fov: 74}
+    colors: {bg: #x020103 a: #x5a1a08 b: #x160604 c: #xffb020}
+    dials: {speed: 0.5 pitch: 0.5 tilt: 0.5 bulb: 0.5 unlit: 0.5 cursor: 0.5 aura: 0.5 beat_amt: 0.25}
+    post: [Glow{threshold: 0.8 strength: 0.7 radius: 0.5}]
+    // The ticker picture: one line from the left edge, caps about 42 % of
+    // the height (vj: the line box 70 %), shrunk to the width when long;
+    // the word's place (word / words) rides to the look in attr.x.
+    glyph: fn(g, o) {
+        let k = min(0.42 * view_h / max(height, 0.001), view_w / max(width, 0.001))
+        o.pos = vec3(0.0 - view_w * 0.5 + (g.rest.x + width * 0.5) * k, g.rest.y * k, 0.0)
+        o.scale = vec3(k)
+        o.attr = vec4(g.word / max(g.words, 1.0), 0.0, 0.0, 0.0)
+    }
+    // vj's inside rig (fly 0.35, size 3): the eye bobbing at the centre,
+    // looking round the ring.
+    camera_fn: fn(c) {
+        let a = time * 0.056
+        let e = vec3(sin(a * 0.63) * 0.24, sin(a * 0.41) * 0.18, 0.0)
+        c.eye = e
+        c.target = e + vec3(sin(a), sin(a * 0.57) * 0.35, cos(a))
+        c.fov = 74.0
+    }
+    // The band: radius 0.9 x size, half as tall, tilted about x by TILT
+    // and wobbled by the bass (an idle wobble on the beat when silent).
+    surface: fn(uv: vec2) -> vec3 {
+        let r = 2.7
+        let a = uv.x * 6.2831853
+        let p = vec3(sin(a) * r, (0.5 - uv.y) * r * 0.5, cos(a) * r)
+        let bass = max(self.audio_env.x, 0.2 + 0.2 * (self.pulse * 0.5 * self.beat_amt()))
+        let tl = 0.14 * knob(self.p.z) + 0.06 * bass * sin(self.time * 5.0)
+        let c = cos(tl)
+        let s = sin(tl)
+        return vec3(p.x, p.y * c - p.z * s, p.y * s + p.z * c)
+    }
+    look: fn() -> vec4 {
+        if self.face < 5.5 {
+            return vec4(1.0, self.attr.x, 0.0, 1.0)
+        }
+        // Lamp rows down the band (DOT PITCH: 13..35, 24 at mid); one copy
+        // of the strip is 6.67 band-heights long, the ring holds two.
+        let rows = floor(13.5 + 22.0 * clamp(self.p.y, 0.0, 1.0))
+        let per = rows * 6.6667
+        let cols = per * 2.0
+        let lamps = floor(0.5 + 2.0 * clamp(self.p.x, 0.0, 1.0))
+        let tick = modf(floor(self.beat * 4.0), 1024.0) * lamps
+        // Seen from inside, the ring's u runs right to left: flip it.
+        let x = (1.0 - self.luv.x) * cols + tick
+        let cx = floor(x)
+        let cy = floor(self.luv.y * rows)
+        let fx = fract(x) - 0.5
+        let fy = fract(self.luv.y * rows) - 0.5
+        // Below full BEAT the picture also slides on through the sixteenth
+        // (at 0 a steady scroll at the same pace).
+        let ease = (1.0 - self.beat_amt()) * fract(self.beat * 4.0)
+        // The picture at the lamp's CENTRE, the strip's middle 60 %.
+        let texel = self.picture(vec2(fract((cx + 0.5 + ease * lamps) / per), 0.2 + 0.6 * (cy + 0.5) / rows))
+        let on = smoothstep(0.35, 0.6, texel.x)
+        let word = texel.y / max(texel.x, 0.02)
+        // THE READING LIGHT: a cursor through the line's words, once a bar;
+        // the hottest lamp is col_c itself (the glow does the burn).
+        let near = (self.p_b.y * 2.0) * (1.0 - smoothstep(0.0, 0.14, abs(word - self.bar)))
+        let d = length(vec2(fx, fy)) / (1.0 + (self.p.w - 0.5) * 0.8)
+        let lamp = 1.0 - smoothstep(0.26, 0.36, d)
+        let core = 1.0 - smoothstep(0.0, 0.2, d)
+        let halo = (self.p_b.z * self.p_b.z * 4.0) * (1.0 - smoothstep(0.2, 0.5, d)) * 0.35
+        // The sign breathes with the beat, and each lamp column with its
+        // band of the spectrum round the ring (an idle floor in silence).
+        let lvl = max(self.audio_fft(fract(cx / per), 0.0), 0.3)
+        let beat = 0.75 + 0.5 * (self.pulse * 0.5 * self.beat_amt()) + 0.2 * lvl
+        let hot = self.col_c.xyz * (0.5 + 0.9 * near)
+        let dim = self.col_a.xyz * (self.p_b.x * 2.0) * 0.45
+        let mut bulb = dim.mix(hot * beat, on) + vec3(1.0, 0.75, 0.4) * core * on * near * 0.6
+        // THE CHASE: the top and bottom lamp rows are a border of bulbs
+        // chasing round the ring, a step per sixteenth, every third lit (a
+        // lamp lit at whole steps; between them, the light slides on by the
+        // step the eye reads, one lamp either way or none).
+        let border = step(cy, 0.5) + step(rows - 1.5, cy)
+        let cph = modf(cx + floor(self.beat * 4.0), 3.0) + ease * (modf(lamps + 2.0, 3.0) - 1.0)
+        let chase = max(1.0 - abs(cph - 3.0 * floor(cph / 3.0 + 0.5)), 0.0)
+        bulb = bulb.mix(dim.mix(self.col_c.xyz * 0.9, chase), border)
+        // A glass glint on every bulb, from the upper left.
+        let glint = (1.0 - smoothstep(0.0, 0.08, length(vec2(fx + 0.1, fy + 0.12)))) * 0.25
+        return vec4(self.col_b.xyz * 0.4 + bulb * (lamp + halo * max(on, border * chase)) + vec3(glint, glint, glint) * lamp, 1.0)
+    }
+}

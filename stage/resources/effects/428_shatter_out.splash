@@ -1,0 +1,57 @@
+// SLICES — a word cut into pieces, in one of nine forms the FORM dial
+// picks: SHATTER OUT, FRACTURE REVEAL, SLICE STACK, STRIP WARP, STRIP
+// SPLIT, MIRROR ZOOM, RIDGE LINES, LINE RELIEF and BLOCK METER. Each form
+// keeps its own words, type, picture and palette (`forms:` below); FORM
+// cuts cleanly between them.
+//
+// Dials: FORM (nine equal ranges: SHATTER OUT, FRACTURE REVEAL, SLICE
+// STACK, STRIP WARP, STRIP SPLIT, MIRROR ZOOM, RIDGE LINES, LINE RELIEF,
+// BLOCK METER), STAGGER (how far the pieces trail each other: FRACTURE
+// REVEAL's strips, SLICE STACK's slices, STRIP WARP's strips, STRIP
+// SPLIT's slices, MIRROR ZOOM's slices, RIDGE LINES' and LINE RELIEF's
+// letters as they rise, BLOCK METER's columns behind the middle one),
+// SLICES (how thin the slices: SLICE STACK, STRIP WARP, RIDGE LINES and
+// LINE RELIEF: how many lines to a letter), GLIDE (how long a move takes:
+// FRACTURE REVEAL, STRIP SPLIT), FORCE, TUMBLE and CRACKS (SHATTER OUT:
+// how far the shards fly, how hard they turn, how long the cracks run),
+// ECHO (FRACTURE REVEAL: the trails), BEAT (in the place of the old PUNCH:
+// how hard the beat drives the motion: 0 glides with no hits on the beat,
+// 1 the full beat; a light touch by default. SHATTER OUT: the fill's
+// flash, the hit's ring, specks and haze, and the burst (below 1 the fill
+// settles in more slowly and the shards break away gently); FRACTURE
+// REVEAL: the strips' rush in (a soft glide below 1) and the red flash as
+// they lock; SLICE STACK: how big the punch (1 the old full punch, none at
+// 0), the column's steps (a steady climb below 1) and the flickering
+// slices; STRIP SPLIT: the rows' moves on the downbeat (below 1 each row
+// moves at a time of its own in the bar, on a softer ease, so most stand
+// still and read) and the hero strip turning inverse; RIDGE LINES: the
+// field's step on every beat (a steady drift below 1) and the swells with
+// their red crests; LINE RELIEF: the low ridges of bars two and three;
+// BLOCK METER: how high the columns throw and how far the blocks push out
+// (1 the old full push), the rows' step on every beat (a steady slide
+// below 1) and the peak marks; STRIP WARP and MIRROR ZOOM move on their
+// own loops and take no beat), CLIMB (SLICE STACK: how fast the column
+// moves), LENS and BULGE (STRIP WARP: the lens's strength, the wandering
+// magnifier), CUTS and STROKE (STRIP SPLIT: bands per row, the outline
+// weight), SWELL (MIRROR ZOOM: how big the words grow; RIDGE LINES: how
+// high the rolling swell; LINE RELIEF: how high the letters stand), ROWS
+// (MIRROR ZOOM: how many rows of tiles; BLOCK METER: how many rows of
+// type, 5..13). ---- SHATTER OUT ----
+//
+// Drawn by the kinetic kit `428_shatter_out` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "SLICES"
+    engine: "kinetic"
+    kit: "428_shatter_out"
+    category: "generative"
+    seed: 391
+    text_source: "input"
+    case: "upper"
+    pick_beats: 16
+    color_bg: #x000000
+    color_a: #xffffff
+    color_b: #x3a3a3a
+    color_c: #xff0000
+}

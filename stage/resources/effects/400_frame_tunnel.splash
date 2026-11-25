@@ -1,0 +1,25 @@
+// FRAME TUNNEL — a tunnel of nested six-sided frames flying at the eye,
+// every wall of every frame lettered with the words and each frame's
+// lettering running the other way to its neighbour's. The frames shrink
+// and turn as they recede, so the bore spirals into a small far hexagon;
+// the nearest frame sweeps out past the lens as a new one fades in at the
+// back, forever, and each hit gives the whole spiral a shake.
+//
+// Drawn by the kinetic kit `400_frame_tunnel` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "Frame Tunnel"
+    engine: "kinetic"
+    kit: "400_frame_tunnel"
+    category: "generative"
+    seed: 367
+    text_source: "input"
+    text: "INTO THE FRAMES"
+    case: "upper"
+    loop_secs: 14.2857143
+    color_bg: #x07060c
+    color_a: #xfff4d6
+    color_b: #x2a1d5e
+    color_c: #xff6a3d
+}

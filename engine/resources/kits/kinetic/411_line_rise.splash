@@ -1,0 +1,1542 @@
+// BIG STACKS — a big stacked statement built line by line, in one of five
+// forms the FORM dial picks: LINE RISE, SHUFFLE BUILD, GIANT BUILD, SHUFFLE
+// CLASSIC, MARKER BLOCK. Each form keeps its own words, font, phrase
+// timing, picture and colours (`forms:` below); a new text restarts each
+// form's in from its arrival, as its own kit did.
+// LINE RISE: a tight stack of heavy condensed caps built as a lockup (every
+// third line from the second is small, and in three lines or more the line
+// above the last is set in a box), each line rising out of its own
+// invisible line: its letters (big lines) or its words (small lines) climb
+// out of it one after another on a long ease-out, stretched a touch while
+// they are fast and cut clean at the line. The boxed line comes last: a
+// solid box opens out of a hairline at the block's left edge, creeping,
+// then snapping wide, while its words, cut out of the box, slide in from
+// the right. The stack holds while the frame creeps in, then every line
+// slips out through the top of its own slot, top line first, leaving the
+// stack behind in grey; the grey stack waits until the next phrase's
+// first line has climbed in (a new text opens on it too). In a tall
+// frame the stack re-flows one word a row (the vertex does the re-flow).
+// An eight-beat phrase.
+// SHUFFLE BUILD: a red hairline drops through the middle of the frame and
+// splits open into a charcoal field; rows of the same words in thin grey
+// outline fill it, their letters popping in at random on the sixteenths
+// while the rows glide in from both sides. Over them the title assembles
+// as a flush-left stack, every word set to the same width: each letter
+// slams in red, a little oversized, and cools to white; the last one to
+// land stays red and ticks on every downbeat of the hold. The stack then
+// settles up to full size as its loose letters close up; near the end the
+// letters drop out in a new shuffle, each leaving a grey ghost, and the
+// field folds back into the hairline; the grey stack eases back to its
+// loose size and waits there until the next title's letters are mostly
+// in (a new text opens on it too). A sixteen-beat phrase. (A picture and a screen: the glyphs
+// draw the stack, three outline bands and a size bar into a tall picture;
+// the backdrop sets them in the frame.)
+// GIANT BUILD: huge extended caps that fill the frame, flush right against
+// a red post. The post draws down first; then each line is pushed out of
+// it letter by letter, every letter growing from a speck at the post while
+// the letters behind shove the line along to the left, so the word builds
+// in reading order; a later line hangs a little low until it is out, then
+// tucks up. A thin red foot runs under the block; the stack holds while
+// the frame leans in, then the lines are drawn back into the post and the
+// post pulls up to a stub, leaving the stack in grey until the next
+// phrase's first letters are out (a new text opens on it too). (THE
+// STRIP: growth integrated along the line, so letters never overlap or
+// gap.) In a tall frame every word builds on a
+// row of its own. An eight-beat phrase.
+// SHUFFLE CLASSIC: a red hairline across the middle thickens into a white
+// field. The title stands in it in heavy wide black caps, one word per
+// line, centred and all one size; every line is also a row of the whole
+// title repeated in thin italic outline right through the frame, with more
+// outline rows above and below. Letters switch on one at a time in a
+// random order on the sixteenths, each solid word in its own order; then
+// the page zooms in to full size on a strong slow-in slow-out while the
+// solid words open their spacing a touch and the outline rows close
+// theirs. Punctuation is red. Near the end the letters switch off in a new
+// order, each leaving a grey ghost, and the field closes into the
+// hairline; the grey title (on the black, then on the white) waits until
+// the next title is mostly on (a new text opens on it too). A sixteen-beat
+// phrase. (A
+// picture and a screen: one solid run, three outline runs and a row of
+// word-span bars in a wide picture; the backdrop lays out the rows.)
+// MARKER BLOCK: a thin red line drawn across the middle, a small white
+// arrow riding its tip, splits into a stack of lines that fan out in tiers
+// and thicken into solid red bands with black seams; in every band the
+// title rises into place letter by letter. Then the block grows in steps
+// on the half beats, tier by tier (a stepped cross for a moment, the
+// growing rows streaking sideways), until a few huge rows of white letters
+// on red fill the frame. Each beat of the hold kicks the outer rows
+// sideways; at the end the wall streaks back, the letters sink out, the
+// bands close to lines, fold into one and the marker lifts it off to the
+// right, leaving the title in grey on the middle of the line until the
+// middle band opens over it again (a new text at the start of a phrase
+// opens on it too). An eight-beat phrase. (A picture and a screen: four
+// tier slots and the grey title in the picture; the backdrop lays out the
+// stack.)
+// Dials: FORM (five equal ranges: LINE RISE, SHUFFLE BUILD, GIANT BUILD,
+// SHUFFLE CLASSIC, MARKER BLOCK), BUILD (SHUFFLE BUILD, SHUFFLE CLASSIC:
+// how fast the letters pop in), SETTLE (SHUFFLE BUILD: how far the stack
+// grows as it settles; SHUFFLE CLASSIC: how far the page zooms), RISE
+// (LINE RISE: how long the climb, the box and the slide take; GIANT BUILD:
+// how long each letter takes to grow), STAGGER (LINE RISE: how far the
+// letters and words spread; GIANT BUILD: how far apart the letters start),
+// CREEP (LINE RISE: the push-in through the hold), LOCKUP (LINE RISE: how
+// small the small lines and the boxed line are; 0 sets every line full
+// size), ROWS (SHUFFLE BUILD: outline row size), GLIDE (SHUFFLE BUILD: how
+// fast the rows drift), TUCK (GIANT BUILD: how low the next line hangs
+// before it tucks), THICK (GIANT BUILD: the post's weight), SLANT (SHUFFLE
+// CLASSIC: the outline rows' slant), STEPS (MARKER BLOCK: the lag between
+// the tiers), GROWTH (MARKER BLOCK: how small the block starts), BLUR
+// (MARKER BLOCK: the streak as the rows grow), BEAT (how hard the beat
+// drives the motion: 0 glides with no hits on the beat, 1 the full beat; a
+// light touch by default; it took the place of KICK, MARKER BLOCK's
+// sideways kick in the hold, which now follows it. It also takes SHUFFLE
+// BUILD's and SHUFFLE CLASSIC's letters off the sixteenths toward 0, so
+// they pop in and drop out at their own moments at the same pace, fades
+// the red letter's downbeat tick, and lets MARKER BLOCK's tiers glide out
+// at the same pace instead of stepping on the half beats. LINE RISE and
+// GIANT BUILD have no beat moves: it leaves them as they are).
+
+// ---- LINE RISE ----
+fn lr_s(time, text_at, bpm, beat) { min(max(time - text_at, 0.0) * bpm / 60.0, wrap(beat, 8.0)) }
+fn lr_out(beat, s) { clamp((wrap(beat, 8.0) - 6.75) / 1.25, 0.0, 1.0) * step(3.0, s) }
+// The line kinds: 0 big, 1 small (every third line from the second, never
+// the last), 2 boxed (the line above the last, in three lines or more).
+fn lr_kind(ln, n) {
+    let bx = step(2.5, n) * step(abs(ln - n + 2.0), 0.5)
+    let m = wrap(ln, 3.0)
+    let sm = step(0.5, m) * step(m, 1.5) * step(ln, n - 1.5)
+    bx * 2.0 + (1.0 - bx) * sm
+}
+// A kind's type scale, and the height it takes in the stack (its caps, or
+// its box: the caps with a pad over and under).
+fn lr_scale(k, small, bs) { mix(mix(1.0, small, step(0.5, k)), bs, step(1.5, k)) }
+fn lr_h(k, size, small, bs) { size * lr_scale(k, small, bs) * mix(1.0, 1.5, step(1.5, k)) }
+// The air between a line of kind `a` and the next, of kind `b`.
+fn lr_air(a, b, size, gap, small) {
+    let bx = step(1.5, max(a, b))
+    gap + size * 0.16 * (1.0 - small) * step(0.5, abs(a - b)) * (1.0 - bx) + size * 0.14 * bx
+}
+// Line `ln`'s slot top (its cap line, or its box's top) from the block's top.
+fn lr_top(ln, n, top, size, gap, small, bs) {
+    let t = top
+    let j = 1.0
+    while j < ln + 0.5 {
+        let a = lr_kind(j - 1.0, n)
+        t = t - lr_h(a, size, small, bs) - lr_air(a, lr_kind(j, n), size, gap, small)
+        j = j + 1.0
+    }
+    t
+}
+// When line `ln` starts (beats into the phrase): the plain lines on the
+// half beats in order, the boxed line half a beat after the last of them.
+fn lr_line_t0(ln, n) {
+    let hb = step(2.5, n)
+    let m = n - hb
+    let st = min(0.5, 1.5 / max(m - 1.0, 1.0))
+    let r = ln - hb * step(n - 1.5, ln)
+    mix(r * st + 0.5, (m - 1.0) * st + 1.0, step(1.5, lr_kind(ln, n)))
+}
+// The box's ease: a slow creep, a snap through the middle, a long settle.
+fn lr_snap(x) {
+    let u = clamp(x, 0.0, 1.0) - 0.5
+    0.5 + 1.5 * sign(u) * pow(abs(u) * 0.25, 1.0 / 3.0) - 0.5 * u
+}
+// The climb in and out of the slot for a start `t0` and an exit start
+// `ot0` (in the out's own 0..1.25): (rise in caps, stretch, ease, exit).
+fn lr_mo(s, q, t0, dur, ot0) {
+    let u = clamp((s - t0) / dur, 0.0, 1.0)
+    let e = 1.0 - pow(1.0 - u, 5.0)
+    let v = clamp((q * 1.25 - ot0) / 0.7, 0.0, 1.0)
+    vec4(0.0 - (1.0 - e) * 1.22 + v * v * v * 1.25, 1.0 + 0.2 * pow(1.0 - u, 4.0) + 0.14 * v * v, e, v)
+}
+
+// ---- SHUFFLE BUILD and SHUFFLE CLASSIC ----
+// The phrase clock in beats: from the last text change, restarting every
+// sixteen beats.
+fn phrase_s() { min(max(time - text_at, 0.0) * bpm / 60.0, wrap(beat, 16.0)) }
+// A smooth in-out ease (the strong one: slow start, slow landing).
+fn ease_io(x) {
+    let t = clamp(x, 0.0, 1.0)
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+// The element's place in a shuffle of its copy (0 .. count-1).
+fn shuffle_rank(index, count, salt) {
+    let mine = hash1(index * 7.31 + salt * 3.17 + 0.37)
+    let r = 0.0
+    let k = 0.0
+    while k < count - 0.5 {
+        let hk = hash1(k * 7.31 + salt * 3.17 + 0.37)
+        r = r + step(hk, mine) * step(0.5, abs(k - index))
+        k = k + 1.0
+    }
+    r
+}
+// On the sixteenths: a time in sixteenths `q` held to the one it falls in
+// at BEAT 1, left where it is toward BEAT 0 (in beats).
+fn on_16th(q, ba) { (floor(q) * ba + q * (1.0 - ba)) * 0.25 }
+// When rank r of n drops out over [a, a + d]: slow at first, then all at
+// once (an ease-in), on the sixteenths.
+fn drop_at(r, n, a, d, ba) {
+    let u = (r + 0.5) / max(n, 1.0)
+    a + on_16th(d * sqrt(u) * 4.0, ba)
+}
+// SHUFFLE BUILD: when rank r of n pops in over [a, a + d]: fast at first,
+// trickling in at the end (an ease-out), on the sixteenths.
+fn sb_pop_at(r, n, a, d, ba) {
+    let u = (r + 0.5) / max(n, 1.0)
+    a + on_16th(d * (1.0 - sqrt(1.0 - u)) * 4.0, ba)
+}
+// THE GHOST's level (the stack's letters that are not in show grey): in
+// as the letters drop out at the end, held through the fold, out once
+// the next title's letters are mostly in (a little under half the pop-in).
+fn sb_ghost(s, pos, late, pace) {
+    let a = 1.0 - 0.75 * late
+    let d = 3.25 * pace
+    max(smoothstep(14.5, 15.0, pos), 1.0 - smoothstep(a + 0.35 * d, a + 0.55 * d, s))
+}
+// Once every letter is out (from 15.25), the stack's layout eases back
+// from settled to the loose one the next phrase starts from.
+fn sb_lay(pos) { smoothstep(15.25, 15.95, pos) }
+// THE STACK's size: one word per line, every word scaled to the same
+// width (capped for short words), lines close together. For word `word`:
+// (its line's top in stack units, the stack's height, its width, 0).
+fn stack_dims(word, n) {
+    let lead = 0.09
+    let wt = 4.0
+    let smax = wt / 1.35
+    let above = 0.0
+    let total = 0.0
+    let bw = 0.0
+    let last = 0.0
+    let k = 0.0
+    while k < n - 0.5 {
+        let gk = glyphs[int(k)]
+        let first = if k < 0.5 { 1.0 } else { step(0.5, abs(gk.word - glyphs[int(k - 1.0)].word)) }
+        if first > 0.5 {
+            let sk = min(wt / max(gk.word_w, 0.05), smax)
+            let pitch = sk * size * (1.0 + lead)
+            total = total + pitch
+            above = above + pitch * step(gk.word + 0.5, word)
+            bw = max(bw, sk * gk.word_w)
+            last = sk
+        }
+        k = k + 1.0
+    }
+    vec4(above, max(total - last * size * lead, 0.01), bw, 0.0)
+}
+// The stack's scale in the picture (it fills 7.4 x 5.4 there).
+fn stack_fit(d) { min(7.4 / max(d.z, 0.01), 5.4 / d.y) }
+// SHUFFLE CLASSIC: when rank r of n switches on over [a, a + d]: steady at
+// first, then trickling (an ease-out), on the sixteenths.
+fn sc_pop_at(r, n, a, d, ba) {
+    let u = (r + 1.0) / max(n, 1.0)
+    a + on_16th(d * (1.0 - sqrt(1.0 - u)) * 4.0, ba)
+}
+// THE GHOST's level (the solid letters that are not on show grey): in as
+// the letters switch off at the end, held through the fold, out once the
+// next title is mostly on; and the page's ease back (zoom and spacing)
+// once every letter is off (from 15.1), to where the next phrase starts.
+fn sc_ghost(s, pos, late, pace) {
+    let a = 1.9 - 1.65 * late
+    let d = 1.85 * pace
+    max(smoothstep(14.4, 15.0, pos), 1.0 - smoothstep(a + 0.4 * d, a + 0.65 * d, s))
+}
+fn sc_lay(pos) { smoothstep(15.1, 15.9, pos) }
+// The rank of a letter in a random order of its own word, and the word's
+// letter count: (rank, count).
+fn word_rank(g, salt) {
+    let mine = hash1(g.index * 7.31 + salt * 3.17 + 0.37)
+    let r = 0.0
+    let c = 0.0
+    let k = 0.0
+    while k < g.count - 0.5 {
+        let same = 1.0 - step(0.5, abs(glyphs[int(k)].word - g.word))
+        let hk = hash1(k * 7.31 + salt * 3.17 + 0.37)
+        r = r + same * step(hk, mine) * step(0.5, abs(k - g.index))
+        c = c + same
+        k = k + 1.0
+    }
+    vec2(r, c)
+}
+// The spacing settle: the solid words open a touch, the outline rows close.
+fn track_solid(s) { 0.06 * ease_io((s - 5.5) / 1.4) }
+fn track_rows(s) { 0.065 - 0.082 * ease_io((s - 5.5) / 1.4) }
+// The run: the title and a word space; the runs' scales in the picture.
+fn run_gap() { 0.25 * size }
+fn run_ka() { min(1.0, 15.6 / ((width + run_gap()) * 1.07)) }
+fn run_kb() { min(0.62, 15.6 / ((width + run_gap()) * 1.08)) }
+
+// ---- GIANT BUILD ----
+fn gb_s(time, text_at, bpm, beat) { min(max(time - text_at, 0.0) * bpm / 60.0, wrap(beat, 8.0)) }
+fn gb_expo(u) { (1.0 - pow(2.0, 0.0 - 9.0 * clamp(u, 0.0, 1.0))) / (1.0 - pow(2.0, 0.0 - 9.0)) }
+// When line `ln` starts to come out, and how long its letters take to
+// start one after another (beats).
+fn gb_t0(ln, lines) { 0.5 + ln * min(1.1, 1.6 / max(lines - 1.0, 1.0)) }
+fn gb_span(lines) { 1.7 - 0.25 * min(lines - 1.0, 2.0) }
+// How grown the line is at reading position `o` (0 first letter, 1 last):
+// in by `s`, back in by the phrase beat `p8`.
+fn gb_grow(o, ln, lines, s, p8, gdur, spread) {
+    let t0 = gb_t0(ln, lines) + o * gb_span(lines) * spread
+    let gin = gb_expo((s - t0) / gdur)
+    // Out: the last line first, the last letter out first.
+    let t1 = 6.5 + (lines - 1.0 - ln) * min(0.3, 0.6 / max(lines - 1.0, 1.0)) + (1.0 - o) * 0.4
+    let v = clamp((p8 - t1) / 0.55, 0.0, 1.0) * step(3.0, s)
+    gin * (1.0 - v * v * (3.0 - 2.0 * v))
+}
+// The same for the tall frame, where every word is a row of its own: `o`
+// runs along the word, rows come out in reading order.
+fn gb_t0_row(row, nrows) { 0.5 + row * min(0.9, 2.3 / max(nrows - 1.0, 1.0)) }
+fn gb_grow_row(o, row, nrows, s, p8, gdur, spread) {
+    let t0 = gb_t0_row(row, nrows) + o * 1.1 * spread
+    let gin = gb_expo((s - t0) / gdur)
+    let t1 = 6.5 + (nrows - 1.0 - row) * min(0.25, 0.5 / max(nrows - 1.0, 1.0)) + (1.0 - o) * 0.4
+    let v = clamp((p8 - t1) / 0.55, 0.0, 1.0) * step(3.0, s)
+    gin * (1.0 - v * v * (3.0 - 2.0 * v))
+}
+
+// ---- MARKER BLOCK ----
+// The letters' clock: beats since the text arrived (a text arriving in
+// the first beats of a phrase restarts the whole in); a text arriving
+// later re-inks the standing wall, its letters rising at once; otherwise
+// the phrase position.
+fn mb_clock(beat, time, text_at, bpm) {
+    let p = beat - 8.0 * floor(beat / 8.0)
+    let s = max(time - text_at, 0.0) * bpm / 60.0
+    let pa = p - s
+    if pa >= -0.05 {
+        if pa < 2.5 { s } else { s * 1.5 + 0.65 }
+    } else {
+        p
+    }
+}
+// The out clock: the phrase position.
+fn mb_out(beat, time, text_at, bpm) {
+    beat - 8.0 * floor(beat / 8.0)
+}
+// The block's in clock (as the backdrop's mb_clk: beats since a text that
+// restarted the in, else the phrase position).
+fn mb_ti(beat, time, text_at, bpm) {
+    let p = beat - 8.0 * floor(beat / 8.0)
+    let s = max(time - text_at, 0.0) * bpm / 60.0
+    let pa = p - s
+    if pa >= -0.05 && pa < 2.5 { s } else { p }
+}
+// THE GHOST's level: in as the bands close at the end, held while the
+// marker lifts the line off and draws it in again, out as the middle band
+// opens over it.
+fn mb_ghost(ti, to) { max(smoothstep(7.2, 7.5, to), 1.0 - smoothstep(0.9, 1.3, ti)) }
+
+Kinetic{
+    name: "BIG STACKS"
+    text: "MAKE\nYOUR TEXT\nDANCE WITH\nTHE BEAT IN\nFLUX."  case: @upper  font: @roboto  weight: 900  axes: {wdth: 62}
+    depth: 0.0
+    colors: {bg: #x000000 a: #xffffff b: #x6a6a6a c: #xff0000}
+    dials: {form: 0.1 build: 0.5 settle: 0.5 rise: 0.5 stagger: 0.5 creep: 0.5 lockup: 0.5 rows: 0.5 glide: 0.5 tuck: 0.5 thick: 0.5 slant: 0.5 steps: 0.5 growth: 0.5 blur: 0.5 beat_amt: 0.25}
+    form_dial: @form
+    forms: [
+        // LINE RISE: the box is drawn with a second copy of each boxed
+        // letter (the hyphen's ink box stretched over it).
+        {name: "LINE RISE" size: 1.0 align: @left line_gap: 0.62 wrap: 10.0 alphabet: "-" copies: 3 camera: {fov: 30}},
+        {name: "SHUFFLE BUILD" text: "MAKE TEXT DANCE" font: @roboto weight: 900 axes: {wdth: 40} alphabet: "|" copies: 5 picture: {width: 2048 height: 2560 view: 10.0} colors: {b: #x161616}},
+        {name: "GIANT BUILD" text: "TYPE\nIN MOTION" font: @roboto weight: 1000 axes: {wdth: 130} size: 1.0 align: @left line_gap: 0.7 wrap: 9.0 copies: 2 camera: {fov: 30} colors: {b: #x3a3a3a}},
+        {name: "SHUFFLE CLASSIC" text: "MOVE YOUR BODY." font: @roboto weight: 1000 axes: {wdth: 130 XTRA: 540 XOPQ: 160 YOPQ: 115} alphabet: "|" copies: 5 picture: {width: 4096 height: 1536 view: 6.0} colors: {b: #x111111}},
+        {name: "MARKER BLOCK" text: "BOLD TYPE" font: @roboto weight: 900 axes: {wdth: 92} size: 1.0 copies: 5 picture: {width: 4096 height: 3072 view: 8.0} colors: {b: #x1c1c1c}}
+    ]
+    glyph: fn(g, o) {
+        let fm = floor(clamp(form, 0.0, 0.9999) * 5.0)
+        // The record is written once, at the end (written inside a
+        // branch, every element of every form runs slower).
+        let o_pos = o.pos
+        let o_rot = o.rot
+        let o_scale = o.scale
+        let o_color = o.color
+        let o_info = o.info
+        let o_attr = o.attr
+        let o_shape = o.shape
+        let o_shear = o.shear
+        if fm < 0.5 {
+            // ---- LINE RISE ----
+            let s = lr_s(time, text_at, bpm, beat)
+            let ln = g.line
+            let n = max(g.lines, 1.0)
+            let left = 0.0 - width * 0.5
+            let lk = clamp(lockup, 0.0, 1.0)
+            let small = 1.0 - 0.8 * lk
+            let bs = 1.0 - 0.62 * lk
+            // The laid-out line's baseline (top-anchored, cap-high lines),
+            // and where the lockup puts its slot, the block re-centred.
+            let pitch = (height - size) / max(n - 1.0, 1.0)
+            let gap = max(pitch - size, 0.0)
+            let top = height * 0.5
+            let b0 = top - size - ln * pitch
+            let kd = lr_kind(ln, n)
+            let isbox = step(1.5, kd)
+            let sc = lr_scale(kd, small, bs)
+            let last = lr_top(n - 1.0, n, top, size, gap, small, bs) - lr_h(lr_kind(n - 1.0, n), size, small, bs)
+            let sh = 0.0 - (top + last) * 0.5
+            let stop = lr_top(ln, n, top, size, gap, small, bs) + sh
+            // The baseline: under the caps, or centred in the box (the
+            // box's pad is a quarter of its letters' caps over and under,
+            // 0.38 of them before, 0.4 after).
+            let base = stop - size * sc * mix(1.0, 1.25, isbox)
+            let px = left + (0.38 * size * isbox + g.rest.x - left) * sc
+            let py = base + (g.rest.y - b0) * sc
+            // Small lines climb word by word, big ones letter by letter;
+            // the order runs left to right by position.
+            let wordwise = (1.0 - step(0.999, sc)) * (1.0 - isbox)
+            let ux = mix(g.rest.x, g.word_c.x, wordwise)
+            let xn = clamp((ux - left) * sc / max(width, size), 0.0, 1.0)
+            let spread = 1.25 * knob(stagger)
+            let kr = knob(rise)
+            let dur = 1.1 * kr
+            let q = lr_out(beat, s)
+            let t0 = lr_line_t0(ln, n)
+            // The boxed line does not climb in (it slides, below), it only
+            // climbs out: its start is long past.
+            let m = lr_mo(s, q, mix(t0 + xn * spread, -100.0, isbox), dur, (ln / n) * 0.22 + xn * 0.28)
+            // ... and by row (the tall frame: one word a row, in reading
+            // order, the letters across their own word).
+            let nw = max(g.words, 1.0)
+            let wl = g.word_c.x - g.word_w * 0.5
+            let xw = clamp((ux - wl) / max(g.word_w, size), 0.0, 1.0) * (1.0 - wordwise)
+            let mp = lr_mo(s, q, 0.5 + g.word * min(0.45, 2.2 / max(nw - 1.0, 1.0)) + xw * 0.45 * knob(stagger), dur, (g.word / nw) * 0.3 + xw * 0.2)
+            // The cut lines as fractions of the letter's own ink box (the
+            // block's, then the row's): the slot, or the box.
+            let yl = (g.rest.y - b0) / size
+            let hy = g.size.y * 0.5 / size
+            let c_lo = mix(min(0.0, yl - hy) - 0.012, -0.25, isbox)
+            let c_hi = mix(max(1.06, yl + hy) + 0.012, 1.25, isbox)
+            let gb = yl + m.x - hy * m.y
+            if g.copy > 1.5 {
+                // THE GHOST (the third copy): the stack in grey at rest,
+                // left behind as each letter slips out and held until the
+                // next phrase's first line has climbed in, so the frame is
+                // never empty between phrases or when a text arrives. In
+                // the block and in the tall frame (each with its own exit).
+                let gin = 1.0 - smoothstep(0.9, 1.7, s)
+                let gl_b = max(smoothstep(0.0, 0.5, m.w), gin)
+                let gl_t = max(smoothstep(0.0, 0.5, mp.w), gin)
+                o_pos = vec3(px, py, g.rest.z - 0.02 * size)
+                o_scale = vec3(sc, sc, sc) * step(0.001, max(gl_b, gl_t))
+                o_attr = vec4(-10000.0 - gl_b, 10000.0, 0.0, g.word)
+                o_color = vec4(-10000.0 - gl_t, 10000.0, 1.0, yl)
+                o_info = vec4(g.rest.x - wl, 14.0 * isbox, g.word_w, sc)
+            } elif isbox < 0.5 {
+                if g.copy > 0.5 {
+                    // Only the boxed line's letters have a second copy.
+                    o_scale = vec3(0.0, 0.0, 0.0)
+                } else {
+                    o_pos = vec3(px, py + m.x * size * sc, g.rest.z)
+                    // Fast letters stretch a touch along their climb; the
+                    // cut lines hide them under and over their slot.
+                    o_scale = vec3(sc, sc * m.y, sc)
+                    let gbp = yl + mp.x - hy * mp.y
+                    o_attr = vec4((c_lo - gb) / (2.0 * hy * m.y), (c_hi - gb) / (2.0 * hy * m.y), m.z, g.word)
+                    o_color = vec4((c_lo - gbp) / (2.0 * hy * mp.y), (c_hi - gbp) / (2.0 * hy * mp.y), mp.y / m.y, yl + mp.x)
+                    // For the tall frame: the letter from its word's left
+                    // edge, 0 (a plain letter), the word's width and the
+                    // line's scale.
+                    o_info = vec4(g.rest.x - wl, 0.0, g.word_w, sc)
+                }
+            } else {
+                // THE BOXED LINE. The box (the whole line's in the block,
+                // each word's in the tall frame, both in the letters' own
+                // units from where the text starts): open from a hairline
+                // on the snap, then, in the out, shut back into it once
+                // the letters start to leave.
+                let lw = max(2.0 * (g.line_c.x - left), size)
+                let ob = lr_snap((s - t0) / (2.07 * kr)) - lr_snap((q * 1.25 - 0.15) / 0.65)
+                let alive = step(t0, s) * (1.0 - step(0.85, q * 1.25))
+                let hair = 0.02 * size
+                // The words slide in from the right (2.4 caps) on a slower
+                // snap that starts a hair before the box: the sweep
+                // crosses the line, and each word lands as it is crossed.
+                let sw = lr_snap((s - t0 + 0.067 * kr) / (2.87 * kr))
+                let wa = clamp((wl - left) / lw, 0.0, 1.0)
+                let wb = clamp((wl + g.word_w + 0.3 * size - left) / lw, wa + 0.01, 1.0)
+                let slide = clamp((wb - sw) / (wb - wa), 0.0, 1.0) * 2.4
+                if g.copy > 0.5 {
+                    // A piece of the box (each letter lays the same one;
+                    // the vertex stretches the hyphen over it).
+                    o_shape = alpha0
+                    o_pos = vec3(0.0, 0.0, 0.0 - 0.01 * size)
+                    o_rot = vec4(0.0, 0.0, 0.0, 1.0)
+                    o_scale = vec3(alive, alive, alive)
+                    o_attr = vec4(left, stop - 1.5 * sc * size, left + max(ob * (lw + 0.78 * size), hair) * sc, stop)
+                    o_color = vec4(ob, alive, g.word, 0.0)
+                    o_info = vec4(0.0, 20.0, g.word_w, sc)
+                } else {
+                    o_pos = vec3(px + slide * size * sc, py + m.x * size * sc, g.rest.z)
+                    o_scale = vec3(sc, sc * m.y, sc)
+                    // Where the box's right edge cuts the letter (x in its
+                    // ink box): in the block, then in the tall frame's word.
+                    let gx = g.size.x * 0.5 - slide * size
+                    let rb = (max(ob * (lw + 0.78 * size), hair) * alive - 0.38 * size - 100.0 * (1.0 - alive) - (g.rest.x - left) + gx) / max(g.size.x, 0.0001)
+                    let rt = (max(ob * (g.word_w + 0.78 * size), hair) * alive - 0.38 * size - 100.0 * (1.0 - alive) - (g.rest.x - wl) + gx) / max(g.size.x, 0.0001)
+                    let lo = (c_lo - gb) / (2.0 * hy * m.y)
+                    let hi = (c_hi - gb) / (2.0 * hy * m.y)
+                    o_attr = vec4(lo, hi, rb, g.word)
+                    o_color = vec4(lo, hi, slide, yl + m.x)
+                    o_info = vec4(g.rest.x - wl, 10.0 + clamp(rt, -4.0, 4.0), g.word_w, sc)
+                }
+            }
+        } elif fm < 1.5 {
+            // ---- SHUFFLE BUILD ----
+            // `s` runs from the text's arrival (the build), `pos` is the
+            // place in the phrase (the fold away keeps to the phrase).
+            let s = phrase_s()
+            let pos = wrap(beat, 16.0)
+            let n = max(g.count, 1.0)
+            let cyc = wrap(floor(beat / 16.0), 61.0)
+            let pace = 1.6 - 1.2 * clamp(build, 0.0, 1.0)
+            // A text that lands mid-phrase finds the field open: it builds
+            // at once.
+            let late = step(1.0, pos - s)
+            if g.copy > 3.5 {
+                // THE STACK'S SIZE for the backdrop: a bar (the alphabet's
+                // `|`) across the bottom band of the picture, coloured with
+                // the stack's height and width there.
+                let d = stack_dims(0.0, n)
+                let f = stack_fit(d)
+                let bar = 1.0 - step(0.5, g.index)
+                o_pos = vec3(0.0, -4.5, 0.0)
+                o_scale = vec3(40.0 * bar, 0.5 * bar, bar)
+                o_shape = if alphas > 0.5 { alpha0 } else { g.shape }
+                o_attr = vec4(d.y * f / 10.0, d.z * f / 10.0, 2.0, 0.0)
+            } elif g.copy < 0.5 {
+                // THE STACK, fitted into the top of the picture.
+                let d = stack_dims(g.word, n)
+                let hgt = d.y
+                let bw = d.z
+                let above = d.x
+                let f = stack_fit(d)
+                let sw = min(4.0 / max(g.word_w, 0.05), 4.0 / 1.35)
+                // The settle: loose letters close up as the stack lands
+                // (and, once every letter is out at the end, the ghost
+                // eases back to the loose stack the next phrase lands in).
+                let settle_k = ease_io((s - 6.0 + 1.5) / 1.5) * (1.0 - sb_lay(pos))
+                let trk = 0.07 * (1.0 - settle_k)
+                let x_in = (g.rest.x - (g.word_c.x - g.word_w * 0.5)) * (1.0 + trk)
+                let top = 2.0 + hgt * f * 0.5
+                let x = (0.0 - bw * 0.5 + x_in * sw) * f
+                let y = top - (above + sw * size * 0.5) * f + (g.rest.y - g.line_c.y) * sw * f
+                // The shuffle: in over a bar from beat 1, out over the last
+                // two beats; the last to land stays red and leaves last.
+                let r = shuffle_rank(g.index, n, cyc * 5.0 + 1.0)
+                let t_in = sb_pop_at(r, n, 1.0 - 0.75 * late, 3.25 * pace, beat_amt)
+                let ro = if r > n - 1.5 { n - 1.0 } else { shuffle_rank(g.index, n, cyc * 5.0 + 4.0) * (n - 1.0) / n }
+                let t_out = drop_at(ro, n, 13.5, 1.75, beat_amt)
+                let age = s - t_in
+                let shown = step(0.0, age) * (1.0 - step(t_out, pos))
+                let keep = step(n - 1.5, r)
+                // The red one ticks on every downbeat of the hold (with
+                // BEAT).
+                let tick = keep * exp(0.0 - bar * 4.0 * 6.0) * step(6.0, s) * (1.0 - step(13.5, pos)) * beat_amt
+                let slam = 1.0 + 0.3 * (1.0 - ease_io(age / 0.3)) + 0.06 * tick
+                let red = max(1.0 - smoothstep(0.0, 0.75, age), keep)
+                let leaving = smoothstep(t_out - 0.5, t_out - 0.05, pos) * (1.0 - keep)
+                // THE GHOST: a letter that is not in, while the phrase is
+                // between titles, stays in its place as a grey underprint
+                // (the backdrop fades it).
+                let ghost = (1.0 - shown) * step(0.001, sb_ghost(s, pos, late, pace))
+                o_pos = vec3(x, y, 0.0 - 0.01 * ghost)
+                o_scale = vec3(max(sw * f * slam * shown, sw * f * ghost))
+                o_attr = vec4(max(red, leaving), 0.0, 0.0, 3.0 * ghost)
+            } else {
+                // THE BANDS: the line as one run, three times, each copy
+                // with its own shuffle, for the outline rows.
+                let gapw = 0.9 * size
+                let ks = min(0.62, 7.8 / (width + gapw))
+                let yb = -1.5 - (g.copy - 1.0)
+                let x = -3.9 + (g.rest.x + width * 0.5 + gapw * 0.5) * ks
+                let y = yb + (g.rest.y - g.line_c.y) * ks
+                let r = shuffle_rank(g.index, n, cyc * 5.0 + 1.7 * g.copy + 2.0)
+                let t_in = sb_pop_at(r, n, 0.75 * (1.0 - late), 3.75 * pace, beat_amt)
+                let t_out = drop_at(shuffle_rank(g.index, n, cyc * 5.0 + 1.3 * g.copy + 3.0), n, 13.75, 1.5, beat_amt)
+                let age = s - t_in
+                let shown = step(0.0, age) * (1.0 - step(t_out, pos))
+                o_pos = vec3(x, y, 0.0)
+                o_scale = vec3(ks * shown)
+                o_attr = vec4(0.0, 1.0 - smoothstep(0.0, 0.5, age), 1.0, 0.0)
+            }
+        } elif fm < 2.5 {
+            // ---- GIANT BUILD ----
+            let s = gb_s(time, text_at, bpm, beat)
+            let p8 = wrap(beat, 8.0)
+            let ln = g.line
+            let n = max(g.lines, 1.0)
+            let r = width * 0.5
+            // The lines are laid out flush left (their ink starts
+            // together); each is moved flush right by its ink, so a
+            // wrapped line's trailing space never opens a gap at the post.
+            let lw = max(2.0 * (g.line_c.x + r), size * 0.2)
+            let sh = r - (lw - r)
+            let l0 = r - lw
+            let rx = g.rest.x + sh
+            let gdur = 0.95 * knob(rise)
+            let spr = knob(stagger)
+            // THE STRIP: the grown width between this letter's slot (its
+            // ink span) and the post places it; the grown width of the slot
+            // itself is its size, so it fills its slot exactly.
+            let half = max(g.size.x * 0.5, size * 0.02)
+            let xr = min(rx + half, r)
+            let xl = rx - half
+            let nsteps = 20.0
+            let dx = (r - xr) / nsteps
+            let acc = 0.0
+            let k = 0.0
+            while k < nsteps - 0.5 {
+                let xs = xr + (k + 0.5) * dx
+                acc = acc + gb_grow(clamp((xs - l0) / lw, 0.0, 1.0), ln, n, s, p8, gdur, spr) * dx
+                k = k + 1.0
+            }
+            let dw = (xr - xl) / 6.0
+            let slot = 0.0
+            let j = 0.0
+            while j < 5.5 {
+                let xs = xl + (j + 0.5) * dw
+                slot = slot + gb_grow(clamp((xs - l0) / lw, 0.0, 1.0), ln, n, s, p8, gdur, spr) * dw
+                j = j + 1.0
+            }
+            let own = slot / max(xr - xl, 0.0001)
+            // Grown about the baseline (top-anchored cap-high lines).
+            let pitch = (height - size) / max(n - 1.0, 1.0)
+            let base = height * 0.5 - size - ln * pitch
+            // A later line hangs low until it is out, then tucks up.
+            let line_in = gb_expo((s - gb_t0(ln, n) - gb_span(n) * spr * 0.85) / 1.2)
+            let hang = step(0.5, ln) * (1.0 - line_in) * size * 0.32 * knob(tuck)
+            o_pos = vec3(r - acc - slot * 0.5, base + (g.rest.y - base) * own - hang, 0.0)
+            o_scale = vec3(max(own, 0.0001))
+            // THE TALL FRAME (the vertex lays every word on a row of its
+            // own, flush right on the post): the same strip along the word.
+            let nw = max(g.words, 1.0)
+            let ww = max(g.word_w, size * 0.1)
+            let wr = g.word_c.x + sh + ww * 0.5
+            let wl = wr - ww
+            let xrw = min(rx + half, wr)
+            let dxw = (wr - xrw) / nsteps
+            let accw = 0.0
+            let kw = 0.0
+            while kw < nsteps - 0.5 {
+                let xs = xrw + (kw + 0.5) * dxw
+                accw = accw + gb_grow_row(clamp((xs - wl) / ww, 0.0, 1.0), g.word, nw, s, p8, gdur, spr) * dxw
+                kw = kw + 1.0
+            }
+            let dww = (xrw - xl) / 6.0
+            let slotw = 0.0
+            let jw = 0.0
+            while jw < 5.5 {
+                let xs = xl + (jw + 0.5) * dww
+                slotw = slotw + gb_grow_row(clamp((xs - wl) / ww, 0.0, 1.0), g.word, nw, s, p8, gdur, spr) * dww
+                jw = jw + 1.0
+            }
+            let ownw = slotw / max(xrw - xl, 0.0001)
+            let row_in = gb_expo((s - gb_t0_row(g.word, nw) - 1.1 * spr * 0.85) / 1.2)
+            let hangw = step(0.5, g.word) * (1.0 - row_in) * size * 0.32 * knob(tuck)
+            o_info = vec4(0.0 - accw - slotw * 0.5, (g.rest.y - base) * ownw - hangw, ww, ownw)
+            o_attr = vec4(g.word, 0.0, 0.0, 0.0)
+            if g.copy > 0.5 {
+                // THE GHOST (the second copy): the stack in grey, fully
+                // out, showing once the lines are drawn back into the
+                // post and held until the next phrase's first letters are
+                // out (the frame is never empty between phrases or when a
+                // text arrives).
+                let gl = max(smoothstep(7.2, 7.6, p8) * step(3.0, s), 1.0 - smoothstep(0.75, 1.5, s))
+                o_pos = vec3((xr + xl) * 0.5, g.rest.y, 0.0 - 0.02 * size)
+                o_scale = vec3(step(0.001, gl))
+                o_info = vec4(0.0 - (wr - xrw) - (xrw - xl) * 0.5, g.rest.y - base, ww, 1.0)
+                o_attr = vec4(g.word, gl, 0.0, 0.0)
+            }
+        } elif fm < 3.5 {
+            // ---- SHUFFLE CLASSIC ----
+            let s = phrase_s()
+            let pos = wrap(beat, 16.0)
+            let late = step(1.0, pos - s)
+            let n = max(g.count, 1.0)
+            let cyc = wrap(floor(beat / 16.0), 61.0)
+            let pace = 1.6 - 1.2 * clamp(build, 0.0, 1.0)
+            let gap = run_gap()
+            let x_run = g.rest.x + width * 0.5 + gap * 0.5
+            if g.copy > 3.5 {
+                // THE SPANS: a bar per word (every letter of a word draws
+                // the same one), coloured (left, right) / run length, run
+                // length / 32.
+                let len = width + gap
+                let left = g.word_c.x - g.word_w * 0.5 + width * 0.5 + gap * 0.5
+                let on = 1.0 - step(31.5, g.word)
+                o_pos = vec3(-7.75 + g.word * 0.5, -2.25, 0.0)
+                o_scale = vec3(0.5 * on, 0.5 * on, on)
+                o_shape = if alphas > 0.5 { alpha0 } else { g.shape }
+                o_attr = vec4(left / len, (left + g.word_w) / len, len / 32.0, 2.0)
+            } elif g.copy < 0.5 {
+                // THE SOLID RUN: the title once, upright, at full
+                // resolution; every word switches on in its own order over
+                // its own stretch (they start together or a little after,
+                // and finish apart).
+                let ka = run_ka()
+                let rc = word_rank(g, cyc * 5.0 + 1.0)
+                let w0 = 1.8 + 0.2 * hash1(g.word * 3.1 + 0.7 + cyc)
+                let w1 = 3.65 + 0.35 * hash1(g.word * 5.3 + 0.1 + cyc)
+                let t_in = sc_pop_at(rc.x, rc.y, w0 - (w0 - 0.25) * late, (w1 - w0) * pace, beat_amt)
+                let t_out = drop_at(shuffle_rank(g.index, n, cyc * 5.0 + 4.0), n, 13.5, 1.5, beat_amt)
+                let shown = step(t_in, s) * (1.0 - step(t_out, pos))
+                let c = g.char
+                let punct = step(abs(c - 46.0), 0.5) + step(abs(c - 44.0), 0.5) + step(abs(c - 33.0), 0.5) + step(abs(c - 63.0), 0.5)
+                // THE GHOST: a letter that is not on, while the phrase is
+                // between titles, stays in its place as a grey underprint
+                // (the backdrop fades it); once every letter is off, the
+                // spacing eases back to the next phrase's.
+                let ghost = (1.0 - shown) * step(0.001, sc_ghost(s, pos, late, pace))
+                o_pos = vec3(-7.9 + x_run * (1.0 + track_solid(s) * (1.0 - sc_lay(pos))) * ka, 2.25 + (g.rest.y - g.line_c.y) * ka, 0.0 - 0.01 * ghost)
+                o_scale = vec3(max(ka * shown, ka * ghost))
+                o_attr = vec4(min(punct, 1.0), 0.0, 0.0, 3.0 * ghost)
+            } else {
+                // THE OUTLINE RUNS: three, slanted, each in its own order.
+                let kb = run_kb()
+                let r = shuffle_rank(g.index, n, cyc * 5.0 + 1.7 * g.copy + 2.0)
+                let t_in = sc_pop_at(r, n, 1.8 - 1.55 * late, 2.6 * pace, beat_amt)
+                let t_out = drop_at(shuffle_rank(g.index, n, cyc * 5.0 + 1.3 * g.copy + 3.0), n, 13.6, 1.5, beat_amt)
+                let shown = step(t_in, s) * (1.0 - step(t_out, pos))
+                o_pos = vec3(-7.9 + x_run * (1.0 + track_rows(s)) * kb, 2.0 - g.copy + (g.rest.y - g.line_c.y) * kb, 0.0)
+                o_scale = vec3(kb * shown)
+                o_shear = vec2(0.2 * knob(slant), 0.0)
+                o_attr = vec4(0.0, 0.0, 0.0, 1.0)
+            }
+        } else {
+            // ---- MARKER BLOCK ----
+            // Copy k (the tier) into slot k of four, the text's ink fitted
+            // to a box of the text's own proportion (the backdrop's
+            // `textar`), each letter rising into place on the tier's clock.
+            let n = max(g.count, 1.0)
+            let x0 = 1000000.0
+            let x1 = -1000000.0
+            let y0 = 1000000.0
+            let y1 = -1000000.0
+            let j = 0.0
+            while j < n - 0.5 {
+                let gj = glyphs[int(j)]
+                if gj.size.x > 0.0001 {
+                    x0 = min(x0, gj.rest.x - gj.size.x * 0.5)
+                    x1 = max(x1, gj.rest.x + gj.size.x * 0.5)
+                    y0 = min(y0, gj.rest.y - gj.size.y * 0.5)
+                    y1 = max(y1, gj.rest.y + gj.size.y * 0.5)
+                }
+                j = j + 1.0
+            }
+            let lw = max(x1 - x0, 0.001)
+            let lh = max(y1 - y0, 0.001)
+            let cx = (x0 + x1) * 0.5
+            let cy = (y0 + y1) * 0.5
+            let a = clamp(width / max(height, 0.001), 1.2, 14.0)
+            let sh = view_h / 4.0
+            let th = min(0.27 * sh, 0.94 * view_w / a)
+            let s = th / lh
+            let kx = clamp(a * th / (lw * s), 0.8, 1.2)
+            if lw * s * kx > a * th {
+                s = s * a * th / (lw * s * kx)
+            }
+            let k = g.copy
+            let ys = view_h * 0.5 - (k + 0.5) * sh
+            // The rise: letters come up from below the band, left to right.
+            let lag = 0.14 + 0.28 * clamp(steps, 0.0, 1.0)
+            let t = mb_clock(beat, time, text_at, bpm)
+            let fx = clamp((g.rest.x - x0) / lw, 0.0, 1.0)
+            let u = span01(t, 0.65 + lag * k + 0.5 * fx, 0.5)
+            let mb_rise = (1.0 - back_out(u, 0.9)) * 1.2 * th
+            // The out: the letters sink out of the closing band, left to
+            // right.
+            let to = mb_out(beat, time, text_at, bpm)
+            let dk = span01(to, 6.95 + 0.25 * fx, 0.3)
+            let sink = dk * dk * 1.2 * th
+            o_pos = vec3((g.rest.x - cx) * s * kx, (g.rest.y - cy) * s + ys - mb_rise - sink, 0.0)
+            o_scale = vec3(s * kx, s, s)
+            if k > 3.5 {
+                // THE GHOST (the fifth copy): the title at rest in slot 0,
+                // as (0, 0, 1), behind the tiers' letters, drawn only
+                // between titles (the backdrop sets it grey in the middle
+                // row of the block while the bands are shut).
+                let gl = mb_ghost(mb_ti(beat, time, text_at, bpm), to)
+                o_pos = vec3((g.rest.x - cx) * s * kx, (g.rest.y - cy) * s + view_h * 0.5 - 0.5 * sh, 0.0 - 0.01)
+                o_scale = vec3(s * kx, s, s) * step(0.001, gl)
+                o_attr = vec4(0.0, 0.0, 0.0, 3.0)
+            }
+            if g.dying > 0.5 {
+                o_scale = vec3(0.0, 0.0, 0.0)
+            }
+        }
+        o.pos = o_pos
+        o.rot = o_rot
+        o.scale = o_scale
+        o.color = o_color
+        o.info = o_info
+        o.attr = o_attr
+        o.shape = o_shape
+        o.shear = o_shear
+    }
+    // LINE RISE and GIANT BUILD frame their stacks; the picture forms keep
+    // the default framing (their glyphs draw into their pictures).
+    camera_fn: fn(c) {
+        let fm = floor(clamp(form, 0.0, 0.9999) * 5.0)
+        if fm < 0.5 {
+            // LINE RISE.
+            let s = lr_s(time, text_at, bpm, beat)
+            let tn = tan(c.fov * PI / 360.0)
+            // A margin over and under the block.
+            let ext = size * 0.6
+            let need = ((height + ext) * 0.5 * 1.22 + size * 0.3) / tn
+            let d = max(c.eye.z * 1.05, need)
+            // The hold creeps in and lifts a hair.
+            let k = smoothstep(0.0, 8.0, s)
+            let push = 1.0 - 0.045 * knob(creep) * k
+            let ty = c.target.y - size * 0.04 * knob(creep) * k
+            c.target = vec3(c.target.x, ty, 0.0)
+            c.eye = vec3(c.target.x, ty, d * push)
+        } elif fm > 1.5 && fm < 2.5 {
+            // GIANT BUILD.
+            let s = gb_s(time, text_at, bpm, beat)
+            let tn = tan(c.fov * PI / 360.0)
+            // Room for the post at the right: the frame's aspect is exact
+            // when the width chose the default distance, else the least it
+            // can be.
+            let dh = (height * 0.625 + size * 0.3) / tn
+            let asp = width * 0.575 / (max(c.eye.z, dh) * tn)
+            let extra = size * 0.36
+            let d = max(max(c.eye.z, dh), (width + extra) * 0.5 * 1.16 / (max(asp, 0.1) * tn))
+            // The hold leans in.
+            let lean = 1.0 - 0.045 * smoothstep(1.0, 8.0, s)
+            let cx = extra * 0.5
+            c.target = vec3(cx, 0.0, 0.0)
+            c.eye = vec3(cx, 0.0, d * lean)
+        }
+    }
+    look: fn() -> vec4 {
+        let fm = floor(clamp(self.p.x, 0.0, 0.9999) * 5.0)
+        if fm < 0.5 {
+            // LINE RISE.
+            let kind = self.info.y
+            // The box: solid, in the type's colour.
+            if kind > 15.0 {
+                return vec4(self.col_a.xyz, 1.0)
+            }
+            let tall = 1.0 - step(0.8, self.k_view.x / max(self.k_view.y, 1.0))
+            let lo = mix(self.attr.x, self.color.x, tall)
+            let hi = mix(self.attr.y, self.color.y, tall)
+            if self.luv.y < lo || self.luv.y > hi {
+                discard()
+            }
+            // The ghost: grey, faded in and out by its level.
+            if lo < -5000.0 {
+                return vec4(self.col_bg.xyz.mix(self.col_bg.xyz.mix(self.col_a.xyz, 0.42), clamp(-10000.0 - lo, 0.0, 1.0)), 1.0)
+            }
+            // A boxed letter: cut out of the box (the background's
+            // colour), only where the box is.
+            if kind > 5.0 {
+                if self.luv.x > mix(self.attr.z, kind - 10.0, tall) {
+                    discard()
+                }
+                return vec4(self.col_bg.xyz, 1.0)
+            }
+            return vec4(self.col_a.xyz, 1.0)
+        }
+        if fm < 1.5 {
+            // SHUFFLE BUILD, into the picture: the stack as (1, 1 - red,
+            // 0), its ghost letters as (0, 0, 1), the bands as (1, 1,
+            // fresh), the size bar as (height, width, 1) / 10; the
+            // backdrop colours them.
+            if self.attr.w > 2.5 {
+                return vec4(0.0, 0.0, 1.0, 1.0)
+            }
+            if self.attr.z > 1.5 {
+                return vec4(self.attr.x, self.attr.y, 1.0, 1.0)
+            }
+            if self.attr.z > 0.5 {
+                return vec4(1.0, 1.0, self.attr.y, 1.0)
+            }
+            return vec4(1.0, 1.0 - self.attr.x, 0.0, 1.0)
+        }
+        if fm < 2.5 {
+            // GIANT BUILD (the ghost grey, by its level).
+            if self.attr.y > 0.0005 {
+                return vec4(self.col_bg.xyz.mix(self.col_bg.xyz.mix(self.col_a.xyz, 0.42), clamp(self.attr.y, 0.0, 1.0)), 1.0)
+            }
+            return vec4(self.col_a.xyz, 1.0)
+        }
+        if fm < 3.5 {
+            // SHUFFLE CLASSIC, into the picture: the solid run as (1, 1 -
+            // red, 0), its ghost letters as (0, 0, 1), the outline runs
+            // white, the span bars as their data.
+            if self.attr.w > 2.5 {
+                return vec4(0.0, 0.0, 1.0, 1.0)
+            }
+            if self.attr.w > 1.5 {
+                return vec4(self.attr.x, self.attr.y, self.attr.z, 1.0)
+            }
+            if self.attr.w > 0.5 {
+                return vec4(1.0, 1.0, 1.0, 1.0)
+            }
+            return vec4(1.0, 1.0 - self.attr.x, 0.0, 1.0)
+        }
+        // MARKER BLOCK, into the picture (the ghost as (0, 0, 1)).
+        if self.attr.w > 2.5 {
+            return vec4(0.0, 0.0, 1.0, 1.0)
+        }
+        return vec4(1.0, 1.0, 1.0, 1.0)
+    }
+    // The vertex: LINE RISE and GIANT BUILD re-flow their stacks in a tall
+    // frame; the picture forms draw their letters as they are.
+    deform: fn(p: vec3) -> vec3 {
+        let fm = floor(clamp(self.p.x, 0.0, 0.9999) * 5.0)
+        if fm < 0.5 {
+            return self.lr_deform(p)
+        }
+        if fm > 1.5 && fm < 2.5 {
+            return self.gb_deform(p)
+        }
+        return p
+    }
+    backdrop: fn() -> vec4 {
+        let fm = floor(clamp(self.p.x, 0.0, 0.9999) * 5.0)
+        if fm < 0.5 {
+            return vec4(self.col_bg.xyz, 1.0)
+        }
+        if fm < 1.5 {
+            return self.sb_frame()
+        }
+        if fm < 2.5 {
+            return self.gb_frame()
+        }
+        if fm < 3.5 {
+            return self.sc_frame()
+        }
+        return self.mb_frame()
+    }
+    // ---- LINE RISE ----
+    // THE TALL FRAME: one word a row, every row the same height, a word
+    // too wide for the frame made smaller on its row; the stack fills the
+    // frame the camera shows before its creep, centred.
+    // (row scale, the stack's top, its left edge, 1 when tall).
+    lr_pf: fn() -> vec4 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let size = self.k_text.x
+        let lines = max(self.k_text.y, 1.0)
+        let n = max(self.k_text.w, 1.0)
+        let wdt = self.k_misc.z
+        let hgt = self.k_misc.w
+        let hh = max(max(hgt * 0.625 + size * 0.3, wdt * 0.575 / max(asp, 0.05)) * 1.05, (hgt + size * 0.6) * 0.61 + size * 0.3)
+        let vh = 2.0 * hh
+        let vw = vh * asp
+        let gap = mix(0.06, max((hgt - size) / max(lines - 1.0, 1.0) - size, 0.0) / size, step(1.5, lines))
+        let rows = (n - 1.0) * (1.0 + gap) + 1.0
+        let wt = vw * 0.84
+        // The rows' scale: the height shared out, but no wider than the
+        // frame takes the likely widest word (the widest line over its
+        // share of the words).
+        let est = wdt / max(floor(n / lines + 0.999), 1.0)
+        let cap = min(vh * 0.7 / (rows * size), wt / max(est, size * 0.3))
+        return vec4(cap, cap * size * rows * 0.5, 0.0 - wt * 0.5, 1.0 - step(0.8, asp))
+    }
+    lr_gap: fn() -> float {
+        let size = self.k_text.x
+        let lines = max(self.k_text.y, 1.0)
+        let hgt = self.k_misc.w
+        return mix(0.06, max((hgt - size) / max(lines - 1.0, 1.0) - size, 0.0) / size, step(1.5, lines))
+    }
+    lr_deform: fn(p: vec3) -> vec3 {
+        let sc = self.scale
+        if abs(sc.x) < 0.000001 || abs(sc.y) < 0.000001 {
+            return p
+        }
+        let pf = self.lr_pf()
+        let kind = self.info.y
+        let size = self.k_text.x
+        let wt = 0.0 - 2.0 * pf.z
+        if kind > 15.0 {
+            // A piece of the box: the hyphen's ink box laid over the box
+            // (the block's whole line, or in the tall frame its word's,
+            // nine tenths of the row's caps).
+            let uv = self.geom.geom_uv
+            let mut r = self.attr
+            if pf.w > 0.5 {
+                let sb = min(pf.x * 0.6, wt / max(self.info.z + 0.78 * size, size * 0.1))
+                let mid = pf.y - pf.x * size * (0.5 + self.color.z * (1.0 + self.lr_gap()))
+                let w = (self.info.z + 0.78 * size) * sb
+                r = vec4(pf.z, mid - 0.75 * sb * size, pf.z + max(self.color.x * w, 0.02 * size * sb), mid + 0.75 * sb * size)
+            }
+            return (vec3(mix(r.x, r.z, uv.x), mix(r.y, r.w, uv.y), self.pos.z) - self.pos) / sc
+        }
+        if pf.w < 0.5 {
+            return p
+        }
+        let base = pf.y - pf.x * size * (1.0 + self.attr.w * (1.0 + self.lr_gap()))
+        if kind > 5.0 {
+            // A boxed word's letter: centred in its box, sliding in.
+            let sb = min(pf.x * 0.6, wt / max(self.info.z + 0.78 * size, size * 0.1))
+            let tb = base + pf.x * size * 0.5 - 0.5 * sb * size
+            let bx = pf.z + 0.38 * sb * size + (self.info.x + self.color.z * size) * sb
+            let by = tb + self.color.w * size * sb
+            let sv = sc * (sb / max(self.info.w, 0.0001))
+            return (vec3(bx, by, self.pos.z) - self.pos + sv * p) / sc
+        }
+        let sw = min(pf.x, wt / max(self.info.z, size * 0.1))
+        let px = pf.z + self.info.x * sw
+        let py = base + self.color.w * size * sw
+        let sv = sc * (sw / max(self.info.w, 0.0001)) * vec3(1.0, self.color.z, 1.0)
+        return (vec3(px, py, self.pos.z) - self.pos + sv * p) / sc
+    }
+    // ---- SHUFFLE BUILD and SHUFFLE CLASSIC ----
+    // The phrase clock (as the animator's).
+    clock: fn() -> float {
+        return min(max(self.time - self.k_view.z, 0.0) * self.bpm / 60.0, modf(self.beat, 16.0))
+    }
+    smooth_io: fn(x: float) -> float {
+        let t = clamp(x, 0.0, 1.0)
+        return t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+    }
+    // ---- SHUFFLE BUILD ----
+    // The ghost's level and the layout's ease back (as the animator's
+    // sb_ghost and sb_lay).
+    sb_ghost_s: fn(s: float, pos: float) -> float {
+        let late = step(1.0, pos - s)
+        let a = 1.0 - 0.75 * late
+        let d = 3.25 * (1.6 - 1.2 * clamp(self.build(), 0.0, 1.0))
+        return max(smoothstep(14.5, 15.0, pos), 1.0 - smoothstep(a + 0.35 * d, a + 0.55 * d, s))
+    }
+    sb_lay_s: fn(pos: float) -> float {
+        return smoothstep(15.25, 15.95, pos)
+    }
+    // The picture at a point in its own units (8 x 10, centred).
+    sb_tap: fn(p: vec2) -> vec4 {
+        return self.pic_tex.sample(vec2((p.x + 4.0) / 8.0, (5.0 - p.y) / 10.0))
+    }
+    sb_frame: fn() -> vec4 {
+        let sw = self.k_view.x
+        let sh = self.k_view.y
+        let px = self.pos * vec2(sw, sh)
+        let s = self.clock()
+        let pos = modf(self.beat, 16.0)
+        let ink = self.col_a.xyz
+        let red = self.col_c.xyz
+        // ---- the opening (on the phrase): a hairline drops through the
+        // middle and splits into the edges of the field; at the end the
+        // field folds back into it and it lifts away.
+        let cx = sw * 0.5
+        let line_in = self.smooth_io(pos / 0.7)
+        let line_out = self.smooth_io((pos - 15.45) / 0.5)
+        let open = self.smooth_io((pos - 0.45) / 1.15) * (1.0 - self.smooth_io((pos - 14.6) / 1.0))
+        let half = open * (sw * 0.5 + 4.0)
+        let hair = max(1.2, sh * 0.0016)
+        let drawn = step(px.y, min(line_in, 1.0 - line_out) * sh)
+        let dx = abs(px.x - cx)
+        let inside = smoothstep(half + 0.75, half - 0.75, dx)
+        let edge = (1.0 - smoothstep(hair * 0.5, hair * 0.5 + 1.0, abs(dx - half))) * drawn * (1.0 - smoothstep(sw * 0.3, sw * 0.5, half))
+        let mut rgb = self.col_bg.xyz.mix(self.col_b.xyz, inside)
+        // ---- the outline rows
+        let rowcap = min(sh / 9.5, sw / 6.0) * (0.55 + 0.9 * clamp(self.rows(), 0.0, 1.0))
+        let pitch = rowcap * 1.24
+        let yr = (px.y - sh * 0.5) / pitch + 0.5
+        let row = floor(yr)
+        let ly = fract(yr)
+        let band = modf(abs(row), 3.0)
+        let gapw = 0.9
+        let tw = max(self.k_misc.z, 0.1)
+        let ks = min(0.62, 7.8 / (tw + gapw))
+        let per = (tw + gapw) * rowcap
+        let dir = 1.0 - 2.0 * modf(abs(row), 2.0)
+        let speed = (0.35 + 0.3 * self.hash1(row * 1.7 + 0.3)) * knob(self.glide())
+        let glide_in = 1.0 - self.smooth_io(s / 6.0)
+        let glide_out = self.smooth_io((pos - 13.5) / 2.5)
+        let off = self.hash1(row * 3.1 + 0.7) * per + dir * rowcap * (speed * s + 5.0 * glide_in * glide_in + 6.0 * glide_out * glide_out)
+        let u = fract((px.x - cx + off) / per)
+        let qx = -3.9 + u * (tw + gapw) * ks
+        let qy = -1.5 - band + (0.5 - ly) * 1.24 * ks
+        // Outline: a ring of taps (dilate minus erode) a stroke wide.
+        let stroke = max(rowcap * 0.03, 1.1) / rowcap * ks
+        let c0 = self.sb_tap(vec2(qx, qy))
+        let mut dil = c0.x
+        let mut ero = c0.x
+        let mut fresh = c0.z
+        for i in 0..8 {
+            let a = float(i) * 0.7853982
+            let t = self.sb_tap(vec2(qx + cos(a) * stroke * 0.5, qy + sin(a) * stroke * 0.5))
+            dil = max(dil, t.x)
+            ero = min(ero, t.x)
+            fresh = max(fresh, t.z)
+        }
+        let outline = smoothstep(0.3, 0.7, dil) * (1.0 - smoothstep(0.3, 0.7, ero))
+        // ---- the stack, centred and as big as the frame allows (its size
+        // read from the bar in the picture), settling
+        let dat = self.sb_tap(vec2(0.0, -4.5))
+        let known = step(0.5, dat.z)
+        let bh = mix(5.4, dat.x * 10.0, known)
+        let bwid = mix(7.4, dat.y * 10.0, known)
+        let zoom = 1.0 - 0.14 * knob(self.settle()) * (1.0 - self.smooth_io((s - 4.5) / 1.5) * (1.0 - self.sb_lay_s(pos)))
+        let m = min(0.88 * sw / max(bwid, 0.5), 0.84 * sh / max(bh, 0.5)) * zoom
+        let mp = vec2(0.0, 2.0) + vec2(px.x - cx, sh * 0.5 - px.y) / m
+        let inreg = step(abs(mp.x), 4.0) * step(-0.95, mp.y) * step(mp.y, 5.0)
+        let st = self.sb_tap(mp) * inreg
+        // The letters that are in (w less the ghost letters' z); they
+        // clear the outline rows round them.
+        let stw = st.w - st.z
+        let mut clear = stw
+        let kr = 0.075
+        for i in 0..12 {
+            let a = float(i) * 0.5235988
+            let d = vec2(cos(a), sin(a))
+            let t1 = self.sb_tap(mp + d * kr)
+            let t2 = self.sb_tap(mp + d * kr * 0.5)
+            clear = max(clear, (t1.w - t1.z) * inreg)
+            clear = max(clear, (t2.w - t2.z) * inreg)
+        }
+        let line_col = self.col_b.xyz.mix(ink, 0.24 + 0.5 * fresh)
+        rgb = rgb.mix(line_col, outline * inside * (1.0 - clear))
+        let fw = max(abs(dFdx(stw)) + abs(dFdy(stw)), 0.0001)
+        let cov = smoothstep(0.5 - fw * 0.75, 0.5 + fw * 0.75, stw)
+        let redness = clamp(1.0 - st.y / max(stw, 0.001), 0.0, 1.0)
+        // THE GHOST: the letters not in, grey, between titles.
+        let fwg = max(abs(dFdx(st.z)) + abs(dFdy(st.z)), 0.0001)
+        let gl = self.sb_ghost_s(s, pos)
+        if gl > 0.001 {
+            let gcov = smoothstep(0.5 - fwg * 0.75, 0.5 + fwg * 0.75, st.z)
+            rgb = rgb.mix(self.col_bg.xyz.mix(ink, 0.42), gcov * gl)
+        }
+        rgb = rgb.mix(ink.mix(red, redness), cov)
+        rgb = rgb.mix(red, edge)
+        return vec4(rgb, 1.0)
+    }
+    // ---- GIANT BUILD ----
+    // THE TALL FRAME: one word a row, every row the same height (a word too
+    // wide for the frame made smaller on its row), flush right on the post,
+    // the stack and its post centred in the frame the camera shows before
+    // it leans in. (row scale, the stack's top, its right edge, 1 when tall).
+    gb_pf: fn() -> vec4 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let size = self.k_text.x
+        let lines = max(self.k_text.y, 1.0)
+        let n = max(self.k_text.w, 1.0)
+        let wdt = self.k_misc.z
+        let hgt = self.k_misc.w
+        let hh = max(max(hgt * 0.625 + size * 0.3, wdt * 0.575 / max(asp, 0.05)), (wdt + size * 0.36) * 0.58 / max(asp, 0.05))
+        let vh = 2.0 * hh
+        let vw = vh * asp
+        let nrows = (n - 1.0) * self.gb_pitch() + 1.0
+        let wt = vw * 0.8
+        let share = max(floor(n / lines + 0.999), 1.0)
+        let est = mix(1.0, 1.25, step(1.5, share)) * wdt / share
+        let cap = min(vh * 0.68 / (nrows * size), wt / max(est, size * 0.3))
+        let gp = cap * size * (0.16 + 0.08 + 0.12 * clamp(self.thick(), 0.0, 1.0))
+        let xr = size * 0.18 + (wt - gp) * 0.5
+        return vec4(cap, cap * size * (nrows * 0.5 + 0.07), xr, 1.0 - step(1.2, asp))
+    }
+    // The rows' pitch in caps (the block's own leading).
+    gb_pitch: fn() -> float {
+        let size = self.k_text.x
+        let lines = max(self.k_text.y, 1.0)
+        let hgt = self.k_misc.w
+        return mix(1.08, max((hgt - size) / max(lines - 1.0, 1.0), size) / size, step(1.5, lines))
+    }
+    gb_deform: fn(p: vec3) -> vec3 {
+        let pf = self.gb_pf()
+        let sc = self.scale
+        if pf.w < 0.5 || abs(sc.x) < 0.000001 {
+            return p
+        }
+        let size = self.k_text.x
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let wt = (pf.z - size * 0.18) * 2.0 + pf.x * size * (0.24 + 0.12 * clamp(self.thick(), 0.0, 1.0))
+        let sw = min(pf.x, wt / max(self.info.z, size * 0.1))
+        let base = pf.y - pf.x * size * (1.0 + self.attr.x * self.gb_pitch())
+        let px = pf.z + self.info.x * sw
+        let py = base + self.info.y * sw
+        let sv = vec3(self.info.w * sw)
+        return (vec3(px, py, self.pos.z) - self.pos + sv * p) / sc
+    }
+    gb_frame: fn() -> vec4 {
+        let p = self.text_plane()
+        let size = self.k_text.x
+        let wdt = self.k_misc.z
+        let hgt = self.k_misc.w
+        let s = min(max(self.time - self.k_view.z, 0.0) * self.bpm / 60.0, modf(self.beat, 8.0))
+        let p8 = modf(self.beat, 8.0)
+        // THE POST: a red bar at the right of the block, drawn down first,
+        // pulled up to a stub at the end of the phrase.
+        // In the tall frame the post stands at the stack of rows.
+        let pf = self.gb_pf()
+        let tall = pf.w
+        let ps = mix(size, pf.x * size, tall)
+        let nrows = max(self.k_text.w, 1.0)
+        let th = ps * (0.08 + 0.12 * clamp(self.thick(), 0.0, 1.0))
+        let x0 = mix(wdt * 0.5, pf.z, tall) + ps * 0.16
+        let top = mix(hgt * 0.5, pf.y, tall)
+        let full = mix(hgt, pf.x * size * ((nrows - 1.0) * self.gb_pitch() + 1.0), tall)
+        let wblk = mix(wdt, (pf.z - size * 0.18) * 2.0 + ps * (0.24 + 0.12 * clamp(self.thick(), 0.0, 1.0)), tall)
+        let din = 1.0 - pow(1.0 - clamp(s / 0.6, 0.0, 1.0), 4.0)
+        let dout = clamp((p8 - 7.45) / 0.5, 0.0, 1.0) * step(3.0, s)
+        let stub = ps * 0.18
+        let len = mix(mix(stub, full, din), stub, dout * dout * (3.0 - 2.0 * dout))
+        let fx = max(self.fwidth(p.x), 0.00001)
+        let fy = max(self.fwidth(p.y), 0.00001)
+        let inx = clamp((p.x - x0) / fx + 0.5, 0.0, 1.0) * clamp((x0 + th - p.x) / fx + 0.5, 0.0, 1.0)
+        let iny = clamp((top - p.y) / fy + 0.5, 0.0, 1.0) * clamp((p.y - (top - len)) / fy + 0.5, 0.0, 1.0)
+        // THE FOOT: once the lines are out, a thin rule runs from the
+        // post's foot along under the block, and runs back in first.
+        let fth = th * 0.42
+        let fin = 1.0 - pow(2.0, 0.0 - 9.0 * clamp((s - 4.0) / 1.1, 0.0, 1.0))
+        let fout = clamp((p8 - 6.25) / 0.5, 0.0, 1.0) * step(3.0, s)
+        let flen = (wblk + ps * 0.16) * fin * (1.0 - fout * fout * (3.0 - 2.0 * fout))
+        let fy0 = top - full - ps * 0.14
+        let footx = clamp((p.x - (x0 - flen)) / fx + 0.5, 0.0, 1.0) * clamp((x0 + th - p.x) / fx + 0.5, 0.0, 1.0)
+        let footy = clamp((p.y - fy0) / fy + 0.5, 0.0, 1.0) * clamp((fy0 + fth - p.y) / fy + 0.5, 0.0, 1.0)
+        let foot = footx * footy * step(0.0001, flen)
+        return vec4(self.col_bg.xyz.mix(self.col_c.xyz, max(inx * iny, foot)), 1.0)
+    }
+    // ---- SHUFFLE CLASSIC ----
+    // The ghost's level (as the animator's sc_ghost).
+    sc_ghost_s: fn(s: float, pos: float) -> float {
+        let late = step(1.0, pos - s)
+        let a = 1.9 - 1.65 * late
+        let d = 1.85 * (1.6 - 1.2 * clamp(self.build(), 0.0, 1.0))
+        return max(smoothstep(14.4, 15.0, pos), 1.0 - smoothstep(a + 0.4 * d, a + 0.65 * d, s))
+    }
+    // A steep sigmoid (the strong slow-in slow-out).
+    steep: fn(x: float, k: float) -> float {
+        let t = clamp(x, 0.0, 1.0)
+        let a = pow(t, k)
+        return a / max(a + pow(1.0 - t, k), 0.00001)
+    }
+    // The picture at a point in its own units (16 x 6, centred).
+    sc_tap: fn(p: vec2) -> vec4 {
+        return self.pic_tex.sample(vec2((p.x + 8.0) / 16.0, (3.0 - p.y) / 6.0))
+    }
+    // An outline run's ink at run position u (caps) and height dy (caps
+    // above the row's middle) in band b: (outline, ink).
+    outline_at: fn(u: float, dy: float, b: float, kb: float, stroke: float) -> vec2 {
+        let q = vec2(-7.9 + u * kb, 1.0 - b + dy * kb)
+        let c0 = self.sc_tap(q).x
+        let mut dil = c0
+        let mut ero = c0
+        for i in 0..8 {
+            let a = float(i) * 0.7853982
+            let t = self.sc_tap(q + vec2(cos(a), sin(a)) * stroke * 0.5).x
+            dil = max(dil, t)
+            ero = min(ero, t)
+        }
+        return vec2(smoothstep(0.3, 0.7, dil) * (1.0 - smoothstep(0.3, 0.7, ero)), c0)
+    }
+    sc_frame: fn() -> vec4 {
+        let sw = self.k_view.x
+        let sh = self.k_view.y
+        let px = self.pos * vec2(sw, sh)
+        let s = self.clock()
+        let pos = modf(self.beat, 16.0)
+        let late = step(1.0, pos - s)
+        let cx = sw * 0.5
+        let cy = sh * 0.5
+        // ---- the field: a red hairline thickening into white, and back
+        let open = max(self.steep(pos / 2.0, 5.0), late) * (1.0 - self.steep((pos - 14.9) / 0.9, 3.0))
+        let half = open * (cy + 2.0)
+        let hair = max(1.0, sh * 0.0014)
+        let line_w = (1.0 - self.smooth_io((pos - 15.6) / 0.4)) * (sw * 0.5 + 2.0)
+        let dyl = abs(px.y - cy)
+        let inside = smoothstep(half + 0.6, half - 0.6, dyl)
+        let edge = (1.0 - smoothstep(hair * 0.5, hair * 0.5 + 0.8, abs(dyl - half))) * (1.0 - smoothstep(sh * 0.08, sh * 0.3, half)) * step(abs(px.x - cx), line_w)
+        let paper = self.col_a.xyz
+        let mut rgb = self.col_bg.xyz.mix(paper, inside)
+        // ---- the spans: the run's length and the widest word
+        let nw = clamp(self.k_text.w, 1.0, 32.0)
+        let mut len = 1.0
+        let mut widest = 0.1
+        let mut i = 0.0
+        loop {
+            if i > nw - 0.5 {
+                break
+            }
+            let d = self.sc_tap(vec2(-7.75 + i * 0.5, -2.25))
+            len = max(d.z * 32.0, 0.1)
+            widest = max(widest, (d.y - d.x) * len)
+            i = i + 1.0
+        }
+        // (once every letter is off, the page eases back to where the next
+        // phrase starts: its spacing here, its zoom below)
+        let lay = smoothstep(15.1, 15.9, pos)
+        let ta = 0.06 * self.smooth_io((s - 5.5) / 1.4) * (1.0 - lay)
+        let tb = 0.065 - 0.082 * self.smooth_io((s - 5.5) / 1.4)
+        let ka = min(1.0, 15.6 / (len * 1.07))
+        let kb = min(0.62, 15.6 / (len * 1.08))
+        // ---- the page: the stack as big as the frame allows, zooming in
+        // to that size as it settles
+        let pitch = 1.13
+        let cap_full = min(0.76 * sh / (nw * pitch - 0.13), 0.9 * sw / (widest * 1.06))
+        let zoom = 1.0 - 0.22 * knob(self.settle()) * (1.0 - self.steep((s - 4.93) / 1.2, 3.0) * (1.0 - lay))
+        let cap = cap_full * zoom
+        let xs = (px.x - cx) / cap
+        let yr = (px.y - cy) / (cap * pitch) + nw * 0.5
+        let row = floor(yr)
+        let dy = (0.5 - fract(yr)) * pitch
+        let band = modf(abs(row), 3.0)
+        let lb = len * (1.0 + tb)
+        let stroke = max(0.026 * kb, 1.1 * kb / cap)
+        let mut solid = 0.0
+        let mut redness = 0.0
+        let mut ghost = 0.0
+        let mut line = vec2(0.0, 0.0)
+        if row > -0.5 && row < nw - 0.5 {
+            // A title row: its word solid in the middle, the outline run
+            // carrying on from its edges both ways.
+            let d = self.sc_tap(vec2(-7.75 + row * 0.5, -2.25))
+            let wl = d.x * len
+            let wr = d.y * len
+            let la = wl * (1.0 + ta)
+            let ra = wr * (1.0 + ta)
+            let ca = (la + ra) * 0.5
+            // (the solid run is read on both sides of the split so its
+            // edge stays smooth)
+            let st = self.sc_tap(vec2(-7.9 + (ca + xs) * ka, 2.25 + dy * ka))
+            // (the letters that are on: w less the ghost letters' z)
+            let stw = st.w - st.z
+            let fw = clamp(abs(dFdx(stw)) + abs(dFdy(stw)), 0.0001, 0.3)
+            let fwg = clamp(abs(dFdx(st.z)) + abs(dFdy(st.z)), 0.0001, 0.3)
+            if xs > la - ca - 0.12 && xs < ra - ca + 0.12 {
+                solid = smoothstep(0.5 - fw * 0.75, 0.5 + fw * 0.75, stw)
+                redness = clamp(1.0 - st.y / max(stw, 0.001), 0.0, 1.0)
+                ghost = smoothstep(0.5 - fwg * 0.75, 0.5 + fwg * 0.75, st.z)
+            } else {
+                // (the run's own copy of the word, whose slant reaches past
+                // its edge, is left out)
+                let mut u = wr * (1.0 + tb) + (xs - (ra - ca))
+                let mut keep = step(wr * (1.0 + tb) + 0.13, u)
+                if xs < 0.0 {
+                    u = wl * (1.0 + tb) + (xs - (la - ca))
+                    keep = step(u, wl * (1.0 + tb) - 0.13)
+                }
+                line = self.outline_at(modf(u + lb * 64.0, lb), dy, band, kb, stroke) * keep
+            }
+        } else {
+            // An outline row: the three above and below the title each
+            // centre a word of the title at their own place (the first or
+            // the last word, a little off the middle), the rest by a hash.
+            let above = 0.0 - row
+            let below = row - nw + 1.0
+            let mut wsel = -1.0
+            let mut dx = 0.0
+            if above > 0.5 && above < 3.5 {
+                wsel = if above < 1.5 { nw - 1.0 } else { 0.0 }
+                dx = if above < 1.5 { 0.64 } elif above < 2.5 { 2.18 } else { 6.4 }
+            }
+            if below > 0.5 && below < 3.5 {
+                wsel = if below < 1.5 { 0.0 } else { nw - 1.0 }
+                dx = if below < 1.5 { -2.0 } elif below < 2.5 { 1.72 } else { -2.2 }
+            }
+            let mut u = xs + self.hash1(row * 3.7 + 1.3) * lb
+            if wsel > -0.5 {
+                let dw = self.sc_tap(vec2(-7.75 + wsel * 0.5, -2.25))
+                u = xs - dx + (dw.x + dw.y) * 0.5 * len * (1.0 + tb)
+            }
+            line = self.outline_at(modf(u + lb * 64.0, lb), dy, band, kb, stroke)
+        }
+        let ink = self.col_b.xyz
+        rgb = rgb.mix(ink.mix(paper, 0.18), line.x * inside)
+        // THE GHOST: the letters not on, between titles, a grey that reads
+        // on the paper and off it (on the black while the field is shut).
+        let gl = self.sc_ghost_s(s, pos)
+        if gl > 0.001 {
+            let gcol = self.col_bg.xyz.mix(paper, 0.42).mix(paper.mix(ink, 0.38), inside)
+            rgb = rgb.mix(gcol, ghost * gl)
+        }
+        rgb = rgb.mix(ink.mix(self.col_c.xyz, redness), solid * inside)
+        rgb = rgb.mix(self.col_c.xyz, edge)
+        return vec4(rgb, 1.0)
+    }
+    // ---- MARKER BLOCK ----
+    // The text box's width : height (the glyph kernel's `a`).
+    textar: fn() -> float {
+        return clamp(self.k_misc.z / max(self.k_misc.w, 0.001), 1.2, 14.0)
+    }
+    span: fn(t: float, t0: float, d: float) -> float {
+        return clamp((t - t0) / max(d, 0.00001), 0.0, 1.0)
+    }
+    eo3: fn(x: float) -> float {
+        let u = 1.0 - clamp(x, 0.0, 1.0)
+        return 1.0 - u * u * u
+    }
+    eio: fn(x: float) -> float {
+        let t = clamp(x, 0.0, 1.0)
+        if t < 0.5 {
+            return 8.0 * t * t * t * t
+        }
+        let u = 1.0 - t
+        return 1.0 - 8.0 * u * u * u * u
+    }
+    ei2: fn(x: float) -> float {
+        let t = clamp(x, 0.0, 1.0)
+        return t * t
+    }
+    // A tier's growth step: the snap in and out at BEAT 1, toward BEAT 0
+    // an even glide over the same span (the tiers one after another still,
+    // but no step lands on the half beats).
+    tier_step: fn(x: float) -> float {
+        let ba = self.beat_amt()
+        return self.eio(x) * ba + clamp(x, 0.0, 1.0) * (1.0 - ba)
+    }
+    // The block's clocks: (beats into the in, the phrase position for the
+    // out). A text arriving in the first beats of a phrase restarts the
+    // in; one arriving later keeps the wall standing (the glyphs re-ink it).
+    mb_clk: fn() -> vec2 {
+        let p = self.beat - 8.0 * floor(self.beat / 8.0)
+        let s = max(self.time - self.k_view.z, 0.0) * self.bpm / 60.0
+        let pa = p - s
+        if pa >= -0.05 && pa < 2.5 {
+            return vec2(s, p)
+        }
+        return vec2(p, p)
+    }
+    // Tier k's row: (pitch, band half height, scale now, scale a moment
+    // ago) in frame heights.
+    rowg: fn(k: float, ti: float, to: float, sf: float, r0: float, lag: float, lw: float, bdt: float) -> vec4 {
+        let sp = self.eo3(self.span(ti, 0.4 + lag * k, 0.7))
+        let op = self.eo3(self.span(ti, 0.62 + lag * k, 0.55))
+        let s0 = 2.5 + 1.8 * lag * k
+        // OUT: the wall shrinks back to the block (outer tiers a touch
+        // first), the bands close to lines, the lines fold into the middle.
+        let o0 = 6.6 + 0.06 * (3.0 - k)
+        let sc = 1.0 + (sf - 1.0) * self.tier_step(self.span(ti, s0, 0.62)) * (1.0 - self.eio(self.span(to, o0, 0.5)))
+        let scp = 1.0 + (sf - 1.0) * self.tier_step(self.span(ti - bdt, s0, 0.62)) * (1.0 - self.eio(self.span(to - bdt, o0, 0.5)))
+        let cl = self.ei2(self.span(to, 7.1, 0.32))
+        let mg = self.eo3(self.span(to, 7.28, 0.3))
+        let pitch = r0 * sc * sp * (1.0 - mg)
+        let centre = 1.0 - step(0.5, k)
+        let hb = 0.46 * min(r0 * sc * op * (1.0 - cl), max(pitch, r0 * sc * op * (1.0 - cl) * centre))
+        let hl = 0.5 * lw * mix(step(0.0001, sp), 1.0, centre)
+        return vec4(pitch, max(hb, hl), sc, scp)
+    }
+    // The picture's ink at uv, four taps across a footprint of `f` uv.
+    inkat: fn(uv: vec2, f: vec2) -> float {
+        let a = self.pic_tex.sample(uv + vec2(-0.25, -0.25) * f).x
+        let b = self.pic_tex.sample(uv + vec2(0.25, -0.25) * f).x
+        let c = self.pic_tex.sample(uv + vec2(-0.25, 0.25) * f).x
+        let d = self.pic_tex.sample(uv + vec2(0.25, 0.25) * f).x
+        return clamp((a + b + c + d) * 0.25, 0.0, 1.0)
+    }
+    // The ghost's cover at uv (z less x: the tiers' letters are white),
+    // the same four taps.
+    zat: fn(uv: vec2, f: vec2) -> float {
+        let a = self.pic_tex.sample(uv + vec2(-0.25, -0.25) * f)
+        let b = self.pic_tex.sample(uv + vec2(0.25, -0.25) * f)
+        let c = self.pic_tex.sample(uv + vec2(-0.25, 0.25) * f)
+        let d = self.pic_tex.sample(uv + vec2(0.25, 0.25) * f)
+        return clamp((a.z - a.x + b.z - b.x + c.z - c.x + d.z - d.x) * 0.25, 0.0, 1.0)
+    }
+    // A right-pointing arrow head, its tip at a, half height s.
+    arrow: fn(p: vec2, a: vec2, s: float, px: float) -> float {
+        let l = s * 1.3
+        let u = (a.x - p.x) / l
+        let edge = s * u - abs(p.y - a.y)
+        let d = min(edge * 0.8, min(u, 1.0 - u) * l)
+        return smoothstep(-0.7 * px, 0.7 * px, d)
+    }
+    mb_frame: fn() -> vec4 {
+        let res = self.k_view.xy
+        let asp = res.x / max(res.y, 1.0)
+        let px = 1.0 / max(res.y, 1.0)
+        let p = vec2(self.pos.x * asp, self.pos.y)
+        let a = self.textar()
+        let ck = self.mb_clk()
+        let ti = ck.x
+        let to = ck.y
+        let lag = 0.14 + 0.28 * clamp(self.steps(), 0.0, 1.0)
+        // THE BLOCK: its width at the start, the row pitch from the text's
+        // proportion, as many rows as fit the frame (5 to 13), and the
+        // final scale (the bands as wide as the frame).
+        let wf = mix(0.5, 0.3, clamp((asp - 0.6) / 1.2, 0.0, 1.0)) * mix(1.3, 0.72, clamp(self.growth(), 0.0, 1.0))
+        let mut w1 = wf * asp
+        let mut r0 = w1 / (a + 0.36) / 0.74
+        if r0 > 0.86 / 5.0 {
+            r0 = 0.86 / 5.0
+            w1 = r0 * 0.74 * (a + 0.36)
+        }
+        let th0 = r0 * 0.74
+        let nr = clamp(2.0 * floor((0.86 / r0 - 1.0) * 0.5) + 1.0, 5.0, 13.0)
+        let rr = (nr - 1.0) * 0.5
+        let sf = max(min(0.92 * asp / w1, 0.62 / r0), 1.0)
+        let lw = max(1.6 * px, 0.045 * th0)
+        let xc = asp * 0.5
+        // The stroke drawing in, and the lift off to the right.
+        let draw = self.eo3(self.span(ti, 0.0, 0.7))
+        let lift = self.eio(self.span(to, 7.45, 0.5))
+        let side = mix(-1.0, 1.0, step(0.5, p.y))
+        let dy = abs(p.y - 0.5)
+        let bdt = 0.12 * clamp(self.blur(), 0.0, 1.0)
+        // The kick: on each beat while the wall holds (the old KICK, 0.5,
+        // at BEAT 1).
+        let fb = self.beat - floor(self.beat)
+        let kenv = (fb / 0.1) * exp(1.0 - fb / 0.1)
+        let hold = smoothstep(4.5, 4.9, ti) * (1.0 - smoothstep(6.3, 6.6, to))
+        let kk = 0.5 * self.beat_amt() * 0.07 * w1 * sf * kenv * hold
+        let bhu = min(0.27 / 4.0, 0.94 * (4.0 / 3.0) / a)
+        let bwu = a * bhu * 0.75
+        let mut acc = 0.0
+        let mut cov = 0.0
+        let mut ink = 0.0
+        let mut tipx = 0.0
+        for jj in 0..7 {
+            let j = float(jj)
+            let on = 1.0 - step(rr + 0.1, j)
+            let k = min(ceil(j * 0.5), 3.0)
+            let g = self.rowg(k, ti, to, sf, r0, lag, lw, bdt)
+            let isc = 1.0 - step(0.5, j)
+            let cyj = mix(acc + 0.5 * g.x, 0.0, isc)
+            acc = mix(acc + g.x, 0.5 * g.x, isc)
+            let covy = clamp((g.y - abs(dy - cyj)) / px + 0.5, 0.0, 1.0) * on
+            let odd = j - 2.0 * floor(j * 0.5)
+            let xcr = xc + kk * (1.0 - isc) * side * mix(-1.0, 1.0, odd)
+            let hw = 0.5 * w1 * g.z
+            let el = 0.0 - hw + 2.0 * hw * lift
+            let er = 0.0 - hw + 2.0 * hw * draw
+            tipx = mix(tipx, xc + er, isc)
+            if covy > 0.0 {
+                let th = th0 * g.z
+                let yl = (p.y - 0.5) - side * cyj
+                let fp = vec2(bwu / (a * th), bhu / th) * px
+                let mut cs = 0.0
+                let mut isum = 0.0
+                for m in 0..8 {
+                    let f = float(m) / 7.0
+                    let st = mix(g.z, g.w, f)
+                    let rx = (p.x - xcr) * g.z / max(st, 0.0001)
+                    let cxv = clamp((rx - el) / px + 0.5, 0.0, 1.0) * clamp((er - rx) / px + 0.5, 0.0, 1.0)
+                    let uv = vec2(0.5 + rx / (a * th) * bwu, (k + 0.5) / 4.0 + yl / th * bhu)
+                    let inb = step(abs(uv.x - 0.5), 0.5)
+                    cs = cs + cxv
+                    isum = isum + cxv * inb * self.inkat(uv, fp)
+                }
+                cov = max(cov, covy * cs / 8.0)
+                ink = max(ink, covy * isum / 8.0)
+            }
+        }
+        let mut rgb = self.col_bg.xyz.mix(self.col_c.xyz, cov)
+        // THE GHOST: between titles the title waits in grey in the middle
+        // row of the block (its starting size), under the bands and the
+        // marker's line (slot 0 of the picture, at rest).
+        let gl = max(smoothstep(7.2, 7.5, to), 1.0 - smoothstep(0.9, 1.3, ti))
+        if gl > 0.001 {
+            let gu = vec2(0.5 + (p.x - xc) / (a * th0) * bwu, 0.125 + (p.y - 0.5) / th0 * bhu)
+            let gz = self.zat(gu, vec2(bwu / (a * th0), bhu / th0) * px) * step(abs(gu.x - 0.5), 0.5) * step(abs(gu.y - 0.125), 0.125)
+            let gcol = self.col_bg.xyz.mix(self.col_a.xyz, 0.42)
+            rgb = self.col_bg.xyz.mix(gcol, gz * gl).mix(self.col_c.xyz, cov)
+            // (over the marker's thin line, under the middle band once it
+            // opens)
+            let g0 = self.rowg(0.0, ti, to, sf, r0, lag, lw, bdt)
+            let thin = 1.0 - smoothstep(0.5 * lw, 0.5 * lw + 0.12 * th0, g0.y)
+            rgb = rgb.mix(gcol, gz * gl * thin)
+        }
+        rgb = rgb.mix(self.col_a.xyz, ink)
+        // The marker's tip: a small white arrow leading the stroke in and
+        // the lift out.
+        let s = max(3.2 * lw, 4.0 * px)
+        let arin = (1.0 - smoothstep(0.65, 0.9, ti)) * step(0.0001, draw)
+        let arout = smoothstep(0.0, 0.15, lift) * (1.0 - smoothstep(0.85, 1.0, lift))
+        let tip = vec2(max(tipx, xc - 0.5 * w1) + s * 1.3 + 2.0 * px, 0.5)
+        let ar = self.arrow(p, tip, s, px) * max(arin, arout)
+        rgb = rgb.mix(self.col_a.xyz, ar)
+        return vec4(rgb, 1.0)
+    }
+}

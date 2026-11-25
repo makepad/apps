@@ -1,0 +1,25 @@
+// BADGE UNITS — an emblem composed from bands of lettering, every band a
+// different outline: three short arcs curling inside the middle, a full
+// ring round them, a racetrack band round that, a thin ring tipped back in
+// space so it circles the badge in front and behind, and a sheared ribbon
+// straight across the face. Every band runs its words round its own path.
+// Each eight-bar phrase the badge builds itself band by band, holds, then
+// unwinds away before the next build.
+//
+// Drawn by the kinetic kit `402_badge_units` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "Badge Units"
+    engine: "kinetic"
+    kit: "402_badge_units"
+    category: "generative"
+    seed: 369
+    text_source: "input"
+    text: "NIGHT SHIFT CLUB"
+    case: "upper"
+    color_bg: #x0f1a2b
+    color_a: #xf6ecd5
+    color_b: #x1d4e89
+    color_c: #xf2545b
+}

@@ -1,0 +1,88 @@
+// Ported from https://github.com/gl-transitions/gl-transitions (transitions/Dreamy.glsl) by mikolalysenko, MIT licence.
+// Original notice, kept as written: "Author: mikolalysenko", "License: MIT".
+//
+// DREAMY — a soft crossfade with a sway: both decks ripple vertically
+// in a slow sine along the frame, deck A starting to sway as it goes and
+// deck B still swaying as it settles. The original has no parameters;
+// the dials are this port's own. SWAY is the ripple's height (none at 0,
+// twice the original's at 1, resting at mid on the original's), WAVES
+// how many ripples cross the frame (from a long swell at 0 to a tight
+// shimmer at 1, resting at mid on the original's). HAZE lifts both
+// decks into a milky glow at the height of the fade (0 = clear, the
+// stock). TURN tilts the ripple from up and down (0, the stock) to side
+// to side (1). SPLIT sways the red, green and blue apart into colour
+// fringes (0 = together, the stock). All five are gone at both ends of
+// the fader.
+//
+// Port notes (the same in every gl-transitions port): GL's uv runs
+// bottom-up and ours top-down, so the hook works on a flipped y and the
+// gl_from / gl_to helpers flip it back when they sample; `progress` is
+// the fader `t`; the from/to textures are deck A and B.
+//
+// The gl-transitions licence, which this port carries with it:
+//
+//   MIT License
+//
+//   Copyright (c) 2017-present gl-transitions contributors
+//
+//   Permission is hereby granted, free of charge, to any person obtaining
+//   a copy of this software and associated documentation files (the
+//   "Software"), to deal in the Software without restriction, including
+//   without limitation the rights to use, copy, modify, merge, publish,
+//   distribute, sublicense, and/or sell copies of the Software, and to
+//   permit persons to whom the Software is furnished to do so, subject to
+//   the following conditions:
+//
+//   The above copyright notice and this permission notice shall be
+//   included in all copies or substantial portions of the Software.
+//
+//   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+//   EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+//   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+//   NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+//   LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+//   OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+//   WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+{
+    name: "Dreamy"
+    engine: "transition"
+    dials: [
+        {name: "SWAY", bind: "p4", default: 0.5},
+        {name: "WAVES", bind: "p5", default: 0.5},
+        {name: "HAZE", bind: "p6", default: 0.0},
+        {name: "TURN", bind: "p7", default: 0.0},
+        {name: "SPLIT", bind: "p8", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        // The original's offset(progress, x, theta): theta is unused.
+        sway: fn(t: float, x: float) -> vec2 {
+            return vec2(0.0, 0.03 * t * cos(10.0 * (t + x)))
+        }
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            // SWAY, WAVES, HAZE, TURN and SPLIT: the ripple worked out again
+            // from terms of its own, only while one of them is off its rest
+            // and the fader is between the ends, so the stock ripple below
+            // stands as it is and both end frames are the stock's.
+            if (abs(self.user_b.x - 0.5) + abs(self.user_b.y - 0.5) + self.user_b.z + self.user_b.w + self.user_c.x) * t * (1.0 - t) > 0.0 {
+                let q = vec2(uv.x, 1.0 - uv.y)
+                let amp = 0.06 * self.user_b.x
+                let fq = mix(2.0, 18.0, self.user_b.y)
+                let ang = self.user_b.w * 1.5707963
+                let dir = vec2(sin(ang), cos(ang))
+                let along = q.x * cos(ang) - q.y * sin(ang)
+                let wa = dir * (amp * t * cos(fq * (t + along)))
+                let wb = dir * (amp * (1.0 - t) * cos(fq * (1.0 - t + along)))
+                let s = 1.0 + self.user_c.x * 3.0
+                let ca = vec3(self.gl_from(q + wa * s).x, self.gl_from(q + wa).y, self.gl_from(q + wa * (2.0 - s)).z)
+                let cb = vec3(self.gl_to(q + wb * s).x, self.gl_to(q + wb).y, self.gl_to(q + wb * (2.0 - s)).z)
+                let c = ca.mix(cb, t)
+                let lift = c.mix(c * 0.5 + vec3(0.4, 0.38, 0.46), self.user_b.z * sin(t * 3.14159265))
+                return vec4(lift, 1.0)
+            }
+            let p = vec2(uv.x, 1.0 - uv.y)
+            let a = self.gl_from(p + self.sway(t, p.x))
+            let b = self.gl_to(p + self.sway(1.0 - t, p.x))
+            return a.mix(b, t)
+        }
+    }
+}

@@ -1,0 +1,90 @@
+// BEAT SALVO — a burst of venue-laser sparks slams out on every beat, alternating left and right.
+// Dials: BURST sets the burst's reach and spark size, TRAIL lengthens the feedback smear, GLOW the bloom,
+// FALL how hard the sparks drop (0 = they hang), LIFE how long a burst burns, SPREAD how far apart the left
+// and right guns stand, SPARKS how many sparks a burst throws (200..2600).
+// Fires on the beat edge; the template for "just hit on the beat".
+{
+    name: "Beat Salvo"
+    engine: "emitters"
+    category: "generative"
+    particles: "1400 + 2400*(p7 - 0.5)"
+    size: 0.15
+
+    // PERFORMANCE DIALS — the tick reads the dial params as fx.p0..fx.p7;
+    // mid-knob reproduces the stock salvo exactly. FALL (p4) the gravity
+    // 0..0.8, LIFE (p5) a burst's life 0.4..1.8 s, SPREAD (p6) the guns'
+    // distance from the centre 1..7, SPARKS (p7) the kernel's spark count.
+    dials: [
+        {name: "BURST", bind: "p0", default: 0.5},
+        {name: "TRAIL", bind: "p1", default: 0.5},
+        {name: "GLOW", bind: "p2", default: 0.5},
+        {name: "FALL", bind: "p4", default: 0.5},
+        {name: "LIFE", bind: "p5", default: 0.5},
+        {name: "SPREAD", bind: "p6", default: 0.5},
+        {name: "SPARKS", bind: "p7", default: 0.5}
+    ]
+
+    color_bg: #x030306
+    cam_dist: 13.0
+    cam_height: 1.0
+    cam_orbit: 0.0
+
+    post: [
+        Glow{gate: 1 threshold: 0.3 strength: "0.25 * (1.8 * (0.25 + 1.5*p2))" radius: 0.75}
+        Feedback{amount: "min(0.45 + (p1-0.5)*0.8, 0.97)" zoom: 1.01 rotate: 0.0 dim: 0.85}
+    ]
+
+    frame: fn(fx) {
+        let out = []
+        // Beat edge: a bare `phase < dt*2` can miss every frame on a fixed-step clock (the thumbnail bake
+        // baked black), so the window is floored wider than one phase step. Spawns are keyed to the beat
+        // number via `slot`, so an extra frame caught by the wider window replaces the burst, not doubles it.
+        if fx.phase < max(fx.dt * 2.0, 0.075) {
+            let n = floor(fx.beat)
+            let side = modf(n, 2.0) * 2.0 - 1.0
+            let col = #x00ffcc
+            let col2 = #x0066ff
+            if side > 0.0 {
+                col = #xff2299
+                col2 = #xaa00ff
+            }
+            out.push({
+                kind: "burst"
+                slot: 10.0 + modf(n, 4.0)
+                pos: vec3(side * (4.0 + 6.0 * (fx.p6 - 0.5)), 1.0, 0.0)
+                life: 1.1 + 1.4 * (fx.p5 - 0.5)
+                // BURST dial: slam reach + spark size ride fx.p0.
+                speed: 7.0 * (0.5 + fx.p0)
+                size: 0.26 * (0.4 + 1.2 * fx.p0)
+                gravity: 0.4 + 0.8 * (fx.p4 - 0.5)
+                color: col
+                color2: col2
+                seed: n * 1.3
+            })
+        }
+        return out
+    }
+
+    // Inputs: t = life 0..1, attr = (id, seconds alive, ignition rnd, spread rnd).
+    shader: draw.DrawVjFxEmitter {
+        fx_color: fn(t: float, attr: vec4, content: vec4, cmix: float) -> vec4 {
+            let heat = clamp(1.0 - attr.y * 3.0, 0.0, 1.0)
+            let tint0 = self.e_col_a.mix(self.e_col_b, t)
+            let pal = tint0.xyz.mix(
+                content.xyz * (1.05 + 0.5 * self.time_beat.w),
+                clamp(cmix * 1.2, 0.0, 1.0)
+            )
+            let rgb = mix(pal, vec3(1.0, 0.98, 0.92), heat * heat)
+            let fade = (1.0 - t) * (1.0 - t)
+            return vec4(rgb, fade)
+        }
+
+        fx_sprite: fn(uv: vec2, tint: vec4) -> vec4 {
+            let d = length(uv - vec2(0.5, 0.5)) * 2.0
+            let core = 1.0 - smoothstep(0.0, 0.4, d)
+            let halo = 1.0 - smoothstep(0.1, 0.9, d)
+            let a = clamp(core + halo * 0.5, 0.0, 1.0) * tint.w
+            return vec4(tint.x * a, tint.y * a, tint.z * a, 0.0)
+        }
+    }
+}

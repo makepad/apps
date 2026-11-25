@@ -1,0 +1,2125 @@
+// DRUMS — text wrapped round turning cylinders, in one of nine forms the
+// FORM dial picks: BAND DRUM, a long roller printed in brickwork rows that
+// turns in a ratchet; BANDED DRUM, an open red drum of bands rolling over a
+// mirror floor; TUMBLING DRUM, a short drum made of nothing but type that
+// rocks and tumbles end over end; TWISTING SLABS, twelve two-tone slabs
+// round an invisible rolling drum; DRUM COLUMNS, a wall of upright drums
+// each turning at its own pace; WORD REELS, a slot machine of word reels
+// that spin and stop one after another; ROTUNDA, the inside of a tall drum
+// stacked with rings of type turning opposite ways; COUNTER ROLLERS, a
+// stepped stack of fat rollers, a line to each, turning opposite ways in
+// strokes; CYLINDER WALL, a colonnade of banded cylinders seen at a slant
+// that turn in strokes and climb a band a bar. Each form keeps its own
+// words, font, picture, grid and glow (`forms:` below); FORM cuts cleanly
+// between them.
+// BAND DRUM: a long roller lying across the frame, seen from a little to
+// the side, wrapped all the way round in a printed band: row under row of
+// the line, every other row shifted half a repeat like brickwork, closing
+// round the back without a seam. It turns about its length in a ratchet,
+// two half-turn strokes to a turn: each bar it rolls forward for two and a
+// half beats, runs past the mark, kicks back on beat four and rests; the
+// lead row, printed in red, goes round to the back and returns to the front
+// on the downbeat. Ticked flanges round solid end caps close both ends, and
+// two small red arrows outside the ends mark the reading line, nudging in
+// as each stroke lands.
+// BANDED DRUM: an open drum lying on its side over a black mirror floor,
+// its near end turned toward the camera, bands running its length all the
+// way round, each printed with the line: white type on red outside, and
+// through the open end the inside of the far wall, white with the bands
+// mirrored in black. The drum rolls steadily, the side facing the camera
+// going down, a turn every three bars, while the type slides along every
+// band toward the open end (a new text starts there). The seams show the
+// white inside where the inner wall is behind them; the floor gives back a
+// dimmed, fading reflection.
+// TUMBLING DRUM: a short open drum made of nothing but type: three rows of
+// the line wound round it, the middle row cut in outline, the near wall in
+// bright brushed white and the far wall showing through it mirrored and
+// dim, a white hairline round the top rim and a red one round the foot. It
+// hangs tipped toward the camera and rocks over two bars; every bar the
+// rows glide one repeat round it, the middle row the other way. On the last
+// bar of every four it tumbles end over end, a whole turn through edge-on
+// and upside down, swinging a little aside as its open ends face the eye
+// so its walls never close to a ring, settling with a small wobble on the
+// downbeat.
+// TWISTING SLABS: twelve long thin slabs stacked round an invisible drum
+// lying across the frame, each a black plate with the line in white on the
+// left and a white plate with the line in black on the right; through the
+// gaps the far slabs show their backs, upside down and inverted. The drum
+// rolls over, its front going down, a turn every eight beats; the slabs
+// rock together in their own planes, so near and far ones criss-cross; every
+// eight beats the whole drum makes an eased full turn about the upright,
+// its front moving left. One slab carries a small red arrow. Portrait
+// frames stand the drum on end and lay it down and up again instead.
+// DRUM COLUMNS: a wall of tall upright drums side by side, each wrapped top
+// to bottom in rows of the line, white type on graphite, every drum turning
+// so its front carries the type to the left, each at its own pace, with a
+// push rippling across the wall from left to right on every beat. The rows
+// are staggered from row to row and drum to drum, one row a drum printed in
+// red (a staircase across the wall), the flanks falling off into black. The
+// camera looks straight in from close by, so the rows bow, and rises and
+// sinks a little over eight bars.
+// WORD REELS: the line as a slot machine: one short graphite reel per word,
+// each seen through its own window with a grey hairline frame, the windows
+// side by side (in a tall frame stacked, or in two lines, whichever gives
+// the type more room). Every reel is printed round with the words of the
+// line, one word a row in heavy condensed type; through each window three
+// rows show, the word on the payline bright, the words before and after it
+// bowing away and dimmed. A fine red payline runs across all the windows. The
+// reels spin together, the rows running up, and snap to a stop one after
+// another on the beat, left to right, each running a little past its stop
+// and settling back, the payline flashing as it lands; while a reel spins
+// its rows drag a smear behind them, grey with a red tail, that snaps back
+// into crisp white type as it stops. A new text shows at once on the
+// payline and spins in from the next beat.
+// ROTUNDA: the camera stands inside a tall drum whose inner wall is stacked
+// with rings of type; the wall wraps round the frame, so the rows bow out
+// toward the edges, and it runs past the top and the bottom of the frame.
+// At eye level the hero rings, one for each line of the text, carry the
+// words big in white on a lit graphite band, a small red # between the
+// repeats, turning left in one stroke a bar that runs a little past the
+// mark and settles back. Above and below them narrower rings repeat the
+// lines in grey, every other ring turning the other way, ticking a quarter
+// copy on the beat or the off-beat, so the wall clicks round like a
+// clockwork in two directions. Dark grooves part the rings, a fine lip of
+// light runs along each ring's top edge, and the wall dims away from eye
+// level and toward the flanks. A new text rolls in from the right.
+// COUNTER ROLLERS: the line set as a stepped lockup, a line to a roller:
+// fat graphite rollers with rounded ends lying across the frame one above
+// the other, each printed round with its own line four times over in big
+// white type, the lockup stepping down to the right, a fine red axle
+// running through every roller across the whole frame with a short collar
+// where it leaves the ends. Neighbouring rollers turn opposite ways in
+// alternating strokes on the beat (the top one on the downbeat, the next on
+// beat three, cascading down a longer stack), every stroke easing in,
+// landing the next copy face-on and settling with a small give. One copy
+// round the top roller is red. A new text rolls in: every roller spins a
+// whole turn, top to bottom. Tall frames stack the rollers straight and
+// fill above and below with dimmed rollers repeating the lines.
+// CYLINDER WALL: a colonnade of fat upright cylinders seen at a slant from
+// low down, the row running away from the near left into the dark at the
+// right, each wound top to bottom in bands: a wide graphite band printed
+// with the line in white, then a narrow white collar printed with it small
+// in black, every fifth collar red and level across the row. Each bar the
+// cylinders turn in three strokes on the first three beats, carrying the
+// line to the left with a small overshoot, rippling down the row; on the
+// fourth beat the bands lift by one band, the near cylinder first, so the
+// wall climbs a step a bar, while the collars glide the other way. A new
+// text whirls in down the row. A wide frame shows the row running far into
+// the dark, a tall frame stands back and shows two or three cylinders big.
+// Pattern: A PICTURE ON A SURFACE in every form but ROTUNDA. The glyphs
+// draw each form's line into its own picture (BAND DRUM, BANDED DRUM,
+// TUMBLING DRUM, DRUM COLUMNS and CYLINDER WALL a seamless strip of whole
+// copies; TWISTING SLABS the line once, fitted; WORD REELS each word in its
+// own slot; COUNTER ROLLERS each line in its own row); `surface(uv)` bends
+// the grid copies into that form's drum (BAND DRUM: band, end caps, arrows;
+// BANDED DRUM: drum and its reflection; TUMBLING DRUM: the far wall and the
+// near wall as two layers; TWISTING SLABS: the twelve slabs; DRUM COLUMNS
+// and CYLINDER WALL: the visible half of each drum; WORD REELS: the arc of
+// each reel its window shows; COUNTER ROLLERS: the rollers), and the look
+// prints the picture on it. ROTUNDA is A PICTURE AND A SCREEN: each line
+// once in its own slot of the picture, and the backdrop casts every pixel
+// onto the drum's inner wall and tiles that ring's line round it. Each drum
+// is sized to the frame's aspect so nothing readable is cut.
+// Dials: FORM (nine equal ranges: BAND DRUM, BANDED DRUM, TUMBLING DRUM,
+// TWISTING SLABS, DRUM COLUMNS, WORD REELS, ROTUNDA, COUNTER ROLLERS,
+// CYLINDER WALL), ROWS (BAND DRUM: 10..18 rows round the roller; BANDED
+// DRUM: 12..22 bands; DRUM COLUMNS: the type's size against the drum; WORD
+// REELS: 6..14 rows round a reel; COUNTER ROLLERS: 3..6 copies round each
+// roller, four at the middle; CYLINDER WALL: the band's height against the
+// cylinder), SPEED (BANDED DRUM: how fast the type slides along the bands;
+// TUMBLING DRUM: how far a row glides each bar; TWISTING SLABS: how fast
+// the drum rolls: still, a turn every eight beats, every four; DRUM
+// COLUMNS: how fast the drums turn; WORD REELS: a spin every sixteen, eight
+// or four beats; ROTUNDA: how far the outer rings tick, the hero strokes
+// every two bars, every bar or every half bar; COUNTER ROLLERS: a stroke
+// every two bars, every bar, every half bar; CYLINDER WALL: how far each
+// stroke turns and how fast the collars glide), RECOIL (BAND DRUM: how far
+// a stroke runs past and kicks back), SNAP (BAND DRUM: how quickly a
+// stroke rolls to its mark: over three beats at 0, two and a half at the
+// default, under one at 1), TURNS (BANDED DRUM: turns per three
+// bars, 0, 1 or 2), MIRROR (BANDED DRUM: the reflection's strength), ROCK
+// (TUMBLING DRUM: how far it rocks), GIRTH (BAND DRUM: how thick the
+// roller is, slim to stout, its length kept), HEIGHT AMT (TUMBLING DRUM: its height against its
+// width), SWAY (TWISTING SLABS: how far the slabs rock), SWING (TWISTING
+// SLABS: the turn about the upright, off or on), PUNCH (DRUM COLUMNS: how
+// much of the turn lands as a push on the beat; ROTUNDA: from a smooth roll
+// that never rests to short hard strokes and clicks; COUNTER ROLLERS: how
+// much of the turn lands as a stroke rather than a steady roll; the middle
+// gives these two their firm strokes), LENS (DRUM COLUMNS: how close the
+// camera stands; ROTUNDA: how far back in the drum it stands, how strongly
+// the wall wraps round), SMEAR (WORD REELS: how far back the smear reaches;
+// 0 = clean spins), BEAT (how hard the beat drives the motion: 0 glides
+// with no hits on the beat, 1 the full beat; a light touch by default. The
+// strokes blend toward a steady turn at the same pace: BAND DRUM's ratchet,
+// TUMBLING DRUM's row glide, DRUM COLUMNS' pushes and ROTUNDA's and COUNTER
+// ROLLERS' strokes (on top of PUNCH), CYLINDER WALL's strokes and climb; the
+// hits shrink with it: BAND DRUM's arrows, TUMBLING DRUM's wobble, the
+// payline's flash and the reels' run past the stop. TUMBLING DRUM's tumble
+// turns slower (twice as long at 0); TWISTING SLABS' turn about the upright
+// (a tall frame's lay down) eases round softly over a longer stretch instead
+// of whipping round near the beat; WORD REELS' reels spin one at a time,
+// spread through the cycle off the beat with a soft stop, the others resting
+// on their words. BANDED DRUM has no beat to scale).
+// BAND DRUM's roller and CYLINDER WALL's row stand at the stock's slant
+// to the camera; other angles come from the deck's view gizmo.
+Kinetic{
+    name: "DRUMS"
+    text: "DANCEFLOOR"  case: @upper  font: @bold
+    depth: 0.0  copies: 12
+    picture: {width: 2048 height: 256 view: 2.0}
+    grid: {u: 192 v: 2 copies: 5}
+    colors: {bg: #x000000 a: #xffffff b: #x1e1e1e c: #xff0000}
+    dials: {form: 0.1 rows: 0.5 speed: 0.5 recoil: 0.5 snap_amt: 0.5 turns: 0.5 mirror: 0.5 rock: 0.5 girth: 0.5 height_amt: 0.5 sway: 0.5 swing: 1.0 punch: 0.5 lens: 0.5 smear: 0.5 beat_amt: 0.25}
+    form_dial: @form
+    post: [Glow{threshold: 0.97 strength: 0.25}]
+    forms: [
+        {name: "BAND DRUM"}
+        {name: "BANDED DRUM" text: "KEEP MOVING" font: @roboto weight: 680 axes: {wdth: 82} grid: {u: 256 v: 2 copies: 2} colors: {b: #x0b0b0b} post: [Glow{threshold: 0.7 strength: 0.45 radius: 1.0}]}
+        {name: "TUMBLING DRUM" text: "TURN IT UP" font: @roboto weight: 860 axes: {wdth: 118} grid: {u: 192 v: 6 copies: 2} colors: {b: #x1a1a1a} post: [Glow{threshold: 0.9 strength: 0.22}]}
+        {name: "TWISTING SLABS" text: "SHAKE IT" font: @roboto weight: 430 axes: {wdth: 140} tracking: 0.05 copies: 1 picture: {width: 2048 height: 512 view: 2.0} grid: {u: 1 v: 1 copies: 12} colors: {b: #x101010} post: []}
+        {name: "DRUM COLUMNS" text: "SPINNING" picture: {width: 4096 height: 256 view: 2.0} grid: {u: 160 v: 2 copies: 6} colors: {b: #x0b0b0b} post: [Glow{threshold: 0.93 strength: 0.18}]}
+        {name: "WORD REELS" text: "WORDS ON WHEELS" font: @roboto weight: 900 axes: {wdth: 45 opsz: 144} tracking: 0.02 copies: 1 picture: {width: 4096 height: 384 view: 3.0} grid: {u: 48 v: 2 copies: 8} colors: {b: #x1c1c1c} post: [Glow{threshold: 0.93 strength: 0.14}]}
+        {name: "ROTUNDA" text: "CHARACTERS\nIN ROTATION" font: @roboto weight: 900 axes: {wdth: 132} align: @center copies: 1 picture: {width: 4096 height: 1024 view: 4.0} grid: nil colors: {b: #x1a1a1a} post: [Glow{threshold: 0.93 strength: 0.2}]}
+        {name: "COUNTER ROLLERS" text: "ROLLING GROOVE" font: @roboto weight: 800 axes: {wdth: 112} wrap: 9.5 copies: 1 picture: {width: 2048 height: 1536 view: 12.0} grid: {u: 192 v: 48 copies: 12} colors: {b: #x181818} post: [Glow{threshold: 0.93 strength: 0.15}]}
+        {name: "CYLINDER WALL" text: "ROTATING HEADLINES" font: @roboto weight: 760 axes: {wdth: 128} picture: {width: 4096 height: 256 view: 2.0} grid: {u: 128 v: 2 copies: 14} colors: {b: #x141414} post: [Glow{threshold: 0.96 strength: 0.12}]}
+    ]
+    // The glyphs into each form's own picture. BAND DRUM's strip is worked
+    // out for every form (it is cheap); the others work out their own over
+    // it. The record is written once, at the end.
+    glyph: fn(g, o) {
+        let fm = floor(clamp(form, 0.0, 0.9999) * 9.0)
+        // BAND DRUM: whole copies of the line (text + a gap of 1.6 caps)
+        // across the picture, the line box about 60 % of its height.
+        let gap = size * 1.6
+        let k0 = 0.6 * view_h / max(height, 0.001)
+        let n0 = max(floor(view_w / ((width + gap) * k0) + 0.5), 1.0)
+        let n = if view_w / (n0 * (width + gap)) * height > 0.8 * view_h { n0 + 1.0 } else { n0 }
+        let k = view_w / (n * (width + gap))
+        let per = view_w / n
+        let x = 0.0 - view_w * 0.5 + (g.copy + 0.5) * per
+        let show = if g.copy > n - 0.5 { 0.0 } else { 1.0 }
+        let o_pos = vec3(x + g.rest.x * k, g.rest.y * k, 0.0)
+        let o_scale = vec3(k * show)
+        if fm > 0.5 {
+            if fm < 1.5 {
+                // BANDED DRUM: n copies of the line (plus a small gap),
+                // the fewest that leave room for a whole band (the type is
+                // 57 % of it) in the picture's height.
+                let gap = size * 0.45
+                let a = (width + gap) / max(height, 0.001)
+                let n = clamp(floor(view_w / (0.57 * a * view_h) * 1.04 + 0.999), 1.0, 12.0)
+                let per = view_w / n
+                let k = per / (width + gap)
+                let x = 0.0 - view_w * 0.5 + (g.copy + 0.5) * per
+                let show = if g.copy > n - 0.5 { 0.0 } else { 1.0 }
+                o_pos = vec3(x + g.rest.x * k, g.rest.y * k, 0.0)
+                o_scale = vec3(k * show)
+            } elif fm < 2.5 {
+                // TUMBLING DRUM: whole copies (text + a gap of 1.4 caps),
+                // the line box about 74 % of the picture's height.
+                let gap = size * 1.4
+                let k0 = 0.74 * view_h / max(height, 0.001)
+                let n0 = max(floor(view_w / ((width + gap) * k0) + 0.5), 1.0)
+                let n = if view_w / (n0 * (width + gap)) * height > 0.86 * view_h { n0 + 1.0 } else { n0 }
+                let k = view_w / (n * (width + gap))
+                let per = view_w / n
+                let x = 0.0 - view_w * 0.5 + (g.copy + 0.5) * per
+                let show = if g.copy > n - 0.5 { 0.0 } else { 1.0 }
+                o_pos = vec3(x + g.rest.x * k, g.rest.y * k, 0.0)
+                o_scale = vec3(k * show)
+            } elif fm < 3.5 {
+                // TWISTING SLABS: the line once, fitted to 92 % of the
+                // picture's width and 70 % of its height, centred.
+                let k = min(0.92 * view_w / max(width, 0.001), 0.7 * view_h / max(height, 0.001))
+                o_pos = g.rest * k
+                o_scale = vec3(k)
+            } elif fm < 4.5 {
+                // DRUM COLUMNS: whole copies (text + a gap of 1.2 caps)
+                // across a 16:1 picture, the line box about 92 % of its
+                // height (a little less or up to 8 % more, so the copies
+                // come out whole).
+                let gap = size * 1.2
+                let k0 = 0.92 * view_h / max(height, 0.001)
+                let n0 = max(floor(view_w / ((width + gap) * k0) + 0.5), 1.0)
+                let n = if view_w / (n0 * (width + gap)) > 1.08 * k0 { n0 + 1.0 } else { n0 }
+                let k = view_w / (n * (width + gap))
+                let per = view_w / n
+                let x = 0.0 - view_w * 0.5 + (g.copy + 0.5) * per
+                let show = if g.copy > n - 0.5 { 0.0 } else { 1.0 }
+                o_pos = vec3(x + g.rest.x * k, g.rest.y * k, 0.0)
+                o_scale = vec3(k * show)
+            } elif fm < 5.5 {
+                // WORD REELS: the picture is 32 x 3 caps: word k centred in
+                // slot k (eight slots, four caps wide), at its own size,
+                // shrunk only when it is wider than the slot; words past the
+                // eighth are left out.
+                let slot = view_w / 8.0
+                let kb = min(1.0, 0.92 * slot / max(g.word_w, 0.001))
+                let sx = 0.0 - view_w * 0.5 + (g.word + 0.5) * slot
+                let show = if g.word > 7.5 { 0.0 } else { 1.0 }
+                o_pos = vec3(sx + (g.rest.x - g.word_c.x) * kb, (g.rest.y - g.line_c.y) * kb, 0.0)
+                o_scale = vec3(kb * show)
+            } elif fm < 6.5 {
+                // ROTUNDA: four slots down the picture, line l in slot l,
+                // once, at the left of its cell: the block's width plus a
+                // gap of 1.6 caps, the caps 62 % of the slot (smaller only
+                // when a long line would not fit the slot's length).
+                let slot = view_h / 4.0
+                let w = max(width, size)
+                let k = min(0.62 * slot / size, view_w / (w + 1.6 * size))
+                let per = (w + 1.6 * size) * k
+                let x = 0.0 - view_w * 0.5 + per * 0.5
+                let y = view_h * 0.5 - (g.line + 0.5) * slot
+                let show = step(g.line, 3.5) * (1.0 - g.dying)
+                o_pos = vec3(x + (g.rest.x - g.line_c.x) * k, y + (g.rest.y - g.line_c.y) * k, 0.0)
+                o_scale = vec3(k * show)
+            } elif fm < 7.5 {
+                // COUNTER ROLLERS: each line into its own row of the picture
+                // (six rows, two caps tall, sixteen wide), all lines at one
+                // size: the caps 74 % of the row, or smaller when the widest
+                // line would not fit 94 % of its length.
+                let rowh = view_h / 6.0
+                let k = min(0.74 * rowh / max(size, 0.001), 0.94 * view_w / max(width, 0.001))
+                let show = if g.line > 5.5 { 0.0 } else { 1.0 }
+                let yc = view_h * 0.5 - (g.line + 0.5) * rowh
+                o_pos = vec3((g.rest.x - g.line_c.x) * k, yc + (g.rest.y - g.line_c.y) * k, 0.0)
+                o_scale = vec3(k * show)
+            } else {
+                // CYLINDER WALL: as DRUM COLUMNS, whole copies (text + a gap
+                // of 1.2 caps) across a 16:1 picture, the line box about 92 %
+                // of its height.
+                let gap = size * 1.2
+                let k0 = 0.92 * view_h / max(height, 0.001)
+                let n0 = max(floor(view_w / ((width + gap) * k0) + 0.5), 1.0)
+                let n = if view_w / (n0 * (width + gap)) > 1.08 * k0 { n0 + 1.0 } else { n0 }
+                let k = view_w / (n * (width + gap))
+                let per = view_w / n
+                let x = 0.0 - view_w * 0.5 + (g.copy + 0.5) * per
+                let show = if g.copy > n - 0.5 { 0.0 } else { 1.0 }
+                o_pos = vec3(x + g.rest.x * k, g.rest.y * k, 0.0)
+                o_scale = vec3(k * show)
+            }
+        }
+        o.pos = o_pos
+        o.scale = o_scale
+    }
+    camera_fn: fn(c) {
+        let fm = floor(clamp(form, 0.0, 0.9999) * 9.0)
+        if fm < 0.5 {
+            // BAND DRUM: fixed, a little above; the roller turns toward it.
+            c.eye = vec3(0.0, 1.53, 8.87)
+            c.target = vec3(0.0, -0.05, 0.0)
+            c.fov = 30.0
+        } elif fm < 1.5 {
+            c.eye = vec3(0.0, 0.0, 9.0)
+            c.target = vec3(0.0, 0.0, 0.0)
+            c.fov = 30.0
+        } elif fm < 2.5 {
+            c.eye = vec3(0.0, 0.0, 14.0)
+            c.target = vec3(0.0, 0.0, 0.0)
+            c.fov = 22.0
+        } elif fm < 3.5 {
+            // TWISTING SLABS: the scene in frame pixels of a 1920 x 1080
+            // frame (a hundredth of a unit each), the eye 2667 in front.
+            c.eye = vec3(0.0, 0.0, 26.667)
+            c.target = vec3(0.0, 0.0, 0.0)
+            c.fov = 22.895
+        } elif fm < 4.5 {
+            // DRUM COLUMNS: straight in, from 14 (flat) to 6.5 (deep) units
+            // away, the field of view keeping the same framing at the wall;
+            // the eye rises and sinks a little over eight bars.
+            let d = 14.0 - 7.5 * clamp(lens, 0.0, 1.0)
+            let y = 0.32 * sin(beat * 6.2831853 / 32.0)
+            c.eye = vec3(0.0, y, d)
+            c.target = vec3(0.0, y * 0.4, 0.0)
+            c.fov = 2.0 * atan(2.68 / d) * 57.29578
+        } elif fm < 5.5 {
+            // WORD REELS: straight in from 8 away; the frame's half height
+            // at z = 0 is 1.
+            c.eye = vec3(0.0, 0.0, 8.0)
+            c.target = vec3(0.0, 0.0, 0.0)
+            c.fov = 2.0 * atan(1.0 / 8.0) * 57.29578
+        } elif fm > 7.5 {
+            // CYLINDER WALL: a fixed camera; the row is placed and turned
+            // into its view by `surface` (which knows the frame's shape).
+            c.eye = vec3(0.0, 0.0, 10.0)
+            c.target = vec3(0.0, 0.0, 0.0)
+            c.fov = 40.0
+        } elif fm > 6.5 {
+            // COUNTER ROLLERS: straight in; the frame's half height at the
+            // rollers' axes is 1.
+            c.eye = vec3(0.0, 0.0, 6.0)
+            c.target = vec3(0.0, 0.0, 0.0)
+            c.fov = 2.0 * atan(1.0 / 6.0) * 57.29578
+        }
+        // ROTUNDA keeps the default framing: its backdrop draws the drum.
+    }
+    // ---- the hooks ----
+    // The form for the vertex stage (a helper binds to one stage).
+    form_v: fn() -> float {
+        return floor(clamp(self.p.x, 0.0, 0.9999) * 9.0)
+    }
+    surface: fn(uv: vec2) -> vec3 {
+        let fm = self.form_v()
+        if fm < 0.5 {
+            return self.bd_surface(uv)
+        }
+        if fm < 1.5 {
+            return self.bk_surface(uv)
+        }
+        if fm < 2.5 {
+            return self.tb_surface(uv)
+        }
+        if fm < 3.5 {
+            return self.ts_surface(uv)
+        }
+        if fm < 4.5 {
+            return self.dc_surface(uv)
+        }
+        if fm < 5.5 {
+            return self.wr_surface(uv)
+        }
+        // (ROTUNDA has no grid.)
+        if fm < 7.5 {
+            return self.cr_surface(uv)
+        }
+        return self.cw_surface(uv)
+    }
+    look: fn() -> vec4 {
+        if self.face < 5.5 {
+            return vec4(1.0, 1.0, 1.0, 1.0)
+        }
+        let fm = floor(clamp(self.p.x, 0.0, 0.9999) * 9.0)
+        if fm < 0.5 {
+            return self.bd_look()
+        }
+        if fm < 1.5 {
+            return self.bk_look()
+        }
+        if fm < 2.5 {
+            return self.tb_look()
+        }
+        if fm < 3.5 {
+            return self.ts_look()
+        }
+        if fm < 4.5 {
+            return self.dc_look()
+        }
+        if fm < 5.5 {
+            return self.wr_look()
+        }
+        // (ROTUNDA has no grid.)
+        if fm < 7.5 {
+            return self.cr_look()
+        }
+        return self.cw_look()
+    }
+    backdrop: fn() -> vec4 {
+        let fm = floor(clamp(self.p.x, 0.0, 0.9999) * 9.0)
+        if fm < 0.5 {
+            // BAND DRUM: a low grey pool behind the roller and a soft
+            // vignette.
+            let aspect = self.k_view.x / max(self.k_view.y, 1.0)
+            let c = vec2((self.pos.x - 0.5) * aspect, (self.pos.y - 0.5) * 1.4)
+            let pool = exp(0.0 - dot(c, c) * 1.6) * 0.07
+            let vig = 1.0 - 0.5 * smoothstep(0.4, 1.3, length(vec2((self.pos.x - 0.5) * aspect, self.pos.y - 0.5)))
+            return vec4((self.col_bg.xyz + vec3(pool, pool, pool)) * vig, 1.0)
+        }
+        if fm < 1.5 {
+            // BANDED DRUM: a black floor with a faint pool of light under
+            // the drum.
+            let asp = self.k_view.x / max(self.k_view.y, 1.0)
+            let sc = 1.34 * min(asp / 0.89, 1.0)
+            let p = self.plane_hit(vec3(0.0, 1.0, 0.0), 0.0 - sc)
+            let d = length(vec2(p.x * 0.7, p.z)) / sc
+            let onfloor = step(length(p - self.eye()), 1000.0)
+            let pool = exp(0.0 - d * d * 0.35) * 0.04 * onfloor
+            return vec4(self.col_bg.xyz + vec3(pool, pool, pool), 1.0)
+        }
+        if fm > 3.5 && fm < 4.5 {
+            // DRUM COLUMNS: black, with the faintest pool behind the wall.
+            let aspect = self.k_view.x / max(self.k_view.y, 1.0)
+            let c = vec2((self.pos.x - 0.5) * aspect, (self.pos.y - 0.5) * 1.3)
+            let pool = exp(0.0 - dot(c, c) * 2.0) * 0.03
+            return vec4(self.col_bg.xyz + vec3(pool, pool, pool), 1.0)
+        }
+        if fm > 4.5 && fm < 5.5 {
+            return self.wr_backdrop()
+        }
+        if fm > 6.5 && fm < 7.5 {
+            return self.cr_backdrop()
+        }
+        if abs(fm - 6.0) > 0.5 {
+            // TUMBLING DRUM, TWISTING SLABS and CYLINDER WALL: plain black.
+            return vec4(self.col_bg.xyz, 1.0)
+        }
+        // ROTUNDA last (its derivatives and hashes after the others return).
+        return self.rt_backdrop()
+    }
+    // ======== BAND DRUM ========
+    // THE RATCHET (vertex stage): two half-turn strokes a turn, one a bar:
+    // a smootherstep roll over 2.5 beats that runs `over` past the mark, a
+    // kick back over the next beat, a half-beat rest. Half a turn is a
+    // whole number of rows, so every stroke lands the rows level.
+    bd_turn_v: fn() -> float {
+        let b = self.beat
+        let st = floor(b / 4.0)
+        let lu = b - st * 4.0
+        let sz = 3.1415927
+        let over = sz * 0.2 * knob(self.p.w)
+        // SNAP: the roll takes `dur` beats (the stock lines at rest, the
+        // dial's own off rest).
+        let off = step(0.0001, abs(self.p_b.x - 0.5))
+        let dur = self.bd_dur_v()
+        // BEAT: the stroke and its kick back blend toward a steady roll at
+        // the same pace (half a turn a bar).
+        let ba = self.beat_amt()
+        let lin = lu * 0.25 * (1.0 - ba)
+        let r = mix(clamp(lu / 2.5, 0.0, 1.0), clamp(lu / dur, 0.0, 1.0), off)
+        let e = r * r * r * (r * (r * 6.0 - 15.0) + 10.0) * ba + lin
+        let k = mix(clamp((lu - 2.5) / 1.0, 0.0, 1.0), clamp(lu - dur, 0.0, 1.0), off)
+        let back = k * k * (3.0 - 2.0 * k) * ba + lin
+        return 0.0 - (modf(st, 2.0) * sz + e * (sz + over) - over * back)
+    }
+    // SNAP's roll in beats: three at 0, the stock two and a half at rest,
+    // three quarters at 1 (the kick back takes the beat after it).
+    bd_dur_v: fn() -> float {
+        let d = clamp(self.p_b.x, 0.0, 1.0)
+        return if d < 0.5 { 2.5 + (0.5 - d) } else { 2.5 - (d - 0.5) * 3.5 }
+    }
+    // The roller's size for this frame's aspect: (R, L).
+    bd_dims_v: fn() -> vec2 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let s = clamp(asp / 1.2, 0.56, 1.0)
+        let r = 1.3 * s
+        return vec2(r * (1.0 + 0.4 * (self.girth() - 0.5)), r * clamp(0.5 + 0.7 * asp, 0.85, 2.1))
+    }
+    // How far the roller is turned toward the camera (its left end
+    // nearer): 0.45 rad, less in a tall frame, swaying a few degrees over
+    // eight bars.
+    bd_yaw_v: fn() -> float {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let fit = 0.6 + 0.4 * clamp((asp - 0.56) / 1.0, 0.0, 1.0)
+        return 0.45 * fit + 0.05 * sin(self.beat * 6.2831853 / 32.0)
+    }
+    bd_surface: fn(uv: vec2) -> vec3 {
+        let dm = self.bd_dims_v()
+        let r = dm.x
+        let l = dm.y
+        let rows = 2.0 * floor(5.0 + 4.0 * clamp(self.p.y, 0.0, 1.0) + 0.5)
+        // The lead row: an even row (it starts on a whole copy).
+        let lead = 2.0 * floor(rows * 0.25)
+        let turn = self.bd_turn_v()
+        let id = floor(self.attr.x + 0.5)
+        // The band, the whole way round: the lead row faces the camera at
+        // turn 0.
+        let a0 = 0.0 - (lead + 0.5) / rows * 6.2831853
+        let mut p = vec3(0.0, 0.0, 0.0)
+        if id < 0.5 {
+            let a = a0 + uv.x * 6.2831853 + turn
+            p = vec3((uv.y - 0.5) * 2.0 * l, sin(a) * r, cos(a) * r)
+        }
+        // The ends, turning with it: a solid cap (v 0..0.5, centre to R)
+        // and its flange ring (v 0.5..1, R .. 1.16 R).
+        if id > 0.5 && id < 2.5 {
+            let side = id * 2.0 - 3.0
+            let a = uv.x * 6.2831853 + turn
+            let rr = r * min(uv.y * 2.0, 1.0 + 0.32 * max(uv.y - 0.5, 0.0))
+            p = vec3(side * l, sin(a) * rr, cos(a) * rr)
+        }
+        // The arrows: flat red pointers outside each end at the reading
+        // line, nudged in as each stroke lands.
+        if id > 2.5 {
+            let side = id * 2.0 - 7.0
+            let b = self.beat
+            let lu = b - floor(b / 4.0) * 4.0
+            let lt = mix(2.5, self.bd_dur_v(), step(0.0001, abs(self.p_b.x - 0.5)))
+            let land = exp(0.0 - max(lu - lt, 0.0) * 5.0) * step(lt, lu) * self.beat_amt()
+            let tip = l + r * (0.3 + 0.42 * clamp(self.k_view.x / max(self.k_view.y, 1.0) - 0.8, 0.0, 1.0) - 0.08 * land)
+            let len = r * 0.24
+            let w = r * 0.1 * (1.0 - uv.x)
+            p = vec3(side * (tip + len * (1.0 - uv.x)), (uv.y - 0.5) * 2.0 * w, r)
+        }
+        let yw = self.bd_yaw_v()
+        return vec3(p.x * cos(yw) + p.z * sin(yw), p.y, p.z * cos(yw) - p.x * sin(yw))
+    }
+    // The same for the pixel stage.
+    bd_dur_p: fn() -> float {
+        let d = clamp(self.p_b.x, 0.0, 1.0)
+        return if d < 0.5 { 2.5 + (0.5 - d) } else { 2.5 - (d - 0.5) * 3.5 }
+    }
+    bd_dims_p: fn() -> vec2 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let s = clamp(asp / 1.2, 0.56, 1.0)
+        let r = 1.3 * s
+        return vec2(r * (1.0 + 0.4 * (self.girth() - 0.5)), r * clamp(0.5 + 0.7 * asp, 0.85, 2.1))
+    }
+    bd_look: fn() -> vec4 {
+        let id = floor(self.attr.x + 0.5)
+        let dm = self.bd_dims_p()
+        let r = dm.x
+        let l = dm.y
+        let nn = self.n()
+        let vd = self.vd()
+        let kd = normalize(vec3(-0.45, 0.65, 0.62))
+        let facing = clamp(dot(nn, vd), 0.0, 1.0)
+        let key = max(dot(nn, kd), 0.0)
+        let sp = pow(max(dot(nn, normalize(kd + vd)), 0.0), 48.0)
+        let b = self.beat
+        let lu = b - floor(b / 4.0) * 4.0
+        let lt = mix(2.5, self.bd_dur_p(), step(0.0001, abs(self.p_b.x - 0.5)))
+        let land = exp(0.0 - max(lu - lt, 0.0) * 4.0) * step(lt, lu) * self.beat_amt()
+        if id > 2.5 {
+            // The arrows: flat red, a little hotter as a stroke lands.
+            return vec4(self.col_c.xyz * (0.8 + 0.35 * land), 1.0)
+        }
+        if id > 0.5 {
+            let shade = 0.35 + 0.5 * key + 0.35 * facing
+            if self.luv.y < 0.5 {
+                // An end cap: darker graphite, a hairline hub ring and
+                // eight faint spokes that show the turn.
+                let cr = self.luv.y * 2.0
+                let cv = self.fwidth(cr)
+                let hub = 1.0 - smoothstep(cv * 0.6, cv * 2.0, abs(cr - 0.22))
+                let s8 = self.luv.x * 8.0
+                let sf = abs(fract(s8 + 0.5) - 0.5)
+                let sw = self.fwidth(s8)
+                let spoke = (1.0 - smoothstep(sw * 0.6, sw * 1.8, sf)) * step(0.22, cr) * (1.0 - smoothstep(0.66, 0.84, cr))
+                let cap = self.col_b.xyz * 0.85 * shade
+                let crgb = cap.mix(self.col_a.xyz * 0.7, max(hub * 0.75, spoke * 0.28)) + vec3(1.0, 1.0, 1.0) * sp * 0.15
+                return vec4(crgb, 1.0)
+            }
+            // A flange: graphite with 48 ticks (every fourth long) and a
+            // hairline at both rims.
+            let fy = (self.luv.y - 0.5) * 2.0
+            let t = self.luv.x * 48.0
+            let tf = abs(fract(t + 0.5) - 0.5)
+            let major = 1.0 - step(0.5, modf(floor(t + 0.5), 4.0))
+            let tw = self.fwidth(t)
+            let tick = (1.0 - smoothstep(0.06, 0.06 + tw * 1.5, tf)) * step(1.0 - (0.42 + 0.33 * major), fy)
+            let rv = self.fwidth(fy)
+            let rim = 1.0 - smoothstep(rv * 0.5, rv * 2.0, min(fy, 1.0 - fy))
+            let base = self.col_b.xyz * 1.25 * shade
+            let rgb = base.mix(self.col_a.xyz * 0.85, max(tick, rim * 0.8)) + vec3(1.0, 1.0, 1.0) * sp * 0.25
+            return vec4(rgb, 1.0)
+        }
+        // THE BAND: an even number of whole rows round the roller, so the
+        // last row meets the first with the brickwork unbroken.
+        let rows = 2.0 * floor(5.0 + 4.0 * clamp(self.p.y, 0.0, 1.0) + 0.5)
+        let lead = 2.0 * floor(rows * 0.25)
+        let ru = self.luv.x * rows
+        let row = floor(ru)
+        let ry = fract(ru)
+        // The strip's copies (as the glyph fn lays them), then a whole
+        // number of copies to a row: even rows start on a copy, odd rows
+        // half a copy over.
+        let sz = self.k_text.x
+        let tw = self.k_misc.z + sz * 1.6
+        let k0 = 0.6 * 2.0 * sz / max(self.k_misc.w, 0.001)
+        let n0 = max(floor(16.0 * sz / (tw * k0) + 0.5), 1.0)
+        let mut n = n0
+        if 16.0 * sz / (n0 * tw) * self.k_misc.w > 1.6 * sz {
+            n = n0 + 1.0
+        }
+        let rowh = r * 6.2831853 / rows
+        let per_row = max(floor(2.0 * l / rowh / 8.0 * n + 0.5), 1.0)
+        let stag = modf(row, 2.0) * 0.5
+        let tu = fract((self.luv.y * per_row + stag) / n)
+        let ink = self.ink(vec2(tu, 1.0 - ry))
+        let is_lead = 1.0 - step(0.5, abs(row - lead))
+        let fr = self.fwidth(ru)
+        let rule = 1.0 - smoothstep(fr * 0.6, fr * 1.8, min(ry, 1.0 - ry))
+        let fv = self.fwidth(self.luv.y)
+        let edge = 1.0 - smoothstep(fv * 0.6, fv * 2.2, min(self.luv.y, 1.0 - self.luv.y))
+        // Graphite lit from the upper left, white ink, the lead row red.
+        let light = 0.22 + 0.55 * pow(facing, 0.8) + 0.4 * key
+        let letter = self.col_a.xyz.mix(self.col_c.xyz, is_lead)
+        let mut rgb = self.col_b.xyz.mix(letter, ink) * light + vec3(1.0, 1.0, 1.0) * sp * 0.22 * (1.0 - ink)
+        rgb = rgb * (1.0 - rule * 0.55) + self.col_a.xyz * edge * 0.8
+        // The far side sinks into the dark.
+        let d = length(self.eye() - self.wpos)
+        let dc = length(self.eye())
+        let z01 = clamp((d - (dc - r)) / (2.0 * r), 0.0, 1.0)
+        rgb = rgb * (1.0 - 0.55 * smoothstep(0.35, 1.0, z01))
+        return vec4(rgb, 1.0)
+    }
+    // ======== BANDED DRUM ========
+    // The fit for this frame: (scale, centre height, floor height). At
+    // scale 1 the drum is radius 1, half length 0.92; it sits level with
+    // the eye, 60 % of a wide frame's height, and fits a tall frame's width.
+    bk_fit_v: fn() -> vec3 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let s = 1.34 * min(asp / 0.89, 1.0)
+        return vec3(s, 0.0, 0.0 - s)
+    }
+    // How far the near end is turned toward the camera.
+    bk_yaw_v: fn() -> float {
+        return 0.62
+    }
+    // The steady roll: whole turns per three bars, the near side going down.
+    bk_turn_v: fn() -> float {
+        let revs = floor(0.5 + 2.0 * clamp(self.p_b.y, 0.0, 1.0))
+        return fract(self.beat / 12.0) * 6.2831853 * revs
+    }
+    bk_surface: fn(uv: vec2) -> vec3 {
+        let ft = self.bk_fit_v()
+        let yw = self.bk_yaw_v()
+        let a = uv.x * 6.2831853 - self.bk_turn_v()
+        let q = vec3((uv.y - 0.5) * 2.0 * 0.92, sin(a), cos(a)) * ft.x
+        let mut p = vec3(q.x * cos(yw) + q.z * sin(yw) - 0.03 * ft.x, q.y + ft.y, q.z * cos(yw) - q.x * sin(yw))
+        if self.attr.x > 0.5 {
+            // The reflection: mirrored about the floor the drum lies on.
+            p.y = 2.0 * ft.z - p.y
+        }
+        return p
+    }
+    bk_fit_p: fn() -> vec3 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let s = 1.34 * min(asp / 0.89, 1.0)
+        return vec3(s, 0.0, 0.0 - s)
+    }
+    bk_yaw_p: fn() -> float {
+        return 0.62
+    }
+    bk_turn_p: fn() -> float {
+        let revs = floor(0.5 + 2.0 * clamp(self.p_b.y, 0.0, 1.0))
+        return fract(self.beat / 12.0) * 6.2831853 * revs
+    }
+    // A world point into the drum's own frame (axis x, scaled by the fit).
+    bk_local_p: fn(p0: vec3) -> vec3 {
+        let ft = self.bk_fit_p()
+        let yw = self.bk_yaw_p()
+        let p = p0 - vec3(0.0 - 0.03 * ft.x, ft.y, 0.0)
+        return vec3(p.x * cos(yw) - p.z * sin(yw), p.y, p.x * sin(yw) + p.z * cos(yw))
+    }
+    // The strip as the glyph fn lays it: x = its copies across the
+    // picture, y = a band's height as a share of the picture's height.
+    bk_strip_v: fn() -> vec2 {
+        let sz = self.k_text.x
+        let a = (self.k_misc.z + sz * 0.45) / max(self.k_misc.w, 0.001)
+        let n = clamp(floor(8.0 / (0.57 * a) * 1.04 + 0.999), 1.0, 12.0)
+        return vec2(n, 8.0 / (0.57 * n * a))
+    }
+    // The ink at a point of the drum: (u round, v along) and the bands.
+    bk_band_ink: fn(u: float, v: float, nr: float) -> float {
+        let sv = self.bk_strip_v()
+        let sz = self.k_text.x
+        let a = (self.k_misc.z + sz * 0.45) / max(self.k_misc.w, 0.001)
+        // Copies of the line per drum length: the band's own length over
+        // its height, the type at true proportions, its caps 57 % of it.
+        let m = 2.0 * 0.92 * nr / 6.2831853 / (0.57 * a)
+        let t = fract(u * nr)
+        // One drum length every three bars, counted from the text's
+        // arrival so a new line starts at the open end (the beat while
+        // no text has arrived).
+        let since = self.time - self.k_view.z
+        let fresh = step(0.0, since) * step(since, 3600.0)
+        let beats = mix(self.beat, since * self.bpm / 60.0, fresh)
+        let slide = beats / 12.0 * knob(self.p.z)
+        let tu = fract((v + slide) * m / sv.x)
+        return self.ink(vec2(tu, 0.5 + sv.y * (0.5 - t)))
+    }
+    bk_look: fn() -> vec4 {
+        let mirror = step(0.5, self.attr.x)
+        let ft = self.bk_fit_p()
+        let s = ft.x
+        let fy = ft.z
+        let nr = floor(12.0 + 10.0 * clamp(self.p.y, 0.0, 1.0) + 0.5)
+        let ru = self.luv.x * nr
+        let t = fract(ru)
+        let ink = self.bk_band_ink(self.luv.x, self.luv.y, nr)
+        // Which face the eye sees, in the drum's frame.
+        let e0 = self.eye()
+        let wp = vec3(self.wpos.x, mix(self.wpos.y, 2.0 * fy - self.wpos.y, mirror), self.wpos.z)
+        let ew = vec3(e0.x, mix(e0.y, 2.0 * fy - e0.y, mirror), e0.z)
+        let pl = self.bk_local_p(wp)
+        let el = self.bk_local_p(ew)
+        let radial = normalize(vec3(0.0, pl.y, pl.z))
+        let outside = step(0.0, dot(el - pl, radial))
+        let vd = self.vd()
+        let nn = self.n()
+        let facing = clamp(dot(nn, vd), 0.0, 1.0)
+        let kd = normalize(vec3(-0.4, 0.75, 0.5))
+        let key = max(dot(nn, kd), 0.0)
+        let fr = self.fwidth(ru)
+        let rule = 1.0 - smoothstep(fr * 0.35, fr * 1.3, min(t, 1.0 - t))
+        // The inside, lit: bright white, the bands mirrored in black.
+        let deep = 0.66 + 0.34 * (1.0 - self.luv.y)
+        let paper = vec3(1.0, 1.0, 0.98) * deep * (0.72 + 0.33 * facing)
+        // Through an outside seam: where the eye's ray, going on into the
+        // drum, meets the inner wall within its length, that wall's white
+        // (and its type) shows; past the far end it is black.
+        let dl = normalize(pl - el)
+        let dyz = vec2(dl.y, dl.z)
+        let th = 0.0 - 2.0 * dot(vec2(pl.y, pl.z), dyz) / max(dot(dyz, dyz), 0.00001)
+        let xb = pl + dl * th
+        let within = 1.0 - smoothstep(0.9 * s, 0.94 * s, abs(xb.x))
+        let ub = fract((atan2(xb.y, xb.z) + self.bk_turn_p()) / 6.2831853)
+        let vb = clamp(xb.x / (2.0 * 0.92 * s) + 0.5, 0.0, 1.0)
+        let behind = vec3(1.0, 1.0, 0.98) * (0.66 + 0.34 * (1.0 - vb)) * (1.0 - 0.9 * self.bk_band_ink(ub, vb, nr))
+        // Outside: red, white type, a soft key so it reads round; the
+        // seams as above (elsewhere they stay hidden in the red).
+        let red = self.col_c.xyz * (0.5 + 0.3 * facing + 0.15 * key)
+        let out_ink = self.col_a.xyz * (0.86 + 0.14 * facing + 0.1 * key)
+        let mut out_rgb = red.mix(out_ink, ink)
+        out_rgb = out_rgb.mix(behind, rule * within)
+        // Inside: the seams there show the black behind the far wall.
+        let mut in_rgb = paper.mix(vec3(0.02, 0.02, 0.02), ink)
+        in_rgb = in_rgb.mix(vec3(0.03, 0.03, 0.03), rule * 0.7)
+        let rgb = in_rgb.mix(out_rgb, outside)
+        if mirror > 0.5 {
+            // The reflection, dimmed, fading away from the floor.
+            let d = (fy - self.wpos.y) / max(s, 0.01)
+            let fade = exp(0.0 - d * 1.5) * 0.6 * knob(self.p_b.z)
+            return vec4(rgb * 0.7, clamp(fade, 0.0, 1.0))
+        }
+        return vec4(rgb, 1.0)
+    }
+    // ======== TUMBLING DRUM ========
+    // (radius, height) for the frame's aspect.
+    tb_dims_v: fn() -> vec2 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let r = 1.78 * min(asp, 1.0)
+        return vec2(r, r * (0.7 + 0.6 * clamp(self.p_c.y, 0.0, 1.0)))
+    }
+    // (rock about the view axis, tip about the horizontal).
+    tb_pose_v: fn() -> vec2 {
+        let b = self.beat
+        let rock = 0.55 * clamp(self.p_b.w, 0.0, 1.0) * 2.0 * sin(b * 6.2831853 / 8.0)
+        let u = b - 16.0 * floor(b / 16.0)
+        // The tumble: a whole turn from beat 12.2 to 15.4, smootherstep
+        // with a small overshoot that settles by the downbeat.
+        // BEAT: below full BEAT the tumble starts earlier and turns slower
+        // (twice as long at 0), still settled by beat 15.4, with no wobble.
+        let tba = self.beat_amt()
+        let x = clamp((u - (12.2 * tba + 9.0 * (1.0 - tba))) / (3.2 * tba + 6.4 * (1.0 - tba)), 0.0, 1.0)
+        let e = x * x * x * (x * (x * 6.0 - 15.0) + 10.0)
+        let set = clamp((u - 15.4) / 0.6, 0.0, 1.0)
+        let wob = 0.09 * sin(set * 3.1415927 * 2.0) * (1.0 - set) * step(15.4, u) * self.beat_amt()
+        // Tipped 0.49 rad toward the camera; other angles come from the
+        // deck's view gizmo.
+        let tip = 0.49
+        return vec2(rock, tip + 6.2831853 * e + wob)
+    }
+    // The swing about the upright at tip t: up to 0.6 rad while the
+    // drum's axis passes within 40 degrees of the eye, none elsewhere.
+    tb_yaw_v: fn(t: float) -> float {
+        let d = t - 1.5707963 - 3.1415927 * floor((t - 1.5707963) / 3.1415927 + 0.5)
+        return 0.6 * (1.0 - smoothstep(0.25, 0.7, abs(d)))
+    }
+    // A drum point (u round, v down) and its outward normal, in the world.
+    tb_drum_v: fn(uv: vec2, nrm: float) -> vec3 {
+        let dm = self.tb_dims_v()
+        let ps = self.tb_pose_v()
+        let a = uv.x * 6.2831853
+        let mut p = vec3(sin(a) * dm.x, (0.5 - uv.y) * dm.y, cos(a) * dm.x)
+        if nrm > 0.5 {
+            p = vec3(sin(a), 0.0, cos(a))
+        }
+        let t = ps.y
+        let q0 = vec3(p.x, p.y * cos(t) - p.z * sin(t), p.y * sin(t) + p.z * cos(t))
+        // Passing end-on in the tumble the drum swings a little about the
+        // upright, so its walls never close to a hairline ring.
+        let yw = self.tb_yaw_v(t)
+        let q = vec3(q0.x * cos(yw) + q0.z * sin(yw), q0.y, q0.z * cos(yw) - q0.x * sin(yw))
+        let r = ps.x
+        return vec3(q.x * cos(r) - q.y * sin(r), q.x * sin(r) + q.y * cos(r), q.z)
+    }
+    tb_surface: fn(uv: vec2) -> vec3 {
+        // The walls are split for the kit's own eye, or for the frame's
+        // once a deck's view gizmo or dolly has moved the camera (the look
+        // splits them for the frame's eye too).
+        let e0 = vec3(0.0, 0.0, 14.0)
+        let ef = self.eye()
+        let eye = mix(e0, ef, step(0.001, length(ef - e0)))
+        let w = self.tb_drum_v(uv, 0.0)
+        let n = self.tb_drum_v(uv, 1.0)
+        let facing = dot(n, eye - w)
+        let layer = floor(self.attr.x + 0.5)
+        // Copy 0 keeps the wall facing away, copy 1 the wall facing the
+        // eye; the rest is pushed back along the line of sight.
+        let keep = if layer < 0.5 { step(facing, 0.0) } else { step(0.0, facing) }
+        return eye + (w - eye) * (1.0 + 3.0 * (1.0 - keep))
+    }
+    tb_dims_p: fn() -> vec2 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let r = 1.78 * min(asp, 1.0)
+        return vec2(r, r * (0.7 + 0.6 * clamp(self.p_c.y, 0.0, 1.0)))
+    }
+    tb_pose_p: fn() -> vec2 {
+        let b = self.beat
+        let rock = 0.55 * clamp(self.p_b.w, 0.0, 1.0) * 2.0 * sin(b * 6.2831853 / 8.0)
+        let u = b - 16.0 * floor(b / 16.0)
+        // BEAT: below full BEAT the tumble starts earlier and turns slower
+        // (twice as long at 0), still settled by beat 15.4, with no wobble.
+        let tba = self.beat_amt()
+        let x = clamp((u - (12.2 * tba + 9.0 * (1.0 - tba))) / (3.2 * tba + 6.4 * (1.0 - tba)), 0.0, 1.0)
+        let e = x * x * x * (x * (x * 6.0 - 15.0) + 10.0)
+        let set = clamp((u - 15.4) / 0.6, 0.0, 1.0)
+        let wob = 0.09 * sin(set * 3.1415927 * 2.0) * (1.0 - set) * step(15.4, u) * self.beat_amt()
+        // Tipped 0.49 rad toward the camera; other angles come from the
+        // deck's view gizmo.
+        let tip = 0.49
+        return vec2(rock, tip + 6.2831853 * e + wob)
+    }
+    // The swing about the upright at tip t: up to 0.6 rad while the
+    // drum's axis passes within 40 degrees of the eye, none elsewhere.
+    tb_yaw_p: fn(t: float) -> float {
+        let d = t - 1.5707963 - 3.1415927 * floor((t - 1.5707963) / 3.1415927 + 0.5)
+        return 0.6 * (1.0 - smoothstep(0.25, 0.7, abs(d)))
+    }
+    tb_drum_p: fn(uv: vec2, nrm: float) -> vec3 {
+        let dm = self.tb_dims_p()
+        let ps = self.tb_pose_p()
+        let a = uv.x * 6.2831853
+        let mut p = vec3(sin(a) * dm.x, (0.5 - uv.y) * dm.y, cos(a) * dm.x)
+        if nrm > 0.5 {
+            p = vec3(sin(a), 0.0, cos(a))
+        }
+        let t = ps.y
+        let q0 = vec3(p.x, p.y * cos(t) - p.z * sin(t), p.y * sin(t) + p.z * cos(t))
+        // Passing end-on in the tumble the drum swings a little about the
+        // upright, so its walls never close to a hairline ring.
+        let yw = self.tb_yaw_p(t)
+        let q = vec3(q0.x * cos(yw) + q0.z * sin(yw), q0.y, q0.z * cos(yw) - q0.x * sin(yw))
+        let r = ps.x
+        return vec3(q.x * cos(r) - q.y * sin(r), q.x * sin(r) + q.y * cos(r), q.z)
+    }
+    // The strip's copies across the picture (as the glyph fn lays them).
+    tb_strip_n: fn() -> float {
+        let sz = self.k_text.x
+        let tw = self.k_misc.z + sz * 1.4
+        let k0 = 0.74 * 2.0 * sz / max(self.k_misc.w, 0.001)
+        let n0 = max(floor(16.0 * sz / (tw * k0) + 0.5), 1.0)
+        let mut n = n0
+        if 16.0 * sz / (n0 * tw) * self.k_misc.w > 1.72 * sz {
+            n = n0 + 1.0
+        }
+        return n
+    }
+    tb_look: fn() -> vec4 {
+        let layer = floor(self.attr.x + 0.5)
+        let uv = self.luv
+        let eye = self.eye()
+        let pw = self.tb_drum_p(uv, 0.0)
+        let nw = self.tb_drum_p(uv, 1.0)
+        let vd = normalize(eye - pw)
+        let facing = dot(nw, vd)
+        // This layer's own wall only.
+        let mine = if layer < 0.5 { step(facing, 0.0) } else { step(0.0, facing) }
+        if mine < 0.5 {
+            return vec4(0.0, 0.0, 0.0, 0.0)
+        }
+        let dm = self.tb_dims_p()
+        // ROWS rows down the drum (two to five, three at rest), a narrow
+        // gap between them; every other row glides the other way.
+        let rows = max(floor(1.5 + 4.0 * clamp(self.p.y, 0.0, 1.0)), 2.0)
+        let rv = uv.y * rows
+        let row = floor(rv)
+        let ry = fract(rv)
+        let rowh = dm.y / rows
+        let a_row = 6.2831853 * dm.x / rowh
+        let n = self.tb_strip_n()
+        let m = max(floor(a_row / 8.0 + 0.5), 1.0)
+        let dir = 1.0 - 2.0 * modf(row, 2.0)
+        // The glide: a word a bar (SPEED), eased in over two and a half
+        // beats, the rows starting a beat apart.
+        let gb = self.beat / 4.0 - row * 0.12
+        let gx = clamp(fract(gb) * 4.0 / 2.5, 0.0, 1.0)
+        // BEAT: toward a steady glide at the same pace.
+        let gba = self.beat_amt()
+        let ge = gx * gx * gx * (gx * (gx * 6.0 - 15.0) + 10.0) * gba + fract(gb) * (1.0 - gba)
+        let step_w = knob(self.p.z) / (m * n)
+        let off = (floor(gb) + ge) * step_w * dir
+        // Seen from inside the wall the print reads mirrored: as it is.
+        let tu = fract(uv.x * m + off * m)
+        let tv = (ry - 0.02) / 0.96
+        let inrow = step(0.0, tv) * step(tv, 1.0)
+        let tc = vec2(tu, clamp(tv, 0.0, 1.0))
+        let fill = self.ink(tc) * inrow
+        // The middle row is cut as an outline: the ink grown by a
+        // stroke's width, less the ink itself.
+        let mut ink = fill
+        if abs(row - floor((rows - 1.0) * 0.5)) < 0.5 {
+            let dv = 0.036
+            let du = dv / 8.0 * m
+            let mut grown = fill
+            grown = max(grown, self.ink(vec2(fract(tu + du), tc.y)))
+            grown = max(grown, self.ink(vec2(fract(tu - du), tc.y)))
+            grown = max(grown, self.ink(vec2(tu, clamp(tc.y + dv, 0.0, 1.0))))
+            grown = max(grown, self.ink(vec2(tu, clamp(tc.y - dv, 0.0, 1.0))))
+            grown = max(grown, self.ink(vec2(fract(tu + du * 0.7), clamp(tc.y + dv * 0.7, 0.0, 1.0))))
+            grown = max(grown, self.ink(vec2(fract(tu - du * 0.7), clamp(tc.y + dv * 0.7, 0.0, 1.0))))
+            grown = max(grown, self.ink(vec2(fract(tu + du * 0.7), clamp(tc.y - dv * 0.7, 0.0, 1.0))))
+            grown = max(grown, self.ink(vec2(fract(tu - du * 0.7), clamp(tc.y - dv * 0.7, 0.0, 1.0))))
+            ink = clamp(grown * inrow - fill * 1.0, 0.0, 1.0)
+        }
+        // The rims: a white hairline at the top, a red one at the foot.
+        let fv = self.fwidth(uv.y)
+        let top = 1.0 - smoothstep(fv * 0.6, fv * 2.2, uv.y)
+        let foot = 1.0 - smoothstep(fv * 0.6, fv * 2.2, 1.0 - uv.y)
+        // Brushed metal on the near wall: a key from the upper left, a
+        // long soft highlight; the far wall dim and cool.
+        let nn = nw * sign(facing)
+        let kd = normalize(vec3(-0.5, 0.6, 0.62))
+        let key = max(dot(nn, kd), 0.0)
+        let h = normalize(kd + vd)
+        let sheen = pow(max(dot(nn, h), 0.0), 14.0)
+        let near = layer
+        let fall = clamp(abs(facing), 0.0, 1.0)
+        // A second, frontal highlight that slides across the letters as
+        // the drum rocks.
+        let h2 = normalize(normalize(vec3(0.35, 0.15, 1.0)) + vd)
+        let glint = pow(max(dot(nn, h2), 0.0), 40.0)
+        let metal = 0.86 + 0.24 * key + 0.45 * sheen + 0.6 * glint
+        let shade = mix(0.27 * (0.5 + 0.5 * fall), metal * (0.66 + 0.34 * pow(fall, 0.5)), near)
+        let typec = self.col_a.xyz * shade
+        let rimw = self.col_a.xyz * mix(0.35, 0.8, near) * top
+        let rimr = self.col_c.xyz * mix(0.5, 0.95, near) * foot
+        let rgb = typec * ink + rimw + rimr
+        let al = clamp(ink + top + foot, 0.0, 1.0)
+        return vec4(rgb / max(al, 0.001), al)
+    }
+    // ======== TWISTING SLABS ========
+    // An eased step: the cubic curve from (0, 0) to (1, 1) through the
+    // handles (a, 0) and (b, 1), its height at x.
+    ts_ease_v: fn(x: float, a: float, b: float) -> float {
+        let mut lo = 0.0
+        let mut hi = 1.0
+        for j in 0..18 {
+            let t = (lo + hi) * 0.5
+            let u = 1.0 - t
+            let bx = 3.0 * u * u * t * a + 3.0 * u * t * t * b + t * t * t
+            let below = step(bx, x)
+            lo = mix(lo, t, below)
+            hi = mix(t, hi, below)
+        }
+        let t = (lo + hi) * 0.5
+        return t * t * (3.0 - 2.0 * t)
+    }
+    // Slab i on the drum: its offset from the drum's axis (x along it, y
+    // down, z away) and its tilt about the axis in degrees.
+    ts_slab_v: fn(i: float) -> vec4 {
+        if i < 0.5 {
+            return vec4(6.1, 77.9, -353.4, 14.0)
+        }
+        if i < 1.5 {
+            return vec4(-4.9, -141.9, -336.0, -23.0)
+        }
+        if i < 2.5 {
+            return vec4(-2.0, -268.4, -252.4, -52.0)
+        }
+        if i < 3.5 {
+            return vec4(-3.5, -343.5, -92.8, -82.0)
+        }
+        if i < 4.5 {
+            return vec4(-11.0, -344.0, 99.3, -108.0)
+        }
+        if i < 5.5 {
+            return vec4(-1.6, -236.9, 268.9, -137.0)
+        }
+        if i < 6.5 {
+            return vec4(-4.6, -70.4, 358.4, -166.0)
+        }
+        if i < 7.5 {
+            return vec4(-3.4, 104.7, 351.8, -201.0)
+        }
+        if i < 8.5 {
+            return vec4(-2.1, 270.4, 236.6, -230.0)
+        }
+        if i < 9.5 {
+            return vec4(0.8, 354.3, 70.4, -256.0)
+        }
+        if i < 10.5 {
+            return vec4(-3.3, 341.2, -114.3, -289.0)
+        }
+        return vec4(2.1, 254.5, -253.3, -317.0)
+    }
+    // The sway: every slab turns in its own plane from -10 to +10 degrees
+    // and back (SWAY scales it), eased, five times every sixteen beats.
+    ts_sway_v: fn() -> float {
+        let u = self.beat - 3.2 * floor(self.beat / 3.2)
+        let a = clamp(u / 1.6, 0.0, 1.0)
+        let b = clamp((u - 1.6) / 1.6, 0.0, 1.0)
+        let e = self.ts_ease_v(a, 0.592, 0.42) - self.ts_ease_v(b, 0.59, 0.477)
+        return (e * 2.0 - 1.0) * 0.3490659 * clamp(self.p_c.z, 0.0, 1.0)
+    }
+    // The roll about the drum's axis, its front going down: SPEED turns
+    // every eight beats (none, one, two).
+    ts_roll_v: fn() -> float {
+        let turns = floor(clamp(self.p.z, 0.0, 1.0) * 2.99)
+        return (self.beat / 8.0 * turns - 0.25) * 6.2831853
+    }
+    // The turn about the upright: a full turn from beat 3.28 to 6.56 of
+    // every eight, a long slow start and stop round a flip that lands near
+    // the fifth beat.
+    ts_spin_v: fn() -> float {
+        let u = self.beat - 8.0 * floor(self.beat / 8.0)
+        // BEAT: below full BEAT the whip near the beat softens toward an
+        // even ease round (handles (1/3, 2/3): a plain smoothstep) over a
+        // longer stretch round the same moment (beats 2.46 to 7.38 at 0).
+        let ba = self.beat_amt()
+        let ca = 1.0 - ba
+        let x = clamp((u - (3.28 * ba + 2.46 * ca)) / (3.28 * ba + 4.92 * ca), 0.0, 1.0)
+        return self.ts_ease_v(x, 0.849 * ba + 0.3333333 * ca, 0.187 * ba + 0.6666667 * ca) * 6.2831853 * step(0.5, self.p_c.w)
+    }
+    // Portrait: 0 standing on end, 1 lying across; down over beats 3.28
+    // to 6.56 of every sixteen, up again over 11.28 to 14.56.
+    ts_lay_v: fn() -> float {
+        let u = self.beat - 16.0 * floor(self.beat / 16.0)
+        // BEAT: as the turn, softer and longer below full BEAT.
+        let ba = self.beat_amt()
+        let ca = 1.0 - ba
+        let ln = 3.28 * ba + 4.92 * ca
+        let a = clamp((u - (3.28 * ba + 2.46 * ca)) / ln, 0.0, 1.0)
+        let b = clamp((u - (11.28 * ba + 10.46 * ca)) / ln, 0.0, 1.0)
+        let down = self.ts_ease_v(a, 0.892 * ba + 0.3333333 * ca, 0.239 * ba + 0.6666667 * ca)
+        let up = self.ts_ease_v(b, 0.761 * ba + 0.3333333 * ca, 0.108 * ba + 0.6666667 * ca)
+        return (down - up) * step(0.5, self.p_c.w)
+    }
+    ts_surface: fn(uv: vec2) -> vec3 {
+        let i = floor(self.attr.x + 0.5)
+        let sl = self.ts_slab_v(i)
+        // The card: 1400 x 104, x right, y down, centred.
+        let lx = (uv.x - 0.5) * 1400.0
+        let ly = (uv.y - 0.5) * 104.0
+        let w = self.ts_sway_v()
+        let x1 = lx * cos(w) - ly * sin(w)
+        let y1 = lx * sin(w) + ly * cos(w)
+        // Its tilt about the axis, then its place round it.
+        let tl = sl.w * 0.0174533
+        let px = x1 + sl.x
+        let py = y1 * cos(tl) + sl.y
+        let pz = y1 * sin(tl) + sl.z
+        // The roll.
+        let th = self.ts_roll_v()
+        let ry = py * cos(th) - pz * sin(th)
+        let rz = py * sin(th) + pz * cos(th)
+        // The frame: a 1920 wide frame of the real shape (1080 high and
+        // wider when the real one is wider), the eye's reach fixed.
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let fr = min(1.0, 0.5625 * asp)
+        let mut q = vec3(px, ry, rz)
+        if asp < 0.75 {
+            // Portrait: the drum on end, laid down and stood up again.
+            // Never larger than fits whole at its slant.
+            let k = self.ts_lay_v()
+            let an = (1.0 - k) * 1.5707963
+            let ca = abs(cos(an))
+            let sa = abs(sin(an))
+            let fit = min(900.0 / (700.0 * ca + 362.0 * sa), 900.0 / asp / (700.0 * sa + 362.0 * ca)) / 1.18
+            let sg = min(mix(1.529 * min(1.0, 0.5625 / asp), 1.05, k), fit)
+            q = vec3(px * cos(an) - ry * sin(an), px * sin(an) + ry * cos(an), rz) * sg
+        } else {
+            // Landscape and square: the turn about the upright, its front
+            // moving left; a square frame holds the drum a little larger.
+            let sp = self.ts_spin_v()
+            let sg = clamp(1.1 - 0.1 * (asp - 1.0) / 0.7778, 1.0, 1.1)
+            q = vec3(px * cos(sp) + rz * sin(sp), ry, rz * cos(sp) - px * sin(sp)) * sg
+        }
+        return vec3(q.x * fr, 0.0 - q.y * fr, 0.0 - q.z) * 0.01
+    }
+    // The line's place in the picture: (width, height) of its block as
+    // fractions of the picture (as the glyph fn fits it).
+    ts_block_p: fn() -> vec2 {
+        let sz = self.k_text.x
+        let w = self.k_misc.z
+        let h = self.k_misc.w
+        let vw = 8.0 * sz
+        let vh = 2.0 * sz
+        let k = min(0.92 * vw / max(w, 0.001), 0.7 * vh / max(h, 0.001))
+        return vec2(w * k / vw, h * k / vh)
+    }
+    // The line printed centred on (0, 0) of the card (pixels, y down):
+    // caps 64 % of the card's height, at most 434 wide.
+    ts_line_ink: fn(dx: float, dy: float) -> float {
+        let bl = self.ts_block_p()
+        let asp = bl.x / max(bl.y, 0.0001) * 4.0
+        let th = min(66.6, 434.0 / asp)
+        let tw = th * asp
+        let u = 0.5 + dx / tw * bl.x
+        let v = 0.5 + dy / th * bl.y
+        return self.ink(vec2(clamp(u, 0.0, 1.0), clamp(v, 0.0, 1.0)))
+    }
+    ts_look: fn() -> vec4 {
+        let i = floor(self.attr.x + 0.5)
+        // Card pixels: x from the left end, y down from the middle; the
+        // back shows the same line (mirrored by the turn).
+        let x = self.luv.x * 1400.0
+        let y = (self.luv.y - 0.5) * 104.0
+        // The grid's own normal points into the drum: 1 on the back (the
+        // inside of the drum).
+        let back = step(0.0, dot(self.nrm, self.vd()))
+        // The left half a dark plate with light type, the right half a
+        // light plate with dark type, each line centred in its half; the
+        // back of each half in the inverted colours.
+        let right = step(700.0, x)
+        let lit = abs(right - back)
+        let cx = mix(345.3, 1054.5, right)
+        let ink = self.ts_line_ink(x - cx, y - 3.9)
+        let plate = self.col_bg.xyz.mix(self.col_a.xyz, lit)
+        let typec = self.col_a.xyz.mix(self.col_bg.xyz, lit)
+        let mut rgb = plate.mix(typec, ink)
+        // The first slab's plate opens with a small red arrow.
+        let ap = vec2(x - 752.0, y - 3.9)
+        let fa = self.fwidth(x) * 1.2
+        let tri = smoothstep(0.0, fa, (30.0 - ap.x) * 0.55 - abs(ap.y)) * smoothstep(0.0, fa, ap.x) * (1.0 - step(0.5, i))
+        rgb = rgb.mix(self.col_c.xyz, tri)
+        return vec4(rgb, 1.0)
+    }
+    // ======== DRUM COLUMNS ========
+    // (R, N, spacing, eye distance) for the frame's aspect.
+    dc_wall_v: fn() -> vec4 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let n = clamp(floor(asp * 2.2 + 0.5), 2.0, 6.0)
+        let d = 14.0 - 7.5 * clamp(self.p_d.y, 0.0, 1.0)
+        let c = 2.68 * asp * 0.99 / (n * 1.1)
+        let r = c * d / (d + 0.5 * c)
+        return vec4(r, n, 2.0 * c * 1.1, d)
+    }
+    dc_surface: fn(uv: vec2) -> vec3 {
+        let w = self.dc_wall_v()
+        let id = floor(self.attr.x + 0.5)
+        let cx = (id - (w.y - 1.0) * 0.5) * w.z
+        // The window of the drum that faces the eye (the eye's horizontal
+        // place is (0, d)), a hair inside the silhouette.
+        let phi = atan2(0.0 - cx, w.w)
+        let half = acos(w.x / sqrt(cx * cx + w.w * w.w)) * 0.998
+        let th = phi + (uv.x * 2.0 - 1.0) * half
+        let p = vec3(cx + sin(th) * w.x, (0.5 - uv.y) * 8.6, cos(th) * w.x)
+        // Drums past this frame's count fold away to a point.
+        let hide = step(w.y - 0.5, id)
+        return p * (1.0 - hide) + vec3(0.0, 0.0, -50.0) * hide
+    }
+    dc_wall_p: fn() -> vec4 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let n = clamp(floor(asp * 2.2 + 0.5), 2.0, 6.0)
+        let d = 14.0 - 7.5 * clamp(self.p_d.y, 0.0, 1.0)
+        let c = 2.68 * asp * 0.99 / (n * 1.1)
+        let r = c * d / (d + 0.5 * c)
+        return vec4(r, n, 2.0 * c * 1.1, d)
+    }
+    // How far drum `id` has carried its type (in row heights): a steady
+    // glide plus a push on every beat (smootherstep over 0.55 beat), the
+    // pushes rippling across the wall an eighth of a beat per drum, each
+    // drum at its own pace.
+    dc_carry: fn(id: float) -> float {
+        let pace = (0.45 + 1.3 * clamp(self.p.z, 0.0, 1.0)) * (0.78 + 0.5 * self.hash1(id * 7.31 + 2.0))
+        // BEAT multiplies PUNCH: at 0 a steady glide.
+        let pu = clamp(self.p_d.x, 0.0, 1.0) * self.beat_amt()
+        let b = self.beat - id * 0.125
+        let x = clamp(fract(b) / 0.55, 0.0, 1.0)
+        let e = x * x * x * (x * (x * 6.0 - 15.0) + 10.0)
+        return pace * (self.beat * (1.0 - pu) + (floor(b) + e) * pu) + self.hash1(id * 3.17 + 1.0) * 40.0
+    }
+    dc_look: fn() -> vec4 {
+        let w = self.dc_wall_p()
+        let id = floor(self.attr.x + 0.5)
+        let cx = (id - (w.y - 1.0) * 0.5) * w.z
+        let r = w.x
+        // Row pitch: 0.38 .. 0.78 of the radius.
+        let pr = r * (0.78 - 0.4 * clamp(self.p.y, 0.0, 1.0))
+        let th = atan2(self.wpos.x - cx, self.wpos.z)
+        let arc = th * r
+        // The rows, a third of a row lower on each drum.
+        let rf = (4.3 - self.wpos.y) / pr + id * 0.34
+        let row = floor(rf)
+        let ry = fract(rf)
+        // Along the row: the strip is 16 row heights long; each row starts
+        // half a word over from the last, and the drum carries it left.
+        let stag = fract(row * 0.2071 + id * 0.135)
+        let tu = fract((arc / pr + self.dc_carry(id)) / 16.0 + stag)
+        let tv = (ry - 0.03) / 0.94
+        let inrow = step(0.0, tv) * step(tv, 1.0)
+        let ink = self.ink(vec2(tu, clamp(tv, 0.0, 1.0))) * inrow
+        // One red row a drum, a row lower on each drum to the right.
+        let lead = 1.0 - step(0.5, abs(modf(row - id * 1.0 + 200.0, 11.0) - 5.0))
+        // Light: graphite lit from the upper left, white ink falling off
+        // toward the flanks, a soft vertical sheen on each drum.
+        let nn = self.n()
+        let vd = self.vd()
+        let facing = clamp(dot(nn, vd), 0.0, 1.0)
+        let kd = normalize(vec3(-0.55, 0.35, 0.76))
+        let key = max(dot(nn, kd), 0.0)
+        let sp = pow(max(dot(nn, normalize(kd + vd)), 0.0), 36.0)
+        let fall = pow(facing, 0.6)
+        let letter = self.col_a.xyz.mix(self.col_c.xyz, lead)
+        let lit_ink = letter * (0.12 + 0.8 * fall + 0.14 * key) + vec3(1.0, 1.0, 1.0) * sp * 0.25 * (1.0 - lead)
+        let base = self.col_b.xyz * (0.35 + 0.9 * fall + 0.5 * key) + vec3(1.0, 1.0, 1.0) * sp * 0.05
+        let mut rgb = base.mix(lit_ink, ink)
+        // The flanks sink into the black between the drums.
+        rgb = rgb * smoothstep(0.0, 0.22, facing)
+        return vec4(rgb, 1.0)
+    }
+    // ======== WORD REELS ========
+    // ---- the layout (one copy per stage: a helper binds to one) ----
+    // (cap height at the payline, reels per line, lines, rows round a reel).
+    // A window is 4.6 caps wide and shows +-1.5 rows of the reel in one line
+    // (+-1.05 rows when stacked three or more deep); windows 0.5 cap apart,
+    // lines 0.8 cap apart; the whole fits 0.88 of the frame's width and 0.8
+    // of its height. Of one line up to four lines (no empty line), the one
+    // that gives the biggest type wins.
+    wr_lay_v: fn() -> vec4 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let nw = clamp(floor(self.k_text.w + 0.5), 1.0, 8.0)
+        let n = floor(6.0 + 8.0 * clamp(self.rows(), 0.0, 1.0) + 0.5)
+        let ra = 6.2831853 / n
+        let mut best = vec4(0.0, nw, 1.0, n)
+        for j in 0..4 {
+            let l = float(j) + 1.0
+            let cols = floor((nw + l - 1.0) / l)
+            let tw = min(ra * mix(1.5, 1.05, clamp((l - 1.0) * 0.5, 0.0, 1.0)), 1.35)
+            let wh = 2.0 * sin(tw) / (0.58 * ra)
+            let w = cols * 4.6 + (cols - 1.0) * 0.5
+            let h = l * wh + (l - 1.0) * 0.8
+            let c = min(1.76 * asp / w, 1.6 / h)
+            let better = step(l, nw) * step((l - 1.0) * cols, nw - 0.5) * step(best.x * 1.0001, c)
+            best = mix(best, vec4(c, cols, l, n), better)
+        }
+        return best
+    }
+    // Reel k's window: (centre x, centre y, radius, half the arc it shows).
+    wr_win_v: fn(k: float, ly: vec4) -> vec4 {
+        let nw = clamp(floor(self.k_text.w + 0.5), 1.0, 8.0)
+        let c = ly.x
+        let cols = ly.y
+        let l = ly.z
+        let ra = 6.2831853 / ly.w
+        let tw = min(ra * mix(1.5, 1.05, clamp((l - 1.0) * 0.5, 0.0, 1.0)), 1.35)
+        let wh = 2.0 * sin(tw) / (0.58 * ra)
+        let line = floor(k / cols)
+        let col = k - line * cols
+        let inl = min(cols, nw - line * cols)
+        let cx = (col - (inl - 1.0) * 0.5) * 5.1 * c
+        let cy = ((l - 1.0) * 0.5 - line) * (wh + 0.8) * c
+        return vec4(cx, cy, c / (0.58 * ra), tw)
+    }
+    wr_surface: fn(uv: vec2) -> vec3 {
+        let ly = self.wr_lay_v()
+        let k = floor(self.attr.x + 0.5)
+        let w = self.wr_win_v(k, ly)
+        let a = (uv.x * 2.0 - 1.0) * w.w
+        let x = (uv.y * 2.0 - 1.0) * 2.3 * ly.x
+        // The reel's front touches z = 0, so the payline row is true size.
+        let p = vec3(w.x + x, w.y + sin(a) * w.z, (cos(a) - 1.0) * w.z)
+        // Reels past the word count fold away.
+        let hide = step(clamp(floor(self.k_text.w + 0.5), 1.0, 8.0) - 0.5, k)
+        return p * (1.0 - hide) + vec3(0.0, 0.0, -60.0) * hide
+    }
+    wr_lay_p: fn() -> vec4 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let nw = clamp(floor(self.k_text.w + 0.5), 1.0, 8.0)
+        let n = floor(6.0 + 8.0 * clamp(self.rows(), 0.0, 1.0) + 0.5)
+        let ra = 6.2831853 / n
+        let mut best = vec4(0.0, nw, 1.0, n)
+        for j in 0..4 {
+            let l = float(j) + 1.0
+            let cols = floor((nw + l - 1.0) / l)
+            let tw = min(ra * mix(1.5, 1.05, clamp((l - 1.0) * 0.5, 0.0, 1.0)), 1.35)
+            let wh = 2.0 * sin(tw) / (0.58 * ra)
+            let w = cols * 4.6 + (cols - 1.0) * 0.5
+            let h = l * wh + (l - 1.0) * 0.8
+            let c = min(1.76 * asp / w, 1.6 / h)
+            let better = step(l, nw) * step((l - 1.0) * cols, nw - 0.5) * step(best.x * 1.0001, c)
+            best = mix(best, vec4(c, cols, l, n), better)
+        }
+        return best
+    }
+    wr_win_p: fn(k: float, ly: vec4) -> vec4 {
+        let nw = clamp(floor(self.k_text.w + 0.5), 1.0, 8.0)
+        let c = ly.x
+        let cols = ly.y
+        let l = ly.z
+        let ra = 6.2831853 / ly.w
+        let tw = min(ra * mix(1.5, 1.05, clamp((l - 1.0) * 0.5, 0.0, 1.0)), 1.35)
+        let wh = 2.0 * sin(tw) / (0.58 * ra)
+        let line = floor(k / cols)
+        let col = k - line * cols
+        let inl = min(cols, nw - line * cols)
+        let cx = (col - (inl - 1.0) * 0.5) * 5.1 * c
+        let cy = ((l - 1.0) * 0.5 - line) * (wh + 0.8) * c
+        return vec4(cx, cy, c / (0.58 * ra), tw)
+    }
+    // ---- the spin (pixel stage) ----
+    // (cycle length, first stop, beats between stops) for SPEED: a spin
+    // every 16, 8 or 4 beats, the first reel stopping on beat 3, 3 or 2 of
+    // it and the others 2, 1 or half a beat apart (halved, twice at most,
+    // until the last stop is 1.5 beats before the cycle ends).
+    wr_plan_p: fn(nw: float) -> vec3 {
+        let pat = floor(clamp(self.speed(), 0.0, 0.9999) * 3.0)
+        let mut cl = 8.0
+        let mut t0 = 2.0
+        let mut st = 1.0
+        if pat < 0.5 {
+            cl = 16.0
+            st = 2.0
+        }
+        if pat > 1.5 {
+            cl = 4.0
+            t0 = 1.0
+            st = 0.5
+        }
+        if t0 + st * (nw - 1.0) > cl - 1.5 {
+            st = st * 0.5
+        }
+        if t0 + st * (nw - 1.0) > cl - 1.5 {
+            st = st * 0.5
+        }
+        return vec3(cl, t0, st)
+    }
+    // Rows reel k has turned `ct` beats into its spins. Each spin starts on
+    // the cycle's first beat: it winds up over 0.3 beat, runs, and brakes
+    // hard over the last 0.3 beat into its stop on beat t0 + k step, running
+    // 0.17 row past it and settling back by 0.35 beat after. A spin is a
+    // whole number of times round the words, so the payline always lands
+    // the reel's own word.
+    wr_reel_p: fn(ct0: float, k: float, nw: float, pl: vec3) -> float {
+        let ca = max(ct0, 0.0)
+        let cyc = floor(ca / pl.x)
+        let ct = ca - cyc * pl.x
+        let tk = pl.y + k * pl.z
+        let d = nw * (floor((2.0 + 3.0 * tk) / nw) + 1.0)
+        // BEAT: below full BEAT the spin moves from [0, tk] toward the
+        // reel's own share of the cycle (`wr_span_p`), off the beat, and
+        // eases softly into its stop with no run past.
+        let ba = self.beat_amt()
+        let cb = 1.0 - ba
+        let sp = self.wr_span_p(k, nw, pl)
+        let t0 = sp.x * cb
+        let t1 = tk * ba + sp.y * cb
+        let dur = t1 - t0
+        let u = clamp((ct - t0) / dur, 0.0, 1.0)
+        let a = min(0.3 / dur, 0.4)
+        let bb = min(0.3 / dur, 0.4)
+        let v = 1.0 / (a * 0.5 + (1.0 - a - bb) + bb * 0.5)
+        let p1 = v * u * u / (2.0 * a)
+        let p2 = v * (a * 0.5 + u - a)
+        let s = clamp((u - 1.0 + bb) / bb, 0.0, 1.0)
+        let p3 = v * (a * 0.5 + 1.0 - a - bb + bb * (s - s * s * 0.5))
+        let mut e = p3
+        if u < 1.0 - bb {
+            e = p2
+        }
+        if u < a {
+            e = p1
+        }
+        let es = u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
+        let hx = clamp((ct - t1 + 0.1) / 0.45, 0.0, 1.0)
+        let hs = sin(hx * 3.1415927)
+        return cyc * d + d * (e * ba + es * cb) + 0.17 * hs * hs * ba
+    }
+    // Reel k's spin at BEAT 0: (start, stop) in the cycle, each reel its
+    // own share of it, spread evenly, so one spins at a time and the stops
+    // fall between the reels' turns rather than together on the beat.
+    wr_span_p: fn(k: float, nw: float, pl: vec3) -> vec2 {
+        let g = pl.x / max(nw, 1.0)
+        return vec2((k + 0.15) * g, (k + 0.85) * g)
+    }
+    // Beats since the spins' start: the first whole beat at or after the
+    // text's arrival (the beat itself before any text has arrived).
+    wr_clock_p: fn() -> float {
+        let sb = (self.time - self.k_view.z) * self.bpm / 60.0
+        let fresh = step(0.0, sb) * step(sb, 7200.0)
+        let st = floor(self.beat - sb + 0.999)
+        return self.beat - st * fresh
+    }
+    // How bright the payline is: a flash as each reel lands.
+    wr_flash_p: fn(nw: float) -> float {
+        let pl = self.wr_plan_p(nw)
+        let ct0 = max(self.wr_clock_p(), 0.0)
+        let ct = ct0 - floor(ct0 / pl.x) * pl.x
+        let mut f = 0.0
+        // BEAT: the flash shrinks with it (and follows the reel's stop).
+        let ba = self.beat_amt()
+        let cb = 1.0 - ba
+        for j in 0..8 {
+            let sp = self.wr_span_p(float(j), nw, pl)
+            let tk = (pl.y + float(j) * pl.z) * ba + sp.y * cb
+            let dt = ct - tk - 0.05
+            f = max(f, step(0.0, dt) * exp(0.0 - dt * 5.0) * step(float(j), nw - 0.5))
+        }
+        return f * ba
+    }
+    // The print of reel k at row coordinate `sv` (rows up the reel; a row
+    // centred on each whole number) and `xc` (caps from the window's
+    // middle): the word for that row, read down the reel in order, the
+    // reel's own word on row 0.
+    wr_row_ink: fn(sv: float, xc: float, k: float, nw: float) -> float {
+        let r = floor(sv + 0.5)
+        let ry = sv + 0.5 - r
+        let yc = (ry - 0.5) / 0.58
+        let q = k - r
+        let wi = q - nw * floor(q / nw)
+        let u = (wi + 0.5) / 8.0 + xc / 32.0
+        let v = 0.5 - yc / 3.0
+        let inside = step(abs(yc), 1.45) * step(abs(xc), 1.98)
+        return self.ink(vec2(clamp(u, 0.0, 1.0), clamp(v, 0.0, 1.0))) * inside
+    }
+    // The payline at a frame point (frame units, y up, half height 1): two
+    // red hairlines, at the seams above and below each line's stopped row,
+    // across its windows and 0.6 cap beyond them.
+    wr_payline: fn(fx: float, fy: float, px: float, ly: vec4) -> float {
+        let nw = clamp(floor(self.k_text.w + 0.5), 1.0, 8.0)
+        let c = ly.x
+        let ra = 6.2831853 / ly.w
+        let mut m = 0.0
+        for j in 0..4 {
+            let line = float(j)
+            let w0 = self.wr_win_p(line * ly.y, ly)
+            let inl = min(ly.y, nw - line * ly.y)
+            let half = ((inl - 1.0) * 5.1 + 4.6) * 0.5 * c + 0.6 * c
+            let y1 = (w0.y + sin(ra * 0.5) * w0.z) * 8.0 / (8.0 + (1.0 - cos(ra * 0.5)) * w0.z)
+            let y2 = (w0.y - sin(ra * 0.5) * w0.z) * 8.0 / (8.0 + (1.0 - cos(ra * 0.5)) * w0.z)
+            let lw = max(0.016 * c, px * 0.45)
+            let hit = max(1.0 - smoothstep(lw, lw + px, abs(fy - y1)), 1.0 - smoothstep(lw, lw + px, abs(fy - y2)))
+            let span = 1.0 - smoothstep(half, half + px, abs(fx))
+            m = max(m, hit * span * step(line, ly.z - 0.5))
+        }
+        return m
+    }
+    wr_look: fn() -> vec4 {
+        let ly = self.wr_lay_p()
+        let k = floor(self.attr.x + 0.5)
+        let w = self.wr_win_p(k, ly)
+        let nw = clamp(floor(self.k_text.w + 0.5), 1.0, 8.0)
+        let ra = 6.2831853 / ly.w
+        let th = (self.luv.x * 2.0 - 1.0) * w.w
+        let xc = (self.luv.y * 2.0 - 1.0) * 2.3
+        // The turn now and a moment ago.
+        let pl = self.wr_plan_p(nw)
+        let ct = self.wr_clock_p()
+        let turn = self.wr_reel_p(ct, k, nw, pl)
+        let lag = 0.17 * clamp(self.smear(), 0.0, 1.0)
+        let back = turn - self.wr_reel_p(ct - lag, k, nw, pl)
+        let sv = th / ra - turn
+        // Light: a key from the upper left on graphite; the rows dim away
+        // from the payline and sink into the window's top and bottom.
+        let nn = self.n()
+        let vd = self.vd()
+        let facing = clamp(dot(nn, vd), 0.0, 1.0)
+        let kd = normalize(vec3(-0.35, 0.72, 0.6))
+        let key = max(dot(nn, kd), 0.0)
+        let gl = pow(max(dot(nn, normalize(kd + vd)), 0.0), 24.0)
+        let at = abs(th)
+        let dim = 1.0 - 0.6 * smoothstep(ra * 0.4, ra * 1.1, at)
+        let sink = 1.0 - 0.9 * smoothstep(w.w * 0.62, w.w, at)
+        let body = self.col_b.xyz * (0.3 + 0.7 * key + 0.5 * facing) + vec3(1.0, 1.0, 1.0) * gl * 0.06
+        // Grooves between the rows, turning with the print.
+        let ry = fract(sv + 0.5)
+        let fr = self.fwidth(sv)
+        let groove = 1.0 - smoothstep(fr * 0.5, fr * 1.6, min(ry, 1.0 - ry))
+        let mut rgb = body * (1.0 - 0.5 * groove)
+        // The smear: the print read back along the last part of the turn,
+        // oldest first, each laid over the older ones: grey near the
+        // letters, red toward the tail.
+        let lit = (0.3 + 0.7 * facing) * dim
+        let red = self.col_c.xyz * (0.5 + 0.5 * facing)
+        let grey = self.col_a.xyz * 0.42 * lit
+        let mv = smoothstep(0.004, 0.04, back)
+        if back > 0.004 {
+            for j in 0..12 {
+                let fj = 1.0 - float(j) / 12.0
+                let ki = self.wr_row_ink(sv + back * fj, xc, k, nw) * mv
+                let cc = grey.mix(red, smoothstep(0.68, 0.86, fj))
+                rgb = rgb.mix(cc, ki * (0.85 - 0.3 * fj))
+            }
+        }
+        // The type itself, crisp, on top.
+        let ink = self.wr_row_ink(sv, xc, k, nw)
+        let typ = self.col_a.xyz * (lit + 0.1 * key) + vec3(1.0, 1.0, 1.0) * gl * 0.2
+        rgb = rgb.mix(typ, ink) * sink
+        // The payline, over the reel as over the gaps.
+        let sp = self.screen_uv()
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let px = 2.0 / max(self.k_view.y, 1.0)
+        let pay = self.wr_payline((sp.x - 0.5) * 2.0 * asp, (0.5 - sp.y) * 2.0, px, ly)
+        let fl = self.wr_flash_p(nw)
+        rgb = rgb.mix(self.col_c.xyz * (0.8 + 0.2 * fl), pay * (0.85 + 0.15 * fl))
+        // The window's frame: a grey hairline round its edge.
+        let eu = self.fwidth(self.luv.x)
+        let ev = self.fwidth(self.luv.y)
+        let fu = 1.0 - smoothstep(eu * 0.6, eu * 1.8, min(self.luv.x, 1.0 - self.luv.x))
+        let fv = 1.0 - smoothstep(ev * 0.6, ev * 1.8, min(self.luv.y, 1.0 - self.luv.y))
+        rgb = rgb.mix(self.col_a.xyz * 0.4, max(fu, fv))
+        return vec4(rgb, 1.0)
+    }
+    // Black, the faintest pool behind the reels, and the payline across the
+    // gaps between the windows and beyond them.
+    wr_backdrop: fn() -> vec4 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let c = vec2((self.pos.x - 0.5) * asp, (self.pos.y - 0.5) * 1.3)
+        let pool = exp(0.0 - dot(c, c) * 2.2) * 0.025
+        let ly = self.wr_lay_p()
+        let nw = clamp(floor(self.k_text.w + 0.5), 1.0, 8.0)
+        let px = 2.0 / max(self.k_view.y, 1.0)
+        let pay = self.wr_payline((self.pos.x - 0.5) * 2.0 * asp, (0.5 - self.pos.y) * 2.0, px, ly)
+        let fl = self.wr_flash_p(nw)
+        let rgb = (self.col_bg.xyz + vec3(pool, pool, pool)).mix(self.col_c.xyz * (0.8 + 0.2 * fl), pay * (0.85 + 0.15 * fl))
+        return vec4(rgb, 1.0)
+    }
+    // ======== ROTUNDA ========
+    // PUNCH for ROTUNDA: the family's middle (0.5) is ROTUNDA's own 0.75;
+    // 0..0.5 maps to 0..0.75 and 0.5..1 to 0.75..1.
+    rt_punch: fn() -> float {
+        let x = clamp(self.p_d.x, 0.0, 1.0)
+        return mix(x * 1.5, 0.75 + (x - 0.5) * 0.5, step(0.5, x))
+    }
+    // ---- the drum (pixel stage) ----
+    // The cell as the glyph fn lays it: (its length, the cap height), both
+    // in slot heights. A slot is one ring face high and sixteen long.
+    rt_strip: fn() -> vec2 {
+        let s = max(self.k_text.x, 0.0001)
+        let w = max(self.k_misc.z / s, 1.0)
+        let k = min(0.62, 16.0 / (w + 1.6))
+        return vec2((w + 1.6) * k, k)
+    }
+    rt_smoother: fn(x: float) -> float {
+        let u = clamp(x, 0.0, 1.0)
+        return u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
+    }
+    // The hero rings' turn in copies (left = more): one stroke a cycle
+    // (SPEED: eight, four or two beats) that lands on the cycle's downbeat,
+    // eased in, running past the mark and settling back. PUNCH sets its
+    // length, from the whole cycle (a smooth roll that never rests) to a
+    // beat and a quarter with a 9 % overrun, a whole copy resting centred
+    // in between. A new text rolls one copy in from the right.
+    rt_hero_carry: fn() -> float {
+        let sp = clamp(self.p.z, 0.0, 1.0)
+        let per = 8.0 / (1.0 + step(0.34, sp) + 2.0 * step(0.67, sp))
+        let pu = clamp(self.rt_punch(), 0.0, 1.0)
+        let d = mix(per, 1.25, pu)
+        let b = self.beat / per
+        let x = fract(b) * per
+        let u = clamp((x - (per - d)) / d, 0.0, 1.0)
+        let os = 0.09 * pu
+        // BEAT: the stroke blends toward a steady roll at the same pace.
+        let ba = self.beat_amt()
+        let e = (self.rt_smoother(u / 0.74) * (1.0 + os) - os * self.rt_smoother((u - 0.74) / 0.26)) * ba + fract(b) * (1.0 - ba)
+        let since = (self.time - self.k_view.z) * self.bpm / 60.0
+        let fresh = step(0.0, since) * step(since, 1.6) * step(0.01, self.k_view.z)
+        let r = clamp(since / 1.6, 0.0, 1.0)
+        let roll = (1.0 - r) * (1.0 - r) * (1.0 - r) * fresh
+        return floor(b) + e - roll
+    }
+    // An outer ring's turn in copies: a quarter copy a beat (SPEED), each
+    // tick eased over PUNCH's share of the beat (the whole beat: a steady
+    // glide; a quarter: a click); odd rings on the off-beat. `dir` +1 turns
+    // it left, -1 right.
+    rt_ring_carry: fn(j: float, dir: float) -> float {
+        let spd = 0.25 * knob(self.p.z)
+        let lag = 0.5 * (j - 2.0 * floor(j * 0.5))
+        let b = self.beat - lag
+        let d = mix(1.0, 0.25, clamp(self.rt_punch(), 0.0, 1.0))
+        let u = clamp(fract(b) / d, 0.0, 1.0)
+        let e0 = mix(u, self.rt_smoother(u), clamp(self.rt_punch() * 2.0, 0.0, 1.0))
+        // BEAT: the ticks blend toward a steady glide at the same pace.
+        let ba = self.beat_amt()
+        let e = e0 * ba + fract(b) * (1.0 - ba)
+        return dir * spd * (floor(b) + e) + self.hash1(j * 7.13 + dir * 2.9 + 1.7) * 3.0
+    }
+    // The red # in a hero gap: x, y about its centre in cap heights.
+    rt_hash_mark: fn(x: float, y: float, fw: float) -> float {
+        let sl = x + 0.22 * y
+        let vb = max(abs(abs(sl) - 0.12) - 0.05, abs(y) - 0.4)
+        let hb = max(abs(abs(y) - 0.13) - 0.05, abs(sl) - 0.27)
+        return 1.0 - smoothstep(0.0 - fw, fw, min(vb, hb))
+    }
+    rt_backdrop: fn() -> vec4 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        // The frame: one unit high, y up; the view widens with it (80
+        // degrees across a tall frame, 113 across a 21:9 one).
+        let sx = (self.pos.x - 0.5) * asp
+        let sy = 0.5 - self.pos.y
+        let la = clamp((asp - 0.5625) / 1.7708, 0.0, 1.0)
+        let hfov = mix(1.40, 1.97, sqrt(la))
+        let f = asp * 0.5 / tan(hfov * 0.5)
+        // The eye on the drum's axis height, LENS from in front of the axis
+        // to behind it (radius 1); it looks at the wall straight ahead.
+        let zc = mix(-0.3, 0.6, clamp(self.p_d.y, 0.0, 1.0))
+        let d0 = 1.0 + zc
+        let dx = sx / f
+        let dy = sy / f
+        let a = dx * dx + 1.0
+        let t = (zc + sqrt(max(zc * zc - a * (zc * zc - 1.0), 0.0))) / a
+        let hx = t * dx
+        let hz = zc - t
+        let wy = t * dy
+        let th = atan2(hx, 0.0 - hz)
+        // The rings: the hero block of one ring per line at eye level. Its
+        // text spans the middle half of a 16:9 frame (90 % of a tall
+        // frame, 40 % of a 21:9 one; a long line up to 86 %), measured
+        // through the lens so it stays whole; the block never over about
+        // a quarter to a third of the height. The outer rings 0.6 as high;
+        // grooves 0.08 of a hero ring.
+        let sv = self.rt_strip()
+        let cl = sv.x
+        let kc = sv.y
+        let tl = max(cl - 1.6 * kc, 0.3)
+        let nl = clamp(floor(self.k_text.y + 0.5), 1.0, 4.0)
+        let qs = mix(0.9, 0.4, pow(la, 0.6))
+        let ql = mix(0.9, 0.8, pow(la, 0.6))
+        let qq = mix(qs, ql, smoothstep(6.0, 12.0, tl))
+        let xq = qq * asp * 0.5 / f
+        let aq = xq * xq + 1.0
+        let tq = (zc + sqrt(max(zc * zc - aq * (zc * zc - 1.0), 0.0))) / aq
+        let thq = atan2(tq * xq, tq - zc)
+        let hh = min(thq / (0.5 * tl), 0.4 * d0 / f / (nl + 0.6))
+        let hd = hh * 0.6
+        let gg = hh * 0.08
+        let yt = (nl * hh + (nl - 1.0) * gg) * 0.5
+        let fy = self.fwidth(wy)
+        let mut ring = 0.0
+        let mut v = 0.0
+        let mut face = 0.0
+        let mut hgt = hh
+        let mut outer = 0.0
+        if abs(wy) < yt {
+            let q = yt - wy
+            let i = floor(q / (hh + gg))
+            let w = q - i * (hh + gg)
+            ring = i
+            v = w / hh
+            face = smoothstep(0.0, fy, w) * (1.0 - smoothstep(hh - fy, hh, w))
+        } else {
+            let up = step(0.0, wy)
+            let q = abs(wy) - yt
+            let j = floor(q / (hd + gg))
+            let w = q - j * (hd + gg)
+            outer = j
+            ring = mix(nl + j, -1.0 - j, up)
+            v = mix((w - gg) / hd, 1.0 - (w - gg) / hd, up)
+            hgt = hd
+            face = smoothstep(gg, gg + fy, w) * (1.0 - smoothstep(hd + gg - fy, hd + gg, w))
+        }
+        let hero = step(-0.5, ring) * step(ring, nl - 0.5)
+        let line = ring - nl * floor(ring / nl)
+        // Every other outer ring, counted out from the hero block, turns
+        // right; the hero rings and the rest turn left.
+        let odd = outer - 2.0 * floor(outer * 0.5)
+        let dir = mix(1.0, mix(-1.0, 1.0, odd), 1.0 - hero)
+        let carry = mix(self.rt_ring_carry(ring + 20.0, dir), self.rt_hero_carry(), hero)
+        let tc = fract(th / (cl * hgt) + carry + 0.5)
+        let tu = tc * cl / 16.0
+        let vv = clamp(v, 0.0, 1.0)
+        let ink = self.ink(vec2(tu, (line + 0.02 + 0.96 * vv) / 4.0)) * face
+        // The # in the middle of every hero gap.
+        let gx = (fract(tc + 0.5) - 0.5) * cl / kc
+        let gy = (vv - 0.5) / kc
+        let fw = self.fwidth(gx) * 0.8
+        let mark = self.rt_hash_mark(gx, gy, fw) * hero * face
+        // Light: the band at eye level brightest, falling off toward the
+        // top and the bottom of the frame and toward the flanks; each ring
+        // rounded, a fine lip of light along its top edge.
+        let cam = normalize(vec3(0.0 - hx, 0.0 - wy, zc - hz))
+        let inc = clamp(dot(vec3(0.0 - hx, 0.0, 0.0 - hz), cam), 0.0, 1.0)
+        let lift = 1.0 - 0.72 * smoothstep(0.1, 0.62, abs(sy))
+        let shade = lift * (0.45 + 0.55 * pow(inc, 1.5))
+        let bev = 0.62 + 0.38 * sin(3.1415927 * vv)
+        let lv = self.fwidth(v)
+        let lip = (1.0 - smoothstep(lv * 0.8, lv * 2.4, v)) * face
+        let tone = mix(mix(0.5, 0.3, odd), 1.0, hero)
+        let ground = self.col_b.xyz * mix(0.8, 1.7, hero) * bev * shade
+        let letter = self.col_a.xyz * tone * mix(0.75 + 0.25 * bev, 1.0, hero) * mix(shade, 0.35 + 0.65 * shade, hero)
+        let mut rgb = ground.mix(letter, ink)
+        rgb = rgb.mix(self.col_c.xyz * (0.55 + 0.45 * shade), mark)
+        rgb = rgb + self.col_a.xyz * lip * 0.3 * shade
+        rgb = self.col_bg.xyz.mix(rgb, face)
+        return vec4(rgb, 1.0)
+    }
+    // ======== COUNTER ROLLERS ========
+    // ROWS and PUNCH for COUNTER ROLLERS: the family's middle (0.5) is its
+    // own 0.33 rows and 0.75 punch (0..0.5 maps to 0..0.33 / 0..0.75, 0.5..1
+    // to 0.33..1 / 0.75..1); a copy per stage.
+    cr_rows_v: fn() -> float {
+        let x = clamp(self.p.y, 0.0, 1.0)
+        return mix(x * 0.66, 0.33 + (x - 0.5) * 1.34, step(0.5, x))
+    }
+    cr_rows_p: fn() -> float {
+        let x = clamp(self.p.y, 0.0, 1.0)
+        return mix(x * 0.66, 0.33 + (x - 0.5) * 1.34, step(0.5, x))
+    }
+    cr_rows_b: fn() -> float {
+        let x = clamp(self.p.y, 0.0, 1.0)
+        return mix(x * 0.66, 0.33 + (x - 0.5) * 1.34, step(0.5, x))
+    }
+    cr_punch_v: fn() -> float {
+        let x = clamp(self.p_d.x, 0.0, 1.0)
+        return mix(x * 1.5, 0.75 + (x - 0.5) * 0.5, step(0.5, x))
+    }
+    // ---- the lockup (vertex stage) ----
+    // (s = world units per cap of the picture, M = copies round, LP = a
+    // roller's length in picture caps, NH = the lockup's rollers). The
+    // lockup takes 83 % of the frame's height or 89 % of its width, the
+    // step included.
+    cr_dims_v: fn() -> vec4 {
+        let sz = max(self.k_text.x, 0.0001)
+        let m = floor(3.0 + 3.0 * clamp(self.cr_rows_v(), 0.0, 1.0) + 0.5)
+        let k = min(1.48, 0.94 * 16.0 * sz / max(self.k_misc.z, 0.001))
+        let lp = min(self.k_misc.z * k / sz + 1.5, 16.0)
+        let nh = clamp(self.k_text.y, 2.0, 6.0)
+        let rn = m / 3.1415927
+        let bh = (nh - 1.0) * 2.24 * rn + 2.0 * rn
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let sg = 0.32 * clamp((asp - 0.8) / 0.6, 0.0, 1.0)
+        let s = min(1.66 / bh, 1.78 * asp / (lp * (1.0 + sg)))
+        return vec4(s, m, lp, nh)
+    }
+    // (E = dimmed rollers on each side, NT = all rollers, pitch, R).
+    cr_stack_v: fn(dm: vec4) -> vec4 {
+        let r = dm.y / 3.1415927 * dm.x
+        let pitch = 2.24 * r
+        let bh = (dm.w - 1.0) * pitch + 2.0 * r
+        let e = clamp(floor((1.1 - bh * 0.5) / pitch + 0.4), 0.0, floor((12.0 - dm.w) * 0.5))
+        return vec4(e, dm.w + 2.0 * e, pitch, r)
+    }
+    // Roller j: (its centre along x, axis height, h = its place in the
+    // lockup, 0 for the first). The lockup steps down to the right (not in
+    // a tall frame); the repeats keep the step of their place.
+    cr_place_v: fn(j: float, dm: vec4, st: vec4) -> vec4 {
+        let h = j - st.x
+        let y = ((st.y - 1.0) * 0.5 - j) * st.z
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let sg = 0.32 * clamp((asp - 0.8) / 0.6, 0.0, 1.0)
+        let pi = modf(h + 720.0, dm.w)
+        let xo = (pi / max(dm.w - 1.0, 1.0) - 0.5) * sg * dm.z * dm.x
+        return vec4(xo, y, h, 0.0)
+    }
+    // Roller h's turn (radians, + = its front going up): strokes of one
+    // copy every `per` beats, the rollers taking turns; PUNCH mixes them
+    // with a steady roll at the same pace; a new text adds a whole turn.
+    cr_turn_v: fn(h: float, j: float, nh: float, m: float) -> float {
+        let sp = clamp(self.p.z, 0.0, 1.0)
+        let per = 8.0 - 4.0 * step(0.333, sp) - 2.0 * step(0.667, sp)
+        let b = self.beat - modf(h + 720.0, nh) * per / nh
+        let q = b / per
+        let n = floor(q)
+        let lu = (q - n) * per
+        let dur = min(1.6, 0.55 * per)
+        let x = clamp(lu / dur, 0.0, 1.0)
+        let e = x * x * x * (x * (x * 6.0 - 15.0) + 10.0)
+        let y = clamp((lu - dur) / 0.7, 0.0, 1.0)
+        let give = 0.06 * sin(y * 6.2831853) * (1.0 - y)
+        // BEAT multiplies PUNCH: at 0 a steady roll at the same pace.
+        let pu = clamp(self.cr_punch_v(), 0.0, 1.0) * self.beat_amt()
+        let copies = mix(q, n + e + give, pu)
+        let since = (self.time - self.k_view.z) * self.bpm / 60.0 - j * 0.15
+        let xs = clamp(since / 2.0, 0.0, 1.0)
+        let es = xs * xs * xs * (xs * (xs * 6.0 - 15.0) + 10.0)
+        let dir = 1.0 - 2.0 * modf(h + 720.0, 2.0)
+        return dir * (copies / m + es) * 6.2831853
+    }
+    cr_surface: fn(uv: vec2) -> vec3 {
+        let dm = self.cr_dims_v()
+        let st = self.cr_stack_v(dm)
+        let j = floor(self.attr.x + 0.5)
+        let pl = self.cr_place_v(j, dm, st)
+        let r = st.w
+        let half = dm.z * dm.x * 0.5
+        let b = r * 0.32
+        // Along: a quarter round at each end (the first and last 12 % of v).
+        let mut x = ((uv.y - 0.12) / 0.76 - 0.5) * 2.0 * (half - b)
+        let mut rr = r
+        if uv.y < 0.12 {
+            let th = uv.y / 0.12 * 1.5707963
+            rr = r - b + b * sin(th)
+            x = 0.0 - (half - b) - b * cos(th)
+        }
+        if uv.y > 0.88 {
+            let th = (1.0 - uv.y) / 0.12 * 1.5707963
+            rr = r - b + b * sin(th)
+            x = (half - b) + b * cos(th)
+        }
+        let a = (uv.x - 0.5 / dm.y) * 6.2831853 + self.cr_turn_v(pl.z, j, dm.w, dm.y)
+        let p = vec3(pl.x + x, pl.y + sin(a) * rr, cos(a) * rr)
+        let hide = step(st.y - 0.5, j)
+        return p * (1.0 - hide) + vec3(0.0, 0.0, -60.0) * hide
+    }
+    // ---- the same for the pixel stage ----
+    cr_dims_p: fn() -> vec4 {
+        let sz = max(self.k_text.x, 0.0001)
+        let m = floor(3.0 + 3.0 * clamp(self.cr_rows_p(), 0.0, 1.0) + 0.5)
+        let k = min(1.48, 0.94 * 16.0 * sz / max(self.k_misc.z, 0.001))
+        let lp = min(self.k_misc.z * k / sz + 1.5, 16.0)
+        let nh = clamp(self.k_text.y, 2.0, 6.0)
+        let rn = m / 3.1415927
+        let bh = (nh - 1.0) * 2.24 * rn + 2.0 * rn
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let sg = 0.32 * clamp((asp - 0.8) / 0.6, 0.0, 1.0)
+        let s = min(1.66 / bh, 1.78 * asp / (lp * (1.0 + sg)))
+        return vec4(s, m, lp, nh)
+    }
+    cr_stack_p: fn(dm: vec4) -> vec4 {
+        let r = dm.y / 3.1415927 * dm.x
+        let pitch = 2.24 * r
+        let bh = (dm.w - 1.0) * pitch + 2.0 * r
+        let e = clamp(floor((1.1 - bh * 0.5) / pitch + 0.4), 0.0, floor((12.0 - dm.w) * 0.5))
+        return vec4(e, dm.w + 2.0 * e, pitch, r)
+    }
+    cr_place_p: fn(j: float, dm: vec4, st: vec4) -> vec4 {
+        let h = j - st.x
+        let y = ((st.y - 1.0) * 0.5 - j) * st.z
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let sg = 0.32 * clamp((asp - 0.8) / 0.6, 0.0, 1.0)
+        let pi = modf(h + 720.0, dm.w)
+        let xo = (pi / max(dm.w - 1.0, 1.0) - 0.5) * sg * dm.z * dm.x
+        return vec4(xo, y, h, 0.0)
+    }
+    cr_look: fn() -> vec4 {
+        let dm = self.cr_dims_p()
+        let st = self.cr_stack_p(dm)
+        let j = floor(self.attr.x + 0.5)
+        let pl = self.cr_place_p(j, dm, st)
+        let h = pl.z
+        let m = dm.y
+        let r = st.w
+        let nl = clamp(self.k_text.y, 1.0, 6.0)
+        let ln = modf(h + 720.0, nl)
+        // Round the roller: M copies, each a row of the picture; along it
+        // the picture at the same scale, centred.
+        let cu = self.luv.x * m
+        let c = floor(cu)
+        let t = fract(cu)
+        let lx = self.wpos.x - pl.x
+        let tu = 0.5 + lx / dm.x / 16.0
+        let tv = (ln + 1.0 - t) / 6.0
+        let ink = self.ink(vec2(clamp(tu, 0.0, 1.0), clamp(tv, 0.0, 1.0)))
+        // The red copy: one copy of the first roller, half a turn round
+        // from the one that faces the camera at the start.
+        let isred = (1.0 - step(0.5, abs(h))) * (1.0 - step(0.5, abs(c - floor(m * 0.5))))
+        // A fine seam ring near each end.
+        let half = dm.z * dm.x * 0.5
+        let rd = abs(abs(lx) - (half - r * 0.5))
+        let fw = self.fwidth(lx)
+        let ring = 1.0 - smoothstep(fw * 0.5, fw * 1.6, rd)
+        // Graphite lit from above, a long soft sheen; white ink.
+        let nn = self.n()
+        let vd = self.vd()
+        let facing = clamp(dot(nn, vd), 0.0, 1.0)
+        let kd = normalize(vec3(-0.25, 0.75, 0.6))
+        let key = max(dot(nn, kd), 0.0)
+        let sp = pow(max(dot(nn, normalize(kd + vd)), 0.0), 50.0)
+        let fall = pow(facing, 0.7)
+        let base = self.col_b.xyz * (0.2 + 0.7 * fall + 0.4 * key) + vec3(1.0, 1.0, 1.0) * sp * 0.22
+        let letter = self.col_a.xyz.mix(self.col_c.xyz, isred)
+        let lit = letter * (0.3 + 0.62 * fall + 0.18 * key) + vec3(1.0, 1.0, 1.0) * sp * 0.15 * (1.0 - isred)
+        let mut rgb = base.mix(lit, ink)
+        rgb = rgb + self.col_a.xyz * ring * 0.22 * fall
+        // The repeats above and below the lockup sink into the dark.
+        let away = max(max(0.0 - h, h - (dm.w - 1.0)), 0.0)
+        rgb = rgb / (1.0 + 3.6 * away)
+        return vec4(rgb, 1.0)
+    }
+    // ---- the backdrop: black; a red axle through each roller of the
+    // lockup, across the frame, a short collar where it leaves the ends ----
+    cr_dims_b: fn() -> vec4 {
+        let sz = max(self.k_text.x, 0.0001)
+        let m = floor(3.0 + 3.0 * clamp(self.cr_rows_b(), 0.0, 1.0) + 0.5)
+        let k = min(1.48, 0.94 * 16.0 * sz / max(self.k_misc.z, 0.001))
+        let lp = min(self.k_misc.z * k / sz + 1.5, 16.0)
+        let nh = clamp(self.k_text.y, 2.0, 6.0)
+        let rn = m / 3.1415927
+        let bh = (nh - 1.0) * 2.24 * rn + 2.0 * rn
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let sg = 0.32 * clamp((asp - 0.8) / 0.6, 0.0, 1.0)
+        let s = min(1.66 / bh, 1.78 * asp / (lp * (1.0 + sg)))
+        return vec4(s, m, lp, nh)
+    }
+    cr_backdrop: fn() -> vec4 {
+        let dm = self.cr_dims_b()
+        let r = dm.y / 3.1415927 * dm.x
+        let pitch = 2.24 * r
+        let bh = (dm.w - 1.0) * pitch + 2.0 * r
+        let e = clamp(floor((1.1 - bh * 0.5) / pitch + 0.4), 0.0, floor((12.0 - dm.w) * 0.5))
+        let nt = dm.w + 2.0 * e
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let sg = 0.32 * clamp((asp - 0.8) / 0.6, 0.0, 1.0)
+        let half = dm.z * dm.x * 0.5
+        // This pixel on the axes' plane, in world units.
+        let wy = (0.5 - self.pos.y) * 2.0
+        let wx = (self.pos.x - 0.5) * 2.0 * asp
+        let px = 2.0 / max(self.k_view.y, 1.0)
+        let mut line = 0.0
+        for i in 0..6 {
+            let fi = float(i)
+            let on = step(fi, dm.w - 0.5)
+            let yh = ((nt - 1.0) * 0.5 - (e + fi)) * pitch
+            let xo = (fi / max(dm.w - 1.0, 1.0) - 0.5) * sg * dm.z * dm.x
+            let dy = abs(wy - yh)
+            let thin = 1.0 - smoothstep(px * 0.45, px * 1.25, dy)
+            let out = abs(wx - xo) - half
+            let collar = (1.0 - smoothstep(r * 0.06, r * 0.06 + px, dy)) * step(0.0, out) * (1.0 - smoothstep(r * 0.4, r * 0.4 + px, out))
+            line = max(line, max(thin, collar) * on)
+        }
+        return vec4(self.col_bg.xyz.mix(self.col_c.xyz, line), 1.0)
+    }
+    // ======== CYLINDER WALL ========
+    // ---- the row (vertex stage) ----
+    // (eye distance from the row, yaw, pitch, spacing) for this frame. The
+    // cylinders have radius 1 and stand on the line z = 0; the eye is at
+    // (0, 0, distance), turned `yaw` toward +x and `pitch` up.
+    cw_rig_v: fn() -> vec4 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let hw = clamp(asp, 0.3, 3.0) * 0.36397
+        let wt = 1.1 + 1.3 * clamp(asp, 0.4, 2.6)
+        // The yaw stays at the stock 0.55 rad (other angles come from the
+        // deck's view gizmo).
+        let a = 0.55
+        return vec4(wt / hw, a, 0.12, 2.25)
+    }
+    // Cylinder `id`'s centre along the row: the first one just past the
+    // frame's left edge, the rest every spacing to the right.
+    cw_x_v: fn(id: float) -> float {
+        let rg = self.cw_rig_v()
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let hw = clamp(asp, 0.3, 3.0) * 0.36397
+        let xl = rg.x * tan(rg.y - atan(hw) - 0.08)
+        let m0 = floor(xl / rg.w - 0.5)
+        return (m0 + id) * rg.w
+    }
+    cw_surface: fn(uv: vec2) -> vec3 {
+        let rg = self.cw_rig_v()
+        let de = rg.x
+        let id = floor(self.attr.x + 0.5)
+        let x = self.cw_x_v(id)
+        // The half of the cylinder that faces the eye, a hair inside the
+        // silhouette.
+        let phi = atan2(0.0 - x, de)
+        let half = acos(1.0 / sqrt(x * x + de * de)) * 0.998
+        let th = phi + (uv.x * 2.0 - 1.0) * half
+        let q = vec3(x + sin(th), (0.5 - uv.y) * 60.0, cos(th) - de)
+        // Into the fixed camera's frame: yaw (with a slow sway) and pitch.
+        let a = rg.y + 0.035 * sin(self.beat * 6.2831853 / 32.0)
+        let pt = rg.z
+        let f = vec3(sin(a) * cos(pt), sin(pt), 0.0 - cos(a) * cos(pt))
+        let r = vec3(cos(a), 0.0, sin(a))
+        let u = vec3(0.0 - sin(a) * sin(pt), cos(pt), cos(a) * sin(pt))
+        return vec3(dot(q, r), dot(q, u), 10.0 - dot(q, f))
+    }
+    // ---- the same for the pixel stage ----
+    cw_rig_p: fn() -> vec4 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let hw = clamp(asp, 0.3, 3.0) * 0.36397
+        let wt = 1.1 + 1.3 * clamp(asp, 0.4, 2.6)
+        // The yaw stays at the stock 0.55 rad (other angles come from the
+        // deck's view gizmo).
+        let a = 0.55
+        return vec4(wt / hw, a, 0.12, 2.25)
+    }
+    cw_x_p: fn(id: float) -> float {
+        let rg = self.cw_rig_p()
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let hw = clamp(asp, 0.3, 3.0) * 0.36397
+        let xl = rg.x * tan(rg.y - atan(hw) - 0.08)
+        let m0 = floor(xl / rg.w - 0.5)
+        return (m0 + id) * rg.w
+    }
+    // How far cylinder `id` has carried its wide bands (in band heights):
+    // a stroke on each of the first three beats of a bar (eased out with a
+    // small overshoot), none on the fourth; the strokes ripple down the row.
+    cw_carry_p: fn(id: float) -> float {
+        let len = 0.6 + 2.4 * clamp(self.p.z, 0.0, 1.0)
+        let b = self.beat - id * 0.07
+        let bars = floor(b / 4.0)
+        let j = floor(b - bars * 4.0)
+        let x = clamp(fract(b) / 0.62, 0.0, 1.0)
+        let c1 = 1.9
+        let xm = x - 1.0
+        let e = 1.0 + (c1 + 1.0) * xm * xm * xm + c1 * xm * xm
+        let cur = e * (1.0 - step(2.5, j))
+        // A new text whirls in: one whole strip in a beat and a half, down
+        // the row a tenth of a beat apart (a whole strip leaves the print
+        // where it was, so nothing jumps when the next one comes).
+        let since = (self.time - self.k_view.z) * self.bpm / 60.0 - id * 0.1
+        let w = clamp(since / 1.5, 0.0, 1.0)
+        let whirl = 16.0 * w * w * w * (w * (w * 6.0 - 15.0) + 10.0) * step(0.0, since)
+        // BEAT: the strokes blend toward a steady glide at the same pace
+        // (three strokes a bar).
+        let ba = self.beat_amt()
+        let pg = (min(j, 3.0) + cur) * ba + (b - bars * 4.0) * 0.75 * (1.0 - ba)
+        // Whole bars counted in strips (so the count never jumps).
+        return fract(bars * 3.0 * len / 16.0) * 16.0 + pg * len + whirl
+    }
+    // How many bands cylinder `id` has climbed: one a bar, on the fourth
+    // beat (smootherstep over most of it), the near cylinder first; it
+    // counts round every ten bars (the pattern repeats every ten bands).
+    cw_lift_p: fn(id: float) -> float {
+        let b = self.beat - id * 0.05
+        let bars = floor(b / 4.0)
+        let u = b - bars * 4.0
+        let x = clamp((u - 3.0) / 0.85, 0.0, 1.0)
+        // BEAT: the lift blends toward a steady climb at the same pace.
+        let ba = self.beat_amt()
+        let e = x * x * x * (x * (x * 6.0 - 15.0) + 10.0) * ba + u * 0.25 * (1.0 - ba)
+        return modf(bars, 10.0) + e
+    }
+    cw_look: fn() -> vec4 {
+        let id = floor(self.attr.x + 0.5)
+        let rg = self.cw_rig_p()
+        let de = rg.x
+        let x = self.cw_x_p(id)
+        let phi = atan2(0.0 - x, de)
+        let half = acos(1.0 / sqrt(x * x + de * de)) * 0.998
+        let th = phi + (self.luv.x * 2.0 - 1.0) * half
+        let y = (0.5 - self.luv.y) * 60.0
+        // The bands, bottom up within a period: groove, collar, groove,
+        // wide band.
+        let hb = 0.66 - 0.32 * clamp(self.p.y, 0.0, 1.0)
+        let hs = hb * 0.36
+        let g = hb * 0.07
+        let per = hb + hs + 2.0 * g
+        let fb = (y - self.cw_lift_p(id) * per) / per + 100.0
+        let k = floor(fb)
+        let t = fract(fb) * per
+        let kk = modf(k, 10.0)
+        // Each band starts its strip somewhere else (and on each cylinder).
+        let sk = fract(kk * 0.6180339 + id * 0.137)
+        let wv = 16.0
+        // The wide band: graphite, the line in white.
+        let b0 = 2.0 * g + hs
+        let ib = (t - b0) / hb
+        // The type a little smaller than the band (its caps about 64 %).
+        let sb = 1.3
+        let tu = fract((th / hb * sb + self.cw_carry_p(id)) / wv + sk)
+        let ink_b = self.ink(vec2(tu, clamp(0.5 - (ib - 0.5) * sb, 0.0, 1.0)))
+        // The collar: white (every fifth red), the line small in black (in
+        // white on red), gliding right.
+        let it = (t - g) / hs
+        let glide = self.beat * (0.35 + 0.7 * clamp(self.p.z, 0.0, 1.0))
+        let ss = 1.2
+        let tu2 = fract((th / hs * ss - glide) / wv + fract(sk * 3.7 + 0.31))
+        let ink_s = self.ink(vec2(tu2, clamp(0.5 - (it - 0.5) * ss, 0.0, 1.0)))
+        let red = 1.0 - step(0.5, abs(modf(k, 5.0) - 2.0))
+        // Antialiased band edges.
+        let fw = self.fwidth(t) * 0.8
+        let m_b = smoothstep(b0 - fw, b0 + fw, t) * (1.0 - smoothstep(per - fw, per + fw, t))
+        let m_s = smoothstep(g - fw, g + fw, t) * (1.0 - smoothstep(g + hs - fw, g + hs + fw, t))
+        // Light: a key from the upper left, falling off to the flanks, a
+        // tall soft sheen down each cylinder.
+        let nn = self.n()
+        let vd = self.vd()
+        let facing = clamp(dot(nn, vd), 0.0, 1.0)
+        let kd = normalize(vec3(-0.6, 0.4, 0.7))
+        let key = max(dot(nn, kd), 0.0)
+        let sp = pow(max(dot(nn, normalize(kd + vd)), 0.0), 30.0)
+        let fall = pow(facing, 0.55)
+        let lit = 0.2 + 0.62 * fall + 0.3 * key
+        // Wide band.
+        let base = self.col_b.xyz * (0.4 + 0.75 * fall + 0.35 * key) + vec3(1.0, 1.0, 1.0) * sp * 0.06
+        let typ = self.col_a.xyz * lit + vec3(1.0, 1.0, 1.0) * sp * 0.2
+        let band = base.mix(typ, ink_b)
+        // Collar.
+        let plate = self.col_a.xyz.mix(self.col_c.xyz, red) * (lit * 0.92) + vec3(1.0, 1.0, 1.0) * sp * 0.15
+        let ctype = self.col_bg.xyz.mix(self.col_a.xyz * lit, red)
+        let collar = plate.mix(ctype, ink_s)
+        // A lit lip along the top of each wide band.
+        let lip = (1.0 - smoothstep(0.0, fw * 2.5, abs(t - per + fw * 1.5))) * 0.22 * fall
+        let groove = self.col_bg.xyz
+        let mut rgb = groove.mix(collar, m_s)
+        rgb = rgb.mix(band, m_b) + vec3(lip, lip, lip)
+        // The flanks sink into the black, the far cylinders into the dark.
+        rgb = rgb * smoothstep(0.0, 0.25, facing)
+        let d = length(self.wpos - self.eye())
+        let fog = exp(0.0 - max(d - de, 0.0) / (1.1 * de))
+        return vec4(rgb * fog, 1.0)
+    }
+}

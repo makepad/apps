@@ -1,0 +1,102 @@
+// Ported from https://github.com/gl-transitions/gl-transitions (transitions/heart.glsl) by gre, MIT licence.
+// Original notice, kept as written: "Author: gre", "License: MIT".
+//
+// HEART — deck B opens through a heart that grows out of the middle of
+// deck A, point down, until it swallows the frame. The original has no
+// parameters: the dials are this port's own, and at rest they give the
+// original's heart. HEARTS splits the frame into a wall of smaller
+// hearts, up to five across, that open from the middle out (0 = the one
+// heart). BORDER runs a white rim just ahead of the heart's edge (0 =
+// none). TILT leans the heart up to 40 degrees either way (0.5 =
+// upright). BEAT makes it throb, swelling on each beat (0 = still).
+//
+// Port notes (the same in every gl-transitions port): GL's uv runs
+// bottom-up and ours top-down, so the shape is built on a flipped y;
+// `progress` is the fader `t`; the from/to textures are deck A and B.
+// The original drew the heart in uv space, stretched on a wide frame;
+// here x is scaled by `self.aspect()` so the heart keeps its shape, and
+// its size reaches max(1, 0.35 + 0.6 * aspect) at the top of the throw so
+// the far corners are covered at t = 1 on any frame (a 1:1 frame keeps
+// the original's size exactly).
+//
+// The gl-transitions licence, which this port carries with it:
+//
+//   MIT License
+//
+//   Copyright (c) 2017-present gl-transitions contributors
+//
+//   Permission is hereby granted, free of charge, to any person obtaining
+//   a copy of this software and associated documentation files (the
+//   "Software"), to deal in the Software without restriction, including
+//   without limitation the rights to use, copy, modify, merge, publish,
+//   distribute, sublicense, and/or sell copies of the Software, and to
+//   permit persons to whom the Software is furnished to do so, subject to
+//   the following conditions:
+//
+//   The above copyright notice and this permission notice shall be
+//   included in all copies or substantial portions of the Software.
+//
+//   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+//   EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+//   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+//   NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+//   LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+//   OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+//   WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+{
+    name: "Heart"
+    engine: "transition"
+    dials: [
+        {name: "HEARTS", bind: "p0", default: 0.0},
+        {name: "BORDER", bind: "p1", default: 0.0},
+        {name: "TILT", bind: "p2", default: 0.5},
+        {name: "BEAT", bind: "p4", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            let p = vec2(uv.x, 1.0 - uv.y)
+            let size = t * max(1.0, 0.35 + 0.6 * self.aspect())
+            let o = vec2((p.x - 0.5) * self.aspect(), p.y - 0.4) / (1.6 * max(size, 0.0001))
+            let a = o.x * o.x + o.y * o.y - 0.3
+            // Inside the heart curve (x^2 + y^2 - 0.3)^3 < x^2 y^3; nothing
+            // at all while the heart has no size.
+            let inside = step(a * a * a, o.x * o.x * o.y * o.y * o.y) * step(0.0001, size)
+            let mut c = self.deck_a(uv).mix(self.deck_b(uv), inside)
+            // HEARTS, BORDER, TILT and BEAT: a second heart, worked out only
+            // when one of them is off its rest and from terms of its own,
+            // so the compiler leaves the original above as it is. One
+            // heart, no rim, no lean and no throb is the same heart. The
+            // rim starts at nothing and ends past the frame, and a leaning
+            // or throbbing heart only grows, so both ends stay clean.
+            if self.user.x + self.user.y + abs(self.user.z - 0.5) + self.user_b.x > 0.0 {
+                let n = floor(1.5 + self.user.x * 4.0)
+                let ny = max(floor(n / self.aspect() + 0.5), 1.0)
+                let cell = floor(vec2(uv.x * n, uv.y * ny))
+                let ca = self.aspect() * ny / n
+                // A wall opens from the middle out: the corner cells last.
+                let mid = length((cell + vec2(0.5, 0.5)) / vec2(n, ny) - vec2(0.5, 0.5)) * 1.4142
+                let lead = 0.6 * step(1.5, n)
+                let tt = clamp(t * (1.0 + lead) - mid * lead, 0.0, 1.0)
+                let lean = (self.user.z - 0.5) * 1.4
+                let bw = self.user.y * 0.06
+                // A leaning heart grows a third more by the end of the
+                // throw (and barely before), so t = 1 still covers.
+                let full = max(1.0, 0.35 + 0.6 * ca) * (1.0 + abs(lean) * 0.5 * tt * tt * tt)
+                    * (1.0 + 0.6 * self.user_b.x * self.time_beat.w)
+                let s_in = (tt * (1.0 + 2.0 * bw) - bw) * full
+                let s_out = s_in + bw * full
+                let d = vec2((fract(uv.x * n) - 0.5) * ca, 0.6 - fract(uv.y * ny))
+                let dr = vec2(d.x * cos(lean) - d.y * sin(lean), d.x * sin(lean) + d.y * cos(lean))
+                let o1 = dr / (1.6 * max(s_in, 0.0001))
+                let a1 = o1.x * o1.x + o1.y * o1.y - 0.3
+                let in1 = step(a1 * a1 * a1, o1.x * o1.x * o1.y * o1.y * o1.y) * step(0.0001, s_in)
+                let o2 = dr / (1.6 * max(s_out, 0.0001))
+                let a2 = o2.x * o2.x + o2.y * o2.y - 0.3
+                let in2 = step(a2 * a2 * a2, o2.x * o2.x * o2.y * o2.y * o2.y) * step(0.0001, s_out)
+                let c2 = self.deck_a(uv).xyz.mix(self.deck_b(uv).xyz, in1)
+                c = vec4(c2.mix(vec3(1.0, 1.0, 1.0), in2 * (1.0 - in1)), 1.0)
+            }
+            return c
+        }
+    }
+}

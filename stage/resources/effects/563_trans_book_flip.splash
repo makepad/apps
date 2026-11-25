@@ -1,0 +1,107 @@
+// Ported from https://github.com/gl-transitions/gl-transitions (transitions/BookFlip.glsl) by hong, MIT licence.
+// Original notice, kept as written: "Author: hong", "License: MIT".
+//
+// BOOK FLIP — the frame is an open book and deck A is the page on the
+// right: it lifts at the right edge and turns over the spine to the
+// left, foreshortening as it goes, shaded while it stands up, and deck B
+// is printed on its back and on the page it uncovers. The original has
+// no parameters; the dials are this port's own. PERSP is how hard the
+// turning page foreshortens (flat at 0, twice the original's at 1,
+// resting at mid on the original's). DARK is how dark the page gets
+// while it stands up (unshaded at 0, the original's 0.7 at mid, the
+// resting position, 0.4 at 1). DIRECTION turns the page the other way (left
+// half of the knob from the right edge, the resting position; right half
+// from the left edge). AXIS turns the book on its side, the spine across
+// the frame and the page turning from the top (left half of the knob
+// the original's upright book, the resting position). SHADOW casts the
+// turning page's shadow on the page under it (0 = none, the stock). All
+// five are gone at both ends of the fader.
+//
+// Port notes (the same in every gl-transitions port): GL's uv runs
+// bottom-up and ours top-down, so the hook works on a flipped y and the
+// gl_from / gl_to helpers flip it back when they sample; `progress` is
+// the fader `t`; the from/to textures are deck A and B.
+// The page is edge-on at mid-fade; that division is nudged off zero,
+// keeping its sign.
+//
+// The gl-transitions licence, which this port carries with it:
+//
+//   MIT License
+//
+//   Copyright (c) 2017-present gl-transitions contributors
+//
+//   Permission is hereby granted, free of charge, to any person obtaining
+//   a copy of this software and associated documentation files (the
+//   "Software"), to deal in the Software without restriction, including
+//   without limitation the rights to use, copy, modify, merge, publish,
+//   distribute, sublicense, and/or sell copies of the Software, and to
+//   permit persons to whom the Software is furnished to do so, subject to
+//   the following conditions:
+//
+//   The above copyright notice and this permission notice shall be
+//   included in all copies or substantial portions of the Software.
+//
+//   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+//   EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+//   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+//   NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+//   LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+//   OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+//   WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+{
+    name: "Book Flip"
+    engine: "transition"
+    dials: [
+        {name: "PERSP", bind: "p4", default: 0.5},
+        {name: "DARK", bind: "p5", default: 0.5},
+        {name: "DIRECTION", bind: "p6", default: 0.0},
+        {name: "AXIS", bind: "p7", default: 0.0},
+        {name: "SHADOW", bind: "p8", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        // The book's own frame back to the picture's: undo DIRECTION, then AXIS.
+        unpage: fn(s: vec2) -> vec2 {
+            let fx = mix(s.x, 1.0 - s.x, step(0.5, self.user_b.z))
+            return mix(vec2(fx, s.y), vec2(s.y, fx), step(0.5, self.user_b.w))
+        }
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            // PERSP, DARK, DIRECTION, AXIS and SHADOW: the page worked out again
+            // from terms of its own, only while one of them is off its rest
+            // and the fader is between the ends, so the stock page below
+            // stands as it is and both end frames are the stock's. The page
+            // is turned in the book's own frame (x across the spine, the
+            // page starting at x = 1) and every sample goes back through
+            // unpage.
+            if (abs(self.user_b.x - 0.5) + abs(self.user_b.y - 0.5) + self.user_b.z + self.user_b.w + self.user_c.x) * t * (1.0 - t) > 0.0 {
+                let g = vec2(uv.x, 1.0 - uv.y)
+                let sw = mix(g, vec2(g.y, g.x), step(0.5, self.user_b.w))
+                let b = vec2(mix(sw.x, 1.0 - sw.x, step(0.5, self.user_b.z)), sw.y)
+                let k = self.user_b.x * 2.0
+                let sh = max(1.0 - 0.6 * self.user_b.y, abs(t - 0.5) * 2.0)
+                let fall = 1.0 - self.user_c.x * 0.75 * sin(t * 3.14159265) * exp(0.0 - 10.0 * abs(b.x - (1.0 - t)))
+                let pg = step(1.0 - t, b.x)
+                if b.x < 0.5 {
+                    let l = vec2((b.x - 0.5) / nonzero(t - 0.5) * 0.5 + 0.5,
+                        (b.y - 0.5) / nonzero(0.5 + k * (1.0 - t) * (0.5 - b.x) / 0.5) * 0.5 + 0.5)
+                    return (self.gl_from(self.unpage(b)) * fall).mix(self.gl_to(self.unpage(l)) * sh, pg)
+                }
+                let r = vec2((b.x - t) / nonzero(0.5 - t) * 0.5,
+                    (b.y - 0.5) / nonzero(0.5 + k * t * (b.x - 0.5) / 0.5) * 0.5 + 0.5)
+                return mix(self.gl_from(self.unpage(r)) * sh, self.gl_to(self.unpage(b)) * fall, pg)
+            }
+            let p = vec2(uv.x, 1.0 - uv.y)
+            let shade = max(0.7, abs(t - 0.5) * 2.0)
+            let pr = step(1.0 - t, p.x)
+            if p.x < 0.5 {
+                // The turning page's back, on the left of the spine.
+                let l = vec2((p.x - 0.5) / nonzero(t - 0.5) * 0.5 + 0.5,
+                    (p.y - 0.5) / nonzero(0.5 + (1.0 - t) * (0.5 - p.x) / 0.5) * 0.5 + 0.5)
+                return self.deck_a(uv).mix(self.gl_to(l) * shade, pr)
+            }
+            // The turning page's front, on the right of the spine.
+            let r = vec2((p.x - t) / nonzero(0.5 - t) * 0.5,
+                (p.y - 0.5) / nonzero(0.5 + t * (p.x - 0.5) / 0.5) * 0.5 + 0.5)
+            return mix(self.gl_from(r) * shade, self.deck_b(uv), pr)
+        }
+    }
+}

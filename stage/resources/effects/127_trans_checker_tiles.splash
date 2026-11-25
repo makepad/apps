@@ -1,0 +1,76 @@
+// CHECKER — one checkerboard, two gestures. At SWEEP 0 alternating cells
+// flip on opposite phases: half the board pops early in the fade, the
+// other half late, so the frame reads as a checkerboard mid-transition.
+// At SWEEP 1 the same cells ride a left-to-right wipe and lead or lag
+// the front by a fraction of a cell, so the advancing edge reads as
+// jagged teeth. Between the two both checker phases drift across the
+// frame as a staggered wave, and the edge softness eases from the pop's
+// to the wipe's. CELLS is a split dial: the lower half lays a square
+// grid, the upper half an offset brick bond with rows half as many as
+// columns, 5 to 14 columns in each half. SOFT sets the edge softness.
+// Holds the former Checker Tiles (CELLS lower half, SWEEP 0), Checker
+// Bricks (CELLS upper half, SWEEP 0) and Checker Sweep (CELLS lower
+// half, SWEEP 1).
+// After those three: SCATTER gives every cell its own hashed moment, so
+// the board breaks up into a random tile dissolve at 1 (0 = the checker's
+// own order). CENTRE orders the cells by their distance from the middle,
+// so deck B blooms outward cell by cell at 1, still in checker phases
+// (0 = the pop or the wipe). ZOOM brings deck B in magnified on each
+// cell's own centre, settling to the whole picture by the end of the
+// fade (0 = B arrives as it is).
+{
+    name: "Checker"
+    engine: "transition"
+    dials: [
+        {name: "SOFT", bind: "p0", default: 0.2},
+        {name: "CELLS", bind: "p1", default: 0.225},
+        {name: "SWEEP", bind: "p2", default: 0.0},
+        {name: "SCATTER", bind: "p4", default: 0.0},
+        {name: "CENTRE", bind: "p5", default: 0.0},
+        {name: "ZOOM", bind: "p6", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            // CELLS: twenty steps. Below the middle a square grid, from
+            // the middle up a brick bond, 5 to 14 columns in each half.
+            let h = self.user.y * 2.0
+            let bricks = step(1.0, h)
+            let cols = 5.0 + min(floor((h - bricks) * 10.0), 9.0)
+            let rows = cols * (1.0 - bricks) + max(2.0, cols * 0.5) * bricks
+            let row = floor(uv.y * rows)
+            let offset = modf(row, 2.0) * 0.5 * bricks
+            let col = floor(uv.x * cols - offset)
+            let parity = modf(col + row, 2.0)
+            // SWEEP: held at 0 below 0.03 and at 1 above 0.97, so both
+            // old looks can be hit from a controller.
+            let k = clamp((self.user.z - 0.03) / 0.94, 0.0, 1.0)
+            let pop = 0.15 + parity * 0.55
+            let wipe = clamp(uv.x + (parity - 0.5) * (0.9 / cols), 0.0, 1.0)
+            let field = pop * (1.0 - k) + wipe * k
+            let soft = (0.02 + self.user.x * 0.25) * (1.0 - k) + (0.01 + self.user.x * 0.2) * k
+            let tt = t * (1.0 + 2.0 * soft) - soft
+            let m = smoothstep(tt - soft, tt + soft, field)
+            let c = self.deck_b(uv).mix(self.deck_a(uv), m)
+            let mut o = vec4(c.xyz, 1.0)
+            // SCATTER, CENTRE and ZOOM: a second board, worked out only
+            // mid-fade with one of them up and from terms of its own, so
+            // the stock board above and both end frames stay as they are.
+            if (self.user_b.x + self.user_b.y + self.user_b.z) * t * (1.0 - t) > 0.0 {
+                let ccx = (col + offset + 0.5) / cols
+                let ccy = (row + 0.5) / rows
+                let reach = 0.5 * sqrt(self.aspect() * self.aspect() + 1.0)
+                let dc = length(vec2((ccx - 0.5) * self.aspect(), ccy - 0.5)) / reach
+                let ring = clamp(dc * 0.8 + parity * 0.2, 0.0, 1.0)
+                let f1 = field + (ring - field) * self.user_b.y
+                let h = fract(sin((col + row * 37.0) * 12.9898 + 5.0) * 43758.5453)
+                let f2 = f1 + (h - f1) * self.user_b.x
+                let m2 = smoothstep(tt - soft, tt + soft, f2)
+                let cc = vec2(ccx, ccy)
+                let zb = cc + (uv - cc) / (1.0 + self.user_b.z * 3.0 * (1.0 - t))
+                let c2 = self.deck_b(zb).xyz * (1.0 - m2) + self.deck_a(uv).xyz * m2
+                o = vec4(c2.x, c2.y, c2.z, 1.0)
+            }
+            return o
+        }
+    }
+}

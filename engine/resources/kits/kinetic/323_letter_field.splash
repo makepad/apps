@@ -1,0 +1,77 @@
+// TILTING SHEET — nine rows of the text laid out as a sheet of paper
+// letters seen from above, a shaped swell rolling across it once a bar:
+// every letter is lifted toward the camera by the swell and by its own
+// band of the spectrum (the columns run low to high, left to right, so the
+// sheet is an equaliser under the swell), drifts sideways and up on it,
+// swells in size on the crest and tilts to lie on the local slope of the
+// sheet. Rows take cream, red and teal in turn; the letters are printed
+// card lit by a low warm key (crests catch it, troughs sink into the fog),
+// a sheen runs across the crests, the bed is a dim lamplit table.
+// Dials: DEPTH (swell height), SLIDE (how far letters drift), SLOPE (how
+// square the swell is), TILT (how far the letters lie down on the swell's
+// slope), SPREAD (the gap between the rows), SWELL (how much the letters
+// grow on the crests and shrink in the troughs), SHINE (how bright the
+// crests light up), BEAT (how hard the beat swells the letters and the
+// light: 0 none, 1 full; a light touch by default).
+fn field(x, r, flip) {
+    let ph = x / (size * 1.25) + r * 1.26 - fract(beat * 0.25) * TAU + flip * PI
+    let s = sin(ph)
+    sign(s) * (1.0 - pow(1.0 - min(abs(s), 1.0), 0.6 + 2.8 * slope))
+}
+fn sheet_z(x, r) {
+    let f = clamp(x / max(width, size) + 0.5, 0.0, 1.0)
+    // The spectrum under the column: bass on the left, highs on the right,
+    // the neighbouring band blended in so neighbours move together.
+    let spec = band(0.03 + f * 0.9) * 0.7 + band(0.06 + f * 0.9) * 0.3
+    field(x, r, 0.0) * size * 1.15 * knob(depth) + spec * size * 1.2
+}
+Kinetic{
+    name: "Tilting Sheet"
+    text: "PAPER SEA"  case: @upper  font: @bold
+    size: 1.0  depth: 0.16  tracking: 0.12
+    copies: 9
+    camera: {dist: 17.0 height: 7.0 fov: 46}
+    colors: {bg: #x0a0908 a: #xf2e6c9 b: #xe8433a c: #x2fb5a8}
+    dials: {depth: 0.5 slide: 0.5 slope: 0.5 tilt: 0.5 spread: 0.5 swell: 0.5 shine: 0.5 beat_amt: 0.25}
+    post: [Glow{threshold: 1.05 strength: 0.4}]
+    glyph: fn(g, o) {
+        let r = g.copy
+        let gap = size * 1.5 * (1.0 + (spread - 0.5) * 0.8)
+        let dr = size * 0.42 * knob(slide)
+        let x = (field(g.rest.x, r, 1.0) * 0.5 + 0.5) * dr
+        let y = field(g.rest.x, r, 0.0) * dr * 0.8
+        let z = sheet_z(g.rest.x, r)
+        let base_y = ((g.copies - 1.0) * 0.5 - r) * gap
+        o.pos = g.rest + vec3(x, base_y + y, z)
+        o.scale = vec3(1.0 + (0.12 * (swell * swell * 4.0)) * field(g.rest.x, r, 0.0) * (1.0 + pulse * beat_amt))
+        // Lie on the sheet's slope, rolled by the swell.
+        let dx = size * 0.8
+        let sx = (sheet_z(g.rest.x + dx, r) - sheet_z(g.rest.x - dx, r)) / (2.0 * dx)
+        let sy = (sheet_z(g.rest.x, r - 1.0) - sheet_z(g.rest.x, r + 1.0)) / (2.0 * gap)
+        let roll = cos(g.rest.x / (size * 1.25) + r * 1.26 - fract(beat * 0.25) * TAU) * 0.18 * knob(depth)
+        let lie = tilt * 2.0
+        o.rot = qvec(vec3(atan(sy) * lie, (0.0 - atan(sx)) * lie, 0.0) * 0.75 + vec3(0.0, 0.0, roll))
+        o.attr = vec4(wrap(r, 3.0), z / size, 0.0, 0.0)
+    }
+    look: fn() -> vec4 {
+        let n = self.n()
+        let vd = self.vd()
+        let key = max(dot(n, normalize(vec3(-0.45, 0.55, 0.7))), 0.0)
+        let fill = max(dot(n, vec3(0.6, -0.1, 0.8)), 0.0)
+        let mut sw = self.col_a.xyz
+        if self.attr.x > 0.5 { sw = self.col_b.xyz }
+        if self.attr.x > 1.5 { sw = self.col_c.xyz }
+        let crest = smoothstep(-1.0, 1.4, self.attr.y)
+        // Printed card: a matte body, a soft sheen on the crests.
+        let sheen = self.spec(n, vd, 18.0) * crest * 0.35
+        let grain = 0.94 + 0.06 * sin(self.lpos.x * 90.0 + self.lpos.y * 37.0)
+        let mut base = sw * grain * (0.28 + 0.6 * key + 0.12 * fill + (0.45 * (self.shine() * 2.0)) * crest) + vec3(1.0, 0.95, 0.85) * sheen
+        if self.face > 0.5 { base = sw.mix(self.col_bg.xyz, 0.65) * (0.5 + 0.6 * key) }
+        return vec4(self.fog(base * (1.0 + self.pulse * self.beat_amt() * 0.15 + self.audio_hit.x * 0.1), 0.03), 1.0)
+    }
+    backdrop: fn() -> vec4 {
+        let c = self.pos - vec2(0.5, 0.45)
+        let lamp = exp(0.0 - dot(c * vec2(1.2, 1.6), c * vec2(1.2, 1.6)) * 3.0)
+        return vec4(self.col_bg.xyz * (0.8 + 0.9 * lamp) + self.col_a.xyz * lamp * 0.025, 1.0)
+    }
+}

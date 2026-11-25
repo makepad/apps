@@ -1,0 +1,138 @@
+// BAND RINGS — round-ended arcs appear on concentric rings around one
+// point, run round their rings in alternating directions while they
+// thicken, and close into a solid colour disc that holds the frame; deck B
+// comes in behind through the same arcs. Mid-throw the frame is a target
+// of broken rings turning against each other. BAND is how long the colour
+// stays (0 = the arcs carry deck B straight in).
+//
+// ORIGIN is the centre of the rings, nine flat steps: the frame centre,
+// then the middle of the left, top, right and bottom edges, then the
+// top-left, top-right, bottom-right and bottom-left corners.
+// RINGS is how many rings reach the farthest corner, 3 at the left of the
+// dial to 12 at the right.
+//
+// SOFT feathers every edge of the band, from the stock's crisp cel edge
+// at 0 to a soft wash about half a ring deep at mid-throw.
+// LEAD is the light leading stripe's share of the band: none at 0, the
+// stock's third at mid-dial, two thirds at 1. HUE turns the band's two
+// colours round the colour wheel, up to half a turn at 1 (orange to
+// azure). GLASS turns the band into tinted glass, 0 flat paint to 1
+// clear: the stripe shows deck A through it and the band deck B, each in
+// its own colour.
+//
+// Pattern taught: an arc with round ends is a distance in polar space.
+// Across the ring it is the distance to the ring's centre circle; along
+// it, the angle left to the nearest end of the arc times the radius. The
+// length of that pair less the half thickness is the arc. Inner rings
+// start first; each arc is whole and its ring full by the end of the
+// throw, so the last frame is always covered.
+{
+    name: "Band Rings"
+    engine: "transition"
+    color_a: #xff5a1f
+    color_b: #xfff1d6
+    dials: [
+        {name: "BAND", bind: "p0", default: 0.5},
+        {name: "ORIGIN", bind: "p1", default: 0.0},
+        {name: "RINGS", bind: "p2", default: 0.25},
+        {name: "SOFT", bind: "p4", default: 0.0},
+        {name: "LEAD", bind: "p5", default: 0.5},
+        {name: "HUE", bind: "p6", default: 0.0},
+        {name: "GLASS", bind: "p7", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        // The colour turned round the grey axis by a radians.
+        hue_turn: fn(c: vec3, a: float) -> vec3 {
+            let k = 0.57735027
+            let ca = cos(a)
+            let sa = sin(a)
+            let g = (c.x + c.y + c.z) * (1.0 - ca) / 3.0
+            let r = c * ca + vec3(k * (c.z - c.y), k * (c.x - c.z), k * (c.y - c.x)) * sa + vec3(g, g, g)
+            return vec3(clamp(r.x, 0.0, 1.0), clamp(r.y, 0.0, 1.0), clamp(r.z, 0.0, 1.0))
+        }
+        // A colour seen as tinted glass over a picture.
+        glass_over: fn(paint: vec3, pic: vec3) -> vec3 {
+            let l = dot(pic, vec3(0.299, 0.587, 0.114))
+            return paint * (0.3 + 1.4 * l)
+        }
+        is: fn(i: float, k: float) -> float {
+            return 1.0 - step(0.5, abs(i - k))
+        }
+        // One ring's arc: coverage of the pixel at radius r, angle ang
+        // (0..1 of a turn).
+        arc: fn(r: float, ang: float, ring: float, n: float, spacing: float, u: float, px: float) -> float {
+            let inside = step(0.0, ring) * step(ring, n - 0.5)
+            let radius = (ring + 0.5) * spacing
+            let chance = hash12(vec2(ring + 2.0, n))
+            let late = clamp(ring / n * 0.7 + chance * 0.3, 0.0, 1.0)
+            let g = clamp(u * 1.8 - late * 0.8, 0.0, 1.0)
+            let grown = g * g * (3.0 - 2.0 * g)
+            // Odd rings turn the other way.
+            let dir = 1.0 - 2.0 * step(0.5, fract(ring * 0.5))
+            let start = chance + dir * u * 0.8
+            let rel = fract(ang * dir - start * dir)
+            let sweep = grown * 1.02
+            // Angle left to the nearer end, as a length on the ring.
+            let gap = max(rel - sweep, 0.0)
+            let out = min(gap, 1.0 - rel) * 6.2831853 * radius * step(0.00001, gap)
+            let half = (spacing * 0.5 + 2.0 * px) * min(g * 1.6, 1.0) - px
+            let d = length(vec2(out, r - radius)) - half
+            return clamp(0.5 - d / px, 0.0, 1.0) * inside
+        }
+        cover: fn(p: vec2, u: float, px: float) -> float {
+            let hx = 0.5 * self.aspect()
+            let hy = 0.5
+            let i = min(floor(self.user.y * 9.0), 8.0)
+            let ox = hx * (self.is(i, 3.0) + self.is(i, 6.0) + self.is(i, 7.0) - self.is(i, 1.0) - self.is(i, 5.0) - self.is(i, 8.0))
+            let oy = hy * (self.is(i, 4.0) + self.is(i, 7.0) + self.is(i, 8.0) - self.is(i, 2.0) - self.is(i, 5.0) - self.is(i, 6.0))
+            let q = p - vec2(ox, oy)
+            let r = length(q)
+            let far = length(vec2(hx + abs(ox), hy + abs(oy)))
+            let n = 3.0 + floor(self.user.z * 9.99)
+            let spacing = far / n * 1.001
+            // The step keeps atan2 off (0, 0) at the exact origin.
+            let ang = fract(atan2(q.y, q.x + step(r, 0.0)) / 6.2831853)
+            let ring = clamp(floor(r / spacing), 0.0, n - 1.0)
+            let c0 = self.arc(r, ang, ring - 1.0, n, spacing, u, px)
+            let c1 = self.arc(r, ang, ring, n, spacing, u, px)
+            let c2 = self.arc(r, ang, ring + 1.0, n, spacing, u, px)
+            return max(c1, max(c0, c2))
+        }
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            // SOFT, LEAD, HUE and GLASS: the band worked out again from
+            // terms of its own, only while one of them is off its rest and
+            // the fader is between the ends, so the stock band below stands
+            // as it is and both end frames are the stock's. The feather
+            // fades out toward the ends of the throw.
+            if (self.user_b.x + abs(self.user_b.y - 0.5) + self.user_b.z + self.user_b.w) * t * (1.0 - t) > 0.0 {
+                let sp = vec2((uv.x - 0.5) * self.aspect(), uv.y - 0.5)
+                let spx = max(abs(dFdy(uv.y)), 0.00001) + self.user_b.x * 0.6 / (3.0 + floor(self.user.z * 9.99)) * min(t * (1.0 - t) * 8.0, 1.0)
+                let sband = self.user.x * 0.45
+                let srun = 1.0 - sband
+                let sm1 = self.cover(sp, smoothstep(0.0, 1.0, t / srun), spx)
+                let sm2 = min(sm1, self.cover(sp, smoothstep(0.0, 1.0, (t - sband * self.user_b.y * 0.66) / srun), spx))
+                let sm3 = min(sm2, self.cover(sp, smoothstep(0.0, 1.0, (t - sband) / srun), spx))
+                let sa = self.deck_a(uv).xyz
+                let sb = self.deck_b(uv).xyz
+                let turn = self.user_b.z * 3.14159265
+                let scb = self.hue_turn(self.col_b.xyz, turn)
+                let sca = self.hue_turn(self.col_a.xyz, turn)
+                let sstripe = scb.mix(self.glass_over(scb, sa), self.user_b.w)
+                let sbody = sca.mix(self.glass_over(sca, sb), self.user_b.w)
+                let sc = sa * (1.0 - sm1) + sstripe * (sm1 - sm2) + sbody * (sm2 - sm3) + sb * sm3
+                return vec4(sc, 1.0)
+            }
+            let p = vec2((uv.x - 0.5) * self.aspect(), uv.y - 0.5)
+            let px = max(abs(dFdy(uv.y)), 0.00001)
+            let band = self.user.x * 0.45
+            let run = 1.0 - band
+            let m1 = self.cover(p, smoothstep(0.0, 1.0, t / run), px)
+            let m2 = min(m1, self.cover(p, smoothstep(0.0, 1.0, (t - band * 0.33) / run), px))
+            let m3 = min(m2, self.cover(p, smoothstep(0.0, 1.0, (t - band) / run), px))
+            let a = self.deck_a(uv)
+            let b = self.deck_b(uv)
+            let c = a.xyz * (1.0 - m1) + self.col_b.xyz * (m1 - m2) + self.col_a.xyz * (m2 - m3) + b.xyz * m3
+            return vec4(c, 1.0)
+        }
+    }
+}

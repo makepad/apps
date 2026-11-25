@@ -1,0 +1,91 @@
+// PARTICLE DISSOLVE — the line drawn in thousands of points: it sits crisp
+// and white through the first half of the bar, the kick on beat three
+// blows every point outward off the letters into cyan sparks, and they
+// spring home, overshooting and settling, so the line reads again on the
+// downbeat; the music's energy keeps a restless shimmer on the points at
+// rest. The blast follows the sound: each point's push is lifted by its
+// band of the spectrum (the line's left end the bass), the sparks curl as
+// they fly and shrink to embers, and the points draw in a hair on the
+// half beat before the blast (anticipation). The hats sparkle the line at
+// rest.
+// Pattern: CELLS AS POINTS. `cells` samples the letters on a lattice (40
+// cells a cap height, one layer, depth near 0); each cell is a small
+// glowing cube. The push direction is a hashed direction plus the cell's
+// way out from the middle of its line (vj_fx pushed down the coverage
+// slope of the text picture), and the motion is a pure function of the bar.
+// Dials: DENSITY (the share of points shown; all at mid), BURST (how far),
+// SPRING (how lively the return), GRAIN (how big each point is, fine dust
+// to fat beads), FROST (how far the points at rest tint cyan, pure white
+// to icy), WHIRL (how hard the sparks curl as they fly, straight out to
+// twice), HAZE (the blue haze behind the line, none to four times), BEAT
+// (how hard the beat blows the line: 0 no blast, draw-in, flare or hot
+// sparks on the beat, the points resting with their shimmer; 1 the full
+// blast; a light touch by default).
+fn burst_env(bar, spring) {
+    let e = clamp((bar - 0.5) * 2.0, 0.0, 1.0)
+    let w = 5.0 + 8.0 * clamp(spring, 0.0, 1.0)
+    smoothstep(0.0, 0.07, e) * exp(0.0 - 3.5 * e) * cos(e * w) * (1.0 - e)
+}
+Kinetic{
+    name: "Particle Dissolve"
+    text: "BREAK IT DOWN"  case: @upper  font: @bold
+    size: 1.0  depth: 0.02
+    cells: {res: 40 layers: 1}
+    colors: {bg: #x020308 a: #x33e6ff b: #x2a6cff c: #xffffff}
+    dials: {density: 0.5 burst: 0.5 spring: 0.5 grain: 0.5 frost: 0.5 whirl: 0.5 haze: 0.5 beat_amt: 0.25}
+    post: [Glow{threshold: 0.7 strength: 0.8}]
+    glyph: fn(g, o) {
+        let r0 = hash1(g.index * 1.731 + 0.37)
+        let r1 = hash1(g.index * 2.917 + 5.11)
+        let hue = hash1(g.index * 0.613 + 9.4)
+        let dir = normalize(vec3(hash1(g.index * 3.7 + 1.0) - 0.5, hash1(g.index * 5.1 + 2.0) - 0.5, hash1(g.index * 7.3 + 3.0) - 0.5))
+        let out = g.rest - g.line_c
+        let away = vec3(out.x, out.y * 3.0, 0.0) / max(length(vec2(out.x, out.y * 3.0)), 0.001) * 0.45 + dir * 0.9
+        let span = width / 0.92
+        // The point's band of the spectrum (left to right, bass to highs):
+        // loud bands blow their letters further.
+        let fx = clamp(g.rest.x / max(width, 0.001) + 0.5, 0.0, 1.0)
+        let lvl = max(band(fx * 0.8), 0.3)
+        let loud = max(energy, 0.45)
+        let far = knob(burst) * (0.5 + 0.6 * loud + 0.6 * lvl) * span * 0.13 * (0.5 + r0)
+        let env = burst_env(bar, spring) * beat_amt
+        // Anticipation: a small draw toward the line's centre just before
+        // the blast.
+        let pre = smoothstep(0.4, 0.5, bar) * (1.0 - step(0.5, bar)) * 0.035 * beat_amt
+        // The curl: the push turns about z as it flies (hashed hand).
+        let turn = env * (hash1(g.index * 0.37 + 1.3) - 0.5) * (2.4 * (whirl * 2.0))
+        let push = away * far * env
+        let curl = vec3(push.x * cos(turn) - push.y * sin(turn), push.x * sin(turn) + push.y * cos(turn), push.z + abs(env) * far * 0.35 * (r1 - 0.3))
+        let e = max(energy, 0.3)
+        let jit = vec3(sin(time * 7.0 + r0 * 40.0), cos(time * 6.3 + r1 * 40.0), 0.0) * 0.012 * e * span / 5.0
+        o.pos = g.rest + curl - out * pre + jit
+        // DENSITY: at mid-knob every point shows. Sparks shrink to embers.
+        let keep = step(r1, clamp(knob(density), 0.0, 1.0))
+        let fly = clamp(abs(env) * 2.2, 0.0, 1.0)
+        o.scale = vec3(0.95 * (0.4 + 1.2 * grain) * keep * (1.0 - 0.45 * fly * r0))
+        // The hats sparkle a few points at rest.
+        let tw = step(0.93, hash1(g.index * 0.91 + floor(time * 12.0) * 0.37)) * high
+        o.attr = vec4(fly, hue, tw, 0.0)
+    }
+    camera_fn: fn(c) {
+        c.eye = vec3(c.target.x, c.target.y, width / 1.3)
+        c.fov = 50.0
+    }
+    look: fn() -> vec4 {
+        // White points at rest (a cool tint toward the line's foot), cyan to
+        // blue sparks in flight, hot on the pulse; twinkles flash white.
+        let spark = self.col_a.xyz.mix(self.col_b.xyz, self.attr.y) * (1.3 + 0.5 * self.pulse * self.beat_amt())
+        let rest = self.col_c.xyz.mix(self.col_a.xyz, 0.12 * (self.p_b.x * self.p_b.x * 4.0) * self.attr.y)
+        let rgb = rest.mix(spark, self.attr.x) + vec3(1.0, 1.0, 1.0) * self.attr.z * 0.8
+        return vec4(rgb * (0.8 + 0.2 * self.attr.y), 1.0)
+    }
+    // A cold blue haze behind the line that flares when it blows.
+    backdrop: fn() -> vec4 {
+        let aspect = self.k_view.x / max(self.k_view.y, 1.0)
+        let c = vec2((self.pos.x - 0.5) * aspect * 0.5, (self.pos.y - 0.5) * 2.0)
+        let e = clamp((self.bar - 0.5) * 2.0, 0.0, 1.0)
+        let blast = step(0.5, self.bar) * exp(0.0 - e * 5.0) * self.beat_amt()
+        let haze = exp(0.0 - dot(c, c) * 3.0) * (0.04 + 0.12 * blast)
+        return vec4(self.col_bg.xyz + self.col_b.xyz * (self.p_b.z * self.p_b.z * 4.0) * haze, 1.0)
+    }
+}

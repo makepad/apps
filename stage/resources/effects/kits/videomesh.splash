@@ -1,0 +1,1141 @@
+// VIDEOMESH: live video mapped onto 3D geometry. A shape catalogue (box,
+// sphere, torus, disc, cylinder, capsule, octahedron, star_prism, facets,
+// grid, corridor, knot, spiral, ribbon) stamped out `instances` times; the
+// DOCUMENT owns the choreography through five vertex hooks (fx_place,
+// fx_axis, fx_scale, fx_size, fx_warp) and the look through fx_color (input0
+// through the baked surface uv) and fx_backdrop (the optional full-frame
+// quad behind the scene).
+//
+// The shapes are built finer and softer than a plain mesh: the box has
+// rounded edges and corners (every face lattice folds over a quarter-round
+// of radius `bevel` x size, the picture wrapping round it), the cylinder
+// rounded rims, the star prism chamfered faces, the corridor rounded
+// corners, the octahedron softened edge normals, the tubes 24 sides and
+// rounded ends, spheres and tori half as many segments again. The lighting
+// is soft: a wrapped key light over the headlamp (both folded into fx_color's
+// `t`), then a glossy key highlight and a Fresnel rim in the picture's own
+// colour on top (HDR: they bloom through the post), and the picture's own
+// highlights glow past 1.
+//
+// Static shapes are built once (a `layout` pass lists the lattice bands,
+// the mesh kernel emits each band's vertices and triangles); the ribbon is
+// rebuilt every frame from its `trail` pass (the tip's history resampled at
+// equal arc length and parallel-transported), only for ribbon documents.
+//
+// Vertex channels: pos = LOCAL position (origin-centred), id = instance,
+// normal = LOCAL normal, aux = face id (box 0..5, cylinder 0 side / 1 top /
+// 2 bottom, corridor 0 left / 1 right / 2 floor / 3 ceiling, star 0 front /
+// 1 back / 2 sides, octahedron and facets the facet; -1 the backdrop quad),
+// uv = the surface uv (after uv_split), r0 = instance hash, r1 = face hash.
+//
+// Keys: shape, instances (1, <=64), size (1.6), spread (3), detail (the
+// shape's own default; box 1 = flat faces), points (5), tube, knot_p (2),
+// knot_q (3), helix_turns (6), helix_pitch (0.6), ribbon_secs (3),
+// ribbon_speed (1.3), ribbon_turn (0.9), ribbon_curl (1), aspect (1), spin
+// (1), relief (0), uv_split ("none" | "bands_x" | "bands_y" | "cells"), cam
+// ("orbit" | "inside" | "corridor"), fly (1), alt (auto), backdrop (0; 1
+// adds the full-frame quad), decks (1; 2 = a two-deck transition, p3 the
+// crossfader), bevel (0.06: edge rounding, a fraction of size; 0 = sharp).
+// Bindings: p0 spin drive, p1 relief/pump, p2 edge glow (the ribbon's
+// twist), p3 the crossfader.
+// Dials, the stock list (a document with a dials block of its own shows
+// that instead): SPIN (p0), PUMP (p1), EDGE (p2) as bound above, then BOB
+// (p4) in the default fx_place, the instances bobbing up and down each on
+// its own phase, and POSTER (p5) in the default fx_color, the picture on
+// the shapes stepped into four flat levels. Both rest at 0, the stock
+// look; a document that writes those hooks writes its own.
+// Hooks: vertex fx_place(id, hash, t) -> (xyz, spin angle), fx_axis(id,
+// hash) -> vec3, fx_scale(id, hash, t) -> float, fx_size(id, hash, t) ->
+// vec2 (the local x and y stretched after fx_warp, before fx_scale),
+// fx_warp(pos, normal, uv, t) -> vec3 (normal re-derived); pixel
+// fx_color(t = light drive, attr = (hash, face, edge 0 at the uv border ..
+// 1 inside, id), content, cmix),
+// fx_backdrop(uv, t = crossfader). Helpers: hash1, xcross, rodr, deck_a,
+// deck_b. Varyings a document's own vertex writes: v_uv, v_normal,
+// v_world, v_attr = (hash, face, id, face hash).
+//
+// Instances: shape = (shape kind, instances, size, spread), flow = (spin,
+// relief, uv_split kind, aspect).
+mod.draw.DrawVjFxVideomesh = mod.draw.DrawVjFxBase{
+    alpha_blend: false
+    depth_write: true
+    backface_culling: false
+
+    v_uv: varying(vec2f)
+    v_normal: varying(vec3f)
+    v_world: varying(vec3f)
+    // (instance hash, face id (-1 the backdrop), instance id, face hash)
+    v_attr: varying(vec4f)
+
+    hash1: fn(x: float) -> float {
+        return fract(sin(x * 12.9898) * 43758.5453)
+    }
+
+    xcross: fn(a: vec3, b: vec3) -> vec3 {
+        return vec3(
+            a.y * b.z - a.z * b.y,
+            a.z * b.x - a.x * b.z,
+            a.x * b.y - a.y * b.x
+        )
+    }
+
+    // Rodrigues rotation of v around unit axis a by (cos c, sin s).
+    rodr: fn(v: vec3, a: vec3, c: float, s: float) -> vec3 {
+        let axv = self.xcross(a, v)
+        let ad = dot(a, v)
+        return v * c + axv * s + a * (ad * (1.0 - c))
+    }
+
+    // ---- THE PLACEMENT HOOKS (vertex stage) ----
+    // Default: one instance tumbles in place, several make a slow carousel
+    // on the spread radius, corridor segments stay put.
+    fx_place: fn(id: float, hash: float, t: float) -> vec4 {
+        let rate = self.flow.x * (1.0 + clamp(self.user.x, 0.0, 4.0))
+        if abs(self.shape.x - 10.0) < 0.5 {
+            return vec4(0.0, 0.0, 0.0, 0.0)
+        }
+        let n = max(self.shape.y, 1.0)
+        // BOB (p4, 0 at rest): up and down, each instance on its own phase.
+        let bob = self.user_b.x * 0.6 * sin(t * 1.4 + id * 1.9)
+        if n < 1.5 {
+            return vec4(0.0, bob, 0.0, t * rate * 0.4)
+        }
+        let a = (id / n + t * rate * 0.02) * 6.2831853
+        let r = self.shape.w
+        return vec4(sin(a) * r, bob, cos(a) * r, t * rate * (0.25 + hash * 0.4))
+    }
+
+    fx_axis: fn(id: float, hash: float) -> vec3 {
+        return vec3(
+            self.hash1(id * 3.7 + 1.0) - 0.5,
+            self.hash1(id * 5.1 + 2.0) + 0.3,
+            self.hash1(id * 7.3 + 3.0) - 0.5
+        )
+    }
+
+    fx_scale: fn(id: float, hash: float, t: float) -> float {
+        return 1.0 + self.time_beat.w * 0.06
+    }
+
+    // Stretch one instance: its LOCAL x and y are multiplied by these two
+    // factors after fx_warp and before fx_scale (a card's width and height,
+    // a slab's proportions); the normal follows with the inverse stretch.
+    // Default: the shape as built.
+    fx_size: fn(id: float, hash: float, t: float) -> vec2 {
+        return vec2(1.0, 1.0)
+    }
+
+    // Bend the shape itself (LOCAL frame, before scale / spin / place); the
+    // normal is re-derived from two more calls a hundredth of size along
+    // the surface, so the warp must be smooth in pos.
+    fx_warp: fn(pos: vec3, normal: vec3, uv: vec2, t: float) -> vec3 {
+        return pos
+    }
+
+    vertex: fn() {
+        let face = self.geom.geom_pad
+        if face < -0.5 {
+            // Backdrop quad: clip-space passthrough at far depth.
+            self.v_uv = self.geom.geom_uv
+            self.v_normal = vec3(0.0, 0.0, 1.0)
+            self.v_world = vec3(0.0, 0.0, 0.0)
+            self.v_attr = vec4(0.0, face, self.geom.geom_id, 0.0)
+            self.vertex_pos = vec4(self.geom.geom_pos.x, self.geom.geom_pos.y, 0.99995, 1.0)
+        } else {
+            let inst = self.geom.geom_id
+            let hash = self.geom.geom_tail_pad_0
+            let fhash = self.geom.geom_tail_pad_1
+            let t = self.time_beat.x
+            let place = self.fx_place(inst, hash, t)
+            let ax = self.fx_axis(inst, hash)
+            let axis = ax / max(length(ax), 0.001)
+            let scl = max(self.fx_scale(inst, hash, t), 0.0)
+            let sz = self.fx_size(inst, hash, t)
+            // Luma relief along the normal (flow.y = relief, p1 gains it).
+            let vtex = self.tex0.sample_nearest(self.geom.geom_uv, 0.0)
+            let lum = dot(vtex.xyz, vec3(0.299, 0.587, 0.114))
+            let bump = lum * self.flow.y * self.shape.z * 0.45 * clamp(1.0 + self.user.y, 0.0, 3.0)
+            let n0 = self.geom.geom_normal
+            let uv = self.geom.geom_uv
+            let rest = self.geom.geom_pos + n0 * bump
+            // THE WARP and its normal by finite differences.
+            let hp = mix(vec3(0.0, 1.0, 0.0), vec3(1.0, 0.0, 0.0), step(0.9, abs(n0.y)))
+            let e1r = self.xcross(n0, hp)
+            let e1 = e1r / max(length(e1r), 0.0001)
+            let e2 = self.xcross(n0, e1)
+            let h = max(self.shape.z, 0.05) * 0.01
+            let w0 = self.fx_warp(rest, n0, uv, t)
+            let w1 = self.fx_warp(rest + e1 * h, n0, uv, t)
+            let w2 = self.fx_warp(rest + e2 * h, n0, uv, t)
+            let nw = self.xcross(w1 - w0, w2 - w0)
+            let nl = length(nw)
+            let wn = mix(n0, nw / max(nl, 0.0000001), step(0.0000001, nl))
+            // The stretch (fx_size): x and y, before fx_scale; a stretched
+            // shape's normal follows with the inverse stretch (a zero factor
+            // reads as a millionth). A shape as built is left untouched.
+            let mut wl = w0
+            let mut wnl = wn
+            if abs(sz.x - 1.0) + abs(sz.y - 1.0) > 0.0 {
+                wl = vec3(w0.x * sz.x, w0.y * sz.y, w0.z)
+                let szx = sz.x + (1.0 - step(0.000001, abs(sz.x))) * 0.000001
+                let szy = sz.y + (1.0 - step(0.000001, abs(sz.y))) * 0.000001
+                wnl = vec3(wn.x / szx, wn.y / szy, wn.z)
+            }
+            let local = wl * scl
+            let c = cos(place.w)
+            let s = sin(place.w)
+            let p = self.rodr(local, axis, c, s) + place.xyz
+            let n = self.rodr(wnl, axis, c, s)
+            let world = self.draw_list.view_transform * vec4(p.x, p.y, p.z, 1.0)
+            self.v_world = world.xyz
+            self.v_normal = n
+            self.v_uv = self.geom.geom_uv
+            self.v_attr = vec4(hash, face, inst, fhash)
+            self.vertex_pos = self.draw_pass.camera_projection * (self.draw_pass.camera_view * world)
+        }
+        return self.vertex_pos
+    }
+
+    // Deck samplers (pixel stage). tex0 = input0 / deck A, tex1 = deck B.
+    deck_a: fn(uv: vec2) -> vec4 {
+        return self.tex0.sample(clamp(uv, vec2(0.0, 0.0), vec2(1.0, 1.0)))
+    }
+
+    deck_b: fn(uv: vec2) -> vec4 {
+        return self.tex1.sample(clamp(uv, vec2(0.0, 0.0), vec2(1.0, 1.0)))
+    }
+
+    // THE BACKDROP (only with `backdrop: 1`): uv = screen uv, t = the
+    // crossfader. Default: the background washed with the video.
+    fx_backdrop: fn(uv: vec2, t: float) -> vec4 {
+        let c = self.deck_a(uv)
+        let m = clamp(self.fog.z, 0.0, 1.0) * 0.6
+        return vec4(self.col_bg.xyz.mix(c.xyz * 0.7, m), 1.0)
+    }
+
+    // THE LOOK: t = light drive (soft key over the headlamp, lifted on the
+    // beat, ~0.35..1.5), attr = (instance hash, face id, edge 0 at the uv
+    // border .. 1 inside, instance id), content = input0 at this fragment's
+    // surface uv, cmix = content strength.
+    fx_color: fn(t: float, attr: vec4, content: vec4, cmix: float) -> vec4 {
+        // POSTER (p5, 0 at rest): the picture in four flat levels.
+        let poster = floor(content.xyz * 4.0 + vec3(0.5, 0.5, 0.5)) * 0.25
+        let lit = content.xyz.mix(poster, self.user_b.y) * (t * (0.45 + 0.55 * attr.z))
+        let rim = self.col_c.xyz * (1.0 - attr.z) * (0.25 + self.time_beat.w * 0.5 + clamp(self.user.z, 0.0, 4.0))
+        return vec4((lit + rim) * self.fog.y, 1.0)
+    }
+
+    pixel: fn() {
+        if self.v_attr.y < -0.5 {
+            return self.fx_backdrop(self.v_uv, clamp(self.user.w, 0.0, 1.0))
+        }
+        let content = self.tex0.sample(self.v_uv)
+        // Shape-LOCAL uv: undo the uv_split window so the edge term hugs
+        // each instance's own border.
+        let n_inst = max(self.shape.y, 1.0)
+        let sp = self.flow.z
+        let mut luv = self.v_uv
+        if sp > 2.5 {
+            let gw = 0.0 - floor(0.0 - sqrt(n_inst))
+            let gh = 0.0 - floor(0.0 - n_inst / gw)
+            luv = vec2(fract(self.v_uv.x * gw), fract(self.v_uv.y * gh))
+        } else { if sp > 1.5 {
+            luv = vec2(self.v_uv.x, fract(self.v_uv.y * n_inst))
+        } else { if sp > 0.5 {
+            luv = vec2(fract(self.v_uv.x * n_inst), self.v_uv.y)
+        }}}
+        let e = min(min(luv.x, 1.0 - luv.x), min(luv.y, 1.0 - luv.y))
+        let edge = smoothstep(0.0, 0.05, e)
+        let cam = self.draw_pass.camera_inv * vec4(0.0, 0.0, 0.0, 1.0)
+        let cpos = cam.xyz / max(cam.w, 0.0001)
+        let vd = cpos - self.v_world
+        let vdl = max(length(vd), 0.0001)
+        let vdir = vd / vdl
+        let mut n = self.v_normal / max(length(self.v_normal), 0.0001)
+        if dot(n, vdir) < 0.0 {
+            n = 0.0 - n
+        }
+        let ndv = clamp(dot(n, vdir), 0.0, 1.0)
+        // Soft light: the headlamp keeps the picture readable, a wrapped
+        // key from above and in front models the shape.
+        let key = vec3(0.426, 0.738, 0.524)
+        let kd = clamp((dot(n, key) + 0.3) / 1.3, 0.0, 1.0)
+        let pulse = self.time_beat.w
+        let lite = (0.34 + 0.40 * ndv + 0.36 * kd) * (1.0 + pulse * 0.35)
+        let col = self.fx_color(lite, vec4(self.v_attr.x, self.v_attr.y, edge, self.v_attr.z), content, self.fog.z)
+        let base = col.xyz
+        let lum = dot(base, vec3(0.299, 0.587, 0.114))
+        // What the look keeps dark stays dark: gloss and rim follow it.
+        let gate = 0.3 + 0.7 * clamp(lum * 2.5, 0.0, 1.0)
+        let hv = normalize(key + vdir)
+        let nh = max(dot(n, hv), 0.0)
+        let spec = pow(nh, 44.0) * (0.45 + 0.6 * pulse) + pow(nh, 6.0) * 0.05
+        let fres = pow(1.0 - ndv, 3.0)
+        let hi = self.col_c.xyz.mix(vec3(1.0, 1.0, 1.0), 0.5)
+        let rim_col = content.xyz.mix(self.col_c.xyz, 0.45)
+        // The picture's own highlights emit past 1 (they bloom).
+        let emit = smoothstep(0.7, 1.1, lum) * 0.35
+        let rgb = base * (1.0 + emit)
+            + (hi * spec + rim_col * (fres * (0.28 + 0.4 * pulse))) * (gate * self.fog.y)
+        let fogf = 1.0 - exp(0.0 - vdl * self.fog.x)
+        return vec4(rgb.mix(self.col_bg.xyz, fogf), 1.0)
+    }
+}
+
+{
+    engine: "videomesh"
+    shader: "DrawVjFxVideomesh"
+    dials: [
+        {name: "SPIN" default: 0.0}, {name: "PUMP" default: 0.0}, {name: "EDGE" default: 0.3},
+        {name: "BOB", bind: "p4", default: 0.0},
+        {name: "POSTER", bind: "p5", default: 0.0}
+    ]
+    post: [mod.vjpost_types.Glow{strength: 0.5 threshold: 1.0}]
+    // The `shape` key arrives twice: as `form` (the kind) and as `shape`
+    // (1 for the ribbon: the per-frame gate). `uv_split` arrives as `split`.
+    keys: {shape: "form" uv_split: "split"}
+    enums: {
+        form: {
+            box: 0 cube: 0 sphere: 1 ball: 1 torus: 2 ring: 2 disc: 3 disk: 3 cylinder: 4 drum: 4
+            capsule: 5 pill: 5 octahedron: 6 octa: 6 star_prism: 7 star: 7 facets: 8 gem: 8
+            grid: 9 plane: 9 slat: 9 corridor: 10 hall: 10 knot: 11 torus_knot: 11
+            spiral: 12 helix: 12 coil: 12 ribbon: 13 gymnast: 13 streamer: 13
+        }
+        shape: {
+            box: 0 cube: 0 sphere: 0 ball: 0 torus: 0 ring: 0 disc: 0 disk: 0 cylinder: 0 drum: 0
+            capsule: 0 pill: 0 octahedron: 0 octa: 0 star_prism: 0 star: 0 facets: 0 gem: 0
+            grid: 0 plane: 0 slat: 0 corridor: 0 hall: 0 knot: 0 torus_knot: 0
+            spiral: 0 helix: 0 coil: 0 ribbon: 1 gymnast: 1 streamer: 1
+        }
+        split: {none: 0 full: 0 bands_x: 1 columns: 1 bands_y: 2 bands: 2 rows: 2 cells: 3 mosaic: 3}
+        cam: {orbit: 0 inside: 1 interior: 1 corridor: 2 fly: 2}
+    }
+
+    // THE LAYOUT (once): per instance, the shape's lattice cut into bands
+    // of rows that fit one mesh element: (instance, sheet, first row, rows,
+    // detail, instances, 0, 0); sheet -1 is the backdrop quad. Detail, then
+    // instances, shrink until the whole build fits the vertex budget.
+    layout: Kernel{
+        count: 64
+        form: param(0, 0, 13)
+        instances: param(1, 1, 64)
+        detail: param(0, 0, 2048)
+        points: param(5, 3, 12)
+        backdrop: param(0, 0, 1)
+        bands: emit_buffer(8, 256)
+        eff_detail: fn(d) {
+            if form < 0.5 {
+                return clamp(floor((if d < 0.5 { 1.0 } else { d }) + 0.5), 1.0, 48.0)
+            }
+            if form > 10.5 && form < 12.5 {
+                return clamp(floor((if d < 0.5 { 24.0 } else { d }) + 0.5), 8.0, 1024.0)
+            }
+            if form > 12.5 {
+                return clamp(floor((if d < 0.5 { 32.0 } else { d }) + 0.5), 32.0, 2048.0)
+            }
+            return clamp(floor((if d < 0.5 { 24.0 } else { d }) + 0.5), 4.0, 64.0)
+        }
+        seg_of: fn(d) { return clamp(floor(d * 1.5 + 0.5), 12.0, 96.0) }
+        sheets: fn() {
+            if form < 0.5 { return 6.0 }
+            if form > 3.5 && form < 4.5 { return 3.0 }
+            if form > 5.5 && form < 6.5 { return 8.0 }
+            if form > 6.5 && form < 7.5 { return 5.0 }
+            if form > 7.5 && form < 8.5 { return 72.0 }
+            if form > 9.5 && form < 10.5 { return 4.0 }
+            return 1.0
+        }
+        // (rows, cols) of one sheet's lattice.
+        dims: fn(sh, d) {
+            let s = seg_of(d)
+            let n2 = 2.0 * floor(points)
+            if form < 0.5 { return vec2(d + 6.0, d + 6.0) }
+            if form < 1.5 { return vec2(clamp(floor(s / 2.0), 8.0, 48.0), s) }
+            if form < 2.5 { return vec2(s, clamp(floor(d + 0.5), 8.0, 64.0)) }
+            if form < 3.5 { return vec2(3.0, s) }
+            if form < 4.5 { return vec2(if sh < 0.5 { 8.0 } else { 3.0 }, s) }
+            if form < 5.5 { return vec2(clamp(floor(d * 1.5 + 0.5), 12.0, 72.0), s) }
+            if form < 6.5 { return vec2(6.0, 6.0) }
+            if form < 7.5 { return vec2(1.0, if sh < 1.5 { n2 } else { 2.0 * n2 - 1.0 }) }
+            if form < 8.5 { return vec2(1.0, 1.0) }
+            if form < 9.5 { let g = clamp(floor(d / 2.0), 2.0, 48.0)
+                return vec2(g, g) }
+            if form < 10.5 { return vec2(1.0, 8.0) }
+            if form < 11.5 { return vec2(d, 24.0) }
+            if form < 12.5 { return vec2(d + 8.0, 24.0) }
+            return vec2(d, 4.0)
+        }
+        verts_of: fn(d) {
+            let t = 0.0
+            for sh in 0..8 {
+                if float(sh) < min(sheets(), 8.0) {
+                    let rc = dims(float(sh), d)
+                    t = t + (rc.x + 1.0) * (rc.y + 1.0)
+                }
+            }
+            return t * max(sheets() / 8.0, 1.0)
+        }
+        element: fn(i) {
+            // The budget: detail shrinks first, then instances.
+            let d = eff_detail(detail)
+            let n = floor(instances)
+            let lo = if form < 0.5 { 1.0 } elif form > 12.5 { 32.0 } elif form > 10.5 { 8.0 } else { 6.0 }
+            for k in 0..200 {
+                if n * verts_of(d) > 200000.0 {
+                    if d > lo {
+                        d = max(floor(d * 0.75), lo)
+                    } elif n > 1.0 {
+                        n = n - 1.0
+                    }
+                }
+            }
+            if i == 0 && backdrop > 0.5 {
+                emit(bands, n, -1.0, 0.0, 0.0, d, n, 0.0, 0.0)
+            }
+            if float(i) >= n { return }
+            let ns = sheets()
+            for sh in 0..72 {
+                if float(sh) < ns {
+                    let rc = dims(float(sh), d)
+                    let rpb = clamp(floor(256.0 / (rc.y + 1.0)) - 1.0, 1.0, 15.0)
+                    let nb = ceil(rc.x / rpb)
+                    for b in 0..240 {
+                        if float(b) < nb {
+                            let r0 = float(b) * rpb
+                            emit(bands, float(i), float(sh), r0, min(rpb, rc.x - r0), d, n, 0.0, 0.0)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // THE RIBBON'S TIP (every frame, ribbon documents only): one element
+    // per dense sample of `ribbon_secs` of the tip's travel on its seeded
+    // spline, the curl and the once-a-bar whip included, oldest first.
+    tip: Kernel{
+        count: fn() { shape * instances * detail * 3 + shape * instances * 100 + 1 }
+        per_frame: @shape
+        shape: param(0, 0, 1)
+        instances: param(1, 1, 64)
+        detail: param(0, 0, 2048)
+        size: param(1.6, 0.05, 60)
+        ribbon_secs: param(3, 0.2, 12)
+        ribbon_speed: param(1.3, 0.05, 8)
+        ribbon_turn: param(0.9, 0.05, 3)
+        ribbon_curl: param(1, 0, 8)
+        tips: output(vec4)
+        knot: fn(inst, k) {
+            let kk = int(k) + 1000000
+            let ph = float(seed % 1000) * 0.0063 + inst * 1.3
+            let a = k * ribbon_turn + (rand01(seed, kk, int(inst) * 3 + 1) - 0.5) * 0.24 * ribbon_turn
+            let r = size * (1.4 + 0.5 * sin(k * 0.61 + ph) + (rand01(seed, kk, int(inst) * 3 + 2) - 0.5) * 0.16)
+            let y = size * (0.9 * sin(k * 0.43 + ph * 1.7) + (rand01(seed, kk, int(inst) * 3 + 3) - 0.5) * 0.2)
+            return vec3(r * cos(a), y, r * sin(a))
+        }
+        element: fn(i) {
+            if shape < 0.5 { return }
+            let rows = clamp(floor((if detail < 0.5 { 32.0 } else { detail }) + 0.5), 32.0, 2048.0)
+            let samples = min(rows * 3.0, 4096.0)
+            let inst = floor(float(i) / (samples + 1.0))
+            if inst >= floor(instances) { return }
+            let si = float(i) - inst * (samples + 1.0)
+            let s = size
+            let bpm_ = if bpm > 1.0 { bpm } else { 120.0 }
+            let secs = ribbon_secs
+            let t = time - secs + secs * si / samples
+            let u = t * ribbon_speed
+            let kf = floor(u)
+            let q0 = knot(inst, kf - 1.0)
+            let q1 = knot(inst, kf)
+            let q2 = knot(inst, kf + 1.0)
+            let q3 = knot(inst, kf + 2.0)
+            // A uniform cubic B-spline over the four knots round u (C2,
+            // never a cusp) and its tangent.
+            let f = u - kf
+            let g = 1.0 - f
+            let f2 = f * f
+            let f3 = f2 * f
+            let c = (q0 * (g * g * g) + q1 * (3.0 * f3 - 6.0 * f2 + 4.0) + q2 * (0.0 - 3.0 * f3 + 3.0 * f2 + 3.0 * f + 1.0) + q3 * f3) / 6.0
+            let dc = q0 * (0.0 - g * g) + q1 * (3.0 * f2 - 4.0 * f) + q2 * (0.0 - 3.0 * f2 + 2.0 * f + 1.0) + q3 * f2
+            let tan = dc / max(length(dc), 0.000001)
+            let up = if abs(tan.y) > 0.95 { vec3(1.0, 0.0, 0.0) } else { vec3(0.0, 1.0, 0.0) }
+            let n1 = normalize(cross(tan, up))
+            let n2 = cross(tan, n1)
+            // The curl: small circles round the line of travel.
+            let env = 0.55 + 0.45 * sin(t * 0.7 + float(seed) * 0.37 + inst * 1.7)
+            let cr = s * 0.1 * clamp(p0, 0.0, 1.0) * 2.0 * env
+            let ca = t * 6.2831853 * ribbon_curl
+            // The whip: once a bar a sideways swing, back on the line by the
+            // next (the strip is the history, so it runs down it as a wave).
+            let bar_at = (beat - (time - t) * bpm_ / 60.0) * 0.25
+            let bi = floor(bar_at)
+            let bph = bar_at - bi
+            let swing = sin(bph * 3.14159265)
+            let bump = swing * swing * (1.0 - 0.4 * bph)
+            let dir = fract(abs(sin(bi * 12.9898 + float(seed) * 0.311 + inst * 7.3) * 43758.547)) * 6.2831853
+            let wa = s * 0.14 * clamp(p1, 0.0, 1.0) * 2.0 * bump
+            let p = c + n1 * (cr * cos(ca) + wa * cos(dir)) + n2 * (cr * sin(ca) + wa * sin(dir))
+            tips[i] = vec4(p.x, p.y, p.z, 0.0)
+        }
+    }
+
+    // THE RIBBON'S TRAIL: per instance, the tip's history resampled at
+    // equal arc length tail to tip, framed by parallel transport from the
+    // tip back with the TWIST dial's turns laid along it: rib row j of an
+    // instance at 2j = (centre, u), 2j + 1 = (side, 0).
+    trail: Kernel{
+        count: fn() { shape * instances * detail * 2 + shape * instances * 70 + 1 }
+        per_frame: @shape
+        shape: param(0, 0, 1)
+        instances: param(1, 1, 64)
+        detail: param(0, 0, 2048)
+        tips: input(vec4)
+        rib: output(vec4)
+        perp: fn(t) {
+            let up = if abs(t.y) > 0.95 { vec3(1.0, 0.0, 0.0) } else { vec3(0.0, 1.0, 0.0) }
+            return normalize(cross(t, up))
+        }
+        element: fn(i) {
+            let ninst = floor(instances)
+            if shape < 0.5 || float(i) >= ninst { return }
+            let inst = float(i)
+            let rows = clamp(floor((if detail < 0.5 { 32.0 } else { detail }) + 0.5), 32.0, 2048.0)
+            let samples = min(rows * 3.0, 4096.0)
+            let tb = inst * (samples + 1.0)
+            let base = inst * (rows + 1.0) * 2.0
+            // The length of the history.
+            let total = 0.0
+            for si in 1..4097 {
+                if float(si) <= samples {
+                    total = total + length(tips[int(tb + float(si))].xyz - tips[int(tb + float(si) - 1.0)].xyz)
+                }
+            }
+            total = max(total, 0.0001)
+            // Equal arc steps, tail (row 0) to tip (row `rows`).
+            let pa = tips[int(tb)].xyz
+            rib[int(base)] = vec4(pa.x, pa.y, pa.z, 0.0)
+            let j = 1.0
+            let acc = 0.0
+            for si in 1..4097 {
+                if float(si) <= samples {
+                    let pb = tips[int(tb + float(si))].xyz
+                    let st = length(pb - pa)
+                    for w in 0..3 {
+                        let target = total * j / rows
+                        if j <= rows && target <= acc + st {
+                            let at = pa + (pb - pa) * clamp((target - acc) / max(st, 0.000001), 0.0, 1.0)
+                            rib[int(base + j * 2.0)] = vec4(at.x, at.y, at.z, j / rows)
+                            j = j + 1.0
+                        }
+                    }
+                    acc = acc + st
+                    pa = pb
+                }
+            }
+            // Rows the walk left short (a step past three rows) sit on the tip.
+            for k in 0..2049 {
+                if float(k) >= j && float(k) <= rows {
+                    rib[int(base + float(k) * 2.0)] = vec4(pa.x, pa.y, pa.z, float(k) / rows)
+                }
+            }
+            // Parallel transport from the tip back, then the twist.
+            let turns = clamp(p2, 0.0, 1.0)
+            let across = vec3(0.0, 0.0, 0.0)
+            for kk in 0..2049 {
+                if float(kk) <= rows {
+                    let r = rows - float(kk)
+                    let dt = rib[int(base + min(r + 1.0, rows) * 2.0)].xyz - rib[int(base + max(r - 1.0, 0.0) * 2.0)].xyz
+                    let t = dt / max(length(dt), 0.000001)
+                    if kk == 0 {
+                        across = perp(t)
+                    } else {
+                        let a = across - t * dot(across, t)
+                        across = if dot(a, a) < 0.00000001 { perp(t) } else { normalize(a) }
+                    }
+                    let theta = (1.0 - r / rows) * turns * 6.2831853 + time * 0.6 + inst * 2.1
+                    let side = across * cos(theta) + cross(t, across) * sin(theta)
+                    rib[int(base + r * 2.0) + 1] = vec4(side.x, side.y, side.z, 0.0)
+                }
+            }
+        }
+    }
+
+    // THE MESH: one element per band of lattice rows: its vertices (the
+    // rows x cols lattice, shared inside the band) and its triangles.
+    mesh: Kernel{
+        count: fn() { bands_records }
+        topology: @indexed
+        per_frame: @shape
+        form: param(0, 0, 13)
+        shape: param(0, 0, 1)
+        size: param(1.6, 0.05, 60)
+        spread: param(3, 0, 80)
+        points: param(5, 3, 12)
+        aspect: param(1, 0.02, 4)
+        tube: param(0, 0, 1)
+        knot_p: param(2, 1, 16)
+        knot_q: param(3, 1, 16)
+        helix_turns: param(6, 0.25, 40)
+        helix_pitch: param(0.6, 0.05, 8)
+        split: param(0, 0, 3)
+        bevel: param(0.06, 0, 0.3)
+        band: input(vec4, 8, 0, "bands")
+        bandx: input(vec4, 8, 4, "bands")
+        rib: input(vec4)
+        v: emit_buffer(12, 256)
+        ix: emit_buffer(1, 1536)
+        // The box faces: corner 0, the u edge and the v edge (unit signs;
+        // v = 0 at the top of the face seen from outside).
+        box_c0: fn(f) {
+            if f < 0.5 { return vec3(-1.0, 1.0, 1.0) }
+            if f < 1.5 { return vec3(1.0, 1.0, -1.0) }
+            if f < 2.5 { return vec3(1.0, 1.0, 1.0) }
+            if f < 3.5 { return vec3(-1.0, 1.0, -1.0) }
+            if f < 4.5 { return vec3(-1.0, 1.0, -1.0) }
+            return vec3(-1.0, -1.0, 1.0)
+        }
+        box_du: fn(f) {
+            if f < 0.5 { return vec3(2.0, 0.0, 0.0) }
+            if f < 1.5 { return vec3(-2.0, 0.0, 0.0) }
+            if f < 2.5 { return vec3(0.0, 0.0, -2.0) }
+            if f < 3.5 { return vec3(0.0, 0.0, 2.0) }
+            return vec3(2.0, 0.0, 0.0)
+        }
+        box_dv: fn(f) {
+            if f < 3.5 { return vec3(0.0, -2.0, 0.0) }
+            if f < 4.5 { return vec3(0.0, 0.0, 2.0) }
+            return vec3(0.0, 0.0, -2.0)
+        }
+        box_n: fn(f) {
+            if f < 0.5 { return vec3(0.0, 0.0, 1.0) }
+            if f < 1.5 { return vec3(0.0, 0.0, -1.0) }
+            if f < 2.5 { return vec3(1.0, 0.0, 0.0) }
+            if f < 3.5 { return vec3(-1.0, 0.0, 0.0) }
+            if f < 4.5 { return vec3(0.0, 1.0, 0.0) }
+            return vec3(0.0, -1.0, 0.0)
+        }
+        // A face lattice line k of d + 6: three lines round each edge's
+        // bevel zone (rf of the face), d across the flat.
+        box_lat: fn(k, d, rf) {
+            let r = clamp(rf, 0.0, 0.45)
+            if k <= 3.0 { return r * k / 3.0 }
+            if k <= 3.0 + d { return r + (1.0 - 2.0 * r) * (k - 3.0) / d }
+            return 1.0 - r * (d + 6.0 - k) / 3.0
+        }
+        // The octahedron's faces (apex, b, c) on the unit axes.
+        oct_a: fn(f) {
+            return if f < 3.5 { vec3(0.0, 1.0, 0.0) } else { vec3(0.0, -1.0, 0.0) }
+        }
+        oct_b: fn(f) {
+            if f < 0.5 { return vec3(0.0, 0.0, 1.0) }
+            if f < 1.5 { return vec3(1.0, 0.0, 0.0) }
+            if f < 2.5 { return vec3(0.0, 0.0, -1.0) }
+            if f < 3.5 { return vec3(-1.0, 0.0, 0.0) }
+            if f < 4.5 { return vec3(1.0, 0.0, 0.0) }
+            if f < 5.5 { return vec3(0.0, 0.0, -1.0) }
+            if f < 6.5 { return vec3(-1.0, 0.0, 0.0) }
+            return vec3(0.0, 0.0, 1.0)
+        }
+        oct_c: fn(f) {
+            if f < 0.5 { return vec3(1.0, 0.0, 0.0) }
+            if f < 1.5 { return vec3(0.0, 0.0, -1.0) }
+            if f < 2.5 { return vec3(-1.0, 0.0, 0.0) }
+            if f < 3.5 { return vec3(0.0, 0.0, 1.0) }
+            if f < 4.5 { return vec3(0.0, 0.0, 1.0) }
+            if f < 5.5 { return vec3(1.0, 0.0, 0.0) }
+            if f < 6.5 { return vec3(0.0, 0.0, -1.0) }
+            return vec3(-1.0, 0.0, 0.0)
+        }
+        // The star outline point k (first point straight up).
+        star_pt: fn(k, n2) {
+            let kk = k - floor(k / n2) * n2
+            let r = if kk - floor(kk / 2.0) * 2.0 < 0.5 { size * 0.7 } else { size * 0.3 }
+            let a = kk / n2 * 6.2831853
+            return vec2(sin(a) * r, cos(a) * r)
+        }
+        star_side: fn(k, n2) {
+            let a = star_pt(k, n2)
+            let b = star_pt(k + 1.0, n2)
+            let e = b - a
+            let el = max(length(e), 0.00001)
+            let n = vec2(e.y / el, 0.0 - e.x / el)
+            let mid = (a + b) * 0.5
+            return if dot(n, mid) < 0.0 { vec3(0.0 - n.x, 0.0 - n.y, 0.0) } else { vec3(n.x, n.y, 0.0) }
+        }
+        facet_at: fn(f, r, i) {
+            let a = oct_a(f)
+            let b = oct_b(f)
+            let c = oct_c(f)
+            return normalize(a + (b - a) * ((r - i) / 3.0) + (c - a) * (i / 3.0))
+        }
+        // The knot's centre line at t and its tangent (analytic).
+        knot_c: fn(t) {
+            let p = knot_p
+            let q = knot_q
+            let phi = t * 6.2831853
+            let r = size * 0.5 * (2.0 + cos(q * phi))
+            return vec3(r * sin(p * phi), size * 0.5 * sin(q * phi), r * cos(p * phi))
+        }
+        knot_t: fn(t) {
+            let p = knot_p
+            let q = knot_q
+            let phi = t * 6.2831853
+            let r = size * 0.5 * (2.0 + cos(q * phi))
+            let dr = 0.0 - size * 0.5 * q * sin(q * phi)
+            return normalize(vec3(dr * sin(p * phi) + r * p * cos(p * phi), size * 0.5 * q * cos(q * phi), dr * cos(p * phi) - r * p * sin(p * phi)))
+        }
+        element: fn(i) {
+            let b = band[i]
+            let bx = bandx[i]
+            let inst = b.x
+            let sheet = b.y
+            let row0 = b.z
+            let nr = b.w
+            let d = bx.x
+            let ninst = max(bx.y, 1.0)
+            if sheet < -0.5 {
+                // The backdrop: a clip-space quad (uv (0, 0) top left).
+                let n = vec3(0.0, 0.0, 1.0)
+                emit(v, vec3(-1.0, -1.0, 0.0), ninst, n, -1.0, vec2(0.0, 1.0), 0.0, 0.0)
+                emit(v, vec3(1.0, -1.0, 0.0), ninst, n, -1.0, vec2(1.0, 1.0), 0.0, 0.0)
+                emit(v, vec3(1.0, 1.0, 0.0), ninst, n, -1.0, vec2(1.0, 0.0), 0.0, 0.0)
+                emit(v, vec3(-1.0, 1.0, 0.0), ninst, n, -1.0, vec2(0.0, 0.0), 0.0, 0.0)
+                emit(ix, 0.0)
+                emit(ix, 1.0)
+                emit(ix, 2.0)
+                emit(ix, 0.0)
+                emit(ix, 2.0)
+                emit(ix, 3.0)
+                return
+            }
+            let s = size
+            let seg = clamp(floor(d * 1.5 + 0.5), 12.0, 96.0)
+            let n2 = 2.0 * floor(points)
+            let rows = 1.0
+            let cols = 1.0
+            if form < 0.5 { rows = d + 6.0
+                cols = d + 6.0 }
+            elif form < 1.5 { rows = clamp(floor(seg / 2.0), 8.0, 48.0)
+                cols = seg }
+            elif form < 2.5 { rows = seg
+                cols = clamp(floor(d + 0.5), 8.0, 64.0) }
+            elif form < 3.5 { rows = 3.0
+                cols = seg }
+            elif form < 4.5 { rows = if sheet < 0.5 { 8.0 } else { 3.0 }
+                cols = seg }
+            elif form < 5.5 { rows = clamp(floor(d * 1.5 + 0.5), 12.0, 72.0)
+                cols = seg }
+            elif form < 6.5 { rows = 6.0
+                cols = 6.0 }
+            elif form < 7.5 { rows = 1.0
+                cols = if sheet < 1.5 { n2 } else { 2.0 * n2 - 1.0 } }
+            elif form < 8.5 { rows = 1.0
+                cols = 1.0 }
+            elif form < 9.5 { rows = clamp(floor(d / 2.0), 2.0, 48.0)
+                cols = rows }
+            elif form < 10.5 { rows = 1.0
+                cols = 8.0 }
+            elif form < 11.5 { rows = d
+                cols = 24.0 }
+            elif form < 12.5 { rows = d + 8.0
+                cols = 24.0 }
+            else { rows = d
+                cols = 4.0 }
+            let ii = int(inst)
+            let hash = rand01(seed, ii, 1)
+            let fh = rand01(seed, ii * 8 + int(sheet), 3)
+            // The instance's window into the video.
+            let wo = vec2(0.0, 0.0)
+            let ws = vec2(1.0, 1.0)
+            if split > 2.5 {
+                let gw = ceil(sqrt(ninst))
+                let gh = ceil(ninst / gw)
+                let gy = floor(inst / gw)
+                let gx = inst - gy * gw
+                wo = vec2(gx / gw, gy / gh)
+                ws = vec2(1.0 / gw, 1.0 / gh)
+            } elif split > 1.5 {
+                wo = vec2(0.0, inst / ninst)
+                ws = vec2(1.0, 1.0 / ninst)
+            } elif split > 0.5 {
+                wo = vec2(inst / ninst, 0.0)
+                ws = vec2(1.0 / ninst, 1.0)
+            }
+            let tubef = if tube > 0.0001 { clamp(tube, 0.01, 1.0) } elif form > 12.5 { 0.16 } elif form > 11.5 { 0.25 } else { 0.35 }
+            for r in 0..16 {
+                if float(r) <= nr {
+                    let gi = row0 + float(r)
+                    for c in 0..97 {
+                        if float(c) <= cols {
+                            let cj = float(c)
+                            let vp = vec3(0.0, 0.0, 0.0)
+                            let vn = vec3(0.0, 0.0, 1.0)
+                            let vuv = vec2(0.0, 0.0)
+                            let face = 0.0
+                            let vfh = fh
+                            if form < 0.5 {
+                                // BOX: a flat face lattice folded round the
+                                // rounded box (inner box + radius).
+                                let hx = s * 0.5
+                                let hy = s * 0.5 * aspect
+                                let hz = s * 0.5
+                                let rb = min(bevel * s, 0.45 * min(hx, min(hy, hz)))
+                                let hv = vec3(hx, hy, hz)
+                                let c0 = box_c0(sheet) * hv
+                                let du = box_du(sheet) * hv
+                                let dv = box_dv(sheet) * hv
+                                let a = box_lat(cj, d, rb / max(length(du), 0.00001))
+                                let bb = box_lat(gi, d, rb / max(length(dv), 0.00001))
+                                let p = c0 + du * a + dv * bb
+                                let q = vec3(clamp(p.x, rb - hx, hx - rb), clamp(p.y, rb - hy, hy - rb), clamp(p.z, rb - hz, hz - rb))
+                                let dd = p - q
+                                let dl = length(dd)
+                                vn = if dl > 0.000001 { dd / dl } else { box_n(sheet) }
+                                vp = if dl > 0.000001 { q + vn * rb } else { p }
+                                vuv = vec2(a, bb)
+                                face = sheet
+                            } elif form < 1.5 {
+                                // SPHERE
+                                let th = gi / rows * 3.14159265
+                                let ph = cj / cols * 6.2831853
+                                vn = vec3(sin(ph) * sin(th), cos(th), cos(ph) * sin(th))
+                                vp = vn * (s * 0.6)
+                                vuv = vec2(cj / cols, gi / rows)
+                            } elif form < 2.5 {
+                                // TORUS: rows round the ring, cols round the tube.
+                                let phi = gi / rows * 6.2831853
+                                let psi = cj / cols * 6.2831853
+                                vn = vec3(sin(phi) * cos(psi), sin(psi), cos(phi) * cos(psi))
+                                vp = vec3(sin(phi) * s * 0.55, 0.0, cos(phi) * s * 0.55) + vn * (s * 0.24)
+                                vuv = vec2(gi / rows, cj / cols)
+                            } elif form < 3.5 {
+                                // DISC
+                                let rho = gi / rows
+                                let a = cj / cols * 6.2831853
+                                vp = vec3(sin(a) * s * 0.7 * rho, cos(a) * s * 0.7 * rho, 0.0)
+                                vuv = vec2(0.5 + sin(a) * 0.5 * rho, 0.5 - cos(a) * 0.5 * rho)
+                            } elif form < 4.5 {
+                                // CYLINDER with rounded rims.
+                                let rr = s * 0.42
+                                let hh = s * 0.55 * aspect
+                                let rb = min(bevel * s, 0.45 * min(rr, hh))
+                                let a = cj / cols * 6.2831853
+                                let sa = sin(a)
+                                let ca = cos(a)
+                                if sheet < 0.5 {
+                                    let rad = rr
+                                    let y = 0.0
+                                    if gi <= 3.0 {
+                                        let th = gi / 3.0 * 1.5707963
+                                        rad = rr - rb + rb * sin(th)
+                                        y = hh - rb + rb * cos(th)
+                                        vn = vec3(sin(th) * sa, cos(th), sin(th) * ca)
+                                    } elif gi <= 5.0 {
+                                        y = (hh - rb) * (1.0 - (gi - 3.0))
+                                        vn = vec3(sa, 0.0, ca)
+                                    } else {
+                                        let th = 1.5707963 + (gi - 5.0) / 3.0 * 1.5707963
+                                        rad = rr - rb + rb * sin(th)
+                                        y = rb - hh + rb * cos(th)
+                                        vn = vec3(sin(th) * sa, cos(th), sin(th) * ca)
+                                    }
+                                    vp = vec3(sa * rad, y, ca * rad)
+                                    vuv = vec2(cj / cols, clamp((hh - y) / (2.0 * hh), 0.0, 1.0))
+                                } else {
+                                    let sg = if sheet < 1.5 { 1.0 } else { -1.0 }
+                                    let rho = gi / 3.0 * (rr - rb)
+                                    vp = vec3(sa * rho, sg * hh, ca * rho)
+                                    vn = vec3(0.0, sg, 0.0)
+                                    vuv = vec2(0.5 + sa * 0.5 * rho / rr, 0.5 - ca * 0.5 * rho / rr)
+                                    face = sheet
+                                }
+                            } elif form < 5.5 {
+                                // CAPSULE: 0..0.35 the top cap, the barrel, the bottom cap.
+                                let vv = gi / rows
+                                let rr = s * 0.4
+                                let ch = s * 0.5 * aspect
+                                let y = 0.0
+                                let rad = rr
+                                let nyb = 0.0
+                                if vv < 0.35 {
+                                    let th = vv / 0.35 * 1.5707963
+                                    y = ch + rr * cos(th)
+                                    rad = rr * sin(th)
+                                    nyb = cos(th)
+                                } elif vv > 0.65 {
+                                    let th = (vv - 0.65) / 0.35 * 1.5707963
+                                    y = 0.0 - ch - rr * sin(th)
+                                    rad = rr * cos(th)
+                                    nyb = 0.0 - sin(th)
+                                } else {
+                                    y = ch - (vv - 0.35) / 0.30 * 2.0 * ch
+                                }
+                                let a = cj / cols * 6.2831853
+                                let lat = sqrt(max(1.0 - nyb * nyb, 0.0))
+                                vn = vec3(sin(a) * lat, nyb, cos(a) * lat)
+                                vp = vec3(sin(a) * rad, y, cos(a) * rad)
+                                vuv = vec2(cj / cols, vv)
+                            } elif form < 6.5 {
+                                // OCTAHEDRON: flat faces, the normals rounded
+                                // toward the edges and tips (a soft bevel).
+                                let a = oct_a(sheet) * s
+                                let bq = oct_b(sheet) * s
+                                let cq = oct_c(sheet) * s
+                                let fr = gi / rows
+                                let fc = cj / cols
+                                vp = a + ((bq - a) + (cq - bq) * fc) * fr
+                                let nf = normalize(a + bq + cq)
+                                let m = min(1.0 - fr, min(fr * (1.0 - fc), fr * fc))
+                                let w = smoothstep(0.0, clamp(bevel * 3.0, 0.001, 0.33), m)
+                                let sph = vp / max(length(vp), 0.00001)
+                                vn = normalize(sph * (1.0 - w) + nf * w)
+                                if bevel < 0.0001 { vn = nf }
+                                let ua = vec2(0.5, 0.08)
+                                let ub = vec2(0.08, 0.92)
+                                let uc = vec2(0.92, 0.92)
+                                vuv = ua + ((ub - ua) + (uc - ub) * fc) * fr
+                                face = sheet
+                            } elif form < 7.5 {
+                                // STAR PRISM: faces inset by a chamfer.
+                                let outer = s * 0.7
+                                let ht = s * 0.16 * aspect
+                                let bz = min(bevel * s, min(ht * 0.8, s * 0.12))
+                                let k = floor(cj / 2.0)
+                                let e = cj - k * 2.0
+                                if sheet < 1.5 {
+                                    let o = star_pt(cj, n2)
+                                    let ol = max(length(o), 0.00001)
+                                    let oi = o * ((ol - bz) / ol) * gi
+                                    let sg = if sheet < 0.5 { 1.0 } else { -1.0 }
+                                    vp = vec3(oi.x, oi.y, sg * ht)
+                                    vn = vec3(0.0, 0.0, sg)
+                                    face = sheet
+                                } elif sheet < 3.5 {
+                                    let o = star_pt(k + e, n2)
+                                    let ol = max(length(o), 0.00001)
+                                    let sg = if sheet < 2.5 { 1.0 } else { -1.0 }
+                                    let oi = if gi < 0.5 { o * ((ol - bz) / ol) } else { o }
+                                    let z = if gi < 0.5 { ht } else { ht - bz }
+                                    vp = vec3(oi.x, oi.y, sg * z)
+                                    vn = normalize(star_side(k, n2) + vec3(0.0, 0.0, sg))
+                                    face = sheet - 2.0
+                                } else {
+                                    let o = star_pt(k + e, n2)
+                                    let z = if gi < 0.5 { ht - bz } else { bz - ht }
+                                    vp = vec3(o.x, o.y, z)
+                                    vn = star_side(k, n2)
+                                    face = 2.0
+                                    vfh = rand01(seed, ii * 97 + int(k), 5)
+                                }
+                                vuv = if sheet > 3.5 { vec2(e, gi) } else { vec2(0.5 + vp.x / (outer * 2.0), 0.5 - vp.y / (outer * 2.0)) }
+                                if sheet < 3.5 {
+                                    vfh = rand01(seed, ii * 8 + int(face), 3)
+                                }
+                            } elif form < 8.5 {
+                                // FACETS: a chunky gem, every facet flat.
+                                let base = s * 0.62
+                                let f = sheet
+                                let oc = floor(f / 9.0)
+                                let kk = f - oc * 9.0
+                                let rw = if kk < 0.5 { 0.0 } elif kk < 3.5 { 1.0 } else { 2.0 }
+                                let col = kk - (if rw < 0.5 { 0.0 } elif rw < 1.5 { 1.0 } else { 4.0 })
+                                let up = col - floor(col / 2.0) * 2.0 < 0.5
+                                let ci = floor(col / 2.0)
+                                let p0 = facet_at(oc, rw, ci)
+                                let p1 = if up { facet_at(oc, rw + 1.0, ci) } else { facet_at(oc, rw, ci + 1.0) }
+                                let p2 = facet_at(oc, rw + 1.0, ci + 1.0)
+                                let ffh = rand01(seed, ii * 72 + int(f), 4)
+                                let rr = base * (0.84 + 0.30 * ffh)
+                                let q0 = p0 * rr
+                                let q1 = p1 * rr
+                                let q2 = p2 * rr
+                                let nn = normalize(cross(q1 - q0, q2 - q0))
+                                vn = if dot(nn, q0 + q1 + q2) < 0.0 { 0.0 - nn } else { nn }
+                                vp = if gi < 0.5 { if cj < 0.5 { q0 } else { q1 } } else { q2 }
+                                vuv = vec2(clamp(0.5 + vp.x / (base * 2.6), 0.0, 1.0), clamp(0.5 - vp.y / (base * 2.6), 0.0, 1.0))
+                                face = f
+                                vfh = ffh
+                            } elif form < 9.5 {
+                                // GRID: an upright sheet, v = 0 at the top.
+                                let u = cj / cols
+                                let vv = gi / rows
+                                vp = vec3((u - 0.5) * 1.8 * s, (0.5 - vv) * 1.8 * s * aspect, 0.0)
+                                vuv = vec2(u, vv)
+                            } elif form < 10.5 {
+                                // CORRIDOR: one segment of four walls with
+                                // rounded corners, normals inward.
+                                let pitch = max(max(spread, s * 0.6), 0.5)
+                                let hw = s * 0.8
+                                let hh = s * 0.8 * aspect
+                                let rc = min(bevel * s * 1.5, 0.4 * min(hw, hh))
+                                let z1 = pitch - inst * pitch
+                                let z = z1 - gi * pitch
+                                let wn = if sheet < 0.5 { vec3(1.0, 0.0, 0.0) } elif sheet < 1.5 { vec3(-1.0, 0.0, 0.0) } elif sheet < 2.5 { vec3(0.0, 1.0, 0.0) } else { vec3(0.0, -1.0, 0.0) }
+                                let wa = if sheet < 1.5 { vec3(0.0, -1.0, 0.0) } else { vec3(1.0, 0.0, 0.0) }
+                                let hn = if sheet < 1.5 { hw } else { hh }
+                                let ha = if sheet < 1.5 { hh } else { hw }
+                                let p = vec3(0.0, 0.0, 0.0)
+                                if cj <= 3.0 {
+                                    let th = (3.0 - cj) / 3.0 * 0.78539816
+                                    let cc = wn * (rc - hn) - wa * (ha - rc)
+                                    p = cc + (wn * (0.0 - cos(th)) - wa * sin(th)) * rc
+                                    vn = wn * cos(th) + wa * sin(th)
+                                } elif cj <= 5.0 {
+                                    p = wn * (0.0 - hn) + wa * ((ha - rc) * (cj - 4.0))
+                                    vn = wn
+                                } else {
+                                    let th = (cj - 5.0) / 3.0 * 0.78539816
+                                    let cc = wn * (rc - hn) + wa * (ha - rc)
+                                    p = cc + (wn * (0.0 - cos(th)) + wa * sin(th)) * rc
+                                    vn = wn * cos(th) - wa * sin(th)
+                                }
+                                vp = vec3(p.x, p.y, z)
+                                let across = clamp((dot(p, wa) + ha) / (2.0 * ha), 0.0, 1.0)
+                                vuv = if sheet < 0.5 { vec2(gi, across) } elif sheet < 1.5 { vec2(1.0 - gi, across) } elif sheet < 2.5 { vec2(across, gi) } else { vec2(across, 1.0 - gi) }
+                                face = sheet
+                                vfh = rand01(seed, ii * 8 + int(sheet), 3)
+                            } elif form < 12.5 {
+                                // KNOT / SPIRAL: a tube, 24 round; the
+                                // spiral's open ends close in round caps.
+                                let rad = s * tubef
+                                let t = 0.0
+                                let capk = 0.0
+                                let capd = 0.0
+                                if form < 11.5 {
+                                    t = if gi >= rows { 0.0 } else { gi / rows }
+                                } else {
+                                    let g2 = clamp(gi - 4.0, 0.0, rows - 8.0)
+                                    t = g2 / max(rows - 8.0, 1.0)
+                                    if gi < 4.0 {
+                                        capk = (4.0 - gi) / 4.0 * 1.5707963
+                                        capd = -1.0
+                                    } elif gi > rows - 4.0 {
+                                        capk = (gi - rows + 4.0) / 4.0 * 1.5707963
+                                        capd = 1.0
+                                    }
+                                }
+                                let c = vec3(0.0, 0.0, 0.0)
+                                let tan = vec3(0.0, 1.0, 0.0)
+                                let refv = vec3(1.0, 0.0, 0.0)
+                                if form < 11.5 {
+                                    c = knot_c(t)
+                                    tan = knot_t(t)
+                                    refv = c
+                                } else {
+                                    let turns = helix_turns
+                                    let height = turns * helix_pitch * s
+                                    let a = t * turns * 6.2831853
+                                    c = vec3(sin(a) * s, height * (0.5 - t), cos(a) * s)
+                                    tan = normalize(vec3(cos(a) * s * turns * 6.2831853, 0.0 - height, 0.0 - sin(a) * s * turns * 6.2831853))
+                                    refv = vec3(sin(a), 0.0, cos(a))
+                                }
+                                let bin = normalize(cross(tan, refv))
+                                let nrm = cross(bin, tan)
+                                let psi = if cj >= cols { 0.0 } else { cj / cols * 6.2831853 }
+                                let n0 = nrm * cos(psi) + bin * sin(psi)
+                                vn = n0 * cos(capk) + tan * (capd * sin(capk))
+                                vp = c + n0 * (rad * cos(capk)) + tan * (capd * rad * sin(capk))
+                                vuv = vec2(t, cj / cols)
+                            } else {
+                                // RIBBON: the trail's rows, tapering into the tail.
+                                let rbase = inst * (rows + 1.0) * 2.0
+                                let cen = rib[int(rbase + gi * 2.0)]
+                                let side = rib[int(rbase + gi * 2.0) + 1].xyz
+                                let ca = rib[int(rbase + max(gi - 1.0, 0.0) * 2.0)].xyz
+                                let cb = rib[int(rbase + min(gi + 1.0, rows) * 2.0)].xyz
+                                let tv = cb - ca
+                                let t = tv / max(length(tv), 0.000001)
+                                let u = gi / rows
+                                let x = clamp(u / 0.22, 0.0, 1.0)
+                                let wj = s * tubef * (0.3 + 0.7 * x * x * (3.0 - 2.0 * x))
+                                let vv = cj / cols
+                                vp = cen.xyz + side * ((vv - 0.5) * wj)
+                                vn = normalize(cross(t, side))
+                                vuv = vec2(u, vv)
+                            }
+                            emit(v, vp, inst, vn, face, wo + vuv * ws, hash, vfh)
+                        }
+                    }
+                }
+            }
+            for r in 0..15 {
+                if float(r) < nr {
+                    for c in 0..96 {
+                        if float(c) < cols {
+                            let a0 = float(r) * (cols + 1.0) + float(c)
+                            emit(ix, a0)
+                            emit(ix, a0 + 1.0)
+                            emit(ix, a0 + cols + 2.0)
+                            emit(ix, a0)
+                            emit(ix, a0 + cols + 2.0)
+                            emit(ix, a0 + cols + 1.0)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    frame: Kernel{
+        form: param(0, 0, 13)
+        size: param(1.6, 0.05, 60)
+        spread: param(3, 0, 80)
+        aspect: param(1, 0.02, 4)
+        spin: param(1, 0, 12)
+        relief: param(0, 0, 4)
+        split: param(0, 0, 3)
+        tube: param(0, 0, 1)
+        helix_turns: param(6, 0.25, 40)
+        helix_pitch: param(0.6, 0.05, 8)
+        cam: param(-1, -1, 2)
+        fly: param(1, 0.05, 8)
+        alt: param(-100000, -100000, 1000)
+        binfo: input(f32, 8, 5, "bands")
+        shape: output(vec4)
+        flow: output(vec4)
+        cam_eye: output(vec4)
+        cam_target: output(vec4)
+        element: fn(i) {
+            let n = max(binfo[0], 1.0)
+            let s = size
+            shape[0] = vec4(form, n, s, spread)
+            flow[0] = vec4(spin, relief, split, aspect)
+            let mode = if cam < -0.5 { if abs(form - 10.0) < 0.5 { 2.0 } else { 0.0 } } else { cam }
+            // The corridor flies on THE CYCLE when the document has one.
+            let flight = if cycle > 0.0 || cycle_secs > 0.0 { cycle_secs } else { time }
+            if mode > 1.5 {
+                let pitch = max(max(spread, s * 0.6), 0.5)
+                let zloop = fract(flight * fly * 0.4) * pitch
+                let sw = sin(time * 0.5) * s * 0.06
+                let swy = sin(time * 0.37) * s * 0.05
+                cam_eye[0] = vec4(sw, swy, 0.0 - zloop, 68.0)
+                cam_target[0] = vec4(sw * 0.3, swy * 0.3, 0.0 - zloop - pitch * 2.0, 0.0)
+            } elif mode > 0.5 {
+                let a = time * 0.16 * fly
+                let eye = vec3(sin(a * 0.63) * s * 0.08, sin(a * 0.41) * s * 0.06, 0.0)
+                cam_eye[0] = vec4(eye.x, eye.y, eye.z, 74.0)
+                cam_target[0] = vec4(eye.x + sin(a), eye.y + sin(a * 0.57) * 0.35, eye.z + cos(a), 0.0)
+            } else {
+                let tf = if tube > 0.0001 { clamp(tube, 0.01, 1.0) } elif form > 12.5 { 0.16 } elif form > 11.5 { 0.25 } else { 0.35 }
+                let reach = s * 0.75 * max(aspect, 1.0)
+                if abs(form - 11.0) < 0.5 {
+                    reach = s * (1.5 + tf)
+                } elif abs(form - 12.0) < 0.5 {
+                    reach = max(s * (1.0 + tf), 0.5 * helix_turns * helix_pitch * s + tf * s)
+                } elif form > 12.5 {
+                    reach = s * 1.35
+                }
+                if n > 1.5 {
+                    reach = reach + spread
+                }
+                let dist = max(reach * 2.3, 1.5)
+                let al = if alt > -99999.0 { alt } else { reach * 0.45 }
+                let a = time * 0.21 * fly
+                let bob = sin(time * 0.13) * reach * 0.08
+                cam_eye[0] = vec4(sin(a) * dist, al + bob, cos(a) * dist, 50.0)
+                cam_target[0] = vec4(0.0, 0.0, 0.0, 0.0)
+            }
+        }
+    }
+}

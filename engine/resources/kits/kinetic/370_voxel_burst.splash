@@ -1,0 +1,91 @@
+// VOXEL BURST — the words of the song, one at a time, as letters built
+// from little cubes: on every downbeat the letters blow apart into a cloud
+// of tumbling cubes and pull themselves back together before the next bar.
+// Every letter flies along its own hashed vector (all its cubes together)
+// and every cube spreads further on its own and tumbles about its own
+// centre, with the same flight envelope, so each letter bursts open
+// instead of flying off whole. The cubes are tinted front to back by their
+// layer, rims catch col_c. A new word flies its cubes from the old
+// letters into the new ones over two beats.
+// Dials: THROW, TUMBLE (the cubes' tumble), GLOW (the rims), SPREAD (how
+// far each cube strays from its letter, letters flying whole to twice),
+// CUBES (how big each cube is, 0.6 to 1.4 times), EDGES (how dark the
+// cubes' edges fall, none to deep), FADE (how far the layers behind turn
+// to the second colour, all front colour to twice), AURA (the warm glow
+// behind the word, none to four times), BEAT (how hard the beat drives the
+// burst: 0 each letter opens softly at its own moment, spread evenly
+// through the bar, and opens into its cubes near where it stands, so a
+// letter is in pieces at a time and the rest of the word reads, with no
+// burst on the downbeat; 1 the full burst; a light touch by default).
+
+// The stock scatter with the burst taken off the downbeat below full
+// BEAT (ba): each letter runs its own bar, lagged by its own share of it
+// (spread evenly, in a scattered order), and opens more softly and
+// closes sooner than the burst, the letter itself thrown less far.
+fn burst(index, bar, size, amp, ba) {
+    let calm = 1.0 - ba
+    let lb = fract(bar - fract(floor(index + 0.5) * 0.381966) * calm)
+    let stag = hash1(index * 3.31 + 0.7) * 0.10
+    let b = clamp((lb - stag) / max(1.0 - stag, 0.3), 0.0, 1.0)
+    let fly = smoothstep(0.0, 0.07 * ba + 0.15 * calm, b) * (1.0 - smoothstep(0.30 * ba + 0.17 * calm, 0.68 * ba + 0.4 * calm, b)) * amp
+    let dir = vec3(hash1(index * 3.7 + 1.0) - 0.5, hash1(index * 5.1 + 2.0) - 0.5, hash1(index * 7.3 + 3.0) - 0.2)
+    let d = dir / max(length(dir), 0.05) * (fly * size * 3.0 * (ba + 0.3 * calm))
+    vec4(d.x, d.y, d.z, fly)
+}
+Kinetic{
+    name: "Voxel Burst"
+    text: "BURST"  case: @upper  font: @bold
+    size: 1.0  depth: 0.5
+    cells: {res: 10 layers: 3}
+    camera: {height: 1.2}
+    colors: {bg: #x06040a a: #xffe066 b: #xff4d6d c: #x6ad7ff}
+    dials: {throw: 0.5 tumble: 0.5 glow: 0.5 spread: 0.5 cubes: 0.5 edges: 0.5 fade: 0.5 aura: 0.5 beat_amt: 0.25}
+    post: [Glow{threshold: 0.9 strength: 0.5}]
+    glyph: fn(g, o) {
+        let m = smoothstep(0.0, 1.0, max(time - text_at, 0.0) * bpm / 120.0)
+        // The letter's flight (the stock scatter, keyed on the letter, off
+        // the downbeat below full BEAT).
+        let s = burst(g.glyph, bar, size, knob(throw), beat_amt)
+        let fl = s.w / max(knob(throw), 0.001)
+        // The cube's own spread and tumble.
+        let h = hash1(g.rest.x * 1.73 + g.rest.y * 4.19 + g.layer * 0.71)
+        let dir = vec3(hash1(h * 13.0) - 0.5, hash1(h * 29.0) - 0.5, hash1(h * 53.0) - 0.5)
+        // The kick throws the cubes a little further (idle floor 1); below
+        // full BEAT they stay closer to their letter.
+        let d = dir * (fl * size * (1.8 * (spread * 2.0)) * knob(throw) * (1.0 + 0.4 * bass) * (beat_amt + 0.6 * (1.0 - beat_amt)))
+        let h2 = hash1(g.rest.x * 2.31 + g.rest.y * 1.17 + g.layer * 0.33)
+        let own = qaxis(vec3(h2 - 0.5, 0.5, hash1(h2 * 7.0) - 0.5), fl * (h2 - 0.5) * 9.0 * knob(tumble))
+        o.pos = mix(g.from, g.rest, m) + s.xyz + d
+        o.rot = quat_mul(own, scatter_turn(g.glyph, s.w))
+        // A cube shrinks a touch in flight, so the cloud reads as sparks and
+        // the letters close up crisply when they land.
+        o.scale = vec3((1.0 - 0.25 * fl * h) * (1.0 + (cubes - 0.5) * 0.8))
+        o.attr = vec4(g.layer / 2.0, fl, h, 0.0)
+    }
+    look: fn() -> vec4 {
+        let nn = self.n()
+        let vd = self.vd()
+        let key = max(dot(nn, vec3(0.35, 0.55, 0.76)), 0.0)
+        let fill = max(dot(nn, vec3(-0.6, -0.1, 0.79)), 0.0)
+        let top = max(nn.y, 0.0)
+        // Candy plastic: layer-tinted body, a warm key, a cool fill, a
+        // top light, a soft specular; flying cubes flash hotter and pick up
+        // col_c on their rims; the edges of each cube darken a hair (a
+        // bevel read from the cube's own uv).
+        let base = self.col_a.xyz.mix(self.col_b.xyz, clamp(self.attr.x * (self.p_b.z * 2.0), 0.0, 1.0))
+        let front = step(0.5, nn.z)
+        let e = min(min(self.luv.x, 1.0 - self.luv.x), min(self.luv.y, 1.0 - self.luv.y))
+        let bevel = 0.8 + 0.2 * smoothstep(0.0, 0.12, e) + (0.5 - self.p_b.y) * 0.6 * (1.0 - smoothstep(0.0, 0.12, e))
+        let rimv = pow(1.0 - abs(dot(nn, vd)), 2.5) * self.col_c.xyz * (0.25 + 0.5 * self.attr.y) * knob(self.p.z)
+        let sp = self.spec(nn, vd, 32.0) * 0.35
+        let lit = base * (0.26 + 0.5 * key + 0.18 * fill + 0.18 * top + 0.36 * front) * bevel * (1.0 + 0.25 * self.attr.y * self.attr.z)
+        return vec4(lit + rimv + vec3(1.0, 1.0, 1.0) * sp, 1.0)
+    }
+    // Dark plum, a faint warm glow behind the word.
+    backdrop: fn() -> vec4 {
+        let aspect = self.k_view.x / max(self.k_view.y, 1.0)
+        let c = vec2((self.pos.x - 0.5) * aspect, (self.pos.y - 0.5) * 1.5)
+        let pool = exp(0.0 - dot(c, c) * 1.8) * (0.06 + 0.04 * self.audio_env.x) * (self.p_b.w * self.p_b.w * 4.0)
+        return vec4(self.col_bg.xyz + self.col_b.xyz * pool, 1.0)
+    }
+}

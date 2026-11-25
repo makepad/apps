@@ -1,0 +1,87 @@
+// MIRROR ROTATE — the frame folds across a straight axis through the
+// centre, and MOTION says how that axis moves. Left of centre it spins
+// continuously, fastest at the left end; right of centre it SNAPS to a
+// new angle every beat, twelve small steps next to the centre and three
+// big ones at the right end. SHIFT slides the axis off-centre, EDGE
+// widens the bright seam.
+//
+// MOTION is one dial in two halves, and it HOLDS STILL where a performer
+// needs to land: 0.25 is the stock smooth spin this effect opens on,
+// 0.75 is the stock beat snap (the old Mirror Rotate B), and both ends
+// and both sides of the centre hold too — each for 0.02 of travel either
+// side. Crossing the centre swaps spin for snap and the axis jumps;
+// turning the spin half re-times the clock, so the axis jumps while the
+// dial moves, as SPIN always did.
+//
+// After those three: CROSS folds the frame across the second axis too,
+// square to the first: one fold at 0, a four-way mirror at 1, the half
+// that is folded over squeezing in between. ZOOM shows more of the
+// picture toward 0 and less toward 1, as is at the centre. FLARE sets
+// how bright the seam burns: dark at 0, double toward 1.
+{
+    name: "Mirror Rotate"
+    engine: "screen"
+    category: "transform"
+    input0: "test"
+
+    dials: [
+        {name: "MOTION", bind: "p0", default: 0.25},
+        {name: "SHIFT", bind: "p1", default: 0.5},
+        {name: "EDGE", bind: "p2", default: 0.5},
+        {name: "CROSS", bind: "p4", default: 0.0},
+        {name: "ZOOM", bind: "p5", default: 0.5},
+        {name: "FLARE", bind: "p6", default: 0.5}
+    ]
+
+    post: [
+        Glow{gate: 1 threshold: 0.6 strength: 0.2625 radius: 0.5}
+    ]
+
+    shader: draw.DrawVjFxScreen {
+        fx_color: fn(uv: vec2, content: vec4, cmix: float) -> vec4 {
+            let pi = 3.14159265
+            // MOTION in quarters: 0 the fastest spin, 1 the stock spin, 2
+            // the centre, 3 the stock snap, 4 three big snaps. `k` follows
+            // the dial but rests on each of the five for 0.08 of a quarter
+            // either side, so a controller lands on them exactly.
+            let q = self.user.x * 4.0
+            let i = floor(q + 0.5)
+            let f = q - i
+            let g = max(abs(f) - 0.08, 0.0) / 0.42 * 0.5 * (step(0.0, f) * 2.0 - 1.0)
+            let k = i + g
+            // Left half: the old SPIN, 1 at the left end down to 0 at the
+            // centre. Right half: the old STEPS, 1 at the centre down to 0
+            // at the right end.
+            let ka = clamp(1.0 - k * 0.5, 0.0, 1.0)
+            let kb = clamp(2.0 - k * 0.5, 0.0, 1.0)
+            let snap = step(0.5, self.user.x)
+            let ang_spin = self.time_beat.x * 0.16 * (0.2 + 1.6 * ka)
+            let steps = mix(3.0, 12.0, kb)
+            let beat_id = floor(self.time_beat.y)
+            let slot = modf(beat_id, steps)
+            let ang_step = (slot / steps) * pi
+            // One or the other, never a blend: snap is exactly 0 or 1, so
+            // each half keeps its own angle to the last bit.
+            let ang = ang_spin * (1.0 - snap) + ang_step * snap
+            let cs = cos(ang)
+            let sn = sin(ang)
+            let u = vec2(cs, sn)
+            let n = vec2(-sn, cs)
+            let shift = (self.user.y - 0.5) * 0.5
+            let c = uv - vec2(0.5, 0.5)
+            let along = c.x * u.x + c.y * u.y
+            let perp = c.x * n.x + c.y * n.y - shift
+            let fperp = abs(perp) + shift
+            // CROSS: the second fold, square to the first.
+            let falong = mix(along, abs(along), self.user_b.x)
+            let p = u * falong + n * fperp
+            // ZOOM: 1 at the centre.
+            let w = p / (0.5 + self.user_b.y) + vec2(0.5, 0.5)
+            let tex = self.tex0.sample(clamp(w, vec2(0.0, 0.0), vec2(1.0, 1.0)))
+            let seam = smoothstep(0.0, 0.01 + 0.05 * self.user.z, abs(perp))
+            // FLARE: the seam's light, 1 at the centre.
+            let out = tex.xyz * (0.6 + 0.4 * seam) + vec3(1.0, 1.0, 1.0) * (1.0 - seam) * 0.2 * (self.user_b.z * 2.0)
+            return vec4(out, 1.0)
+        }
+    }
+}

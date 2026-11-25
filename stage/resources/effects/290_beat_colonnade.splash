@@ -1,0 +1,203 @@
+// BEAT COLONNADE — the song's grid built as architecture and walked
+// through in time. Every BEAT is a gate, every DOWNBEAT an arch, every
+// fourth bar a great double arch; the camera advances exactly one gate
+// per beat, so you pass through a gate ON the beat and through an arch
+// on the one. The floor is black glass carrying the live spectrum as a
+// carpet of light (bass down the middle, treble at the walls) and a
+// mirror image of the gates; the nearest gates tremble with the
+// waveform, so the building itself is listening.
+//
+// It is an instrument as much as a picture: at any moment you can read
+// where you are in the bar (how far the next arch is), where you are in
+// the four-bar phrase (the great arch approaching), and how hard the
+// music is (the carpet, the glow, the tremble).
+//
+// Pattern taught: GEOMETRY ON THE BEAT GRID. Gate i sits at depth
+// (i - fract(beat)) — a pure function of the host's beat clock, bounded
+// by `fract`, so it stays exact an hour into a set and freezes when the
+// player pauses. Each gate is a 2D signed-distance outline evaluated on
+// its own depth plane, so one pixel pass draws the whole colonnade,
+// its reflection and the floor without a mesh.
+//
+// Dials: SPAN the corridor's width and gate spacing, CARPET the spectrum
+// carpet's light, TREMBLE how hard the near gates shake with the waveform,
+// LIGHT dims or lifts the whole scene, EYE lowers or raises the camera,
+// HAZE lets the gates fade out later or sooner down the corridor, SPILL
+// lets the glow catch more of the gates (it rests at 0, the stock glow).
+{
+    name: "Beat Colonnade"
+    engine: "screen"
+    category: "generative"
+    seed: 71
+
+    beat_pulse: 0.8
+    // LIGHT (p4): the scene's light gain, 0.4..1.6.
+    glow: "1.0 + 1.2*(p4 - 0.5)"
+
+    dials: [
+        {name: "SPAN", bind: "p0", default: 0.5},
+        {name: "CARPET", bind: "p1", default: 0.5},
+        {name: "TREMBLE", bind: "p2", default: 0.5},
+        {name: "LIGHT", bind: "p4", default: 0.5},
+        {name: "EYE", bind: "p5", default: 0.5},
+        {name: "HAZE", bind: "p6", default: 0.5},
+        {name: "SPILL", bind: "p7", default: 0.0}
+    ]
+
+    color_bg: #x040510
+    color_a: #x7fd6ff
+    color_b: #xffb347
+    color_c: #xff5e8a
+
+    // The graph's post after the legacy stages' glow: a film finish: the hot readings halate, the corners fall off, a whisper of grain.
+    post: [
+        Halation{strength: 0.25 threshold: 1.0}
+        Vignette{amount: 0.3}
+        Grain{amount: 0.025}
+        // SPILL (p7, resting at 0): the glow's threshold, 0.4 down to 0.05.
+        Glow{gate: 1 threshold: "0.4 - 0.35*p7" strength: "0.25 * (0.8 + 0.8*clamp((bass-0.42)*4.0, 0.0, 1.0))" radius: 1}
+    ]
+
+    shader: draw.DrawVjFxScreen {
+        // KICK: spectral flux in the low end (level now vs ~65 ms before),
+        // held with a short decay over the last ~130 ms of history. It
+        // follows the real drum, not the tempo clock: no kick, no flash.
+        kick_hit: fn() -> float {
+            // Shared onset detector (audio_tex.rs THE HIT SIGNALS).
+            return self.audio_hit.x
+        }
+
+        // Outline distance of one gate at world point q (x across, y up,
+        // floor at y = 0). kind 0 = beat gate (square portal), 1 = bar
+        // arch (round-topped), 2 = phrase arch (wider, taller).
+        gate: fn(q: vec2, kind: float) -> float {
+            let w = 1.05 + 0.25 * step(1.5, kind)
+            let h = 1.55 + 0.35 * step(1.5, kind)
+            if kind < 0.5 {
+                // Posts and lintel only: no sill line across the floor.
+                let post = abs(abs(q.x) - w) + max(q.y - h, 0.0)
+                let lintel = abs(q.y - h) + max(abs(q.x) - w, 0.0)
+                return min(post, lintel)
+            }
+            // Arch: posts up to the springing line, a semicircle above.
+            let spring = h - w
+            let mut d = abs(abs(q.x) - w)
+            if q.y > spring {
+                d = abs(length(q - vec2(0.0, spring)) - w)
+            }
+            if kind > 1.5 {
+                // The phrase arch is doubled: a second ring outside.
+                let w2 = w + 0.14
+                let mut d2 = abs(abs(q.x) - w2)
+                if q.y > spring {
+                    d2 = abs(length(q - vec2(0.0, spring)) - w2)
+                }
+                d = min(d, d2)
+            }
+            return d
+        }
+
+        fx_color: fn(uv: vec2, content: vec4, cmix: float) -> vec4 {
+            let pw = abs(dFdx(uv.x))
+            let pix = abs(dFdy(uv.y))
+            let aspect = pix / max(pw, 0.000001)
+            // Ray slope per screen unit: sx right, sy UP.
+            let sx = (uv.x - 0.5) * aspect
+            let sy = 0.5 - uv.y
+            // EYE (p5): the camera height, 0.37..0.87.
+            let eye = 0.62 + 0.5 * (self.user_b.y - 0.5)
+            let focal = 0.9
+            let span = 0.7 + 0.6 * clamp(self.user.x, 0.0, 1.0)
+            let carpet = clamp(self.user.y, 0.0, 1.0)
+            let tremble = clamp(self.user.z, 0.0, 1.0)
+
+            let beat = self.time_beat.y
+            let fb = fract(beat)
+            let base = floor(beat)
+            let kick = self.kick_hit()
+            let bass = clamp((self.audio_env.x - 0.42) * 4.0, 0.0, 1.0)
+            let energy = clamp(self.sig.z * 5.0, 0.0, 1.0)
+
+            let mut rgb = self.col_bg.xyz
+            // Vanishing glow: the corridor's far end breathes with the mids.
+            let vd = length(vec2(sx, sy - 0.02))
+            rgb = rgb + self.col_a.xyz * (exp(0.0 - vd * 9.0) * (0.08 + 0.3 * clamp((self.audio_env.y - 0.4) * 3.0, 0.0, 1.0)))
+
+            // ---- floor: black glass + spectrum carpet --------------------
+            let mut floor_hit = 0.0
+            if sy < -0.004 {
+                let fz = eye * focal / (0.0 - sy)
+                let fx = sx * fz / focal
+                floor_hit = 1.0
+                // Carpet: 10 light lanes each side of the centre line; lane j
+                // carries band j (bass in the middle, treble at the walls),
+                // and depth is a short look back in time (near = now).
+                let lanes = 10.0
+                let u = abs(fx) / span * lanes
+                let j = min(floor(u), lanes - 1.0)
+                let fq = (j + 0.5) / lanes
+                let age = clamp((fz - 0.6) * 0.06, 0.0, 1.0)
+                let lv = self.audio_fft(fq * 0.92, age) * (0.8 + 0.7 * fq)
+                let idle = 0.05 + 0.04 * sin(fq * 12.0 - self.time_beat.x * 0.8 + fz * 0.5)
+                let lvl = max(lv, idle)
+                // Lane width in SCREEN pixels, so far lanes stay hairlines.
+                let dxs = abs(fract(u) - 0.5) * (span / lanes) * focal / fz
+                let lane = exp(0.0 - pow(dxs / (pix * (1.0 + 2.5 * lvl)), 2.0))
+                    * step(abs(fx), span)
+                let fade = exp(0.0 - fz * 0.14)
+                let cc = self.col_a.xyz.mix(self.col_c.xyz, fq)
+                rgb = rgb + cc * (lane * (0.08 + 2.2 * pow(lvl, 2.0)) * (0.5 + 1.0 * carpet) * fade)
+                // The glass under the lanes glows faintly with the level.
+                rgb = rgb + cc * (pow(lvl, 2.0) * 0.06 * carpet * fade * step(abs(fx), span))
+            }
+
+            // ---- the gates (and their reflections) -----------------------
+            let mut k = 1.0
+            loop {
+                if k > 14.5 {
+                    break
+                }
+                // Gate for absolute beat index b sits at depth z.
+                let b = base + k
+                let z = (k - fb) * 1.25 * span
+                if z > 0.05 {
+                    let kind = step(modf(b, 4.0), 0.5) + step(modf(b, 16.0), 0.5)
+                    let q = vec2(sx * z / focal, eye + sy * z / focal)
+                    let qm = vec2(q.x, 0.0 - q.y)
+                    // The near gates tremble: the outline is pushed by the
+                    // waveform read round its perimeter.
+                    let near = exp(0.0 - z * 0.9) * tremble
+                    // Mirrored 0..1 round the perimeter (continuous: no seam
+                    // where atan2 wraps).
+                    let per = abs(atan2(q.x, q.y - 0.9)) / 3.1415927
+                    let wob = self.audio_wave(1.0 - 0.03 * per) * near * 0.09
+                    let d = max(self.gate(q, kind) - wob, 0.0)
+                    let dm = self.gate(qm, kind)
+                    // Hairline in screen pixels, a touch heavier up close.
+                    let lw = pix * z / focal * (1.2 + 0.8 * kind) + 0.004
+                    let line = exp(0.0 - pow(d / lw, 2.0))
+                    let halo = exp(0.0 - d / (lw * 7.0)) * 0.12
+                    // HAZE (p6): the fade with depth, 0.05..0.35 per unit.
+                    let fog = exp(0.0 - z * 0.20) * exp(0.0 - z * 0.3 * (self.user_b.z - 0.5))
+                    let col = self.col_a.xyz.mix(self.col_b.xyz, step(0.5, kind))
+                        .mix(self.col_c.xyz, step(1.5, kind) * 0.6)
+                    // Lit by the music; the downbeat arch flares with the kick
+                    // as you pass under it.
+                    let lit = (0.5 + 0.7 * energy + 0.5 * kind + 2.2 * kick * exp(0.0 - z * 1.5)) * fog
+                    rgb = rgb + col * ((line + halo) * lit)
+                    if floor_hit > 0.5 {
+                        let refl = exp(0.0 - pow(dm / (lw * 1.8), 2.0)) * 0.22 * fog
+                        rgb = rgb + col * refl
+                    }
+                }
+                k = k + 1.0
+            }
+
+            // The gate you just passed: a brief wash of its colour.
+            let passed = modf(base, 4.0)
+            let wash = kick * (0.012 + 0.03 * step(passed, 0.5)) * (0.5 + bass)
+            rgb = rgb + self.col_b.xyz.mix(self.col_a.xyz, step(0.5, passed)) * wash
+            return vec4(rgb * self.fog.y, 1.0)
+        }
+    }
+}

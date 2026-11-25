@@ -1,0 +1,131 @@
+// Ported from https://github.com/gl-transitions/gl-transitions (transitions/CrossZoom.glsl) by rectalogic, MIT licence.
+// Original notice, kept as written: "License: MIT", "Author: rectalogic",
+// "ported by gre from https://gist.github.com/rectalogic/b86b90161503a0023231",
+// converted from rendermix-basic-effects' CrossZoom.frag (after glfx.js's
+// zoomblur.js), with the easing functions of rendermix-basic-effects'
+// Easing.glsllib.
+//
+// CROSS ZOOM — a zoom blur rushes at a point that slides from the left
+// third of the frame to the right third, and the decks dissolve under it
+// on an exponential ease, so the change happens inside the streak. The
+// blur swells and dies on a sine, so both ends are sharp. STRENGTH is the
+// original's `strength` (0..1 across the knob, resting on 0.4): how far
+// the streaks reach at mid-fade. SPIN curls the streaks into a spiral
+// round the zoom point (0 = straight streaks, the stock). LEAN shifts the
+// dissolve under the streak: 0 deck A holds until late, the resting
+// middle is the original's ease, 1 deck B is there early. HEIGHT moves
+// the zoom point's path up or down the frame, from the top third (0)
+// through the middle (the resting middle) to the bottom third (1). All
+// three are gone at both ends of the fader.
+//
+// Port notes (the same in every gl-transitions port): GL's uv runs
+// bottom-up and ours top-down, so the hook works on a flipped y and the
+// gl_from / gl_to helpers flip it back when they sample; `progress` is
+// the fader `t`; the from/to textures are deck A and B. The 41-tap loop
+// is the original's; its per-pixel jitter hides the tap count.
+//
+// The gl-transitions licence, which this port carries with it:
+//
+//   MIT License
+//
+//   Copyright (c) 2017-present gl-transitions contributors
+//
+//   Permission is hereby granted, free of charge, to any person obtaining
+//   a copy of this software and associated documentation files (the
+//   "Software"), to deal in the Software without restriction, including
+//   without limitation the rights to use, copy, modify, merge, publish,
+//   distribute, sublicense, and/or sell copies of the Software, and to
+//   permit persons to whom the Software is furnished to do so, subject to
+//   the following conditions:
+//
+//   The above copyright notice and this permission notice shall be
+//   included in all copies or substantial portions of the Software.
+//
+//   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+//   EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+//   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+//   NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+//   LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+//   OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+//   WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+{
+    name: "Cross Zoom"
+    engine: "transition"
+    dials: [
+        {name: "STRENGTH", bind: "p0", default: 0.4},
+        {name: "SPIN", bind: "p4", default: 0.0},
+        {name: "LEAN", bind: "p5", default: 0.5},
+        {name: "HEIGHT", bind: "p6", default: 0.5}
+    ]
+    shader: draw.DrawVjFxDuo {
+        // Exponential ease in-out from 0 to 1 over the throw.
+        expo: fn(t: float) -> float {
+            if t <= 0.0 {
+                return 0.0
+            }
+            if t >= 1.0 {
+                return 1.0
+            }
+            let h = t * 2.0
+            if h < 1.0 {
+                return 0.5 * pow(2.0, 10.0 * (h - 1.0))
+            }
+            return 0.5 * (2.0 - pow(2.0, 0.0 - 10.0 * (h - 1.0)))
+        }
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            // SPIN, LEAN and HEIGHT: the streak worked out again from terms
+            // of its own, only while one of them is off its rest and the
+            // fader is between the ends, so the stock streak below stands
+            // as it is and both end frames are the stock's.
+            if (self.user_b.x + abs(self.user_b.y - 0.5) + abs(self.user_b.z - 0.5)) * t * (1.0 - t) > 0.0 {
+                let pp = vec2(uv.x, 1.0 - uv.y)
+                let ar = self.aspect()
+                let cz = vec2(0.25 + 0.5 * t, 0.5 - (self.user_b.z - 0.5) * 0.66)
+                let dz = self.expo(t + (2.0 * self.user_b.y - 1.0) * 0.35 * sin(3.14159265 * t))
+                let st = self.user.x * 0.5 * (1.0 - cos(6.28318530718 * t))
+                let tc = (cz - pp) * vec2(ar, 1.0)
+                let off = hash_sin2(pp)
+                let mut col = vec4(0.0, 0.0, 0.0, 0.0)
+                let mut tot = 0.0
+                let mut j = 0.0
+                loop {
+                    if j > 40.5 {
+                        break
+                    }
+                    let pc = (j + off) / 40.0
+                    let wt = 4.0 * (pc - pc * pc)
+                    let an = self.user_b.x * 4.0 * pc * st
+                    let v = vec2(tc.x * cos(an) - tc.y * sin(an), tc.x * sin(an) + tc.y * cos(an)) * (1.0 - pc * st)
+                    let qz = cz - vec2(v.x / ar, v.y)
+                    col = col + self.gl_from(qz).mix(self.gl_to(qz), dz) * wt
+                    tot = tot + wt
+                    j = j + 1.0
+                }
+                return col / max(tot, 0.00001)
+            }
+            let p = vec2(uv.x, 1.0 - uv.y)
+            // The zoom centre slides across the middle half of the frame.
+            let center = vec2(0.25 + 0.5 * t, 0.5)
+            let dissolve = self.expo(t)
+            // Mirrored sine: 0 -> strength -> 0.
+            let strength = self.user.x * 0.5 * (1.0 - cos(6.28318530718 * t))
+            let to_center = center - p
+            let offset = hash_sin2(p)
+            let mut color = vec4(0.0, 0.0, 0.0, 0.0)
+            let mut total = 0.0
+            let mut i = 0.0
+            loop {
+                if i > 40.5 {
+                    break
+                }
+                let percent = (i + offset) / 40.0
+                let weight = 4.0 * (percent - percent * percent)
+                let q = p + to_center * (percent * strength)
+                color = color + self.gl_from(q).mix(self.gl_to(q), dissolve) * weight
+                total = total + weight
+                i = i + 1.0
+            }
+            return color / max(total, 0.00001)
+        }
+    }
+}

@@ -1,0 +1,268 @@
+// DRIP SWEEP: a sheet of white cartoon liquid sweeps over the frame with a
+// fringe of round-tipped fingers leaning on ahead of it; then broad tongues
+// of the next picture follow, the white strands between them pinch into
+// beads along their lines, and the beads hop apart a little and shrink
+// away behind the front. The frame is clean by about two thirds of the
+// throw.
+// ANGLE turns the sweep from straight in from the left edge (0) through
+// the bottom left corner (the default) to straight up from the bottom (1);
+// the fingers lean and the tongues run steeper as it nears the corner.
+// FLIP mirrors it left to right. BAND holds the full white for longer, up
+// to 0.4 of the throw; 0 plays it at the drawn pace.
+//
+// The liquid is the palette's colour A.
+//
+// PUSH pushes in on deck A as the fader runs (0 = it stays put; 1 = it
+// grows by half). SETTLE brings deck B in zoomed and settles it to its own
+// size by the end (0 = it comes in at its size; 1 = from 1.7 times). DIM
+// darkens deck A as the fader runs, to nearly black by the end (0 = it
+// keeps its light). The two on deck A are nothing at the A end of the
+// fader and the one on deck B is nothing at the B end, so both end frames
+// stay as they are.
+//
+// Pattern taught: a fringe of tapered fingers on a moving front, and
+// leftovers that move. Measured along the sweep (s) and across it (w), the
+// frame is cut into lanes; a finger in each lane is an uneven capsule (a
+// round root, a smaller round or pointed tip, straight sides), and the
+// front is the line s = B joined to the fingers with a smooth minimum. A
+// pixel reads its own lane and the two beside it. The front is measured as
+// a share of the frame's extent along the sweep, so it crosses any aspect
+// in the same frames. The beads are one a cell on the strands; they live
+// while the front runs on a set way past them, commas (uneven capsules, a
+// fixed slight bend) that hop a little apart; a pixel reads the nine cells
+// round it.
+{
+    name: "Drip Sweep"
+    engine: "transition"
+    color_a: #xffffff
+    dials: [
+        {name: "ANGLE", bind: "p0", default: 0.6366},
+        {name: "FLIP", bind: "p1", default: 0.0},
+        {name: "BAND", bind: "p2", default: 0.0},
+        {name: "PUSH", bind: "p4", default: 0.0},
+        {name: "SETTLE", bind: "p5", default: 0.0},
+        {name: "DIM", bind: "p6", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        // PUSH and DIM: deck A read again from terms of their own, only
+        // while one of them is off its rest and the fader is between the
+        // ends, so the stock read below stands as it is and both end
+        // frames are the stock's.
+        deck_a: fn(uv: vec2) -> vec4 {
+            let ft = clamp(self.user.w, 0.0, 1.0)
+            if (self.user_b.x + self.user_b.z) * ft * (1.0 - ft) > 0.0 {
+                let w = (uv - vec2(0.5, 0.5)) / (1.0 + 0.5 * self.user_b.x * ft) + vec2(0.5, 0.5)
+                let s = self.tex0.sample(min(max(w, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+                return vec4(s.xyz * (1.0 - 0.85 * self.user_b.z * ft), s.w)
+            }
+            return self.tex0.sample(min(max(uv, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+        }
+        // SETTLE: deck B read the same way.
+        deck_b: fn(uv: vec2) -> vec4 {
+            let ft = clamp(self.user.w, 0.0, 1.0)
+            if self.user_b.y * ft * (1.0 - ft) > 0.0 {
+                let w = (uv - vec2(0.5, 0.5)) / (1.0 + 0.7 * self.user_b.y * (1.0 - ft) * (1.0 - ft)) + vec2(0.5, 0.5)
+                return self.tex1.sample(min(max(w, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+            }
+            return self.tex1.sample(min(max(uv, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+        }
+        rp: fn(f: float, a: float, b: float) -> float {
+            return clamp((f - a) / (b - a), 0.0, 1.0)
+        }
+        smin: fn(a: float, b: float, k: float) -> float {
+            let h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0)
+            return mix(b, a, h) - k * h * (1.0 - h)
+        }
+        // A track through eight keys: values v at frames k (both packed
+        // four and four), held flat before the first and after the last.
+        trk: fn(f: float, k0: vec4, k1: vec4, v0: vec4, v1: vec4) -> float {
+            return v0.x + (v0.y - v0.x) * self.rp(f, k0.x, k0.y) + (v0.z - v0.y) * self.rp(f, k0.y, k0.z) + (v0.w - v0.z) * self.rp(f, k0.z, k0.w) + (v1.x - v0.w) * self.rp(f, k0.w, k1.x) + (v1.y - v1.x) * self.rp(f, k1.x, k1.y) + (v1.z - v1.y) * self.rp(f, k1.y, k1.z) + (v1.w - v1.z) * self.rp(f, k1.z, k1.w)
+        }
+        // An uneven capsule: a disc r1 at the root (0, 0), a disc r2 at the
+        // tip (0, h), straight sides between.
+        ucap: fn(p0: vec2, r1: float, r2: float, h: float) -> float {
+            let p = vec2(abs(p0.x), p0.y)
+            let b = (r1 - r2) / h
+            let a = sqrt(max(1.0 - b * b, 0.0))
+            let k = dot(p, vec2(0.0 - b, a))
+            let side = dot(p, vec2(a, b)) - r1
+            let root = length(p) - r1
+            let tip = length(p - vec2(0.0, h)) - r2
+            return mix(mix(side, tip, step(a * h, k)), root, step(k, 0.0))
+        }
+        // The front at B along the sweep with a finger in every lane: geo
+        // is (lane width, root radius, tip radius, join), ln the shortest
+        // and longest finger and how far they lean. Negative behind the front.
+        fringe: fn(s: float, w: float, B: float, geo: vec4, ln: vec3, seed: float, f: float) -> float {
+            let j0 = floor(w / geo.x)
+            let mut d = 9.0
+            for i in 0..3 {
+                let j = j0 + float(i) - 1.0
+                let h = hash22(vec2(j * 1.37 + seed, seed * 0.71 + 3.3))
+                let wc = (j + 0.5 + 0.55 * (h.x - 0.5)) * geo.x
+                let L = mix(ln.x, ln.y, pow(h.y, 1.4)) * (0.82 + 0.18 * sin(f * 0.3 + 6.2831853 * h.x))
+                let r1 = geo.y * (0.85 + 0.3 * fract(h.x * 5.31 + h.y))
+                // Each finger leans across the sweep by its own share.
+                let lw = ln.z * (0.4 + 0.6 * fract(h.y * 7.13 + h.x * 2.1)) * max(s - B, 0.0)
+                d = min(d, self.ucap(vec2(w - wc - lw, s - B + 0.5 * r1), r1, geo.z, L + 0.5 * r1))
+            }
+            return self.smin(s - B, d, geo.w)
+        }
+        turn: fn(p: vec2, a: float) -> vec2 {
+            return vec2(p.x * cos(a) + p.y * sin(a), p.y * cos(a) - p.x * sin(a))
+        }
+        // Distance along a sweep at angle ang from the frame's side or
+        // corner where it starts (x), across it, sheared by sh so lanes
+        // lean (y), and the frame's half extent along it (z).
+        axes: fn(q: vec2, ang: float, sh: float, ext: vec2) -> vec3 {
+            let dv = vec2(cos(ang), sin(ang))
+            let E = abs(dv.x) * ext.x + abs(dv.y) * ext.y
+            let s = dot(q, dv) + E
+            return vec3(s, dv.x * q.y - dv.y * q.x - sh * s, E)
+        }
+        // The middle of white strand row j of lanes cw wide (each row a
+        // little off its place), and how far behind the front its tongues
+        // reach (x: the place across, y: the offset of its front; with lag
+        // the rows on the far side of the sweep follow later).
+        row: fn(j: float, cw: float, seed: float, lag: float) -> vec2 {
+            let h = hash22(vec2(j * 2.71 + seed, seed * 1.3 + 0.7))
+            let x = (j + 0.3 * (h.x - 0.5)) * cw
+            return vec2(x, 0.35 * h.y - lag * x)
+        }
+        // The white left between the next picture's tongues: one strand a
+        // row. Ahead of its front it is wider than its lane, so the rows
+        // join; behind it it narrows along a curve to a round end pointing
+        // back, its width swelling and pinching a little along it, so
+        // between two rows a tongue opens with curved sides, its tip
+        // rounded where the rows are joined smoothly. s runs along
+        // the sweep, w across; Bt is the front. Negative inside the white.
+        strands: fn(s: float, w: float, Bt: float, cw: float, seed: float, lag: float, lk: float) -> float {
+            let j0 = floor(w / cw + 0.5)
+            let mut d = 9.0
+            for i in 0..3 {
+                let j = j0 + float(i) - 1.0
+                let rw = self.row(j, cw, seed, lag)
+                let Lw = (0.6 + 0.4 * fract(rw.x * 13.7)) * lk
+                let e = max(Bt - rw.y - s, 0.0) / Lw
+                let sw = 1.0 + 0.08 * sin(s * 5.0 + 6.2831853 * fract(rw.x * 7.7))
+                let re = 0.12 * cw
+                let hs = (re + (0.62 * cw - re) * pow(max(1.0 - e, 0.0), 2.2)) * sw
+                let side = abs(w - rw.x) - hs
+                let cap = length(vec2(w - rw.x, (e - 1.0) * Lw)) - re
+                d = self.smin(d, mix(side, cap, step(1.0, e)), 0.06)
+            }
+            return d
+        }
+        // The beads: born on the strands as the front passes, they hop a
+        // little apart and shrink away. Strands lie on the lane lines of
+        // the sweep at angle ang, lanes leaning by lean; tm is the frames
+        // the front takes to cross, when they hop, when the last is gone,
+        // and how much later the rows on the far side follow.
+        beads: fn(q: vec2, f: float, Bt: float, E: float, ang: float, lean: float, fs: float, tm: vec4) -> float {
+            let dv = vec2(cos(ang), sin(ang))
+            let nv = vec2(0.0 - dv.y, dv.x)
+            let s = dot(q, dv) + E
+            let w = dot(q, nv) - lean * s
+            let cw = 0.26
+            let P = 0.15
+            let jb = floor(w / cw + 0.5)
+            let kb = floor(s / P)
+            // The way along a strand, on screen.
+            let sd = dv + nv * lean
+            let a0 = atan2(sd.y, sd.x)
+            let mut d = 9.0
+            for jj in 0..3 {
+                for kk in 0..3 {
+                    let j = jb + float(jj) - 1.0
+                    let k = kb + float(kk) - 1.0
+                    let h = hash22(vec2(j * 3.7 + k * 1.3 + 2.0, k * 2.9 + 7.0))
+                    let h2 = hash22(vec2(j * 1.1 + 13.0, k * 5.3 + 1.0))
+                    let h3 = hash22(vec2(j * 7.9 + k * 0.7, 3.3 + j))
+                    let rw = self.row(j, cw, 9.0, tm.w)
+                    let s0 = (k + 0.5 + 0.3 * (h.x - 0.5)) * P
+                    let w0 = rw.x
+                    // Born when the front passes it.
+                    let born = fs + 1.0 + tm.x * clamp((s0 + 0.8) / (2.0 * E + 0.8), 0.0, 1.0)
+                    let tau = max(f - born, 0.0)
+                    let go = smoothstep(tm.y, tm.y + 4.0, f) * clamp(tau / 2.0, 0.0, 1.0)
+                    // Its scattered place and a slow drift.
+                    let off = vec2((h2.x - 0.5) * 0.5 * P, (h2.y - 0.5) * 0.4 * cw) * go
+                    let ps = s0 + off.x
+                    let pw = w0 + off.y
+                    let pos = dv * (ps - E) + nv * (pw + lean * ps)
+                    // Size: a few big, more small; it shrinks to nothing.
+                    let eb = Bt - rw.y - s0 - 1.05 * (0.6 + 0.4 * fract(rw.x * 13.7))
+                    let life = clamp(eb / 0.08, 0.0, 1.0) * clamp((1.0 + 0.3 * h2.y - eb) / 0.4, 0.0, 1.0) * clamp((tm.z - f) / 4.0, 0.0, 1.0) * step(fract(h.y * 9.1), 0.5)
+                    let rh = (0.017 + 0.022 * h3.x) * life
+                    let L = max(rh * (0.8 + 1.4 * h3.y) * mix(1.5, 1.0, go), 0.001)
+                    // It turns at its own rate and bends back and forth.
+                    let a = a0 - 1.5707963 + (h.x - 0.5) * 0.8 * go
+                    let bend = 0.5 * (h2.x - 0.5) * go
+                    let o = self.turn(q - pos, a)
+                    let y = o.y + 0.5 * L
+                    let dd = self.ucap(vec2(o.x - bend * y * y / L, y), rh, rh * mix(0.9, 0.55 + 0.35 * h2.x, go), L)
+                    d = min(d, dd + (1.0 - step(0.0055, rh)) * 5.0)
+                }
+            }
+            return d
+        }
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            let asp = self.aspect()
+            let px = max(abs(dFdy(uv.y)), 0.00001)
+            let ux = mix(uv.x, 1.0 - uv.x, step(0.5, self.user.y))
+            // Drawn on a 16:9 frame of height 1, scaled by the half diagonal.
+            let hs = 0.5 * sqrt(asp * asp + 1.0) / 1.0198
+            let q = vec2((ux - 0.5) * asp, uv.y - 0.5) / hs
+            let pq = px / hs
+            let ext = vec2(0.5 * asp, 0.5) / hs
+            // The drawn frames: the last, the swap under full white, and
+            // the one BAND holds.
+            let fe = 64.0
+            let fs = 25.5
+            let band = clamp(self.user.z, 0.0, 1.0) * 0.4
+            let ta = fs / fe * (1.0 - band)
+            let f = min(t / ta, 1.0) * fs + clamp((t - ta - band) / (1.0 - ta - band), 0.0, 1.0) * (fe - fs)
+            // First the white sweeps in with its fingers leaning on ahead,
+            // then the next picture's tongues run in after it, a little
+            // steeper. ANGLE turns the sweep from straight in from the left
+            // (0) to straight up from the bottom (1); the lean of the
+            // fingers, how much steeper the tongues run and how much later
+            // the far rows follow grow with it up to the corner's.
+            let ga = clamp(self.user.x, 0.0, 1.0)
+            let gk = ga / 0.6366
+            let kl = min(gk, 1.0)
+            let ph = step(fs, f)
+            let ang = 0.0 - gk + 0.2 * ph * kl
+            let lean = mix(0.55, 0.23, ph) * kl
+            let geo = mix(vec4(0.26, 0.09, 0.055, 0.04), vec4(0.2, 0.1, 0.02, 0.03), ph)
+            let ln = mix(vec3(0.12, 0.35, 0.0), vec3(0.35, 0.75, 0.0), ph)
+            let k0 = mix(vec4(0.0, 1.0, 5.0, 10.0), vec4(25.5, 27.5, 30.5, 33.0), ph)
+            let k1 = mix(vec4(15.0, 19.0, 22.0, 25.0), vec4(35.5, 38.0, 41.0, 44.0), ph)
+            let v0 = mix(vec4(0.0, 0.1, 0.22, 0.37), vec4(0.0, 0.22, 0.36, 0.45), ph)
+            let v1 = mix(vec4(0.45, 0.6, 0.76, 1.0), vec4(0.66, 0.82, 0.93, 1.0), ph)
+            let ax = self.axes(q, ang, lean, ext)
+            let E = ax.z
+            let tk = self.trk(f, k0, k1, v0, v1)
+            let mut dc = 9.0
+            if ph < 0.5 {
+                let B = tk * (2.0 * E + ln.y + 0.1) - ln.y - 0.05
+                dc = self.fringe(ax.x, ax.y, B, geo, ln, 5.0, f)
+            } else {
+                // The strands of white between the tongues, and the beads
+                // they pinch into, which hop apart and shrink away.
+                let Bt = tk * (2.0 * E + 0.9) + 0.4 * self.rp(f, fs + 0.5, fs + 2.0) - 0.1 + 0.8 * self.rp(f, fe - 22.0, fe - 14.0) - 0.35 * self.rp(f, 34.0, 38.0)
+                let tm = vec4(17.5, 36.5, 44.0, 0.6 * kl)
+                dc = self.smin(self.strands(ax.x, ax.y, Bt, 0.26, 9.0, tm.w, 1.0), self.beads(q, f, Bt, E, ang, lean, fs, tm), 0.012)
+            }
+            // Exact ends: no white and all deck A at 0, all deck B at 1.
+            let g0 = (1.0 - min(t * 40.0, 1.0)) * 0.3
+            let g1 = max(t * 40.0 - 39.0, 0.0) * 4.0
+            let ds = dc + g0 + g1
+            let gr = clamp(length(vec2(dFdx(ds), dFdy(ds))), pq * 0.5, pq * 3.0)
+            let sm = clamp(0.5 - ds / (gr * 1.2), 0.0, 1.0)
+            let mut c = self.deck_a(uv).xyz.mix(self.deck_b(uv).xyz, ph)
+            c = c.mix(self.col_a.xyz, sm)
+            return vec4(c, 1.0)
+        }
+    }
+}

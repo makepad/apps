@@ -1,0 +1,158 @@
+// Ported from https://github.com/gl-transitions/gl-transitions (transitions/powerKaleido.glsl) by Boundless, MIT licence.
+// Original notice, kept as written: "Name: Power Kaleido", "Author:
+// Boundless", "License: MIT".
+//
+// POWER KALEIDO — the frame is thrown into a spinning triangular
+// kaleidoscope, a hall of mirrors that folds the picture ten times over
+// while it turns, and deck B comes out of the mirrors on the far side.
+// SCALE is the original's `scale`, the mirror offset, 0..4 across the
+// knob, resting on 0.5 (the original 2); ZOOM is `z`, how far the view
+// pulls into the mirrors, 0.5..2.5, resting on 0.5 (1.5); SPEED is
+// `speed`, the spin, 0..10, resting on 0.5 (5). TWIST turns the plane a
+// little further after every pass over the mirrors, up to a tenth of a
+// turn each at mid-fade, so the triangles curl into spirals (0 =
+// straight). DIM makes every reflection lose light, up to a quarter
+// each, so the pieces seen through many mirrors fall darker than the
+// ones seen through few and the hall gets its depth (0 = lossless
+// mirrors). Both are gone at both ends of the fader.
+//
+// Port notes (the same in every gl-transitions port): GL's uv runs
+// bottom-up and ours top-down, so the hook works on a flipped y and the
+// gl_from / gl_to helpers flip it back when they sample; `progress` is
+// the fader `t`; the from/to textures are deck A and B. The mirror angle
+// stays the original's 120 degrees, so its inner loop is the three
+// mirrors at 0, 120 and 240 degrees written out (the original stepped a
+// float up to 2 pi; the side of each mirror is the sign of asin(cos(i)),
+// 1 for the first and 0 for the others). `ratio` is `self.aspect()`.
+//
+// The gl-transitions licence, which this port carries with it:
+//
+//   MIT License
+//
+//   Copyright (c) 2017-present gl-transitions contributors
+//
+//   Permission is hereby granted, free of charge, to any person obtaining
+//   a copy of this software and associated documentation files (the
+//   "Software"), to deal in the Software without restriction, including
+//   without limitation the rights to use, copy, modify, merge, publish,
+//   distribute, sublicense, and/or sell copies of the Software, and to
+//   permit persons to whom the Software is furnished to do so, subject to
+//   the following conditions:
+//
+//   The above copyright notice and this permission notice shall be
+//   included in all copies or substantial portions of the Software.
+//
+//   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+//   EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+//   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+//   NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+//   LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+//   OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+//   WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+{
+    name: "Power Kaleido"
+    engine: "transition"
+    dials: [
+        {name: "SCALE", bind: "p0", default: 0.5},
+        {name: "ZOOM", bind: "p1", default: 0.5},
+        {name: "SPEED", bind: "p2", default: 0.5},
+        {name: "TWIST", bind: "p4", default: 0.0},
+        {name: "DIM", bind: "p5", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        // Turn p about o by a (the original's mat2(c, -s, s, c) * v).
+        rot: fn(p: vec2, o: vec2, a: float) -> vec2 {
+            let s = sin(a)
+            let c = cos(a)
+            let v = p - o
+            return o + vec2(c * v.x + s * v.y, c * v.y - s * v.x)
+        }
+        // One mirror of the triangle: reflect across the line at angle i
+        // (offset by dist) when p lies on its far side. `side` 1 = above.
+        fold: fn(p: vec2, i: float, side: float, dist: float) -> vec2 {
+            let s = sin(i)
+            let c = cos(i)
+            let lhs = p.y - dist * c
+            let rhs = tan(i) * (p.x + dist * s)
+            let over = side * (1.0 - step(lhs, rhs)) + (1.0 - side) * (1.0 - step(rhs, lhs))
+            let q = vec2(p.x + s * dist * 2.0, p.y - c * dist * 2.0)
+            let n = vec2(c, s)
+            let r = n * (2.0 * dot(q, n)) - q
+            return mix(p, r, over)
+        }
+        // The same mirror, also saying whether it reflected (z = 1).
+        bounce: fn(p: vec2, i: float, side: float, dist: float) -> vec3 {
+            let s = sin(i)
+            let c = cos(i)
+            let over = side * (1.0 - step(p.y - dist * c, tan(i) * (p.x + dist * s))) + (1.0 - side) * (1.0 - step(tan(i) * (p.x + dist * s), p.y - dist * c))
+            let q = vec2(p.x + s * dist * 2.0, p.y - c * dist * 2.0)
+            let n = vec2(c, s)
+            return vec3(mix(p, n * (2.0 * dot(q, n)) - q, over), over)
+        }
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            // TWIST and DIM: the mirrors worked out again from terms of
+            // their own, only while one of them is up and the fader is
+            // between the ends, so the stock mirrors below stand as they
+            // are and both end frames are the stock's. `hits` counts the
+            // reflections.
+            if (self.user_b.x + self.user_b.y) * t * (1.0 - t) > 0.0 {
+                let bell = sin(t * 3.14159265359)
+                let w0 = vec2(uv.x, 1.0 - uv.y)
+                let ar = self.aspect()
+                let off = mix(0.0, 4.0, self.user.x) / 10.0
+                let spin = t * mix(0.0, 10.0, self.user.z)
+                let tw = self.user_b.x * 0.62831853072 * bell
+                let mut w = (w0 - vec2(0.5, 0.5)) * mix(0.5, 2.5, self.user.y)
+                w = self.rot(vec2(w.x * ar, w.y), vec2(0.0, 0.0), spin)
+                let mut hits = 0.0
+                let mut n = 0.0
+                loop {
+                    if n > 9.5 {
+                        break
+                    }
+                    let b0 = self.bounce(w, 0.0, 1.0, off)
+                    let b1 = self.bounce(b0.xy, 2.09439510239, 0.0, off)
+                    let b2 = self.bounce(b1.xy, 4.18879020479, 0.0, off)
+                    w = self.rot(b2.xy, vec2(0.0, 0.0), tw)
+                    hits = hits + b0.z + b1.z + b2.z
+                    n = n + 1.0
+                }
+                w = self.rot(w + vec2(0.5, 0.5), vec2(0.5, 0.5), 0.0 - spin) - vec2(0.5, 0.5)
+                w = vec2(w.x / ar, w.y) + vec2(0.5, 0.5)
+                w = abs(w / 2.0 - floor(w / 2.0 + vec2(0.5, 0.5))) * 2.0
+                let fold_in = cos(t * 6.28318530718) / 2.0 + 0.5
+                let wm = mix(w, w0, fold_in)
+                let lit = mix(1.0, pow(0.75, hits), self.user_b.y * (1.0 - fold_in))
+                return self.gl_from(wm).mix(self.gl_to(wm), cos((t - 1.0) * 3.14159265359) / 2.0 + 0.5) * lit
+            }
+            let uv0 = vec2(uv.x, 1.0 - uv.y)
+            let a = self.aspect()
+            // SCALE 0..4 (2 at rest), ZOOM 0.5..2.5 (1.5), SPEED 0..10 (5).
+            let dist = mix(0.0, 4.0, self.user.x) / 10.0
+            let z = mix(0.5, 2.5, self.user.y)
+            let speed = mix(0.0, 10.0, self.user.z)
+            let mut p = (uv0 - vec2(0.5, 0.5)) * z
+            p = vec2(p.x * a, p.y)
+            p = self.rot(p, vec2(0.0, 0.0), t * speed)
+            // Ten passes over the three mirrors (0, 120, 240 degrees).
+            let mut k = 0.0
+            loop {
+                if k > 9.5 {
+                    break
+                }
+                p = self.fold(p, 0.0, 1.0, dist)
+                p = self.fold(p, 2.09439510239, 0.0, dist)
+                p = self.fold(p, 4.18879020479, 0.0, dist)
+                k = k + 1.0
+            }
+            p = p + vec2(0.5, 0.5)
+            p = self.rot(p, vec2(0.5, 0.5), 0.0 - t * speed)
+            p = p - vec2(0.5, 0.5)
+            p = vec2(p.x / a, p.y) + vec2(0.5, 0.5)
+            // Mirror-tile the plane back into the unit square.
+            p = abs(p / 2.0 - floor(p / 2.0 + vec2(0.5, 0.5))) * 2.0
+            let m = mix(p, uv0, cos(t * 6.28318530718) / 2.0 + 0.5)
+            return self.gl_from(m).mix(self.gl_to(m), cos((t - 1.0) * 3.14159265359) / 2.0 + 0.5)
+        }
+    }
+}

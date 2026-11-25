@@ -1,0 +1,260 @@
+// HEIGHTMAP: a flight over endless land. A flat grid is built once; the
+// vertex shader lifts it by `height_at` (scrolling fbm, optionally ridged,
+// or input0's luminance) every frame, so a frame costs no CPU.
+//
+// The grid (uv 0..1 across it, v 0 at the far end): id = cell checker,
+// aux = radial distance from the centre 0..1, uv = the grid uv, r0 = a
+// per-vertex hash. shape = (size, height, noise scale, ridged), flow =
+// (scroll, tex_displace, grid cells, sun).
+//
+// The look: the land is lit (normals from the height field: a low key
+// light, a rim against the sky), the neon grid is anti-aliased at any
+// distance and burns past 1 at its core (HDR, for the glow kits), the far
+// land dissolves into a horizon haze of the palette, and `sun: 1` raises a
+// striped retro sun behind the ridges.
+mod.draw.DrawVjFxTerrain = mod.draw.DrawVjFxBase{
+    alpha_blend: false
+    depth_write: true
+
+    // (grid uv, height 0..1, 1 on the sun): one varying (float varyings
+    // beside a vec2 do not survive the packing).
+    v_uvh: varying(vec4f)
+    v_world: varying(vec3f)
+    v_n: varying(vec3f)
+
+    hash2: fn(p: vec2) -> float {
+        return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453)
+    }
+
+    vnoise: fn(p: vec2) -> float {
+        let i = floor(p)
+        let f = fract(p)
+        let u = f * f * (vec2(3.0, 3.0) - f * 2.0)
+        let a = self.hash2(i)
+        let b = self.hash2(i + vec2(1.0, 0.0))
+        let c = self.hash2(i + vec2(0.0, 1.0))
+        let d = self.hash2(i + vec2(1.0, 1.0))
+        return mix(mix(a, b, u.x), mix(c, d, u.x), u.y)
+    }
+
+    // Height 0..1 at grid uv (a document hook): 3-octave fbm scrolled along
+    // v, optionally ridged (canyon walls), a flat corridor down the middle
+    // to fly through, blended toward input0's luminance by tex_displace.
+    height_at: fn(uv: vec2) -> float {
+        let scroll = vec2(0.0, 0.0 - self.time_beat.x * self.flow.x * 0.06)
+        let p = (uv + scroll) * (self.shape.x * self.shape.z)
+        let h1 = self.vnoise(p)
+        let h2 = self.vnoise(p * 2.03 + vec2(11.0, 7.0))
+        let h3 = self.vnoise(p * 4.07 + vec2(3.0, 23.0))
+        let mut h = h1 * 0.60 + h2 * 0.28 + h3 * 0.12
+        h = mix(h, 1.0 - abs(h * 2.0 - 1.0), self.shape.w)
+        let corridor = smoothstep(0.02, 0.22, abs(uv.x - 0.5))
+        let hh = h * corridor
+        // The drape reads a WRAPPED scroll (periodic in whole uv units), so an
+        // hours-old clock keeps its precision; the fbm cannot wrap.
+        let wrap = vec2(0.0, 0.0 - modf(self.time_beat.x * self.flow.x * 0.06, 1.0))
+        let tex = self.tex0.sample_nearest(fract(uv + wrap), 0.0)
+        let lum = dot(tex.xyz, vec3(0.299, 0.587, 0.114))
+        return mix(hh, lum, self.flow.y)
+    }
+
+    // THE LOOK (a document hook), pixel stage:
+    //   t       = height 0..1
+    //   attr    = (light 0.35..1, grid line (its core above 1), grid uv.x, grid uv.y)
+    //   content = input0 at the scrolled grid uv (the drape)
+    //   cmix    = pre-gated content strength (0 = standalone)
+    // Returns the land's colour before the haze and the glow gain. The
+    // drape paints the channel video on the land, lit like the land.
+    fx_color: fn(t: float, attr: vec4, content: vec4, cmix: float) -> vec4 {
+        let grad = self.col_a.mix(self.col_b, t).xyz
+        let beat_glow = 1.0 + self.time_beat.w * 1.1
+        let drape = content.xyz * (0.42 + 0.85 * attr.x) * (1.0 + self.time_beat.w * 0.30)
+        let surface = (grad * 0.30 * attr.x).mix(drape, clamp(cmix * 1.25, 0.0, 1.0))
+        let gline = grad.mix(content.xyz * 1.3, cmix * 0.55)
+        let neon = gline * attr.y * beat_glow * 1.6 + self.col_c.xyz * attr.y * t * 0.6
+        return vec4(surface + neon, 1.0)
+    }
+
+    vertex: fn() {
+        let uv = self.geom.geom_uv
+        if self.geom.geom_id < -0.5 {
+            // THE SUN: a quad far behind the land, facing the camera.
+            let size = self.shape.x
+            let r = size * 0.16
+            let c = vec3(0.0, self.shape.y * 0.55 + r * 0.1, 0.0 - size * 0.62)
+            let pos = c + vec3(self.geom.geom_pos.x * r * 2.0, self.geom.geom_pos.y * r * 2.0, 0.0)
+            let world = self.draw_list.view_transform * vec4(pos.x, pos.y, pos.z, 1.0)
+            self.v_uvh = vec4(uv.x, uv.y, 0.0, 1.0)
+            self.v_world = world.xyz
+            self.v_n = vec3(0.0, 0.0, 1.0)
+            self.vertex_pos = self.draw_pass.camera_projection * (self.draw_pass.camera_view * world)
+            // Hidden unless the document raises it.
+            self.vertex_pos = self.vertex_pos * step(0.001, self.flow.w)
+            return self.vertex_pos
+        }
+        let amp = self.shape.y * (1.0 + self.time_beat.w * 0.35)
+        let h = self.height_at(uv)
+        let e = 0.5 / max(self.shape.x * self.shape.z * 4.0, 1.0)
+        let hx = self.height_at(uv + vec2(e, 0.0))
+        let hz = self.height_at(uv + vec2(0.0, e))
+        let pos = vec3(self.geom.geom_pos.x, h * amp, self.geom.geom_pos.z)
+        let world = self.draw_list.view_transform * vec4(pos.x, pos.y, pos.z, 1.0)
+        // The normal from the height field's slope (world units).
+        let step_w = e * self.shape.x
+        let n = normalize(vec3(0.0 - (hx - h) * amp / step_w, 1.0, 0.0 - (hz - h) * amp / step_w))
+        self.v_world = world.xyz
+        self.v_uvh = vec4(uv.x, uv.y, h, 0.0)
+        self.v_n = n
+        self.vertex_pos = self.draw_pass.camera_projection * (self.draw_pass.camera_view * world)
+        return self.vertex_pos
+    }
+
+    // One axis of the grid: a line of half-width 0.055 cells at distance
+    // `d` (cells) from it, filtered by the pixel footprint `fw` (cells per
+    // pixel); below a pixel a cell's line fades to its average cover.
+    grid_axis: fn(d: float, fw0: float) -> float {
+        let lw = 0.055
+        let fw = max(fw0, 0.00001)
+        let dw = max(lw, fw)
+        let l = (1.0 - smoothstep(dw - fw, dw + fw, d)) * (lw / dw)
+        return mix(l, lw * 2.0, clamp(fw * 2.0 - 1.0, 0.0, 1.0))
+    }
+
+    // The haze colour at a view direction's height: the ground colour
+    // lifted toward the palette at the horizon.
+    haze: fn(far: float) -> vec3 {
+        return self.col_bg.xyz + self.col_b.xyz * (0.10 * far * far) + self.col_c.xyz * (0.03 * far * far * far)
+    }
+
+    pixel: fn() {
+        let cam = self.draw_pass.camera_inv * vec4(0.0, 0.0, 0.0, 1.0)
+        let eye = cam.xyz / max(cam.w, 0.0001)
+        if self.v_uvh.w > 0.5 {
+            // The retro sun: a disc graded from col_a (bottom) to col_c
+            // (top), HDR, its lower half cut by slats that widen toward
+            // the bottom and slide down with the beat.
+            let p = self.v_uvh.xy * 2.0 - vec2(1.0, 1.0)
+            let d = length(p)
+            let y = p.y
+            let band = fract(y * 6.0 + self.time_beat.y * 0.25)
+            let gw = clamp((0.15 - y) * 0.5, 0.0, 0.5)
+            let cut = (1.0 - smoothstep(gw - 0.05, gw + 0.02, band)) * step(0.001, gw)
+            let body = (1.0 - smoothstep(0.97, 1.0, d)) * (1.0 - cut)
+            if body < 0.01 {
+                discard()
+            }
+            let grad = self.col_a.xyz.mix(self.col_c.xyz, clamp(y * 0.6 + 0.5, 0.0, 1.0))
+            let rgb = grad * ((1.15 + self.time_beat.w * 0.35) * self.flow.w * self.fog.y)
+            return vec4(rgb * body + self.col_bg.xyz * (1.0 - body), 1.0)
+        }
+        // The neon grid, anti-aliased (lines a fixed fraction of a cell,
+        // as ever): each axis's line is filtered by its screen footprint,
+        // and where a cell shrinks below a pixel the line fades to its
+        // average cover, so the distance neither shimmers nor fills in. A
+        // near line gets a hot core (above 1) and a thin halo.
+        let cells = self.flow.z
+        // Bounded scroll: grid and drape are periodic in whole uv units.
+        let sw = vec2(0.0, 0.0 - modf(self.time_beat.x * self.flow.x * 0.06, 1.0))
+        let g = (self.v_uvh.xy + sw) * cells
+        let fw = abs(dFdx(g)) + abs(dFdy(g))
+        let d = abs(fract(g - vec2(0.5, 0.5)) - vec2(0.5, 0.5))
+        let cover = 1.0 - (1.0 - self.grid_axis(d.x, fw.x)) * (1.0 - self.grid_axis(d.y, fw.y))
+        let near = 1.0 - clamp(max(fw.x, fw.y) * 4.0, 0.0, 1.0)
+        let dmin = min(d.x / max(fw.x, 0.00001), d.y / max(fw.y, 0.00001))
+        let halo = exp(0.0 - dmin * 0.9) * 0.3 * near
+        let line = cover * (1.0 + 0.3 * near) + halo * 0.6
+        // Light: a low key light from the far end, a rim on the steep
+        // faces against the sky.
+        let n = normalize(self.v_n)
+        let l = normalize(vec3(0.3, 0.55, -0.8))
+        let v = normalize(eye - self.v_world)
+        let diff = max(dot(n, l), 0.0)
+        let light = clamp(0.35 + 0.65 * diff, 0.35, 1.0)
+        let rim = pow(1.0 - max(dot(n, v), 0.0), 3.0)
+        let t = clamp(self.v_uvh.z * 1.4, 0.0, 1.0)
+        let ttx = self.tex0.sample(fract(self.v_uvh.xy + sw))
+        let look = self.fx_color(t, vec4(light, line, self.v_uvh.x, self.v_uvh.y), ttx, self.fog.z)
+        let lit = look.xyz + self.col_c.xyz * (rim * (1.0 - n.y) * 0.35 * (0.4 + t))
+        // A soft knee over 1: the scene is HDR now, and a look written for
+        // an 8-bit frame (neon at 1.6x and more) would flood the glow; its
+        // brightest lines keep a third of what they have above 1.
+        let hi = max(lit - vec3(1.0, 1.0, 1.0), vec3(0.0, 0.0, 0.0))
+        let lit = min(lit, vec3(1.0, 1.0, 1.0)) + hi * 0.3
+        // The haze: exponential in distance, toward the horizon colour.
+        let d = length(self.v_world - eye)
+        let fog = exp(0.0 - d * self.fog.x)
+        let far = clamp(1.0 - self.v_uvh.y, 0.0, 1.0)
+        let rgb = (lit * self.fog.y).mix(self.haze(far), 1.0 - fog)
+        return vec4(rgb, 1.0)
+    }
+}
+
+{
+    engine: "heightmap"
+    shader: "DrawVjFxTerrain"
+    backdrop: 0.0
+    front: true
+    post: [mod.vjpost_types.Glow{strength: 0.7 threshold: 1.0}]
+
+    // One strip a quarter of a grid row (res rows of res + 1 columns, a
+    // quarter of up to 56 columns sharing its edge column with the next),
+    // then the sun.
+    mesh: Kernel{
+        count: fn() { res * 4 + 1 }
+        topology: @strip
+        res: param(110, 8, 220)
+        size: param(30, 1, 400)
+        v: emit_buffer(12, 112)
+        element: fn(i) {
+            let r = int(res)
+            if i == r * 4 {
+                for k in 0..2 {
+                    let y = float(k) - 0.5
+                    emit(v, vec3(-0.5, y, 0.0), -1.0, vec3(0.0, 0.0, 1.0), 0.0, vec2(0.0, float(k)), 0.0, 0.0)
+                    emit(v, vec3(0.5, y, 0.0), -1.0, vec3(0.0, 0.0, 1.0), 0.0, vec2(1.0, float(k)), 0.0, 0.0)
+                }
+                return
+            }
+            let row = i / 4
+            let x0 = (i % 4) * 55
+            for c in 0..56 {
+                let xi = x0 + int(c)
+                if xi <= r && x0 < r {
+                    for side in 0..2 {
+                        let zi = row + int(side)
+                        let u = float(xi) / res
+                        let w = float(zi) / res
+                        let pos = vec3((u - 0.5) * size, 0.0, (w - 0.5) * size)
+                        let cell = float((xi / 4 + zi / 4) % 2)
+                        let radial = min(sqrt((u - 0.5) * (u - 0.5) + (w - 0.5) * (w - 0.5)) * 2.0, 1.0)
+                        emit(v, pos, cell, vec3(0.0, 1.0, 0.0), radial, vec2(u, w), rand01(seed, zi * 256 + xi, 0), 0.0)
+                    }
+                }
+            }
+        }
+    }
+
+    frame: Kernel{
+        size: param(30, 1, 400)
+        height: param(2.4, 0, 100)
+        noise_scale: param(0.16, 0.001, 10)
+        scroll: param(2.2, -100, 100)
+        ridged: param(0, 0, 1)
+        tex_displace: param(0, 0, 1)
+        cells: param(40, 1, 400)
+        sun: param(0, 0, 4)
+        shape: output(vec4)
+        flow: output(vec4)
+        frame_target: output(vec4)
+        frame_height: output(f32)
+        element: fn(i) {
+            shape[0] = vec4(size, height, noise_scale, ridged)
+            flow[0] = vec4(scroll, tex_displace, cells, sun)
+            // The corridor mouth: the eye at z = 0.42 size, looking down
+            // the corridor (a front family: the rig holds it, with a slow
+            // sway, at the default cam_orbit).
+            frame_target[0] = vec4(0.0, height * 0.45, 0.0 - size * 0.2, size * 0.62)
+            frame_height[0] = height * 1.15 + 1.2
+        }
+    }
+}

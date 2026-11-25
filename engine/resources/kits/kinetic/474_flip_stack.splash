@@ -1,0 +1,2278 @@
+// FLIPS — words on cards, slabs, tiles and sheets that turn over, in one of
+// eight forms the FORM dial picks: FLIP STACK, a stacked lockup of square
+// drums that flip in a rolling cascade; SPIRAL BARS, a twisting tower of
+// square bars that swing half turns; CARD CASCADE, a column of thick cards
+// that turn over one after another; BEND FLIP, one thin sheet that wrings and
+// curls as it turns; HINGE FLAP, a flap board whose letter cards tip and slap
+// down in a ripple; BLOCK SPINE, spines of word blocks spinning in a wrung
+// twist; DOMINOES, a run of thin tiles tipping over like falling dominoes;
+// HOURGLASS, a wall of slabs that pinches into an hourglass as it turns.
+// Each form keeps its own words, font, picture and grid (`forms:` below), and
+// moves on its own clock; FORM cuts cleanly between them.
+// FLIP STACK: a tight stacked lockup of word cards, each row a long
+// square-sectioned drum lying across the frame with a word card on each of
+// its four sides: black cards with white type and a grey hairline, one side
+// of every drum a white card with black type, one single side in the whole
+// stack a red card. The rows flip over their own long axis, front going
+// down, in a rolling cascade: every half of an eight-beat loop each drum
+// makes a turn and a quarter on a steep ease, the rows setting off one after
+// another, top to bottom in the first half and bottom to top in the second,
+// each cascade landing its last row on the bar; the white bar walks through
+// the stack. Seen from close, so the outer drums show slivers of their upper
+// and lower sides. The text's words go to the rows in order, each sized to
+// fill its card; four rows, five in a portrait frame.
+// SPIRAL BARS: one tall tower of square bars, solid slabs stacked with a
+// thin gap, every bar a band of type wrapped round its four faces: front and
+// back white with black type, the sides red with white type, the caps grey.
+// Each bar is set a few degrees past the one below, so the tower stands as a
+// gently twisted spiral. Every bar a wave of half turns runs through it, up
+// from the foot on one bar and down from the top on the next, so the spiral
+// corkscrews and settles again; a bar in its swing catches a little more
+// light. The words crawl round every bar, the side facing the camera always
+// moving left, alternate bars at two speeds. A face is about half the
+// frame's height, the tower running past the top and bottom; in a tall
+// frame it stands nearly upright. A slow drift round it, from a little
+// above.
+// CARD CASCADE: a tall stack of twelve thick cards, one word on each face: a
+// white face with the word in black, the other side red with the word in
+// white, the edges grey. Every four beats the cards turn over about their
+// own uprights one after another, their faces moving left, so a twist runs
+// through the stack like a ribbon, down the stack and back up it on the next
+// turn, each card on a long slow start and stop so the stack rests flat and
+// readable between. Every turn shows the next word of the text on the face
+// that comes round; a new text starts on its first word. The white faces
+// carry a small red arrow at their left end; the stack sways slowly in
+// depth. One column of twelve, centred; in a wide frame the cards grow wider.
+// BEND FLIP: one square sheet of thin card hung on a red hairline axle, one
+// word on each side, its letters stacked in a tight grid: the white side
+// black type inside a red inset rule, the red side white type inside a white
+// one. The sheet turns over on its upright like paper: every row runs a
+// little behind or ahead of the next, so mid-turn it wrings into a twisted,
+// pinched hourglass, and it bends across the axle as it goes, springing a
+// few degrees past flat as it lands. A phrase of eight beats: the new text
+// turns in over the downbeat, holds, makes one wrung turn round beat four
+// that brings the next word round (every other phrase a whip of a turn and
+// a half), holds, and turns out into the next downbeat, the turn cutting
+// past the edge-on hairline as the words change; a new text opens already
+// part turned in. The sheet keeps its square and fits whole in the frame's
+// shorter side.
+// HINGE FLAP: the text on a flap board: rows of chunky white letter tiles,
+// each letter split across a red axle, its top half on a card standing above
+// the axle and its bottom half on a card hanging below it, seen from a little
+// above. Every letter is a deck of five cards threaded on its axle. On every
+// beat the front standing cards tip forward one after another in reading
+// order: slowly at first, then they whip over and slap down onto the hanging
+// cards, bouncing back a few degrees, and the cards behind stand ready with
+// the letter again. In the fall a card shows the letter's bottom half upside
+// down, greys as it turns from the light and flashes its red free edge as it
+// passes edge-on; the standing cards nod with each slap. A new text cuts to a
+// red hairline per row and opens out of it in a few frames, in reading order.
+// Up to eleven letters a line in a wide frame, five in a tall one (a longer
+// word broken evenly), up to four lines; the board fits whole.
+// BLOCK SPINE: a row of upright spines of thick square blocks with one word
+// of the text on each of a block's four sides, stacked with a thin gap into
+// columns that run past the top and bottom. Every block spins about the
+// upright without stopping, the side facing the camera moving left; the spin
+// pulses on the beat, each word lingering face on as the beat lands. Each
+// block runs a little ahead of the one above, so the spine stands twisted
+// like a wrung backbone; the twist breathes over an eight-beat phrase,
+// straight and face on at the downbeat, winding deep through the middle. The
+// words go round in order with a red arrow after the last and pass from spine
+// to spine to the left; faces alternate white with black type and dark grey
+// with white type, one corner of every block a red rule, so the twist draws a
+// red helix down each spine. One spine in a tall frame, up to four at 21:9.
+// DOMINOES: a long run of thin square tiles threaded on one level axle, edge
+// to the eye, a word on each of a tile's four narrow rims, its letters
+// stacked: two rims white with black type and a small red arrow, two dark
+// grey with white type inside a grey hairline. Each tile tips over its axle a
+// quarter turn at a time, the front rolling up and over and the next word
+// coming up from below; every tile tips a little after the one to its right,
+// so the run is a twisted ribbon and the tipping runs down it from right to
+// left like falling dominoes: a slow lean over the edge, a fall that gathers
+// speed, a hard landing with a small kick back, a rest. A quarter turn every
+// beat. Seen from a little above, turned away into the frame, running past
+// both edges and swaying slowly; two runs in a square frame, three in a tall
+// one, each lower one a word ahead.
+// HOURGLASS: a flush wall of long thin slabs, the text split in two: its
+// first half on the front of every slab, white on dark grey, its second half
+// on the back, black on white; the slabs' ends red, the middle slab red in
+// front. Every slab turns about its own upright, the front moving left, the
+// middle of the stack ahead of the ends (or the ends ahead of the middle), so
+// mid-turn the wall pinches into an hourglass, a diamond, a double neck, and
+// closes again, all slabs landing together, flat. A phrase of eight beats:
+// the slabs pass edge-on round the downbeat one after another, the middle
+// first, so the wall pinches as it turns through; the new text spins in and
+// lands on its front half, holds, spins over to the back half, holds, and
+// turns out again; a new text opens with the slabs part turned in. Nine
+// slabs in a wide or square frame, thirteen in a tall one, seven in a very
+// wide one; the stack fits whole.
+// Pattern: A PICTURE ON A SURFACE, per form. FLIP STACK: each word in its
+// own slot of a tall picture; grid copy i is side i mod 4 of drum i / 4, a
+// flat card placed by `surface(uv)`; the look paints the card and prints its
+// word's slot. SPIRAL BARS: one seamless band (text + gap, repeated to span
+// the width) in an 8:1 picture; the copies are the bars (u round the
+// perimeter, v over the top cap, the faces and the bottom cap). CARD
+// CASCADE: each word fitted in its own row of the picture; copy i is card i,
+// a closed box; the look counts the card's turns to pick the word. BEND
+// FLIP: each word as a letter grid in its own square cell; the sheet is one
+// grid placed row by row (each row's own turn, the curl); the look tells the
+// side the eye sees and picks its word.
+// HINGE FLAP: the text set twice into a grid of letter cells (wide lines,
+// tall lines) over a strip of flag bars the shaders read; the copies are the
+// cards (five deep per cell, thin closed boxes on their axle) and the axles.
+// BLOCK SPINE: each word in its own slot; the copies are the blocks, closed
+// square slabs; the look counts a block's quarter turns to pick each side's
+// word. DOMINOES: each word a column of stacked letters in its own slot; copy
+// i is tile i, a closed flat box; the look counts its quarter turns. HOURGLASS:
+// the text's two halves in a two-row picture; copy i is slab i, a closed box.
+// The backdrop draws BEND FLIP's axle and HINGE FLAP's and BLOCK SPINE's faint
+// pools of light.
+// Dials: FORM (eight equal ranges: FLIP STACK, SPIRAL BARS, CARD CASCADE,
+// BEND FLIP, HINGE FLAP, BLOCK SPINE, DOMINOES, HOURGLASS), STAGGER (FLIP
+// STACK: the lag between rows; CARD CASCADE: how far apart the cards turn),
+// SWAY (CARD CASCADE: how far the stack sways; BEND FLIP: the sheet's slow
+// lean and drift; HINGE FLAP: how far the eye drifts round the board), TWIST
+// (SPIRAL BARS: degrees between bars; BEND FLIP: how far the rows run apart;
+// BLOCK SPINE: how deep the spine winds mid-phrase; DOMINOES: how far each
+// tile runs behind the next; HOURGLASS: how far the slabs run apart, a ripple
+// to a deep pinch), TURNS (FLIP STACK: a quarter turn, a turn and a quarter,
+// two and a quarter; HOURGLASS: the spin between landings, a half turn, one
+// and a half, two and a half), GAP (FLIP STACK: the space between rows; BLOCK
+// SPINE: between blocks; HOURGLASS: between slabs), SPEED (SPIRAL BARS: how
+// quickly a bar swings its half turn; HINGE FLAP: how fast a card tips and
+// falls), LEAN (SPIRAL BARS: how far the tower leans; DOMINOES: how far the
+// run turns away into the frame), CRAWL (SPIRAL BARS: how fast the words run
+// round), PACE (CARD CASCADE and BLOCK SPINE: a turn every eight, four or two
+// beats; HINGE FLAP: a ripple every two beats, every beat, every half beat;
+// DOMINOES: a quarter turn every two beats, every beat, twice a beat), BEND
+// (BEND FLIP: how deep the sheet curls), WHIP (BEND FLIP: how often the
+// middle turn is a turn and a half), TOPPLE (DOMINOES: from a steady, even
+// roll to a hard domino tip and rest), BEAT (how hard the beat drives the
+// turns: 1 the full beat; lower, the turns come off the beat, each card,
+// drum, bar or letter at its own time, on a soft ease, so most of the words
+// stand still and read and nothing lands together on a beat; a light touch
+// by default. FLIP STACK: the drums flip one by one in a slow cascade down
+// the stack instead of two cascades landing on the bar; SPIRAL BARS: the
+// waves of half turns start off the bar on a softer swing, the light no
+// longer pulses on the beat; CARD CASCADE: the cascade starts off the beat
+// and spreads, each card turning softly; BEND FLIP and HOURGLASS: the
+// phrase runs a little ahead of the beat, so the edge-on swap misses the
+// downbeat; HINGE FLAP: each letter flips at its own time on its own
+// slower cycle, softly, without the slap, rebound or nod; BLOCK SPINE: the
+// spin stops pulsing on the beat and runs even; DOMINOES: the tiles tip
+// softly on a slower cycle off the beat, without the hard landing and kick).
+Kinetic{
+    name: "FLIPS"
+    text: "DANCE"  case: @upper  font: @bold
+    size: 1.0  depth: 0.0
+    picture: {width: 1536 height: 2048 view: 8.0}
+    grid: {u: 1 v: 1 copies: 20}
+    colors: {bg: #x000000 a: #xffffff b: #x5c5c5c c: #xff0000}
+    dials: {form: 0.0625 stagger: 0.5 sway: 0.5 twist: 0.5 turns: 0.5 gap: 0.4 speed: 0.5 lean: 0.5 crawl: 0.5 pace: 0.5 bend: 0.5 whip: 0.5 topple: 0.5 beat_amt: 0.25}
+    form_dial: @form
+    forms: [
+        {name: "FLIP STACK"}
+        {name: "SPIRAL BARS" text: "KEEP ON SPINNING" font: @bold copies: 12 picture: {width: 4096 height: 512 view: 2.0} grid: {u: 4 v: 4 copies: 28} camera: {dist: 24.0 fov: 21} colors: {b: #x0c0c0c}}
+        {name: "CARD CASCADE" text: "KINETIC LETTERING" font: @roboto weight: 800 axes: {wdth: 80} tracking: 0.02 picture: {width: 2048 height: 2048 view: 16.0} grid: {u: 4 v: 4 copies: 12} colors: {b: #x6a6a6a}}
+        {name: "BEND FLIP" text: "TURN THE PAGE" font: @roboto weight: 760 axes: {wdth: 88} picture: {width: 4096 height: 2048 view: 8.0} grid: {u: 44 v: 44 copies: 1} colors: {b: #x3a3a3a}}
+        {name: "HINGE FLAP" text: "ANIMATE" font: @roboto weight: 900 copies: 9 alphabet: "|" picture: {width: 4096 height: 4096 view: 8.0} grid: {u: 16 v: 4 copies: 244} colors: {b: #x6a6a6a}}
+        {name: "BLOCK SPINE" text: "STACK YOUR WORDS HIGHER" font: @roboto weight: 720 axes: {wdth: 62} picture: {width: 2048 height: 2048 view: 8.0} grid: {u: 4 v: 4 copies: 120} colors: {b: #x2b2b2b}}
+        {name: "DOMINOES" text: "WATCH EVERY WORD TOPPLE" font: @roboto weight: 800 axes: {wdth: 78} picture: {width: 2048 height: 1152 view: 9.0} grid: {u: 4 v: 4 copies: 48} colors: {b: #x2b2b2b}}
+        {name: "HOURGLASS" text: "ANIMATED STORYTELLING" font: @roboto weight: 640 axes: {wdth: 30} tracking: 0.03 picture: {width: 2048 height: 410 view: 2.0} grid: {u: 4 v: 4 copies: 13} colors: {b: #x262626}}
+    ]
+    // The glyphs into each form's own picture. The record is written once,
+    // at the end.
+    glyph: fn(g, o) {
+        let fm = floor(clamp(form, 0.0, 0.9999) * 8.0)
+        let o_pos = vec3(0.0)
+        let o_scale = vec3(0.0)
+        let o_shape = g.shape
+        if fm < 0.5 {
+            // FLIP STACK: eight slots one under another, slot s holding
+            // word s (mod 8), centred, its caps 68 % of the slot's height
+            // and never wider than the card's type area.
+            let words = max(g.words, 1.0)
+            let sh = view_h / 8.0
+            let h = max(height, 0.001)
+            let mean = max(width / h / words, 0.5)
+            let longest = if words > 1.5 { mean * 1.3 } else { mean }
+            let card = clamp(0.68 * longest + 0.5, 2.2, 5.0)
+            let k = min(0.68 * sh / h, (card - 0.5) * sh / max(g.word_w, 0.001))
+            let s = wrap(g.word, 8.0)
+            let ys = view_h * 0.5 - (s + 0.5) * sh
+            o_pos = vec3((g.rest.x - g.word_c.x) * k, (g.rest.y - g.line_c.y) * k + ys, 0.0)
+            o_scale = vec3(k)
+        } elif fm < 1.5 {
+            // SPIRAL BARS: the seamless band: n copies of (text + gap)
+            // exactly span the width.
+            let per = width + 1.2 * height
+            let k0 = 0.5 * view_h / max(height, 0.001)
+            let n0 = max(floor(view_w / (per * k0) + 0.5), 1.0)
+            let n = if view_w / (n0 * per) * height > 0.62 * view_h { n0 + 1.0 } else { n0 }
+            let k = view_w / (n * per)
+            let x = 0.0 - view_w * 0.5 + (g.copy * per + 0.6 * height + width * 0.5 + g.rest.x) * k
+            o_pos = vec3(x, g.rest.y * k, 0.0)
+            o_scale = if g.copy < n - 0.5 { vec3(k) } else { vec3(0.0) }
+        } elif fm < 2.5 {
+            // CARD CASCADE: eight rows, word j in row j (top
+            // first), centred, a cap height half the row, never
+            // wider than 86 % of the card face.
+            let rows = 8.0
+            let rh = view_h / rows
+            let j = g.word
+            let cy = view_h * 0.5 - (j + 0.5) * rh
+            let fw = view_w * 0.75 * 0.86
+            let k = min(rh * 0.5 / max(size, 0.001), fw / max(g.word_w, 0.001))
+            let keep = step(j, rows - 0.5) * (1.0 - g.dying)
+            o_pos = vec3((g.rest.x - g.word_c.x) * k, (g.rest.y - g.word_c.y) * k + cy, 0.0)
+            o_scale = vec3(k * keep)
+        } elif fm < 3.5 {
+            // BEND FLIP: four by two square cells, word w (mod 8)
+            // in cell w, its letters in a grid (one row for up to
+            // two letters, two rows up to six, three beyond), each
+            // letter centred in its column, the last row centred,
+            // the grid fitted into 70 % of the cell.
+            let cw = view_w / 4.0
+            let ch = view_h / 2.0
+            let m = 0.0
+            let mine = 0.0
+            let wmax = 0.001
+            let j = 0.0
+            while j < g.count - 0.5 {
+                let h = glyphs[int(j)]
+                if abs(h.word - g.word) < 0.5 {
+                    m = m + 1.0
+                    wmax = max(wmax, h.size.x)
+                    if j < g.index - 0.5 {
+                        mine = mine + 1.0
+                    }
+                }
+                j = j + 1.0
+            }
+            m = max(m, 1.0)
+            let r = 1.0 + step(2.5, m) + step(6.5, m)
+            let c = ceil(m / r - 0.001)
+            let row = floor(mine / c)
+            let col = mine - row * c
+            let in_row = min(c, m - row * c)
+            let px = wmax + 0.2 * size
+            let py = size * 1.24
+            let bw = (c - 1.0) * px + wmax
+            let bh = (r - 1.0) * py + size
+            let k = min(0.7 * cw / bw, 0.7 * ch / bh)
+            let w = g.word
+            let cell_c = w - 4.0 * floor(w / 4.0)
+            let cell_r = floor(w / 4.0)
+            let cx = 0.0 - view_w * 0.5 + (cell_c + 0.5) * cw
+            let cy = view_h * 0.5 - (cell_r + 0.5) * ch
+            let x = (col - (in_row - 1.0) * 0.5) * px
+            let y = ((r - 1.0) * 0.5 - row) * py
+            let keep = step(w, 7.5) * (1.0 - g.dying)
+            o_pos = vec3(cx + x * k, cy + y * k + (g.rest.y - g.line_c.y) * k, 0.0)
+            o_scale = vec3(k * keep)
+        } elif fm < 4.5 {
+            // HINGE FLAP: the picture: eight rows of twelve letter cells over
+            // its top 7/8 (rows 0-3 the text in wide lines of up to 11
+            // letters, rows 4-7 in tall lines of up to 5), then thirteen thin
+            // rows of flags drawn as bars: 0-3 / 4-7 which cells hold a letter,
+            // 8 / 9 the lines used, 10 / 11 the widest line, 12 the text just
+            // changed. Copy 0 a glyph's wide letter, 1 its tall letter, 2..8
+            // its bars.
+            let hl = view_h * 0.109375
+            let hf = view_h * 0.125 / 13.0
+            let cw = hl * 0.645
+            let x0 = 0.0 - view_w * 0.5
+            let y0 = view_h * 0.5
+            // One pass over the glyphs: a word is placed once it ends (its
+            // length known), in the wide lines (a) and the tall lines (b).
+            let line_a = 0.0
+            let ll_a = 0.0
+            let line_w = 0.0
+            let col_w = 0.0
+            let len_w = 1.0
+            let st_a = 0.0
+            let emax_w = 1.0
+            let line_b = 0.0
+            let ll_b = 0.0
+            let line_t = 0.0
+            let col_t = 0.0
+            let len_t = 1.0
+            let st_b = 0.0
+            let emax_t = 1.0
+            let cur = -1.0
+            let ws = 0.0
+            let wl = 0.0
+            let j = 0.0
+            while j < g.count + 0.5 {
+                let wd = -2.0
+                if j < g.count - 0.5 {
+                    let h = glyphs[int(j)]
+                    wd = h.word
+                }
+                if abs(wd - cur) > 0.5 {
+                    if wl > 0.5 {
+                        let mine = 1.0 - step(0.5, abs(g.word - cur))
+                        let m = g.index - ws
+                        // WIDE: up to 11 a line.
+                        if wl > 11.5 {
+                            if ll_a > 0.5 {
+                                if abs(st_a - 1.0) < 0.5 {
+                                    len_w = ll_a
+                                    st_a = 2.0
+                                }
+                                emax_w = max(emax_w, ll_a)
+                                line_a = line_a + 1.0
+                                ll_a = 0.0
+                            }
+                            let parts = ceil(wl / 11.0 - 0.001)
+                            let psz = ceil(wl / parts - 0.001)
+                            if mine > 0.5 {
+                                let pi = floor(m / psz)
+                                line_w = line_a + pi
+                                col_w = m - pi * psz
+                                len_w = min(psz, wl - pi * psz)
+                                st_a = 2.0
+                            }
+                            emax_w = max(emax_w, psz)
+                            line_a = line_a + parts
+                        } else {
+                            let need = if ll_a > 0.5 { ll_a + 1.0 + wl } else { wl }
+                            if need > 11.5 {
+                                if abs(st_a - 1.0) < 0.5 {
+                                    len_w = ll_a
+                                    st_a = 2.0
+                                }
+                                emax_w = max(emax_w, ll_a)
+                                line_a = line_a + 1.0
+                                ll_a = 0.0
+                            }
+                            let start = if ll_a > 0.5 { ll_a + 1.0 } else { 0.0 }
+                            if mine > 0.5 {
+                                line_w = line_a
+                                col_w = start + m
+                                st_a = 1.0
+                            }
+                            ll_a = start + wl
+                        }
+                        // TALL: up to 5 a line.
+                        if wl > 5.5 {
+                            if ll_b > 0.5 {
+                                if abs(st_b - 1.0) < 0.5 {
+                                    len_t = ll_b
+                                    st_b = 2.0
+                                }
+                                emax_t = max(emax_t, ll_b)
+                                line_b = line_b + 1.0
+                                ll_b = 0.0
+                            }
+                            let parts_b = ceil(wl / 5.0 - 0.001)
+                            let psz_b = ceil(wl / parts_b - 0.001)
+                            if mine > 0.5 {
+                                let pi_b = floor(m / psz_b)
+                                line_t = line_b + pi_b
+                                col_t = m - pi_b * psz_b
+                                len_t = min(psz_b, wl - pi_b * psz_b)
+                                st_b = 2.0
+                            }
+                            emax_t = max(emax_t, psz_b)
+                            line_b = line_b + parts_b
+                        } else {
+                            let need_b = if ll_b > 0.5 { ll_b + 1.0 + wl } else { wl }
+                            if need_b > 5.5 {
+                                if abs(st_b - 1.0) < 0.5 {
+                                    len_t = ll_b
+                                    st_b = 2.0
+                                }
+                                emax_t = max(emax_t, ll_b)
+                                line_b = line_b + 1.0
+                                ll_b = 0.0
+                            }
+                            let start_b = if ll_b > 0.5 { ll_b + 1.0 } else { 0.0 }
+                            if mine > 0.5 {
+                                line_t = line_b
+                                col_t = start_b + m
+                                st_b = 1.0
+                            }
+                            ll_b = start_b + wl
+                        }
+                    }
+                    cur = wd
+                    ws = j
+                    wl = 0.0
+                }
+                wl = wl + 1.0
+                j = j + 1.0
+            }
+            if abs(st_a - 1.0) < 0.5 {
+                len_w = ll_a
+            }
+            if abs(st_b - 1.0) < 0.5 {
+                len_t = ll_b
+            }
+            emax_w = max(emax_w, ll_a)
+            emax_t = max(emax_t, ll_b)
+            let cs_w = floor((12.0 - len_w) * 0.5) + col_w
+            let cs_t = floor((12.0 - len_t) * 0.5) + col_t
+            let k0 = 0.56 * hl / max(size, 0.001)
+            let k = min(k0, 0.82 * cw / max(g.size.x, 0.001))
+            let kb = 0.45 * hf / max(size, 0.001)
+            let in_w = step(line_w, 3.5) * step(cs_w, 11.5)
+            let in_t = step(line_t, 3.5) * step(cs_t, 11.5)
+            let chg = step(-100000000.0, g.changed_at) * step(text_at - 0.001, g.changed_at)
+            let cp = g.copy
+            // Copy 0 / 1: the letter; the rest: bars (a flag row, its cell).
+            let yy = y0 - (line_w + 0.5) * hl + (g.rest.y - g.line_c.y) * k
+            let col = cs_w
+            let keep = in_w
+            let fr = 0.0
+            if cp > 0.5 {
+                yy = y0 - (4.0 + line_t + 0.5) * hl + (g.rest.y - g.line_c.y) * k
+                col = cs_t
+                keep = in_t
+            }
+            if cp > 1.5 {
+                fr = line_w
+                col = cs_w
+                keep = in_w
+            }
+            if cp > 2.5 {
+                fr = 4.0 + line_t
+                col = cs_t
+                keep = in_t
+            }
+            if cp > 3.5 {
+                fr = 8.0
+                col = line_w
+                keep = step(line_w, 3.5)
+            }
+            if cp > 4.5 {
+                fr = 9.0
+                col = line_t
+                keep = step(line_t, 3.5)
+            }
+            if cp > 5.5 {
+                fr = 10.0
+                col = min(emax_w, 12.0) - 1.0
+                keep = 1.0
+            }
+            if cp > 6.5 {
+                fr = 11.0
+                col = min(emax_t, 12.0) - 1.0
+                keep = 1.0
+            }
+            if cp > 7.5 {
+                fr = 12.0
+                col = 0.0
+                keep = chg
+            }
+            let isbar = step(1.5, cp)
+            let yb = y0 - view_h * 0.875 - (fr + 0.5) * hf
+            o_pos = vec3(x0 + (col + 0.5) * cw, mix(yy, yb, isbar), 0.0)
+            o_scale = mix(vec3(k), vec3(kb * 6.0, kb, kb), isbar) * keep * (1.0 - g.dying)
+            o_shape = if cp > 1.5 { alpha0 } else { g.shape }
+        } elif fm < 5.5 {
+            // BLOCK SPINE: eight slots one under another, word s in slot s,
+            // centred, its caps 60 % of the slot and never wider than 84 % of
+            // a face (3.6 slot heights wide).
+            let sh = view_h / 8.0
+            let s = g.word
+            let k = min(0.6 * sh / max(size, 0.001), 0.84 * 3.6 * sh / max(g.word_w, 0.001))
+            let ys = view_h * 0.5 - (s + 0.5) * sh
+            let keep = step(s, 7.5) * (1.0 - g.dying)
+            o_pos = vec3((g.rest.x - g.word_c.x) * k, (g.rest.y - g.word_c.y) * k + ys, 0.0)
+            o_scale = vec3(k * keep)
+        } elif fm < 6.5 {
+            // DOMINOES: eight slots across, word w (mod 8) in slot w, its
+            // letters stacked top to bottom, each centred, the stack at most
+            // 82 % of the slot's height and never wider than 74 % of it.
+            let cw = view_w / 8.0
+            let ch = view_h
+            let m = 0.0
+            let mine = 0.0
+            let wmax = 0.001
+            let j = 0.0
+            while j < g.count - 0.5 {
+                let h = glyphs[int(j)]
+                if abs(h.word - g.word) < 0.5 {
+                    m = m + 1.0
+                    wmax = max(wmax, h.size.x)
+                    if j < g.index - 0.5 {
+                        mine = mine + 1.0
+                    }
+                }
+                j = j + 1.0
+            }
+            m = max(m, 1.0)
+            // (A short word keeps the size a four-letter one gets.)
+            let pitch = size * 1.22
+            let stack = (max(m, 4.0) - 1.0) * pitch + size
+            let k = min(0.82 * ch / stack, 0.74 * cw / wmax)
+            let w = g.word
+            let slot = w - 8.0 * floor(w / 8.0)
+            let cx = 0.0 - view_w * 0.5 + (slot + 0.5) * cw
+            let y = ((m - 1.0) * 0.5 - mine) * pitch
+            let keep = step(w, 7.5) * (1.0 - g.dying)
+            o_pos = vec3(cx, (y + g.rest.y - g.line_c.y) * k, 0.0)
+            o_scale = vec3(k * keep)
+        } else {
+            // HOURGLASS: two rows, the front half in the top row, the back
+            // half in the bottom one, each centred, both at one scale: caps
+            // 70 % of the row, the longer half never wider than 90 % of the
+            // slab's face.
+            let words = max(g.words, 1.0)
+            let total = max(g.count, 1.0)
+            let mid = min(floor(total * 0.5), total - 1.0)
+            let wm = glyphs[int(mid)].word
+            let first = total
+            let last = 0.0
+            let j = 0.0
+            while j < total - 0.5 {
+                let h = glyphs[int(j)]
+                if abs(h.word - wm) < 0.5 {
+                    first = min(first, j)
+                    last = max(last, j)
+                }
+                j = j + 1.0
+            }
+            let sp = wm
+            if mid - first >= last + 1.0 - mid {
+                sp = wm + 1.0
+            }
+            sp = clamp(sp, 1.0, max(words - 1.0, 1.0))
+            let two = step(1.5, words)
+            let half = two * step(sp - 0.5, g.word)
+            // One pass in reading order: the lines laid end to end (a word
+            // space between), each glyph's x along that one line, and the
+            // extents of both halves.
+            let gap = 0.3 * max(size, 0.001)
+            let cl = -1.0
+            let lmin = 0.0
+            let lmax = 0.0
+            let off = 0.0
+            let mx = 0.0
+            let a0 = 1000000.0
+            let a1 = -1000000.0
+            let b0 = 1000000.0
+            let b1 = -1000000.0
+            j = 0.0
+            while j < total - 0.5 {
+                let h = glyphs[int(j)]
+                if abs(h.line - cl) > 0.5 {
+                    if cl > -0.5 {
+                        off = off + (lmax - lmin) + gap
+                    }
+                    cl = h.line
+                    lmin = h.rest.x - h.size.x * 0.5
+                    lmax = lmin
+                }
+                lmax = max(lmax, h.rest.x + h.size.x * 0.5)
+                let fx = h.rest.x - lmin + off
+                let x0 = fx - h.size.x * 0.5
+                let x1 = fx + h.size.x * 0.5
+                if two > 0.5 && h.word > sp - 0.5 {
+                    b0 = min(b0, x0)
+                    b1 = max(b1, x1)
+                } else {
+                    a0 = min(a0, x0)
+                    a1 = max(a1, x1)
+                }
+                if abs(j - g.index) < 0.5 {
+                    mx = fx
+                }
+                j = j + 1.0
+            }
+            let wa = max(a1 - a0, 0.001)
+            let wb = max(b1 - b0, 0.001)
+            // The slab's face, in row heights, from the text's length (the
+            // look works out the same): the longer half (about 62 % of the
+            // line) with its caps 70 % of the row fills 90 % of it.
+            let h = max(size, 0.001)
+            let ww = width * (1.0 + 0.8 * max(g.lines - 1.0, 0.0))
+            let fw = clamp(0.7 * ww / h * mix(1.0, 0.62, two) / 0.9 + 0.3, 3.0, view_w * 0.98)
+            let k = min(0.7 / h, 0.9 * fw / max(wa, wb))
+            let cx = mix((a0 + a1) * 0.5, (b0 + b1) * 0.5, half)
+            let cy = 0.5 - half
+            o_pos = vec3((mx - cx) * k, (g.rest.y - g.line_c.y) * k + cy, 0.0)
+            o_scale = vec3(k * (1.0 - g.dying))
+        }
+        o.pos = o_pos
+        o.scale = o_scale
+        o.shape = o_shape
+    }
+    camera_fn: fn(c) {
+        let fm = floor(clamp(form, 0.0, 0.9999) * 8.0)
+        if fm < 0.5 {
+            // FLIP STACK: the scene in pixels of a frame 1080 high (a
+            // hundredth of a unit each), the eye 1700 of them in front: a
+            // close, steep perspective.
+            c.eye = vec3(0.0, 0.0, 17.0)
+            c.target = vec3(0.0, 0.0, 0.0)
+            c.fov = 35.26
+        } elif fm < 1.5 {
+            // SPIRAL BARS: a slow drift round the tower, from a little
+            // above.
+            let a = sin(beat * 0.049087385) * 0.16
+            c.eye = vec3(sin(a) * 24.0, 0.95 + 0.55 * sin(beat * 0.0736), cos(a) * 24.0)
+            c.target = vec3(0.0, 0.0, 0.0)
+            c.fov = 21.0
+        } elif fm < 2.5 {
+            c.eye = vec3(0.0, 0.0, 17.5)
+            c.target = vec3(0.0, 0.0, 0.0)
+            c.fov = 52.0
+        } elif fm < 3.5 {
+            c.eye = vec3(0.0, 0.0, 6.6)
+            c.target = vec3(0.0, 0.0, 0.0)
+            c.fov = 30.0
+        } elif fm < 4.5 {
+            // HINGE FLAP: above the board, drifting side to side (SWAY) over
+            // sixteen beats; share: the eye's height and distance in front,
+            // the drift.
+            let sw = clamp(sway, 0.0, 1.0)
+            let yaw = sw * 0.42 * sin(beat * 0.39269908)
+            let el = 0.34 + sw * 0.05 * sin(beat * 0.19634954 + 1.3)
+            let e = vec3(sin(yaw) * cos(el), sin(el), cos(yaw) * cos(el)) * 10.0
+            c.eye = e
+            c.target = vec3(0.0, 0.0, 0.0)
+            c.fov = 28.0
+            c.share = vec4(e.y, e.z, yaw, el)
+        } elif fm < 5.5 {
+            // BLOCK SPINE: straight on, at the height of the middle block.
+            c.eye = vec3(0.0, 0.0, 22.0)
+            c.target = vec3(0.0, 0.0, 0.0)
+            c.fov = 28.0
+        } elif fm < 6.5 {
+            // DOMINOES: a long lens from a little above; a slow sway and nod
+            // over 32 beats.
+            let t = beat * 6.2831853 / 32.0
+            let yaw = 0.05 * sin(t)
+            let el = 0.12 + 0.025 * sin(t * 0.5 + 0.8)
+            c.eye = vec3(sin(yaw) * cos(el) * 20.0, sin(el) * 20.0, cos(yaw) * cos(el) * 20.0)
+            c.target = vec3(0.0, 0.0, 0.0)
+            c.fov = 30.0
+        } else {
+            // HOURGLASS: straight on.
+            c.eye = vec3(0.0, 0.0, 20.0)
+            c.target = vec3(0.0, 0.0, 0.0)
+            c.fov = 30.0
+        }
+    }
+    // ---- the hooks ----
+    surface: fn(uv: vec2) -> vec3 {
+        let fm = floor(clamp(self.p.x, 0.0, 0.9999) * 8.0)
+        if fm < 0.5 {
+            return self.fs_surface(uv)
+        }
+        if fm < 1.5 {
+            return self.bars_surface(uv)
+        }
+        if fm < 2.5 {
+            return self.cc_surface(uv)
+        }
+        if fm < 3.5 {
+            return self.bf_surface(uv)
+        }
+        if fm < 4.5 {
+            return self.hf_surface(uv)
+        }
+        if fm < 5.5 {
+            return self.bs_surface(uv)
+        }
+        if fm > 6.5 {
+            return self.hg_surface(uv)
+        }
+        // DOMINOES last, after every other form has returned: placed
+        // anywhere else its tiles round a hair differently.
+        return self.dm_surface(uv)
+    }
+    look: fn() -> vec4 {
+        if self.face < 5.5 {
+            return vec4(1.0, 1.0, 1.0, 1.0)
+        }
+        let fm = floor(clamp(self.p.x, 0.0, 0.9999) * 8.0)
+        if fm < 0.5 {
+            return self.fs_look()
+        }
+        if fm < 1.5 {
+            return self.bars_look()
+        }
+        if fm < 2.5 {
+            return self.cc_look()
+        }
+        if fm < 3.5 {
+            return self.bf_look()
+        }
+        if fm < 4.5 {
+            return self.hf_look()
+        }
+        if fm < 5.5 {
+            return self.bs_look()
+        }
+        if fm < 6.5 {
+            return self.dm_look()
+        }
+        return self.hg_look()
+    }
+    // The ground: plain colour bg; BEND FLIP draws its axle: a red hairline
+    // down the frame's middle, behind the sheet, fading out toward the
+    // frame's top and bottom; HINGE FLAP the faintest pool of light behind
+    // the board; BLOCK SPINE a faint grey pool behind the row.
+    backdrop: fn() -> vec4 {
+        let fm = floor(clamp(self.p.x, 0.0, 0.9999) * 8.0)
+        if fm > 5.5 {
+            return vec4(self.col_bg.xyz, 1.0)
+        }
+        if fm > 4.5 {
+            let uv_s = self.pos
+            let asp_s = self.k_view.x / max(self.k_view.y, 1.0)
+            let q_s = vec2((uv_s.x - 0.5) * asp_s, uv_s.y - 0.5)
+            let pool_s = exp(0.0 - dot(q_s, q_s) * 2.2)
+            let g_s = 0.05 * pool_s
+            return vec4(self.col_bg.xyz.mix(self.col_a.xyz, g_s), 1.0)
+        }
+        if fm > 3.5 {
+            let asp_h = self.k_view.x / max(self.k_view.y, 1.0)
+            let q_h = vec2((self.pos.x - 0.5) * asp_h, (self.pos.y - 0.5) * 1.3)
+            let pool_h = exp(0.0 - dot(q_h, q_h) * 2.6) * 0.03
+            return vec4(self.col_bg.xyz + vec3(pool_h, pool_h, pool_h), 1.0)
+        }
+        if fm > 2.5 {
+            let uv = self.pos
+            let px = abs(uv.x - 0.5) * self.k_view.x
+            let line = 1.0 - smoothstep(0.5, 1.5, px)
+            let fade = 1.0 - smoothstep(0.3, 0.5, abs(uv.y - 0.5))
+            let rgb = self.col_bg.xyz.mix(self.col_c.xyz, line * fade * 0.85)
+            return vec4(rgb, 1.0)
+        }
+        return vec4(self.col_bg.xyz, 1.0)
+    }
+    // ---- FLIP STACK (shared by both stages) ----
+    // The card's width in card heights, from the text's proportion.
+    card_w: fn() -> float {
+        let words = max(self.k_text.w, 1.0)
+        let h = max(self.k_misc.w, 0.001)
+        let mean = max(self.k_misc.z / h / words, 0.5)
+        let longest = mean * mix(1.0, 1.3, step(1.5, words))
+        return clamp(0.68 * longest + 0.5, 2.2, 5.0)
+    }
+    rows: fn() -> float {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        return 5.0 - step(0.8, asp)
+    }
+    // The steep ease in and out (a fifth power each end).
+    quint: fn(x: float) -> float {
+        let t = clamp(x, 0.0, 1.0)
+        if t < 0.5 {
+            return 16.0 * t * t * t * t * t
+        }
+        let u = t - 1.0
+        return 1.0 + 16.0 * u * u * u * u * u
+    }
+    // Drum r's turn in turns: two cascades every eight beats, the first
+    // top to bottom from the downbeat, the second bottom to top from beat
+    // four, each row's flip lasting what is left after the lags so the
+    // last row lands on the beat. Below full BEAT each drum runs its own
+    // clock, late by its own share of the half (a slow cascade down the
+    // stack, its starts spread evenly over the beat), and flips on a soft
+    // ease in under two beats: the drums turn one by one at their own
+    // moments, none lands on the beat, and most rows stand still and read.
+    turn: fn(r: float, n: float) -> float {
+        let ba = clamp(self.beat_amt(), 0.0, 1.0)
+        let calm = 1.0 - ba
+        let tq = floor(clamp(self.p_b.x, 0.0, 1.0) * 2.99) + 0.25
+        let d0 = mix(0.15, 0.65, clamp(self.p.y, 0.0, 1.0))
+        let d = min(d0, 2.4 / max(n - 1.0, 1.0))
+        let dur = (4.0 - (n - 1.0) * d) * ba + 1.7 * calm
+        let q = mix(0.75, 0.8, step(4.5, n))
+        let bt = self.beat - (r * q + 0.12) * calm
+        let loops = floor(bt / 8.0)
+        let u = bt - loops * 8.0
+        let xa = (u - r * d * ba) / dur
+        let xb = (u - 4.0 - (n - 1.0 - r) * d * ba) / dur
+        let a = self.quint(xa) * ba + smoothstep(0.0, 1.0, xa) * calm
+        let b = self.quint(xb) * ba + smoothstep(0.0, 1.0, xb) * calm
+        return tq * (loops * 2.0 + a + b)
+    }
+    // ---- FLIP STACK: the drums (vertex stage) ----
+    fs_surface: fn(uv: vec2) -> vec3 {
+        let i = floor(self.attr.x + 0.5)
+        let r = floor(i / 4.0)
+        let f = i - r * 4.0
+        let n = self.rows()
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let cw = self.card_w()
+        let sp = 1.0 + mix(0.12, 0.5, clamp(self.p_b.y, 0.0, 1.0))
+        let tall = n * sp - (sp - 1.0)
+        // The card height: the stack (and a drum's turn past its corners)
+        // whole in the frame.
+        let hh = min(min(840.0 / (tall + 0.3), 820.0 * asp / cw), 230.0)
+        // Side f's angle on the drum less the drum's turn: side 1 (on top
+        // at rest) comes to the front after a quarter turn.
+        let a = f * 1.5707963 - self.turn(r, n) * 6.2831853
+        let ny = sin(a)
+        let nz = cos(a)
+        let x = (uv.x - 0.5) * cw * hh
+        let yu = (0.5 - uv.y) * hh
+        let cy = ((n - 1.0) * 0.5 - r) * sp * hh
+        let p = vec3(x, cy + ny * 0.5 * hh + nz * yu, nz * 0.5 * hh - ny * yu)
+        let live = step(r, n - 0.5)
+        return p * 0.01 * live
+    }
+    // ---- FLIP STACK (pixel stage) ----
+    fs_look: fn() -> vec4 {
+        let i = floor(self.attr.x + 0.5)
+        let r = floor(i / 4.0)
+        let f = i - r * 4.0
+        let n = self.rows()
+        let cw = self.card_w()
+        let words = max(self.k_text.w, 1.0)
+        // The word on this side: rows in order down the front, the next
+        // words on the sides that flip in.
+        let wi0 = r + f * n
+        let wi = wi0 - words * floor(wi0 / words)
+        let s = wi - 8.0 * floor(wi / 8.0)
+        let cx = (self.luv.x - 0.5) * cw
+        let cy = self.luv.y - 0.5
+        let pu = vec2(clamp(0.5 + cx / 6.0, 0.0, 1.0), (s + 0.5 + clamp(cy, -0.49, 0.49)) / 8.0)
+        let ink = self.ink(pu)
+        // The card's style: one white side per drum, walking up the stack
+        // from side to side; one red side in the whole stack.
+        let k = r + f
+        let kw = k - 4.0 * floor(k / 4.0)
+        let white = 1.0 - step(0.5, abs(kw - 1.0))
+        let red = (1.0 - step(0.5, abs(kw - 3.0))) * (1.0 - step(0.5, abs(r - (n - 2.0))))
+        let plate = self.col_bg.xyz.mix(self.col_a.xyz, white).mix(self.col_c.xyz, red)
+        let typec = self.col_a.xyz.mix(self.col_bg.xyz, white)
+        let mut rgb = plate.mix(typec, ink)
+        // The hairline round the black cards.
+        let ex = min(self.luv.x, 1.0 - self.luv.x) / max(self.fwidth(self.luv.x), 0.00001)
+        let ey = min(self.luv.y, 1.0 - self.luv.y) / max(self.fwidth(self.luv.y), 0.00001)
+        let edge = 1.0 - smoothstep(0.6, 1.6, min(ex, ey))
+        rgb = rgb.mix(self.col_b.xyz, edge * (1.0 - white) * (1.0 - red))
+        // A side turned away from the front darkens a little (flat across
+        // the side, so a card never shows a hot spot).
+        let fa = self.turn(r, n)
+        let a = f * 1.5707963 - fa * 6.2831853
+        let lit = clamp(cos(a), 0.0, 1.0)
+        rgb = rgb * mix(0.5, 1.0, sqrt(lit))
+        return vec4(rgb, 1.0)
+    }
+    // ---- SPIRAL BARS (vertex stage; the pixel stage has its own copies)
+    // The tower for this frame: (lean, scale, bars, half the bars the
+    // frame shows). A bar's face is two units wide, its band 0.25 tall, the
+    // bars 0.3 apart. The face is about half the frame's height (in a
+    // narrow frame as wide as the frame holds, never stretched), and there
+    // are enough bars for the tower to run past the top and bottom. Wide
+    // frames lean it further; tall ones stand it nearly upright.
+    tower_v: fn() -> vec4 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let lean = (0.3 + 0.8 * clamp(self.p_b.w, 0.0, 1.0)) * mix(0.09, 0.47, smoothstep(0.56, 1.4, asp))
+        let ct = cos(lean)
+        let st = sin(lean)
+        // Half the frame's height at the tower (fov 21 at 24 away).
+        let hh = 24.0 * 0.18534
+        let s = min(0.472 * hh, (0.95 * hh * asp - hh * st / ct) / (1.415 * ct))
+        // Half the tower's length the frame needs, its far side and the
+        // bars' corners included, and a bar more.
+        let need = hh / (s * ct * 0.92) + 1.415 * st / ct + 0.3
+        let n = clamp(floor((2.0 * need - 0.25) / 0.3) + 2.0, 12.0, 28.0)
+        return vec4(lean, s, n, hh / (s * ct * 0.3))
+    }
+    // Smoothstep twice: a soft start and a soft landing.
+    ease2_v: fn(u: float) -> float {
+        let e = u * u * (3.0 - 2.0 * u)
+        return e * e * (3.0 - 2.0 * e)
+    }
+    // Bar i of n, vis bars from the middle to the frame's edge: (turn so
+    // far, swing 0..1 while it is turning). A wave up from the frame's foot
+    // every two bars, one down from its top a bar later; SPEED shortens
+    // the swing.
+    ring_turn_v: fn(i: float, n: float, vis: float) -> vec2 {
+        let ba = clamp(self.beat_amt(), 0.0, 1.0)
+        let calm = 1.0 - ba
+        let dur = 0.7 + 1.4 * clamp(1.0 - self.p_b.z, 0.0, 1.0)
+        let c = (n - 1.0) * 0.5
+        let bt = self.beat - 0.4 * calm
+        let xu = (bt - (i - c + vis) * 0.15) / 8.0
+        let qu = floor(xu)
+        let uu = clamp((xu - qu) * 8.0 / dur, 0.0, 1.0)
+        let xd = (bt - 4.0 - (c - i + vis) * 0.15) / 8.0
+        let qd = floor(xd)
+        let ud = clamp((xd - qd) * 8.0 / dur, 0.0, 1.0)
+        let swing = max(sin(uu * 3.1415927), sin(ud * 3.1415927))
+        let eu = self.ease2_v(uu) * ba + smoothstep(0.0, 1.0, uu) * calm
+        let ed = self.ease2_v(ud) * ba + smoothstep(0.0, 1.0, ud) * calm
+        return vec2((qu + eu + qd + ed) * 3.1415927, swing)
+    }
+    bars_surface: fn(uv: vec2) -> vec3 {
+        let i = floor(self.attr.x + 0.5)
+        let tw = self.tower_v()
+        let n = tw.z
+        // Bars past this frame's count fold away.
+        if i > n - 0.5 {
+            return vec3(0.0, 0.0, -50.0)
+        }
+        let hr = 0.25
+        let pitch = 0.3
+        // Round the square: four sides, corners at u = 0, 1/4, 1/2, 3/4, and
+        // u = 1 back on the first corner (the fourth side ends where the first
+        // begins).
+        let s = min(floor(uv.x * 4.0 + 0.0001), 3.0)
+        let t = clamp(uv.x * 4.0 - s, 0.0, 1.0) * 2.0 - 1.0
+        let mut p = vec2(t, 1.0)
+        if s > 0.5 {
+            p = vec2(1.0, 0.0 - t)
+        }
+        if s > 1.5 {
+            p = vec2(0.0 - t, -1.0)
+        }
+        if s > 2.5 {
+            p = vec2(-1.0, t)
+        }
+        // A solid bar: v 0..1/4 the top cap (centre out to the rim), 1/4..3/4
+        // the four faces, 3/4..1 the bottom cap (rim in to the centre).
+        let k = clamp(min(uv.y, 1.0 - uv.y) * 4.0, 0.0, 1.0)
+        let fy = clamp((uv.y - 0.25) * 2.0, 0.0, 1.0)
+        let pc = p * k
+        let c = (n - 1.0) * 0.5
+        let a = (i - c) * 0.06 * knob(self.p.w) - self.ring_turn_v(i, n, tw.w).x
+        let ca = cos(a)
+        let sa = sin(a)
+        let q = vec3(pc.x * ca + pc.y * sa, (i - c) * pitch + (0.5 - fy) * hr, 0.0 - pc.x * sa + pc.y * ca)
+        // Lean the tower (its top to the left) and size it for the frame.
+        let cl = cos(tw.x)
+        let sl = sin(tw.x)
+        let r = vec3(q.x * cl - q.y * sl, q.x * sl + q.y * cl, q.z)
+        return r * tw.y
+    }
+    // ---- SPIRAL BARS (pixel stage)
+    tower: fn() -> vec4 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let lean = (0.3 + 0.8 * clamp(self.p_b.w, 0.0, 1.0)) * mix(0.09, 0.47, smoothstep(0.56, 1.4, asp))
+        let ct = cos(lean)
+        let st = sin(lean)
+        let hh = 24.0 * 0.18534
+        let s = min(0.472 * hh, (0.95 * hh * asp - hh * st / ct) / (1.415 * ct))
+        let need = hh / (s * ct * 0.92) + 1.415 * st / ct + 0.3
+        let n = clamp(floor((2.0 * need - 0.25) / 0.3) + 2.0, 12.0, 28.0)
+        return vec4(lean, s, n, hh / (s * ct * 0.3))
+    }
+    ease2: fn(u: float) -> float {
+        let e = u * u * (3.0 - 2.0 * u)
+        return e * e * (3.0 - 2.0 * e)
+    }
+    ring_turn: fn(i: float, n: float, vis: float) -> vec2 {
+        let ba = clamp(self.beat_amt(), 0.0, 1.0)
+        let calm = 1.0 - ba
+        let dur = 0.7 + 1.4 * clamp(1.0 - self.p_b.z, 0.0, 1.0)
+        let c = (n - 1.0) * 0.5
+        let bt = self.beat - 0.4 * calm
+        let xu = (bt - (i - c + vis) * 0.15) / 8.0
+        let qu = floor(xu)
+        let uu = clamp((xu - qu) * 8.0 / dur, 0.0, 1.0)
+        let xd = (bt - 4.0 - (c - i + vis) * 0.15) / 8.0
+        let qd = floor(xd)
+        let ud = clamp((xd - qd) * 8.0 / dur, 0.0, 1.0)
+        let swing = max(sin(uu * 3.1415927), sin(ud * 3.1415927))
+        let eu = self.ease2(uu) * ba + smoothstep(0.0, 1.0, uu) * calm
+        let ed = self.ease2(ud) * ba + smoothstep(0.0, 1.0, ud) * calm
+        return vec2((qu + eu + qd + ed) * 3.1415927, swing)
+    }
+    bars_look: fn() -> vec4 {
+        let i = floor(self.attr.x + 0.5)
+        let tw = self.tower()
+        let tr = self.ring_turn(i, tw.z, tw.w)
+        // The band: one copy on each face, crawling, alternate bars at two
+        // speeds.
+        let v = self.luv.y
+        let crawl = self.beat * 0.035 * knob(self.p_c.x) * (1.0 - 0.45 * wrap(i, 2.0)) + i * 0.137
+        let ua = self.luv.x * 4.0 + crawl
+        let tu = fract(ua)
+        let fy = clamp((v - 0.25) * 2.0, 0.0, 1.0)
+        let px = self.picture(vec2(tu, clamp(fy, 0.0, 1.0)))
+        let raw = clamp(dot(px.xyz, vec3(0.299, 0.587, 0.114)), 0.0, 1.0)
+        let fw = clamp(abs(dFdx(raw)) + abs(dFdy(raw)), 0.04, 0.5)
+        let cut = smoothstep(0.5 - fw, 0.5 + fw, raw)
+        let foot = max((abs(dFdx(ua)) + abs(dFdy(ua))) * 2048.0, (abs(dFdx(fy)) + abs(dFdy(fy))) * 256.0)
+        let ink = mix(mix(cut, raw, smoothstep(0.8, 2.5, foot)), 0.18, smoothstep(10.0, 36.0, foot))
+        // The faces alternate round the bar: front and back white with black
+        // type, the two sides red with white type. The caps plain grey.
+        let side = wrap(min(floor(self.luv.x * 4.0), 3.0), 2.0)
+        let paper = mix(self.col_a.xyz * 0.96, self.col_c.xyz, side)
+        let type_c = mix(self.col_bg.xyz, self.col_a.xyz, side)
+        let mut rgb1 = mix(paper, type_c, ink)
+        if v < 0.25 || v > 0.75 {
+            rgb1 = self.col_a.xyz * 0.7
+        }
+        // A flat face normal from the pixel's neighbours, turned to the eye;
+        // a high key from the upper left, a little fill; a bar in its swing
+        // catches a little more light.
+        let dx = dFdx(self.wpos)
+        let dy = dFdy(self.wpos)
+        let mut nn = normalize(cross(dx, dy))
+        let vd = self.vd()
+        if dot(nn, vd) < 0.0 {
+            nn = 0.0 - nn
+        }
+        let key = max(dot(nn, normalize(vec3(-0.55, 0.45, 0.7))), 0.0)
+        let facing = clamp(dot(nn, vd), 0.0, 1.0)
+        let glow = smoothstep(0.6, 1.0, tr.y)
+        let lit = min(0.62 + 0.34 * key + 0.16 * facing + 0.12 * glow, 1.1)
+        let rgb = rgb1 * lit * (1.0 + 0.05 * self.pulse * self.beat_amt())
+        // The far side of the tower a little darker (from the kit's own
+        // eye: a deck's view gizmo pulling the camera back does not dim it).
+        let d = length(self.kit_eye() - self.wpos)
+        return vec4(rgb * exp(0.0 - max(d - 24.0, 0.0) * 0.07), 1.0)
+    }
+    // ---- CARD CASCADE (vertex stage) ----
+    // The card's width for a frame of aspect asp: 6 up to 5:4, then
+    // growing with the frame to 9.
+    card_w_v: fn(asp: float) -> float {
+        return 6.0 * clamp(asp / 1.25, 1.0, 1.5)
+    }
+    // An eased step: the cubic from (0, 0) to (1, 1) through the handles
+    // (a, 0) and (b, 1), its height at x.
+    ease_v: fn(x: float, a: float, b: float) -> float {
+        let mut lo = 0.0
+        let mut hi = 1.0
+        for j in 0..18 {
+            let t = (lo + hi) * 0.5
+            let u = 1.0 - t
+            let bx = 3.0 * u * u * t * a + 3.0 * u * t * t * b + t * t * t
+            let below = step(bx, x)
+            lo = mix(lo, t, below)
+            hi = mix(t, hi, below)
+        }
+        let t = (lo + hi) * 0.5
+        let u = 1.0 - t
+        return 3.0 * u * t * t + t * t * t
+    }
+    // The turn's period in beats (PACE: 8, 4, 2).
+    period_v: fn() -> float {
+        let n = floor(clamp(self.p_c.y, 0.0, 1.0) * 2.99)
+        return 8.0 / pow(2.0, n)
+    }
+    // Card i's turns so far, eased: whole turns plus the current one's
+    // progress. The twist of turn k runs down the stack (k even) or up it
+    // (k odd); STAGGER spreads the cards' starts over up to 40 % of the
+    // period, each turn taking 58 %. Below full BEAT the cascade starts off
+    // the beat and spreads over half the period, each card turning on a
+    // soft ease in 28 % of it, so a few cards turn at a time, none lands on
+    // the beat, and the rest stand flat and read.
+    turns_v: fn(i: float) -> float {
+        let ba = clamp(self.beat_amt(), 0.0, 1.0)
+        if ba < 1.0 {
+            return self.turns_calm_v(i, ba)
+        }
+        // (Full BEAT: the sums untouched, to the last bit.)
+        let per = self.period_v()
+        let b = max(self.beat, 0.0)
+        let k = floor(b / per)
+        let odd = k - 2.0 * floor(k / 2.0)
+        let ord = mix(i, 11.0 - i, odd)
+        let spread = clamp(self.p.y, 0.0, 1.0) * 0.8 * per / 11.0
+        let x = clamp((b - k * per - ord * spread) / (0.58 * per), 0.0, 1.0)
+        return k + self.ease_v(x, 0.82, 0.18)
+    }
+    turns_calm_v: fn(i: float, ba: float) -> float {
+        let calm = 1.0 - ba
+        let per = self.period_v()
+        let b = max(self.beat, 0.0) - 0.08 * per * calm
+        let k = floor(b / per)
+        let odd = k - 2.0 * floor(k / 2.0)
+        let ord = mix(i, 11.0 - i, odd)
+        let spread = clamp(self.p.y, 0.0, 1.0) * 0.8 * per / 11.0 * ba + 0.5 * per / 11.0 * calm
+        let x = clamp((b - k * per - ord * spread) / (0.58 * per * ba + 0.28 * per * calm), 0.0, 1.0)
+        return k + self.ease_v(x, 0.82, 0.18) * ba + smoothstep(0.0, 1.0, x) * calm
+    }
+    cc_surface: fn(uv: vec2) -> vec3 {
+        let i = floor(self.attr.x + 0.5)
+        // The card: 6 wide (wider in a wide frame), 1 high, 0.62 thick
+        // (x right, y up, z out).
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let cw = self.card_w_v(asp)
+        let ch = 1.0
+        let cd = 0.62
+        let u = uv.x - floor(uv.x)
+        let v = clamp(uv.y, 0.0, 1.0)
+        let f = floor(u * 4.0)
+        let s = u * 4.0 - f
+        // Round the card: front (x left to right), right edge, back
+        // (right to left), left edge.
+        let mut px = (s - 0.5) * cw
+        let mut pz = cd * 0.5
+        if f > 0.5 {
+            px = cw * 0.5
+            pz = (0.5 - s) * cd
+        }
+        if f > 1.5 {
+            px = (0.5 - s) * cw
+            pz = 0.0 - cd * 0.5
+        }
+        if f > 2.5 {
+            px = 0.0 - cw * 0.5
+            pz = (s - 0.5) * cd
+        }
+        // Down: the top cap (in from the centre), the sides, the bottom cap.
+        let rim = clamp(v * 4.0, 0.0, 1.0) * clamp((1.0 - v) * 4.0, 0.0, 1.0)
+        let py = (0.5 - clamp((v - 0.25) * 2.0, 0.0, 1.0)) * ch
+        px = px * rim
+        pz = pz * rim
+        // The turn about the upright, the front moving left.
+        let th = 3.1415927 * self.turns_v(i)
+        let rx = px * cos(th) - pz * sin(th)
+        let rz = px * sin(th) + pz * cos(th)
+        // Its place: one column of twelve, in every frame.
+        let pitch = 1.1
+        let q = vec3(rx, py - (i - 5.5) * pitch, rz)
+        let bw = cw + 1.4
+        let bh = 12.0 * pitch + 1.6
+        // The sway: a slow turn and nod of the whole stack.
+        let sw = clamp(self.p.z, 0.0, 1.0)
+        let a = self.beat * 6.2831853 / 16.0
+        let yaw = sw * 0.42 * sin(a)
+        let nod = sw * 0.16 * sin(a * 0.5 + 1.1)
+        let x1 = q.x * cos(yaw) + q.z * sin(yaw)
+        let z1 = q.z * cos(yaw) - q.x * sin(yaw)
+        let y2 = q.y * cos(nod) - z1 * sin(nod)
+        let z2 = q.y * sin(nod) + z1 * cos(nod)
+        // Fit whole: the eye sees 17.07 tall at the stack (fov 52, 17.5
+        // away). Upright, the top card's end may turn half a card nearer the
+        // eye (and the nod lifts it), so the height fit allows for that
+        // nearness: s * yh * 17.5 / (17.5 - zh * s) stays within 47 %.
+        let zh = cw * 0.5 + 0.31
+        let yh = 6.6 + 0.16 * zh
+        let hh = 17.07 * 0.47
+        let fit = min(hh * 17.5 / (yh * 17.5 + hh * zh), 17.07 * asp * 0.86 / bw)
+        return vec3(x1, y2, z2) * fit
+    }
+    // ---- CARD CASCADE (pixel stage) ----
+    card_w_p: fn(asp: float) -> float {
+        return 6.0 * clamp(asp / 1.25, 1.0, 1.5)
+    }
+    period_p: fn() -> float {
+        let n = floor(clamp(self.p_c.y, 0.0, 1.0) * 2.99)
+        return 8.0 / pow(2.0, n)
+    }
+    // Card i's turns, linear (only where they pass whole numbers counts:
+    // the eased and the linear count cross them together).
+    turns_p: fn(i: float, beat: float) -> float {
+        let ba = clamp(self.beat_amt(), 0.0, 1.0)
+        let calm = 1.0 - ba
+        let per = self.period_p()
+        let b = max(beat, 0.0) - 0.08 * per * calm
+        let k = floor(b / per)
+        let odd = k - 2.0 * floor(k / 2.0)
+        let ord = mix(i, 11.0 - i, odd)
+        let spread = clamp(self.p.y, 0.0, 1.0) * 0.8 * per / 11.0 * ba + 0.5 * per / 11.0 * calm
+        let x = clamp((b - k * per - ord * spread) / (0.58 * per * ba + 0.28 * per * calm), 0.0, 1.0)
+        return k + x
+    }
+    // Word w's ink at (fx, fy) on a card face (fractions of the face from
+    // its centre, x right, y up; cw the card's width: a wider card shows
+    // more of the row, so the word keeps its proportions).
+    word_ink: fn(w: float, fx: float, fy: float, cw: float) -> float {
+        let pu = vec2(0.5 + fx * 0.75 * cw / 6.0, (w + 0.5 - fy) / 8.0)
+        let inside = step(abs(fx), 0.5) * step(abs(fy), 0.5)
+        return self.ink(vec2(clamp(pu.x, 0.0, 1.0), clamp(pu.y, 0.0, 1.0))) * inside
+    }
+    cc_look: fn() -> vec4 {
+        let i = floor(self.attr.x + 0.5)
+        let u = self.luv.x
+        let v = self.luv.y
+        // The face's own normal, turned to the eye, and a soft key light.
+        let dn = cross(dFdx(self.wpos), dFdy(self.wpos))
+        let mut nn = dn / max(length(dn), 0.0000001)
+        let vd = self.vd()
+        if dot(nn, vd) < 0.0 {
+            nn = 0.0 - nn
+        }
+        let lit = max(dot(nn, normalize(vec3(-0.45, 0.5, 0.74))), 0.0)
+        let cap = step(v, 0.25) + step(0.75, v)
+        let f = floor(u * 4.0)
+        let s = u * 4.0 - f
+        let fy = 0.5 - (v - 0.25) * 2.0
+        let edge = step(0.5, f) * (1.0 - step(1.5, f)) + step(2.5, f)
+        if cap > 0.5 || edge > 0.5 {
+            // The grey edges and caps.
+            let g = self.col_b.xyz * (0.62 + 0.55 * lit)
+            return vec4(g, 1.0)
+        }
+        // A face: which one, and the word it carries now.
+        let words = clamp(self.k_text.w, 1.0, 8.0)
+        let r = self.turns_p(i, self.beat)
+        let back = step(1.5, f)
+        let mut n = 2.0 * floor(r * 0.5 + 0.5)
+        if back > 0.5 {
+            n = 2.0 * floor(r * 0.5) + 1.0
+        }
+        // Counted from the turn the text arrived in, the same for every
+        // card, so a new text starts on its first word: arriving as a turn
+        // begins, on the faces showing; later, on the faces that turn in.
+        let b0 = max(self.beat - max(self.time - self.k_view.z, 0.0) * self.bpm / 60.0, 0.0)
+        let kf = (b0 - 0.08 * self.period_p() * (1.0 - clamp(self.beat_amt(), 0.0, 1.0))) / self.period_p()
+        let n0 = floor(kf) + step(0.1, kf - floor(kf))
+        let m = n - n0
+        let w = m - words * floor(m / words)
+        let fx = s - 0.5
+        let cw = self.card_w_p(self.k_view.x / max(self.k_view.y, 1.0))
+        let ink = self.word_ink(w, fx, fy, cw)
+        // White face, black word; red face, white word.
+        let plate = self.col_a.xyz.mix(self.col_c.xyz, back)
+        let typec = self.col_bg.xyz.mix(self.col_a.xyz, back)
+        let mut rgb = plate.mix(typec, ink)
+        // The white face's small red arrow at its left end, pointing left.
+        let ax = (fx + 0.5) * cw - 0.2
+        let ay = fy
+        let fa = self.fwidth(ax) * 1.2
+        let tri = smoothstep(0.0, fa, ax * 0.62 - abs(ay)) * smoothstep(0.0, fa, 0.26 - ax)
+        rgb = rgb.mix(self.col_c.xyz, tri * (1.0 - back))
+        return vec4(rgb * (0.8 + 0.24 * lit), 1.0)
+    }
+    // ---- BEND FLIP (vertex stage) ----
+    // The turn's curve over 0..1 (0..1, half way at 0.5): a slow start
+    // (fourth power), the fastest at the middle, and a landing that runs a
+    // few per cent past and settles back.
+    fl_v: fn(u: float) -> float {
+        let x = clamp(u, 0.0, 1.0)
+        if x < 0.5 {
+            let a = 2.0 * x
+            return 0.5 * a * a * a * a
+        }
+        let w = 2.0 * x - 2.0
+        return 0.5 + 0.5 * (1.0 + 2.0 * w * w * w + w * w)
+    }
+    // The turn across a phrase boundary at u (0..1, edge-on at 0.5) for a
+    // row at a (-1 bottom .. 1 top): the top runs ahead going out and
+    // behind coming in, straight through the edge-on moment.
+    fb_v: fn(u: float, a: float) -> float {
+        let x = clamp(u, 0.0, 1.0)
+        let tw = 0.1 + 0.9 * clamp(self.p.w, 0.0, 1.0)
+        return self.fl_v(x) + tw * 0.3 * a * sin(6.2831853 * x) * sin(3.1415927 * x)
+    }
+    // Whether the middle turn of phrase k is the turn and a half.
+    whip_v: fn(k: float) -> float {
+        let wp = clamp(self.p_c.w, 0.0, 1.0)
+        let odd = k - 2.0 * floor(k / 2.0)
+        return max(step(0.34, wp) * odd, step(0.84, wp))
+    }
+    // Row a's turn in half turns at beat b, the text in for s beats.
+    hrow_v: fn(b: float, s: float, a: float) -> float {
+        let k = floor(b / 8.0 + 0.0001)
+        let p = b - k * 8.0
+        let q = min(p, s)
+        let tb = 1.3
+        // IN: from edge-on, from the phrase's start or the text's arrival;
+        // never a frame on the edge-on hairline: a text that has just come
+        // opens part turned in, and a phrase's turn skips the last few
+        // degrees either side of edge-on (a cut through the hairline), each
+        // settling back onto the turn (a third of a beat either side of a
+        // phrase's turn, under a beat after a new text).
+        let arr = step(s, p + 0.0001)
+        let xi = 0.5 + 0.5 * q / tb
+        let dj = mix(0.035, 0.076, arr)
+        let h_in = self.fb_v(xi + dj * (1.0 - smoothstep(0.5, 0.5 + 4.0 * dj, xi)), a)
+        // THE MIDDLE TURN round beat four, one end leading (the ends swap
+        // each phrase), unless the text came too late in the phrase.
+        let on = max(step(p, s), step(p - s, tb))
+        let wh = self.whip_v(k)
+        let d = mix(2.8, 3.6, wh)
+        let lead = 1.0 - 2.0 * (k - 2.0 * floor(k / 2.0))
+        let lag = (0.08 + 0.42 * clamp(self.p.w, 0.0, 1.0)) * a * lead
+        let um = (p - (4.0 - d * 0.5) + lag) / d
+        let h_mid = on * (1.0 + 2.0 * wh) * self.fl_v(um)
+        // OUT: to edge-on at the phrase's end.
+        let uo = clamp(0.5 * (p - (8.0 - tb)) / tb, 0.0, 0.5)
+        let h_out = self.fb_v(uo - 0.035 * smoothstep(0.36, 0.5, uo), a)
+        return h_in + h_mid + h_out
+    }
+    bf_surface: fn(uv: vec2) -> vec3 {
+        let a = (uv.y - 0.5) * 2.0
+        let x = (uv.x - 0.5) * 2.0
+        let s = max(self.time - self.k_view.z, 0.0) * self.bpm / 60.0
+        let eps = 0.04
+        // Below full BEAT the phrase (and the drift with it) runs a little
+        // ahead of the beat, so the edge-on swap and the turns fall off the
+        // downbeat.
+        let bb = self.beat + 0.4 * (1.0 - clamp(self.beat_amt(), 0.0, 1.0))
+        let h = self.hrow_v(bb, s, a)
+        let h0 = self.hrow_v(bb - eps, s - eps, a)
+        let mut dh = h - h0
+        dh = dh - 2.0 * floor(dh * 0.5 + 0.5)
+        let vel = dh / eps
+        // THE CURL: the sheet bends across the axle, deeper the faster
+        // this row turns, its edges trailing.
+        let bend = 0.15 + 1.25 * clamp(self.p_c.z, 0.0, 1.0)
+        // (Straight at the edge-on moment of a phrase's turn, which the
+        // turn cuts past, so the text changes out of sight.)
+        let kb = floor(bb / 8.0 + 0.0001)
+        let pb = bb - kb * 8.0
+        let edge_on = smoothstep(0.0, 0.55, min(min(pb, s), 8.0 - pb))
+        let phi = bend * vel / (1.0 + 0.3 * abs(vel)) * 0.55 * edge_on
+        let mut px = x
+        let mut pz = 0.0 - phi * x * x * 0.5
+        if abs(phi) > 0.002 {
+            px = sin(phi * x) / phi
+            pz = 0.0 - (1.0 - cos(phi * x)) / phi
+        }
+        // The row's turn about the upright (the front moving left).
+        let th = 3.1415927 * h
+        let rx = px * cos(th) - pz * sin(th)
+        let rz = px * sin(th) + pz * cos(th)
+        let ry = a
+        // The lean and the drift.
+        let sw = clamp(self.p.z, 0.0, 1.0)
+        let t = bb * 6.2831853 / 16.0
+        let yaw = sw * 0.16 * sin(t)
+        let nod = 0.06 + sw * 0.1 * sin(t * 0.5 + 0.7)
+        let x1 = rx * cos(yaw) + rz * sin(yaw)
+        let z1 = rz * cos(yaw) - rx * sin(yaw)
+        let y2 = ry * cos(nod) - z1 * sin(nod)
+        let z2 = ry * sin(nod) + z1 * cos(nod)
+        // Whole in the frame's shorter side.
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let fit = min(1.0, asp * 1.4)
+        return vec3(x1, y2, z2) * fit
+    }
+    // ---- BEND FLIP (pixel stage) ----
+    fl_p: fn(u: float) -> float {
+        let x = clamp(u, 0.0, 1.0)
+        if x < 0.5 {
+            let a = 2.0 * x
+            return 0.5 * a * a * a * a
+        }
+        let w = 2.0 * x - 2.0
+        return 0.5 + 0.5 * (1.0 + 2.0 * w * w * w + w * w)
+    }
+    whip_p: fn(k: float) -> float {
+        let wp = clamp(self.p_c.w, 0.0, 1.0)
+        let odd = k - 2.0 * floor(k / 2.0)
+        return max(step(0.34, wp) * odd, step(0.84, wp))
+    }
+    // Row a's middle turn: 1 once it has (all but) landed, else 0.
+    landed_p: fn(b: float, s: float, a: float) -> float {
+        let k = floor(b / 8.0 + 0.0001)
+        let p = b - k * 8.0
+        let tb = 1.3
+        let on = max(step(p, s), step(p - s, tb))
+        let wh = self.whip_p(k)
+        let d = mix(2.8, 3.6, wh)
+        let lead = 1.0 - 2.0 * (k - 2.0 * floor(k / 2.0))
+        let lag = (0.08 + 0.42 * clamp(self.p.w, 0.0, 1.0)) * a * lead
+        let um = (p - (4.0 - d * 0.5) + lag) / d
+        return on * step(0.92, um)
+    }
+    bf_look: fn() -> vec4 {
+        let vd = self.vd()
+        let ng = self.nrm / max(length(self.nrm), 0.000001)
+        // The side the eye sees: front (+z) the red side, back the white.
+        let red = step(0.0, dot(ng, vd))
+        let nf = ng * (red * 2.0 - 1.0)
+        let a = (self.luv.y - 0.5) * 2.0
+        let fy = self.luv.y - 0.5
+        let fx = mix(0.5 - self.luv.x, self.luv.x - 0.5, red)
+        // Its word: two a phrase from the text's arrival, the white side
+        // taking the next pair's first once the middle turn has hidden it.
+        let b = self.beat + 0.4 * (1.0 - clamp(self.beat_amt(), 0.0, 1.0))
+        let s = max(self.time - self.k_view.z, 0.0) * self.bpm / 60.0
+        let k = floor(b / 8.0 + 0.0001)
+        let ka = floor((b - s) / 8.0 + 0.0001)
+        let n = clamp(self.k_text.w, 1.0, 8.0)
+        let jr = self.landed_p(b, s, a)
+        let m = 2.0 * (k - ka) + mix(2.0 * jr, 1.0, red)
+        let w = m - n * floor(m / n + 0.00001)
+        let cc = w - 4.0 * floor(w / 4.0)
+        let cr = floor(w / 4.0)
+        let pu = vec2((cc + 0.5 + clamp(fx, -0.499, 0.499)) / 4.0, (cr + 0.5 - clamp(fy, -0.499, 0.499)) / 2.0)
+        let ink = self.ink(pu)
+        let plate = self.col_a.xyz.mix(self.col_c.xyz, red)
+        let typec = self.col_bg.xyz.mix(self.col_a.xyz, red)
+        let mut rgb = plate.mix(typec, ink)
+        // The inset rule: red on the white side, white on the red.
+        let d = 0.455 - max(abs(fx), abs(fy))
+        let fw = self.fwidth(d) * 0.9 + 0.00001
+        let rule = smoothstep(0.0 - fw, 0.0, d + 0.0035) * (1.0 - smoothstep(0.0, fw, d - 0.0035))
+        let rule_c = self.col_c.xyz.mix(self.col_a.xyz, red)
+        rgb = rgb.mix(rule_c, rule * mix(1.0, 0.8, red))
+        // A small arrow under the rule's top right corner of the white
+        // side, pointing left (the way the face turns).
+        let ax = (0.405 - fx) / 0.05
+        let ay = (fy - 0.405) / 0.05
+        let fa = self.fwidth(ax) + 0.0001
+        let tri = smoothstep(0.0 - fa, fa, 1.0 - ax - abs(ay) * 1.7) * smoothstep(0.0 - fa, fa, ax)
+        rgb = rgb.mix(self.col_c.xyz, tri * (1.0 - red))
+        // A key light up and to the left (its falloff gives the sheet a
+        // gradient), a soft sheen, and the side going dim as it turns away.
+        let lp = vec3(-2.6, 2.4, 4.2)
+        let ld = normalize(lp - self.wpos)
+        let dif = max(dot(nf, ld), 0.0)
+        let hv = normalize(ld + vd)
+        let spec = pow(max(dot(nf, hv), 0.0), 28.0)
+        let fall = 1.0 / (1.0 + 0.045 * dot(lp - self.wpos, lp - self.wpos))
+        let face = clamp(dot(nf, vd), 0.0, 1.0)
+        let lit = (0.55 + 1.2 * dif * fall) * mix(0.5, 1.0, sqrt(face))
+        rgb = rgb * lit + vec3(1.0, 1.0, 1.0) * spec * 0.22
+        return vec4(rgb, 1.0)
+    }
+    // ---- HINGE FLAP ----
+    // ---- the clock (vertex stage; the pixel stage has its own copies) ----
+    // A ripple every two, one or half a beat (PACE).
+    hf_per_v: fn() -> float {
+        return 2.0 / pow(2.0, floor(clamp(self.pace(), 0.0, 1.0) * 2.99))
+    }
+    // Beats from the tip to the slap (SPEED).
+    hf_df_v: fn(per: float) -> float {
+        return min(per * mix(1.7, 0.75, clamp(self.speed(), 0.0, 1.0)), 1.85)
+    }
+    // The slap's rebound (radians) v of the way through it.
+    hf_bounce_v: fn(v: float) -> float {
+        let x1 = clamp(v / 0.58, 0.0, 1.0)
+        let x2 = clamp((v - 0.58) / 0.42, 0.0, 1.0)
+        return 0.16 * sin(x1 * 3.1415927) + 0.045 * sin(x2 * 3.1415927)
+    }
+    // A bar in cell `col` of flag row `fr`: 1 or 0.
+    hf_bar_v: fn(fr: float, col: float) -> float {
+        let a = self.k_pic.y / max(self.k_pic.x, 1.0)
+        let px = self.pic_tex.sample_nearest(vec2((col + 0.5) * 0.0705469 * a, 0.875 + (fr + 0.5) * 0.0096154), 0.0)
+        return step(0.5, px.x)
+    }
+    // Card m (0..4) of a deck whose turns run `dly` beats late: its turn
+    // about the axle (radians, 0 standing up, pi hanging; the top tips toward
+    // the eye). Turn k (landing on beat k * per) is made by card k mod 5: the
+    // tip and the fall, the slap and its rebound; it hangs in front until
+    // the next card lands on it, then, out of sight, swings on round under
+    // the axle and up to the back of the deck. Cards at rest fan a hair
+    // apart (the next to fall upright in front, the last to land in front
+    // below), and the standing ones nod with each slap. A new text: every
+    // card opens from `te` (pointing at the eye) in a few frames, in reading
+    // order. Below full BEAT each letter keeps its own time instead of the
+    // reading-order ripple landing on the beat: its own share of the ripple
+    // (`sc`, spread evenly over the board in a scattered order) and its own
+    // longer cycle, half again the ripple's, give or take a fifth (`dl`), so
+    // the letters drift through the beat and most stand still; the fall is
+    // a short soft ease, and the slap's rebound and the nod fade out.
+    hf_ang_v: fn(m: float, dly: float, te: float, sc: float, dl: float) -> float {
+        let ba = clamp(self.beat_amt(), 0.0, 1.0)
+        let calm = 1.0 - ba
+        let pb = self.hf_per_v()
+        let per = pb * (1.0 + (0.5 + dl) * calm)
+        let df = self.hf_df_v(per) * ba + 0.45 * pb * calm
+        let db = min(0.42, 0.8 * per)
+        let dr = clamp(3.0 * per - df - 0.5 * db - 0.1, 0.15, per)
+        let eps = 0.0087
+        let t = self.beat - (dly * ba + sc * per * calm)
+        let kf = floor((t + df) / per)
+        let dm = kf - m
+        let k = kf - (dm - 5.0 * floor(dm / 5.0))
+        let ts = t - (k * per - df)
+        let q = clamp(k + 4.0 - (t + df) / per, 0.0, 4.0)
+        let mut th = 6.2831853 - eps * q
+        if ts < df {
+            // Slow over the balance point, then faster and faster.
+            let u = ts / df
+            th = 3.1415927 * u * u * (0.5 + 0.5 * u) * ba + 3.1415927 * u * u * (3.0 - 2.0 * u) * calm
+        } else {
+            let r0t = df + per + 0.5 * db
+            if ts < r0t {
+                th = 3.1415927 - self.hf_bounce_v((ts - df) / db) * ba + eps * clamp((ts - df) / per, 0.0, 1.0)
+            } else {
+                let x = clamp((ts - r0t) / dr, 0.0, 1.0)
+                th = mix(3.1415927 + eps, 6.2831853 - eps * q, x * x * (3.0 - 2.0 * x))
+            }
+        }
+        if th > 4.712389 {
+            th = th - 6.2831853
+        }
+        let land = t - per * floor(t / per)
+        th = th + 0.5 * self.hf_bounce_v(land / db) * (1.0 - smoothstep(0.3, 0.9, abs(th))) * ba
+        if self.hf_bar_v(12.0, 0.0) > 0.5 {
+            let si = max(self.time - self.k_view.z, 0.0) * self.bpm / 60.0 - dly * 0.25
+            let xo = clamp(si / 0.35, 0.0, 1.0) - 1.0
+            th = mix(te, th, 1.0 + 2.4 * xo * xo * xo + 1.4 * xo * xo)
+        }
+        return th
+    }
+    // ---- the board (vertex stage) ----
+    // (lines, widest line, scale, 0). Cards 1.2 wide at a 1.32 pitch, one
+    // unit from the axle up or down; a line's axles 2.35 apart, all in one
+    // plane. The board (a card falling toward the eye included) within 86 %
+    // of the frame's height (seen from a third of a radian up) and 90 % of
+    // its width (a card pointing at the eye spreads by 10 / (10 - scale)).
+    hf_board_v: fn(vr: float, asp: float) -> vec4 {
+        let mut rows = 0.0
+        for q1 in 0..4 {
+            rows = rows + self.hf_bar_v(8.0 + vr, float(q1))
+        }
+        rows = max(rows, 1.0)
+        let mut wide = 1.0
+        for q2 in 0..12 {
+            wide = max(wide, (float(q2) + 1.0) * self.hf_bar_v(10.0 + vr, float(q2)))
+        }
+        let half = rows + (rows - 1.0) * 0.175
+        let hp = half * 0.9427546 + 0.3 * 0.3334871
+        let hh = 2.493280
+        let fh = 0.86 * hh / hp
+        let w = wide * 1.32 - 0.12 + 0.4
+        let bw = 0.9 * hh * asp
+        let fw = 10.0 * bw / (5.0 * w + bw)
+        return vec4(rows, wide, min(fh, fw), 0.0)
+    }
+    // Copies 0..239: card m (0..4) of the cell in line r (0..3), column c
+    // (0..11) as copy 48 m + 12 r + c; 240..243: the axle of line 0..3.
+    hf_surface: fn(uv: vec2) -> vec3 {
+        let idx = floor(self.attr.x + 0.5)
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let vr = 1.0 - step(1.2, asp)
+        let bd = self.hf_board_v(vr, asp)
+        let rows = bd.x
+        let fit = bd.z
+        // Along the card or rod (v): the left end, the length, the right end.
+        let v = clamp(uv.y, 0.0, 1.0)
+        let rim = clamp(v * 4.0, 0.0, 1.0) * clamp((1.0 - v) * 4.0, 0.0, 1.0)
+        let xx = clamp((v - 0.25) * 2.0, 0.0, 1.0) - 0.5
+        let cell = idx - 48.0 * floor(idx / 48.0)
+        let r = if idx > 239.5 { idx - 240.0 } else { floor(cell / 12.0) }
+        let yr = ((rows - 1.0) * 0.5 - r) * 2.35
+        // This line's first and last letters.
+        let mut first = 12.0
+        let mut last = -1.0
+        for qs in 0..12 {
+            let b = self.hf_bar_v(4.0 * vr + r, float(qs))
+            first = mix(first, min(first, float(qs)), b)
+            last = mix(last, max(last, float(qs)), b)
+        }
+        if idx > 239.5 {
+            // THE AXLE: a red rod through the line's split, a little longer.
+            let len = (last - first + 1.0) * 1.32 - 0.12 + 0.4
+            let a = uv.x * 6.2831853
+            let rad = 0.01
+            let livea = step(r, rows - 0.5) * step(first, last)
+            return vec3(xx * len, yr + rad * cos(a) * rim, rad * sin(a) * rim) * fit * livea
+        }
+        let m = floor(idx / 48.0)
+        let c = cell - r * 12.0
+        let occ = self.hf_bar_v(4.0 * vr + r, c)
+        let xc = (c - (first + last) * 0.5) * 1.32
+        let te = atan2(self.k_share.y, self.k_share.x - yr * fit)
+        let th = self.hf_ang_v(m, (r * 5.0 + c) * 0.055, te, fract((r * 12.0 + c) * 0.618034 + 0.13), (fract((r * 12.0 + c) * 0.754878 + 0.31) - 0.5) * 0.4)
+        // Round the card's section (u): the front from the foot out, the free
+        // edge, the back from the edge in, the foot. One unit from the axle
+        // (the type area from r0 out), 1.2 wide, 0.07 thick.
+        let r0 = 0.07
+        let hp = 1.0 - r0
+        let t = 0.07
+        let f = min(floor(uv.x * 4.0 + 0.0001), 3.0)
+        let q = clamp(uv.x * 4.0 - f, 0.0, 1.0)
+        let mut py = r0 + q * hp
+        let mut pz = t * 0.5
+        if f > 0.5 {
+            py = 1.0
+            pz = t * 0.5 - q * t
+        }
+        if f > 1.5 {
+            py = 1.0 - q * hp
+            pz = 0.0 - t * 0.5
+        }
+        if f > 2.5 {
+            py = r0
+            pz = q * t - t * 0.5
+        }
+        let cy = r0 + hp * 0.5
+        py = cy + (py - cy) * rim
+        pz = pz * rim
+        let ct = cos(th)
+        let st = sin(th)
+        // Empty cells and unused lines fold away.
+        let live = occ * step(r, rows - 0.5)
+        return vec3(xc + xx * 1.2, yr + py * ct - pz * st, py * st + pz * ct) * fit * live
+    }
+    // ---- the clock (pixel stage) ----
+    hf_per_p: fn() -> float {
+        return 2.0 / pow(2.0, floor(clamp(self.pace(), 0.0, 1.0) * 2.99))
+    }
+    hf_df_p: fn(per: float) -> float {
+        return min(per * mix(1.7, 0.75, clamp(self.speed(), 0.0, 1.0)), 1.85)
+    }
+    hf_bounce_p: fn(v: float) -> float {
+        let x1 = clamp(v / 0.58, 0.0, 1.0)
+        let x2 = clamp((v - 0.58) / 0.42, 0.0, 1.0)
+        return 0.16 * sin(x1 * 3.1415927) + 0.045 * sin(x2 * 3.1415927)
+    }
+    hf_ang_p: fn(m: float, dly: float, te: float, fresh: float, sc: float, dl: float) -> float {
+        let ba = clamp(self.beat_amt(), 0.0, 1.0)
+        let calm = 1.0 - ba
+        let pb = self.hf_per_p()
+        let per = pb * (1.0 + (0.5 + dl) * calm)
+        let df = self.hf_df_p(per) * ba + 0.45 * pb * calm
+        let db = min(0.42, 0.8 * per)
+        let dr = clamp(3.0 * per - df - 0.5 * db - 0.1, 0.15, per)
+        let eps = 0.0087
+        let t = self.beat - (dly * ba + sc * per * calm)
+        let kf = floor((t + df) / per)
+        let dm = kf - m
+        let k = kf - (dm - 5.0 * floor(dm / 5.0))
+        let ts = t - (k * per - df)
+        let q = clamp(k + 4.0 - (t + df) / per, 0.0, 4.0)
+        let mut th = 6.2831853 - eps * q
+        if ts < df {
+            let u = ts / df
+            th = 3.1415927 * u * u * (0.5 + 0.5 * u) * ba + 3.1415927 * u * u * (3.0 - 2.0 * u) * calm
+        } else {
+            let r0t = df + per + 0.5 * db
+            if ts < r0t {
+                th = 3.1415927 - self.hf_bounce_p((ts - df) / db) * ba + eps * clamp((ts - df) / per, 0.0, 1.0)
+            } else {
+                let x = clamp((ts - r0t) / dr, 0.0, 1.0)
+                th = mix(3.1415927 + eps, 6.2831853 - eps * q, x * x * (3.0 - 2.0 * x))
+            }
+        }
+        if th > 4.712389 {
+            th = th - 6.2831853
+        }
+        let land = t - per * floor(t / per)
+        th = th + 0.5 * self.hf_bounce_p(land / db) * (1.0 - smoothstep(0.3, 0.9, abs(th))) * ba
+        if fresh > 0.5 {
+            let si = max(self.time - self.k_view.z, 0.0) * self.bpm / 60.0 - dly * 0.25
+            let xo = clamp(si / 0.35, 0.0, 1.0) - 1.0
+            th = mix(te, th, 1.0 + 2.4 * xo * xo * xo + 1.4 * xo * xo)
+        }
+        return th
+    }
+    // ---- the look ----
+    hf_look: fn() -> vec4 {
+        // Everything with a screen derivative first, in uniform flow: the
+        // face's own normal, the face coordinates, the ink.
+        let dn = cross(dFdx(self.wpos), dFdy(self.wpos))
+        let mut nn = dn / max(length(dn), 0.0000001)
+        let vd = self.vd()
+        if dot(nn, vd) < 0.0 {
+            nn = 0.0 - nn
+        }
+        let idx = floor(self.attr.x + 0.5)
+        let m = floor(idx / 48.0)
+        let cell = idx - 48.0 * m
+        let r = floor(cell / 12.0)
+        let c = cell - r * 12.0
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let vr = 1.0 - step(1.2, asp)
+        let u = self.luv.x
+        let v = self.luv.y
+        let f = min(floor(u * 4.0), 3.0)
+        let q = clamp(u * 4.0 - f, 0.0, 1.0)
+        let back = step(1.5, f) * (1.0 - step(2.5, f))
+        // Across the card (0 left .. 1 right) and down it from the free edge
+        // (0) to the foot (1). The front carries the letter's top half; the
+        // back its bottom half, upright once the card hangs.
+        let fx = clamp((v - 0.25) * 2.0, 0.0, 1.0)
+        let sy = clamp(mix(1.0 - q, q, back), 0.002, 0.998)
+        let hv = mix(0.5 * sy, 1.0 - 0.5 * sy, back)
+        let a = self.k_pic.y / max(self.k_pic.x, 1.0)
+        let pu = vec2((min(c, 11.0) + clamp(fx, 0.002, 0.998)) * 0.0705469 * a, (4.0 * vr + r + hv) * 0.109375)
+        let ink = self.ink(pu)
+        let fresh = step(0.5, self.pic_tex.sample_nearest(vec2(0.5 * 0.0705469 * a, 0.875 + 12.5 * 0.0096154), 0.0).x)
+        // The light: a key from the upper left in front, a soft sheen.
+        let kd = normalize(vec3(-0.3, 0.5, 0.81))
+        let key = max(dot(nn, kd), 0.0)
+        let spec = pow(max(dot(nn, normalize(kd + vd)), 0.0), 36.0)
+        if idx > 239.5 {
+            // The axles: red, a highlight along them.
+            let rgb_a = self.col_c.xyz * (0.5 + 0.65 * key) + vec3(1.0, 1.0, 1.0) * spec * 0.3
+            return vec4(rgb_a, 1.0)
+        }
+        // The shade a neighbour throws: the card just in front of a standing
+        // card while it has not yet swung clear, the card coming down on a
+        // hanging one. Deeper toward the axle.
+        let te = atan2(self.k_share.y, self.k_share.x)
+        let dly = (r * 5.0 + c) * 0.055
+        let sc = fract((r * 12.0 + c) * 0.618034 + 0.13)
+        let dl = (fract((r * 12.0 + c) * 0.754878 + 0.31) - 0.5) * 0.4
+        let th = self.hf_ang_p(m, dly, te, fresh, sc, dl)
+        let th_f = self.hf_ang_p(m + 4.0 - 5.0 * floor((m + 4.0) / 5.0), dly, te, fresh, sc, dl)
+        let th_n = self.hf_ang_p(m + 1.0 - 5.0 * floor((m + 1.0) / 5.0), dly, te, fresh, sc, dl)
+        let up = 1.0 - smoothstep(0.05, 0.4, abs(th))
+        let shade_t = (1.0 - smoothstep(0.0, 1.3, th_f)) * step(0.001, th_f) * up
+        let hang = 1.0 - smoothstep(0.1, 0.35, abs(th - 3.1415927))
+        let shade_b = smoothstep(1.9, 3.1, th_n) * step(th_n, 3.0) * hang
+        let deep = 0.45 + 0.55 * sy
+        // White card, black letter, lit from the front (greying as it turns
+        // away), a faint fall-off across the board; the free edge red, the
+        // foot and the ends grey.
+        let lit = (0.2 + 0.86 * key) * (0.94 + 0.06 * fx) * (1.0 - 0.55 * max(shade_t, shade_b) * deep)
+        let mut rgb = self.col_a.xyz.mix(self.col_bg.xyz, ink) * lit + vec3(1.0, 1.0, 1.0) * spec * 0.08
+        if abs(f - 1.0) < 0.5 {
+            rgb = self.col_c.xyz * (0.55 + 0.6 * key)
+        }
+        if abs(f - 3.0) < 0.5 || v < 0.25 || v > 0.75 {
+            rgb = self.col_b.xyz * (0.45 + 0.7 * key)
+        }
+        return vec4(rgb, 1.0)
+    }
+    // ---- BLOCK SPINE ----
+    // GAP for BLOCK SPINE: its own 0.3 at the family's 0.4, 0 and 1 at the
+    // ends.
+    bs_gap: fn() -> float {
+        let x = clamp(self.p_b.y, 0.0, 1.0)
+        if x < 0.4 {
+            return mix(0.0, 0.3, x / 0.4)
+        }
+        return mix(0.3, 1.0, (x - 0.4) / 0.6)
+    }
+    // ---- the frame (vertex stage) ----
+    // (spines, blocks per spine, scale, block pitch): one spine in a tall
+    // frame up to five in a very wide one, spines 3.3 apart (a block is 2
+    // wide, 2 / 3.6 high), the row whole even with every block corner-on,
+    // a face never more than 0.84 of the frame's half height; enough blocks
+    // (an odd number, one at the middle) to run past the top and bottom.
+    bs_frame_v: fn() -> vec4 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let ns = clamp(floor(asp * 1.7 + 0.5), 1.0, 5.0)
+        let hh = 22.0 * 0.249328
+        let sp = 2.0 * hh * asp / (ns + 0.35)
+        let s_h = 2.0 * hh / (12.5 * 0.667) * mix(1.3, 1.0, step(1.5, ns))
+        let s_w = mix(2.0 * hh * asp * 0.88, sp * 0.8, step(1.5, ns)) / 2.83
+        let s = min(s_h, s_w)
+        let gap = mix(0.03, 0.7, clamp(self.bs_gap(), 0.0, 1.0))
+        let pitch = 0.5556 * (1.0 + gap)
+        let nb0 = clamp(ceil(2.0 * hh * 1.1 / (pitch * s)) + 2.0, 5.0, 23.0)
+        let nb = 2.0 * floor(nb0 * 0.5) + 1.0
+        return vec4(ns, nb, s, pitch)
+    }
+    // The spines' spacing (in the scene before the scale): the row spread
+    // evenly over the frame's width.
+    bs_space_v: fn(ns: float, s: float) -> float {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        return 2.0 * 22.0 * 0.249328 * asp / (ns + 0.35) / max(s, 0.001)
+    }
+    // Beats per turn (PACE: 8, 4, 2).
+    bs_per_v: fn() -> float {
+        return 8.0 / pow(2.0, floor(clamp(self.p_c.y, 0.0, 1.0) * 2.99))
+    }
+    // The twist (quarter turns per block) over the eight-beat phrase:
+    // straight at the downbeat, wound deep through the middle.
+    bs_wind_v: fn(b: float) -> float {
+        let u = (b - 8.0 * floor(b / 8.0)) / 8.0
+        let w = smoothstep(0.0, 0.42, u) * (1.0 - smoothstep(0.6, 1.0, u))
+        let deg = mix(6.0, 36.0, clamp(self.p.w, 0.0, 1.0))
+        return w * deg / 90.0
+    }
+    // Block yk (blocks above the middle) of a spine: its quarter turns so
+    // far, the lower blocks ahead.
+    bs_xq_v: fn(yk: float, b: float) -> float {
+        return b * 4.0 / self.bs_per_v() - yk * self.bs_wind_v(b)
+    }
+    // The pulse on the beat: slow through each face-on moment, fast
+    // between (never stopping); BEAT sets how hard it pulses (0: an even
+    // spin at the same speed).
+    bs_ratchet_v: fn(x: float) -> float {
+        return x - 0.5 * sin(6.2831853 * x) / 6.2831853 * clamp(self.beat_amt(), 0.0, 1.0)
+    }
+    bs_surface: fn(uv: vec2) -> vec3 {
+        let fr = self.bs_frame_v()
+        let c = floor(self.attr.x + 0.5)
+        let j = floor(c / 24.0)
+        let i = c - j * 24.0
+        if j > fr.x - 0.5 || i > fr.y - 0.5 {
+            return vec3(0.0, 0.0, -60.0)
+        }
+        // Round the square: front (x left to right), right side, back,
+        // left side; u = 1 back on the first corner.
+        let sd = min(floor(uv.x * 4.0 + 0.0001), 3.0)
+        let t = clamp(uv.x * 4.0 - sd, 0.0, 1.0) * 2.0 - 1.0
+        let mut p = vec2(t, 1.0)
+        if sd > 0.5 {
+            p = vec2(1.0, 0.0 - t)
+        }
+        if sd > 1.5 {
+            p = vec2(0.0 - t, -1.0)
+        }
+        if sd > 2.5 {
+            p = vec2(-1.0, t)
+        }
+        // Down: the top cap (centre out), the sides, the bottom cap.
+        let rim = clamp(min(uv.y, 1.0 - uv.y) * 4.0, 0.0, 1.0)
+        let fy = clamp((uv.y - 0.25) * 2.0, 0.0, 1.0)
+        let pc = p * rim
+        let hb = 0.5556
+        let yk = (fr.y - 1.0) * 0.5 - i
+        let th = 1.5707963 * self.bs_ratchet_v(self.bs_xq_v(yk, self.beat))
+        let ca = cos(th)
+        let sa = sin(th)
+        let x = pc.x * ca - pc.y * sa
+        let z = pc.x * sa + pc.y * ca
+        let xj = (j - (fr.x - 1.0) * 0.5) * self.bs_space_v(fr.x, fr.z)
+        return vec3(xj + x, yk * fr.w + (0.5 - fy) * hb, z) * fr.z
+    }
+    // ---- the frame (pixel stage; the same as above) ----
+    bs_frame_p: fn() -> vec4 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let ns = clamp(floor(asp * 1.7 + 0.5), 1.0, 5.0)
+        let hh = 22.0 * 0.249328
+        let sp = 2.0 * hh * asp / (ns + 0.35)
+        let s_h = 2.0 * hh / (12.5 * 0.667) * mix(1.3, 1.0, step(1.5, ns))
+        let s_w = mix(2.0 * hh * asp * 0.88, sp * 0.8, step(1.5, ns)) / 2.83
+        let s = min(s_h, s_w)
+        let gap = mix(0.03, 0.7, clamp(self.bs_gap(), 0.0, 1.0))
+        let pitch = 0.5556 * (1.0 + gap)
+        let nb0 = clamp(ceil(2.0 * hh * 1.1 / (pitch * s)) + 2.0, 5.0, 23.0)
+        let nb = 2.0 * floor(nb0 * 0.5) + 1.0
+        return vec4(ns, nb, s, pitch)
+    }
+    bs_per_p: fn() -> float {
+        return 8.0 / pow(2.0, floor(clamp(self.p_c.y, 0.0, 1.0) * 2.99))
+    }
+    bs_wind_p: fn(b: float) -> float {
+        let u = (b - 8.0 * floor(b / 8.0)) / 8.0
+        let w = smoothstep(0.0, 0.42, u) * (1.0 - smoothstep(0.6, 1.0, u))
+        let deg = mix(6.0, 36.0, clamp(self.p.w, 0.0, 1.0))
+        return w * deg / 90.0
+    }
+    bs_xq_p: fn(yk: float, b: float) -> float {
+        return b * 4.0 / self.bs_per_p() - yk * self.bs_wind_p(b)
+    }
+    bs_look: fn() -> vec4 {
+        let fr = self.bs_frame_p()
+        let c = floor(self.attr.x + 0.5)
+        let j = floor(c / 24.0)
+        let i = c - j * 24.0
+        let yk = (fr.y - 1.0) * 0.5 - i
+        let xq = self.bs_xq_p(yk, self.beat)
+        let u = self.luv.x
+        let v = self.luv.y
+        // The face's own normal, turned to the eye; a key light from the
+        // upper left.
+        let dn = cross(dFdx(self.wpos), dFdy(self.wpos))
+        let mut nn = dn / max(length(dn), 0.0000001)
+        let vd = self.vd()
+        if dot(nn, vd) < 0.0 {
+            nn = 0.0 - nn
+        }
+        let facing = clamp(dot(nn, vd), 0.0, 1.0)
+        let key = max(dot(nn, normalize(vec3(-0.5, 0.5, 0.72))), 0.0)
+        let lit = 0.3 + 0.62 * pow(facing, 1.6) + 0.16 * key
+        if v < 0.25 || v > 0.75 {
+            // The grey caps.
+            let g = self.col_b.xyz.mix(self.col_a.xyz, 0.22) * (0.55 + 0.5 * key)
+            let fc = 1.0 - 0.3 * smoothstep(0.25, 1.05, abs(self.wpos.y) / (22.0 * 0.249328))
+            return vec4(g * fc, 1.0)
+        }
+        let sd = min(floor(u * 4.0), 3.0)
+        let fx = u * 4.0 - sd - 0.5
+        let fy = 0.5 - (v - 0.25) * 2.0
+        // The word on this side: the side's turn to face front (counted
+        // from the text's arrival at the middle block), plus the spine's
+        // place in the row; after the last word, the arrow.
+        let n = clamp(self.k_text.w, 1.0, 8.0)
+        let items = n + 1.0
+        let m = sd + 4.0 * floor((xq - sd) / 4.0 + 0.5)
+        let b0 = self.beat - max(self.time - self.k_view.z, 0.0) * self.bpm / 60.0
+        let m0 = floor(b0 * 4.0 / self.bs_per_p() + 0.5)
+        let k = m - m0 + j
+        let w = k - items * floor(k / items)
+        let arrow = step(n - 0.5, w)
+        let pu = vec2(0.5 + fx * 3.6 / 8.0, (w + 0.5 - fy) / 8.0)
+        let ink = self.ink(vec2(clamp(pu.x, 0.0, 1.0), clamp(pu.y, 0.0, 1.0))) * (1.0 - arrow)
+        // White sides with black type, dark grey sides with white type.
+        let white = 1.0 - (sd - 2.0 * floor(sd / 2.0))
+        let plate = self.col_b.xyz.mix(self.col_a.xyz, white)
+        let typec = self.col_a.xyz.mix(self.col_bg.xyz, white)
+        let mut rgb = plate.mix(typec, ink)
+        // The arrow (pointing left, the way the words go): a head and a
+        // shaft, in block heights from the face's centre.
+        let ax = fx * 3.6
+        let ay = fy
+        let fa = self.fwidth(ax) * 1.2 + 0.0001
+        let head = smoothstep(0.0 - fa, fa, (ax + 0.5) * 0.6 - abs(ay)) * smoothstep(0.0 - fa, fa, 0.0 - 0.1 - ax)
+        let shaft = smoothstep(0.0 - fa, fa, 0.07 - abs(ay)) * smoothstep(0.0 - fa, fa, ax + 0.18) * smoothstep(0.0 - fa, fa, 0.5 - ax)
+        rgb = rgb.mix(self.col_c.xyz, max(head, shaft) * arrow)
+        // The red corner: the rule where the first side meets the second.
+        let rw = 0.1 / 3.6
+        let fw = self.fwidth(fx) + 0.00001
+        let r0 = (1.0 - step(0.5, sd)) * smoothstep(0.5 - rw - fw, 0.5 - rw, fx)
+        let r1 = step(0.5, sd) * (1.0 - step(1.5, sd)) * (1.0 - smoothstep(-0.5 + rw, -0.5 + rw + fw, fx))
+        rgb = rgb.mix(self.col_c.xyz, max(r0, r1))
+        // The top edge catches the light (a fine grey rim on the dark
+        // sides); a little shade where the block meets the one below.
+        let fwy = self.fwidth(fy) + 0.00001
+        let rim = 1.0 - smoothstep(0.0, 1.6 * fwy, 0.5 - fy - 0.6 * fwy)
+        rgb = rgb.mix(self.col_a.xyz * 0.62, rim * (1.0 - white) * 0.7)
+        let ao = 1.0 - 0.26 * (1.0 - smoothstep(0.0, 0.2, fy + 0.5)) - 0.1 * (1.0 - smoothstep(0.0, 0.12, 0.5 - fy))
+        // A soft sheen that slides across a side as it turns, and the
+        // light falling off toward the top and bottom of the frame.
+        let hv = normalize(normalize(vec3(-0.35, 0.3, 0.88)) + vd)
+        let sheen = pow(max(dot(nn, hv), 0.0), 30.0) * 0.14
+        let hh = 22.0 * 0.249328
+        let fall = 1.0 - 0.3 * smoothstep(0.25, 1.05, abs(self.wpos.y) / hh)
+        return vec4((rgb * lit * ao + vec3(sheen, sheen, sheen)) * fall, 1.0)
+    }
+    // ---- DOMINOES ----
+    // ---- the run (vertex stage) ----
+    // Runs for this frame: one wide, two square, three tall.
+    dm_runs_v: fn() -> float {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        return 1.0 + step(asp, 1.25) + step(asp, 0.8)
+    }
+    // The beats one quarter turn takes (PACE: 2, 1, 1/2); below full BEAT
+    // up to half again as long, so the run's tipping drifts off the beat
+    // and each rim rests longer to be read.
+    dm_period_v: fn() -> float {
+        let n = floor(clamp(self.p_c.y, 0.0, 1.0) * 2.99)
+        return 2.0 / pow(2.0, n) * (1.0 + 0.5 * (1.0 - clamp(self.beat_amt(), 0.0, 1.0)))
+    }
+    // The quarter turns behind the next tile (TWIST: 1 to 15 degrees).
+    dm_lag_v: fn() -> float {
+        return (1.0 + 14.0 * clamp(self.p.w, 0.0, 1.0)) / 90.0
+    }
+    // One tip over 0..1 of its period (TOPPLE 0: a steady roll). The fall: a
+    // slow lean over the edge gathering speed to a hard landing, then a
+    // small kick back and a rest.
+    dm_tip_v: fn(x: float) -> float {
+        let ba = clamp(self.beat_amt(), 0.0, 1.0)
+        let sn = clamp(self.p_d.x, 0.0, 1.0)
+        let d = mix(1.0, 0.36, sn)
+        let u = clamp(x / d, 0.0, 1.0)
+        let fall = pow(u, 1.0 + 1.3 * sn)
+        let w = clamp((x - d) / max(1.0 - d, 0.001), 0.0, 1.0)
+        let kick = 0.09 * sn * sin(3.1415927 * w) * (1.0 - w) * (1.0 - w)
+        // Below full BEAT: a soft tip, easing out of the rest and into the
+        // next, no hard landing and no kick.
+        let soft = mix(u, u * u * (3.0 - 2.0 * u), sn)
+        return (fall - kick) * ba + soft * (1.0 - ba)
+    }
+    // Tile j of run r (j = 0 the right end, which leads; each lower run a
+    // quarter turn ahead; c the middle tile, which lands on the beat, or
+    // below full BEAT a little after it): its quarter turns so far.
+    dm_turn_v: fn(r: float, j: float, c: float) -> float {
+        let d = mix(1.0, 0.36, clamp(self.p_d.x, 0.0, 1.0))
+        let x = self.beat / self.dm_period_v() + d + r - (j - c) * self.dm_lag_v() + 0.37 * (1.0 - clamp(self.beat_amt(), 0.0, 1.0))
+        let n = floor(x)
+        return n + self.dm_tip_v(x - n)
+    }
+    dm_surface: fn(uv: vec2) -> vec3 {
+        let i = floor(self.attr.x + 0.5)
+        let nr = self.dm_runs_v()
+        let per = floor(48.0 / nr + 0.001)
+        let r = floor(i / per)
+        let j = i - r * per
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        // The frame is 10.72 high at the axle (fov 30, 20 away). The rim's
+        // length: a third of that for one run; the stack of runs (each at
+        // most 1.41 rims tall, 1.62 rims apart) in 84 % of it.
+        let hv = 10.72
+        let sl = min(0.34 * hv, 0.84 * hv / ((nr - 1.0) * 1.62 + 1.42))
+        let tt = sl / 4.5
+        let pitch = tt * 1.14
+        // Round the rims: corners at u = 0, 1/4, 1/2, 3/4; side f at its
+        // angle, the tile's turn added (the front rolling up).
+        let u = uv.x - floor(uv.x)
+        let f = min(floor(u * 4.0), 3.0)
+        let s = u * 4.0 - f
+        let a = self.dm_turn_v(r, j, (per - 1.0) * 0.5) * 1.5707963 - f * 1.5707963
+        let h = sl * 0.5
+        let along = (0.5 - s) * sl
+        let py = sin(a) * h + cos(a) * along
+        let pz = cos(a) * h - sin(a) * along
+        // Across: v 0..1/4 the left side (centre out to the rim), 1/4..3/4
+        // the rim, 3/4..1 the right side (rim in to the centre).
+        let v = clamp(uv.y, 0.0, 1.0)
+        let k = clamp(min(v, 1.0 - v) * 4.0, 0.0, 1.0)
+        let fx = clamp((v - 0.25) * 2.0, 0.0, 1.0) - 0.5
+        let x = ((per - 1.0) * 0.5 - j) * pitch + fx * tt
+        let y = ((nr - 1.0) * 0.5 - r) * 1.62 * sl + py * k
+        let z = pz * k
+        // LEAN: the run turned away into the frame, its right end nearer
+        // (less in a tall frame).
+        let ln = (0.08 + 0.5 * clamp(self.p_b.w, 0.0, 1.0)) * mix(0.5, 1.0, smoothstep(0.6, 1.4, asp))
+        let cl = cos(ln)
+        let sl2 = sin(ln)
+        return vec3(x * cl - z * sl2, y, x * sl2 + z * cl)
+    }
+    // ---- the run (pixel stage) ----
+    dm_runs_p: fn() -> float {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        return 1.0 + step(asp, 1.25) + step(asp, 0.8)
+    }
+    dm_period_p: fn() -> float {
+        let n = floor(clamp(self.p_c.y, 0.0, 1.0) * 2.99)
+        return 2.0 / pow(2.0, n) * (1.0 + 0.5 * (1.0 - clamp(self.beat_amt(), 0.0, 1.0)))
+    }
+    dm_lag_p: fn() -> float {
+        return (1.0 + 14.0 * clamp(self.p.w, 0.0, 1.0)) / 90.0
+    }
+    dm_look: fn() -> vec4 {
+        let i = floor(self.attr.x + 0.5)
+        let nr = self.dm_runs_p()
+        let per = floor(48.0 / nr + 0.001)
+        let r = floor(i / per)
+        let j = i - r * per
+        let u = self.luv.x - floor(self.luv.x)
+        let v = self.luv.y
+        // The flat face normal, turned to the eye; a key from the upper
+        // left, the eye's own light.
+        let dn = cross(dFdx(self.wpos), dFdy(self.wpos))
+        let mut nn = dn / max(length(dn), 0.0000001)
+        let vd = self.vd()
+        if dot(nn, vd) < 0.0 {
+            nn = 0.0 - nn
+        }
+        let key = max(dot(nn, normalize(vec3(-0.45, 0.62, 0.64))), 0.0)
+        let facing = clamp(dot(nn, vd), 0.0, 1.0)
+        let dist = length(self.eye() - self.wpos)
+        let far = exp(0.0 - max(dist - 20.0, 0.0) * 0.05)
+        if v < 0.25 || v > 0.75 {
+            // The square sides: plain grey.
+            let g = self.col_b.xyz * (0.7 + 0.9 * key)
+            return vec4(g * far, 1.0)
+        }
+        let f = min(floor(u * 4.0), 3.0)
+        let s = u * 4.0 - f
+        let fx = (v - 0.25) * 2.0 - 0.5
+        // Which turn brought this rim to the front (the nearest such turn,
+        // so the word changes only while the rim faces away), counted from
+        // the turn that faced the eye at the middle of the frame when the
+        // text arrived.
+        let per_b = self.dm_period_p()
+        let lag = self.dm_lag_p()
+        let d = mix(1.0, 0.36, clamp(self.p_d.x, 0.0, 1.0))
+        let sh = 0.37 * (1.0 - clamp(self.beat_amt(), 0.0, 1.0))
+        let xq = self.beat / per_b + d + r - (j - (per - 1.0) * 0.5) * lag + sh
+        let qf = f + 4.0 * floor((xq - f) / 4.0 + 0.5)
+        let b0 = self.beat - max(self.time - self.k_view.z, 0.0) * self.bpm / 60.0
+        let x0 = b0 / per_b + d + (nr - 1.0) * 0.5 + sh
+        let n0 = floor(x0 + 0.5)
+        let words = clamp(self.k_text.w, 1.0, 8.0)
+        let m = qf - n0
+        let w = m - words * floor(m / words + 0.00001)
+        let pu = vec2((w + 0.5 + clamp(fx, -0.5, 0.5)) / 8.0, clamp(s, 0.0, 1.0))
+        let ink = self.ink(pu)
+        // Rims 0 and 2 white with black type, 1 and 3 dark grey with white.
+        let white = 1.0 - (f - 2.0 * floor(f / 2.0))
+        let plate = self.col_b.xyz.mix(self.col_a.xyz, white)
+        let typec = self.col_a.xyz.mix(self.col_bg.xyz, white)
+        let mut rgb = plate.mix(typec, ink)
+        // The dark rims' grey hairline.
+        let ex = (0.5 - abs(fx)) / max(self.fwidth(fx), 0.00001)
+        let ey = min(s, 1.0 - s) / max(self.fwidth(s), 0.00001)
+        let edge = 1.0 - smoothstep(1.2, 2.4, min(ex, ey))
+        rgb = rgb.mix(self.col_a.xyz * 0.42, edge * (1.0 - white))
+        // The white rims' small red arrow at the foot, pointing left.
+        let ax = fx / 0.16
+        let ay = (s - 0.952) * 4.5 / 0.16
+        let fa = self.fwidth(ax) + 0.0001
+        let tri = smoothstep(0.0 - fa, fa, (ax + 1.0) * 0.55 - abs(ay)) * smoothstep(0.0 - fa, fa, 1.0 - ax)
+        rgb = rgb.mix(self.col_c.xyz, tri * white)
+        // A rim turned away dims; the far end of the run a little darker.
+        let lit = (0.62 + 0.3 * key + 0.2 * facing) * mix(0.35, 1.0, sqrt(facing))
+        return vec4(rgb * lit * far, 1.0)
+    }
+    // ---- HOURGLASS ----
+    // GAP for HOURGLASS: its own 0.1 at the family's 0.4, 0 and 1 at the
+    // ends.
+    hg_gap: fn() -> float {
+        let x = clamp(self.p_b.y, 0.0, 1.0)
+        if x < 0.4 {
+            return mix(0.0, 0.1, x / 0.4)
+        }
+        return mix(0.1, 1.0, (x - 0.4) / 0.6)
+    }
+    // ---- vertex stage ----
+    hg_ease_v: fn(x: float) -> float {
+        let t = clamp(x, 0.0, 1.0)
+        return t * t * (3.0 - 2.0 * t)
+    }
+    // Where the ease reaches y.
+    hg_einv_v: fn(y: float) -> float {
+        let mut lo = 0.0
+        let mut hi = 1.0
+        for j in 0..20 {
+            let t = (lo + hi) * 0.5
+            let below = step(t * t * (3.0 - 2.0 * t), y)
+            lo = mix(lo, t, below)
+            hi = mix(t, hi, below)
+        }
+        return (lo + hi) * 0.5
+    }
+    // ---- shared by both stages ----
+    // Slabs in the stack: thirteen in a tall frame, seven in a very wide
+    // one, else nine.
+    hg_rows: fn(asp: float) -> float {
+        return 9.0 + 4.0 * step(asp, 0.8) - 2.0 * step(2.0, asp)
+    }
+    // The slab's face, in row heights (the glyph kernel's sum).
+    hg_face_w: fn() -> float {
+        let h = max(self.k_text.x, 0.001)
+        let r = mix(1.0, 0.62, step(1.5, self.k_text.w))
+        let pw = 2.0 * self.k_pic.x / max(self.k_pic.y, 1.0)
+        let ww = self.k_misc.z * (1.0 + 0.8 * max(self.k_text.y - 1.0, 0.0))
+        return clamp(0.7 * ww / h * r / 0.9 + 0.3, 3.0, pw * 0.98)
+    }
+    // Slab i of n's turn so far, in turns (0: front to the eye, 0.5: back,
+    // 0.25 and 0.75 edge-on). A phrase of eight beats: edge-on on the
+    // downbeat; IN to the front by beat two; the spin over to the back
+    // from beat three and a half; OUT to edge-on into the next downbeat,
+    // OUT and IN one eased spin through the edge-on moment. Each spin runs
+    // every slab on its own clock: the clock bent by TWIST, the middle
+    // ahead going in, the ends ahead going over, all slabs together at
+    // both ends of a spin (the middle a little ahead through the edge-on
+    // moment).
+    hg_turn_v: fn(i: float, n: float) -> float {
+        let nt = 0.5 + floor(clamp(self.p_b.x, 0.0, 1.0) * 2.99)
+        let kt = 0.9 * clamp(self.p.w, 0.0, 1.0)
+        let c = max((n - 1.0) * 0.5, 0.5)
+        let q = 1.0 - 2.0 * abs(i - c) / c
+        let ub = self.hg_einv_v(0.25 / nt)
+        let ti = 2.5
+        let dx = ti / (1.0 - ub)
+        let x0 = 8.0 - ub * dx
+        let m0 = 3.5
+        let m1 = m0 + min(1.25 + nt, x0 - 0.6 - m0)
+        // (Below full BEAT the phrase runs a little ahead of the beat, so
+        // the edge-on swap and the spins fall off the downbeat.)
+        let b = self.beat + 0.4 * (1.0 - clamp(self.beat_amt(), 0.0, 1.0))
+        let k = floor(b / 8.0)
+        let p = b - k * 8.0
+        let s = max(self.time - self.k_view.z, 0.0) * self.bpm / 60.0
+        let t0 = 0.75 + 2.0 * nt * k
+        // A text that came in this phrase (before its OUT) spins in from
+        // its arrival; the spin over is dropped if it came late.
+        let restart = step(s, p - 0.001) * step(p - s, x0 - 0.5)
+        let pin = mix(p, s, restart)
+        let dom = 1.0 - restart * step(m0 - ti + 0.001, p - s)
+        // Never the whole wall edge-on: a text that has just come opens with
+        // the slabs part turned in; at a phrase's turn the slabs pass
+        // edge-on one after another, the middle a fifth of a beat ahead and
+        // the ends a fifth behind, together again 0.6 beats either side.
+        let arr = step(s, p + 0.001)
+        let lead = 0.2 / dx * q
+        if p >= x0 {
+            let u = (p - x0) / dx
+            let du = lead * (1.0 - smoothstep(0.2 / dx, 0.6 / dx, ub - u))
+            return t0 + nt - 0.25 + nt * dom + nt * self.hg_ease_v(u + du)
+        }
+        if pin < ti {
+            let v0 = pin / ti
+            let v = v0 + 0.1 * arr * (1.0 - smoothstep(0.0, 0.3, v0))
+            let u = ub + v * (1.0 - ub)
+            let du = lead * (1.0 - arr) * (1.0 - smoothstep(0.2 / dx, 0.6 / dx, u - ub))
+            let ph = u + du + kt * q * (1.0 - ub) * 4.0 * v * v * (1.0 - v) * (1.0 - v)
+            return t0 - 0.25 + nt * self.hg_ease_v(ph)
+        }
+        if dom > 0.5 && p >= m0 {
+            if p < m1 {
+                let u = (p - m0) / (m1 - m0)
+                let ph = u - kt * q * 4.0 * u * u * (1.0 - u) * (1.0 - u)
+                return t0 + nt - 0.25 + nt * self.hg_ease_v(ph)
+            }
+            return t0 + 2.0 * nt - 0.25
+        }
+        return t0 + nt - 0.25
+    }
+    hg_surface: fn(uv: vec2) -> vec3 {
+        let i = floor(self.attr.x + 0.5)
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let n = self.hg_rows(asp)
+        if i > n - 0.5 {
+            return vec3(0.0, 0.0, -50.0)
+        }
+        // The slab: as long as its words need, 1 high, 0.5 deep.
+        let sl = self.hg_face_w()
+        let sd = 0.5
+        let gap = 0.02 + 0.5 * clamp(self.hg_gap(), 0.0, 1.0)
+        let pitch = 1.0 + gap
+        let u = uv.x - floor(uv.x)
+        let v = clamp(uv.y, 0.0, 1.0)
+        let f = floor(u * 4.0)
+        let s = u * 4.0 - f
+        // Round the slab: front (left to right), right end, back (right to
+        // left), left end.
+        let mut px = (s - 0.5) * sl
+        let mut pz = sd * 0.5
+        if f > 0.5 {
+            px = sl * 0.5
+            pz = (0.5 - s) * sd
+        }
+        if f > 1.5 {
+            px = (0.5 - s) * sl
+            pz = 0.0 - sd * 0.5
+        }
+        if f > 2.5 {
+            px = 0.0 - sl * 0.5
+            pz = (s - 0.5) * sd
+        }
+        // Down: the top cap (in from the centre), the sides, the bottom cap.
+        let rim = clamp(v * 4.0, 0.0, 1.0) * clamp((1.0 - v) * 4.0, 0.0, 1.0)
+        let py = 0.5 - clamp((v - 0.25) * 2.0, 0.0, 1.0)
+        px = px * rim
+        pz = pz * rim
+        // The turn about the upright, the front moving left.
+        let th = 6.2831853 * self.hg_turn_v(i, n)
+        let rx = px * cos(th) - pz * sin(th)
+        let rz = px * sin(th) + pz * cos(th)
+        let c = (n - 1.0) * 0.5
+        let y = py + (c - i) * pitch
+        // Fit whole: the eye 20 away sees 5.36 above the middle (fov 30). A
+        // slab end turned toward the eye comes nearer, so the height fit
+        // allows for the nearest corner; the width for a little growth.
+        let hv = 5.3590
+        let yh = (n * pitch - gap) * 0.5
+        let zh = sqrt(sl * sl * 0.25 + sd * sd * 0.25)
+        let fh = 0.92 * hv * 20.0 / (yh * 20.0 + 0.92 * hv * zh)
+        let fw = 0.9 * hv * asp / (1.07 * zh)
+        let fit = min(fh, fw)
+        return vec3(rx, y, rz) * fit
+    }
+    // ---- pixel stage ----
+    hg_look: fn() -> vec4 {
+        let i = floor(self.attr.x + 0.5)
+        let u = self.luv.x
+        let v = self.luv.y
+        // The face's own normal, turned to the eye; a key light from the
+        // upper left.
+        let dn = cross(dFdx(self.wpos), dFdy(self.wpos))
+        let mut nn = dn / max(length(dn), 0.0000001)
+        let vd = self.vd()
+        if dot(nn, vd) < 0.0 {
+            nn = 0.0 - nn
+        }
+        let key = max(dot(nn, normalize(vec3(-0.45, 0.5, 0.74))), 0.0)
+        let facing = clamp(dot(nn, vd), 0.0, 1.0)
+        let f = floor(u * 4.0)
+        let s = u * 4.0 - f
+        let fy = 0.5 - (v - 0.25) * 2.0
+        // The row this face prints: the front half, or on the back the
+        // second half (a one-word text: the word on both), the face a
+        // window of its row as wide as the slab.
+        let back = step(1.5, f) * (1.0 - step(2.5, f))
+        let row = back * step(1.5, self.k_text.w)
+        let pw = 2.0 * self.k_pic.x / max(self.k_pic.y, 1.0)
+        let fx = (s - 0.5) * self.hg_face_w() / pw
+        let pu = vec2(clamp(0.5 + fx, 0.0, 1.0), (row + 0.5 - clamp(fy, -0.5, 0.5)) * 0.5)
+        let ink = self.ink(pu)
+        // A lighter lip along the top of each plate.
+        let ey = (0.5 - fy) / max(self.fwidth(fy), 0.00001)
+        let lip = 1.0 - smoothstep(0.6, 1.6, ey)
+        let cap = step(v, 0.25) + step(0.75, v)
+        let edge = step(0.5, f) * (1.0 - step(1.5, f)) + step(2.5, f)
+        if cap > 0.5 {
+            let g = self.col_b.xyz * (1.1 + 0.9 * key)
+            return vec4(g, 1.0)
+        }
+        if edge > 0.5 {
+            let r = self.col_c.xyz * (0.5 + 0.35 * key + 0.25 * facing)
+            return vec4(r, 1.0)
+        }
+        // Dark plates with white type in front, the middle slab's red;
+        // white plates with black type behind.
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let n = self.hg_rows(asp)
+        let neck = 1.0 - step(0.25, abs(i - (n - 1.0) * 0.5))
+        let plate = self.col_b.xyz.mix(self.col_c.xyz, neck).mix(self.col_a.xyz, back)
+        let typec = self.col_a.xyz.mix(self.col_bg.xyz, back).mix(self.col_c.xyz, back * neck)
+        let mut rgb = plate.mix(typec, ink)
+        rgb = rgb.mix(self.col_a.xyz.mix(plate, 0.55), lip * (1.0 - back) * 0.6)
+        // The side going dim as it turns away, and a soft falloff from a
+        // light up and to the left of the stack.
+        let lp = vec3(-6.0, 5.0, 9.0)
+        let fall = 1.0 / (1.0 + 0.006 * dot(lp - self.wpos, lp - self.wpos))
+        let lit = (0.22 + 0.7 * pow(facing, 0.8) + 0.16 * key) * (0.62 + 0.6 * fall)
+        return vec4(rgb * lit, 1.0)
+    }
+}

@@ -1,0 +1,601 @@
+// COLLAGE -- the two-deck transition where both pictures are cut into
+// rectangles hung in one volume. At the A end the frame is exactly deck A:
+// every piece of A lines up from A's viewpoint into the whole picture. As
+// the fader travels, the view swings a quarter turn round the middle of the
+// volume (rising a little and pulling back on the way): the pieces of A fly
+// apart into depth, the pieces of B, hung toward the second viewpoint, come
+// together, and at the B end the frame is exactly deck B.
+//
+// THE UNITS. The pivot sits at the origin; with the lens's vertical field
+// of view the pivot distance is R = 1 / tan(fov / 2), so a picture spans
+// +-aspect x +-1 on the pivot plane. A hangs toward +z, B toward +x, a
+// quarter turn away. A piece hung d in front of the pivot toward its own
+// viewpoint is scaled by s = 1 - d / R, so from that viewpoint it covers
+// exactly its own rectangle at any depth.
+//
+// THE PIECES. Instance i < n is a piece of A, n <= i < 2n a piece of B
+// (PIECES: n = 8 to 32 a picture), the rest extra planes. A picture's
+// rectangles come from a fixed guillotine tree: piece i is the leaf whose
+// path is i's low bits, every node cutting across its longer side (A
+// leaning to wide strips, B to tall slabs) at 0.28 + 0.44 of a hash of the
+// node. Depths are a hashed rule: spatial neighbours apart (a golden step
+// over the leaf's path read from the root), inside a band DEPTH sets, and
+// the half of a picture that faces the other viewpoint pulled toward its
+// own (SEPARATION), out of the other picture's way.
+//
+// ONE-SIDED. From the other viewpoint every piece shows its back and is not
+// drawn, so each end frame holds only its own picture; a piece changes
+// sides only edge-on, so nothing pops. EXTRA planes hang outside the frame
+// (off their own viewpoint's frame, back-facing from the other, clear of
+// the camera's path) and show a patch of their own picture mid-swing only.
+//
+// THE CAMERA. The kit flies its own camera; every piece is placed in that
+// camera's frame, so the swing is this document's alone, through its own
+// lens (LENS), whatever the kit's camera does. A lens other than the kit's
+// is the same picture through the kit's lens with the camera-space x and y
+// stretched; a tilted piece then becomes a parallelogram, a shear the
+// local warp carries (fx_warp), with fx_size its two lengths and
+// fx_axis / fx_place its turn and its centre.
+//
+// THE LOOK. A piece samples its deck at its own rectangle, which overlaps
+// its neighbours by a hairline so no seam opens. Light, fog and a rim are
+// scaled by sin(pi x swing), exactly zero at both ends (SHADE); between the
+// pieces a dark ground of its own (no palette colour is drawn).
+//
+// DIALS:
+//   PIECES      pieces a picture, 8 to 32 (64 instances: 2 x PIECES pieces,
+//               the rest spare for EXTRA).
+//   DEPTH       how deep the volume is: 0.3, 0.95 and 1.6 picture
+//               half-widths at its bottom, middle and top, never past 0.7 R
+//               (the middle 0.63 R): both halves move at every lens.
+//   SEPARATION  how hard the half of a picture facing the other viewpoint is
+//               pulled toward its own.
+//   EXTRA       how many of the 64 - 2 x PIECES spare instances hang as extra
+//               planes: none left at PIECES 1, fewer as PIECES rises.
+//   LIFT        the rise of the view mid-swing, up to 0.4 R.
+//   LENS        the swing camera's lens, 20 to 60 degrees.
+//   ROLL        centre upright; the ends a quarter roll either way (B hangs
+//               rolled and the view rolls to meet it).
+//   SHADE       light, fog and rim mid-swing: none, the full look at the
+//               middle, fog and rim twice as strong at the top.
+{
+    name: "Collage"
+    engine: "videomesh"
+    shape: "grid"
+    instances: 64
+    detail: 4
+    size: 1.0
+    spread: 0.0
+    decks: 2
+    backdrop: 1
+    post: []
+
+    // Gallery/thumbnail preview sweep -- in the VJ the host overrides p3
+    // with the real crossfader.
+    p3: "0.5 - 0.5*cos(6.28318*fract(beat/16.0))"
+
+    dials: [
+        {name: "PIECES", bind: "p0", default: 0.5},
+        {name: "DEPTH", bind: "p1", default: 0.5},
+        {name: "SEPARATION", bind: "p2", default: 0.4},
+        {name: "EXTRA", bind: "p4", default: 0.5},
+        {name: "LIFT", bind: "p5", default: 0.5},
+        {name: "LENS", bind: "p6", default: 0.5},
+        {name: "ROLL", bind: "p7", default: 0.5},
+        {name: "SHADE", bind: "p8", default: 0.5}
+    ]
+
+    shader: draw.DrawVjFxVideomesh {
+        // ---- THE VERTEX STAGE (a function here is never called from the
+        // pixel stage: those have their own copies, *_p, below) ----
+
+        cl_hash_v: fn(x: float) -> float {
+            return fract(sin(x * 12.9898) * 43758.5453)
+        }
+
+        // PIECES: how many pieces each picture is cut into, 8 to 32.
+        cl_count_v: fn() -> float {
+            return floor(8.0 + 24.0 * clamp(self.user.x, 0.0, 1.0) + 0.5)
+        }
+
+        // ROLL: radians, a quarter turn either way, a shelf at the centre
+        // that holds upright. The pixel stage works it out again for its
+        // light: keep the two in step.
+        cl_roll_v: fn() -> float {
+            let sr = clamp(self.user_b.w, 0.0, 1.0) * 2.0 - 1.0
+            let m = max(abs(sr) - 0.04, 0.0) / 0.96
+            return (step(0.0, sr) * 2.0 - 1.0) * m * 1.57079633
+        }
+
+        // THE CUT: leaf i (0 .. n-1) of picture `set`, (a0, b0, a1, b1) with
+        // a left to right and b top to bottom over the picture. Every node at
+        // depth floor(log2 n) is a leaf except the first n - 2^depth, which
+        // cut once more; the path is i's bits, level 0 first.
+        cl_rect_v: fn(i: float, set: float, n: float, asp: float) -> vec4 {
+            let pw = 8.0 * (1.0 + step(15.5, n)) * (1.0 + step(31.5, n))
+            let lv = 3.0 + step(15.5, n) + step(31.5, n)
+            let low = i - pw * floor(i / pw)
+            let depth = lv + step(low + 0.5, n - pw)
+            let lean = mix(1.2, 0.85, set)
+            let mut r = vec4(0.0, 0.0, 1.0, 1.0)
+            let mut node = 1.0
+            let mut bw = 1.0
+            for k in 0..5 {
+                if float(k) < depth {
+                    let q = floor(i / bw)
+                    let bit = q - 2.0 * floor(q * 0.5)
+                    let f = 0.28 + 0.44 * self.cl_hash_v(node * 1.618 + set * 57.31 + 3.7)
+                    if (r.z - r.x) * asp > (r.w - r.y) * lean {
+                        let m = mix(r.x, r.z, f)
+                        r = mix(vec4(r.x, r.y, m, r.w), vec4(m, r.y, r.z, r.w), bit)
+                    } else {
+                        let m = mix(r.y, r.w, f)
+                        r = mix(vec4(r.x, r.y, r.z, m), vec4(r.x, m, r.z, r.w), bit)
+                    }
+                    node = node * 2.0 + bit
+                    bw = bw * 2.0
+                }
+            }
+            return r
+        }
+
+        // THE BAND: where in its depth band (0..1) leaf i hangs, a golden
+        // step over its path read from the root (siblings far apart).
+        cl_band_v: fn(i: float, set: float, n: float) -> float {
+            let pw = 8.0 * (1.0 + step(15.5, n)) * (1.0 + step(31.5, n))
+            let lv = 3.0 + step(15.5, n) + step(31.5, n)
+            let low = i - pw * floor(i / pw)
+            let depth = lv + step(low + 0.5, n - pw)
+            let mut rev = 0.0
+            let mut bw = 1.0
+            for k in 0..5 {
+                let g = step(float(k) + 0.5, depth)
+                let q = floor(i / bw)
+                rev = rev + g * (rev + q - 2.0 * floor(q * 0.5))
+                bw = bw + g * bw
+            }
+            return fract(rev * 0.618034 + set * 0.5 + 0.1 * self.cl_hash_v(i * 7.13 + set * 3.1 + 0.4))
+        }
+
+        // Which picture an instance belongs to: A 0, B 1 (an extra plane
+        // by its hash).
+        cl_set_v: fn(id: float) -> float {
+            let n = self.cl_count_v()
+            if id < 2.0 * n - 0.5 {
+                return step(n - 0.5, id)
+            }
+            return step(0.5, self.cl_hash_v((id - 2.0 * n) * 7.31 + 1.93))
+        }
+
+        // LENS: 20 to 60 degrees; R, the pivot distance.
+        cl_r_v: fn() -> float {
+            return 1.0 / tan((10.0 + 20.0 * clamp(self.user_b.z, 0.0, 1.0)) * 0.0174532925)
+        }
+
+        // DEPTH: the deepest a plane hangs, in picture half-widths: 0.3 at
+        // the dial's bottom (at most half its middle), 0.95 at its middle (at
+        // most `mid` x R), 1.6 at its top (at most `top` x R, above `mid`),
+        // each half a straight run, so every stretch of the dial moves at
+        // every lens and frame shape.
+        cl_deep_v: fn(asp: float, rv: float, mid: float, top: float) -> float {
+            let dd = clamp(self.user.y, 0.0, 1.0)
+            let dm = min(asp * 0.95, mid * rv)
+            let lo = min(asp * 0.3, 0.5 * dm)
+            let hi = min(asp * 1.6, top * rv)
+            return dm - (dm - lo) * max(1.0 - 2.0 * dd, 0.0) + (hi - dm) * max(2.0 * dd - 1.0, 0.0)
+        }
+
+        // AN EXTRA PLANE e: beside the frame or above or below it (in the
+        // picture's own units, the frame +-aspect x +-1), the whole plane
+        // within 0.8 R of the pivot (the camera never comes nearer than R),
+        // dropped when it does not fit; its depth up to DEPTH's deepest (its
+        // middle at most 0.55 R, its top 0.7 R). sel 0 = its rectangle (a0,
+        // b0, a1, b1, outside 0..1), 1 = (shown, depth, 0, 0): EXTRA of the
+        // spare instances, never at either end.
+        cl_extra_v: fn(e: float, asp: float, rv: float, sel: float) -> vec4 {
+            let d = mix(0.1, max(self.cl_deep_v(asp, rv, 0.55, 0.7), 0.12), self.cl_hash_v(e * 7.31 + 3.86))
+            let sx = 1.0 - d / rv
+            let w = mix(0.06, 0.26, self.cl_hash_v(e * 7.31 + 5.79))
+            let hu = w * asp
+            let hv = clamp(w * asp * mix(0.45, 1.7, self.cl_hash_v(e * 7.31 + 7.72)), 0.07, 0.5)
+            let lim = sqrt(max(0.64 * rv * rv - d * d, 0.0)) / sx
+            let sg = step(0.5, self.cl_hash_v(e * 7.31 + 9.65)) * 2.0 - 1.0
+            let h7 = self.cl_hash_v(e * 7.31 + 11.58)
+            let h8 = self.cl_hash_v(e * 7.31 + 13.51) * 2.0 - 1.0
+            let au = asp + 0.06 + hu
+            let cu1 = sg * (au + h7 * max(lim - au - hu, 0.0))
+            let cv1 = h8 * 1.2
+            let fit1 = step(length(vec2(abs(cu1) + hu, abs(cv1) + hv)), lim)
+            let av = 1.06 + hv
+            let cv2 = sg * (av + h7 * max(lim - av - hv, 0.0))
+            let cu2 = h8 * asp
+            let fit2 = step(length(vec2(abs(cu2) + hu, abs(cv2) + hv)), lim)
+            let side = step(0.5, self.cl_hash_v(e * 7.31 + 15.44))
+            let use1 = mix(fit1, (1.0 - fit2) * fit1, side)
+            let use2 = mix((1.0 - fit1) * fit2, fit2, side)
+            if sel > 0.5 {
+                let n = self.cl_count_v()
+                let nx = floor(clamp(self.user_b.x, 0.0, 1.0) * max(self.shape.y - 2.0 * n, 0.0) + 0.5)
+                let p3 = clamp(self.user.w, 0.0, 1.0)
+                return vec4((use1 + use2) * step(e + 0.5, nx) * step(0.0001, p3) * step(p3, 0.9999), d, 0.0, 0.0)
+            }
+            let cu = cu1 * use1 + cu2 * use2 + (1.0 - use1 - use2) * (asp * 3.0)
+            let cv = cv1 * use1 + cv2 * use2
+            return vec4(((cu - hu) / asp + 1.0) * 0.5, (1.0 - cv - hv) * 0.5, ((cu + hu) / asp + 1.0) * 0.5, (1.0 - cv + hv) * 0.5)
+        }
+
+        // THE PIECE id where it hangs, in the pivot's frame: sel 0 = (its
+        // centre, shown), 1 = (its width, its height, its picture, shown).
+        // Its depth lies in the band from 0.12 to DEPTH's deepest (in picture
+        // units, so a long lens flattens the volume and a wide one deepens
+        // it), the share of the piece on the side of its picture that faces
+        // the other viewpoint (A's right half, B's rolled left half) pulled
+        // toward its own viewpoint (SEPARATION). A piece of depth d is scaled
+        // by s = 1 - d / R, so from its own viewpoint it is exactly its
+        // rectangle; a hairline overlap with its neighbours keeps seams shut.
+        cl_piece_v: fn(id: float, sel: float) -> vec4 {
+            let pr = self.draw_pass.camera_projection * vec4(1.0, 1.0, 0.0 - 1.0, 1.0)
+            let asp = pr.y / max(pr.x, 0.0001)
+            let rv = self.cl_r_v()
+            let roll = self.cl_roll_v()
+            let n = self.cl_count_v()
+            let mut set = 0.0
+            let mut r = vec4(0.0, 0.0, 1.0, 1.0)
+            let mut d = 0.0
+            let mut live = 0.0
+            if id < 2.0 * n - 0.5 {
+                set = step(n - 0.5, id)
+                let i = id - set * n
+                let r0 = self.cl_rect_v(i, set, n, asp)
+                let dx = mix(1.0, 0.0 - cos(roll), set)
+                let dy = mix(0.0, 0.0 - sin(roll), set)
+                let cv = dx * (r0.x + r0.z - 1.0) * asp + dy * (1.0 - r0.y - r0.w)
+                let ev = abs(dx) * (r0.z - r0.x) * asp + abs(dy) * (r0.w - r0.y)
+                let inner = clamp(0.5 + cv / max(2.0 * ev, 0.0001), 0.0, 1.0)
+                let lo = inner * clamp(self.user.z, 0.0, 1.0) * 0.85
+                let band = lo + (1.0 - lo) * self.cl_band_v(i, set, n)
+                d = 0.12 + (self.cl_deep_v(asp, rv, 0.63, 0.7) - 0.12) * band
+                let bl = 0.0005
+                r = vec4(r0.x - bl, r0.y - bl, r0.z + bl, r0.w + bl)
+                live = 1.0
+            } else {
+                let e = id - 2.0 * n
+                set = step(0.5, self.cl_hash_v(e * 7.31 + 1.93))
+                r = self.cl_extra_v(e, asp, rv, 0.0)
+                let xs = self.cl_extra_v(e, asp, rv, 1.0)
+                live = xs.x
+                d = xs.y
+            }
+            let sc = 1.0 - d / rv
+            if sel > 0.5 {
+                return vec4((r.z - r.x) * 2.0 * asp * sc, (r.w - r.y) * 2.0 * sc, set, live)
+            }
+            let c = vec3(set, 0.0, 1.0 - set)
+            let rt = mix(vec3(1.0, 0.0, 0.0), vec3(0.0, 0.0 - sin(roll), 0.0 - cos(roll)), set)
+            let up = mix(vec3(0.0, 1.0, 0.0), vec3(0.0, cos(roll), 0.0 - sin(roll)), set)
+            return vec4(c * d + rt * ((r.x + r.z - 1.0) * asp * sc) + up * ((1.0 - r.y - r.w) * sc), live)
+        }
+
+        // A piece's height over its width on screen at its own viewpoint
+        // (the shear below needs only that).
+        cl_ratio_v: fn(id: float) -> float {
+            let pr = self.draw_pass.camera_projection * vec4(1.0, 1.0, 0.0 - 1.0, 1.0)
+            let asp = pr.y / max(pr.x, 0.0001)
+            let n = self.cl_count_v()
+            let mut r = vec4(0.0, 0.0, 1.0, 1.0)
+            if id < 2.0 * n - 0.5 {
+                let set = step(n - 0.5, id)
+                let r0 = self.cl_rect_v(id - set * n, set, n, asp)
+                r = vec4(r0.x - 0.0005, r0.y - 0.0005, r0.z + 0.0005, r0.w + 0.0005)
+            } else {
+                r = self.cl_extra_v(id - 2.0 * n, asp, self.cl_r_v(), 0.0)
+            }
+            return (r.w - r.y) / max((r.z - r.x) * asp, 0.000001)
+        }
+
+        // THE SWING: the crossfader eased (sine in and out, exact at both
+        // ends) turns the view a quarter turn from A's side to B's round the
+        // pivot, rising (LIFT) and pulling back a little, both sin(pi s), the
+        // roll carried along. The swing camera, with its lens, seen through
+        // the kit's camera and lens: k = R / the kit's 1 / tan(fov / 2)
+        // stretches the swing camera's x and y. These three functions each
+        // work it out: cl_map_v takes a point into the kit's world,
+        // cl_abc_v gives a picture's two edges there (a, b, c: the width's
+        // stretch, the height's lean onto the width, the height's stretch),
+        // cl_turn_v their turn as an axis and an angle.
+        cl_map_v: fn(p: vec3) -> vec3 {
+            let pr = self.draw_pass.camera_projection * vec4(1.0, 1.0, 0.0 - 1.0, 1.0)
+            let rv = self.cl_r_v()
+            let k = rv / max(pr.y, 0.0001)
+            let s = 0.5 - 0.5 * cos(3.14159265 * clamp(self.user.w, 0.0, 1.0))
+            let bump = max(sin(3.14159265 * s), 0.0)
+            let th = 1.57079633 * s
+            let ht = 0.4 * clamp(self.user_b.y, 0.0, 1.0) * rv * bump
+            let pos = vec3(sin(th), 0.0, cos(th)) * (rv * (1.0 + 0.05 * bump)) + vec3(0.0, ht, 0.0)
+            let ro = self.cl_roll_v() * s
+            let upw = vec3(cos(th) * sin(ro), cos(ro), 0.0 - sin(th) * sin(ro))
+            let zc = normalize(pos - vec3(0.0, 0.0 - 0.35 * ht, 0.0))
+            let xc = normalize(cross(upw, zc))
+            let yc = cross(zc, xc)
+            let ci = self.draw_pass.camera_inv
+            let e4 = ci * vec4(0.0, 0.0, 0.0, 1.0)
+            let q = p - pos
+            return e4.xyz / max(e4.w, 0.0001) + (ci * vec4(dot(q, xc) * k, dot(q, yc) * k, dot(q, zc), 0.0)).xyz
+        }
+
+        cl_abc_v: fn(set: float) -> vec3 {
+            let pr = self.draw_pass.camera_projection * vec4(1.0, 1.0, 0.0 - 1.0, 1.0)
+            let rv = self.cl_r_v()
+            let k = rv / max(pr.y, 0.0001)
+            let s = 0.5 - 0.5 * cos(3.14159265 * clamp(self.user.w, 0.0, 1.0))
+            let bump = max(sin(3.14159265 * s), 0.0)
+            let th = 1.57079633 * s
+            let ht = 0.4 * clamp(self.user_b.y, 0.0, 1.0) * rv * bump
+            let pos = vec3(sin(th), 0.0, cos(th)) * (rv * (1.0 + 0.05 * bump)) + vec3(0.0, ht, 0.0)
+            let roll = self.cl_roll_v()
+            let ro = roll * s
+            let upw = vec3(cos(th) * sin(ro), cos(ro), 0.0 - sin(th) * sin(ro))
+            let zc = normalize(pos - vec3(0.0, 0.0 - 0.35 * ht, 0.0))
+            let xc = normalize(cross(upw, zc))
+            let yc = cross(zc, xc)
+            let rt = mix(vec3(1.0, 0.0, 0.0), vec3(0.0, 0.0 - sin(roll), 0.0 - cos(roll)), set)
+            let up = mix(vec3(0.0, 1.0, 0.0), vec3(0.0, cos(roll), 0.0 - sin(roll)), set)
+            let ru = vec3(dot(rt, xc) * k, dot(rt, yc) * k, dot(rt, zc))
+            let uu = vec3(dot(up, xc) * k, dot(up, yc) * k, dot(up, zc))
+            let a = max(length(ru), 0.000001)
+            let b = dot(ru, uu) / a
+            return vec3(a, b, max(length(uu - ru * (b / a)), 0.000001))
+        }
+
+        cl_turn_v: fn(set: float, sel: float) -> vec4 {
+            let pr = self.draw_pass.camera_projection * vec4(1.0, 1.0, 0.0 - 1.0, 1.0)
+            let rv = self.cl_r_v()
+            let k = rv / max(pr.y, 0.0001)
+            let s = 0.5 - 0.5 * cos(3.14159265 * clamp(self.user.w, 0.0, 1.0))
+            let bump = max(sin(3.14159265 * s), 0.0)
+            let th = 1.57079633 * s
+            let ht = 0.4 * clamp(self.user_b.y, 0.0, 1.0) * rv * bump
+            let pos = vec3(sin(th), 0.0, cos(th)) * (rv * (1.0 + 0.05 * bump)) + vec3(0.0, ht, 0.0)
+            let roll = self.cl_roll_v()
+            let ro = roll * s
+            let upw = vec3(cos(th) * sin(ro), cos(ro), 0.0 - sin(th) * sin(ro))
+            let zc = normalize(pos - vec3(0.0, 0.0 - 0.35 * ht, 0.0))
+            let xc = normalize(cross(upw, zc))
+            let yc = cross(zc, xc)
+            let rt = mix(vec3(1.0, 0.0, 0.0), vec3(0.0, 0.0 - sin(roll), 0.0 - cos(roll)), set)
+            let up = mix(vec3(0.0, 1.0, 0.0), vec3(0.0, cos(roll), 0.0 - sin(roll)), set)
+            let ci = self.draw_pass.camera_inv
+            let ru = (ci * vec4(dot(rt, xc) * k, dot(rt, yc) * k, dot(rt, zc), 0.0)).xyz
+            let uu = (ci * vec4(dot(up, xc) * k, dot(up, yc) * k, dot(up, zc), 0.0)).xyz
+            // The turn's columns q1, q2, q3, as an axis and an angle.
+            let q1 = ru / max(length(ru), 0.000001)
+            let vp = uu - q1 * dot(q1, uu)
+            let q2 = vp / max(length(vp), 0.000001)
+            let q3 = cross(q1, q2)
+            let tr = q1.x + q2.y + q3.z
+            let mut qw = 1.0
+            let mut qx = 0.0
+            let mut qy = 0.0
+            let mut qz = 0.0
+            if tr > 0.0 {
+                let sq = sqrt(tr + 1.0) * 2.0
+                qw = 0.25 * sq
+                qx = (q2.z - q3.y) / sq
+                qy = (q3.x - q1.z) / sq
+                qz = (q1.y - q2.x) / sq
+            } else {
+                if q1.x > q2.y {
+                    if q1.x > q3.z {
+                        let sq = sqrt(max(1.0 + q1.x - q2.y - q3.z, 0.000001)) * 2.0
+                        qw = (q2.z - q3.y) / sq
+                        qx = 0.25 * sq
+                        qy = (q2.x + q1.y) / sq
+                        qz = (q3.x + q1.z) / sq
+                    } else {
+                        let sq = sqrt(max(1.0 + q3.z - q1.x - q2.y, 0.000001)) * 2.0
+                        qw = (q1.y - q2.x) / sq
+                        qx = (q3.x + q1.z) / sq
+                        qy = (q3.y + q2.z) / sq
+                        qz = 0.25 * sq
+                    }
+                } else {
+                    if q2.y > q3.z {
+                        let sq = sqrt(max(1.0 + q2.y - q1.x - q3.z, 0.000001)) * 2.0
+                        qw = (q3.x - q1.z) / sq
+                        qx = (q2.x + q1.y) / sq
+                        qy = 0.25 * sq
+                        qz = (q3.y + q2.z) / sq
+                    } else {
+                        let sq = sqrt(max(1.0 + q3.z - q1.x - q2.y, 0.000001)) * 2.0
+                        qw = (q1.y - q2.x) / sq
+                        qx = (q3.x + q1.z) / sq
+                        qy = (q3.y + q2.z) / sq
+                        qz = 0.25 * sq
+                    }
+                }
+            }
+            let flip = step(0.0, qw) * 2.0 - 1.0
+            let qv = vec3(qx, qy, qz) * flip
+            let ql = length(qv)
+            if sel > 0.5 {
+                return vec4(mix(vec3(0.0, 1.0, 0.0), qv / max(ql, 0.0000001), step(0.0000001, ql)), 0.0)
+            }
+            return vec4(0.0, 0.0, 0.0, 2.0 * atan2(ql, qw * flip))
+        }
+
+        // THE HOOKS. A piece: grid local x and y (+-0.9 x size) leaned by
+        // the shear (fx_warp), stretched to its two lengths (fx_size), turned
+        // (fx_axis, fx_place.w) and set at its centre (fx_place.xyz).
+        fx_place: fn(id: float, hash: float, t: float) -> vec4 {
+            let pc = self.cl_piece_v(id, 0.0)
+            return vec4(self.cl_map_v(pc.xyz), self.cl_turn_v(self.cl_set_v(id), 0.0).w)
+        }
+
+        fx_axis: fn(id: float, hash: float) -> vec3 {
+            return self.cl_turn_v(self.cl_set_v(id), 1.0).xyz
+        }
+
+        fx_size: fn(id: float, hash: float, t: float) -> vec2 {
+            let ps = self.cl_piece_v(id, 1.0)
+            let abc = self.cl_abc_v(ps.z)
+            return vec2(ps.x * abc.x, ps.y * abc.z) / (1.8 * max(self.shape.z, 0.0001))
+        }
+
+        // Shown: an extra plane while it is placed (cl_extra_v); at either
+        // end the other picture's pieces are gone outright. Mid-swing a piece
+        // seen from behind is dropped in the pixel stage.
+        fx_scale: fn(id: float, hash: float, t: float) -> float {
+            let n = self.cl_count_v()
+            if id > 2.0 * n - 0.5 {
+                let pr = self.draw_pass.camera_projection * vec4(1.0, 1.0, 0.0 - 1.0, 1.0)
+                return self.cl_extra_v(id - 2.0 * n, pr.y / max(pr.x, 0.0001), self.cl_r_v(), 1.0).x
+            }
+            let p3 = clamp(self.user.w, 0.0, 1.0)
+            let set = step(n - 0.5, id)
+            return 1.0 - set * step(p3, 0.0) - (1.0 - set) * step(1.0, p3)
+        }
+
+        // The shear of a tilted piece seen through another lens: the
+        // height's lean onto the width, over the width, in grid units.
+        fx_warp: fn(pos: vec3, normal: vec3, uv: vec2, t: float) -> vec3 {
+            let id = self.geom.geom_id
+            let abc = self.cl_abc_v(self.cl_set_v(id))
+            let sh = self.cl_ratio_v(id) * abc.y / abc.x
+            return vec3(pos.x + sh * pos.y, pos.y, pos.z)
+        }
+
+        // ---- THE PIXEL STAGE ----
+
+        cl_hash_p: fn(x: float) -> float {
+            return fract(sin(x * 12.9898) * 43758.5453)
+        }
+
+        cl_count_p: fn() -> float {
+            return floor(8.0 + 24.0 * clamp(self.user.x, 0.0, 1.0) + 0.5)
+        }
+
+        // THE CUT again, the same body as cl_rect_v.
+        cl_rect_p: fn(i: float, set: float, n: float, asp: float) -> vec4 {
+            let pw = 8.0 * (1.0 + step(15.5, n)) * (1.0 + step(31.5, n))
+            let lv = 3.0 + step(15.5, n) + step(31.5, n)
+            let low = i - pw * floor(i / pw)
+            let depth = lv + step(low + 0.5, n - pw)
+            let lean = mix(1.2, 0.85, set)
+            let mut r = vec4(0.0, 0.0, 1.0, 1.0)
+            let mut node = 1.0
+            let mut bw = 1.0
+            for k in 0..5 {
+                if float(k) < depth {
+                    let q = floor(i / bw)
+                    let bit = q - 2.0 * floor(q * 0.5)
+                    let f = 0.28 + 0.44 * self.cl_hash_p(node * 1.618 + set * 57.31 + 3.7)
+                    if (r.z - r.x) * asp > (r.w - r.y) * lean {
+                        let m = mix(r.x, r.z, f)
+                        r = mix(vec4(r.x, r.y, m, r.w), vec4(m, r.y, r.z, r.w), bit)
+                    } else {
+                        let m = mix(r.y, r.w, f)
+                        r = mix(vec4(r.x, r.y, r.z, m), vec4(r.x, m, r.z, r.w), bit)
+                    }
+                    node = node * 2.0 + bit
+                    bw = bw * 2.0
+                }
+            }
+            return r
+        }
+
+        // An extra plane's patch of its picture, its own size.
+        cl_patch_p: fn(e: float, asp: float) -> vec4 {
+            let w = mix(0.06, 0.26, self.cl_hash_p(e * 7.31 + 5.79))
+            let hv = clamp(w * asp * mix(0.45, 1.7, self.cl_hash_p(e * 7.31 + 7.72)), 0.07, 0.5)
+            let uw = min(w, 0.9)
+            let uh = min(hv, 0.9)
+            let ua = self.cl_hash_p(e * 7.31 + 17.37) * (1.0 - uw)
+            let ub = self.cl_hash_p(e * 7.31 + 19.3) * (1.0 - uh)
+            return vec4(ua, ub, ua + uw, ub + uh)
+        }
+
+        pixel: fn() {
+            // The ground behind the volume: a soft dark well.
+            if self.v_attr.y < -0.5 {
+                let gq = (self.v_uv - vec2(0.5, 0.56)) * vec2(1.78, 1.0)
+                let gg = smoothstep(0.0, 1.05, length(gq))
+                return vec4(vec3(0.115, 0.125, 0.155).mix(vec3(0.026, 0.03, 0.04), gg), 1.0)
+            }
+            let fw = vec2(max(abs(dFdx(self.v_uv.x)) + abs(dFdy(self.v_uv.x)), 0.000001), max(abs(dFdx(self.v_uv.y)) + abs(dFdy(self.v_uv.y)), 0.000001))
+            // ONE-SIDED: a piece seen from behind is not drawn.
+            let cam = self.draw_pass.camera_inv * vec4(0.0, 0.0, 0.0, 1.0)
+            let cpos = cam.xyz / max(cam.w, 0.0001)
+            if dot(self.v_normal, cpos - self.v_world) < 0.0 {
+                discard()
+            }
+            let pr = self.draw_pass.camera_projection * vec4(1.0, 1.0, 0.0 - 1.0, 1.0)
+            let asp = pr.y / max(pr.x, 0.0001)
+            // The instance id, interpolated: rounded back to its integer.
+            let id = floor(self.v_attr.z + 0.5)
+            let n = self.cl_count_p()
+            let mut set = 0.0
+            let mut r = vec4(0.0, 0.0, 1.0, 1.0)
+            if id < 2.0 * n - 0.5 {
+                set = step(n - 0.5, id)
+                let r0 = self.cl_rect_p(id - set * n, set, n, asp)
+                let bl = 0.0005
+                r = vec4(r0.x - bl, r0.y - bl, r0.z + bl, r0.w + bl)
+            } else {
+                let e = id - 2.0 * n
+                set = step(0.5, self.cl_hash_p(e * 7.31 + 1.93))
+                r = self.cl_patch_p(e, asp)
+            }
+            // THE PICTURE: its own deck at its own rectangle.
+            let uv = vec2(mix(r.x, r.z, self.v_uv.x), mix(r.y, r.w, self.v_uv.y))
+            let col = self.deck_a(uv).xyz.mix(self.deck_b(uv).xyz, set)
+            // THE LOOK, mid-swing only: sin(pi s), exactly 0 at both ends.
+            let p3 = clamp(self.user.w, 0.0, 1.0)
+            let s = 0.5 - 0.5 * cos(3.14159265 * p3)
+            let bump = max(sin(3.14159265 * s), 0.0)
+            let fx = smoothstep(0.0, 1.0, bump) * step(0.0001, bump)
+            // SHADE: 0 none, the middle the full look, past it fog and rim
+            // twice as strong.
+            let sa = 2.0 * clamp(self.user_c.x, 0.0, 1.0)
+            let m = fx * min(sa, 1.0)
+            let mut rgb = col
+            if m > 0.0 {
+                // The swing camera again, to light the piece where it hangs
+                // (keep in step with cl_r_v, cl_roll_v and cl_map_v).
+                let f = max(pr.y, 0.0001)
+                let lens = (20.0 + 40.0 * clamp(self.user_b.z, 0.0, 1.0)) * 0.0174532925
+                let rv = 1.0 / tan(lens * 0.5)
+                let k = rv / f
+                let th = 1.57079633 * s
+                let hx = sin(th)
+                let hz = cos(th)
+                let rr = rv * (1.0 + 0.05 * bump)
+                let ht = 0.4 * clamp(self.user_b.y, 0.0, 1.0) * rv * bump
+                let pos = vec3(rr * hx, ht, rr * hz)
+                let tgt = vec3(0.0, 0.0 - 0.35 * ht, 0.0)
+                let sr = clamp(self.user_b.w, 0.0, 1.0) * 2.0 - 1.0
+                let ro = (step(0.0, sr) * 2.0 - 1.0) * (max(abs(sr) - 0.04, 0.0) / 0.96) * 1.57079633 * s
+                let upw = vec3(hz * sin(ro), cos(ro), 0.0 - hx * sin(ro))
+                let zc = normalize(pos - tgt)
+                let xc = normalize(cross(upw, zc))
+                let yc = cross(zc, xc)
+                let g = self.draw_pass.camera_view * vec4(self.v_world, 1.0)
+                let qv = vec3(g.x / k, g.y / k, g.z)
+                let dist = max(length(qv), 0.0001)
+                let vdir = (xc * qv.x + yc * qv.y + zc * qv.z) / (0.0 - dist)
+                let nrm = vec3(set, 0.0, 1.0 - set)
+                let lgt = normalize(vec3(0.42, 0.78, 0.62))
+                let ndv = abs(dot(nrm, vdir))
+                let shade = 0.82 + 0.26 * max(dot(nrm, lgt), 0.0)
+                let graze = mix(0.3, 1.0, smoothstep(0.03, 0.55, ndv))
+                let spec = pow(max(dot(nrm, normalize(lgt + vdir)), 0.0), 56.0) * 0.2
+                let cd = length(pos)
+                let fog = smoothstep(cd - 0.44 * rv, cd + 0.8 * rv, dist) * 0.5 * max(sa, 1.0)
+                let ed = min(min(self.v_uv.x, 1.0 - self.v_uv.x) / fw.x, min(self.v_uv.y, 1.0 - self.v_uv.y) / fw.y)
+                let rim = (1.0 - smoothstep(0.6, 1.9, ed)) * max(sa, 1.0)
+                let lit = col * (shade * graze) + vec3(spec, spec, spec) + vec3(1.0, 0.96, 0.9) * (rim * 0.28)
+                rgb = col.mix(lit.mix(vec3(0.06, 0.068, 0.088), fog), m)
+            }
+            return vec4(rgb, 1.0)
+        }
+    }
+}

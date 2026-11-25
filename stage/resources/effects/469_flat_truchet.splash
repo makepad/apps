@@ -1,0 +1,24 @@
+// TRUCHET — flat red ribbons carrying the line, laid as a Truchet pattern
+// and woven into long winding strands, the type flowing along every strand
+// without a break. FORM picks one of seven: a flat field, a spiral between
+// two poles, a tunnel flown through, a sphere seen from outside or inside,
+// or a cube seen from outside or inside. Every form closes its loop every
+// 32 bars.
+//
+// Drawn by the kinetic kit `469_flat_truchet` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "Truchet"
+    engine: "kinetic"
+    kit: "469_flat_truchet"
+    category: "generative"
+    seed: 432
+    text_source: "input"
+    text: "ROLL WITH IT"
+    case: "upper"
+    color_bg: #x000000
+    color_a: #xffffff
+    color_b: #x000000
+    color_c: #xff0000
+}

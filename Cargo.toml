@@ -3,8 +3,10 @@
 # `fab/` is Fab: the 3D modeler and slicer (design, mechanics, slicing and printing) and its
 # electronics suite (schematic, board, routing, simulation, firmware and the bench). The app is
 # `makepad-fab` (fab/app). `create/` is Makepad Create, where two people and their AIs finish
-# the HDRI and atmosphere engine, the asset data model, the model scripts, the app shell, the
-# explorer's motion kit and the studio registry.
+# Makepad Synth. `engine/` and `libs/` hold the shared crates Fab and other apps use: the HDRI and
+# atmosphere engine, the asset data model, the model scripts, the app shell, the explorer's motion
+# kit and the studio registry, and Story's engine (Motion, the asset stack, the VJ effects), which
+# arrives with the crates under `stage/libs/` and `story/` ahead of Makepad Story itself.
 #
 # This repository has no workspace of its own. It is cloned into a Makepad checkout at
 # `apps/<dir>`, and its crates join Makepad's workspace, so Makepad's crates compile once for them
@@ -113,6 +115,46 @@ makepad-app-synth     = { path = "synth" }
 makepad-explore-kit   = { path = "libs/explore_kit" }
 makepad-studio-api    = { path = "libs/studio_api" }
 
-# Makepad Story's crates and the engine crates it shares with Stage and Work, moved here with Story.
+# Makepad Story's crates and the engine crates it shares with Stage and Work, moved here with Story:
+# the motion engine with its fonts, kits and renderers, the asset stack, the VJ effects and the Stage
+# libraries.
 # Storyboards: the 2D board the edit is made from, its diffs and incremental edit updates.
 makepad-story-storyboard = { path = "story/libs/storyboard" }
+makepad-asset-client  = { path = "engine/asset/client" }
+makepad-asset-store   = { path = "engine/asset/store" }
+makepad-asset-importer = { path = "engine/asset/importer" }
+# Modelling (shared by Sandbox and Stage): the Splash model builder and the
+# build service with its store cache.
+makepad-model-build   = { path = "engine/model_build" }
+# Stage's host of the model build service (its own store session).
+makepad-stage-model-host = { path = "engine/model_host" }
+makepad-stage-ui      = { path = "stage/libs/stage_ui" }
+makepad-stage-audio-media = { path = "engine/audio_media" }
+makepad-stage-asset-stream = { path = "stage/libs/asset_stream" }
+makepad-stage-audio-wave = { path = "stage/libs/audio_wave" }
+makepad-stage-live-video = { path = "stage/libs/live_video" }
+# The rendering kit: every VFX as keyable GPU passes (CUTS.md §10.2).
+makepad-stage-render-kit = { path = "engine/render_kit" }
+# Motion graphics: AI-authored Splash documents drawn on the GPU (CUTS.md §10.2).
+makepad-motion        = { path = "engine/motion" }
+# The document font table: families, files, licences, where the files are.
+makepad-doc-fonts     = { path = "engine/fonts" }
+# Drawing Motion frames (vj_fx presets and Scene3D behind features).
+makepad-motion-draw   = { path = "engine/motion_draw" }
+# Kinetic type: glyph shapes and records, a Splash animator kernel per glyph
+# and the instanced glyph draw the kits run on (Motion, the VJ, Sandbox).
+makepad-kinetic-type-live = { path = "engine/kinetic_type" }
+# The kinetic type kits by name (Motion, the VJ, Sandbox).
+makepad-kinetic-kits  = { path = "engine/kinetic_kits" }
+# 3D motion graphics at three.js level: the Scene3D layer's scene graph,
+# geometry, materials, lights, GLB animation and post (CUTS.md §10.2).
+makepad-stage-motion3d = { path = "engine/motion3d" }
+makepad-stage-vj-fx   = { path = "stage/libs/vj_fx" }
+# The content expansion interface and the two packs on it: the VJ effects
+# and the kinetic type kits, as Motion, the edit renderer and the tools draw them.
+makepad-content-packs = { path = "engine/content_packs" }
+makepad-stage-vj-pack = { path = "stage/libs/vj_pack" }
+makepad-kinetic-pack  = { path = "stage/libs/kinetic_pack" }
+# Realtime GPU datamosh: P-frame motion transfer and the datamosh
+# transition (its demo is the crate's `datamosh_demo` example).
+makepad-datamosh      = { path = "stage/libs/datamosh" }

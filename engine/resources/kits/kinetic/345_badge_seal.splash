@@ -1,0 +1,142 @@
+// BADGE SEAL — the song title as an emblem: the title runs round a ring
+// inside a serrated gold edge, around a red centre that pulses on every
+// beat. The title ring turns one full revolution per bar, the serration
+// creeps the other way, and at the end of every phrase (16 beats) the
+// whole badge flips over like a coin and comes up with its colours
+// inverted, until the next phrase flips it back.
+// Built from four copies of the text: copy 0 the title ring, copies 1 and
+// 3 the serration (every letter laid flat into a tooth, two per letter),
+// copy 2 the centre rosette (the letters laid flat, fanned round and
+// scaled up behind).
+// Round 2: real materials and a clean bloom — the teeth are polished gold
+// (a studio reflection, a hard specular), the title enamel, the rosette
+// glossy lacquer that swells with the beat and the kick; only speculars
+// and the rosette's pulse bloom, nothing hazes. The flipped side reads as
+// cobalt teeth and a teal rosette with the title in ice white. Framed
+// tighter.
+// Dials: RADIUS (0.2x to 1.15x: at rest the badge fills 92 % of the
+// frame's height; past rest its teeth run off the frame's edge as
+// decoration while the title stays whole), SERRATION (the teeth's tilt),
+// CENTRE (the rosette size), ORBIT (turns the title ring round the badge),
+// TEETH (the size of the gold teeth), CROWN (how far out the ring of teeth
+// sits, 0.2x to 1.4x), AURA (how bright the halo behind the badge glows),
+// BEAT (how hard the beat drives the badge: 0 no rosette pulse and the
+// teeth creep without catching back on the bar, 1 the full beat; a light
+// touch by default; the phrase's coin flip stays).
+// FIT: the whole badge, its teeth included, stays inside 95 % of the
+// frame's shorter side: it zooms out about the frame's centre in a
+// portrait frame, or when TEETH or CROWN spread it past that. Past
+// RADIUS's rest the teeth are held to the size they have there and only
+// the title to the 95 %, so the badge grows past the frame and its teeth
+// run off it.
+fn qface(d) {
+    let ax = vec3(0.0 - d.y, d.x, 0.0)
+    let s = length(ax)
+    if s < 0.00001 { vec4(0.0, 0.0, 0.0, 1.0) } else { quat_axis_angle(ax / s, atan2(s, d.z)) }
+}
+Kinetic{
+    name: "Badge Seal"
+    text: "Stage Seal"  case: @upper  font: @bold
+    size: 1.0  depth: 0.32  copies: 4
+    camera: {dist: 17.0 fov: 32}
+    colors: {bg: #x0a1330 a: #xf7e8b8 b: #xd39c2e c: #xb3223a}
+    dials: {radius: 0.5 serration: 0.5 centre: 0.5 orbit: 0.5 teeth: 0.5 crown: 0.5 aura: 0.5 beat_amt: 0.25}
+    post: [Glow{threshold: 1.05 strength: 0.5}]
+    glyph: fn(g, o) {
+        let c = g.copy
+        let n = max(g.count, 1.0)
+        let big = 3.0 * (knob(radius) - max(radius - 0.5, 0.0) * 1.3)
+        let tw = max(width, 0.001)
+        let flat = qx(PI * 0.5)
+        // The part: title ring, rosette, or teeth: (x, y, z, scale).
+        let th0 = PI * 0.5 - g.rest.x / tw * TAU * 0.9 - bar * TAU - (orbit - 0.5) * 4.0
+        let sc = 3.4 * knob(centre) * (1.0 + 0.16 * pulse * beat_amt + 0.1 * bass)
+        let k = g.index + step(2.5, c) * 0.5
+        let th1 = (k + 0.5) / n * TAU - (bar + (1.0 - beat_amt) * floor(beat * 0.25)) * 0.5
+        let re = big * 1.34 * (knob(crown) - max(crown - 0.5, 0.0) * 0.8)
+        let pp = if c < 0.5 { vec4(cos(th0) * big, sin(th0) * big, 0.0, TAU * big * 0.9 / tw * 0.88) } elif abs(c - 2.0) < 0.5 { vec4(0.0, 0.0, -4.2, sc * big / 3.0) } else { vec4(cos(th1) * re, sin(th1) * re, -2.4, 2.9 * big / 3.0 * knob(teeth)) }
+        let face = qface(normalize(vec3(0.0, 0.0, 20.0 * size) - pp.xyz))
+        let spin = (g.index + 0.5) / n * PI + time * 0.2
+        let tooth = 0.9 * knob(serration) * 0.5
+        let turn = if c < 0.5 { qz(atan2(pp.y, pp.x) - PI * 0.5) } elif abs(c - 2.0) < 0.5 { quat_mul(face, quat_mul(qz(spin), flat)) } else { quat_mul(face, quat_mul(qz(atan2(pp.y, pp.x) + PI * 0.5 + tooth), flat)) }
+        // The coin flip over the last beat of the phrase.
+        let e = smoothstep(15.0, 16.0, wrap(beat, 16.0))
+        let f = e * PI - step(0.5, e) * PI
+        o.pos = vec3(pp.x * cos(f) + pp.z * sin(f), pp.y, pp.z * cos(f) - pp.x * sin(f))
+        o.rot = quat_mul(qy(f), turn)
+        o.scale = vec3(pp.w)
+        let inv = wrap(floor(beat / 16.0) + step(0.5, e), 2.0)
+        o.attr = vec4(c, inv, 0.0, 0.0)
+    }
+    // FIT: the title ring (at 0) and the teeth's tips (2.4 behind) within
+    // 95 % of the frame's shorter side, seen from 17 away at the vertical
+    // fov of 32 degrees (0.27241 = tan 16 x 0.95): 1 at rest in every
+    // landscape and square frame. The teeth reach further out as SERRATION
+    // tilts them past rest.
+    fit_whole: fn() -> float {
+        let big = 3.0 * (knob(self.radius()) - max(self.radius() - 0.5, 0.0) * 1.3)
+        // The teeth as RADIUS's rest has them (past it they may run off).
+        let bt = big - 3.0 * max(self.radius() - 0.5, 0.0) * 0.3
+        let re = bt * 1.34 * (knob(self.crown()) - max(self.crown() - 0.5, 0.0) * 0.8)
+        let ext = max(big * 1.232 / 17.0, (re + bt * 0.3867 * knob(self.teeth()) * (1.0 + 0.6 * max(self.serration() - 0.5, 0.0))) / 19.4)
+        return min(1.0, 0.27241 * min(self.k_view.x / max(self.k_view.y, 1.0), 1.0) / ext)
+    }
+    // The FIT in the vertex stage: the glyph's point zoomed toward the
+    // frame's centre (camera x and y scaled, depth kept), so the whole
+    // picture shrinks true to shape; nothing moves while the fit is 1.
+    deform: fn(p: vec3) -> vec3 {
+        let f = self.fit_whole()
+        if f > 0.99999 {
+            return p
+        }
+        let s = self.scale
+        if abs(s.x * s.y * s.z) < 0.000000001 {
+            return p
+        }
+        let sp = p * s
+        let k = self.shear
+        let w = self.qrot(self.rot, vec3(sp.x + k.x * sp.y, sp.y + k.y * sp.x, sp.z)) + self.pos
+        let c = self.draw_pass.camera_view * vec4(w.x, w.y, w.z, 1.0)
+        let z = (self.draw_pass.camera_inv * vec4(c.x * f, c.y * f, c.z, 1.0)).xyz
+        let q = self.rot
+        let v = self.qrot(vec4(0.0 - q.x, 0.0 - q.y, 0.0 - q.z, q.w), z - self.pos)
+        let det = 1.0 - k.x * k.y
+        return vec3((v.x - k.x * v.y) / det, (v.y - k.y * v.x) / det, v.z) / s
+    }
+    look: fn() -> vec4 {
+        let nn = self.n()
+        let vd = self.vd()
+        let key = max(dot(nn, vec3(0.3, 0.5, 0.8)), 0.0)
+        let fill = max(dot(nn, vec3(-0.6, -0.2, 0.75)), 0.0)
+        let h = normalize(vec3(0.3, 0.5, 0.8) + vd)
+        let spec = pow(max(dot(nn, h), 0.0), 60.0)
+        let fres = pow(1.0 - clamp(abs(dot(nn, vd)), 0.0, 1.0), 3.0)
+        let r = nn * (2.0 * dot(nn, vd)) - vd
+        let c = self.attr.x
+        let inv = self.attr.y
+        let cap = 1.0 - step(1.5, self.face)
+        // Title: enamel (cream, or ice white on the flipped side).
+        let ink = self.col_a.xyz.mix(vec3(0.84, 0.92, 1.0), inv)
+        let mut rgb = ink * (0.62 + 0.28 * key + 0.08 * fill) * (0.5 + 0.5 * cap) + vec3(1.0, 1.0, 1.0) * spec * 0.5 * cap
+        if c > 0.5 {
+            // Teeth: polished metal reading a studio (sky strip, dark floor).
+            let metal = self.col_b.xyz.mix(vec3(1.0, 1.0, 1.0) - self.col_b.xyz, inv)
+            let studio = 0.7 + 0.35 * smoothstep(-0.2, 0.5, r.y) + 0.35 * exp(0.0 - pow((r.y - 0.3) * 6.0, 2.0))
+            rgb = metal * (0.62 + 0.3 * key) * studio + metal * fres * 0.3 + vec3(1.0, 0.97, 0.9) * spec * 0.9
+        }
+        if abs(c - 2.0) < 0.5 {
+            // Rosette: glossy lacquer, the only broad part that blooms, on the beat.
+            let lac = self.col_c.xyz.mix(vec3(1.0, 1.0, 1.0) - self.col_c.xyz, inv)
+            let hit = max(self.pulse * self.beat_amt(), clamp(self.audio_hit.x, 0.0, 1.0))
+            rgb = lac * (0.6 + 0.35 * key) * (1.0 + 0.55 * hit) + vec3(1.0, 1.0, 1.0) * spec * 0.7
+        }
+        return vec4(rgb, 1.0)
+    }
+    backdrop: fn() -> vec4 {
+        let uv = self.pos
+        let aspect = self.k_view.x / max(self.k_view.y, 1.0)
+        let q = vec2((uv.x - 0.5) * aspect, uv.y - 0.5)
+        let halo = exp(0.0 - dot(q, q) * 3.0)
+        return vec4(self.col_bg.xyz * (0.8 + 0.5 * halo * (self.aura() * self.aura() * 4.0)), 1.0)
+    }
+}

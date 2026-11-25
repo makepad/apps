@@ -1,0 +1,79 @@
+// SHUFFLE — strips shuffle along their own length at a per-strip speed
+// drawn fresh from a hash every beat; a rhythmic slice-and-scramble.
+// The speed is quantised on floor(beat), never a running accumulator:
+// each strip's speed is fixed for the whole beat and the shift resets
+// to zero at the top of the next one.
+//
+// AXIS is two-sided. The side picks the strips: left of centre they are
+// horizontal and slide sideways (the old Shuffle H), right of centre
+// they are vertical and slide up and down (the old Shuffle V). The
+// distance from centre is the old AMOUNT. Centre is the clean picture,
+// so the strips turn where nothing shows.
+//
+//   H side          V side          what it gives
+//   0.48  .. 0.50   0.50  .. 0.52   clean picture (dead zone)
+//   0.36  .. 0.48   0.52  .. 0.64   fades in, clean up to old AMOUNT 0
+//   0.34  .. 0.36   0.64  .. 0.66   old AMOUNT 0
+//   0.195 .. 0.34   0.66  .. 0.805  old AMOUNT 0 to 0.5
+//   0.155 .. 0.195  0.805 .. 0.845  old AMOUNT 0.5, held flat
+//   0.01  .. 0.155  0.845 .. 0.99   old AMOUNT 0.5 to 1
+//   0     .. 0.01   0.99  .. 1      old AMOUNT 1, full scramble
+//
+// AXIS 0.175 is Shuffle H as it shipped, 0.825 is Shuffle V as it
+// shipped. COUNT and SPEED are unchanged.
+//
+// DIALS: COUNT sets how many strips, SPEED how far they run in a beat,
+// AXIS as above. SWING brings the strips home before the beat ends: at
+// 0 they run out all beat and jump back on the next, toward 1 they run
+// out and back in one arc, so the picture reassembles on every beat.
+// SHADE lights each strip at its own level, fresh every beat: even at 0.
+{
+    name: "Shuffle"
+    engine: "screen"
+    category: "transform"
+    input0: "test"
+
+    dials: [
+        {name: "COUNT", bind: "p0", default: 0.5},
+        {name: "SPEED", bind: "p1", default: 0.5},
+        {name: "AXIS", bind: "p2", default: 0.175},
+        {name: "SWING", bind: "p4", default: 0.0},
+        {name: "SHADE", bind: "p5", default: 0.0}
+    ]
+
+    post: [
+        Glow{gate: 1 threshold: 0.6 strength: 0.2625 radius: 0.5}
+    ]
+
+    shader: draw.DrawVjFxScreen {
+        fx_color: fn(uv: vec2, content: vec4, cmix: float) -> vec4 {
+            // AXIS: the side picks the strips, the distance from centre
+            // is the blend. hor and vert are exactly 0 or 1.
+            let d = self.user.z * 2.0 - 1.0
+            let vert = step(0.0, d)
+            let hor = 1.0 - vert
+            let m = abs(d)
+            // Dead zone to 0.04, fade-in to 0.28, then the old AMOUNT
+            // dial as a, held at 0.5 from 0.61 to 0.69 and full at 0.98.
+            let gate = clamp((m - 0.04) / 0.24, 0.0, 1.0)
+            let a = 0.5 * clamp((m - 0.32) / 0.29, 0.0, 1.0) + 0.5 * clamp((m - 0.69) / 0.29, 0.0, 1.0)
+            let strips = mix(6.0, 24.0, self.user.x)
+            let idx = floor((uv.y * hor + uv.x * vert) * strips)
+            let beat_id = floor(self.time_beat.y)
+            let bphase = fract(self.time_beat.y)
+            let h = fract(sin(idx * 12.9898 + beat_id * 3.713 + 5.0) * 43758.5453)
+            let speed = (h - 0.5) * 2.0 * (0.3 + 1.4 * self.user.y)
+            // SWING: from the straight run (0) to out and back in one arc (1).
+            let shift = speed * mix(bphase, sin(bphase * 3.14159265), self.user_b.x)
+            let wh = vec2(fract(uv.x + shift), uv.y)
+            let wv = vec2(uv.x, fract(uv.y + shift))
+            let w = wh * hor + wv * vert
+            // SHADE: each strip's own light level, even at 0.
+            let tex = self.tex0.sample(w).xyz * (1.0 - self.user_b.y * 0.7 * fract(h * 13.7))
+            let base = self.tex0.sample(uv)
+            let amount = (0.3 + 0.7 * a) * gate
+            let out = base.xyz.mix(tex, amount)
+            return vec4(out, 1.0)
+        }
+    }
+}

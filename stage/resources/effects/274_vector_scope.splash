@@ -1,0 +1,65 @@
+// VECTOR SCOPE — the waveform as a glowing oscilloscope beam, drawn as a
+// phase portrait (x = the signal, y = the signal a moment ago): a tone
+// draws an ellipse, a chord a rosette, a kick a loop that swells and
+// collapses. Slow parts of the beam dwell hot, fast jumps go faint, and a
+// short feedback keeps the phosphor glowing (engine: scope).
+//
+// Dials: GAIN deflects the beam harder on the music, BEAM pumps the beam
+// width on the kick, DEPTH spreads the earlier traces deeper, MORPH bends
+// the portrait into the polar ring; TRACES draws up to nine earlier
+// windows receding behind the live one, ANGLE turns the figure 0..90
+// degrees, AFTERGLOW shortens or lengthens the phosphor trail, FACE hides
+// the graticule or lights it up.
+{
+    name: "Vector Scope"
+    engine: "scope"
+    category: "generative"
+    seed: 5
+
+    mode: "xy"
+    mode_b: "polar"
+    points: 1400
+    traces: "floor(1.0 + 8.0*p5)"
+    window: 0.035
+    delay_ms: 2.4
+    size: 3.4
+    gain: 2.2
+    agc: 0.7
+    width: 0.02
+    beam: 1.1
+    angle: "45.0 + 90.0*(p6 - 0.5)"
+    graticule: "0.35 * (2.0*p8)"
+    spin: 0.05
+
+    beat_pulse: 0.4
+    fog: 0.0
+    p4: "0.5 - 0.5 * cos(bar * 6.2831853 * 0.25)"
+    p1: "0.8 * kick"
+    dials: [
+        {name: "GAIN", bind: "p0", default: 0.0},
+        {name: "BEAM", bind: "p1", default: 0.0},
+        {name: "DEPTH", bind: "p2", default: 0.0},
+        {name: "MORPH", bind: "p4", default: 0.0},
+        {name: "TRACES", bind: "p5", default: 0.0},
+        {name: "ANGLE", bind: "p6", default: 0.5},
+        {name: "AFTERGLOW", bind: "p7", default: 0.5},
+        {name: "FACE", bind: "p8", default: 0.5}
+    ]
+
+    color_bg: #x010402
+    color_a: #x38ff8c
+    color_b: #x1a7cff
+    color_c: #xeaffea
+
+    post: [
+        Feedback{amount: "0.6 + 0.6*(p7 - 0.5)" zoom: 1.004 rotate: 0.0 dim: 0.9}
+        Glow{gate: 1 threshold: 0.3 strength: 0.375 radius: 0.75}
+    ]
+
+    shader: draw.DrawVjFxScope {
+        fx_color: fn(t: float, attr: vec4, normal: vec3, wpos: vec3) -> vec4 {
+            let beam = self.col_a.mix(self.col_c, smoothstep(0.35, 1.0, t))
+            return beam.mix(self.col_b, clamp(attr.x * 1.2, 0.0, 1.0))
+        }
+    }
+}

@@ -1,0 +1,261 @@
+// race_hud — the HUD of a race instance (`let derby = game.race({...})`):
+// the tower (position, lap, clocks), the speedo, the start lights and
+// countdown, the GO and lap banners, the map and the finish card. Use it from
+// a game with one line:
+//
+//   mod.libs.race_hud.parts(derby, mod.libs.race_hud.Opts{range: 900})
+//
+// `parts` registers every default part for the instance; they show in the
+// panes of its drivers and go with it. Options (`Opts` holds the defaults; a
+// game overrides what it wants): `tower`, `clocks`, `delta`, `speedo`,
+// `standings`, `gaps`, `lights`, `countdown`, `go`, `lap_banner`, `map`, `finish` (false leaves
+// that part out and the game registers its own, built with the named builders
+// below), `laps` (the distance, for the standings), `range` (world metres from the map's middle to its edge), `track`
+// (the circuit as a list of world points, vec3 or vec2, drawn on the map as a closed line; `targets`: marks
+// on the map, the same kind of list), `title`
+// (the race's name), `controls` (a line of keys along the bottom) and `again`
+// (what to press after the flag; shown once you have finished). The strings
+// are empty for none; `show` is a Bool field that must hold for the race's panels
+// to show (a game's phases: loading, replay, results). Every builder takes the instance and the options and
+// returns the part.
+//
+// Shared library: edit here and every game that uses it follows.
+
+let Opts = {tower: true, clocks: true, delta: true, gaps: true, standings: true, speedo: true, lights: true, countdown: true, go: true,
+            lap_banner: true, map: true, finish: true, laps: 3, range: 600.0, track: [], targets: [], title: "", controls: "", again: "", show: nil}
+
+// The fields a part shows `when`: its own, and the game's `show` when it has one.
+fn gate(o, own) {
+    if o.show == nil { return own }
+    return [own, o.show]
+}
+
+// The position and the lap: top left.
+fn tower(derby, o) {
+    HudPart{dock: hud.Dock.TopLeft priority: 30 of: derby when: o.show
+        HudPanel{flow: Down gap: hud.Space.S
+            HudPanel{variant: hud.PanelVariant.Bare flow: Down gap: hud.Space.Xs compact_row: true
+                HudCaption{text: "POSITION"}
+                HudNumber{bind: derby.rank max: derby.racers format: hud.NumFormat.XOfY step: hud.Step.Hero tone: hud.Tone.Accent}
+            }
+            HudPanel{variant: hud.PanelVariant.Bare flow: Down gap: hud.Space.Xs compact_row: true
+                HudCaption{text: "LAP"}
+                HudNumber{bind: derby.race_lap max: derby.laps format: hud.NumFormat.XOfY step: hud.Step.Value}
+            }
+        }
+    }
+}
+
+// The lap in progress and the best lap, under the tower.
+fn clocks(derby, o) {
+    HudPart{dock: hud.Dock.TopLeft priority: 20 of: derby when: o.show
+        HudPanel{flow: Down gap: hud.Space.S
+            HudPanel{variant: hud.PanelVariant.Bare flow: Down gap: hud.Space.Xs compact_row: true
+                HudCaption{text: "TIME"}
+                HudNumber{bind: derby.lap_clock format: hud.NumFormat.ClockMs step: hud.Step.Value cells: 8.0}
+            }
+            HudPanel{variant: hud.PanelVariant.Bare flow: Down gap: hud.Space.Xs compact_row: true
+                HudCaption{text: "BEST"}
+                HudNumber{bind: derby.best_lap format: hud.NumFormat.ClockMs step: hud.Step.Label tone: hud.Tone.Accent cells: 8.0}
+            }
+        }
+    }
+}
+
+// The lap against the best, green when up and red when down.
+fn delta_faster(derby, o) {
+    HudPart{dock: hud.Dock.TopLeft priority: 10 of: derby when: gate(o, derby.delta_faster)
+        HudPanel{variant: hud.PanelVariant.Bare flow: Right gap: hud.Space.S
+            HudCaption{text: "DELTA"}
+            HudNumber{bind: derby.delta format: hud.NumFormat.DeltaMs step: hud.Step.Label tone: hud.Tone.Good cells: 7.0}
+        }
+    }
+}
+fn delta_slower(derby, o) {
+    HudPart{dock: hud.Dock.TopLeft priority: 10 of: derby when: gate(o, derby.delta_slower)
+        HudPanel{variant: hud.PanelVariant.Bare flow: Right gap: hud.Space.S
+            HudCaption{text: "DELTA"}
+            HudNumber{bind: derby.delta format: hud.NumFormat.DeltaMs step: hud.Step.Label tone: hud.Tone.Bad cells: 7.0}
+        }
+    }
+}
+
+// The interval to the car in front and the car behind, each while there is one.
+fn gap_ahead(derby, o) {
+    HudPart{dock: hud.Dock.TopLeft priority: 9 of: derby when: gate(o, derby.has_gap_ahead)
+        HudPanel{flow: Right gap: hud.Space.S
+            HudCaption{text: "AHEAD"}
+            HudNumber{bind: derby.gap_ahead format: hud.NumFormat.ClockMs step: hud.Step.Label tone: hud.Tone.Warn cells: 8.0}
+        }
+    }
+}
+fn gap_behind(derby, o) {
+    HudPart{dock: hud.Dock.TopLeft priority: 8 of: derby when: gate(o, derby.has_gap_behind)
+        HudPanel{flow: Right gap: hud.Space.S
+            HudCaption{text: "BEHIND"}
+            HudNumber{bind: derby.gap_behind format: hud.NumFormat.ClockMs step: hud.Step.Label tone: hud.Tone.Muted cells: 8.0}
+        }
+    }
+}
+
+// Who is where: one line per car, in running order, from the race's own standings.
+fn standings(derby, o) {
+    HudPart{dock: hud.Dock.Left priority: 10 of: derby when: o.show
+        HudPanel{flow: Down gap: hud.Space.Xs
+            HudCaption{text: "STANDINGS"}
+            HudTable{bind: derby.standings width: 300.0 rows_max: 8.0 weights: [1, 5, 4] zebra: false
+                on_render: || {
+                    ui.clear()
+                    let order = derby.standings()
+                    for i in 0..order.len() {
+                        let s = order[i]
+                        let state = if s.finished { "finished" } else { "lap " + min(s.lap + 1, o.laps) + "/" + o.laps }
+                        ui.row(i + 1, game.tag(s.entity), state)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The tacho ring with the gear and the speed in it, bottom right.
+fn speedo(derby, o) {
+    HudPart{dock: hud.Dock.BottomRight priority: 30 of: derby when: o.show
+        HudPanel{flow: Overlay align: Align{x: 0.5 y: 0.5}
+            HudRing{bind: player.rpm_frac max_value: 1.0 size: 190.0 thickness: 12.0 sweep: 270.0 tone: hud.Tone.Accent}
+            HudPanel{variant: hud.PanelVariant.Bare flow: Down align: Align{x: 0.5 y: 0.5} gap: hud.Space.Xs
+                HudNumber{bind: player.gear format: hud.NumFormat.Gear step: hud.Step.Hero cells: 2.0 align: 0.5}
+                HudNumber{bind: player.speed_kph step: hud.Step.Value cells: 3.0 align: 0.5 tone: hud.Tone.Accent}
+                HudCaption{text: "KM/H"}
+            }
+        }
+    }
+}
+
+// The shift light, over the speedo while the engine is at its limit.
+fn shift_light(derby, o) {
+    HudPart{dock: hud.Dock.BottomRight priority: 20 of: derby when: gate(o, player.shift)
+        HudPanel{variant: hud.PanelVariant.Bare
+            HudText{text: "SHIFT" step: hud.Step.Value tone: hud.Tone.Bad caps: true}
+        }
+    }
+}
+
+// Five lamps that light one by one while the grid is held.
+fn lights(derby, o) {
+    HudPart{dock: hud.Dock.Top priority: 40 of: derby when: gate(o, derby.counting)
+        HudPanel{
+            HudPips{bind: derby.lights max_value: 5.0 shape: hud.PipShape.Light tone: hud.Tone.Bad step: hud.Step.Hero}
+        }
+    }
+}
+
+// The second that is left, large in the middle of the pane.
+fn countdown(derby, o) {
+    let doc = game.motion("race_hud/countdown")
+    HudPart{dock: hud.Dock.Full priority: 5 of: derby
+        HudMotion{doc: doc when: gate(o, derby.counting) play: hud.Play.Hold fit: hud.MotionFit.Fit
+            inputs: {secs: derby.countdown accent: hud.Tone.Bad}}
+    }
+}
+
+// GO!, as the lights go out.
+fn go(derby, o) {
+    let doc = game.motion("race_hud/go")
+    HudPart{dock: hud.Dock.Full priority: 6 of: derby
+        HudMotion{doc: doc on: derby.ev.start fit: hud.MotionFit.Fit
+            inputs: {accent: hud.Tone.Good}}
+    }
+}
+
+// A banner at every line crossing: the lap that begins, or the final one,
+// and the time of the lap just done.
+fn lap_banner(derby, o) {
+    let doc = game.motion("race_hud/lap_banner")
+    HudPart{dock: hud.Dock.Full priority: 4 of: derby
+        HudMotion{doc: doc on: derby.ev.lap fit: hud.MotionFit.Fit
+            inputs: {lap: derby.ev.lap.lap laps: derby.laps time: derby.ev.lap.time accent: hud.Tone.Accent}}
+    }
+}
+
+// World points for the map: vec3 (x, y, z) or vec2 (x, z) in, vec2 out.
+fn map_points(list) {
+    let out = []
+    for p in list {
+        if p.z == nil { out.push(p) } else { out.push(vec2(p.x, p.z)) }
+    }
+    return out
+}
+
+// Every car on the map, yours the arrow. `range` is the world metres from
+// the middle to the edge.
+fn race_map(derby, o) {
+    HudPart{dock: hud.Dock.TopRight priority: 30 of: derby when: o.show
+        HudMap{dots: map.dots bind: map.heading size: 200.0 range: o.range round: false heading_up: false tone: hud.Tone.Accent
+            points: map_points(o.track) closed: true targets: map_points(o.targets)}
+    }
+}
+
+// The flag: your finishing position and your race time.
+fn finish_card(derby, o) {
+    HudPart{dock: hud.Dock.Center priority: 50 of: derby when: gate(o, derby.finished)
+        HudPanel{flow: Down gap: hud.Space.S align: Align{x: 0.5 y: 0.5}
+            HudPanel{variant: hud.PanelVariant.Bare flow: Right gap: hud.Space.S align: Align{x: 0.5 y: 0.5}
+                HudIcon{icon: hud.IconName.Flag step: hud.Step.Hero tone: hud.Tone.Accent}
+                HudCaption{text: "CHEQUERED FLAG"}
+            }
+            HudNumber{bind: derby.rank format: hud.NumFormat.Ordinal step: hud.Step.Display tone: hud.Tone.Accent cells: 3.0 align: 0.5}
+            HudNumber{bind: derby.total format: hud.NumFormat.ClockMs step: hud.Step.Value}
+        }
+    }
+}
+
+// The race's name, over the middle of the pane's top edge.
+fn title(derby, o) {
+    HudPart{dock: hud.Dock.Top priority: 10 of: derby
+        HudText{text: o.title step: hud.Step.Label tone: hud.Tone.Muted caps: true}
+    }
+}
+
+// A line of controls along the bottom edge.
+fn controls(derby, o) {
+    HudPart{dock: hud.Dock.Bottom priority: 1 of: derby
+        HudText{text: o.controls step: hud.Step.Caption tone: hud.Tone.Muted}
+    }
+}
+
+// What to press once the flag has fallen.
+fn again(derby, o) {
+    HudPart{dock: hud.Dock.Bottom priority: 10 of: derby when: derby.finished
+        HudText{text: o.again step: hud.Step.Label}
+    }
+}
+
+// Register the default parts of `derby` (again for a later race: the parts of
+// an ended race go with it).
+fn parts(derby, o) {
+    if o.title != "" { game.hud_part(title(derby, o)) }
+    if o.controls != "" { game.hud_part(controls(derby, o)) }
+    if o.again != "" { game.hud_part(again(derby, o)) }
+    if o.tower { game.hud_part(tower(derby, o)) }
+    if o.clocks { game.hud_part(clocks(derby, o)) }
+    if o.standings { game.hud_part(standings(derby, o)) }
+    if o.delta {
+        game.hud_part(delta_faster(derby, o))
+        game.hud_part(delta_slower(derby, o))
+    }
+    if o.gaps {
+        game.hud_part(gap_ahead(derby, o))
+        game.hud_part(gap_behind(derby, o))
+    }
+    if o.speedo {
+        game.hud_part(speedo(derby, o))
+        game.hud_part(shift_light(derby, o))
+    }
+    if o.lights { game.hud_part(lights(derby, o)) }
+    if o.countdown { game.hud_part(countdown(derby, o)) }
+    if o.go { game.hud_part(go(derby, o)) }
+    if o.lap_banner { game.hud_part(lap_banner(derby, o)) }
+    if o.map { game.hud_part(race_map(derby, o)) }
+    if o.finish { game.hud_part(finish_card(derby, o)) }
+}

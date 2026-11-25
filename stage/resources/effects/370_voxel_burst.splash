@@ -1,0 +1,24 @@
+// VOXEL BURST — the words of the song so far, one at a time, as letters
+// built from little cubes: on every downbeat the letters blow apart into
+// a cloud of tumbling cubes and pull themselves back together before the
+// next bar; the cubes are tinted front to back by their layer.
+//
+// Drawn by the kinetic kit `370_voxel_burst` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "Voxel Burst"
+    engine: "kinetic"
+    kit: "370_voxel_burst"
+    category: "generative"
+    seed: 59
+    text_source: "lyrics_words"
+    text: "BURST"
+    case: "upper"
+    pick: "sequential"
+    pick_beats: 4
+    color_bg: #x06040a
+    color_a: #xffe066
+    color_b: #xff4d6d
+    color_c: #x6ad7ff
+}

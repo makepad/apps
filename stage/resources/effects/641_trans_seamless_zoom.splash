@@ -1,0 +1,692 @@
+// SEAMLESS ZOOM — the camera punches into deck A (or pulls away from it),
+// the cut falls inside the zoom's motion blur, and deck B carries the same
+// zoom on and settles, so the change of picture reads as one move. The frame
+// is mirror-tiled, so pulling away fills the frame with the picture's own
+// reflections instead of an edge.
+//
+// MOVE picks the speed curve in nine flat steps: ease (a long ramp into the
+// zoom, a long settle), in-out (zooms to the cut and straight back out of the
+// next picture), hit (lands hard), hit shake (lands and jolts sideways, red
+// and blue parting for a moment), swing (overshoots and swings back), swing
+// back (draws back first, then zooms past and swings), and shake, shake strong
+// and shake wild (a handheld zoom: the frame trembles up and down and rolls).
+// ZOOM is folded at its middle: right of centre zooms in, left of centre
+// pulls out, and the distance from the middle is the depth, from half the
+// move's own depth at the middle to one and a half times it at the ends
+// (pulling out deeper than the move's own stops before the picture shrinks
+// past a twenty-fifth of the frame); a quarter from either end is the move's
+// own depth. SPIN rolls the frame as
+// it zooms: the middle is none, right turns clockwise and left the other
+// way, to a quarter turn at the ends; the roll follows the move's own spin
+// curve where it has one, else the zoom's progress, and lands level.
+//
+// After those three: PUNCH pushes in on the frame toward the cut and back
+// out after it (0 = none, the original). ROLL is folded at its middle:
+// right of it the frame rolls clockwise into the cut and back, left of it
+// the other way (the middle is none, the original). SHAKE jolts the frame
+// around the cut like a handheld camera (0 = none, the original). PUNCH,
+// ROLL and SHAKE are strongest at the cut and gone by both ends of the
+// fader.
+//
+// Pattern taught: a seamless cut on a scale. The zoom value is split over two
+// transforms, each scaling by 1 + z * multiplier * share / 100, with the
+// move's own shares before and after the cut, zooming in and pulling out, so
+// the frame scales by the square (and once more while it shrinks, where the
+// move's tiler shrinks with it); after the cut z is measured from its end, so
+// B lands at exactly 1. Motion blur: one transform's scale and half the
+// roll over a 320 degree shutter that opens at the frame's time, the other
+// held; twelve taps a pixel, each reading the curves at its own time. The
+// fader starts a whole shutter before the move, so mix 0 is deck A
+// untouched and mix 1 deck B untouched.
+{
+    name: "Seamless Zoom"
+    engine: "transition"
+    dials: [
+        {name: "MOVE", bind: "p0", default: 0.0},
+        {name: "ZOOM", bind: "p1", default: 0.75},
+        {name: "SPIN", bind: "p2", default: 0.5},
+        {name: "PUNCH", bind: "p5", default: 0.0},
+        {name: "ROLL", bind: "p6", default: 0.5},
+        {name: "SHAKE", bind: "p7", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        // One AE keyframe segment: the value at comp time x between the key
+        // (t0, v0) leaving at speed so with influence no and the key (t1, v1)
+        // arriving at speed si with influence ni. Time and value are one cubic
+        // bezier in a parameter s; the time cubic only rises, so halving s
+        // finds the s whose time is x, and the value cubic is read there.
+        bz: fn(x: float, t0: float, v0: float, so: float, no: float, t1: float, v1: float, si: float, ni: float) -> float {
+            let dt = t1 - t0
+            let x1 = t0 + no * dt
+            let x2 = t1 - ni * dt
+            let mut lo = 0.0
+            let mut hi = 1.0
+            let mut i = 0.0
+            loop {
+                if i > 13.5 {
+                    break
+                }
+                let s = 0.5 * (lo + hi)
+                let u = 1.0 - s
+                let xs = u * u * u * t0 + 3.0 * u * s * (u * x1 + s * x2) + s * s * s * t1
+                let below = step(xs, x)
+                lo = mix(lo, s, below)
+                hi = mix(s, hi, below)
+                i = i + 1.0
+            }
+            let s = 0.5 * (lo + hi)
+            let u = 1.0 - s
+            let y1 = v0 + so * no * dt
+            let y2 = v1 - si * ni * dt
+            return u * u * u * v0 + 3.0 * u * s * (u * y1 + s * y2) + s * s * s * v1
+        }
+        // ease: zoom value above 100
+        m0_zoom: fn(x: float) -> float {
+            if x <= 0.12 {
+                return 100.0
+            }
+            if x < 0.44 {
+                return self.bz(x, 0.12, 100.0, 0.0, 0.875249, 0.44, 194.348316, 97.523055, 0.390761)
+            }
+            if x < 0.68 {
+                return self.bz(x, 0.44, 194.348316, 97.523055, 0.21255, 0.68, 200.0, 0.0, 0.717277)
+            }
+            return 200.0
+        }
+        m0_turn: fn(x: float) -> float {
+            if x <= 0.12 {
+                return 0.0
+            }
+            if x < 0.44 {
+                return self.bz(x, 0.12, 0.0, 0.0, 0.594156, 0.44, 0.950068, 0.929792, 0.599673)
+            }
+            if x < 0.68 {
+                return self.bz(x, 0.44, 0.950068, 0.929792, 0.154632, 0.68, 1.0, 0.0, 0.699054)
+            }
+            return 1.0
+        }
+        // in-out: zoom value above 100
+        m1_zoom: fn(x: float) -> float {
+            if x <= 0.12 {
+                return 100.0
+            }
+            if x < 0.32 {
+                return self.bz(x, 0.12, 100.0, 0.0, 0.851339, 0.32, 200.0, 500.0, 0.333333)
+            }
+            if x < 0.48 {
+                return self.bz(x, 0.32, 200.0, (0.0 - 184.979919), 0.270522, 0.48, 105.107072, (0.0 - 85.903827), 0.828167)
+            }
+            if x < 0.68 {
+                return self.bz(x, 0.48, 105.107072, (0.0 - 85.903827), 0.284699, 0.68, 100.0, 0.0, 0.45419)
+            }
+            return 100.0
+        }
+        m1_turn: fn(x: float) -> float {
+            if x <= 0.12 {
+                return 0.0
+            }
+            if x < 0.48 {
+                return self.bz(x, 0.12, 0.0, 0.0, 0.551809, 0.48, 0.938239, 1.361566, 0.485951)
+            }
+            if x < 0.68 {
+                return self.bz(x, 0.48, 0.938239, 1.361566, 0.18027, 0.68, 1.0, 0.0, 0.717277)
+            }
+            return 1.0
+        }
+        // hit: zoom value above 100
+        m2_zoom: fn(x: float) -> float {
+            if x <= 0.16 {
+                return 100.0
+            }
+            if x < 0.44 {
+                return self.bz(x, 0.16, 100.0, 0.0, 0.537808, 0.44, 200.0, 93.442861, 0.171778)
+            }
+            return 200.0
+        }
+        // hit shake: zoom value above 100
+        m3_zoom: fn(x: float) -> float {
+            if x <= 0.16 {
+                return 100.0
+            }
+            if x < 0.44 {
+                return self.bz(x, 0.16, 100.0, 0.0, 0.537808, 0.44, 200.0, 93.442861, 0.171778)
+            }
+            return 200.0
+        }
+        m3_bump: fn(x: float) -> float {
+            if x <= 0.4 {
+                return 0.0
+            }
+            if x < 0.44 {
+                return self.bz(x, 0.4, 0.0, 0.0, 0.333333, 0.44, (0.0 - 0.009346), 0.0, 0.333333)
+            }
+            if x < 0.52 {
+                return self.bz(x, 0.44, (0.0 - 0.009346), 0.0, 0.333333, 0.52, 0.005909, 0.0, 0.333333)
+            }
+            if x < 0.64 {
+                return self.bz(x, 0.52, 0.005909, 0.0, 0.333333, 0.64, 0.0, 0.0, 0.333333)
+            }
+            return 0.0
+        }
+        m3_shift: fn(x: float) -> float {
+            if x <= 0.4 {
+                return 0.0
+            }
+            if x < 0.48 {
+                return self.bz(x, 0.4, 0.0, 0.0, 0.333333, 0.48, 0.003125, 0.0, 0.333333)
+            }
+            if x < 0.6 {
+                return self.bz(x, 0.48, 0.003125, 0.0, 0.333333, 0.6, 0.0, 0.0, 0.760367)
+            }
+            return 0.0
+        }
+        // swing: zoom value above 100
+        m4_zoom: fn(x: float) -> float {
+            if x <= 0.12 {
+                return 100.000037
+            }
+            if x < 0.44 {
+                return self.bz(x, 0.12, 100.000037, 0.0, 0.925766, 0.44, 432.393297, (0.0 - 139.944242), 0.522396)
+            }
+            if x < 0.6 {
+                return self.bz(x, 0.44, 432.393297, (0.0 - 139.944242), 0.411636, 0.6, 393.241267, 0.0, 0.402466)
+            }
+            if x < 0.8 {
+                return self.bz(x, 0.6, 393.241267, 0.0, 0.230594, 0.8, 400.0, 0.0, 0.704772)
+            }
+            return 400.0
+        }
+        m4_turn: fn(x: float) -> float {
+            if x <= 0.12 {
+                return 0.0
+            }
+            if x < 0.44 {
+                return self.bz(x, 0.12, 0.0, 0.0, 0.615004, 0.44, 1.083333, (0.0 - 0.320396), 0.544253)
+            }
+            if x < 0.6 {
+                return self.bz(x, 0.44, 1.083333, (0.0 - 0.320396), 0.417215, 0.6, 0.983993, 0.0, 0.452941)
+            }
+            if x < 0.8 {
+                return self.bz(x, 0.6, 0.983993, 0.0, 0.246446, 0.8, 1.0, 0.0, 0.725903)
+            }
+            return 1.0
+        }
+        // swing back: zoom value above 100
+        m5_zoom: fn(x: float) -> float {
+            if x <= 0.04 {
+                return 100.000037
+            }
+            if x < 0.24 {
+                return self.bz(x, 0.04, 100.000037, 0.0, 0.166667, 0.24, 60.356706, 0.0, 0.510664)
+            }
+            if x < 0.44 {
+                return self.bz(x, 0.24, 60.356706, 0.0, 0.306655, 0.44, 450.817866, (0.0 - 139.944242), 0.522396)
+            }
+            if x < 0.6 {
+                return self.bz(x, 0.44, 450.817866, (0.0 - 139.944242), 0.411636, 0.6, 389.018838, 0.0, 0.402466)
+            }
+            if x < 0.8 {
+                return self.bz(x, 0.6, 389.018838, 0.0, 0.230594, 0.8, 400.0, 0.0, 0.704772)
+            }
+            return 400.0
+        }
+        m5_turn: fn(x: float) -> float {
+            if x <= 0.04 {
+                return 0.0
+            }
+            if x < 0.24 {
+                return self.bz(x, 0.04, 0.0, 0.0, 0.166667, 0.24, (0.0 - 0.313179), 0.0, 0.604821)
+            }
+            if x < 0.44 {
+                return self.bz(x, 0.24, (0.0 - 0.313179), 0.0, 0.350792, 0.44, 1.134596, (0.0 - 0.304206), 0.638848)
+            }
+            if x < 0.6 {
+                return self.bz(x, 0.44, 1.134596, (0.0 - 0.304206), 0.417795, 0.6, 0.983993, 0.0, 0.452941)
+            }
+            if x < 0.8 {
+                return self.bz(x, 0.6, 0.983993, 0.0, 0.246446, 0.8, 1.0, 0.0, 0.725903)
+            }
+            return 1.0
+        }
+        // shake: zoom value above 100
+        m6_zoom: fn(x: float) -> float {
+            if x <= 0.12 {
+                return 100.0
+            }
+            if x < 0.44 {
+                return self.bz(x, 0.12, 100.0, 0.0, 0.834751, 0.44, 194.348316, 97.523055, 0.390761)
+            }
+            if x < 0.68 {
+                return self.bz(x, 0.44, 194.348316, 97.523055, 0.21255, 0.68, 200.0, 0.0, 0.717277)
+            }
+            return 200.0
+        }
+        m6_pamp: fn(x: float) -> float {
+            if x <= 0.08 {
+                return 0.0
+            }
+            if x < 0.32 {
+                return self.bz(x, 0.08, 0.0, 0.0, 0.441489, 0.32, 0.092593, 0.0, 0.680069)
+            }
+            if x < 0.84 {
+                return self.bz(x, 0.32, 0.092593, 0.0, 0.529455, 0.84, 0.0, 0.0, 0.754969)
+            }
+            return 0.0
+        }
+        m6_ramp: fn(x: float) -> float {
+            if x <= 0.08 {
+                return (0.0 - 0.0)
+            }
+            if x < 0.32 {
+                return self.bz(x, 0.08, (0.0 - 0.0), 0.0, 0.476885, 0.32, 0.1309, 0.0, 0.662432)
+            }
+            if x < 0.8 {
+                return self.bz(x, 0.32, 0.1309, 0.0, 0.455603, 0.8, 0.0, 0.0, 0.63937)
+            }
+            return 0.0
+        }
+        m6_pfrq: fn(x: float) -> float {
+            if x <= 0.08 {
+                return 4.0
+            }
+            if x < 0.32 {
+                return self.bz(x, 0.08, 4.0, 67.735126, 0.074495, 0.32, 6.0, 0.0, 0.769452)
+            }
+            if x < 0.84 {
+                return self.bz(x, 0.32, 6.0, 0.0, 0.503396, 0.84, 2.0, 0.0, 0.292388)
+            }
+            return 2.0
+        }
+        m6_phase: fn(x: float) -> float {
+            if x < 0.32 {
+                return 0.0 + (self.m6_pfrq(x) + 4.0) * (x - 0.08) * 0.5
+            }
+            if x < 0.84 {
+                return 1.2 + (self.m6_pfrq(x) + 6.0) * (x - 0.32) * 0.5
+            }
+            return 3.28 + 2.0 * (x - 0.84)
+        }
+        // shake strong: zoom value above 100
+        m7_zoom: fn(x: float) -> float {
+            if x <= 0.08 {
+                return 100.0
+            }
+            if x < 0.44 {
+                return self.bz(x, 0.08, 100.0, 0.0, 0.834751, 0.44, 194.348316, 97.523055, 0.390761)
+            }
+            if x < 0.72 {
+                return self.bz(x, 0.44, 194.348316, 97.523055, 0.21255, 0.72, 200.0, 0.0, 0.717277)
+            }
+            return 200.0
+        }
+        m7_pamp: fn(x: float) -> float {
+            if x <= 0.0 {
+                return 0.0
+            }
+            if x < 0.32 {
+                return self.bz(x, 0.0, 0.0, 0.0, 0.571272, 0.32, 0.185185, 0.0, 0.680069)
+            }
+            if x < 0.84 {
+                return self.bz(x, 0.32, 0.185185, 0.0, 0.422546, 0.84, 0.0, 0.0, 0.721901)
+            }
+            return 0.0
+        }
+        m7_ramp: fn(x: float) -> float {
+            if x <= 0.0 {
+                return (0.0 - 0.0)
+            }
+            if x < 0.32 {
+                return self.bz(x, 0.0, (0.0 - 0.0), 0.0, 0.476885, 0.32, 0.174533, 0.0, 0.510583)
+            }
+            if x < 0.8 {
+                return self.bz(x, 0.32, 0.174533, 0.0, 0.321761, 0.8, 0.0, 0.0, 0.810561)
+            }
+            return 0.0
+        }
+        m7_pfrq: fn(x: float) -> float {
+            if x <= 0.0 {
+                return 4.0
+            }
+            if x < 0.32 {
+                return self.bz(x, 0.0, 4.0, 67.735126, 0.074495, 0.32, 6.0, 0.0, 0.769452)
+            }
+            if x < 0.84 {
+                return self.bz(x, 0.32, 6.0, 0.0, 0.586238, 0.84, 4.0, 0.0, 0.171388)
+            }
+            return 4.0
+        }
+        m7_phase: fn(x: float) -> float {
+            if x < 0.32 {
+                return 0.0 + (self.m7_pfrq(x) + 4.0) * (x - 0.0) * 0.5
+            }
+            if x < 0.84 {
+                return 1.6 + (self.m7_pfrq(x) + 6.0) * (x - 0.32) * 0.5
+            }
+            return 4.2 + 4.0 * (x - 0.84)
+        }
+        // shake wild: zoom value above 100
+        m8_zoom: fn(x: float) -> float {
+            if x <= 0.08 {
+                return 100.0
+            }
+            if x < 0.44 {
+                return self.bz(x, 0.08, 100.0, 0.0, 0.834751, 0.44, 192.978275, 97.523055, 0.390761)
+            }
+            if x < 0.76 {
+                return self.bz(x, 0.44, 192.978275, 97.523055, 0.21255, 0.76, 200.0, 0.0, 0.717277)
+            }
+            return 200.0
+        }
+        m8_pamp: fn(x: float) -> float {
+            if x <= 0.0 {
+                return 0.0
+            }
+            if x < 0.32 {
+                return self.bz(x, 0.0, 0.0, 0.0, 0.571272, 0.32, 0.37037, 0.0, 0.680069)
+            }
+            if x < 0.88 {
+                return self.bz(x, 0.32, 0.37037, 0.0, 0.668743, 0.88, 0.0, 0.0, 0.582721)
+            }
+            return 0.0
+        }
+        m8_ramp: fn(x: float) -> float {
+            if x <= 0.0 {
+                return (0.0 - 0.0)
+            }
+            if x < 0.32 {
+                return self.bz(x, 0.0, (0.0 - 0.0), 0.0, 0.476885, 0.32, 0.349066, 0.0, 0.510583)
+            }
+            if x < 0.84 {
+                return self.bz(x, 0.32, 0.349066, 0.0, 0.321761, 0.84, 0.0, 0.0, 0.810561)
+            }
+            return 0.0
+        }
+        m8_pfrq: fn(x: float) -> float {
+            if x <= 0.0 {
+                return 4.0
+            }
+            if x < 0.32 {
+                return self.bz(x, 0.0, 4.0, 67.735126, 0.074495, 0.32, 6.0, 0.0, 0.769452)
+            }
+            if x < 0.88 {
+                return self.bz(x, 0.32, 6.0, 0.0, 0.897692, 0.88, 4.0, 0.0, 0.171388)
+            }
+            return 4.0
+        }
+        m8_phase: fn(x: float) -> float {
+            if x < 0.32 {
+                return 0.0 + (self.m8_pfrq(x) + 4.0) * (x - 0.0) * 0.5
+            }
+            if x < 0.88 {
+                return 1.6 + (self.m8_pfrq(x) + 6.0) * (x - 0.32) * 0.5
+            }
+            return 4.4 + 4.0 * (x - 0.88)
+        }
+        // The state of move m at comp time x with an end roll of `spin`
+        // radians: the zoom value above 100, the roll, and the offset along and
+        // across (frames).
+        state: fn(m: float, x: float, spin: float) -> vec4 {
+            if m < 0.5 {
+                return vec4(self.m0_zoom(x) - 100.0, self.m0_turn(x) * spin, 0.0, 0.0)
+            }
+            if m < 1.5 {
+                return vec4(self.m1_zoom(x) - 100.0, self.m1_turn(x) * spin, 0.0, 0.0)
+            }
+            if m < 2.5 {
+                return vec4(self.m2_zoom(x) - 100.0, (self.m2_zoom(x) - 100.0) * 0.01 * spin, 0.0, 0.0)
+            }
+            if m < 3.5 {
+                return vec4(self.m3_zoom(x) - 100.0, (self.m3_zoom(x) - 100.0) * 0.01 * spin, self.m3_bump(x), 0.0)
+            }
+            if m < 4.5 {
+                return vec4(self.m4_zoom(x) - 100.0, self.m4_turn(x) * spin, 0.0, 0.0)
+            }
+            if m < 5.5 {
+                return vec4(self.m5_zoom(x) - 100.0, self.m5_turn(x) * spin, 0.0, 0.0)
+            }
+            if m < 6.5 {
+                return vec4(self.m6_zoom(x) - 100.0, (self.m6_zoom(x) - 100.0) * 0.01 * spin + self.m6_ramp(x) * self.wiggle(x * 6.0, 366.0), 0.0, self.m6_pamp(x) * self.wiggle(self.m6_phase(x), 930.0))
+            }
+            if m < 7.5 {
+                return vec4(self.m7_zoom(x) - 100.0, (self.m7_zoom(x) - 100.0) * 0.01 * spin + self.m7_ramp(x) * self.wiggle(x * 6.0, 366.0), 0.0, self.m7_pamp(x) * self.wiggle(self.m7_phase(x), 319.0))
+            }
+            return vec4(self.m8_zoom(x) - 100.0, (self.m8_zoom(x) - 100.0) * 0.01 * spin + self.m8_ramp(x) * self.wiggle(x * 6.0, 976.0), 0.0, self.m8_pamp(x) * self.wiggle(self.m8_phase(x), 138.0))
+        }
+        // How far red and blue part, a side, at comp time x (frame widths).
+        chroma: fn(m: float, x: float) -> float {
+            if m < 0.5 {
+                return 0.0
+            }
+            if m < 1.5 {
+                return 0.0
+            }
+            if m < 2.5 {
+                return 0.0
+            }
+            if m < 3.5 {
+                return self.m3_shift(x)
+            }
+            if m < 4.5 {
+                return 0.0
+            }
+            if m < 5.5 {
+                return 0.0
+            }
+            if m < 6.5 {
+                return 0.0
+            }
+            if m < 7.5 {
+                return 0.0
+            }
+            return 0.0
+        }
+        // The comp-time span the fader runs over for move m: a whole shutter
+        // before its first key to just after its last.
+        span: fn(m: float) -> vec2 {
+            if m < 0.5 {
+                return vec2(0.080444, 0.684)
+            }
+            if m < 1.5 {
+                return vec2(0.080444, 0.684)
+            }
+            if m < 2.5 {
+                return vec2(0.120444, 0.444)
+            }
+            if m < 3.5 {
+                return vec2(0.120444, 0.644)
+            }
+            if m < 4.5 {
+                return vec2(0.080444, 0.804)
+            }
+            if m < 5.5 {
+                return vec2(0.000444, 0.804)
+            }
+            if m < 6.5 {
+                return vec2(0.040444, 0.844)
+            }
+            if m < 7.5 {
+                return vec2((0.0 - 0.039556), 0.844)
+            }
+            return vec2((0.0 - 0.039556), 0.884)
+        }
+        // The zoom multiplier move m is drawn with going in (x) and out (y),
+        // and how far past it the out side may go (z).
+        depth: fn(m: float) -> vec3 {
+            if m < 0.5 {
+                return vec3(2.0, (0.0 - 2.0), 1.5)
+            }
+            if m < 1.5 {
+                return vec3(2.0, (0.0 - 0.8), 1.5)
+            }
+            if m < 2.5 {
+                return vec3(2.0, (0.0 - 2.0), 1.5)
+            }
+            if m < 3.5 {
+                return vec3(2.0, (0.0 - 2.0), 1.5)
+            }
+            if m < 4.5 {
+                return vec3(1.07, (0.0 - 1.0), 1.0)
+            }
+            if m < 5.5 {
+                return vec3(0.37, (0.0 - 1.0), 1.0)
+            }
+            if m < 6.5 {
+                return vec3(2.5, (0.0 - 2.5), 1.28)
+            }
+            if m < 7.5 {
+                return vec3(2.5, (0.0 - 2.5), 1.28)
+            }
+            return vec3(2.5, (0.0 - 2.5), 1.28)
+        }
+        // Zooming in with move m: the share of the multiplier each scale takes
+        // before the cut (x) and after it (y), in hundredths, and 1 where a tiler
+        // shrinks with the second scale (z).
+        split_in: fn(m: float) -> vec3 {
+            if m < 0.5 {
+                return vec3(0.5, 0.25, 0.0)
+            }
+            if m < 1.5 {
+                return vec3(0.5, 0.25, 0.0)
+            }
+            if m < 2.5 {
+                return vec3(0.5, 0.25, 0.0)
+            }
+            if m < 3.5 {
+                return vec3(0.5, 0.25, 0.0)
+            }
+            if m < 4.5 {
+                return vec3(1.0, 0.25, 1.0)
+            }
+            if m < 5.5 {
+                return vec3(1.0, 0.25, 1.0)
+            }
+            if m < 6.5 {
+                return vec3(1.0, 0.25, 1.0)
+            }
+            if m < 7.5 {
+                return vec3(1.0, 0.25, 1.0)
+            }
+            return vec3(1.0, 0.25, 1.0)
+        }
+        // The same pulling out.
+        split_out: fn(m: float) -> vec3 {
+            if m < 0.5 {
+                return vec3(0.25, 0.5, 0.0)
+            }
+            if m < 1.5 {
+                return vec3(0.25, 0.5, 0.0)
+            }
+            if m < 2.5 {
+                return vec3(0.25, 0.5, 0.0)
+            }
+            if m < 3.5 {
+                return vec3(0.25, 0.5, 0.0)
+            }
+            if m < 4.5 {
+                return vec3(0.25, 0.5, 0.0)
+            }
+            if m < 5.5 {
+                return vec3(0.25, 0.5, 0.0)
+            }
+            if m < 6.5 {
+                return vec3(0.25, 1.0, 1.0)
+            }
+            if m < 7.5 {
+                return vec3(0.25, 1.0, 1.0)
+            }
+            return vec3(0.25, 1.0, 1.0)
+        }
+        // Smooth noise along x, one bump per unit, from seed: random values
+        // eased between, scaled so it seldom passes 0.8 of its amplitude, as
+        // a handheld wiggle does.
+        wiggle: fn(x: float, seed: float) -> float {
+            let i = floor(x)
+            let r = x - i
+            let a = hash_sin1(i + seed) * 2.0 - 1.0
+            let b = hash_sin1(i + 1.0 + seed) * 2.0 - 1.0
+            return mix(a, b, r * r * (3.0 - 2.0 * r)) * 0.8
+        }
+        // Mirror tiling: 0..1 as it is, 1..2 reflected, and so on both ways.
+        mirror: fn(q: vec2) -> vec2 {
+            let f = q - 2.0 * floor(q * 0.5)
+            return f + step(vec2(1.0, 1.0), f) * (vec2(2.0, 2.0) - 2.0 * f)
+        }
+        // One transform's scale: before the cut z itself, after it z from the
+        // move's end, each taking the move's own share of the multiplier.
+        scale: fn(z: float, zend: float, mult: float, after: float, sh: vec3) -> float {
+            let before = 1.0 + z * mult * sh.x / 100.0
+            let behind = 1.0 + (z - zend) * mult * sh.y / 100.0
+            return max(mix(before, behind, after), 0.05)
+        }
+        // One deck read at q (mirror-tiled), A before the cut, B after; with a
+        // colour split, red leads to the right and blue trails.
+        look: fn(q: vec2, after: float, split: vec2) -> vec3 {
+            let c = self.deck_a(self.mirror(q)).xyz * (1.0 - after) + self.deck_b(self.mirror(q)).xyz * after
+            if abs(split.x) + abs(split.y) < 0.00001 {
+                return c
+            }
+            let r = self.deck_a(self.mirror(q - split)).x * (1.0 - after) + self.deck_b(self.mirror(q - split)).x * after
+            let b = self.deck_a(self.mirror(q + split)).z * (1.0 - after) + self.deck_b(self.mirror(q + split)).z * after
+            return vec3(r, c.y, b)
+        }
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            // PUNCH, ROLL and SHAKE: the frame point remapped before the move
+            // reads it, a mix by the dials' distance from rest, so at rest the
+            // move below reads its own uv to the bit.
+            let ksp = self.span(floor(clamp(self.user.x, 0.0, 1.0) * 8.999))
+            let ktc = clamp((0.32 - ksp.x) / (ksp.y - ksp.x), 0.0, 1.0)
+            let kb = exp(0.0 - (t - ktc) * (t - ktc) * 12.0) * clamp(min(t, 1.0 - t) * 10.0, 0.0, 1.0)
+            let kasp = self.aspect()
+            let kc = (uv - vec2(0.5, 0.5)) * vec2(kasp, 1.0)
+            let ka = (self.user_b.z * 2.0 - 1.0) * 0.6 * kb
+            let kr = vec2(kc.x * cos(ka) + kc.y * sin(ka), kc.y * cos(ka) - kc.x * sin(ka)) / (1.0 + 0.8 * self.user_b.y * kb)
+            let ksh = vec2(sin(t * 97.0 + 1.3) + 0.5 * sin(t * 211.0 + 4.0), sin(t * 83.0 + 4.1) + 0.5 * sin(t * 173.0 + 0.7)) * (0.04 * self.user_b.w * kb)
+            let kuv = kr / vec2(kasp, 1.0) + vec2(0.5, 0.5) + ksh
+            let uv = mix(uv, kuv, min(abs(self.user_b.z * 2.0 - 1.0) + self.user_b.y + self.user_b.w, 1.0))
+            let mv = floor(clamp(self.user.x, 0.0, 1.0) * 8.999)
+            let dp = self.depth(mv)
+            // ZOOM: the side picks in or out, the distance from the middle the
+            // depth, with the move's own depth a quarter from either end.
+            let zv = clamp(self.user.y, 0.0, 1.0)
+            let into = step(0.5, zv)
+            let d = abs(zv * 2.0 - 1.0)
+            let kin = mix(0.5, 1.0, clamp(d * 2.0, 0.0, 1.0)) + max(d - 0.5, 0.0)
+            let kout = mix(0.5, 1.0, clamp(d * 2.0, 0.0, 1.0)) + max(d - 0.5, 0.0) * 2.0 * (dp.z - 1.0)
+            let mult = dp.x * kin * into + dp.y * kout * (1.0 - into)
+            // SPIN: none in the middle (a small shelf), a quarter turn at the ends.
+            let sv = clamp(self.user.z, 0.0, 1.0) * 2.0 - 1.0
+            let spin = sign(sv) * max(abs(sv) - 0.04, 0.0) / 0.96 * 1.5707963
+            let sp = self.span(mv)
+            let x = mix(sp.x, sp.y, clamp(t, 0.0, 1.0))
+            let after = step(0.32, x)
+            let fin = self.state(mv, 1.0, spin)
+            let held = self.state(mv, x, spin)
+            let split = vec2(self.chroma(mv, x), 0.0)
+            let asp = self.aspect()
+            let px = vec2(asp, 1.0)
+            let shares = mix(self.split_out(mv), self.split_in(mv), into)
+            let s0 = self.scale(held.x, fin.x, mult, after, shares)
+            // The tiler shrinks with the held scale (never grows).
+            let s1 = s0 * mix(1.0, min(s0, 1.0), shares.z)
+            let jit = hash_sin2(uv * 391.7 + vec2(t, t * 1.7))
+            let mut acc = vec3(0.0, 0.0, 0.0)
+            let mut i = 0.0
+            loop {
+                if i > 11.5 {
+                    break
+                }
+                let o = self.state(mv, x + 0.035556 * (i + jit) / 12.0, spin)
+                let s = s1 * self.scale(o.x, fin.x, mult, after, shares)
+                let r = (o.y + held.y) * 0.5 - fin.y * after
+                let off = vec2((o.z + held.z) * 0.5 - fin.z * after, (o.w + held.w) * 0.5 - fin.w * after)
+                let p = (uv - vec2(0.5, 0.5)) * px
+                let cr = cos(r)
+                let sr = sin(r)
+                let q = vec2(p.x * cr + p.y * sr, p.y * cr - p.x * sr) / (px * s) + vec2(0.5, 0.5) - off
+                acc = acc + self.look(q, after, split)
+                i = i + 1.0
+            }
+            return vec4(acc / 12.0, 1.0)
+        }
+    }
+}

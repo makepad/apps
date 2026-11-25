@@ -1,0 +1,77 @@
+// GALAXY — a slow three-armed spiral disc of stars; inner stars orbit faster than outer ones.
+// Dials: PUMP scales the beat pulse, FLARE lowers the bloom threshold, GLOW lifts the bloom strength,
+// CORE how far the warm core reaches out along the arms (0.25..4x: a point of light to the whole
+// disc), STARS how many stars (2000..26000), SPAN the disc's radius, which winds the arms tighter
+// as it grows (4..12), SIZE the star size (0.4..1.6x).
+
+// Pattern: differential rotation (inner stars faster) is what makes it read as a galaxy, not a ring.
+{
+    name: "Galaxy"
+    engine: "particles"
+    category: "generative"
+    mode: "galaxy"
+    seed: 33
+
+    // STARS (p5), SPAN (p6) and SIZE (p7) are the particles kernel keys;
+    // mid-knob is the stock galaxy.
+    count: "floor(14000.5 + 24000.0*(p5 - 0.5))"
+    spread: "8.0 * (0.5 + 1.0*p6)"
+    size: "0.075 * (0.4 + 1.2*p7)"
+    rate: 0.05
+    swirl: 2.4
+
+    beat_pulse: "0.35 * (0.2 + 1.6*p0)"
+    beat_rate: 0.5
+    dials: [
+        {name: "PUMP", bind: "p0", default: 0.5},
+        {name: "FLARE", bind: "p1", default: 0.5},
+        {name: "GLOW", bind: "p2", default: 0.5},
+        {name: "CORE", bind: "p4", default: 0.5},
+        {name: "STARS", bind: "p5", default: 0.5},
+        {name: "SPAN", bind: "p6", default: 0.5},
+        {name: "SIZE", bind: "p7", default: 0.5}
+    ]
+
+    color_bg: #x030208
+    color_a: #xb080ff
+    color_b: #xffd090
+    color_c: #xffffff
+
+    cam_dist: 12.0
+    cam_height: 5.5
+    cam_orbit: 0.06
+    fog: 0.015
+
+    post: [
+        Glow{gate: 1 threshold: "clamp(0.3 - (p1-0.5)*0.5, 0.02, 0.95)" strength: "0.25 * (1.7 * (0.25 + 1.5*p2))" radius: 1}
+    ]
+
+    // Inputs: t = life 0..1, attr = (id, spawn phase, hue, rnd).
+    shader: draw.DrawVjFxParticles {
+        fx_color: fn(t: float, attr: vec4, normal: vec3, wpos: vec3) -> vec4 {
+            // Arms in the palette, a warm core burning past white (HDR)
+            // toward the centre; stars fade in and out over long lives.
+            let r = clamp(length(wpos.xz) / max(self.shape.y, 0.001), 0.0, 1.0)
+            let arm = self.col_a.mix(self.col_b, attr.z).xyz
+            // CORE (p4) scales the core's reach, 0.35 at rest (the stock
+            // expression, untouched while the knob rests).
+            let mut inner = 1.0 - smoothstep(0.0, 0.35, r)
+            if abs(self.user_b.x - 0.5) > 0.0001 {
+                inner = 1.0 - smoothstep(0.0, 0.35 * pow(4.0, 2.0 * self.user_b.x - 1.0), r)
+            }
+            let core = arm.mix(vec3(1.0, 0.88, 0.7), inner) * (1.0 + 1.6 * inner * inner)
+            let hot = core + vec3(0.5, 0.4, 0.3) * pow(1.0 - t, 6.0)
+            let fade = smoothstep(0.0, 0.1, t) * (1.0 - smoothstep(0.8, 1.0, t))
+            let boost = 0.85 + self.time_beat.w * 0.9
+            return vec4(hot * boost, fade)
+        }
+
+        fx_sprite: fn(uv: vec2, tint: vec4) -> vec4 {
+            let d = length(uv - vec2(0.5, 0.5)) * 2.0
+            let core = 1.0 - smoothstep(0.0, 0.5, d)
+            let halo = 1.0 - smoothstep(0.15, 1.0, d)
+            let a = clamp(core + halo * 0.5, 0.0, 1.0) * tint.w
+            return vec4(tint.x * a, tint.y * a, tint.z * a, 0.0)
+        }
+    }
+}

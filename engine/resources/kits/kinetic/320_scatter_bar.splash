@@ -1,0 +1,75 @@
+// SCATTER REASSEMBLE — every bar the word blows apart: each letter flies
+// out on its own hashed vector early in the bar, tumbling about its own
+// axis and glowing hot orange, then snaps home with a steep ease before
+// the downbeat and cools back to ice. On every beat one hashed letter is
+// kicked out of line (harder with the bass), and the word shivers with the
+// highs. The flight stays in frame (mostly sideways, up and down, a little
+// away from the eye); ice letters are crisp bevelled caps with a cool
+// highlight, the flying ones burn from an orange core that is the only
+// thing that blooms.
+// Dials: RADIUS (how far they fly), TUMBLE (how hard they spin), EASE (how
+// steep the homing snap is), STAGGER (how far the letters' take-offs spread
+// over the bar: all at once to a ripple through a third of it), DIVE (where
+// they fly in depth: away from the eye to straight at it), BURN (how hot
+// the flight runs: ice letters fly cold to white-hot at once), SWELL (the
+// size of a letter in flight: shrinking to half to growing by half again),
+// BEAT (how hard the beat drives the burst: 0 the word breathes apart and
+// back smoothly over each bar with no burst, snap or kick on the beat, 1
+// the full beat; a light touch by default).
+fn flight(index, bar, ease, ba) {
+    let sf = if stagger < 0.5 { 2.0 * stagger } else { 1.0 + (stagger - 0.5) * 8.0 }
+    let st = hash1(index * 3.31 + 0.7) * 0.06 * sf
+    let x = clamp(bar - st, 0.0, 1.0)
+    // BEAT below 1 slows the burst and softens the snap home, and blends
+    // them with a smooth breath over the bar.
+    let calm = 1.0 - ba
+    let out = smoothstep(0.0, 0.12 + 0.38 * calm, x)
+    let home = snap((x - 0.25) / 0.5, (0.6 + 2.4 * knob(ease)) * ba + 1.5 * calm)
+    let breath = (0.5 - 0.5 * cos((bar - st) * TAU)) * 0.4
+    out * (1.0 - home) * ba + breath * calm
+}
+Kinetic{
+    name: "Scatter Reassemble"
+    text: "SCATTER"  case: @upper  font: @bold
+    size: 1.0  depth: 0.3  bevel: 0.035  bevel_type: @round
+    colors: {bg: #x05060c a: #xd8ecff b: #x223a66 c: #xff7a2e}
+    dials: {radius: 0.5 tumble: 0.5 ease: 0.5 stagger: 0.5 dive: 0.5 burn: 0.5 swell: 0.5 beat_amt: 0.25}
+    post: [Glow{threshold: 1.05 strength: 0.7}]
+    glyph: fn(g, o) {
+        let id = g.index
+        let fly = flight(id, bar, ease, beat_amt)
+        // Out and away from the word's middle, mostly in the frame's plane.
+        let side = g.rest.x / max(width * 0.5, size)
+        let dir = vec3(hash1(id * 3.7 + 1.0) - 0.5 + side * 0.35, (hash1(id * 5.1 + 2.0) - 0.45) * 1.2, 0.0 - hash1(id * 7.3 + 3.0) * 0.35 + (dive - 0.5) * 2.0)
+        let d = dir / max(length(dir), 0.05)
+        let reach = size * 1.5 * knob(radius)
+        let chosen = floor(hash1(wrap(floor(beat), 61.0) * 1.93 + 0.4) * g.count)
+        let throw = (1.0 - step(0.5, abs(id - chosen))) * pulse * beat_amt * (0.5 + 1.2 * bass)
+        let j = high * size * 0.035
+        let jit = vec3(sin(time * 23.0 + id * 3.1), cos(time * 19.0 + id * 1.7), 0.0) * j
+        o.pos = o.pos + d * reach * (fly + throw * 1.6) + jit
+        let axis = vec3(hash1(id * 1.9 + 4.0) - 0.5, hash1(id * 2.3 + 5.0) - 0.5, hash1(id * 4.1 + 6.0) - 0.5)
+        o.rot = qaxis(axis, fly * (hash1(id * 6.7 + 7.0) * 2.0 - 1.0) * 6.0 * knob(tumble))
+        o.scale = o.scale * (1.0 + fly * (swell - 0.5) * 1.0)
+        o.attr = vec4(fly, 0.0, 0.0, 0.0)
+    }
+    look: fn() -> vec4 {
+        let n = self.n()
+        let vd = self.vd()
+        let key = max(dot(n, vec3(0.30, 0.55, 0.78)), 0.0)
+        let fill = max(dot(n, vec3(-0.7, -0.2, 0.68)), 0.0)
+        let fres = pow(1.0 - clamp(abs(dot(n, vd)), 0.0, 1.0), 3.0)
+        let spec = self.spec(n, vd, 44.0)
+        let hot = clamp(self.attr.x * (2.0 * self.burn()), 0.0, 1.0)
+        let ice = self.col_a.xyz * (0.4 + 0.55 * key + 0.1 * fill) + vec3(0.8, 0.9, 1.0) * spec * 0.4
+        // The burn: an orange core that runs white-hot at full flight.
+        let burn = self.col_c.xyz * (1.1 + 0.9 * hot) + vec3(1.0, 0.85, 0.6) * hot * hot * 0.6
+        let mut base = ice.mix(burn, smoothstep(0.05, 0.6, hot))
+        if abs(self.face - 3.0) < 0.5 {
+            base = self.col_a.xyz.mix(self.col_c.xyz, hot) * (0.35 + 0.6 * key) + vec3(1.0, 1.0, 1.0) * spec * 1.1
+        } elif self.face > 0.5 {
+            base = self.col_b.xyz * (0.45 + 0.8 * key + 0.25 * fill) + self.col_c.xyz * hot * 0.35 + self.col_a.xyz * fres * 0.2
+        }
+        return vec4(base * (1.0 + self.pulse * self.beat_amt() * 0.12), 1.0)
+    }
+}

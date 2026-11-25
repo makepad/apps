@@ -1,0 +1,341 @@
+// STRETCH BOUNCE — a word that breathes between two bodies: hairline-thin
+// extended caps standing on a row of short floor bars, and tall, heavy,
+// condensed caps. Every eight beats the letters crouch (squash down and
+// spread), then spring up one after another, left to right, into the
+// heavy condensed cut on a damped spring: they overshoot tall, dip and
+// settle, their strokes swelling as they rise, the line closing up as
+// they narrow. While they stand every beat runs a small squash-and-stretch
+// through the word, front letter first, and a lighter diagonal band
+// sweeps across it once. Before the phrase ends they stretch up taller
+// and thinner still, one after another, then let go: they drop back to
+// the thin wide cut with a soft squash on landing and rest. The letters
+// take white, red and grey in turn; each stands on its own floor bar,
+// which is pressed down by the crouch and flashes red as its letter
+// springs. A fine grain boils in the fills.
+// Pattern: THE STROKE. The font is set thin; the heavy cut is the thin
+// letter stroked: copies of every letter on three rings round it (and one
+// at its centre) push out by the stroke's radius, so their union is the
+// letter with a round-ended stroke of that weight in any font. The
+// animator reflows the line from every letter's current width (body
+// times its squash plus the stroke) so letters never collide or gap; the
+// vertex `deform` fits the whole to the frame (the fixed camera's height
+// on the text plane comes through `c.share`) and, in a tall frame, lets
+// the heavy letters stand taller, the stroke kept round. The floor bars
+// are the `|` shape stretched by the
+// deform to each letter's slot.
+// Timing: a phrase of eight beats: crouch from beat 0.4, spring at beat 1
+// (a stagger between letters), hold with a squash on every beat, stretch
+// at 5.2, let go at 5.8, thin from about 6.8. A new text restarts the in
+// from its arrival; one arriving too late to hold stays heavy through the
+// next phrase and lets go at its end.
+// Dials: STAGGER (the delay from letter to letter), STRETCH (how tall the
+// heavy letters stand), HEFT (the stroke weight), KICK (the beat's squash
+// in the hold), BEAT (how hard the beat drives the word, on top of KICK:
+// 0 no squash on the beat and the grain boils at its own moments, off the
+// beat, as often; 1 the full beat; a light touch by default).
+
+fn sb_smooth(x) {
+    let t = clamp(x, 0.0, 1.0)
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+fn sb_out3(x) {
+    let t = 1.0 - clamp(x, 0.0, 1.0)
+    1.0 - t * t * t
+}
+// The in's clock (beats since the in began) and whether this phrase lets
+// go (1) or holds on for a late text (0).
+fn sb_clock(time, text_at, bpm, beat) {
+    let p = wrap(beat, 8.0)
+    let s = max(time - text_at, 0.0) * bpm / 60.0
+    let pa = p - s
+    if pa >= 0.0 {
+        vec2(s, 1.0 - step(3.4, pa))
+    } else {
+        if pa > -4.6 { vec2(100.0, 1.0) } else { vec2(p, 1.0) }
+    }
+}
+// A letter's (x squash, y stretch, heaviness 0..1, landing flash) at its
+// own in-clock u and out-clock v; hh = the held height (caps), sxh = the
+// held width factor, ka = the beat kick, ub = the beat's phase for it.
+fn sb_state(u, v, outs, hh, sxh, ka, ub) {
+    let q = sb_smooth((u - 0.4) / 0.6)
+    let t = u - 1.0
+    let sx = 1.0 + 0.14 * q
+    let sy = 1.0 - 0.4 * q
+    let h = 0.0
+    let land = 0.0
+    if t > 0.0 {
+        // The spring: from the crouch to the held height, over and back.
+        let spring = exp(0.0 - 3.4 * t) * cos(5.65 * t)
+        sy = hh + (0.6 - hh) * spring
+        h = sb_out3(t / 0.5)
+        sx = mix(1.14, sxh, h) * clamp(1.0 - 0.45 * (sy / hh - 1.0), 0.6, 1.4)
+        land = exp(0.0 - 5.0 * t)
+    }
+    if outs > 0.5 {
+        let t2 = v - 5.8
+        if t2 > 0.0 {
+            // Let go: from the stretch down to the thin cut, a soft dip on
+            // landing.
+            let rel = exp(0.0 - 3.2 * t2) * cos(3.6 * t2) * (1.0 - smoothstep(1.2, 1.7, t2))
+            sy = 1.0 + (hh * 1.24 - 1.0) * rel
+            h = 1.0 - sb_smooth(t2 / 0.8)
+            sx = mix(1.0, sxh * 0.86, h) * (1.0 + 0.4 * max(1.0 - sy, 0.0))
+            land = 0.0
+        } else {
+            let pop = sb_smooth((v - 5.2) / 0.6)
+            sy = sy * (1.0 + 0.24 * pop)
+            sx = sx * (1.0 - 0.14 * pop)
+        }
+    }
+    // The beat's squash and stretch while the word stands.
+    let env = smoothstep(1.8, 2.3, u) * (1.0 - outs * smoothstep(4.7, 5.1, v))
+    let kk = ka * env * exp(0.0 - 5.5 * ub) * sin(8.8 * ub)
+    sy = sy * (1.0 - kk)
+    sx = sx * (1.0 + 0.6 * kk)
+    vec4(sx, max(sy, 0.05), h, land + kk * 3.0)
+}
+
+Kinetic{
+    name: "Stretch Bounce"
+    text: "BOOGIE"  case: @upper  font: @roboto  weight: 230  axes: {wdth: 151}
+    size: 1.0  depth: 0.0  align: @center  wrap: 9.0  line_gap: 1.2
+    copies: 64  alphabet: "|"
+    camera: {fov: 30}
+    colors: {bg: #x000000 a: #xffffff b: #x8c8c8c c: #xff0000}
+    dials: {stagger: 0.5 stretch: 0.5 heft: 0.5 kick: 0.5 beat_amt: 0.25}
+    glyph: fn(g, o) {
+        let ck = sb_clock(time, text_at, bpm, beat)
+        let cin = ck.x
+        let outs = ck.y
+        let p = wrap(beat, 8.0)
+        let n = max(g.count, 1.0)
+        let st = min(0.02 + 0.18 * stagger, 0.9 / max(n - 1.0, 1.0))
+        let hh = 2.0 + stretch
+        let sxh = 0.66
+        let rr = (0.04 + 0.16 * heft) * size
+        let ka = 0.18 * kick * beat_amt
+        // THE REFLOW: this line's letters at their current widths.
+        let before = 0.0
+        let total = 0.0
+        let mine = vec4(1.0, 1.0, 0.0, 0.0)
+        let mine_w = 0.0
+        let px1 = -1000000.0
+        let pw = -1.0
+        let j = 0.0
+        while j < n - 0.5 {
+            let gj = glyphs[int(j)]
+            if abs(gj.line - g.line) < 0.5 {
+                let dj = j * st
+                let sj = sb_state(cin - dj, p - dj * 0.7, outs, hh, sxh, ka, fract(beat - dj * 0.6))
+                let x0 = gj.rest.x - gj.size.x * 0.5
+                let gap = 0.0
+                if px1 > -999999.0 {
+                    // Letter gaps close up as the letters swell; a word
+                    // space keeps its room (and a little more).
+                    let ws = step(0.5, abs(gj.word - pw))
+                    gap = max(x0 - px1, 0.0) * mix(mix(1.0, 0.45, sj.z), 1.0, ws) + mix(0.12 * size * (1.0 - sj.z), 0.34 * size * (1.0 - sj.z) + 0.2 * size * sj.z, ws)
+                }
+                px1 = gj.rest.x + gj.size.x * 0.5
+                pw = gj.word
+                let wj = gj.size.x * sj.x + 2.0 * rr * sj.z
+                if j < g.index - 0.5 {
+                    before = before + gap + wj
+                }
+                if abs(j - g.index) < 0.5 {
+                    before = before + gap
+                    mine = sj
+                    mine_w = wj
+                }
+                total = total + gap + wj
+            }
+            j = j + 1.0
+        }
+        let xc = before + mine_w * 0.5 - total * 0.5
+        let sx = mine.x
+        let sy = mine.y
+        let h = mine.z
+        // Height of the pivot above its floor (caps stand on it).
+        let yrel = (0.5 * size + g.rest.y - g.line_c.y) * sy
+        let ci = wrap(g.index, 3.0)
+        let c = g.copy
+        let zl = 0.0 - 0.002 * size * g.index
+        o.rot = vec4(0.0, 0.0, 0.0, 1.0)
+        o.color = vec4(g.line, 0.0, 0.0, 1.0)
+        if c > 62.5 {
+            // THE FLOOR BAR: the `|` stretched under the letter's slot,
+            // pressed by the crouch and the kicks, red as it springs.
+            let d = g.index * st
+            let u = cin - d
+            let q = sb_smooth((u - 0.4) / 0.6) * (1.0 - smoothstep(1.0, 1.15, u))
+            let press = 0.09 * size * q + 0.25 * size * max(mine.w - exp(0.0 - 5.0 * max(u - 1.0, 0.0)) * step(1.0, u), 0.0) / 3.0
+            o.shape = alpha0
+            o.pos = vec3(0.0, 0.0, 0.0 - 0.02 * size)
+            o.scale = vec3(1.0, 1.0, 1.0)
+            o.info = vec4(xc - mine_w * 0.5, xc + mine_w * 0.5, 0.0 - 0.22 * size - press, 0.045 * size)
+            let flash = clamp(exp(0.0 - 5.0 * max(u - 1.0, 0.0)) * step(1.0, u), 0.0, 1.0)
+            o.attr = vec4(ci, flash, 0.0, 1.0)
+        } else {
+            // THE STROKE: the centre copy, then rings of 9, 18 and 35.
+            let rad = 0.0
+            let k = 0.0
+            let m = 1.0
+            let ph = 0.0
+            if c > 0.5 && c < 9.5 {
+                rad = 0.34
+                k = c - 1.0
+                m = 9.0
+                ph = 0.5
+            }
+            if c > 9.5 && c < 27.5 {
+                rad = 0.68
+                k = c - 10.0
+                m = 18.0
+                ph = 0.25
+            }
+            if c > 27.5 {
+                rad = 1.0
+                k = c - 28.0
+                m = 35.0
+                ph = 0.0
+            }
+            let a = 6.2831853 * (k + ph) / m
+            let off = vec2(cos(a), sin(a)) * rad * rr * h
+            let show = if c < 0.5 { 1.0 } else { step(0.003, h) }
+            o.pos = vec3(xc, yrel, zl)
+            o.scale = vec3(sx * g.k * show, sy * g.k * show, 1.0)
+            o.info = vec4(off.x, off.y, 0.0, h)
+            o.attr = vec4(ci, 0.0, 0.0, 0.0)
+        }
+    }
+    camera_fn: fn(c) {
+        // A fixed eye straight on; the deform fits the word to the frame.
+        let d = 12.0 * size
+        c.eye = vec3(0.0, 0.0, d)
+        c.target = vec3(0.0, 0.0, 0.0)
+        c.up = vec3(0.0, 1.0, 0.0)
+        c.fov = 30.0
+        c.share = vec4(d * 0.26794919, 0.0, 0.0, 0.0)
+    }
+    // THE FIT (vertex stage): (scale, x squeeze, floor of line 0's top
+    // block, the tall frame's extra height) for this frame's shape.
+    sb_fit: fn() -> vec4 {
+        let aspect = self.k_view.x / max(self.k_view.y, 1.0)
+        let size = self.k_text.x
+        let lines = max(self.k_text.y, 1.0)
+        let tall = 1.0 - smoothstep(0.75, 1.3, aspect)
+        let gy = 1.0 + 0.55 * tall
+        let ax = 1.0
+        let hh = (2.0 + self.p.y) * size * gy
+        let pitch = hh + 0.55 * size
+        let block = (lines - 1.0) * pitch + hh
+        let ext_y = block * 0.5 + hh * 0.26 + 0.25 * size
+        let per = self.k_text.z / 64.0 / lines
+        let ext_x = (self.k_misc.z * 1.14 + 0.12 * size * per + 0.34 * size * (self.k_text.w - lines) / lines) * 0.5 * ax + 0.35 * size
+        let hf = max(self.k_share.x, 0.0001)
+        let s = min(0.93 * hf * aspect / ext_x, 0.9 * hf / ext_y)
+        return vec4(s, ax, block * 0.5 - hh, gy)
+    }
+    deform: fn(p: vec3) -> vec3 {
+        let f = self.sb_fit()
+        let size = self.k_text.x
+        let hh = (2.0 + self.p.y) * size * f.w
+        let pitch = hh + 0.55 * size
+        let floor = f.z - self.color.x * pitch
+        if self.attr.w > 0.5 {
+            let uv = self.geom.geom_uv
+            let wx = f.x * f.y * (self.info.x + uv.x * (self.info.y - self.info.x))
+            let wy = f.x * (floor + self.info.z + (uv.y - 0.5) * self.info.w)
+            return vec3(wx - self.pos.x, wy - self.pos.y, p.z)
+        }
+        let sc = self.scale
+        if abs(sc.x) < 0.00001 || abs(sc.y) < 0.00001 {
+            return p * 0.0
+        }
+        let m = 1.0 + (f.w - 1.0) * self.info.w
+        let bx = self.pos.x + sc.x * p.x
+        let by = self.pos.y + sc.y * p.y
+        let wx = f.x * (f.y * bx + self.info.x)
+        let wy = f.x * (floor + m * by + self.info.y)
+        return vec3((wx - self.pos.x) / sc.x, (wy - self.pos.y) / sc.y, p.z)
+    }
+    // The fit's scale and squeeze again for the pixel stage.
+    sb_fit_px: fn() -> vec2 {
+        let aspect = self.k_view.x / max(self.k_view.y, 1.0)
+        let size = self.k_text.x
+        let lines = max(self.k_text.y, 1.0)
+        let tall = 1.0 - smoothstep(0.75, 1.3, aspect)
+        let gy = 1.0 + 0.55 * tall
+        let ax = 1.0
+        let hh = (2.0 + self.p.y) * size * gy
+        let pitch = hh + 0.55 * size
+        let block = (lines - 1.0) * pitch + hh
+        let ext_y = block * 0.5 + hh * 0.26 + 0.25 * size
+        let per = self.k_text.z / 64.0 / lines
+        let ext_x = (self.k_misc.z * 1.14 + 0.12 * size * per + 0.34 * size * (self.k_text.w - lines) / lines) * 0.5 * ax + 0.35 * size
+        let hf = max(self.k_share.x, 0.0001)
+        let s = min(0.93 * hf * aspect / ext_x, 0.9 * hf / ext_y)
+        return vec2(s, ax)
+    }
+    // Smooth value noise (pixel stage).
+    sb_vn: fn(q: vec2) -> float {
+        let i = floor(q)
+        let f = fract(q)
+        let ux = f.x * f.x * (3.0 - 2.0 * f.x)
+        let uy = f.y * f.y * (3.0 - 2.0 * f.y)
+        let a = self.hash1(i.x * 17.13 + i.y * 91.7)
+        let b = self.hash1((i.x + 1.0) * 17.13 + i.y * 91.7)
+        let c = self.hash1(i.x * 17.13 + (i.y + 1.0) * 91.7)
+        let d = self.hash1((i.x + 1.0) * 17.13 + (i.y + 1.0) * 91.7)
+        return mix(mix(a, b, ux), mix(c, d, ux), uy)
+    }
+    look: fn() -> vec4 {
+        let size = self.k_text.x
+        let ci = self.attr.x
+        let mut base = self.col_a.xyz
+        if ci > 0.5 && ci < 1.5 {
+            base = self.col_c.xyz
+        }
+        if ci > 1.5 {
+            base = self.col_b.xyz
+        }
+        let fp = self.sb_fit_px()
+        let s = max(fp.x, 0.00001)
+        let kx = self.wpos.x / (s * fp.y)
+        let ky = self.wpos.y / s
+        // Grain: chalky blots and a soft mottle, boiling a few times a
+        // beat (it sticks to the letters between the boils); below full
+        // BEAT each boil comes late by its own share of its slot, so the
+        // boils fall at their own moments, off the beat, as often.
+        let bc = self.beat * 3.0
+        let bf = floor(bc)
+        let boil = bf - 1.0 + step(self.hash1(modf(bf, 97.0) * 0.731 + 0.17) * (1.0 - self.beat_amt()), bc - bf)
+        let q = vec2(kx, ky) / size
+        let blot = self.sb_vn(q * 70.0 + vec2(boil * 37.1, boil * 11.3))
+        let fine = self.sb_vn(q * 190.0 + vec2(boil * 5.7, boil * 23.9))
+        let mot = self.sb_vn(q * 9.0 + vec2(boil * 1.3, 0.0))
+        let grain = 1.0 - 0.17 * smoothstep(0.66, 0.86, blot) - 0.1 * smoothstep(0.6, 0.8, fine) - 0.05 * mot
+        if self.attr.w > 0.5 {
+            let bar = self.col_b.xyz * 0.55
+            let rgb = bar.mix(self.col_c.xyz, clamp(self.attr.y, 0.0, 1.0))
+            return vec4(rgb, 1.0)
+        }
+        // THE BAND: a lighter diagonal crossing the word once, left to
+        // right, while it stands.
+        let w = self.k_misc.z
+        let p8 = self.beat - 8.0 * floor(self.beat / 8.0)
+        let e = smoothstep(1.7, 4.9, p8)
+        let lead = mix(0.0 - 0.5 * w - 1.6 * size, 0.5 * w + 3.2 * size, e)
+        let d = kx + 0.42 * ky
+        let band = step(d, lead) * step(lead - 1.1 * size, d)
+        let mut lit = base.mix(vec3(1.0, 1.0, 1.0), 0.45)
+        if ci < 0.5 {
+            lit = vec3(0.7, 0.7, 0.7)
+        }
+        let rgb = base.mix(lit, band) * grain
+        return vec4(rgb, 1.0)
+    }
+    backdrop: fn() -> vec4 {
+        return vec4(self.col_bg.xyz, 1.0)
+    }
+}

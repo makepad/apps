@@ -1,0 +1,100 @@
+// Ported from https://github.com/gl-transitions/gl-transitions (transitions/squeeze.glsl) by gre, MIT licence.
+// Original notice, kept as written: "Author: gre", "License: MIT".
+//
+// SQUEEZE — deck A is squashed flat toward the horizontal centre line,
+// its colours pulling apart vertically as it goes, and deck B shows
+// above and below it until the line is gone. SEP is the original's
+// `colorSeparation`, how far the red and blue split from the green (0 to
+// 0.2 across the knob, resting on 0.04 at a fifth).
+//
+// After SEP: AXIS, left half of the knob (the resting position) deck A
+// squashes toward the horizontal centre line, right half toward the
+// vertical one. BULGE bows the squashed band, fat in the middle and thin
+// at its ends, most at mid-fade (0 = straight, the stock). GLOW lights
+// the band's two edges white-hot (0 = none). All three are gone at both
+// ends of the fader.
+//
+// Port notes (the same in every gl-transitions port): GL's uv runs
+// bottom-up and ours top-down, so the hook works on a flipped y and the
+// gl_from / gl_to helpers flip it back when they sample; `progress` is
+// the fader `t`; the from/to textures are deck A and B.
+// The squash divides by what is left of the fader; that division is
+// guarded so the far end is exact.
+//
+// The gl-transitions licence, which this port carries with it:
+//
+//   MIT License
+//
+//   Copyright (c) 2017-present gl-transitions contributors
+//
+//   Permission is hereby granted, free of charge, to any person obtaining
+//   a copy of this software and associated documentation files (the
+//   "Software"), to deal in the Software without restriction, including
+//   without limitation the rights to use, copy, modify, merge, publish,
+//   distribute, sublicense, and/or sell copies of the Software, and to
+//   permit persons to whom the Software is furnished to do so, subject to
+//   the following conditions:
+//
+//   The above copyright notice and this permission notice shall be
+//   included in all copies or substantial portions of the Software.
+//
+//   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+//   EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+//   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+//   NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+//   LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+//   OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+//   WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+{
+    name: "Squeeze"
+    engine: "transition"
+    dials: [
+        {name: "SEP", bind: "p0", default: 0.2},
+        {name: "AXIS", bind: "p4", default: 0.0},
+        {name: "BULGE", bind: "p5", default: 0.0},
+        {name: "GLOW", bind: "p6", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            // AXIS, BULGE and GLOW: the squash worked out again from terms
+            // of its own, only while one of them is up and the fader is
+            // between the ends, so the stock squash below stands as it is
+            // and both end frames are the stock's. `al` runs across the
+            // centre line, `ac` along it.
+            if (self.user_b.x + self.user_b.y + self.user_b.z) * t * (1.0 - t) > 0.0 {
+                let ax = step(0.5, self.user_b.x)
+                let pv = vec2(uv.x, 1.0 - uv.y)
+                let al = mix(pv.y, pv.x, ax)
+                let ac = mix(pv.x, pv.y, ax)
+                let bell = sin(t * 3.141592654)
+                let h = max((1.0 - t) * (1.0 + self.user_b.y * 0.9 * bell * (sin(ac * 3.141592654) - 0.64)), 0.00001)
+                let yv = 0.5 + (al - 0.5) / h
+                let glow = self.user_b.z * (1.0 - smoothstep(0.0, 0.035, abs(abs(al - 0.5) - h * 0.5))) * bell
+                let mut c = self.deck_b(uv).xyz
+                if abs(yv - 0.5) <= 0.5 {
+                    let so = t * mix(0.0, 0.2, self.user.x)
+                    let f0 = mix(vec2(ac, yv), vec2(yv, ac), ax)
+                    let f1 = mix(vec2(ac, yv - so), vec2(yv - so, ac), ax)
+                    let f2 = mix(vec2(ac, yv + so), vec2(yv + so, ac), ax)
+                    c = vec3(self.gl_from(f1).x, self.gl_from(f0).y, self.gl_from(f2).z)
+                }
+                return vec4(c + (vec3(1.0, 1.0, 1.0) - c) * glow, 1.0)
+            }
+            let p = vec2(uv.x, 1.0 - uv.y)
+            let sep = mix(0.0, 0.2, self.user.x)
+            let y = 0.5 + (p.y - 0.5) / max(1.0 - t, 0.00001)
+            if y < 0.0 {
+                return self.deck_b(uv)
+            }
+            if y > 1.0 {
+                return self.deck_b(uv)
+            }
+            let fp = vec2(p.x, y)
+            let off = vec2(0.0, t * sep)
+            let c = self.gl_from(fp)
+            let cn = self.gl_from(fp - off)
+            let cp = self.gl_from(fp + off)
+            return vec4(cn.x, c.y, cp.z, 1.0)
+        }
+    }
+}

@@ -1,0 +1,282 @@
+// SEAMLESS PERSPECTIVE — the camera lunges toward a point a frame beyond
+// the edge (or backs away from it): deck A grows and slides off as if the
+// camera rushed past it, the cut falls inside the blur, and deck B comes on
+// out of the same rush and settles. The frame is mirror-tiled, so the
+// rushing picture never shows an edge.
+//
+// MOVE picks the speed curve in three flat steps: ease, hit (lands hard) and
+// swing (overshoots and swings back). ZOOM is folded at its middle: right of centre lunges in, left
+// of centre backs away, and the distance from the middle is the depth, the
+// move's own a quarter from either end, from half it at the middle to one
+// and a half times it at the ends. ANGLE is the direction of the rush, a
+// full turn clockwise from 0 = to the right (0.25 = down), with a shelf on
+// each eighth: the zoom's centre sits a frame behind it lunging in and a
+// frame ahead of it backing away, so the picture streams that way.
+//
+// After those three: TIMING moves the move along the fader: left of the
+// middle it comes early, right of it late (the middle is the original's
+// timing; both ends of the fader stay where they are). PUNCH pushes in on
+// the frame toward the cut and back out after it (0 = none, the original).
+// ROLL is folded at its middle: right of it the frame rolls clockwise into
+// the cut and back, left of it the other way (the middle is none, the
+// original). SHAKE jolts the frame around the cut like a handheld camera
+// (0 = none, the original). PUNCH, ROLL and SHAKE are strongest at the cut
+// and gone by both ends of the fader.
+//
+// Pattern taught: a zoom about a point outside the frame reads as a push
+// along a direction. The zoom value is split over two scales about that
+// point with the move's own shares before and after the cut, the frame
+// scaling by their product; after the cut the value is measured from its
+// end, so B lands at exactly its own size and place. Motion blur: one scale
+// over a 320 degree shutter that opens at the frame's time, the other held,
+// twelve taps a pixel, each reading the curve at its own time. The fader
+// starts a whole shutter before the move, so mix 0 is deck A untouched and
+// mix 1 deck B untouched.
+{
+    name: "Seamless Perspective"
+    engine: "transition"
+    dials: [
+        {name: "MOVE", bind: "p0", default: 0.0},
+        {name: "ZOOM", bind: "p1", default: 0.75},
+        {name: "ANGLE", bind: "p2", default: 0.25},
+        {name: "TIMING", bind: "p4", default: 0.5},
+        {name: "PUNCH", bind: "p5", default: 0.0},
+        {name: "ROLL", bind: "p6", default: 0.5},
+        {name: "SHAKE", bind: "p7", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        // One AE keyframe segment: the value at comp time x between the key
+        // (t0, v0) leaving at speed so with influence no and the key (t1, v1)
+        // arriving at speed si with influence ni. Time and value are one cubic
+        // bezier in a parameter s; the time cubic only rises, so halving s
+        // finds the s whose time is x, and the value cubic is read there.
+        bz: fn(x: float, t0: float, v0: float, so: float, no: float, t1: float, v1: float, si: float, ni: float) -> float {
+            let dt = t1 - t0
+            let x1 = t0 + no * dt
+            let x2 = t1 - ni * dt
+            let mut lo = 0.0
+            let mut hi = 1.0
+            let mut i = 0.0
+            loop {
+                if i > 13.5 {
+                    break
+                }
+                let s = 0.5 * (lo + hi)
+                let u = 1.0 - s
+                let xs = u * u * u * t0 + 3.0 * u * s * (u * x1 + s * x2) + s * s * s * t1
+                let below = step(xs, x)
+                lo = mix(lo, s, below)
+                hi = mix(s, hi, below)
+                i = i + 1.0
+            }
+            let s = 0.5 * (lo + hi)
+            let u = 1.0 - s
+            let y1 = v0 + so * no * dt
+            let y2 = v1 - si * ni * dt
+            return u * u * u * v0 + 3.0 * u * s * (u * y1 + s * y2) + s * s * s * v1
+        }
+        // ease: zoom value above 100
+        m0_zoom: fn(x: float) -> float {
+            if x <= 0.12 {
+                return 100.000006
+            }
+            if x < 0.44 {
+                return self.bz(x, 0.12, 100.000006, 0.0, 0.860152, 0.44, 288.184744, 166.978221, 0.614589)
+            }
+            if x < 0.72 {
+                return self.bz(x, 0.44, 288.184744, 166.978221, 0.213189, 0.72, 299.999999, 0.0, 0.678798)
+            }
+            return 299.999999
+        }
+        // hit: zoom value above 100
+        m1_zoom: fn(x: float) -> float {
+            if x <= 0.16 {
+                return 100.0
+            }
+            if x < 0.44 {
+                return self.bz(x, 0.16, 100.0, 0.0, 0.728542, 0.44, 200.0, 117.998294, 0.123799)
+            }
+            return 200.0
+        }
+        // swing: zoom value above 100
+        m2_zoom: fn(x: float) -> float {
+            if x <= 0.12 {
+                return 100.000037
+            }
+            if x < 0.44 {
+                return self.bz(x, 0.12, 100.000037, 0.0, 0.925766, 0.44, 321.525959, (0.0 - 93.266865), 0.522396)
+            }
+            if x < 0.6 {
+                return self.bz(x, 0.44, 321.525959, (0.0 - 93.266865), 0.411636, 0.6, 295.432802, 0.0, 0.402466)
+            }
+            if x < 0.8 {
+                return self.bz(x, 0.6, 295.432802, 0.0, 0.230594, 0.8, 300.0, 0.0, 0.704772)
+            }
+            return 300.0
+        }
+        // The state of move m at comp time x with an end roll of `spin`
+        // radians: the zoom value above 100, the roll, and the offset along and
+        // across (frames).
+        state: fn(m: float, x: float, spin: float) -> vec4 {
+            if m < 0.5 {
+                return vec4(self.m0_zoom(x) - 100.0, 0.0, 0.0, 0.0)
+            }
+            if m < 1.5 {
+                return vec4(self.m1_zoom(x) - 100.0, 0.0, 0.0, 0.0)
+            }
+            return vec4(self.m2_zoom(x) - 100.0, 0.0, 0.0, 0.0)
+        }
+        // How far red and blue part, a side, at comp time x (frame widths).
+        chroma: fn(m: float, x: float) -> float {
+            if m < 0.5 {
+                return 0.0
+            }
+            if m < 1.5 {
+                return 0.0
+            }
+            return 0.0
+        }
+        // The comp-time span the fader runs over for move m: a whole shutter
+        // before its first key to just after its last.
+        span: fn(m: float) -> vec2 {
+            if m < 0.5 {
+                return vec2(0.080444, 0.724)
+            }
+            if m < 1.5 {
+                return vec2(0.120444, 0.444)
+            }
+            return vec2(0.080444, 0.804)
+        }
+        // The zoom multiplier move m is drawn with going in (x) and out (y),
+        // and how far past it the out side may go (z).
+        depth: fn(m: float) -> vec3 {
+            if m < 0.5 {
+                return vec3(1.0, (0.0 - 1.0), 1.5)
+            }
+            if m < 1.5 {
+                return vec3(2.0, (0.0 - 2.0), 1.5)
+            }
+            return vec3(1.0, (0.0 - 1.0), 1.444526)
+        }
+        // Zooming in with move m: the share of the multiplier each scale takes
+        // before the cut (x) and after it (y), in hundredths, and 1 where a tiler
+        // shrinks with the second scale (z).
+        split_in: fn(m: float) -> vec3 {
+            if m < 0.5 {
+                return vec3(0.5, 0.25, 0.0)
+            }
+            if m < 1.5 {
+                return vec3(0.5, 0.25, 0.0)
+            }
+            return vec3(0.5, 0.25, 0.0)
+        }
+        // The same pulling out.
+        split_out: fn(m: float) -> vec3 {
+            if m < 0.5 {
+                return vec3(0.25, 0.5, 0.0)
+            }
+            if m < 1.5 {
+                return vec3(0.25, 0.5, 0.0)
+            }
+            return vec3(0.25, 0.5, 0.0)
+        }
+        // Smooth noise along x, one bump per unit, from seed: random values
+        // eased between, scaled so it seldom passes 0.8 of its amplitude, as
+        // a handheld wiggle does.
+        wiggle: fn(x: float, seed: float) -> float {
+            let i = floor(x)
+            let r = x - i
+            let a = hash_sin1(i + seed) * 2.0 - 1.0
+            let b = hash_sin1(i + 1.0 + seed) * 2.0 - 1.0
+            return mix(a, b, r * r * (3.0 - 2.0 * r)) * 0.8
+        }
+        // Mirror tiling: 0..1 as it is, 1..2 reflected, and so on both ways.
+        mirror: fn(q: vec2) -> vec2 {
+            let f = q - 2.0 * floor(q * 0.5)
+            return f + step(vec2(1.0, 1.0), f) * (vec2(2.0, 2.0) - 2.0 * f)
+        }
+        // One transform's scale: before the cut z itself, after it z from the
+        // move's end, each taking the move's own share of the multiplier.
+        scale: fn(z: float, zend: float, mult: float, after: float, sh: vec3) -> float {
+            let before = 1.0 + z * mult * sh.x / 100.0
+            let behind = 1.0 + (z - zend) * mult * sh.y / 100.0
+            return max(mix(before, behind, after), 0.05)
+        }
+        // One deck read at q (mirror-tiled), A before the cut, B after; with a
+        // colour split, red leads along the rush and blue trails.
+        look: fn(q: vec2, after: float, split: vec2) -> vec3 {
+            let c = self.deck_a(self.mirror(q)).xyz * (1.0 - after) + self.deck_b(self.mirror(q)).xyz * after
+            if abs(split.x) + abs(split.y) < 0.00001 {
+                return c
+            }
+            let r = self.deck_a(self.mirror(q - split)).x * (1.0 - after) + self.deck_b(self.mirror(q - split)).x * after
+            let b = self.deck_a(self.mirror(q + split)).z * (1.0 - after) + self.deck_b(self.mirror(q + split)).z * after
+            return vec3(r, c.y, b)
+        }
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            // TIMING, PUNCH, ROLL and SHAKE: the fader and the frame point
+            // remapped before the move reads them. Each remap is a mix by its
+            // dial's distance from rest, so at rest the move below reads its
+            // own t and uv to the bit; t keeps both of its ends.
+            let kti = abs(self.user_b.x * 2.0 - 1.0)
+            let ktw = mix(1.0 - pow(1.0 - t, 2.5), pow(t, 2.5), step(0.5, self.user_b.x))
+            let t = mix(t, ktw, kti)
+            let ksp = self.span(floor(clamp(self.user.x, 0.0, 1.0) * 2.999))
+            let ktc = clamp((0.32 - ksp.x) / (ksp.y - ksp.x), 0.0, 1.0)
+            let kb = exp(0.0 - (t - ktc) * (t - ktc) * 12.0) * clamp(min(t, 1.0 - t) * 10.0, 0.0, 1.0)
+            let kasp = self.aspect()
+            let kc = (uv - vec2(0.5, 0.5)) * vec2(kasp, 1.0)
+            let ka = (self.user_b.z * 2.0 - 1.0) * 0.6 * kb
+            let kr = vec2(kc.x * cos(ka) + kc.y * sin(ka), kc.y * cos(ka) - kc.x * sin(ka)) / (1.0 + 0.8 * self.user_b.y * kb)
+            let ksh = vec2(sin(t * 97.0 + 1.3) + 0.5 * sin(t * 211.0 + 4.0), sin(t * 83.0 + 4.1) + 0.5 * sin(t * 173.0 + 0.7)) * (0.04 * self.user_b.w * kb)
+            let kuv = kr / vec2(kasp, 1.0) + vec2(0.5, 0.5) + ksh
+            let uv = mix(uv, kuv, min(abs(self.user_b.z * 2.0 - 1.0) + self.user_b.y + self.user_b.w, 1.0))
+            let mv = floor(clamp(self.user.x, 0.0, 1.0) * 2.999)
+            let dp = self.depth(mv)
+            // ZOOM: the side picks in or out, the distance from the middle the
+            // depth, with the move's own depth a quarter from either end.
+            let zv = clamp(self.user.y, 0.0, 1.0)
+            let into = step(0.5, zv)
+            let d = abs(zv * 2.0 - 1.0)
+            let kin = mix(0.5, 1.0, clamp(d * 2.0, 0.0, 1.0)) + max(d - 0.5, 0.0)
+            let kout = mix(0.5, 1.0, clamp(d * 2.0, 0.0, 1.0)) + max(d - 0.5, 0.0) * 2.0 * (dp.z - 1.0)
+            let mult = dp.x * kin * into + dp.y * kout * (1.0 - into)
+            // ANGLE: the direction of the rush; the zoom's centre a frame behind
+            // it lunging in, a frame ahead of it backing away.
+            let av = clamp(self.user.z, 0.0, 1.0)
+            let snap = floor(av * 8.0 + 0.5) * 0.125
+            let ang = mix(av, snap, step(abs(av - snap), 0.012)) * 6.28318530718
+            let dir = vec2(cos(ang), sin(ang))
+            let hinge = vec2(0.5, 0.5) - dir * (into * 2.0 - 1.0)
+            let spin = 0.0
+            let sp = self.span(mv)
+            let x = mix(sp.x, sp.y, clamp(t, 0.0, 1.0))
+            let after = step(0.32, x)
+            let fin = self.state(mv, 1.0, spin)
+            let held = self.state(mv, x, spin)
+            let split = vec2(dir.x, dir.y * self.aspect()) * self.chroma(mv, x)
+            let asp = self.aspect()
+            let px = vec2(asp, 1.0)
+            let shares = mix(self.split_out(mv), self.split_in(mv), into)
+            let s0 = self.scale(held.x, fin.x, mult, after, shares)
+            // The tiler shrinks with the held scale (never grows).
+            let s1 = s0 * mix(1.0, min(s0, 1.0), shares.z)
+            let jit = hash_sin2(uv * 391.7 + vec2(t, t * 1.7))
+            let mut acc = vec3(0.0, 0.0, 0.0)
+            let mut i = 0.0
+            loop {
+                if i > 11.5 {
+                    break
+                }
+                let o = self.state(mv, x + 0.035556 * (i + jit) / 12.0, spin)
+                let s = s1 * self.scale(o.x, fin.x, mult, after, shares)
+                let r = (o.y + held.y) * 0.5 - fin.y * after
+                let off = dir * ((o.z + held.z) * 0.5 - fin.z * after) + vec2(0.0 - dir.y, dir.x) * ((o.w + held.w) * 0.5 - fin.w * after)
+                let q = (uv - hinge) / s + hinge - off
+                acc = acc + self.look(q, after, split)
+                i = i + 1.0
+            }
+            return vec4(acc / 12.0, 1.0)
+        }
+    }
+}

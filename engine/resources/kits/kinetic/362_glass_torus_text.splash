@@ -1,0 +1,147 @@
+// GLASS TORUS — the title set round a ring behind a thick glass torus that
+// tumbles slowly in front of it: through the glass the letters bend,
+// double and fringe into colour at the edges; the glass surges denser on
+// every kick, the treble spreads the fringes, and a frost creeps over it
+// through the bar that clears on the downbeat.
+// Pattern: A PICTURE AND A SCREEN. The glyphs draw flat into a 4:1
+// picture (the text fitted as vj_fx did: 92 % of the width or its line box to 90 % of the height); the backdrop marches a
+// torus distance field and bends the ray once per colour channel, reading
+// the text ring (the picture in polar coordinates) at each bent spot.
+// Dials: IOR, CHROMATIC, ROUGHNESS, RADIUS (how wide the glass ring is,
+// half to 1.5 times), TUBE (how thick the glass is, 0.4x to 1.6x), TILT
+// (how far the ring turns toward the eye, near edge on to past face on),
+// TINT (how deep the glass is coloured, clear to deep), HALO (the hairline
+// ring of light round the title, gone to four times as bright), BEAT (how
+// hard the beat drives the glass: 0 no surge on the kick and an even frost
+// that never clears on the downbeat, 1 the full beat; a light touch by
+// default).
+Kinetic{
+    name: "Glass Torus"
+    text: "STAGE"  case: @upper  font: @bold
+    depth: 0.0
+    picture: {width: 1024 height: 256 view: 2.0}
+    colors: {bg: #x04060c a: #x7fd4ff b: #x14223a c: #xf2f6ff}
+    dials: {ior: 0.5 chromatic: 0.5 roughness: 0.5 radius: 0.5 tube: 0.5 tilt: 0.5 tint: 0.5 halo: 0.5 beat_amt: 0.25}
+    post: [Glow{threshold: 0.85 strength: 0.6}]
+    glyph: fn(g, o) {
+        let k = min(0.92 * view_w / max(width, 0.001), 0.9 * view_h / (height + 0.5 * size))
+        o.pos = g.rest * k
+        o.scale = vec3(k)
+    }
+    look: fn() -> vec4 {
+        return vec4(1.0, 1.0, 1.0, 1.0)
+    }
+    // The title round a ring (three times), turning slowly, and once more
+    // round a smaller inner ring the other way. `p` is centred, in heights.
+    ring_text: fn(p: vec2) -> float {
+        let r = length(p)
+        let a = atan2(p.x, p.y)
+        let turn = fract(self.beat * 0.03125)
+        let tu = fract(a / 6.2831853 * 3.0 - turn)
+        let tv = (0.64 - r) / 0.22
+        let inside = step(0.0, tv) * step(tv, 1.0)
+        let t1 = self.ink(vec2(tu, clamp(tv, 0.0, 1.0)))
+        let inner = (0.25 - r) / 0.12
+        let in2 = step(0.0, inner) * step(inner, 1.0)
+        let t2 = self.ink(vec2(fract(0.0 - a / 6.2831853 + turn * 2.0), clamp(inner, 0.0, 1.0)))
+        return clamp(t1 * inside + t2 * in2 * 0.6, 0.0, 1.0)
+    }
+    // The backplate: the text rings over a soft pool of light, a hairline
+    // ring outside the title that carries the spectrum round its turn
+    // (bass at the top), refracted by the glass like everything else.
+    scene: fn(p: vec2) -> vec3 {
+        let ink = self.ring_text(p)
+        let r = length(p)
+        let floorc = self.col_b.xyz * (0.3 + 0.8 * (1.0 - smoothstep(0.0, 0.95, r)))
+        let a = abs(atan2(p.x, p.y)) / 3.14159265
+        let lvl = max(self.audio_fft(a, 0.0), 0.08)
+        let ring = (self.p_b.w * self.p_b.w * 4.0) * exp(0.0 - pow((r - 0.69 - lvl * 0.03) * 140.0, 2.0)) * (0.25 + 1.2 * lvl)
+        return floorc.mix(self.col_c.xyz, ink) + self.col_a.xyz * ring
+    }
+    // The torus, tumbling: major radius 0.3, tube 0.13 (in heights).
+    torus: fn(p: vec3) -> float {
+        let t = self.time
+        let a = 1.1 + (self.p_b.y - 0.5) * 1.4 + 0.35 * sin(t * 0.37)
+        let b = t * 0.21
+        let q1 = vec3(p.x, p.y * cos(a) - p.z * sin(a), p.y * sin(a) + p.z * cos(a))
+        let q = vec3(q1.x * cos(b) + q1.z * sin(b), q1.y, q1.z * cos(b) - q1.x * sin(b))
+        let d2 = vec2(length(vec2(q.x, q.z)) - 0.3 * (1.0 + (self.p.w - 0.5) * 1.0), q.y)
+        return length(d2) - 0.13 * (1.0 + (self.p_b.x - 0.5) * 1.2)
+    }
+    backdrop: fn() -> vec4 {
+        let uv = self.pos
+        let aspect = self.k_view.x / max(self.k_view.y, 1.0)
+        // Framed so the outer ring of type fits the frame (vj cropped it).
+        let p = vec2((uv.x - 0.5) * aspect, 0.5 - uv.y) * 1.45
+        let eye = vec3(0.0, 0.0, 1.6)
+        let rd = normalize(vec3(p.x, p.y, -1.6))
+        let mut t = 0.9
+        let mut hit = 0.0
+        let mut i = 0.0
+        loop {
+            if i > 47.5 {
+                break
+            }
+            let d = self.torus(eye + rd * t)
+            if d < 0.001 {
+                hit = 1.0
+                break
+            }
+            t = t + d
+            if t > 2.6 {
+                break
+            }
+            i = i + 1.0
+        }
+        let back = self.scene(p)
+        if hit < 0.5 {
+            return vec4(back, 1.0)
+        }
+        let hp = eye + rd * t
+        let e = 0.0015
+        let n = normalize(vec3(
+            self.torus(hp + vec3(e, 0.0, 0.0)) - self.torus(hp - vec3(e, 0.0, 0.0)),
+            self.torus(hp + vec3(0.0, e, 0.0)) - self.torus(hp - vec3(0.0, e, 0.0)),
+            self.torus(hp + vec3(0.0, 0.0, e)) - self.torus(hp - vec3(0.0, 0.0, e))
+        ))
+        // IOR surges on the kick; the treble spreads the channels; frost
+        // builds through the bar (less BEAT holds it nearer its mean, so it
+        // clears less on the downbeat).
+        let ior = 1.0 + 0.45 * knob(self.p.x) + 0.2 * (self.pulse * 0.5) * self.beat_amt() + 0.12 * clamp(self.audio_hit.x, 0.0, 1.0)
+        let high = max(self.audio_env.z * 1.5, 0.35)
+        let disp = 0.05 * knob(self.p.y) * (0.5 + high)
+        let rough = 0.035 * knob(self.p.z) * (self.bar * self.beat_amt() + 0.5 * (1.0 - self.beat_amt()))
+        let cosi = clamp(0.0 - dot(rd, n), 0.0, 1.0)
+        let er = 1.0 / (ior - disp)
+        let eg = 1.0 / ior
+        let eb = 1.0 / (ior + disp)
+        let kr = 1.0 - er * er * (1.0 - cosi * cosi)
+        let kg = 1.0 - eg * eg * (1.0 - cosi * cosi)
+        let kb = 1.0 - eb * eb * (1.0 - cosi * cosi)
+        let rr = rd * er + n * (er * cosi - sqrt(max(kr, 0.0)))
+        let rg = rd * eg + n * (eg * cosi - sqrt(max(kg, 0.0)))
+        let rb = rd * eb + n * (eb * cosi - sqrt(max(kb, 0.0)))
+        let depth = 0.9
+        let o1 = vec2(rough, 0.0)
+        let o2 = vec2(0.0, rough)
+        let pr = p + (rr.xy - rd.xy) * depth
+        let pg = p + (rg.xy - rd.xy) * depth
+        let pb = p + (rb.xy - rd.xy) * depth
+        let cr = (self.scene(pr + o1).x + self.scene(pr - o1).x + self.scene(pr + o2).x + self.scene(pr - o2).x) * 0.25
+        let cg = (self.scene(pg + o1).y + self.scene(pg - o1).y + self.scene(pg + o2).y + self.scene(pg - o2).y) * 0.25
+        let cb = (self.scene(pb + o1).z + self.scene(pb - o1).z + self.scene(pb + o2).z + self.scene(pb - o2).z) * 0.25
+        let seen = vec3(cr, cg, cb)
+        let fres = pow(1.0 - cosi, 3.0)
+        let l = normalize(vec3(-0.4, 0.6, 0.7))
+        let hv = normalize(l - rd)
+        let spec = pow(clamp(dot(n, hv), 0.0, 1.0), 60.0)
+        // A studio reflection: a soft window above-left and a floor bounce,
+        // mixed in by fresnel; a second, broad specular for the body.
+        let rv = rd - n * (2.0 * dot(rd, n))
+        let win = smoothstep(0.55, 0.9, rv.y) * smoothstep(-0.2, 0.3, 0.0 - rv.x) * 0.9
+        let env = self.col_b.xyz * 0.6 + vec3(0.9, 0.95, 1.0) * win
+        let broad = pow(clamp(dot(n, hv), 0.0, 1.0), 12.0) * 0.12
+        let glass = seen * self.col_a.xyz.mix(vec3(1.0, 1.0, 1.0), min(0.78 * (1.0 + (0.5 - self.p_b.z) * 1.4), 1.0)) * (1.0 - fres * 0.5) + env * fres * 0.8 + self.col_a.xyz * fres * 0.3 + vec3(1.0, 1.0, 1.0) * (spec * 0.9 + broad)
+        return vec4(glass, 1.0)
+    }
+}

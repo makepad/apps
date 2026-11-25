@@ -1,0 +1,25 @@
+// FACET SLAM — the console's TEXT field as deep letter slabs: white
+// fronts outlined in ink, and side walls cut into their outline segments,
+// every segment painted its own palette colour so each slab reads as a
+// patchwork of coloured facets when it turns. Once a bar a punch goes off
+// from a point that sweeps along the word: the letters nearest it fly
+// furthest, rolling away from it and yawing to show their sides — a few
+// with an extra full spin — hold, and ease home upright before the next.
+//
+// Drawn by the kinetic kit `325_boost_punch` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "Facet Slam"
+    engine: "kinetic"
+    kit: "325_boost_punch"
+    category: "generative"
+    seed: 61
+    text_source: "input"
+    text: "FULL SEND"
+    case: "upper"
+    color_bg: #x0c0918
+    color_a: #xff3d6e
+    color_b: #x2fd4ff
+    color_c: #xffd23a
+}

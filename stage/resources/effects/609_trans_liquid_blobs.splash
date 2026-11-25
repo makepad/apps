@@ -1,0 +1,134 @@
+// LIQUID BLOBS: specks of paint land all over the frame and swell into
+// blobs of every size, round and oval, tilted every way. Where two meet
+// they press against each other, and a thin dark crack stays between
+// them until the paint closes it and the frame is one sheet; deck B then
+// opens through the same blobs. BAND is how long the
+// paint stays (0 = deck B swells straight in as drops).
+// BLOBS is how many rows of blobs, 2 at the left of the dial to 8 at the
+// right. SPREAD is the order they land in: at 0 it is chance, all over
+// the frame at once; turned up, they land from the top-left corner to the
+// bottom-right, so the paint sweeps across as a front of merging drops.
+//
+// The paint is the palette's colour A shading to B across the frame.
+//
+// RIM paints a skin of the palette's colours round the edge of every
+// blob, none at 0 to about a thirtieth of the frame wide at 1. GLOSS puts
+// a wet highlight just inside that edge on the side facing the top left.
+// SHADOW darkens deck A just outside the blobs, deepest on the side away
+// from that light. SOFT feathers the edge, from the stock's crisp line to
+// a blur about a thirtieth of the frame wide. All four fade out toward
+// the ends of the throw.
+//
+// Pattern taught: blobs that press instead of merge. A pixel reads the
+// blobs of its own cell and the 8 around it and keeps the two nearest
+// edges; a blob is kept under 1.25 cells across its radius, so none
+// further away can reach the pixel until the frame is covered anyway. Where it lies inside two blobs at once, the line where they
+// are equally deep is a crack, a film that thins as the fader runs. A
+// blob is an ellipse: the offset turned into the blob's own axes and
+// squeezed along one of them.
+{
+    name: "Liquid Blobs"
+    engine: "transition"
+    color_a: #x21d4fd
+    color_b: #x2152ff
+    dials: [
+        {name: "BAND", bind: "p0", default: 0.0},
+        {name: "BLOBS", bind: "p1", default: 0.1},
+        {name: "SPREAD", bind: "p2", default: 0.25},
+        {name: "RIM", bind: "p4", default: 0.0},
+        {name: "GLOSS", bind: "p5", default: 0.0},
+        {name: "SHADOW", bind: "p6", default: 0.0},
+        {name: "SOFT", bind: "p7", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        // How much of a wet highlight a pixel at signed distance d inside
+        // an edge whose outward slope is (gx, gy) catches from a light at
+        // the top left: a band just inside the edge, on its lit side.
+        wet_gloss: fn(d: float, gx: float, gy: float, inset: float) -> float {
+            let gl = max(sqrt(gx * gx + gy * gy), 0.000001)
+            let facing = clamp((0.0 - gx - gy) * 0.70710678 / gl, 0.0, 1.0)
+            let x = 0.0 - d - inset
+            return smoothstep(0.0, 0.006, x) * (1.0 - smoothstep(0.012, 0.03, x)) * facing * facing
+        }
+        // Distance to the paint (negative inside), the crack between
+        // blobs counted as outside, at fader position u.
+        liquid: fn(p: vec2, u: float, px: float) -> float {
+            let n = 2.0 + self.user.y * 6.0
+            let s = 1.0 / n
+            let asp = self.aspect()
+            let cell = floor(p / s)
+            let mut d1 = 10.0
+            let mut d2 = 10.0
+            for j in 0..3 {
+                for i in 0..3 {
+                    let c = cell + vec2(float(i) - 1.0, float(j) - 1.0)
+                    let h = hash22(c + vec2(17.0, 31.0))
+                    let h2 = hash22(c + vec2(5.0, 71.0))
+                    let centre = (c + vec2(0.5, 0.5) + (h - vec2(0.5, 0.5)) * 0.5) * s
+                    // When this blob lands: chance, or its place on the
+                    // frame's diagonal.
+                    let place = clamp((centre.x / asp + 0.5) * 0.55 + (centre.y + 0.5) * 0.45, 0.0, 1.0)
+                    let late = mix(hash12(c + vec2(3.0, 11.0)), place, self.user.z)
+                    let g = clamp(u * 1.4 - 0.08 - late * 0.32, 0.0, 1.0)
+                    let rad = s * ((0.65 + 0.55 * h2.x) * pow(g, 1.35) * (1.4 - 0.4 * g) + 0.45 * smoothstep(0.64, 0.8, u))
+                    let ang = h2.y * 3.14159265
+                    let o = p - centre
+                    let q = vec2(o.x * cos(ang) + o.y * sin(ang), o.y * cos(ang) - o.x * sin(ang))
+                    let squeeze = 1.0 + 0.6 * fract(h.x * 13.7)
+                    let e = length(q * vec2(1.0, squeeze)) - rad
+                    let dd = e + (1.0 - step(0.0001, rad)) * 2.0
+                    d2 = max(min(d2, dd), d1)
+                    d1 = min(d1, dd)
+                }
+            }
+            // The crack: inside two blobs and close to where they are
+            // equally deep; it closes over the last third of the throw.
+            let film = s * (0.09 * (1.0 - smoothstep(0.6, 0.85, u)) - 0.02)
+            let crack = film - (d2 - d1)
+            let dist = max(d1, min(crack, 0.0 - d2))
+            // The ends of the throw are exact: no paint at 0, the whole
+            // frame at 1.
+            return dist + (1.0 - min(u * 40.0, 1.0)) * 0.2 - max(u * 40.0 - 39.0, 0.0) * 4.0
+        }
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            let p = vec2((uv.x - 0.5) * self.aspect(), uv.y - 0.5)
+            let px = max(abs(dFdy(uv.y)), 0.00001)
+            let band = self.user.x * 0.45
+            let run = 1.0 - band
+            let d1 = self.liquid(p, clamp(t / run, 0.0, 1.0), px)
+            let m1 = clamp(0.5 - d1 / (px * 1.2), 0.0, 1.0)
+            // The paint layer costs a second pass only when BAND shows it.
+            let mut m3 = m1
+            if band > 0.001 {
+                let d3 = self.liquid(p, clamp((t - band) / run, 0.0, 1.0), px)
+                m3 = min(m1, clamp(0.5 - d3 / (px * 1.2), 0.0, 1.0))
+            }
+            let paint = self.col_a.xyz.mix(self.col_b.xyz, clamp(uv.y * 0.6 + (1.0 - uv.x) * 0.5 - 0.05, 0.0, 1.0))
+            // RIM, GLOSS, SHADOW and SOFT: the last mix worked out again
+            // from the stock's own distance to the edge, only while one of
+            // them is off its rest and the fader is between the ends, so the
+            // stock mix below stands as it is and both end frames are the
+            // stock's.
+            if (self.user_b.x + self.user_b.y + self.user_b.z + self.user_b.w) * t * (1.0 - t) > 0.0 {
+                let sfade = min(t * (1.0 - t) * 8.0, 1.0)
+                let sw = px * 1.2 + self.user_b.w * 0.03 * sfade
+                let s1 = clamp(0.5 - d1 / sw, 0.0, 1.0)
+                // With BAND at 0 the stock's m3 is m1 itself.
+                let s3 = mix(min(s1, m3), s1, step(band, 0.001))
+                let srimw = self.user_b.x * 0.03 * sfade
+                let srim = clamp(0.5 + (d1 + srimw) / sw, 0.0, 1.0) * step(0.0001, srimw)
+                let sgx = dFdx(d1)
+                let sgy = dFdy(d1)
+                let sgl = self.wet_gloss(d1, sgx, sgy, srimw) * self.user_b.y * sfade
+                let sgn = max(sqrt(sgx * sgx + sgy * sgy), 0.000001)
+                let saway = clamp((sgx + sgy) * 0.70710678 / sgn, 0.0, 1.0)
+                let sshade = 1.0 - self.user_b.z * sfade * (0.45 + 0.4 * saway) * (1.0 - smoothstep(0.0, 0.06, d1)) * step(0.0, d1)
+                let stop = paint.mix(self.deck_b(uv).xyz, clamp(s3 / max(s1, 0.0001), 0.0, 1.0)).mix(paint, srim).mix(vec3(1.0, 1.0, 1.0), sgl * 0.8)
+                let sunder = self.deck_a(uv).xyz * sshade
+                return vec4(sunder * (1.0 - s1) + stop * s1, 1.0)
+            }
+            let c = self.deck_a(uv).xyz * (1.0 - m1) + paint * (m1 - m3) + self.deck_b(uv).xyz * m3
+            return vec4(c, 1.0)
+        }
+    }
+}

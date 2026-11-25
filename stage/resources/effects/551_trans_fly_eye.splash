@@ -1,0 +1,94 @@
+// Ported from https://github.com/gl-transitions/gl-transitions (transitions/flyeye.glsl) by gre, MIT licence.
+// Original notice, kept as written: "Author: gre", "License: MIT".
+//
+// FLY EYE — the frame breaks into a lattice of little lenses; deck A
+// smears through them with its colours split, and deck B comes into
+// focus out of the same lattice. SIZE is the original's `size` (lens
+// strength, 0..0.08 across the knob, resting at mid = 0.04), ZOOM its
+// `zoom` (lattice frequency, 0..100, resting at mid = 50), SEP its
+// `colorSeparation` (the knob itself, 0..1, resting on 0.3). STRETCH
+// draws the lenses out: 0 they are four times as wide as they are tall,
+// the resting middle the original's square lattice, 1 four times as
+// tall as they are wide. FACET shades each lens darker toward its rim,
+// so the lattice reads as a compound eye (0 = none, the stock). LEAN
+// shifts the dissolve: 0 deck A holds until late, the resting middle is
+// the original's even dissolve, 1 deck B is there early. All three are
+// gone at both ends of the fader.
+//
+// Port notes (the same in every gl-transitions port): GL's uv runs
+// bottom-up and ours top-down, so the hook works on a flipped y and the
+// gl_from / gl_to helpers flip it back when they sample; `progress` is
+// the fader `t`; the from/to textures are deck A and B.
+//
+// The gl-transitions licence, which this port carries with it:
+//
+//   MIT License
+//
+//   Copyright (c) 2017-present gl-transitions contributors
+//
+//   Permission is hereby granted, free of charge, to any person obtaining
+//   a copy of this software and associated documentation files (the
+//   "Software"), to deal in the Software without restriction, including
+//   without limitation the rights to use, copy, modify, merge, publish,
+//   distribute, sublicense, and/or sell copies of the Software, and to
+//   permit persons to whom the Software is furnished to do so, subject to
+//   the following conditions:
+//
+//   The above copyright notice and this permission notice shall be
+//   included in all copies or substantial portions of the Software.
+//
+//   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+//   EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+//   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+//   NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+//   LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+//   OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+//   WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+{
+    name: "Fly Eye"
+    engine: "transition"
+    dials: [
+        {name: "SIZE", bind: "p0", default: 0.5},
+        {name: "ZOOM", bind: "p1", default: 0.5},
+        {name: "SEP", bind: "p2", default: 0.3},
+        {name: "STRETCH", bind: "p4", default: 0.5},
+        {name: "FACET", bind: "p5", default: 0.0},
+        {name: "LEAN", bind: "p6", default: 0.5}
+    ]
+    shader: draw.DrawVjFxDuo {
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            // STRETCH, FACET and LEAN: the lenses worked out again from terms
+            // of their own, only while one of them is off its rest and the
+            // fader is between the ends, so the stock lenses below stand as
+            // they are and both end frames are the stock's.
+            if (abs(self.user_b.x - 0.5) + self.user_b.y + abs(self.user_b.z - 0.5)) * t * (1.0 - t) > 0.0 {
+                let pp = vec2(uv.x, 1.0 - uv.y)
+                let sz = mix(0.0, 0.08, self.user.x)
+                let zm = mix(0.0, 100.0, self.user.y)
+                let sp = self.user.z
+                let iv = 1.0 - t
+                let sr = pow(2.0, 2.0 * self.user_b.x - 1.0)
+                let lc = vec2(cos(zm * sr * pp.x), sin(zm / sr * pp.y))
+                let ds = lc * sz
+                let tcb = self.gl_to(pp + ds * iv)
+                let ra = self.gl_from(pp + ds * (t * (1.0 - sp))).x
+                let ga = self.gl_from(pp + ds * t).y
+                let ba = self.gl_from(pp + ds * (t * (1.0 + sp))).z
+                let w = mix(t, mix(t * t * t, 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t), step(0.5, self.user_b.z)), abs(2.0 * self.user_b.z - 1.0))
+                let fc = 1.0 - self.user_b.y * 0.7 * sin(3.14159265 * t) * (lc.x * lc.x + lc.y * lc.y) * 0.5
+                return vec4((tcb.xyz * w + vec3(ra, ga, ba) * (1.0 - w)) * fc, 1.0)
+            }
+            let p = vec2(uv.x, 1.0 - uv.y)
+            let size = mix(0.0, 0.08, self.user.x)
+            let zoom = mix(0.0, 100.0, self.user.y)
+            let sep = self.user.z
+            let inv = 1.0 - t
+            let disp = vec2(cos(zoom * p.x), sin(zoom * p.y)) * size
+            let tc = self.gl_to(p + disp * inv)
+            let r = self.gl_from(p + disp * (t * (1.0 - sep))).x
+            let g = self.gl_from(p + disp * t).y
+            let b = self.gl_from(p + disp * (t * (1.0 + sep))).z
+            return tc * t + vec4(r, g, b, 1.0) * inv
+        }
+    }
+}

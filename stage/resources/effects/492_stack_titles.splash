@@ -1,0 +1,53 @@
+// STACK TITLES — one title stacked in rows, built in one of ten ways the
+// FORM dial picks: GROW, SQUEEZE, CASCADE, SPIN, DRAIN, SLICE, STRETCH
+// CUT, SQUARE SPIRAL, ROLL BOARD, CRUMBLE. All but SQUARE SPIRAL are
+// eight-beat title phrases: the build, a hold, a short exit; a new text
+// restarts the build at once. SQUARE SPIRAL is a sixteen-beat loop. White
+// type on black, the middle row red (STRETCH CUT: heavy and thin rows, red
+// only in its cut lines).
+//
+// Dials: FORM (ten equal ranges: GROW, SQUEEZE, CASCADE, SPIN, DRAIN,
+// SLICE, STRETCH CUT, SQUARE SPIRAL, ROLL BOARD, CRUMBLE); for GROW to
+// SLICE, ROLL BOARD and CRUMBLE: SPREAD (the space between the rows),
+// SWELL (the form's big move: GROW the fat middle row, SQUEEZE the
+// hourglass, CASCADE the jolt, SPIN how big the stack grows, DRAIN how far
+// the rows lean back, SLICE how far the slices are thrown, ROLL BOARD how
+// far a fast roll stretches what a window shows, CRUMBLE how hard the rows
+// break: how far the chunks fly and turn), LAG (the delay from row to row;
+// ROLL BOARD window to window, CRUMBLE also the crack's run along each
+// row); for STRETCH CUT: STRETCH (how far below the frame the smear
+// reaches), RECOIL (the squash and spring as a row lands), FRINGE (the red
+// / grey split on the fast frames), KICK (the beat's twitch while the
+// stack holds); for SQUARE SPIRAL: PATTERN (three equal thirds: DIAMOND,
+// SINE WAVE, ZIGZAG), BREATH (how wide the letters open), CRAWL (how fast
+// the edge line runs), LINES (more or fewer lines); for every form: BEAT
+// (how hard the beat drives the phrase: 0 glides with no hits on the beat,
+// 1 the full beat; a light touch by default; the build, hold and exit keep
+// their timing: SLICE's half-beat snaps, STRETCH CUT's rows arriving one a
+// beat (each smear fading in and collapsing softly over two rows' slots)
+// and CRUMBLE's slam and aftershock steps glide at the same pace toward 0,
+// ROLL BOARD's rolls on beats 3 and 5 run window by window through the
+// beat around them, and the beat's hits fade: STRETCH CUT's landing
+// spring, fringe and twitch, ROLL BOARD's arrowhead kicks, CRUMBLE's
+// punch, jolts, crack kicks (the chunks drift out steadily instead) and
+// hairline flashes; KICK keeps its own range under it; GROW, SQUEEZE,
+// CASCADE, SPIN, DRAIN and SQUARE SPIRAL have no beat hits and stay as
+// they are).
+//
+// Drawn by the kinetic kit `492_stack_titles` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "STACK TITLES"
+    engine: "kinetic"
+    kit: "492_stack_titles"
+    category: "generative"
+    seed: 455
+    text_source: "input"
+    case: "upper"
+    pick_beats: 8
+    color_bg: #x000000
+    color_a: #xffffff
+    color_b: #x2a2a2a
+    color_c: #xff0000
+}

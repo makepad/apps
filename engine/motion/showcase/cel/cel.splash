@@ -1,0 +1,633 @@
+// The cel module on one plate: every element fired together every 2.4 s, a cell each, its
+// name below it; copy a call from here.
+use mod.motion.*
+use mod.motion.modules.cel.*
+
+Motion{
+    label: "Cel"
+    size: vec2(5012, 5400)
+    duration: 7.2
+    background: #0d0f14
+    layers: [
+        cel_fire_swirl({at: vec2(586, 136) size: 220 start: 0.0})
+        cel_fire_swirl({at: vec2(586, 136) size: 220 start: 2.4})
+        cel_fire_swirl({at: vec2(586, 136) size: 220 start: 4.8})
+        Text{text: "fire swirl" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(586, 264) align: @center}
+        cel_fireball({at: vec2(1066, 136) size: 220 start: 0.0})
+        cel_fireball({at: vec2(1066, 136) size: 220 start: 2.4})
+        cel_fireball({at: vec2(1066, 136) size: 220 start: 4.8})
+        Text{text: "fireball" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(1066, 264) align: @center}
+        cel_fire_streak({at: vec2(1546, 136) size: 220 start: 0.0})
+        cel_fire_streak({at: vec2(1546, 136) size: 220 start: 2.4})
+        cel_fire_streak({at: vec2(1546, 136) size: 220 start: 4.8})
+        Text{text: "fire streak" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(1546, 264) align: @center}
+        cel_fire_burst({at: vec2(2026, 136) size: 220 start: 0.0})
+        cel_fire_burst({at: vec2(2026, 136) size: 220 start: 2.4})
+        cel_fire_burst({at: vec2(2026, 136) size: 220 start: 4.8})
+        Text{text: "fire burst" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2026, 264) align: @center}
+        cel_flame_wisps({at: vec2(2506, 136) size: 220 start: 0.0})
+        cel_flame_wisps({at: vec2(2506, 136) size: 220 start: 2.4})
+        cel_flame_wisps({at: vec2(2506, 136) size: 220 start: 4.8})
+        Text{text: "flame wisps" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2506, 264) align: @center}
+        cel_bolt({at: vec2(2986, 136) size: 220 start: 0.0})
+        cel_bolt({at: vec2(2986, 136) size: 220 start: 2.4})
+        cel_bolt({at: vec2(2986, 136) size: 220 start: 4.8})
+        Text{text: "bolt" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2986, 264) align: @center}
+        cel_crackle({at: vec2(3466, 136) size: 220 start: 0.0})
+        cel_crackle({at: vec2(3466, 136) size: 220 start: 2.4})
+        cel_crackle({at: vec2(3466, 136) size: 220 start: 4.8})
+        Text{text: "crackle" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(3466, 264) align: @center}
+        cel_electric_ring({at: vec2(3946, 136) size: 220 start: 0.0})
+        cel_electric_ring({at: vec2(3946, 136) size: 220 start: 2.4})
+        cel_electric_ring({at: vec2(3946, 136) size: 220 start: 4.8})
+        Text{text: "electric ring" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(3946, 264) align: @center}
+        cel_electric_burst({at: vec2(4426, 136) size: 220 start: 0.0})
+        cel_electric_burst({at: vec2(4426, 136) size: 220 start: 2.4})
+        cel_electric_burst({at: vec2(4426, 136) size: 220 start: 4.8})
+        Text{text: "electric burst" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(4426, 264) align: @center}
+        cel_energy_slash({at: vec2(586, 436) size: 220 start: 0.0})
+        cel_energy_slash({at: vec2(586, 436) size: 220 start: 2.4})
+        cel_energy_slash({at: vec2(586, 436) size: 220 start: 4.8})
+        Text{text: "energy slash" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(586, 564) align: @center}
+        cel_twinkle({at: vec2(1066, 436) size: 220 start: 0.0})
+        cel_twinkle({at: vec2(1066, 436) size: 220 start: 2.4})
+        cel_twinkle({at: vec2(1066, 436) size: 220 start: 4.8})
+        Text{text: "twinkle" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(1066, 564) align: @center}
+        cel_zap({at: vec2(1546, 436) size: 220 start: 0.0})
+        cel_zap({at: vec2(1546, 436) size: 220 start: 2.4})
+        cel_zap({at: vec2(1546, 436) size: 220 start: 4.8})
+        Text{text: "zap" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(1546, 564) align: @center}
+        cel_beam({at: vec2(2026, 436) size: 220 start: 0.0})
+        cel_beam({at: vec2(2026, 436) size: 220 start: 2.4})
+        cel_beam({at: vec2(2026, 436) size: 220 start: 4.8})
+        Text{text: "beam" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2026, 564) align: @center}
+        cel_arc_loop({at: vec2(2506, 436) size: 220 start: 0.0})
+        cel_arc_loop({at: vec2(2506, 436) size: 220 start: 2.4})
+        cel_arc_loop({at: vec2(2506, 436) size: 220 start: 4.8})
+        Text{text: "arc loop" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2506, 564) align: @center}
+        cel_flash_ring({at: vec2(2986, 436) size: 220 start: 0.0})
+        cel_flash_ring({at: vec2(2986, 436) size: 220 start: 2.4})
+        cel_flash_ring({at: vec2(2986, 436) size: 220 start: 4.8})
+        Text{text: "flash ring" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2986, 564) align: @center}
+        cel_spark_star({at: vec2(3466, 436) size: 220 start: 0.0})
+        cel_spark_star({at: vec2(3466, 436) size: 220 start: 2.4})
+        cel_spark_star({at: vec2(3466, 436) size: 220 start: 4.8})
+        Text{text: "spark star" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(3466, 564) align: @center}
+        cel_smoke_puff({at: vec2(3946, 436) size: 220 start: 0.0})
+        cel_smoke_puff({at: vec2(3946, 436) size: 220 start: 2.4})
+        cel_smoke_puff({at: vec2(3946, 436) size: 220 start: 4.8})
+        Text{text: "smoke puff" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(3946, 564) align: @center}
+        cel_cloud_puff({at: vec2(4426, 436) size: 220 start: 0.0})
+        cel_cloud_puff({at: vec2(4426, 436) size: 220 start: 2.4})
+        cel_cloud_puff({at: vec2(4426, 436) size: 220 start: 4.8})
+        Text{text: "cloud puff" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(4426, 564) align: @center}
+        cel_mushroom({at: vec2(586, 736) size: 220 start: 0.0})
+        cel_mushroom({at: vec2(586, 736) size: 220 start: 2.4})
+        cel_mushroom({at: vec2(586, 736) size: 220 start: 4.8})
+        Text{text: "mushroom" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(586, 864) align: @center}
+        cel_puff_ring({at: vec2(1066, 736) size: 220 start: 0.0})
+        cel_puff_ring({at: vec2(1066, 736) size: 220 start: 2.4})
+        cel_puff_ring({at: vec2(1066, 736) size: 220 start: 4.8})
+        Text{text: "puff ring" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(1066, 864) align: @center}
+        cel_bubbles({at: vec2(1546, 736) size: 220 start: 0.0})
+        cel_bubbles({at: vec2(1546, 736) size: 220 start: 2.4})
+        cel_bubbles({at: vec2(1546, 736) size: 220 start: 4.8})
+        Text{text: "bubbles" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(1546, 864) align: @center}
+        cel_dust_trail({at: vec2(2026, 736) size: 220 start: 0.0})
+        cel_dust_trail({at: vec2(2026, 736) size: 220 start: 2.4})
+        cel_dust_trail({at: vec2(2026, 736) size: 220 start: 4.8})
+        Text{text: "dust trail" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2026, 864) align: @center}
+        cel_puff_hollow({at: vec2(2506, 736) size: 220 start: 0.0})
+        cel_puff_hollow({at: vec2(2506, 736) size: 220 start: 2.4})
+        cel_puff_hollow({at: vec2(2506, 736) size: 220 start: 4.8})
+        Text{text: "puff hollow" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2506, 864) align: @center}
+        cel_puff_rim({at: vec2(2986, 736) size: 220 start: 0.0})
+        cel_puff_rim({at: vec2(2986, 736) size: 220 start: 2.4})
+        cel_puff_rim({at: vec2(2986, 736) size: 220 start: 4.8})
+        Text{text: "puff rim" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2986, 864) align: @center}
+        cel_toon_puffs({at: vec2(3466, 736) size: 220 start: 0.0})
+        cel_toon_puffs({at: vec2(3466, 736) size: 220 start: 2.4})
+        cel_toon_puffs({at: vec2(3466, 736) size: 220 start: 4.8})
+        Text{text: "toon puffs" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(3466, 864) align: @center}
+        cel_burst_puff({at: vec2(3946, 736) size: 220 start: 0.0})
+        cel_burst_puff({at: vec2(3946, 736) size: 220 start: 2.4})
+        cel_burst_puff({at: vec2(3946, 736) size: 220 start: 4.8})
+        Text{text: "burst puff" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(3946, 864) align: @center}
+        cel_drift_cloud({at: vec2(4426, 736) size: 220 start: 0.0})
+        cel_drift_cloud({at: vec2(4426, 736) size: 220 start: 2.4})
+        cel_drift_cloud({at: vec2(4426, 736) size: 220 start: 4.8})
+        Text{text: "drift cloud" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(4426, 864) align: @center}
+        cel_cloud_bank({at: vec2(586, 1036) size: 220 start: 0.0})
+        cel_cloud_bank({at: vec2(586, 1036) size: 220 start: 2.4})
+        cel_cloud_bank({at: vec2(586, 1036) size: 220 start: 4.8})
+        Text{text: "cloud bank" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(586, 1164) align: @center}
+        cel_dust_roll({at: vec2(1066, 1036) size: 220 start: 0.0})
+        cel_dust_roll({at: vec2(1066, 1036) size: 220 start: 2.4})
+        cel_dust_roll({at: vec2(1066, 1036) size: 220 start: 4.8})
+        Text{text: "dust roll" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(1066, 1164) align: @center}
+        cel_dust_wave({at: vec2(1546, 1036) size: 220 start: 0.0})
+        cel_dust_wave({at: vec2(1546, 1036) size: 220 start: 2.4})
+        cel_dust_wave({at: vec2(1546, 1036) size: 220 start: 4.8})
+        Text{text: "dust wave" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(1546, 1164) align: @center}
+        cel_dust_tear({at: vec2(2026, 1036) size: 220 start: 0.0})
+        cel_dust_tear({at: vec2(2026, 1036) size: 220 start: 2.4})
+        cel_dust_tear({at: vec2(2026, 1036) size: 220 start: 4.8})
+        Text{text: "dust tear" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2026, 1164) align: @center}
+        cel_explosion({at: vec2(2506, 1036) size: 220 start: 0.0})
+        cel_explosion({at: vec2(2506, 1036) size: 220 start: 2.4})
+        cel_explosion({at: vec2(2506, 1036) size: 220 start: 4.8})
+        Text{text: "explosion" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2506, 1164) align: @center}
+        cel_impact({at: vec2(2986, 1036) size: 220 start: 0.0})
+        cel_impact({at: vec2(2986, 1036) size: 220 start: 2.4})
+        cel_impact({at: vec2(2986, 1036) size: 220 start: 4.8})
+        Text{text: "impact" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2986, 1164) align: @center}
+        cel_flash_burst({at: vec2(3466, 1036) size: 220 start: 0.0})
+        cel_flash_burst({at: vec2(3466, 1036) size: 220 start: 2.4})
+        cel_flash_burst({at: vec2(3466, 1036) size: 220 start: 4.8})
+        Text{text: "flash burst" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(3466, 1164) align: @center}
+        cel_flash_bits({at: vec2(3946, 1036) size: 220 start: 0.0})
+        cel_flash_bits({at: vec2(3946, 1036) size: 220 start: 2.4})
+        cel_flash_bits({at: vec2(3946, 1036) size: 220 start: 4.8})
+        Text{text: "flash bits" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(3946, 1164) align: @center}
+        cel_flash_spurt({at: vec2(4426, 1036) size: 220 start: 0.0})
+        cel_flash_spurt({at: vec2(4426, 1036) size: 220 start: 2.4})
+        cel_flash_spurt({at: vec2(4426, 1036) size: 220 start: 4.8})
+        Text{text: "flash spurt" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(4426, 1164) align: @center}
+        cel_flash_curl({at: vec2(586, 1336) size: 220 start: 0.0})
+        cel_flash_curl({at: vec2(586, 1336) size: 220 start: 2.4})
+        cel_flash_curl({at: vec2(586, 1336) size: 220 start: 4.8})
+        Text{text: "flash curl" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(586, 1464) align: @center}
+        cel_swish({at: vec2(1066, 1336) size: 220 start: 0.0})
+        cel_swish({at: vec2(1066, 1336) size: 220 start: 2.4})
+        cel_swish({at: vec2(1066, 1336) size: 220 start: 4.8})
+        Text{text: "swish" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(1066, 1464) align: @center}
+        cel_swish_triple({at: vec2(1546, 1336) size: 220 start: 0.0})
+        cel_swish_triple({at: vec2(1546, 1336) size: 220 start: 2.4})
+        cel_swish_triple({at: vec2(1546, 1336) size: 220 start: 4.8})
+        Text{text: "swish triple" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(1546, 1464) align: @center}
+        cel_scribble_spiral({at: vec2(2026, 1336) size: 220 start: 0.0})
+        cel_scribble_spiral({at: vec2(2026, 1336) size: 220 start: 2.4})
+        cel_scribble_spiral({at: vec2(2026, 1336) size: 220 start: 4.8})
+        Text{text: "scribble spiral" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2026, 1464) align: @center}
+        cel_scribble_loops({at: vec2(2506, 1336) size: 220 start: 0.0})
+        cel_scribble_loops({at: vec2(2506, 1336) size: 220 start: 2.4})
+        cel_scribble_loops({at: vec2(2506, 1336) size: 220 start: 4.8})
+        Text{text: "scribble loops" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2506, 1464) align: @center}
+        cel_splash_burst({at: vec2(2986, 1336) size: 220 start: 0.0})
+        cel_splash_burst({at: vec2(2986, 1336) size: 220 start: 2.4})
+        cel_splash_burst({at: vec2(2986, 1336) size: 220 start: 4.8})
+        Text{text: "splash burst" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2986, 1464) align: @center}
+        cel_splash_crown({at: vec2(3466, 1336) size: 150 start: 0.0})
+        cel_splash_crown({at: vec2(3466, 1336) size: 150 start: 2.4})
+        cel_splash_crown({at: vec2(3466, 1336) size: 150 start: 4.8})
+        Text{text: "splash crown" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(3466, 1464) align: @center}
+        cel_shape_pop({at: vec2(3946, 1336) size: 220 start: 0.0})
+        cel_shape_pop({at: vec2(3946, 1336) size: 220 start: 2.4})
+        cel_shape_pop({at: vec2(3946, 1336) size: 220 start: 4.8})
+        Text{text: "shape pop" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(3946, 1464) align: @center}
+        cel_pen_scribble({at: vec2(4426, 1336) size: 220 start: 0.0})
+        cel_pen_scribble({at: vec2(4426, 1336) size: 220 start: 2.4})
+        cel_pen_scribble({at: vec2(4426, 1336) size: 220 start: 4.8})
+        Text{text: "pen scribble" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(4426, 1464) align: @center}
+        cel_swish_flight({at: vec2(586, 1636) size: 220 start: 0.0})
+        cel_swish_flight({at: vec2(586, 1636) size: 220 start: 2.4})
+        cel_swish_flight({at: vec2(586, 1636) size: 220 start: 4.8})
+        Text{text: "swish flight" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(586, 1764) align: @center}
+        cel_swish_burst({at: vec2(1066, 1636) size: 220 start: 0.0})
+        cel_swish_burst({at: vec2(1066, 1636) size: 220 start: 2.4})
+        cel_swish_burst({at: vec2(1066, 1636) size: 220 start: 4.8})
+        Text{text: "swish burst" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(1066, 1764) align: @center}
+        cel_swish_loop({at: vec2(1546, 1636) size: 220 start: 0.0})
+        cel_swish_loop({at: vec2(1546, 1636) size: 220 start: 2.4})
+        cel_swish_loop({at: vec2(1546, 1636) size: 220 start: 4.8})
+        Text{text: "swish loop" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(1546, 1764) align: @center}
+        cel_swish_sickle({at: vec2(2026, 1636) size: 220 start: 0.0})
+        cel_swish_sickle({at: vec2(2026, 1636) size: 220 start: 2.4})
+        cel_swish_sickle({at: vec2(2026, 1636) size: 220 start: 4.8})
+        Text{text: "swish sickle" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2026, 1764) align: @center}
+        cel_swish_liquid({at: vec2(2506, 1636) size: 220 start: 0.0})
+        cel_swish_liquid({at: vec2(2506, 1636) size: 220 start: 2.4})
+        cel_swish_liquid({at: vec2(2506, 1636) size: 220 start: 4.8})
+        Text{text: "swish liquid" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2506, 1764) align: @center}
+        cel_swish_wisps({at: vec2(2986, 1636) size: 220 start: 0.0})
+        cel_swish_wisps({at: vec2(2986, 1636) size: 220 start: 2.4})
+        cel_swish_wisps({at: vec2(2986, 1636) size: 220 start: 4.8})
+        Text{text: "swish wisps" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2986, 1764) align: @center}
+        cel_shape_rays({at: vec2(3466, 1636) size: 220 start: 0.0})
+        cel_shape_rays({at: vec2(3466, 1636) size: 220 start: 2.4})
+        cel_shape_rays({at: vec2(3466, 1636) size: 220 start: 4.8})
+        Text{text: "shape rays" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(3466, 1764) align: @center}
+        cel_shape_whip({at: vec2(3946, 1636) size: 220 start: 0.0})
+        cel_shape_whip({at: vec2(3946, 1636) size: 220 start: 2.4})
+        cel_shape_whip({at: vec2(3946, 1636) size: 220 start: 4.8})
+        Text{text: "shape whip" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(3946, 1764) align: @center}
+        cel_shape_trail({at: vec2(4426, 1636) size: 220 start: 0.0})
+        cel_shape_trail({at: vec2(4426, 1636) size: 220 start: 2.4})
+        cel_shape_trail({at: vec2(4426, 1636) size: 220 start: 4.8})
+        Text{text: "shape trail" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(4426, 1764) align: @center}
+        cel_shape_ring({at: vec2(586, 1936) size: 220 start: 0.0})
+        cel_shape_ring({at: vec2(586, 1936) size: 220 start: 2.4})
+        cel_shape_ring({at: vec2(586, 1936) size: 220 start: 4.8})
+        Text{text: "shape ring" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(586, 2064) align: @center}
+        cel_line_hop({at: vec2(1066, 1936) size: 220 start: 0.0})
+        cel_line_hop({at: vec2(1066, 1936) size: 220 start: 2.4})
+        cel_line_hop({at: vec2(1066, 1936) size: 220 start: 4.8})
+        Text{text: "line hop" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(1066, 2064) align: @center}
+        cel_line_burst({at: vec2(1546, 1936) size: 220 start: 0.0})
+        cel_line_burst({at: vec2(1546, 1936) size: 220 start: 2.4})
+        cel_line_burst({at: vec2(1546, 1936) size: 220 start: 4.8})
+        Text{text: "line burst" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(1546, 2064) align: @center}
+        cel_pill_burst({at: vec2(2026, 1936) size: 220 start: 0.0})
+        cel_pill_burst({at: vec2(2026, 1936) size: 220 start: 2.4})
+        cel_pill_burst({at: vec2(2026, 1936) size: 220 start: 4.8})
+        Text{text: "pill burst" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2026, 2064) align: @center}
+        cel_blob_trail({at: vec2(2506, 1936) size: 220 start: 0.0})
+        cel_blob_trail({at: vec2(2506, 1936) size: 220 start: 2.4})
+        cel_blob_trail({at: vec2(2506, 1936) size: 220 start: 4.8})
+        Text{text: "blob trail" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2506, 2064) align: @center}
+        cel_brush_curl({at: vec2(2986, 1936) size: 220 start: 0.0})
+        cel_brush_curl({at: vec2(2986, 1936) size: 220 start: 2.4})
+        cel_brush_curl({at: vec2(2986, 1936) size: 220 start: 4.8})
+        Text{text: "brush curl" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2986, 2064) align: @center}
+        cel_speed_shard({at: vec2(3466, 1936) size: 220 start: 0.0})
+        cel_speed_shard({at: vec2(3466, 1936) size: 220 start: 2.4})
+        cel_speed_shard({at: vec2(3466, 1936) size: 220 start: 4.8})
+        Text{text: "speed shard" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(3466, 2064) align: @center}
+        cel_brush_dry({at: vec2(3946, 1936) size: 220 start: 0.0})
+        cel_brush_dry({at: vec2(3946, 1936) size: 220 start: 2.4})
+        cel_brush_dry({at: vec2(3946, 1936) size: 220 start: 4.8})
+        Text{text: "brush dry" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(3946, 2064) align: @center}
+        cel_act_drop({at: vec2(4426, 1936) size: 220 start: 0.0})
+        cel_act_drop({at: vec2(4426, 1936) size: 220 start: 2.4})
+        cel_act_drop({at: vec2(4426, 1936) size: 220 start: 4.8})
+        Text{text: "act drop" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(4426, 2064) align: @center}
+        cel_act_shard({at: vec2(586, 2236) size: 220 start: 0.0})
+        cel_act_shard({at: vec2(586, 2236) size: 220 start: 2.4})
+        cel_act_shard({at: vec2(586, 2236) size: 220 start: 4.8})
+        Text{text: "act shard" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(586, 2364) align: @center}
+        cel_act_burst({at: vec2(1066, 2236) size: 220 start: 0.0})
+        cel_act_burst({at: vec2(1066, 2236) size: 220 start: 2.4})
+        cel_act_burst({at: vec2(1066, 2236) size: 220 start: 4.8})
+        Text{text: "act burst" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(1066, 2364) align: @center}
+        cel_act_streak({at: vec2(1546, 2236) size: 220 start: 0.0})
+        cel_act_streak({at: vec2(1546, 2236) size: 220 start: 2.4})
+        cel_act_streak({at: vec2(1546, 2236) size: 220 start: 4.8})
+        Text{text: "act streak" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(1546, 2364) align: @center}
+        cel_act_flood({at: vec2(2026, 2236) size: 220 start: 0.0})
+        cel_act_flood({at: vec2(2026, 2236) size: 220 start: 2.4})
+        cel_act_flood({at: vec2(2026, 2236) size: 220 start: 4.8})
+        Text{text: "act flood" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2026, 2364) align: @center}
+        cel_actc_streak_rain({at: vec2(2506, 2236) size: 220 start: 0.0})
+        cel_actc_streak_rain({at: vec2(2506, 2236) size: 220 start: 2.4})
+        cel_actc_streak_rain({at: vec2(2506, 2236) size: 220 start: 4.8})
+        Text{text: "actc streak rain" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2506, 2364) align: @center}
+        cel_actc_water_drop({at: vec2(2986, 2236) size: 220 start: 0.0})
+        cel_actc_water_drop({at: vec2(2986, 2236) size: 220 start: 2.4})
+        cel_actc_water_drop({at: vec2(2986, 2236) size: 220 start: 4.8})
+        Text{text: "actc water drop" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2986, 2364) align: @center}
+        cel_dyn_liquid({at: vec2(3466, 2236) size: 220 start: 0.0})
+        cel_dyn_liquid({at: vec2(3466, 2236) size: 220 start: 2.4})
+        cel_dyn_liquid({at: vec2(3466, 2236) size: 220 start: 4.8})
+        Text{text: "dyn liquid" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(3466, 2364) align: @center}
+        cel_dyn_orb({at: vec2(3946, 2236) size: 220 start: 0.0})
+        cel_dyn_orb({at: vec2(3946, 2236) size: 220 start: 2.4})
+        cel_dyn_orb({at: vec2(3946, 2236) size: 220 start: 4.8})
+        Text{text: "dyn orb" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(3946, 2364) align: @center}
+        cel_dyn_ring({at: vec2(4426, 2236) size: 220 start: 0.0})
+        cel_dyn_ring({at: vec2(4426, 2236) size: 220 start: 2.4})
+        cel_dyn_ring({at: vec2(4426, 2236) size: 220 start: 4.8})
+        Text{text: "dyn ring" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(4426, 2364) align: @center}
+        cel_dyn_slash({at: vec2(586, 2536) size: 220 start: 0.0})
+        cel_dyn_slash({at: vec2(586, 2536) size: 220 start: 2.4})
+        cel_dyn_slash({at: vec2(586, 2536) size: 220 start: 4.8})
+        Text{text: "dyn slash" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(586, 2664) align: @center}
+        cel_dyn_puff({at: vec2(1066, 2536) size: 220 start: 0.0})
+        cel_dyn_puff({at: vec2(1066, 2536) size: 220 start: 2.4})
+        cel_dyn_puff({at: vec2(1066, 2536) size: 220 start: 4.8})
+        Text{text: "dyn puff" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(1066, 2664) align: @center}
+        cel_dync_sweep({at: vec2(1546, 2536) size: 220 start: 0.0})
+        cel_dync_sweep({at: vec2(1546, 2536) size: 220 start: 2.4})
+        cel_dync_sweep({at: vec2(1546, 2536) size: 220 start: 4.8})
+        Text{text: "dync sweep" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(1546, 2664) align: @center}
+        cel_dync_liquid({at: vec2(2026, 2536) size: 220 start: 0.0})
+        cel_dync_liquid({at: vec2(2026, 2536) size: 220 start: 2.4})
+        cel_dync_liquid({at: vec2(2026, 2536) size: 220 start: 4.8})
+        Text{text: "dync liquid" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2026, 2664) align: @center}
+        cel_dync_orb({at: vec2(2506, 2536) size: 220 start: 0.0})
+        cel_dync_orb({at: vec2(2506, 2536) size: 220 start: 2.4})
+        cel_dync_orb({at: vec2(2506, 2536) size: 220 start: 4.8})
+        Text{text: "dync orb" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2506, 2664) align: @center}
+        cel_dync_burst({at: vec2(2986, 2536) size: 220 start: 0.0})
+        cel_dync_burst({at: vec2(2986, 2536) size: 220 start: 2.4})
+        cel_dync_burst({at: vec2(2986, 2536) size: 220 start: 4.8})
+        Text{text: "dync burst" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2986, 2664) align: @center}
+        cel_dync_swirl({at: vec2(3466, 2536) size: 220 start: 0.0})
+        cel_dync_swirl({at: vec2(3466, 2536) size: 220 start: 2.4})
+        cel_dync_swirl({at: vec2(3466, 2536) size: 220 start: 4.8})
+        Text{text: "dync swirl" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(3466, 2664) align: @center}
+        cel_dync_blast({at: vec2(3946, 2536) size: 220 start: 0.0})
+        cel_dync_blast({at: vec2(3946, 2536) size: 220 start: 2.4})
+        cel_dync_blast({at: vec2(3946, 2536) size: 220 start: 4.8})
+        Text{text: "dync blast" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(3946, 2664) align: @center}
+        cel_dync_stroke({at: vec2(4426, 2536) size: 220 start: 0.0})
+        cel_dync_stroke({at: vec2(4426, 2536) size: 220 start: 2.4})
+        cel_dync_stroke({at: vec2(4426, 2536) size: 220 start: 4.8})
+        Text{text: "dync stroke" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(4426, 2664) align: @center}
+        cel_dync_brush({at: vec2(586, 2836) size: 220 start: 0.0})
+        cel_dync_brush({at: vec2(586, 2836) size: 220 start: 2.4})
+        cel_dync_brush({at: vec2(586, 2836) size: 220 start: 4.8})
+        Text{text: "dync brush" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(586, 2964) align: @center}
+        cel_dync_fire({at: vec2(1066, 2836) size: 220 start: 0.0})
+        cel_dync_fire({at: vec2(1066, 2836) size: 220 start: 2.4})
+        cel_dync_fire({at: vec2(1066, 2836) size: 220 start: 4.8})
+        Text{text: "dync fire" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(1066, 2964) align: @center}
+        cel_dyn_crescent({at: vec2(1546, 2836) size: 220 start: 0.0})
+        cel_dyn_crescent({at: vec2(1546, 2836) size: 220 start: 2.4})
+        cel_dyn_crescent({at: vec2(1546, 2836) size: 220 start: 4.8})
+        Text{text: "dyn crescent" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(1546, 2964) align: @center}
+        cel_act_spikes({at: vec2(2026, 2836) size: 220 start: 0.0})
+        cel_act_spikes({at: vec2(2026, 2836) size: 220 start: 2.4})
+        cel_act_spikes({at: vec2(2026, 2836) size: 220 start: 4.8})
+        Text{text: "act spikes" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2026, 2964) align: @center}
+        cel_act_crown({at: vec2(2506, 2836) size: 220 start: 0.0})
+        cel_act_crown({at: vec2(2506, 2836) size: 220 start: 2.4})
+        cel_act_crown({at: vec2(2506, 2836) size: 220 start: 4.8})
+        Text{text: "act crown" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2506, 2964) align: @center}
+        cel_act_drip({at: vec2(2986, 2836) size: 220 start: 0.0})
+        cel_act_drip({at: vec2(2986, 2836) size: 220 start: 2.4})
+        cel_act_drip({at: vec2(2986, 2836) size: 220 start: 4.8})
+        Text{text: "act drip" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2986, 2964) align: @center}
+        cel_act_cloud({at: vec2(3466, 2836) size: 220 start: 0.0})
+        cel_act_cloud({at: vec2(3466, 2836) size: 220 start: 2.4})
+        cel_act_cloud({at: vec2(3466, 2836) size: 220 start: 4.8})
+        Text{text: "act cloud" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(3466, 2964) align: @center}
+        cel_act_bolt({at: vec2(3946, 2836) size: 220 start: 0.0})
+        cel_act_bolt({at: vec2(3946, 2836) size: 220 start: 2.4})
+        cel_act_bolt({at: vec2(3946, 2836) size: 220 start: 4.8})
+        Text{text: "act bolt" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(3946, 2964) align: @center}
+        cel_act_blast({at: vec2(4426, 2836) size: 220 start: 0.0})
+        cel_act_blast({at: vec2(4426, 2836) size: 220 start: 2.4})
+        cel_act_blast({at: vec2(4426, 2836) size: 220 start: 4.8})
+        Text{text: "act blast" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(4426, 2964) align: @center}
+        cel_act_poof({at: vec2(586, 3136) size: 220 start: 0.0})
+        cel_act_poof({at: vec2(586, 3136) size: 220 start: 2.4})
+        cel_act_poof({at: vec2(586, 3136) size: 220 start: 4.8})
+        Text{text: "act poof" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(586, 3264) align: @center}
+        cel_act_puffpop({at: vec2(1066, 3136) size: 220 start: 0.0})
+        cel_act_puffpop({at: vec2(1066, 3136) size: 220 start: 2.4})
+        cel_act_puffpop({at: vec2(1066, 3136) size: 220 start: 4.8})
+        Text{text: "act puffpop" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(1066, 3264) align: @center}
+        cel_act_wisps({at: vec2(1546, 3136) size: 220 start: 0.0})
+        cel_act_wisps({at: vec2(1546, 3136) size: 220 start: 2.4})
+        cel_act_wisps({at: vec2(1546, 3136) size: 220 start: 4.8})
+        Text{text: "act wisps" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(1546, 3264) align: @center}
+        cel_act_sheaf({at: vec2(2026, 3136) size: 220 start: 0.0})
+        cel_act_sheaf({at: vec2(2026, 3136) size: 220 start: 2.4})
+        cel_act_sheaf({at: vec2(2026, 3136) size: 220 start: 4.8})
+        Text{text: "act sheaf" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2026, 3264) align: @center}
+        cel_act_plop({at: vec2(2506, 3136) size: 220 start: 0.0})
+        cel_act_plop({at: vec2(2506, 3136) size: 220 start: 2.4})
+        cel_act_plop({at: vec2(2506, 3136) size: 220 start: 4.8})
+        Text{text: "act plop" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2506, 3264) align: @center}
+        cel_act_spray({at: vec2(2986, 3136) size: 220 start: 0.0})
+        cel_act_spray({at: vec2(2986, 3136) size: 220 start: 2.4})
+        cel_act_spray({at: vec2(2986, 3136) size: 220 start: 4.8})
+        Text{text: "act spray" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2986, 3264) align: @center}
+        cel_act_sprite({at: vec2(3466, 3136) size: 220 start: 0.0})
+        cel_act_sprite({at: vec2(3466, 3136) size: 220 start: 2.4})
+        cel_act_sprite({at: vec2(3466, 3136) size: 220 start: 4.8})
+        Text{text: "act sprite" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(3466, 3264) align: @center}
+        cel_act_mushroom({at: vec2(3946, 3136) size: 220 start: 0.0})
+        cel_act_mushroom({at: vec2(3946, 3136) size: 220 start: 2.4})
+        cel_act_mushroom({at: vec2(3946, 3136) size: 220 start: 4.8})
+        Text{text: "act mushroom" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(3946, 3264) align: @center}
+        cel_act_sparks({at: vec2(4426, 3136) size: 220 start: 0.0})
+        cel_act_sparks({at: vec2(4426, 3136) size: 220 start: 2.4})
+        cel_act_sparks({at: vec2(4426, 3136) size: 220 start: 4.8})
+        Text{text: "act sparks" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(4426, 3264) align: @center}
+        cel_act_lance({at: vec2(586, 3436) size: 220 start: 0.0})
+        cel_act_lance({at: vec2(586, 3436) size: 220 start: 2.4})
+        cel_act_lance({at: vec2(586, 3436) size: 220 start: 4.8})
+        Text{text: "act lance" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(586, 3564) align: @center}
+        cel_dyn_zigzag({at: vec2(1066, 3436) size: 220 start: 0.0})
+        cel_dyn_zigzag({at: vec2(1066, 3436) size: 220 start: 2.4})
+        cel_dyn_zigzag({at: vec2(1066, 3436) size: 220 start: 4.8})
+        Text{text: "dyn zigzag" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(1066, 3564) align: @center}
+        cel_dyn_swish({at: vec2(1546, 3436) size: 220 start: 0.0})
+        cel_dyn_swish({at: vec2(1546, 3436) size: 220 start: 2.4})
+        cel_dyn_swish({at: vec2(1546, 3436) size: 220 start: 4.8})
+        Text{text: "dyn swish" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(1546, 3564) align: @center}
+        cel_dyn_swirl({at: vec2(2026, 3436) size: 220 start: 0.0})
+        cel_dyn_swirl({at: vec2(2026, 3436) size: 220 start: 2.4})
+        cel_dyn_swirl({at: vec2(2026, 3436) size: 220 start: 4.8})
+        Text{text: "dyn swirl" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2026, 3564) align: @center}
+        cel_dyn_comet({at: vec2(2506, 3436) size: 220 start: 0.0})
+        cel_dyn_comet({at: vec2(2506, 3436) size: 220 start: 2.4})
+        cel_dyn_comet({at: vec2(2506, 3436) size: 220 start: 4.8})
+        Text{text: "dyn comet" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2506, 3564) align: @center}
+        cel_dyn_puffcurl({at: vec2(2986, 3436) size: 220 start: 0.0})
+        cel_dyn_puffcurl({at: vec2(2986, 3436) size: 220 start: 2.4})
+        cel_dyn_puffcurl({at: vec2(2986, 3436) size: 220 start: 4.8})
+        Text{text: "dyn puffcurl" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2986, 3564) align: @center}
+        cel_dyn_vortex({at: vec2(3466, 3436) size: 220 start: 0.0})
+        cel_dyn_vortex({at: vec2(3466, 3436) size: 220 start: 2.4})
+        cel_dyn_vortex({at: vec2(3466, 3436) size: 220 start: 4.8})
+        Text{text: "dyn vortex" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(3466, 3564) align: @center}
+        cel_dyn_gust({at: vec2(3946, 3436) size: 220 start: 0.0})
+        cel_dyn_gust({at: vec2(3946, 3436) size: 220 start: 2.4})
+        cel_dyn_gust({at: vec2(3946, 3436) size: 220 start: 4.8})
+        Text{text: "dyn gust" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(3946, 3564) align: @center}
+        cel_actc_claw_burst({at: vec2(4426, 3436) size: 220 start: 0.0})
+        cel_actc_claw_burst({at: vec2(4426, 3436) size: 220 start: 2.4})
+        cel_actc_claw_burst({at: vec2(4426, 3436) size: 220 start: 4.8})
+        Text{text: "actc claw burst" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(4426, 3564) align: @center}
+        cel_act_puff({at: vec2(586, 3736) size: 220 start: 0.0})
+        cel_act_puff({at: vec2(586, 3736) size: 220 start: 2.4})
+        cel_act_puff({at: vec2(586, 3736) size: 220 start: 4.8})
+        Text{text: "act puff" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(586, 3864) align: @center}
+        cel_ffx_rays({at: vec2(1066, 3736) size: 220 start: 0.0})
+        cel_ffx_rays({at: vec2(1066, 3736) size: 220 start: 2.4})
+        cel_ffx_rays({at: vec2(1066, 3736) size: 220 start: 4.8})
+        Text{text: "ffx rays" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(1066, 3864) align: @center}
+        cel_ffx_spark({at: vec2(1546, 3736) size: 220 start: 0.0})
+        cel_ffx_spark({at: vec2(1546, 3736) size: 220 start: 2.4})
+        cel_ffx_spark({at: vec2(1546, 3736) size: 220 start: 4.8})
+        Text{text: "ffx spark" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(1546, 3864) align: @center}
+        cel_ffx_bolt({at: vec2(2026, 3736) size: 220 start: 0.0})
+        cel_ffx_bolt({at: vec2(2026, 3736) size: 220 start: 2.4})
+        cel_ffx_bolt({at: vec2(2026, 3736) size: 220 start: 4.8})
+        Text{text: "ffx bolt" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2026, 3864) align: @center}
+        cel_ffx_swoosh({at: vec2(2506, 3736) size: 220 start: 0.0})
+        cel_ffx_swoosh({at: vec2(2506, 3736) size: 220 start: 2.4})
+        cel_ffx_swoosh({at: vec2(2506, 3736) size: 220 start: 4.8})
+        Text{text: "ffx swoosh" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2506, 3864) align: @center}
+        cel_ffx_fire({at: vec2(2986, 3736) size: 220 start: 0.0})
+        cel_ffx_fire({at: vec2(2986, 3736) size: 220 start: 2.4})
+        cel_ffx_fire({at: vec2(2986, 3736) size: 220 start: 4.8})
+        Text{text: "ffx fire" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2986, 3864) align: @center}
+        cel_ffx_crackle({at: vec2(3466, 3736) size: 220 start: 0.0})
+        cel_ffx_crackle({at: vec2(3466, 3736) size: 220 start: 2.4})
+        cel_ffx_crackle({at: vec2(3466, 3736) size: 220 start: 4.8})
+        Text{text: "ffx crackle" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(3466, 3864) align: @center}
+        cel_ffx_puff({at: vec2(3946, 3736) size: 220 start: 0.0})
+        cel_ffx_puff({at: vec2(3946, 3736) size: 220 start: 2.4})
+        cel_ffx_puff({at: vec2(3946, 3736) size: 220 start: 4.8})
+        Text{text: "ffx puff" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(3946, 3864) align: @center}
+        cel_ffx_spill2({at: vec2(4426, 3736) size: 220 start: 0.0})
+        cel_ffx_spill2({at: vec2(4426, 3736) size: 220 start: 2.4})
+        cel_ffx_spill2({at: vec2(4426, 3736) size: 220 start: 4.8})
+        Text{text: "ffx spill2" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(4426, 3864) align: @center}
+        cel_ffx_spill3({at: vec2(586, 4036) size: 220 start: 0.0})
+        cel_ffx_spill3({at: vec2(586, 4036) size: 220 start: 2.4})
+        cel_ffx_spill3({at: vec2(586, 4036) size: 220 start: 4.8})
+        Text{text: "ffx spill3" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(586, 4164) align: @center}
+        cel_ffx_swipe({at: vec2(1066, 4036) size: 220 start: 0.0})
+        cel_ffx_swipe({at: vec2(1066, 4036) size: 220 start: 2.4})
+        cel_ffx_swipe({at: vec2(1066, 4036) size: 220 start: 4.8})
+        Text{text: "ffx swipe" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(1066, 4164) align: @center}
+        cel_ffx_comet({at: vec2(1546, 4036) size: 220 start: 0.0})
+        cel_ffx_comet({at: vec2(1546, 4036) size: 220 start: 2.4})
+        cel_ffx_comet({at: vec2(1546, 4036) size: 220 start: 4.8})
+        Text{text: "ffx comet" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(1546, 4164) align: @center}
+        cel_ffx_cswoosh({at: vec2(2026, 4036) size: 220 start: 0.0})
+        cel_ffx_cswoosh({at: vec2(2026, 4036) size: 220 start: 2.4})
+        cel_ffx_cswoosh({at: vec2(2026, 4036) size: 220 start: 4.8})
+        Text{text: "ffx cswoosh" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2026, 4164) align: @center}
+        cel_ovl_liquid({at: vec2(2506, 4036) size: 220 start: 0.0})
+        cel_ovl_liquid({at: vec2(2506, 4036) size: 220 start: 2.4})
+        cel_ovl_liquid({at: vec2(2506, 4036) size: 220 start: 4.8})
+        Text{text: "ovl liquid" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2506, 4164) align: @center}
+        cel_ovl_flare({at: vec2(2986, 4036) size: 220 start: 0.0})
+        cel_ovl_flare({at: vec2(2986, 4036) size: 220 start: 2.4})
+        cel_ovl_flare({at: vec2(2986, 4036) size: 220 start: 4.8})
+        Text{text: "ovl flare" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2986, 4164) align: @center}
+        cel_ovl_spark({at: vec2(3466, 4036) size: 220 start: 0.0})
+        cel_ovl_spark({at: vec2(3466, 4036) size: 220 start: 2.4})
+        cel_ovl_spark({at: vec2(3466, 4036) size: 220 start: 4.8})
+        Text{text: "ovl spark" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(3466, 4164) align: @center}
+        cel_ovl_slash({at: vec2(3946, 4036) size: 220 start: 0.0})
+        cel_ovl_slash({at: vec2(3946, 4036) size: 220 start: 2.4})
+        cel_ovl_slash({at: vec2(3946, 4036) size: 220 start: 4.8})
+        Text{text: "ovl slash" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(3946, 4164) align: @center}
+        cel_ovl_crack({at: vec2(4426, 4036) size: 220 start: 0.0})
+        cel_ovl_crack({at: vec2(4426, 4036) size: 220 start: 2.4})
+        cel_ovl_crack({at: vec2(4426, 4036) size: 220 start: 4.8})
+        Text{text: "ovl crack" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(4426, 4164) align: @center}
+        cel_ovl_smoke({at: vec2(586, 4336) size: 220 start: 0.0})
+        cel_ovl_smoke({at: vec2(586, 4336) size: 220 start: 2.4})
+        cel_ovl_smoke({at: vec2(586, 4336) size: 220 start: 4.8})
+        Text{text: "ovl smoke" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(586, 4464) align: @center}
+        cel_ovl_plume({at: vec2(1066, 4336) size: 220 start: 0.0})
+        cel_ovl_plume({at: vec2(1066, 4336) size: 220 start: 2.4})
+        cel_ovl_plume({at: vec2(1066, 4336) size: 220 start: 4.8})
+        Text{text: "ovl plume" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(1066, 4464) align: @center}
+        cel_ovl_jet({at: vec2(1546, 4336) size: 220 start: 0.0})
+        cel_ovl_jet({at: vec2(1546, 4336) size: 220 start: 2.4})
+        cel_ovl_jet({at: vec2(1546, 4336) size: 220 start: 4.8})
+        Text{text: "ovl jet" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(1546, 4464) align: @center}
+        cel_ovl_mushroom({at: vec2(2026, 4336) size: 220 start: 0.0})
+        cel_ovl_mushroom({at: vec2(2026, 4336) size: 220 start: 2.4})
+        cel_ovl_mushroom({at: vec2(2026, 4336) size: 220 start: 4.8})
+        Text{text: "ovl mushroom" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2026, 4464) align: @center}
+        cel_ovl_combo({at: vec2(2506, 4336) size: 220 start: 0.0})
+        cel_ovl_combo({at: vec2(2506, 4336) size: 220 start: 2.4})
+        cel_ovl_combo({at: vec2(2506, 4336) size: 220 start: 4.8})
+        Text{text: "ovl combo" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2506, 4464) align: @center}
+        cel_ovl_combo3({at: vec2(2986, 4336) size: 220 start: 0.0})
+        cel_ovl_combo3({at: vec2(2986, 4336) size: 220 start: 2.4})
+        cel_ovl_combo3({at: vec2(2986, 4336) size: 220 start: 4.8})
+        Text{text: "ovl combo3" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2986, 4464) align: @center}
+        cel_ovl_combo4({at: vec2(3466, 4336) size: 220 start: 0.0})
+        cel_ovl_combo4({at: vec2(3466, 4336) size: 220 start: 2.4})
+        cel_ovl_combo4({at: vec2(3466, 4336) size: 220 start: 4.8})
+        Text{text: "ovl combo4" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(3466, 4464) align: @center}
+        cel_ovl_combo5({at: vec2(3946, 4336) size: 220 start: 0.0})
+        cel_ovl_combo5({at: vec2(3946, 4336) size: 220 start: 2.4})
+        cel_ovl_combo5({at: vec2(3946, 4336) size: 220 start: 4.8})
+        Text{text: "ovl combo5" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(3946, 4464) align: @center}
+        cel_fire2_ball({at: vec2(4426, 4336) size: 220 start: 0.0})
+        cel_fire2_ball({at: vec2(4426, 4336) size: 220 start: 2.4})
+        cel_fire2_ball({at: vec2(4426, 4336) size: 220 start: 4.8})
+        Text{text: "fire2 ball" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(4426, 4464) align: @center}
+        cel_fire2_streak({at: vec2(586, 4636) size: 220 start: 0.0})
+        cel_fire2_streak({at: vec2(586, 4636) size: 220 start: 2.4})
+        cel_fire2_streak({at: vec2(586, 4636) size: 220 start: 4.8})
+        Text{text: "fire2 streak" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(586, 4764) align: @center}
+        cel_fire2_flare({at: vec2(1066, 4636) size: 220 start: 0.0})
+        cel_fire2_flare({at: vec2(1066, 4636) size: 220 start: 2.4})
+        cel_fire2_flare({at: vec2(1066, 4636) size: 220 start: 4.8})
+        Text{text: "fire2 flare" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(1066, 4764) align: @center}
+        cel_fire2_spirit({at: vec2(1546, 4636) size: 220 start: 0.0})
+        cel_fire2_spirit({at: vec2(1546, 4636) size: 220 start: 2.4})
+        cel_fire2_spirit({at: vec2(1546, 4636) size: 220 start: 4.8})
+        Text{text: "fire2 spirit" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(1546, 4764) align: @center}
+        cel_fire2_sideblast({at: vec2(2026, 4636) size: 220 start: 0.0})
+        cel_fire2_sideblast({at: vec2(2026, 4636) size: 220 start: 2.4})
+        cel_fire2_sideblast({at: vec2(2026, 4636) size: 220 start: 4.8})
+        Text{text: "fire2 sideblast" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2026, 4764) align: @center}
+        cel_fire2_curl({at: vec2(2506, 4636) size: 220 start: 0.0})
+        cel_fire2_curl({at: vec2(2506, 4636) size: 220 start: 2.4})
+        cel_fire2_curl({at: vec2(2506, 4636) size: 220 start: 4.8})
+        Text{text: "fire2 curl" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2506, 4764) align: @center}
+        cel_fire2_groundblast({at: vec2(2986, 4636) size: 220 start: 0.0})
+        cel_fire2_groundblast({at: vec2(2986, 4636) size: 220 start: 2.4})
+        cel_fire2_groundblast({at: vec2(2986, 4636) size: 220 start: 4.8})
+        Text{text: "fire2 groundblast" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2986, 4764) align: @center}
+        cel_fire2_pillar({at: vec2(3466, 4636) size: 220 start: 0.0})
+        cel_fire2_pillar({at: vec2(3466, 4636) size: 220 start: 2.4})
+        cel_fire2_pillar({at: vec2(3466, 4636) size: 220 start: 4.8})
+        Text{text: "fire2 pillar" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(3466, 4764) align: @center}
+        cel_ffx_crawl({at: vec2(3946, 4636) size: 220 start: 0.0})
+        cel_ffx_crawl({at: vec2(3946, 4636) size: 220 start: 2.4})
+        cel_ffx_crawl({at: vec2(3946, 4636) size: 220 start: 4.8})
+        Text{text: "ffx crawl" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(3946, 4764) align: @center}
+        cel_ffx_crack({at: vec2(4426, 4636) size: 220 start: 0.0})
+        cel_ffx_crack({at: vec2(4426, 4636) size: 220 start: 2.4})
+        cel_ffx_crack({at: vec2(4426, 4636) size: 220 start: 4.8})
+        Text{text: "ffx crack" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(4426, 4764) align: @center}
+        cel_ffx_heartpop({at: vec2(586, 4936) size: 220 start: 0.0})
+        cel_ffx_heartpop({at: vec2(586, 4936) size: 220 start: 2.4})
+        cel_ffx_heartpop({at: vec2(586, 4936) size: 220 start: 4.8})
+        Text{text: "ffx heartpop" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(586, 5064) align: @center}
+        cel_ffx_bloom({at: vec2(1066, 4936) size: 220 start: 0.0})
+        cel_ffx_bloom({at: vec2(1066, 4936) size: 220 start: 2.4})
+        cel_ffx_bloom({at: vec2(1066, 4936) size: 220 start: 4.8})
+        Text{text: "ffx bloom" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(1066, 5064) align: @center}
+        cel_ffx_claw({at: vec2(1546, 4936) size: 220 start: 0.0})
+        cel_ffx_claw({at: vec2(1546, 4936) size: 220 start: 2.4})
+        cel_ffx_claw({at: vec2(1546, 4936) size: 220 start: 4.8})
+        Text{text: "ffx claw" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(1546, 5064) align: @center}
+        cel_ovl_billow({at: vec2(2026, 4936) size: 220 start: 0.0})
+        cel_ovl_billow({at: vec2(2026, 4936) size: 220 start: 2.4})
+        cel_ovl_billow({at: vec2(2026, 4936) size: 220 start: 4.8})
+        Text{text: "ovl billow" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2026, 5064) align: @center}
+        cel_act_splash({at: vec2(2506, 4936) size: 220 start: 0.0})
+        cel_act_splash({at: vec2(2506, 4936) size: 220 start: 2.4})
+        cel_act_splash({at: vec2(2506, 4936) size: 220 start: 4.8})
+        Text{text: "act splash" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2506, 5064) align: @center}
+        cel_dyn_smokepuff({at: vec2(2986, 4936) size: 220 start: 0.0})
+        cel_dyn_smokepuff({at: vec2(2986, 4936) size: 220 start: 2.4})
+        cel_dyn_smokepuff({at: vec2(2986, 4936) size: 220 start: 4.8})
+        Text{text: "dyn smokepuff" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(2986, 5064) align: @center}
+        cel_fire3_ringblast({at: vec2(3466, 4936) size: 220 start: 0.0})
+        cel_fire3_ringblast({at: vec2(3466, 4936) size: 220 start: 2.4})
+        cel_fire3_ringblast({at: vec2(3466, 4936) size: 220 start: 4.8})
+        Text{text: "fire3 ringblast" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(3466, 5064) align: @center}
+        cel_fire3_firedash({at: vec2(3946, 4936) size: 220 start: 0.0})
+        cel_fire3_firedash({at: vec2(3946, 4936) size: 220 start: 2.4})
+        cel_fire3_firedash({at: vec2(3946, 4936) size: 220 start: 4.8})
+        Text{text: "fire3 firedash" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(3946, 5064) align: @center}
+        cel_fire3_upburst({at: vec2(4426, 4936) size: 220 start: 0.0})
+        cel_fire3_upburst({at: vec2(4426, 4936) size: 220 start: 2.4})
+        cel_fire3_upburst({at: vec2(4426, 4936) size: 220 start: 4.8})
+        Text{text: "fire3 upburst" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(4426, 5064) align: @center}
+        cel_fire3_slashball({at: vec2(586, 5236) size: 220 start: 0.0})
+        cel_fire3_slashball({at: vec2(586, 5236) size: 220 start: 2.4})
+        cel_fire3_slashball({at: vec2(586, 5236) size: 220 start: 4.8})
+        Text{text: "fire3 slashball" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(586, 5364) align: @center}
+        cel_fire3_geyser({at: vec2(1066, 5236) size: 220 start: 0.0})
+        cel_fire3_geyser({at: vec2(1066, 5236) size: 220 start: 2.4})
+        cel_fire3_geyser({at: vec2(1066, 5236) size: 220 start: 4.8})
+        Text{text: "fire3 geyser" font: Font{family: "JetBrains Mono" weight: 500} size: 17 color: #8b8f98 at: vec2(1066, 5364) align: @center}
+    ]
+}

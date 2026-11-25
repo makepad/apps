@@ -1,0 +1,111 @@
+// GOLD OGEE — the title cast in polished gold with a moulded S-curve edge
+// (a six-ring ogee bevel): the letters turn slowly about their upright
+// while the camera circles the line on the vj orbit rig (0.1 rad/s, a
+// little above it), so the studio light slides round the moulding; a
+// letter that would show its back wheels on by half a turn (edge-on,
+// where both sides look alike), and from behind the line the order is
+// mirrored so it still reads left to right. A broad hot highlight flares
+// on the beat. The line stands on a black lacquer floor that mirrors it
+// (copy 1, fading with depth), with a warm pool of studio light under the
+// letters and a dark backdrop that falls off to the corners.
+// Dials: SHINE (the beat flare), DRIVE (turn rate), GLOW (warm rim), ORBIT
+// (how far out the camera circles, 0.75 to 1.45 times), STAGGER (how far
+// each letter's turn trails the one before: all in step to twelve times
+// the stock lag, a wave of turns along the line), MIRROR (the reflection
+// in the lacquer, none to twice), ALLOY (red copper gold to pale white
+// gold), SPACING (how far apart the letters stand, 0.9 to 1.3 times), BEAT
+// (how hard the beat drives the flare: 0 no flare on the beat, the turn
+// and the orbit glide on, 1 the full beat; a light touch by default).
+Kinetic{
+    name: "Gold Ogee"
+    text: "GOLD"  case: @upper  font: @bold
+    size: 1.0  depth: 0.5  bevel: 0.13  bevel_type: @ogee  bevel_rings: 6
+    material: @metal
+    copies: 2
+    ground: {}
+    camera: {fov: 34}
+    colors: {bg: #x0a0604 a: #xffb73d b: #x3a230c c: #xfff0c8}
+    dials: {shine: 0.5 drive: 0.0 glow: 0.5 orbit: 0.5 stagger: 0.5 mirror: 0.5 alloy: 0.5 spacing: 0.5 beat_amt: 0.25}
+    post: [Glow{threshold: 1.1 strength: 0.3}]
+    glyph: fn(g, o) {
+        // Where the orbiting eye is (only its direction matters here).
+        let yaw = time * 0.10
+        let ex = sin(yaw)
+        let ez = cos(yaw)
+        // The stock spin, gentle: a tenth of a turn per two beats; STAGGER
+        // sets each letter's lag behind the one before (the stock at rest).
+        let lag = 0.04 * ((stagger * 2.0) * (1.0 + (stagger - 0.5) * 10.0))
+        let ang = (beat * 0.5 * clamp(1.0 + drive, 0.0, 4.0) + g.index * lag) * TAU * 0.1
+        // Face the eye: half a turn more whenever the face points away.
+        let away = step(sin(ang) * ex + cos(ang) * ez, 0.0)
+        // Behind the line: mirror the order so it still reads.
+        o.pos = vec3(g.rest.x * (1.0 - 2.0 * step(ez, 0.0)) * (1.0 + (spacing - 0.5) * (0.4 + (spacing - 0.5) * 0.4)), g.rest.y, g.rest.z)
+        o.rot = qy(ang + PI * away)
+        o.attr.y = floor_y
+        // Copy 1 is the reflection in the lacquer: mirrored about the floor.
+        if g.copy > 0.5 {
+            o.pos.y = 2.0 * floor_y - o.pos.y
+            o.scale.y = 0.0 - o.scale.y
+            o.attr.w = 1.0
+        }
+    }
+    // The orbit rig: round the line at 0.1 rad/s, 1.3 text widths out,
+    // raised by 0.3 of the text's height, looking at its centre.
+    camera_fn: fn(c) {
+        let yaw = time * 0.10
+        let dist = max(max(width, height), size) * (1.3 * (1.0 + (orbit - 0.5) * (0.7 + (orbit - 0.5) * 0.4)))
+        c.eye = vec3(c.target.x + sin(yaw) * dist, c.target.y + height * 0.3, c.target.z + cos(yaw) * dist)
+        c.fov = 34.0
+    }
+    look: fn() -> vec4 {
+        // The reflection is seen in the floor from above it: as a deck's
+        // view gizmo brings the eye down to the floor it fades out over the
+        // last 0.4 of the eye's height (at most 0.8 of the text's height),
+        // and under the floor there is none. The stock eye stands 0.3 of the
+        // text's height above the text's centre, 0.8 of the height and a
+        // twentieth above the floor, so over that band at every dial.
+        let mut seen = 1.0
+        if self.attr.w > 0.5 {
+            seen = smoothstep(0.0, clamp(0.8 * self.k_misc.w, 0.001, 0.4), self.eye().y - self.attr.y)
+            if seen <= 0.0 {
+                discard()
+            }
+        }
+        let nn = self.n()
+        let vd = self.vd()
+        let cap = self.cap()
+        let uv = vec2(self.luv.x, 1.0 - self.luv.y)
+        let gold = self.finish(1.0, max(self.col_a.xyz + (vec3(1.0, 0.96, 0.9) - self.col_a.xyz) * ((self.p_b.z - 0.5) * 1.6), vec3(0.0, 0.0, 0.0)), cap, nn, vd, self.info.x, uv)
+        // The bevel rings catch the most light: a warm lift.
+        let band = 1.0 - step(0.5, abs(self.face - 3.0))
+        let flare = self.spec(nn, vd, 24.0) * self.pulse * self.beat_amt() * 1.6 * knob(self.p.x)
+        let rim = pow(1.0 - clamp(abs(dot(nn, vd)), 0.0, 1.0), 3.0)
+        let mut rgb = gold * (1.0 + band * 0.15) + self.col_c.xyz * flare + self.col_a.xyz * rim * 0.35 * knob(self.p.z)
+        // The reflection: dimmer and fading with its depth under the floor.
+        if self.attr.w > 0.5 {
+            let d = max(self.attr.y - self.wpos.y, 0.0)
+            rgb = rgb * (0.35 * (self.p_b.y * 2.0)) * exp(0.0 - d * 1.4)
+        }
+        return vec4(rgb, seen)
+    }
+    // Black lacquer: near black, a warm pool of light under the letters
+    // that swells with the bass, a long soft streak of the key light, the
+    // edges fading out. Its cover lets the reflection through.
+    floor: fn() -> vec4 {
+        let span = max(self.attr.x, 0.01)
+        let p = (self.luv - vec2(0.5, 0.5)) * span
+        let pool = exp(0.0 - dot(p, p) * 0.18) * (0.6 + 0.3 * self.audio_env.x)
+        let vd = self.vd()
+        let r = vec3(0.0, 1.0, 0.0) * (2.0 * vd.y) - vd
+        let streak = pow(max(dot(r, normalize(vec3(-0.3, 0.25, -1.0))), 0.0), 30.0)
+        let rgb = self.col_bg.xyz * 1.2 + self.col_b.xyz * pool * 0.5 + self.col_a.xyz * streak * 0.12
+        let edge = 1.0 - smoothstep(0.25, 0.5, max(abs(p.x), abs(p.y)) / span)
+        return vec4(rgb, 0.55 * edge)
+    }
+    backdrop: fn() -> vec4 {
+        let aspect = self.k_view.x / max(self.k_view.y, 1.0)
+        let c = vec2((self.pos.x - 0.5) * aspect, self.pos.y - 0.4)
+        let glow = exp(0.0 - dot(c, c) * 1.6)
+        return vec4(self.col_bg.xyz * (0.6 + 0.9 * glow) + self.col_b.xyz * glow * 0.12, 1.0)
+    }
+}

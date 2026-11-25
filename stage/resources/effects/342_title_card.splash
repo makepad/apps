@@ -1,0 +1,23 @@
+// TITLE CARD — the song title as an opening card: cream letters on deep
+// blue spring in one by one with an elastic ease, line after line, hold
+// centred with a gold stroke round every letter and a light running along
+// it, then lift away — and the card starts over. Intro one bar, hold two,
+// outro one: a four-bar phrase. The louder the room the bouncier the ease.
+//
+// Drawn by the kinetic kit `342_title_card` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "Title Card"
+    engine: "kinetic"
+    kit: "342_title_card"
+    category: "generative"
+    seed: 73
+    text_source: "title"
+    text: "Opening Title"
+    case: "upper"
+    color_bg: #x0a1a4e
+    color_a: #xf6ebd0
+    color_b: #x14286a
+    color_c: #xe9b24c
+}

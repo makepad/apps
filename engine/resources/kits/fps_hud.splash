@@ -1,0 +1,260 @@
+// fps_hud — the first-person shooter's HUD on hud_kit parts: vitals
+// (health, armour), the ammo counter (weapon, magazine, reserve, reloading),
+// the reticle with its hit marker, the damage vignette, callouts, a kill feed
+// and the "YOU DIED" card. Use it with `use mod.libs.fps_hud` and one line:
+//
+//   fps_hud.parts(nil, {})                       // every default part
+//   fps_hud.parts(dm, {armor: true, feed: [ev.frag]})  // parts of a kit instance
+//
+// Every builder returns a HudPart; a game registers it with game.hud_part or
+// writes its own in its place:
+//   fps_hud.vitals(of, opts)   health heart, figure and meter (+ armour with opts.armor); hidden while seated
+//   fps_hud.weapon(of)         the held weapon's name
+//   fps_hud.rounds(of, counted)  magazine and reserve figures, only while `counted` (parts: gun.counted)
+//                              and the gun has a reserve of its own (gun.has_reserve)
+//   fps_hud.magazine(of, counted)  the magazine figure alone: the same, for a gun with no reserve
+//   fps_hud.reloading(of)      RELOADING while the held gun reloads
+//   fps_hud.reticle(of, opts)  the crosshair (opened by gun.spread) and the hit marker
+//   fps_hud.vignette(of)       a red vignette on taking damage
+//   fps_hud.arc(of)            directions of recent attackers
+//   fps_hud.callouts(of)       game.toast callouts along the top
+//   fps_hud.kill_feed(of, events)  a feed of the game's own events (their `text`)
+//   fps_hud.died(of, opts)     YOU DIED while the body is dead (+ opts.respawn clock)
+//   fps_hud.deathmatch(dm), fps_hud.match_over(dm)  a game.arena match: frags, place, clock; the winner
+// opts: armor (true: the armour meter), feed (event references
+// for the kill feed), reticle (a hud.ReticleStyle), vignette / arc / died / callouts
+// (false: leave that part out), respawn (a Clock field: seconds to respawn).
+//
+// Shared library: edit here and every game that uses it follows.
+
+fn vitals(of, opts) {
+    if (opts.armor ?? nil) == true {
+        return HudPart{dock: hud.Dock.BottomLeft priority: 20.0 of: of when: player.alive unless: player.seated
+            HudPanel{flow: Down gap: hud.Space.S
+                HudPanel{variant: hud.PanelVariant.Bare flow: Right gap: hud.Space.M align: Align{x: 0.0 y: 0.5}
+                    HudIcon{icon: hud.IconName.Heart tone: hud.Tone.Good step: hud.Step.Hero}
+                    HudPanel{variant: hud.PanelVariant.Bare flow: Down gap: hud.Space.Xs
+                        HudCaption{text: "Health"}
+                        HudNumber{bind: health.hp step: hud.Step.Hero tone: hud.Tone.Good low: 25.0 cells: 3.0}
+                    }
+                }
+                HudMeter{bind: health.hp max: health.max tone: hud.Tone.Good low: 0.25 length: 260.0}
+                HudPanel{variant: hud.PanelVariant.Bare flow: Right gap: hud.Space.S align: Align{x: 0.0 y: 0.5}
+                    HudIcon{icon: hud.IconName.Shield tone: hud.Tone.Accent step: hud.Step.Label}
+                    HudMeter{bind: health.armor max: health.armor_max tone: hud.Tone.Accent length: 226.0}
+                }
+            }
+        }
+    }
+    return HudPart{dock: hud.Dock.BottomLeft priority: 20.0 of: of when: player.alive unless: player.seated
+        HudPanel{flow: Down gap: hud.Space.S
+            HudPanel{variant: hud.PanelVariant.Bare flow: Right gap: hud.Space.M align: Align{x: 0.0 y: 0.5}
+                HudIcon{icon: hud.IconName.Heart tone: hud.Tone.Good step: hud.Step.Hero}
+                HudPanel{variant: hud.PanelVariant.Bare flow: Down gap: hud.Space.Xs
+                    HudCaption{text: "Health"}
+                    HudNumber{bind: health.hp step: hud.Step.Hero tone: hud.Tone.Good low: 25.0 cells: 3.0}
+                }
+            }
+            HudMeter{bind: health.hp max: health.max tone: hud.Tone.Good low: 0.25 length: 260.0}
+        }
+    }
+}
+
+// The weapon's name; the figures (rounds) come and go with gun.counted.
+fn weapon(of) {
+    return HudPart{dock: hud.Dock.BottomRight priority: 19.0 of: of when: [player.alive, gun.armed]
+        HudPanel{variant: hud.PanelVariant.Bare flow: Right gap: hud.Space.S align: Align{x: 1.0 y: 0.5}
+            HudIcon{icon: hud.IconName.Rifle step: hud.Step.Value tone: hud.Tone.Muted}
+            HudText{bind: gun.name step: hud.Step.Label caps: true}
+        }
+    }
+}
+
+// The magazine and reserve figures while `counted` (a Bool field) holds and
+// the gun keeps a reserve of its own.
+fn rounds(of, counted) {
+    return HudPart{dock: hud.Dock.BottomRight priority: 20.0 of: of when: [player.alive, gun.armed, counted, gun.has_reserve]
+        HudPanel{flow: Right gap: hud.Space.S align: Align{x: 0.0 y: 1.0}
+            HudNumber{bind: gun.clip step: hud.Step.Display cells: 2.0 align: 1.0}
+            HudNumber{bind: gun.reserve step: hud.Step.Value tone: hud.Tone.Muted}
+        }
+    }
+}
+
+// The magazine alone, for a counted gun with no reserve (an endless one).
+fn magazine(of, counted) {
+    return HudPart{dock: hud.Dock.BottomRight priority: 20.0 of: of when: [player.alive, gun.armed, counted] unless: gun.has_reserve
+        HudPanel{flow: Right gap: hud.Space.S align: Align{x: 0.0 y: 1.0}
+            HudNumber{bind: gun.clip step: hud.Step.Display cells: 2.0 align: 1.0}
+        }
+    }
+}
+
+fn reloading(of) {
+    return HudPart{dock: hud.Dock.Center priority: 5.0 of: of when: [player.alive, gun.reloading]
+        HudPanel{variant: hud.PanelVariant.Frame
+            HudText{text: "Reloading" step: hud.Step.Label tone: hud.Tone.Warn caps: true}
+        }
+    }
+}
+
+fn reticle(of, opts) {
+    let style = opts.reticle ?? nil
+    if style == nil { style = hud.ReticleStyle.Cross }
+    return HudPart{dock: hud.Dock.Full priority: 1.0 of: of
+        HudReticle{style: style size: 12.0 gap: 6.0 bind: gun.spread when: gun.armed hide_when: [player.dead, gun.aiming]}
+        HudHitMarker{on: combat.ev.hit on_weak: combat.ev.weak_hit on_kill: combat.ev.kill}
+    }
+}
+
+fn vignette(of) {
+    return HudPart{dock: hud.Dock.Full priority: -10.0 of: of
+        HudFlash{on: combat.ev.damage kind: hud.FlashKind.Vignette tone: hud.Tone.Bad strength: 0.7}
+    }
+}
+
+fn arc(of) {
+    return HudPart{dock: hud.Dock.Full priority: -11.0 of: of
+        HudDamageArc{on: combat.ev.damage}
+    }
+}
+
+fn callouts(of) {
+    return HudPart{dock: hud.Dock.Top priority: 5.0 of: of
+        HudToasts{on: hud.ev.toast rows: 2.0 length: 640.0}
+    }
+}
+
+fn kill_feed(of, events) {
+    return HudPart{dock: hud.Dock.TopRight priority: 10.0 of: of
+        HudFeed{on: events of: hud.EventOf.Any right: true rows: 5.0 length: 420.0}
+    }
+}
+
+fn died(of, opts) {
+    let respawn = opts.respawn ?? nil
+    if respawn == nil {
+        return HudPart{dock: hud.Dock.Center priority: 50.0 of: of when: player.dead
+            HudPanel{flow: Down gap: hud.Space.S align: Align{x: 0.5 y: 0.0}
+                HudText{text: "You died" step: hud.Step.Display tone: hud.Tone.Bad caps: true}
+                HudCaption{text: "Respawning"}
+            }
+        }
+    }
+    return HudPart{dock: hud.Dock.Center priority: 50.0 of: of when: player.dead
+        HudPanel{flow: Down gap: hud.Space.S align: Align{x: 0.5 y: 0.0}
+            HudText{text: "You died" step: hud.Step.Display tone: hud.Tone.Bad caps: true}
+            HudPanel{variant: hud.PanelVariant.Bare flow: Right gap: hud.Space.S align: Align{x: 0.5 y: 0.5}
+                HudCaption{text: "Respawn in"}
+                HudNumber{bind: respawn format: hud.NumFormat.Clock step: hud.Step.Label tone: hud.Tone.Warn}
+            }
+        }
+    }
+}
+
+// A deathmatch's standing along the top (`dm` from game.arena): own frags
+// against the frag limit, rank, and the clock.
+fn deathmatch(dm) {
+    return HudPart{dock: hud.Dock.Top priority: 30.0 of: dm
+        HudPanel{flow: Right gap: hud.Space.Xl align: Align{x: 0.5 y: 0.5}
+            HudPanel{variant: hud.PanelVariant.Bare flow: Down gap: hud.Space.Xs compact_row: true
+                HudCaption{text: "Frags"}
+                HudNumber{bind: dm.frags max: dm.fraglimit format: hud.NumFormat.XOfY step: hud.Step.Hero tone: hud.Tone.Accent}
+            }
+            HudPanel{variant: hud.PanelVariant.Bare flow: Down gap: hud.Space.Xs compact_row: true
+                HudCaption{text: "Place"}
+                HudNumber{bind: dm.rank format: hud.NumFormat.Ordinal step: hud.Step.Hero}
+            }
+            HudPanel{variant: hud.PanelVariant.Bare flow: Down gap: hud.Space.Xs compact_row: true
+                HudCaption{text: "Time"}
+                HudNumber{bind: dm.time_left format: hud.NumFormat.Clock step: hud.Step.Hero}
+            }
+        }
+    }
+}
+
+// The deathmatch's winner during the intermission.
+fn match_over(dm) {
+    return HudPart{dock: hud.Dock.Center priority: 60.0 of: dm when: dm.intermission
+        HudPanel{variant: hud.PanelVariant.Frame flow: Down gap: hud.Space.S align: Align{x: 0.5 y: 0.0}
+            HudText{bind: dm.winner_name step: hud.Step.Display tone: hud.Tone.Accent caps: true}
+            HudCaption{text: "Wins the match"}
+        }
+    }
+}
+
+// The deathmatch standings during play: the top four by frags (`dm` from
+// game.arena), along the right edge under the frag feed.
+fn standings(dm) {
+    return HudPart{dock: hud.Dock.Right priority: 10.0 of: dm when: dm.live
+        HudPanel{flow: Down gap: hud.Space.Xs
+            HudCaption{text: "STANDINGS"}
+            HudTable{bind: dm.scoreboard width: 260.0 rows_max: 4.0 weights: [1, 5, 2] zebra: false
+                on_render: || {
+                    ui.clear()
+                    let s = dm.state()
+                    for i in 0..min(s.scores.len(), 4) {
+                        ui.row(i + 1, s.scores[i].name, s.scores[i].frags)
+                    }
+                }}
+        }
+    }
+}
+
+// The full scoreboard during the intermission, under the winner: every
+// fighter by frags, then deaths.
+fn scoreboard(dm) {
+    return HudPart{dock: hud.Dock.Bottom priority: 60.0 of: dm when: dm.intermission
+        HudPanel{variant: hud.PanelVariant.Frame flow: Down gap: hud.Space.S
+            HudTable{bind: dm.scoreboard width: 520.0 heads: ["#", "PLAYER", "FRAGS", "DEATHS"]
+                weights: [1.0, 5.0, 2.0, 2.0]
+                on_render: || {
+                    ui.clear()
+                    let s = dm.state()
+                    for i in 0..s.scores.len() {
+                        ui.row(i + 1, s.scores[i].name, s.scores[i].frags, s.scores[i].deaths)
+                    }
+                }}
+        }
+    }
+}
+
+// Every default part of a shooter, one line. Returns the parts it registered
+// (vitals, ammo, reticle, ...) so a game can take one down again.
+fn parts(of, opts) {
+    if opts == nil { opts = {} }
+    let out = {}
+    out.vitals = vitals(of, opts)
+    game.hud_part(out.vitals)
+    out.weapon = weapon(of)
+    game.hud_part(out.weapon)
+    out.ammo = rounds(of, gun.counted)
+    game.hud_part(out.ammo)
+    out.magazine = magazine(of, gun.counted)
+    game.hud_part(out.magazine)
+    out.reloading = reloading(of)
+    game.hud_part(out.reloading)
+    out.reticle = reticle(of, opts)
+    game.hud_part(out.reticle)
+    if (opts.vignette ?? nil) != false {
+        out.vignette = vignette(of)
+        game.hud_part(out.vignette)
+    }
+    if (opts.arc ?? nil) != false {
+        out.arc = arc(of)
+        game.hud_part(out.arc)
+    }
+    if (opts.callouts ?? nil) != false {
+        out.callouts = callouts(of)
+        game.hud_part(out.callouts)
+    }
+    if (opts.feed ?? nil) != nil {
+        out.feed = kill_feed(of, opts.feed)
+        game.hud_part(out.feed)
+    }
+    if (opts.died ?? nil) != false {
+        out.died = died(of, opts)
+        game.hud_part(out.died)
+    }
+    return out
+}

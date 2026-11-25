@@ -1,0 +1,21 @@
+// SOFT PLASTIC — the line being sung as chunky toy letters in sugared
+// pastels: every bar they drop in from above one after another, land with
+// a rubbery bounce and sit there shining like moulded plastic until the
+// next bar drops them again.
+//
+// Drawn by the kinetic kit `376_soft_plastic` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "Soft Plastic"
+    engine: "kinetic"
+    kit: "376_soft_plastic"
+    category: "generative"
+    seed: 83
+    text_source: "lyrics"
+    text: "Sweet as candy"
+    color_bg: #x2b2340
+    color_a: #xffc4dd
+    color_b: #xa9e8ff
+    color_c: #xfff6c9
+}

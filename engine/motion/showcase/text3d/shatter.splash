@@ -1,0 +1,10 @@
+use mod.motion.*
+// Shatter-assemble: every letter in seven shards spinning in from all
+// sides; deep slabs through a long lens on a paper-coloured floor.
+Motion{
+    label: "Shatter assemble (3D)"
+    duration: 4.0
+    layers: [
+        Text3D{preset: @shatter_assemble text: "BREAK" font: Font{family: "Anton"} duration: 1.6 fit: 0.6}
+    ]
+}

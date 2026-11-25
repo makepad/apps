@@ -1,0 +1,106 @@
+// SHEAR POSTER — a typographic poster of flat black and grey words on
+// paper: every slot (two beats by default) some words are picked to lean,
+// each sheared left or right like italics pushed too far and turned red
+// the harder it leans, easing there on its own curve (smooth, snap, back
+// or spring) while the others straighten. The words build in one after
+// another over a sixteen-beat phrase and leave in its last beat, all but
+// the first line's, which stay on the sheet into the next phrase.
+// Upgraded: printed on paper (a warm stock with grain and fibre, light
+// from the top left, darker edges; the ink pressed into it), the lean
+// swelling a little with the bass.
+// Dials: LEAN (how far a word shears), CHANCE (how many lean), RATE (slot
+// length: 4, 2 or 1 beats), TURN (tilts the whole poster either way, up to
+// about 17 degrees), HEAT (how soon a leaning word turns red and how hot
+// the red burns, never to twice as soon and half again as bright), GREYS
+// (how many words print grey, none to most), VIGNETTE (how dark the
+// sheet's edges fall, none to four times), BEAT (how hard the beat drives
+// the leans: 1 every lean starts on the slot's beat; below it each word
+// changes at its own moment, spread evenly through the slot, on a soft
+// ease, so only a few move at once and nothing lands together on the
+// beat; a light touch by default).
+fn slot_len(rate) {
+    let q = clamp(rate, 0.0, 1.0)
+    if q < 0.34 { 4.0 } elif q > 0.66 { 1.0 } else { 2.0 }
+}
+fn lean_target(w, s, chance, lean) {
+    let f = wrap(s, 61.0)
+    let on = step(hash1(w * 3.71 + f * 1.13 + 0.2), 0.25 * knob(chance))
+    let side = 1.0 - 2.0 * step(0.5, hash1(w * 5.17 + f * 2.31 + 0.6))
+    let amt = 0.55 + 0.45 * hash1(w * 7.03 + f * 0.77 + 0.9)
+    on * side * amt * 0.9 * knob(lean)
+}
+fn ease_pick(x, pick) {
+    let t = clamp(x, 0.0, 1.0)
+    let u = t - 1.0
+    if pick < 0.25 { t * t * (3.0 - 2.0 * t) } elif pick < 0.5 { snap(t, 6.0) } elif pick < 0.75 { 1.0 + 2.7 * u * u * u + 1.7 * u * u } else { 1.0 - exp(0.0 - t * 6.0) * cos(t * 11.0) }
+}
+Kinetic{
+    name: "Shear Poster"
+    text: "LOUD /// COLOURS FOR ### A QUIET ROOM ~~~ WE BUILD IT +++ AGAIN TONIGHT"
+    case: @upper  font: @bold
+    size: 1.0  depth: 0.0
+    wrap: 13.0  line_gap: 1.1
+    camera: {dist: 16.0 fov: 40}
+    colors: {bg: #xefe9dc a: #x151515 b: #x8a8578 c: #xd7261e}
+    dials: {lean: 0.5 chance: 0.5 rate: 0.5 turn: 0.5 heat: 0.5 greys: 0.5 vignette: 0.5 beat_amt: 0.25}
+    glyph: fn(g, o) {
+        let w = g.word
+        // The shear: from last slot's target to this slot's, on the
+        // word's own ease. Below full BEAT each word's slots run late by
+        // its own share of the slot (spread evenly, a scattered order) and
+        // the ease softens, so the leans change one by one off the beat.
+        let len = slot_len(rate)
+        let calm = 1.0 - beat_amt
+        let bt = beat - fract(w * 0.618034 + 0.31) * len * calm
+        let s = floor(bt / len)
+        let x = (bt - s * len) / min(len, 1.0)
+        let e = ease_pick(x, hash1(w * 2.93 + 0.37)) * beat_amt + smoothstep(0.0, 1.0, x) * calm
+        let k = mix(lean_target(w, s - 1.0, chance, lean), lean_target(w, s, chance, lean), e) * (1.0 + 0.25 * bass)
+        // Presence: words build in over the phrase and leave in its last beat.
+        let ph = wrap(beat, 16.0)
+        let n = max(g.words, 1.0)
+        let t_in = clamp((ph - w * 0.3) / 0.6, 0.0, 1.0)
+        let u = t_in - 1.0
+        let e_in = 1.0 + 2.7 * u * u * u + 1.7 * u * u
+        let t_out = clamp((ph - 15.0 - (n - 1.0 - w) * 0.06) / 0.4, 0.0, 1.0)
+        // The first line stays put across the turn of the phrase (its first
+        // word is the last to leave and the first to come in), so the paper
+        // is never bare, in a tall frame either (which shows only the middle
+        // of the lines): the others leave under it and build in after it.
+        let pres = mix(e_in * (1.0 - t_out * t_out), 1.0, 1.0 - step(0.5, g.line))
+        // Sheared about the word's own line (each letter about its centre).
+        o.shear = vec2(k, 0.0)
+        o.pos.x = o.pos.x + k * (g.rest.y - g.word_c.y)
+        o.scale = vec3(pres)
+        o.attr = vec4(clamp(abs(k) * 1.4, 0.0, 1.0), hash1(w * 4.41 + 0.13), 0.0, 0.0)
+        // The whole sheet turned about its middle (TURN).
+        let ta = (turn - 0.5) * 0.6
+        let tc = cos(ta)
+        let ts = sin(ta)
+        o.pos = vec3(o.pos.x * tc - o.pos.y * ts, o.pos.x * ts + o.pos.y * tc, o.pos.z)
+        o.rot = qz(ta)
+    }
+    // PRINTED INK: the ink is not flat but pressed into the paper (a
+    // faint grain from the paper's fibre shows through, a touch more in
+    // the red), and the red deepens the harder a word leans.
+    look: fn() -> vec4 {
+        let grey = step(0.83 + (0.5 - self.p_b.y) * 1.2, self.attr.y)
+        let red = smoothstep(0.1, 0.5, self.attr.x * (2.0 * self.p_b.x))
+        let ink = self.col_a.xyz.mix(self.col_b.xyz, grey).mix(self.col_c.xyz * ((1.0 - 0.12 * smoothstep(0.5, 1.0, self.attr.x)) * (1.0 + (self.p_b.x - 0.5) * 1.0)), red)
+        let g = self.hash1(floor(self.wpos.x * 60.0) * 7.3 + floor(self.wpos.y * 60.0) * 1.9)
+        return vec4(ink * (0.96 + 0.08 * g) + vec3(0.02, 0.02, 0.02) * g * red, 1.0)
+    }
+    // THE PAPER: warm stock with a fibre grain, a soft light from the top
+    // left and darker edges, so the poster reads as a printed sheet.
+    backdrop: fn() -> vec4 {
+        let uv = self.pos
+        let aspect = self.k_view.x / max(self.k_view.y, 1.0)
+        let px = floor(uv * self.k_view.xy * 0.5)
+        let grain = self.hash1(px.x * 12.7 + px.y * 3.3) - 0.5
+        let fibre = self.hash1(floor(uv.y * 240.0) * 5.1 + floor(uv.x * 30.0)) - 0.5
+        let light = 1.03 - 0.1 * length(vec2((uv.x - 0.3) * aspect, uv.y - 0.2)) / aspect
+        let edge = 1.0 - 0.08 * (4.0 * self.p_b.z * self.p_b.z) * smoothstep(0.35, 0.75, length(vec2((uv.x - 0.5) * aspect, uv.y - 0.5)) / aspect * 1.4)
+        let paper = self.col_bg.xyz * light * edge * (1.0 + grain * 0.035 + fibre * 0.018)
+        return vec4(paper, 1.0)
+    }
+}

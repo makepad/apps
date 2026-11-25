@@ -1,0 +1,453 @@
+// SPACING LAND — a credit lockup: a red mark of three left-pointing filled
+// chevrons beside a title with a small byline under it. The chevrons fly
+// in from past the right edge of the frame one after another, each
+// trailing two faint echoes, and come to rest a little right of their
+// place; then the whole lockup slides the rest of the way left on a long
+// ease while the title comes up word by word from under its baseline (each
+// word rises out of a hidden line, snapping up and settling, the next word
+// right behind it) and the byline types on letter by letter, left to
+// right. Through the long hold the camera eases in by a hair, and on every
+// bar a light runs through the chevrons right to left. Before the phrase ends
+// the byline types off, the title's words sink back under their line
+// behind it, and the chevrons carry on to the left, one after another with
+// their echoes trailing, and fly out past the left edge; the next phrase
+// brings them in from the right again, so the mark always travels right to
+// left. As each word of the title sinks it leaves its grey ghost in place;
+// the ghost waits through the mark's flight (the phrase and a new text open
+// on it) and each word of the next title rises onto its own. The first
+// line is the title (fitted to the width of the block, so a
+// long byline never pushes it off centre), every further line is byline.
+// Pattern: the mark is drawn by extra copies of the title's first letter
+// (three chevrons and their echoes), switched to the `|` shape, stretched
+// over the mark and cut to each chevron in the look; so it always knows
+// the title's size. Where the frame's edges are comes from the camera and
+// the frame's shape in the shaders (the deform moves the mark's canvas and
+// the look its chevron by the same amount).
+// In a tall or square frame the lockup stacks: a header row with the mark
+// and the byline beside it, then the title one word a row, big; the slide
+// never runs a word out of the frame in any shape.
+// Timing: a phrase of sixteen beats: the in over the first four (the title
+// up by beat three and a half, the byline by four), the finished lockup
+// holding, the out over the last beat and three quarters. A new text
+// restarts the in from its arrival (the mark stays, or flies in from the
+// right again if it was already leaving); one arriving too late to hold
+// four beats before the out stays through the next phrase and goes out at
+// its end instead.
+// Dials: SLIDE (how far the lockup slides in as the words rise), GLIDE (how
+// long the in takes), BYLINE (the byline's size), RUN (the running light),
+// BEAT (how hard the beat drives it: the running light flashes through the
+// chevrons on every bar at full BEAT and fades with it, none at 0; the
+// phrase's in, hold and out unchanged; a light touch by default).
+// The in's time scale from its dial.
+fn sl_gt(glide) { 0.6 + 0.8 * clamp(glide, 0.0, 1.0) }
+// The clocks, in beats: (since the text's in began, since the mark's in
+// began, the out's place in its phrase: out from 14.25 to 16). The in
+// starts at the phrase or at the text's arrival, whichever is later; a
+// text too late for four beats of hold (the in takes 4.3 at GLIDE's rest)
+// keeps its in, skips this phrase's out and the next phrase's in, and goes
+// out at the end of the next phrase. A text arriving while the mark is
+// leaving brings it in again from its arrival. An arrival a hair before a
+// phrase start counts as at it.
+fn sl_clk(time, text_at, bpm, beat, gt) {
+    let since = max(time - text_at, 0.0) * bpm / 60.0
+    let a = beat - since
+    let p0 = floor((a + 0.05) / 16.0) * 16.0
+    let late = step(14.25 - 4.3 * gt - 4.0, a - p0)
+    let ce = p0 + 16.0 + 16.0 * late
+    let cur = 1.0 - step(ce, beat)
+    let p = wrap(beat, 16.0)
+    let mark = mix(beat - p0, since, step(14.7, a - p0))
+    vec3(mix(p, since, cur), mix(p, mark, cur), mix(p, beat - ce + 16.0, cur))
+}
+// A cubic ease with both handles at full length: slow away, a near jump
+// through its middle, a long settle (the slide, the title's words and the
+// byline's letters).
+fn sl_snap(u) {
+    let x = clamp(u, 0.0, 1.0) - 0.5
+    let c = 0.5 + sign(x) * pow(max(abs(x) * 0.25, 0.0000001), 1.0 / 3.0)
+    c * c * (3.0 - 2.0 * c)
+}
+// How much of the slide is still to go (1 before it, 0 after).
+fn sl_carry(x, gt) { 1.0 - sl_snap((x - 0.3 * gt) / (3.867 * gt)) }
+// The byline's scale from its dial.
+fn sl_sb(byline) { 0.24 + 0.32 * clamp(byline, 0.0, 1.0) }
+// The mark's half height (in sizes), its width and the gap to the text.
+fn sl_hh(sb) { (1.0 + 0.34 + sb) * 0.5 }
+fn sl_markw(sb) { 1.6 * sl_hh(sb) }
+fn sl_gap(sb) { 0.5 * sl_hh(sb) }
+// How far chevron `k` is still to come in (0 home, 1 just past the frame's
+// right edge) at the mark's in clock `mi`, `lag` beats behind (its echoes):
+// a long ease-out, leftmost first.
+fn sl_away(mi, k, lag) {
+    let ui = clamp((mi - 0.05 - k * 0.2 - lag) / 1.8, 0.0, 1.0)
+    pow(1.0 - ui, 4.0)
+}
+// How far it has gone out (0 home, 1 just past the frame's left edge) at
+// the out clock `pq`: an ease-in, leftmost first, from beat 14.7.
+fn sl_gone(pq, k, lag) {
+    let uo = clamp((pq - 14.7 - k * 0.08 - lag) / 0.8, 0.0, 1.0)
+    uo * uo
+}
+Kinetic{
+    name: "Spacing Land"
+    text: "Video Flux\nBy Makepad"  font: @bold
+    size: 1.0  depth: 0.0  align: @left  line_gap: 0.8  wrap: 14.0
+    copies: 11  alphabet: "|"
+    camera: {fov: 30}
+    colors: {bg: #x000000 a: #xffffff b: #x8e8e8e c: #xff0000}
+    dials: {slide: 0.5 glide: 0.5 byline: 0.5 run: 0.5 beat_amt: 0.25}
+    glyph: fn(g, o) {
+        let gt = sl_gt(glide)
+        let clk = sl_clk(time, text_at, bpm, beat, gt)
+        let s = clk.x
+        let mi = clk.y
+        let pq = clk.z
+        let sb = sl_sb(byline)
+        let left = 0.0 - width * 0.5
+        // THE LOCKUP: the mark, a gap, then the text block (the block's
+        // width is the widest line's; the title is fitted to it).
+        let hh1 = sl_hh(sb)
+        let markw = sl_markw(sb) * size
+        let gap = sl_gap(sb) * size
+        let cw = markw + gap + width
+        let comp_l = 0.0 - cw * 0.5
+        let xt = comp_l + markw + gap
+        // The slide: about half the title's width, never so far that the
+        // first word comes up past the frame.
+        let dc = min(0.57 * width * knob(slide), 0.45 * cw)
+        // The title's line width and its fit to the block.
+        let lw = 2.0 * (g.line_c.x - left)
+        let st = clamp(width / max(lw, 0.001), 1.0, 1.6)
+        // A lone title sits centred on the mark; with a byline the title's
+        // caps and the byline's foot span it.
+        let single = step(g.lines, 1.5)
+        let yb = mix((0.34 + sb + 0.1 - 1.0) * 0.5 * size, 0.0 - 0.5 * size, single)
+        let nb = max(g.lines - 1.0, 1.0)
+        let b0r = height * 0.5 - size
+        if g.copy > 0.5 && g.copy < 9.5 {
+            // THE MARK: copies 1..3 of the first letter, one chevron each,
+            // copies 4..9 two echoes trailing each while it moves; every
+            // other copy is hidden.
+            let echo = step(3.5, g.copy)
+            let ec = g.copy - 4.0
+            let k = mix(g.copy - 1.0, floor(ec / 2.0), echo)
+            let lag = echo * (wrap(ec, 2.0) + 1.0) * 0.11
+            let isk = (1.0 - step(0.5, g.index)) * step(g.copy, 9.5)
+            let hh = mix((st + 0.34 + sb) * 0.5 * size, 0.76 * size, single)
+            let ym = mix(yb + st * size - hh, 0.0, single)
+            let w = 0.5 * hh1 * size
+            let t = 0.24 * hh1 * size
+            let pc = 0.43 * hh1 * size
+            // By its own clocks (a text change mid-phrase leaves the mark
+            // be): its place, carried by the slide; the shaders move it out
+            // past the frame's right edge by `away`, its left by `gone`.
+            let tip = comp_l + k * pc + dc * sl_carry(mi, gt)
+            let away = sl_away(mi, k, lag)
+            let gone = sl_gone(pq, k, lag)
+            // An echo shows only while it is apart from its chevron.
+            let apart = clamp((abs(away - sl_away(mi, k, 0.0)) + 0.5 * abs(gone - sl_gone(pq, k, 0.0))) * cw / (0.3 * size), 0.0, 1.0)
+            let op = mix(1.0, apart * (0.42 - 0.18 * wrap(ec, 2.0)), echo)
+            // The running light: every bar, right to left (its flash times
+            // BEAT).
+            let ph = wrap(beat, 4.0) - (2.0 - k) * 0.12
+            let glow = step(0.0, ph) * exp(0.0 - max(ph, 0.0) * 5.0) * knob(run) * 0.5 * beat_amt
+            o.pos = vec3(tip + (w + t) * 0.5, ym, 0.0 - 0.01 * size * (lag * 10.0))
+            o.rot = vec4(0.0, 0.0, 0.0, 1.0)
+            o.shape = alpha0
+            // A canvas well over the chevron whatever the `|`'s width.
+            o.scale = vec3(28.0 * (w + t) * isk, 2.6 * hh * isk, isk)
+            o.attr = vec4(tip, ym, hh, op * isk)
+            o.color = vec4(w, t, glow, away - gone)
+            o.info = vec4(1.0, k, 0.0, 0.0)
+        } else {
+            let title = 1.0 - step(0.5, g.line)
+            let crem = sl_carry(s, gt)
+            // Where each letter lands.
+            let xf_t = xt + (g.rest.x - left) * st
+            let yf_t = yb + (g.rest.y - b0r) * st
+            let bl = g.line - 1.0
+            let b1r = g.line_c.y - 0.45 * size
+            let bb = yb - (0.34 + sb) * size - bl * 1.45 * sb * size
+            let xf_b = xt + (g.rest.x - left) * sb
+            let yf_b = bb + (g.rest.y - b1r) * sb
+            // TITLE: word by word up from under its line (each word's share
+            // of the line is its stretch of the sweep), sinking back word
+            // by word at the out. `rise` is in the title's caps.
+            let wl = g.word_c.x - g.word_w * 0.5
+            let j0 = clamp((wl - left) / max(lw, 0.001), 0.0, 0.98)
+            let j1 = clamp((wl + g.word_w - left) / max(lw, 0.001), j0 + 0.02, 1.0)
+            let sw = sl_snap((s - 0.767 * gt) / (3.533 * gt))
+            let din = smoothstep(j0, j1, sw)
+            let wo = clamp((pq - 14.45 - j0 * 0.4) / 0.5, 0.0, 1.0)
+            let rise = 2.14 * (1.0 - din * (1.0 - wo * wo))
+            // The tall frame stacks the words, so they sink last row first
+            // (a row never sinks over the one under it).
+            let wv = clamp((pq - 14.45 - (1.0 - j1) * 0.4) / 0.5, 0.0, 1.0)
+            let rv = 2.14 * (1.0 - din * (1.0 - wv * wv))
+            // BYLINE: letter by letter, left to right, line after line; each
+            // letter pops in as the sweep passes its middle.
+            let blw = 2.0 * (g.line_c.x - left)
+            let fc = (bl + clamp((g.rest.x - left) / max(blw, 0.001), 0.0, 1.0)) / nb
+            let fr = 0.5 * g.size.x / max(blw, 0.001) / nb
+            let pt = sl_snap((s - 1.52 * gt) / (3.533 * gt))
+            let po = clamp((pq - 14.25) / 0.45, 0.0, 1.0) * 1.15
+            let ba = clamp((pt - fc) / max(fr, 0.001) + 0.5, 0.0, 1.0) * (1.0 - clamp((po - fc) / max(fr, 0.001) + 0.5, 0.0, 1.0))
+            o.pos = vec3(mix(xf_b, xf_t, title) + dc * crem, mix(yf_b, yf_t - rise * st * size, title), 0.0)
+            o.scale = vec3(mix(sb, st, title))
+            // For the tall frame (the vertex sets every title word on a row
+            // of its own, the byline beside the mark over them): the letter
+            // from its word's left edge (title) or its line's (byline), from
+            // its baseline, and the word's width; its title row or byline
+            // line. In the wide frame `attr.y` is the title's hidden line;
+            // `color` is the line's width, the rise, the slide still to go
+            // and the tall frame's rise (last row sinking first).
+            let relp = g.rest.x - wl
+            o.attr = vec4(mix(ba, 1.0, title), yb - 0.6 * st * size, title, mix(g.line - 1.0, g.word, title))
+            o.color = vec4(blw, rise, crem, rv)
+            o.info = vec4(0.0, mix(g.rest.x - left, relp, title), mix(g.rest.y - b1r, g.rest.y - b0r, title), g.word_w)
+            if g.copy > 9.5 {
+                // THE WAIT (copy 10): the title's grey ghost at its place in
+                // the finished lockup (a hair behind the mark). It fades up
+                // as each word sinks at the out, holds through the mark's
+                // flight, and each word of the next title rises onto it;
+                // the phrase (and a new text) opens on it.
+                let ga = title * 0.42 * max(1.0 - din, smoothstep(0.5, 1.0, max(wo, wv)))
+                o.pos = vec3(xf_t, yf_t, 0.0 - 0.005 * size)
+                o.scale = vec3(st * step(0.004, ga))
+                o.attr = vec4(ga, yb - 0.6 * st * size, 1.0, g.word)
+                o.color = vec4(blw, 0.0, 0.0, 0.0)
+                o.info = vec4(0.0, relp, g.rest.y - b0r, g.word_w)
+            }
+        }
+    }
+    camera_fn: fn(c) {
+        let tn = tan(c.fov * PI / 360.0)
+        let sb = sl_sb(byline)
+        // The frame's aspect: exact when the width chose the default
+        // distance, else the least it can be.
+        let dh = (height * 0.625 + size * 0.3) / tn
+        let asp = width * 0.575 / (max(c.eye.z, dh) * tn)
+        let cw = (sl_markw(sb) + sl_gap(sb)) * size + width
+        // The lockup is the mark's height, plus any byline lines past the
+        // first (counted from the block's height).
+        let nb = max(floor((height - 1.15 * size) / (1.3 * size) + 0.5), 0.0)
+        let ch = (1.34 + sb + 0.2) * size + max(nb - 1.0, 0.0) * 1.45 * sb * size
+        let cy = 0.0 - max(nb - 1.0, 0.0) * 1.45 * sb * size * 0.5
+        let d = max(ch * 0.5 * 1.45 / tn, cw * 0.5 * 1.42 / (max(asp, 0.1) * tn))
+        // A slow push through the in and the hold.
+        let clk = sl_clk(time, text_at, bpm, beat, sl_gt(glide))
+        let push = 1.0 - 0.035 * smoothstep(0.0, 14.0, clk.x)
+        c.target = vec3(0.0, cy, 0.0)
+        c.eye = vec3(0.0, cy, d * push)
+        // The mark's clocks for the tall frame's backdrop.
+        c.share = vec4(clk.y, clk.z, 0.0, 0.0)
+    }
+    // The frame's right edge on the text plane (the camera looks straight
+    // down the z axis at x = 0; fov 30); the left is its negative.
+    sl_edge: fn() -> float {
+        return self.eye().z * 0.2679492 * self.k_view.x / max(self.k_view.y, 1.0)
+    }
+    // How far the mark's chevron moves from home (for the deform; the look
+    // works it out inline): color.w above 0 is the way in from past the
+    // right edge, below 0 the way out past the left (the tip goes past it
+    // by the chevron's depth and thickness).
+    sl_mv: fn() -> float {
+        let e = self.sl_edge() * 1.02
+        let l = 0.0 - e - (self.color.x + self.color.y) * 1.1
+        return max(self.color.w, 0.0) * (e - self.attr.x) + max(0.0 - self.color.w, 0.0) * (l - self.attr.x)
+    }
+    look: fn() -> vec4 {
+        if self.info.x > 0.5 {
+            // A filled chevron pointing left: tip at attr.xy (moved past
+            // the frame's edges as sl_mv), half height attr.z, depth
+            // color.x, thickness color.y (horizontal).
+            let e = self.sl_edge() * 1.02
+            let l = 0.0 - e - (self.color.x + self.color.y) * 1.1
+            let tx = self.attr.x + max(self.color.w, 0.0) * (e - self.attr.x) + max(0.0 - self.color.w, 0.0) * (l - self.attr.x)
+            let p = self.wpos.xy - vec2(tx, self.attr.y)
+            let hh = self.attr.z
+            let k = self.color.x / max(hh, 0.0001)
+            let ay = abs(p.y)
+            let xl = ay * k
+            let ds = max(xl - p.x, p.x - xl - self.color.y) / sqrt(1.0 + k * k)
+            let d = max(ds, ay - hh)
+            let fw = max(self.fwidth(d), 0.00001)
+            let cov = clamp(0.5 - d / fw, 0.0, 1.0) * self.attr.w
+            if cov < 0.004 {
+                discard()
+            }
+            let rgb = self.col_c.xyz.mix(vec3(1.0, 1.0, 1.0), clamp(self.color.z, 0.0, 1.0))
+            return vec4(rgb, cov)
+        }
+        if self.attr.z > 0.5 {
+            // The title shows only above its hidden line, a little under
+            // its baseline (per row in the tall frame).
+            let tf = self.sl_tf()
+            let mut cut = self.attr.y
+            if tf.w > 0.5 {
+                let size = self.k_text.x
+                let sw = min(tf.x, (0.0 - 2.0 * tf.z) / max(self.info.w, size * 0.1))
+                cut = tf.y - tf.x * size * (self.sl_hdr() + 1.5 + self.attr.w * 1.24) - 0.6 * sw * size
+            }
+            if self.wpos.y < cut {
+                discard()
+            }
+        }
+        // Title white, byline grey.
+        let rgb = self.col_b.xyz.mix(self.col_a.xyz, self.attr.z)
+        if self.attr.x < 0.004 {
+            discard()
+        }
+        return vec4(rgb, self.attr.x)
+    }
+    // THE TALL FRAME (portrait and square): a header row, the mark with
+    // the byline beside it, over the title laid one word a row, every row
+    // the same height (a word too wide for the frame made smaller on its
+    // row), the whole centred in the frame the camera shows before its
+    // push. (title scale, the header's top, the left edge, 1 when tall);
+    // with a byline the title's rows are its share of the words.
+    sl_tf: fn() -> vec4 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let size = self.k_text.x
+        let lines = max(self.k_text.y, 1.0)
+        let n = max(self.k_text.w, 1.0)
+        let wdt = self.k_misc.z
+        let hgt = self.k_misc.w
+        let sb = 0.24 + 0.32 * clamp(self.p.z, 0.0, 1.0)
+        let hh1 = (1.34 + sb) * 0.5
+        let cw = 2.1 * hh1 * size + wdt
+        let nb = max(floor((hgt - 1.15 * size) / (1.3 * size) + 0.5), 0.0)
+        let ch = (1.34 + sb + 0.2) * size + max(nb - 1.0, 0.0) * 1.45 * sb * size
+        let cy = 0.0 - max(nb - 1.0, 0.0) * 1.45 * sb * size * 0.5
+        let hv = max(ch * 0.5 * 1.45, cw * 0.5 * 1.42 / max(asp, 0.05))
+        let vh = 2.0 * hv
+        let vw = vh * asp
+        let nbl = lines - 1.0
+        let nt = mix(floor(n / lines + 0.999), n, step(lines, 1.5))
+        let units = self.sl_hdr() + 0.5 + 1.0 + (nt - 1.0) * 1.24
+        let wt = vw * 0.84
+        let est = mix(1.0, 1.05, step(1.5, nt)) * wdt / max(nt, 1.0)
+        let cap = min(vh * 0.74 / (units * size), wt / max(est, size * 0.3))
+        return vec4(cap, cy + units * cap * size * 0.5, 0.0 - wt * 0.5, 1.0 - step(1.25, asp))
+    }
+    // The header's height in title caps (the mark, or the byline lines).
+    sl_hdr: fn() -> float {
+        let sb = 0.24 + 0.32 * clamp(self.p.z, 0.0, 1.0)
+        let nbl = max(self.k_text.y - 1.0, 1.0)
+        return max(0.85, sb * (1.0 + (nbl - 1.0) * 1.3))
+    }
+    // The tall frame's slide: a share of the row width, from SLIDE.
+    sl_dct: fn(wt: float) -> float {
+        return 0.14 * wt * (0.2 + 1.6 * clamp(self.p.x, 0.0, 1.0))
+    }
+    deform: fn(p: vec3) -> vec3 {
+        let tf = self.sl_tf()
+        if tf.w < 0.5 {
+            if self.info.x > 0.5 {
+                // The mark's canvas follows its chevron past the edges.
+                let dx = self.sl_mv()
+                return p + vec3(dx / max(abs(self.scale.x), 0.0001), 0.0, 0.0)
+            }
+            return p
+        }
+        if self.info.x > 0.5 {
+            // The mark is drawn by the backdrop here.
+            return vec3(0.0, 0.0, 0.0)
+        }
+        let sc = self.scale
+        let size = self.k_text.x
+        let lines = max(self.k_text.y, 1.0)
+        let sb = 0.24 + 0.32 * clamp(self.p.z, 0.0, 1.0)
+        let cap = tf.x
+        let wt = 0.0 - 2.0 * tf.z
+        let hdr = self.sl_hdr()
+        let sw = min(cap, wt / max(self.info.w, size * 0.1))
+        let tbase = tf.y - cap * size * (hdr + 0.5 + 1.0 + self.attr.w * 1.24)
+        // The byline beside the mark, smaller if its line would run past.
+        let blw = max(self.color.x, size * 0.2)
+        let sbp = min(sb * cap, (wt - 0.93 * cap * size) / blw)
+        let yc = tf.y - cap * size * hdr * 0.5
+        let bh = sbp * size * (1.0 + (lines - 2.0) * 1.3)
+        let bbase = yc + bh * 0.5 - sbp * size * 0.78 - self.attr.w * 1.3 * sbp * size
+        let ti = step(0.5, self.attr.z)
+        let sv = mix(sbp, sw, ti)
+        // The slide, held to the room right of the row (a word coming up
+        // stays inside the frame).
+        let edge = 0.96 * (0.0 - tf.z) / 0.84
+        let room = mix(edge - (tf.z + 0.93 * cap * size + blw * sbp), edge - (tf.z + self.info.w * sw), ti)
+        let dc = min(self.sl_dct(wt), max(room, 0.0) / 0.75)
+        let px = mix(tf.z + 0.93 * cap * size, tf.z, ti) + self.info.y * sv + dc * self.color.z
+        let py = mix(bbase, tbase, ti) + self.info.z * sv - ti * self.color.w * sv * size
+        return (vec3(px, py, self.pos.z) - self.pos + vec3(sv, sv, sv) * p) / sc
+    }
+    // How far chevron `k` is still to come in and how far it has gone out
+    // (as the kernel's sl_away and sl_gone).
+    sl_aw: fn(mi: float, pq: float, k: float, lag: float) -> vec2 {
+        let ui = clamp((mi - 0.05 - k * 0.2 - lag) / 1.8, 0.0, 1.0)
+        let uo = clamp((pq - 14.7 - k * 0.08 - lag) / 0.8, 0.0, 1.0)
+        return vec2(pow(1.0 - ui, 4.0), uo * uo)
+    }
+    // How much of the slide is still to go (as the kernel's sl_carry).
+    sl_cr: fn(x: float, gt: float) -> float {
+        let u = clamp((x - 0.3 * gt) / (3.867 * gt), 0.0, 1.0) - 0.5
+        let c = 0.5 + sign(u) * pow(max(abs(u) * 0.25, 0.0000001), 1.0 / 3.0)
+        return 1.0 - c * c * (3.0 - 2.0 * c)
+    }
+    // A filled left-pointing chevron's distance: tip at `tip`, half height
+    // `hh`, depth `w`, thickness `t`.
+    sl_chev: fn(q: vec2, tip: vec2, hh: float, w: float, t: float) -> float {
+        let p = q - tip
+        let k = w / max(hh, 0.0001)
+        let ay = abs(p.y)
+        let xl = ay * k
+        let ds = max(xl - p.x, p.x - xl - t) / sqrt(1.0 + k * k)
+        return max(ds, ay - hh)
+    }
+    backdrop: fn() -> vec4 {
+        let tf = self.sl_tf()
+        if tf.w < 0.5 {
+            return vec4(self.col_bg.xyz, 1.0)
+        }
+        // THE MARK in the tall frame: the chevrons and their echoes fly in
+        // from past the right edge to the header row, slide in with the
+        // text and fly out past the left edge; the light runs through them
+        // every bar.
+        let q = self.text_plane()
+        let size = self.k_text.x
+        let mi = self.k_share.x
+        let pq = self.k_share.y
+        let hc = 0.425 * tf.x * size
+        let yc = tf.y - tf.x * size * self.sl_hdr() * 0.5
+        let w = 0.5 * hc
+        let t = 0.24 * hc
+        let pc = 0.43 * hc
+        let gt = 0.6 + 0.8 * clamp(self.p.y, 0.0, 1.0)
+        let cm = self.sl_dct(0.0 - 2.0 * tf.z) * self.sl_cr(mi, gt)
+        let edge = self.sl_edge() * 1.02
+        let edl = 0.0 - edge - (w + t) * 1.1
+        let fw = max(self.fwidth(q.x) + self.fwidth(q.y), 0.00001)
+        let mut rgb = self.col_bg.xyz
+        for k in 0..3 {
+            let fk = float(k)
+            let home = tf.z + fk * pc + cm
+            let trip = edge - home
+            let tl = edl - home
+            let ph = modf(self.beat, 4.0) - (2.0 - fk) * 0.12
+            let glow = step(0.0, ph) * exp(0.0 - max(ph, 0.0) * 5.0) * (0.2 + 1.6 * clamp(self.p.w, 0.0, 1.0)) * 0.5 * self.beat_amt()
+            let ink = self.col_c.xyz.mix(vec3(1.0, 1.0, 1.0), clamp(glow, 0.0, 1.0))
+            let a0 = self.sl_aw(mi, pq, fk, 0.0)
+            for e in 0..2 {
+                let fe = float(e)
+                let lag = (fe + 1.0) * 0.11
+                let a = self.sl_aw(mi, pq, fk, lag)
+                let apart = clamp((abs(a.x - a0.x) * trip - abs(a.y - a0.y) * tl) / (0.6 * hc), 0.0, 1.0)
+                let op = apart * (0.42 - 0.18 * fe)
+                let d = self.sl_chev(q, vec2(home + a.x * trip + a.y * tl, yc), hc, w, t)
+                rgb = rgb.mix(ink, clamp(0.5 - d / fw, 0.0, 1.0) * op)
+            }
+            let d0 = self.sl_chev(q, vec2(home + a0.x * trip + a0.y * tl, yc), hc, w, t)
+            rgb = rgb.mix(ink, clamp(0.5 - d0 / fw, 0.0, 1.0))
+        }
+        return vec4(rgb, 1.0)
+    }
+}

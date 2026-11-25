@@ -1,0 +1,38 @@
+// TEST SINE RECT — deterministic transport/tween fixture. A hard-edged
+// rectangle follows one sinusoid; the headless harness below mirrors this
+// equation without opening a window or touching a GPU.
+//
+// THE DIALS (each at its mid knob is the fixture's exact equation): SWING
+// sets how far the rectangle swings, from parked at the centre (0) to twice
+// the stock swing (1), WIDTH and HEIGHT set its size from a sliver (0) to
+// three halves of the stock (1), LIFT moves its path down (0) or up (1).
+{
+    name: "Test Sine Rect"
+    engine: "screen"
+    // The cycle: the rectangle's swing across the frame, one sine period.
+    loop_secs: 6.2831853
+    category: "generative"
+
+    dials: [
+        {name: "SWING", bind: "p0", default: 0.5},
+        {name: "WIDTH", bind: "p1", default: 0.5},
+        {name: "HEIGHT", bind: "p2", default: 0.5},
+        {name: "LIFT", bind: "p4", default: 0.5}
+    ]
+
+    shader: draw.DrawVjFxScreen {
+        fx_color: fn(uv: vec2, content: vec4, cmix: float) -> vec4 {
+            let swing = 2.0 * clamp(self.user.x, 0.0, 1.0)
+            let wide = 0.25 + 1.5 * clamp(self.user.y, 0.0, 1.0)
+            let tall = 0.25 + 1.5 * clamp(self.user.z, 0.0, 1.0)
+            let y = 0.5 - 0.5 * (clamp(self.user_b.x, 0.0, 1.0) - 0.5)
+            let x = 0.5 + 0.24 * swing * sin(self.cycle.y)
+            let inside_x = step(abs(uv.x - x), 0.12 * wide)
+            let inside_y = step(abs(uv.y - y), 0.18 * tall)
+            let rect = inside_x * inside_y
+            let bg = vec3(0.035, 0.055, 0.085)
+            let fg = vec3(0.92, 0.34, 0.12)
+            return vec4(bg.mix(fg, rect), 1.0)
+        }
+    }
+}

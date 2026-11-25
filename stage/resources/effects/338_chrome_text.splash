@@ -1,0 +1,24 @@
+// CHROME TEXT — the song title in heavy polished chrome: a fake studio
+// reflection read off each face's normal (sky over a hot horizon over a
+// dark floor), a bright rim along the bevel, dark side walls. The letters
+// drift round slowly with a wobble, and every beat kicks them forward with
+// a spring that overshoots back and settles — the bass throws the kick
+// harder — while the reflected horizon rides up and down through the bar.
+//
+// Drawn by the kinetic kit `338_chrome_text` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "Chrome Text"
+    engine: "kinetic"
+    kit: "338_chrome_text"
+    category: "generative"
+    seed: 59
+    text_source: "title"
+    text: "Chrome"
+    case: "upper"
+    color_bg: #x05060a
+    color_a: #xe9eef7
+    color_b: #x1d2330
+    color_c: #xfff0c8
+}

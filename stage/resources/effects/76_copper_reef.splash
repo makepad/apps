@@ -1,0 +1,74 @@
+// COPPER REEF — a stack of full-width lacquered copper slabs sine-dancing and weaving in depth.
+// Dials: DANCE sets the dance amplitude, THICK the bar thickness, GLOW scales the glow, BARS sets how
+// many slabs dance (6..38), SHINE the specular line and edge glints (0 = the flat classic), WEAVE how far
+// the slabs swing in and out of depth, SPREAD how far the stack reaches up and down.
+// Amplitude follows bass and kick; thickness breathes with the beat phase.
+
+// Pattern: choreography crossfade — `mode` (sine) rolls into `mode_b` (curtain) and back every bar via p3;
+// curtain keeps each bar's side of the centre, so the morph never collapses the stack.
+{
+    name: "Copper Reef"
+    engine: "copperbars"
+    category: "generative"
+    seed: 7
+
+    bars: "floor(22.5 + 32.0*(p4 - 0.5))"
+    mode: "sine"
+    mode_b: "curtain"
+    width: 15.0
+    span: "6.5 + 7.0*(p7 - 0.5)"
+    thickness: 0.44
+    depth: 1.3
+    amplitude: 1.7
+    weave: "1.3 + 2.4*(p6 - 0.5)"
+    metal: 3.0
+    shine: "2.0*p5"
+
+    beat_pulse: 0.6
+    p0: "0.3 + 0.9*bassn + 0.5*kick"    // amplitude gain
+    p1: "0.4 + 0.9*env(phase)"          // the thickness pump
+    p3: "0.5 - 0.5*cos(bar*tau)"        // sine <-> curtain each bar
+
+    // PERFORMANCE DIALS — DANCE/THICK are the engine's own p0/p1 levers
+    // (touching one holds its binding above; each rests where its binding
+    // rests); GLOW routes p2. Then the copperbars kernel keys: BARS (p4)
+    // the slab count, SHINE (p5) the specular gain 0..2, WEAVE (p6) the
+    // depth swing 0.1..2.5, SPREAD (p7) the stack span 3..10; mid-knob is
+    // the stock reef.
+    dials: [
+        {name: "DANCE", bind: "p0", default: 0.3},
+        {name: "THICK", bind: "p1", default: 0.4},
+        {name: "GLOW", bind: "p2", default: 0.5},
+        {name: "BARS", bind: "p4", default: 0.5},
+        {name: "SHINE", bind: "p5", default: 0.5},
+        {name: "WEAVE", bind: "p6", default: 0.5},
+        {name: "SPREAD", bind: "p7", default: 0.5}
+    ]
+
+    color_bg: #x0a0708
+    color_a: #xff9a3c      // copper core
+    color_b: #x571f10      // lacquer edge
+    color_c: #xffe8c0      // specular line
+
+    cam_orbit: 0.045
+    cam_fov: 50.0
+    fog: 0.020
+    glow: "1.1 * (0.25 + 1.5*p2)"
+
+    post: [
+        Glow{gate: 1 threshold: 0.55 strength: 0.25 radius: 0.75}
+        Feedback{amount: "0.3 + 0.2*pulse" zoom: 1.004 dim: 0.95}
+    ]
+
+    // Inputs: t = the bar gradient axis 0..1, attr = (id, aux, r0, r1).
+    shader: draw.DrawVjFxCopper {
+        fx_color: fn(t: float, attr: vec4, normal: vec3, wpos: vec3) -> vec4 {
+            let band = pow(clamp(sin(t * 3.14159265), 0.0, 1.0), max(self.flow.z, 0.5))
+            let base = self.col_b.mix(self.col_a, band)
+            let sline = 1.0 - clamp(abs(t - 0.68) * 9.0, 0.0, 1.0)
+            let spec = pow(sline, 3.0) * (0.5 + self.time_beat.w * 0.8)
+            let vary = 0.85 + 0.30 * attr.z
+            return vec4(base.xyz * vary + self.col_c.xyz * spec, 1.0)
+        }
+    }
+}

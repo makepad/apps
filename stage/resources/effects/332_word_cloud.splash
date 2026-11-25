@@ -1,0 +1,25 @@
+// WORD CLOUD — every word sung so far, drifting at random sizes and angles
+// in soft pastels, the words sung most standing largest. Each beat a share
+// of the words rerolls — a new place, a new tilt, a new size, eased over a
+// third of a beat — and on the bar they all do; one word per beat comes
+// forward, grows and brightens; energy adds a shiver.
+//
+// Drawn by the kinetic kit `332_word_cloud` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "Word Cloud"
+    engine: "kinetic"
+    kit: "332_word_cloud"
+    category: "generative"
+    seed: 53
+    text_source: "lyrics_words"
+    text: "sing along with every word tonight the room is singing loud"
+    case: "lower"
+    pick: "all"
+    words: 40
+    color_bg: #x100b1c
+    color_a: #xffffff
+    color_b: #x2b1f45
+    color_c: #xfff1c4
+}

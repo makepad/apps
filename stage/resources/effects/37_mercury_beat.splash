@@ -1,0 +1,62 @@
+// MERCURY BEAT — fast chrome-white blobs slam wider on every beat, with a colour-split rim.
+// Dials: SPLIT widens the chroma split on the pulse, PUMP scales the beat pulse, GLOW scales the glow,
+// BLOBS sets how many blobs fly (4..12), SIZE their size (0.6..1.2x), SPREAD how far they fly
+// from the middle (1.2..2.6), SWELL how wide they slam on the beat (0..2x), DETAIL the surface's
+// resolution (12..48 cells: faceted to smooth).
+// Reacts to hits.
+{
+    name: "Mercury Beat"
+    engine: "metaballs"
+    category: "generative"
+    seed: 21
+
+    // BLOBS (p4), SIZE (p5), SPREAD (p6), SWELL (p7) and DETAIL (p8) are
+    // the metaballs kernel keys; mid-knob is the stock chrome.
+    blobs: "floor(8.5 + 8.0*(p4 - 0.5))"
+    grid: "floor(34.5 + 44.0*min(p8 - 0.5, 0.0) + 28.0*max(p8 - 0.5, 0.0))"
+    extent: 3.4
+    blob_radius: "0.85 * (1.0 + 0.8*min(p5 - 0.5, 0.0) + 0.4*max(p5 - 0.5, 0.0))"
+    orbit: "2.2 + 2.0*min(p6 - 0.5, 0.0) + 0.8*max(p6 - 0.5, 0.0)"
+    orbit_speed: 1.4
+    beat_swell: "0.8 * (2.0*p7)"
+
+    beat_pulse: "(0.3 + 1.1 * hitpulse) * (0.2 + 1.6*p1)"
+    dials: [
+        {name: "SPLIT", bind: "p0", default: 0.5},
+        {name: "PUMP", bind: "p1", default: 0.5},
+        {name: "GLOW", bind: "p2", default: 0.5},
+        {name: "BLOBS", bind: "p4", default: 0.5},
+        {name: "SIZE", bind: "p5", default: 0.5},
+        {name: "SPREAD", bind: "p6", default: 0.5},
+        {name: "SWELL", bind: "p7", default: 0.5},
+        {name: "DETAIL", bind: "p8", default: 0.5}
+    ]
+
+    color_bg: #x06060a
+    color_a: #x6a7488
+    color_b: #x2a3344
+    color_c: #xdde8ff
+
+    cam_orbit: 0.18
+    fog: 0.03
+    glow: "0.9 * (0.25 + 1.5*p2)"
+
+    post: [
+        Chroma{p1: "(pulse * 0.5) * (0.2 + 1.6*p0)" p2: 0.25}
+        Glow{gate: 1 threshold: 0.7 strength: 0.3 radius: 0.75}
+    ]
+
+    // Inputs: t = height 0..1, attr = (blob, height, blob hue, distance).
+    shader: draw.DrawVjFxMesh {
+        fx_displace: fn(pos: vec3, normal: vec3, attr: vec4) -> vec3 {
+            return vec3(0.0, 0.0, 0.0)
+        }
+
+        fx_color: fn(t: float, attr: vec4, normal: vec3, wpos: vec3) -> vec4 {
+            let base = self.col_a.mix(self.col_b, clamp(attr.z, 0.0, 1.0))
+            let tip = self.col_c * (clamp(t, 0.0, 1.0) * 0.35)
+            let flash = self.col_c * (self.time_beat.w * 0.5)
+            return vec4(base.xyz + tip.xyz + flash.xyz, 1.0)
+        }
+    }
+}

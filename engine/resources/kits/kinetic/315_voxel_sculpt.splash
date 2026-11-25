@@ -1,0 +1,76 @@
+// VOXEL SCULPT — the title as a solid block of little cubes that the beat
+// chips away: the waste cubes around the letters tumble off outward in a
+// hashed order as the cycle sweeps, shrinking to nothing, leaving the
+// title standing in gold voxels; the pingpong sweep builds the block back.
+// Letter cubes flinch toward the camera on the beat and with the band of
+// the spectrum under their column (a voxel equaliser across the title),
+// and spark col_c on the kick. Every cube is lit as a little bevelled
+// block: gold with a warm key, a cool fill and bright edges; the waste is
+// slate. When the title changes the cubes fly from the old letters over
+// two beats.
+// Dials: SWING (how hard the waste carves), GRAIN (the front-face light
+// that makes the lattice read), CARVE (how far the sweep has cut: the whole
+// block standing to the bare title), SPREAD (how far the waste flies: it
+// shrinks where it stood, to twice as far), GAP (the space between the
+// cubes: fused into a solid to an open lattice), TUMBLE (how hard the waste
+// cubes spin as they fly off: flying flat to three times the spin), SLATE
+// (the waste's tone: black to twice as light), BEAT (how hard the beat makes
+// the letter cubes flinch and spark: 0 none, the carving glides on, 1 the
+// full beat; a light touch by default).
+Kinetic{
+    name: "Voxel Sculpt"
+    text: "STAGE"  case: @upper  font: @bold
+    size: 1.0  depth: 0.4
+    cells: {res: 10 layers: 2 fill: @block}
+    cycle: {beats: 8 pingpong: true}
+    camera: {height: 1.4}
+    colors: {bg: #x06070c a: #xffd166 b: #x3a4a6b c: #xff5e7a}
+    dials: {swing: 0.0 grain: 0.5 carve: 0.5 spread: 0.5 gap: 0.5 tumble: 0.5 slate: 0.5 beat_amt: 0.25}
+    post: [Glow{threshold: 1.0 strength: 0.5}]
+    glyph: fn(g, o) {
+        let m = smoothstep(0.0, 1.0, max(time - text_at, 0.0) * bpm / 120.0)
+        let rest = mix(g.from, g.rest, m)
+        let waste = 1.0 - g.ink
+        let k = clamp(grow + (carve - 0.5) * 1.2, 0.0, 1.0)
+        let h = hash1(g.rest.x * 12.9 + g.rest.y * 78.2 + g.layer * 3.1)
+        let c = clamp((k * 1.25 - h) / 0.25, 0.0, 1.0) * waste * min(1.0 + swing, 1.0)
+        let out = rest + vec3(hash1(h * 31.0) - 0.5, hash1(h * 47.0) - 0.5, 0.6) * size
+        let od = out / max(length(out), 0.001)
+        let fly = c * c * size * 5.0 * (2.0 * spread)
+        // The spectrum under the column: lows on the left, highs right.
+        let f = clamp(g.rest.x / max(width, size) + 0.5, 0.0, 1.0)
+        let lvl = band(0.04 + f * 0.85) * g.ink
+        let flinch = g.ink * pulse * beat_amt * min(1.0 + swing, 4.0)
+        o.pos = rest + vec3(od.x, od.y - 0.6, od.z) * fly + vec3(0.0, 0.0, (flinch * 0.06 + lvl * 0.3 * (0.4 + 0.6 * h)) * size)
+        // TUMBLE: the waste's spin as it flies (0 to 3x, the stock at rest).
+        let tm = (tumble * 2.0) * (0.5 + tumble)
+        o.rot = qaxis(vec3(hash1(h * 5.3) - 0.5, hash1(h * 7.9) - 0.5, 0.3), c * (h - 0.5) * (8.0 * tm))
+        o.scale = vec3((1.0 - c) * (1.0 + flinch * 0.12) * (1.0 - (gap - 0.5) * 0.9))
+        o.attr = vec4(waste, lvl, h, 0.0)
+    }
+    look: fn() -> vec4 {
+        let n = self.n()
+        let vd = self.vd()
+        let waste = self.attr.x
+        let lvl = self.attr.y
+        // A little per-cube variation so the lattice reads.
+        let tint = 0.9 + 0.2 * self.attr.z
+        let base = self.col_a.xyz.mix(self.col_b.xyz * (2.0 * self.slate()), waste) * tint
+        // Bevel-like edges: every cube face darkens into a soft groove and
+        // catches a thin highlight at its rim.
+        let e = min(min(self.luv.x, 1.0 - self.luv.x), min(self.luv.y, 1.0 - self.luv.y))
+        let groove = smoothstep(0.0, 0.16, e)
+        let lip = (1.0 - smoothstep(0.02, 0.1, e)) * smoothstep(0.0, 0.02, e)
+        let key = max(dot(n, vec3(0.4, 0.62, 0.68)), 0.0)
+        let fill = max(dot(n, vec3(-0.7, -0.1, 0.7)), 0.0)
+        let front = step(0.5, n.z)
+        let grain = 0.8 + 0.2 * front * (0.6 + 0.8 * clamp(self.p.y, 0.0, 1.0))
+        let light = base * (0.22 + 0.7 * key) * grain + self.col_b.xyz * fill * 0.25
+        let spec = self.spec(n, vd, 36.0) * (1.0 - waste * 0.6)
+        let mut rgb = light * (0.55 + 0.45 * groove) + vec3(1.0, 0.92, 0.75) * (spec * 0.6 + lip * key * 0.35)
+        // Sparks on the beat and the kick, hotter where the band is up.
+        let hit = self.pulse * self.beat_amt() * 0.18 + self.audio_hit.x * 0.35
+        rgb = rgb + self.col_c.xyz * (hit + lvl * 0.6) * (1.0 - waste) * front * groove
+        return vec4(rgb, 1.0)
+    }
+}

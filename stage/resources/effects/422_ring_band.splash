@@ -1,0 +1,68 @@
+// RINGS — type round a ring, in one of seven forms the FORM dial picks:
+// RING BAND, a band of type tipped toward the camera; ROUNDED RING, a ring
+// of loose letters that winds into a coil and springs open; TWIN RINGS,
+// two broad bands of type linked like chain links; CRESCENT TUBES, a
+// twisted torus wrapped in bands of type; IMPOSSIBLE TYPE, an impossible
+// tribar whose printed faces circulate forever; CURL RING, a flat ribbon
+// ring of type that curls shut like a breaking wave and opens again; GYRO
+// RINGS, three rings of type nested like the gimbals of a gyroscope that
+// tumble round each other. Each form keeps its own words, font, picture
+// and glow (`forms:` below).
+//
+// Dials: FORM (seven equal ranges: RING BAND, ROUNDED RING, TWIN RINGS,
+// CRESCENT TUBES, IMPOSSIBLE TYPE, CURL RING, GYRO RINGS), SPEED (RING
+// BAND: the small strip's slide; ROUNDED RING: the slow turn; TWIN RINGS:
+// how fast the type runs round; CRESCENT TUBES: how fast the bands roll;
+// IMPOSSIBLE TYPE: how fast the print crawls; CURL RING: how fast the line
+// drifts round; GYRO RINGS: how fast the type runs round the rings), ROCK
+// (RING BAND: how far the ring tips and rocks; ROUNDED RING: how far it
+// rocks; IMPOSSIBLE TYPE: how far the object sways; CURL RING: how far the
+// ring tips and sways; GYRO RINGS: how far the instrument is tipped as it
+// precesses), PULL (RING BAND: how much of each bar's turn comes as a
+// pull), OPEN (ROUNDED RING: how far the coil winds, tight .. hardly at
+// all; CURL RING: how far the curl rolls in, the whole ribbon .. only the
+// lip), TEXT SIZE (TWIN RINGS: the letters' height on the band), ORBIT
+// (RING BAND: the hairline orbit's brightness), MIRROR (TWIN RINGS: the
+// reflection's strength), SMALL (ROUNDED RING: the small blocks' size),
+// ZOOM (CRESCENT TUBES: 0 one torus filling the frame, up to the whole
+// field at 1), TWIST (CRESCENT TUBES: half turns of the bands round the
+// tube per trip round the ring: 0, 1, 2 (the rest), 3, 4), PULLBACK
+// (CRESCENT TUBES: how far the field draws back), ROWS (IMPOSSIBLE TYPE:
+// rows of print a face, one to four; two at the default), STROBE
+// (IMPOSSIBLE TYPE: ground flips: off at the bottom and by default, every
+// beat at the top), TUMBLE (GYRO RINGS: how far the rings turn each
+// phrase: none (they rock out and back), one turn (the middle of the
+// dial), two), BEAT (how hard the beat drives the motion: 0 glides with no
+// hits on the beat, 1 the full beat; a light touch by default. RING BAND:
+// the bar's pull blends into a steady turn at the same pace. ROUNDED RING:
+// the coil winds and opens softly, with no spring past open, and its whip
+// blends into a turn that is slow while the ring is open and quicker while
+// it is wound, three turns a cycle as before; the beat digit's flash
+// fades. TWIN RINGS has nothing on the beat. CRESCENT TUBES: the eased
+// turns blend into a steady spin at the same pace, the breath fades, the
+// field's draw-back eases out and in. IMPOSSIBLE TYPE: the crawl's surge
+// fades, and STROBE's flips fade with BEAT (their contrast with its
+// square: a faint lift by default, none at 0). CURL RING: the drift's push
+// on every beat blends into a steady drift, and the curl lets go softly
+// with no kick past flat. GYRO RINGS: the nod on every beat fades, and the
+// tumble eases in and out, each ring a little earlier and landing at its
+// own moment, so the two no longer swing past and land together on the
+// downbeat; the rings still lie locked for most of each phrase).
+//
+// Drawn by the kinetic kit `422_ring_band` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "RINGS"
+    engine: "kinetic"
+    kit: "422_ring_band"
+    category: "generative"
+    seed: 385
+    text_source: "input"
+    case: "upper"
+    pick_beats: 8
+    color_bg: #x000000
+    color_a: #xffffff
+    color_b: #x111111
+    color_c: #xff0000
+}

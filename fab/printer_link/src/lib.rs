@@ -23,8 +23,10 @@ pub mod secrets;
 pub mod sim;
 #[cfg(not(target_arch = "wasm32"))]
 mod tls;
+pub mod virtual_link;
 
 pub use job::{JobStage, JobStatus, PrintJob, PrintOptions};
+pub use virtual_link::{VirtualSetup, VirtualTray};
 pub use link::{Command, CommandState, ConnectionStatus, PrinterLink, Snapshot};
 
 /// Why print actions are hidden on this platform.

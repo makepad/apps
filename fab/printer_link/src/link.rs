@@ -38,6 +38,8 @@ impl ConnectionStatus {
 pub struct Snapshot {
     pub name: String,
     pub model: String,
+    /// The trays and heads come from Fab's virtual printer layout.
+    pub virtual_printer: bool,
     pub serial_suffix: Option<String>,
     pub status: ConnectionStatus,
     pub state: Arc<PrinterState>,
@@ -76,8 +78,22 @@ pub(crate) struct Shared {
     /// The printer model the app last spoke for and the heads its profile has: a link whose
     /// printer reports each head on its own watches these while it links that model.
     heads: Mutex<Option<(String, usize)>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) pending_virtual: Mutex<Option<crate::VirtualSetup>>,
     pub(crate) stop: Arc<AtomicBool>,
     thread: Mutex<Option<Thread>>,
+}
+
+impl Shared {
+    fn new(snapshot: Snapshot) -> Self {
+        Self {
+            slot: Mutex::new(Arc::new(snapshot)), commands: Mutex::new(VecDeque::new()),
+            revision: AtomicUsize::new(1), clients: AtomicUsize::new(1), heads: Mutex::new(None),
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_virtual: Mutex::new(None),
+            stop: Arc::new(AtomicBool::new(false)), thread: Mutex::new(None),
+        }
+    }
 }
 
 fn registry() -> &'static Mutex<HashMap<String, Weak<Shared>>> {
@@ -95,13 +111,9 @@ impl PrinterLink {
             shared.clients.fetch_add(1, Ordering::Relaxed);
             return Self { shared, seen: 0 };
         }
-        let shared = Arc::new(Shared {
-            slot: Mutex::new(Arc::new(Snapshot {
-                name: if valid_name(conf_name) { conf_name.into() } else { "Printer".into() }, ..Default::default()
-            })),
-            commands: Mutex::new(VecDeque::new()),
-            revision: AtomicUsize::new(1), clients: AtomicUsize::new(1), heads: Mutex::new(None), stop: Arc::new(AtomicBool::new(false)), thread: Mutex::new(None),
-        });
+        let shared = Arc::new(Shared::new(Snapshot {
+            name: if valid_name(conf_name) { conf_name.into() } else { "Printer".into() }, ..Default::default()
+        }));
         registry.retain(|_, entry| entry.strong_count() != 0);
         registry.insert(conf_name.to_string(), Arc::downgrade(&shared));
         let worker = shared.clone();
@@ -131,11 +143,7 @@ impl PrinterLink {
         if family.is_some_and(|f| f.link == makepad_fab_settings::family::Link::Moonraker) {
             return Self::simulate_moonraker(path, &model);
         }
-        let shared = Arc::new(Shared {
-            slot: Mutex::new(Arc::new(Snapshot { name: "Simulated printer".into(), model, ..Default::default() })),
-            commands: Mutex::new(VecDeque::new()),
-            revision: AtomicUsize::new(1), clients: AtomicUsize::new(1), heads: Mutex::new(None), stop: Arc::new(AtomicBool::new(false)), thread: Mutex::new(None),
-        });
+        let shared = Arc::new(Shared::new(Snapshot { name: "Simulated printer".into(), model, ..Default::default() }));
         if family.is_none() {
             let mut snapshot = (**shared.slot.lock().unwrap_or_else(|e| e.into_inner())).clone();
             snapshot.status = ConnectionStatus::Offline(makepad_fab_settings::family::UNSUPPORTED);
@@ -157,11 +165,7 @@ impl PrinterLink {
     /// A Moonraker printer in memory, following reports without reading any configuration.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn simulate_moonraker(path: std::path::PathBuf, model: &str) -> Self {
-        let shared = Arc::new(Shared {
-            slot: Mutex::new(Arc::new(Snapshot { name: "Simulated printer".into(), model: model.into(), ..Default::default() })),
-            commands: Mutex::new(VecDeque::new()),
-            revision: AtomicUsize::new(1), clients: AtomicUsize::new(1), heads: Mutex::new(None), stop: Arc::new(AtomicBool::new(false)), thread: Mutex::new(None),
-        });
+        let shared = Arc::new(Shared::new(Snapshot { name: "Simulated printer".into(), model: model.into(), ..Default::default() }));
         let worker = shared.clone();
         match std::thread::Builder::new().name("fab-printer-sim".into()).spawn(move || crate::moonraker_link::run_sim(worker, path)) {
             Ok(handle) => *shared.thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle.thread().clone()),
@@ -172,6 +176,31 @@ impl PrinterLink {
             }
         }
         Self { shared, seen: 0 }
+    }
+
+    /// An independent printer with the heads and spools in the supplied layout.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn virtual_printer(setup: crate::VirtualSetup) -> Self {
+        let mut snapshot = Snapshot { name: setup.name.clone(), model: setup.model.clone(), virtual_printer: true, ..Default::default() };
+        let shared = Arc::new(Shared::new(snapshot.clone()));
+        let worker = shared.clone();
+        match std::thread::Builder::new().name("fab-printer-virtual".into()).spawn(move || crate::virtual_link::run(worker, setup)) {
+            Ok(handle) => *shared.thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle.thread().clone()),
+            Err(_) => {
+                snapshot.status = ConnectionStatus::Offline("cannot start the virtual printer");
+                publish(&shared, &snapshot);
+            }
+        }
+        Self { shared, seen: 0 }
+    }
+
+    /// Replace this virtual printer's layout. Only the latest pending layout is needed.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_virtual(&self, setup: crate::VirtualSetup) {
+        if !self.shared.slot.lock().unwrap_or_else(|e| e.into_inner()).virtual_printer { return; }
+        let old = self.shared.pending_virtual.lock().unwrap_or_else(|e| e.into_inner()).replace(setup);
+        drop(old);
+        if let Some(thread) = &*self.shared.thread.lock().unwrap_or_else(|e| e.into_inner()) { thread.unpark(); }
     }
 
     /// Queues a command for the link worker (it answers in the next snapshots).

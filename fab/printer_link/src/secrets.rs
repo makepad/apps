@@ -136,6 +136,7 @@ impl PrinterConfig {
         let model = model.filter(|s| !s.is_empty()).ok_or("missing printer model")?;
         use makepad_fab_settings::family::{of_reported, Link, UNKNOWN_PRINTER};
         let (serial, access) = match of_reported(model).ok_or(UNKNOWN_PRINTER)?.link {
+            Link::Virtual => return Err("a virtual printer needs no configuration file"),
             Link::Mqtt => {
                 if port.is_some() || api_key.is_some() { return Err("unknown printer configuration entry"); }
                 let serial = match serial {

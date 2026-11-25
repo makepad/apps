@@ -156,6 +156,9 @@ pub enum HistoryAction {
 pub enum PlaceArg {
     /// Where its model origin sits on the bed (mm); none: arranged with the free objects.
     At(Option<[f64; 2]>),
+    /// Tool edit targets in bed mm, resolved to `At` against the built footprint before applying.
+    Center([f64; 2]),
+    Corner([f64; 2]),
     /// Degrees about the printer's X, Y, Z.
     Rotate([f64; 3]),
     /// Factors along the printer's X, Y, Z of the unturned object (all three equal: a uniform
@@ -359,7 +362,7 @@ fn label_of(changes: &[Change]) -> String {
         Change::Script { file, edit: e } => format!("{}: {}", project::stem(file), edit(e)),
         Change::Place { object, arg, .. } => {
             let what = match arg {
-                PlaceArg::At(_) => "move",
+                PlaceArg::At(_) | PlaceArg::Center(_) | PlaceArg::Corner(_) => "move",
                 PlaceArg::Rotate(_) => "turn",
                 PlaceArg::Scale(_) => "scale",
                 PlaceArg::Drop(_) => "drop",
@@ -1081,6 +1084,7 @@ impl FabModel {
                     let p = state.project.place_link_mut(base, &object, link);
                     match arg.clone() {
                         PlaceArg::At(v) => p.at = v,
+                        PlaceArg::Center(_) | PlaceArg::Corner(_) => return Err(invalid("place the part with fab.place to resolve its footprint to at".into())),
                         PlaceArg::Rotate(v) => p.rotate = v,
                         PlaceArg::Scale(v) if v.iter().all(|&k| k > 0.0 && k <= 1000.0) => p.scale = v,
                         PlaceArg::Scale(v) => return Err(invalid(format!("scale is a positive factor along each axis, not {v:?}"))),

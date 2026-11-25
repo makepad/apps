@@ -109,7 +109,7 @@ pub fn manifest() -> ServiceManifest {
     let program_props = format!(r#"{REQ_PROP},{HEAD_PROP},{SCRIPT_PROP},"source":{{"type":"string","description":"The whole object script, Splash (use mod.model.*, use mod.fab.*, let m = mod.model first; object(part) for each object it puts on the plate). A new file is placed on the plate."}}"#);
     let fill_props = format!(r#"{REQ_PROP},{HEAD_PROP},{SCRIPT_PROP},"region":{{"type":"string","description":"Splash: a feature's name (holes), the object's name, or a region solid (m.box({{size: [20mm 20mm 20mm] at: [0 30mm 0]}})). Leave it out with seed for a smooth-region flood."}},"seed":{{"type":"array","items":{{"type":"number"}},"description":"A smooth-region flood instead of a region: a point on the part's surface [x y z] in mm, model frame (fab.measure / fab.inspect give surfaces). The fill spreads over the surface from it while neighbouring normals stay within angle, so it stops at creases and edges; it is recomputed on the current shape after edits."}},"angle":{{"type":"number","description":"The flood's maximum angle between neighbouring normals, degrees (default 30)."}},"albedo":{{"type":"array","items":{{"type":"number"}},"description":"The design colour [r g b], 0..1 linear."}},"color":{{"type":"string","description":"The project print colour it prints as (color(\"Blue\")); default: a colour of its own named after the albedo."}},"dry_run":{{"type":"boolean"}}"#);
     let place_props = format!(
-        r#"{REQ_PROP},{HEAD_PROP},"edits":{{"type":"string","description":"Project statements: place(\"instance\", object: \"name\", link: 2, at: [x y], rotate:, scale:, drop:, name:, color: \"Blue\", paint: [[#rrggbb \"Yellow\"]], print:, show:, settings:) sets just the arguments it gives (object: default the instance's only one); settings({{key: value}}) sets the plate's global print settings (nil: back to the profile); color(\"Blue\", rgb: #x2060d0, at: [[\"H2D\" @left \"A2\"]]) defines a print colour and the tray it prints from; a place's settings: is that object's whole set of overrides; params(\"instance\", {{name: value}}) sets the base and all its linked clones' parameter values (nil: the script's); script(\"file.cad.splash\", name: \"other\") places a script again; remove(\"instance~2\") removes a linked placement; measure(points: [[x y z] ...], kind: @distance, name: \"Gap A\") adds a ruler; rename(color: \"Colour 2\", to: \"Eyes\") renames a print colour and all that names it (placements, paint pairs, the scripts' Material{{name}}s), refused when the name is taken. All or nothing."}},"dry_run":{{"type":"boolean"}}"#
+        r#"{REQ_PROP},{HEAD_PROP},"edits":{{"type":"string","description":"Project statements: place(\"instance\", object: \"name\", link: 2, at: [x y], rotate:, scale:, drop:, name:, color: \"Blue\", paint: [[#rrggbb \"Yellow\"]], print:, show:, settings:) sets just the arguments it gives (object: default the instance's only one). Use at for the script origin, center for the footprint centre, or corner for its minimum bed X/Y, e.g. center: [200mm 160mm]. Each writes the origin to at. settings({{key: value}}) sets the plate's global print settings (nil: back to the profile); color(\"Blue\", rgb: #x2060d0, at: [[\"H2D\" @left \"A2\"]]) defines a print colour and the tray it prints from; a place's settings: is that object's whole set of overrides; params(\"instance\", {{name: value}}) sets the base and all its linked clones' parameter values (nil: the script's); script(\"file.cad.splash\", name: \"other\") places a script again; remove(\"instance~2\") removes a linked placement; measure(points: [[x y z] ...], kind: @distance, name: \"Gap A\") adds a ruler; rename(color: \"Colour 2\", to: \"Eyes\") renames a print colour and all that names it (placements, paint pairs, the scripts' Material{{name}}s), refused when the name is taken. All or nothing."}},"dry_run":{{"type":"boolean"}}"#
     );
     let manifest = ServiceManifest::new(SERVICE, "Fab", BRIEF)
         .with_tool(ToolDef::new("guide", "The CAD guide: units and frames, the three engines and when to use which, the API by example, error patterns, and a list of sections to ask for by name (project, params, edit, field, workflow, print, find, supports, force, joints, weave, printability, printer, and `vocabulary <group>` for every builder of a group). Read it before the first fab.apply.", schema(r#""section":{"type":"string","description":"A section's name; left out: the core."}"#, &[]), Risk::Read))
@@ -3406,6 +3406,76 @@ impl Session {
         }
     }
 
+    /// Resolve tool-only positions once, on the plate as this batch shapes it. A translation
+    /// leaves the offset from the origin to either footprint anchor unchanged.
+    fn resolve_place_anchors(&mut self, edits: &mut [Change], cancelled: Option<&dyn Fn() -> bool>) -> Result<Vec<S>, Reply> {
+        let anchored = |c: &Change| matches!(c, Change::Place { arg: PlaceArg::Center(_) | PlaceArg::Corner(_), .. });
+        if !edits.iter().any(anchored) { return Ok(Vec::new()); }
+
+        let preview = self.built_head != Some(self.model.head().content) || self.last.is_none() || edits.iter().any(|c| match c {
+            Change::AddInstance { .. } | Change::RemoveInstance { .. } | Change::Param { .. } => true,
+            Change::Place { arg: PlaceArg::Rotate(_) | PlaceArg::Scale(_) | PlaceArg::Show(_), .. } => true,
+            Change::Place { instance, .. } if anchored(c) => self.compiled.as_ref().and_then(|c| c.instance(instance)).is_none(),
+            _ => false,
+        });
+        let draft;
+        let (compiled, ev) = if preview {
+            // As in place_dropped, build the bodies once in their provisional positions. The
+            // final placement reuses them. Restore the inspected geometry even if the edit fails.
+            let mut provisional = edits.to_vec();
+            for change in &mut provisional {
+                if anchored(change) {
+                    if let Change::Place { arg, .. } = change { *arg = PlaceArg::At(None); }
+                }
+            }
+            let inspected = self.eval.inspected();
+            let result = self.model.preview(&mut self.eval, &provisional, cancelled);
+            self.eval.put_back(inspected);
+            draft = result.map_err(|e| self.apply_error(e))?;
+            (&draft.1, &draft.2)
+        } else {
+            (self.compiled.as_deref().unwrap(), self.last.as_deref().unwrap())
+        };
+
+        let parts: HashMap<_, _> = ev.plate.placed_parts().enumerate().map(|(i, p)| (p.object.as_str(), i)).collect();
+        let bounds = |i: usize| ev.reports.get(i).map_or_else(|| ev.placed_part(i).bounds(), |r| r.bounds);
+        let mut written = Vec::new();
+        for change in edits {
+            let Change::Place { instance, object, arg } = change else { continue };
+            let (key, target) = match *arg {
+                PlaceArg::Center(xy) => ("center", xy),
+                PlaceArg::Corner(xy) => ("corner", xy),
+                _ => continue,
+            };
+            let inst = compiled.instance(instance).ok_or_else(|| Reply::err(format!("no instance '{instance}'; place it first")))?;
+            let emitted = if object.is_empty() {
+                match inst.script.objects.as_slice() {
+                    [one] => Some(one),
+                    _ => inst.script.object(&inst.script_instance),
+                }.ok_or_else(|| Reply::err(format!("place: name the object '{instance}' should move")))?
+            } else {
+                inst.script.object(object).ok_or_else(|| Reply::err(format!("'{instance}' emits no object '{object}'")))?
+            };
+            if let Some(insert) = &emitted.insert {
+                return Err(Reply::err(format!("'{}' rides in '{}'; place its host", emitted.name, insert.into)));
+            }
+            // One placement moves every body the object emits. Include excluded placements.
+            let mut bodies = emitted.bodies.iter().filter_map(|&b| {
+                let id = fab_model::program::part_id(instance, &inst.script.program.solids[b].id);
+                parts.get(id.as_str()).copied()
+            });
+            let id = fab_model::program::part_id(instance, &emitted.name);
+            let Some(first) = bodies.next() else { return Err(Reply::err(format!("'{id}' has no footprint on the bed; place it first"))) };
+            let b = bodies.fold(bounds(first), |b, i| b.union(&bounds(i)));
+            let f = ev.placed_frame(first).expect("every placed part has its frame");
+            let anchor = if key == "center" { b.center() } else { b.min };
+            let at = std::array::from_fn(|k| target[k] + (f[k][3] - anchor[k]));
+            *arg = PlaceArg::At(Some(at));
+            written.push(obj(vec![("object", s(id)), (key, mm2(target)), ("at", mm2(at))]));
+        }
+        Ok(written)
+    }
+
     /// A move's changes. `settle`: a tilted single mesh lies down on its nearest face, as a person's
     /// turn does; a turn computed to the degree goes as it's asked.
     pub(crate) fn place_changes(&mut self, moves: &[PartMove], settle: bool) -> Result<Vec<Change>, Reply> {
@@ -3861,6 +3931,7 @@ impl Session {
                     Ok(h) => h,
                     Err(r) => return r,
                 };
+                let mut placements = Vec::new();
                 let edits = match tool {
                     "duplicate" => match self.duplicate_change(args) {
                         Ok(change) => vec![change],
@@ -3966,7 +4037,13 @@ impl Session {
                         let Some(text) = str_arg(args, "edits") else { return Reply::err("missing 'edits': project statements") };
                         match project::changes(text) {
                             Ok(c) if c.is_empty() => return Reply::err("no edits: place(\"vase\", at: [100mm 100mm]), params(\"vase\", {height: 80mm}), script(\"lid.cad.splash\"), remove(\"lid\")"),
-                            Ok(c) => c,
+                            Ok(mut c) => {
+                                placements = match self.resolve_place_anchors(&mut c, cancelled) {
+                                    Ok(written) => written,
+                                    Err(reply) => return reply,
+                                };
+                                c
+                            }
                             Err(d) => return Reply::err(d.iter().map(|d| format!("edits {d}")).collect::<Vec<_>>().join("; ")),
                         }
                     }
@@ -3983,6 +4060,7 @@ impl Session {
                     return match self.model.preview(&mut self.eval, &edits, cancelled) {
                         Ok((_, c, ev)) => {
                             let mut fields = vec![("dry_run", flag(true)), ("committed", flag(false)), ("built", checks::built_value(before.as_deref(), &ev, false))];
+                            if !placements.is_empty() { fields.push(("placements", arr(placements))); }
                             let changed = self.compiled.as_deref().map(|was| checks::expects_changed(was, &c)).unwrap_or_default();
                             if !changed.is_empty() {
                                 fields.push(("expects_changed", arr(changed.into_iter().map(s))));
@@ -4004,6 +4082,7 @@ impl Session {
                             ("added", arr(applied.added.iter().map(s))),
                             ("changed", arr(applied.changed.iter().map(s))),
                         ];
+                        if !placements.is_empty() { fields.push(("placements", arr(placements))); }
                         if let (Some(b), Some((_, e))) = (&before, &built) {
                             fields.push(("diff", plate_diff(b, e)));
                         }

@@ -169,7 +169,8 @@ fn place_parts_moves_a_part_as_one_undo_step() {
     let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
     s.rebuild().unwrap();
     let h = head(&s);
-    let r = call(&mut s, "script", &[("request_id", "a"), ("expected", &h), ("script", "cube.cad.splash"), ("source", "use mod.model.*\nuse mod.fab.*\nlet m = mod.model\nlet cube = m.box({size: [20mm 20mm 20mm]})\nobject(cube)\n")]);
+    let source = "use mod.model.*\nuse mod.fab.*\nlet m = mod.model\nlet cube = m.box({size: [20mm 20mm 20mm] at: [12mm 10mm 4mm]})\nobject(cube)\n";
+    let r = call(&mut s, "script", &[("request_id", "a"), ("expected", &h), ("script", "cube.cad.splash"), ("source", source)]);
     assert!(r.ok, "{}", r.text);
     let before = s.last.clone().unwrap().plate.parts[0].mesh.bounds();
     // 40 mm along X and lifted 15 mm (it drops back), turned 90 degrees about Z
@@ -183,7 +184,7 @@ fn place_parts_moves_a_part_as_one_undo_step() {
     // The move is the project's: the script is untouched.
     let project = s.model.project_text();
     assert!(project.contains("place(\"cube\", object: \"cube\", at: [") && project.contains("rotate: 90°"), "{project}");
-    assert!(!s.source("cube.cad.splash").unwrap().contains("at:"));
+    assert_eq!(s.source("cube.cad.splash").unwrap(), source, "moving the placed cube must preserve its model-space offset");
     // a second move edits that placement instead of adding one
     let r = s.place_parts(&[PartMove { object: "cube/cube".into(), delta: [[1.0, 0.0, 0.0, -10.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]] }]);
     assert!(r.ok, "{}", r.text);
@@ -193,6 +194,39 @@ fn place_parts_moves_a_part_as_one_undo_step() {
     assert!(call(&mut s, "history", &[("expected", &h), ("action", "undo")]).ok);
     let back = s.last.clone().unwrap().plate.parts[0].mesh.bounds();
     assert!((back.center()[0] - after.center()[0]).abs() < 1e-3);
+
+    let h = head(&s);
+    let ambiguous = r#"place("cube", at: [10mm 20mm], center: [200mm 160mm])"#;
+    let r = call(&mut s, "place", &[("request_id", "both"), ("expected", &h), ("edits", ambiguous)]);
+    assert!(!r.ok && r.text.contains("use one of at, center or corner"), "competing position arguments need a choice: {}", r.text);
+    let bare = r#"place("cube", center: [200 160])"#;
+    let r = call(&mut s, "place", &[("request_id", "metres"), ("expected", &h), ("edits", bare)]);
+    assert!(!r.ok && r.text.contains("a bare number is metres"), "centre coordinates must obey the length-unit gate: {}", r.text);
+    assert_eq!(head(&s), h, "refused placements must leave the project untouched");
+
+    let r = call(&mut s, "place", &[("request_id", "center"), ("expected", &h), ("edits", r#"place("cube", center: [200mm 160mm])"#)]);
+    assert!(r.ok, "placing by the footprint centre must succeed: {}", r.text);
+    let reply = makepad_script::syntax::parse_value(&r.text).expect("the placement reply must be Splash");
+    let row = &reply.field("placements").and_then(|f| f.value.items()).expect("the reply must list its footprint conversions")[0];
+    let xy_text = |k| row.field(k).expect("each conversion must give the requested and stored coordinates").value.text(&r.text);
+    let at = s.model.project().place("cube", "cube").and_then(|p| p.at).expect("centre placement must store an explicit origin");
+    assert_eq!(xy_text("center"), out::text(&mm2([200.0, 160.0])), "the reply must identify the target as a footprint centre");
+    assert_eq!(xy_text("at"), out::text(&mm2(at)), "the reply must give the origin the project received");
+    let xy_near = |p: [f64; 3], x: f64, y: f64| (p[0] - x).abs() < 0.01 && (p[1] - y).abs() < 0.01;
+    let b = s.last.as_ref().unwrap().plate.parts[0].bounds();
+    assert!(xy_near(b.center(), 200.0, 160.0), "the turned footprint centre must meet its target: {b:?}");
+    let project = s.model.project_text();
+    assert!(project.contains("at:") && !project.contains("center:"), "the project must save the derived origin for a centre edit: {project}");
+
+    let h = head(&s);
+    let batch = "script(\"cube.cad.splash\", name: \"second\")\nplace(\"second\", corner: [55mm 30mm], rotate: 90deg, scale: 2)";
+    let r = call(&mut s, "place", &[("request_id", "corner"), ("expected", &h), ("edits", batch)]);
+    assert!(r.ok && r.text.contains("corner:"), "the reply must report the new instance's corner conversion: {}", r.text);
+    let ev = s.last.as_ref().unwrap();
+    let b = ev.plate.parts.iter().find(|p| p.object == "second/cube").expect("the batch must create the named instance").bounds();
+    assert!(xy_near(b.min, 55.0, 30.0), "the new footprint's turned and scaled min corner must meet its target: {b:?}");
+    let project = s.model.project_text();
+    assert!(project.lines().any(|l| l.contains("place(\"second\"") && l.contains("at:")) && !project.contains("corner:"), "the new instance must save its derived origin: {project}");
 }
 
 #[test]

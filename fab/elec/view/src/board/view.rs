@@ -24,6 +24,13 @@
 //! Cost of a drag: O(the item's size) at its start (logged), O(the moving rat lines) per grid step,
 //! O(1) per pointer move otherwise.
 //!
+//! A running place job marks existing parts at their proposed poses in pane-state z.
+//! `PlacePreview::sync` keys the marks and the retained displacement hairlines to the proposal
+//! and drawn board Arcs. A new pair scans the ops, sorts the pose-op ids and looks up each
+//! distinct placement on both boards. Slot 4 merges the sorted marks with its ordinary rows.
+//! Between proposals the CPU submits at most one retained stroke list with camera uniforms.
+//! Idle panes need no placement texture, uploads, line submissions or animation frames.
+//!
 //! Keys act on what is under the pointer (`plan`), each one undo step committed at the press:
 //! Delete or Backspace deletes the hovered item (a part goes back to the tray) and the picture
 //! fades it out where it stood; F pours the net of the copper under the pointer (else the
@@ -47,7 +54,7 @@ pub mod flags;
 use super::batch::Templates;
 use super::checks::{check_marks, wave_may_clear, CheckMark};
 use super::held::{HeldDraw, HeldLook, HeldVars, PENDING_MIX};
-use super::rats::RatsDraw;
+use super::rats::{self, RatsDraw};
 use super::focus::{focus_box, focus_camera, Glide};
 use super::draw::{
     DrawBoardGlow, DrawBoardLayer, DrawBoardPad, DrawBoardPadMax, DrawBoardStroke, DrawBoardStrokeMax, DrawBoardTri, DrawBoardTriMax,
@@ -80,11 +87,11 @@ use fab_elec_board::{Anchor, Board, BoardOp, ConnItem, Connectivity, Field, Item
 use fab_elec_circuit::Violation;
 use fab_elec_core::{to_mm, Angle, BoardId, CompId, FeatureRef, ItemId, LayerId, NetId, Nm, Sel, Side, P};
 use fab_elec_design::{BenchOp, Design, DesignOp, Focus, FocusKind, FocusOrigin, PartRef, Place, ProbeOf};
-use fab_elec_route::{GestureKind, JobPhase, Method, Mode, Posture, ProposalSource, Reason, RouteProposal, Tier};
+use fab_elec_route::{GestureKind, JobId, JobPhase, Method, Mode, Posture, ProposalSource, Reason, RouteProposal, Tier};
 use fab_elec_sim::heat::HeatField;
 use makepad_widgets_core::{makepad_platform::a11y_tree, SemanticLookup, *};
 use std::collections::{HashSet, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 script_mod! {
     use mod.prelude.widgets_internal.*
@@ -557,6 +564,68 @@ impl PartSelection {
     }
 }
 
+/// The overlay on the drawn board. Weak keys keep pointer identity without owning an old board.
+struct PlacePreview {
+    job: JobId,
+    proposal: Weak<RouteProposal>,
+    board: Weak<Board>,
+    moved: Vec<ItemId>,
+    lines: Option<StreamList>,
+}
+
+impl PlacePreview {
+    /// Returns whether the pane needs to rewrite its rows. A newer snapshot can arrive before
+    /// its picture. Keep the old picture's overlay while that same job still owns the preview.
+    fn sync(slot: &mut Option<Self>, drawn: &Arc<Board>, source: Option<(JobId, &Arc<RouteProposal>, &DesignSnapshot)>,
+        stroke: impl FnOnce() -> Option<StrokeTemplate>) -> bool {
+        let Some((job, p, snap)) = source else {
+            return slot.take().is_some_and(|old| !old.moved.is_empty());
+        };
+        let same_board = p.unit == drawn.unit && slot.as_ref().is_some_and(|old| old.board.as_ptr() == Arc::as_ptr(drawn) && old.job == job);
+        if same_board && slot.as_ref().is_some_and(|old| old.proposal.as_ptr() == Arc::as_ptr(p)) {
+            return false;
+        }
+        let preview = snap.preview.as_ref().and_then(|d| d.unit(p.unit)?.board.as_ref());
+        let old = slot.get_or_insert_with(|| Self {
+            job, proposal: Weak::new(), board: Weak::new(), moved: Vec::new(), lines: None,
+        });
+        let mut moved = Vec::new();
+        let mut lines = None;
+        if let Some(base) = preview.filter(|b| Arc::ptr_eq(b, drawn))
+            .and_then(|_| snap.design.unit(p.unit)?.board.as_deref())
+        {
+            let Some(t) = stroke() else { return false };
+            (moved, lines) = Self::moves(base, drawn, &p.ops, &t);
+        } else if same_board && preview.is_some() {
+            old.proposal = Arc::downgrade(p);
+            return false;
+        }
+        let changed = old.moved != moved;
+        *old = Self { job, proposal: Arc::downgrade(p), board: Arc::downgrade(drawn), moved, lines };
+        changed
+    }
+
+    fn moves(base: &Board, drawn: &Board, ops: &[BoardOp], stroke: &StrokeTemplate) -> (Vec<ItemId>, Option<StreamList>) {
+        let mut moved: Vec<_> = ops.iter().filter_map(|op| match op {
+            BoardOp::SetField { item, field: Field::At(_) | Field::Rot(_) | Field::Side(_) }
+                if item.0 < base.next_item => Some(*item),
+            _ => None,
+        }).collect();
+        moved.sort_unstable();
+        moved.dedup();
+        let mut data = Vec::new();
+        moved.retain(|&id| {
+            let Some((from, to)) = base.placed_item(id).zip(drawn.placed_item(id)) else { return false };
+            if from.at != to.at {
+                rats::append_line(&mut data, from.at, to.at, stroke);
+                return true;
+            }
+            from.rot != to.rot || from.side != to.side
+        });
+        (moved, rats::list(data, stroke))
+    }
+}
+
 #[derive(Default)]
 struct PaneState {
     unit: Option<BoardId>,
@@ -592,6 +661,11 @@ struct PaneState {
     held: Option<HeldDraw>,
     /// During a hold, x dims the held item and y lifts the neighbours its newest shown answer pushes.
     dims: Option<ItemStates>,
+    /// The ordinary slot-4 rows, before the place overlay. None until another feature needs slot 4.
+    ordinary_rows: Option<Vec<(u32, [f32; 4])>>,
+    place_preview: Option<PlacePreview>,
+    /// A completed picture that a newer place proposal has already superseded.
+    skipped_place: Option<(Weak<RouteProposal>, Weak<Board>)>,
     rats: RatsDraw,
     /// The connectivity a host without `ElecLive` hands in (`set_conn`).
     conn: Option<Arc<Connectivity>>,
@@ -684,6 +758,44 @@ struct PaneState {
 }
 
 impl PaneState {
+    /// A moved-only partial has no new ids. A threshold above every drawable id enables just
+    /// the marked rows. The holes pass disables both with its usual negative threshold.
+    fn place_fresh_from(&self, fresh: Option<u32>) -> Option<u32> {
+        fresh.or_else(|| self.place_preview.as_ref().filter(|p| !p.moved.is_empty()).map(|_| 1 << 24))
+    }
+
+    /// Return a texture owed solely to the finished overlay for release by its owner.
+    fn sync_place(&mut self, drawn: &Arc<Board>, source: Option<(JobId, &Arc<RouteProposal>, &DesignSnapshot)>,
+        stroke: impl FnOnce() -> Option<StrokeTemplate>) -> Option<ItemStates> {
+        if PlacePreview::sync(&mut self.place_preview, drawn, source, stroke) {
+            if self.ordinary_rows.is_none() && self.place_preview.as_ref().is_none_or(|p| p.moved.is_empty()) {
+                return self.dims.take();
+            }
+            self.write_pane_rows(drawn.next_item as usize);
+        }
+        None
+    }
+
+    fn set_ordinary_rows(&mut self, count: usize, rows: Vec<(u32, [f32; 4])>) {
+        self.ordinary_rows = Some(rows);
+        self.write_pane_rows(count);
+    }
+
+    fn write_pane_rows(&mut self, count: usize) {
+        let ordinary = self.ordinary_rows.as_deref().unwrap_or_default();
+        let moved = self.place_preview.as_ref().map_or(&[][..], |p| p.moved.as_slice());
+        let mut rows = Vec::with_capacity(ordinary.len() + moved.len());
+        let mut rest = ordinary.iter().copied().peekable();
+        for &ItemId(id) in moved {
+            while let Some(row) = rest.next_if(|row| row.0 < id) { rows.push(row); }
+            let (_, mut texel) = rest.next_if(|row| row.0 == id).unwrap_or((id, [0.0; 4]));
+            texel[2] = 1.0;
+            rows.push((id, texel));
+        }
+        rows.extend(rest);
+        self.dims.get_or_insert_with(ItemStates::new).write(count, rows);
+    }
+
     fn hold(&self) -> Option<&Hold> {
         match &self.drag {
             Some(Drag::Hold(hold)) => Some(hold),
@@ -973,12 +1085,12 @@ impl BoardPane {
     fn selection_marks(&mut self) {
         if self.st.hold().is_some() { return; }
         let Some(draw) = &self.st.drawn else { return };
-        if self.st.parts.items.is_empty() && self.st.marked.is_empty() && self.st.dims.is_none() { return; }
+        if self.st.parts.items.is_empty() && self.st.marked.is_empty() && self.st.ordinary_rows.is_none() { return; }
         let mut rows: Vec<_> = self.st.parts.items.iter().chain(&self.st.marked)
             .map(|id| (id.0, [0.0, 1.0, 0.0, 0.0])).collect();
         rows.sort_unstable_by_key(|row| row.0);
         rows.dedup_by_key(|row| row.0);
-        self.st.dims.get_or_insert_with(ItemStates::new).write(draw.board.next_item as usize, rows);
+        self.st.set_ordinary_rows(draw.board.next_item as usize, rows);
     }
 
     /// Light one net of this board in this pane (the host's focused or probed net): its copper
@@ -1180,6 +1292,24 @@ impl BoardPane {
         if self.st.drawn.as_ref().is_some_and(|d| Arc::ptr_eq(d, &draw)) {
             return;
         }
+        // An already superseded picture may finish building. Keep the displayed round until
+        // the board for the new round is ready, so its marks and geometry change together.
+        if let Some((_, Some(p))) = self.route_job(cx) {
+            if p.metrics.place.is_some() {
+                if self.st.skipped_place.as_ref().is_some_and(|(proposal, board)|
+                    proposal.as_ptr() == Arc::as_ptr(&p) && board.as_ptr() == Arc::as_ptr(&draw.board))
+                {
+                    return;
+                }
+                let snap = &cx.get_global::<ElecLive>().snap;
+                let is_drawn = |d: &Design| d.unit(unit).and_then(|u| u.board.as_ref()).is_some_and(|b| Arc::ptr_eq(b, &draw.board));
+                if !is_drawn(&snap.design) && !snap.preview.as_ref().is_some_and(|d| is_drawn(d)) {
+                    self.st.skipped_place = Some((Arc::downgrade(&p), Arc::downgrade(&draw.board)));
+                    return;
+                }
+            }
+        }
+        self.st.skipped_place = None;
         // While a gesture lands only the picture that ends the landing is taken: nothing on screen
         // goes back to the committed state for the evaluation of a commit the host cannot carry.
         if self.st.drawn.is_some() && !self.takes_picture(cx, &draw.board) {
@@ -1402,6 +1532,13 @@ impl BoardPane {
         self.st.rats.sync(conn.as_ref(), shown.as_ref(), &held, &at, &t.stroke);
         let rats = BoardUniforms { thin_alpha: 1.0, ..*base };
         self.st.rats.draw(cx, &mut self.draw_stroke.draw_vars, &rats, theme.rats, by, &t.stroke);
+        if let Some(lines) = self.st.place_preview.as_mut().and_then(|p| p.lines.as_mut()) {
+            let stroke = &mut self.draw_stroke.draw_vars;
+            let mut ink = [0.0; 4];
+            stroke.get_uniform(cx, live_id!(fresh_ink), &mut ink);
+            let u = BoardUniforms { cam: base.cam, clip: base.clip, thin_alpha: 1.0, layer_ink: ink, ..BoardUniforms::default() };
+            lines.draw(cx, stroke, &BoardTextures::default(), &u);
+        }
         let cam = self.pane.cam;
         let visible: Vec<LayerId> = self.st.layers.iter().map(|s| s.layer).filter(|l| self.layer_shown(*l)).collect();
         let shown = |l: LayerId| visible.contains(&l);
@@ -2139,7 +2276,7 @@ impl BoardPane {
         }
         let ready = hold.landing.as_ref().is_some_and(|l| !l.sent) && routing.commit_ready();
         if let Some((count, rows)) = dims {
-            self.st.dims.get_or_insert_with(ItemStates::new).write(count, rows);
+            self.st.set_ordinary_rows(count, rows);
             self.redraw(cx);
         }
         match chip {
@@ -2262,8 +2399,7 @@ impl BoardPane {
         log!("fab.board: holding {item:?}: {} instances in {:.2} ms", held.instances, held.build_ms);
         self.st.held = Some(held);
         self.st.marked.clear();
-        let dims = self.st.dims.get_or_insert_with(ItemStates::new);
-        dims.write(board.next_item as usize, vec![(item.0, [1.0, 0.0, 0.0, 0.0])]);
+        self.st.set_ordinary_rows(board.next_item as usize, vec![(item.0, [1.0, 0.0, 0.0, 0.0])]);
         let routing = if cx.has_global::<ElecLive>() { Routing::hold(&board, unit, item, origin) } else { None };
         self.st.drag = Some(Drag::Hold(Hold {
             unit, item, from, origin, by: P::new(0, 0), previewed: false, tag: None, board, landing: None, routing, seen: None,
@@ -2422,20 +2558,19 @@ impl BoardPane {
     /// preview's new tracks, vias or part); `None` while the committed board is shown. Ids are
     /// never reused, so this one comparison finds every new item.
     fn fresh_from(&self, cx: &mut Cx) -> Option<u32> {
-        let draw = BoardDraws::current(cx, self.st.unit?)?;
+        let draw = self.st.drawn.as_ref()?;
         let design = self.design(cx)?;
         let committed = design.unit(draw.unit)?.board.as_ref()?;
         (draw.board.next_item > committed.next_item).then_some(committed.next_item)
     }
 
-    /// The route job on this pane's board, and whether the shown picture is its running partial
-    /// (its new copper then draws pending).
-    fn route_job(&self, cx: &Cx) -> Option<(Arc<RouteJobState>, bool)> {
+    /// The job on this pane's board and the snapshot proposal that belongs to that running job.
+    fn route_job(&self, cx: &Cx) -> Option<(Arc<RouteJobState>, Option<Arc<RouteProposal>>)> {
         let unit = self.st.unit?;
         let live = cx.get_global_ref::<ElecLive>()?;
         let job = live.snap.job.clone().filter(|job| job.status.unit == unit)?;
-        let partial = job.end.is_none()
-            && live.snap.proposal.as_ref().is_some_and(|p| matches!(p.source, ProposalSource::Job { job: id, .. } if id == job.status.job));
+        let partial = live.snap.proposal.as_ref().filter(|p| job.end.is_none() && p.unit == unit
+            && matches!(p.source, ProposalSource::Job { job: id, .. } if id == job.status.job)).cloned();
         Some((job, partial))
     }
 
@@ -2935,8 +3070,21 @@ impl BoardPane {
         // job's partial is steady instead (faint, bright edges): a long job draws only on change.
         // Drawn copper whose newest sample waits for its answer shows its old head the same way
         // until the answer is in; a wait still under `STALE_SECONDS` asks for the frame it ends in.
-        let fresh = self.fresh_from(cx).filter(|first| *first < (1 << 24));
+        let mut fresh = self.fresh_from(cx).filter(|first| *first < (1 << 24));
         let job = self.route_job(cx);
+        let place = job.as_ref().and_then(|(job, partial)| {
+            partial.as_ref().filter(|p| p.metrics.place.is_some()).map(|p| (job.status.job, p))
+        });
+        if place.is_some() || self.st.place_preview.is_some() {
+            if let Some(board) = self.st.drawn.as_ref().map(|draw| draw.board.clone()) {
+                let snap = cx.get_global_ref::<ElecLive>().map(|live| live.snap.clone());
+                let source = place.zip(snap.as_deref()).map(|((job, p), snap)| (job, p, snap));
+                if let Some(mut texture) = self.st.sync_place(&board, source, || BoardDraws::templates(cx).map(|t| t.stroke)) {
+                    texture.release(cx);
+                }
+                fresh = self.st.place_fresh_from(fresh);
+            }
+        }
         let waiting = self.st.drag.as_ref().and_then(|drag| match drag {
             Drag::Route(route) if route.landing.is_none() && route.routing.stale() => route.sent.front().map(|(_, since)| *since),
             _ => None,
@@ -2945,7 +3093,7 @@ impl BoardPane {
         if waiting.is_some() && !stale && !cx.next_frame_is_pending(self.st.next_frame) {
             self.st.next_frame = cx.new_next_frame();
         }
-        let pending = fresh.is_some() && (stale || job.as_ref().is_some_and(|(_, partial)| *partial));
+        let pending = fresh.is_some() && (stale || job.as_ref().is_some_and(|(_, partial)| partial.is_some()));
         if fresh.is_some() && !pending && !cx.next_frame_is_pending(self.st.next_frame) {
             self.st.next_frame = cx.new_next_frame();
         }
@@ -3494,6 +3642,88 @@ mod tests {
             awaiting: Arc::new(vec![]), cases: Arc::default(), checking: vec![], last_refusal: None, stale: StageFlags::default(), head: String::new(),
             source_map: None, docs: None, catalog: None,
         }
+    }
+
+    #[test]
+    fn place_preview_follows_the_drawn_round_and_restores_pane_rows() {
+        use super::{rats, BoardOp, Field, Item, JobId, PaneState, ProposalSource, RouteProposal, StrokeTemplate};
+        use fab_elec_core::{Angle, CompId, ItemId};
+        use fab_elec_parts::FpTextKind;
+
+        let mut snap = snapshot(Arc::new(fab_elec_fixtures::ledctl()));
+        let unit = snap.design.units.iter().position(|u| u.board.is_some()).unwrap();
+        let base = snap.design.units[unit].board.clone().unwrap();
+        let (a, b, label) = (&base.placed[0], &base.placed[1], &base.placed[2]);
+        let to = a.at.add(P::mm(2.0, 1.0));
+        let job = JobId(1);
+        let round = |step, ops: Vec<BoardOp>| {
+            let mut board = (*base).clone();
+            board.apply_all(&ops).unwrap();
+            let proposal = Arc::new(RouteProposal {
+                id: Default::default(), source: ProposalSource::Job { job, step }, unit: board.unit,
+                base_generation: base.generation, base_hash: Default::default(), ops, checked: None,
+                metrics: fab_elec_route::RouteMetrics { place: Some(Default::default()), ..Default::default() },
+                verified: true, collisions: vec![], open: vec![], head: None, solve_us: 0, last: false, label: String::new(),
+            });
+            (proposal, Arc::new(board))
+        };
+        let label_pose = fab_elec_board::LabelPose { at: P::mm(2.0, 3.0), rot: Angle::QUARTER, pinned: false };
+        let (first, shown) = round(0, vec![
+            BoardOp::SetField { item: a.id, field: Field::At(to) },
+            BoardOp::SetField { item: a.id, field: Field::Rot(a.rot.add(Angle::QUARTER)) },
+            BoardOp::SetField { item: a.id, field: Field::Side(a.side.flipped()) },
+            BoardOp::SetField { item: b.id, field: Field::Rot(b.rot.add(Angle::QUARTER)) },
+            BoardOp::SetField { item: label.id, field: Field::Label(FpTextKind::Reference, Some(label_pose)) },
+        ]);
+        let preview = |board| {
+            let mut d = (*snap.design).clone();
+            d.units[unit].board = Some(board);
+            Arc::new(d)
+        };
+        let template = || Some(StrokeTemplate::packed());
+        let cached = || panic!("an unchanged or unmatched picture must reuse its lines");
+        let mut pane = PaneState::default();
+        snap.preview = Some(preview(shown.clone()));
+        pane.sync_place(&base, Some((job, &first, &snap)), cached);
+        assert!(pane.dims.is_none(), "the committed picture waiting for the first round stays settled");
+        pane.sync_place(&shown, Some((job, &first, &snap)), template);
+        assert_eq!(base.next_item, shown.next_item, "the first round only edits existing ids");
+        assert_eq!(pane.place_fresh_from(None), Some(1 << 24), "a moved-only round enables the pending shader");
+        let rows = pane.dims.as_ref().unwrap();
+        assert_eq!(rows.row(a.id.ix())[2], 1.0, "a translated placement is pending");
+        assert_eq!(rows.row(b.id.ix())[2], 1.0, "a rotation about an unchanged origin is pending");
+        assert_eq!(rows.row(label.id.ix())[2], 0.0, "a label edit doesn't ghost the placement");
+        let lines = pane.place_preview.as_ref().unwrap().lines.as_ref().unwrap().publication();
+        let mut expected = Vec::new();
+        rats::append_line(&mut expected, a.at, to, &StrokeTemplate::packed());
+        assert_eq!(lines.segments()[0].data(), expected, "one hairline, from the committed to the shown origin");
+        pane.sync_place(&shown, Some((job, &first, &snap)), cached);
+
+        let mut brought = a.clone();
+        brought.id = ItemId(base.next_item);
+        brought.comp = CompId(base.placed.iter().map(|p| p.comp.0).max().unwrap() + 1);
+        let (next, new_board) = round(1, vec![
+            BoardOp::Add(Item::Placed(brought)),
+            BoardOp::SetField { item: label.id, field: Field::Side(label.side.flipped()) },
+        ]);
+        snap.preview = Some(preview(new_board.clone()));
+        pane.sync_place(&shown, Some((job, &next, &snap)), cached);
+        assert_eq!(pane.dims.as_ref().unwrap().row(a.id.ix())[2], 1.0, "the old visible round keeps its marks");
+        pane.sync_place(&new_board, Some((job, &next, &snap)), template);
+        let rows = pane.dims.as_ref().unwrap();
+        assert_eq!(rows.row(a.id.ix())[2], 0.0, "replacement clears old marks");
+        assert_eq!(rows.row(label.id.ix())[2], 1.0, "the replacement marks a flip in place");
+        assert_eq!(rows.row(base.next_item as usize)[2], 0.0, "a brought part uses only the fresh-id threshold");
+        assert_eq!(pane.place_fresh_from(Some(base.next_item)), Some(base.next_item), "brought parts retain their threshold");
+        assert!(pane.place_preview.as_ref().unwrap().lines.is_none(), "a flip in place and a brought part get no line");
+        assert!(pane.sync_place(&new_board, None, cached).is_some() && pane.dims.is_none(), "removal restores an absent binding");
+        assert!(pane.place_fresh_from(None).is_none(), "ending the job disables the moved-only treatment");
+
+        pane.set_ordinary_rows(new_board.next_item as usize, vec![(label.id.0, [1.0, 1.0, 0.0, 0.0])]);
+        pane.sync_place(&new_board, Some((job, &next, &snap)), template);
+        assert_eq!(pane.dims.as_ref().unwrap().row(label.id.ix()), [1.0, 1.0, 1.0, 0.0], "dimming and emphasis coexist with the move");
+        pane.sync_place(&new_board, None, cached);
+        assert_eq!(pane.dims.as_ref().unwrap().row(label.id.ix()), [1.0, 1.0, 0.0, 0.0], "ending the job preserves ordinary rows");
     }
 
     #[test]

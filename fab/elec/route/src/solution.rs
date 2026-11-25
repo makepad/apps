@@ -170,6 +170,8 @@ pub struct RouteMetrics {
     pub kept: Vec<Kept>,
     /// A place job's proposal: how its parts went on. `None` for routing.
     pub place: Option<PlaceMetrics>,
+    /// A length-tuning job's whole-net measurement or its refusal.
+    pub tune: Option<Result<crate::meander::Report, String>>,
 }
 
 /// A place job's proposal metrics (`elec.place`). Lengths in nm.
@@ -245,7 +247,7 @@ canon_struct!(HandCopper { comp, tracks, vias });
 impl fab_elec_core::canon::Canon for RouteMetrics {
     fn canon(&self, w: &mut fab_elec_core::canon::Writer) {
         let RouteMetrics {
-            nets_routed, nets_open, length, vias, bends, turning, min_margin, acute, new_violations, work, kept, place,
+            nets_routed, nets_open, length, vias, bends, turning, min_margin, acute, new_violations, work, kept, place, tune,
         } = self;
         nets_routed.canon(w);
         nets_open.canon(w);
@@ -264,6 +266,11 @@ impl fab_elec_core::canon::Canon for RouteMetrics {
         if let Some(place) = place {
             w.tag(2);
             place.canon(w);
+        }
+        match tune {
+            Some(Ok(report)) => { w.tag(3); report.canon(w); }
+            Some(Err(reason)) => { w.tag(4); reason.canon(w); }
+            None => {}
         }
     }
 }

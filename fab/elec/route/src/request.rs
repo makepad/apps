@@ -155,6 +155,15 @@ pub struct PlanReport {
 }
 fab_elec_core::canon_struct!(PlanReport { calls, replaces, made_pipes, refused_pipes, note });
 
+/// One net-length edit on the committed route base.
+#[derive(Clone, PartialEq, Debug)]
+pub struct TuneJob {
+    pub job: JobId,
+    pub unit: BoardId,
+    pub tune: crate::meander::Tune,
+    pub circuit: Arc<Circuit>,
+}
+
 /// `elec.place`.
 #[derive(Clone, PartialEq, Debug)]
 pub struct PlaceJob {
@@ -196,6 +205,7 @@ pub enum RouteRequest {
     Route(RouteJob),
     Restyle(RestyleJob),
     Place(PlaceJob),
+    Tune(TuneJob),
     /// `elec.route.explain`.
     Explain { unit: BoardId, net: NetId },
     /// Stop a job at its next transaction boundary; its last proposal is legal.

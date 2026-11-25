@@ -291,6 +291,7 @@ impl RouteWorker {
                 Work::Request(RouteRequest::Restyle(job)) => {
                     self.unavailable(job.job, job.unit, "not available yet");
                 }
+                Work::Request(RouteRequest::Tune(job)) => self.tune(job),
                 Work::Request(RouteRequest::Place(job)) => self.place(job),
             }
         }
@@ -462,6 +463,36 @@ impl RouteWorker {
             }
             let removed = jobs.lock().unwrap_or_else(|e| e.into_inner()).remove(&job.job);
             drop(removed);
+        }));
+    }
+
+    fn tune(&self, job: crate::request::TuneJob) {
+        let Some(unit) = self.units.get(&job.unit) else {
+            self.unavailable(job.job, job.unit, "no committed board for this unit");
+            return;
+        };
+        let publisher = self.publisher.clone();
+        let emit: Emit = Arc::new(move |p| publisher.publish(RouteEvent::Proposal(p)));
+        let output = unit.output(job.job, self.next_proposal.clone(), emit);
+        let world = unit.world.clone();
+        self.spawn.spawn(Box::new(move || {
+            let base = &output.base;
+            let id = ProposalId(output.next_proposal.fetch_add(1, Ordering::Relaxed));
+            let mut proposal = no_proposal(id, job.job, base.unit, (base.board.generation, base.hash), "Tune net".into());
+            let request = crate::meander::Request { tune: &job.tune, circuit: &job.circuit, connectivity: &base.conn };
+            let result = crate::meander::plan(&base.board, &base.rules, &crate::world::World::new(&world), request);
+            drop(world);
+            proposal.metrics.tune = Some(match result {
+                Ok(plan) => {
+                    proposal.label = format!("Tune {}", base.board.nets[job.tune.net.ix()].name);
+                    proposal.ops = plan.ops;
+                    output.check_into(&mut proposal, |v| !matches!(v.kind, CheckKind::Skew | CheckKind::Length));
+                    if proposal.verified { Ok(plan.report) }
+                    else { Err(format!("{}: the proposed folds failed board verification", proposal.label)) }
+                }
+                Err(reason) => Err(reason),
+            });
+            (output.emit)(proposal);
         }));
     }
 

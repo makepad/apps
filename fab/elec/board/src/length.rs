@@ -2,7 +2,7 @@
 
 use crate::{Anchor, Board, Connectivity, ItemKind, StackKind, Stackup};
 use std::collections::{HashMap, HashSet};
-use fab_elec_core::{canon_struct, LayerId, LayerSet, NetId, Nm, P};
+use fab_elec_core::{canon_struct, ItemId, LayerId, LayerSet, NetId, Nm, Path, P};
 
 /// A group of nets whose routed lengths must be within `tol` of the longest.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,10 +98,16 @@ pub struct Comparison {
 
 /// Measure each requested or matched net once. A board without either skips the track pass.
 pub fn net_lengths(board: &Board, conn: &Connectivity, requested: &[NetId]) -> HashMap<NetId, NetLength> {
-    measure(board, conn, requested).0
+    measure(board, conn, requested, None).0
 }
 
-fn measure(board: &Board, conn: &Connectivity, requested: &[NetId]) -> (HashMap<NetId, NetLength>, Measurement) {
+/// Measure the proposed path with the track's existing anchors and layer. Round once, alongside
+/// the net's other copper and barrels, exactly as the committed read will.
+pub fn with_path(board: &Board, conn: &Connectivity, track: &crate::Track, path: &Path) -> NetLength {
+    measure(board, conn, &[track.net], Some((track.id, path))).0[&track.net]
+}
+
+fn measure(board: &Board, conn: &Connectivity, requested: &[NetId], replacement: Option<(ItemId, &Path)>) -> (HashMap<NetId, NetLength>, Measurement) {
     #[derive(Default)]
     struct Sum {
         tracks: f64,
@@ -109,7 +115,7 @@ fn measure(board: &Board, conn: &Connectivity, requested: &[NetId]) -> (HashMap<
         missing_barrel: bool,
         at: Option<P>,
     }
-    let mut sums: HashMap<_, _> = board.length_matches.iter().flat_map(|m| &m.nets)
+    let mut sums: HashMap<_, _> = board.length_matches.iter().filter(|_| replacement.is_none()).flat_map(|m| &m.nets)
         .chain(requested).map(|&n| (n, Sum::default())).collect();
     let depths = CopperDepths::new(&board.stackup);
     let mut measurement = depths.measurement;
@@ -118,7 +124,7 @@ fn measure(board: &Board, conn: &Connectivity, requested: &[NetId]) -> (HashMap<
     for track in &board.tracks {
         let Some(sum) = sums.get_mut(&track.net) else { continue };
         sum.at.get_or_insert(track.path.start);
-        sum.tracks += track.path.length();
+        sum.tracks += replacement.filter(|(id, _)| *id == track.id).map_or(&track.path, |(_, p)| p).length();
         if depths.measurement == Measurement::WithBarrels {
             for anchor in track.ends {
                 if let Anchor::Via(id) = anchor {
@@ -168,7 +174,7 @@ pub struct LengthReadout {
 
 impl LengthReadout {
     pub fn new(board: &Board, circuit: &fab_elec_circuit::Circuit, conn: &Connectivity, requested: &[NetId]) -> Self {
-        let (lengths, measurement) = measure(board, conn, requested);
+        let (lengths, measurement) = measure(board, conn, requested, None);
         let mut counts = HashMap::new();
         if !lengths.is_empty() {
             for comp in &circuit.comps {

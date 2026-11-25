@@ -41,6 +41,7 @@ pub mod embed;
 pub mod gesture;
 pub mod grid;
 pub mod head;
+pub mod meander;
 pub mod organic;
 pub mod place;
 pub mod problem;

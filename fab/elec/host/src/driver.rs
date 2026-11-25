@@ -453,11 +453,19 @@ impl<X: Send + 'static> Driver<X> {
                 let seq = self.next_seq();
                 let running = self.router.as_mut().and_then(|router| router.job.as_mut())
                     .expect("the answer matches the running job");
-                self.mailbox.preview(job_sample(answer, running.by, seq).expect("a job answer"));
+                let refusal = answer.metrics.tune.as_ref().and_then(|result| result.as_ref().err()).cloned();
+                if refusal.is_some() {
+                    self.mailbox.retire_answer(answer);
+                } else {
+                    self.mailbox.preview(job_sample(answer, running.by, seq).expect("a job answer"));
+                }
                 running.seq = Some(seq);
                 if last {
                     self.job_metrics = metrics;
-                    self.mailbox.push(Cmd::CommitPreview { seq, tag: running.tag });
+                    self.mailbox.push(match refusal {
+                        Some(reason) => Cmd::RefusePreview { seq, tag: running.tag, reason },
+                        None => Cmd::CommitPreview { seq, tag: running.tag },
+                    });
                     running.ended = true;
                     let state = self.job_state.as_ref().expect("a running job has status");
                     self.job_state = Some(Arc::new(RouteJobState { end: Some(JobEnd::Finished), open, ..(**state).clone() }));
@@ -584,6 +592,7 @@ impl<X: Send + 'static> Driver<X> {
                         self.job_metrics = None;
                         // A place job's line counts parts from its first moment; its scope names them.
                         let (phase, scope, method) = match &job {
+                            Job::Tune(job) => (JobPhase::Nets, RouteScope::Nets(vec![job.tune.net]), Method::default()),
                             Job::Route(job) => (JobPhase::Nets, job.scope.clone(), job.method),
                             Job::Place(job) => (JobPhase::Seed { round: 0 }, RouteScope::Parts(job.scope.clone()), Method::default()),
                         };
@@ -1289,6 +1298,125 @@ mod tests {
         driver.kick();
         finish(driver, cx);
         driver.drain(cx, &mut |_, _, _| false);
+    }
+
+    #[test]
+    fn catalog_tune_commits_the_meander_and_junction_and_undo_restores_both() {
+        use fab_elec_circuit::CheckKind;
+
+        const ATTACHED: &str = r#"track( "P", // the hand-drawn continuation
+  "F.Cu",  0.20mm, [[7mm 19mm], [7mm 25mm], "b:1"] )"#;
+        let pcb = format!(
+            r#"board("tune")
+outline([[[0mm 0mm] [40mm 0mm] [40mm 30mm] [0mm 30mm] [0mm 0mm]]])
+place("a", [10mm 5mm])
+place("b", [10mm 25mm])
+track("P", "F.Cu", 0.2mm, ["a:1", [7mm 5mm], [7mm 19mm]])
+{ATTACHED}
+track("N", "F.Cu", 0.2mm, ["a:2", [13mm 5mm], [13mm 10mm], [16mm 13mm], [16mm 17mm], [13mm 20mm], [13mm 25mm], "b:2"])
+"#
+        );
+        let mut sources = fab_elec_lang::Sources::new();
+        sources
+            .add(
+                "tune.ckt.splash",
+                r#"use mod.elec.*
+let e = mod.elec
+let p = e.net({name: "P"})
+let n = e.net({name: "N"})
+let x = e.net({name: "X"})
+let q = e.net({name: "Q"})
+let loose = e.net({name: "LOOSE"})
+let a = e.r(1kohm, p, n)
+let b = e.r(1kohm, p, n)
+let c = e.r(1kohm, q, x)
+let d = e.r(1kohm, q, x)
+let f = e.r(1kohm, q, x)
+e.match_length([p,n], {tol: 0.01mm})
+e.match_length([n,x], {tol: 0.02mm})
+"#,
+            )
+            .unwrap();
+        let doc = sources.add("tune.pcb.splash", pcb.clone()).unwrap();
+        let evaluated = fab_elec_lang::evaluate(&sources, &fab_elec_lang::std_libs()).unwrap();
+        let (design, docs) = crate::Docs::from_evaluated(sources, evaluated);
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (steps, logged) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let mut driver = Driver::<()>::new(&mut cx, steps.clone(), logged.clone());
+        driver.load(&mut cx, None, move |_| {
+            Engine::new(design, Arc::new(Factories::new()), steps, logged, "tune".into())
+                .with_docs(docs)
+                .with_app_tools()
+        });
+        finish(&mut driver, &mut cx);
+        let (woke, wakes) = mpsc::channel();
+        let (handle, inbox) = route_channel(move || {
+            let _ = woke.send(());
+        });
+        let thread = std::thread::spawn(move || RouteWorker::new(inbox, Arc::new(OwnThreads)).run());
+        driver.router = Some(Router::new(handle));
+        let before = driver.snap().unwrap().clone();
+        let findings =
+            |snap: &DesignSnapshot| snap.violations.value.iter().filter(|v| v.kind == CheckKind::Length).count();
+        assert_eq!(findings(&before), 1);
+        let invoke = |driver: &mut Driver<()>, cx: &mut Cx, net: &str, fields: &[(&str, &str)]| {
+            let (reply, recv) = mpsc::channel();
+            let mut args = vec![("net".into(), net.to_owned())];
+            args.extend(fields.iter().map(|&(k, v)| (k.into(), v.into())));
+            driver.invoke("elec.net.tune".into(), args, false, By::Ai { turn: 1, call: 1 }, reply);
+            finish(driver, cx);
+            let mut answer = None;
+            show(driver, cx, &wakes, |_, _| {
+                answer = recv.try_recv().ok();
+                answer.is_some()
+            });
+            answer.unwrap()
+        };
+        for (net, fields, reason) in [
+            ("LOOSE", &[][..], "no length match"),
+            ("N", &[][..], "P, N / N, X"),
+            ("Q", &[("target", "60")][..], "branched"),
+            ("P", &[("target", "1mm")][..], "already at or above"),
+        ] {
+            let Outcome::Refused(r) = invoke(&mut driver, &mut cx, net, fields) else {
+                panic!("{net} should be refused")
+            };
+            assert!(r.text.contains(reason), "{}", r.text);
+            assert!(driver.undo_step().is_none());
+        }
+        let Outcome::Done { notes, .. } =
+            invoke(&mut driver, &mut cx, "P", &[("at", "[7mm 12mm]"), ("amplitude", "1")])
+        else {
+            panic!("expected a tune commit")
+        };
+        let snap = driver.snap().unwrap();
+        let board = snap.design.units[0].board.as_ref().unwrap();
+        let original = before.design.units[0].board.as_ref().unwrap();
+        let p = board.net("P").unwrap();
+        let n = board.net("N").unwrap();
+        let read = fab_elec_board::length::net_lengths(board, &snap.of(&snap.conn, board.unit).unwrap().value, &[p, n]);
+        assert!((read[&p].nm - read[&n].nm).abs() <= i64::from(mm(0.01)));
+        assert_eq!(findings(snap), 0);
+        assert!(notes.contains(&("reached".into(), format!("{:.6}", read[&p].nm as f64 / 1e6))));
+        assert_ne!(board.tracks[1].ends[0], original.tracks[1].ends[0]);
+        assert_eq!(board.anchor_pos(board.tracks[1].ends[0]), Some(P::mm(7., 19.)));
+        let text = |snap: &DesignSnapshot| {
+            snap.docs.as_ref().unwrap().texts.iter().find(|d| d.doc == doc).unwrap().text.clone()
+        };
+        let saved = text(snap);
+        assert_eq!(saved.matches("track(").count(), 3);
+        assert!(saved.contains(ATTACHED));
+        let reloaded = fab_elec_lang::board_doc::lower(doc, &saved, &snap.design.units[0].circuit, None).unwrap();
+        assert_eq!(reloaded.board.tracks, board.tracks);
+        driver.undo();
+        settle(&mut driver, &mut cx);
+        let undone = driver.snap().unwrap();
+        assert_eq!(undone.design.units[0].board.as_ref().unwrap().tracks, original.tracks);
+        assert_eq!(text(undone).as_ref(), pcb);
+        assert_eq!(findings(undone), 1);
+        assert!(driver.undo_step().is_none());
+        drop(driver);
+        thread.join().unwrap();
     }
 
     fn route_answer(source: ProposalSource, base_hash: ContentHash, ops: Vec<BoardOp>) -> RouteProposal {

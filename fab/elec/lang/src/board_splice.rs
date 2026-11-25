@@ -292,6 +292,7 @@ pub fn splice_board(sources: &Sources, map: &SourceMap, before: &Board, circuit:
             }
         }
     }
+    let old_names = names.clone();
     let mut bindings = Vec::new();
     let mut next_name = 0;
     for tuning in after.tunings.iter().filter(|t| touched.contains(&t.id) && t.origin.has_statement()) {
@@ -324,6 +325,11 @@ pub fn splice_board(sources: &Sources, map: &SourceMap, before: &Board, circuit:
             if authored_after(id) && !reinserted.contains(&id) {
                 let statement = board_doc::item_statement(&after, circuit, id, &names)
                     .ok_or_else(|| error("a changed board statement is missing".into()))?;
+                // Some model changes, such as a junction's segment index, have no written field.
+                // Compare both model renderings so the person's original spelling survives.
+                if board_doc::item_statement(before, circuit, id, &old_names).as_ref() == Some(&statement) {
+                    continue;
+                }
                 if let Some(patch) = replacement(text, span, statement, Some(sel)) { patches.push(patch); }
             } else {
                 patches.push(deletion(text, span));

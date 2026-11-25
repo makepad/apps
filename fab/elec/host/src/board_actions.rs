@@ -76,6 +76,73 @@ const PLACE: ActionDef = ActionDef {
     ],
 };
 
+pub(crate) const TUNE: ActionDef = ActionDef {
+    name: "elec.net.tune", label: "Tune net length", group: "Board", risk: Risk::Edit, keys: "",
+    help: "Lengthen one track span with clearance-checked 45-degree folds. The worker measures the whole net including via barrels and commits what fits in one undo step.",
+    returns: "seq: int  the step it committed
+label: text  its name in the undo history
+reached: num  resulting whole-net length in mm
+target: num  requested whole-net length in mm
+short_by: num  length still missing in mm
+uncoupled_added: num  additional uncoupled length in mm, for a pair leg",
+    inputs: &[], fields: &[UNIT,
+        FieldDef { name: "net", kind: FieldKind::Text, required: true, default: "", help: "Net to lengthen." },
+        FieldDef { name: "target", kind: FieldKind::Text, required: false, default: "", help: "Length in mm, or mate for a declared pair. Omit for the longest member of the net's single length match." },
+        FieldDef { name: "at", kind: FieldKind::Point, required: false, default: "", help: "Board point [x y] in mm to select a nearby span. Omit for the longest available straight span." },
+        FieldDef { name: "side", kind: FieldKind::Choice(&["left", "right", "both"]), required: false, default: "", help: "Side relative to the track direction. Defaults to alternating, or away from the mate on a pair." },
+        FieldDef { name: "amplitude", kind: FieldKind::Num { unit: "mm" }, required: false, default: "", help: "Maximum excursion from the chord in mm." },
+        FieldDef { name: "pitch", kind: FieldKind::Num { unit: "mm" }, required: false, default: "", help: "Spacing of parallel fold legs in mm. Defaults to four track widths and respects clearance." },
+    ],
+};
+
+pub(crate) fn tune(design: &Design, _: Option<&Docs>, tool: &str, args: &Args) -> Result<Plan, Diag> {
+    use fab_elec_route::meander::{Side, Span, Target, Tune};
+    check_tool(tool, &TUNE, args)?;
+    let unit = board_unit(design, "unit", arg(args, "unit"))?;
+    let name = arg(args, "net").expect("required field checked");
+    let net = unit
+        .board
+        .as_ref()
+        .and_then(|b| b.net(name))
+        .ok_or_else(|| error("net", format!("{} has no net {name}", unit.name)))?;
+    let length = |field, value: &str, max: i64| -> Result<i64, Diag> {
+        let mm = value.trim().strip_suffix("mm").unwrap_or(value.trim()).trim_end().parse::<f64>().ok();
+        mm.map(|n| (n * 1e6).round())
+            .filter(|n| *n >= 1. && *n <= max as f64)
+            .map(|n| n as i64)
+            .ok_or_else(|| error(field, "expected a positive length in mm"))
+    };
+    let dimension =
+        |field| arg(args, field).map(|s| length(field, s, i64::from(i32::MAX)).map(|n| n as i32)).transpose();
+    let target = match arg(args, "target") {
+        None => Target::Match,
+        Some("mate" | "@mate") => Target::Mate,
+        Some(s) => Target::Length(length("target", s, i64::MAX)?),
+    };
+    let span = arg(args, "at")
+        .map(|text| {
+            fab_elec_lang::board_doc::read_point_mm(text)
+                .map(Span::Nearest)
+                .ok_or_else(|| error("at", "expected a board point, as [12mm 30mm]"))
+        })
+        .transpose()?
+        .unwrap_or(Span::Longest);
+    let side = arg(args, "side")
+        .map(|s| match s.trim_start_matches('@') {
+            "left" => Ok(Side::Left),
+            "right" => Ok(Side::Right),
+            "both" => Ok(Side::Both),
+            _ => Err(error("side", "expected left, right or both")),
+        })
+        .transpose()?;
+    Ok(Plan::Job(Job::Tune(fab_elec_route::request::TuneJob {
+        job: JobId(0),
+        unit: unit.id,
+        circuit: unit.circuit.clone(),
+        tune: Tune { net, target, span, side, amplitude: dimension("amplitude")?, pitch: dimension("pitch")? },
+    })))
+}
+
 pub(crate) const NET_LENGTH: ActionDef = ActionDef {
     name: "elec.net.length", label: "Net lengths", group: "Board", risk: Risk::Read, keys: "",
     help: "Routed track length plus via barrels between anchored copper layers. A span without layer thickness is omitted and reported as “vias not counted: no stackup”. Read every net in a length match, or name nets to measure. A match is checked only when every member is fully routed.",
@@ -295,7 +362,7 @@ pub(crate) fn board_shape(design: &Design, _: Option<&Docs>, tool: &str, args: &
     Ok(Plan::Edit(fab_elec_design::Resolved { ops: edit.ops, label: edit.label, place: Vec::new() }))
 }
 
-pub(crate) static ACTIONS: &[ActionDef] = &[ROTATE, FLIP, ALIGN, DISTRIBUTE, PLACE, NET_LENGTH, STITCH, OUTLINE, KEEPOUT, CUTOUT];
+pub(crate) static ACTIONS: &[ActionDef] = &[ROTATE, FLIP, ALIGN, DISTRIBUTE, PLACE, NET_LENGTH, TUNE, STITCH, OUTLINE, KEEPOUT, CUTOUT];
 
 fn parts<'a>(design: &'a Design, tool: &str, action: &ActionDef, args: &Args) -> Result<(&'a Unit, Vec<CompId>), Diag> {
     check_tool(tool, action, args)?;

@@ -530,12 +530,20 @@ fn sharp_notes(sample: &Sample) -> Option<(BoardId, Vec<Violation>)> {
     Some((unit, notes))
 }
 
-/// A place job's answer fields (Splash values) from its proposal's metrics: the parts placed, those
+/// A tune job's length report or a place job's fields (Splash values) from its proposal: the parts placed, those
 /// without room by reference, the wirelength and demand overflow in mm, the demand rounds kept,
 /// the tracks and vias it took off, and of those the hand-drawn ones by part. `None` for any other
 /// sample. O(parts without room + parts with hand-drawn copper taken off).
-fn place_notes(design: &Design, sample: &Sample) -> Option<Vec<(String, String)>> {
+fn job_notes(design: &Design, sample: &Sample) -> Option<Vec<(String, String)>> {
     let proposal = sample.proposal.as_ref()?;
+    if let Some(Ok(tune)) = &proposal.metrics.tune {
+        let mut notes = Vec::new();
+        for (field, nm) in [("reached", Some(tune.reached)), ("target", Some(tune.target)),
+                ("short_by", Some(tune.short_by)), ("uncoupled_added", tune.uncoupled_added)] {
+            if let Some(nm) = nm { notes.push((field.into(), format!("{:.6}", nm as f64 / 1e6))); }
+        }
+        return Some(notes);
+    }
     let place = proposal.metrics.place.as_ref()?;
     let mm = |nm: i64| format!("{:.3}", nm as f64 / 1e6);
     let circuit = design.unit(proposal.unit).map(|unit| unit.circuit.clone());
@@ -772,6 +780,7 @@ impl Engine {
             .with_resolver(crate::board_actions::KEEPOUT.name, crate::board_actions::board_shape)
             .with_resolver(crate::board_actions::CUTOUT.name, crate::board_actions::board_shape)
             .with_results_resolver(&crate::board_actions::STITCH, crate::board_actions::stitch)
+            .with_resolver(crate::board_actions::TUNE.name, crate::board_actions::tune)
             .with_resolver("elec.place", crate::board_actions::place)
             .with_resolver("elec.part.body.set", crate::model_actions::body_set)
             .register("elec.factory.set", ActionResolver::WithProfiles(crate::edit_actions::factory_set))
@@ -1278,8 +1287,8 @@ impl Engine {
                         if let Some(notes) = sharp_notes(sample) {
                             engine.commit_notes.insert(sample.tag, notes);
                         }
-                        // A place job's answer says how its parts went on.
-                        if let (Some(notes), Some(&(ticket, _))) = (place_notes(&engine.design, sample), engine.preview_tickets.get(&sample.tag)) {
+                        // Return the worker's measurements with the ticket that commits this offer.
+                        if let (Some(notes), Some(&(ticket, _))) = (job_notes(&engine.design, sample), engine.preview_tickets.get(&sample.tag)) {
                             engine.answer_notes.entry(ticket).or_default().extend(notes);
                         }
                     };

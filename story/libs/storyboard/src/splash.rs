@@ -1,0 +1,732 @@
+//! The Splash a board is written in, read with every byte range kept, so a
+//! change rewrites only the bytes it changes (comments, order and spacing
+//! of everything else survive), plus the literals the writers emit.
+//!
+//! A board is plain Splash data: `use` lines, `let name = Type{…}`
+//! statements and one final `Storyboard{…}`. Values are numbers, strings,
+//! `@tags`, `#colours`, `true`/`false`/`nil`, arrays, objects (typed or
+//! not), calls such as `asset("…", "…")`, and bare names that refer to an
+//! earlier `let`. Entries are separated by spaces, new lines or commas;
+//! `//` and `/* */` comments go anywhere.
+
+/// A value and the bytes it was written in.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Node {
+    pub start: usize,
+    pub end: usize,
+    pub kind: Kind,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Kind {
+    Num(f64),
+    Str(String),
+    /// `@name`.
+    Tag(String),
+    /// `#rrggbb[aa]` as RGBA packed big-endian.
+    Color(u32),
+    Bool(bool),
+    Nil,
+    /// A bare name: a reference to a `let`.
+    Name(String),
+    Arr(Vec<Node>),
+    /// `Type{…}` or `{…}`: `open` and `close` are the braces.
+    Obj { ty: Option<String>, open: usize, close: usize, fields: Vec<Field> },
+    Call { name: String, args: Vec<Node> },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Field {
+    pub name: String,
+    /// Where the entry starts (its name) and ends (its value).
+    pub start: usize,
+    pub end: usize,
+    pub value: Node,
+}
+
+/// A top-level statement: `let name = value`, or a bare value.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stmt {
+    pub name: Option<String>,
+    /// From `let` (or the value) to the value's end.
+    pub start: usize,
+    pub end: usize,
+    pub value: Node,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Parsed {
+    pub stmts: Vec<Stmt>,
+    /// `(byte offset, message)`.
+    pub errors: Vec<(usize, String)>,
+}
+
+impl Node {
+    pub fn fields(&self) -> &[Field] {
+        match &self.kind {
+            Kind::Obj { fields, .. } => fields,
+            _ => &[],
+        }
+    }
+
+    pub fn field(&self, name: &str) -> Option<&Node> {
+        self.fields().iter().find(|field| field.name == name).map(|field| &field.value)
+    }
+
+    pub fn ty(&self) -> Option<&str> {
+        match &self.kind {
+            Kind::Obj { ty, .. } => ty.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub fn braces(&self) -> Option<(usize, usize)> {
+        match &self.kind {
+            Kind::Obj { open, close, .. } => Some((*open, *close)),
+            _ => None,
+        }
+    }
+
+    pub fn num(&self) -> Option<f64> {
+        match self.kind {
+            Kind::Num(n) if n.is_finite() => Some(n),
+            _ => None,
+        }
+    }
+
+    pub fn str(&self) -> Option<&str> {
+        match &self.kind {
+            Kind::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn tag(&self) -> Option<&str> {
+        match &self.kind {
+            Kind::Tag(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// A reference: a bare name, or (tolerated) a tag or a string.
+    pub fn name(&self) -> Option<&str> {
+        match &self.kind {
+            Kind::Name(s) | Kind::Tag(s) | Kind::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn arr(&self) -> Option<&[Node]> {
+        match &self.kind {
+            Kind::Arr(items) => Some(items),
+            _ => None,
+        }
+    }
+
+    /// What the value is, for an error message.
+    pub fn what(&self) -> String {
+        match &self.kind {
+            Kind::Num(n) => format!("the number {n}"),
+            Kind::Str(s) => format!("the string {s:?}"),
+            Kind::Tag(s) => format!("@{s}"),
+            Kind::Color(_) => "a colour".into(),
+            Kind::Bool(b) => format!("{b}"),
+            Kind::Nil => "nil".into(),
+            Kind::Name(s) => format!("the name `{s}`"),
+            Kind::Arr(items) => format!("an array of {}", items.len()),
+            Kind::Obj { ty: Some(ty), .. } => format!("a {ty}{{…}}"),
+            Kind::Obj { ty: None, .. } => "an object".into(),
+            Kind::Call { name, .. } => format!("{name}(…)"),
+        }
+    }
+}
+
+const MAX_DEPTH: usize = 32;
+
+struct Parser<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    at: usize,
+    errors: Vec<(usize, String)>,
+}
+
+pub fn ident_start(byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || byte == b'_'
+}
+
+pub fn ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// Parse a whole board source. Never fails: problems are listed and the
+/// statements read so far are kept.
+pub fn parse(src: &str) -> Parsed {
+    let mut parser = Parser { src, bytes: src.as_bytes(), at: 0, errors: Vec::new() };
+    let mut stmts = Vec::new();
+    loop {
+        parser.skip_space();
+        if parser.at >= parser.bytes.len() {
+            break;
+        }
+        let start = parser.at;
+        let word = parser.peek_word();
+        if word == "use" {
+            // `use mod.storyboard.*` up to the end of the line.
+            parser.at = src[start..].find('\n').map_or(src.len(), |n| start + n);
+            continue;
+        }
+        let name = if word == "let" {
+            parser.at += 3;
+            parser.skip_space();
+            let name = parser.peek_word().to_string();
+            if name.is_empty() {
+                parser.error("`let` needs a name");
+                parser.recover();
+                continue;
+            }
+            parser.at += name.len();
+            parser.skip_space();
+            if parser.bytes.get(parser.at) != Some(&b'=') {
+                parser.error(&format!("`let {name}` needs `=` and a value"));
+                parser.recover();
+                continue;
+            }
+            parser.at += 1;
+            Some(name)
+        } else {
+            None
+        };
+        match parser.value(0) {
+            Some(value) => {
+                let end = value.end;
+                stmts.push(Stmt { name, start, end, value });
+            }
+            None => parser.recover(),
+        }
+        parser.skip_space();
+        if parser.bytes.get(parser.at) == Some(&b';') {
+            parser.at += 1;
+        }
+    }
+    Parsed { stmts, errors: parser.errors }
+}
+
+impl Parser<'_> {
+    fn error(&mut self, message: &str) {
+        self.errors.push((self.at, message.to_string()));
+    }
+
+    /// Skip to the next line after an error.
+    fn recover(&mut self) {
+        let from = self.at.min(self.src.len());
+        self.at = self.src[from..].find('\n').map_or(self.src.len(), |n| from + n + 1);
+    }
+
+    fn skip_space(&mut self) {
+        loop {
+            while self.at < self.bytes.len() && (self.bytes[self.at].is_ascii_whitespace() || self.bytes[self.at] == b',') {
+                self.at += 1;
+            }
+            if self.bytes[self.at..].starts_with(b"//") {
+                while self.at < self.bytes.len() && self.bytes[self.at] != b'\n' {
+                    self.at += 1;
+                }
+                continue;
+            }
+            if self.bytes[self.at..].starts_with(b"/*") {
+                self.at = self.src[self.at + 2..].find("*/").map_or(self.src.len(), |n| self.at + 2 + n + 2);
+                continue;
+            }
+            break;
+        }
+    }
+
+    fn peek_word(&self) -> &str {
+        let mut end = self.at;
+        if end < self.bytes.len() && ident_start(self.bytes[end]) {
+            while end < self.bytes.len() && ident_byte(self.bytes[end]) {
+                end += 1;
+            }
+        }
+        &self.src[self.at..end]
+    }
+
+    fn value(&mut self, depth: usize) -> Option<Node> {
+        self.skip_space();
+        let start = self.at;
+        if depth > MAX_DEPTH {
+            self.error("values nest too deeply");
+            return None;
+        }
+        let Some(&byte) = self.bytes.get(start) else {
+            self.error("a value is missing at the end");
+            return None;
+        };
+        let kind = match byte {
+            b'"' => Kind::Str(self.string()?),
+            b'@' => {
+                self.at += 1;
+                let word = self.peek_word().to_string();
+                if word.is_empty() {
+                    self.error("`@` needs a name after it");
+                    return None;
+                }
+                self.at += word.len();
+                Kind::Tag(word)
+            }
+            b'#' => {
+                self.at += 1;
+                let from = self.at;
+                while self.at < self.bytes.len() && self.bytes[self.at].is_ascii_hexdigit() {
+                    self.at += 1;
+                }
+                match parse_color(&self.src[from..self.at]) {
+                    Some(color) => Kind::Color(color),
+                    None => {
+                        self.error("a colour is `#rgb`, `#rrggbb` or `#rrggbbaa`");
+                        return None;
+                    }
+                }
+            }
+            b'[' => {
+                self.at += 1;
+                let mut items = Vec::new();
+                loop {
+                    self.skip_space();
+                    match self.bytes.get(self.at) {
+                        Some(b']') => {
+                            self.at += 1;
+                            break;
+                        }
+                        None => {
+                            self.errors.push((start, "an array is not closed with `]`".into()));
+                            return None;
+                        }
+                        _ => items.push(self.value(depth + 1)?),
+                    }
+                }
+                Kind::Arr(items)
+            }
+            b'{' => self.object(None, depth)?,
+            b'-' | b'0'..=b'9' | b'.' => Kind::Num(self.number()?),
+            byte if ident_start(byte) => {
+                let word = self.peek_word().to_string();
+                self.at += word.len();
+                let after = self.at;
+                self.skip_space();
+                match (word.as_str(), self.bytes.get(self.at)) {
+                    ("true", _) => {
+                        self.at = after;
+                        Kind::Bool(true)
+                    }
+                    ("false", _) => {
+                        self.at = after;
+                        Kind::Bool(false)
+                    }
+                    ("nil", _) => {
+                        self.at = after;
+                        Kind::Nil
+                    }
+                    (_, Some(b'{')) => self.object(Some(word), depth)?,
+                    (_, Some(b'(')) => {
+                        self.at += 1;
+                        let mut args = Vec::new();
+                        loop {
+                            self.skip_space();
+                            match self.bytes.get(self.at) {
+                                Some(b')') => {
+                                    self.at += 1;
+                                    break;
+                                }
+                                None => {
+                                    self.errors.push((start, format!("`{word}(` is not closed with `)`")));
+                                    return None;
+                                }
+                                _ => args.push(self.value(depth + 1)?),
+                            }
+                        }
+                        Kind::Call { name: word, args }
+                    }
+                    _ => {
+                        // A dotted path (`mod.x`) reads as one name.
+                        self.at = after;
+                        let mut name = word;
+                        while self.bytes.get(self.at) == Some(&b'.') && self.bytes.get(self.at + 1).is_some_and(|b| ident_start(*b)) {
+                            self.at += 1;
+                            let part = self.peek_word().to_string();
+                            self.at += part.len();
+                            name.push('.');
+                            name.push_str(&part);
+                        }
+                        Kind::Name(name)
+                    }
+                }
+            }
+            other => {
+                self.error(&format!("unexpected `{}`", other as char));
+                return None;
+            }
+        };
+        Some(Node { start, end: self.at, kind })
+    }
+
+    fn object(&mut self, ty: Option<String>, depth: usize) -> Option<Kind> {
+        let open = self.at;
+        self.at += 1;
+        let mut fields = Vec::new();
+        loop {
+            self.skip_space();
+            match self.bytes.get(self.at) {
+                Some(b'}') => break,
+                None => {
+                    self.errors.push((open, format!("{} is not closed with `}}`", ty.as_deref().map_or("an object".to_string(), |ty| format!("`{ty}{{`")))));
+                    return None;
+                }
+                _ => {}
+            }
+            let start = self.at;
+            let name = if self.bytes[self.at] == b'"' { self.string()? } else { self.peek_word().to_string() };
+            if name.is_empty() {
+                self.error("a field needs a name");
+                return None;
+            }
+            if self.bytes[start] != b'"' {
+                self.at += name.len();
+            }
+            self.skip_space();
+            if self.bytes.get(self.at) != Some(&b':') {
+                self.error(&format!("`{name}` needs `:` and a value"));
+                return None;
+            }
+            self.at += 1;
+            let value = self.value(depth + 1)?;
+            fields.push(Field { name, start, end: value.end, value });
+        }
+        let close = self.at;
+        self.at += 1;
+        Some(Kind::Obj { ty, open, close, fields })
+    }
+
+    fn string(&mut self) -> Option<String> {
+        let start = self.at;
+        self.at += 1;
+        let mut out = String::new();
+        loop {
+            let Some(ch) = self.src[self.at..].chars().next() else {
+                self.errors.push((start, "a string is not closed with `\"`".into()));
+                return None;
+            };
+            self.at += ch.len_utf8();
+            match ch {
+                '"' => return Some(out),
+                '\\' => {
+                    let Some(next) = self.src[self.at..].chars().next() else { continue };
+                    self.at += next.len_utf8();
+                    out.push(match next {
+                        'n' => '\n',
+                        't' => '\t',
+                        'r' => '\r',
+                        '0' => '\0',
+                        other => other,
+                    });
+                }
+                ch => out.push(ch),
+            }
+        }
+    }
+
+    fn number(&mut self) -> Option<f64> {
+        let start = self.at;
+        if self.bytes[self.at] == b'-' {
+            self.at += 1;
+        }
+        while self.at < self.bytes.len() && (self.bytes[self.at].is_ascii_digit() || self.bytes[self.at] == b'.' || self.bytes[self.at] == b'_') {
+            self.at += 1;
+        }
+        if self.at < self.bytes.len() && (self.bytes[self.at] == b'e' || self.bytes[self.at] == b'E') {
+            self.at += 1;
+            if self.at < self.bytes.len() && (self.bytes[self.at] == b'-' || self.bytes[self.at] == b'+') {
+                self.at += 1;
+            }
+            while self.at < self.bytes.len() && self.bytes[self.at].is_ascii_digit() {
+                self.at += 1;
+            }
+        }
+        let text: String = self.src[start..self.at].chars().filter(|c| *c != '_').collect();
+        match text.parse::<f64>() {
+            Ok(n) if n.is_finite() => Some(n),
+            _ => {
+                self.errors.push((start, format!("`{}` is not a number", &self.src[start..self.at])));
+                None
+            }
+        }
+    }
+}
+
+pub fn parse_color(hex: &str) -> Option<u32> {
+    let digits: Vec<u32> = hex.chars().map(|c| c.to_digit(16)).collect::<Option<_>>()?;
+    let pair = |i: usize| digits[i] * 16 + digits[i + 1];
+    let (r, g, b, a) = match digits.len() {
+        3 => (digits[0] * 17, digits[1] * 17, digits[2] * 17, 255),
+        4 => (digits[0] * 17, digits[1] * 17, digits[2] * 17, digits[3] * 17),
+        6 => (pair(0), pair(2), pair(4), 255),
+        8 => (pair(0), pair(2), pair(4), pair(6)),
+        _ => return None,
+    };
+    Some((r << 24) | (g << 16) | (b << 8) | a)
+}
+
+/// 1-based `(line, column)` of a byte offset.
+pub fn line_col(src: &str, offset: usize) -> (usize, usize) {
+    let offset = offset.min(src.len());
+    let before = &src[..offset];
+    let line = before.matches('\n').count() + 1;
+    let col = before.rfind('\n').map_or(offset, |n| offset - n - 1) + 1;
+    (line, col)
+}
+
+// ------------------------------------------------------------- literals
+
+pub fn string_literal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// A time or length as a board writes it: on a millisecond grid, whole
+/// numbers with `.0`, so drags do not write float noise.
+pub fn number(value: f64) -> String {
+    let value = (value * 1000.0).round() / 1000.0;
+    let value = if value == 0.0 { 0.0 } else { value };
+    if value.fract() == 0.0 && value.abs() < 1e15 {
+        format!("{value:.1}")
+    } else {
+        format!("{value}")
+    }
+}
+
+pub fn color_literal(rgba: u32) -> String {
+    if rgba & 0xff == 0xff {
+        format!("#{:06x}", rgba >> 8)
+    } else {
+        format!("#{rgba:08x}")
+    }
+}
+
+/// Words Splash reserves: never a `let` name.
+pub const RESERVED: &[&str] = &["let", "fn", "if", "else", "for", "in", "while", "loop", "return", "break", "continue", "use", "mod", "true", "false", "nil", "match", "me", "scope", "self", "var"];
+
+/// A name that can follow `let`.
+pub fn valid_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty() && ident_start(bytes[0]) && bytes.iter().all(|b| ident_byte(*b)) && !RESERVED.contains(&name) && name.len() <= 64
+}
+
+// ------------------------------------------------------------- patching
+
+/// Replace the value of `field` in the object `(open, close)` with `value`,
+/// or add `field: value` before the object closes, matching the object's
+/// layout (one entry per line, or all on one line). Only those bytes change.
+pub fn set_field(src: &str, object: &Node, field: &str, value: &str) -> String {
+    let Some((open, close)) = object.braces() else { return src.to_string() };
+    let fields = object.fields();
+    let mut out = src.to_string();
+    if let Some(entry) = fields.iter().find(|entry| entry.name == field) {
+        out.replace_range(entry.value.start..entry.value.end, value);
+        return out;
+    }
+    let line_start = src[..close].rfind('\n').map_or(0, |n| n + 1);
+    let multiline = src[open..close].contains('\n');
+    if multiline && line_start > open && src[line_start..close].bytes().all(|b| b == b' ' || b == b'\t') {
+        let indent = fields.last().map(|entry| {
+            let at = src[..entry.start].rfind('\n').map_or(0, |n| n + 1);
+            src[at..entry.start].to_string()
+        }).filter(|indent| indent.bytes().all(|b| b == b' ' || b == b'\t')).unwrap_or_else(|| format!("{}    ", &src[line_start..close]));
+        out.insert_str(line_start, &format!("{indent}{field}: {value}\n"));
+    } else {
+        let at = src[..close].trim_end().len();
+        let gap = if src[open + 1..at].trim().is_empty() { "" } else { " " };
+        out.replace_range(at..close, &format!("{gap}{field}: {value}"));
+    }
+    out
+}
+
+/// Remove `field` (and the space before it) from an object.
+pub fn remove_field(src: &str, object: &Node, field: &str) -> String {
+    let Some(entry) = object.fields().iter().find(|entry| entry.name == field) else { return src.to_string() };
+    let mut start = entry.start;
+    let mut end = entry.end;
+    let bytes = src.as_bytes();
+    // A trailing comma goes with it.
+    let mut after = end;
+    while after < bytes.len() && (bytes[after] == b' ' || bytes[after] == b'\t') {
+        after += 1;
+    }
+    if bytes.get(after) == Some(&b',') {
+        end = after + 1;
+    }
+    let line_start = src[..start].rfind('\n').map_or(0, |n| n + 1);
+    let line_end = src[end..].find('\n').map_or(src.len(), |n| end + n);
+    if src[line_start..start].trim().is_empty() && src[end..line_end].trim().is_empty() {
+        // Alone on its line: the whole line.
+        start = line_start;
+        end = (line_end + 1).min(src.len());
+    } else {
+        while start > 0 && (bytes[start - 1] == b' ' || bytes[start - 1] == b'\t') {
+            start -= 1;
+        }
+        // The first entry after `{`: the space after it goes instead.
+        if start > 0 && bytes[start - 1] == b'{' {
+            while end < bytes.len() && (bytes[end] == b' ' || bytes[end] == b'\t') {
+                end += 1;
+            }
+        }
+    }
+    let mut out = src.to_string();
+    out.replace_range(start..end, "");
+    out
+}
+
+/// Remove a whole statement, with the line it is on when nothing else is,
+/// and a comment block directly above it.
+pub fn remove_stmt(src: &str, stmt: &Stmt) -> String {
+    let bytes = src.as_bytes();
+    let mut start = src[..stmt.start].rfind('\n').map_or(0, |n| n + 1);
+    if !src[start..stmt.start].trim().is_empty() {
+        start = stmt.start;
+    }
+    let line_end = src[stmt.end..].find('\n').map_or(src.len(), |n| stmt.end + n);
+    let end = if src[stmt.end..line_end].trim().trim_start_matches(';').trim().is_empty() { (line_end + 1).min(src.len()) } else { stmt.end };
+    // Comment lines right above go too.
+    while start > 0 {
+        let prev_start = src[..start - 1].rfind('\n').map_or(0, |n| n + 1);
+        if src[prev_start..start].trim_start().starts_with("//") {
+            start = prev_start;
+        } else {
+            break;
+        }
+    }
+    let _ = bytes;
+    let mut out = src.to_string();
+    out.replace_range(start..end, "");
+    out
+}
+
+/// Write an array of names: one line when it fits, else wrapped with the
+/// indentation of the line it is on.
+pub fn names_array(names: &[String], indent: &str) -> String {
+    let one = format!("[{}]", names.join(", "));
+    if one.len() + indent.len() < 96 {
+        return one;
+    }
+    let mut out = String::from("[\n");
+    let mut line = String::new();
+    for name in names {
+        if !line.is_empty() && line.len() + name.len() + indent.len() > 88 {
+            out.push_str(&format!("{indent}    {}\n", line.trim_end()));
+            line.clear();
+        }
+        line.push_str(name);
+        line.push_str(", ");
+    }
+    if !line.is_empty() {
+        out.push_str(&format!("{indent}    {}\n", line.trim_end().trim_end_matches(',')));
+    }
+    out.push_str(indent);
+    out.push(']');
+    out
+}
+
+/// The indentation of the line `at` is on.
+pub fn indent_of(src: &str, at: usize) -> String {
+    let line_start = src[..at.min(src.len())].rfind('\n').map_or(0, |n| n + 1);
+    src[line_start..].chars().take_while(|c| *c == ' ' || *c == '\t').collect()
+}
+
+/// FNV-1a 64: stable content keys.
+pub fn fnv64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in bytes {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_values_with_their_bytes() {
+        let src = "use mod.storyboard.*\n// a note\nlet a = Note{row: story span: [0.0, 2.5] text: \"hi \\\"there\\\"\" color: #ff5c39, tag: @x}\nStoryboard{items: [a] music: asset(\"ast_1\", \"arev_2\") neg: -1.5e1 ok: true}\n";
+        let parsed = parse(src);
+        assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+        assert_eq!(parsed.stmts.len(), 2);
+        let note = &parsed.stmts[0];
+        assert_eq!(note.name.as_deref(), Some("a"));
+        assert_eq!(note.value.ty(), Some("Note"));
+        assert_eq!(note.value.field("text").unwrap().str(), Some("hi \"there\""));
+        assert_eq!(note.value.field("row").unwrap().name(), Some("story"));
+        assert_eq!(note.value.field("color").unwrap().kind, Kind::Color(0xff5c39ff));
+        let span = note.value.field("span").unwrap();
+        assert_eq!(&src[span.start..span.end], "[0.0, 2.5]");
+        let board = &parsed.stmts[1].value;
+        assert_eq!(board.field("neg").unwrap().num(), Some(-15.0));
+        match &board.field("music").unwrap().kind {
+            Kind::Call { name, args } => assert_eq!((name.as_str(), args[1].str()), ("asset", Some("arev_2"))),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn errors_name_the_place_and_keep_going() {
+        let parsed = parse("let a = Note{text: \"x\"\nlet b = Note{text: \"y\"}\n");
+        assert!(!parsed.errors.is_empty());
+        let parsed = parse("let = 3\nlet b = 4\n");
+        assert_eq!(parsed.stmts.len(), 1);
+        assert!(parsed.errors[0].1.contains("needs a name"));
+    }
+
+    #[test]
+    fn patches_change_only_their_bytes() {
+        let src = "let a = Note{\n    // keep me\n    text: \"x\"\n    span: [1.0, 2.0]\n}\n";
+        let parsed = parse(src);
+        let obj = &parsed.stmts[0].value;
+        let out = set_field(src, obj, "text", "\"y\"");
+        assert_eq!(out, src.replace("\"x\"", "\"y\""));
+        let out = set_field(src, obj, "color", "#fff000");
+        assert!(out.contains("    span: [1.0, 2.0]\n    color: #fff000\n}"), "{out}");
+        let out = remove_field(src, obj, "text");
+        assert_eq!(out, "let a = Note{\n    // keep me\n    span: [1.0, 2.0]\n}\n");
+        let one = "let a = Note{text: \"x\", span: [1.0, 2.0]}\n";
+        let parsed = parse(one);
+        assert_eq!(remove_field(one, &parsed.stmts[0].value, "text"), "let a = Note{span: [1.0, 2.0]}\n");
+        assert_eq!(set_field(one, &parsed.stmts[0].value, "z", "1.0"), "let a = Note{text: \"x\", span: [1.0, 2.0] z: 1.0}\n");
+    }
+
+    #[test]
+    fn literals_round_trip() {
+        for text in ["plain", "quote \" and \\ back", "line\nbreak\ttab", "ünïcødé ✓"] {
+            let parsed = parse(&format!("let a = {}", string_literal(text)));
+            assert_eq!(parsed.stmts[0].value.str(), Some(text));
+        }
+        assert_eq!(number(2.0), "2.0");
+        assert_eq!(number(1.23456), "1.235");
+        assert_eq!(number(-0.0001), "0.0");
+        assert_eq!(color_literal(0xff5c39ff), "#ff5c39");
+        assert_eq!(parse_color("f00"), Some(0xff0000ff));
+        assert!(valid_name("scene_1") && !valid_name("let") && !valid_name("1a"));
+    }
+}

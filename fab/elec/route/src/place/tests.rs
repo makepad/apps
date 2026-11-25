@@ -72,6 +72,30 @@ fn check_crossing(board: &Board, mut problem: PlaceProblem) {
     }
 }
 
+/// A halo is routing room on both layers and the vias between them: a part on the other side
+/// keeps out of it. Where no part keeps a halo, a part may sit right under another on the other
+/// side, as the courtyard rule allows.
+fn check_halo_sides(board: &Board) {
+    use super::free::Free;
+    use fab_elec_board::placement::{body_at, placed_courtyard};
+    use std::collections::BTreeSet;
+    let top = |p: &&fab_elec_board::Placed| p.side == Side::Top && !p.footprint.pads.iter().any(|pad| pad.drill.is_some());
+    let big = board.placed.iter().filter(top).max_by_key(|p| (p.footprint.pads.len(), std::cmp::Reverse(p.id))).expect("an SMD part on top");
+    let small = board.placed.iter().filter(top).filter(|p| p.id != big.id)
+        .min_by_key(|p| (placed_courtyard(p).bbox().width() * placed_courtyard(p).bbox().height(), p.id)).expect("a second SMD part");
+    let under = placed_courtyard(big).bbox();
+    let pose = Pose { at: under.center(), rot: small.rot, side: Side::Bottom };
+    let moving = BTreeSet::from([small.id]);
+    let free = Free::new(board, &moving, BTreeSet::new());
+    assert_eq!(free.nearest(small.id, pose, 50_000), Some(pose.at), "no halo: {} fits under {} on the other side", small.refdes, big.refdes);
+    let (halo, big_id) = (1_000_000, big.id);
+    let spaced = Free::new(board, &moving, BTreeSet::new()).with_halo(move |p: &fab_elec_board::Placed| if p.id == big_id { halo } else { 0 }, |p: &fab_elec_board::Placed| p.id);
+    let at = spaced.nearest_spaced(small.id, pose, 50_000).expect("room on the board");
+    let court = body_at(small, at, pose.rot, Side::Bottom, true).bbox();
+    let gap = (court.min.x - under.max.x).max(under.min.x - court.max.x).max(court.min.y - under.max.y).max(under.min.y - court.max.y);
+    assert!(gap >= halo, "{}'s halo keeps {} out on the other side too: {gap} nm from its courtyard", big.refdes, small.refdes);
+}
+
 fn check_fixed_parts(mut board: Board) {
     use fab_elec_board::Origin;
     use fab_elec_core::{BlockId, FeatureRef};
@@ -100,6 +124,7 @@ fn problem_cost_legalise_and_seed() {
         if name == "ledctl" {
             check_crossing(&board, problem.clone());
             check_fixed_parts((*board).clone());
+            check_halo_sides(&board);
         }
         check_legalise(name, &board, &circuit, &problem);
         check_seed(name, &board, &circuit, &problem);

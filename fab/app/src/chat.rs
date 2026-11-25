@@ -53,6 +53,7 @@ pub fn register_elec_actions() {
     ONCE.call_once(|| {
         fab_elec_mech::read::register_actions();
         fab_elec_host::edit_actions::register_actions();
+        fab_elec_design::action::register(fab_elec_host::bom_actions::ASSEMBLY_ACTIONS);
         fab_elec_cam::actions::register_actions();
         fab_elec_design::action::register(crate::elec_host::SIM_ACTIONS);
         fab_elec_design::action::register(crate::elec_host::FW_ACTIONS);

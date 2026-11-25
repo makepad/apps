@@ -1467,7 +1467,6 @@ impl ElecHost {
             // The built-in fabrication profiles a board's `factory("..")` line names (its DRC limits).
             let engine = Engine::new_held(design, Arc::new(fab_elec_cam::builtin_factories()), steps, logged, "demo".into())
                 .with_app_tools()
-                .with_resolver("elec.bom.field.set", fab_elec_host::bom_actions::field_set)
                 .with_mesh_keys(keys)
                 .with_library_keys(library);
             match docs {
@@ -1991,11 +1990,7 @@ impl ElecHost {
             for request in actions.iter().filter_map(|a| a.downcast_ref::<fab_elec_view::bom::Request>()) {
                 use fab_elec_view::bom::Request;
                 match request {
-                    Request::Edit { line, key, text } => {
-                        let mut args = vec![("parts".into(), line.clone()), ("key".into(), key.clone())];
-                        if let Some(text) = text { args.push(("text".into(), text.clone())); }
-                        self.run_action(cx, "elec.bom.field.set", args, By::Person, None);
-                    }
+                    Request::Run(name, args) => self.run_action(cx, name, args.clone(), By::Person, None),
                     Request::Reload => self.read_rates(cx),
                     Request::Group(group) => { self.bom_group = *group; self.bom_design = None; }
                     Request::Quantity(q) => { self.bom_quantity = *q; self.bom_design = None; }
@@ -2581,22 +2576,43 @@ impl ElecHost {
         let rx = ToUIReceiver::default();
         let tx = rx.sender();
         let requested = design.clone();
+        let source_map = self.driver.snap().and_then(|snap| snap.source_map.clone());
         match cx.task_pool().submit_named(Class::Interactive, "board bill of materials", move || {
             let mut view = fab_elec_bom::SheetView::default();
             view.cam.group_symbols = grouped;
+            let calls = std::cell::OnceCell::new();
             let mut units = Vec::new();
             for unit in &design.units {
                 let Some(board) = &unit.board else { continue };
                 if makepad_widgets::makepad_platform::thread::checkpoint().is_err() { return; }
                 let cached = previous.as_ref().and_then(|s| s.units.iter().find(|u| u.unit == unit.id));
                 let facts = cached.map(|u| u.facts.clone()).unwrap_or_else(|| Arc::new(fab_elec_bom::BoardFacts::from_board(board)));
-                let sheet = cached.filter(|_| previous.as_ref().is_some_and(|s| s.grouped == grouped)).map(|u| u.sheet.clone())
-                    .unwrap_or_else(|| Arc::new(fab_elec_bom::sheet(&design, unit.id, &view).expect("the board unit being visited")));
+                let shared = || source_map.as_ref().map(|map| calls.get_or_init(|| fab_elec_lang::splice::SharedCalls::new(&design, map)));
+                let grouped_sheet = cached.map(|u| u.grouped_sheet.clone()).unwrap_or_else(|| {
+                    let mut sheet = fab_elec_bom::sheet(&design, unit.id, &Default::default()).expect("the board unit being visited");
+                    if let Some(shared) = shared() {
+                        let lines = fab_elec_host::bom_actions::GroupedLines::new(shared, unit.id, &sheet);
+                        lines.annotate(&design, unit.id, shared, &mut sheet, true);
+                    }
+                    Arc::new(sheet)
+                });
+                let sheet = if grouped {
+                    grouped_sheet.clone()
+                } else if let Some(u) = cached.filter(|_| previous.as_ref().is_some_and(|s| !s.grouped)) {
+                    u.sheet.clone()
+                } else {
+                    let mut sheet = fab_elec_bom::sheet(&design, unit.id, &view).expect("the board unit being visited");
+                    if let Some(shared) = shared() {
+                        let lines = fab_elec_host::bom_actions::GroupedLines::new(shared, unit.id, &grouped_sheet);
+                        lines.annotate(&design, unit.id, shared, &mut sheet, false);
+                    }
+                    Arc::new(sheet)
+                };
                 let cost = match &rates {
                     Ok(r) => cost_text(&fab_elec_bom::estimate_board(&facts, r, quantity)),
                     Err(why) => format!("Board fabrication unavailable · {why}\nParts are not estimated."),
                 };
-                units.push(UnitShown { unit: unit.id, name: unit.name.clone(), sheet, facts, cost });
+                units.push(UnitShown { unit: unit.id, name: unit.name.clone(), sheet, grouped_sheet, facts, cost });
             }
             let _ = tx.send(Arc::new(Shown { design, units, grouped, quantity }));
         }) {
@@ -3375,7 +3391,7 @@ impl ElecHost {
                 }
                 None => None,
             };
-            if name == "elec.bom.field.set" && call.is_none() {
+            if name.starts_with("elec.bom.") && call.is_none() {
                 let result = match &outcome {
                     Ok(Outcome::Done { label, .. }) => Ok(label.clone()),
                     Ok(Outcome::Refused(refusal)) => Err(refusal.text.clone()),

@@ -312,6 +312,8 @@ pub struct BomItem {
     pub variants: BTreeMap<String, BomOverride>,
     pub sheet_path: String,
     pub selected: bool,
+    /// This footprint is physically present on the board.
+    pub placed: bool,
 }
 impl BomItem {
     fn for_variant(&self, variant: &str) -> Self {
@@ -319,7 +321,7 @@ impl BomItem {
             symbol_id: self.symbol_id.clone(), reference: self.reference.clone(), unit_suffix: self.unit_suffix.clone(),
             value: self.value.clone(), footprint: self.footprint.clone(), datasheet: self.datasheet.clone(),
             description: self.description.clone(), fields: self.fields.clone(), attributes: self.attributes.clone(),
-            sheet_path: self.sheet_path.clone(), selected: self.selected, variants: BTreeMap::new(),
+            sheet_path: self.sheet_path.clone(), selected: self.selected, placed: self.placed, variants: BTreeMap::new(),
         };
         if let Some(values) = self.variants.get(variant) {
             macro_rules! texts { ($($key:ident),*) => { $(if let Some(v) = &values.$key { item.$key = v.clone(); })* }; }
@@ -338,6 +340,7 @@ impl BomItem {
             "Datasheet" => self.datasheet.clone(), "Description" => self.description.clone(),
             "${QUANTITY}" => "1".into(), "${ITEM_NUMBER}" => String::new(),
             "${DNP}" => flag(self.attributes.dnp),
+            crate::tables::LCSC_PART => crate::tables::lcsc_number(&self.fields).into(),
             "${EXCLUDE_FROM_BOM}" => flag(self.attributes.exclude_from_bom),
             "${EXCLUDE_FROM_BOARD}" => flag(self.attributes.exclude_from_board),
             "${EXCLUDE_FROM_SIM}" => flag(self.attributes.exclude_from_sim),
@@ -440,6 +443,12 @@ fn build_rows<R>(document: &BomDocument, options: &ResolvedBomOptions, variant: 
         match name {
             "Reference" => reference_list(&group.iter().map(|i| BomReference { reference: i.reference.clone(), unit_suffix: i.unit_suffix.clone() }).collect::<Vec<_>>(), &options.format),
             "${QUANTITY}" => group.len().to_string(),
+            // Assembly designators enumerate every fitted member, including repeated display refs.
+            crate::tables::ASSEMBLY_REFS => group.iter().map(|i| i.reference.as_str()).collect::<Vec<_>>().join(","),
+            // Group identity uses the specified footprint. Factory files show a package
+            // only if at least one member has actually been placed with that footprint.
+            crate::tables::PLACED_FOOTPRINT => group.iter().find(|i| i.placed).map(|i| i.footprint.clone()).unwrap_or_default(),
+            "" => String::new(),
             _ => {
                 let mut seen = BTreeSet::new();
                 group.iter().map(|item| item.field(name)).filter(|value| seen.insert(value.clone())).collect::<Vec<_>>().join(",")

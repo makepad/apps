@@ -1,5 +1,5 @@
 use super::*;
-use fab_elec_cam::{bom_export::build_table, tables::bom_from_circuit};
+use fab_elec_cam::{bom_export::build_table, profile::ResolvedProfile, tables::{bom_from_circuit, fill_generic_tables, PlacementRules}};
 use fab_elec_circuit::CircuitOp;
 use fab_elec_design::DesignOp;
 use fab_elec_lang::{evaluate, splice, std_libs, Sources};
@@ -61,6 +61,33 @@ fn ledctl_sheet_identity_and_fabrication() {
     for row in rows {
         assert_eq!(row.paths, [design.units[0].circuit.comps[row.comps[0].ix()].path.as_str()]);
     }
+    let mut profile = ResolvedProfile::jlc_2_layer("ledctl", "A");
+    let board = unit.board.as_deref().unwrap();
+    fill_generic_tables(&mut profile, board, circuit, &PlacementRules::jlc());
+    let pair = profile.bom.rows.iter().find(|r| r.refs == [reference.as_str(), reference.as_str()]).unwrap();
+    assert_eq!(pair.cells[1], format!("{reference},{reference}"), "factory CSV enumerates both physical parts");
+
+    // The factory's legacy supplier field also separates the live sheet's order lines.
+    let mut sourced = design.clone();
+    let components = std::sync::Arc::make_mut(&mut sourced.units[0].circuit);
+    components.comps[a.ix()].fields.0.push(("lcsc".into(), "C123".into()));
+    fill_generic_tables(&mut profile, board, components, &PlacementRules::jlc());
+    let fitted = super::sheet(&sourced, id, &SheetView::default()).unwrap();
+    assert_eq!(fitted.rows.iter().filter(|r| r.refs == [reference.as_str()]).count(), 2);
+    assert_eq!(fitted.rows.iter().map(|r| &r.refs).collect::<Vec<_>>(),
+        profile.bom.rows.iter().map(|r| &r.refs).collect::<Vec<_>>(), "tab and factory agree on every group's membership");
+
+    // A fitted part excluded from ordering still has a placement row.
+    let components = std::sync::Arc::make_mut(&mut sourced.units[0].circuit);
+    let header = components.comps.iter_mut().find(|c| c.refdes == "J1").unwrap();
+    header.fields.0.push(("exclude_from_bom".into(), "true".into()));
+    profile.files.retain(|file| file.kind == fab_elec_cam::profile::FileKind::Bom);
+    fill_generic_tables(&mut profile, board, components, &PlacementRules::jlc());
+    assert!(!profile.bom.rows.iter().flat_map(|r| &r.refs).any(|r| r == "J1"));
+    assert!(profile.placement.rows.iter().any(|r| r.refdes == "J1"));
+    let export = fab_elec_cam::export::export(board, components, &[], &profile).unwrap();
+    assert!(export.validation.ok(), "excluded BOM member must validate: {:?}", export.validation.failures().collect::<Vec<_>>());
+
     let resolve = |selector| sheet::component(&design.units[0].circuit, selector).map(|c| c.id);
     let ambiguity = resolve(&reference).unwrap_err();
     assert!(ambiguity.contains(&ap) && ambiguity.contains(&bp), "{ambiguity}");

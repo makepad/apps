@@ -111,6 +111,7 @@ pub(crate) struct CompRec {
     pub value: Option<Value>,
     /// The reference written on this call. An omitted reference is numbered during lowering.
     pub refdes: Option<String>,
+    pub dnp: bool,
     pub added: Option<u32>,
     pub conns: Vec<(PinIx, usize)>,
     pub nc: Vec<PinIx>,
@@ -838,7 +839,7 @@ pub(crate) fn lower(unit: BoardId, name: &str, root: SourceRange, session: &Ctx,
             conns,
             nc: c.nc.clone(),
             block: BlockId(c.inst as u32),
-            dnp: false,
+            dnp: c.dnp,
             fields: c.fields.clone(),
         });
     }

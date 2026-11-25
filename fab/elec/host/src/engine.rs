@@ -1466,7 +1466,8 @@ impl Engine {
                             });
                             continue;
                         }
-                        match self.board_ops(sample.ops, &sample.place)
+                        match self.check_circuits(&sample.circuits)
+                            .and_then(|()| self.board_ops(sample.ops, &sample.place))
                             .and_then(|ops| self.commit(ops, sample.label.clone(), sample.expect, sample.by, self.preview_tickets.get(&sample.tag).map(|p| p.0))) {
                             Ok(batch) => {
                                 let (created, sites) = self.board_created();
@@ -2384,6 +2385,9 @@ impl Engine {
     /// Cost: pass A over the boards either delta reaches, as for a sample over the committed
     /// results, plus O(units) results clones (`Arc` fields) when a board continues.
     fn live(&self, sample: Sample, old: Option<Live>) -> Result<Live, (Sample, Refused)> {
+        if let Err(reason) = self.check_circuits(&sample.circuits) {
+            return Err((sample, reason));
+        }
         let resolved;
         let ops = if sample.place.is_empty() {
             sample.ops.as_slice()

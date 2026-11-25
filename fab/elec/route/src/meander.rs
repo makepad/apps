@@ -54,8 +54,10 @@ pub struct Report {
     pub target: i64,
     pub short_by: i64,
     pub uncoupled_added: Option<i64>,
+    pub partial: bool,
+    pub no_stackup: bool,
 }
-fab_elec_core::canon_struct!(Report { reached, target, short_by, uncoupled_added });
+fab_elec_core::canon_struct!(Report { reached, target, short_by, uncoupled_added, partial, no_stackup });
 
 pub struct MeanderPlan {
     pub ops: Vec<BoardOp>,
@@ -99,7 +101,29 @@ impl Chord {
     }
 }
 
-fn uniform_width(t: &Track) -> Result<Nm, String> {
+impl Tune {
+    /// An explicit span in track order. The pointer is measured normal to that chord
+    /// so reversing the direction of the drag still folds on the indicated side.
+    pub(crate) fn dragged(t: &Track, from: usize, to: usize, cursor: P) -> Result<Self, String> {
+        let (from, to) = (from.min(to), from.max(to));
+        if from == to || to > t.path.segs.len() {
+            return Err("drag along the track to select two vertices".into());
+        }
+        let chord = Chord::new(vertex(&t.path, from), vertex(&t.path, to)).ok_or("the span's endpoints coincide")?;
+        let offset = chord.local(cursor).1;
+        let amplitude = offset.abs().round() as Nm;
+        if amplitude == 0 {
+            return Err("drag to the side of the track to set the fold height".into());
+        }
+        Ok(Self {
+            net: t.net, span: Span::Vertices { track: t.id, from, to }, target: Target::Match,
+            side: Some(if offset > 0. { Side::Left } else { Side::Right }), amplitude: Some(amplitude), pitch: None,
+        })
+    }
+}
+
+/// Width of an unlocked track the Tune tool can refold.
+pub fn uniform_width(t: &Track) -> Result<Nm, String> {
     if t.locked {
         return Err("the selected track is locked".into());
     }
@@ -405,7 +429,7 @@ struct Search<'a, 'w> {
     conn: &'a Connectivity,
     mate: Option<(NetId, Nm)>,
     target: i64,
-    current: i64,
+    current: length::NetLength,
 }
 
 impl Search<'_, '_> {
@@ -506,7 +530,7 @@ impl Search<'_, '_> {
         // The verifier checks crossings and edge clearance. One endpoint also has to be
         // on the material: an imported span can already lie entirely outside the board.
         let keep = gained > 0.
-            && proposed > self.current
+            && proposed > self.current.nm
             && verify::verify(self.world, self.rules, self.board, &pieces).is_empty()
             && (self.board.outline.is_empty()
                 || self.board.outline_polyset((width / 2).clamp(1, fab_elec_board::ARC_ERR)).contains(a));
@@ -518,12 +542,15 @@ impl Search<'_, '_> {
             });
             (proposed, remap(self.board, self.world, t, &new, from, to)?, uncoupled)
         } else {
-            (self.current, Vec::new(), self.mate.map(|_| 0))
+            (self.current.nm, Vec::new(), self.mate.map(|_| 0))
         };
         let short_by = (self.target - reached).max(0);
         Ok(MeanderPlan {
             ops,
-            report: Report { reached, target: self.target, short_by, uncoupled_added },
+            report: Report {
+                reached, target: self.target, short_by, uncoupled_added, partial: self.current.partial,
+                no_stackup: self.current.measurement == length::Measurement::NoStackup,
+            },
             blocked: (short_by > 1).then(|| "the corridor holds no more folds".to_owned()),
         })
     }
@@ -543,7 +570,7 @@ pub fn plan(board: &Board, rules: &RuleMatrix, world: &World, request: Request<'
         return Err(format!("{name} is branched; there is no pin-to-pin length to tune"));
     }
     let measured = |n: &NetId| read.lengths.get(n).map(|l| l.nm);
-    let current = measured(&net).ok_or_else(|| format!("{name} has no measured length"))?;
+    let current = *read.lengths.get(&net).ok_or_else(|| format!("{name} has no measured length"))?;
     let target = match tune.target {
         Target::Length(n) => n,
         Target::Mate => measured(&mate.ok_or("target mate needs a declared pair")?.0).ok_or("the mate has no measured length")?,
@@ -564,7 +591,7 @@ pub fn plan(board: &Board, rules: &RuleMatrix, world: &World, request: Request<'
             }
         }
     };
-    if current >= target {
+    if current.nm >= target {
         return Err(format!("{name} is already at or above the target"));
     }
     let search = Search { board, rules, world, tune, conn: connectivity, mate, target, current };
@@ -622,6 +649,48 @@ mod tests {
             &World::new(&base),
             Request { tune, circuit: &Circuit::default(), connectivity: &connect(board, &[]) },
         )
+    }
+
+    #[test]
+    fn tune_samples_return_the_shared_planners_ops_measurement_and_refusal() {
+        use crate::{Base, Gesture, GestureId, GestureKind, GestureSample, ProposalId};
+        use std::sync::Arc;
+        let (mut board, mut tune) = setup();
+        let mut reference = board.tracks[0].clone();
+        reference.id = ItemId(1);
+        reference.net = NetId(1);
+        reference.path = Path::new(P::mm(1., 15.)).line(P::mm(37., 15.));
+        board.tracks.push(reference);
+        board.next_item = 2;
+        board.length_matches.push(length::LengthMatch { nets: vec![NetId(0), NetId(1)], tol: mm(0.1) });
+        board.reindex();
+        let b = Arc::new(board);
+        let base = Base::new(b.clone(), Arc::new(resolve_rules(&b, None)), Arc::new(connect(&b, &[])), Arc::default());
+        let world = RBase::build(&b);
+        let t = &b.tracks[0];
+        let kind = GestureKind::Tune { track: t.id, from: 1, to: 0, circuit: Arc::default() };
+        let mut g = Gesture::new(kind, b.unit, b.generation, Anchor::Free, t.path.end(), t.layer);
+        g.net = Some(t.net);
+        tune.target = Target::Match;
+        tune.span = Span::Vertices { track: t.id, from: 0, to: 1 };
+        tune.pitch = None;
+        let mut state = crate::head::GestureState::default();
+        for (seq, height) in [(1, 1.5), (2, 0.01), (3, -1.)] {
+            tune.amplitude = Some(mm(f64::abs(height)));
+            tune.side = Some(if height > 0. { Side::Left } else { Side::Right });
+            g.cursor = P::mm(2., 5. + height);
+            let sample = GestureSample { id: GestureId(1), seq, gesture: g.clone() };
+            let p = crate::head::answer(&base, &world, &sample, &mut state, ProposalId(seq as u32)).proposal().unwrap();
+            let expected = run(&b, &tune).unwrap();
+            assert_eq!(p.ops, expected.ops);
+            assert_eq!(p.metrics.tune, Some(Ok(expected.report)));
+            assert!(p.verified && p.last);
+        }
+        g.net = Some(NetId(1));
+        let sample = GestureSample { id: GestureId(1), seq: 4, gesture: g };
+        let p = crate::head::answer(&base, &world, &sample, &mut state, ProposalId(4)).proposal().unwrap();
+        assert!(p.ops.is_empty() && !p.verified);
+        assert!(matches!(crate::worker::gesture_event(&base, p), crate::RouteEvent::Refused(r) if r.text.contains("track")));
     }
 
     #[test]

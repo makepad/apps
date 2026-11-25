@@ -72,7 +72,7 @@ use super::nodes::{probe_names, BoardItems, PressItems};
 use super::plan;
 use super::rail::RailLayer;
 use super::scene::DrawScene;
-use super::gesture::{classify, pour_cut, snap_target, track_widths, Press, Routing};
+use super::gesture::{classify, pour_cut, snap_target, track_widths, tune_hit, Press, Routing};
 use super::shared::{BoardDraw, BoardDraws, BoardGeom};
 use super::status::{BarPress, BoardStatus, BAR_PARTS};
 use super::theme::BoardTheme;
@@ -394,6 +394,8 @@ struct Route {
     blocked: Option<String>,
     /// The track a dragged segment could not push and walks round instead, as its chip says it.
     walked: Option<String>,
+    /// Reports for preview pictures still on screen or being built on the drawing worker.
+    tune_readout: TuneReadout,
     /// Why the host refused the gesture's newest sample, until an answer follows (the chip says it,
     /// so a drag the router does not answer is never silent), and that refusal's `seq`.
     refused: Option<String>,
@@ -407,6 +409,35 @@ struct Route {
     cut_seen: Option<Arc<Connectivity>>,
     /// The text of the chip the gesture shows.
     chip: Option<String>,
+}
+
+#[derive(Default)]
+struct TuneReadout {
+    labels: Vec<(Weak<Board>, fab_elec_route::ProposalId, Arc<str>)>,
+}
+
+impl TuneReadout {
+    fn remember(&mut self, board: &Arc<Board>, id: fab_elec_route::ProposalId, report: &fab_elec_route::meander::Report) {
+        let label = match self.labels.last() {
+            Some((b, last, _)) if *last == id && b.as_ptr() == Arc::as_ptr(board) => return,
+            Some((_, last, label)) if *last == id => Arc::clone(label),
+            _ => Arc::from(tune_text(report)),
+        };
+        self.labels.retain(|(b, _, _)| b.strong_count() != 0 && b.as_ptr() != Arc::as_ptr(board));
+        self.labels.push((Arc::downgrade(board), id, label));
+    }
+
+    fn shown(&self, board: &Arc<Board>) -> Option<&str> {
+        self.labels.iter().rev().find(|(b, _, _)| b.as_ptr() == Arc::as_ptr(board)).map(|(_, _, label)| label.as_ref())
+    }
+}
+
+fn tune_text(report: &fab_elec_route::meander::Report) -> String {
+    let mm = |nm: i64| nm as f64 / 1e6;
+    let mut text = format!("reached {:.3} of {:.3} mm, {:.3} mm short", mm(report.reached), mm(report.target), mm(report.short_by));
+    if report.partial { text.push_str(" (partial)"); }
+    if report.no_stackup { text.push_str(" (vias not counted: no stackup)"); }
+    text
 }
 
 impl Route {
@@ -825,6 +856,8 @@ struct PaneState {
     /// Where the last press on the canvas went down, world mm: the Zone and Measure drags start
     /// there (a marquee knows only its box).
     press_at: Option<[f64; 2]>,
+    /// Logical pins when the Tune press landed, before the drag threshold.
+    tune_press: Option<(BoardId, Arc<fab_elec_circuit::Circuit>)>,
     /// The Measure tool's ruler (from, to), world mm, drawn until the next press or Escape.
     ruler: Option<[[f64; 2]; 2]>,
     /// The shape being drawn, local to this pane and unit until a close or drag release.
@@ -1754,6 +1787,10 @@ impl BoardPane {
             _ => {}
         }
         match input {
+            CanvasInput::Press { key: Sel::Item(unit, _), down: true } if self.st.armed.tool == BoardTool::Tune => {
+                self.st.tune_press = self.design(cx).and_then(|d| Some((unit, d.unit(unit)?.circuit.clone())));
+            }
+            CanvasInput::Press { down: false, .. } => self.st.tune_press = None,
             CanvasInput::Hover(sel) => {
                 self.st.hover = match sel {
                     Some(Sel::Item(_, item)) => Some(item),
@@ -1785,6 +1822,7 @@ impl BoardPane {
                 KeyCode::KeyA => self.key_labels(cx),
                 KeyCode::KeyS => self.flip_shove(cx),
                 // The strip's tools: X arms Route, V goes back to Select.
+                KeyCode::KeyT => self.set_armed(cx, self.st.armed.key(BoardTool::Tune)),
                 KeyCode::KeyX => self.set_armed(cx, self.st.armed.key(BoardTool::Route)),
                 KeyCode::KeyV => self.set_armed(cx, self.st.armed.key(BoardTool::Select)),
                 _ => {}
@@ -2330,6 +2368,21 @@ impl BoardPane {
             [s.x as f32, s.y as f32]
         };
         let tokens = Tokens::for_theme(!self.light());
+        if let Some(Drag::Route(route)) = &self.st.drag {
+            if matches!(route.routing.g.kind, GestureKind::Tune { .. }) {
+                let label = route.refused.as_deref().or_else(|| route.tune_readout.shown(&self.st.drawn.as_ref()?.board));
+                if let Some(label) = label {
+                    let p = route.routing.g.cursor;
+                    let at = cam.to_screen([to_mm(p.x), to_mm(p.y)]) + dvec2(10.0, 6.0);
+                    let ink = if route.refused.is_some() { tokens.warning } else { tokens.hover };
+                    let color = self.draw_text.color;
+                    self.draw_text.color = vec4(ink[0], ink[1], ink[2], ink[3]);
+                    self.draw_text.draw_abs(cx, at, label);
+                    self.draw_text.color = color;
+                }
+                return;
+            }
+        }
         let mut ink = tokens.hover;
         let (seg, zone, label) = if let Some(m) = &self.st.marquee {
             // the Select marquee, in the selection's colour as the schematic draws its own
@@ -2418,6 +2471,14 @@ impl BoardPane {
         let routes = cx.has_global::<ElecLive>();
         // Armed Route draws copper from a pad or a track's end, and nothing else starts.
         let route_tool = self.st.armed.tool == BoardTool::Route;
+        if self.st.armed.tool == BoardTool::Tune {
+            if let Some((_, circuit)) = self.st.tune_press.take().filter(|(id, _)| routes && *id == unit) {
+                if let Some(routing) = tune_hit(&geom.board, &pressed, p).and_then(|hit| Routing::tune(&geom.board, hit, circuit)) {
+                    self.begin_route(cx, routing, draw, at);
+                }
+            }
+            return;
+        }
         let press = classify(&geom.board, &pressed, p, tol, active, route_tool);
         if route_tool && !matches!(press, Press::Route { .. }) {
             return;
@@ -2433,7 +2494,9 @@ impl BoardPane {
                 self.begin_hold(cx, unit, placed, from);
                 self.move_hold(cx, at);
             }
-            press @ (Press::Route { .. } | Press::Seg { .. }) if routes => self.begin_route(cx, unit, press, draw, at),
+            press @ (Press::Route { .. } | Press::Seg { .. }) if routes => {
+                if let Some(routing) = Routing::start(&press, &geom.board, unit) { self.begin_route(cx, routing, draw, at); }
+            }
             _ => {}
         }
     }
@@ -2458,20 +2521,16 @@ impl BoardPane {
     }
 
     /// Copper drawing or a segment drag starts on the picture at the press, which the gesture keeps.
-    fn begin_route(&mut self, cx: &mut Cx, unit: BoardId, press: Press, frozen: Arc<BoardDraw>, at: [f64; 2]) {
+    fn begin_route(&mut self, cx: &mut Cx, mut routing: Routing, frozen: Arc<BoardDraw>, at: [f64; 2]) {
         self.end_drag(Some(&mut *cx));
-        let Some(mut routing) = Routing::start(&press, &frozen.geom.board, unit) else { return };
-        if let (Press::Route { .. }, Some(w)) = (press, self.st.track_w) {
-            routing.set_width(w);
-        }
-        // Drawn copper pushes or walks as the switch says; a dragged segment pushes either way.
-        if let Press::Route { .. } = press {
+        if routing.draws() {
+            if let Some(w) = self.st.track_w { routing.set_width(w); }
             routing.g.mode = self.route_mode();
         }
         log!("fab.board: gesture {} from {:?} on {:?}", routing.id.0, routing.g.start, routing.g.layer);
         self.st.drag = Some(Drag::Route(Route {
             routing, frozen, seen: None, landing: None, sent: VecDeque::new(), waits: Vec::new(), blocked: None, walked: None,
-            refused: None, refusal_seq: 0, finished: None, cut: None, cut_seen: None, chip: None,
+            tune_readout: TuneReadout::default(), refused: None, refusal_seq: 0, finished: None, cut: None, cut_seen: None, chip: None,
         }));
         self.move_route(cx, at, false);
     }
@@ -2486,6 +2545,12 @@ impl BoardPane {
         let landing = release.then(Self::release_landing);
         let uid = self.uid;
         let Some(route) = self.st.route_mut().filter(|r| r.landing.is_none()) else { return };
+        if release && matches!(route.routing.g.kind, GestureKind::Tune { .. }) && cx.has_global::<ElecLive>() {
+            if let Some(prior) = cx.get_global::<ElecLive>().snap.last_refusal.as_ref().filter(|r| r.sample == Some(route.routing.id.tag())) {
+                // The release sends a fresh sample. Its answer may be legal even if the last one wasn't.
+                route.refusal_seq = prior.seq;
+            }
+        }
         // Finishing: the router lays the rest from where the head was; the pointer no longer moves
         // it, and the release commits the Finish once it is in.
         if route.routing.g.finish {
@@ -2502,6 +2567,7 @@ impl BoardPane {
         } else {
             None
         };
+        route.routing.set_span_end(&geom.board, p);
         let sample = if release { route.routing.release(p, trail, target) } else { route.routing.moved(p, trail, target) };
         route.sent(sample.seq);
         cx.widget_action(uid, ViewAction::Gesture(sample));
@@ -2536,10 +2602,21 @@ impl BoardPane {
         });
         let uid = self.uid;
         let Some(route) = self.st.route_mut() else { return };
+        if shown == Some(route.routing.id) {
+            if let Some((p, report)) = snap.proposal.as_ref().and_then(|p| Some((p, p.metrics.tune.as_ref()?.as_ref().ok()?))) {
+                if let Some(board) = snap.live().unit(p.unit).and_then(|u| u.board.as_ref()) {
+                    route.tune_readout.remember(board, p.id, report);
+                }
+            }
+        }
         // A refused sample of a released gesture ends it before any commit; its preview goes.
-        if route.landing.as_ref().is_some_and(|l| !l.sent && refused == Some(l.tag)) {
+        let tune = matches!(route.routing.g.kind, GestureKind::Tune { .. });
+        if route.landing.as_ref().is_some_and(|l| !l.sent && refused == Some(l.tag))
+            && (!tune || refusal.as_ref().is_some_and(|r| r.seq != route.refusal_seq)) {
             log!("fab.board: gesture {} refused before its commit", route.routing.id.0);
+            let why = refusal.as_ref().filter(|_| tune).map(|r| r.reason.clone());
             self.end_drag(Some(cx));
+            if let Some(why) = why { self.note(cx, ChipKind::Refused, why, Vec::new()); }
             return;
         }
         let mut redraw = false;
@@ -3296,7 +3373,7 @@ impl BoardPane {
     /// Arm a tool (or go back to Select); the strip shows it at the next draw.
     fn set_armed(&mut self, cx: &mut Cx, armed: Armed) {
         if self.st.armed != armed {
-            if self.st.armed.tool != armed.tool { self.cancel_shape(); }
+            if self.st.armed.tool != armed.tool { self.cancel_shape(); self.st.tune_press = None; }
             log!("fab.board: tool {:?}{}", armed.tool, if armed.kept { " (kept)" } else { "" });
             self.st.armed = armed;
             self.redraw(cx);
@@ -3989,6 +4066,19 @@ impl Widget for BoardPane {
         if matches!(event, Event::MouseMove(_)) {
             self.sync_stitch_target(cx);
         }
+        if self.st.armed.tool == BoardTool::Tune && !self.pane.pressed() {
+            let pointer = match event { Event::MouseMove(e) => Some(e.abs), Event::MouseUp(e) => Some(e.abs), _ => None };
+            if let Some(p) = pointer.filter(|p| self.st.rect.contains(*p)) {
+                let at = self.pane.cam.to_world(p);
+                let order = self.pick_order();
+                if let Some(draw) = &self.st.drawn {
+                    let geom = &draw.geom;
+                    let items = BoardItems { unit: draw.unit, board: &geom.board, scene: &geom.scene, pick: &geom.pick, items: &geom.items, order: &order };
+                    let hits = items.pressed(at, HIT_RADIUS / self.pane.cam.px_per_unit.max(1e-12));
+                    cx.set_cursor(if tune_hit(&geom.board, &hits, nm(at)).is_some() { MouseCursor::Hand } else { MouseCursor::Default });
+                }
+            }
+        }
         if self.st.armed.tool.draws_shape() {
             let pointer = match event {
                 Event::MouseMove(e) => Some(e.abs),
@@ -4130,6 +4220,33 @@ mod tests {
             awaiting: Arc::new(vec![]), cases: Arc::default(), checking: vec![], last_refusal: None, stale: StageFlags::default(), head: String::new(),
             source_map: None, docs: None, catalog: None,
         }
+    }
+
+    #[test]
+    fn tune_readout_keeps_the_reported_lengths_and_measurement_qualifiers() {
+        use super::TuneReadout;
+        use fab_elec_board::Board;
+        use fab_elec_core::BoardId;
+        use fab_elec_route::ProposalId;
+        use std::sync::Arc;
+        let mut report = fab_elec_route::meander::Report {
+            reached: 45_000_000, target: 45_000_000, short_by: 0, uncoupled_added: None,
+            partial: false, no_stackup: false,
+        };
+        let values = |s: &str| s.split_whitespace().filter_map(|v| v.trim_end_matches(',').parse::<f64>().ok()).collect::<Vec<_>>();
+        let a = Arc::new(Board::new(BoardId(0), "A"));
+        let b = Arc::new((*a).clone());
+        let mut labels = TuneReadout::default();
+        labels.remember(&a, ProposalId(1), &report);
+        report.reached = 41_234_000;
+        report.short_by = 3_766_000;
+        report.partial = true;
+        report.no_stackup = true;
+        labels.remember(&b, ProposalId(2), &report);
+        assert_eq!(values(labels.shown(&a).unwrap()), [45., 45., 0.], "the earlier picture still shows its own report");
+        let text = labels.shown(&b).unwrap();
+        assert_eq!(values(text), [41.234, 45., 3.766]);
+        assert!(text.contains("short") && text.contains("partial") && text.contains("vias not counted: no stackup"));
     }
 
     #[test]

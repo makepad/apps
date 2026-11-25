@@ -86,6 +86,7 @@ struct RunningJob {
 }
 
 struct LiveGesture {
+    circuit: Option<(BoardId, Weak<fab_elec_circuit::Circuit>)>,
     id: GestureId,
     tag: u64,
     seq: u64,
@@ -480,9 +481,11 @@ impl<X: Send + 'static> Driver<X> {
                     && router.gesture.as_ref().is_some_and(|gesture| gesture.id == id && !gesture.ended))) => {
                 let answer = Arc::new(p);
                 let seq = self.next_seq();
-                self.mailbox.preview(gesture_sample(answer.clone(), By::Person, seq).expect("a gesture answer"));
+                let mut preview = gesture_sample(answer.clone(), By::Person, seq).expect("a gesture answer");
                 let gesture = self.router.as_mut().and_then(|router| router.gesture.as_mut())
                     .expect("the answer matches the live gesture");
+                preview.circuits.extend(gesture.circuit.clone());
+                self.mailbox.preview(preview);
                 gesture.seq = seq;
                 gesture.state = GestureState::Answered;
                 self.live_preview = Some((seq, gesture.tag));
@@ -951,6 +954,10 @@ impl<X: Send + 'static> Driver<X> {
                     let seq = self.next_seq();
                     let tag = sample.id.tag();
                     self.router.as_mut().expect("the router was made for this sample").gesture = Some(LiveGesture {
+                        circuit: match &sample.gesture.kind {
+                            fab_elec_route::GestureKind::Tune { circuit, .. } => Some((sample.gesture.unit, Arc::downgrade(circuit))),
+                            _ => None,
+                        },
                         id: sample.id, tag, seq, state: GestureState::Waiting, ended: false,
                     });
                     self.live_preview = Some((seq, tag));
@@ -1306,12 +1313,10 @@ mod tests {
         driver.drain(cx, &mut |_, _, _| false);
     }
 
-    #[test]
-    fn catalog_tune_commits_the_meander_and_junction_and_undo_restores_both() {
-        use fab_elec_circuit::CheckKind;
-
-        const ATTACHED: &str = r#"track( "P", // the hand-drawn continuation
+    const ATTACHED: &str = r#"track( "P", // the hand-drawn continuation
   "F.Cu",  0.20mm, [[7mm 19mm], [7mm 25mm], "b:1"] )"#;
+
+    fn tune_driver() -> (Driver<()>, Cx, Receiver<()>, JoinHandle<()>, DocId, String) {
         let pcb = format!(
             r#"board("tune")
 outline([[[0mm 0mm] [40mm 0mm] [40mm 30mm] [0mm 30mm] [0mm 0mm]]])
@@ -1361,6 +1366,74 @@ e.match_length([n,x], {tol: 0.02mm})
         });
         let thread = std::thread::spawn(move || RouteWorker::new(inbox, Arc::new(OwnThreads)).run());
         driver.router = Some(Router::new(handle));
+        (driver, cx, wakes, thread, doc, pcb)
+    }
+
+    #[test]
+    fn tune_gesture_releases_one_step_and_refuses_a_third_unplaced_pin() {
+        let (mut driver, mut cx, wakes, thread, _, _) = tune_driver();
+        let before = driver.snap().unwrap().clone();
+        let unit = &before.design.units[0];
+        let board = unit.board.as_ref().unwrap();
+        let track = &board.tracks[0];
+        let point = track.path.segs[0].end();
+        let start = Anchor::Track { id: track.id, at: fab_elec_core::OnTrack { seg: 1, frac: 0 } };
+        let press = |driver: &mut Driver<()>, cx: &mut Cx, id: GestureId| {
+            let circuit = driver.snap().unwrap().design.units[0].circuit.clone();
+            let kind = GestureKind::Tune { track: track.id, from: 1, to: 2, circuit };
+            let mut gesture = Gesture::new(kind, unit.id, board.generation, start, point, track.layer);
+            gesture.net = Some(track.net);
+            gesture.cursor = P::mm(6., 19.);
+            driver.act(ViewAction::Gesture(GestureSample { id, seq: 1, gesture }));
+            show(driver, cx, &wakes, |_, snap| snap.preview_tag == Some(id.tag()));
+            assert_ne!(driver.snap().unwrap().live().units[0].board.as_ref().unwrap().tracks, board.tracks);
+        };
+        let id = GestureId(41);
+        press(&mut driver, &mut cx, id);
+        driver.act(ViewAction::CommitPreview);
+        settle(&mut driver, &mut cx);
+        assert_ne!(driver.snap().unwrap().design.units[0].board.as_ref().unwrap().tracks, board.tracks);
+        driver.undo();
+        settle(&mut driver, &mut cx);
+        assert_eq!(driver.snap().unwrap().design.units[0].board.as_ref().unwrap().tracks, board.tracks);
+        assert!(driver.undo_step().is_none());
+
+        let id = GestureId(42);
+        press(&mut driver, &mut cx, id);
+        let text = before.docs.as_ref().unwrap().texts.iter().find(|d| d.name == "tune.ckt.splash").unwrap();
+        let end = text.text.len() as u32;
+        let edit = TextEdit { doc: text.doc, span: end..end, text: "let spare = e.r(1kohm, p, x)\n".into() };
+        let (reply, _rx) = mpsc::channel();
+        driver.text(text.doc, text.rev, vec![edit], "Add spare pin".into(), By::Person, reply);
+        let deadline = Instant::now() + HANG;
+        loop {
+            driver.event(&mut cx, &mut |_, _, _| false);
+            if driver.snap().unwrap().design.units[0].circuit.comp("spare").is_some() { break; }
+            assert!(Instant::now() < deadline, "the unplaced part evaluates");
+            std::thread::yield_now();
+        }
+        let snap = driver.snap().unwrap();
+        let pins = snap.design.units[0].circuit.comps.iter().flat_map(|c| &c.conns).filter(|(_, n)| *n == track.net).count();
+        assert_eq!(pins, 3);
+        assert_eq!(snap.design.units[0].board.as_ref().unwrap().content_hash(), board.content_hash());
+        let step = driver.undo_step();
+        assert!(step.is_some());
+        driver.act(ViewAction::CommitPreview);
+        settle(&mut driver, &mut cx);
+        let snap = driver.show(&mut cx).unwrap();
+        assert_eq!(snap.design.units[0].board.as_ref().unwrap().tracks, board.tracks);
+        assert_eq!(driver.undo_step(), step);
+        let reason = snap.last_refusal.as_ref().unwrap();
+        assert_eq!(reason.sample, Some(id.tag()));
+        assert!(reason.reason.contains("circuit changed after this edit was planned"), "{}", reason.reason);
+        drop(driver);
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn catalog_tune_commits_the_meander_and_junction_and_undo_restores_both() {
+        use fab_elec_circuit::CheckKind;
+        let (mut driver, mut cx, wakes, thread, doc, pcb) = tune_driver();
         let before = driver.snap().unwrap().clone();
         let findings =
             |snap: &DesignSnapshot| snap.violations.value.iter().filter(|v| v.kind == CheckKind::Length).count();

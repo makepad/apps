@@ -58,8 +58,8 @@ use crate::worker::Spawn;
 use super::congest::{congestion, default_cell, pitch, CongestionMap};
 use super::free::Free;
 use super::{PNet, PinRef, PlaceProblem, Pose};
-use fab_elec_board::placement::{body_at, pads_box, Conflict, PlacementIndex};
-use fab_elec_board::{Board, Placed};
+use fab_elec_board::placement::{body_at, pads_box};
+use fab_elec_board::{Board, Placed, PortRoom};
 use fab_elec_circuit::{Circuit, Edge, Intent, Target};
 use fab_elec_parts::{Body3d, BodyPortKind};
 use fab_elec_core::{Angle, BBox, BlockId, CompId, ItemId, Nm, PadIx, Side, P};
@@ -78,11 +78,13 @@ pub struct SeedOpts {
     /// Seed again in rounds by routing demand (quiet points and halos from the map of the round
     /// before), while each lowers the map's overflow.
     pub demand: bool,
+    /// Port geometry relative to each component's position in board axes.
+    pub rooms: Vec<PortRoom>,
 }
 
 impl Default for SeedOpts {
     fn default() -> Self {
-        Self { grid: 50_000, halos: BTreeMap::new(), demand: false }
+        Self { grid: 50_000, halos: BTreeMap::new(), demand: false, rooms: Vec::new() }
     }
 }
 
@@ -318,7 +320,7 @@ pub(super) fn seed_with_seats(
         loop {
             let first: Vec<_> = retry.iter().chain(priority).copied().collect();
             let mut trial = poses.to_vec();
-            let report = pass(board, problem, &found, &intents, seats, bodies, &first, &mut trial, opts.grid, halos, map);
+            let report = pass(board, problem, &found, &intents, seats, bodies, &first, &mut trial, opts.grid, halos, map, &opts.rooms);
             let new: Vec<usize> = report.unplaced.iter().copied().filter(|u| !retry.contains(u)).collect();
             let done = report.unplaced.is_empty() || new.is_empty();
             if best.as_ref().is_none_or(|(b, _)| report.unplaced.len() < b.unplaced.len()) {
@@ -345,7 +347,7 @@ pub(super) fn seed_with_seats(
         let priority: Vec<_> = held.iter().flat_map(|(_, _, mates)| mates.iter().flatten().copied()).collect();
         let (packed_report, packed) = run(None, &BTreeMap::new(), &none, &priority, &plain);
         if opts.demand && !held.is_empty() {
-            let search = ConformSearch::new(board, circuit, problem, &packed_report, &BTreeMap::new(), opts.grid);
+            let search = ConformSearch::new(board, circuit, problem, &packed_report, &BTreeMap::new(), opts);
             let mut standing: BTreeMap<_, _> = problem.movables.iter().enumerate()
                 .filter(|(_, mv)| intents.stays.contains(&mv.comp)).map(|(m, _)| (m, packed[m])).collect();
             for (copies, frames, mates) in held {
@@ -408,7 +410,7 @@ pub(super) fn seed_with_seats(
             let (next_report, next) = run(Some(&map), &next_halos, &seats);
             let next_map = congestion(board, problem, &next, cell);
             if next_map.over() >= map.over() || next_report.unplaced.len() > report.unplaced.len() {
-                conform(board, circuit, problem, &intents, &halos, opts.grid, &mut trial, &mut report, map.over(), seat_rows, watch, pool);
+                conform(board, circuit, problem, &intents, &halos, opts, &mut trial, &mut report, map.over(), seat_rows, watch, pool);
                 break
             }
             let rounds = report.rounds + 1;
@@ -502,6 +504,7 @@ impl TrialNear {
 }
 
 struct ConformSearch {
+    rooms: Vec<PortRoom>,
     board: Board,
     problem: PlaceProblem,
     halos: BTreeMap<ItemId, Nm>,
@@ -511,7 +514,7 @@ struct ConformSearch {
 }
 
 impl ConformSearch {
-    fn new(board: &Board, circuit: &Circuit, problem: &PlaceProblem, report: &SeedReport, halos: &BTreeMap<ItemId, Nm>, grid: Nm) -> Self {
+    fn new(board: &Board, circuit: &Circuit, problem: &PlaceProblem, report: &SeedReport, halos: &BTreeMap<ItemId, Nm>, opts: &SeedOpts) -> Self {
         let of_ic = report.decoupling.iter().filter_map(|&(cap, ic)| Some((board.placed_of(cap)?.id, board.placed_of(ic)?.id))).collect();
         let mov: BTreeMap<_, _> = problem.movables.iter().enumerate().map(|(m, p)| (p.comp, m)).collect();
         let part = |c: CompId, pad: Option<PadIx>| {
@@ -543,7 +546,7 @@ impl ConformSearch {
             let complete = a.len() == na && b.len() == nb;
             (!a.is_empty() && !b.is_empty()).then_some(TrialNear { a, b, complete, max: *max })
         }).collect();
-        Self { board: board.clone(), problem: problem.clone(), halos: halos.clone(), of_ic, nears, grid }
+        Self { board: board.clone(), problem: problem.clone(), halos: halos.clone(), of_ic, nears, grid: opts.grid, rooms: opts.rooms.clone() }
     }
 
     fn bounds(&self, end: NearPart, pose_of: impl Fn(usize) -> Pose) -> BBox {
@@ -583,7 +586,7 @@ impl ConformSearch {
             let mut candidate = SeatCandidate { exemplar: ex, offsets, copies_fit: 0, blocker: None, wirelength: None };
             let mut trial = standing.clone();
             let free_at = |trial: &BTreeMap<usize, Pose>| {
-                let mut free = Free::new(&self.board, &moving, BTreeSet::new());
+                let mut free = Free::with_rooms(&self.board, &moving, BTreeSet::new(), &self.rooms);
                 for (&m, &pose) in trial { free.put(self.problem.movables[m].item, pose) }
                 free
             };
@@ -598,7 +601,7 @@ impl ConformSearch {
                     if pose.side != side || !free.fits(item, pose) {
                         candidate.blocker.get_or_insert_with(|| {
                             if pose.side != side { SeatBlocker::Side(item) }
-                            else { self.seat_blocker(&moving, &trial, item, pose) }
+                            else { free.blocker(item, pose).map_or(SeatBlocker::Edge(item), |other| SeatBlocker::Item(item, other)) }
                         });
                         // A partial copy must not consume room from the following copies.
                         if k > 0 {
@@ -641,25 +644,12 @@ impl ConformSearch {
         row
     }
 
-    /// Only explain the first failed fit. Replay its occupied items to recover the board's
-    /// conflict witness; a fit refused with no conflicting item is outside the legal region.
-    fn seat_blocker(&self, moving: &BTreeSet<ItemId>, standing: &BTreeMap<usize, Pose>, item: ItemId, pose: Pose) -> SeatBlocker {
-        let mut index = PlacementIndex::without(&self.board, moving);
-        for (&m, &p) in standing { index.place(self.problem.movables[m].item, p.at, p.rot, p.side) }
-        let other = index.pose_conflicts(item, pose.at, pose.rot, pose.side).next().map(|c| match c {
-            Conflict::Courtyard { other, .. } | Conflict::Through { other, .. } => other,
-            Conflict::Hole { hole, .. } => hole,
-            Conflict::Keepout { owner, .. } => owner,
-        });
-        other.map_or(SeatBlocker::Edge(item), |id| SeatBlocker::Item(item, id))
-    }
-
     /// Each rotation is scored on the union of the body's nets, counting each net once.
     /// Earlier copies have their trial poses and later copies still have their original nets.
     fn trial(&self, poses: &[Pose], copies: &[Vec<usize>], anchor: usize, exemplar: usize) -> Option<Vec<Pose>> {
         let problem = &self.problem;
         let moving = problem.movables.iter().map(|mv| mv.item).collect();
-        let mut free = Free::new(&self.board, &moving, BTreeSet::new());
+        let mut free = Free::with_rooms(&self.board, &moving, BTreeSet::new(), &self.rooms);
         if !self.halos.is_empty() {
             let owner = |p: &Placed| self.of_ic.get(&p.id).copied().unwrap_or(p.id);
             free = free.with_halo(move |p| self.halos.get(&owner(p)).copied().unwrap_or(0), owner);
@@ -713,7 +703,7 @@ impl ConformSearch {
 
 #[cfg(test)]
 pub(super) fn end_score(board: &Board, circuit: &Circuit, problem: &PlaceProblem, poses: &[Pose], report: &SeedReport) -> RoundScore {
-    let search = ConformSearch::new(board, circuit, problem, report, &BTreeMap::new(), SeedOpts::default().grid);
+    let search = ConformSearch::new(board, circuit, problem, report, &BTreeMap::new(), &SeedOpts::default());
     RoundScore {
         unplaced: report.unplaced.clone(), broken: search.broken(poses),
         over: congestion(board, problem, poses, default_cell(board)).over(),
@@ -751,13 +741,13 @@ impl GroupTrials {
 
 #[allow(clippy::too_many_arguments)]
 fn conform(
-    board: &Board, circuit: &Circuit, problem: &PlaceProblem, intents: &Intents, halos: &BTreeMap<ItemId, Nm>, grid: Nm,
+    board: &Board, circuit: &Circuit, problem: &PlaceProblem, intents: &Intents, halos: &BTreeMap<ItemId, Nm>, opts: &SeedOpts,
     poses: &mut [Pose], report: &mut SeedReport, mut over: i64, mut seat_rows: BTreeMap<BlockId, (ConformRow, Vec<Vec<usize>>)>, watch: &mut dyn SeedWatch,
     pool: Option<&Arc<dyn Spawn>>,
 ) {
     let groups = identical_instances(board, circuit);
     if groups.is_empty() { return }
-    let search = Arc::new(ConformSearch::new(board, circuit, problem, report, halos, grid));
+    let search = Arc::new(ConformSearch::new(board, circuit, problem, report, halos, opts));
     let cell = default_cell(board);
     let mut wirelength = search.wirelength(poses);
     let mut broken = search.broken(poses);
@@ -985,7 +975,7 @@ pub(crate) fn edge_rotation(part: &Placed, body: Option<&Body3d>, side: Side, ed
 #[allow(clippy::too_many_arguments)]
 fn pass(
     board: &Board, problem: &PlaceProblem, found: &Clusters, intents: &Intents, seats: &BTreeMap<usize, Pose>, bodies: &Bodies, first: &[usize], poses: &mut [Pose], grid: Nm,
-    halos: &BTreeMap<ItemId, Nm>, map: Option<&CongestionMap>,
+    halos: &BTreeMap<ItemId, Nm>, map: Option<&CongestionMap>, rooms: &[PortRoom],
 ) -> SeedReport {
     let n = poses.len();
     let mut anchor: Vec<_> = problem.movables.iter().map(|mv| intents.stays.contains(&mv.comp)).collect();
@@ -995,7 +985,7 @@ fn pass(
     }
     // Anchors stand where `poses` has them (on their intent's side), not where the board does.
     let moving: BTreeSet<_> = problem.movables.iter().map(|m| m.item).collect();
-    let mut free = Free::new(board, &moving, BTreeSet::new());
+    let mut free = Free::with_rooms(board, &moving, BTreeSet::new(), rooms);
     let decap: BTreeSet<CompId> = found.decoupling.iter().map(|&(cap, _)| cap).collect();
     if !halos.is_empty() {
         let of_ic: BTreeMap<ItemId, ItemId> = found.decoupling.iter()

@@ -1,6 +1,6 @@
 //! Document-backed evaluation, adoption and history ordering without a scheduler or clock.
 
-use fab_elec_board::{Board, BoardKeepout, BoardOp, Factories, Item, Origin, PortRoom};
+use fab_elec_board::{Board, BoardKeepout, BoardOp, CarriedKeepout, Factories, Item, Origin, PortRoom};
 use fab_elec_circuit::{CircuitOp, End, QtyUnit, Quantity, Value};
 use fab_elec_core::{mm, Angle, BBox, BoardId, Canon, CompRef, Diag, DocId, FeatureRef, ItemId, LayerId, LayerSet, PolySet, Sel, Side, P};
 use fab_elec_design::{AssetBytes, BenchOp, By, Design, DesignOp, EntryKind, FileOp, PartRef, Place, ProbeOf, Resolved, TextEdit};
@@ -874,7 +874,8 @@ fn circuit_edits_relower_the_board_with_its_ids_and_an_older_move_undoes_by_text
 /// it never enters the history or a document.
 #[test]
 fn a_case_keepout_is_derived_kept_through_a_relowering_and_goes_with_the_case() {
-    let (mut engine, mailbox, ..) = setup();
+    let (engine, mailbox, ..) = setup();
+    let mut engine = engine.with_app_tools();
     let loaded = texts(&engine);
     let unit = BoardId(0);
     let name = "Light pipe block D1 D2";
@@ -887,21 +888,34 @@ fn a_case_keepout_is_derived_kept_through_a_relowering_and_goes_with_the_case() 
         .filter(|k| matches!(&k.origin, Origin::Derived { from: FeatureRef::Panel(from) } if from.starts_with(CASE_KEEPOUT)))
         .cloned().collect::<Vec<_>>();
     let comp = board(&engine).placed[0].comp;
+    let set = format!("@elec:port:{}:{}:0/{name}", unit.0, comp.0);
     let port = |width| PortRoom {
-        comp, room: Some(PolySet::rect(BBox::new(P::ZERO, P::mm(width, 2.0)))), keepout: None,
+        comp, room: Some(PolySet::rect(BBox::new(P::ZERO, P::mm(width, 2.0)))),
+        keepout: Some(CarriedKeepout {
+            from: FeatureRef::Panel(format!("{CASE_KEEPOUT}{set}")), area: PolySet::rect(BBox::new(P::ZERO, P::mm(6.0, 4.4))),
+            band: (mm(1.2), mm(9.0)), side: Side::Top,
+        }),
     };
     let publish = |generation, x: Option<f64>, rooms| Cmd::CaseKeepouts {
-        unit, generation, sets: x.map(|x| (name.to_string(), vec![block(x)])).into_iter().collect(), rooms,
+        unit, generation, sets: x.map(|x| (set.clone(), vec![block(x)])).into_iter().collect(), rooms,
     };
 
     let evaluated = board(&engine).generation;
     assert!(engine.case_rooms(unit).is_none());
+    mailbox.push(Cmd::Invoke {
+        tool: "elec.place".into(), args: tool_args([("mode", "@place"), ("all", "true")]),
+        by: By::Person, preview: false, ticket: Ticket(1),
+    });
+    let started = step(&mut engine, &mailbox);
+    let [start] = started.routes.as_slice() else { panic!("expected a place job: {:?}", started.rejected) };
+    assert!(matches!(&start.job, fab_elec_host::Job::Place(job) if job.rooms.is_empty()), "a job before the first publication carries no rooms");
     mailbox.push(publish(evaluated, Some(10.0), vec![port(1.0)]));
     let first = step(&mut engine, &mailbox);
     assert!(first.rejected.is_empty() && first.evals.is_empty(), "a case publication applies without an evaluation");
     assert_eq!(engine.case_rooms(unit), Some((evaluated, [port(1.0)].as_slice())), "the room belongs to the generation the case read");
     let [kept] = held(&engine).try_into().expect("the board holds one case keepout");
-    assert_eq!(kept.origin, Origin::Derived { from: FeatureRef::Panel(format!("{CASE_KEEPOUT}{name}")) }, "it is derived from the case's record");
+    assert_eq!(kept.origin, Origin::Derived { from: FeatureRef::Panel(format!("{CASE_KEEPOUT}{set}")) }, "the engine preserves the opaque set key");
+    assert_eq!(kept.reason, name);
     assert!(engine.log().entries.is_empty(), "a case publication is not an undo step");
     assert_eq!(texts(&engine), loaded, "a case keepout is written to no document");
     let generation = board(&engine).generation;

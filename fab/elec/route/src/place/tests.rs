@@ -121,6 +121,24 @@ fn check_halo_sides(board: &Board) {
     let moving = BTreeSet::from([small.id]);
     let free = Free::new(board, &moving, BTreeSet::new());
     assert_eq!(free.nearest(small.id, pose, 50_000), Some(pose.at), "no halo: {} fits under {} on the other side", small.refdes, big.refdes);
+    // A room meets only a different owner's room. The two bodies already fit on opposite sides.
+    let square = fab_elec_core::PolySet::rect(BBox::point(pose.at).inflate(1_000_000));
+    let room = |comp, area| fab_elec_board::PortRoom { comp, room: Some(area), keepout: None };
+    let fixed = room(big.comp, square.clone()).relative_to(big.at);
+    for (depth, blocked) in [(0, false), (1_000, false), (1_001, true)] {
+        let other = square.translated(P::new(2_000_000 - depth, 0));
+        let candidate = room(small.comp, other).relative_to(pose.at);
+        for rooms in [vec![fixed.clone()], vec![candidate.clone()], vec![fixed.clone(), candidate.clone()]] {
+            let free = Free::with_rooms(board, &moving, BTreeSet::new(), &rooms);
+            assert_eq!(free.fits(small.id, pose), rooms.len() == 1 || !blocked);
+        }
+        let rooms = [fixed.clone(), candidate];
+        let both = BTreeSet::from([small.id, big.id]);
+        let mut free = Free::with_rooms(board, &both, BTreeSet::new(), &rooms);
+        assert!(free.fits(small.id, pose), "a mover's old room is clear");
+        free.put(big.id, big.into());
+        assert_eq!(free.fits(small.id, pose), !blocked, "a put restores the room at its pose");
+    }
     let (halo, big_id) = (1_000_000, big.id);
     let spaced = Free::new(board, &moving, BTreeSet::new()).with_halo(move |p: &fab_elec_board::Placed| if p.id == big_id { halo } else { 0 }, |p: &fab_elec_board::Placed| p.id);
     let at = spaced.nearest_spaced(small.id, pose, 50_000).expect("room on the board");
@@ -539,6 +557,24 @@ fn placement_agrees_with_drc() {
                 layers: LayerSet::one(LayerId::F_CU), forbid: Forbid::FOOTPRINTS, reason: String::new(),
             });
             board.reindex();
+        }
+
+        // The empty-publication job makes exactly the former fit decision at every step:
+        // the region and the ordinary index, including parts already put back. No seed replay.
+        let moving = board.placed.iter().map(|p| p.id).collect();
+        let edges = board.placed.iter().filter(|p| board.edge_parts.contains(&p.comp)).map(|p| p.id).collect();
+        let mut empty = Free::with_rooms(&board, &moving, edges, &[]);
+        let region = fab_elec_board::placement::Region::new(&board, rules.edge()).unwrap();
+        let mut ordinary = PlacementIndex::without(&board, &moving);
+        let mut samples = Rng(0xd7d5_994b);
+        for p in &board.placed {
+            for pose in [p.into(), samples.pose(bounds), samples.pose(bounds)] {
+                let fits = region.holds(p, pose.at, pose.rot, pose.side, board.edge_parts.contains(&p.comp))
+                    && ordinary.pose_conflicts(p.id, pose.at, pose.rot, pose.side).next().is_none();
+                assert_eq!(empty.fits(p.id, pose), fits, "empty rooms, {} at {pose:?}", p.refdes);
+            }
+            ordinary.place(p.id, p.at, p.rot, p.side);
+            empty.put(p.id, p.into());
         }
 
         let placement = PlacementIndex::new(&board, None);

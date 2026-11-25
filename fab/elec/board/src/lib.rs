@@ -235,46 +235,39 @@ impl Spot {
     }
 }
 
-/// A port's case geometry in its component's footprint frame. The keepout's height band
-/// is measured outward from its surface. In this frame, top is the component's own side.
+/// A keepout carried by a component, paired with the derived board set it replaces.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CarriedKeepout {
+    pub from: FeatureRef,
+    pub area: PolySet,
+    pub band: (Nm, Nm),
+    pub side: Side,
+}
+
+/// A port's room and keepout use board axes, with coordinates relative to its component's
+/// position. The keepout's side is a board surface and its band is measured outward from it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PortRoom {
     pub comp: CompId,
     pub room: Option<PolySet>,
-    pub keepout: Option<(PolySet, (Nm, Nm), Side)>,
+    pub keepout: Option<CarriedKeepout>,
 }
 
 impl PortRoom {
-    /// Place the room and keepout in board coordinates at a candidate component pose.
-    pub fn placed(&self, at: P, rot: Angle, side: Side) -> Self {
-        self.map_areas(side, |area| {
-            let mirrored;
-            let area = if side == Side::Bottom {
-                mirrored = area.mirrored_x(0);
-                &mirrored
-            } else {
-                area
-            };
-            area.rotated_about(P::ZERO, rot).translated(at)
-        })
-    }
-
-    /// Bring board-frame records back into the footprint frame of the evaluated pose.
-    pub fn in_part_frame(&self, at: P, rot: Angle, side: Side) -> Self {
-        self.map_areas(side, |area| {
-            let local = area.translated(at.neg()).rotated_about(P::ZERO, rot.neg());
-            if side == Side::Bottom { local.mirrored_x(0) } else { local }
-        })
-    }
-
-    fn map_areas(&self, side: Side, map: impl Fn(&PolySet) -> PolySet) -> Self {
+    /// Add the candidate component position to both areas.
+    pub fn placed(&self, at: P) -> Self {
         Self {
             comp: self.comp,
-            room: self.room.as_ref().map(&map),
-            keepout: self.keepout.as_ref().map(|(area, band, surface)| {
-                (map(area), *band, if side == Side::Bottom { surface.flipped() } else { *surface })
+            room: self.room.as_ref().map(|area| area.translated(at)),
+            keepout: self.keepout.as_ref().map(|k| CarriedKeepout {
+                from: k.from.clone(), area: k.area.translated(at), band: k.band, side: k.side,
             }),
         }
+    }
+
+    /// Express published board coordinates as offsets from the evaluated component position.
+    pub fn relative_to(&self, at: P) -> Self {
+        self.placed(at.neg())
     }
 }
 
@@ -978,14 +971,89 @@ impl Board {
 }
 
 #[test]
-fn a_bottom_port_room_mirrors_before_turning_and_keeps_its_outward_band() {
+fn a_port_room_moves_with_its_position_and_keeps_its_board_axes_and_surface() {
+    use fab_elec_core::{mm, BoardId};
+    use placement::{Conflict, PlacementIndex};
+
     let area = PolySet::from_ring_nonzero(vec![P::mm(1.0, 2.0), P::mm(4.0, 2.0), P::mm(1.0, 6.0)]);
-    let band = (fab_elec_core::mm(0.5), fab_elec_core::mm(2.0));
-    let local = PortRoom { comp: CompId(2), room: Some(area.clone()), keepout: Some((area, band, Side::Top)) };
+    let band = (mm(0.5), mm(2.0));
+    let from = FeatureRef::Panel("port A/Raised cover".into());
+    let local = PortRoom { comp: CompId(2), room: Some(area.clone()), keepout: Some(CarriedKeepout {
+        from: from.clone(), area, band, side: Side::Bottom,
+    }) };
     let at = P::mm(10.0, 20.0);
-    let placed = local.placed(at, Angle::QUARTER, Side::Bottom);
-    let expected = PolySet::from_ring_nonzero(vec![P::mm(8.0, 19.0), P::mm(8.0, 16.0), P::mm(4.0, 19.0)]);
+    let placed = local.placed(at);
+    let expected = PolySet::from_ring_nonzero(vec![P::mm(11.0, 22.0), P::mm(14.0, 22.0), P::mm(11.0, 26.0)]);
     assert_eq!(placed.room, Some(expected.clone()));
-    assert_eq!(placed.keepout, Some((expected, band, Side::Bottom)));
-    assert_eq!(placed.in_part_frame(at, Angle::QUARTER, Side::Bottom), local);
+    assert_eq!(placed.keepout, Some(CarriedKeepout { from: from.clone(), area: expected.clone(), band, side: Side::Bottom }));
+    assert_eq!(placed.relative_to(at), local);
+
+    let mut board = Board::new(BoardId(0), "placement");
+    let footprint = Arc::new(Footprint {
+        courtyard: PolySet::rect(BBox::new(P::mm(-0.1, -0.1), P::mm(0.1, 0.1))), ..Default::default()
+    });
+    let old = P::mm(12.0, 23.0); // Inside the published triangle, clear of the owner's body.
+    let by = P::mm(20.0, 0.0);
+    for (comp, pos, rot, height) in [
+        (local.comp, at, Angle::QUARTER, band.0),
+        (CompId(3), old.add(by), Angle::ZERO, band.1),
+        (CompId(4), P::ZERO, Angle::ZERO, band.0),
+    ] {
+        let id = board.alloc_id();
+        board.placed.push(Placed {
+            id, comp, at: pos, rot, side: Side::Bottom, footprint: footprint.clone(), body_z: Some((0, height)),
+            path: format!("part{}", comp.0), refdes: String::new(), pad_nets: vec![], locked: false, origin: Origin::Authored,
+            value: None, ref_label: None, value_label: None, legend: None,
+        });
+    }
+    let (owner, tall, short) = (board.placed[0].id, board.placed[1].id, board.placed[2].id);
+    let fixed_offset = P::mm(0.0, 10.0);
+    let other_offset = P::mm(0.0, 20.0);
+    let other = FeatureRef::Panel("port B/Raised cover".into());
+    // Both ports and the fixed record have the same reason. Publish B and the fixed one
+    // before A, but list A's port first. Include a second old copy from A's source.
+    for (source, offset) in [
+        (other.clone(), other_offset), (FeatureRef::Panel("Raised cover".into()), fixed_offset),
+        (from.clone(), P::ZERO), (from, P::mm(0.0, -10.0)),
+    ] {
+        let id = board.alloc_id();
+        board.keepouts.push(BoardKeepout {
+            id, area: expected.translated(offset), z: Some(band), layers: LayerSet::of(&[LayerId::B_CU]), forbid: Forbid::FOOTPRINTS,
+            reason: "Raised cover".into(), origin: Origin::Derived { from: source },
+        });
+    }
+    board.reindex();
+    let stationary = PortRoom { comp: CompId(4), room: None, keepout: Some(CarriedKeepout {
+        from: other, area: expected.translated(other_offset), band, side: Side::Bottom,
+    }) };
+    let ports = [local, stationary];
+    let moving = [owner].into_iter().collect();
+    let hits = |index: &PlacementIndex, id, pos, rot, side| {
+        index.pose_conflicts(id, pos, rot, side).filter_map(|c| match c {
+            Conflict::Keepout { owner, .. } => Some(owner),
+            _ => None,
+        }).collect::<Vec<_>>()
+    };
+    let bottom = Side::Bottom;
+    assert_eq!(hits(&PlacementIndex::without(&board, &moving), tall, old, Angle::ZERO, bottom), [board.keepouts[2].id]);
+    let mut index = PlacementIndex::with_carried_keepouts(&board, &moving, &ports);
+    assert!(hits(&index, tall, old, Angle::ZERO, bottom).is_empty(), "the moving part's published keepout drops out");
+    assert!(hits(&index, tall, old.add(P::mm(0.0, -10.0)), Angle::ZERO, bottom).is_empty());
+    assert_eq!(hits(&index, tall, old.add(other_offset), Angle::ZERO, bottom), [board.keepouts[0].id], "the other port stays exactly once");
+    assert_eq!(hits(&index, tall, old.add(fixed_offset), Angle::ZERO, bottom), [board.keepouts[1].id], "the fixed record stays exactly once");
+    assert_eq!(hits(&index, owner, at.add(by), Angle::ZERO, Side::Top), [tall], "the candidate keepout reaches the standing body");
+    index.place(owner, at.add(by), Angle::ZERO, Side::Top);
+    assert!(hits(&index, tall, old, Angle::ZERO, bottom).is_empty(), "the old position stays clear");
+    assert_eq!(hits(&index, tall, old.add(by), Angle::ZERO, bottom), [owner], "the carried band blocks the tall body at its new pose");
+    assert!(hits(&index, short, old.add(by), Angle::ZERO, bottom).is_empty(), "the shorter body ends at the band's lower face");
+    assert!(hits(&index, tall, old.add(by), Angle::ZERO, Side::Top).is_empty(), "the opposite surface stays clear");
+
+    board.placed[0].at = at.add(by);
+    board.placed[0].rot = Angle::ZERO;
+    board.placed[0].side = Side::Top;
+    let (projected, removed) = placement::projected_carried_keepouts(&board, &moving, &ports);
+    assert_eq!(removed, [board.keepouts[3].id].into_iter().collect());
+    let mut moved = board.keepouts[2].clone();
+    moved.area = moved.area.translated(by);
+    assert_eq!(projected, [(owner, moved)], "the check replaces only the moving owner's derived member");
 }

@@ -3,7 +3,7 @@
 
 use crate::gesture::{GestureId, Style};
 use crate::proposal::JobId;
-use fab_elec_board::{Board, BoardDelta, Connectivity, Placed, RuleMatrix, ZoneFill};
+use fab_elec_board::{Board, BoardDelta, Connectivity, Placed, PortRoom, RuleMatrix, ZoneFill};
 use fab_elec_circuit::Circuit;
 use fab_elec_core::{BBox, BoardId, Canon, ClassId, CompId, ContentHash, LayerSet, NetId};
 use std::sync::Arc;
@@ -127,6 +127,8 @@ pub struct PlaceJob {
     pub mode: PlaceMode,
     /// Standing panel parts left out of the requested scope.
     pub held: u32,
+    /// The unit's latest published port geometry, relative to each component's position in board axes.
+    pub rooms: Vec<PortRoom>,
     /// Parts of the circuit the board does not place yet, made by the host as the tray's drop
     /// makes them (footprint, pad nets, body band; ids from the base's `next_item` on), each at
     /// its spot in the row under the board: the job places them, and its proposal adds each on the

@@ -602,7 +602,7 @@ impl Engine {
         &self.results
     }
 
-    /// The evaluated board generation and part-frame rooms from its latest case publication.
+    /// The evaluated board generation and position-relative port rooms from its latest case publication.
     pub fn case_rooms(&self, unit: BoardId) -> Option<(u64, &[PortRoom])> {
         self.case_rooms.get(&unit).map(|r| (r.generation, r.ports.as_slice()))
     }
@@ -1526,7 +1526,12 @@ impl Engine {
         if let Some((_, _, job)) = &self.waiting_route {
             match self.base_of(job.unit()) {
                 Some(base) if base.exact => {
-                    let (ticket, by, job) = self.waiting_route.take().expect("a route is parked");
+                    let (ticket, by, mut job) = self.waiting_route.take().expect("a route is parked");
+                    if let Job::Place(place) = &mut job {
+                        // A publication can arrive while fills are pending. Its offsets from component
+                        // positions still apply when the board has since changed generation.
+                        place.rooms = self.case_rooms(place.unit).map_or_else(Vec::new, |(_, rooms)| rooms.to_vec());
+                    }
                     self.routed.insert(job.unit(), base.clone());
                     routes.push(RouteStart { ticket, by, job, base });
                 }

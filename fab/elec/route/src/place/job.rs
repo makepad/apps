@@ -37,6 +37,55 @@ pub(crate) struct PlaceOffer {
     pub metrics: PlaceMetrics,
 }
 
+impl PlaceJob {
+    /// Apply a placement proposal to a scratch board and check its carried keepouts at the
+    /// proposed poses. The published edit contains only the user's board operations.
+    pub fn check_proposal(&self, base: &Board, ops: &[BoardOp], state: &crate::check::State<'_>)
+        -> Result<(Board, crate::check::Outcome), fab_elec_board::OpError>
+    {
+        use crate::check::{check, new_or_worse, settle, FindingNets, Outcome, Settled};
+        use fab_elec_board::drc::drc_indexed;
+        use fab_elec_board::placement::projected_carried_keepouts;
+        use fab_elec_board::BoardDelta;
+        use fab_elec_circuit::CheckKind;
+        use fab_elec_core::Sel;
+
+        let mut board = base.clone();
+        if !self.rooms.iter().any(|p| p.keepout.is_some()) {
+            return check(&mut board, ops, state).map(|out| (board, out))
+        }
+        let Settled { applied, fills, mut index, mut change, conn } = settle(&mut board, ops, state)?;
+        let moving = PlaceProblem::new(&board, &self.scope).movables.iter().map(|p| p.item).collect();
+        let (projected, removed) = projected_carried_keepouts(&board, &moving, &self.rooms);
+        let mut owners = BTreeMap::new();
+        let mut updates: Vec<_> = removed.into_iter().map(BoardOp::Remove).collect();
+        for (owner, k) in projected {
+            owners.insert(k.id, owner);
+            match board.locate(k.id) {
+                Some((ItemKind::Keepout, i)) if board.keepouts[i] == k => {}
+                Some(_) => updates.push(BoardOp::Replace(Item::Keepout(k))),
+                None => updates.push(BoardOp::Add(Item::Keepout(k))),
+            }
+        }
+        // These areas forbid only bodies. They change the spatial index and the region to
+        // recheck, while the placement's fills and connectivity are already exact.
+        let generation = board.generation;
+        let projected = board.apply_batch(&updates, true).map_err(|(_, e)| e)?.delta;
+        board.generation = generation;
+        change.absorb(&index.update(&board, &fills, &projected, &[]));
+        let region = BoardDelta { bbox: applied.delta.bbox.union(projected.bbox), global: applied.delta.global, ..Default::default() };
+        let mut violations = drc_indexed(state.violations, &index, &board, &conn, state.rules, &region, &[]);
+        // On this snapshot each carried area has a board item id of its own. As in the
+        // placement index, its owner may stand in it. All other bodies still count.
+        violations.retain(|v| v.kind != CheckKind::Keepout || !v.items.iter().any(|s| {
+            let Sel::Item(_, id) = s else { return false };
+            owners.get(id).is_some_and(|&owner| v.items.contains(&Sel::Item(board.unit, owner)))
+        }));
+        let new = new_or_worse(state.violations, &FindingNets::of(base, state.conn), &violations, &FindingNets::of(&board, &conn));
+        Ok((board, Outcome { applied, fills, index, change, conn, violations, new }))
+    }
+}
+
 /// Run `job` on `base` (the unit's committed board), handing each proposal to `offer` with its
 /// step (the seeding's round) and whether it is the final one. The brought parts take ids from the
 /// base's `next_item` on, and one the base already places is left out: the host made them on the
@@ -59,7 +108,7 @@ pub(crate) fn run(
     progress.set_total(problem.movables.len() as u32);
     progress.set_phase(JobPhase::Seed { round: 0 });
     let mut poses = start.clone();
-    let opts = SeedOpts { demand: true, ..SeedOpts::default() };
+    let opts = SeedOpts { demand: true, rooms: job.rooms.clone(), ..SeedOpts::default() };
     let mut watch = Watch { base, held: job.held, add: &add, problem: &problem, start: &start, progress, offer, last: None, matching: false };
     let report = seed_watched(&board, &job.circuit, &problem, &mut poses, &opts, &mut watch, Some(&pool));
     let (step, mut last) = watch.last.take().expect("the seed tells of its first seeding");

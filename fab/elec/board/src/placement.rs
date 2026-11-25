@@ -2,7 +2,7 @@
 //! only positive polygon area counts, so abutting courtyards and keepouts are legal.
 
 use crate::drc::{board_keepouts, mm3, DrcKeepout, ScopeBox, KEEPOUT_MESSAGE};
-use crate::{Board, Hole, Placed, ARC_ERR};
+use crate::{Board, BoardKeepout, CarriedKeepout, Hole, Origin, Placed, PortRoom, ARC_ERR};
 use fab_elec_core::{Angle, BBox, Index, ItemId, LayerId, LayerSet, Nm, PolySet, Shape, Side, P};
 use fab_elec_parts::Forbid;
 use std::collections::{BTreeSet, HashMap};
@@ -78,7 +78,8 @@ pub fn pads_box(p: &Placed, rot: Angle, side: Side) -> BBox {
     pads_at(p, P::ZERO, rot, side).fold(BBox::EMPTY, |b, s| b.union(s.bbox()))
 }
 
-fn polygon_at(poly: &PolySet, at: P, rot: Angle, side: Side) -> PolySet {
+/// A footprint-frame polygon at a board pose, mirrored before turning on the bottom.
+pub fn polygon_at(poly: &PolySet, at: P, rot: Angle, side: Side) -> PolySet {
     let mirrored;
     let poly = if side == Side::Bottom {
         mirrored = poly.mirrored_x(0);
@@ -119,6 +120,19 @@ struct Keepout<'a> {
     /// What keeps the space clear (`BoardKeepout::reason`), for the finding; empty for a
     /// footprint's own keepout.
     reason: &'a str,
+}
+
+/// Visit the footprint's keepouts and the additional ones owned by this moving part.
+fn keepouts_at<'a>(part: &'a Placed, carried: &[(&'a CarriedKeepout, &'a str)], at: P, rot: Angle, side: Side, mut visit: impl FnMut(Keepout<'a>)) {
+    for k in part.footprint.keepouts.iter().filter(|k| k.forbid.has(Forbid::FOOTPRINTS)) {
+        visit(Keepout { owner: part.id, area: polygon_at(&k.area, at, rot, side), layers: k.layers, side: Some(side), z: None, reason: "" });
+    }
+    for &(k, reason) in carried {
+        visit(Keepout {
+            owner: part.id, area: k.area.translated(at), layers: LayerSet::EMPTY,
+            side: Some(k.side), z: Some(k.band), reason,
+        });
+    }
 }
 
 fn overlap(a: &PolySet, b: &PolySet) -> Option<P> {
@@ -204,6 +218,7 @@ pub struct PlacementIndex<'a> {
     courts: Vec<Courtyard<'a>>,
     court_index: Index<usize>,
     keepouts: Vec<Keepout<'a>>,
+    carried: HashMap<ItemId, Vec<(&'a CarriedKeepout, &'a str)>>,
     // Whole-board DRC queries the courtyard tree for each keepout. Only pose queries need
     // the reverse index, so DRC keeps its original build cost even on a keepout-heavy board.
     keepout_index: OnceLock<Index<usize>>,
@@ -216,6 +231,52 @@ pub struct PlacementIndex<'a> {
     through_shapes: Mutex<HashMap<(ItemId, Angle, Side), PolySet>>,
     /// Placer mode: a part without a courtyard takes its footprint's box.
     boxes: bool,
+}
+
+/// Match movers to their published geometry by derived source, independent of board order.
+struct CarriedSources<'a> {
+    replaced: BTreeSet<ItemId>,
+    moving: Vec<(&'a Placed, &'a CarriedKeepout, Option<&'a BoardKeepout>)>,
+}
+
+impl<'a> CarriedSources<'a> {
+    fn new(board: &'a Board, moving: &BTreeSet<ItemId>, ports: &'a [PortRoom]) -> Self {
+        let movers: HashMap<_, _> = moving.iter().filter_map(|&id| board.placed_item(id).map(|p| (p.comp, p))).collect();
+        let mut sets: HashMap<_, Vec<_>> = HashMap::new();
+        for k in &board.keepouts {
+            if let Origin::Derived { from } = &k.origin { sets.entry(from).or_default().push(k); }
+        }
+        let mut replaced = BTreeSet::new();
+        let mut carried = Vec::new();
+        for port in ports {
+            let (Some(k), Some(&p)) = (&port.keepout, movers.get(&port.comp)) else { continue };
+            let old = sets.get(&k.from).into_iter().flatten().copied();
+            replaced.extend(old.clone().map(|k| k.id));
+            carried.push((p, k, old.min_by_key(|k| k.id)));
+        }
+        Self { replaced, moving: carried }
+    }
+}
+
+/// On a posed board snapshot, the carried keepouts to replace or append for a placement
+/// check, each paired with its exempt owner, and any superseded ids to remove. Reuse a
+/// published id when available. Every old copy of a moving source is accounted for.
+pub fn projected_carried_keepouts(board: &Board, moving: &BTreeSet<ItemId>, ports: &[PortRoom]) -> (Vec<(ItemId, BoardKeepout)>, BTreeSet<ItemId>) {
+    let CarriedSources { mut replaced, moving } = CarriedSources::new(board, moving, ports);
+    let mut next = board.next_item;
+    let projected = moving.into_iter().map(|(p, k, published)| {
+        let id = published.map(|old| old.id).filter(|id| replaced.remove(id)).unwrap_or_else(|| {
+            let id = ItemId(next);
+            next += 1;
+            id
+        });
+        (p.id, BoardKeepout {
+            id, area: k.area.translated(p.at), z: Some(k.band),
+            layers: LayerSet::one(LayerId::F_CU.on(k.side)), forbid: Forbid::FOOTPRINTS,
+            reason: published.map_or_else(String::new, |old| old.reason.clone()), origin: Origin::Derived { from: k.from.clone() },
+        })
+    }).collect();
+    (projected, replaced)
 }
 
 impl<'a> PlacementIndex<'a> {
@@ -232,6 +293,22 @@ impl<'a> PlacementIndex<'a> {
     /// `place` puts each back at its pose. A part without a courtyard takes its footprint's box.
     pub fn without(board: &'a Board, moving: &BTreeSet<ItemId>) -> Self {
         Self::build(board, None, board_keepouts(board), moving, true)
+    }
+
+    /// The placer's snapshot with keepouts carried at their owners' positions. A moving owner's published
+    /// source drops out until `place`. Stationary sources remain in board space.
+    pub fn with_carried_keepouts(board: &'a Board, moving: &BTreeSet<ItemId>, ports: &'a [PortRoom]) -> Self {
+        if ports.is_empty() || moving.is_empty() { return Self::without(board, moving) }
+        let members = CarriedSources::new(board, moving, ports);
+        let mut carried = HashMap::<_, Vec<_>>::new();
+        for (p, k, published) in members.moving {
+            carried.entry(p.id).or_default().push((k, published.map_or("", |old| old.reason.as_str())));
+        }
+        let mut source = board_keepouts(board);
+        source.retain(|(owner, ..)| !members.replaced.contains(owner));
+        let mut index = Self::build(board, None, source, moving, true);
+        index.carried = carried;
+        index
     }
 
     fn build(board: &'a Board, scope: Option<BBox>, source: Vec<DrcKeepout>, out: &BTreeSet<ItemId>, boxes: bool) -> Self {
@@ -258,7 +335,7 @@ impl<'a> PlacementIndex<'a> {
         }).filter(|h| scope.is_none_or_box(&h.bbox)).collect();
         let hole_index = Index::build(holes.iter().enumerate().map(|(i, h)| (h.bbox, i)).collect());
         Self {
-            board, scope, courts, court_index, keepouts, keepout_index: OnceLock::new(), throughs,
+            board, scope, courts, court_index, keepouts, carried: HashMap::new(), keepout_index: OnceLock::new(), throughs,
             through_index: OnceLock::new(), holes, hole_index, through_shapes: Mutex::default(), boxes,
         }
     }
@@ -284,13 +361,13 @@ impl<'a> PlacementIndex<'a> {
             self.court_index.insert(bbox, self.courts.len());
             self.courts.push(Courtyard { part, side, area, bbox, exact });
         }
-        for k in part.footprint.keepouts.iter().filter(|k| k.forbid.has(Forbid::FOOTPRINTS)) {
-            let area = polygon_at(&k.area, at, rot, side);
+        let carried = self.carried.get(&id).map(Vec::as_slice).unwrap_or_default();
+        keepouts_at(part, carried, at, rot, side, |keepout| {
             if let Some(index) = self.keepout_index.get_mut() {
-                index.insert(area.bbox(), self.keepouts.len());
+                index.insert(keepout.area.bbox(), self.keepouts.len());
             }
-            self.keepouts.push(Keepout { owner: id, area, layers: k.layers, side: Some(side), z: None, reason: "" });
-        }
+            self.keepouts.push(keepout);
+        });
         if let Some(t) = Through::at(part, at, rot, side) {
             if let Some(index) = self.through_index.get_mut() {
                 index.insert(t.bbox, self.throughs.len());
@@ -490,12 +567,8 @@ impl<'a> PlacementIndex<'a> {
                     ControlFlow::Continue(())
                 });
             }
-            for k in part.footprint.keepouts.iter().filter(|k| k.forbid.has(Forbid::FOOTPRINTS)) {
-                let moved = Keepout {
-                    owner: id, area: polygon_at(&k.area, at, rot, side), layers: k.layers, side: Some(side), z: None, reason: "",
-                };
-                self.bodies_in(&moved, &mut hits);
-            }
+            let carried = self.carried.get(&id).map(Vec::as_slice).unwrap_or_default();
+            keepouts_at(part, carried, at, rot, side, |moved| self.bodies_in(&moved, &mut hits));
         }
         dedup_keepouts(&mut hits);
         courts.sort_unstable();

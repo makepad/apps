@@ -2,16 +2,20 @@
 //! wirelength and ratsnest-crossing costs. The legaliser and constructive placer build on
 //! this model and use the board's shared placement checks for candidate poses.
 
+mod cluster;
 mod cost;
 mod free;
 mod legal;
 mod problem;
+mod seed;
 
+pub use cluster::{clusters, Clusters, Pull};
 pub use cost::{Cost, CostTerms};
 pub use free::Free;
 pub use fab_elec_board::edge_parts_of as edge_parts;
 pub use legal::{legalise, LegalOpts, LegalReport};
 pub use problem::{BodyShape, Movable, Obstacle, PNet, PinRef, PlaceProblem, Pose};
+pub use seed::{seed, SeedOpts, SeedReport};
 
 #[cfg(test)]
 mod tests;

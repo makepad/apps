@@ -90,7 +90,7 @@ fn check_fixed_parts(mut board: Board) {
 }
 
 #[test]
-fn problem_cost_and_legalise() {
+fn problem_cost_legalise_and_seed() {
     for name in ["ledavr", "ledctl", "tonebox", "handheld", "drum16-placed"] {
         let started = Instant::now();
         let (board, circuit) = fixture(name);
@@ -102,6 +102,7 @@ fn problem_cost_and_legalise() {
             check_fixed_parts((*board).clone());
         }
         check_legalise(name, &board, &circuit, &problem);
+        check_seed(name, &board, &circuit, &problem);
         let mut poses: Vec<_> = problem.movables.iter().map(|m| m.start).collect();
         let mut cost = Cost::new(&problem, &poses);
         let initial = cost.terms();
@@ -331,3 +332,94 @@ fn check_legalise(name: &str, board: &Board, circuit: &fab_elec_circuit::Circuit
     legal(name, "no room", &posed(&small, problem, &poses, &report.unplaced), problem, &opts.edge);
 }
 
+/// The constructive seed from the circuit alone, on each hand-placed fixture: every part finds
+/// room, legally; the circuit's intents hold (a fixed part keeps its pose on its edge, a `side`
+/// intent sets the side, every other part keeps its side, a locked part stays); the nets come out
+/// no longer than 1.6 x the hand placement's; each inferred decoupling capacitor lands by its IC;
+/// and the same input gives the same placement.
+fn check_seed(name: &str, board: &Board, circuit: &fab_elec_circuit::Circuit, problem: &PlaceProblem) {
+    use fab_elec_circuit::{Intent, Target};
+    use fab_elec_board::placement::placed_courtyard;
+    let comps = |t: &Target| match *t {
+        Target::Comp(c) | Target::Pin(c, _) => vec![c],
+        Target::Block(b) => circuit.block_comps(b),
+    };
+    let fixed: Vec<_> = circuit.intents.iter().filter_map(|i| match i { Intent::Fixed { t, .. } => Some(comps(t)), _ => None }).flatten().collect();
+    let sided: Vec<_> = circuit.intents.iter().filter_map(|i| match i {
+        Intent::Side { t, side } => Some(comps(t).into_iter().map(|c| (c, *side)).collect::<Vec<_>>()), _ => None,
+    }).flatten().collect();
+    // Every fixture fixes its USB connector to an edge; ledctl and handheld put a part on the
+    // bottom by intent. Without them the checks below would hold for nothing.
+    assert!(!["ledctl", "handheld"].contains(&name) || !sided.is_empty(), "{name}: the fixture has a side intent");
+    assert!(!fixed.is_empty(), "{name}: the fixture fixes a part to an edge");
+
+    let hand: Vec<_> = problem.movables.iter().map(|m| m.start).collect();
+    // Each sided part starts on the wrong side: the intent, not the start, decides.
+    let side_of = |c| sided.iter().find(|s| s.0 == c).map(|s| s.1);
+    let start: Vec<_> = problem.movables.iter().zip(&hand)
+        .map(|(m, &pose)| Pose { side: side_of(m.comp).map_or(pose.side, Side::flipped), ..pose }).collect();
+    let mut poses = start.clone();
+    let report = seed(board, circuit, problem, &mut poses, &SeedOpts::default());
+    assert!(report.unplaced.is_empty(), "{name}: seed: every part finds room: {:?}", report.unplaced);
+    legal(name, "seed", &posed(board, problem, &poses, &[]), problem, &edge_parts(circuit));
+    for (i, m) in problem.movables.iter().enumerate() {
+        let p = board.placed_item(m.item).expect("a movable is on the board");
+        assert_eq!(poses[i].side, side_of(m.comp).unwrap_or(hand[i].side), "{name}: seed: {} sits on its intent's side, else its own", p.refdes);
+        if fixed.contains(&m.comp) {
+            assert_eq!(poses[i], hand[i], "{name}: seed: {}, fixed by the circuit, keeps its pose", p.refdes);
+        }
+    }
+    // What a part or block fixed to an edge holds there (a block's connector) reaches the edge.
+    let seeded = posed(board, problem, &poses, &[]);
+    let out = seeded.outline_bbox();
+    for intent in &circuit.intents {
+        let Intent::Fixed { t, edge: Some(_), .. } = intent else { continue };
+        let gap = comps(t).iter().filter_map(|&c| seeded.placed_of(c)).map(|p| {
+            let court = placed_courtyard(p).bbox();
+            [court.min.x - out.min.x, out.max.x - court.max.x, court.min.y - out.min.y, out.max.y - court.max.y].into_iter().min().unwrap()
+        }).min().expect("a fixed target is placed");
+        assert!(gap <= 1_000_000, "{name}: seed: what {t:?} fixes to an edge reaches it ({gap} nm in)");
+    }
+    if name == "ledctl" {
+        // A locked part is no movable: it stays, and the rest pack round it.
+        let mut locked = board.clone();
+        let k = (0..locked.placed.len()).filter(|&k| !fixed.contains(&locked.placed[k].comp))
+            .max_by_key(|&k| (locked.placed[k].footprint.pads.len(), std::cmp::Reverse(k))).expect("parts");
+        locked.placed[k].locked = true;
+        let kept = locked.placed[k].clone();
+        let problem = PlaceProblem::new(&locked, &[]);
+        assert!(problem.movables.iter().all(|m| m.item != kept.id), "{name}: seed: a locked part is no movable");
+        let mut poses: Vec<_> = problem.movables.iter().map(|m| m.start).collect();
+        let report = seed(&locked, circuit, &problem, &mut poses, &SeedOpts::default());
+        assert!(report.unplaced.is_empty(), "{name}: seed round a locked part: every part finds room");
+        let b = posed(&locked, &problem, &poses, &[]);
+        legal(name, "seed round a locked part", &b, &problem, &edge_parts(circuit));
+        let p = b.placed_item(kept.id).expect("the locked part");
+        assert_eq!((p.at, p.rot, p.side), (kept.at, kept.rot, kept.side), "{name}: seed: the locked {} stays", kept.refdes);
+    }
+    let (ours, theirs) = (Cost::new(problem, &poses).terms().wirelength, Cost::new(problem, &hand).terms().wirelength);
+    assert!(ours * 10 <= theirs * 16, "{name}: seed: wirelength {ours} within 1.6 x the hand placement's {theirs}");
+
+    // A capacitor's pad to its IC's pad on the same net, nearest pair.
+    let index = |c| problem.movables.iter().position(|m| m.comp == c).expect("a decoupling part is movable");
+    let gap = |poses: &[Pose], cap: usize, ic: usize| {
+        let (a, b) = (&problem.movables[cap], &problem.movables[ic]);
+        let mut best = f64::MAX;
+        for (i, net) in a.pad_nets.iter().enumerate() {
+            for (j, other) in b.pad_nets.iter().enumerate() {
+                if net.is_some() && net == other {
+                    best = best.min(a.pad_at(PadIx(i as u16), poses[cap]).dist(b.pad_at(PadIx(j as u16), poses[ic])));
+                }
+            }
+        }
+        best
+    };
+    assert!(!report.decoupling.is_empty(), "{name}: seed: decoupling capacitors are inferred");
+    let gaps: Vec<_> = report.decoupling.iter().map(|&(c, u)| (gap(&poses, index(c), index(u)), gap(&hand, index(c), index(u)))).collect();
+    let worst_hand = gaps.iter().map(|g| g.1).fold(2e6, f64::max);
+    assert!(gaps.iter().all(|g| g.0 <= worst_hand), "{name}: seed: each decoupling capacitor sits no farther from its IC than the hand placement's farthest (or 2 mm): (ours, hand) nm {gaps:?}");
+
+    let mut again = start.clone();
+    assert_eq!(seed(board, circuit, problem, &mut again, &SeedOpts::default()), report, "{name}: seed: the same report twice");
+    assert_eq!(again, poses, "{name}: seed: the same placement twice");
+}

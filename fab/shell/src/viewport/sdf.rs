@@ -75,7 +75,7 @@ fn tint_of(state: &AppState, object: &str) -> Vec<(u32, f32)> {
     for p in picks.list.iter().filter(|p| p.object == object) {
         add(&p.tint, if picks.lit.as_deref() == Some(p.id.as_str()) { TINT_LIT } else { TINT_PICKED });
     }
-    if let Some(u) = picks.under.as_ref().filter(|u| u.object == object && picks.other.is_none()) {
+    if let Some(u) = picks.under.as_ref().filter(|u| u.object == object && picks.other.is_none() && picks.menu.is_none()) {
         add(&u.tint, TINT_UNDER);
     }
     out
@@ -101,7 +101,7 @@ pub(super) fn tint_key(state: &AppState) -> u64 {
     for p in picks.list.iter() {
         add(&p.object, &p.tint, if picks.lit.as_deref() == Some(p.id.as_str()) { TINT_LIT } else { TINT_PICKED });
     }
-    if let Some(u) = picks.under.as_ref().filter(|_| picks.other.is_none()) {
+    if let Some(u) = picks.under.as_ref().filter(|_| picks.other.is_none() && picks.menu.is_none()) {
         add(&u.object, &u.tint, TINT_UNDER);
     }
     h.finish()

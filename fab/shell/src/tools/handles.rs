@@ -23,6 +23,7 @@ use crate::handle_style::*;
 use crate::params::*;
 use crate::ui::parts::active_part;
 use super::fine_drag::{inside, readout_rect, Fine, SNAP_DEG, SNAP_MM, SNAP_SCALE};
+use super::picks;
 use makepad_widgets_core::*;
 
 script_mod! {
@@ -266,6 +267,14 @@ pub struct FabShapeHandles {
     hold: Timer,
     #[rust]
     held: Option<(DVec2, bool, bool)>,
+    /// The right press waiting for the ring, and the latest position within its travel threshold.
+    #[rust]
+    menu_down: Option<(DVec2, DVec2)>,
+    #[rust]
+    menu_hold: Timer,
+    /// Keep grips and other widgets underneath the ring from capturing its next click.
+    #[rust]
+    menu_lock: Option<makepad_platform::event::SweepLock>,
     /// Where the last click picked, until the pointer moves off it: a press there is the pick's
     /// (a double click's second), though the first click's part now shows a handle under it.
     #[rust]
@@ -287,6 +296,7 @@ pub struct FabShapeHandles {
 
 /// How long a press is held still before Select Other opens (seconds).
 const HOLD_SECONDS: f64 = 0.45;
+const MENU_HOLD_SECONDS: f64 = 0.3;
 
 fn mm(p: V3) -> Vec3f {
     vec3(p[0] as f32 * 0.001, p[1] as f32 * 0.001, p[2] as f32 * 0.001)
@@ -694,6 +704,116 @@ impl FabShapeHandles {
         (ptr.origin, ptr.dir, super::picks::pixel(state.view.camera(self.pane), self.area.rect(cx)))
     }
 
+    fn cancel_menu_hold(&mut self, cx: &mut Cx) {
+        if self.menu_down.take().is_some() {
+            cx.stop_timer(self.menu_hold);
+        }
+    }
+
+    fn open_menu(&mut self, cx: &mut Cx, state: &mut AppState) {
+        let Some((at, pointer)) = self.menu_down.take() else { return };
+        let Some(&view) = state.ui.plate_keys.get(self.pane.0 as usize) else { return };
+        if state.picks.other.is_some() || !cx.fingers.is_area_captured(view) { return; }
+        let items = picks::menu_items(&state.picks.list, state.picks.repeat.as_ref());
+        if items.is_empty() { return; }
+        let Some(lock) = cx.acquire_sweep_lock(view) else { return };
+        let mut menu = picks::MarkingMenu::open(self.pane, view.rect(cx), at, items);
+        menu.pointer = pointer;
+        self.menu_lock = Some(lock);
+        state.picks.menu = Some(menu);
+        self.press = None;
+        self.held = None;
+        cx.stop_timer(self.hold);
+        cx.action(picks::PickAction::Hover(None));
+        // the view drops what a click would take while the ring is up
+        crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(viewport)]);
+    }
+
+    fn close_menu(&mut self, cx: &mut Cx, state: &mut AppState) {
+        self.menu_lock = None;
+        state.picks.menu = None;
+        crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(viewport)]);
+    }
+
+    /// The stage forwards the viewport's pointer even when the navigator consumed it.
+    fn menu_input(&mut self, cx: &mut Cx, input: &ViewportInput, state: &mut AppState) -> bool {
+        if let Some(menu) = &mut state.picks.menu {
+            if menu.pane != self.pane { return true; }
+            menu.fit(input.rect);
+            let pos = match input.kind {
+                ViewportInputKind::PointerDown { pos, .. } | ViewportInputKind::PointerMove { pos, .. }
+                | ViewportInputKind::PointerUp { pos, .. } => pos,
+                ViewportInputKind::HoverOut => {
+                    // A captured, cancelled or off-view release is forwarded as HoverOut.
+                    if menu.stroke || menu.press {
+                        self.close_menu(cx, state);
+                    } else if menu.hot.take().is_some() {
+                        crate::ui::redraw(cx, &[ids!(tool_overlay)]);
+                    }
+                    return true;
+                }
+                _ => return true,
+            };
+            let mut changed = pos != menu.pointer;
+            if changed || !matches!(input.kind, ViewportInputKind::PointerUp { .. }) {
+                let hot = picks::menu_hot(menu, &menu.layout, pos);
+                changed |= hot != menu.hot;
+                menu.pointer = pos;
+                menu.hot = hot;
+            }
+            match input.kind {
+                ViewportInputKind::PointerDown { .. } if !menu.stroke => menu.press = true,
+                ViewportInputKind::PointerUp { .. } if menu.stroke || menu.press => {
+                    if menu.stroke && menu.hot.is_none() {
+                        menu.stroke = false;
+                        changed = true;
+                    } else {
+                        if let Some(item) = menu.items.iter().find(|item| Some(item.slot) == menu.hot) {
+                            cx.action(ShellAction::Command(item.command.into()));
+                        }
+                        self.close_menu(cx, state);
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+            if changed { crate::ui::redraw(cx, &[ids!(tool_overlay)]); }
+            return true;
+        }
+        // The ordinary viewport input reflects x for a See through camera. The strip and
+        // ring use window points; once open the viewport forwards those directly.
+        let window_point = |pos: DVec2| {
+            if state.view.pane(self.pane).link.how() == Some(LinkHow::Through) {
+                dvec2(2.0 * input.rect.pos.x + input.rect.size.x - pos.x, pos.y)
+            } else { pos }
+        };
+        match input.kind {
+            ViewportInputKind::PointerDown { button: PointerButton::Secondary, pos, .. }
+                if picks::active(state) && state.picks.other.is_none() && self.drag.is_none() && !state.picks.list.is_empty() => {
+                // Every nonempty list offers at least Insert Selector.
+                let pos = window_point(pos);
+                self.cancel_menu_hold(cx);
+                if !picks::on_strip(input.rect, &state.picks.list, pos) {
+                    self.menu_down = Some((pos, pos));
+                    self.menu_hold = cx.start_timeout(MENU_HOLD_SECONDS);
+                }
+            }
+            ViewportInputKind::PointerMove { pos, buttons, .. } => {
+                if let Some((at, pointer)) = &mut self.menu_down {
+                    let pos = window_point(pos);
+                    if buttons & 2 == 0 || pos.distance(at) >= crate::nav::DRAG_THRESHOLD_PT {
+                        self.cancel_menu_hold(cx);
+                    } else {
+                        *pointer = pos;
+                    }
+                }
+            }
+            ViewportInputKind::PointerUp { button: PointerButton::Secondary, .. } | ViewportInputKind::HoverOut => self.cancel_menu_hold(cx),
+            _ => {}
+        }
+        false
+    }
+
     /// The Edit shape mode's picks: hover asks what a click would take, a click picks (Shift
     /// adds, a double click the body), a press held still opens Select Other. A press on a
     /// handle is the handle's.
@@ -768,6 +888,7 @@ impl FabShapeHandles {
     }
 
     pub(crate) fn handle_viewport_input(&mut self, cx: &mut Cx, input: &ViewportInput, state: &mut AppState) {
+        if self.menu_input(cx, input, state) { return; }
         if self.drag.is_some() || self.editing.is_some() { return; }
         self.pick_input(cx, input, state);
         match input.kind {
@@ -846,6 +967,31 @@ impl Widget for FabShapeHandles {
         if self.next_frame.is_event(event).is_some() {
             self.draw_prim.redraw(cx);
         }
+        let Some(state) = scope.data.get_mut::<AppState>() else { return };
+        if self.menu_down.is_some() || self.menu_lock.is_some() {
+            let cancel = match event {
+                // Once open, Escape closes the menu at the viewport before its tool sees the key.
+                Event::KeyDown(ke) => self.menu_down.is_some() && ke.key_code == KeyCode::Escape,
+                Event::WindowLostFocus(_) | Event::Pause | Event::Background => true,
+                Event::MouseUp(e) => !self.area.clipped_rect(cx).contains(e.abs),
+                // The stage forwards mouse and touch events but not a standalone capture cancellation.
+                Event::FingerCancel(_) => state.ui.plate_keys.get(self.pane.0 as usize)
+                    .is_some_and(|&view| matches!(event.hits(cx, view), Hit::FingerUp(e) if e.cancelled)),
+                _ => false,
+            };
+            if cancel || !picks::active(state) || self.menu_lock.as_ref().is_some_and(|lock| !lock.is_active()) {
+                self.cancel_menu_hold(cx);
+                if state.picks.menu.as_ref().is_some_and(|m| m.pane == self.pane) {
+                    self.close_menu(cx, state);
+                    return;
+                }
+            }
+            if self.menu_hold.is_event(event).is_some() && state.picks.menu.is_none() {
+                self.open_menu(cx, state);
+            }
+        }
+        if state.picks.menu.is_some() { return; }
+        self.menu_lock = None;
         self.open_command_box(cx, scope);
         let Some(state) = scope.data.get_mut::<AppState>() else { return };
         // A press held still in the Edit shape mode: Select Other at the pointer, and no click.

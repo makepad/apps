@@ -3474,19 +3474,13 @@ impl ElecHost {
         let arg = |name: &str| held.args.iter().find(|(key, _)| key == name).map(|(_, value)| value.as_str());
         let root = elec_export::root(self.project.as_deref());
         let design = snap.design.clone();
-        let fills_of = |unit: BoardId| snap.fills.iter()
-            .find(|fills| fills.unit == Some(unit) && fills.of == fab_elec_view::StateOf::Committed)
-            .map_or_else(Arc::default, |fills| fills.value.clone());
         let job: Box<dyn FnOnce() -> Result<elec_export::Exported, String> + Send> = if held.name == EXPORT {
             let unit = match fab_elec_host::edit_actions::board_unit(&design, "board", arg("board")) {
                 Ok(unit) => unit,
                 Err(diag) => return self.export_failed(held.call, diag.message),
             };
-            let profile = arg("profile").map(str::to_string).or_else(|| unit.factory.clone())
-                .unwrap_or_else(|| fab_elec_cam::PROFILES[0].to_string());
-            let job = elec_export::ExportJob {
-                fills: fills_of(unit.id), unit: unit.id, profile, folder: elec_export::folder_of(&root, &unit.name), design: design.clone(),
-            };
+            let folder = elec_export::Folder::Project(elec_export::folder_of(&root, &unit.name));
+            let job = elec_export::ExportJob::from_snapshot(&snap, unit, arg("profile"), folder);
             Box::new(move || elec_export::export(job))
         } else {
             let last = match arg("folder") {
@@ -3507,7 +3501,7 @@ impl ElecHost {
                     None => return self.export_failed(held.call, "folder: nothing was exported since the plate opened; name the folder".into()),
                 },
             };
-            let fills = fills_of(last.unit);
+            let fills = elec_export::committed_fills(&snap, last.unit);
             Box::new(move || elec_export::validate(&design, &fills, &last))
         };
         let (tx, rx) = to_ui_oneshot();

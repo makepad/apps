@@ -248,6 +248,13 @@ pub enum OpticsSource {
     Measured,
 }
 
+/// The board surface from which a keepout's height band is measured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeepoutSide {
+    Top,
+    Bottom,
+}
+
 /// This records space on a board that this part keeps clear of other parts.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Keepout {
@@ -258,8 +265,10 @@ pub struct Keepout {
     /// This is the outline in the board's own frame, in kernel units, with the board's
     /// x and y coordinates.
     pub area: Vec<[f64; 2]>,
-    /// This is the occupied band `[low, high]`, in kernel units, measured up from the
-    /// board's top surface.
+    /// The board surface the band is measured from (`@top` unless the record says `@bottom`).
+    pub side: KeepoutSide,
+    /// This is the occupied band `[low, high]`, in kernel units, measured outward from the
+    /// board's surface on `side`.
     pub z: [f64; 2],
 }
 

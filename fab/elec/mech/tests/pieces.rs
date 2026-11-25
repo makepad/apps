@@ -11,7 +11,7 @@ use fab_model::eval::Evaluator;
 use fab_model::program::split_id;
 use fab_model::{Change, FabModel, PlaceArg};
 use fab_plate::machine::Machine;
-use fab_plate::{Optics, OpticsSource, PartMesh};
+use fab_plate::{KeepoutSide, Optics, OpticsSource, PartMesh};
 
 const CASE: &str = r#"use mod.model.*
 use mod.fab.*
@@ -74,6 +74,15 @@ fn a_vented_snapped_case_with_a_cable_exit_builds_closed_and_prints_clean() {
     let names: Vec<&str> = e.plate.parts.iter().map(|p| p.name.as_str()).collect();
     let part = |n: &str| e.plate.parts.iter().find(|p| p.name == n).unwrap_or_else(|| panic!("{n} on the plate: {names:?}"));
     let (base, lid) = (part("Base"), part("Lid"));
+    for (part, side, corner, hole) in [(base, KeepoutSide::Bottom, "Rest pin", "Standoff"),
+                                       (lid, KeepoutSide::Top, "Corner presser", "Lid post")] {
+        assert_eq!(part.keepouts.len(), 4, "{}: one record per support it carries", part.name);
+        assert!(part.keepouts.iter().all(|k| k.side == side && k.board == unit.name), "{}: every record is on its side of this board", part.name);
+        assert_eq!(part.keepouts.iter().filter(|k| k.name == corner).count(), 2, "{}: a {corner} at each corner no hole holds", part.name);
+        for h in &pcb.holes {
+            assert!(part.keepouts.iter().any(|k| k.name == format!("{hole} {}", h.name)), "{}: a {hole} at {}", part.name, h.name);
+        }
+    }
     assert_eq!(base.mesh.open_edges(), 0, "the vented base is closed");
     assert_eq!(lid.mesh.open_edges(), 0, "the vented lid with its snap bumps is closed");
     assert!(base.mesh.bounds().min[2].abs() < 1e-6 && lid.mesh.bounds().min[2].abs() < 1e-6, "both stand on the bed (the lid on its roof)");
@@ -256,7 +265,10 @@ fn light_pipes_carry_each_led_through_the_lid_and_print_into_it() {
     // naming the board and the block's LEDs, over every channel and its 1.2mm wall, from the
     // block's underside up to the roof's, measured from the board's top surface.
     assert!(pipes.iter().all(|&i| parts[i].keepouts.is_empty()), "the pipes keep no board space of their own");
-    let [block] = parts[lid].keepouts.as_slice() else { panic!("the lid keeps one block's board space: {:?}", parts[lid].keepouts) };
+    let mut blocks = parts[lid].keepouts.iter().filter(|k| k.name.starts_with("Light pipe block "));
+    let block = blocks.next().expect("the lid reserves its light block's board space");
+    assert!(blocks.next().is_none(), "the eight LEDs share one light block");
+    assert_eq!(block.side, KeepoutSide::Top, "the block's band is above the board's top surface");
     assert_eq!(block.board, "ledctl", "the record names its board");
     assert!(leds.iter().all(|port| block.name.split(' ').any(|word| word == port.refdes)), "the record names the block by its LEDs: {}", block.name);
     let xs: Vec<f64> = leds.iter().map(|port| to_mm(port.at[0])).collect();

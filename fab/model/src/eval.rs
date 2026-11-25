@@ -2487,6 +2487,10 @@ impl Evaluator {
                     board: k.board.clone(),
                     name: k.name.clone(),
                     area: k.area.clone(),
+                    side: match k.side {
+                        makepad_model_script::lang::KeepoutSide::Top => fab_plate::KeepoutSide::Top,
+                        makepad_model_script::lang::KeepoutSide::Bottom => fab_plate::KeepoutSide::Bottom,
+                    },
                     z: k.z,
                 }).collect();
                 // The bodies an object lists print as one: its placement's id glues them.

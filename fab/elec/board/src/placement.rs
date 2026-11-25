@@ -110,12 +110,15 @@ pub enum Conflict {
     Keepout { owner: ItemId, at: P, message: String },
 }
 
-struct Keepout {
+struct Keepout<'a> {
     owner: ItemId,
     area: PolySet,
     layers: LayerSet,
     side: Option<Side>,
     z: Option<(Nm, Nm)>,
+    /// What keeps the space clear (`BoardKeepout::reason`), for the finding; empty for a
+    /// footprint's own keepout.
+    reason: &'a str,
 }
 
 fn overlap(a: &PolySet, b: &PolySet) -> Option<P> {
@@ -131,7 +134,7 @@ fn courtyard_hit(a: &PolySet, side: Side, b: &PolySet, other_side: Side) -> Opti
 // Keep both roles until after sorting: a footprint can both own and violate a keepout.
 type KeepoutHit = (ItemId, ItemId, P, String);
 
-impl Keepout {
+impl Keepout<'_> {
     fn hit(&self, p: &Placed, side: Side, courtyard: &PolySet) -> Option<KeepoutHit> {
         let same_side = self.side.map_or_else(
             || self.layers.has(if side == Side::Top { LayerId::F_CU } else { LayerId::B_CU }),
@@ -141,8 +144,8 @@ impl Keepout {
         let at = overlap(courtyard, &self.area)?;
         let message = match (p.body_z, self.z) {
             (Some((b0, b1)), Some((k0, k1))) => format!(
-                "body {}-{} mm high reaches into the keepout's {}-{} mm band",
-                mm3(b0), mm3(b1), mm3(k0), mm3(k1)
+                "body {}-{} mm high reaches into {} {}-{} mm band",
+                mm3(b0), mm3(b1), if self.reason.is_empty() { "the keepout's".to_owned() } else { format!("{}'s", self.reason) }, mm3(k0), mm3(k1)
             ),
             _ => KEEPOUT_MESSAGE.into(),
         };
@@ -200,7 +203,7 @@ pub struct PlacementIndex<'a> {
     scope: Option<BBox>,
     courts: Vec<Courtyard<'a>>,
     court_index: Index<usize>,
-    keepouts: Vec<Keepout>,
+    keepouts: Vec<Keepout<'a>>,
     // Whole-board DRC queries the courtyard tree for each keepout. Only pose queries need
     // the reverse index, so DRC keeps its original build cost even on a keepout-heavy board.
     keepout_index: OnceLock<Index<usize>>,
@@ -240,10 +243,12 @@ impl<'a> PlacementIndex<'a> {
             (!area.is_empty() && scope.is_none_or_box(&bbox)).then_some(Courtyard { part, side: part.side, area, bbox, exact })
         }).collect();
         let court_index = Index::build(courts.iter().enumerate().map(|(i, c)| (c.bbox, i)).collect());
+        // O(board keepouts) once: a finding names the board keepout a body reaches.
+        let reasons: HashMap<ItemId, &'a str> = board.keepouts.iter().map(|k| (k.id, k.reason.as_str())).collect();
         let keepouts: Vec<_> = source.into_iter().filter_map(|(owner, area, layers, forbid, side, z)| {
             if !forbid.has(Forbid::FOOTPRINTS) || out.contains(&owner) { return None }
             let Shape::Poly(area) = area else { return None };
-            Some(Keepout { owner, area, layers, side, z })
+            Some(Keepout { owner, area, layers, side, z, reason: reasons.get(&owner).copied().unwrap_or("") })
         }).collect();
         let throughs = board.placed.iter().filter(|part| !out.contains(&part.id) && scope.is_none_or_box(&part.bbox()))
             .filter_map(|part| Through::at(part, part.at, part.rot, part.side)).collect();
@@ -284,7 +289,7 @@ impl<'a> PlacementIndex<'a> {
             if let Some(index) = self.keepout_index.get_mut() {
                 index.insert(area.bbox(), self.keepouts.len());
             }
-            self.keepouts.push(Keepout { owner: id, area, layers: k.layers, side: Some(side), z: None });
+            self.keepouts.push(Keepout { owner: id, area, layers: k.layers, side: Some(side), z: None, reason: "" });
         }
         if let Some(t) = Through::at(part, at, rot, side) {
             if let Some(index) = self.through_index.get_mut() {
@@ -487,7 +492,7 @@ impl<'a> PlacementIndex<'a> {
             }
             for k in part.footprint.keepouts.iter().filter(|k| k.forbid.has(Forbid::FOOTPRINTS)) {
                 let moved = Keepout {
-                    owner: id, area: polygon_at(&k.area, at, rot, side), layers: k.layers, side: Some(side), z: None,
+                    owner: id, area: polygon_at(&k.area, at, rot, side), layers: k.layers, side: Some(side), z: None, reason: "",
                 };
                 self.bodies_in(&moved, &mut hits);
             }

@@ -3194,17 +3194,21 @@ fn a_solid_states_how_light_passes_through_it() {
 
 #[test]
 fn a_solid_keeps_board_space_clear() {
-    use fab_plate::Keepout;
+    use fab_plate::{Keepout, KeepoutSide};
 
     let (mut m, mut e) = setup();
     let record = r#"{board: "ledavr" name: "Pipe block" area: [[0mm, 0mm], [4mm, 0mm], [4mm, 2mm], [0mm, 2mm]] z: [1mm, 5mm]}"#;
-    let body = format!("let plain = m.box({{size: [4mm 4mm 4mm]}})\nlet held = m.keepouts(m.box({{size: [2mm 4mm 2mm] at: [2mm 0 0]}}), [{record}])\nobject([plain, held], name: \"Lid\")\n");
-    let expected = vec![Keepout {
+    let bottom = record.replace("name:", "side: @bottom name:");
+    let records = format!("{record}, {bottom}");
+    let body = format!("let plain = m.box({{size: [4mm 4mm 4mm]}})\nlet held = m.keepouts(m.box({{size: [2mm 4mm 2mm] at: [2mm 0 0]}}), [{records}])\nobject([plain, held], name: \"Lid\")\n");
+    let top = Keepout {
         board: "ledavr".into(),
         name: "Pipe block".into(),
         area: vec![[0.0, 0.0], [4.0, 0.0], [4.0, 2.0], [0.0, 2.0]],
+        side: KeepoutSide::Top,
         z: [1.0, 5.0],
-    }];
+    };
+    let expected = [top.clone(), Keepout { side: KeepoutSide::Bottom, ..top }];
     let (_, _, lid) = program(&mut m, &mut e, "keepouts", &body);
     assert_eq!(lid.plate.parts.len(), 2, "the object's two bodies have their own parts");
     let plain = lid.plate.parts.iter().find(|p| p.object == "t/plain").unwrap();
@@ -3218,7 +3222,7 @@ fn a_solid_keeps_board_space_clear() {
     assert_eq!(joined.plate.parts.len(), 1, "only the union is emitted");
     assert!(joined.plate.parts[0].keepouts.is_empty(), "a boolean does not inherit an operand's keepouts");
 
-    let inserts = body.replace("object([plain, held], name: \"Lid\")", &format!("object(plain, name: \"Lid\")\ninsert(held, name: \"Pipe\", into: \"Lid\")\ninsert(m.box({{size: [1mm 1mm 1mm] keepouts: [{record}]}}), name: \"Field\", into: \"Lid\")"));
+    let inserts = body.replace("object([plain, held], name: \"Lid\")", &format!("object(plain, name: \"Lid\")\ninsert(held, name: \"Pipe\", into: \"Lid\")\ninsert(m.box({{size: [1mm 1mm 1mm] keepouts: [{records}]}}), name: \"Field\", into: \"Lid\")"));
     let (_, _, inserted) = program(&mut m, &mut e, "insert-keepouts", &inserts);
     assert_eq!(inserted.plate.parts.len(), 1, "only the host prints");
     assert!(inserted.plate.parts[0].keepouts.is_empty(), "inserts do not tag their host");
@@ -3231,6 +3235,8 @@ fn a_solid_keeps_board_space_clear() {
     for (record, field) in [
         (record.replace("[[0mm, 0mm], [4mm, 0mm], [4mm, 2mm], [0mm, 2mm]]", "[[0mm, 0mm], [4mm, 0mm]]"), "keepouts.area"),
         (record.replace("[1mm, 5mm]", "[3mm, 1mm]"), "keepouts.z"),
+        (bottom.replace("@bottom", "@left"), "keepouts.side"),
+        (bottom.replace("@bottom", "\"bottom\""), "keepouts.side"),
     ] {
         for solid in [
             format!("m.keepouts(m.box({{size: [1mm 1mm 1mm]}}), [{record}])"),

@@ -1681,10 +1681,13 @@ impl Widget for FabStage {
             self.draw_keys.view_bar = None;
             cx.action(PrintAction::ShowModel(!state.print.play.show_model));
         }
-        if bar.radio_button(cx, ids!(show_board)).clicked(actions) {
+        // what the pressed toggle now shows, not the plate's flag flipped: a plate that lands
+        // between the toggle's last sync and the press (another job's) can say otherwise
+        let show_board = bar.radio_button(cx, ids!(show_board));
+        if show_board.clicked(actions) {
             self.draw_keys.board_revision = None;
-            if let Some(shown) = state.board_shown() {
-                cx.action(ShellAction::ShowBoard(!shown));
+            if state.board_shown().is_some() {
+                cx.action(ShellAction::ShowBoard(show_board.active(cx)));
             }
         }
         let tools = ids!(model_ui.left.tools);

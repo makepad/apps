@@ -3998,7 +3998,9 @@ impl Widget for FabViewport {
         // the screen. Then whether it draws a circuit board, how many of
         // its part bodies are drawn from a model file (`model_bodies`), and the live
         // controls it shows: each one's name, whether it is a knob, where on the screen a press
-        // takes it (window points), whether the bench holds it pressed, and a knob's place.
+        // takes it (window points), whether the bench holds it pressed, and a knob's place; and
+        // whether a press on a control is the view's (`claimed`, from its down to its release):
+        // a test knows the view took the press and its release before the bench answers either.
         if let Some(key) = &self.scene_key {
             let c = &key.camera;
             let spot = self.issue_spot_drawn.as_ref().map_or_else(|| "null".to_string(), |(s, opacity)| {
@@ -4040,7 +4042,7 @@ impl Widget for FabViewport {
                     at.map_or_else(|| "null".to_string(), |p| format!("[{:.1},{:.1}]", p.x, p.y)))
             }).collect());
             node.description = format!(
-                r#"{{"camera":{{"eye":{:?},"target":{:?},"up":{:?},"hung":{},"ortho":{},"ortho_height":{:?}}},"parts_drawn":{},"settled":{},"at_rest":{},"traced":{},"still_samples":{},"screen_ao":{},"floor":{},"issue_spot":{},"records":{{"scene":{},"cut_moved":{},"draws":{},"still":{},"comp":{},"published":{}}},"sim_t":{},"nav_frames":{},"branches":{{"hovered":{},"pressed":{},"lit":{{"hovered":{},"picked":{},"beads":{},"picked_box":{}}}}},"boards_drawn":{},"model_bodies":{},"controls":[{}],"pointer":{},"hover":{},"selected":[{}]}}"#,
+                r#"{{"camera":{{"eye":{:?},"target":{:?},"up":{:?},"hung":{},"ortho":{},"ortho_height":{:?}}},"parts_drawn":{},"settled":{},"at_rest":{},"traced":{},"still_samples":{},"screen_ao":{},"floor":{},"issue_spot":{},"records":{{"scene":{},"cut_moved":{},"draws":{},"still":{},"comp":{},"published":{}}},"sim_t":{},"nav_frames":{},"branches":{{"hovered":{},"pressed":{},"lit":{{"hovered":{},"picked":{},"beads":{},"picked_box":{}}}}},"boards_drawn":{},"model_bodies":{},"controls":[{}],"claimed":{},"pointer":{},"hover":{},"selected":[{}]}}"#,
                 [c.eye.x, c.eye.y, c.eye.z],
                 [c.target.x, c.target.y, c.target.z],
                 [c.up.x, c.up.y, c.up.z],
@@ -4072,6 +4074,7 @@ impl Widget for FabViewport {
                 scene.board_layer.drawable(),
                 scene.board_layer.model_bodies(),
                 controls.join(","),
+                self.press_claimed,
                 self.pointer_seen.map_or_else(|| "null".to_string(), |p| format!("[{:.1},{:.1}]", p.x, p.y)),
                 self.hover_seen.map_or_else(|| "null".to_string(), |e| e.0.to_string()),
                 selected.join(","),

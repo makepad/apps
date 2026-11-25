@@ -355,6 +355,7 @@ fn label_of(changes: &[Change]) -> String {
         Edit::Operand { solid, code } => format!("{solid} takes {code}"),
         Edit::Remove { solid } => format!("remove {solid}"),
         Edit::Rename { solid, to } => format!("rename {solid} to {to}"),
+        Edit::Truncate { solid, to } => format!("roll back {solid} to {to}"),
         Edit::After { solid, .. } => format!("build on {solid}"),
         Edit::Move { solid, to } => format!("move {solid} to {to}"),
         Edit::RootArg { solid, name, .. } => format!("{solid} {name}"),

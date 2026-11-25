@@ -282,6 +282,15 @@ script_mod! {
                                 FabTip{ place: TipPlace.Right text: "Draw a copper zone: drag its rectangle on the active copper layer; it fills with the net of the copper where the drag starts, else ground"
                                     t_zone := mod.widgets.FabTool{ a11y: {label: "Draw a copper zone"} draw_icon +: { svg: crate_resource("self://resources/icons/zone.svg") } }
                                 }
+                                FabTip{ place: TipPlace.Right text: "Drag a rectangle to replace the outer board outline"
+                                    t_outline := mod.widgets.FabTool{ a11y: {label: "Outline"} draw_icon +: { svg: crate_resource("self://resources/icons/shape.svg") } }
+                                }
+                                FabTip{ place: TipPlace.Right text: "Drag a keepout for copper and parts on the active layer"
+                                    t_keepout := mod.widgets.FabTool{ a11y: {label: "Keepout"} draw_icon +: { svg: crate_resource("self://resources/icons/no_connect.svg") } }
+                                }
+                                FabTip{ place: TipPlace.Right text: "Drag a rectangular cutout through the board"
+                                    t_cutout := mod.widgets.FabTool{ a11y: {label: "Cutout"} draw_icon +: { svg: crate_resource("self://resources/icons/cut_box.svg") } }
+                                }
                                 FabTip{ place: TipPlace.Right text: "Measure a distance: drag from one point to another"
                                     t_measure := mod.widgets.FabTool{ a11y: {label: "Measure a distance"} draw_icon +: { svg: crate_resource("self://resources/icons/measure.svg") } }
                                 }
@@ -334,6 +343,15 @@ script_mod! {
                             }
                             FabTip{ place: TipPlace.Right text: "Fill: pour the ground net over the board on the active copper layer (F pours the net under the pointer)"
                                 a_fill := StripAct{ a11y: {label: "Fill"} draw_icon +: { svg: crate_resource("self://resources/icons/pour.svg") } }
+                            }
+                            stitch_options := View{
+                                visible: false width: Fit height: Fit flow: Down spacing: 1
+                                FabTip{ place: TipPlace.Right text: "Stitch the selected pour or the net under the pointer with through vias"
+                                    a_stitch := mod.widgets.FabFlatButton{width: 42 height: 25 padding: 0 text: "Stitch" a11y: {label: "Stitch pours"}}
+                                }
+                                FabTip{ place: TipPlace.Right text: "Stitch grid pitch in millimetres"
+                                    stitch_pitch := mod.widgets.FabInput{width: 42 height: 22 text: "5 mm" a11y: {label: "Stitch pitch in millimetres"}}
+                                }
                             }
                             FabTip{ place: TipPlace.Right text: "Check rules: the board's findings against its design rules"
                                 a_check := StripAct{ a11y: {label: "Check rules"} draw_icon +: { svg: crate_resource("self://resources/icons/check.svg") } }

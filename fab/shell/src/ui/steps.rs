@@ -74,6 +74,8 @@ pub enum StepsAction {
     Show(Option<usize>),
     /// Edit this chip's values, or finish editing the marked step.
     Edit(Option<usize>),
+    /// End the part at chip `i`.
+    RollBack(usize),
     /// The pointer is over badge `.1` of chip `.0`: its first operand lights up in the view.
     HoverBadge(Option<(usize, usize)>),
 }
@@ -426,6 +428,9 @@ impl Widget for FabStepsPanel {
                 custom_actions: vec!["edit".into()],
                 ..Default::default()
             };
+            if n + 1 < of {
+                node.custom_actions.push("roll back".into());
+            }
             if self.seen.editing.or(self.seen.shown).map_or(n + 1 == of, |shown| shown == n) {
                 node.states.set(a11y_tree::States::SELECTED, true);
             }
@@ -450,10 +455,16 @@ impl Widget for FabStepsPanel {
         use a11y_tree::{ActionResult, Actions};
         let Some(key) = cx.a11y.action_part_key(request.node) else { return ActionResult::Unhandled };
         let len = self.seen.chips.len();
-        if request.action == Actions::CUSTOM && (1..=len as u64).contains(&key)
-            && matches!(&request.arg, a11y_tree::ActionArg::Custom(name) if name == "edit") {
+        if request.action == Actions::CUSTOM && (1..=len as u64).contains(&key) {
+            let i = key as usize - 1;
+            let a11y_tree::ActionArg::Custom(name) = &request.arg else { return ActionResult::Unhandled };
+            let action = match name.as_str() {
+                "edit" => StepsAction::Edit(Some(i)),
+                "roll back" if i + 1 < len => StepsAction::RollBack(i),
+                _ => return ActionResult::Unhandled,
+            };
             cx.set_key_focus(self.area);
-            cx.action(StepsAction::Edit(Some(key as usize - 1)));
+            cx.action(action);
             return ActionResult::Handled;
         }
         if request.action != Actions::PRESS && request.action != Actions::SELECT {

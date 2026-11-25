@@ -1297,6 +1297,10 @@ pub struct FabViewport {
     /// in place.
     #[rust]
     cut_drawn: Option<[f32; 4]>,
+    /// The picked test print's box the last frame clipped to (centre and size, mm), for the
+    /// inspection: which cube a finished picture shows.
+    #[rust]
+    test_cut: Option<([f64; 3], [f64; 3])>,
     #[rust]
     elem_lut: ElementLut,
     /// This viewport's CORTAO chain between `aux` and `lit`, using aux depth and normals.
@@ -3990,12 +3994,13 @@ impl Widget for FabViewport {
         // often it recorded the scene for a change, moved a resin cut in place and started its
         // still average again (and how often for the composite alone), how often a publication
         // asked it to draw (`records.published`), the board's run's simulated time (`sim_t`;
-        // null without the electronics host, 0 before the run has stepped), how many frames its
-        // navigation asked for after one it took (`nav_frames`: a glide's, a coast's, a moving
-        // drag's), the element under the pointer (`hover`), and the trees' branches: whether one
-        // is under the pointer and whether one is pressed, and what the slice's frame lights (the
-        // hovered branch, the picked one) with how many beads, and where the picked one stands on
-        // the screen. Then whether it draws a circuit board, how many of
+        // null without the electronics host, 0 before the run has stepped), whether that run has
+        // settled (`sim_steady`: no publication follows until a command; null without the host),
+        // how many frames its navigation asked for after one it took (`nav_frames`: a glide's, a
+        // coast's, a moving drag's), the element under the pointer (`hover`), and the trees'
+        // branches: whether one is under the pointer and whether one is pressed, and what the
+        // slice's frame lights (the hovered branch, the picked one) with how many beads, and where
+        // the picked one stands on the screen. Then whether it draws a circuit board, how many of
         // its part bodies are drawn from a model file (`model_bodies`), and the live
         // controls it shows: each one's name, whether it is a knob, where on the screen a press
         // takes it (window points), whether the bench holds it pressed, and a knob's place; and
@@ -4042,7 +4047,7 @@ impl Widget for FabViewport {
                     at.map_or_else(|| "null".to_string(), |p| format!("[{:.1},{:.1}]", p.x, p.y)))
             }).collect());
             node.description = format!(
-                r#"{{"camera":{{"eye":{:?},"target":{:?},"up":{:?},"hung":{},"ortho":{},"ortho_height":{:?}}},"parts_drawn":{},"settled":{},"at_rest":{},"traced":{},"still_samples":{},"screen_ao":{},"floor":{},"issue_spot":{},"records":{{"scene":{},"cut_moved":{},"draws":{},"still":{},"comp":{},"published":{}}},"sim_t":{},"nav_frames":{},"branches":{{"hovered":{},"pressed":{},"lit":{{"hovered":{},"picked":{},"beads":{},"picked_box":{}}}}},"boards_drawn":{},"model_bodies":{},"controls":[{}],"claimed":{},"pointer":{},"hover":{},"selected":[{}]}}"#,
+                r#"{{"camera":{{"eye":{:?},"target":{:?},"up":{:?},"hung":{},"ortho":{},"ortho_height":{:?}}},"parts_drawn":{},"settled":{},"at_rest":{},"traced":{},"still_samples":{},"test_cut":{},"screen_ao":{},"floor":{},"issue_spot":{},"records":{{"scene":{},"cut_moved":{},"draws":{},"still":{},"comp":{},"published":{}}},"sim_t":{},"sim_steady":{},"nav_frames":{},"branches":{{"hovered":{},"pressed":{},"lit":{{"hovered":{},"picked":{},"beads":{},"picked_box":{}}}}},"boards_drawn":{},"model_bodies":{},"controls":[{}],"claimed":{},"pointer":{},"hover":{},"selected":[{}]}}"#,
                 [c.eye.x, c.eye.y, c.eye.z],
                 [c.target.x, c.target.y, c.target.z],
                 [c.up.x, c.up.y, c.up.z],
@@ -4054,6 +4059,7 @@ impl Widget for FabViewport {
                 at_rest,
                 !scene.sdf.borrow().tracing(),
                 self.still_aa.count(),
+                self.test_cut.map_or_else(|| "null".to_string(), |(at, size)| format!(r#"{{"at":[{},{},{}],"size":[{},{},{}]}}"#, at[0], at[1], at[2], size[0], size[1], size[2])),
                 self.ssao_on,
                 self.elem_lut.floor_drawn().unwrap_or(false),
                 spot,
@@ -4064,6 +4070,7 @@ impl Widget for FabViewport {
                 self.comp_restarts,
                 self.published_redraws,
                 live.map_or_else(|| "null".to_string(), |live| format!("{:?}", live.sim.status.t)),
+                live.map_or_else(|| "null".to_string(), |live| live.sim.status.steady.to_string()),
                 self.navigator.frames_asked(),
                 self.hovered_branch.is_some(),
                 self.pressed_branch.is_some(),
@@ -5050,6 +5057,7 @@ impl Widget for FabViewport {
         // composite records with them, or alone when only the hovered part or the resin layer
         // changed.
         let planes = view_planes(state);
+        self.test_cut = state.test_cut_shown().then(|| crate::ui::test_prints::shown(state)).flatten().map(|cube| (cube.center, cube.size));
         // A resin layer's cut: the scene passes record with it, and a new layer moves it in
         // place (`move_cut`), so scrubbing the layers records only the composite.
         let cut = layer_cut(state);

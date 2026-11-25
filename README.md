@@ -17,12 +17,24 @@ Fab (`fab/`) is a 3D modeler and slicer for making real things:
 The app is `makepad-fab` (`fab/app`). Third-party work Fab uses is credited in
 [`fab/CREDITS.md`](fab/CREDITS.md).
 
+## Synth
+
+Synth (`synth/`) is live-coded music: a score is a Splash document (a flow graph, loop code and an
+arrangement) with its own editor panel, played on the app's audio clock, with a MIDI song library
+installed on request. The app is `makepad-app-synth`; its data lives in the Makepad checkout's
+`local/synth`. Third-party work it uses is credited in
+[`synth/CREDITS.md`](synth/CREDITS.md).
+
 ## Shared crates
 
 `engine/` and `libs/` hold crates that Fab shares with other Makepad apps: the HDRI and
 clear-sky atmosphere engine (`engine/hdri`), the asset data model (`engine/asset/data`), the
 model scripts (`engine/model_script`), the app shell (`libs/app_shell`), the explorer's motion
 kit (`libs/explore_kit`) and the studio registry (`libs/studio_api`).
+
+`story/libs/storyboard` is the storyboard: the 2D board where a person and the AI work out a video's
+story before the cut is made from it, written as plain Splash data and read with every byte range
+kept. It is the first part of Makepad Story to move here; Makepad Work's content model builds on it.
 
 ## Building
 

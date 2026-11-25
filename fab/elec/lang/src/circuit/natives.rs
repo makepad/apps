@@ -80,6 +80,7 @@ fn builders() -> Vec<(&'static str, &'static [&'static str], Make)> {
         ("fixed", &["t", "opts"], fixed),
         ("width", &["net", "w"], width),
         ("pair", &["p", "n", "opts"], pair),
+        ("match_length", &["nets", "opts"], match_length),
         ("group", &["name", "members"], group),
         ("param", &["value", "min", "max", "step", "label"], param),
         ("netclass", &["name", "rules"], netclass),
@@ -2145,6 +2146,18 @@ fn length(v: &V, what: &str) -> Result<i32, String> {
     v.num().map(nm).ok_or_else(|| format!("{what}: expected a length, got {}", v.describe()))
 }
 
+fn positive_length(v: &V, what: &str) -> Result<Nm, String> {
+    let metres = v.num().ok_or_else(|| format!("{what}: expected a length, got {}", v.describe()))?;
+    let value = (metres * 1e9).round();
+    if !value.is_finite() || value <= 0.0 {
+        return Err(format!("{what}: must be > 0 and finite"));
+    }
+    if value > Nm::MAX as f64 {
+        return Err(format!("{what}: length is outside the nanometre range"));
+    }
+    Ok(value as Nm)
+}
+
 fn intent(c: &Shared, vm: &ScriptVm, callee: &str, make: impl FnOnce() -> Result<IntentRec, String>) -> ScriptValue {
     let mut cx = c.borrow_mut();
     match make() {
@@ -2223,6 +2236,7 @@ fn width(c: Shared) -> Native {
     })
 }
 
+/// Writes a pair and, with `skew`, an adjacent length match checked once both nets are fully routed.
 fn pair(c: Shared) -> Native {
     Box::new(move |vm, args| {
         let (p, n, opts) = (read(vm, args, "p"), read(vm, args, "n"), read(vm, args, "opts"));
@@ -2239,9 +2253,10 @@ fn pair(c: Shared) -> Native {
             if p == n {
                 return Err("p and n are the same net".into());
             }
-            let (mut gap, mut z0) = (None, None);
+            let (mut gap, mut z0, mut skew) = (None, None, None);
             if let Some(o) = opts_of(&opts)? {
-                check_opts(o, &["gap", "z0"])?;
+                check_opts(o, &["gap", "z0", "skew"])?;
+                skew = o.get("skew").map(|v| positive_length(v, "skew")).transpose()?;
                 if let Some(v) = o.get("gap") {
                     let g = length(v, "gap")?;
                     if g <= 0 {
@@ -2258,7 +2273,26 @@ fn pair(c: Shared) -> Native {
                 }
             }
             // A missing gap resolves downstream through ClassRules.pair, then the board rule.
-            Ok(IntentRec::Pair { p, n, gap, z0, here: h })
+            Ok(IntentRec::Pair { p, n, gap, z0, skew, here: h })
+        })
+    })
+}
+
+/// Writes a length match checked once every member net is fully routed.
+fn match_length(c: Shared) -> Native {
+    Box::new(move |vm, args| {
+        let (nets, opts) = (read(vm, args, "nets"), read(vm, args, "opts"));
+        let h = here(vm, &c.borrow());
+        intent(&c, vm, "match_length", || {
+            let list = nets.list().ok_or_else(|| format!("nets: expected a list of nets, got {}", nets.describe()))?;
+            let nets = list.iter().enumerate().map(|(i, v)| match v.handle() {
+                Some(Handle::Net(n)) => Ok(n),
+                _ => Err(format!("nets[{}]: expected a net, got {}", i, v.describe())),
+            }).collect::<Result<Vec<_>, _>>()?;
+            let opts = opts_of(&opts)?.ok_or("tol: missing length tolerance")?;
+            check_opts(opts, &["tol"])?;
+            let tol = positive_length(opts.get("tol").ok_or("tol: missing length tolerance")?, "tol")?;
+            Ok(IntentRec::LengthMatch { nets, tol, here: h })
         })
     })
 }

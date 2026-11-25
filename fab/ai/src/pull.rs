@@ -24,9 +24,10 @@ use crate::picks::{Kind, Named, Pick};
 use crate::round::{mm_arg, site_or_param, unit, written, Plan};
 use crate::hoist::Own;
 use crate::{inspect, Reply, Session};
-use fab_model::params::{Kind as PKind, Linked, Template, Writes, AT_VALUE};
+use fab_model::params::{Kind as PKind, Linked, PartParams, Template, Writes, AT_VALUE};
+use fab_model::program::Instance;
 use makepad_csg_graph::edges::Role;
-use makepad_model_script::lang::edit;
+use makepad_model_script::lang::{edit, Solid};
 use makepad_script::syntax::{Kind as SKind, Node};
 
 /// The tool's name, for the AI and for the view's own pulls.
@@ -96,42 +97,62 @@ fn path_node<'a>(syn: &'a makepad_script::syntax::Syntax, fields: &[(String, edi
     }
 }
 
+/// A cutter's faces point into its material. Count reversals only between the picked
+/// step and the builder that supplied the face, including when another step shares it.
+fn material_side(solids: &[Solid], step: usize, origin: usize) -> Option<f64> {
+    let mut pending = vec![(step, 1.0)];
+    let mut seen = vec![false; solids.len()];
+    while let Some((i, sign)) = pending.pop() {
+        if i == origin {
+            return Some(sign);
+        }
+        if !seen[i] {
+            seen[i] = true;
+            let cut = matches!(solids[i].proto, "BrepDifference" | "Difference");
+            for (n, &input) in solids[i].inputs.iter().enumerate().rev() {
+                pending.push((input, if cut && n > 0 { -sign } else { sign }));
+            }
+        }
+    }
+    None
+}
+
 impl Session {
     /// The pull of the face picked last among picks `ids` (none: all of them).
     pub fn pull_plan(&mut self, ids: &[String]) -> Result<Plan, String> {
         let picks = self.chosen_picks(ids)?;
-        let p = picks.iter().rev().find(|p| p.kind == Kind::Face).ok_or(NOTHING)?.clone();
-        self.pull_face(&p)
-    }
-
-    fn pull_face(&mut self, p: &Pick) -> Result<Plan, String> {
+        let faces: Vec<_> = picks.iter().filter(|p| p.kind == Kind::Face).collect();
+        let p = *faces.last().ok_or(NOTHING)?;
         let Some(Named::Face(name)) = &p.named else { return Err(NOTHING.into()) };
-        let b = self.exact_body(&p.object)?.ok_or_else(|| format!("`{}` is not an exact part: pull takes an exact part's face", p.object))?;
-        let c = self.compiled.clone().ok_or("nothing is built yet")?;
-        let (inst, _) = c.object(&p.object).ok_or_else(|| format!("no object '{}'", p.object))?;
+        let b = self.exact_body(&p.on)?.ok_or_else(|| format!("`{}` is not an exact part: pull takes an exact part's face", p.on))?;
+        let params = self.params()?;
+        let (inst, k) = self.build_on(&faces)?;
+        let program = &inst.script.program;
+        let step = &program.solids[k];
+        if !step.named || step.call.is_some() {
+            return Err(format!("`{}` has no `let` of its own at the top level: name its body to pull `{name}`", step.id));
+        }
         // (by its copy's own name, where the body holds the part twice)
-        let mut own = Own::new(&inst.script.program, b);
+        let mut own = Own::new(program, b);
         let (face, name) = own.face(name, p.at.map(|(q, _)| q))?;
         let b = &own.body;
         let face = b.faces.iter().find(|f| f.id == face).expect("own.face found it");
-        let normal = face.normal;
+        let pull_step = || Self::pull_step(p, &name, face, inst, step, &params);
         if !own.hoists.is_empty() {
             // an inline copy named on the way: its builder is every copy's, so a pull step of its
             // own, once the copy has its `let`
             let hoists = own.hoists.clone();
-            let mut plan = self.pull_step(p, &name, normal)?;
+            let mut plan = pull_step()?;
             plan.template.writes = Writes::Hoisted { hoists, then: Box::new(plan.template.writes) };
             return Ok(plan);
         }
         let named = inspect::face_named(b, face.id, &name).ok_or_else(|| format!("the part has no face `{name}` any more"))?;
         let sid = b.parts.get(&named.origin).cloned().ok_or_else(|| format!("`{name}` comes from no solid of the script"))?;
         let Role::Named(role) = &named.role else {
-            return self.pull_step(p, &name, normal);
+            return pull_step();
         };
         let role = role.name();
-        let params = self.params()?;
-        let (inst, i) = c.part(&fab_model::program::part_id(&inst.name, &sid)).ok_or_else(|| format!("no solid '{sid}'"))?;
-        let program = &inst.script.program;
+        let i = program.solids.iter().position(|s| s.id == sid).ok_or_else(|| format!("no solid '{sid}'"))?;
         let solid = &program.solids[i];
         let proto = makepad_model_script::lang::protos::proto(solid.proto).ok_or_else(|| format!("`{sid}` has no builder"))?;
         let call = edit::part_call(program, solid)?;
@@ -140,22 +161,12 @@ impl Session {
         let src = inst.script.source();
         let node_text = |path: &str| path_node(syn, &fields, path).map(|n| crate::round::text(src, n).trim().to_string());
         let Some(d) = drive(solid.proto, role, &node_text) else {
-            return self.pull_step(p, &name, normal);
+            return pull_step();
         };
         if d.centre.is_some() && node_text("rotate").is_some() {
             return Err(format!("`{sid}` is turned (`rotate:`): its size and `at` move along different axes, so pulling `{name}` would move the faces beside it"));
         }
-        // A solid cut away (the second operand of a subtract, at any depth) turns its faces
-        // inside out: its face pulled out of the material is its size made smaller.
-        let mut flip = 1.0;
-        let mut up = i;
-        while let Some(j) = program.solids[up].parent {
-            let parent = &program.solids[j];
-            if matches!(parent.proto, "BrepDifference" | "Difference") && parent.children.first() != Some(&up) {
-                flip = -flip;
-            }
-            up = j;
-        }
+        let Some(flip) = material_side(&program.solids, k, i) else { return pull_step() };
         let mut links = Vec::new();
         let (mut least, mut most) = (f64::MIN, MOST);
         let mut sized: Option<Writes> = None;
@@ -222,18 +233,12 @@ impl Session {
         })
     }
 
-    /// A flat face no written value moves: a pull step of its own on the part's body (`by` the
-    /// face's travel), the body keeping its name; once written, its `by`.
-    fn pull_step(&mut self, p: &Pick, name: &str, normal: Option<[f64; 3]>) -> Result<Plan, String> {
-        if normal.is_none() {
+    /// A flat face no written value moves: a pull step of its own on the picked step (`by` the
+    /// face's travel), the step keeping its name; once written, its `by`.
+    fn pull_step(p: &Pick, name: &str, face: &makepad_csg_graph::BrepEntity, inst: &Instance, solid: &Solid, params: &[PartParams]) -> Result<Plan, String> {
+        let Some(normal) = face.normal else {
             return Err(format!("no written value moves `{name}` on its own, and only a flat face pulls by a step of its own: `{name}` is curved"));
-        }
-        let c = self.compiled.clone().ok_or("nothing is built yet")?;
-        let (inst, emitted) = c.object(&p.object).ok_or_else(|| format!("no object '{}'", p.object))?;
-        let solid = &inst.script.program.solids[emitted.solid];
-        if !solid.named || solid.call.is_some() {
-            return Err(format!("`{}` has no `let` of its own at the top level: name its body to pull `{name}`", solid.id));
-        }
+        };
         let sid = solid.id.clone();
         // the face the part's own pull step moves: that step's `by`, not a second pull
         let mut again = None;
@@ -245,14 +250,11 @@ impl Session {
             let fields = edit::call_fields(syn, &call, proto);
             let src = inst.script.source();
             if path_node(syn, &fields, "face").is_some_and(|n| crate::round::text(src, n).trim() == name) {
-                let params = self.params()?;
-                again = site_or_param(&params, inst, &sid, "by", path_node(syn, &fields, "by"))?;
+                again = site_or_param(params, inst, &sid, "by", path_node(syn, &fields, "by"))?;
             }
         }
-        let (at, dir) = match p.at {
-            Some((q, n)) => (q, unit(normal.unwrap_or(n)).unwrap_or([0.0, 1.0, 0.0])),
-            None => (p.bounds.map_or([0.0; 3], |(lo, hi)| [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0]), unit(normal.unwrap_or([0.0, 1.0, 0.0])).unwrap_or([0.0, 1.0, 0.0])),
-        };
+        let at = p.at.map_or(face.at, |(q, _)| q);
+        let dir = unit(normal).unwrap_or([0.0, 1.0, 0.0]);
         let file = inst.script.file.clone();
         if let Some((writes, base)) = again {
             return Ok(Plan {

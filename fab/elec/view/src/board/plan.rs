@@ -174,20 +174,298 @@ pub fn via(design: &Design, unit: BoardId, at: P, net: Option<NetId>, pad: Nm, d
     Ok(Plan { ops: vec![DesignOp::Board { unit, op: BoardOp::Add(Item::Via(via)) }], label })
 }
 
-/// The Zone tool's drag: a copper zone over the rectangle `area` on `layer`, of `net` (the copper
-/// where the drag started) or else the circuit's ground. One `BoardOp::Add`, below every zone it
+/// Stitch the kept copper on two or more layers. A selected zone supplies one side of the
+/// overlap. Fills, the spatial index and the effective rules all come from one committed result.
+pub fn stitch(
+    design: &Design, unit: BoardId, fills: &fab_elec_design::engines::BoardResults,
+    net: NetId, zone: Option<ItemId>, pitch: Nm, pad: Option<Nm>, drill: Option<Nm>,
+) -> Result<Plan, String> {
+    use fab_elec_core::PQuad;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::ops::ControlFlow;
+
+    let board = design.unit(unit).and_then(|u| u.board.as_deref()).ok_or("no board here")?;
+    let network = board.nets.get(net.ix()).ok_or("choose a net on this board")?;
+    let name = &network.name;
+    if fills.unit != unit || fills.generation != board.generation || !fills.pending.zones.is_empty()
+        || fills.index.0.generation() != board.generation {
+        return Err(format!("the {name} pour is refilling: stitch again in a moment"));
+    }
+    if pitch <= 0 { return Err("stitch pitch must be greater than zero".into()); }
+    if let Some(id) = zone {
+        if !board.zones.iter().any(|z| z.id == id && z.net == Some(net)) {
+            return Err(format!("zone {} is not a {name} pour", id.0));
+        }
+    }
+    let rules = &fills.rules;
+    let size = rules.via(network.class);
+    let (pad, drill) = (pad.unwrap_or(size.pad), drill.unwrap_or(size.drill));
+    if drill <= 0 || drill < rules.drill_min() {
+        return Err(format!("choose a positive via drill of at least {}", mm(rules.drill_min())));
+    }
+    if pad <= drill || (pad - drill) / 2 < rules.annular_min() {
+        return Err(format!("choose a via pad with an annular ring of at least {}", mm(rules.annular_min())));
+    }
+
+    let copper = board.stackup.copper();
+    let mut by_layer = BTreeMap::<LayerId, Vec<&PolySet>>::new();
+    let mut scoped = BTreeMap::new();
+    for z in board.zones.iter().filter(|z| z.net == Some(net)) {
+        let i = fills.fills.binary_search_by_key(&z.id, |f| f.zone)
+            .map_err(|_| format!("the {name} pour is refilling: stitch again in a moment"))?;
+        for layer in &fills.fills[i].layers {
+            by_layer.entry(layer.layer).or_default().extend(layer.kept().map(|(_, p)| p));
+            if zone == Some(z.id) { scoped.insert(layer.layer, layer.set()); }
+        }
+    }
+    let layers: BTreeMap<_, _> = by_layer.into_iter()
+        .map(|(id, pieces)| (id, PolySet::union_all(pieces))).collect();
+    let mut sites = BTreeSet::new();
+    let mut overlap = false;
+    for (a, first) in if zone.is_some() { &scoped } else { &layers } {
+        for (b, second) in &layers {
+            if a == b || (zone.is_none() && a > b) { continue; }
+            let common = first.intersection(second);
+            if common.is_empty() { continue; }
+            overlap = true;
+            stitch_rows(&common, pitch, (pad / 2).max(1), &mut sites);
+        }
+    }
+    if !overlap { return Err(format!("no overlap of {name} pour on two copper layers")); }
+    let (Some(&top), Some(&bottom)) = (copper.first(), copper.last()) else { return Err("no copper layers".into()) };
+    let reach = rules.max_clearance().max(rules.edge()).max(rules.hole_clearance())
+        .max(rules.hole_to_hole()).max(rules.max_via_drill_to_pad(board)).max(1);
+    let separation = i64::from(2 * (drill / 2)) + i64::from(fab_elec_board::drc::allowed_need(rules.hole_to_hole()));
+    // The obstacle query only needs an unused owner id to compare to the indexed pieces.
+    let via_at = |at, id| Via { id: ItemId(id), at, net, pad, drill, span: (top, bottom), kind: ViaKind::Through,
+        tent: Tent::default(), backdrill: None, locked: false, origin: Origin::Authored, flash: Flash::All };
+    sites.retain(|&at| stitch_clear(board, fills, &via_at(at, board.next_item), network.class, &copper, reach, pitch));
+    let mut added = PQuad::<P>::new();
+    let mut ops = Vec::new();
+    for at in sites {
+        // A fine pitch must also respect the drills already proposed by this same press.
+        if i64::from(pitch) < separation {
+            let mut blocked = false;
+            added.query(BBox::point(at).inflate(separation.try_into().unwrap_or(Nm::MAX)), |_, other| {
+                blocked = at.dist2(*other) < i128::from(separation).pow(2);
+                if blocked { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+            });
+            if blocked { continue; }
+            added.insert(BBox::point(at), at);
+        }
+        let id = board.next_item.checked_add(u32::try_from(ops.len()).map_err(|_| "no board item ids left")?)
+            .filter(|id| *id < u32::MAX).ok_or("no board item ids left")?;
+        let via = via_at(at, id);
+        ops.push(DesignOp::Board { unit, op: BoardOp::Add(Item::Via(via)) });
+    }
+    if ops.is_empty() { return Err(format!("every {name} stitch site is blocked or already stitched")); }
+    let label = format!("Stitch {name}: {} {}", ops.len(), if ops.len() == 1 { "via" } else { "vias" });
+    Ok(Plan { label, ops })
+}
+
+/// Scan the overlap after the fill tiles have been unioned on each layer. Crossings toggle the
+/// polygon interior; each edge also excludes one interval of pad centres on the row.
+fn stitch_rows(common: &PolySet, pitch: Nm, radius: Nm, sites: &mut std::collections::BTreeSet<P>) {
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum Event { Crossing, BlockStart, BlockEnd }
+
+    let pitch = i64::from(pitch);
+    let radius64 = i64::from(radius);
+    let ceil_col = |x: i64| -(-x).div_euclid(pitch);
+    for polygon in common.polygons() {
+        let bounds = BBox::of_points(polygon.outer.iter().copied()).inflate(-radius);
+        if bounds.is_empty() { continue; }
+        let left = ceil_col(i64::from(bounds.min.x));
+        let right = i64::from(bounds.max.x).div_euclid(pitch);
+        if left > right { continue; }
+        let mut edges = Vec::new();
+        for ring in std::iter::once(&polygon.outer).chain(&polygon.holes) {
+            for (&a, &b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+                edges.push(if a.y <= b.y { (a, b) } else { (b, a) });
+            }
+        }
+        edges.sort_unstable_by_key(|(a, _)| a.y);
+        let mut next = edges.as_slice();
+        let mut active = Vec::<(P, P)>::new();
+        let mut events = Vec::new();
+        for row in ceil_col(i64::from(bounds.min.y))..=i64::from(bounds.max.y).div_euclid(pitch) {
+            let y = row * pitch;
+            let count = next.partition_point(|(a, _)| i64::from(a.y) <= y + radius64);
+            active.extend_from_slice(&next[..count]);
+            next = &next[count..];
+            active.retain(|(_, b)| i64::from(b.y) >= y - radius64);
+            events.clear();
+            for &(a, b) in &active {
+                // The column closest to this segment lies at its crossing with this row, or
+                // at the nearer endpoint if the row misses it. Keep the crossing rational.
+                let dy = i128::from(b.y) - i128::from(a.y);
+                let rise = i128::from(y) - i128::from(a.y);
+                let denominator = dy.max(1) * i128::from(pitch);
+                let numerator = i128::from(a.x) * dy.max(1)
+                    + (i128::from(b.x) - i128::from(a.x)) * rise.clamp(0, dy);
+                if 0 <= rise && rise < dy {
+                    let crossing = -(-numerator).div_euclid(denominator);
+                    events.push(((crossing as i64).clamp(left, right + 1), Event::Crossing));
+                }
+                let lo = left.max(ceil_col(i64::from(a.x.min(b.x)) - radius64));
+                let hi = right.min((i64::from(a.x.max(b.x)) + radius64).div_euclid(pitch));
+                if lo > hi { continue; }
+                let closest = numerator.div_euclid(denominator) as i64;
+                let edge = fab_elec_core::Shape::Segment { a, b, w: 0 };
+                let hits = |col: i64| {
+                    let p = P::new((col * pitch) as Nm, y as Nm);
+                    fab_elec_core::point_clearance(p, &edge) < radius
+                };
+                // A capsule cuts a row in one interval. Either neighbour of the closest
+                // column can witness it. Find its ends with the same rounded gap as collides.
+                let Some(hit) = [closest, closest + 1].into_iter()
+                    .map(|col| col.clamp(lo, hi)).find(|&col| hits(col)) else { continue };
+                let start = first_column(lo, hit, hits);
+                let end = first_column(hit + 1, hi + 1, |col| !hits(col));
+                events.push((start, Event::BlockStart));
+                events.push((end, Event::BlockEnd));
+            }
+            events.sort_unstable();
+            let mut inside = false;
+            let mut blocked = 0isize;
+            let mut from = left;
+            for &(col, event) in &events {
+                if inside && blocked == 0 {
+                    sites.extend((from..col).map(|x| P::new((x * pitch) as Nm, y as Nm)));
+                }
+                match event {
+                    Event::Crossing => inside = !inside,
+                    Event::BlockStart => blocked += 1,
+                    Event::BlockEnd => blocked -= 1,
+                }
+                from = col;
+            }
+        }
+    }
+}
+
+/// First column in [lo, hi) that passes a monotone test, or hi if none does.
+fn first_column(mut lo: i64, mut hi: i64, test: impl Fn(i64) -> bool) -> i64 {
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if test(mid) { hi = mid; } else { lo = mid + 1; }
+    }
+    lo
+}
+
+fn stitch_clear(board: &Board, fills: &fab_elec_design::engines::BoardResults, via: &Via,
+    class: fab_elec_core::ClassId, layers: &[LayerId], reach: Nm, pitch: Nm) -> bool {
+    use fab_elec_board::{drc::{check_drills, check_to, check_via_in_pad}, ConnItem, Copper, Obstacle, PieceKind};
+    use fab_elec_core::Shape;
+    use std::ops::ControlFlow;
+
+    let rules = &fills.rules;
+    let item = ConnItem::Via(via.id);
+    let net = Some(via.net);
+    let drill = Shape::Circle { c: via.at, r: via.drill / 2 };
+    let hole = Obstacle::Drill { item, net, shape: &drill };
+    let mut ring = Copper { item, net, class, layer: via.span.0, shape: via.shape() };
+    let query = ring.shape.bbox().inflate(reach).union(BBox::point(via.at).inflate(pitch / 2));
+    for &layer in layers {
+        ring.layer = layer;
+        let mut blocked = false;
+        fills.index.0.query(layer, query, |piece| {
+            blocked = check_to(rules, &ring, &piece.obstacle(), layer).is_some() || match &piece.kind {
+                PieceKind::Copper(c) | PieceKind::Fill(c) | PieceKind::Offer(c) =>
+                    check_to(rules, c, &hole, layer).is_some() || check_via_in_pad(board, rules, net, &drill, c).is_some()
+                    || (c.net != net && fab_elec_core::collides(&ring.shape, &c.shape, 1)),
+                PieceKind::Drill { item: other, shape, net: other_net, .. } =>
+                    check_drills(rules, (item, &drill), (*other, shape)).is_some()
+                    || (matches!(other, ConnItem::Via(_)) && net == *other_net
+                        && via.at.dist2(shape.bbox().center()) * 4 < i128::from(pitch).pow(2)),
+                _ => false,
+            };
+            if blocked { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+        });
+        if blocked { return false; }
+    }
+    true
+}
+
+/// Corners of a drag rectangle, in contour order. Both drag directions have the same result.
+pub fn rect_points(bounds: BBox) -> [P; 4] {
+    [bounds.min, P::new(bounds.max.x, bounds.min.y), bounds.max, P::new(bounds.min.x, bounds.max.y)]
+}
+
+/// Validate the drawn ring before turning it into a PolySet, whose normalisation would
+/// otherwise remove crossings. An explicit closing point and stationary clicks are harmless.
+fn drawn_ring(points: &[P]) -> Result<Vec<P>, String> {
+    use fab_elec_core::geom::orient;
+    let mut ring = points.to_vec();
+    ring.dedup();
+    if ring.first() == ring.last() { ring.pop(); }
+    if ring.iter().collect::<HashSet<_>>().len() < 3 {
+        return Err("a contour needs at least three distinct points".into());
+    }
+    if ring.iter().all(|&p| orient(ring[0], ring[1], p) == 0) {
+        return Err("the contour has zero area".into());
+    }
+    let edges = || ring.iter().copied().zip(ring.iter().copied().cycle().skip(1));
+    for (i, (a, b)) in edges().enumerate() {
+        let next = ring[(i + 2) % ring.len()];
+        if orient(a, b, next) == 0 && !BBox::new(a, next).contains(b) {
+            return Err("the contour crosses itself".into());
+        }
+        for (j, (c, d)) in edges().enumerate().skip(i + 2) {
+            if i == 0 && j + 1 == ring.len() { continue; }
+            if BBox::new(a, b).intersects(&BBox::new(c, d))
+                && orient(a, b, c).signum() * orient(a, b, d).signum() <= 0
+                && orient(c, d, a).signum() * orient(c, d, b).signum() <= 0 {
+                return Err("the contour crosses itself".into());
+            }
+        }
+    }
+    Ok(ring)
+}
+
+fn drawn_contour(points: &[P]) -> Result<fab_elec_core::Contour, String> {
+    let ring = drawn_ring(points)?;
+    let path = ring[1..].iter().copied().fold(fab_elec_core::Path::new(ring[0]), fab_elec_core::Path::line);
+    Ok(fab_elec_core::Contour::new(path))
+}
+
+/// Replace the outer (first) contour. Every subsequent contour keeps its path and position.
+pub fn outline(design: &Design, unit: BoardId, contour: &[P]) -> Result<Plan, String> {
+    let board = design.unit(unit).and_then(|u| u.board.as_deref()).ok_or("no board here")?;
+    let mut contours = vec![drawn_contour(contour)?];
+    contours.extend(board.outline.iter().skip(1).cloned());
+    Ok(Plan { ops: vec![DesignOp::Board { unit, op: BoardOp::SetOutline(contours) }], label: "Set board outline".into() })
+}
+
+/// Add one authored keepout. Copper and parts already in the area are checked by DRC.
+pub fn keepout(design: &Design, unit: BoardId, area: &[P], layers: LayerSet, forbid: fab_elec_parts::Forbid,
+    reason: &str) -> Result<Plan, String> {
+    let board = design.unit(unit).and_then(|u| u.board.as_deref()).ok_or("no board here")?;
+    let item = fab_elec_board::BoardKeepout { id: ItemId(board.next_item), area: PolySet::from_ring_nonzero(drawn_ring(area)?),
+        layers, forbid, reason: reason.to_owned(), origin: Origin::Authored, z: None };
+    Ok(Plan { ops: vec![DesignOp::Board { unit, op: BoardOp::Add(Item::Keepout(item)) }], label: "Add keepout".into() })
+}
+
+/// Add one named, authored board cutout.
+pub fn cutout(design: &Design, unit: BoardId, contour: &[P], name: &str) -> Result<Plan, String> {
+    let board = design.unit(unit).and_then(|u| u.board.as_deref()).ok_or("no board here")?;
+    let item = fab_elec_board::Cutout { id: ItemId(board.next_item), contour: drawn_contour(contour)?,
+        name: name.to_owned(), origin: Origin::Authored };
+    let label = if name.is_empty() || name == "Cutout" { "Add cutout".to_owned() } else { format!("Add cutout {name}") };
+    Ok(Plan { ops: vec![DesignOp::Board { unit, op: BoardOp::Add(Item::Cutout(item)) }], label })
+}
+
+/// The Zone tool's rectangle or polygon on `layer`, of `net` (the copper at its first press)
+/// or else the circuit's ground. One `BoardOp::Add`, below every zone it
 /// overlaps (priority 0). `Err` is the chip text.
-pub fn zone(design: &Design, unit: BoardId, area: BBox, net: Option<NetId>, layer: LayerId) -> Result<Plan, String> {
+pub fn zone(design: &Design, unit: BoardId, points: &[P], net: Option<NetId>, layer: LayerId) -> Result<Plan, String> {
     let board = design.unit(unit).and_then(|unit| unit.board.as_ref()).ok_or_else(|| "no board here".to_owned())?;
     let layer_name = layer.name();
     if !board.copper_set().has(layer) {
         return Err(format!("{layer_name} is not a copper layer: draw zones on copper"));
     }
-    let shape = PolySet::rect(area);
-    if shape.is_empty() {
-        return Err("drag a rectangle: a zone needs some area".to_owned());
-    }
-    let net = net.or_else(|| ground_net(design, unit)).ok_or_else(|| "no net for the zone: start the drag on copper, or give the circuit a ground net".to_owned())?;
+    let shape = PolySet::from_ring_nonzero(drawn_ring(points)?);
+    let net = net.or_else(|| ground_net(design, unit)).ok_or_else(|| "no net for the zone: start on copper, or give the circuit a ground net".to_owned())?;
     let name = net_name(board, net);
     let zone = Zone {
         id: ItemId(board.next_item),
@@ -682,6 +960,173 @@ mod tests {
     use super::*;
     use fab_elec_core::{BBox, BlockId, FeatureRef, PolySet, SolverId, P};
     use std::sync::Arc;
+
+    #[test]
+    fn drawn_shapes_commit_once_and_undo_with_inner_contours_intact() {
+        use fab_elec_core::{Canon, Contour};
+        use fab_elec_parts::Forbid;
+        let mut design = fab_elec_fixtures::ledctl();
+        let unit = design.units[0].id;
+        let board = Arc::make_mut(design.units[0].board.as_mut().unwrap());
+        let inner = Contour::circle(P::mm(4.0, 6.0), 500_000);
+        board.outline.push(inner.clone());
+        let before = board.content_hash();
+        let p = [P::new(0, 0), P::new(0, 60), P::new(30, 30), P::new(60, 60), P::new(60, 0)];
+        let contour = Contour::new(p[1..].iter().copied().fold(fab_elec_core::Path::new(p[0]), fab_elec_core::Path::line));
+        let layers = LayerSet::one(LayerId::B_CU);
+        let plans = [outline(&design, unit, &p).unwrap(), keepout(&design, unit, &p, layers, Forbid::VIAS, "fixture").unwrap(),
+            cutout(&design, unit, &p, "slot").unwrap()];
+        for plan in plans {
+            let [DesignOp::Board { op, .. }] = plan.ops.as_slice() else { panic!("one board op for {}", plan.label) };
+            match op {
+                BoardOp::SetOutline(rings) => assert_eq!(rings, &[contour.clone(), inner.clone()]),
+                BoardOp::Add(Item::Keepout(k)) => {
+                    assert_eq!(k.area, PolySet::from_ring_nonzero(p.to_vec()));
+                    assert_eq!((k.layers, k.forbid, k.reason.as_str(), &k.origin), (layers, Forbid::VIAS, "fixture", &Origin::Authored));
+                }
+                BoardOp::Add(Item::Cutout(c)) => assert_eq!((&c.contour, c.name.as_str(), &c.origin), (&contour, "slot", &Origin::Authored)),
+                _ => panic!("unexpected op for {}", plan.label),
+            }
+            let steps = design.apply_all(&plan.ops, false).unwrap();
+            let [step] = steps.as_slice() else { panic!("one undo step for {}", plan.label) };
+            design.apply_all(&step.inverse(), true).unwrap();
+            assert_eq!(design.units[0].board.as_ref().unwrap().content_hash(), before);
+        }
+    }
+
+    #[test]
+    fn drawn_shapes_validate_the_input_ring_before_normalisation() {
+        let design = fab_elec_fixtures::ledctl();
+        let unit = design.units[0].id;
+        let p = P::new;
+        for (points, why) in [
+            (vec![p(1, 2), p(3, 4), p(1, 2)], "three distinct"),
+            (vec![p(0, 0), p(2, 1), p(4, 2)], "zero area"),
+            (vec![p(0, 0), p(5, 5), p(0, 4), p(4, 0)], "crosses itself"),
+            (vec![p(0, 0), p(4, 0), p(2, 0), p(2, 4)], "crosses itself"),
+        ] {
+            for result in [outline(&design, unit, &points), cutout(&design, unit, &points, "slot"),
+                keepout(&design, unit, &points, LayerSet::one(LayerId::F_CU), fab_elec_parts::Forbid::ALL, "")] {
+                assert!(result.unwrap_err().contains(why));
+            }
+        }
+        let closed = [p(0, 0), p(2, 0), p(2, 0), p(4, 0), p(4, 4), p(0, 0)];
+        assert!(outline(&design, unit, &closed).is_ok(), "redundant vertices still describe a triangle");
+    }
+
+    #[test]
+    fn stitch_rows_clear_holes_and_accept_tangent_disks_across_tile_seams() {
+        // Two kept tile pieces meet at x = 0. Their notches join to make a rectangular hole.
+        let rect = |x0, y0, x1, y1| PolySet::rect(BBox::new(P::new(x0, y0), P::new(x1, y1)));
+        let hole = rect(-3, -2, 3, 2);
+        let left = rect(-20, -15, 0, 15).difference(&hole);
+        let right = rect(0, -15, 20, 15).difference(&hole);
+        let mut sites = std::collections::BTreeSet::new();
+        stitch_rows(&PolySet::union_all([&left, &right]), 1, 5, &mut sites);
+
+        // The outer rectangle shrinks by the pad radius. At the hole, the exclusion has
+        // round corners: a 3-4-5 tangent is legal, as is a disk centred across the tile seam.
+        for x in -20_i32..=20 {
+            for y in -15_i32..=15 {
+                let dx = (x.abs() - 3).max(0);
+                let dy = (y.abs() - 2).max(0);
+                let fits = x.abs() <= 15 && y.abs() <= 10 && dx * dx + dy * dy >= 25;
+                assert_eq!(sites.contains(&P::new(x, y)), fits, "disk centred at ({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn stitch_uses_kept_copper_and_current_rules_in_one_undo() {
+        use std::collections::BTreeSet;
+        use fab_elec_board::{BoardNet, Islands, Track};
+        use fab_elec_core::{clearance, mm, Canon, ClassId, Contour, Path, Shape};
+        use fab_elec_design::{engines, UnitKind};
+        let unit = BoardId(0);
+        let (ground, signal) = (NetId(0), NetId(1));
+        let mut board = Board::new(unit, "stitch");
+        board.nets = ["GND", "SIG"].map(|name| BoardNet { name: name.into(), class: ClassId(0) }).into();
+        board.outline.push(Contour::rect(P::mm(-11.0, -11.0), P::mm(11.0, 11.0), 0));
+        for layer in [LayerId::F_CU, LayerId::B_CU] {
+            let id = board.alloc_id();
+            board.zones.push(Zone { id, name: "ground".into(), net: Some(ground), layers: LayerSet::one(layer),
+                area: Area::Board, priority: 0, settings: ZoneSettings { islands: Islands::Keep, ..Default::default() },
+                locked: false, origin: Origin::Authored });
+        }
+        let segment = Shape::Segment { a: P::mm(-10.0, 0.0), b: P::mm(10.0, 0.0), w: mm(0.3) };
+        let id = board.alloc_id();
+        board.tracks.push(Track { id, net: signal, layer: LayerId::F_CU, w: mm(0.3), widths: None,
+            path: Path::new(P::mm(-10.0, 0.0)).line(P::mm(10.0, 0.0)), ends: [Anchor::Free; 2],
+            locked: false, origin: Origin::Authored });
+        let id = board.alloc_id();
+        board.vias.push(Via { id, net: ground, pad: mm(0.45), drill: mm(0.3), at: P::mm(4.0, 5.0),
+            span: (LayerId::F_CU, LayerId::B_CU), kind: ViaKind::Through, tent: Tent::Both,
+            backdrill: None, flash: Flash::All, locked: false, origin: Origin::Authored });
+        board.reindex();
+        let before = board.content_hash();
+        let mut design = Design { units: vec![Unit { id: unit, name: "stitch".into(), kind: UnitKind::Board,
+            circuit: Arc::default(), board: Some(Arc::new(board)), supplied: vec![], factory: None }], ..Default::default() };
+        let results = engines::full(&design).boards.remove(0);
+        let plan = |design: &Design, results: &engines::BoardResults| stitch(design, unit, results, ground,
+            Some(results.fills[0].zone), mm(5.0), None, None);
+        let edit = plan(&design, &results).unwrap();
+        let expected: BTreeSet<_> = [-10, -5, 0, 5, 10].into_iter().flat_map(|x|
+            [-10, -5, 5, 10].into_iter().map(move |y| P::mm(f64::from(x), f64::from(y))))
+            .filter(|p| *p != P::mm(5.0, 5.0)).collect();
+        let mut sites = BTreeSet::new();
+        for op in &edit.ops {
+            let DesignOp::Board { op: BoardOp::Add(Item::Via(v)), .. } = op else { panic!("expected a via") };
+            assert!(sites.insert(v.at));
+            assert_eq!(v.origin, Origin::Authored);
+            assert!(clearance(&segment, &v.shape()) >= mm(0.15));
+            for fill in results.fills.iter() {
+                let copper = fill.layers[0].set();
+                assert!(copper.contains(v.at));
+                for ring in copper.rings() {
+                    for (&a, &b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+                        assert!(fab_elec_core::point_clearance(v.at, &Shape::Segment { a, b, w: 0 }) >= v.pad / 2);
+                    }
+                }
+            }
+        }
+        assert_eq!(sites, expected);
+        assert_eq!(edit.label, format!("Stitch GND: {} vias", sites.len()));
+        let applied = design.apply_all(&edit.ops, false).unwrap();
+        assert!(plan(&design, &results).unwrap_err().contains("refilling"));
+        let current = engines::full(&design).boards.remove(0);
+        assert!(current.drc.iter().all(|v| results.drc.iter().any(|old| old.id == v.id)), "new DRC: {:?}", current.drc);
+        assert!(plan(&design, &current).unwrap_err().contains("already stitched"));
+        let mut held = current.clone();
+        held.pending.zones.push((held.fills[0].zone, held.generation));
+        assert!(plan(&design, &held).unwrap_err().contains("refilling"));
+        let [step] = applied.as_slice() else { panic!("one board edit") };
+        design.apply_all(&step.inverse(), true).unwrap();
+        assert_eq!(design.units[0].board.as_ref().unwrap().content_hash(), before);
+
+        // A signal on an inner layer does not cut either outside pour, but a through via
+        // would still hit it. Only the spatial clearance check can reject the centre site.
+        let inner = LayerId::inner(1);
+        let board = Arc::make_mut(design.units[0].board.as_mut().unwrap());
+        let mut layer = board.stackup.layers.iter().find(|l| l.kind == fab_elec_board::StackKind::Copper(LayerId::F_CU)).unwrap().clone();
+        layer.kind = fab_elec_board::StackKind::Copper(inner);
+        let bottom = board.stackup.layers.iter().position(|l| l.kind == fab_elec_board::StackKind::Copper(LayerId::B_CU)).unwrap();
+        board.stackup.layers.insert(bottom, layer);
+        board.tracks[0].layer = inner;
+        board.reindex();
+        let results = engines::full(&design).boards.remove(0);
+        assert!(results.fills.iter().all(|f| f.layers[0].set().contains(P::new(0, 0))));
+        let edit = plan(&design, &results).unwrap();
+        assert_eq!(edit.ops.len(), expected.len());
+        for op in edit.ops {
+            let DesignOp::Board { op: BoardOp::Add(Item::Via(v)), .. } = op else { panic!("expected a via") };
+            assert!(expected.contains(&v.at));
+        }
+        let board = Arc::make_mut(design.units[0].board.as_mut().unwrap());
+        board.zones.pop();
+        board.reindex();
+        let one_layer = engines::full(&design).boards.remove(0);
+        assert!(plan(&design, &one_layer).unwrap_err().contains("no overlap"));
+    }
 
     /// Why: the strip's Place places the selection again; with nothing selected it places what is
     /// not on the board (the tray, a part outside the outline), and with every part on the board

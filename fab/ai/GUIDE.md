@@ -228,6 +228,8 @@ Objects without a position are arranged on the bed; every object drops onto the 
 ### steps
 
 `fab.tree` lists each plate part's `steps` in build order, with the same numbers and words as the person's history strip. Follow the first input back to the starting solid. The other operands of a boolean appear on its step, for example `Cut −holes ×6`. Edit a step at its value site with `set(eased.radius, 1.5mm)`. To add a step immediately after it, write `after(eased)` followed by a statement such as `let eased = m.brep.shell(eased, 1mm)` in the same edit.
+Preview one part at a step from that list with `fab.render {object: "bracket/bracket", step: "eased"}`.
+To keep that shape, use `rollback(bracket, to: eased)` in `fab.apply`. The part keeps its name, and one undo restores the later steps.
 
 <!-- section: params -->
 ## params
@@ -291,7 +293,16 @@ is any expression, a multi-line `for` too, and may read what an earlier replace 
 An added statement goes where it works, in any order in the batch: a `use` with the
 imports, a `let` or `fn` above the first statement that reads it (`replace(hair, m.tube({curves:
 for i in 0..12 { lock(i * 30°) }}))`, then `fn lock(a) {..}` and `use mod.math.*`, builds);
-`before(base)` puts additions above `base`. With `after(base)`, an immediately following `let base = code` builds on `base`. Otherwise additions go just below its definition in written order until the next anchor. A part a script fn makes
+`before(base)` puts additions above `base`. With `after(base)`, ordinary additions go just
+below its definition in written order until the next anchor.
+
+To insert at any step `k` of a part, follow `after(k)` immediately with `let k = ...`.
+Later steps build on the new solid. If the insert breaks a later step, `fab.apply` refuses
+the batch and names that step. Include its repair in the same batch, for example
+`set(shelled.open, @closed)`. For an inline step, start the batch with
+`rename(inset.box, stock)`, then write `after(stock)` and `let stock = ...`.
+
+A part a script fn makes
 (`let bow = loop(..)`) is its call: `replace(bow, loop(..))`, `remove(bow)` and `rename` edit that
 call and its `let`, never the fn's code, which every call shares. Its values are what the call
 passes: `set(bow.len, 22mm)` sets the argument for the fn's `len`, and a field the fn writes from a
@@ -315,7 +326,7 @@ Each batch is one undo step. Pass the head from `fab.inspect` (or the last
 answer) as `expected` and a fresh `request_id`. A new object: `fab.script` with
 the whole source (and a new `script` file name). Answers are Splash values.
 
-On an exact part, what the person picks takes one-number gestures, the same as theirs: `fab.round` (edges), `fab.pull` (a face: the values that make it, else `m.brep.pull(b, {face: b.top by: 5mm})`, out or in below 0, its holes with it), `fab.hole` (`m.brep.hole(b, {on: b.top at: [5mm 10mm 0] diameter: 4mm})`, from that face wherever it goes, through unless given a depth; `h.wall`, a blind one's `h.floor`), `fab.shell` (open at the picked faces). Each makes the part's body its step and keeps the part's name.
+On an exact part, what the person picks takes one-number gestures, the same as theirs: `fab.round` (edges), `fab.pull` (a face: the values that make it, else `m.brep.pull(b, {face: b.top by: 5mm})`, out or in below 0, its holes with it), `fab.hole` (`m.brep.hole(b, {on: b.top at: [5mm 10mm 0] diameter: 4mm})`, from that face wherever it goes, through unless given a depth; `h.wall`, a blind one's `h.floor`), `fab.shell` (open at the picked faces). Each makes the part's body its step and keeps the part's name. In a `fab.select` pick, `on: "eased"` resolves a face or edge on that step even if a later step removes it, so you can build there with `after(eased)`.
 
 <!-- section: field -->
 ## field

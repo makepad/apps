@@ -97,6 +97,15 @@ pub fn step_of_line(steps: &[Step], line: u32) -> Option<usize> {
         .or_else(|| steps.iter().position(|s| s.line > line))
 }
 
+/// A failed edit can shift the candidate's lines relative to the committed steps. Prefer
+/// the failing solid's id, then its operand badge, before falling back to the line.
+pub fn step_of_failure(steps: &[Step], line: u32, solid: Option<&str>) -> Option<usize> {
+    solid.and_then(|id| {
+        steps.iter().position(|s| s.id == id)
+            .or_else(|| steps.iter().position(|s| s.uses.iter().any(|branch| branch.name == id)))
+    }).or_else(|| step_of_line(steps, line))
+}
+
 /// A parameter as the step's diagnostic or undo label shows it. A change of a value
 /// spells its unit once, after the second number.
 pub fn value_text(p: &params::Param, value: &params::PValue, with_unit: bool) -> String {

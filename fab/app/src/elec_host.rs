@@ -52,6 +52,7 @@ use fab_elec_view::live::views::{changed_lines, EditOrigin, ElecEditor, ElecOuts
 use fab_elec_view::{board_rows, board_texels, part_rows, sheet_rows, sheet_texels, with_flash, DesignSnapshot, ElecLive, ItemStates, SheetIndex, StatesOf, ViewAction, ViewState};
 use fab_elec_view::board::BoardDraws;
 use fab_elec_view::board::tools::Tidying;
+use fab_elec_view::board::view::{FillWaitNotice, StitchPress, StitchDone};
 use fab_elec_view::req_list::{AddRefused, ReqAction};
 use fab_model::eval::Evaluated;
 use fab_model::program::ScriptEnv;
@@ -406,6 +407,7 @@ enum FromEngine {
     /// at once (without fills); the first snapshot follows with the engines' results.
     Loaded { boards: Vec<Arc<Board>> },
     Case(CaseUpdate),
+    FillWait(FillWaitNotice),
     /// The plate scene of the live design asked for as `seq` (the loaded design's is 0).
     /// `committed`: built from a design with no preview in it.
     Scene { seq: u64, scene: Arc<ElecScene>, committed: bool },
@@ -734,6 +736,26 @@ pub fn scene_footprint(scene: &ElecScene, loose: impl Fn(&str) -> bool) -> Optio
     (lo[0] <= hi[0]).then(|| [hi[0] - lo[0], hi[1] - lo[1]])
 }
 
+use fab_elec_bom::{import::Draft as PriceCsv, prices::Library as PriceBook};
+use fab_elec_host::bom_actions::{self as price_actions, PriceProposal, PriceRequest, PriceWrite};
+
+enum LibraryJob {
+    Load,
+    Save(PriceWrite),
+    Preview(String),
+    Import(Arc<PriceCsv>, Vec<String>),
+    Settings(fab_elec_bom::prices::Settings),
+}
+enum LibraryOutput {
+    Snapshot(Arc<PriceBook>),
+    Preview(Arc<PriceCsv>),
+}
+
+fn price_date() -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    fab_elec_import::kicad3d::date(now.as_secs())
+}
+
 pub struct ElecHost {
     driver: Driver<FromEngine>,
     /// When the host started (`Cx::monotonic_now`), for the first snapshot's and scene's timing.
@@ -775,6 +797,12 @@ pub struct ElecHost {
     bom_design: Option<Arc<Design>>,
     bom_group: bool,
     bom_quantity: i64,
+    price_book: Option<Result<Arc<PriceBook>, String>>,
+    price_jobs: VecDeque<(Option<u64>, LibraryJob)>,
+    price_running: Option<(Option<u64>, TaskHandle<()>)>,
+    price_rx: ToUIReceiver<Result<LibraryOutput, String>>,
+    price_proposals: VecDeque<(u64, PriceProposal)>,
+    price_review_changed: bool,
     rates: Option<Result<Arc<fab_elec_bom::Rates>, String>>,
     rates_task: Option<TaskHandle<()>>,
     rates_rx: ToUIReceiver<Result<Arc<fab_elec_bom::Rates>, String>>,
@@ -1116,8 +1144,8 @@ struct ActionCall {
     by: By,
     call: Option<u64>,
     bed: u64,
-    /// The board strip waiting for this call, including time in the queue.
-    tidy: Option<BoardId>,
+    /// Where to deliver the engine's outcome once the call leaves the queue.
+    caller: Option<EngineCaller>,
     /// A `fab.elec_text` call's change (its name is [`ELEC_TEXT`]); None for a catalog action.
     text: Option<TextAsk>,
 }
@@ -1147,6 +1175,7 @@ pub struct TextAsk {
 #[derive(Clone, Copy)]
 enum EngineCaller {
     Chat(u64),
+    Stitch(u64),
     Tidy { bed: u64, unit: BoardId },
 }
 
@@ -1376,6 +1405,8 @@ impl ElecHost {
             case_seen: 0,
             case_task: None,
             bom_task: None, bom_rx: Default::default(), bom_design: None, bom_group: true, bom_quantity: 10,
+            price_book: None, price_jobs: [(None, LibraryJob::Load)].into(), price_running: None,
+            price_rx: Default::default(), price_proposals: Default::default(), price_review_changed: false,
             rates: None, rates_task: None, rates_rx: Default::default(),
             req_task: None,
             doc_load_rev: 0,
@@ -1465,8 +1496,10 @@ impl ElecHost {
                 }
             }
             // The built-in fabrication profiles a board's `factory("..")` line names (its DRC limits).
+            let fill_tx = tx.clone();
             let engine = Engine::new_held(design, Arc::new(fab_elec_cam::builtin_factories()), steps, logged, "demo".into())
                 .with_app_tools()
+                .with_fill_wait_notice(move |notice| fill_tx.send(FromEngine::FillWait(notice)))
                 .with_mesh_keys(keys)
                 .with_library_keys(library);
             match docs {
@@ -1991,10 +2024,36 @@ impl ElecHost {
                 use fab_elec_view::bom::Request;
                 match request {
                     Request::Run(name, args) => self.run_action(cx, name, args.clone(), By::Person, None),
-                    Request::Reload => self.read_rates(cx),
+                    Request::Reload => {
+                        self.read_rates(cx);
+                        self.price_jobs.push_back((None, LibraryJob::Load));
+                    }
+                    Request::PreviewCsv(path) => {
+                        cx.global::<fab_elec_view::bom::PricePanels>().draft = None;
+                        self.price_jobs.push_back((None, LibraryJob::Preview(path.clone())));
+                        cx.redraw_all();
+                    }
+                    Request::Import(draft, columns) => {
+                        if cx.global::<fab_elec_view::bom::PricePanels>().draft.as_ref().is_some_and(|d| Arc::ptr_eq(d, draft)) {
+                            cx.global::<fab_elec_view::bom::PricePanels>().draft = None;
+                            self.price_jobs.push_back((None, LibraryJob::Import(draft.clone(), columns.clone())));
+                        }
+                    }
+                    Request::Settings(settings) => self.price_jobs.push_back((None, LibraryJob::Settings(settings.clone()))),
+                    Request::Review(id, approved) => {
+                        if self.price_proposals.front().is_some_and(|(call, _)| call == id) {
+                            let (call, proposal) = self.price_proposals.pop_front().unwrap();
+                            if *approved { self.price_jobs.push_back((Some(call), LibraryJob::Save(proposal.accept()))); }
+                            else { self.answer(Some(call), Err("Price declined".into())); }
+                            self.show_price_review(cx);
+                        }
+                    }
                     Request::Group(group) => { self.bom_group = *group; self.bom_design = None; }
                     Request::Quantity(q) => { self.bom_quantity = *q; self.bom_design = None; }
                 }
+            }
+            for press in actions.iter().filter_map(|a| a.downcast_ref::<StitchPress>()) {
+                self.queue_action(cx, StitchPress::ACTION, press.args.clone(), By::Person, Some(EngineCaller::Stitch(press.tag)));
             }
             // Board strip commands run as the person on the pane's board.
             for action in actions.iter().filter_map(|action| action.downcast_ref::<fab_elec_view::board::tools::BoardStripAction>()) {
@@ -2175,6 +2234,7 @@ impl ElecHost {
                     });
                 }
                 Drained::Host { msg, shown } => match msg {
+                    FromEngine::FillWait(wait) => cx.action(wait),
                     FromEngine::Loaded { boards } => {
                         if !shown {
                             for board in boards {
@@ -2256,6 +2316,8 @@ impl ElecHost {
                 self.poses_out = Some(moved_poses(snap.live(), &still).into());
             }
         }
+        if std::mem::take(&mut self.price_review_changed) { self.show_price_review(cx); }
+        self.pump_prices(cx);
         if let Ok(rates) = self.rates_rx.try_recv() {
             self.rates = Some(rates);
             self.rates_task = None;
@@ -2309,7 +2371,7 @@ impl ElecHost {
         // The committed design, as elec.bom.read reads: a drag's previews would rebuild the sheet
         // and the board facts on every step.
         if let Some(design) = self.driver.snap().map(|s| s.design.clone()) {
-            if self.rates.is_some() && self.bom_design.as_ref().is_none_or(|old| !Arc::ptr_eq(old, &design)) {
+            if self.rates.is_some() && self.price_book.is_some() && self.bom_design.as_ref().is_none_or(|old| !Arc::ptr_eq(old, &design)) {
                 self.build_bom(cx, design);
             }
         }
@@ -2545,6 +2607,73 @@ impl ElecHost {
         }
     }
 
+    fn show_price_review(&self, cx: &mut Cx) {
+        cx.global::<fab_elec_view::bom::PricePanels>().review = self.price_proposals.front().map(|(id, p)| {
+            let entry = p.entry();
+            (*id, Arc::new(format!("Save AI lookup for {}? {} · {} · {} · minimum {}, multiple {} · {}",
+                entry.key.label(), entry.break_label(), entry.currency, entry.source.date, entry.moq, entry.multiple,
+                entry.source.url.as_deref().unwrap_or_default())))
+        });
+        cx.redraw_all();
+    }
+
+    fn price_result(&mut self, cx: &mut Cx, call: Option<u64>, result: Result<LibraryOutput,String>) {
+        match result {
+            Ok(LibraryOutput::Snapshot(book)) => {
+                self.price_book = Some(Ok(book));
+                self.bom_design = None;
+                self.answer(call, Ok("{ok: true}".into()));
+            }
+            Ok(LibraryOutput::Preview(draft)) => {
+                cx.global::<fab_elec_view::bom::PricePanels>().draft = Some(draft);
+                cx.redraw_all();
+            }
+            Err(why) => {
+                if self.price_book.is_none() { self.price_book = Some(Err(why.clone())); self.bom_design = None; }
+                cx.action(fab_elec_view::bom::EditResult(Err(why.clone())));
+                self.answer(call, Err(why));
+            }
+        }
+    }
+
+    fn pump_prices(&mut self, cx: &mut Cx) {
+        if let Ok(result) = self.price_rx.try_recv() {
+            if let Some((call, _)) = self.price_running.take() { self.price_result(cx, call, result); }
+        }
+        if self.price_running.is_some() { return; }
+        let Some((call, job)) = self.price_jobs.pop_front() else { return };
+        let tx = self.price_rx.sender();
+        if matches!(job, LibraryJob::Load) { self.price_book = None; }
+        let current = self.price_book.clone();
+        match cx.task_pool().submit_named(Class::Interactive, "BOM price library", move || {
+            let dir = makepad_fab_settings::home::user_home().join(".makepad/fab/prices");
+            let run = || {
+                let snapshot = match job {
+                    LibraryJob::Load => price_actions::read_library(&dir)?,
+                    LibraryJob::Save(write) => price_actions::write_price(&dir, write)?,
+                    LibraryJob::Settings(settings) => price_actions::write_settings(&dir, settings, &price_date())?,
+                    LibraryJob::Preview(path) => {
+                        let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
+                        let book = current.ok_or("price library is loading")??;
+                        let draft = PriceCsv::from_text(&text, &path, &price_date(), &book)?;
+                        return Ok(LibraryOutput::Preview(Arc::new(draft)));
+                    }
+                    LibraryJob::Import(draft, columns) => {
+                        let mut import = draft.confirm(&columns)?;
+                        let date = price_date();
+                        for entry in &mut import.entries { entry.source.date.clone_from(&date); }
+                        price_actions::write_import(&dir, import)?
+                    }
+                };
+                Ok(LibraryOutput::Snapshot(Arc::new(snapshot)))
+            };
+            let _ = tx.send(run());
+        }) {
+            Ok(task) => self.price_running = Some((call, task)),
+            Err(e) => self.price_result(cx, call, Err(e.to_string())),
+        }
+    }
+
     fn read_rates(&mut self, cx: &mut Cx) {
         let rx = ToUIReceiver::default();
         let tx = rx.sender();
@@ -2570,7 +2699,7 @@ impl ElecHost {
     /// Replacing the receiver prevents a superseded worker from publishing an older result.
     fn build_bom(&mut self, cx: &mut Cx, design: Arc<Design>) {
         use fab_elec_view::bom::{cost_text, Shown, UnitShown};
-        let Some(rates) = self.rates.clone() else { return };
+        let (Some(rates), Some(book)) = (self.rates.clone(), self.price_book.clone()) else { return };
         let previous = cx.get_global_ref::<ElecLive>().and_then(|live| live.bom.clone()).filter(|s| Arc::ptr_eq(&s.design, &design));
         let (grouped, quantity) = (self.bom_group, self.bom_quantity);
         let rx = ToUIReceiver::default();
@@ -2608,11 +2737,24 @@ impl ElecHost {
                     }
                     Arc::new(sheet)
                 };
-                let cost = match &rates {
-                    Ok(r) => cost_text(&fab_elec_bom::estimate_board(&facts, r, quantity)),
-                    Err(why) => format!("Board fabrication unavailable · {why}\nParts are not estimated."),
-                };
-                units.push(UnitShown { unit: unit.id, name: unit.name.clone(), sheet, grouped_sheet, facts, cost });
+                let placements = cached.map(|u| u.placements.clone()).unwrap_or_else(|| Arc::new(price_actions::assembly_placements(board,&unit.circuit)));
+                let mut settings = Default::default();
+                let mut prepared = None;
+                let estimate = (|| {
+                    let rates = rates.as_ref().map_err(String::clone)?;
+                    let book = book.as_ref().map_err(String::clone)?;
+                    settings = book.settings.clone();
+                    let options = settings.options()?;
+                    let previous = cached.filter(|u| u.book.as_ref().is_some_and(|b| Arc::ptr_eq(b,book))
+                        && u.rates.as_ref().is_some_and(|r| Arc::ptr_eq(r,rates))).and_then(|u| u.prepared.clone());
+                    let plan = previous.unwrap_or_else(|| Arc::new(fab_elec_bom::cost::Prepared::new(&grouped_sheet, &placements, &book.prices, rates, &options)));
+                    let estimate = plan.estimate(&facts,rates,quantity,&options);
+                    prepared = Some(plan);
+                    Ok(estimate)
+                })();
+                let (cost, details, prices) = cost_text(estimate, &grouped_sheet, &sheet, &price_date());
+                units.push(UnitShown { unit: unit.id, name: unit.name.clone(), sheet, grouped_sheet, facts, placements,
+                    cost, details, prepared, rates: rates.as_ref().ok().cloned(), prices: Arc::new(prices), book: book.as_ref().ok().cloned(), settings });
             }
             let _ = tx.send(Arc::new(Shown { design, units, grouped, quantity }));
         }) {
@@ -2808,17 +2950,19 @@ impl ElecHost {
     fn queue_action(&mut self, cx: &mut Cx, name: &str, args: Vec<(String, String)>, by: By, caller: Option<EngineCaller>) {
         let call = match caller { Some(EngineCaller::Chat(id)) => Some(id), _ => None };
         let Some(def) = fab_elec_design::action::find(name) else {
-            return self.answer(call, Err(format!("no electronics action {name}")));
+            let why = format!("no electronics action {name}");
+            if let Some(EngineCaller::Stitch(tag)) = caller { cx.action(StitchDone { tag, refusal: Some(why.clone()) }); }
+            return self.answer(call, Err(why));
         };
         if let Err(diag) = def.check_args(&args) {
+            if let Some(EngineCaller::Stitch(tag)) = caller { cx.action(StitchDone { tag, refusal: Some(diag.message.clone()) }); }
             return self.refuse_form(cx, call, add_form(name, by, &args), diag.message);
         }
-        let tidy = if let Some(EngineCaller::Tidy { unit, .. }) = caller {
+        if let Some(EngineCaller::Tidy { unit, .. }) = caller {
             if !cx.global::<Tidying>().boards.insert(unit) { return; }
             cx.redraw_all();
-            Some(unit)
-        } else { None };
-        self.held_calls.push_back(ActionCall { name: def.name, args, by, call, bed: self.bed, tidy, text: None });
+        }
+        self.held_calls.push_back(ActionCall { name: def.name, args, by, call, bed: self.bed, caller, text: None });
         self.release_calls(cx);
     }
 
@@ -2828,13 +2972,19 @@ impl ElecHost {
     /// one undo step. It waits behind the calls before it, and the calls after it wait for it.
     /// Cost on the UI: O(1) to hold; the search and the compile run on the pool.
     pub fn run_text(&mut self, cx: &mut Cx, ask: TextAsk, by: By, call: Option<u64>) {
-        self.held_calls.push_back(ActionCall { name: ELEC_TEXT, args: Vec::new(), by, call, bed: self.bed, tidy: None, text: Some(ask) });
+        self.held_calls.push_back(ActionCall { name: ELEC_TEXT, args: Vec::new(), by, call, bed: self.bed, caller: call.map(EngineCaller::Chat), text: Some(ask) });
         self.release_calls(cx);
     }
 
     /// A held call cancelled by its caller is answered so and dropped; one already in the engine
     /// answers with what happened. True when it was held.
     pub fn cancel_call(&mut self, call: u64) -> bool {
+        if let Some(at) = self.price_proposals.iter().position(|(id, _)| *id == call) {
+            self.price_proposals.remove(at);
+            self.answer(Some(call), Err("Price proposal cancelled".into()));
+            self.price_review_changed = true;
+            return true;
+        }
         let Some(at) = self.held_calls.iter().position(|held| held.call == Some(call)) else { return false };
         self.held_calls.remove(at);
         self.answer(Some(call), Err("cancelled before it was applied".into()));
@@ -2938,6 +3088,7 @@ impl ElecHost {
             if self.engine_calls.iter().any(|c| c.name == fab_elec_host::req_actions::REQ_ADD.name) { return; }
             if next.bed != self.bed {
                 let held = self.held_calls.pop_front().expect("a front call");
+                if let Some(EngineCaller::Stitch(tag)) = held.caller { cx.action(StitchDone { tag, refusal: Some("the plate changed before stitching".into()) }); }
                 self.refuse_form(cx, held.call, add_form(held.name, held.by, &held.args), "another plate went on the bed while the call waited: nothing was applied".into());
                 continue;
             }
@@ -2997,17 +3148,37 @@ impl ElecHost {
                 continue;
             }
             // What the Checks pane shows: the snapshot's findings.
-            if next.name == fab_elec_host::edit_actions::CHECK_LIST.name {
+            if next.name == fab_elec_host::edit_actions::CHECK_LIST.name || next.name == "elec.net.length" {
                 let held = self.held_calls.pop_front().expect("a front call");
                 let snap = snap.clone();
-                self.pool_read(cx, held.call, move || fab_elec_host::edit_actions::check_list(&snap, &held.args).map_err(|diag| diag.message));
+                let read = if held.name == "elec.net.length" { fab_elec_host::Engine::net_length } else { fab_elec_host::edit_actions::check_list };
+                self.pool_read(cx, held.call, move || read(&snap, &held.args).map_err(|diag| diag.message));
+                continue;
+            }
+            if next.name == price_actions::PRICE_SET.name {
+                let held = self.held_calls.pop_front().unwrap();
+                match price_actions::price_request(&held.args, held.by, &price_date()) {
+                    Ok(PriceRequest::Person(write)) => self.price_jobs.push_back((held.call, LibraryJob::Save(write))),
+                    Ok(PriceRequest::Review(proposal)) => {
+                        if let Some(id) = held.call {
+                            self.price_proposals.push_back((id, proposal));
+                            self.show_price_review(cx);
+                        }
+                    }
+                    Err(why) => self.price_result(cx, held.call, Err(why)),
+                }
                 continue;
             }
             if next.name == fab_elec_host::bom_actions::COST_READ.name {
+                if self.price_running.is_some() || !self.price_jobs.is_empty() { return; }
+                let Some(book) = self.price_book.clone() else { return };
                 let Some(rates) = self.rates.clone() else { return };
                 let held = self.held_calls.pop_front().expect("a front call");
                 let design = snap.design.clone();
-                self.pool_read(cx, held.call, move || fab_elec_host::bom_actions::cost_read(&design, rates?.as_ref(), &held.args).map_err(|d| d.message));
+                self.pool_read(cx, held.call, move || {
+                    let book = book?;
+                    price_actions::cost_read(&design, rates?.as_ref(), &book, &book.settings.options()?, &held.args).map_err(|d| d.message)
+                });
                 continue;
             }
             // The requirements, held against what the design and its checks measure.
@@ -3094,10 +3265,7 @@ impl ElecHost {
             let reqs = self.req_before(held.call.is_some() && matches!(held.by, By::Ai { .. }), false);
             let (tx, rx) = std::sync::mpsc::channel();
             self.driver.invoke(held.name.to_string(), held.args, false, held.by, tx);
-            let call = match held.tidy {
-                Some(unit) => Some(EngineCaller::Tidy { bed: held.bed, unit }),
-                None => held.call.map(EngineCaller::Chat),
-            };
+            let call = held.caller;
             self.engine_calls.push(EngineCall { call, name: held.name, rx, text: None, scope: None, before, reqs });
         }
     }
@@ -3385,6 +3553,18 @@ impl ElecHost {
             let EngineCall { call, name, text, scope, before, reqs, .. } = self.engine_calls.remove(at);
             let call = match call {
                 Some(EngineCaller::Chat(id)) => Some(id),
+                Some(EngineCaller::Stitch(tag)) => {
+                    let refusal = match &outcome {
+                        Ok(Outcome::Done { seq, .. }) => {
+                            self.done_seq = self.done_seq.max(*seq);
+                            None
+                        }
+                        Ok(Outcome::Refused(r)) => Some(r.text.clone()),
+                        _ => Some("the board closed before stitching finished".into()),
+                    };
+                    cx.action(StitchDone { tag, refusal });
+                    continue;
+                }
                 Some(EngineCaller::Tidy { bed, unit }) => {
                     if bed == self.bed && cx.global::<Tidying>().boards.remove(&unit) { cx.redraw_all(); }
                     None
@@ -6865,64 +7045,21 @@ test_t1()
         last
     }
 
-    fn compare_room_placements(empty: &Design, base: &fab_elec_route::Base, job: &fab_elec_route::PlaceJob,
-        model: &mut fab_model::FabModel, evaluator: &mut fab_model::eval::Evaluator) {
-        fn pairs(board: &Board, ports: &[PortRoom]) -> Vec<String> {
-            let rooms: Vec<_> = ports.iter().filter_map(|port| {
-                let p = board.placed_of(port.comp).expect("the proposal places the port owner");
-                Some((&p.refdes, port.placed(p.at).room?))
-            }).collect();
-            let mut pairs = Vec::new();
-            for (i, (a, area)) in rooms.iter().enumerate() {
-                for (b, other) in &rooms[..i] {
-                    if fab_elec_route::place::rooms_overlap(area, other) { pairs.push(format!("{b}/{a}")); }
-                }
-            }
-            pairs
-        }
-        for enabled in [false, true] {
-            let mut trial = job.clone();
-            if !enabled { trial.rooms.clear(); }
-            let proposal = run_place_trial(base.clone(), trial.clone());
-            let checked = &proposal.checked.as_ref().expect("the worker checked the placement").board;
-            for port in &trial.rooms {
-                let p = checked.placed_of(port.comp).unwrap();
-                let carried = port.placed(p.at).keepout.unwrap();
-                let source = fab_elec_board::Origin::Derived { from: carried.from };
-                let mut members = checked.keepouts.iter().filter(|k| k.origin == source);
-                let member = members.next().expect("the checked board carries the port's keepout");
-                assert!(members.next().is_none(), "one checked keepout for this source");
-                assert_eq!(member.area, carried.area);
-                assert_eq!(member.z, Some(carried.band));
-                assert_eq!(member.layers, fab_elec_core::LayerSet::one(fab_elec_core::LayerId::F_CU.on(carried.side)));
-            }
-            let metrics = proposal.metrics.place.as_ref().unwrap();
-            let mut placed = empty.clone();
-            Arc::make_mut(placed.units[0].board.as_mut().unwrap()).apply_all(&proposal.ops).unwrap();
-            let board = placed.units[0].board.as_ref().unwrap();
-            let name = &placed.units[0].name;
-            for port in &job.rooms {
-                if let Some(p) = board.placed_of(port.comp) {
-                    eprintln!("{name} rooms={enabled} {} at=({:.6}, {:.6}) mm rot={} side={:?}",
-                        p.refdes, fab_elec_core::to_mm(p.at.x), fab_elec_core::to_mm(p.at.y), p.rot.degrees(), p.side);
-                }
-            }
-            let carried_pairs = pairs(board, &job.rooms);
-            let snapshot = placed.clone();
-            model.set_env(LazyBoards::env(Arc::new(LazyBoards::new(move || snapshot.clone()))));
-            let (_, ev) = model.evaluate(evaluator, None).expect("rebuild the case on the proposed poses");
-            let published = case_keepouts(&ev, &placed);
-            let rebuilt_pairs = pairs(board, &published[0].rooms);
-            let rebuilt = apply_case_keepouts(published, &placed);
-            let checks = fab_elec_design::engines::full(&rebuilt);
-            let case_ids: BTreeSet<_> = rebuilt.units[0].board.as_ref().unwrap().keepouts.iter()
-                .filter(|k| matches!(&k.origin, fab_elec_board::Origin::Derived { from: FeatureRef::Panel(s) } if s.starts_with(fab_elec_host::CASE_KEEPOUT)))
-                .map(|k| Sel::Item(base.unit, k.id)).collect();
-            let conflicts = checks.boards.iter().flat_map(|b| b.drc.iter()).filter(|v|
-                v.kind == fab_elec_circuit::CheckKind::Keepout && v.items.iter().any(|item| case_ids.contains(item)))
-                .map(|v| v.message.as_str()).collect::<Vec<_>>();
-            eprintln!("{name} rooms={enabled} carried_pairs={carried_pairs:?} rebuilt_pairs={rebuilt_pairs:?} pipes={} case_keepout_conflicts={} {conflicts:?} unplaced={:?} weighted_hpwl_mm={:.6} verified={}",
-                case_pipes(&ev, name).len(), conflicts.len(), metrics.no_room, metrics.wirelength as f64 / 1e6, proposal.verified);
+    /// The checked proposal carries each light port's keepout from the place job, once per source,
+    /// with the room's area, height band and side.
+    fn check_carried_keepouts(base: &fab_elec_route::Base, job: &fab_elec_route::PlaceJob) {
+        let proposal = run_place_trial(base.clone(), job.clone());
+        let checked = &proposal.checked.as_ref().expect("the worker checked the placement").board;
+        for port in &job.rooms {
+            let p = checked.placed_of(port.comp).unwrap();
+            let carried = port.placed(p.at).keepout.unwrap();
+            let source = fab_elec_board::Origin::Derived { from: carried.from };
+            let mut members = checked.keepouts.iter().filter(|k| k.origin == source);
+            let member = members.next().expect("the checked board carries the port's keepout");
+            assert!(members.next().is_none(), "one checked keepout for this source");
+            assert_eq!(member.area, carried.area);
+            assert_eq!(member.z, Some(carried.band));
+            assert_eq!(member.layers, fab_elec_core::LayerSet::one(fab_elec_core::LayerId::F_CU.on(carried.side)));
         }
     }
 
@@ -7222,7 +7359,7 @@ object(lid, name: "Lid")
                 assert_eq!(job.rooms.iter().map(|p| &p.keepout.as_ref().unwrap().from).collect::<BTreeSet<_>>().len(), 8);
                 assert!(start.base.board.placed.is_empty());
                 assert_eq!(job.add.len(), design.units[0].board.as_ref().unwrap().placed.len());
-                compare_room_placements(&empty, &start.base, job, &mut model, &mut evaluator);
+                check_carried_keepouts(&start.base, job);
                 break;
             }
             assert!(!step.fills.is_empty() || !step.checks.is_empty(), "the job can only be waiting for its committed base");

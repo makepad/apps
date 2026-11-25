@@ -2,7 +2,7 @@
 //! resolves every target before submitting one document transaction.
 use crate::edit_actions::{arg, board_unit, check_tool, error, Args};
 use crate::{Docs, Plan};
-use fab_elec_bom::{estimate_board, sheet, BoardFacts, BomSheet, Figure, Rates, Run, SheetView};
+use fab_elec_bom::{sheet, BoardFacts, BomSheet, Figure, Rates, Run, SheetView};
 use fab_elec_circuit::{CircuitOp, Component};
 use fab_elec_core::{BoardId, CompId, CompRef, Diag};
 use fab_elec_design::action::{ActionDef, FieldDef, FieldKind, Risk};
@@ -69,19 +69,12 @@ pub const ALT_USE: ActionDef = ActionDef {
 };
 pub static ASSEMBLY_ACTIONS: &[ActionDef] = &[DNP_SET, ALT_ADD, ALT_USE];
 pub const COST_READ: ActionDef = ActionDef {
-    name: "elec.cost.read", label: "Estimate board fabrication", group: "BOM",
-    help: "Estimate board fabrication using a dated local rate profile. Each currency has its own subtotal.",
+    name: "elec.cost.read", label: "Estimate run cost", group: "BOM",
+    help: "Estimate purchased parts, fabrication and assembly from dated offline sources. Unpriced lines leave a lower bound.",
     fields: &[UNIT, FieldDef { name: "boards", kind: FieldKind::Int { min: 1, max: i64::MAX }, required: true, default: "", help: "Boards in the run." },
         text("profile", false, "The loaded rate profile's name."), FieldDef { name: "assembly", kind: FieldKind::Bool, required: false,
-            default: "false", help: "Only board fabrication is currently estimated." }],
-    returns: "header: text\ncoverage: text\nselected: {..}
-  boards: int
-  setup: {..}
-  each: {..}
-  surcharges: [{..}]
-  totals: [{..}]
-  per_board: [{..}]
-  unavailable: text  reason when the profile cannot estimate this board\ncomparisons: [{..}]  amounts in currency millionths with source and date",
+            default: "true", help: "Include factory assembly and its attrition. False selects hand assembly." }],
+    returns: "header: text\ncoverage: text\nselected: {..}  the run, its line purchases, charges and currency subtotals\ncomparisons: [{..}]  amounts in currency millionths with dated sources",
     inputs: &[], risk: Risk::Read, keys: "",
 };
 pub static ACTIONS: &[ActionDef] = &[BOM_READ, FIELD_SET, COST_READ];
@@ -383,16 +376,65 @@ fn run(boards: i64, result: &Result<Run, String>) -> String {
     }
 }
 
-pub fn cost_read(design: &Design, rates: &Rates, args: &Args) -> Result<String, Diag> {
-    COST_READ.check_args(args)?;
-    let unit = board_unit(design, "unit", arg(args, "unit"))?;
-    if arg(args, "profile").is_some_and(|p| p != rates.name) { return Err(error("profile", format!("loaded profile is {}", rates.name))); }
-    let boards = arg(args, "boards").unwrap().trim().replace('_', "").parse().map_err(|e| error("boards", e))?;
-    let facts = BoardFacts::from_board(unit.board.as_ref().unwrap());
-    let est = estimate_board(&facts, rates, boards);
-    Ok(format!("{{header: {} coverage: {} selected: {} comparisons: [{}]}}", quote(est.header), quote(est.excludes),
-        run(boards, &est.selected), est.comparisons.iter().map(|(q, r)| run(*q, r)).collect::<Vec<_>>().join(" ")))
+fn amount(a:&fab_elec_bom::cost::Amount) -> String {
+    let source = |s:&Source| {
+        let url=s.url.as_ref().map_or(String::new(),|u|format!(" url: {}",quote(u)));
+        format!("source: {} date: {}{url}",quote(&s.name),quote(&s.date))
+    };
+    let provenance = if a.sources.len()==1 { source(a.sources.first().unwrap()) }
+        else { format!("sources: [{}]",a.sources.iter().map(|s| format!("{{{}}}",source(s))).collect::<Vec<_>>().join(" ")) };
+    format!("{{micros: {} currency: {} {provenance}}}",a.micros,quote(&a.currency))
 }
+fn purchase(p:&fab_elec_bom::cost::Purchase) -> String {
+    let opt=|f:&Option<fab_elec_bom::cost::Amount>| f.as_ref().map_or("null".into(),amount);
+    let count=|n:Option<i128>| n.map_or("null".into(),|v| v.to_string());
+    format!("{{needed: {} spares: {} ordered: {} unit: {} bought: {} used_per_board: {} notes: {}}}",p.needed,count(p.spares),count(p.ordered),
+        opt(&p.unit),opt(&p.bought),opt(&p.used_per_board),words(p.notes.iter().map(String::as_str)))
+}
+
+fn cost_run(r:&fab_elec_bom::cost::CostRun, detailed:bool) -> String {
+    let amounts=|v:&[fab_elec_bom::cost::Amount]| v.iter().map(amount).collect::<Vec<_>>().join(" ");
+    let mut out=format!("{{boards: {} priced: {} fitted: {} lower_bound: {} totals: [{}] per_board: [{}]",
+        r.boards,r.priced,r.fitted,r.lower_bound,amounts(&r.totals),amounts(&r.per_board));
+    if detailed {
+        write!(out," parts: [{}] fabrication: {} dnp: {} lines: [",amounts(&r.parts),run(r.boards,&r.fabrication),words(r.dnp.iter().map(String::as_str))).unwrap();
+        for l in &r.lines {
+            let alts=l.alternates.iter().map(|(k,i,p)| format!("{{line: {} alt: {i} purchase: {}}}",quote(k),purchase(p))).collect::<Vec<_>>().join(" ");
+            write!(out,"{{line: {} refs: {} purchase: {} alternates: [{alts}]}} ",quote(&l.key),words(l.refs.iter().map(String::as_str)),
+                l.fitted.as_ref().map_or("null".into(),purchase)).unwrap();
+        }
+        out.push_str("] assembly: ");
+        match &r.assembly {
+            Err(s)=>write!(out,"{{unavailable: {}}}",quote(s)).unwrap(),
+            Ok(a)=> {
+                let fees=a.charges.iter().map(|(n,f)| format!("{{name: {} amount: {}}}",quote(n),amount(f))).collect::<Vec<_>>().join(" ");
+                write!(out,"{{charges: [{fees}] total: {} assumptions: {}}}",amount(&a.total),words(a.assumptions.iter().map(String::as_str))).unwrap();
+            }
+        }
+        if let Some(x) = &r.exchange {
+            write!(out," exchange: {{from: {} to: {} micros_per_unit: {} source: {} date: {}}}",quote(&x.from),quote(&x.to),x.rate,quote(&x.source.name),quote(&x.source.date)).unwrap();
+        }
+        if let Some(extra)=&r.extra { write!(out," flat: {}",amount(extra)).unwrap(); }
+    }
+    out.push('}');
+    out
+}
+
+pub fn cost_read(design:&Design,rates:&Rates,library:&Library,settings:&fab_elec_bom::cost::Options,args:&Args) -> Result<String,Diag> {
+    COST_READ.check_args(args)?;
+    let unit=board_unit(design,"unit",arg(args,"unit"))?;
+    if arg(args,"profile").is_some_and(|p| p!=rates.name) { return Err(error("profile",format!("loaded profile is {}",rates.name))); }
+    let boards=arg(args,"boards").unwrap().trim().replace('_',"").parse().map_err(|e| error("boards",e))?;
+    let board=unit.board.as_ref().unwrap();
+    let sheet=sheet(design,unit.id,&SheetView::default()).map_err(|e| error("unit",e))?;
+    let mut options=settings.clone();
+    if let Some(v)=arg(args,"assembly") { options.hand=v.trim()=="false"; }
+    let est=fab_elec_bom::cost::estimate(&sheet,&BoardFacts::from_board(board),&assembly_placements(board,&unit.circuit),&library.prices,rates,boards,&options);
+    let selected=est.selected.map_err(|e| error("boards",e))?;
+    let comparisons=est.comparisons.iter().map(|(q,r)| match r { Ok(r)=>cost_run(r,false), Err(e)=>format!("{{boards: {q} unavailable: {}}}",quote(e)) }).collect::<Vec<_>>().join(" ");
+    Ok(format!("{{header: {} coverage: {} selected: {} comparisons: [{comparisons}]}}",quote(est.header),quote(est.excludes),cost_run(&selected,true)))
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -433,7 +475,7 @@ mod tests {
             assert!(failure.message.contains("path:reg.c_in") && failure.message.contains("path:reg.c_out"), "{failure:?}");
         }
         assert!(bom_read(&duplicate, &args(&[("only", "path:reg.c_in")])).unwrap().contains("qty: 1"));
-        let estimate = cost_read(&design, &Rates::example(), &args(&[("boards", "10")])).unwrap();
+        let estimate = cost_read(&design, &Rates::example(), &Library::default(), &Default::default(), &args(&[("boards", "10")])).unwrap();
         let figures = estimate.matches("micros:").count();
         assert!(figures >= 5 && estimate.contains("Estimate, not a quote"));
         assert_eq!(estimate.matches("source: \"example, edit me\" date: \"2026-11-24\"").count(), figures);
@@ -561,5 +603,145 @@ mod tests {
 
 
 
+    }
+}
+
+pub const PRICE_SET: ActionDef = ActionDef {
+    name: "elec.price.set", label: "Save part price", group: "BOM",
+    help: "Write a dated local price. Every AI write needs the person's approval and a source URL.",
+    fields: &[text("mpn",false,"MPN key, or supply a supplier and supplier part."),
+        text("supplier",false,"Supplier for a supplier-part key."), text("supplier_part",false,"Supplier part number."),
+        text("breaks",true,"Quantity=unit price pairs, or a list of objects with min and micros."),
+        text("currency",true,"Three-letter currency code."), text("moq",false,"Minimum order, default 1."),
+        text("multiple",false,"Order multiple, default 1."), text("source",false,"Person's price source. AI writes are labelled AI lookup."),
+        text("url",false,"Source URL, required for an AI lookup.")],
+    returns: "ok: bool", inputs: &[], risk: Risk::Library, keys: "",
+};
+
+use fab_elec_bom::prices::{breaks_from_text, Entry, Library, Source, Sourcing};
+use std::path::Path;
+
+pub enum PriceRequest {
+    Person(PriceWrite),
+    Review(PriceProposal),
+}
+
+/// Only the app's response to the person's approval consumes a pending proposal.
+pub struct PriceProposal(Entry);
+impl PriceProposal {
+    pub fn entry(&self) -> &Entry { &self.0 }
+    pub fn accept(self) -> PriceWrite { PriceWrite(self.0) }
+}
+pub struct PriceWrite(Entry);
+
+pub fn price_request(args:&Args, by:By, date:&str) -> Result<PriceRequest,String> {
+    PRICE_SET.check_args(args).map_err(|d| d.message)?;
+    let field = |k| arg(args,k).unwrap_or("").trim();
+    let part = Sourcing { mpn:field("mpn").into(), supplier:field("supplier").into(), supplier_part:field("supplier_part").into() };
+    let key = match (part.mpn_key(),part.supplier_key()) {
+        (Some(k),None) if part.supplier.is_empty() && part.supplier_part.is_empty() => k,
+        (None,Some(k)) => k,
+        _ => return Err("choose one MPN or one supplier and supplier part".into()),
+    };
+    let currency = field("currency");
+    if currency.len()!=3 || !currency.bytes().all(|b| b.is_ascii_uppercase()) { return Err("enter a three-letter uppercase currency code".into()); }
+    let positive = |k| arg(args,k).unwrap_or("1").trim().parse::<i64>().ok().filter(|n| *n>0).ok_or_else(|| format!("{k} must be a positive integer"));
+    let ai=matches!(by,By::Ai{..});
+    let url=arg(args,"url").map(str::trim).filter(|s| !s.is_empty());
+    if ai && !url.is_some_and(|u| ["https://","http://"].into_iter().filter_map(|p| u.strip_prefix(p))
+        .any(|s| !s.split('/').next().unwrap_or("").is_empty() && !s.chars().any(char::is_whitespace))) {
+        return Err("AI lookup needs the source HTTP or HTTPS URL".into());
+    }
+    let source = if ai { "AI lookup" } else if field("source").is_empty() { "User entry" } else { field("source") };
+    let e=Entry { key,currency:currency.into(),breaks:breaks_from_text(field("breaks"))?,moq:positive("moq")?,multiple:positive("multiple")?,
+        source:Source {name:source.into(),date:date.into(),url:url.map(str::to_owned)},assembly_class:None };
+    Ok(if ai { PriceRequest::Review(PriceProposal(e)) } else { PriceRequest::Person(PriceWrite(e)) })
+}
+
+pub fn read_library(dir:&Path) -> Result<Library,String> {
+    match std::fs::read_to_string(dir.join("library.json")) {
+        Ok(text) => Library::from_text(&text).map_err(|e| format!("price library: {e}")),
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound => Ok(Library::default()),
+        Err(e) => Err(format!("read price library: {e}")),
+    }
+}
+
+/// A single rename publishes both the prices and the confirmed import mapping. The lock
+/// spans read/modify/replace, including other Fab processes sharing the same user folder.
+fn update_library(dir:&Path, change:impl FnOnce(&mut Library)) -> Result<Library,String> {
+    use std::io::Write;
+    let io = |e:std::io::Error| format!("write price library: {e}");
+    std::fs::create_dir_all(dir).map_err(io)?;
+    let lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("write.lock")).map_err(io)?;
+    lock.lock().map_err(io)?;
+    let mut library=read_library(dir)?;
+    change(&mut library);
+    let tmp=dir.join("library.tmp");
+    // Replace a previous interrupted write; never follow its temporary file.
+    match std::fs::remove_file(&tmp) { Ok(()) => (),Err(e) if e.kind()==std::io::ErrorKind::NotFound => (),Err(e) => return Err(io(e)) }
+    let mut file=std::fs::OpenOptions::new().create_new(true).write(true).open(&tmp).map_err(io)?;
+    file.write_all(library.to_text().as_bytes()).and_then(|()| file.sync_all()).map_err(io)?;
+    drop(file);
+    std::fs::rename(tmp,dir.join("library.json")).map_err(io)?;
+    Ok(library)
+}
+
+pub fn write_price(dir:&Path, write:PriceWrite) -> Result<Library,String> {
+    update_library(dir, |book| {
+        let mut entry = write.0;
+        if let Some(old) = book.prices.0.get(&entry.key) { entry.assembly_class.clone_from(&old.assembly_class); }
+        book.prices.0.insert(entry.key.clone(), entry);
+    })
+}
+
+pub fn assembly_placements(board:&fab_elec_board::Board, circuit:&fab_elec_circuit::Circuit) -> fab_elec_bom::cost::Placements {
+    use fab_elec_parts::PadKind;
+    board.placed.iter().filter(|p| !circuit.comps.get(p.comp.ix()).is_some_and(|c| c.dnp))
+        .map(|p| (p.path.clone(),(p.side,p.footprint.pads.iter()
+        .filter(|pad| matches!(pad.kind,PadKind::Smd|PadKind::Thru)).count()))).collect()
+}
+
+pub fn write_settings(dir: &Path, settings: fab_elec_bom::prices::Settings, date: &str) -> Result<Library,String> {
+    // Validate first. Preserve the existing date on each unchanged setting under the write lock.
+    settings.clone().dated(&Default::default(),date).options()?;
+    update_library(dir, |book| book.settings = settings.dated(&book.settings,date))
+}
+
+pub fn write_import(dir:&Path, import:fab_elec_bom::import::Import) -> Result<Library,String> {
+    update_library(dir,|book| {
+        for entry in import.entries { book.prices.0.insert(entry.key.clone(),entry); }
+        book.mappings.insert(import.header,import.mapping);
+    })
+}
+
+#[cfg(test)]
+mod price_tests {
+    use super::*;
+    #[test]
+    fn each_ai_write_needs_its_own_accepted_proposal_and_keeps_its_url() {
+        let dir=std::env::temp_dir().join(format!("fab-bom3-prices-{}-{}",std::process::id(),std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let args=|pairs:&[(&str,&str)]| pairs.iter().map(|(k,v)| (k.to_string(),v.to_string())).collect::<Vec<_>>();
+        let mut fields=args(&[("mpn","TEST-CAP"),("breaks","1=0.80"),("currency","USD"),("source","receipt")]);
+        let ai=By::Ai{turn:1,call:2};
+        assert!(price_request(&fields,ai,"2026-11-25").is_err());
+        let PriceRequest::Person(write)=price_request(&fields,By::Person,"2026-11-25").unwrap() else {panic!()};
+        write_price(&dir,write).unwrap();
+        fields.push(("url".into(),"https://example.invalid/part".into()));
+        fields.iter_mut().find(|f| f.0=="breaks").unwrap().1="1=0.60".into();
+        for accept in [false,true] {
+            let PriceRequest::Review(proposal)=price_request(&fields,ai,"2026-11-26").unwrap() else {panic!()};
+            assert_eq!(read_library(&dir).unwrap().prices.0.values().next().unwrap().breaks[&1],800_000);
+            if accept { write_price(&dir,proposal.accept()).unwrap(); }
+        }
+        let library=read_library(&dir).unwrap();
+        let e=library.prices.0.values().next().unwrap();
+        assert_eq!((&*e.source.name,&*e.source.date,e.source.url.as_deref()),("AI lookup","2026-11-26",Some("https://example.invalid/part")));
+        let mut design=fab_elec_fixtures::ledctl();
+        std::sync::Arc::make_mut(&mut design.units[0].circuit).comps.iter_mut().find(|c| c.path=="reg.c_in").unwrap().fields.0.push(("mpn".into(),"TEST-CAP".into()));
+        let answer=cost_read(&design,&Rates::example(),&library,&Default::default(),&args(&[("boards","10"),("assembly","false")])).unwrap();
+        assert!(answer.contains("micros: 6000000 currency: \"USD\" source: \"AI lookup\" date: \"2026-11-26\" url: \"https://example.invalid/part\""));
+        assert!(answer.contains("lower_bound: true") && answer.contains("priced: 1"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

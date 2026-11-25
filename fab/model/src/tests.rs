@@ -141,28 +141,40 @@ fn part_steps_follow_the_written_build_and_model_edits() {
 let profile = Rect{size: [12mm 12mm]}
 let l = m.brep.extrude({sketch: profile height: 8mm})
 let eased = m.brep.fillet(
-    l, 0.1cm
+    l, 0.1cm, {edges: m.edge(l.bottom, l.side(0))}
 )
-let rounded = m.brep.fillet(eased, edge)
-let gussets = for x in [-1, 1] { m.brep.box({size: [2mm 2mm 2mm] at: [x * 6mm, 0, 0]}) }
+let rounded = m.brep.fillet(eased, edge, {edges: m.edge(l.top, l.side(2))})
+let rib = param(2mm)
+let width = rib
+let gussets = for x in [-1, 1] { m.brep.box({size: [width 2mm 2mm] at: [x * 6mm, 0, 0]}) }
 let braced = m.brep.union(rounded, gussets)
 let holes = for x in [-1, 1] {
     [m.brep.cylinder({radius: 1mm height: 8mm at: [x * 3mm, 0, 0]}),
      m.brep.cylinder({radius: 2mm height: 2mm at: [x * 3mm, 3mm, 0]})]
 }
 let drilled = m.brep.subtract(braced, holes)
-let bracket = m.brep.chamfer(drilled, 0.6mm)
+let bracket = m.brep.chamfer(drilled, 0.6mm, {edges: m.edge(l.top, l.side(0))})
 object(bracket)
 let twin = m.brep.mirror(l, {plane: @yz})
 fn make_pin(edge) { return m.brep.cylinder({radius: edge height: 2mm}) }
 let pin = make_pin(1mm)
 object([twin, pin], name: "Pair")
-let inset = m.brep.fillet(m.brep.box({size: [4mm 4mm 4mm]}), 0.2mm)
+let inset_size = [4mm 4mm 4mm]
+let inset_radius = 0.2mm
+let inset = m.brep.fillet(m.brep.box({size: inset_size}), inset_radius)
 object(inset)
 let block = m.brep.box({size: [8mm 8mm 8mm]})
 object(block)
+fn by_parameter(block) { return block.top }
+fn by_local(other) {
+    if other {
+        let block = [block.front, other]
+        return block.len()
+    }
+    return block.back
+}
 "#);
-    let model = FabModel::with_script("test", F, &source);
+    let mut model = FabModel::with_script("test", F, &source);
     let script = model.compile_script(F).expect("the step examples compile without meshing");
     let lists = steps::object_steps(&script, "bracket");
     let [(body, spine)] = lists.as_slice() else { panic!("the bracket has one history") };
@@ -198,16 +210,84 @@ object(block)
     let inline = steps::object_steps(&script, "inset");
     assert_eq!(inline[0].1.iter().map(|s| (s.id.as_str(), s.verb.as_ref())).collect::<Vec<_>>(), [("inset.box", "Box"), ("inset", "Round")], "the inline box keeps its own id and step");
 
-    let after = |code: &str| sc(Edit::After { solid: "block".into(), code: code.into() });
+    let after = |solid: &str, code: &str| sc(Edit::After { solid: solid.into(), code: code.into() });
     let (_, compiled) = model.edited(&[
-        after("m.brep.fillet(block, 1mm)"),
-        after("m.brep.shell(block, 0.5mm)"),
+        after("block", "m.brep.fillet(block, 1mm, {edges: m.edge(block.top, block.front)})"),
+        after("block", "m.brep.chamfer(block, 1mm, {edges: m.edge(block_box.bottom, block_box.back)})"),
+        after("block_fillet", "m.brep.fillet(block_fillet, 1mm, {edges: m.edge(block_box.top, block_box.back)})"),
+        after("block_fillet2", "m.brep.fillet(block_fillet2, 1mm, {edges: m.edge(block_box.bottom, block_box.front)})"),
+        after("block", "m.brep.shell(block, 0.5mm)"),
         Change::Param { instance: "t".into(), name: "edge".into(), value: Some(0.003) },
     ]).expect("the tool edits and parameter override compile through the model");
     let script = &compiled.instances[0].script;
     let edited = steps::object_steps(script, "block");
-    assert_eq!(edited[0].1.iter().map(|s| (s.id.as_str(), s.verb.as_ref())).collect::<Vec<_>>(), [("block_box", "Box"), ("block_fillet", "Round"), ("block", "Shell")], "After renames the earlier solids and keeps the body's history in build order");
+    assert_eq!(edited[0].1.iter().map(|s| (s.id.as_str(), s.verb.as_ref())).collect::<Vec<_>>(), [
+        ("block_box", "Box"), ("block_fillet3", "Round"), ("block_fillet2", "Round"),
+        ("block_fillet", "Round"), ("block_chamfer", "Chamfer"), ("block", "Shell"),
+    ], "After numbers repeated fillets, names a different kind for its own builder, and keeps the steps in build order");
+    let text = script.source();
+    assert!(text.contains("fn by_parameter(block) { return block.top }"), "a parameter keeps its own dotted reads: {text}");
+    assert!(text.contains("let block = [block_box.front, other]"), "a local binding's initializer can still read the original box: {text}");
+    assert!(text.contains("return block.len()"), "a dotted read after the local binding belongs to the local: {text}");
+    assert!(text.contains("return block_box.back"), "a read after the nested block belongs to the original box again: {text}");
     assert_eq!(steps::object_steps(script, "bracket")[0].1[2].value.as_deref(), Some("3 mm"), "the headline follows this instance's current param value");
+
+    let rollback = |solid: &str, to: &str| sc(Edit::Truncate { solid: solid.into(), to: to.into() });
+    let mut eval = Evaluator::new(Machine::dual_nozzle_350());
+    let (_, rolled, ev) = apply(&mut model, &mut eval, "shorten", vec![rollback("bracket", "rounded")]);
+    assert!(ev.plate.parts.iter().any(|p| p.object == "t/bracket"));
+    let short = steps::part_steps(&rolled, "t/bracket");
+    assert_eq!(short.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["l", "eased", "bracket"]);
+    assert_eq!((&short[2].verb, &short[2].value), (&spine[2].verb, &spine[2].value));
+    let text = model.source(F).unwrap();
+    assert!(text.contains("let bracket = m.brep.fillet(eased, edge, {edges: m.edge(l.top, l.side(2))})"));
+    assert!(!text.contains("gussets") && !text.contains("let holes") && !text.contains("let width"));
+    assert!(text.contains("let edge = param(") && text.contains("let rib = param("));
+    assert_eq!(model.undo_labels().next(), Some("t: roll back bracket to rounded"));
+    model.history(&mut eval, model.head(), HistoryAction::Undo, None).expect("one undo restores the whole script");
+    assert_eq!(model.source(F), Some(source.as_str()));
+
+    let line = source.lines().position(|line| line.starts_with("let twin")).unwrap() + 1;
+    let shared = model.apply(&mut eval, "shared", model.head(), &[rollback("bracket", "l")], None).unwrap_err();
+    assert!(shared.to_string().contains(&format!("l is also read on line {line}")), "{shared}");
+    let off = model.apply(&mut eval, "off spine", model.head(), &[rollback("bracket", "pin")], None).unwrap_err();
+    assert!(off.to_string().contains("l, eased, rounded, braced, drilled, bracket"), "{off}");
+    assert_eq!(model.source(F), Some(source.as_str()), "both refusals leave the script intact");
+
+    let (_, rolled, _) = apply(&mut model, &mut eval, "inline", vec![rollback("inset", "inset.box")]);
+    assert_eq!(steps::part_steps(&rolled, "t/inset").iter().map(|s| (s.id.as_str(), s.verb.as_ref())).collect::<Vec<_>>(), [("inset", "Box")]);
+    let text = model.source(F).unwrap();
+    assert!(text.contains("let inset = m.brep.box({size: inset_size})") && text.contains("let inset_size") && !text.contains("inset_radius"));
+
+    let shared = format!("{source}object(\n    braced, name: \"Brace\"\n)\n");
+    let line = shared.lines().count() - 1;
+    let mut other = FabModel::with_script("test", F, &shared);
+    let err = other.apply(&mut eval, "shared removed step", other.head(), &[rollback("bracket", "rounded")], None).unwrap_err();
+    assert!(err.to_string().contains(&format!("line {line} reads braced: roll back would leave it unbound")), "{err}");
+}
+
+#[test]
+fn a_refused_insert_names_the_committed_step_that_lost_its_edge() {
+    let (mut model, mut eval) = setup();
+    let (_, compiled, _) = program(&mut model, &mut eval, "build", r#"let hole = m.brep.cylinder({radius: 2mm height: 40mm})
+let a = m.brep.box({size: [40mm 20mm 30mm]})
+let b = m.brep.fillet(a, 1mm, {edges: m.edge(a.top, a.front)})
+let c = m.brep.subtract(b, hole)
+object(c)
+"#);
+    let steps = steps::part_steps(&compiled, "t/c");
+    assert_eq!(steps.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["a", "b", "c"], "the committed spine has three adjacent builders");
+    let head = model.head();
+    let cut_top = sc(Edit::After { solid: "a".into(), code: "m.brep.subtract(a, m.brep.box({size: [60mm 4mm 60mm] at: [0 10mm 0]}))".into() });
+    let err = model.apply(&mut eval, "cut top", head, &[cut_top], None).expect_err("the insert takes away the edge b rounds");
+    let ApplyError::Build(f) = err else { panic!("the downstream fillet should refuse the build: {err}") };
+    assert_eq!(model.head(), head, "a refused insert leaves the committed history intact");
+    assert!(f.id == "b" && f.lost.is_some(), "the evaluator names the fillet whose edge was lost: {f}");
+    assert_eq!(steps::step_of_line(&steps, f.line), Some(2), "the candidate's fillet line points at c in the committed source");
+    assert_eq!(steps::step_of_failure(&steps, f.line, Some(&f.id)), Some(1), "the solid id points back to b despite the inserted line");
+    assert_eq!(steps::step_of_failure(&steps, steps[0].line, Some("hole")), Some(2), "the hole's badge attributes its failure to the cut");
+    assert_eq!(steps::step_of_failure(&steps, f.line, None), Some(2), "a program error uses its line");
+    assert_eq!(steps::step_of_failure(&steps, f.line, Some("new_solid")), Some(2), "an id absent from the committed steps also uses its line");
 }
 
 #[test]
@@ -817,24 +897,23 @@ fn a_drag_in_nested_blends_compiles_once_a_frame() {
     let parts = params::model(&c, &ev);
     let key = parts.iter().flat_map(|pp| pp.params.iter()).map(|q| q.key.as_str()).find(|k| k.ends_with("b0.points.6")).expect("the first cage's points are params").to_string();
     let s = &c.instances[0].script;
-    let time = |run: &dyn Fn()| {
-        let t = std::time::Instant::now();
+    // Work counted on this thread (evaluations, name parses), never timed.
+    let count = |run: &dyn Fn()| {
+        let before = makepad_model_script::lang::work_done();
         run();
-        t.elapsed().as_secs_f64()
+        let after = makepad_model_script::lang::work_done();
+        (after.0 - before.0, after.1 - before.1)
     };
-    // the best of five, taken in turns so that other work on the machine weighs on both alike
-    let (mut drag, mut compile) = (f64::INFINITY, f64::INFINITY);
-    for _ in 0..5 {
-        drag = drag.min(time(&|| {
-            let live = params::with_value(&c, &parts, &key, &PValue::Point(vec![4.0, 9.0, 4.0])).unwrap();
-            assert!(live.source().contains("[4mm 9mm 4mm]"));
-        }));
-        compile = compile.min(time(&|| {
-            program::compile(&s.file, s.source(), &s.assets, &s.facets, &s.pictures, &s.context, &|_| None).unwrap();
-        }));
-    }
-    eprintln!("drag in 12 nested blends: {:.1} ms a frame, one compile {:.1} ms", drag * 1e3, compile * 1e3);
-    assert!(drag < 1.5 * compile, "a drag frame took {:.1} ms, a compile {:.1} ms: the drag compiles twice", drag * 1e3, compile * 1e3);
+    let drag = count(&|| {
+        let live = params::with_value(&c, &parts, &key, &PValue::Point(vec![4.0, 9.0, 4.0])).unwrap();
+        assert!(live.source().contains("[4mm 9mm 4mm]"));
+    });
+    let compile = count(&|| {
+        program::compile(&s.file, s.source(), &s.assets, &s.facets, &s.pictures, &s.context, &|_| None).unwrap();
+    });
+    assert_eq!(compile.0, 1, "one compile evaluates the program once: {compile:?}");
+    assert_eq!(drag.0, 1, "a drag frame in 12 nested blends evaluates the program once, not once per blend or twice: {drag:?}");
+    assert!(drag.1 <= compile.1, "a drag frame parses the source no more often than a compile does: drag {drag:?}, compile {compile:?}");
 }
 
 #[test]

@@ -62,6 +62,19 @@ impl Word<'_> {
             _ => &src[self.span.clone()],
         }
     }
+
+    /// A solid id, optionally introduced by a named argument such as `to:`.
+    fn solid_id(&self, src: &str, keyword: Option<&str>) -> Option<String> {
+        let first = match &self.nodes.first()?.kind {
+            Kind::Entry { name, op, value, .. } if Some(name.as_str()) == keyword && op == ":" => value.as_ref(),
+            _ => &self.nodes[0],
+        };
+        match &first.kind {
+            Kind::Str(name) if self.nodes.len() == 1 && !name.is_empty() => Some(name.clone()),
+            Kind::Ident(_) | Kind::Index { .. } => Some(src[first.span.start..self.span.end].split_whitespace().collect()),
+            _ => None,
+        }
+    }
 }
 
 fn words<'n>(args: &'n [Node]) -> Vec<Word<'n>> {
@@ -107,6 +120,11 @@ pub fn parse(text: &str) -> Result<Vec<Edit>, String> {
             Some("remove") => Edit::Remove { solid: need(0, "(solid)")?.path(src) },
             Some("move") => Edit::Move { solid: need(0, "(what, to): move(fill#3, fill#1)")?.path(src), to: need(1, "(what, to): move(fill#3, fill#1)")?.path(src) },
             Some("rename") => Edit::Rename { solid: need(0, "(solid, new_name)")?.path(src), to: need(1, "(solid, new_name)")?.path(src) },
+            Some("rollback") => {
+                let usage = || at("rollback takes a part and a step: rollback(bracket, to: eased)".into());
+                let [part, to] = args.as_slice() else { return Err(usage()) };
+                Edit::Truncate { solid: part.solid_id(src, None).ok_or_else(usage)?, to: to.solid_id(src, Some("to")).ok_or_else(usage)? }
+            }
             Some("unobject") => Edit::Root { kind: "object".into(), solid: need(0, "(solid)")?.path(src), add: false },
             Some("place" | "unplace") => return Err(at("where an object prints is the project's: fab.place with place(\"instance\", at: [..])".into())),
             Some("before") => {
@@ -117,6 +135,9 @@ pub fn parse(text: &str) -> Result<Vec<Edit>, String> {
             Some("after") => {
                 let [arg] = args.as_slice() else { return Err(at("after takes one name: after(name)".into())) };
                 let name = arg.path(src);
+                if name.contains(['.', '[', '#', '@']) {
+                    return Err(at(format!("after({name}): an inline step has no `let` to build on: rename it first in the same batch: rename({name}, <name>) then after(<name>) and `let <name> = ...`")));
+                }
                 match statements.peek().map(|(_, next)| &next.kind) {
                     Some(Kind::Let { keyword, names, pattern_span, value: Some(value) }) if keyword == "let" && names.len() == 1 && src[pattern_span.clone()] == *name => {
                         if let Anchor::Before(before) = &anchor {

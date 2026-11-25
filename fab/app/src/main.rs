@@ -4411,7 +4411,11 @@ impl App {
         let (place, why) = failure.split_once(": ")?;
         let (line, col) = place.strip_prefix(script.as_str())?.strip_prefix(':')?.split_once(':')?;
         col.parse::<u32>().ok()?;
-        let j = fab_model::steps::step_of_line(&self.step_view.steps, line.parse().ok()?)?;
+        let solid = why.split_once(" (").and_then(|(id, rest)| {
+            let (op, _) = rest.split_once("): ")?;
+            (!id.is_empty() && !id.contains(char::is_whitespace) && !op.is_empty() && !op.contains(['(', ')'])).then_some(id)
+        });
+        let j = fab_model::steps::step_of_failure(&self.step_view.steps, line.parse().ok()?, solid)?;
         let broken = steps.chips.get(j)?;
         let param = params.iter().flat_map(|part| &part.params).find(|p| p.key == commit.key)?;
         let asked = fab_model::steps::value_text(param, &commit.value, true);
@@ -4430,6 +4434,17 @@ impl App {
         use fab::ui::code::SourceAction as S;
         use fab::ui::steps::StepsAction as A;
         match a {
+            A::RollBack(i) => {
+                self.end_step_edit(cx);
+                let steps = &self.state.steps;
+                let Some((instance, _)) = steps.part.as_deref().and_then(fab_model::program::split_id) else { return };
+                let Some(inst) = self.program.as_ref().and_then(|(p, _)| p.instance(instance)) else { return };
+                let (Some(last), Some(chip)) = (steps.chips.last(), steps.chips.get(*i)) else { return };
+                if let Some(host) = &mut self.host {
+                    let edit = fab_model::Edit::Truncate { solid: last.id.clone(), to: chip.id.clone() };
+                    host.edit(vec![fab_model::Change::Script { file: inst.script.file.clone(), edit }]);
+                }
+            }
             A::Edit(None) => {
                 if let Some(i) = self.state.steps.editing {
                     self.end_step_edit(cx);

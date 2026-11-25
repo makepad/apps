@@ -50,6 +50,8 @@ pub enum Edit {
     /// Rename a named solid's `let` and every use of the name. Hoist an inline solid into
     /// `let to = <its code>` just before its top-level statement, so the enclosing call reads `to`.
     Rename { solid: String, to: String },
+    /// End a part's first-input spine at an earlier step, keeping the part's name.
+    Truncate { solid: String, to: String },
     /// `code`, written on `solid`, becomes `solid`: `let solid = code` goes right after the
     /// top-level `let` that bound it, so the part, its placement and every later plain read keep
     /// the name and read the new solid. What `solid` was takes a free name after its kind
@@ -971,6 +973,91 @@ fn edit_err(x: syntax::EditError) -> String {
     x.message
 }
 
+/// Replace the target's statement with the shortened part. Reads inside the target's value
+/// survive even when its enclosing statement (an inline step's holder) is removed.
+fn truncate(p: &Program, id: &str, to: &str) -> Result<String, String> {
+    let syn = &p.names.syntax;
+    let last = solid(p, id)?;
+    let target = solid(p, to)?;
+    if let_stmt(syn, id).is_none() || !(last.named || is_call_value(last)) {
+        return Err(e("the part's last step has no `let`: name it first"));
+    }
+    if id == to {
+        return Err(format!("{id} already ends at {to}: nothing to roll back"));
+    }
+    let spine: Vec<_> = std::iter::successors(Some(last), |s| s.inputs.first().map(|&i| &p.solids[i])).collect();
+    let Some(end) = spine.iter().position(|&s| std::ptr::eq(s, target)) else {
+        let ids: Vec<_> = spine.iter().rev().map(|s| s.id.as_str()).collect();
+        return Err(format!("{to} is not on {id}'s spine: {}", ids.join(", ")));
+    };
+    let mut removed = vec![false; syn.statements().len()];
+    let value_loc = |s: &Solid| {
+        if s.call.is_some() {
+            return Err(fn_made(p, s));
+        }
+        if s.named {
+            let_value(syn, &s.id)
+        } else {
+            s.span.as_ref().and_then(|span| loc_at(syn, span))
+        }.ok_or_else(|| format!("'{}' has no written value", s.id))
+    };
+    for step in &spine[..end] {
+        removed[value_loc(step)?.0[0]] = true;
+    }
+    let at = value_loc(target)?;
+    let holder = at.0[0];
+    let value = syn.node(&at).unwrap();
+    removed[holder] = true;
+
+    // Index identifier reads once, including paths through a binding (body.top).
+    let mut readers = std::collections::HashMap::<&str, Vec<(usize, usize)>>::new();
+    syn.walk(&mut |loc, node| {
+        if let Some(name) = node.ident() {
+            readers.entry(name.split('.').next().unwrap()).or_default().push((loc.0[0], node.span.start));
+        }
+    });
+    let kept_reader = |name: &str, removed: &[bool]| {
+        readers.get(name)?.iter().find_map(|&(i, offset)| (!removed[i] || value.span.contains(&offset)).then_some(offset))
+    };
+    for (i, stmt) in syn.statements().iter().enumerate().filter(|(i, _)| removed[*i]) {
+        let Kind::Let { names, .. } = &stmt.kind else { continue };
+        for name in names.iter().filter(|name| name.as_str() != id) {
+            if let Some(offset) = kept_reader(name, &removed) {
+                let line = p.names.line_col(offset).0;
+                return Err(if i == holder && target.named {
+                    format!("{name} is also read on line {line}: roll back would rename it")
+                } else {
+                    format!("line {line} reads {name}: roll back would leave it unbound")
+                });
+            }
+        }
+    }
+    // Prune dependencies of discarded code, including a chain of operand/value lets.
+    // Unused declarations elsewhere in the script have no reader in the removed set.
+    loop {
+        let mut changed = false;
+        for (i, stmt) in syn.statements().iter().enumerate().rev() {
+            let Kind::Let { names, value: Some(rhs), .. } = &stmt.kind else { continue };
+            if removed[i] || rhs.callee_path().is_some_and(|p| p.rsplit('.').next() == Some("param")) {
+                continue;
+            }
+            if names.iter().any(|n| readers.contains_key(n.as_str())) && names.iter().all(|n| kept_reader(n, &removed).is_none()) {
+                removed[i] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let binding = format!("let {id} = {}", value.text(syn.source()));
+    let mut result = syn.apply(&[syntax::edit::Replace::new(syn.statements()[holder].span.clone(), binding)]).map_err(edit_err)?;
+    for (i, _) in removed.iter().enumerate().rev().filter(|&(i, r)| *r && i != holder) {
+        result = result.delete_statement(&Loc(vec![i])).map_err(edit_err)?.syntax;
+    }
+    Ok(result.source().to_string())
+}
+
 /// The first use of a name of `gone`, outside their own statements.
 fn first_use(syn: &Syntax, gone: &[String]) -> Result<Option<Loc>, String> {
     for (i, stmt) in syn.statements().iter().enumerate() {
@@ -1194,6 +1281,26 @@ fn collapse(syn: Syntax, call: &Loc, keep: &Loc, gone: &[String]) -> Result<Synt
     Ok(syn)
 }
 
+/// Visit reads while the outer `name` is visible. A local binding's initializer can still
+/// read it. The binding hides it for the rest of that statement list only.
+fn walk_after_reads<'a>(statements: impl IntoIterator<Item = &'a Node>, name: &str, read: &mut dyn FnMut(&Node)) {
+    fn visit(node: &Node, name: &str, read: &mut dyn FnMut(&Node)) {
+        match &node.kind {
+            Kind::Fn { params, .. } if params.iter().any(|p| p.name == name) => {}
+            Kind::Block(block) => walk_after_reads(&block.stmts, name, read),
+            Kind::Object { fields, .. } => walk_after_reads(fields.iter().map(|field| &field.value), name, read),
+            Kind::Ident(_) => read(node),
+            _ => node.for_each_child(&mut |child| visit(child, name, read)),
+        }
+    }
+    for stmt in statements {
+        visit(stmt, name, read);
+        if matches!(&stmt.kind, Kind::Let { names, .. } if names.iter().any(|n| n == name)) {
+            break;
+        }
+    }
+}
+
 /// `code` becomes `id` ([`Edit::After`]): its `let` goes right after `id`'s, which takes
 /// [`after_base`]'s name; the new code and the later dotted reads read that (a face of what `id`
 /// was keeps its name with it), later plain reads go on reading `id`, now the new solid, so the
@@ -1201,7 +1308,13 @@ fn collapse(syn: Syntax, call: &Loc, keep: &Loc, gone: &[String]) -> Result<Synt
 /// `id` again.
 fn after(p: &Program, id: &str, code: &str) -> Result<String, String> {
     let syn = &p.names.syntax;
-    let i = let_stmt(syn, id).ok_or_else(|| e(format!("'{id}' has no `let` of its own at the top level: name it first")))?;
+    let i = let_stmt(syn, id).ok_or_else(|| {
+        if let Some(s) = p.solid(id).filter(|s| s.call.is_some()) {
+            let f = maker(p, s);
+            return e(format!("'{id}' is made inside fn {f}: it has no statement of its own to build on; change {f}, or build on what it returns"));
+        }
+        e(format!("'{id}' has no `let` of its own at the top level: name it first in the same batch: rename({id}, <name>) then after(<name>) and `let <name> = ...`"))
+    })?;
     if p.solid(id).is_none() {
         return Err(e(format!("'{id}' is no solid")));
     }
@@ -1216,14 +1329,9 @@ fn after(p: &Program, id: &str, code: &str) -> Result<String, String> {
     };
     let Kind::Let { pattern_span, .. } = &syn.statements()[i].kind else { unreachable!() };
     let mut edits = vec![syntax::edit::Replace::new(pattern_span.clone(), was.clone())];
-    for stmt in &syn.statements()[i + 1..] {
-        stmt.walk(&Loc::default(), &mut |_, node| reads_was(node, syn.source(), false, &mut edits));
-        if matches!(&stmt.kind, Kind::Let { names, .. } if names.iter().any(|n| n == id)) {
-            break;
-        }
-    }
+    walk_after_reads(&syn.statements()[i + 1..], id, &mut |node| reads_was(node, syn.source(), false, &mut edits));
     let mut own = Vec::new();
-    new.walk(&mut |_, node: &Node| reads_was(node, new.source(), true, &mut own));
+    walk_after_reads(new.statements(), id, &mut |node| reads_was(node, new.source(), true, &mut own));
     let code = new.apply(&own).map_err(edit_err)?.source().trim().to_string();
     let renamed = syn.apply(&edits).map_err(edit_err)?;
     let at = if i + 1 == renamed.statements().len() { At::End } else { At::Before(i + 1) };
@@ -1240,7 +1348,12 @@ fn after_base(syn: &Syntax, id: &str) -> String {
         })
         .filter(|k| valid_name(&format!("{id}_{k}")))
         .unwrap_or_else(|| "base".into());
-    free_name(syn, format!("{id}_{kind}"), &[])
+    let suffix = format!("_{kind}");
+    let base = match id.rsplit_once(&suffix) {
+        Some((stem, number)) if number.bytes().all(|b| b.is_ascii_digit()) => format!("{stem}{suffix}"),
+        _ => format!("{id}{suffix}"),
+    };
+    free_name(syn, base, &[])
 }
 
 fn free_name(syn: &Syntax, base: String, taken: &[&str]) -> String {
@@ -1305,6 +1418,7 @@ pub fn apply(p: &Program, edit: &Edit) -> Result<String, String> {
     match edit {
         Edit::Program { source } => Ok(source.clone()),
         Edit::Move { solid, to } => move_solid(p, solid, to),
+        Edit::Truncate { solid, to } => truncate(p, solid, to),
         Edit::Splice { range, text } => {
             let s = p.source();
             if range.start > range.end || range.end > s.len() || !s.is_char_boundary(range.start) || !s.is_char_boundary(range.end) {

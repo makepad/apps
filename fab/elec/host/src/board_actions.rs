@@ -9,6 +9,7 @@ use fab_elec_design::{Design, DesignOp, PartRef, Unit};
 use fab_elec_route::{JobId, PlaceJob, PlaceMode};
 use fab_elec_view::board::plan::{self, Axis, Edge};
 use fab_elec_view::board::tray::placement_op;
+use fab_elec_view::board::view::StitchPress;
 use std::collections::BTreeSet;
 
 const PARTS: FieldDef = FieldDef {
@@ -75,7 +76,226 @@ const PLACE: ActionDef = ActionDef {
     ],
 };
 
-pub(crate) static ACTIONS: &[ActionDef] = &[ROTATE, FLIP, ALIGN, DISTRIBUTE, PLACE];
+pub(crate) const NET_LENGTH: ActionDef = ActionDef {
+    name: "elec.net.length", label: "Net lengths", group: "Board", risk: Risk::Read, keys: "",
+    help: "Routed track length plus via barrels between anchored copper layers. A span without layer thickness is omitted and reported as “vias not counted: no stackup”. Read every net in a length match, or name nets to measure. A match is checked only when every member is fully routed.",
+    returns: "unit: text
+measurement: text  track length plus via barrels, or “vias not counted: no stackup” when layer thickness is unavailable
+nets: [{..}]
+  net: text
+  length_nm: int  total routed length in nanometres
+  partial: bool  routing is incomplete
+  branched: bool  the net has more than two pins
+  matches: [{..}]
+    nets: [text]
+    reference: text  the longest member
+    difference_nm: int  the reference length minus this net's length
+    tolerance_nm: int
+    status: choice partial|within|broken  the state of the whole match",
+    inputs: &[], fields: &[UNIT, FieldDef { name: "nets", kind: FieldKind::Text, required: false, default: "",
+        help: "Net names on this board, comma-separated or as a list. Omit for every matched net." }],
+};
+
+pub(crate) fn net_length(snap: &fab_elec_view::DesignSnapshot, args: &Args) -> Result<String, Diag> {
+    use fab_elec_board::length::LengthReadout;
+    use makepad_widgets_core::makepad_script::syntax::write::{list, quote};
+    use std::fmt::Write;
+
+    NET_LENGTH.check_args(args)?;
+    let unit = board_unit(&snap.design, "unit", arg(args, "unit"))?;
+    let board = unit.board.as_deref().expect("board_unit selects a board");
+    let conn = snap.conn.iter().find(|c| c.of == fab_elec_view::StateOf::Committed && c.unit == Some(unit.id))
+        .filter(|c| !snap.checking(unit.id) && c.value.generation == board.generation)
+        .ok_or_else(|| error("unit", "board connectivity is still being checked"))?;
+    let mut requested = Vec::new();
+    if let Some(text) = arg(args, "nets") {
+        let text = text.trim();
+        let resolve = |name: &str| board.net(name)
+            .ok_or_else(|| error("nets", format_args!("{} has no net {name}", unit.name)));
+        if let Some(net) = board.net(text) {
+            requested.push(net);
+        } else if text.starts_with('[') {
+            use makepad_widgets_core::makepad_script::syntax;
+            let invalid = || error("nets", "expected a list of net names");
+            let doc = syntax::parse(text).map_err(|_| invalid())?;
+            let [array] = doc.statements() else { return Err(invalid()) };
+            for entry in array.items().ok_or_else(invalid)? {
+                let name = entry.string().or_else(|| entry.ident()).or_else(|| entry.name()).ok_or_else(invalid)?;
+                requested.push(resolve(name)?);
+            }
+        } else {
+            for name in text.split(',').map(str::trim) {
+                requested.push(resolve(name)?);
+            }
+        }
+    } else {
+        requested.extend(board.length_matches.iter().flat_map(|m| m.nets.iter().copied()));
+    }
+    let mut seen = BTreeSet::new();
+    requested.retain(|n| seen.insert(*n));
+    let read = LengthReadout::new(board, &unit.circuit, &conn.value, &requested);
+    let mut memberships = std::collections::HashMap::<_, Vec<String>>::new();
+    let name = |n: fab_elec_core::NetId| quote(&board.nets[n.ix()].name);
+    for group in &board.length_matches {
+        let Some(cmp) = group.compare(&read.lengths) else { continue };
+        let members = list(group.nets.iter().copied().map(name));
+        let status = if !cmp.complete { "partial" } else if cmp.spread > i64::from(group.tol) { "broken" } else { "within" };
+        for &n in &group.nets {
+            let diff = read.lengths[&cmp.reference].nm - read.lengths[&n].nm;
+            memberships.entry(n).or_default().push(format!(
+                "{{nets: {members} reference: {} difference_nm: {diff} tolerance_nm: {} status: @{status}}}", name(cmp.reference), group.tol));
+        }
+    }
+    let mut out = format!("{{unit: {} measurement: {} nets: [", quote(&unit.name), quote(read.measurement.text()));
+    for n in requested {
+        let length = read.lengths[&n];
+        write!(out, "{{net: {} length_nm: {} partial: {} branched: {} matches: {}}} ",
+            name(n), length.nm, length.partial, read.branched.contains(&n), list(memberships.remove(&n).unwrap_or_default())).unwrap();
+    }
+    out.push_str("]}");
+    Ok(out)
+}
+
+pub(crate) const STITCH: ActionDef = ActionDef {
+    name: StitchPress::ACTION, label: "Stitch pours", group: "Board", risk: Risk::Edit, keys: "",
+    help: "Join overlapping pours of a net with a grid of through vias. Use a zone item id to limit sites to that pour. Existing vias and clearances are respected.",
+    returns: "seq: int  the step it committed
+label: text  the net and number of vias in the undo history",
+    inputs: &[], fields: &[
+        FieldDef { required: true, help: "Board unit name.", ..UNIT },
+        FieldDef { name: "net", kind: FieldKind::Text, required: false, default: "", help: "Net name. Defaults to the zone's net, then the circuit ground." },
+        FieldDef { name: "zone", kind: FieldKind::Int { min: 0, max: u32::MAX as i64 }, required: false, default: "", help: "Zone item id. Omit to stitch all the net's pours." },
+        FieldDef { name: "pitch", kind: FieldKind::Num { unit: "mm" }, required: true, default: "", help: "Grid pitch in millimetres." },
+        FieldDef { name: "pad", kind: FieldKind::Num { unit: "mm" }, required: false, default: "", help: "Via pad diameter in millimetres. Defaults to the net class or board size." },
+        FieldDef { name: "drill", kind: FieldKind::Num { unit: "mm" }, required: false, default: "", help: "Via drill diameter in millimetres. Defaults to the net class or board size." },
+    ],
+};
+
+pub(crate) fn stitch(design: &Design, results: &fab_elec_design::engines::DesignResults,
+    tool: &str, args: &Args) -> Result<Plan, Diag> {
+    check_tool(tool, &STITCH, args)?;
+    let unit = board_unit(design, "unit", arg(args, "unit"))?;
+    let board = unit.board.as_deref().unwrap();
+    let zone = arg(args, "zone").map(|v| v.trim().replace('_', "").parse::<u32>().map(ItemId)
+        .map_err(|_| error("zone", "expected a zone item id"))).transpose()?;
+    let net = match (arg(args, "net"), zone) {
+        (Some(name), _) => board.net(name).ok_or_else(|| error("net", format!("{} has no net {name}", unit.name)))?,
+        (None, Some(id)) => board.zones.iter().find(|z| z.id == id).and_then(|z| z.net)
+            .ok_or_else(|| error("zone", format!("zone {} does not name a pour with a net", id.0)))?,
+        (None, None) => plan::ground_net(design, unit.id).ok_or_else(|| error("net", "name a net or a zone to stitch"))?,
+    };
+    let dimension = |field| -> Result<Option<i32>, Diag> {
+        arg(args, field).map(|text| {
+            let max = f64::from(i32::MAX) / 1e6;
+            let mm = fab_elec_view::board::status::parse_mm(text, 0.0, max)
+                .ok_or_else(|| error(field, "expected a positive length in millimetres"))?;
+            let nm = fab_elec_core::mm(mm);
+            if nm <= 0 { return Err(error(field, "expected a positive length in nanometres")); }
+            Ok(nm)
+        }).transpose()
+    };
+    let fills = results.boards.iter().find(|b| b.unit == unit.id)
+        .ok_or_else(|| error("stitch", format!("the {} pour is refilling: stitch again in a moment", board.nets[net.ix()].name)))?;
+    let edit = plan::stitch(design, unit.id, fills, net, zone, dimension("pitch")?.unwrap(), dimension("pad")?, dimension("drill")?)
+        .map_err(|msg| error("stitch", msg))?;
+    Ok(Plan::Edit(fab_elec_design::Resolved { ops: edit.ops, label: edit.label, place: Vec::new() }))
+}
+
+const BOARD_UNIT: FieldDef = FieldDef { required: true, help: "Board unit name.", ..UNIT };
+const RECT: FieldDef = FieldDef { name: "rect", kind: FieldKind::Text, required: false, default: "",
+    help: "Two opposite corners in mm, as x0 y0 x1 y1. Supply exactly one of rect and points." };
+const POINTS: FieldDef = FieldDef { name: "points", kind: FieldKind::Text, required: false, default: "",
+    help: "Polygon vertices in mm, as x y, x y, ... . The last vertex closes to the first." };
+const SHAPE_RETURNS: &str = "seq: int  the step it committed
+label: text  its name in the undo history";
+
+pub(crate) const OUTLINE: ActionDef = ActionDef {
+    name: "elec.board.outline", label: "Set board outline", group: "Board", risk: Risk::Edit, keys: "",
+    help: "Replace the outer board contour with a rectangle or polygon. Existing inner contours and cutouts are kept.",
+    returns: SHAPE_RETURNS, inputs: &[], fields: &[BOARD_UNIT, RECT, POINTS],
+};
+pub(crate) const KEEPOUT: ActionDef = ActionDef {
+    name: "elec.keepout.add", label: "Add keepout", group: "Board", risk: Risk::Edit, keys: "",
+    help: "Draw a rectangular or polygonal keepout. The board checks report conflicts with its restrictions.",
+    returns: SHAPE_RETURNS, inputs: &[], fields: &[BOARD_UNIT, RECT, POINTS,
+        FieldDef { name: "layers", kind: FieldKind::Text, required: false, default: "",
+            help: "Layer names, comma-separated (F.Cu, B.Cu). Omit for every copper layer on this board." },
+        FieldDef { name: "forbid", kind: FieldKind::Text, required: false, default: "",
+            help: "Comma-separated tracks, vias, pads, zones, footprints. Omit to forbid all five." },
+        FieldDef { name: "reason", kind: FieldKind::Text, required: false, default: "", help: "Why the area must stay clear." },
+    ],
+};
+pub(crate) const CUTOUT: ActionDef = ActionDef {
+    name: "elec.cutout.add", label: "Add cutout", group: "Board", risk: Risk::Edit, keys: "",
+    help: "Draw a rectangular or polygonal opening through the board.",
+    returns: SHAPE_RETURNS, inputs: &[], fields: &[BOARD_UNIT, RECT, POINTS,
+        FieldDef { name: "name", kind: FieldKind::Text, required: false, default: "Cutout", help: "Name of the opening." },
+    ],
+};
+
+/// Read signed board coordinates in millimetres, rejecting overflow before converting to Nm.
+fn coordinates<const N: usize>(field: &str, text: &str) -> Result<[i32; N], Diag> {
+    let mut words = text.split_whitespace();
+    let mut values = [0; N];
+    for value in &mut values {
+        let word = words.next().ok_or_else(|| error(field, format!("expected {N} coordinates in mm")))?;
+        let nm = word.strip_suffix("mm").unwrap_or(word).parse::<f64>().ok().map(|mm| (mm * 1e6).round())
+            .filter(|nm| (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(nm))
+            .ok_or_else(|| error(field, format!("invalid board coordinate {word} in mm")))?;
+        *value = nm as i32;
+    }
+    if words.next().is_some() { return Err(error(field, format!("expected {N} coordinates in mm"))); }
+    Ok(values)
+}
+
+pub(crate) fn board_shape(design: &Design, _: Option<&Docs>, tool: &str, args: &Args) -> Result<Plan, Diag> {
+    use fab_elec_core::{BBox, LayerId, LayerSet, P};
+    use fab_elec_parts::Forbid;
+    let action = [OUTLINE, KEEPOUT, CUTOUT].into_iter().find(|a| a.name == tool)
+        .ok_or_else(|| error("tool", format!("unknown {tool}")))?;
+    check_tool(tool, &action, args)?;
+    let unit = board_unit(design, "unit", arg(args, "unit"))?;
+    let (field, points) = match (arg(args, "rect"), arg(args, "points")) {
+        (Some(text), None) => {
+            let [x0, y0, x1, y1] = coordinates("rect", text)?;
+            ("rect", plan::rect_points(BBox::new(P::new(x0, y0), P::new(x1, y1))).to_vec())
+        }
+        (None, Some(text)) => {
+            let points = text.split(',').map(|pair| coordinates("points", pair).map(|[x, y]| P::new(x, y)))
+                .collect::<Result<Vec<_>, _>>()?;
+            ("points", points)
+        }
+        _ => return Err(error("shape", "supply exactly one of rect and points")),
+    };
+    let edit = if tool == OUTLINE.name {
+        plan::outline(design, unit.id, &points)
+    } else if tool == CUTOUT.name {
+        plan::cutout(design, unit.id, &points, arg(args, "name").unwrap_or("Cutout"))
+    } else {
+        let board = unit.board.as_deref().ok_or_else(|| error("unit", "no board here"))?;
+        let layers = match arg(args, "layers") {
+            None => board.copper_set(),
+            Some(list) => list.split(',').try_fold(LayerSet::EMPTY, |layers, word| {
+                LayerId::parse(word.trim()).map(|l| layers.with(l)).ok_or_else(|| error("layers", format!("unknown layer {word}")))
+            })?,
+        };
+        let forbid = match arg(args, "forbid") {
+            None => Forbid::ALL,
+            Some(list) => list.split(',').try_fold(Forbid::default(), |flags, word| {
+                let flag = match word.trim().trim_start_matches('@') {
+                    "tracks" => Forbid::TRACKS, "vias" => Forbid::VIAS, "pads" => Forbid::PADS,
+                    "zones" => Forbid::ZONES, "footprints" => Forbid::FOOTPRINTS,
+                    _ => return Err(error("forbid", format!("unknown restriction {word}"))),
+                };
+                Ok(flags.with(flag))
+            })?,
+        };
+        plan::keepout(design, unit.id, &points, layers, forbid, arg(args, "reason").unwrap_or(""))
+    }.map_err(|msg| error(field, msg))?;
+    Ok(Plan::Edit(fab_elec_design::Resolved { ops: edit.ops, label: edit.label, place: Vec::new() }))
+}
+
+pub(crate) static ACTIONS: &[ActionDef] = &[ROTATE, FLIP, ALIGN, DISTRIBUTE, PLACE, NET_LENGTH, STITCH, OUTLINE, KEEPOUT, CUTOUT];
 
 fn parts<'a>(design: &'a Design, tool: &str, action: &ActionDef, args: &Args) -> Result<(&'a Unit, Vec<CompId>), Diag> {
     check_tool(tool, action, args)?;

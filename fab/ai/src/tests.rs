@@ -1082,6 +1082,42 @@ fn tool_ok(s: &mut Session, tool: &str, fields: &[(&str, &str)]) -> Reply {
     r
 }
 
+/// Commit the tool on the selected step, drag its new value through fab.apply, then
+/// undo each edit. `statement` is the expected inserted line, with "$" at the value.
+fn check_step_tool(s: &mut Session, op: round::Op, step: &str, old: &str, statement: &str, values: [u32; 2]) {
+    use fab_model::params::Writes;
+    let (tool, field) = match op {
+        round::Op::Round => ("round", "radius"),
+        round::Op::Pull => ("pull", "by"),
+        round::Op::Shell => ("shell", "thickness"),
+        round::Op::Hole => ("hole", "diameter"),
+        round::Op::Chamfer => unreachable!("these cases exercise Round, Pull, Shell and Hole"),
+    };
+    let plan = s.command_plan(&[], op).unwrap_or_else(|e| panic!("{tool} must plan on {step}: {e}"));
+    assert!(matches!(&plan.template.writes, Writes::After { solid, .. } if solid == step), "{tool}'s After must name {step}: {:?}", plan.template.writes);
+    let then = plan.then.expect("the inserted step must have a follow-up value site");
+    let file = &plan.template.file;
+    let before = s.model.source(file).unwrap().to_owned();
+    let binding = format!("let {step} = ");
+    let old_value = before.lines().find_map(|l| l.strip_prefix(&binding)).expect("the picked step must have a let");
+    let new_line = |v| statement.replace('$', &format!("{v}mm"));
+    let first = new_line(values[0]);
+    let commit = s.call(tool, &args(&format!(r#"{{"{field}":{}}}"#, values[0])), None);
+    assert!(commit.ok, "{tool} must build at {step}: {}", commit.text);
+    let inserted = s.model.source(file).unwrap().to_owned();
+    assert!(inserted.contains(&format!("let {old} = {old_value}\n{first}\n")), "{tool} must write its step immediately after the renamed {step}:\n{inserted}");
+    let drag = round::written(&then, &format!("{}mm", values[1]));
+    let h = head(s);
+    tool_ok(s, "apply", &[("request_id", &format!("drag-{tool}")), ("expected", &h), ("script", file), ("edits", &drag)]);
+    assert_eq!(s.model.source(file).unwrap(), inserted.replacen(&first, &new_line(values[1]), 1), "{tool}'s then must change just the new step's {field}");
+    let h = head(s);
+    tool_ok(s, "history", &[("expected", &h), ("action", "undo")]);
+    assert_eq!(s.model.source(file).unwrap(), inserted, "one undo must restore {tool}'s inserted value");
+    let h = head(s);
+    tool_ok(s, "history", &[("expected", &h), ("action", "undo")]);
+    assert_eq!(s.model.source(file).unwrap(), before, "one undo of the {tool} insert must restore the original source byte for byte");
+}
+
 /// The guide fits a tool result in every part, and each part is reachable.
 #[test]
 fn guide_fits_in_tool_results() {
@@ -1572,6 +1608,13 @@ fn a_face_pulled_by_a_step_of_its_own() {
     tool_ok(&mut s, "apply", &[("request_id", "b"), ("expected", &h), ("script", "slab.cad.splash"), ("edits", "let up = m.brep.pull(r, {face: plate.top by: 3mm})\nunobject(r)\nobject(up)")]);
     let b = body(&mut s);
     assert!((b.measure.volume - v1 - 3.0 * a1).abs() < 1e-3 * a1 && area(&b, "plate.top") > 0.0 && area(&b, "bore.wall") > 0.0, "the top out 3 mm with its hole: {} -> {}, top {a1} mm²", v1, b.measure.volume);
+    let r = s.call("select", &args(r#"{"set":{"solid":"slab/up","on":"r_chamfer","select":"plate.bottom"}}"#), None);
+    assert!(r.ok, "the box's bottom must resolve on the earlier chamfer: {}", r.text);
+    let plan = s.call("pull", &args("{}"), None);
+    assert!(plan.ok && plan.text.contains("set(plate.size.1, 10mm + <by>)"), "a value-driven pull at the chamfer must change the upstream box: {}", plan.text);
+    let r = s.call("select", &args(r#"{"set":{"solid":"slab/up","on":"r_chamfer","select":"r_chamfer.face(m.edge(plate.top, plate.front))"}}"#), None);
+    assert!(r.ok, "the chamfer's bevel must resolve before the later pulls: {}", r.text);
+    check_step_tool(&mut s, round::Op::Pull, "r_chamfer", "r_chamfer2", "let r_chamfer = m.brep.pull(r_chamfer2, {face: r_chamfer2.face(m.edge(plate.top, plate.front)) by: $})", [1, 2]);
     // The boss's top pulled 20 mm in: through the boss and the plate, a square hole.
     let (v2, a2) = (b.measure.volume, area(&b, "boss.top"));
     let h = head(&s);
@@ -1597,6 +1640,17 @@ fn holes_and_shells_from_picks() {
     let body = |s: &mut Session, object: &str| s.exact_body(object).unwrap().unwrap();
     let src = |s: &Session| s.model.source("cut.cad.splash").unwrap().to_string();
     let pi = std::f64::consts::PI;
+    let r = s.call("select", &args(r#"{"set":[{"solid":"cut/legs","on":"leg1","select":"leg1.top"},{"solid":"cut/legs","select":"leg2.top"}]}"#), None);
+    assert!(r.ok, "both leg tops must resolve in their selected bodies: {}", r.text);
+    let mixed = s.call("shell", &args("{}"), None);
+    assert!(!mixed.ok && mixed.text.contains("the picks are on different steps: `cut/leg1` and `cut/legs`"), "shell must name both steps of mixed picks: {}", mixed.text);
+    let pick = args(r#"{"set":{"solid":"cut/legs","on":"leg1","select":"leg1.top","at":[-19,5,0]}}"#);
+    let r = s.call("select", &pick, None);
+    assert!(r.ok, "the hole's spot must resolve on the placed leg before the union: {}", r.text);
+    check_step_tool(&mut s, round::Op::Hole, "leg1", "leg1_box", "let leg1 = m.brep.hole(leg1_box, {on: leg1_box.top at: [1mm, 5mm, 0mm] diameter: $})", [2, 3]);
+    let r = s.call("select", &pick, None);
+    assert!(r.ok, "the top to leave open must resolve on the leg before the union: {}", r.text);
+    check_step_tool(&mut s, round::Op::Shell, "leg1", "leg1_box", "let leg1 = m.brep.shell(leg1_box, $, {open: leg1_box.top})", [1, 2]);
     // A hole where c's top was pointed at (plate frame x 65), written in c's own frame: 4 mm
     // across, through.
     let r = s.call("select", &args(r#"{"set":[{"solid":"cut/c","select":"c.top","at":[65,10,0]}]}"#), None);
@@ -1691,6 +1745,158 @@ fn holes_and_shells_from_picks() {
     assert!(!r.ok && r.text.contains("two faces share the name `leg1.top`") && head(&s) == h, "a pull by a name the copies share is refused: {}", r.text);
 }
 
+const CUT_SECTION: &str = r#"let section = Path{from: [0 0]
+    front := LineTo{to: [40mm 0]}
+    right := LineTo{to: [40mm 20mm]}
+    back := LineTo{to: [0 20mm]}
+    left := LineTo{to: [0 0]}
+}
+let body = m.brep.extrude({sketch: section height: 30mm})
+"#;
+
+#[test]
+fn exact_picks_follow_a_step_through_an_insert() {
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    s.rebuild().unwrap();
+    let h = head(&s);
+    let source = format!("{PRELUDE}{CUT_SECTION}{}", r#"let eased = m.brep.fillet(body, 3mm, {edges: m.edge(body.side(section.front), body.side(section.right))})
+let shelled = m.brep.shell(eased, 2mm, {open: body.top})
+object(shelled)
+let block = m.box({size: [4mm 4mm 4mm]})
+object(block)
+"#);
+    tool_ok(&mut s, "script", &[("request_id", "cut"), ("expected", &h), ("script", "cut.cad.splash"), ("source", &source)]);
+    let select = |s: &mut Session, spec| s.call("select", &args(spec), None);
+    let reply = select(&mut s, r#"{"set":[{"solid":"shelled","select":"body.top","on":"eased"},{"solid":"shelled","select":"body.top"}]}"#);
+    assert!(reply.ok, "both the original top and the rim retain the name body.top: {}", reply.text);
+    let [top, rim] = s.picks.list.as_slice() else { panic!("the two named picks must both resolve") };
+    assert!(top.object == "cut/shelled" && top.on == "cut/eased" && rim.on == rim.object, "the printed part owns both picks and each has its own target");
+    assert_eq!(reply.text.matches("on: \"cut/eased\"").count(), 1, "only the step pick reports a separate target: {}", reply.text);
+    assert!(top.detail().contains("on step `eased`"), "the chat chip identifies the earlier step: {}", top.detail());
+    assert_eq!((top.selector.as_deref(), rim.selector.as_deref()), (Some("body.top"), Some("body.top")), "both picks write the original face name");
+    assert_eq!((top.outline.len(), rim.outline.len()), (5, 10), "each pick reads the body it is on: five edges bound the whole top, ten bound the shell rim");
+    assert!(top.what.contains("798.1 mm²") && rim.what.contains("222.3 mm²"), "the whole top and the rim report their own face areas: {} / {}", top.what, rim.what);
+    for pick in [top, rim] {
+        assert!(pick.outline.iter().all(|edge| !edge.is_empty() && edge.iter().all(|p| (p[1] - 30.0).abs() < 1e-6)), "both top outlines lie at Y = 30 mm in their target's frame");
+    }
+    let reply = select(&mut s, r#"{"set":{"solid":"shelled","kind":"face","at":[20,31,-10],"on":"eased"}}"#);
+    assert!(reply.ok, "a point over the opening can pick the earlier top: {}", reply.text);
+    let pick = &s.picks.list[0];
+    assert!(pick.selector.as_deref() == Some("body.top") && pick.at.is_some_and(|(p, _)| p.iter().zip([20.0, 30.0, -10.0]).all(|(a, b)| (a - b).abs() < 1e-6)), "the point snaps onto the center of eased's top: {:?}", pick.at);
+
+    let reply = select(&mut s, r#"{"set":[{"solid":"shelled","kind":"face","at":[0,15,-10]},{"solid":"shelled","kind":"face","at":[0,15,-10],"on":"cut/eased"}]}"#);
+    assert!(reply.ok, "model-point picks accept an instance-qualified step: {}", reply.text);
+    let [part, step] = s.picks.list.as_slice() else { panic!("the two outer-side point picks must both resolve") };
+    assert_eq!(step.selector.as_deref(), Some("body.side(section.left)"), "the model point selects the left side of the extrusion");
+    assert_eq!((&part.selector, &part.write), (&step.selector, &step.write), "a shared face writes the same selector and instructions from either body");
+
+    let reply = select(&mut s, r#"{"set":[{"solid":"shelled","on":"eased","select":"eased.face(m.edge(body.side(section.front), body.side(section.right)))"},{"solid":"shelled","on":"eased","select":"m.edge(body.side(section.back), body.side(section.left))"}]}"#);
+    assert!(reply.ok, "the step has both the fillet's face and the edge about to be beveled: {}", reply.text);
+    let fillet = s.picks.list[0].clone();
+    let edge_id = s.picks.list[1].id.clone();
+    let h = head(&s);
+    tool_ok(&mut s, "apply", &[("request_id", "chamfer"), ("expected", &h), ("script", "cut.cad.splash"), ("edits", "after(eased)\nlet eased = m.brep.chamfer(eased, 4mm, {edges: m.edge(body.side(section.back), body.side(section.left))})")]);
+    let reply = select(&mut s, "{}");
+    assert!(reply.ok && reply.text.contains("dropped") && reply.text.contains(&edge_id) && reply.text.contains("no longer meet"), "the bevel consumes the picked edge and reports why it dropped: {}", reply.text);
+    let [after] = s.picks.list.as_slice() else { panic!("the pick of the fillet face must survive the insert: {}", reply.text) };
+    assert!(after.id == fillet.id && after.on == "cut/eased" && after.object == "cut/shelled", "the surviving pick keeps its identity and follows eased onto the new step");
+    assert_eq!(after.selector.as_deref(), Some("eased_fillet.face(m.edge(body.side(section.front), body.side(section.right)))"), "the surviving face reads through the renamed fillet");
+    assert!(!fillet.outline.is_empty() && after.outline.len() == fillet.outline.len(), "the surviving fillet face keeps its boundary edges");
+    for (from, to) in [(&fillet.outline, &after.outline), (&after.outline, &fillet.outline)] {
+        let distance = from.iter().flatten().map(|p| to.iter().map(|edge| crate::picks::polyline_distance(edge, *p)).fold(f64::INFINITY, f64::min)).fold(0.0, f64::max);
+        assert!(distance < 1e-6, "the fillet outline stays within 1e-6 mm through the insert, measured {distance} mm");
+    }
+
+    let reply = select(&mut s, r#"{"camera":{},"x":10,"y":10,"on":"eased"}"#);
+    assert!(!reply.ok && reply.text.contains("a pixel picks what the view shows") && reply.text.contains("'select'") && reply.text.contains("'at'"), "a pixel cannot choose a step and its refusal explains both supported picks: {}", reply.text);
+    let reply = select(&mut s, r#"{"set":{"solid":"block","on":"eased","select":"body.top"}}"#);
+    assert!(!reply.ok && reply.text.contains("'cut/eased' is not a step of 'cut/block'"), "an unrelated exact step's refusal names both the step and the requested part: {}", reply.text);
+    let reply = select(&mut s, r#"{"set":{"solid":"block","on":"block","select":"block.top"}}"#);
+    assert!(!reply.ok && reply.text.contains("not an exact solid"), "selecting on a field solid explains that the step must be exact: {}", reply.text);
+}
+
+#[test]
+fn apply_inserts_a_step_in_the_middle_of_a_part() {
+    const FILE: &str = "cut.cad.splash";
+    let round = |input: &str, datum: &str| format!("m.brep.fillet({input}, 3mm, {{edges: m.edge({datum}.side(section.front), {datum}.side(section.right))}})");
+    let chamfer = |input: &str, datum: &str| format!("m.brep.chamfer({input}, 4mm, {{edges: m.edge({datum}.side(section.back), {datum}.side(section.left))}})");
+    let script = |ops: &str, last: &str| format!("{PRELUDE}{CUT_SECTION}{ops}\nlet shelled = m.brep.shell({last}, 2mm, {{open: body.top}})\nobject(shelled)\n");
+    let original = script(&format!("let eased = {}", round("body", "body")), "eased");
+    let write = |s: &mut Session, id: &str, source: &str| {
+        let h = head(s);
+        tool_ok(s, "script", &[("request_id", id), ("expected", &h), ("script", FILE), ("source", source)]);
+    };
+    let apply = |s: &mut Session, id: &str, edits: &str| {
+        let h = head(s);
+        call(s, "apply", &[("request_id", id), ("expected", &h), ("script", FILE), ("edits", edits)])
+    };
+    let undo = |s: &mut Session, source: &str| {
+        let h = head(s);
+        tool_ok(s, "history", &[("action", "undo"), ("expected", &h)]);
+        assert_eq!(s.model.source(FILE), Some(source), "one undo must restore the exact source");
+    };
+    let measure = |s: &mut Session| s.exact_body("cut/shelled").unwrap().expect("the shell is an exact body").measure;
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    s.rebuild().unwrap();
+
+    for (marker, was, first, second) in [
+        ("eased", "eased_fillet", round("body", "body"), chamfer("first", "body")),
+        ("body", "body_extrude", chamfer("body", "body"), round("first", "body")),
+    ] {
+        let hand = script(&format!("let first = {first}\nlet second = {second}"), "second");
+        write(&mut s, &format!("hand-{marker}"), &hand);
+        let expected = measure(&mut s);
+        write(&mut s, &format!("original-{marker}"), &original);
+        let edits = format!("after({marker})\nlet {marker} = {}", chamfer(marker, "body"));
+        let reply = apply(&mut s, marker, &edits);
+        assert!(reply.ok, "the insert at {marker} must build: {}", reply.text);
+        let text = s.model.source(FILE).unwrap();
+        let datum = if marker == "body" { was } else { "body" };
+        let fillet = if marker == "eased" { was } else { "eased" };
+        assert!(text.contains(&format!("let {marker} = {}", chamfer(was, datum))), "the chamfer reads the old step by its new name: {text}");
+        assert!(text.contains(&format!("let {fillet} = {}", round("body", datum))), "the fillet keeps the extrusion's named sides: {text}");
+        assert!(text.contains(&format!("let shelled = m.brep.shell(eased, 2mm, {{open: {datum}.top}})")), "the shell keeps the extrusion's named top: {text}");
+        let got = measure(&mut s);
+        assert!((got.volume - expected.volume).abs() < 1e-6, "inserting at {marker} must give the hand-written volume: {} vs {}", got.volume, expected.volume);
+        assert_eq!((got.faces, got.edges), (expected.faces, expected.edges), "inserting at {marker} must give the hand-written face and edge counts");
+        undo(&mut s, &original);
+    }
+
+    let cut = "after(eased)\nlet eased = m.brep.subtract(eased, m.brep.box({size: [400mm 10mm 400mm] at: [0 28mm 0]}))";
+    let before = s.model.head();
+    let refused = apply(&mut s, "consume-top", cut);
+    assert!(!refused.ok && refused.text.contains("shelled (BrepShell)") && refused.text.contains("lost its face"), "the consuming insert must name the downstream shell that lost its face: {}", refused.text);
+    assert_eq!(s.model.head(), before, "the refused insert must leave the committed head intact");
+
+    let repaired = apply(&mut s, "repair-shell", &format!("{cut}\nset(shelled.open, @closed)"));
+    assert!(repaired.ok, "the cut and the closed-shell repair must build together: {}", repaired.text);
+    assert_eq!(s.model.head().generation, before.generation + 1, "the insert and repair must make one commit");
+    let text = s.model.source(FILE).unwrap();
+    assert!(text.contains("let eased = m.brep.subtract(eased_fillet,") && text.contains("open: @closed"), "the commit must contain both the cut and the shell repair: {text}");
+    undo(&mut s, &original);
+
+    let inline = format!("{original}{}", r#"let inset = m.brep.mirror(m.brep.box({size: [20mm 12mm 20mm]}), {plane: @yz})
+fn drill(base) {
+    let drilled = m.brep.subtract(base, m.brep.cylinder({radius: 2mm height: 20mm}))
+    return drilled
+}
+object(drill(inset))
+"#);
+    write(&mut s, "inline", &inline);
+    let before = s.model.head();
+    let refused = apply(&mut s, "after-inline", "after(inset.box)");
+    assert!(!refused.ok && refused.text.contains("after(inset.box): an inline step has no `let` to build on: rename it first in the same batch: rename(inset.box, <name>) then after(<name>) and `let <name> = ...`"), "an inline step must explain the whole rename-and-insert batch: {}", refused.text);
+    let inserted = apply(&mut s, "name-and-insert", "rename(inset.box, stock)\nafter(stock)\nlet stock = m.brep.fillet(stock, 1mm)");
+    assert!(inserted.ok, "after must see the inline box renamed earlier in the batch: {}", inserted.text);
+    assert_eq!(s.model.head().generation, before.generation + 1, "renaming and inserting must make one commit");
+    let text = s.model.source(FILE).unwrap();
+    assert!(text.contains("let stock_box = m.brep.box(") && text.contains("let stock = m.brep.fillet(stock_box, 1mm)") && text.contains("m.brep.mirror(stock,"), "the mirror must build on the inserted fillet of the named box: {text}");
+    undo(&mut s, &inline);
+
+    let refused = apply(&mut s, "after-fn", "after(drilled)\nlet drilled = m.brep.fillet(drilled, 1mm)");
+    assert!(!refused.ok && refused.text.contains("'drilled' is made inside fn drill: it has no statement of its own to build on; change drill, or build on what it returns"), "the fn-made step must name its function and where to make the edit: {}", refused.text);
+}
+
 #[test]
 fn a_filleted_bracket_through_the_tools() {
     let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
@@ -1713,18 +1919,49 @@ fn a_filleted_bracket_through_the_tools() {
     tool_ok(&mut s, "apply", &[("request_id", "b"), ("expected", &h), ("edits", edits)]);
     let reply = tool_ok(&mut s, "tree", &[]);
     let tree = makepad_script::syntax::parse_value(&reply.text).expect("the tree is Splash");
-    let histories = tree.field("steps").and_then(|f| f.value.items()).expect("the tree lists part histories");
-    let part = histories.iter().find(|p| p.field("part").and_then(|f| f.value.string()) == Some("bracket/bracket")).expect("the bracket has a history");
-    let steps = part.field("steps").and_then(|f| f.value.items()).expect("the part lists its steps in order");
-    let rows: Vec<_> = steps.iter().map(|step| {
-        let field = |key| step.field(key).and_then(|f| f.value.string()).expect("each step has its id and verb");
-        (field("id"), field("verb"))
-    }).collect();
+    fn history(tree: &makepad_script::syntax::Node) -> &[makepad_script::syntax::Node] {
+        let histories = tree.field("steps").and_then(|f| f.value.items()).expect("the tree lists part histories");
+        let part = histories.iter().find(|p| p.field("part").and_then(|f| f.value.string()) == Some("bracket/bracket")).expect("the bracket has a history");
+        part.field("steps").and_then(|f| f.value.items()).expect("the part lists its steps in order")
+    }
+    fn step_rows(steps: &[makepad_script::syntax::Node]) -> Vec<(&str, &str)> {
+        steps.iter().map(|step| {
+            let field = |key| step.field(key).and_then(|f| f.value.string()).expect("each step has its id and verb");
+            (field("id"), field("verb"))
+        }).collect()
+    }
+    let steps = history(&tree);
+    let rows = step_rows(steps);
     let compiled = s.compiled.as_ref().unwrap();
     let script = &compiled.instance("bracket").expect("the bracket instance is compiled").script;
     let expected = fab_model::steps::object_steps(script, "bracket");
     assert_eq!(rows, expected[0].1.iter().map(|s| (s.id.as_str(), s.verb.as_ref())).collect::<Vec<_>>(), "the AI reads the same ids and verbs as the person's history");
     assert_eq!(steps.last().and_then(|s| s.field("uses")).and_then(|f| f.value.items()).and_then(|items| items.first()).and_then(|b| b.string()), Some("−bolts ×2"), "the cut names its two bolt tools in one badge");
+    let first = rows[0].0;
+    let preview = tool_ok(&mut s, "render", &[("object", "bracket/bracket"), ("step", first)]);
+    let Some(RenderRequest::Pieces(job)) = preview.render else { panic!("the step needs a sheet of its own evaluated mesh") };
+    let [part] = job.ev.plate.parts.as_slice() else { panic!("the sheet shows one part") };
+    assert_eq!(part.object, "bracket/bracket");
+    let whole = s.last.as_ref().unwrap();
+    let i = printed_part_index(&whole.plate.parts, &part.object).unwrap();
+    assert!(!job.ev.render[0].indices.is_empty() && job.ev.render[0].indices.len() < whole.render[i].indices.len(), "the first extrusion has fewer triangles than the fillet and bolt holes");
+    let missing = call(&mut s, "render", &[("object", "bracket/bracket"), ("step", "bolts")]);
+    assert!(!missing.ok && missing.text.contains("body, corner, bracket"), "{}", missing.text);
+    let missing = call(&mut s, "render", &[("step", first)]);
+    assert!(!missing.ok && missing.text.contains("exactly one object"), "{}", missing.text);
+
+    let middle = rows[1].0;
+    let rollback = format!("rollback(bracket, to: {middle})");
+    assert_eq!(edits::parse(&rollback).unwrap(), edits::parse(&format!("rollback(bracket, {middle})")).unwrap());
+    assert!(edits::parse("rollback(bracket, from: corner)").unwrap_err().contains("rollback(bracket, to: eased)"));
+    let h = head(&s);
+    tool_ok(&mut s, "apply", &[("request_id", "rollback"), ("expected", &h), ("edits", &rollback)]);
+    let short = makepad_script::syntax::parse_value(&tool_ok(&mut s, "tree", &[]).text).unwrap();
+    assert_eq!(step_rows(history(&short)), [rows[0], ("bracket", rows[1].1)]);
+    let h = head(&s);
+    tool_ok(&mut s, "history", &[("action", "undo"), ("expected", &h)]);
+    let restored = makepad_script::syntax::parse_value(&tool_ok(&mut s, "tree", &[]).text).unwrap();
+    assert_eq!(step_rows(history(&restored)), rows);
     let exact = tool_ok(&mut s, "exact", &[("object", "bracket/bracket")]);
     assert!(exact.text.contains("cylinder") || exact.text.contains("cone"), "{}", exact.text);
     // The mesh tools take it as they take any part.
@@ -1739,6 +1976,9 @@ fn a_filleted_bracket_through_the_tools() {
     assert!(mass.contains("grams:") && mass.contains("centre_of_mass") && mass.contains("principal") && mass.contains("Fab's defaults"), "{mass}");
     assert!(mass.contains("check: @pass") && mass.contains("stands: true") && mass.contains("tip_angle") && mass.contains("outline"), "an L on its long foot stands: {mass}");
     // Round the outer bend by the two faces it joins, as read: the names hold through the bolts' cut.
+    let r = s.call("select", &args(r#"{"set":{"solid":"bracket/bracket","on":"corner","select":"m.edge(body.side(0), body.side(5))"}}"#), None);
+    assert!(r.ok, "the outer bend must resolve on the fillet before the bolt cut: {}", r.text);
+    check_step_tool(&mut s, round::Op::Round, "corner", "corner_fillet", "let corner = m.brep.fillet(corner_fillet, $, {edges: m.edge(body.side(0), body.side(5))})", [2, 3]);
     let h = head(&s);
     tool_ok(&mut s, "apply", &[("request_id", "n"), ("expected", &h), ("edits", "let outer = m.brep.fillet(bracket, 2mm, {edges: m.edge(body.side(0), body.side(5))})\nunobject(bracket)\nobject(outer)")]);
     let exact = tool_ok(&mut s, "exact", &[("object", "bracket/outer")]);

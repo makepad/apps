@@ -174,9 +174,9 @@ const STRIP_WIDTH: f64 = 42.0;
 /// Where those lines wrap while the navigation gizmo is shown: left of its column (96 pt and the
 /// stage's 8 pt inset, `nav_col` in stage.rs), with a gap.
 const NAV_LEFT: f64 = 112.0;
-/// Under the gizmo's column (the stage's 6 pt top inset, the gizmo's 96 pt, a gap): where the lines
-/// start when the room left of it is narrower than `LINE_MIN`, and take the view's width instead.
-const NAV_BOTTOM: f64 = 110.0;
+/// Under the gizmo's column (its top, `nav_top`, the gizmo's 96 pt, a gap): where the lines start
+/// when the room left of it is narrower than `LINE_MIN`, and take the view's width instead.
+const NAV_BELOW: f64 = 104.0;
 const LINE_MIN: f64 = 160.0;
 
 /// A tool's strip is open beside the rail (Paint's, Sculpt's, Force's, Edit shape's).
@@ -246,6 +246,10 @@ pub struct FabToolOverlay {
     area: Area,
     #[rust(PaneId::PLATE_ZERO)]
     pub pane: PaneId,
+    /// The gizmo's top in the view, as the stage placed it (lower under a render row that would
+    /// reach its column, or under Mechanics' header strip).
+    #[rust(6.0)]
+    pub nav_top: f64,
     #[rust]
     next_frame: NextFrame,
     #[rust]
@@ -1224,7 +1228,7 @@ impl Widget for FabToolOverlay {
                 let full = rect.size.x - left - 16.0;
                 let beside = rect.size.x - left - if vs.overlays.nav_gizmo { NAV_LEFT } else { 16.0 };
                 // a narrow view leaves too little room left of the gizmo: the lines go under it
-                let (line_width, mut line_y) = if vs.overlays.nav_gizmo && beside < LINE_MIN { (full, NAV_BOTTOM) } else { (beside, 46.0) };
+                let (line_width, mut line_y) = if vs.overlays.nav_gizmo && beside < LINE_MIN { (full, self.nav_top + NAV_BELOW) } else { (beside, 46.0) };
                 if mechanics {
                     self.draw_mech_check(cx, state, &proj, rect);
                 } else {

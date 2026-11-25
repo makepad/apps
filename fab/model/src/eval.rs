@@ -2150,6 +2150,18 @@ impl Evaluator {
         Ok(out)
     }
 
+    /// Solid `solid` of a compiled script as the plate shows a part: its display mesh placed by
+    /// `frame` (the part's model to plate frame), meshed on this evaluator's cache. An earlier
+    /// step of a part whose later steps were built is mostly cached already. `cancelled`
+    /// ends the build at its next check.
+    pub fn step_render(&mut self, script: &crate::program::Script, solid: usize, frame: &[[f64; 4]; 3], cancelled: Option<&dyn Fn() -> bool>) -> Result<RenderMesh, String> {
+        let s = script.program.solids.get(solid).ok_or_else(|| format!("no solid {solid}"))?;
+        self.graph.draft = 1.0;
+        self.graph.begin();
+        let mesh = self.graph.mesh(&script.program.graph, s.node, cancelled).map_err(|f| f.to_string())?;
+        Ok(placed_render(&mesh, frame))
+    }
+
     /// The last project's solids (`instance/solid`).
     pub fn object_names(&self) -> Vec<String> {
         self.last.as_ref().map(|l| l.iter().flat_map(|l| l.solids.iter().cloned()).collect()).unwrap_or_default()
@@ -4577,6 +4589,20 @@ pub struct ShownPiece {
 }
 
 impl Evaluated {
+    /// This plate with placed part `part` drawn as `render`, a step of its build, as a mesh:
+    /// its field and paint are cleared so no view draws the whole part over it. For the view
+    /// only; it is never sliced or edited. Everything else is as it was, its `place` call too:
+    /// the panels read the part's turn, scale and eye from it.
+    pub fn with_step(&self, part: usize, render: RenderMesh) -> Evaluated {
+        let mut shown = self.clone();
+        if part < shown.render.len() {
+            shown.render[part] = render;
+            shown.fields[part] = None;
+            shown.paint[part] = None;
+        }
+        shown
+    }
+
     /// The plate of these pieces, for the views and the checks: what they show of each is its
     /// part's, nothing is built, and none of it is ever edited or sliced.
     pub fn of_pieces(&self, pieces: Vec<ShownPiece>) -> Evaluated {

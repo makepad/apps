@@ -2,7 +2,7 @@
 //! in the same words and display units as the person's tools.
 
 use crate::params::{self, Kind};
-use crate::program::Script;
+use crate::program::{Compiled, Script};
 use makepad_model_script::lang::{edit, protos, Solid};
 use makepad_script::syntax::{Kind as SyntaxKind, Loc};
 use std::borrow::Cow;
@@ -50,6 +50,8 @@ pub struct Branch {
     pub name: String,
     /// Number of operand occurrences belonging to this branch.
     pub count: usize,
+    /// The solid index of the branch's first operand: what hovering its badge lights up.
+    pub first: usize,
 }
 
 impl fmt::Display for Branch {
@@ -100,7 +102,7 @@ fn branches(solids: &[Solid], solid: &Solid, call: &str) -> Vec<Branch> {
         let id = solids[i].id.as_str();
         let name = id.split_once('[').map_or(id, |(binding, _)| binding);
         let index = *indices.entry(name).or_insert_with(|| {
-            uses.push(Branch { role, name: name.into(), count: 0 });
+            uses.push(Branch { role, name: name.into(), count: 0, first: i });
             uses.len() - 1
         });
         uses[index].count += 1;
@@ -247,6 +249,16 @@ impl<'a> History<'a> {
         }
         result
     }
+}
+
+/// The steps of the placed part whose plate object is `part` (`instance/solid`), in the
+/// words of [`body_steps`]. Empty when no instance of `c` places such a body.
+pub fn part_steps(c: &Compiled, part: &str) -> Vec<Step> {
+    let Some((instance, _)) = crate::program::split_id(part) else { return Vec::new() };
+    let Some(inst) = c.instance(instance) else { return Vec::new() };
+    let solids = &inst.script.program.solids;
+    let bodies = inst.placed.iter().filter(|b| crate::program::part_id(&inst.name, &solids[b.solid].id) == part).map(|b| (b.solid, b.object.as_str()));
+    body_steps(&inst.script, bodies).into_iter().next().map(|(_, steps)| steps).unwrap_or_default()
 }
 
 /// One walk of the body's spine, O(solids and operand occurrences of the part).

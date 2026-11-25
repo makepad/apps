@@ -332,6 +332,25 @@ pub fn build_ghosts(ev: &Evaluated, name: &str, pieces: &[(String, &fab_loose::m
     build_with(ev, name, None, false, false, None, pieces, copies, "Joint check", skip, &[], &[], None, &mut |_, _| {})
 }
 
+/// The name of the whole part's ghost piece in a step's scene (`<part>~whole`).
+pub fn whole_name(part: &str) -> String {
+    format!("{part}~whole")
+}
+
+/// The scene of a plate whose placed part `part` shows an earlier step of its build (`shown`, as
+/// [`Evaluated::with_step`] made it): the plate's, and the whole part's own display mesh `whole`
+/// again as a piece named [`whole_name`], a copy of the part's element, which the view draws
+/// see-through. A part drawn from its field has an empty display mesh: it gets no ghost.
+/// Nothing is reused from the plate's scene: the overlap analysis it keeps is of the whole part.
+pub fn build_step(shown: &Evaluated, name: &str, part: usize, whole: &fab_plate::RenderMesh) -> Arc<Scene> {
+    let Some(p) = shown.plate.parts.get(part).filter(|_| !whole.indices.is_empty()) else {
+        return build(shown, name);
+    };
+    let piece = fab_loose::mesh::PieceMesh { positions: whole.positions.clone(), normals: whole.normals.clone(), indices: whole.indices.clone() };
+    let ghost = whole_name(&p.object);
+    build_with(shown, name, None, false, false, None, &[(ghost.clone(), &piece, p.color)], &[(ghost, p.object.clone())], "Step", &[], &[], &[], None, &mut |_, _| {})
+}
+
 /// The scene of a resin printer's slice: the plate's, and the supports its parts stand on
 /// (`supports`, plate mm as they print) in the resin's colour, lightened so they read apart from
 /// the parts. The supports are the printer's, not a part: never listed or picked.

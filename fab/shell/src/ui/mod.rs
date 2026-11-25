@@ -43,6 +43,7 @@ pub mod popover;
 pub mod shell;
 pub mod slice_panel;
 pub mod stage;
+pub mod steps;
 pub mod job_strip;
 pub mod topbar;
 pub mod workspace_tabs;
@@ -75,6 +76,7 @@ pub fn script_mod(vm: &mut ScriptVm) {
     topbar::script_mod(vm);
     param_panel::script_mod(vm);
     code::script_mod(vm);
+    steps::script_mod(vm);
     overrides::script_mod(vm);
     strength::script_mod(vm);
     test_prints::script_mod(vm);

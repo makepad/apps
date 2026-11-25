@@ -173,5 +173,83 @@ object(block)
     wait_name(&app, "1 feature");
 }
 
+/// The Steps strip's chips by their names, with whether each is selected.
+fn step_chips(app: &TestApp) -> Vec<(String, bool)> {
+    app.widget_snapshot().nodes().into_iter()
+        .filter(|w| w.visible() && w.node.role == Role::ListItem && w.node.name.starts_with("Step "))
+        .map(|w| (w.node.name.clone(), w.node.states.contains(makepad_test::States::SELECTED)))
+        .collect()
+}
+
+/// The strip's chip `n` of `of`, once the strip lists them.
+fn step_chip(app: &TestApp, n: usize, of: usize) -> (String, bool) {
+    let head = format!("Step {n} of {of}: ");
+    wait_poll(app, || step_chips(app).into_iter().find(|(name, _)| name.starts_with(&head)).ok_or_else(|| format!("no chip says \"{head}…\": {:?}", step_chips(app))))
+}
+
+#[makepad_test]
+fn a_step_shows_the_part_as_it_was_built(app: TestApp) {
+    app.locator(Selector::role(Role::Window)).wait_visible();
+    let line = wait_poll(&app, || call(&app, "inspect", "{}").map_err(|e| format!("the fab tools never appeared: {e}")));
+    let head = head_of(&text(&line));
+    let source = r##"use mod.model.*
+use mod.fab.*
+let m = mod.model
+let base = m.brep.box({size: [40mm 30mm 40mm]})
+let eased = m.brep.fillet(base, 2mm)
+let hole = m.brep.cylinder({radius: 4mm height: 50mm})
+let bracket = m.brep.subtract(eased, hole)
+object(bracket)
+"##;
+    let batch = format!(r#"{{"request_id":"steps-1","expected":{head:?},"script":"block.cad.splash","source":{}}}"#, Value::Str(source.to_string()).to_json());
+    let head = head_of(&text(&call(&app, "script", &batch).expect("script")));
+    let edits = r#"place("block", name: "Bracket")"#;
+    let batch = format!(r#"{{"request_id":"steps-2","expected":{head:?},"edits":{}}}"#, Value::Str(edits.to_string()).to_json());
+    let reply = text(&call(&app, "place", &batch).expect("place"));
+    assert!(reply.contains("solid: \"block/bracket\""), "{reply}");
+
+    // ---- the strip lists the selected part's steps, named as a person says them ----
+    show_tab(&app, "Features");
+    let root = wait_poll(&app, || {
+        app.widget_snapshot().nodes().into_iter().find(|w| w.visible() && w.node.role == Role::ListItem && w.node.name.starts_with("base ") && w.node.name.ends_with("bracket level 1")).map(|w| w.node.name.clone()).ok_or("no feature row for the bracket".to_string())
+    });
+    app.locator(Selector::role(Role::ListItem).name(root)).select();
+    let (first, _) = step_chip(&app, 1, 3);
+    let (second, _) = step_chip(&app, 2, 3);
+    let (third, _) = step_chip(&app, 3, 3);
+    assert!(first.starts_with("Step 1 of 3: Box") && first.contains(", base, line 4"), "the first step is the box: {first}");
+    assert!(second.starts_with("Step 2 of 3: Round 2 mm, eased, line 5"), "the second step is the round, in the tools' words and display units: {second}");
+    assert!(third.starts_with("Step 3 of 3: Cut") && third.contains(", bracket, line 7") && third.contains("−hole ×1"), "the last step is the cut, with its operand badge: {third}");
+    wait_name(&app, "Showing all 3 steps");
+
+    // ---- pressing a step shows the part as it was there, once its mesh is made ----
+    app.locator(Selector::role(Role::ListItem).name(second.clone())).select();
+    wait_name(&app, "Showing step 2 of 3");
+    assert!(step_chip(&app, 2, 3).1, "the pressed step is selected in the strip");
+    wait_poll(&app, || {
+        let rows: Vec<_> = app.widget_snapshot().nodes().into_iter().filter(|w| w.node.role == Role::ListItem && !w.node.name.starts_with("Step ") && w.node.name.contains(" eased level ")).collect();
+        match rows.first() {
+            Some(row) if row.node.states.contains(makepad_test::States::SELECTED) => Ok(()),
+            Some(_) => Err("the Features row of the step is not selected yet".to_string()),
+            None => Err("no Features row for the step".to_string()),
+        }
+    });
+
+    // ---- pressing the last step goes back to the whole part ----
+    app.locator(Selector::role(Role::ListItem).name(third)).select();
+    wait_name(&app, "Showing all 3 steps");
+
+    // ---- a committed edit that keeps the step's id keeps it shown, in its new words ----
+    app.locator(Selector::role(Role::ListItem).name(second)).select();
+    wait_name(&app, "Showing step 2 of 3");
+    let code = script(&inspect(&app)).field("source").and_then(|f| f.value.string()).expect("the script source").to_string();
+    let rounder = code.replace("fillet(base, 2mm)", "fillet(base, 3mm)");
+    assert_ne!(rounder, code, "the round's radius is in the code: {code}");
+    retype(&app, &rounder);
+    let (renamed, _) = wait_poll(&app, || step_chips(&app).into_iter().find(|(name, _)| name.starts_with("Step 2 of 3: Round 3 mm")).ok_or_else(|| format!("the chip does not say 3 mm yet: {:?}", step_chips(&app))));
+    assert!(renamed.contains(", eased,"), "the step is the same solid: {renamed}");
+    wait_name(&app, "Showing step 2 of 3");
+}
+
 /// The app main thread's CPU budget per wait; the runtime also detects idle hangs.
 const HANG: Duration = Duration::from_secs(300);

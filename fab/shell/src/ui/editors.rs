@@ -23,6 +23,8 @@ pub enum Editor {
     Calibrate,
     Camera,
     Features,
+    /// The selected part's build as a row of steps, under the plate view.
+    Steps,
     Code,
     Mechanics,
     Slice,
@@ -96,7 +98,7 @@ pub enum Family {
 /// Experimental's editors are offered only while View › Experimental has their family on.
 pub const MENU: [(&str, &[Editor]); 7] = [
     ("3D views", &[Editor::Viewport, Editor::Device]),
-    ("Plate data", &[Editor::Plates, Editor::Parts, Editor::Part, Editor::Parameters, Editor::Paint, Editor::Features, Editor::Code]),
+    ("Plate data", &[Editor::Plates, Editor::Parts, Editor::Part, Editor::Parameters, Editor::Paint, Editor::Features, Editor::Steps, Editor::Code]),
     ("Print", &[Editor::Slicer, Editor::Overrides, Editor::TestPrints, Editor::Settings, Editor::Printer, Editor::Calibrate, Editor::Camera, Editor::Jobs]),
     ("Analysis", &[Editor::Slice, Editor::Strength, Editor::Force, Editor::Mechanics, Editor::Performance]),
     ("Electronics", &[Editor::Circuit, Editor::Board, Editor::Library, Editor::Checks, Editor::Requirements, Editor::Bom, Editor::Bench, Editor::BoardControls, Editor::Scope, Editor::Transport, Editor::Firmware]),
@@ -124,7 +126,7 @@ const fn def(editor: Editor, tab: LiveId, kind: LiveId, name: &'static str, titl
 }
 
 /// Every editor, in [`Editor`]'s order.
-pub const EDITORS: [EditorDef; 39] = [
+pub const EDITORS: [EditorDef; 40] = [
     def(Editor::Viewport, live_id!(tab_viewport), live_id!(Viewport), "Plate", "Plate", true),
     def(Editor::Device, live_id!(tab_device), live_id!(Device), "3D view", "3D view", false),
     def(Editor::Plates, live_id!(tab_plates), live_id!(Plates), "Plates", "Plates", false),
@@ -136,6 +138,7 @@ pub const EDITORS: [EditorDef; 39] = [
     def(Editor::Calibrate, live_id!(tab_calibrate), live_id!(Calibrate), "Calibrate", "Calibrate", false),
     def(Editor::Camera, live_id!(tab_camera), live_id!(Camera), "Camera", "Camera", false),
     def(Editor::Features, live_id!(tab_features), live_id!(Features), "Features", "Features", false),
+    def(Editor::Steps, live_id!(tab_steps), live_id!(Steps), "Steps", "Steps", false),
     def(Editor::Code, live_id!(tab_code), live_id!(Code), "Program", "Program", false),
     def(Editor::Mechanics, live_id!(tab_mechanics), live_id!(Mechanics), "Mechanics", "Mechanics", false),
     def(Editor::Slice, live_id!(tab_slice), live_id!(Slice), "Slice", "Slice", false),

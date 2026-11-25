@@ -200,6 +200,38 @@ object(block)
 }
 
 #[test]
+fn a_step_shows_as_it_was_built() {
+    let source = src("let base = m.brep.box({size: [20mm 10mm 20mm]})\nlet eased = m.brep.fillet(base, 2mm)\nlet hole = m.brep.cylinder({radius: 3mm height: 40mm})\nlet bracket = m.brep.subtract(eased, hole)\nobject(bracket)\nlet pin = m.brep.cylinder({radius: 2mm height: 8mm})\nobject(pin)\n");
+    let model = FabModel::with_script("test", F, &source);
+    let mut e = Evaluator::new(Machine::dual_nozzle_350());
+    let (compiled, ev) = model.evaluate(&mut e, None).expect("the bracket builds");
+    let script = compiled.instances[0].script.clone();
+    let spine = steps::part_steps(&compiled, "t/bracket");
+    assert_eq!(spine, steps::object_steps(&script, "bracket")[0].1, "part_steps is the part's object history");
+    assert_eq!(spine.len(), 3, "the bracket's spine is the box, its round and the cut");
+    assert!(steps::part_steps(&compiled, "t/nothing").is_empty() && steps::part_steps(&compiled, "nothing").is_empty(), "an unknown part has no steps");
+    let at = ev.plate.parts.iter().position(|p| p.object == "t/bracket").expect("the bracket is on the plate");
+    let frame = *ev.placed_frame(at).expect("the part has a frame");
+    let first = e.step_render(&script, spine[0].solid, &frame, None).expect("step 1 meshes");
+    let last = e.step_render(&script, spine.last().unwrap().solid, &frame, None).expect("the last step meshes");
+    assert!(!first.indices.is_empty() && !last.indices.is_empty(), "both steps give triangles");
+    let bounds = |rm: &fab_plate::RenderMesh| rm.positions.iter().fold(([f32::MAX; 3], [f32::MIN; 3]), |(lo, hi), p| (std::array::from_fn(|k| lo[k].min(p[k])), std::array::from_fn(|k| hi[k].max(p[k]))));
+    let (lo1, hi1) = bounds(&first);
+    let (lo2, hi2) = bounds(&last);
+    assert!((0..3).all(|k| lo1[k] <= lo2[k] + 1e-3 && hi1[k] >= hi2[k] - 1e-3), "step 1 holds the last step's bounds: {lo1:?} {hi1:?} vs {lo2:?} {hi2:?}");
+    assert!(first.indices.len() != last.indices.len(), "the cut changed the mesh");
+    assert!(e.step_render(&script, 9999, &frame, None).is_err(), "a solid that does not exist is an error");
+
+    let shown = ev.with_step(at, first.clone());
+    assert_eq!(shown.render[at].positions, first.positions, "the part shows the step's mesh");
+    assert!(shown.fields[at].is_none() && shown.paint[at].is_none(), "the part draws as a mesh, not from its field");
+    assert_eq!(shown.handles[at], ev.handles[at], "the part keeps its place call: the panels read its turn and scale from it");
+    let other = 1 - at;
+    assert_eq!(shown.render[other].positions, ev.render[other].positions, "the other part keeps its mesh");
+    assert_eq!(shown.plate.parts.len(), ev.plate.parts.len(), "the plate keeps its parts");
+}
+
+#[test]
 fn a_panel_applies_only_unclaimed_base_cuts_and_always_applies_generated_cuts() {
     use crate::program::{GenPart, GenSolid};
     use makepad_csg_graph::Op;

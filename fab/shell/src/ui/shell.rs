@@ -234,6 +234,7 @@ script_mod! {
                 Camera := FabCameraPanel{}
                 Mechanics := FabMechanicsPanel{}
                 Features := FabFeaturesPanel{}
+                Steps := FabStepsPanel{}
                 Code := FabCodePanel{}
                 Slice := FabSlicePanel{}
                 Arm := FabArmPanel{}

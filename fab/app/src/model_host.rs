@@ -41,6 +41,7 @@ pub enum Job {
     /// The print colours mapped anew (material colours, job tools): the plate takes them
     /// without a rebuild.
     Mapped(Arc<fab_model::eval::Mapped>),
+    ColourMode(fab_plate::ColourMode, bool),
     /// The plate's grown patterns reached the steps they print at (`fab_paint_field::pattern::live`).
     PatternsGrown,
     /// The bends of the plate (by content) were measured after its build: a bond that could not
@@ -375,6 +376,7 @@ pub enum HostAction {
     /// The plate with its display meshes as the view shows them (exact parts' detail, the Mesh
     /// look), and its scene: what shows changes, nothing else.
     Shown(Box<(Arc<Evaluated>, Arc<Scene>)>),
+    Colours(Box<(Arc<Evaluated>, Arc<Scene>)>),
     /// A job that changed the shape is over ([`SliceHold`]): when none is left the live slice
     /// goes on, on the plate it made (its `Done` or `Preview` came first), else on the plate as
     /// it was. `built`: it was a job that builds the plate ([`ModelHost::building`]).
@@ -973,6 +975,7 @@ fn job_words(job: &Job) -> String {
         Job::Painted(_) => "the plates' pictures".to_string(),
         Job::PrintSetup(_) => "the print setup".to_string(),
         Job::Mapped(_) => "the colour mapping".to_string(),
+        Job::ColourMode(mode, _) => mode.label().to_string(),
         Job::PatternsGrown => "the grown patterns".to_string(),
         Job::BendsMeasured(_) => "the bonds' bends".to_string(),
         Job::Overhangs(_) => "the overhang view".to_string(),
@@ -1019,7 +1022,7 @@ fn job_title(job: &Job) -> Option<String> {
         Job::SaveView { .. } | Job::Fit { .. } => return None,
         Job::MeshFields(true) => "Meshing the field parts".to_string(),
         Job::ExactDetail(_) => "Refining the exact parts".to_string(),
-        Job::MakeCalibration { .. } | Job::MeshFields(false) | Job::Thumbnail(_) | Job::Painted(_) | Job::PrintSetup(_) | Job::Mapped(_) | Job::PatternsGrown | Job::BendsMeasured(_) | Job::Overhangs(_) | Job::TestMode(_) | Job::OverhangList { .. } | Job::EncodeSheets { .. } | Job::ServeXr | Job::Preview { .. } | Job::Solved(_) | Job::SetEnv { .. } | Job::Docs { .. } | Job::Memory { .. } | Job::Grown(_) | Job::GrownSettled(_) | Job::RoundPlan { .. } => return None,
+        Job::MakeCalibration { .. } | Job::MeshFields(false) | Job::Thumbnail(_) | Job::Painted(_) | Job::PrintSetup(_) | Job::ColourMode(..) | Job::Mapped(_) | Job::PatternsGrown | Job::BendsMeasured(_) | Job::Overhangs(_) | Job::TestMode(_) | Job::OverhangList { .. } | Job::EncodeSheets { .. } | Job::ServeXr | Job::Preview { .. } | Job::Solved(_) | Job::SetEnv { .. } | Job::Docs { .. } | Job::Memory { .. } | Job::Grown(_) | Job::GrownSettled(_) | Job::RoundPlan { .. } => return None,
     })
 }
 
@@ -1248,7 +1251,7 @@ fn class_of(job: &Job) -> Class {
 /// plate at the next start.
 fn left_at_quit(job: &Job) -> bool {
     matches!(job, Job::Thumbnail(_) | Job::Painted(_) | Job::MeshFields(false) | Job::ExactDetail(_)
-        | Job::Mapped(_) | Job::BendsMeasured(_) | Job::Overhangs(_) | Job::TestMode(_))
+        | Job::ColourMode(..) | Job::Mapped(_) | Job::BendsMeasured(_) | Job::Overhangs(_) | Job::TestMode(_))
 }
 
 /// Work a quit makes stale by its ticket ([`ModelHost::quit`]): queued, it never starts; it reads
@@ -1852,6 +1855,19 @@ impl HostState {
     }
 
     fn run(&mut self, queued: Queued, ticket: Ticket) {
+        if let Job::ColourMode(mode, linked) = queued.0 {
+            let Some(session) = &mut self.session else { return };
+            let started = std::time::Instant::now();
+            if let Some(ev) = session.set_colour_view(mode, linked) {
+                let scene = self.scenes.of(session, &ev, self.overhangs);
+                if self.xr {
+                    post_xr_plate(&ev, 0);
+                }
+                log!("fab colours: {} for {} parts in {:.2} ms on model worker", mode.label(), ev.part_colors.len(), started.elapsed().as_secs_f64() * 1000.0);
+                Cx::post_action(HostAction::Colours(Box::new((ev, scene))));
+            }
+            return;
+        }
         if let Job::Fit { id, a, b, turn } = queued.0 {
             let result = self.session.as_mut().ok_or_else(|| "No plate is ready to measure".to_string())
                 .and_then(|session| measure_fit(session, a, b, turn)).map(Arc::new);
@@ -2833,7 +2849,7 @@ impl HostState {
                 return;
             }
             // taken by `run`
-            Job::Painted(_) | Job::SaveView { .. } | Job::Quit { .. } | Job::Fit { .. } => return,
+            Job::ColourMode(..) | Job::Painted(_) | Job::SaveView { .. } | Job::Quit { .. } | Job::Fit { .. } => return,
             Job::Thumbnail(slot) => {
                 let Some(ThumbnailFrame { width, height, rgba, demo }) = slot.lock().unwrap().take() else { return };
                 match fab_ai::plates::thumbnail_png(width, height, &rgba) {
@@ -3537,6 +3553,10 @@ impl ModelHost {
         self.queue(Job::Mapped(mapped));
     }
 
+    pub fn colour_mode(&mut self, mode: fab_plate::ColourMode, linked: bool) {
+        self.queue(Job::ColourMode(mode, linked));
+    }
+
     pub fn test_mode(&mut self, on: bool) {
         self.queue(Job::TestMode(on));
     }
@@ -3892,6 +3912,13 @@ object(block)
 #[cfg(test)]
 mod worker_words_tests {
     use super::*;
+
+    #[test]
+    fn a_colour_switch_keeps_the_current_slice() {
+        for mode in [fab_plate::ColourMode::Model, fab_plate::ColourMode::Material] {
+            assert!(!shapes_model(&Job::ColourMode(mode, true)), "the worker would invalidate the live slice");
+        }
+    }
 
     #[test]
     fn a_queued_job_says_what_it_waits_for() {

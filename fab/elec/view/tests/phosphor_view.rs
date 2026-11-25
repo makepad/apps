@@ -606,7 +606,8 @@ fn run(case: Case) -> (usize, Vec<u8>, Vec<f64>) {
                 assert_eq!(
                     before != Some(picture.texture_id()),
                     blended,
-                    "only a waveform frame swaps pictures, even when its dirty rectangle is empty"
+                    "only a waveform frame swaps pictures, even when its dirty rectangle is empty (no step: {:?})",
+                    s.view.why_no_step()
                 );
             }
             s.read.draw_vars.set_texture(0, picture);

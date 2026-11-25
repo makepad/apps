@@ -1,15 +1,20 @@
-//! The Splash a board is written in, read with every byte range kept, so a
-//! change rewrites only the bytes it changes (comments, order and spacing
-//! of everything else survive), plus the literals the writers emit.
+//! Read Splash data with byte ranges for source-preserving edits. The
+//! patchers keep the comments, order and spacing outside the edited value.
 //!
-//! A board is plain Splash data: `use` lines, `let name = Type{…}`
-//! statements and one final `Storyboard{…}`. Values are numbers, strings,
+//! A document contains `use` lines, `let name = value` statements and
+//! top-level values. Values are numbers, strings,
 //! `@tags`, `#colours`, `true`/`false`/`nil`, arrays, objects (typed or
 //! not), calls such as `asset("…", "…")`, and bare names that refer to an
 //! earlier `let`. Entries are separated by spaces, new lines or commas;
 //! `//` and `/* */` comments go anywhere.
 
+mod size;
+pub use size::expanded_size;
+
 /// A value and the bytes it was written in.
+///
+/// Dropping a tree and walking it recursively also use stack. Walk and drop
+/// it on a thread with at least as much available stack as the parsing thread.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Node {
     pub start: usize,
@@ -27,6 +32,8 @@ pub enum Kind {
     Color(u32),
     Bool(bool),
     Nil,
+    /// The complete original text of a value whose nesting exceeded the reader's limit.
+    TooDeep(String),
     /// A bare name: a reference to a `let`.
     Name(String),
     Arr(Vec<Node>),
@@ -132,6 +139,7 @@ impl Node {
             Kind::Color(_) => "a colour".into(),
             Kind::Bool(b) => format!("{b}"),
             Kind::Nil => "nil".into(),
+            Kind::TooDeep(_) => "a value nested too deeply".into(),
             Kind::Name(s) => format!("the name `{s}`"),
             Kind::Arr(items) => format!("an array of {}", items.len()),
             Kind::Obj { ty: Some(ty), .. } => format!("a {ty}{{…}}"),
@@ -141,12 +149,20 @@ impl Node {
     }
 }
 
-const MAX_DEPTH: usize = 32;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Limits {
+    /// Optional additional limit, with the root at depth zero. By default
+    /// the available stack alone determines how deeply the reader descends.
+    pub max_depth: Option<usize>,
+}
 
 struct Parser<'a> {
     src: &'a str,
     bytes: &'a [u8],
     at: usize,
+    limits: Limits,
+    stack_floor: usize,
+    single_value: bool,
     errors: Vec<(usize, String)>,
 }
 
@@ -158,10 +174,20 @@ pub fn ident_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
-/// Parse a whole board source. Never fails: problems are listed and the
-/// statements read so far are kept.
+/// Read a Splash document, keeping its statements and listing any problems.
 pub fn parse(src: &str) -> Parsed {
-    let mut parser = Parser { src, bytes: src.as_bytes(), at: 0, errors: Vec::new() };
+    parse_with(src, Limits::default())
+}
+
+/// Read a document with a caller-selected nesting limit.
+pub fn parse_with(src: &str, limits: Limits) -> Parsed {
+    let marker = 0u8;
+    let origin = std::hint::black_box(&marker) as *const u8 as usize;
+    parse_with_budget(src, limits, origin, makepad_stack_budget::native_stack_budget(origin))
+}
+
+fn parse_with_budget(src: &str, limits: Limits, origin: usize, budget: usize) -> Parsed {
+    let mut parser = Parser::new(src, limits, false, origin, budget);
     let mut stmts = Vec::new();
     loop {
         parser.skip_space();
@@ -171,7 +197,7 @@ pub fn parse(src: &str) -> Parsed {
         let start = parser.at;
         let word = parser.peek_word();
         if word == "use" {
-            // `use mod.storyboard.*` up to the end of the line.
+            // Skip the import up to the end of the line.
             parser.at = src[start..].find('\n').map_or(src.len(), |n| start + n);
             continue;
         }
@@ -196,6 +222,7 @@ pub fn parse(src: &str) -> Parsed {
         } else {
             None
         };
+        parser.skip_space();
         match parser.value(0) {
             Some(value) => {
                 let end = value.end;
@@ -208,10 +235,37 @@ pub fn parse(src: &str) -> Parsed {
             parser.at += 1;
         }
     }
+    if stmts.iter().any(|stmt| stmt.name.is_some()) {
+        size::expansion(&stmts, |at, name| {
+            parser.errors.push((at, format!("cycle in let reference to `{name}`")));
+        });
+    }
     Parsed { stmts, errors: parser.errors }
 }
 
-impl Parser<'_> {
+/// Read exactly one value, allowing only comments and whitespace around it.
+pub fn read_value(src: &str) -> Result<Node, Vec<(usize, String)>> {
+    let marker = 0u8;
+    let origin = std::hint::black_box(&marker) as *const u8 as usize;
+    let mut parser = Parser::new(src, Limits::default(), true, origin, makepad_stack_budget::native_stack_budget(origin));
+    parser.skip(false);
+    let value = parser.value(0);
+    parser.skip(false);
+    if parser.at != src.len() {
+        parser.error("unexpected text after the value");
+    }
+    match value {
+        Some(node) if parser.errors.is_empty() => Ok(node),
+        _ => Err(parser.errors),
+    }
+}
+
+impl<'a> Parser<'a> {
+    fn new(src: &'a str, limits: Limits, single_value: bool, origin: usize, budget: usize) -> Self {
+        let stack_floor = origin.saturating_sub(budget);
+        Self { src, bytes: src.as_bytes(), at: 0, limits, stack_floor, single_value, errors: Vec::new() }
+    }
+
     fn error(&mut self, message: &str) {
         self.errors.push((self.at, message.to_string()));
     }
@@ -223,8 +277,12 @@ impl Parser<'_> {
     }
 
     fn skip_space(&mut self) {
+        self.skip(true);
+    }
+
+    fn skip(&mut self, commas: bool) {
         loop {
-            while self.at < self.bytes.len() && (self.bytes[self.at].is_ascii_whitespace() || self.bytes[self.at] == b',') {
+            while self.at < self.bytes.len() && (self.bytes[self.at].is_ascii_whitespace() || (commas && self.bytes[self.at] == b',')) {
                 self.at += 1;
             }
             if self.bytes[self.at..].starts_with(b"//") {
@@ -234,7 +292,14 @@ impl Parser<'_> {
                 continue;
             }
             if self.bytes[self.at..].starts_with(b"/*") {
-                self.at = self.src[self.at + 2..].find("*/").map_or(self.src.len(), |n| self.at + 2 + n + 2);
+                if let Some(n) = self.src[self.at + 2..].find("*/") {
+                    self.at += 2 + n + 2;
+                } else {
+                    if self.single_value {
+                        self.error("a block comment is not closed with `*/`");
+                    }
+                    self.at = self.src.len();
+                }
                 continue;
             }
             break;
@@ -252,17 +317,18 @@ impl Parser<'_> {
     }
 
     fn value(&mut self, depth: usize) -> Option<Node> {
-        self.skip_space();
         let start = self.at;
-        if depth > MAX_DEPTH {
-            self.error("values nest too deeply");
-            return None;
-        }
         let Some(&byte) = self.bytes.get(start) else {
             self.error("a value is missing at the end");
             return None;
         };
+        let here = std::hint::black_box(&start) as *const usize as usize;
+        let too_deep = here <= self.stack_floor || self.limits.max_depth.is_some_and(|max| depth > max);
+        if too_deep {
+            self.error("values nest too deeply");
+        }
         let kind = match byte {
+            b'[' | b'{' if too_deep => return self.skip_group(start),
             b'"' => Kind::Str(self.string()?),
             b'@' => {
                 self.at += 1;
@@ -313,7 +379,10 @@ impl Parser<'_> {
                 let word = self.peek_word().to_string();
                 self.at += word.len();
                 let after = self.at;
-                self.skip_space();
+                // A comma separates values, even when an object follows a bare name.
+                let errors_before_lookahead = self.errors.len();
+                self.skip(false);
+                self.errors.truncate(errors_before_lookahead);
                 match (word.as_str(), self.bytes.get(self.at)) {
                     ("true", _) => {
                         self.at = after;
@@ -327,6 +396,7 @@ impl Parser<'_> {
                         self.at = after;
                         Kind::Nil
                     }
+                    (_, Some(b'{' | b'(')) if too_deep => return self.skip_group(start),
                     (_, Some(b'{')) => self.object(Some(word), depth)?,
                     (_, Some(b'(')) => {
                         self.at += 1;
@@ -367,7 +437,50 @@ impl Parser<'_> {
                 return None;
             }
         };
-        Some(Node { start, end: self.at, kind })
+        if too_deep {
+            Some(self.placeholder(start))
+        } else {
+            Some(Node { start, end: self.at, kind })
+        }
+    }
+
+    fn placeholder(&self, start: usize) -> Node {
+        Node { start, end: self.at, kind: Kind::TooDeep(self.src[start..self.at].into()) }
+    }
+
+    /// Consume the balanced group at the cursor without building its nodes.
+    fn skip_group(&mut self, start: usize) -> Option<Node> {
+        let open = self.at;
+        let mut closers = Vec::new();
+        while let Some(&byte) = self.bytes.get(self.at) {
+            match byte {
+                b'[' => closers.push(b']'),
+                b'{' => closers.push(b'}'),
+                b'(' => closers.push(b')'),
+                b']' | b'}' | b')' => {
+                    if closers.pop() != Some(byte) {
+                        self.error("mismatched closing delimiter");
+                        return None;
+                    }
+                    if closers.is_empty() {
+                        self.at += 1;
+                        return Some(self.placeholder(start));
+                    }
+                }
+                b'"' => {
+                    self.string()?;
+                    continue;
+                }
+                b'/' if matches!(self.bytes.get(self.at + 1), Some(b'/' | b'*')) => {
+                    self.skip_space();
+                    continue;
+                }
+                _ => {}
+            }
+            self.at += 1;
+        }
+        self.errors.push((open, "a nested value is not closed".into()));
+        None
     }
 
     fn object(&mut self, ty: Option<String>, depth: usize) -> Option<Kind> {
@@ -399,6 +512,7 @@ impl Parser<'_> {
                 return None;
             }
             self.at += 1;
+            self.skip_space();
             let value = self.value(depth + 1)?;
             fields.push(Field { name, start, end: value.end, value });
         }
@@ -487,6 +601,56 @@ pub fn line_col(src: &str, offset: usize) -> (usize, usize) {
 
 // ------------------------------------------------------------- literals
 
+/// Write a parsed value as canonical Splash. A depth placeholder keeps its
+/// original spelling, including any comments and spacing inside the subtree.
+pub fn write_value(node: &Node) -> String {
+    fn list(out: &mut String, open: char, items: &[Node], close: char) {
+        out.push(open);
+        for (i, item) in items.iter().enumerate() {
+            if i != 0 { out.push_str(", "); }
+            write(out, item);
+        }
+        out.push(close);
+    }
+
+    fn write(out: &mut String, node: &Node) {
+        match &node.kind {
+            Kind::Num(n) => out.push_str(&n.to_string()),
+            Kind::Str(s) => out.push_str(&string_literal(s)),
+            Kind::Tag(tag) => { out.push('@'); out.push_str(tag); }
+            Kind::Color(rgba) => out.push_str(&color_literal(*rgba)),
+            Kind::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Kind::Nil => out.push_str("nil"),
+            Kind::TooDeep(text) | Kind::Name(text) => out.push_str(text),
+            Kind::Arr(items) => list(out, '[', items, ']'),
+            Kind::Call { name, args } => {
+                out.push_str(name);
+                list(out, '(', args, ')');
+            }
+            Kind::Obj { ty, fields, .. } => {
+                if let Some(ty) = ty { out.push_str(ty); }
+                out.push('{');
+                for (i, field) in fields.iter().enumerate() {
+                    if i != 0 { out.push(' '); }
+                    let name = field.name.as_bytes();
+                    if name.first().is_some_and(|b| ident_start(*b)) && name.iter().all(|b| ident_byte(*b)) {
+                        out.push_str(&field.name);
+                    } else {
+                        out.push_str(&string_literal(&field.name));
+                    }
+                    out.push_str(": ");
+                    write(out, &field.value);
+                }
+                out.push('}');
+            }
+        }
+    }
+
+    let mut out = String::new();
+    write(&mut out, node);
+    out
+}
+
 pub fn string_literal(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
     out.push('"');
@@ -504,8 +668,7 @@ pub fn string_literal(text: &str) -> String {
     out
 }
 
-/// A time or length as a board writes it: on a millisecond grid, whole
-/// numbers with `.0`, so drags do not write float noise.
+/// Write a number rounded to thousandths, keeping `.0` on whole numbers.
 pub fn number(value: f64) -> String {
     let value = (value * 1000.0).round() / 1000.0;
     let value = if value == 0.0 { 0.0 } else { value };
@@ -669,6 +832,88 @@ mod tests {
     use super::*;
 
     #[test]
+    fn overdeep_subtree_keeps_its_range_and_the_reader_continues() {
+        let quoted = r#""\"})✓""#;
+        let cut = format!("Box /* ( */ {{x: f({} {quoted} // )]\n {} )}}", "[".repeat(4096), "]".repeat(4096));
+        let src = format!("let doc = [Wrap{{cut: {cut}}}, 7]\nNext{{ok: true}}");
+        let parsed = parse_with(&src, Limits { max_depth: Some(1) });
+        let items = parsed.stmts[0].value.arr().unwrap();
+        let node = items[0].field("cut").unwrap();
+        assert!(matches!(&node.kind, Kind::TooDeep(text) if text == &cut));
+        assert_eq!(&src[node.start..node.end], cut);
+        assert_eq!(parsed.errors, [(node.start, "values nest too deeply".into())]);
+        assert_eq!(items[1].num(), Some(7.0));
+        assert_eq!(parsed.stmts[1].value.ty(), Some("Next"));
+        let expected = src.clone();
+        drop(src);
+        assert_eq!(format!("let doc = {}\n{}", write_value(&parsed.stmts[0].value),
+                           write_value(&parsed.stmts[1].value)), expected);
+    }
+
+    #[test]
+    fn nesting_follows_the_descent_budget() {
+        fn leaf(parsed: &Parsed) -> &Node {
+            let mut node = &parsed.stmts[0].value;
+            while let Kind::Arr(items) = &node.kind { node = &items[0]; }
+            node
+        }
+
+        let src = format!("{}nil{}", "[".repeat(256), "]".repeat(256));
+        let marker = 0u8;
+        let origin = std::hint::black_box(&marker) as *const u8 as usize;
+        let small = parse_with_budget(&src, Limits::default(), origin, 32 * 1024);
+        let cut = leaf(&small);
+        assert!(matches!(cut.kind, Kind::TooDeep(_)));
+        assert_eq!(small.errors, [(cut.start, "values nest too deeply".into())]);
+
+        let large = parse_with_budget(&src, Limits::default(), origin, 4 * 1024 * 1024);
+        assert!(large.errors.is_empty());
+        assert!(matches!(leaf(&large).kind, Kind::Nil));
+
+        // On platforms without OS stack bounds the default uses the small fallback budget.
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple", windows))]
+        {
+            let default = parse(&src);
+            assert!(default.errors.is_empty());
+            assert!(matches!(leaf(&default).kind, Kind::Nil));
+        }
+    }
+
+    #[test]
+    fn expanded_size_memoizes_fanout_and_reports_cycles() {
+        let parsed = parse("let leaf = Box{x: 1}\nlet pair = [leaf leaf]\nf(pair pair @pair \"pair\" unknown)");
+        assert!(parsed.errors.is_empty());
+        assert_eq!(expanded_size(&parsed), 14);
+
+        let src = "let a = b\nlet b = [a]\na";
+        let parsed = parse(src);
+        assert_eq!(expanded_size(&parsed), 2);
+        assert_eq!(parsed.errors.len(), 1);
+        assert_eq!(parsed.errors[0].0, src.find("[a]").unwrap() + 1);
+        assert!(parsed.errors[0].1.contains("cycle"));
+
+        let mut src = String::from("let n0 = 1\n");
+        for i in 0..64 {
+            src.push_str(&format!("let n{} = [n{i} n{i}]\n", i + 1));
+        }
+        src.push_str("n64");
+        let parsed = parse(&src);
+        assert!(parsed.errors.is_empty());
+        assert_eq!(expanded_size(&parsed), u64::MAX);
+    }
+
+    #[test]
+    fn read_value_requires_one_complete_value() {
+        let src = "/* before */ Box{x: [1, \"}\"]} // after";
+        let node = read_value(src).unwrap();
+        assert_eq!(&src[node.start..node.end], "Box{x: [1, \"}\"]}");
+        for invalid in ["1 2", "Box{x: [1}", "f(1", "1 trailing", "1;", "let a = 1",
+                        "/* only */", "name /* open", ",1", "1,", "name, {}"] {
+            assert!(!read_value(invalid).unwrap_err().is_empty(), "{invalid}");
+        }
+    }
+
+    #[test]
     fn reads_values_with_their_bytes() {
         let src = "use mod.storyboard.*\n// a note\nlet a = Note{row: story span: [0.0, 2.5] text: \"hi \\\"there\\\"\" color: #ff5c39, tag: @x}\nStoryboard{items: [a] music: asset(\"ast_1\", \"arev_2\") neg: -1.5e1 ok: true}\n";
         let parsed = parse(src);
@@ -718,6 +963,10 @@ mod tests {
 
     #[test]
     fn literals_round_trip() {
+        let src = r#"f(@tag, #aabbcc, false, nil, "a\"b", 0.000001234, [bare, {"two words": mod.x}])"#;
+        let parsed = parse(src);
+        assert!(parsed.errors.is_empty());
+        assert_eq!(write_value(&parsed.stmts[0].value), src);
         for text in ["plain", "quote \" and \\ back", "line\nbreak\ttab", "ünïcødé ✓"] {
             let parsed = parse(&format!("let a = {}", string_literal(text)));
             assert_eq!(parsed.stmts[0].value.str(), Some(text));

@@ -5,7 +5,7 @@
 //!
 //! - Modes: Select (V); Route a track (X) draws copper from a pad or a track's end (a press on
 //!   anything else starts nothing); Via places a via where it is clicked, on the net of the copper
-//!   there (a drag under it is Select's); Zone drags a copper zone's rectangle on the active copper layer; Measure drags a ruler
+//!   there (a drag under it is Select's); Zone, Outline, Keepout and Cutout drag rectangles or click polygon vertices; Measure drags a ruler
 //!   between two points.
 //! - Routing, acting at once: Route all, Route selected (the selection's unrouted nets), Clear routes
 //!   (`plan::clear_routes`), and the route method (Straight, the grid router's tracks at 45 degree
@@ -27,7 +27,7 @@
 //! offered, and a host without a strip (the bench) keeps the keys.
 //! - `strip`: the card holding them all; a pointer press, hover or scroll over it is the strip's,
 //!   never the canvas's.
-//! - `t_select`, `t_route`, `t_via`, `t_zone`, `t_measure`: the modes.
+//! - `t_select`, `t_route`, `t_via`, `t_zone`, `t_outline`, `t_keepout`, `t_cutout`, `t_measure`: the modes.
 //! - `a_route_all`, `a_route_selected`, `a_clear_routes`, `a_method`: routing; `a_shove`, an
 //!   independent toggle (a radio button that turns off on a second click).
 //! - `a_rotate`, `a_flip`, `a_arrange`: the selection.
@@ -62,18 +62,30 @@ pub enum BoardTool {
     Via,
     /// A copper zone's rectangle, dragged on the active copper layer.
     Zone,
+    Outline,
+    Keepout,
+    Cutout,
     /// A ruler between two points.
     Measure,
+}
+
+impl BoardTool {
+    pub(super) fn draws_shape(self) -> bool {
+        matches!(self, Self::Zone | Self::Outline | Self::Keepout | Self::Cutout)
+    }
 }
 
 /// The Board pane's armed tool.
 pub type Armed = crate::canvas::tools::Armed<BoardTool>;
 
-const MODES: [(&[LiveId], BoardTool); 5] = [
+const MODES: [(&[LiveId], BoardTool); 8] = [
     (ids!(t_select), BoardTool::Select),
     (ids!(t_route), BoardTool::Route),
     (ids!(t_via), BoardTool::Via),
     (ids!(t_zone), BoardTool::Zone),
+    (ids!(t_outline), BoardTool::Outline),
+    (ids!(t_keepout), BoardTool::Keepout),
+    (ids!(t_cutout), BoardTool::Cutout),
     (ids!(t_measure), BoardTool::Measure),
 ];
 

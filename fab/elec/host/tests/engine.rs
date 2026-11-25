@@ -187,6 +187,56 @@ fn inbox_and_engine_step() {
 }
 
 #[test]
+fn catalog_board_shapes_round_trip_through_ledctl_source() {
+    use fab_elec_core::{BBox, LayerId, LayerSet, PolySet};
+    use fab_elec_design::action::{find, Risk};
+    use fab_elec_lang::board_doc;
+    use fab_elec_parts::Forbid;
+    fab_elec_host::edit_actions::register_actions();
+    let sources = fab_elec_fixtures::docs("ledctl").unwrap();
+    let (design, docs) = Docs::from_evaluated(sources, fab_elec_fixtures::ledctl_eval());
+    let unit = design.units[0].id;
+    let mut engine = Engine::new(design, Arc::new(Factories::new()), Arc::default(), Arc::default(), "shapes".into())
+        .with_docs(docs).with_app_tools();
+    let mail = Mailbox::default();
+    let calls: &[(&str, &[(&str, &str)])] = &[
+        ("elec.board.outline", &[("rect", "51 31 -1 -2")]),
+        ("elec.keepout.add", &[("points", "10 1, 10 4, 12 2"), ("layers", "B.Cu"), ("forbid", "tracks, vias"), ("reason", "antenna")]),
+        ("elec.cutout.add", &[("rect", "15 7 17 8"), ("name", "slot")]),
+        ("elec.keepout.add", &[("rect", "2 3 4 5")]),
+    ];
+    for &(tool, fields) in calls {
+        assert_eq!(find(tool).unwrap().risk, Risk::Edit);
+        let mut args = vec![("unit".into(), "ledctl".into())];
+        args.extend(fields.iter().map(|&(key, text)| (key.into(), text.into())));
+        mail.push(Cmd::Invoke { tool: tool.into(), args, by: By::Person, preview: false, ticket: Ticket(1) });
+        let step = engine.step(mail.take(), &mut |_| {});
+        assert!(matches!(step.outcomes.as_slice(), [(Ticket(1), Outcome::Done { .. })]), "{tool}: {:?}", step.rejected);
+    }
+    let committed = engine.design().unit(unit).unwrap();
+    let docs = engine.docs().unwrap();
+    let written = fab_elec_lang::evaluate(docs.sources(), &fab_elec_lang::std_libs()).unwrap();
+    let reloaded = written.design.unit(unit).unwrap();
+    // A fresh load assigns ids in statement order. Lower with the committed source map as a
+    // document reload does, so the comparison also covers every item id and anchor.
+    let model = committed.board.as_ref().unwrap();
+    let doc = docs.sources().find("ledctl.pcb.splash").unwrap();
+    let ledger = board_doc::Ledger::of_map(docs.map(), unit, doc, model.next_item);
+    let lowered = board_doc::lower(doc, &docs.sources().doc(doc).unwrap().text, &reloaded.circuit, Some(&ledger)).unwrap();
+    assert_eq!(lowered.board.content_hash(), model.content_hash(), "the saved board round-trips with stable item ids");
+    let board = reloaded.board.as_ref().unwrap();
+    assert_eq!(board.outline[0].bbox(), BBox::new(P::mm(-1.0, -2.0), P::mm(51.0, 31.0)));
+    let k = &board.keepouts[board.keepouts.len() - 2];
+    assert_eq!(k.area, PolySet::from_ring_nonzero(vec![P::mm(10.0, 1.0), P::mm(10.0, 4.0), P::mm(12.0, 2.0)]));
+    assert_eq!((k.layers, k.forbid, k.reason.as_str()), (LayerSet::one(LayerId::B_CU), Forbid::TRACKS.with(Forbid::VIAS), "antenna"));
+    let default = board.keepouts.last().unwrap();
+    assert_eq!((default.layers, default.forbid, default.reason.as_str()), (board.copper_set(), Forbid::ALL, ""));
+    let cut = board.cutouts.last().unwrap();
+    assert_eq!(cut.name, "slot");
+    assert_eq!(cut.contour.bbox(), BBox::new(P::mm(15.0, 7.0), P::mm(17.0, 8.0)));
+}
+
+#[test]
 fn stitch_fill_wait_allows_edits_before_stitching_the_exact_pour() {
     use fab_elec_design::action::{find, Risk};
     fab_elec_host::edit_actions::register_actions();

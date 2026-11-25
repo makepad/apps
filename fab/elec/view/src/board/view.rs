@@ -121,6 +121,7 @@ script_mod! {
         status: View{visible: false}
         draw_line: mod.draw.DrawCanvasLine{}
         draw_box: mod.draw.DrawCanvasBox{}
+        draw_polygon: mod.draw.DrawVector{}
         // The Measure ruler (`seg` from its start to its end), the Zone rectangle being dragged
         // (`zone` 1, `seg` its corners), drawn copper's rubber line (`zone` 2), or the Select
         // marquee (3 for a window, 4 for a crossing), in the pane's local points.
@@ -323,6 +324,8 @@ pub struct BoardPane {
     draw_box: DrawCanvasBox,
     #[live]
     draw_ruler: DrawQuad,
+    #[live]
+    draw_polygon: DrawVector,
     #[live]
     draw_text: DrawText,
     #[rust]
@@ -811,13 +814,104 @@ struct PaneState {
     press_at: Option<[f64; 2]>,
     /// The Measure tool's ruler (from, to), world mm, drawn until the next press or Escape.
     ruler: Option<[[f64; 2]; 2]>,
-    /// The Zone tool's rectangle while it is dragged, world mm (min x, min y, max x, max y).
-    zone_box: Option<[f64; 4]>,
+    /// The shape being drawn, local to this pane and unit until a close or drag release.
+    shape: ShapeGesture,
     /// The Select marquee while it is dragged.
     marquee: Option<BoardMarquee>,
     /// The strip's height as one column, measured while it stands so: past the pane's height
     /// it stands in two (its board actions beside the rest).
     strip_tall: f64,
+}
+
+/// The raw first press selects a Zone's net. The vertices themselves lie on the board grid.
+#[derive(Debug)]
+struct DrawnShape {
+    from: [f64; 2],
+    points: Vec<P>,
+}
+
+#[derive(Default)]
+enum ShapeGesture {
+    #[default]
+    Idle,
+    Polygon(DrawnShape),
+    Rectangle { from: [f64; 2], to: [f64; 2] },
+}
+
+fn snapped(at: [f64; 2], grid_mm: f64) -> P {
+    let grid = (grid_mm.max(0.001) * 1e6).round() as i64;
+    let snap = |mm: f64| ((mm * 1e6 / grid as f64).round() as i64 * grid) as Nm;
+    P::new(snap(at[0]), snap(at[1]))
+}
+
+const CLOSE_RADIUS: f64 = 6.0; // logical screen points, independent of zoom
+
+impl DrawnShape {
+    fn near_start(&self, at: [f64; 2], px_per_mm: f64) -> bool {
+        let first = self.points[0];
+        (at[0] - to_mm(first.x)).hypot(at[1] - to_mm(first.y)) * px_per_mm <= CLOSE_RADIUS
+    }
+
+    fn plan(&self, tool: BoardTool, design: &Design, board: &Board, active: Option<LayerId>, net: Option<NetId>) -> Result<plan::Plan, String> {
+        match tool {
+            BoardTool::Zone => {
+                let layer = active.filter(|l| board.copper_set().has(*l)).unwrap_or(LayerId::F_CU);
+                plan::zone(design, board.unit, &self.points, net, layer)
+            }
+            BoardTool::Outline => plan::outline(design, board.unit, &self.points),
+            BoardTool::Keepout => {
+                let active = active.unwrap_or(LayerId::F_CU);
+                let layer = if board.copper_set().has(active) { active }
+                    else if active.side() == fab_elec_core::LayerSide::Back { LayerId::B_CU }
+                    else { LayerId::F_CU };
+                plan::keepout(design, board.unit, &self.points, fab_elec_core::LayerSet::one(layer), fab_elec_parts::Forbid::ALL, "Keep clear")
+            }
+            BoardTool::Cutout => plan::cutout(design, board.unit, &self.points, "Cutout"),
+            _ => unreachable!("only shape tools finish a drawing"),
+        }
+    }
+}
+
+impl ShapeGesture {
+    /// The canvas sends a release for each tap of a double-click. Its first tap has already
+    /// supplied the last vertex. A second tap after first-point closure starts nothing.
+    fn click(&mut self, at: [f64; 2], grid_mm: f64, px_per_mm: f64, clicks: u32) -> bool {
+        match self {
+            Self::Polygon(shape) => {
+                if clicks >= 2 || shape.near_start(at, px_per_mm) { return true; }
+                shape.points.push(snapped(at, grid_mm));
+            }
+            Self::Idle if clicks == 1 => {
+                *self = Self::Polygon(DrawnShape { from: at, points: vec![snapped(at, grid_mm)] });
+            }
+            _ => {}
+        }
+        false
+    }
+
+    fn backspace(&mut self) {
+        if let Self::Polygon(shape) = self {
+            shape.points.pop();
+            if shape.points.is_empty() { self.cancel(); }
+        }
+    }
+
+    fn drag(&mut self, from: [f64; 2], to: [f64; 2]) {
+        *self = Self::Rectangle { from, to };
+    }
+
+    fn cancel(&mut self) { *self = Self::Idle; }
+
+    fn finish(&mut self, grid_mm: f64) -> Option<DrawnShape> {
+        match std::mem::take(self) {
+            Self::Idle => None,
+            Self::Polygon(shape) => Some(shape),
+            Self::Rectangle { from, to } => {
+                let bounds = fab_elec_core::BBox::new(snapped(from, grid_mm), snapped(to, grid_mm));
+                Some(DrawnShape { from, points: plan::rect_points(bounds).to_vec() })
+            }
+        }
+    }
 }
 
 impl PaneState {
@@ -930,6 +1024,7 @@ impl BoardPane {
     /// (V9). A sash drag refits only while the camera keeps its fit (no pan or zoom since).
     /// A plate's saved view not shown yet places the board the first time instead (7b).
     pub fn fit_when_shown(&mut self, cx: &mut Cx) {
+        self.cancel_shape();
         if self.opening_view.as_ref().is_some_and(|opening| opening.saved.is_some()) {
             return;
         }
@@ -1031,6 +1126,7 @@ impl BoardPane {
 
     fn show(&mut self, unit: Option<BoardId>) {
         if self.st.unit != unit {
+            self.cancel_shape();
             self.st.unit = unit;
             self.st.selected.clear();
             self.st.parts = PartSelection::default();
@@ -1634,7 +1730,7 @@ impl BoardPane {
         match &input {
             CanvasInput::Click { at, .. } if self.click_offer(cx, *at) => return,
             // Escape takes the offer away first: one step out.
-            CanvasInput::Escape if self.st.chips.as_ref().is_some_and(|chips| chips.offer.is_some()) => {
+            CanvasInput::Escape if matches!(self.st.shape, ShapeGesture::Idle) && self.st.chips.as_ref().is_some_and(|chips| chips.offer.is_some()) => {
                 if let Some(chips) = self.st.chips.as_mut() {
                     chips.offer = None;
                 }
@@ -1656,6 +1752,12 @@ impl BoardPane {
             }
             // Keys while copper is drawn adjust it (V, W, /); S flips Shove; the rest act on what
             // is hovered.
+            CanvasInput::Key { code: KeyCode::ReturnKey | KeyCode::NumpadEnter, .. }
+                if matches!(self.st.shape, ShapeGesture::Polygon(_)) => self.finish_shape(cx),
+            CanvasInput::Key { code: KeyCode::Backspace, .. } if self.st.armed.tool.draws_shape() => {
+                self.st.shape.backspace();
+                self.redraw(cx);
+            }
             CanvasInput::Key { code, modifiers, .. } if self.route_key(cx, code, modifiers) => {}
             CanvasInput::Key { code: KeyCode::KeyR, modifiers, under }
                 if self.st.armed.tool == BoardTool::Select && !(modifiers.control || modifiers.alt || modifiers.logo) => {
@@ -1676,13 +1778,21 @@ impl BoardPane {
             // Escape with no drag running: away with the ruler, and out of the armed tool.
             CanvasInput::Escape if self.st.armed != Armed::default() || self.st.ruler.is_some() => {
                 self.st.ruler = None;
-                self.st.zone_box = None;
+                self.cancel_shape();
                 self.set_armed(cx, self.st.armed.escape());
                 self.redraw(cx);
             }
-            // Via places where it is clicked; Zone and Measure act on drags only.
+            // A shape starts on a click release; a press that passed the drag threshold has no click.
             CanvasInput::Click { at, .. } if self.st.armed.tool == BoardTool::Via => self.place_via(cx, at),
-            CanvasInput::Click { .. } if matches!(self.st.armed.tool, BoardTool::Zone | BoardTool::Measure) => {}
+            CanvasInput::Click { at, clicks, .. } if self.st.armed.tool.draws_shape() => {
+                if self.st.drawn.as_ref().map(|d| d.unit) != self.st.unit { return; }
+                if self.st.shape.click(at, self.grid_mm, self.pane.cam.px_per_unit, clicks) {
+                    self.finish_shape(cx);
+                } else {
+                    self.redraw(cx);
+                }
+            }
+            CanvasInput::Click { .. } if self.st.armed.tool == BoardTool::Measure => {}
             CanvasInput::DragStart { from, at, .. } if self.tool_drags() => {
                 self.st.press_at = Some(from);
                 self.tool_drag(cx, at, false);
@@ -2156,6 +2266,49 @@ impl BoardPane {
         Some([mm(route.routing.head_start()), mm(route.routing.g.cursor)])
     }
 
+    /// The same hover ink, translucent fill and hairline as a dragged rectangle. Only the
+    /// confirmed edges and the edge to the pointer are stroked until the ring closes.
+    fn draw_polygon_preview(&mut self, cx: &mut Cx2d, rect: Rect, ink: [f32; 4]) {
+        let ShapeGesture::Polygon(shape) = &self.st.shape else { return };
+        let pointer = self.pane.pointer_world();
+        let closing = pointer.is_some_and(|p| shape.near_start(p, self.pane.cam.px_per_unit));
+        let start = shape.points[0];
+        let tip = pointer.map(|p| if closing { start } else { snapped(p, self.grid_mm) });
+        let screen = |p: P| {
+            let at = self.pane.cam.to_screen([to_mm(p.x), to_mm(p.y)]);
+            (at.x as f32, at.y as f32)
+        };
+        let (x, y) = screen(start);
+        let path = |draw: &mut DrawVector| {
+            draw.move_to(x, y);
+            for p in shape.points[1..].iter().copied().chain(tip) {
+                let (x, y) = screen(p);
+                draw.line_to(x, y);
+            }
+        };
+        cx.begin_turtle(Walk { abs_pos: Some(rect.pos), width: Size::Fixed(rect.size.x), height: Size::Fixed(rect.size.y),
+            ..Default::default() }, Layout { clip_x: true, clip_y: true, ..Default::default() });
+        let draw = &mut self.draw_polygon;
+        draw.begin();
+        if shape.points.len() + usize::from(tip.is_some()) >= 3 {
+            draw.set_color(ink[0], ink[1], ink[2], 0.16);
+            path(draw);
+            draw.close();
+            draw.fill();
+        }
+        draw.set_color(ink[0], ink[1], ink[2], ink[3]);
+        path(draw);
+        draw.stroke(1.0);
+        draw.circle(x, y, 2.5);
+        draw.fill();
+        if closing {
+            draw.circle(x, y, CLOSE_RADIUS as f32);
+            draw.stroke(1.5);
+        }
+        draw.end(cx);
+        cx.end_turtle();
+    }
+
     fn draw_tool_marks(&mut self, cx: &mut Cx2d, rect: Rect) {
         let cam = self.pane.cam;
         let local = |w: [f64; 2]| {
@@ -2175,9 +2328,12 @@ impl BoardPane {
             let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
             let label = format!("{:.3} mm   dx {:.3}   dy {:.3}", dx.hypot(dy), dx, dy);
             ([a[0], a[1], b[0], b[1]], 0.0, Some((dvec2(b[0] as f64 + 10.0, b[1] as f64 + 6.0), label)))
-        } else if let Some(z) = self.st.zone_box {
-            let (a, b) = (local([z[0], z[1]]), local([z[2], z[3]]));
+        } else if let ShapeGesture::Rectangle { from, to } = &self.st.shape {
+            let (a, b) = (local(*from), local(*to));
             ([a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])], 1.0, None)
+        } else if matches!(self.st.shape, ShapeGesture::Polygon(_)) {
+            self.draw_polygon_preview(cx, rect, ink);
+            return;
         } else if let Some([from, to]) = self.rubber() {
             let (a, b) = (local(from), local(to));
             ([a[0], a[1], b[0], b[1]], 2.0, None)
@@ -2889,13 +3045,13 @@ impl BoardPane {
         cx.widget_action(self.uid, ViewAction::Route { unit, nets, method, reroute });
     }
 
-    /// Whether the armed tool takes drags (Zone, Measure).
+    /// Whether the armed tool takes a shape or ruler drag.
     fn tool_drags(&self) -> bool {
-        matches!(self.st.armed.tool, BoardTool::Zone | BoardTool::Measure)
+        self.st.armed.tool.draws_shape() || self.st.armed.tool == BoardTool::Measure
     }
 
-    /// A Zone or Measure drag from where its press went down to world `to`; `done` on release:
-    /// the ruler stays until the next press, the zone is added. O(1) per move.
+    /// A rectangle or Measure drag from where its press went down to world `to`; `done` on release:
+    /// the ruler stays until the next press, a rectangle commits one edit. O(1) per move.
     fn tool_drag(&mut self, cx: &mut Cx, to: [f64; 2], done: bool) {
         let Some(from) = self.st.press_at else { return };
         match self.st.armed.tool {
@@ -2905,24 +3061,18 @@ impl BoardPane {
                     self.set_armed(cx, self.st.armed.done());
                 }
             }
-            BoardTool::Zone => {
-                let rect = [from[0].min(to[0]), from[1].min(to[1]), from[0].max(to[0]), from[1].max(to[1])];
-                self.st.zone_box = (!done).then_some(rect);
-                if done {
-                    self.add_zone(cx, from, rect);
-                    self.set_armed(cx, self.st.armed.done());
-                }
+            tool if tool.draws_shape() => {
+                self.st.shape.drag(from, to);
+                if done { self.finish_shape(cx); }
             }
             _ => {}
         }
         self.redraw(cx);
     }
 
-    /// A world point snapped to the pane's grid, in nm.
-    fn snapped(&self, at: [f64; 2]) -> P {
-        let grid = (self.grid_mm.max(0.001) * 1e6).round() as i64;
-        let snap = |mm: f64| ((mm * 1e6 / grid as f64).round() as i64 * grid) as Nm;
-        P::new(snap(at[0]), snap(at[1]))
+    fn cancel_shape(&mut self) {
+        self.st.shape.cancel();
+        self.st.press_at = None;
     }
 
     /// The Via tool's click at world `at`: a via there on the net of the copper under it, the Via
@@ -2956,15 +3106,16 @@ impl BoardPane {
         }
     }
 
-    /// The Zone tool's release: a zone over the grid-snapped rectangle on the active copper layer,
-    /// of the net of the copper where the drag began, else ground (`plan::zone`); one undo step.
-    fn add_zone(&mut self, cx: &mut Cx, from: [f64; 2], rect: [f64; 4]) {
+    /// Both gestures commit through the same shape plan in a single history step.
+    fn finish_shape(&mut self, cx: &mut Cx) {
+        let Some(shape) = self.st.shape.finish(self.grid_mm) else { return };
+        self.redraw(cx);
         let Some(design) = self.design(cx) else { return };
-        let Some(draw) = self.st.drawn.clone() else { return };
-        let net = self.net_at(&draw, from);
-        let layer = self.st.active.filter(|l| draw.board.copper_set().has(*l)).unwrap_or(LayerId::F_CU);
-        let area = fab_elec_core::BBox::new(self.snapped([rect[0], rect[1]]), self.snapped([rect[2], rect[3]]));
-        match plan::zone(&design, draw.unit, area, net, layer) {
+        let Some(draw) = self.st.drawn.clone().filter(|d| Some(d.unit) == self.st.unit) else { return };
+        let tool = self.st.armed.tool;
+        let net = if tool == BoardTool::Zone { self.net_at(&draw, shape.from) } else { None };
+        let edit = shape.plan(tool, &design, &draw.board, self.st.active, net);
+        match edit {
             Ok(plan) => {
                 log!("fab.board: {}", plan.label);
                 self.clear_note(cx);
@@ -2972,6 +3123,7 @@ impl BoardPane {
             }
             Err(why) => self.note(cx, ChipKind::Refused, why, Vec::new()),
         }
+        self.set_armed(cx, self.st.armed.done());
     }
 
     /// Update from the circuit: the circuit's parts the board does not place yet, placed by the
@@ -3130,6 +3282,7 @@ impl BoardPane {
     /// Arm a tool (or go back to Select); the strip shows it at the next draw.
     fn set_armed(&mut self, cx: &mut Cx, armed: Armed) {
         if self.st.armed != armed {
+            if self.st.armed.tool != armed.tool { self.cancel_shape(); }
             log!("fab.board: tool {:?}{}", armed.tool, if armed.kept { " (kept)" } else { "" });
             self.st.armed = armed;
             self.redraw(cx);
@@ -3583,6 +3736,13 @@ impl Widget for BoardPane {
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        if !matches!(self.st.shape, ShapeGesture::Idle)
+            && (matches!(event, Event::KeyFocus(f) if f.prev == self.draw_bg.area() && f.focus != f.prev)
+                || matches!(event, Event::MouseDown(e) if !self.st.rect.contains(e.abs))
+                || matches!(event, Event::WindowLostFocus(_))) {
+            self.cancel_shape();
+            self.redraw(cx);
+        }
         self.route_poll(cx);
         self.hold_poll(cx);
         if self.status.visible() {
@@ -3789,6 +3949,10 @@ impl Widget for BoardPane {
         if matches!(event, Event::DragEnd) {
             self.cancel_placing(cx);
         }
+        // During a press the canvas consumes Escape to release the pointer. Cancel the
+        // board's draft too, including a rectangle over empty space with no drag target.
+        let escape_press = self.pane.pressed() && !matches!(self.st.shape, ShapeGesture::Idle)
+            && matches!(event, Event::KeyDown(k) if k.key_code == KeyCode::Escape);
         let inputs = {
             let Some(draw) = self.st.drawn.clone() else { return };
             let order = self.pick_order();
@@ -3800,8 +3964,25 @@ impl Widget for BoardPane {
         for input in inputs {
             self.input(cx, input);
         }
+        if escape_press && !self.pane.pressed() {
+            self.input(cx, CanvasInput::Escape);
+        }
         if matches!(event, Event::MouseMove(_)) {
             self.sync_stitch_target(cx);
+        }
+        if self.st.armed.tool.draws_shape() {
+            let pointer = match event {
+                Event::MouseMove(e) => Some(e.abs),
+                Event::MouseUp(e) => Some(e.abs),
+                _ => None,
+            };
+            if pointer.is_some_and(|p| self.st.rect.contains(p))
+                && (!self.pane.pressed() || matches!(self.st.shape, ShapeGesture::Rectangle { .. })) {
+                cx.set_cursor(MouseCursor::Crosshair);
+            }
+            if matches!(self.st.shape, ShapeGesture::Polygon(_)) && matches!(event, Event::MouseMove(_)) {
+                self.redraw(cx);
+            }
         }
         self.end_marquee(cx);
         // A hovered pour's lit edge follows the pointer (uniforms only).
@@ -3928,6 +4109,77 @@ mod tests {
             awaiting: Arc::new(vec![]), cases: Arc::default(), checking: vec![], last_refusal: None, stale: StageFlags::default(), head: String::new(),
             source_map: None, docs: None, catalog: None,
         }
+    }
+
+    #[test]
+    fn polygon_clicks_and_rectangle_drags_commit_the_drawn_points_once() {
+        use super::{BoardTool, ShapeGesture};
+        use fab_elec_board::{Area, BoardOp, Item};
+        use fab_elec_core::{BBox, Canon, LayerId, PolySet};
+        use fab_elec_design::DesignOp;
+        let grid = 0.5;
+        let zoom = 10.0;
+        let clicks = [[2.12, 3.12], [8.1, 3.2], [8.2, 9.1], [5.1, 6.1], [2.2, 9.22]];
+        let polygon = [P::mm(2.0, 3.0), P::mm(8.0, 3.0), P::mm(8.0, 9.0), P::mm(5.0, 6.0), P::mm(2.0, 9.0)];
+        let mut gesture = ShapeGesture::Idle;
+        for tool in [BoardTool::Zone, BoardTool::Outline, BoardTool::Keepout, BoardTool::Cutout] {
+            let mut design = fab_elec_fixtures::ledctl();
+            let board = design.units[0].board.clone().unwrap();
+            let before = board.content_hash();
+            for at in clicks { assert!(!gesture.click(at, grid, zoom, 1)); }
+            gesture.backspace();
+            assert!(!gesture.click(clicks[4], grid, zoom, 1));
+            match tool {
+                BoardTool::Zone => {
+                    // Five screen points from the first vertex: close without appending it.
+                    assert!(gesture.click([2.5, 3.0], grid, zoom, 1));
+                }
+                BoardTool::Outline => {
+                    // The second tap of the last double-click can land on a different grid point.
+                    assert!(gesture.click([2.3, 9.2], grid, zoom, 2));
+                }
+                // Enter finishes the existing vertices.
+                BoardTool::Keepout | BoardTool::Cutout => {}
+                _ => unreachable!(),
+            }
+            let shape = gesture.finish(grid).unwrap();
+            assert_eq!(shape.from, clicks[0], "the unsnapped start picks a zone's net");
+            assert_eq!(shape.points, polygon);
+            let plan = shape.plan(tool, &design, &board, Some(LayerId::B_CU), board.net("GND")).unwrap();
+            let [DesignOp::Board { op, .. }] = plan.ops.as_slice() else { panic!("one op for {tool:?}") };
+            let area = PolySet::from_ring_nonzero(polygon.to_vec());
+            match op {
+                BoardOp::Add(Item::Zone(z)) => assert_eq!(z.area, Area::Poly(area)),
+                BoardOp::Add(Item::Keepout(k)) => assert_eq!(k.area, area),
+                BoardOp::SetOutline(contours) => assert_eq!(PolySet::from_ring_nonzero(contours[0].to_ring(1)), area),
+                BoardOp::Add(Item::Cutout(c)) => assert_eq!(PolySet::from_ring_nonzero(c.contour.to_ring(1)), area),
+                _ => panic!("unexpected {tool:?} op"),
+            }
+            let steps = design.apply_all(&plan.ops, false).unwrap();
+            let [step] = steps.as_slice() else { panic!("one history step for {tool:?}") };
+            design.apply_all(&step.inverse(), true).unwrap();
+            assert_eq!(design.units[0].board.as_ref().unwrap().content_hash(), before);
+            assert!(gesture.finish(grid).is_none());
+        }
+
+        // Escape and Backspace on the first vertex both leave nothing to commit.
+        gesture.click(clicks[0], grid, zoom, 1);
+        gesture.cancel();
+        assert!(gesture.finish(grid).is_none());
+        gesture.click(clicks[0], grid, zoom, 1);
+        gesture.backspace();
+        assert!(gesture.finish(grid).is_none());
+
+        // A drag replaces any open path. Reversed corners still give the old zone rectangle.
+        gesture.click(clicks[0], grid, zoom, 1);
+        gesture.drag(clicks[2], clicks[0]);
+        let rect = gesture.finish(grid).unwrap();
+        let design = fab_elec_fixtures::ledctl();
+        let board = design.units[0].board.as_ref().unwrap();
+        let plan = rect.plan(BoardTool::Zone, &design, board, Some(LayerId::F_CU), None).unwrap();
+        let [DesignOp::Board { op: BoardOp::Add(Item::Zone(z)), .. }] = plan.ops.as_slice() else { panic!("one zone") };
+        assert_eq!(rect.from, clicks[2]);
+        assert_eq!(z.area, Area::Poly(PolySet::rect(BBox::new(polygon[0], polygon[2]))));
     }
 
     #[test]

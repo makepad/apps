@@ -31,25 +31,25 @@ impl Session {
         if faces.iter().any(|p| p.object != object) {
             return Err("the picked faces are on different parts: shell one part at a time".into());
         }
-        let b = self.exact_body(&object)?.ok_or_else(|| format!("`{object}` is not an exact part: shell takes an exact part's faces"))?;
+        let b = self.exact_body(&last.on)?.ok_or_else(|| format!("`{}` is not an exact part: shell takes an exact part's faces", last.on))?;
+        let params = self.params()?;
+        let (inst, k) = self.build_on(&faces)?;
         // a wall past half the part's thinnest extent leaves nothing inside (its inner faces would
         // cross), so the drag stops short of that; a box's is exact, any other part's an upper bound
         let thinnest = (0..3).map(|i| b.measure.max[i] - b.measure.min[i]).fold(f64::INFINITY, f64::min);
         let most = (thinnest / 2.0 - 0.1).min(MOST);
         if most < LEAST {
-            return Err(format!("`{object}` is {thinnest:.1} mm at its thinnest: too thin to shell"));
+            return Err(format!("`{}` is {thinnest:.1} mm at its thinnest: too thin to shell", last.on));
         }
-        let c = self.compiled.clone().ok_or("nothing is built yet")?;
-        let (inst, emitted) = c.object(&object).ok_or_else(|| format!("no object '{object}'"))?;
         let program = &inst.script.program;
-        let solid = &program.solids[emitted.solid];
+        let solid = &program.solids[k];
         if !solid.named || solid.call.is_some() {
             return Err(format!("`{}` has no `let` of its own at the top level: name its body to shell it", solid.id));
         }
         let sid = solid.id.clone();
         let (at, dir) = match last.at {
             Some((q, n)) => (q, unit(n).unwrap_or([0.0, 1.0, 0.0])),
-            None => (last.bounds.map_or([0.0; 3], |(lo, hi)| [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0]), [0.0, 1.0, 0.0]),
+            None => (std::array::from_fn(|i| (b.measure.min[i] + b.measure.max[i]) / 2.0), [0.0, 1.0, 0.0]),
         };
         let file = inst.script.file.clone();
         let plan = |template: Template, then: Option<Template>, says: String, value: f64| Plan {
@@ -73,7 +73,6 @@ impl Session {
             let syn = &program.names.syntax;
             let fields = edit::call_fields(syn, &call, proto);
             let node = fields.iter().find(|(f, _)| f == "thickness").and_then(|(_, n)| syn.node(n.loc()));
-            let params = self.params()?;
             let (writes, base) = site_or_param(&params, inst, &sid, "thickness", node)?.ok_or_else(|| format!("`{sid}`'s thickness is not written in its call"))?;
             let template = Template { file, kind: PKind::Length, writes };
             return Ok(plan(template, None, format!("`{sid}` is a shell already: its wall"), base));

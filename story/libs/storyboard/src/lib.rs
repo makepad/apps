@@ -26,7 +26,7 @@ pub mod edit;
 pub mod frame;
 pub mod layout;
 pub mod model;
-pub mod splash;
+pub use makepad_splash_syntax as splash;
 pub mod tools;
 
 pub use model::{AssetRef, Body, Built, Chapter, Device, Diagnostic, Gen, Item, Link, Lyric, Media, Page, Part, Reference, Role, Row, RowKind, Scene, Storyboard, Treatment, TypeVoice};

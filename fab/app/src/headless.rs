@@ -1,0 +1,385 @@
+//! Desktop command entry. Evaluates the saved plate and its electronics synchronously.
+use crate::elec_host::{plate_project, CaseBridge, CaseUpdate};
+use fab_elec_circuit::{CheckKind, Violation};
+use fab_elec_core::{Diag, Sel, Severity};
+use fab_elec_host::{Docs, Engine, Mailbox};
+use fab_elec_lang::UnitState;
+use fab_elec_view::{board::findings::FindingCounts, DesignSnapshot};
+use fab_model::{eval::Evaluator, project};
+use makepad_strict_json::{obj, s, Value};
+use std::ffi::OsString;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+struct Commit {
+    sha: Option<String>,
+    source: &'static str,
+}
+
+/// Read the inner Fab repository beside the invocation. The project under review
+/// may itself be a Git repository and has no bearing on this identity.
+fn fab_commit() -> Commit {
+    let sha = std::env::current_dir().ok().and_then(|cwd| {
+        for ancestor in cwd.ancestors() {
+            for root in [ancestor.to_owned(), ancestor.join("apps/apps")] {
+                if root.join(".git").exists() && root.join("fab/app/Cargo.toml").is_file() {
+                    let repo = makepad_git::Repository::open(&root).ok()?;
+                    return repo.head_oid().ok().map(|id| id.to_hex());
+                }
+            }
+        }
+        None
+    });
+    Commit { source: if sha.is_some() { "checkout at run time" } else { "not run beside its checkout" }, sha }
+}
+
+fn document_error(docs: &Docs) -> Option<String> {
+    let view = docs.view();
+    let describe = |diag: &Diag| {
+        let site = diag.sel.iter().find_map(|sel| match sel {
+            Sel::Source { doc, start, .. } => {
+                let source = docs.sources().doc(*doc)?;
+                let (line, col) = docs.sources().line_col(*doc, *start)?;
+                Some(format!("{}:{line}:{col}: ", source.name))
+            }
+            _ => None,
+        }).unwrap_or_default();
+        format!("{site}{}", diag.message)
+    };
+    let mut failures = Vec::new();
+    let units = view.units.iter().map(|(_, name, state)| ("unit", name, state));
+    let benches = docs.bench_views().iter().map(|bench| ("bench", &bench.out.name, &bench.out.state));
+    for (kind, name, state) in units.chain(benches) {
+        if *state != UnitState::Built {
+            let why = state.diags().iter().map(&describe).collect::<Vec<_>>().join(", ");
+            failures.push(format!("{kind} {name} did not evaluate: {why}"));
+        }
+    }
+    failures.extend(view.notes.iter().filter(|d| d.severity == Severity::Error).map(describe));
+    (!failures.is_empty()).then(|| failures.join("; "))
+}
+
+/// The loader reads the plate once. Freeze its actual board inputs before any CAD script
+/// compiles, then publish the evaluated case using the window's own case bridge.
+fn evaluate(path: &Path) -> Result<Engine, String> {
+    if !project::is_project(path) {
+        return Err("expected a .fab.splash project".into());
+    }
+    let (mut model, (mut engine, mut bridge, mut update)) = project::load_with_env(path, |texts, assets| {
+        let (design, docs, keys, library) = plate_project(texts, assets, crate::part_models::library().as_deref());
+        if let Some(why) = docs.as_ref().and_then(document_error) {
+            return Err(why);
+        }
+        let mut engine = Engine::new(design, Arc::new(fab_elec_cam::builtin_factories()),
+            Arc::default(), Arc::default(), "headless".into()).with_app_tools().with_mesh_keys(keys).with_library_keys(library);
+        if let Some(docs) = docs {
+            engine = engine.with_docs(docs);
+        }
+        let mut bridge = CaseBridge::default();
+        let update = bridge.cover(engine.design().clone()).ok_or("the case did not supply initial inputs")?;
+        let CaseUpdate::Set { env, .. } = &update else {
+            return Err("the case supplied no environment for the new plate".into());
+        };
+        Ok((env.clone(), (engine, bridge, update)))
+    })?;
+    let mut evaluator = Evaluator::new(crate::print::CheckSetup::fab_defaults().machine()?);
+    loop {
+        update = match update {
+            CaseUpdate::Set { generation, env } => {
+                let inputs = Arc::downgrade(&env.inputs);
+                model.set_env(env);
+                let (_, evaluated) = model.evaluate(&mut evaluator, None).map_err(|e| e.to_string())?;
+                if let Some(lost) = evaluated.lost.first() {
+                    return Err(format!("{}:{}: {}", lost.file, lost.line, lost.message));
+                }
+                bridge.reply(&inputs, Some(generation), Ok(Arc::new(evaluated)))
+                    .ok_or("the case did not accept its evaluated board inputs")?
+            }
+            CaseUpdate::Checked { commands, .. } => {
+                let generation = engine.design().generation;
+                let mail = Mailbox::default();
+                for cmd in commands { mail.push(cmd); }
+                settle(&mut engine, &mail)?;
+                if engine.design().generation == generation { return Ok(engine) }
+                bridge.cover(engine.design().clone()).ok_or("the case did not cover the settled design")?
+            }
+        };
+    }
+}
+
+fn settle(engine: &mut Engine, mail: &Mailbox) -> Result<(), String> {
+    loop {
+        let step = engine.step(mail.take(), &mut |_| {});
+        if let Some((label, why)) = step.rejected.first() {
+            return Err(format!("{label}: {why}"));
+        }
+        if step.fills.is_empty() && step.checks.is_empty() && step.evals.is_empty() { return Ok(()) }
+        for job in step.fills { mail.result(job.run()); }
+        for job in step.checks { mail.result(job.run()); }
+        for job in step.evals { mail.result(job.run()); }
+    }
+}
+
+fn finding(snap: &DesignSnapshot, v: &Violation) -> Value {
+    let unit = v.unit.or_else(|| v.items.iter().find_map(Sel::unit)).and_then(|id| snap.design.unit(id));
+    let kind = match &v.kind { CheckKind::Custom(name) => name.clone(), kind => format!("{kind:?}") };
+    obj(vec![
+        ("id", s(format!("{:016x}", v.id))), ("unit", unit.map_or(Value::Null, |u| s(&u.name))),
+        ("check", s(kind)), ("rule", s(&v.rule)), ("severity", s(match v.severity {
+            Severity::Error => "error", Severity::Warning => "warning", Severity::Info => "info",
+        })),
+        ("message", s(&v.message)), ("fix", s(&v.fix_hint)),
+        ("at_nm", v.at.map_or(Value::Null, |p| Value::Arr(vec![Value::Int(p.x.into()), Value::Int(p.y.into())]))),
+    ])
+}
+
+struct Output<'a> {
+    json: bool,
+    stdout: &'a mut dyn Write,
+    stderr: &'a mut dyn Write,
+}
+
+impl Output<'_> {
+    fn check(&mut self, snap: &DesignSnapshot) -> io::Result<u8> {
+        if snap.docs.is_none() {
+            self.stage("check", "not_applicable", "not applicable", vec![("findings", Value::Arr(vec![]))])?;
+            return Ok(0);
+        }
+        if !fab_elec_host::edit_actions::checks_current(snap) || !snap.awaiting.is_empty() {
+            self.stage("check", "error", "board checks did not settle", vec![])?;
+            return Ok(2);
+        }
+
+        let mut totals = FindingCounts::default();
+        let mut records = Vec::new();
+        // The engine snapshot merges the whole project's findings by stable ID.
+        for v in snap.violations.value.iter() {
+            totals.count(v);
+            if self.json { records.push(finding(snap, v)); }
+        }
+        let FindingCounts { errors, unconnected, warnings, info } = totals;
+        let message = format!("{errors} errors ({unconnected} unconnected), {warnings} warnings, {info} info");
+        let code = u8::from(errors > 0);
+        self.stage("check", if code == 0 { "passed" } else { "failed" }, &message, vec![
+            ("errors", Value::Int(errors as i64)), ("unconnected", Value::Int(unconnected as i64)),
+            ("warnings", Value::Int(warnings as i64)), ("info", Value::Int(info as i64)), ("findings", Value::Arr(records)),
+        ])?;
+        Ok(code)
+    }
+
+    fn stage(&mut self, stage: &str, status: &str, message: &str, fields: Vec<(&str, Value)>) -> io::Result<()> {
+        if self.json {
+            let mut record = vec![("stage", s(stage)), ("status", s(status)), ("message", s(message))];
+            record.extend(fields);
+            writeln!(self.stdout, "{}", obj(record).to_json())?;
+        } else {
+            writeln!(self.stdout, "{stage}: {}", message.lines().collect::<Vec<_>>().join(" "))?;
+        }
+        if matches!(status, "failed" | "error") {
+            writeln!(self.stderr, "{stage}: {message}")?;
+        }
+        Ok(())
+    }
+}
+
+fn run(args: Vec<OsString>, stdout: &mut dyn Write, stderr: &mut dyn Write) -> io::Result<u8> {
+    let mut out = Output { json: args.iter().any(|a| a == "--json"), stdout, stderr };
+    let project = args.first().filter(|p| !p.to_string_lossy().starts_with("--")).map(PathBuf::from);
+    let mut code = 0;
+    let mut check = false;
+    let mut req = false;
+    let mut export = false;
+    let mut flags = args.iter().skip(usize::from(project.is_some())).peekable();
+    let mut invalid = None;
+    while let Some(flag) = flags.next() {
+        match flag.to_str() {
+            Some("--check") => check = true,
+            Some("--json") => (),
+            Some("--req") => req = true,
+            Some("--export") => {
+                export = true;
+                flags.next_if(|a| !a.to_string_lossy().starts_with("--"));
+            }
+            Some("--board") if export => { flags.next_if(|a| !a.to_string_lossy().starts_with("--")); }
+            _ => { invalid = Some(format!("unexpected argument {}", flag.to_string_lossy())); break }
+        }
+    }
+    if project.is_none() { invalid = Some("expected --headless <project.fab.splash>".into()); }
+    if let Some(why) = invalid {
+        out.stage("arguments", "error", &why, vec![])?;
+        code = 2;
+    } else if let Some(path) = &project {
+        match evaluate(path) {
+            Err(why) => {
+                out.stage("evaluate", "error", &why, vec![])?;
+                code = 2;
+            }
+            Ok(engine) => {
+                let snap = engine.snapshot();
+                let units = snap.design.units.len();
+                let noun = if units == 1 { "unit" } else { "units" };
+                out.stage("evaluate", "passed", &format!("ok ({units} electronics {noun})"), vec![("units", Value::Int(units as i64))])?;
+                if check {
+                    code = out.check(&snap)?;
+                }
+            }
+        }
+    }
+    for (asked, stage) in [(req, "req"), (export, "export")] {
+        if asked {
+            out.stage(stage, "error", &format!("--{stage} not built yet"), vec![])?;
+            code = 2;
+        }
+    }
+    let path = project.as_deref().map(|p| p.to_string_lossy());
+    let commit = fab_commit();
+    let identity = match &commit.sha {
+        Some(sha) => format!("commit {sha} ({})", commit.source),
+        None => format!("commit unknown: {}", commit.source),
+    };
+    let summary = format!("{} · {identity} · exit {code}", path.as_deref().unwrap_or("(no project)"));
+    out.stage("summary", match code { 0 => "passed", 1 => "failed", _ => "error" }, &summary, vec![
+        ("project", path.as_deref().map_or(Value::Null, s)), ("commit", commit.sha.map_or(Value::Null, s)),
+        ("commit_source", s(commit.source)), ("exit_code", Value::Int(code.into())),
+    ])?;
+    Ok(code)
+}
+
+pub(super) fn main(args: impl Iterator<Item = OsString>) -> std::process::ExitCode {
+    match run(args.collect(), &mut io::stdout(), &mut io::stderr()) {
+        Ok(code) => code.into(),
+        Err(error) => {
+            eprintln!("headless output: {error}");
+            2.into()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{collections::BTreeMap, fs};
+
+    fn contents(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+        fn scan(dir: &Path, tree: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    tree.insert(path.clone(), None);
+                    scan(&path, tree);
+                } else {
+                    tree.insert(path.clone(), Some(fs::read(path).unwrap()));
+                }
+            }
+        }
+        let mut tree = BTreeMap::new();
+        scan(dir, &mut tree);
+        tree
+    }
+
+    fn command(path: &Path, flags: &[&str]) -> (u8, String, String) {
+        let mut args = vec![path.as_os_str().to_owned()];
+        args.extend(flags.iter().map(OsString::from));
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let code = run(args, &mut stdout, &mut stderr).unwrap();
+        (code, String::from_utf8(stdout).unwrap(), String::from_utf8(stderr).unwrap())
+    }
+
+    #[test]
+    fn saved_plate_reports_its_committed_findings_without_writing() {
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+        }
+        let dir = std::env::temp_dir().join(format!("fab-headless-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&dir).unwrap();
+        let scratch = Scratch(dir);
+        let path = scratch.0.join("ledctl.fab.splash");
+        fs::write(&path, "use mod.fab.*\n").unwrap();
+        let (code, stdout, _) = command(&path, &["--check"]);
+        assert_eq!(code, 0, "{stdout}");
+        assert!(stdout.lines().any(|l| l == "check: not applicable"));
+
+        let docs = project::elec_dir(&path);
+        fs::create_dir(&docs).unwrap();
+        for doc in fab_elec_fixtures::docs("ledctl").unwrap().docs() {
+            fs::write(docs.join(&doc.name), &*doc.text).unwrap();
+        }
+        fs::write(docs.join("ledctl.req.splash"), fab_elec_fixtures::LEDCTL_REQ).unwrap();
+        let before = contents(&scratch.0);
+        let (code, stdout, stderr) = command(&path, &[]);
+        assert_eq!(code, 0, "{stdout} {stderr}");
+        let commit = fab_commit();
+        let words = match &commit.sha {
+            Some(sha) => format!("commit {sha} (checkout at run time)"),
+            None => "commit unknown: not run beside its checkout".to_owned(),
+        };
+        assert_eq!(stdout.lines().count(), 2);
+        assert!(stdout.lines().last().unwrap().contains(&words));
+        assert!(stderr.is_empty());
+
+        let (code, stdout, stderr) = command(&path, &["--check", "--json"]);
+        assert_eq!(code, 1, "{stdout} {stderr}");
+        let rows: Vec<_> = stdout.lines().map(|l| makepad_strict_json::parse(l.as_bytes()).unwrap()).collect();
+        assert_eq!(rows.iter().map(|r| r.get("stage").and_then(Value::as_str)).collect::<Vec<_>>(),
+            [Some("evaluate"), Some("check"), Some("summary")]);
+        let summary = &rows[2];
+        assert_eq!(summary.get("project").and_then(Value::as_str), path.to_str());
+        assert_eq!(summary.get("commit"), Some(&commit.sha.map_or(Value::Null, s)));
+        assert_eq!(summary.get("exit_code").and_then(Value::as_i64), Some(1));
+
+        let snap = Engine::new(fab_elec_fixtures::ledctl(), Arc::new(fab_elec_cam::builtin_factories()),
+            Arc::default(), Arc::default(), "fixture".into()).snapshot();
+        let findings = rows[1].get("findings").and_then(Value::as_arr).unwrap();
+        assert_eq!(findings.len(), snap.violations.value.len());
+        for (record, v) in findings.iter().zip(snap.violations.value.iter()) {
+            assert_eq!(record.get("id"), Some(&s(format!("{:016x}", v.id))));
+            assert_eq!(record.get("message").and_then(Value::as_str), Some(v.message.as_str()));
+        }
+        let count = |key| rows[1].get(key).and_then(Value::as_u64).unwrap();
+        assert_eq!(count("errors") as usize, snap.violations.value.iter().filter(|v| v.severity == Severity::Error).count());
+        assert_eq!(count("unconnected") as usize, snap.violations.value.iter().filter(|v| v.kind == CheckKind::Unconnected).count());
+        assert!(count("unconnected") > 0 && stderr.contains("unconnected"));
+        let (code, _, stderr) = command(&path, &["--check", "--req", "--export", "out"]);
+        assert_eq!(code, 2);
+        assert!(stderr.contains("--req not built yet") && stderr.contains("--export not built yet"));
+        assert_eq!(contents(&scratch.0), before);
+
+        fs::write(docs.join("broken.ckt.splash"), "circuit(\n").unwrap();
+        let mixed = contents(&scratch.0);
+        let (code, stdout, stderr) = command(&path, &["--check", "--json"]);
+        assert_eq!(code, 2);
+        assert!(stderr.contains("unit broken did not evaluate"), "{stderr}");
+        let stages: Vec<_> = stdout.lines().map(|l| makepad_strict_json::parse(l.as_bytes()).unwrap()).collect();
+        assert_eq!(stages.len(), 2);
+        assert_eq!(stages[0].get("status").and_then(Value::as_str), Some("error"));
+        assert_eq!(contents(&scratch.0), mixed);
+
+        assert_eq!(command(&scratch.0.join("missing.fab.splash"), &[]).0, 2);
+        fs::write(&path, "place(\n").unwrap();
+        let broken = contents(&scratch.0);
+        assert_eq!(command(&path, &[]).0, 2);
+        assert_eq!(contents(&scratch.0), broken);
+
+        // A non-stock name forces the CAD script to use this plate's board during open.
+        // Leaving object unspecified makes the project loader compile the script right there.
+        fs::remove_file(docs.join("broken.ckt.splash")).unwrap();
+        for ext in ["ckt", "pcb", "bench"] {
+            let file = docs.join(format!("ledctl.{ext}.splash"));
+            let source = fs::read_to_string(&file).unwrap().replace("ledctl", "panel5");
+            fs::remove_file(file).unwrap();
+            fs::write(docs.join(format!("panel5.{ext}.splash")), source).unwrap();
+        }
+        fs::write(&path, "use mod.fab.*\nscript(\"case.cad.splash\", name: \"case\")\nplace(\"case\")\n").unwrap();
+        fs::write(scratch.0.join("case.cad.splash"), "use mod.model.*\nuse mod.fab.*\nlet shell = enclosure(board(\"panel5\"), {})\nobject(shell.base, name: \"Base\")\n").unwrap();
+        let cased = contents(&scratch.0);
+        let engine = evaluate(&path).unwrap();
+        let snap = engine.snapshot();
+        assert_eq!(snap.design.units[0].name, "panel5");
+        assert!(snap.cases.iter().any(|case| case.cased && case.unit == snap.design.units[0].id));
+        assert!(fab_elec_host::edit_actions::checks_current(&snap) && snap.awaiting.is_empty());
+        assert_eq!(contents(&scratch.0), cased);
+    }
+}

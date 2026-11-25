@@ -41,7 +41,7 @@ fn the_cx_thread_counts_a_real_document_and_shader_compile() {
         let _cx = makepad_widgets::Cx::new(Box::new(|_, _| {}));
         assert!(ui_thread::is_ui_thread());
         let loaded = model::load(source).unwrap();
-        Composer::new(loaded).pump(1.0, &mut Vec::new());
+        Composer::new(loaded.into_evaluated()).pump(1.0, &mut Vec::new());
         for _ in 0..2 {
             assert!(shader::compile("!").is_err());
         }

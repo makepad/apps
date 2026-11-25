@@ -1271,6 +1271,14 @@ pub fn load_scripts(project_path: &Path, project: &Project) -> Result<(BTreeMap<
 /// Open a project file: its text, the scripts it references and the paint files they read
 /// (beside it), its meshes and their painted leaves.
 pub fn load(path: &Path, env: &ScriptEnv) -> Result<crate::FabModel, String> {
+    load_with_env(path, |_, _| Ok((env.clone(), ()))).map(|(model, ())| model)
+}
+
+/// Open the same project with its own board inputs before any object script compiles.
+/// The caller can keep the evaluated electronics that supplied those inputs.
+pub fn load_with_env<T>(path: &Path, env_for: impl FnOnce(&crate::Docs, &crate::ElecAssets) -> Result<(ScriptEnv, T), String>)
+    -> Result<(crate::FabModel, T), String>
+{
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let project = parse(&text).map_err(|d| d.iter().map(|d| format!("{}:{d}", path.display())).collect::<Vec<_>>().join("\n"))?;
     let (scripts, strokes) = load_scripts(path, &project)?;
@@ -1284,7 +1292,8 @@ pub fn load(path: &Path, env: &ScriptEnv) -> Result<crate::FabModel, String> {
         crate::picture::load(dir, text, &mut pictures)?;
     }
     let (docs, elec_assets, memory) = load_elec(path)?;
-    let mut model = crate::FabModel::load_with_assets(name, &text, scripts, strokes, Arc::new(assets), Arc::new(facets), Arc::new(pictures), env.clone()).map_err(|f| f.to_string())?;
+    let (env, state) = env_for(&docs, &elec_assets)?;
+    let mut model = crate::FabModel::load_with_assets(name, &text, scripts, strokes, Arc::new(assets), Arc::new(facets), Arc::new(pictures), env).map_err(|f| f.to_string())?;
     if !docs.is_empty() {
         model.set_docs(Arc::new(docs));
     }
@@ -1298,7 +1307,7 @@ pub fn load(path: &Path, env: &ScriptEnv) -> Result<crate::FabModel, String> {
         model.set_grown(&file, &part, Some(Arc::new(grid)));
         model.set_stored(&file, &part, Some(Arc::new(stored)));
     }
-    Ok(model)
+    Ok((model, state))
 }
 
 /// The grown shapes kept beside the scripts. One that does not read is as none: its part grows.

@@ -11,6 +11,28 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+/// Severity totals for settled findings. Unconnected is a subset of errors.
+#[derive(Default)]
+pub struct FindingCounts {
+    pub errors: usize,
+    pub unconnected: usize,
+    pub warnings: usize,
+    pub info: usize,
+}
+
+impl FindingCounts {
+    pub fn count(&mut self, finding: &Violation) {
+        match finding.severity {
+            Severity::Error => self.errors += 1,
+            Severity::Warning => self.warnings += 1,
+            Severity::Info => self.info += 1,
+        }
+        if finding.kind == CheckKind::Unconnected {
+            self.unconnected += 1;
+        }
+    }
+}
+
 // Fixed single-line boxes keep the Fit rows uniform, so FlatList need only draw visible rows.
 const TITLE_HEIGHT: f64 = 14.0;
 const DETAIL_HEIGHT: f64 = 12.0;
@@ -375,7 +397,8 @@ impl BoardChecks {
         }
         self.length_count = rows.len();
         self.lengths_height = if rows.is_empty() { 0.0 } else { 20.0 + rows.len() as f64 * ROW_HEIGHT };
-        let (mut errors, mut warnings, mut info, mut pending, mut unconnected) = (0usize, 0usize, 0usize, 0usize, 0usize);
+        let mut totals = FindingCounts::default();
+        let mut pending = 0;
         if let (Some(unit), Some((_, violations, awaiting))) = (self.unit, violations.as_ref()) {
             let circuit = self.circuit;
             let mut findings: Vec<_> = violations.iter()
@@ -392,15 +415,10 @@ impl BoardChecks {
                     pending_id.get_or_insert(violation.id);
                     continue;
                 }
+                totals.count(violation);
                 if violation.kind == CheckKind::Unconnected {
-                    unconnected += 1;
                     unconnected_finding.get_or_insert(violation);
                     continue;
-                }
-                match violation.severity {
-                    Severity::Error => errors += 1,
-                    Severity::Warning => warnings += 1,
-                    Severity::Info => info += 1,
                 }
                 let (title, detail) = if circuit {
                     circuit_lines(violation)
@@ -440,7 +458,7 @@ impl BoardChecks {
                     id: violation.id,
                     severity: violation.severity,
                     pending: false,
-                    title: format!("{unconnected} unconnected"),
+                    title: format!("{} unconnected", totals.unconnected),
                     measure: String::new(),
                     detail: "Shown in the board's ratsnest".into(),
                     sels: Vec::new(),
@@ -449,9 +467,9 @@ impl BoardChecks {
         }
         let mut counts = Vec::new();
         for (count, singular, plural) in [
-            (errors, "error", "errors"),
-            (warnings, "warning", "warnings"),
-            (info, "info", "info"),
+            (totals.errors - totals.unconnected, "error", "errors"),
+            (totals.warnings, "warning", "warnings"),
+            (totals.info, "info", "info"),
             (pending, "pending", "pending"),
         ] {
             if count != 0 {
@@ -459,8 +477,8 @@ impl BoardChecks {
             }
         }
         // The ratsnest draws each one; the header still says the board is not done.
-        if unconnected != 0 {
-            counts.push(format!("{unconnected} unconnected"));
+        if totals.unconnected != 0 {
+            counts.push(format!("{} unconnected", totals.unconnected));
         }
         if checking {
             counts.push("checking…".into());

@@ -11,6 +11,8 @@
 //! `RouteWorker`'s `publish_place`). The first seeding is offered as soon as it stands, each demand
 //! round kept replaces it, then each group of repeated blocks the seed arranges alike (its conform),
 //! and the last is offered again as final, with the conform's rows (`PlaceMetrics::conformed`).
+//! The case's optional plan checks the final offer. A refusal allows up to two more complete
+//! seeds with the plan's revised rooms. Those trials stay private until their winner is known.
 //! While conform runs the job's phase names the group (`JobPhase::Match`). A cancel ends the
 //! rounds or groups at the next one and the final is the last offered: every offer is legal.
 //!
@@ -21,12 +23,13 @@
 
 use super::{seed_watched, ConformRow, Cost, PlaceProblem, Pose, SeedOpts, SeedRound, SeedWatch};
 use crate::progress::{JobPhase, Progress};
-use crate::request::PlaceJob;
+use crate::request::{PlaceJob, PlacePlanner, PlanReport, PlanVerdict};
 use crate::solution::{Conformed, HandCopper, PlaceMetrics};
 use fab_elec_board::placement::placed_courtyard;
 use fab_elec_board::text::{arrange_references, LABEL_NEAR};
-use fab_elec_board::{Anchor, Board, BoardOp, Field, Item, ItemKind, Origin, Placed};
-use fab_elec_core::{BBox, BlockId, CompId, ItemId};
+use fab_elec_board::{Anchor, Board, BoardOp, Field, Item, ItemKind, Origin, Placed, PortRoom};
+use fab_elec_core::{BBox, BlockId, CompId, ItemId, PadIx};
+use fab_elec_circuit::{Circuit, Intent, Target};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -35,12 +38,20 @@ use std::sync::Arc;
 pub(crate) struct PlaceOffer {
     pub ops: Vec<BoardOp>,
     pub metrics: PlaceMetrics,
+    /// A winning re-place carries the geometry it used for the worker's final checks.
+    pub rooms: Option<Vec<PortRoom>>,
 }
 
 impl PlaceJob {
     /// Apply a placement proposal to a scratch board and check its carried keepouts at the
     /// proposed poses. The published edit contains only the user's board operations.
     pub fn check_proposal(&self, base: &Board, ops: &[BoardOp], state: &crate::check::State<'_>)
+        -> Result<(Board, crate::check::Outcome), fab_elec_board::OpError>
+    {
+        self.check_with_rooms(base, ops, state, &self.rooms)
+    }
+
+    pub(crate) fn check_with_rooms(&self, base: &Board, ops: &[BoardOp], state: &crate::check::State<'_>, rooms: &[PortRoom])
         -> Result<(Board, crate::check::Outcome), fab_elec_board::OpError>
     {
         use crate::check::{check, new_or_worse, settle, FindingNets, Outcome, Settled};
@@ -51,12 +62,12 @@ impl PlaceJob {
         use fab_elec_core::Sel;
 
         let mut board = base.clone();
-        if !self.rooms.iter().any(|p| p.keepout.is_some()) {
+        if !rooms.iter().any(|p| p.keepout.is_some()) {
             return check(&mut board, ops, state).map(|out| (board, out))
         }
         let Settled { applied, fills, mut index, mut change, conn } = settle(&mut board, ops, state)?;
         let moving = PlaceProblem::new(&board, &self.scope).movables.iter().map(|p| p.item).collect();
-        let (projected, removed) = projected_carried_keepouts(&board, &moving, &self.rooms);
+        let (projected, removed) = projected_carried_keepouts(&board, &moving, rooms);
         let mut owners = BTreeMap::new();
         let mut updates: Vec<_> = removed.into_iter().map(BoardOp::Remove).collect();
         for (owner, k) in projected {
@@ -107,20 +118,136 @@ pub(crate) fn run(
     let start: Vec<Pose> = problem.movables.iter().map(|m| m.start).collect();
     progress.set_total(problem.movables.len() as u32);
     progress.set_phase(JobPhase::Seed { round: 0 });
-    let mut poses = start.clone();
-    let opts = SeedOpts { demand: true, rooms: job.rooms.clone(), ..SeedOpts::default() };
-    let mut watch = Watch { base, held: job.held, add: &add, problem: &problem, start: &start, progress, offer, last: None, matching: false };
-    let report = seed_watched(&board, &job.circuit, &problem, &mut poses, &opts, &mut watch, Some(&pool));
-    let Some((step, mut last)) = watch.last.take() else {
-        return Err("placement cancelled before its first proposal".into())
+    let mut watch = Watch { base, held: job.held, add: &add, problem: &problem, start: &start, progress, offer,
+        last: None, matching: false, replacing: false };
+    let mut pipeline = |rooms: Vec<PortRoom>, pass: u32| {
+        watch.matching = false;
+        watch.replacing = pass > 0;
+        if watch.replacing { progress.set_phase(JobPhase::Replace { pass }); }
+        let mut poses = start.clone();
+        let opts = SeedOpts { demand: true, rooms, ..SeedOpts::default() };
+        let report = seed_watched(&board, &job.circuit, &problem, &mut poses, &opts, &mut watch, Some(&pool));
+        let (step, mut last) = watch.last.take()?;
+        if !report.conformed.is_empty() {
+            let metrics = &mut Arc::make_mut(&mut last).metrics;
+            metrics.conformed = report.conformed.iter().map(conformed).collect();
+            metrics.seat_guard = report.seat_guard.as_ref().map(|g| g.explanation());
+        }
+        if pass > 0 { Arc::make_mut(&mut last).rooms = Some(opts.rooms); }
+        Some((step, last))
     };
-    if !report.conformed.is_empty() {
-        let metrics = &mut Arc::make_mut(&mut last).metrics;
-        metrics.conformed = report.conformed.iter().map(conformed).collect();
-        metrics.seat_guard = report.seat_guard.as_ref().map(|g| g.explanation());
+    let mut best = pipeline(job.rooms.clone(), 0).ok_or("placement cancelled before its first proposal")?;
+    if let Some(plan) = job.plan.as_ref().filter(|_| !progress.cancelled()) {
+        let mut report = PlanReport::default();
+        let checked = plan.open().and_then(|mut planner|
+            guard(base, job, progress, &mut *planner, &mut best, &mut report, &mut pipeline));
+        if let Err(why) = checked {
+            report.note = Some(format!("the case plan could not check the placement: {}", why.lines().collect::<Vec<_>>().join(" ")));
+        }
+        Arc::make_mut(&mut best.1).metrics.case_plan = Some(report);
     }
-    (watch.offer)(step, last, true);
+    if best.1.rooms.is_some() {
+        progress.set_placed(best.1.metrics.placed, best.1.metrics.no_room.len() as u32);
+    }
+    (watch.offer)(best.0, best.1, true);
     Ok(())
+}
+
+/// The successful first check returns the seed's own offer. After a refusal each trial
+/// starts from the same base with the previous verdict's rooms. Only a checked winner is offered.
+fn guard(
+    base: &Board, job: &PlaceJob, progress: &Progress, planner: &mut dyn PlacePlanner,
+    best: &mut (u32, Arc<PlaceOffer>), report: &mut PlanReport,
+    pipeline: &mut impl FnMut(Vec<PortRoom>, u32) -> Option<(u32, Arc<PlaceOffer>)>,
+) -> Result<(), String> {
+    let (board, mut verdict) = plan_offer(base, job, &best.1, planner, report)?;
+    if verdict.refused_pipes > 0 {
+        let missing = best.1.metrics.no_room.clone();
+        let broken = broken_nears(&board, &job.circuit);
+        let refused = verdict.refused_pipes;
+        let mut score = (missing.len(), broken, refused, best.1.metrics.overflow);
+        let mut rooms = std::mem::take(&mut verdict.rooms);
+        let mut error = None;
+        for pass in 1..=2 {
+            if progress.cancelled() { break }
+            report.replaces = pass;
+            let Some(trial) = pipeline(rooms, pass) else { break };
+            if progress.cancelled() { break }
+            let (board, mut next) = match plan_offer(base, job, &trial.1, planner, report) {
+                Ok(result) => result,
+                Err(why) => { error = Some(why); break }
+            };
+            rooms = std::mem::take(&mut next.rooms);
+            let metrics = &trial.1.metrics;
+            let near = broken_nears(&board, &job.circuit);
+            let rank = (metrics.no_room.len(), near, next.refused_pipes, metrics.overflow);
+            // No improvement may sacrifice a part or increase either kind of failure over the first run.
+            if rank < score && near <= broken && next.refused_pipes <= refused
+                && metrics.no_room.iter().all(|id| missing.contains(id)) {
+                *best = trial;
+                score = rank;
+                verdict = next;
+            }
+            if verdict.refused_pipes == 0 { break }
+        }
+        let count = verdict.refused_pipes;
+        let noun = if count == 1 { "pipe" } else { "pipes" };
+        let action = if report.replaces > 0 { "placed again with the case's rooms: " } else { "" };
+        let mut note = format!("{action}{count} refused {noun} left");
+        if let Some(why) = error { verdict.refused.push(format!("The case plan could not check the re-place: {why}")); }
+        if !verdict.refused.is_empty() {
+            note.push_str(". ");
+            note.push_str(&verdict.refused.join(" "));
+        }
+        report.note = Some(note.lines().collect::<Vec<_>>().join(" "));
+    }
+    report.made_pipes = Some(verdict.made_pipes);
+    report.refused_pipes = Some(verdict.refused_pipes);
+    Ok(())
+}
+
+/// Ask about the actual offer, including tray poses for parts that could not be placed.
+fn plan_offer(base: &Board, job: &PlaceJob, offer: &PlaceOffer, planner: &mut dyn PlacePlanner, report: &mut PlanReport)
+    -> Result<(Board, PlanVerdict), String>
+{
+    let mut board = base.clone();
+    board.apply_all(&offer.ops).map_err(|error| error.to_string())?;
+    report.calls += 1;
+    let verdict = planner.plan(&board, &job.circuit)?;
+    Ok((board, verdict))
+}
+
+/// Count near intents on a finished board, using the same courtyard boxes and pad centres as
+/// the seats comparison. A block end can satisfy the intent through any of its placed members.
+fn broken_nears(board: &Board, circuit: &Circuit) -> usize {
+    let body = |comp| {
+        let p = board.placed_of(comp)?;
+        let bounds = fab_elec_board::placement::body_at(p, p.at, p.rot, p.side, true).bbox();
+        Some(if bounds.is_empty() { BBox::point(p.at) } else { bounds })
+    };
+    let end = |target: &Target| -> Vec<BBox> {
+        match *target {
+            Target::Block(id) => circuit.block_comps(id).into_iter().filter_map(body).collect(),
+            Target::Comp(id) => body(id).into_iter().collect(),
+            Target::Pin(id, pin) => {
+                let point = board.placed_of(id).and_then(|p| {
+                    let no = circuit.comps.get(id.ix())?.part.pins.get(pin.ix())?.pads.first()?;
+                    let index = p.footprint.pads.iter().position(|pad| &pad.no == no)?;
+                    p.pad_at(PadIx(index as u16))
+                });
+                point.map(BBox::point).into_iter().collect()
+            }
+        }
+    };
+    circuit.intents.iter().filter(|intent| {
+        let Intent::Near { a, b, max } = intent else { return false };
+        let (a, b) = (end(a), end(b));
+        !a.is_empty() && !b.is_empty() && !a.iter().any(|a| b.iter().any(|b| {
+            // A closest point in b to a, independently on each axis.
+            let point = fab_elec_core::P::new(a.min.x.clamp(b.min.x, b.max.x), a.min.y.clamp(b.min.y, b.max.y));
+            *max >= 0 && a.dist2_to(point) <= i128::from(*max).pow(2)
+        }))
+    }).count()
 }
 
 /// The job's ear on its seed: each seeding kept becomes an offer, and the job's phase says which
@@ -136,19 +263,25 @@ struct Watch<'a> {
     last: Option<(u32, Arc<PlaceOffer>)>,
     /// Conform has started: a group kept leaves the phase on the matching.
     matching: bool,
+    /// Only the ranked winner of a re-place is eligible for publication.
+    replacing: bool,
 }
 
 impl SeedWatch for Watch<'_> {
     fn cancelled(&self) -> bool { self.progress.cancelled() }
-    fn comparison_progress(&self) -> Option<Arc<Progress>> { Some(self.progress.clone()) }
+    fn comparison_progress(&self) -> Option<Arc<Progress>> {
+        Some(if self.replacing { self.progress.private_trial() } else { self.progress.clone() })
+    }
 
     fn kept(&mut self, round: &SeedRound) -> bool {
         let made = Arc::new(proposal(self.base, self.add, self.problem, self.start, round, self.held));
         let step = round.round as u32;
-        self.progress.set_placed(made.metrics.placed, made.metrics.no_room.len() as u32);
-        (self.offer)(step, made.clone(), false);
+        if !self.replacing {
+            self.progress.set_placed(made.metrics.placed, made.metrics.no_room.len() as u32);
+            (self.offer)(step, made.clone(), false);
+        }
         self.last = Some((step, made));
-        if !self.matching {
+        if !self.matching && !self.replacing {
             self.progress.set_phase(JobPhase::Seed { round: step + 1 });
         }
         !self.progress.cancelled()
@@ -156,7 +289,7 @@ impl SeedWatch for Watch<'_> {
 
     fn matching(&mut self, group: usize, of: usize, first: BlockId) -> bool {
         self.matching = true;
-        self.progress.set_phase(JobPhase::Match { group: group as u32, of: of as u32, first });
+        if !self.replacing { self.progress.set_phase(JobPhase::Match { group: group as u32, of: of as u32, first }); }
         !self.progress.cancelled()
     }
 }
@@ -251,8 +384,9 @@ fn proposal(base: &Board, add: &[Placed], problem: &PlaceProblem, start: &[Pose]
         // the job adds the conform's rows to its final offer
         conformed: Vec::new(),
         seat_guard: None,
+        case_plan: None,
     };
-    PlaceOffer { ops, metrics }
+    PlaceOffer { ops, metrics, rooms: None }
 }
 
 /// Which copper a walk of `branches` may remove: unlocked, and of an origin it names.

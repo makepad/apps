@@ -774,9 +774,9 @@ impl<X: Send + 'static> Driver<X> {
                 self.job_state = None;
             }
             if let Outcome::Done { notes, .. } = &outcome {
-                if let Some((_, words)) = notes.iter().find(|(key, _)| key == "case") {
-                    self.place_notice = Some(words.clone());
-                }
+                let lines: Vec<_> = notes.iter().filter(|(key, _)| matches!(key.as_str(), "case" | "case_plan"))
+                    .map(|(_, words)| words.as_str()).collect();
+                if !lines.is_empty() { self.place_notice = Some(lines.join("\n")); }
             }
             self.tools.remove(&ticket);
             if let Some(reply) = self.replies.remove(&ticket) {

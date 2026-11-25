@@ -63,6 +63,8 @@ impl CompareStep {
 pub enum JobPhase {
     /// The placed tray is committed and its case inputs are being evaluated.
     WaitCase,
+    /// A whole placement under the generator's revised port rooms.
+    Replace { pass: u32 },
     /// Routing nets one transaction at a time; `NetStatus::current` names the net.
     Nets,
     /// Cleanup passes over routed copper; `NetStatus::current` names the unit's first net.
@@ -158,7 +160,7 @@ pub struct Progress {
     blocked_by: AtomicU32,
     routed: AtomicU32,
     total: AtomicU32,
-    cancel: AtomicBool,
+    cancel: Arc<AtomicBool>,
     want: AtomicBool,
     slot: Mutex<Option<(u32, Arc<RouteSolution>)>>,
     sink: Option<Sink>,
@@ -218,6 +220,15 @@ impl Default for Progress {
 impl Progress {
     /// Progress in `JobPhase::Nets` with a latest-offer slot and its first partial requested.
     pub fn new() -> Progress {
+        Self::with_cancel(Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Private seat trials keep their own progress while observing the job's Stop or Discard.
+    pub(crate) fn private_trial(&self) -> Arc<Progress> {
+        Arc::new(Self::with_cancel(self.cancel.clone()))
+    }
+
+    fn with_cancel(cancel: Arc<AtomicBool>) -> Progress {
         Progress {
             work: AtomicU64::new(0),
             open: AtomicU32::new(0),
@@ -234,7 +245,7 @@ impl Progress {
             blocked_by: AtomicU32::new(u32::MAX),
             routed: AtomicU32::new(0),
             total: AtomicU32::new(0),
-            cancel: AtomicBool::new(false),
+            cancel,
             want: AtomicBool::new(true),
             slot: Mutex::new(None),
             sink: None,
@@ -339,6 +350,10 @@ impl Progress {
     pub fn set_phase(&self, phase: JobPhase) {
         let phase = match phase {
             JobPhase::WaitCase => 6,
+            JobPhase::Replace { pass } => {
+                self.phase_step.store(pass, Ordering::Relaxed);
+                7
+            }
             JobPhase::Nets => 0,
             JobPhase::Cleanup => 1,
             JobPhase::Relax { step } => {
@@ -374,6 +389,7 @@ impl Progress {
     pub fn status(&self) -> NetStatus {
         let phase = match self.phase.load(Ordering::Relaxed) {
             6 => JobPhase::WaitCase,
+            7 => JobPhase::Replace { pass: self.phase_step.load(Ordering::Relaxed) },
             0 => JobPhase::Nets,
             1 => JobPhase::Cleanup,
             2 => JobPhase::Relax { step: self.phase_step.load(Ordering::Relaxed) },
@@ -562,7 +578,7 @@ mod tests {
         // Every phase reads back as it was set: each is stored under its own number.
         let phases = Progress::new();
         for phase in [
-            JobPhase::WaitCase, JobPhase::Nets, JobPhase::Cleanup, JobPhase::Relax { step: 3 }, JobPhase::Seed { round: 2 },
+            JobPhase::Replace { pass: 2 }, JobPhase::WaitCase, JobPhase::Nets, JobPhase::Cleanup, JobPhase::Relax { step: 3 }, JobPhase::Seed { round: 2 },
             JobPhase::Match { group: 1, of: 4, first: BlockId(5) },
             JobPhase::Compare { seated: CompareStep::Group(1), plain: CompareStep::Round(2), of: 4 },
         ] {

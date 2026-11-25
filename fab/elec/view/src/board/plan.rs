@@ -3,6 +3,7 @@
 use fab_elec_board::text::{arrange_references, LabelBlocker, LABEL_NEAR};
 use fab_elec_board::{Anchor, Area, Board, BoardOp, Field, Flash, Item, Origin, Placed, Tent, Via, ViaKind, Zone, ZoneSettings};
 use fab_elec_circuit::NetKind;
+use fab_elec_board::placement::PlacementIndex;
 use fab_elec_core::{Angle, BBox, BoardId, CompId, ItemId, LayerId, LayerSet, NetId, Nm, PolySet, Side, P};
 use fab_elec_design::{Design, DesignOp, PartRef, Place, Resolved};
 use std::collections::{HashMap, HashSet};
@@ -444,6 +445,22 @@ impl Arrangement {
     }
 }
 
+/// What the strip's Place asks the placer for (`ViewAction::Place`): the `selected` parts, placed
+/// again; with none selected an empty list, the parts the board does not place yet and those
+/// outside its outline (the job's own scope rule). `Err` is the chip text when nothing is selected
+/// and every part stands on the board inside its outline.
+/// Cost: O(parts), plus one placement index of the board when nothing is selected.
+pub fn place_scope(design: &Design, unit: BoardId, selected: &[CompId]) -> Result<Vec<CompId>, String> {
+    if !selected.is_empty() {
+        return Ok(selected.to_vec());
+    }
+    let board = design.unit(unit).and_then(|u| u.board.as_deref()).ok_or_else(|| "no board here".to_owned())?;
+    if !super::tray::unplaced(design, unit).is_empty() || !PlacementIndex::new(board, None).outside_outline().is_empty() {
+        return Ok(Vec::new());
+    }
+    Err("every part is on the board: select parts to place them again".to_owned())
+}
+
 /// The gap between parts placed side by side, and below the board.
 const PLACE_GAP: Nm = 2_000_000;
 
@@ -614,6 +631,30 @@ mod tests {
     use super::*;
     use fab_elec_core::{BBox, BlockId, FeatureRef, PolySet, SolverId, P};
     use std::sync::Arc;
+
+    /// Why: the strip's Place places the selection again; with nothing selected it places what is
+    /// not on the board (the tray, a part outside the outline), and with every part on the board
+    /// it says so instead of starting a job that has nothing to do.
+    #[test]
+    fn place_scope_names_the_selection_or_what_is_off_the_board() {
+        let mut design = fab_elec_fixtures::ledctl();
+        let unit = design.units[0].id;
+        // A resistor: an edge part (a connector) may overhang the outline.
+        let at = design.units[0].board.as_ref().expect("fixture setup: ledctl has a board").placed.iter()
+            .position(|p| p.path == "lamps[0].r").expect("fixture setup: a lamp resistor is placed");
+        let first = design.units[0].board.as_ref().expect("the board").placed[at].clone();
+        assert_eq!(place_scope(&design, unit, &[first.comp]), Ok(vec![first.comp]), "a selection is placed again by name");
+        assert!(place_scope(&design, unit, &[]).is_err(), "with every part on the board inside its outline, Place says so");
+        let board = Arc::make_mut(design.units[0].board.as_mut().expect("fixture setup: ledctl has a board"));
+        let outline = board.outline_bbox();
+        board.placed[at].at = P::new(outline.max.x + 20_000_000, outline.max.y + 20_000_000);
+        board.reindex();
+        assert_eq!(place_scope(&design, unit, &[]), Ok(vec![]), "a part outside the outline gives Place work with nothing selected");
+        let board = Arc::make_mut(design.units[0].board.as_mut().expect("the board"));
+        board.placed.remove(at);
+        board.reindex();
+        assert_eq!(place_scope(&design, unit, &[]), Ok(vec![]), "a part in the tray gives Place work with nothing selected");
+    }
 
     /// What an edit moves disturbs the labels round where it lands, as the items it names do (E6
     /// S7): a via moved onto another part's reference label, as a drag's answer pushes or carries

@@ -325,6 +325,9 @@ script_mod! {
                                 }
                             }
                             mod.widgets.FabToolSep{ width: Fill margin: Inset{top: 3 bottom: 3} }
+                            FabTip{ place: TipPlace.Right text: "Place: the placer puts the selected parts on again where their nets pull them; with none selected, the parts not on the board yet. Stop or Discard on the route line."
+                                a_place := StripAct{ a11y: {label: "Place parts"} draw_icon +: { svg: crate_resource("self://resources/icons/place_parts.svg") } }
+                            }
                             FabTip{ place: TipPlace.Right text: "Move selected parts to legal spots. With no parts selected, tidy the whole board."
                                 a_tidy := StripAct{ a11y: {label: "Tidy: move parts to legal spots"} draw_icon +: { svg: crate_resource("self://resources/icons/place_plate.svg") } }
                             }

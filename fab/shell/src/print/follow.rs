@@ -126,6 +126,7 @@ pub struct Follow {
     pub job: Option<PrinterJob>,
     /// Whose last saved job Monitor shows when the reporting printer is idle.
     pub reporting_printer: Option<PrinterChoice>,
+    reporting_snapshot: Option<Arc<fab_printer_link::Snapshot>>,
     /// A report from this printer alone can settle a legacy job by absence.
     sole_real: Option<PrinterChoice>,
     /// The saved job identified by the printer's terminal report.
@@ -143,7 +144,7 @@ pub struct Follow {
 
 impl Default for Follow {
     fn default() -> Self {
-        Follow { on: true, head_moves: false, monitor: false, jobs: Vec::new(), jobs_read: false, picked: None, confirm_start: None, unsaved: Vec::new(), closed: false, job: None, reporting_printer: None, sole_real: None, terminal_job: None, live: 0.0, hidden_play: Playback::default(), heard: None, stats: None }
+        Follow { on: true, head_moves: false, monitor: false, jobs: Vec::new(), jobs_read: false, picked: None, confirm_start: None, unsaved: Vec::new(), closed: false, job: None, reporting_printer: None, reporting_snapshot: None, sole_real: None, terminal_job: None, live: 0.0, hidden_play: Playback::default(), heard: None, stats: None }
     }
 }
 
@@ -182,7 +183,7 @@ fn job_of_report(f: &Follow, printer: &PrinterChoice, p: &fab_printer_link::Snap
         let mut legacy = None;
         for (i, j) in f.jobs.iter().enumerate() {
             let eligible = if sent { j.state == JobState::Sent } else { j.state.ended() };
-            if !eligible || !j.meta.for_printer(printer) { continue; }
+            if !eligible || !j.meta.for_report(printer, p) { continue; }
             if j.meta.printer.is_some() {
                 if fits(j) { return Some(i); }
             } else if legacy.is_none() && matches_legacy_job(&j.meta, p) {
@@ -195,6 +196,10 @@ fn job_of_report(f: &Follow, printer: &PrinterChoice, p: &fab_printer_link::Snap
 }
 
 impl Follow {
+    fn reporting_link(&self) -> Option<(&PrinterChoice, &fab_printer_link::Snapshot)> {
+        self.reporting_printer.as_ref().zip(self.reporting_snapshot.as_deref())
+    }
+
     pub fn job_of(&self, id: &str) -> Option<&CommittedJob> {
         self.jobs.iter().find(|j| j.meta.id == id)
     }
@@ -213,7 +218,7 @@ impl Follow {
             Some(job) => job.id.as_deref().and_then(|id| self.job_of(id)),
             None if self.closed => None,
             None => self.terminal_job.as_deref().and_then(|id| self.job_of(id)).or_else(|| self.jobs.iter().find(|j| j.state != JobState::Queued
-                && self.reporting_printer.as_ref().is_none_or(|printer| j.meta.printer.is_some() && j.meta.for_printer(printer)))),
+                && self.reporting_link().is_none_or(|(printer, p)| j.meta.printer.is_some() && j.meta.for_report(printer, p)))),
         }
     }
 
@@ -344,7 +349,7 @@ fn end_jobs(state: &mut PrintState, p: &fab_printer_link::Snapshot, matched: Opt
     if let Some(tracked) = tracker {
         // The link's tracker carries Fab's own name for the job, in every family.
         terminal_job = state.follow.jobs.iter().position(|j| j.link_send == p.job_sends
-            && j.meta.for_printer(printer) && same_name(&j.meta.name, &tracked.name, false)
+            && j.meta.for_report(printer, p) && same_name(&j.meta.name, &tracked.name, false)
             && (j.meta.printer.is_some() || matches_legacy_job(&j.meta, p)));
         if let Some(i) = terminal_job.filter(|&i| state.follow.jobs[i].state == JobState::Sent) {
             let ended = match &tracked.stage {
@@ -362,7 +367,7 @@ fn end_jobs(state: &mut PrintState, p: &fab_printer_link::Snapshot, matched: Opt
     let running = matched.filter(|_| s.busy());
     for i in 0..state.follow.jobs.len() {
         let job = &state.follow.jobs[i];
-        if job.state != JobState::Sent || !job.restored || running == Some(i) || !job.meta.for_printer(printer) {
+        if job.state != JobState::Sent || !job.restored || running == Some(i) || !job.meta.for_report(printer, p) {
             continue;
         }
         // A terminal tracker from this link can identify a newer send of the very same file.
@@ -412,7 +417,7 @@ fn match_line(prev: Option<&PrinterJob>, f: &Follow) -> Option<String> {
         (_, why) => {
             let named: Vec<String> = f.jobs.iter().filter(|j| {
                 (j.meta.printer.is_some() || job.id.as_ref() == Some(&j.meta.id))
-                    && f.reporting_printer.as_ref().is_some_and(|printer| j.meta.for_printer(printer))
+                    && f.reporting_link().is_some_and(|(printer, p)| j.meta.for_report(printer, p))
                     && job.name.as_deref().is_some_and(|n| same_name(&j.meta.name, n, false) || same_name(&j.meta.name, n, true))
             }).map(|j| format!("{} layers {}", j.meta.layers, j.state.label())).collect();
             format!("{on}: no slice: {}; saved under that name: [{}]", why.as_deref().unwrap_or("-"), named.join(", "))
@@ -442,6 +447,7 @@ pub fn printer_changed(state: &mut PrintState, now: f64) -> bool {
     if state.follow.reporting_printer.as_ref() != reporting {
         state.follow.reporting_printer = reporting.cloned();
     }
+    state.follow.reporting_snapshot.clone_from(&state.printer);
     let prev = state.follow.job.take();
     if let Some(report) = state.printer.as_ref().map(|p| Arc::as_ptr(&p.state) as usize) {
         if state.follow.heard.is_none_or(|(last, _)| last != report) {
@@ -612,7 +618,7 @@ pub(crate) mod tests {
             part_layers: Vec::new(),
             chunks: Vec::new(),
             layers, total: 10.0 + count as f64 * 10.0, grown: None,
-            bounds: [[0.0; 3], [10.0, 0.0, 0.8]], speed_range: [100.0, 100.0], filament_colors: vec![[1.0; 4]],
+            bounds: [[0.0; 3], [10.0, 0.0, 0.8]], speed_range: [100.0, 100.0], colours: super::super::ToolColours { material: vec![[1.0; 4]], model: vec![[1.0; 4]], ..Default::default() },
             roles: Vec::new(), changes: Vec::new(), timeline: Arc::new(Still), summary: Vec::new(), pauses: Vec::new(), melts: Vec::new(), modes: Vec::new(), max_z_rate: 0.0, nonplanar: None,
             ghosts: RetainedInstances::new(PREVIEW_SLOTS, Vec::<f32>::new().into()).unwrap(), filament_use: Vec::new(), purges: 0, purge_seconds: 0.0, prepare_seconds: 10.0, id: 7, part_offsets: Arc::from([]), part_objects: Arc::from([]), tools: Vec::new(),
         })
@@ -631,6 +637,39 @@ pub(crate) mod tests {
         state.links.picked = PrinterChoice::Real("Sim".into());
         state.printer = Some(Arc::new(Snapshot { name: "Sim".into(), status: ConnectionStatus::Connected, state: Arc::new(s), ..Default::default() }));
         printer_changed(state, now)
+    }
+
+    #[test]
+    fn only_the_confirmed_link_can_match_or_end_a_job() {
+        let mut state = PrintState::default();
+        state.links.picked = PrinterChoice::Real("bench".into());
+        let meta = jobs::JobMeta { id: "real".into(), name: "cube".into(), printer: state.links.picked.id(), serial_suffix: Some("0001".into()), layers: 4, ..Default::default() };
+        state.follow.jobs.push(CommittedJob::restored(meta, jobs::SavedState { state: JobState::Sent, ..Default::default() }, 0.0, 0.0));
+        let report = |state: &mut PrintState, virtual_printer, serial: Option<&str>, gcode: &str| {
+            let status = fab_printer_link::model::PrinterState {
+                gcode_state: Some(gcode.into()), job_name: Some("cube".into()), total_layers: Some(4), ..Default::default()
+            };
+            state.printer = Some(Arc::new(Snapshot { virtual_printer, serial_suffix: serial.map(str::to_string), state: Arc::new(status), ..Default::default() }));
+            printer_changed(state, 1.0);
+        };
+        for gcode in ["IDLE", "FINISH", "RUNNING"] {
+            report(&mut state, true, Some("0001"), gcode);
+            assert_eq!(state.follow.jobs[0].state, JobState::Sent, "a twin's {gcode} leaves the real job running");
+            assert!(state.follow.shown().is_none(), "a twin's {gcode} cannot show the real job");
+        }
+        assert!(match_line(None, &state.follow).unwrap().ends_with("saved under that name: []"), "the twin's diagnostics exclude the real job");
+        for gcode in ["IDLE", "FINISH", "RUNNING"] {
+            report(&mut state, false, Some("0002"), gcode);
+            assert_eq!(state.follow.jobs[0].state, JobState::Sent, "a replacement machine's {gcode} leaves the original job running");
+            assert!(state.follow.shown().is_none(), "a replacement machine's {gcode} cannot show the original job");
+        }
+        assert!(match_line(None, &state.follow).unwrap().ends_with("saved under that name: []"), "the replacement's diagnostics exclude the original job");
+        for suffix in [None, Some("0001")] {
+            report(&mut state, false, suffix, "RUNNING");
+            assert_eq!(state.follow.job.as_ref().unwrap().id.as_deref(), Some("real"), "compatible printer suffix {suffix:?}");
+        }
+        report(&mut state, false, Some("0001"), "FINISH");
+        assert_eq!(state.follow.jobs[0].state, JobState::Finished, "the real printer finishes its own job");
     }
 
     #[test]

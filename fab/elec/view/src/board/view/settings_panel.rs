@@ -14,25 +14,26 @@ const FINISHES: &[(Finish, &str)] = &[
 ];
 
 #[derive(Clone, Copy, PartialEq)]
-enum Setting { Thickness, Finish, Mask, Silk, Track, Clearance, Drill, Annular }
+enum Setting { Factory, Thickness, Finish, Mask, Silk, Track, Clearance, Drill, Annular }
 
 use Setting::*;
-const FIELDS: [Setting; 8] = [Thickness, Setting::Finish, Mask, Silk, Track, Clearance, Drill, Annular];
+const FIELDS: [Setting; 9] = [Factory, Thickness, Setting::Finish, Mask, Silk, Track, Clearance, Drill, Annular];
 
 impl Setting {
     fn key(self) -> &'static str {
-        match self { Thickness => "thickness", Setting::Finish => "finish", Mask => "mask", Silk => "silk",
+        match self { Factory => "factory", Thickness => "thickness", Setting::Finish => "finish", Mask => "mask", Silk => "silk",
             Track => "track", Clearance => "clearance", Drill => "drill", Annular => "annular" }
     }
 
     fn rule(self) -> bool { matches!(self, Track | Clearance | Drill | Annular) }
 
-    fn value(self, board: &Board) -> String {
+    fn value(self, board: &Board, factory: Option<&str>) -> String {
         let stack = &board.stackup;
         let base = &board.rules.base;
         let mm = |v: Option<Nm>| v.map(|nm| to_mm(nm).to_string()).unwrap_or_default();
         let colour = |v: u32| if v & 255 == 255 { format!("#{:06x}", v >> 8) } else { format!("#{v:08x}") };
         match self {
+            Factory => factory.unwrap_or_default().into(),
             Thickness => mm(Some(stack.thickness)),
             Setting::Finish => FINISHES.iter().find(|(f, _)| *f == stack.finish).unwrap().1.into(),
             Mask => colour(stack.mask_color), Silk => colour(stack.silk_color),
@@ -52,8 +53,8 @@ struct Field {
 }
 
 impl Field {
-    fn sync(&mut self, setting: Setting, board: &Board) {
-        let value = setting.value(board);
+    fn sync(&mut self, setting: Setting, board: &Board, factory: Option<&str>) {
+        let value = setting.value(board, factory);
         if self.committed != value {
             self.committed = value;
             self.refusal = None;
@@ -75,8 +76,8 @@ impl Field {
         if text.trim() == self.displayed() { return None; }
         let tag = next_tag();
         self.pending = Some((tag, text.clone()));
-        Some(BoardEditPress { tag, action: if setting.rule() { "elec.rules.set" } else { "elec.stackup.set" },
-            args: vec![("board".into(), board.into()), (setting.key().into(), text)] })
+        Some(BoardEditPress { tag, action: match setting { Factory => "elec.factory.set", s if s.rule() => "elec.rules.set", _ => "elec.stackup.set" },
+            args: vec![("board".into(), board.into()), ((if setting == Factory { "profile" } else { setting.key() }).into(), text)] })
     }
 
     fn finish(&mut self, done: &BoardEditDone) -> bool {
@@ -93,6 +94,7 @@ pub(super) struct SettingsPanel {
     fields: [Field; FIELDS.len()],
     board: Option<Arc<Board>>,
     factory: Option<String>,
+    profiles: Option<Arc<Vec<fab_elec_cam::profile_doc::ProfileDef>>>,
 }
 
 impl SettingsPanel {
@@ -100,7 +102,11 @@ impl SettingsPanel {
         let field = &self.fields[setting as usize];
         let row = setting.row(cx, panel);
         let value = field.displayed();
-        if setting == Setting::Finish {
+        if setting == Factory {
+            let profiles = self.profiles.as_deref().map(Vec::as_slice).unwrap_or_default();
+            let index = profiles.iter().position(|p| p.name == value).unwrap_or(profiles.len());
+            row.drop_down(cx, ids!(picker)).set_selected_item(cx, index);
+        } else if setting == Setting::Finish {
             let picker = row.drop_down(cx, ids!(picker));
             if let Some(i) = FINISHES.iter().position(|(_, name)| *name == value) { picker.set_selected_item(cx, i); }
         } else {
@@ -120,28 +126,45 @@ impl SettingsPanel {
         if first {
             Setting::Finish.row(cx, panel).drop_down(cx, ids!(picker)).set_labels(cx, FINISHES.iter().map(|(_, name)| name.to_string()).collect());
         }
-        if self.board.as_ref().is_none_or(|old| !Arc::ptr_eq(old, board)) {
-            for setting in FIELDS {
-                self.fields[setting as usize].sync(setting, board);
-                self.write(cx, panel, setting);
-            }
-            self.board = Some(board.clone());
-        }
-        if first || self.factory.as_deref() != factory {
+        let board_changed = self.board.as_ref().is_none_or(|old| !Arc::ptr_eq(old, board));
+        let profiles = cx.get_global_ref::<crate::ElecLive>().map(|live| &live.snap.profiles);
+        let factory_changed = first || self.factory.as_deref() != factory || self.profiles.as_ref().map(Arc::as_ptr) != profiles.map(Arc::as_ptr);
+        if !board_changed && !factory_changed { return; }
+        if factory_changed {
+            self.profiles = profiles.cloned();
             self.factory = factory.map(String::from);
-            // The app gives the engine these same named factory profiles.
-            let caps = factory.and_then(|name| fab_elec_cam::builtin_factories().remove(name));
-            for setting in [Track, Clearance, Drill, Annular] {
-                let limit = setting.row(cx, panel).widget(cx, ids!(limit));
-                if let Some(c) = &caps {
-                    let nm = match setting { Track => c.min_track, Clearance => c.min_clearance, Drill => c.min_drill,
-                        Annular => c.min_annular, _ => unreachable!() };
-                    let value = to_mm(nm);
-                    let text = if nm % 10_000 == 0 { format!("{value:.2}") } else { value.to_string() };
-                    limit.set_text(cx, &format!("factory {text} mm"));
-                }
-                limit.set_visible(cx, caps.is_some());
+            let defs = self.profiles.as_deref().map(Vec::as_slice).unwrap_or_default();
+            let mut labels: Vec<_> = defs.iter().map(|p| match &p.tier {
+                Some(tier) => format!("{} ({tier})", p.name), None => p.name.clone(),
+            }).collect();
+            if !defs.iter().any(|p| Some(p.name.as_str()) == factory) {
+                labels.push(factory.unwrap_or("No factory").to_string());
             }
+            Factory.row(cx, panel).drop_down(cx, ids!(picker)).set_labels(cx, labels);
+        }
+        self.board = Some(board.clone());
+        for setting in FIELDS {
+            self.fields[setting as usize].sync(setting, board, factory);
+            self.write(cx, panel, setting);
+        }
+        let caps = factory.and_then(|name| self.profiles.as_ref()?.iter().find(|p| p.name == name)).map(|p| &p.caps);
+        let base = &board.rules.base;
+        for setting in [Track, Clearance, Drill, Annular] {
+            let row = setting.row(cx, panel);
+            let limit = row.widget(cx, ids!(limit));
+            let warning = row.widget(cx, ids!(raised));
+            let values = caps.map(|c| match setting {
+                Track => (base.track, c.min_track), Clearance => (base.clearance, c.min_clearance),
+                Drill => (base.drill, c.min_drill), Annular => (base.annular, c.min_annular), _ => unreachable!(),
+            });
+            let raised = values.is_some_and(|(v, floor)| v.is_some_and(|nm| nm < floor));
+            if let Some((_, floor)) = values {
+                let mm = fab_elec_cam::caps::limit_text(floor);
+                if raised { warning.set_text(cx, &format!("checks use {mm} (factory)")); }
+                else { limit.set_text(cx, &format!("factory {mm}")); }
+            }
+            warning.set_visible(cx, raised);
+            limit.set_visible(cx, caps.is_some() && !raised);
         }
     }
 
@@ -199,13 +222,22 @@ impl BoardPane {
         if matches!(event, Event::Signal) {
             if let Some(board) = &unit.board { self.st.settings.sync(cx, &self.settings, board, unit.factory.as_deref()); }
         }
-        let menu_had_pointer = cx.sweep_lock_area() == Some(Setting::Finish.row(cx, &self.settings).widget(cx, ids!(picker)).area());
+        let menu_had_pointer = [Factory, Setting::Finish].iter().any(|s| cx.sweep_lock_area() == Some(s.row(cx, &self.settings).widget(cx, ids!(picker)).area()));
         let local = cx.capture_actions(|cx| self.settings.handle_event(cx, event, scope));
         // Assistive edits send their widget actions directly through the window.
         let mut apply = |actions: &Actions| {
             for setting in FIELDS {
                 let row = setting.row(cx, &self.settings);
                 let field = &mut self.st.settings.fields[setting as usize];
+                if setting == Factory {
+                    if let Some(index) = row.drop_down(cx, ids!(picker)).changed(actions) {
+                        if let Some(profile) = self.st.settings.profiles.as_ref().and_then(|p| p.get(index)) {
+                            field.change(profile.name.clone());
+                            self.st.settings.commit(cx, &self.settings, setting, &unit.name);
+                        }
+                    }
+                    continue;
+                }
                 if setting == Setting::Finish {
                     if let Some(i) = row.drop_down(cx, ids!(picker)).changed(actions) {
                         field.change(FINISHES[i].1.into());

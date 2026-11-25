@@ -76,10 +76,10 @@ impl DocKind {
     }
 
     /// Whether typed text of this kind brings the design up to date by an evaluation. Firmware and
-    /// requirements are never evaluated into the design; typed system text stays text-only until the
-    /// system lowering reads it (G1).
+    /// requirements are separate from design evaluation. Profiles are never evaluated into the design:
+    /// the cam reader reads them into the engine's profile set. System text stays text-only here.
     pub fn edit_reevaluates(self) -> bool {
-        !matches!(self, DocKind::System | DocKind::Firmware | DocKind::Requirements)
+        !matches!(self, DocKind::System | DocKind::Firmware | DocKind::Requirements | DocKind::Profile)
     }
 
     /// The file name suffix of the kind (`.ckt.splash`).

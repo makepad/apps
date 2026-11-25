@@ -72,7 +72,7 @@ fn evaluate(path: &Path) -> Result<(Engine, AppFacts), String> {
         if let Some(why) = docs.as_ref().and_then(document_error) {
             return Err(why);
         }
-        let mut engine = Engine::new(design, Arc::new(fab_elec_cam::builtin_factories()),
+        let mut engine = Engine::new(design, Arc::default(),
             Arc::default(), Arc::default(), "headless".into()).with_app_tools().with_mesh_keys(keys).with_library_keys(library);
         if let Some(docs) = docs {
             engine = engine.with_docs(docs);
@@ -145,6 +145,10 @@ struct Output<'a> {
 
 impl Output<'_> {
     fn export(&mut self, snap: &DesignSnapshot, folder: &Path, board: Option<&str>) -> io::Result<u8> {
+        if snap.profile_diags.iter().any(|d| d.severity == Severity::Error) {
+            self.stage("export", "error", "invalid factory profile document", vec![])?;
+            return Ok(2);
+        }
         let unit = match fab_elec_host::edit_actions::board_unit(&snap.design, "--board", board) {
             Ok(unit) => unit,
             Err(diag) => {
@@ -241,6 +245,10 @@ impl Output<'_> {
     }
 
     fn check(&mut self, snap: &DesignSnapshot) -> io::Result<u8> {
+        if snap.profile_diags.iter().any(|d| d.severity == Severity::Error) {
+            self.stage("check", "error", "invalid factory profile document", vec![])?;
+            return Ok(2);
+        }
         if snap.docs.is_none() {
             self.stage("check", "not_applicable", "not applicable", vec![("findings", Value::Arr(vec![]))])?;
             return Ok(0);
@@ -321,6 +329,9 @@ fn run(args: Vec<OsString>, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
             }
             Ok((engine, app)) => {
                 let snap = engine.snapshot();
+                for message in crate::elec_host::profile_mistakes(&snap) {
+                    writeln!(out.stderr, "{message}")?;
+                }
                 let units = snap.design.units.len();
                 let noun = if units == 1 { "unit" } else { "units" };
                 out.stage("evaluate", "passed", &format!("ok ({units} electronics {noun})"), vec![("units", Value::Int(units as i64))])?;
@@ -427,7 +438,7 @@ mod tests {
         let fills = elec_export::committed_fills(snap, unit.id);
         assert!(!fills.is_empty(), "the ledctl export must include its settled pours");
         let last = elec_export::LastExport { unit: unit.id, profile: fab_elec_cam::PROFILES[0].into(), folder: folder.clone() };
-        let disk = elec_export::validate(&snap.design, &fills, &last).unwrap();
+        let disk = elec_export::validate(snap, &last).unwrap();
         assert!(disk.validation.ok(), "{:?}", disk.validation.failures().collect::<Vec<_>>());
 
         fs::write(folder.join("README.txt"), "keep this version").unwrap();
@@ -484,6 +495,41 @@ mod tests {
         assert!(!invalid.join("daughter-A.zip").exists());
         fs::remove_file(circuit).unwrap();
         fs::remove_file(pcb).unwrap();
+
+        let house = docs.join("pilot.export.splash");
+        let layout = docs.join("ledctl.pcb.splash");
+        let original = fs::read_to_string(&layout).unwrap();
+        fs::write(&house, r#"profile("Pilot", { format: "JLCPCB 2-layer" layers: [2]
+            track: 0.15mm clearance: 0.15mm drill: 0.3mm annular: 0.13mm via_in_pad: false
+            board_min: [5mm 5mm] board_max: [400mm 500mm] thickness: [1.6mm] thickness_tol: 5% })"#).unwrap();
+        fs::write(&layout, format!("{original}\nfactory(\"Pilot\")\n")).unwrap();
+        let pilot = scratch.join("pilot");
+        let (code, stdout, stderr) = command(project, &["--export", pilot.to_str().unwrap(), "--json"]);
+        assert_eq!(code, 0, "{stdout}\n{stderr}");
+        assert_eq!(json_lines(&stdout)[1].get("profile"), Some(&s("Pilot")));
+        assert!(fs::read_to_string(pilot.join("README.txt")).unwrap().contains("Pilot"));
+        assert!(fs::read_to_string(pilot.join("ledctl-bom.csv")).unwrap().lines().next().unwrap().contains("LCSC Part #"));
+        fs::write(&layout, format!("{original}\nfactory(\"Pilot\")\nrules({{track: 0.10mm}})\n")).unwrap();
+        let (code, stdout, stderr) = command(project, &["--check", "--json"]);
+        assert_eq!(code, 1, "{stdout} {stderr}");
+        let stages = json_lines(&stdout);
+        let check = &stages[1];
+        let warnings: Vec<_> = check.get("findings").unwrap().as_arr().unwrap().iter()
+            .filter(|v| v.get("severity").and_then(Value::as_str) == Some("warning")).collect();
+        assert_eq!(check.get("warnings").and_then(Value::as_u64), Some(warnings.len() as u64));
+        assert_eq!(warnings.iter().filter(|v| v.get("rule").and_then(Value::as_str) == Some("factory:Pilot:track")).count(), 1);
+
+        fs::write(&house, "// Missing capabilities\nprofile(\"Pilot\", {})").unwrap();
+        let invalid_profile = scratch.join("invalid-profile");
+        for flags in [vec!["--check", "--json"], vec!["--export", invalid_profile.to_str().unwrap(), "--json"]] {
+            let (code, stdout, stderr) = command(project, &flags);
+            assert_eq!(code, 2, "{stdout} {stderr}");
+            assert_eq!(json_lines(&stdout)[1].get("status"), Some(&s("error")));
+            assert!(stderr.contains("pilot.export.splash:2:"), "{stderr}");
+        }
+        assert!(!invalid_profile.exists());
+        fs::write(layout, original).unwrap();
+        fs::remove_file(house).unwrap();
     }
 
     #[test]

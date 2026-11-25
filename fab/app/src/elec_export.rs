@@ -9,6 +9,7 @@
 
 use fab_ai::out;
 use fab_elec_board::ZoneFill;
+use fab_elec_cam::profile_doc::{lookup, ProfileDef};
 use fab_elec_cam::tables::{fill_generic_tables, PlacementRules};
 use fab_elec_cam::{Check, OutFile, ResolvedProfile, Validation};
 use fab_elec_core::BoardId;
@@ -65,6 +66,7 @@ pub struct ExportJob {
     fills: Arc<Vec<ZoneFill>>,
     unit: BoardId,
     profile: String,
+    profiles: Arc<Vec<ProfileDef>>,
     folder: Folder,
 }
 
@@ -76,7 +78,7 @@ pub fn committed_fills(snap: &DesignSnapshot, unit: BoardId) -> Arc<Vec<ZoneFill
 impl ExportJob {
     pub fn from_snapshot(snap: &DesignSnapshot, unit: &Unit, profile: Option<&str>, folder: Folder) -> Self {
         let profile = profile.or(unit.factory.as_deref()).unwrap_or(fab_elec_cam::PROFILES[0]);
-        Self { design: snap.design.clone(), fills: committed_fills(snap, unit.id), unit: unit.id, profile: profile.into(), folder }
+        Self { design: snap.design.clone(), fills: committed_fills(snap, unit.id), unit: unit.id, profile: profile.into(), profiles: snap.profiles.clone(), folder }
     }
 }
 
@@ -110,12 +112,12 @@ fn write_new_or_empty(dir: &Path, files: &[&OutFile]) -> io::Result<()> {
 }
 
 /// The profile `name` for the unit `unit_name`, its tables filled from the board. O(parts).
-fn profile_for(design: &Design, unit: BoardId, name: &str) -> Result<ResolvedProfile, String> {
+fn profile_for(design: &Design, unit: BoardId, name: &str, profiles: &[ProfileDef]) -> Result<ResolvedProfile, String> {
     let unit = design.unit(unit).ok_or("the board is gone")?;
     let board = unit.board.as_ref().ok_or("the unit has no board")?;
-    let mut profile = ResolvedProfile::builtin(name, &file_name(&unit.name), REV)
-        .ok_or_else(|| format!("profile: no factory profile {name}; the built-in ones are {}", fab_elec_cam::PROFILES.join(", ")))?;
-    let rules = if profile.name == fab_elec_cam::PROFILES[1] { PlacementRules::jlc() } else { PlacementRules::default() };
+    let def = lookup(profiles, name).map_err(|why| format!("profile: {why}"))?;
+    let mut profile = ResolvedProfile::from_definition(def, &file_name(&unit.name), REV);
+    let rules = if def.format == fab_elec_cam::PROFILES[1] { PlacementRules::jlc() } else { PlacementRules::default() };
     fill_generic_tables(&mut profile, board, &unit.circuit, &rules);
     Ok(profile)
 }
@@ -149,7 +151,7 @@ fn verdict(failures: &[&Check]) -> Option<String> {
 pub fn export(job: ExportJob) -> Result<Exported, String> {
     let unit = job.design.unit(job.unit).ok_or("the board is gone")?;
     let board = unit.board.as_ref().ok_or("the unit has no board")?;
-    let profile = profile_for(&job.design, job.unit, &job.profile)?;
+    let profile = profile_for(&job.design, job.unit, &job.profile, &job.profiles)?;
     let made = fab_elec_cam::export(board, &unit.circuit, &job.fills, &profile).map_err(|e| format!("the files could not be plotted: {e}"))?;
     let written: Vec<&OutFile> = made.files.iter().chain(made.zip.iter()).collect();
     let dir = match job.folder {
@@ -186,10 +188,12 @@ pub fn export(job: ExportJob) -> Result<Exported, String> {
 
 /// Read the profile's files back from `last.folder` and check them against the board as it is
 /// now. On the pool. A file the folder lacks is a failed check, as the validator reports it.
-pub fn validate(design: &Design, fills: &[ZoneFill], last: &LastExport) -> Result<Exported, String> {
+pub fn validate(snap: &DesignSnapshot, last: &LastExport) -> Result<Exported, String> {
+    let design = &snap.design;
+    let fills = committed_fills(snap, last.unit);
     let unit = design.unit(last.unit).ok_or("the board is gone")?;
     let board = unit.board.as_ref().ok_or("the unit has no board")?;
-    let profile = profile_for(design, last.unit, &last.profile)?;
+    let profile = profile_for(design, last.unit, &last.profile, &snap.profiles)?;
     let entries = std::fs::read_dir(&last.folder).map_err(|e| format!("folder: {}: {e}", last.folder.display()))?;
     let mut files = Vec::new();
     for entry in entries.flatten() {
@@ -199,7 +203,7 @@ pub fn validate(design: &Design, fills: &[ZoneFill], last: &LastExport) -> Resul
             files.push(OutFile { name, bytes });
         }
     }
-    let validation = fab_elec_cam::validate_export(board, &unit.circuit, fills, &profile, &files);
+    let validation = fab_elec_cam::validate_export(board, &unit.circuit, &fills, &profile, &files);
     let failures: Vec<&Check> = validation.failures().collect();
     let folder = last.folder.display().to_string();
     let answer = out::text(&out::obj(vec![

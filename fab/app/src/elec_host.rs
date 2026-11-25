@@ -1246,6 +1246,14 @@ fn has_requirements(snap: &DesignSnapshot) -> bool {
     snap.docs.as_ref().is_some_and(|docs| docs.texts.iter().any(|text| DocKind::of_name(&text.name) == Some(DocKind::Requirements)))
 }
 
+/// The factory document's reader errors, shown with the same source lines as requirement errors.
+pub(super) fn profile_mistakes(snap: &DesignSnapshot) -> impl Iterator<Item = String> + '_ {
+    snap.profile_diags.iter().filter_map(|diag| {
+        let (name, line) = fab_elec_host::req_actions::located(snap.docs.as_ref()?, &diag.sel);
+        Some(format!("{name}:{line}: {}", diag.message))
+    })
+}
+
 /// The findings the Checks pane shows (not those waiting for a pour's refill), by stable id,
 /// sorted. O(findings log findings).
 fn shown_findings(snap: &fab_elec_view::DesignSnapshot) -> Vec<u64> {
@@ -1518,9 +1526,8 @@ impl ElecHost {
                     scene_tx.send(FromEngine::Scene { seq: 0, scene, committed: true });
                 }
             }
-            // The built-in fabrication profiles a board's `factory("..")` line names (its DRC limits).
             let fill_tx = tx.clone();
-            let engine = Engine::new_held(design, Arc::new(fab_elec_cam::builtin_factories()), steps, logged, "demo".into())
+            let engine = Engine::new_held(design, Arc::default(), steps, logged, "demo".into())
                 .with_app_tools()
                 .with_fill_wait_notice(move |notice| fill_tx.send(FromEngine::FillWait(notice)))
                 .with_mesh_keys(keys)
@@ -2833,7 +2840,7 @@ impl ElecHost {
     /// O(requirements text + units x parts + findings), on the pool.
     fn judge_requirements(&mut self, cx: &mut Cx, snap: &Arc<DesignSnapshot>) {
         let (seq, checks) = (commit_seq(snap), fab_elec_host::edit_actions::checks_current(snap));
-        if !has_requirements(snap) {
+        if !has_requirements(snap) && snap.profile_diags.is_empty() {
             if let Some(task) = self.req_task.take() {
                 task.cancel();
             }
@@ -2853,7 +2860,10 @@ impl ElecHost {
         match cx.task_pool().submit_named(Class::Interactive, "elec requirements", move || {
             use fab_elec_host::req_actions::{app_facts, shown};
             let docs = snap.docs.clone().unwrap_or_default();
-            let judged = shown(&docs, &app_facts(&snap, &app));
+            let mut judged = shown(&docs, &app_facts(&snap, &app));
+            if !snap.profile_diags.is_empty() {
+                judged.get_or_insert_with(Default::default).mistakes.extend(profile_mistakes(&snap));
+            }
             if makepad_widgets::makepad_platform::thread::checkpoint().is_ok() {
                 let _ = tx.send(ReqJudged { seq, checks, shown: judged.map(Arc::new) });
             }
@@ -3599,8 +3609,7 @@ impl ElecHost {
                     None => return self.export_failed(held.call, "folder: nothing was exported since the plate opened; name the folder".into()),
                 },
             };
-            let fills = elec_export::committed_fills(&snap, last.unit);
-            Box::new(move || elec_export::validate(&design, &fills, &last))
+            Box::new(move || elec_export::validate(&snap, &last))
         };
         let (tx, rx) = to_ui_oneshot();
         match cx.task_pool().submit_named(Class::Interactive, "elec export", move || { let _ = tx.send(job()); }) {
@@ -5845,15 +5854,21 @@ bench("press", {circuit: "ledavr"}, fn(b, c) {
                 use mod.widgets.*
                 BoardPane{
                     tools: View{a_board := Button{text: "Board"}}
-                    settings: View{visible: false thickness := View{
-                        value := TextInput{} refusal := View{reason := Label{}}
-                    }}
+                    settings: View{visible: false
+                        thickness := View{value := TextInput{} refusal := View{reason := Label{}}}
+                        factory := View{picker := DropDown{} refusal := View{reason := Label{}}}
+                        track := View{value := TextInput{} limit := Label{} raised := Label{}}
+                        drill := View{value := TextInput{empty_text: "Inherited"}}
+                    }
                 }
             });
             WidgetRef::script_from_value(vm, value)
         });
         crate::chat::register_elec_actions();
-        let mut host = ElecHost::start(&mut cx, 1, None, ledctl_plate(), Arc::default(), Arc::default(), Arc::default());
+        let mut plate = ledctl_plate();
+        let pcb = Arc::make_mut(&mut plate).get_mut("ledctl.pcb.splash").unwrap();
+        *pcb = format!("{pcb}\nrules({{track: 0.10mm}})\n").into();
+        let mut host = ElecHost::start(&mut cx, 1, None, plate, Arc::default(), Arc::default(), Arc::default());
         idle(&mut host, &mut cx, "loaded");
         let unit = &host.design().unwrap().units[0];
         let before = unit.board.as_ref().unwrap().stackup.thickness;
@@ -5901,6 +5916,35 @@ bench("press", {circuit: "ledavr"}, fn(b, c) {
         pane.handle_event(&mut cx, &Event::Signal, &mut Scope::empty());
         assert_eq!(thickness(&host), before);
         assert_eq!(field.text(), old_value);
+
+        let picker = pane.drop_down(&cx, ids!(factory.picker));
+        let snap = host.driver.snap().unwrap();
+        let house = snap.profiles.iter().position(|p| p.name == "JLCPCB 2-layer").unwrap();
+        assert_eq!(picker.selected_label(), "No factory");
+        assert_eq!(pane.widget(&cx, ids!(drill.value)).text(), "");
+        assert_eq!(host.design().unwrap().units[0].board.as_ref().unwrap().rules.base.drill, None);
+        let select = cx.capture_actions(|cx| cx.widget_action(picker.widget_uid(), DropDownAction::Select(house)));
+        let actions = cx.capture_actions(|cx| pane.handle_event(cx, &Event::Actions(select), &mut Scope::empty()));
+        host.set_settled(false);
+        host.event(&mut cx, &Event::Actions(actions));
+        assert_eq!(host.held_calls.len(), 1);
+        let call = host.held_calls.front().unwrap();
+        assert_eq!((call.name, call.by), ("elec.factory.set", By::Person));
+        host.set_settled(true);
+        let answers = cx.capture_actions(|cx| { host.release_calls(cx); idle(&mut host, cx, "choose factory"); });
+        pane.handle_event(&mut cx, &Event::Actions(answers), &mut Scope::empty());
+        pane.handle_event(&mut cx, &Event::Signal, &mut Scope::empty());
+        assert_eq!(host.design().unwrap().units[0].factory.as_deref(), Some("JLCPCB 2-layer"));
+        assert_eq!(picker.selected_label(), "JLCPCB 2-layer (standard)");
+        let raised = pane.widget(&cx, ids!(track.raised));
+        assert!(raised.visible());
+        assert_eq!(raised.text(), "checks use 0.15 mm (factory)");
+        assert_eq!(pane.widget(&cx, ids!(track.value)).text(), "0.1");
+        host.undo(&mut cx);
+        idle(&mut host, &mut cx, "undo factory");
+        pane.handle_event(&mut cx, &Event::Signal, &mut Scope::empty());
+        assert_eq!(picker.selected_label(), "No factory");
+        assert!(!raised.visible());
     }
 
     #[test]

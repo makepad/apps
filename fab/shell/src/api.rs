@@ -4022,13 +4022,37 @@ impl AppState {
         }
     }
 
+    /// The palette facts the badge depends on, including a switch between two held jobs.
+    pub fn colour_notice_tools(&self) -> (usize, bool) {
+        if self.print.monitor_holds() {
+            return self.print.follow.shown().map_or((0, false), |job|
+                (job.meta.shared_colour_tools.len(), job.meta.model_colours.is_empty()));
+        }
+        (self.print.showing().map_or(0, |p| p.colours.shared_tools.len()), false)
+    }
+
     /// The explanation shown under the viewport colour switch and returned by fab.colour_mode.
     pub fn colour_notice(&self) -> Option<String> {
         let held = self.print.monitor_holds();
         let sliced = self.print.play.active || held;
-        if sliced && (held || !self.print.finish) && self.print.play.color != crate::print::ColorBy::Filament {
-            return Some(format!("Colouring by {}, not by colour", self.print.play.color.label().to_lowercase()));
+        let diagnostic = (sliced && (held || !self.print.finish) && self.print.play.color != crate::print::ColorBy::Filament)
+            .then(|| format!("Colouring by {}, not by colour", self.print.play.color.label().to_lowercase()));
+        if sliced && self.view.colours == fab_plate::ColourMode::Model {
+            let (shared, legacy) = self.colour_notice_tools();
+            let palette = match (legacy, shared) {
+                (true, _) => Some("This job was saved before model colours were kept: it shows its spool colours".to_string()),
+                (_, 0) => None,
+                (_, 1) => Some("1 tool prints several model colours; each shows its first".to_string()),
+                (_, n) => Some(format!("{n} tools print several model colours; each shows its first")),
+            };
+            return match (diagnostic, palette) {
+                (Some(by), Some(why)) => Some(format!("{by}. {why}")),
+                (by, why) => by.or(why),
+            };
         }
+        if diagnostic.is_some() { return diagnostic; }
+        // A held job uses the palettes at send time, including after a different printer links.
+        if held { return None; }
         if self.view.colours == fab_plate::ColourMode::Material {
             if self.print.printer.is_none() {
                 return Some("No printer linked: every colour shows red until one is (pick a virtual printer in the Printer panel)".into());

@@ -963,7 +963,12 @@ impl App {
         let core_changed = self.state.apply_core(action);
         if self.state.view.colours != old_colours {
             if let Some(host) = &mut self.host { host.colour_mode(self.state.view.colours, self.state.print.printer.is_some()); }
-            fab::ui::redraw_now(cx, &self.ui, &[ids!(tab_viewport)]);
+            for widget in self.ui.widgets(cx, &[ids!(viewport)]).iter() {
+                if let Some(mut view) = widget.borrow_mut::<fab::viewport::FabViewport>() {
+                    view.set_print_colours(cx, self.state.view.colours);
+                }
+            }
+            fab::ui::redraw_now(cx, &self.ui, &[ids!(tab_viewport), ids!(tab_slice), ids!(tab_printer), ids!(xr)]);
         }
         changed |= core_changed;
         if let ShellAction::SceneUpdated { scene, .. } = action {

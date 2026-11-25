@@ -121,8 +121,6 @@ pub enum PrintEvent {
     Packaged { id: u64, result: Packaged },
     /// The saved jobs, read when Fab starts.
     JobsRead(Vec<(JobMeta, SavedState)>),
-    /// Saved jobs past their bounds went from the disk.
-    JobsPruned(Vec<String>),
     /// A job's preview, made from its package.
     JobPreview { id: String, result: Result<Arc<PrintPreview>, String> },
     /// A queued job's package, read back and checked against the installed profile for its start.
@@ -233,6 +231,8 @@ pub struct Sliced {
     dual: bool,
     /// The tray each job tool feeds from.
     pub trays: Vec<Option<TrayId>>,
+    /// Colours supplied to the print settings, in settled tool order.
+    print_colours: Vec<[f32; 4]>,
     /// The filaments the plate prints with (0-based).
     pub used: Vec<usize>,
     /// The print safety check of the G-code against the installed machine profile.
@@ -496,6 +496,7 @@ pub enum Retry {
 }
 
 struct SliceJob {
+    tray_colours: Vec<[f32; 4]>,
     gen: u64,
     check: Option<u64>,
     settings: PrintSettings,
@@ -539,11 +540,10 @@ impl SliceSource {
 impl SliceJob {
     /// Live edits and settles have the same identity and the same worker-side input builder.
     fn prepare(self) -> (crate::live_slice::PrintJob, crate::live_slice::SliceInput) {
+        let ev = self.source.plate();
+        let machine = ev.machine.clone();
+        let palettes = tool_colours(ev, Some(&self.tray_colours));
         let setup = CheckSetup { settings: self.settings.clone(), catalog: self.catalog.clone() };
-        let (machine, colours) = {
-            let ev = self.source.plate();
-            (ev.machine.clone(), tool_colours(&self.settings, &ev.plate, &|tool| own_colour(ev, tool)))
-        };
         // The plate is copied on the slicer link's thread, not here (the UI's).
         let source = self.source.clone();
         let (plate_id, parts) = match &self.source {
@@ -592,7 +592,7 @@ impl SliceJob {
             SliceSource::Model(ev, ..) => melt_steps(&ev.plate),
             SliceSource::Tests(..) => Vec::new(),
         };
-        let job = crate::live_slice::PrintJob { gen: self.gen, settings: self.settings, colours, machine, name: self.name, objects, check: self.check, fallback, catalog, tests, melts };
+        let job = crate::live_slice::PrintJob { gen: self.gen, settings: self.settings, colours: palettes.material, model_colours: palettes.model, shared_tools: palettes.shared_tools, machine, name: self.name, objects, check: self.check, fallback, catalog, tests, melts };
         (job, crate::live_slice::SliceInput { plate_id, settings_id, parts, make })
     }
 
@@ -604,7 +604,7 @@ impl SliceJob {
 
     fn clone_for_report(&self) -> SliceJob {
         let source = self.source.clone();
-        SliceJob { gen: self.gen, check: self.check, settings: self.settings.clone(), catalog: self.catalog.clone(), source, name: self.name.clone() }
+        SliceJob { tray_colours: self.tray_colours.clone(), gen: self.gen, check: self.check, settings: self.settings.clone(), catalog: self.catalog.clone(), source, name: self.name.clone() }
     }
 
     fn mesh_report(&self) -> Arc<fab_printability::Report> {
@@ -812,7 +812,7 @@ impl Printing {
                 return;
             }
         };
-        SliceJob { gen: 0, check: Some(id), settings: state.settings.clone(), catalog: if state.settings.use_installed { self.catalog.clone() } else { None }, source, name: "check".into() }.send();
+        SliceJob { tray_colours: reported_tool_colours(state), gen: 0, check: Some(id), settings: state.settings.clone(), catalog: if state.settings.use_installed { self.catalog.clone() } else { None }, source, name: "check".into() }.send();
     }
 
     /// The app shuts down: the printer link closes, so a relaunch under `makepad run` does not
@@ -848,10 +848,7 @@ impl Printing {
                 loadout: std::fs::read_to_string(loadout_path()).ok(),
             });
             Cx::post_action(PrintEvent::VirtualPrinters((*saved).clone()));
-            let dir = jobs::jobs_dir();
-            let gone = jobs::prune(&dir);
-            if !gone.is_empty() { log!("fab jobs: past their bounds, removed {}", gone.join(", ")); }
-            Cx::post_action(PrintEvent::JobsRead(jobs::read_all(&dir)));
+            Cx::post_action(PrintEvent::JobsRead(jobs::read_all(&jobs::jobs_dir())));
             let dirs = ProfileStore::default_data_dirs();
             let imports = makepad_fab_settings::import::fab_profile_dir();
             let mut layout_revision = 0;
@@ -1196,13 +1193,6 @@ impl Printing {
                 fab::print::follow::printer_changed(state, now);
                 true
             }
-            PrintEvent::JobsPruned(gone) => {
-                state.follow.jobs.retain(|j| !gone.contains(&j.meta.id));
-                if state.follow.picked.as_ref().is_some_and(|id| gone.contains(id)) {
-                    state.follow.picked = None;
-                }
-                true
-            }
             PrintEvent::JobPreview { id, result } => {
                 let Some(job) = state.follow.job_of_mut(id) else { return false };
                 job.loading = false;
@@ -1246,14 +1236,11 @@ impl Printing {
             let (now, wall) = (Cx::time_now(), jobs::wall_now());
             let unsaved = std::mem::take(&mut state.follow.unsaved);
             let saves: Vec<(String, SavedState)> = unsaved.into_iter().filter_map(|id| state.follow.job_of(&id).filter(|j| j.state != JobState::Preparing).map(|j| (id, j.saved(now, wall)))).collect();
-            let ended = saves.iter().any(|(_, s)| s.state.ended());
             let dir = dir();
             crate::live_slice::run_shown("fab job state", move || {
                 for (id, saved) in &saves {
                     if let Err(e) = jobs::save_state(&dir, id, saved) { log!("fab jobs: {id} could not be saved: {e}"); }
                 }
-                let gone = if ended { jobs::prune(&dir) } else { Vec::new() };
-                if !gone.is_empty() { Cx::post_action(PrintEvent::JobsPruned(gone)); }
             });
         }
         let f = &state.follow;
@@ -1525,7 +1512,7 @@ impl Printing {
                         state.sending = Some(sliced.name.clone());
                         // Monitor shows this very slice from now on, and follows it.
                         let destination = state.links.picked.clone();
-                        let meta = Arc::new(job_meta(&sliced, &destination, &state.print_options, state.accepted_errors()));
+                        let meta = Arc::new(job_meta(&sliced, &destination, state.printer.as_deref(), &state.print_options, state.accepted_errors()));
                         if !meta.accepted.is_empty() {
                             log!("fab print: printed anyway: {}", jobs::accepted_line(&meta.accepted));
                         }
@@ -1885,12 +1872,13 @@ impl Printing {
         let had_swaps = swaps_on_a_nozzle(&map_of(&state.settings.materials));
         state.settings.materials = mapping.tools.iter().enumerate().map(|(i, pos)| {
             let tray = mapping.layout.tray(*pos);
-            // Sliced and Print draw the spool colour when the tray reports one, else the print
-            // colour's own colour. Normal keeps drawing the design colour.
             let row = mapping.rows.iter().find(|r| r.pos == Some(*pos));
-            let shown = row.map(|r| r.shown).unwrap_or([0.8, 0.8, 0.78, 1.0]);
+            let colour = tray.and_then(|t| t.colour).unwrap_or_else(|| {
+                let [r, g, b] = fab_model::eval::shown_color(&ev.colors, &HashMap::new(), row.map_or("", |r| &r.name));
+                [r, g, b, 1.0]
+            });
             let material = row.and_then(|r| r.material.as_deref());
-            JobMaterial { preset: self.preset_for(state, tray, i, material), color: tray.and_then(|t| t.colour).unwrap_or(shown), nozzle: pos.head, tray: Some(pos.tray), dedicated: tray.is_some_and(|t| t.dedicated()) }
+            JobMaterial { preset: self.preset_for(state, tray, i, material), color: colour, nozzle: pos.head, tray: Some(pos.tray), dedicated: tray.is_some_and(|t| t.dedicated()) }
         }).collect();
         if swaps_on_a_nozzle(&map_of(&state.settings.materials)) != had_swaps {
             // The tower row shows what these materials need.
@@ -2298,7 +2286,7 @@ impl Printing {
     fn job(&self, state: &PrintState, source: SliceSource, name: String) -> SliceJob {
         let settings = state.settings.clone();
         let catalog = if settings.use_installed { self.catalog.clone() } else { None };
-        SliceJob { gen: self.gen, check: None, settings, catalog, source, name }
+        SliceJob { tray_colours: reported_tool_colours(state), gen: self.gen, check: None, settings, catalog, source, name }
     }
 
     fn slice(&mut self, state: &mut PrintState, plate: Option<&Arc<Evaluated>>) -> bool {
@@ -2841,11 +2829,6 @@ pub fn coupon_setup(s: &PrintSettings, catalog: Option<&Catalog>) -> fab_calibra
     cs
 }
 
-/// One colour per job tool (at least one), covering parts, paint and configured materials: the
-/// material's colour as Sliced and Print draw it (the tray's reported colour, else its print
-/// colour's own). A tool past the materials (a print colour with no tray) is drawn in its print
-/// colour's own colour (`own`, by 1-based tool), else the first matching part's colour, else
-/// the first paint colour, else Fab's default.
 /// The plate's heat-set inserts (`insert(.., melt: ..)`) as steps after the print: one per size
 /// and part, with the job tool (0-based) the part prints in. Cost: O(inserts × parts), once per
 /// slice job.
@@ -2877,26 +2860,71 @@ pub(crate) fn add_melts(pv: &mut fab::print::PrintPreview, melts: &[(fab::print:
     }
 }
 
-pub(crate) fn tool_colours(settings: &PrintSettings, plate: &fab_plate::Plate, own: &dyn Fn(u32) -> Option<[f32; 4]>) -> Vec<[f32; 4]> {
-    let painted = plate.parts.iter().flat_map(|p| p.paint.iter().flat_map(|sp| sp.colors.iter().filter_map(|c| c.filament))).max().unwrap_or(0) as usize;
-    let tools = plate.parts.iter().map(|p| p.filament as usize).max().unwrap_or(1).max(painted).max(settings.materials.len()).max(1);
-    (0..tools).map(|i| {
-        settings.materials.get(i).map(|m| m.color)
-            .or_else(|| own(i as u32 + 1))
-            .or_else(|| plate.parts.iter().find(|p| p.filament as usize == i + 1).map(|p| p.color))
-            .or_else(|| plate.parts.iter().flat_map(|p| p.paint.iter().flat_map(|sp| sp.colors.iter()))
-                .find(|c| c.filament == Some((i + 1) as u32)).map(|c| [c.rgb[0], c.rgb[1], c.rgb[2], 1.0]))
-            .unwrap_or([0.8, 0.8, 0.78, 1.0])
+fn unmapped_colour() -> [f32; 4] {
+    let [r, g, b] = fab_plate::UNMAPPED_RGB;
+    [r, g, b, 1.0]
+}
+
+/// Only a linked printer can report the spool colour shown by a preview.
+fn reported_tool_colours(state: &PrintState) -> Vec<[f32; 4]> {
+    state.settings.materials.iter().map(|m| {
+        state.printer.as_ref().and_then(|_| state.colors.layout.tray(colours::Position { head: m.nozzle, tray: m.tray? }))
+            .and_then(|t| t.colour).unwrap_or_else(unmapped_colour)
     }).collect()
 }
 
-/// The colour the print colour printing in job tool `tool` (1-based) shows by itself: its
-/// override, else its design colour or default (no tray reports a colour for it).
-fn own_colour(ev: &Evaluated, tool: u32) -> Option<[f32; 4]> {
-    let tools = fab_model::eval::job_tools(&ev.mapped, &ev.colors, &ev.plate.parts, &ev.part_colors);
-    let (name, _) = tools.iter().find(|(_, (t, _))| *t == tool)?;
-    let c = fab_model::eval::shown_color(&ev.colors, &HashMap::new(), name);
-    Some([c[0], c[1], c[2], 1.0])
+/// The same job tool has two appearances. Only used print colours compete for its
+/// model swatch, in project order. An offline loadout never supplies a material RGB.
+pub(crate) fn tool_colours(ev: &Evaluated, trays: Option<&[[f32; 4]]>) -> ToolColours {
+    let mut names = HashMap::new();
+    let mut count = trays.map_or(1, |t| t.len().max(1));
+    for (i, part) in ev.plate.parts.iter().enumerate() {
+        let tool = part.filament.max(1) as usize;
+        count = count.max(tool);
+        if let Some(name) = ev.part_color(i) {
+            names.insert(name, tool - 1);
+        }
+        for paint in part.paint.iter().flat_map(|p| &p.colors) {
+            let slot = paint.filament.unwrap_or(part.filament).max(1) as usize;
+            count = count.max(slot);
+            if let Some(name) = paint.color.as_deref() {
+                names.insert(name, slot - 1);
+            }
+        }
+    }
+    let mut model = vec![None; count];
+    let mut material = vec![unmapped_colour(); count];
+    let mut shared = vec![false; count];
+    for c in &ev.colors {
+        let Some(&i) = names.get(c.name.as_str()) else { continue };
+        if model[i].is_some() {
+            shared[i] = true;
+        } else {
+            let [r, g, b] = fab_model::eval::design_color(std::slice::from_ref(c), &c.name);
+            model[i] = Some([r, g, b, 1.0]);
+        }
+        if ev.printer_linked && trays.is_none() {
+            if let Some(&[r, g, b]) = ev.mapped.inks.get(&c.name) {
+                material[i] = [r, g, b, 1.0];
+            }
+        }
+    }
+    if let Some(trays) = trays {
+        material[..trays.len()].copy_from_slice(trays);
+    }
+    for (i, part) in ev.plate.parts.iter().enumerate() {
+        model[part.filament.max(1) as usize - 1].get_or_insert_with(|| {
+            let Some(name) = ev.part_color(i) else { return part.color };
+            if ev.colour_mode == fab_plate::ColourMode::Model { return part.color; }
+            let [r, g, b] = fab_model::eval::design_color(&ev.colors, name);
+            [r, g, b, 1.0]
+        });
+    }
+    ToolColours {
+        model: model.into_iter().map(|c| c.unwrap_or([0.8, 0.8, 0.78, 1.0])).collect(),
+        material,
+        shared_tools: shared.iter().enumerate().filter_map(|(i, &many)| many.then_some(i)).collect(),
+    }
 }
 
 /// Does a nozzle print two materials of this tool → nozzle map?
@@ -3025,7 +3053,7 @@ pub fn finish_sliced(job: &crate::live_slice::PrintJob, r: &Arc<makepad_fab_slic
     if gen != 0 {
         Cx::post_action(PrintEvent::Progress { gen, progress: 0.95, stage: "Building the preview".to_string() });
     }
-    let mut preview = build_preview_of_layers(&r.layers, &r.timeline, bound_colours(&job.colours, &r.tools), machine, &r.stats, part_offsets);
+    let mut preview = build_preview_of_layers(&r.layers, &r.timeline, job.palettes().for_tools(&r.tools), machine, &r.stats, part_offsets);
     let pv = Arc::get_mut(&mut preview).expect("unpublished preview");
     pv.part_objects = job.objects.clone();
     pv.tools = r.tools.clone();
@@ -3052,7 +3080,13 @@ pub fn finish_sliced(job: &crate::live_slice::PrintJob, r: &Arc<makepad_fab_slic
     if let Some(pv) = Arc::get_mut(&mut preview) {
         nonplanar_preview(pv, &r.nonplanar, &checked);
     }
-    Sliced { settled: r.clone(), name: job.name.clone(), printer_model: setup.machine.values.str("printer_model").to_string(), preview, head: Toolhead::of(machine), dual: machine.nozzles.len() > 1, trays, used: r.stats.used.clone(), checked }
+    let print_colours = r.tools.iter().enumerate().map(|(slot, &tool)| {
+        s.materials.get(tool).map(|m| m.color).unwrap_or_else(|| {
+            let hex = r.job.cfg.raw("filament_colour", slot).trim_start_matches('#');
+            u32::from_str_radix(hex, 16).map(colours::linear_of).unwrap_or([0.8, 0.8, 0.78, 1.0])
+        })
+    }).collect();
+    Sliced { print_colours, settled: r.clone(), name: job.name.clone(), printer_model: setup.machine.values.str("printer_model").to_string(), preview, head: Toolhead::of(machine), dual: machine.nozzles.len() > 1, trays, used: r.stats.used.clone(), checked }
 }
 
 /// The safety check's printer: the fixed limits of the printer model, from the system
@@ -3122,7 +3156,7 @@ impl TimedPreview {
     /// its records make again, once the layers stacked since the last ([`PreviewBuilder::stack_closed`])
     /// are as many as it held: each holds twice the last's, so all of them copy as much as the
     /// whole preview at most. None till then.
-    pub fn grown(&mut self, e: &makepad_fab_slice::live::Estimate, colours: &[[f32; 4]], part_objects: &Arc<[String]>) -> Option<Arc<PrintPreview>> {
+    pub fn grown(&mut self, e: &makepad_fab_slice::live::Estimate, colours: &ToolColours, part_objects: &Arc<[String]>) -> Option<Arc<PrintPreview>> {
         let runs = self.b.stacked;
         if runs == 0 || runs < self.grown {
             return None;
@@ -3130,7 +3164,7 @@ impl TimedPreview {
         self.b.publish_runs(runs);
         self.grown += runs;
         self.b.temps = Arc::new(self.temps.clone());
-        let mut preview = self.b.grown_preview(Some(&e.timeline), bound_colours(colours, &e.tools), &e.stats);
+        let mut preview = self.b.grown_preview(Some(&e.timeline), colours.for_tools(&e.tools), &e.stats);
         let pv = Arc::get_mut(&mut preview).expect("unpublished preview");
         pv.part_objects = part_objects.clone();
         pv.tools = e.tools.clone();
@@ -3139,10 +3173,10 @@ impl TimedPreview {
 
     /// The preview, once the estimate `e` is done: it plays and has the print's summary; its
     /// issues stay the live slice's.
-    pub fn preview(mut self, e: &makepad_fab_slice::live::Estimate, colours: Vec<[f32; 4]>, part_objects: Arc<[String]>, tests: Option<&makepad_fab_slice::live::MakeInput>) -> Arc<PrintPreview> {
+    pub fn preview(mut self, e: &makepad_fab_slice::live::Estimate, colours: ToolColours, part_objects: Arc<[String]>, tests: Option<&makepad_fab_slice::live::MakeInput>) -> Arc<PrintPreview> {
         let reads = self.kept.take().and_then(|kept| piece_reads(tests, kept.into_iter().flatten(), &e.stats));
         self.b.temps = Arc::new(self.temps);
-        let mut preview = self.b.preview(Some(&e.timeline), bound_colours(&colours, &e.tools), &e.stats);
+        let mut preview = self.b.preview(Some(&e.timeline), colours.for_tools(&e.tools), &e.stats);
         let pv = Arc::get_mut(&mut preview).expect("unpublished preview");
         pv.part_objects = part_objects;
         pv.tools = e.tools.clone();
@@ -3176,11 +3210,6 @@ fn piece_figures(pv: &mut PrintPreview, reads: Option<(Arc<piece::Pieces>, piece
     }).collect();
 }
 
-/// The colour of each tool of a slice: its job tool's (`tools`, one per slice tool).
-fn bound_colours(colours: &[[f32; 4]], tools: &[usize]) -> Vec<[f32; 4]> {
-    tools.iter().map(|&t| colours.get(t).copied().unwrap_or([0.8, 0.8, 0.78, 1.0])).collect()
-}
-
 /// The flight recorder's line for a test plate's slice.
 fn mark_test_slice(what: &str, job: &crate::live_slice::PrintJob, at: u64) {
     if job.tests.is_some() {
@@ -3193,14 +3222,19 @@ fn mark_test_slice(what: &str, job: &crate::live_slice::PrintJob, at: u64) {
 fn run_slice(gen: u64, s: &PrintSettings, catalog: Option<&Arc<Catalog>>, plate: &Plate, machine: &Machine, name: &str) -> Result<Sliced, String> {
     let setup = resolve_setup(s, catalog.map(|c| &**c), plate, machine)?;
     let res = makepad_fab_slice::plate::slice_plate_painted_with(&setup, plate, &[], &|_, _| {})?;
+    let job = crate::live_slice::PrintJob { gen, settings: s.clone(), colours: s.materials.iter().map(|m| m.color).collect(), model_colours: Vec::new(), shared_tools: Vec::new(), machine: machine.clone(), name: name.to_string(), objects: plate.parts.iter().map(|p| p.object.clone()).collect(), check: None, fallback: None, catalog: catalog.filter(|_| s.use_installed).cloned(), tests: None, melts: melt_steps(plate) };
+    Ok(finish_test_slice(job, setup, res, plate))
+}
+
+#[cfg(test)]
+fn finish_test_slice(job: crate::live_slice::PrintJob, setup: JobSetup, res: makepad_fab_slice::SliceResult, plate: &Plate) -> Sliced {
     let materials = fab_printability::Materials::from_job(&res.job);
-    let mut report = fab_printability::analyse_plate(machine, plate, &materials);
-    fab_printability::analyse_slice(machine, plate, &materials, res.layers(), &res.timeline, &mut report);
-    let job = crate::live_slice::PrintJob { gen, settings: s.clone(), colours: tool_colours(s, plate, &|_| None), machine: machine.clone(), name: name.to_string(), objects: plate.parts.iter().map(|p| p.object.clone()).collect(), check: None, fallback: None, catalog: catalog.filter(|_| s.use_installed).cloned(), tests: None, melts: melt_steps(plate) };
+    let mut report = fab_printability::analyse_plate(&job.machine, plate, &materials);
+    fab_printability::analyse_slice(&job.machine, plate, &materials, res.layers(), &res.timeline, &mut report);
     let mut timeline = res.timeline;
     let layers = makepad_fab_gcode::layers::LayerTimeline::from_timeline(&mut timeline, None);
     let settled = makepad_fab_slice::live::Settled { gcode: makepad_fab_slice::gcode_text::GcodeText::new(res.gcode), timeline, layers, stats: res.stats, report, tools: (0..setup.filaments.len()).collect(), setup: Arc::new(setup), transformed: false, sliced: Vec::new(), nonplanar: Vec::new(), job: res.job, objects: res.objects, layer_filaments: res.layer_filaments };
-    Ok(finish_sliced(&job, &Arc::new(settled), Arc::from([])))
+    finish_sliced(&job, &Arc::new(settled), Arc::from([]))
 }
 
 /// The print colours on the trays, for the printer inspection (chat and agents).
@@ -3476,7 +3510,7 @@ pub fn build_preview(
 ) -> Arc<PrintPreview> {
     let mut b = PreviewBuilder::new(machine);
     b.feed(moves);
-    b.preview(Some(timeline), filament_colors, stats)
+    b.preview(Some(timeline), ToolColours { model: filament_colors.clone(), material: filament_colors, ..Default::default() }, stats)
 }
 
 /// The preview of a settled or timed slice: its records stay the layer timeline's. A live
@@ -3485,7 +3519,7 @@ pub fn build_preview(
 fn build_preview_of_layers(
     layers: &makepad_fab_gcode::layers::LayerTimeline,
     timeline: &TimeModel,
-    filament_colors: Vec<[f32; 4]>,
+    colours: ToolColours,
     machine: &Machine,
     stats: &makepad_fab_gcode::writer::Stats,
     part_offsets: Arc<[[f32; 2]]>,
@@ -3496,16 +3530,18 @@ fn build_preview_of_layers(
     for (chunk, &t0) in layers.chunks.iter().zip(&layers.start) {
         b.place(t0, [0.0; 2], None, chunk.moves.iter());
     }
-    b.preview(Some(timeline), filament_colors, stats)
+    b.preview(Some(timeline), colours, stats)
 }
 
 /// What Print commits about a slice, besides its package; `accepted`: the printability errors the
 /// person printed it anyway with.
-fn job_meta(sliced: &Sliced, destination: &PrinterChoice, options: &fab_printer_link::PrintOptions, accepted: Vec<jobs::Accepted>) -> JobMeta {
+fn job_meta(sliced: &Sliced, destination: &PrinterChoice, snapshot: Option<&fab_printer_link::Snapshot>, options: &fab_printer_link::PrintOptions, accepted: Vec<jobs::Accepted>) -> JobMeta {
     let (r, created) = (&sliced.settled, jobs::wall_now());
     JobMeta {
         id: JobMeta::new_id(&sliced.name, created),
         printer: destination.id(),
+        virtual_printer: matches!(destination, PrinterChoice::Virtual(_)) || snapshot.is_some_and(|p| p.virtual_printer),
+        serial_suffix: snapshot.and_then(|p| p.serial_suffix.clone()),
         name: sliced.name.clone(),
         created,
         planned: sliced.preview.total,
@@ -3517,7 +3553,11 @@ fn job_meta(sliced: &Sliced, destination: &PrinterChoice, options: &fab_printer_
         filament_g: r.stats.filament_g.clone(),
         used: sliced.used.clone(),
         trays: sliced.trays.clone(),
-        colours: sliced.preview.filament_colors.clone(),
+        colours: sliced.print_colours.clone(),
+        unknown_spool_tools: sliced.preview.colours.material.iter().zip(&sliced.print_colours).enumerate()
+            .filter_map(|(i, (shown, printed))| (*shown == unmapped_colour() && shown != printed).then_some(i)).collect(),
+        model_colours: sliced.preview.colours.model.clone(),
+        shared_colour_tools: sliced.preview.colours.shared_tools.clone(),
         labels: r.stats.label_ids.clone(),
         flow_calibration: options.flow_calibration,
         timelapse: options.timelapse,
@@ -3581,7 +3621,11 @@ fn preview_of_package(package: &[u8], meta: &JobMeta) -> Result<Arc<PrintPreview
     for part in std::mem::take(&mut timeline.parts) {
         b.feed(&part);
     }
-    Ok(b.preview(Some(&timeline), meta.colours.clone(), &stats))
+    let mut material = meta.colours.clone();
+    for &slot in &meta.unknown_spool_tools {
+        if let Some(c) = material.get_mut(slot) { *c = unmapped_colour(); }
+    }
+    Ok(b.preview(Some(&timeline), ToolColours { material, model: meta.model_colours.clone(), shared_tools: meta.shared_colour_tools.clone() }, &stats))
 }
 
 /// A queued job's package from the disk, checked against the printer's installed profile.
@@ -4125,7 +4169,7 @@ fn stack_wall(bead: &mut [f32], below: Option<&WallLines>, above: Option<&WallLi
 /// Live tiles share their bead chunks (each built in its part's frame, `part_offsets` placing
 /// it), each part's lowest and highest layer where it is whole (`PrintPreview::part_layers`);
 /// the playback timeline stays empty.
-pub fn live_preview(machine: &Machine, colours: Vec<[f32; 4]>, layers: Vec<PreviewLayer>, chunks: Vec<fab::print::LiveChunk>, part_layers: Vec<[f32; 2]>, part_offsets: Arc<[[f32; 2]]>, part_objects: Arc<[String]>) -> Arc<PrintPreview> {
+pub fn live_preview(machine: &Machine, colours: ToolColours, layers: Vec<PreviewLayer>, chunks: Vec<fab::print::LiveChunk>, part_layers: Vec<[f32; 2]>, part_offsets: Arc<[[f32; 2]]>, part_objects: Arc<[String]>) -> Arc<PrintPreview> {
     let mut preview = PreviewBuilder::new(machine).preview(None, colours, &Default::default());
     let p = Arc::get_mut(&mut preview).expect("new preview");
     p.layers = layers;
@@ -4488,7 +4532,7 @@ impl PreviewBuilder {
     /// The preview of everything pushed so far, its walls' beads with their steps to the layers
     /// above and below (`stack_closed`). `timeline`: the time model's (a finished slice) for the
     /// feature times and tool changes, else the records' own times.
-    pub fn preview(mut self, timeline: Option<&TimeModel>, filament_colors: Vec<[f32; 4]>, stats: &makepad_fab_gcode::writer::Stats) -> Arc<PrintPreview> {
+    pub fn preview(mut self, timeline: Option<&TimeModel>, colours: ToolColours, stats: &makepad_fab_gcode::writer::Stats) -> Arc<PrintPreview> {
         self.close_run();
         self.stack_closed(true);
         self.flush();
@@ -4498,22 +4542,22 @@ impl PreviewBuilder {
             l.t_end = total;
         }
         let played = Played { layers, total, grown: None, rows: std::mem::take(&mut self.rows), states: std::mem::take(&mut self.states) };
-        self.made(timeline, filament_colors, stats, played)
+        self.made(timeline, colours, stats, played)
     }
 
     /// The preview of what is published so far ([`Self::publish_runs`]), playing to the end of
     /// its layers, of the print `stats` tells ([`PrintPreview::grown`]).
-    fn grown_preview(&mut self, timeline: Option<&TimeModel>, filament_colors: Vec<[f32; 4]>, stats: &makepad_fab_gcode::writer::Stats) -> Arc<PrintPreview> {
+    fn grown_preview(&mut self, timeline: Option<&TimeModel>, colours: ToolColours, stats: &makepad_fab_gcode::writer::Stats) -> Arc<PrintPreview> {
         // The published layers: the newest of them is whole, its runs a layer's.
         let shown = self.published.as_ref().and_then(|p| p.at).map_or(0, |(a, _)| a + 1);
         let layers = self.layers[..shown].to_vec();
         let grown = Some(layers.last().map_or(0.0, |l| l.t_end));
         let played = Played { layers, total: stats.total_time, grown, rows: self.rows.clone(), states: self.states.clone() };
-        self.made(timeline, filament_colors, stats, played)
+        self.made(timeline, colours, stats, played)
     }
 
     /// The preview of what is published, as `played` lays it out.
-    fn made(&mut self, timeline: Option<&TimeModel>, filament_colors: Vec<[f32; 4]>, stats: &makepad_fab_gcode::writer::Stats, played: Played) -> Arc<PrintPreview> {
+    fn made(&mut self, timeline: Option<&TimeModel>, colours: ToolColours, stats: &makepad_fab_gcode::writer::Stats, played: Played) -> Arc<PrintPreview> {
         let Played { layers, total, grown, rows, states } = played;
         let published = self.published.as_mut().expect("flushed");
         let (beads, travel) = published.publish();
@@ -4592,7 +4636,7 @@ impl PreviewBuilder {
             grown,
             bounds: if s.bounds[0][0] <= s.bounds[1][0] { s.bounds } else { [[0.0; 3]; 2] },
             speed_range: [smin, smax],
-            filament_colors,
+            colours,
             roles,
             changes,
             timeline: playback,
@@ -4848,6 +4892,141 @@ mod tests {
                 assert_eq!(cfg.raw("filament_colour", i), format!("#{:06X}", vp.slots[i].colour.unwrap()), "{name} filament {}", i + 1);
             }
         }
+    }
+
+    #[test]
+    fn virtual_painted_job_packages_identically_in_both_colour_modes() {
+        use fab_plate::ColourMode;
+        let printers = virtual_printer::presets();
+        let vp = printers.iter().find(|p| p.name == "nine-materials").unwrap();
+        let destination = PrinterChoice::Virtual(vp.name.clone());
+        let mut printing = Printing::default();
+        printing.virtuals = Some(Arc::new(Saved { printers: printers.clone(), picked: None }));
+        let mut state = PrintState { settings: defaults_settings(), ..Default::default() };
+        assert!(printing.link_printer(&mut state, &destination));
+        let imports = std::env::temp_dir().join(format!("fab-painted-job-{}", std::process::id()));
+        let catalog = Arc::new(catalog_in(&[], &imports, &printers).unwrap());
+        printing.event(&mut state, &PrintEvent::Catalog(Some(catalog)));
+        let machine = printing.machine().unwrap().clone();
+        let heads = colours::Offline::of(&machine).heads;
+        let report = fab_printer_link::virtual_link::report(&setup_of(vp, &heads));
+        state.printer = Some(Arc::new(fab_printer_link::Snapshot {
+            name: vp.title.clone(), virtual_printer: true, state: Arc::new(report.clone()), ..Default::default()
+        }));
+        let layout = colours::layout(Some((&vp.title, &report)), None, &colours::Offline::of(&machine), &|_| None);
+        let script = r#"use mod.model.*
+use mod.fab.*
+let m = mod.model
+let block = m.box({size: [6mm 0.6mm 3mm]})
+object(block)
+m.fill(block, Material{albedo: #3030cc name: "Body"})
+m.fill(m.box({size: [7mm 0.3mm 4mm] at: [0 0.22mm 0]}), Material{albedo: #f02020 name: "Stripe"})
+"#;
+        let model = fab_model::FabModel::with_script("block", "block.cad.splash", script);
+        let mut evaluator = fab_model::eval::Evaluator::new(machine);
+        let (_, mut ev) = model.evaluate(&mut evaluator, None).unwrap();
+        ev.part_colors[0] = "Body".into();
+        let mut tray_colours = Vec::new();
+        let mut fallback = Vec::new();
+        for (c, tray) in ev.colors.iter_mut().filter(|c| matches!(c.name.as_str(), "Body" | "Stripe")).zip(&layout.trays) {
+            c.at.push(fab_plate::PrintColorAt {
+                printer: layout.printer.clone(), side: colours::head_word(&heads, tray.pos.head), tray: tray.pos.tray_text(),
+            });
+            c.fallback = [0.12, 0.25, 0.41];
+            c.rgb = (c.name == "Stripe").then_some([0.65, 0.33, 0.12]);
+            assert_ne!(c.design, Some(c.fallback), "design and print fallback must be distinguishable");
+            let [r, g, b] = c.rgb.unwrap_or(c.fallback);
+            fallback.push([r, g, b, 1.0]);
+            tray_colours.push(tray.colour.unwrap());
+        }
+        assert_eq!(tray_colours.len(), 2);
+        let remap = |printing: &mut Printing, state: &mut PrintState, ev: &mut Evaluated| {
+            if let Some(mapped) = printing.refresh_printer(state, Some(&Arc::new(ev.clone()))) {
+                ev.set_mapped(mapped);
+            }
+        };
+        remap(&mut printing, &mut state, &mut ev);
+        // A painted top over a solid first layer; dry travel lifts clear even on this small part.
+        ev.plate.settings.extend([("filament_retraction_minimum_travel".into(), "0".into()),
+            ("filament_z_hop_types".into(), "Normal Lift".into()), ("filament_z_hop".into(), "0.4".into())]);
+        let package = |printing: &Printing, state: &PrintState, ev: &mut Evaluated, mode, expected: &[[f32; 4]], displayed: &[[f32; 4]]| {
+            ev.set_colour_view(mode, state.printer.is_some());
+            let source = SliceSource::Model(Arc::new(ev.clone()), Arc::from([]), None);
+            let (job, input) = printing.job(state, source, "painted".into()).prepare();
+            let identity = (input.plate_id, input.settings_id);
+            let input = (input.make)();
+            let setup = (input.setup)(None).unwrap();
+            let hex: Vec<_> = expected.iter().map(|&c| Some(colour_hex(c))).collect();
+            assert_eq!(setup.filament_colours, hex, "resolved print colours must use the tray, override or fallback");
+            assert!(!hex.contains(&Some(colour_hex(unmapped_colour()))), "the fixture never prints warning red");
+            assert_eq!(job.colours, displayed, "the Material preview shows only reported ink");
+            let res = makepad_fab_slice::live::slice_frames(&setup, &input.plate, input.frames.as_deref().unwrap(), &input.paint, None).unwrap();
+            let sliced = finish_test_slice(job, setup, res, &input.plate);
+            let meta = job_meta(&sliced, &destination, state.printer.as_deref(), &state.print_options, Vec::new());
+            assert!(meta.virtual_printer, "confirm captures the virtual destination");
+            assert_eq!(meta.used.len(), 2, "both painted filaments printed");
+            assert_eq!(meta.colours, expected, "held jobs retain the actual print colours");
+            assert_eq!(meta.model_colours.len(), 2);
+            let bytes = sliced.settled.package_with(&|_| {}, &|| false).unwrap();
+            let mut zip = std::io::Cursor::new(&bytes);
+            let dir = makepad_zip_file::zip_read_central_directory(&mut zip).unwrap();
+            let member = dir.file_headers.iter().find(|h| h.file_name == "Metadata/plate_1.json").unwrap().extract(&mut zip).unwrap();
+            let plate = makepad_strict_json::parse(&member).unwrap();
+            let stored: Vec<_> = plate.get("filament_colors").unwrap().as_arr().unwrap().iter().map(|c| c.as_str().unwrap()).collect();
+            assert_eq!(stored, meta.used.iter().map(|&i| hex[i].as_deref().unwrap()).collect::<Vec<_>>(), "packaged filament colours");
+            if expected == displayed {
+                for (model, spool) in meta.model_colours.iter().zip(&meta.colours) {
+                    assert_ne!(model, spool, "model and spool differ for each printed tool");
+                }
+                let checked = fab_printer_link::safety::validate_job(bytes, &sliced.checked.unwrap().profile, &meta.name).unwrap();
+                (checked.bytes().to_vec(), identity)
+            } else {
+                let held = preview_of_package(&bytes, &meta).unwrap();
+                assert_eq!(held.colours.material, displayed, "reopened Material preview");
+                assert_eq!(held.colours.model, meta.model_colours, "reopened Model preview");
+                (bytes, identity)
+            }
+        };
+        let (model, model_input) = package(&printing, &state, &mut ev, ColourMode::Model, &tray_colours, &tray_colours);
+        let (material, material_input) = package(&printing, &state, &mut ev, ColourMode::Material, &tray_colours, &tray_colours);
+        if model != material {
+            let offset = model.iter().zip(&material).position(|(a, b)| a != b).unwrap_or(model.len().min(material.len()));
+            panic!("app send package differs at byte {offset}: {:?} vs {:?}", model.get(offset), material.get(offset));
+        }
+
+        assert_eq!(model_input, material_input, "the live slice keeps the same plate and settings identity");
+
+        let mut no_ink = report;
+        for tray in no_ink.ams.iter_mut().flat_map(|unit| &mut unit.trays).chain(&mut no_ink.external) {
+            tray.colour = None;
+        }
+        Arc::make_mut(state.printer.as_mut().unwrap()).state = Arc::new(no_ink);
+        remap(&mut printing, &mut state, &mut ev);
+        let red = [unmapped_colour(); 2];
+        package(&printing, &state, &mut ev, ColourMode::Material, &fallback, &red);
+
+        state.printer = None;
+        printing.loadout = Some(layout);
+        remap(&mut printing, &mut state, &mut ev);
+        package(&printing, &state, &mut ev, ColourMode::Material, &tray_colours, &red);
+
+        let mut one = defaults_settings();
+        one.materials = state.settings.materials[..1].to_vec();
+        assert_eq!(resolve_setup(&one, None, &ev.plate, &ev.machine).unwrap().filament_colours,
+            [Some(colour_hex(tray_colours[0])), None], "a tool past the materials uses its preset");
+
+        ev.set_colour_view(ColourMode::Material, true);
+        Arc::make_mut(&mut ev.mapped).inks.remove("Stripe");
+        let unknown = tool_colours(&ev, None);
+        assert_eq!(unknown.material[1], unmapped_colour(), "mapped slot without reported ink");
+        // Both names using one tool take the first model colour in project order.
+        let many = Arc::make_mut(&mut ev.mapped);
+        many.tools.insert("Stripe".into(), (1, 0));
+        ev.plate.map_colors(&ev.part_colors, &|name| many.tools.get(name).copied());
+        let palettes = tool_colours(&ev, None);
+        assert_eq!(palettes.shared_tools, [0]);
+        let first = ev.colors.iter().find(|c| c.name == "Body" || c.name == "Stripe").unwrap();
+        assert_eq!(palettes.model[0][..3], fab_model::eval::design_color(&ev.colors, &first.name));
     }
 
     /// A resin printer preset is a resin machine: its screen for a bed, no nozzles.
@@ -5553,7 +5732,7 @@ mod tests {
             b
         };
         let head = |n: &PrintNow| (n.nozzles, n.active, n.head, n.doing.clone(), n.filament, n.nozzle_temps.clone(), n.bed_temp, n.fan, n.speed);
-        for pv in [fed(records.len(), 0.0).preview(None, Vec::new(), stats), fed(7, 0.0).preview(None, Vec::new(), stats)] {
+        for pv in [fed(records.len(), 0.0).preview(None, Default::default(), stats), fed(7, 0.0).preview(None, Default::default(), stats)] {
             assert!(same_beads(&pv.beads, &s.preview.beads) && pv.travel.data() == s.preview.travel.data(), "the same beads however the records come");
             for m in &records {
                 for t in [m.t_start, (m.t_start + m.t_end) * 0.5] {
@@ -6297,7 +6476,7 @@ pub(crate) mod slice_bench {
     /// in turn.
     pub(crate) fn setup(ev: &Evaluated) -> CheckSetup {
         let mut settings = defaults_settings();
-        let colours = tool_colours(&settings, &ev.plate, &|t| own_colour(ev, t));
+        let colours = tool_colours(ev, None).model;
         settings.materials = colours.into_iter().enumerate().map(|(i, color)| JobMaterial { preset: String::new(), color, nozzle: i % 2, tray: None, dedicated: false }).collect();
         CheckSetup { settings, catalog: None }
     }
@@ -6332,7 +6511,7 @@ pub(crate) mod slice_bench {
         let t0 = Instant::now();
         let (e2, s2) = (ev.clone(), setup.clone());
         let make: makepad_fab_slice::live::MakeInput = Arc::new(move || crate::live_slice::input_for(crate::live_slice::plate_id(&e2), &s2, Arc::new(e2.plate.printable()), e2.machine.clone(), Some(&e2.frames), Some(&e2.fields)));
-        let job = crate::live_slice::PrintJob { gen: 9, settings: setup.settings.clone(), colours: tool_colours(&setup.settings, &ev.plate, &|_| None), machine: ev.machine.clone(), name: "bench".into(), objects: Arc::from([]), check: None, fallback: None, catalog: None, tests: None, melts: Vec::new() };
+        let job = crate::live_slice::PrintJob { gen: 9, settings: setup.settings.clone(), colours: setup.settings.materials.iter().map(|m| m.color).collect(), model_colours: tool_colours(ev, None).model, shared_tools: Vec::new(), machine: ev.machine.clone(), name: "bench".into(), objects: Arc::from([]), check: None, fallback: None, catalog: None, tests: None, melts: Vec::new() };
         let mut last = String::new();
         let mut out = AppSlice { progress: Vec::new(), streamed: Vec::new(), shown: Vec::new(), stages: Vec::new(), bands: Vec::new(), seconds: 0.0, rebuilds: 0 };
         // The Print editor and its slice view, taking events as the app does.
@@ -6522,7 +6701,9 @@ pub(crate) mod slice_bench {
         let dir = std::env::temp_dir().join(format!("fab-job-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let destination = PrinterChoice::Real("test".into());
-        let meta = job_meta(sliced, &destination, &fab_printer_link::PrintOptions::default(), Vec::new());
+        let snapshot = fab_printer_link::Snapshot { serial_suffix: Some("0001".into()), ..Default::default() };
+        let meta = job_meta(sliced, &destination, Some(&snapshot), &fab_printer_link::PrintOptions::default(), Vec::new());
+        assert_eq!(meta.serial_suffix.as_deref(), Some("0001"), "confirm captures the reported suffix");
         // The app packages a job and previews a package on its workers, never on its UI thread,
         // which this test's thread is (it made the runtime's Cx): a fan-out is refused there.
         fn off_ui<T: Send>(f: impl FnOnce() -> T + Send) -> T {
@@ -6605,7 +6786,7 @@ pub(crate) mod slice_bench {
                 _ => {}
             }
         };
-        let job = crate::live_slice::PrintJob { gen: 0, settings: setup.settings.clone(), colours: tool_colours(&setup.settings, &ev.plate, &|_| None), machine: ev.machine.clone(), name: "count".into(), objects: Arc::from([]), check: None, fallback: None, catalog: None, tests: None, melts: Vec::new() };
+        let job = crate::live_slice::PrintJob { gen: 0, settings: setup.settings.clone(), colours: setup.settings.materials.iter().map(|m| m.color).collect(), model_colours: tool_colours(&ev, None).model, shared_tools: Vec::new(), machine: ev.machine.clone(), name: "count".into(), objects: Arc::from([]), check: None, fallback: None, catalog: None, tests: None, melts: Vec::new() };
         let sliced = finish_sliced(&job, &settled, Arc::from([]));
         let header: usize = settled.gcode.text().unwrap().lines().find_map(|l| l.strip_prefix("; total layer number: ")).and_then(|n| n.trim().parse().ok()).expect("the G-code's layer count");
         let preview = sliced.preview.max_layer() as usize + 1;

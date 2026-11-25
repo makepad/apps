@@ -1471,7 +1471,7 @@ path_draw!(DrawFabIssueSpot);
 path_draw!(DrawFabHead);
 path_draw!(DrawFabHeadAux);
 
-/// The preview's palette texture (one per viewport, rebuilt per preview).
+/// The preview's palette texture (one per viewport, keyed by preview and colour mode).
 #[derive(Default)]
 pub struct PrintPalette {
     texture: Option<Texture>,
@@ -1487,8 +1487,26 @@ pub struct PrintPalette {
     unmarked: Option<Texture>,
     /// The part offsets row as uploaded (`PrintPreview::part_offsets`).
     offsets: Option<(Texture, Arc<[[f32; 2]]>)>,
-    built: u64,
+    built: Option<(u64, fab_plate::ColourMode)>,
     drawn: Option<u64>,
+}
+
+impl super::FabViewport {
+    /// Repaint the retained print pass even when its playhead, plate and camera stand still.
+    pub fn set_print_colours(&mut self, cx: &mut Cx, mode: fab_plate::ColourMode) {
+        if let Some(frame) = self.print_frame.as_mut().filter(|f| f.colours != mode) {
+            let start = std::time::Instant::now();
+            frame.colours = mode;
+            self.print_palette.sync(cx, frame);
+            // The retained aux draw samples this texture. Repaint its pass and start a
+            // fresh still average; its bead instances and draw lists are already recorded.
+            cx.repaint_pass(self.aux_pass.draw_pass_id());
+            self.still_aa.reset();
+            self.area.redraw(cx);
+            log!("fab print colours: preview {} {} slots in {:.3} ms", frame.preview.id,
+                frame.preview.colours.shown(mode).len(), start.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
 }
 
 impl PrintPalette {
@@ -1502,13 +1520,17 @@ impl PrintPalette {
 
     fn sync(&mut self, cx: &mut Cx, frame: &PrintFrame) -> &Texture {
         let preview = &frame.preview;
-        if self.texture.is_none() || self.built != preview.id {
-            self.built = preview.id;
-            let data = frame.palette();
-            self.texture = Some(Texture::new_with_format(
-                cx,
-                TextureFormat::VecRGBAf32 { width: palette::WIDTH, height: 1, data: Some(data), updated: TextureUpdated::Full },
-            ));
+        let key = (preview.id, frame.colours);
+        if self.built != Some(key) {
+            self.built = Some(key);
+            let row = TextureFormat::VecRGBAf32 {
+                width: palette::WIDTH, height: 1, data: Some(frame.palette()), updated: TextureUpdated::Full,
+            };
+            if let Some(texture) = &self.texture {
+                *texture.get_format(cx) = row;
+            } else {
+                self.texture = Some(Texture::new_with_format(cx, row));
+            }
         }
         self.texture.as_ref().unwrap()
     }
@@ -1605,6 +1627,7 @@ pub enum Faded {
 
 /// What the viewport draws of the print this frame.
 pub struct PrintFrame {
+    pub colours: fab_plate::ColourMode,
     pub preview: Arc<PrintPreview>,
     /// The beads started by the playhead ([`PrintPreview::cut_at`]).
     pub cut: RunCut,
@@ -1685,9 +1708,9 @@ impl PrintFrame {
         [layers[0], layers[1]]
     }
 
-    /// Shared by the desktop and XR textures: the job's materials in their trays' colours.
+    /// Shared by the desktop and XR textures: the job slots in the active colour mode.
     pub fn palette(&self) -> Vec<f32> {
-        self.preview.palette()
+        self.preview.palette(self.colours)
     }
 
     /// Reuse the previous frame's head and part buffers.
@@ -1738,6 +1761,7 @@ impl PrintFrame {
         // The job's beads answer to the job, not to the plate's parts.
         if job { parts.clear(); } else { part_states(state, &preview.part_objects, &mut parts); }
         Some(PrintFrame {
+            colours: state.view.colours,
             preview, cut: started, travel_count, uniforms, heads,
             // An old preview must not expose issue indices from a new report.
             show_markers: !job && !state.print.hide_markers && !state.print.stale,

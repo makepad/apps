@@ -4,12 +4,13 @@ use crate::docs::Docs;
 use crate::eval::place_ops;
 use crate::{circuits_named, CircuitChange, Cmd, CASE_KEEPOUT, DocSet, EvalDone, EvalJob, EvalOut, Inbox, Job, Outcome, Plan, Resolver, RouteStart, Sample, TaskResult, Ticket};
 use fab_elec_board::{zone, Board, BoardDelta, BoardOp, Factories, ItemKind, Origin, PortRoom, RuleMatrix, ZoneFill};
+use fab_elec_cam::profile_doc::{self, ProfileDef};
 use fab_elec_circuit::{CheckKind, Circuit, CircuitOp, Violation};
 use fab_elec_core::{BlockId, BoardId, Canon, CompId, CompRef, ContentHash, DocId, FeatureRef, ItemId, Seg, Sel, Severity};
 use fab_elec_design::action::ActionDef;
 use fab_elec_design::engines::{self, BoardResults, CheckTask, DesignResults, FillTask};
 use fab_elec_design::ops::{DesignApplied, DesignOpError};
-use fab_elec_design::{AssetBytes, AssetStep, By, Design, DesignOp, EntryKind, FileOp, OpEntry, OpLog, Place, Resolved, TextEdit, TextStep};
+use fab_elec_design::{AssetBytes, AssetStep, By, Design, DesignOp, EntryKind, FileOp, OpEntry, OpLog, Place, Resolved, SysOp, TextEdit, TextStep};
 use makepad_widgets_core::makepad_script::syntax::write::quote;
 use fab_elec_lang::{BenchView, DocKind, Evaluated, Libs, SourceMap, SourceRange, Sources, UnitState};
 use fab_elec_explore::rows::SheetRows;
@@ -28,6 +29,7 @@ type ResultsResolver = fn(&Design, &DesignResults, &str, &[(String, String)]) ->
 #[derive(Clone, Copy)]
 enum ActionResolver {
     Plain(Resolver),
+    WithProfiles(fn(&Design, &[ProfileDef], &str, &[(String, String)]) -> Result<Plan, fab_elec_core::Diag>),
     WithResults(&'static ActionDef, ResultsResolver),
     Authored(fn(&Design, Option<&Docs>, &str, &[(String, String)], By) -> Result<Plan, fab_elec_core::Diag>),
 }
@@ -77,6 +79,12 @@ pub struct Engine {
     /// History of the tray commit still owned by each unfinished place request.
     brings: HashMap<Ticket, Bring>,
     factories: Arc<Factories>,
+    base_factories: Arc<Factories>,
+    profiles: Arc<Vec<ProfileDef>>,
+    profile_diags: Arc<Vec<fab_elec_core::Diag>>,
+    profile_inputs: Vec<(DocId, u64)>,
+    profile_view: Weak<fab_elec_view::DocsView>,
+    factory_checks: std::cell::RefCell<BTreeMap<BoardId, FactoryChecks>>,
     preview: Option<Live>,
     /// One circuit/bench preview runs independently of committed evaluation.
     preview_job: Option<PreviewJob>,
@@ -172,6 +180,15 @@ struct PreviewJob {
     sources: Sources,
     libs: Arc<Libs>,
     asked: Instant,
+}
+
+struct FactoryChecks {
+    board: Weak<Board>,
+    profile: String,
+    factories: Weak<Factories>,
+    // Only an unknown profile points into source. A text-only edit can move its line.
+    source: Option<(DocId, Weak<str>)>,
+    findings: Vec<Violation>,
 }
 
 /// Verified text and evaluation retained for committing a shown preview without another splice.
@@ -584,6 +601,16 @@ struct CaseRooms {
     plan: Result<Option<Arc<dyn fab_elec_route::PlacePlan>>, String>,
 }
 
+/// Include the shipped profiles when loading, retaining explicit host capability overrides.
+fn initial_factories(mut supplied: Arc<Factories>) -> Arc<Factories> {
+    for def in profile_doc::builtins() {
+        if !supplied.contains_key(&def.name) {
+            Arc::make_mut(&mut supplied).insert(def.name.clone(), def.caps.clone());
+        }
+    }
+    supplied
+}
+
 impl Engine {
     /// Read committed board lengths from the same connectivity snapshot used by board checks.
     pub fn net_length(snap: &DesignSnapshot, args: &[(String, String)]) -> Result<String, fab_elec_core::Diag> {
@@ -594,6 +621,7 @@ impl Engine {
     /// The full results, fills included, computed inline: for tools and tests that need exact
     /// results at once. A host loading a design for a person uses [`Engine::new_held`].
     pub fn new(design: Design, factories: Arc<Factories>, steps: Arc<AtomicU64>, logged: Arc<AtomicU64>, head: String) -> Engine {
+        let factories = initial_factories(factories);
         let results = engines::full_with(&design, &factories);
         Engine::with_results(design, results, factories, steps, logged, head)
     }
@@ -602,13 +630,15 @@ impl Engine {
     /// zones owed to the pool, connectivity and DRC once after the last fill merges. The first
     /// step hands the owed fills to the pool (`Driver::load` runs it).
     pub fn new_held(design: Design, factories: Arc<Factories>, steps: Arc<AtomicU64>, logged: Arc<AtomicU64>, head: String) -> Engine {
+        let factories = initial_factories(factories);
         let results = engines::load_held(&design, &factories);
         Engine::with_results(design, results, factories, steps, logged, head)
     }
 
     fn with_results(design: Design, results: DesignResults, factories: Arc<Factories>, steps: Arc<AtomicU64>, logged: Arc<AtomicU64>, head: String) -> Engine {
         let mut engine = Engine {
-            journal: None, design: Arc::new(design), results, routed: BTreeMap::new(), factories, preview: None, log: OpLog::default(),
+            journal: None, design: Arc::new(design), results, routed: BTreeMap::new(), base_factories: factories.clone(), factories,
+            profiles: Arc::default(), profile_diags: Arc::default(), profile_inputs: Vec::new(), profile_view: Weak::new(), factory_checks: Default::default(), preview: None, log: OpLog::default(),
             waiting_for_fills: VecDeque::new(), fill_wait_notice: None, jobs: 0, waiting_route: None, brings: HashMap::new(),
             preview_job: None, preview_next: None, preview_tickets: BTreeMap::new(), answer_notes: HashMap::new(), refused_preview: None,
             last_refusal: None, last_commit: None, refusals: 0,
@@ -620,6 +650,7 @@ impl Engine {
             board_hashes: std::cell::RefCell::new(Vec::new()),
             docs: None, held: VecDeque::new(), eval: None, evals: 0, typing: None,
         };
+        engine.refresh_profiles(true, &mut BTreeMap::new());
         engine.sync_sheets();
         engine
     }
@@ -642,7 +673,76 @@ impl Engine {
     /// the source map and the documents.
     pub fn with_docs(mut self, docs: Docs) -> Engine {
         self.docs = Some(docs);
+        let mut deltas = BTreeMap::new();
+        self.refresh_profiles(false, &mut deltas);
+        if !deltas.is_empty() {
+            // A full load stays exact. A board-first load leaves its pending work on the pool.
+            let update = if self.results.boards.iter().any(|b| b.pending.whole || !b.pending.zones.is_empty()) {
+                engines::update_held
+            } else {
+                engines::update_with
+            };
+            self.results = update(&self.results, &self.design, &deltas.into_iter().collect::<Vec<_>>(), &self.factories);
+        }
         self
+    }
+
+    /// Rebuild in document and statement order. A change to another document only compares
+    /// profile revisions. An unchanged view costs one pointer comparison on the strand.
+    fn refresh_profiles(&mut self, base_changed: bool, deltas: &mut BTreeMap<BoardId, BoardDelta>) -> bool {
+        let view = self.docs.as_ref().map(Docs::view);
+        if !base_changed && view.is_none_or(|v| self.profile_view.as_ptr() == Arc::as_ptr(v)) { return false; }
+        let documents = view.into_iter().flat_map(|v| &v.texts)
+            .filter(|t| DocKind::of_name(&t.name) == Some(DocKind::Profile));
+        self.profile_view = view.map_or_else(Weak::new, Arc::downgrade);
+        let inputs = documents.clone().map(|t| (t.doc, t.rev));
+        if !base_changed && inputs.clone().eq(self.profile_inputs.iter().copied()) { return false; }
+        self.profile_inputs = inputs.collect();
+
+        let mut profiles = Vec::new();
+        let mut factories = (*self.base_factories).clone();
+        for def in profile_doc::builtins() {
+            if let Some(caps) = factories.get(&def.name) {
+                profiles.push(ProfileDef { caps: caps.clone(), ..def.clone() });
+            }
+        }
+        // Hosts may also supply named minima directly through SetFactories.
+        for (name, caps) in &factories {
+            if !profile_doc::builtins().iter().any(|p| p.name == *name) {
+                profiles.push(ProfileDef { name: name.clone(), tier: None, format: fab_elec_cam::PROFILES[0].into(),
+                    caps: caps.clone(), span: 0..0 });
+            }
+        }
+        let mut names: HashSet<_> = profiles.iter().map(|p| p.name.to_ascii_lowercase()).collect();
+        let mut diags = Vec::new();
+        for text in documents {
+            let (defs, errors) = profile_doc::read(text.doc, &text.text);
+            diags.extend(errors);
+            for mut def in defs {
+                if !names.insert(def.name.to_ascii_lowercase()) {
+                    diags.push(fab_elec_core::Diag::error(format!("factory profile {:?} is already defined", def.name),
+                        vec![Sel::Source { doc: text.doc, start: def.span.start, end: def.span.end }]));
+                    continue;
+                }
+                if let Some(old) = self.factories.get(&def.name).filter(|c| **c == def.caps) {
+                    def.caps = old.clone();
+                }
+                factories.insert(def.name.clone(), def.caps.clone());
+                profiles.push(def);
+            }
+        }
+        for unit in &self.design.units {
+            let (Some(name), Some(board)) = (&unit.factory, &unit.board) else { continue };
+            if self.factories.get(name).map(Arc::as_ptr) != factories.get(name).map(Arc::as_ptr) {
+                engines::merge_delta(deltas.entry(unit.id).or_default(), &BoardDelta {
+                    global: true, bbox: board.outline_bbox(), ..Default::default()
+                });
+            }
+        }
+        if base_changed || factories != *self.factories { self.factories = Arc::new(factories); }
+        self.profiles = Arc::new(profiles);
+        self.profile_diags = Arc::new(diags);
+        true
     }
 
     /// Keep the plate's registered mesh keys for every later circuit adoption.
@@ -674,7 +774,7 @@ impl Engine {
             .with_results_resolver(&crate::board_actions::STITCH, crate::board_actions::stitch)
             .with_resolver("elec.place", crate::board_actions::place)
             .with_resolver("elec.part.body.set", crate::model_actions::body_set)
-            .with_resolver("elec.factory.set", crate::edit_actions::factory_set)
+            .register("elec.factory.set", ActionResolver::WithProfiles(crate::edit_actions::factory_set))
             .with_resolver("elec.stackup.set", crate::board_settings::resolve)
             .with_resolver("elec.rules.set", crate::board_settings::resolve)
             .with_resolver("elec.part.add", crate::sheet_actions::part_add)
@@ -878,7 +978,9 @@ impl Engine {
             }
             applied
         };
+        let mut profiles_changed = false;
         loop {
+            profiles_changed |= self.refresh_profiles(false, &mut deltas);
             let resolver = queue.front().and_then(|call| self.resolver_for(&call.cmd));
             if (matches!(resolver, Some(ActionResolver::WithResults(..))) || (queue.is_empty() && !self.waiting_for_fills.is_empty()))
                 && self.held.is_empty() && !self.eval_blocked() {
@@ -1006,6 +1108,7 @@ impl Engine {
                     let resolved = match resolver {
                         Some(resolve) => match resolve {
                             ActionResolver::WithResults(_, f) => f(&self.design, &self.results, &tool, &args),
+                            ActionResolver::WithProfiles(f) => f(&self.design, &self.profiles, &tool, &args),
                             ActionResolver::Plain(f) => f(&self.design, self.docs.as_ref(), &tool, &args),
                             ActionResolver::Authored(f) => f(&self.design, self.docs.as_ref(), &tool, &args, by),
                         }.map_err(|diag| Refused {
@@ -1474,20 +1577,10 @@ impl Engine {
                     }
                 }
                 Cmd::SetFactories(factories) => {
-                    for unit in &self.design.units {
-                        let (Some(name), Some(board)) = (&unit.factory, &unit.board) else { continue };
-                        let same = match (self.factories.get(name), factories.get(name)) {
-                            (Some(old), Some(new)) => Arc::ptr_eq(old, new),
-                            (None, None) => true,
-                            _ => false,
-                        };
-                        if !same {
-                            engines::merge_delta(deltas.entry(unit.id).or_default(), &BoardDelta {
-                                global: true, bbox: board.outline_bbox(), ..Default::default()
-                            });
-                        }
+                    if !Arc::ptr_eq(&self.base_factories, &factories) {
+                        self.base_factories = factories;
+                        profiles_changed |= self.refresh_profiles(true, &mut deltas);
                     }
-                    self.factories = factories;
                 }
                 Cmd::CaseOutcome { unit, stamp, reason } => {
                     if let Some((ticket, _, job)) = &self.waiting_route {
@@ -1718,7 +1811,7 @@ impl Engine {
             self.refusal_outcome(Some(ticket), &mut outcomes);
             refusal_changed = true;
         }
-        if changed || refreshed || preview_changed || case_changed || refusal_changed || self.last_commit != commit_before || !deltas.is_empty()
+        if changed || profiles_changed || refreshed || preview_changed || case_changed || refusal_changed || self.last_commit != commit_before || !deltas.is_empty()
             || self.preview.as_ref().map(|p| p.sample.seq) != preview_before {
             publish(self.make_snapshot(StageFlags::NONE));
             merged = false;
@@ -2026,7 +2119,8 @@ impl Engine {
                 created.extend(done.placed);
                 let keys = with_assets(&self.mesh_keys, &verified.edit.assets);
                 let (design, deltas, replaced) = swap_evaluated(
-                    &self.design, std::mem::take(&mut verified.evaluated.design), &done.same_boards, [&*keys, &self.library_keys],
+                    &self.design, std::mem::take(&mut verified.evaluated.design),
+                    |id, name| docs.board_document(id).is_some() || has_board_doc(&verified.sources, name), &done.same_boards, [&*keys, &self.library_keys],
                 );
                 let results = engines::update_held(&self.results, &design, &deltas, &self.factories);
                 let sheets = self.preview_sheets(&design);
@@ -2188,13 +2282,17 @@ impl Engine {
 
     /// Dispatch history by entry kind; failed text restores the model before the head moves.
     /// A board entry whose units' epochs moved takes the text path, and an evaluation brings the
-    /// board along; its system ops still go to the model (G1: no text holds them yet).
+    /// board and its factory along. Other system ops still go to the model.
     fn history(&mut self, entry: &OpEntry, undo: bool) -> Result<Batch, Refused> {
         let (ops, text) = if undo { (&entry.inverse, &entry.text_inverse) } else { (&entry.ops, &entry.text) };
         if let Some(asset) = text.assets.iter().find(|asset| asset.available && self.mesh_keys.get(&asset.name).is_some_and(|held| *held != asset.key)) {
             return Err(Refused { text: format!("{} holds other bytes since this step: a changed asset reloads the bed's documents", asset.name), site: None });
         }
-        let system_only = || ops.iter().filter(|op| matches!(op, DesignOp::Sys(_))).cloned().collect::<Vec<_>>();
+        let system_only = || ops.iter().filter(|op| match op {
+            DesignOp::Sys(SysOp::SetFactory { unit, .. }) => !entry.epochs.iter().any(|(u, _)| u == unit),
+            DesignOp::Sys(_) => true,
+            _ => false,
+        }).cloned().collect::<Vec<_>>();
         let (model, follows): (std::borrow::Cow<[DesignOp]>, bool) = match entry.kind {
             EntryKind::Board => {
                 let current = self.docs.as_ref().is_none_or(|docs| entry.epochs.iter().all(|(unit, epoch)| docs.epoch(*unit) == *epoch));
@@ -2231,8 +2329,10 @@ impl Engine {
 
     /// Commit the shared swap; per result O(documents + metadata), plus the swap's changed-unit work.
     fn adopt(&mut self, sources: Option<Sources>, mut evaluated: Evaluated, benches: Arc<Vec<BenchView>>, same_boards: &[BoardId], deltas: &mut BTreeMap<BoardId, BoardDelta>) -> bool {
+        let docs = self.docs.as_ref().expect("adoption has documents");
         let (design, changes, replaced) = swap_evaluated(
-            &self.design, std::mem::take(&mut evaluated.design), same_boards, [&self.mesh_keys, &self.library_keys],
+            &self.design, std::mem::take(&mut evaluated.design),
+            |id, name| docs.board_document(id).is_some() || has_board_doc(sources.as_ref().unwrap_or(docs.sources()), name), same_boards, [&self.mesh_keys, &self.library_keys],
         );
         let changed = !Arc::ptr_eq(&design, &self.design);
         self.design = design;
@@ -2399,7 +2499,7 @@ impl Engine {
 
     /// With documents: the model first (the validator), then the splice of the commit's board ops
     /// into the text. A splice that fails restores the design as it was: an O(1) rollback,
-    /// generations and item allocator included. System ops stay model-only (gap G1).
+    /// generations and item allocator included. The factory header belongs to the board document.
     fn commit(&mut self, ops: Vec<DesignOp>, label: String, expect: Option<(BoardId, ContentHash)>, by: By, place_ticket: Option<Ticket>) -> Result<Batch, Refused> {
         self.check_expect(expect)?;
         let before = self.docs.is_some().then(|| self.design.clone());
@@ -2410,10 +2510,24 @@ impl Engine {
         let mut text_inverse = TextStep::default();
         let mut epochs = Vec::new();
         if let (Some(docs), Some(before)) = (&mut self.docs, before) {
-            let is_board = |op: &DesignOp| matches!(op, DesignOp::Board { .. });
-            let board: Option<Vec<DesignOp>> = (!ops.iter().all(is_board)).then(|| ops.iter().filter(|op| is_board(op)).cloned().collect());
-            let board = board.as_deref().unwrap_or(&ops);
-            if !board.is_empty() {
+            let written_unit = |op: &DesignOp| match op {
+                DesignOp::Board { unit, .. } => Some(*unit),
+                DesignOp::Sys(SysOp::SetFactory { unit, .. }) if docs.board_document(*unit).is_some() => Some(*unit),
+                _ => None,
+            };
+            let mut count = 0;
+            for unit in ops.iter().filter_map(&written_unit) {
+                count += 1;
+                if !epochs.iter().any(|(u, _)| *u == unit) {
+                    epochs.push((unit, docs.epoch(unit)));
+                }
+            }
+            if count > 0 {
+                let selected;
+                let board = if count == ops.len() { &ops[..] } else {
+                    selected = ops.iter().filter(|op| written_unit(op).is_some()).cloned().collect::<Vec<_>>();
+                    &selected
+                };
                 match docs.commit(&before, board) {
                     Ok((forward, inverse)) => (text, text_inverse) = (forward, inverse),
                     Err(diag) => {
@@ -2422,19 +2536,11 @@ impl Engine {
                         return Err(Refused { text: diag.message, site });
                     }
                 }
-                for op in board {
-                    if let DesignOp::Board { unit, .. } = op {
-                        if !epochs.iter().any(|(u, _)| u == unit) {
-                            epochs.push((*unit, docs.epoch(*unit)));
-                        }
-                    }
-                }
             }
         }
         self.typing = None;
-        // A batch with board ops is a board entry (its system ops ride along on the model, G1);
-        // only a batch of system ops alone is a system entry.
-        let kind = if ops.iter().any(|op| matches!(op, DesignOp::Board { .. })) || ops.is_empty() { EntryKind::Board } else { EntryKind::System };
+        // A spliced factory header follows the same text and epoch history as the board.
+        let kind = if !epochs.is_empty() || ops.iter().any(|op| matches!(op, DesignOp::Board { .. })) || ops.is_empty() { EntryKind::Board } else { EntryKind::System };
         if let Some((ticket, bring)) = place_ticket.and_then(|t| self.brings.remove(&t).map(|b| (t, b))) {
             if let Some(why) = bring.separate_step(&self.log) {
                 self.answer_notes.entry(ticket).or_default().push(("undo".into(), why));
@@ -2576,6 +2682,51 @@ impl Engine {
         }).collect()
     }
 
+    /// Board-wide factory checks share the snapshot merge with DRC. A fresh board or
+    /// capability set costs one outline walk, the profile's offered sizes, and four minima.
+    fn factory_findings(&self) -> Vec<Violation> {
+        let design = self.preview.as_ref().map_or(&self.design, |p| &p.design);
+        let mut cache = self.factory_checks.borrow_mut();
+        cache.retain(|id, _| design.unit(*id).is_some_and(|u| u.factory.is_some() && u.board.is_some()));
+        let mut out = Vec::new();
+        for unit in &design.units {
+            let (Some(board), Some(name)) = (&unit.board, &unit.factory) else { continue };
+            let caps = self.factories.get(name);
+            let doc = if caps.is_none() {
+                match self.preview.as_ref().and_then(|p| p.carry.as_ref()) {
+                    Some(carry) => carry.sources.find(&format!("{}.pcb.splash", unit.name)).and_then(|id| carry.sources.doc(id)),
+                    None => self.docs.as_ref().and_then(|docs| docs.board_document(unit.id)).filter(|d| d.present),
+                }
+            } else { None };
+            let current = cache.get(&unit.id).filter(|c| c.board.as_ptr() == Arc::as_ptr(board)
+                && c.profile == *name && c.factories.as_ptr() == Arc::as_ptr(&self.factories)
+                && match (&c.source, doc) {
+                    (Some((id, text)), Some(d)) => *id == d.id && std::ptr::eq(text.as_ptr(), Arc::as_ptr(&d.text)),
+                    (None, None) => true, _ => false,
+                });
+            let held = if let Some(current) = current { current } else {
+                let findings = if let Some(caps) = caps {
+                    let mut findings = fab_elec_cam::caps::board_limits(board, caps, name, unit.id);
+                    findings.extend(fab_elec_cam::caps::raised_rules(board, caps, name));
+                    findings
+                } else {
+                    let known = self.profiles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ");
+                    let site = doc.and_then(|d| fab_elec_lang::board_doc::factory_site(d.id, &d.text)).unwrap_or(Sel::Unit(unit.id));
+                    vec![Violation::new(CheckKind::Custom("factory.unknown".into()), Severity::Error,
+                        Some(unit.id), vec![site], &format!("factory:{name}:unknown"),
+                        format!("factory {name:?} is not a known profile; known: {known}"))
+                        .hint("choose a listed factory or correct the profile document")]
+                };
+                cache.insert(unit.id, FactoryChecks { board: Arc::downgrade(board), profile: name.clone(),
+                    factories: Arc::downgrade(&self.factories), source: doc.map(|d| (d.id, Arc::downgrade(&d.text))), findings });
+                &cache[&unit.id]
+            };
+            out.extend_from_slice(&held.findings);
+        }
+        out.sort_by_key(|v| v.id);
+        out
+    }
+
     /// Merge checks, case findings and session notes in linear time once the live notes are sorted.
     fn make_snapshot(&self, mut stale: StageFlags) -> Arc<DesignSnapshot> {
         if self.eval_blocked() || self.preview_job.is_some() {
@@ -2621,7 +2772,8 @@ impl Engine {
         let checks = engines::violations(results);
         let live = self.preview.as_ref().and_then(|p| sharp_notes(&p.sample));
         // Checks win ties. A live note for the same track shows its newest corner.
-        let mut extra = [self.case_sorted.as_slice(), live.as_ref().map_or(&[][..], |(_, notes)| notes.as_slice()),
+        let factory = self.factory_findings();
+        let mut extra = [factory.as_slice(), self.case_sorted.as_slice(), live.as_ref().map_or(&[][..], |(_, notes)| notes.as_slice()),
             self.notes_sorted.as_slice()];
         let count: usize = extra.iter().map(|list| list.len()).sum();
         let violations = if count == 0 {
@@ -2647,6 +2799,7 @@ impl Engine {
             out
         };
         Arc::new(DesignSnapshot {
+            profiles: self.profiles.clone(), profile_diags: self.profile_diags.clone(),
             design: self.design.clone(),
             preview: self.preview.as_ref().map(|p| p.design.clone()),
             preview_tag: self.preview.as_ref().map(|p| p.sample.tag),
@@ -2679,11 +2832,15 @@ impl Engine {
     }
 }
 
+fn has_board_doc(sources: &Sources, name: &str) -> bool {
+    sources.find(&format!("{name}.pcb.splash")).is_some()
+}
+
 /// Per result: unit lookups, changed components' mesh resolution, and O(items) per replaced board.
 /// A changed unit's bodies resolve through `mesh_keys` in order: the plate's files, then the part
 /// library's models (a resolved key is no project path, so a later map leaves it).
 fn swap_evaluated(
-    current: &Arc<Design>, mut evaluated: Design, same_boards: &[BoardId], mesh_keys: [&BTreeMap<String, String>; 2],
+    current: &Arc<Design>, mut evaluated: Design, document_factory: impl Fn(BoardId, &str) -> bool, same_boards: &[BoardId], mesh_keys: [&BTreeMap<String, String>; 2],
 ) -> (Arc<Design>, Vec<(BoardId, BoardDelta)>, Vec<BoardId>) {
     let mut design = (**current).clone();
     let mut changed = false;
@@ -2698,6 +2855,12 @@ fn swap_evaluated(
         if let Some(old) = design.units.iter_mut().find(|old| old.id == unit.id) {
             if !Arc::ptr_eq(&old.circuit, &unit.circuit) {
                 old.circuit = unit.circuit.clone();
+                changed = true;
+            }
+            if old.factory != unit.factory && document_factory(unit.id, &unit.name) {
+                old.factory = unit.factory.clone();
+                let bbox = old.board.as_ref().map_or(Default::default(), |board| board.outline_bbox());
+                fold(&mut deltas, [(unit.id, BoardDelta { global: true, bbox, ..Default::default() })]);
                 changed = true;
             }
             if old.supplied != unit.supplied {
@@ -2748,15 +2911,10 @@ fn swap_evaluated(
     design.units.retain(|unit| evaluated.units.iter().any(|new| new.id == unit.id));
     changed |= design.units.len() != before;
     // THE CARRY (G1): step 6 deletes this block when system text is re-lowered here.
-    // Links, assembly, bindings and each existing unit's factory remain the engine's.
+    // Links, assembly and bindings remain the engine's.
     design.links = current.links.clone();
     design.assembly = current.assembly.clone();
     design.bindings = current.bindings.clone();
-    for unit in &mut design.units {
-        if let Some(old) = current.unit(unit.id) {
-            unit.factory = old.factory.clone();
-        }
-    }
     // A re-lowered board keeps the derived items its old board had (a case's keepouts): no text
     // writes them, and their source replaces them when it next publishes. O(items) per replaced
     // board to find them, plus `Design::set_derived` per source.

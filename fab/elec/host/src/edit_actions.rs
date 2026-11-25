@@ -313,19 +313,17 @@ pub fn board_unit<'a>(design: &'a Design, field: &str, name: Option<&str>) -> Re
     }
 }
 
-/// `elec.factory.set`: a built-in factory profile for a board, written as its document's
+/// `elec.factory.set`: a factory profile for a board, written as its document's
 /// `factory(..)` line (the person's path: typing that line). Its capabilities then raise the
 /// board's effective rules. O(units + profiles).
-pub fn factory_set(design: &Design, _docs: Option<&Docs>, tool: &str, args: &[(String, String)]) -> Result<Plan, Diag> {
+pub fn factory_set(design: &Design, profiles: &[fab_elec_cam::profile_doc::ProfileDef], tool: &str, args: &[(String, String)]) -> Result<Plan, Diag> {
     let def = fab_elec_cam::actions::ACTIONS.iter().find(|def| def.name == tool)
         .ok_or_else(|| error("tool", format_args!("unknown {tool}")))?;
     check_tool(tool, def, args)?;
     let unit = board_unit(design, "board", arg(args, "board"))?;
     let asked = arg(args, "profile").expect("required field checked").trim();
-    let profile = fab_elec_cam::PROFILES.iter().find(|name| name.eq_ignore_ascii_case(asked)).ok_or_else(|| {
-        error("profile", format_args!("no factory profile {asked}; the built-in ones are {}", fab_elec_cam::PROFILES.join(", ")))
-    })?;
-    if unit.factory.as_deref() == Some(*profile) {
+    let profile = &fab_elec_cam::profile_doc::lookup(profiles, asked).map_err(|why| error("profile", why))?.name;
+    if unit.factory.as_deref() == Some(profile.as_str()) {
         return Err(error("profile", format_args!("{} is made by {profile} already", unit.name)));
     }
     Ok(Plan::Edit(Resolved {

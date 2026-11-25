@@ -31,7 +31,9 @@
 //! (`congest`) of the round before. A part no pull holds goes to the quietest point of its optimal
 //! region (`quiet`): two-pin parts on a long net (pull-ups, series resistors) step out of the
 //! traffic their net shares with others, while an IC, whose many nets pin its region to a point,
-//! stays. The rounds end when one does not lower the map's overflow, and the best is kept.
+//! stays. And each part keeps a halo for the tracks that overflow where it stands (`raise`): room
+//! goes where the demand is, not to every part alike. A halo never shrinks, so the rounds cannot
+//! cycle; they end when one does not lower the map's overflow, and the best is kept.
 //!
 //! Cost: O(n^2) to pick the order for n parts, plus four nearest searches per part. Each net keeps
 //! the box of its standing pins, so a part's wirelength and pull cost O(its nets). A demand round
@@ -39,7 +41,7 @@
 //! cells under it); the rounds are few, since each must lower an integer overflow.
 
 use super::cluster::{clusters, Clusters, Pull};
-use super::congest::{congestion, default_cell, CongestionMap};
+use super::congest::{congestion, default_cell, pitch, CongestionMap};
 use super::free::Free;
 use super::{PNet, PinRef, PlaceProblem, Pose};
 use fab_elec_board::placement::{body_at, pads_box};
@@ -57,7 +59,8 @@ pub struct SeedOpts {
     /// (`Free::with_halo`); empty packs parts as tight as legal. A decoupling capacitor keeps none
     /// of its own and counts as part of its IC: others keep the IC's halo clear of it too.
     pub halos: BTreeMap<ItemId, Nm>,
-    /// Seed again in rounds by routing demand, while each lowers the map's overflow.
+    /// Seed again in rounds by routing demand (quiet points and halos from the map of the round
+    /// before), while each lowers the map's overflow.
     pub demand: bool,
 }
 
@@ -108,7 +111,7 @@ pub fn seed(board: &Board, circuit: &Circuit, problem: &PlaceProblem, poses: &mu
     // With spacing on, a decoupling capacitor is part of its IC's body: it keeps the offset from
     // its IC that the packed placement gave it, and the IC goes only where its capacitors fit.
     let mut bodies = Bodies::new();
-    if !opts.halos.is_empty() {
+    if !opts.halos.is_empty() || opts.demand {
         let mut packed = poses.to_vec();
         seed(board, circuit, problem, &mut packed, &SeedOpts { halos: BTreeMap::new(), demand: false, ..opts.clone() });
         let index = |c: CompId| problem.movables.iter().position(|m| m.comp == c);
@@ -120,12 +123,14 @@ pub fn seed(board: &Board, circuit: &Circuit, problem: &PlaceProblem, poses: &mu
         }
     }
     // A part that found no room goes first on the next pass, while that leaves fewer without room.
-    let run = |map: Option<&CongestionMap>| {
+    let none = Bodies::new();
+    let run = |map: Option<&CongestionMap>, halos: &BTreeMap<ItemId, Nm>| {
+        let bodies = if halos.is_empty() { &none } else { &bodies };
         let mut first = Vec::new();
         let mut best: Option<(SeedReport, Vec<Pose>)> = None;
         loop {
             let mut trial = poses.to_vec();
-            let report = pass(board, problem, &found, &intents, &bodies, &first, &mut trial, opts, map);
+            let report = pass(board, problem, &found, &intents, bodies, &first, &mut trial, opts.grid, halos, map);
             let new: Vec<usize> = report.unplaced.iter().copied().filter(|u| !first.contains(u)).collect();
             let done = report.unplaced.is_empty() || new.is_empty();
             if best.as_ref().is_none_or(|(b, _)| report.unplaced.len() < b.unplaced.len()) {
@@ -136,14 +141,16 @@ pub fn seed(board: &Board, circuit: &Circuit, problem: &PlaceProblem, poses: &mu
         }
         best.expect("one pass ran")
     };
-    let (mut report, mut trial) = run(None);
+    let (mut report, mut trial) = run(None, &opts.halos);
     // Each round seeds with the map of the round before, and is kept while it lowers the map's
     // overflow (a non-negative integer, so the rounds end) and leaves no more parts without room.
     if opts.demand {
-        let cell = default_cell(board);
+        let (cell, pitch) = (default_cell(board), pitch(board));
         let mut map = congestion(board, problem, &trial, cell);
+        let mut halos = opts.halos.clone();
         loop {
-            let (next_report, next) = run(Some(&map));
+            raise(board, problem, &trial, &map, pitch, &mut halos);
+            let (next_report, next) = run(Some(&map), &halos);
             let next_map = congestion(board, problem, &next, cell);
             if next_map.over() >= map.over() || next_report.unplaced.len() > report.unplaced.len() { break }
             let rounds = report.rounds + 1;
@@ -218,8 +225,8 @@ pub(crate) fn edge_rotation(part: &Placed, body: Option<&Body3d>, side: Side, ed
 /// One constructive pass: the parts of `first` in that order, then the rest by pull.
 #[allow(clippy::too_many_arguments)]
 fn pass(
-    board: &Board, problem: &PlaceProblem, found: &Clusters, intents: &Intents, bodies: &Bodies, first: &[usize], poses: &mut [Pose], opts: &SeedOpts,
-    map: Option<&CongestionMap>,
+    board: &Board, problem: &PlaceProblem, found: &Clusters, intents: &Intents, bodies: &Bodies, first: &[usize], poses: &mut [Pose], grid: Nm,
+    halos: &BTreeMap<ItemId, Nm>, map: Option<&CongestionMap>,
 ) -> SeedReport {
     let n = poses.len();
     let anchor: Vec<bool> = problem.movables.iter().map(|m| intents.stays.contains(&m.comp)).collect();
@@ -227,10 +234,10 @@ fn pass(
     let moving: BTreeSet<_> = problem.movables.iter().map(|m| m.item).collect();
     let mut free = Free::new(board, &moving, BTreeSet::new());
     let decap: BTreeSet<CompId> = found.decoupling.iter().map(|&(cap, _)| cap).collect();
-    if !opts.halos.is_empty() {
+    if !halos.is_empty() {
         let of_ic: BTreeMap<ItemId, ItemId> = found.decoupling.iter()
             .filter_map(|&(cap, ic)| Some((board.placed_of(cap)?.id, board.placed_of(ic)?.id))).collect();
-        let halos = opts.halos.clone();
+        let halos = halos.clone();
         let body = of_ic.clone();
         free = free.with_halo(
             move |p: &Placed| halos.get(of_ic.get(&p.id).unwrap_or(&p.id)).copied().unwrap_or(0),
@@ -277,7 +284,7 @@ fn pass(
         let want = own.map_or(want, |pad| want.sub(problem.movables[m].pad_at(pad, Pose { at: P::ZERO, rot, side })));
         let pose = Pose { at: want, rot, side };
         let item = problem.movables[m].item;
-        match free.nearest_on_edge(item, pose, opts.grid, edge).or_else(|| free.nearest(item, pose, opts.grid)) {
+        match free.nearest_on_edge(item, pose, grid, edge).or_else(|| free.nearest(item, pose, grid)) {
             Some(at) => {
                 placed[m] = true;
                 stand(problem, &incident[m], &mut standing, &mut free, poses, m, Pose { at, ..pose });
@@ -338,13 +345,13 @@ fn pass(
             // body, the nearest where its capacitors fit too. Only where no spot is, the nearest
             // after all (the intent then shows as broken; spacing never leaves a part out).
             let at = if decap.contains(&problem.movables[m].comp) {
-                (!nears.is_empty()).then(|| free.nearest_with(item, wanted, opts.grid, &within)).flatten()
-                    .or_else(|| free.nearest(item, wanted, opts.grid))
+                (!nears.is_empty()).then(|| free.nearest_with(item, wanted, grid, &within)).flatten()
+                    .or_else(|| free.nearest(item, wanted, grid))
             } else if bodies.contains_key(&m) || !nears.is_empty() {
                 let fit = |at: P| within(at) && members(at).all(|(c, pose)| free.fits(problem.movables[c].item, pose));
-                free.nearest_spaced_with(item, wanted, opts.grid, &fit).or_else(|| free.nearest_spaced(item, wanted, opts.grid))
+                free.nearest_spaced_with(item, wanted, grid, &fit).or_else(|| free.nearest_spaced(item, wanted, grid))
             } else {
-                free.nearest_spaced(item, wanted, opts.grid)
+                free.nearest_spaced(item, wanted, grid)
             };
             let Some(at) = at else { continue };
             let pose = Pose { at, rot, side };
@@ -445,7 +452,7 @@ fn want(
 /// adds the least half-perimeter. Of each cell the region touches, its point nearest `old` is
 /// judged by the demand in the cells under the part's courtyard there (by area), its own nets'
 /// wire left out, or a part would flee its own wire; the least wins, ties by distance to `old`,
-/// then row, then column. A region within one cell (an IC's, pinned by its many nets) keeps `old`.
+/// then row and column. A region within one cell (an IC's, pinned by its many nets) keeps `old`.
 #[allow(clippy::too_many_arguments)]
 fn quiet(board: &Board, map: &CongestionMap, problem: &PlaceProblem, incident: &[(usize, Vec<PadIx>)], standing: &[BBox], poses: &[Pose], m: usize, old: P) -> P {
     let (mut xs, mut ys, mut own) = (Vec::new(), Vec::new(), BTreeSet::new());
@@ -453,61 +460,63 @@ fn quiet(board: &Board, map: &CongestionMap, problem: &PlaceProblem, incident: &
         let (net, b) = (&problem.nets[*i], standing[*i]);
         if net.weight == 0 || b.is_empty() { continue }
         let w = i128::from(net.weight / (PNet::UNIT_WEIGHT >> 16)).max(1);
-        xs.extend([(i64::from(b.min.x), w), (i64::from(b.max.x), w)]);
-        ys.extend([(i64::from(b.min.y), w), (i64::from(b.max.y), w)]);
+        xs.extend([(b.min.x, w), (b.max.x, w)]);
+        ys.extend([(b.min.y, w), (b.max.y, w)]);
         own.insert(net.net);
     }
-    if xs.is_empty() || map.w * map.h == 0 {
-        return old;
-    }
-    let median = |mut v: Vec<(i64, i128)>| {
+    let median = |mut v: Vec<(Nm, i128)>| {
         v.sort_unstable();
-        let half = |acc: &mut i128, e: &(i64, i128), total: i128| { *acc += e.1; 2 * *acc >= total };
         let total: i128 = v.iter().map(|e| e.1).sum();
+        let half = |acc: &mut i128, e: &&(Nm, i128)| { *acc += e.1; 2 * *acc >= total };
         let (mut a, mut b) = (0, 0);
-        let lo = v.iter().find(|e| half(&mut a, e, total)).map_or(0, |e| e.0);
-        let hi = v.iter().rev().find(|e| half(&mut b, e, total)).map_or(0, |e| e.0);
+        let lo = v.iter().find(|e| half(&mut a, e)).map_or(0, |e| e.0);
+        let hi = v.iter().rev().find(|e| half(&mut b, e)).map_or(0, |e| e.0);
         (lo, hi.max(lo))
     };
+    if xs.is_empty() {
+        return old;
+    }
     let ((x0, x1), (y0, y1)) = (median(xs), median(ys));
-    let cell = i64::from(map.cell);
-    let (ox, oy) = (i64::from(map.origin.x), i64::from(map.origin.y));
-    let col = |x: i64| ((x - ox).div_euclid(cell)).clamp(0, map.w as i64 - 1) as usize;
-    let row = |y: i64| ((y - oy).div_euclid(cell)).clamp(0, map.h as i64 - 1) as usize;
-    let (c0, c1, r0, r1) = (col(x0), col(x1), row(y0), row(y1));
-    if c0 == c1 && r0 == r1 {
+    let region = BBox::new(P::new(x0, y0), P::new(x1, y1));
+    let cells: Vec<usize> = map.cells_under(region).collect();
+    if cells.len() < 2 {
         return old;
     }
     let court = board.placed_item(problem.movables[m].item)
         .map_or(BBox::EMPTY, |p| body_at(p, P::ZERO, poses[m].rot, poses[m].side, true).bbox());
     let court = if court.is_empty() { BBox::point(P::ZERO) } else { court };
     let load = |at: P| -> i128 {
-        let (bx0, bx1) = (i64::from(court.min.x) + i64::from(at.x), i64::from(court.max.x) + i64::from(at.x));
-        let (by0, by1) = (i64::from(court.min.y) + i64::from(at.y), i64::from(court.max.y) + i64::from(at.y));
-        let mut sum = 0;
-        for r in row(by0)..=row(by1) {
-            for c in col(bx0)..=col(bx1) {
-                let (lx, ly) = (ox + c as i64 * cell, oy + r as i64 * cell);
-                let dx = (bx1.min(lx + cell) - bx0.max(lx)).max(1);
-                let dy = (by1.min(ly + cell) - by0.max(ly)).max(1);
-                let i = r * map.w + c;
-                let mine: i64 = map.wire_in(i).iter().filter(|(n, _)| own.contains(n)).map(|e| e.1).sum();
-                sum += i128::from(map.demand[i] - mine) * i128::from(dx) * i128::from(dy);
-            }
-        }
-        sum
+        let b = BBox::new(court.min.add(at), court.max.add(at));
+        map.cells_under(b).map(|i| {
+            let c = map.cell_box(i);
+            let dx = (i64::from(b.max.x.min(c.max.x)) - i64::from(b.min.x.max(c.min.x))).max(1);
+            let dy = (i64::from(b.max.y.min(c.max.y)) - i64::from(b.min.y.max(c.min.y))).max(1);
+            let mine: i64 = map.wire_in(i).iter().filter(|(n, _)| own.contains(n)).map(|e| e.1).sum();
+            i128::from(map.demand[i] - mine) * i128::from(dx) * i128::from(dy)
+        }).sum()
     };
-    let mut best: Option<((i128, i128, usize, usize), P)> = None;
-    for r in r0..=r1 {
-        for c in c0..=c1 {
-            let (lx, ly) = (ox + c as i64 * cell, oy + r as i64 * cell);
-            let pick = |v: i64, lo: i64, hi: i64| v.clamp(lo, hi.max(lo)) as Nm;
-            let at = P::new(pick(i64::from(old.x), x0.max(lx), x1.min(lx + cell)), pick(i64::from(old.y), y0.max(ly), y1.min(ly + cell)));
-            let key = (load(at), at.dist2(old), r, c);
-            if best.as_ref().is_none_or(|(k, _)| key < *k) {
-                best = Some((key, at));
-            }
+    let pick = |v: Nm, lo: Nm, hi: Nm| v.clamp(lo, hi.max(lo));
+    cells.into_iter().map(|i| {
+        let c = map.cell_box(i);
+        let at = P::new(pick(old.x, x0.max(c.min.x), x1.min(c.max.x)), pick(old.y, y0.max(c.min.y), y1.min(c.max.y)));
+        ((load(at), at.dist2(old), i), at)
+    }).min().map_or(old, |(_, at)| at)
+}
+
+/// Raise each part's halo for the tracks that overflow where it stands in `poses`: the pitch times
+/// half the overflow, in tracks, of the worst cell of `map` its courtyard touches (half, as two
+/// neighbours' halos add up: each overflowing track gets one pitch of room). A part fixed in place
+/// keeps its spot, and its halo still keeps others off. A halo never shrinks.
+fn raise(board: &Board, problem: &PlaceProblem, poses: &[Pose], map: &CongestionMap, pitch: Nm, halos: &mut BTreeMap<ItemId, Nm>) {
+    let moved: BTreeMap<ItemId, Pose> = problem.movables.iter().zip(poses).map(|(m, &pose)| (m.item, pose)).collect();
+    for p in &board.placed {
+        let pose = moved.get(&p.id).copied().unwrap_or(Pose { at: p.at, rot: p.rot, side: p.side });
+        let court = body_at(p, pose.at, pose.rot, pose.side, true).bbox();
+        let worst = map.cells_under(court).map(|i| map.overflow(i)).max().unwrap_or(0);
+        let halo = (i128::from(pitch) * i128::from(worst) / (2 * i128::from(map.cell))) as Nm;
+        if halo > 0 {
+            let h = halos.entry(p.id).or_insert(0);
+            *h = (*h).max(halo);
         }
     }
-    best.map_or(old, |(_, at)| at)
 }

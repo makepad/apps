@@ -404,6 +404,96 @@ fn two_held_leds_report_the_part_blocking_the_common_seat() {
         board.placed_of(r1).unwrap().refdes, board.placed_of(blocker).unwrap().refdes);
 }
 
+/// A changed room covers the first pose, so checking the actual offered pose distinguishes
+/// a winning re-place from metrics accidentally attached to the original proposal.
+#[test]
+fn case_guard_keeps_the_best_checked_arrangement() {
+    use crate::{JobId, PlaceJob, PlaceMode, PlacePlan, PlacePlanner, PlanVerdict, Progress};
+    use fab_elec_board::PortRoom;
+    use fab_elec_circuit::{Circuit, Intent};
+    use fab_elec_core::{CompId, PolySet};
+    use std::sync::Mutex;
+
+    #[derive(Clone)]
+    struct Stub {
+        moving: CompId,
+        fixed: CompId,
+        counts: &'static [Result<u32, &'static str>],
+        seen: Arc<Mutex<Vec<(P, Vec<PortRoom>)>>>,
+    }
+    impl PlacePlan for Stub {
+        fn open(&self) -> Result<Box<dyn PlacePlanner>, String> {
+            assert!(self.seen.lock().unwrap().is_empty(), "the worker keeps one planner across passes");
+            Ok(Box::new(self.clone()))
+        }
+    }
+    impl PlacePlanner for Stub {
+        fn plan(&mut self, board: &Board, _: &Circuit) -> Result<PlanVerdict, String> {
+            let mut seen = self.seen.lock().unwrap();
+            let at = board.placed_of(self.moving).unwrap().at;
+            let room = PolySet::rect(BBox::point(at).inflate(500_000));
+            let rooms = [self.fixed, self.moving].map(|comp|
+                PortRoom { comp, room: Some(room.clone()), keepout: None }.relative_to(board.placed_of(comp).unwrap().at)
+            ).to_vec();
+            let call = seen.len();
+            seen.push((at, rooms.clone()));
+            let refused_pipes = self.counts[call]?;
+            Ok(PlanVerdict { rooms, made_pipes: 3 - refused_pipes, refused_pipes,
+                refused: if refused_pipes == 0 { vec![] } else { vec![format!("tight channel group on call {}", call + 1)] } })
+        }
+    }
+
+    let (board, circuit) = fixture("ledctl");
+    let mut circuit = (*circuit).clone();
+    circuit.intents.retain(|i| !matches!(i, Intent::Near { .. }));
+    let circuit = Arc::new(circuit);
+    let moving = board.placed.iter().find(|p| p.refdes == "D1").unwrap().comp;
+    let fixed = board.placed.iter().find(|p| p.refdes == "D2").unwrap().comp;
+    let pool = test_pool(1);
+    const ERROR: &str = "case.splash:2:9: no plan result";
+    for counts in [&[Ok(0)][..], &[Err(ERROR)],
+        &[Ok(2), Ok(0)], &[Ok(3), Ok(1), Ok(2)], &[Ok(3), Ok(1), Err(ERROR)]] {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let job = PlaceJob { job: JobId(1), unit: board.unit, scope: vec![moving], mode: PlaceMode::Place,
+            held: 0, rooms: vec![], add: vec![], circuit: circuit.clone(),
+            plan: Some(Arc::new(Stub { moving, fixed, counts, seen: seen.clone() })) };
+        let progress = Arc::new(Progress::new());
+        let (mut last, mut partial) = (None, None);
+        super::job::run(&board, &job, &progress, &mut |_, offer, final_offer| {
+            if final_offer { last = Some(offer) }
+            else {
+                assert!(offer.rooms.is_none(), "a private re-place was offered before the comparison");
+                partial = Some(offer);
+            }
+        }, pool.clone()).unwrap();
+        let last = last.unwrap();
+        let report = last.metrics.case_plan.as_ref().unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), counts.len());
+        assert_eq!((report.calls, report.replaces), (counts.len() as u32, counts.len() as u32 - 1));
+        if counts.len() == 1 {
+            assert_eq!(last.ops, partial.unwrap().ops, "a single check preserves the chosen placement");
+            assert_eq!(report.refused_pipes, counts[0].ok());
+            if counts[0].is_err() { assert!(report.note.as_ref().unwrap().contains(ERROR)); }
+            else { assert!(report.note.is_none()); }
+            continue
+        }
+        assert_ne!(seen[0].0, seen[1].0, "the first verdict's rooms require a different pose");
+        let mut kept = (*board).clone();
+        kept.apply_all(&last.ops).unwrap();
+        assert_eq!(kept.placed_of(moving).unwrap().at, seen[1].0);
+        assert_eq!(last.rooms.as_ref().unwrap(), &seen[0].1, "the winner carries the rooms it used");
+        assert!(last.metrics.no_room.is_empty());
+        let refused = counts[1].unwrap();
+        assert_eq!((report.made_pipes, report.refused_pipes), (Some(3 - refused), Some(refused)));
+        let note = report.note.as_ref().unwrap();
+        assert!(note.contains("placed again with the case's rooms"));
+        assert_eq!(note.contains(ERROR), counts.last().unwrap().is_err());
+        assert_eq!(note.contains("tight channel group on call 2"), refused != 0);
+        assert!(!note.contains("on call 1") && !note.contains("on call 3"));
+    }
+}
+
 #[test]
 fn seat_guard_compares_unplaced_then_broken_nears_then_groups_alike_then_overflow() {
     use ConformStatus::{Kept, RefusedAlike, RefusedNear, RefusedOver, SkippedUnplaced};

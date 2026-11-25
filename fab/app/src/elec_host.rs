@@ -452,48 +452,52 @@ fn case_keepouts(ev: &Evaluated, design: &Design) -> Vec<CaseKeepouts> {
         .flat_map(|part| &part.keepouts).collect();
     design.units.iter().filter_map(|unit| {
         let board = unit.board.as_ref()?;
-        let placed: HashMap<_, _> = board.placed.iter().map(|p| (p.comp, p)).collect();
-        let mut sets: BTreeMap<String, Vec<Item>> = BTreeMap::new();
-        let mut ports = BTreeMap::new();
-        let mut missing = HashSet::new();
-        for record in records.iter().filter(|record| record.board == unit.name) {
-            if record.room && record.feature.is_none() { continue }
-            let side = match record.side {
-                fab_plate::KeepoutSide::Top => fab_elec_core::Side::Top,
-                fab_plate::KeepoutSide::Bottom => fab_elec_core::Side::Bottom,
-            };
-            let item = case_keepout(&record.name, &record.area, side, record.z);
-            let port = record.feature.as_deref().and_then(|key| {
-                let port = match fab_elec_mech::keys::feature_of_key(key) {
-                    Some(FeatureRef::Port(c, index)) if c.board == unit.id => placed.get(&c.comp).map(|&part| (part, index, key)),
-                    _ => None,
-                };
-                if port.is_none() && missing.insert((&record.name, key)) {
-                    // The case was built round a part the board no longer places there: no room
-                    // to carry, but the solid it printed still stands in the board's space.
-                    log!("electronics: case record '{}' on '{}' names no placed port '{}': no room is carried for it", record.name, unit.name, key);
-                }
-                port
-            });
-            let key = port.map(|(_, _, key)| key);
-            let port = port.map(|(part, index, _)| &mut ports.entry((part.comp, index))
-                .or_insert_with(|| (part, PortRoom { comp: part.comp, room: None, keepout: None })).1);
-            let Item::Keepout(k) = &item else { unreachable!() };
-            if record.room {
-                if let Some(port) = port { port.room = Some(k.area.clone()); }
-                continue;
-            }
-            let name = case_set(&record.name, key);
-            if let Some(port) = port {
-                let from = FeatureRef::Panel(format!("{}{name}", fab_elec_host::CASE_KEEPOUT));
-                port.keepout = k.z.map(|band| CarriedKeepout { from, area: k.area.clone(), band, side });
-            }
-            let set = sets.entry(name).or_default();
-            if !set.contains(&item) { set.push(item); }
-        }
-        let rooms = ports.into_values().map(|(p, port)| port.relative_to(p.at)).collect();
-        Some(CaseKeepouts { unit: unit.id, generation: board.generation, sets: sets.into_iter().collect(), rooms })
+        Some(board_keepouts(&unit.name, board, records.iter().copied()))
     }).collect()
+}
+
+fn board_keepouts<'a>(name: &str, board: &Board, records: impl IntoIterator<Item = &'a fab_plate::Keepout>) -> CaseKeepouts {
+    let placed: HashMap<_, _> = board.placed.iter().map(|p| (p.comp, p)).collect();
+    let mut sets: BTreeMap<String, Vec<Item>> = BTreeMap::new();
+    let mut ports = BTreeMap::new();
+    let mut missing = HashSet::new();
+    for record in records.into_iter().filter(|record| record.board == name) {
+        if record.room && record.feature.is_none() { continue }
+        let side = match record.side {
+            fab_plate::KeepoutSide::Top => fab_elec_core::Side::Top,
+            fab_plate::KeepoutSide::Bottom => fab_elec_core::Side::Bottom,
+        };
+        let item = case_keepout(&record.name, &record.area, side, record.z);
+        let port = record.feature.as_deref().and_then(|key| {
+            let port = match fab_elec_mech::keys::feature_of_key(key) {
+                Some(FeatureRef::Port(c, index)) if c.board == board.unit => placed.get(&c.comp).map(|&part| (part, index, key)),
+                _ => None,
+            };
+            if port.is_none() && missing.insert((&record.name, key)) {
+                // The case was built round a part the board no longer places there: no room
+                // to carry, but the solid it printed still stands in the board's space.
+                log!("electronics: case record '{}' on '{}' names no placed port '{}': no room is carried for it", record.name, name, key);
+            }
+            port
+        });
+        let key = port.map(|(_, _, key)| key);
+        let port = port.map(|(part, index, _)| &mut ports.entry((part.comp, index))
+            .or_insert_with(|| (part, PortRoom { comp: part.comp, room: None, keepout: None })).1);
+        let Item::Keepout(k) = &item else { unreachable!() };
+        if record.room {
+            if let Some(port) = port { port.room = Some(k.area.clone()); }
+            continue;
+        }
+        let name = case_set(&record.name, key);
+        if let Some(port) = port {
+            let from = FeatureRef::Panel(format!("{}{name}", fab_elec_host::CASE_KEEPOUT));
+            port.keepout = k.z.map(|band| CarriedKeepout { from, area: k.area.clone(), band, side });
+        }
+        let set = sets.entry(name).or_default();
+        if !set.contains(&item) { set.push(item); }
+    }
+    let rooms = ports.into_values().map(|(p, port)| port.relative_to(p.at)).collect();
+    CaseKeepouts { unit: board.unit, generation: board.generation, sets: sets.into_iter().collect(), rooms }
 }
 
 /// A case library's own rule, asked about a finished arrangement of a board: the library
@@ -501,8 +505,6 @@ fn case_keepouts(ev: &Evaluated, design: &Design) -> Vec<CaseKeepouts> {
 /// loaded into a [`ModuleIsolate`] and called with the arguments the case called it with and the
 /// ports of the arrangement. Built on the thread that asks (never the UI thread), once for a job,
 /// and dropped with it. Nothing in the route crates knows of it: they get rooms in and give poses out.
-// Only the tests ask until the place job's guard wires it (the next step).
-#[cfg(test)]
 pub(crate) struct CasePlan {
     isolate: makepad_model_script::lang::ModuleIsolate,
     call: fab_model::eval::LibraryCall,
@@ -510,14 +512,14 @@ pub(crate) struct CasePlan {
 
 /// What the rule says of an arrangement: the case's own records for it, in the plate's form, and
 /// the groups it would refuse, in the generator's words.
-#[cfg(test)]
 pub(crate) struct PlanAnswer {
     /// Every room and block record, as the case would publish them (kernel units, the board's frame).
     pub keepouts: Vec<fab_plate::Keepout>,
     pub refused: Vec<String>,
+    refused_pipes: u32,
+    made_pipes: u32,
 }
 
-#[cfg(test)]
 impl CasePlan {
     /// Load the libraries `call` was made from. O(library size), once per job.
     pub(crate) fn open(libraries: &[makepad_model_script::lang::Library], call: &fab_model::eval::LibraryCall) -> Result<Self, Vec<makepad_model_script::lang::Diag>> {
@@ -546,13 +548,81 @@ impl CasePlan {
         };
         let keepouts = match plan.get("keepouts") {
             Some(list) => read_keepouts(list, fab_model::program::UNIT).map_err(|d| vec![d])?,
-            None => Vec::new(),
+            None => return Err(vec![Diag { line: 1, col: 1, message: format!("{} returned no keepouts", self.call.function) }]),
         };
-        let refused = match plan.get("refused") {
-            Some(V::Arr(items)) => items.iter().filter_map(|v| if let V::Str(s) = v { Some(s.clone()) } else { None }).collect(),
-            _ => Vec::new(),
+        let bad = |field: &str| {
+            let (line, col) = plan.loc.unwrap_or((1, 1));
+            vec![Diag { line, col, message: format!("{} returned invalid {field}", self.call.function) }]
         };
-        Ok(PlanAnswer { keepouts: fab_model::eval::plate_keepouts(&keepouts), refused })
+        let Some(V::Arr(reasons)) = plan.get("refused") else { return Err(bad("refused")) };
+        let refused = reasons.iter().map(|v| match v { V::Str(s) => Ok(s.clone()), _ => Err(bad("refused")) }).collect::<Result<_, _>>()?;
+        let Some(V::Arr(groups)) = plan.get("groups") else { return Err(bad("groups")) };
+        let (mut made_pipes, mut refused_pipes) = (0, 0);
+        for g in groups {
+            let g = g.obj().ok_or_else(|| bad("group"))?;
+            let (Some(V::Arr(chans)), Some(V::Bool(refused))) = (g.get("chans"), g.get("refused")) else { return Err(bad("group")) };
+            let count = if *refused { &mut refused_pipes } else { &mut made_pipes };
+            *count += chans.len() as u32;
+        }
+        Ok(PlanAnswer { keepouts: fab_model::eval::plate_keepouts(&keepouts), refused, refused_pipes, made_pipes })
+    }
+}
+
+struct PublishedPlan {
+    libraries: Arc<Vec<makepad_model_script::lang::Library>>,
+    call: fab_model::eval::LibraryCall,
+}
+
+/// Host calls carry plain values. Named fields compare by name and list items
+/// by position, independently of the VM allocations and source locations.
+fn same_args(a: &[(String, makepad_model_script::lang::V)], b: &[(String, makepad_model_script::lang::V)]) -> bool {
+    use makepad_model_script::lang::V;
+    fn same(a: &V, b: &V) -> bool {
+        match (a, b) {
+            (V::Nil, V::Nil) => true,
+            (V::Bool(a), V::Bool(b)) => a == b,
+            (V::Num(a), V::Num(b)) => a == b,
+            (V::Str(a), V::Str(b)) | (V::Id(a), V::Id(b)) => a == b,
+            (V::Color(a), V::Color(b)) => a == b,
+            (V::Arr(a), V::Arr(b)) => list(a, b),
+            (V::Obj(a), V::Obj(b)) => a.proto == b.proto && same_args(&a.fields, &b.fields) && list(&a.items, &b.items),
+            _ => false,
+        }
+    }
+    fn list(a: &[V], b: &[V]) -> bool { a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b)) }
+    a.len() == b.len() && a.iter().all(|(k, v)| b.iter().find(|(key, _)| key == k).is_some_and(|(_, w)| same(v, w)))
+}
+
+impl PublishedPlan {
+    fn for_board(name: &str, calls: &[fab_model::eval::LibraryCall], libraries: &Arc<Vec<makepad_model_script::lang::Library>>)
+        -> Result<Option<Arc<dyn fab_elec_route::PlacePlan>>, String>
+    {
+        let mut calls = calls.iter().filter(|c| c.board == name);
+        let Some(first) = calls.next() else { return Ok(None) };
+        if !calls.all(|c| c.function == first.function && same_args(&c.args, &first.args)) {
+            return Err(format!("{name}: the case published different placement plans for this board"));
+        }
+        Ok(Some(Arc::new(Self { call: first.clone(), libraries: libraries.clone() })))
+    }
+}
+
+fn plan_error(diags: Vec<makepad_model_script::lang::Diag>) -> String {
+    diags.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")
+}
+
+impl fab_elec_route::PlacePlan for PublishedPlan {
+    fn open(&self) -> Result<Box<dyn fab_elec_route::PlacePlanner>, String> {
+        Ok(Box::new(CasePlan::open(&self.libraries, &self.call).map_err(plan_error)?))
+    }
+}
+
+impl fab_elec_route::PlacePlanner for CasePlan {
+    fn plan(&mut self, board: &Board, circuit: &fab_elec_circuit::Circuit) -> Result<fab_elec_route::PlanVerdict, String> {
+        let text = board_mech_with(board, circuit, &board.drills()).splash();
+        let ports = self.ports_of(&text).map_err(plan_error)?;
+        let answer = self.plan(ports).map_err(plan_error)?;
+        let rooms = board_keepouts(&self.call.board, board, &answer.keepouts).rooms;
+        Ok(fab_elec_route::PlanVerdict { rooms, refused: answer.refused, refused_pipes: answer.refused_pipes, made_pipes: answer.made_pipes })
     }
 }
 
@@ -570,6 +640,7 @@ type CaseReply = Result<Arc<Evaluated>, String>;
 type InputId = Weak<makepad_model_script::lang::Inputs>;
 
 struct CaseRead {
+    libraries: Arc<Vec<makepad_model_script::lang::Library>>,
     sent: u64,
     inputs: InputId,
     design: Arc<Design>,
@@ -602,7 +673,7 @@ impl CaseBridge {
         }
         let env = self.inputs.env();
         let generation = design.generation;
-        self.read = Some(CaseRead { sent: generation, inputs: Arc::downgrade(&env.inputs), design, reply: None });
+        self.read = Some(CaseRead { libraries: env.libraries.clone(), sent: generation, inputs: Arc::downgrade(&env.inputs), design, reply: None });
         Some(CaseUpdate::Set { generation, env })
     }
 
@@ -625,7 +696,9 @@ impl CaseBridge {
         match reply {
             Ok(ev) => {
                 for CaseKeepouts { unit, generation, sets, rooms } in case_keepouts(ev, design) {
-                    commands.push(Cmd::CaseKeepouts { unit, generation, sets, rooms });
+                    let name = &design.unit(unit).expect("a case publication names a board").name;
+                    let plan = PublishedPlan::for_board(name, &ev.calls, &read.libraries);
+                    commands.push(Cmd::CaseKeepouts { unit, generation, sets, rooms, plan });
                 }
                 for (unit, generation, cased, findings) in case_results(ev, design) {
                     commands.push(Cmd::CaseFindings { unit, generation, run, cased, findings });
@@ -2819,7 +2892,7 @@ impl ElecHost {
         use fab_ai::out;
         let mut fields: Vec<_> = fields.into_iter().map(|(key, value)| (key.to_owned(), value)).collect();
         fields.extend(notes.into_iter().map(|(key, value)| {
-            let field = if matches!(key.as_str(), "case" | "undo") { out::s(value) } else { out::S::Verbatim(value) };
+            let field = if matches!(key.as_str(), "case" | "undo" | "case_plan") { out::s(value) } else { out::S::Verbatim(value) };
             (key, field)
         }));
         if before.is_none() && reqs.is_none() {
@@ -6621,16 +6694,7 @@ test_t1()
         held
     }
 
-    /// The plan through an isolate, given the board's own ports, says what the full case did: the
-    /// case's light records for the board and the groups it refused, and with three LEDs set as
-    /// the guard's example, the generator's refusal in its own words.
-    fn check_plan_equals_case(ev: &Evaluated, libraries: &[makepad_model_script::lang::Library], board_text: &str, name: &str, pipes: usize) {
-        use makepad_model_script::lang::V;
-        let call = ev.calls.iter().find(|c| c.board == name).unwrap_or_else(|| panic!("the case leaves a plan call for {name}"));
-        assert_eq!(call.function, "light_plan", "the call names the library's export");
-        let mut plan = CasePlan::open(libraries, call).unwrap_or_else(|e| panic!("the isolate loads: {e:?}"));
-        let ports = plan.ports_of(board_text).unwrap_or_else(|e| panic!("the board's ports read: {e:?}"));
-        let answer = plan.plan(ports.clone()).unwrap_or_else(|e| panic!("the plan is called: {e:?}"));
+    fn check_plan_records(ev: &Evaluated, name: &str, mut from_plan: Vec<fab_plate::Keepout>) {
         let mut case: Vec<fab_plate::Keepout> = Vec::new();
         for record in ev.plate.parts.iter().chain(ev.plate.excluded.iter().map(|x| &x.part)).flat_map(|p| &p.keepouts)
             .filter(|k| k.board == name && k.name.starts_with("Light pipe ")) {
@@ -6638,10 +6702,28 @@ test_t1()
         }
         assert!(!case.is_empty(), "{name}'s case holds light records");
         let key = |k: &fab_plate::Keepout| (k.name.clone(), k.room);
-        let mut from_plan = answer.keepouts.clone();
         from_plan.sort_by_key(key);
         case.sort_by_key(key);
         assert_eq!(from_plan, case, "{name}: the plan's rooms and blocks are the case's records, bit for bit");
+    }
+
+    /// The plan through an isolate, given the board's own ports, says what the full case did: the
+    /// case's light records for the board and the groups it refused, and with three LEDs set as
+    /// the guard's example, the generator's refusal in its own words.
+    fn check_plan_equals_case(ev: &Evaluated, libraries: &Arc<Vec<makepad_model_script::lang::Library>>, board_text: &str, name: &str, pipes: usize) {
+        use makepad_model_script::lang::V;
+        let call = ev.calls.iter().find(|c| c.board == name).unwrap_or_else(|| panic!("the case leaves a plan call for {name}"));
+        assert_eq!(call.function, "light_plan", "the call names the library's export");
+        assert!(PublishedPlan::for_board(name, &[], libraries).unwrap().is_none());
+        let mut repeated = [call.clone(), call.clone()];
+        repeated[1].args.reverse();
+        assert!(PublishedPlan::for_board(name, &repeated, libraries).unwrap().is_some());
+        repeated[1].args.push(("extra".into(), V::Bool(true)));
+        assert!(PublishedPlan::for_board(name, &repeated, libraries).unwrap_err().contains(name));
+        let mut plan = CasePlan::open(libraries, call).unwrap_or_else(|e| panic!("the isolate loads: {e:?}"));
+        let ports = plan.ports_of(board_text).unwrap_or_else(|e| panic!("the board's ports read: {e:?}"));
+        let answer = plan.plan(ports.clone()).unwrap_or_else(|e| panic!("the plan is called: {e:?}"));
+        check_plan_records(ev, name, answer.keepouts);
         assert_eq!(answer.refused.len(), 0, "{name}: nothing is refused");
         assert_eq!(case_pipes(ev, name).len(), pipes, "{name}: the case made a pipe for every LED the plan did not refuse");
         // Fable's example: three LEDs at (0, 0), (2.2, 0) and (0.3, 4.0) mm turn out one board-Y group the
@@ -6663,8 +6745,10 @@ test_t1()
         };
         let three = V::Arr(vec![moved(lights[0], "A", 0.0, 0.0), moved(lights[0], "B", 2.2, 0.0), moved(lights[0], "C", 0.3, 4.0)]);
         let flip = plan.plan(three).unwrap_or_else(|e| panic!("the plan is called on the three LEDs: {e:?}"));
+        assert_eq!((flip.refused_pipes, flip.made_pipes), (3, 0), "the entire group loses its pipes");
         assert_eq!(flip.refused.len(), 1, "{name}: the three LEDs form one group that is refused: {:?}", flip.refused);
-        assert!(flip.refused[0].starts_with("The light pipes of ") && flip.refused[0].contains("would leave less than two 0.4mm lines of lid between them"),
+        assert!(["A and B", "B and A"].iter().any(|pair| flip.refused[0].contains(
+            &format!("The light pipes of {pair} would leave less than two 0.4mm lines of lid between them"))),
             "{name}: the refusal is the generator's own: {:?}", flip.refused);
     }
 
@@ -6874,7 +6958,9 @@ test_t1()
         assert!(brought.routes.is_empty() && brought.rejected.is_empty());
         for job in brought.fills { mail.result(job.run()); }
         for job in brought.checks { mail.result(job.run()); }
-        publish(&mut bridge, engine.design().clone(), &mut model, evaluator, &mail);
+        let tray = publish(&mut bridge, engine.design().clone(), &mut model, evaluator, &mail);
+        let tray_call = tray.calls.iter().find(|c| c.board == name).unwrap();
+        let libraries = model.env().libraries.clone();
         let started = settle(&mut engine, &mail);
         let [RouteStart { job: fab_elec_host::Job::Place(job), base, .. }] = started.routes.as_slice() else { panic!("the published case releases its place") };
         let lights = |board: &Board, circuit: &fab_elec_circuit::Circuit| board_mech_with(board, circuit, &board.drills()).ports.into_iter()
@@ -6883,8 +6969,35 @@ test_t1()
         assert!(job.add.is_empty() && job.rooms.iter().all(|r| r.room.is_some() && r.keepout.is_some()));
         assert_eq!(job.rooms.iter().map(|r| r.comp).collect::<BTreeSet<_>>(), owners);
 
-        let result = Arc::new(run_place_trial(base.clone(), job.clone()));
+        // Observe the worker's one real call. Comparing its answer after the rebuild
+        // catches a stale call context even when the group still makes all its pipes.
+        use fab_elec_route::{PlacePlan, PlacePlanner, PlanVerdict};
+        use std::sync::Mutex;
+        struct ObservedFactory(Arc<dyn PlacePlan>, Arc<Mutex<Option<PlanVerdict>>>);
+        struct ObservedPlanner(Box<dyn PlacePlanner>, Arc<Mutex<Option<PlanVerdict>>>);
+        impl PlacePlan for ObservedFactory {
+            fn open(&self) -> Result<Box<dyn PlacePlanner>, String> {
+                Ok(Box::new(ObservedPlanner(self.0.open()?, self.1.clone())))
+            }
+        }
+        impl PlacePlanner for ObservedPlanner {
+            fn plan(&mut self, board: &Board, circuit: &fab_elec_circuit::Circuit) -> Result<PlanVerdict, String> {
+                let verdict = self.0.plan(board, circuit)?;
+                assert!(self.1.lock().unwrap().replace(verdict.clone()).is_none(), "the first arrangement needed one call");
+                Ok(verdict)
+            }
+        }
+        let observed = Arc::new(Mutex::new(None));
+        let mut job = job.clone();
+        let plan = job.plan.take().expect("the engine handed the job the published case plan");
+        job.plan = Some(Arc::new(ObservedFactory(plan, observed.clone())));
+        let result = Arc::new(run_place_trial(base.clone(), job));
         let metrics = result.metrics.place.as_ref().unwrap();
+        let guard = metrics.case_plan.as_ref().expect("the final offer reports its guard");
+        let verdict = observed.lock().unwrap().take().expect("the worker asked the plan");
+        assert_eq!((guard.calls, guard.replaces), (1, 0), "{name}: guard the seed's winner once");
+        assert!(guard.note.is_none() && verdict.refused.is_empty() && guard.refused_pipes == Some(0),
+            "{name}: the final arrangement is accepted quietly: {guard:?}");
         mail.preview(fab_elec_host::job_sample(result.clone(), By::Person, 1).unwrap());
         mail.push(Cmd::CommitPreview { seq: 1, tag: id.tag() });
         let kept = engine.step(mail.take(), &mut |_| {});
@@ -6903,6 +7016,13 @@ test_t1()
             v.kind == fab_elec_circuit::CheckKind::Keepout && v.items.iter().any(|item| case_ids.contains(item))).count();
         let errors: Vec<_> = case_results(&ev, design).into_iter().flat_map(|(_, _, _, findings)| findings)
             .filter(|v| v.severity == Severity::Error).map(|v| v.rule).collect();
+        // The route verdict uses board units. Compare the script's unrounded records
+        // as well, using the captured tray call on the finished board.
+        let mut reference = CasePlan::open(&libraries, tray_call).unwrap();
+        let ports = reference.ports_of(&board_mech_with(board, &design.unit(unit).unwrap().circuit, &board.drills()).splash()).unwrap();
+        check_plan_records(&ev, name, reference.plan(ports).unwrap().keepouts);
+        assert_eq!(guard.made_pipes, Some(case_pipes(&ev, name).len() as u32), "{name}: the guard predicts the rebuilt pipes");
+        assert_eq!(verdict.rooms, engine.case_rooms(unit).unwrap().1, "{name}: the predicted rooms and carried keepouts equal the rebuild");
         assert_eq!(case_pipes(&ev, name).len(), owners.len(), "{name}: every LED brought from empty gets its pipe");
         assert!(errors.is_empty(), "{name}: no case error: {errors:?}");
         assert_eq!(conflicts, 0, "{name}: no part stands in a case keepout");
@@ -7020,7 +7140,7 @@ object(lid, name: "Lid")
         });
         let evaluated = publication.generation;
         for CaseKeepouts { unit, generation, sets, rooms } in publications {
-            mailbox.push(Cmd::CaseKeepouts { unit, generation, sets, rooms });
+            mailbox.push(Cmd::CaseKeepouts { unit, generation, sets, rooms, plan: Ok(None) });
         }
         loop {
             let step = engine.step(mailbox.take(), &mut |_| {});

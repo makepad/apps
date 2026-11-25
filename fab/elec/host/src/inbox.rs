@@ -78,8 +78,9 @@ pub enum Cmd {
     /// removed, so an empty list clears them all. Not logged and not an undo step, and an
     /// unchanged set changes nothing (no board generation). Cost: one `Design` copy (O(units)
     /// `Arc`s) and O(keepouts) to find the held sets, plus `Design::set_derived` per set.
-    /// `rooms` replaces the port geometry held for the board `generation` the case evaluated.
-    CaseKeepouts { unit: BoardId, generation: u64, sets: Vec<(String, Vec<Item>)>, rooms: Vec<PortRoom> },
+    /// `rooms` and `plan` replace the port geometry and placement rule for the evaluated board.
+    /// Incompatible rules leave their reason for the next place answer.
+    CaseKeepouts { unit: BoardId, generation: u64, sets: Vec<(String, Vec<Item>)>, rooms: Vec<PortRoom>, plan: Result<Option<Arc<dyn fab_elec_route::PlacePlan>>, String> },
     /// The design generation a model evaluation covered. Its records, when available,
     /// precede this outcome in the mailbox. An error leaves the last rooms available.
     CaseOutcome { unit: BoardId, stamp: u64, reason: Option<String> },

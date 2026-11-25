@@ -778,7 +778,8 @@ impl JobOutput {
         let counts: fn(&Violation) -> bool = |v| v.kind != CheckKind::Unconnected;
         let since = IndexChange::all();
         let state = self.check_state(&since);
-        let check_ops = |ops: &[BoardOp]| job.check_proposal(&self.base.board, ops, &state);
+        let rooms = place.rooms.as_deref().unwrap_or(&job.rooms);
+        let check_ops = |ops: &[BoardOp]| job.check_with_rooms(&self.base.board, ops, &state, rooms);
         let mut checked = check_ops(&proposal.ops);
         let mut removed: BTreeSet<ItemId> = proposal.ops.iter().filter_map(|op| match op { BoardOp::Remove(id) => Some(*id), _ => None }).collect();
         while let Ok((_, out)) = &checked {

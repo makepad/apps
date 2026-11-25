@@ -484,6 +484,9 @@ fn place_notes(design: &Design, sample: &Sample) -> Option<Vec<(String, String)>
     if place.held > 0 {
         notes.push(("panel_held".to_owned(), format!("{{count: {} why: {}}}", place.held, quote(crate::board_actions::PANEL_HELD_REASON))));
     }
+    if let Some(line) = place.case_plan.as_ref().and_then(|guard| guard.note.as_ref()) {
+        notes.push(("case_plan".into(), line.clone()));
+    }
     if let Some(line) = &place.seat_guard {
         notes.push(("seat_guard".to_owned(), quote(line)));
     }
@@ -534,6 +537,7 @@ fn place_notes(design: &Design, sample: &Sample) -> Option<Vec<(String, String)>
 struct CaseRooms {
     generation: u64,
     ports: Vec<PortRoom>,
+    plan: Result<Option<Arc<dyn fab_elec_route::PlacePlan>>, String>,
 }
 
 impl Engine {
@@ -1342,9 +1346,9 @@ impl Engine {
                     self.case.insert(unit, (CaseHeld { unit, generation, run, cased }, Arc::new(findings)));
                     case_changed = true;
                 }
-                Cmd::CaseKeepouts { unit, generation, sets, rooms } => {
+                Cmd::CaseKeepouts { unit, generation, sets, rooms, plan } => {
                     let Some(board) = self.design.unit(unit).and_then(|u| u.board.as_ref()) else { continue };
-                    self.case_rooms.insert(unit, CaseRooms { generation, ports: rooms });
+                    self.case_rooms.insert(unit, CaseRooms { generation, ports: rooms, plan });
                     let named = |name: &str| sets.iter().any(|(set, _)| set == name);
                     let mut gone: Vec<FeatureRef> = Vec::new();
                     for keepout in &board.keepouts {
@@ -1645,7 +1649,13 @@ impl Engine {
                     if let Job::Place(place) = &mut job {
                         // A publication can arrive while fills are pending. Its offsets from component
                         // positions still apply when the board has since changed generation.
-                        place.rooms = self.case_rooms(place.unit).map_or_else(Vec::new, |(_, rooms)| rooms.to_vec());
+                        if let Some(case) = self.case_rooms.get(&place.unit) {
+                            place.rooms = case.ports.clone();
+                            match &case.plan {
+                                Ok(plan) => place.plan = plan.clone(),
+                                Err(why) => self.answer_notes.entry(ticket).or_default().push(("case_plan".into(), why.clone())),
+                            }
+                        }
                     }
                     self.routed.insert(job.unit(), base.clone());
                     routes.push(RouteStart { ticket, by, job, base });

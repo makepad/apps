@@ -369,6 +369,7 @@ pub fn line_text(
             let method = if organic { "Organic: " } else { "" };
             let line = match s.phase {
                 // The job's first status comes before the worker has counted its nets.
+                JobPhase::Replace { pass } => format!("Placing again with the case's rooms ({pass} of 2)"),
                 JobPhase::WaitCase => "Waiting for the case to see the new parts".into(),
                 JobPhase::Nets if s.total == 0 => format!("{method}Starting the route"),
                 JobPhase::Nets => match s.current.and_then(&name_of) {

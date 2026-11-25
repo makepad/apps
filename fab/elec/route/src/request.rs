@@ -117,6 +117,44 @@ pub struct RestyleJob {
     pub authored: bool,
 }
 
+/// A published rule for checking a finished placement. Only its factory crosses threads.
+pub trait PlacePlan: Send + Sync {
+    fn open(&self) -> Result<Box<dyn PlacePlanner>, String>;
+}
+
+impl std::fmt::Debug for dyn PlacePlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("PlacePlan") }
+}
+
+impl PartialEq for dyn PlacePlan {
+    fn eq(&self, other: &Self) -> bool { std::ptr::addr_eq(self, other) }
+}
+
+/// One job's instance of the rule, opened and called on its placement worker.
+pub trait PlacePlanner {
+    fn plan(&mut self, board: &Board, circuit: &Circuit) -> Result<PlanVerdict, String>;
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlanVerdict {
+    pub rooms: Vec<PortRoom>,
+    pub refused: Vec<String>,
+    /// Counts of individual pipes, including every channel in a refused group.
+    pub refused_pipes: u32,
+    pub made_pipes: u32,
+}
+
+/// The final offer's guard result. An error before a verdict leaves its prediction absent.
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct PlanReport {
+    pub calls: u32,
+    pub replaces: u32,
+    pub made_pipes: Option<u32>,
+    pub refused_pipes: Option<u32>,
+    pub note: Option<String>,
+}
+fab_elec_core::canon_struct!(PlanReport { calls, replaces, made_pipes, refused_pipes, note });
+
 /// `elec.place`.
 #[derive(Clone, PartialEq, Debug)]
 pub struct PlaceJob {
@@ -129,6 +167,7 @@ pub struct PlaceJob {
     pub held: u32,
     /// The unit's latest published port geometry, relative to each component's position in board axes.
     pub rooms: Vec<PortRoom>,
+    pub plan: Option<Arc<dyn PlacePlan>>,
     /// Parts of the circuit the board does not place yet, made by the host as the tray's drop
     /// makes them (footprint, pad nets, body band; ids from the base's `next_item` on), each at
     /// its spot in the row under the board: the job places them, and its proposal adds each on the

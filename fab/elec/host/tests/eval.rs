@@ -897,7 +897,7 @@ fn a_case_keepout_is_derived_kept_through_a_relowering_and_goes_with_the_case() 
         }),
     };
     let publish = |generation, x: Option<f64>, rooms| Cmd::CaseKeepouts {
-        unit, generation, sets: x.map(|x| (set.clone(), vec![block(x)])).into_iter().collect(), rooms,
+        unit, generation, plan: Ok(None), sets: x.map(|x| (set.clone(), vec![block(x)])).into_iter().collect(), rooms,
     };
 
     let evaluated = board(&engine).generation;
@@ -1007,7 +1007,7 @@ fn check_bring_history() {
             let ports: Vec<_> = board(&engine).placed.iter().filter(|p| ["D1", "D2"].contains(&p.refdes.as_str()))
                 .map(|p| PortRoom { comp: p.comp, room: Some(PolySet::rect(BBox::new(P::ZERO, P::mm(1., 2.)))), keepout: None }).collect();
             if !intervene {
-                mailbox.push(Cmd::CaseKeepouts { unit, generation: board(&engine).generation, sets: vec![], rooms: ports.clone() });
+                mailbox.push(Cmd::CaseKeepouts { unit, generation: board(&engine).generation, sets: vec![], rooms: ports.clone(), plan: Ok(None) });
             }
             mailbox.push(Cmd::CaseOutcome { unit, stamp: stamp + u64::from(intervene),
                 reason: intervene.then(|| "failed to build the roof".into()) });

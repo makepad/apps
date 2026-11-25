@@ -204,8 +204,10 @@ pub struct PlaceMetrics {
     pub conformed: Vec<Conformed>,
     /// Which finished layout won when seats were proposed, and the deciding term.
     pub seat_guard: Option<String>,
+    /// The case rule's verdict on the finished placement, when the board published a plan.
+    pub case_plan: Option<crate::PlanReport>,
 }
-canon_struct!(PlaceMetrics { placed, no_room, wirelength, overflow, rounds, ripped, hand, fix_rounds, conformed, held, box_permille, seat_guard });
+canon_struct!(PlaceMetrics { placed, no_room, wirelength, overflow, rounds, ripped, hand, fix_rounds, conformed, held, box_permille, seat_guard, case_plan });
 
 /// One group of repeated blocks (copies of one block definition) and what the seed's conform did
 /// with it: the copies arranged like one of them, or why not. Lengths in nm.

@@ -387,21 +387,26 @@ impl BoardItems<'_> {
         })
     }
 
-    /// The parts whose boxes on the visible layers lie wholly inside `band` (world mm, any two
-    /// corners), each once, in item order: what a marquee takes, by the boxes their nodes show.
-    /// O(index hits in the band + their joins).
-    pub(crate) fn parts_inside(&self, band: [f64; 4]) -> Vec<(ItemId, CompId)> {
+    /// A window takes parts whose whole visible box is inside `band` (world mm). A crossing
+    /// takes a part when a visible non-text shape's box meets the band. Both query the same
+    /// layer indices, sort the hits by item, and return each placement once in item order.
+    pub(crate) fn parts_in_band(&self, band: [f64; 4], crossing: bool) -> Vec<(ItemId, CompId)> {
         let band = BBox::new(P::new(to_nm(band[0].min(band[2])), to_nm(band[1].min(band[3]))),
             P::new(to_nm(band[0].max(band[2])), to_nm(band[1].max(band[3]))));
         let mut items: Vec<ItemId> = self.pick.in_rect(self.scene, band, false, self.order).into_iter()
+            .filter(|hit| !crossing || hit.tag.role != Role::Text)
             .map(|hit| hit.tag.item).filter(|item| *item != OUTLINE_ITEM).collect();
         items.sort_unstable();
         items.dedup();
         let visible = LayerSet::of(self.order);
         items.into_iter().filter_map(|item| {
-            let bounds = self.visible_box(self.items.entry(item)?, visible).bounds(Kind::Part)?;
-            band.contains_box(&bounds).then_some(())?;
-            self.board.placed_item(item).map(|p| (item, p.comp))
+            let entry = self.items.entry(item)?;
+            if entry.kind != Kind::Part { return None; }
+            if !crossing {
+                let bounds = self.visible_box(entry, visible).bounds(Kind::Part)?;
+                if !band.contains_box(&bounds) { return None; }
+            }
+            Some((item, self.board.placed[entry.board_ix as usize].comp))
         }).collect()
     }
 
@@ -777,11 +782,10 @@ mod tests {
         assert_eq!(items.part_at(at, radius), Some((placed.id, placed.comp)), "{}: a shift-click there takes the part", placed.refdes);
     }
 
-    /// The Select marquee, as the schematic's: a band takes the parts wholly inside it, dragged
-    /// either way, and none it only crosses. A drag from a pour's inside draws the marquee while
-    /// the pour is not selected; its outline, a selected pour, a part or another tool drag as before.
+    /// Left to right encloses parts, right to left crosses their visible shapes. A drag from
+    /// inside an unselected pour starts either band. Its outline and a selected pour still drag.
     #[test]
-    fn a_marquee_takes_parts_wholly_inside_and_starts_inside_a_pour() {
+    fn a_window_encloses_parts_a_crossing_touches_them_and_either_starts_inside_a_pour() {
         let design = fab_elec_fixtures::ledctl();
         let unit = design.units.first().expect("ledctl has a first unit");
         let mut board = unit.board.as_deref().expect("ledctl's first unit has a board").clone();
@@ -804,22 +808,32 @@ mod tests {
         let items = base();
 
         let all = mm_box(board.outline_bbox().inflate(to_nm(1.0)));
-        let taken: Vec<CompId> = items.parts_inside(all).into_iter().map(|(_, comp)| comp).collect();
+        let window = items.parts_in_band(all, false);
+        let mut taken: Vec<CompId> = window.iter().map(|(_, comp)| *comp).collect();
         let mut every: Vec<CompId> = board.placed.iter().map(|p| p.comp).collect();
         every.sort_unstable();
-        let mut sorted = taken.clone();
-        sorted.sort_unstable();
-        assert_eq!(sorted, every, "a band round the whole board takes every part, each once");
-        assert_eq!(items.parts_inside([all[2], all[3], all[0], all[1]]), items.parts_inside(all), "dragged right to left, the band takes the same parts");
+        taken.sort_unstable();
+        assert_eq!(taken, every, "a window round the whole board takes every part, each once");
+        assert_eq!(items.parts_in_band([all[2], all[3], all[0], all[1]], true), window,
+            "a crossing and a window round the whole board take the same parts");
         let placed = &board.placed[0];
         let (body, _) = *boxes.iter().find(|(_, item)| *item == placed.id).expect("the first part's body box");
         let shown = items.visible_box(items.items.entry(placed.id).expect("its entry"), LayerSet::of(&order)).bounds(Kind::Part).expect("its shown box");
         let snug = mm_box(shown.inflate(to_nm(0.05)));
-        assert!(items.parts_inside(snug).iter().any(|(_, comp)| *comp == placed.comp), "{}: a band just round its shown box takes it", placed.refdes);
+        assert!(items.parts_in_band(snug, false).contains(&(placed.id, placed.comp)), "{}: a window just round its shown box takes it", placed.refdes);
         let half = [snug[0], snug[1], (snug[0] + snug[2]) / 2.0, snug[3]];
-        assert!(!items.parts_inside(half).iter().any(|(_, comp)| *comp == placed.comp), "{}: a band over half of it does not", placed.refdes);
-        assert!(!items.parts_inside([half[2], half[3], half[0], half[1]]).iter().any(|(_, comp)| *comp == placed.comp),
-            "{}: nor does that band dragged right to left: only parts wholly inside, as the schematic", placed.refdes);
+        assert!(!items.parts_in_band(half, false).contains(&(placed.id, placed.comp)), "{}: a window over half the part leaves it out", placed.refdes);
+        assert!(items.parts_in_band([half[2], half[3], half[0], half[1]], true).contains(&(placed.id, placed.comp)),
+            "{}: a crossing over the same half takes the part", placed.refdes);
+        let resistor = board.placed.iter().find(|p| p.path == "usb.cc[0]").expect("the USB pull-down resistor");
+        let gap = mm_box(BBox::point(resistor.at).inflate(to_nm(0.05)));
+        let copper = BoardItems { order: &[LayerId::F_CU], ..base() };
+        assert!(copper.parts_in_band(gap, true).is_empty(), "a crossing in empty copper between the resistor's pads takes nothing");
+        let silk = BoardItems { order: &[LayerId::F_SILK], ..base() };
+        let label = scene.layer(LayerId::F_SILK).expect("front silk").shapes.iter()
+            .find(|s| s.tag.item == resistor.id && s.tag.role == Role::Text).expect("the resistor's reference on silk");
+        assert!(!silk.parts_in_band(mm_box(label.shape.bbox()), true).contains(&(resistor.id, resistor.comp)),
+            "a crossing that only touches the resistor's reference leaves the part out");
 
         let radius = 0.2;
         let middle = mm_box(inner);

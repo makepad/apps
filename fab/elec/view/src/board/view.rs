@@ -122,18 +122,20 @@ script_mod! {
         draw_line: mod.draw.DrawCanvasLine{}
         draw_box: mod.draw.DrawCanvasBox{}
         // The Measure ruler (`seg` from its start to its end), the Zone rectangle being dragged
-        // (`zone` 1, `seg` its corners) or drawn copper's rubber line while its answer is late
-        // (`zone` 2), in the pane's local points: one quad over the pane.
+        // (`zone` 1, `seg` its corners), drawn copper's rubber line (`zone` 2), or the Select
+        // marquee (3 for a window, 4 for a crossing), in the pane's local points.
         draw_ruler: mod.draw.DrawQuad{
             seg: uniform(vec4(0.0))
             ink: uniform(vec4(1.0))
             zone: uniform(0.0)
             pixel: fn() {
-                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                let p = self.pos * self.rect_size
+                let sdf = Sdf2d.viewport(p)
                 if self.zone > 2.5 {
                     sdf.rect(self.seg.x, self.seg.y, max(1.0, self.seg.z - self.seg.x), max(1.0, self.seg.w - self.seg.y))
                     sdf.fill_keep(vec4(self.ink.xyz, 0.08))
-                    sdf.stroke(self.ink, 1.0)
+                    let dash = if self.zone > 3.5 {step(2.5, mod(p.x + p.y, 7.0))} else {1.0}
+                    sdf.stroke(vec4(self.ink.rgb, self.ink.a * dash), 1.0)
                     return sdf.result
                 }
                 if self.zone > 1.5 {
@@ -636,6 +638,7 @@ impl PlacePreview {
 /// selection at its press, which Shift adds to and a cancelled press puts back.
 struct BoardMarquee {
     rect: [f64; 4],
+    crossing: bool,
     before: Vec<Sel>,
 }
 
@@ -1645,7 +1648,8 @@ impl BoardPane {
                 let far = |v: f64, lo: f64, hi: f64| if (v - lo).abs() <= (v - hi).abs() { hi } else { lo };
                 self.tool_drag(cx, [far(from[0], rect[0], rect[2]), far(from[1], rect[1], rect[3])], done);
             }
-            CanvasInput::Marquee { rect, done, shift } if self.st.armed.tool == BoardTool::Select => self.marquee(cx, rect, done, shift),
+            CanvasInput::Marquee { rect, done, shift, crossing } if self.st.armed.tool == BoardTool::Select =>
+                self.marquee(cx, rect, done, shift, crossing),
             CanvasInput::Click { key: Some(Sel::Item(_, _)), at, shift: true, .. }
                 if self.st.armed.tool == BoardTool::Select => {
                 let Some(draw) = self.st.drawn.clone() else { return };
@@ -1863,14 +1867,12 @@ impl BoardPane {
         self.pour(cx, net);
     }
 
-    /// The first part under world `at` on the drawn board (`BoardItems::part_at`), as a selection
-    /// and its component: what a shift-click adds or takes away. O(hits).
-    /// The Select marquee, as the schematic's: it takes the parts wholly inside `rect` (world mm),
-    /// whichever way it is dragged; Shift adds them to the selection at its press. While it is
-    /// dragged the parts it would take show selected; released, the selection goes to the other
-    /// views; a press ended any other way puts the selection at the press back (`end_marquee`).
-    /// O(index hits in the band + selected) per move.
-    fn marquee(&mut self, cx: &mut Cx, rect: [f64; 4], done: bool, shift: bool) {
+    /// Left to right takes parts wholly inside the window. Right to left takes parts whose
+    /// visible shape boxes meet the band, excluding footprint text. Shift adds to the press
+    /// selection. Both preview locally and publish on release. Both pay for the same layer-index
+    /// query, O(h log h) to sort h hits, item lookups and the selection update. A window also
+    /// checks each candidate part's full visible box.
+    fn marquee(&mut self, cx: &mut Cx, rect: [f64; 4], done: bool, shift: bool, crossing: bool) {
         let Some(draw) = self.st.drawn.clone() else { return };
         let Some(unit) = self.st.unit.filter(|unit| *unit == draw.unit) else { return };
         let before = match self.st.marquee.take() {
@@ -1882,7 +1884,7 @@ impl BoardPane {
         let items = BoardItems { unit: geom.board.unit, board: &geom.board, scene: &geom.scene, pick: &geom.pick, items: &geom.items, order: &order };
         let mut selected = if shift { before.clone() } else { Vec::new() };
         let mut held: HashSet<CompId> = selected.iter().filter_map(|sel| part_target(&draw.board, sel).map(|(comp, _)| comp)).collect();
-        for (_, comp) in items.parts_inside(rect) {
+        for (_, comp) in items.parts_in_band(rect, crossing) {
             if held.insert(comp) {
                 selected.push(Sel::Comp(fab_elec_core::CompRef { board: unit, comp }));
             }
@@ -1891,7 +1893,7 @@ impl BoardPane {
         if done {
             self.publish_selection(cx);
         } else {
-            self.st.marquee = Some(BoardMarquee { rect, before });
+            self.st.marquee = Some(BoardMarquee { rect, crossing, before });
         }
         self.redraw(cx);
     }
@@ -1919,6 +1921,8 @@ impl BoardPane {
         }
     }
 
+    /// The first part under world `at` on the drawn board (`BoardItems::part_at`), as a selection
+    /// and its component: what a shift-click adds or takes away. O(hits).
     fn part_under(&self, draw: &BoardDraw, at: [f64; 2]) -> Option<(Sel, CompId)> {
         let order = self.pick_order();
         let geom = &draw.geom;
@@ -2074,7 +2078,8 @@ impl BoardPane {
             // the Select marquee, in the selection's colour as the schematic draws its own
             ink = tokens.selection;
             let (a, b) = (local([m.rect[0], m.rect[1]]), local([m.rect[2], m.rect[3]]));
-            ([a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])], 3.0, None)
+            let zone = if m.crossing { 4.0 } else { 3.0 };
+            ([a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])], zone, None)
         } else if let Some([from, to]) = self.st.ruler {
             let (a, b) = (local(from), local(to));
             let (dx, dy) = (to[0] - from[0], to[1] - from[1]);

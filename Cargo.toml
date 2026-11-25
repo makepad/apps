@@ -158,3 +158,22 @@ makepad-kinetic-pack  = { path = "stage/libs/kinetic_pack" }
 # Realtime GPU datamosh: P-frame motion transfer and the datamosh
 # transition (its demo is the crate's `datamosh_demo` example).
 makepad-datamosh      = { path = "stage/libs/datamosh" }
+
+# Moved from the private repository with Story (REPOMOVE): the motion engine, its fonts, kits and
+# renderers, the asset stack, the VJ effects and the Stage libraries Story and Work build on.
+makepad-app-asset-server = { path = "stage/apps/asset-server" }
+makepad-flow-assets   = { path = "engine/flow_assets" }
+# The asset store connection and host the product windows share.
+makepad-asset-connection = { path = "libs/asset_connection" }
+# The library browser the product windows share.
+makepad-library-browser = { path = "libs/library_browser" }
+makepad-audio-lyrics  = { path = "engine/audio_lyrics" }
+makepad-stage-live-audio = { path = "stage/libs/live_audio" }
+# The tweak panel's font picker, font row and effects stack (they need Motion).
+makepad-stage-motion-pickers = { path = "stage/libs/motion_pickers" }
+# wasm-export: an app as one trace-shaken wasm page (index.html, loader, one wasm);
+# Story's File > Export > Web page calls it. Replaces the film export once at parity.
+makepad-wasm-export   = { path = "tools/wasm-export" }
+# The web export's trace host (tools/wasm-export/trace): an app's web build on Relax against a
+# virtual browser, its coverage, merge and the replay-B gate.
+makepad-web-trace     = { path = "tools/wasm-export/trace" }

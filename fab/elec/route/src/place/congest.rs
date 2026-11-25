@@ -60,6 +60,11 @@ fn pitch_and_clearance(board: &Board) -> (Nm, Nm) {
 /// The map's cell, the size `ETA` was measured at: eight track pitches, at least 2 mm. At half
 /// that, the clearance-grown boxes of fine-pitch pads merge, and cells that hold routed track show
 /// no capacity (two on the hand-routed handheld, five on ledavr); at this size none do.
+/// The track pitch: the default class's track width plus its clearance.
+pub fn pitch(board: &Board) -> Nm {
+    pitch_and_clearance(board).0
+}
+
 pub fn default_cell(board: &Board) -> Nm {
     pitch_and_clearance(board).0.saturating_mul(8).max(2_000_000)
 }
@@ -111,6 +116,27 @@ impl CongestionMap {
                 HotCell { at: self.center(i), over: over.0, nets }
             })
             .collect()
+    }
+
+    /// Row-major cell `i`'s box.
+    pub fn cell_box(&self, i: usize) -> BBox {
+        let at = |o: Nm, n: usize| (i64::from(o) + n as i64 * i64::from(self.cell)).min(i64::from(Nm::MAX)) as Nm;
+        let min = P::new(at(self.origin.x, i % self.w), at(self.origin.y, i / self.w));
+        let max = P::new(at(self.origin.x, i % self.w + 1), at(self.origin.y, i / self.w + 1));
+        BBox::new(min, max)
+    }
+
+    /// The cells box `b` touches, row-major; a box beyond the grid touches its edge cells.
+    pub fn cells_under(&self, b: BBox) -> impl Iterator<Item = usize> + '_ {
+        let cell = i64::from(self.cell);
+        let index = |v: Nm, o: Nm, n: usize| (i64::from(v) - i64::from(o)).div_euclid(cell).clamp(0, n as i64 - 1) as usize;
+        let ((c0, c1), (r0, r1)) = if b.is_empty() || self.w * self.h == 0 {
+            ((1, 0), (1, 0))
+        } else {
+            ((index(b.min.x, self.origin.x, self.w), index(b.max.x, self.origin.x, self.w)),
+                (index(b.min.y, self.origin.y, self.h), index(b.max.y, self.origin.y, self.h)))
+        };
+        (r0..=r1).flat_map(move |r| (c0..=c1).map(move |c| r * self.w + c))
     }
 
     /// Wire demand by net in row-major cell i, excluding pin escapes.

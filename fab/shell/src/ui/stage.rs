@@ -276,6 +276,20 @@ script_mod! {
                         s_lay_flat := Tool{ independent: true a11y: {label: "Lay flat"} draw_icon +: { svg: crate_resource("self://resources/icons/lay_flat.svg") } }
                     }
                 }
+                fit_bar := Float{
+                    visible: false
+                    width: 38
+                    flow: Down
+                    padding: 3
+                    spacing: 1
+                    a11y: {label: "Measure Fit tools"}
+                    FabTip{ place: TipPlace.Right text: #(keymap::tooltip(Key::FitTurn))
+                        fit_turn := Tool{ independent: true a11y: {label: "Turn 90°"} draw_icon +: { svg: crate_resource("self://resources/icons/rotate.svg") } }
+                    }
+                    FabTip{ place: TipPlace.Right text: #(keymap::tooltip(Key::FitClear))
+                        fit_clear := Tool{ independent: true a11y: {label: "Clear fit"} draw_icon +: { svg: crate_resource("self://resources/icons/close.svg") } }
+                    }
+                }
                 sculpt_bar := Float{
                     visible: false
                     width: 38
@@ -832,6 +846,7 @@ struct ViewBarKey {
 struct ToolBarsKey {
     design: bool,
     paint: Option<PaintBarKey>,
+    fit: bool,
     lay_flat: Option<bool>,
     sculpt: Option<StrokeOp>,
     force: Option<ForceKind>,
@@ -1661,6 +1676,14 @@ impl Widget for FabStage {
             self.draw_keys.tools = None;
             cx.action(StageAction::LayFlat(!state.ui.lay_flat));
         }
+        let fit = v.view(cx, ids!(model_ui.left.fit_bar));
+        for (id, action) in [(ids!(fit_turn), ShellAction::TurnFit), (ids!(fit_clear), ShellAction::ClearFit)] {
+            let button = fit.radio_button(cx, id);
+            if button.clicked(actions) {
+                button.set_active(cx, false, Animate::No);
+                cx.action(action);
+            }
+        }
         let sb = v.view(cx, ids!(model_ui.left.sculpt_bar));
         for (id, op) in [(ids!(s_raise), StrokeOp::Raise), (ids!(s_lower), StrokeOp::Lower), (ids!(s_crease), StrokeOp::Crease)] {
             if sb.radio_button(cx, id).clicked(actions) {
@@ -1685,7 +1708,7 @@ impl Widget for FabStage {
         }
         if tv.radio_button(cx, ids!(t_measure)).clicked(actions) {
             let m = Tool::Measure(MeasureKind::Distance);
-            cx.action(ShellAction::SetTool(if matches!(state.tool, Tool::Measure(_)) { Tool::Select } else { m }));
+            cx.action(ShellAction::SetTool(if matches!(state.tool, Tool::Measure(_) | Tool::MeasureFit) { Tool::Select } else { m }));
         }
         if tv.radio_button(cx, ids!(t_no_trees)).clicked(actions) {
             cx.action(ShellAction::SetTool(if state.tool == Tool::NoTrees { Tool::Select } else { Tool::NoTrees }));
@@ -1937,6 +1960,7 @@ impl Widget for FabStage {
                     strip_settings: !state.ui.on_screen(Editor::Paint),
                     scaled: state.ui.paint_pattern.kind.scaled(),
                 }),
+                fit: state.tool == Tool::MeasureFit,
                 lay_flat: (gizmo == Some(GizmoMode::Shape)).then_some(state.ui.lay_flat),
                 sculpt: sculpt_on.then(|| crate::tools::sculpt::operation(state)),
                 force: (gizmo == Some(GizmoMode::Force) && mode == RenderMode::Force).then_some(state.ui.force_kind),
@@ -1972,6 +1996,7 @@ impl Widget for FabStage {
                         pb.widget(cx, id).set_visible(cx, strip_settings && mode == PaintMode::Pattern && on);
                     }
                 }
+                v.widget(cx, ids!(model_ui.left.fit_bar)).set_visible(cx, tools.fit);
                 let sb = v.view(cx, ids!(model_ui.left.shape_bar));
                 sb.set_visible(cx, tools.lay_flat.is_some());
                 if let Some(lay_flat) = tools.lay_flat {
@@ -2055,7 +2080,7 @@ impl Widget for FabStage {
                     (ids!(t_sculpt), select && state.ui.gizmo == GizmoMode::Sculpt),
                     (ids!(t_force), state.force_tool()),
                     (ids!(t_clip), state.tool == Tool::Section),
-                    (ids!(t_measure), matches!(state.tool, Tool::Measure(_))),
+                    (ids!(t_measure), matches!(state.tool, Tool::Measure(_) | Tool::MeasureFit)),
                     (ids!(t_no_trees), state.tool == Tool::NoTrees),
                     (ids!(t_settings_here), state.tool == Tool::SettingsHere),
                 ] {

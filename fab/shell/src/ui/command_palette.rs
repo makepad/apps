@@ -33,6 +33,7 @@ pub const COMMANDS: &[(&str, &str, Option<Key>)] = &[
     ("measure edge", "Measure Edge", None),
     ("measure radius", "Measure Radius", None),
     ("measure faces", "Measure Faces", None),
+    ("measure fit", "Measure Fit", None),
     ("undo", "Undo", Some(Key::Undo)),
     ("redo", "Redo", Some(Key::Redo)),
     ("undo ai turn", "Undo the AI's Last Turn", None),

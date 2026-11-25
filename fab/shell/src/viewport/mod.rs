@@ -1211,6 +1211,9 @@ pub struct FabViewport {
     /// The last recorded frame had parts drawn as ghosts.
     #[rust]
     ghost_on: bool,
+    /// Original colour texel under an independently drawn copy.
+    #[rust]
+    copy_tint: Option<((ElementId, u32), f32)>,
     #[new]
     lit_pass: DrawPass,
     #[new]
@@ -1492,8 +1495,19 @@ pub struct FabViewport {
 
 /// Everything the aux and lit passes (and so the composite) are recorded from. Equal keys:
 /// the retained pictures are still right and nothing is recorded.
+/// A second instance in the existing ghost pass. Its geometry is already in plate metres;
+/// its source element identifies it to the compositor without adding a pickable scene element.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct GhostCopy {
+    pub geometry: GeometryId,
+    pub source: ElementId,
+    /// Packed sRGB, the representation the ghost compositor reads.
+    pub tint: u32,
+}
+
 #[derive(Clone, PartialEq)]
 struct SceneKey {
+    ghost_copy: Option<GhostCopy>,
     size: DVec2,
     dpi: f64,
     generation: u64,
@@ -1635,6 +1649,7 @@ impl SceneKey {
         else if self.generation != o.generation { "generation" }
         else if self.revision != o.revision { "revision" }
         else if self.poses != o.poses { "poses" }
+        else if self.ghost_copy != o.ghost_copy { "ghost copy" }
         else if self.camera != o.camera { "camera" }
         else if self.shading != o.shading || self.overlays != o.overlays || self.xray != o.xray || self.look != o.look || self.lighting != o.lighting || self.volume != o.volume || self.see != o.see || self.glass != o.glass { "view" }
         else if self.clip != o.clip || self.cut != o.cut || self.caps != o.caps { "section" }
@@ -1669,6 +1684,7 @@ impl SceneKey {
         });
         let vs = &state.view;
         SceneKey {
+            ghost_copy: crate::tools::fit::ghost(state, pane),
             size,
             dpi,
             generation: state.scene.generation,
@@ -2095,6 +2111,28 @@ impl FabViewport {
             viewport_rect: rect,
         };
         (fab, render)
+    }
+
+    // The ghost compositor reads colour from the source element's fourth texel. An opaque
+    // source has no ghost colour of its own. Supply the copy's tint without changing the
+    // source's visibility or pose in any pass. Only that texel is uploaded.
+    fn sync_copy_tint(&mut self, cx: &mut Cx, copy: Option<GhostCopy>, table_changed: bool) {
+        if table_changed { self.copy_tint = None; }
+        let tint = copy.map(|g| (g.source, g.tint));
+        if self.copy_tint.map(|(key, _)| key) == tint { return; }
+        let Some(table) = self.elem_lut.texture() else { return };
+        let width = self.elem_lut.size().0 as usize;
+        let replace = |cx: &mut Cx, id: ElementId, colour: f32| {
+            let texel = id.index() * STRIDE + 3;
+            let mut data = table.take_vec_f32(cx);
+            let old = std::mem::replace(&mut data[texel * 4 + 3], colour);
+            table.put_back_vec_f32(cx, data, Some(RectUsize::new(PointUsize::new(texel % width, texel / width), SizeUsize::new(1, 1))));
+            old
+        };
+        if let Some(((id, _), old)) = self.copy_tint.take() { replace(cx, id, old); }
+        if let Some((id, rgb)) = tint {
+            self.copy_tint = Some(((id, rgb), replace(cx, id, rgb as f32)));
+        }
     }
 
     /// The aux pass's meshes; `ghost`: only the parts drawn as ghosts (the ghost layer's).
@@ -2997,7 +3035,9 @@ impl FabViewport {
         // field parts alike; they are absent from the lit pass and the cascades, so they cast
         // no shadow.
         let poses = state.pane_poses(self.pane);
-        self.ghost_on = state.ghosts_drawn_under(poses);
+        let scene_ghosts = state.ghosts_drawn_under(poses);
+        let copy = crate::tools::fit::ghost(state, self.pane);
+        self.ghost_on = scene_ghosts || copy.is_some();
         if self.ghost_on {
             self.ghost_pass.set_pass_parent(cx.cx, comp_id);
             self.ghost_pass.set_size(cx, rect.size);
@@ -3014,10 +3054,23 @@ impl FabViewport {
             self.draw_aux.draw_vars.set_uniform(cx.cx, live_id!(clip_ctl), &[ghost_planes.len() as f32, 0.0, 0.0, 0.0]);
             {
                 let cx3d = &mut Cx3d::new(cx.cx);
-                self.draw_aux_pass(cx3d, fab_state, state, true);
+                if scene_ghosts { self.draw_aux_pass(cx3d, fab_state, state, true); }
+                if let Some(copy) = copy {
+                    // The fitted copy has its own pose baked on the worker. The element lookup
+                    // would apply the source's move a second time or hide a field part's mesh.
+                    cx3d.begin_scene_3d(fab_state);
+                    self.draw_aux.draw_vars.set_uniform(cx3d.cx, live_id!(elem_ctl), &[0.0; 4]);
+                    self.draw_aux.draw_geometry(cx3d.cx, copy.geometry);
+                    let (w, h) = self.elem_lut.size();
+                    self.draw_aux.draw_vars.set_uniform(cx3d.cx, live_id!(elem_ctl), &[w, h, STRIDE as f32, 1.0]);
+                    cx3d.end_scene_3d();
+                    self.draw_calls += 1;
+                }
             }
             let scene = scene_handle.borrow();
-            self.draw_calls += scene.sdf.borrow_mut().draw(cx, self.pane, sdf::SdfPass::GhostAux(&mut self.sdf_tile), &fab_state.view, &fab_state.projection, rect.size, Mat4f::identity(), ghost_planes, state);
+            if scene_ghosts {
+                self.draw_calls += scene.sdf.borrow_mut().draw(cx, self.pane, sdf::SdfPass::GhostAux(&mut self.sdf_tile), &fab_state.view, &fab_state.projection, rect.size, Mat4f::identity(), ghost_planes, state);
+            }
             cx.end_pass_sized_turtle();
             self.ghost_list.end(cx);
             cx.end_pass(&self.ghost_pass);
@@ -4891,6 +4944,7 @@ impl Widget for FabViewport {
         // Each pane's table hides the floor from its own camera under the bed.
         let lut = self.elem_lut.sync(cx.cx, state, self.pane, &scene.sdf_drawn, scene.sdf_revision, &mut scene.sdf.borrow_mut().paint);
         let lut_changed = lut != elements::LutSync::Kept;
+        self.sync_copy_tint(cx.cx, crate::tools::fit::ghost(state, self.pane), lut_changed);
         if scene.host != Some(self.pane) {
             let environment = (scene.renderer.ibl_texture().map(Texture::texture_id), scene.lighting_revision);
             if self.review_environment != Some(environment) {

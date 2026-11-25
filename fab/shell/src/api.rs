@@ -559,6 +559,7 @@ pub enum Tool {
     #[default]
     Select,
     Measure(MeasureKind),
+    MeasureFit,
     Section,
     /// The Sliced view's bed tool: a drag on the bed draws an area no tree may stand or grow
     /// in (a rectangle; with Alt a disc), `m.no_trees` in the nearest object's script.
@@ -579,6 +580,7 @@ impl Tool {
             Tool::Measure(MeasureKind::EdgeLength) => "Measure Edge",
             Tool::Measure(MeasureKind::Radius) => "Measure Radius",
             Tool::Measure(MeasureKind::FaceDistance) => "Measure Faces",
+            Tool::MeasureFit => "Measure Fit",
             Tool::Section => "Section",
             Tool::NoTrees => "No trees here",
             Tool::SettingsHere => "Print settings here",
@@ -2390,6 +2392,44 @@ pub enum ShapeOp {
     /// Keep both sides of the cut plane (none: level through the middle), with alignment pins:
     /// each half an object of its own, on the plate flat side down.
     Split,
+}
+
+pub const FIT_DIFFERENT_PARTS: &str = "Measure Fit needs two different parts. Pick the seating face on the other part.";
+
+/// A placed part and the plane clicked on it, in plate coordinates (point in mm).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FitPick {
+    /// The display element supplies the ghost copy's colour in this scene.
+    pub element: ElementId,
+    pub part: String,
+    pub point: [f64; 3],
+    pub normal: [f64; 3],
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FitGap {
+    pub from: [f64; 3],
+    pub to: [f64; 3],
+    pub distance_mm: f64,
+    pub direction: [f64; 3],
+}
+
+/// A transient fit, expressed in plate mm for the view.
+#[derive(Debug)]
+pub struct PlateFit {
+    pub part_b: String,
+    /// Row-major affine from B's placed mesh to its fitted pose, both in plate mm.
+    pub ghost: [[f64; 4]; 3],
+    /// Upload-ready fitted geometry, taken once on the UI thread and shared by the plate panes.
+    pub ghost_mesh: std::sync::Mutex<Option<RenderBatch>>,
+    /// In the seating face's +u, -u, +v, -v order.
+    pub gaps: [Option<FitGap>; 4],
+    pub smallest: Option<usize>,
+    pub seat: bool,
+    pub overlap_mm3: f64,
+    /// The eight corners of the interference box. Bits 0, 1, 2 select high model X, Y, Z.
+    pub overlap_bounds: Option<[[f64; 3]; 8]>,
+    pub turn: f64,
 }
 
 /// A finished measurement.
@@ -5258,6 +5298,9 @@ pub enum ShellAction {
 
     // ---- tools ----
     SetTool(Tool),
+    TurnFit,
+    ClearFit,
+    MeasureFit { a: FitPick, b: FitPick, turn: f64 },
     SetSection(SectionState),
     AddMeasurement(Measurement),
     /// A finished endpoint drag: one document transaction on release.

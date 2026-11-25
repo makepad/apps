@@ -99,6 +99,7 @@ script_mod! {
     mod.widgets.FabToolOverlay = set_type_default() do mod.widgets.FabToolOverlayBase{
         width: Fill
         height: Fill
+        color_overlap: fab.color_error
         color_notice_warn: fab.color_warning
         color_measure: fab.color_vp_measure
         color_section: fab.color_vp_section
@@ -169,10 +170,13 @@ pub struct DrawToolPanel {
 /// width, with a gap), and further right by a tool strip's width when one is open beside it.
 const RAIL_RIGHT: f64 = 56.0;
 const STRIP_WIDTH: f64 = 42.0;
+/// Where those lines wrap while the navigation gizmo is shown: left of its column (96 pt and the
+/// stage's 8 pt inset, `nav_col` in stage.rs), with a gap.
+const NAV_LEFT: f64 = 112.0;
 
 /// A tool's strip is open beside the rail (Paint's, Sculpt's, Force's, Edit shape's).
 fn strip_open(state: &AppState) -> bool {
-    crate::tools::paint::active(state)
+    state.tool == Tool::MeasureFit || crate::tools::paint::active(state)
         || crate::tools::sculpt::active(state)
         || state.force_tool()
         || (state.ui.gizmo == GizmoMode::Shape && state.tool == Tool::Select && state.ui.in_mode(PlateMode::Design))
@@ -197,6 +201,8 @@ pub struct FabToolOverlay {
     layout: Layout,
     #[live]
     color_notice_warn: Vec4f,
+    #[live]
+    color_overlap: Vec4f,
     #[live]
     color_measure: Vec4f,
     #[live]
@@ -757,6 +763,61 @@ impl FabToolOverlay {
         }
     }
 
+    fn draw_fit(&mut self, cx: &mut Cx2d, state: &AppState, proj: &ViewProjector, view: Rect) {
+        let at = |point| proj.project(super::transform::mm_to_world(point));
+        session::with(|s| {
+            let Some(Ok(fit)) = &s.fit.result else {
+                if let Some(p) = s.fit.a.as_ref().and_then(|pick| at(pick.point)) {
+                    self.marker(cx, p, 5.0, self.color_accent, DIAMOND, true);
+                }
+                return;
+            };
+            if let Some(bounds) = &fit.overlap_bounds {
+                let corners = bounds.map(at);
+                for i in 0..8 {
+                    for bit in [1, 2, 4] {
+                        if i & bit != 0 { continue; }
+                        if let (Some(a), Some(b)) = (corners[i], corners[i | bit]) {
+                            self.seg(cx, a, b, self.color_overlap, 2.0, false);
+                        }
+                    }
+                }
+            }
+            let mut placed = Vec::<Rect>::new();
+            for (i, gap) in fit.gaps.iter().enumerate() {
+                let Some(gap) = gap else { continue };
+                let (Some(a), Some(b)) = (at(gap.from), at(gap.to)) else { continue };
+                let smallest = fit.smallest == Some(i);
+                let color = if smallest { self.color_accent } else { self.color_measure };
+                let width = if smallest { 2.5 } else { 1.5 };
+                self.seg(cx, a, b, color, width, false);
+                let along = at(std::array::from_fn(|k| gap.from[k] + gap.direction[k])).map_or(b - a, |p| p - a);
+                let unit = if along.length() > 1e-6 { along / along.length() } else { dvec2(1.0, 0.0) };
+                let tick = dvec2(-unit.y, unit.x) * 3.5;
+                for p in [a, b] { self.seg(cx, p - tick, p + tick, color, width, false); }
+
+                let label = super::fit::length(&state.units, gap.distance_mm);
+                let size = self.draw_text.layout(cx, 0.0, 0.0, None, false, Align::default(), &label).size_in_lpxs;
+                let size = dvec2(size.width as f64, size.height as f64) * self.draw_text.font_scale as f64;
+                let mid = (a + b) * 0.5;
+                let offset = unit * 12.0;
+                let base = mid + offset - dvec2(if unit.x < 0.0 { size.x } else { 0.0 }, size.y * 0.5);
+                let mut rect = Rect { pos: base, size };
+                // Four gaps may project onto almost the same pixel at plate scale.
+                for row in [0.0, 1.0, -1.0, 2.0, -2.0, 3.0, -3.0] {
+                    let top = base + dvec2(0.0, row * (size.y + 3.0));
+                    rect.pos = dvec2(top.x.clamp(view.pos.x, (view.pos.x + view.size.x - size.x).max(view.pos.x)),
+                        top.y.clamp(view.pos.y, (view.pos.y + view.size.y - size.y).max(view.pos.y)));
+                    if placed.iter().all(|other| !rect.intersects(*other)) { break; }
+                }
+                let end = dvec2(mid.x.clamp(rect.pos.x, rect.pos.x + size.x), mid.y.clamp(rect.pos.y, rect.pos.y + size.y));
+                self.seg(cx, mid, end, color, 1.0, false);
+                self.halo_text(cx, rect.pos, &label, color);
+                placed.push(rect);
+            }
+        });
+    }
+
     fn draw_measurements(&mut self, cx: &mut Cx2d, state: &AppState, proj: &ViewProjector) {
         let units = state.units;
         session::with(|session| {
@@ -1079,6 +1140,7 @@ impl Widget for FabToolOverlay {
                 let proj = ViewProjector::new(*vs.camera(self.pane), rect);
                 let mechanics = state.ui.in_mode(PlateMode::Mechanics);
                 let left = RAIL_RIGHT + if strip_open(state) { STRIP_WIDTH } else { 0.0 };
+                let line_width = rect.size.x - left - if vs.overlays.nav_gizmo { NAV_LEFT } else { 16.0 };
                 let mut line_y = 46.0;
                 if mechanics {
                     self.draw_mech_check(cx, state, &proj, rect);
@@ -1100,12 +1162,21 @@ impl Widget for FabToolOverlay {
                     }
                     // The tool's one-line feedback, under the view's top edge and right of the rail
                     // (and of a tool's strip beside it).
-                    let hint = session::with(|s| match (s.hint.is_empty(), s.draft.is_empty()) {
+                    let fitting = super::fit::in_pane(state, self.pane);
+                    let hint = if fitting {
+                        self.draw_fit(cx, state, &proj, rect);
+                        session::with(|s| s.fit.label(&state.units))
+                    } else { session::with(|s| match (s.hint.is_empty(), s.draft.is_empty()) {
                         (true, false) if !crate::tools::picks::active(state) => format!("{} ({})", s.draft, crate::ui::keymap::shortcut(crate::ui::keymap::ShortcutId::Shape)),
                         (true, _) => s.draft.clone(),
                         (false, _) => s.hint.clone(),
-                    });
-                    if !hint.is_empty() {
+                    }) };
+                    if fitting && line_width > 0.0 {
+                        let walk = Walk::new(Size::Fixed(line_width), Size::fit()).with_abs_pos(rect.pos + dvec2(left, line_y));
+                        self.draw_text_small.color = self.color_measure;
+                        let drawn = self.draw_text_small.draw_walk_with_wrap(cx, walk, Align::default(), true, &hint);
+                        line_y += (drawn.size.y + 4.0).max(20.0);
+                    } else if !fitting && !hint.is_empty() {
                         self.small_text(cx, rect.pos + dvec2(left, line_y), &hint, self.color_measure);
                         line_y += 20.0;
                     }
@@ -1113,9 +1184,8 @@ impl Widget for FabToolOverlay {
                 self.notice_revision = state.ui.notices.revision;
                 self.preview_shown = state.plate.preview;
                 if let Some(notice) = state.ui.notices.get(NoticeView::Plate) {
-                    let width = rect.size.x - left - 16.0;
-                    if width > 0.0 {
-                        let walk = Walk::new(Size::Fixed(width), Size::fit()).with_abs_pos(rect.pos + dvec2(left, line_y));
+                    if line_width > 0.0 {
+                        let walk = Walk::new(Size::Fixed(line_width), Size::fit()).with_abs_pos(rect.pos + dvec2(left, line_y));
                         self.draw_text_small.color = if notice.standing { self.color_notice_warn } else { self.color_measure };
                         let max_lines = self.draw_text_small.max_lines;
                         self.draw_text_small.max_lines = 3;

@@ -7,6 +7,15 @@ use std::collections::HashMap;
 const CONTACT: f64 = 1e-6; // mm
 const MIN_VOLUME: f64 = 1e-6; // mm³
 const TIE: f64 = 1e-9; // mm, equal nearest witnesses at a corner
+const FACE_MM: f64 = 0.01;
+const FACE_DEGREES: f64 = 1.0;
+
+/// The surface clicked in the view, in this part's model mm. The name is the view's part label.
+pub struct PickPlane<'a> {
+    pub part: &'a str,
+    pub at: Vec3d,
+    pub normal: Vec3d,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Gap {
@@ -61,20 +70,20 @@ impl Node {
         p.distance(p.max(self.bounds.min).min(self.bounds.max))
     }
 
-    fn nearest(&self, mesh: &TriMesh, order: &[usize], p: Vec3d, best: &mut f64, hits: &mut Vec<(f64, Vec3d, usize)>) {
+    fn nearest(&self, mesh: &TriMesh, order: &[usize], p: Vec3d, best: &mut f64, hits: &mut Vec<(f64, Vec3d, usize)>, keep: &impl Fn(usize) -> bool) {
         if let Some(children) = &self.children {
             let (l, r) = order.split_at(order.len() / 2);
             let mut visits = [(children[0].dist(p), &children[0], l), (children[1].dist(p), &children[1], r)];
             if visits[1].0 < visits[0].0 { visits.swap(0, 1); }
             for (bound, node, indices) in visits {
-                if bound <= *best + TIE { node.nearest(mesh, indices, p, best, hits); }
+                if bound <= *best + TIE { node.nearest(mesh, indices, p, best, hits, keep); }
             }
         } else {
             for &i in order {
                 let [a, b, c] = triangle(mesh, i);
                 let q = closest_on_tri(p, a, b, c);
                 let d = p.distance(q);
-                if d <= *best + TIE {
+                if d <= *best + TIE && keep(i) {
                     if d < *best - TIE { hits.clear(); }
                     *best = (*best).min(d);
                     hits.push((d, q, i));
@@ -112,16 +121,30 @@ impl<'a> Surface<'a> {
     fn nearest(&self, p: Vec3d, hits: &mut Vec<(f64, Vec3d, usize)>) {
         let mut best = f64::INFINITY;
         hits.clear();
-        self.root.nearest(self.mesh, &self.order, p, &mut best, hits);
+        self.root.nearest(self.mesh, &self.order, p, &mut best, hits, &|_| true);
         hits.retain(|(d, _, _)| *d <= best + TIE);
     }
 
-    fn face(&self, at: Vec3d, part: &str) -> Result<Face, String> {
+    fn face(&self, at: Vec3d, part: &str, plane: Option<Vec3d>) -> Result<Face, String> {
         let mut hits = Vec::new();
-        self.nearest(at, &mut hits);
+        let cos = FACE_DEGREES.to_radians().cos();
+        let in_plane = |tri: &[Vec3d; 3], p: Vec3d, n: Vec3d| tri.iter().all(|q| (*q - p).dot(n).abs() <= FACE_MM);
+        if let Some(n) = plane {
+            let n = n.normalize();
+            // Either direction names the same clicked plane: the view faces the normal toward
+            // the ray. The seed's own outward normal still controls the flood and the fit.
+            let mut reach = FACE_MM;
+            self.root.nearest(self.mesh, &self.order, at, &mut reach, &mut hits, &|i| {
+                self.mesh.triangle_normal(i).dot(n).abs() >= cos && in_plane(&triangle(self.mesh, i), at, n)
+            });
+            hits.retain(|(d, _, _)| *d <= FACE_MM);
+            if hits.is_empty() { return Err(format!("Measure Fit seats flat faces: the surface picked on {part} is curved")); }
+        } else {
+            self.nearest(at, &mut hits);
+        }
         let &(d, origin, seed) = hits.iter().min_by(|a, b| a.0.total_cmp(&b.0).then(a.2.cmp(&b.2)))
             .ok_or_else(|| format!("part {part} has no surface at the pick"))?;
-        if d > 0.01 { return Err(format!("{part}_at is {d:.3} mm from part {part}'s surface; pick a point on its seating face")); }
+        if d > FACE_MM { return Err(format!("{part}_at is {d:.3} mm from part {part}'s surface; pick a point on its seating face")); }
         let mesh = self.mesh;
         let normal = mesh.triangle_normal(seed);
         if normal == Vec3d::ZERO { return Err(format!("{part}_at picked a degenerate triangle; pick inside a face")); }
@@ -129,10 +152,9 @@ impl<'a> Surface<'a> {
         // Use the same shared-position tolerance as measure::shells, across index seams.
         let key = |p: Vec3d| [p.x, p.y, p.z].map(|x| (x * 1e6).round() as i64);
         let mut incident = HashMap::<_, Vec<usize>>::new();
-        let cos = 1f64.to_radians().cos();
         for i in 0..mesh.triangles.len() {
             let tri = triangle(mesh, i);
-            if mesh.triangle_normal(i).dot(normal) >= cos && tri.iter().all(|p| (*p - origin).dot(normal).abs() <= 0.01) {
+            if mesh.triangle_normal(i).dot(normal) >= cos && in_plane(&tri, origin, normal) {
                 for p in tri { incident.entry(key(p)).or_default().push(i); }
             }
         }
@@ -225,9 +247,22 @@ fn faces_touch(a: [Vec3d; 3], b: [Vec3d; 3], normal: Vec3d) -> bool {
 /// Measure b seated against a. Each pick is in the corresponding mesh's own model frame.
 /// The caller checks part IDs: distinct instances can share the same mesh.
 pub fn measure(a: &TriMesh, b: &TriMesh, a_at: Vec3d, b_at: Vec3d, turn: f64) -> Result<Fit, String> {
+    measure_with(a, b, turn, |sa, sb| Ok((sa.face(a_at, "a", None)?, sb.face(b_at, "b", None)?)))
+}
+
+/// As [`measure`], with the seating faces identified by the planes clicked in the view.
+pub fn measure_planes(a: &TriMesh, b: &TriMesh, a_pick: PickPlane<'_>, b_pick: PickPlane<'_>, turn: f64) -> Result<Fit, String> {
+    measure_with(a, b, turn, |sa, sb| {
+        let fa = sa.face(a_pick.at, a_pick.part, Some(a_pick.normal))?;
+        let fb = sb.face(b_pick.at, b_pick.part, Some(b_pick.normal))?;
+        Ok((fa, fb))
+    })
+}
+
+fn measure_with(a: &TriMesh, b: &TriMesh, turn: f64, faces: impl FnOnce(&Surface<'_>, &Surface<'_>) -> Result<(Face, Face), String>) -> Result<Fit, String> {
     if !turn.is_finite() { return Err("turn must be a finite angle in degrees".into()); }
     let (sa, sb) = (Surface::new(a, "a")?, Surface::new(b, "b")?);
-    let (fa, fb) = (sa.face(a_at, "a")?, sb.face(b_at, "b")?);
+    let (fa, fb) = faces(&sa, &sb)?;
     let spin = Rotation::fit(&fa, &fb, turn);
     let translation = fa.center - spin.apply(fb.center);
     let pose = |p: Vec3d| fa.center + spin.apply(p - fb.center);

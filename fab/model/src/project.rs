@@ -631,6 +631,15 @@ fn script_ref(root: &lang::Root) -> Result<ScriptRef, Diag> {
     Ok(ScriptRef { name, file, params })
 }
 
+/// A plate XY in script lengths, converted to printer millimetres.
+fn place_xy(root: &lang::Root, key: &str) -> Result<[f64; 2], Diag> {
+    let bad = || diag(root.loc, format!("place: '{key}' must be two finite lengths"));
+    let Some(V::Arr(a)) = value(root, key) else { return Err(bad()) };
+    let [x, y] = a.as_slice() else { return Err(bad()) };
+    let mm = |v: &V| v.num().map(|n| n * UNIT).filter(|n| n.is_finite()).ok_or_else(bad);
+    Ok([mm(x)?, mm(y)?])
+}
+
 fn placement(root: &lang::Root) -> Result<Placement, Diag> {
     let bad = |m: String| diag(root.loc, format!("place: {m}"));
     let instance = match value(root, "instance") {
@@ -668,13 +677,7 @@ fn placement(root: &lang::Root) -> Result<Placement, Diag> {
         Some(n) if n.fract() == 0.0 && (1.0..=u32::MAX as f64).contains(&n) => n as u32,
         Some(_) => return Err(bad("'link' must be a positive integer; omit it for the original".into())),
     };
-    p.at = match value(root, "at") {
-        None => None,
-        Some(v) => {
-            let a = nums("at", v, 2)?;
-            Some([a[0] * UNIT, a[1] * UNIT])
-        }
-    };
+    p.at = root.get("at").map(|_| place_xy(root, "at")).transpose()?;
     p.rotate = match value(root, "rotate") {
         None => [0.0; 3],
         Some(V::Num(z)) => [0.0, 0.0, z.to_degrees()],
@@ -912,7 +915,7 @@ const EDIT_ROOTS: &[RootFn] = &[
     RootFn { name: "test_print", args: &["name", "instance", "object", "link", "at", "size", "turn", "pose", "on", "brim"], model: false },
     RootFn { name: "script", args: &["file", "name", "params"], model: false },
     RootFn { name: "color", args: &["name", "rgb", "at", "material"], model: false },
-    RootFn { name: "place", args: &["instance", "object", "link", "at", "rotate", "scale", "drop", "name", "color", "paint", "print", "show", "hidden", "settings", "supports"], model: false },
+    RootFn { name: "place", args: &["instance", "object", "link", "at", "rotate", "scale", "drop", "name", "color", "paint", "print", "show", "hidden", "settings", "supports", "center", "corner"], model: false },
     RootFn { name: "params", args: &["instance", "values"], model: false },
     RootFn { name: "remove", args: &["instance"], model: false },
     RootFn { name: "rename", args: &["color", "to"], model: false },
@@ -949,10 +952,15 @@ pub fn changes(text: &str) -> Result<Vec<crate::Change>, Vec<Diag>> {
                     }
                 }
                 "place" => {
+                    if ["at", "center", "corner"].iter().filter(|key| root.get(key).is_some()).count() > 1 {
+                        return Err(diag(root.loc, "place: use one of at, center or corner"));
+                    }
                     let p = placement(root)?;
                     for (key, _) in &root.args {
                         let arg = match key.as_str() {
                             "at" => PlaceArg::At(p.at),
+                            "center" => PlaceArg::Center(place_xy(root, key)?),
+                            "corner" => PlaceArg::Corner(place_xy(root, key)?),
                             "rotate" => PlaceArg::Rotate(p.rotate),
                             "scale" => PlaceArg::Scale(p.scale),
                             "drop" => PlaceArg::Drop(p.drop),

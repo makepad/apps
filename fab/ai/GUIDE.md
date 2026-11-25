@@ -110,6 +110,8 @@ place("bracket", at: [150mm 160mm], name: "Bracket", color: "Orange")
   where the script's origin sits on the bed (turns and scales are about it too, so
   a shape edit never moves the part); `show: false` leaves an emitted object off the
   plate; `object:` can be left out when the instance emits one.
+  In `fab.place`, use `center: [200mm 160mm]` for the footprint's centre or `corner: [20mm 30mm]`
+  for its front-left (min X, min Y). Give one of `at`, `center` or `corner`. The project saves `at`.
   `print: false` keeps the placement, settings and paint on the plate, drawn faint,
   and excludes it from slicing and printing. `print: true` includes it again.
   Each linked placement has its own flag: `place("bracket", link: 1, print: false)`

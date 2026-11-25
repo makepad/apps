@@ -32,8 +32,9 @@
 //! region (`quiet`): two-pin parts on a long net (pull-ups, series resistors) step out of the
 //! traffic their net shares with others, while an IC, whose many nets pin its region to a point,
 //! stays. And each part keeps a halo for the tracks that overflow where it stands (`raise`): room
-//! goes where the demand is, not to every part alike. A halo never shrinks, so the rounds cannot
-//! cycle; they end when one does not lower the map's overflow, and the best is kept.
+//! goes where the demand is. When the median box stalls, the previous courtyard's overflow
+//! pays for extra wire outside it. Both attempts start from the same settled round. Only a
+//! strict fall in overflow with no more unplaced parts starts another round.
 //!
 //! Mates in repeated blocks with held anchors try their packed offsets on the bare panel.
 //! When seats fit, run through conform with and without them. The finished layouts compete on
@@ -50,7 +51,7 @@
 //!
 //! Cost: O(n^2) to pick the order for n parts, plus four nearest searches per part. Each net keeps
 //! the box of its standing pins, so a part's wirelength and pull cost O(its nets). A demand round
-//! adds one map (O(nets x cells in their boxes + pads)) and, per part, O(cells in its region x
+//! attempt adds one map (O(nets x cells in their boxes + pads)) and, per part, O(cells in its region x
 //! cells under it); the rounds are few, since each must lower an integer overflow.
 
 use super::cluster::{clusters, identical_instances, Clusters, Instance, Pull};
@@ -79,14 +80,29 @@ pub struct SeedOpts {
     /// Seed again in rounds by routing demand (quiet points and halos from the map of the round
     /// before), while each lowers the map's overflow.
     pub demand: bool,
+    /// Run the original plain chain as a control in the prefix test.
+    #[cfg(test)]
+    pub(super) plain_only: bool,
     /// Port geometry relative to each component's position in board axes.
     pub rooms: Vec<PortRoom>,
 }
 
 impl Default for SeedOpts {
     fn default() -> Self {
-        Self { grid: 50_000, halos: BTreeMap::new(), demand: false, rooms: Vec::new() }
+        Self {
+            grid: 50_000, halos: BTreeMap::new(), demand: false, rooms: Vec::new(),
+            #[cfg(test)]
+            plain_only: false,
+        }
     }
+}
+
+/// Demand passes after round zero. A failure is an attempted pass that was not kept.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DemandPasses {
+    pub plain: usize,
+    pub grown: usize,
+    pub failed: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -97,6 +113,8 @@ pub struct SeedReport {
     pub decoupling: Vec<(CompId, CompId)>,
     /// The demand rounds kept after the first seeding (`SeedOpts::demand`).
     pub rounds: usize,
+    /// Work done by this pipeline, including unsuccessful attempts.
+    pub passes: DemandPasses,
     /// The two finished layouts when any seats were proposed.
     pub seat_guard: Option<SeatGuard>,
     /// Decisions in group order, up to cancellation. Timings measure this run.
@@ -119,6 +137,8 @@ fab_elec_core::canon_tags!(ConformStatus);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RoundScore {
+    /// Work done before conform in this layout. Only the end metrics decide the guard.
+    pub passes: DemandPasses,
     pub unplaced: Vec<usize>,
     pub broken: usize,
     pub alike: usize,
@@ -500,7 +520,7 @@ pub fn seed_watched(
     };
     let (Some(seated), Some(plain)) = (seated_run, plain_run) else { return SeedReport::default() };
     let score = |run: &Recorded| RoundScore {
-        unplaced: run.report.unplaced.clone(), broken: search.broken(&run.poses), over: run.over,
+        passes: run.report.passes, unplaced: run.report.unplaced.clone(), broken: search.broken(&run.poses), over: run.over,
         alike: held_groups.values().filter(|g| g.alike(&run.poses, &run.report.unplaced)).count(),
     };
     let guard = SeatGuard { seated: score(&seated), plain: score(&plain) };
@@ -523,6 +543,13 @@ pub fn seed_watched(
     report
 }
 
+/// The settled map is shared by both attempts. Only growth needs the previous poses.
+#[derive(Clone, Copy)]
+struct Demand<'a> {
+    map: &'a CongestionMap,
+    grow_from: Option<&'a [Pose]>,
+}
+
 struct SeedPass<'a> {
     board: &'a Board,
     circuit: &'a Circuit,
@@ -536,13 +563,13 @@ struct SeedPass<'a> {
 
 impl SeedPass<'_> {
     // Parts retried for room precede even the held groups' mates in the packed pass.
-    fn run(&self, map: Option<&CongestionMap>, halos: &BTreeMap<ItemId, Nm>, bodies: &Bodies, priority: &[usize], seats: &BTreeMap<usize, Pose>) -> (SeedReport, Vec<Pose>) {
+    fn run(&self, demand: Option<Demand<'_>>, halos: &BTreeMap<ItemId, Nm>, bodies: &Bodies, priority: &[usize], seats: &BTreeMap<usize, Pose>) -> (SeedReport, Vec<Pose>) {
         let mut retry = Vec::new();
         let mut best: Option<(SeedReport, Vec<Pose>)> = None;
         loop {
             let first: Vec<_> = retry.iter().chain(priority).copied().collect();
             let mut trial = self.start.to_vec();
-            let report = pass(self.board, self.problem, self.found, self.intents, seats, bodies, &first, &mut trial, self.opts.grid, halos, map, &self.opts.rooms);
+            let report = pass(self.board, self.problem, self.found, self.intents, seats, bodies, &first, &mut trial, self.opts.grid, halos, demand, &self.opts.rooms);
             let new: Vec<usize> = report.unplaced.iter().copied().filter(|u| !retry.contains(u)).collect();
             let done = report.unplaced.is_empty() || new.is_empty();
             if best.as_ref().is_none_or(|(b, _)| report.unplaced.len() < b.unplaced.len()) {
@@ -569,8 +596,8 @@ impl SeedPass<'_> {
     fn pipeline(&self, bodies: &Bodies, seats: &BTreeMap<usize, Pose>, rows: &BTreeMap<BlockId, ConformRow>, watch: &mut dyn SeedWatch) -> (SeedReport, Vec<Pose>, i64) {
         let (board, circuit, problem, opts) = (self.board, self.circuit, self.problem, self.opts);
         let none = Bodies::new();
-        let run = |map: Option<&CongestionMap>, halos: &BTreeMap<ItemId, Nm>| {
-            self.run(map, halos, if halos.is_empty() { &none } else { bodies }, &[], seats)
+        let run = |demand: Option<Demand<'_>>, halos: &BTreeMap<ItemId, Nm>| {
+            self.run(demand, halos, if halos.is_empty() { &none } else { bodies }, &[], seats)
         };
         let (mut report, mut trial) = run(None, &opts.halos);
         if !opts.demand {
@@ -588,13 +615,26 @@ impl SeedPass<'_> {
             }
             let mut next_halos = halos.clone();
             raise(board, problem, &trial, &map, pitch, &mut next_halos);
-            let (next_report, next) = run(Some(&map), &next_halos);
-            let next_map = congestion(board, problem, &next, cell);
-            if next_map.over() >= map.over() || next_report.unplaced.len() > report.unplaced.len() {
-                break conform(board, circuit, problem, self.intents, &halos, opts, &mut trial, &mut report, map.over(), rows, watch, self.pool)
+            // Keep the plain chain intact. Both attempts start with exactly the same map,
+            // poses and raised halos. A grown success starts another plain-first round.
+            let mut accepted = None;
+            for grow in [false, true] {
+                #[cfg(test)]
+                if grow && opts.plain_only { break }
+                let demand = Demand { map: &map, grow_from: grow.then_some(trial.as_slice()) };
+                let (next_report, next) = run(Some(demand), &next_halos);
+                let next_map = congestion(board, problem, &next, cell);
+                if next_map.over() < map.over() && next_report.unplaced.len() <= report.unplaced.len() {
+                    if grow { report.passes.grown += 1 } else { report.passes.plain += 1 }
+                    accepted = Some((next_report, next, next_map));
+                    break
+                }
+                report.passes.failed += 1;
             }
-            let rounds = report.rounds + 1;
-            (report, trial, map) = (SeedReport { rounds, ..next_report }, next, next_map);
+            let Some((next_report, next, next_map)) = accepted else {
+                break conform(board, circuit, problem, self.intents, &halos, opts, &mut trial, &mut report, map.over(), rows, watch, self.pool)
+            };
+            (report, trial, map) = (SeedReport { rounds: report.rounds + 1, passes: report.passes, ..next_report }, next, next_map);
             halos = next_halos;
         };
         (report, trial, over)
@@ -1161,7 +1201,7 @@ pub(crate) fn edge_rotation(part: &Placed, body: Option<&Body3d>, side: Side, ed
 #[allow(clippy::too_many_arguments)]
 fn pass(
     board: &Board, problem: &PlaceProblem, found: &Clusters, intents: &Intents, seats: &BTreeMap<usize, Pose>, bodies: &Bodies, first: &[usize], poses: &mut [Pose], grid: Nm,
-    halos: &BTreeMap<ItemId, Nm>, map: Option<&CongestionMap>, rooms: &[PortRoom],
+    halos: &BTreeMap<ItemId, Nm>, demand: Option<Demand<'_>>, rooms: &[PortRoom],
 ) -> SeedReport {
     let n = poses.len();
     let mut anchor: Vec<_> = problem.movables.iter().map(|mv| intents.stays.contains(&mv.comp)).collect();
@@ -1260,8 +1300,8 @@ fn pass(
 
         let (want, own) = want(problem, &found.pulls[m], &incident[m], &standing, &placed, poses, &found.of, m, middle);
         // A part no pull holds goes where the round before left the least traffic.
-        let want = match map {
-            Some(map) if !tied(&m) => quiet(board, map, problem, &incident[m], &standing, poses, m, want),
+        let want = match demand {
+            Some(d) if !tied(&m) => quiet(board, d.map, problem, &incident[m], &standing, m, poses[m], d.grow_from.map(|last| last[m]), want),
             _ => want,
         };
         // The `near` intents whose other end stands: each spot is judged against their max.
@@ -1386,43 +1426,74 @@ fn want(
     (middle, None)
 }
 
-/// The quietest point of movable `m`'s optimal region by the round before's `map`. The region is,
-/// per axis, the weighted median interval of its nets' standing bounds: anywhere in it the part
-/// adds the least half-perimeter. Of each cell the region touches, its point nearest `old` is
-/// judged by the demand in the cells under the part's courtyard there (by area), its own nets'
-/// wire left out, or a part would flee its own wire; the least wins, ties by distance to `old`,
-/// then row and column. A region within one cell (an IC's, pinned by its many nets) keeps `old`.
+/// The old weighted median interval, grown on each side by the wire the previous
+/// courtyard's overflow can pay for. Each standing net contributes two endpoints.
+pub(super) fn quiet_interval(ends: &mut [(Nm, i64)], over: i64, min: Nm, max: Nm) -> (Nm, Nm) {
+    ends.sort_unstable();
+    // Keep the median's original weight precision. The growth is charged at full net weight.
+    let median_weight = |w: i64| i128::from((w / (PNet::UNIT_WEIGHT >> 16)).max(1));
+    let total = ends.iter().map(|&(_, w)| median_weight(w)).sum::<i128>();
+    let median = |sum: &mut i128, w| { *sum += median_weight(w); 2 * *sum >= total };
+    let (mut left, mut right) = (0, 0);
+    let lo = ends.iter().find(|&&(_, w)| median(&mut left, w)).unwrap().0;
+    let hi = ends.iter().rev().find(|&&(_, w)| median(&mut right, w)).unwrap().0.max(lo);
+    if over == 0 { return (lo, hi) }
+
+    let total = ends.iter().map(|&(_, w)| i128::from(w)).sum::<i128>() / 2;
+    let budget = i128::from(over) * i128::from(PNet::UNIT_WEIGHT);
+    // Beyond the last endpoint every net stretches. Working back to the median edge,
+    // each endpoint subtracts one net weight from that slope. Crossing it outward adds it back.
+    fn reach<'a>(edge: Nm, limit: Nm, dir: i128, total: i128, mut budget: i128,
+        ahead: impl Iterator<Item = &'a (Nm, i64)> + Clone) -> Nm {
+        let mut slope = total - ahead.clone().map(|&(_, w)| i128::from(w)).sum::<i128>();
+        let mut at = i128::from(edge);
+        for (next, w) in ahead.copied().take_while(|&(p, _)| dir * (i128::from(p) - i128::from(limit)) < 0)
+            .chain(std::iter::once((limit, 0))) {
+            let distance = dir * (i128::from(next) - at);
+            let cost = distance * slope;
+            if cost > budget { return (at + dir * (budget / slope)) as Nm }
+            budget -= cost;
+            at = i128::from(next);
+            slope += i128::from(w);
+        }
+        limit
+    }
+    let left = ends.partition_point(|&(p, _)| p < lo);
+    let right = ends.partition_point(|&(p, _)| p <= hi);
+    (reach(lo, min.min(lo), -1, total, budget, ends[..left].iter().rev()).clamp(min, max),
+     reach(hi, max.max(hi), 1, total, budget, ends[right..].iter()).clamp(min, max))
+}
+
+/// The quietest point in the median box, including any growth paid for by overflow.
+/// Of each cell the region touches, its point nearest `old` is judged by the demand in
+/// the cells under the courtyard there (by area), its own nets' wire left out. The least
+/// wins, ties by distance to `old`, then row and column. A region within one cell keeps `old`.
 #[allow(clippy::too_many_arguments)]
-fn quiet(board: &Board, map: &CongestionMap, problem: &PlaceProblem, incident: &[(usize, Vec<PadIx>)], standing: &[BBox], poses: &[Pose], m: usize, old: P) -> P {
+fn quiet(board: &Board, map: &CongestionMap, problem: &PlaceProblem, incident: &[(usize, Vec<PadIx>)], standing: &[BBox],
+    m: usize, pose: Pose, last: Option<Pose>, old: P) -> P {
     let (mut xs, mut ys, mut own) = (Vec::new(), Vec::new(), BTreeSet::new());
     for (i, _) in incident {
         let (net, b) = (&problem.nets[*i], standing[*i]);
         if net.weight == 0 || b.is_empty() { continue }
-        let w = i128::from(net.weight / (PNet::UNIT_WEIGHT >> 16)).max(1);
-        xs.extend([(b.min.x, w), (b.max.x, w)]);
-        ys.extend([(b.min.y, w), (b.max.y, w)]);
+        xs.extend([(b.min.x, net.weight), (b.max.x, net.weight)]);
+        ys.extend([(b.min.y, net.weight), (b.max.y, net.weight)]);
         own.insert(net.net);
     }
-    let median = |mut v: Vec<(Nm, i128)>| {
-        v.sort_unstable();
-        let total: i128 = v.iter().map(|e| e.1).sum();
-        let half = |acc: &mut i128, e: &&(Nm, i128)| { *acc += e.1; 2 * *acc >= total };
-        let (mut a, mut b) = (0, 0);
-        let lo = v.iter().find(|e| half(&mut a, e)).map_or(0, |e| e.0);
-        let hi = v.iter().rev().find(|e| half(&mut b, e)).map_or(0, |e| e.0);
-        (lo, hi.max(lo))
-    };
-    if xs.is_empty() {
-        return old;
-    }
-    let ((x0, x1), (y0, y1)) = (median(xs), median(ys));
+    if xs.is_empty() { return old }
+    let part = board.placed_item(problem.movables[m].item);
+    let over = part.zip(last).map_or(0, |(p, last)| {
+        let court = body_at(p, last.at, last.rot, last.side, true).bbox();
+        map.cells_under(court).map(|i| map.overflow(i)).max().unwrap_or(0)
+    });
+    let board_box = board.outline_bbox();
+    let (x0, x1) = quiet_interval(&mut xs, over, board_box.min.x, board_box.max.x);
+    let (y0, y1) = quiet_interval(&mut ys, over, board_box.min.y, board_box.max.y);
     let region = BBox::new(P::new(x0, y0), P::new(x1, y1));
     let cells: Vec<usize> = map.cells_under(region).collect();
     if cells.len() < 2 {
         return old;
     }
-    let court = board.placed_item(problem.movables[m].item)
-        .map_or(BBox::EMPTY, |p| body_at(p, P::ZERO, poses[m].rot, poses[m].side, true).bbox());
+    let court = part.map_or(BBox::EMPTY, |p| body_at(p, P::ZERO, pose.rot, pose.side, true).bbox());
     let court = if court.is_empty() { BBox::point(P::ZERO) } else { court };
     let load = |at: P| -> i128 {
         let b = BBox::new(court.min.add(at), court.max.add(at));

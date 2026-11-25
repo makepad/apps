@@ -143,6 +143,18 @@ pub struct Ctx {
     pub texture: Option<ScriptObjectRef>,
     pub inputs: BTreeMap<(String, String), ScriptValue>,
     pub inputs_read: Vec<(String, String)>,
+    /// The fns the libraries export, by the name they export them under.
+    pub exports: Vec<(ScriptValue, String)>,
+    /// `m.host_call(..)` calls, their arguments read after the evaluation.
+    pub host_calls: Vec<HostCallRec>,
+}
+
+/// One `m.host_call(fn, args, board: ..)`: a library fn and the arguments to call it with again.
+pub struct HostCallRec {
+    pub board: String,
+    pub function: String,
+    pub args: ScriptValue,
+    pub loc: Option<(u32, u32)>,
 }
 
 /// The patterns and mappings `m.texture` compiles its kernels from.
@@ -515,6 +527,30 @@ fn install(vm: &mut ScriptVm, module: ScriptObject, ext: ScriptObject, ctx: Shar
         vm.bx.heap_mut().set_value_def(object, id_lut!(keepouts).into(), keepouts);
         value
     });
+    // `m.host_call(light_plan, {frame: .., shell: .., spec: ..}, board: "unit")`: leaves a library
+    // fn and the arguments it was called with for the host to call again with more of its own.
+    let hosted = ctx.clone();
+    vm.add_method(module, id_lut!(host_call), script_args!(function = NIL, args = NIL, board = NIL), move |vm, args| {
+        let function = arg(vm, args, id!(function));
+        let record = arg(vm, args, id!(args));
+        let board = arg(vm, args, id!(board));
+        let name = hosted.borrow().exports.iter().find(|(f, _)| *f == function).map(|(_, n)| n.clone());
+        let Some(name) = name else {
+            return script_err_invalid_args!(vm.trap(), "m.host_call's first argument is a fn a library exports: m.host_call(light_plan, {{..}}, board: \"unit\")");
+        };
+        let Some(board) = board.is_string_like().then(|| text_of(vm, board)).flatten().filter(|b| !b.is_empty()) else {
+            return script_err_invalid_args!(vm.trap(), "m.host_call needs the unit's name as text: board: \"unit\"");
+        };
+        let Some(holder) = record.as_object().filter(|_| p_is_options(vm.bx.heap_ref(), record)) else {
+            return script_err_invalid_args!(vm.trap(), "m.host_call's arguments are a record of the fn's parameters: {{frame: .., shell: ..}}");
+        };
+        let keep = vm.new_object_ref(holder);
+        let loc = loc_of_ip(vm, vm.trap_ip());
+        let mut ctx = hosted.borrow_mut();
+        ctx.keep.push(keep);
+        ctx.host_calls.push(HostCallRec { board, function: name, args: record, loc });
+        NIL
+    });
     // `m.edge(b.top, b.front, {near: [..] chain: true})`: an exact edge by the two faces it joins.
     vm.add_method(module, id_lut!(edge), script_args!(a = NIL, b = NIL, opts = NIL), |vm, args| {
         let (a, b, opts) = (arg(vm, args, id_lut!(a)), arg(vm, args, id_lut!(b)), arg(vm, args, id_lut!(opts)));
@@ -872,6 +908,9 @@ pub fn evaluate(source: &str, opts: &Options, imports: &[String]) -> Result<Eval
         if let Some(o) = value.as_object() {
             let fields: Vec<_> = vm.bx.heap_ref().map_entries(o).iter().map(|e| (e.key, e.value)).collect();
             for (key, value) in fields {
+                if value.as_object().is_some_and(|f| vm.bx.heap_ref().is_fn(f)) {
+                    ctx.borrow_mut().exports.push((value, key_string(key)));
+                }
                 vm.bx.heap_mut().set_value_def(ext, key, value);
             }
         } else {

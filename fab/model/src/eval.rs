@@ -407,6 +407,33 @@ pub struct ObjectInfo {
     pub frame: Option<(String, [[f64; 4]; 3])>,
 }
 
+/// The plate's records of a solid's keepouts (kernel units, the board's frame), one for one.
+pub fn plate_keepouts(keepouts: &[makepad_model_script::lang::Keepout]) -> Vec<fab_plate::Keepout> {
+    keepouts.iter().map(|k| fab_plate::Keepout {
+        board: k.board.clone(),
+        name: k.name.clone(),
+        feature: k.feature.clone(),
+        room: k.room,
+        area: k.area.clone(),
+        side: match k.side {
+            makepad_model_script::lang::KeepoutSide::Top => fab_plate::KeepoutSide::Top,
+            makepad_model_script::lang::KeepoutSide::Bottom => fab_plate::KeepoutSide::Bottom,
+        },
+        z: k.z,
+    }).collect()
+}
+
+/// A library call the evaluation leaves for its host to make again with arguments of its own.
+#[derive(Clone, Debug)]
+pub struct LibraryCall {
+    /// The unit the call is about (a `Keepout`'s `board`).
+    pub board: String,
+    /// The name the library exports the function under.
+    pub function: String,
+    /// The arguments the script called it with, by parameter name: plain values.
+    pub args: Vec<(String, makepad_model_script::lang::V)>,
+}
+
 /// The evaluated model: the plate, its render meshes and the bed check.
 #[derive(Clone, Debug)]
 pub struct Evaluated {
@@ -469,6 +496,8 @@ pub struct Evaluated {
     pub weaves: Vec<crate::weave::WeavePart>,
     /// The print profile it was built for (joints and links are sized from it).
     pub profile: makepad_csg_mech::Profile,
+    /// The library calls the evaluation leaves for its host to make again, by instance and script order.
+    pub calls: Vec<LibraryCall>,
     /// The print colours: the project's, then implicit ones (a design colour no colour names).
     pub colors: Vec<fab_plate::PrintColor>,
     /// Per placed part (printed, then excluded): the print colour it prints as.
@@ -2526,18 +2555,7 @@ impl Evaluator {
                 part.link = p.solids[placed.solid].link.clone();
                 // Reading keepouts costs O(points) per solid. Each emitted body or insert carries
                 // its own records in the board's frame; a boolean does not inherit its operands'.
-                part.keepouts = p.solids[placed.solid].keepouts.iter().map(|k| fab_plate::Keepout {
-                    board: k.board.clone(),
-                    name: k.name.clone(),
-                    feature: k.feature.clone(),
-                    room: k.room,
-                    area: k.area.clone(),
-                    side: match k.side {
-                        makepad_model_script::lang::KeepoutSide::Top => fab_plate::KeepoutSide::Top,
-                        makepad_model_script::lang::KeepoutSide::Bottom => fab_plate::KeepoutSide::Bottom,
-                    },
-                    z: k.z,
-                }).collect();
+                part.keepouts = plate_keepouts(&p.solids[placed.solid].keepouts);
                 // The bodies an object lists print as one: its placement's id glues them.
                 if inst.script.object(&placed.object).is_some_and(|o| o.glued.contains(&placed.solid)) {
                     part.body_of = Some(group.clone());
@@ -3103,6 +3121,7 @@ impl Evaluator {
             mech: mechs.into_iter().map(Arc::new).collect(),
             expects,
             weaves,
+            calls: c.instances.iter().flat_map(|i| &i.script.program.host_calls).map(|h| LibraryCall { board: h.board.clone(), function: h.function.clone(), args: h.args.clone() }).collect(),
             profile: self.profile.clone(),
             colors,
             part_colors,
@@ -4686,6 +4705,7 @@ impl Evaluated {
             mech: Vec::new(),
             expects: Vec::new(),
             weaves: Vec::new(),
+            calls: Vec::new(),
             profile: self.profile.clone(),
             colors: self.colors.clone(),
             part_colors,

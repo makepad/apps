@@ -1,6 +1,6 @@
 //! Read-only plate journal browsing. File offsets follow durable appends; page keys follow
 //! creation order. All file access, indexing and JSON decoding belong to the reader worker.
-use super::{invalid, live, obj, s, Value, LOG};
+use super::{invalid, live, obj, s, torn_at, Value, LOG, RECORD_DEPTH};
 use makepad_widgets::makepad_platform::thread::{SpawnError, ThreadOptions, ThreadSpawner};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
@@ -91,9 +91,7 @@ fn log_file(root: &Path, folder: &str) -> io::Result<Option<File>> {
     missing(File::open(path))
 }
 
-const RECORD_DEPTH: u32 = makepad_strict_json::TOOL_JSON_DEPTH + 4;
-
-fn parse(bytes: &[u8]) -> io::Result<Value> {
+pub(super) fn parse(bytes: &[u8]) -> io::Result<Value> {
     // Tool arguments can use the full tool nesting allowance inside the journal envelope.
     makepad_strict_json::parse_depth(bytes, RECORD_DEPTH).map_err(|_| invalid())
 }
@@ -108,7 +106,7 @@ struct Entry {
 /// The folder is shared by every entry in one index. Keep the joins sparse, so
 /// standalone typing and drag effects pay for neither strings nor a call timestamp.
 #[derive(Default)]
-struct Index {
+pub(super) struct Index {
     entries: BTreeMap<Position, Entry>,
     calls: HashMap<u64, (Position, Option<u64>)>,
     dones: HashMap<u64, Position>,
@@ -116,24 +114,57 @@ struct Index {
     foreign: HashMap<Position, (Box<str>, Box<str>)>,
     scanned: u64,
     partial: Vec<u8>,
+    last_order: Option<Position>,
+}
+
+pub(super) fn header(line: &[u8]) -> io::Result<Value> {
+    use makepad_strict_json::{parse_picked, Pick, Step};
+    parse_picked(line, RECORD_DEPTH, false, &|path| match path {
+        [] | [Step::Key("actor")] => Pick::Open,
+        [Step::Key("order" | "kind" | "id" | "time_ms" | "ref" | "call" | "call_ref" | "call_journal" | "cause" | "at" | "bytes")]
+            | [Step::Key("actor"), Step::Key("kind")] => Pick::Keep,
+        _ => Pick::Skip,
+    }).map_err(|_| invalid())
 }
 
 impl Index {
     fn insert(&mut self, offset: u64, line: &[u8]) {
-        use makepad_strict_json::{parse_picked, Pick, Step};
-        let header = parse_picked(line, RECORD_DEPTH, false, &|path| match path {
-            [] | [Step::Key("actor")] => Pick::Open,
-            [Step::Key("order" | "kind" | "id" | "time_ms" | "ref" | "call" | "call_ref" | "call_journal")]
-                | [Step::Key("actor"), Step::Key("kind")] => Pick::Keep,
-            _ => Pick::Skip,
-        });
-        let inserted = header.ok().is_some_and(|row| self.index_header(offset, &row));
-        if !inserted {
-            self.entries.insert(Position::Diagnostic(offset), Entry { offset, kind: Kind::Diagnostic, own_actor: None, call: None });
+        let previous = self.last_order.take();
+        if let Ok(row) = header(line) {
+            if row.get("order").and_then(Value::as_u64).is_some() {
+                if let (Some(pos), Some(at)) = (previous, torn_at(&row, offset)) {
+                    self.disown_torn(pos, at);
+                }
+            }
+            if self.index_header(offset, &row) {
+                self.last_order = row.get("order").and_then(Value::as_u64).map(Position::Order);
+                return
+            }
         }
+        self.diagnostic(offset);
     }
 
-    fn index_header(&mut self, offset: u64, row: &Value) -> bool {
+    fn diagnostic(&mut self, offset: u64) {
+        self.entries.insert(Position::Diagnostic(offset), Entry { offset, kind: Kind::Diagnostic, own_actor: None, call: None });
+    }
+
+    // A write may have lost only its newline. Undo that provisional header and all its joins
+    // before indexing the loss marker, which can legitimately reuse the torn row's order.
+    fn disown_torn(&mut self, pos: Position, at: u64) {
+        if self.entries.get(&pos).is_none_or(|entry| entry.offset != at) { return }
+        let Some(entry) = self.entries.remove(&pos) else { return };
+        match (entry.kind, entry.call) {
+            (Kind::Call, Some(id)) => {
+                self.calls.remove(&id.get());
+                self.references.retain(|_, p| *p != pos);
+            }
+            (Kind::Done, Some(id)) => { self.dones.remove(&id.get()); }
+            _ => { self.foreign.remove(&pos); }
+        }
+        self.diagnostic(at);
+    }
+
+    pub(super) fn index_header(&mut self, offset: u64, row: &Value) -> bool {
         let uint = |key| row.get(key).and_then(Value::as_u64);
         let string = |key| row.get(key).and_then(Value::as_str);
         let (Some(order), Some(kind)) = (uint("order"), string("kind")) else { return false };
@@ -185,7 +216,7 @@ impl Index {
             *self = Self::default();
             return Ok(changed)
         };
-        let end = live::durable_end(&root.join(folder).join("journal"), file.metadata()?.len());
+        let end = live::durable_end(&root.join(folder).join("journal"), &file)?;
         let reset = end < self.scanned;
         if reset { *self = Self::default(); }
         let old_count = self.entries.len();

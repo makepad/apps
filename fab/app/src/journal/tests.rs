@@ -33,6 +33,40 @@ fn two_producers_preserve_creation_order() {
 }
 
 #[test]
+fn append_failure_reports_only_path_and_kind_then_retries_the_same_record() {
+    let root = temp();
+    let dir = root.join("plate/journal");
+    let plate = Plate::testing(&dir, "board.fab.splash", &Default::default());
+    let writer = plate.take_writer();
+    let progress = writer_progress(&dir).unwrap();
+    plate.checkpoint();
+    writer.batch(writer.rx.recv().unwrap());
+    let path = dir.join(LOG);
+    let saved = dir.join("saved");
+    fs::rename(&path, &saved).unwrap();
+    fs::create_dir(&path).unwrap();
+    let kind = OpenOptions::new().append(true).open(&path).unwrap_err().kind();
+    plate.send(call());
+    let row = writer.rx.recv().unwrap();
+    let mut lines = Vec::new();
+    for _ in 0..2 {
+        assert!(!writer.try_write(&row, |line| lines.push(line)));
+        assert!(progress.write_error());
+        assert_eq!(progress.health(), Health::Failing(kind));
+        assert_eq!(progress.pending(), 1);
+    }
+    assert_eq!(lines, [format!("journal: {}: {kind:?}", path.display())]);
+    fs::remove_dir(&path).unwrap();
+    fs::rename(saved, &path).unwrap();
+    assert!(writer.try_write(&row, |_| panic!("unexpected write failure")));
+    assert_eq!(progress.health(), Health::Ok);
+    assert!(!progress.write_error());
+    assert_eq!(progress.pending(), 0);
+    assert_eq!(read_rows(&dir).unwrap().last().unwrap().get("action").and_then(Value::as_str), Some("elec.check.list"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn held_writer_retains_overflow_without_waiting() {
     let dir = temp();
     let notices = Arc::new(AtomicU64::default());
@@ -291,7 +325,8 @@ fn new_plate_import_links_the_origin_and_rebuilds_each_plate_independently() {
     let mut unknown = effect;
     if let Value::Obj(fields) = &mut unknown {
         fields.retain(|(key, _)| !matches!(key.as_str(), "call" | "call_journal" | "order" | "changes"));
-        fields.extend([("call".into(), s("future link")), ("order".into(), number(Journal::last_order(&dir_b).unwrap() + 1)),
+        let last = b_rows.iter().filter_map(|r| r.get("order").and_then(Value::as_u64)).max().unwrap();
+        fields.extend([("call".into(), s("future link")), ("order".into(), number(last + 1)),
             ("changes".into(), Value::Arr(vec![]))]);
     }
     writeln!(OpenOptions::new().append(true).open(dir_b.join(LOG)).unwrap(), "{}", unknown.to_json()).unwrap();

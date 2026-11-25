@@ -49,31 +49,69 @@ fn apply(dir: &Path, files: &mut BTreeMap<String, Vec<u8>>, change: &Value) -> i
     Ok(())
 }
 
+fn apply_record(dir: &Path, files: &mut BTreeMap<String, Vec<u8>>, row: &Value, start: u64) -> io::Result<()> {
+    match string(row, "kind")? {
+        "checkpoint" => for file in array(row, "files")? {
+            let name = file_name(file)?;
+            let bytes = blob(dir, digest(file, "hash")?.ok_or_else(invalid)?)?;
+            if files.insert(name.to_owned(), bytes).is_some() { return Err(invalid()) }
+        },
+        "effect" | "history" | "reload" => {
+            // A command on a retired strand can finish after the next opening.
+            if row.get("checkpoint").and_then(Value::as_u64).is_none_or(|cp| cp == start) {
+                for change in array(row, "changes")? { apply(dir, files, change)?; }
+            }
+        }
+        "call" | "done" => {}
+        _ => return Err(invalid()),
+    }
+    Ok(())
+}
+
 pub fn rebuild(journal_dir: &Path, upto: Option<u64>, into: &Path) -> io::Result<()> {
     let mut ordered = BTreeMap::new();
-    for row in read_rows(journal_dir)? {
-        let order = field(&row, "order")?.as_u64().ok_or_else(invalid)?;
-        if upto.is_none_or(|end| order <= end) && ordered.insert(order, row).is_some() { return Err(invalid()); }
-    }
-    let start = ordered.iter().rev().find(|(_, row)| row.get("kind").and_then(Value::as_str) == Some("checkpoint"))
+    let mut gaps = Vec::new();
+    let mut highest = 0;
+    let file = File::open(journal_dir.join(LOG))?;
+    let durable = live::durable_end(journal_dir, &file)?;
+    let tail = scan(file.take(durable), reader::parse, |at, row| {
+        if let Some((order, row)) = row.and_then(|r| Some((r.get("order")?.as_u64()?, r))) {
+            highest = highest.max(order);
+            if upto.is_none_or(|end| order <= end) { ordered.insert(order, (at, row)); }
+        } else { gaps.push(at); }
+    })?;
+    if let Some((at, _)) = tail { gaps.push(at); }
+    let gap = |at| io::Error::new(io::ErrorKind::InvalidData,
+        format!("the journal has damage at byte {at} between the checkpoint and the requested record"));
+    let start = ordered.iter().rev().find(|(_, (_, row))| row.get("kind").and_then(Value::as_str) == Some("checkpoint"))
         .map(|(&order, _)| order).ok_or_else(invalid)?;
+    let checkpoint_at = ordered[&start].0;
+    // A torn marker was emitted at restart. Its entire disk prefix predates any
+    // later checkpoint, even if a record in the current session is still outstanding.
+    let recovered = ordered.range(..start).filter_map(|(_, (at, row))| torn_at(row, *at).map(|_| *at)).max();
+    let mut through = checkpoint_at;
+    let mut expected = start;
+    let mut missing = false;
+    for (&order, (at, row)) in ordered.range(start..) {
+        if row.get("kind").and_then(Value::as_str) == Some("lost") {
+            return Err(gap(row.get("at").and_then(Value::as_u64).unwrap_or(*at)))
+        }
+        through = through.max(*at);
+        missing |= expected != order;
+        expected = order + 1;
+    }
+    // An undecodable line has no order. A late write after the selected row could
+    // fill a hole in the requested orders. Refuse that uncertain revision as well.
+    missing |= upto.is_some_and(|end| expected <= end.min(highest));
+    let through_end = upto.is_none_or(|end| end > highest);
+    if let Some(&at) = gaps.iter().find(|&&at| recovered.is_none_or(|end| at > end)
+        && (missing || (at > checkpoint_at && (through_end || at <= through)))) {
+        return Err(gap(at))
+    }
     let mut files = BTreeMap::new();
-    for (_, row) in ordered.range(start..) {
-        match string(row, "kind")? {
-            "checkpoint" => for file in array(row, "files")? {
-                let name = file_name(file)?;
-                let bytes = blob(journal_dir, digest(file, "hash")?.ok_or_else(invalid)?)?;
-                if files.insert(name.to_owned(), bytes).is_some() { return Err(invalid()) }
-            },
-            "effect" | "history" | "reload" => {
-                // A command already on the retired strand may finish after the next
-                // opening. Its effect belongs to that opening's checkpoint and call.
-                if row.get("checkpoint").and_then(Value::as_u64).is_none_or(|cp| cp == start) {
-                    for change in array(row, "changes")? { apply(journal_dir, &mut files, change)?; }
-                }
-            }
-            "call" | "done" => {}
-            _ => return Err(invalid()),
+    for (_, (at, row)) in ordered.range(start..) {
+        if let Err(e) = apply_record(journal_dir, &mut files, row, start) {
+            return Err(if e.kind() == io::ErrorKind::InvalidData { gap(*at) } else { e })
         }
     }
     let mut dirs = Vec::new();

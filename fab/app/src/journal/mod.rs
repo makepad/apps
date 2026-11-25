@@ -3,9 +3,10 @@
 use makepad_core_util::sha256::sha256_hex;
 use makepad_strict_json::{obj, s, Value};
 use std::{
+    cell::Cell,
     collections::{BTreeMap, VecDeque},
     fs::{self, File, OpenOptions},
-    io::{self, BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{atomic::{AtomicU64, AtomicBool, Ordering}, mpsc::{self, Receiver, SyncSender, TrySendError}, Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -13,6 +14,7 @@ use std::{
 
 mod live;
 pub(crate) use live::{arguments, Binding, Call, Electronics, Plate, Quit, Work};
+pub use live::writer_progress;
 #[cfg(test)]
 pub(crate) use live::text_args;
 mod mechanical;
@@ -24,6 +26,8 @@ pub mod reader;
 type Files = BTreeMap<String, Arc<[u8]>>;
 type Count = Arc<dyn Fn(usize) + Send + Sync>;
 const LOG: &str = "records.jsonl";
+const REPAIR: &str = "torn.pending";
+const RECORD_DEPTH: u32 = makepad_strict_json::TOOL_JSON_DEPTH + 4;
 
 fn invalid() -> io::Error { io::Error::from(io::ErrorKind::InvalidData) }
 fn number(n: u64) -> Value { Value::Int(i64::try_from(n).expect("journal order fits in JSON")) }
@@ -72,6 +76,7 @@ struct Ordered { order: u64, checkpoint: Option<u64>, record: Record }
 
 impl Ordered {
     fn json(&self, dir: &Path, prefix: u64) -> io::Result<Value> {
+        let absolute = |n| prefix.checked_add(n).and_then(|v| i64::try_from(v).ok()).map(Value::Int).ok_or_else(invalid);
         let changes = |items: &[Change]| -> io::Result<Value> {
             Ok(Value::Arr(items.iter().map(|item| item.json(dir)).collect::<io::Result<_>>()?))
         };
@@ -85,11 +90,11 @@ impl Ordered {
                 }
                 ("checkpoint", vec![("files", Value::Arr(names))])
             }
-            Record::Call { reference, time, actor, action, args } => ("call", vec![("id", number(prefix + self.order)), ("ref", s(reference)), ("time_ms", number(*time)),
+            Record::Call { reference, time, actor, action, args } => ("call", vec![("id", absolute(self.order)?), ("ref", s(reference)), ("time_ms", number(*time)),
                 ("actor", actor.clone()), ("action", s(action)), ("args", args.clone())]),
-            Record::Done { call, outcome, reply, seqs, .. } => ("done", vec![("id", number(prefix + *call)), ("outcome", s(*outcome)),
+            Record::Done { call, outcome, reply, seqs, .. } => ("done", vec![("id", absolute(*call)?), ("outcome", s(*outcome)),
                 ("reply", s(reply)), ("seqs", Value::Arr(seqs.iter().copied().map(number).collect()))]),
-            Record::Effect { call, seq, actor, label, action, changes: docs, .. } => ("effect", vec![("call", call.map_or(Value::Null, |id| number(prefix + id))), ("seq", number(*seq)),
+            Record::Effect { call, seq, actor, label, action, changes: docs, .. } => ("effect", vec![("call", call.map(absolute).transpose()?.unwrap_or(Value::Null)), ("seq", number(*seq)),
                 ("actor", actor.clone()), ("label", s(label)), ("action", action.clone().unwrap_or(Value::Null)), ("changes", changes(docs)?)]),
             Record::History { undo, before, after, changes: docs } => ("history", vec![("direction", s(if *undo { "undo" } else { "redo" })),
                 ("before", before.map_or(Value::Null, number)), ("after", after.map_or(Value::Null, number)), ("changes", changes(docs)?)]),
@@ -107,9 +112,9 @@ impl Ordered {
             }
             _ => {}
         }
-        if let Some(checkpoint) = self.checkpoint { fields.push(("checkpoint", number(prefix + checkpoint))); }
+        if let Some(checkpoint) = self.checkpoint { fields.push(("checkpoint", absolute(checkpoint)?)); }
         fields.push(("kind", s(kind)));
-        fields.push(("order", number(prefix + self.order)));
+        fields.push(("order", absolute(self.order)?));
         Ok(obj(fields))
     }
 }
@@ -124,6 +129,7 @@ fn put_blob(dir: &Path, hash: &str, bytes: &[u8]) -> io::Result<()> {
     fs::rename(tmp, path)
 }
 
+#[cfg(test)]
 pub(crate) fn read_rows(dir: &Path) -> io::Result<Vec<Value>> {
     let mut rows = Vec::new();
     for line in BufReader::new(File::open(dir.join(LOG))?).lines() {
@@ -170,43 +176,137 @@ pub(crate) struct Journal {
     sender: Arc<Sender>,
 }
 
-struct Progress {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Health { Ok, Failing(io::ErrorKind) }
+
+pub struct Progress {
     pending: AtomicU64,
     write_error: AtomicBool,
+    health: Mutex<Health>,
     // Before startup's prefix scan, every byte already on disk belongs to a previous writer.
     durable_end: AtomicU64,
+}
+
+impl Progress {
+    pub fn pending(&self) -> u64 { self.pending.load(Ordering::Acquire) }
+    pub fn write_error(&self) -> bool { self.write_error.load(Ordering::Acquire) }
+    pub fn health(&self) -> Health {
+        *self.health.lock().unwrap()
+    }
 }
 
 struct Writer {
     progress: Arc<Progress>,
     /// The order at creation is the ordinal in this writer's suffix. On surviving a
     /// restart, the old prefix length in order numbers is added to records and links alike.
-    prefix: u64,
+    prefix: Cell<Option<u64>>,
     dir: PathBuf,
     rx: Receiver<Ordered>,
     backlog: Arc<Mutex<Backlog>>,
 }
 
-impl Journal {
-    fn last_order(dir: &Path) -> io::Result<u64> {
-        let file = match File::open(dir.join(LOG)) {
-            Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+/// Original byte range of a torn line, including one that lost only its newline.
+fn torn_range(row: &Value) -> Option<std::ops::Range<u64>> {
+    if row.get("kind")?.as_str()? != "lost" || row.get("cause")?.as_str()? != "torn" { return None }
+    let at = row.get("at")?.as_u64()?;
+    let bytes = row.get("bytes")?.as_u64()?;
+    Some(at..at.checked_add(bytes)?)
+}
+
+fn torn_at(row: &Value, offset: u64) -> Option<u64> {
+    let range = torn_range(row)?;
+    (range.end.checked_add(1)? == offset).then_some(range.start)
+}
+
+/// Stage the marker before terminating the original tail. If the process exits after only
+/// the separator (or part of the marker), a restart can finish precisely that append.
+struct Repair { end: u64, marker: Vec<u8> }
+
+impl Repair {
+    fn pending(dir: &Path) -> io::Result<Option<Self>> {
+        let path = dir.join(REPAIR);
+        match fs::symlink_metadata(&path) {
+            Ok(m) if !m.is_file() => return Err(invalid()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+            Ok(_) => {}
+        }
+        let marker = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        let mut last = 0;
-        for line in BufReader::new(file).lines() {
-            let row = makepad_strict_json::parse(line?.as_bytes()).map_err(|_| invalid())?;
-            last = last.max(row.get("order").and_then(Value::as_u64).ok_or_else(invalid)?);
-        }
-        Ok(last)
+        let row = reader::parse(&marker)?;
+        let range = torn_range(&row).ok_or_else(invalid)?;
+        if row.get("order").and_then(Value::as_u64).is_none() || marker.contains(&b'\n') { return Err(invalid()) }
+        Ok(Some(Self { end: range.end, marker }))
     }
 
+    fn stage(&self, dir: &Path) -> io::Result<()> {
+        let tmp = dir.join("torn.tmp");
+        match fs::remove_file(&tmp) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        let mut file = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+        file.write_all(&self.marker)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(tmp, dir.join(REPAIR))
+    }
+
+    fn finish(&self, writer: &Writer) -> io::Result<()> {
+        #[cfg(unix)]
+        File::open(&writer.dir)?.sync_all()?;
+        let mut file = OpenOptions::new().read(true).append(true).open(writer.dir.join(LOG))?;
+        let suffix = [b"\n", self.marker.as_slice(), b"\n"].concat();
+        let present = file.metadata()?.len().checked_sub(self.end).ok_or_else(invalid)?.min(suffix.len() as u64) as usize;
+        writer.progress.durable_end.store(self.end, Ordering::Release);
+        file.seek(SeekFrom::Start(self.end))?;
+        let mut existing = vec![0; present];
+        file.read_exact(&mut existing)?;
+        if existing != suffix[..present] { return Err(invalid()) }
+        file.write_all(&suffix[present..])?;
+        file.sync_data()?;
+        fs::remove_file(writer.dir.join(REPAIR))?;
+        writer.progress.durable_end.store(file.metadata()?.len(), Ordering::Release);
+        Ok(())
+    }
+}
+
+/// Visit complete records in file order, retaining one line so a torn marker can disown it.
+/// Unreadable records have an offset and no value. An unterminated tail is returned separately.
+fn scan(input: impl Read, decode: fn(&[u8]) -> io::Result<Value>, mut visit: impl FnMut(u64, Option<Value>)) -> io::Result<Option<(u64, u64)>> {
+    let mut input = BufReader::new(input);
+    let mut index = reader::Index::default();
+    let mut finish = |at, row: Option<Value>| visit(at, row.filter(|r| index.index_header(at, r)));
+    let mut line = Vec::new();
+    let mut at = 0;
+    let mut previous = None;
+    loop {
+        line.clear();
+        let n = input.read_until(b'\n', &mut line)? as u64;
+        if line.last() != Some(&b'\n') {
+            if let Some((offset, row)) = previous { finish(offset, row); }
+            return Ok((n != 0).then_some((at, n)))
+        }
+        let row = decode(&line).ok().filter(|v|
+            v.get("order").and_then(Value::as_u64).is_some() && v.get("kind").and_then(Value::as_str).is_some());
+        if let Some((offset, value)) = previous {
+            let torn = row.as_ref().and_then(|r| torn_at(r, at)) == Some(offset);
+            finish(offset, if torn { None } else { value });
+        }
+        previous = Some((at, row));
+        at += n;
+    }
+}
+
+impl Journal {
     fn channel(dir: PathBuf, counter: Arc<AtomicU64>, capacity: usize, count: Count) -> (Self, Writer) {
         let (tx, rx) = mpsc::sync_channel(capacity);
         let backlog = Arc::new(Mutex::new(Backlog { records: VecDeque::new(), reported: false }));
-        let progress = Arc::new(Progress { pending: 0.into(), write_error: false.into(), durable_end: u64::MAX.into() });
-        (Self { counter, progress: progress.clone(), sender: Arc::new(Sender { tx, backlog: backlog.clone(), count }) }, Writer { dir, rx, backlog, progress, prefix: 0 })
+        let progress = Arc::new(Progress { pending: 0.into(), write_error: false.into(), health: Mutex::new(Health::Ok), durable_end: u64::MAX.into() });
+        (Self { counter, progress: progress.clone(), sender: Arc::new(Sender { tx, backlog: backlog.clone(), count }) }, Writer { dir, rx, backlog, progress, prefix: Cell::new(None) })
     }
 
     fn reserve(&self) -> u64 {
@@ -222,22 +322,68 @@ impl Journal {
 }
 
 impl Writer {
-    fn write_error(&self) {
-        if !self.progress.write_error.swap(true, Ordering::AcqRel) {
-            makepad_widgets::log!("journal: {} records waiting for disk", self.progress.pending.load(Ordering::Acquire));
+    fn try_write(&self, row: &Ordered, log: impl FnOnce(String)) -> bool {
+        if let Err(e) = self.append(row) {
+            let kind = e.kind();
+            *self.progress.health.lock().unwrap() = Health::Failing(kind);
+            if !self.progress.write_error.swap(true, Ordering::AcqRel) {
+                log(format!("journal: {}: {kind:?}", self.dir.join(LOG).display()));
+            }
+            return false
         }
+        if self.progress.write_error() {
+            *self.progress.health.lock().unwrap() = Health::Ok;
+            self.progress.write_error.store(false, Ordering::Release);
+        }
+        self.progress.pending.fetch_sub(1, Ordering::AcqRel);
+        true
+    }
+
+    fn restart(&self) -> io::Result<u64> {
+        if let Some(repair) = Repair::pending(&self.dir)? { repair.finish(self)?; }
+        let file = match File::open(self.dir.join(LOG)) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(e),
+        };
+        let mut highest = 0;
+        let mut after = None;
+        let tail = scan(file, reader::header, |_, row| {
+            if let Some(order) = row.and_then(|r| r.get("order").and_then(Value::as_u64)) {
+                highest = highest.max(order);
+                after = Some(order);
+            }
+        })?;
+        if let Some((at, bytes)) = tail {
+            highest += 1;
+            let order = i64::try_from(highest).map_err(|_| invalid())?;
+            let lost = obj(vec![("kind", s("lost")), ("cause", s("torn")), ("at", number(at)), ("bytes", number(bytes)),
+                ("after", after.map_or(Value::Null, number)), ("order", Value::Int(order))]);
+            let repair = Repair { end: at + bytes, marker: lost.to_json().into_bytes() };
+            repair.stage(&self.dir)?;
+            repair.finish(self)?;
+        }
+        Ok(highest)
     }
 
     fn append(&self, row: &Ordered) -> io::Result<()> {
+        let prefix = match self.prefix.get() {
+            Some(prefix) => prefix,
+            None => { let prefix = self.restart()?; self.prefix.set(Some(prefix)); prefix }
+        };
         fs::create_dir_all(self.dir.join("blobs"))?;
-        let mut bytes = row.json(&self.dir, self.prefix)?.to_json().into_bytes();
+        let mut bytes = row.json(&self.dir, prefix)?.to_json().into_bytes();
         bytes.push(b'\n');
+        self.append_bytes(&bytes)
+    }
+
+    fn append_bytes(&self, bytes: &[u8]) -> io::Result<()> {
         let mut file = OpenOptions::new().create(true).append(true).open(self.dir.join(LOG))?;
         let at = file.metadata()?.len();
         if self.progress.durable_end.load(Ordering::Relaxed) == u64::MAX {
             self.progress.durable_end.store(at, Ordering::Release);
         }
-        if let Err(e) = file.write_all(&bytes).and_then(|()| file.sync_data()) {
+        if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_data()) {
             file.set_len(at)?;
             return Err(e);
         }
@@ -253,12 +399,9 @@ impl Writer {
         // to be copied, freed, serialized or written under its queue lock.
         let backlog = std::mem::take(&mut self.backlog.lock().unwrap().records);
         for row in std::iter::once(first).chain(backlog) {
-            while self.append(&row).is_err() {
-                self.write_error();
+            while !self.try_write(&row, |line| makepad_widgets::log!("{}", line)) {
                 std::thread::sleep(Duration::from_secs(1));
             }
-            self.progress.write_error.store(false, Ordering::Release);
-            self.progress.pending.fetch_sub(1, Ordering::AcqRel);
         }
         let mut backlog = self.backlog.lock().unwrap();
         if backlog.records.is_empty() { backlog.reported = false; }

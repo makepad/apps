@@ -18,12 +18,23 @@ fn pipes() -> &'static Mutex<BTreeMap<PathBuf, Weak<Pipe>>> {
     PIPES.get_or_init(Default::default)
 }
 
-/// Reader worker only. Stat *before* consulting the registry: a writer that opens
-/// in between can only append after the prefix the reader has already observed.
-pub(super) fn durable_end(dir: &Path, observed_len: u64) -> u64 {
-    pipes().lock().unwrap().get(dir).and_then(Weak::upgrade).map_or(observed_len, |pipe| {
-        observed_len.min(pipe.journal.progress.durable_end.load(Ordering::Acquire))
-    })
+/// Observe an existing writer without starting one or touching the filesystem.
+pub fn writer_progress(dir: &Path) -> Option<Arc<Progress>> {
+    pipes().lock().unwrap().get(dir)?.upgrade().map(|pipe| pipe.journal.progress.clone())
+}
+
+/// Use a published sync boundary or a stationary prefix left by a previous writer.
+/// A length sampled during repair can include its separator but only half its marker.
+pub(super) fn durable_end(dir: &Path, file: &File) -> io::Result<u64> {
+    loop {
+        let observed = file.metadata()?.len();
+        if let Some(progress) = writer_progress(dir) {
+            let end = progress.durable_end.load(Ordering::Acquire);
+            if end != u64::MAX { return Ok(if end <= observed { end } else { end.min(file.metadata()?.len()) }) }
+        }
+        if let Some(repair) = Repair::pending(dir)? { return Ok(observed.min(repair.end)) }
+        if observed == file.metadata()?.len() { return Ok(observed) }
+    }
 }
 
 impl Pipe {
@@ -43,18 +54,7 @@ impl Pipe {
         if self.started.swap(true, Ordering::AcqRel) { return }
         let owner = self.clone();
         match spawner.spawn_worker(ThreadOptions { name: Some("Fab plate journal".into()), ..Default::default() }, move || {
-            let mut writer = owner.writer.lock().unwrap().take().unwrap();
-            // The directory's previous records are a fixed prefix. Its maximum
-            // order is common to every producer ordinal and link in this suffix.
-            loop {
-                match Journal::last_order(&writer.dir) {
-                    Ok(prefix) => { writer.prefix = prefix; break }
-                    Err(_) => {
-                        writer.write_error();
-                        std::thread::sleep(Duration::from_secs(1));
-                    }
-                }
-            }
+            let writer = owner.writer.lock().unwrap().take().unwrap();
             loop {
                 match writer.rx.recv_timeout(Duration::from_secs(1)) {
                     Ok(first) => writer.batch(first),

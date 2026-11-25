@@ -778,6 +778,15 @@ impl App {
             self.dispatch(cx, &ShellAction::SetTool(Tool::Select));
         }
         match action {
+            ShellAction::MeasureFit { a, b, turn } => {
+                if self.state.tool != Tool::MeasureFit || !tools::session::with(|s| s.fit.matches(a, b, *turn)) { return false; }
+                let id = self.host.as_mut().map(|host| host.fit(a.clone(), b.clone(), *turn));
+                tools::session::with(|s| {
+                    s.fit.request = id;
+                    s.fit.result = if id.is_some() { None } else { Some(Err("No plate is ready to measure".into())) };
+                });
+                return true;
+            }
             ShellAction::AddMeasurement(measurement) => {
                 if let Some(host) = &mut self.host {
                     host.edit(vec![fab_model::Change::MeasureAdd { measure: model_host::measurement_to_model(measurement) }]);
@@ -1295,6 +1304,7 @@ impl App {
             "measure angle" => Action(ShellAction::SetTool(Tool::Measure(MeasureKind::Angle))),
             "measure edge" => Action(ShellAction::SetTool(Tool::Measure(MeasureKind::EdgeLength))),
             "measure radius" => Action(ShellAction::SetTool(Tool::Measure(MeasureKind::Radius))),
+            "measure fit" => Action(ShellAction::SetTool(Tool::MeasureFit)),
             "measure faces" => Action(ShellAction::SetTool(Tool::Measure(MeasureKind::FaceDistance))),
             "open" => Action(ShellAction::OpenDialog),
             "import" => Action(ShellAction::ImportDialog),
@@ -1550,6 +1560,13 @@ impl App {
         // The plate's bare keys. Mechanics has its own above; Electronics parks the plate, and its
         // sheet and board take their tool keys themselves (W, L, Q, B, P, A, V ...).
         let model_keys = !self.state.ui.in_mode(PlateMode::Mechanics) && !self.state.ui.shows(Family::Electronics);
+        if plain && model_keys && self.state.tool == Tool::MeasureFit {
+            match ke.key_code {
+                KeyCode::KeyR => { cx.action(ShellAction::TurnFit); return true; }
+                KeyCode::Escape => { cx.action(ShellAction::ClearFit); return true; }
+                _ => {}
+            }
+        }
         // The sculpt strip's brushes override plate keys only while Sculpt is the tool.
         if plain && model_keys && tools::sculpt::active(&self.state) {
             use fab_paint_field::StrokeOp;
@@ -1621,19 +1638,16 @@ impl App {
                     tools::session::with(|s| s.hint = hint.into());
                 }
                 KeyCode::KeyM if plain => {
-                    // Cycle the measure kinds; from any other tool, start
-                    // with distance.
                     let next = match self.state.tool {
-                        Tool::Measure(MeasureKind::Distance) => MeasureKind::Area,
-                        Tool::Measure(MeasureKind::Area) => MeasureKind::Angle,
-                        Tool::Measure(MeasureKind::Angle) => MeasureKind::EdgeLength,
-                        Tool::Measure(MeasureKind::EdgeLength) => MeasureKind::Radius,
-                        Tool::Measure(MeasureKind::Radius) => MeasureKind::FaceDistance,
-                        Tool::Measure(MeasureKind::FaceDistance) => MeasureKind::Distance,
-                        _ => MeasureKind::Distance,
+                        Tool::Measure(MeasureKind::Distance) => Tool::Measure(MeasureKind::Area),
+                        Tool::Measure(MeasureKind::Area) => Tool::Measure(MeasureKind::Angle),
+                        Tool::Measure(MeasureKind::Angle) => Tool::Measure(MeasureKind::EdgeLength),
+                        Tool::Measure(MeasureKind::EdgeLength) => Tool::Measure(MeasureKind::Radius),
+                        Tool::Measure(MeasureKind::Radius) => Tool::Measure(MeasureKind::FaceDistance),
+                        Tool::Measure(MeasureKind::FaceDistance) => Tool::MeasureFit,
+                        _ => Tool::Measure(MeasureKind::Distance),
                     };
-                    tools::session::with(|s| s.measure.clear());
-                    cx.action(ShellAction::SetTool(Tool::Measure(next)));
+                    cx.action(ShellAction::SetTool(next));
                 }
                 KeyCode::KeyC if m.alt && !m.shift => {
                     tools::session::with(|s| s.section_anim = None);
@@ -2117,6 +2131,9 @@ impl App {
     /// dragged over the window (ghosts until dropped). Returns how many it picked.
     fn show_preview_plate(&mut self, cx: &mut Cx, update: &model_host::PlateUpdate, arriving: &dyn Fn(&fab::api::PlatePart) -> bool) -> usize {
         let (ev, scene, markers, params, program, measurements, test_prints) = update;
+        if self.state.tool == Tool::MeasureFit && self.plate.as_ref().is_none_or(|plate| plate.content != ev.content) {
+            tools::session::with(|s| s.fit.clear());
+        }
         tools::measure::install(&mut self.state, measurements.clone());
         self.state.test_prints = test_prints.clone();
         fab::ui::test_prints::show_rows(&mut self.state);
@@ -2566,6 +2583,9 @@ impl App {
             }
         }
         if let Some((ev, scene, markers, params, program, measurements, _)) = done.update.clone() {
+            if self.state.tool == Tool::MeasureFit && (switched || self.plate.as_ref().is_none_or(|plate| plate.content != ev.content)) {
+                tools::session::with(|s| s.fit.clear());
+            }
             // a committed plate is no draft
             self.clear_lost(cx);
             if self.selected_ghost().is_some() {
@@ -5232,6 +5252,11 @@ impl MatchEvent for App {
                     }
                     HostAction::RoundPlan { id, plan } => {
                         self.round_planned(cx, *id, plan);
+                    }
+                    HostAction::Fit { id, result } => {
+                        if self.state.tool == Tool::MeasureFit && tools::session::with(|s| s.fit.accept(cx, *id, result)) {
+                            fab::ui::redraw_plates(cx, &self.ui, &[ids!(viewport), ids!(tool_overlay)]);
+                        }
                     }
                     HostAction::Solved(solved) => {
                         if let (Some(solved), Some(host)) = (solved.lock().ok().and_then(|mut s| s.take()), self.host.as_mut()) {

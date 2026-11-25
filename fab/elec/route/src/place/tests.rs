@@ -178,6 +178,7 @@ fn problem_cost_legalise_and_seed() {
             check_crossing(&board, problem.clone());
             check_fixed_parts((*board).clone());
             check_halo_sides(&board);
+            check_zero_overflow_round(&board, &circuit);
             let scope: Vec<_> = board.placed.iter()
                 .filter(|p| circuit.comps[p.comp.ix()].part.kind != fab_elec_parts::PartKind::Led)
                 .map(|p| p.comp).collect();
@@ -235,6 +236,45 @@ fn problem_cost_legalise_and_seed() {
             cost.apply(m, pose);
             assert_eq!(cost.terms(), fresh, "{name}: applied cost equals fresh cost at step {step}, movable {m}");
         }
+    }
+}
+
+/// A single LED and resistor fit with spare routing capacity. Observe round zero
+/// in the actual run so the pose comparison needs no control seed or golden poses.
+fn check_zero_overflow_round(board: &Board, circuit: &fab_elec_circuit::Circuit) {
+    let mut board = board.clone();
+    let lamp = circuit.block_comps(circuit.comp("lamps[0].d").unwrap().block);
+    board.placed.retain(|p| lamp.contains(&p.comp));
+    board.reindex();
+    let problem = PlaceProblem::new(&board, &[]);
+    assert_eq!(problem.movables.len(), 2);
+    let mut poses: Vec<_> = problem.movables.iter().map(|m| m.start).collect();
+    let mut round_zero = None;
+    let report = seed_watched(&board, circuit, &problem, &mut poses, &SeedOpts { demand: true, ..SeedOpts::default() },
+        &mut |round: &SeedRound| {
+            assert_eq!((round.round, round.overflow), (0, Some(0)));
+            round_zero.get_or_insert_with(|| round.poses.to_vec());
+            true
+        }, None);
+    assert!(report.unplaced.is_empty());
+    assert_eq!(poses, round_zero.unwrap(), "zero overflow preserves every round-zero pose");
+}
+
+#[test]
+fn quiet_region_spends_at_most_the_courtyard_overflow_on_each_side() {
+    // Duplicate endpoints, fractional weights and nets that shorten before they stretch.
+    // Find the affordable integer coordinates independently using each net's actual span.
+    let unit = PNet::UNIT_WEIGHT;
+    let bounds = [(-7, -5, unit), (0, 0, unit), (0, 4, unit / 2), (5, 5, unit)];
+    let mut ends: Vec<_> = bounds.iter().flat_map(|&(a, b, w)| [(a, w), (b, w)]).collect();
+    let length = |x: Nm| bounds.iter().map(|&(a, b, w)| i64::from(b.max(x) - a.min(x)) * w).sum::<i64>();
+    let (min, max) = (-13, 16);
+    let least = (min..=max).map(length).min().unwrap();
+    for over in 0..=40 {
+        let mut affordable = (min..=max).filter(|&x| length(x) - least <= over * unit);
+        let lo = affordable.next().unwrap();
+        let hi = affordable.next_back().unwrap_or(lo);
+        assert_eq!(super::seed::quiet_interval(&mut ends, over, min, max), (lo, hi), "overflow {over} nm");
     }
 }
 
@@ -407,7 +447,7 @@ fn two_held_leds_report_the_part_blocking_the_common_seat() {
 #[test]
 fn seat_guard_compares_unplaced_then_broken_nears_then_groups_alike_then_overflow() {
     use ConformStatus::{Kept, RefusedAlike, RefusedNear, RefusedOver, SkippedUnplaced};
-    let score = |missing, broken, alike, over| RoundScore { unplaced: (0..missing).collect(), broken, alike, over };
+    let score = |missing, broken, alike, over| RoundScore { passes: DemandPasses::default(), unplaced: (0..missing).collect(), broken, alike, over };
     for (seated, expected) in [
         (score(2, 0, 2, 0), SkippedUnplaced), (score(0, 2, 0, 20), Kept),
         (score(1, 2, 2, 0), RefusedNear), (score(1, 0, 0, 20), Kept),
@@ -825,6 +865,8 @@ fn broken_nears(b: &Board, circuit: &fab_elec_circuit::Circuit) -> Vec<(usize, S
 /// the groups as conform starts them.
 #[derive(Default)]
 struct Told {
+    /// Populated only for the small plain-prefix comparison.
+    round_poses: Option<Vec<Vec<Pose>>>,
     last_poses: Vec<Pose>,
     last_round: Option<(usize, Vec<Pose>, i64)>,
     told_over: Vec<i64>,
@@ -840,6 +882,7 @@ impl SeedWatch for Told {
         }
         s.poses.clone_into(&mut self.last_poses);
         if self.last_round.as_ref().is_none_or(|(r, _, _)| *r != s.round) {
+            if let Some(rounds) = &mut self.round_poses { rounds.push(s.poses.to_vec()); }
             self.last_round = Some((s.round, s.poses.to_vec(), over));
         } else {
             self.told_over.push(over);
@@ -1007,11 +1050,23 @@ fn check_seed(name: &str, board: &Board, circuit: &fab_elec_circuit::Circuit, pr
     use super::congest::{congestion, default_cell};
     let mut quiet = start.clone();
     let demand = SeedOpts { demand: true, ..SeedOpts::default() };
-    let mut told = Told::default();
+    let mut told = Told { round_poses: (name == "ledavr").then(Vec::new), ..Told::default() };
     let took = Instant::now();
     let report = seed_watched(board, circuit, problem, &mut quiet, &demand, &mut told, Some(pool));
-    let Told { last_round, told_over, matched, .. } = told;
     let took = took.elapsed();
+    let Told { last_round, told_over, matched, round_poses, .. } = told;
+    assert_eq!(report.rounds, report.passes.plain + report.passes.grown);
+    assert_eq!(report.passes.failed, report.passes.grown + 2, "one plain stall per grown success, then both fail");
+    if let Some(fallback) = round_poses {
+        let mut control = start.clone();
+        let mut plain = Told { round_poses: Some(Vec::new()), ..Told::default() };
+        let opts = SeedOpts { plain_only: true, ..demand.clone() };
+        let report = seed_watched(board, circuit, problem, &mut control, &opts, &mut plain, Some(pool));
+        assert_eq!((report.passes.grown, report.passes.failed), (0, 1));
+        let plain = plain.round_poses.unwrap();
+        assert!(plain.len() > 1, "the prefix includes a kept demand round after round zero");
+        assert!(fallback.starts_with(&plain), "every pose through the first plain stall agrees");
+    }
     assert!(report.unplaced.is_empty(), "{name}: demand seed: every part finds room: {:?}", report.unplaced);
     legal(name, "demand seed", &posed(board, problem, &quiet, &[]), problem, &edge_parts(circuit));
     let cell = default_cell(board);

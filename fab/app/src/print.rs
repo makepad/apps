@@ -93,7 +93,7 @@ pub enum PrintEvent {
     Checked { id: u64, report: Arc<fab_printability::Report>, error: Option<String> },
     /// Configurations and original layouts for the printer and reset menus.
     PrinterConfigs { names: Vec<String>, presets: Vec<VirtualPrinter>, loadout: Option<String> },
-    /// Saved layouts arrive before the catalogue built from them.
+    /// Saved layouts with twins arrive after their first catalogue.
     VirtualPrinters(Saved),
     Catalog(Option<Arc<Catalog>>),
     Progress { gen: u64, progress: f32, stage: String },
@@ -496,24 +496,32 @@ fn setup_of(vp: &VirtualPrinter, catalog: Option<&Catalog>) -> Option<fab_printe
     Some(fab_printer_link::VirtualSetup { name: vp.title.clone(), model: vp.model(), numbered_heads: vp.kind == VirtualKind::Toolchanger, nozzle_diameters, trays })
 }
 
-/// Restore profile geometry before a saved twin can be selected. True if any record was
-/// skipped. A skipped selection stays disconnected even if a real printer is configured.
+/// Restore the geometry of available twins. Keep missing profiles' records and stock for
+/// their return, and disconnect a missing selection. True if any twin is unavailable.
 fn restore_twins(saved: &mut Saved, catalog: Option<&Catalog>) -> bool {
-    let before = saved.printers.len();
-    saved.printers.retain_mut(|p| {
-        let VirtualSource::Twin { preset, .. } = &p.source else { return true };
-        let Some(template) = catalog.and_then(|c| c.twins.get(preset)) else { return false };
+    let mut missing = false;
+    for p in &mut saved.printers {
+        let VirtualSource::Twin { preset, .. } = &p.source else { continue };
+        let Some(template) = catalog.and_then(|c| c.twins.get(preset)) else {
+            missing = true;
+            if saved.picked.as_deref().and_then(|id| id.strip_prefix("virtual:")) == Some(p.name.as_str()) {
+                saved.picked = Some("printer:No printer".into());
+            }
+            continue;
+        };
         let mut twin = template.printer.clone();
         twin.name.clone_from(&p.name);
         seed_twin(&mut twin, &p.slots);
         *p = twin;
-        true
-    });
-    let skipped = saved.printers.len() != before;
-    if skipped && saved.picked.as_deref().and_then(|s| s.strip_prefix("virtual:")).is_some_and(|id| !saved.printers.iter().any(|p| p.name == id)) {
-        saved.picked = Some("printer:No printer".into());
     }
-    skipped
+    missing
+}
+
+fn available_virtual(p: &VirtualPrinter, catalog: Option<&Catalog>) -> bool {
+    match &p.source {
+        VirtualSource::Generated => true,
+        VirtualSource::Twin { preset, .. } => catalog.is_some_and(|c| c.twins.contains_key(preset)),
+    }
 }
 
 fn seed_twin(twin: &mut VirtualPrinter, stock: &[virtual_printer::Slot]) {
@@ -1023,15 +1031,15 @@ impl Printing {
             PrintEvent::Checked { .. } => false,
             PrintEvent::PrinterConfigs { names, presets, loadout } => {
                 state.set_configured_printers(names);
+                self.rebuild_virtual_choices(state);
                 state.links.presets = presets.iter().map(|p| (p.name.clone(), p.title.clone())).collect();
                 self.factory = presets.clone();
                 if self.loadout_text.is_none() { self.loadout_text = loadout.clone(); }
                 true
             }
             PrintEvent::VirtualPrinters(saved) => {
-                state.links.choices.extend(saved.printers.iter().map(|p| (PrinterChoice::Virtual(p.name.clone()), p.picker_title())));
-                state.links.choices.push((PrinterChoice::None, "No printer".into()));
                 self.virtuals = Some(Arc::new(saved.clone()));
+                self.rebuild_virtual_choices(state);
                 // A running wire simulator owns the startup link, as before.
                 if self.printer.is_none() {
                     let pick = if let Ok(name) = std::env::var("FAB_PRINTER_VIRTUAL") {
@@ -1410,29 +1418,34 @@ impl Printing {
         Ok(())
     }
 
+    fn rebuild_virtual_choices(&self, state: &mut PrintState) {
+        let Some(saved) = &self.virtuals else { return };
+        let choices = &mut state.links.choices;
+        choices.retain(|(choice, _)| matches!(choice, PrinterChoice::Real(_)));
+        choices.extend(saved.printers.iter().filter(|p| available_virtual(p, self.catalog.as_deref()))
+            .map(|p| (PrinterChoice::Virtual(p.name.clone()), p.picker_title())));
+        choices.push((PrinterChoice::None, "No printer".into()));
+    }
+
     fn twin_choices(&mut self, state: &mut PrintState) {
         state.links.twin_presets = self.catalog.iter().flat_map(|c| {
             c.entries.iter().filter(|e| e.kind == Kind::Machine && c.twins.contains_key(&e.name)).map(|e| e.name.clone())
         }).collect();
         // An import can replace a machine under its existing name.
-        let was_twin = self.linked_virtual(state).is_some_and(|p| p.source != VirtualSource::Generated);
-        let Some(saved) = self.virtuals.as_mut().filter(|s| s.printers.iter().any(|p| p.source != VirtualSource::Generated)) else { return };
-        if restore_twins(Arc::make_mut(saved), self.catalog.as_deref()) {
-            log!("fab: skipped a virtual twin without a supported filament machine preset");
-            state.links.choices.retain(|(choice, _)| match choice {
-                PrinterChoice::Virtual(name) => saved.printers.iter().any(|p| &p.name == name),
-                _ => true,
-            });
-        }
-        if was_twin {
-            if let Some(twin) = self.linked_virtual(state) {
-                #[cfg(not(target_arch = "wasm32"))]
-                if let (Some(link), Some(setup)) = (&self.printer, setup_of(twin, self.catalog.as_deref())) { link.set_virtual(setup); }
-                #[cfg(target_arch = "wasm32")]
-                let _ = twin;
-            } else {
-                self.link_printer(state, &PrinterChoice::None);
+        if let Some(saved) = self.virtuals.as_mut().filter(|s| s.printers.iter().any(|p| p.source != VirtualSource::Generated)) {
+            if restore_twins(Arc::make_mut(saved), self.catalog.as_deref()) {
+                log!("fab: skipped a virtual twin without a supported filament machine preset");
             }
+        }
+        self.rebuild_virtual_choices(state);
+        if !matches!(state.links.picked, PrinterChoice::Virtual(_)) { return; }
+        let Some(twin) = self.linked_virtual(state) else {
+            self.link_printer(state, &PrinterChoice::None);
+            return;
+        };
+        if twin.source != VirtualSource::Generated {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let (Some(link), Some(setup)) = (&self.printer, setup_of(twin, self.catalog.as_deref())) { link.set_virtual(setup); }
         }
     }
 
@@ -1447,15 +1460,15 @@ impl Printing {
         twin.name = (1usize..).map(|n| format!("twin-{n}")).find(|s| !taken.contains(s.as_str()))?;
         if let Some(text) = &self.loadout_text { seed_retained(&mut twin, text); }
         let pick = PrinterChoice::Virtual(twin.name.clone());
-        state.links.choices.push((pick.clone(), twin.picker_title()));
         Arc::make_mut(saved).printers.push(twin);
+        self.rebuild_virtual_choices(state);
         Some(pick)
     }
 
     /// The saved printer the card controls.
     fn linked_virtual(&self, state: &PrintState) -> Option<&VirtualPrinter> {
         let PrinterChoice::Virtual(name) = &state.links.picked else { return None };
-        self.virtuals.as_ref()?.printers.iter().find(|p| &p.name == name)
+        self.virtuals.as_ref()?.printers.iter().find(|p| &p.name == name && available_virtual(p, self.catalog.as_deref()))
     }
 
     /// Use the machine and process that describe the linked layout. Leave a picked plate alone.
@@ -1479,7 +1492,8 @@ impl Printing {
 
     /// Switch links immediately. The profiles worker remembers only an explicit pick.
     fn link_printer(&mut self, state: &mut PrintState, choice: &PrinterChoice) -> bool {
-        let was_virtual = self.linked_virtual(state).is_some();
+        // The pick, not availability: a twin whose preset vanished still leaves its settings behind.
+        let was_virtual = matches!(state.links.picked, PrinterChoice::Virtual(_));
         let link = match choice {
             PrinterChoice::Virtual(name) => {
                 let Some(vp) = self.virtuals.as_ref().and_then(|s| s.printers.iter().find(|p| &p.name == name)) else {
@@ -5022,22 +5036,50 @@ mod tests {
         let imports = std::env::temp_dir().join(format!("fab-virtual-slice-{}", std::process::id()));
         std::fs::create_dir(&imports).unwrap();
         let cat = Arc::new(catalog_in(&[], &imports, &printers).unwrap());
+        let missing = PrintEvent::Catalog(catalog_in(&[], &imports, &printers[1..]).map(Arc::new));
         std::fs::remove_dir(&imports).unwrap();
         assert!(!cat.twins.contains_key(fab_sla::printer::BUILTIN_PRINTER.0), "no resin printer in the twin picker");
         assert!(printers.iter().all(|p| cat.twins.contains_key(&p.machine_preset_name())), "built-in filament machines can be twinned");
         let mut forged = printers[0].clone();
         forged.source = VirtualSource::Twin { preset: fab_sla::printer::BUILTIN_PRINTER.0.into(), model: forged.model() };
-        let mut saved = Saved { picked: Some(format!("virtual:{}", forged.name)), printers: vec![forged, printers[1].clone()] };
-        assert!(restore_twins(&mut saved, Some(&cat)));
-        assert_eq!(saved.printers, [printers[1].clone()]);
-        assert_eq!(saved.picked.as_deref(), Some("printer:No printer"), "a rejected record stays disconnected");
+        let mut filament = cat.twins[&printers[0].machine_preset_name()].printer.clone();
+        filament.name = "stock-fixture".into();
+        filament.slots[0].material = Some("PETG".into());
+        filament.slots[0].colour = Some(0x136D8A);
+        let choice = |p: &VirtualPrinter| PrinterChoice::Virtual(p.name.clone());
+        let saved = Saved { picked: choice(&forged).id(), printers: vec![filament.clone(), forged.clone(), printers[1].clone()] };
+        let mut printing = Printing { virtuals: Some(Arc::new(saved.clone())), ..Default::default() };
+        let mut state = PrintState { settings: defaults_settings(), ..Default::default() };
+        let real = PrinterChoice::Real("Configured fixture".into());
+        state.set_configured_printers(&["Configured fixture".into()]);
+        let choices = |s: &PrintState| s.links.choices.iter().map(|(c, _)| c.clone()).collect::<Vec<_>>();
+        printing.event(&mut state, &missing);
+        let kept = printing.virtuals.as_deref().unwrap();
+        assert_eq!(kept.printers, saved.printers, "unavailable records and their stock survive catalogue refresh");
+        assert_eq!(Saved::parse(&kept.to_text()).unwrap(), *kept, "the next save keeps both hidden twins");
+        assert_eq!(kept.picked.as_deref(), Some("printer:No printer"), "a rejected record stays disconnected");
+        assert_eq!(choices(&state), [real.clone(), choice(&printers[1]), PrinterChoice::None]);
+        for p in [&forged, &filament] {
+            assert!(!printing.link_printer(&mut state, &choice(p)), "an unavailable twin cannot link");
+        }
+        assert!(printing.printer.is_none());
+        printing.event(&mut state, &PrintEvent::Catalog(Some(cat.clone())));
+        assert_eq!(choices(&state), [real, choice(&filament), choice(&printers[1]), PrinterChoice::None]);
+        assert_eq!(printing.virtuals.as_ref().unwrap().printers[0], filament, "the returning profile keeps its edited stock");
+        assert_eq!(state.links.picked, PrinterChoice::None, "the returning twin waits for an explicit pick");
+        printing.action(&mut state, &PrintAction::LinkPrinter(choice(&filament)), None);
+        assert!(printing.printer.is_some());
+        assert_eq!(state.settings.machine, filament.machine_preset_name());
+        printing.event(&mut state, &missing);
+        assert!(printing.printer.is_none(), "a linked twin disconnects if its preset disappears");
+        assert_ne!(state.settings.machine, filament.machine_preset_name(), "a vanished twin's machine is not left selected");
+        assert_eq!(state.links.picked, PrinterChoice::None);
+        assert_eq!(printing.virtuals.as_ref().unwrap().picked.as_deref(), Some("printer:No printer"));
         let plate = Plate { parts: vec![
             part("first", 1, None, cube([100.0, 100.0, 0.0], 4.0)),
             part("second", 2, None, cube([112.0, 100.0, 0.0], 4.0)),
         ], ..Default::default() };
-        let mut printing = Printing::default();
         printing.virtuals = Some(Arc::new(Saved { printers: printers.clone(), picked: None }));
-        let mut state = PrintState { settings: defaults_settings(), ..Default::default() };
         for name in ["four-tools", "nine-materials"] {
             let vp = printers.iter().find(|p| p.name == name).unwrap();
             assert!(printing.link_printer(&mut state, &PrinterChoice::Virtual(name.into())));

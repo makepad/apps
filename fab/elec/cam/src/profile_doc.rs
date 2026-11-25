@@ -38,7 +38,7 @@ pub fn builtins() -> &'static [ProfileDef] {
 
 const REQUIRED: &[&str] = &[
     "track", "clearance", "drill", "annular", "layers", "via_in_pad",
-    "board_min", "board_max", "thickness", "thickness_tol",
+    "board_min", "board_max", "thickness", "thickness_tol_percent",
 ];
 
 type Error = (Range<usize>, String);
@@ -46,7 +46,9 @@ type Error = (Range<usize>, String);
 /// Keep each well-formed profile. All selections are byte ranges in the original document.
 pub fn read(doc: DocId, text: &str) -> (Vec<ProfileDef>, Vec<Diag>) {
     let units = UnitTable::standard().with("um", 1.0, 1e6).with("nm", 1.0, 1e9)
-        .with("mil", 254.0, 1e7).with("inch", 254.0, 1e4).with("%", 1.0, 100.0);
+        .with("mil", 254.0, 1e7).with("inch", 254.0, 1e4)
+        // Not a unit a profile takes: only so "5%" reads as one value and its error names it.
+        .with("%", 1.0, 100.0);
     let mut profiles = Vec::new();
     let mut errors = Vec::new();
     let mut names = HashSet::new();
@@ -160,9 +162,14 @@ fn statement(n: &Node, text: &str) -> Result<ProfileDef, Error> {
         Kind::Ident(word) if word == "true" || word == "false" => word == "true",
         _ => return Err((values["via_in_pad"].span.clone(), "via_in_pad needs true or false".into())),
     };
-    let tol = values["thickness_tol"];
-    let ppm = (literal(tol, text, &["%"], "a percentage")? * 1e6).round();
-    if ppm > f64::from(u32::MAX) { return Err((tol.span.clone(), "thickness_tol exceeds the tolerance range".into())); }
+    // A plain number: standard Splash has no percent unit, and a profile document is standard Splash.
+    let tol = values["thickness_tol_percent"];
+    let percent = match tol.kind {
+        Kind::Number(v) if v.is_finite() && v >= 0.0 && tol.text(text).parse::<f64>().is_ok() => v,
+        _ => return Err((tol.span.clone(), "thickness_tol_percent needs a plain number of percent, such as 5".into())),
+    };
+    let ppm = (percent * 1e4).round();
+    if ppm > f64::from(u32::MAX) { return Err((tol.span.clone(), "thickness_tol_percent exceeds the tolerance range".into())); }
     Ok(ProfileDef {
         name: name.into(), tier: string("tier")?.map(str::to_owned), format: format.into(),
         span: n.span.start as u32..n.span.end as u32,
@@ -206,7 +213,7 @@ mod tests {
     const GOOD: &str = r#"profile("pilot", {
         layers: [2 4] track: 6mil clearance: 0.2mm drill: 300um annular: 0.1mm
         via_in_pad: true board_min: [5mm 5mm] board_max: [10cm 12cm]
-        thickness: [1mm 1.6mm] thickness_tol: 10%
+        thickness: [1mm 1.6mm] thickness_tol_percent: 10
     })"#;
 
     #[test]
@@ -221,6 +228,13 @@ mod tests {
         assert_eq!(p.caps.thickness_tol_ppm, 100_000);
         assert_eq!(p.caps.layers, [2, 4]);
         assert!(p.caps.via_in_pad);
+        // The shipped document is standard Splash: it reads without the profile reader's units
+        // and prints back byte for byte, as every tracked .splash file must.
+        let shipped = include_str!("../resources/factories.export.splash");
+        let plain = syntax::parse(shipped).expect("the shipped profiles parse as standard Splash");
+        assert!(plain.diagnostics().is_empty(), "shipped profiles: {:?}", plain.diagnostics().first());
+        assert_eq!(plain.print(), shipped, "the shipped profiles print back as written");
+        assert_eq!(builtins().iter().find(|p| p.name == "standard 2-layer").map(|p| p.caps.thickness_tol_ppm), Some(50_000));
     }
 
     #[test]
@@ -229,7 +243,7 @@ mod tests {
             ("6mil", "-1mm", "-1mm"), ("6mil", "1ms", "1ms"), ("6mil", "get()", "get()"),
             ("[2 4]", "[2mm]", "2mm"), ("true", "1", "1"),
             ("[5mm 5mm]", "[20cm 5mm]", "[20cm 5mm]"), ("[1mm 1.6mm]", "false", "false"),
-            ("10%", "10mm", "10mm"), ("track: 6mil", "track: 1mm track: 2mm", "track: 2mm"),
+            ("percent: 10", "percent: 10mm", "10mm"), ("percent: 10", "percent: 10%", "10%"), ("track: 6mil", "track: 1mm track: 2mm", "track: 2mm"),
             ("layers:", "format: \"other\" layers:", "\"other\""),
             ("layers:", "tier: false layers:", "false"),
             ("layers:", "other: true layers:", "other: true"),

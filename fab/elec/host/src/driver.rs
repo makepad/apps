@@ -284,6 +284,18 @@ impl<X: Send + 'static> Driver<X> {
         &self.logged
     }
 
+    /// Run metadata work in command order with accepted edits and bed changes.
+    pub fn on_strand(&self, job: impl FnOnce() + Send + 'static) {
+        self.strand.submit(Class::Visible, TaskTicket::none(), move |_| job()).detach();
+    }
+
+    /// The model's first plate notification may follow the initial empty engine.
+    pub fn attach_journal(&self, sink: Arc<dyn crate::JournalSink>) {
+        self.strand.submit(Class::Visible, TaskTicket::none(), move |state| {
+            if let Some(engine) = state.take() { *state = Some(engine.with_journal(Some(sink))); }
+        }).detach();
+    }
+
     /// The strand job that (re)loads the engine; the engine it replaces, with its log and
     /// preview, and `old` (the commands the old engine did not take and the snapshots retired
     /// for it) are dropped there, off the UI thread.
@@ -701,6 +713,9 @@ impl<X: Send + 'static> Driver<X> {
         }
         self.mailbox.push(cmd);
     }
+
+    /// The caller binds metadata to this ticket immediately before submitting its command.
+    pub fn next_ticket(&self) -> Ticket { Ticket(self.tickets + 1) }
 
     /// Queue a tool call and retain its caller; O(tool bytes) plus expected O(1) per call.
     pub fn invoke(&mut self, tool: String, args: Vec<(String, String)>, preview: bool, by: By, reply: Sender<Outcome>) {

@@ -175,7 +175,6 @@ mod tests {
             (STACKUP, vec![("finish", "bronze")], "none, hasl, lead_free_hasl, enig, osp, immersion_silver or immersion_tin"),
             (STACKUP, vec![("mask", "#00gg00")], "#rrggbb"),
             (STACKUP, vec![("silk", "aabbccdd")], "#rrggbbaa"),
-            (RULES, vec![("track", "0.15")], "already"),
             (RULES, vec![("track", "0")], "positive"),
             (RULES, vec![("clearance", "-.01")], "positive"),
             (RULES, vec![("track", ".02"), ("drill", "1oz")], "drill"),
@@ -185,6 +184,8 @@ mod tests {
             let Err(why) = resolve(&design, None, tool.name, &args(&fields)) else { panic!("accepted {fields:?}") };
             assert!(why.message.contains(reason), "{fields:?}: {}", why.message);
         }
+        // An omitted minimum inherits the standard 0.15 mm; writing 0.15 is a real edit that pins it.
+        assert!(resolve(&design, None, RULES.name, &args(&[("track", "0.15")])).is_ok(), "a written value equal to the standard is an edit");
         let original = design.units[0].board.as_deref().unwrap();
         let plan = plan_stackup(&design, &args(&[("finish", "@Immersion_Silver"), ("thickness", "1.6")])).unwrap();
         let mut expected = original.stackup.clone();

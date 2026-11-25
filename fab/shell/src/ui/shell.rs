@@ -23,7 +23,7 @@ use fab_elec_view::board::BoardPane;
 use fab_elec_view::explorer::view::ExplorerView;
 use fab_elec_view::instruments::logic_view::LogicScope;
 use fab_elec_view::live::controls_strip::{ControlsStripAction, ElecControlsStrip};
-use fab_elec_view::live::views::{ElecEditor, ElecOutsideEdit};
+use fab_elec_view::live::views::{EditOrigin, ElecEditor, ElecOutsideEdit};
 use crate::workspaces::{ListOp, ShownBy, WorkspaceDef, WorkspaceId, Workspaces};
 use crate::ui::areas::{present, AreaId, AreaTree, DockMap, DropAt, Instance, Moving, Present, Side, WorkspaceOp, GHOST_TAB};
 use crate::ui::editors::{Editor, MENU};
@@ -50,6 +50,7 @@ script_mod! {
             value := mod.widgets.FabInput{width: Fill height: 24}
             swatch := mod.widgets.ColorSwatch{visible: false width: 20 height: 20}
             limit := mod.widgets.FabLabelSmall{visible: false}
+            raised := mod.widgets.FabLabelSmall{visible: false draw_text +: {color: fab.color_warning}}
         }
         refusal := RoundedView{
             visible: false width: Fill height: Fit padding: Inset{left: 5 right: 5 top: 2 bottom: 2}
@@ -386,6 +387,11 @@ script_mod! {
                     settings: mod.widgets.FabFloat{
                         visible: false width: 320 height: Fit flow: Down padding: 11 spacing: 4
                         a11y: {role: "group" label: "Board settings"}
+                        factory := BoardSettingRow{line +: {
+                            caption +: {text: "Factory"}
+                            value +: {visible: false}
+                            picker := PropDropDown{width: Fill height: 24 a11y: {label: "Board factory"}}
+                        }}
                         mod.widgets.FabHeaderLabel{text: "Stackup"}
                         thickness := BoardSettingRow{line +: {
                             caption +: {text: "Thickness (mm)"}
@@ -1518,7 +1524,7 @@ impl FabShell {
     fn outline_edited(&mut self, cx: &mut Cx, edit: &ElecOutsideEdit) {
         let kinds: Vec<LiveId> = edit.editors.iter().map(|e| elec_editor(*e).kind()).collect();
         if let Some(mut nubs) = self.view.widget(cx, ids!(area_nubs)).borrow_mut::<FabAreaNotches>() {
-            nubs.light(cx, &kinds, edit.origin == fab_elec_view::live::views::EditOrigin::Ai);
+            nubs.light(cx, &kinds, matches!(edit.origin, EditOrigin::Ai | EditOrigin::Agent));
         }
     }
 

@@ -757,6 +757,9 @@ fn price_date() -> String {
 }
 
 pub struct ElecHost {
+    journal: Option<crate::journal::Electronics>,
+    journal_calls: HashMap<u64, Arc<crate::journal::Call>>,
+    next_journal_call: u64,
     driver: Driver<FromEngine>,
     /// When the host started (`Cx::monotonic_now`), for the first snapshot's and scene's timing.
     started: f64,
@@ -798,10 +801,10 @@ pub struct ElecHost {
     bom_group: bool,
     bom_quantity: i64,
     price_book: Option<Result<Arc<PriceBook>, String>>,
-    price_jobs: VecDeque<(Option<u64>, LibraryJob)>,
-    price_running: Option<(Option<u64>, TaskHandle<()>)>,
+    price_jobs: VecDeque<(Delivery, LibraryJob)>,
+    price_running: Option<(Delivery, TaskHandle<()>)>,
     price_rx: ToUIReceiver<Result<LibraryOutput, String>>,
-    price_proposals: VecDeque<(u64, PriceProposal)>,
+    price_proposals: VecDeque<(Recipient, PriceProposal)>,
     price_review_changed: bool,
     rates: Option<Result<Arc<fab_elec_bom::Rates>, String>>,
     rates_task: Option<TaskHandle<()>>,
@@ -900,7 +903,7 @@ pub struct ElecHost {
     turn_steps: Vec<(u64, u64)>,
     text_check: Option<TextCheck>,
     /// Reads on the pool, each with the call to answer.
-    read_calls: Vec<(u64, ToUIOneshotReceiver<Result<String, String>>)>,
+    read_calls: Vec<(Recipient, ToUIOneshotReceiver<Result<String, String>>)>,
     /// The AI edits that wait for the checks to run on them (`finish_checks`).
     check_waits: Vec<CheckWait>,
     /// The counted check, running or the last one done.
@@ -916,7 +919,7 @@ pub struct ElecHost {
     done_seq: u64,
     /// Transport calls sent as the transport's own action (`SimAction::Cmd`), answered once the
     /// host has handled that action batch.
-    run_calls: Vec<(u64, &'static str)>,
+    run_calls: Vec<(Recipient, &'static str)>,
     /// `elec.sim.status` calls with `wait: seq` (`check_waits`).
     status_waits: Vec<StatusWait>,
     /// Step calls waiting for the run to stand again (`check_steps`).
@@ -924,7 +927,7 @@ pub struct ElecHost {
     /// The saved project's file, whose folder exports go beside (None: never saved, or a demo).
     project: Option<std::path::PathBuf>,
     /// Exports and their checks on the pool, each with the call to answer (None: a person's).
-    export_calls: Vec<(Option<u64>, ToUIOneshotReceiver<Result<crate::elec_export::Exported, String>>)>,
+    export_calls: Vec<(Delivery, ToUIOneshotReceiver<Result<crate::elec_export::Exported, String>>)>,
     /// The newest export, for `elec.export.validate` without a folder.
     last_export: Option<crate::elec_export::LastExport>,
     /// Pending changes to view notices, in the order they were made.
@@ -938,7 +941,7 @@ pub struct ElecHost {
 /// (`SimHost::stepped_past`): never a count of publications, which a loaded box makes before the
 /// run takes the commands or steps with them.
 struct StatusWait {
-    call: u64,
+    call: Recipient,
     seq: u64,
     sent: Option<fab_elec_simhost::host::SentMark>,
 }
@@ -971,7 +974,7 @@ const CHECK_MEMBER: u32 = u32::MAX;
 /// (`fab_elec_bench::bench_run`), and the calls waiting for its report. One at a time: a new one
 /// stops the one before. Kept once done, so the shelf can say when the design moved on.
 struct CheckRun {
-    calls: Vec<u64>,
+    calls: Vec<Recipient>,
     /// What the shelf shows of it (`ElecLive::check`).
     shown: Arc<BenchCheck>,
     stop: Arc<AtomicBool>,
@@ -992,7 +995,7 @@ impl Drop for CheckRun {
 /// An `elec.sim.step` or `elec.sim.step_fw` call, answered once the run stands again after it
 /// (`ElecHost::check_steps`).
 struct StepWait {
-    call: u64,
+    call: Recipient,
     /// The simulated time a timed step reaches; None for a firmware step, which stops where the
     /// code does.
     to: Option<f64>,
@@ -1142,7 +1145,7 @@ struct ActionCall {
     name: &'static str,
     args: Vec<(String, String)>,
     by: By,
-    call: Option<u64>,
+    call: Delivery,
     bed: u64,
     /// Where to deliver the engine's outcome once the call leaves the queue.
     caller: Option<EngineCaller>,
@@ -1172,6 +1175,15 @@ pub struct TextAsk {
     pub change: fab_elec_host::doc_actions::TextChange,
 }
 
+/// Independent destinations: only a real chat reply changes person-facing behaviour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Recipient {
+    reply: Option<u64>,
+    journal: Option<u64>,
+}
+type Delivery = Option<Recipient>;
+fn reply(call: Delivery) -> Option<u64> { call.and_then(|r| r.reply) }
+
 #[derive(Clone, Copy)]
 enum EngineCaller {
     Chat(u64),
@@ -1182,6 +1194,8 @@ enum EngineCaller {
 /// An edit in the engine: the caller to answer (None: nobody waits), its action's name, the
 /// receiver of its one outcome, and for a text change what its answer says beside the commit.
 struct EngineCall {
+    dest: Delivery,
+    binding: Option<(crate::journal::Electronics, fab_elec_host::Ticket)>,
     call: Option<EngineCaller>,
     name: &'static str,
     rx: std::sync::mpsc::Receiver<Outcome>,
@@ -1200,7 +1214,7 @@ struct EngineCall {
 /// that are new since `before` and how many the edit cleared) and its requirements are judged on
 /// it (with what it changed for them, against `reqs`).
 struct CheckWait {
-    call: Option<u64>,
+    call: Delivery,
     seq: u64,
     fields: Vec<(String, fab_ai::out::S)>,
     /// The findings shown when it was sent; None once its `checks` are in, or when it has none.
@@ -1271,7 +1285,7 @@ struct TextDone {
 /// (Err: the call's whole answer, nothing committed).
 struct TextCheck {
     form_name: Option<String>,
-    call: Option<u64>,
+    call: Delivery,
     by: By,
     /// Whether the AI's answer waits for the findings on this edit's commit.
     checks: bool,
@@ -1388,9 +1402,16 @@ impl ElecHost {
     /// fill) and publishes its first snapshot. Nothing of it runs on the UI thread.
     /// The loaded boards are drawn first, without fills.
     /// `steps` supplies numbers, including early reservations; `logged` tracks logged entries.
+    #[cfg(test)]
     pub fn start(cx: &mut Cx, bed: u64, plate: Option<String>, docs: Arc<fab_model::Docs>, assets: Arc<fab_model::ElecAssets>, steps: Arc<AtomicU64>, logged: Arc<AtomicU64>) -> ElecHost {
+        Self::open(cx, None, bed, plate, docs, assets, steps, logged)
+    }
+
+    pub(crate) fn open(cx: &mut Cx, journal: Option<crate::journal::Plate>, bed: u64, plate: Option<String>, docs: Arc<fab_model::Docs>, assets: Arc<fab_model::ElecAssets>, steps: Arc<AtomicU64>, logged: Arc<AtomicU64>) -> Self {
+        if let Some(plate) = &journal { plate.attach(&cx.thread_spawner()); }
         cx.global::<Tidying>().boards.clear();
         let mut host = ElecHost {
+            journal: journal.map(crate::journal::Electronics::new), journal_calls: HashMap::new(), next_journal_call: 0,
             started: Cx::monotonic_now(),
             scene_timed: false,
             driver: Driver::new(cx, steps, logged),
@@ -1485,7 +1506,9 @@ impl ElecHost {
         let logged = self.driver.logged().clone();
         let scene_tx = self.driver.sender();
         let pool = cx.task_pool();
+        let journal = self.journal.clone();
         self.driver.load(cx, old, move |tx| {
+            if let Some(journal) = &journal { journal.loaded(&docs, &assets); }
             let (design, docs, keys, library) = plate_project(&docs, &assets, crate::part_models::library().as_deref());
             let boards = design.units.iter().filter_map(|u| u.board.clone()).collect();
             tx.send(FromEngine::Loaded { boards });
@@ -1509,11 +1532,31 @@ impl ElecHost {
                 .with_fill_wait_notice(move |notice| fill_tx.send(FromEngine::FillWait(notice)))
                 .with_mesh_keys(keys)
                 .with_library_keys(library);
-            match docs {
-                Some(docs) => engine.with_docs(docs),
-                None => engine,
-            }
+            let engine = match docs { Some(docs) => engine.with_docs(docs), None => engine };
+            engine.with_journal(journal.map(|journal| Arc::new(journal) as Arc<dyn fab_elec_host::JournalSink>))
         });
+    }
+
+    pub(crate) fn plate_open(&mut self, cx: &mut Cx, journal: Option<crate::journal::Plate>, bed: u64, plate: Option<String>, docs: Arc<fab_model::Docs>, assets: Arc<fab_model::ElecAssets>) {
+        if bed != self.bed || self.journal.is_none() {
+            if bed != self.bed && plate.is_some() && plate == self.plate {
+                if let Some(old) = self.journal.clone() {
+                    let (docs, assets) = (docs.clone(), assets.clone());
+                    let next = journal.clone();
+                    self.driver.on_strand(move || {
+                        if old.loaded(&docs, &assets) {
+                            if let Some(plate) = next { plate.checkpoint(); }
+                        }
+                    });
+                }
+            }
+            if let Some(journal) = &journal { journal.attach(&cx.thread_spawner()); }
+            self.journal = journal.map(crate::journal::Electronics::new);
+            if bed == self.bed {
+                if let Some(journal) = &self.journal { self.driver.attach_journal(Arc::new(journal.clone())); }
+            }
+        }
+        self.reload(cx, bed, plate, docs, assets);
     }
 
     /// The bed's documents and their `assets`: confirm a known electronics version, or restart from
@@ -1720,6 +1763,12 @@ impl ElecHost {
         }
         self.sim_no_bench_logged = false;
         let old = self.driver.reset();
+        let retiring: Vec<_> = self.engine_calls.iter_mut().filter_map(|call| call.binding.take()).collect();
+        if !retiring.is_empty() {
+            self.driver.on_strand(move || {
+                for (journal, ticket) in retiring { journal.unbind(ticket); }
+            });
+        }
         self.req_rx = ToUIReceiver::default();
         self.req_judged = None;
         self.bom_rx = Default::default();
@@ -2017,6 +2066,7 @@ impl ElecHost {
 
     /// Once per event, before widgets. True when the shown snapshot or item states changed.
     pub fn event(&mut self, cx: &mut Cx, event: &Event) -> bool {
+        if let Some(journal) = &self.journal { journal.plate().retry_worker(); }
         self.firmware.flash_event(cx, event);
         self.firmware.radio_event(cx, event);
         self.group_selected_in_batch = false;
@@ -2048,7 +2098,7 @@ impl ElecHost {
                     }
                     Request::Settings(settings) => self.price_jobs.push_back((None, LibraryJob::Settings(settings.clone()))),
                     Request::Review(id, approved) => {
-                        if self.price_proposals.front().is_some_and(|(call, _)| call == id) {
+                        if self.price_proposals.front().is_some_and(|(call, _)| call.reply == Some(*id)) {
                             let (call, proposal) = self.price_proposals.pop_front().unwrap();
                             if *approved { self.price_jobs.push_back((Some(call), LibraryJob::Save(proposal.accept()))); }
                             else { self.answer(Some(call), Err("Price declined".into())); }
@@ -2298,13 +2348,19 @@ impl ElecHost {
             self.release_calls(cx);
         }
         while let Ok(set) = self.asset_rx.try_recv() {
+            let mut added = fab_model::ElecAssets::new();
             if let Some(task) = self.asset_task.take() {
                 task.detach();
             }
             for change in &set {
                 if let DocSet::Asset { name, .. } = change {
-                    self.pending_assets.remove(name);
+                    if let Some(bytes) = self.pending_assets.remove(name) {
+                        if self.journal.is_some() { added.insert(name.clone(), bytes); }
+                    }
                 }
+            }
+            if let Some(journal) = self.journal.clone().filter(|_| !added.is_empty()) {
+                self.driver.on_strand(move || journal.assets_added(added));
             }
             self.driver.push(Cmd::Docs { set, label: "assets added".into(), by: By::default(), ticket: None });
         }
@@ -2618,16 +2674,17 @@ impl ElecHost {
     }
 
     fn show_price_review(&self, cx: &mut Cx) {
-        cx.global::<fab_elec_view::bom::PricePanels>().review = self.price_proposals.front().map(|(id, p)| {
+        // Only proposals with a chat reply are queued (`release_calls`); one without is never shown.
+        cx.global::<fab_elec_view::bom::PricePanels>().review = self.price_proposals.front().and_then(|(id, p)| {
             let entry = p.entry();
-            (*id, Arc::new(format!("Save AI lookup for {}? {} · {} · {} · minimum {}, multiple {} · {}",
-                entry.key.label(), entry.break_label(), entry.currency, entry.source.date, entry.moq, entry.multiple,
-                entry.source.url.as_deref().unwrap_or_default())))
+            Some((id.reply?, Arc::new(format!("Save {} for {}? {} · {} · {} · minimum {}, multiple {} · {}",
+                entry.source.name, entry.key.label(), entry.break_label(), entry.currency, entry.source.date, entry.moq, entry.multiple,
+                entry.source.url.as_deref().unwrap_or_default()))))
         });
         cx.redraw_all();
     }
 
-    fn price_result(&mut self, cx: &mut Cx, call: Option<u64>, result: Result<LibraryOutput,String>) {
+    fn price_result(&mut self, cx: &mut Cx, call: Delivery, result: Result<LibraryOutput,String>) {
         match result {
             Ok(LibraryOutput::Snapshot(book)) => {
                 self.price_book = Some(Ok(book));
@@ -2953,7 +3010,7 @@ impl ElecHost {
     /// An edit waits while edits are not taken (the bed changing, an outside change waiting) and
     /// while a person's gesture is live, so it never ends their drag; a call made for another
     /// bed is refused when it would go. `call` is the chat call to answer (None: nobody waits);
-    /// every call is answered once (`take_answers`). An AI commit (`By::Ai`) sends its cue.
+    /// every call is answered once (`take_answers`). A tool commit sends its caller's cue.
     /// Cost on the UI: O(args) for the check and one mailbox push or pool submit; nothing per
     /// frame.
     pub fn run_action(&mut self, cx: &mut Cx, name: &str, args: Vec<(String, String)>, by: By, call: Option<u64>) {
@@ -2961,7 +3018,8 @@ impl ElecHost {
     }
 
     fn queue_action(&mut self, cx: &mut Cx, name: &str, args: Vec<(String, String)>, by: By, caller: Option<EngineCaller>) {
-        let call = match caller { Some(EngineCaller::Chat(id)) => Some(id), _ => None };
+        let reply = match caller { Some(EngineCaller::Chat(id)) => Some(id), _ => None };
+        let call = self.begin_call(reply, by, name, || crate::journal::arguments(&args));
         let Some(def) = fab_elec_design::action::find(name) else {
             let why = format!("no electronics action {name}");
             if let Some(EngineCaller::BoardEdit(tag)) = caller { cx.action(BoardEditDone { tag, refusal: Some(why.clone()) }); }
@@ -2972,7 +3030,7 @@ impl ElecHost {
             return self.refuse_form(cx, call, add_form(name, by, &args), diag.message);
         }
         if let Some(EngineCaller::Tidy { unit, .. }) = caller {
-            if !cx.global::<Tidying>().boards.insert(unit) { return; }
+            if !cx.global::<Tidying>().boards.insert(unit) { return self.answer(call, Err("this board is already being tidied".into())); }
             cx.redraw_all();
         }
         self.held_calls.push_back(ActionCall { name: def.name, args, by, call, bed: self.bed, caller, text: None });
@@ -2985,22 +3043,24 @@ impl ElecHost {
     /// one undo step. It waits behind the calls before it, and the calls after it wait for it.
     /// Cost on the UI: O(1) to hold; the search and the compile run on the pool.
     pub fn run_text(&mut self, cx: &mut Cx, ask: TextAsk, by: By, call: Option<u64>) {
-        self.held_calls.push_back(ActionCall { name: ELEC_TEXT, args: Vec::new(), by, call, bed: self.bed, caller: call.map(EngineCaller::Chat), text: Some(ask) });
+        let caller = call.map(EngineCaller::Chat);
+        let call = self.begin_call(call, by, ELEC_TEXT, || crate::journal::text_args(&ask));
+        self.held_calls.push_back(ActionCall { name: ELEC_TEXT, args: Vec::new(), by, call, bed: self.bed, caller, text: Some(ask) });
         self.release_calls(cx);
     }
 
     /// A held call cancelled by its caller is answered so and dropped; one already in the engine
     /// answers with what happened. True when it was held.
     pub fn cancel_call(&mut self, call: u64) -> bool {
-        if let Some(at) = self.price_proposals.iter().position(|(id, _)| *id == call) {
-            self.price_proposals.remove(at);
-            self.answer(Some(call), Err("Price proposal cancelled".into()));
+        if let Some(at) = self.price_proposals.iter().position(|(id, _)| id.reply == Some(call)) {
+            let (dest, _) = self.price_proposals.remove(at).unwrap();
+            self.cancelled(Some(dest), "Price proposal cancelled");
             self.price_review_changed = true;
             return true;
         }
-        let Some(at) = self.held_calls.iter().position(|held| held.call == Some(call)) else { return false };
-        self.held_calls.remove(at);
-        self.answer(Some(call), Err("cancelled before it was applied".into()));
+        let Some(at) = self.held_calls.iter().position(|held| reply(held.call) == Some(call)) else { return false };
+        let dest = self.held_calls.remove(at).unwrap().call;
+        self.cancelled(dest, "cancelled before it was applied");
         true
     }
 
@@ -3015,20 +3075,48 @@ impl ElecHost {
         std::mem::take(&mut self.answers)
     }
 
-    fn refuse_form(&mut self, cx: &mut Cx, call: Option<u64>, form: Option<&str>, why: String) {
+    fn refuse_form(&mut self, cx: &mut Cx, call: Delivery, form: Option<&str>, why: String) {
         if let Some(name) = form {
             cx.action(AddRefused { name: name.into(), why: why.clone() });
         }
         self.answer(call, Err(why));
     }
 
-    fn answer(&mut self, call: Option<u64>, result: Result<String, String>) {
-        if let Some(call) = call {
+    fn begin_call(&mut self, reply: Option<u64>, by: By, name: &str, args: impl FnOnce() -> makepad_strict_json::Value) -> Delivery {
+        let journal = self.journal.as_ref().map(|journal| {
+            self.next_journal_call += 1;
+            self.journal_calls.insert(self.next_journal_call, crate::journal::Call::begin(journal.plate(), by, name, args()));
+            self.next_journal_call
+        });
+        (reply.is_some() || journal.is_some()).then_some(Recipient { reply, journal })
+    }
+
+    fn bind_call(&self, call: Delivery) -> Option<(crate::journal::Electronics, fab_elec_host::Ticket)> {
+        let journal = self.journal.as_ref()?;
+        let call = self.journal_calls.get(&call?.journal?)?;
+        let ticket = self.driver.next_ticket();
+        journal.bind(ticket, call);
+        Some((journal.clone(), ticket))
+    }
+
+    fn finish_answer(&mut self, dest: Recipient, outcome: &'static str, text: String) {
+        if let Some(call) = dest.journal.and_then(|id| self.journal_calls.remove(&id)) {
+            call.done(outcome, text.clone());
+        }
+        if let Some(id) = dest.reply { self.answers.push((id, outcome == "ok", text)); }
+    }
+
+    fn answer(&mut self, call: Delivery, result: Result<String, String>) {
+        if let Some(dest) = call {
             match result {
-                Ok(text) => self.answers.push((call, true, text)),
-                Err(error) => self.answers.push((call, false, format!("{{error: {}}}", fab_ai::out::quote(&error)))),
+                Ok(text) => self.finish_answer(dest, "ok", text),
+                Err(error) => self.finish_answer(dest, "refused", format!("{{error: {}}}", fab_ai::out::quote(&error))),
             }
         }
+    }
+
+    fn cancelled(&mut self, call: Delivery, reason: &str) {
+        if let Some(dest) = call { self.finish_answer(dest, "cancelled", format!("{{error: {}}}", fab_ai::out::quote(reason))); }
     }
 
     /// Whether an AI edit that answers with `checks` may go to the engine now: every check has run on
@@ -3066,7 +3154,7 @@ impl ElecHost {
     /// commit `seq`, when `finish_checks` adds `checks`; with `reqs` (an AI edit of a project with
     /// requirements, sent when they were quiet) until they are judged on it, when `finish_reqs`
     /// adds `requirements`. O(answer fields).
-    fn answer_edit(&mut self, call: Option<u64>, seq: u64, fields: Vec<(&str, fab_ai::out::S)>, notes: Vec<(String, String)>, before: Option<Vec<u64>>,
+    fn answer_edit(&mut self, call: Delivery, seq: u64, fields: Vec<(&str, fab_ai::out::S)>, notes: Vec<(String, String)>, before: Option<Vec<u64>>,
         reqs: Option<Vec<fab_elec_host::req_actions::ReqMark>>) {
         use fab_ai::out;
         let mut fields: Vec<_> = fields.into_iter().map(|(key, value)| (key.to_owned(), value)).collect();
@@ -3173,9 +3261,16 @@ impl ElecHost {
                 match price_actions::price_request(&held.args, held.by, &price_date()) {
                     Ok(PriceRequest::Person(write)) => self.price_jobs.push_back((held.call, LibraryJob::Save(write))),
                     Ok(PriceRequest::Review(proposal)) => {
-                        if let Some(id) = held.call {
+                        if let Some(id) = held.call.filter(|id| id.reply.is_some()) {
                             self.price_proposals.push_back((id, proposal));
                             self.show_price_review(cx);
+                        } else {
+                            // Only a chat call can be approved in the review; any other shape is
+                            // refused where the person sees it, never assumed away.
+                            let why = "a price proposal came without a chat call to answer, so it was not saved".to_string();
+                            log!("elec: {why}");
+                            cx.action(fab_elec_view::bom::EditResult(Err(why.clone())));
+                            self.answer(held.call, Err(why));
                         }
                     }
                     Err(why) => self.price_result(cx, held.call, Err(why)),
@@ -3223,16 +3318,16 @@ impl ElecHost {
             }
             if next.name == FLASH_ASK.name {
                 let held = self.held_calls.pop_front().expect("a front call");
-                let answer = self.flash_ask(cx);
+                let answer = self.flash_ask(cx, held.by);
                 self.answer(held.call, answer);
                 continue;
             }
             if !self.settled || self.outside.is_some() || self.driver.previewing() {
                 return;
             }
-            // An AI edit's answer says what it did to the requirements: it starts from rows judged
+            // A tool edit's answer says what it did to the requirements: it starts from rows judged
             // on the latest commit, and from no other edit's.
-            if next.call.is_some() && matches!(next.by, By::Ai { .. }) && !self.reqs_quiet(snap) {
+            if reply(next.call).is_some() && next.by.is_tool() && !self.reqs_quiet(snap) {
                 return;
             }
             if next.name == ELEC_TEXT {
@@ -3247,7 +3342,7 @@ impl ElecHost {
             if fab_elec_host::req_actions::is_req_edit(next.name) {
                 let mut held = self.held_calls.pop_front().expect("a front call");
                 let docs = snap.docs.clone().unwrap_or_default();
-                let person = !matches!(held.by, By::Ai { .. });
+                let person = !held.by.is_tool();
                 match fab_elec_host::req_actions::req_edit(&docs, held.name, &held.args, person) {
                     Ok(fab_elec_host::req_actions::ReqEdit::Text { doc, rev, text }) => {
                         held.text = Some(TextAsk { doc, rev, change: fab_elec_host::doc_actions::TextChange::Whole(text) });
@@ -3257,29 +3352,31 @@ impl ElecHost {
                     Ok(fab_elec_host::req_actions::ReqEdit::New { doc, text }) => {
                         let lines = vec![0..text.lines().count()];
                         let said = if person { Vec::new() } else { fab_elec_host::req_actions::requirements_changed("", &text) };
-                        let reqs = self.req_before(held.call.is_some() && !person, true);
+                        let reqs = self.req_before(reply(held.call).is_some() && !person, true);
                         let (tx, rx) = std::sync::mpsc::channel();
+                        let binding = self.bind_call(held.call);
                         self.driver.docs(vec![DocSet::Add { name: doc.clone(), text: text.into() }], format!("Add {doc}"), held.by, tx);
                         let text = TextDone { form_name: add_form(held.name, held.by, &held.args).map(str::to_owned),
                             doc, rev: self.doc_load_rev, lines, compiled: Ok(()), id: None, evaluated: None, said };
-                        self.engine_calls.push(EngineCall { call: held.call.map(EngineCaller::Chat), name: held.name, rx, text: Some(text), scope: None, before: None, reqs });
+                        self.engine_calls.push(EngineCall { dest: held.call, binding, call: held.caller, name: held.name, rx, text: Some(text), scope: None, before: None, reqs });
                     }
                     Err(why) => self.refuse_form(cx, held.call, add_form(held.name, held.by, &held.args), why),
                 }
                 continue;
             }
-            let checks = next.call.is_some() && matches!(next.by, By::Ai { .. })
+            let checks = reply(next.call).is_some() && next.by.is_tool()
                 && fab_elec_design::action::find(next.name).is_some_and(|def| def.answers_checks());
             if checks && !self.checks_quiet(snap) {
                 return;
             }
             let held = self.held_calls.pop_front().expect("a front call");
             let before = checks.then(|| shown_findings(snap));
-            let reqs = self.req_before(held.call.is_some() && matches!(held.by, By::Ai { .. }), false);
+            let reqs = self.req_before(reply(held.call).is_some() && held.by.is_tool(), false);
             let (tx, rx) = std::sync::mpsc::channel();
+            let binding = self.bind_call(held.call);
             self.driver.invoke(held.name.to_string(), held.args, false, held.by, tx);
             let call = held.caller;
-            self.engine_calls.push(EngineCall { call, name: held.name, rx, text: None, scope: None, before, reqs });
+            self.engine_calls.push(EngineCall { dest: held.call, binding, call, name: held.name, rx, text: None, scope: None, before, reqs });
         }
     }
 
@@ -3313,22 +3410,21 @@ impl ElecHost {
         if doc.rev != ask.rev {
             return refused(self, cx, format!("{} changed since rev {}: it is at rev {} now; read it again with elec.doc.read", doc.name, ask.rev, doc.rev));
         }
-        let checks = held.call.is_some() && matches!(held.by, By::Ai { .. })
+        let checks = reply(held.call).is_some() && held.by.is_tool()
             && matches!(kind, Some(DocKind::Circuit | DocKind::Blocks | DocKind::Part));
         let check = (kind == Some(DocKind::Firmware)).then(|| self.firmware.check_input(&doc.name));
         let requirements = kind == Some(DocKind::Requirements);
-        // Only the person waives: an AI's requirements text may propose a waiver, not write one.
-        let ai = matches!(held.by, By::Ai { .. });
+        // The person approves a waiver. Tools can propose one.
+        let tool = held.by.is_tool();
         let (name, rev, base) = (doc.name.clone(), doc.rev, doc.text.clone());
         let for_form = form_name.is_some();
         let job = move || -> Result<TextChecked, String> {
             let refuse = |why: String| if for_form { why } else { format!("{{error: {}}}", fab_ai::out::quote(&why)) };
             let found = find_edits(&base, &ask.change).map_err(refuse)?;
             if requirements {
-                fab_elec_host::req_actions::check_text(doc.doc, &name, &base, &found.text, ai).map_err(refuse)?;
+                fab_elec_host::req_actions::check_text(doc.doc, &name, &base, &found.text, tool).map_err(refuse)?;
             }
-            // what an AI's text does to the person's requirements, for it to say
-            let said = if requirements && ai { fab_elec_host::req_actions::requirements_changed(&base, &found.text) } else { Vec::new() };
+            let said = if requirements && tool { fab_elec_host::req_actions::requirements_changed(&base, &found.text) } else { Vec::new() };
             let compiled = match check {
                 None => Ok(()),
                 Some(Ok(mut input)) => {
@@ -3388,15 +3484,16 @@ impl ElecHost {
             Err(why) if check.form_name.is_some() => self.refuse_form(cx, check.call, check.form_name.as_deref(), why),
             Err(text) => {
                 if let Some(call) = check.call {
-                    self.answers.push((call, false, text));
+                    self.finish_answer(call, "refused", text);
                 }
             }
             Ok(checked) => {
                 let before = check.checks.then(|| shown_findings(snap.expect("quiet checks have a snapshot")));
                 let writes = fab_elec_lang::DocKind::of_name(&check.name) == Some(fab_elec_lang::DocKind::Requirements);
-                let reqs = self.req_before(check.call.is_some() && matches!(check.by, By::Ai { .. }), writes);
+                let reqs = self.req_before(reply(check.call).is_some() && check.by.is_tool(), writes);
                 let (tx, rx) = std::sync::mpsc::channel();
                 let label = format!("Edit {}", check.name);
+                let binding = self.bind_call(check.call);
                 if checked.evaluated.is_some() {
                     self.driver.checked_text(check.doc, check.rev, vec![checked.edit], label, check.by, tx);
                 } else {
@@ -3406,7 +3503,7 @@ impl ElecHost {
                     form_name: check.form_name, doc: check.name, rev: check.rev, lines: checked.lines, compiled: checked.compiled, id: Some(check.doc), evaluated: checked.evaluated,
                     said: checked.said,
                 };
-                self.engine_calls.push(EngineCall { call: check.call.map(EngineCaller::Chat), name: ELEC_TEXT, rx, text: Some(text), scope: None, before, reqs });
+                self.engine_calls.push(EngineCall { dest: check.call, binding, call: reply(check.call).map(EngineCaller::Chat), name: ELEC_TEXT, rx, text: Some(text), scope: None, before, reqs });
             }
         }
         true
@@ -3415,7 +3512,7 @@ impl ElecHost {
     /// `elec.flash.ask`: what the Flash to row shows, with the Firmware pane brought forward for
     /// the person (Follow AI and the area's outline, as an AI edit's cue). Refused when the
     /// running image cannot go to a board. O(boards).
-    fn flash_ask(&mut self, cx: &mut Cx) -> Result<String, String> {
+    fn flash_ask(&mut self, cx: &mut Cx, by: By) -> Result<String, String> {
         use fab_ai::out;
         use fab_elec_view::live::sim::FlashState;
         let fw = cx.get_global_ref::<ElecLive>().and_then(|live| live.sim.firmware.clone());
@@ -3446,7 +3543,8 @@ impl ElecHost {
             FlashState::BackupFailed(why) => format!("back-up failed: {why}"),
         };
         cx.action(ElecOutsideEdit {
-            origin: EditOrigin::Ai, label: "asks you to flash: choose the board under Flash to".into(),
+            origin: EditOrigin::tool(by).unwrap_or(EditOrigin::Elsewhere),
+            label: "asks you to flash: choose the board under Flash to".into(),
             sites: vec![], editors: vec![ElecEditor::Firmware], lines: vec![],
         });
         Ok(out::text(&out::obj(vec![
@@ -3524,13 +3622,13 @@ impl ElecHost {
     }
 
     /// An export that did not happen: its caller's answer, and the board notice.
-    fn export_failed(&mut self, call: Option<u64>, why: String) {
+    fn export_failed(&mut self, call: Delivery, why: String) {
         self.notices.push((NoticeView::Board, Some(format!("Board files not written: {why}"))));
         self.answer(call, Err(why));
     }
 
     /// Run a read on the pool and answer `call` with it once it comes back (`finish_calls`).
-    fn pool_read(&mut self, cx: &mut Cx, call: Option<u64>, read: impl FnOnce() -> Result<String, String> + Send + 'static) {
+    fn pool_read(&mut self, cx: &mut Cx, call: Delivery, read: impl FnOnce() -> Result<String, String> + Send + 'static) {
         let (tx, rx) = to_ui_oneshot();
         match cx.task_pool().submit_named(Class::Interactive, "elec action read", move || { let _ = tx.send(read()); }) {
             Ok(task) => {
@@ -3556,9 +3654,10 @@ impl ElecHost {
                 }
                 Err(TryRecvError::Disconnected) => Err(()),
             };
-            let EngineCall { call, name, text, scope, before, reqs, .. } = self.engine_calls.remove(at);
+            let EngineCall { dest, binding, call, name, text, scope, before, reqs, .. } = self.engine_calls.remove(at);
+            if let Some((journal, ticket)) = binding { journal.unbind(ticket); }
             let call = match call {
-                Some(EngineCaller::Chat(id)) => Some(id),
+                Some(EngineCaller::Chat(_)) => dest,
                 Some(EngineCaller::BoardEdit(tag)) => {
                     let refusal = match &outcome {
                         Ok(Outcome::Done { seq, .. }) => {
@@ -3568,16 +3667,17 @@ impl ElecHost {
                         Ok(Outcome::Refused(r)) => Some(r.text.clone()),
                         _ => Some("the board closed before the edit finished".into()),
                     };
+                    self.answer(dest, refusal.clone().map_or_else(|| Ok("{ok: true}".into()), Err));
                     cx.action(BoardEditDone { tag, refusal });
                     continue;
                 }
                 Some(EngineCaller::Tidy { bed, unit }) => {
                     if bed == self.bed && cx.global::<Tidying>().boards.remove(&unit) { cx.redraw_all(); }
-                    None
+                    dest
                 }
-                None => None,
+                None => dest,
             };
-            if name.starts_with("elec.bom.") && call.is_none() {
+            if name.starts_with("elec.bom.") && reply(call).is_none() {
                 let result = match &outcome {
                     Ok(Outcome::Done { label, .. }) => Ok(label.clone()),
                     Ok(Outcome::Refused(refusal)) => Err(refusal.text.clone()),
@@ -3610,13 +3710,13 @@ impl ElecHost {
                     }
                     let text = text.expect("a text change");
                     let made = self.made(seq, &created);
-                    if matches!(by, By::Ai { .. }) {
+                    if let Some(origin) = EditOrigin::tool(by) {
                         // The pane washes one range: from the first edit's lines to the last's.
                         let lines = text.lines.first().zip(text.lines.last()).map(|(first, last)| (text.doc.clone(), first.start..last.end));
                         let mut sites = sites;
                         sites.extend(created.into_iter().filter(|sel| !matches!(sel, Sel::Source { .. })));
                         cx.action(ElecOutsideEdit {
-                            origin: EditOrigin::Ai, label: fab_elec_host::edit_actions::cue_words(&label), sites,
+                            origin, label: fab_elec_host::edit_actions::cue_words(&label), sites,
                             editors: ElecEditor::of_doc(&text.doc).into_iter().collect(), lines: lines.into_iter().collect(),
                         });
                     }
@@ -3658,7 +3758,7 @@ impl ElecHost {
                         self.turn_steps.push((turn, seq));
                     }
                     let made = self.made(seq, &created);
-                    if matches!(by, By::Ai { .. }) {
+                    if let Some(origin) = EditOrigin::tool(by) {
                         let mut sites = targets;
                         for sel in created {
                             if !sites.contains(&sel) {
@@ -3666,7 +3766,7 @@ impl ElecHost {
                             }
                         }
                         let editors = site_editors(&sites);
-                        cx.action(ElecOutsideEdit { origin: EditOrigin::Ai, label: fab_elec_host::edit_actions::cue_words(&label), sites, editors, lines: vec![] });
+                        cx.action(ElecOutsideEdit { origin, label: fab_elec_host::edit_actions::cue_words(&label), sites, editors, lines: vec![] });
                     }
                     use fab_ai::out;
                     let (state, effect) = self.take_effect(circuit);
@@ -3686,7 +3786,7 @@ impl ElecHost {
                     Some(text) if text.evaluated.is_some() && refusal.text.starts_with(fab_elec_host::MISTAKE) => {
                         let answer = self.mistake_refusal(text, &refusal);
                         if let Some(call) = call {
-                            self.answers.push((call, false, answer));
+                            self.finish_answer(call, "refused", answer);
                         }
                     }
                     Some(text) => self.answer(call, Err(format!("{}: nothing was committed; read {} again with elec.doc.read", refusal.text, text.doc))),
@@ -3912,7 +4012,7 @@ impl ElecHost {
     /// point; the live run and its verdicts go on untouched. A check already running stops and
     /// answers what it got. It starts once the bench's lowering is in (`pump_check`). O(1) on
     /// the UI thread here.
-    fn check_bench(&mut self, cx: &mut Cx, call: Option<u64>, board: Option<String>, tstop: Option<f64>) {
+    fn check_bench(&mut self, cx: &mut Cx, call: Delivery, board: Option<String>, tstop: Option<f64>) {
         let Some(snap) = self.driver.snap().cloned() else { return self.answer(call, Err("the design is still loading".into())) };
         let choice = cx.get_global_ref::<ElecLive>().and_then(|live| live.chosen_bench.clone());
         let Some(bench) = fab_elec_view::snapshot::run_bench(&snap.benches, choice.as_deref()) else {
@@ -4214,7 +4314,7 @@ impl ElecHost {
     }
 
     /// Send a step as the transport's own action and answer `call` once the run stands after it.
-    fn step_call(&mut self, cx: &mut Cx, call: Option<u64>, cmd: SimCmd, to: Option<f64>) {
+    fn step_call(&mut self, cx: &mut Cx, call: Delivery, cmd: SimCmd, to: Option<f64>) {
         let sent = self.sim.as_ref().and_then(|sim| sim.values()).cloned();
         cx.action(SimAction::Cmd(cmd));
         if let Some(call) = call {
@@ -5730,13 +5830,15 @@ bench("press", {circuit: "ledavr"}, fn(b, c) {
         loop {
             host.event(cx, &Event::Signal);
             if !host.busy() && host.driver.snap().is_some() && host.engine_calls.is_empty() && host.read_calls.is_empty() && host.held_calls.is_empty()
-                && host.export_calls.is_empty() && host.check_waits.is_empty() {
+                && host.export_calls.is_empty() && host.check_waits.is_empty() && host.text_check.is_none() {
                 return;
             }
             assert!(Instant::now() < deadline, "{what}: the engine reaches idle with its calls answered");
             std::thread::sleep(Duration::from_millis(2));
         }
     }
+
+    include!("journal/session_test.rs");
 
     #[test]
     fn board_setting_presses_reach_the_catalog_as_the_person() {
@@ -5752,15 +5854,21 @@ bench("press", {circuit: "ledavr"}, fn(b, c) {
                 use mod.widgets.*
                 BoardPane{
                     tools: View{a_board := Button{text: "Board"}}
-                    settings: View{visible: false thickness := View{
-                        value := TextInput{} refusal := View{reason := Label{}}
-                    }}
+                    settings: View{visible: false
+                        thickness := View{value := TextInput{} refusal := View{reason := Label{}}}
+                        factory := View{picker := DropDown{} refusal := View{reason := Label{}}}
+                        track := View{value := TextInput{} limit := Label{} raised := Label{}}
+                        drill := View{value := TextInput{empty_text: "Inherited"}}
+                    }
                 }
             });
             WidgetRef::script_from_value(vm, value)
         });
         crate::chat::register_elec_actions();
-        let mut host = ElecHost::start(&mut cx, 1, None, ledctl_plate(), Arc::default(), Arc::default(), Arc::default());
+        let mut plate = ledctl_plate();
+        let pcb = Arc::make_mut(&mut plate).get_mut("ledctl.pcb.splash").unwrap();
+        *pcb = format!("{pcb}\nrules({{track: 0.10mm}})\n").into();
+        let mut host = ElecHost::start(&mut cx, 1, None, plate, Arc::default(), Arc::default(), Arc::default());
         idle(&mut host, &mut cx, "loaded");
         let unit = &host.design().unwrap().units[0];
         let before = unit.board.as_ref().unwrap().stackup.thickness;
@@ -5808,6 +5916,35 @@ bench("press", {circuit: "ledavr"}, fn(b, c) {
         pane.handle_event(&mut cx, &Event::Signal, &mut Scope::empty());
         assert_eq!(thickness(&host), before);
         assert_eq!(field.text(), old_value);
+
+        let picker = pane.drop_down(&cx, ids!(factory.picker));
+        let snap = host.driver.snap().unwrap();
+        let house = snap.profiles.iter().position(|p| p.name == "JLCPCB 2-layer").unwrap();
+        assert_eq!(picker.selected_label(), "No factory");
+        assert_eq!(pane.widget(&cx, ids!(drill.value)).text(), "");
+        assert_eq!(host.design().unwrap().units[0].board.as_ref().unwrap().rules.base.drill, None);
+        let select = cx.capture_actions(|cx| cx.widget_action(picker.widget_uid(), DropDownAction::Select(house)));
+        let actions = cx.capture_actions(|cx| pane.handle_event(cx, &Event::Actions(select), &mut Scope::empty()));
+        host.set_settled(false);
+        host.event(&mut cx, &Event::Actions(actions));
+        assert_eq!(host.held_calls.len(), 1);
+        let call = host.held_calls.front().unwrap();
+        assert_eq!((call.name, call.by), ("elec.factory.set", By::Person));
+        host.set_settled(true);
+        let answers = cx.capture_actions(|cx| { host.release_calls(cx); idle(&mut host, cx, "choose factory"); });
+        pane.handle_event(&mut cx, &Event::Actions(answers), &mut Scope::empty());
+        pane.handle_event(&mut cx, &Event::Signal, &mut Scope::empty());
+        assert_eq!(host.design().unwrap().units[0].factory.as_deref(), Some("JLCPCB 2-layer"));
+        assert_eq!(picker.selected_label(), "JLCPCB 2-layer (standard)");
+        let raised = pane.widget(&cx, ids!(track.raised));
+        assert!(raised.visible());
+        assert_eq!(raised.text(), "checks use 0.15 mm (factory)");
+        assert_eq!(pane.widget(&cx, ids!(track.value)).text(), "0.1");
+        host.undo(&mut cx);
+        idle(&mut host, &mut cx, "undo factory");
+        pane.handle_event(&mut cx, &Event::Signal, &mut Scope::empty());
+        assert_eq!(picker.selected_label(), "No factory");
+        assert!(!raised.visible());
     }
 
     #[test]

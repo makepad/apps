@@ -259,7 +259,15 @@ pub type ElecAssets = BTreeMap<String, Arc<[u8]>>;
 /// ([`FabModel::set_elec_memory`]).
 pub type ElecMemory = BTreeMap<String, Arc<[u8]>>;
 
+/// Project-relative files captured by the reader that put this document on the bed.
+#[derive(Debug, Default)]
+pub struct LoadedProject {
+    pub manifest: String,
+    pub files: BTreeMap<String, Arc<[u8]>>,
+}
+
 pub struct FabModel {
+    pub opened_files: Option<LoadedProject>,
     pub name: String,
     /// The meshes scripts can import (`m.import("cat")`).
     pub assets: Arc<program::Assets>,
@@ -561,7 +569,7 @@ impl FabModel {
     pub fn open(name: &str, mut state: State) -> FabModel {
         paint::migrate_strokes(&mut state);
         let head = Head { generation: 0, content: content_hash(&state) };
-        FabModel { name: name.into(), assets: Default::default(), facets: Default::default(), pictures: Default::default(), context: Default::default(), env: Default::default(), state, head, undo: VecDeque::new(), redo: Vec::new(), steps: Arc::new(AtomicU64::new(0)), logged: Arc::new(AtomicU64::new(0)), redo_mark: 0, receipts: VecDeque::new(), cache: Mutex::default(), solved: HashMap::new(), solved_asked: HashMap::new(), stored: HashMap::new(), docs: Arc::default(), docs_removed: BTreeMap::new(), docs_hashes: BTreeMap::new(), elec_assets: Arc::default(), elec_assets_hashes: BTreeMap::new(), elec_assets_removed: BTreeMap::new(), elec_memory: Arc::default() }
+        FabModel { opened_files: None, name: name.into(), assets: Default::default(), facets: Default::default(), pictures: Default::default(), context: Default::default(), env: Default::default(), state, head, undo: VecDeque::new(), redo: Vec::new(), steps: Arc::new(AtomicU64::new(0)), logged: Arc::new(AtomicU64::new(0)), redo_mark: 0, receipts: VecDeque::new(), cache: Mutex::default(), solved: HashMap::new(), solved_asked: HashMap::new(), stored: HashMap::new(), docs: Arc::default(), docs_removed: BTreeMap::new(), docs_hashes: BTreeMap::new(), elec_assets: Arc::default(), elec_assets_hashes: BTreeMap::new(), elec_assets_removed: BTreeMap::new(), elec_memory: Arc::default() }
     }
 
     /// Set the window's number and logged-entry counters, shared with the electronics engine.

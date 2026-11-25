@@ -13,6 +13,7 @@ mod device_assembly;
 mod motion_link;
 mod head;
 mod img2mesh;
+pub mod journal;
 mod code_edit;
 mod demo_part;
 mod elec_flash;
@@ -85,7 +86,7 @@ use fab::ui::stage::StageAction;
 use fab::ui::topbar::Caption;
 use fab::workspaces::{ListOp, WorkspaceId, Workspaces};
 use makepad_ai_services::wire::{ServiceManifest, TaskAction, TaskCard, ToolResult};
-use makepad_app_shell::chat::{self as shell_chat, ChatDock, ChatHost};
+use makepad_app_shell::chat::{self as shell_chat, ChatCaller, ChatDock, ChatHost};
 use makepad_model::json::{self, Value};
 use model_host::{HostAction, ModelHost, Status};
 use undo_order::{Target, Tops, UndoOrder};
@@ -374,9 +375,9 @@ pub struct App {
     /// Pending history presses, routed after the preceding press settles.
     #[rust]
     undo_order: UndoOrder,
-    /// The person's turn of the chat call being dispatched (`ChatHost::chat_turn_call`).
+    /// The caller being dispatched by `ChatHost::chat_turn_call`.
     #[rust]
-    chat_turn: u64,
+    chat_caller: ChatCaller,
     /// The AI's turns and their steps, for Edit > Undo the AI's Last Turn and the buttons under
     /// each answer in the chat.
     #[rust]
@@ -704,6 +705,8 @@ pub struct App {
     /// The model host's last save before quitting is on its way ([`App::quit`]): its job id.
     #[rust]
     quitting: Option<u64>,
+    #[rust]
+    journal_quit: journal::Quit,
     /// Commits in flight, keyed by job and file so switching tabs cannot misroute an answer.
     #[rust]
     source_commits: std::collections::BTreeMap<u64, (String, Arc<String>)>,
@@ -1016,7 +1019,7 @@ impl App {
     }
 
     /// `fab.elec_read` / `fab.elec_edit` call `id`: its `action` with its `args` run through
-    /// the electronics host as the AI (`ElecHost::run_action`), the path a person's command takes
+    /// the electronics host as the caller (`ElecHost::run_action`), the path a person's command takes
     /// too. `help` answers an action's entry from the catalog. The answer comes through
     /// `elec_answers`; a call that cannot start is answered here. Cost: O(args).
     fn elec_call(&mut self, cx: &mut Cx, id: u64, tool: &str, args: &Value) {
@@ -1065,7 +1068,7 @@ impl App {
         self.send_typing();
         self.start_elec(cx);
         if let Some(elec) = &mut self.elec {
-            elec.run_action(cx, action, fields, fab_elec_design::By::Ai { turn: self.chat_turn, call: id }, Some(id));
+            elec.run_action(cx, action, fields, electronics_actor(self.chat_caller, id), Some(id));
         }
         self.elec_answers();
     }
@@ -1112,7 +1115,7 @@ impl App {
         self.start_elec(cx);
         if let Some(elec) = &mut self.elec {
             let ask = crate::elec_host::TextAsk { doc: doc.to_string(), rev, change };
-            elec.run_text(cx, ask, fab_elec_design::By::Ai { turn: self.chat_turn, call: id }, Some(id));
+            elec.run_text(cx, ask, electronics_actor(self.chat_caller, id), Some(id));
         }
         self.elec_answers();
     }
@@ -1130,7 +1133,7 @@ impl App {
         if self.elec.is_none() {
             let steps = self.host.as_ref().map_or_else(|| Arc::new(AtomicU64::new(0)), |host| host.steps());
             let logged = self.host.as_ref().map_or_else(|| Arc::new(AtomicU64::new(0)), |host| host.logged());
-            let mut elec = elec_host::ElecHost::start(cx, self.status.switched, bed_plate(&self.status), self.status.docs.clone(), self.status.elec_assets.clone(), steps, logged);
+            let mut elec = elec_host::ElecHost::open(cx, self.status.journal.clone(), self.status.switched, bed_plate(&self.status), self.status.docs.clone(), self.status.elec_assets.clone(), steps, logged);
             elec.set_memory(self.status.switched, self.status.elec_memory.clone());
             self.elec = Some(elec);
         }
@@ -2406,7 +2409,7 @@ impl App {
         }
         // The electronics engine edits the bed's documents: another bed, another load.
         if let Some(elec) = &mut self.elec {
-            elec.reload(cx, self.status.switched, bed_plate(&self.status), self.status.docs.clone(), self.status.elec_assets.clone());
+            elec.plate_open(cx, self.status.journal.clone(), self.status.switched, bed_plate(&self.status), self.status.docs.clone(), self.status.elec_assets.clone());
             elec.set_memory(self.status.switched, self.status.elec_memory.clone());
         }
         // Dropped scripts refused: no plate brings them, their preview goes.
@@ -3421,10 +3424,11 @@ impl App {
     /// to the model first, then the model host answers once every edit queued is saved, without
     /// waiting for work that keeps nothing ([`model_host::ModelHost::quit`]), and its answer
     /// quits. The caption's job strip shows a save it waits for; nothing waits on this thread.
-    /// Asked again meanwhile, the app quits at once.
+    /// A second request can leave records behind only after a journal write error.
     fn quit(&mut self, cx: &mut Cx) {
         if self.quitting.is_some() {
-            cx.quit();
+            self.journal_quit.repeat();
+            self.poll_quit(cx);
             return;
         }
         cx.stop_timer(self.source_timer);
@@ -3436,11 +3440,18 @@ impl App {
         self.elec_sync();
         let view = bed_plate(&self.status).map(|plate| (plate, self.plate_view(cx)));
         let Some(host) = &mut self.host else {
-            cx.quit();
+            self.quitting = Some(0);
+            self.journal_quit.saved = true;
+            self.poll_quit(cx);
             return;
         };
         self.quitting = Some(host.quit(view));
         cx.redraw_all();
+    }
+
+    fn poll_quit(&mut self, cx: &mut Cx) {
+        if self.journal_quit.ready() { cx.quit(); }
+        else { cx.new_next_frame(); }
     }
 
     /// Commit the code panel's text (typing rested, or a value gesture ended).
@@ -5704,7 +5715,8 @@ impl MatchEvent for App {
                     HostAction::Ready => {}
                     HostAction::Quit { id } => {
                         if self.quitting == Some(*id) {
-                            cx.quit();
+                            self.journal_quit.saved = true;
+                            self.poll_quit(cx);
                         }
                     }
                     HostAction::OverhangList(result) => {
@@ -6095,7 +6107,13 @@ fn bed_plate(status: &Status) -> Option<String> {
     status.bed.as_ref().filter(|(_, demo)| !demo).map(|(id, _)| id.clone())
 }
 
-/// An AI call that puts another document on the bed.
+fn electronics_actor(caller: ChatCaller, call: u64) -> fab_elec_design::By {
+    match caller {
+        ChatCaller::Turn(turn) => fab_elec_design::By::Ai { turn, call },
+        ChatCaller::Outside => fab_elec_design::By::Agent { call },
+    }
+}
+
 /// A tool argument as the Splash text an electronics action reads: a string as it is, a number
 /// or a flag as its text, a list as `[a b]` of its items.
 fn splash_arg(value: &Value) -> String {
@@ -6106,6 +6124,7 @@ fn splash_arg(value: &Value) -> String {
     }
 }
 
+/// An AI call that puts another document on the bed.
 fn switches_bed(tool: &str, args: &Value) -> bool {
     match tool {
         "new" => true,
@@ -6372,19 +6391,20 @@ impl AppMain for App {
             }
         }
         // A quit from the app menu, a signal or the main window's close button waits for the
-        // plate's last save ([`App::quit`]); asked again while it waits, it goes at once.
+        // plate's last save and the journal writers. Repeated close requests follow the same rule.
         match event {
-            Event::QuitRequested(e) if self.quitting.is_none() && self.host.is_some() => {
+            Event::QuitRequested(e) if self.host.is_some() || self.quitting.is_some() => {
                 e.handled.set(true);
                 self.quit(cx);
             }
-            Event::WindowCloseRequested(e) if self.quitting.is_none() && self.host.is_some()
+            Event::WindowCloseRequested(e) if (self.host.is_some() || self.quitting.is_some())
                 && self.ui.window(cx, ids!(main_window)).window_id() == Some(e.window_id) => {
                 e.accept_close.set(false);
                 self.quit(cx);
             }
             _ => {}
         }
+        if self.quitting.is_some() && matches!(event, Event::NextFrame(_) | Event::Signal) { self.poll_quit(cx); }
         // Quit or relaunch: the slow workers end now (each finishes at most the job it runs), so
         // the domain's wait for its threads is short. An end nothing could hold (a relaunch) saves
         // only what the running job saves.
@@ -7058,17 +7078,18 @@ impl ChatHost for App {
         chat::services()
     }
 
-    /// The turn goes with the call: its electronics steps carry it (`By::Ai`), and its model
-    /// steps are matched to it when they land (`App::host_done`).
-    fn chat_turn_call(&mut self, cx: &mut Cx, tool: &str, args: Value, turn: u64) -> u64 {
-        self.chat_turn = turn;
+    /// Electronics steps carry the caller. Conversation calls also link model steps to the turn.
+    fn chat_turn_call(&mut self, cx: &mut Cx, tool: &str, args: Value, caller: ChatCaller) -> u64 {
+        let previous = std::mem::replace(&mut self.chat_caller, caller);
         let weighs = chat::short_tool(tool) == "measure" && args.get("what").and_then(Value::as_str) == Some("mass");
         let id = self.chat_call(cx, tool, args);
-        self.chat_turn = 0;
+        self.chat_caller = previous;
         if weighs {
             self.mass_ai_calls.push(id);
         }
-        self.turn_undo.call(id, turn);
+        if let ChatCaller::Turn(turn) = caller {
+            self.turn_undo.call(id, turn);
+        }
         self.follow_turn();
         id
     }
@@ -7134,10 +7155,10 @@ impl ChatHost for App {
             // change before it applied, so it starts from (or reads) that one's result
             if (tool != "workspace" && self.hand.down()) || self.layout_in_flight || !self.held_layout.is_empty() {
                 let hand = self.hand.down();
-                self.held_layout.push_back(HeldLayout { id, turn: self.chat_turn, tool, args, since: Cx::time_now(), hand });
+                self.held_layout.push_back(HeldLayout { id, turn: self.chat_caller.turn().unwrap_or(0), tool, args, since: Cx::time_now(), hand });
                 return id;
             }
-            let answer = self.workspace_answer(cx, &tool, &args, self.chat_turn, None);
+            let answer = self.workspace_answer(cx, &tool, &args, self.chat_caller.turn().unwrap_or(0), None);
             self.calls.finish(id, answer);
             return id;
         }

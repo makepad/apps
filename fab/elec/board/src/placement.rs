@@ -5,9 +5,9 @@ use crate::drc::{board_keepouts, mm3, DrcKeepout, ScopeBox, KEEPOUT_MESSAGE};
 use crate::{Board, Hole, Placed, ARC_ERR};
 use fab_elec_core::{Angle, BBox, Index, ItemId, LayerId, LayerSet, Nm, PolySet, Shape, Side, P};
 use fab_elec_parts::Forbid;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::ops::ControlFlow;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 /// An empty courtyard stays empty. DRC has no courtyard rule for such a footprint.
 pub fn placed_courtyard(p: &Placed) -> PolySet {
@@ -39,6 +39,11 @@ fn pads_at(p: &Placed, at: P, rot: Angle, side: Side) -> impl Iterator<Item = Sh
 /// copper on the far layer and its hole. A through-hole pin and its joint stand there, under
 /// whatever sits on that side. Empty for a part without a drilled pad.
 pub fn through_at(p: &Placed, at: P, rot: Angle, side: Side) -> PolySet {
+    through_shape(p, rot, side).translated(at)
+}
+
+/// `through_at` about the part's origin: the placer moves one shape instead of joining the pads again.
+fn through_shape(p: &Placed, rot: Angle, side: Side) -> PolySet {
     let shapes: Vec<PolySet> = p.footprint.pads.iter().filter_map(|pad| Some((pad, pad.drill.as_ref()?))).flat_map(|(pad, d)| {
         let c = pad.at.add(d.offset.rotated(pad.rot));
         let hole = if d.size.x == d.size.y {
@@ -50,9 +55,22 @@ pub fn through_at(p: &Placed, at: P, rot: Angle, side: Side) -> PolySet {
         pad.stack.shape_on(LayerId::B_CU).map(|s| s.shape(pad.at, pad.rot)).into_iter().chain([hole])
     }).map(|s| {
         let s = if side == Side::Bottom { s.mirrored_x(0) } else { s };
-        s.rotated_about(P::ZERO, rot).translated(at).to_polyset(ARC_ERR)
+        s.rotated_about(P::ZERO, rot).to_polyset(ARC_ERR)
     }).collect();
     PolySet::union_all(&shapes)
+}
+
+/// A box inside each drilled pad's hole, about the part's origin: a box-shaped courtyard on the
+/// far side over one is under the part's through-hole pads for sure (`Conflict::Through`).
+pub fn hole_cores(p: &Placed, rot: Angle, side: Side) -> Vec<BBox> {
+    p.footprint.pads.iter().filter_map(|pad| {
+        let d = pad.drill.as_ref()?;
+        let c = pad.at.add(d.offset.rotated(pad.rot));
+        let c = if side == Side::Bottom { c.mirrored_x(0) } else { c }.rotated(rot);
+        // Half the hole's smaller radius: inside it at any rotation, with room for arc error.
+        let half = d.size.x.min(d.size.y) / 4;
+        (half > 0).then(|| BBox::new(c.sub(P::new(half, half)), c.add(P::new(half, half))))
+    }).collect()
 }
 
 /// The box of the part's pads about its origin, at a rotation and side.
@@ -142,6 +160,8 @@ struct Courtyard<'a> {
     side: Side,
     area: PolySet,
     bbox: BBox,
+    /// The area is exactly its box.
+    exact: bool,
 }
 
 /// The area a board hole takes on both sides: its copper ring, or the hole itself.
@@ -165,7 +185,10 @@ struct Through<'a> {
 
 impl<'a> Through<'a> {
     fn at(part: &'a Placed, at: P, rot: Angle, side: Side) -> Option<Self> {
-        let area = through_at(part, at, rot, side);
+        Self::of(part, through_at(part, at, rot, side), side)
+    }
+
+    fn of(part: &'a Placed, area: PolySet, side: Side) -> Option<Self> {
         (!area.is_empty()).then(|| Through { part, far: side.flipped(), bbox: area.bbox(), area })
     }
 }
@@ -186,6 +209,8 @@ pub struct PlacementIndex<'a> {
     through_index: OnceLock<Index<usize>>,
     holes: Vec<BoardHole>,
     hole_index: Index<usize>,
+    /// Pose queries: each part's drilled pads about its origin, per rotation and side, joined once.
+    through_shapes: Mutex<HashMap<(ItemId, Angle, Side), PolySet>>,
     /// Placer mode: a part without a courtyard takes its footprint's box.
     boxes: bool,
 }
@@ -211,7 +236,8 @@ impl<'a> PlacementIndex<'a> {
             if out.contains(&part.id) || !scope.is_none_or_box(&part.bbox()) { return None }
             let area = body_at(part, part.at, part.rot, part.side, boxes);
             let bbox = area.bbox();
-            (!area.is_empty() && scope.is_none_or_box(&bbox)).then_some(Courtyard { part, side: part.side, area, bbox })
+            let exact = exact_box(&area).is_some();
+            (!area.is_empty() && scope.is_none_or_box(&bbox)).then_some(Courtyard { part, side: part.side, area, bbox, exact })
         }).collect();
         let court_index = Index::build(courts.iter().enumerate().map(|(i, c)| (c.bbox, i)).collect());
         let keepouts: Vec<_> = source.into_iter().filter_map(|(owner, area, layers, forbid, side, z)| {
@@ -228,7 +254,7 @@ impl<'a> PlacementIndex<'a> {
         let hole_index = Index::build(holes.iter().enumerate().map(|(i, h)| (h.bbox, i)).collect());
         Self {
             board, scope, courts, court_index, keepouts, keepout_index: OnceLock::new(), throughs,
-            through_index: OnceLock::new(), holes, hole_index, boxes,
+            through_index: OnceLock::new(), holes, hole_index, through_shapes: Mutex::default(), boxes,
         }
     }
 
@@ -249,8 +275,9 @@ impl<'a> PlacementIndex<'a> {
         let area = body_at(part, at, rot, side, self.boxes);
         if !area.is_empty() {
             let bbox = area.bbox();
+            let exact = exact_box(&area).is_some();
             self.court_index.insert(bbox, self.courts.len());
-            self.courts.push(Courtyard { part, side, area, bbox });
+            self.courts.push(Courtyard { part, side, area, bbox, exact });
         }
         for k in part.footprint.keepouts.iter().filter(|k| k.forbid.has(Forbid::FOOTPRINTS)) {
             let area = polygon_at(&k.area, at, rot, side);
@@ -268,23 +295,33 @@ impl<'a> PlacementIndex<'a> {
     }
 
     /// The boxes a part on `side` keeps clear of near `area`: the bodies on that side, the
-    /// keepouts, the board's holes and the drilled pads coming out on that side. They give a search its candidate spots; `pose_conflicts`
-    /// decides each one.
-    pub fn obstacle_boxes(&self, area: BBox, side: Side, mut f: impl FnMut(BBox)) {
+    /// keepouts, the board's holes and the drilled pads coming out on that side. They give a
+    /// search its candidate spots; `pose_conflicts` decides each one. The flag marks a box that
+    /// is exactly a body on that side: a box-shaped body overlapping it always conflicts, so a
+    /// search can drop such a spot without the exact test.
+    pub fn obstacle_boxes(&self, area: BBox, side: Side, mut f: impl FnMut(BBox, bool)) {
         self.court_index.query(area, |b, i| {
-            if self.courts[i].side == side { f(b) }
+            if self.courts[i].side == side { f(b, self.courts[i].exact) }
             ControlFlow::Continue(())
         });
         self.hole_index.query(area, |b, _| {
-            f(b);
+            f(b, false);
             ControlFlow::Continue(())
         });
         self.through_index().query(area, |b, i| {
-            if self.throughs[i].far == side { f(b) }
+            if self.throughs[i].far == side { f(b, false) }
             ControlFlow::Continue(())
         });
         self.keepout_index().query(area, |b, _| {
-            f(b);
+            f(b, false);
+            ControlFlow::Continue(())
+        });
+    }
+
+    /// The courtyards on `side` near `area` whose shape is their box.
+    pub fn exact_courts(&self, area: BBox, side: Side, mut f: impl FnMut(BBox)) {
+        self.court_index.query(area, |b, i| {
+            if self.courts[i].side == side && self.courts[i].exact { f(b) }
             ControlFlow::Continue(())
         });
     }
@@ -427,7 +464,9 @@ impl<'a> PlacementIndex<'a> {
                     ControlFlow::Continue(())
                 });
             }
-            if let Some(t) = Through::at(part, at, rot, side) {
+            let shape = self.through_shapes.lock().unwrap_or_else(|e| e.into_inner())
+                .entry((id, rot, side)).or_insert_with(|| through_shape(part, rot, side)).translated(at);
+            if let Some(t) = Through::of(part, shape, side) {
                 self.court_index.query(t.bbox, |_, i| {
                     let c = &self.courts[i];
                     if c.side == t.far && c.part.id != id {
@@ -470,7 +509,8 @@ pub struct Region {
     inset_box: Option<BBox>,
 }
 
-fn exact_box(set: &PolySet) -> Option<BBox> {
+/// The set's box when the set is exactly that box.
+pub fn exact_box(set: &PolySet) -> Option<BBox> {
     let b = set.bbox();
     let area = b.width() as f64 * b.height() as f64;
     (!b.is_empty() && (set.area() - area).abs() <= area * 1e-12).then_some(b)

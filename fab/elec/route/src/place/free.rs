@@ -2,7 +2,7 @@
 //! Legal is the board's own definition: `PlacementIndex::pose_conflicts` (as DRC) and `Region`.
 
 use super::Pose;
-use fab_elec_board::placement::{body_at, pads_box, PlacementIndex, Region};
+use fab_elec_board::placement::{body_at, exact_box, hole_cores, pads_box, PlacementIndex, Region};
 use fab_elec_board::{resolve_rules, Board};
 use fab_elec_core::{BBox, ItemId, Nm, P};
 use std::collections::BTreeSet;
@@ -40,15 +40,37 @@ impl<'a> Free<'a> {
     /// obstacle's box or the region's edge: for box-shaped parts and obstacles the nearest legal
     /// spot is always one of those, so a part lands flush. A lattice at `grid` (coarser as the
     /// window grows) covers round and odd shapes. Each candidate is judged by `fits`; the first
-    /// legal one in distance order wins. Cost: per window, O(k^2 log k) for k obstacles in it,
-    /// times one exact test per candidate tried.
+    /// legal one in distance order wins. Only spots that keep the body's box in the outline's and
+    /// the pads' box in the inset's are candidates, and those where a box-shaped body overlaps a
+    /// box-shaped courtyard (or a drilled pad's core one on the far side) are skipped without an
+    /// exact test. Cost: per window, O(k^2 log k) for k obstacles in it, plus one exact test per
+    /// candidate tried.
     pub fn nearest(&self, id: ItemId, pose: Pose, grid: Nm) -> Option<P> {
         if self.fits(id, pose) { return Some(pose.at) }
         let part = self.board.placed_item(id)?;
         let want = pose.at;
-        let body = body_at(part, P::ZERO, pose.rot, pose.side, true).bbox();
+        let shape = body_at(part, P::ZERO, pose.rot, pose.side, true);
+        let body_exact = exact_box(&shape).is_some();
+        let body = shape.bbox();
         let body = if body.is_empty() { BBox::point(P::ZERO) } else { body };
         let pads = pads_box(part, pose.rot, pose.side);
+        let cores = hole_cores(part, pose.rot, pose.side);
+        let reach_cores = cores.iter().fold(BBox::EMPTY, |b, c| b.union(*c));
+        // The anchor points where the body's box stays in the outline's and the pads' box in the
+        // inset's: only those can be legal.
+        let mut allowed = BBox::new(P::new(Nm::MIN, Nm::MIN), P::new(Nm::MAX, Nm::MAX));
+        if let Some(region) = &self.region {
+            let (outline, inset) = (region.outline_box(), region.inset_box());
+            let mut within = |edge: BBox, own: BBox| allowed = BBox::new(
+                P::new(allowed.min.x.max(edge.min.x - own.min.x), allowed.min.y.max(edge.min.y - own.min.y)),
+                P::new(allowed.max.x.min(edge.max.x - own.max.x), allowed.max.y.min(edge.max.y - own.max.y)));
+            if !shape.is_empty() && !self.edge.contains(&id) && !outline.is_empty() { within(outline, body) }
+            if !pads.is_empty() {
+                if inset.is_empty() { return None }
+                within(inset, pads);
+            }
+            if allowed.min.x > allowed.max.x || allowed.min.y > allowed.max.y { return None }
+        }
         // Past `reach` the window holds everything: no obstacle or edge is left to find.
         let world = self.region.as_ref().map_or(BBox::EMPTY, Region::outline_box).union(self.index.bounds()).union(BBox::point(want));
         let world = BBox::new(world.min.sub(body.max), world.max.sub(body.min));
@@ -66,7 +88,19 @@ impl<'a> Free<'a> {
             let r32 = r.min(i64::from(i32::MAX / 4)) as Nm;
             let window = BBox::new(P::new(want.x.saturating_sub(r32), want.y.saturating_sub(r32)), P::new(want.x.saturating_add(r32), want.y.saturating_add(r32)));
             let near = BBox::new(window.min.add(body.min), window.max.add(body.max));
-            self.index.obstacle_boxes(near, pose.side, |o| abut(o, body));
+            // Anchor points where the part overlaps a box-shaped obstacle for sure, as open boxes:
+            // its body on a courtyard of its side, a drilled pad's core on one of the far side.
+            let mut forbidden = Vec::new();
+            let mut forbid = |own: BBox, o: BBox| forbidden.push(BBox::new(o.min.sub(own.max), o.max.sub(own.min)));
+            self.index.obstacle_boxes(near, pose.side, |o, exact| {
+                abut(o, body);
+                if exact && body_exact { forbid(body, o) }
+            });
+            if !cores.is_empty() {
+                let near = BBox::new(window.min.add(reach_cores.min), window.max.add(reach_cores.max));
+                self.index.exact_courts(near, pose.side.flipped(), |o| for &c in &cores { forbid(c, o) });
+            }
+            forbidden.sort_unstable_by_key(|f| f.min.y);
             if let Some(region) = &self.region {
                 // Inside an edge, the body's far side and the pads' far side abut it from within.
                 for (edge, own) in [(region.outline_box(), body), (region.inset_box(), pads)] {
@@ -76,7 +110,7 @@ impl<'a> Free<'a> {
                 }
             }
             let step = (r / 8).max(grid);
-            let lattice = |lo: Nm, hi: Nm| (i64::from(lo).div_euclid(step)..=i64::from(hi).div_euclid(step)).map(move |k| (k * step) as Nm);
+            let lattice = |lo: Nm, hi: Nm| (-(-i64::from(lo)).div_euclid(step)..=i64::from(hi).div_euclid(step)).map(move |k| (k * step) as Nm);
             let mut points: Vec<(i128, Nm, Nm)> = Vec::new();
             let mut keep = |x: Nm, y: Nm| {
                 let (dx, dy) = (i128::from(x) - i128::from(want.x), i128::from(y) - i128::from(want.y));
@@ -87,16 +121,25 @@ impl<'a> Free<'a> {
             xs.dedup();
             ys.sort_unstable();
             ys.dedup();
+            let window = BBox::new(
+                P::new(window.min.x.max(allowed.min.x), window.min.y.max(allowed.min.y)),
+                P::new(window.max.x.min(allowed.max.x), window.max.y.min(allowed.max.y)));
             let (xs, ys) = (in_window(&xs, window.min.x, window.max.x), in_window(&ys, window.min.y, window.max.y));
+            // Per column, the forbidden spans of y are skipped before any point is kept or tested.
+            let column = |x: Nm, ys: &mut dyn Iterator<Item = Nm>, keep: &mut dyn FnMut(Nm, Nm)| {
+                let mut spans = forbidden.iter().filter(|f| f.min.x < x && x < f.max.x).peekable();
+                let mut hi = Nm::MIN;
+                for y in ys {
+                    while let Some(f) = spans.next_if(|f| f.min.y < y) { hi = hi.max(f.max.y) }
+                    if y >= hi { keep(x, y) }
+                }
+            };
             for &x in xs {
-                for &y in ys {
-                    keep(x, y);
-                }
+                column(x, &mut ys.iter().copied(), &mut keep);
             }
+            let lattice_ys: Vec<Nm> = lattice(window.min.y, window.max.y).collect();
             for x in lattice(window.min.x, window.max.x) {
-                for y in lattice(window.min.y, window.max.y) {
-                    keep(x, y);
-                }
+                column(x, &mut lattice_ys.iter().copied(), &mut keep);
             }
             points.sort_unstable();
             points.dedup();
@@ -113,5 +156,5 @@ impl<'a> Free<'a> {
 fn in_window(sorted: &[Nm], lo: Nm, hi: Nm) -> &[Nm] {
     let a = sorted.partition_point(|&v| v < lo);
     let b = sorted.partition_point(|&v| v <= hi);
-    &sorted[a..b]
+    &sorted[a..b.max(a)]
 }

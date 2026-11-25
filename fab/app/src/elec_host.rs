@@ -7045,64 +7045,21 @@ test_t1()
         last
     }
 
-    fn compare_room_placements(empty: &Design, base: &fab_elec_route::Base, job: &fab_elec_route::PlaceJob,
-        model: &mut fab_model::FabModel, evaluator: &mut fab_model::eval::Evaluator) {
-        fn pairs(board: &Board, ports: &[PortRoom]) -> Vec<String> {
-            let rooms: Vec<_> = ports.iter().filter_map(|port| {
-                let p = board.placed_of(port.comp).expect("the proposal places the port owner");
-                Some((&p.refdes, port.placed(p.at).room?))
-            }).collect();
-            let mut pairs = Vec::new();
-            for (i, (a, area)) in rooms.iter().enumerate() {
-                for (b, other) in &rooms[..i] {
-                    if fab_elec_route::place::rooms_overlap(area, other) { pairs.push(format!("{b}/{a}")); }
-                }
-            }
-            pairs
-        }
-        for enabled in [false, true] {
-            let mut trial = job.clone();
-            if !enabled { trial.rooms.clear(); }
-            let proposal = run_place_trial(base.clone(), trial.clone());
-            let checked = &proposal.checked.as_ref().expect("the worker checked the placement").board;
-            for port in &trial.rooms {
-                let p = checked.placed_of(port.comp).unwrap();
-                let carried = port.placed(p.at).keepout.unwrap();
-                let source = fab_elec_board::Origin::Derived { from: carried.from };
-                let mut members = checked.keepouts.iter().filter(|k| k.origin == source);
-                let member = members.next().expect("the checked board carries the port's keepout");
-                assert!(members.next().is_none(), "one checked keepout for this source");
-                assert_eq!(member.area, carried.area);
-                assert_eq!(member.z, Some(carried.band));
-                assert_eq!(member.layers, fab_elec_core::LayerSet::one(fab_elec_core::LayerId::F_CU.on(carried.side)));
-            }
-            let metrics = proposal.metrics.place.as_ref().unwrap();
-            let mut placed = empty.clone();
-            Arc::make_mut(placed.units[0].board.as_mut().unwrap()).apply_all(&proposal.ops).unwrap();
-            let board = placed.units[0].board.as_ref().unwrap();
-            let name = &placed.units[0].name;
-            for port in &job.rooms {
-                if let Some(p) = board.placed_of(port.comp) {
-                    eprintln!("{name} rooms={enabled} {} at=({:.6}, {:.6}) mm rot={} side={:?}",
-                        p.refdes, fab_elec_core::to_mm(p.at.x), fab_elec_core::to_mm(p.at.y), p.rot.degrees(), p.side);
-                }
-            }
-            let carried_pairs = pairs(board, &job.rooms);
-            let snapshot = placed.clone();
-            model.set_env(LazyBoards::env(Arc::new(LazyBoards::new(move || snapshot.clone()))));
-            let (_, ev) = model.evaluate(evaluator, None).expect("rebuild the case on the proposed poses");
-            let published = case_keepouts(&ev, &placed);
-            let rebuilt_pairs = pairs(board, &published[0].rooms);
-            let rebuilt = apply_case_keepouts(published, &placed);
-            let checks = fab_elec_design::engines::full(&rebuilt);
-            let case_ids: BTreeSet<_> = rebuilt.units[0].board.as_ref().unwrap().keepouts.iter()
-                .filter(|k| matches!(&k.origin, fab_elec_board::Origin::Derived { from: FeatureRef::Panel(s) } if s.starts_with(fab_elec_host::CASE_KEEPOUT)))
-                .map(|k| Sel::Item(base.unit, k.id)).collect();
-            let conflicts = checks.boards.iter().flat_map(|b| b.drc.iter()).filter(|v|
-                v.kind == fab_elec_circuit::CheckKind::Keepout && v.items.iter().any(|item| case_ids.contains(item)))
-                .map(|v| v.message.as_str()).collect::<Vec<_>>();
-            eprintln!("{name} rooms={enabled} carried_pairs={carried_pairs:?} rebuilt_pairs={rebuilt_pairs:?} pipes={} case_keepout_conflicts={} {conflicts:?} unplaced={:?} weighted_hpwl_mm={:.6} verified={}",
-                case_pipes(&ev, name).len(), conflicts.len(), metrics.no_room, metrics.wirelength as f64 / 1e6, proposal.verified);
+    /// The checked proposal carries each light port's keepout from the place job, once per source,
+    /// with the room's area, height band and side.
+    fn check_carried_keepouts(base: &fab_elec_route::Base, job: &fab_elec_route::PlaceJob) {
+        let proposal = run_place_trial(base.clone(), job.clone());
+        let checked = &proposal.checked.as_ref().expect("the worker checked the placement").board;
+        for port in &job.rooms {
+            let p = checked.placed_of(port.comp).unwrap();
+            let carried = port.placed(p.at).keepout.unwrap();
+            let source = fab_elec_board::Origin::Derived { from: carried.from };
+            let mut members = checked.keepouts.iter().filter(|k| k.origin == source);
+            let member = members.next().expect("the checked board carries the port's keepout");
+            assert!(members.next().is_none(), "one checked keepout for this source");
+            assert_eq!(member.area, carried.area);
+            assert_eq!(member.z, Some(carried.band));
+            assert_eq!(member.layers, fab_elec_core::LayerSet::one(fab_elec_core::LayerId::F_CU.on(carried.side)));
         }
     }
 
@@ -7402,7 +7359,7 @@ object(lid, name: "Lid")
                 assert_eq!(job.rooms.iter().map(|p| &p.keepout.as_ref().unwrap().from).collect::<BTreeSet<_>>().len(), 8);
                 assert!(start.base.board.placed.is_empty());
                 assert_eq!(job.add.len(), design.units[0].board.as_ref().unwrap().placed.len());
-                compare_room_placements(&empty, &start.base, job, &mut model, &mut evaluator);
+                check_carried_keepouts(&start.base, job);
                 break;
             }
             assert!(!step.fills.is_empty() || !step.checks.is_empty(), "the job can only be waiting for its committed base");

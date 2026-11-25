@@ -52,7 +52,7 @@ use fab_elec_view::live::views::{changed_lines, EditOrigin, ElecEditor, ElecOuts
 use fab_elec_view::{board_rows, board_texels, part_rows, sheet_rows, sheet_texels, with_flash, DesignSnapshot, ElecLive, ItemStates, SheetIndex, StatesOf, ViewAction, ViewState};
 use fab_elec_view::board::BoardDraws;
 use fab_elec_view::board::tools::Tidying;
-use fab_elec_view::board::view::{FillWaitNotice, StitchPress, StitchDone};
+use fab_elec_view::board::view::{BoardEditDone, BoardEditPress, FillWaitNotice, StitchPress};
 use fab_elec_view::req_list::{AddRefused, ReqAction};
 use fab_model::eval::Evaluated;
 use fab_model::program::ScriptEnv;
@@ -1175,7 +1175,7 @@ pub struct TextAsk {
 #[derive(Clone, Copy)]
 enum EngineCaller {
     Chat(u64),
-    Stitch(u64),
+    BoardEdit(u64),
     Tidy { bed: u64, unit: BoardId },
 }
 
@@ -2053,7 +2053,10 @@ impl ElecHost {
                 }
             }
             for press in actions.iter().filter_map(|a| a.downcast_ref::<StitchPress>()) {
-                self.queue_action(cx, StitchPress::ACTION, press.args.clone(), By::Person, Some(EngineCaller::Stitch(press.tag)));
+                self.queue_action(cx, StitchPress::ACTION, press.args.clone(), By::Person, Some(EngineCaller::BoardEdit(press.tag)));
+            }
+            for press in actions.iter().filter_map(|a| a.downcast_ref::<BoardEditPress>()) {
+                self.queue_action(cx, press.action, press.args.clone(), By::Person, Some(EngineCaller::BoardEdit(press.tag)));
             }
             // Board strip commands run as the person on the pane's board.
             for action in actions.iter().filter_map(|action| action.downcast_ref::<fab_elec_view::board::tools::BoardStripAction>()) {
@@ -2951,11 +2954,11 @@ impl ElecHost {
         let call = match caller { Some(EngineCaller::Chat(id)) => Some(id), _ => None };
         let Some(def) = fab_elec_design::action::find(name) else {
             let why = format!("no electronics action {name}");
-            if let Some(EngineCaller::Stitch(tag)) = caller { cx.action(StitchDone { tag, refusal: Some(why.clone()) }); }
+            if let Some(EngineCaller::BoardEdit(tag)) = caller { cx.action(BoardEditDone { tag, refusal: Some(why.clone()) }); }
             return self.answer(call, Err(why));
         };
         if let Err(diag) = def.check_args(&args) {
-            if let Some(EngineCaller::Stitch(tag)) = caller { cx.action(StitchDone { tag, refusal: Some(diag.message.clone()) }); }
+            if let Some(EngineCaller::BoardEdit(tag)) = caller { cx.action(BoardEditDone { tag, refusal: Some(diag.message.clone()) }); }
             return self.refuse_form(cx, call, add_form(name, by, &args), diag.message);
         }
         if let Some(EngineCaller::Tidy { unit, .. }) = caller {
@@ -3088,7 +3091,7 @@ impl ElecHost {
             if self.engine_calls.iter().any(|c| c.name == fab_elec_host::req_actions::REQ_ADD.name) { return; }
             if next.bed != self.bed {
                 let held = self.held_calls.pop_front().expect("a front call");
-                if let Some(EngineCaller::Stitch(tag)) = held.caller { cx.action(StitchDone { tag, refusal: Some("the plate changed before stitching".into()) }); }
+                if let Some(EngineCaller::BoardEdit(tag)) = held.caller { cx.action(BoardEditDone { tag, refusal: Some("the plate changed before the board edit".into()) }); }
                 self.refuse_form(cx, held.call, add_form(held.name, held.by, &held.args), "another plate went on the bed while the call waited: nothing was applied".into());
                 continue;
             }
@@ -3553,16 +3556,16 @@ impl ElecHost {
             let EngineCall { call, name, text, scope, before, reqs, .. } = self.engine_calls.remove(at);
             let call = match call {
                 Some(EngineCaller::Chat(id)) => Some(id),
-                Some(EngineCaller::Stitch(tag)) => {
+                Some(EngineCaller::BoardEdit(tag)) => {
                     let refusal = match &outcome {
                         Ok(Outcome::Done { seq, .. }) => {
                             self.done_seq = self.done_seq.max(*seq);
                             None
                         }
                         Ok(Outcome::Refused(r)) => Some(r.text.clone()),
-                        _ => Some("the board closed before stitching finished".into()),
+                        _ => Some("the board closed before the edit finished".into()),
                     };
-                    cx.action(StitchDone { tag, refusal });
+                    cx.action(BoardEditDone { tag, refusal });
                     continue;
                 }
                 Some(EngineCaller::Tidy { bed, unit }) => {
@@ -5730,6 +5733,78 @@ bench("press", {circuit: "ledavr"}, fn(b, c) {
             assert!(Instant::now() < deadline, "{what}: the engine reaches idle with its calls answered");
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    #[test]
+    fn board_setting_presses_reach_the_catalog_as_the_person() {
+        use makepad_widgets::*;
+        let _cx = crate::cx_shared();
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        let pane = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            fab_elec_view::live::script_mod(vm);
+            fab_elec_view::board::script_mod(vm);
+            let value = script_eval!(vm, {
+                use mod.widgets.*
+                BoardPane{
+                    tools: View{a_board := Button{text: "Board"}}
+                    settings: View{visible: false thickness := View{
+                        value := TextInput{} refusal := View{reason := Label{}}
+                    }}
+                }
+            });
+            WidgetRef::script_from_value(vm, value)
+        });
+        crate::chat::register_elec_actions();
+        let mut host = ElecHost::start(&mut cx, 1, None, ledctl_plate(), Arc::default(), Arc::default(), Arc::default());
+        idle(&mut host, &mut cx, "loaded");
+        let unit = &host.design().unwrap().units[0];
+        let before = unit.board.as_ref().unwrap().stackup.thickness;
+        pane.borrow_mut::<fab_elec_view::board::BoardPane>().unwrap().set_unit(&mut cx, Some(unit.id));
+        let button = pane.widget(&cx, ids!(a_board)).widget_uid();
+        let open = cx.capture_actions(|cx| cx.widget_action(button, ButtonAction::Clicked(Default::default())));
+        pane.handle_event(&mut cx, &Event::Actions(open), &mut Scope::empty());
+        let field = pane.widget(&cx, ids!(thickness.value));
+        let old_value = field.text();
+        assert_eq!(old_value, fab_elec_core::to_mm(before).to_string());
+        let thickness = |host: &ElecHost| host.design().unwrap().units[0].board.as_ref().unwrap().stackup.thickness;
+        for (value, enter) in [("1.2", true), ("-1", false)] {
+            host.set_settled(false);
+            let events = cx.capture_actions(|cx| {
+                cx.widget_action(field.widget_uid(), TextInputAction::Changed(value.into()));
+                if enter { cx.widget_action(field.widget_uid(), TextInputAction::Returned(value.into(), Default::default())); }
+                cx.widget_action(field.widget_uid(), TextInputAction::KeyFocusLost);
+            });
+            let presses = cx.capture_actions(|cx| pane.handle_event(cx, &Event::Actions(events), &mut Scope::empty()));
+            let tags: Vec<_> = presses.iter().filter_map(|a| a.downcast_ref::<BoardEditPress>().map(|p| p.tag)).collect();
+            assert_eq!(tags.len(), 1, "one field commit");
+            host.event(&mut cx, &Event::Actions(presses));
+            assert_eq!(host.held_calls.len(), 1);
+            let call = host.held_calls.front().unwrap();
+            assert_eq!(call.name, "elec.stackup.set");
+            assert_eq!(call.by, By::Person);
+            host.set_settled(true);
+            let answers = cx.capture_actions(|cx| {
+                host.release_calls(cx);
+                idle(&mut host, cx, "board settings");
+            });
+            let mut done = answers.iter().filter_map(|a| a.downcast_ref::<BoardEditDone>());
+            let answer = done.next().unwrap();
+            assert_eq!(answer.tag, tags[0]);
+            assert!(done.next().is_none());
+            assert_eq!(answer.refusal.is_some(), !enter);
+            pane.handle_event(&mut cx, &Event::Actions(answers), &mut Scope::empty());
+            pane.handle_event(&mut cx, &Event::Signal, &mut Scope::empty());
+            assert_eq!(thickness(&host), 1_200_000);
+            assert_eq!(field.text(), "1.2");
+            assert_eq!(pane.widget(&cx, ids!(thickness.refusal)).visible(), !enter);
+        }
+        host.undo(&mut cx);
+        idle(&mut host, &mut cx, "undo thickness");
+        pane.handle_event(&mut cx, &Event::Signal, &mut Scope::empty());
+        assert_eq!(thickness(&host), before);
+        assert_eq!(field.text(), old_value);
     }
 
     #[test]

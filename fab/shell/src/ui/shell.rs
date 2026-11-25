@@ -42,6 +42,21 @@ script_mod! {
         height: 32
         padding: Inset{left: 8 right: 8 top: 8 bottom: 8}
     }
+    let BoardSettingRow = View{
+        width: Fill height: Fit flow: Down spacing: 2
+        line := View{
+            width: Fill height: 25 flow: Right spacing: 6 align: Align{y: 0.5}
+            caption := mod.widgets.FabLabelDim{width: 87}
+            value := mod.widgets.FabInput{width: Fill height: 24}
+            swatch := mod.widgets.ColorSwatch{visible: false width: 20 height: 20}
+            limit := mod.widgets.FabLabelSmall{visible: false}
+        }
+        refusal := RoundedView{
+            visible: false width: Fill height: Fit padding: Inset{left: 5 right: 5 top: 2 bottom: 2}
+            draw_bg +: {color: fab.color_panel border_color: fab.color_error border_size: 1.0 border_radius: fab.radius}
+            reason := mod.widgets.FabLabelSmall{width: Fill draw_text +: {color: fab.color_error}}
+        }
+    }
     // A button on a canvas's status bar (zoom).
     let BarAct = mod.widgets.FabIconButton{ width: 24 height: 22 padding: Inset{left: 6 right: 6 top: 5 bottom: 5} }
     // The Board's status fields (V10): borderless wells, the value in the code face.
@@ -353,6 +368,9 @@ script_mod! {
                                     stitch_pitch := mod.widgets.FabInput{width: 42 height: 22 text: "5 mm" a11y: {label: "Stitch pitch in millimetres"}}
                                 }
                             }
+                            FabTip{ place: TipPlace.Right text: "Board stackup and base rules"
+                                a_board := mod.widgets.FabFlatButton{width: 42 height: 25 padding: 0 text: "Board" a11y: {label: "Board settings"}}
+                            }
                             FabTip{ place: TipPlace.Right text: "Check rules: the board's findings against its design rules"
                                 a_check := StripAct{ a11y: {label: "Check rules"} draw_icon +: { svg: crate_resource("self://resources/icons/check.svg") } }
                             }
@@ -364,6 +382,48 @@ script_mod! {
                             }
                             }
                         }
+                    }
+                    settings: mod.widgets.FabFloat{
+                        visible: false width: 320 height: Fit flow: Down padding: 11 spacing: 4
+                        a11y: {role: "group" label: "Board settings"}
+                        mod.widgets.FabHeaderLabel{text: "Stackup"}
+                        thickness := BoardSettingRow{line +: {
+                            caption +: {text: "Thickness (mm)"}
+                            value +: {a11y: {label: "Board thickness in millimetres"}}
+                        }}
+                        finish := BoardSettingRow{line +: {
+                            caption +: {text: "Finish"}
+                            value +: {visible: false}
+                            picker := PropDropDown{width: Fill height: 24 a11y: {label: "Surface finish"}}
+                        }}
+                        mask := BoardSettingRow{line +: {
+                            caption +: {text: "Mask colour"}
+                            value +: {a11y: {label: "Solder mask colour"}}
+                            swatch +: {visible: true}
+                        }}
+                        silk := BoardSettingRow{line +: {
+                            caption +: {text: "Silk colour"}
+                            value +: {a11y: {label: "Silkscreen colour"}}
+                            swatch +: {visible: true}
+                        }}
+                        mod.widgets.FabToolSep{width: Fill}
+                        mod.widgets.FabHeaderLabel{text: "Base rules (mm)"}
+                        track := BoardSettingRow{line +: {
+                            caption +: {text: "Track"}
+                            value +: {empty_text: "Inherited" a11y: {label: "Minimum track width in millimetres"}}
+                        }}
+                        clearance := BoardSettingRow{line +: {
+                            caption +: {text: "Clearance"}
+                            value +: {empty_text: "Inherited" a11y: {label: "Minimum clearance in millimetres"}}
+                        }}
+                        drill := BoardSettingRow{line +: {
+                            caption +: {text: "Drill"}
+                            value +: {empty_text: "Inherited" a11y: {label: "Minimum drill in millimetres"}}
+                        }}
+                        annular := BoardSettingRow{line +: {
+                            caption +: {text: "Annular ring"}
+                            value +: {empty_text: "Inherited" a11y: {label: "Minimum annular ring in millimetres"}}
+                        }}
                     }
                     status: View{
                         visible: true

@@ -225,6 +225,10 @@ Objects without a position are arranged on the bed; every object drops onto the 
 
 `fab.inspect` and `fab.tree` list the objects that print several bodies as one (`object([..])`) under `objects`: each body (its plate part) with its `engine` (`@mesh`, `@exact`, `@field`), and the object's `volume_mm3`. `volume_from` says where the volume comes from: the slice's layers once the plate is sliced (an overlap counts once), else the bodies' own volumes summed (an overlap counts once per body; `pending` while a field body's is still being read). If the slice's checks (`fab.check {slice: true}`) say `object X prints its bodies apart: <why>`, its bodies print as separate parts, with walls and double prints where they overlap.
 
+### steps
+
+`fab.tree` lists each plate part's `steps` in build order, with the same numbers and words as the person's history strip. Follow the first input back to the starting solid. The other operands of a boolean appear on its step, for example `Cut −holes ×6`. Edit a step at its value site with `set(eased.radius, 1.5mm)`. To add a step immediately after it, write `after(eased)` followed by a statement such as `let eased = m.brep.shell(eased, 1mm)` in the same edit.
+
 <!-- section: params -->
 ## params
 

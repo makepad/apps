@@ -17,6 +17,7 @@
 //!
 //! Each script reference compiles once and is cached by its source and parameters.
 //! Linked placements share the same compiled `Arc<Script>`; copies fork the source file.
+//! A body's build history ([`steps`]) comes from its compiled solid inputs.
 
 pub mod align;
 pub mod colour_sets;
@@ -30,6 +31,7 @@ pub mod params;
 pub mod picture;
 pub mod program;
 pub mod project;
+pub mod steps;
 mod test_prints;
 pub mod study;
 pub mod expect;

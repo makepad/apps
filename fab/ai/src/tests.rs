@@ -1704,6 +1704,20 @@ fn a_filleted_bracket_through_the_tools() {
     let h = head(&s);
     let edits = "let corner = m.brep.fillet(body, 3mm, {edges: {concave: true}})\nlet bolts = for x in [-20mm, 20mm] { m.brep.cylinder({radius: 2.5mm height: 20mm at: [x, 3mm, 8mm]}) }\nlet bracket = m.brep.subtract(corner, bolts)\nunobject(body)\nobject(bracket)";
     tool_ok(&mut s, "apply", &[("request_id", "b"), ("expected", &h), ("edits", edits)]);
+    let reply = tool_ok(&mut s, "tree", &[]);
+    let tree = makepad_script::syntax::parse_value(&reply.text).expect("the tree is Splash");
+    let histories = tree.field("steps").and_then(|f| f.value.items()).expect("the tree lists part histories");
+    let part = histories.iter().find(|p| p.field("part").and_then(|f| f.value.string()) == Some("bracket/bracket")).expect("the bracket has a history");
+    let steps = part.field("steps").and_then(|f| f.value.items()).expect("the part lists its steps in order");
+    let rows: Vec<_> = steps.iter().map(|step| {
+        let field = |key| step.field(key).and_then(|f| f.value.string()).expect("each step has its id and verb");
+        (field("id"), field("verb"))
+    }).collect();
+    let compiled = s.compiled.as_ref().unwrap();
+    let script = &compiled.instance("bracket").expect("the bracket instance is compiled").script;
+    let expected = fab_model::steps::object_steps(script, "bracket");
+    assert_eq!(rows, expected[0].1.iter().map(|s| (s.id.as_str(), s.verb.as_ref())).collect::<Vec<_>>(), "the AI reads the same ids and verbs as the person's history");
+    assert_eq!(steps.last().and_then(|s| s.field("uses")).and_then(|f| f.value.items()).and_then(|items| items.first()).and_then(|b| b.string()), Some("−bolts ×2"), "the cut names its two bolt tools in one badge");
     let exact = tool_ok(&mut s, "exact", &[("object", "bracket/bracket")]);
     assert!(exact.text.contains("cylinder") || exact.text.contains("cone"), "{}", exact.text);
     // The mesh tools take it as they take any part.

@@ -278,7 +278,7 @@ pub struct FabShapeHandles {
     #[rust]
     hold: Timer,
     #[rust]
-    held: Option<(DVec2, bool, bool)>,
+    held: Option<(DVec2, bool, bool, super::picks::SceneHit)>,
     /// The right press waiting for the ring, and the latest position within its travel threshold.
     #[rust]
     menu_down: Option<(DVec2, DVec2)>,
@@ -332,6 +332,7 @@ pub fn shown_params<'a>(state: &'a AppState, pp: &'a PartParamsView) -> Vec<&'a 
     if let Some(c) = state.params.command.as_ref().filter(|c| c.object == pp.object && c.param.handle.is_some()) {
         return vec![&c.param];
     }
+    if state.steps.marker.is_some() { return Vec::new(); }
     let with = |p: &&ParamView| p.handle.is_some() && !p.detail && !p.derived;
     if let Some(focus) = &state.params.focus {
         let v: Vec<&ParamView> = pp.params.iter().filter(with).filter(|p| p.objects.iter().any(|o| o == focus)).collect();
@@ -355,7 +356,10 @@ impl FabShapeHandles {
     /// Move, Turn, Scale and Paint tools have their own grips.
     fn wanted(state: &AppState) -> Option<usize> {
         if crate::ui::test_prints::picked(state).is_some() { return None; }
-        if state.slice_blocks_edits() || !matches!(state.ui.gizmo, GizmoMode::Off | GizmoMode::Shape) || state.tool != Tool::Select {
+        let blocked = if state.steps.marker.is_some() {
+            state.params.command.is_none() || state.pick_tool_block_reason().is_some()
+        } else { state.slice_blocks_edits() };
+        if blocked || !matches!(state.ui.gizmo, GizmoMode::Off | GizmoMode::Shape) || state.tool != Tool::Select {
             return None;
         }
         active_part(state)
@@ -726,7 +730,13 @@ impl FabShapeHandles {
         let Some((at, pointer)) = self.menu_down.take() else { return };
         let Some(&view) = state.ui.plate_keys.get(self.pane.0 as usize) else { return };
         if state.picks.other.is_some() || !cx.fingers.is_area_captured(view) { return; }
-        let items = picks::menu_items(&state.picks.list, state.picks.repeat.as_ref());
+        let mut items = picks::menu_items(&state.picks.list, state.picks.repeat.as_ref());
+        if let Some(why) = state.pick_tool_block_reason() {
+            for item in items.iter_mut().filter(|item| picks::modelling_command(item.command)) {
+                item.disabled = true;
+                item.words = why.clone();
+            }
+        }
         if items.is_empty() { return; }
         let Some(lock) = cx.acquire_sweep_lock(view) else { return };
         let mut menu = picks::MarkingMenu::open(self.pane, view.rect(cx), at, items);
@@ -781,7 +791,11 @@ impl FabShapeHandles {
                         changed = true;
                     } else {
                         if let Some(item) = menu.items.iter().find(|item| Some(item.slot) == menu.hot) {
-                            cx.action(ShellAction::Command(item.command.into()));
+                            if item.disabled {
+                                super::session::with(|s| s.hint = item.words.clone());
+                            } else {
+                                cx.action(ShellAction::Command(item.command.into()));
+                            }
                         }
                         self.close_menu(cx, state);
                         return true;
@@ -805,7 +819,7 @@ impl FabShapeHandles {
                 // Every nonempty list offers at least Insert Selector.
                 let pos = window_point(pos);
                 self.cancel_menu_hold(cx);
-                if !picks::on_strip(input.rect, &state.picks.list, pos) {
+                if !picks::on_strip(picks::strip_view(state, self.pane, input.rect), &state.picks.list, pos) {
                     self.menu_down = Some((pos, pos));
                     self.menu_hold = cx.start_timeout(MENU_HOLD_SECONDS);
                 }
@@ -834,18 +848,19 @@ impl FabShapeHandles {
         if !super::picks::active(state) {
             return;
         }
+        let scene = super::picks::SceneHit { revision: state.scene_revision, hit: input.hit };
         match input.kind {
             ViewportInputKind::PointerMove { pos, buttons: 0, .. } => {
                 if self.last_pick.is_some_and(|p| (pos - p).length() >= 4.0) {
                     self.last_pick = None;
                 }
-                let on_strip = super::picks::on_strip(self.area.rect(cx), &state.picks.list, pos);
+                let on_strip = super::picks::on_strip(picks::strip_view(state, self.pane, self.area.rect(cx)), &state.picks.list, pos);
                 let ray = (self.hover.is_none() && state.picks.other.is_none() && !on_strip).then(|| self.pick_ray(cx, state, pos));
                 let view = (*state.view.camera(self.pane), self.area.rect(cx));
-                cx.action(PickAction::Hover(ray.map(|(from, dir, pixel)| super::picks::Hover { from, dir, pixel, at: pos, view })));
+                cx.action(PickAction::Hover(ray.map(|(from, dir, pixel)| super::picks::Hover { scene, from, dir, pixel, at: pos, view })));
             }
             ViewportInputKind::PointerMove { pos, .. } => {
-                if self.held.is_some_and(|(at, _, _)| (pos - at).length() >= 4.0) {
+                if self.held.is_some_and(|(at, _, _, _)| (pos - at).length() >= 4.0) {
                     cx.stop_timer(self.hold);
                     self.held = None;
                 }
@@ -853,21 +868,21 @@ impl FabShapeHandles {
             ViewportInputKind::PointerDown { button: PointerButton::Primary, pos, mods, tap_count } => {
                 // Select Other open: this press closes it (a row's press is the overlay's); the
                 // kind filter's strip, a command's box and a handle take their own presses.
-                let on_strip = super::picks::on_strip(self.area.rect(cx), &state.picks.list, pos);
+                let on_strip = super::picks::on_strip(picks::strip_view(state, self.pane, self.area.rect(cx)), &state.picks.list, pos);
                 if state.picks.other.is_some() || on_strip || (self.target_at(pos).is_some() && !self.on_last_pick(state, pos)) {
                     self.held = None;
                     return;
                 }
-                self.held = Some((pos, mods.shift, tap_count >= 2));
+                self.held = Some((pos, mods.shift, tap_count >= 2, scene));
                 self.hold = cx.start_timeout(HOLD_SECONDS);
             }
             ViewportInputKind::PointerUp { button: PointerButton::Primary, pos, .. } => {
                 cx.stop_timer(self.hold);
-                if let Some((at, add, body)) = self.held.take() {
-                    if (pos - at).length() < 4.0 {
+                if let Some((at, add, body, down)) = self.held.take() {
+                    if (pos - at).length() < 4.0 && down.revision == scene.revision {
                         self.last_pick = Some(pos);
                         let (from, dir, pixel) = self.pick_ray(cx, state, pos);
-                        cx.action(PickAction::At { from, dir, pixel, add, body });
+                        cx.action(PickAction::At { scene, from, dir, pixel, add, body });
                     }
                 }
             }
@@ -1039,9 +1054,9 @@ impl Widget for FabShapeHandles {
         let Some(state) = scope.data.get_mut::<AppState>() else { return };
         // A press held still in the Edit shape mode: Select Other at the pointer, and no click.
         if self.hold.is_event(event).is_some() {
-            if let Some((at, add, _)) = self.held.take() {
+            if let Some((at, add, _, scene)) = self.held.take() {
                 let (from, dir, pixel) = self.pick_ray(cx, state, at);
-                cx.action(super::picks::PickAction::Other { from, dir, pixel, at, add });
+                cx.action(super::picks::PickAction::Other { scene, from, dir, pixel, at, add });
             }
         }
         // A press on a grip while typing: the typing ends (what was typed and not entered goes)

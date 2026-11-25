@@ -101,6 +101,8 @@ pub enum Job {
     /// toward `good` (one the drag saw build, or `from`, where the model is) that builds is searched
     /// and committed, as a part's value is: the kernel's own stop. Nothing commits at `from`.
     Command { id: u64, template: fab_model::params::Template, value: f64, from: f64, good: f64, decimals: usize },
+    /// Pointer input and marker changes from the installed viewport.
+    ViewPick { id: u64, request: fab_ai::picks::ViewPick },
     /// What a command at the picks (`picks`, none: all) would write, and its handle
     /// ([`fab_ai::round::Plan`]); answered as [`HostAction::RoundPlan`].
     RoundPlan { id: u64, picks: Vec<String>, op: fab_ai::round::Op },
@@ -219,7 +221,7 @@ pub enum PreviewReq {
     Param { key: String, value: PValue },
     /// A command's batch at a dragged value (a round on a pick), as its commit would make it:
     /// `key` names the command for the answer.
-    Changes { key: String, value: PValue, changes: Vec<fab_model::Change> },
+    Changes { key: String, value: PValue, changes: Vec<fab_model::Change>, at_step: bool },
     Source { file: String, text: String },
     Drop { paths: Vec<PathBuf> },
 }
@@ -1019,7 +1021,7 @@ fn job_title(job: &Job) -> Option<String> {
         Job::TestPrints { .. } | Job::LayTest { .. } => "Updating the test prints".to_string(),
         Job::History { undo, .. } => if *undo { "Undoing" } else { "Redoing" }.to_string(),
         Job::Quit { .. } => "Saving the plate before quitting".to_string(),
-        Job::SaveView { .. } | Job::Fit { .. } => return None,
+        Job::SaveView { .. } | Job::Fit { .. } | Job::ViewPick { .. } => return None,
         Job::MeshFields(true) => "Meshing the field parts".to_string(),
         Job::ExactDetail(_) => "Refining the exact parts".to_string(),
         Job::MakeCalibration { .. } | Job::MeshFields(false) | Job::Thumbnail(_) | Job::Painted(_) | Job::PrintSetup(_) | Job::ColourMode(..) | Job::Mapped(_) | Job::PatternsGrown | Job::BendsMeasured(_) | Job::Overhangs(_) | Job::TestMode(_) | Job::OverhangList { .. } | Job::EncodeSheets { .. } | Job::ServeXr | Job::Preview { .. } | Job::Solved(_) | Job::SetEnv { .. } | Job::Docs { .. } | Job::Memory { .. } | Job::Grown(_) | Job::GrownSettled(_) | Job::RoundPlan { .. } => return None,
@@ -1486,7 +1488,7 @@ pub fn tool_title(tool: &str) -> String {
 /// The call id a job answers, when it answers one.
 fn job_call_id(job: &Job) -> Option<u64> {
     match job {
-        Job::ImportFile { id, .. } | Job::Calibration { id, .. } | Job::Call { id, .. } | Job::Open { id, .. } | Job::Demo { id, .. } | Job::Reload { id } | Job::DeletePlate { id, .. } | Job::AddScripts { id, .. } | Job::Place { id, .. } | Job::Param { id, .. } | Job::Link { id, .. } | Job::Source { id, .. } | Job::Edit { id, .. } | Job::Command { id, .. } | Job::DeleteParts { id, .. } | Job::TestPrints { id, .. } | Job::LayTest { id, .. } | Job::PaintEdit { id, .. } | Job::History { id, .. } | Job::ImportMesh { id, .. } | Job::MakePrintable { id, .. } => Some(*id),
+        Job::ImportFile { id, .. } | Job::Calibration { id, .. } | Job::Call { id, .. } | Job::Open { id, .. } | Job::Demo { id, .. } | Job::Reload { id } | Job::DeletePlate { id, .. } | Job::AddScripts { id, .. } | Job::Place { id, .. } | Job::Param { id, .. } | Job::Link { id, .. } | Job::Source { id, .. } | Job::Edit { id, .. } | Job::Command { id, .. } | Job::DeleteParts { id, .. } | Job::TestPrints { id, .. } | Job::LayTest { id, .. } | Job::PaintEdit { id, .. } | Job::History { id, .. } | Job::ImportMesh { id, .. } | Job::MakePrintable { id, .. } | Job::ViewPick { id, .. } => Some(*id),
         _ => None,
     }
 }
@@ -2571,6 +2573,7 @@ impl HostState {
                 }
                 return;
             }
+            Job::ViewPick { id, request } => (id, session.view_pick(request)),
             Job::Call { id, tool, args } => (id, session.call(&tool, &args, None)),
             Job::ServeXr => {
                 *xr = true;
@@ -2618,6 +2621,9 @@ impl HostState {
                     }
                     stopped.get()
                 };
+                // The step worker receives the draft program. The Session keeps resolving
+                // names on the committed build, including after a cancelled drag.
+                let inspection = matches!(req, PreviewReq::Changes { at_step: true, .. }).then(|| (session.eval.inspected(), session.draft.clone()));
                 let built = match &req {
                     PreviewReq::Param { key, value } => session.preview_param(key, value, Some(&stop_param)),
                     PreviewReq::Source { file, text } => match session.preview_source(file, text, Some(&stop)) {
@@ -2632,6 +2638,10 @@ impl HostState {
                     PreviewReq::Drop { paths } => session.preview_script_files(paths, Some(&stop)),
                     PreviewReq::Changes { changes, .. } => session.preview_changes(changes, Some(&stop)),
                 };
+                if let Some((inspected, draft)) = inspection {
+                    session.eval.put_back(inspected);
+                    session.draft = draft;
+                }
                 // One that failed once stopped says nothing of its value: the stop may be why, and
                 // what stopped it answers for itself.
                 if built.is_err() && stopped.get() {
@@ -2744,6 +2754,8 @@ impl HostState {
                 let mut reply = session.commit("edit", template.changes(value));
                 if !reply.ok && !crate::picks::lost_failure(&reply.text) {
                     let mut why = reason(&reply.text);
+                    let inspected = session.eval.inspected();
+                    let draft = session.draft.clone();
                     let (mut lo, mut hi) = (good, value);
                     let scale = 10.0_f64.powi(decimals as i32);
                     for _ in 0..24 {
@@ -2759,6 +2771,8 @@ impl HostState {
                             }
                         }
                     }
+                    session.eval.put_back(inspected);
+                    session.draft = draft;
                     if (lo - from).abs() > 1e-9 {
                         let again = session.commit("edit", template.changes(lo));
                         if again.ok {
@@ -3081,11 +3095,17 @@ impl ModelHost {
     }
 
     /// A command's batch at a dragged value, evaluated, not committed: only the newest is.
-    pub fn preview_changes(&mut self, key: String, value: PValue, changes: Vec<fab_model::Change>) -> u64 {
+    pub fn preview_changes(&mut self, key: String, value: PValue, changes: Vec<fab_model::Change>, at_step: bool) -> u64 {
         self.preview_gen += 1;
         *self.preview_stops.newest.lock().unwrap() = None;
-        self.queue(Job::Preview { gen: self.preview_gen, req: PreviewReq::Changes { key, value, changes }, asked: std::time::Instant::now(), stops: self.preview_stops.clone(), since: self.preview_stops.count.load(Ordering::Acquire) });
+        self.queue(Job::Preview { gen: self.preview_gen, req: PreviewReq::Changes { key, value, changes, at_step }, asked: std::time::Instant::now(), stops: self.preview_stops.clone(), since: self.preview_stops.count.load(Ordering::Acquire) });
         self.preview_gen
+    }
+
+    pub fn view_pick(&mut self, request: fab_ai::picks::ViewPick) -> u64 {
+        let id = self.reserve_call_id();
+        self.queue(Job::ViewPick { id, request });
+        id
     }
 
     /// What command `op` at the picks would write and where its handle sits; the answer comes

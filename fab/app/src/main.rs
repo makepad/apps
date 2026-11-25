@@ -545,6 +545,8 @@ pub struct App {
     #[rust]
     pick_hover: Option<(u64, fab::tools::picks::Hover)>,
     #[rust]
+    pick_hover_stale: bool,
+    #[rust]
     pick_hover_next: Option<fab::tools::picks::Hover>,
     /// Select Other's call out: its id, where it opens, whether a row adds.
     #[rust]
@@ -961,6 +963,13 @@ impl App {
             fab::ui::redraw_now(cx, &self.ui, &[ids!(tab_viewport)]);
         }
         changed |= core_changed;
+        if let ShellAction::SceneUpdated { scene, .. } = action {
+            let ready = self.step_view.committed_gen == Some(self.step_view.gen) && self.step_view.scene.as_ref().is_some_and(|s| Arc::ptr_eq(scene, s)) && !self.previewing;
+            self.state.steps.installed = ready.then_some(self.state.scene_revision);
+            if self.step_view.target.is_some() || self.step_view.leaving.take().is_some() {
+                self.filter_view_picks();
+            }
+        }
         if self.state.model_sources.bits() != sources_before {
             self.model_sources_changed(cx, sources_before);
         }
@@ -1331,6 +1340,13 @@ impl App {
         use CommandResult::{Action, Handled, Unknown};
 
         let n = name.trim().to_lowercase();
+        if fab::tools::picks::modelling_command(&n) {
+            if let Some(why) = self.state.pick_tool_block_reason() {
+                fab::tools::session::with(|s| s.hint = why);
+                fab::ui::redraw(cx, &[ids!(tool_overlay)]);
+                return;
+            }
+        }
         if let Some(op) = round::operation(&n) {
             self.round_start(cx, op);
             return;
@@ -2678,6 +2694,7 @@ impl App {
             // The committed plate replaces any preview showing (a cancel goes back to it); a file
             // drag's preview is asked again of it.
             self.previewing = false;
+            self.step_view.command_draft = false;
             if let Some(drag) = &mut self.file_drag {
                 drag.gen = None;
             }
@@ -2975,7 +2992,7 @@ impl App {
         if let (Some((value, is_re_preview)), Some(host)) = (next, &mut self.host) {
             let key = key.to_string();
             let gen = match changes {
-                Some(changes) => host.preview_changes(key.clone(), param_view::model_value(&value), changes),
+                Some(changes) => host.preview_changes(key.clone(), param_view::model_value(&value), changes, self.state.steps.marker.is_some()),
                 None => host.preview_param(key.clone(), param_view::model_value(&value)),
             };
             self.preview_asks.insert(gen, (key, value));
@@ -3181,6 +3198,11 @@ impl App {
 
     /// Back to the committed plate after a cancelled preview.
     fn restore_committed(&mut self, cx: &mut Cx) {
+        if std::mem::take(&mut self.step_view.command_draft) {
+            if let Some(i) = self.state.steps.marker {
+                self.request_step(i, None);
+            }
+        }
         self.clear_lost(cx);
         if std::mem::take(&mut self.notice_is_preview) {
             self.state.ui.notices.stand(NoticeView::Plate, self.committed_notice.clone());
@@ -3524,7 +3546,13 @@ impl App {
                         log!("fab param shown {key} = {:?}", param_view::model_value(value));
                     }
                 }
-                self.show_preview_plate(cx, update, &|_| false);
+                if self.step_view.command_draft && self.round_param_view(&p.key).is_some() {
+                    if let (Some(i), Some(draft)) = (self.state.steps.marker, &update.4) {
+                        self.request_step_from(i, None, Some(draft.clone()));
+                    }
+                } else {
+                    self.show_preview_plate(cx, update, &|_| false);
+                }
                 self.mark_lost(cx, &ev.lost, update.4.as_ref().map(|(c, _)| c), p.value.clone().map(|v| (p.key.clone(), v)));
                 if let Some(lost) = ev.lost.first() {
                     self.state.ui.notices.say(NoticeView::Plate, format!("{} · draft built in {:.0} ms: {}", p.key, ev.millis, lost.hint));
@@ -4267,6 +4295,7 @@ impl App {
             self.end_step_edit(cx);
         }
         self.state.steps.marker = to;
+        self.reconcile_pick_target(cx);
         if before != to {
             self.chat.refresh();
         }
@@ -4284,12 +4313,19 @@ impl App {
     }
 
     fn request_step(&mut self, i: usize, value: Option<(String, fab_model::params::PValue)>) {
-        let (Some((program, model)), Some(plate), Some(ghosts)) = (self.program.as_ref(), self.plate.as_ref(), self.ghosts.as_ref()) else { return };
+        self.request_step_from(i, value, None);
+    }
+
+    fn request_step_from(&mut self, i: usize, value: Option<(String, fab_model::params::PValue)>, draft: model_host::Program) {
+        let committed = draft.is_none() && value.is_none();
+        let (Some((program, model)), Some(plate), Some(ghosts)) = (draft.as_ref().or(self.program.as_ref()), self.plate.as_ref(), self.ghosts.as_ref()) else { return };
         let Some(part) = self.state.steps.part.clone() else { return };
         let (Some(index), Some(step), Some((instance, _))) = (plate.plate.parts.iter().position(|p| p.object == part), self.step_view.steps.get(i), fab_model::program::split_id(&part)) else { return };
         self.step_view.gen += 1;
+        self.state.steps.installed = None;
+        self.step_view.committed_gen = committed.then_some(self.step_view.gen);
         // A rejected drag value posts no mesh. Keep the last good step visible.
-        self.state.steps.busy = value.is_none().then_some(i);
+        self.state.steps.busy = committed.then_some(i);
         ghosts.step(ghost::StepRequest {
             gen: self.step_view.gen,
             program: program.clone(),
@@ -4298,11 +4334,13 @@ impl App {
             plate: plate.clone(),
             name: self.status.name.clone(),
             instance: instance.to_string(),
-            solid: step.solid,
+            solid: step.id.clone(),
             part: index,
             n: step.n,
             of: self.state.steps.chips.len(),
         });
+        self.forget_view_points();
+        self.filter_view_picks();
     }
 
     /// Go back to the whole part: a step still being made is dropped, and the plate's parts and
@@ -4310,12 +4348,18 @@ impl App {
     fn leave_step_view(&mut self, cx: &mut Cx) {
         self.end_step_edit(cx);
         self.step_view.gen += 1;
+        self.state.steps.installed = None;
+        self.step_view.committed_gen = None;
+        self.step_view.command_draft = false;
         if let Some(ghosts) = &self.ghosts {
             ghosts.cancel_steps();
         }
         self.state.steps.busy = None;
         self.state.steps.shown = None;
-        if self.step_view.scene.take().is_some() {
+        if let Some(scene) = self.step_view.scene.take() {
+            self.step_view.leaving = Arc::ptr_eq(&scene, &self.state.scene).then_some(self.state.scene_revision);
+            self.forget_view_points();
+            self.filter_view_picks();
             self.state.ghost_copies.clear();
             let kept = std::mem::take(&mut self.step_view.selected);
             self.restore_whole(cx, kept);
@@ -4955,6 +4999,9 @@ impl App {
 
     fn part_action(&mut self, cx: &mut Cx, a: &PartAction) {
         self.startup_monitor_done = true;
+        if self.state.slice_blocks_edits() && matches!(a, PartAction::Place { .. } | PartAction::Scale { .. } | PartAction::Drop { .. } | PartAction::LayFlat { .. } | PartAction::SetVisible { .. } | PartAction::SetHidden { .. } | PartAction::SetPrint { .. } | PartAction::Preview(Some(_)) | PartAction::Arrange | PartAction::SetArrangeGap(_)) {
+            return;
+        }
         let deletion = match a {
             PartAction::Delete { object } => Some((std::slice::from_ref(object), false)),
             PartAction::DeleteScript { object } => Some((std::slice::from_ref(object), true)),
@@ -7488,6 +7535,14 @@ struct StepView {
     edit_job: Option<u64>,
     /// Tells the newest step asked for from any before it.
     gen: u64,
+    /// A modelling command has an uncommitted value on the marked step.
+    command_draft: bool,
+    /// Generation requested from the committed program.
+    committed_gen: Option<u64>,
+    /// Qualified solid the marker names, independent of its chip index.
+    target: Option<String>,
+    /// A step scene still installed between leaving the marker and the whole scene swap.
+    leaving: Option<u64>,
     /// The scene of the step showing.
     scene: Option<Arc<fab::model::Scene>>,
     /// The plate's elements picked when it showed, by name.

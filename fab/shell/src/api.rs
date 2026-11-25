@@ -4059,7 +4059,25 @@ impl AppState {
     /// The slice view shows the print and parts cannot be edited under it: only the printer's
     /// Monitor. In Design the plate stays editable under the slice.
     pub fn slice_blocks_edits(&self) -> bool {
-        (self.print.play.active && !self.ui.in_mode(PlateMode::Design)) || self.print.monitor_holds() || self.plate.whole.is_some()
+        (self.print.play.active && !self.ui.in_mode(PlateMode::Design)) || self.print.monitor_holds() || self.plate.whole.is_some() || self.steps.busy.is_some()
+    }
+
+    /// Whether commands can use picks on the surface the person currently sees.
+    pub fn pick_tool_block_reason(&self) -> Option<String> {
+        if let Some(i) = self.steps.marker {
+            if let Some(f) = self.steps.chips.get(i).and_then(|c| c.made_in.as_ref()) {
+                return Some(crate::ui::steps::fn_tool_reason(f));
+            }
+            if self.steps.preview_off.is_some() || self.steps.busy.is_some() || self.steps.shown != Some(i) || self.steps.installed != Some(self.scene_revision) {
+                return Some("Wait for the committed step to show in Design.".into());
+            }
+        } else if self.plate.whole.is_some() {
+            return Some("Return to the whole part to use a pick tool.".into());
+        }
+        if !self.ui.in_mode(PlateMode::Design) || self.print.monitor_holds() || (self.steps.marker.is_some() && self.print.play.active) {
+            return Some("Use the model view in Design for pick tools.".into());
+        }
+        None
     }
 
     /// The Program beside the plate or gone (the code toggle): a split of the area holding the
@@ -5920,6 +5938,40 @@ mod tests {
         assert!(!state.slice_blocks_edits());
     }
 
+
+    #[test]
+    fn marked_step_blocks_plate_edits_and_admits_tools_only_on_its_installed_scene() {
+        let mut state = AppState::default();
+        assert!(!state.slice_blocks_edits() && state.pick_tool_block_reason().is_none(), "ordinary Design admits placement and modelling");
+        state.steps.chips.push(Default::default());
+        state.steps.marker = Some(0);
+        state.steps.busy = Some(0);
+        assert!(state.slice_blocks_edits(), "the first step request already blocks placement");
+        assert!(state.pick_tool_block_reason().is_some(), "a busy step cannot take a command");
+        state.plate.whole = Some(Default::default());
+        state.steps.shown = Some(0);
+        state.steps.busy = None;
+        assert!(state.pick_tool_block_reason().is_some(), "shown before scene installation is still busy for picking");
+        state.steps.installed = Some(state.scene_revision);
+        assert!(state.slice_blocks_edits(), "a displayed step still blocks plate edits");
+        assert!(state.pick_tool_block_reason().is_none(), "the installed step admits modelling commands");
+        state.steps.shown = None;
+        assert!(state.pick_tool_block_reason().is_some(), "a marker cannot use a different shown solid");
+        state.steps.shown = Some(0);
+        state.scene_revision += 1;
+        assert!(state.pick_tool_block_reason().is_some(), "another scene invalidates the installed step");
+        state.steps.installed = Some(state.scene_revision);
+        state.steps.chips[0].made_in = Some("leg".into());
+        assert_eq!(state.pick_tool_block_reason().as_deref(), Some("This step is made inside fn `leg` and has no statement of its own. Change `leg`, or build on what it returns."), "a function-made step explains how to edit it");
+        state.steps.chips[0].made_in = None;
+        state.ui.enter(Workspace::Monitor);
+        assert!(state.pick_tool_block_reason().is_some(), "Monitor cannot issue a modelling command");
+        state.ui.enter(Workspace::Design);
+        state.steps = Default::default();
+        assert!(state.slice_blocks_edits() && state.pick_tool_block_reason().is_some(), "Test prints pieces have a whole plate and no marked step");
+        state.plate.whole = None;
+        assert!(!state.slice_blocks_edits() && state.pick_tool_block_reason().is_none(), "returning to the whole design restores both kinds of edits");
+    }
 
     /// Framing ignores a stray decode-artifact mesh: a few hundred vertices
     /// far below the plate must not widen the box the camera frames.

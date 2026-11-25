@@ -1755,6 +1755,43 @@ let body = m.brep.extrude({sketch: section height: 30mm})
 "#;
 
 #[test]
+fn viewport_step_points_rows_and_marker_moves() {
+    use crate::picks::{Gesture, ViewHit, ViewPick};
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    s.rebuild().unwrap();
+    let h = head(&s);
+    let source = format!("{PRELUDE}{CUT_SECTION}let eased = m.brep.fillet(body, 3mm, {{edges: m.edge(body.side(section.front), body.side(section.right))}})\nlet shelled = m.brep.shell(eased, 2mm, {{open: body.top}})\nobject(shelled)\n");
+    tool_ok(&mut s, "script", &[("request_id", "cut"), ("expected", &h), ("script", "cut.cad.splash"), ("source", &source)]);
+    let hit = ViewHit { object: "cut/shelled".into(), on: "cut/eased".into(), at: [20., 30., -10.], normal: [0., 1., 0.], dir: [0., -1., 0.], depth: 100., pixel: 0.1 };
+    let point = |gesture| ViewPick::Point { hit: Some(hit.clone()), gesture, kind: "any".into() };
+    let click = s.view_pick(point(Gesture::Click { add: false }));
+    assert!(click.ok, "installed step hit should resolve: {}", click.text);
+    let pick = &s.picks.list[0];
+    assert_eq!((pick.on.as_str(), pick.selector.as_deref(), pick.outline.len()), ("cut/eased", Some("body.top"), 5), "click reads the step's whole top");
+    let rev = s.picks.rev;
+    let hover = s.view_pick(point(Gesture::Hover));
+    assert!(hover.ok && hover.text.contains("body.top") && s.picks.rev == rev, "hover describes the same surface without changing the picks");
+    let along = s.view_pick(point(Gesture::Along));
+    let rows = makepad_script::syntax::parse_value(&along.text).unwrap();
+    let row = &rows.field("rows").unwrap().value.items().unwrap()[0].field("pick").unwrap().value;
+    let text = |k: &str| row.field(k).unwrap().value.string().unwrap();
+    let replay = format!(r#"{{"set":{{"solid":"cut/shelled","kind":"{}","select":"{}","on":"{}"}}}}"#, text("kind"), text("select"), text("on"));
+    let reply = s.view_pick(ViewPick::Select(args(&replay)));
+    assert!(reply.ok && s.picks.list[0].on == hit.on && s.picks.list[0].outline.len() == 5, "choosing the row keeps its step and outline: {}", reply.text);
+    let rev = s.picks.rev;
+    let id = s.picks.list[0].id.clone();
+    for _ in 0..2 {
+        s.view_pick(ViewPick::Retain(Some("cut/body".into())));
+    }
+    assert!(s.picks.list.is_empty() && s.picks.rev == rev + 1, "only the first marker change drops the pick and bumps the revision");
+    let status = s.view_pick(ViewPick::Select(args("{}")));
+    assert!(!status.text.contains("dropped"), "publishing the view status leaves the reason for the AI");
+    let why = s.call("select", &args("{}"), None);
+    assert!(why.text.contains(&id) && why.text.contains("marker moved from cut/eased to cut/body"), "the next AI read learns which pick dropped and why: {}", why.text);
+    assert!(!s.call("select", &args("{}"), None).text.contains("dropped"), "each drop is reported once");
+}
+
+#[test]
 fn exact_picks_follow_a_step_through_an_insert() {
     let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
     s.rebuild().unwrap();

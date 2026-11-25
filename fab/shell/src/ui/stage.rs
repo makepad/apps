@@ -595,101 +595,118 @@ script_mod! {
         }
 
         // ---- always ----
-        render_row := View{
-            width: Fill
-            height: Fit
-            flow: Down
-            align: Align{x: 0.5}
-            // clear of the area's nub in the corner (38 wide) on both sides, so the switch stays
-            // centred
-            padding: Inset{top: 10 left: 48 right: 48}
-            // The switch in the middle and the view bar right of it: an empty side on the left
-            // as wide as the bar's, so the switch stays where it is whatever the bar holds. The
-            // plate's mode is the caption's workspace tabs; a held job has no other look, so the
-            // row is empty then; Mechanics has its own bar.
-            modes_row := View{
+        viewport_chrome := View{
+            width: Fill height: Fit flow: Down align: Align{x: 0.5}
+            render_row := View{
                 width: Fill
                 height: Fit
-                flow: Right
-                align: Align{y: 0.5}
-                View{ width: Fill height: Fit }
-                render_modes := Float{
-                    a11y: {role: "radio_group" label: "Render mode"}
-                    flow: Right
-                    padding: 2
-                    spacing: 1
-                    normal_tip := FabTip{ text: #(format!("The parts, in the look View › Shading sets ({})", keymap::shortcut(Key::SliceView)))
-                        rm_normal := RenderSegment{ text: "Normal" a11y: {label: "Normal"} draw_icon +: { svg: crate_resource("self://resources/icons/cube.svg") } }
-                    }
-                    slice_tip := FabTip{ text: #(format!("The sliced print over the plate: edit and it reslices live ({})", keymap::shortcut(Key::SliceView)))
-                        rm_slice := RenderSegment{ text: "Sliced" a11y: {label: "Sliced"} draw_icon +: { svg: crate_resource("self://resources/icons/layers.svg") } }
-                    }
-                    force_tip := FabTip{ text: "The selected part's stress as it will print, under the fixtures and loads you put on it: edit and it is studied again"
-                        rm_force := RenderSegment{ text: "Force" a11y: {label: "Force"} draw_icon +: { svg: crate_resource("self://resources/icons/force.svg") } }
-                    }
-                }
-                bar_side := View{
+                flow: Down
+                align: Align{x: 0.5}
+                // clear of the area's nub in the corner (38 wide) on both sides, so the switch stays
+                // centred
+                padding: Inset{top: 10 left: 48 right: 48}
+                // The switch in the middle and the view bar right of it: an empty side on the left
+                // as wide as the bar's, so the switch stays where it is whatever the bar holds. The
+                // plate's mode is the caption's workspace tabs; a held job has no other look, so the
+                // row is empty then; Mechanics has its own bar.
+                modes_row := View{
                     width: Fill
                     height: Fit
                     flow: Right
-                    // What the view shows in this mode: the View menu's toggles, with its keys.
-                    view_bar := Float{
-                        a11y: {role: "toolbar" label: "View"}
+                    align: Align{y: 0.5}
+                    View{ width: Fill height: Fit }
+                    render_modes := Float{
+                        a11y: {role: "radio_group" label: "Render mode"}
                         flow: Right
-                        margin: Inset{left: 6}
                         padding: 2
                         spacing: 1
-                        // the projection, in every mode (on: orthographic)
-                        FabTip{ text: #(keymap::tooltip(Key::Ortho))
-                            ortho := ViewToggle{ a11y: {label: "Orthographic"} draw_icon +: { svg: crate_resource("self://resources/icons/ortho.svg") } }
+                        normal_tip := FabTip{ text: #(format!("The parts, in the look View › Shading sets ({})", keymap::shortcut(Key::SliceView)))
+                            rm_normal := RenderSegment{ text: "Normal" a11y: {label: "Normal"} draw_icon +: { svg: crate_resource("self://resources/icons/cube.svg") } }
                         }
-                        // Sliced: what the slice shows
-                        supports_tip := FabTip{ text: #(keymap::tooltip(Key::ShowSupports))
-                            show_supports := ViewToggle{ a11y: {label: "Show supports"} draw_icon +: { svg: crate_resource("self://resources/icons/supports.svg") } }
+                        slice_tip := FabTip{ text: #(format!("The sliced print over the plate: edit and it reslices live ({})", keymap::shortcut(Key::SliceView)))
+                            rm_slice := RenderSegment{ text: "Sliced" a11y: {label: "Sliced"} draw_icon +: { svg: crate_resource("self://resources/icons/layers.svg") } }
                         }
-                        travel_tip := FabTip{ text: "Show travel"
-                            show_travel := ViewToggle{ a11y: {label: "Show travel"} draw_icon +: { svg: crate_resource("self://resources/icons/travel.svg") } }
+                        force_tip := FabTip{ text: "The selected part's stress as it will print, under the fixtures and loads you put on it: edit and it is studied again"
+                            rm_force := RenderSegment{ text: "Force" a11y: {label: "Force"} draw_icon +: { svg: crate_resource("self://resources/icons/force.svg") } }
                         }
-                        parts_tip := FabTip{ text: "Show parts under the toolpaths"
-                            show_parts := ViewToggle{ a11y: {label: "Show parts"} draw_icon +: { svg: crate_resource("self://resources/icons/cube.svg") } }
+                    }
+                    bar_side := View{
+                        width: Fill
+                        height: Fit
+                        flow: Right
+                        // What the view shows in this mode: the View menu's toggles, with its keys.
+                        view_bar := Float{
+                            a11y: {role: "toolbar" label: "View"}
+                            flow: Right
+                            margin: Inset{left: 6}
+                            padding: 2
+                            spacing: 1
+                            // the projection, in every mode (on: orthographic)
+                            FabTip{ text: #(keymap::tooltip(Key::Ortho))
+                                ortho := ViewToggle{ a11y: {label: "Orthographic"} draw_icon +: { svg: crate_resource("self://resources/icons/ortho.svg") } }
+                            }
+                            // Sliced: what the slice shows
+                            supports_tip := FabTip{ text: #(keymap::tooltip(Key::ShowSupports))
+                                show_supports := ViewToggle{ a11y: {label: "Show supports"} draw_icon +: { svg: crate_resource("self://resources/icons/supports.svg") } }
+                            }
+                            travel_tip := FabTip{ text: "Show travel"
+                                show_travel := ViewToggle{ a11y: {label: "Show travel"} draw_icon +: { svg: crate_resource("self://resources/icons/travel.svg") } }
+                            }
+                            parts_tip := FabTip{ text: "Show parts under the toolpaths"
+                                show_parts := ViewToggle{ a11y: {label: "Show parts"} draw_icon +: { svg: crate_resource("self://resources/icons/cube.svg") } }
+                            }
+                            // a project with a board: the board in place, never printed
+                            board_tip := FabTip{ text: "Show the circuit board in place: it is never printed or sliced"
+                                show_board := ViewToggle{ a11y: {label: "Show board"} draw_icon +: { svg: crate_resource("self://resources/icons/board.svg") } }
+                            }
                         }
-                        // a project with a board: the board in place, never printed
-                        board_tip := FabTip{ text: "Show the circuit board in place: it is never printed or sliced"
-                            show_board := ViewToggle{ a11y: {label: "Show board"} draw_icon +: { svg: crate_resource("self://resources/icons/board.svg") } }
+                    }
+                }
+                // View › See-Through's opacity and glow, while it is on
+                see_row := Float{
+                    visible: false
+                    flow: Right
+                    align: Align{y: 0.5}
+                    spacing: 20
+                    margin: Inset{top: 4}
+                    padding: Inset{left: 10 right: 10 top: 3 bottom: 3}
+                    // Each label sits right before its own slider, the value at the slider's end
+                    View{
+                        width: Fit
+                        height: Fit
+                        flow: Right
+                        align: Align{y: 0.5}
+                        spacing: 6
+                        FabTip{ text: "How much the part hides what lies behind it: low shows the paint inside and every surface, high shows the outside"
+                            mod.widgets.FabLabelSmall{ text: "Opacity" }
                         }
+                        see_opacity := mod.widgets.Slider{ width: 150 height: 18 text: "" min: 0.0 max: 1.0 step: 0.01 default: 0.35 precision: 2 }
+                    }
+                    View{
+                        width: Fit
+                        height: Fit
+                        flow: Right
+                        align: Align{y: 0.5}
+                        spacing: 6
+                        FabTip{ text: "How brightly the paint glows outside the part: the pattern the shape cuts through, around it"
+                            mod.widgets.FabLabelSmall{ text: "Glow" }
+                        }
+                        see_glow := mod.widgets.Slider{ width: 110 height: 18 text: "" min: 0.0 max: 1.0 step: 0.01 default: 0.35 precision: 2 }
                     }
                 }
             }
-            // View › See-Through's opacity and glow, while it is on
-            see_row := Float{
-                visible: false
-                flow: Right
-                align: Align{y: 0.5}
-                spacing: 20
-                margin: Inset{top: 4}
-                padding: Inset{left: 10 right: 10 top: 3 bottom: 3}
-                // Each label sits right before its own slider, the value at the slider's end
-                View{
-                    width: Fit
-                    height: Fit
-                    flow: Right
-                    align: Align{y: 0.5}
-                    spacing: 6
-                    FabTip{ text: "How much the part hides what lies behind it: low shows the paint inside and every surface, high shows the outside"
-                        mod.widgets.FabLabelSmall{ text: "Opacity" }
-                    }
-                    see_opacity := mod.widgets.Slider{ width: 150 height: 18 text: "" min: 0.0 max: 1.0 step: 0.01 default: 0.35 precision: 2 }
+            colour_panel := View{
+                width: Fill height: Fit flow: Down align: Align{x: 0.5}
+                spacing: 3 padding: Inset{top: 4 left: 40 right: 40}
+                colour_modes := Float{
+                    a11y: {role: "radio_group" label: "Plate colours"}
+                    flow: Right{wrap: true} padding: 2 spacing: 1
+                    model_colours := RenderSegment{ text: "Model colours" a11y: {label: "Model colours"} }
+                    material_colours := RenderSegment{ text: "Material colours" a11y: {label: "Material colours"} }
                 }
-                View{
-                    width: Fit
-                    height: Fit
-                    flow: Right
-                    align: Align{y: 0.5}
-                    spacing: 6
-                    FabTip{ text: "How brightly the paint glows outside the part: the pattern the shape cuts through, around it"
-                        mod.widgets.FabLabelSmall{ text: "Glow" }
-                    }
-                    see_glow := mod.widgets.Slider{ width: 110 height: 18 text: "" min: 0.0 max: 1.0 step: 0.01 default: 0.35 precision: 2 }
+                colour_notice := mod.widgets.FabLabelSmall{
+                    width: Fill height: Fit visible: false align: Align{x: 0.5}
+                    flow: Right{wrap: true} text: ""
                 }
             }
         }
@@ -773,6 +790,9 @@ struct StageDrawKeys {
     chrome: Option<ChromeKey>,
     /// The three slice tips and toggles and this pane's orthographic toggle.
     view_bar: Option<ViewBarKey>,
+    colours: Option<(fab_plate::ColourMode, bool, usize, bool, bool, crate::print::ColorBy, bool, f64, f64)>,
+    /// Space above the navigation gizmo for the current colour controls, measured after layout.
+    colour_clearance: f64,
     /// The board tip and toggle, including the scan for boards and their visibility.
     board_revision: Option<u64>,
     /// The three Design tool buttons and the paint, shape, sculpt and force strips and their controls.
@@ -1840,6 +1860,12 @@ impl Widget for FabStage {
         if let Some(g) = v.slider(cx, ids!(render_row.see_row.see_glow)).slided(actions) {
             cx.action(ShellAction::SetSeeGlow(g as f32));
         }
+        let colours = v.view(cx, ids!(colour_modes));
+        for (id, mode) in [(ids!(model_colours), fab_plate::ColourMode::Model), (ids!(material_colours), fab_plate::ColourMode::Material)] {
+            if colours.radio_button(cx, id).clicked(actions) {
+                cx.action(ShellAction::SetColourMode(mode));
+            }
+        }
         let modes = v.view(cx, ids!(render_row.render_modes));
         if modes.radio_button(cx, ids!(rm_normal)).clicked(actions) {
             cx.action(ShellAction::SetRenderMode(state.normal_mode()));
@@ -1933,6 +1959,7 @@ impl Widget for FabStage {
         if !self.bound {
             return DrawStep::done();
         }
+        let mut measure_colours = false;
         if let Some(state) = scope.data.get_mut::<AppState>() {
             self.sync_trace_interaction(cx.cx, state);
             self.sync_panes(cx, state);
@@ -2063,6 +2090,30 @@ impl Widget for FabStage {
             // as wide (the gizmo under, the bar wrapped). Per draw: about ten lookups.
             let mut nav_top = NAV_TOP + strip;
             let width = cx.peek_walk_turtle(walk).size.x;
+            let compact = width < 320.0;
+            let stacked = width < 220.0;
+            let colours = state.view.colours;
+            let key = (colours, p.printer.is_some(), state.view.missing_spool_colours, slice, held, p.play.color, p.finish, width, strip);
+            if self.draw_keys.colours != Some(key) {
+                self.draw_keys.colours = Some(key);
+                measure_colours = true;
+                if let Some(mut chrome) = v.widget(cx, ids!(viewport_chrome)).borrow_mut::<View>() {
+                    chrome.layout.padding.top = strip;
+                }
+                let group = v.view(cx, ids!(colour_modes));
+                for (id, mode, short) in [(ids!(model_colours), fab_plate::ColourMode::Model, "Model"), (ids!(material_colours), fab_plate::ColourMode::Material, "Material")] {
+                    let segment = group.radio_button(cx, id);
+                    segment.set_text(if compact { short } else { mode.label() });
+                    segment.set_active(cx, mode == colours, Animate::No);
+                }
+                if let Some(mut group) = v.widget(cx, ids!(colour_modes)).borrow_mut::<View>() {
+                    group.layout.flow = if stacked { Flow::Down } else { Flow::right() };
+                }
+                let notice = state.colour_notice();
+                let label = v.label(cx, ids!(colour_notice));
+                label.set_visible(cx, notice.is_some());
+                if let Some(text) = notice { label.set_text(cx, &text); }
+            }
             let place = self.row_parts.filter(|_| !mechanics && lead && !held).map(|p| {
                 let row = width - p.inset;
                 let n = self.toggles_shown(cx);
@@ -2096,6 +2147,7 @@ impl Widget for FabStage {
             if let Some(bottom) = under {
                 nav_top = nav_top.max(bottom + NAV_GAP);
             }
+            nav_top = nav_top.max(self.draw_keys.colour_clearance);
             // a list not drawn yet in this pass draws with the change in it
             let nav = v.widget(cx, ids!(primary.nav));
             let moved = nav.borrow_mut::<View>().is_some_and(|mut nav| {
@@ -2412,7 +2464,25 @@ impl Widget for FabStage {
         let parts = self.measure_row(cx);
         if parts.is_some() && parts != self.row_parts {
             self.row_parts = parts;
+            measure_colours = true;
             self.view.redraw(cx);
+        }
+        if measure_colours {
+            let v = &self.view;
+            let gizmo = v.widget(cx, ids!(primary.nav.nav_col.gizmo)).area().rect(cx);
+            let notice = v.widget(cx, ids!(colour_notice));
+            let controls = v.widget(cx, ids!(colour_modes));
+            let mut clearance = 0.0_f64;
+            for widget in [controls, notice].iter().filter(|w| w.visible()) {
+                let rect = widget.area().rect(cx);
+                if rect.pos.x + rect.size.x + NAV_GAP > gizmo.pos.x {
+                    clearance = clearance.max(rect.pos.y + rect.size.y - v.area().rect(cx).pos.y + NAV_GAP);
+                }
+            }
+            if self.draw_keys.colour_clearance != clearance {
+                self.draw_keys.colour_clearance = clearance;
+                self.view.redraw(cx);
+            }
         }
         DrawStep::done()
     }

@@ -603,6 +603,9 @@ pub struct ViewportState {
     pub orbit_style: OrbitStyle,
     /// How parts are lit and drawn: the person's choice, saved on this machine.
     pub shading: Shading,
+    pub colours: fab_plate::ColourMode,
+    /// Used rows missing a spool RGB, updated when the printer mapping changes.
+    pub missing_spool_colours: usize,
     /// The parts' look: the person's choice, kept for the next session.
     pub look: PartLook,
     /// View > Drag Detail: how fine each version under the hand is, for every part.
@@ -648,6 +651,8 @@ impl Default for ViewportState {
             mirror_plane: [0.0, 0.0, 1.0, 0.0],
             orbit_style: OrbitStyle::Turntable,
             shading: Shading::Realtime,
+            colours: Default::default(),
+            missing_spool_colours: 0,
             look: crate::view_prefs::default_look(),
             drag_detail: crate::view_prefs::load_drag_detail(),
             sliced_detail: crate::view_prefs::load_sliced_detail(),
@@ -3974,6 +3979,9 @@ impl AppState {
         if let Some(lighting) = crate::view_prefs::load_board_lighting() {
             self.view.board_lighting = lighting;
         }
+        if let Some(mode) = crate::view_prefs::load_colours() {
+            self.view.colours = mode;
+        }
         if let Some(shading) = crate::view_prefs::load_shading() {
             self.view.shading = shading;
         }
@@ -4012,6 +4020,26 @@ impl AppState {
             PartLook::Field => RenderMode::Field,
             PartLook::Mesh => RenderMode::Mesh,
         }
+    }
+
+    /// The explanation shown under the viewport colour switch and returned by fab.colour_mode.
+    pub fn colour_notice(&self) -> Option<String> {
+        let held = self.print.monitor_holds();
+        let sliced = self.print.play.active || held;
+        if sliced && (held || !self.print.finish) && self.print.play.color != crate::print::ColorBy::Filament {
+            return Some(format!("Colouring by {}, not by colour", self.print.play.color.label().to_lowercase()));
+        }
+        if self.view.colours == fab_plate::ColourMode::Material {
+            if self.print.printer.is_none() {
+                return Some("No printer linked: every colour shows red until one is (pick a virtual printer in the Printer panel)".into());
+            }
+            match self.view.missing_spool_colours {
+                0 => {}
+                1 => return Some("1 colour has no spool colour (red)".into()),
+                n => return Some(format!("{n} colours have no spool colour (red)")),
+            }
+        }
+        None
     }
 
     /// The plate view's render mode.
@@ -4683,6 +4711,12 @@ impl AppState {
                 self.keep_plate_view(id);
                 true
             }
+            SetColourMode(mode) => {
+                if self.view.colours == *mode { return false; }
+                self.view.colours = *mode;
+                crate::view_prefs::save_colours(*mode);
+                true
+            }
             SetShading(shading) => {
                 self.view.shading = *shading;
                 crate::view_prefs::save_shading(*shading);
@@ -5332,6 +5366,7 @@ pub enum ShellAction {
     SetPaneLink { pane: PaneId, link: PaneLink },
     SetPaneMode { pane: PaneId, mode: PaneMode },
     SetShading(Shading),
+    SetColourMode(fab_plate::ColourMode),
     SetPartLook(PartLook),
     SetDragDetail(fab_sdf_tiles::trace::DragDetail),
     SetSlicedDetail(SlicedDetail),

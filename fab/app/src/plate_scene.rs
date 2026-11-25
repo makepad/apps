@@ -43,7 +43,7 @@ fn material(b: &mut DocumentBuilder, name: &str, color: [f32; 4], roughness: f32
     b.add_material(m)
 }
 
-/// A placed part takes its tint, transmission and roughness from a translucent print swatch.
+/// A translucent print swatch gives the placed part its transmission and roughness.
 /// Other colours keep the placement's display colour; inserts keep their fade. A part shown
 /// without printing keeps its own material: the views draw it as a ghost, and Mechanics' closed
 /// box solid in its case.
@@ -54,10 +54,8 @@ fn part_material(b: &mut DocumentBuilder, ev: &Evaluated, i: usize, mut color: [
     }
     let name = ev.part_color(i).unwrap_or("Part");
     if let Some(swatch) = fab_materials::swatch::swatch(name).filter(|s| s.colour.translucency > 0.0) {
-        let [red, green, blue] = swatch.colour.srgb;
-        let tint = makepad_render::srgb_to_linear(makepad_widgets::vec3f(red, green, blue));
         let mut m = PbrMaterial::new(MaterialId::default(), name);
-        m.base_color = [tint.x, tint.y, tint.z, 1.0];
+        m.base_color = color;
         m.transmission = swatch.colour.translucency;
         m.ior = 1.5;
         m.roughness = swatch.roughness.unwrap_or(FILAMENT_ROUGHNESS);

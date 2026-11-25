@@ -2017,6 +2017,66 @@ fn a_patterns_knobs_are_part_controls_that_write_the_script() {
     assert!(!ev.patterns_pending(), "it grew to its steps");
 }
 
+#[test]
+fn plate_colour_modes_preserve_picture_filaments_and_print_keys() {
+    use fab_plate::{ColourMode, UNMAPPED_RGB};
+    let (mut model, mut evaluator) = setup();
+    let picture = crate::picture::Picture {
+        bytes: Arc::new(vec![1]),
+        image: Arc::new(fab_colour::Image { width: 2, height: 1, pixels: vec![[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]] }),
+    };
+    model.pictures = Arc::new([("tile.png".to_string(), Arc::new(picture))].into());
+    let ink = [0.04, 0.25, 0.85];
+    evaluator.mapped = Arc::new(eval::Mapped {
+        inks: [("Red".into(), ink)].into(),
+        tools: [("Red".into(), (1, 0)), ("White".into(), (2, 1))].into(),
+    });
+    let body = r#"let tile = m.picture({image: "tile.png" width: 2mm})
+object(tile)
+"#;
+    let picked_srgb = 0xb01020ff;
+    let colour = |name, rgb| Change::Color {
+        name: String::from(name),
+        set: Some(crate::project::ColorDef { rgb, ..crate::project::ColorDef::new(name) }),
+    };
+    let (_, _, mut ev) = apply(&mut model, &mut evaluator, "tile", vec![
+        colour("Red", Some(picked_srgb)), colour("White", Some(0xffffffff)), sc(Edit::Program { source: src(body) }),
+    ]);
+    let [r, g, b, _] = crate::program::color_linear(picked_srgb);
+    let picked = [r, g, b];
+    let paint = ev.paint[0].as_ref().unwrap().clone();
+    let slot = |name| paint.colors.iter().position(|c| c.color.as_deref() == Some(name)).unwrap();
+    let red = slot("Red");
+    let white = slot("White");
+    assert_eq!(paint.palette()[red], picked);
+    let keys = |ev: &Evaluated| ev.plate.parts.iter().zip(&ev.paint).map(|(part, paint)| {
+        (part.filament, part.nozzle, part.paint.as_ref().map(|p| (p.key, p.states(part.filament))), paint.as_ref().map(|p| p.key()))
+    }).collect::<Vec<_>>();
+    let before = keys(&ev);
+    let part = &ev.plate.parts[0];
+    let own = ev.part_color(0).unwrap();
+    assert_eq!(part.color[..3], eval::design_color(&ev.colors, own));
+    let material_own = ev.mapped.inks.get(own).copied().unwrap_or(UNMAPPED_RGB);
+    ev.set_colour_mode(ColourMode::Material);
+    assert_eq!(ev.plate.parts[0].color[..3], material_own);
+    let material = ev.paint[0].as_ref().unwrap();
+    assert_eq!(material.palette()[red], ink, "mapped spool");
+    assert_eq!(material.palette()[white], UNMAPPED_RGB, "mapped slot without ink");
+    assert_eq!(eval::display_color(&ev.colors, &ev.mapped.inks, ev.colour_mode, "Unassigned"), UNMAPPED_RGB);
+    assert_eq!(keys(&ev), before);
+    assert!(Arc::ptr_eq(&paint.program, &material.program), "same baked filament selections");
+    assert!(Arc::ptr_eq(paint.shown(), material.shown()), "same picture face");
+    assert_eq!(&material.palette()[paint.colors.len()..], &paint.palette()[paint.colors.len()..], "same simulated stack colours");
+    assert_eq!(ev.in_colours(ColourMode::Model).paint[0].as_ref().unwrap().palette(), paint.palette());
+    evaluator.colour_mode = ColourMode::Material;
+    let (_, built) = model.evaluate(&mut evaluator, None).unwrap();
+    assert_eq!(keys(&built), before, "building under either mode picks the same picture filaments");
+    assert_eq!(built.paint[0].as_ref().unwrap().palette(), material.palette());
+    ev.set_colour_view(ColourMode::Material, false);
+    assert_eq!(ev.paint[0].as_ref().unwrap().palette()[red], UNMAPPED_RGB, "a disconnected printer can still have a remembered tray");
+    assert_eq!(ev.mapped.inks["Red"], ink, "disconnecting the display leaves the print inputs intact");
+}
+
 /// A grown pattern's plate prints each colour on the tool the job puts it on. A part built with
 /// the job's tools known while its pattern grows (as the app builds, its views following the
 /// simulation), its steps then set a little past where the simulation stands and the part built

@@ -438,6 +438,8 @@ pub struct App {
     /// before, which the job's new materials refuse).
     #[rust]
     mapping_sent: Option<Arc<fab_model::eval::Mapped>>,
+    #[rust]
+    colour_printer_linked: bool,
     /// The Mechanics workspace's live sim.
     #[rust]
     mech: mechanics::MechSim,
@@ -589,6 +591,10 @@ pub struct App {
     /// The Steps editor's view of the selected part as it was at a step.
     #[rust]
     step_view: StepView,
+    /// Geometry already shown for a construction step or a test print. Recolour its scene on
+    /// the pool without evaluating the step or cutting the pieces again.
+    #[rust]
+    detail_plate: Option<(PlateDetail, Arc<fab_model::eval::Evaluated>)>,
     /// The newest parameter commit's job: its answer (whatever it is: built, unchanged,
     /// refused, superseded) ends the part's "Rebuilding…".
     #[rust]
@@ -924,7 +930,12 @@ impl App {
         changed |= loader::apply(cx, &mut self.loader, &mut self.state, action);
         let previous_workspace = self.state.ui.workspaces.current;
         let sources_before = self.state.model_sources.bits();
+        let old_colours = self.state.view.colours;
         let core_changed = self.state.apply_core(action);
+        if self.state.view.colours != old_colours {
+            if let Some(host) = &mut self.host { host.colour_mode(self.state.view.colours, self.state.print.printer.is_some()); }
+            fab::ui::redraw_now(cx, &self.ui, &[ids!(tab_viewport)]);
+        }
         changed |= core_changed;
         if self.state.model_sources.bits() != sources_before {
             self.model_sources_changed(cx, sources_before);
@@ -3565,6 +3576,13 @@ impl App {
     fn remap(&mut self) {
         let before = self.state.print.settings.materials.clone();
         let mapped = self.printing.refresh_printer(&mut self.state.print, self.plate.as_ref());
+        let linked = self.state.print.printer.is_some();
+        if self.colour_printer_linked != linked {
+            self.colour_printer_linked = linked;
+            if let Some(host) = &mut self.host { host.colour_mode(self.state.view.colours, linked); }
+        }
+        self.state.view.missing_spool_colours = self.state.print.colors.rows.iter()
+            .filter(|r| r.used && r.tray.as_ref().and_then(|t| t.colour).is_none()).count();
         let changed = before != self.state.print.settings.materials;
         if changed {
             if let Some(host) = &mut self.host { host.print_setup(self.printing.check_setup(&self.state.print)); }
@@ -4126,7 +4144,7 @@ impl App {
             let plate = fab_ai::test_view::plate(&ev, &tests, &plan, true);
             let scene = plate_scene::build(&plate, &name);
             log!("fab test print: the view's {} parts in {:.0} ms", plate.plate.parts.len(), t.elapsed().as_secs_f64() * 1e3);
-            Cx::post_action(TestViewMade { gen, plate, scene });
+            Cx::post_action(TestViewMade { gen, plate: Arc::new(plate), scene });
         });
     }
 
@@ -4134,6 +4152,7 @@ impl App {
     /// held them, and the plate's own scene with the elements `kept` (by name) picked again.
     fn restore_whole(&mut self, cx: &mut Cx, kept: Vec<String>) {
         let Some(whole) = self.state.plate.whole.take() else { return };
+        self.detail_plate = None;
         self.plate_revision += 1;
         self.state.plate.parts = Arc::unwrap_or_clone(whole);
         self.state.plate.revision = self.plate_revision;
@@ -4290,10 +4309,38 @@ impl App {
         }
     }
 
+    /// A detail built before a switch can arrive after it. Reuse its geometry and publish it
+    /// through the same generation check as the original step or pieces.
+    fn colour_detail(&self, detail: PlateDetail, shown: &Arc<fab_model::eval::Evaluated>) -> bool {
+        let Some(whole) = self.plate.as_ref().filter(|p| p.content == shown.content) else { return false };
+        let (mode, linked) = (whole.colour_mode, whole.printer_linked);
+        if (shown.colour_mode, shown.printer_linked) == (mode, linked) { return false; }
+        let (whole, mut plate, name) = (whole.clone(), shown.clone(), self.status.name.clone());
+        live_slice::run_shown("fab detail colours", move || {
+            let start = std::time::Instant::now();
+            Arc::make_mut(&mut plate).set_colour_view(mode, linked);
+            match detail {
+                PlateDetail::Test(gen) => {
+                    let scene = plate_scene::build(&plate, &name);
+                    Cx::post_action(TestViewMade { gen, plate, scene });
+                }
+                PlateDetail::Step { gen, part, n, of } => {
+                    let scene = plate_scene::build_step(&plate, &name, part, &whole.render[part]);
+                    Cx::post_action(ghost::StepShown { gen, n, of, plate, scene, mesh_ms: 0.0, scene_ms: start.elapsed().as_secs_f64() * 1000.0 });
+                }
+            }
+        });
+        true
+    }
+
     /// A step's part and scene came from the worker: the newest asked for shows, as the Test
     /// prints view's pieces do, with the whole part again beside it as a ghost.
     fn show_step(&mut self, cx: &mut Cx, made: &ghost::StepShown) {
         let Some(marker) = self.state.steps.marker.filter(|_| made.gen == self.step_view.gen) else { return };
+        let Some(part) = made.plate.plate.parts.iter().position(|p| Some(&p.object) == self.state.steps.part.as_ref()) else { return };
+        let detail = PlateDetail::Step { gen: made.gen, part, n: made.n, of: made.of };
+        if self.colour_detail(detail, &made.plate) { return; }
+        self.detail_plate = Some((detail, made.plate.clone()));
         let started = std::time::Instant::now();
         self.plate_revision += 1;
         let pieces = plate_edit::plate_info(self.program.as_ref().map(|(c, _)| c.as_ref()), &made.plate, self.plate_revision).parts;
@@ -4428,6 +4475,9 @@ impl App {
         if made.gen != self.test_view.gen || self.test_view.asked.is_none() {
             return;
         }
+        let detail = PlateDetail::Test(made.gen);
+        if self.colour_detail(detail, &made.plate) { return; }
+        self.detail_plate = Some((detail, made.plate.clone()));
         self.plate_revision += 1;
         let pieces = plate_edit::plate_info(None, &made.plate, self.plate_revision).parts;
         if self.state.plate.whole.is_none() {
@@ -5616,6 +5666,35 @@ impl MatchEvent for App {
                             live_slice::shape_published();
                         }
                     }
+                    HostAction::Colours(shown) => {
+                        let (ev, scene) = &**shown;
+                        if ev.colour_mode == self.state.view.colours && ev.printer_linked == self.state.print.printer.is_some() && self.plate.as_ref().is_some_and(|p| p.content == ev.content) {
+                            let started = std::time::Instant::now();
+                            let parts = match &mut self.state.plate.whole {
+                                Some(whole) => Arc::make_mut(whole),
+                                None => &mut self.state.plate.parts,
+                            };
+                            for (i, (view, part)) in parts.iter_mut().zip(ev.plate.placed_parts()).enumerate() {
+                                if view.object != part.object { continue; }
+                                view.color = part.color;
+                                if let Some(p) = ev.placed_paint(i) {
+                                    if let Some(palette) = &mut view.paint {
+                                        Arc::make_mut(palette).colors.clone_from(&p.colors);
+                                    }
+                                    if let Some(paint) = &mut view.paint_view { paint.colors = p.palette(); }
+                                }
+                            }
+                            // The Parts panel caches its swatches by the displayed plate's revision.
+                            self.plate_revision += 1;
+                            self.state.plate.revision = self.plate_revision;
+                            self.host_shown(cx, ev, scene);
+                            if let Some((detail, plate)) = &self.detail_plate {
+                                self.colour_detail(*detail, plate);
+                            }
+                            self.ui.redraw(cx);
+                            log!("fab colours: published to the viewport in {:.2} ms", started.elapsed().as_secs_f64() * 1000.0);
+                        }
+                    }
                     HostAction::Shown(shown) => {
                         self.host_shown(cx, &shown.0, &shown.1);
                     }
@@ -6183,7 +6262,9 @@ impl AppMain for App {
                 // under a home of its own).
                 let test_lane = std::env::var_os("MAKEPAD_TEST_LANE").is_some();
                 let own_plates = std::env::var_os("FAB_PLATES").is_some_and(|v| v == "1");
-                self.host = Some(ModelHost::start(cx, (!driven && !test_lane) || own_plates));
+                let mut host = ModelHost::start(cx, (!driven && !test_lane) || own_plates);
+                host.colour_mode(self.state.view.colours, self.state.print.printer.is_some());
+                self.host = Some(host);
                 // a plate still building keeps the remote's `settled` false
                 cx.register_async_load_probe("build", model_host::builds_in_flight);
                 self.state.units = fab::model::Units { source_to_meters: 1.0, precision: 1, ..fab::model::Units::millimeters() };
@@ -6832,6 +6913,47 @@ impl Hand {
     }
 }
 
+/// Apply the optional viewport action before reading the same state the badge shows.
+fn colour_mode_answer<'a>(args: &Value, state_after: impl FnOnce(Option<ShellAction>) -> &'a AppState) -> chat::Answer {
+    use fab_ai::out;
+    let action = match args.get("mode") {
+        Some(value) => match value.as_str().and_then(fab_plate::ColourMode::from_key) {
+            Some(mode) => Some(ShellAction::SetColourMode(mode)),
+            None => return chat::Answer { ok: false, text: "mode must be model or material".into(), images: Vec::new() },
+        },
+        None => None,
+    };
+    let state = state_after(action);
+    let mut fields = vec![("mode", out::s(state.view.colours.key()))];
+    if let Some(notice) = state.colour_notice() {
+        fields.push(("notice", out::s(notice)));
+    }
+    chat::Answer { ok: true, text: out::text(&out::obj(fields)), images: Vec::new() }
+}
+
+#[cfg(test)]
+#[test]
+fn the_colour_mode_tool_sets_and_reads_the_viewport() {
+    let mut state = AppState::default();
+    let call = |state: &mut AppState, args: &str| {
+        let args = makepad_model::json::parse(args.as_bytes()).unwrap();
+        colour_mode_answer(&args, |action| {
+            if let Some(action) = action {
+                state.apply_core(&action);
+            }
+            state
+        })
+    };
+    let revision = state.print.revision;
+    assert!(call(&mut state, "{}").text.contains("model"));
+    let set = call(&mut state, r#"{"mode":"material"}"#);
+    assert!(set.ok && set.text.contains("material") && set.text.contains("No printer linked"), "{}", set.text);
+    assert_eq!(call(&mut state, "{}").text, set.text);
+    assert!(!call(&mut state, r#"{"mode":"other"}"#).ok);
+    assert_eq!(state.view.colours, fab_plate::ColourMode::Material);
+    assert_eq!(state.print.revision, revision, "selecting a display mode changes no print input");
+}
+
 impl ChatHost for App {
     fn chat_dock(&mut self) -> &mut ChatDock {
         &mut self.chat
@@ -6950,6 +7072,18 @@ impl ChatHost for App {
             let id = host.reserve_call_id();
             self.calls.pending.insert(id, tool);
             let answer = self.test_print_answer(cx, &args);
+            self.calls.finish(id, answer);
+            return id;
+        }
+        if tool == "colour_mode" {
+            let id = host.reserve_call_id();
+            self.calls.pending.insert(id, tool);
+            let answer = colour_mode_answer(&args, |action| {
+                if let Some(action) = action {
+                    self.dispatch(cx, &action);
+                }
+                &self.state
+            });
             self.calls.finish(id, answer);
             return id;
         }
@@ -7331,10 +7465,16 @@ struct TestViewOf {
     machine: fab_plate::machine::Machine,
 }
 
+#[derive(Clone, Copy)]
+enum PlateDetail {
+    Test(u64),
+    Step { gen: u64, part: usize, n: usize, of: usize },
+}
+
 /// The pieces asked for, cut and ready to show.
 struct TestViewMade {
     gen: u64,
-    plate: fab_model::eval::Evaluated,
+    plate: Arc<fab_model::eval::Evaluated>,
     scene: Arc<fab::model::Scene>,
 }
 

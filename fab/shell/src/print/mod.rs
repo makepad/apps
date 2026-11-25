@@ -1253,8 +1253,8 @@ pub struct PrintState {
     pub accept_errors: Option<u64>,
     /// The job whose package is being made for the printer (Start print was pressed).
     pub sending: Option<String>,
-    /// Stop was pressed: the confirm row shows.
-    pub confirm_stop: bool,
+    /// The destination whose Stop confirmation is open.
+    pub confirm_stop: Option<ControlDestination>,
     pub print_options: fab_printer_link::PrintOptions,
     /// The print safety check of the shown slice (Ok: what passed; Err: why it is refused).
     /// Start print is offered only after a pass.
@@ -1698,6 +1698,35 @@ impl PrinterChoice {
     }
 }
 
+/// The printer shown when a control was drawn. A configured printer can report in either mode.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ControlDestination {
+    Filament { choice: PrinterChoice, virtual_printer: bool },
+    ResinJob { printer: String, stack: Option<u64>, started: Option<f64> },
+}
+
+impl ControlDestination {
+    pub fn filament(state: &PrintState) -> Option<Self> {
+        let report = state.printer.as_ref()?;
+        (state.links.picked != PrinterChoice::None).then(|| Self::Filament {
+            choice: state.links.picked.clone(), virtual_printer: report.virtual_printer,
+        })
+    }
+
+    pub fn resin(job: &resin::ResinJob) -> Self {
+        Self::ResinJob { printer: job.printer.clone(), stack: job.stack, started: job.started }
+    }
+
+    pub fn matches(&self, state: &PrintState) -> bool {
+        match self {
+            Self::Filament { choice, virtual_printer } => choice != &PrinterChoice::None && choice == &state.links.picked
+                && state.printer.as_ref().is_some_and(|s| s.virtual_printer == *virtual_printer),
+            Self::ResinJob { printer, stack, started } => state.resin_job.as_ref().is_some_and(|j|
+                !j.ended() && &j.printer == printer && &j.stack == stack && &j.started == started),
+        }
+    }
+}
+
 /// Counts shown on the virtual card. Updated on layout changes so drawing never counts trays.
 #[derive(Clone, Copy, Debug)]
 pub struct VirtualControls {
@@ -1778,7 +1807,7 @@ pub enum PrintAction {
     // ---- the linked printer ----
     /// Show (or close) the confirm row of Print / Stop. Nothing is sent.
     AskPrint(bool),
-    AskStop(bool),
+    AskStop(ControlDestination, bool),
     SetPrintOption(PrintOption, bool),
     /// The confirm card's "Print anyway" tick: Start print goes with the shown slice's
     /// printability errors.
@@ -1802,7 +1831,7 @@ pub enum PrintAction {
     /// The job is over and read: its card goes.
     CloseJob,
     /// Pause, resume, stop (confirmed), clear the error, list the storage (the app's).
-    PrinterControl(PrinterControl),
+    PrinterControl(ControlDestination, PrinterControl),
     /// How fast a virtual printer runs its job (the app's: it tells the held link).
     SetVirtualSpeed(fab_printer_link::Speed),
     /// Monitor follows the printer's job (on by default); manual playback turns it off.
@@ -2016,7 +2045,7 @@ fn apply_play(state: &mut PrintState, action: &PrintAction) -> bool {
         PrintAction::CutAtLayer(on) => p.cut = *on,
         PrintAction::ComparePlanar(on) => p.compare_planar = *on,
         PrintAction::AskPrint(on) => {
-            state.confirm_stop = false;
+            state.confirm_stop = None;
             if *on {
                 // Already open: it stays as it is (a tick on the plate check too), back in view.
                 if !state.confirm_print {
@@ -2031,7 +2060,12 @@ fn apply_play(state: &mut PrintState, action: &PrintAction) -> bool {
             }
             state.confirm_print = *on;
         }
-        PrintAction::AskStop(on) => { state.confirm_stop = *on; state.confirm_print = false; }
+        PrintAction::AskStop(dest, true) if dest.matches(state) => {
+            state.confirm_stop = Some(dest.clone());
+            state.confirm_print = false;
+        }
+        PrintAction::AskStop(dest, false) | PrintAction::PrinterControl(dest, PrinterControl::Stop)
+            if state.confirm_stop.as_ref() == Some(dest) => state.confirm_stop = None,
         // a resin printer's tick is for its stack
         PrintAction::AcceptErrors(on) if state.resin.is_some() => {
             let r = state.resin.as_mut().unwrap();
@@ -2080,7 +2114,6 @@ fn apply_play(state: &mut PrintState, action: &PrintAction) -> bool {
         PrintAction::AskStartJob(id) => state.follow.confirm_start = id.clone(),
         PrintAction::StartJob(_) => state.follow.confirm_start = None,
         PrintAction::RemoveJob(_) => {}
-        PrintAction::PrinterControl(PrinterControl::Stop) => state.confirm_stop = false,
         _ => return false,
     }
     state.bump();

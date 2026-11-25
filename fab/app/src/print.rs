@@ -353,6 +353,24 @@ struct KeptSlice {
     last: Option<Arc<Sliced>>,
 }
 
+/// Only the held link publishes `state.printer`; replacing the link clears that snapshot.
+pub(super) fn send_filament_control(
+    state: &PrintState, dest: &ControlDestination, control: PrinterControl, send: impl FnOnce(fab_printer_link::Command),
+) {
+    use fab_printer_link::Command;
+    if !matches!(dest, ControlDestination::Filament { .. }) || !dest.matches(state) {
+        log!("fab: ignored a printer control whose destination changed");
+        return;
+    }
+    send(match control {
+        PrinterControl::Pause => Command::Pause,
+        PrinterControl::Resume => Command::Resume,
+        PrinterControl::Stop => Command::Stop,
+        PrinterControl::ClearError => Command::ClearError,
+        PrinterControl::CheckStorage => Command::CheckStorage,
+    });
+}
+
 impl Default for Printing {
     fn default() -> Self {
         Self {
@@ -1749,16 +1767,11 @@ impl Printing {
                 if let Some(printer) = &self.printer { printer.set_virtual_speed(*speed); }
                 return false;
             }
-            PrintAction::PrinterControl(control) => {
-                use fab_printer_link::Command;
+            PrintAction::PrinterControl(dest, control) => {
                 if let Some(printer) = &self.printer {
-                    printer.send(match control {
-                        PrinterControl::Pause => Command::Pause,
-                        PrinterControl::Resume => Command::Resume,
-                        PrinterControl::Stop => Command::Stop,
-                        PrinterControl::ClearError => Command::ClearError,
-                        PrinterControl::CheckStorage => Command::CheckStorage,
-                    });
+                    send_filament_control(state, dest, *control, |command| printer.send(command));
+                } else {
+                    log!("fab: ignored a printer control without a link");
                 }
                 return false;
             }

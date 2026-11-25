@@ -2,8 +2,9 @@
 use crate::elec_host::{plate_project, CaseBridge, CaseUpdate};
 use fab_elec_circuit::{CheckKind, Violation};
 use fab_elec_core::{Diag, Sel, Severity};
-use fab_elec_host::{Docs, Engine, Mailbox};
+use fab_elec_host::{req_actions::{self, AppFacts}, Docs, Engine, Mailbox};
 use fab_elec_lang::UnitState;
+use fab_elec_req::Status;
 use fab_elec_view::{board::findings::FindingCounts, DesignSnapshot};
 use fab_model::{eval::Evaluator, project};
 use makepad_strict_json::{obj, s, Value};
@@ -62,7 +63,7 @@ fn document_error(docs: &Docs) -> Option<String> {
 
 /// The loader reads the plate once. Freeze its actual board inputs before any CAD script
 /// compiles, then publish the evaluated case using the window's own case bridge.
-fn evaluate(path: &Path) -> Result<Engine, String> {
+fn evaluate(path: &Path) -> Result<(Engine, AppFacts), String> {
     if !project::is_project(path) {
         return Err("expected a .fab.splash project".into());
     }
@@ -96,12 +97,14 @@ fn evaluate(path: &Path) -> Result<Engine, String> {
                 bridge.reply(&inputs, Some(generation), Ok(Arc::new(evaluated)))
                     .ok_or("the case did not accept its evaluated board inputs")?
             }
-            CaseUpdate::Checked { commands, .. } => {
+            CaseUpdate::Checked { run, commands, failed } => {
                 let generation = engine.design().generation;
                 let mail = Mailbox::default();
                 for cmd in commands { mail.push(cmd); }
                 settle(&mut engine, &mail)?;
-                if engine.design().generation == generation { return Ok(engine) }
+                if engine.design().generation == generation {
+                    return Ok((engine, AppFacts { case_run: Some(run), case_failed: failed, ..AppFacts::default() }));
+                }
                 bridge.cover(engine.design().clone()).ok_or("the case did not cover the settled design")?
             }
         };
@@ -141,6 +144,61 @@ struct Output<'a> {
 }
 
 impl Output<'_> {
+    fn req(&mut self, snap: &DesignSnapshot, app: &AppFacts) -> io::Result<u8> {
+        let docs = snap.docs.clone().unwrap_or_default();
+        let shown = req_actions::shown(&docs, &req_actions::app_facts(snap, app)).unwrap_or_default();
+        let report = &shown.report;
+        let (met, total) = report.met_count();
+        let mut message = format!("{met} of {total} met ({} failed, {} unknown, {} waived)", report.fail, report.unknown, report.waived);
+        let (code, status) = if report.notes.iter().any(|diag| diag.severity == Severity::Error) {
+            message.push_str(": invalid requirements document");
+            (2, "error")
+        } else if total == 0 {
+            message.push_str(": no requirements declared");
+            (1, "failed")
+        } else if report.met() {
+            (0, "passed")
+        } else {
+            (1, "failed")
+        };
+
+        let mut rows = Vec::new();
+        for (row, (document, line)) in report.rows.iter().zip(&shown.at) {
+            let reason = match &row.status {
+                Status::Unknown(why) | Status::Waived { reason: why, .. } => why.clone(),
+                Status::Pass | Status::Fail => format!("{}: {} ({})", row.measure, row.value.as_deref().unwrap_or(row.status.word()), row.bound),
+            };
+            if matches!(row.status, Status::Fail | Status::Unknown(_)) {
+                writeln!(self.stderr, "{document}:{line}: {}: {}: {reason}", row.name, row.status.word())?;
+            }
+            if self.json {
+                rows.push(obj(vec![
+                    ("id", s(&row.name)), ("verdict", s(row.status.word())), ("reason", s(reason)),
+                    ("document", s(document.as_ref())), ("line", Value::Int(*line as i64)),
+                ]));
+            }
+        }
+        let mut diagnostics = Vec::new();
+        for (diag, located) in report.notes.iter().zip(&shown.mistakes) {
+            writeln!(self.stderr, "{located}")?;
+            if self.json {
+                let (document, line) = req_actions::located(&docs, &diag.sel);
+                let severity = match diag.severity { Severity::Error => "error", Severity::Warning => "warning", Severity::Info => "info" };
+                diagnostics.push(obj(vec![
+                    ("document", s(document)), ("line", Value::Int(line as i64)),
+                    ("severity", s(severity)), ("message", s(&diag.message)),
+                ]));
+            }
+        }
+        self.stage("req", status, &message, vec![
+            ("met", Value::Int(met as i64)), ("total", Value::Int(total as i64)),
+            ("failed", Value::Int(report.fail as i64)), ("unknown", Value::Int(report.unknown as i64)),
+            ("waived", Value::Int(report.waived as i64)), ("requirements", Value::Arr(rows)),
+            ("diagnostics", Value::Arr(diagnostics)),
+        ])?;
+        Ok(code)
+    }
+
     fn check(&mut self, snap: &DesignSnapshot) -> io::Result<u8> {
         if snap.docs.is_none() {
             self.stage("check", "not_applicable", "not applicable", vec![("findings", Value::Arr(vec![]))])?;
@@ -215,7 +273,7 @@ fn run(args: Vec<OsString>, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
                 out.stage("evaluate", "error", &why, vec![])?;
                 code = 2;
             }
-            Ok(engine) => {
+            Ok((engine, app)) => {
                 let snap = engine.snapshot();
                 let units = snap.design.units.len();
                 let noun = if units == 1 { "unit" } else { "units" };
@@ -223,14 +281,15 @@ fn run(args: Vec<OsString>, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
                 if check {
                     code = out.check(&snap)?;
                 }
+                if req {
+                    code = code.max(out.req(&snap, &app)?);
+                }
             }
         }
     }
-    for (asked, stage) in [(req, "req"), (export, "export")] {
-        if asked {
-            out.stage(stage, "error", &format!("--{stage} not built yet"), vec![])?;
-            code = 2;
-        }
+    if export {
+        out.stage("export", "error", "--export not built yet", vec![])?;
+        code = 2;
     }
     let path = project.as_deref().map(|p| p.to_string_lossy());
     let commit = fab_commit();
@@ -282,8 +341,15 @@ mod tests {
         let mut args = vec![path.as_os_str().to_owned()];
         args.extend(flags.iter().map(OsString::from));
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let dir = path.parent().unwrap();
+        let before = contents(dir);
         let code = run(args, &mut stdout, &mut stderr).unwrap();
+        assert_eq!(contents(dir), before, "{flags:?} must only read the project");
         (code, String::from_utf8(stdout).unwrap(), String::from_utf8(stderr).unwrap())
+    }
+
+    fn json_lines(stdout: &str) -> Vec<Value> {
+        stdout.lines().map(|line| makepad_strict_json::parse(line.as_bytes()).unwrap()).collect()
     }
 
     #[test]
@@ -301,13 +367,29 @@ mod tests {
         let (code, stdout, _) = command(&path, &["--check"]);
         assert_eq!(code, 0, "{stdout}");
         assert!(stdout.lines().any(|l| l == "check: not applicable"));
+        let (code, stdout, stderr) = command(&path, &["--req"]);
+        assert_eq!(code, 1);
+        assert!(stdout.contains("no requirements declared") && stderr.contains("no requirements declared"));
 
         let docs = project::elec_dir(&path);
         fs::create_dir(&docs).unwrap();
+        let requirements = docs.join("ledctl.req.splash");
+        let needs_slice = "require(\"print budget\", print.filament, {max: 40g})\n";
+        fs::write(&requirements, format!("{needs_slice}propose_waiver(\"print budget\", \"prototype\")\n")).unwrap();
+        let (code, stdout, stderr) = command(&path, &["--req"]);
+        assert_eq!(code, 1, "{stdout} {stderr}");
+        assert!(stdout.lines().any(|l| l == "req: 0 of 1 met (0 failed, 1 unknown, 0 waived)"));
+        assert!(stderr.contains("ledctl.req.splash:1: print budget: unknown: not sliced yet"));
+        fs::write(&requirements, format!("{needs_slice}waive(\"print budget\", \"prototype\")\n")).unwrap();
+        let (code, stdout, stderr) = command(&path, &["--req"]);
+        assert_eq!(code, 0, "{stdout} {stderr}");
+        assert!(stdout.lines().any(|l| l == "req: 1 of 1 met (0 failed, 0 unknown, 1 waived)"));
+        assert!(stderr.is_empty());
+
         for doc in fab_elec_fixtures::docs("ledctl").unwrap().docs() {
             fs::write(docs.join(&doc.name), &*doc.text).unwrap();
         }
-        fs::write(docs.join("ledctl.req.splash"), fab_elec_fixtures::LEDCTL_REQ).unwrap();
+        fs::write(&requirements, fab_elec_fixtures::LEDCTL_REQ).unwrap();
         let before = contents(&scratch.0);
         let (code, stdout, stderr) = command(&path, &[]);
         assert_eq!(code, 0, "{stdout} {stderr}");
@@ -320,12 +402,12 @@ mod tests {
         assert!(stdout.lines().last().unwrap().contains(&words));
         assert!(stderr.is_empty());
 
-        let (code, stdout, stderr) = command(&path, &["--check", "--json"]);
+        let (code, stdout, stderr) = command(&path, &["--check", "--req", "--json"]);
         assert_eq!(code, 1, "{stdout} {stderr}");
-        let rows: Vec<_> = stdout.lines().map(|l| makepad_strict_json::parse(l.as_bytes()).unwrap()).collect();
+        let rows = json_lines(&stdout);
         assert_eq!(rows.iter().map(|r| r.get("stage").and_then(Value::as_str)).collect::<Vec<_>>(),
-            [Some("evaluate"), Some("check"), Some("summary")]);
-        let summary = &rows[2];
+            [Some("evaluate"), Some("check"), Some("req"), Some("summary")]);
+        let summary = &rows[3];
         assert_eq!(summary.get("project").and_then(Value::as_str), path.to_str());
         assert_eq!(summary.get("commit"), Some(&commit.sha.map_or(Value::Null, s)));
         assert_eq!(summary.get("exit_code").and_then(Value::as_i64), Some(1));
@@ -342,17 +424,64 @@ mod tests {
         assert_eq!(count("errors") as usize, snap.violations.value.iter().filter(|v| v.severity == Severity::Error).count());
         assert_eq!(count("unconnected") as usize, snap.violations.value.iter().filter(|v| v.kind == CheckKind::Unconnected).count());
         assert!(count("unconnected") > 0 && stderr.contains("unconnected"));
-        let (code, _, stderr) = command(&path, &["--check", "--req", "--export", "out"]);
+
+        let (engine, app) = evaluate(&path).unwrap();
+        let settled = engine.snapshot();
+        let facts = req_actions::app_facts(&settled, &app);
+        let (fixture, errors) = fab_elec_req::read(fab_elec_core::DocId(0), fab_elec_fixtures::LEDCTL_REQ);
+        assert!(errors.is_empty());
+        let judge = fab_elec_req::judge(&[fixture], &facts);
+        let (met, total) = judge.met_count();
+        let req = &rows[2];
+        for (key, n) in [("met", met), ("total", total), ("failed", judge.fail), ("unknown", judge.unknown), ("waived", judge.waived)] {
+            assert_eq!(req.get(key).and_then(Value::as_u64), Some(n as u64), "{key}");
+        }
+        let records = req.get("requirements").and_then(Value::as_arr).unwrap();
+        assert_eq!(records.len(), total);
+        for (record, row) in records.iter().zip(&judge.rows) {
+            assert_eq!(record.get("id"), Some(&s(&row.name)));
+            assert_eq!(record.get("verdict"), Some(&s(row.status.word())));
+            assert_eq!(record.get("document"), Some(&s("ledctl.req.splash")));
+            let line = fab_elec_fixtures::LEDCTL_REQ.lines().position(|l| l.starts_with(&format!("require(\"{}\"", row.name))).unwrap() + 1;
+            assert_eq!(record.get("line").and_then(Value::as_u64), Some(line as u64));
+            let reason = record.get("reason").and_then(Value::as_str).unwrap();
+            match &row.status {
+                Status::Unknown(why) | Status::Waived { reason: why, .. } => assert_eq!(reason, why),
+                Status::Pass | Status::Fail => assert!(reason.contains(row.value.as_deref().unwrap()) && reason.contains(&row.bound)),
+            }
+            if matches!(row.status, Status::Fail | Status::Unknown(_)) {
+                assert!(stderr.contains(&format!("ledctl.req.splash:{line}: {}: {}: {reason}", row.name, row.status.word())));
+            }
+        }
+        assert!(stderr.contains("ledctl.req.splash:5: fully routed: fail:") && stderr.contains("ledctl.req.splash:7: DRC clean: fail:"));
+        assert!(stderr.contains("not checked yet: run Check bench on bringup") && stderr.contains("not sliced yet: slice the plate"));
+        let (code, stdout, stderr) = command(&path, &["--req", "--export", "out"]);
         assert_eq!(code, 2);
-        assert!(stderr.contains("--req not built yet") && stderr.contains("--export not built yet"));
+        assert!(stdout.lines().any(|l| l == format!("req: {met} of {total} met ({} failed, {} unknown, {} waived)", judge.fail, judge.unknown, judge.waived)));
+        assert!(stderr.contains("--export not built yet"));
         assert_eq!(contents(&scratch.0), before);
+
+        let bad_req = docs.join("broken.req.splash");
+        fs::write(&bad_req, "// Malformed second document beside the complete fixture.\nrequire(\"broken\", ]").unwrap();
+        let (code, stdout, stderr) = command(&path, &["--check", "--req", "--json"]);
+        assert_eq!(code, 2, "{stdout} {stderr}");
+        let stages = json_lines(&stdout);
+        assert_eq!(stages[1].get("status"), Some(&s("failed")));
+        assert_eq!(stages[2].get("status"), Some(&s("error")));
+        assert_eq!(stages[3].get("exit_code"), Some(&Value::Int(2)));
+        let diag = &stages[2].get("diagnostics").and_then(Value::as_arr).unwrap()[0];
+        assert_eq!(diag.get("document"), Some(&s("broken.req.splash")));
+        assert_eq!(diag.get("line"), Some(&Value::Int(2)));
+        let why = diag.get("message").and_then(Value::as_str).unwrap();
+        assert!(why.starts_with("syntax:") && stderr.contains(&format!("broken.req.splash:2: {why}")));
+        fs::remove_file(bad_req).unwrap();
 
         fs::write(docs.join("broken.ckt.splash"), "circuit(\n").unwrap();
         let mixed = contents(&scratch.0);
         let (code, stdout, stderr) = command(&path, &["--check", "--json"]);
         assert_eq!(code, 2);
         assert!(stderr.contains("unit broken did not evaluate"), "{stderr}");
-        let stages: Vec<_> = stdout.lines().map(|l| makepad_strict_json::parse(l.as_bytes()).unwrap()).collect();
+        let stages = json_lines(&stdout);
         assert_eq!(stages.len(), 2);
         assert_eq!(stages[0].get("status").and_then(Value::as_str), Some("error"));
         assert_eq!(contents(&scratch.0), mixed);
@@ -375,10 +504,11 @@ mod tests {
         fs::write(&path, "use mod.fab.*\nscript(\"case.cad.splash\", name: \"case\")\nplace(\"case\")\n").unwrap();
         fs::write(scratch.0.join("case.cad.splash"), "use mod.model.*\nuse mod.fab.*\nlet shell = enclosure(board(\"panel5\"), {})\nobject(shell.base, name: \"Base\")\n").unwrap();
         let cased = contents(&scratch.0);
-        let engine = evaluate(&path).unwrap();
+        let (engine, app) = evaluate(&path).unwrap();
         let snap = engine.snapshot();
         assert_eq!(snap.design.units[0].name, "panel5");
         assert!(snap.cases.iter().any(|case| case.cased && case.unit == snap.design.units[0].id));
+        assert!(req_actions::app_facts(&snap, &app).cases.iter().any(|case| case.unit == "panel5" && case.has_case && case.current));
         assert!(fab_elec_host::edit_actions::checks_current(&snap) && snap.awaiting.is_empty());
         assert_eq!(contents(&scratch.0), cased);
     }

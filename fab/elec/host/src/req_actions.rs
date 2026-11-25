@@ -522,7 +522,7 @@ pub fn check_text(doc: DocId, name: &str, before: &str, after: &str, ai: bool) -
 }
 
 /// The document and 1-based line a selection names, by its first source site.
-fn located<'a>(docs: &'a DocsView, sel: &[Sel]) -> (&'a str, usize) {
+pub fn located<'a>(docs: &'a DocsView, sel: &[Sel]) -> (&'a str, usize) {
     sel.iter().find_map(|sel| match sel {
         Sel::Source { doc, start, .. } => docs.texts.iter().find(|text| text.doc == *doc).map(|text| (text.name.as_str(), line_of(&text.text, *start as usize))),
         _ => None,

@@ -235,6 +235,49 @@ impl Spot {
     }
 }
 
+/// A port's case geometry in its component's footprint frame. The keepout's height band
+/// is measured outward from its surface. In this frame, top is the component's own side.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PortRoom {
+    pub comp: CompId,
+    pub room: Option<PolySet>,
+    pub keepout: Option<(PolySet, (Nm, Nm), Side)>,
+}
+
+impl PortRoom {
+    /// Place the room and keepout in board coordinates at a candidate component pose.
+    pub fn placed(&self, at: P, rot: Angle, side: Side) -> Self {
+        self.map_areas(side, |area| {
+            let mirrored;
+            let area = if side == Side::Bottom {
+                mirrored = area.mirrored_x(0);
+                &mirrored
+            } else {
+                area
+            };
+            area.rotated_about(P::ZERO, rot).translated(at)
+        })
+    }
+
+    /// Bring board-frame records back into the footprint frame of the evaluated pose.
+    pub fn in_part_frame(&self, at: P, rot: Angle, side: Side) -> Self {
+        self.map_areas(side, |area| {
+            let local = area.translated(at.neg()).rotated_about(P::ZERO, rot.neg());
+            if side == Side::Bottom { local.mirrored_x(0) } else { local }
+        })
+    }
+
+    fn map_areas(&self, side: Side, map: impl Fn(&PolySet) -> PolySet) -> Self {
+        Self {
+            comp: self.comp,
+            room: self.room.as_ref().map(&map),
+            keepout: self.keepout.as_ref().map(|(area, band, surface)| {
+                (map(area), *band, if side == Side::Bottom { surface.flipped() } else { *surface })
+            }),
+        }
+    }
+}
+
 /// The parts a circuit fixes to a spot, in intent order, a later intent for a part over an earlier
 /// one. A spot names one part: the language refuses one on a block, and a block target here gives
 /// none.
@@ -932,4 +975,17 @@ impl Board {
         self.next_item += 1;
         id
     }
+}
+
+#[test]
+fn a_bottom_port_room_mirrors_before_turning_and_keeps_its_outward_band() {
+    let area = PolySet::from_ring_nonzero(vec![P::mm(1.0, 2.0), P::mm(4.0, 2.0), P::mm(1.0, 6.0)]);
+    let band = (fab_elec_core::mm(0.5), fab_elec_core::mm(2.0));
+    let local = PortRoom { comp: CompId(2), room: Some(area.clone()), keepout: Some((area, band, Side::Top)) };
+    let at = P::mm(10.0, 20.0);
+    let placed = local.placed(at, Angle::QUARTER, Side::Bottom);
+    let expected = PolySet::from_ring_nonzero(vec![P::mm(8.0, 19.0), P::mm(8.0, 16.0), P::mm(4.0, 19.0)]);
+    assert_eq!(placed.room, Some(expected.clone()));
+    assert_eq!(placed.keepout, Some((expected, band, Side::Bottom)));
+    assert_eq!(placed.in_part_frame(at, Angle::QUARTER, Side::Bottom), local);
 }

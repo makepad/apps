@@ -1,6 +1,6 @@
 //! The only input to the engine strand; a lock covers only an inbox operation, never engine work.
 
-use fab_elec_board::{Factories, Item, RuleMatrix, ZoneFill};
+use fab_elec_board::{Factories, Item, PortRoom, RuleMatrix, ZoneFill};
 use fab_elec_circuit::{Circuit, Violation};
 use crate::EvalDone;
 use fab_elec_core::{BoardId, ContentHash, DocId, ItemId, NetId, Sel};
@@ -76,7 +76,8 @@ pub enum Cmd {
     /// removed, so an empty list clears them all. Not logged and not an undo step, and an
     /// unchanged set changes nothing (no board generation). Cost: one `Design` copy (O(units)
     /// `Arc`s) and O(keepouts) to find the held sets, plus `Design::set_derived` per set.
-    CaseKeepouts { unit: BoardId, sets: Vec<(String, Vec<Item>)> },
+    /// `rooms` replaces the port geometry held for the board `generation` the case evaluated.
+    CaseKeepouts { unit: BoardId, generation: u64, sets: Vec<(String, Vec<Item>)>, rooms: Vec<PortRoom> },
 }
 
 /// A whole-document or asset change supplied by another writer.

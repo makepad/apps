@@ -1,6 +1,6 @@
 //! Document-backed evaluation, adoption and history ordering without a scheduler or clock.
 
-use fab_elec_board::{Board, BoardKeepout, BoardOp, Factories, Item, Origin};
+use fab_elec_board::{Board, BoardKeepout, BoardOp, Factories, Item, Origin, PortRoom};
 use fab_elec_circuit::{CircuitOp, End, QtyUnit, Quantity, Value};
 use fab_elec_core::{mm, Angle, BBox, BoardId, Canon, CompRef, Diag, DocId, FeatureRef, ItemId, LayerId, LayerSet, PolySet, Sel, Side, P};
 use fab_elec_design::{AssetBytes, BenchOp, By, Design, DesignOp, EntryKind, FileOp, PartRef, Place, ProbeOf, Resolved, TextEdit};
@@ -886,23 +886,38 @@ fn a_case_keepout_is_derived_kept_through_a_relowering_and_goes_with_the_case() 
     let held = |engine: &Engine| board(engine).keepouts.iter()
         .filter(|k| matches!(&k.origin, Origin::Derived { from: FeatureRef::Panel(from) } if from.starts_with(CASE_KEEPOUT)))
         .cloned().collect::<Vec<_>>();
-    let publish = |x: Option<f64>| Cmd::CaseKeepouts { unit, sets: x.map(|x| (name.to_string(), vec![block(x)])).into_iter().collect() };
+    let comp = board(&engine).placed[0].comp;
+    let port = |width| PortRoom {
+        comp, room: Some(PolySet::rect(BBox::new(P::ZERO, P::mm(width, 2.0)))), keepout: None,
+    };
+    let publish = |generation, x: Option<f64>, rooms| Cmd::CaseKeepouts {
+        unit, generation, sets: x.map(|x| (name.to_string(), vec![block(x)])).into_iter().collect(), rooms,
+    };
 
-    mailbox.push(publish(Some(10.0)));
+    let evaluated = board(&engine).generation;
+    assert!(engine.case_rooms(unit).is_none());
+    mailbox.push(publish(evaluated, Some(10.0), vec![port(1.0)]));
     let first = step(&mut engine, &mailbox);
     assert!(first.rejected.is_empty() && first.evals.is_empty(), "a case publication applies without an evaluation");
+    assert_eq!(engine.case_rooms(unit), Some((evaluated, [port(1.0)].as_slice())), "the room belongs to the generation the case read");
     let [kept] = held(&engine).try_into().expect("the board holds one case keepout");
     assert_eq!(kept.origin, Origin::Derived { from: FeatureRef::Panel(format!("{CASE_KEEPOUT}{name}")) }, "it is derived from the case's record");
     assert!(engine.log().entries.is_empty(), "a case publication is not an undo step");
     assert_eq!(texts(&engine), loaded, "a case keepout is written to no document");
     let generation = board(&engine).generation;
     let design = engine.design().clone();
-    mailbox.push(publish(Some(10.0)));
+    mailbox.push(publish(evaluated, Some(10.0), vec![port(1.0)]));
     step(&mut engine, &mailbox);
     assert_eq!(board(&engine).generation, generation, "the same publication again leaves the board generation");
     assert!(Arc::ptr_eq(engine.design(), &design), "and the committed design as it was");
 
-    mailbox.push(publish(Some(12.0)));
+    mailbox.push(publish(generation, Some(10.0), vec![port(2.0)]));
+    step(&mut engine, &mailbox);
+    assert_eq!(engine.case_rooms(unit), Some((generation, [port(2.0)].as_slice())), "the new publication replaces the room");
+    assert_eq!(board(&engine).generation, generation, "a room-only change leaves the board generation alone");
+    assert!(Arc::ptr_eq(engine.design(), &design) && engine.log().entries.is_empty(), "only the held rooms changed");
+
+    mailbox.push(publish(generation, Some(12.0), vec![port(2.0)]));
     step(&mut engine, &mailbox);
     let [moved] = held(&engine).try_into().expect("the board still holds one case keepout");
     assert_eq!(moved.id, kept.id, "a moved block replaces its keepout in place");
@@ -922,9 +937,11 @@ fn a_case_keepout_is_derived_kept_through_a_relowering_and_goes_with_the_case() 
     let [relowered] = held(&engine).try_into().expect("the re-lowered board keeps the case keepout");
     assert_eq!((relowered.area, relowered.z, relowered.origin), (moved.area, moved.z, moved.origin), "as it was");
 
-    mailbox.push(publish(None));
+    let evaluated = board(&engine).generation;
+    mailbox.push(publish(evaluated, None, Vec::new()));
     step(&mut engine, &mailbox);
     assert!(held(&engine).is_empty(), "a publication without the block (the case gone) removes its keepout");
+    assert_eq!(engine.case_rooms(unit), Some((evaluated, [].as_slice())), "an empty publication clears the port rooms");
     assert_eq!(engine.log().entries.len(), 1, "only the rename is in the history");
 }
 

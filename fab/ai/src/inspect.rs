@@ -571,7 +571,7 @@ pub(crate) fn edge_near(b: &fab_model::eval::ExactBody, [a, c]: [&str; 2], e: &m
 
 /// `m.edge(a, c)` with its options: the point `near` it, the chain.
 pub(crate) fn edge_text(a: &str, c: &str, near: Option<[f64; 3]>, chain: bool) -> String {
-    let near = near.map(|at| format!("near: [{:.2}mm {:.2}mm {:.2}mm]", at[0], at[1], at[2]));
+    let near = near.map(|at| format!("near: {}", makepad_script::syntax::write::list(at.map(|v| format!("{v:.2}mm")))));
     let options: Vec<String> = near.into_iter().chain(chain.then(|| "chain: true".to_string())).collect();
     if options.is_empty() { format!("m.edge({a}, {c})") } else { format!("m.edge({a}, {c}, {{{}}})", options.join(" ")) }
 }
@@ -598,7 +598,7 @@ pub(crate) fn face_named<'b>(b: &'b fab_model::eval::ExactBody, face: u32, text:
 /// (`m.edge(a, b)`, with `near:` where the two faces meet in several pieces).
 pub fn exact_edges(b: &fab_model::eval::ExactBody) -> S {
     let sharp: Vec<_> = b.edges.iter().filter(|e| !e.smooth).collect();
-    let pairs: Vec<Option<String>> = sharp.iter().map(|e| edge_pair(b, e).map(|pair| pair.join(", "))).collect();
+    let pairs: Vec<_> = sharp.iter().map(|e| edge_pair(b, e)).collect();
     arr(sharp.iter().zip(&pairs).take(64).map(|(e, pair)| {
         let mut f = vec![("id", int(e.id)), ("kind", name(e.kind)), ("convex", flag(e.convex)), ("at", v3(dvec3(e.at[0], e.at[1], e.at[2]))), ("length", r(e.size))];
         if let Some(radius) = e.radius {
@@ -607,9 +607,9 @@ pub fn exact_edges(b: &fab_model::eval::ExactBody) -> S {
         if !e.faces.is_empty() {
             f.push(("faces", arr(e.faces.iter().map(|&i| int(i)))));
         }
-        if let Some(pair) = pair {
-            let near = if pairs.iter().filter(|p| p.as_ref() == Some(pair)).count() > 1 { format!(", {{near: [{:.2}mm {:.2}mm {:.2}mm]}}", e.at[0], e.at[1], e.at[2]) } else { String::new() };
-            f.push(("edge", s(&format!("m.edge({pair}{near})"))));
+        if let Some([a, c]) = pair {
+            let shared = pairs.iter().filter(|p| *p == pair).nth(1).is_some();
+            f.push(("edge", s(edge_text(a, c, shared.then_some(e.at), false))));
         }
         obj(f)
     }))

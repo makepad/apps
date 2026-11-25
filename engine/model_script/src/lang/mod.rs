@@ -674,6 +674,25 @@ impl Program {
     }
 }
 
+thread_local! {
+    /// [`work_done`]'s counts on this thread.
+    static WORK: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// How many program evaluations and syntax parses of a program's names this thread has run so
+/// far. A test reads it before and after a path to check how much work the path does by count,
+/// not by timing.
+pub fn work_done() -> (u64, u64) {
+    WORK.with(|w| w.get())
+}
+
+fn count_work(evaluations: u64, parses: u64) {
+    WORK.with(|w| {
+        let (e, p) = w.get();
+        w.set((e + evaluations, p + parses));
+    });
+}
+
 /// A program's creation sites, from its syntax alone.
 pub fn names_of(source: &str) -> Result<Arc<Names>, Vec<Diag>> {
     names::parse(source).map(Arc::new).map_err(|e| {
@@ -707,6 +726,7 @@ impl Options<'_> {
             Some(names) => names,
             None => names_of(source)?,
         };
+        count_work(1, 0);
         let ev = vm::evaluate(source, self, imports)?;
         lower_program(ev, self, names, skip).map_err(EvalError::Document)
     }

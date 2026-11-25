@@ -897,24 +897,23 @@ fn a_drag_in_nested_blends_compiles_once_a_frame() {
     let parts = params::model(&c, &ev);
     let key = parts.iter().flat_map(|pp| pp.params.iter()).map(|q| q.key.as_str()).find(|k| k.ends_with("b0.points.6")).expect("the first cage's points are params").to_string();
     let s = &c.instances[0].script;
-    let time = |run: &dyn Fn()| {
-        let t = std::time::Instant::now();
+    // Work counted on this thread (evaluations, name parses), never timed.
+    let count = |run: &dyn Fn()| {
+        let before = makepad_model_script::lang::work_done();
         run();
-        t.elapsed().as_secs_f64()
+        let after = makepad_model_script::lang::work_done();
+        (after.0 - before.0, after.1 - before.1)
     };
-    // the best of five, taken in turns so that other work on the machine weighs on both alike
-    let (mut drag, mut compile) = (f64::INFINITY, f64::INFINITY);
-    for _ in 0..5 {
-        drag = drag.min(time(&|| {
-            let live = params::with_value(&c, &parts, &key, &PValue::Point(vec![4.0, 9.0, 4.0])).unwrap();
-            assert!(live.source().contains("[4mm 9mm 4mm]"));
-        }));
-        compile = compile.min(time(&|| {
-            program::compile(&s.file, s.source(), &s.assets, &s.facets, &s.pictures, &s.context, &|_| None).unwrap();
-        }));
-    }
-    eprintln!("drag in 12 nested blends: {:.1} ms a frame, one compile {:.1} ms", drag * 1e3, compile * 1e3);
-    assert!(drag < 1.5 * compile, "a drag frame took {:.1} ms, a compile {:.1} ms: the drag compiles twice", drag * 1e3, compile * 1e3);
+    let drag = count(&|| {
+        let live = params::with_value(&c, &parts, &key, &PValue::Point(vec![4.0, 9.0, 4.0])).unwrap();
+        assert!(live.source().contains("[4mm 9mm 4mm]"));
+    });
+    let compile = count(&|| {
+        program::compile(&s.file, s.source(), &s.assets, &s.facets, &s.pictures, &s.context, &|_| None).unwrap();
+    });
+    assert_eq!(compile.0, 1, "one compile evaluates the program once: {compile:?}");
+    assert_eq!(drag.0, 1, "a drag frame in 12 nested blends evaluates the program once, not once per blend or twice: {drag:?}");
+    assert!(drag.1 <= compile.1, "a drag frame parses the source no more often than a compile does: drag {drag:?}, compile {compile:?}");
 }
 
 #[test]

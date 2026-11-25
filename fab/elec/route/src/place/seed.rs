@@ -54,6 +54,7 @@
 //! cells under it); the rounds are few, since each must lower an integer overflow.
 
 use super::cluster::{clusters, identical_instances, Clusters, Instance, Pull};
+use crate::progress::{CompareStep, JobPhase, Progress};
 use crate::worker::Spawn;
 use super::congest::{congestion, default_cell, pitch, CongestionMap};
 use super::free::Free;
@@ -274,6 +275,9 @@ pub struct SeedRound<'a> {
 pub trait SeedWatch {
     /// Poll cancellation while comparing layouts, before offering either one.
     fn cancelled(&self) -> bool { false }
+    /// The two pool workers can publish phases and poll this shared cancellation flag.
+    /// Watches with private cancellation state keep the comparison on the caller.
+    fn comparison_progress(&self) -> Option<Arc<Progress>> { None }
     /// The first seeding, each demand round kept and each conform group kept. False ends the seed
     /// at these poses.
     fn kept(&mut self, round: &SeedRound) -> bool;
@@ -283,6 +287,7 @@ pub trait SeedWatch {
 }
 
 impl<F: FnMut(&SeedRound) -> bool> SeedWatch for F {
+    fn comparison_progress(&self) -> Option<Arc<Progress>> { Some(Arc::new(Progress::new())) }
     fn kept(&mut self, round: &SeedRound) -> bool { self(round) }
 }
 
@@ -293,20 +298,33 @@ enum SeedEvent {
     Matching(usize, usize, BlockId),
 }
 
+struct Recorded {
+    report: SeedReport,
+    poses: Vec<Pose>,
+    over: i64,
+    events: Vec<SeedEvent>,
+}
+
 struct Recording<'a> {
-    watch: &'a dyn SeedWatch,
+    progress: &'a Progress,
+    cancelled: &'a dyn Fn() -> bool,
+    seated: bool,
+    matching: bool,
     events: Vec<SeedEvent>,
 }
 
 impl SeedWatch for Recording<'_> {
     fn kept(&mut self, s: &SeedRound) -> bool {
-        if self.watch.cancelled() { return false }
+        if !self.matching { self.progress.comparing(self.seated, CompareStep::Round(s.round as u32 + 1)); }
+        if (self.cancelled)() { return false }
         self.events.push(SeedEvent::Kept { round: s.round, poses: s.poses.to_vec(), unplaced: s.unplaced.to_vec(), overflow: s.overflow });
         true
     }
 
     fn matching(&mut self, group: usize, of: usize, first: BlockId) -> bool {
-        if self.watch.cancelled() { return false }
+        self.matching = true;
+        self.progress.comparing(self.seated, CompareStep::Group(group as u32));
+        if (self.cancelled)() { return false }
         self.events.push(SeedEvent::Matching(group, of, first));
         true
     }
@@ -354,7 +372,8 @@ pub fn seed(board: &Board, circuit: &Circuit, problem: &PlaceProblem, poses: &mu
 /// and of each conform group as it starts. With proposed seats these events come from the
 /// winning pipeline. Cancellation during comparison leaves the input poses and offers nothing.
 /// Returning false during an offer stops at those poses. A pool shares the exemplar trials
-/// with the calling worker; without one, the caller runs the copies in order.
+/// with the calling worker. A watch with shared progress also lets a free worker claim the
+/// second pipeline. Without help the caller runs seated then plain and tries copies in order.
 pub fn seed_watched(
     board: &Board, circuit: &Circuit, problem: &PlaceProblem, poses: &mut [Pose], opts: &SeedOpts,
     watch: &mut dyn SeedWatch, pool: Option<&Arc<dyn Spawn>>,
@@ -390,51 +409,25 @@ pub fn seed_watched(
         Some((comp, (edge, rot)))
     }).collect();
     let intents = Intents { stays, sides, edges };
-    // Parts retried for room precede even the held groups' mates in the packed pass.
-    let run = |map: Option<&CongestionMap>, halos: &BTreeMap<ItemId, Nm>, bodies: &Bodies, priority: &[usize], seats: &BTreeMap<usize, Pose>| {
-        let mut retry = Vec::new();
-        let mut best: Option<(SeedReport, Vec<Pose>)> = None;
-        loop {
-            let first: Vec<_> = retry.iter().chain(priority).copied().collect();
-            let mut trial = start_poses.clone();
-            let report = pass(board, problem, &found, &intents, seats, bodies, &first, &mut trial, opts.grid, halos, map, &opts.rooms);
-            let new: Vec<usize> = report.unplaced.iter().copied().filter(|u| !retry.contains(u)).collect();
-            let done = report.unplaced.is_empty() || new.is_empty();
-            if best.as_ref().is_none_or(|(b, _)| report.unplaced.len() < b.unplaced.len()) {
-                best = Some((report, trial));
-            }
-            if done { break }
-            retry.extend(new);
-        }
-        best.expect("one pass ran")
-    };
+    let pass = SeedPass { board, circuit, problem, opts, found: &found, intents: &intents, start: &start_poses, pool };
     let none = Bodies::new();
     let plain = BTreeMap::new();
+    let mut group_count = 0;
     let mut bodies = Bodies::new();
     let mut seats = BTreeMap::new();
     let mut seat_rows = BTreeMap::new();
     let mut held_groups = BTreeMap::new();
     let mut seat_search = None;
     let layout = (!opts.halos.is_empty() || opts.demand).then(|| GroupLayout::new(board, circuit, problem, &intents, &start_poses));
-    // A decoupling capacitor keeps the packed offset from its IC, on each run.
-    let packed_bodies = |packed: &[Pose], layout: &GroupLayout| {
-        let mut bodies = Bodies::new();
-        for &(cap, ic) in &found.decoupling {
-            let (Some(&c), Some(&i)) = (layout.movable.get(&cap), layout.movable.get(&ic)) else { continue };
-            let (pc, pi) = (packed[c], packed[i]);
-            if pc.side != pi.side || intents.stays.contains(&ic) { continue }
-            bodies.entry(i).or_default().push((c, pc.at.sub(pi.at).rotated(pi.rot.neg()), pc.rot.sub(pi.rot)));
-        }
-        bodies
-    };
     if let Some(layout) = &layout {
         let groups = identical_instances(board, circuit);
+        group_count = groups.len() as u32;
         let held: Vec<_> = groups.iter().filter_map(|copies| {
             let (GroupAnchor::Held(frames), mates) = layout.anchor(copies, problem, &start_poses).ok()? else { return None };
             Some((copies, HeldMates { frames, mates }))
         }).collect();
         let priority: Vec<_> = held.iter().flat_map(|(_, group)| group.mates.iter().flatten().copied()).collect();
-        let (packed_report, packed) = run(None, &BTreeMap::new(), &none, &priority, &plain);
+        let (packed_report, packed) = pass.run(None, &BTreeMap::new(), &none, &priority, &plain);
         if opts.demand && !priority.is_empty() {
             let search = ConformSearch::new(board, circuit, problem, &packed_report, &BTreeMap::new(), opts);
             let mut standing: BTreeMap<_, _> = problem.movables.iter().enumerate()
@@ -451,12 +444,133 @@ pub fn seed_watched(
             seats = standing;
             seat_search = Some(search);
         }
-        bodies = packed_bodies(&packed, layout);
+        bodies = pass.packed_bodies(&packed, layout);
     }
 
-    let pipeline = |bodies: &Bodies, seats: &BTreeMap<usize, Pose>, rows: &BTreeMap<BlockId, ConformRow>, watch: &mut dyn SeedWatch| {
+    let Some(search) = seat_search.filter(|_| !seats.is_empty()) else {
+        let (report, trial, _) = pass.pipeline(&bodies, &plain, &seat_rows, watch);
+        poses.copy_from_slice(&trial);
+        return report
+    };
+    let shared = watch.comparison_progress();
+    let pool_helpers = pool.filter(|_| shared.is_some());
+    let progress = shared.unwrap_or_default();
+    progress.set_phase(JobPhase::Compare { seated: CompareStep::Waiting, plain: CompareStep::Waiting, of: group_count });
+    let rows = seat_rows.clone();
+    let record = move |pass: &SeedPass, seated: bool, progress: &Progress, cancelled: &dyn Fn() -> bool| {
+        if cancelled() { return None }
+        progress.comparing(seated, CompareStep::Round(0));
+        if cancelled() { return None }
+        let mut recording = Recording { progress, cancelled, seated, matching: false, events: Vec::new() };
+        let result = if seated {
+            pass.pipeline(&bodies, &seats, &rows, &mut recording)
+        } else {
+            // The ordinary packed pass supplies the plain run's IC/capacitor offsets.
+            let mut bodies = Bodies::new();
+            if !pass.found.decoupling.is_empty() {
+                let (_, packed) = pass.run(None, &BTreeMap::new(), &none, &[], &plain);
+                bodies = pass.packed_bodies(&packed, layout.as_ref().expect("seats have a group layout"));
+            }
+            if cancelled() { return None }
+            pass.pipeline(&bodies, &plain, &BTreeMap::new(), &mut recording)
+        };
+        if cancelled() { return None }
+        progress.comparing(seated, CompareStep::Done);
+        let (report, poses, over) = result;
+        Some(Recorded { report, poses, over, events: recording.events })
+    };
+    let search = Arc::new(search);
+    let (seated_run, plain_run) = if let Some(pool) = pool_helpers {
+        // A helper can claim one run only once it starts. The caller takes every remaining
+        // index (seated first), including the nested exemplar trials on a saturated pool.
+        // The search already owns the board and problem snapshots needed by a queued helper.
+        let inputs = search.clone();
+        let (circuit, opts, helpers) = (circuit.clone(), opts.clone(), Arc::downgrade(pool));
+        let progress = progress.clone();
+        let mut runs = pool_trials(2, Some(pool), move |i| {
+            let helpers = helpers.upgrade().expect("the caller holds the pool until both runs finish");
+            let pass = SeedPass { board: &inputs.board, problem: &inputs.problem, circuit: &circuit, opts: &opts,
+                found: &found, intents: &intents, start: &start_poses, pool: Some(&helpers) };
+            record(&pass, i == 0, &progress, &|| progress.cancelled())
+        }).into_iter().map(|r| r.expect("seat comparison worker finished"));
+        (runs.next().unwrap(), runs.next().unwrap())
+    } else {
+        let cancelled = || progress.cancelled() || watch.cancelled();
+        (record(&pass, true, &progress, &cancelled), record(&pass, false, &progress, &cancelled))
+    };
+    let (Some(seated), Some(plain)) = (seated_run, plain_run) else { return SeedReport::default() };
+    let score = |run: &Recorded| RoundScore {
+        unplaced: run.report.unplaced.clone(), broken: search.broken(&run.poses), over: run.over,
+        alike: held_groups.values().filter(|g| g.alike(&run.poses, &run.report.unplaced)).count(),
+    };
+    let guard = SeatGuard { seated: score(&seated), plain: score(&plain) };
+    let decision = guard.decision();
+    let delta_wire = search.wirelength(&seated.poses) - search.wirelength(&plain.poses);
+    let (mut report, events) = if decision == ConformStatus::Kept { (seated.report, seated.events) } else { (plain.report, plain.events) };
+    for row in &mut report.conformed {
+        let Some(mut seat_row) = seat_rows.remove(&row.blocks[0]) else { continue };
+        if seat_row.status == ConformStatus::Kept {
+            seat_row.status = decision;
+            seat_row.delta_over = Some(guard.seated.over - guard.plain.over);
+            seat_row.delta_wirelength = Some(delta_wire);
+            for &m in held_groups[&row.blocks[0]].mates.iter().flatten() { seat_row.measure_move(plain.poses[m], seated.poses[m]); }
+        }
+        *row = seat_row;
+    }
+    report.seat_guard = Some(guard);
+    if progress.cancelled() || watch.cancelled() { return SeedReport::default() }
+    replay(&events, &mut report, poses, watch);
+    report
+}
+
+struct SeedPass<'a> {
+    board: &'a Board,
+    circuit: &'a Circuit,
+    problem: &'a PlaceProblem,
+    opts: &'a SeedOpts,
+    found: &'a Clusters,
+    intents: &'a Intents,
+    start: &'a [Pose],
+    pool: Option<&'a Arc<dyn Spawn>>,
+}
+
+impl SeedPass<'_> {
+    // Parts retried for room precede even the held groups' mates in the packed pass.
+    fn run(&self, map: Option<&CongestionMap>, halos: &BTreeMap<ItemId, Nm>, bodies: &Bodies, priority: &[usize], seats: &BTreeMap<usize, Pose>) -> (SeedReport, Vec<Pose>) {
+        let mut retry = Vec::new();
+        let mut best: Option<(SeedReport, Vec<Pose>)> = None;
+        loop {
+            let first: Vec<_> = retry.iter().chain(priority).copied().collect();
+            let mut trial = self.start.to_vec();
+            let report = pass(self.board, self.problem, self.found, self.intents, seats, bodies, &first, &mut trial, self.opts.grid, halos, map, &self.opts.rooms);
+            let new: Vec<usize> = report.unplaced.iter().copied().filter(|u| !retry.contains(u)).collect();
+            let done = report.unplaced.is_empty() || new.is_empty();
+            if best.as_ref().is_none_or(|(b, _)| report.unplaced.len() < b.unplaced.len()) {
+                best = Some((report, trial));
+            }
+            if done { break }
+            retry.extend(new);
+        }
+        best.expect("one pass ran")
+    }
+
+    // A decoupling capacitor keeps the packed offset from its IC, on each run.
+    fn packed_bodies(&self, packed: &[Pose], layout: &GroupLayout) -> Bodies {
+        let mut bodies = Bodies::new();
+        for &(cap, ic) in &self.found.decoupling {
+            let (Some(&c), Some(&i)) = (layout.movable.get(&cap), layout.movable.get(&ic)) else { continue };
+            let (pc, pi) = (packed[c], packed[i]);
+            if pc.side != pi.side || self.intents.stays.contains(&ic) { continue }
+            bodies.entry(i).or_default().push((c, pc.at.sub(pi.at).rotated(pi.rot.neg()), pc.rot.sub(pi.rot)));
+        }
+        bodies
+    }
+
+    fn pipeline(&self, bodies: &Bodies, seats: &BTreeMap<usize, Pose>, rows: &BTreeMap<BlockId, ConformRow>, watch: &mut dyn SeedWatch) -> (SeedReport, Vec<Pose>, i64) {
+        let (board, circuit, problem, opts) = (self.board, self.circuit, self.problem, self.opts);
+        let none = Bodies::new();
         let run = |map: Option<&CongestionMap>, halos: &BTreeMap<ItemId, Nm>| {
-            run(map, halos, if halos.is_empty() { &none } else { bodies }, &[], seats)
+            self.run(map, halos, if halos.is_empty() { &none } else { bodies }, &[], seats)
         };
         let (mut report, mut trial) = run(None, &opts.halos);
         if !opts.demand {
@@ -477,57 +591,14 @@ pub fn seed_watched(
             let (next_report, next) = run(Some(&map), &next_halos);
             let next_map = congestion(board, problem, &next, cell);
             if next_map.over() >= map.over() || next_report.unplaced.len() > report.unplaced.len() {
-                break conform(board, circuit, problem, &intents, &halos, opts, &mut trial, &mut report, map.over(), rows, watch, pool)
+                break conform(board, circuit, problem, self.intents, &halos, opts, &mut trial, &mut report, map.over(), rows, watch, self.pool)
             }
             let rounds = report.rounds + 1;
             (report, trial, map) = (SeedReport { rounds, ..next_report }, next, next_map);
             halos = next_halos;
         };
         (report, trial, over)
-    };
-
-    let Some(search) = seat_search.filter(|_| !seats.is_empty()) else {
-        let (report, trial, _) = pipeline(&bodies, &plain, &seat_rows, watch);
-        poses.copy_from_slice(&trial);
-        return report
-    };
-    let record = |bodies: &Bodies, seats: &BTreeMap<usize, Pose>, rows: &BTreeMap<BlockId, ConformRow>| {
-        let mut recording = Recording { watch, events: Vec::new() };
-        let (report, trial, over) = pipeline(bodies, seats, rows, &mut recording);
-        let score = RoundScore {
-            unplaced: report.unplaced.clone(), broken: search.broken(&trial), over,
-            alike: held_groups.values().filter(|g| g.alike(&trial, &report.unplaced)).count(),
-        };
-        (report, trial, score, recording.events)
-    };
-    let (seated_report, seated, seated_score, seated_events) = record(&bodies, &seats, &seat_rows);
-    if watch.cancelled() { return SeedReport::default() }
-    // The ordinary packed pass supplies the unseated run's IC/capacitor offsets.
-    let plain_bodies = if found.decoupling.is_empty() { Bodies::new() } else {
-        let (_, packed) = run(None, &BTreeMap::new(), &none, &[], &plain);
-        packed_bodies(&packed, layout.as_ref().expect("seats have a group layout"))
-    };
-    if watch.cancelled() { return SeedReport::default() }
-    let (plain_report, unseated, plain_score, plain_events) = record(&plain_bodies, &plain, &BTreeMap::new());
-    if watch.cancelled() { return SeedReport::default() }
-
-    let guard = SeatGuard { seated: seated_score, plain: plain_score };
-    let decision = guard.decision();
-    let (mut report, events) = if decision == ConformStatus::Kept { (seated_report, seated_events) } else { (plain_report, plain_events) };
-    let delta_wire = search.wirelength(&seated) - search.wirelength(&unseated);
-    for row in &mut report.conformed {
-        let Some(mut seat_row) = seat_rows.remove(&row.blocks[0]) else { continue };
-        if seat_row.status == ConformStatus::Kept {
-            seat_row.status = decision;
-            seat_row.delta_over = Some(guard.seated.over - guard.plain.over);
-            seat_row.delta_wirelength = Some(delta_wire);
-            for &m in held_groups[&row.blocks[0]].mates.iter().flatten() { seat_row.measure_move(unseated[m], seated[m]); }
-        }
-        *row = seat_row;
     }
-    report.seat_guard = Some(guard);
-    replay(&events, &mut report, poses, watch);
-    report
 }
 
 /// Each IC movable's decoupling capacitors that go on with it, as (movable, offset from the IC's
@@ -547,7 +618,7 @@ impl<T> Drop for Claim<'_, T> {
     }
 }
 
-fn exemplar_trials<T: Send + 'static>(
+fn pool_trials<T: Send + 'static>(
     count: usize, pool: Option<&Arc<dyn Spawn>>, trial: impl Fn(usize) -> T + Send + Sync + 'static,
 ) -> Vec<Option<T>> {
     let Some(pool) = pool else { return (0..count).map(|i| Some(trial(i))).collect() };
@@ -905,7 +976,7 @@ fn conform(
             Ok((GroupAnchor::Free(anchor), copies)) => {
                 let group = Arc::new(GroupTrials { search: search.clone(), poses: poses.to_vec(), copies, anchor, cell });
                 let work = group.clone();
-                let trials = exemplar_trials(row.copies, pool, move |index| {
+                let trials = pool_trials(row.copies, pool, move |index| {
                     let start = Instant::now();
                     (work.evaluate(index), start.elapsed())
                 });

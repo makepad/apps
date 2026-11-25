@@ -92,7 +92,7 @@ impl PlaceJob {
 /// design as it resolved the call, and the base is the committed board when the job starts. `Err`
 /// when a brought part still cannot go on the base; nothing is offered then.
 pub(crate) fn run(
-    base: &Board, job: &PlaceJob, progress: &Progress, offer: &mut dyn FnMut(u32, Arc<PlaceOffer>, bool), pool: Arc<dyn crate::worker::Spawn>,
+    base: &Board, job: &PlaceJob, progress: &Arc<Progress>, offer: &mut dyn FnMut(u32, Arc<PlaceOffer>, bool), pool: Arc<dyn crate::worker::Spawn>,
 ) -> Result<(), String> {
     let mut board = base.clone();
     let mut add = Vec::with_capacity(job.add.len());
@@ -131,7 +131,7 @@ struct Watch<'a> {
     add: &'a [Placed],
     problem: &'a PlaceProblem,
     start: &'a [Pose],
-    progress: &'a Progress,
+    progress: &'a Arc<Progress>,
     offer: &'a mut dyn FnMut(u32, Arc<PlaceOffer>, bool),
     last: Option<(u32, Arc<PlaceOffer>)>,
     /// Conform has started: a group kept leaves the phase on the matching.
@@ -140,6 +140,7 @@ struct Watch<'a> {
 
 impl SeedWatch for Watch<'_> {
     fn cancelled(&self) -> bool { self.progress.cancelled() }
+    fn comparison_progress(&self) -> Option<Arc<Progress>> { Some(self.progress.clone()) }
 
     fn kept(&mut self, round: &SeedRound) -> bool {
         let made = Arc::new(proposal(self.base, self.add, self.problem, self.start, round, self.held));

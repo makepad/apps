@@ -308,6 +308,16 @@ object(bracket)
     assert!(step_chip(&app, 3, 3).0.contains("breaks: "), "the failure mark survives the held value's plate refresh");
     app.press_key(KeyCode::Escape);
     wait_poll(&app, || (!step_chip(&app, 3, 3).0.contains("breaks: ")).then_some(()).ok_or_else(|| "Esc should clear the held value's failure mark".to_string()));
+
+    app.locator(Selector::role(Role::ListItem).name(step_chip(&app, 2, 3).0)).select();
+    wait_name(&app, "Showing step 2 of 3");
+    app.locator(Selector::role(Role::Button).name("Roll back to step 2 of 3")).wait_visible().press();
+    wait_name(&app, "Showing all 2 steps");
+    assert_eq!(step_chips(&app).len(), 2);
+    assert!(step_chip(&app, 2, 2).0.contains("Round 3.9 mm, bracket"));
+    app.locator(Selector::id("undo").nth(0)).press();
+    wait_name(&app, "Showing all 3 steps");
+    assert_eq!(step_chips(&app).len(), 3);
 }
 
 /// The app main thread's CPU budget per wait; the runtime also detects idle hangs.

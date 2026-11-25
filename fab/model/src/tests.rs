@@ -141,28 +141,32 @@ fn part_steps_follow_the_written_build_and_model_edits() {
 let profile = Rect{size: [12mm 12mm]}
 let l = m.brep.extrude({sketch: profile height: 8mm})
 let eased = m.brep.fillet(
-    l, 0.1cm
+    l, 0.1cm, {edges: m.edge(l.bottom, l.side(0))}
 )
-let rounded = m.brep.fillet(eased, edge)
-let gussets = for x in [-1, 1] { m.brep.box({size: [2mm 2mm 2mm] at: [x * 6mm, 0, 0]}) }
+let rounded = m.brep.fillet(eased, edge, {edges: m.edge(l.top, l.side(2))})
+let rib = param(2mm)
+let width = rib
+let gussets = for x in [-1, 1] { m.brep.box({size: [width 2mm 2mm] at: [x * 6mm, 0, 0]}) }
 let braced = m.brep.union(rounded, gussets)
 let holes = for x in [-1, 1] {
     [m.brep.cylinder({radius: 1mm height: 8mm at: [x * 3mm, 0, 0]}),
      m.brep.cylinder({radius: 2mm height: 2mm at: [x * 3mm, 3mm, 0]})]
 }
 let drilled = m.brep.subtract(braced, holes)
-let bracket = m.brep.chamfer(drilled, 0.6mm)
+let bracket = m.brep.chamfer(drilled, 0.6mm, {edges: m.edge(l.top, l.side(0))})
 object(bracket)
 let twin = m.brep.mirror(l, {plane: @yz})
 fn make_pin(edge) { return m.brep.cylinder({radius: edge height: 2mm}) }
 let pin = make_pin(1mm)
 object([twin, pin], name: "Pair")
-let inset = m.brep.fillet(m.brep.box({size: [4mm 4mm 4mm]}), 0.2mm)
+let inset_size = [4mm 4mm 4mm]
+let inset_radius = 0.2mm
+let inset = m.brep.fillet(m.brep.box({size: inset_size}), inset_radius)
 object(inset)
 let block = m.brep.box({size: [8mm 8mm 8mm]})
 object(block)
 "#);
-    let model = FabModel::with_script("test", F, &source);
+    let mut model = FabModel::with_script("test", F, &source);
     let script = model.compile_script(F).expect("the step examples compile without meshing");
     let lists = steps::object_steps(&script, "bracket");
     let [(body, spine)] = lists.as_slice() else { panic!("the bracket has one history") };
@@ -208,6 +212,39 @@ object(block)
     let edited = steps::object_steps(script, "block");
     assert_eq!(edited[0].1.iter().map(|s| (s.id.as_str(), s.verb.as_ref())).collect::<Vec<_>>(), [("block_box", "Box"), ("block_fillet", "Round"), ("block", "Shell")], "After renames the earlier solids and keeps the body's history in build order");
     assert_eq!(steps::object_steps(script, "bracket")[0].1[2].value.as_deref(), Some("3 mm"), "the headline follows this instance's current param value");
+
+    let rollback = |solid: &str, to: &str| sc(Edit::Truncate { solid: solid.into(), to: to.into() });
+    let mut eval = Evaluator::new(Machine::dual_nozzle_350());
+    let (_, rolled, ev) = apply(&mut model, &mut eval, "shorten", vec![rollback("bracket", "rounded")]);
+    assert!(ev.plate.parts.iter().any(|p| p.object == "t/bracket"));
+    let short = steps::part_steps(&rolled, "t/bracket");
+    assert_eq!(short.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["l", "eased", "bracket"]);
+    assert_eq!((&short[2].verb, &short[2].value), (&spine[2].verb, &spine[2].value));
+    let text = model.source(F).unwrap();
+    assert!(text.contains("let bracket = m.brep.fillet(eased, edge, {edges: m.edge(l.top, l.side(2))})"));
+    assert!(!text.contains("gussets") && !text.contains("let holes") && !text.contains("let width"));
+    assert!(text.contains("let edge = param(") && text.contains("let rib = param("));
+    assert_eq!(model.undo_labels().next(), Some("t: roll back bracket to rounded"));
+    model.history(&mut eval, model.head(), HistoryAction::Undo, None).expect("one undo restores the whole script");
+    assert_eq!(model.source(F), Some(source.as_str()));
+
+    let line = source.lines().position(|line| line.starts_with("let twin")).unwrap() + 1;
+    let shared = model.apply(&mut eval, "shared", model.head(), &[rollback("bracket", "l")], None).unwrap_err();
+    assert!(shared.to_string().contains(&format!("l is also read on line {line}")), "{shared}");
+    let off = model.apply(&mut eval, "off spine", model.head(), &[rollback("bracket", "pin")], None).unwrap_err();
+    assert!(off.to_string().contains("l, eased, rounded, braced, drilled, bracket"), "{off}");
+    assert_eq!(model.source(F), Some(source.as_str()), "both refusals leave the script intact");
+
+    let (_, rolled, _) = apply(&mut model, &mut eval, "inline", vec![rollback("inset", "inset.box")]);
+    assert_eq!(steps::part_steps(&rolled, "t/inset").iter().map(|s| (s.id.as_str(), s.verb.as_ref())).collect::<Vec<_>>(), [("inset", "Box")]);
+    let text = model.source(F).unwrap();
+    assert!(text.contains("let inset = m.brep.box({size: inset_size})") && text.contains("let inset_size") && !text.contains("inset_radius"));
+
+    let shared = format!("{source}object(\n    braced, name: \"Brace\"\n)\n");
+    let line = shared.lines().count() - 1;
+    let mut other = FabModel::with_script("test", F, &shared);
+    let err = other.apply(&mut eval, "shared removed step", other.head(), &[rollback("bracket", "rounded")], None).unwrap_err();
+    assert!(err.to_string().contains(&format!("line {line} reads braced: roll back would leave it unbound")), "{err}");
 }
 
 #[test]

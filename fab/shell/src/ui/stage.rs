@@ -408,6 +408,7 @@ script_mod! {
                     padding: Inset{left: 12 right: 8 top: 4 bottom: 4}
                     step_shown_text := mod.widgets.FabLabel{ text: "" a11y: {label: "The step the view shows"} }
                     step_back := mod.widgets.FabButton{ text: "Back to the end" a11y: {label: "Back to the end"} }
+                    step_rollback := mod.widgets.FabButton{ text: "Roll back to here" }
                 }
             }
         }
@@ -1880,6 +1881,11 @@ impl Widget for FabStage {
         if v.button(cx, ids!(model_ui.bottom.step_shown.step_back)).clicked(actions) {
             cx.action(crate::ui::steps::StepsAction::Show(None));
         }
+        if v.button(cx, ids!(model_ui.bottom.step_shown.step_rollback)).clicked(actions) {
+            if let Some(i) = state.steps.shown.filter(|i| i + 1 < state.steps.chips.len()) {
+                cx.action(crate::ui::steps::StepsAction::RollBack(i));
+            }
+        }
         if sv.button(cx, ids!(bottom.bar_row.bar.follow_row.back_live)).clicked(actions) || sv.button(cx, ids!(resin_ui.resin_row.resin_live)).clicked(actions) {
             cx.action(PrintAction::FollowPrinter(true));
         }
@@ -2261,6 +2267,11 @@ impl Widget for FabStage {
                 line.set_visible(cx, step.is_some());
                 if let Some((i, of)) = step {
                     line.label(cx, ids!(step_shown_text)).set_text(cx, &format!("Step {} of {of} · the part still prints all {of} · Esc: back to the end", i + 1));
+                    let rollback = line.widget(cx, ids!(step_rollback));
+                    rollback.set_visible(cx, i + 1 < of);
+                    if i + 1 < of {
+                        crate::ui::print_settings::name_control(cx, &rollback, &format!("Roll back to step {} of {of}", i + 1), "button");
+                    }
                 }
             }
             let checking = p.streamed.as_ref().and_then(|s| s.checking());

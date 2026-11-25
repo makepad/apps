@@ -228,6 +228,8 @@ Objects without a position are arranged on the bed; every object drops onto the 
 ### steps
 
 `fab.tree` lists each plate part's `steps` in build order, with the same numbers and words as the person's history strip. Follow the first input back to the starting solid. The other operands of a boolean appear on its step, for example `Cut −holes ×6`. Edit a step at its value site with `set(eased.radius, 1.5mm)`. To add a step immediately after it, write `after(eased)` followed by a statement such as `let eased = m.brep.shell(eased, 1mm)` in the same edit.
+Preview one part at a step from that list with `fab.render {object: "bracket/bracket", step: "eased"}`.
+To keep that shape, use `rollback(bracket, to: eased)` in `fab.apply`. The part keeps its name, and one undo restores the later steps.
 
 <!-- section: params -->
 ## params

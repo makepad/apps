@@ -159,6 +159,16 @@ fn problem_cost_legalise_and_seed() {
             check_crossing(&board, problem.clone());
             check_fixed_parts((*board).clone());
             check_halo_sides(&board);
+            let scope: Vec<_> = board.placed.iter()
+                .filter(|p| circuit.comps[p.comp.ix()].part.kind != fab_elec_parts::PartKind::Led)
+                .map(|p| p.comp).collect();
+            let held = PlaceProblem::new(&board, &scope);
+            let mut poses: Vec<_> = held.movables.iter().map(|m| m.start).collect();
+            let mut told = Told::default();
+            let report = seed_watched(&board, &circuit, &held, &mut poses, &SeedOpts { demand: true, ..SeedOpts::default() },
+                &mut told, Some(&pool));
+            print_seat_trials(name, &board, &circuit, &held, &report, &told);
+            check_unseated_end(name, &board, &circuit, &held, &poses, &report, &pool);
         }
         check_legalise(name, &board, &circuit, &problem);
         check_instances(name, &board, &circuit);
@@ -209,6 +219,193 @@ fn problem_cost_legalise_and_seed() {
     }
 }
 
+#[test]
+fn lamps_conform_to_their_standing_leds() {
+    let (board, circuit) = fixture("ledctl");
+    let scope: Vec<_> = board.placed.iter().filter(|p| circuit.comps[p.comp.ix()].part.kind != fab_elec_parts::PartKind::Led)
+        .map(|p| p.comp).collect();
+    assert_eq!(board.placed.len() - scope.len(), 8);
+    let problem = PlaceProblem::new(&board, &scope);
+    let mut poses: Vec<_> = problem.movables.iter().map(|m| m.start).collect();
+    let mut serial = poses.clone();
+    let opts = SeedOpts { demand: true, ..SeedOpts::default() };
+    let report = decisions(seed_watched(&board, &circuit, &problem, &mut poses, &opts, &mut |_: &SeedRound| true, Some(&test_pool())));
+    assert_eq!(report, decisions(seed(&board, &circuit, &problem, &mut serial, &opts)));
+    assert_eq!(poses, serial);
+    assert!(report.unplaced.is_empty(), "held LEDs: {:?}", report.unplaced);
+    let after = posed(&board, &problem, &poses, &[]);
+    legal("ledctl", "held LEDs", &after, &problem, &edge_parts(&circuit));
+
+    let groups = identical_instances(&board, &circuit);
+    assert_eq!(report.conformed.len(), 1);
+    let row = &report.conformed[0];
+    let frame = |copy: &Instance| {
+        let anchor = after.placed_of(copy.members[0]).unwrap();
+        assert_eq!(circuit.comps[anchor.comp.ix()].part.kind, fab_elec_parts::PartKind::Led);
+        assert_eq!(Pose::from(anchor), Pose::from(board.placed_of(anchor.comp).unwrap()));
+        let p = after.placed_of(copy.members[1]).unwrap();
+        let at = p.at.sub(anchor.at).rotated(anchor.rot.neg());
+        let rot = p.rot.sub(anchor.rot);
+        (if anchor.side == Side::Bottom { (at.mirrored_x(0), rot.neg()) } else { (at, rot) }, p.side == anchor.side)
+    };
+    let offsets: Vec<_> = groups[0].iter().map(frame).collect();
+    assert_eq!((row.status, row.copies, row.members_per_copy), (ConformStatus::Kept, 8, 2), "{row:?}");
+    assert!(offsets.iter().all(|p| *p == offsets[0]), "every resistor matches in its LED's frame");
+}
+
+#[test]
+fn two_held_leds_report_the_part_blocking_the_common_seat() {
+    use fab_elec_board::placement::{body_at, pads_box, placed_courtyard};
+    use fab_elec_core::Contour;
+
+    // A narrow strip fits a single row. The left LED has room only to its right;
+    // the right LED's matching space is filled by a standing resistor, up to the edge.
+    let (stock, circuit) = fixture("ledctl");
+    let mut board = (*stock).clone();
+    let [left, right, r0, r1, blocker] = ["lamps[0].d", "lamps[1].d", "lamps[0].r", "lamps[1].r", "usb.cc[0]"]
+        .map(|path| circuit.comp(path).unwrap().id);
+    board.placed.retain(|p| [left, right, r0, r1, blocker].contains(&p.comp));
+    board.tracks.clear();
+    board.vias.clear();
+    board.holes.clear();
+    board.reindex();
+    let right_x = 12_000_000;
+    let bounds = |c| body_at(board.placed_of(c).unwrap(), P::ZERO, Angle::ZERO, Side::Top, true).bbox();
+    let stop_x = right_x + bounds(right).max.x - bounds(blocker).min.x;
+    for p in &mut board.placed {
+        p.side = Side::Top;
+        p.rot = Angle::ZERO;
+        let x = if p.comp == left { 0 } else if p.comp == right { right_x } else if p.comp == blocker { stop_x }
+            else if p.comp == r0 { 4_000_000 } else { 8_000_000 };
+        p.at = P::new(x, 0);
+    }
+    let edge = fab_elec_board::resolve_rules(&board, None).edge();
+    let clearance = P::new(edge, edge);
+    let strip = board.placed.iter().fold(BBox::EMPTY, |b, p| {
+        let pads = pads_box(p, p.rot, p.side);
+        b.union(placed_courtyard(p).bbox()).union(BBox::new(p.at.add(pads.min).sub(clearance), p.at.add(pads.max).add(clearance)))
+    });
+    board.outline = vec![Contour::rect(strip.min, strip.max, 0)];
+
+    let problem = PlaceProblem::new(&board, &[r0, r1]);
+    let mut poses: Vec<_> = problem.movables.iter().map(|m| m.start).collect();
+    let report = seed(&board, &circuit, &problem, &mut poses, &SeedOpts { demand: true, ..SeedOpts::default() });
+    assert!(report.unplaced.is_empty() && report.seat_guard.is_none());
+    assert_eq!(report.conformed.len(), 1);
+    let row = &report.conformed[0];
+    assert_eq!((row.status, row.copies, row.members_per_copy, row.passed), (ConformStatus::NoSpot, 2, 2, 0), "{row:?}");
+    let trial = row.seat_trial.as_ref().unwrap();
+    let best = &trial.candidates[trial.best.unwrap()];
+    let id = |c| board.placed_of(c).unwrap().id;
+    assert_eq!(best.copies_fit, 1);
+    assert_eq!(best.blocker, Some(SeatBlocker::Item(id(r1), id(blocker))), "{row:?}");
+
+    // Removing just the named obstacle opens this exact candidate at both anchors.
+    let free = Free::new(&board, &[id(r0), id(r1), id(blocker)].into_iter().collect(), Default::default());
+    for (led, resistor) in [(left, r0), (right, r1)] {
+        let local = best.offsets[0];
+        let at = board.placed_of(led).unwrap().at.add(local.at);
+        assert!(free.fits(id(resistor), Pose { at, ..local }));
+    }
+    let after = posed(&board, &problem, &poses, &[]);
+    legal("two lamps", "unseated", &after, &problem, &[]);
+    assert!(after.placed_of(r0).unwrap().at.x > after.placed_of(left).unwrap().at.x);
+    assert!(after.placed_of(r1).unwrap().at.x < after.placed_of(right).unwrap().at.x);
+    eprintln!("two lamps: {}/2 copies fit, {} hits {}, both resistors placed", best.copies_fit,
+        board.placed_of(r1).unwrap().refdes, board.placed_of(blocker).unwrap().refdes);
+}
+
+#[test]
+fn seat_guard_compares_unplaced_then_broken_nears_then_overflow() {
+    use ConformStatus::{Kept, RefusedNear, RefusedOver, SkippedUnplaced};
+    let score = |missing, broken, over| RoundScore { unplaced: (0..missing).collect(), broken, over };
+    for (seated, expected) in [
+        (score(2, 0, 0), SkippedUnplaced), (score(0, 2, 20), Kept),
+        (score(1, 2, 0), RefusedNear), (score(1, 0, 20), Kept),
+        (score(1, 1, 11), RefusedOver), (score(1, 1, 10), Kept),
+    ] {
+        let guard = SeatGuard { plain: score(1, 1, 10), seated };
+        assert_eq!(guard.decision(), expected, "{guard:?}");
+    }
+}
+
+/// Compare the bare-panel candidates with the layout by hand. Only the packed seed supplies
+/// candidates; the authored poses below are read after the seed returns.
+fn print_seat_trials(
+    name: &str, board: &Board, circuit: &fab_elec_circuit::Circuit, problem: &PlaceProblem, report: &SeedReport, told: &Told,
+) {
+    let guard = report.seat_guard.as_ref().expect("the held mates have round-zero trials");
+    let decision = guard.decision();
+    for (kind, score) in [("seated", &guard.seated), ("plain", &guard.plain)] {
+        let missing: Vec<_> = score.unplaced.iter().map(|&m| &circuit.comps[problem.movables[m].comp.ix()].path).collect();
+        eprintln!("round 0 {name} {kind}: unplaced {} {missing:?}, broken nears {}, over {} nm, guard {decision:?}",
+            missing.len(), score.broken, score.over);
+    }
+    let kept = if decision == ConformStatus::Kept { &guard.seated } else { &guard.plain };
+    let (unplaced, over) = told.first.as_ref().expect("the seed offered round zero");
+    assert_eq!((unplaced, *over), (&kept.unplaced, kept.over), "{name}: round zero offers the guard's winner");
+    if decision == ConformStatus::Kept {
+        assert!(guard.seated.unplaced.iter().all(|m| guard.plain.unplaced.contains(m)),
+            "{name}: the guard kept seats that displaced a part the plain round placed");
+    }
+    let format_pose = |p: Pose| format!("({:+.6},{:+.6},{:.0}°,{:?})",
+        p.at.x as f64 / 1e6, p.at.y as f64 / 1e6, p.rot.degrees(), p.side);
+    let part = |id| board.placed_item(id).map_or_else(|| format!("{id:?}"), |p| format!("{} ({})", p.path, p.refdes));
+    for row in &report.conformed {
+        let Some(trial) = &row.seat_trial else { continue };
+        let path = &circuit.tree[row.blocks[0].ix()].path;
+        let mut hand = Vec::new();
+        for &block in &row.blocks {
+            let mut members = circuit.block_comps(block);
+            members.sort_by_key(|c| &circuit.comps[c.ix()].path);
+            let (free, held): (Vec<_>, Vec<_>) = members.into_iter().map(|c| board.placed_of(c).unwrap())
+                .partition(|p| problem.movables.iter().any(|m| m.comp == p.comp));
+            let anchor = held[0];
+            let poses: Vec<_> = free.iter().map(|p| {
+                let offset = p.at.sub(anchor.at).rotated(anchor.rot.neg());
+                let rot = p.rot.sub(anchor.rot);
+                let local = if anchor.side == Side::Top { (offset, rot, p.side) } else { (offset.mirrored_x(0), rot.neg(), p.side.flipped()) };
+                format_pose(Pose { at: local.0, rot: local.1, side: local.2 })
+            }).collect();
+            if !hand.contains(&poses) { hand.push(poses) }
+        }
+        let passed = trial.candidates.iter().filter(|c| c.wirelength.is_some()).count();
+        let best = trial.best.map(|i| &trial.candidates[i]);
+        let chosen = best.filter(|c| c.wirelength.is_some()).map(|c| c.exemplar);
+        eprintln!("seat {name} {path} {} x {}: {passed}/{} distinct pass; chosen {chosen:?}; {:?}, delta_over {:?} nm; hand {hand:?}",
+            row.copies, row.members_per_copy, trial.candidates.len(), row.status, row.delta_over);
+        for c in &trial.candidates {
+            let blocker = match &c.blocker {
+                Some(SeatBlocker::Item(m, hit)) => format!("{} hits {}", part(*m), part(*hit)),
+                Some(SeatBlocker::Edge(m)) => format!("{} hits board edge", part(*m)),
+                Some(SeatBlocker::Side(m)) => format!("{} changes side", part(*m)),
+                Some(SeatBlocker::Near) => "broken near".into(),
+                None => String::new(),
+            };
+            let offsets: Vec<_> = c.offsets.iter().copied().map(format_pose).collect();
+            eprintln!("seat {name} {path} copy {}: {offsets:?} fit {}/{} wire_nm {:?} {blocker}",
+                c.exemplar, c.copies_fit, row.copies, c.wirelength);
+        }
+    }
+}
+
+/// Run from the same hand and scope, with the same pool, demand rounds and free-group trials.
+fn check_unseated_end(
+    name: &str, board: &Board, circuit: &fab_elec_circuit::Circuit, problem: &PlaceProblem,
+    poses: &[Pose], report: &SeedReport, pool: &Arc<dyn crate::worker::Spawn>,
+) -> RoundScore {
+    let mut plain: Vec<_> = problem.movables.iter().map(|m| m.start).collect();
+    let opts = SeedOpts { demand: true, ..SeedOpts::default() };
+    let control = super::seed::seed_with_seats(board, circuit, problem, &mut plain, &opts, &mut |_: &SeedRound| true, Some(pool), false);
+    assert!(control.seat_guard.is_none() && control.conformed.iter().all(|r| r.seat_trial.is_none()));
+    let seated = super::seed::end_score(board, circuit, problem, poses, report);
+    let plain = super::seed::end_score(board, circuit, problem, &plain, &control);
+    eprintln!("end {name} seated {seated:?} plain {plain:?}");
+    assert!(seated.unplaced.len() <= plain.unplaced.len() && seated.broken <= plain.broken && seated.over <= plain.over,
+        "{name}: end state with seats {seated:?}, without seats {plain:?}");
+    seated
+}
+
 /// The frozen board has no derived keepouts. Its fifty panel parts already stand.
 fn check_held_panel(board: &Board, circuit: &fab_elec_circuit::Circuit, pool: &Arc<dyn crate::worker::Spawn>) {
     let (held, free): (Vec<_>, Vec<_>) = board.placed.iter().partition(|p|
@@ -221,6 +418,9 @@ fn check_held_panel(board: &Board, circuit: &fab_elec_circuit::Circuit, pool: &A
     let mut poses = hand.clone();
     let mut told = Told::default();
     let report = decisions(seed_watched(board, circuit, &problem, &mut poses, &opts, &mut told, Some(pool)));
+    print_seat_trials("drum16-placed", board, circuit, &problem, &report, &told);
+    let end = check_unseated_end("drum16-placed", board, circuit, &problem, &poses, &report, pool);
+    assert_eq!(end.broken, 0, "every near holds on the seated panel");
     assert!(report.unplaced.is_empty(), "panel held: {:?}", report.unplaced);
     let after = posed(board, &problem, &poses, &[]);
     legal("drum16-placed", "panel held", &after, &problem, &edge_parts(circuit));
@@ -234,28 +434,26 @@ fn check_held_panel(board: &Board, circuit: &fab_elec_circuit::Circuit, pool: &A
     let hand_wire = Cost::new(&problem, &hand).terms().wirelength;
     assert!(wire * 10 <= hand_wire * 16, "panel held: {wire} nm, hand: {hand_wire} nm");
 
-    let row_for = |path: &str| report.conformed.iter().find(|r| circuit.tree[r.blocks[0].ix()].path == path);
-    let keys = row_for("keys.keys[0][0]").expect("the key group forms on the held switches");
-    assert_eq!((keys.status, keys.copies, keys.members_per_copy), (ConformStatus::Kept, 20, 2));
-    let mut offsets = Vec::new();
-    for &block in &keys.blocks {
-        let member = |suffix| {
-            let path = format!("{}.{suffix}", circuit.tree[block.ix()].path);
-            after.placed_of(circuit.comp(&path).unwrap().id).unwrap()
-        };
-        let (sw, d) = (member("sw"), member("d"));
-        assert!(!scope.contains(&sw.comp) && scope.contains(&d.comp), "the diode is free and its switch stands");
-        let offset = d.at.sub(sw.at).rotated(sw.rot.neg());
-        let turn = d.rot.sub(sw.rot);
-        let local = if sw.side == Side::Bottom { (offset.mirrored_x(0), turn.neg()) } else { (offset, turn) };
-        offsets.push((local, d.side == sw.side));
-    }
-    assert!(offsets.iter().all(|p| *p == offsets[0]), "diode poses in their switches' frames: {offsets:?}");
-    for path in ["chain.steps[0]", "chain.funcs[0]"] {
-        match row_for(path) {
-            Some(r) => eprintln!("panel held {path}: {} x {}, {:?}, {}/{} exemplars pass", r.copies, r.members_per_copy, r.status, r.passed, r.copies),
-            None => eprintln!("panel held {path}: no group"),
+    for (path, count, held_suffix, free_suffix) in [
+        ("keys.keys[0][0]", 20, "sw", "d"), ("chain.steps[0]", 16, "d", "r"), ("chain.funcs[0]", 4, "d", "r"),
+    ] {
+        let row = report.conformed.iter().find(|r| circuit.tree[r.blocks[0].ix()].path == path)
+            .unwrap_or_else(|| panic!("{path}: held group missing"));
+        assert_eq!((row.status, row.copies, row.members_per_copy), (ConformStatus::Kept, count, 2), "{path}");
+        let mut offsets = Vec::new();
+        for &block in &row.blocks {
+            let member = |suffix| {
+                let path = format!("{}.{suffix}", circuit.tree[block.ix()].path);
+                after.placed_of(circuit.comp(&path).unwrap().id).unwrap()
+            };
+            let (anchor, mate) = (member(held_suffix), member(free_suffix));
+            assert!(!scope.contains(&anchor.comp) && scope.contains(&mate.comp));
+            let offset = mate.at.sub(anchor.at).rotated(anchor.rot.neg());
+            let turn = mate.rot.sub(anchor.rot);
+            let local = if anchor.side == Side::Bottom { (offset.mirrored_x(0), turn.neg()) } else { (offset, turn) };
+            offsets.push((local, mate.side == anchor.side));
         }
+        assert!(offsets.iter().all(|p| *p == offsets[0]), "{path}: mate poses in their held frames: {offsets:?}");
     }
     let (_, _, rounds_over) = told.last_round.unwrap();
     let final_over = told.told_over.last().copied().unwrap_or(rounds_over);
@@ -525,10 +723,16 @@ fn broken_nears(b: &Board, circuit: &fab_elec_circuit::Circuit) -> Vec<(usize, S
 /// The last demand round's poses and overflow, the overflow of each group kept after it, and
 /// the groups as conform starts them.
 #[derive(Default)]
-struct Told { last_round: Option<(usize, Vec<Pose>, i64)>, told_over: Vec<i64>, matched: Vec<(usize, usize, fab_elec_core::BlockId)> }
+struct Told {
+    first: Option<(Vec<usize>, i64)>,
+    last_round: Option<(usize, Vec<Pose>, i64)>,
+    told_over: Vec<i64>,
+    matched: Vec<(usize, usize, fab_elec_core::BlockId)>,
+}
 impl SeedWatch for Told {
     fn kept(&mut self, s: &SeedRound) -> bool {
         let over = s.overflow.expect("demand has a map");
+        self.first.get_or_insert_with(|| (s.unplaced.to_vec(), over));
         if self.last_round.as_ref().is_none_or(|(r, _, _)| *r != s.round) {
             self.last_round = Some((s.round, s.poses.to_vec(), over));
         } else {
@@ -700,7 +904,7 @@ fn check_seed(name: &str, board: &Board, circuit: &fab_elec_circuit::Circuit, pr
     let mut told = Told::default();
     let took = Instant::now();
     let report = seed_watched(board, circuit, problem, &mut quiet, &demand, &mut told, Some(pool));
-    let Told { last_round, told_over, matched } = told;
+    let Told { last_round, told_over, matched, .. } = told;
     let took = took.elapsed();
     assert!(report.unplaced.is_empty(), "{name}: demand seed: every part finds room: {:?}", report.unplaced);
     legal(name, "demand seed", &posed(board, problem, &quiet, &[]), problem, &edge_parts(circuit));
@@ -763,6 +967,10 @@ fn check_seed(name: &str, board: &Board, circuit: &fab_elec_circuit::Circuit, pr
     if name == "handheld" {
         assert!(over < packed_over, "{name}: demand seed: the overflow falls against the packed seed's ({over} against {packed_over})");
     }
+
+    // With no held group no seat is tried, so the seed takes the path it took before seats
+    // (measured once over these five fixtures: every pose and decision the same).
+    assert!(report.seat_guard.is_none() && report.conformed.iter().all(|r| r.seat_trial.is_none()), "{name}: no held mates");
 
     // Serial and pooled schedules agree. drum16's serial conform alone takes seconds, so the
     // lamps carry the check: their trials share the pool as drum16's do.

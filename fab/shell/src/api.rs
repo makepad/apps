@@ -2548,6 +2548,12 @@ pub struct AppState {
     pub params: crate::params::ParamState,
     /// The program as text and its features (the Design workspace's code and tree).
     pub source: crate::ui::code::SourceState,
+    /// The selected part's build steps, and the step the view shows ([`crate::ui::steps`]).
+    pub steps: crate::ui::steps::StepsState,
+    /// Elements drawn see-through in the plate view's ghost pass besides the parts, with their
+    /// colours: a step view's whole part ([`crate::ui::steps`]). A joint check keeps its own turns
+    /// in `mech.check.ghosts`; [`AppState::extra_ghosts`] reads both.
+    pub ghost_copies: Vec<(ElementId, [f32; 4])>,
     /// The Mechanics workspace: the live sim's state as the panel shows it.
     pub mech: MechView,
     /// The Arm workspace (experimental): the arm cell's run as the panel and the cell view show it.
@@ -3704,6 +3710,8 @@ impl Default for AppState {
             glass_parts: GlassParts::default(),
             params: Default::default(),
             source: Default::default(),
+            steps: Default::default(),
+            ghost_copies: Vec::new(),
             mech: Default::default(),
             arm: ArmView::default(),
             scan: ScanView::default(),
@@ -4221,7 +4229,7 @@ impl AppState {
             return false;
         }
         !self.plate.parts[part].arriving
-            && !self.mech.check.ghosts.iter().any(|(e, _)| *e == id)
+            && !self.extra_ghosts().any(|(e, _)| *e == id)
             && !(self.force_deforms() && self.heatmap_part() == Some(part))
             && !self.view.see.drawn.contains(&id)
             && !self.part_unposed(part)
@@ -4244,7 +4252,7 @@ impl AppState {
     pub fn is_ghost_under(&self, poses: PanePoses, id: ElementId) -> bool {
         let part = self.glass_parts.elements.get(&id).map(|&(part, _)| part).or_else(|| self.plate.part_of(id));
         part.is_some_and(|i| self.plate.parts[i].arriving || (!self.plate.parts[i].printed && !self.plate.parts[i].insert && !self.assembled_under(poses, id)))
-            || self.mech.check.ghosts.iter().any(|(e, _)| *e == id)
+            || self.extra_ghosts().any(|(e, _)| *e == id)
     }
 
     /// Whether `poses` includes this part in an assembly, even if it prints on another plate.
@@ -4255,17 +4263,23 @@ impl AppState {
         }
     }
 
-    /// The colour a ghost is drawn in: its part's, or a joint check's ghost's own.
+    /// The elements drawn as ghosts that are not parts: a joint check's turns and a step view's
+    /// whole part.
+    pub fn extra_ghosts(&self) -> impl Iterator<Item = &(ElementId, [f32; 4])> {
+        self.mech.check.ghosts.iter().chain(self.ghost_copies.iter())
+    }
+
+    /// The colour a ghost is drawn in: its part's, or a joint check's or a step view's own.
     pub fn ghost_color(&self, id: ElementId) -> Option<[f32; 4]> {
         match self.plate.part_of(id) {
             Some(i) => Some(self.plate.parts[i].color),
-            None => self.mech.check.ghosts.iter().find(|(e, _)| *e == id).map(|(_, c)| *c),
+            None => self.extra_ghosts().find(|(e, _)| *e == id).map(|(_, c)| *c),
         }
     }
 
     /// Whether the plate view needs its ghost pass under `poses`.
     pub fn ghosts_drawn_under(&self, poses: PanePoses) -> bool {
-        self.test_cut_shown() || self.plate.parts.iter().any(|p| p.element.is_some_and(|e| self.is_ghost_drawn_under(poses, e))) || self.mech.check.ghosts.iter().any(|(e, _)| self.is_ghost_drawn_under(poses, *e))
+        self.test_cut_shown() || self.plate.parts.iter().any(|p| p.element.is_some_and(|e| self.is_ghost_drawn_under(poses, e))) || self.extra_ghosts().any(|(e, _)| self.is_ghost_drawn_under(poses, *e))
     }
 
     /// Whether this element draws in the plate view's ghost pass under `poses`.

@@ -396,6 +396,19 @@ script_mod! {
                     padding: Inset{left: 12 right: 12 top: 8 bottom: 8}
                     slice_failed_text := mod.widgets.FabLabel{ text: "" a11y: {label: "Why the plate does not slice"} }
                 }
+                // The part shows as it was at a step of its build (the Steps editor's marker).
+                step_shown := Float{
+                    visible: false
+                    width: Fit
+                    height: Fit
+                    flow: Right
+                    spacing: 10
+                    align: Align{y: 0.5}
+                    margin: Inset{left: 10 bottom: 6}
+                    padding: Inset{left: 12 right: 8 top: 4 bottom: 4}
+                    step_shown_text := mod.widgets.FabLabel{ text: "" a11y: {label: "The step the view shows"} }
+                    step_back := mod.widgets.FabButton{ text: "Back to the end" a11y: {label: "Back to the end"} }
+                }
             }
         }
 
@@ -924,6 +937,9 @@ pub struct FabStage {
     workspace_shown: Option<(Option<PlateMode>, bool)>,
     #[rust]
     print_revision: Option<(u64, u64, Option<PlateMode>, bool, Option<(u32, u32)>, bool, bool)>,
+    /// The step line over the view as last set: the step and the part's step count.
+    #[rust]
+    step_line: Option<(usize, usize)>,
     #[rust]
     time_shown: Option<(u64, u64, bool)>,
     #[rust]
@@ -1531,6 +1547,7 @@ impl ScriptHook for FabStage {
             self.synced = None;
             self.workspace_shown = None;
             self.print_revision = None;
+            self.step_line = None;
             self.time_shown = None;
             self.layer_shown = None;
             self.now_shown = None;
@@ -1859,6 +1876,9 @@ impl Widget for FabStage {
             if row.button(cx, ids!(to_end)).clicked(actions) {
                 cx.action(PrintAction::Scrub(b));
             }
+        }
+        if v.button(cx, ids!(model_ui.bottom.step_shown.step_back)).clicked(actions) {
+            cx.action(crate::ui::steps::StepsAction::Show(None));
         }
         if sv.button(cx, ids!(bottom.bar_row.bar.follow_row.back_live)).clicked(actions) || sv.button(cx, ids!(resin_ui.resin_row.resin_live)).clicked(actions) {
             cx.action(PrintAction::FollowPrinter(true));
@@ -2231,6 +2251,16 @@ impl Widget for FabStage {
                     (ids!(t_settings_here), state.tool == Tool::SettingsHere),
                 ] {
                     tv.radio_button(cx, id).set_active(cx, on, Animate::No);
+                }
+            }
+            // the line over the view that says a step shows, with the way back
+            let step = state.steps.shown.filter(|_| lead).map(|i| (i, state.steps.chips.len()));
+            if self.step_line != step {
+                self.step_line = step;
+                let line = v.view(cx, ids!(model_ui.bottom.step_shown));
+                line.set_visible(cx, step.is_some());
+                if let Some((i, of)) = step {
+                    line.label(cx, ids!(step_shown_text)).set_text(cx, &format!("Step {} of {of} · the part still prints all {of} · Esc: back to the end", i + 1));
                 }
             }
             let checking = p.streamed.as_ref().and_then(|s| s.checking());

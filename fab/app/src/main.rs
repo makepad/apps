@@ -586,6 +586,9 @@ pub struct App {
     /// The Test prints view.
     #[rust]
     test_view: TestView,
+    /// The Steps editor's view of the selected part as it was at a step.
+    #[rust]
+    step_view: StepView,
     /// The newest parameter commit's job: its answer (whatever it is: built, unchanged,
     /// refused, superseded) ends the part's "Rebuilding…".
     #[rust]
@@ -1569,6 +1572,10 @@ impl App {
         // The plate's bare keys. Mechanics has its own above; Electronics parks the plate, and its
         // sheet and board take their tool keys themselves (W, L, Q, B, P, A, V ...).
         let model_keys = !self.state.ui.in_mode(PlateMode::Mechanics) && !self.state.ui.shows(Family::Electronics);
+        if plain && model_keys && ke.key_code == KeyCode::Escape && self.state.steps.marker.is_some() && self.state.tool == Tool::Select {
+            cx.action(fab::ui::steps::StepsAction::Show(None));
+            return true;
+        }
         if plain && model_keys && self.state.tool == Tool::MeasureFit {
             match ke.key_code {
                 KeyCode::KeyR => { cx.action(ShellAction::TurnFit); return true; }
@@ -2786,6 +2793,7 @@ impl App {
             }
             self.notice_is_preview = false;
             self.ui.window(cx, ids!(main_window)).set_title(cx, &format!("{} · Fab", self.status.name));
+            self.refresh_steps(cx, true);
         } else if !done.ok && !self.calls.pending.contains_key(&done.id) && !self.host.as_ref().and_then(|h| h.call_job(done.id)).and_then(|j| makepad_widgets::jobs::board().get(j)).is_some_and(|j| j.shown_elsewhere) {
             // A command of Fab's own failed: say why (a job shown in a place of its own, a load
             // on the view's progress card, says it there, and a cancelled load leaves the bed's
@@ -3967,6 +3975,7 @@ impl App {
     /// The render mode or workspace may have changed: the slice view is kept, the scene follows,
     /// and slicing starts or stops with what shows it.
     fn slice_view_follow(&mut self, cx: &mut Cx) {
+        self.sync_step_view(cx);
         self.sync_test_view(cx);
         let active = self.state.print.play.active;
         // Mechanics has no slice view and Monitor's is its own.
@@ -4011,9 +4020,9 @@ impl App {
         }
     }
 
-    /// The scene the view shows off the bed: the Test prints view's, or the plate's.
+    /// The scene the view shows off the bed: a step's, the Test prints view's, or the plate's.
     fn shown_scene(&self) -> Option<Arc<fab::model::Scene>> {
-        self.test_view.scene.clone().filter(|_| self.state.plate.whole.is_some()).or_else(|| self.model_scene.clone())
+        self.step_view.scene.clone().or_else(|| self.test_view.scene.clone().filter(|_| self.state.plate.whole.is_some())).or_else(|| self.model_scene.clone())
     }
 
     /// Show the bed alone or the whole plate, as the preview wants.
@@ -4062,22 +4071,10 @@ impl App {
         let Some(ev) = self.plate.clone().filter(|_| wanted) else {
             self.test_view.asked = None;
             self.test_view.scene = None;
-            if let Some(whole) = self.state.plate.whole.take() {
-                self.plate_revision += 1;
-                self.state.plate.parts = Arc::unwrap_or_clone(whole);
-                self.state.plate.revision = self.plate_revision;
-                self.show_eyes();
-                self.state.sync_plate_elements();
-                // Another workspace shows a scene of its own; Design the plate's, as it was left.
-                if let Some(scene) = self.model_scene.clone().filter(|_| self.state.ui.in_mode(PlateMode::Design) && !self.wants_bed_only()) {
-                    let kept = std::mem::take(&mut self.test_view.selected);
-                    let picked: Vec<_> = scene.elements.iter().filter(|e| kept.contains(&e.name)).map(|e| e.id).collect();
-                    cx.action(ShellAction::SceneUpdated { scene, frame: false });
-                    if !picked.is_empty() {
-                        cx.action(ShellAction::SelectSet(picked));
-                    }
-                }
-                self.ui.redraw(cx);
+            // A step's view holds the plate's parts while it shows: they come back as it leaves.
+            if self.step_view.scene.is_none() {
+                let kept = std::mem::take(&mut self.test_view.selected);
+                self.restore_whole(cx, kept);
             }
             return;
         };
@@ -4098,6 +4095,224 @@ impl App {
             log!("fab test print: the view's {} parts in {:.0} ms", plate.plate.parts.len(), t.elapsed().as_secs_f64() * 1e3);
             Cx::post_action(TestViewMade { gen, plate, scene });
         });
+    }
+
+    /// Put the plate's parts back where a view that swapped them (the Test prints view, a step)
+    /// held them, and the plate's own scene with the elements `kept` (by name) picked again.
+    fn restore_whole(&mut self, cx: &mut Cx, kept: Vec<String>) {
+        let Some(whole) = self.state.plate.whole.take() else { return };
+        self.plate_revision += 1;
+        self.state.plate.parts = Arc::unwrap_or_clone(whole);
+        self.state.plate.revision = self.plate_revision;
+        self.show_eyes();
+        self.state.sync_plate_elements();
+        // Another workspace shows a scene of its own; Design the plate's, as it was left.
+        if let Some(scene) = self.model_scene.clone().filter(|_| self.state.ui.in_mode(PlateMode::Design) && !self.wants_bed_only()) {
+            let picked: Vec<_> = scene.elements.iter().filter(|e| kept.contains(&e.name)).map(|e| e.id).collect();
+            cx.action(ShellAction::SceneUpdated { scene, frame: false });
+            if !picked.is_empty() {
+                cx.action(ShellAction::SelectSet(picked));
+            }
+        }
+        self.ui.redraw(cx);
+    }
+
+    /// Why a step cannot show in the view now (it shows in Design's model view only, with no
+    /// Test prints, Force, slice or code draft view on it).
+    fn step_preview_off(&self) -> Option<&'static str> {
+        let on = self.state.ui.in_mode(PlateMode::Design) && !self.state.print.test_mode && !self.state.force_shown() && !self.previewing && !self.slice_shown();
+        (!on).then_some(fab::ui::steps::PREVIEW_OFF)
+    }
+
+    /// The Steps editor's state from the program: the selected part's steps, each with what the
+    /// selector report says of it. `plate_changed`: a new plate came, so a step showing is
+    /// built again from it; else nothing changes unless the part or its steps did. The marker
+    /// stays on its step by id; a changed part or a step no longer there goes back to the end.
+    fn refresh_steps(&mut self, cx: &mut Cx, plate_changed: bool) {
+        use fab::ui::steps::{target, StepChip, StepsState};
+        let part = self.source_selection.first().cloned();
+        let steps = match (&part, &self.program) {
+            (Some(p), Some((c, _))) => fab_model::steps::part_steps(c, p),
+            _ => Vec::new(),
+        };
+        let instance = part.as_deref().and_then(fab_model::program::split_id).map(|(i, _)| i.to_string()).unwrap_or_default();
+        let name = part.as_ref().and_then(|p| self.state.plate.parts.iter().find(|x| x.object == *p)).map(|p| p.name.clone()).unwrap_or_default();
+        let s = &self.state.source;
+        let chips: Vec<StepChip> = steps.iter().map(|st| StepChip {
+            n: st.n,
+            id: st.id.clone(),
+            verb: st.verb.to_string(),
+            value: st.value.clone(),
+            line: st.line,
+            badges: st.uses.iter().map(|b| b.to_string()).collect(),
+            folded: st.uses.iter().map(|b| b.count).sum(),
+            off: st.off,
+            made_in: st.made_in.clone(),
+            shared_with: st.shared_with.clone(),
+            drift: s.drifted.iter().find(|(p, _)| *p == fab_model::program::part_id(&instance, &st.id)).map(|(_, what)| what.clone()),
+            lost: s.lost.iter().find(|(file, id, _)| *file == s.file && *id == st.id).map(|(_, _, what)| what.clone()),
+        }).collect();
+        let old = &self.state.steps;
+        let same = old.part == part && old.name == name && old.chips == chips;
+        if same && !plate_changed {
+            return;
+        }
+        // the marker's step, where it is now
+        let marker = (old.part == part).then_some(old.marker).flatten()
+            .and_then(|i| old.chips.get(i))
+            .and_then(|c| chips.iter().position(|n| n.id == c.id))
+            .and_then(|j| target(j, chips.len()));
+        let was_shown = old.shown.is_some() || old.busy.is_some();
+        self.step_view.steps = steps;
+        self.state.steps = StepsState { part, name, chips, ..Default::default() };
+        self.mark_step(cx, marker);
+        // the view keeps showing the step it showed until the rebuilt one arrives
+        if was_shown && self.state.steps.busy.is_some() {
+            self.state.steps.shown = marker;
+        }
+        self.ui.redraw(cx);
+    }
+
+    /// Mark step `to` (none: the end, the whole part): the view shows the part as it was built
+    /// there once its mesh is made, or says why it does not.
+    fn mark_step(&mut self, cx: &mut Cx, to: Option<usize>) {
+        let before = self.state.steps.marker;
+        self.state.steps.marker = to;
+        if before != to {
+            self.chat.refresh();
+        }
+        let Some(i) = to else {
+            self.leave_step_view(cx);
+            return;
+        };
+        if let Some(why) = self.step_preview_off() {
+            self.state.steps.preview_off = Some(why);
+            self.leave_step_view(cx);
+            return;
+        }
+        self.state.steps.preview_off = None;
+        let (Some((program, _)), Some(plate), Some(ghosts)) = (self.program.as_ref(), self.plate.as_ref(), self.ghosts.as_ref()) else { return };
+        let Some(part) = self.state.steps.part.clone() else { return };
+        let (Some(index), Some(step), Some((instance, _))) = (plate.plate.parts.iter().position(|p| p.object == part), self.step_view.steps.get(i), fab_model::program::split_id(&part)) else { return };
+        self.step_view.gen += 1;
+        self.state.steps.busy = Some(i);
+        ghosts.step(ghost::StepRequest {
+            gen: self.step_view.gen,
+            program: program.clone(),
+            plate: plate.clone(),
+            name: self.status.name.clone(),
+            instance: instance.to_string(),
+            solid: step.solid,
+            part: index,
+            n: step.n,
+            of: self.state.steps.chips.len(),
+        });
+    }
+
+    /// Go back to the whole part: a step still being made is dropped, and the plate's parts and
+    /// scene come back where a step's had replaced them.
+    fn leave_step_view(&mut self, cx: &mut Cx) {
+        self.step_view.gen += 1;
+        if let Some(ghosts) = &self.ghosts {
+            ghosts.cancel_steps();
+        }
+        self.state.steps.busy = None;
+        self.state.steps.shown = None;
+        if self.step_view.scene.take().is_some() {
+            self.state.ghost_copies.clear();
+            let kept = std::mem::take(&mut self.step_view.selected);
+            self.restore_whole(cx, kept);
+        }
+        self.ui.redraw(cx);
+    }
+
+    /// The render mode or workspace may have changed: a step marked shows again where it can, and
+    /// goes back to the whole part where it cannot.
+    fn sync_step_view(&mut self, cx: &mut Cx) {
+        let Some(i) = self.state.steps.marker else { return };
+        let off = self.step_preview_off();
+        if off.is_some() != self.state.steps.preview_off.is_some() {
+            self.mark_step(cx, Some(i));
+        }
+    }
+
+    /// A step's part and scene came from the worker: the newest asked for shows, as the Test
+    /// prints view's pieces do, with the whole part again beside it as a ghost.
+    fn show_step(&mut self, cx: &mut Cx, made: &ghost::StepShown) {
+        let Some(marker) = self.state.steps.marker.filter(|_| made.gen == self.step_view.gen) else { return };
+        let started = std::time::Instant::now();
+        self.plate_revision += 1;
+        let pieces = plate_edit::plate_info(self.program.as_ref().map(|(c, _)| c.as_ref()), &made.plate, self.plate_revision).parts;
+        let names: Vec<String> = {
+            let s = &self.state;
+            s.scene_state.selection.set.iter().filter_map(|e| s.scene.element(*e)).map(|e| e.name.clone()).collect()
+        };
+        if !names.is_empty() {
+            self.step_view.selected = names;
+        }
+        if self.state.plate.whole.is_none() {
+            self.state.plate.whole = Some(Arc::new(std::mem::replace(&mut self.state.plate.parts, pieces)));
+        } else {
+            self.state.plate.parts = pieces;
+        }
+        self.state.plate.revision = self.plate_revision;
+        self.show_eyes();
+        self.state.sync_plate_elements();
+        // the whole part's ghost: its piece draws see-through in the ghost pass, lightened so it
+        // reads apart from the step drawn in the part's own colour
+        let part = self.state.steps.part.clone().unwrap_or_default();
+        let ghost = plate_scene::whole_name(&part);
+        let light = |c: [f32; 4]| [c[0] + (1.0 - c[0]) * 0.6, c[1] + (1.0 - c[1]) * 0.6, c[2] + (1.0 - c[2]) * 0.6, c[3]];
+        self.state.ghost_copies = made.scene.elements.iter().find(|e| e.name == ghost).zip(made.plate.plate.parts.iter().find(|p| p.object == part))
+            .map(|(e, p)| (e.id, light(p.color))).into_iter().collect();
+        self.step_view.scene = Some(made.scene.clone());
+        self.state.steps.shown = Some(marker);
+        self.state.steps.busy = None;
+        if !self.wants_bed_only() {
+            let picked: Vec<_> = made.scene.elements.iter().filter(|e| self.step_view.selected.contains(&e.name)).map(|e| e.id).collect();
+            cx.action(ShellAction::SceneUpdated { scene: made.scene.clone(), frame: false });
+            if !picked.is_empty() {
+                cx.action(ShellAction::SelectSet(picked));
+            }
+        }
+        self.ui.redraw(cx);
+        log!("fab steps: step {}/{} of {} shown: mesh {:.0} ms, scene {:.0} ms, swap {:.0} ms", made.n, made.of, part, made.mesh_ms, made.scene_ms, started.elapsed().as_secs_f64() * 1e3);
+    }
+
+    /// What the Steps editor asks for.
+    fn steps_action(&mut self, cx: &mut Cx, a: &fab::ui::steps::StepsAction) {
+        use fab::ui::code::SourceAction as S;
+        use fab::ui::steps::StepsAction as A;
+        match a {
+            A::Show(to) => {
+                if let Some(chip) = to.and_then(|i| self.state.steps.chips.get(i)) {
+                    // Selected as a click on its Features row is: its line lights up in the code.
+                    let (id, line) = (chip.id.clone(), chip.line);
+                    let part = self.state.steps.part.clone();
+                    let own_part = self.state.source.feature(&id).is_some_and(|f| {
+                        code_edit::part_of_row(&self.state.source, &self.state.plate.parts, f).and_then(|i| self.state.plate.parts.get(i)).map(|p| &p.object) == part.as_ref()
+                    });
+                    if own_part {
+                        self.source_action(cx, &S::Select { id, reveal: true });
+                    } else {
+                        self.view_source(cx, &self.state.source.file.clone());
+                        self.state.source.reveal = (self.state.source.reveal.0 + 1, line.saturating_sub(1) as usize);
+                        if self.state.source.feature(&id).is_some() {
+                            self.state.source.selected = Some(id);
+                        }
+                    }
+                }
+                self.mark_step(cx, *to);
+            }
+            A::HoverBadge(over) => {
+                let id = over.and_then(|(chip, badge)| {
+                    let first = self.step_view.steps.get(chip)?.uses.get(badge)?.first;
+                    let (program, _) = self.program.as_ref()?;
+                    Some(program.instance(&self.state.source.instance)?.script.program.solids.get(first)?.id.clone())
+                });
+                self.source_action(cx, &S::HoverFeature(id));
+            }
+        }
     }
 
     /// The newest pieces made are what the view shows.
@@ -4405,6 +4620,10 @@ impl App {
                 tab.sites = self.state.source.sites.clone();
             }
             cx.redraw_all();
+        }
+        // the program changes only on a commit, which refreshes the steps itself
+        if changed {
+            self.refresh_steps(cx, false);
         }
         if changed {
             let focused = if self.source_selection.is_empty() { self.state.source.tabs.first().map(|t| t.file.clone()) } else { Some(file) };
@@ -5161,6 +5380,12 @@ impl MatchEvent for App {
             }
             if let Some(made) = action.downcast_ref::<TestViewMade>() {
                 self.show_test_view(cx, made);
+            }
+            if let Some(made) = action.downcast_ref::<ghost::StepShown>() {
+                self.show_step(cx, made);
+            }
+            if let Some(a) = action.downcast_ref::<fab::ui::steps::StepsAction>() {
+                self.steps_action(cx, a);
             }
             if let Some(live_slice::LiveAction::AiWait) = action.downcast_ref::<live_slice::LiveAction>() {
                 self.slice_view_follow(cx);
@@ -6899,6 +7124,12 @@ impl ChatHost for App {
             target.context.push('\n');
             target.context.push_str(&self.since.words);
         }
+        // a step the view shows the part at
+        if let (Some(i), Some(part)) = (self.state.steps.shown, &self.state.steps.part) {
+            if let Some(c) = self.state.steps.chips.get(i) {
+                target.context.push_str(&format!("\nThe person is looking at step {} of {} of {part} ({}, {}{}): the view shows the part as it was at that step; the part itself is whole and prints all {}.", c.n, self.state.steps.chips.len(), c.id, c.verb, c.value.as_ref().map(|v| format!(" {v}")).unwrap_or_default(), self.state.steps.chips.len()));
+            }
+        }
         // and what they picked, as chips
         target.attachments = picks::attachments(&self.picks);
         (target, suggestions)
@@ -6966,6 +7197,20 @@ struct TestView {
     revision: u64,
     /// The plate's elements picked when it showed, by name.
     selected: Vec<String>,
+}
+
+/// The Steps editor's view: the selected part as it was at a step, for as long as the marker
+/// stays on it and Design shows the model.
+#[derive(Default)]
+struct StepView {
+    /// Tells the newest step asked for from any before it.
+    gen: u64,
+    /// The scene of the step showing.
+    scene: Option<Arc<fab::model::Scene>>,
+    /// The plate's elements picked when it showed, by name.
+    selected: Vec<String>,
+    /// The marked part's steps as the program has them.
+    steps: Vec<fab_model::steps::Step>,
 }
 
 /// What a Test prints view is made from.

@@ -43,11 +43,44 @@ pub struct AreasRequest {
 #[derive(Debug)]
 pub struct AreasAction(pub u64, pub Arc<Vec<MarkedArea>>);
 
+/// One step of a part's build to show: the part's mesh as it was at `solid`, built off the UI
+/// thread from the program the plate was made from.
+pub struct StepRequest {
+    pub gen: u64,
+    pub program: Arc<fab_model::program::Compiled>,
+    /// The plate the part is on: its whole mesh and frame, and what else is shown.
+    pub plate: Arc<fab_model::eval::Evaluated>,
+    /// The scene's name.
+    pub name: String,
+    pub instance: String,
+    /// The step's solid in the instance's script.
+    pub solid: usize,
+    /// The placed part, an index into `plate`'s parts.
+    pub part: usize,
+    /// The step's number and the part's step count, for the log.
+    pub n: usize,
+    pub of: usize,
+}
+
+/// A step's plate and scene, ready to show.
+#[derive(Debug)]
+pub struct StepShown {
+    pub gen: u64,
+    pub n: usize,
+    pub of: usize,
+    pub plate: Arc<fab_model::eval::Evaluated>,
+    pub scene: Arc<fab::model::Scene>,
+    pub mesh_ms: f64,
+    pub scene_ms: f64,
+}
+
 pub struct GhostWorker {
     strand: Strand<fab_model::eval::Evaluator>,
     version: Version,
     /// The areas' own: a ghost never drops them, nor they a ghost.
     areas: Version,
+    /// The step requests' own: they replace only each other.
+    steps: Version,
 }
 
 impl GhostWorker {
@@ -58,6 +91,7 @@ impl GhostWorker {
             strand: Strand::with_state(&cx.task_pool(), "fab ghost", eval),
             version: Version::new(),
             areas: Version::new(),
+            steps: Version::new(),
         }
     }
 
@@ -67,6 +101,44 @@ impl GhostWorker {
             let areas = build_areas(eval, &req);
             Cx::post_action(AreasAction(req.gen, Arc::new(areas)));
         }).detach();
+    }
+
+    /// Replace queued step builds with this one. The running one stops at its next check once a
+    /// newer request is queued; a stale or failed build posts nothing.
+    pub fn step(&self, req: StepRequest) {
+        let ticket = self.steps.next();
+        let stale = ticket.clone();
+        self.strand.submit(Class::Interactive, ticket, move |eval| {
+            let started = std::time::Instant::now();
+            let cancelled = || stale.is_stale();
+            let Some(inst) = req.program.instance(&req.instance) else { return };
+            let Some(frame) = req.plate.placed_frame(req.part).copied() else { return };
+            let render = match eval.step_render(&inst.script, req.solid, &frame, Some(&cancelled)) {
+                Ok(render) => render,
+                Err(e) => {
+                    if !stale.is_stale() {
+                        log!("fab steps: step {}/{} of {} failed: {e}", req.n, req.of, req.instance);
+                    }
+                    return;
+                }
+            };
+            if stale.is_stale() {
+                return;
+            }
+            let mesh_ms = started.elapsed().as_secs_f64() * 1e3;
+            let shown = req.plate.with_step(req.part, render);
+            let scene = crate::plate_scene::build_step(&shown, &req.name, req.part, &req.plate.render[req.part]);
+            let scene_ms = started.elapsed().as_secs_f64() * 1e3 - mesh_ms;
+            if stale.is_stale() {
+                return;
+            }
+            Cx::post_action(StepShown { gen: req.gen, n: req.n, of: req.of, plate: Arc::new(shown), scene, mesh_ms, scene_ms });
+        }).detach();
+    }
+
+    /// Drop the step being built and any queued: the view went back to the whole part.
+    pub fn cancel_steps(&self) {
+        self.steps.bump();
     }
 
     /// Replace queued ghosts; publish the running ghost before taking the newest.

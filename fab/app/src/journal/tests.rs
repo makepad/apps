@@ -9,7 +9,7 @@ pub(crate) fn temp() -> PathBuf {
 }
 
 fn call() -> Record {
-    Record::Call { time: time_ms(), actor: s("person"), action: "elec.check.list".into(), args: obj(vec![]) }
+    Record::Call { reference: "call-fixture".into(), time: time_ms(), actor: s("person"), action: "elec.check.list".into(), args: obj(vec![]) }
 }
 
 #[test]
@@ -83,11 +83,11 @@ fn rebuild_applies_only_the_requested_prefix() {
     let change = |before: &[u8], after: &[u8]| Change::whole(name.into(), Some(before), Some(Arc::from(after)));
     journal.send(Record::Checkpoint(Arc::new([(name.into(), Arc::from(&b"one"[..]))].into())));
     let call_id = journal.send(call());
-    let at = journal.send(Record::Effect { call: None, seq: 7, actor: s("person"), label: "type".into(), action: None, changes: vec![Change {
+    let at = journal.send(Record::Effect { call: None, foreign: None, seq: 7, actor: s("person"), label: "type".into(), action: None, changes: vec![Change {
         name: name.into(), before: Some(sha256_hex(b"one")), after: Some(sha256_hex(b"once")),
         edits: vec![(2, 2, "c".into())], blob: None,
     }] });
-    journal.send(Record::Done { call: call_id, outcome: "ok", reply: "ok".into(), seqs: vec![7] });
+    journal.send(Record::Done { call: call_id, outcome: "ok", reply: "ok".into(), seqs: vec![7], elsewhere: Default::default() });
     journal.send(Record::History { undo: true, before: Some(7), after: None, changes: vec![change(b"once", b"one")] });
     journal.send(Record::Reload(vec![change(b"one", b"outside")]));
     drop(journal);
@@ -221,5 +221,99 @@ fn demo_reserves_its_journal_privately_and_save_adopts_it() {
     session.save(Some(root.join("saved.fab.splash"))).unwrap();
     assert_eq!(session.plate.as_deref(), Some(id.as_str()));
     assert_eq!(store.list().len(), 1);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn new_plate_import_links_the_origin_and_rebuilds_each_plate_independently() {
+    use fab_elec_design::By;
+    let root = temp();
+    let store = fab_ai::plates::PlateStore::under(&root.join("settings"), &root.join("projects"));
+    let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), root.join("documents"));
+    session.store = Some(store.clone());
+    let context = ModelJournal::default();
+    context.install(&mut session, None);
+    let manifest = root.join("first.fab.splash");
+    let first = b"// as opened\nuse mod.fab.*\n";
+    fs::write(&manifest, first).unwrap();
+    session.open(&manifest).unwrap();
+    let a = Plate::opened(&mut session).unwrap();
+    let a_id = session.plate.clone().unwrap();
+    let dir_a = store.dir(&a_id).join("journal");
+    // A pending read gives the import the same local number as B's first read.
+    let held = Call::begin(&a, By::Person, "inspect", obj(vec![]));
+    let mesh = root.join("solid.obj");
+    fs::write(&mesh, b"v 0 0 0\nv 5 0 0\nv 0 5 0\nv 0 0 5\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n").unwrap();
+    let by = By::Agent { call: 23 };
+    let call = Call::begin(&a, by, "fab.import", obj(vec![("path", s(mesh.to_str().unwrap())), ("new_plate", Value::Bool(true))]));
+    let reply = context.during(Some(Work::new(by, Some(&call))), || session.as_author(fab_ai::Author::Agent).import_file(&mesh, true));
+    assert!(reply.ok, "new-plate import must commit");
+    call.done("ok", reply.text);
+    held.done("ok", "{}".into());
+    let b = Plate::opened(&mut session).unwrap();
+    let b_id = session.plate.clone().unwrap();
+    assert_ne!(a_id, b_id);
+    let dir_b = store.dir(&b_id).join("journal");
+    Call::begin(&b, By::Person, "inspect", obj(vec![])).done("ok", "{}".into());
+    a.measured_writer()();
+    b.measured_writer()();
+    let a_rows = read_rows(&dir_a).unwrap();
+    let b_rows = read_rows(&dir_b).unwrap();
+    let find = |rows: &[Value], key, val| rows.iter().find(|row| row.get(key).and_then(Value::as_str) == Some(val)).unwrap().clone();
+    let import = find(&a_rows, "action", "fab.import");
+    let local = find(&b_rows, "kind", "call");
+    let effect = find(&b_rows, "kind", "effect");
+    assert_eq!(import.get("id"), local.get("id"), "the two real calls must collide numerically");
+    assert_ne!(import.get("ref"), local.get("ref"));
+    assert_eq!(effect.get("call"), Some(&Value::Null));
+    assert_eq!(effect.get("call_ref"), import.get("ref"));
+    assert_eq!(effect.get("call_journal"), Some(&s(&a_id)));
+    let done = a_rows.iter().find(|r| r.get("outcome").is_some() && r.get("id") == import.get("id")).unwrap();
+    assert_eq!(done.get("seqs").unwrap().as_arr().unwrap().len(), 0);
+    let elsewhere = done.get("elsewhere").unwrap().as_arr().unwrap();
+    assert_eq!(elsewhere, [obj(vec![("journal", s(&b_id)), ("seqs", Value::Arr(vec![effect.get("seq").unwrap().clone()]))])]);
+
+    let copy_a = root.join("copy-a");
+    rebuild(&dir_a, None, &copy_a).unwrap();
+    assert_eq!(fs::read_dir(&copy_a).unwrap().count(), 1);
+    assert_eq!(fs::read(copy_a.join("first.fab.splash")).unwrap(), first);
+    let check_b = |name| {
+        let copy = root.join(name);
+        rebuild(&dir_b, None, &copy).unwrap();
+        assert_eq!(fs::read_to_string(copy.join("model.fab.splash")).unwrap(), session.model.project_text());
+        for (file, source) in &session.model.state().scripts {
+            assert_eq!(fs::read_to_string(copy.join(file)).unwrap(), *source);
+        }
+    };
+    check_b("copy-b");
+    // A reader of the change stream is independent of the call-link schema.
+    let mut unknown = effect;
+    if let Value::Obj(fields) = &mut unknown {
+        fields.retain(|(key, _)| !matches!(key.as_str(), "call" | "call_journal" | "order" | "changes"));
+        fields.extend([("call".into(), s("future link")), ("order".into(), number(Journal::last_order(&dir_b).unwrap() + 1)),
+            ("changes".into(), Value::Arr(vec![]))]);
+    }
+    writeln!(OpenOptions::new().append(true).open(dir_b.join(LOG)).unwrap(), "{}", unknown.to_json()).unwrap();
+    check_b("copy-b-future");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn undelivered_and_cancelled_panel_replies_finish_once() {
+    let root = temp();
+    let dir = root.join("journal");
+    let plate = Plate::testing(&dir, "model.fab.splash", &Default::default());
+    drop(PersonReply::begin(&plate, "abandoned", obj(vec![])));
+    for (tool, ok, text) in [("finished", true, "{}"), ("failed", false, "{error: \"refused\"}"),
+        ("stopped", false, "{error: \"cancelled\"}")] {
+        let work = PersonReply::begin(&plate, tool, obj(vec![]));
+        let reply = work.person.clone().unwrap();
+        drop(work);
+        reply.receive(ok, text);
+    }
+    plate.measured_writer()();
+    let rows = read_rows(&dir).unwrap();
+    let outcomes: Vec<_> = rows.iter().filter_map(|r| r.get("outcome")?.as_str()).collect();
+    assert_eq!(outcomes, ["cancelled", "ok", "refused", "cancelled"]);
     fs::remove_dir_all(root).unwrap();
 }

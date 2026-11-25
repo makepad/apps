@@ -1068,7 +1068,8 @@ impl App {
         self.send_typing();
         self.start_elec(cx);
         if let Some(elec) = &mut self.elec {
-            elec.run_action(cx, action, fields, electronics_actor(self.chat_caller, id), Some(id));
+            let Some(work) = self.calls.work_for(id, tool) else { return };
+            elec.tool_action(cx, action, fields, id, work);
         }
         self.elec_answers();
     }
@@ -1115,7 +1116,8 @@ impl App {
         self.start_elec(cx);
         if let Some(elec) = &mut self.elec {
             let ask = crate::elec_host::TextAsk { doc: doc.to_string(), rev, change };
-            elec.run_text(cx, ask, electronics_actor(self.chat_caller, id), Some(id));
+            let Some(work) = self.calls.work_for(id, fab_ai::ELEC_TEXT_TOOL) else { return };
+            elec.tool_text(cx, ask, id, work);
         }
         self.elec_answers();
     }
@@ -1935,7 +1937,7 @@ impl App {
     /// project's print colours.
     fn colour_picture(&mut self, path: std::path::PathBuf) {
         let Some(host) = &mut self.host else { return };
-        self.picture_calls.push(host.call("picture", json::obj(vec![("image", json::s(&path.display().to_string()))])));
+        self.picture_calls.push(host.call_as_person("picture", json::obj(vec![("image", json::s(&path.display().to_string()))])));
     }
 
     fn image_to_part(&mut self, path: std::path::PathBuf) {
@@ -2268,7 +2270,7 @@ impl App {
             let Some(h) = self.status.head else { return };
             args.push(("expected", json::s(h.text())));
         }
-        host.call(tool, json::obj(args));
+        host.call_as_person(tool, json::obj(args));
     }
 
     /// A finished worker job: swap the plate in, answer the chat's call.
@@ -2336,6 +2338,8 @@ impl App {
     }
 
     fn host_done(&mut self, cx: &mut Cx, done: &model_host::Done) {
+        if let Some(plate) = &done.status.journal { plate.attach(&cx.thread_spawner()); }
+        if let Some(host) = &mut self.host { host.receive_done(done); }
         self.round_done(cx, done);
         live_slice::load_over(done.id);
         self.picks_done(cx, done);
@@ -2370,7 +2374,7 @@ impl App {
                 fetch.close_board();
             }
             switch_watch::shown();
-            self.forget_marks();
+            self.forget_marks(false);
             // The boards of the plate it replaced go with it: the new plate's come with its
             // electronics load, and a plate without electronics has none.
             self.state.elec_scene = None;
@@ -2446,7 +2450,7 @@ impl App {
             self.strength_call = None;
             if done.ok && makepad_script::syntax::parse_value(&done.text).is_ok_and(|v| v.field("done").is_some()) {
                 self.state.ui.strength.after.clear();
-                self.find_weak_spots();
+                self.find_weak_spots(false);
                 self.state.ui.strength.busy = Some(fab::ui::strength::WAITING_FOR_SLICE);
             } else {
                 self.strength_found(done.ok, &done.text);
@@ -2957,8 +2961,9 @@ impl App {
                 continue;
             };
             let (id, tool, args, picture) = self.held_pictures.remove(at);
+            let Some(work) = self.calls.work_for(id, &tool) else { continue };
             match kept {
-                Ok(path) => host.chat_call_as(id, &tool, picture_args(&tool, args, &picture.name, &path)),
+                Ok(path) => host.chat_call_as(id, &tool, picture_args(&tool, args, &picture.name, &path), work.clone()),
                 Err(error) => self.calls.finish(id, chat::Answer { ok: false, text: format!("{{error: {}}}", fab_ai::out::quote(&error)), images: Vec::new() }),
             }
         }
@@ -3963,7 +3968,7 @@ impl App {
 
     /// The Strength editor's find: the tool the AI calls, off the model worker, which waits for the
     /// plate's slice when none is made.
-    fn find_weak_spots(&mut self) {
+    fn find_weak_spots(&mut self, person: bool) {
         let view = &mut self.state.ui.strength;
         // the panel shows every row: a reply's size bounds what the AI is sent, not a list on screen
         let mut args = vec![("goal", json::s(if view.goal == 1 { "supports" } else { "strength" })), ("whole", json::Value::Bool(true))];
@@ -3980,7 +3985,8 @@ impl App {
         if let Some(host) = &mut self.host {
             self.state.ui.strength.busy = Some(fab::ui::strength::READING);
             self.strength_key = live_slice::latest_toolpaths_key();
-            self.strength_call = Some(host.call(fab_ai::strength_plan::TOOL, json::obj(args)));
+            self.strength_call = Some(if person { host.call_as_person(fab_ai::strength_plan::TOOL, json::obj(args)) }
+                else { host.call(fab_ai::strength_plan::TOOL, json::obj(args)) });
         }
     }
 
@@ -4988,18 +4994,21 @@ impl App {
                 let Some(made) = made.lock().ok().and_then(|mut m| m.take()) else { return };
                 let Some(host) = &mut self.host else { return };
                 let id = r.call.unwrap_or_else(|| host.reserve_call_id());
-                if let Some(call) = r.call {
+                let work = if let Some(call) = r.call {
+                    let Some(work) = self.calls.work_for(call, fab_ai::img2mesh::TOOL).cloned() else { return };
                     let mut card = r.task();
                     card.stage = "putting it on the plate".into();
                     self.calls.tasks.insert(call, card);
-                }
-                host.import_mesh(id, made, r.call.is_some());
+                    Some(work)
+                } else { None };
+                host.import_mesh(id, made, work);
             }
             E::Failed { job, error, cancelled } => {
                 let Some(r) = self.img2mesh.finish(*job) else { return };
                 if let Some(call) = r.call {
                     if *cancelled {
-                        self.calls.pending.remove(&call);
+                        self.calls.cancel(call);
+                        self.calls.finish(call, chat::Answer { ok: false, text: "cancelled".into(), images: Vec::new() });
                     } else {
                         let mut card = r.task();
                         card.stage = "failed".into();
@@ -5550,7 +5559,7 @@ impl MatchEvent for App {
             if let Some(a) = action.downcast_ref::<fab::ui::strength::StrengthAction>() {
                 fab::ui::strength::apply(&mut self.state, a);
                 match a {
-                    fab::ui::strength::StrengthAction::Find => self.find_weak_spots(),
+                    fab::ui::strength::StrengthAction::Find => self.find_weak_spots(true),
                     fab::ui::strength::StrengthAction::Apply => self.apply_strength(),
                     fab::ui::strength::StrengthAction::TestPrint(id) => self.test_print_spot(id),
                     _ => {}
@@ -5715,6 +5724,7 @@ impl MatchEvent for App {
                     HostAction::Ready => {}
                     HostAction::Quit { id } => {
                         if self.quitting == Some(*id) {
+                            if let Some(host) = &mut self.host { host.cancel_unanswered(); }
                             self.journal_quit.saved = true;
                             self.poll_quit(cx);
                         }
@@ -5852,12 +5862,14 @@ impl MatchEvent for App {
                             }
                         }
                     }
-                    HostAction::Answered { id, ok, text } if self.strength_call == Some(*id) => {
+                    HostAction::Answered { id, ok, text, person } if self.strength_call == Some(*id) => {
+                        if let Some(person) = person { person.receive(*ok, text); }
                         self.strength_call = None;
                         self.strength_found(*ok, text);
                         cx.redraw_all();
                     }
-                    HostAction::Answered { id, ok, text } => {
+                    HostAction::Answered { id, ok, text, person } => {
+                        if let Some(person) = person { person.receive(*ok, text); }
                         self.calls.finish(*id, chat::Answer { ok: *ok, text: if *ok { text.clone() } else { shown_error(text) }, images: Vec::new() });
                     }
                     HostAction::VariantsFitted { id, round } => {
@@ -6431,7 +6443,7 @@ impl AppMain for App {
             self.send_typing();
             if let Some(host) = &mut self.host {
                 for (id, tool, args) in std::mem::take(&mut self.held_switches) {
-                    host.chat_call_as(id, &tool, args);
+                    if let Some(work) = self.calls.work_for(id, &tool) { host.chat_call_as(id, &tool, args, work.clone()); }
                 }
             }
         }
@@ -6981,6 +6993,7 @@ impl App {
             return;
         }
         let Some(held) = self.held_layout.pop_front() else { return };
+        if self.calls.work_for(held.id, &held.tool).is_none() { return }
         let waited = held.hand.then(|| Cx::time_now() - held.since);
         let answer = self.workspace_answer(cx, &held.tool, &held.args, held.turn, waited);
         self.calls.finish(held.id, answer);
@@ -7065,76 +7078,34 @@ fn the_colour_mode_tool_sets_and_reads_the_viewport() {
     assert_eq!(state.print.revision, revision, "selecting a display mode changes no print input");
 }
 
-impl ChatHost for App {
-    fn chat_dock(&mut self) -> &mut ChatDock {
-        &mut self.chat
-    }
-
-    fn chat_window(&self) -> WidgetRef {
-        self.ui.clone()
-    }
-
-    fn chat_services(&mut self) -> Vec<ServiceManifest> {
-        chat::services()
-    }
-
-    /// Electronics steps carry the caller. Conversation calls also link model steps to the turn.
-    fn chat_turn_call(&mut self, cx: &mut Cx, tool: &str, args: Value, caller: ChatCaller) -> u64 {
-        let previous = std::mem::replace(&mut self.chat_caller, caller);
-        let weighs = chat::short_tool(tool) == "measure" && args.get("what").and_then(Value::as_str) == Some("mass");
-        let id = self.chat_call(cx, tool, args);
-        self.chat_caller = previous;
-        if weighs {
-            self.mass_ai_calls.push(id);
-        }
-        if let ChatCaller::Turn(turn) = caller {
-            self.turn_undo.call(id, turn);
-        }
-        self.follow_turn();
-        id
-    }
-
-    fn chat_turn_started(&mut self, cx: &mut Cx, _turn: u64) {
-        self.mass_turn_started(cx);
-        // the line took what the person changed: the next one tells what comes after
-        self.since.mark(&self.status.steps, true);
-        self.chat.refresh();
-    }
-
-    fn chat_call(&mut self, cx: &mut Cx, tool: &str, args: Value) -> u64 {
+impl App {
+    fn dispatch_tool(&mut self, cx: &mut Cx, id: u64, tool: &str, args: Value) {
         let tool = chat::short_tool(tool).to_string();
         if let Err(refused) = fab_ai::check_arguments(&tool, &args) {
-            let Some(host) = &mut self.host else { return 0 };
-            let id = host.reserve_call_id();
             self.calls.pending.insert(id, tool);
             self.calls.finish(id, chat::Answer { ok: false, text: format!("{{error: {}}}", fab_ai::out::quote(&refused)), images: Vec::new() });
-            return id;
+            return;
         }
         // Another document for the bed: what the person typed or is dragging lands on this one first.
         if switches_bed(&tool, &args) {
             self.bed_asked();
             self.send_typing();
             if self.gesture_live() {
-                let Some(host) = &mut self.host else { return 0 };
-                let id = host.reserve_call_id();
                 self.calls.pending.insert(id, tool.clone());
                 self.held_switches.push((id, tool, args));
-                return id;
+                return;
             }
         }
         if matches!(tool.as_str(), "apply" | "script" | "exact" | "edges" | "weave" | "place" | "lay_flat" | "new") || tool == fab_ai::img2mesh::TOOL {
             self.startup_monitor_done = true;
         }
-        let Some(host) = &mut self.host else { return 0 };
         if fab_ai::ELEC_TOOLS.iter().any(|(name, _, _)| *name == tool) || tool == fab_ai::ELEC_TEXT_TOOL {
-            let id = host.reserve_call_id();
             self.calls.pending.insert(id, tool.clone());
             self.elec_call(cx, id, &tool, &args);
-            return id;
+            return;
         }
         if tool == "print" {
             // Opens the confirm row only: the user's Start print is the one way to start a print.
-            let id = host.reserve_call_id();
             self.calls.pending.insert(id, tool);
             let verdict = match &self.state.print.print_check {
                 _ if self.state.print.printer.is_none() => "No printer is linked.".to_string(),
@@ -7145,10 +7116,9 @@ impl ChatHost for App {
             };
             cx.action(fab::print::PrintAction::AskPrint(true));
             self.calls.finish(id, chat::Answer { ok: true, text: verdict, images: Vec::new() });
-            return id;
+            return;
         }
         if tool == "workspace" || tool == "workspace_edit" || tool == "show" {
-            let id = host.reserve_call_id();
             self.calls.pending.insert(id, tool.clone());
             // never under the person's hand: a layout change while a button, a finger or a key is
             // down applies once it lets go, after any held before it; and every call after the
@@ -7156,14 +7126,13 @@ impl ChatHost for App {
             if (tool != "workspace" && self.hand.down()) || self.layout_in_flight || !self.held_layout.is_empty() {
                 let hand = self.hand.down();
                 self.held_layout.push_back(HeldLayout { id, turn: self.chat_caller.turn().unwrap_or(0), tool, args, since: Cx::time_now(), hand });
-                return id;
+                return;
             }
             let answer = self.workspace_answer(cx, &tool, &args, self.chat_caller.turn().unwrap_or(0), None);
             self.calls.finish(id, answer);
-            return id;
+            return;
         }
         if tool == "voice" {
-            let id = host.reserve_call_id();
             self.calls.pending.insert(id, tool);
             let listen = match &args {
                 Value::Obj(fields) => fields.iter().find(|(k, _)| k == "listen").and_then(|(_, v)| if let Value::Bool(b) = v { Some(*b) } else { None }),
@@ -7178,17 +7147,15 @@ impl ChatHost for App {
                 Err(text) => (false, text),
             };
             self.calls.finish(id, chat::Answer { ok, text: format!("{{voice: {}}}", fab_ai::out::quote(&text)), images: Vec::new() });
-            return id;
+            return;
         }
         if tool == "test_print" && matches!(args.get("action").and_then(Value::as_str), Some("mode" | "read")) {
-            let id = host.reserve_call_id();
             self.calls.pending.insert(id, tool);
             let answer = self.test_print_answer(cx, &args);
             self.calls.finish(id, answer);
-            return id;
+            return;
         }
         if tool == "colour_mode" {
-            let id = host.reserve_call_id();
             self.calls.pending.insert(id, tool);
             let answer = colour_mode_answer(&args, |action| {
                 if let Some(action) = action {
@@ -7197,20 +7164,18 @@ impl ChatHost for App {
                 &self.state
             });
             self.calls.finish(id, answer);
-            return id;
+            return;
         }
         if tool == "force" {
-            let id = host.reserve_call_id();
             self.calls.pending.insert(id, tool);
             match self.show_force(cx, &args) {
                 Ok(()) => self.force_calls.push((id, false)),
                 Err(why) => self.calls.finish(id, chat::Answer { ok: false, text: format!("{{error: {}}}", fab_ai::out::quote(&why)), images: Vec::new() }),
             }
-            return id;
+            return;
         }
         if tool == "slice" {
             use fab_ai::out;
-            let id = host.reserve_call_id();
             self.calls.pending.insert(id, tool);
             let p = &self.state.print;
             let (state, fraction) = p.slice_state();
@@ -7254,19 +7219,17 @@ impl ChatHost for App {
                 }
             }
             self.calls.finish(id, chat::Answer { ok: true, text: out::text(&out::obj(fields)), images: Vec::new() });
-            return id;
+            return;
         }
         if tool == "printer" {
-            let id = host.reserve_call_id();
             self.calls.pending.insert(id, tool);
             let colours = print::colours_json(&self.state.print.colors);
             let text = self.state.print.printer.as_ref().map(|p| p.inspect(colours.clone()).to_json())
                 .unwrap_or_else(|| makepad_strict_json::obj(vec![("status", makepad_strict_json::s("Not configured")), ("ams", makepad_strict_json::Value::Arr(Vec::new())), ("colours", colours)]).to_json());
             self.calls.finish(id, chat::Answer { ok: true, text, images: Vec::new() });
-            return id;
+            return;
         }
         if tool == fab_ai::img2mesh::TOOL {
-            let id = host.reserve_call_id();
             self.calls.pending.insert(id, tool);
             let started = fab_ai::img2mesh::parse_args(&args).and_then(|request| {
                 let path = std::path::PathBuf::from(&request.image);
@@ -7283,10 +7246,10 @@ impl ChatHost for App {
             match started {
                 Ok((request, picture)) => {
                     self.img2mesh.start(Some(id), request, picture);
-                    }
+                }
                 Err(error) => self.calls.finish(id, chat::Answer { ok: false, text: format!("{{error: {}}}", fab_ai::out::quote(&error)), images: Vec::new() }),
             }
-            return id;
+            return;
         }
         // A picture the person sent in the chat, by its name: the call goes once its file is.
         let picture = match picture_key(&tool) {
@@ -7296,22 +7259,73 @@ impl ChatHost for App {
         match picture {
             Ok(None) => {}
             Ok(Some(picture)) => {
-                let id = host.reserve_call_id();
                 self.calls.pending.insert(id, tool.clone());
                 self.held_pictures.push((id, tool, args, picture));
                 self.release_pictures();
-                return id;
+                return;
             }
             Err(error) => {
-                let id = host.reserve_call_id();
                 self.calls.pending.insert(id, tool);
                 self.calls.finish(id, chat::Answer { ok: false, text: format!("{{error: {}}}", fab_ai::out::quote(&error)), images: Vec::new() });
-                return id;
+                return;
             }
         }
-        let id = host.chat_call(&tool, args);
+        let Some(host) = self.host.as_mut() else { return };
+        let Some(work) = self.calls.work_for(id, &tool) else { return };
+        host.chat_call_as(id, &tool, args, work.clone());
         self.calls.pending.insert(id, tool);
+    }
+}
+
+impl ChatHost for App {
+    fn chat_dock(&mut self) -> &mut ChatDock {
+        &mut self.chat
+    }
+
+    fn chat_window(&self) -> WidgetRef {
+        self.ui.clone()
+    }
+
+    fn chat_services(&mut self) -> Vec<ServiceManifest> {
+        chat::services()
+    }
+
+    /// Electronics steps carry the caller. Conversation calls also link model steps to the turn.
+    fn chat_turn_call(&mut self, cx: &mut Cx, tool: &str, args: Value, caller: ChatCaller) -> u64 {
+        let previous = std::mem::replace(&mut self.chat_caller, caller);
+        let weighs = chat::short_tool(tool) == "measure" && args.get("what").and_then(Value::as_str) == Some("mass");
+        let Some(host) = &mut self.host else { self.chat_caller = previous; return 0 };
+        let id = host.reserve_call_id();
+        if let Some(plate) = &self.status.journal { plate.attach(&cx.thread_spawner()); }
+        self.calls.begin(self.status.journal.as_ref(), electronics_actor(caller, id), id, tool, &args);
+        self.dispatch_tool(cx, id, tool, args);
+        self.chat_caller = previous;
+        if weighs {
+            self.mass_ai_calls.push(id);
+        }
+        if let ChatCaller::Turn(turn) = caller {
+            self.turn_undo.call(id, turn);
+        }
+        self.follow_turn();
         id
+    }
+
+    fn chat_turn_started(&mut self, cx: &mut Cx, _turn: u64) {
+        self.mass_turn_started(cx);
+        // the line took what the person changed: the next one tells what comes after
+        self.since.mark(&self.status.steps, true);
+        self.chat.refresh();
+    }
+
+    fn chat_call(&mut self, cx: &mut Cx, tool: &str, args: Value) -> u64 {
+        self.chat_turn_call(cx, tool, args, ChatCaller::Outside)
+    }
+
+    fn chat_refused(&mut self, cx: &mut Cx, tool: &str, wire_id: &str, raw_args: &str, reason: &str, caller: ChatCaller) {
+        if let (Some(plate), Some(host)) = (&self.status.journal, &mut self.host) {
+            plate.attach(&cx.thread_spawner());
+            journal::Call::refused(plate, electronics_actor(caller, host.reserve_call_id()), tool, wire_id, raw_args, reason);
+        }
     }
 
     fn chat_voice(&mut self, cx: &mut Cx) -> makepad_app_aichat::VoiceUi {
@@ -7336,6 +7350,7 @@ impl ChatHost for App {
     }
 
     fn chat_cancel(&mut self, _cx: &mut Cx, id: u64) {
+        self.calls.cancel(id);
         if let Some(elec) = &mut self.elec {
             if elec.cancel_call(id) {
                 self.elec_answers();
@@ -7357,7 +7372,9 @@ impl ChatHost for App {
 
     fn chat_answer(&mut self, call_id: &str, id: u64) -> Option<ToolResult> {
         let answer = self.calls.answers.remove(&id)?;
+        let outcome = if answer.ok { "ok" } else { "refused" };
         let mut result = chat::tool_result(call_id, answer);
+        self.calls.complete(id, outcome, &result.text);
         if let Some(task) = self.calls.tasks.remove(&id) {
             result.task = Some(task);
         }

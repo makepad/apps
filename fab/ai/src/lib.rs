@@ -966,6 +966,8 @@ impl Default for Demos {
 pub enum Author {
     Person,
     Ai,
+    /// A remote tool acting outside the conversation.
+    Agent,
 }
 
 /// The session while an app or tool call holds it. Nested calls inherit its author.
@@ -1058,6 +1060,9 @@ pub struct Session {
     /// Where a document's env comes from when it goes on the bed ([`EnvFor`]); none: every
     /// document takes the env the bed has.
     pub env_for: Option<EnvFor>,
+    /// Called on the model worker when a document takes the bed, before the
+    /// calling job can edit it (for example importing onto a new plate).
+    pub on_model_open: Option<Arc<dyn Fn(&mut Session) + Send + Sync>>,
     /// Moves whenever a document goes on the bed (a plate switched to, a demo, a file opened, a
     /// new plate): the app then shows it as it was last looked at, or frames it.
     pub switched: u64,
@@ -1867,7 +1872,7 @@ impl Session {
         let mut eval = Evaluator::new(machine);
         // the calibrated filament sets kept (one that cannot be read, fab.colour_read names)
         eval.calibrated = Arc::new(fab_model::colour_sets::load_all(&documents).0);
-        Session { holds_bodies: false, test_mode: false, working_id: Default::default(), test_bed: None, marks: Default::default(), picks: Default::default(), volume_bases: BTreeMap::new(), weak_memo: Arc::default(), strength_before: None, tubes_memo: Arc::default(), plan_memo: Arc::default(), orient_was: None, strength_head: None, model: FabModel::new("Untitled"), eval, path: None, documents, last: None, compiled: None, draft: None, serial: 0, params: None, autosaved: autosave::Snapshot::default(), store: None, plate: None, demo: None, thumb: None, thumb_autosaved: false, saved: None, made_waiting: None, made_last: None, plates_rev: 0, demos: Demos::default(), env_for: None, switched: 0, kept: Vec::new(), built_head: None, print_setup: None, support_memo: Default::default(), slices: None, joint_checks: None, author: None, outside_edits: BTreeMap::new() }
+        Session { holds_bodies: false, test_mode: false, working_id: Default::default(), test_bed: None, marks: Default::default(), picks: Default::default(), volume_bases: BTreeMap::new(), weak_memo: Arc::default(), strength_before: None, tubes_memo: Arc::default(), plan_memo: Arc::default(), orient_was: None, strength_head: None, model: FabModel::new("Untitled"), eval, path: None, documents, last: None, compiled: None, draft: None, serial: 0, params: None, autosaved: autosave::Snapshot::default(), store: None, plate: None, demo: None, thumb: None, thumb_autosaved: false, saved: None, made_waiting: None, made_last: None, plates_rev: 0, demos: Demos::default(), env_for: None, on_model_open: None, switched: 0, kept: Vec::new(), built_head: None, print_setup: None, support_memo: Default::default(), slices: None, joint_checks: None, author: None, outside_edits: BTreeMap::new() }
     }
 
     /// The accepted build's meshes stay in this session's evaluator; the bed's also tells the
@@ -2862,6 +2867,7 @@ impl Session {
                         d.built = None;
                     }
                 }
+                if let Some(opened) = self.on_model_open.clone() { opened(self); }
                 self.switched += 1;
                 self.plates_rev += 1;
                 Ok(ev)
@@ -3353,7 +3359,7 @@ impl Session {
         let before = self.last.as_deref();
         let expects_gate = |next: &Evaluated| match author {
             Author::Person => None,
-            Author::Ai => fab_model::expect::newly_failing(before, next, one_shot).or_else(|| newly_off_bed(before, next)),
+            Author::Ai | Author::Agent => fab_model::expect::newly_failing(before, next, one_shot).or_else(|| newly_off_bed(before, next)),
         };
         self.model.apply_gated_labeled(&mut self.eval, request_id, expected, changes, cancelled, &expects_gate, label)
     }

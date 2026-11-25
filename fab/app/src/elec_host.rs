@@ -496,6 +496,66 @@ fn case_keepouts(ev: &Evaluated, design: &Design) -> Vec<CaseKeepouts> {
     }).collect()
 }
 
+/// A case library's own rule, asked about a finished arrangement of a board: the library
+/// function a case left as a [`fab_model::eval::LibraryCall`] (the generator's light-pipe plan),
+/// loaded into a [`ModuleIsolate`] and called with the arguments the case called it with and the
+/// ports of the arrangement. Built on the thread that asks (never the UI thread), once for a job,
+/// and dropped with it. Nothing in the route crates knows of it: they get rooms in and give poses out.
+// Only the tests ask until the place job's guard wires it (the next step).
+#[cfg(test)]
+pub(crate) struct CasePlan {
+    isolate: makepad_model_script::lang::ModuleIsolate,
+    call: fab_model::eval::LibraryCall,
+}
+
+/// What the rule says of an arrangement: the case's own records for it, in the plate's form, and
+/// the groups it would refuse, in the generator's words.
+#[cfg(test)]
+pub(crate) struct PlanAnswer {
+    /// Every room and block record, as the case would publish them (kernel units, the board's frame).
+    pub keepouts: Vec<fab_plate::Keepout>,
+    pub refused: Vec<String>,
+}
+
+#[cfg(test)]
+impl CasePlan {
+    /// Load the libraries `call` was made from. O(library size), once per job.
+    pub(crate) fn open(libraries: &[makepad_model_script::lang::Library], call: &fab_model::eval::LibraryCall) -> Result<Self, Vec<makepad_model_script::lang::Diag>> {
+        Ok(CasePlan { isolate: makepad_model_script::lang::ModuleIsolate::load(libraries)?, call: call.clone() })
+    }
+
+    /// The ports of a board as the case reads them, from the text `board("name")` gives it
+    /// ([`fab_elec_mech::BoardMech::splash`]), the one place ports turn into script values.
+    pub(crate) fn ports_of(&mut self, board_text: &str) -> Result<makepad_model_script::lang::V, Vec<makepad_model_script::lang::Diag>> {
+        use makepad_model_script::lang::{Diag, V};
+        match self.isolate.value("board", board_text)? {
+            V::Obj(o) => o.get("ports").cloned().ok_or_else(|| vec![Diag { line: 1, col: 1, message: "the board has no ports".into() }]),
+            _ => Err(vec![Diag { line: 1, col: 1, message: "the board is a record".into() }]),
+        }
+    }
+
+    /// The rule's answer for `ports`. O(ports^2) in the script's merge loop, no solids.
+    pub(crate) fn plan(&mut self, ports: makepad_model_script::lang::V) -> Result<PlanAnswer, Vec<makepad_model_script::lang::Diag>> {
+        use makepad_model_script::lang::{read_keepouts, Diag, V};
+        let mut args = self.call.args.clone();
+        args.retain(|(k, _)| k != "ports");
+        args.push(("ports".into(), ports));
+        let record = V::Obj(Arc::new(makepad_model_script::lang::Obj { ident: 0, part: None, proto: None, fields: args, items: Vec::new(), loc: None }));
+        let V::Obj(plan) = self.isolate.call_named(&self.call.function, &record)? else {
+            return Err(vec![Diag { line: 1, col: 1, message: format!("{} gave no record", self.call.function) }]);
+        };
+        let keepouts = match plan.get("keepouts") {
+            Some(list) => read_keepouts(list, fab_model::program::UNIT).map_err(|d| vec![d])?,
+            None => Vec::new(),
+        };
+        let refused = match plan.get("refused") {
+            Some(V::Arr(items)) => items.iter().filter_map(|v| if let V::Str(s) = v { Some(s.clone()) } else { None }).collect(),
+            _ => Vec::new(),
+        };
+        Ok(PlanAnswer { keepouts: fab_model::eval::plate_keepouts(&keepouts), refused })
+    }
+}
+
 /// One frozen model environment can cover several design generations. The strand
 /// owns both the evaluated plate and the latest design with those board inputs.
 #[derive(Default)]
@@ -6561,6 +6621,53 @@ test_t1()
         held
     }
 
+    /// The plan through an isolate, given the board's own ports, says what the full case did: the
+    /// case's light records for the board and the groups it refused, and with three LEDs set as
+    /// the guard's example, the generator's refusal in its own words.
+    fn check_plan_equals_case(ev: &Evaluated, libraries: &[makepad_model_script::lang::Library], board_text: &str, name: &str, pipes: usize) {
+        use makepad_model_script::lang::V;
+        let call = ev.calls.iter().find(|c| c.board == name).unwrap_or_else(|| panic!("the case leaves a plan call for {name}"));
+        assert_eq!(call.function, "light_plan", "the call names the library's export");
+        let mut plan = CasePlan::open(libraries, call).unwrap_or_else(|e| panic!("the isolate loads: {e:?}"));
+        let ports = plan.ports_of(board_text).unwrap_or_else(|e| panic!("the board's ports read: {e:?}"));
+        let answer = plan.plan(ports.clone()).unwrap_or_else(|e| panic!("the plan is called: {e:?}"));
+        let mut case: Vec<fab_plate::Keepout> = Vec::new();
+        for record in ev.plate.parts.iter().chain(ev.plate.excluded.iter().map(|x| &x.part)).flat_map(|p| &p.keepouts)
+            .filter(|k| k.board == name && k.name.starts_with("Light pipe ")) {
+            if !case.contains(record) { case.push(record.clone()); }
+        }
+        assert!(!case.is_empty(), "{name}'s case holds light records");
+        let key = |k: &fab_plate::Keepout| (k.name.clone(), k.room);
+        let mut from_plan = answer.keepouts.clone();
+        from_plan.sort_by_key(key);
+        case.sort_by_key(key);
+        assert_eq!(from_plan, case, "{name}: the plan's rooms and blocks are the case's records, bit for bit");
+        assert_eq!(answer.refused.len(), 0, "{name}: nothing is refused");
+        assert_eq!(case_pipes(ev, name).len(), pipes, "{name}: the case made a pipe for every LED the plan did not refuse");
+        // Fable's example: three LEDs at (0, 0), (2.2, 0) and (0.3, 4.0) mm turn out one board-Y group the
+        // generator refuses, though the X rooms allow them.
+        let V::Arr(all) = &ports else { panic!("ports are a list") };
+        let lights: Vec<&V> = all.iter().filter(|p| matches!(p, V::Obj(o) if matches!(o.get("kind"), Some(V::Id(k)) if k == "light"))).collect();
+        assert!(lights.len() >= 1, "{name} has an LED");
+        let moved = |p: &V, label: &str, x: f64, y: f64| {
+            let V::Obj(o) = p else { unreachable!() };
+            let mut fields = o.fields.clone();
+            for (k, v) in &mut fields {
+                match k.as_str() {
+                    "ref" | "refdes" => *v = V::Str(label.into()),
+                    "at" => if let V::Arr(at) = v { at[0] = V::Num(x * 0.001); at[1] = V::Num(y * 0.001); },
+                    _ => {}
+                }
+            }
+            V::Obj(Arc::new(makepad_model_script::lang::Obj { ident: 0, part: None, proto: None, fields, items: Vec::new(), loc: None }))
+        };
+        let three = V::Arr(vec![moved(lights[0], "A", 0.0, 0.0), moved(lights[0], "B", 2.2, 0.0), moved(lights[0], "C", 0.3, 4.0)]);
+        let flip = plan.plan(three).unwrap_or_else(|e| panic!("the plan is called on the three LEDs: {e:?}"));
+        assert_eq!(flip.refused.len(), 1, "{name}: the three LEDs form one group that is refused: {:?}", flip.refused);
+        assert!(flip.refused[0].starts_with("The light pipes of ") && flip.refused[0].contains("would leave less than two 0.4mm lines of lid between them"),
+            "{name}: the refusal is the generator's own: {:?}", flip.refused);
+    }
+
     fn check_led_port_rooms(ev: &Evaluated, design: &Design, publication: &CaseKeepouts) {
         use fab_elec_core::{mm, Angle, PolySet, Side};
 
@@ -6823,6 +6930,22 @@ test_t1()
             "{name}: the waiting place hears why");
     }
 
+    /// Why: the guard asks the case's own rule, so on the tone box (one LED) the plan through an
+    /// isolate is the case's records too.
+    #[test]
+    fn the_tone_box_plan_through_an_isolate_is_the_cases_own() {
+        let demo = crate::demo_part::demo("tonebox").expect("the tone box demo");
+        let mut model = demo.model().unwrap_or_else(|e| panic!("the demo loads: {e}"));
+        model.set_env(doc_env(model.docs(), model.elec_assets()));
+        let mut evaluator = fab_model::eval::Evaluator::new(fab_plate::machine::Machine::dual_nozzle_350());
+        let (_, ev) = model.evaluate(&mut evaluator, None).unwrap_or_else(|f| panic!("the case builds: {f}"));
+        let design = docs_design(model.docs(), model.elec_assets(), None).unwrap_or_else(|e| panic!("the demo's documents build: {e}"));
+        let unit = design.unit_by_name("tonebox").expect("the board unit");
+        let board = unit.board.as_deref().expect("a board");
+        let text = board_mech_with(board, &unit.circuit, &board.drills()).splash();
+        check_plan_equals_case(&ev, &doc_env(model.docs(), model.elec_assets()).libraries, &text, "tonebox", 1);
+    }
+
     #[test]
     fn the_led_chaser_case_rooms_resolve_on_ledctl() {
         let mut model = fab_model::FabModel::with_script("case", "case.cad.splash",
@@ -6845,6 +6968,10 @@ object(lid, name: "Lid")
         let publications = case_keepouts(&ev, &design);
         let [publication] = publications.as_slice() else { panic!("one publication for the controller") };
         check_led_port_rooms(&ev, &design, publication);
+        let unit = &design.units[0];
+        let board = unit.board.as_ref().unwrap();
+        let text = board_mech_with(board, &unit.circuit, &board.drills()).splash();
+        check_plan_equals_case(&ev, &script_env().libraries, &text, &unit.name, 8);
         let expected = publication.rooms.clone();
         // A later board can lose a port while its printed block still stands.
         let missing = expected[0].comp;
@@ -6990,6 +7117,7 @@ object(lid, name: "Lid")
         let publications = case_keepouts(&ev, &design);
         let publication = publications.iter().find(|p| p.unit == unit.id).expect("the demo has case keepouts");
         check_led_port_rooms(&ev, &design, publication);
+        check_plan_equals_case(&ev, &doc_env(model.docs(), model.elec_assets()).libraries, &mech.splash(), "ledavr", 8);
         let held = apply_case_keepouts(publications, &design);
         let held_board = held.unit(unit.id).unwrap().board.as_deref().unwrap();
         let records = &held_board.keepouts;

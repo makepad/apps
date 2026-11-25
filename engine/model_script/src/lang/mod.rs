@@ -57,11 +57,13 @@ pub mod screw;
 pub use generated::{GenPart, GenRequest, GenSolid, PanelReq};
 pub mod names;
 pub mod protos;
+mod isolate;
 mod texture;
 mod veins;
 mod vm;
 mod voronoi;
 
+pub use isolate::ModuleIsolate;
 pub use vm::{Obj, ParamCall, Reader, V};
 pub use makepad_csg_sdf as csg_sdf;
 pub use makepad_csg_graph as csg_graph;
@@ -620,6 +622,33 @@ pub struct Program {
     pub veins_requests: Vec<VeinsRequest>,
     /// The instructions the script ran, of its budget [`EVAL_LIMIT`].
     pub instructions: u64,
+    /// The calls the script left for its host (`m.host_call`), in the order they were made.
+    pub host_calls: Vec<HostCall>,
+}
+
+/// The keepout records in `list` (the list a solid's `keepouts` field takes, read from a
+/// [`ModuleIsolate`] call's result for one), as a solid's own are read: lengths in `unit` per metre,
+/// the same validation and the same errors.
+pub fn read_keepouts(list: &V, unit: f64) -> Result<Vec<Keepout>, Diag> {
+    let holder = Obj { ident: 0, part: None, proto: None, fields: vec![("keepouts".to_string(), list.clone())], items: Vec::new(), loc: None };
+    let proto = &protos::PROTOS[0];
+    Fields { obj: &holder, proto, unit }.keepouts().map_err(|mut d| {
+        d.message = d.message.strip_prefix(&format!("{}: ", proto.name)).map(str::to_string).unwrap_or(d.message);
+        d
+    })
+}
+
+/// A library fn the script left for its host to call again (`m.host_call(light_plan, {..},
+/// board: "unit")`), with the arguments the script called it with: plain values, by the fn's
+/// parameter names. The host adds the arguments it owns and calls it in a [`ModuleIsolate`].
+#[derive(Clone, Debug)]
+pub struct HostCall {
+    /// The unit the call is about.
+    pub board: String,
+    /// The name the library exports the fn under.
+    pub function: String,
+    pub args: Vec<(String, V)>,
+    pub loc: Option<(u32, u32)>,
 }
 
 pub use vm::EVAL_LIMIT;
@@ -774,6 +803,29 @@ fn lower_program(mut ev: vm::Evaluated, opts: &Options, names: Arc<Names>, skip:
         errors
     })?;
     let (graph, material_filaments, solids, roots, joints, mut notes, stress_requests, grow_requests, veins_requests, panels, gen_requests) = out;
+    let recorded: Vec<_> = ctx.borrow().host_calls.iter().map(|c| (c.board.clone(), c.function.clone(), c.args, c.loc)).collect();
+    let mut host_calls = Vec::with_capacity(recorded.len());
+    let mut call_errors = Vec::new();
+    ev.with_vm(|vm| {
+        let mut reader = Reader::new(vm, Vec::new());
+        for (board, function, args, loc) in recorded {
+            let at = loc.unwrap_or((1, 1));
+            let args = match reader.read(args) {
+                V::Obj(o) if o.proto.is_none() && o.items.is_empty() => o.fields.clone(),
+                _ => {
+                    call_errors.push(Diag { line: at.0, col: at.1, message: "m.host_call's arguments are a record of plain values".into() });
+                    continue;
+                }
+            };
+            match args.iter().try_for_each(|(k, v)| isolate::plain(v).map_err(|why| format!("m.host_call argument '{k}' {why}"))) {
+                Ok(()) => host_calls.push(HostCall { board, function, args, loc }),
+                Err(message) => call_errors.push(Diag { line: at.0, col: at.1, message }),
+            }
+        }
+    });
+    if !call_errors.is_empty() {
+        return Err(call_errors);
+    }
     notes.splice(0..0, ev.warnings);
     let params = ctx.borrow().params.iter().map(|call| {
         let site = names.site(call.loc);
@@ -781,7 +833,7 @@ fn lower_program(mut ev: vm::Evaluated, opts: &Options, names: Arc<Names>, skip:
         Param { name: site.and_then(|s| s.name.clone()), call: call.clone(), value_span }
     }).collect();
     let inputs_read = ctx.borrow().inputs_read.clone();
-    Ok(Program { graph, material_filaments, solids, joints, params, roots, names, notes, stress_requests, grow_requests, veins_requests, panels, gen_requests, instructions, inputs_read })
+    Ok(Program { graph, material_filaments, solids, joints, params, roots, names, notes, stress_requests, grow_requests, veins_requests, panels, gen_requests, instructions, inputs_read, host_calls })
 }
 
 /// Each part made inside a script fn: the call at the top level it came from, and whether the

@@ -1841,3 +1841,45 @@ fn the_no_solid_refusal_stays_short_and_names_values() {
     assert!(err.contains("takes: w, red, value_0"), "the values: {err}");
     assert!(err.contains(" more") && err.contains("fab.tree") && err.contains("fab.params"), "where the rest are: {err}");
 }
+
+/// A library's fns are called by name in an isolate of their own, with values copied in and out,
+/// any number of times, and a failure is located in the library's source.
+#[test]
+fn a_module_isolate_calls_a_library_fn_by_name_with_copied_values() {
+    let libraries = [Library {
+        file: "rules.splash".into(),
+        source: "use mod.math.*\nfn gap(a, b) {\n    return abs(a.at[0] - b.at[0]) - a.w / 2 - b.w / 2\n}\nfn plan(ports, spec) {\n    let out = []\n    for p in ports { out.push({name: p.name + \"!\" gap: gap(p, ports[0]) kind: p.kind ok: spec.ok ?? true}) }\n    return {rows: out count: ports.len() nothing: nil}\n}\nfn broken(p) {\n    return p.missing.deeper\n}\nfn builds() {\n    return m.box({size: [1mm 1mm 1mm]})\n}\nlet lib = {plan: plan broken: broken builds: builds}\nlib".into(),
+    }];
+    let mut iso = ModuleIsolate::load(&libraries).expect("the library loads");
+    assert!(iso.has("plan") && !iso.has("gap") && !iso.has("nope"), "the library's own object names what can be called");
+    let port = |name: &str, x: f64| V::record(vec![("name", V::Str(name.into())), ("at", V::Arr(vec![V::Num(x), V::Num(0.0)])), ("w", V::Num(0.002)), ("kind", V::Id("light".into()))]);
+    let ports = V::Arr(vec![port("A", 0.0), port("B", 0.0035)]);
+    let first = iso.call("plan", &[ports.clone(), V::record(vec![])]).expect("the plan is called");
+    let again = iso.call("plan", &[ports, V::record(vec![("ok", V::Bool(false))])]).expect("the same isolate takes another call");
+    let V::Obj(out) = &first else { panic!("a record comes back: {first:?}") };
+    assert!(matches!(out.get("count"), Some(V::Num(n)) if *n == 2.0), "an array argument is copied whole: {first:?}");
+    assert!(matches!(out.get("nothing"), Some(V::Nil)), "nil comes back as nil");
+    let Some(V::Arr(rows)) = out.get("rows") else { panic!("rows: {first:?}") };
+    let V::Obj(row) = &rows[1] else { panic!("row: {rows:?}") };
+    assert!(matches!(row.get("name"), Some(V::Str(s)) if s == "B!"), "text is copied in and back");
+    assert!(matches!(row.get("kind"), Some(V::Id(s)) if s == "light"), "an id stays an id");
+    assert!(matches!(row.get("gap"), Some(V::Num(n)) if (*n - 0.0015).abs() < 1e-12), "numbers are the script's own, gap of 3.5mm - 2mm");
+    let V::Obj(row) = &(match &again { V::Obj(o) => o.get("rows").cloned(), _ => None }).and_then(|r| match r { V::Arr(r) => r.into_iter().next(), _ => None }).expect("the second call's rows") else { panic!() };
+    assert!(matches!(row.get("ok"), Some(V::Bool(false))), "the second call has its own spec");
+
+    let errors = iso.call("broken", &[V::record(vec![])]).expect_err("a fn that reads a missing field fails");
+    assert!(errors.iter().any(|e| e.message.contains("rules.splash:") ), "a failure is located in the library: {errors:?}");
+    assert!(iso.call("plan", &[V::Arr(vec![]), V::record(vec![])]).is_ok(), "the isolate is still usable after a failed call");
+    let errors = iso.call("builds", &[]).expect_err("an isolate has no part builders");
+    assert!(errors.iter().any(|e| e.message.contains("rules.splash:")), "{errors:?}");
+    let errors = iso.call("nope", &[]).expect_err("an unknown name");
+    assert!(errors[0].message.contains("no fn named 'nope'") && errors[0].message.contains("plan"), "{errors:?}");
+    let errors = iso.call("plan", &[V::Fn(makepad_script::NIL), V::Nil]).expect_err("a fn cannot cross");
+    assert!(errors[0].message.contains("argument 1"), "{errors:?}");
+    let bad = V::record(vec![("p", V::Other("a thing".into()))]);
+    assert!(iso.call("plan", &[bad, V::Nil]).is_err(), "an unreadable value is refused");
+
+    let broken = [Library { file: "bad.splash".into(), source: "fn f() {\n    return 1 +\n}\nlet lib = {f: f}\nlib".into() }];
+    let errors = ModuleIsolate::load(&broken).err().expect("a library that does not parse is refused");
+    assert!(errors.iter().any(|e| e.message.contains("bad.splash")), "a load error names the library: {errors:?}");
+}

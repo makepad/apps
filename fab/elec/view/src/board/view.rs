@@ -50,6 +50,7 @@
 //! their alpha).
 
 pub mod flags;
+mod settings_panel;
 
 use super::batch::Templates;
 use super::checks::{check_marks, wave_may_clear, CheckMark};
@@ -118,6 +119,7 @@ script_mod! {
         route_line: mod.widgets.BoardRouteLine{}
         // The tool strip (`tools`): the host gives it its look; none here, only the keys.
         tools: View{width: Fit height: Fit visible: false}
+        settings: View{visible: false}
         status: View{visible: false}
         draw_line: mod.draw.DrawCanvasLine{}
         draw_box: mod.draw.DrawCanvasBox{}
@@ -231,7 +233,14 @@ impl StitchPress {
 }
 
 #[derive(Clone, Debug)]
-pub struct StitchDone {
+pub struct BoardEditPress {
+    pub tag: u64,
+    pub action: &'static str,
+    pub args: Vec<(String, String)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct BoardEditDone {
     pub tag: u64,
     pub refusal: Option<String>,
 }
@@ -311,6 +320,9 @@ pub struct BoardPane {
     #[find]
     #[live]
     status: WidgetRef,
+    #[find]
+    #[live]
+    settings: WidgetRef,
     /// The theme's panel ground: a light one gives the light board look (unless `set_light`).
     #[live]
     ground: Vec4f,
@@ -693,6 +705,7 @@ struct PaneState {
     unit: Option<BoardId>,
     stitch_target: Option<(NetId, Option<ItemId>)>,
     stitch: Option<PendingStitch>,
+    settings: settings_panel::SettingsPanel,
     /// Selection labels are resolved only on selection or geometry changes, never per frame.
     selected: Vec<Sel>,
     parts: PartSelection,
@@ -1127,6 +1140,7 @@ impl BoardPane {
     fn show(&mut self, unit: Option<BoardId>) {
         if self.st.unit != unit {
             self.cancel_shape();
+            self.st.settings = Default::default();
             self.st.unit = unit;
             self.st.selected.clear();
             self.st.parts = PartSelection::default();
@@ -3743,6 +3757,7 @@ impl Widget for BoardPane {
             self.cancel_shape();
             self.redraw(cx);
         }
+        if self.settings_event(cx, event, scope) { return; }
         self.route_poll(cx);
         self.hold_poll(cx);
         if self.status.visible() {
@@ -3777,7 +3792,7 @@ impl Widget for BoardPane {
                         self.redraw(cx);
                     }
                 }
-                if let Some(done) = action.downcast_ref::<StitchDone>() {
+                if let Some(done) = action.downcast_ref::<BoardEditDone>() {
                     if let Some(stitch) = self.st.stitch.take_if(|s| s.tag == done.tag) {
                         if let Some(why) = done.refusal.as_ref().filter(|_| Some(stitch.unit) == self.st.unit) {
                             self.note(cx, ChipKind::Refused, why.clone(), Vec::new());
@@ -3800,6 +3815,10 @@ impl Widget for BoardPane {
         }
         // The tool strip is over the canvas: its presses, hovers and scrolls are its own.
         let actions = cx.capture_actions(|cx| self.tools.handle_event(cx, event, scope));
+        let board_button = self.tools.button(cx, ids!(a_board));
+        if board_button.clicked(&actions) || matches!(event, Event::Actions(a) if board_button.clicked(a)) {
+            self.toggle_settings(cx);
+        }
         if self.tools.button(cx, ids!(a_stitch)).clicked(&actions) {
             self.stitch_pressed(cx);
         }
@@ -4066,6 +4085,7 @@ impl Widget for BoardPane {
             }
         }
         self.fit_strip(cx, above);
+        self.draw_settings(cx, scope, above);
         // the Checks editor lists the unit this pane shows: told once per change, which redraws
         // the window so the editor follows wherever it drew
         let unit = self.st.drawn.as_ref().map(|draw| draw.unit);

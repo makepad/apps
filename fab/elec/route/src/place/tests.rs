@@ -1,6 +1,6 @@
 use super::*;
 use fab_elec_board::Board;
-use fab_elec_core::{Angle, BBox, PadIx, Side, P};
+use fab_elec_core::{Angle, BBox, Nm, PadIx, Side, P};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -547,18 +547,19 @@ fn check_seed(name: &str, board: &Board, circuit: &fab_elec_circuit::Circuit, pr
 
 #[test]
 fn congestion_map_readout() {
-    use super::congest::{congestion, default_cell};
+    use super::congest::{congestion, default_cell, lattice};
     use fab_elec_core::Contour;
 
     let board = board("ledctl");
     let mut problem = PlaceProblem::new(&board, &[]);
     let poses: Vec<_> = problem.movables.iter().map(|m| m.start).collect();
     let cell = default_cell(&board);
-    let map = congestion(&board, &problem, &poses, cell);
-    assert_eq!(map, congestion(&board, &problem, &poses, cell), "a second map must be identical");
+    let corner = board.outline_bbox().min;
+    let map = lattice(&board, &problem, &poses, cell, corner);
+    let free = congestion(&board, &problem, &poses, cell);
+    assert_eq!(free, congestion(&board, &problem, &poses, cell), "a second map must be identical");
 
-    let mut pins = vec![0i64; map.w * map.h];
-    let mut hpwl = 0;
+    let (mut pins, mut hpwl) = (0, 0);
     for net in problem.nets.iter().filter(|n| n.weight > 0) {
         let mut bb = BBox::EMPTY;
         for pin in &net.pins {
@@ -566,31 +567,25 @@ fn congestion_map_readout() {
                 PinRef::Fixed(p) => p,
                 PinRef::Mov(m, pad) => problem.movables[m].pad_at(pad, poses[m]),
             };
-            let x = ((p.x - map.origin.x) / cell) as usize;
-            let y = ((p.y - map.origin.y) / cell) as usize;
-            pins[y * map.w + x] += 1;
+            pins += 1;
             bb = bb.with(p);
         }
         hpwl += (i128::from(bb.width() + bb.height()) * i128::from(net.weight)
             / i128::from(PNet::UNIT_WEIGHT)) as i64;
     }
-    let mut wire = 0;
-    for (i, &count) in pins.iter().enumerate() {
-        let local: i64 = map.wire_in(i).iter().map(|&(_, nm)| nm).sum();
-        wire += local;
-        assert_eq!(map.demand[i] - local, count * i64::from(cell), "each pin costs one cell edge in its own cell {i}");
-    }
+    let wire: i64 = (0..map.w * map.h).flat_map(|i| map.wire_in(i)).map(|&(_, nm)| nm).sum();
     assert_eq!(wire, hpwl, "wire demand must conserve the original weighted half-perimeters");
+    assert_eq!(map.demand.iter().sum::<i64>() - wire, pins * i64::from(cell), "each pin costs one cell edge, all of it on the board");
 
     let old_len = problem.nets.len();
     problem.nets.retain(|n| n.weight != 0);
     assert!(problem.nets.len() < old_len, "ledctl must exercise a zero-weight zone net");
-    assert_eq!(map, congestion(&board, &problem, &poses, cell), "zero-weight nets must add no wire or pin demand");
+    assert_eq!(free, congestion(&board, &problem, &poses, cell), "zero-weight nets must add no wire or pin demand");
 
     // Ledctl's rectangular outline fills its box. Cut away a cell in its empty lower left
     // corner and half of its neighbour, retaining the original grid and all hand poses.
     let mut cut = (*board).clone();
-    let at = map.origin.add(P::new(cell, cell));
+    let at = corner.add(P::new(cell, cell));
     cut.outline.push(Contour::new(fab_elec_core::Path::new(at)
         .line(at.add(P::new(2 * cell, 0))).line(at.add(P::new(cell, cell)))
         .line(at.add(P::new(0, cell)))));
@@ -604,7 +599,7 @@ fn congestion_map_readout() {
             forbid: fab_elec_parts::Forbid::TRACKS, reason: String::new(), origin: fab_elec_board::Origin::Authored, z: None,
         });
     }
-    let outside = congestion(&cut, &problem, &poses, cell);
+    let outside = lattice(&cut, &problem, &poses, cell, corner);
     let i = map.w + 1;
     assert!(map.capacity[i] > 0, "cutout starts in a cell with routing capacity");
     assert!(map.capacity[i + 2] > 0, "keepouts start in a cell with routing capacity");
@@ -612,4 +607,88 @@ fn congestion_map_readout() {
     assert_eq!(outside.capacity[i], 0, "a cell wholly outside the outline has zero capacity");
     assert!(map.capacity[i+1] > 0 && (2 * outside.capacity[i+1] - map.capacity[i+1]).abs()
         <= board.stackup.copper().len() as i64, "a diagonal cutout removes half its neighbour's capacity, up to layer rounding");
+    check_phase_free("ledctl cut", &cut, &problem, &poses, corner);
+}
+
+/// The map reads the same wherever its grid falls (one lattice swings 21 to 47 mm on the hand
+/// handheld under 0.3 mm shifts; pins charged to one cell still alias at the MCU's pin pitch, 9%),
+/// and it is its definition, built fast.
+#[test]
+fn phase_free_congestion_map() {
+    use super::congest::{congestion, congestion_through, default_cell, PHASES};
+    let board = board("handheld");
+    let problem = PlaceProblem::new(&board, &[]);
+    let hand: Vec<_> = problem.movables.iter().map(|m| m.start).collect();
+    let (cell, corner) = (default_cell(&board), board.outline_bbox().min);
+    let step = cell / PHASES as Nm;
+    check_phase_free("handheld", &board, &problem, &hand, corner);
+    check_phase_free("handheld shifted", &board, &problem, &hand, P::new(corner.x - step / 3, corner.y - 2 * step / 3));
+    let over = congestion(&board, &problem, &hand, cell).over();
+    for (dx, dy) in [(step / 2, 0), (0, step / 2), (step / 2, step / 2)] {
+        let moved = congestion_through(&board, &problem, &hand, cell, P::new(corner.x - dx, corner.y - dy)).over();
+        assert!(20 * (moved - over).abs() <= over, "handheld: overflow {moved} with the grid moved by ({dx}, {dy}) nm, against {over}: within 5%");
+    }
+}
+
+/// `congestion` against its definition: each quarter cell holds the mean of the `PHASES`^2
+/// lattices' cells covering it, here each lattice built directly. The two round each spread share
+/// differently. The carried remainder keeps every cell within 1 nm of its exact share, so a
+/// lattice's cell (one share) and the window of `PHASES`^2 raster cells standing for it (as many
+/// shares) differ by at most `PHASES`^2 nm for each spread touching it: a net's wire or a pin's
+/// escape. Mean over the lattices, that is at most the count of spreads touching the covering
+/// cells. Free area sums exactly (the rectangular outline, and the cutout's 45 degree edge, cross
+/// grid lines at whole nm), so capacity agrees exactly, and overflow by no more than demand.
+fn check_phase_free(name: &str, board: &Board, problem: &PlaceProblem, poses: &[Pose], at: P) {
+    use super::congest::{congestion_through, default_cell, lattice, pitch, CongestionMap, PHASES};
+    use fab_elec_core::NetId;
+    use std::collections::BTreeMap;
+    let n = PHASES;
+    let (cell, pitch) = (default_cell(board), pitch(board));
+    let step = cell / n as Nm;
+    let fast = congestion_through(board, problem, poses, cell, at);
+    let lattices: Vec<CongestionMap> = (0..n * n)
+        .map(|k| lattice(board, problem, poses, cell, P::new(at.x - (k % n) as Nm * step, at.y - (k / n) as Nm * step)))
+        .collect();
+    // Boxes holding each spread, a little larger than the spreads themselves.
+    let mut spreads = Vec::new();
+    for net in problem.nets.iter().filter(|net| net.weight > 0) {
+        let mut pins = BBox::EMPTY;
+        for pin in &net.pins {
+            let p = match *pin { PinRef::Fixed(p) => p, PinRef::Mov(m, pad) => problem.movables[m].pad_at(pad, poses[m]) };
+            spreads.push(BBox::point(p).inflate(cell / 4 + 1));
+            pins = pins.with(p);
+        }
+        spreads.push(pins.inflate(pitch / 2 + 1));
+    }
+    let touching: Vec<Vec<i64>> = lattices.iter().map(|l| {
+        let mut count = vec![0; l.w * l.h];
+        for &s in &spreads {
+            l.cells_under(s).for_each(|i| count[i] += 1);
+        }
+        count
+    }).collect();
+    let mean = |sum: i64| (sum + (n * n / 2) as i64).div_euclid((n * n) as i64);
+    let total: i64 = touching.iter().flatten().sum();
+    let naive = mean(lattices.iter().map(|l| l.over()).sum());
+    assert!((fast.over() - naive).abs() <= total, "{name}: over {} against the lattices' mean {naive}, within {total}", fast.over());
+    for j in 0..fast.w * fast.h {
+        let corner = fast.cell_box(j).min;
+        let cells: Vec<usize> = lattices.iter().map(|l| l.cell_at(corner)).collect();
+        let sum = |of: &dyn Fn(&CongestionMap, usize) -> i64| mean(lattices.iter().zip(&cells).map(|(l, &i)| of(l, i)).sum());
+        let within: i64 = touching.iter().zip(&cells).map(|(t, &i)| t[i]).sum();
+        assert_eq!(fast.capacity[j], sum(&|l, i| l.capacity[i]), "{name}: capacity of quarter cell {j} at {corner:?}");
+        let (demand, overflow) = (sum(&|l, i| l.demand[i]), sum(&|l, i| l.overflow(i)));
+        assert!((fast.demand[j] - demand).abs() <= within && (fast.overflow(j) - overflow).abs() <= within,
+            "{name}: quarter cell {j} at {corner:?}: demand {} against {demand}, overflow {} against {overflow}, within {within}",
+            fast.demand[j], fast.overflow(j));
+        let mut nets: BTreeMap<NetId, (i64, i64)> = BTreeMap::new();
+        for (l, &i) in lattices.iter().zip(&cells) {
+            l.wire_in(i).iter().for_each(|&(net, nm)| nets.entry(net).or_default().1 += nm);
+        }
+        fast.wire_in(j).iter().for_each(|&(net, nm)| nets.entry(net).or_default().0 += nm);
+        for (net, (ours, theirs)) in nets {
+            let theirs = mean(theirs);
+            assert!((ours - theirs).abs() <= (n * n) as i64, "{name}: quarter cell {j}: net {net:?}'s wire {ours} against {theirs}");
+        }
+    }
 }

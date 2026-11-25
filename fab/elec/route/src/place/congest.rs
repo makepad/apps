@@ -1,15 +1,17 @@
 //! Routing demand and capacity at a proposed placement, in nm of track per cell, over all
 //! copper layers. A positive-weight net spreads its original weighted half-perimeter over its
-//! pin box (at least one pitch per axis), and charges one cell edge for every pin escape.
-//! Overflow uses the calibrated fraction of capacity; peak uses the unscaled capacity.
+//! pin box (at least one pitch per axis), and charges one cell edge for every pin escape, spread
+//! over the half cell around the pin. Overflow uses the calibrated fraction of capacity; peak uses
+//! the unscaled capacity.
 //!
 //! Capacity on each layer is the area inside the outline left free by all obstacles, divided
 //! by pitch. Clearance-grown pad and hole boxes and track-keepout boxes approximate their shapes.
 //! Courtyards and existing routes do not consume placement capacity. Outline arcs use chords within
 //! 1 µm and polygon clipping rounds intersections to the board's integer nm grid.
 //!
-//! For a fixed board outline and copper stack the build costs O(pins + sum of cells in net
-//! boxes + pads/keepouts + cells × layers). A sweep visits each obstacle face once and queries
+//! For a fixed board outline and copper stack a build costs O(pins + sum of cells in net
+//! boxes + pads/keepouts + cells × layers), over the quarter-cell raster `congestion` reads its
+//! lattices from (see there for the rest). A sweep visits each obstacle face once and queries
 //! each grid cell twice. Range operations descend at most 32 levels (nm coordinates). At an
 //! irregular outline only boundary cells subdivide at obstacle coordinates: each straight
 //! outline edge crosses each distinct x or y coordinate at most once. Boundary work also
@@ -24,22 +26,35 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The fraction of a cell's capacity a router fills: the highest clipped hand-route length over
-/// positive capacity on the fully routed handheld (204 tracks) and ledavr (71) boards, measured at
-/// `default_cell`. Handheld's cell centred at (25.2, 22.8) mm holds 17,710,778 nm of track at
-/// 32,280,666 nm capacity, 0.549 (ledavr's highest is 0.336). Ledctl is partly routed (8 tracks)
-/// and drum16-placed has none; both are left out. It holds at that cell size only: smaller cells
-/// reach higher fractions (0.766 at half the size), so another size needs its own measurement.
-pub const ETA: (i64, i64) = (17_710_778, 32_280_666);
+/// positive capacity on the fully routed handheld (204 tracks) and ledavr (71) boards, over every
+/// cell of the `PHASES` x `PHASES` lattices `congestion` reads at `default_cell`. Handheld's cell
+/// centred at (24.0, 23.4) mm, on the lattice shifted by (1.2, 1.8) mm, holds 19,716,113 nm of
+/// track at 34,558,666 nm capacity, 0.571 (ledavr's highest is 0.456). Ledctl is partly routed
+/// (8 tracks) and drum16-placed has none; both are left out. It holds at that cell size only:
+/// smaller cells reach higher fractions (0.766 at half the size on one lattice), so another size
+/// needs its own measurement.
+pub const ETA: (i64, i64) = (19_716_113, 34_558_666);
+
+/// Lattices per axis that `congestion` averages, each shifted from the last by `cell / PHASES`.
+pub const PHASES: usize = 4;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct CongestionMap {
+    /// The cell demand and capacity are measured over (`ETA` holds at `default_cell`). The map's
+    /// own cells are the pieces its edges cut: quarter cells on `congestion`'s map.
     pub cell: Nm,
     pub w: usize,
     pub h: usize,
-    pub origin: P,
+    /// Column and row edges, `w + 1` and `h + 1` of them.
+    xs: Vec<Nm>,
+    ys: Vec<Nm>,
     pub demand: Vec<i64>,
     pub capacity: Vec<i64>,
-    wire: Vec<Vec<(NetId, i64)>>,
+    overflow: Vec<i64>,
+    over: i64,
+    /// Wire demand by net, cell after cell: cell `i`'s is `wire[wire_at[i]..wire_at[i + 1]]`.
+    wire: Vec<(NetId, i64)>,
+    wire_at: Vec<usize>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -57,26 +72,26 @@ fn pitch_and_clearance(board: &Board) -> (Nm, Nm) {
     (rules.track_min(key.class) + clearance, clearance)
 }
 
-/// The map's cell, the size `ETA` was measured at: eight track pitches, at least 2 mm. At half
-/// that, the clearance-grown boxes of fine-pitch pads merge, and cells that hold routed track show
-/// no capacity (two on the hand-routed handheld, five on ledavr); at this size none do.
 /// The track pitch: the default class's track width plus its clearance.
 pub fn pitch(board: &Board) -> Nm {
     pitch_and_clearance(board).0
 }
 
+/// The map's cell, the size `ETA` was measured at: eight track pitches, at least 2 mm. At half
+/// that, the clearance-grown boxes of fine-pitch pads merge, and cells that hold routed track show
+/// no capacity (two on the hand-routed handheld, five on ledavr); at this size none do.
 pub fn default_cell(board: &Board) -> Nm {
     pitch_and_clearance(board).0.saturating_mul(8).max(2_000_000)
 }
 
 impl CongestionMap {
     pub fn overflow(&self, i: usize) -> i64 {
-        let allowed = i128::from(self.capacity[i]) * i128::from(ETA.0) / i128::from(ETA.1);
-        (i128::from(self.demand[i]) - allowed).max(0) as i64
+        self.overflow[i]
     }
 
+    /// The total overflow: on a phase-free map, the mean of its lattices' totals.
     pub fn over(&self) -> i64 {
-        (0..self.demand.len()).map(|i| self.overflow(i)).sum()
+        self.over
     }
 
     /// Exact demand/capacity at the peak, or 0/1 if no cell has positive capacity.
@@ -94,10 +109,7 @@ impl CongestionMap {
     }
 
     pub fn center(&self, i: usize) -> P {
-        let axis = |o: Nm, n: usize| {
-            (i64::from(o) + n as i64 * i64::from(self.cell) + i64::from(self.cell) / 2).min(i64::from(Nm::MAX)) as Nm
-        };
-        P::new(axis(self.origin.x, i % self.w), axis(self.origin.y, i / self.w))
+        self.cell_box(i).center()
     }
 
     /// The k greatest overflows (or all cells on a smaller grid), ties by row, then column.
@@ -111,7 +123,7 @@ impl CongestionMap {
         worst
             .into_iter()
             .map(|(over, i)| {
-                let mut nets = self.wire[i].clone();
+                let mut nets = self.wire_in(i).to_vec();
                 nets.sort_unstable_by_key(|&(net, amount)| (Reverse(amount), net));
                 HotCell { at: self.center(i), over: over.0, nets }
             })
@@ -120,29 +132,35 @@ impl CongestionMap {
 
     /// Row-major cell `i`'s box.
     pub fn cell_box(&self, i: usize) -> BBox {
-        let at = |o: Nm, n: usize| (i64::from(o) + n as i64 * i64::from(self.cell)).min(i64::from(Nm::MAX)) as Nm;
-        let min = P::new(at(self.origin.x, i % self.w), at(self.origin.y, i / self.w));
-        let max = P::new(at(self.origin.x, i % self.w + 1), at(self.origin.y, i / self.w + 1));
-        BBox::new(min, max)
+        let (c, r) = (i % self.w, i / self.w);
+        BBox::new(P::new(self.xs[c], self.ys[r]), P::new(self.xs[c + 1], self.ys[r + 1]))
+    }
+
+    /// The row-major cell holding `p`; a point beyond the grid is in its edge cell.
+    pub fn cell_at(&self, p: P) -> usize {
+        let (c, r) = (index(&self.xs, p.x), index(&self.ys, p.y));
+        r * self.w + c
     }
 
     /// The cells box `b` touches, row-major; a box beyond the grid touches its edge cells.
     pub fn cells_under(&self, b: BBox) -> impl Iterator<Item = usize> + '_ {
-        let cell = i64::from(self.cell);
-        let index = |v: Nm, o: Nm, n: usize| (i64::from(v) - i64::from(o)).div_euclid(cell).clamp(0, n as i64 - 1) as usize;
         let ((c0, c1), (r0, r1)) = if b.is_empty() || self.w * self.h == 0 {
             ((1, 0), (1, 0))
         } else {
-            ((index(b.min.x, self.origin.x, self.w), index(b.max.x, self.origin.x, self.w)),
-                (index(b.min.y, self.origin.y, self.h), index(b.max.y, self.origin.y, self.h)))
+            ((index(&self.xs, b.min.x), index(&self.xs, b.max.x)), (index(&self.ys, b.min.y), index(&self.ys, b.max.y)))
         };
         (r0..=r1).flat_map(move |r| (c0..=c1).map(move |c| r * self.w + c))
     }
 
     /// Wire demand by net in row-major cell i, excluding pin escapes.
     pub fn wire_in(&self, i: usize) -> &[(NetId, i64)] {
-        &self.wire[i]
+        &self.wire[self.wire_at[i]..self.wire_at[i + 1]]
     }
+}
+
+/// The column (or row) of `edges` holding `v`, clamped to the first and last.
+fn index(edges: &[Nm], v: Nm) -> usize {
+    edges.get(1..edges.len().saturating_sub(1)).unwrap_or(&[]).partition_point(|&e| e <= v)
 }
 
 fn obstacles(board: &Board, problem: &PlaceProblem, poses: &[Pose], clearance: Nm) -> Vec<Vec<BBox>> {
@@ -298,7 +316,8 @@ fn cuts(bounds: &[Nm], faces: impl Iterator<Item = Nm>) -> Vec<Nm> {
     axis.into_iter().collect()
 }
 
-fn layer_capacity(gx: &[Nm], gy: &[Nm], boxes: Vec<BBox>, outline: &PolySet, rect: bool, pitch: Nm, capacity: &mut [i64]) {
+/// Twice the free area of each cell of the grid `gx` x `gy` on one layer, added to `area2`.
+fn layer_free_area2(gx: &[Nm], gy: &[Nm], boxes: Vec<BBox>, outline: &PolySet, rect: bool, area2: &mut [i128]) {
     let mut boxes = boxes;
     boxes.retain_mut(|b| {
         b.min.x = b.min.x.max(gx[0]);
@@ -349,55 +368,285 @@ fn layer_capacity(gx: &[Nm], gy: &[Nm], boxes: Vec<BBox>, outline: &PolySet, rec
             q.free += sign * sweep.visit(1, 0, last, q.tile.y0, q.tile.y1, now, 0);
         }
     }
-    let mut sums = vec![0i128; capacity.len()];
     for q in queries {
         if q.free > 0 {
-            sums[q.cell] += q.partial_area2.unwrap_or(2 * q.free);
+            area2[q.cell] += q.partial_area2.unwrap_or(2 * q.free);
         }
     }
-    for (c, a) in capacity.iter_mut().zip(sums) {
-        *c += (a / (2 * i128::from(pitch))) as i64;
-    }
 }
 
-fn grid(lo: Nm, hi: Nm, cell: Nm) -> Vec<Nm> {
-    let width = i64::from(hi) - i64::from(lo);
-    if width <= 0 {
+/// The edges of a lattice of `cell` through `at`, from `lo` to `hi`: the first and last cells
+/// are cut at the ends.
+fn grid(at: Nm, lo: Nm, hi: Nm, cell: Nm) -> Vec<Nm> {
+    if hi <= lo {
         return vec![lo];
     }
-    let count = (width + i64::from(cell) - 1) / i64::from(cell);
-    (0..=count).map(|i| (i64::from(lo) + i * i64::from(cell)).min(i64::from(hi)) as Nm).collect()
+    let (cell, hi) = (i64::from(cell), i64::from(hi));
+    let mut edges = vec![lo];
+    let mut k = i64::from(lo) - (i64::from(lo) - i64::from(at)).rem_euclid(cell) + cell;
+    while k < hi {
+        edges.push(k as Nm);
+        k += cell;
+    }
+    edges.push(hi as Nm);
+    edges
 }
 
-/// The map of `poses` in square cells of `cell` from the outline box's lower left. Overflow is
-/// calibrated for `default_cell` (`ETA`).
+/// The map of `poses`, free of where its grid falls. `PHASES` x `PHASES` lattices of square cells
+/// of `cell` run through the outline box's lower left, each shifted from the last by
+/// `cell / PHASES` in x, in y or both. Each of the quarter cells their edges cut holds the mean of
+/// the cells covering it (overflow included, each lattice's from its own cells), and `over` is the
+/// mean of the lattices' totals. On one lattice a dense part reads two to four times as crowded
+/// when it straddles a corner as when it sits in a cell's middle. Overflow is calibrated for
+/// `default_cell` (`ETA`), which `PHASES` must divide.
+///
+/// Demand and free area are integrals over area, so every lattice's cell is a window over one
+/// raster of quarter cells: the raster is built once, and each window is read from summed-area
+/// tables. That costs one build at the quarter cell plus O(quarter cells x `PHASES`^2) for the
+/// windows and, for each net, O(its window's quarter cells x `PHASES`) for its wire. Free area
+/// sums exactly where the outline's edges cross the raster's lines at whole nm (a rectangle
+/// does); elsewhere clipping rounds each crossing to the nm grid, so a cell's free area and its
+/// quarters' sum can differ by that rounding.
 pub fn congestion(board: &Board, problem: &PlaceProblem, poses: &[Pose], cell: Nm) -> CongestionMap {
-    assert!(cell > 0 && poses.len() == problem.movables.len());
-    let (pitch, clearance) = pitch_and_clearance(board);
-    assert!(pitch > 0, "track pitch must be positive");
+    congestion_through(board, problem, poses, cell, board.outline_bbox().min)
+}
+
+/// `congestion` with its lattices through `at` instead of the box's lower left.
+pub(super) fn congestion_through(board: &Board, problem: &PlaceProblem, poses: &[Pose], cell: Nm, at: P) -> CongestionMap {
+    let n = PHASES;
+    assert!(cell > 0 && cell % n as Nm == 0, "the cell {cell} must split into {n} raster steps");
     let bb = board.outline_bbox();
-    let gx = grid(bb.min.x, bb.max.x, cell);
-    let gy = grid(bb.min.y, bb.max.y, cell);
-    let (w, h) = (gx.len() - 1, gy.len() - 1);
+    let step = cell / n as Nm;
+    let raster = rasterise(board, problem, poses, cell, grid(at.x, bb.min.x, bb.max.x, step), grid(at.y, bb.min.y, bb.max.y, step));
+    let Raster { xs, ys, w, h, demand, area2, wire: nets } = raster;
+    let mean = |sum: i128| (sum + (n * n / 2) as i128).div_euclid((n * n) as i128) as i64;
     let mut map = CongestionMap {
         cell,
         w,
         h,
-        origin: bb.min,
-        demand: vec![0; w * h],
-        capacity: vec![0; w * h],
-        wire: vec![Vec::new(); w * h],
+        xs,
+        ys,
+        demand: Vec::with_capacity(w * h),
+        capacity: Vec::with_capacity(w * h),
+        overflow: Vec::with_capacity(w * h),
+        over: 0,
+        wire: Vec::new(),
+        wire_at: vec![0; w * h + 1],
     };
     if w * h == 0 {
         return map;
     }
-    let outline = board.outline_polyset(1000);
-    let rect = area2(&outline) == 2 * i128::from(bb.width()) * i128::from(bb.height());
-    for boxes in obstacles(board, problem, poses, clearance) {
-        layer_capacity(&gx, &gy, boxes, &outline, rect, pitch, &mut map.capacity);
+
+    // Window (a, b) is the lattice cell over raster columns a + 1 - n .. a + 1 and rows
+    // b + 1 - n .. b + 1, cut to the raster: every lattice's cells, each once.
+    let (wn, hn) = (w + n - 1, h + n - 1);
+    let span = |a: usize, len: usize| ((a + 1).saturating_sub(n), (a + 1).min(len));
+    let pitch2 = 2 * i128::from(pitch(board));
+    let demand = summed(w, h, |i| i128::from(demand[i]));
+    let free: Vec<Vec<i128>> = area2.iter().map(|a| summed(w, h, |i| a[i])).collect();
+    let (mut win_demand, mut win_capacity, mut win_overflow) = (vec![0i128; wn * hn], vec![0i128; wn * hn], vec![0i128; wn * hn]);
+    for b in 0..hn {
+        let rows = span(b, h);
+        for a in 0..wn {
+            let cols = span(a, w);
+            let d = window(&demand, w, cols, rows);
+            let c: i128 = free.iter().map(|f| window(f, w, cols, rows) / pitch2).sum();
+            let allowed = c * i128::from(ETA.0) / i128::from(ETA.1);
+            let k = b * wn + a;
+            (win_demand[k], win_capacity[k], win_overflow[k]) = (d, c, (d - allowed).max(0));
+        }
+    }
+    map.over = mean(win_overflow.iter().sum());
+    // Raster cell (x, y) lies in windows x .. x + n by y .. y + n.
+    let (win_demand, win_capacity, win_overflow) =
+        (summed(wn, hn, |k| win_demand[k]), summed(wn, hn, |k| win_capacity[k]), summed(wn, hn, |k| win_overflow[k]));
+    for y in 0..h {
+        for x in 0..w {
+            let (cols, rows) = ((x, x + n), (y, y + n));
+            map.demand.push(mean(window(&win_demand, wn, cols, rows)));
+            map.capacity.push(mean(window(&win_capacity, wn, cols, rows)));
+            map.overflow.push(mean(window(&win_overflow, wn, cols, rows)));
+        }
     }
 
-    let index = |v: Nm, o: Nm, n: usize| ((i64::from(v) - i64::from(o)) / i64::from(cell)).clamp(0, n as i64 - 1) as usize;
+    // A net's wire in the windows over cell j, summed: each raster cell k counts once per window
+    // holding both, (n - |jx - kx|) (n - |jy - ky|) times.
+    let tent = |d: usize| n - d;
+    let mut spread = Vec::with_capacity(nets.len());
+    for net in nets {
+        let (c0, c1) = (net.cols.0.saturating_sub(n - 1), (net.cols.1 + n - 1).min(w));
+        let (r0, r1) = (net.rows.0.saturating_sub(n - 1), (net.rows.1 + n - 1).min(h));
+        let (nw, ow) = (net.cols.1 - net.cols.0, c1 - c0);
+        let mut across = vec![0i128; (net.rows.1 - net.rows.0) * ow];
+        for (row, values) in net.nm.chunks(nw).enumerate() {
+            for (k, &v) in values.iter().enumerate().filter(|e| *e.1 != 0) {
+                let kx = net.cols.0 + k;
+                for jx in kx.saturating_sub(n - 1).max(c0)..(kx + n).min(c1) {
+                    across[row * ow + jx - c0] += i128::from(v) * tent(jx.abs_diff(kx)) as i128;
+                }
+            }
+        }
+        let mut both = vec![0i128; (r1 - r0) * ow];
+        for (row, values) in across.chunks(ow).enumerate() {
+            let ky = net.rows.0 + row;
+            for jy in ky.saturating_sub(n - 1).max(r0)..(ky + n).min(r1) {
+                let t = tent(jy.abs_diff(ky)) as i128;
+                for (o, &v) in both[(jy - r0) * ow..(jy - r0 + 1) * ow].iter_mut().zip(values) {
+                    *o += v * t;
+                }
+            }
+        }
+        let nm: Vec<i64> = both.into_iter().map(mean).collect();
+        for (row, values) in nm.chunks(ow).enumerate() {
+            for (k, &v) in values.iter().enumerate() {
+                map.wire_at[(r0 + row) * w + c0 + k + 1] += usize::from(v > 0);
+            }
+        }
+        spread.push((net.net, (c0, ow), r0, nm));
+    }
+    for i in 0..w * h {
+        map.wire_at[i + 1] += map.wire_at[i];
+    }
+    let mut next = map.wire_at.clone();
+    map.wire = vec![(NetId(0), 0); map.wire_at[w * h]];
+    for (net, (c0, ow), r0, nm) in spread {
+        for (row, values) in nm.chunks(ow).enumerate() {
+            for (k, &v) in values.iter().enumerate().filter(|e| *e.1 > 0) {
+                let i = (r0 + row) * w + c0 + k;
+                map.wire[next[i]] = (net, v);
+                next[i] += 1;
+            }
+        }
+    }
+    map
+}
+
+/// The summed-area table of `value` over a `w` x `h` grid: entry (x, y) of `w + 1` columns holds
+/// the sum over the cells left of x and below y.
+fn summed(w: usize, h: usize, value: impl Fn(usize) -> i128) -> Vec<i128> {
+    let mut table = vec![0i128; (w + 1) * (h + 1)];
+    for y in 0..h {
+        let mut row = 0;
+        for x in 0..w {
+            row += value(y * w + x);
+            table[(y + 1) * (w + 1) + x + 1] = table[y * (w + 1) + x + 1] + row;
+        }
+    }
+    table
+}
+
+/// The sum over columns `cols` and rows `rows` (half open) of a summed-area table `w` wide.
+fn window(table: &[i128], w: usize, cols: (usize, usize), rows: (usize, usize)) -> i128 {
+    let at = |x: usize, y: usize| table[y * (w + 1) + x];
+    at(cols.1, rows.1) - at(cols.0, rows.1) - at(cols.1, rows.0) + at(cols.0, rows.0)
+}
+
+/// The map on one lattice of square cells of `cell` through `at`, cut to the outline box: what
+/// `congestion` averages, built directly.
+#[cfg(test)]
+pub(super) fn lattice(board: &Board, problem: &PlaceProblem, poses: &[Pose], cell: Nm, at: P) -> CongestionMap {
+    let bb = board.outline_bbox();
+    let raster = rasterise(board, problem, poses, cell, grid(at.x, bb.min.x, bb.max.x, cell), grid(at.y, bb.min.y, bb.max.y, cell));
+    let Raster { xs, ys, w, h, demand, area2, wire: nets } = raster;
+    let pitch2 = 2 * i128::from(pitch(board));
+    let capacity: Vec<i64> = (0..w * h).map(|i| area2.iter().map(|a| (a[i] / pitch2) as i64).sum()).collect();
+    let overflow: Vec<i64> = demand.iter().zip(&capacity).map(|(&d, &c)| {
+        let allowed = i128::from(c) * i128::from(ETA.0) / i128::from(ETA.1);
+        (i128::from(d) - allowed).max(0) as i64
+    }).collect();
+    let mut lists = vec![Vec::new(); w * h];
+    for net in &nets {
+        let nw = net.cols.1 - net.cols.0;
+        for (k, &v) in net.nm.iter().enumerate().filter(|e| *e.1 > 0) {
+            lists[(net.rows.0 + k / nw) * w + net.cols.0 + k % nw].push((net.net, v));
+        }
+    }
+    let mut wire_at = vec![0];
+    for list in &lists {
+        wire_at.push(wire_at[wire_at.len() - 1] + list.len());
+    }
+    CongestionMap { cell, w, h, xs, ys, over: overflow.iter().sum(), demand, capacity, overflow, wire: lists.concat(), wire_at }
+}
+
+/// Pin and wire demand and free area per cell of the grid `xs` x `ys`, for a map of `cell`.
+struct Raster {
+    xs: Vec<Nm>,
+    ys: Vec<Nm>,
+    w: usize,
+    h: usize,
+    demand: Vec<i64>,
+    /// Twice the free area of each cell, by copper layer.
+    area2: Vec<Vec<i128>>,
+    /// Each positive-weight net's wire, in the order of the problem's nets.
+    wire: Vec<NetWire>,
+}
+
+/// A net's wire over columns `cols` and rows `rows` (half open), row-major.
+struct NetWire {
+    net: NetId,
+    cols: (usize, usize),
+    rows: (usize, usize),
+    nm: Vec<i64>,
+}
+
+/// A positive-weight net spreads its original weighted half-perimeter evenly over its pin box (at
+/// least one pitch per axis). Each pin escape charges one cell edge, spread evenly over the square
+/// half a cell wide centred on the pin: charged to the one cell holding the pin, a row of
+/// fine-pitch pins jumps cells whenever a grid line crosses it. Both are cut to the outline box,
+/// and the whole amount is kept inside it.
+fn rasterise(board: &Board, problem: &PlaceProblem, poses: &[Pose], cell: Nm, xs: Vec<Nm>, ys: Vec<Nm>) -> Raster {
+    assert!(cell > 0 && poses.len() == problem.movables.len());
+    let (pitch, clearance) = pitch_and_clearance(board);
+    assert!(pitch > 0, "track pitch must be positive");
+    let bb = board.outline_bbox();
+    let (w, h) = (xs.len() - 1, ys.len() - 1);
+    let layers = board.stackup.copper().len();
+    let mut raster = Raster { w, h, demand: vec![0; w * h], area2: vec![vec![0; w * h]; layers], wire: Vec::new(), xs, ys };
+    if w * h == 0 {
+        return raster;
+    }
+    let outline = board.outline_polyset(1000);
+    let rect = area2(&outline) == 2 * i128::from(bb.width()) * i128::from(bb.height());
+    for (boxes, free) in obstacles(board, problem, poses, clearance).into_iter().zip(&mut raster.area2) {
+        layer_free_area2(&raster.xs, &raster.ys, boxes, &outline, rect, free);
+    }
+
+    let (xs, ys) = (&raster.xs, &raster.ys);
+    // Spread `amount` evenly over `area`, grown to at least `least` per axis and cut to the box:
+    // the cells it covers, and its share in each, the remainder carried so the shares sum exactly.
+    let spread = |area: BBox, least: Nm, amount: i64| -> Option<((usize, usize), (usize, usize), Vec<i64>)> {
+        let window = |a: Nm, b: Nm, lo: Nm, hi: Nm| {
+            let extra = (i64::from(least) - (i64::from(b) - i64::from(a))).max(0);
+            ((i64::from(a) - extra / 2).max(i64::from(lo)), (i64::from(b) + extra - extra / 2).min(i64::from(hi)))
+        };
+        let (x0, x1) = window(area.min.x, area.max.x, bb.min.x, bb.max.x);
+        let (y0, y1) = window(area.min.y, area.max.y, bb.min.y, bb.max.y);
+        if x0 >= x1 || y0 >= y1 {
+            return None;
+        }
+        let total = i128::from(x1 - x0) * i128::from(y1 - y0);
+        let cols = (index(xs, x0 as Nm), index(xs, (x1 - 1) as Nm) + 1);
+        let rows = (index(ys, y0 as Nm), index(ys, (y1 - 1) as Nm) + 1);
+        let mut nm = Vec::with_capacity((cols.1 - cols.0) * (rows.1 - rows.0));
+        let mut remainder = 0;
+        for y in rows.0..rows.1 {
+            let dy = y1.min(i64::from(ys[y + 1])) - y0.max(i64::from(ys[y]));
+            for x in cols.0..cols.1 {
+                let dx = x1.min(i64::from(xs[x + 1])) - x0.max(i64::from(xs[x]));
+                let share = i128::from(amount) * i128::from(dx) * i128::from(dy) + remainder;
+                remainder = share % total;
+                nm.push((share / total) as i64);
+            }
+        }
+        Some((cols, rows, nm))
+    };
+    let mut demand = vec![0i64; w * h];
+    let mut add = |(cols, rows): ((usize, usize), (usize, usize)), nm: &[i64]| {
+        for (k, &v) in nm.iter().enumerate() {
+            demand[(rows.0 + k / (cols.1 - cols.0)) * w + cols.0 + k % (cols.1 - cols.0)] += v;
+        }
+    };
+    let mut wire = Vec::new();
     for net in problem.nets.iter().filter(|n| n.weight > 0) {
         let mut pins = BBox::EMPTY;
         for pin in &net.pins {
@@ -407,38 +656,21 @@ pub fn congestion(board: &Board, problem: &PlaceProblem, poses: &[Pose], cell: N
             };
             pins = pins.with(p);
             if bb.contains(p) {
-                map.demand[index(p.y, bb.min.y, h) * w + index(p.x, bb.min.x, w)] += i64::from(cell);
+                if let Some((cols, rows, nm)) = spread(BBox::point(p), cell / 2, i64::from(cell)) {
+                    add((cols, rows), &nm);
+                }
             }
         }
         let length = net.wirelength(pins);
         if length == 0 {
             continue;
         }
-        // Clip the spreading window to the grid and distribute the whole HPWL over it.
-        let window = |a: Nm, b: Nm, lo: Nm, hi: Nm| {
-            let extra = (i64::from(pitch) - (i64::from(b) - i64::from(a))).max(0);
-            ((i64::from(a) - extra / 2).max(i64::from(lo)), (i64::from(b) + extra - extra / 2).min(i64::from(hi)))
-        };
-        let (x0, x1) = window(pins.min.x, pins.max.x, bb.min.x, bb.max.x);
-        let (y0, y1) = window(pins.min.y, pins.max.y, bb.min.y, bb.max.y);
-        if x0 >= x1 || y0 >= y1 {
-            continue;
-        }
-        let area = i128::from(x1 - x0) * i128::from(y1 - y0);
-        let mut remainder = 0;
-        for y in index(y0 as Nm, bb.min.y, h)..=index((y1 - 1) as Nm, bb.min.y, h) {
-            let dy = y1.min(i64::from(gy[y + 1])) - y0.max(i64::from(gy[y]));
-            for x in index(x0 as Nm, bb.min.x, w)..=index((x1 - 1) as Nm, bb.min.x, w) {
-                let dx = x1.min(i64::from(gx[x + 1])) - x0.max(i64::from(gx[x]));
-                let share = i128::from(length) * i128::from(dx) * i128::from(dy) + remainder;
-                remainder = share % area;
-                let nm = (share / area) as i64;
-                if nm > 0 {
-                    map.demand[y * w + x] += nm;
-                    map.wire[y * w + x].push((net.net, nm));
-                }
-            }
+        if let Some((cols, rows, nm)) = spread(pins, pitch, length) {
+            add((cols, rows), &nm);
+            wire.push(NetWire { net: net.net, cols, rows, nm });
         }
     }
-    map
+    raster.demand = demand;
+    raster.wire = wire;
+    raster
 }

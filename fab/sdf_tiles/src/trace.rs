@@ -2661,7 +2661,9 @@ mod tests {
     use makepad_csg_sdf::SdfOp;
 
     /// The tests that hold every worker of the process's one pool take it in turn: two at once
-    /// would each hold part of it, waiting for the rest.
+    /// would each hold part of it, waiting for the rest. A test that gives its own rounds a
+    /// deadline takes it too: beside one that holds every worker, its rounds wait for as long as
+    /// that one holds them, and the deadline times the other test.
     static WHOLE_POOL: Mutex<()> = Mutex::new(());
 
     /// The pool's workers to this test, as far as the others that hold them all go; a red one
@@ -3042,6 +3044,7 @@ mod tests {
     /// tracer's tiles.
     #[test]
     fn a_still_view_at_rest_is_asked_for_nothing() {
+        let _whole = whole_pool();
         let pool = makepad_draw::makepad_platform::Cx::new(Box::new(|_, _| {})).task_pool();
         let cam = view([35.0, -90.0, 40.0], [0.0; 3]);
         let shape = Arc::new(SdfShape { root: bracket(), min: [-20.0, -4.0, -15.0], max: [20.0, 4.0, 15.0], materials: Vec::new() });

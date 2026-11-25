@@ -22,8 +22,9 @@
 
 use crate::api::*;
 use crate::api::PaneId;
-use crate::tools::{measure, section, session, snap};
+use crate::tools::{measure, picks, section, session, snap};
 use makepad_widgets_core::*;
+use std::sync::Arc;
 
 script_mod! {
     use mod.prelude.fab.*
@@ -189,6 +190,13 @@ const SQUARE: f32 = 2.0;
 /// The tick along a crease under the pointer, long (points).
 const TICK_PX: f64 = 22.0;
 
+/// The ring as drawn, retained for semantic queries between frames.
+struct DrawnMenu {
+    bounds: Rect,
+    layout: Arc<picks::MenuLayout>,
+    items: Vec<picks::MenuItem>,
+}
+
 #[derive(Script, ScriptHook, WidgetRef, WidgetRegister)]
 pub struct FabToolOverlay {
     #[uid]
@@ -252,6 +260,8 @@ pub struct FabToolOverlay {
     /// Select Other's rows as drawn (window points), for the pointer.
     #[rust]
     other_rows: Vec<Rect>,
+    #[rust]
+    menu_shown: Option<DrawnMenu>,
 }
 
 impl FabToolOverlay {
@@ -322,7 +332,7 @@ impl FabToolOverlay {
         let at = |p: [f64; 3]| proj.project(vec3(p[0] as f32 * 0.001, p[1] as f32 * 0.001, p[2] as f32 * 0.001));
         let halo = vec4(0.04, 0.04, 0.04, 0.85);
         // what a click would take on a crease: a tick along it at the pointer's point
-        if let (Some(under), None) = (&picks.under, &picks.other) {
+        if let (Some(under), None, None) = (&picks.under, &picks.other, &picks.menu) {
             if let Some((p, d)) = under.tick.filter(|_| under.view == (*state.view.camera(self.pane), rect)) {
                 let ends = [0.0, 0.5].map(|k| on_plate(state, &under.object, [p[0] + d[0] * k, p[1] + d[1] * k, p[2] + d[2] * k]).and_then(at));
                 if let [Some(a), Some(b)] = ends {
@@ -358,7 +368,7 @@ impl FabToolOverlay {
                 }
             }
         }
-        if let (Some(under), None) = (&picks.under, &picks.other) {
+        if let (Some(under), None, None) = (&picks.under, &picks.other, &picks.menu) {
             if under.view == (*state.view.camera(self.pane), rect) {
                 self.small_text(cx, under.at + dvec2(16.0, 14.0), &under.words, self.color_measure);
             }
@@ -382,6 +392,47 @@ impl FabToolOverlay {
                 self.small_text(cx, rect.pos + dvec2(18.0, 4.0), &format!("{}  {}", row.kind, row.label), if hover { vec4(1.0, 1.0, 1.0, 1.0) } else { self.color_measure });
                 self.other_rows.push(rect);
             }
+        }
+        if let Some(menu) = picks.menu.as_ref().filter(|m| m.pane == self.pane) {
+            self.draw_menu(cx, menu, rect, halo);
+        }
+    }
+
+    fn draw_menu(&mut self, cx: &mut Cx2d, menu: &picks::MarkingMenu, view: Rect, halo: Vec4f) {
+        let dark = vec4(0.06, 0.06, 0.07, 0.95);
+        let white = vec4(1.0, 1.0, 1.0, 1.0);
+        let previous_panel = self.draw_panel.color;
+        if menu.stroke {
+            self.seg(cx, menu.at, menu.pointer, halo, 4.4, false);
+            self.seg(cx, menu.at, menu.pointer, self.color_accent, 2.2, false);
+        }
+        self.marker(cx, menu.at, picks::HUB_RADIUS + 2.0, halo, DISC, true);
+        self.marker(cx, menu.at, picks::HUB_RADIUS, self.color_accent, DISC, true);
+        for (slot, rect, lines) in &menu.layout.pills {
+            let hot = menu.hot == Some(*slot);
+            let panel = if hot { self.color_accent } else { dark };
+            let text = if hot { white } else { self.color_measure };
+            self.menu_pill(cx, *rect, lines, panel, text);
+        }
+        // what the stroke will do: its words beside the hot pill, away from the hub
+        if let Some(item) = menu.items.iter().find(|item| Some(item.slot) == menu.hot) {
+            if let Some((rect, lines)) = picks::chip_rect(view, &menu.layout, item.slot, menu.pointer, &item.words) {
+                self.menu_pill(cx, rect, &lines, dark, white);
+            }
+        }
+        self.draw_panel.color = previous_panel;
+        if self.menu_shown.as_ref().is_none_or(|shown| !Arc::ptr_eq(&shown.layout, &menu.layout)) {
+            let hub = Rect { pos: menu.at, size: DVec2::default() }.add_margin(DVec2::all(picks::HUB_RADIUS));
+            let bounds = menu.layout.pills.iter().fold(hub, |bounds, (_, rect, _)| bounds.hull(*rect));
+            self.menu_shown = Some(DrawnMenu { bounds, layout: menu.layout.clone(), items: menu.items.clone() });
+        }
+    }
+
+    fn menu_pill(&mut self, cx: &mut Cx2d, rect: Rect, lines: &[String], panel: Vec4f, text: Vec4f) {
+        self.draw_panel.color = panel;
+        self.draw_panel.draw_abs(cx, rect);
+        for (i, line) in lines.iter().enumerate() {
+            self.small_text(cx, rect.pos + dvec2(9.0, 4.0 + i as f64 * 14.0), line, text);
         }
     }
 
@@ -1023,7 +1074,7 @@ impl WidgetNode for FabToolOverlay {
 
 impl FabToolOverlay {
     pub(crate) fn handle_viewport_input(&mut self, cx: &mut Cx, input: &ViewportInput, state: &AppState) {
-        if state.tool != Tool::Select || !state.view.overlays.measurements { return; }
+        if state.picks.menu.is_some() || state.tool != Tool::Select || !state.view.overlays.measurements { return; }
         if let ViewportInputKind::PointerMove { pos, buttons: 0, .. } = input.kind {
             let proj = ViewProjector::new(*state.view.camera(self.pane), input.rect);
             if measure::point_at(state, &proj, pos).is_some() { cx.set_cursor(MouseCursor::Hand); }
@@ -1044,6 +1095,25 @@ impl Widget for FabToolOverlay {
             let mut node = a11y_tree::Node { role: a11y_tree::Role::Status, bounds: makepad_platform::a11y::semantic_rect(self.area.rect(cx)), ..Default::default() };
             makepad_platform::a11y::set_string(&mut node.name, "Plate preview");
             out.push((2, None, node));
+        }
+        if let Some(menu) = &self.menu_shown {
+            const MENU: u64 = 3;
+            let mut node = a11y_tree::Node {
+                role: a11y_tree::Role::Menu, bounds: makepad_platform::a11y::semantic_rect(menu.bounds),
+                set_size: menu.layout.pills.len() as u32, ..Default::default()
+            };
+            makepad_platform::a11y::set_string(&mut node.name, "Marking menu");
+            out.push((MENU, None, node));
+            for (i, (slot, rect, _)) in menu.layout.pills.iter().enumerate() {
+                let Some(item) = menu.items.iter().find(|item| item.slot == *slot) else { continue };
+                let mut node = a11y_tree::Node {
+                    role: a11y_tree::Role::MenuItem, bounds: makepad_platform::a11y::semantic_rect(*rect),
+                    pos_in_set: i as u32 + 1, ..Default::default()
+                };
+                makepad_platform::a11y::set_string(&mut node.name, &item.label);
+                makepad_platform::a11y::set_string(&mut node.description, &item.words);
+                out.push((MENU + 1 + *slot as u64, Some(MENU), node));
+            }
         }
     }
 
@@ -1070,7 +1140,7 @@ impl Widget for FabToolOverlay {
             self.area.redraw(cx);
         }
         // In Mechanics the pointer belongs to its picker.
-        if state.ui.in_mode(PlateMode::Mechanics) { return; }
+        if state.ui.in_mode(PlateMode::Mechanics) || state.picks.menu.is_some() { return; }
         self.other_event(cx, event, state);
         if state.tool != Tool::Select || !state.view.overlays.measurements { return; }
         let proj = ViewProjector::new(*state.view.camera(self.pane), self.area.rect(cx));
@@ -1133,6 +1203,13 @@ impl Widget for FabToolOverlay {
         let mut wants_frames = false;
         self.notice_shown = None;
         self.preview_shown = false;
+        let menu = scope.data.get_mut::<AppState>().filter(|s| picks::active(s)).and_then(|s| s.picks.menu.as_mut())
+            .filter(|m| m.pane == self.pane && rect.size.x > 2.0 && rect.size.y > 2.0);
+        if let Some(menu) = menu {
+            menu.fit(rect);
+        } else {
+            self.menu_shown = None;
+        }
         if rect.size.x > 2.0 && rect.size.y > 2.0 {
             if let Some(state) = scope.data.get_mut::<AppState>() {
                 let state: &AppState = state;

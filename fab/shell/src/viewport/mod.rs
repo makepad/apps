@@ -645,7 +645,7 @@ fn pick_lines(state: &AppState, pane: PaneId) -> [Vec<Vec<Vec3f>>; 3] {
         }
     };
     let mut out: [Vec<Vec<Vec3f>>; 3] = Default::default();
-    if let (Some(under), None) = (&picks.under, &picks.other) {
+    if let (Some(under), None, None) = (&picks.under, &picks.other, &picks.menu) {
         if let Some((object, lines)) = under.outline.as_ref().filter(|_| under.view.0 == *state.view.camera(pane)) {
             world(object, lines, &mut out[0]);
         }
@@ -1350,6 +1350,9 @@ pub struct FabViewport {
     last_pointer: Option<DVec2>,
     #[rust]
     context_click: bool,
+    /// A press the marking menu took. Esc may close the ring before its button comes up.
+    #[rust]
+    menu_press: bool,
     #[rust]
     hovered_marker: Option<usize>,
     #[rust]
@@ -1777,8 +1780,19 @@ impl FabViewport {
     }
 
     pub fn park(&mut self, cx: &mut Cx, state: &mut AppState) {
+        self.dismiss_menu(cx, state);
         self.park_widget(cx);
         state.park_pane(self.pane);
+    }
+
+    // A hidden stage no longer dispatches to the handles that normally close its ring.
+    fn dismiss_menu(&self, cx: &mut Cx, state: &mut AppState) {
+        if self.role == PaneRole::Plate && state.picks.menu.as_ref().is_some_and(|m| m.pane == self.pane) {
+            state.picks.menu = None;
+            cx.sweep_unlock(self.area);
+            self.area.redraw(cx);
+            crate::ui::redraw(cx, &[ids!(tool_overlay)]);
+        }
     }
 
     /// What a viewport whose Plate the dock holds off screen still hears, each event handled as
@@ -1789,7 +1803,8 @@ impl FabViewport {
     /// The lead's scan takes its wait. What it skips only redraws, and a Plate shown again
     /// redraws ([`crate::ui::stage::FabStage::shown_again`]). O(1) per event it skips.
     pub fn handle_hidden(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
-        let Some(state) = scope.data.get::<AppState>() else { return };
+        let Some(state) = scope.data.get_mut::<AppState>() else { return };
+        self.dismiss_menu(cx, state);
         let full = match event {
             Event::GpuReset | Event::ScriptReapply | Event::LiveEdit | Event::DrawShadersReady
             | Event::WindowLostFocus(_) | Event::Pause | Event::Background | Event::Timer(_) => true,
@@ -1835,6 +1850,7 @@ impl FabViewport {
         self.pointer_input = None;
         self.last_pointer = None;
         self.context_click = false;
+        self.menu_press = false;
         self.hovered_marker = None;
         self.hovered_branch = None;
         self.pressed_marker = None;
@@ -3857,6 +3873,14 @@ impl FabViewport {
             _ => PointerButton::Primary,
         }
     }
+
+    fn buttons_of(device: &DigitDevice) -> u8 {
+        match Self::button_of(device) {
+            PointerButton::Primary => 1,
+            PointerButton::Secondary => 2,
+            PointerButton::Middle => 4,
+        }
+    }
 }
 
 impl WidgetNode for FabViewport {
@@ -4358,7 +4382,57 @@ impl Widget for FabViewport {
             // A blocked hover clears the overlays without picking through the covering layer.
             self.pointer_input = Some(ViewportInput { rect: self.area.rect(cx), kind: ViewportInputKind::HoverOut, hit: None });
         }
-        match event.hits(cx, self.area) {
+        let menu_open = self.role == PaneRole::Plate && state.picks.menu.as_ref().is_some_and(|m| m.pane == self.pane);
+        if menu_open && self.pointer_held {
+            self.menu_press = true;
+            self.context_click = false;
+        }
+        if menu_open && matches!(event, Event::KeyDown(ke) if ke.key_code == KeyCode::Escape) {
+            // The same Escape delivered to the Select tool would also end a command or clear the picks.
+            self.dismiss_menu(cx, state);
+            return;
+        }
+        // Grips and controls are hit-tested before the viewport. Its menu locks their hits,
+        // lifting its own lock just for this ordinary hit so a stroke keeps capture off-view.
+        let hit = if menu_open && cx.sweep_lock_area() == Some(self.area) {
+            cx.sweep_unlock(self.area);
+            let hit = event.hits(cx, self.area);
+            cx.sweep_lock(self.area);
+            hit
+        } else {
+            event.hits(cx, self.area)
+        };
+        if matches!(hit, Hit::FingerDown(_)) { self.menu_press = menu_open; }
+        if menu_open || self.menu_press {
+            // Live controls and plate markers can claim a press before deliver() and act on
+            // its release afterwards. Give the ring its window points before those paths.
+            let kind = match &hit {
+                Hit::FingerDown(e) => {
+                    self.pointer_held = true;
+                    Some(ViewportInputKind::PointerDown { button: Self::button_of(&e.device), pos: e.abs, mods: e.modifiers, tap_count: e.tap_count })
+                }
+                Hit::FingerMove(e) => Some(ViewportInputKind::PointerMove { pos: e.abs, delta: DVec2::default(), mods: e.modifiers, buttons: Self::buttons_of(&e.device) }),
+                Hit::FingerHoverIn(e) | Hit::FingerHoverOver(e) => Some(ViewportInputKind::PointerMove { pos: e.abs, delta: DVec2::default(), mods: e.modifiers, buttons: 0 }),
+                Hit::FingerUp(e) => {
+                    self.menu_press = false;
+                    self.pointer_held = false;
+                    self.last_pointer = None;
+                    self.context_click = false;
+                    Some(ViewportInputKind::PointerUp { button: Self::button_of(&e.device), pos: e.abs, mods: e.modifiers })
+                }
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                if menu_open {
+                    self.deliver(cx, state, kind, None);
+                    if matches!(&hit, Hit::FingerUp(e) if e.cancelled || !e.is_over || e.is_sweep) {
+                        self.pointer_input = Some(ViewportInput { rect: self.area.rect(cx), kind: ViewportInputKind::HoverOut, hit: None });
+                    }
+                }
+                return;
+            }
+        }
+        match hit {
             Hit::FingerDown(fe) => {
                 if self.live_press.claimed() || self.live_turn.claimed() || self.live_touch.is_some() { return; }
                 self.pointer_held = true;
@@ -4466,19 +4540,7 @@ impl Widget for FabViewport {
                 }
                 let delta = self.last_pointer.map(|p| pos - p).unwrap_or_default();
                 self.last_pointer = Some(pos);
-                let buttons = fe
-                    .device
-                    .mouse_button()
-                    .map(|b| {
-                        if b.is_middle() {
-                            4
-                        } else if b.is_secondary() {
-                            2
-                        } else {
-                            1
-                        }
-                    })
-                    .unwrap_or(1);
+                let buttons = Self::buttons_of(&fe.device);
                 self.deliver(
                     cx,
                     state,

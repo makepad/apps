@@ -1,5 +1,5 @@
-//! Round, Chamfer and Pull on the picks: one number, dragged at a handle on the pick or typed in
-//! its box. The worker reads the plan from the picks ([`fab_ai::round::Plan`]); its template
+//! Round, Chamfer, Pull, Hole and Shell each take one number, dragged at a handle on the pick or
+//! typed in its box. The worker reads the plan from the picks ([`fab_ai::round::Plan`]); its template
 //! writes the changes for any value, so each drag step previews the batch the release commits
 //! (one `FabModel::apply`, one undo step), and the AI's `fab.round` and `fab.pull` write the same.
 //!
@@ -10,6 +10,8 @@
 //! batch on the model worker, the newest value only. After its first commit a round that wrote a
 //! new statement drags that statement's own value; a pull is planned again where its face is now
 //! (its value the face's travel from there). Esc ends it.
+//! Repeat Last remembers the person's successful commit and sends that value through the same
+//! handle commit when the worker has planned the command on the new picks.
 //!
 //! The kernel's verdict is the drag's stop, as for a part's value ([`fab::params::DragCap`]): past
 //! a value whose draft was refused the drag holds at the last that built, and the values between
@@ -22,6 +24,8 @@
 //! search halves the span to the value's precision); the UI thread does no more.
 
 use super::*;
+use fab::params::{ParamAction, ParamKind, ParamValue};
+use fab::tools::picks::Repeat;
 use fab_ai::round::Op;
 
 /// The command's site in its key.
@@ -29,6 +33,22 @@ pub(super) const SITE: &str = "@round";
 
 /// How long the arrow is at value 0, mm along the way out: it is there to grab.
 const ARROW_MM: f64 = 4.0;
+
+/// The name the strip and palette send for this operation.
+fn command_name(op: Op) -> &'static str {
+    match op {
+        Op::Round => "round",
+        Op::Chamfer => "chamfer",
+        Op::Pull => "pull",
+        Op::Hole => "hole",
+        Op::Shell => "shell",
+    }
+}
+
+/// The worker operation for a pick command, including one saved for Repeat Last.
+pub(super) fn operation(command: &str) -> Option<Op> {
+    [Op::Round, Op::Chamfer, Op::Pull, Op::Hole, Op::Shell].into_iter().find(|&op| command_name(op) == command)
+}
 
 /// The command while it lasts.
 pub(super) struct RoundCmd {
@@ -40,9 +60,20 @@ pub(super) struct RoundCmd {
     commit: Option<(u64, f64)>,
 }
 
+impl RoundCmd {
+    fn kind(&self) -> ParamKind {
+        if self.plan.template.kind == fab_model::params::Kind::Radius { ParamKind::Radius } else { ParamKind::Length }
+    }
+
+    fn decimals(&self) -> usize {
+        fab::params::precision(self.kind(), self.plan.step)
+    }
+}
+
 impl App {
-    /// Round, bevel or pull the picks: the worker plans it, the handle shows when the plan is in.
-    pub(super) fn round_start(&mut self, cx: &mut Cx, op: Op) {
+    /// Start a command on the picks. True when a new plan was requested from the worker.
+    pub(super) fn round_start(&mut self, cx: &mut Cx, op: Op) -> bool {
+        self.round_again = None;
         if self.picks.is_empty() {
             let hint = match op {
                 Op::Pull => "Pick a face of an exact part to pull first (E)",
@@ -52,11 +83,12 @@ impl App {
             };
             fab::tools::session::with(|s| s.hint = hint.into());
             fab::ui::redraw(cx, &[ids!(tool_overlay)]);
-            return;
+            return false;
         }
         self.round_end(cx);
-        let Some(host) = &mut self.host else { return };
+        let Some(host) = &mut self.host else { return false };
         self.round_ask = Some((host.round_plan(Vec::new(), op), op));
+        true
     }
 
     /// The worker's plan for the round asked as `id`.
@@ -66,6 +98,7 @@ impl App {
         let plan = match plan {
             Ok(plan) => plan.clone(),
             Err(e) => {
+                self.round_again = None;
                 fab::tools::session::with(|s| s.hint = e.clone());
                 fab::ui::redraw(cx, &[ids!(tool_overlay)]);
                 return;
@@ -84,8 +117,16 @@ impl App {
         if !self.round.as_ref().is_some_and(|r| r.op == op && r.plan.picks == plan.picks) {
             self.round_rev += 1;
         }
-        self.round = Some(RoundCmd { op, plan, key, commit: None });
+        let r = self.round.insert(RoundCmd { op, plan, key, commit: None });
+        let again = self.round_again.take_if(|(again, _)| *again == op).map(|(_, value)| ParamAction::Commit {
+            object: r.plan.object.clone(),
+            key: r.key.clone(),
+            value: ParamValue::Num(value.clamp(r.plan.min, r.plan.max)),
+        });
         self.round_view(cx);
+        if let Some(commit) = again {
+            self.round_param(cx, &commit);
+        }
     }
 
     /// The command's parameter and handle as the view draws them, from its plan.
@@ -105,12 +146,11 @@ impl App {
             }
             _ => None,
         };
-        let kind = if p.template.kind == fab_model::params::Kind::Radius { fab::params::ParamKind::Radius } else { fab::params::ParamKind::Length };
         let param = fab::params::ParamView {
             key: r.key.clone(),
             label: p.label.clone(),
             group: String::new(),
-            kind,
+            kind: r.kind(),
             unit: "mm".into(),
             value: fab::params::ParamValue::Num(p.value),
             min: p.min,
@@ -132,6 +172,7 @@ impl App {
 
     /// The command ends (Esc, another command, the plate switched): its handle goes.
     pub(super) fn round_end(&mut self, cx: &mut Cx) {
+        self.round_again = None;
         if self.round.is_none() && self.round_ask.is_none() && self.state.params.command.is_none() {
             return;
         }
@@ -207,7 +248,7 @@ impl App {
                 // nearest value the drag saw build (or where the model is) for the kernel's stop
                 let good = cap.as_ref().and_then(|c| c.hold_for(value).num()).unwrap_or(r.plan.value);
                 let (from, template) = (r.plan.value, r.plan.template.clone());
-                let decimals = fab::params::precision(if r.plan.template.kind == fab_model::params::Kind::Radius { fab::params::ParamKind::Radius } else { fab::params::ParamKind::Length }, r.plan.step);
+                let decimals = r.decimals();
                 self.held = None;
                 self.shown_ok = None;
                 let key = key.clone();
@@ -267,6 +308,12 @@ impl App {
         let key = r.key.clone();
         self.state.params.pending.retain(|(k, _)| *k != key);
         if done.ok {
+            let decimals = r.decimals();
+            let number = format!("{v:.decimals$}");
+            // trailing zeros only after a decimal point: 20 stays 20, 2.50 reads 2.5
+            let number = if number.contains('.') { number.trim_end_matches('0').trim_end_matches('.') } else { number.as_str() };
+            let words = format!("{} {} mm", r.plan.label, number);
+            self.state.picks.repeat = Some(Repeat { command: command_name(r.op).into(), value: v, words });
             r.plan.value = v;
             if let Some(then) = r.plan.then.take() {
                 // its words now say the step it wrote (the face's old name is gone with it)

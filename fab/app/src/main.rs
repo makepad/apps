@@ -610,11 +610,15 @@ pub struct App {
     /// A draft showing whose statements lost their selector: the next pick names one again.
     #[rust]
     repick: Option<picks::RePick>,
-    /// Round or Chamfer on the picks, while it lasts; the plan asked for it; how many started.
+    /// The active command on the picks.
     #[rust]
     round: Option<round::RoundCmd>,
+    /// The outstanding worker plan request and its operation.
     #[rust]
     round_ask: Option<(u64, fab_ai::round::Op)>,
+    /// The saved value to commit when Repeat Last's plan comes back.
+    #[rust]
+    round_again: Option<(fab_ai::round::Op, f64)>,
     /// What the command's last commit says once its plate shows: where it was held, and why.
     #[rust]
     round_said: Option<String>,
@@ -1288,6 +1292,10 @@ impl App {
         use CommandResult::{Action, Handled, Unknown};
 
         let n = name.trim().to_lowercase();
+        if let Some(op) = round::operation(&n) {
+            self.round_start(cx, op);
+            return;
+        }
         let action = match n.as_str() {
             "frame all" | "view.frame_all" => Action(ShellAction::FrameAll),
             "frame selected" | "view.frame_selected" => Action(ShellAction::FrameSelected),
@@ -1380,16 +1388,16 @@ impl App {
                 cx.action(ShellAction::ShowCode(!self.state.ui.code_shown()));
                 Handled
             }
-            "round" | "chamfer" | "pull" | "hole" | "shell" => {
-                use fab_ai::round::Op;
-                let op = match n.as_str() {
-                    "round" => Op::Round,
-                    "chamfer" => Op::Chamfer,
-                    "pull" => Op::Pull,
-                    "hole" => Op::Hole,
-                    _ => Op::Shell,
-                };
-                self.round_start(cx, op);
+            "repeat last" => {
+                let again = self.state.picks.repeat.as_ref().and_then(|r| Some((round::operation(&r.command)?, r.value)));
+                if let Some((op, value)) = again {
+                    if self.round_start(cx, op) {
+                        self.round_again = Some((op, value));
+                    }
+                } else {
+                    fab::tools::session::with(|s| s.hint = "Nothing to repeat yet: round, chamfer, pull, drill or shell a pick first".into());
+                    fab::ui::redraw(cx, &[ids!(tool_overlay)]);
+                }
                 Handled
             }
             "insert selector" => {

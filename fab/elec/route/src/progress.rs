@@ -61,6 +61,8 @@ impl CompareStep {
 /// What a running job is doing, for the status line.
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum JobPhase {
+    /// The placed tray is committed and its case inputs are being evaluated.
+    WaitCase,
     /// Routing nets one transaction at a time; `NetStatus::current` names the net.
     Nets,
     /// Cleanup passes over routed copper; `NetStatus::current` names the unit's first net.
@@ -336,6 +338,7 @@ impl Progress {
     /// Change phase (only this method does), clear the current net and publish the current status.
     pub fn set_phase(&self, phase: JobPhase) {
         let phase = match phase {
+            JobPhase::WaitCase => 6,
             JobPhase::Nets => 0,
             JobPhase::Cleanup => 1,
             JobPhase::Relax { step } => {
@@ -370,6 +373,7 @@ impl Progress {
     /// Read the job's phase, current net and latest offered counts using atomics only.
     pub fn status(&self) -> NetStatus {
         let phase = match self.phase.load(Ordering::Relaxed) {
+            6 => JobPhase::WaitCase,
             0 => JobPhase::Nets,
             1 => JobPhase::Cleanup,
             2 => JobPhase::Relax { step: self.phase_step.load(Ordering::Relaxed) },
@@ -555,6 +559,16 @@ mod tests {
             ],
             "status: nets publish in order, keep the phase and clear on a phase change"
         );
+        // Every phase reads back as it was set: each is stored under its own number.
+        let phases = Progress::new();
+        for phase in [
+            JobPhase::WaitCase, JobPhase::Nets, JobPhase::Cleanup, JobPhase::Relax { step: 3 }, JobPhase::Seed { round: 2 },
+            JobPhase::Match { group: 1, of: 4, first: BlockId(5) },
+            JobPhase::Compare { seated: CompareStep::Group(1), plain: CompareStep::Round(2), of: 4 },
+        ] {
+            phases.set_phase(phase);
+            assert_eq!(phases.status().phase, phase, "{phase:?} reads back as set");
+        }
         assert_eq!(
             statuses.iter().map(|status| (status.attempt, status.retry, status.blocked_by)).collect::<Vec<_>>(),
             vec![

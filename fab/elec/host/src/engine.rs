@@ -30,6 +30,8 @@ pub struct Engine {
     jobs: u32,
     /// The newest route waiting for its unit's committed fills to become exact.
     waiting_route: Option<(Ticket, By, Job)>,
+    /// History of the tray commit still owned by each unfinished place request.
+    brings: HashMap<Ticket, Bring>,
     factories: Arc<Factories>,
     preview: Option<Live>,
     /// One circuit/bench preview runs independently of committed evaluation.
@@ -141,6 +143,50 @@ struct Carry {
     benches: Arc<Vec<BenchView>>,
     replaced: Vec<BoardId>,
     sites: Vec<Sel>,
+}
+
+struct Bring {
+    wait_for: Option<u64>,
+    seq: u64,
+    before: Option<BoardDocument>,
+}
+
+/// A place job edits one board document. Keep its source and selection ranges at the
+/// bring so the combined undo can span several separately spliced statements.
+struct BoardDocument {
+    doc: DocId,
+    text: Arc<str>,
+    map: Arc<SourceMap>,
+}
+
+impl BoardDocument {
+    fn read(docs: &Docs, doc: DocId) -> Self {
+        Self { doc, text: docs.text(doc).expect("a mapped board has a document").clone(), map: docs.map().clone() }
+    }
+
+    fn step_to(&self, to: &Self) -> TextStep {
+        let edit = TextEdit::trimmed(self.doc, &self.text, &to.text);
+        let end = edit.span.start + edit.text.len() as u32;
+        // Following one replacement can collapse the intermediate, unchanged statements
+        // inside it. Restore their exact selections and ranges along with the edited ones.
+        let adds = to.map.of_doc(self.doc).into_iter()
+            .filter(|(sel, r)| (r.span.start <= end && edit.span.start <= r.span.end) || self.map.locate(sel).is_none())
+            .map(|(sel, r)| (sel, r.doc, r.span)).collect();
+        let removes = self.map.of_doc(self.doc).into_iter().filter(|(sel, _)| to.map.locate(sel).is_none()).map(|(sel, _)| sel).collect();
+        TextStep { edits: vec![edit], adds, removes, ..Default::default() }
+    }
+}
+
+impl Bring {
+    /// Only the still-applied bring at the very end of the history can absorb the placement.
+    fn separate_step(&self, log: &OpLog) -> Option<String> {
+        let last = log.head.checked_sub(1).and_then(|i| log.entries.get(i));
+        if log.head == log.entries.len() && last.is_some_and(|entry| entry.seq == self.seq) { return None }
+        Some(match last.filter(|entry| entry.seq > self.seq) {
+            Some(entry) => format!("the parts were brought as their own undo step: {:?} came between", entry.label),
+            None => "the parts were brought as their own undo step: the history head changed".into(),
+        })
+    }
 }
 
 /// Preserve a committed sample's identity while its command waits behind other edits.
@@ -372,6 +418,8 @@ pub struct Step {
     pub fills: Vec<FillJob>,
     /// Route jobs sent once the unit's committed fills are exact; a newer route replaces a parked one.
     pub routes: Vec<RouteStart>,
+    /// A tray bring waiting for its case evaluation, visible before the worker starts.
+    pub parked: Option<(Ticket, JobId, BoardId)>,
     /// Committed bases for the router: each unit `Cmd::RouteBase` asked for in this step, and each
     /// unit it holds whose committed board, rules, connectivity or fills moved since its last base
     /// (O(routed units) pointer compares per step).
@@ -508,7 +556,7 @@ impl Engine {
     fn with_results(design: Design, results: DesignResults, factories: Arc<Factories>, steps: Arc<AtomicU64>, logged: Arc<AtomicU64>, head: String) -> Engine {
         let mut engine = Engine {
             design: Arc::new(design), results, routed: BTreeMap::new(), factories, preview: None, log: OpLog::default(),
-            jobs: 0, waiting_route: None,
+            jobs: 0, waiting_route: None, brings: HashMap::new(),
             preview_job: None, preview_next: None, preview_tickets: BTreeMap::new(), answer_notes: HashMap::new(), refused_preview: None,
             last_refusal: None, last_commit: None, refusals: 0,
             preview_seq: Arc::new(AtomicU64::new(0)), resolvers: Vec::new(),
@@ -631,6 +679,7 @@ impl Engine {
         let mut rejected = Vec::new();
         let mut asked: Vec<BoardId> = Vec::new();
         let mut routes = Vec::new();
+        let mut parked = None;
         let mut outcomes = Vec::new();
         let mut deltas = BTreeMap::new();
         let mut changed = false;
@@ -695,7 +744,7 @@ impl Engine {
                 self.typing = None;
             }
             let waits = match &cmd {
-                Cmd::Undo | Cmd::Redo => !self.held.is_empty() || self.eval_blocked(),
+                Cmd::Undo | Cmd::Redo | Cmd::DiscardJob { .. } => !self.held.is_empty() || self.eval_blocked(),
                 Cmd::Commit { ops, .. } => !self.held.is_empty() || (self.needs_verify(ops) && self.eval_blocked()),
                 Cmd::Text { .. } => !self.held.is_empty(),
                 Cmd::CheckedText { .. } => !self.held.is_empty() || self.eval_blocked(),
@@ -705,7 +754,7 @@ impl Engine {
                 // edits would otherwise stamp each on a circuit the one before replaces).
                 Cmd::Invoke { .. } => !self.held.is_empty() || self.eval_blocked(),
                 Cmd::RouteBase { .. } | Cmd::CommitPreview { .. } | Cmd::CancelPreview { .. } | Cmd::RefusePreview { .. }
-                | Cmd::SetFactories(_) | Cmd::CaseFindings { .. } | Cmd::CaseKeepouts { .. } | Cmd::LibraryModels(_) | Cmd::LibraryDrop(_) => false,
+                | Cmd::CaseOutcome { .. } | Cmd::SetFactories(_) | Cmd::CaseFindings { .. } | Cmd::CaseKeepouts { .. } | Cmd::LibraryModels(_) | Cmd::LibraryDrop(_) => false,
             };
             if waits {
                 self.held.push_back(Queued { cmd, sample: tag, seq });
@@ -734,7 +783,8 @@ impl Engine {
                         }
                         continue;
                     }
-                    match self.board_ops(ops, &place).and_then(|ops| self.commit(ops, label.clone(), expect, by)) {
+                    let place_ticket = tag.and_then(|tag| ticket.or_else(|| self.preview_tickets.get(&tag).map(|p| p.0)));
+                    match self.board_ops(ops, &place).and_then(|ops| self.commit(ops, label.clone(), expect, by, place_ticket)) {
                         Ok(batch) => {
                             let (created, sites) = self.board_created();
                             self.committed(tag, ticket, created, sites, None, &mut outcomes);
@@ -816,6 +866,24 @@ impl Engine {
                                         }));
                                         self.refusal_outcome(Some(old_ticket), &mut outcomes);
                                         refusal_changed = true;
+                                    }
+                                    if let Job::Place(place) = &mut job {
+                                        match self.bring_for_place(place, ticket, by) {
+                                            Ok(Some(batch)) => {
+                                                parked = Some((ticket, place.job, unit));
+                                                changed |= batch.changed;
+                                                carried &= !batch.changed;
+                                                fold(&mut deltas, batch.deltas);
+                                            }
+                                            Ok(None) => {}
+                                            Err(refused) => {
+                                                self.preview_tickets.remove(&tag);
+                                                rejected.push(self.refuse(tool, "bring", Some(tag), refused));
+                                                self.refusal_outcome(Some(ticket), &mut outcomes);
+                                                refusal_changed = true;
+                                                continue;
+                                            }
+                                        }
                                     }
                                     // Parked until the end of the step: later commands of this step
                                     // and pass A move the committed board and fills it starts on.
@@ -938,7 +1006,7 @@ impl Engine {
                         }
                         // A place job's answer says how its parts went on.
                         if let (Some(notes), Some(&(ticket, _))) = (place_notes(&engine.design, sample), engine.preview_tickets.get(&sample.tag)) {
-                            engine.answer_notes.insert(ticket, notes);
+                            engine.answer_notes.entry(ticket).or_default().extend(notes);
                         }
                     };
                     // Its sample was replaced in the slot after this commit was queued: commit it
@@ -1096,7 +1164,7 @@ impl Engine {
                             continue;
                         }
                         match self.board_ops(sample.ops, &sample.place)
-                            .and_then(|ops| self.commit(ops, sample.label.clone(), sample.expect, sample.by)) {
+                            .and_then(|ops| self.commit(ops, sample.label.clone(), sample.expect, sample.by, self.preview_tickets.get(&sample.tag).map(|p| p.0))) {
                             Ok(batch) => {
                                 let (created, sites) = self.board_created();
                                 self.committed(Some(sample.tag), None, created, sites, None, &mut outcomes);
@@ -1123,9 +1191,38 @@ impl Engine {
                         refusal_changed = true;
                     }
                 }
+                Cmd::DiscardJob { seq, tag } => {
+                    let mut reason = String::from("the route was discarded");
+                    if let Some((ticket, _)) = self.preview_tickets.get(&tag) {
+                        if let Some(bring) = self.brings.remove(ticket) {
+                            if let Some(why) = bring.separate_step(&self.log) {
+                                reason = format!("{reason}. {why}");
+                            } else {
+                                let entry = self.log.entries.last().expect("the bring is the applied head").clone();
+                                match self.history(&entry, true) {
+                                    Ok(batch) => {
+                                        self.log.entries.pop();
+                                        self.log.head -= 1;
+                                        changed |= batch.changed;
+                                        carried &= !batch.changed;
+                                        fold(&mut deltas, batch.deltas);
+                                    }
+                                    Err(refused) => reason = format!("{reason}. The bring could not be undone: {}", refused.text),
+                                }
+                            }
+                        }
+                    }
+                    if self.waiting_route.as_ref().is_some_and(|(_, _, job)| job.id().tag() == tag) {
+                        self.waiting_route = None;
+                    }
+                    queue.push_front(Queued { cmd: Cmd::RefusePreview { seq, tag, reason }, sample: None, seq: None });
+                }
                 // The host's refusal of a view's sample ends it (and older ones) as a cancel
                 // does, with one refusal under its tag: the stored one if it was refused already.
                 Cmd::RefusePreview { seq, tag, reason } => {
+                    if self.waiting_route.as_ref().is_some_and(|(_, _, job)| job.id().tag() == tag) {
+                        self.waiting_route = None;
+                    }
                     if self.answer_refused(seq, &mut rejected) {
                         refusal_changed = true;
                         continue;
@@ -1220,6 +1317,19 @@ impl Engine {
                         }
                     }
                     self.factories = factories;
+                }
+                Cmd::CaseOutcome { unit, stamp, reason } => {
+                    if let Some((ticket, _, job)) = &self.waiting_route {
+                        if let Some(bring) = self.brings.get_mut(ticket).filter(|bring|
+                            job.unit() == unit && bring.wait_for.is_some_and(|generation| stamp >= generation)) {
+                            bring.wait_for = None;
+                            let line = match reason {
+                                Some(why) => format!("the case did not publish for the new parts ({why}): placed without their rooms"),
+                                None => "the parts were brought and waited for the case".into(),
+                            };
+                            self.answer_notes.entry(*ticket).or_default().push(("case".into(), line));
+                        }
+                    }
                 }
                 Cmd::CaseFindings { unit, generation, run, cased, mut findings } => {
                     if self.case.get(&unit).is_some_and(|(held, _)| (held.generation, held.run) > (generation, run)) {
@@ -1527,9 +1637,10 @@ impl Engine {
         evals.retain(|job| job.preview.is_none() || self.preview_job.as_ref().is_some_and(|running| running.id == job.id));
         // O(1) when no route is parked; otherwise its unit's committed base, once exact. Before the
         // bases below, so a started unit's base goes once, with its job.
-        if let Some((_, _, job)) = &self.waiting_route {
+        if let Some((ticket, _, job)) = &self.waiting_route {
+            let waiting_case = self.brings.get(ticket).is_some_and(|bring| bring.wait_for.is_some());
             match self.base_of(job.unit()) {
-                Some(base) if base.exact => {
+                Some(base) if base.exact && !waiting_case => {
                     let (ticket, by, mut job) = self.waiting_route.take().expect("a route is parked");
                     if let Job::Place(place) = &mut job {
                         // A publication can arrive while fills are pending. Its offsets from component
@@ -1577,7 +1688,7 @@ impl Engine {
         }
         // Keep retired snapshots, answers and samples alive through every publish and all engine work.
         drop((dead, dead_answers, dead_samples));
-        Step { fills, checks, routes, bases, evals, waiting, rejected, outcomes, undo, redo, docs }
+        Step { fills, checks, routes, parked, bases, evals, waiting, rejected, outcomes, undo, redo, docs }
     }
 
     /// Evaluation serialises circuit/bench commits and history, but never blocks board previews.
@@ -2052,6 +2163,7 @@ impl Engine {
     fn refusal_outcome(&mut self, ticket: Option<Ticket>, outcomes: &mut Vec<(Ticket, Outcome)>) {
         if let (Some(ticket), Some(refusal)) = (ticket, &self.last_refusal) {
             self.answer_notes.remove(&ticket);
+            self.brings.remove(&ticket);
             outcomes.push((ticket, Outcome::Refused(refusal.clone())));
         }
     }
@@ -2090,10 +2202,29 @@ impl Engine {
         }
     }
 
+    /// A cased board must expose newly brought light ports to its generator. Use the tray
+    /// poses already resolved by place_job, including any spots the circuit fixed.
+    fn bring_for_place(&mut self, place: &mut fab_elec_route::PlaceJob, ticket: Ticket, by: By) -> Result<Option<Batch>, Refused> {
+        if !self.case.get(&place.unit).is_some_and(|(held, _)| held.cased) || !place.add.iter().any(|p| {
+            place.circuit.comps.get(p.comp.ix()).and_then(|c| c.part.body.as_ref())
+                .is_some_and(|body| body.ports.iter().any(|port| port.kind == fab_elec_parts::BodyPortKind::Light))
+        }) { return Ok(None) }
+        let before = self.docs.as_ref().and_then(|docs| docs.map().locate(&Sel::Unit(place.unit))
+            .map(|r| BoardDocument::read(docs, r.doc)));
+        let label = format!("Bring {} parts for placement", place.add.len());
+        let ops = place.add.drain(..).map(|p| DesignOp::Board {
+            unit: place.unit, op: BoardOp::Add(fab_elec_board::Item::Placed(p)),
+        }).collect();
+        let batch = self.commit(ops, label, None, by, None)?;
+        let seq = self.log.entries.last().expect("bring recorded its board edit").seq;
+        self.brings.insert(ticket, Bring { seq, before, wait_for: Some(self.design.generation) });
+        Ok(Some(batch))
+    }
+
     /// With documents: the model first (the validator), then the splice of the commit's board ops
     /// into the text. A splice that fails restores the design as it was: an O(1) rollback,
     /// generations and item allocator included. System ops stay model-only (gap G1).
-    fn commit(&mut self, ops: Vec<DesignOp>, label: String, expect: Option<(BoardId, ContentHash)>, by: By) -> Result<Batch, Refused> {
+    fn commit(&mut self, ops: Vec<DesignOp>, label: String, expect: Option<(BoardId, ContentHash)>, by: By, place_ticket: Option<Ticket>) -> Result<Batch, Refused> {
         self.check_expect(expect)?;
         let before = self.docs.is_some().then(|| self.design.clone());
         let mut batch = apply_ops(Arc::make_mut(&mut self.design), &ops, false).map_err(|(i, error)| Refused {
@@ -2128,6 +2259,27 @@ impl Engine {
         // A batch with board ops is a board entry (its system ops ride along on the model, G1);
         // only a batch of system ops alone is a system entry.
         let kind = if ops.iter().any(|op| matches!(op, DesignOp::Board { .. })) || ops.is_empty() { EntryKind::Board } else { EntryKind::System };
+        if let Some((ticket, bring)) = place_ticket.and_then(|t| self.brings.remove(&t).map(|b| (t, b))) {
+            if let Some(why) = bring.separate_step(&self.log) {
+                self.answer_notes.entry(ticket).or_default().push(("undo".into(), why));
+            } else {
+                let entry = self.log.entries.last_mut().expect("the bring is the applied head");
+                if let (Some(before), Some(docs)) = (bring.before, &self.docs) {
+                    let after = BoardDocument::read(docs, before.doc);
+                    entry.text = before.step_to(&after);
+                    entry.text_inverse = after.step_to(&before);
+                    if entry.epochs.iter().any(|(unit, epoch)| docs.epoch(*unit) != *epoch) {
+                        entry.kind = EntryKind::Eval;
+                        entry.epochs.clear();
+                    }
+                }
+                entry.label = label;
+                entry.ops.extend(ops);
+                batch.inverse.append(&mut entry.inverse);
+                entry.inverse = std::mem::take(&mut batch.inverse);
+                return Ok(batch);
+            }
+        }
         let seq = self.steps.fetch_add(1, SeqCst) + 1;
         self.log.push(OpEntry {
             kind, group: None, by, seq,

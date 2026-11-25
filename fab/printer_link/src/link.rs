@@ -40,6 +40,8 @@ pub struct Snapshot {
     pub model: String,
     /// The trays and heads come from Fab's virtual printer layout.
     pub virtual_printer: bool,
+    /// How fast a virtual printer's job runs ([`PrinterLink::set_virtual_speed`]).
+    pub virtual_speed: crate::virtual_run::Speed,
     pub serial_suffix: Option<String>,
     pub status: ConnectionStatus,
     pub state: Arc<PrinterState>,
@@ -80,6 +82,8 @@ pub(crate) struct Shared {
     heads: Mutex<Option<(String, usize)>>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) pending_virtual: Mutex<Option<crate::VirtualSetup>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) pending_speed: Mutex<Option<crate::virtual_run::Speed>>,
     pub(crate) stop: Arc<AtomicBool>,
     thread: Mutex<Option<Thread>>,
 }
@@ -91,6 +95,8 @@ impl Shared {
             revision: AtomicUsize::new(1), clients: AtomicUsize::new(1), heads: Mutex::new(None),
             #[cfg(not(target_arch = "wasm32"))]
             pending_virtual: Mutex::new(None),
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_speed: Mutex::new(None),
             stop: Arc::new(AtomicBool::new(false)), thread: Mutex::new(None),
         }
     }
@@ -244,6 +250,14 @@ impl PrinterLink {
         if !self.shared.slot.lock().unwrap_or_else(|e| e.into_inner()).virtual_printer { return; }
         let old = self.shared.pending_virtual.lock().unwrap_or_else(|e| e.into_inner()).replace(setup);
         drop(old);
+        if let Some(thread) = &*self.shared.thread.lock().unwrap_or_else(|e| e.into_inner()) { thread.unpark(); }
+    }
+
+    /// Set how fast this virtual printer's job runs. Only the latest pending speed is needed.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_virtual_speed(&self, speed: crate::virtual_run::Speed) {
+        if !self.shared.slot.lock().unwrap_or_else(|e| e.into_inner()).virtual_printer { return; }
+        *self.shared.pending_speed.lock().unwrap_or_else(|e| e.into_inner()) = Some(speed);
         if let Some(thread) = &*self.shared.thread.lock().unwrap_or_else(|e| e.into_inner()) { thread.unpark(); }
     }
 

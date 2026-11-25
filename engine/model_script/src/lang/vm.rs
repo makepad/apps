@@ -236,6 +236,24 @@ fn brep_faces(proto: &str) -> (&'static [&'static str], &'static [&'static str])
     }
 }
 
+/// The faces of part handle `source` named again on `copy` ([`new_face`]), with the methods that
+/// name the faces its step makes: a copy's faces go by its source's names, each the copy's own
+/// (`img.top` with `let img = m.brep.mirror(b, {keep: false})`).
+fn copy_faces(heap: &mut ScriptHeap, source: ScriptValue, copy: ScriptObject) {
+    let Some(src) = source.as_object().filter(|_| is_a(heap, source, id_lut!(Part))) else { return };
+    let fields: Vec<(ScriptValue, ScriptValue)> = heap.map_entries(src).iter().map(|e| (e.key, e.value)).collect();
+    for (k, v) in fields {
+        if is_a(heap, v, id_lut!(Face)) {
+            if let Some(role) = v.as_object().and_then(|o| heap.value(o, id_lut!(role).into(), NoTrap).as_id()) {
+                let face = new_face(heap, copy.into(), role, &[]);
+                heap.set_value_def(copy, k, face);
+            }
+        } else if ["face", "corner", "side", "inner"].iter().any(|m| k.as_id() == Some(lut_id(m))) {
+            heap.set_value_def(copy, k, v);
+        }
+    }
+}
+
 /// `v` made at the call running now: its site is where the script wrote the call (a selector
 /// a step lost is named again there, [`super::Solid::selectors`]).
 fn made_here(vm: &mut ScriptVm, v: ScriptValue) -> ScriptValue {
@@ -525,6 +543,7 @@ fn install(vm: &mut ScriptVm, module: ScriptObject, ext: ScriptObject, ctx: Shar
         let c = ctx.clone();
         let tag = lut_id(p.name);
         let (roles, made) = brep_faces(p.name);
+        let mirror = p.name == "BrepMirror";
         let made: Vec<(LiveId, ScriptValue)> = method_fns.iter().filter(|(m, _)| made.iter().any(|n| lut_id(n) == *m)).cloned().collect();
         let module = if p.group == protos::Group::Brep { brep } else { module };
         // Arguments: the call's own in order, the options object, then every field by name.
@@ -631,6 +650,10 @@ fn install(vm: &mut ScriptVm, module: ScriptObject, ext: ScriptObject, ctx: Shar
                 }
                 for (m, f) in &made {
                     heap.set_value_def(handle, (*m).into(), *f);
+                }
+                // a mirror that keeps only the image is a copy of its source
+                if mirror && heap.value(object, lut_id("keep").into(), NoTrap).as_bool() == Some(false) {
+                    copy_faces(heap, heap.value(object, lut_id("source").into(), NoTrap), handle);
                 }
                 ctx.keep.push(heap.new_object_ref(object));
                 ctx.parts.push(PartCall { call, object, loc, stack: stack.clone(), loops: loops.clone(), piece });

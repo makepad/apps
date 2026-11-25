@@ -9,7 +9,8 @@
 //! built for it.
 use crate::picks::{Kind, Named};
 use crate::round::{mm_arg, unit, written, Plan};
-use crate::{inspect, Reply, Session};
+use crate::hoist::Own;
+use crate::{Reply, Session};
 use fab_model::params::{Kind as PKind, Template, Writes, AT_VALUE};
 
 /// The tool's name, for the AI and for the view's own holes.
@@ -48,13 +49,13 @@ impl Session {
         let p = picks.iter().rev().find(|p| p.kind == Kind::Face).ok_or(NOTHING)?.clone();
         let Some(Named::Face(name)) = &p.named else { return Err(NOTHING.into()) };
         let b = self.exact_body(&p.object)?.ok_or_else(|| format!("`{}` is not an exact part: a hole from a pick drills an exact part's face", p.object))?;
-        let face = b.faces.iter().find(|f| inspect::face_holds(&b, f.id, name)).ok_or_else(|| format!("the part has no face `{name}` any more"))?;
-        if let Some(why) = inspect::shared_name(&b, face.id, name) {
-            return Err(why);
-        }
-        let normal = face.normal.and_then(unit).ok_or_else(|| format!("a hole starts on a flat face: `{name}` is curved"))?;
         let c = self.compiled.clone().ok_or("nothing is built yet")?;
         let (inst, emitted) = c.object(&p.object).ok_or_else(|| format!("no object '{}'", p.object))?;
+        // (by its copy's own name, where the body holds the part twice)
+        let mut copies = Own::new(&inst.script.program, b);
+        let (face, name) = copies.face(name, p.at.map(|(q, _)| q))?;
+        let face = copies.body.faces.iter().find(|f| f.id == face).expect("copies.face found it");
+        let normal = face.normal.and_then(unit).ok_or_else(|| format!("a hole starts on a flat face: `{name}` is curved"))?;
         let solid = &inst.script.program.solids[emitted.solid];
         if !solid.named || solid.call.is_some() {
             return Err(format!("`{}` has no `let` of its own at the top level: name its body to drill it", solid.id));
@@ -73,7 +74,7 @@ impl Session {
             object: p.object.clone(),
             label: "Hole".into(),
             says: format!("drills `{name}` at {spot}, {}: `{sid}` becomes its hole", depth.map_or("through".to_string(), |d| format!("{} deep", mm(d)))),
-            template: Template { file: file.clone(), kind: PKind::Diameter, writes: Writes::After { solid: sid.clone(), code } },
+            template: Template { file: file.clone(), kind: PKind::Diameter, writes: copies.writes(Writes::After { solid: sid.clone(), code }) },
             then: Some(Template { file, kind: PKind::Diameter, writes: Writes::Set { site: format!("{sid}.diameter") } }),
             value: 0.0,
             min: LEAST,

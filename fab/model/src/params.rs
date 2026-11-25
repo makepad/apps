@@ -2049,6 +2049,10 @@ pub enum Writes {
     /// Several sites, each written `base + rate * value`: a box's face pulled out, its size and
     /// its centre moving together so the opposite face stays.
     Many(Vec<Linked>),
+    /// `then`, once each inline solid (its id) is hoisted into a `let` of its own name
+    /// ([`Edit::Rename`]): an edit by the faces of a copy the body holds twice, written by that
+    /// copy's own name (`leg1_mirror.top`, not `leg1.top`).
+    Hoisted { hoists: Vec<(String, String)>, then: Box<Writes> },
 }
 
 /// One site of [`Writes::Many`]: written `base + rate * value`.
@@ -2080,6 +2084,13 @@ impl Template {
                 for l in sites {
                     self.write(&l.writes, l.base + l.rate * v, out);
                 }
+                return;
+            }
+            Writes::Hoisted { hoists, then } => {
+                for (solid, to) in hoists {
+                    out.push(script(Edit::Rename { solid: solid.clone(), to: to.clone() }));
+                }
+                self.write(then, v, out);
                 return;
             }
         });

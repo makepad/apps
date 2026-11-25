@@ -6,6 +6,7 @@
 //! from the picks and the committed program; nothing is built for it.
 use crate::picks::{Kind, Named, Pick};
 use crate::round::{mm_arg, site_or_param, unit, written, Plan};
+use crate::hoist::Own;
 use crate::{Reply, Session};
 use fab_model::params::{Kind as PKind, Template, Writes, AT_VALUE};
 use makepad_model_script::lang::edit;
@@ -31,14 +32,6 @@ impl Session {
             return Err("the picked faces are on different parts: shell one part at a time".into());
         }
         let b = self.exact_body(&object)?.ok_or_else(|| format!("`{object}` is not an exact part: shell takes an exact part's faces"))?;
-        for p in &faces {
-            if let Some(Named::Face(name)) = &p.named {
-                let face = b.faces.iter().find(|f| crate::inspect::face_holds(&b, f.id, name)).ok_or_else(|| format!("the part has no face `{name}` any more"))?;
-                if let Some(why) = crate::inspect::shared_name(&b, face.id, name) {
-                    return Err(why);
-                }
-            }
-        }
         // a wall past half the part's thinnest extent leaves nothing inside (its inner faces would
         // cross), so the drag stops short of that; a box's is exact, any other part's an upper bound
         let thinnest = (0..3).map(|i| b.measure.max[i] - b.measure.min[i]).fold(f64::INFINITY, f64::min);
@@ -85,17 +78,19 @@ impl Session {
             let template = Template { file, kind: PKind::Length, writes };
             return Ok(plan(template, None, format!("`{sid}` is a shell already: its wall"), base));
         }
+        // (each by its copy's own name, where the body holds the part twice)
+        let mut own = Own::new(program, b);
         let names: Vec<String> = faces
             .iter()
             .map(|p| match &p.named {
-                Some(Named::Face(name)) => Ok(name.clone()),
+                Some(Named::Face(name)) => own.face(name, p.at.map(|(q, _)| q)).map(|(_, name)| name),
                 _ => Err(format!("pick {} has no name a script can write", p.id)),
             })
             .collect::<Result<_, _>>()?;
         let open = if names.len() == 1 { names[0].clone() } else { format!("[{}]", names.join(" ")) };
         let count = names.len();
         let says = format!("hollows `{sid}`, open at {count} face{}: `{sid}` becomes its shell", if count == 1 { "" } else { "s" });
-        let template = Template { file: file.clone(), kind: PKind::Length, writes: Writes::After { solid: sid.clone(), code: format!("m.brep.shell({sid}, {AT_VALUE}, {{open: {open}}})") } };
+        let template = Template { file: file.clone(), kind: PKind::Length, writes: own.writes(Writes::After { solid: sid.clone(), code: format!("m.brep.shell({sid}, {AT_VALUE}, {{open: {open}}})") }) };
         let then = Template { file, kind: PKind::Length, writes: Writes::Set { site: format!("{sid}.thickness") } };
         Ok(plan(template, Some(then), says, 0.0))
     }

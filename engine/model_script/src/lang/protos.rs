@@ -403,7 +403,7 @@ pub const PROTOS: &[Proto] = &[
         SOURCE,
         f("distance", "Distance", Kind::Length, true, -100.0 * MM, 100.0 * MM, 0.1 * MM, ""),
     ], example: "m.brep.offset(body, 1mm)" },
-    Proto { name: "BrepMirror", call: "mirror", args: &["source"], group: Group::Brep, help: "The exact mirror image across a plane through center: @yz flips X, @xz flips Y, @xy flips Z; keep (default true) joins it with the original.", fields: &[
+    Proto { name: "BrepMirror", call: "mirror", args: &["source"], group: Group::Brep, help: "The exact mirror image across a plane through center: @yz flips X, @xz flips Y, @xy flips Z; keep (default true) joins it with the original; keep: false gives the image alone, its faces named as its source's (img.top).", fields: &[
         SOURCE,
         o("plane", "Mirror plane", Kind::Choice(&["yz", "xz", "xy"]), false, ""),
         o("center", "Through", Kind::Point, false, "[x y z]"),

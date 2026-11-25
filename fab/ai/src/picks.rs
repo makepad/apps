@@ -310,7 +310,7 @@ fn parse_selector(text: &str) -> Result<(Named, bool, Option<P3>), String> {
 }
 
 /// How far `p` is from a polyline.
-fn polyline_distance(points: &[P3], p: P3) -> f64 {
+pub(crate) fn polyline_distance(points: &[P3], p: P3) -> f64 {
     if let [only] = points {
         return dot(sub(p, *only), sub(p, *only)).sqrt();
     }

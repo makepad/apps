@@ -1,0 +1,84 @@
+// LIGHT LEAKS — warm light spilling into the picture as if the film had
+// caught the sun: two or three big soft patches of amber and red drift
+// across it, white-hot where they overlap, with a faint streak along the
+// brightest one, and they flare up on the beat. The picture stays as it
+// is underneath; the light is laid over it the way light adds on film
+// (screen blend), so dark parts take the colour and bright parts burn.
+// AMOUNT is how much light, DRIFT how fast the patches move, FLARE how hard
+// the beat flares them. COOL turns the leaks from amber to a cold blue,
+// SHADE sinks the picture into shadow away from the light.
+//
+// Pattern taught: light as a sum of soft blobs on bounded paths. Each blob
+// is a stretched Gaussian whose centre rides a Lissajous path (two sines at
+// unrelated rates), so the light wanders without ever leaving the frame
+// for long and without a clock that grows; the colours add, then the sum
+// is screened over the picture.
+{
+    name: "Light Leaks"
+    engine: "screen"
+    category: "transform"
+    input0: "test"
+
+    dials: [
+        {name: "AMOUNT", bind: "p0", default: 0.55},
+        {name: "DRIFT", bind: "p1", default: 0.4},
+        {name: "FLARE", bind: "p2", default: 0.4},
+        {name: "COOL", bind: "p5", default: 0.0},
+        {name: "SHADE", bind: "p6", default: 0.0}
+    ]
+
+    color_a: #xffa43a
+    color_b: #xff3b1f
+    color_c: #xfff4d6
+
+    post: [
+        Halation{strength: 0.3 threshold: 0.9}
+        Grain{amount: 0.02}
+    ]
+
+    shader: draw.DrawVjFxScreen {
+        // One patch of light: a stretched Gaussian at c, radii (rx, ry),
+        // turned a radians.
+        blob: fn(p: vec2, c: vec2, rx: float, ry: float, a: float) -> float {
+            let d = p - c
+            let u = vec2(d.x * cos(a) + d.y * sin(a), d.y * cos(a) - d.x * sin(a))
+            return exp(0.0 - (u.x * u.x / (rx * rx) + u.y * u.y / (ry * ry)))
+        }
+        fx_color: fn(uv: vec2, content: vec4, cmix: float) -> vec4 {
+            let aspect = clamp(abs(dFdy(uv.y)) / max(abs(dFdx(uv.x)), 0.000001), 0.3, 4.0)
+            let p = vec2((uv.x - 0.5) * aspect, uv.y - 0.5)
+            let t = self.time_beat.x * (0.08 + 0.7 * clamp(self.user.y, 0.0, 1.0))
+            let hx = 0.5 * aspect
+            // Three patches on Lissajous paths that keep them mostly at the
+            // edges of the frame, where leaks live.
+            let c1 = vec2(hx * (0.55 + 0.45 * sin(t * 0.71)), 0.42 * sin(t * 0.53 + 1.0))
+            let c2 = vec2(0.0 - hx * (0.5 + 0.45 * sin(t * 0.61 + 2.0)), 0.4 * sin(t * 0.47 + 4.0))
+            let c3 = vec2(hx * 0.8 * sin(t * 0.37 + 0.5), 0.0 - 0.45 + 0.12 * sin(t * 0.83))
+            let b1 = self.blob(p, c1, 0.72, 0.42, 0.5 + 0.3 * sin(t * 0.29))
+            let b2 = self.blob(p, c2, 0.6, 0.38, 0.0 - 0.6 + 0.3 * sin(t * 0.31))
+            let b3 = self.blob(p, c3, 0.85, 0.24, 0.1 * sin(t * 0.23))
+            // A faint streak through the first patch, along its long axis.
+            let ax = 0.5 + 0.3 * sin(t * 0.29)
+            let along = (p - c1) * vec2(cos(ax), sin(ax))
+            let streak = exp(0.0 - abs((p.y - c1.y) * cos(ax) - (p.x - c1.x) * sin(ax)) * 40.0) * exp(0.0 - abs(along.x + along.y) * 1.5) * 0.35
+            let flare = 1.0 + 1.4 * clamp(self.user.z, 0.0, 1.0) * self.time_beat.w
+            let amount = (0.3 + 1.2 * clamp(self.user.x, 0.0, 1.0)) * flare
+            // The light: amber and red patches, white-hot where they pile up.
+            let warm = self.col_a.xyz * b1 + self.col_b.xyz * b2 + self.col_a.xyz.mix(self.col_b.xyz, 0.5) * b3
+            let heat = clamp(b1 * b2 * 3.0 + b1 * b3 * 2.0 + streak, 0.0, 1.0)
+            let light = clamp((warm + self.col_c.xyz * heat) * amount, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0))
+            let pic = content.xyz
+            // Screen: light adds the way it does on film.
+            let mut rgb = vec3(1.0, 1.0, 1.0) - (vec3(1.0, 1.0, 1.0) - pic) * (vec3(1.0, 1.0, 1.0) - light)
+            // COOL and SHADE, taken only off rest, so the stock screen above
+            // stays the look at rest. COOL: the light from amber to a cold
+            // blue. SHADE: the picture sinks away from the light.
+            if self.user_b.y + self.user_b.z > 0.0 {
+                let lc = light + (vec3(light.z, light.y, light.x) - light) * self.user_b.y
+                let shade = 0.8 * (1.0 - smoothstep(0.0, 0.6, max(lc.x, max(lc.y, lc.z)))) * self.user_b.z
+                rgb = (vec3(1.0, 1.0, 1.0) - (vec3(1.0, 1.0, 1.0) - pic) * (vec3(1.0, 1.0, 1.0) - lc)) * (1.0 - shade)
+            }
+            return vec4(rgb, 1.0)
+        }
+    }
+}

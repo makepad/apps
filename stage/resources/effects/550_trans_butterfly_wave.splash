@@ -1,0 +1,102 @@
+// Ported from https://github.com/gl-transitions/gl-transitions (transitions/ButterflyWaveScrawler.glsl) by mandubian, MIT licence.
+// Original notice, kept as written: "Author: mandubian", "License: MIT".
+//
+// BUTTERFLY WAVE SCRAWLER — a butterfly-curve polar function scrawls a
+// wavy displacement over both decks; deck A tears into it with its red
+// and blue split apart while deck B settles out of it. AMPLITUDE is the
+// original's `amplitude` (0..2 across the knob, resting at mid = 1),
+// WAVES its `waves` (0..60, resting at mid = 30), SEP its
+// `colorSeparation` (the knob itself, 0..1, resting on 0.3). ANGLE turns
+// the way the scrawl pushes the picture, a quarter turn either side of
+// the original's diagonal (the resting middle). LEAN shifts the
+// dissolve: 0 deck A holds until late, the resting middle is the
+// original's even dissolve, 1 deck B is there early. Both are gone at
+// both ends of the fader.
+//
+// Port notes (the same in every gl-transitions port): GL's uv runs
+// bottom-up and ours top-down, so the hook works on a flipped y and the
+// gl_from / gl_to helpers flip it back when they sample; `progress` is
+// the fader `t`; the from/to textures are deck A and B.
+//
+// The gl-transitions licence, which this port carries with it:
+//
+//   MIT License
+//
+//   Copyright (c) 2017-present gl-transitions contributors
+//
+//   Permission is hereby granted, free of charge, to any person obtaining
+//   a copy of this software and associated documentation files (the
+//   "Software"), to deal in the Software without restriction, including
+//   without limitation the rights to use, copy, modify, merge, publish,
+//   distribute, sublicense, and/or sell copies of the Software, and to
+//   permit persons to whom the Software is furnished to do so, subject to
+//   the following conditions:
+//
+//   The above copyright notice and this permission notice shall be
+//   included in all copies or substantial portions of the Software.
+//
+//   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+//   EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+//   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+//   NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+//   LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+//   OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+//   WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+{
+    name: "Butterfly Wave Scrawler"
+    engine: "transition"
+    dials: [
+        {name: "AMPLITUDE", bind: "p0", default: 0.5},
+        {name: "WAVES", bind: "p1", default: 0.5},
+        {name: "SEP", bind: "p2", default: 0.3},
+        {name: "ANGLE", bind: "p4", default: 0.5},
+        {name: "LEAN", bind: "p5", default: 0.5}
+    ]
+    shader: draw.DrawVjFxDuo {
+        compute: fn(p: vec2, t: float, amplitude: float, waves: float) -> float {
+            let o = p * sin(t * amplitude) - vec2(0.5, 0.5)
+            // The butterfly polar function (dot(o, (1, 0)) is o.x).
+            let theta = acos(o.x) * waves
+            let s = sin((2.0 * theta - 3.14159265358979) / 24.0)
+            let s2 = s * s
+            return (exp(cos(theta)) - 2.0 * cos(4.0 * theta) + s2 * s2 * s) / 10.0
+        }
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            // ANGLE and LEAN: the scrawl worked out again from terms of its
+            // own, only while one of them is off its rest and the fader is
+            // between the ends, so the stock scrawl below stands as it is
+            // and both end frames are the stock's.
+            if (abs(self.user_b.x - 0.5) + abs(self.user_b.y - 0.5)) * t * (1.0 - t) > 0.0 {
+                let pp = vec2(uv.x, 1.0 - uv.y)
+                let sp = self.user.z
+                let iv = 1.0 - t
+                let ds = self.compute(pp, t, mix(0.0, 2.0, self.user.x), mix(0.0, 60.0, self.user.y))
+                let an = 0.785398163 + (self.user_b.x - 0.5) * 3.14159265
+                let dir = vec2(cos(an), sin(an)) * 1.41421356
+                let tcb = self.gl_to(pp + dir * (iv * ds))
+                let dd = dir * (t * ds)
+                let ra = self.gl_from(pp + dd * (1.0 - sp)).x
+                let ga = self.gl_from(pp + dd).y
+                let ba = self.gl_from(pp + dd * (1.0 + sp)).z
+                let w = mix(t, mix(t * t * t, 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t), step(0.5, self.user_b.y)), abs(2.0 * self.user_b.y - 1.0))
+                return tcb * w + vec4(ra, ga, ba, 1.0) * (1.0 - w)
+            }
+            if t <= 0.0 {
+                return self.deck_a(uv)
+            }
+            if t >= 1.0 {
+                return self.deck_b(uv)
+            }
+            let p = vec2(uv.x, 1.0 - uv.y)
+            let sep = self.user.z
+            let inv = 1.0 - t
+            let disp = self.compute(p, t, mix(0.0, 2.0, self.user.x), mix(0.0, 60.0, self.user.y))
+            let tc = self.gl_to(p + vec2(inv * disp, inv * disp))
+            let d = t * disp
+            let r = self.gl_from(p + vec2(d, d) * (1.0 - sep)).x
+            let g = self.gl_from(p + vec2(d, d)).y
+            let b = self.gl_from(p + vec2(d, d) * (1.0 + sep)).z
+            return tc * t + vec4(r, g, b, 1.0) * inv
+        }
+    }
+}

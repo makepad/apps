@@ -1,0 +1,75 @@
+// TEXT STRIPES — the text stacked in rows from top to bottom, alternate
+// rows running left and right and printed in reverse (dark on light, light
+// on dark), a slow vertical wave squeezing some rows thin and swelling
+// others into a corrugated zebra. Every row snaps into line on the
+// downbeat and drifts apart across the bar, each at its own speed; a
+// hairline between the rows flashes on the beat.
+// Pattern: A PICTURE AND A SCREEN. The glyphs draw flat into a 4:1
+// picture (the text fitted as vj_fx did); the backdrop bends y with a
+// monotonic warp before cutting it into rows, and every row tiles the same
+// picture with `fract`. The drift is bar phase x the row's speed, so the
+// alignment on the downbeat is a property of the clock. Each row owns a
+// band of the spectrum (top row bass, bottom highs): a loud band shoves
+// its row a little ahead (bounded, so the downbeat still lines up),
+// swells its ribbon and lights its rule.
+// Dials: ROWS (3..13), SPEED, LEAN (the letters' shear with the row height),
+// SWELL (how deep the rows corrugate, half to 1.5 times), SQUEEZE (how narrow
+// the letters run, half to 1.5 times as many a row), RULES (how bright the
+// hairlines between the rows glow, none to four times), RELIEF (how round
+// each ribbon is lit, flat to four times), BEAT (how hard the beat drives
+// the rows: 0 they drift on at the same speed and never snap back into
+// line, no swell or flashing rule on the beat; 1 the snap on every
+// downbeat; a light touch by default).
+Kinetic{
+    name: "Text Stripes"
+    text: "STRIPES"  case: @upper  font: @bold
+    depth: 0.0
+    picture: {width: 1024 height: 256 view: 2.0}
+    colors: {bg: #x06060a a: #xff4d2e b: #x101014 c: #xf3f0e8}
+    dials: {rows: 0.5 speed: 0.5 lean: 0.5 swell: 0.5 squeeze: 0.5 rules: 0.5 relief: 0.5 beat_amt: 0.25}
+    post: [Glow{threshold: 1.0 strength: 0.3}]
+    glyph: fn(g, o) {
+        let k = min(0.92 * view_w / max(width, 0.001), 0.9 * view_h / (height + 0.5 * size))
+        o.pos = g.rest * k
+        o.scale = vec3(k)
+    }
+    look: fn() -> vec4 {
+        return vec4(1.0, 1.0, 1.0, 1.0)
+    }
+    backdrop: fn() -> vec4 {
+        let uv = self.pos
+        let aspect = self.k_view.x / max(self.k_view.y, 1.0)
+        let rows = floor(3.5 + 10.0 * clamp(self.p.x, 0.0, 1.0))
+        // The corrugation, deeper with the bass (idle floor off the beat).
+        let bass = max(self.audio_env.x, 0.3 + 0.2 * (self.pulse * 0.5) * self.beat_amt())
+        let a = clamp((1.0 + (self.p.w - 0.5) * 1.0) * (0.35 + 0.5 * bass), 0.0, 0.92)
+        let k = 6.2831853 * 2.0
+        let yph = uv.y + fract(self.beat * 0.03125)
+        let yw = uv.y + a * sin(yph * k) / k
+        let row = floor(yw * rows)
+        let ly = fract(yw * rows)
+        let odd = modf(abs(row), 2.0)
+        let dir = 1.0 - 2.0 * odd
+        let hsh = self.hash1(row + 3.0)
+        let rs = 0.45 + 0.6 * hsh
+        let f = clamp((row + 0.5) / rows, 0.0, 1.0)
+        let lvl = (self.audio_fft(f, 0.0) + self.audio_fft(f, 0.02) + self.audio_fft(f, 0.04)) / 3.0
+        // The drift's clock: the bar (back to 0 on every downbeat), eased
+        // with less BEAT toward an even clock that never snaps back.
+        let clk = self.bar + (modf(self.beat * 0.25, 1024.0) - self.bar) * (1.0 - self.beat_amt())
+        let drift = dir * (rs * knob(self.p.y) * clk + lvl * 0.06)
+        let lean = 0.3 * knob(self.p.z) * (ly - 0.5)
+        // Copies across: a row is 1/rows high, the strip 4:1.
+        let copies = aspect * (0.5 + self.p_b.x) * rows / 4.0
+        let tu = fract(uv.x * copies + drift + lean + row * 0.37)
+        let ink = self.ink(vec2(tu, 0.08 + 0.84 * ly))
+        let paper = self.col_b.xyz.mix(self.col_c.xyz, odd)
+        let inkc = self.col_c.xyz.mix(self.col_b.xyz, odd)
+        let rule = 1.0 - smoothstep(0.0, 0.04, min(ly, 1.0 - ly))
+        // Each stripe is a rounded ribbon: lit across its height, a little
+        // brighter as its band plays.
+        let round = 0.8 + 0.2 * (self.p_b.z * self.p_b.z * 4.0) * sin(3.14159 * ly) + 0.08 * lvl
+        let rgb = paper.mix(inkc, ink) * round + self.col_a.xyz * (self.p_b.y * self.p_b.y * 4.0) * rule * (0.35 + 1.1 * max(self.pulse * 0.5 * self.beat_amt(), lvl))
+        return vec4(rgb, 1.0)
+    }
+}

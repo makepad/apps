@@ -1,0 +1,24 @@
+// TWISTED BAR — the console's TEXT field running along a long square bar
+// laid across the frame and wrung like a towel: the bar turns about its
+// own length a little more at every step, so the words on its faces roll
+// round it from end to end while they scroll along it, three copies to a
+// face, and the whole twist sways back and forth.
+//
+// Drawn by the kinetic kit `384_twisted_bar` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "Twisted Bar"
+    engine: "kinetic"
+    kit: "384_twisted_bar"
+    category: "generative"
+    seed: 51
+    text_source: "input"
+    text: "TWISTED"
+    case: "upper"
+    loop_secs: 4.0
+    color_bg: #x14060b
+    color_a: #xff8fab
+    color_b: #xd8345f
+    color_c: #xffffff
+}

@@ -1,0 +1,113 @@
+// OSCILLOSCOPE RIBBON — the raw waveform drawn as a lit ribbon across the
+// frame, with two older copies of the SAME window trailing behind it.
+//
+// This is the `audio_wave(t)` demo. `t` runs 0..1 across the stored window
+// (about 1.4 s); 1 is the newest sample. Sliding the read window is how a
+// scope "scrolls" here — the trail copies read the same texture at an
+// offset instead of keeping a history buffer of their own.
+//
+// THE DIALS: AMPLITUDE scales the beam's swing, SPAN how much audio the frame
+// holds, TRAIL how far behind the older copies lag. LIGHT dims (0) or
+// lifts (1) the whole glass, BLOOM sets how hard the beam blooms on the
+// glass, SPILL lowers the bloom's threshold so the sheath and the trails
+// bloom too (1) or only the white-hot core (0), EDGE darkens the glass
+// toward its rim (1) or opens it (0).
+{
+    name: "Oscilloscope Ribbon"
+    engine: "screen"
+    category: "generative"
+    seed: 21
+
+    beat_pulse: 0.45
+    glow: "(0.9 + 0.6 * loud) * (0.5 + p4)"
+
+    dials: [
+        {name: "AMPLITUDE", bind: "p0", default: 0.5},
+        {name: "SPAN", bind: "p1", default: 0.5},
+        {name: "TRAIL", bind: "p2", default: 0.5},
+        {name: "LIGHT", bind: "p4", default: 0.5},
+        {name: "BLOOM", bind: "p5", default: 0.5},
+        {name: "SPILL", bind: "p6", default: 0.5},
+        {name: "EDGE", bind: "p7", default: 0.5}
+    ]
+
+    color_bg: #x02060a
+    color_a: #x44ffc8
+    color_b: #x3aa0ff
+    color_c: #xffffff
+
+    // HDR phosphor: the beam's core runs over 1; Glow is its bloom on the
+    // glass, halation the phosphor's warm scatter.
+    post: [
+        Glow{strength: "0.6 * (0.25 + 1.5*p5)" threshold: "0.9 + (0.5 - p6)*1.2" radius: 0.6}
+        Halation{strength: 0.25 threshold: 1.0 tint: #x3aff9a}
+        Vignette{amount: "0.45 + (p7 - 0.5)*0.9" softness: 0.5}
+        Grain{amount: 0.03}
+    ]
+
+    shader: draw.DrawVjFxScreen {
+        // The waveform low-passed over a small window: three taps tame the
+        // per-pixel hash of raw samples into a legible beam.
+        wave_soft: fn(t: float, span: float) -> float {
+            let d = span * 0.006
+            return (self.audio_wave(t - d) + self.audio_wave(t) * 2.0 + self.audio_wave(t + d)) * 0.25
+        }
+
+        // Trace height at screen x for a window ending `lag` back.
+        trace: fn(x: float, lag: float, amp: float) -> float {
+            // SPAN squeezes the read window: a short span is a slow, fat
+            // wave; a long one packs seconds of audio into the frame.
+            // (A scope window: 6 ms .. 90 ms of the ~1.4 s ring.)
+            let span = 0.004 + 0.06 * clamp(self.user.y, 0.0, 1.0)
+            let t = clamp(1.0 - lag - span * (1.0 - clamp(x, 0.0, 1.0)), 0.0, 1.0)
+            let w = self.wave_soft(t, span)
+            // IDLE: silence is a flat zero, so add a small travelling sine
+            // that the real signal instantly swamps.
+            let idle = 0.055 * sin(x * 24.0 - self.time_beat.x * 3.1) * (1.0 + self.time_beat.w)
+            return 0.5 - (w * amp + idle) * 0.5
+        }
+
+        // Distance from a pixel to the trace at `lag`: the vertical gap
+        // divided by the local slope, so steep flanks keep their width.
+        beam: fn(uv: vec2, lag: float, amp: float, depth: float) -> float {
+            let e = 0.0025
+            let x = (uv.x - 0.5) * (1.0 - depth * 0.35) + 0.5
+            let y = self.trace(x, lag, amp)
+            let dy = (self.trace(x + e, lag, amp) - self.trace(x - e, lag, amp)) / (2.0 * e)
+            let yy = (y - 0.5) * (1.0 - depth * 0.35) + 0.5 - depth * 0.12
+            return abs(uv.y - yy) / sqrt(1.0 + dy * dy * (1.0 - depth * 0.35) * (1.0 - depth * 0.35))
+        }
+
+        fx_color: fn(uv0: vec2, content: vec4, cmix: float) -> vec4 {
+            // The CRT: a gently curved glass, so the picture bows.
+            let c = uv0 - vec2(0.5, 0.5)
+            let uv = vec2(0.5, 0.5) + c * (1.0 + dot(c, c) * 0.12)
+            let amp = 0.5 + 1.4 * clamp(self.user.x, 0.0, 1.0)
+            let trail = clamp(self.user.z, 0.0, 1.0)
+            // THE RIBBON: the live beam in front, its history receding in
+            // depth behind it (a phosphor persistence in 3D).
+            let mut rgb = self.col_bg.xyz
+            let grid = smoothstep(0.985, 1.0, max(abs(sin(uv.x * 25.1327)), abs(sin(uv.y * 25.1327))))
+            let tick = smoothstep(0.9, 1.0, abs(sin(uv.x * 125.66))) * exp(0.0 - abs(uv.y - 0.5) * 120.0)
+            rgb = rgb + self.col_b.xyz * (grid * 0.06 + tick * 0.12)
+            for k in 0..4 {
+                let kf = float(k)
+                let lag = kf * (0.018 + 0.07 * trail)
+                let depth = kf / 4.0
+                let d = self.beam(uv, lag, amp, depth)
+                let fade = 1.0 - depth * 0.85
+                let tint = self.col_a.xyz.mix(self.col_b.xyz, clamp(depth + uv.x * 0.3, 0.0, 1.0))
+                rgb = rgb + tint * exp(0.0 - d * 70.0) * 0.30 * fade
+                if k == 0 {
+                    // The live beam: a white-hot core in a phosphor sheath.
+                    rgb = rgb + tint * exp(0.0 - d * 180.0) * 0.9
+                    rgb = rgb + self.col_c.xyz * exp(0.0 - d * 700.0) * (1.8 + 1.2 * self.time_beat.w)
+                }
+            }
+            // Scanlines and the glass edge.
+            let scan = 0.88 + 0.12 * sin(uv0.y * self.view_size.z * 3.14159)
+            let edge = smoothstep(0.0, 0.02, min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y)))
+            return vec4(rgb * scan * edge * self.fog.y, 1.0)
+        }
+    }
+}

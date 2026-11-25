@@ -1,0 +1,100 @@
+// Ported from https://github.com/gl-transitions/gl-transitions (transitions/DreamyZoom.glsl) by Zeh Fernando, MIT licence.
+// Original notice, kept as written: "Author: Zeh Fernando", "License: MIT".
+//
+// DREAMY ZOOM — deck A turns and swells into a white-out, and deck B
+// comes back out of the white turning the other way and settling to
+// rest. ROTATE is the original's `rotation` (0..24 across the knob,
+// resting at 0.25 = the original's 6), SCALE its `scale` (1..1.8, resting
+// at 0.25 = 1.2). GLOW sets how long the white-out lasts: 0 the white is
+// a short flash right at the swap, the resting middle is the original's
+// ramp, 1 the picture whites out early and holds. DIP turns the
+// white-out toward black, a dip to dark at 1 (0 = white, the stock).
+// TWIST winds the middle of the picture further than its edges as it
+// turns, a swirl that peaks at the swap (0 = none, the stock). All three
+// are gone at both ends of the fader.
+//
+// Port notes (the same in every gl-transitions port): GL's uv runs
+// bottom-up and ours top-down, so the hook works on a flipped y and the
+// gl_from / gl_to helpers flip it back when they sample; `progress` is
+// the fader `t`; the from/to textures are deck A and B.
+// The original's DEG2RAD constant is PI/80, not PI/180; it is kept, so a
+// rotation of 6 turns as far as it always did.
+//
+// The gl-transitions licence, which this port carries with it:
+//
+//   MIT License
+//
+//   Copyright (c) 2017-present gl-transitions contributors
+//
+//   Permission is hereby granted, free of charge, to any person obtaining
+//   a copy of this software and associated documentation files (the
+//   "Software"), to deal in the Software without restriction, including
+//   without limitation the rights to use, copy, modify, merge, publish,
+//   distribute, sublicense, and/or sell copies of the Software, and to
+//   permit persons to whom the Software is furnished to do so, subject to
+//   the following conditions:
+//
+//   The above copyright notice and this permission notice shall be
+//   included in all copies or substantial portions of the Software.
+//
+//   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+//   EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+//   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+//   NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+//   LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+//   OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+//   WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+{
+    name: "Dreamy Zoom"
+    engine: "transition"
+    dials: [
+        {name: "ROTATE", bind: "p0", default: 0.25},
+        {name: "SCALE", bind: "p1", default: 0.25},
+        {name: "GLOW", bind: "p4", default: 0.5},
+        {name: "DIP", bind: "p5", default: 0.0},
+        {name: "TWIST", bind: "p6", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            // GLOW, DIP and TWIST: the zoom worked out again from terms of
+            // its own, only while one of them is off its rest and the fader
+            // is between the ends, so the stock zoom below stands as it is
+            // and both end frames are the stock's.
+            if (abs(self.user_b.x - 0.5) + self.user_b.y + self.user_b.z) * t * (1.0 - t) > 0.0 {
+                let pp = vec2(uv.x, 1.0 - uv.y)
+                let rot = mix(0.0, 24.0, self.user.x) * 0.039269908169872414
+                let sc = mix(1.0, 1.8, self.user.y)
+                let fh = 1.0 - step(0.5, t)
+                let ph = mix((t - 0.5) * 2.0, t * 2.0, fh)
+                let ao = mix(mix(0.0 - rot, 0.0, ph), mix(0.0, rot, ph), fh)
+                let ns = mix(mix(sc, 1.0, ph), mix(1.0, sc, ph), fh)
+                let ar = self.aspect()
+                let qq = (pp - vec2(0.5, 0.5)) / ns * vec2(ar, 1.0)
+                let dd = length(qq)
+                let bell = sin(3.14159265 * t)
+                let an = atan2(qq.y, qq.x) + ao + self.user_b.z * 8.0 * bell * bell * max(0.0, 0.8 - dd)
+                let ss = vec2(cos(an) * dd / ar + 0.5, sin(an) * dd + 0.5)
+                let cc = self.gl_to(ss).mix(self.gl_from(ss), fh)
+                let lin = mix(1.0 - ph, ph, fh)
+                let wv = mix(lin, mix(lin * lin * lin, 1.0 - (1.0 - lin) * (1.0 - lin) * (1.0 - lin), step(0.5, self.user_b.x)), abs(2.0 * self.user_b.x - 1.0))
+                return vec4(mix(cc.xyz + vec3(wv, wv, wv), cc.xyz * max(1.0 - wv, 0.0), self.user_b.y), 1.0)
+            }
+            let p = vec2(uv.x, 1.0 - uv.y)
+            let deg = 0.039269908169872414
+            let rotation = mix(0.0, 24.0, self.user.x)
+            let scale = mix(1.0, 1.8, self.user.y)
+            let first = 1.0 - step(0.5, t)
+            let phase = mix((t - 0.5) * 2.0, t * 2.0, first)
+            let angle_offset = mix(mix(0.0 - rotation * deg, 0.0, phase), mix(0.0, rotation * deg, phase), first)
+            let new_scale = mix(mix(scale, 1.0, phase), mix(1.0, scale, phase), first)
+            let a = self.aspect()
+            let q = (p - vec2(0.5, 0.5)) / new_scale * vec2(a, 1.0)
+            let angle = atan2(q.y, q.x) + angle_offset
+            let dist = length(q)
+            let s = vec2(cos(angle) * dist / a + 0.5, sin(angle) * dist + 0.5)
+            let c = self.gl_to(s).mix(self.gl_from(s), first)
+            let w = mix(mix(1.0, 0.0, phase), mix(0.0, 1.0, phase), first)
+            return c + vec4(w, w, w, 0.0)
+        }
+    }
+}

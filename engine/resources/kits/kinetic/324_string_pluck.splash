@@ -1,0 +1,112 @@
+// STRING PLUCK — the line strung on a glowing string: on every beat the
+// string is plucked and rings, its fundamental plus one overtone standing
+// on it and dying away before the next beat (harder with the bass, the
+// overtone with the mids); every letter rides the string and tilts with
+// its slope, and the letters that swing furthest blush from white to the
+// hot colour. The string is a hot filament drawn behind the letters
+// under their feet, vibrating with them, with a faint ghost of its
+// standing wave; it flashes on the pluck and on the kick.
+// Dials: TENSION (how fast it rings), DAMPING (how fast it dies), MODE
+// (which overtone rings with it: 2nd to 5th), SWING (how far the string
+// throws the letters), FILAMENT (how bright the string burns), FLUSH (how
+// far the swinging letters flush to the hot colour), BEAT (how hard the
+// beat plucks it: 0 the string rings on steadily at the pluck's mean swing
+// with no pluck on the beat, 1 the full pluck; a light touch by default).
+// `s` is the time since the pluck (the envelope), `c` the ringing's clock,
+// `ba` the BEAT: below 1 the envelope steadies toward its mean over a beat
+// and the clock runs on through the beat instead of restarting.
+fn string(x, s, c, ba) {
+    let w = TAU * 3.0 * knob(tension)
+    let d = 2.0 * knob(damping)
+    let lo = max(bass, band(0.12))
+    let a1 = (0.55 + 0.8 * lo + 0.3 * energy) * knob(swing)
+    let a2 = (0.25 + 0.8 * max(mid, band(0.5))) * knob(swing)
+    let n = 2.0 + floor(clamp(mode, 0.0, 1.0) * 3.99)
+    let y = a1 * sin(PI * x) * cos(w * c) + a2 * sin(n * PI * x) * cos(w * n * c)
+    let dy = a1 * PI * cos(PI * x) * cos(w * c) + a2 * n * PI * cos(n * PI * x) * cos(w * n * c)
+    let mean = (1.0 - exp(0.0 - d)) / d
+    let decay = exp(0.0 - s * d) * ba + mean * (1.0 - ba)
+    let env = exp(0.0 - s * d) * smoothstep(0.0, 0.04, s) * ba + mean * (1.0 - ba)
+    // (offset, slope, the undamped-onset swing the look blushes by)
+    vec3(y * env, dy * env, abs(y) * decay)
+}
+Kinetic{
+    name: "String Pluck"
+    text: "PLUCK THE STRING"  case: @upper  font: @bold
+    size: 1.0  depth: 0.2  bevel: 0.03  bevel_type: @round
+    colors: {bg: #x05050a a: #xf2f6ff b: #x283050 c: #xff4f7a}
+    dials: {tension: 0.5 damping: 0.5 mode: 0.5 swing: 0.5 filament: 0.5 flush: 0.5 beat_amt: 0.25}
+    post: [Glow{threshold: 1.05 strength: 0.7}]
+    glyph: fn(g, o) {
+        let span = width * 1.08
+        let x = clamp(g.rest.x / span + 0.5, 0.0, 1.0)
+        let clk = phase + (1.0 - beat_amt) * floor(beat)
+        let st = string(x, phase, clk, beat_amt)
+        o.pos.y = o.pos.y + st.x * size * 1.1
+        o.rot = qz(clamp(st.y * size * 1.1 / span, -0.8, 0.8))
+        // How far this letter's place on the string swings (the look's
+        // blush), by its place along the line.
+        let blush = string(g.t * 0.9 + 0.05, phase, clk, beat_amt)
+        o.attr = vec4(clamp(blush.z * (1.4 * (flush * flush * 4.0)), 0.0, 1.0), st.x, 0.0, 0.0)
+    }
+    look: fn() -> vec4 {
+        let n = self.n()
+        let vd = self.vd()
+        let key = max(dot(n, normalize(vec3(0.35, 0.6, 0.72))), 0.0)
+        let fill = max(dot(n, normalize(vec3(-0.6, -0.2, 0.6))), 0.0)
+        let fres = pow(1.0 - clamp(abs(dot(n, vd)), 0.0, 1.0), 3.0)
+        let sp = self.spec(n, vd, 48.0)
+        let off = self.attr.x
+        let hot = self.col_c.xyz * (1.0 + 0.5 * self.audio_hit.x)
+        let cap = self.col_a.xyz.mix(hot, off * off)
+        // A soft top-to-bottom gradient across the cap.
+        let grad = 0.9 + 0.18 * (1.0 - self.luv.y)
+        let mut base = cap * grad * (0.62 + 0.45 * key + 0.15 * fill) + vec3(1.0, 1.0, 1.0) * sp * 0.35
+        if self.face > 0.5 {
+            base = self.col_b.xyz * (0.45 + 0.8 * key) + self.col_c.xyz * (off * 0.45 + fres * 0.5)
+        }
+        // The letters that swing hard glow; the rest stay under the bloom.
+        return vec4(base * (1.0 + off * (0.35 + 0.5 * self.pulse * self.beat_amt())), 1.0)
+    }
+    // The string's offset at x 0..1 of the span (the glyph fn's `string`,
+    // with the frame's levels; `s` the envelope's time, `c` the ringing's
+    // clock, `ba` the BEAT).
+    wire: fn(x: float, s: float, c: float, ba: float) -> float {
+        let w = 6.2831853 * 3.0 * (0.2 + 1.6 * clamp(self.p.x, 0.0, 1.0))
+        let d = 2.0 * (0.2 + 1.6 * clamp(self.p.y, 0.0, 1.0))
+        let a1 = (0.55 + 0.8 * self.bands.x + 0.3 * self.bands.w) * knob(self.swing())
+        let a2 = (0.25 + 0.8 * self.bands.y) * knob(self.swing())
+        let n = 2.0 + floor(clamp(self.p.z, 0.0, 1.0) * 3.99)
+        let y = a1 * sin(3.14159265 * x) * cos(w * c) + a2 * sin(n * 3.14159265 * x) * cos(w * n * c)
+        let mean = (1.0 - exp(0.0 - d)) / d
+        return y * exp(0.0 - s * d) * smoothstep(0.0, 0.04, s) * ba + y * mean * (1.0 - ba)
+    }
+    // The frame uv back onto the text plane z = 0, the filament through
+    // the letters' middle, a faint standing-wave ghost round it.
+    backdrop: fn() -> vec4 {
+        let uv = self.pos
+        let p = self.text_plane()
+        let span = self.k_misc.z * 1.08
+        let x = p.x / max(span, 0.01) + 0.5
+        let inside = step(0.0, x) * step(x, 1.0)
+        let soft = smoothstep(-0.03, 0.0, x) * smoothstep(1.03, 1.0, x)
+        let ba = self.beat_amt()
+        let clk = self.phase + (1.0 - ba) * floor(self.beat)
+        let yc = self.wire(clamp(x, 0.0, 1.0), self.phase, clk, ba) * 1.1 - 0.62
+        let px = 1.0 / max(self.fwidth(p.y), 0.000001)
+        let dist = abs(p.y - yc) * px
+        let line = exp(0.0 - dist * dist * 0.35) * inside
+        let halo = exp(0.0 - dist * 0.06) * soft
+        // The ghost: the envelope the string swings within, after each
+        // pluck (gone at BEAT 0).
+        let env = abs(self.wire(clamp(x, 0.0, 1.0), 0.06, 0.06, 1.0)) * 1.1
+        let ghost = (1.0 - smoothstep(env - 0.02, env + 0.02, abs(p.y + 0.62))) * inside * 0.05 * exp(0.0 - self.phase * 2.0) * ba
+        let pegs = exp(0.0 - pow(length(vec2((x - 0.0) * span, p.y + 0.62)) * px * 0.12, 2.0)) + exp(0.0 - pow(length(vec2((x - 1.0) * span, p.y + 0.62)) * px * 0.12, 2.0))
+        let heat = (0.8 + 1.4 * self.pulse * ba + 0.8 * self.audio_hit.x) * (self.filament() * 2.0)
+        let wirec = self.col_c.xyz.mix(vec3(1.0, 0.9, 0.95), 0.35)
+        let vig = 1.0 - 0.5 * length(uv - vec2(0.5, 0.5))
+        let mut rgb = self.col_bg.xyz * vig + self.col_b.xyz * 0.06 * (1.0 - uv.y)
+        rgb = rgb + self.col_c.xyz * ghost + wirec * (line * heat + halo * 0.18 * heat) + self.col_a.xyz * pegs * 0.8
+        return vec4(rgb, 1.0)
+    }
+}

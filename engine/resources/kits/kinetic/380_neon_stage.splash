@@ -1,0 +1,120 @@
+// NEON STAGE — the line being sung in neon letters standing at the back
+// of a dark stage floor, seen from high up: the letters spin about their
+// upright one after another (always wheeling back face-first), their
+// reflections burn cyan in the floor, and in front of them the floor is a
+// grid of lamp cells lit as a spectrum meter — one column per band,
+// running from the letters toward the eye, cyan at the back to yellow at
+// the front (idle levels off the beat when the room is quiet). The meter
+// reads the real spectrum (self.audio_fft, one log band per column) with
+// a white peak-hold lamp per column (the loudest of the last second),
+// lamps glowing from the centre with a hot top segment.
+// Dials: LEVEL (how far the meter runs), DRIVE (spin rate), GLOW (tubes
+// and lamps), STAGGER (how far each letter's turn lags the one before,
+// from all in unison to four times the stock), MIRROR (how bright the
+// reflections burn in the floor, 0.2x to 1.8x), LATTICE (the floor's pink
+// grid lines, none to twice), PEAKS (the white peak-hold lamps, none to
+// twice), LAMPS (how much of its cell a lamp fills, a dot to the whole
+// cell), BEAT (how hard the beat drives the stage: 0 the idle meter
+// glides, each column on its own clock, instead of jumping every half
+// beat, and the tubes and lamps do not pump on the beat; 1 the full beat;
+// a light touch by default).
+Kinetic{
+    name: "Neon Stage"
+    text: "ON STAGE TONIGHT"  case: @upper  font: @bold
+    size: 1.0  depth: 0.2
+    material: @neon
+    copies: 2
+    ground: {}
+    camera: {height: 7.0}
+    colors: {bg: #x05030d a: #x3cf4ff b: #xff2fb4 c: #xfff27a}
+    dials: {level: 0.5 drive: 0.0 glow: 0.5 stagger: 0.5 mirror: 0.5 lattice: 0.5 peaks: 0.5 lamps: 0.5 beat_amt: 0.25}
+    post: [Glow{threshold: 0.65 strength: 0.7}]
+    glyph: fn(g, o) {
+        // The stock spin at half amplitude; half a turn more whenever the
+        // face points away from the (front) camera.
+        let ang = (beat * 0.5 * clamp(1.0 + drive, 0.0, 4.0) + g.index * 0.05 * (4.0 * stagger * stagger)) * TAU * 0.5
+        o.rot = qy(ang + PI * step(cos(ang), 0.0))
+        o.attr = vec4(step(0.0001, g.sung), floor_y, 0.0, 0.0)
+        // Copy 1 is the reflection: mirrored about the floor.
+        if g.copy > 0.5 {
+            o.pos.y = 2.0 * floor_y - o.pos.y
+            o.scale.y = 0.0 - o.scale.y
+            o.attr.w = 1.0
+        }
+    }
+    look: fn() -> vec4 {
+        // The reflection is seen in the floor from above it: as a deck's
+        // view gizmo brings the eye down to the floor it fades out over the
+        // last 0.4 of the eye's height, and under the floor there is
+        // none. The stock eye stands well above that band.
+        let mut seen = 1.0
+        if self.attr.w > 0.5 {
+            seen = smoothstep(0.0, 0.4, self.eye().y - self.attr.y)
+            if seen <= 0.0 {
+                discard()
+            }
+        }
+        let cap = 1.0 - step(1.5, self.face)
+        let base = self.col_b.xyz.mix(self.col_c.xyz, self.attr.x * 0.6)
+        let uv = vec2(self.luv.x, 1.0 - self.luv.y)
+        // The stock neon finish, its beat glow scaled by BEAT.
+        let nn = self.n()
+        let fres = pow(1.0 - clamp(abs(dot(nn, self.vd())), 0.0, 1.0), 3.0)
+        let tube = base * (0.18 + 1.25 * cap * (1.0 + self.pulse * self.beat_amt() * 0.4)) + self.col_c.xyz * fres * 1.6
+        let gain = knob(self.p.z)
+        let refl = (self.col_a.xyz * knob(self.p_b.x)) * (0.6 + 0.8 * cap) * (0.8 + 0.4 * gain)
+        let rgb = (tube * (0.7 + 0.3 * gain)).mix(refl, self.attr.w)
+        return vec4(self.fog(rgb, 0.01), seen)
+    }
+    floor: fn() -> vec4 {
+        let span = max(self.attr.x, 0.01)
+        let p = vec2(self.wpos.x, self.wpos.z)
+        let cell = 0.7
+        let run_w = max(self.k_misc.z * 0.55, cell)
+        let fx = clamp(p.x / run_w * 0.5 + 0.5, 0.0, 1.0)
+        let inside = step(abs(p.x), run_w)
+        let band = (floor(fx * 24.0) + 0.5) / 24.0
+        // The meter: the spectrum across the columns (bass at the left), and
+        // an idle level per column that jumps every half beat. Below full
+        // BEAT the jumps shrink and come off the beat (each column on its
+        // own clock, spread through the half beat) and the level glides
+        // instead, every column on its own slow wave (rates kept clear of
+        // one swing per beat). The column index comes from the position,
+        // not from `band`: reusing `band` changes how the shader rounds the
+        // jump hash, and BEAT 1 must stay exact.
+        let spec = self.audio_fft(0.04 + 0.9 * band, 0.0)
+        let calm = 1.0 - self.beat_amt()
+        let col = floor(p.x / run_w * 12.0)
+        let slot = floor(self.beat * 2.0 - fract(col * 0.381966) * calm)
+        let bh = self.hash1(band * 24.0 * 7.0 + slot * 13.0)
+        let jump = 0.12 + 0.55 * bh * (0.55 + 0.45 * self.pulse * self.beat_amt())
+        let w = 0.5 + 0.32 * sin(self.beat * (1.2 + 1.0 * fract(col * 0.618034)) + col * 2.39) + 0.18 * sin(self.beat * 0.83 + col * 4.1)
+        let idle = jump + (0.12 + 0.35 * w - jump) * calm
+        let level = clamp(max(spec * 1.25, idle) * knob(self.p.x), 0.0, 1.0)
+        // The peak-hold: the loudest of the last second (~0.18 of the
+        // spectrogram's history).
+        let mut pk = spec
+        for k in 1..7 {
+            pk = max(pk, self.audio_fft(0.04 + 0.9 * band, float(k) * 0.03))
+        }
+        let peak = clamp(max(pk * 1.25, idle) * knob(self.p.x), 0.0, 1.0)
+        let run = clamp((p.y - cell * 0.8) / (cell * 10.0), 0.0, 1.0)
+        let on_run = step(cell * 0.8, p.y) * step(p.y, cell * 10.8)
+        let lit = step(run, level) * inside * on_run
+        let seg_i = floor(run * 10.0)
+        let top = lit * step(level - 0.1, run)
+        let pk_on = step(abs(seg_i - floor(peak * 10.0 - 0.001)), 0.5) * inside * on_run * (1.0 - lit)
+        let gx = fract(p.x / cell)
+        let gz = fract(p.y / cell)
+        let d = min(min(gx, 1.0 - gx), min(gz, 1.0 - gz))
+        let seg = smoothstep(0.03, 0.10, d * (0.25 + 3.0 * self.p_b.w * self.p_b.w))
+        let grid = 1.0 - smoothstep(0.0, 0.035, d)
+        // A lamp glows from its centre; the top lit segment runs hot.
+        let glow_c = 0.75 + 0.25 * smoothstep(0.05, 0.5, d)
+        let hot = self.col_a.xyz.mix(self.col_c.xyz, smoothstep(0.45, 1.0, run))
+        let gain = 0.3 + 0.3 * knob(self.p.z)
+        let rgb = self.col_bg.xyz * 1.4 + self.col_b.xyz * (grid * (2.0 * self.p_b.y)) * 0.35 + hot * lit * seg * glow_c * gain * (1.0 + 0.8 * top) + hot.mix(vec3(1.0, 1.0, 1.0), 0.6) * (pk_on * (2.0 * self.p_b.z)) * seg * glow_c * 0.9
+        let edge = 1.0 - smoothstep(0.32, 0.5, max(abs(p.x), abs(p.y)) / span)
+        return vec4(self.fog(rgb, 0.01), clamp(0.6 + (lit + pk_on) * seg * 0.2, 0.0, 1.0) * edge)
+    }
+}

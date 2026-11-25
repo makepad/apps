@@ -1,0 +1,73 @@
+// DRUMS — text wrapped round turning cylinders, in one of nine forms the
+// FORM dial picks: BAND DRUM, a long roller printed in brickwork rows that
+// turns in a ratchet; BANDED DRUM, an open red drum of bands rolling over
+// a mirror floor; TUMBLING DRUM, a short drum made of nothing but type
+// that rocks and tumbles end over end; TWISTING SLABS, twelve two-tone
+// slabs round an invisible rolling drum; DRUM COLUMNS, a wall of upright
+// drums each turning at its own pace; WORD REELS, a slot machine of word
+// reels that spin and stop one after another; ROTUNDA, the inside of a
+// tall drum stacked with rings of type turning opposite ways; COUNTER
+// ROLLERS, a stepped stack of fat rollers, a line to each, turning
+// opposite ways in strokes; CYLINDER WALL, a colonnade of banded cylinders
+// seen at a slant that turn in strokes and climb a band a bar. Each form
+// keeps its own words, font, picture, grid and glow (`forms:` below); FORM
+// cuts cleanly between them.
+//
+// Dials: FORM (nine equal ranges: BAND DRUM, BANDED DRUM, TUMBLING DRUM,
+// TWISTING SLABS, DRUM COLUMNS, WORD REELS, ROTUNDA, COUNTER ROLLERS,
+// CYLINDER WALL), ROWS (BAND DRUM: 10..18 rows round the roller; BANDED
+// DRUM: 12..22 bands; DRUM COLUMNS: the type's size against the drum; WORD
+// REELS: 6..14 rows round a reel; COUNTER ROLLERS: 3..6 copies round each
+// roller, four at the middle; CYLINDER WALL: the band's height against the
+// cylinder), SPEED (BANDED DRUM: how fast the type slides along the bands;
+// TUMBLING DRUM: how far a row glides each bar; TWISTING SLABS: how fast
+// the drum rolls: still, a turn every eight beats, every four; DRUM
+// COLUMNS: how fast the drums turn; WORD REELS: a spin every sixteen,
+// eight or four beats; ROTUNDA: how far the outer rings tick, the hero
+// strokes every two bars, every bar or every half bar; COUNTER ROLLERS: a
+// stroke every two bars, every bar, every half bar; CYLINDER WALL: how far
+// each stroke turns and how fast the collars glide), RECOIL (BAND DRUM:
+// how far a stroke runs past and kicks back), SIDE (BAND DRUM and CYLINDER
+// WALL: how far round the camera stands), TURNS (BANDED DRUM: turns per
+// three bars, 0, 1 or 2), MIRROR (BANDED DRUM: the reflection's strength),
+// ROCK (TUMBLING DRUM: how far it rocks), TILT (TUMBLING DRUM: how far it
+// tips toward the camera), HEIGHT AMT (TUMBLING DRUM: its height against
+// its width), SWAY (TWISTING SLABS: how far the slabs rock), SWING
+// (TWISTING SLABS: the turn about the upright, off or on), PUNCH (DRUM
+// COLUMNS: how much of the turn lands as a push on the beat; ROTUNDA: from
+// a smooth roll that never rests to short hard strokes and clicks; COUNTER
+// ROLLERS: how much of the turn lands as a stroke rather than a steady
+// roll; the middle gives these two their firm strokes), LENS (DRUM
+// COLUMNS: how close the camera stands; ROTUNDA: how far back in the drum
+// it stands, how strongly the wall wraps round), SMEAR (WORD REELS: how
+// far back the smear reaches; 0 = clean spins), BEAT (how hard the beat
+// drives the motion: 0 glides with no hits on the beat, 1 the full beat; a
+// light touch by default. The strokes blend toward a steady turn at the
+// same pace: BAND DRUM's ratchet, TUMBLING DRUM's row glide, DRUM COLUMNS'
+// pushes and ROTUNDA's and COUNTER ROLLERS' strokes (on top of PUNCH),
+// CYLINDER WALL's strokes and climb; the hits shrink with it: BAND DRUM's
+// arrows, TUMBLING DRUM's wobble, the payline's flash and the reels' run
+// past the stop. TUMBLING DRUM's tumble turns slower (twice as long at 0);
+// TWISTING SLABS' turn about the upright (a tall frame's lay down) eases
+// round softly over a longer stretch instead of whipping round near the
+// beat; WORD REELS' reels spin one at a time, spread through the cycle off
+// the beat with a soft stop, the others resting on their words. BANDED
+// DRUM has no beat to scale).
+//
+// Drawn by the kinetic kit `419_band_drum` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "DRUMS"
+    engine: "kinetic"
+    kit: "419_band_drum"
+    category: "generative"
+    seed: 382
+    text_source: "input"
+    case: "upper"
+    pick_beats: 16
+    color_bg: #x000000
+    color_a: #xffffff
+    color_b: #x1e1e1e
+    color_c: #xff0000
+}

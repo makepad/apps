@@ -1,0 +1,17 @@
+// ride — put a train on a level.coaster and watch it. `use mod.libs.ride.*`, then:
+//
+//   let c = level.coaster("thunder", {seed: 4})
+//   level.build()
+//   let train = ride_start(c, 4)          // runs itself: dwell, lift, lap
+//   ride_follow(train)                    // a chase camera on the lead car
+//
+// Shared library: edit here and every game that uses it follows.
+
+fn ride_start(c, cars) {
+    let t = level.node(c.track)
+    game.train({line: t.line, model: c.car, carriage: c.car, cars: cars, pace: 1})
+}
+
+fn ride_follow(train) {
+    game.camera({chase: train, boom: 6, pitch: -0.2, fov: 72, lag: 0.1, far: 900})
+}

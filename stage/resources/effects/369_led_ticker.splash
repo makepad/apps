@@ -1,0 +1,26 @@
+// LED TICKER — the lyric lines around the one being sung, running across
+// a black sign of round amber lamps: the message ticks one lamp to the
+// left on every sixteenth, each lamp bleeds a little into its neighbours,
+// a few are dead, the whole sign flashes on the beat and fades, and a
+// snare knocks the resolution down to chunky blocks for an instant.
+//
+// Drawn by the kinetic kit `369_led_ticker` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "LED Ticker"
+    engine: "kinetic"
+    kit: "369_led_ticker"
+    category: "generative"
+    seed: 36
+    text_source: "lyrics_window"
+    text: "NOW PLAYING"
+    case: "upper"
+    pick: "sequential"
+    pick_beats: 4
+    pick_count: 1
+    color_bg: #x000000
+    color_a: #x3a1402
+    color_b: #x0b0604
+    color_c: #xff8a12
+}

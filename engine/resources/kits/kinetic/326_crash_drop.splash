@@ -1,0 +1,150 @@
+// TIP BOX — the text as solid letters shut in a square box. Every bar the
+// box tips (upright, a quarter turn one way, upright, a quarter turn the
+// other) and gravity pulls the letters to the new floor: they tumble
+// across one after another like beads on a string, hit the wall, bounce
+// twice and pile up in reading order a little askew, glowing hot while
+// they fly. On every beat the floor kicks inward and the pile hops. The
+// box is drawn behind (the backdrop) with its floor lit; the caps take a
+// pastel swatch per word, stepping one swatch per bar.
+// Closed form, no simulation: the pile is one arrangement in the box's
+// frame; at the bar line each letter starts where the last pile left it,
+// re-expressed in the new frame, and falls straight down it.
+// Dials: TILT (how far the box tips), GRAVITY, BEADS (how far the letters
+// string out behind each other), ROOM (how much room the box leaves round
+// the text), JUMP (how high the pile hops on the beat), FLOOR GLOW (how
+// much light pools up from the floor), ASKEW (how crooked the letters lie
+// in the pile), BEAT (how hard the beat drives the box: 0 it eases through
+// its turn mid-bar and holds still the rest, the pile riding its floor, no
+// snap, tumble, hop or kick, the swatches fading bar to bar; 1 the full tip
+// and tumble; a light touch by default).
+fn tip(k) {
+    let m = wrap(k, 4.0)
+    (step(0.5, m) * (1.0 - step(1.5, m)) - step(2.5, m)) * 1.5707963 * knob(tilt)
+}
+fn turn2(p, a) { vec2(p.x * cos(a) - p.y * sin(a), p.x * sin(a) + p.y * cos(a)) }
+// The fall from h0 and two bounces: (height above the floor, flying 0/1).
+fn fall(s, h0) {
+    let gv = size * 42.0 * knob(gravity)
+    let e = 0.38
+    let tf = sqrt(2.0 * max(h0, 0.0) / gv)
+    let v1 = gv * tf * e
+    let t1 = 2.0 * v1 / gv
+    let v2 = v1 * e
+    let t2 = 2.0 * v2 / gv
+    let a = s - tf
+    let b = a - t1
+    let y = if s <= tf { h0 - 0.5 * gv * s * s } elif a <= t1 { max(v1 * a - 0.5 * gv * a * a, 0.0) } else { max(v2 * b - 0.5 * gv * b * b, 0.0) }
+    vec2(max(y, 0.0), (1.0 - step(tf + t1 + t2, s)) * step(0.02, h0))
+}
+Kinetic{
+    name: "Tip Box"
+    text: "DOWN WE GO"  case: @upper  font: @bold
+    size: 1.0  depth: 0.4  bevel: 0.04  wrap: 4.8  line_gap: 1.15
+    camera: {dist: 11.2 height: 0.0 fov: 40}
+    colors: {bg: #x0a080c a: #xffe7c0 b: #x392536 c: #xff5a2e}
+    dials: {tilt: 0.5 gravity: 0.5 beads: 0.5 room: 0.5 jump: 0.5 floor_glow: 0.5 askew: 0.5 beat_amt: 0.25}
+    post: [Glow{threshold: 0.95 strength: 0.6}]
+    glyph: fn(g, o) {
+        let bx = max(width, height) * 0.5 + size * (0.9 * knob(room))
+        let k = floor(wrap(beat * 0.25, 4096.0))
+        let bt = fract(beat * 0.25) * 4.0
+        let ph0 = tip(k + 3.0)
+        let ph1 = tip(k)
+        let pile = vec2(g.rest.x, g.rest.y + height * 0.5 - bx + size * 0.6)
+        let from = turn2(turn2(pile, ph0), 0.0 - ph1)
+        let s = bt - (g.word * 0.35 + hash1(g.index * 3.17 + 0.5) * 0.12) * knob(beads) - 0.3
+        let h0 = from.y - pile.y
+        let d = fall(max(s, 0.0), h0)
+        let tf = sqrt(2.0 * max(h0, 0.0) / (size * 42.0 * knob(gravity)))
+        let slide = smoothstep(0.0, tf + 0.35, max(s, 0.0))
+        let mut_local = if s < 0.0 { from } else { vec2(mix(from.x, pile.x, slide), pile.y + d.x) }
+        let hop = (1.0 - d.y) * 4.0 * phase * (1.0 - phase) * smoothstep(0.0, 0.03, phase) * size * (0.28 * (jump * 2.0)) * (0.7 + 0.6 * max(bass, band(0.1))) * step(0.0, s) * beat_amt
+        let w = turn2(vec2(mut_local.x, mut_local.y + hop), ph1)
+        // BEAT under 1: the box's turn eases over the middle of the bar, off
+        // the beat, and holds still the rest (the backdrop's same progress),
+        // the pile riding its floor round with it; both ways start the bar
+        // at the old pile and end it at the new one.
+        let tp = smoothstep(0.0, 0.3, bt) * beat_amt + smoothstep(0.75, 3.25, bt) * (1.0 - beat_amt)
+        let psi = mix(ph0, ph1, tp)
+        let ride = turn2(vec2(pile.x, pile.y + hop), psi)
+        let at = w * beat_amt + ride * (1.0 - beat_amt)
+        o.pos = vec3(at.x, at.y, g.rest.z)
+        let side = hash1(g.index * 1.91 + 2.0) * 2.0 - 1.0
+        let lean = side * (0.12 * (askew * askew * 4.0))
+        let spin = mix(ph0, ph1, smoothstep(0.0, tf + 0.2, max(s, 0.0))) + d.y * side * 1.2 * sin(max(s, 0.0) * 5.0) + lean
+        o.rot = qz(spin * beat_amt + (psi + lean) * (1.0 - beat_amt))
+        o.attr = vec4(d.y * step(0.0, s) * beat_amt, k, 0.0, 0.0)
+    }
+    swatch: fn(k: float) -> vec3 {
+        let j = modf(max(k, 0.0), 4.0)
+        if j > 2.5 { return vec3(1.0, 0.72, 0.8) }
+        if j > 1.5 { return vec3(0.75, 1.0, 0.55) }
+        if j > 0.5 { return vec3(0.55, 0.85, 1.0) }
+        return self.col_a.xyz
+    }
+    look: fn() -> vec4 {
+        let n = self.n()
+        let vd = self.vd()
+        let key = max(dot(n, normalize(vec3(0.3, 0.55, 0.78))), 0.0)
+        let fill = max(dot(n, normalize(vec3(-0.5, -0.4, 0.6))), 0.0)
+        let fly = clamp(self.attr.x, 0.0, 1.0)
+        let sk = floor(self.info.y + 0.5) + floor(self.attr.y + 0.5)
+        let sw_now = self.swatch(sk)
+        // BEAT under 1 spreads the bar's swatch step over the start of the
+        // bar (the whole bar at 0: a slow fade from the last bar's swatch).
+        let span = (1.0 - self.beat_amt()) * 4.0
+        let was = clamp((span - fract(self.beat * 0.25) * 4.0) / max(span, 0.0001), 0.0, 1.0)
+        let sw = sw_now + (self.swatch(sk + 3.0) - sw_now) * was
+        let cap = sw.mix(self.col_c.xyz * 1.5 + vec3(0.3, 0.22, 0.1), fly)
+        // A soft gradient down the cap, the box's floor light from below.
+        let grad = 0.92 + 0.16 * (1.0 - self.luv.y)
+        let mut base = cap * grad * (0.5 + 0.55 * key) + self.col_c.xyz * fill * 0.18 + vec3(1.0, 1.0, 1.0) * self.spec(n, vd, 36.0) * 0.3
+        if self.face > 0.5 { base = self.col_b.xyz * (0.6 + 0.8 * key) + self.col_c.xyz * (fly * 0.45 + fill * 0.25) }
+        if self.face > 2.5 { base = cap * (0.7 + 0.5 * key) }
+        return vec4(base, 1.0)
+    }
+    // The box: the frame uv back onto the text plane z = 0, turned into
+    // the box's frame of this bar (swinging over its first 0.3 beats).
+    backdrop: fn() -> vec4 {
+        let uv = self.pos
+        let p = self.text_plane()
+        let size = 1.0
+        let bx = max(self.k_misc.z, self.k_misc.w) * 0.5 + size * (0.9 * knob(self.room()))
+        let k = floor(modf(self.beat * 0.25, 4096.0))
+        let bt = fract(self.beat * 0.25) * 4.0
+        // The tip of bar k: 0, +1, 0, -1 quarter turns (times TILT).
+        let ta = 1.5707963 * (0.2 + 1.6 * clamp(self.p.x, 0.0, 1.0))
+        let m0 = modf(k + 3.0, 4.0)
+        let m1 = modf(k, 4.0)
+        let t0 = (step(0.5, m0) * (1.0 - step(1.5, m0)) - step(2.5, m0)) * ta
+        let t1 = (step(0.5, m1) * (1.0 - step(1.5, m1)) - step(2.5, m1)) * ta
+        // BEAT under 1 eases the turn over the middle of the bar (the
+        // glyphs' same progress).
+        let ba = self.beat_amt()
+        let psi = mix(t0, t1, smoothstep(0.0, 0.3, bt) * ba + smoothstep(0.75, 3.25, bt) * (1.0 - ba))
+        let c = cos(0.0 - psi)
+        let s = sin(0.0 - psi)
+        let l = vec2(p.x * c - p.y * s, p.x * s + p.y * c)
+        let ph = self.phase
+        let kick = 4.0 * ph * (1.0 - ph) * smoothstep(0.0, 0.03, ph) * size * (0.28 * (self.jump() * 2.0)) * ba
+        let wall = size * 0.12
+        let d = max(abs(l.x), abs(l.y)) - bx
+        let rim = 1.0 - smoothstep(wall, wall + size * 0.03, abs(d))
+        let fy = l.y + bx - kick
+        let floor_bar = (1.0 - smoothstep(wall * 1.4, wall * 1.4 + size * 0.03, abs(fy))) * step(abs(l.x), bx)
+        let inside = 1.0 - smoothstep(0.0, size * 0.02, d)
+        let mut rgb = self.col_bg.xyz.mix(self.col_bg.xyz * 1.9 + self.col_b.xyz * 0.12, inside)
+        let gl = fract(l.x / (size * 0.8))
+        let grid = (1.0 - smoothstep(0.0, 0.06, min(gl, 1.0 - gl))) * inside * exp(0.0 - (l.y + bx) / (size * 2.5))
+        rgb = rgb + self.col_c.xyz * grid * 0.12
+        // Light pooling up from the floor, the back wall darkening into
+        // the corners.
+        let pool = exp(0.0 - max(fy, 0.0) / (size * 1.6)) * inside * (self.floor_glow() * self.floor_glow() * 4.0)
+        let corner = 1.0 - 0.35 * pow(max(abs(l.x), abs(l.y)) / bx, 4.0) * inside
+        rgb = rgb * corner + self.col_c.xyz * pool * (0.2 + 0.15 * self.audio_hit.x)
+        let wall_sheen = 0.8 + 0.5 * clamp(l.y / bx, -1.0, 1.0)
+        rgb = rgb.mix(self.col_b.xyz * 2.2 * wall_sheen, rim)
+        rgb = rgb.mix(self.col_c.xyz * (1.1 + 0.7 * (ph * ba + 0.5 * (1.0 - ba)) + 0.6 * self.audio_hit.x), floor_bar)
+        return vec4(rgb, 1.0)
+    }
+}

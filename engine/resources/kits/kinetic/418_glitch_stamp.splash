@@ -1,0 +1,1772 @@
+// GLITCH — a word broken by glitches, in one of seven forms the FORM dial
+// picks: GLITCH STAMP, BOX GLITCH, DECODE FLICKER, GLITCHED LINE, GRID
+// SHUFFLE, SWAP WALL, POSTER MELT. Each form keeps its own words, font,
+// copies, camera, picture and palette (`forms:` below).
+// GLITCH STAMP: a heavy word stamped onto a type specimen sheet, then
+// swapped for its own copy like an accordion. Every sixteen beats the
+// letters slam down one per half beat (out of the camera, oversized,
+// landing hard with a jolt through the line and a red misprint that fades
+// off them); on beats 4, 8 and 12 a fresh copy is pressed in from the
+// right edge while the old one is squeezed to nothing at the left,
+// accelerating into the downbeat. While the copies squeeze, a few
+// horizontal slices of the word slip sideways, and they jitter once more
+// as the swap lands; a red hairline rides the seam between the copies.
+// The last bar squeezes the word into that red hairline at the left edge
+// and it is stamped again from there, onto a grey print of the word that
+// waits where it stood until each letter has landed on it.
+// BOX GLITCH: black condensed caps in a solid white highlight box at a
+// slight tilt, rolling and glitching to the beat. Each loop of sixteen
+// beats opens from a red hairline: the box swells up out of it and the
+// letters rise into it one after another. On beats 4, 8 and 12 the line
+// rolls like a drum counter inside the box (a fresh copy unfolds from one
+// edge while the old one is crushed into the other, alternately downward
+// and upward). Between the rolls the box glitches on the off-beat: it is
+// cut into horizontal slices that jump sideways, a red copy of the
+// letters tears out of register and the box jitters, then everything
+// snaps back. In the last bar the box folds down into the red hairline,
+// leaving the word standing in grey over it until the next box and its
+// letters cover it again.
+// DECODE FLICKER: a tall condensed word between two hairline rules,
+// decoded by a band of block noise that sweeps across it every bar, right
+// to left, then back the next bar. Inside the band the word breaks into a
+// mosaic of blocks: each shows the word slipped sideways, some flip to
+// white with the letters cut out in black, a red copy tears out of
+// register behind them, and the letters flicker through wrong letters
+// eight times a beat; a red tick rides the rules above and below the
+// band's centre. The band lands clean on the downbeat.
+// GLITCHED LINE: a small line of type that turns a full circle
+// counter-clockwise every two bars and breaks up while it turns, the
+// letter spacing breathing as it goes. While it turns the line is seen
+// through a grid of patches that each show it a moment late, so it breaks
+// into a stepped arc; a red copy lags behind it and a grey one runs ahead,
+// the frame flips to negative for a frame now and then, and an orbit of
+// small hash marks and dashes blinks around it. Then the line holds still
+// and clean for a bar.
+// GRID SHUFFLE: the frame is a stack of rows, the same word on every row,
+// seen through a grid of cells that each run a little late, so whenever
+// the rows move every word tears into stepped pieces along the cell seams
+// with a grey ghost a moment behind it. A sixteen-beat phrase: the rows
+// burst out of thin red dashes (the middle row first), swell past full
+// size and settle, stretch wide and spring back, slide to a new slot of
+// the grid every second beat, glide back into one aligned column, and
+// squash flat into red dashes again in the last beats. A new text bursts
+// out of the dashes the moment it arrives.
+// SWAP WALL: the frame is a wall of one word, tilted about eight degrees
+// so its rows rise to the right, set as a typographic poster: a big row of
+// solid white caps, then two half-height rows of the word in white outline
+// (the first set off by half a word), a red hairline under every big row.
+// Every four beats the wall rolls over into the next word of the text,
+// letter by letter: each letter is a reel in its own row, the old letter
+// sliding out across the row's edge while the new one follows it in, left
+// to right on a long in-out ease, and the rows set off one after another
+// in the direction of the roll (an upward roll from the bottom row, a
+// downward one from the top), so the change runs through the wall as a
+// diagonal wave; the rolls alternate up and down. A moving letter smears
+// into a red echo and a grey one further back; at rest the wall is clean
+// white. A new text arrives three quarters down into every row and drops
+// the rest of the way in, landing within about a beat, then rolls on
+// through its words (one word rolls over into itself).
+// POSTER MELT: a wall of boxed type posters gliding left while drops of
+// black liquid bead up on the glass in front of them and melt the type.
+// Each poster is a hairline box holding the text as a small type
+// specimen: the first word as a headline across the full width, the
+// second letter-spaced under it, the rest as one to four big lines on a
+// grey rule that ends in a red arrowhead, the whole text set small under
+// the rule, grey crop marks off its corners. A sixteen-beat phrase: the
+// lines print in from slots at their feet, then drops bead up all over the
+// frame, swell on springs, slide down the glass, run together into ragged
+// pools and dry away again; then the lines sink back into their slots.
+// Every drop is a lens of glossy black liquid: near its rim it squeezes
+// the type from just outside into a ring, deeper in the type runs down
+// with it, embossed metal under a sky band, a hot spot and a bright rim.
+// Every four beats the wall glides one poster left, arriving still moving
+// and settling back; the type in the drops drags behind, and as the wall
+// lands the liquid tears for an instant (slices jump sideways, a red copy
+// tears out of register). The drops swell a little on every kick.
+// Pattern: GLITCH STAMP is COPIES AS SLICES (2 x 9 copies, the look keeps
+// each copy's own band, plus the grey print); BOX GLITCH is THE BOX IS THE
+// BACKDROP (the box and its slices drawn by the backdrop, the letters
+// clipped to it, 2 x 6 copies plus a red one and the grey word); DECODE FLICKER is COPIES AS LAYERS (six layers,
+// each block of a fixed grid given to one); GLITCHED LINE is COPIES AS
+// MOMENTS (fifteen copies at different delays, each patch keeps one; the
+// vertex `deform` fits the turning line inside the frame); GRID SHUFFLE is
+// A PICTURE AND A SCREEN (the word drawn once into a picture, the
+// backdrop samples it per cell at that cell's late moment); SWAP WALL is A
+// PICTURE AND A SCREEN, the picture a stack of moments (twenty slots, slot
+// j the word's tile j fifteenths of a beat ago, outgoing and incoming
+// word, 2 x 20 copies; the backdrop builds the tilted wall, each row
+// reading the slot of its own late moment, the echoes later slots, the
+// half rows stroked in outline); POSTER MELT is A PICTURE AND A SCREEN
+// (one 3:4 poster laid out in the picture, copy 1 the small line; the
+// backdrop draws the brick wall of posters and up to fourteen metaball
+// drops that decide where each pixel looks through a lens). The first
+// four come closer in portrait (the frame's shape read back from the
+// default framing); GRID SHUFFLE's rows get smaller and more numerous in a
+// tall frame; SWAP WALL's big rows are sized by the frame's shape (about
+// four in portrait, two or three in landscape, never wider than the
+// frame); POSTER MELT's posters are as tall as a wide frame allows and as
+// wide as a tall one allows (grey rows above and below in a tall frame,
+// fewer drops in a narrow one).
+// Dials: FORM (seven equal ranges: GLITCH STAMP, BOX GLITCH, DECODE
+// FLICKER, GLITCHED LINE, GRID SHUFFLE, SWAP WALL, POSTER MELT), GLITCH
+// (GLITCH STAMP: how far the slices slip; BOX GLITCH: how far the slices
+// jump; DECODE FLICKER: how far the blocks slip; POSTER MELT: how hard the
+// drops bend, melt and tear the type), DRAG (GLITCHED LINE: how late the
+// patches run; GRID SHUFFLE: how late the farthest cells run; SWAP WALL:
+// how late the farthest row runs, the wave's slant), SWAP (GLITCH STAMP:
+// how long the squeeze takes; BOX GLITCH: how long a roll takes; SWAP
+// WALL: how long each letter's roll takes; POSTER MELT: how long the glide
+// takes), STAMP (GLITCH STAMP: how hard the letters land), TILT (BOX
+// GLITCH: the box's lean), NOISE (DECODE FLICKER: how many blocks break),
+// BAND (DECODE FLICKER: how wide the band is), SPLIT (GLITCHED LINE: the
+// red and grey copies; SWAP WALL: how far the red and grey echoes trail),
+// MARKS (GLITCHED LINE: the orbit), SHUFFLE (GRID SHUFFLE: how far the
+// rows slide), CELLS (GRID SHUFFLE: how fine the grid is), BURST (GRID
+// SHUFFLE: how far the rows overshoot when they burst out), MELT (POSTER
+// MELT: how much liquid, how big the drops grow), SHEET (GLITCH STAMP:
+// the dot lattice, gone to bright), BEAT (how hard the beat
+// drives the glitches: 1 the full beat; less takes them off the beat,
+// spread out, softer and rarer, the word reading at rest throughout; a
+// light touch by default. GLITCH STAMP: the letters land softly with no
+// jolt, squash or red misprint, and each swap lands up to a beat early at
+// its own moment on a softer ease, its jitter following it; BOX GLITCH:
+// each roll lands at its own moment, and the off-beat burst (jumps, tear,
+// jitter, smear) fades while each slice and the red tear glitch alone,
+// once every sixteen beats at their own moments; DECODE FLICKER: each bar's
+// sweep lands clean at its own moment, off the downbeat; GLITCHED LINE:
+// no negative flash, the orbit's marks blink on their own clocks; GRID
+// SHUFFLE: each row slides at its own moment; SWAP WALL: each roll sets
+// off after the bar line at its own moment; POSTER MELT: each glide lands
+// at its own moment, off the downbeat, on a soft ease (the wall still holds
+// between glides), no swell on the kick, and the landing's tear gives way
+// to slices tearing alone).
+// ---- BEAT ----
+// Step k's own moment (a share 0..1 of the room it may move in): golden-
+// ratio steps, so the steps spread evenly and none lands on the beat.
+fn gb_late(k) { fract(wrap(k, 64.0) * 0.618034 + 0.2) }
+// The soft in-out ease a low BEAT trades a hard landing for.
+fn gb_soft(u) {
+    let x = clamp(u, 0.0, 1.0)
+    x * x * x * (x * (x * 6.0 - 15.0) + 10.0)
+}
+// ---- GLITCH STAMP ----
+fn gs_ease(u) {
+    let x = clamp(u, 0.0, 1.0)
+    x * x * x * (0.35 + 0.65 * x)
+}
+// The swap's progress 0..1 in a 4-beat cycle (lands on the next downbeat;
+// `off` beats earlier and on a softer ease with less BEAT).
+fn gs_swap(p, swap_amt, off, ba) {
+    let len = 1.0 + 1.6 * clamp(swap_amt, 0.0, 1.0)
+    let x = (p + off - (4.0 - len)) / len
+    gs_ease(x) * ba + gb_soft(x) * (1.0 - ba)
+}
+// ---- BOX GLITCH ----
+fn bg_ease(u) {
+    let x = clamp(u, 0.0, 1.0)
+    if x < 0.5 { 4.0 * x * x * x } else { 1.0 - pow(2.0 - 2.0 * x, 3.0) * 0.5 }
+}
+// The roll in the 4-beat cycle: 0..1, landing on the next downbeat (`off`
+// beats earlier with less BEAT).
+fn bg_roll(p, roll_amt, off) {
+    let len = 0.6 + 1.2 * clamp(roll_amt, 0.0, 1.0)
+    bg_ease((p + off - (4.0 - len)) / len)
+}
+// Slice i's own glitch with less BEAT: once every sixteen beats at its
+// own moment (golden-ratio steps spread the slices evenly), it slides out
+// and back over 0.4 beats. (envelope 0..1, signed reach)
+fn bg_own(beat, i) {
+    let t = beat - 16.0 * fract(i * 0.618034 + 0.31)
+    let k = floor(t / 16.0)
+    let u = (t - k * 16.0) / 0.4
+    let e = sin(3.14159265 * clamp(u, 0.0, 1.0))
+    let r = hash1(i * 5.17 + k * 1.31 + 0.7) - 0.5
+    let sg = if r > 0.0 { 1.0 } else { -1.0 }
+    vec2(e * e * step(u, 1.0), sg * (0.33 + 0.34 * abs(r)))
+}
+// The glitch envelope: a burst on the off-beat before each roll (and in
+// the last bar), stepped every sixteenth.
+fn bg_glitch(lp) {
+    let c = floor(lp / 4.0)
+    let p = lp - c * 4.0
+    let e = step(1.5, p) * step(p, 1.76) + step(12.0, lp) * step(2.5, p) * step(p, 2.76)
+    e * step(0.5, c + step(2.0, p))
+}
+// ---- DECODE FLICKER ----
+// With less BEAT each bar's sweep runs up to a beat early, at its own
+// moment, so it lands clean off the downbeat.
+fn df_band(beat, width, band_w, ba) {
+    let c = floor(beat / 4.0)
+    let p = beat - c * 4.0
+    let dir = 1.0 - 2.0 * wrap(c, 2.0)
+    let u = clamp((p + gb_late(c) * (1.0 - ba) - 1.2) / 2.8, 0.0, 1.0)
+    let e = u * u * (3.0 - 2.0 * u)
+    let span = width * 0.5 + band_w * 1.2
+    vec2(dir * (span - 2.0 * span * e), step(0.001, u) * step(u, 0.999))
+}
+// ---- GLITCHED LINE ----
+fn gl_ease(u) {
+    let x = clamp(u, 0.0, 1.0)
+    x * x * x * (x * (x * 6.0 - 15.0) + 10.0)
+}
+// The turn (radians) at loop time t (beats, 0..8).
+fn gl_turn(t) { gl_ease(t / 3.6) * 6.2831853 }
+// Letter spacing (extra fraction of the line's width) at loop time t.
+fn gl_track(t) {
+    let a = smoothstep(0.0, 0.5, t) * 0.5
+    let b = mix(a, -0.04, smoothstep(0.5, 1.2, t))
+    let c = mix(b, 0.08, smoothstep(1.2, 2.0, t))
+    let d = mix(c, 0.0, smoothstep(2.0, 2.7, t))
+    let e = mix(d, 0.42, smoothstep(2.7, 3.3, t))
+    mix(e, 0.0, smoothstep(3.3, 4.2, t))
+}
+// ---- SWAP WALL ----
+fn sw_ease(u) {
+    let x = clamp(u, 0.0, 1.0)
+    if x < 0.5 { 16.0 * x * x * x * x * x } else { 1.0 - pow(2.0 - 2.0 * x, 5.0) * 0.5 }
+}
+// ---- POSTER MELT ----
+fn mp_ez(x, a, b) {
+    let t = clamp(x, 0.0, 1.0)
+    let u = pow(t, a)
+    u / max(u + pow(1.0 - t, b), 0.000001)
+}
+// The phrase position in beats (sixteen-beat phrases), restarted when a
+// new text arrives.
+fn mp_phrase(beat, time, text_at, bpm) {
+    let ph0 = beat - 16.0 * floor(beat / 16.0)
+    let since = (time - text_at) * bpm / 60.0
+    if since >= 0.0 && since < ph0 { since } else { ph0 }
+}
+// One of four values by index (a block line's).
+fn mp_pick(i, a, b, c, d) { if i < 0.5 { a } elif i < 1.5 { b } elif i < 2.5 { c } else { d } }
+Kinetic{
+    name: "GLITCH"
+    text: "MOVE"  case: @upper  font: @roboto  weight: 900
+    axes: {wdth: 118}
+    size: 1.0  depth: 0.0
+    copies: 19
+    camera: {fov: 28}
+    colors: {bg: #x000000 a: #xffffff b: #x2a2a2a c: #xff0000}
+    dials: {form: 0.0714 glitch: 0.5 drag: 0.5 swap: 0.5 stamp: 0.5 tilt: 0.5 noise: 0.5 band: 0.5 split: 0.5 marks: 0.5 shuffle: 0.5 cells: 0.5 burst: 0.5 melt: 0.5 sheet: 0.5 beat_amt: 0.25}
+    form_dial: @form
+    forms: [
+        {name: "GLITCH STAMP"},
+        {name: "BOX GLITCH" text: "HANDS UP" font: @roboto weight: 820 axes: {wdth: 72} copies: 14 colors: {b: #x101010}},
+        {name: "DECODE FLICKER" text: "DANCEFLOOR" font: @roboto weight: 760 axes: {wdth: 42} alphabet: "ABCDEFGHIJKLMNOPQRSTUVWXYZ" copies: 6 camera: {fov: 30} colors: {b: #x3c3c3c}},
+        {name: "GLITCHED LINE" text: "TYPE IN MOTION" font: @roboto weight: 640 axes: {wdth: 112} tracking: 0.06 copies: 15 camera: {fov: 30} colors: {b: #x6a6a6a}},
+        {name: "GRID SHUFFLE" text: "SHUFFLE IT" font: @bold copies: 1 camera: nil picture: {width: 2048 height: 512 view: 2.0} colors: {b: #x1c1c1c}},
+        {name: "SWAP WALL" text: "PARTY PEOPLE" font: @roboto weight: 900 axes: {wdth: 50} copies: 40 camera: nil picture: {width: 2048 height: 4096 view: 8.0} colors: {b: #x5e5e5e}},
+        {name: "POSTER MELT" text: "ANIMATED LETTERS MELT & SHINE" font: @inter weight: 700 copies: 2 camera: nil picture: {width: 1536 height: 2048 view: 8.0} colors: {b: #x5a5a5a}}
+    ]
+    glyph: fn(g, o) {
+        let fm = floor(clamp(form, 0.0, 0.9999) * 7.0)
+        // Each form works out its record; it is written once, at the end.
+        let o_pos = o.pos
+        let o_rot = o.rot
+        let o_scale = o.scale
+        let o_attr = o.attr
+        let o_shape = o.shape
+        let o_color = o.color
+        if fm < 0.5 {
+            // GLITCH STAMP.
+            let slices = 9.0
+            let half = floor(g.copy / slices)
+            let sl = g.copy - half * slices
+            let lp = wrap(beat, 16.0)
+            let cyc = floor(lp / 4.0)
+            let p = lp - cyc * 4.0
+            // STAMP: one letter per half beat (all in two beats at most); a
+            // new text restarts it.
+            let since = max(time - text_at, 0.0) * bpm / 60.0
+            let st = min(lp, since)
+            let dt = min(0.5, 2.0 / max(g.count - 1.0, 1.0))
+            let fly = 0.28
+            // BEAT: less of it lands the letters softly (no jolt, squash or
+            // misprint) and takes the swaps and their jitter off the beat.
+            let ba = beat_amt
+            let free = 1.0 - ba
+            let u = clamp((st - g.index * dt) / fly, 0.0, 1.0)
+            let uu = u * u * ba + (1.0 - (1.0 - u) * (1.0 - u)) * free
+            let shown = step(0.0, st - g.index * dt)
+            let land = st - g.index * dt - fly
+            let hit = step(0.0, land) * exp(0.0 - max(land, 0.0) * 5.0) * ba
+            let k_st = knob(stamp)
+            let big = (1.0 - uu) * 0.42 * k_st
+            // The last landing jolts the whole line.
+            let last = clamp(floor((st - fly) / dt), 0.0, g.count - 1.0)
+            let jl = st - (last * dt + fly)
+            let jolt = step(0.0, jl) * step(jl, 1.0) * exp(0.0 - max(jl, 0.0) * 9.0) * sin(max(jl, 0.0) * 40.0) * size * 0.04 * k_st * ba
+            // SWAP: cycles 0..2 swap copies into the next downbeat; cycle 3
+            // squeezes the word into the hairline at the left instead. With
+            // less BEAT a swap lands up to a beat early, at its own moment
+            // (the last bar's squeeze still lands on the phrase).
+            let fin = step(2.5, cyc)
+            let ks = floor(beat / 4.0)
+            let off = gb_late(ks) * free * (1.0 - fin)
+            let offp = gb_late(ks - 1.0) * free
+            let a = gs_swap(p, swap, off, ba)
+            // Always in from the right, out at the left (reading direction).
+            let dir = 1.0
+            let x = g.rest.x - g.line_c.x + width * 0.5
+            let w = width
+            // The current copy is squeezed away from the entry edge; the copy
+            // comes in from it.
+            let a_in = a * (1.0 - fin)
+            let w_old = w * (1.0 - a)
+            let x0 = 0.0
+            let sx = 1.0
+            if half < 0.5 {
+                sx = 1.0 - a
+                x0 = if dir > 0.0 { 0.0 } else { w * a }
+            } else {
+                sx = a_in
+                x0 = if dir > 0.0 { w_old } else { 0.0 }
+            }
+            // The final squeeze leaves a hairline, not nothing.
+            sx = max(sx, fin * (1.0 - half) * 0.01)
+            // The misprint: a spare copy, whole, behind a letter that lands.
+            let ghost = step(0.5, half) * step(sl, 0.5) * step(0.02, hit) * (1.0 - step(0.0005, a))
+            if ghost > 0.5 {
+                sx = 1.0
+                x0 = 0.0
+            }
+            let nx = x0 + x * sx - w * 0.5 + g.line_c.x
+            // SLICES: a few slip while squeezing, all jitter on the landing.
+            let tick = floor(beat * 8.0)
+            let mid = sin(3.14159 * clamp(a, 0.0, 1.0)) * step(0.001, a) * step(a, 0.999)
+            // The jitter follows the landing (the last cycle's, or this
+            // one's once it has landed early), softer with less BEAT.
+            let pl = p - (4.0 - off)
+            let aft1 = step(0.0, pl) * step(pl, 0.5) * exp(0.0 - max(pl, 0.0) * 7.0) * step(0.0001, off)
+            let aft = (step(p + offp, 0.5) * exp(0.0 - (p + offp) * 7.0) * step(4.0, lp) * step(lp, 12.5) + aft1) * (0.5 + 0.5 * ba)
+            let r0 = hash1(sl * 5.71 + cyc * 2.3 + 0.9)
+            let r1 = hash1(sl * 7.13 + cyc * 3.7 + 0.5) - 0.5
+            let r2 = hash1(sl * 3.31 + tick * 1.73 + 0.2) - 0.5
+            let slips = step(0.62, r0)
+            let slide = (r1 * slips * mid * 0.6 + r2 * aft * 0.3) * size * knob(glitch)
+            let sliced = step(0.0005, mid + aft)
+            let keep = max(sliced, step(sl, 0.5))
+            let vis_half = if half < 0.5 { 1.0 } else { max(step(0.0005, a_in), ghost) }
+            let vis = shown * keep * vis_half
+            let mis = ghost * hit * size * 0.07 * k_st
+            o_pos = vec3(nx + slide + mis, g.rest.y + jolt - mis * 0.6, (1.0 - uu) * size * 0.6 * k_st - ghost * 0.02)
+            o_scale = vec3(sx * (1.0 + big) * vis, (1.0 + big) * vis * (1.0 - hit * 0.1 * k_st * (1.0 - ghost)), vis)
+            // attr: band, line-relative y of the pivot, bands on (1) or one
+            // band drawing everything (0), red (the misprint, the hairline).
+            let red = max(ghost, fin * (1.0 - half) * smoothstep(0.8, 1.0, a))
+            o_attr = vec4(sl, g.rest.y - g.line_c.y, sliced * (1.0 - ghost), red)
+            // The word at rest in grey under the stamps (copy 18), from the
+            // end of the last bar's squeeze until each letter has landed on
+            // it, so the frame never empties.
+            if g.copy > 17.5 {
+                let g_in = smoothstep(0.55, 0.85, a) * fin
+                let g_up = 1.0 - smoothstep(0.0, 0.15, land)
+                let ga = max(g_in, g_up)
+                o_pos = vec3(g.rest.x, g.rest.y, 0.0 - size * 0.03)
+                o_scale = vec3(step(0.001, ga))
+                o_attr = vec4(ga, 0.0, 0.0, 2.0)
+            }
+        } elif fm < 1.5 {
+            // BOX GLITCH.
+            let slices = 6.0
+            let half = floor(g.copy / slices)
+            let sl = g.copy - half * slices
+            let red = step(12.0, g.copy)
+            let lp = wrap(beat, 16.0)
+            let cyc = floor(lp / 4.0)
+            let p = lp - cyc * 4.0
+            let hh = height * 0.5 + size * 0.16
+            // OPEN: the box swells out of the hairline over a beat, the
+            // letters rise in after it (a new text rises in again).
+            let since = max(time - text_at, 0.0) * bpm / 60.0
+            let st = min(lp, since)
+            let n = max(g.count - 1.0, 1.0)
+            let rise = bg_ease((st - 0.45 - g.t * 0.7) / 0.55)
+            // ROLL: cycles 0..2; the last bar folds the box into the hairline.
+            // With less BEAT a roll lands up to a beat early, at its own
+            // moment; the burst on the off-beat (slices, tear, jitter, smear)
+            // fades and each slice (and the red tear) glitches alone instead,
+            // once every sixteen beats at its own moment.
+            let ba = beat_amt
+            let free = 1.0 - ba
+            let fin = step(2.5, cyc)
+            let a = bg_roll(p, swap, gb_late(floor(beat / 4.0)) * free) * (1.0 - fin)
+            let fold = bg_ease((lp - 14.6) / 1.2)
+            let down = 1.0 - 2.0 * wrap(cyc, 2.0)
+            // Box-space y measured up from the box's bottom edge.
+            let yb = g.rest.y + hh
+            let total = 2.0 * hh
+            // down: the new copy unfolds from the top; up: from the bottom.
+            let s_old = (1.0 - a) * (1.0 - fold)
+            let s_new = a
+            let y0 = 0.0
+            let sy = 1.0
+            if half < 0.5 {
+                sy = s_old
+                y0 = if down > 0.0 { 0.0 } else { total * a }
+            } else {
+                sy = s_new
+                y0 = if down > 0.0 { total * (1.0 - a) } else { 0.0 }
+            }
+            let rise_dy = (1.0 - rise) * (0.0 - total * 1.05)
+            let ny = y0 + yb * sy - hh + rise_dy
+            // GLITCH: slices jump sideways (stepped), the red copy tears.
+            let ge = bg_glitch(lp)
+            let tick = floor(beat * 4.0)
+            let r = hash1(sl * 3.17 + tick * 0.71 + 0.3) - 0.5
+            let ow = bg_own(beat, sl)
+            let orr = bg_own(beat, 6.0)
+            let jump = r * step(0.33, abs(r)) * ge * ba * size * 0.7 * knob(glitch) + ow.x * ow.y * free * size * 0.7 * knob(glitch)
+            let tear = ge * ba * size * (0.05 + 0.05 * hash1(tick * 1.3)) * knob(glitch) + orr.x * free * size * 0.08 * knob(glitch)
+            let t8 = floor(beat * 8.0)
+            let jx = (hash1(t8 * 1.7 + 0.2) - 0.5) * 0.09 * size * ge * ba * knob(glitch)
+            let jy = (hash1(t8 * 2.9 + 0.6) - 0.5) * 0.05 * size * ge * ba * knob(glitch)
+            let own_red = step(0.001, orr.x * free)
+            let rb = if own_red > 0.5 && ge < 0.5 { floor(hash1(floor((beat - 16.0 * fract(6.0 * 0.618034 + 0.31)) / 16.0) * 1.9 + 0.8) * 5.0) } else { floor(hash1(tick * 1.9 + 0.8) * 5.0) }
+            // Below full BEAT the slices are always drawn apart (at rest
+            // they make up the whole word), so any one can glitch alone.
+            let sliced = max(step(0.5, ge), step(ba, 0.999))
+            let keep = if red > 0.5 { max(step(0.5, ge), own_red) } else { max(sliced, step(sl, 0.5)) }
+            let vis_half = if half < 0.5 { 1.0 } else { step(0.0005, a) }
+            let vis_c = max(vis_half, red)
+            let vis = keep * vis_c * step(0.001, sy + red) * step(0.0, st - 0.45 - g.t * 0.7)
+            let x = g.rest.x + jump * (1.0 - red) + tear * red + jx
+            let ang = 0.0 - 0.07 * knob(tilt)
+            let ca = cos(ang)
+            let sa = sin(ang)
+            let yy = jy + if red > 0.5 { g.rest.y * (1.0 - fold) + rise_dy } else { ny }
+            o_pos = vec3(x * ca - yy * sa, x * sa + yy * ca, 0.0 - red * 0.01)
+            o_rot = qz(ang)
+            let syy = if red > 0.5 { 1.0 - fold } else { sy }
+            o_scale = vec3(vis, vis * syy, vis)
+            // attr: slice, line-relative pivot y, sliced (1) or whole (0), red.
+            o_attr = vec4(sl * (1.0 - red) + rb * red, g.rest.y, sliced * (1.0 - red), red)
+            // The word at rest in grey (copy 13), from the moment the box
+            // folds to a sliver until each letter has risen into place, so
+            // the frame never empties: round the box on black, over the
+            // open box a pale grey the rising letters cover.
+            if g.copy > 12.5 {
+                let g_in = 1.0 - smoothstep(0.08, 0.3, 1.0 - fold)
+                let g_up = 1.0 - rise
+                let ga = max(g_in, g_up)
+                o_pos = vec3(g.rest.x * ca - g.rest.y * sa, g.rest.x * sa + g.rest.y * ca, 0.0 - size * 0.02)
+                o_rot = qz(ang)
+                o_scale = vec3(step(0.001, ga))
+                o_attr = vec4(ga, g_up, 0.0, 2.0)
+            }
+        } elif fm < 2.5 {
+            // DECODE FLICKER.
+            let m = g.copy
+            let red = step(4.5, m)
+            let band_w = width * (0.16 + 0.44 * clamp(band, 0.0, 1.0)) + size * 0.4
+            let b = df_band(beat, width, band_w, beat_amt)
+            let tick = floor(beat * 8.0)
+            // How deep in the band this letter is.
+            let dx = abs(g.rest.x - b.x)
+            let inband = (1.0 - smoothstep(band_w * 0.55, band_w, dx)) * b.y
+            // Wrong letters, rerolled every eighth, more often near the centre.
+            let flick = step(0.35, inband) * step(hash1(g.index * 3.7 + tick * 1.31), 0.25 + 0.6 * inband)
+            if flick > 0.5 {
+                o_shape = junk(g.index + m * 31.0, tick, alpha0, alphas)
+            }
+            // The layer's slip (layers 1..4), the red tear's small offset.
+            let lay = clamp(m, 1.0, 4.0)
+            let sgn = if hash1(lay * 5.3 + tick * 0.77) > 0.5 { 1.0 } else { -1.0 }
+            let amt = (0.25 + 0.9 * hash1(lay * 2.9 + tick * 1.13)) * size * knob(glitch)
+            let slip_x = if m < 0.5 { 0.0 } else { sgn * amt }
+            let off = if red > 0.5 { size * (0.07 + 0.08 * hash1(tick * 0.9)) } else { slip_x }
+            // Slipped and red layers only exist while the band is on.
+            let vis = if m < 0.5 { 1.0 } else { step(0.001, b.y) }
+            o_pos = vec3(g.rest.x + off, g.rest.y, 0.0 - red * 0.01)
+            o_scale = vec3(vis)
+            o_attr = vec4(m, red, 0.0, 0.0)
+        } elif fm < 3.5 {
+            // GLITCHED LINE.
+            let c = g.copy
+            let lp = wrap(beat, 8.0)
+            let grp = floor(c / 5.0)
+            let red = step(0.5, grp) * step(grp, 1.5)
+            let grey = step(1.5, grp)
+            let lay = c - grp * 5.0
+            // This copy's moment: the layer's delay, the red copy of it a
+            // little later, the grey one a little earlier.
+            let dl = lay * 0.075 * knob(drag) + red * 0.05 * knob(split) - grey * 0.035 * knob(split)
+            let t = clamp(lp - dl, 0.0, 8.0)
+            let ang = gl_turn(t)
+            let tr = gl_track(t)
+            let spinning = step(0.001, lp) * step(lp, 4.3)
+            let x = g.rest.x * (1.0 + tr)
+            let y = g.rest.y
+            let ca = cos(ang)
+            let sa = sin(ang)
+            let vis = if c < 0.5 { 1.0 } else { spinning * step(0.05, if red + grey > 0.5 { split } else { 1.0 }) }
+            o_pos = vec3(x * ca - y * sa, x * sa + y * ca, 0.0 - (red + grey) * 0.01)
+            o_rot = qz(ang)
+            o_scale = vec3(vis)
+            o_attr = vec4(lay, red, grey, spinning)
+            // This copy's turn and spacing, for the fit in `deform`.
+            o_color = vec4(ang, tr, 0.0, 1.0)
+        } elif fm < 4.5 {
+            // GRID SHUFFLE: the word, flat, into the picture.
+            let k = min(0.94 * view_w / max(width, 0.001), 0.8 * view_h / max(height, 0.001))
+            o_pos = g.rest * k
+            o_scale = vec3(k)
+        } elif fm < 5.5 {
+            // SWAP WALL: letters in my word, and my place among them.
+            let m = 0.0
+            let mine = 0.0
+            let j = 0.0
+            while j < g.count - 0.5 {
+                let h = glyphs[int(j)]
+                if abs(h.word - g.word) < 0.5 {
+                    m = m + 1.0
+                    if j < g.index - 0.5 {
+                        mine = mine + 1.0
+                    }
+                }
+                j = j + 1.0
+            }
+            let words = max(g.words, 1.0)
+            // Copies: 20 slots (moments) x 2 roles (0 outgoing, 1 incoming).
+            let role = floor(g.copy / 20.0)
+            let slot = g.copy - role * 20.0
+            let lagb = slot / 15.0
+            // Timing: the roll's length, the slant of the wave and the echoes
+            // leave room for the stagger inside four beats.
+            let dur = 0.8 + 1.0 * clamp(swap, 0.0, 1.0)
+            let lagmax = (floor(14.0 * clamp(drag, 0.0, 1.0) + 0.5) + 5.0) / 15.0
+            let spread = clamp(3.55 - dur - lagmax, 0.4, 0.8)
+            let fr = if m > 1.5 { mine / (m - 1.0) } else { 0.0 }
+            let delay = fr * spread
+            // This slot's moment; the beat the text arrived; the first roll on
+            // the four-beat grid after the drop-in.
+            let since_raw = (time - text_at) * bpm / 60.0
+            let ba = beat - since_raw
+            let b = beat - lagb
+            let since = since_raw - lagb
+            let k0 = ceil((ba + 3.0) / 4.0)
+            let ks = floor(b / 4.0)
+            let dy = 0.0
+            let vis = 0.0
+            if ks < k0 - 0.5 {
+                // THE DROP-IN: word 0 arrives already three quarters down into
+                // every row (a letter or a row that runs late waits there), so
+                // the first frame reads as a wall, and drops the rest of the way
+                // in, left to right, landing within about a beat.
+                if role > 0.5 && g.word < 0.5 {
+                    let u = clamp(0.3 + (max(since, 0.0) - delay * 0.4) / 0.7, 0.3, 1.0)
+                    let e = 1.0 - pow(1.0 - u, 4.0)
+                    dy = (1.0 - e)
+                    vis = 1.0
+                }
+            } else {
+                // THE ROLL: word mm (mod words) out, the next one in; even rolls
+                // go up, odd ones down.
+                let mm = ks - k0
+                let w_out = wrap(mm, words)
+                let w_in = wrap(mm + 1.0, words)
+                let dir = 1.0 - 2.0 * wrap(mm, 2.0)
+                let ut = b - ks * 4.0
+                // With less BEAT the roll sets off after the bar line, at its
+                // own moment (within the rest the wave leaves in the bar).
+                let off = gb_late(ks) * (1.0 - beat_amt) * clamp(3.55 - spread - dur - lagmax, 0.0, 0.8)
+                let e = sw_ease((ut - delay - off) / dur)
+                if role < 0.5 {
+                    if abs(g.word - w_out) < 0.5 {
+                        dy = dir * e
+                        vis = step(e, 0.9999)
+                    }
+                } else {
+                    if abs(g.word - w_in) < 0.5 {
+                        dy = 0.0 - dir * (1.0 - e)
+                        vis = step(0.0001, e)
+                    }
+                }
+            }
+            // The tile: a row cell (the letters 84 % of the row) as wide as the
+            // mean word plus a gap; each word fits inside it.
+            let rh = max(height, 0.001) / 0.84
+            let gap = 0.3 * rh
+            let tw = width / words + gap
+            let sh = view_h / 20.0
+            let k = min(sh / rh, view_w / tw)
+            let sw = min(1.0, (tw - gap) / max(g.word_w, 0.001))
+            let ys = view_h * 0.5 - (slot + 0.5) * sh
+            let x = (g.rest.x - g.word_c.x) * sw * k
+            let y = ((g.rest.y - g.line_c.y) * sw + dy * rh) * k + ys
+            o_pos = vec3(x, y, 0.0)
+            o_scale = vec3(k * sw * vis * (1.0 - g.dying))
+            // attr: the slot's centre and half height (the clip).
+            o_attr = vec4(ys, rh * k * 0.5, 0.0, 0.0)
+        } else {
+            // POSTER MELT: one poster into the picture (picture units, y up):
+            // copy 0 the headline (word 0), the spaced line (word 1) and the
+            // block (the rest, one to four lines), copy 1 the whole text small
+            // under the rule.
+            let n = max(g.count, 1.0)
+            // max(view_h, 0.0) is view_h itself (a picture's extent); read
+            // this way its products stay apart from SWAP WALL's `view_h *
+            // 0.5`, which the optimizer would otherwise share (and round
+            // SWAP WALL's slots differently).
+            let pv = max(view_h, 0.0)
+            let pw = view_w
+            let mg = 0.075 * pw
+            let wi = pw - 2.0 * mg
+            let x_l = 0.0 - pw * 0.5 + mg
+            let y_t = pv * 0.5 - mg
+            let y_b = 0.0 - pv * 0.5 + mg
+            let y_r = y_b + 0.06 * pv
+            let g0 = glyphs[0]
+            let sp = 0.3 * max(g0.word_h, 0.001)
+            // PASS 1: the words' widths and heights (from their line's centre).
+            let tot = 0.0
+            let btot = 0.0
+            let nb = 0.0
+            let before = 0.0
+            let ltop = -1000000.0
+            let lbot = 1000000.0
+            let btop = -1000000.0
+            let bbot = 1000000.0
+            let ww0 = 0.001
+            let wt0 = 0.0
+            let wb0 = 0.0
+            let ww1 = 0.001
+            let wt1 = 0.0
+            let wb1 = 0.0
+            let n1 = 0.0
+            let sw1 = 0.0
+            let cw1 = 0.0
+            let j1 = 0.0
+            let prev = -1.0
+            let j = 0.0
+            while j < n - 0.5 {
+                let gj = glyphs[int(j)]
+                let wj = gj.word
+                if abs(wj - prev) > 0.5 {
+                    let wd = gj.word_w
+                    let wt = gj.word_c.y + gj.word_h * 0.5 - gj.line_c.y
+                    let wb = wt - gj.word_h
+                    tot = tot + wd + if prev > -0.5 { sp } else { 0.0 }
+                    if wj < g.word - 0.5 {
+                        before = before + wd + sp
+                    }
+                    ltop = max(ltop, wt)
+                    lbot = min(lbot, wb)
+                    if wj > 1.5 {
+                        btot = btot + wd + if nb > 0.5 { sp } else { 0.0 }
+                        nb = nb + 1.0
+                        btop = max(btop, wt)
+                        bbot = min(bbot, wb)
+                    }
+                    if wj < 0.5 {
+                        ww0 = max(wd, 0.001)
+                        wt0 = wt
+                        wb0 = wb
+                    }
+                    if abs(wj - 1.0) < 0.5 {
+                        ww1 = max(wd, 0.001)
+                        wt1 = wt
+                        wb1 = wb
+                    }
+                    prev = wj
+                }
+                if abs(wj - 1.0) < 0.5 {
+                    n1 = n1 + 1.0
+                    sw1 = sw1 + gj.size.x
+                    if j < g.index - 0.5 {
+                        cw1 = cw1 + gj.size.x
+                        j1 = j1 + 1.0
+                    }
+                }
+                j = j + 1.0
+            }
+            let bht = btop - bbot
+            // PASS 2: the block broken into one to four lines (as many as keep
+            // each line about five and a half caps wide), each word on the line
+            // its middle falls in; each line's width, height and start.
+            let nl = clamp(ceil(btot / max(bht, 0.001) / 5.5), 1.0, min(4.0, max(nb, 1.0)))
+            let cum = 0.0
+            let cum_me = 0.0
+            let my_l = 0.0
+            let lw0 = 0.0
+            let lw1 = 0.0
+            let lw2 = 0.0
+            let lw3 = 0.0
+            let tt0 = -1000000.0
+            let tt1 = -1000000.0
+            let tt2 = -1000000.0
+            let tt3 = -1000000.0
+            let bt0 = 1000000.0
+            let bt1 = 1000000.0
+            let bt2 = 1000000.0
+            let bt3 = 1000000.0
+            let st0 = -1.0
+            let st1 = -1.0
+            let st2 = -1.0
+            let st3 = -1.0
+            prev = -1.0
+            j = 0.0
+            while j < n - 0.5 {
+                let gj = glyphs[int(j)]
+                let wj = gj.word
+                if abs(wj - prev) > 0.5 && wj > 1.5 {
+                    let wd = gj.word_w
+                    let wt = gj.word_c.y + gj.word_h * 0.5 - gj.line_c.y
+                    let wb = wt - gj.word_h
+                    let li = min(floor(nl * (cum + wd * 0.5) / max(btot, 0.001)), nl - 1.0)
+                    if abs(wj - g.word) < 0.5 {
+                        cum_me = cum
+                        my_l = li
+                    }
+                    if li < 0.5 {
+                        lw0 = lw0 + wd + if lw0 > 0.0 { sp } else { 0.0 }
+                        tt0 = max(tt0, wt)
+                        bt0 = min(bt0, wb)
+                        if st0 < 0.0 { st0 = cum }
+                    } elif li < 1.5 {
+                        lw1 = lw1 + wd + if lw1 > 0.0 { sp } else { 0.0 }
+                        tt1 = max(tt1, wt)
+                        bt1 = min(bt1, wb)
+                        if st1 < 0.0 { st1 = cum }
+                    } elif li < 2.5 {
+                        lw2 = lw2 + wd + if lw2 > 0.0 { sp } else { 0.0 }
+                        tt2 = max(tt2, wt)
+                        bt2 = min(bt2, wb)
+                        if st2 < 0.0 { st2 = cum }
+                    } else {
+                        lw3 = lw3 + wd + if lw3 > 0.0 { sp } else { 0.0 }
+                        tt3 = max(tt3, wt)
+                        bt3 = min(bt3, wb)
+                        if st3 < 0.0 { st3 = cum }
+                    }
+                    cum = cum + wd + sp
+                    prev = wj
+                } elif abs(wj - prev) > 0.5 {
+                    prev = wj
+                }
+                j = j + 1.0
+            }
+            // The lines' sizes, top to bottom: the headline across the width
+            // (not taller than a quarter of the poster), the spaced line, then
+            // the block lines each across the width, the stack anchored on the
+            // rule and shrunk together if it would reach the spaced line.
+            let k0 = min(wi / ww0, 0.24 * pv / max(wt0 - wb0, 0.001))
+            let h0 = (wt0 - wb0) * k0
+            let y1t = y_t - h0 - 0.035 * pv
+            let k1 = 0.04 * pv / max(wt1 - wb1, 0.001)
+            let spread = ww1 * k1 < wi
+            if !spread {
+                k1 = wi / ww1
+            }
+            let h1 = (wt1 - wb1) * k1
+            let gap1 = min(max((wi - sw1 * k1) / max(n1 - 1.0, 1.0), 0.0), 3.0 * h1)
+            let yat = if g.words > 1.5 { y1t - h1 - 0.05 * pv } else { y_t - h0 - 0.05 * pv }
+            let yab = y_r + 0.032 * pv
+            let hl0 = if lw0 > 0.0 { (tt0 - bt0) * wi / lw0 } else { 0.0 }
+            let hl1 = if lw1 > 0.0 { (tt1 - bt1) * wi / lw1 } else { 0.0 }
+            let hl2 = if lw2 > 0.0 { (tt2 - bt2) * wi / lw2 } else { 0.0 }
+            let hl3 = if lw3 > 0.0 { (tt3 - bt3) * wi / lw3 } else { 0.0 }
+            let used = step(0.000001, lw0) + step(0.000001, lw1) + step(0.000001, lw2) + step(0.000001, lw3)
+            let hsum = hl0 + hl1 + hl2 + hl3
+            let gl = 0.1 * hsum / max(used, 1.0)
+            let fit = min(1.0, max(yat - yab, 0.0) / max(hsum + gl * max(used - 1.0, 0.0), 0.001))
+            // Each line's foot: the lines below it stacked on the rule.
+            let gl1 = if lw1 > 0.0 { hl1 + gl } else { 0.0 }
+            let gl2 = if lw2 > 0.0 { hl2 + gl } else { 0.0 }
+            let gl3 = if lw3 > 0.0 { hl3 + gl } else { 0.0 }
+            let my_lw = mp_pick(my_l, lw0, lw1, lw2, lw3)
+            let my_b = mp_pick(my_l, bt0, bt1, bt2, bt3)
+            let my_h = mp_pick(my_l, hl0, hl1, hl2, hl3)
+            let my_st = mp_pick(my_l, st0, st1, st2, st3)
+            let below = mp_pick(my_l, gl1 + gl2 + gl3, gl2 + gl3, gl3, 0.0)
+            let kl = wi / max(my_lw, 0.001) * fit
+            let foot = yab + below * fit
+            // This glyph's place.
+            let dx = g.rest.x - (g.word_c.x - g.word_w * 0.5)
+            let dy = g.rest.y - g.line_c.y
+            let x = 0.0
+            let y = 0.0
+            let s = 1.0
+            let row = 0.0
+            let lb = 0.0
+            let lh = 1.0
+            if g.copy > 0.5 {
+                // The small line: every word, one line, under the rule.
+                let kc = min(0.026 * pv / max(wt0 - wb0, 0.001), wi / max(tot, 0.001))
+                x = x_l + (before + dx) * kc
+                y = y_b + (dy - lbot) * kc
+                s = kc
+                row = 6.0
+                lb = y_b
+                lh = (ltop - lbot) * kc
+            } elif g.word < 0.5 {
+                x = x_l + dx * k0
+                y = y_t - (wt0 - dy) * k0
+                s = k0
+                row = 0.0
+                lb = y_t - h0
+                lh = h0
+            } elif g.word < 1.5 {
+                x = if spread { x_l + cw1 * k1 + j1 * gap1 + g.size.x * k1 * 0.5 } else { x_l + dx * k1 }
+                y = y1t - (wt1 - dy) * k1
+                s = k1
+                row = 1.0
+                lb = y1t - h1
+                lh = h1
+            } else {
+                x = x_l + (cum_me - my_st + dx) * kl
+                y = foot + (dy - my_b) * kl
+                s = kl
+                row = 2.0 + my_l
+                lb = foot
+                lh = my_h * fit
+            }
+            // PRINT IN / SINK OUT: each letter rises out of a slot at its line's
+            // foot, the lines in turn, each left to right; at the end of the
+            // phrase they sink back the same way.
+            let ph = mp_phrase(beat, time, text_at, bpm)
+            let xf = clamp((x - x_l) / wi, 0.0, 1.0)
+            let e = mp_ez((ph - 0.02 - row * 0.13 - xf * 0.42) / 0.5, 1.0, 2.6)
+            let eo = mp_ez((ph - 14.75 - row * 0.08 - xf * 0.4) / 0.4, 2.4, 1.0)
+            let down = (1.0 - e + eo) * lh * 1.1
+            o_pos = vec3(x, y - down, 0.0)
+            o_scale = vec3(s, s, s)
+            o_attr = vec4(lb - 0.004 * pv, row, 0.0, 0.0)
+        }
+        o.pos = o_pos
+        o.rot = o_rot
+        o.scale = o_scale
+        o.attr = o_attr
+        o.shape = o_shape
+        o.color = o_color
+    }
+    camera_fn: fn(c) {
+        let fm = floor(clamp(form, 0.0, 0.9999) * 7.0)
+        // The frame's shape, read back from the default framing (the text
+        // is framed by its width): closer in portrait, so the words stay big.
+        // GRID SHUFFLE, SWAP WALL and POSTER MELT keep the default framing.
+        if fm < 0.5 {
+            // GLITCH STAMP: pulled back from the default framing, room for
+            // the stamps.
+            let tn = tan(c.fov * 0.5 * 3.14159265 / 180.0)
+            let aspect = width * 0.575 / max(length(c.eye - c.target) * tn, 0.001)
+            c.eye = c.target + (c.eye - c.target) * mix(1.12, 1.32, smoothstep(0.7, 1.3, aspect))
+        } elif fm < 1.5 {
+            // BOX GLITCH: the tilt and the box's half height go to the shaders.
+            let tn = tan(c.fov * 0.5 * 3.14159265 / 180.0)
+            let aspect = width * 0.575 / max(length(c.eye - c.target) * tn, 0.001)
+            c.eye = c.target + (c.eye - c.target) * mix(1.1, 1.25, smoothstep(0.7, 1.3, aspect))
+            let ang = 0.0 - 0.07 * knob(tilt)
+            c.share = vec4(ang, height * 0.5 + size * 0.16, 0.0, 0.0)
+        } elif fm < 2.5 {
+            // DECODE FLICKER.
+            let tn = tan(c.fov * 0.5 * 3.14159265 / 180.0)
+            let aspect = width * 0.575 / max(length(c.eye - c.target) * tn, 0.001)
+            c.eye = c.target + (c.eye - c.target) * mix(1.1, 1.3, smoothstep(0.7, 1.3, aspect))
+        } elif fm < 3.5 {
+            // GLITCHED LINE: the held line spans about 85% of the width in
+            // portrait and square frames, about 60% in landscape.
+            let tn = tan(c.fov * 0.5 * 3.14159265 / 180.0)
+            let aspect = width * 0.575 / max(length(c.eye - c.target) * tn, 0.001)
+            c.eye = c.target + (c.eye - c.target) * mix(1.02, 1.45, smoothstep(0.9, 1.6, aspect))
+            // The frame's height on the text plane, for the fit and the orbit.
+            c.share = vec4(2.0 * length(c.eye - c.target) * tn, 0.0, 0.0, 0.0)
+        }
+    }
+    // ---- GLITCHED LINE ----
+    // THE FIT: while the line turns (and its spacing opens), the whole
+    // line is scaled about its centre so its turned box stays inside the
+    // frame; at rest it is full size. Each copy fits at its own moment.
+    // The other forms draw their letters as they are.
+    deform: fn(p: vec3) -> vec3 {
+        let fm = floor(clamp(self.p.x, 0.0, 0.9999) * 7.0)
+        let mut r = p
+        if fm > 2.5 && fm < 3.5 {
+            let aspect = self.k_view.x / max(self.k_view.y, 1.0)
+            let fh = self.k_share.x
+            let fw = fh * aspect
+            let a = self.k_misc.z * 0.5 * (1.0 + self.color.y) + self.k_text.x * 0.3
+            let b = self.k_misc.w * 0.5 + self.k_text.x * 0.15
+            let ca = abs(cos(self.color.x))
+            let sa = abs(sin(self.color.x))
+            let sx = 0.46 * fw / max(a * ca + b * sa, 0.0001)
+            let sy = 0.43 * fh / max(a * sa + b * ca, 0.0001)
+            let s = min(1.0, min(sx, sy))
+            let q = self.rot
+            let back = self.qrot(vec4(0.0 - q.x, 0.0 - q.y, 0.0 - q.z, q.w), self.pos * (s - 1.0))
+            r = p * s + back / max(self.scale.x, 0.0001)
+        }
+        return r
+    }
+    // The negative flash: 1 on a few single frames of the turn (as strong
+    // as BEAT: none at 0).
+    neg: fn() -> float {
+        let lp = self.beat - 8.0 * floor(self.beat / 8.0)
+        let f = step(0.5, lp) * step(lp, 0.57) + step(1.75, lp) * step(lp, 1.82) + step(3.2, lp) * step(lp, 3.27)
+        return f * self.beat_amt()
+    }
+    // A hash mark (two and two bars) of half size a, turned by r.
+    hashmark: fn(q: vec2, a: float, r: float) -> float {
+        let c = cos(r)
+        let sn = sin(r)
+        let p = vec2(q.x * c + q.y * sn, 0.0 - q.x * sn + q.y * c)
+        let t = a * 0.1
+        let inb = step(abs(p.x), a) * step(abs(p.y), a)
+        let v = min(abs(abs(p.x) - a * 0.42), abs(abs(p.y) - a * 0.42))
+        return (1.0 - smoothstep(t, t + self.fwidth(p.x) * 1.2, v)) * inb
+    }
+    gl_backdrop: fn() -> vec4 {
+        let p = self.text_plane()
+        let s = self.k_text.x
+        let w = self.k_misc.z
+        let lp = self.beat - 8.0 * floor(self.beat / 8.0)
+        let spinning = step(0.001, lp) * step(lp, 4.3)
+        let u = clamp(lp / 3.6, 0.0, 1.0)
+        let ang = u * u * u * (u * (u * 6.0 - 15.0) + 10.0) * 6.2831853
+        let tick = floor(self.beat * 8.0)
+        let amt = clamp(self.p_c.y, 0.0, 1.0)
+        let mut white = 0.0
+        let mut red = 0.0
+        for i in 0..12 {
+            let fi = float(i)
+            let a0 = fi / 12.0 * 6.2831853 + ang * 0.35
+            // The orbit hugs the line but stays inside the frame.
+            let fh = self.k_share.x
+            let fw = fh * self.k_view.x / max(self.k_view.y, 1.0)
+            let rad = min(w * (0.56 + 0.12 * self.hash1(fi * 3.3)), fw * (0.4 + 0.06 * self.hash1(fi * 3.3)))
+            let c = vec2(cos(a0) * rad, sin(a0) * min(rad * 0.85, fh * (0.36 + 0.06 * self.hash1(fi * 4.1))))
+            let on = step(self.hash1(fi * 1.9 + tick * 0.71), (0.08 + 0.45 * spinning) * (0.3 + 1.4 * amt))
+            let kind = self.hash1(fi * 5.1 + floor(self.beat * 2.0) * 0.3)
+            let sz = s * (0.26 + 0.14 * self.hash1(fi * 2.2))
+            let q = p - c
+            let mark = self.hashmark(q, sz, floor(tick * 0.5 + fi) * 0.7853982)
+            let px = self.fwidth(p.x) * 1.2
+            let dash = (1.0 - smoothstep(s * 0.02, s * 0.02 + px, abs(q.y))) * (1.0 - smoothstep(sz * 2.6, sz * 2.6 + px, abs(q.x)))
+            let shape = if kind < 0.55 { mark } else { dash }
+            if kind > 0.85 { red = max(red, shape * on) } else { white = max(white, shape * on) }
+        }
+        let n = self.neg()
+        let bg = self.col_bg.xyz.mix(vec3(0.92, 0.92, 0.92), n)
+        let rgb = bg.mix(self.col_a.xyz.mix(self.col_bg.xyz, n), white * 0.85) .mix(self.col_c.xyz, red)
+        return vec4(rgb, 1.0)
+    }
+    // The same below full BEAT: the marks on their own clocks.
+    gl_backdrop_b: fn() -> vec4 {
+        let p = self.text_plane()
+        let s = self.k_text.x
+        let w = self.k_misc.z
+        let lp = self.beat - 8.0 * floor(self.beat / 8.0)
+        let spinning = step(0.001, lp) * step(lp, 4.3)
+        let u = clamp(lp / 3.6, 0.0, 1.0)
+        let ang = u * u * u * (u * (u * 6.0 - 15.0) + 10.0) * 6.2831853
+        let amt = clamp(self.p_c.y, 0.0, 1.0)
+        // With less BEAT each mark blinks, turns and changes on its own
+        // clock (offset up to a quarter beat), not all together on the grid.
+        let fr = 1.0 - self.beat_amt()
+        let mut white = 0.0
+        let mut red = 0.0
+        for i in 0..12 {
+            let fi = float(i)
+            let tk = floor(self.beat * 8.0 + fr * 2.0 * self.hash1(fi * 6.7 + 0.4))
+            let a0 = fi / 12.0 * 6.2831853 + ang * 0.35
+            // The orbit hugs the line but stays inside the frame.
+            let fh = self.k_share.x
+            let fw = fh * self.k_view.x / max(self.k_view.y, 1.0)
+            let rad = min(w * (0.56 + 0.12 * self.hash1(fi * 3.3)), fw * (0.4 + 0.06 * self.hash1(fi * 3.3)))
+            let c = vec2(cos(a0) * rad, sin(a0) * min(rad * 0.85, fh * (0.36 + 0.06 * self.hash1(fi * 4.1))))
+            let on = step(self.hash1(fi * 1.9 + tk * 0.71), (0.08 + 0.45 * spinning) * (0.3 + 1.4 * amt))
+            let kind = self.hash1(fi * 5.1 + floor(self.beat * 2.0 + fr * self.hash1(fi * 8.3 + 0.2)) * 0.3)
+            let sz = s * (0.26 + 0.14 * self.hash1(fi * 2.2))
+            let q = p - c
+            let mark = self.hashmark(q, sz, floor(tk * 0.5 + fi) * 0.7853982)
+            let px = self.fwidth(p.x) * 1.2
+            let dash = (1.0 - smoothstep(s * 0.02, s * 0.02 + px, abs(q.y))) * (1.0 - smoothstep(sz * 2.6, sz * 2.6 + px, abs(q.x)))
+            let shape = if kind < 0.55 { mark } else { dash }
+            if kind > 0.85 { red = max(red, shape * on) } else { white = max(white, shape * on) }
+        }
+        let n = self.neg()
+        let bg = self.col_bg.xyz.mix(vec3(0.92, 0.92, 0.92), n)
+        let rgb = bg.mix(self.col_a.xyz.mix(self.col_bg.xyz, n), white * 0.85) .mix(self.col_c.xyz, red)
+        return vec4(rgb, 1.0)
+    }
+    // ---- GLITCH STAMP ----
+    // THE SHEET: a faint dot lattice, the cap line and baseline guides
+    // running across (they flash as letters land), and the red seam.
+    gs_backdrop: fn() -> vec4 {
+        let uv = self.pos
+        let aspect = self.k_view.x / max(self.k_view.y, 1.0)
+        let q = vec2(uv.x * aspect, uv.y) * 22.0
+        let f = fract(q) - 0.5
+        let dots = 1.0 - smoothstep(0.04, 0.08, length(f))
+        let p = self.text_plane()
+        let s = self.k_text.x
+        let px = self.fwidth(p.y) * 1.2
+        let cap = 1.0 - smoothstep(0.0, px, abs(p.y - 0.355 * s))
+        let base = 1.0 - smoothstep(0.0, px, abs(p.y + 0.355 * s))
+        let lp = self.beat - 16.0 * floor(self.beat / 16.0)
+        let cyc = floor(lp / 4.0)
+        let ph = lp - cyc * 4.0
+        let len = 1.0 + 1.6 * clamp(self.p.w, 0.0, 1.0)
+        // The swap as the glyphs have it (off the beat with less BEAT).
+        let ba = self.beat_amt()
+        let ks = floor(self.beat / 4.0)
+        let off = fract((ks - 64.0 * floor(ks / 64.0)) * 0.618034 + 0.2) * (1.0 - ba) * (1.0 - step(2.5, cyc))
+        let uu = clamp((ph + off - (4.0 - len)) / len, 0.0, 1.0)
+        let a = uu * uu * uu * (0.35 + 0.65 * uu) * ba + uu * uu * uu * (uu * (uu * 6.0 - 15.0) + 10.0) * (1.0 - ba)
+        let w = self.k_misc.z
+        let seam_x = w * (1.0 - a) - w * 0.5
+        let on = step(0.001, a) * step(a, 0.999)
+        let pxx = self.fwidth(p.x) * 1.5
+        let seam = (1.0 - smoothstep(0.0, pxx, abs(p.x - seam_x))) * (1.0 - smoothstep(0.6 * s, 0.68 * s, abs(p.y))) * on
+        let land = self.pulse * ba * step(lp, 2.6)
+        let fade = 1.0 - smoothstep(0.3, 0.5, abs(uv.x - 0.5))
+        let guide = (cap + base) * (0.1 + 0.25 * land) * fade
+        let rgb = self.col_bg.xyz + self.col_b.xyz * dots * (0.7 * (2.0 * self.sheet())) + vec3(1.0, 1.0, 1.0) * guide + self.col_c.xyz * seam
+        return vec4(rgb, 1.0)
+    }
+    // ---- BOX GLITCH ----
+    // Box space: this world point turned back by the tilt.
+    boxq: fn(w: vec2) -> vec2 {
+        let a = self.k_share.x
+        let c = cos(a)
+        let s = sin(a)
+        return vec2(w.x * c + w.y * s, 0.0 - w.x * s + w.y * c)
+    }
+    // The box's jitter in a glitch (box space), as the letters get it.
+    boxjit: fn(ge: float) -> vec2 {
+        let t8 = floor(self.beat * 8.0)
+        let k = (0.2 + 1.6 * clamp(self.p.y, 0.0, 1.0)) * ge * self.k_text.x
+        return vec2((self.hash1(t8 * 1.7 + 0.2) - 0.5) * 0.09 * k, (self.hash1(t8 * 2.9 + 0.6) - 0.5) * 0.05 * k)
+    }
+    // Band i's own glitch with less BEAT, as the glyphs have it (`bg_own`).
+    bg_own: fn(i: float) -> vec2 {
+        let t = self.beat - 16.0 * fract(i * 0.618034 + 0.31)
+        let k = floor(t / 16.0)
+        let u = (t - k * 16.0) / 0.4
+        let e = sin(3.14159265 * clamp(u, 0.0, 1.0))
+        let r = self.hash1(i * 5.17 + k * 1.31 + 0.7) - 0.5
+        let sg = if r > 0.0 { 1.0 } else { -1.0 }
+        return vec2(e * e * step(u, 1.0), sg * (0.33 + 0.34 * abs(r)))
+    }
+    // The box's state at this beat: (x, height above the bottom edge 0..2hh, hairline width 0..1, glitch).
+    boxstate: fn() -> vec4 {
+        let lp = self.beat - 16.0 * floor(self.beat / 16.0)
+        let hh = self.k_share.y
+        let line = clamp(lp / 0.35, 0.0, 1.0)
+        let o = clamp((lp - 0.2) / 0.55, 0.0, 1.0)
+        let open = if o < 0.5 { 4.0 * o * o * o } else { 1.0 - pow(2.0 - 2.0 * o, 3.0) * 0.5 }
+        let f = clamp((lp - 14.6) / 1.2, 0.0, 1.0)
+        let fold = if f < 0.5 { 4.0 * f * f * f } else { 1.0 - pow(2.0 - 2.0 * f, 3.0) * 0.5 }
+        let c = floor(lp / 4.0)
+        let p = lp - c * 4.0
+        let ge = (step(1.5, p) * step(p, 1.76) + step(12.0, lp) * step(2.5, p) * step(p, 2.76)) * step(0.5, c + step(2.0, p))
+        return vec4(0.0, 2.0 * hh * open * (1.0 - fold), max(line, step(1.0, lp)), ge)
+    }
+    // THE BOX: white, tilted, its bottom edge a red hairline; in a glitch
+    // its six slices jump sideways and one smears into a long bar.
+    bg_backdrop: fn() -> vec4 {
+        let s = self.k_text.x
+        let w = self.text_plane()
+        let st = self.boxstate()
+        let q = self.boxq(w) - self.boxjit(st.w)
+        let hh = self.k_share.y
+        let hw = self.k_misc.z * 0.5 + s * 0.22
+        let yrel = q.y + hh
+        let band = clamp(floor(yrel / (2.0 * hh) * 6.0), 0.0, 5.0)
+        let tick = floor(self.beat * 4.0)
+        let r = self.hash1(band * 3.17 + tick * 0.71 + 0.3) - 0.5
+        let jump = r * step(0.33, abs(r)) * st.w * s * 0.7 * (0.2 + 1.6 * clamp(self.p.y, 0.0, 1.0))
+        let qx = q.x - jump
+        let pxw = self.fwidth(q.x) * 1.2
+        let inside_x = 1.0 - smoothstep(hw - pxw, hw, abs(qx))
+        let inside_y = smoothstep(0.0 - pxw, 0.0, yrel) * (1.0 - smoothstep(st.y - pxw, st.y, yrel))
+        let box = inside_x * inside_y
+        // The hairline under the box, drawn out from the centre.
+        let lw = hw * st.z + s * 0.25 * st.z
+        let hair = (1.0 - smoothstep(s * 0.012, s * 0.012 + pxw, abs(yrel + s * 0.03))) * (1.0 - smoothstep(lw - pxw, lw, abs(q.x)))
+        // A smear bar: one slice stretched across the frame in a glitch.
+        let smear_band = floor(self.hash1(tick * 2.1 + 0.4) * 6.0)
+        let bf = fract(yrel / (2.0 * hh) * 6.0)
+        let smear = st.w * step(abs(band - smear_band), 0.5) * step(0.35, bf) * step(bf, 0.6) * inside_y * (1.0 - smoothstep(hw * 1.6, hw * 2.4, abs(qx))) * step(hw, abs(qx)) * 0.9
+        // A thin outline frame set off below and right of the box, the
+        // print's shadow; it lags the glitch.
+        let off = vec2(s * 0.09, 0.0 - s * 0.09)
+        let qo = vec2(q.x - off.x, yrel - off.y)
+        let ow = s * 0.012
+        let edge_x = abs(abs(qo.x) - hw)
+        let edge_y = min(abs(qo.y), abs(qo.y - st.y))
+        let in_x = step(abs(qo.x), hw + ow)
+        let in_y = step(0.0 - ow, qo.y) * step(qo.y, st.y + ow)
+        let frame = max((1.0 - smoothstep(ow, ow + pxw, edge_x)) * in_y, (1.0 - smoothstep(ow, ow + pxw, edge_y)) * in_x) * step(0.001, st.y) * 0.55
+        let rgb = self.col_bg.xyz.mix(self.col_a.xyz, max(max(box, smear), frame * (1.0 - box))) + self.col_c.xyz * hair * (1.0 - box)
+        return vec4(rgb, 1.0)
+    }
+    // The same below full BEAT (a separate copy, so the full-BEAT box
+    // keeps its exact hash rounding).
+    bg_backdrop_b: fn() -> vec4 {
+        let s = self.k_text.x
+        let w = self.text_plane()
+        let st = self.boxstate()
+        // BEAT: the burst (jitter, jumps, smear) as strong as BEAT; each
+        // band's own slide in its place below it.
+        let ba = self.beat_amt()
+        let q = self.boxq(w) - self.boxjit(st.w * ba)
+        let hh = self.k_share.y
+        let hw = self.k_misc.z * 0.5 + s * 0.22
+        let yrel = q.y + hh
+        let band = clamp(floor(yrel / (2.0 * hh) * 6.0), 0.0, 5.0)
+        let tick = floor(self.beat * 4.0)
+        let r = self.hash1(band * 3.17 + tick * 0.71 + 0.3) - 0.5
+        let ow = self.bg_own(band)
+        let jump = r * step(0.33, abs(r)) * st.w * ba * s * 0.7 * (0.2 + 1.6 * clamp(self.p.y, 0.0, 1.0)) + ow.x * ow.y * (1.0 - ba) * s * 0.7 * (0.2 + 1.6 * clamp(self.p.y, 0.0, 1.0))
+        let qx = q.x - jump
+        let pxw = self.fwidth(q.x) * 1.2
+        let inside_x = 1.0 - smoothstep(hw - pxw, hw, abs(qx))
+        let inside_y = smoothstep(0.0 - pxw, 0.0, yrel) * (1.0 - smoothstep(st.y - pxw, st.y, yrel))
+        let box = inside_x * inside_y
+        // The hairline under the box, drawn out from the centre.
+        let lw = hw * st.z + s * 0.25 * st.z
+        let hair = (1.0 - smoothstep(s * 0.012, s * 0.012 + pxw, abs(yrel + s * 0.03))) * (1.0 - smoothstep(lw - pxw, lw, abs(q.x)))
+        // A smear bar: one slice stretched across the frame in a glitch.
+        let smear_band = floor(self.hash1(tick * 2.1 + 0.4) * 6.0)
+        let bf = fract(yrel / (2.0 * hh) * 6.0)
+        let smear = st.w * ba * step(abs(band - smear_band), 0.5) * step(0.35, bf) * step(bf, 0.6) * inside_y * (1.0 - smoothstep(hw * 1.6, hw * 2.4, abs(qx))) * step(hw, abs(qx)) * 0.9
+        // A thin outline frame set off below and right of the box, the
+        // print's shadow; it lags the glitch.
+        let off = vec2(s * 0.09, 0.0 - s * 0.09)
+        let qo = vec2(q.x - off.x, yrel - off.y)
+        let ow = s * 0.012
+        let edge_x = abs(abs(qo.x) - hw)
+        let edge_y = min(abs(qo.y), abs(qo.y - st.y))
+        let in_x = step(abs(qo.x), hw + ow)
+        let in_y = step(0.0 - ow, qo.y) * step(qo.y, st.y + ow)
+        let frame = max((1.0 - smoothstep(ow, ow + pxw, edge_x)) * in_y, (1.0 - smoothstep(ow, ow + pxw, edge_y)) * in_x) * step(0.001, st.y) * 0.55
+        let rgb = self.col_bg.xyz.mix(self.col_a.xyz, max(max(box, smear), frame * (1.0 - box))) + self.col_c.xyz * hair * (1.0 - box)
+        return vec4(rgb, 1.0)
+    }
+    // ---- DECODE FLICKER ----
+    // The band's centre x and whether it is on, as the kernel has it.
+    bandv: fn() -> vec2 {
+        let w = self.k_misc.z
+        let bw = w * (0.16 + 0.44 * clamp(self.p_b.w, 0.0, 1.0)) + self.k_text.x * 0.4
+        let c = floor(self.beat / 4.0)
+        let p = self.beat - c * 4.0
+        let dir = 1.0 - 2.0 * (c - 2.0 * floor(c / 2.0))
+        let off = fract((c - 64.0 * floor(c / 64.0)) * 0.618034 + 0.2) * (1.0 - self.beat_amt())
+        let u = clamp((p + off - 1.2) / 2.8, 0.0, 1.0)
+        let e = u * u * (3.0 - 2.0 * u)
+        let span = w * 0.5 + bw * 1.2
+        return vec2(dir * (span - 2.0 * span * e), step(0.001, u) * step(u, 0.999))
+    }
+    // The block under world point p: (layer it shows 0..4, flipped, in band, red tear).
+    block: fn(p: vec2) -> vec4 {
+        let s = self.k_text.x
+        let w = self.k_misc.z
+        let h = self.k_misc.w
+        let bw = w * (0.16 + 0.44 * clamp(self.p_b.w, 0.0, 1.0)) + s * 0.4
+        let b = self.bandv()
+        let cw = s * 0.3
+        let rh = (h + s * 0.2) / 3.0
+        let bx = floor((p.x + w * 0.5 + s * 2.0) / cw)
+        let by = floor((p.y + h * 0.5 + s * 0.1) / rh)
+        let cx = (bx + 0.5) * cw - w * 0.5 - s * 2.0
+        let inb = (1.0 - smoothstep(bw * 0.45, bw, abs(cx - b.x))) * b.y * step(0.0, by) * step(by, 2.0) * step(abs(cx), w * 0.5 + s * 0.35)
+        let tick = floor(self.beat * 8.0)
+        let h1 = self.hash1(bx * 7.13 + by * 3.71 + tick * 1.37)
+        let h2 = self.hash1(bx * 2.31 + by * 9.17 + tick * 0.53 + 4.0)
+        let h3 = self.hash1(bx * 5.77 + by * 1.93 + tick * 2.11 + 9.0)
+        let dens = 0.25 + 0.55 * clamp(self.p_b.z, 0.0, 1.0)
+        let broken = step(h1, inb * dens * 1.6) * step(0.001, inb)
+        let layer = broken * (1.0 + floor(h2 * 3.999))
+        let flip = broken * step(0.72, h3)
+        let tear = step(h3, inb * 0.8) * step(0.001, inb)
+        return vec4(layer, flip, inb, tear)
+    }
+    // Flipped blocks in white; the two rules with the band's red tick.
+    df_backdrop: fn() -> vec4 {
+        let p = self.text_plane()
+        let s = self.k_text.x
+        let w = self.k_misc.z
+        let h = self.k_misc.w
+        let k = self.block(p)
+        let px = self.fwidth(p.y) * 1.2
+        let ry = h * 0.5 + s * 0.22
+        let span = 1.0 - smoothstep(w * 0.5 + s * 0.15, w * 0.5 + s * 0.15 + px, abs(p.x))
+        let rules = (1.0 - smoothstep(s * 0.006, s * 0.006 + px, abs(abs(p.y) - ry))) * span
+        let b = self.bandv()
+        let tick = (1.0 - smoothstep(s * 0.03, s * 0.03 + px, abs(p.x - b.x))) * (1.0 - smoothstep(s * 0.0, s * 0.1, abs(abs(p.y) - ry))) * b.y
+        let rgb = self.col_bg.xyz.mix(self.col_a.xyz, k.y) + self.col_b.xyz * rules * (1.0 - tick) + self.col_c.xyz * tick
+        return vec4(rgb, 1.0)
+    }
+    // ---- GRID SHUFFLE ----
+    // The word's ink at q (text heights from its centre, y up).
+    word_ink: fn(q: vec2) -> float {
+        let size = self.k_text.x
+        let view_h = 2.0 * size
+        let view_w = 8.0 * size
+        let wd = max(self.k_misc.z, 0.001)
+        let ht = max(self.k_misc.w, 0.001)
+        let k = min(0.94 * view_w / wd, 0.8 * view_h / ht)
+        let pu = vec2(0.5 + q.x * ht * k / view_w, 0.5 - q.y * ht * k / view_h)
+        let inside = step(0.0, pu.x) * step(pu.x, 1.0) * step(0.0, pu.y) * step(pu.y, 1.0)
+        return self.pic_tex.sample_lod(clamp(pu, vec2(0.0, 0.0), vec2(1.0, 1.0)), 0.0).x * inside
+    }
+    ease_io: fn(x: float) -> float {
+        let u = clamp(x, 0.0, 1.0)
+        return u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
+    }
+    // The slot (-1..1) of row r after shuffle m of phrase ph.
+    slot: fn(r: float, m: float, ph: float) -> float {
+        let h = fract(sin(r * 12.9898 + m * 78.233 + ph * 37.719) * 43758.5453)
+        return floor(h * 5.0) * 0.5 - 1.0
+    }
+    // BURST at u beats: out of the dash (flat, wide, red) past full size,
+    // then settling: (x scale, y scale, red).
+    burst_at: fn(u: float) -> vec3 {
+        let burst = 0.4 + 1.2 * clamp(self.p_d.x, 0.0, 1.0)
+        let a = clamp(u / 0.5, 0.0, 1.0)
+        let ea = 1.0 - (1.0 - a) * (1.0 - a)
+        let s = clamp((u - 0.5) / 1.3, 0.0, 1.0)
+        let es = 1.0 - (1.0 - s) * (1.0 - s) * (1.0 - s)
+        let sx = mix(mix(1.45, 1.0 + 0.95 * burst, ea), 1.0, es)
+        let sy = mix(mix(0.1, 1.0 + 0.55 * burst, ea), 1.0, es)
+        return vec3(sx, sy, 1.0 - clamp(u / 0.3, 0.0, 1.0))
+    }
+    // Row r's state at beat b (sb beats since the text arrived): (x scale,
+    // y scale, slide -1..1, red).
+    row_state: fn(r: float, rc: float, b: float, sb: float) -> vec4 {
+        let ph = floor(b / 16.0)
+        let t = b - ph * 16.0
+        let u = t - abs(r - rc) * 0.11
+        let bs = self.burst_at(u)
+        let mut sx = bs.x
+        let mut sy = bs.y
+        // STRETCH: wide and back, a little flatter.
+        let st = clamp((u - 2.1) / 0.8, 0.0, 1.0)
+        let sd = clamp((u - 2.9) / 0.9, 0.0, 1.0)
+        let env = self.ease_io(st) * (1.0 - self.ease_io(sd))
+        sx = sx * (1.0 + 0.7 * env)
+        sy = sy * (1.0 - 0.12 * env)
+        // SHUFFLE: a new slot every second beat from beat 4, gliding home
+        // from beat 12. With less BEAT each row slides up to a beat later,
+        // at its own moment, so the rows don't set off together.
+        let us = u - (1.0 - self.beat_amt()) * fract(r * 0.618034 + 0.37)
+        let mut slide = 0.0
+        if us > 4.0 {
+            let m = min(floor((us - 4.0) / 2.0), 4.0)
+            let lt = us - 4.0 - m * 2.0
+            let mv = self.ease_io(lt / 1.35)
+            let from = self.slot(r, m - 1.0, ph) * step(0.5, m)
+            let to = self.slot(r, m, ph) * (1.0 - step(3.5, m))
+            slide = mix(from, to, mv)
+        }
+        // FLATTEN: back into the dash for the next burst.
+        let f = clamp((u - 14.5) / 0.75, 0.0, 1.0)
+        let ef = f * f * f
+        sx = mix(sx, 1.45, ef)
+        sy = mix(sy, 0.1, ef)
+        let mut red = max(ef * ef, bs.z)
+        // A NEW TEXT bursts out of the dash where the rows stand (not
+        // during the phrase's own burst).
+        let ua = sb - abs(r - rc) * 0.08
+        let on = (1.0 - step(1.8, ua)) * step(2.2, t) * step(-0.6, ua)
+        let ba = self.burst_at(ua)
+        sx = mix(sx, sx * ba.x, on)
+        sy = mix(sy, sy * ba.y, on)
+        red = max(red, ba.z * on)
+        return vec4(sx, sy, slide, red)
+    }
+    sh_backdrop: fn() -> vec4 {
+        let res = self.k_view.xy
+        let aspect = res.x / max(res.y, 1.0)
+        let p = vec2(self.pos.x * aspect, self.pos.y)
+        let wd = max(self.k_misc.z, 0.001)
+        let ht = max(self.k_misc.w, 0.001)
+        let a = wd / ht
+        // ROWS: the word's height h (frame heights) from the width it may
+        // take, the row count from that, odd so one row is the middle.
+        let burst = 0.4 + 1.2 * clamp(self.p_d.x, 0.0, 1.0)
+        let pkx = 1.0 + 0.95 * burst
+        let hw = 0.94 * aspect / pkx / a
+        let rows0 = clamp(floor(0.7 / hw), 5.0, 13.0)
+        let rows = rows0 - (rows0 - 2.0 * floor(rows0 / 2.0)) + 1.0
+        let pitch = 1.0 / rows
+        let h = min(hw, 0.46 * pitch)
+        let w = h * a
+        let reach = min(1.2 * w * knob(self.p_c.z), 0.47 * aspect - 0.5 * w)
+        // THE GRID: cells about a row wide in tens, half a row tall; the
+        // delay runs in diagonal waves across them.
+        let cols = floor(aspect * (6.0 + 8.0 * clamp(self.p_c.w, 0.0, 1.0)) + 0.5)
+        let cw = aspect / cols
+        let cx = floor(p.x / cw)
+        let cy = floor(p.y / (pitch * 0.5))
+        let d = (cx + cy) / 7.0
+        let tri = 1.0 - abs(2.0 * fract(d) - 1.0)
+        let lag = tri * 0.75 * knob(self.p.z)
+        // THE ROW under the pixel at its late moment.
+        let r = floor(p.y / pitch)
+        let rc = (rows - 1.0) * 0.5
+        let sb = (self.time - self.k_view.z) * self.bpm / 60.0 - lag
+        let stt = self.row_state(r, rc, self.beat - lag, sb)
+        let yc = (r + 0.5) * pitch
+        let xs = 0.5 * aspect + stt.z * max(reach, 0.0)
+        let q = vec2((p.x - xs) / (h * stt.x), (yc - p.y) / (h * stt.y))
+        let ink = self.word_ink(q)
+        let tone = self.col_a.xyz.mix(self.col_c.xyz, clamp(stt.w, 0.0, 1.0))
+        // THE GHOST: the same row a moment later in grey, behind; it only
+        // parts from the word while the row moves.
+        let gl = 0.2 * knob(self.p.z)
+        let stg = self.row_state(r, rc, self.beat - lag - gl, sb - gl)
+        let xg = 0.5 * aspect + stg.z * max(reach, 0.0)
+        let qg = vec2((p.x - xg) / (h * stg.x), (yc - p.y) / (h * stg.y))
+        let ghost = self.word_ink(qg) * 0.32
+        let under = self.col_bg.xyz.mix(self.col_a.xyz, ghost)
+        return vec4(under.mix(tone, ink), 1.0)
+    }
+    // ---- SWAP WALL ----
+    // Slot s's ink at the tile point c (tile widths / row heights from the
+    // cell's centre, y down); hv, wv: the tile's size in the picture.
+    sw_slot_ink: fn(s: float, c: vec2, hv: float, wv: float) -> float {
+        let uv = vec2(0.5 + c.x * wv, (s + 0.5) / 20.0 + c.y * hv)
+        return self.pic_tex.sample_lod(uv, 0.0).x
+    }
+    // A row's ink: solid, or (ol 1) only its outline, a stroke 2r wide
+    // round every edge (r in tile units), open where the row cuts a letter.
+    sw_row_ink: fn(s: float, q: vec2, hv: float, wv: float, ol: float, r: vec2) -> float {
+        let c = self.sw_slot_ink(s, q, hv, wv)
+        if ol < 0.5 {
+            return c
+        }
+        let mut mx = c
+        let mut mn = c
+        for i in 0..8 {
+            let a = float(i) * 0.7853982
+            let qq = vec2(q.x + cos(a) * r.x, clamp(q.y + sin(a) * r.y, -0.497, 0.497))
+            let v = self.sw_slot_ink(s, qq, hv, wv)
+            mx = max(mx, v)
+            mn = min(mn, v)
+        }
+        return clamp((mx - mn) * 1.15, 0.0, 1.0)
+    }
+    sw_backdrop: fn() -> vec4 {
+        let res = self.k_view.xy
+        let asp = res.x / max(res.y, 1.0)
+        let px = 1.0 / max(res.y, 1.0)
+        // Frame heights from the centre, y down.
+        let p = vec2((self.pos.x - 0.5) * asp, self.pos.y - 0.5)
+        let wd = max(self.k_misc.z, 0.001)
+        let ht = max(self.k_misc.w, 0.001)
+        let words = max(self.k_text.w, 1.0)
+        // THE TILE, as the glyphs have it: its proportion.
+        let rh = ht / 0.84
+        let at = (wd / words + 0.3 * rh) / rh
+        // THE TILT: the wall turned about eight degrees, its rows rising to
+        // the right. (xr along the rows, yr across them, down.)
+        let ct = cos(0.14)
+        let st = sin(0.14)
+        let xr = p.x * ct - p.y * st
+        let yr = p.x * st + p.y * ct
+        // THE ROWS: groups of one big row and two half rows under it. The
+        // big row's height from the frame's shape, never so big that its
+        // word (tilted) is wider than the frame; a big row through the
+        // middle.
+        let hb = min(clamp(0.30 - 0.05 * asp, 0.17, 0.26), 0.9 * asp / (at * ct + st))
+        let hs = hb * 0.5
+        let gp = hb + 2.0 * hs
+        let k = floor((yr + hb * 0.5) / gp)
+        let loc = yr - k * gp + hb * 0.5
+        let kind = if loc < hb { 0.0 } else { if loc < hb + hs { 1.0 } else { 2.0 } }
+        let rc = k * gp + if kind < 0.5 { 0.0 } else { hb * 0.5 + hs * (kind - 0.5) }
+        let rr = if kind < 0.5 { hb } else { hs }
+        let cy = clamp((yr - rc) / rr, -0.497, 0.497)
+        // Each row's words sit square under the frame's centre (the big
+        // word whole in every big row); the first half row is set off by
+        // half a word.
+        let twf = rr * at
+        let off = 0.0 - rc * st / ct / twf + if kind > 0.5 && kind < 1.5 { 0.5 } else { 0.0 }
+        let u = xr / twf - off
+        let cx = u - floor(u + 0.5)
+        // THE WAVE: the roll in hand (the kernel's clock) sets which way
+        // the rows run: up from the bottom row, down from the top one.
+        let since_raw = (self.time - self.k_view.z) * self.bpm / 60.0
+        let ba = self.beat - since_raw
+        let k0 = ceil((ba + 3.0) / 4.0)
+        let ks = floor(self.beat / 4.0)
+        let mm = ks - k0
+        let up = if ks < k0 - 0.5 { 0.0 } else { 1.0 - (mm - 2.0 * floor(mm / 2.0)) }
+        let ye = 0.5 * ct + 0.5 * asp * st
+        let c = clamp((rc + ye) / (2.0 * ye), 0.0, 1.0)
+        let ord = if up > 0.5 { 1.0 - c } else { c }
+        let span = floor(14.0 * clamp(self.drag(), 0.0, 1.0) + 0.5)
+        let s0 = floor(ord * span + 0.5)
+        // THE ECHOES: a slot or two behind (red), further back (grey).
+        let spl = clamp(self.split(), 0.0, 1.0)
+        let e1 = floor(1.0 + 1.99 * spl)
+        let e2 = e1 + floor(1.0 + 2.99 * spl)
+        let hv = min(1.0 / 20.0, 0.5 / at)
+        let wv = hv * at * 2.0
+        let q = vec2(cx, cy)
+        // The half rows in outline (a stroke about 7 % of their height).
+        let ol = step(0.5, kind)
+        let rad = max(0.036 * hs, 0.75 * px)
+        let rv = vec2(rad / twf, rad / rr)
+        let m0 = self.sw_row_ink(s0, q, hv, wv, ol, rv)
+        let m1 = self.sw_row_ink(s0 + e1, q, hv, wv, ol, rv)
+        let m2 = self.sw_row_ink(s0 + e2, q, hv, wv, ol, rv)
+        let on = smoothstep(0.0, 0.08, spl)
+        let red = max(m1 - m0, 0.0) * on
+        let grey = max(m2 - max(m0, m1), 0.0) * on
+        // THE RULE: a red hairline under every big row.
+        let lw = max(0.0012, 0.5 * px)
+        let rule = 1.0 - smoothstep(lw, lw + px, abs(yr - (k * gp + hb * 0.5)))
+        let base = self.col_bg.xyz.mix(self.col_c.xyz, rule)
+        let rgb = base * (1.0 - min(m0 + red + grey, 1.0)) + self.col_a.xyz * m0 + self.col_c.xyz * red + self.col_b.xyz * grey
+        return vec4(rgb, 1.0)
+    }
+    // ---- POSTER MELT ----
+    // The glide: how far (in posters' pitches, 0..1) the wall has slid in
+    // this four-beat step. It eases out, arrives on the downbeat still
+    // moving, runs a little past and settles back.
+    mp_glide_e: fn(x: float) -> float {
+        let k = pow(clamp(x, 0.0, 1.0), 1.6) - 1.0
+        return 1.0 + 2.0 * k * k * k + k * k
+    }
+    // With less BEAT it trades for a soft in-out glide that settles without
+    // running past.
+    mp_glide: fn(b: float) -> float {
+        let ba = self.beat_amt()
+        let w = (0.8 + 1.6 * clamp(self.p.w, 0.0, 1.0)) * 1.4
+        let a = 0.648 * w
+        let u = b - 4.0 * floor(b / 4.0)
+        if u > 4.0 - a {
+            let x = (u - 4.0 + a) / w
+            return self.mp_glide_e(x) * ba + self.ease_io(x) * (1.0 - ba)
+        }
+        let x = (u + a) / w
+        return (self.mp_glide_e(x) - 1.0) * ba + (self.ease_io(x) - 1.0) * (1.0 - ba)
+    }
+    // The glide as the wall has it: with less BEAT each step's glide runs
+    // up to a beat early, at its own moment (golden-ratio steps), so it
+    // lands off the downbeat; the shift changes while the wall is at rest.
+    mp_slide: fn(b: float) -> float {
+        let w = (0.8 + 1.6 * clamp(self.p.w, 0.0, 1.0)) * 1.4
+        let r0 = w - 0.648 * w
+        let k = floor((b - r0) / 4.0)
+        let sh = fract((k - 64.0 * floor(k / 64.0)) * 0.618034 + 0.2) * (1.0 - self.beat_amt()) * clamp(3.9 - w, 0.0, 1.0)
+        return self.mp_glide(b + sh)
+    }
+    // What the poster shows at its own point l (frame units from its
+    // centre, y down): (white, grey, red).
+    mp_poster: fn(l: vec2, wc: float, hc: float, aa: float) -> vec3 {
+        let uv = vec2(0.5 + l.x / wc, 0.5 + l.y / hc)
+        let inb = step(0.0, uv.x) * step(uv.x, 1.0) * step(0.0, uv.y) * step(uv.y, 1.0)
+        let ink = self.pic_tex.sample(clamp(uv, vec2(0.0, 0.0), vec2(1.0, 1.0))).x * inb
+        let t = 0.0042 * hc
+        let d = sd_box(l, vec2(wc, hc) * 0.5)
+        let box = 1.0 - smoothstep(t * 0.5, t * 0.5 + aa, abs(d))
+        // The rule over the small line, its red arrowhead at the right.
+        let yr = (0.884 - 0.5) * hc
+        let x0 = (0.075 - 0.5) * wc
+        let x1 = (0.925 - 0.5) * wc
+        let ah = 0.016 * hc
+        let rule = (1.0 - smoothstep(t * 0.3, t * 0.3 + aa, abs(l.y - yr))) * step(x0, l.x) * step(l.x, x1 - ah * 1.2)
+        let ax = l.x - (x1 - ah * 1.6)
+        let arrow = (1.0 - smoothstep(0.0, aa, abs(l.y - yr) - (ah * 1.6 - ax) * 0.5)) * step(0.0, ax) * step(ax, ah * 1.6)
+        // Crop marks off the corners.
+        let al = abs(l)
+        let cg = 0.018 * hc
+        let cl = 0.03 * hc
+        let th = (1.0 - smoothstep(t * 0.3, t * 0.3 + aa, abs(al.y - hc * 0.5))) * step(wc * 0.5 + cg, al.x) * step(al.x, wc * 0.5 + cg + cl)
+        let tv = (1.0 - smoothstep(t * 0.3, t * 0.3 + aa, abs(al.x - wc * 0.5))) * step(hc * 0.5 + cg, al.y) * step(al.y, hc * 0.5 + cg + cl)
+        return vec3(max(ink, box), max(rule, max(th, tv)), arrow)
+    }
+    // The wall at frame point q, slid by sx: (white, grey, red).
+    mp_wall: fn(q: vec2, sx: float, wc: float, hc: float, aa: float) -> vec3 {
+        let pxx = wc * 1.12
+        let pyy = hc * 1.13
+        let row = floor((q.y + pyy * 0.5) / pyy)
+        let ly = q.y - row * pyy
+        let xq = q.x + sx * pxx + row * pxx * 0.5
+        let col = floor((xq + pxx * 0.5) / pxx)
+        let lx = xq - col * pxx
+        // The rows above and below the main one sit back in grey.
+        let dim = 1.0 - 0.62 * step(0.5, abs(row))
+        return self.mp_poster(vec2(lx, ly), wc, hc, aa) * dim
+    }
+    // Drop i: centre (frame units, y down), radius, stretch (tall while it
+    // slides). It beads up, swells on a spring, slides down the glass and
+    // dries away, then beads again somewhere else; the phrase lets the
+    // drops in after the print and dries them before its end.
+    mp_drop: fn(i: float, aspect: float, hc: float) -> vec4 {
+        let b = self.beat
+        let life = 4.5 + 3.0 * self.hash1(i * 1.71 + 0.3)
+        let lt = b + self.hash1(i * 2.37 + 0.9) * life
+        let k = floor(lt / life)
+        let t = lt - k * life
+        let u = t / life
+        let s = i * 7.13 + k * 3.71
+        let xs = min(0.5 * aspect * 0.92, hc * 1.7)
+        let x0 = (self.hash1(s + 0.11) * 2.0 - 1.0) * xs
+        let y0 = (self.hash1(s + 0.23) - 0.62) * 0.95
+        let vx = (self.hash1(s + 0.37) - 0.5) * 0.024
+        let vy = 0.006 + 0.022 * self.hash1(s + 0.41)
+        let wob = vec2(sin(t * 1.3 + i * 2.1), cos(t * 1.1 + i * 1.3)) * 0.008
+        let c = vec2(x0 + vx * t, y0 + vy * t + 0.0014 * t * t) + wob
+        let hr = self.hash1(s + 0.53)
+        let big = (0.045 + 0.125 * hr * hr) * hc * knob(self.p_d.y)
+        let rise = spring_step(t, 0.55, 0.42)
+        let grow = 0.45 + 0.55 * smoothstep(0.05, 0.6, u)
+        let fall = 1.0 - smoothstep(0.72, 1.0, u)
+        let ph = b - 16.0 * floor(b / 16.0)
+        let hs = self.hash1(i * 4.31 + 1.7)
+        let env = smoothstep(1.2 + 1.6 * hs, 2.8 + 1.6 * hs, ph) * (1.0 - smoothstep(10.2 + 2.2 * hs, 12.2 + 2.2 * hs, ph))
+        let kick = 1.0 + 0.08 * self.beat_amt() * exp(0.0 - self.phase * 5.0)
+        let sl = 1.0 + 6.0 * (vy + 0.0028 * t)
+        // Fewer drops in a narrow frame, so the liquid is as dense in any shape.
+        let n_on = 8.0 + 6.0 * clamp((aspect - 0.56) / 1.2, 0.0, 1.0)
+        let on = step(i + 0.5, n_on)
+        return vec4(c, big * rise * grow * fall * env * kick * on, sl)
+    }
+    // The type alone at frame point q (for the chrome's edges).
+    mp_ink_at: fn(q: vec2, sx: float, wc: float, hc: float) -> float {
+        let pxx = wc * 1.12
+        let pyy = hc * 1.13
+        let row = floor((q.y + pyy * 0.5) / pyy)
+        let ly = q.y - row * pyy
+        let xq = q.x + sx * pxx + row * pxx * 0.5
+        let col = floor((xq + pxx * 0.5) / pxx)
+        let uv = vec2(0.5 + (xq - col * pxx) / wc, 0.5 + ly / hc)
+        let inb = step(0.0, uv.x) * step(uv.x, 1.0) * step(0.0, uv.y) * step(uv.y, 1.0)
+        let dim = 1.0 - 0.62 * step(0.5, abs(row))
+        return self.pic_tex.sample(clamp(uv, vec2(0.0, 0.0), vec2(1.0, 1.0))).x * inb * dim
+    }
+    mp_backdrop: fn() -> vec4 {
+        let aspect = self.k_view.x / max(self.k_view.y, 1.0)
+        let p = vec2((self.pos.x - 0.5) * aspect, self.pos.y - 0.5)
+        let aa = 1.2 / max(self.k_view.y, 1.0)
+        // The poster: 3:4, as tall as a wide frame allows, as wide as a tall
+        // one allows.
+        let hc = min(0.86, 0.86 * aspect / 0.75)
+        let wc = hc * 0.75
+        // THE LIQUID: twelve drops on the glass, their field (its outline
+        // ruffled by a slow flow), its slope, and the drops' local size.
+        let tq = self.time * 0.5
+        let pn = p + vec2(snoise2(p * 6.0 / hc + vec2(tq, 1.3)), snoise2(p * 6.0 / hc + vec2(4.1, 0.0 - tq))) * 0.01 * hc
+        let mut f = 0.0
+        let mut gf = vec2(0.0, 0.0)
+        let mut cen = vec2(0.0, 0.0)
+        let mut rs = 0.0
+        for i in 0..14 {
+            let d = self.mp_drop(float(i), aspect, hc)
+            let v0 = pn - d.xy
+            let v = vec2(v0.x * d.w, v0.y / d.w)
+            let r2 = d.z * d.z
+            let dd = dot(v, v) + 0.000004
+            let fi = r2 / dd
+            f = f + fi
+            gf = gf - vec2(v.x * d.w, v.y / d.w) * (2.0 * r2 / (dd * dd))
+            cen = cen + v0 * fi
+            rs = rs + d.z * fi
+        }
+        let fw = self.fwidth(f) + 0.0005
+        let wet = smoothstep(1.0 - fw, 1.0 + fw, f)
+        let rw = rs / max(f, 0.0001)
+        let vbar = cen / max(f, 0.0001)
+        // The puddle's height: steep at the rim, flat in the middle.
+        let xh = clamp((f - 1.0) / 1.6, 0.0, 1.0)
+        let hgt = xh * xh * (3.0 - 2.0 * xh)
+        let dh = 6.0 * xh * (1.0 - xh) / 1.6
+        let gh = gf * dh
+        let gn = length(gf) + 0.000001
+        let nin = gf / gn
+        // THE LENS: near the rim the drop shows the type from just outside
+        // it, squeezed into a ring (the letters doubled at the edge); the
+        // middle is magnified a little; the type in it drags behind the
+        // glide.
+        let kg = knob(self.p.y)
+        let ring = (1.0 - xh) * (1.0 - xh)
+        // THE MELT: the type in a drop runs down with it, the more the deeper.
+        let drip = vec2(0.0, 0.0 - 0.55 * kg * rw * hgt)
+        // THE TEAR: as the wall lands on the downbeat the liquid tears for an
+        // instant: the type in it jumps sideways in slices, and a red copy
+        // tears out of register in some of them.
+        // With less BEAT the landing's tear fades and each slice tears
+        // alone instead, softer, once every sixteen beats at its own moment.
+        let ba = self.beat_amt()
+        let ub = self.beat - 4.0 * floor(self.beat / 4.0)
+        let slc = floor((p.y + 0.5) * 22.0)
+        let ot = self.beat - 16.0 * fract(slc * 0.618034 + 0.29)
+        let own = step(ot - 16.0 * floor(ot / 16.0), 0.35)
+        let tear = step(ub, 0.42) * step(0.5, self.beat - 16.0 * floor(self.beat / 16.0)) * ba + own * (1.0 - ba) * 0.6
+        let t8 = floor(self.beat * 8.0)
+        let hj = self.hash1(slc * 3.17 + t8 * 0.71 + 0.3) - 0.5
+        let jump = hj * step(0.18, abs(hj)) * tear * 0.09 * hc * kg * wet
+        let q = p - nin * (0.45 * kg * rw * ring) - vbar * (0.16 * kg * hgt) + drip + vec2(jump, 0.0)
+        let s_now = self.mp_slide(self.beat)
+        // (the lag taken the short way round the wrap as BEAT goes down)
+        let s_lag0 = self.mp_slide(self.beat - 0.4)
+        let s_lag = s_lag0 - floor(s_lag0 - s_now + 0.5) * (1.0 - ba)
+        let s_in = mix(s_now, s_lag, smoothstep(0.0, 0.6, hgt))
+        let dry = self.mp_wall(p, s_now, wc, hc, aa)
+        let seen = self.mp_wall(q, s_in, wc, hc, aa)
+        // THE CHROME: the type in the drop is metal, embossed (its edges lit
+        // from the upper left), the dome reflects a sky band along its top,
+        // a hot spot; the rim a bright line on the lit side and a faint
+        // inner line.
+        let e = 1.6 / max(self.k_view.y, 1.0)
+        let ix = self.mp_ink_at(q + vec2(e, 0.0), s_in, wc, hc) - self.mp_ink_at(q - vec2(e, 0.0), s_in, wc, hc)
+        let iy = self.mp_ink_at(q + vec2(0.0, e), s_in, wc, hc) - self.mp_ink_at(q - vec2(0.0, e), s_in, wc, hc)
+        let emb = clamp(0.0 - (ix * -0.6 + iy * -0.8), -1.0, 1.0)
+        let sl = 0.7 * rw
+        let nrm = normalize(vec3(0.0 - gh.x * sl, 0.0 - gh.y * sl, 1.0))
+        let ld = normalize(vec3(-0.55, -0.65, 0.55))
+        let dif = max(dot(nrm, ld), 0.0)
+        let spec = pow(max(dot(nrm, normalize(ld + vec3(0.0, 0.0, 1.0))), 0.0), 70.0)
+        let sky = smoothstep(0.2, 0.7, 0.0 - nrm.y)
+        let metal = clamp(0.5 + 0.35 * dif + 0.25 * sky + 0.6 * emb, 0.0, 1.0)
+        let edge = clamp(abs(ix) + abs(iy), 0.0, 1.0)
+        let tone = seen.x * mix(metal, 1.0, edge * step(0.0, emb) * 0.8)
+        let haze = self.col_b.xyz * (0.08 * hgt + 0.3 * sky * (1.0 - hgt))
+        let wet_rgb = haze.mix(self.col_a.xyz, clamp(tone, 0.0, 1.0)).mix(self.col_b.xyz, seen.y * (1.0 - seen.x)) + vec3(1.0, 1.0, 1.0) * spec * 0.85
+        let redc = self.mp_ink_at(q - vec2(0.014 * hc * kg, 0.0), s_in, wc, hc) * tear * step(0.4, abs(hj)) * (1.0 - seen.x)
+        let wet_c = wet_rgb.mix(self.col_c.xyz, max(seen.z, redc))
+        let dry_rgb = self.col_bg.xyz.mix(self.col_b.xyz, dry.y).mix(self.col_a.xyz, dry.x).mix(self.col_c.xyz, dry.z)
+        let rim = 1.0 - smoothstep(0.0, fw * 1.4, abs(f - 1.0))
+        let rim2 = 1.0 - smoothstep(0.0, fw * 1.2, abs(f - 1.45))
+        let lit = 0.18 + 0.82 * max(dot(0.0 - nin, normalize(vec2(-0.6, -0.8))), 0.0)
+        // The thick edge of the liquid catches the light (a Fresnel band).
+        let fres = (1.0 - xh) * (1.0 - xh) * (1.0 - xh) * (0.08 + 0.5 * lit) * wet
+        let rgb = dry_rgb.mix(wet_c, wet) + self.col_a.xyz * fres * 0.6 + vec3(1.0, 1.0, 1.0) * (rim * lit * 0.9 + rim2 * 0.18)
+        return vec4(clamp(rgb, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0)), 1.0)
+    }
+    // ---- the hooks ----
+    look: fn() -> vec4 {
+        let fm = floor(clamp(self.p.x, 0.0, 0.9999) * 7.0)
+        // The two later forms are picked first, so the first five keep
+        // the order (and GRID SHUFFLE the fall-through) they compiled
+        // with: their hash-picked details stay as they were.
+        if fm > 4.5 {
+            if fm < 5.5 {
+                // SWAP WALL: each letter stays inside its slot (the row it
+                // rolls through).
+                if abs(self.wpos.y - self.attr.x) > self.attr.y {
+                    discard()
+                }
+                return vec4(1.0, 1.0, 1.0, 1.0)
+            }
+            // POSTER MELT: into the picture, white, cut at the line's slot.
+            if self.wpos.y < self.attr.x { discard() }
+            return vec4(1.0, 1.0, 1.0, 1.0)
+        }
+        if fm < 0.5 {
+            // GLITCH STAMP: the grey word under the stamps (see the glyph fn).
+            if self.attr.w > 1.5 {
+                if self.attr.x < 0.01 { discard() }
+                return vec4(self.col_a.xyz * 0.55, self.attr.x)
+            }
+            // GLITCH STAMP: each copy keeps its own band.
+            let s = self.k_text.x
+            let yl = self.lpos.y + self.attr.y
+            let band = clamp(floor((yl + 0.62 * s) / (1.24 * s) * 9.0), 0.0, 8.0)
+            if self.attr.z > 0.5 {
+                if abs(band - self.attr.x) > 0.5 { discard() }
+            }
+            let rgb = self.col_a.xyz.mix(self.col_c.xyz, step(0.5, self.attr.w))
+            return vec4(rgb, 1.0)
+        }
+        if fm < 1.5 {
+            // BOX GLITCH: the letters clipped to the box (its slices jump
+            // with the letters: the clip moves too).
+            let s = self.k_text.x
+            let st = self.boxstate()
+            let q = self.boxq(self.wpos.xy) - self.boxjit(st.w * self.beat_amt())
+            let hh = self.k_share.y
+            let hw = self.k_misc.z * 0.5 + s * 0.22
+            let yrel = q.y + hh
+            // The grey word at rest (see the glyph fn).
+            if self.attr.w > 1.5 {
+                if yrel >= 0.0 && yrel <= st.y {
+                    if self.attr.y < 0.01 { discard() }
+                    return vec4(self.col_a.xyz * 0.4, 0.6 * self.attr.y)
+                }
+                if self.attr.x < 0.01 { discard() }
+                return vec4(self.col_a.xyz * 0.55, self.attr.x)
+            }
+            if yrel < 0.0 || yrel > st.y { discard() }
+            let yl = self.lpos.y + self.attr.y
+            let band = clamp(floor((yl + hh) / (2.0 * hh) * 6.0), 0.0, 5.0)
+            if self.attr.w < 0.5 {
+                if self.attr.z > 0.5 {
+                    if abs(band - self.attr.x) > 0.5 { discard() }
+                }
+                return vec4(self.col_bg.xyz, 1.0)
+            }
+            if abs(band - self.attr.x) > 0.5 { discard() }
+            return vec4(self.col_c.xyz, 1.0)
+        }
+        if fm < 2.5 {
+            // DECODE FLICKER: each block shows one layer.
+            let k = self.block(self.wpos.xy)
+            let m = self.attr.x
+            if self.attr.y > 0.5 {
+                if k.w < 0.5 { discard() }
+                if k.y > 0.5 { discard() }
+                return vec4(self.col_c.xyz, 1.0)
+            }
+            if abs(k.x - m) > 0.5 { discard() }
+            let ink = self.col_a.xyz.mix(self.col_bg.xyz, k.y)
+            return vec4(ink, 1.0)
+        }
+        if fm < 3.5 {
+            // GLITCHED LINE: each patch keeps one moment.
+            let s = self.k_text.x
+            let lp = self.beat - 8.0 * floor(self.beat / 8.0)
+            let spinning = step(0.001, lp) * step(lp, 4.3)
+            let tick = floor(self.beat * 8.0)
+            // The patch grid, shifted every eighth.
+            let cs = s * 0.55
+            let sh = vec2(self.hash1(tick * 1.7), self.hash1(tick * 2.3 + 0.5)) * cs
+            let cell = floor((self.wpos.xy + sh) / cs)
+            let hh = self.hash1(cell.x * 7.31 + cell.y * 3.17 + tick * 0.93)
+            let pick = floor(hh * 4.999) * spinning
+            let n = self.neg()
+            let ink = self.col_a.xyz.mix(self.col_bg.xyz, n)
+            if abs(pick - self.attr.x) > 0.5 { discard() }
+            if self.attr.y > 0.5 {
+                return vec4(self.col_c.xyz, 1.0)
+            }
+            if self.attr.z > 0.5 {
+                return vec4(self.col_b.xyz.mix(self.col_bg.xyz * 0.5 + vec3(0.6, 0.6, 0.6), n), 1.0)
+            }
+            return vec4(ink, 1.0)
+        }
+        // GRID SHUFFLE: the word, white, into the picture.
+        return vec4(1.0, 1.0, 1.0, 1.0)
+    }
+    backdrop: fn() -> vec4 {
+        let fm = floor(clamp(self.p.x, 0.0, 0.9999) * 7.0)
+        // The later forms first (as in `look`).
+        if fm > 4.5 {
+            if fm < 5.5 {
+                return self.sw_backdrop()
+            }
+            return self.mp_backdrop()
+        }
+        if fm < 0.5 {
+            return self.gs_backdrop()
+        }
+        if fm < 1.5 {
+            if self.beat_amt() < 0.9999 { return self.bg_backdrop_b() }
+            return self.bg_backdrop()
+        }
+        if fm < 2.5 {
+            return self.df_backdrop()
+        }
+        if fm < 3.5 {
+            if self.beat_amt() < 0.9999 { return self.gl_backdrop_b() }
+            return self.gl_backdrop()
+        }
+        return self.sh_backdrop()
+    }
+}

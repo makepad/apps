@@ -1,0 +1,62 @@
+// EMBER MOUNTAIN — a volcano at night across a cooling lava field, in real
+// 3D (the vista kit, scene "volcano"). Seven lava rivers run down the
+// cone, one band of the spectrum each; what glows in a river at a height
+// is what that band played seconds ago, so the music pours out of the
+// crater and flows downhill. Embers are thrown from the crater with the
+// bass of the moment they left it and arc back down cooling; the plume
+// glows from below and forks lightning on the kicks (HDR hairlines).
+//
+// Dials: ERUPT how hard the bass throws the embers and lights the rivers,
+// FLOW how far down the cone the music runs, PLUME the haze; RELIEF the
+// cone's height, EMBERS how many embers fly (600..3000), BOLTS how many
+// bolts can fork in the plume (0..3), LIGHT the whole scene's light,
+// BLOOM the glow round the lava.
+{
+    name: "Ember Mountain"
+    engine: "vista"
+    category: "generative"
+    seed: 41
+
+    scene: "volcano"
+    relief: "1.0 + 1.0 * (p4 - 0.5)"
+    particles: "floor(1800.5 + 2400.0 * (p5 - 0.5))"
+    bolts: "floor(1.5 + 4.0 * (p6 - 0.5))"
+    glow: "1.0 + 1.2 * (p7 - 0.5)"
+
+    beat_pulse: 0.5
+
+    dials: [
+        {name: "ERUPT", bind: "p0", default: 0.5},
+        {name: "FLOW", bind: "p1", default: 0.5},
+        {name: "PLUME", bind: "p2", default: 0.5},
+        {name: "RELIEF", bind: "p4", default: 0.5},
+        {name: "EMBERS", bind: "p5", default: 0.5},
+        {name: "BOLTS", bind: "p6", default: 0.5},
+        {name: "LIGHT", bind: "p7", default: 0.5},
+        {name: "BLOOM", bind: "p8", default: 0.5}
+    ]
+
+    color_bg: #x07040a
+    color_a: #xff4a12
+    color_b: #x5a2a4a
+    color_c: #xffd27a
+
+    // The kit's own post, restated so BLOOM can reach the glow.
+    post: [
+        Glow{strength: "0.5 + 1.0 * (p8 - 0.5)" threshold: 1.0 radius: 0.7}
+        Halation{strength: 0.3 threshold: 0.95}
+        Vignette{amount: 0.35}
+        Grain{amount: 0.03}
+    ]
+
+    // THE LOOK'S LAST WORD LIVES HERE: every pixel the kit draws passes
+    // through this grade (c premultiplied, alpha 0 = additive light; part
+    // = which piece of the scene, see the kit's header). Rewrite it to
+    // re-grade the effect; the scene, its motion and the sound keep working.
+    shader: draw.DrawVjFxVista {
+        fx_color: fn(c: vec4, part: float) -> vec4 {
+            // The beat lifts the light a touch.
+            return vec4(c.xyz * (1.0 + 0.08 * self.time_beat.w), c.w)
+        }
+    }
+}

@@ -1,0 +1,10 @@
+use mod.motion.*
+// Glass slab: thick tinted glass letters with cove edges turn to face the
+// camera over a dark wall of drifting light bars that bend through them.
+Motion{
+    label: "Glass slab (3D)"
+    duration: 4.0
+    layers: [
+        Text3D{preset: @glass_slab text: "CLEAR" font: Font{family: "Inter" weight: 900} fit: 0.6}
+    ]
+}

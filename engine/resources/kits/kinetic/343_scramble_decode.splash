@@ -1,0 +1,74 @@
+// SCRAMBLE DECODE — the line arrives as garbage and decodes: every letter
+// starts as a junk symbol that changes eight times a beat, then the
+// letters settle one after another, left to right, flickering between junk
+// and the real letter before they lock. Junk glows hot in col_a, settled
+// letters are col_c; a new line scrambles again the moment it arrives and
+// is readable two beats later.
+// Round 2: only the junk and a letter's lock flash bloom (the settled
+// line stays crisp: cool white, lit, a faint scanline); the junk's
+// brightness chatters with the hats; a dim terminal glow sits behind.
+// Dials: JITTER (how far junk hops), POP (how hard a letter lands), GLOW,
+// SPREAD (the letters drawn together or apart), TINT (the settled
+// letters from warm white through cool white to the junk's cyan), HALO
+// (the terminal glow behind the line), SCANLINES (the terminal's lines
+// across the letters and the glow behind them: clean to ten times as
+// deep).
+Kinetic{
+    name: "Scramble Decode"
+    text: "Signal incoming"  case: @upper  font: @bold
+    size: 1.0  depth: 0.12
+    alphabet: "#%&*+=?!<>/[]{}$@0123456789"
+    camera: {fov: 30}
+    colors: {bg: #x02080b a: #x2ff2ff b: #x0b3a44 c: #xffffff}
+    dials: {jitter: 0.5 pop: 0.5 glow: 0.5 spread: 0.5 tint: 0.5 halo: 0.5 scanlines: 0.5}
+    post: [Glow{threshold: 0.95 strength: 0.65}]
+    glyph: fn(g, o) {
+        // Beats since the line arrived; each letter settles at its place
+        // in the line, the last one two beats in.
+        let since = max(time - text_at, 0.0) * bpm / 60.0
+        let settle = 2.0 * (0.25 + 0.75 * g.t)
+        let tick = floor(time * bpm / 60.0 * 8.0)
+        // Junk until it settles, flickering with the real letter in the
+        // last quarter beat before.
+        let flicker = step(settle - 0.25, since) * step(0.5, fract(tick * 0.5))
+        let junk = (1.0 - step(settle, since)) * (1.0 - flicker)
+        if junk > 0.5 { o.shape = junk(g.index, tick, alpha0, alphas) }
+        let jit = size * 0.12 * knob(jitter) * junk
+        o.pos.x = o.pos.x * (1.0 + (spread - 0.5) * 0.16) + (hash1(g.index * 3.1 + tick * 0.37) - 0.5) * jit
+        o.pos.y = o.pos.y + (hash1(g.index * 7.7 + tick * 0.53 + 1.3) - 0.5) * jit
+        let pop = step(settle, since) * exp(0.0 - (since - settle) * 5.0) * knob(pop)
+        o.pos.z = o.pos.z + pop * size * 0.25
+        o.scale = vec3((1.0 - 0.1 * junk) * (1.0 + pop * 0.15))
+        o.attr = vec4(junk, pop, 0.0, 0.0)
+    }
+    look: fn() -> vec4 {
+        let nn = self.n()
+        let key = max(dot(nn, vec3(0.3, 0.5, 0.8)), 0.0)
+        let spec = pow(max(dot(nn, normalize(vec3(0.3, 0.5, 0.8) + self.vd())), 0.0), 40.0)
+        let junk = self.attr.x
+        // SCANLINES: the depth of every scanline, none to ten times (the
+        // stock lines verbatim at rest, the dial's own off rest).
+        let sk = (self.scanlines() * 2.0) * (1.0 + (self.scanlines() - 0.5) * 8.0)
+        let son = step(0.0001, abs(self.scanlines() - 0.5))
+        let sw = sin(self.wpos.y * 40.0 + fract(self.time) * 6.2831853 * 4.0)
+        let scan = (0.8 + 0.2 * sin(self.wpos.y * 40.0 + fract(self.time) * 6.2831853 * 4.0)).mix(1.0 - min(0.2 * sk, 0.5) * (1.0 - sw), son)
+        let chatter = 1.0 + 0.35 * clamp(self.audio_hit.z, 0.0, 1.0)
+        let hot = self.col_a.xyz * scan * (1.0 + 0.8 * self.p.z) * chatter
+        let ly = clamp(self.luv.y, 0.0, 1.0)
+        let fine = (0.97 + 0.03 * sin(self.wpos.y * 90.0)).mix(1.0 - 0.03 * sk * (1.0 - sin(self.wpos.y * 90.0)), son)
+        let calm = vec3(0.86, 0.95, 0.97).mix(self.col_a.xyz, (self.p_b.x - 0.5) * 1.2).mix(self.col_c.xyz, ly * 0.6) * (0.8 + 0.22 * key) * fine + vec3(1.0, 1.0, 1.0) * spec * 0.12
+        let lock = self.col_c.xyz * 1.4 * clamp(self.attr.y, 0.0, 1.0)
+        let wall = self.col_b.xyz * (0.7 + 0.5 * key) + self.col_a.xyz * junk * 0.3
+        if self.face > 1.5 { return vec4(wall, 1.0) }
+        return vec4(calm.mix(hot, junk) + lock * (1.0 - junk), 1.0)
+    }
+    backdrop: fn() -> vec4 {
+        let uv = self.pos
+        let aspect = self.k_view.x / max(self.k_view.y, 1.0)
+        let q = vec2((uv.x - 0.5) * aspect, uv.y - 0.5)
+        let glow = exp(0.0 - dot(q, q) * 2.5)
+        let sk = (self.scanlines() * 2.0) * (1.0 + (self.scanlines() - 0.5) * 8.0)
+        let line = (0.96 + 0.04 * sin(uv.y * self.k_view.y * 1.5)).mix(1.0 - 0.04 * sk * (1.0 - sin(uv.y * self.k_view.y * 1.5)), step(0.0001, abs(self.scanlines() - 0.5)))
+        return vec4((self.col_bg.xyz + self.col_b.xyz * glow * (0.35 * (knob(self.p_b.y) * knob(self.p_b.y)))) * line, 1.0)
+    }
+}

@@ -1,0 +1,23 @@
+// SWIRL GLOBE — the console's TEXT field tiled twelve by twelve over a
+// turning globe, every row of words pushed sideways by the sine of its
+// latitude so the print twists into a swirl, the rows rolling up the
+// globe without end and the far side sinking into deep blue.
+//
+// Drawn by the kinetic kit `383_swirl_globe` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "Swirl Globe"
+    engine: "kinetic"
+    kit: "383_swirl_globe"
+    category: "generative"
+    seed: 50
+    text_source: "input"
+    text: "SWIRL"
+    case: "upper"
+    loop_secs: 2.8571429
+    color_bg: #x000514
+    color_a: #x0010c8
+    color_b: #x3e64ff
+    color_c: #xffffff
+}

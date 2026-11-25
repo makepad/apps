@@ -1,0 +1,185 @@
+// Ported from https://github.com/gl-transitions/gl-transitions (transitions/StereoViewer.glsl) by Ted Schundler, BSD 2 Clause licence.
+// Original notice, kept as written: "Author: Ted Schundler", "License: BSD 2 Clause", "Free for use and modification by anyone with credit", and the copyright and licence below; the file's own title block: "Stereo Viewer Toy Transition", "Inspired by ViewMaster / Image3D image viewer devices.", "This effect is similar to what you see when you press the device's lever.", "There is a quick zoom in / out to make the transition 'valid' for GLSL.io".
+//
+// STEREO VIEWER — pressing the lever of a View-Master: deck A shrinks
+// into a round-cornered slide, splits into two copies that swing away on
+// pivots far off either side of the frame (screened over each other where
+// they cross), the reel goes dark, and deck B swings in the same way
+// before it grows back to the full frame. ZOOM is the slide's size at the
+// bottom of the zoom (0.5..1 across the knob, resting on the original's
+// 0.88), CORNER its corner radius as a fraction of the frame height
+// (0..0.5, resting on 0.22). PIVOT brings the pivots in from two frame
+// widths off to half a width, so the copies turn more on the spot than
+// they slide away and, toward the top, the reel stays lit through the
+// middle (0 = the original's two widths). It works only while the copies
+// swing and is gone at both ends of the fader. PIVOT reads p2: this
+// shader's stock moves by a channel value as soon as it reads p4..p11 at
+// all, so it carries no more dials.
+//
+// Port notes (the same in every gl-transitions port): GL's uv runs
+// bottom-up and ours top-down, so the hook works on a flipped y and the
+// gl_from / gl_to helpers flip it back when they sample; `progress` is
+// the fader `t`; the from/to textures are deck A and B. The original's
+// mat3 translate / scale / rotate chains are written out as the steps
+// they apply, right to left; its bools are 0/1 floats.
+//
+// The original file's licence, kept as written:
+//
+//   Copyright (c) 2016, Theodore K Schundler
+//   All rights reserved.
+//
+//   Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
+//
+//   1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
+//
+//   2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.
+//
+//   THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+{
+    name: "Stereo Viewer"
+    engine: "transition"
+    dials: [
+        {name: "ZOOM", bind: "p0", default: 0.76},
+        {name: "CORNER", bind: "p1", default: 0.44},
+        {name: "PIVOT", bind: "p2", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        zoom: fn() -> float {
+            return mix(0.5, 1.0, self.user.x)
+        }
+        // in_corner: 1 when p is on the kept side of the rounded corner.
+        in_corner: fn(p: vec2, corner: vec2, radius: vec2) -> float {
+            let axis = vec2(1.0, 1.0) - corner * 2.0
+            let r = max(radius, vec2(0.00001, 0.00001))
+            let q = (p - (corner + axis * radius)) * axis / r
+            let a = (1.0 - step(q.x, 0.0)) * (1.0 - step(q.y, 0.0 - 1.0))
+            let b = (1.0 - step(q.y, 0.0)) * (1.0 - step(q.x, 0.0 - 1.0))
+            let c = 1.0 - step(1.0, dot(q, q))
+            return max(max(a, b), c)
+        }
+        mask: fn(p: vec2, cs: vec2) -> float {
+            return self.in_corner(p, vec2(0.0, 0.0), cs) * self.in_corner(p, vec2(0.0, 1.0), cs)
+                * self.in_corner(p, vec2(1.0, 0.0), cs) * self.in_corner(p, vec2(1.0, 1.0), cs)
+        }
+        screen: fn(a: vec4, b: vec4) -> vec4 {
+            let one = vec4(1.0, 1.0, 1.0, 1.0)
+            return one - (one - a) * (one - b)
+        }
+        unscreen: fn(c: vec4) -> vec4 {
+            let one = vec4(1.0, 1.0, 1.0, 1.0)
+            return one - sqrt(max(one - c, vec4(0.0, 0.0, 0.0, 0.0)))
+        }
+        corners_from: fn(p0: vec2, cs: vec2) -> vec4 {
+            let p = (p0 - vec2(0.5, 0.5)) / self.zoom() + vec2(0.5, 0.5)
+            if self.mask(p, cs) < 0.5 {
+                return vec4(0.0, 0.0, 0.0, 1.0)
+            }
+            return self.unscreen(self.gl_from(p))
+        }
+        corners_to: fn(p0: vec2, cs: vec2) -> vec4 {
+            let p = (p0 - vec2(0.5, 0.5)) / self.zoom() + vec2(0.5, 0.5)
+            if self.mask(p, cs) < 0.5 {
+                return vec4(0.0, 0.0, 0.0, 1.0)
+            }
+            return self.unscreen(self.gl_to(p))
+        }
+        // The zoom steps: shrink by `za` of the way to ZOOM, no unscreen.
+        simple_from: fn(p0: vec2, cs: vec2, za: float) -> vec4 {
+            let p = (p0 - vec2(0.5, 0.5)) / (1.0 - za + self.zoom() * za) + vec2(0.5, 0.5)
+            if self.mask(p, cs) < 0.5 {
+                return vec4(0.0, 0.0, 0.0, 1.0)
+            }
+            return self.gl_from(p)
+        }
+        simple_to: fn(p0: vec2, cs: vec2, za: float) -> vec4 {
+            let p = (p0 - vec2(0.5, 0.5)) / (1.0 - za + self.zoom() * za) + vec2(0.5, 0.5)
+            if self.mask(p, cs) < 0.5 {
+                return vec4(0.0, 0.0, 0.0, 1.0)
+            }
+            return self.gl_to(p)
+        }
+        // The swing: centre, undo the aspect (and optionally the zoom),
+        // slide to a pivot two widths off to one side (`side` -1 or +1),
+        // turn, slide back, redo the aspect, uncentre.
+        swing: fn(p: vec2, angle: float, side: float, unzoom: float) -> vec2 {
+            let r = self.aspect()
+            let z = mix(1.0, self.zoom(), unzoom)
+            let q0 = vec2((p.x - 0.5) / z, (p.y - 0.5) / (z * r))
+            let q1 = vec2(q0.x + 2.0 * side, q0.y)
+            let c = cos(angle)
+            let s = sin(angle)
+            let q2 = vec2(c * q1.x - s * q1.y, s * q1.x + c * q1.y)
+            return vec2(q2.x - 2.0 * side + 0.5, q2.y * r + 0.5)
+        }
+        // The swing about pivots `piv` widths off to either side (the
+        // stock swing above has them at 2).
+        swing_at: fn(p: vec2, angle: float, side: float, unzoom: float, piv: float) -> vec2 {
+            let r = self.aspect()
+            let z = mix(1.0, self.zoom(), unzoom)
+            let q1 = vec2((p.x - 0.5) / z + piv * side, (p.y - 0.5) / (z * r))
+            let c = cos(angle)
+            let s = sin(angle)
+            return vec2(c * q1.x - s * q1.y - piv * side + 0.5, (s * q1.x + c * q1.y) * r + 0.5)
+        }
+        cross_rotated: fn(p: vec2, a0: float, cs: vec2) -> vec4 {
+            let angle = a0 * a0 / 2.4
+            let a = self.corners_from(self.swing(p, angle, 1.0, 0.0), cs)
+            let b = self.corners_from(self.swing(p, angle, 0.0 - 1.0, 0.0), cs)
+            return self.screen(a, b)
+        }
+        cross_masked: fn(p: vec2, a0: float, cs: vec2) -> vec4 {
+            let a1 = 1.0 - a0
+            let angle = a1 * a1 / 2.4
+            let ma = self.mask(self.swing(p, angle, 1.0, 1.0), cs)
+            let mb = self.mask(self.swing(p, angle, 0.0 - 1.0, 1.0), cs)
+            if max(ma, mb) < 0.5 {
+                return vec4(0.0, 0.0, 0.0, 1.0)
+            }
+            let img = self.corners_to(p, cs)
+            let black = vec4(0.0, 0.0, 0.0, 1.0)
+            return self.screen(black.mix(img, ma), black.mix(img, mb))
+        }
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            let p = vec2(uv.x, 1.0 - uv.y)
+            let radius = self.user.y * 0.5
+            let cs = vec2(radius / self.aspect(), radius)
+            // PIVOT: the two swings worked out again about the nearer
+            // pivots, only while it is up and the copies are swinging
+            // (0.1 <= t < 0.9), so the stock swings below stand as they
+            // are and the zoom steps and both end frames are the stock's.
+            if self.user.z * step(0.1, t) * (1.0 - step(0.9, t)) > 0.0 {
+                let pv = mix(2.0, 0.5, self.user.z)
+                if t < 0.48 {
+                    let a0 = (t - 0.1) / 0.38
+                    let ca = self.corners_from(self.swing_at(p, a0 * a0 / 2.4, 1.0, 0.0, pv), cs)
+                    let cb = self.corners_from(self.swing_at(p, a0 * a0 / 2.4, 0.0 - 1.0, 0.0, pv), cs)
+                    return self.screen(ca, cb)
+                }
+                let a1 = 1.0 - (t - 0.52) / 0.38
+                let ma = self.mask(self.swing_at(p, a1 * a1 / 2.4, 1.0, 1.0, pv), cs)
+                let mb = self.mask(self.swing_at(p, a1 * a1 / 2.4, 0.0 - 1.0, 1.0, pv), cs)
+                let img = self.corners_to(p, cs)
+                let dark = vec4(0.0, 0.0, 0.0, 1.0)
+                return self.screen(dark.mix(img, ma), dark.mix(img, mb))
+            }
+            if t <= 0.0 {
+                return self.deck_a(uv)
+            }
+            if t < 0.1 {
+                let a = t / 0.1
+                return self.simple_from(p, cs * a, a)
+            }
+            if t < 0.48 {
+                return self.cross_rotated(p, (t - 0.1) / 0.38, cs)
+            }
+            if t < 0.9 {
+                return self.cross_masked(p, (t - 0.52) / 0.38, cs)
+            }
+            if t < 1.0 {
+                let a = (1.0 - t) / 0.1
+                return self.simple_to(p, cs * a, a)
+            }
+            return self.deck_b(uv)
+        }
+    }
+}

@@ -1,0 +1,25 @@
+// GYMNAST — the console's TEXT printed along a satin ribbon that swoops
+// through the dark the way a rhythmic gymnast's ribbon follows the
+// stick: the tip runs a random 3D spline that circles the floor in big
+// arcs, drawing small spirals round its line of travel as it goes, and
+// the strip behind it is simply where the tip has been, so every loop
+// and swing travels down the ribbon and out of its tail. Once a bar the
+// tip swings out sideways; the tail fades into the dark.
+//
+// Drawn by the kinetic kit `322_gymnast` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "Gymnast"
+    engine: "kinetic"
+    kit: "322_gymnast"
+    category: "generative"
+    seed: 41
+    text_source: "input"
+    text: "GYMNAST"
+    case: "upper"
+    color_bg: #x0a0714
+    color_a: #xff3f7a
+    color_b: #xffb347
+    color_c: #xffffff
+}

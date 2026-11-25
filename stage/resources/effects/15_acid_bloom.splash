@@ -1,0 +1,72 @@
+// ACID BLOOM — an L-system dome whose iridescent bands cycle along the branches with the beat.
+// Dials: WIND sets the sway, PUMP scales the beat pulse, GLOW scales the glow, ANGLE closes or splays
+// the branching, THICK draws thin or fat branches, CROOK bends every branch off true, RING sets out one to
+// five domes, TWIST wrings the domes round their trunks.
+
+// Pattern: the shader hook — a custom fx_color in this document is compiled into the draw shader at load.
+{
+    name: "Acid Bloom"
+    engine: "lsystem"
+    category: "generative"
+    seed: 19
+
+    axiom: "X"
+    rules: ["X=F[/+X][\\-X]F[^X]X", "F=FF"]
+    iterations: 5
+    angle: "22.0 + 24.0*(p4 - 0.5)"
+    angle_jitter: "40.0*p6"
+    step: 0.13
+    radius: "0.06 * (0.25 + 1.5*p5)"
+    sides: 6
+    copies: "floor(3.5 + 4.0*(p7 - 0.5))"
+
+    grow: "loop"
+    grow_beats: 12
+    sway: "0.9 * (0.25 + 1.5*p0)"
+    sway_freq: 0.8
+    twist: "1.6*(p8 - 0.5)"
+    beat_pulse: "0.55 * (0.2 + 1.6*p1)"
+    glow: "0.25 + 1.5*p2"
+    // Then the program's keys, mid-knob (CROOK at 0) the stock dome: ANGLE
+    // (p4) 10..34 degrees, THICK (p5) the radius x0.25..1.75, CROOK (p6)
+    // 0..40 degrees of jitter, RING (p7) 1..5 copies, TWIST (p8) -0.8..0.8.
+    dials: [
+        {name: "WIND", bind: "p0", default: 0.5},
+        {name: "PUMP", bind: "p1", default: 0.5},
+        {name: "GLOW", bind: "p2", default: 0.5},
+        {name: "ANGLE", bind: "p4", default: 0.5},
+        {name: "THICK", bind: "p5", default: 0.5},
+        {name: "CROOK", bind: "p6", default: 0.0},
+        {name: "RING", bind: "p7", default: 0.5},
+        {name: "TWIST", bind: "p8", default: 0.5}
+    ]
+
+    color_bg: #x060010
+    color_a: #x40ff80
+    color_b: #xff4080
+    color_c: #xffffff
+
+    cam_orbit: 0.14
+    fog: 0.035
+
+    post: [
+        Glow{gate: 1 threshold: 0.35 strength: 0.425 radius: 0.75}
+    ]
+
+    // Shader hooks SUBCLASS the engine's draw shader (that is what keeps
+    // the vertex/pixel structure intact — a plain {} would replace it).
+    shader: draw.DrawVjFxMesh {
+        fx_color: fn(t: float, attr: vec4, normal: vec3, wpos: vec3) -> vec4 {
+            // Iridescent bands: hue cycles along the arc and the beat
+            // (cosine-palette technique, own constants).
+            let ph = t * 14.0 + self.time_beat.y * 0.5 + attr.z * 3.0
+            let rgb = vec3(
+                0.5 + 0.5 * sin(ph),
+                0.5 + 0.5 * sin(ph + 2.094),
+                0.5 + 0.5 * sin(ph + 4.188)
+            )
+            let flash = self.time_beat.w * 0.7
+            return vec4(rgb + vec3(flash, flash, flash), 1.0)
+        }
+    }
+}

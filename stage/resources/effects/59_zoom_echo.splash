@@ -1,0 +1,28 @@
+// ZOOM ECHO — an infinite-zoom feedback corridor with a ripple riding the beat.
+// Dials: ZOOM sets the zoom rate, RIPPLE scales the beat ripple, TRAIL lengthens the feedback,
+// TWIST turns the corridor as it falls away, one way at 0 and the other at 1, WAVES packs the
+// ripple's rings from a slow swell (0) to tight ripples (1), GLOW scales the bloom from a quarter
+// to four times the stock, SPILL lowers the bloom's threshold so more of the picture glows (1) or
+// less (0).
+// Reacts to the beat pulse; the channel's picture (input0) is fed back.
+{
+    name: "Zoom Echo"
+    engine: "screen"
+    input0: "test"
+
+    dials: [
+        {name: "ZOOM", bind: "p0", default: 0.5},
+        {name: "RIPPLE", bind: "p1", default: 0.5},
+        {name: "TRAIL", bind: "p2", default: 0.5},
+        {name: "TWIST", bind: "p4", default: 0.5},
+        {name: "WAVES", bind: "p5", default: 0.5},
+        {name: "GLOW", bind: "p6", default: 0.5},
+        {name: "SPILL", bind: "p7", default: 0.5}
+    ]
+
+    post: [
+        Feedback{amount: "min(0.88 + (p2-0.5)*0.18, 0.97)" zoom: "1.03 + pulse * 0.03 + (p0-0.5)*0.06" rotate: "0.002 + (p4 - 0.5)*0.03" dim: 0.965}
+        Ripple{p1: "(0.2 + pulse * 0.4) * (0.2 + 1.6*p1)" p2: "0.35 + (p5 - 0.5)*0.7"}
+        Glow{gate: 1 threshold: "0.65 + (0.5 - p7)*0.8" strength: "0.2625 * pow(4.0, 2.0*p6 - 1.0)" radius: 0.5}
+    ]
+}

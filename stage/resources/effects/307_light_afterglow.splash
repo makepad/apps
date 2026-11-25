@@ -1,0 +1,263 @@
+// AFTERGLOW — the view from the middle of the crowd with the camera
+// racked out of focus: the whole light show dissolves into bokeh.
+// Three layers of hexagonal iris discs drift up through the frame
+// (near = big and soft, far = small and crisp); each disc belongs to a
+// band of the spectrum and swells when its band plays, so hats fizz as
+// a cloud of small sparks while the kick breathes the big front discs.
+// Under it all, the crowd: a silhouette of heads and raised hands
+// against the stage wash. The hands go up as the energy builds and the
+// whole crowd bounces on the kick; on a DROP the stage fires a warm
+// blinder behind them (downbeat only, once per bar, capped).
+//
+// Pattern taught: CELL-HASHED SPRITES — every layer is a scrolling grid
+// with one jittered disc per cell (neighbours checked for overlap), so
+// hundreds of bokeh discs cost a handful of distance tests per pixel.
+//
+// Dials: BOKEH how many discs float, CROWD how many hands go up, BLIND the
+// drop blinder's strength, LIGHT dims or lifts the whole scene, WASH the
+// stage wash behind the crowd, FRINGE widens the lens fringe (it rests at
+// 0, the stock fringe), EDGE darkens or clears the corners.
+{
+    name: "Afterglow"
+    engine: "screen"
+    category: "generative"
+    seed: 53
+
+    beat_pulse: 0.6
+    // LIGHT (p4): the scene's light gain, 0.4..1.6.
+    glow: "1.0 + 1.2*(p4 - 0.5)"
+
+    dials: [
+        {name: "BOKEH", bind: "p0", default: 0.5},
+        {name: "CROWD", bind: "p1", default: 0.5},
+        {name: "BLIND", bind: "p2", default: 0.5},
+        {name: "LIGHT", bind: "p4", default: 0.5},
+        {name: "WASH", bind: "p5", default: 0.5},
+        {name: "FRINGE", bind: "p6", default: 0.0},
+        {name: "EDGE", bind: "p7", default: 0.5}
+    ]
+
+    color_bg: #x06030c
+    color_a: #xff5a2a
+    color_b: #x7a4dff
+    color_c: #xffe2b0
+
+    // The graph's post after the legacy stages' glow: a show-camera finish: the beams halate, a hair of lens fringe, vignette and grain.
+    post: [
+        Halation{strength: 0.35 threshold: 1.0}
+        // FRINGE (p6, resting at 0): the fringe, 1.2 to 4.8 pixels.
+        Aberration{amount: "1.2 + 3.6*p6"}
+        // EDGE (p7): the vignette, 0..0.7.
+        Vignette{amount: "0.35 + 0.7*(p7 - 0.5)"}
+        Grain{amount: 0.03}
+        Glow{gate: 1 threshold: 0.6 strength: 0.25 radius: 1}
+    ]
+
+    shader: draw.DrawVjFxScreen {
+        // Low band (kick drum region), for the onset detector.
+        lo: fn(a: float) -> float {
+            return (self.audio_fft(0.04, a) + self.audio_fft(0.08, a)) * 0.5
+        }
+        h2: fn(p: vec2) -> float {
+            return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453)
+        }
+        // Hexagonal iris distance (flat-topped), r = 1 at the edge.
+        hexd: fn(q: vec2) -> float {
+            let a = abs(q)
+            return max(a.x * 0.8660254 + a.y * 0.5, a.y)
+        }
+        // One bokeh layer: grid cell size `cs`, drift `drift`, band
+        // offset `fo`, softness `soft`. Returns rgb.
+        layer: fn(p: vec2, cs: float, drift: vec2, fo: float, soft: float, amount: float, seed: float) -> vec3 {
+            let q = (p + drift) / cs
+            let c0 = floor(q)
+            let mut acc = vec3(0.0, 0.0, 0.0)
+            let mut j = 0.0
+            loop {
+                if j > 3.5 {
+                    break
+                }
+                // The 2x2 neighbourhood nearest this pixel.
+                let o = vec2(fract(j * 0.5) * 2.0, floor(j * 0.5))
+                let cq = c0 + o - vec2(step(fract(q.x), 0.5), step(fract(q.y), 0.5))
+                let hs = self.h2(cq + seed)
+                if hs < amount {
+                    let hs2 = self.h2(cq * 1.7 + seed + 3.1)
+                    let hs3 = self.h2(cq * 2.3 + seed + 7.7)
+                    let ctr = cq + vec2(0.25 + 0.5 * hs2, 0.25 + 0.5 * hs3)
+                    let band = fract(hs * 7.13 + fo)
+                    let lv = max(self.audio_fft(band * 0.9 + 0.03, 0.02), 0.35 + 0.1 * sin(self.time_beat.x * 0.8 + hs * 40.0))
+                    let rad = (0.15 + 0.2 * hs3) * (0.6 + 0.6 * lv)
+                    let d = self.hexd((q - ctr) / rad)
+                    // Bokeh: flat disc, a brighter rim, soft edge.
+                    let disc = smoothstep(1.0, 1.0 - soft, d)
+                    let rim = exp(0.0 - abs(d - 0.93) * (12.0 / soft)) * 0.35
+                    // Vivid per-band hue drifting round the palette per phrase.
+                    let tint = mix(self.hue(0.6 + fract(band * 0.5 + floor(self.time_beat.y / 16.0) * 0.13) * 0.5), mix(self.col_a.xyz, self.col_b.xyz, band), 0.35)
+                    acc = acc + tint * (disc * 0.6 + rim) * pow(lv, 2.0) * 2.6
+                }
+                j = j + 1.0
+            }
+            return acc
+        }
+        // Tapered capsule from a (radius ra) to b (radius rb).
+        seg: fn(p: vec2, a: vec2, b: vec2, ra: float, rb: float) -> float {
+            let pa = p - a
+            let ba = b - a
+            let h = clamp(dot(pa, ba) / max(dot(ba, ba), 0.000001), 0.0, 1.0)
+            return length(pa - ba * h) - mix(ra, rb, h)
+        }
+        // One person of a crowd row, cell `k`. Every size is hashed per
+        // person: height, head, shoulder width, pose.
+        person: fn(p: vec2, k: float, base_y: float, sc: float, sd: float, raise: float, bounce: float, barseed: float, kick: float) -> float {
+            let sp = 0.1 * sc
+            let h1v = hash_sin1_shifted(k * 3.7 + sd)
+            let h2v = hash_sin1_shifted(k * 5.3 + sd + 1.0)
+            let h3v = hash_sin1_shifted(k * 7.9 + sd + 2.0)
+            let cx = (k - sd + (h2v - 0.5) * 0.35) * sp
+            let hy = base_y + ((h1v - 0.5) * 0.07 + bounce * (0.4 + h3v)) * sc
+            let hr = (0.021 + 0.008 * h3v) * sc
+            let sw = (0.036 + 0.02 * h2v) * sc
+            let lp = p - vec2(cx, 0.0)
+            // Head (slightly tall), neck, sloped shoulders into a torso.
+            let head = length(vec2(lp.x, (lp.y - hy) * 0.88)) - hr
+            let neck = self.seg(lp, vec2(0.0, hy - hr), vec2(0.0, hy - hr * 2.2), hr * 0.5, hr * 0.6)
+            let shl = vec2(0.0 - sw, hy - hr * 2.4)
+            let shr = vec2(sw, hy - hr * 2.4)
+            let shoulders = self.seg(lp, shl, shr, hr * 0.75, hr * 0.75)
+            let torso = max(abs(lp.x) - sw * 0.98 + min(lp.y - (hy - hr * 3.2), 0.0) * 0.12, lp.y - (hy - hr * 2.9))
+            let mut d = min(min(head, neck), min(shoulders, torso))
+            // Arms: two segments (upper arm + forearm) from each shoulder.
+            // Pose per person, re-rolled every 8 beats: arms down, one arm
+            // up, a V, or a fist pump that punches on the kick.
+            let pick = hash_sin1_shifted(k * 9.1 + sd + barseed)
+            let up_r = step(pick, raise)
+            let up_l = step(pick, raise * 0.5)
+            let pump = step(0.5, hash_sin1_shifted(k * 4.4 + barseed)) * kick
+            let ua = 0.05 * sc
+            let fa = 0.048 * sc
+            // Right arm: upper arm out and up, forearm near vertical.
+            let ang_u = mix(0.35, 0.75 + 0.3 * h3v, 0.5 + 0.5 * pump)
+            let er = shr + vec2(cos(ang_u), sin(ang_u) + 0.6) * ua * vec2(0.8, 1.0)
+            let hdr = er + vec2(0.15 * (h2v - 0.3), 1.0) * fa
+            let arm_r = min(self.seg(lp, shr, er, hr * 0.5, hr * 0.42), self.seg(lp, er, hdr, hr * 0.42, hr * 0.36))
+            let fist_r = length(lp - hdr - vec2(0.0, hr * 0.3)) - hr * 0.5
+            d = min(d, mix(1.0, min(arm_r, fist_r), up_r))
+            // Left arm mirrored, only for the V.
+            let el = shl + vec2(0.0 - cos(ang_u) * 0.8, sin(ang_u) + 0.6) * ua
+            let hdl = el + vec2(0.0 - 0.15 * (h1v - 0.3), 1.0) * fa
+            let arm_l = min(self.seg(lp, shl, el, hr * 0.5, hr * 0.42), self.seg(lp, el, hdl, hr * 0.42, hr * 0.36))
+            let fist_l = length(lp - hdl - vec2(0.0, hr * 0.3)) - hr * 0.5
+            d = min(d, mix(1.0, min(arm_l, fist_l), up_l))
+            return d
+        }
+        // One row of the crowd as a signed distance (negative = inside):
+        // each pixel checks its own cell and both neighbours, so jittered
+        // people and wide arms overlap correctly.
+        crowd: fn(p: vec2, base_y: float, sc: float, sd: float, raise: float, bounce: float, barseed: float, kick: float) -> float {
+            let sp = 0.1 * sc
+            let k = floor(p.x / sp + sd + 0.5)
+            let mut d = self.person(p, k, base_y, sc, sd, raise, bounce, barseed, kick)
+            d = min(d, self.person(p, k - 1.0, base_y, sc, sd, raise, bounce, barseed, kick))
+            d = min(d, self.person(p, k + 1.0, base_y, sc, sd, raise, bounce, barseed, kick))
+            // Everything below the chests is solid crowd.
+            d = min(d, p.y - (base_y - 0.11 * sc))
+            return d
+        }
+        // Saturated club hue.
+        hue: fn(h: float) -> vec3 {
+            let r = clamp(abs(fract(h) * 6.0 - 3.0) - 1.0, 0.0, 1.0)
+            let g = clamp(abs(fract(h + 0.6667) * 6.0 - 3.0) - 1.0, 0.0, 1.0)
+            let b = clamp(abs(fract(h + 0.3333) * 6.0 - 3.0) - 1.0, 0.0, 1.0)
+            return vec3(r, g, b)
+        }
+        fx_color: fn(uv: vec2, content: vec4, cmix: float) -> vec4 {
+            let aspect = clamp(abs(dFdy(uv.y)) / max(abs(dFdx(uv.x)), 0.000001), 0.5, 3.0)
+            let p = vec2((uv.x - 0.5) * aspect, 0.5 - uv.y)
+            let t = self.time_beat.x
+            let beat = self.time_beat.y
+            let barn = floor(beat / 4.0)
+            let inbar = beat - barn * 4.0
+
+            let bass_now = (self.audio_fft(0.07, 0.0) + self.audio_fft(0.07, 0.04) + self.audio_fft(0.07, 0.08)) / 3.0
+            let bass_past = (self.audio_fft(0.08, 0.45) + self.audio_fft(0.08, 0.65) + self.audio_fft(0.08, 0.85)) / 3.0
+            let drop = smoothstep(0.16, 0.4, bass_now - bass_past)
+            let body = (self.audio_fft(0.1, 0.05) + self.audio_fft(0.1, 0.2) + self.audio_fft(0.45, 0.05)
+                + self.audio_fft(0.45, 0.2) + self.audio_fft(0.75, 0.1)) / 5.0
+            // Section energy: breakdowns sit near 0.1-0.3, a full drop 0.5-0.6.
+            let energy = clamp(max(smoothstep(0.12, 0.5, body), 0.12 + 0.04 * sin(t * 0.3)) + drop * 0.3, 0.0, 1.0)
+            // KICK ONSET: low-band spectral flux against ~110 ms ago (two lags
+            // for a short tail). The smoothed band level barely moves on real
+            // music; the flux jumps 0 -> 1 on every kick.
+            let kick = self.audio_hit.x
+
+            // Stage wash behind everything: a warm glow low in the frame,
+            // swinging colour per phrase.
+            let phrase = 0.5 + 0.5 * sin(floor(beat / 16.0) * 2.1)
+            let wash_col = mix(self.col_a.xyz, self.col_b.xyz, phrase)
+            // WASH (p5): the stage wash, a quarter to 1.75 times.
+            let wash = exp(0.0 - length(vec2(p.x * 0.7, p.y + 0.42)) * 3.2) * (0.3 + 0.7 * energy + 0.35 * kick) * (0.25 + 1.5 * self.user_b.y)
+            let mut rgb = self.col_bg.xyz + wash_col * wash
+            // Out-of-focus stage beams behind the crowd: five soft shafts
+            // rising and swaying, breathing with the kick.
+            let mut bi = 0.0
+            loop {
+                if bi > 4.5 {
+                    break
+                }
+                let bx = (bi / 4.0 - 0.5) * aspect * 0.8
+                let ba = 0.35 * sin(t * 0.3 + bi * 1.9) + (bi / 4.0 - 0.5) * 0.4
+                let bdir = vec2(sin(ba), cos(ba))
+                let bd = p - vec2(bx, -0.45)
+                let bal = max(dot(bd, bdir), 0.0)
+                let bp = abs(bd.x * bdir.y - bd.y * bdir.x)
+                let bw = 0.02 + bal * 0.16
+                rgb = rgb + mix(wash_col, self.col_c.xyz, 0.3) * exp(0.0 - bp * bp / (bw * bw)) * exp(0.0 - bal * 1.4) * (0.05 + 0.2 * energy) * (0.6 + 0.8 * kick)
+                bi = bi + 1.0
+            }
+
+            // Bokeh: far (small, crisp), mid, near (big, soft). They rise
+            // slowly and sway; rate breathes with energy (bounded: sin).
+            let amt = 0.25 + 0.6 * clamp(self.user.x, 0.0, 1.0)
+            let rise = modf(t, 3000.0) * 0.02
+            let sway = 0.03 * sin(t * 0.21)
+            rgb = rgb + self.layer(p, 0.07, vec2(sway * 0.5, 0.0 - rise * 0.6), 0.61, 0.12, amt * 0.9, 1.0) * 0.8
+            rgb = rgb + self.layer(p, 0.14, vec2(sway, 0.0 - rise), 0.27, 0.25, amt * 0.7, 11.0) * 0.9
+            rgb = rgb + self.layer(p, 0.36, vec2(sway * 1.8, 0.0 - rise * 1.6), 0.0, 0.5, amt * 0.5, 23.0) * 1.1
+
+            // ---- the crowd: two rows of silhouettes ----
+            let cr = clamp(self.user.y, 0.0, 1.0)
+            let raise = (0.25 + 0.75 * energy) * (0.3 + 0.7 * cr)
+            let bounce = kick * 0.02
+            let bs = floor(beat / 8.0) * 1.37
+            let back = self.crowd(p, 0.0 - 0.3, 0.72, 0.5, raise * 0.8, bounce * 0.6, bs + 0.3, kick)
+            let front = self.crowd(p, 0.0 - 0.39, 1.0, 0.0, raise, bounce, bs, kick)
+            let back_mask = smoothstep(0.003, -0.002, back)
+            let body_mask = smoothstep(0.003, -0.002, front)
+            // Rim light on the silhouettes from the stage wash.
+            // BACKLIGHT: the stage is behind the crowd, so every edge glows.
+            // An outer halo (light scattering past the edge) plus an inner
+            // wrap (the lit rim of hair, shoulders, fingers).
+            let rim_lv = 0.45 + 0.8 * energy + 0.5 * kick
+            let rim_col = mix(wash_col, self.col_c.xyz, 0.35)
+            let halo_b = exp(0.0 - max(back, 0.0) * 160.0) * (1.0 - back_mask)
+            let wrap_b = exp(0.0 - max(0.0 - back, 0.0) * 420.0) * back_mask
+            let halo_f = exp(0.0 - max(front, 0.0) * 130.0) * (1.0 - body_mask)
+            let wrap_f = exp(0.0 - max(0.0 - front, 0.0) * 380.0) * body_mask
+            // The back row sits in haze: dark but not black.
+            rgb = mix(rgb, self.col_bg.xyz * 0.4 + wash_col * wash * 0.18, back_mask)
+            rgb = rgb + rim_col * (halo_b * 0.35 + wrap_b * 0.5) * rim_lv * (1.0 - body_mask)
+            rgb = mix(rgb, self.col_bg.xyz * 0.12, body_mask)
+            rgb = rgb + rim_col * (halo_f * 0.45 + wrap_f * 0.9) * rim_lv
+
+            // ---- blinder: downbeat only, once per bar, capped ----
+            let gate = (smoothstep(0.3, 0.7, drop) + 0.4 * kick * smoothstep(0.85, 1.0, energy)) * clamp(self.user.z * 2.0, 0.0, 2.0)
+            let flash = exp(0.0 - inbar * 5.0) * gate
+            let bl = exp(0.0 - length(vec2(p.x * 0.5, p.y + 0.3)) * 3.0)
+            rgb = rgb + self.col_c.xyz * flash * (bl * 0.9 + 0.08) * (1.0 - body_mask * 0.85)
+
+            let vig = 1.0 - 0.4 * smoothstep(0.4, 1.0, length(p * vec2(0.85, 1.2)))
+            return vec4(min(rgb * vig * self.fog.y, vec3(3.0, 3.0, 3.0)), 1.0)
+        }
+    }
+}

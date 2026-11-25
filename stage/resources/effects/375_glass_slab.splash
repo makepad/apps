@@ -1,0 +1,24 @@
+// GLASS SLAB — the song title cut from thick glass and laid over the
+// channel's picture: the video shows through every letter, bent by the
+// cove-moulded edges like light through a paperweight, rimmed in a cold
+// fresnel line; the letters ride a slow wave and the refraction wobbles
+// on the beat.
+//
+// Drawn by the kinetic kit `375_glass_slab` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "Glass Slab"
+    engine: "kinetic"
+    kit: "375_glass_slab"
+    category: "transform"
+    seed: 79
+    text_source: "title"
+    text: "GLASS"
+    case: "upper"
+    loop_secs: 2.85599332
+    color_bg: #x060a10
+    color_a: #xd6ecff
+    color_b: #x1c2a3c
+    color_c: #x9ff6ff
+}

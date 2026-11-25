@@ -1,0 +1,207 @@
+// REFERENCE ANALYSER — the high-end hi-fi rack unit, done straight. A
+// black glass window holds 30 one-third-octave bands of segmented LEDs
+// (ice-white body, amber near the top, one red overload segment), each
+// with a floating PEAK-HOLD segment that hangs, then falls. A fine dB
+// graticule, octave ticks along the foot, a peak/RMS level strip across
+// the bottom, and four beat lamps (the downbeat lamp red) that follow
+// the song's bar. Nothing moves that the music did not move.
+//
+// It is meant to be quiet and precise, the way expensive gear is: the
+// unlit segments stay faintly visible as ghosts, so the instrument is
+// there even in silence, and the idle floor is a slow breath rather
+// than fake bars.
+//
+// Pattern taught: A SEGMENTED DISPLAY FROM ONE PIXEL FUNCTION. Band =
+// floor(x), segment = floor(y); each cell is a rounded rectangle lit if
+// its segment is under the band's level. The band level averages three
+// log-spaced reads inside its third of an octave (so narrow peaks do not
+// flicker the whole band), and the hold is a max over history rows.
+//
+// Dials: GAIN the level the bands read, HOLD how long the peak segments
+// hang, LAMP how bright the lit segments burn, LIGHT dims or lifts the
+// whole unit, GHOST how visible the unlit segments stay, SPILL sets how
+// much of the lit segments the glow catches.
+{
+    name: "Reference Analyser"
+    engine: "screen"
+    category: "generative"
+    seed: 53
+    // LIGHT (p4): the scene's light gain, 0.4..1.6.
+    glow: "1.0 + 1.2*(p4 - 0.5)"
+
+    dials: [
+        {name: "GAIN", bind: "p0", default: 0.5},
+        {name: "HOLD", bind: "p1", default: 0.5},
+        {name: "LAMP", bind: "p2", default: 0.5},
+        {name: "LIGHT", bind: "p4", default: 0.5},
+        {name: "GHOST", bind: "p5", default: 0.5},
+        {name: "SPILL", bind: "p6", default: 0.5}
+    ]
+
+    color_bg: #x020305
+    color_a: #xdff4ff
+    color_b: #xffa628
+    color_c: #xff2a3a
+
+    // The graph's post after the legacy stages' glow: a film finish: the hot readings halate, the corners fall off, a whisper of grain.
+    post: [
+        Halation{strength: 0.25 threshold: 1.0}
+        Vignette{amount: 0.3}
+        Grain{amount: 0.025}
+        // SPILL (p6): the glow's threshold, 0.95 down to 0.15.
+        Glow{gate: 1 threshold: "0.55 + 0.8*(0.5 - p6)" strength: "0.25 * (0.55 + 0.5*p2 + 0.3*clamp((bass-0.42)*4.0, 0.0, 1.0))" radius: 0.75}
+    ]
+
+    shader: draw.DrawVjFxScreen {
+        // KICK: spectral flux in the low end (level now vs ~65 ms before),
+        // held with a short decay over the last ~130 ms of history. It
+        // follows the real drum, not the tempo clock: no kick, no flash.
+        kick_hit: fn() -> float {
+            // Shared onset detector (audio_tex.rs THE HIT SIGNALS).
+            return self.audio_hit.x
+        }
+
+        // One third-octave band's level, 0..1, at `age`.
+        band: fn(b: float, age: float, gain: float) -> float {
+            let n = 30.0
+            let f0 = b / n
+            let w = 1.0 / n
+            let v = (self.audio_fft(f0 + w * 0.2, age)
+                + self.audio_fft(f0 + w * 0.5, age)
+                + self.audio_fft(f0 + w * 0.8, age)) / 3.0
+            // Pink tilt: music falls ~3 dB/octave, a reference analyser
+            // is read flat.
+            let tilt = 0.80 + 0.85 * f0
+            return clamp((v * tilt - 0.08) * gain * 1.25, 0.0, 1.0)
+        }
+
+        rbox: fn(q: vec2, half: vec2, rad: float) -> float {
+            let d = abs(q) - half + vec2(rad, rad)
+            return length(max(d, vec2(0.0, 0.0))) + min(max(d.x, d.y), 0.0) - rad
+        }
+
+        fx_color: fn(uv: vec2, content: vec4, cmix: float) -> vec4 {
+            let pw = abs(dFdx(uv.x))
+            let ph = abs(dFdy(uv.y))
+            let aspect = ph / max(pw, 0.000001)
+            // Work in a frame 1 tall, `aspect` wide, origin top-left.
+            let P = vec2(uv.x * aspect, uv.y)
+            let pix = ph
+
+            let gain = 0.5 + 1.1 * clamp(self.user.x, 0.0, 1.0)
+            let holdk = 0.3 + 0.7 * clamp(self.user.y, 0.0, 1.0)
+            let lamp = clamp(self.user.z, 0.0, 1.0)
+            let kick = self.kick_hit()
+
+            // The analyser window, centred, 16:7-ish.
+            let ww = min(aspect * 0.84, 1.55)
+            let x0 = (aspect - ww) * 0.5
+            let y0 = 0.14
+            let hh = 0.58
+            let lx = (P.x - x0) / ww
+            let ly = (P.y - y0) / hh
+
+            // Faceplate: black glass with a long soft sheen.
+            let mut rgb = self.col_bg.xyz
+            rgb = rgb + vec3(0.02, 0.03, 0.04) * (1.0 - uv.y) * 0.8
+            let sheen = exp(0.0 - pow((uv.x - uv.y * 0.35 - 0.25) * 3.0, 2.0)) * 0.018
+            rgb = rgb + vec3(sheen, sheen, sheen)
+
+            let nb = 30.0
+            let ns = 32.0
+            if lx > -0.02 && lx < 1.02 && ly > -0.03 && ly < 1.05 {
+                // ---- the LED matrix ----------------------------------------
+                let bx = lx * nb
+                let b = clamp(floor(bx), 0.0, nb - 1.0)
+                let sy = (1.0 - ly) * ns
+                let s = floor(sy)
+                let cw = ww / nb
+                let chh = hh / ns
+                let q = vec2((fract(bx) - 0.5) * cw, (fract(sy) - 0.5) * chh)
+                let d = self.rbox(q, vec2(cw * 0.33, chh * 0.27), chh * 0.10)
+                let cell = (1.0 - smoothstep(0.0 - pix * 0.6, pix * 0.6, d))
+                    * step(0.0, lx) * step(lx, 1.0) * step(0.0, ly) * step(ly, 1.0)
+
+                // Level with the idle breath: a slow wave that never
+                // reaches past the second segment.
+                let idle = (0.03 + 0.03 * (0.5 + 0.5 * sin(b * 0.55 - self.time_beat.x * 1.3)))
+                let lv = max(self.band(b, 0.0, gain), idle)
+                // Peak hold: max over the last ~0.9 s, falling linearly.
+                let mut pk = lv
+                let mut k = 1.0
+                loop {
+                    if k > 12.5 {
+                        break
+                    }
+                    let age = k * 0.013 * holdk
+                    pk = max(pk, self.band(b, age, gain) - k * 0.030 / holdk)
+                    k = k + 1.0
+                }
+                let lit = step(s + 0.5, lv * ns + 0.5)
+                let pseg = floor(pk * ns - 0.001)
+                let peak = step(abs(s - pseg), 0.4) * step(1.5, pk * ns)
+                // Segment colour by height: ice, then amber, then one red.
+                let hot = step(ns - 6.5, s)
+                let over = step(ns - 1.5, s)
+                let led = self.col_a.xyz.mix(self.col_b.xyz, hot).mix(self.col_c.xyz, over)
+                // GHOST (p5): the unlit segments, a quarter to 1.75 times.
+                let ghost = led * (0.045 * (0.25 + 1.5 * self.user_b.y))
+                let on = led * (0.62 + 0.25 * lamp + 0.25 * kick * hot)
+                let pcol = self.col_b.xyz.mix(self.col_c.xyz, over) * 1.2
+                rgb = rgb + cell * (ghost + on * lit + pcol * peak * (1.0 - lit))
+                // Soft light spill of the lit column onto the glass behind.
+                rgb = rgb + led * (0.035 * lit * (1.0 - cell))
+
+                // ---- graticule: a hairline at every quarter of the scale ------------------
+                let gy = abs(fract((1.0 - ly) * 4.0 + 0.5) - 0.5) / 4.0 * hh
+                let grid = (1.0 - smoothstep(0.0, pix * 0.9, gy)) * step(lx, 1.0) * step(0.0, lx)
+                    * (1.0 - cell)
+                rgb = rgb + vec3(0.10, 0.12, 0.14) * grid * 0.5
+            }
+
+            // ---- the window bezel: a hairline frame ---------------------
+            let fq = vec2(P.x - (x0 + ww * 0.5), P.y - (y0 + hh * 0.5))
+            let fd = abs(self.rbox(fq, vec2(ww * 0.5 + 0.022, hh * 0.5 + 0.03), 0.012))
+            rgb = rgb + vec3(0.16, 0.18, 0.2) * (1.0 - smoothstep(0.0, pix * 1.2, fd)) * 0.6
+
+            // ---- octave ticks under the window --------------------------
+            let tickrow = y0 + hh + 0.05
+            let oct = lx * 9.06
+            let ot = abs(fract(oct + 0.5) - 0.5) * ww / 9.06
+            let tk = (1.0 - smoothstep(0.0, pix * 1.0, ot))
+                * step(abs(P.y - tickrow), 0.010) * step(0.0, lx) * step(lx, 1.0)
+            rgb = rgb + vec3(0.35, 0.40, 0.45) * tk * 0.6
+
+            // ---- level strip: RMS bar with a peak needle ----------------
+            let sy0 = y0 + hh + 0.10
+            let lrow = abs(P.y - sy0) - 0.006
+            let rms = clamp(self.audio_env.w * 4.5 * gain, 0.0, 1.0)
+            let inrow = 1.0 - smoothstep(0.0, pix, lrow)
+            let inx = step(0.0, lx) * step(lx, 1.0)
+            let fillv = step(lx, rms) * inrow * inx
+            let track = inrow * inx * 0.05
+            rgb = rgb + self.col_a.xyz * (fillv * (0.35 + 0.4 * lx) + track)
+            let loud = clamp((self.audio_env.x - 0.3) * 2.2 * gain, 0.0, 1.0)
+            let needle = (1.0 - smoothstep(0.0, pix * 1.2, abs(lx - loud) * ww))
+                * (1.0 - smoothstep(0.0, pix, abs(P.y - sy0) - 0.014))
+            rgb = rgb + self.col_b.xyz * needle * 1.2
+
+            // ---- beat lamps: four, the downbeat red ----------------------
+            let bar = self.sig.x
+            let beatn = floor(bar * 4.0)
+            let lamps_y = y0 - 0.06
+            let li = floor((lx - 0.86) / 0.035)
+            if li >= 0.0 && li < 4.0 {
+                let c = vec2((x0 + (0.86 + (li + 0.5) * 0.035) * ww), lamps_y)
+                let ld = length(P - c)
+                let r = 0.0075
+                let on = step(abs(li - beatn), 0.5)
+                let lc = self.col_a.xyz.mix(self.col_c.xyz, step(li, 0.5))
+                let disc = 1.0 - smoothstep(r - pix, r + pix, ld)
+                let glowl = exp(0.0 - ld / 0.010) * on * (0.4 + 0.6 * kick)
+                rgb = rgb + lc * (disc * (0.06 + on * (0.6 + 0.6 * kick)) + glowl * 0.5)
+            }
+            return vec4(rgb * self.fog.y, 1.0)
+        }
+    }
+}

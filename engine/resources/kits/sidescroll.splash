@@ -1,0 +1,454 @@
+// SIDESCROLL KIT — the pieces of a 2.5D side-scrolling platformer.
+//
+//   use mod.libs.sidescroll.*
+//
+// A 2.5D platformer is rendered in 3D and PLAYED on a plane. The engine side:
+//   * game.player_character({..., plane: "xy"}) locks the hero to the XY
+//     plane at its spawn depth (z): stick right/left runs, stick DOWN is
+//     crouch (a ground pound in the air, a drop from a ledge hang), depth
+//     drift springs back. game.set_plane(id, z) switches lanes.
+//   * game.side_camera({...}) is the side shot: square to the plane, leads
+//     the run, holds the footing through jumps, frames every player on the
+//     one screen, and obeys camera ZONES (zoom out for a big moment, look up
+//     a climb, frame a boss arena).
+//   * game.split_screen({layout: "shared"}): couch co-op on the one shot —
+//     every extra pad joins as a player.
+//   * game.motor(id, {kind: "wheel", center, radius, rate}): a ferris wheel
+//     in the play plane (the platform stays upright, riders ride it).
+//
+// This kit is the level side. Conventions: metres, Y up, the play plane is
+// z = SS_PLANE (0). The lens looks down -z from +z, so +x is screen right.
+// Solid pieces are level brushes (exact colliders, world-anchored textures
+// that continue across pieces); their silhouettes are softened by dressing
+// models along the front edge (lips, caps). Everything behind the plane
+// (z < 0) is background, in front of it (z > 2) foreground: the depth IS the
+// parallax, no scrolling layers to fake.
+//
+// Pieces (a `look` is an object of level material names and dressing model
+// aliases: {side, top, lip, cap, lip_len} — see ss_look):
+//   ss_ground(look, x0, x1, top)          a run of ground (solid to SS_FLOOR)
+//   ss_block(look, x0, x1, y0, y1)        a solid block: wall, pillar, step
+//   ss_ledge(look, x, top, w)             a floating ledge (0.9 m thick)
+//   ss_backfloor(look, x0, x1, top, z_far) the floor behind the plane (props stand on it)
+//   ss_mover(model, pos, size, motor)     a moving platform (game.motor opts)
+//   ss_crumble(model, pos, size, delay)   a platform that drops when stood on
+//   ss_spring(model, pos, speed)          a launch pad (game.bouncer)
+//   ss_spikes(model, x0, x1, y)           a hurting strip (tag "ss_hazard")
+//   ss_walker(model, pos, dir, speed)     a stompable pacer (tag "ss_enemy")
+//   ss_flier(model, pos, amp, hz, phase)  a stompable bobbing flier
+//   ss_spark(model, pos) / ss_spark_line / ss_spark_arc   small pickups ("ss_spark")
+//   ss_pickup(model, pos, tag, size)      any sensor pickup wearing a model
+// Depth dressing:
+//   ss_row(model, x0, x1, y, z, spacing, o)   repeat a model along x at a depth
+//   ss_scatter(models, x0, x1, y, z0, z1, n, o) scatter models over a depth band
+// Models (each authors ONE cached model; call once, place many):
+//   ss_lip_model(name, o)   the soft front edge of a platform top (grass,
+//                           snow, moss, brass trim, glowing crust)
+//   ss_cap_model(name, o)   a rounded end for a run of ground
+//   ss_slab_model(name, o)  a platform slab of exact size (movers, crumbles)
+//   ss_spike_model(name, o) a strip of spikes
+//   ss_spark_model(name, o) a small glowing pickup
+//   ss_ridge_model(name, o) a background silhouette (hills, peaks, spires)
+//   ss_cloud_model(name, o) a soft cloud bank
+// Camera zones: ss_zone(min, max, o) returns a zone for game.side_camera.
+
+let SS_PLANE = 0.0
+// The front and back faces of solid pieces: the hero walks 2 m in from the
+// front face, so a lip overhang never hides the feet.
+let SS_FRONT = 2.2
+let SS_BACK = -3.0
+// How far down ground and blocks reach below their top (the frame shows
+// about 6 m under the hero's feet).
+let SS_DEPTH = 16.0
+let SS_N = 0
+
+fn ss_opt(v, d) { if v == nil { return d } return v }
+fn ss_rand(k) { return fract(abs(sin(k * 12.9898 + 78.233) * 43758.5453)) }
+fn ss_id(p) {
+    SS_N = SS_N + 1
+    return p + "_" + SS_N
+}
+
+// A look: the level materials and dressing models a theme's solid pieces use.
+fn ss_look(side, top, lip, cap, lip_len) {
+    return {side: side, top: top, lip: lip, cap: cap, lip_len: ss_opt(lip_len, 4.0)}
+}
+
+// ── solid pieces ─────────────────────────────────────────────────────────
+
+// Lips along a top edge from x0 to x1, and caps on both ends.
+fn ss_dress_top(look, x0, x1, top, caps) {
+    let w = x1 - x0
+    if look.lip != nil {
+        let n = max(1, floor(w / look.lip_len + 0.35))
+        let step = w / n
+        for i in 0..n {
+            let x = x0 + step * (i + 0.5)
+            game.model(look.lip, {pos: vec3(x, top, SS_FRONT), scale: step / look.lip_len, yaw: 0, exact: true, snap: "none", collide: false, tag: "scenery"})
+        }
+    }
+    if look.cap != nil && caps {
+        game.model(look.cap, {pos: vec3(x0, top, 0), yaw: 0, exact: true, snap: "none", collide: false, tag: "scenery"})
+        game.model(look.cap, {pos: vec3(x1, top, 0), yaw: PI, exact: true, snap: "none", collide: false, tag: "scenery"})
+    }
+}
+
+// A run of ground from x0 to x1, its top at `top`, solid SS_DEPTH down.
+fn ss_ground(look, x0, x1, top) {
+    let id = ss_id("g")
+    level.box(id, {min: [x0, top - SS_DEPTH, SS_BACK], max: [x1, top, SS_FRONT], material: look.side, top: look.top})
+    ss_dress_top(look, x0, x1, top, true)
+    return id
+}
+
+// A solid block (a wall, a pillar, a step) from (x0, y0) to (x1, y1).
+fn ss_block(look, x0, x1, y0, y1) {
+    let id = ss_id("b")
+    level.box(id, {min: [x0, y0, SS_BACK], max: [x1, y1, SS_FRONT], material: look.side, top: look.top})
+    ss_dress_top(look, x0, x1, y1, false)
+    return id
+}
+
+// The floor behind the play plane (a forest floor, a factory yard, a
+// snowfield): from the back of the solid pieces to `z_far`, its top at
+// `top` — what background props stand on.
+fn ss_backfloor(look, x0, x1, top, z_far) {
+    let id = ss_id("f")
+    level.box(id, {min: [x0, top - 6.0, z_far], max: [x1, top, SS_BACK], material: look.side, top: look.top})
+    return id
+}
+
+// A floating ledge centred on x, its top at `top`, `w` wide, 0.9 m thick
+// and shallower than the ground (it reads as a slab, not a cliff).
+fn ss_ledge(look, x, top, w) {
+    let id = ss_id("l")
+    level.box(id, {min: [x - w * 0.5, top - 0.9, SS_BACK + 1.2], max: [x + w * 0.5, top, SS_FRONT - 0.3], material: look.side, top: look.top})
+    if look.lip != nil {
+        let n = max(1, floor(w / look.lip_len + 0.35))
+        let step = w / n
+        for i in 0..n {
+            game.model(look.lip, {pos: vec3(x - w * 0.5 + step * (i + 0.5), top, SS_FRONT - 0.3), scale: step / look.lip_len, exact: true, snap: "none", collide: false, tag: "scenery"})
+        }
+    }
+    return id
+}
+
+// ── moving world ─────────────────────────────────────────────────────────
+
+// A body wearing a model: the box is the collider, the model the look (the
+// model must be authored at `size`, e.g. with ss_slab_model).
+fn ss_body(model, pos, size, tag) {
+    let id = game.box({pos: pos, size: size, color: #xffffff, hidden: true, tag: tag})
+    game.avatar(id, {model: model})
+    return id
+}
+
+// A moving platform: `motor` is a game.motor options object ({kind: "path",
+// points, speed, pause} / {kind: "wheel", center, radius, rate, phase} /
+// {kind: "bob", amp, hz} / {kind: "swing", ...}).
+fn ss_mover(model, pos, size, motor) {
+    let id = ss_body(model, pos, size, "ground")
+    game.motor(id, motor)
+    return id
+}
+
+fn ss_crumble(model, pos, size, delay) {
+    let id = ss_body(model, pos, size, "ground")
+    game.crumble(id, {delay: ss_opt(delay, 0.5), respawn: 3.5})
+    return id
+}
+
+fn ss_spring(model, pos, speed) {
+    let id = ss_body(model, pos, vec3(1.8, 0.5, 1.8), "ss_spring")
+    game.bouncer(id, {speed: speed, boost: 1.25})
+    return id
+}
+
+// ── hazards and critters ─────────────────────────────────────────────────
+
+// A strip of spikes from x0 to x1 standing on y: a hurting volume (tag
+// "ss_hazard") dressed with the spike model every 2 m.
+fn ss_spikes(model, x0, x1, y) {
+    let id = game.box({pos: vec3((x0 + x1) * 0.5, y + 0.35, 0), size: vec3(x1 - x0, 0.7, 2.4), sensor: true, hidden: true, color: #xffffff, tag: "ss_hazard"})
+    game.hazard(id, {damage: 1, period: 0.8, team: 1})
+    let n = max(1, floor((x1 - x0) / 2.0 + 0.4))
+    for i in 0..n {
+        game.model(model, {pos: vec3(x0 + (x1 - x0) * (i + 0.5) / n, y, 0), exact: true, snap: "none", collide: false, tag: "scenery"})
+    }
+    return id
+}
+
+// A walker that paces a ledge and turns at walls and drop-offs: stomp it
+// from above, touching it from the side hurts (tag "ss_enemy").
+fn ss_walker(model, pos, dir, speed) {
+    let b = game.mover({pos: pos, size: vec3(1.1, 0.9, 1.1), color: #xffffff, tag: "ss_enemy"})
+    game.avatar(b, {model: model})
+    game.pacer(b, {dir: vec3(dir, 0, 0), speed: ss_opt(speed, 2.2), turn_at: ["wall", "edge", "kin"]})
+    game.health(b, {max: 1, team: 2, hurt_by: {contact_above: 1, melee: 1, script: 1}, hurts_on_contact: {side: 1}, stomp_bounce: 13})
+    return b
+}
+
+// A flier bobbing in place (amp is a vec3 swing): stompable, hurts from the
+// side and from below.
+fn ss_flier(model, pos, amp, hz, phase) {
+    let b = game.box({pos: pos, size: vec3(1.0, 0.9, 1.0), collide: false, hidden: true, color: #xffffff, tag: "ss_enemy"})
+    game.avatar(b, {model: model})
+    game.motor(b, {kind: "bob", amp: amp, hz: ss_opt(hz, 0.35), phase: ss_opt(phase, 0.0)})
+    game.health(b, {max: 1, team: 2, hurt_by: {contact_above: 1, melee: 1, script: 1}, hurts_on_contact: {side: 1, below: 1}, stomp_bounce: 13})
+    return b
+}
+
+// ── pickups ──────────────────────────────────────────────────────────────
+
+fn ss_pickup(model, pos, tag, size) {
+    return game.box({model: model, pos: pos, size: vec3(size, size, size), sensor: true, tag: tag})
+}
+fn ss_spark(model, pos) {
+    let id = ss_pickup(model, pos, "ss_spark", 0.8)
+    game.motor(id, {kind: "spin", rate: 2.6})
+    return id
+}
+fn ss_spark_line(model, a, b, n) {
+    for i in 0..n { ss_spark(model, lerp(a, b, i / max(n - 1, 1))) }
+}
+// An arc over a jump, peaking `h` above the straight line.
+fn ss_spark_arc(model, a, b, n, h) {
+    for i in 0..n {
+        let t = i / max(n - 1, 1)
+        ss_spark(model, lerp(a, b, t) + vec3(0, h * 4.0 * t * (1.0 - t), 0))
+    }
+}
+
+// ── depth dressing ───────────────────────────────────────────────────────
+
+// Repeat `model` along x from x0 to x1 at height y and depth z, every
+// `spacing` metres, with deterministic jitter. o: {scale, scale_var, jitter,
+// yaw_var, seed, hue, sat, val, y_var}.
+fn ss_row(model, x0, x1, y, z, spacing, o) {
+    let seed = ss_opt(o["seed"], 1.0) * 7.31
+    let n = max(1, floor((x1 - x0) / spacing))
+    for i in 0..n {
+        let r = ss_rand(seed + i * 1.618)
+        let x = x0 + spacing * (i + 0.5) + (r - 0.5) * spacing * ss_opt(o["jitter"], 0.5)
+        let s = ss_opt(o["scale"], 1.0) * (1.0 + (ss_rand(seed + i * 2.71) - 0.5) * ss_opt(o["scale_var"], 0.3))
+        let yaw = (ss_rand(seed + i * 3.3) - 0.5) * ss_opt(o["yaw_var"], 0.6)
+        let yy = y + (ss_rand(seed + i * 4.1) - 0.5) * ss_opt(o["y_var"], 0.0)
+        game.model(model, {pos: vec3(x, yy, z), scale: s, yaw: yaw, hue: ss_opt(o["hue"], 0), sat: ss_opt(o["sat"], 1.0), val: ss_opt(o["val"], 1.0), exact: true, snap: "none", collide: false, tag: "scenery"})
+    }
+}
+
+// Scatter n copies of `models` (a list, walked in turn) between x0..x1 and
+// depths z0..z1 at height y.
+fn ss_scatter(models, x0, x1, y, z0, z1, n, o) {
+    let seed = ss_opt(o["seed"], 1.0) * 5.77
+    for i in 0..n {
+        let x = x0 + (x1 - x0) * ((i + ss_rand(seed + i * 1.3)) / n)
+        let z = z0 + (z1 - z0) * ss_rand(seed + i * 2.9)
+        let s = ss_opt(o["scale"], 1.0) * (0.75 + 0.5 * ss_rand(seed + i * 3.7))
+        game.model(models[i % models.len()], {pos: vec3(x, y + (ss_rand(seed + i * 6.1) - 0.5) * ss_opt(o["y_var"], 0.0), z), scale: s, yaw: ss_rand(seed + i * 4.3) * TAU * ss_opt(o["spin"], 1.0), hue: ss_opt(o["hue"], 0), sat: ss_opt(o["sat"], 1.0), val: ss_opt(o["val"], 1.0), exact: true, snap: "none", collide: false, tag: "scenery"})
+    }
+}
+
+// ── camera ───────────────────────────────────────────────────────────────
+
+// A camera zone for game.side_camera({zones: [...]}): a rect of the plane
+// (min/max are vec2 or vec3, x and y used). o: {zoom, offset, pitch, frame,
+// hold_y}.
+fn ss_zone(min, max, o) {
+    return {min: min, max: max, zoom: ss_opt(o["zoom"], 1.0), offset: ss_opt(o["offset"], vec2(0, 0)), pitch: o["pitch"], frame: ss_opt(o["frame"], false), hold_y: o["hold_y"]}
+}
+
+// ── models ───────────────────────────────────────────────────────────────
+
+// The soft front edge of a platform top, `len` long along x, centred on its
+// origin, sitting on the top at the front face. kind: "grass" (a turf roll
+// with drooping blades), "snow" (a pillowy drift with icicles), "moss",
+// "brass" (a riveted trim), "crust" (dark rock with glowing seams).
+// o: {kind, len, top, under, glow, seed}.
+fn ss_lip_model(name, o) {
+    let m = game.model_new(name, {class: "prop"})
+    let kind = ss_opt(o["kind"], "grass")
+    let len = ss_opt(o["len"], 4.0)
+    let top = ss_opt(o["top"], #x6cc24a)
+    let under = ss_opt(o["under"], #x3f7a2a)
+    let seed = ss_opt(o["seed"], 1.0) * 3.1
+    if kind == "brass" {
+        let trim = m.material({color: top, metallic: 0.8, roughness: 0.3})
+        let rivet = m.material({color: under, metallic: 0.9, roughness: 0.25})
+        let band = m.box({size: vec3(len, 0.34, 0.2), radius: 0.06, pos: vec3(0, -0.17, 0.08), material: trim})
+        for i in 0..floor(len / 0.5) {
+            let r = m.sphere({radius: 0.05, pos: vec3(-len * 0.5 + 0.25 + i * 0.5, -0.17, 0.2), material: rivet})
+        }
+        return m.build()
+    }
+    if kind == "crust" {
+        let rock = m.material({color: top, roughness: 0.85, pattern: {kind: "fbm", color: top * 0.6, scale: vec2(3, 1), size: 128, seed: seed}})
+        let glow = m.material({color: under, emissive: under, emissive_strength: 3.0})
+        let roll = m.box({size: vec3(len + 0.1, 0.5, 0.5), radius: 0.22, pos: vec3(0, -0.12, 0), material: rock})
+        for i in 0..3 {
+            let x = -len * 0.4 + len * 0.4 * i + (ss_rand(seed + i) - 0.5) * 0.6
+            let seam = m.box({size: vec3(0.08, 0.5, 0.06), pos: vec3(x, -0.35, 0.24), rot: vec3(0, 0, (ss_rand(seed + i * 2.0) - 0.5) * 50), material: glow})
+        }
+        return m.build()
+    }
+    let top_mat = m.material({color: top, roughness: 0.85, pattern: {kind: "perlin", color: top * 0.8, scale: vec2(4, 1), size: 128, seed: seed}})
+    let under_mat = m.material({color: under, roughness: 0.9})
+    // The roll: a rounded bar hanging a little over the front face.
+    let roll = m.capsule({radius: 0.26, height: len + 0.5, pos: vec3(0, -0.1, 0.05), rot: vec3(0, 0, 90), scale: vec3(1, 1, 0.8), material: top_mat})
+    if kind == "snow" {
+        let ice_mat = m.material({color: #xcfeaff, roughness: 0.12, metallic: 0.1, emissive: #x8fd8ff, emissive_strength: 0.2})
+        for i in 0..5 {
+            let x = -len * 0.5 + len * (i + 0.2 + 0.6 * ss_rand(seed + i)) / 5.0
+            let h = 0.25 + 0.45 * ss_rand(seed + i * 3.3)
+            let ice = m.cone({radius: 0.08, top_radius: 0.0, height: h, pos: vec3(x, -0.32 - h * 0.5, 0.12), rot: vec3(180, 0, 0), material: ice_mat})
+        }
+        for i in 0..3 {
+            let puff = m.sphere({radius: 0.32, pos: vec3(-len * 0.35 + len * 0.35 * i, 0.02, -0.05), scale: vec3(1.5, 0.55, 1.0), material: top_mat})
+        }
+        return m.build()
+    }
+    // Grass and moss: blades drooping over the edge.
+    let blades = floor(len * 5.0)
+    for i in 0..blades {
+        let x = -len * 0.5 + len * (i + ss_rand(seed + i)) / blades
+        let h = 0.18 + 0.3 * ss_rand(seed + i * 2.3)
+        let tilt = 30 + 60 * ss_rand(seed + i * 4.7)
+        let bl = m.cone({radius: 0.045, top_radius: 0.0, height: h, pos: vec3(x, -0.12 - h * 0.35, 0.2 + h * 0.3), rot: vec3(tilt + 90, 0, (ss_rand(seed + i * 5.9) - 0.5) * 40), material: if i % 3 == 0 { under_mat } else { top_mat }, segments: 4})
+    }
+    return m.build()
+}
+
+// A rounded end for a run of ground (placed at each end, the far one turned
+// round): a boulder shoulder over the corner. o: {top, side, size, seed}.
+fn ss_cap_model(name, o) {
+    let m = game.model_new(name, {class: "prop"})
+    let s = ss_opt(o["size"], 1.0)
+    let top = m.material({color: ss_opt(o["top"], #x6cc24a), roughness: 0.85, pattern: {kind: "perlin", color: ss_opt(o["top"], #x6cc24a) * 0.8, scale: vec2(3, 3), size: 128}})
+    let side = m.material({color: ss_opt(o["side"], #x7a6a58), roughness: 0.9, pattern: {kind: "fbm", color: ss_opt(o["side"], #x7a6a58) * 0.7, scale: vec2(2, 2), size: 128}})
+    let shoulder = m.sphere({radius: 1.1 * s, pos: vec3(0, -0.55 * s, 1.0), scale: vec3(0.55, 0.7, 1.35), material: side})
+    let crown = m.sphere({radius: 0.9 * s, pos: vec3(0.05, -0.12 * s, 1.0), scale: vec3(0.5, 0.25, 1.4), material: top})
+    let foot = m.sphere({radius: 1.0 * s, pos: vec3(-0.1, -2.2 * s, 0.9), scale: vec3(0.45, 1.1, 1.1), material: side})
+    return m.build()
+}
+
+// A platform slab of exact size (a moving or crumbling platform's look).
+// o: {size (vec3), top, side, trim, kind: "stone"|"metal"|"ice"|"crust"}.
+fn ss_slab_model(name, o) {
+    let m = game.model_new(name, {class: "prop"})
+    let size = ss_opt(o["size"], vec3(3, 0.8, 2.4))
+    let kind = ss_opt(o["kind"], "stone")
+    let top = ss_opt(o["top"], #x6cc24a)
+    let side = ss_opt(o["side"], #x8a8070)
+    let metal = if kind == "metal" { 0.75 } else { 0.0 }
+    let top_mat = m.material({color: top, roughness: if kind == "ice" { 0.1 } else { 0.7 }, metallic: metal * 0.5, pattern: {kind: "perlin", color: top * 0.85, scale: vec2(3, 2), size: 64}})
+    let side_mat = m.material({color: side, roughness: 0.6, metallic: metal, pattern: {kind: if kind == "metal" { "vents" } else { "fbm" }, color: side * 0.7, scale: vec2(3, 1), size: 128}})
+    let trim_mat = m.material({color: ss_opt(o["trim"], side * 0.6), metallic: metal, roughness: 0.4, emissive: if kind == "crust" { ss_opt(o["trim"], #xff6a20) } else { #x000000 }, emissive_strength: if kind == "crust" { 2.5 } else { 0.0 }})
+    let body = m.box({size: vec3(size.x, size.y * 0.75, size.z), radius: 0.1, pos: vec3(0, -size.y * 0.125, 0), material: side_mat})
+    let top_part = m.box({size: vec3(size.x + 0.06, size.y * 0.3, size.z + 0.06), radius: 0.09, pos: vec3(0, size.y * 0.35, 0), material: top_mat})
+    let trim = m.box({size: vec3(size.x * 0.96, 0.08, 0.06), pos: vec3(0, -size.y * 0.15, size.z * 0.5 + 0.02), material: trim_mat})
+    return m.build()
+}
+
+// A strip of spikes 2 m long, points up. o: {color, base}.
+fn ss_spike_model(name, o) {
+    let m = game.model_new(name, {class: "prop"})
+    let spike = m.material({color: ss_opt(o["color"], #xd8dce6), metallic: 0.6, roughness: 0.3})
+    let base_mat = m.material({color: ss_opt(o["base"], #x3a3440), roughness: 0.7})
+    let base = m.box({size: vec3(2.0, 0.16, 1.8), radius: 0.05, pos: vec3(0, 0.08, 0), material: base_mat})
+    for i in 0..4 {
+        for k in 0..2 {
+            let s = m.cone({radius: 0.2, top_radius: 0.0, height: 0.62, pos: vec3(-0.75 + i * 0.5, 0.45, -0.4 + k * 0.8), material: spike, segments: 6})
+        }
+    }
+    return m.build()
+}
+
+// A small glowing pickup: a faceted gem in a ring. o: {color, glow}.
+fn ss_spark_model(name, o) {
+    let m = game.model_new(name, {class: "prop"})
+    let c = ss_opt(o["color"], #xffd24a)
+    let gem_mat = m.material({color: c, metallic: 0.3, roughness: 0.2, emissive: c, emissive_strength: ss_opt(o["glow"], 1.4)})
+    let ring_mat = m.material({color: c * 0.8, metallic: 0.8, roughness: 0.3})
+    let gem = m.sphere({radius: 0.22, segments: 6, rings: 3, scale: vec3(1, 1.4, 0.7), material: gem_mat})
+    let ring = m.torus({radius: 0.3, tube: 0.04, rot: vec3(90, 0, 0), material: ring_mat})
+    return m.build()
+}
+
+// A background silhouette `len` wide: a ridge of `kind` "hills" (soft
+// rounded humps), "peaks" (sharp, with snow caps above snow_line), "spires"
+// (tall rock needles) or "towers" (a skyline of blocks). o: {kind, len,
+// height, color, cap, seed, snow_line}.
+fn ss_ridge_model(name, o) {
+    let m = game.model_new(name, {class: "prop"})
+    let kind = ss_opt(o["kind"], "hills")
+    let len = ss_opt(o["len"], 60.0)
+    let h = ss_opt(o["height"], 14.0)
+    let col = ss_opt(o["color"], #x4f7a5a)
+    let seed = ss_opt(o["seed"], 1.0) * 9.1
+    let body = m.material({color: col, roughness: 0.95, pattern: {kind: "fbm", color: col * 0.82, scale: vec2(5, 3), size: 128, seed: seed}})
+    let cap = m.material({color: ss_opt(o["cap"], #xf4f8ff), roughness: 0.8})
+    let win = m.material({color: ss_opt(o["windows"], #xffc060), emissive: ss_opt(o["windows"], #xffc060), emissive_strength: 3.0})
+    let n = if kind == "towers" { 9 } else { 7 }
+    let win_verts = []
+    let win_faces = []
+    for i in 0..n {
+        let x = -len * 0.5 + len * (i + 0.5) / n + (ss_rand(seed + i) - 0.5) * len / n * 0.6
+        let hh = h * (0.55 + 0.45 * ss_rand(seed + i * 2.2))
+        let w = len / n * (0.9 + 0.6 * ss_rand(seed + i * 3.4))
+        if kind == "hills" {
+            let h_part = m.sphere({radius: w * 0.75, pos: vec3(x, 0, 0), scale: vec3(1, hh / (w * 0.75), 0.45), segments: 18, rings: 9, material: body})
+        }
+        if kind == "peaks" {
+            let p = m.cone({radius: w * 0.7, top_radius: 0.0, height: hh, pos: vec3(x, hh * 0.5, 0), scale: vec3(1, 1, 0.5), segments: 7, material: body})
+            if hh > ss_opt(o["snow_line"], h * 0.5) {
+                let ch = hh * 0.32
+                let c = m.cone({radius: w * 0.7 * 0.32 + 0.1, top_radius: 0.0, height: ch + 0.1, pos: vec3(x, hh - ch * 0.5 + 0.02, 0), scale: vec3(1.02, 1, 0.52), segments: 7, material: cap})
+            }
+        }
+        if kind == "spires" {
+            let s = m.cone({radius: w * 0.3, top_radius: w * 0.05, height: hh * 1.4, pos: vec3(x, hh * 0.7, 0), scale: vec3(1, 1, 0.8), segments: 6, material: body})
+        }
+        if kind == "towers" {
+            let t = m.box({size: vec3(w * 0.6, hh, w * 0.5), pos: vec3(x, hh * 0.5, 0), material: body})
+            let tc = m.box({size: vec3(w * 0.66, hh * 0.05, w * 0.56), pos: vec3(x, hh, 0), material: cap})
+            // Lit windows on the front face: quads gathered into ONE mesh
+            // below (one draw, however many windows).
+            if ss_opt(o["windows"], nil) != nil {
+                for k in 0..floor(hh / 3.2) {
+                    if ss_rand(seed + i * 13.0 + k) > 0.45 {
+                        let cx = x + (ss_rand(seed + k * 7.0 + i) - 0.5) * w * 0.35
+                        let cy = 2.0 + k * 3.2
+                        let z = w * 0.25 + 0.03
+                        let hw = w * 0.06
+                        let n = win_verts.len()
+                        win_verts.push(vec3(cx - hw, cy - 0.45, z))
+                        win_verts.push(vec3(cx + hw, cy - 0.45, z))
+                        win_verts.push(vec3(cx + hw, cy + 0.45, z))
+                        win_verts.push(vec3(cx - hw, cy + 0.45, z))
+                        win_faces.push([n, n + 1, n + 2, n + 3])
+                    }
+                }
+            }
+        }
+    }
+    let base = m.box({size: vec3(len, h * 0.35, 4), pos: vec3(0, -h * 0.1, 0), material: body})
+    if win_faces.len() > 0 {
+        let windows = m.mesh(win_verts, win_faces, {material: win})
+    }
+    return m.build()
+}
+
+// A soft cloud bank (lit white puffs), `len` wide. o: {len, color, glow, seed}.
+fn ss_cloud_model(name, o) {
+    let m = game.model_new(name, {class: "prop"})
+    let len = ss_opt(o["len"], 12.0)
+    let c = ss_opt(o["color"], #xffffff)
+    let puff = m.material({color: c, roughness: 1.0, emissive: c, emissive_strength: ss_opt(o["glow"], 0.25)})
+    let seed = ss_opt(o["seed"], 1.0) * 4.3
+    for i in 0..6 {
+        let x = -len * 0.5 + len * (i + 0.5) / 6.0
+        let r = len * (0.1 + 0.08 * ss_rand(seed + i))
+        let p = m.sphere({radius: r, pos: vec3(x, r * 0.35 * ss_rand(seed + i * 2.0), 0), scale: vec3(1.3, 0.8, 0.7), segments: 10, rings: 6, material: puff})
+    }
+    return m.build()
+}

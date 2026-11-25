@@ -1,0 +1,344 @@
+// PARTICLES: a stateless sheet of sprites whose every position is a closed
+// form of (id, seeds, life, time). The sheet is built once; the vertex
+// shader places every particle each frame, so a frame costs no CPU.
+//
+// Modes (`mode:`): burst (fireworks shells), fountain, tunnel (a stream
+// flowing past the camera), vortex (five braided strands), rain, galaxy,
+// image (a 16:9 grid carrying input0's pixels, swirling away and back),
+// clouds, phyllo (a sunflower spiral pulsing on the beat).
+//
+// What the sheet carries, per quad: pos = the corner (-0.5..0.5), id =
+// particle index, normal = a random unit direction, aux = its spawn phase
+// 0..1 (a burst shell's shared phase), uv = the corner uv, r0/r1 = two
+// uniform randoms. shape = (mode, spread, size, grid width), flow =
+// (rate, gravity, swirl, stretch), ext = (streak, heat, -, -).
+//
+// The look: particles are HDR light. A particle's motion over its life is
+// traced back a moment (fx_center at an earlier life) and the sprite is
+// drawn as a streak along it, so sparks, rain and the tunnel stream read
+// as motion; young particles burn hot (above 1, for the glow) and cool as
+// they age; depth fades them toward the ground colour with `fog`.
+mod.draw.DrawVjFxParticles = mod.draw.DrawVjFxBase{
+    // (sprite uv, streak length in sprite sizes, -): one varying (float
+    // varyings beside a vec2 do not survive the packing).
+    v_misc: varying(vec4f)
+
+    hash1: fn(x: float) -> float {
+        return fract(sin(x * 12.9898) * 43758.5453)
+    }
+
+    // THE MOTION PROGRAM (a document hook): where particle `id` is at life
+    // fraction `t01` of respawn cycle `cyc`. Every mode is a closed form.
+    fx_center: fn(mode: float, id: float, dir: vec3, t01: float, cyc: float, r0: float, r1: float) -> vec3 {
+        let spread = self.shape.y
+        let tau = 6.2831853
+        let grav = self.flow.y
+        let swirl = self.flow.z
+        if mode < 0.5 {
+            // BURST: shells staggered around the volume (a shell's sparks
+            // share their spawn phase); drag opens each shell, gravity
+            // pulls it into a droop, a little per-spark speed spread gives
+            // the shell depth.
+            let shell = floor(modf(id, 10.0))
+            let sh = shell + cyc * 10.0
+            let origin = vec3(
+                (self.hash1(sh * 1.7 + 3.0) - 0.5) * spread * 1.4,
+                (self.hash1(sh * 2.3 + 7.0) - 0.2) * spread * 0.8,
+                (self.hash1(sh * 3.1 + 11.0) - 0.5) * spread * 1.4
+            )
+            let k = 3.0
+            let drag = (1.0 - exp(0.0 - k * t01 * 2.2)) / k
+            let speed = spread * (0.55 + 0.20 * r1)
+            let fall = grav * t01 * t01 * spread * 0.35
+            return origin + dir * speed * drag - vec3(0.0, fall, 0.0)
+        }
+        if mode < 1.5 {
+            // FOUNTAIN: a cone up from the floor, a parabolic fall.
+            let t = t01 * 2.0
+            let v = vec3(dir.x * 0.4, abs(dir.y) * 1.1 + 0.9, dir.z * 0.4) * (spread * (0.5 + 0.5 * r1))
+            let g = grav * spread * 1.1
+            return vec3(0.0, 0.0 - spread * 0.55, 0.0) + v * t - vec3(0.0, 0.5 * g * t * t, 0.0)
+        }
+        if mode < 2.5 {
+            // TUNNEL FLOW: rings of particles streaming past the camera.
+            let ang = r1 * tau + self.time_beat.x * swirl * (0.3 + r0 * 0.4)
+            let rad = spread * (0.45 + 0.55 * r0)
+            let z = mix(0.0 - spread * 6.0, 2.5, t01)
+            return vec3(cos(ang) * rad, sin(ang) * rad, z)
+        }
+        if mode < 3.5 {
+            // VORTEX: five braided strands rising in a helix. The spin
+            // rides THE CYCLE's seconds when the document declares
+            // `loop_secs`, else run time.
+            let arm = floor(modf(id, 5.0))
+            let y = (fract(t01 + r1) * 2.0 - 1.0) * spread * 0.85
+            let y01 = y / (spread * 0.85)
+            let rad = spread * (0.20 + 0.30 * r0) * (0.55 + 0.45 * abs(y01))
+            let mut st = self.time_beat.x
+            if self.cycle.z > 0.0 {
+                st = self.cycle.y
+            }
+            let ang = arm * 1.2566371 + y01 * 2.4 + st * swirl * 0.9 + r1 * 0.45
+            return vec3(cos(ang) * rad, y, sin(ang) * rad)
+        }
+        if mode < 4.5 {
+            // RAIN: sheets falling through the volume with a little wind.
+            let x = (self.hash1(id * 3.7 + cyc) - 0.5) * spread * 2.2
+            let z = (self.hash1(id * 5.1 + cyc * 1.3) - 0.5) * spread * 2.2
+            let y = mix(spread, 0.0 - spread, t01)
+            let windx = sin(self.time_beat.x * 0.7 + id) * 0.3
+            return vec3(x + windx * t01 * spread * 0.2, y, z)
+        }
+        if mode < 5.5 {
+            // GALAXY: a spiral-armed disc, inner stars orbiting faster, a
+            // thin disc thickening toward the centre; one star in eight
+            // makes the round bulge (slow, swollen by the beat).
+            if modf(id, 8.0) < 0.5 {
+                let br = pow(r0, 1.6) * spread * 0.2 * (1.0 + self.time_beat.w * 0.08)
+                let spin = self.time_beat.x * swirl * 0.35
+                let bd = vec3(dir.x * cos(spin) - dir.z * sin(spin), dir.y * 0.6, dir.x * sin(spin) + dir.z * cos(spin))
+                return bd * br
+            }
+            let rad = sqrt(r0) * spread
+            let arm = floor(modf(id, 3.0))
+            let ang = rad * 1.9 + arm * 2.0944 + self.time_beat.x * swirl * 0.55 / (0.25 + rad / spread) + r1 * 0.9
+            let y = (r1 - 0.5) * spread * 0.10 * (1.2 - rad / spread)
+            return vec3(cos(ang) * rad, y, sin(ang) * rad)
+        }
+        if mode < 6.5 {
+            // IMAGE: home on a 16:9 picture-plane grid (shape.w columns,
+            // w * 9/16 rows); a swirl carries the pixels away and back.
+            let w = self.shape.w
+            let h = ceil(w * 0.5625)
+            let gx = modf(id, w)
+            let gy = floor(id / w)
+            let home = vec3((gx / w - 0.5) * spread * 1.6, (0.5 - gy / h) * spread * 0.9, 0.0)
+            let diss = 0.5 - 0.5 * cos(self.time_beat.y * 0.7853982)
+            let ang2 = r0 * tau + self.time_beat.x * 0.8
+            let away = vec3(
+                cos(ang2) * (0.4 + r1) * spread * 0.8,
+                sin(ang2 * 1.3) * (0.4 + r0) * spread * 0.5,
+                (r1 - 0.5) * spread * 1.5
+            )
+            return home + away * diss * diss
+        }
+        if mode < 7.5 {
+            // CLOUDS: puff clusters drifting with the wind, breathing.
+            let cl = floor(modf(id, 9.0))
+            let ctr = vec3(
+                (self.hash1(cl * 5.1 + 2.0) - 0.5) * spread * 2.4,
+                (self.hash1(cl * 7.3 + 5.0) - 0.2) * spread * 0.5,
+                (self.hash1(cl * 9.7 + 8.0) - 0.5) * spread * 1.6
+            )
+            let wind = modf(self.time_beat.x * swirl * 0.25, spread * 4.0)
+            let puff = dir * (spread * (0.14 + 0.30 * r0)) * (0.9 + 0.1 * sin(self.time_beat.x * 0.6 + r1 * tau))
+            let x = modf(ctr.x + wind + spread * 2.0, spread * 4.0) - spread * 2.0
+            return vec3(x, ctr.y, ctr.z) + puff
+        }
+        // PHYLLOTAXIS: the golden-angle sunflower; florets pulse outward
+        // on the beat and ripple in height.
+        let fi = id + 1.0
+        let rad2 = sqrt(fi / 900.0) * spread * (0.9 + self.time_beat.w * 0.25)
+        let ang3 = fi * 2.3999632
+        let lift = sin(rad2 / spread * 3.0 + self.time_beat.x * 0.8) * spread * 0.12
+        return vec3(cos(ang3) * rad2, lift, sin(ang3) * rad2)
+    }
+
+    // The sprite (a document hook), premultiplied: a hot core in a soft
+    // halo; in image mode a pixel is a rounded LED square with a bright
+    // face and a faint glow, so the picture reads as lit pixels.
+    fx_sprite: fn(uv: vec2, tint: vec4) -> vec4 {
+        let p = abs(uv - vec2(0.5, 0.5)) * 2.0
+        if self.shape.x > 5.5 && self.shape.x < 6.5 {
+            let q = max(p - vec2(0.3, 0.3), vec2(0.0, 0.0))
+            let sd = length(q) - 0.28
+            let face = 1.0 - smoothstep(-0.06, 0.02, sd)
+            let glow = exp(0.0 - dot(p, p) * 3.0) * 0.12
+            let lift = 0.6 + 0.25 * (1.0 - smoothstep(0.0, 0.6, length(p)))
+            return vec4(tint.xyz * ((face * lift + glow) * tint.w), 0.0)
+        }
+        let d = length(uv - vec2(0.5, 0.5)) * 2.0
+        let core = exp(0.0 - d * d * 14.0) * 1.4
+        let halo = (1.0 - smoothstep(0.1, 1.0, d)) * 0.45
+        let a = (core + halo) * tint.w
+        return vec4(tint.xyz * a, 0.0)
+    }
+
+    // The tint over a life (a document hook): t = life 0..1, attr = (id,
+    // spawn phase, hue, rnd). Young sparks run white-hot and cool into the
+    // palette; the beat pumps them.
+    fx_color: fn(t: float, attr: vec4, normal: vec3, wpos: vec3) -> vec4 {
+        let base = self.col_a.mix(self.col_b, attr.z).xyz
+        let hot = base + vec3(0.6, 0.5, 0.4) * pow(1.0 - t, 6.0)
+        let fade = (1.0 - t) * smoothstep(0.0, 0.08, t)
+        let boost = 0.85 + self.time_beat.w * 0.9
+        return vec4(hot * boost, fade)
+    }
+
+    vertex: fn() {
+        let mode = self.shape.x
+        let id = self.geom.geom_id
+        let dir = self.geom.geom_normal
+        let phase = self.geom.geom_pad
+        let rate = self.flow.x
+        // THE BOUNDED LIFE CLOCK: whole cycles (a seed) and the fraction
+        // `phase` must survive, split so an hours-old clock keeps every
+        // particle's own phase.
+        let tc = self.time_beat.x * rate
+        let cycles = fract(tc) + phase
+        let t01 = fract(cycles)
+        let cyc = floor(cycles) + floor(tc)
+        // A new seed every respawn, so a particle's next life differs.
+        let r0 = fract(self.geom.geom_tail_pad_0 + fract(cyc * 0.6180339))
+        let r1 = fract(self.geom.geom_tail_pad_1 + fract(cyc * 0.7548776))
+        let center = self.fx_center(mode, id, dir, t01, cyc, r0, r1)
+        let world = self.draw_list.view_transform * vec4(center.x, center.y, center.z, 1.0)
+        let view_pos = self.draw_pass.camera_view * world
+
+        // THE STREAK: the same particle a moment earlier in its life (a
+        // 0.3 s trail scaled by `streak`), in view space. A particle
+        // whose life stands still (rate 0) has no trail.
+        let streak = self.ext.x
+        let mut travel = vec2(0.0, 0.0)
+        if streak > 0.001 && rate > 0.00001 {
+            let back = min(rate * 0.3 * streak, t01)
+            let prev = self.fx_center(mode, id, dir, t01 - back, cyc, r0, r1)
+            let vprev = self.draw_pass.camera_view * (self.draw_list.view_transform * vec4(prev.x, prev.y, prev.z, 1.0))
+            travel = view_pos.xy - vprev.xy
+        }
+        let len = length(travel)
+
+        // Size: a taper over the life, the beat's pump, and (in a living
+        // stream) a small ignition so a newborn cluster is a spark, not a
+        // blot.
+        let ignite = mix(1.0, 0.35 + 0.65 * smoothstep(0.0, 0.06, t01), step(0.00001, rate))
+        let size = self.shape.z * (0.6 + 0.8 * r0) * (1.0 - t01 * 0.5) * (1.0 + self.time_beat.w * 0.5) * ignite
+        let stretch = self.flow.w
+        let corner = self.geom.geom_pos
+        let mut offset = vec2(corner.x * size, corner.y * size * stretch)
+        if len > size * 0.05 {
+            // Along the motion: the quad spans the traced path and the
+            // sprite's own size at both ends.
+            let along = travel / len
+            let across = vec2(0.0 - along.y, along.x)
+            let l = size * stretch + len
+            offset = across * (corner.x * size) + along * (corner.y * l - len * 0.5)
+        }
+        let billboard = vec4(view_pos.x + offset.x, view_pos.y + offset.y, view_pos.z, view_pos.w)
+
+        // Hue: a burst colours per shell per cycle, everything else per
+        // particle.
+        let mut hue = r0
+        if mode < 0.5 {
+            let shell = floor(modf(id, 10.0))
+            hue = self.hash1(shell * 3.7 + cyc * 0.61 + 5.0)
+        }
+        let attr = vec4(id, phase, hue, r1)
+        let mut tint = self.fx_color(t01, attr, dir, world.xyz)
+
+        // CONTENT COUPLING: every particle takes the channel video's texel
+        // at its own screen position (fog.z, pre-gated), so the swarm
+        // paints the clip in dots over the family's backdrop.
+        let cc = self.draw_pass.camera_projection * view_pos
+        let suv = clamp(vec2(cc.x, 0.0 - cc.y) / max(cc.w, 0.0001) * 0.5 + vec2(0.5, 0.5), vec2(0.0, 0.0), vec2(1.0, 1.0))
+        let vtex = self.tex0.sample_nearest(suv, 0.0)
+        tint = vec4(tint.xyz.mix(vtex.xyz * (1.0 + 0.6 * self.time_beat.w), clamp(self.fog.z * 1.2, 0.0, 1.0)), tint.w)
+        if mode > 5.5 && mode < 6.5 {
+            // IMAGE: the tint IS the texel this particle carries.
+            let w = self.shape.w
+            let h = ceil(w * 0.5625)
+            let uv = vec2(modf(id, w) / w, floor(id / w) / h)
+            let texel = self.tex0.sample_nearest(uv, 0.0)
+            tint = vec4(texel.xyz * (1.0 + self.time_beat.w * 0.5), 1.0)
+        }
+
+        // HDR: a newborn spark (burst, fountain) burns past 1 (the glow
+        // takes it) and the beat lifts every particle; `heat` scales it,
+        // 0 keeps the plain tint.
+        let youth = pow(1.0 - t01, 12.0) * step(0.00001, rate) * step(mode, 1.5)
+        let heat = 1.0 + self.ext.y * (youth * 0.6 + self.time_beat.w * 0.2)
+        // Depth: far particles fade toward the ground (the document's fog).
+        let dist = length(view_pos.xyz)
+        let depth = mix(1.0, exp(0.0 - dist * self.fog.x), 0.75)
+        self.v_color = vec4(tint.xyz * (heat * depth * self.fog.y), tint.w)
+        self.v_misc = vec4(self.geom.geom_uv.x, self.geom.geom_uv.y, clamp(len / max(size, 0.0001), 0.0, 8.0), 0.0)
+        self.vertex_pos = self.draw_pass.camera_projection * billboard
+        return self.vertex_pos
+    }
+
+    pixel: fn() {
+        let uv = self.v_misc.xy
+        if self.v_misc.z > 0.05 {
+            // A streak (uv.y 0 = the older end, 1 = now), in sprite sizes:
+            // the head is the round sprite centred at k + 0.5; behind it
+            // the sprite's profile across, fading toward where it was.
+            let k = self.v_misc.z
+            let y = uv.y * (1.0 + k)
+            let behind = step(y, k + 0.5)
+            let sy = mix(min(y - k, 1.0), 0.5, behind)
+            let f = clamp((y - 0.5) / k, 0.0, 1.0)
+            // Light spreads over the streak: a fast spark is dimmer per
+            // pixel than a slow one (a newborn shell does not blow out).
+            let w = mix(1.0, f * sqrt(f), behind) / (1.0 + k * mix(0.15, 0.35, behind))
+            return self.fx_sprite(vec2(uv.x, sy), self.v_color) * w
+        }
+        return self.fx_sprite(uv, self.v_color)
+    }
+}
+
+{
+    engine: "particles"
+    shader: "DrawVjFxParticles"
+    backdrop: 0.55
+    post: [mod.vjpost_types.Glow{strength: 0.8 threshold: 1.0}]
+    keys: {count: "n"}
+    enums: {mode: {burst: 0 fireworks: 0 fountain: 1 tunnel: 2 flow: 2 vortex: 3 rain: 4 galaxy: 5 image: 6 dissolve: 6 clouds: 7 phyllo: 8 bloom: 8}}
+
+    // One quad a particle. A burst's shells (id % 10) share their spawn
+    // phase: a shell's sparks ignite together or it reads as a cloud.
+    mesh: Kernel{
+        count: fn() { n }
+        topology: @quads
+        n: param(4000, 16, 30000)
+        mode: param(0, 0, 8)
+        v: emit_buffer(12, 4)
+        element: fn(i) {
+            let r0 = rand01(seed, i, 0)
+            let r1 = rand01(seed, i, 1)
+            let shell = i % 10
+            let phase = if mode < 0.5 { fract(float(shell) * 0.6180339 + rand01(seed, shell, 50) * 0.08) } else { rand01(seed, i, 2) }
+            let dir = rand_dir(seed, i, 3)
+            for k in 0..4 {
+                let c = vj.corner(k)
+                emit(v, vec3(c.x, c.y, 0.0), float(i), dir, phase, vj.corner_uv(k), r0, r1)
+            }
+        }
+    }
+
+    frame: Kernel{
+        n: param(4000, 16, 30000)
+        mode: param(0, 0, 8)
+        spread: param(6, 0.01, 200)
+        size: param(0.1, 0.001, 10)
+        rate: param(0.4, 0, 20)
+        gravity: param(1, -20, 20)
+        swirl: param(1, -20, 20)
+        stretch: param(1, 0.05, 40)
+        streak: param(1, 0, 8)
+        heat: param(1, 0, 4)
+        shape: output(vec4)
+        flow: output(vec4)
+        ext: output(vec4)
+        frame_target: output(vec4)
+        frame_height: output(f32)
+        element: fn(i) {
+            // Image mode: a 16:9 grid of square cells; the others square.
+            let w = if mode > 5.5 && mode < 6.5 { ceil(sqrt(n * 16.0 / 9.0)) } else { ceil(sqrt(n)) }
+            shape[0] = vec4(mode, spread, size, max(w, 1.0))
+            flow[0] = vec4(rate, gravity, swirl, stretch)
+            ext[0] = vec4(streak, heat, 0.0, 0.0)
+            frame_target[0] = vec4(0.0, 0.0, 0.0, spread * 2.2)
+            frame_height[0] = spread * 0.25
+        }
+    }
+}

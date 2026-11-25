@@ -1,0 +1,23 @@
+// TEAR ZONE — two lines of type that hold perfectly still while one side
+// of them shreds: the letters are torn into flickering triangular shards,
+// as if the signal were being ripped off the page, and the torn zone
+// roams — it sweeps from one end of the words to the other across two
+// bars and flares wider on every hit.
+//
+// Drawn by the kinetic kit `365_danger_band` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "Tear Zone"
+    engine: "kinetic"
+    kit: "365_danger_band"
+    category: "generative"
+    seed: 32
+    text_source: "literal"
+    text: "HOLD STILL\nIT BREAKS"
+    case: "upper"
+    color_bg: #x0d0f12
+    color_a: #xeef1e6
+    color_b: #x23303a
+    color_c: #xff5a36
+}

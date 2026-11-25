@@ -1,0 +1,58 @@
+// AMIGA PLASMA — the oldest demo effect there is, as a place (the
+// demoscene kit): the four summed sine fields become a lit sea under a
+// low flying camera, coloured through the 32-step palette. The music plays
+// it:
+//   * the palette CYCLES one step per beat (eased, so it glides)
+//   * the kick throws a shock ring across the sea and tightens the field
+//   * mids twist the field, the bass swells it
+//   * CHUNK turns the smooth sea into chunky stepped columns, the Amiga
+//     pixel as a voxel
+//   * quiet passages drain the colour toward a dim two-tone; drops blaze
+//
+// Dials: CHUNK steps the sea into voxel columns, CYCLE sets the palette's
+// notch per beat, SHOCK the kick's ring, LIGHT dims or lifts the whole
+// scene, COLOUR drains the sea toward grey (it rests at 1, the full
+// colour), SKY darkens or burns the dusk sky and its horizon glow.
+{
+    name: "Amiga Plasma"
+    engine: "demoscene"
+    category: "generative"
+    seed: 1
+
+    routine: "plasma"
+
+    beat_pulse: 0.8
+    // LIGHT (p4): the scene's light gain, 0.4..1.6.
+    glow: "1.0 + 1.2*(p4 - 0.5)"
+
+    dials: [
+        {name: "CHUNK", bind: "p0", default: 0.5},
+        {name: "CYCLE", bind: "p1", default: 0.5},
+        {name: "SHOCK", bind: "p2", default: 0.5},
+        {name: "LIGHT", bind: "p4", default: 0.5},
+        {name: "COLOUR", bind: "p5", default: 1.0},
+        {name: "SKY", bind: "p6", default: 0.5}
+    ]
+
+    color_bg: #x06021a
+    color_a: #xff2a8a
+    color_b: #x21e6ff
+    color_c: #xfff9b0
+
+    // THE LOOK'S LAST WORD LIVES HERE: every pixel the kit draws passes
+    // through this grade (c premultiplied, alpha 0 = additive light; part
+    // = which piece of the scene, see the kit's header). Rewrite it to
+    // re-grade the effect; the scene, its motion and the sound keep working.
+    shader: draw.DrawVjFxDemo {
+        fx_color: fn(c: vec4, part: float) -> vec4 {
+            // The beat lifts the light a touch.
+            let lit = c.xyz * (1.0 + 0.08 * self.time_beat.w)
+            // COLOUR (p5): toward the pixel's own grey (0 at rest, 1).
+            let grey = dot(lit, vec3(0.3, 0.55, 0.15))
+            let sat = (lit - vec3(grey, grey, grey)) * (self.user_b.y - 1.0)
+            // SKY (p6): the sky quad (part 3), 0.1..1.9 (0 at mid-knob).
+            let sky = lit * ((self.user_b.z - 0.5) * 1.8 * step(2.5, part) * step(part, 3.5))
+            return vec4(lit + sat + sky, c.w)
+        }
+    }
+}

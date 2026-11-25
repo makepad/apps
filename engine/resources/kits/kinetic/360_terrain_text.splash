@@ -1,0 +1,163 @@
+// TERRAIN TEXT — the title tiled at an angle and poured diagonally down a
+// jagged landscape built from the sound: the land is stepped into forty
+// frequency columns, higher toward the sides, its ridges flowing toward
+// the camera with the beat; the bass lifts the whole range, the kick
+// shoves the lettering on, ridges burn and valleys go dark, and the far
+// land sinks into the fog.
+// Pattern: A PICTURE ON A SURFACE (see 354). The glyphs draw the text
+// fitted into a 4:1 picture; `surface(uv)` is a 30 x 30 heightfield (the
+// horizon at v = 0) and the look tiles the picture in a rotated brickwork
+// lattice over it. The land IS the spectrogram, as in vj: the far edge is
+// the newest spectrum row (self.audio_fft(f, age), bass in the middle
+// columns, highs at the sides) and each row nearer the camera is older
+// (~5.5 s at the near edge), so the music's shapes roll toward the eye; a
+// ridged noise floor that flows on the beat keeps it standing in silence.
+// The look lights the real surface normal (key, fill, rim) and the peaks
+// burn; the sky glows at the horizon where the new land is born.
+// Dials: PEAK HEIGHT, ROTATION (of the lattice, 45 degrees at mid),
+// SCROLL (how fast the lettering pours), ZOOM (how big the lettering is
+// laid, two thirds to twice), BURN (how far up the ridges burn, none to
+// every slope), HAZE (the fog over the far land, clear to three times),
+// SKY (the glow along the horizon where the new land rises, none to three
+// times), BEAT (how hard the beat drives the land and the lettering: 0 the
+// lettering pours at an even pace and nothing lifts, swells or burns on
+// the beat, 1 the shove on every kick and the swell; a light touch by
+// default).
+// The beat's envelope counts at half (`self.pulse * 0.5`: vj_fx's default
+// beat_pulse), times BEAT (`self.p_b.w`, read by position: the land is built
+// in both stages).
+Kinetic{
+    name: "Terrain Text"
+    text: "STAGE"  case: @upper  font: @bold
+    depth: 0.0
+    picture: {width: 1024 height: 256 view: 2.0}
+    grid: {u: 160 v: 160}
+    colors: {bg: #x05030a a: #xff3b6b b: #x1b0f3a c: #xfff0c8}
+    dials: {peak: 0.5 rotation: 0.5 pour: 0.5 zoom: 0.5 burn: 0.5 haze: 0.5 sky: 0.5 beat_amt: 0.25}
+    post: [Glow{threshold: 0.85 strength: 0.6}]
+    // The picture: the text fitted (its line box 90 % of the height).
+    glyph: fn(g, o) {
+        let k = min(0.92 * view_w / max(width, 0.001), 0.6 * view_h / max(height, 0.001))
+        o.pos = g.rest * k
+        o.scale = vec3(k)
+    }
+    // The corridor-mouth camera: high over the near edge, looking down the
+    // land (vj heightmap framing, cam_height 8.5, fov 60).
+    camera_fn: fn(c) {
+        c.eye = vec3(0.0, 8.5, 12.6)
+        c.target = vec3(0.0, 1.44, -6.0)
+        c.up = vec3(0.0, 1.0, 0.0)
+        c.fov = 60.0
+    }
+    hash2: fn(p: vec2) -> float {
+        return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453)
+    }
+    vnoise: fn(p: vec2) -> float {
+        let i = floor(p)
+        let f = fract(p)
+        let u = f * f * (vec2(3.0, 3.0) - f * 2.0)
+        return mix(mix(self.hash2(i), self.hash2(i + vec2(1.0, 0.0)), u.x), mix(self.hash2(i + vec2(0.0, 1.0)), self.hash2(i + vec2(1.0, 1.0)), u.x), u.y)
+    }
+    // The land's height 0.. at uv: forty stepped columns, a spectrogram
+    // (bass in the middle columns, highs at the sides; the far edge now,
+    // the near edge ~5.5 s ago), over a ridged idle floor that flows on
+    // the beat.
+    land: fn(uv: vec2) -> float {
+        let bin = floor(uv.x * 40.0) / 40.0
+        let side = abs(uv.x - 0.5) * 2.0
+        let f = 0.05 + 0.85 * abs(bin - 0.5) * 2.0
+        let spec = self.audio_fft(f, clamp(uv.y, 0.0, 1.0))
+        let q = vec2(bin * 9.0, uv.y * 11.0 - modf(self.beat * 0.25, 1024.0))
+        let n = self.vnoise(q) * 0.65 + self.vnoise(q * 2.1 + vec2(3.0, 7.0)) * 0.35
+        let ridge = 1.0 - abs(n * 2.0 - 1.0)
+        let idle = ridge * ridge * (0.45 + 0.2 * (self.pulse * 0.5) * self.p_b.w)
+        let bass = max(self.audio_env.x, 0.15 + 0.1 * (self.pulse * 0.5) * self.p_b.w)
+        return (max(spec * 1.3, idle) * (0.35 + 0.65 * side) + bass * 0.25) * knob(self.p.x)
+    }
+    // audio_fft for the pixel stage (a helper binds to one stage).
+    pfft: fn(f: float, age: float) -> float {
+        let rows = max(self.audio_dim.y, 1.0)
+        let x = (clamp(f, 0.0, 1.0) * (self.audio_dim.x - 1.0) + 0.5) / self.audio_meta.x
+        let back = clamp(age, 0.0, 1.0) * (rows - 1.0)
+        let row = modf(self.audio_dim.z - back + rows * 2.0, rows)
+        return self.audio_tex.sample_nearest(vec2(x, (row + 0.5) / self.audio_meta.y), 0.0).x
+    }
+    phash2: fn(p: vec2) -> float {
+        return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453)
+    }
+    pnoise: fn(p: vec2) -> float {
+        let i = floor(p)
+        let f = fract(p)
+        let u = f * f * (vec2(3.0, 3.0) - f * 2.0)
+        return mix(mix(self.phash2(i), self.phash2(i + vec2(1.0, 0.0)), u.x), mix(self.phash2(i + vec2(0.0, 1.0)), self.phash2(i + vec2(1.0, 1.0)), u.x), u.y)
+    }
+    // The same land for the pixel stage.
+    pland: fn(uv: vec2) -> float {
+        let bin = floor(uv.x * 40.0) / 40.0
+        let side = abs(uv.x - 0.5) * 2.0
+        let f = 0.05 + 0.85 * abs(bin - 0.5) * 2.0
+        let spec = self.pfft(f, clamp(uv.y, 0.0, 1.0))
+        let q = vec2(bin * 9.0, uv.y * 11.0 - modf(self.beat * 0.25, 1024.0))
+        let n = self.pnoise(q) * 0.65 + self.pnoise(q * 2.1 + vec2(3.0, 7.0)) * 0.35
+        let ridge = 1.0 - abs(n * 2.0 - 1.0)
+        let idle = ridge * ridge * (0.45 + 0.2 * (self.pulse * 0.5) * self.p_b.w)
+        let bass = max(self.audio_env.x, 0.15 + 0.1 * (self.pulse * 0.5) * self.p_b.w)
+        return (max(spec * 1.3, idle) * (0.35 + 0.65 * side) + bass * 0.25) * knob(self.p.x)
+    }
+    surface: fn(uv: vec2) -> vec3 {
+        let amp = 3.2 * (1.0 + (self.pulse * 0.5) * self.p_b.w * 0.35)
+        return vec3((uv.x - 0.5) * 30.0, self.land(uv) * amp, (uv.y - 0.5) * 30.0)
+    }
+    look: fn() -> vec4 {
+        if self.face < 5.5 {
+            return vec4(1.0, 1.0, 1.0, 1.0)
+        }
+        // Height 0..1 and the slope shade over a 0.012 step (as vj_fx's
+        // vertex stage did: it darkens the columns' walls).
+        let h = self.pland(self.luv)
+        let t = clamp(h * 1.4, 0.0, 1.0)
+        let hx = self.pland(self.luv + vec2(0.012, 0.0))
+        let hz = self.pland(self.luv + vec2(0.0, 0.012))
+        let shade = clamp(1.0 - (abs(hx - h) + abs(hz - h)) * 10.0, 0.35, 1.0)
+        // The title's lattice: rotated, rows offset like brickwork, poured
+        // along the diagonal (a steady flow plus a shove on every kick;
+        // less BEAT eases the shoved clock toward an even one at the same
+        // mean pace).
+        let ang = 0.785 * knob(self.p.y)
+        let g = (self.luv - vec2(0.5, 0.5)) * (9.0 * (1.5 - self.p.w))
+        let q = vec2(g.x * cos(ang) - g.y * sin(ang), g.x * sin(ang) + g.y * cos(ang))
+        let shove = 1.0 - pow(1.0 - clamp(self.phase * 3.0, 0.0, 1.0), 3.0)
+        let stepped = modf(floor(self.beat), 64.0) + shove
+        let clk = stepped + (modf(self.beat, 64.0) - stepped) * (1.0 - self.p_b.w)
+        let flow = fract(clk * 0.125 * knob(self.p.z))
+        let row = floor(q.y)
+        let tu = fract(q.x * 0.25 + row * 0.5 - flow)
+        let ink = self.ink(vec2(tu, 0.1 + 0.8 * fract(q.y)))
+        // Lit by the real surface: a warm key from behind the range (a rim
+        // on every ridge facing away), a cool fill from the camera side;
+        // ridges burn, valleys go dark, the letters take the light.
+        let nn = self.n()
+        let vd = self.vd()
+        let key = max(dot(nn, normalize(vec3(-0.3, 0.6, -0.75))), 0.0)
+        let fill = max(dot(nn, normalize(vec3(0.4, 0.7, 0.6))), 0.0)
+        let rimv = pow(1.0 - clamp(abs(dot(nn, vd)), 0.0, 1.0), 3.0)
+        let light = shade * (0.45 + 0.9 * t) * (0.55 + 0.35 * fill + 0.5 * key)
+        let ground = self.col_b.xyz * (0.55 + 1.5 * t) * shade * (0.7 + 0.5 * fill) + self.col_a.xyz * key * t * 0.6
+        let crest = self.col_a.xyz * smoothstep(0.35, 0.85, (self.p_b.x * 2.0) * t) * (0.8 + 0.9 * (self.pulse * 0.5) * self.p_b.w)
+        let letter = self.col_c.xyz * light * (1.0 + 0.35 * (self.pulse * 0.5) * self.p_b.w)
+        let rgb = ground.mix(letter, ink) + crest * (1.0 - ink * 0.5) + self.col_a.xyz * rimv * 0.12
+        // HAZE: the stock fog at rest, the dial's own density off rest.
+        let hz = (self.p_b.y * 2.0) * (0.5 + self.p_b.y)
+        return vec4(self.fog(rgb, 0.045).mix(self.fog(rgb, 0.045 * hz), step(0.0001, abs(hz - 1.0))), 1.0)
+    }
+    // The sky: dark overhead, a magenta glow along the horizon where the
+    // newest land rises, swelling with the level.
+    backdrop: fn() -> vec4 {
+        let y = self.pos.y
+        let glow = exp(0.0 - pow(max(0.4 - y, 0.0) * 9.0, 2.0)) * step(y, 0.62) * (0.35 + 0.3 * self.audio_env.w)
+        let rgb = self.col_bg.xyz + self.col_a.xyz * glow * 0.22 + self.col_b.xyz * glow * 0.6
+        // SKY: the glow none to three times; the stock line at rest.
+        let gk = glow * ((self.sky() * 2.0) * (0.5 + self.sky()))
+        return vec4(rgb.mix(self.col_bg.xyz + self.col_a.xyz * gk * 0.22 + self.col_b.xyz * gk * 0.6, step(0.0001, abs(self.sky() - 0.5))), 1.0)
+    }
+}

@@ -1,0 +1,129 @@
+// CUBE ROOM — standing inside a room whose six walls are papered with the
+// text in striped bands; the print drifts slowly across every wall in two
+// directions at once and turns as it drifts, while the view looks round
+// the room and the seams glow gold on the kick.
+// Pattern: A PICTURE ON A SURFACE (see 354) — TRANSFORM THE PAPER, NOT THE
+// ROOM. The glyphs draw the text as vj_fx's `stripes` picture (two bands,
+// eight to a wall on two grounds in the look); the surface is drawn six
+// times (`copies: 6`, one wall each) as vj's box of size 6 round the eye.
+// Each wall's uv is turned about its centre, offset by two fract()-wrapped
+// drifts and wrapped again: the bands are seamless both ways, so a turned,
+// sliding copy tiles every wall.
+// Upgraded: a lamp near the ceiling pools soft light on the walls, the
+// corners hold a little shadow, and the gold seams flare on the kick and
+// shimmer with the highs.
+// Dials: SCALE (copies per wall, one at mid), DRIFT (how fast the print
+// slides), TURN (how fast it rotates), LENS (the view's field, long lens
+// to wide angle), STRIPES (bands of print to a copy, 4 to 12), CEILING (the
+// lamp's pool on the walls, none to four times), SEAMS (how wide and
+// bright the gold seams burn, thin and out to wide and four times),
+// SHADOW (how dark the corners fall, none to twice), BEAT (how hard the
+// beat flares the seams and the print: 0 no flare on the beat, only the
+// sound's kick; 1 the full beat; a light touch by default).
+// (vj pulses are scaled by the preset's beat_pulse, 0.5 here.)
+Kinetic{
+    name: "Cube Room"
+    text: "INSIDE"  case: @upper  font: @bold
+    depth: 0.0  copies: 24
+    picture: {width: 1024 height: 256 view: 2.0}
+    grid: {u: 2 v: 2 copies: 6}
+    camera: {dist: 3.0 fov: 74}
+    colors: {bg: #x05050a a: #xffffff b: #x2f5bff c: #xffd166}
+    dials: {zoom: 0.5 drift_rate: 0.5 turn: 0.5 lens: 0.5 stripes: 0.5 ceiling: 0.5 seams: 0.5 shadow: 0.5 beat_amt: 0.25}
+    post: [Glow{threshold: 1.0 strength: 0.26}]
+    // The stripes picture: copy j of band b (copy = 2 j + b), a whole
+    // number of copies (text + a three-space gap) across the band, caps
+    // about half its height (vj: the line box 80 % of it); odd bands
+    // staggered half a copy.
+    glyph: fn(g, o) {
+        let bh = view_h * 0.5
+        let gap = height * 1.15
+        let n0 = max(floor(view_w / ((width + gap) * 0.5 * bh / max(height, 0.001)) + 0.5), 1.0)
+        let n = if view_w / (n0 * (width + gap)) * height > 0.63 * bh { n0 + 1.0 } else { n0 }
+        let k = view_w / (n * (width + gap))
+        let per = view_w / n
+        let band = wrap(g.copy, 2.0)
+        let j = floor(g.copy * 0.5)
+        let x = 0.0 - view_w * 0.5 + (j + 0.5 - band * 0.5) * per
+        let show = if j > n - 0.5 + band { 0.0 } else { 1.0 }
+        o.pos = vec3(x + g.rest.x * k, g.rest.y * k + (0.5 - band) * bh, 0.0)
+        o.scale = vec3(k * show)
+    }
+    // vj's inside rig (fly 0.8): the eye bobbing at the centre, looking
+    // round the room.
+    camera_fn: fn(c) {
+        let a = time * 0.128
+        let e = vec3(sin(a * 0.63) * 0.48, sin(a * 0.41) * 0.36, 0.0)
+        c.eye = e
+        c.target = e + vec3(sin(a), sin(a * 0.57) * 0.35, cos(a))
+        c.fov = 74.0 + (lens - 0.5) * 60.0
+    }
+    // Wall f of the 6 x 6 x 6 box, vj's corners (uv (0,0) top-left seen
+    // from outside).
+    surface: fn(uv: vec2) -> vec3 {
+        let f = self.attr.x
+        let h = 3.0
+        let mut c0 = vec3(0.0 - h, h, h)
+        let mut cu = vec3(2.0 * h, 0.0, 0.0)
+        let mut cv = vec3(0.0, 0.0 - 2.0 * h, 0.0)
+        if f > 0.5 {
+            c0 = vec3(h, h, 0.0 - h)
+            cu = vec3(0.0 - 2.0 * h, 0.0, 0.0)
+        }
+        if f > 1.5 {
+            c0 = vec3(h, h, h)
+            cu = vec3(0.0, 0.0, 0.0 - 2.0 * h)
+        }
+        if f > 2.5 {
+            c0 = vec3(0.0 - h, h, 0.0 - h)
+            cu = vec3(0.0, 0.0, 2.0 * h)
+        }
+        if f > 3.5 {
+            c0 = vec3(0.0 - h, h, 0.0 - h)
+            cu = vec3(2.0 * h, 0.0, 0.0)
+            cv = vec3(0.0, 0.0, 2.0 * h)
+        }
+        if f > 4.5 {
+            c0 = vec3(0.0 - h, 0.0 - h, h)
+            cu = vec3(2.0 * h, 0.0, 0.0)
+            cv = vec3(0.0, 0.0, 0.0 - 2.0 * h)
+        }
+        return c0 + cu * uv.x + cv * uv.y
+    }
+    look: fn() -> vec4 {
+        if self.face < 5.5 {
+            return vec4(1.0, 1.0, 1.0, 1.0)
+        }
+        let zoom = 0.5 + clamp(self.p.x, 0.0, 1.0)
+        let drift = knob(self.p.y)
+        let a = fract(self.time * 0.012 * knob(self.p.z)) * 6.2831853
+        let ca = cos(a)
+        let sa = sin(a)
+        // Seen from inside, a wall's uv reads mirrored: flip u.
+        let c = vec2(0.5 - self.luv.x, self.luv.y - 0.5)
+        let r = vec2(c.x * ca - c.y * sa, c.x * sa + c.y * ca) * zoom
+        let uv = vec2(fract(r.x + 0.5 + fract(self.time * 0.05 * drift)), fract(r.y + 0.5 + fract(self.time * 0.031 * drift)))
+        // Eight bands: text white on #101018 (even) and #2f5bff (odd).
+        let nb = 2.0 * floor(2.5 + 4.0 * clamp(self.p_b.x, 0.0, 1.0))
+        let odd = modf(floor(uv.y * nb), 2.0)
+        let ink = self.ink(vec2(uv.x, (odd + fract(uv.y * nb)) * 0.5))
+        let ground = vec3(0.063, 0.063, 0.094).mix(self.col_b.xyz, odd)
+        let paper = ground.mix(self.col_a.xyz, ink)
+        // A ROOM LIGHT: a lamp near the ceiling spills a soft pool onto
+        // every wall (brighter near it, a squared falloff); the corners
+        // darken (a little occlusion) and the seams glow gold on the kick,
+        // their shimmer riding the highs.
+        let e = min(min(self.luv.x, 1.0 - self.luv.x), min(self.luv.y, 1.0 - self.luv.y))
+        let corner = 0.62 + 0.38 * smoothstep(0.0, 0.3, e) - (self.p_b.w - 0.5) * 0.76 * (1.0 - smoothstep(0.0, 0.3, e))
+        let lamp = vec3(0.0, 2.4, 0.0)
+        let ld = lamp - self.wpos
+        let dl = length(ld)
+        let nn = self.n()
+        let pool = max(dot(nn, ld / max(dl, 0.001)), 0.0) / (1.0 + 0.05 * dl * dl)
+        let kick = max(self.audio_hit.x, self.pulse * self.beat_amt() * 0.5)
+        let seam = (1.0 - smoothstep(0.0, 0.014, e * (1.75 - 1.5 * self.p_b.z))) * (0.35 + 1.1 * kick + 0.4 * clamp(self.audio_env.z, 0.0, 1.0))
+        let glow = (1.0 - smoothstep(0.0, 0.06, e)) * 0.25 * kick
+        let lit = paper * corner * (0.62 + 0.55 * (pool * (4.0 * self.p_b.y * self.p_b.y))) * (1.0 + 0.12 * kick * ink)
+        return vec4(lit + self.col_c.xyz * ((seam + glow) * (4.0 * self.p_b.z * self.p_b.z)), 1.0)
+    }
+}

@@ -1,0 +1,205 @@
+// IMPACT CLOUD — the text as chunky red comic letters with a black stroke,
+// sitting in a cartoon impact cloud. Once a bar a blast goes off at a
+// random spot inside the word: the letters jolt away from it and settle,
+// and the cloud behind them erupts from the same spot — its outline cut
+// into runs and bulges, every bulge pushed out AWAY from the blast, each
+// easing out on its own delay — while debris flecks and speed lines fly
+// off the impact. Every other bar (hashed) the bulges come out as sharp
+// spikes instead of round puffs, and the cloud's fill steps through its
+// palette. Copy 1 is the black stroke: the letter again, larger, behind.
+// The cloud is smeared from the text's box (the vj preset smeared the
+// text's own ink from a text texture).
+// Round 2: framed tighter; the sky is a comic sunburst (alternating
+// rays turning slowly round the blast, a halftone fade to the corners);
+// the letters get a comic highlight and a stroke offset into a drop
+// shadow; the kick throws the cloud's bulges further.
+// Dials: REACH (how far the bulges throw), BUMPS (bulge width), ROUGH
+// (how hard the letters jolt), RAYS (how hard the sky's sunburst rays
+// stand out), SHADOW (how far the black stroke drops behind the
+// letters), HALFTONE (the size of the cloud's halftone dots), STREAKS
+// (how bright the speed lines fly off the blast), BEAT (how hard the beat
+// drives the blast: 0 no jolt, eruption, debris or speed lines on the bar
+// and the cloud glides from one blast's shape and colour to the next, 1
+// the full blast every bar; a light touch by default).
+fn blast(bar_n, width, height) {
+    vec2((hash1(bar_n * 1.37 + 0.2) - 0.5) * width * 0.8, (hash1(bar_n * 2.11 + 0.7) - 0.5) * height * 0.5)
+}
+Kinetic{
+    name: "Impact Cloud"
+    text: "KABLAM"  case: @upper  font: @bold
+    size: 1.0  depth: 0.12  copies: 2
+    camera: {dist: 8.6 fov: 40}
+    colors: {bg: #x1d63d8 a: #xff2f3a b: #xffd21a c: #x0b0b10}
+    dials: {reach: 0.5 bumps: 0.5 rough: 0.5 rays: 0.5 shadow: 0.5 halftone: 0.5 streaks: 0.5 beat_amt: 0.25}
+    post: [Glow{threshold: 1.1 strength: 0.18}]
+    glyph: fn(g, o) {
+        let bar_n = floor(wrap(beat * 0.25, 512.0))
+        let bo = blast(bar_n, width, height)
+        let d = g.rest.xy - bo
+        let dir = d / max(length(d), 0.2)
+        let bt = fract(beat * 0.25) * 4.0
+        let jolt = (1.0 - exp(0.0 - bt * 14.0)) * exp(0.0 - bt * 3.2) * beat_amt
+        let k = jolt * size * 0.55 * knob(rough)
+        o.pos = o.pos + vec3(dir.x * k, dir.y * k, 0.0)
+        let side = sign(g.rest.x - bo.x + 0.001)
+        o.rot = qz(0.0 - side * jolt * 0.35 * knob(rough))
+        if g.copy > 0.5 {
+            o.pos = o.pos + vec3(size * 0.05 * (shadow * shadow * 4.0), 0.0 - size * 0.06 * (shadow * shadow * 4.0), -0.1)
+            o.scale = vec3(1.12)
+            o.attr.w = 1.0
+        }
+    }
+    look: fn() -> vec4 {
+        if self.attr.w > 0.5 {
+            return vec4(self.col_c.xyz, 1.0)
+        }
+        let nn = self.n()
+        let key = max(dot(nn, vec3(0.3, 0.55, 0.78)), 0.0)
+        let cap = self.cap()
+        let ty = 0.5 - self.wpos.y / max(self.k_misc.w, 0.001)
+        let shine = (1.0 - smoothstep(0.1, 0.45, ty)) * 0.22
+        // A comic highlight: a hard light band near the top of each letter.
+        let ly = clamp(self.luv.y, 0.0, 1.0)
+        let band = step(0.74, ly) * step(ly, 0.82) * 0.2
+        let face = self.col_a.xyz * (0.8 + 0.3 * key) + vec3(1.0, 0.9, 0.6) * shine + vec3(1.0, 0.85, 0.8) * band
+        return vec4(face * cap + self.col_c.xyz * (1.0 - cap), 1.0)
+    }
+    // The cloud's fill for bar j (0..3): gold, cyan, pink, lime.
+    swatch: fn(j: float) -> vec3 {
+        let mut sw = self.col_b.xyz
+        if j > 0.5 { sw = vec3(0.45, 0.95, 1.0) }
+        if j > 1.5 { sw = vec3(1.0, 0.58, 0.86) }
+        if j > 2.5 { sw = vec3(0.72, 1.0, 0.36) }
+        return sw
+    }
+    backdrop: fn() -> vec4 {
+        let uv = self.pos
+        let size = 1.0
+        let tw = max(self.k_misc.z, 0.5)
+        let th = max(self.k_misc.w, 0.5)
+        // The text plane (z = 0) under this pixel.
+        let p = self.text_plane()
+        // The blast (the same hash as the animator's). Below BEAT 1 the
+        // cloud glides from this bar's blast toward the next one's over the
+        // bar (w: how far), so nothing cuts on the bar line.
+        let bar = floor(modf(self.beat * 0.25, 512.0))
+        let amt = self.beat_amt()
+        let nb = modf(bar + 1.0, 512.0)
+        let w = fract(self.beat * 0.25) * (1.0 - amt)
+        let mut o = vec2((fract(sin((bar * 1.37 + 0.2) * 12.9898) * 43758.5453) - 0.5) * tw * 0.8, (fract(sin((bar * 2.11 + 0.7) * 12.9898) * 43758.5453) - 0.5) * th * 0.5)
+        if w > 0.0 {
+            o = o + (vec2((fract(sin((nb * 1.37 + 0.2) * 12.9898) * 43758.5453) - 0.5) * tw * 0.8, (fract(sin((nb * 2.11 + 0.7) * 12.9898) * 43758.5453) - 0.5) * th * 0.5) - o) * w
+        }
+        let rel = p - o
+        let r = length(rel)
+        let dir = rel / max(r, 0.0001)
+        let bt = fract(self.beat * 0.25) * 4.0
+        let rough = 0.2 + 1.6 * clamp(self.p.z, 0.0, 1.0)
+        let phi = atan2(rel.y, rel.x) + 3.14159265
+        let mut warp = phi + 0.28 * sin(phi * 3.0 + bar * 1.7) + 0.12 * sin(phi * 7.0 + bar * 0.9)
+        if w > 0.0 {
+            warp = phi + 0.28 * sin(phi * 3.0 + (bar + w) * 1.7) + 0.12 * sin(phi * 7.0 + (bar + w) * 0.9)
+        }
+        let cf = warp / 6.2831853 * 22.0
+        let cell = floor(cf)
+        let x = fract(cf)
+        let ratio = clamp(0.35 + 0.5 * (0.2 + 1.6 * clamp(self.p.y, 0.0, 1.0)) * 0.5, 0.1, 0.95)
+        let bx = clamp(x / ratio, 0.0, 1.0)
+        let in_bump = step(x, ratio)
+        let spiky = step(0.5, fract(sin((bar * 3.3 + 1.1) * 12.9898) * 43758.5453))
+        let puff = pow(max(sin(bx * 3.14159265), 0.0), 0.6)
+        let spike = pow(1.0 - abs(bx * 2.0 - 1.0), 1.8)
+        let mut hump = mix(puff, spike * 1.5, spiky) * in_bump
+        if w > 0.0 {
+            hump = hump + (mix(puff, spike * 1.5, step(0.5, fract(sin((nb * 3.3 + 1.1) * 12.9898) * 43758.5453))) * in_bump - hump) * w
+        }
+        let mut roll = 1.0 - rough * 0.35 * fract(sin((cell * 7.7 + bar * 1.3) * 12.9898) * 43758.5453)
+        if w > 0.0 {
+            roll = roll + (1.0 - rough * 0.35 * fract(sin((cell * 7.7 + nb * 1.3) * 12.9898) * 43758.5453) - roll) * w
+        }
+        let dly = fract(sin((cell * 3.1 + bar * 0.7) * 12.9898) * 43758.5453) * 0.35
+        let e = clamp((bt - dly) / 0.9, 0.0, 1.0)
+        let mut grow = (1.0 - pow(2.0, 0.0 - 10.0 * e)) * (1.0 - smoothstep(3.3, 3.95, bt))
+        // The eruption on the bar, scaled by BEAT (0: the cloud stays out).
+        if amt < 1.0 {
+            grow = grow + (1.0 - grow) * (1.0 - amt)
+        }
+        let kick = 1.0 + 0.3 * clamp(self.audio_hit.x, 0.0, 1.0)
+        let reach = size * (0.25 + 1.35 * hump * roll * (0.2 + 1.6 * clamp(self.p.x, 0.0, 1.0)) * 0.5 * kick) * (0.35 + 0.65 * grow)
+        let margin = size * 0.2
+        let stroke = size * 0.09
+        // Smear the text's box back toward the blast and out away from it:
+        // the fill, and a wider one for the black outline.
+        let hb = vec2(tw * 0.5 - size * 0.1, th * 0.5 - size * 0.1)
+        let side = vec2(0.0 - dir.y, dir.x)
+        let mut fill = 0.0
+        let mut edge = 0.0
+        let mut i = 0.0
+        loop {
+            if i > 11.5 {
+                break
+            }
+            let q1 = p - dir * mix(0.0 - margin, reach, i / 11.0)
+            let q2 = p - dir * mix(0.0 - margin - stroke, reach + stroke, i / 11.0)
+            let w1 = side * margin * 0.8
+            let w2 = side * (margin + stroke) * 0.8
+            fill = max(fill, step(abs(q1.x), hb.x) * step(abs(q1.y), hb.y))
+            fill = max(fill, step(abs(q1.x + w1.x), hb.x) * step(abs(q1.y + w1.y), hb.y))
+            fill = max(fill, step(abs(q1.x - w1.x), hb.x) * step(abs(q1.y - w1.y), hb.y))
+            edge = max(edge, step(abs(q2.x), hb.x) * step(abs(q2.y), hb.y))
+            edge = max(edge, step(abs(q2.x + w2.x), hb.x) * step(abs(q2.y + w2.y), hb.y))
+            edge = max(edge, step(abs(q2.x - w2.x), hb.x) * step(abs(q2.y - w2.y), hb.y))
+            i = i + 1.0
+        }
+        let cellp = fract(p / (size * 0.22)) - vec2(0.5, 0.5)
+        let dot_r = clamp((0.08 + r / size * 0.05) * knob(self.halftone()), 0.0, 0.4)
+        let dots = 1.0 - smoothstep(dot_r - 0.05, dot_r, length(cellp))
+        // The cloud's fill steps gold, cyan, pink, lime by bar.
+        let j = modf(bar, 4.0)
+        let mut sw = self.col_b.xyz
+        if j > 0.5 { sw = vec3(0.45, 0.95, 1.0) }
+        if j > 1.5 { sw = vec3(1.0, 0.58, 0.86) }
+        if j > 2.5 { sw = vec3(0.72, 1.0, 0.36) }
+        if w > 0.0 {
+            sw = sw + (self.swatch(modf(nb, 4.0)) - sw) * w
+        }
+        let cloud = sw.mix(sw * vec3(1.0, 0.55, 0.5), dots * 0.55)
+        let age = clamp(bt / 1.6, 0.0, 1.0)
+        let mut born = smoothstep(0.0, 0.06, bt)
+        // The debris and speed lines fade with BEAT.
+        if amt < 1.0 {
+            born = born * amt
+        }
+        let a01 = phi / 6.2831853 * 48.0
+        let lane = abs(fract(a01) - 0.5)
+        let r1 = size * (0.6 + 5.0 * age)
+        let r2 = r1 + size * 3.5 * (1.0 - age)
+        let lines = (1.0 - smoothstep(0.04, 0.09, lane)) * step(r1, r) * step(r, r2) * step(0.45, fract(sin((floor(a01) * 1.9 + bar) * 12.9898) * 43758.5453)) * (1.0 - age)
+        let mut deb = 0.0
+        let mut k = 0.0
+        loop {
+            if k > 17.5 {
+                break
+            }
+            let ang = fract(sin((k * 4.7 + bar * 2.3) * 12.9898) * 43758.5453) * 6.2831853
+            let sp = size * (2.5 + 4.0 * fract(sin((k * 9.1 + bar) * 12.9898) * 43758.5453))
+            let fly = 1.0 - pow(1.0 - age, 3.0)
+            let pos = o + vec2(cos(ang), sin(ang)) * sp * fly
+            let rad = size * (0.05 + 0.1 * fract(sin((k * 5.3 + bar * 0.4) * 12.9898) * 43758.5453)) * (1.0 - age)
+            deb = max(deb, 1.0 - smoothstep(rad * 0.7, rad, length(p - pos)))
+            k = k + 1.0
+        }
+        // The comic sky: alternating sunburst rays round the blast, turning
+        // slowly, and a halftone that thickens toward the corners.
+        let ray = step(0.5, fract((atan2(rel.y, rel.x) / 6.2831853) * 18.0 + self.time * 0.02))
+        let hp = fract(uv * vec2(self.k_view.x / max(self.k_view.y, 1.0), 1.0) * 60.0) - vec2(0.5, 0.5)
+        let corner = smoothstep(0.35, 0.75, length(uv - vec2(0.5, 0.5)))
+        let ht = 1.0 - smoothstep(0.18 * corner, 0.18 * corner + 0.08, length(hp))
+        let sky = self.col_bg.xyz * (0.9 + 0.2 * uv.y) * (1.0 + 0.07 * (self.rays() * self.rays() * 4.0) * ray) * (1.0 - 0.18 * ht * corner)
+        let mut rgb = sky.mix(vec3(1.0, 1.0, 1.0), lines * 0.8 * (self.streaks() * 2.0) * born)
+        rgb = rgb.mix(self.col_b.xyz, deb * born)
+        rgb = rgb.mix(self.col_c.xyz, edge)
+        rgb = rgb.mix(cloud, fill)
+        return vec4(rgb, 1.0)
+    }
+}

@@ -1,0 +1,66 @@
+// LASER TUNNEL — standing inside a laser cone: rings of laser light are
+// born at the far end every half beat and fly out past the viewer at
+// perspective speed while scanned beams converge on the vanishing point
+// (the stagerig kit's `show: "tunnel"`, real 3D hairlines: HDR,
+// anti-aliased, depth-faded). A four-on-the-floor reads as an evenly
+// spaced corridor, the kick brightens the newest rings, the hats flicker
+// the beams, and on a DROP the tunnel twists into a vortex.
+//
+// Dials: RAYS how bright the rings burn, SPEED how fast they fly at you
+// (and how far apart they sit), HAZE how thick the haze in the bore is,
+// WIDTH the laser line weight, BLOOM how hard the lasers bloom (0: crisp
+// lines, 1: a blaze), HALO the warm halation round the lines (0: the
+// stock, only the hottest lines; 1: four times as strong and reaching the
+// dimmer lines), EDGE the vignette (0: open corners, 1: twice as dark).
+{
+    name: "Laser Tunnel"
+    engine: "stagerig"
+    category: "generative"
+    seed: 31
+
+    show: "tunnel"
+    // WIDTH (p4): the line x0.4..1.6; mid-knob is the stock tunnel.
+    laser_width: "2.0 * (0.4 + 1.2*p4)"
+
+    beat_pulse: 0.7
+
+    dials: [
+        {name: "RAYS", bind: "p0", default: 0.5},
+        {name: "SPEED", bind: "p1", default: 0.5},
+        {name: "HAZE", bind: "p2", default: 0.5},
+        {name: "WIDTH", bind: "p4", default: 0.5},
+        {name: "BLOOM", bind: "p5", default: 0.5},
+        {name: "HALO", bind: "p6", default: 0.0},
+        {name: "EDGE", bind: "p7", default: 0.5}
+    ]
+
+    // The kit's post, restated so BLOOM (p5, the glow x1/3..3), HALO (p6,
+    // the halation x1..4 and its threshold 1.0..0.4, the stock at 0) and
+    // EDGE (p7, the vignette 0..0.7) can bind it; at rest it is the kit's
+    // own chain.
+    post: [
+        Glow{strength: "0.7 * pow(3.0, 2.0*p5 - 1.0)" threshold: 1.0 radius: 0.8}
+        Halation{strength: "0.35 * (1.0 + 3.0*p6)" threshold: "1.0 - 0.6*p6"}
+        Vignette{amount: "0.35 + (p7 - 0.5)*0.7"}
+        Grain{amount: 0.03}
+    ]
+
+    color_bg: #x020106
+    color_a: #x16ff7a
+    color_b: #x7a3cff
+    color_c: #xf4fff8
+
+    // THE LOOK LIVES HERE: a head's beam colour (its cone, its pool on the
+    // floor, its lens), t = its level, attr = (part, head, u, v). The heads
+    // fade a -> b -> a across the rig and whiten as the energy climbs.
+    // Rewrite it and the rig changes colour; the motion, the beat and the
+    // sound keep working, because the block SUBCLASSES the kit's shader.
+    shader: draw.DrawVjFxStage {
+        fx_color: fn(t: float, attr: vec4, normal: vec3, wpos: vec3) -> vec4 {
+            let n = max(self.shape.y, 1.0)
+            let h01 = attr.y / max(n - 1.0, 1.0)
+            let c = self.col_a.mix(self.col_b, abs(fract(h01 * 0.5) * 2.0 - 1.0))
+            return c.mix(self.col_c, 0.25 + 0.5 * self.ext.y)
+        }
+    }
+}

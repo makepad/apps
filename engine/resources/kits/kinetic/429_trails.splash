@@ -1,0 +1,973 @@
+// TRAILS — a word that drags a trail of its own past shapes behind it as
+// it moves, in one of four forms the FORM dial picks: SWIPE TRAIL, MELT
+// TRAIL, DEPTH TRAIL, DIAMOND TRAIL. Each form keeps its own words, type,
+// picture and palette and moves on its own clock, as below; FORM cuts
+// cleanly between them, and in every form a new text starts a fresh trail.
+// SWIPE TRAIL: one bold word thrown round the frame on the beat, each move
+// leaving a short smear of echoes that catches up as it lands: the word
+// white, a red copy a hair behind and a grey one behind that, then a run
+// of fading echoes, each a dark body with a pale rim. An eight-beat phrase:
+// it swipes in from the right and lands tilted on the downbeat, snaps to a
+// new pose on beat 3, winds back on beat 4, then on beat 5 pulls in to fit
+// a circle and makes one full turn, its echoes fanning into a spinning disc
+// of contours, the word whipping into an arc; it snaps back out, holds
+// level and swipes off to the left. The word always flies whole.
+// MELT TRAIL: a heavy word that melts in place and drags the last beat of
+// its own shapes behind it as a ribbed extrusion. The letters stand still
+// in the middle of the frame while a flowing field bends them (strokes
+// lean, bow and swell, never so far that the word stops reading), and
+// every shape a letter has had in the last three quarters of a beat stays
+// behind it as a thin layer, stretched a little further than it moved: the
+// word a flat white face with a soft shadow round it, the ribs behind it
+// greying into the black, each lit on its upper left with a dark line at
+// its edge, the oldest edged with a red hairline. The field drifts on and
+// lurches on every beat (harder on a bar's first), so the smear stretches
+// long just after the beat and draws back before the next. An eight-beat
+// phrase: the word lands clean on the downbeat, the smear grows out of the
+// letters over the first beat, churns through the middle, and from beat
+// six and a half draws back in so the word stands clean for the next text.
+// Several words stack one to a row whenever that gives letters an eighth
+// bigger; the word always stands whole with room left for its smear.
+// DEPTH TRAIL: a solid white word that hops on the beat and swings from
+// side to side, trailing a long ribbon of its own copies back into depth,
+// each the word as it was a moment earlier and a slice further back: a hop
+// arc for every two beats, a swing across every two bars, banking where it
+// leaned, a pinch where it touched down. The slices read as ribs: grey
+// walls lit from the upper left with a glint on the turns, each face a
+// shade lighter, sinking to black toward the tail; on each bar's downbeat
+// a red slice peels off the word and rides back along the ribbon, going
+// out before the tail. The eye follows the word part of the way, looks
+// down on the trail from a little above and drifts round it and back over
+// sixteen beats; every sixteen beats the trail snaps back into the word
+// over the last beat and a half and a new one spools out. In a tall frame
+// the trail climbs the frame behind the word; in a very wide one it lies
+// low and swings wider. The word is always whole inside the frame.
+// DIAMOND TRAIL: a word bouncing round the inside of the frame off each of
+// its four sides in turn, right, top, left, bottom, one side every two
+// beats (a broad diamond in a wide frame, mostly up and down in a tall
+// one), and every place it has just been stays behind as a fine contour of
+// the word, so each move draws it out into a slab of hairlines that folds
+// back into it as it lands. The word, solid white with a hair of black
+// round it, sets off slowly a third of a beat after the beat, crosses fast
+// and lands softly ON the beat, pressing into the side it lands on while a
+// red hairline flashes along that side and stretches as it fades. The
+// see-through contours, a thirtieth of a beat apart, weave where the slab
+// turns a corner, light grey near the word and darker down the trail, the
+// last one red. In a tall frame several words stack one to a row; a long
+// line wraps to two.
+// Pattern: SWIPE TRAIL, MELT TRAIL and DIAMOND TRAIL are A PICTURE AND A
+// SCREEN: the glyphs draw flat into the form's picture (SWIPE TRAIL the
+// word once; MELT TRAIL and DIAMOND TRAIL the line, the words stacked one
+// to a row and a marker carrying the stacked block's aspect) and the
+// backdrop lays the word and its trail out, newest first. DEPTH TRAIL is
+// COPIES: every letter drawn 64 times (depth 0.2, each copy's depth scaled
+// to six tenths of the slice pitch); the animator places copy k where the
+// word was k lags ago and k slices back, the eye is fixed straight on and
+// the vertex `deform` turns the trail to the view and fits it to the frame.
+// Phrases: SWIPE TRAIL, MELT TRAIL and DIAMOND TRAIL eight beats, DEPTH
+// TRAIL sixteen (pick_beats 16).
+// Dials: FORM (four equal ranges: SWIPE TRAIL, MELT TRAIL, DEPTH TRAIL,
+// DIAMOND TRAIL), ECHOES (every form: how long the trail lasts: SWIPE
+// TRAIL how long the echoes last, MELT TRAIL a quarter beat to a beat and
+// a quarter of smear, DEPTH TRAIL two and a half to seven and a half beats
+// of ribbon, DIAMOND TRAIL ten to thirty-six contours), REACH (every form:
+// how far it moves: SWIPE TRAIL how far the poses travel, MELT TRAIL how
+// far the field pushes the letters, DEPTH TRAIL how far the word swings
+// and hops, DIAMOND TRAIL how far toward the sides it bounces), KEYLINE
+// (MELT TRAIL: the weight of the dark line on each rib; DIAMOND TRAIL: the
+// contours' line weight), SPLIT (SWIPE TRAIL: how far the red and grey
+// fringe lags), WHIP (SWIPE TRAIL: how much the word arcs as it turns),
+// SWAY (DEPTH TRAIL: how far the eye drifts round), LEAN (DEPTH TRAIL: how
+// far the word banks into its swing), BEAT (how hard the beat drives the
+// motion: 0 glides with no hits on the beat, 1 the full beat; a light
+// touch by default. SWIPE TRAIL: the snaps to its poses on beats 3 and 4,
+// soft glides through them below 1, and the overshoot of its landing and
+// of its snap back out; MELT TRAIL: the field's lurch on every beat, an
+// even drift at 0; DEPTH TRAIL: the hop, its pinch on touching down and
+// the red slice sent out on each bar's downbeat, which fades into its rib;
+// DIAMOND TRAIL: the slow start and soft landing on the beat, a steady
+// glide from side to side at 0, the press into the side and the red
+// hairline; every form keeps its phrase).
+
+// The form FORM picks: 0 SWIPE TRAIL, 1 MELT TRAIL, 2 DEPTH TRAIL, 3
+// DIAMOND TRAIL.
+fn tr_form(x) { min(floor(clamp(x, 0.0, 1.0) * 4.0), 3.0) }
+
+// ---- DEPTH TRAIL (animator)
+// The trail's length in beats.
+fn dt_beats(e) { 2.5 + 5.0 * clamp(e, 0.0, 1.0) }
+// The word's path at beat b (cap heights): (x, y, bank).
+fn dt_path(b, ax, ay, lk) {
+    let f = fract(b * 0.5)
+    let w = 0.78539816
+    let x = ax * sin(w * b)
+    let y = ay * (4.0 * f * (1.0 - f) - 0.5)
+    let th = 0.0 - 0.26 * lk * cos(w * b)
+    vec3(x, y, th)
+}
+// How much of the trail shows (beats): it grows from the word's arrival
+// (or the phrase start) and snaps back into the word over the last beat
+// and a half of the sixteen-beat phrase.
+fn dt_len(time, text_at, bpm, beat, tb) {
+    let pb = floor(beat / 16.0) * 16.0
+    let p = beat - pb
+    let s = max(time - text_at, 0.0) * bpm / 60.0
+    let a = beat - s
+    let g0 = if a <= pb - 5.5 { pb } else { a }
+    let grow = min(beat - g0, tb)
+    let r = clamp((p - 14.5) / 1.5, 0.0, 1.0)
+    let back = if a <= pb + 10.5 { r * r * (3.0 - 2.0 * r) } else { 0.0 }
+    max(grow * (1.0 - back), 0.0)
+}
+
+Kinetic{
+    name: "TRAILS"
+    text: "DANCING"  case: @upper  font: @bold
+    size: 1.0  depth: 0.0  copies: 1
+    picture: {width: 2048 height: 512 view: 2.0}
+    colors: {bg: #x000000 a: #xffffff b: #x3c3c3c c: #xff0000}
+    dials: {form: 0.125 echoes: 0.5 reach: 0.5 keyline: 0.5 split: 0.5 whip: 0.5 sway: 0.5 lean: 0.5 beat_amt: 0.25}
+    form_dial: @form
+    forms: [
+        {name: "SWIPE TRAIL"}
+        {name: "MELT TRAIL" text: "MAKE TYPE MELT" font: @roboto weight: 900 axes: {wdth: 30} wrap: 14.0 copies: 3 picture: {width: 4096 height: 2048 view: 4.0} colors: {b: #x2c2c2c}}
+        {name: "DEPTH TRAIL" text: "WIGGLE" font: @roboto weight: 800 axes: {wdth: 125} depth: 0.2 align: @center wrap: 9.0 copies: 64 picture: nil colors: {b: #x6a6a6a}}
+        {name: "DIAMOND TRAIL" text: "BOUNCE" font: @roboto weight: 860 axes: {wdth: 32} wrap: 10.0 line_gap: 1.0 copies: 3 picture: {width: 4096 height: 2048 view: 4.0} colors: {b: #x303030}}
+    ]
+    glyph: fn(g, o) {
+        let f = tr_form(form)
+        if f < 0.5 {
+            // SWIPE TRAIL: the word once, fitted into the picture.
+            let k = min(0.94 * view_w / max(width, 0.001), 0.8 * view_h / max(height, 0.001))
+            o.pos = g.rest * k
+            o.scale = vec3(k)
+        } else {
+            if abs(f - 2.0) < 0.5 {
+                // DEPTH TRAIL: copy k of every letter where the word was k
+                // lags ago, k slices back, banked as it was then.
+                let nc = max(g.copies, 2.0)
+                let c = g.copy
+                let tb = dt_beats(echoes)
+                let lag = c / (nc - 1.0) * tb
+                let dep = 2.2 * tb * size
+                let dz = dep / (nc - 1.0)
+                let ln = dt_len(time, text_at, bpm, beat, tb)
+                let on = if c < 0.5 { 1.0 } else { step(lag, ln + 0.0001) }
+                let b = beat - lag
+                let ax = 1.2 * knob(reach) * size
+                // BEAT: the hop shrinks with it (a flat glide at 0).
+                let ay = 0.45 * knob(reach) * size * beat_amt
+                // The eye follows the word part of the way, so the word swings a
+                // little and its trail swings wide behind it.
+                let q0 = dt_path(beat, ax, ay, knob(lean))
+                let q1 = dt_path(b, ax, ay, knob(lean))
+                let q = vec3(q1.x - 0.6 * q0.x, q1.y - 0.25 * q0.y, q1.z)
+                let th = q.z
+                // The landing: a quick squash as the word touches down.
+                let fl = fract(b * 0.5)
+                let sq = 0.14 * exp(0.0 - fl * 16.0) * beat_amt
+                // The red slice: the copies cut on each bar's downbeat, a hair
+                // larger so their contour rings the ribbon; lit up from a few
+                // copies back, out before the tail.
+                let tk = fract(b / 4.0) * 4.0
+                let red = step(tk, tb / (nc - 1.0) * 2.6) * step(2.5, c) * step(lag / tb, 0.8)
+                let glow = smoothstep(2.5, 9.0, c) * (1.0 - smoothstep(0.6, 0.8, lag / tb))
+                let gr = 1.0 + 0.02 * red * beat_amt
+                let off = vec2(g.rest.x * (1.0 + 0.5 * sq), g.rest.y * (1.0 - sq)) * gr
+                let ro = vec2(off.x * cos(th) - off.y * sin(th), off.x * sin(th) + off.y * cos(th))
+                o.pos = vec3(q.x + ro.x, q.y + ro.y, 0.0 - c * dz)
+                o.rot = qz(th)
+                let zs = dz * 0.6 / 0.2
+                o.scale = vec3(g.k * on * gr * (1.0 + 0.5 * sq), g.k * on * gr * (1.0 - sq), zs * on)
+                o.attr = vec4(lag / tb, red, glow, 0.0)
+                o.color = vec4(1.0, 1.0, 1.0, 1.0)
+            } else {
+                // MELT TRAIL, DIAMOND TRAIL: THE PICTURE holds the text
+                // twice and a marker. Copy 0: the text as the kit lays it,
+                // fitted into the top half. Copy 1: its words stacked one to
+                // a row, centred, fitted into the bottom half (for tall
+                // frames). Copy 2 of the first glyph: a small square at the
+                // left end of the band between the halves whose colour
+                // carries the stacked block's aspect, so the screen can
+                // place it.
+                let fx = 0.9
+                let half_h = 0.46 * view_h
+                let maxw = 0.001
+                let j = 0.0
+                while j < g.count - 0.5 {
+                    maxw = max(maxw, glyphs[int(j)].word_w)
+                    j = j + 1.0
+                }
+                let rows = max(g.words, 1.0)
+                let pitch = 1.25 * size
+                let hb = (rows - 1.0) * pitch + size
+                if g.copy < 0.5 {
+                    let ka = min(fx * view_w / max(width, 0.001), half_h / max(height, 0.001))
+                    o.pos = vec3(g.rest.x * ka, 0.25 * view_h + g.rest.y * ka, 0.0)
+                    o.scale = vec3(ka)
+                } else {
+                    if g.copy < 1.5 {
+                        let kb = min(fx * view_w / maxw, half_h / hb)
+                        let y = 0.0 - 0.25 * view_h + ((rows - 1.0) * 0.5 - g.word) * pitch * kb
+                        o.pos = vec3((g.rest.x - g.word_c.x) * kb, y + (g.rest.y - g.word_c.y) * kb, 0.0)
+                        o.scale = vec3(kb)
+                    } else {
+                        let side = 0.03 * view_h
+                        let on = 1.0 - step(0.5, g.index)
+                        let v = clamp(maxw / hb / 8.0, 0.0, 0.999) * 255.0
+                        o.pos = vec3(0.0 - 0.5 * view_w + 0.03 * view_h, 0.0, 0.0)
+                        o.scale = vec3(side / max(g.size.x, 0.001), side / max(g.size.y, 0.001), 1.0) * on
+                        o.color = vec4(floor(v) / 255.0, fract(v), 1.0, 1.0)
+                    }
+                }
+            }
+        }
+    }
+    camera_fn: fn(c) {
+        // DEPTH TRAIL: a fixed eye straight on; the deform turns and fits
+        // the trail. The picture forms keep the default framing.
+        if abs(tr_form(form) - 2.0) < 0.5 {
+            let e = 20.0 * size
+            c.eye = vec3(0.0, 0.0, e)
+            c.target = vec3(0.0, 0.0, 0.0)
+            c.up = vec3(0.0, 1.0, 0.0)
+            c.fov = 30.0
+            c.share = vec4(e * 0.26794919, e, 0.0, 0.0)
+        }
+    }
+
+    // ================= DEPTH TRAIL (glyph draw)
+    // ---- vertex stage
+    // The view onto the trail: (yaw, pitch, pivot depth, depth).
+    dt_view_v: fn() -> vec4 {
+        let a = self.k_view.x / max(self.k_view.y, 1.0)
+        let wide = smoothstep(0.7, 1.6, a)
+        let size = self.k_text.x
+        let tb = 2.5 + 5.0 * clamp(self.p.y, 0.0, 1.0)
+        let dep = 2.2 * tb * size
+        let ph = self.beat - 16.0 * floor(self.beat / 16.0)
+        let xw = smoothstep(1.7, 2.4, a)
+        let yaw = mix(mix(0.2, 0.46, wide), 0.6, xw) * knob(self.p_b.z) * sin(6.2831853 * ph / 16.0)
+        let pitch = mix(mix(0.4, 0.24, wide), 0.17, xw)
+        return vec4(yaw, pitch, 0.25 * dep, dep)
+    }
+    // How far the trail climbs per unit of depth: in a tall frame it rises
+    // steeply behind the word, so it climbs the frame.
+    dt_rise_v: fn() -> float {
+        let a = self.k_view.x / max(self.k_view.y, 1.0)
+        return mix(0.58, 0.06, smoothstep(0.7, 1.6, a)) * (1.0 - smoothstep(1.7, 2.4, a))
+    }
+    dt_turn_v: fn(v: vec3, yaw: float, pitch: float) -> vec3 {
+        let x1 = v.x * cos(yaw) + v.z * sin(yaw)
+        let z1 = v.z * cos(yaw) - v.x * sin(yaw)
+        return vec3(x1, v.y * cos(pitch) - z1 * sin(pitch), v.y * sin(pitch) + z1 * cos(pitch))
+    }
+    // The trail's box on the screen (text-plane units) seen at yaw: (min
+    // x, min y, max x, max y); far 1 the whole trail, 0 the word alone.
+    dt_box_v: fn(yaw: float, pitch: float, piv: float, dep: float, far: float) -> vec4 {
+        let size = self.k_text.x
+        let e = self.k_share.y
+        let wd = max(self.k_misc.z, size)
+        let ht = max(self.k_misc.w, size)
+        let rk = knob(self.p.z) * size
+        let th = 0.26 * knob(self.p_b.w)
+        let xw = 0.5 * wd * cos(th) + 0.5 * ht * sin(th)
+        let yw = 0.5 * ht * cos(th) + 0.5 * wd * sin(th)
+        let rise = self.dt_rise_v()
+        let mut lo = vec2(100000.0, 100000.0)
+        let mut hi = vec2(-100000.0, -100000.0)
+        for i in 0..8 {
+            let fi = float(i)
+            let sx = step(0.5, fract(fi * 0.5)) * 2.0 - 1.0
+            let sy = step(0.5, fract(floor(fi * 0.5) * 0.5)) * 2.0 - 1.0
+            let sz = step(3.5, fi) * far
+            // The word swings 0.4 of its reach, the trail's end 1.6.
+            let xb = xw + 1.2 * rk * mix(0.4, 1.6, sz)
+            let yb = yw + 0.225 * rk * mix(0.75, 1.25, sz)
+            let q = self.dt_turn_v(vec3(sx * xb, sy * yb + sz * dep * rise, piv - sz * dep), yaw, pitch)
+            let k = e / max(e - q.z, 0.001)
+            lo = min(lo, vec2(q.x, q.y) * k)
+            hi = max(hi, vec2(q.x, q.y) * k)
+        }
+        return vec4(lo.x, lo.y, hi.x, hi.y)
+    }
+    // THE FIT: (scale, shift x, shift y) for this frame's shape. The scale
+    // holds for the widest swing: the word always whole with a margin, the
+    // trail whole too or, in a narrow frame, running a little past the
+    // sides. The shift centres the trail as the view swings, held so the
+    // word never leaves its margin.
+    dt_fit_v: fn(v: vec4) -> vec3 {
+        let a = self.k_view.x / max(self.k_view.y, 1.0)
+        let hf = max(self.k_share.x, 0.0001)
+        let wide = smoothstep(0.7, 1.6, a)
+        let ymax = mix(mix(0.2, 0.46, wide), 0.6, smoothstep(1.7, 2.4, a)) * knob(self.p_b.z)
+        let mx = 0.93 * hf * a
+        let my = 0.9 * hf
+        let over = mix(1.25, 1.2, wide)
+        let h0 = self.dt_box_v(0.0, v.y, v.z, v.w, 0.0)
+        let h1 = self.dt_box_v(ymax, v.y, v.z, v.w, 0.0)
+        let f0 = self.dt_box_v(0.0, v.y, v.z, v.w, 1.0)
+        let f1 = self.dt_box_v(ymax, v.y, v.z, v.w, 1.0)
+        let sh = min(min(mx / max(0.5 * (h0.z - h0.x), 0.001), my / max(0.5 * (h0.w - h0.y), 0.001)), min(mx / max(0.5 * (h1.z - h1.x), 0.001), my / max(0.5 * (h1.w - h1.y), 0.001)))
+        let sf = min(min(mx * over / max(0.5 * (f0.z - f0.x), 0.001), my * 1.06 / max(0.5 * (f0.w - f0.y), 0.001)), min(mx * over / max(0.5 * (f1.z - f1.x), 0.001), my * 1.06 / max(0.5 * (f1.w - f1.y), 0.001)))
+        let s = min(sh, sf)
+        let fn0 = self.dt_box_v(v.x, v.y, v.z, v.w, 1.0)
+        let hn = self.dt_box_v(v.x, v.y, v.z, v.w, 0.0)
+        let ox = clamp(0.0 - 0.5 * (fn0.x + fn0.z) * s, 0.0 - mx - hn.x * s, mx - hn.z * s)
+        let oy = clamp(0.0 - 0.5 * (fn0.y + fn0.w) * s, 0.0 - my - hn.y * s, my - hn.w * s)
+        return vec3(s, ox, oy)
+    }
+    // ---- pixel stage
+    dt_turn_p: fn(v: vec3) -> vec3 {
+        let a = self.k_view.x / max(self.k_view.y, 1.0)
+        let wide = smoothstep(0.7, 1.6, a)
+        let ph = self.beat - 16.0 * floor(self.beat / 16.0)
+        let xw = smoothstep(1.7, 2.4, a)
+        let yaw = mix(mix(0.2, 0.46, wide), 0.6, xw) * knob(self.p_b.z) * sin(6.2831853 * ph / 16.0)
+        let pitch = mix(mix(0.4, 0.24, wide), 0.17, xw)
+        let x1 = v.x * cos(yaw) + v.z * sin(yaw)
+        let z1 = v.z * cos(yaw) - v.x * sin(yaw)
+        return vec3(x1, v.y * cos(pitch) - z1 * sin(pitch), v.y * sin(pitch) + z1 * cos(pitch))
+    }
+    dt_look: fn() -> vec4 {
+        let age = clamp(self.attr.x, 0.0, 1.0)
+        let nn = normalize(self.dt_turn_p(self.n()))
+        let kd = normalize(vec3(-0.45, 0.75, 0.5))
+        let key = max(dot(nn, kd), 0.0)
+        let fill = max(dot(nn, normalize(vec3(0.7, -0.1, 0.7))), 0.0)
+        let vd = normalize(self.eye() - self.wpos)
+        let sp = pow(max(dot(nn, normalize(kd + vd)), 0.0), 24.0)
+        let lit = 0.07 + 1.0 * pow(key, 1.6) + 0.16 * fill
+        // Older copies sink toward the ground's black.
+        let fade = 1.0 - 0.9 * pow(age, 0.6)
+        // The walls: grey, lit from the upper left, a glint on the
+        // turns; the faces of the copies a shade lighter, so each slice
+        // shows as a rib; the word itself white.
+        let mut rgb = (self.col_b.xyz.mix(self.col_a.xyz, 0.3) * lit + self.col_a.xyz * sp * 0.5) * fade
+        if self.face < 0.5 {
+            rgb = self.col_b.xyz.mix(self.col_a.xyz, 0.45) * (0.5 + 0.5 * lit) * fade
+            if age < 0.001 {
+                rgb = self.col_a.xyz
+            }
+        }
+        if self.face > 0.5 && self.face < 1.5 {
+            rgb = self.col_b.xyz * 0.15 * fade
+        }
+        // The red slice, lighting up as it leaves the word and going out
+        // before the trail's end.
+        // BEAT: below 1 it fades into its rib (none at 0).
+        if self.attr.y > 0.5 {
+            let rc = self.col_c.xyz * (0.55 + 0.45 * lit) * clamp(self.attr.z, 0.0, 1.0)
+            rgb = rc + (rgb - rc) * (1.0 - self.beat_amt())
+        }
+        return vec4(rgb, 1.0)
+    }
+    // The picture forms draw their letters as they are (out first);
+    // DEPTH TRAIL turns the whole trail to the view (and lifts it in a
+    // tall frame), then scales and shifts it on the screen to fit the
+    // frame's shape. Its body stays inline here, not in a helper or a
+    // branch: that way its slices meet edge for edge as in its own kit.
+    deform: fn(p: vec3) -> vec3 {
+        let fm = min(floor(clamp(self.p.x, 0.0, 1.0) * 4.0), 3.0)
+        if abs(fm - 2.0) > 0.5 {
+            return p
+        }
+        let sc = self.scale
+        if abs(sc.x) < 0.00001 || abs(sc.y) < 0.00001 || abs(sc.z) < 0.00001 {
+            return p * 0.0
+        }
+        let v = self.dt_view_v()
+        let f = self.dt_fit_v(v)
+        let e = self.k_share.y
+        let wp = self.qrot(self.rot, p * sc) + self.pos
+        let q = self.dt_turn_v(wp + vec3(0.0, max(0.0 - wp.z, 0.0) * self.dt_rise_v(), v.z), v.x, v.y)
+        let k = (e - q.z) / e
+        let w2 = vec3(q.x * f.x + f.y * k, q.y * f.x + f.z * k, q.z)
+        let d = w2 - self.pos
+        let l = self.qrot(vec4(0.0 - self.rot.x, 0.0 - self.rot.y, 0.0 - self.rot.z, self.rot.w), d)
+        return l / sc
+    }
+    look: fn() -> vec4 {
+        let fm = min(floor(clamp(self.p.x, 0.0, 1.0) * 4.0), 3.0)
+        // SWIPE TRAIL: the word white.
+        if fm < 0.5 {
+            return vec4(1.0, 1.0, 1.0, 1.0)
+        }
+        if abs(fm - 2.0) < 0.5 {
+            return self.dt_look()
+        }
+        // MELT TRAIL, DIAMOND TRAIL: the text and the marker.
+        return vec4(self.color.xyz, 1.0)
+    }
+
+    // ================= MELT TRAIL, DIAMOND TRAIL (backdrop)
+    // ---- the picture's blocks
+    // The stacked block's aspect (width / height), read from the marker:
+    // the tap with the most ink of a 4 x 4 grid over it.
+    pk_stack_aspect: fn() -> float {
+        let pa = self.k_pic.x / max(self.k_pic.y, 1.0)
+        let c = vec2(0.03 / pa, 0.5)
+        let s = vec2(0.03 / pa, 0.03)
+        let mut best = 0.0
+        let mut val = max(self.k_misc.z, 0.001) / max(self.k_misc.w, 0.001)
+        for j in 0..4 {
+            for i in 0..4 {
+                let t = self.pic_tex.sample_lod(c + vec2((float(i) - 1.5) / 4.0, (float(j) - 1.5) / 4.0) * s, 0.0)
+                if t.w > best && t.w > 0.5 {
+                    best = t.w
+                    val = (floor(t.x / t.w * 255.0 + 0.5) + t.y / t.w) / 255.0 * 8.0
+                }
+            }
+        }
+        return val
+    }
+    // Which layout a frame of this aspect shows: 1 = the stacked words
+    // (only for two words or more, in a frame no wider than 1.2, and only
+    // when it gives bigger letters), 0 = the line.
+    pk_stacked: fn(aspect: float) -> float {
+        let words = self.k_text.w
+        let wd = max(self.k_misc.z, 0.001)
+        let ht = max(self.k_misc.w, 0.001)
+        let cap_a = self.k_text.x / ht * min(aspect / (wd / ht), 1.0)
+        let hb = (max(words, 1.0) - 1.0) * 1.25 + 1.0
+        let cap_b = 1.0 / hb * min(aspect / self.pk_stack_aspect(), 1.0)
+        return step(1.5, words) * step(aspect, 1.2) * step(cap_a * 1.1, cap_b)
+    }
+    // The chosen block in the picture: (uv centre, uv half size), fitted
+    // to 90 % of the picture's width.
+    pk_block_uv: fn(st: float) -> vec4 {
+        let fx = 0.9
+        let pa = self.k_pic.x / max(self.k_pic.y, 1.0)
+        let aa = max(self.k_misc.z, 0.001) / max(self.k_misc.w, 0.001)
+        let ab = self.pk_stack_aspect()
+        let a_half = vec2(min(fx * 0.5, 0.23 * aa / pa), min(fx * pa * 0.5 / aa, 0.23))
+        let b_half = vec2(min(fx * 0.5, 0.23 * ab / pa), min(fx * pa * 0.5 / ab, 0.23))
+        return mix(vec4(0.5, 0.25, a_half.x, a_half.y), vec4(0.5, 0.75, b_half.x, b_half.y), st)
+    }
+    // The chosen block's shape: (width / height, cap height / block height).
+    pk_block_shape: fn(st: float) -> vec2 {
+        let wd = max(self.k_misc.z, 0.001)
+        let ht = max(self.k_misc.w, 0.001)
+        let hb = (max(self.k_text.w, 1.0) - 1.0) * 1.25 + 1.0
+        return mix(vec2(wd / ht, self.k_text.x / ht), vec2(self.pk_stack_aspect(), 1.0 / hb), st)
+    }
+
+    // ---- MELT TRAIL
+    // Coverage at a block-local point (block heights: x across, y up, the
+    // block ba wide and 1 tall), no gradients.
+    mt_cov: fn(q: vec2, ba: float, bu: vec4) -> float {
+        let uv = bu.xy + vec2(q.x / (ba * 0.5) * bu.z, 0.0 - q.y * 2.0 * bu.w)
+        let inside = step(abs(q.x), ba * 0.5) * step(abs(q.y), 0.5)
+        return self.pic_tex.sample_lod(uv, 0.0).x * inside
+    }
+    mt_co: fn(x: float) -> float {
+        let u = 1.0 - clamp(x, 0.0, 1.0)
+        return 1.0 - u * u * u
+    }
+    // The field's clock at beat b: an even drift plus a lurch on every
+    // beat that brakes, a bigger one on a bar's first beat; it never stops
+    // and never runs back. BEAT (bt) blends the lurches into an even drift
+    // at the same pace.
+    mt_clock: fn(b: float, bt: float) -> float {
+        let k = floor(b)
+        let e = self.mt_co((b - k) / 0.7)
+        let nb = floor(b / 4.0)
+        let fb = b - 4.0 * nb
+        let st = 0.5 * b + 0.5 * (k + e) + 0.5 * (nb + self.mt_co(fb / 0.8))
+        return st + (1.125 * b - st) * (1.0 - bt)
+    }
+    // The field at a point (cap heights from the block's centre) and clock
+    // s: a smooth flow of crossing swells about two caps across, unit-ish
+    // size, the sideways push stronger than the vertical one.
+    mt_field: fn(c: vec2, s: float) -> vec2 {
+        let x = sin(c.x * 1.21 + c.y * 0.64 + s * 1.45) + 0.6 * sin(0.0 - c.x * 0.57 + c.y * 1.43 + s * 1.05 + 1.9)
+        let y = sin(c.x * 0.83 - c.y * 1.17 + s * 1.25 + 0.7) + 0.6 * sin(c.x * 1.52 + c.y * 0.39 - s * 1.35 + 2.6)
+        return vec2(x, 0.62 * y) * 0.625
+    }
+    // The phrase at beat t, for a text that arrived at beat born: (how hard
+    // the field pushes, how long the smear is), both 0..1. Clean at the
+    // phrase's downbeat and from beat 7.85; a late text starts its own in.
+    mt_env: fn(t: float, born: float) -> vec2 {
+        let ph = t - 8.0 * floor(t / 8.0)
+        let u = min(ph, t - born)
+        let a_in = smoothstep(0.0, 1.1, u)
+        let s_in = smoothstep(0.05, 1.3, u)
+        let a_out = 1.0 - smoothstep(6.6, 7.85, ph)
+        let s_out = 1.0 - smoothstep(6.4, 7.7, ph)
+        return vec2(a_in * a_out, s_in * s_out)
+    }
+    // The block's size (frame heights) and its cap height, for the line
+    // (st 0) or the stacked words (st 1): as large as lets the word and
+    // its smear stand whole, no wider than 86 % of the frame, the cap no
+    // taller than 25 % of it.
+    mt_size: fn(aspect: float, st: float, rch: float) -> vec2 {
+        let bs = self.pk_block_shape(st)
+        let mg = 2.0 * (rch + 0.12) * bs.y
+        let hs = min(min(0.86 * aspect / (bs.x + mg), 0.25 / bs.y), 0.8 / (1.0 + mg))
+        return vec2(hs, hs * bs.y)
+    }
+    mt_scene: fn(uv: vec2, vp: vec2) -> vec4 {
+        let aspect = vp.x / max(vp.y, 1.0)
+        let p = vec2((uv.x - 0.5) * aspect, 0.5 - uv.y)
+        let px = 1.0 / max(vp.y, 1.0)
+        // How far the field pushes (caps).
+        let rch = 0.05 + 0.3 * clamp(self.reach(), 0.0, 1.0)
+        // The block: the line, or the words stacked one to a row when that
+        // gives letters an eighth bigger (most frames for a short text).
+        let sa = self.mt_size(aspect, 0.0, rch)
+        let sb = self.mt_size(aspect, 1.0, rch)
+        let st = step(1.5, self.k_text.w) * step(sa.y * 1.12, sb.y)
+        let bu = self.pk_block_uv(st)
+        let bs = self.pk_block_shape(st)
+        let ba = bs.x
+        let cs = bs.y
+        let hs = mix(sa.x, sb.x, st)
+        let c = p / (hs * cs)
+        // The smear: N layers spread over the last W beats (more layers
+        // for a longer smear, so the ribs stay fine).
+        let ek = clamp(self.echoes(), 0.0, 1.0)
+        let n = floor(12.0 + 14.0 * ek + 0.5)
+        let w = 0.25 + 1.0 * ek
+        let born = self.beat - max(self.time - self.k_view.z, 0.0) * self.bpm / 60.0
+        let env = self.mt_env(self.beat, born)
+        let gap = w * env.y / n
+        // The smear runs further than the letters moved: each layer's push
+        // is the face's plus GAIN times how far it has drifted since.
+        let gain = 2.2
+        let bt = self.beat_amt()
+        let d0 = self.mt_field(c, self.mt_clock(self.beat, bt)) * (rch * env.x)
+        // Rib line and lit side: four taps a little way round the point.
+        let lw = max(0.9 * px, 0.0025 * hs) / hs * knob(self.keyline())
+        let ld = normalize(vec2(-0.55, 0.83))
+        let mut cov = 0.0
+        let mut col = vec3(0.0, 0.0, 0.0)
+        let mut shade = 0.0
+        let mut j = 0.0
+        loop {
+            if j > n + 0.5 || cov > 0.996 {
+                break
+            }
+            let tj = self.beat - j * gap
+            let e = self.mt_env(tj, born)
+            let dj = self.mt_field(c, self.mt_clock(tj, bt)) * (rch * e.x)
+            let q = (c + d0 + (dj - d0) * gain) * cs
+            if abs(q.x) < ba * 0.5 + 0.05 && abs(q.y) < 0.56 {
+                let f = smoothstep(0.3, 0.7, self.mt_cov(q, ba, bu))
+                if j < 0.5 {
+                    // A soft shadow round the face falls on the ribs right
+                    // behind it.
+                    let r = 0.05 * cs
+                    let mut s = 0.0
+                    let mut k = 0.0
+                    loop {
+                        if k > 7.5 {
+                            break
+                        }
+                        let a = k * 0.7853982
+                        s = s + self.mt_cov(q + vec2(cos(a), sin(a)) * r, ba, bu)
+                        k = k + 1.0
+                    }
+                    shade = clamp(s / 8.0, 0.0, 1.0)
+                }
+                let add = max(f - cov, 0.0)
+                if add > 0.001 {
+                    // The face: flat white.
+                    let mut tone = self.col_a.xyz
+                    if j > 0.5 {
+                        let xp = self.mt_cov(q + vec2(lw, 0.0), ba, bu)
+                        let xm = self.mt_cov(q - vec2(lw, 0.0), ba, bu)
+                        let yp = self.mt_cov(q + vec2(0.0, lw), ba, bu)
+                        let ym = self.mt_cov(q - vec2(0.0, lw), ba, bu)
+                        let core = smoothstep(0.3, 0.7, min(min(xp, xm), min(yp, ym)))
+                        let rim = clamp(f - core, 0.0, 1.0) / max(f, 0.001)
+                        let gr = vec2(xp - xm, yp - ym)
+                        let nn = 0.0 - gr / max(length(gr), 0.0001)
+                        let lit = dot(nn, ld) * clamp(length(gr) * 2.0, 0.0, 1.0)
+                        let age = j / n
+                        let g = mix(0.86, 0.2, pow(age, 1.1)) * (0.8 + 0.2 * lit) * (1.0 - 0.3 * shade * (1.0 - age))
+                        tone = self.col_a.xyz * g * (1.0 - 0.5 * rim)
+                        if j > n - 0.5 {
+                            tone = tone.mix(self.col_c.xyz, rim)
+                        }
+                    }
+                    col = col + tone * add
+                    cov = cov + add
+                }
+            }
+            j = j + 1.0
+        }
+        return vec4(self.col_bg.xyz * (1.0 - cov) + col, 1.0)
+    }
+
+    // ================= SWIPE TRAIL (backdrop)
+    // The word's ink at q (text heights from its centre, y up), no
+    // gradients.
+    wd_cov: fn(q: vec2, a: float) -> float {
+        let size = self.k_text.x
+        let view_h = 2.0 * size
+        let view_w = 8.0 * size
+        let wd = max(self.k_misc.z, 0.001)
+        let ht = max(self.k_misc.w, 0.001)
+        let k = min(0.94 * view_w / wd, 0.8 * view_h / ht)
+        let pu = vec2(0.5 + q.x * ht * k / view_w, 0.5 - q.y * ht * k / view_h)
+        let inside = step(abs(q.x), a * 0.5 + 0.02) * step(abs(q.y), 0.56)
+        return self.pic_tex.sample_lod(clamp(pu, vec2(0.0, 0.0), vec2(1.0, 1.0)), 0.0).x * inside
+    }
+
+    // ---- SWIPE TRAIL
+    // Back-out: lands a little past and settles.
+    st_bo: fn(x: float) -> float {
+        let u = clamp(x, 0.0, 1.0) - 1.0
+        return 1.0 + 2.7 * u * u * u + 1.7 * u * u
+    }
+    // Quart out: a fast swipe that brakes.
+    st_qo: fn(x: float) -> float {
+        let u = 1.0 - clamp(x, 0.0, 1.0)
+        return 1.0 - u * u * u * u
+    }
+    st_sm5: fn(x: float) -> float {
+        let u = clamp(x, 0.0, 1.0)
+        return u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
+    }
+    // The pose at beat b: (centre x, centre y, turn, height) in frame
+    // units (frame height 1). fr = (free x, free y, standing height,
+    // spinning height), ex = (way in, way out, born beat, BEAT).
+    st_place: fn(b: float, fr: vec4, ex: vec4) -> vec4 {
+        let t = b - 8.0 * floor(b / 8.0)
+        // A text that arrived mid-phrase swipes in from its own arrival.
+        let tin = min(t, b - ex.z)
+        // BEAT: below 1 the snaps to B on beat 3 and to the wind-up on beat
+        // 4 blend into soft glides, through B off the beat and on into the
+        // turn, so neither lands on the beat.
+        let bt = ex.w
+        let p1 = clamp((t - 2.0) / 0.5, 0.0, 1.0)
+        let q1 = p1 + (clamp((t - 0.9) / 1.5, 0.0, 1.0) - p1) * (1.0 - bt)
+        let o1 = self.st_bo(q1)
+        let a1 = o1 + (self.st_sm5(q1) - o1) * (1.0 - bt)
+        let p2 = clamp((t - 3.0) / 0.5, 0.0, 1.0)
+        let q2 = p2 + (clamp((t - 2.4) / 1.6, 0.0, 1.0) - p2) * (1.0 - bt)
+        let o2 = self.st_bo(q2)
+        let a2 = o2 + (self.st_sm5(q2) - o2) * (1.0 - bt)
+        let cen = self.st_sm5((t - 3.4) / 1.0)
+        // Poses in units of the free space: A from the downbeat, B on
+        // beat 3, C (the wind-up) on beat 4, then the middle for the turn.
+        let mut x = 0.0 - 0.4
+        let mut y = 0.38
+        let mut an = 0.12
+        x = x + 1.15 * a1
+        y = y - 1.0 * a1
+        an = an - 0.32 * a1
+        x = x - 1.0 * a2
+        y = y + 0.82 * a2
+        an = an - 0.3 * a2
+        x = x * (1.0 - cen)
+        y = y * (1.0 - cen)
+        // The turn: one full turn against the wind-up, beats 5..7.4.
+        let sp = self.st_sm5((t - 4.0) / 2.4)
+        an = an + (6.2831853 + 0.5) * sp - 6.2831853 * step(6.4, t)
+        // In: from the right, leaning back, landing tilted (BEAT: the
+        // landing's overshoot shrinks with it).
+        let e_in = 1.0 - self.st_qo(tin / 0.85)
+        let pn = clamp(tin / 0.95, 0.0, 1.0)
+        let oi = self.st_bo(pn)
+        an = an - 0.45 * (1.0 - (oi + (self.st_sm5(pn) - oi) * (1.0 - bt)))
+        // Out: off to the left, gathering speed.
+        let u = clamp((t - 7.2) / 0.8, 0.0, 1.0)
+        let e_out = u * u * u
+        an = an + 0.3 * e_out
+        // Pulled in to the spinning size, snapped back out after (BEAT:
+        // below 1 it eases back out a little sooner, its overshoot shrinking).
+        let p3 = clamp((t - 6.3) / 0.75, 0.0, 1.0)
+        let q3 = p3 + (clamp((t - 6.05) / 1.0, 0.0, 1.0) - p3) * (1.0 - bt)
+        let o3 = self.st_bo(q3)
+        let pull = smoothstep(3.3, 4.3, t) * (1.0 - (o3 + (self.st_sm5(q3) - o3) * (1.0 - bt)))
+        let h = mix(fr.z, fr.w, pull)
+        let px = x * fr.x + e_in * ex.x - e_out * ex.y
+        let py = y * fr.y
+        return vec4(px, py, an, h)
+    }
+    st_backdrop: fn() -> vec4 {
+        let res = self.k_view.xy
+        let aspect = res.x / max(res.y, 1.0)
+        let p = vec2((self.pos.x - 0.5) * aspect, 0.5 - self.pos.y)
+        let px = 1.0 / max(res.y, 1.0)
+        let wd = max(self.k_misc.z, 0.001)
+        let ht = max(self.k_misc.w, 0.001)
+        let a = wd / ht
+        // Standing: whole at its steepest tilt (0.52); spinning: its
+        // diagonal fits the shorter side.
+        let cm = 0.8678
+        let sm = 0.5
+        let h_s = min(min(0.88 * aspect / (a * cm + sm), 0.84 * aspect / a), 0.9 / (a * sm + cm))
+        let h_sp = 0.86 * min(aspect, 1.0) / sqrt(a * a + 1.0)
+        let thr = clamp(0.3 + 1.4 * self.p.z, 0.0, 1.6)
+        let fx = max(0.47 * aspect - 0.5 * h_s * (a * 0.98 + 0.2), 0.0) * thr
+        let fy = max(0.47 - 0.5 * h_s * (a * 0.2 + 0.98), 0.0) * thr
+        let w_s = a * h_s
+        let fr = vec4(fx, fy, h_s, h_sp)
+        let born = self.beat - (self.time - self.k_view.z) * self.bpm / 60.0
+        let ex = vec4(0.5 * aspect + 0.15 * w_s, 0.5 * aspect + 0.6 * w_s + 0.4 * fx, born, self.beat_amt())
+        // Echoes made while it turns fast last longer: each echo fades
+        // by the spin at its own moment, so the disc stays and the throw
+        // before it does not.
+        let tn = self.beat - 8.0 * floor(self.beat / 8.0)
+        let spin = smoothstep(4.2, 4.9, tn) * (1.0 - smoothstep(5.9, 6.5, tn))
+        let dec0 = 0.6 + 0.3 * clamp(self.p.y, 0.0, 1.0)
+        let dec1 = min(dec0 + 0.17, 0.95)
+        let gap = mix(0.06, 0.075, spin)
+        let lag = 0.1 * clamp(self.p_b.x, 0.0, 1.0)
+        let whip = 2.0 * clamp(self.p_b.y, 0.0, 1.0)
+        let lw = max(0.06, 1.6 * px / h_sp)
+        let mut acc = 0.0
+        let mut col = vec3(0.0, 0.0, 0.0)
+        let mut j = 0.0
+        let mut fade = 1.0
+        loop {
+            if j > 40.5 || acc > 0.995 {
+                break
+            }
+            let mut lg = j * lag
+            let mut inten = 1.0
+            if j > 2.5 {
+                lg = 2.0 * lag + (j - 2.0) * gap
+                let tj = self.beat - lg
+                let tc = tj - 8.0 * floor(tj / 8.0)
+                let sj = smoothstep(4.1, 4.7, tc) * (1.0 - smoothstep(6.0, 6.6, tc))
+                fade = fade * mix(dec0, dec1, sj)
+                inten = fade
+            }
+            let b = self.beat - lg
+            if b < born - 0.001 || inten < 0.025 {
+                break
+            }
+            let P = self.st_place(b, fr, ex)
+            // The whip: the word arcs with its turning speed.
+            let pa = self.st_place(b + 0.04, fr, ex).z
+            let pb = self.st_place(b - 0.04, fr, ex).z
+            let mut dw = pa - pb
+            dw = dw - 6.2831853 * floor(dw / 6.2831853 + 0.5)
+            let om = dw / 0.08
+            let kap = whip * clamp(om / 6.0, -1.0, 1.0) * 5.0 / (a * a)
+            let cs = cos(P.z)
+            let sn = sin(P.z)
+            let d = p - P.xy
+            let r0 = vec2(d.x * cs + d.y * sn, 0.0 - d.x * sn + d.y * cs) / P.w
+            // Into the bent word: an arc of radius 1 / kap.
+            let sg = sign(kap + 0.0000001)
+            let kk = max(abs(kap), 0.001)
+            let R = 1.0 / kk
+            let qy = r0.y * sg
+            let ang = atan2(r0.x, R - qy)
+            let rr = length(vec2(r0.x, R - qy))
+            let q = vec2(R * ang, (R - rr) * sg)
+            if abs(q.x) < a * 0.5 + 0.1 && abs(q.y) < 0.62 {
+                let c0 = self.wd_cov(q, a)
+                let fill = smoothstep(0.35, 0.65, c0)
+                let mut tone = self.col_a.xyz
+                let mut al = fill
+                if j > 0.5 {
+                    tone = self.col_c.xyz
+                }
+                if j > 1.5 {
+                    tone = self.col_a.xyz * 0.55
+                }
+                if j > 2.5 {
+                    // An echo: a dark body with a pale rim.
+                    let lq = lw * h_sp / P.w
+                    let e1 = min(self.wd_cov(q + vec2(lq, 0.0), a), self.wd_cov(q - vec2(lq, 0.0), a))
+                    let e2 = min(self.wd_cov(q + vec2(0.0, lq), a), self.wd_cov(q - vec2(0.0, lq), a))
+                    let core = smoothstep(0.35, 0.65, min(e1, e2))
+                    let rim = clamp(fill - core, 0.0, 1.0)
+                    let k4 = j - 4.0 * floor(j / 4.0)
+                    let mut rimc = self.col_a.xyz * 0.78
+                    if k4 > 2.5 && j < 14.5 {
+                        rimc = self.col_c.xyz
+                    }
+                    tone = self.col_b.xyz.mix(rimc, rim / max(fill, 0.001))
+                    al = fill * inten * mix(0.8, 1.0, rim / max(fill, 0.001))
+                }
+                col = col + tone * al * (1.0 - acc)
+                acc = acc + al * (1.0 - acc)
+            }
+            j = j + 1.0
+        }
+        return vec4(self.col_bg.xyz * (1.0 - acc) + col, 1.0)
+    }
+
+    // ---- DIAMOND TRAIL
+    // Coverage at a block-local point (block heights: x across, y up, the
+    // block ba wide and 1 tall), no gradients.
+    dm_cov: fn(q: vec2, ba: float, bu: vec4) -> float {
+        let uv = bu.xy + vec2(q.x / (ba * 0.5) * bu.z, 0.0 - q.y * 2.0 * bu.w)
+        let inside = step(abs(q.x), ba * 0.5 + 0.02) * step(abs(q.y), 0.54)
+        return self.pic_tex.sample_lod(uv, 0.0).x * inside
+    }
+    // The side the word rests against at stop k: right, top, left, bottom.
+    dm_side: fn(k: float) -> vec2 {
+        let m = k - 4.0 * floor(k / 4.0)
+        if m < 0.5 {
+            return vec2(1.0, 0.0)
+        }
+        if m < 1.5 {
+            return vec2(0.0, 1.0)
+        }
+        if m < 2.5 {
+            return vec2(-1.0, 0.0)
+        }
+        return vec2(0.0, -1.0)
+    }
+    // A move's ease (0..1 over 0..1): slow to leave, fast across, soft to
+    // land.
+    dm_ease: fn(v: float) -> float {
+        let u = clamp(v, 0.0, 1.0)
+        let a = 1.0 - pow(u, 1.6)
+        return 1.0 - a * a * a
+    }
+    // The word at beat b: (centre x, centre y, squash x, squash y) in frame
+    // units. fr = (free x, free y, half width, half height). One side every
+    // two beats: it rests on the beat, leaves half a beat later and lands
+    // on the next beat at the next side, pressing into it. BEAT (bt) blends
+    // the move with a steady glide at the same pace and scales the press.
+    dm_place: fn(b: float, fr: vec4, bt: float) -> vec4 {
+        let t = b - 8.0 * floor(b / 8.0)
+        let k = floor(t / 2.0)
+        let u = t - 2.0 * k
+        let dur = 1.65
+        let e0 = self.dm_ease((u - 2.0 + dur) / dur)
+        let e = e0 + (u * 0.5 - e0) * (1.0 - bt)
+        let s0 = self.dm_side(k)
+        let s1 = self.dm_side(k + 1.0)
+        let c = vec2((s0.x + (s1.x - s0.x) * e) * fr.x, (s0.y + (s1.y - s0.y) * e) * fr.y)
+        // The press: squashed against the side it lands on, just after the
+        // beat, a small spring back after.
+        let kl = floor(t / 2.0 + 0.5)
+        let s = t - 2.0 * kl
+        let dl = self.dm_side(kl)
+        let d1 = (s - 0.05) / 0.1
+        let d2 = (s - 0.28) / 0.12
+        let sq = 0.15 * (exp(0.0 - d1 * d1) - 0.3 * exp(0.0 - d2 * d2)) * bt
+        let ax = abs(dl.x)
+        let ay = abs(dl.y)
+        let sx = 1.0 - sq * ax + 0.5 * sq * ay
+        let sy = 1.0 - sq * ay + 0.5 * sq * ax
+        return vec4(c.x + dl.x * sq * fr.z, c.y + dl.y * sq * fr.w, sx, sy)
+    }
+    dm_scene: fn() -> vec4 {
+        let res = self.k_view.xy
+        let aspect = res.x / max(res.y, 1.0)
+        let p = vec2((self.pos.x - 0.5) * aspect, 0.5 - self.pos.y)
+        let px = 1.0 / max(res.y, 1.0)
+        // The block (the line, or the words stacked in a tall frame) and
+        // its height in the frame: about half the frame's width when wide,
+        // nearly all of it when tall.
+        let st = self.pk_stacked(aspect)
+        let bu = self.pk_block_uv(st)
+        let bs = self.pk_block_shape(st)
+        let ba = bs.x
+        let wide = smoothstep(0.7, 1.5, aspect)
+        let wf = mix(0.84, mix(0.46, 0.6, smoothstep(3.5, 7.0, ba)), wide)
+        let lines = max(self.k_text.y, 1.0)
+        let hs = min(wf * aspect / ba, mix(min(0.3 + 0.1 * (lines - 1.0), 0.46), 0.46, st))
+        let hw = 0.5 * hs * ba
+        let hh = 0.5 * hs
+        let mg = 0.045
+        // REACH 0.5 is the round's own 0.75: 0..0.5 runs 0..0.75, 0.5..1
+        // the last stretch to 0.8125, where the sides are reached.
+        let rf = clamp(self.reach(), 0.0, 1.0)
+        let rd = min(rf * 1.5, 0.75 + (rf - 0.5) * 0.125)
+        let thr = clamp(0.35 + 0.8 * rd, 0.0, 1.0)
+        let fr = vec4(max(0.5 * aspect - hw - mg, 0.0) * thr, max(0.5 - hh - mg, 0.0) * thr, hw, hh)
+        let n = floor(10.0 + 26.0 * clamp(self.echoes(), 0.0, 1.0) + 0.5)
+        let gap = 0.034
+        // A new text starts a fresh trail: no contour is older than it.
+        let born = self.beat - (self.time - self.k_view.z) * self.bpm / 60.0
+        let lw = max(0.0011 * (0.3 + 1.4 * clamp(self.keyline(), 0.0, 1.0)), 0.7 * px) / hs
+        let bt = self.beat_amt()
+        let mut acc = 0.0
+        let mut col = vec3(0.0, 0.0, 0.0)
+        let mut j = 0.0
+        loop {
+            if j > n + 0.5 || acc > 0.995 {
+                break
+            }
+            let b = self.beat - j * gap
+            if b < born - 0.001 {
+                break
+            }
+            let P = self.dm_place(b, fr, bt)
+            let q = vec2((p.x - P.x) / (hs * P.z), (p.y - P.y) / (hs * P.w))
+            if abs(q.x) < ba * 0.5 + lw * 5.0 + 0.03 && abs(q.y) < 0.56 + lw * 5.0 {
+                let c0 = self.dm_cov(q, ba, bu)
+                if j < 0.5 {
+                    // THE WORD: solid white, a hair of black round it.
+                    let r = lw * 3.0
+                    let mut dil = c0
+                    for k in 0..8 {
+                        let an = float(k) * 0.7853982
+                        dil = max(dil, self.dm_cov(q + vec2(cos(an), sin(an)) * r, ba, bu))
+                    }
+                    let fill = smoothstep(0.35, 0.65, c0)
+                    let a = smoothstep(0.3, 0.6, dil)
+                    col = col + self.col_a.xyz * fill * (1.0 - acc)
+                    acc = acc + a * (1.0 - acc)
+                } else {
+                    // A CONTOUR: the word's edge, see-through.
+                    let mut dil = c0
+                    let mut ero = c0
+                    for k in 0..8 {
+                        let an = float(k) * 0.7853982
+                        let ck = self.dm_cov(q + vec2(cos(an), sin(an)) * lw, ba, bu)
+                        dil = max(dil, ck)
+                        ero = min(ero, ck)
+                    }
+                    let line = clamp(smoothstep(0.3, 0.6, dil) - smoothstep(0.4, 0.7, ero), 0.0, 1.0)
+                    let age = j / n
+                    let mut tone = self.col_a.xyz.mix(self.col_b.xyz, pow(age, 0.9))
+                    if j > n - 1.5 {
+                        tone = self.col_c.xyz
+                    }
+                    let a = line * (1.0 - 0.4 * age * age)
+                    col = col + tone * a * (1.0 - acc)
+                    acc = acc + a * (1.0 - acc)
+                }
+            }
+            j = j + 1.0
+        }
+        // THE MARK: a red hairline along the side the word just pressed
+        // into, a hair beyond its edge, stretching a little as it fades;
+        // BEAT fades it (none at 0).
+        let tn = self.beat - 8.0 * floor(self.beat / 8.0)
+        let kl = floor(tn / 2.0 + 0.5)
+        let s = tn - 2.0 * kl
+        let dl = self.dm_side(kl)
+        let env = smoothstep(0.0 - 0.06, 0.03, s) * exp(0.0 - max(s, 0.0) / 0.3) * step(born + 0.05, self.beat - s) * bt
+        let mut back = self.col_bg.xyz
+        if env > 0.004 {
+            let cx = dl.x * fr.x + dl.x * (hw + 0.022)
+            let cy = dl.y * fr.y + dl.y * (hh + 0.022)
+            let grow = 1.0 - exp(0.0 - max(s, 0.0) / 0.25)
+            let along = abs(dl.y) * abs(p.x - cx) + abs(dl.x) * abs(p.y - cy)
+            let across = abs(dl.x) * abs(p.x - cx) + abs(dl.y) * abs(p.y - cy)
+            let half = (abs(dl.y) * hw + abs(dl.x) * hh) * mix(0.55, 1.1, grow)
+            let lwm = max(0.0016, 0.9 * px)
+            let m = (1.0 - smoothstep(lwm - px, lwm + px, across)) * (1.0 - smoothstep(half - px, half + px, along))
+            back = back.mix(self.col_c.xyz, m * env)
+        }
+        return vec4(back * (1.0 - acc) + col, 1.0)
+    }
+
+    // The screen: each picture form's scene; DEPTH TRAIL plain ground.
+    backdrop: fn() -> vec4 {
+        let fm = min(floor(clamp(self.p.x, 0.0, 1.0) * 4.0), 3.0)
+        if fm < 0.5 {
+            return self.st_backdrop()
+        }
+        if fm < 1.5 {
+            return self.mt_scene(self.pos, self.k_view.xy)
+        }
+        if fm < 2.5 {
+            return vec4(self.col_bg.xyz, 1.0)
+        }
+        return self.dm_scene()
+    }
+}

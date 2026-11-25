@@ -1,0 +1,92 @@
+// CASCADE DROP — every new lyric line falls in from above, letter after
+// letter and row after row, each overshooting its place with a back ease
+// and settling; a letter flashes white-hot the moment it lands and cools
+// to cream on black. Letters stretch as they fall and squash as they land
+// (squash and stretch), the overshoot springing harder with the bass. Warm
+// key light and a cool fill on bevelled cream letters; the settled line
+// shimmers faintly on the kick. The stagger stretches so the last letter
+// lands on the next downbeat; an unchanging line cascades again every
+// four bars. While a drop begins (the text's arrival, the four-bar
+// restart) the line waits faint at rest, a cream underprint, so the frame
+// never opens empty; it fades as the first letters fall into view.
+// Dials: STAGGER, DROP HEIGHT, HOLD (how long the landing flash lingers),
+// DIVE (where the letters fall from in depth: from behind, small and far, to
+// in front, big and near), SQUASH (stretch in the fall and squash on the
+// landing: rigid to twice the stock), SWAY (the roll as they fall: straight
+// down to twice the stock), REBOUND (the overshoot past the landing: none to
+// twice the stock spring).
+Kinetic{
+    name: "Cascade Drop"
+    text: "LET IT FALL INTO PLACE"  case: @upper  font: @bold
+    size: 1.0  depth: 0.25  bevel: 0.03  bevel_type: @round  wrap: 9.0  line_gap: 1.25
+    copies: 2
+    colors: {bg: #x040303 a: #xfff0cf b: #x4a2c1c c: #xffd27a}
+    dials: {stagger: 0.5 drop: 0.5 hold: 0.5 dive: 0.5 squash: 0.5 sway: 0.5 rebound: 0.5}
+    post: [Glow{threshold: 1.05 strength: 0.6}]
+    glyph: fn(g, o) {
+        // Beats since the drop started: the text change, or the last
+        // four-bar boundary if later.
+        let s = min(max(time - text_at, 0.0) * bpm / 60.0, wrap(beat, 16.0))
+        let start = beat - s
+        let down = ceil((start + 0.5) / 4.0) * 4.0
+        let span = down - start
+        let spread = clamp(0.7 * knob(stagger), 0.0, 0.9)
+        let dur = max(span * (1.0 - spread), 0.25)
+        let l = clamp((s - g.t * spread * span) / dur, 0.0, 1.0)
+        // The new dials leave the stock lines untouched at rest.
+        let e = back_out(l, 0.8 + 2.2 * (0.35 + 0.65 * bass))
+        if abs(rebound - 0.5) > 0.0 {
+            e = back_out(l, (0.8 + 2.2 * (0.35 + 0.65 * bass)) * (2.0 * rebound))
+        }
+        o.pos.y = o.pos.y + (1.0 - e) * size * 8.0 * knob(drop)
+        if abs(dive - 0.5) > 0.0 {
+            o.pos.z = o.pos.z + (1.0 - e) * size * 4.0 * (2.0 * dive - 1.0)
+        }
+        // Stretch in the fall, squash on the landing (from the letter's
+        // foot), springing back.
+        // SQUASH scales both (the stock at rest).
+        let fall = (1.0 - smoothstep(0.0, 0.55, l)) * step(0.0001, l) * (2.0 * squash)
+        let landed0 = s - g.t * spread * span - dur * 0.55
+        let sq = step(0.0, landed0) * exp(0.0 - max(landed0, 0.0) * 5.0) * sin(max(landed0, 0.0) * 14.0 + 1.2) * (2.0 * squash)
+        let sy = 1.0 + fall * 0.22 - sq * 0.16
+        let sx = 1.0 / sqrt(max(sy, 0.2))
+        o.scale = vec3(sx, sy, sx) * step(0.0001, l)
+        o.pos.y = o.pos.y - (1.0 - sy) * size * 0.5
+        let side = hash1(g.index * 2.7 + 0.3) * 2.0 - 1.0
+        o.rot = qz((1.0 - smoothstep(0.0, 1.0, l)) * 0.6 * side)
+        if abs(sway - 0.5) > 0.0 {
+            o.rot = qz((1.0 - smoothstep(0.0, 1.0, l)) * 0.6 * (2.0 * sway) * side)
+        }
+        // The landing flash: beats since it landed, cooling over HOLD.
+        let landed = s - g.t * spread * span - dur
+        let flash = step(0.0, landed) * exp(0.0 - max(landed, 0.0) / max(0.7 * knob(hold), 0.02))
+        o.attr = vec4(flash, 0.0, 0.0, 0.0)
+        // The underprint (copy 1): the line flat and faint at rest over the
+        // drop's first beat, gone once the letters are in view.
+        if g.copy > 0.5 {
+            let gh = 1.0 - smoothstep(0.25, 0.75, s)
+            o.pos = g.rest
+            o.rot = qz(0.0)
+            o.scale = vec3(1.0, 1.0, 0.05) * step(0.001, gh)
+            o.attr = vec4(0.0, 0.0, 0.0, max(gh, 0.001))
+        }
+    }
+    look: fn() -> vec4 {
+        let n = self.n()
+        let vd = self.vd()
+        let key = max(dot(n, vec3(0.4, 0.58, 0.7)), 0.0)
+        let fill = max(dot(n, vec3(-0.7, -0.15, 0.7)), 0.0)
+        let spec = self.spec(n, vd, 50.0)
+        let flash = self.attr.x
+        let shimmer = self.audio_hit.x * 0.12
+        let grad = 0.85 + 0.25 * (1.0 - self.luv.y)
+        let cream = self.col_a.xyz * grad * (0.5 + 0.6 * key + shimmer) + vec3(0.55, 0.7, 1.0) * fill * 0.08 + vec3(1.0, 0.95, 0.85) * spec * 0.35
+        let hot = vec3(1.0, 1.0, 1.0).mix(self.col_c.xyz, 0.35) * 2.2
+        let mut base = cream.mix(hot, flash)
+        if abs(self.face - 3.0) < 0.5 { base = self.col_c.xyz * (0.35 + 0.6 * key) + vec3(1.0, 0.95, 0.85) * spec * 1.2 + hot * flash * 0.5 }
+        elif self.face > 0.5 { base = self.col_b.xyz * (0.45 + 0.8 * key) + self.col_c.xyz * flash * 0.6 }
+        // The underprint: flat cream at a faint cover, its front only.
+        let ug = step(0.0005, self.attr.w)
+        return vec4(base.mix(self.col_a.xyz, ug), 1.0 - ug * (1.0 - 0.45 * self.attr.w * step(0.5, n.z)))
+    }
+}

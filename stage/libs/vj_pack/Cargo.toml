@@ -1,0 +1,32 @@
+# The VJ effect pack: Stage's effect library (vj_fx) behind the content
+# expansion interface, for hosts that draw documents (Motion, the edit
+# renderer, the edit tools) without depending on the library itself.
+[package]
+name = "makepad-stage-vj-pack"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "The VJ effect library as a content expansion pack"
+
+[lib]
+name = "makepad_stage_vj_pack"
+
+[dependencies]
+makepad-content-packs = { path = "../../../engine/content_packs" }
+makepad-stage-vj-fx = { path = "../vj_fx" }
+makepad-widgets = { path = "../../../../../widgets", default-features = false }
+makepad-audio-reactive = { path = "../../../../../libs/audio_reactive" }
+makepad-geom3d = { path = "../../../../../libs/geom3d" }
+# The preset picker: the live frame owner's effect list and its previews, the
+# tile grid, the frame view, the graph its target parameter is in.
+makepad-stage-live-video = { path = "../live_video" }
+makepad-live-frame = { path = "../../../../../libs/live_frame" }
+makepad-stage-ui = { path = "../stage_ui" }
+makepad-flow = { path = "../../../../../libs/flow", default-features = false }
+makepad-asset-data = { path = "../../../../apps/engine/asset/data" }
+makepad-strict-json = { path = "../../../../../libs/strict_json" }
+makepad-look = { path = "../../../../../libs/look" }
+makepad-flow-ui = { path = "../../../../../libs/flow_ui", default-features = false }
+# The thumbnails' preview cache.
+jpeg-encoder = { path = "../../../../../libs/jpeg-encoder", version = "0.6.1" }

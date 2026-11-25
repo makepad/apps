@@ -1,0 +1,118 @@
+// RING STIR — a word laid across nested rings, and every beat a spoon goes
+// through it: each ring twists, springs back past centre and settles, the
+// inner ones first and the outer ones a moment later, so the word swirls
+// like liquid and pulls itself straight again before the next beat. The
+// bass sets how hard it is stirred; the kick jolts only the outermost ring.
+// With a line of several words (lyrics) a new word is picked every bar.
+// Pattern: A PICTURE AND A SCREEN. The glyph fn lays the bar's word alone
+// into a 4:1 picture (the text fitted as vj_fx did); the backdrop cuts the
+// frame into rings and turns each ring's lookup by one staggered curve,
+// f(x) = sin(3 pi x) (1 - x)^2, zero at both ends of the beat.
+// Dials: RINGS (3..11), TWIST, STAGGER, SPAN (how wide the word lies across
+// the rings, 0.77x to 1.07x; the word always fits 95 % of the frame's
+// width, so a square or portrait frame shrinks it), RELIEF (how round
+// each ring's groove is lit, flat to four times), BRUSH (the brushed
+// sheen across the rings, none to four times), SEAMS (the dark cuts
+// between the rings and their glow as they turn, none to twice), BEAT
+// (how hard the beat stirs: 0 no spoon or jolt on the beat (the kick's
+// sound still jolts the outer ring); the beat's stir fades as BEAT
+// squared, a sixteenth of it by default; instead each ring takes its own
+// softer, slower stir once in two bars, the rings' times scattered evenly
+// through them and off the beat, so the word mostly stands straight; 1 the
+// stir on every beat; the word cuts in on every downbeat, and below BEAT
+// 0.5 the words go in order, one a bar, the word shrinking away and the
+// next growing in between two beats; a light touch by default).
+Kinetic{
+    name: "Ring Stir"
+    text: "STIR"  case: @upper  font: @bold
+    depth: 0.0
+    picture: {width: 1024 height: 256 view: 2.0}
+    colors: {bg: #x05070a a: #x2de0c0 b: #x0d2230 c: #xf6fff8}
+    dials: {rings: 0.5 twist: 0.5 stagger: 0.5 span: 0.5 relief: 0.5 brush: 0.5 seams: 0.5 beat_amt: 0.25}
+    post: [Glow{threshold: 0.95 strength: 0.4}]
+    glyph: fn(g, o) {
+        // A new word cut in on every downbeat; below BEAT 0.5 the words in
+        // order, one a bar, swapped softly off the beat: over three
+        // quarters of a beat around beat 2.5 of the bar the old word
+        // shrinks away as the next grows in (cos / sin, so the ink stays).
+        let pick = floor(hash1(floor(beat * 0.25) * 1.37 + 2.3) * g.words)
+        let one = if g.words < 1.5 { 1.0 } else { 1.0 - step(0.5, abs(g.word - pick)) }
+        let q = (beat - 2.5) * 0.25
+        let ns = floor(q + 0.5)
+        let e = smoothstep(-0.375, 0.375, (q - ns) * 4.0) * 1.5707963
+        let nw = max(g.words, 1.0)
+        let wn = ns - floor(ns / nw) * nw
+        let wo = ns - 1.0 - floor((ns - 1.0) / nw) * nw
+        let soft = (1.0 - step(0.5, abs(g.word - wn))) * sin(e) + (1.0 - step(0.5, abs(g.word - wo))) * cos(e)
+        let sw = if beat_amt < 0.5 { soft } else { one }
+        let sm = if beat_amt < 0.5 { soft } else { 1.0 }
+        let sc = if g.words < 1.5 { 1.0 } else { sw }
+        let m = if g.words < 1.5 { 1.0 } else { sm }
+        let kh = 0.9 * view_h / (height + 0.5 * size)
+        let k = if g.words < 1.5 { min(0.92 * view_w / max(width, 0.001), kh) } else { kh }
+        let centre = if g.words < 1.5 { vec3(0.0) } else { vec3(g.word_c.x, 0.0, 0.0) }
+        o.pos = (g.rest - centre) * (k * m)
+        o.scale = vec3(k * sc)
+    }
+    look: fn() -> vec4 {
+        return vec4(1.0, 1.0, 1.0, 1.0)
+    }
+    backdrop: fn() -> vec4 {
+        let uv = self.pos
+        let aspect = self.k_view.x / max(self.k_view.y, 1.0)
+        let ba = self.beat_amt()
+        let pulse = self.pulse * 0.5 * ba
+        let p = vec2((uv.x - 0.5) * aspect, uv.y - 0.5)
+        let r = length(p)
+        let n = floor(3.5 + 8.0 * clamp(self.p.x, 0.0, 1.0))
+        let rmax = 0.85
+        let i = min(floor(r / rmax * n), n - 1.0)
+        let lr = fract(r / rmax * n)
+        // The curve, staggered per ring.
+        let s = 0.06 * knob(self.p.z)
+        let x = clamp(self.phase * (1.0 + s * (n - 1.0)) - s * i, 0.0, 1.0)
+        let f0 = sin(3.14159 * 3.0 * x) * (1.0 - x) * (1.0 - x)
+        // Less BEAT trades it for the off-beat stir (by BEAT squared: a
+        // quarter of the whole-disc twist on every beat still reads as a
+        // full hit): each ring once in two bars at its own time (golden-
+        // ratio steps, so the times spread evenly for any ring count), over
+        // three beats from an eased start, so only a ring or two moves at
+        // once.
+        let u = clamp(fract(self.beat * 0.125 - fract(i * 0.45225 + 0.04)) * 2.6667, 0.0, 1.0)
+        let xe = u * u * (3.0 - 2.0 * u)
+        let fs = sin(3.14159 * 3.0 * xe) * (1.0 - xe) * (1.0 - xe)
+        let f = f0 * (ba * ba) + fs * (1.0 - ba * ba)
+        let bass = max(self.audio_env.x, 0.35 + 0.2 * pulse)
+        let tw = 1.1 * knob(self.p.y) * (0.6 + 0.8 * bass)
+        let outer = step(n - 1.5, i)
+        let ang = tw * f + outer * 0.5 * max(pulse, 0.6 * clamp(self.audio_hit.x, 0.0, 1.0))
+        let c = cos(ang)
+        let sn = sin(ang)
+        let q = vec2(p.x * c - p.y * sn, p.x * sn + p.y * c)
+        // The word across the middle, 1.5 heights wide.
+        let wide = 1.5
+        // SPAN, and FIT: the word's ink (92 % of its 1.5 wide box) within
+        // 95 % of the frame's width.
+        let span = 1.0 + (0.5 - self.p.w) * 0.6 + max(self.p.w - 0.5, 0.0) * 0.46
+        let fit = min(1.0, 0.95 * self.k_view.x * span / (max(self.k_view.y, 1.0) * 1.38))
+        let qw = q * (span / fit)
+        let tuv = vec2(qw.x / wide + 0.5, 0.5 + qw.y / (wide * 0.25))
+        let inside = step(0.0, tuv.x) * step(tuv.x, 1.0) * step(0.0, tuv.y) * step(tuv.y, 1.0)
+        let ink = self.ink(clamp(tuv, vec2(0.0, 0.0), vec2(1.0, 1.0))) * inside * (1.0 - step(rmax, r))
+        let alt = modf(i, 2.0)
+        let seam = 1.0 - smoothstep(0.0, 0.06, min(lr, 1.0 - lr))
+        // The glow of a turning ring, shared the same way.
+        let moving = clamp(abs(f0) * 3.0, 0.0, 1.0) * (ba * ba) + clamp(abs(fs) * 3.0, 0.0, 1.0) * (1.0 - ba * ba)
+        let disc = 1.0 - step(rmax, r)
+        // Each ring is a turned groove (lit across its width) with a
+        // brushed sheen that turns with it, so the stir reads in the
+        // metal as well as in the word.
+        let groove = 0.75 + 0.25 * (self.p_b.x * self.p_b.x * 4.0) * sin(3.14159 * lr)
+        let qa = atan2(q.y, q.x)
+        let sheen = (self.p_b.y * self.p_b.y * 4.0) * pow(abs(cos(qa - 0.8)), 24.0) * (0.12 + 0.25 * moving) * disc
+        let ground = self.col_bg.xyz.mix(self.col_b.xyz, (0.5 + 0.5 * alt) * disc) * groove + self.col_a.xyz * sheen * 0.35
+        let letter = self.col_c.xyz.mix(self.col_a.xyz, moving * 0.6)
+        let rgb = ground.mix(letter, ink) * max(1.0 - (self.p_b.z * 2.0) * seam * 0.6, 0.0) + self.col_a.xyz * (self.p_b.z * 2.0) * seam * moving * 0.8 * disc
+        return vec4(rgb, 1.0)
+    }
+}

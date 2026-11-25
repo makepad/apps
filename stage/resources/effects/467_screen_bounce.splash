@@ -1,0 +1,37 @@
+// LOOPS — type that runs round for ever on a black frame, in one of two
+// forms the FORM dial picks: SCREEN BOUNCE, the words in a box drifting on
+// a diagonal and bouncing off the frame's edges; SWITCHBACK, the line set
+// along a band that winds across the frame like a hairpin road and keeps
+// locking into a stack of boxes and back. Each form keeps its own words,
+// font and greys (`forms:` below).
+//
+// Dials: FORM (two equal ranges: SCREEN BOUNCE, SWITCHBACK), SPEED (SCREEN
+// BOUNCE: how fast the box drifts, in doublings; SWITCHBACK: a move every
+// four, two or one beat), BOX (SCREEN BOUNCE: the box's size), CORNERS
+// (SCREEN BOUNCE: a corner every 16, 8 or 4 bars), KICK (both: the beat's
+// hairline inside the box's edge or the band's edges), ROWS (SWITCHBACK:
+// two, three or four rows across the frame's shorter side, more in a
+// squarer frame), BEAT (how hard the beat drives the motion: 0 glides with
+// no hits on the beat, 1 the full beat; a light touch by default. Both:
+// the KICK hairline shrinks with it. SCREEN BOUNCE: the corner's blinks
+// fade into the box's own colours and its ring and marks fade; the drift
+// and the colour change at every bounce stay. SWITCHBACK: the combs' moves
+// on the beat blend toward a steady slide at the same pace, the dot
+// crossing the cut as the band joins).
+//
+// Drawn by the kinetic kit `467_screen_bounce` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "LOOPS"
+    engine: "kinetic"
+    kit: "467_screen_bounce"
+    category: "generative"
+    seed: 430
+    text_source: "input"
+    case: "upper"
+    color_bg: #x000000
+    color_a: #xffffff
+    color_b: #x1a1a1a
+    color_c: #xff0000
+}

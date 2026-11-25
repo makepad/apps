@@ -1,0 +1,25 @@
+// FIBERS — the line printed along square tubes in nine shapes of strands,
+// two opposite faces red with white type and the other two white with
+// black type, flat colours on black sinking into a black fog. FORM picks
+// the shape: a bundle curling past, a flight along a winding road of
+// tubes, a field of pipes streaming at the eye, a field of twisted ropes,
+// a cable wound from wires, eight linked rings, five bending slabs, layers
+// of crossing fibres seen from above, or wavy ribbons across the frame.
+//
+// Drawn by the kinetic kit `496_fibers` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "Fibers"
+    engine: "kinetic"
+    kit: "496_fibers"
+    category: "generative"
+    seed: 434
+    text_source: "input"
+    text: "WOVEN WORDS IN MOTION"
+    case: "upper"
+    color_bg: #x000000
+    color_a: #xffffff
+    color_b: #x000000
+    color_c: #xff0000
+}

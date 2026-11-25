@@ -1,0 +1,24 @@
+// TEXT STRIPES — the console's TEXT field stacked in rows from top to
+// bottom, alternate rows running left and right and printed in reverse
+// (dark on light, light on dark), with a slow vertical wave squeezing
+// some rows thin and swelling others into a corrugated zebra. Every row
+// snaps into line on the downbeat and drifts apart across the bar, each
+// at its own speed from its own slice of the spectrum.
+//
+// Drawn by the kinetic kit `364_text_stripes` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "Text Stripes"
+    engine: "kinetic"
+    kit: "364_text_stripes"
+    category: "generative"
+    seed: 31
+    text_source: "input"
+    text: "STRIPES"
+    case: "upper"
+    color_bg: #x06060a
+    color_a: #xff4d2e
+    color_b: #x101014
+    color_c: #xf3f0e8
+}

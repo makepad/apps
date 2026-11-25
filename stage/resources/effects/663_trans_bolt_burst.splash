@@ -1,0 +1,261 @@
+// BOLT BURST: blue cartoon lightning crackles across the old picture, a
+// new jagged bolt every frame, thicker and thinner along its length; a
+// spiky blue star bursts out of the middle among them and swells over the
+// frame, the frame flashes white and the white cracks open along black
+// zigzags; then the next picture is there behind a blue explosion: a
+// spiky star in the middle with long wedge rays out to the edges, which
+// thin to needles and shrink back into the middle until it is gone.
+// ANGLE turns all of it, FLIP mirrors it. BAND holds the white flash for
+// longer, up to 0.4 of the throw; 0 plays it at the drawn pace.
+//
+// The bolts, stars and rays are the palette's colour B (blue), the flash
+// colour A (white).
+//
+// PUSH pushes in on deck A as the fader runs (0 = it stays put; 1 = it
+// grows by half). SETTLE brings deck B in zoomed and settles it to its own
+// size by the end (0 = it comes in at its size; 1 = from 1.7 times). DIM
+// darkens deck A as the fader runs, to nearly black by the end (0 = it
+// keeps its light). The two on deck A are nothing at the A end of the
+// fader and the one on deck B is nothing at the B end, so both end frames
+// stay as they are.
+//
+// Pattern taught: shapes in angle about the middle, and bolts as walks.
+// A spiky star is a radius that rises to a sharp peak in some cells of
+// angle (each cell one spike of its own length and width; a pixel reads
+// its cell and the two beside it). A ray is a true wedge, the distance
+// r sin(angle off its axis - half width), its tip pinched to a needle;
+// rays sit one to a cell of angle too. A bolt is a zigzag walked along its
+// own axis: the axis is cut into steps, each step's end jumps sideways by
+// a hashed amount, and a pixel reads the segment over it and the two
+// beside it; the seeds change every frame, so the lightning flickers the
+// way drawn lightning does.
+{
+    name: "Bolt Burst"
+    engine: "transition"
+    color_a: #xfefeff
+    color_b: #x0099ff
+    dials: [
+        {name: "ANGLE", bind: "p0", default: 0.0},
+        {name: "FLIP", bind: "p1", default: 0.0},
+        {name: "BAND", bind: "p2", default: 0.0},
+        {name: "PUSH", bind: "p4", default: 0.0},
+        {name: "SETTLE", bind: "p5", default: 0.0},
+        {name: "DIM", bind: "p6", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        // PUSH and DIM: deck A read again from terms of their own, only
+        // while one of them is off its rest and the fader is between the
+        // ends, so the stock read below stands as it is and both end
+        // frames are the stock's.
+        deck_a: fn(uv: vec2) -> vec4 {
+            let ft = clamp(self.user.w, 0.0, 1.0)
+            if (self.user_b.x + self.user_b.z) * ft * (1.0 - ft) > 0.0 {
+                let w = (uv - vec2(0.5, 0.5)) / (1.0 + 0.5 * self.user_b.x * ft) + vec2(0.5, 0.5)
+                let s = self.tex0.sample(min(max(w, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+                return vec4(s.xyz * (1.0 - 0.85 * self.user_b.z * ft), s.w)
+            }
+            return self.tex0.sample(min(max(uv, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+        }
+        // SETTLE: deck B read the same way.
+        deck_b: fn(uv: vec2) -> vec4 {
+            let ft = clamp(self.user.w, 0.0, 1.0)
+            if self.user_b.y * ft * (1.0 - ft) > 0.0 {
+                let w = (uv - vec2(0.5, 0.5)) / (1.0 + 0.7 * self.user_b.y * (1.0 - ft) * (1.0 - ft)) + vec2(0.5, 0.5)
+                return self.tex1.sample(min(max(w, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+            }
+            return self.tex1.sample(min(max(uv, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+        }
+        rp: fn(f: float, a: float, b: float) -> float {
+            return clamp((f - a) / (b - a), 0.0, 1.0)
+        }
+        // Distance to a segment from a to b.
+        seg: fn(p: vec2, a: vec2, b: vec2) -> float {
+            let pa = p - a
+            let ba = b - a
+            let h = clamp(dot(pa, ba) / max(dot(ba, ba), 0.000001), 0.0, 1.0)
+            return length(pa - ba * h)
+        }
+        // A bolt from o along angle ang, len long: steps of st, each end
+        // jumping up to amp sideways; w its widest half width. Seed s.
+        bolt: fn(p: vec2, o: vec2, ang: float, len: float, st: float, amp: float, w: float, s: float) -> float {
+            let dv = vec2(cos(ang), sin(ang))
+            let d = p - o
+            let l = vec2(dot(d, dv), dv.x * d.y - dv.y * d.x)
+            let k0 = floor(l.x / st)
+            let mut best = 9.0
+            for i in 0..3 {
+                let k = clamp(k0 + float(i) - 1.0, 0.0, floor(len / st) - 1.0)
+                // Each corner jumps sideways by its own amount and sits a
+                // little off its step, so the zigzag is uneven.
+                let ha = hash22(vec2(k * 1.31 + s, s * 0.7 + 2.0))
+                let hb = hash22(vec2((k + 1.0) * 1.31 + s, s * 0.7 + 2.0))
+                let a = vec2((k + 0.6 * (ha.x - 0.5)) * st, amp * (ha.y - 0.5) * 2.0)
+                let b = vec2((k + 1.0 + 0.6 * (hb.x - 0.5)) * st, amp * (hb.y - 0.5) * 2.0)
+                // Thick and thin along the bolt, pinched at both ends.
+                let ww = w * (0.35 + 0.65 * fract(ha.x * 7.3 + ha.y)) * min(min(l.x / (0.4 * st), (len - l.x) / (0.6 * st)), 1.0)
+                best = min(best, self.seg(l, a, b) - max(ww, 0.0))
+            }
+            return best + step(len, l.x) * 9.0 + (1.0 - step(0.0, l.x)) * 9.0
+        }
+        // A spiky star round c: a disc of radius R and, in most cells of
+        // angle, a straight-sided spike up to L long from a base of half
+        // width up to bw.
+        star: fn(q: vec2, c: vec2, R: float, L: float, n: float, s: float, bw: float) -> float {
+            let d = q - c
+            let u = (atan2(d.y, d.x + 0.000001) / 6.2831853 + 0.5) * n
+            let i0 = floor(u)
+            let mut best = length(d) - R
+            for k in 0..3 {
+                let i = i0 + float(k) - 1.0
+                let im = i - n * floor(i / n)
+                let h = hash22(vec2(im * 2.17 + s, s + 5.1))
+                let ac = ((i + 0.5 + 0.5 * (h.x - 0.5)) / n - 0.5) * 6.2831853
+                let dir = vec2(cos(ac), sin(ac))
+                let x = dot(d, dir)
+                let y = abs(dir.x * d.y - dir.y * d.x)
+                let li = R + L * (0.2 + 0.8 * h.y)
+                let b0 = bw * (0.4 + 0.6 * fract(h.y * 5.7 + h.x))
+                let tri = (y * li + x * b0 - b0 * li) / sqrt(li * li + b0 * b0)
+                best = min(best, max(tri, 0.0 - x) + (1.0 - step(0.3, fract(h.x * 11.3))) * 9.0)
+            }
+            return best + (1.0 - step(0.0001, R + L)) * 5.0
+        }
+        // Wedge rays from c, one to a cell of angle in most cells: half
+        // width hw (radians, times the ray's own share), length L, the tip
+        // pinched to a needle.
+        rays: fn(q: vec2, c: vec2, hw: float, L: float, n: float, s: float, f: float) -> float {
+            let d = q - c
+            let r = length(d)
+            let a = atan2(d.y, d.x + 0.000001)
+            let u = (a / 6.2831853 + 0.5) * n
+            let i0 = floor(u)
+            let mut best = 9.0
+            for k in 0..3 {
+                let i = i0 + float(k) - 1.0
+                let im = i - n * floor(i / n)
+                let h = hash22(vec2(im * 3.71 + s, s + 9.3))
+                let ac = ((i + 0.5 + 0.6 * (h.x - 0.5)) / n - 0.5) * 6.2831853
+                let li = L * (0.55 + 0.45 * h.y)
+                let live = step(f, 17.0 + 8.0 * fract(h.x * 13.1 + h.y * 3.3))
+                let hwi = hw * (0.35 + 0.65 * fract(h.y * 7.9)) * (1.0 - smoothstep(0.45 * li, li, r)) * live
+                let da = abs(atan2(sin(a - ac), cos(a - ac)))
+                let dw = mix(r * sin(min(da - hwi, 1.5)), r, step(1.5, da - hwi))
+                best = min(best, max(dw, r - li) + (1.0 - live) * 9.0)
+            }
+            return best
+        }
+        // A spike from the root edge y0..y1 at x = 0 to a point at (L, ty),
+        // in the arm's own axes.
+        prong: fn(o: vec2, L: float, y0: float, y1: float, ty: float) -> float {
+            let e1 = (o.y - y1) * L - (ty - y1) * o.x
+            let e2 = (y0 - o.y) * L + (ty - y0) * o.x
+            let n1 = sqrt(L * L + (ty - y1) * (ty - y1))
+            let n2 = sqrt(L * L + (ty - y0) * (ty - y0))
+            return max(max(e1 / n1, e2 / n2), max(0.0 - o.x, o.x - L))
+        }
+        // One arm of the first star from c at angle ang, L long, bw half
+        // wide at its root: a band (bd = 1) or a spike (bd = 0) that ends
+        // in two prongs, the second shorter.
+        arm: fn(q: vec2, c: vec2, ang: float, L: float, bw: float, bd: float) -> float {
+            let d = q - c
+            let o = vec2(d.x * cos(ang) + d.y * sin(ang), d.y * cos(ang) - d.x * sin(ang))
+            let x0 = 0.72 * L * bd
+            let band = max(abs(o.y) - bw * (1.0 - 0.15 * o.x / max(L, 0.0001)), max(0.0 - o.x, o.x - x0 - 0.01)) + (1.0 - bd) * 5.0
+            let w1 = bw * mix(1.0, 0.85, bd)
+            let pa = self.prong(o - vec2(x0, 0.0), L - x0, 0.0 - 0.2 * w1, w1, 0.45 * w1)
+            let pb = self.prong(o - vec2(x0, 0.0), 0.62 * (L - x0) + 0.2 * L * (1.0 - bd), 0.0 - w1, 0.2 * w1, 0.0 - 0.5 * w1)
+            return min(band, min(pa, pb)) + (1.0 - step(0.0001, L)) * 5.0
+        }
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            let asp = self.aspect()
+            let px = max(abs(dFdy(uv.y)), 0.00001)
+            let ux = mix(uv.x, 1.0 - uv.x, step(0.5, self.user.y))
+            let hs = 0.5 * sqrt(asp * asp + 1.0) / 1.0198
+            let p0 = vec2((ux - 0.5) * asp, uv.y - 0.5) / hs
+            let rot = self.user.x * 6.2831853
+            let q = vec2(p0.x * cos(rot) + p0.y * sin(rot), p0.y * cos(rot) - p0.x * sin(rot))
+            let pq = px / hs
+            // The drawn frames: the last, and the white flash BAND holds
+            // (the pictures swap under it).
+            let fe = 25.0
+            let fb = 10.0
+            let band = clamp(self.user.z, 0.0, 1.0) * 0.4
+            let ta = fb / fe * (1.0 - band)
+            let f = min(t / ta, 1.0) * fb + clamp((t - ta - band) / (1.0 - ta - band), 0.0, 1.0) * (fe - fb)
+            let fl = floor(f + 0.02)
+            let mut db = 9.0
+            let mut dw = 9.0
+            let mut dk = 9.0
+            if f < 9.5 {
+                // Bolts, a new one each frame, two when the star appears.
+                if f > 1.5 && f < 5.7 {
+                    for i in 0..2 {
+                        let fi = float(i)
+                        let h = hash22(vec2(fl * 3.7 + fi * 1.9, 4.4))
+                        let on = step(fi, step(4.5, fl))
+                        let ang = (h.x - 0.5) * 1.2 - 0.35 + 3.1415927 * step(0.5, fract(h.y * 3.1))
+                        let o = vec2(0.0, (h.y - 0.5) * 0.5) - 1.15 * vec2(cos(ang), sin(ang))
+                        db = min(db, self.bolt(q, o, ang, 2.3, 0.1 + 0.06 * h.y, 0.3, 0.011, fl * 5.0 + fi) + (1.0 - on) * 9.0)
+                    }
+                }
+                // The first star: from frame 5 a cross of broad arms with
+                // forked tips bursts out of the middle, holds, and at 8.5
+                // swells over the frame.
+                let c0 = vec2(0.0, -0.08)
+                let gs = self.rp(f, 4.6, 6.0) * (1.0 + 2.6 * self.rp(f, 8.5, 9.2))
+                let mut ds = length(q - c0) - 0.12 * gs
+                ds = min(ds, self.arm(q, c0, 0.0, 0.8 * gs, 0.06 * gs, 1.0))
+                ds = min(ds, self.arm(q, c0, 2.65, 0.85 * gs, 0.07 * gs, 1.0))
+                ds = min(ds, self.arm(q, c0, -1.65, 0.42 * gs, 0.08 * gs, 0.0))
+                ds = min(ds, self.arm(q, c0, 1.57, 0.48 * gs, 0.08 * gs, 0.0))
+                ds = min(ds, self.arm(q, c0, -2.91, 0.62 * gs, 0.045 * gs, 0.0))
+                ds = min(ds, self.arm(q, c0, -0.84, 0.52 * gs, 0.045 * gs, 0.0))
+                ds = min(ds, self.arm(q, c0, 0.62, 0.39 * gs, 0.035 * gs, 0.0))
+                ds = min(ds, self.arm(q, c0, 3.1, 0.3 * gs, 0.035 * gs, 0.0))
+                // Smaller spikes between the arms.
+                db = min(db, min(ds, self.star(q, c0, 0.08 * gs, 0.12 * gs, 13.0, 3.0, 0.03 * gs)))
+                // The flash.
+                dw = 0.45 - 0.9 * self.rp(f, 9.2, 9.5)
+            } else if f < 12.8 {
+                // White, cracked along black zigzags that thin away.
+                dw = 0.0 - 1.0
+                let thin = 1.0 - self.rp(f, 11.0, 12.8)
+                // The long crack across the upper part, and a short piece
+                // above the middle.
+                for i in 0..2 {
+                    let fi = float(i)
+                    let ang = mix(-0.2, 0.15, fi)
+                    let o = mix(vec2(-1.2, 0.08), vec2(-0.25, -0.22), fi)
+                    let wk = 0.011 * thin * self.rp(f, 10.3, 11.0) * (1.0 - 0.4 * fi)
+                    dk = min(dk, self.bolt(q, o, ang, mix(2.5, 0.75, fi), 0.2, 0.1, wk, 41.0 + fi * 3.0) + (1.0 - step(0.0008, wk)) * 9.0)
+                }
+            } else {
+                // The explosion: a spiky star with wedge rays, both thinning
+                // and shrinking back into the middle.
+                let c = vec2(0.0, -0.03)
+                let R = 0.2 - 0.01 * self.rp(f, 13.0, 15.0) - 0.02 * self.rp(f, 15.0, 16.0) - 0.05 * self.rp(f, 16.0, 17.0) - 0.06 * self.rp(f, 17.0, 18.0) - 0.03 * self.rp(f, 18.0, 19.0) - 0.015 * self.rp(f, 19.0, 21.0) - 0.015 * self.rp(f, 21.0, 24.0)
+                let L = 0.45 - 0.08 * self.rp(f, 13.0, 16.0) - 0.08 * self.rp(f, 16.0, 17.0) - 0.07 * self.rp(f, 17.0, 18.0) - 0.05 * self.rp(f, 18.0, 19.0) - 0.03 * self.rp(f, 19.0, 21.0) - 0.14 * self.rp(f, 21.0, 24.0)
+                let tw = 0.002 * f
+                db = self.star(q, c, R * 0.85, L, 34.0, 7.0 + floor(f * 0.5), R * 0.3)
+                let hw = 0.11 - 0.035 * self.rp(f, 13.0, 16.0) - 0.025 * self.rp(f, 16.0, 17.0) - 0.015 * self.rp(f, 17.0, 18.0) - 0.007 * self.rp(f, 18.0, 19.0)
+                let RL = 2.0 - 0.7 * self.rp(f, 18.0, 19.0) - 0.55 * self.rp(f, 19.0, 20.0) - 0.2 * self.rp(f, 20.0, 22.0) - 0.2 * self.rp(f, 22.0, 23.0) - 0.23 * self.rp(f, 23.0, 24.0) - 0.12 * self.rp(f, 24.0, 24.8)
+                let qr = vec2(q.x * cos(tw) - q.y * sin(tw), q.y * cos(tw) + q.x * sin(tw))
+                db = min(db, self.rays(qr, c, hw, RL, 11.0, 13.0, f))
+            }
+            // Exact ends: nothing at 0, all deck B at 1.
+            let g0 = (1.0 - min(t * 40.0, 1.0)) * 0.3
+            let g1 = max(t * 40.0 - 39.0, 0.0) * 4.0
+            let sb = db + g0 + g1
+            let sw = dw + g0 + g1
+            let gb = clamp(length(vec2(dFdx(sb), dFdy(sb))), pq * 0.5, pq * 3.0)
+            let gk = clamp(length(vec2(dFdx(dk), dFdy(dk))), pq * 0.5, pq * 3.0)
+            let mb = clamp(0.5 - sb / (gb * 1.2), 0.0, 1.0)
+            let mw = clamp(0.5 - sw / (pq * 1.2), 0.0, 1.0)
+            let mk = clamp(0.5 - dk / (gk * 1.2), 0.0, 1.0)
+            let mut c = self.deck_a(uv).xyz.mix(self.deck_b(uv).xyz, step(fb, f))
+            c = c.mix(self.col_b.xyz, mb)
+            c = c.mix(self.col_a.xyz, mw * (1.0 - mk))
+            return vec4(c, 1.0)
+        }
+    }
+}

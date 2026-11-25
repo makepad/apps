@@ -1,0 +1,21 @@
+// JELLY FLOOR — whatever the console's TEXT field says, as soft neon
+// letters that hop on every beat and splat onto a glossy floor, their
+// reflections wobbling in it while the floor heaves with the music.
+//
+// Drawn by the kinetic kit `317_jelly_floor` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "Jelly Floor"
+    engine: "kinetic"
+    kit: "317_jelly_floor"
+    category: "generative"
+    seed: 29
+    text_source: "input"
+    text: "JELLY"
+    case: "upper"
+    color_bg: #x07030f
+    color_a: #xff4fd8
+    color_b: #x2a0d4a
+    color_c: #x5cf2ff
+}

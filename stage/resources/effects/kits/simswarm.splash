@@ -1,0 +1,337 @@
+// SIMSWARM: stateful GPU particles. Every particle's position, age,
+// velocity and life cycle live in a float state texture (2S x S: the left
+// half (pos, age), the right half (vel, cycle)), a graph state pass
+// (`sims:`, "state") integrates it every frame, and the draw's vertex
+// shader fetches its particle's texel by id and places a velocity-streaked
+// sprite. The CPU builds the quad sheet once and never touches a particle.
+//
+// Document keys: count (9216; rounded to a square side S <= 160), size,
+// stretch (speed -> streak), speed_color (speed -> colour ramp, flow.y),
+// core (the HDR hot centre, 0 = none), and the state pass's keys, each a
+// number or a binding: curl attract swirl gravity impulse drag max_speed
+// life bound, spawn ("volume" | "shell"), seed.
+//
+// A document's `update: draw.DrawVjFxSimSwarm { force: fn(..) .. pixel: .. }`
+// derives from the state pass's hook functions (mod.vjsimswarm.hooks): the
+// kit places them among the pass's helpers and its `pixel` (if it writes
+// one) as the step. The pass: slot tex_prev; u_state = (dt <= 1/30, time, beat, pulse);
+// u_grid = (2S, S, 1/2S, 1/S); u_par = (curl, attract, swirl, gravity);
+// u_par2 = (impulse, drag, max_speed, life); u_aux = (shell, bound, beat
+// index, seed); hooks hash1, curl3, spawn_pos, force (a document's own
+// replace them, and it may add its own). audio_env / audio_hit / audio_drive / audio_norm /
+// audio_form / cycle are the frame's levels, and audio_fft / audio_wave
+// read the levels by band (the state pass has no audio picture).
+//
+// Draw hooks (DrawVjFxSimSwarmDraw): fx_color(t = age 0..1, attr = (id,
+// speed, rnd, state age), normal, wpos), fx_sprite(uv, tint) (premultiplied,
+// alpha 0 = added), fx_size(t, attr). shape = (S, size, stretch, life),
+// flow = (bound, speed_color), ext.x = the HDR core.
+mod.draw.DrawVjFxSimSwarmDraw = mod.draw.DrawVjFxBase{
+    state_tex: texture_2d(float)
+    v_uv: varying(vec2f)
+
+    fx_size: fn(t: float, attr: vec4) -> float {
+        return 1.0
+    }
+
+    fx_sprite: fn(uv: vec2, tint: vec4) -> vec4 {
+        let d = length(uv - vec2(0.5, 0.5)) * 2.0
+        let core = 1.0 - smoothstep(0.0, 0.45, d)
+        let halo = 1.0 - smoothstep(0.12, 1.0, d)
+        let a = clamp(core + halo * 0.55, 0.0, 1.0) * tint.w
+        return vec4(tint.x * a, tint.y * a, tint.z * a, 0.0)
+    }
+
+    fx_color: fn(t: float, attr: vec4, normal: vec3, wpos: vec3) -> vec4 {
+        let sp = clamp(attr.y * self.flow.y, 0.0, 1.0)
+        let base = self.col_a.mix(self.col_b, sp)
+        let hot = base.xyz + self.col_c.xyz * pow(sp, 3.0) * 0.6
+        let fade = smoothstep(0.0, 0.06, t) * (1.0 - smoothstep(0.75, 1.0, t))
+        let boost = 0.8 + self.time_beat.w * 0.9
+        return vec4(hot * boost, fade)
+    }
+
+    vertex: fn() {
+        let id = self.geom.geom_id
+        let side = max(self.shape.x, 1.0)
+        let col = modf(id, side)
+        let row = floor(id / side)
+        let pos_uv = vec2((col + 0.5) * 0.5 / side, (row + 0.5) / side)
+        let vel_uv = vec2(pos_uv.x + 0.5, pos_uv.y)
+        let st = self.state_tex.sample_nearest(pos_uv, 0.0)
+        let vl = self.state_tex.sample_nearest(vel_uv, 0.0)
+        let life = max(self.shape.w, 0.5)
+        let age01 = clamp(st.w / life, 0.0, 1.0)
+        let speed = length(vl.xyz)
+        let world = self.draw_list.view_transform * vec4(st.x, st.y, st.z, 1.0)
+        let view_pos = self.draw_pass.camera_view * world
+        let vv = (self.draw_pass.camera_view * (self.draw_list.view_transform * vec4(vl.x, vl.y, vl.z, 0.0))).xyz
+        let vdir = (vv.xy + vec2(0.0001, 0.0)) / max(length(vv.xy), 0.0001)
+        let attr = vec4(id, speed, fract(id * 0.618), st.w)
+        let size = self.shape.y * (0.7 + 0.6 * fract(id * 0.618)) * (1.0 + self.time_beat.w * 0.45) * max(self.fx_size(age01, attr), 0.0)
+        let stretch = 1.0 + clamp(speed * self.shape.z, 0.0, 4.0)
+        // Never under a pixel and a half: a sprite smaller than that
+        // sparkles as it crosses pixels; it grows instead and keeps its
+        // light (the same energy spread wider), so a far cloud is silk.
+        let cc = self.draw_pass.camera_projection * view_pos
+        let ce = self.draw_pass.camera_projection * (view_pos + vec4(0.0, size, 0.0, 0.0))
+        let px = abs(ce.y / max(ce.w, 0.0001) - cc.y / max(cc.w, 0.0001)) * 0.5 * self.view_size.z
+        let grow = clamp(1.5 / max(px, 0.0001), 1.0, 6.0)
+        let energy = 1.0 / (grow * grow)
+        let sz = size * grow
+        // Depth: the far side of the cloud sits back in the dark.
+        let dist = 0.0 - view_pos.z
+        let bound = max(self.flow.x, 0.5)
+        let depth = 0.45 + 0.55 * exp(0.0 - max(dist - bound * 2.0, 0.0) / bound * 0.6)
+        let corner = self.geom.geom_pos
+        let along = vdir * (corner.y * sz * stretch)
+        let across = vec2(0.0 - vdir.y, vdir.x) * (corner.x * sz)
+        let billboard = vec4(view_pos.x + along.x + across.x, view_pos.y + along.y + across.y, view_pos.z, view_pos.w)
+        let c0 = self.fx_color(age01, attr, self.geom.geom_normal, world.xyz)
+        let suv = clamp(vec2(cc.x, 0.0 - cc.y) / max(cc.w, 0.0001) * 0.5 + vec2(0.5, 0.5), vec2(0.0, 0.0), vec2(1.0, 1.0))
+        let vtex = self.tex0.sample_nearest(suv, 0.0)
+        let cmix = clamp(self.fog.z * 1.2, 0.0, 1.0) * self.has_content
+        let rgb = c0.xyz.mix(vtex.xyz * (1.0 + 0.55 * self.time_beat.w), cmix)
+        self.v_color = vec4(rgb * (energy * depth), c0.w)
+        self.v_uv = self.geom.geom_uv
+        self.vertex_pos = self.draw_pass.camera_projection * billboard
+        return self.vertex_pos
+    }
+
+    pixel: fn() {
+        let s = self.fx_sprite(self.v_uv, self.v_color)
+        // The HDR core: a tight centre past 1, for the glow kits.
+        let d = length(self.v_uv - vec2(0.5, 0.5)) * 2.0
+        let core = exp(0.0 - d * d * 30.0) * self.ext.x * self.v_color.w
+        return vec4(s.xyz + self.v_color.xyz * core, s.w)
+    }
+}
+
+// The state pass's default hooks. A document's `update:
+// draw.DrawVjFxSimSwarm {..}` derives from them: a function of the same name
+// replaces the default, a new one is added, and its `pixel` (if it writes
+// one) replaces the step.
+mod.vjsimswarm = {
+    hooks: {
+        hash1: fn(x: float) -> float {
+            return fract(sin(x * 12.9898) * 43758.5453)
+        }
+        curl3: fn(p: vec3, t: float) -> vec3 {
+            let k = 0.55
+            let ca = cos(k * (p.y + p.z) * 0.9 + t)
+            let cb = cos(k * (p.z + p.x) * 1.1 - t * 0.7)
+            let cc = cos(k * (p.x + p.y) * 1.3 + t * 1.3)
+            let mut c = vec3(1.3 * cc - 1.1 * cb, 0.9 * ca - 1.3 * cc, 1.1 * cb - 0.9 * ca)
+            let k2 = 1.9
+            let ca2 = cos(k2 * (p.y - p.z) * 1.0 + t * 1.7)
+            let cb2 = cos(k2 * (p.z - p.x) * 0.8 - t)
+            let cc2 = cos(k2 * (p.x - p.y) * 1.2 + t * 0.6)
+            c = c + vec3(cc2 - cb2, ca2 - cc2, cb2 - ca2) * 0.45
+            return c
+        }
+        spawn_pos: fn(id: float, cyc: float) -> vec3 {
+            let bound = self.u_aux.y
+            let h1 = self.hash1(id * 1.31 + cyc * 17.7 + self.u_aux.w)
+            let h2 = self.hash1(id * 2.71 + cyc * 11.3 + self.u_aux.w * 3.0)
+            let h3 = self.hash1(id * 3.17 + cyc * 7.9)
+            let th = h1 * 6.2831853
+            let z = h2 * 2.0 - 1.0
+            let rxy = sqrt(max(1.0 - z * z, 0.0))
+            let mut r = bound * (0.25 + 0.55 * h3)
+            if self.u_aux.x > 0.5 {
+                r = bound * (0.92 + 0.08 * h3)
+            }
+            return vec3(rxy * cos(th) * r, z * r * 0.75, rxy * sin(th) * r)
+        }
+        force: fn(p: vec3, v: vec3, id: float) -> vec3 {
+            let t = self.u_state.y * 0.4
+            let mut acc = self.curl3(p, t) * self.u_par.x
+            let bound = self.u_aux.y
+            let target = vec3(cos(t * 1.3) * bound * 0.45, sin(t * 0.9) * bound * 0.20, sin(t * 1.3) * bound * 0.45)
+            let rel = target - p
+            acc = acc + rel * self.u_par.y
+            let tang = vec3(0.0 - rel.z, 0.0, rel.x)
+            acc = acc + tang * self.u_par.z
+            acc = acc + vec3(0.0, 0.0 - self.u_par.w, 0.0)
+            let pl = self.u_state.w
+            let away = p / max(length(p), 0.001)
+            acc = acc + away * (pl * pl * pl * self.u_par2.x * 8.0)
+            return acc
+        }
+        // The frame's levels for a hook that reads the audio (no picture
+        // here: a band read is the nearest level).
+        audio_fft: fn(f: float, age: float) -> float {
+            let lo = self.audio_norm.x * (1.0 - smoothstep(0.0, 0.4, f))
+            let md = self.audio_norm.y * (1.0 - abs(f - 0.5) * 2.5)
+            let hi = self.audio_norm.z * smoothstep(0.5, 0.9, f)
+            return clamp(max(max(lo, md), hi), 0.0, 1.0) * (1.0 - clamp(age, 0.0, 1.0) * 0.5)
+        }
+        audio_wave: fn(t: float) -> float {
+            return sin(t * 400.0) * self.audio_env.w
+        }
+        audio_wave2: fn(t: float) -> vec2 {
+            let m = self.audio_wave(t)
+            return vec2(m, m)
+        }
+    }
+    // The step: integrate one particle's texel (the left half holds
+    // position and age, the right half velocity and cycle).
+    pixel: fn() -> vec4 {
+        let uv = self.pos
+        let half = step(0.5, uv.x)
+        let pos_uv = vec2(uv.x - half * 0.5, uv.y)
+        let vel_uv = vec2(pos_uv.x + 0.5, uv.y)
+        let pos = self.tex_prev.sample_nearest(pos_uv, 0.0)
+        let vel = self.tex_prev.sample_nearest(vel_uv, 0.0)
+        let side = self.u_grid.y
+        let col = floor(pos_uv.x * self.u_grid.x)
+        let row = floor(uv.y * side)
+        let id = row * side + col
+        let dt = self.u_state.x
+        let life = self.u_par2.w
+        let mut p = pos.xyz
+        let mut v = vel.xyz
+        let mut age = pos.w
+        let mut cyc = vel.w
+        if cyc < 0.5 {
+            cyc = 1.0
+            p = self.spawn_pos(id, cyc)
+            v = self.curl3(p, 0.0) * 0.4
+            age = self.hash1(id * 7.7) * life
+        }
+        age = age + dt
+        if age > life {
+            cyc = cyc + 1.0
+            p = self.spawn_pos(id, cyc)
+            v = self.curl3(p, self.u_state.y * 0.4) * 0.4
+            age = age - life
+        }
+        let acc = self.force(p, v, id)
+        v = (v + acc * dt) * exp(0.0 - self.u_par2.y * dt)
+        let sp = length(v)
+        if sp > self.u_par2.z {
+            v = v * (self.u_par2.z / sp)
+        }
+        p = p + v * dt
+        let bound = self.u_aux.y
+        let r = length(p)
+        if r > bound * 1.6 {
+            p = p * (bound * 1.6 / r)
+            v = v * 0.5
+        }
+        if half < 0.5 {
+            return vec4(p.x, p.y, p.z, age)
+        }
+        return vec4(v.x, v.y, v.z, cyc)
+    }
+    // The frame's levels, bound on every state pass for the audio hooks.
+    audio_uniforms: {
+        audio_env: [fn(bass) { return bass }, fn(mid) { return mid }, fn(high) { return high }, fn(energy) { return energy }]
+        audio_hit: [fn(kick) { return kick }, fn(snare) { return snare }, fn(hat) { return hat }, fn(loud) { return loud }]
+        audio_drive: [fn(travel) { return travel }, fn(hitpulse) { return hitpulse }, fn(lift) { return lift }, 0.0]
+        audio_norm: [fn(bassn) { return bassn }, fn(midn) { return midn }, fn(highn) { return highn }, fn(energyn) { return energyn }]
+        audio_form: [fn(drop) { return drop }, fn(section) { return section }, 0.0, 0.0]
+        cycle: [fn(cycle) { return cycle }, fn(cycle_secs) { return cycle_secs }, 0.0, 1.0]
+    }
+    // A number held within [lo, hi]; a binding gets the same bounds as data.
+    clamp: fn(v, lo, hi) {
+        if v.is_number() {
+            return min(max(v, lo), hi)
+        }
+        return {value: v min: lo max: hi}
+    }
+    // Per-frame values of the state passes, as bindings (a parameter named
+    // after a signal reads it every frame).
+    step_dt: fn(dt) { return clamp(dt, 0.0, 0.033333) }
+    time: fn(time) { return time }
+    beat: fn(beat) { return beat }
+    pulse: fn(pulse) { return pulse }
+    beat_index: fn(beat) { return floor(beat) }
+}
+mod.draw.DrawVjFxSimSwarm = mod.vjsimswarm.hooks
+
+{
+    engine: "simswarm"
+    aliases: ["swarm", "gpuparticles"]
+    shader: "DrawVjFxSimSwarmDraw"
+    backdrop: 0.55
+    keys: {count: "particles"}
+    post: [Glow{strength: 0.7 threshold: 0.9}]
+    bind: {state_tex: "state"}
+
+    // The state pass, from the document's keys and its update block.
+    // The most GPU state `sims:` can keep (bytes): state is (2S x S) rgba32f, S <= 160, kept twice (history). The live path
+    // charges it before anything is built (admit.rs); the parsed document is
+    // checked against it.
+    sim_bytes: 1638400
+
+    sims: fn(doc) {
+        let k = mod.vjsimswarm
+        let n = min(max(doc.count ?? 9216, 256), 25600)
+        var s = 16
+        for i in 0..160 {
+            if s * s < n && s < 160 {
+                s = s + 1
+            }
+        }
+        var shell = 0.0
+        if (doc.spawn ?? "") == "shell" {
+            shell = 1.0
+        }
+        let uniforms = {
+            ..k.audio_uniforms
+            u_state: [k.step_dt, k.time, k.beat, k.pulse]
+            u_grid: [s * 2, s, 0.5 / s, 1.0 / s]
+            u_par: [doc.curl ?? 1.0, doc.attract ?? 0.0, doc.swirl ?? 0.0, doc.gravity ?? 0.0]
+            u_par2: [doc.impulse ?? 2.0, k.clamp(doc.drag ?? 0.35, 0.0, 1000.0), k.clamp(doc.max_speed ?? 9.0, 0.5, 100000.0), k.clamp(doc.life ?? 7.0, 0.5, 60.0)]
+            u_aux: [shell, k.clamp(doc.bound ?? 6.0, 0.5, 100.0), k.beat_index, max(doc.seed ?? 1.0, 0.0)]
+        }
+        return [Pass{at: @pre name: "state" history: true size: vec2(s * 2, s) format: @rgba32f
+            reads: [@history] slots: ["tex_prev"] uniforms: uniforms helpers: doc.update ?? k.hooks pixel: doc.update.pixel ?? k.pixel}]
+    }
+
+    // A quad per particle (corner in pos, id = the particle), for the S x S
+    // particles the state holds.
+    mesh: Kernel{
+        count: 25600
+        topology: @quads
+        particles: param(9216, 256, 25600)
+        v: emit_buffer(12, 4)
+        element: fn(i) {
+            let side = clamp(ceil(sqrt(particles)), 16.0, 160.0)
+            if float(i) < side * side {
+                let dir = vec3(vj.range(seed, i, 1, -1.0, 1.0), vj.range(seed, i, 2, -1.0, 1.0), vj.range(seed, i, 3, -1.0, 1.0))
+                let r0 = rand01(seed, i, 4)
+                let r1 = rand01(seed, i, 5)
+                for k in 0..4 {
+                    let c = vj.corner(k)
+                    emit(v, vec3(c.x, c.y, 0.0), float(i), dir, 0.0, vj.corner_uv(k), r0, r1)
+                }
+            }
+        }
+    }
+
+    frame: Kernel{
+        particles: param(9216, 256, 25600)
+        size: param(0.1, 0.005, 2)
+        stretch: param(0.035, 0, 2)
+        speed_color: param(0.12, 0, 4)
+        life: param(7, 0.5, 60)
+        bound: param(6, 0.5, 100)
+        core: param(0.35, 0, 4)
+        shape: output(vec4)
+        flow: output(vec4)
+        ext: output(vec4)
+        frame_target: output(vec4)
+        frame_height: output(f32)
+        element: fn(i) {
+            let side = clamp(ceil(sqrt(particles)), 16.0, 160.0)
+            shape[0] = vec4(side, size, stretch, life)
+            flow[0] = vec4(bound, speed_color, 0.0, 0.0)
+            ext[0] = vec4(core, 0.0, 0.0, 0.0)
+            let b = clamp(bound, 1.0, 60.0)
+            frame_target[0] = vec4(0.0, 0.0, 0.0, b * 2.0)
+            frame_height[0] = b * 0.4
+        }
+    }
+}

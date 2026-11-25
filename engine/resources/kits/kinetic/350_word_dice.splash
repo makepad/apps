@@ -1,0 +1,126 @@
+// WORD DICE — one huge word per beat, thrown like a die: every beat the
+// word lands in a new pose (size, place, roll and tumble all hashed from
+// the beat), with no tween between them — the picture cuts on the beat
+// the way a strobe does; a third of the throws come up red. The word
+// moves as one rigid body: every glyph's centre turns about the word's
+// centre by the throw's axis and angle, and the glyph turns the same. The
+// host feeds a new word per beat (a book's random word).
+// Dials: THROW (how wild the pose), DRIVE (the tumble out of the screen
+// plane), GLOW (the beat flash on the faces), BULK (how big the word
+// lands), FALLOFF (how far the faces darken toward their foot: even, the
+// stock's soft falloff, to black at the foot), THICK (how deep the die is
+// cut), LEAN (the letters slant like italics), BEAT (how hard the beat
+// drives the throws: 1 the hard cut on every beat; below it each throw
+// lands at its own moment, off the beat and spread evenly through the bar,
+// the die easing over and resting between, so the word stands still to be
+// read most of the time; at 0 no slam or flash on the beat; a light touch
+// by default).
+// Throw k's pose: (scale, x, y, angle), and the tilt of its axis (x, y).
+fn pose_at(k, th) {
+    vec4(1.0 + (hash1(k * 0.137 + 0.04) - 0.35) * 0.9 * th, (hash1(k * 0.291 + 0.5) - 0.5) * 5.0 * th, (hash1(k * 0.417 + 0.9) - 0.5) * 2.6 * th, (hash1(k * 0.553 + 0.3) - 0.5) * 0.9 * th)
+}
+fn tilt_at(k, drive) {
+    let tilt = (0.25 + 0.9 * clamp(drive, 0.0, 1.0)) * 0.6
+    vec2((hash1(k * 0.713 + 0.11) - 0.5) * tilt, (hash1(k * 0.371 + 0.23) - 0.5) * tilt)
+}
+// THE TOSS: throw m + 1 lands a golden-ratio share of a beat after beat
+// m + 1 (times 1 - BEAT), so the landings spread evenly and none falls on
+// the beat; the die eases over in the 0.4 beat before it lands (times
+// 1 - BEAT) and rests between. At full BEAT: no move, the cut on the beat.
+// Returns (the throw at rest, how far it has gone over to the next, beats
+// since it landed).
+fn late_at(m, free) { fract(wrap(m + 61.0, 61.0) * 0.618034 + 0.2) * free }
+fn toss(beat, phase, ba) {
+    let free = 1.0 - ba
+    let fb = floor(beat)
+    let held = 1.0 - step(late_at(fb, free), phase)
+    let m = fb - held
+    let land = m + 1.0 + late_at(m + 1.0, free)
+    let d = 0.4 * free
+    let u = clamp((beat - (land - d)) / max(d, 0.000001), 0.0, 1.0)
+    vec3(m, u * u * (3.0 - 2.0 * u), phase + held - late_at(m, free))
+}
+fn red_at(k) { step(0.66, fract(sin(k * 1.91 + 0.31) * 43758.5453)) }
+Kinetic{
+    name: "Word Dice"
+    text: "ROLL"  case: @upper  font: @bold
+    size: 1.0  depth: 0.45  bevel: 0.05
+    camera: {dist: 8.5}
+    colors: {bg: #x080808 a: #xfff7ea b: #x2b2b33 c: #xff2e55}
+    dials: {throw: 0.5 drive: 0.0 glow: 0.5 bulk: 0.5 falloff: 0.5 thick: 0.5 lean: 0.5 beat_amt: 0.25}
+    post: [Glow{threshold: 0.9 strength: 0.5}]
+    glyph: fn(g, o) {
+        let ts = toss(beat, phase, beat_amt)
+        let k = wrap(ts.x + 61.0, 61.0)
+        let kn = wrap(ts.x + 62.0, 61.0)
+        let th = knob(throw)
+        let t = ts.y
+        let p0 = pose_at(k, th)
+        let ps = p0 + (pose_at(kn, th) - p0) * t
+        let t0 = tilt_at(k, drive)
+        let tl = t0 + (tilt_at(kn, drive) - t0) * t
+        let s = ps.x * knob(bulk)
+        let off = vec2(ps.y, ps.z)
+        let ang = ps.w
+        let q = qaxis(normalize(vec3(tl.x, tl.y, 1.0)), ang)
+        let c = quat_rotate(q, vec3(g.rest.x * s, g.rest.y * s, 0.0))
+        // The throw lands: a hard cut to the new pose, then a quick settle
+        // from a touch larger (a slam), and the kick adds a little punch.
+        let slam = exp(0.0 - max(ts.z, 0.0) * 14.0) * beat_amt
+        let hit = 1.0 + slam * 0.1 + pulse * pulse * 0.05 * beat_amt + bass * 0.04
+        o.pos = vec3(c.x * hit + off.x, c.y * hit + off.y, c.z)
+        o.rot = q
+        o.scale = vec3(s * hit, s * hit, s * hit * knob(thick))
+        o.shear = vec2((lean - 0.5) * 1.2, 0.0)
+        let red = red_at(k)
+        o.attr = vec4(red + (red_at(kn) - red) * t, 0.0, 0.0, 0.0)
+    }
+    look: fn() -> vec4 {
+        let nn = self.n()
+        let vd = self.vd()
+        let key = max(dot(nn, vec3(0.35, 0.5, 0.79)), 0.0)
+        let fill = max(dot(nn, vec3(-0.6, -0.2, 0.77)), 0.0)
+        let fres = pow(1.0 - clamp(abs(dot(nn, vd)), 0.0, 1.0), 3.0)
+        let face = self.col_a.xyz.mix(self.col_c.xyz, self.attr.x)
+        let cap = 1.0 - step(0.5, self.face)
+        let bev = 1.0 - step(0.5, abs(self.face - 3.0))
+        // A glossy die: bright faces with a soft top-down falloff, dark
+        // gunmetal walls, a hot specular on the bevel, a rim of the face
+        // colour where the walls turn away; the cut flashes the faces.
+        let y = clamp(self.luv.y, 0.0, 1.0)
+        let top0 = face * (0.75 + 0.25 * y) * (0.55 + 0.55 * key + 0.15 * fill)
+        // FALLOFF: the faces' top-down falloff, none to four times (the
+        // stock line at rest, the dial's own off rest).
+        let fk = 4.0 * self.falloff() * self.falloff()
+        let top = top0.mix(face * max(1.0 - 0.25 * fk * (1.0 - y), 0.0) * (0.55 + 0.55 * key + 0.15 * fill), step(0.0001, abs(self.falloff() - 0.5)))
+        let wall = self.col_b.xyz * (0.45 + 0.8 * key + 0.25 * fill) + face * fres * 0.3
+        let base = wall.mix(top, cap)
+        let sp = self.spec(nn, vd, 60.0) * (0.35 + 1.1 * bev)
+        let flash = face * exp(0.0 - self.phase * 12.0) * 0.3 * knob(self.p.z) * cap * self.beat_amt()
+        return vec4(base + vec3(1.0, 1.0, 1.0) * sp + flash, 1.0)
+    }
+    // A strobe on the cut: the frame flashes toward the throw's colour and
+    // falls back to black within a sixteenth; a soft pool of light sits
+    // under the word.
+    backdrop: fn() -> vec4 {
+        // The throw at rest and its ease to the next: the glyphs' toss.
+        let free = 1.0 - self.beat_amt()
+        let fb = floor(self.beat)
+        let held = 1.0 - step(fract(modf(fb + 61.0, 61.0) * 0.618034 + 0.2) * free, self.phase)
+        let m = fb - held
+        let k = modf(m + 61.0 * held, 61.0)
+        let kn = modf(m + 62.0, 61.0)
+        let land = m + 1.0 + fract(kn * 0.618034 + 0.2) * free
+        let dur = 0.4 * free
+        let u = clamp((self.beat - (land - dur)) / max(dur, 0.000001), 0.0, 1.0)
+        let red0 = step(0.66, fract(sin(k * 1.91 + 0.31) * 43758.5453))
+        let red1 = step(0.66, fract(sin(kn * 1.91 + 0.31) * 43758.5453))
+        let red = red0 + (red1 - red0) * (u * u * (3.0 - 2.0 * u))
+        let tint = self.col_a.xyz.mix(self.col_c.xyz, red)
+        let flash = exp(0.0 - self.phase * 24.0) * 0.025 * knob(self.p.z) * self.beat_amt()
+        let aspect = self.k_view.x / max(self.k_view.y, 1.0)
+        let c = vec2((self.pos.x - 0.5) * aspect, self.pos.y - 0.5)
+        let pool = exp(0.0 - dot(c, c) * 1.6) * 0.05
+        return vec4(self.col_bg.xyz + tint * (flash + pool * (0.5 + 0.5 * self.audio_env.x)), 1.0)
+    }
+}

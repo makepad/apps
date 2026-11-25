@@ -1,0 +1,91 @@
+// Ported from https://github.com/gl-transitions/gl-transitions (transitions/LeftRight.glsl, transitions/TopBottom.glsl) by zhmy, MIT licence.
+// Original notice, kept as written: "Author: zhmy", "License: MIT" (the
+// same two lines head both files).
+//
+// SLIDE OVER — deck B slides in over the frame while deck A shrinks back
+// behind it and darkens, black round the shrinking picture. The two
+// files differ only in where deck B comes from, so they are one
+// document: AXIS, left half of the knob (the resting position) deck B
+// slides in sideways (LeftRight), right half it slides in vertically
+// (TopBottom).
+//
+// After AXIS: DEPTH sets how far deck A falls back: 0 it holds its size
+// and only darkens, the resting middle is the original's fall, 1 it
+// falls back to well under half size. SHADOW lays a soft shadow from
+// deck B's leading edge across the picture it slides over (0 = none, the
+// stock). DARK sets how fast deck A darkens: 0 it keeps its light, the
+// resting middle is the original's fade, 1 it is nearly black by
+// mid-slide. All three are gone at both ends of the fader.
+//
+// Port notes (the same in every gl-transitions port): GL's uv runs
+// bottom-up and ours top-down, so the hook works on a flipped y and the
+// gl_from / gl_to helpers flip it back when they sample; `progress` is
+// the fader `t`; the from/to textures are deck A and B.
+//
+// The gl-transitions licence, which this port carries with it:
+//
+//   MIT License
+//
+//   Copyright (c) 2017-present gl-transitions contributors
+//
+//   Permission is hereby granted, free of charge, to any person obtaining
+//   a copy of this software and associated documentation files (the
+//   "Software"), to deal in the Software without restriction, including
+//   without limitation the rights to use, copy, modify, merge, publish,
+//   distribute, sublicense, and/or sell copies of the Software, and to
+//   permit persons to whom the Software is furnished to do so, subject to
+//   the following conditions:
+//
+//   The above copyright notice and this permission notice shall be
+//   included in all copies or substantial portions of the Software.
+//
+//   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+//   EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+//   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+//   NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+//   LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+//   OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+//   WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+{
+    name: "Slide Over"
+    engine: "transition"
+    dials: [
+        {name: "AXIS", bind: "p0", default: 0.0},
+        {name: "DEPTH", bind: "p4", default: 0.5},
+        {name: "SHADOW", bind: "p5", default: 0.0},
+        {name: "DARK", bind: "p6", default: 0.5}
+    ]
+    shader: draw.DrawVjFxDuo {
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            let p = vec2(uv.x, 1.0 - uv.y)
+            let ax = step(0.5, self.user.x)
+            // DEPTH, SHADOW and DARK: the slide worked out again from terms
+            // of its own, only while one of them is off its rest and the
+            // fader is between the ends, so the stock slide below stands as
+            // it is and both end frames are the stock's.
+            if (abs(self.user_b.x - 0.5) + self.user_b.y + abs(self.user_b.z - 0.5)) * t * (1.0 - t) > 0.0 {
+                let qb = p + vec2((t - 1.0) * (1.0 - ax), (1.0 - t) * ax)
+                if inside_open(qb) > 0.5 {
+                    return self.gl_to(qb)
+                }
+                let sz = 1.0 + t * 1.6 * self.user_b.x * self.user_b.x
+                let qa = (p - vec2(0.5, 0.5)) * sz + vec2(0.5, 0.5)
+                let lead = mix(1.0 - t - p.x, p.y - t, ax)
+                let shade = 1.0 - self.user_b.y * 0.85 * (1.0 - smoothstep(0.0, 0.18, lead)) * min(t * 8.0, 1.0)
+                let fall = pow(1.0 - t, 4.0 * self.user_b.z * self.user_b.z)
+                return vec4(self.gl_from(qa).xyz * (fall * shade * inside_open(qa)), 1.0)
+            }
+            let size = mix(1.0, 3.0, t * 0.2)
+            let spto = (p - vec2(0.5, 0.5)) * size + vec2(0.5, 0.5)
+            // LeftRight: p - (1 - t, 0); TopBottom: p + (0, 1 - t).
+            let spfr = p + vec2((0.0 - (1.0 - t)) * (1.0 - ax), (1.0 - t) * ax)
+            if inside_open(spfr) > 0.5 {
+                return self.gl_to(spfr)
+            }
+            if inside_open(spto) > 0.5 {
+                return self.gl_from(spto) * (1.0 - t)
+            }
+            return vec4(0.0, 0.0, 0.0, 1.0)
+        }
+    }
+}

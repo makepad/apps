@@ -1,0 +1,255 @@
+// Ported from https://github.com/gl-transitions/gl-transitions (transitions/Drop_Zone_Flicker.glsl) by bread, MIT licence.
+// Original notice, kept as written: "Author: bread", "License: MIT",
+// "Drop_Zone_Flicker.glsl", "gl-transitions compatible: progress,
+// ratio, getFromColor, getToColor".
+//
+// DROP ZONE FLICKER — a 24-step flicker cut: the fader runs through a
+// fixed 24-frame reveal curve that lunges toward deck B, falls back to
+// deck A and lunges again, while blocks of the frame jump ahead or lag,
+// the channels split, a red ghost of A washes the left and a cyan ghost
+// of B the right, and scanlines and exposure pulses ride on top. The
+// curve is the original's, matched to a reference at 24 fps, and every
+// step of it is a pure function of the fader.
+//
+// RGB is the original's `rgbOffset`, the channel split, 0..0.05 across
+// the knob, resting on 0.014 (knob 0.28). BLOCKS is `blockAmount`, how
+// far the blocks run ahead or behind, 0..1, resting on 0.72. GHOST is
+// `ghostAmount`, how strongly deck A flashes back, 0..1, resting on
+// 0.62. WASH is the red/cyan wash over the two sides, none at 0 to
+// four times the original's at 1, resting on its 0.58 at mid-knob.
+// LINES is the scanline depth, 0..0.15, resting on the original's 0.075.
+// SHAKE is how far the whole picture jumps on a glitch frame, none at 0
+// to four times the original's at 1. The frame rate (24) stays at its
+// default.
+//
+// Port notes (the same in every gl-transitions port): GL's uv runs
+// bottom-up and ours top-down, so the hook works on a flipped y and the
+// gl_from / gl_to helpers flip it back when they sample; `progress` is
+// the fader `t`; the from/to textures are deck A and B. The two ends
+// return deck A and deck B outright, as the original does; its two
+// lookup tables are the same if-chains.
+//
+// The gl-transitions licence, which this port carries with it:
+//
+//   MIT License
+//
+//   Copyright (c) 2017-present gl-transitions contributors
+//
+//   Permission is hereby granted, free of charge, to any person obtaining
+//   a copy of this software and associated documentation files (the
+//   "Software"), to deal in the Software without restriction, including
+//   without limitation the rights to use, copy, modify, merge, publish,
+//   distribute, sublicense, and/or sell copies of the Software, and to
+//   permit persons to whom the Software is furnished to do so, subject to
+//   the following conditions:
+//
+//   The above copyright notice and this permission notice shall be
+//   included in all copies or substantial portions of the Software.
+//
+//   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+//   EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+//   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+//   NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+//   LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+//   OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+//   WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+{
+    name: "Drop Zone Flicker"
+    engine: "transition"
+    dials: [
+        {name: "RGB", bind: "p0", default: 0.28},
+        {name: "BLOCKS", bind: "p1", default: 0.72},
+        {name: "GHOST", bind: "p2", default: 0.62},
+        {name: "WASH", bind: "p4", default: 0.5},
+        {name: "LINES", bind: "p5", default: 0.5},
+        {name: "SHAKE", bind: "p6", default: 0.5}
+    ]
+    shader: draw.DrawVjFxDuo {
+        hash12: fn(p: vec2) -> float {
+            let q = fract(p * vec2(443.8975, 397.2973))
+            let d = dot(q, vec2(q.y + 19.19, q.x + 19.19))
+            let r = q + vec2(d, d)
+            return fract(r.x * r.y)
+        }
+        safe: fn(p: vec2) -> vec2 {
+            return clamp(p, vec2(0.001, 0.001), vec2(0.999, 0.999))
+        }
+        // The reference-matched reveal, one value per 24 fps frame.
+        // Non-monotonic on purpose: it flashes back to the old clip.
+        frame_reveal: fn(f: float) -> float {
+            if f < 0.5 {
+                return 0.00
+            }
+            if f < 1.5 {
+                return 0.28
+            }
+            if f < 2.5 {
+                return 0.43
+            }
+            if f < 3.5 {
+                return 0.46
+            }
+            if f < 4.5 {
+                return 0.38
+            }
+            if f < 5.5 {
+                return 0.48
+            }
+            if f < 6.5 {
+                return 0.26
+            }
+            if f < 7.5 {
+                return 0.10
+            }
+            if f < 9.5 {
+                return 0.00
+            }
+            if f < 10.5 {
+                return 0.30
+            }
+            if f < 11.5 {
+                return 0.58
+            }
+            if f < 12.5 {
+                return 1.00
+            }
+            if f < 13.5 {
+                return 0.70
+            }
+            if f < 14.5 {
+                return 0.42
+            }
+            if f < 15.5 {
+                return 0.55
+            }
+            if f < 16.5 {
+                return 0.72
+            }
+            if f < 17.5 {
+                return 0.88
+            }
+            if f < 18.5 {
+                return 0.34
+            }
+            if f < 19.5 {
+                return 0.48
+            }
+            if f < 20.5 {
+                return 0.56
+            }
+            if f < 21.5 {
+                return 0.76
+            }
+            if f < 22.5 {
+                return 0.93
+            }
+            return 1.00
+        }
+        frame_glitch: fn(f: float) -> float {
+            if f < 0.5 {
+                return 0.00
+            }
+            if f < 6.5 {
+                return 0.92
+            }
+            if f < 10.5 {
+                return 0.38
+            }
+            if f < 11.5 {
+                return 0.78
+            }
+            if f < 12.5 {
+                return 0.12
+            }
+            if f < 17.5 {
+                return 0.74
+            }
+            if f < 22.5 {
+                return 0.88
+            }
+            if f < 23.5 {
+                return 0.28
+            }
+            return 0.00
+        }
+        chroma_from: fn(p: vec2, amt: float) -> vec4 {
+            let o = vec2(amt, 0.0)
+            return vec4(self.gl_from(self.safe(p + o)).x, self.gl_from(self.safe(p)).y, self.gl_from(self.safe(p - o)).z, 1.0)
+        }
+        chroma_to: fn(p: vec2, amt: float) -> vec4 {
+            let o = vec2(amt, 0.0)
+            return vec4(self.gl_to(self.safe(p - o)).x, self.gl_to(self.safe(p)).y, self.gl_to(self.safe(p + o)).z, 1.0)
+        }
+        block_mask: fn(p: vec2, f: float) -> float {
+            let big = floor(p * vec2(4.0, 2.0))
+            let small = floor(p * vec2(8.0, 4.0))
+            let wide = step(0.48, self.hash12(vec2(big.x, f * 1.37)))
+            let chunks = step(0.56, self.hash12(small + vec2(f * 2.11, f * 0.73)))
+            let cut = smoothstep(0.0 - 0.035, 0.035, p.x - mix(0.18, 0.78, self.hash12(vec2(f, 4.7))))
+            return clamp(mix(wide, chunks, 0.38) * 0.72 + cut * 0.28, 0.0, 1.0)
+        }
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            // WASH, LINES and SHAKE: the flicker worked out again from terms
+            // of its own, only while one of them is off its rest and the
+            // fader is between the ends, so the stock flicker below stands
+            // as it is and both end frames are the stock's.
+            if (abs(self.user_b.x - 0.5) + abs(self.user_b.y - 0.5) + abs(self.user_b.z - 0.5)) * t * (1.0 - t) > 0.0 {
+                let sp = vec2(uv.x, 1.0 - uv.y)
+                let sf = floor(t * 24.0)
+                let sreveal = self.frame_reveal(sf)
+                let sglitch = self.frame_glitch(sf)
+                let sj = vec2((self.hash12(vec2(sf, 9.13)) - 0.5) * 0.042, (self.hash12(vec2(sf, 2.71)) - 0.5) * 0.010) * sglitch * self.user_b.z * self.user_b.z * 4.0
+                let sblock = self.block_mask(sp, sf)
+                let srow = (self.hash12(vec2(sf, floor(sp.y * 9.0))) - 0.5) * 0.18 * sglitch
+                let slr = smoothstep(0.22, 0.78, clamp(sreveal + (sblock - 0.5) * self.user.y * sglitch + srow, 0.0, 1.0))
+                let sa = self.chroma_from(self.safe(sp + sj), self.user.x * 0.05 * sglitch)
+                let sb = self.chroma_to(self.safe(sp - sj * 0.55), self.user.x * 0.05 * sglitch)
+                let swash = self.user_b.x * self.user_b.x * 2.32 * sglitch
+                let mut sc = mix(sa.xyz, sb.xyz, slr)
+                sc = mix(sc, sa.xyz * vec3(1.34, 0.42, 0.38), (1.0 - smoothstep(0.10, 0.78, sp.x)) * swash * 0.42)
+                sc = mix(sc, sb.xyz * vec3(0.48, 1.12, 1.24), smoothstep(0.08, 0.62, sp.x) * (1.0 - smoothstep(0.86, 1.0, sp.x)) * swash * 0.30)
+                let sback = sglitch * (1.0 - smoothstep(0.94, 1.0, sreveal)) * (0.18 + 0.52 * (1.0 - abs(slr - 0.5) * 2.0))
+                sc = mix(sc, sa.xyz, sback * self.user.z)
+                let sl = (sin((sp.y + sf * 0.017) * 1080.0) * self.user_b.y * 0.15 + (self.hash12(vec2(sf, 12.4)) - 0.35) * 0.10) * sglitch
+                return vec4(clamp(sc.x + sl, 0.0, 1.0), clamp(sc.y + sl, 0.0, 1.0), clamp(sc.z + sl, 0.0, 1.0), 1.0)
+            }
+            if t <= 0.0 {
+                return self.deck_a(uv)
+            }
+            if t >= 1.0 {
+                return self.deck_b(uv)
+            }
+            let p = vec2(uv.x, 1.0 - uv.y)
+            let rgb_offset = self.user.x * 0.05
+            let block_amount = self.user.y
+            let ghost_amount = self.user.z
+            let red_cyan = 0.58
+            let scanline = 0.075
+            let f = floor(t * 24.0)
+            let reveal = self.frame_reveal(f)
+            let glitch = self.frame_glitch(f)
+            let rnd = self.hash12(vec2(f, 9.13))
+            let jitter = vec2((rnd - 0.5) * 0.042, (self.hash12(vec2(f, 2.71)) - 0.5) * 0.010) * glitch
+            let from_uv = self.safe(p + jitter)
+            let to_uv = self.safe(p - jitter * 0.55)
+            let block = self.block_mask(p, f)
+            let row_noise = (self.hash12(vec2(f, floor(p.y * 9.0))) - 0.5) * 0.18 * glitch
+            let lr0 = clamp(reveal + (block - 0.5) * block_amount * glitch + row_noise, 0.0, 1.0)
+            let lr = smoothstep(0.22, 0.78, lr0)
+            let a_clip = self.chroma_from(from_uv, rgb_offset * glitch)
+            let b_clip = self.chroma_to(to_uv, rgb_offset * glitch)
+            let mut c = mix(a_clip.xyz, b_clip.xyz, lr)
+            let left_wash = (1.0 - smoothstep(0.10, 0.78, p.x)) * glitch
+            let cyan_wash = smoothstep(0.08, 0.62, p.x) * (1.0 - smoothstep(0.86, 1.0, p.x)) * glitch
+            c = mix(c, a_clip.xyz * vec3(1.34, 0.42, 0.38), left_wash * red_cyan * 0.42)
+            c = mix(c, b_clip.xyz * vec3(0.48, 1.12, 1.24), cyan_wash * red_cyan * 0.30)
+            // The old clip keeps flashing back through the cut.
+            let back = glitch * (1.0 - smoothstep(0.94, 1.0, reveal)) * (0.18 + 0.52 * (1.0 - abs(lr - 0.5) * 2.0))
+            c = mix(c, a_clip.xyz, back * ghost_amount)
+            let lines = sin((p.y + f * 0.017) * 1080.0) * scanline * glitch
+            let pulse = (self.hash12(vec2(f, 12.4)) - 0.35) * 0.10 * glitch
+            c = c + vec3(lines + pulse, lines + pulse, lines + pulse)
+            return vec4(clamp(c, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0)), 1.0)
+        }
+    }
+}

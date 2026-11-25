@@ -1,0 +1,231 @@
+// DUST CLOUD: a cartoon cloud of dust bursts up from the floor and
+// rushes at the viewer until it fills the frame. It starts as a low,
+// lopsided heap of puffs on a flat base with pointed ends and spikes; the
+// heap swells fast, a ring of big round puffs rising round it, a few small
+// puffs flung off the top, until the puffs pass the edges; the gaps
+// between the puffs then close into cusps and thin crescents that pinch
+// away, and the next picture is all that is left.
+// BAND is how long a sheet of the cloud's own grey shows between the two
+// pictures: the cloud plays in grey over deck A, then again with deck B in
+// its puffs; at 0 the puffs carry deck B straight away.
+// FLIP mirrors it left to right (dust keeps its up and down).
+// GLOW adds a soft glow round the cloud in colour C (0 = none).
+//
+// The puffs are the palette's colour A (white), the shade between them
+// colour B (grey), and colour C (a pale grey) a thin band just inside each
+// puff's edge and the glow when GLOW is up.
+//
+// PUSH pushes in on deck A as the fader runs (0 = it stays put; 1 = it
+// grows by half). SETTLE brings deck B in zoomed and settles it to its own
+// size by the end (0 = it comes in at its size; 1 = from 1.7 times). DIM
+// darkens deck A as the fader runs, to nearly black by the end (0 = it
+// keeps its light). The two on deck A are nothing at the A end of the
+// fader and the one on deck B is nothing at the B end, so both end frames
+// stay as they are.
+//
+// Pattern taught: a zoom into a heap of puffs, painted back to front.
+// Two sets of puffs are laid out once in cloud units: the little heap as
+// it rises, which shrinks away inside the cloud, and the big puffs that
+// come at the viewer, which grow. Each puff is a disc with two smaller
+// lobes (a lumpy bean or clover). They are painted in order, each over the
+// last; the big ones first cast a shadow, the same puff pushed out from
+// the anchor, onto the puffs already there, so the gaps between them read
+// as dark crescents and cusps. The dark body is the union of the puffs
+// with a hull, a lens pointed at both ends and a few spikes. Every pass
+// measures the pixel in cloud units under an exponential zoom about a
+// point on the floor, and late on all the puffs swell until the gaps
+// close.
+{
+    name: "Dust Cloud"
+    engine: "transition"
+    color_a: #xffffff
+    color_b: #x8e8e96
+    color_c: #xc8c8ce
+    dials: [
+        {name: "BAND", bind: "p0", default: 0.5},
+        {name: "FLIP", bind: "p1", default: 0.0},
+        {name: "GLOW", bind: "p2", default: 0.0},
+        {name: "PUSH", bind: "p4", default: 0.0},
+        {name: "SETTLE", bind: "p5", default: 0.0},
+        {name: "DIM", bind: "p6", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        // PUSH and DIM: deck A read again from terms of their own, only
+        // while one of them is off its rest and the fader is between the
+        // ends, so the stock read below stands as it is and both end
+        // frames are the stock's.
+        deck_a: fn(uv: vec2) -> vec4 {
+            let ft = clamp(self.user.w, 0.0, 1.0)
+            if (self.user_b.x + self.user_b.z) * ft * (1.0 - ft) > 0.0 {
+                let w = (uv - vec2(0.5, 0.5)) / (1.0 + 0.5 * self.user_b.x * ft) + vec2(0.5, 0.5)
+                let s = self.tex0.sample(min(max(w, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+                return vec4(s.xyz * (1.0 - 0.85 * self.user_b.z * ft), s.w)
+            }
+            return self.tex0.sample(min(max(uv, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+        }
+        // SETTLE: deck B read the same way.
+        deck_b: fn(uv: vec2) -> vec4 {
+            let ft = clamp(self.user.w, 0.0, 1.0)
+            if self.user_b.y * ft * (1.0 - ft) > 0.0 {
+                let w = (uv - vec2(0.5, 0.5)) / (1.0 + 0.7 * self.user_b.y * (1.0 - ft) * (1.0 - ft)) + vec2(0.5, 0.5)
+                return self.tex1.sample(min(max(w, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+            }
+            return self.tex1.sample(min(max(uv, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+        }
+        smin: fn(a: float, b: float, k: float) -> float {
+            let h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0)
+            return mix(b, a, h) - k * h * (1.0 - h)
+        }
+        // The cloud's zoom at drawn frame f: 1 at frame 5, half again a
+        // frame before it, then slowing down.
+        zoom: fn(f: float) -> float {
+            let a = -1.75 + 0.44 * (f - 1.0)
+            let b = 0.01 + 1.1 * (1.0 - exp(0.0 - max(f - 5.0, 0.0) / 2.2))
+            return exp(mix(a, b, step(5.0, f)))
+        }
+        // A lens pointed at both ends: half length b along x, the arcs of
+        // radius r (r > b), centred on c.
+        lens: fn(q: vec2, c: vec2, b: float, r: float) -> float {
+            let a = abs(q - c)
+            let d = sqrt(r * r - b * b)
+            return mix(length(a - vec2(0.0, 0.0 - d)) - r, length(a - vec2(b, 0.0)), step(a.y * b, (a.x - b) * d))
+        }
+        // A puff: two round lobes side by side along angle a with a notch
+        // between them, and a smaller third lobe on one flank, so it reads
+        // as a lumpy bean or clover, never as a disc. r is its size, b how
+        // far the lobes bulge.
+        puff: fn(q: vec2, c: vec2, r: float, a: float, b: float) -> float {
+            let u = vec2(cos(a), sin(a)) * r
+            let v = vec2(0.0 - u.y, u.x)
+            let d = q - c
+            return min(min(length(d - 0.4 * u) - (0.64 + b) * r, length(d + 0.4 * u) - (0.58 + b) * r), length(d - 0.5 * v) - (0.41 + b) * r)
+        }
+        // A spike from a to b, w wide at a, sharp at b.
+        spike: fn(q: vec2, a: vec2, b: vec2, w: float) -> float {
+            let ab = b - a
+            let h = clamp(dot(q - a, ab) / dot(ab, ab), 0.0, 1.0)
+            return length(q - a - ab * h) - w * (1.0 - h)
+        }
+        // Paint one puff over the layer L, back to front. L holds how much
+        // of the fill (x), the dark (y) and the warm-lit fill (z) shows, and
+        // in w the distance to all the puffs so far. The puff k (x, y,
+        // radius) first casts its shadow, the same puff pushed out from the
+        // anchor by e of its radius, onto the puffs already painted (a
+        // crescent pointed at both ends), then draws itself with a warm band
+        // rw wide inside its edge; aa is a pixel. All in cloud units.
+        pl: fn(L: vec4, q: vec2, k: vec3, a: float, e: float, aa: float, rw: float) -> vec4 {
+            // The big puffs that come close are rounder.
+            let b = 0.14 + 0.04 * step(0.0001, e)
+            let d = self.puff(q, k.xy, k.z, a, b)
+            let mut o = L.xyz
+            if e > 0.0001 {
+                let ds = self.puff(q - normalize(k.xy + vec2(0.0001, 0.0001)) * e * k.z, k.xy, k.z, a, b)
+                let sa = clamp(0.5 - ds / aa, 0.0, 1.0) * (o.x + o.y + o.z)
+                o = o * (1.0 - sa) + vec3(0.0, sa, 0.0)
+            }
+            let pa = clamp(0.5 - d / aa, 0.0, 1.0)
+            // The warm band shows only where the puff borders the dark.
+            let w = 0.14 * smoothstep(0.0 - rw, 0.0, d) * clamp(1.0 - o.x - o.z, 0.0, 1.0)
+            return vec4(o * (1.0 - pa) + vec3(1.0 - w, 0.0, w) * pa, min(L.w, d))
+        }
+        // The cloud at drawn frame f over `base`; q0 is the pixel from the
+        // anchor on the floor, s the size, fill the puffs' colour.
+        cloud: fn(base: vec3, q0: vec2, f: float, s: float, fill: vec3, px: float, glow: float, g0: float, g1: float) -> vec3 {
+            let z = self.zoom(f) * s
+            let q = q0 / z
+            let aa = px * 1.2 / z
+            let rw = (0.012 * s / z) * (1.0 - smoothstep(13.0, 16.5, f))
+            // Two sets of puffs: the heap as it rises (shrinking away
+            // inside the cloud from frame 7) and the big puffs that come at
+            // the viewer (growing from frame 4, casting crescents of shadow
+            // that thin away); late on they swell until the gaps close.
+            let ge = 1.25 * (1.0 + 0.2 * smoothstep(5.0, 7.0, f)) * (1.0 - smoothstep(4.8, 6.4, f))
+            let gl = 0.86 * pow(smoothstep(3.0, 7.5, f), 0.7) * (1.0 + 0.25 * smoothstep(9.0, 13.0, f) + 0.45 * smoothstep(12.0, 16.5, f) + 0.9 * smoothstep(14.5, 18.0, f))
+            let e = 0.16 * smoothstep(5.0, 8.0, f) * (1.0 - smoothstep(9.0, 16.0, f))
+            let mut L = vec4(0.0, 0.0, 0.0, 9.0)
+            if ge > 0.0001 {
+                // the heap: twenty puffs, back to front, a lopsided low heap
+                for i in 0..20 {
+                    let fi = float(i)
+                    let s = fi / 19.0
+                    let h1 = hash12(vec2(fi, 3.7))
+                    let h2 = hash12(vec2(fi, 8.1))
+                    let sp = 0.12 + 0.2 * s
+                    let px = 0.0 - sp - 0.1 + (2.0 * sp + 0.04) * h1
+                    let py = 0.0 - 0.42 + 0.42 * pow(s, 0.8) + 0.04 * (h2 - 0.5)
+                    let pr = (0.04 + 0.06 * h2) * (1.15 - 0.3 * s)
+                    L = self.pl(L, q, vec3(px, py, pr * ge), h1 * 6.28, 0.0, aa, rw)
+                }
+            }
+            if gl > 0.0001 {
+                // the big puffs: a ring of eleven round the heap, then five over
+                // the top and the sides, then two over the middle
+                for k in 0..16 {
+                    let fk = float(k)
+                    let ring = 1.0 - step(10.5, fk)
+                    let hk = hash12(vec2(fk, 5.3))
+                    let a = 0.0 - 2.9 + fk * 0.53 + 0.24 * (hk - 0.5)
+                    let rad = 0.27 + 0.13 * hash12(vec2(fk, 9.9))
+                    let pr = vec3(rad * cos(a) * 1.25 - 0.02, 0.0 - 0.12 + rad * sin(a) * 0.75, 0.08 + 0.04 * hk)
+                    let m = fk - 11.0
+                    let ex = vec3(0.02 - 0.32 * step(0.5, m) + 0.66 * step(1.5, m) - 0.82 * step(2.5, m) + 0.56 * step(3.5, m), 0.0 - 0.36 + 0.06 * step(0.5, m) - 0.06 * step(1.5, m) + 0.06 * step(2.5, m) + 0.2 * step(3.5, m), 0.13 - 0.01 * step(0.5, m) - 0.02 * step(2.5, m) + 0.08 * step(3.5, m))
+                    let pk = mix(ex, pr, ring)
+                    L = self.pl(L, q, vec3(pk.x, pk.y, pk.z * gl), hk * 6.28, e, aa, rw)
+                }
+                L = self.pl(L, q, vec3(0.1, 0.04, 0.17 * gl), 2.6, e, aa, rw)
+                L = self.pl(L, q, vec3(0.0 - 0.15, 0.03, 0.2 * gl), 4.0, e, aa, rw)
+            }
+            // A few small puffs flung off the top of the crown.
+            if f > 5.5 && f < 8.8 {
+                let fl = f - 5.5
+                let g = smoothstep(0.0, 0.6, fl)
+                L = self.pl(L, q, vec3(0.0 - 0.12 - 0.02 * fl, 0.0 - 0.36 - 0.04 * fl, 0.021 * g), 2.5, 0.0, aa, rw)
+                L = self.pl(L, q, vec3(0.3 + 0.03 * fl, 0.0 - 0.3 - 0.025 * fl, 0.016 * g), 0.7, 0.0, aa, rw)
+                L = self.pl(L, q, vec3(0.0 - 0.38 - 0.035 * fl, 0.0 - 0.17 - 0.03 * fl, 0.014 * g), 5.1, 0.0, aa, rw)
+                L = self.pl(L, q, vec3(0.08 + 0.01 * fl, 0.0 - 0.38 - 0.04 * fl, 0.012 * g), 3.3, 0.0, aa, rw)
+            }
+            // The body: the puffs, a hull under the crown, the flat base
+            // pointed at both ends, spikes kicked down from it.
+            let hull = length(vec2((q.x + 0.06) / 0.5, (q.y + 0.03) / 0.12)) - 1.0
+            let lens = self.lens(q, vec2(0.0 - 0.05, 0.09), 0.66, 6.5)
+            let mut sp = self.spike(q, vec2(0.0 - 0.36, 0.08), vec2(0.0 - 0.42, 0.15), 0.026)
+            sp = min(sp, self.spike(q, vec2(0.24, 0.09), vec2(0.31, 0.16), 0.03))
+            sp = min(sp, self.spike(q, vec2(0.0 - 0.14, 0.1), vec2(0.0 - 0.13, 0.155), 0.02))
+            sp = min(sp, self.spike(q, vec2(0.06, 0.1), vec2(0.1, 0.145), 0.015))
+            let body = min(self.smin(self.smin(L.w - 0.004 - 0.008 * smoothstep(5.5, 8.0, f) - 0.05 * smoothstep(8.0, 11.0, f), hull * 0.1, 0.05 + 0.05 * smoothstep(5.0, 8.0, f)), lens, 0.03), sp) * z
+            let mb = clamp(0.5 - body / (px * 1.2), 0.0, 1.0) * g0
+            let halo = exp(0.0 - max(body, 0.0) / (0.018 * s)) * glow * (1.0 - mb) * g0 * (1.0 - g1)
+            let mut c = base.mix(self.col_c.xyz, halo).mix(self.col_b.xyz, mb * (1.0 - g1))
+            let w = L.xyz * g0
+            c = c * (1.0 - w.x - w.y - w.z) + fill * w.x + self.col_b.xyz * w.y + self.col_c.xyz * w.z
+            return c.mix(fill, g1)
+        }
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            let asp = self.aspect()
+            let px = max(abs(dFdy(uv.y)), 0.00001)
+            let ux = mix(uv.x, 1.0 - uv.x, step(0.5, self.user.y))
+            let p = vec2((ux - 0.5) * asp, uv.y - 0.5)
+            // Sized by the frame's half diagonal, anchored on the floor.
+            let s = 0.5 * sqrt(asp * asp + 1.0) / 1.0198
+            let q0 = p - vec2(0.17 * asp / 1.7778, 0.3)
+            let band = clamp(self.user.x, 0.0, 1.0) * 0.5
+            let run = 1.0 - band
+            let gl = clamp(self.user.z, 0.0, 1.0)
+            let b = self.deck_b(uv).xyz
+            let mut c = self.deck_a(uv).xyz
+            // With BAND two passes (the grey cloud, then deck B's); one
+            // copy of the code serves both.
+            for i in 0..2 {
+                let fi = float(i)
+                if fi > 0.5 || band > 0.001 {
+                    let u = clamp((t - band * fi) / run, 0.0, 1.0)
+                    // Exact ends: nothing at u = 0, all fill at u = 1.
+                    let g0 = clamp((u - 0.008) * 60.0, 0.0, 1.0)
+                    let g1 = clamp((u - 0.975) * 60.0, 0.0, 1.0)
+                    c = self.cloud(c, q0, u * 20.0, s, self.col_a.xyz.mix(b, fi), px, gl, g0, g1)
+                }
+            }
+            return vec4(c, 1.0)
+        }
+    }
+}

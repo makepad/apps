@@ -1,0 +1,27 @@
+// LETTER FLIP — the line being sung as a squad of thick letter slabs that
+// flip in drills: every bar the squad is called into a new formation — a
+// sweep from the left, one from the right, out from the middle, in from
+// the ends, odds before evens, word by word, or scattered — and each slab
+// turns one full somersault when its turn comes, about the line, about the
+// upright or corner to corner, landing on the drill's beat with a little
+// overshoot. Between drills the squad keeps time: every slab rocks and
+// bobs on its own phase, and the letters wear alternating squad colours
+// that step on through the palette bar by bar.
+//
+// Drawn by the kinetic kit `318_letter_flip` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "Letter Flip"
+    engine: "kinetic"
+    kit: "318_letter_flip"
+    category: "generative"
+    seed: 31
+    text_source: "lyrics"
+    text: "EVERYBODY ON THE FLOOR"
+    case: "upper"
+    color_bg: #x07060b
+    color_a: #xfff0d4
+    color_b: #x33245e
+    color_c: #xff5a3c
+}

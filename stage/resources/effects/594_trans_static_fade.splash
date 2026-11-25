@@ -1,0 +1,106 @@
+// Ported from https://github.com/gl-transitions/gl-transitions (transitions/StaticFade.glsl) by Ben Lucas, MIT licence.
+// Original notice, kept as written: "Author: Ben Lucas", "License:
+// MIT".
+//
+// STATIC FADE — a hard cut hidden in a burst of colour static: coarse
+// coloured noise pixels spread over deck A, cover the frame at the
+// middle of the throw (where A cuts to B underneath), and clear away off
+// deck B. The noise re-rolls with the fader.
+//
+// PIXELS is the original's `n_noise_pixels`, the noise grid across the
+// frame: 20..380 across the knob, resting on 200 at mid-knob. LUMA is
+// the original's `static_luminosity`, the brightness of the static, 0..1
+// across the knob, resting on 0.8.
+//
+// After those two: COVER is how much of the throw the static covers, a
+// third as much to three times as much across the knob, resting on the
+// original's at mid-knob (at 1 the frame is all static for most of the
+// throw). OVER lays the static over the picture as added light instead
+// of replacing it, so the cut shows through (0 = the original's
+// replacing static). MONO turns the colour static grey (0 = colour).
+// STREAKS draws the noise cells out sideways into streaks, up to 16
+// times as wide as they are high (0 = the original's square cells).
+// The static is still gone at both ends of the fader.
+//
+// Port notes (the same in every gl-transitions port): GL's uv runs
+// bottom-up and ours top-down, so the hook works on a flipped y and the
+// gl_from / gl_to helpers flip it back when they sample; `progress` is
+// the fader `t`; the from/to textures are deck A and B.
+//
+// The gl-transitions licence, which this port carries with it:
+//
+//   MIT License
+//
+//   Copyright (c) 2017-present gl-transitions contributors
+//
+//   Permission is hereby granted, free of charge, to any person obtaining
+//   a copy of this software and associated documentation files (the
+//   "Software"), to deal in the Software without restriction, including
+//   without limitation the rights to use, copy, modify, merge, publish,
+//   distribute, sublicense, and/or sell copies of the Software, and to
+//   permit persons to whom the Software is furnished to do so, subject to
+//   the following conditions:
+//
+//   The above copyright notice and this permission notice shall be
+//   included in all copies or substantial portions of the Software.
+//
+//   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+//   EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+//   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+//   NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+//   LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+//   OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+//   WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+{
+    name: "Static Fade"
+    engine: "transition"
+    dials: [
+        {name: "PIXELS", bind: "p0", default: 0.5},
+        {name: "LUMA", bind: "p1", default: 0.8},
+        {name: "COVER", bind: "p4", default: 0.5},
+        {name: "OVER", bind: "p5", default: 0.0},
+        {name: "MONO", bind: "p6", default: 0.0},
+        {name: "STREAKS", bind: "p7", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        rnd: fn(st: vec2) -> float {
+            return fract(sin(dot(st, vec2(10.5302340293, 70.23492931))) * 12345.5453123)
+        }
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            // COVER, OVER, MONO and STREAKS: the static worked out again
+            // from terms of its own, only while one of them is off its rest
+            // and the fader is between the ends, so the stock static below
+            // stands as it is and both end frames are the stock's.
+            if (abs(self.user_b.x - 0.5) + self.user_b.y + self.user_b.z + self.user_b.w) * t * (1.0 - t) > 0.0 {
+                let zp = vec2(uv.x, 1.0 - uv.y)
+                let zn = mix(20.0, 380.0, self.user.x)
+                let zlum = self.user.y
+                let zbase = self.deck_a(uv).mix(self.deck_b(uv), step(0.5, t))
+                let zcn = vec2(zn / (1.0 + 15.0 * self.user_b.w), zn)
+                let zcell = floor(zp * zcn) / zcn
+                let znoise = vec3(zlum * self.rnd(zcell * vec2(t * 2.0, t * 3.0)), zlum * self.rnd(zcell * vec2(t * 3.0, t * 5.0)), zlum * self.rnd(zcell * vec2(t * 5.0, t * 7.0)))
+                let zg = (znoise.x + znoise.y + znoise.z) / 3.0
+                let zst = mix(znoise, vec3(zg, zg, zg), self.user_b.z)
+                let zthresh = min(1.0, (1.2 * (1.0 - abs(2.0 * (t - 0.5))) - 0.1) * pow(3.0, 2.0 * self.user_b.x - 1.0))
+                let zm = step(self.rnd(zcell), zthresh)
+                let zover = mix(zst, zbase.xyz + zst * 0.8, self.user_b.y)
+                return vec4(mix(zbase.xyz, zover, zm), 1.0)
+            }
+            let p = vec2(uv.x, 1.0 - uv.y)
+            let n = mix(20.0, 380.0, self.user.x)
+            let lum = self.user.y
+            let base = self.deck_a(uv).mix(self.deck_b(uv), step(0.5, t))
+            let cell = floor(p * n) / n
+            let noise = vec4(
+                lum * self.rnd(cell * vec2(t * 2.0, t * 3.0)),
+                lum * self.rnd(cell * vec2(t * 3.0, t * 5.0)),
+                lum * self.rnd(cell * vec2(t * 5.0, t * 7.0)),
+                1.0
+            )
+            // 0 at both ends, full cover around the middle.
+            let thresh = min(1.0, 1.2 * (1.0 - abs(2.0 * (t - 0.5))) - 0.1)
+            let m = step(self.rnd(cell), thresh)
+            return base.mix(noise, m)
+        }
+    }
+}

@@ -1,0 +1,207 @@
+// TRANSIENT FORGE — sparks that exist only because the music hit.
+// Stateful GPU sparks (simswarm) are launched from a forge line CONTINUOUSLY
+// (short life, staggered), with real ballistics: launch cone, gravity, air
+// drag, a flutter of curl. The trick is in the look: each spark reads the
+// spectrogram RING at the moment it was BORN (its state age maps straight
+// onto the ring's age axis) and lights only if its frequency band was
+// rising right then — a spectral-flux onset detector, per spark, for free.
+// So a kick throws a big orange shower, a snare a gold spray, hats a fine
+// blue-white fizz, and silence throws nothing but a faint beat-clock ember
+// (the idle law). Each shower then arcs, falls and cools on its own
+// physics while the next hit lands. Launch speed rides the kick onset too (the
+// `impulse` key, read by the update hook), so drops throw higher.
+//
+// Dials: THROW scales the launch speed, TRAIL lengthens the feedback
+// trail, HEAT scales the glow, FALL the gravity (0: sparks float up and
+// hang, 1: they drop in short heavy arcs), FLUTTER how hard the air curls
+// the sparks off their arcs, LIFE how long a spark flies (0: short bursts,
+// 1: long falls that reach the floor), SIZE shrinks or swells each spark,
+// AIR the air drag (0: sparks fly free and high, 1: they stall low over
+// the forge).
+{
+    name: "Transient Forge"
+    engine: "simswarm"
+    category: "generative"
+    seed: 8
+
+    count: 25600
+    // SIZE (p7) x0.4..1.6: mid-knob is the stock spark.
+    size: "0.07 * (0.4 + 1.2*p7)"
+    stretch: 0.11
+    speed_color: 0.08
+    // A faint hot centre per spark (HDR): keeps the sparks points.
+    core: 0.12
+
+    // Repurposed by the update hook: curl = flutter, gravity = fall,
+    // impulse = launch speed (bass), drag = air drag.
+    // FLUTTER (p5) x1/5..5, FALL (p4) x1/3..3, AIR (p8) the drag x1/4..4,
+    // LIFE (p6) the life 1.2..4.8 s; mid-knob is the stock forge.
+    curl: "(0.35 + 1.4*hat) * pow(5.0, 2.0*p5 - 1.0)"
+    attract: 0.0
+    swirl: 0.0
+    gravity: "11.0 * pow(3.0, 2.0*p4 - 1.0)"
+    impulse: "(8.5 + 6.0*kick + 2.0*loud) * (0.5 + p0)"
+    drag: "0.55 * pow(4.0, 2.0*p8 - 1.0)"
+    max_speed: 30.0
+    life: "2.4 * pow(2.0, 2.0*p6 - 1.0)"
+    bound: 5.0
+
+    update: draw.DrawVjFxSimSwarm {
+        // The forge line: sparks leave a low bar; which part of the bar
+        // depends on the spark's band (lows in the middle, highs wide).
+        spawn_pos: fn(id: float, cyc: float) -> vec3 {
+            let bound = self.u_aux.y
+            let band = fract(id * 0.6180339)
+            let h1 = self.hash1(id * 1.31 + cyc * 17.7)
+            let h2 = self.hash1(id * 2.71 + cyc * 11.3)
+            let side = (h1 - 0.5) * 2.0
+            return vec3(
+                side * bound * (0.12 + 0.55 * band),
+                0.0 - bound * 0.62 + h2 * 0.12,
+                (h2 - 0.5) * 0.8
+            )
+        }
+
+        force: fn(p: vec3, v: vec3, id: float) -> vec3 {
+            let t = self.u_state.y * 0.5
+            let mut acc = vec3(0.0, 0.0 - self.u_par.w, 0.0)
+            acc = acc + self.curl3(p * 1.4, t) * self.u_par.x
+            return acc
+        }
+
+        // Launch: a hashed cone, fanned out by band and position.
+        launch: fn(id: float, cyc: float, p: vec3) -> vec3 {
+            let band = fract(id * 0.6180339)
+            let h1 = self.hash1(id * 5.13 + cyc * 3.7)
+            let h2 = self.hash1(id * 7.91 + cyc * 5.3)
+            let h3 = self.hash1(id * 9.37 + cyc * 1.1)
+            let spread = 0.1 + 0.4 * band
+            let dir = normalize(vec3(
+                (h1 - 0.5) * 2.0 * spread + p.x * 0.06,
+                1.0,
+                (h2 - 0.5) * 2.0 * spread * 0.6
+            ))
+            let sp = self.u_par2.x * (0.55 + 0.6 * h3) * (1.15 - 0.45 * band)
+            return dir * sp
+        }
+
+        pixel: fn() {
+            let uv = self.pos
+            let half = step(0.5, uv.x)
+            let pos_uv = vec2(uv.x - half * 0.5, uv.y)
+            let vel_uv = vec2(pos_uv.x + 0.5, uv.y)
+            let pos = self.tex_prev.sample_nearest(pos_uv, 0.0)
+            let vel = self.tex_prev.sample_nearest(vel_uv, 0.0)
+            let side = self.u_grid.y
+            let col = floor(pos_uv.x * self.u_grid.x)
+            let row = floor(uv.y * side)
+            let id = row * side + col
+            let dt = self.u_state.x
+            let life = self.u_par2.w
+            let mut p = pos.xyz
+            let mut v = vel.xyz
+            let mut age = pos.w
+            let mut cyc = vel.w
+            if cyc < 0.5 {
+                cyc = 1.0
+                p = self.spawn_pos(id, cyc)
+                v = self.launch(id, cyc, p)
+                age = self.hash1(id * 7.7) * life
+            }
+            age = age + dt
+            if age > life {
+                cyc = cyc + 1.0
+                p = self.spawn_pos(id, cyc)
+                v = self.launch(id, cyc, p)
+                age = age - life
+            }
+            let acc = self.force(p, v, id)
+            v = (v + acc * dt) * exp(0.0 - self.u_par2.y * dt)
+            let sp = length(v)
+            if sp > self.u_par2.z {
+                v = v * (self.u_par2.z / sp)
+            }
+            p = p + v * dt
+            // Floor: sparks skitter along it instead of falling through.
+            let floor_y = 0.0 - self.u_aux.y * 0.66
+            if p.y < floor_y {
+                p = vec3(p.x, floor_y, p.z)
+                v = vec3(v.x * 0.6, abs(v.y) * 0.25, v.z * 0.6)
+            }
+            if half < 0.5 {
+                return vec4(p.x, p.y, p.z, age)
+            }
+            return vec4(v.x, v.y, v.z, cyc)
+        }
+    }
+
+    beat_pulse: 0.0
+
+    dials: [
+        {name: "THROW", bind: "p0", default: 0.5},
+        {name: "TRAIL", bind: "p1", default: 0.5},
+        {name: "HEAT", bind: "p2", default: 0.5},
+        {name: "FALL", bind: "p4", default: 0.5},
+        {name: "FLUTTER", bind: "p5", default: 0.5},
+        {name: "LIFE", bind: "p6", default: 0.5},
+        {name: "SIZE", bind: "p7", default: 0.5},
+        {name: "AIR", bind: "p8", default: 0.5}
+    ]
+
+    color_bg: #x040306
+    color_a: #xff4a12
+    color_b: #xffc15a
+    color_c: #x9fd8ff
+
+    cam_dist: 10.5
+    cam_height: 0.6
+    cam_orbit: 0.03
+    glow: "0.5 + p2"
+
+    post: [
+        Feedback{amount: "min(0.55 + (p1-0.5)*0.6, 0.93)" zoom: 1.0 dim: 0.86}
+        Glow{gate: 1 threshold: 0.35 strength: "0.25 * (1.2 * (0.25 + 1.5*p2))" radius: 1}
+    ]
+
+    // THE LOOK. t = age 0..1, attr = (id, speed, rnd, state age secs).
+    shader: draw.DrawVjFxSimSwarmDraw {
+        fx_color: fn(t: float, attr: vec4, normal: vec3, wpos: vec3) -> vec4 {
+            let band = fract(attr.x * 0.6180339)
+            // Which slice of the spectrum this spark listens to: three
+            // classes, kick / snare / hats.
+            let f = mix(0.06, 0.18, band) * step(band, 0.4)
+                + mix(0.35, 0.55, band) * step(0.4, band) * step(band, 0.72)
+                + mix(0.7, 0.9, band) * step(0.72, band)
+            // Its BIRTH moment on the spectrogram ring (5.45 s deep).
+            let ra = clamp(attr.w / 5.45, 0.0, 0.98)
+            let now = self.audio_fft(f, ra)
+            let before = self.audio_fft(f, ra + 0.014)
+            let flux = max(now - before, 0.0)
+            let hit = smoothstep(0.012, 0.07, flux) * (0.7 + 1.5 * now)
+            // Idle law: sparks born right on the free-running beat glow a
+            // little, so silence still breathes.
+            let bpm = max(self.sig.y, 40.0)
+            let bb = self.time_beat.y - attr.w * bpm / 60.0
+            let idle = pow(1.0 - fract(bb), 10.0) * 0.18 * step(band, 0.4)
+            let lit = clamp(hit + idle, 0.0, 1.5)
+            let cool = 1.0 - smoothstep(0.1, 1.0, t)
+            let kick = self.col_a.xyz.mix(self.col_b.xyz, cool * 0.7)
+            let hat = self.col_c.xyz
+            let hue = kick.mix(self.col_b.xyz, step(0.4, band)).mix(hat, step(0.72, band))
+            let white = vec3(1.0, 0.95, 0.85) * pow(cool, 6.0) * 0.8
+            // The forge bed: anything near the floor (fresh launches and
+            // landed sparks skittering) glows a molten orange with the bass.
+            let bed = smoothstep(0.0 - 2.7, 0.0 - 3.3, wpos.y) * (0.06 + 0.35 * self.audio_env.x) * step(band, 0.4)
+            let a = clamp(lit * (1.0 - smoothstep(0.55, 1.0, t)) + bed, 0.0, 1.6)
+            return vec4((hue * (0.6 + 1.2 * cool) + white) * (0.5 + 0.5 * self.fog.y), a)
+        }
+
+        fx_sprite: fn(uv: vec2, tint: vec4) -> vec4 {
+            let d = length(uv - vec2(0.5, 0.5)) * 2.0
+            let core = 1.0 - smoothstep(0.0, 0.35, d)
+            let halo = 1.0 - smoothstep(0.1, 1.0, d)
+            let a = clamp(core + halo * 0.3, 0.0, 1.0) * tint.w
+            return vec4(tint.x * a, tint.y * a, tint.z * a, 0.0)
+        }
+    }
+}

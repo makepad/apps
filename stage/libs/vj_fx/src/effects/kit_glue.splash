@@ -1,0 +1,15 @@
+// The host's side of the kits' kernels (engine_kit.rs evaluates this into
+// mod.vjkit before the kits). A Kernel's `count`, `repeat`, `pre_roll` and
+// `limit` fns run as a one-element kernel through `count_entry`, the fn
+// bound as `kit_count`; `<buffer>_records` is how many records that buffer
+// holds.
+use mod.pod.*
+use mod.math.*
+
+mod.vjkit = {
+    // A kit's `name: Kernel{..}`.
+    Kernel: {}
+    count_entry: fn(i) {
+        kit_n[0] = float(kit_count())
+    }
+}

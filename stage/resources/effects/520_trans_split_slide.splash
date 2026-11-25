@@ -1,0 +1,153 @@
+// Ported from https://github.com/gl-transitions/gl-transitions (transitions/splitSlideInHorizontal.glsl, transitions/splitSlideInOutHorizontal.glsl, transitions/splitSlideOutHorizontal.glsl, transitions/splitSlideInVertical.glsl, transitions/splitSlideInOutVertical.glsl, transitions/splitSlideOutVertical.glsl) by OllyOllyOlly, MIT licence.
+// Original notice, kept as written: "Author: OllyOllyOlly", "License:
+// MIT" (the same two lines head each of the six files).
+//
+// SPLIT SLIDE — the frame splits down the middle and its two halves
+// slide past each other in opposite directions. The six split-slide
+// files are one gesture seen three ways, so they are one document here.
+// MODE (three flat zones across the knob, resting on the first): IN,
+// deck B's two halves slide in over deck A from opposite ends
+// (splitSlideIn*); IN-OUT, both decks slide, deck A's halves pushing out
+// while deck B's follow them in (splitSlideInOut*); OUT, deck A's halves
+// slide away and uncover deck B (splitSlideOut*). AXIS: the left half of
+// the knob splits the frame across the middle so the halves slide
+// sideways (the *Horizontal files, the resting position); the right half
+// splits it down the middle so they slide up and down (the *Vertical
+// files). REVERSE: the right half of the knob turns both slide
+// directions round (the originals' `reverse`, off at rest).
+// After those three: BOUNCE lets the halves wind back a touch, overshoot
+// and settle, a springy slide (0 = the stock's even slide). STAGGER
+// sends one half ahead of the other: toward 1 the second half waits
+// while the first runs, both landing by the end (0 = together). GAP
+// opens a black gap along the split, widest mid-slide (0 = none). EDGE
+// lights a white-hot line on the moving halves' leading edges, gone
+// again at both ends (0 = none).
+//
+// Port notes (the same in every gl-transitions port): GL's uv runs
+// bottom-up and ours top-down, so the hook works on a flipped y and the
+// gl_from / gl_to helpers flip it back when they sample; `progress` is
+// the fader `t`; the from/to textures are deck A and B.
+//
+// The gl-transitions licence, which this port carries with it:
+//
+//   MIT License
+//
+//   Copyright (c) 2017-present gl-transitions contributors
+//
+//   Permission is hereby granted, free of charge, to any person obtaining
+//   a copy of this software and associated documentation files (the
+//   "Software"), to deal in the Software without restriction, including
+//   without limitation the rights to use, copy, modify, merge, publish,
+//   distribute, sublicense, and/or sell copies of the Software, and to
+//   permit persons to whom the Software is furnished to do so, subject to
+//   the following conditions:
+//
+//   The above copyright notice and this permission notice shall be
+//   included in all copies or substantial portions of the Software.
+//
+//   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+//   EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+//   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+//   NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+//   LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+//   OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+//   WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+{
+    name: "Split Slide"
+    engine: "transition"
+    dials: [
+        {name: "MODE", bind: "p0", default: 0.0},
+        {name: "AXIS", bind: "p1", default: 0.0},
+        {name: "REVERSE", bind: "p2", default: 0.0},
+        {name: "BOUNCE", bind: "p4", default: 0.0},
+        {name: "STAGGER", bind: "p5", default: 0.0},
+        {name: "GAP", bind: "p6", default: 0.0},
+        {name: "EDGE", bind: "p7", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        // BOUNCE, STAGGER, GAP and EDGE: the slide again, from terms of
+        // its own, so the stock one in `trans` stays as it is. Each
+        // half's eased fader is exactly 0 at t = 0 and 1 at t = 1, and
+        // the gap and the line fade out there, so both ends stay clean.
+        slide2: fn(uv: vec2, t: float) -> vec4 {
+            let f = vec2(uv.x, 1.0 - uv.y)
+            let mode = min(floor(self.user.x * 3.0), 2.0)
+            let ax = step(0.5, self.user.y)
+            let dir = 1.0 - 2.0 * step(0.5, self.user.z)
+            let run = f.x + (f.y - f.x) * ax
+            let cut = f.y + (f.x - f.y) * ax
+            let half = step(0.5, cut) * 2.0 - 1.0
+            let wait = self.user_b.y * 0.8
+            let first = clamp(t * (1.0 + wait), 0.0, 1.0)
+            let second = 1.0 - clamp((1.0 - t) * (1.0 + wait), 0.0, 1.0)
+            let mut e = second
+            if half > 0.0 {
+                e = first
+            }
+            e = e + self.user_b.x * 3.0 * e * (1.0 - e) * (e - 0.3)
+            let mut col = self.deck_b(uv).xyz
+            let mut rim = 1.0
+            if mode < 0.5 {
+                let na = run + half * (1.0 - e) * dir
+                let nq = vec2(na + (f.x - na) * ax, f.y + (na - f.y) * ax)
+                col = self.deck_a(uv).xyz
+                if inside_open(nq) > 0.5 {
+                    col = self.gl_to(nq).xyz
+                    rim = min(na, 1.0 - na)
+                }
+            } else {
+                let mm = half * dir
+                let fa = run + e * mm
+                let fq = vec2(fa + (f.x - fa) * ax, f.y + (fa - f.y) * ax)
+                if inside_open(fq) > 0.5 {
+                    col = self.gl_from(fq).xyz
+                    rim = min(fa, 1.0 - fa)
+                } else if mode < 1.5 {
+                    let ta = fa - mm
+                    col = self.gl_to(vec2(ta + (f.x - ta) * ax, f.y + (ta - f.y) * ax)).xyz
+                    rim = min(abs(ta), abs(1.0 - ta))
+                }
+            }
+            let env = 4.0 * t * (1.0 - t)
+            let line = (1.0 - smoothstep(0.0, 0.004 + 0.01 * self.user_b.w, rim)) * self.user_b.w * env
+            let lit = col + (vec3(1.0, 1.0, 1.0) - col) * line
+            let shut = 1.0 - step(self.user_b.z * 0.08 * env, abs(cut - 0.5))
+            return vec4(lit * (1.0 - shut), 1.0)
+        }
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            if self.user_b.x + self.user_b.y + self.user_b.z + self.user_b.w > 0.0 {
+                return self.slide2(uv, t)
+            }
+            let p = vec2(uv.x, 1.0 - uv.y)
+            // 0 = in, 1 = in-out, 2 = out.
+            let mode = min(floor(self.user.x * 3.0), 2.0)
+            // ax 0: halves slide along x (split across y); 1: along y.
+            let ax = step(0.5, self.user.y)
+            let r = 1.0 - 2.0 * step(0.5, self.user.z)
+            // `a` is the coordinate the halves slide along, `s` the one
+            // the split cuts; `side` says which half this pixel is in.
+            let a = mix(p.x, p.y, ax)
+            let s = mix(p.y, p.x, ax)
+            let side = step(0.5, s) * 2.0 - 1.0
+            if mode < 0.5 {
+                let na = a + side * (1.0 - t) * r
+                let q = vec2(mix(na, p.x, ax), mix(p.y, na, ax))
+                if inside_open(q) > 0.5 {
+                    return self.gl_to(q)
+                }
+                return self.deck_a(uv)
+            }
+            let mm = side * r
+            let fa = a + t * mm
+            let fq = vec2(mix(fa, p.x, ax), mix(p.y, fa, ax))
+            if inside_open(fq) > 0.5 {
+                return self.gl_from(fq)
+            }
+            if mode < 1.5 {
+                let ta = fa - mm
+                return self.gl_to(vec2(mix(ta, p.x, ax), mix(p.y, ta, ax)))
+            }
+            return self.deck_b(uv)
+        }
+    }
+}

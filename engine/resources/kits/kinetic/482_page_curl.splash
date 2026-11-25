@@ -1,0 +1,167 @@
+// PAGE CURL — a heading in red over small white paragraphs, set flat like a
+// printed page. Each line arrives wound up as a tight scroll on the left
+// margin and unrolls to the right in reading order, the letters standing on
+// the outside of the roll and laying themselves flat as it travels, top
+// line first, every line a little after the one above. The page holds, then
+// peels away line by line from the bottom: each line curls down from its
+// last letter into a spiral (the end of the line at the core, its start on
+// the outside, the inner turns greying and sinking away) that rolls over
+// the margin to the left, lifts off the page and fades; the heading goes
+// last, leaving its grey ghost flat on the page, which waits (the phrase
+// and a new text open on it) while the next heading unrolls over it. CURL
+// FROM picks where the roll comes from: BOTTOM (the roll winds
+// down the face of the page, in its plane), BACK (it winds behind the page,
+// away from the eye, rising over the lines above) or FRONT (it winds out of
+// the page toward the eye, over the reader, its letters showing their
+// backs); for BACK and FRONT the eye sits a little above and to the right
+// so the roll's depth reads.
+// Timing: a phrase of eight beats (the unroll over the first three and a
+// half, the hold to beat five, the peel to the end of the phrase); a new
+// text restarts the unroll from its arrival. The first line of the text is
+// the heading (set larger, never wider than the block); a blank line
+// splits the paragraphs.
+// Dials: CURL (how loose the roll), PACE (how long each line takes to roll),
+// LIFT (how far the roll rises off the page), CURL FROM (BACK below a
+// third, BOTTOM in the middle, FRONT above two thirds).
+
+// Beats into the phrase (or since the text arrived, if that is sooner).
+fn pc_s(time, text_at, bpm, beat) { min(max(time - text_at, 0.0) * bpm / 60.0, wrap(beat, 8.0)) }
+// The roll: a log spiral of outer radius `r` that the line winds into, the
+// part `d` behind the front. (x, y, turn, depth 0..1) from the roll's foot.
+fn pc_roll(d, r) {
+    let b = 0.11
+    let len = r * sqrt(1.0 + b * b) / b
+    let q = clamp(d / len, 0.0, 0.985)
+    let phi = 0.0 - log(1.0 - q) / b
+    let rho = r * (1.0 - q)
+    vec4(rho * sin(phi), rho * cos(phi) - r, phi + atan(b) * step(0.0001, d), 1.0 - exp(0.0 - phi * 0.6))
+}
+Kinetic{
+    name: "Page Curl"
+    text: "Kinetic Type\nKinetic type is the craft of setting written words in motion, so that every message can be read, followed and felt as it travels.\n\nEvery line keeps its own timing: the letters slide, turn and settle on the beat, while spacing, scale and rhythm carry the eye from one thought on to the next one."
+    font: @roboto  weight: 520  axes: {wdth: 112}
+    size: 1.0  depth: 0.0  align: @left  wrap: 20.0  line_gap: 1.1  copies: 2
+    camera: {fov: 30}
+    colors: {bg: #x000000 a: #xffffff b: #x5a5a5a c: #xff0000}
+    dials: {curl: 0.5 pace: 0.5 lift: 0.5 curl_from: 0.5}
+    post: [Glow{threshold: 0.55 strength: 0.35}]
+    glyph: fn(g, o) {
+        let s = pc_s(time, text_at, bpm, beat)
+        let ln = g.line
+        let n = max(g.lines, 1.0)
+        let left = 0.0 - width * 0.5
+        let top = height * 0.5
+        // THE PAGE: the first line is the heading, set larger (no wider
+        // than the block) with air under it; the block re-centred.
+        let head = 1.0 - step(0.5, ln)
+        let lw = max(2.0 * (g.line_c.x - left), size)
+        let hs0 = min(1.6, max(width, size * 4.0) / lw)
+        let hs = mix(1.0, hs0, head)
+        let drop = (hs0 - 1.0) * size * 1.15 + size * 0.95
+        let ref_y = mix(g.line_c.y - drop, top - (top - g.line_c.y) * hs0, head) + drop * 0.5
+        let x = left + (g.rest.x - left) * hs
+        let dy = (g.rest.y - g.line_c.y) * hs
+        let lend = left + lw * hs
+        // THE ROLL: radius from CURL, a touch bigger for the heading.
+        let r = size * (1.0 + 1.6 * knob(curl)) * mix(1.0, 1.25, head)
+        let pace = 0.6 + 0.8 * knob(pace)
+        // IN: top line first, each unrolling left to right on an ease-out.
+        let din = 1.1 * pace
+        let sti = min(0.32, max(3.4 - din, 0.4) / max(n - 1.0, 1.0))
+        let ui = clamp((s - ln * sti) / din, 0.0, 1.0)
+        let ei = 1.0 - pow(1.0 - ui, 3.0)
+        // OUT: top line first, each curling from its end and rolling left.
+        let dout = 1.0 * pace
+        let sto = min(0.3, max(3.0 - dout, 0.3) / max(n - 1.0, 1.0))
+        let uo = clamp((s - 4.95 - (n - 1.0 - ln) * sto) / dout, 0.0, 1.0)
+        let eo = uo * uo * (1.6 - 0.6 * uo)
+        // The front of the roll: in, from a hair left of the margin to past
+        // the line's end; out, from the end back over the margin and on.
+        let span = lend - left
+        let fin = left - size * 0.6 + ei * (span + size * 1.2)
+        let fout = lend + size * 0.4 - eo * (span + size * 0.4 + r * 2.2)
+        let front = if uo > 0.0 { fout } else { fin }
+        let d = max(x - front, 0.0)
+        let past = clamp((left - front) / (r * 2.0), 0.0, 1.0) * step(0.0001, uo)
+        let w = pc_roll(d, r)
+        // CURL FROM picks the plane the roll winds in: BACK (away from the
+        // eye), BOTTOM (down the page) or FRONT (toward the eye, over the
+        // reader). The roll's `down` is u = (0, cos a, sin a); it turns
+        // about n = (0, -sin a, cos a).
+        let cf = clamp(curl_from, 0.0, 1.0)
+        let a = PI * 0.5 * (1.0 - step(0.333, cf) - step(0.667, cf))
+        let cu = cos(a)
+        let su = sin(a)
+        // The letter on the roll: its foot point turned with it, its own
+        // height above the line's reference turned too (the letter's up
+        // turned about n).
+        let ca = cos(w.z)
+        let sa = sin(w.z)
+        let sink = w.y - past * past * r * 0.5
+        let lz = knob(lift) * size * 3.0 * w.w
+        let px = min(x, front) + w.x + cu * sa * dy
+        let py = ref_y + cu * sink + (ca + su * su * (1.0 - ca)) * dy + max(su, 0.0) * lz
+        let pz = g.rest.z + su * sink - su * cu * (1.0 - ca) * dy + (cu + max(0.0 - su, 0.0)) * lz
+        o.pos = vec3(px, py, pz)
+        o.rot = qaxis(vec3(0.0, 0.0 - su, cu), 0.0 - w.z)
+        // Fade: the inner turns sink away; the roll arrives and leaves in a
+        // fade.
+        let inner = 1.0 - smoothstep(PI * 0.9, PI * 3.2, w.z)
+        let arrive = smoothstep(0.0, 0.18, ui)
+        let leave = 1.0 - smoothstep(0.05, 0.95, past)
+        let f = inner * arrive * leave
+        let sc = hs * step(0.004, f)
+        o.scale = vec3(sc, sc, sc)
+        o.attr = vec4(f, head, w.w, 0.0)
+        if g.copy > 0.5 {
+            // THE WAIT (the second copy): the heading's grey ghost, flat at
+            // its place on the page a hair under it, shown wherever its
+            // letter is away (still to unroll, or curled off): it stays
+            // when the heading peels away last, the phrase and a new text
+            // open on it, and the heading unrolls over it.
+            let ga = head * step(0.0001, d)
+            o.pos = vec3(x, ref_y + dy, g.rest.z - 0.01 * size)
+            o.rot = vec4(0.0, 0.0, 0.0, 1.0)
+            o.scale = vec3(hs * ga, hs * ga, hs * ga)
+            o.attr = vec4(1.0, head, 0.0, ga)
+        }
+    }
+    camera_fn: fn(c) {
+        // Room for the heading and the rolls over the block.
+        let k = 1.2
+        // BACK and FRONT: the eye a little above and to the right, so the
+        // roll's depth reads (behind the page, or out over the reader).
+        let cf = clamp(curl_from, 0.0, 1.0)
+        let side = abs(1.0 - step(0.333, cf) - step(0.667, cf))
+        let p = 0.42 * side
+        let q = 0.22 * side
+        let v = (c.eye - c.target) * k
+        let y1 = v.y * cos(p) + v.z * sin(p)
+        let z1 = v.z * cos(p) - v.y * sin(p)
+        let x2 = v.x * cos(q) + z1 * sin(q)
+        let z2 = z1 * cos(q) - v.x * sin(q)
+        c.eye = c.target + vec3(x2, y1, z2)
+    }
+    look: fn() -> vec4 {
+        // The heading's ghost: a flat grey.
+        if self.attr.w > 0.5 {
+            return vec4(self.col_b.xyz * 1.25, 1.0)
+        }
+        let f = clamp(self.attr.x, 0.0, 1.0)
+        let head = step(0.5, self.attr.y)
+        // A letter rolled up greys and dims as it turns away (the heading
+        // keeps its red, darker).
+        let roll = clamp(self.attr.z, 0.0, 1.0)
+        let ink = self.col_a.xyz.mix(self.col_b.xyz, roll * 0.55).mix(self.col_c.xyz * (1.0 - 0.35 * roll), head)
+        let lit = 1.25
+        return vec4(ink * f * lit, 1.0)
+    }
+    backdrop: fn() -> vec4 {
+        let uv = self.pos
+        let aspect = self.k_view.x / max(self.k_view.y, 1.0)
+        let q = vec2((uv.x - 0.5) * aspect, uv.y - 0.55)
+        let pool = exp(0.0 - dot(q, q) * 1.2)
+        let g = 0.018 + 0.03 * pool
+        return vec4(g, g, g * 1.05, 1.0)
+    }
+}

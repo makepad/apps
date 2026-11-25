@@ -1,0 +1,24 @@
+// TILTING SHEET — the console's TEXT repeated row under row into a sheet of
+// letters, and a travelling wave rolling diagonally across the sheet: it
+// lifts every letter toward the camera, slides it sideways and up, rolls
+// it, and turns it so it lies on the swell like a tile on a wave. Each row
+// takes the next colour of the palette, crests light up, and every column
+// is lifted a little further by its own band of the spectrum.
+//
+// Drawn by the kinetic kit `323_letter_field` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "Tilting Sheet"
+    engine: "kinetic"
+    kit: "323_letter_field"
+    category: "generative"
+    seed: 43
+    text_source: "input"
+    text: "PAPER SEA"
+    case: "upper"
+    color_bg: #x0a0908
+    color_a: #xf2e6c9
+    color_b: #xe8433a
+    color_c: #x2fb5a8
+}

@@ -1,0 +1,168 @@
+// SPECTRAL WATERFALL — four seconds of sound as a mountain range seen in
+// perspective, drawn the way a plotter would: ruled spectrum lines, one
+// per 85 ms, each hiding the lines behind it (true hidden-line removal,
+// in depth). Frequency runs left to right,
+// time recedes to the horizon. The live line is a white-hot edge right
+// in front; each line cools from ember to violet as it travels back, so
+// a kick is a ridge you watch roll away, a held chord a long wall, a
+// hi-hat a row of needles far to the right.
+//
+// Pattern taught: HIDDEN LINES IN ONE PIXEL PASS. March the rows FRONT
+// TO BACK; the first row whose silhouette is above this pixel owns it:
+// near its crest it draws the line, below it it paints the dark body
+// that hides everything further back. And: rows are ANCHORED TO THE
+// RING CURSOR (every 4th spectrogram row), so as the ring advances the
+// lines glide smoothly toward the horizon instead of re-sampling in
+// place, and a paused player is a perfectly still picture.
+//
+// Dials: HEIGHT the ridges' height, TILT lowers or raises the horizon,
+// EMBER how white-hot the crests burn, LIGHT dims or lifts the whole
+// range, LINE thins or thickens the ruled lines, WIDTH narrows or widens
+// the range across the frame, SPILL lets the glow catch more of the lines
+// (it rests at 0, the stock glow).
+{
+    name: "Spectral Waterfall"
+    engine: "screen"
+    category: "generative"
+    seed: 61
+
+    beat_pulse: 0.6
+    // LIGHT (p4): the scene's light gain, 0.4..1.6.
+    glow: "1.0 + 1.2*(p4 - 0.5)"
+
+    dials: [
+        {name: "HEIGHT", bind: "p0", default: 0.5},
+        {name: "TILT", bind: "p1", default: 0.5},
+        {name: "EMBER", bind: "p2", default: 0.5},
+        {name: "LIGHT", bind: "p4", default: 0.5},
+        {name: "LINE", bind: "p5", default: 0.5},
+        {name: "WIDTH", bind: "p6", default: 0.5},
+        {name: "SPILL", bind: "p7", default: 0.0}
+    ]
+
+    color_bg: #x05040b
+    color_a: #xff8a3a
+    color_b: #x6a3cff
+    color_c: #xfff4e2
+
+    post: [
+        // SPILL (p7, resting at 0): the glow's threshold, 0.45 down to 0.1.
+        Glow{gate: 1 threshold: "0.45 - 0.35*p7" strength: "0.25 * (0.75 + 0.8*clamp((bass-0.42)*4.0, 0.0, 1.0))" radius: 1}
+    ]
+
+    shader: draw.DrawVjFxScreen {
+        // KICK: spectral flux in the low end (level now vs ~65 ms before),
+        // held with a short decay over the last ~130 ms of history. It
+        // follows the real drum, not the tempo clock: no kick, no flash.
+        kick_hit: fn() -> float {
+            // Shared onset detector (audio_tex.rs THE HIT SIGNALS).
+            return self.audio_hit.x
+        }
+
+        // Level at frequency f of ring row m (hops back), linearly
+        // interpolated across bins so a line is a curve, not a staircase.
+        lvl: fn(f: float, m: float) -> vec2 {
+            let age = m / 255.0
+            // Smoothing width in bins: wide in the bass, where one FFT bin
+            // spans many log bins (plateaus), narrow in the treble.
+            let w = mix(18.0, 0.8, clamp(f * 2.4, 0.0, 1.0))
+            let x1 = clamp(clamp(f, 0.0, 1.0) * 255.0 - w, 0.0, 254.0)
+            let i1 = floor(x1)
+            let v1 = mix(self.audio_fft(i1 / 255.0, age), self.audio_fft((i1 + 1.0) / 255.0, age), x1 - i1)
+            let x2 = clamp(clamp(f, 0.0, 1.0) * 255.0 + w, 0.0, 254.0)
+            let i2 = floor(x2)
+            let v2 = mix(self.audio_fft(i2 / 255.0, age), self.audio_fft((i2 + 1.0) / 255.0, age), x2 - i2)
+            let v = (v1 + v2) * 0.5
+            let tilt = 0.8 + 0.9 * f
+            // Idle swell: a slow long wave, so silence is still a landscape.
+            let idle = 0.05 + 0.04 * sin(f * 9.0 + m * 0.11 - self.time_beat.x * 0.7)
+            // .y = the slope dh/df from the same two reads (for the line
+            // width on steep flanks), free.
+            let dv = (v2 - v1) / (2.0 * w / 255.0) * tilt
+            let lv = max((v * tilt - 0.18) * 1.4, idle)
+            return vec2(lv, dv * step(idle, v * tilt))
+        }
+
+        fx_color: fn(uv: vec2, content: vec4, cmix: float) -> vec4 {
+            let pw = abs(dFdx(uv.x))
+            let pix = abs(dFdy(uv.y))
+            let aspect = pix / max(pw, 0.000001)
+            // WIDTH (p6): the range's width, 0.67..2 times.
+            let sx = (uv.x - 0.5) * aspect * (1.5 - self.user_b.z)
+            let y = uv.y
+
+            let amp = 0.35 + 1.1 * clamp(self.user.x, 0.0, 1.0)
+            let tiltk = clamp(self.user.y, 0.0, 1.0)
+            let ember = clamp(self.user.z, 0.0, 1.0)
+            let kick = self.kick_hit()
+            let bass = clamp((self.audio_env.x - 0.42) * 4.0, 0.0, 1.0)
+
+            let hor = 0.14 + 0.16 * tiltk
+            let focal = 0.62
+            let W = 2.1
+            let D = 2.6
+            let S = 4.0
+            // Hops since the newest anchored row: 0..S-1, the scroll phase.
+            let lead = modf(self.audio_dim.z, S)
+
+            // Sky: dark, a low lamp on the horizon swelling with the bass.
+            let mut rgb = self.col_bg.xyz
+            let hd = length(vec2(sx * 0.6, (y - hor) * 2.2))
+            rgb = rgb + self.col_b.xyz * (exp(0.0 - hd * 3.2) * (0.10 + 0.30 * bass))
+            rgb = rgb + self.col_a.xyz * (exp(0.0 - abs(y - hor) * 60.0) * 0.05)
+
+            let lw = pix * 1.7
+            // LINE (p5): the line profile's falloff, 1.75 (thin) down to
+            // 0.25 (twice as thick), and how far above its crest a line reaches.
+            let lk = 1.75 - 1.5 * self.user_b.y
+            let reach = 2.5 + 5.0 * max(self.user_b.y - 0.5, 0.0)
+            let mut k = 0.0
+            loop {
+                if k > 47.5 {
+                    break
+                }
+                // Row k: ring row m hops back; row 0 is always NOW.
+                let mut m = 0.0
+                if k > 0.5 {
+                    m = lead + (k - 1.0) * S + S
+                }
+                let z = 1.0 + (m / (47.0 * S + S)) * D
+                let f = sx * z / (focal * W) + 0.5
+                let yb = hor + (0.93 - hor) / z
+                if f > 0.0 && f < 1.0 {
+                    let hv = self.lvl(f, m)
+                    let h = hv.x
+                    let yt = yb - pow(h, 1.5) * amp * 0.62 / z
+                    // Screen slope of this crest: the line keeps its width on
+                    // steep flanks (distance to the curve, not straight down).
+                    let slope = 1.5 * sqrt(h) * hv.y * amp * 0.62 / z * (z / (focal * W))
+                    let wl = lw * min(sqrt(1.0 + slope * slope), 2.5)
+                    if y > yt - wl * reach {
+                        let age = m / (47.0 * S + S)
+                        let e = exp(0.0 - pow((y - yt) / wl, 2.0) * lk)
+                        // Line colour: live line cream-white, then ember,
+                        // then violet toward the horizon; crests hotter.
+                        let hot = smoothstep(0.25, 0.75, h)
+                        let cool = self.col_a.xyz.mix(self.col_b.xyz, smoothstep(0.05, 0.75, age))
+                        let mut lc = cool.mix(self.col_c.xyz, hot * (0.4 + 0.5 * ember) * (1.0 - age))
+                        let fade = 0.18 + 0.82 * pow(1.0 - age, 1.1)
+                        let mut li = (0.7 + 1.1 * h) * fade
+                        if k < 0.5 {
+                            lc = self.col_c.xyz
+                            li = 0.9 + 0.8 * kick * bass + 0.4 * h
+                        }
+                        // The body below the crest: near-black, faintly
+                        // tinted by its own line so the range has mass.
+                        let body = step(yt, y) * (1.0 - e)
+                        let bodyc = self.col_bg.xyz + lc * (0.018 * fade)
+                            * (1.0 - clamp((y - yt) * z * 6.0, 0.0, 1.0))
+                        rgb = rgb * (1.0 - step(yt, y)) + bodyc * body + lc * (e * li)
+                        break
+                    }
+                }
+                k = k + 1.0
+            }
+            return vec4(rgb * self.fog.y, 1.0)
+        }
+    }
+}

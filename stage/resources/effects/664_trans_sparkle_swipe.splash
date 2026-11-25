@@ -1,0 +1,218 @@
+// SPARKLE SWIPE: a splash of white bursts out on the old picture and
+// swells into a huge tilted drop, throwing off a curl of white, and
+// floods the frame; the next picture closes in from both sides like a
+// wiper, leaving a band of white that swings over to lie corner to
+// corner, thin slivers of white beside it; the band pinches thin in the
+// middle with a hook curling off its foot, breaks into a dotted line of
+// pointed dashes and is gone.
+// ANGLE turns all of it, FLIP mirrors it. BAND holds the full white for
+// longer, up to 0.4 of the throw; 0 plays it at the drawn pace.
+//
+// The white is the palette's colour A.
+//
+// PUSH pushes in on deck A as the fader runs (0 = it stays put; 1 = it
+// grows by half). SETTLE brings deck B in zoomed and settles it to its own
+// size by the end (0 = it comes in at its size; 1 = from 1.7 times). DIM
+// darkens deck A as the fader runs, to nearly black by the end (0 = it
+// keeps its light). The two on deck A are nothing at the A end of the
+// fader and the one on deck B is nothing at the B end, so both end frames
+// stay as they are.
+//
+// Pattern taught: a band on a moving axis. After the flash the white is
+// one band: a pixel is measured along (u) and across (v) an axis whose
+// middle point, angle and bend run through keys, and is white within a
+// half width that runs through keys too and varies along the band (wider
+// at the foot, then a waist). The band breaks into dashes by cutting u
+// into cells, each a pointed lens of its own length that shrinks; while
+// the lenses are longer than their cells they overlap into an unbroken
+// band with soft pinches. The splash is a drop drawn from a body, a
+// thumb, bumps and notches, which morphs into a huge ellipse less another
+// ellipse along the top.
+{
+    name: "Sparkle Swipe"
+    engine: "transition"
+    color_a: #xffffff
+    dials: [
+        {name: "ANGLE", bind: "p0", default: 0.0},
+        {name: "FLIP", bind: "p1", default: 0.0},
+        {name: "BAND", bind: "p2", default: 0.0},
+        {name: "PUSH", bind: "p4", default: 0.0},
+        {name: "SETTLE", bind: "p5", default: 0.0},
+        {name: "DIM", bind: "p6", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        // PUSH and DIM: deck A read again from terms of their own, only
+        // while one of them is off its rest and the fader is between the
+        // ends, so the stock read below stands as it is and both end
+        // frames are the stock's.
+        deck_a: fn(uv: vec2) -> vec4 {
+            let ft = clamp(self.user.w, 0.0, 1.0)
+            if (self.user_b.x + self.user_b.z) * ft * (1.0 - ft) > 0.0 {
+                let w = (uv - vec2(0.5, 0.5)) / (1.0 + 0.5 * self.user_b.x * ft) + vec2(0.5, 0.5)
+                let s = self.tex0.sample(min(max(w, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+                return vec4(s.xyz * (1.0 - 0.85 * self.user_b.z * ft), s.w)
+            }
+            return self.tex0.sample(min(max(uv, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+        }
+        // SETTLE: deck B read the same way.
+        deck_b: fn(uv: vec2) -> vec4 {
+            let ft = clamp(self.user.w, 0.0, 1.0)
+            if self.user_b.y * ft * (1.0 - ft) > 0.0 {
+                let w = (uv - vec2(0.5, 0.5)) / (1.0 + 0.7 * self.user_b.y * (1.0 - ft) * (1.0 - ft)) + vec2(0.5, 0.5)
+                return self.tex1.sample(min(max(w, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+            }
+            return self.tex1.sample(min(max(uv, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+        }
+        rp: fn(f: float, a: float, b: float) -> float {
+            return clamp((f - a) / (b - a), 0.0, 1.0)
+        }
+        smin: fn(a: float, b: float, k: float) -> float {
+            let h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0)
+            return mix(b, a, h) - k * h * (1.0 - h)
+        }
+        // Distance to an ellipse with semi-axes ab (q in its own axes).
+        oval: fn(q: vec2, ab: vec2) -> float {
+            let e = max(ab, vec2(0.0001, 0.0001))
+            let k = length(q / e)
+            let g = length(q / (e * e))
+            return (k - 1.0) * k / max(g, 0.0001)
+        }
+        turn: fn(p: vec2, a: float) -> vec2 {
+            return vec2(p.x * cos(a) + p.y * sin(a), p.y * cos(a) - p.x * sin(a))
+        }
+        // A band of half width w along the arc of radius R round c from
+        // angle a0 to a1 (radians, y down), tapering to points at both ends.
+        arc: fn(p: vec2, c: vec2, R: float, a0: float, a1: float, w: float) -> float {
+            let d = p - c
+            let am = 0.5 * (a0 + a1)
+            let ah = 0.5 * abs(a1 - a0)
+            let r = self.turn(d, am)
+            let phi = atan2(r.y, r.x + 0.000001)
+            let s = clamp(abs(phi) / max(ah, 0.0001), 0.0, 1.0)
+            let band = abs(length(d) - R) - w * pow(max(1.0 - s * s, 0.0), 0.45)
+            let end = length(vec2(r.x - R * cos(ah), abs(r.y) - R * sin(ah)))
+            return mix(end, band, step(abs(phi), ah))
+        }
+        // A pointed lens along u: centre m, half length l, half width w.
+        // A point of the drawing moved, if ANGLE has turned it out of the
+        // frame, back inside it by a margin m (e: the frame's half
+        // extents, a: the turn).
+        keep: fn(c: vec2, a: float, e: vec2, m: float) -> vec2 {
+            let s = self.turn(c, 0.0 - a)
+            return self.turn(clamp(s, m - e, e - m), a)
+        }
+        lens: fn(u: float, v: float, m: float, l: float, w: float) -> float {
+            let k = clamp((u - m) / max(l, 0.0001), -1.0, 1.0)
+            let hw = w * sqrt(max(1.0 - k * k, 0.0))
+            return max(abs(v) - hw, abs(u - m) - l) + (1.0 - step(0.0001, l * w)) * 5.0
+        }
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            let asp = self.aspect()
+            let px = max(abs(dFdy(uv.y)), 0.00001)
+            let ux = mix(uv.x, 1.0 - uv.x, step(0.5, self.user.y))
+            let hs = 0.5 * sqrt(asp * asp + 1.0) / 1.0198
+            let A = self.user.x * 6.2831853
+            let q = self.turn(vec2((ux - 0.5) * asp, uv.y - 0.5) / hs, A)
+            let fx = vec2(0.5 * asp, 0.5) / hs
+            let pq = px / hs
+            // The drawn frames: the last, and the full white BAND holds
+            // (the pictures swap under it).
+            let fe = 28.0
+            let fb = 11.5
+            let band = clamp(self.user.z, 0.0, 1.0) * 0.4
+            let ta = fb / fe * (1.0 - band)
+            let f = min(t / ta, 1.0) * fb + clamp((t - ta - band) / (1.0 - ta - band), 0.0, 1.0) * (fe - fb)
+            let mut dw = 9.0
+            if f > 5.5 && f < 12.0 {
+                // THE SPLASH: a ragged drop on the old picture, held for
+                // two frames, then a huge tilted ellipse that floods the frame.
+                let k1 = self.rp(f, 8.4, 9.0)
+                let k2 = self.rp(f, 10.2, 11.0)
+                let b0 = self.keep(vec2(-0.5, -0.06), A, fx, 0.22)
+                // The drop: a leaning body with a square shoulder and a round
+                // foot, smooth on the right; on the left a thumb, a knuckle,
+                // little bumps with sharp notches between, and a dot thrown
+                // off above.
+                let sd = max(self.rp(f, 6.4, 7.0), 0.001)
+                let e = (q - b0) / sd
+                let mut dm = self.oval(self.turn(e - vec2(0.07, 0.02), 0.25), vec2(0.15, 0.27))
+                let rs = clamp((e.y + 0.22) / 0.3, 0.0, 1.0)
+                dm = self.smin(dm, length(e - vec2(0.155 - 0.01 * rs, -0.22 + 0.3 * rs)) - 0.055, 0.04)
+                dm = self.smin(dm, length(e - vec2(0.03, 0.2)) - 0.1, 0.05)
+                dm = self.smin(dm, length(e - vec2(0.09, 0.16)) - 0.09, 0.04)
+                dm = self.smin(dm, length(e - vec2(0.12, -0.25)) - 0.035, 0.03)
+                dm = self.smin(dm, length(e - vec2(0.135, 0.17)) - 0.045, 0.03)
+                dm = self.smin(dm, length(e - vec2(-0.03, -0.1)) - 0.035, 0.01)
+                dm = min(dm, self.oval(self.turn(e - vec2(-0.1, -0.005), 0.5), vec2(0.04, 0.078)))
+                dm = min(dm, length(e - vec2(-0.08, 0.09)) - 0.03)
+                dm = min(dm, length(e - vec2(-0.085, 0.15)) - 0.026)
+                dm = min(dm, length(e - vec2(-0.07, 0.21)) - 0.024)
+                dm = min(dm, self.oval(self.turn(e - vec2(-0.08, -0.16), -0.4), vec2(0.022, 0.014)))
+                dm = dm * sd + (1.0 - step(0.002, sd)) * 5.0
+                // The flood: a huge tilted ellipse of white, less a tilted
+                // ellipse of the old picture along the top that then
+                // shrinks away upward.
+                let dwh = self.oval(self.turn(q - b0 - vec2(0.5, -0.12), 0.616), vec2(2.0, 0.9) + vec2(2.0, 2.0) * k2)
+                let dbk = self.oval(self.turn(q - b0 - vec2(0.57, -0.79 - 0.4 * k2), 0.3), vec2(1.33, 0.73) * (1.0 - k2)) + step(0.999, k2) * 5.0
+                let de = max(dwh, 0.0 - dbk)
+                let mut d = mix(dm, de, k1)
+                // A curl of white thrown off in the corner it has not yet
+                // reached.
+                let cr = self.rp(f, 8.4, 9.0) * (1.0 - self.rp(f, 10.2, 10.9))
+                let rc = self.keep(vec2(0.1, -0.37), A, fx, 0.25)
+                let rq = (q - rc) / vec2(1.0, 0.5)
+                let ring = self.arc(rq + rc, rc, 0.26, 2.2, 6.9, 0.055 * cr) * 0.5
+                d = min(d, ring + (1.0 - step(0.001, cr)) * 5.0)
+                dw = min(dw, d)
+            }
+            if f >= 12.0 {
+                // THE BAND: the next picture closes in from both sides; the
+                // band swings over, thins, pinches and breaks into dashes.
+                let g = f
+                let c = vec2(-0.3, 0.0) + vec2(0.32, 0.0) * self.rp(g, 13.0, 15.0) + vec2(0.15, 0.0) * self.rp(g, 15.0, 19.0)
+                let ang = -1.98 + 1.0 * self.rp(g, 13.0, 15.0) + 0.06 * self.rp(g, 17.0, 21.0)
+                let W = 2.0 - 1.82 * self.rp(g, 12.0, 13.0) - 0.04 * self.rp(g, 13.0, 15.0) - 0.08 * self.rp(g, 15.0, 17.0) - 0.015 * self.rp(g, 17.0, 19.0) - 0.03 * self.rp(g, 19.0, 21.0) - 0.006 * self.rp(g, 21.0, 25.0) - 0.004 * self.rp(g, 25.0, 27.0)
+                let dv = vec2(cos(ang), sin(ang))
+                let o = q - c
+                let u = dot(o, dv)
+                // Nearly straight, a hint of an S.
+                let v = dv.x * o.y - dv.y * o.x
+                // Wider at the foot, then pinched to a waist in the middle.
+                let wf = mix(1.0 - 0.45 * u, 0.3 + 2.6 * u * u, self.rp(g, 15.0, 18.0))
+                // Dashes: cells along the band, each a lens that shortens.
+                let cl = 0.17
+                let i0 = floor(u / cl)
+                let mut db = 9.0
+                for k in 0..3 {
+                    let i = i0 + float(k) - 1.0
+                    let h = hash22(vec2(i * 1.91 + 3.0, 7.7))
+                    let m = (i + 0.5 + 0.3 * (h.x - 0.5)) * cl
+                    let l = cl * (2.0 - (1.65 - 0.5 * h.y) * self.rp(g, 18.0, 20.5) - 0.1 * self.rp(g, 22.0, 27.0)) * step(h.y, 1.0 - 0.45 * self.rp(g, 21.0, 25.0))
+                    let wl = W * 1.2 * max(wf, 0.2) * mix(1.0, 0.8 + 0.4 * h.x, self.rp(g, 18.0, 21.0))
+                    db = min(db, self.lens(u, v, m, l, wl))
+                }
+                // Thin slivers of white beside it.
+                let sl = 1.0 - self.rp(g, 16.0, 18.0)
+                db = min(db, self.lens(u, v + W * 1.9 + 0.04, 0.1 + 0.1 * self.rp(g, 13.0, 15.0), 0.28 * sl, 0.013 * sl))
+                db = min(db, self.lens(u, v + W * 1.35 + 0.02, -0.25, 0.12 * sl, 0.009 * sl))
+                db = min(db, self.lens(u, v - W * 1.6 - 0.03, 0.3 - 0.4 * self.rp(g, 13.0, 15.0), 0.22 * sl, 0.012 * sl))
+                // The hook curling off its foot.
+                let hk = self.rp(g, 16.0, 17.0) * (1.0 - self.rp(g, 19.5, 20.8))
+                let a0 = -1.6 + 1.95 * self.rp(g, 17.0, 19.0)
+                let foot = c + dv * (-0.5) + vec2(0.0 - dv.y, dv.x) * 0.02
+                let hr = 0.04 + 0.13 * self.rp(g, 17.0, 19.0)
+                db = min(db, self.arc(q, foot + vec2(0.5, -0.86) * hr, hr, a0, 2.1, 0.022 * hk) + (1.0 - step(0.001, hk)) * 5.0)
+                dw = db
+            }
+            // Exact ends: nothing at 0, all deck B at 1.
+            let g0 = (1.0 - min(t * 40.0, 1.0)) * 0.3
+            let g1 = max(t * 40.0 - 39.0, 0.0) * 4.0
+            let ds = dw + g0 + g1
+            let gr = clamp(length(vec2(dFdx(ds), dFdy(ds))), pq * 0.5, pq * 3.0)
+            let sm = clamp(0.5 - ds / (gr * 1.2), 0.0, 1.0)
+            let mut c = self.deck_a(uv).xyz.mix(self.deck_b(uv).xyz, step(fb, f))
+            c = c.mix(self.col_a.xyz, sm)
+            return vec4(c, 1.0)
+        }
+    }
+}

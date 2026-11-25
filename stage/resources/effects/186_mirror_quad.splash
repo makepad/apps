@@ -1,0 +1,56 @@
+// MIRROR QUAD — the frame folds across BOTH axes at once, four mirrored
+// quadrants of one source; SHIFT recentres the fold, SCALE zooms first.
+//
+// DIALS: SCALE zooms the source before the fold. SHIFT recentres the
+// fold along the diagonal. SPIN sets how fast the source turns under
+// the fold. ANGLE turns it by a fixed amount on top: as is at the
+// centre, an eighth of a turn either way toward the ends. ROAM sets the
+// fold's centre wandering over the source: pinned at 0. PUMP kicks the
+// zoom on every beat and lets it settle before the next: still at 0.
+{
+    name: "Mirror Quad"
+    engine: "screen"
+    category: "transform"
+    input0: "test"
+
+    dials: [
+        {name: "SCALE", bind: "p0", default: 0.5},
+        {name: "SHIFT", bind: "p1", default: 0.5},
+        {name: "SPIN", bind: "p2", default: 0.5},
+        {name: "ANGLE", bind: "p4", default: 0.5},
+        {name: "ROAM", bind: "p5", default: 0.0},
+        {name: "PUMP", bind: "p6", default: 0.0}
+    ]
+
+    post: [
+        Glow{gate: 1 threshold: 0.6 strength: 0.2625 radius: 0.5}
+    ]
+
+    shader: draw.DrawVjFxScreen {
+        fx_color: fn(uv: vec2, content: vec4, cmix: float) -> vec4 {
+            let t = self.time_beat.x
+            // ANGLE: the frame turns about its centre before the fold; under a
+            // ten-thousandth of a radian it is no turn at all.
+            let fa = (self.user_b.x - 0.5) * 1.5707963
+            let d0 = uv - vec2(0.5, 0.5)
+            let turn = vec2(d0.x * cos(fa) - d0.y * sin(fa), d0.x * sin(fa) + d0.y * cos(fa)) - d0
+            let u = uv + turn * step(0.0001, abs(fa))
+            let ang = t * 0.05 * (0.2 + 1.6 * self.user.z)
+            let cs = cos(ang)
+            let sn = sin(ang)
+            let scale = 0.2 + 1.6 * self.user.x
+            let c0 = u - vec2(0.5, 0.5)
+            let c1 = vec2(c0.x * cs - c0.y * sn, c0.x * sn + c0.y * cs) / scale
+            // PUMP: the zoom kicks on the beat and settles across it.
+            let c1p = c1 / (1.0 + self.user_b.z * 0.6 * (1.0 - self.time_beat.z))
+            let sh = (self.user.y - 0.5) * 0.6
+            // ROAM: the fold's centre rides a slow loop, pinned at 0.
+            let roam = vec2(sin(t * 0.7), cos(t * 0.53)) * (self.user_b.y * 0.3)
+            let c2 = c1p + vec2(sh, sh) + roam
+            let f = vec2(abs(c2.x), abs(c2.y))
+            let w = f + vec2(0.5, 0.5)
+            let tex = self.tex0.sample(clamp(w, vec2(0.0, 0.0), vec2(1.0, 1.0)))
+            return vec4(tex.xyz, 1.0)
+        }
+    }
+}

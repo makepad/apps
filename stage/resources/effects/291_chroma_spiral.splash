@@ -1,0 +1,190 @@
+// CHROMA SPIRAL — the spectrum wound so that MUSIC lines up. One turn
+// of the spiral is one octave and the angle is the pitch class: every C
+// sits on the same spoke at the top, every G a fifth round, and so on.
+// A single note lights a string of beads straight out along its spoke
+// (the fundamental and its octave harmonics); a chord lights three
+// spokes; a key change visibly rotates where the light lives. Around the
+// outside, the CHORD WHEEL sums every octave into twelve lamps, so the
+// harmony of the moment reads at a glance, like a tuner that shows the
+// whole chord. The kick breathes in the core.
+//
+// Mapping (exact): the analyser's log axis runs 30 Hz..16 kHz, so a bin
+// at f sits log2(30/16.352) + 9.059 f octaves above C0. That number's
+// integer part is the TURN (radius), its fraction the ANGLE.
+//
+// Pattern taught: NEAREST-ARM LOOKUP ON A SPIRAL. From a pixel's radius
+// and angle, the spiral arm below it is found in closed form (round the
+// radial octave coordinate to the angle's phase), then everything else is
+// ordinary: distance to the arm, read the level there, glow.
+//
+// Dials: GAIN the level the spiral reads, BLOOM the glow's strength, WHEEL
+// the chord wheel's lamps, LIGHT lifts the whole picture (or dims it a
+// touch), SIZE shrinks or grows the whole spiral and its wheel, CORE the
+// kick lamp at the centre, SPOKES the faint guide spokes.
+{
+    name: "Chroma Spiral"
+    engine: "screen"
+    category: "generative"
+    seed: 83
+
+    beat_pulse: 0.7
+    // LIGHT (p4): the scene's light gain, 0.75..1.6 (a dark picture: it
+    // dims only a little).
+    glow: "1.0 + 1.2*max(p4 - 0.5, 0.0) - 0.5*max(0.5 - p4, 0.0)"
+
+    dials: [
+        {name: "GAIN", bind: "p0", default: 0.5},
+        {name: "BLOOM", bind: "p1", default: 0.5},
+        {name: "WHEEL", bind: "p2", default: 0.5},
+        {name: "LIGHT", bind: "p4", default: 0.5},
+        {name: "SIZE", bind: "p5", default: 0.5},
+        {name: "CORE", bind: "p6", default: 0.5},
+        {name: "SPOKES", bind: "p7", default: 0.5}
+    ]
+
+    color_bg: #x04030a
+    color_a: #x6fe7ff
+    color_b: #xb46cff
+    color_c: #xfff0d0
+
+    // The graph's post after the legacy stages' glow: a film finish: the hot readings halate, the corners fall off, a whisper of grain.
+    post: [
+        Halation{strength: 0.25 threshold: 1.0}
+        Vignette{amount: 0.3}
+        Grain{amount: 0.025}
+        Glow{gate: 1 threshold: 0.4 strength: "0.25 * (0.8 + 0.6*p1 + 0.6*clamp((bass-0.42)*4.0, 0.0, 1.0))" radius: 1}
+    ]
+
+    shader: draw.DrawVjFxScreen {
+        // KICK: spectral flux in the low end (level now vs ~65 ms before),
+        // held with a short decay over the last ~130 ms of history. It
+        // follows the real drum, not the tempo clock: no kick, no flash.
+        kick_hit: fn() -> float {
+            // Shared onset detector (audio_tex.rs THE HIT SIGNALS).
+            return self.audio_hit.x
+        }
+
+        // Level at octave coordinate O (octaves above C0), smoothed over
+        // a short window of history so held notes glow steadily.
+        at: fn(O: float) -> float {
+            let f = (O - 0.8755) / 9.059
+            if f < 0.0 || f > 1.0 {
+                return 0.0
+            }
+            let v = self.audio_fft(f, 0.0) * 0.6 + self.audio_fft(f, 0.012) * 0.4
+            return v
+        }
+
+        // Pitch-class hue: the circle of fifths round the colour wheel,
+        // so consonant notes get neighbouring colours.
+        hue: fn(pc: float) -> vec3 {
+            let h = fract(pc * 7.0)
+            let r = 0.5 + 0.5 * cos(6.2831853 * (h + 0.00))
+            let g = 0.5 + 0.5 * cos(6.2831853 * (h + 0.33))
+            let b = 0.5 + 0.5 * cos(6.2831853 * (h + 0.67))
+            return vec3(r, g, b)
+        }
+
+        fx_color: fn(uv: vec2, content: vec4, cmix: float) -> vec4 {
+            let pw = abs(dFdx(uv.x))
+            let pix = abs(dFdy(uv.y))
+            let aspect = pix / max(pw, 0.000001)
+            // SIZE (p5): the whole spiral and its wheel, 0.6..1.4 times.
+            let p = vec2((uv.x - 0.5) * aspect, uv.y - 0.5) / (0.6 + 0.8 * self.user_b.y)
+            let r = length(p)
+            // Angle 0 at the top, clockwise: pitch class 0 = C.
+            let th = fract(atan2(p.x, 0.0 - p.y) / 6.2831853 + 1.0)
+
+            let gain = 0.5 + 1.3 * clamp(self.user.x, 0.0, 1.0)
+            let wheel = clamp(self.user.z, 0.0, 1.0)
+            let kick = self.kick_hit()
+            let bass = clamp((self.audio_env.x - 0.42) * 4.0, 0.0, 1.0)
+
+            let r0 = 0.055
+            let dr = 0.047
+            let mut rgb = self.col_bg.xyz
+
+            // ---- faint guide spokes, C brighter --------------------------
+            let spk = abs(fract(th * 12.0 + 0.5) - 0.5) / 12.0 * 6.2831853 * r
+            let spoke = (1.0 - smoothstep(0.0, pix * 0.9, spk)) * step(r0, r) * step(r, r0 + dr * 9.2)
+            let isc = 1.0 - step(0.5 / 12.0, min(th, 1.0 - th))
+            // SPOKES (p7): the guide spokes, off to four times.
+            rgb = rgb + vec3(0.05, 0.06, 0.09) * spoke * (1.0 + 1.5 * isc) * (4.0 * self.user_b.w * self.user_b.w)
+
+            // ---- the spiral --------------------------------------------------
+            // Octave coordinate of this radius, and the nearest arm.
+            let oc = (r - r0) / dr + 0.8755
+            let O = th + floor(oc - th + 0.5)
+            let da = abs(oc - O) * dr
+            let raw = self.at(O)
+            let idle = 0.05 + 0.03 * sin(O * 3.0 - self.time_beat.x * 0.6)
+            let lv = clamp(max((raw - 0.22) * 1.7 * gain, idle), 0.0, 1.2)
+            let lit = pow(lv, 2.2)
+            let within = step(0.8755, O) * step(O, 9.93)
+            // The arm itself: a hairline that thickens into a bead where
+            // the level is high.
+            let wline = pix * (0.8 + 0.4 * lv) + dr * 0.30 * lit
+            let arm = exp(0.0 - pow(da / wline, 2.0)) * within
+            let glow = exp(0.0 - da / (dr * 0.13)) * lit * 0.45 * within
+            // Quiet arm: cool ink. Lit arm: its SEMITONE's colour, whitening
+            // as it gets louder.
+            let semi = floor(fract(O) * 12.0 + 0.5) / 12.0
+            let col = self.col_a.xyz.mix(self.hue(semi), clamp(lit * 2.5, 0.0, 1.0))
+                .mix(self.col_c.xyz, clamp(lit - 0.4, 0.0, 0.6))
+            rgb = rgb + self.col_b.xyz * (arm * 0.10)
+            rgb = rgb + col * (arm * (0.15 + 1.6 * lit) + glow)
+
+            // ---- the chord wheel: 12 lamps, every octave summed ----------
+            let rw = r0 + dr * 9.6
+            if r > rw - 0.03 && r < rw + 0.05 {
+                let pc = floor(th * 12.0 + 0.5)
+                let pcf = modf(pc, 12.0) / 12.0
+                // All twelve pitch classes summed over octaves 2..8, so each
+                // lamp is lit RELATIVE to the strongest: the chord, not the
+                // loudness. (84 reads, but only inside this thin ring.)
+                let mut s = 0.0
+                let mut smax = 0.02
+                let mut ssum = 0.0
+                let mut q = 0.0
+                loop {
+                    if q > 11.5 {
+                        break
+                    }
+                    let mut t = 0.0
+                    let mut o = 2.0
+                    loop {
+                        if o > 8.5 {
+                            break
+                        }
+                        t = t + self.at(o + q / 12.0)
+                        o = o + 1.0
+                    }
+                    smax = max(smax, t)
+                    ssum = ssum + t
+                    if abs(q - modf(pc, 12.0)) < 0.5 {
+                        s = t
+                    }
+                    q = q + 1.0
+                }
+                let mean = ssum / 12.0
+                let chroma = clamp((s - mean) / max(smax - mean, 0.01), 0.0, 1.0)
+                    * clamp(smax * 1.5 * gain, 0.0, 1.0)
+                let c = pow(chroma, 1.6)
+                // Lamp: a short arc segment.
+                let dth = abs(fract(th * 12.0 + 0.5) - 0.5) / 12.0 * 6.2831853 * rw
+                let seg = (1.0 - smoothstep(0.018 - pix, 0.018 + pix, dth))
+                    * (1.0 - smoothstep(0.009 - pix, 0.009 + pix, abs(r - rw - 0.008)))
+                let lc = self.hue(pcf)
+                rgb = rgb + lc * seg * (0.06 + (0.3 + 1.6 * wheel) * c)
+                rgb = rgb + lc * (exp(0.0 - abs(r - rw - 0.008) / 0.02) * c * 0.25 * wheel
+                    * (1.0 - smoothstep(0.03, 0.06, dth)))
+            }
+
+            // ---- the core: the kick breathes here ------------------------
+            let core = exp(0.0 - r / (0.02 + 0.02 * bass)) * (0.25 + 0.8 * kick * (0.3 + bass))
+            // CORE (p6): the kick lamp, off to four times.
+            rgb = rgb + self.col_a.xyz.mix(self.col_c.xyz, kick) * core * (4.0 * self.user_b.z * self.user_b.z)
+            return vec4(rgb * self.fog.y, 1.0)
+        }
+    }
+}

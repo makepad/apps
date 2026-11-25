@@ -1,0 +1,7 @@
+use mod.motion.*
+// Text on a circle round an object: the words orbit a glowing planet.
+Motion{
+    label: "Orbit text (3D)"
+    duration: 6.0
+    layers: [Text3D{preset: @orbit_text text: "EVENT HORIZON · EVENT HORIZON ·"}]
+}

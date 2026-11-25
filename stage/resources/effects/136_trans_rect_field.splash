@@ -1,0 +1,103 @@
+// CELL BLOOM — the N-gon family in one effect: a grid of whole cells that
+// pop open outward from the centre, each on the distance of its own cell
+// centre. This file is the old RECT FIELD and keeps its stem; with GRID
+// untouched it is Rect Field, pixel for pixel.
+// SOFT feathers the opening edge. CELLS sets the grid density: 5 to 14
+// columns on the square and rect grids, 5 to 12 on the other three.
+// GRID picks the grid and takes the place of DIP, which is gone. The five
+// old effects each sit on a flat zone, four MIDI steps either side:
+//   0.00  Square Field  MIDI 0-3      n by n cells, no offset
+//   0.25  Rect Field    MIDI 28-35    half as many rows (the default)
+//   0.50  Honeycomb     MIDI 60-67    0.87 n rows, odd rows half a cell over
+//   0.75  Hex Field     MIDI 92-99    Honeycomb turned a quarter turn
+//   1.00  Tri Field     MIDI 124-127  square cells cut on the diagonal
+// Between the flats the grid morphs over about 24 MIDI steps: the rows
+// squash from square to rect, the bond slides in on the way to Honeycomb,
+// Honeycomb and Hex cross over through a plain square grid (where the
+// quarter turn cannot be seen), and the triangles part out of that same
+// square grid on the way to Tri.
+// After those three: SCATTER pulls each cell's moment toward a hashed one,
+// so the bloom's front breaks up ragged (0 = the clean rings of cells).
+// GROW widens the band of cells caught mid-pop and opens each one as a
+// square of deck B growing out of the cell's own centre (0 = each cell
+// fades). GAP opens dark grout between the cells mid-fade, gone again at
+// both ends (0 = none).
+{
+    name: "Cell Bloom"
+    engine: "transition"
+    dials: [
+        {name: "SOFT", bind: "p0", default: 0.1},
+        {name: "CELLS", bind: "p1", default: 0.5},
+        {name: "GRID", bind: "p2", default: 0.25},
+        {name: "SCATTER", bind: "p4", default: 0.0},
+        {name: "GROW", bind: "p5", default: 0.0},
+        {name: "GAP", bind: "p6", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            // GRID as s = 0..4, one old effect per whole number. Each m is
+            // the morph from one effect to the next and is exactly 0 or 1
+            // on the flat zones (0.125 of s either side of a whole number),
+            // so there every weight below is exactly 0 or 1 and the old
+            // effect runs on its own constants.
+            let s = clamp(self.user.z, 0.0, 1.0) * 4.0
+            let m0 = clamp((s - 0.125) / 0.75, 0.0, 1.0)
+            let m1 = clamp((s - 1.125) / 0.75, 0.0, 1.0)
+            let m2 = clamp((s - 2.125) / 0.75, 0.0, 1.0)
+            let m3 = clamp((s - 3.125) / 0.75, 0.0, 1.0)
+            // shaped: 1 = the effect's own grid, 0 = the plain square grid
+            // in the middle of the Honeycomb-Hex crossing and under the
+            // triangles. turn: the quarter turn, switched while shaped is 0.
+            let shaped = abs(m2 * 2.0 - 1.0) * (1.0 - clamp(m3 * 2.0, 0.0, 1.0))
+            let turn = step(0.5, m2) * (1.0 - step(0.5, m3))
+            let stag = m1 * shaped
+            let cut = clamp(m3 * 2.0 - 1.0, 0.0, 1.0)
+            let ratio = ((1.0 - 0.5 * m0) * (1.0 - m1) + 0.87 * m1) * shaped + (1.0 - shaped)
+            let n = 5.0 + floor(self.user.y * (9.0 - 2.0 * m1))
+            let rows = max(2.0, n * ratio)
+            // Hex is Honeycomb with x and y changed over, going in and
+            // coming out.
+            let qx = uv.x * (1.0 - turn) + uv.y * turn
+            let qy = uv.y * (1.0 - turn) + uv.x * turn
+            let row = floor(qy * rows)
+            let offset = modf(row, 2.0) * 0.5 * stag
+            let col = floor(qx * n - offset)
+            let fx = fract(qx * n - offset)
+            let fy = fract(qy * rows)
+            let upper = step(fx + fy, 1.0)
+            let tc = 0.5 * (1.0 - cut) + mix(0.66, 0.33, upper) * cut
+            let cx = (col + offset + tc) / n
+            let cy = (row + tc) / rows
+            let ccx = cx * (1.0 - turn) + cy * turn
+            let ccy = cy * (1.0 - turn) + cx * turn
+            let d = vec2((ccx - 0.5) * self.aspect(), ccy - 0.5)
+            let field = length(d)
+            let rmax = 0.5 * sqrt(self.aspect() * self.aspect() + 1.0)
+            let soft0 = 0.02 * (1.0 - stag) + 0.03 * stag
+            let soft = soft0 + self.user.x * 0.12
+            let edge = t * (rmax + 2.0 * soft) - soft
+            let inside = smoothstep(edge + soft, edge - soft, field)
+            let c = self.deck_a(uv).mix(self.deck_b(uv), inside)
+            let mut o = vec4(c.xyz, 1.0)
+            // SCATTER, GROW and GAP: a second bloom, worked out only
+            // mid-fade with one of them up and from terms of its own, so
+            // the stock bloom above and both end frames stay as they are.
+            if (self.user_b.x + self.user_b.y + self.user_b.z) * t * (1.0 - t) > 0.0 {
+                let h = fract(sin((col + row * 37.0 + upper * cut * 71.0) * 12.9898 + 9.0) * 43758.5453)
+                let f2 = field + (h * rmax - field) * self.user_b.x * 0.7
+                let band = soft + self.user_b.y * 0.25
+                let e2 = t * (rmax + 2.0 * band) - band
+                let pr = clamp((e2 - f2) / (2.0 * band) + 0.5, 0.0, 1.0)
+                let bd = max(abs(fx - 0.5), abs(fy - 0.5)) * 2.0
+                let tile = 1.0 - smoothstep(pr * 1.05 - 0.05, pr * 1.05, bd)
+                let pop = smoothstep(0.0, 1.0, pr)
+                let in2 = pop + (tile - pop) * self.user_b.y
+                let inset = self.user_b.z * 0.4 * sin(t * 3.14159265)
+                let grout = 1.0 - smoothstep(1.0 - inset, 1.03 - inset, bd)
+                let c2 = (self.deck_a(uv).xyz * (1.0 - in2) + self.deck_b(uv).xyz * in2) * grout
+                o = vec4(c2.x, c2.y, c2.z, 1.0)
+            }
+            return o
+        }
+    }
+}

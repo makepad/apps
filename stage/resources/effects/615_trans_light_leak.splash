@@ -1,0 +1,86 @@
+// LIGHT LEAK — the cut hidden in a burst of warm light: amber and red light
+// floods in from one side, swells until the frame is nearly white-hot in
+// the middle of the throw, and sweeps off the far side, and under it deck A
+// has become deck B. HEAT is how bright the peak is (left: a warm glow
+// over a visible crossfade, right: a full white-out that hides the cut
+// completely). ANGLE is the way the light travels, eight flat steps of 45
+// degrees clockwise on screen from 0 = left to right. SIZE is how big the
+// patches of light are. COOL turns the light from amber and red to cold
+// cyan and violet (0 = warm). FLARE draws a long thin streak of light
+// along the travel through the brightest part (0 = none). RAYS breaks the
+// light into bright bands across the travel, like light through slats
+// (0 = an even glow). All three ride the same bell as the light, so both
+// end frames stay deck A and deck B.
+//
+// Pattern taught: a transition that covers its own cut. The decks swap
+// over the middle third of the throw, and the light is a bell over the
+// whole throw that is exactly zero at both ends, so the fader still starts
+// on A and lands on B; the light is screened over the picture, so dark
+// parts take its colour first and the whole frame only burns out at the
+// peak.
+{
+    name: "Light Leak"
+    engine: "transition"
+    color_a: #xffa43a
+    color_b: #xff3b1f
+    color_c: #xfff4d6
+    dials: [
+        {name: "HEAT", bind: "p0", default: 0.45},
+        {name: "ANGLE", bind: "p1", default: 0.0},
+        {name: "SIZE", bind: "p2", default: 0.5},
+        {name: "COOL", bind: "p4", default: 0.0},
+        {name: "FLARE", bind: "p5", default: 0.0},
+        {name: "RAYS", bind: "p6", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        blob: fn(p: vec2, c: vec2, rx: float, ry: float) -> float {
+            let d = (p - c) / vec2(rx, ry)
+            return exp(0.0 - dot(d, d))
+        }
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            let asp = self.aspect()
+            let k = floor(self.user.y * 8.0 + 0.5)
+            let a = k * 0.78539816
+            let d = vec2(cos(a), sin(a))
+            let p0 = vec2((uv.x - 0.5) * asp, uv.y - 0.5)
+            // Into the travel frame: x along the travel, y across it.
+            let p = vec2(dot(p0, d), dot(p0, vec2(0.0 - d.y, d.x)))
+            let ha = 0.5 * (abs(d.x) * asp + abs(d.y))
+            let size = 0.5 + 0.9 * clamp(self.user.z, 0.0, 1.0)
+            // The light's centre sweeps across, eased.
+            let s = smoothstep(0.0, 1.0, t)
+            let x = mix(0.0 - ha * 1.6, ha * 1.6, s)
+            let b1 = self.blob(p, vec2(x, 0.0 - 0.18), 0.55 * size, 0.38 * size)
+            let b2 = self.blob(p, vec2(x - 0.25 * size, 0.22), 0.4 * size, 0.3 * size)
+            let b3 = self.blob(p, vec2(x + 0.3 * size, 0.05), 0.35 * size, 0.5 * size)
+            // The bell: zero at both ends of the throw, highest mid-way.
+            let bell = pow(max(sin(3.14159265 * clamp(t, 0.0, 1.0)), 0.0), 1.5)
+            let heat = 0.6 + 2.2 * clamp(self.user.x, 0.0, 1.0)
+            let warm = self.col_a.xyz * b1 + self.col_b.xyz * b2 + self.col_a.xyz.mix(self.col_b.xyz, 0.4) * b3
+            let core = clamp(b1 * b3 * 2.5 + b1 * b2 * 1.5, 0.0, 1.0)
+            // At the peak the whole frame lifts toward the white core.
+            let wash = bell * bell * clamp(self.user.x, 0.0, 1.0)
+            let light = clamp((warm + self.col_c.xyz * core) * bell * heat + self.col_c.xyz * wash * 0.85, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0))
+            // The decks swap under the brightest part of the throw.
+            let pic = self.deck_a(uv).mix(self.deck_b(uv), smoothstep(0.35, 0.65, t)).xyz
+            let rgb = vec3(1.0, 1.0, 1.0) - (vec3(1.0, 1.0, 1.0) - pic) * (vec3(1.0, 1.0, 1.0) - light)
+            // COOL, FLARE and RAYS: the light worked out again from the same
+            // patches, only while one of them is off its rest and the fader
+            // is between the ends, so the stock light above stands as it is
+            // and both end frames are the stock's.
+            if (self.user_b.x + self.user_b.y + self.user_b.z) * t * (1.0 - t) > 0.0 {
+                let kca = self.col_a.xyz.mix(vec3(0.25, 0.8, 1.0), self.user_b.x)
+                let kcb = self.col_b.xyz.mix(vec3(0.5, 0.25, 1.0), self.user_b.x)
+                let kcc = self.col_c.xyz.mix(vec3(0.85, 0.95, 1.0), self.user_b.x)
+                let kwarm = kca * b1 + kcb * b2 + kca.mix(kcb, 0.4) * b3
+                let kband = pow(0.5 + 0.5 * sin(p.y * 34.0 + 2.5 * sin(p.y * 7.0 + 1.0)), 3.0)
+                let kray = mix(1.0, 0.2 + 1.8 * kband, self.user_b.z)
+                let kfl = self.user_b.y * exp(0.0 - abs(p.y + 0.02) * 60.0) * exp(0.0 - abs(p.x - x) * 0.9) * bell * 1.6
+                let klight = clamp((kwarm * kray + kcc * core) * bell * heat + kcc * (wash * 0.85 * kray + kfl), vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0))
+                let krgb = vec3(1.0, 1.0, 1.0) - (vec3(1.0, 1.0, 1.0) - pic) * (vec3(1.0, 1.0, 1.0) - klight)
+                return vec4(krgb, 1.0)
+            }
+            return vec4(rgb, 1.0)
+        }
+    }
+}

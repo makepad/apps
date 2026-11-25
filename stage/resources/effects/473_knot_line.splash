@@ -1,0 +1,23 @@
+// KNOTS — the line printed on a square tube tied in a knot, seen face on,
+// the up and down faces red with white type and the side faces white with
+// black type. The type glides steadily along the knot while the knot turns
+// in its own plane once in sixteen bars; the view gizmo gives other angles.
+// KNOT picks the knot and TWIST turns the tube.
+//
+// Drawn by the kinetic kit `473_knot_line` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "Knots"
+    engine: "kinetic"
+    kit: "473_knot_line"
+    category: "generative"
+    seed: 433
+    text_source: "input"
+    text: "ROUND AND ROUND"
+    case: "upper"
+    color_bg: #x000000
+    color_a: #xffffff
+    color_b: #x000000
+    color_c: #xff0000
+}

@@ -1,0 +1,83 @@
+// STAR PRISM — a five-pointed star slab tumbling in space: both star faces
+// play the clip through a flat planar projection while the prism's side
+// band runs as beat-pumped neon, so every turn alternates picture and
+// light. Pattern taught here: face-id routing in fx_color — the star_prism
+// stream marks front 0 / back 1 / sides 2, and the look branches on it.
+// Dials: POINTS sets the star's points, three to twelve (five at rest);
+// SPIN speeds the tumble; DEPTH thins (left) or thickens the slab; SIZE
+// shrinks (left) or grows the star; TILT leans the tumble axis one way
+// (left) or the other; EDGE pumps the neon side band; NEON lights the
+// star's faces in the first palette colour.
+{
+    name: "Star Prism"
+    engine: "videomesh"
+    // The cycle: the star's tumble, one full turn (the slow wobble stays on run time).
+    loop_secs: 11.42397
+    category: "transform"
+    shape: "star_prism"
+    seed: 9
+
+    points: "floor(3.0 + 9.99 * p4)"
+    size: 2.8
+    aspect: 1.4
+    fly: 0.8
+
+    input0: "test"
+
+    dials: [
+        {name: "POINTS", bind: "p4", default: 0.25},
+        {name: "SPIN", bind: "p0", default: 0.0},
+        {name: "DEPTH", bind: "p5", default: 0.5},
+        {name: "SIZE", bind: "p6", default: 0.5},
+        {name: "TILT", bind: "p7", default: 0.5},
+        {name: "EDGE", bind: "p2", default: 0.3},
+        {name: "NEON", bind: "p8", default: 0.0}
+    ]
+
+    color_bg: #x08040e
+    color_a: #xffd040
+    color_b: #xf04fb0
+    color_c: #xfff2cc
+
+    fog: 0.0
+
+    post: [
+        Glow{gate: 1 threshold: 0.62 strength: 0.25 radius: 0.75}
+    ]
+
+    // THE LOOK LIVES HERE — faces vs side band, routed on attr.y.
+    shader: draw.DrawVjFxVideomesh {
+        fx_axis: fn(id: float, hash: float) -> vec3 {
+            return vec3(0.25 + (self.user_b.w - 0.5) * 2.4, 1.0, 0.2)
+        }
+        // SIZE scales the stock beat swell.
+        fx_scale: fn(id: float, hash: float, t: float) -> float {
+            return (1.0 + self.time_beat.w * 0.06) * (1.0 + (self.user_b.z - 0.5) * 1.2)
+        }
+        // DEPTH scales the slab through its faces.
+        fx_warp: fn(pos: vec3, normal: vec3, uv: vec2, t: float) -> vec3 {
+            return pos + vec3(0.0, 0.0, pos.z) * ((self.user_b.y - 0.5) * 1.8)
+        }
+        fx_place: fn(id: float, hash: float, t: float) -> vec4 {
+            return vec4(0.0, 0.0, 0.0,
+                self.cycle.y * 0.55 * (1.0 + clamp(self.user.x, 0.0, 4.0)) + 0.4 * sin(t * 0.27))
+        }
+        fx_color: fn(t: float, attr: vec4, content: vec4, cmix: float) -> vec4 {
+            let mut out = vec3(0.0, 0.0, 0.0)
+            if attr.y > 1.5 {
+                // The side band: the clip seen through a neon gel, pumping
+                // on the beat — never a flat card even edge-on.
+                out = (self.col_b.xyz * 0.35 + content.xyz * self.col_b.xyz * 1.4)
+                    * (0.5 + self.time_beat.w * 1.0 + clamp(self.user.z, 0.0, 4.0))
+                    * (0.4 + 0.6 * t)
+            } else {
+                out = content.xyz * t
+                    + self.col_c.xyz * (1.0 - attr.z) * 0.25
+            }
+            let lit = out * self.fog.y
+            // NEON: the faces' light through the first palette colour.
+            let neon = self.col_a.xyz * dot(lit, vec3(0.299, 0.587, 0.114)) * 1.8
+            return vec4(lit + (neon - lit) * (self.user_c.x * (1.0 - step(1.5, attr.y))), 1.0)
+        }
+    }
+}

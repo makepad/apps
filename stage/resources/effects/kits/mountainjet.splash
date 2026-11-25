@@ -1,0 +1,431 @@
+// MOUNTAINJET: an endless mountain range streaming under the camera, and a
+// fighter jet in the foreground banking through weaving turns, its
+// afterburner pulsing on the beat and its navigation lights strobing.
+//
+// One static vertex stream carries three families told apart by aux: the
+// terrain grid (flat, displaced in the vertex stage by scrolled value
+// noise, ridged by `ridged`, with a flight corridor down the middle), the
+// jet hull (placed in VIEW space, so it is always framed; bank, weave and
+// pitch are vertex-stage math) and the afterburner fans (opaque shaped
+// geometry stretched with the beat; bloom makes them glow), plus the nav
+// lights (wingtip red / green and a white tail strobe).
+//
+// Vertex channels. Terrain (aux 0): id = checker cell, uv = grid uv, r0 =
+// vertex hash. Hull (2 <= aux < 3): aux = 2 + part, pos / normal = LOCAL
+// jet coords (nose -z), uv = face uv (edge wire), r0 = face shade. Burner
+// (4 <= aux < 5): aux = 4 + flicker seed, uv = (across, along), r1 =
+// along. Nav light (aux 5): pos = local tip, uv = corner, r0 = colour (0
+// red, 0.5 green, 1 white strobe).
+//
+// Keys: res (120 quads per side, <=220), size (34), height (4.6),
+// noise_scale (0.17), scroll (3.2), ridged (0.7), cells (40 grid density),
+// look ("solid" alpenglow | "wire" vector | "nightvision"), jet_size
+// (1.0), weave (1.0), navlights (1: the wingtip lights; 0 = off), sunset
+// (1.0: the sun's scatter along the horizon haze). Bindings: p0 ADDS
+// afterburner gain ("0.3 + 2.0 * bass"), p1 scales the weave rate, p2 adds
+// terrain glow. Hooks: fx_color(t, attr = v_misc, content, cmix) -> the
+// whole look per family (terrain t = height, hull t = shade, burner t =
+// gain); fx_jet_color(shade, part, edge) -> the hull material.
+// Content (`content:` -> fog.z): the video drapes the range.
+//
+// Dials, the stock list (a document with a dials block of its own shows
+// that instead): GLOW (p0) adds afterburner gain, FLICK (p1) scales the
+// weave rate, PLUME (p2) adds terrain glow; then two in the default
+// fx_color, so a document that writes its own look writes its own: GRID
+// (p4) lights the grid lines over the land in col_a, SNOW (p5) whitens the
+// high ground. Both rest at 0, the stock look.
+//
+// Instances: shape = (cells, height, noise_scale, ridged), flow = (scroll,
+// look, jet_size, weave), ext = (navlights, sunset, 0, 0).
+mod.draw.DrawVjFxJet = mod.draw.DrawVjFxBase{
+    alpha_blend: false
+    depth_write: true
+
+    v_uv: varying(vec2f)
+    // (family 0 terrain / 1 hull / 2 burner / 3 nav light, t, attr, dist)
+    v_misc: varying(vec4f)
+    // hull: the view-space normal; nav: (colour, blink, 0)
+    v_n: varying(vec3f)
+
+    hash2: fn(p: vec2) -> float {
+        return fract(sin(dot(p, vec2(157.31, 113.97))) * 41739.613)
+    }
+
+    vnoise: fn(p: vec2) -> float {
+        let i = floor(p)
+        let f = fract(p)
+        let u = f * f * (vec2(3.0, 3.0) - f * 2.0)
+        let a = self.hash2(i)
+        let b = self.hash2(i + vec2(1.0, 0.0))
+        let c = self.hash2(i + vec2(0.0, 1.0))
+        let d = self.hash2(i + vec2(1.0, 1.0))
+        return mix(mix(a, b, u.x), mix(c, d, u.x), u.y)
+    }
+
+    height_at: fn(uv: vec2) -> float {
+        let scroll = vec2(0.0, 0.0 - self.time_beat.x * self.flow.x * 0.06)
+        let p = (uv + scroll) * (34.0 * self.shape.z)
+        let h1 = self.vnoise(p)
+        let h2 = self.vnoise(p * 2.11 + vec2(13.0, 5.0))
+        let h3 = self.vnoise(p * 4.19 + vec2(7.0, 19.0))
+        let h4 = self.vnoise(p * 8.37 + vec2(3.0, 29.0))
+        let mut h = h1 * 0.55 + h2 * 0.28 + h3 * 0.12 + h4 * 0.05
+        h = mix(h, 1.0 - abs(h * 2.0 - 1.0), self.shape.w)
+        let corridor = smoothstep(0.03, 0.26, abs(uv.x - 0.5))
+        return h * (0.25 + 0.75 * corridor)
+    }
+
+    // THE HOOK: the hull material.
+    fx_jet_color: fn(shade: float, part: float, edge: float) -> vec4 {
+        let mut base = self.col_c.xyz * (0.22 + 0.60 * shade)
+        if part > 0.25 {
+            if part < 0.45 {
+                base = self.col_b.xyz * (0.35 + 0.55 * shade)
+            }
+        }
+        return vec4(base + self.col_a.xyz * (edge * 0.5), 1.0)
+    }
+
+    // The jet's frame this instant: (x offset, roll, heading, pitch).
+    jet_pose: fn() -> vec4 {
+        let tm = self.time_beat.x
+        let weave = self.flow.w
+        let ph = tm * 0.42 * clamp(1.0 + self.user.y, 0.1, 4.0)
+        return vec4(sin(ph) * weave * 0.85, (0.0 - cos(ph)) * clamp(weave * 0.55, 0.0, 1.2), (0.0 - cos(ph)) * weave * 0.22, sin(tm * 0.27) * 0.05)
+    }
+
+    // Local jet coords -> view space (pitch, roll, heading, then placed).
+    jet_xform: fn(v: vec3, pose: vec4, bob: float) -> vec3 {
+        let pitch = pose.w
+        let roll = pose.y
+        let head = pose.z
+        let p1 = vec3(v.x, v.y * cos(pitch) - v.z * sin(pitch), v.y * sin(pitch) + v.z * cos(pitch))
+        let p2 = vec3(p1.x * cos(roll) - p1.y * sin(roll), p1.x * sin(roll) + p1.y * cos(roll), p1.z)
+        let p3 = vec3(p2.x * cos(head) + p2.z * sin(head), p2.y, p2.z * cos(head) - p2.x * sin(head))
+        return p3 + vec3(pose.x, 0.0 - 0.72 + bob, 0.0 - 6.4)
+    }
+
+    vertex: fn() {
+        let aux = self.geom.geom_pad
+        let tm = self.time_beat.x
+        if aux < 1.5 {
+            let uv = self.geom.geom_uv
+            let amp = self.shape.y * (1.0 + self.time_beat.w * 0.22)
+            let h = self.height_at(uv)
+            let e = 0.012
+            let hx = self.height_at(uv + vec2(e, 0.0))
+            let hz = self.height_at(uv + vec2(0.0, e))
+            let pos = vec3(self.geom.geom_pos.x, h * amp, self.geom.geom_pos.z)
+            let world = self.draw_list.view_transform * vec4(pos.x, pos.y, pos.z, 1.0)
+            let slope = clamp(1.0 - (abs(hx - h) + abs(hz - h)) * 9.0, 0.30, 1.0)
+            let sun = clamp(0.5 + (hx - h) * 26.0, 0.0, 1.0)
+            let cam = self.draw_pass.camera_inv * vec4(0.0, 0.0, 0.0, 1.0)
+            let d = length(world.xyz - cam.xyz / max(cam.w, 0.0001))
+            self.v_uv = uv
+            self.v_misc = vec4(0.0, h, slope * (0.6 + 0.4 * sun), d)
+            self.v_n = vec3(0.0, 1.0, sun)
+            self.vertex_pos = self.draw_pass.camera_projection * (self.draw_pass.camera_view * world)
+            return self.vertex_pos
+        }
+        let scale = self.flow.z
+        let pose = self.jet_pose()
+        let bob = sin(tm * 0.9) * 0.07
+        if aux > 4.5 {
+            // NAV LIGHT: a small view-space billboard at the tip.
+            let tipv = self.jet_xform(self.geom.geom_pos * scale, pose, bob)
+            let corner = self.geom.geom_uv - vec2(0.5, 0.5)
+            let colour = self.geom.geom_tail_pad_0
+            let strobe = step(0.99, colour)
+            let blink = mix(0.55 + 0.45 * step(0.5, fract(tm * 1.1)), step(0.86, fract(tm * 1.3)), strobe) * step(0.5, self.ext.x)
+            let sz = 0.05 * scale * (0.6 + 0.8 * blink)
+            let vp = tipv + vec3(corner.x * sz, corner.y * sz, 0.02)
+            self.v_uv = self.geom.geom_uv
+            self.v_misc = vec4(3.0, blink, colour, length(vp))
+            self.v_n = vec3(colour, blink, 0.0)
+            self.vertex_pos = self.draw_pass.camera_projection * vec4(vp.x, vp.y, vp.z, 1.0)
+            return self.vertex_pos
+        }
+        let mut local = self.geom.geom_pos * scale
+        if aux > 3.5 {
+            let gain = clamp(0.55 + self.time_beat.w * 1.1 + self.user.x + sin(tm * 31.0 + fract(aux) * 47.0) * 0.10, 0.15, 3.5)
+            let base_z = 0.78 * scale
+            local = vec3(local.x * (0.7 + gain * 0.4), local.y * (0.7 + gain * 0.4), base_z + (local.z - base_z) * gain)
+        }
+        let vp = self.jet_xform(local, pose, bob)
+        let nv = self.jet_xform(self.geom.geom_normal, pose, 0.0) - vec3(pose.x, 0.0 - 0.72, 0.0 - 6.4)
+        let ldir = normalize(vec3(0.35, 0.78, 0.42))
+        let shade = 0.30 + 0.70 * clamp(dot(nv, ldir), 0.0, 1.0)
+        self.v_uv = self.geom.geom_uv
+        self.v_n = nv
+        if aux > 3.5 {
+            self.v_misc = vec4(2.0, clamp(0.55 + self.time_beat.w * 1.1 + self.user.x, 0.15, 3.5), fract(aux), length(vp))
+        } else {
+            self.v_misc = vec4(1.0, shade * self.geom.geom_tail_pad_0, aux - 2.0, length(vp))
+        }
+        self.vertex_pos = self.draw_pass.camera_projection * vec4(vp.x, vp.y, vp.z, 1.0)
+        return self.vertex_pos
+    }
+
+    // THE HOOK: the whole look, per family (the classic default).
+    fx_color: fn(t: float, attr: vec4, content: vec4, cmix: float) -> vec4 {
+        let fam = attr.x
+        let look = self.flow.y
+        let gain = self.fog.y * (1.0 + self.user.z)
+        let mut rgb = vec3(0.0, 0.0, 0.0)
+        if fam < 0.5 {
+            let h = t
+            let lit = attr.z
+            let scroll = vec2(0.0, 0.0 - modf(self.time_beat.x * self.flow.x * 0.06, 1.0))
+            let g = fract((self.v_uv + scroll) * self.shape.x)
+            let dg = min(min(g.x, 1.0 - g.x), min(g.y, 1.0 - g.y))
+            let line = 1.0 - smoothstep(0.0, 0.11, dg)
+            let beat_glow = 1.0 + self.time_beat.w * 0.9
+            let cm = cmix
+            let ttx = content
+            if look < 0.5 {
+                let grad = self.col_a.xyz.mix(self.col_b.xyz, clamp(h * 1.5 - 0.15, 0.0, 1.0)).mix(ttx.xyz * 1.35, clamp(cm * 1.25, 0.0, 1.0))
+                let glow = self.col_c.xyz * pow(clamp(h, 0.0, 1.0), 3.0) * 0.85
+                rgb = (grad * lit + glow + grad * line * 0.10) * gain
+            } else {
+                if look < 1.5 {
+                    let wl = self.col_a.xyz.mix(ttx.xyz * 1.15, clamp(cm * 1.2, 0.0, 1.0))
+                    let fill = self.col_a.xyz * 0.035 + ttx.xyz * (cm * (0.35 + 0.65 * lit))
+                    rgb = (fill + wl * line * beat_glow + self.col_b.xyz * (line * h * 1.3)) * gain
+                } else {
+                    let vl = dot(ttx.xyz, vec3(0.299, 0.587, 0.114))
+                    let lum = clamp(mix(0.14 + h * 0.9 * lit, vl * (0.35 + 0.75 * lit), clamp(cm, 0.0, 1.0)) + line * 0.22, 0.0, 1.0)
+                    let gv = floor(self.v_uv * 331.0) + vec2(fract(modf(self.time_beat.x, 1.0) * 17.0), 0.0)
+                    let grain = fract(sin(dot(gv, vec2(157.31, 113.97))) * 41739.613) * 0.10
+                    rgb = self.col_a.xyz * ((lum + grain) * beat_glow) * gain
+                }
+            }
+            // GRID (p4) lights the grid lines in col_a; SNOW (p5) whitens
+            // the high ground. Both add nothing at 0.
+            rgb = rgb + self.col_a.xyz * (line * self.user_b.x * 1.2 * beat_glow * gain)
+            rgb = rgb.mix(self.col_c.xyz * gain, smoothstep(0.3, 0.75, h) * self.user_b.y * 0.9)
+            return vec4(rgb, 1.0)
+        }
+        if fam < 1.5 {
+            let edge_d = min(min(self.v_uv.x, 1.0 - self.v_uv.x), min(self.v_uv.y, 1.0 - self.v_uv.y))
+            let edge = 1.0 - smoothstep(0.0, 0.09, edge_d)
+            let shade = t
+            let part = attr.z
+            if look < 0.5 {
+                let c = self.fx_jet_color(shade, part, edge)
+                rgb = c.xyz * gain
+            } else {
+                if look < 1.5 {
+                    let we = 1.0 - smoothstep(0.0, 0.17, edge_d)
+                    rgb = (self.col_a.xyz * (we * 2.4) + self.col_c.xyz * (we * 0.5) + self.col_a.xyz * 0.02) * gain
+                } else {
+                    rgb = self.col_a.xyz * ((0.10 + shade * 0.55 + edge * 0.35)) * gain
+                }
+            }
+            return vec4(rgb, 1.0)
+        }
+        let along = self.v_uv.y
+        let across = abs(self.v_uv.x - 0.5) * 2.0
+        let core = pow(clamp(1.0 - along, 0.0, 1.0), 1.5) * clamp(1.0 - across, 0.0, 1.0)
+        let heat = self.col_c.xyz.mix(self.col_b.xyz, along)
+        let flick = 0.9 + 0.25 * sin(self.time_beat.x * 43.0 + attr.z * 61.0)
+        rgb = heat * (core * (0.8 + t * 1.6) * flick) * self.fog.y
+        return vec4(rgb, 1.0)
+    }
+
+    pixel: fn() {
+        let fam = self.v_misc.x
+        if fam > 2.5 {
+            // Nav lights: a round HDR point with a soft halo.
+            let q = (self.v_uv - vec2(0.5, 0.5)) * 2.0
+            let r = length(q)
+            let a = exp(0.0 - r * r * 5.0)
+            if a < 0.04 {
+                discard()
+            }
+            let colour = self.v_n.x
+            let c = vec3(1.0, 0.08, 0.05).mix(vec3(0.1, 1.0, 0.3), step(0.25, colour)).mix(vec3(1.0, 1.0, 1.0), step(0.99, colour))
+            return vec4(c * (a * (0.4 + 2.6 * self.v_n.y)), 1.0)
+        }
+        let scroll = vec2(0.0, 0.0 - modf(self.time_beat.x * self.flow.x * 0.06, 1.0))
+        let ttx = self.tex0.sample(fract(self.v_uv + scroll))
+        let c = self.fx_color(self.v_misc.y, self.v_misc, ttx, self.fog.z)
+        let fogf = exp(0.0 - self.v_misc.w * self.fog.x)
+        let sunset = self.ext.y
+        if fam < 0.5 {
+            // Horizon haze lit by a low sun behind the range: the fog takes
+            // the warm colour where it is thickest, and sunward slopes catch
+            // a rim of it.
+            let haze = self.col_bg.xyz.mix(self.col_b.xyz * 0.55 + self.col_bg.xyz * 0.5, clamp((1.0 - fogf) * sunset * 0.8, 0.0, 1.0))
+            let rim = self.col_b.xyz * (pow(self.v_n.z, 3.0) * 0.18 * sunset * fogf)
+            return vec4((c.xyz + rim).mix(haze, 1.0 - fogf), 1.0)
+        }
+        if fam < 1.5 {
+            // The hull catches a specular glint and a warm rim from the sun.
+            let n = normalize(self.v_n)
+            let vdir = vec3(0.0, 0.0, 1.0)
+            let ldir = normalize(vec3(0.35, 0.78, 0.42))
+            let hv = normalize(ldir + vdir)
+            let spec = pow(clamp(dot(n, hv), 0.0, 1.0), 36.0)
+            let rim = pow(1.0 - clamp(abs(n.z), 0.0, 1.0), 3.0)
+            let lift = self.col_c.xyz * spec * 0.9 + self.col_b.xyz * rim * 0.25 * sunset
+            return vec4((c.xyz + lift).mix(self.col_bg.xyz, (1.0 - fogf) * 0.4), 1.0)
+        }
+        // The burner: HDR at its core.
+        return vec4(c.xyz * (1.0 + 0.8 * self.v_misc.y), 1.0)
+    }
+}
+
+{
+    engine: "mountainjet"
+    aliases: ["jet"]
+    shader: "DrawVjFxJet"
+    post: [mod.vjpost_types.Vignette{amount: 0.3}, mod.vjpost_types.Grain{amount: 0.03}]
+    dials: [
+        "GLOW", "FLICK", "PLUME",
+        {name: "GRID", bind: "p4", default: 0.0},
+        {name: "SNOW", bind: "p5", default: 0.0}
+    ]
+    enums: {look: {solid: 0 sunset: 0 wire: 1 wireframe: 1 battlezone: 1 nightvision: 2 nv: 2 night: 2}}
+    mesh: Kernel{
+        count: fn() { res + 64 }
+        topology: @strip
+        res: param(120, 8, 220)
+        size: param(34, 4, 200)
+        v: emit_buffer(12, 442)
+        // Lofted fuselage segments and the canopy: (z0 w0 h0 y0 z1 w1 h1
+        // y1 part), four sides each (top, bottom, right, left).
+        LOFT: table(float, [-0.95, 0.015, 0.015, 0.0, -0.45, 0.11, 0.095, 0.0, 0.0,
+               -0.45, 0.11, 0.095, 0.0, 0.35, 0.145, 0.115, 0.0, 0.0,
+               0.35, 0.145, 0.115, 0.0, 0.75, 0.10, 0.095, 0.0, 0.0,
+               -0.42, 0.055, 0.01, 0.095, -0.05, 0.075, 0.065, 0.10, 0.3])
+        // Flat faces: four corners (xyz), normal, part, shade.
+        FACE: table(float, [-0.10, -0.095, 0.75, 0.10, -0.095, 0.75, 0.10, 0.095, 0.75, -0.10, 0.095, 0.75, 0.0, 0.0, 1.0, 0.0, 0.35,
+               0.12, -0.02, -0.10, 0.98, -0.02, 0.58, 0.98, -0.02, 0.76, 0.12, -0.02, 0.66, 0.0, 1.0, 0.0, 0.6, 0.88,
+               -0.12, -0.02, -0.10, -0.98, -0.02, 0.58, -0.98, -0.02, 0.76, -0.12, -0.02, 0.66, 0.0, 1.0, 0.0, 0.6, 0.88,
+               0.10, 0.01, 0.48, 0.46, 0.01, 0.70, 0.46, 0.01, 0.80, 0.10, 0.01, 0.78, 0.0, 1.0, 0.0, 0.6, 0.80,
+               -0.10, 0.01, 0.48, -0.46, 0.01, 0.70, -0.46, 0.01, 0.80, -0.10, 0.01, 0.78, 0.0, 1.0, 0.0, 0.6, 0.80,
+               -0.09, 0.09, 0.46, -0.09, 0.09, 0.76, -0.17, 0.42, 0.78, -0.17, 0.42, 0.64, -1.0, 0.0, 0.0, 0.9, 0.78,
+               0.09, 0.09, 0.46, 0.09, 0.09, 0.76, 0.17, 0.42, 0.78, 0.17, 0.42, 0.64, 1.0, 0.0, 0.0, 0.9, 0.78])
+        tvert: fn(xi, zi) {
+            let n = int(res)
+            let u = float(xi) / float(n)
+            let w = float(zi) / float(n)
+            let cell = float((xi / 4 + zi / 4) % 2)
+            emit(v, vec3((u - 0.5) * size, 0.0, (w - 0.5) * size), cell, vec3(0.0, 1.0, 0.0), 0.0, vec2(u, w), rand01(seed, xi * 4099 + zi, 0), 0.0)
+        }
+        uvk: fn(k) { return vj.corner_uv(k) }
+        element: fn(i) {
+            let n = int(res)
+            if i < n {
+                // One grid column as a strip: rows of (left, right).
+                for zi in 0..221 {
+                    if zi <= n {
+                        tvert(i, zi)
+                        tvert(i + 1, zi)
+                    }
+                }
+                return
+            }
+            let e = i - n
+            if e < 16 {
+                let l = e / 4
+                let side = e % 4
+                let b = l * 9
+                let z0 = LOFT[b]
+                let w0 = LOFT[b + 1]
+                let h0 = LOFT[b + 2]
+                let y0 = LOFT[b + 3]
+                let z1 = LOFT[b + 4]
+                let w1 = LOFT[b + 5]
+                let h1 = LOFT[b + 6]
+                let y1 = LOFT[b + 7]
+                let part = LOFT[b + 8]
+                let aux = 2.0 + part
+                if side == 0 {
+                    let n0 = vec3(0.0, 1.0, 0.0)
+                    emit(v, vec3(0.0 - w0, y0 + h0, z0), 0.0, n0, aux, uvk(0), 1.0, 0.0)
+                    emit(v, vec3(w0, y0 + h0, z0), 0.0, n0, aux, uvk(1), 1.0, 0.0)
+                    emit(v, vec3(0.0 - w1, y1 + h1, z1), 0.0, n0, aux, uvk(3), 1.0, 0.0)
+                    emit(v, vec3(w1, y1 + h1, z1), 0.0, n0, aux, uvk(2), 1.0, 0.0)
+                } elif side == 1 {
+                    let n1 = vec3(0.0, -1.0, 0.0)
+                    emit(v, vec3(0.0 - w0, y0 - h0, z0), 0.0, n1, aux, uvk(0), 0.45, 0.0)
+                    emit(v, vec3(w0, y0 - h0, z0), 0.0, n1, aux, uvk(1), 0.45, 0.0)
+                    emit(v, vec3(0.0 - w1, y1 - h1, z1), 0.0, n1, aux, uvk(3), 0.45, 0.0)
+                    emit(v, vec3(w1, y1 - h1, z1), 0.0, n1, aux, uvk(2), 0.45, 0.0)
+                } else {
+                    let sx = if side == 2 { 1.0 } else { -1.0 }
+                    let n2 = vec3(sx, 0.0, 0.0)
+                    emit(v, vec3(sx * w0, y0 - h0, z0), 0.0, n2, aux, uvk(0), 0.72, 0.0)
+                    emit(v, vec3(sx * w0, y0 + h0, z0), 0.0, n2, aux, uvk(1), 0.72, 0.0)
+                    emit(v, vec3(sx * w1, y1 - h1, z1), 0.0, n2, aux, uvk(3), 0.72, 0.0)
+                    emit(v, vec3(sx * w1, y1 + h1, z1), 0.0, n2, aux, uvk(2), 0.72, 0.0)
+                }
+                return
+            }
+            if e < 23 {
+                let b = (e - 16) * 17
+                let nrm = vec3(FACE[b + 12], FACE[b + 13], FACE[b + 14])
+                let aux = 2.0 + FACE[b + 15]
+                let shade = FACE[b + 16]
+                // Strip order: rows (0, 1) then (3, 2).
+                for j in 0..4 {
+                    let k = if j < 2 { j } else { 5 - j }
+                    emit(v, vec3(FACE[b + k * 3], FACE[b + k * 3 + 1], FACE[b + k * 3 + 2]), 0.0, nrm, aux, uvk(k), shade, 0.0)
+                }
+                return
+            }
+            if e < 25 {
+                // Afterburner: crossed elongated diamond fans.
+                let fan = e - 23
+                let flick = rand01(seed + 7, fan, 0)
+                let wx = if fan == 0 { 0.11 } else { 0.0 }
+                let wy = if fan == 0 { 0.0 } else { 0.11 }
+                let a = 4.0 + flick
+                let nz = vec3(0.0, 0.0, 1.0)
+                emit(v, vec3(0.0, 0.0, 0.78), 0.0, nz, a, vec2(0.5, 0.0), flick, 0.0)
+                emit(v, vec3(wx, wy, 1.0), 0.0, nz, a, vec2(1.0, 0.28), flick, 0.28)
+                emit(v, vec3(0.0 - wx, 0.0 - wy, 1.0), 0.0, nz, a, vec2(0.0, 0.28), flick, 0.28)
+                emit(v, vec3(0.0, 0.0, 1.6), 0.0, nz, a, vec2(0.5, 1.0), flick, 1.0)
+                return
+            }
+            if e < 28 {
+                // Nav lights: port red, starboard green, the white tail
+                // strobe.
+                let k = e - 25
+                let tip = if k == 0 { vec3(-0.98, -0.02, 0.67) } elif k == 1 { vec3(0.98, -0.02, 0.67) } else { vec3(0.0, 0.43, 0.72) }
+                let colour = if k == 0 { 0.0 } elif k == 1 { 0.5 } else { 1.0 }
+                for j in 0..4 {
+                    let c = if j < 2 { j } else { 5 - j }
+                    emit(v, tip, 0.0, vec3(0.0, 0.0, 1.0), 5.0, uvk(c), colour, 0.0)
+                }
+            }
+        }
+    }
+    frame: Kernel{
+        cells: param(40, 4, 160)
+        height: param(4.6, 0, 40)
+        noise_scale: param(0.17, 0.01, 4)
+        ridged: param(0.7, 0, 1)
+        scroll: param(3.2, 0, 60)
+        look: param(0, 0, 2)
+        jet_size: param(1, 0.05, 6)
+        weave: param(1, 0, 2)
+        navlights: param(1, 0, 1)
+        sunset: param(1, 0, 4)
+        size: param(34, 4, 200)
+        shape: output(vec4)
+        flow: output(vec4)
+        ext: output(vec4)
+        frame_target: output(vec4)
+        frame_height: output(f32)
+        element: fn(i) {
+            shape[0] = vec4(cells, height, noise_scale, ridged)
+            flow[0] = vec4(scroll, look, jet_size, weave)
+            ext[0] = vec4(navlights, sunset, 0.0, 0.0)
+            // Corridor framing (documents pin cam_orbit: 0).
+            frame_target[0] = vec4(0.0, height * 0.35, 0.0 - size * 0.22, size * 0.40)
+            frame_height[0] = height * 1.15 + 1.4
+        }
+    }
+}

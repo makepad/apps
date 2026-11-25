@@ -1,0 +1,78 @@
+// IRIS — deck B opens from the centre through a growing aperture (or deck
+// A closes into it). FORM walks the aperture's shape and direction: at 0
+// (the stock look) a circle opening; at 1/3 a square opening (the old Box
+// Iris: a Chebyshev distance field instead of a radial one); at 2/3 the
+// square closing deck A instead (Box Iris flipped); at 1 the circle
+// closing (Iris flipped). Each stop is held flat for 0.032 either side;
+// between the shape stops the circle morphs into the square, and the
+// direction turns over at the middle of the dial. SOFT is the edge's
+// softness (the square's runs at 0.75 of it, so the rest of 0.2 is Box
+// Iris's own 0.15 there). DIP ducks through black mid-fade.
+// After those three: PETALS scallops the aperture into six petals that
+// turn as the fader rides (0 = the plain edge). RIM lights a white-hot
+// ring along the moving edge, gone again at both ends (0 = none). SIDE
+// moves the iris's centre toward the left (0) or the right (1) edge
+// (0.5 = centred, the stock).
+// Pattern taught: `self.aspect()` keeps the circle CIRCULAR (and the
+// square square) on a 16:9 canvas — forget it and every iris is an
+// ellipse.
+{
+    name: "Iris"
+    engine: "transition"
+    dials: [
+        {name: "SOFT", bind: "p0", default: 0.2},
+        {name: "FORM", bind: "p1", default: 0.0},
+        {name: "DIP", bind: "p2", default: 0.0},
+        {name: "PETALS", bind: "p4", default: 0.0},
+        {name: "RIM", bind: "p5", default: 0.0},
+        {name: "SIDE", bind: "p6", default: 0.5}
+    ]
+    shader: draw.DrawVjFxDuo {
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            let form = self.user.y
+            // How square: 0 at the circle stops (0, 1), 1 at the square
+            // ones (1/3, 2/3), each held 0.032 either side.
+            let up = clamp((form - 0.032) / 0.26933, 0.0, 1.0)
+            let down = clamp((0.968 - form) / 0.26933, 0.0, 1.0)
+            let box = min(up, down)
+            let flip = step(0.5, form)
+            let c = vec2((uv.x - 0.5) * self.aspect(), uv.y - 0.5)
+            let field = mix(length(c), max(abs(c.x), abs(c.y)), box)
+            // Far corner distance (circle) or far edge (square), so t = 1
+            // always covers the frame.
+            let rmax = mix(0.5 * sqrt(self.aspect() * self.aspect() + 1.0), 0.5 * max(self.aspect(), 1.0), box)
+            let soft = 0.005 + self.user.x * 0.2 * (1.0 - 0.25 * box)
+            let tt = mix(t, 1.0 - t, flip)
+            let edge = tt * (rmax + 2.0 * soft) - soft
+            let inside = smoothstep(edge + soft, edge - soft, field)
+            let cin = mix(self.deck_b(uv), self.deck_a(uv), flip)
+            let cout = mix(self.deck_a(uv), self.deck_b(uv), flip)
+            let col = cout.mix(cin, inside)
+            // DIP: duck through black mid-fade (0 = off, the stock iris).
+            let dim = 1.0 - 4.0 * clamp(t, 0.0, 1.0) * (1.0 - clamp(t, 0.0, 1.0)) * self.user.z * 0.9
+            let mut o = vec4(col.xyz * dim, 1.0)
+            // PETALS, RIM and SIDE: a second aperture, worked out only when
+            // one of them is off its rest and from terms of its own, so
+            // the compiler leaves the stock iris above as it is. The far
+            // corner from the moved centre, and the petals' reach, widen
+            // the sweep so t = 1 still covers the frame.
+            if self.user_b.x + self.user_b.y + abs(self.user_b.z - 0.5) > 0.0 {
+                let asp = self.aspect()
+                let ox = (self.user_b.z - 0.5) * 0.8
+                let px = (uv.x - 0.5 - ox) * asp
+                let py = uv.y - 0.5
+                let ang = atan2(py, px)
+                let lobe = 1.0 + self.user_b.x * 0.3 * sin(ang * 6.0 + t * 3.14159265)
+                let f2 = mix(sqrt(px * px + py * py), max(abs(px), abs(py)), box) * lobe
+                let far = (0.5 + abs(ox)) * asp
+                let reach = mix(sqrt(far * far + 0.25), max(far, 0.5), box) * (1.0 + self.user_b.x * 0.3)
+                let e2 = tt * (reach + 2.0 * soft) - soft
+                let in2 = smoothstep(e2 + soft, e2 - soft, f2)
+                let ring = (1.0 - smoothstep(0.0, 0.035, abs(f2 - e2))) * sin(clamp(t, 0.0, 1.0) * 3.14159265) * self.user_b.y
+                let c2 = cout.xyz * (1.0 - in2) + cin.xyz * in2
+                o = vec4(dim * (c2 + (vec3(1.0, 1.0, 1.0) - c2) * (ring * 0.85)), 1.0)
+            }
+            return o
+        }
+    }
+}

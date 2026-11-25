@@ -1,0 +1,59 @@
+// EDGE CLONE — a cropped window in the middle of the frame, its border
+// pixels cloned outward to fill the rest: the classic streaked-edge
+// frame, no black bars.
+//
+// DIALS: WINDOW sets how far the window is inset (a large window at 0, a
+// small one at 1). ZOOM scales the picture inside it. GLOW dims the
+// cloned streaks. ASPECT stretches the window: square-cut at the centre,
+// toward 0 it narrows and the streaks run sideways only, toward 1 it
+// flattens and they run up and down only. TILT turns the window and its
+// streaks: upright at the centre, leaning either way toward the ends.
+// ROAM sets the window wandering over the frame: pinned at 0.
+{
+    name: "Edge Clone"
+    engine: "screen"
+    category: "transform"
+    input0: "test"
+
+    dials: [
+        {name: "WINDOW", bind: "p0", default: 0.5},
+        {name: "ZOOM", bind: "p1", default: 0.5},
+        {name: "GLOW", bind: "p2", default: 0.5},
+        {name: "ASPECT", bind: "p4", default: 0.5},
+        {name: "TILT", bind: "p5", default: 0.5},
+        {name: "ROAM", bind: "p6", default: 0.0}
+    ]
+
+    post: [
+        Glow{gate: 1 threshold: 0.6 strength: 0.2625 radius: 0.5}
+    ]
+
+    shader: draw.DrawVjFxScreen {
+        fx_color: fn(uv: vec2, content: vec4, cmix: float) -> vec4 {
+            let inset = 0.08 + 0.26 * self.user.x
+            // ASPECT: the inset shared between the axes, 1 and 1 at the centre.
+            let ax = min(inset * ((1.0 - self.user_b.x) * 2.0), 0.46)
+            let ay = min(inset * (self.user_b.x * 2.0), 0.46)
+            // ROAM: the window rides a slow ellipse, still at 0.
+            let t = self.time_beat.x
+            let roam = vec2(cos(t * 0.5), sin(t * 0.37)) * (self.user_b.z * 0.18)
+            let lo = vec2(ax, ay) + roam
+            let hi = vec2(1.0 - ax, 1.0 - ay) + roam
+            // TILT: the window frame turns about the centre; the turn and its
+            // undo are added as offsets to the plain coordinate.
+            let ta = (self.user_b.y - 0.5) * 1.1
+            let tc = cos(ta)
+            let ts = sin(ta)
+            let d = uv - vec2(0.5, 0.5)
+            let ru = uv + (vec2(d.x * tc + d.y * ts, -d.x * ts + d.y * tc) - d)
+            let zoom = 0.2 + 1.6 * self.user.y
+            let cr = clamp(ru, lo, hi) - vec2(0.5, 0.5)
+            let c = cr + (vec2(cr.x * tc - cr.y * ts, cr.x * ts + cr.y * tc) - cr)
+            let cw = c / zoom + vec2(0.5, 0.5)
+            let outside = 1.0 - step(lo.x, ru.x) * step(ru.x, hi.x) * step(lo.y, ru.y) * step(ru.y, hi.y)
+            let tex = self.tex0.sample(clamp(cw, vec2(0.0, 0.0), vec2(1.0, 1.0)))
+            let dim = 1.0 - 0.35 * outside * (0.2 + 1.6 * self.user.z)
+            return vec4(tex.xyz * dim, 1.0)
+        }
+    }
+}

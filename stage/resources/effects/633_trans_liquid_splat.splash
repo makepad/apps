@@ -1,0 +1,635 @@
+// LIQUID SPLAT: deck B comes in as a body of thick liquid. SHAPE picks
+// how it moves:
+// - plume (left): water wells up off the floor and shoots up as a thin
+//   jet; a bead snaps off its tip and the top opens into a bell of water
+//   leaning left, beads dripping off its rim; the bell spreads into a wide
+//   body whose sides roll out in curled lips, a wave rises on the left and
+//   rolls over to shut a dark pocket in under its crest, and the pocket
+//   necks into two beads that close last;
+// - corner: a wave rolls in from a corner: its crest runs along the top
+//   edge and hangs a tongue down in front of the water pouring down the
+//   side, then its foot sweeps the floor with drops kicked up and its
+//   front bulges out in round lobes; with a long BAND the sheet comes in
+//   as a lumpy ball that sags down the side and swells out, and deck B
+//   boils up inside it as bubbles that run into one round mass;
+// - splat: a drop off the middle pops into a blob with seven club arms of
+//   uneven length, each flinging a teardrop; it turns as it swells over
+//   the frame;
+// - flow (middle): a rippling front runs in from the side, its lobes
+//   growing, merging and splitting as it goes; thin jets shoot out of it,
+//   their necks snap and their heads fly on as beads; the deck A caught
+//   behind it is left as a few bubbles that close quickly;
+// - bulge: a round crest of water rolls in from the side and curls its lip
+//   over, then the whole edge follows as a rippling wave, faster and
+//   faster;
+// - swirl (right): a drop streaks down on a curve and splashes a crown of
+//   spikes and beads; a fat round column swells up out of the splash, tips
+//   over and bends round into a broad C over a dark pocket, and the water
+//   closes in from the floor and the side.
+// SIDE: the corner and the splat turn a quarter per step; the flow and
+// the bulge come from either side or up from the bottom; the plume and
+// the swirl rise from the ground, so SIDE only mirrors them.
+// BAND: how long a sheet in the palette's colours shows between the two
+// pictures (deck B follows the sheet the same way, later; behind the
+// bulge's sheet it comes as three round lobes, the middle one racing
+// ahead, leaving drops of the sheet in the gaps). At 0 deck B comes straight in over deck A.
+// PUSH pushes in on deck A as it is covered (1 = grows by half), SETTLE
+// brings deck B in zoomed (1 = from 1.7 times), DIM darkens deck A toward
+// the end; all three are nothing at the ends, so both end frames are
+// exactly the two pictures. The sheet is colour A shading to B.
+//
+// Pattern taught: each shape is a distance field of a few designed pieces
+// timed on the fader: tapered capsules for jets and streams, a thin sheet
+// along a curling, wobbling arc, beads on ballistic arcs for spray, crowns
+// of spikes, a rising floor or sweeping front as a wavy level, drops
+// stretched along their velocity, bubbles of deck A cut out with `max`, a
+// spiral arm as an arc measured in its own angle, and at the end the whole
+// field swelling so the last gaps round off and close. The dial picks one
+// shape for every pixel; SIDE turns the pixel first, and the frame's half
+// extents keep each shape filling any aspect without stretching it.
+{
+    name: "Liquid Splat"
+    engine: "transition"
+    color_a: #xffffff
+    color_b: #xd8e0e8
+    dials: [
+        {name: "BAND", bind: "p0", default: 0.0},
+        {name: "SHAPE", bind: "p1", default: 0.0},
+        {name: "SIDE", bind: "p2", default: 0.0},
+        {name: "PUSH", bind: "p4", default: 0.0},
+        {name: "SETTLE", bind: "p5", default: 0.0},
+        {name: "DIM", bind: "p6", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        // PUSH and DIM, only between the ends of the fader.
+        deck_a: fn(uv: vec2) -> vec4 {
+          let ft = clamp(self.user.w, 0.0, 1.0)
+          if (self.user_b.x + self.user_b.z) * ft * (1.0 - ft) > 0.0 {
+            let w = (uv - vec2(0.5, 0.5)) / (1.0 + 0.5 * self.user_b.x * ft) + vec2(0.5, 0.5)
+            let s = self.tex0.sample(min(max(w, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+            return vec4(s.xyz * (1.0 - 0.85 * self.user_b.z * ft), s.w)
+          }
+          return self.tex0.sample(min(max(uv, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+        }
+        // SETTLE: deck B read the same way.
+        deck_b: fn(uv: vec2) -> vec4 {
+          let ft = clamp(self.user.w, 0.0, 1.0)
+          if self.user_b.y * ft * (1.0 - ft) > 0.0 {
+            let w = (uv - vec2(0.5, 0.5)) / (1.0 + 0.7 * self.user_b.y * (1.0 - ft) * (1.0 - ft)) + vec2(0.5, 0.5)
+            return self.tex1.sample(min(max(w, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+          }
+          return self.tex1.sample(min(max(uv, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+        }
+        smin: fn(a: float, b: float, k: float) -> float {
+          let h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0)
+          return mix(b, a, h) - k * h * (1.0 - h)
+        }
+        // A capsule from a (radius ra) to b (radius rb).
+        taper: fn(q: vec2, a: vec2, b: vec2, ra: float, rb: float) -> float {
+          let ba = b - a
+          let h = clamp(dot(q - a, ba) / max(dot(ba, ba), 0.000001), 0.0, 1.0)
+          return length(q - a - ba * h) - mix(ra, rb, h)
+        }
+        // A bead stretched along its velocity v: round head r at c, a
+        // tail tapering to a point behind it.
+        drop: fn(q: vec2, c: vec2, v: vec2, r: float) -> float {
+            let vl = length(v)
+            let dir = v / max(vl, 0.0001)
+            return self.taper(q, c, c - dir * (r * 1.2 + vl * 0.025), r, r * 0.2)
+        }
+        // A thin sheet of water along an arc that curls in: from angle a0
+        // round c by span, its radius shrinking by k over the length, width
+        // w0 at its root tapering to a point.
+        curl: fn(q: vec2, c: vec2, R: float, a0: float, span: float, k: float, w0: float, ph: float) -> float {
+            let mut d = 9.0
+            let mut pa = c + vec2(cos(a0), sin(a0)) * R
+            for i in 0..12 {
+                let s = float(i + 1) / 12.0
+                let a = a0 + span * s
+                let pb = c + vec2(cos(a), sin(a)) * R * (1.0 - k * s) * (1.0 + 0.07 * sin(s * 7.0 + ph) * s)
+                let s0 = s - 1.0 / 12.0
+                d = self.smin(d, self.taper(q, pa, pb, w0 * (1.0 - s0 * 0.92) * (1.0 + 0.25 * sin(s0 * 9.0 - ph * 1.3)), w0 * (1.0 - s * 0.92) * (1.0 + 0.25 * sin(s * 9.0 - ph * 1.3))), w0 * 0.3)
+                pa = pb
+            }
+            return d
+        }
+        // Spray: n beads thrown from o along dir with spread, on ballistic
+        // arcs (gravity down), born at u0, gone after life.
+        spray: fn(q: vec2, o: vec2, dir: vec2, spread: float, sp: float, u: float, u0: float, life: float, r: float, seed: float) -> float {
+            let mut d = 9.0
+            for i in 0..5 {
+                let fi = float(i)
+                let h = hash12(vec2(fi, seed))
+                let tt = (u - u0 - 0.04 * life * fi) / life
+                if tt > 0.0 && tt < 1.0 {
+                let a = atan2(dir.y, dir.x) + spread * (h - 0.5) * 2.0
+                let v = vec2(cos(a), sin(a)) * sp * (0.6 + 0.6 * hash12(vec2(seed, fi)))
+                let c = o + v * tt + vec2(0.0, 1.4 * tt * tt * life)
+                let vv = v + vec2(0.0, 2.8 * tt * life)
+                d = min(d, self.drop(q, c, vv, r * (0.5 + 0.7 * h) * (1.0 - tt)))
+                }
+            }
+            return d
+        }
+        // An ellipse of radii r round the origin (approximate distance).
+        ell: fn(v: vec2, r: vec2) -> float {
+            let k0 = length(v / r)
+            let k1 = length(v / (r * r))
+            return k0 * (k0 - 1.0) / max(k1, 0.0001)
+        }
+        // Round beads thrown from o along dir on ballistic arcs, born at
+        // u0, gone after life; each stretched a little along its flight.
+        beads: fn(q: vec2, o: vec2, dir: vec2, spread: float, sp: float, u: float, u0: float, life: float, r: float, seed: float) -> float {
+            let mut d = 9.0
+            for i in 0..4 {
+                let fi = float(i)
+                let h = hash12(vec2(fi, seed))
+                let tt = (u - u0 - 0.05 * life * fi) / life
+                if tt > 0.0 && tt < 1.0 {
+                let a = atan2(dir.y, dir.x) + spread * (h - 0.5) * 2.0
+                let v = vec2(cos(a), sin(a)) * sp * (0.6 + 0.6 * hash12(vec2(seed, fi)))
+                let c = o + v * tt + vec2(0.0, 1.2 * tt * tt * life)
+                let vv = v + vec2(0.0, 2.4 * tt * life)
+                let rb = r * (0.55 + 0.6 * h) * (1.0 - tt * tt)
+                d = min(d, self.taper(q, c, c - normalize(vv) * rb * 1.2, rb, rb * 0.75))
+                }
+            }
+            return d
+        }
+        // THE PLUME: water wells up off the floor and shoots up as a thin
+        // jet; a bead necks off its tip and snaps away, and the top opens
+        // into a bell of water leaning left, hollow underneath, beads
+        // dripping off its rim. The bell spreads into a wide body with
+        // wobbling sides that roll out in curled lips; a wave rises on the
+        // left, rolls over to the right and shuts a dark pocket of deck A
+        // in under its crest, throwing beads off its lip. The pocket
+        // shrinks, necks into two beads and they close last.
+        shape_plume: fn(q: vec2, u: float, hx: float, hy: float) -> float {
+            let f = u * 49.0
+            let sx = min(hx / 0.889, 1.0)
+            let wd = max(hx / 0.889, 1.0)
+            // the jet, out of a swell on the floor
+            let ht = 0.07 * smoothstep(0.5, 3.5, f) + 0.43 * smoothstep(3.5, 8.5, f) + 0.1 * smoothstep(8.5, 11.0, f)
+            let sw = smoothstep(3.0, 6.0, f) * (1.0 - smoothstep(10.0, 14.0, f))
+            let base = vec2(0.13 * sx, hy + 0.04)
+            let tip = vec2((0.13 - 0.15 * smoothstep(5.0, 11.0, f) + 0.015 * sin(f * 0.5) * sw) * sx, hy - ht)
+            let mid = vec2((0.1 + 0.02 * sin(f * 0.4 + 0.5)) * sx, hy - ht * 0.5)
+            let rj = 0.02 + 0.012 * smoothstep(4.0, 9.0, f)
+            let mut d = self.smin(self.taper(q, base, mid, rj * 2.2, rj * 1.05), self.taper(q, mid, tip, rj * 1.05, rj * 1.35), 0.03)
+            // a bead necks off the tip and snaps away up
+            let bg = smoothstep(5.5, 7.0, f) * (1.0 - smoothstep(10.0, 11.5, f))
+            let bc = tip - vec2(0.01 * sx, 0.05 + 0.1 * smoothstep(7.0, 10.0, f))
+            let rn = 0.013 * (1.0 - smoothstep(6.5, 8.0, f))
+            d = self.smin(d, min(length(q - bc) - 0.026 * bg, self.taper(q, tip, bc, rn, rn)) + (1.0 - step(0.001, bg)) * 9.0, 0.012)
+            // the bell: a leaning dome of water, skewed so its top runs
+            // ahead to the right; two curtains hang off it and curl in at
+            // their rims, hollow underneath, until it fills and spreads
+            let rx = 0.13 * smoothstep(8.5, 11.0, f) + 0.24 * smoothstep(10.5, 15.5, f) + 0.12 * smoothstep(15.0, 20.0, f) + 0.16 * smoothstep(19.0, 25.0, f) + (0.2 * smoothstep(24.0, 31.0, f) + 0.3 * smoothstep(30.0, 38.0, f)) * wd
+            let ry = 0.09 * smoothstep(8.5, 11.0, f) + 0.22 * smoothstep(10.5, 15.5, f) + 0.12 * smoothstep(15.0, 20.0, f) + 0.1 * smoothstep(19.0, 26.0, f) + 0.15 * smoothstep(26.0, 34.0, f)
+            let c = vec2((0.03 - 0.03 * smoothstep(9.0, 20.0, f)) * sx, 0.0 - 0.06 - 0.08 * smoothstep(9.0, 15.0, f) + 0.06 * smoothstep(18.0, 30.0, f))
+            let kk = 0.45 * smoothstep(11.0, 17.0, f) * (1.0 - 0.6 * smoothstep(22.0, 32.0, f))
+            let v0 = q - c
+            let v = vec2(v0.x + kk * v0.y, v0.y)
+            let th = atan2(v.y, v.x)
+            let wob = 1.0 + (0.04 * sin(2.0 * th + 0.7 + 0.04 * f) + 0.035 * sin(3.0 * th + 2.0 - 0.06 * f) + 0.02 * sin(4.0 * th + 1.0 + 0.09 * f) + 0.006 * sin(6.0 * th - 0.12 * f)) * (0.35 + 0.65 * smoothstep(15.0, 22.0, f))
+            let full = self.ell(v, vec2(rx, ry) * wob + 0.0001)
+            // hollow underneath while it opens; its rims round off
+            let hg = smoothstep(10.0, 13.0, f) * (1.0 - smoothstep(17.0, 23.0, f))
+            let hol = self.ell(v - vec2(0.0 - 0.15 * rx, 0.76 * ry), vec2(0.56 * rx, 0.42 * ry) * hg + 0.0001)
+            let mut bell = 0.0 - self.smin(0.0 - full, hol + (1.0 - step(0.001, hg)) * 9.0, 0.05)
+            // the rims thicken into beads that neck off and fall
+            let rg = smoothstep(11.5, 14.0, f) * (1.0 - smoothstep(20.0, 22.0, f))
+            let rs = smoothstep(16.5, 18.0, f)
+            let rfl = max(f - 17.0, 0.0) / 30.0
+            for i in 0..2 {
+                let ta = 1.2 + 1.15 * float(i)
+                let rv = vec2(rx * cos(ta), ry * sin(ta)) * 0.96
+                let rp = c + vec2(rv.x - kk * rv.y, rv.y)
+                let bp = rp + vec2((0.3 - 0.6 * float(i)) * rfl, 2.0 * rfl * rfl + 0.4 * rfl)
+                let rbd = (0.075 - 0.015 * float(i)) * ry * 1.4 * rg
+                let nkr = self.taper(q, rp, bp, rbd * 0.5 * (1.0 - rs), rbd * 0.5 * (1.0 - rs)) + step(0.999, rs) * 9.0
+                bell = self.smin(bell, min(length(q - bp) - rbd, nkr) + (1.0 - step(0.0005, rbd)) * 9.0, 0.02 * (1.0 - rs) + 0.001)
+            }
+            d = self.smin(d, bell + (1.0 - step(8.5, f)) * 9.0, 0.03)
+            // the jet swells into a column with wobbling sides
+            let cgo = smoothstep(8.5, 11.0, f)
+            let rb = 0.025 + 0.075 * smoothstep(8.0, 13.0, f) + 0.29 * smoothstep(13.0, 24.0, f) + 0.33 * smoothstep(24.0, 34.0, f) * wd
+            let rt = 0.02 + 0.05 * smoothstep(10.0, 14.0, f) + 0.15 * smoothstep(15.0, 22.0, f) + 0.3 * smoothstep(21.0, 30.0, f)
+            let ctop = mix(tip + vec2(0.0, 0.05), c + vec2(0.0, 0.2 * ry), cgo)
+            let col = self.taper(q, vec2((0.13 - 0.06 * smoothstep(12.0, 24.0, f) + 0.02 * sin(f * 0.13)) * sx, hy + 0.06), ctop, rb, rt) + 0.018 * sin(q.y * 11.0 - f * 0.35) * smoothstep(12.0, 18.0, f)
+            d = self.smin(d, col, 0.07)
+            // and spreads over the floor
+            let pw = 0.1 + 0.14 * smoothstep(13.0, 19.0, f) + 0.16 * smoothstep(19.0, 24.0, f) + 0.14 * smoothstep(24.0, 29.0, f) + 0.42 * smoothstep(29.0, 35.0, f) * wd
+            d = self.smin(d, self.ell(q - vec2((0.07 + 0.2 * smoothstep(20.0, 32.0, f)) * sx, hy + 0.05), vec2(pw, 0.06 + 0.08 * smoothstep(15.0, 32.0, f))) + 0.012 * sin(q.x * 14.0 + f * 0.3), 0.1)
+            // the corners and the last gaps close
+            d = d - 0.5 * pow(smoothstep(32.0, 45.0, f), 1.3)
+            // a bay of deck A comes down into the top of the water; its
+            // mouth pinches shut (beads drop in off the meeting lips), and
+            // the pocket left shrinks, necks into two beads and closes
+            let cc = vec2(0.0 - 0.26 * sx, 0.0 - 0.2)
+            let sl = 1.0 - smoothstep(13.0, 20.5, f)
+            let pc = cc + vec2(0.22 * sl - 0.06 * (1.0 - smoothstep(24.0, 30.0, f)) - 0.07 * smoothstep(29.0, 40.0, f), 0.0 - 0.07 * (1.0 - smoothstep(24.0, 30.0, f)) + 0.02 * smoothstep(29.0, 40.0, f) - 0.35 * sl)
+            let ps = 0.6 + 0.4 * sx
+            let pr = vec2(0.22 - 0.09 * smoothstep(29.0, 35.0, f), 0.17 - 0.065 * smoothstep(29.0, 35.0, f)) * ps
+            let nk = smoothstep(31.5, 36.5, f)
+            let pdir = vec2(0.86, 0.5)
+            let b1 = pc - pdir * pr.x * 0.45 * nk
+            let b2 = pc + pdir * pr.x * 0.55 * nk
+            let r1 = mix(pr.y, (0.075 - 0.075 * smoothstep(37.0, 43.5, f)) * ps, nk)
+            let r2 = mix(pr.y, (0.05 - 0.05 * smoothstep(36.0, 40.5, f)) * ps, nk)
+            let pa = atan2(q.y - pc.y, q.x - pc.x)
+            let pw2 = 1.0 + 0.14 * sin(2.0 * pa + 0.4 + 0.05 * f) + 0.1 * sin(3.0 * pa - 1.0 - 0.08 * f)
+            let pk = mix(self.ell(vec2(q.x - pc.x + 0.25 * (q.y - pc.y), q.y - pc.y), pr * pw2), self.smin(length(q - b1) - r1, length(q - b2) - r2, 0.04 * (1.0 - nk) + 0.002), nk)
+            let mo = 0.21 * ps * (1.0 - smoothstep(25.5, 29.0, f))
+            let bay = self.smin(pk, self.taper(q, pc, pc + vec2(0.03, 0.0 - 0.5), mo, mo * 1.5) + (1.0 - step(0.001, mo)) * 9.0, 0.06)
+            d = max(d, 0.0 - bay - (1.0 - step(16.0, f)) * 9.0 - step(43.5, f) * 9.0)
+            d = min(d, self.beads(q, pc + vec2(0.03, 0.0 - 0.24), vec2(0.25, 1.0), 0.5, 0.45, u, 27.5 / 49.0, 0.12, 0.016, 9.0))
+            // a few specks of deck A caught in the water rise and close
+            let mut sp = 9.0
+            for i in 0..3 {
+                let fi = float(i)
+                let SP = array(vec2(0.14, 0.0 - 0.02), vec2(0.32, 0.2), vec2(0.0 - 0.08, 0.27))
+                let t0 = 19.0 + fi * 2.5
+                let sl = smoothstep(t0, t0 + 1.5, f) * (1.0 - smoothstep(t0 + 4.0, t0 + 7.0, f))
+                let sc = SP[i] * vec2(sx, 1.0) + vec2(0.01 * (f - t0), 0.0 - 0.012 * (f - t0))
+                sp = min(sp, length(q - sc) - (0.01 + 0.004 * fi) * sl + (1.0 - step(0.001, sl)) * 9.0)
+            }
+            return max(d, 0.0 - sp)
+        }
+        // THE CORNER: a wave rolls in from the top right corner. Its crest
+        // runs along the top edge first and hangs a tongue down in front
+        // of the water pouring down the side; then the foot of the wave
+        // sweeps out along the floor with a few drops kicked up off it, the
+        // front bulging out in round lobes, and the top left corner closes
+        // last. The front is a profile down the frame: how far the water
+        // has come from the side at the top, the middle and the floor.
+        // With a long band the corner fills another way: the sheet comes in
+        // as a lumpy ball of water at the corner that sags down the side
+        // and swells out over the frame; deck B follows as a cluster of
+        // bubbles boiling up inside it that run together into one round
+        // mass and roll out after it.
+        corner_ball: fn(q: vec2, u: float, hx: float, hy: float, sec: float) -> float {
+            let c = vec2(hx - 0.12, 0.0 - hy + 0.04)
+            let w = q - c
+            let r = length(w)
+            let th = atan2(w.y, w.x)
+            if sec < 0.5 {
+                let R = 0.1 + 0.5 * u + 1.6 * pow(smoothstep(0.55, 1.0, u), 3.0)
+                let lob = 1.0 + (0.12 * sin(th * 3.0 + 4.0 + u * 2.0) + 0.05 * sin(th * 7.0 - u * 5.0)) * (1.0 - smoothstep(0.7, 1.0, u))
+                let mut d = r - R * lob
+                // the lump sagging down the side
+                let sg = smoothstep(0.15, 0.5, u)
+                let sc = vec2(hx - 0.04, 0.0 - hy + 0.1 + 0.5 * sg)
+                let sr = (0.06 + 0.16 * sg) * (1.0 + 0.8 * smoothstep(0.5, 0.9, u))
+                d = self.smin(d, self.taper(q, c + vec2(0.06, 0.05), sc, 0.05 + 0.05 * sg, sr), 0.08)
+                return d
+            }
+            // deck B: bubbles boiling up near the corner, running together
+            // into one round mass that rolls out and down
+            let g = (0.05 + 0.8 * u + 1.2 * u * u + 2.0 * pow(smoothstep(0.75, 1.0, u), 2.0)) * 0.8
+            let one = smoothstep(0.25, 0.6, u)
+            let bc = vec2(hx - 0.15 - 0.6 * u, 0.0 - hy + 0.1 + 0.4 * u)
+            let mut d = length(q - bc) - g * (0.45 + 0.25 * one)
+            for i in 0..8 {
+                let fi = float(i)
+                let h = hash12(vec2(fi, 9.1))
+                let ang = fi * 0.785 + 0.5 * h + u * 1.5
+                let oc = bc + vec2(cos(ang), sin(ang)) * g * (0.5 + 0.3 * h) * (1.0 - 0.4 * one)
+                d = self.smin(d, length(q - oc) - g * (0.16 + 0.12 * h) * (1.0 + 0.2 * sin(u * 9.0 + fi)), 0.03 + 0.1 * one)
+            }
+            // the mass stays fed from the corner
+            d = self.smin(d, length(q - vec2(hx + 0.05, 0.0 - hy - 0.05)) - g * 0.75 * one, 0.15 * one + 0.001)
+            // a few bubbles of the sheet still caught inside
+            for i in 0..3 {
+                let fi = float(i)
+                let hc = bc + vec2(0.06 + 0.12 * fi, 0.0 - 0.05 - 0.04 * fi) * g
+                d = max(d, 0.0 - (length(q - hc) - 0.012 * (1.0 + fi * 0.3) * smoothstep(0.2, 0.4, u) * (1.0 - smoothstep(0.7, 0.85, u))))
+            }
+            return d
+        }
+        shape_corner: fn(q: vec2, u: float, hx: float, hy: float, sec: float) -> float {
+            let f = u * 26.0
+            let sx = hx / 0.889
+            let a = (hx - q.x) / sx
+            let b = (q.y + hy) / (2.0 * hy)
+            let top = 0.75 * smoothstep(0.0, 6.0, f) + 0.95 * smoothstep(10.0, 19.0, f) + 0.3 * smoothstep(17.0, 20.0, f)
+            let mid = 0.35 * smoothstep(2.0, 8.0, f) + 0.55 * smoothstep(8.0, 10.5, f) + 0.45 * smoothstep(10.0, 14.0, f) + 0.75 * smoothstep(14.0, 18.0, f)
+            let bot = 0.1 * smoothstep(3.0, 8.0, f) + 0.9 * smoothstep(7.5, 10.5, f) + 0.95 * smoothstep(10.0, 19.0, f) + 0.2 * smoothstep(17.0, 20.0, f)
+            let l0 = (2.0 * b - 1.0) * (b - 1.0)
+            let l1 = 4.0 * b * (1.0 - b)
+            let l2 = b * (2.0 * b - 1.0)
+            let live = smoothstep(2.0, 6.0, f) * (1.0 - smoothstep(15.0, 19.0, f))
+            let lobes = (0.06 * sin(b * 8.0 - f * 0.3 + 1.0) + 0.03 * sin(b * 17.0 + f * 0.6)) * live
+            // the round lobe the foot pushes out low down
+            let lobe = 0.5 * smoothstep(8.5, 12.0, f) * (1.0 - smoothstep(15.0, 19.0, f)) * exp(0.0 - (b - 0.68) * (b - 0.68) / 0.09)
+            let front = top * l0 + mid * l1 + bot * l2 + lobes + lobe
+            let mut d = (a - front) * sx * 0.8
+            // the tongue hanging down off the crest
+            let tg = smoothstep(2.5, 6.0, f) * (1.0 - smoothstep(10.0, 13.0, f))
+            let ta = vec2(hx - sx * (top - 0.08), 0.0 - hy - 0.02)
+            let tl = 2.0 * hy * (0.06 + 0.45 * smoothstep(3.0, 8.0, f))
+            let tm = ta + vec2(0.0 - sx * 0.05, tl * 0.55)
+            let tb = ta + vec2(sx * (0.04 + 0.03 * sin(f * 0.7)), tl)
+            let tw = sx * (0.4 + 0.6 * tg)
+            let tongue = self.smin(self.taper(q, ta, tm, 0.06 * tw, 0.045 * tw), self.taper(q, tm, tb, 0.045 * tw, 0.04 * tw), 0.03)
+            d = self.smin(d, tongue + (1.0 - step(0.001, tg)) * 9.0, 0.06)
+            // drops kicked up off the foot as it sweeps the floor
+            for i in 0..3 {
+                let fi = float(i)
+                let gk = smoothstep(8.0 + fi, 9.5 + fi, f) * (1.0 - smoothstep(12.0 + fi, 14.5 + fi, f))
+                let fx = hx - sx * (bot - 0.12 - 0.17 * fi)
+                let fb = vec2(fx, hy + 0.02)
+                let ft = fb + vec2(0.03 * sin(fi * 2.3 + f * 0.5), 0.0 - 2.0 * hy * (0.08 + 0.1 * gk * (1.0 + 0.4 * sin(fi * 1.7))))
+                d = self.smin(d, self.taper(q, fb, ft, 0.035 * sx, 0.03 * sx) + (1.0 - step(0.001, gk)) * 9.0, 0.04)
+            }
+            // a long band turns it into the ball
+            let bl = smoothstep(0.35, 0.65, self.user.x)
+            if bl > 0.0 {
+                return mix(d, self.corner_ball(q, u, hx, hy, sec), bl)
+            }
+            return d
+        }
+        // THE SPLAT, off the middle (lower left).
+        shape_splat: fn(q: vec2, u: float, hx: float, hy: float) -> float {
+          let hd = sqrt(hx * hx + hy * hy)
+          let c = vec2(0.0 - 0.27 * hx, 0.16 * hy)
+          let w = q - c
+          let rot = 0.3 * u
+          let a = atan2(w.y, w.x) - rot
+          let s = smoothstep(0.0, 0.1, u)
+          let fl = smoothstep(0.42, 0.95, u)
+          let R = 0.015 + 0.09 * s + 0.08 * smoothstep(0.08, 0.45, u) + 2.1 * hd * fl * fl
+          let mut d = length(w) - R * (1.0 + 0.1 * sin(4.0 * a + 1.0) + 0.06 * sin(7.0 * a - 2.0 + 2.0 * u))
+          for j in 0..3 {
+            let fj = float(j)
+            let aj = fj * 2.1 + 0.6 + rot
+            let lc = vec2(cos(aj), sin(aj)) * R * (0.75 + 0.1 * fj)
+            d = self.smin(d, length(w - lc) - R * (0.5 - 0.08 * fj), 0.05)
+          }
+          for i in 0..7 {
+            let fi = float(i)
+            let h1 = 0.5 + 0.5 * sin(fi * 12.9898 + 4.1)
+            let h2 = 0.5 + 0.5 * sin(fi * 7.233 + 1.3)
+            let ang = fi * 0.8976 + 0.35 * sin(fi * 2.3) + rot
+            let dir = vec2(cos(ang), sin(ang))
+            let nrm = vec2(0.0 - dir.y, dir.x)
+            let ln = R + (0.04 + 0.16 * h1) * s + (0.1 + 0.32 * h1 * h1) * smoothstep(0.06, 0.5, u)
+            let r = (0.012 + 0.03 * h2) * (0.6 + 0.6 * smoothstep(0.05, 0.4, u))
+            let tip = dir * ln + nrm * (h2 - 0.5) * 0.12 * smoothstep(0.1, 0.5, u)
+            let mid = dir * (R + ln) * 0.5 + nrm * (h2 - 0.5) * 0.08
+            d = self.smin(d, self.taper(w, dir * R * 0.6, mid, r * 1.6, r * 0.8), 0.04)
+            d = self.smin(d, self.taper(w, mid, tip, r * 0.8, r * 1.1), 0.03)
+            d = self.smin(d, length(w - tip) - r * 1.5, 0.025)
+            let fly = 0.04 + (0.15 + 0.2 * h2) * smoothstep(0.05, 0.42, u)
+            let dp = tip + dir * fly
+            let rd = (0.014 + 0.014 * h1) * smoothstep(0.03, 0.08, u) * (1.0 - smoothstep(0.42, 0.56, u))
+            d = min(d, self.taper(w, dp, dp - dir * rd * 3.0, rd, rd * 0.25) + (1.0 - step(0.0001, rd)) * 2.0)
+          }
+          return d
+        }
+        // THE FLOW, in from the left edge (-hx). Its front at fader u.
+        flow_x: fn(u: float, hx: float) -> float {
+            let e = smoothstep(0.04, 0.86, u)
+            return (2.0 * hx + 0.35) * (0.6 * e + 0.4 * e * e) - 0.12
+        }
+        // The front runs in rippling: its edge is a few travelling waves
+        // whose sizes keep changing, so its lobes grow, merge and split;
+        // thin jets shoot out of it, stretch, and snap into beads that fly
+        // on; the deck A caught behind it is left as a few bubbles that
+        // close quickly.
+        shape_flow: fn(q: vec2, u: float, hx: float, hy: float) -> float {
+            let x = q.x + hx
+            let f = u * 49.0
+            let y = q.y
+            let a1 = 0.05 + 0.03 * sin(f * 0.21)
+            let a2 = 0.035 + 0.025 * sin(f * 0.33 + 1.0)
+            let a3 = 0.02 + 0.015 * sin(f * 0.47 + 2.0)
+            let wv = a1 * sin(y * 5.0 + f * 0.35) + a2 * sin(y * 9.0 - f * 0.5 + 1.3) + a3 * sin(y * 17.0 + f * 0.8)
+            let xf = self.flow_x(u, hx) + 0.12 * y + wv * smoothstep(0.02, 0.1, u)
+            let mut d = x - xf
+            // jets: each shoots out of the front, thins, its neck snaps and
+            // its head flies on as a bead
+            for i in 0..5 {
+                let fi = float(i)
+                let h = hash12(vec2(fi, 4.2))
+                let t0 = 0.06 + 0.15 * fi + 0.05 * h
+                let tt = (u - t0) / 0.13
+                if tt > 0.0 && tt < 1.6 {
+                    let yy = (0.0 - 0.38 + 0.76 * fract(fi * 0.618 + 0.2)) * hy * 2.0
+                    let x0 = self.flow_x(t0, hx) + 0.12 * yy
+                    let ln = 0.1 + 0.32 * min(tt, 1.0)
+                    let ang = (h - 0.5) * 0.7
+                    let dir = vec2(cos(ang), sin(ang))
+                    let hd = vec2(x0, yy) + dir * (ln + 0.25 * max(tt - 1.0, 0.0))
+                    let neck = 1.0 - smoothstep(0.75, 1.0, tt)
+                    let rh = 0.032 + 0.014 * h
+                    let jet = self.taper(vec2(x, y), vec2(x0 - 0.05, yy), hd - dir * rh, 0.06 * neck + 0.0001, 0.018 * neck + 0.0001) + (1.0 - step(0.001, neck)) * 9.0
+                    d = self.smin(d, jet, 0.04)
+                    d = min(d, length(vec2(x, y) - hd) - rh * (1.0 - smoothstep(1.2, 1.6, tt)))
+                }
+            }
+            // a few bubbles of deck A behind the front, closing quickly
+            for j in 0..4 {
+                let fj = float(j)
+                let tj = 0.2 + 0.14 * fj
+                let h2 = hash12(vec2(fj, 9.3))
+                let by = (0.0 - 0.35 + 0.7 * h2) * hy * 2.0
+                let bx = self.flow_x(tj, hx) + 0.12 * by - 0.08
+                let rb = (0.03 + 0.02 * h2) * (1.0 - smoothstep(tj, tj + 0.1, u)) * step(tj, u)
+                d = max(d, rb - length(vec2(x - bx, y - by)))
+            }
+            return d
+        }
+        // THE BULGE, in from the left edge (-hx): a round crest of water
+        // rolls in, leans forward and curls its lip over, then the whole
+        // edge follows as a rippling wave, faster and faster; with BAND
+        // deck B comes behind the sheet as three round lobes, the middle one
+        // racing ahead, leaving drops of the sheet caught between them.
+        shape_bulge: fn(q: vec2, u: float, hx: float, hy: float, sec: float) -> float {
+            let x = q.x + hx
+            let y = q.y
+            let f = u * 30.0
+            let mut d = 1.0
+            if sec < 0.5 {
+                let E = (2.0 * hx + 0.45) * pow(smoothstep(8.0, 28.0, f), 1.6)
+                let cy = 0.05 - 0.06 * smoothstep(0.0, 12.0, f)
+                let H = 0.05 + 0.4 * smoothstep(0.0, 10.0, f)
+                let gy = (y - cy) / (0.2 + 0.08 * smoothstep(0.0, 12.0, f))
+                let crest = H * exp(0.0 - gy * gy) * (1.0 + 0.15 * sin(f * 0.6))
+                let rip = 0.025 * sin(y * 8.0 - f * 0.7) + 0.015 * sin(y * 15.0 + f)
+                d = x - E - crest - rip * smoothstep(1.0, 6.0, f)
+                // the crest's lip curls over at its leading top
+                let lp = vec2(E + H * 0.8, cy - 0.06)
+                let g = smoothstep(4.0, 9.0, f) * (1.0 - smoothstep(16.0, 22.0, f))
+                let Rl = 0.05 + 0.07 * smoothstep(4.0, 12.0, f)
+                d = self.smin(d, self.curl(vec2(x, y), lp + vec2(0.0 - Rl * 0.2, Rl), Rl, 0.0 - 1.9, 3.4 * g, 0.4, 0.045 * g + 0.0001, f) + (1.0 - step(0.001, g)) * 9.0, 0.02)
+                d = min(d, self.spray(vec2(x, y), lp + vec2(Rl, 0.0), vec2(1.0, 0.0 - 0.6), 0.7, 0.8, u, 0.25, 0.25, 0.017, 13.0))
+            }
+            if sec > 0.5 {
+                // deck B: comes in behind the sheet as three round lobes,
+                // the middle one racing ahead as a long tongue; they run
+                // together and leave drops of the sheet caught in the gaps
+                // between them, in two rows, that shrink away
+                let E2 = 0.2 * smoothstep(0.15, 0.27, u) + 0.35 * smoothstep(0.27, 0.33, u) + (2.0 * hx - 0.25) * smoothstep(0.32, 0.43, u)
+                let fade = 1.0 - smoothstep(0.35, 0.43, u)
+                let lm = (0.45 * smoothstep(0.17, 0.27, u) + 0.6 * smoothstep(0.27, 0.33, u)) * fade
+                let lt = (0.2 * smoothstep(0.17, 0.27, u) + 0.2 * smoothstep(0.27, 0.33, u)) * fade
+                let lb = (0.25 * smoothstep(0.17, 0.27, u) + 0.2 * smoothstep(0.27, 0.33, u)) * fade
+                // three tongues, fat at the root and round at the tip
+                let pq = vec2(x, y)
+                d = x - E2 - 0.02 * sin(y * 9.0 - u * 20.0)
+                d = self.smin(d, self.taper(pq, vec2(E2 - 0.15, 0.0 - 0.08), vec2(E2 + lm, 0.0 - 0.06), 0.22, 0.09) + (1.0 - step(0.001, lm)) * 9.0, 0.12)
+                d = self.smin(d, self.taper(pq, vec2(E2 - 0.15, 0.0 - 0.4), vec2(E2 + lt, 0.0 - 0.38), 0.15, 0.1) + (1.0 - step(0.001, lt)) * 9.0, 0.1)
+                d = self.smin(d, self.taper(pq, vec2(E2 - 0.15, 0.31), vec2(E2 + lb, 0.3), 0.16, 0.1) + (1.0 - step(0.001, lb)) * 9.0, 0.1)
+                for i in 0..6 {
+                    let fi = float(i)
+                    let h = hash12(vec2(fi, 3.3))
+                    let row = step(2.5, fi)
+                    let k = fi - 3.0 * row
+                    let dc = vec2(0.2 + 0.18 * k + 0.05 * h + 0.75 * smoothstep(0.27, 0.48, u), mix(0.0 - 0.24, 0.15, row) + 0.02 * (h - 0.5))
+                    let dr = (0.6 + 0.5 * h) * smoothstep(0.24, 0.28, u) * (1.0 - smoothstep(0.5 + 0.3 * h, 0.85 + 0.1 * h, u))
+                    let hole = length((vec2(x, y) - dc) * vec2(0.45, 1.0)) - 0.018 * dr
+                    d = max(d, 0.0 - hole - (1.0 - step(0.001, dr)) * 9.0)
+                }
+            }
+            return d
+        }
+        // THE SWIRL: a drop streaks down and splashes a crown of spikes and
+        // beads off the floor; out of the splash a fat round column of water
+        // swells up, its top tips over to the right and curls round as a
+        // thick wave, wrapping a dark pocket inside it, the lip thinning as
+        // it winds; then the water closes in from the floor and the side.
+        shape_swirl: fn(q: vec2, u: float, hx: float, hy: float) -> float {
+            let f = u * 20.0
+            let sx = min(hx / 0.889, 1.0)
+            let mut d = 9.0
+            // the falling drop, stretched along its fall
+            let tf = clamp(f / 5.0, 0.0, 1.0)
+            if f < 5.2 {
+                let p0 = vec2(0.14 * sx, 0.0 - 0.56)
+                let p1 = vec2(0.0 - 0.1 * sx, hy - 0.02)
+                let c = mix(p0, p1, vec2(1.0 - (1.0 - tf) * (1.0 - tf), tf * tf))
+                let v = vec2(2.0 * (1.0 - tf) * (p1.x - p0.x), 2.0 * tf * (p1.y - p0.y))
+                d = min(d, self.taper(q, c, c - normalize(v + vec2(0.0001, 0.0)) * (0.16 + 0.14 * tf), 0.024 + 0.008 * tf, 0.004))
+            }
+            // the splash crown where it lands
+            let sp = clamp((f - 5.0) / 4.0, 0.0, 1.0)
+            if sp > 0.0 && sp < 1.0 {
+                let o = vec2(0.0 - 0.1 * sx, hy)
+                for i in 0..5 {
+                    let fi = float(i) - 2.0
+                    let a = 0.0 - 1.5708 + fi * 0.32
+                    let L = (0.16 + 0.12 * (1.0 - abs(fi) * 0.3)) * sin(3.14159 * sp)
+                    let tip = o + vec2(cos(a), sin(a)) * L
+                    d = min(d, self.taper(q, o, tip, 0.026 * (1.0 - sp), 0.005))
+                    let bd = tip + vec2(cos(a), sin(a)) * (0.03 + 0.1 * sp) + vec2(0.0, 0.25 * sp * sp)
+                    d = min(d, length(q - bd) - 0.016 * (1.0 - sp))
+                }
+            }
+            // the column: a fat round-topped body of water swelling up out
+            // of the splash
+            let x0 = 0.0 - 0.1 * sx
+            let H = 0.2 * smoothstep(4.5, 6.5, f) + 0.22 * smoothstep(6.0, 9.0, f) + 0.2 * smoothstep(8.5, 11.5, f)
+            let cw = (0.08 + 0.13 * smoothstep(4.5, 7.0, f) - 0.05 * smoothstep(8.5, 11.0, f) + 0.04 * smoothstep(10.0, 13.0, f)) * max(sx, 0.6)
+            let top = vec2(x0 + 0.11 * smoothstep(5.0, 9.0, f) - 0.14 * smoothstep(9.0, 12.5, f), hy - H)
+            let cm = vec2(x0 - 0.04 - 0.14 * smoothstep(9.0, 12.5, f), hy - H * 0.5)
+            let col = self.smin(self.taper(q, vec2(x0 - 0.06, hy + 0.08), cm, cw * 0.9, cw), self.taper(q, cm, top, cw, cw * 1.1), 0.04)
+            d = min(d, col + (1.0 - step(5.0, f)) * 9.0)
+            // the wave: from the column's top it tips over to the right and
+            // curls round clockwise, thick, its lip thinning as it winds
+            let gw = smoothstep(7.5, 13.0, f)
+            let R = (0.16 + 0.32 * smoothstep(8.0, 11.5, f)) * max(sx, 0.6)
+            let C = top + vec2(R * 1.1, 0.3 * smoothstep(9.0, 13.0, f))
+            let span = 3.8 * gw
+            let cwv = cw * (1.0 + 0.25 * smoothstep(10.0, 14.0, f))
+            if span > 0.01 {
+                let mut pa = top
+                for i in 0..14 {
+                    let t1 = float(i + 1) / 14.0
+                    let t0 = float(i) / 14.0
+                    let an = 3.14159265 + span * t1
+                    let pb = C + vec2(cos(an), sin(an)) * R * (1.0 - 0.15 * t1 * t1 * t1) * (1.0 + 0.05 * sin(t1 * 6.0 + f))
+                    let w0 = cwv * (1.0 + 0.5 * gw * sin(3.14159 * t0)) * (1.0 - 0.75 * t0 * t0 * t0)
+                    let w1 = cwv * (1.0 + 0.5 * gw * sin(3.14159 * t1)) * (1.0 - 0.75 * t1 * t1 * t1)
+                    d = self.smin(d, self.taper(q, pa, pb, w0, w1), 0.03)
+                    pa = pb
+                }
+            }
+            // spray thrown off the lip as it curls
+            let la = 3.14159265 + span
+            let lip = C + vec2(cos(la), sin(la)) * R * 0.55
+            d = min(d, self.spray(q, lip, vec2(0.0 - 0.8, 0.0 - 0.8), 0.8, 0.9, u, 0.6, 0.2, 0.016, 17.0))
+            // the water closes in round the spiral
+            let lv = 0.0 - 0.05 + 1.1 * pow(smoothstep(14.0, 19.5, f), 1.3)
+            let sea = hy - lv + 0.04 * sin(q.x * 6.0 - f * 0.8) - q.y
+            d = self.smin(d, sea, 0.06)
+            // and from the left side, behind the wave
+            let wall = q.x + hx + 0.1 - 1.3 * hx * pow(smoothstep(14.5, 19.0, f), 1.2) + 0.04 * sin(q.y * 7.0 + f * 0.7)
+            d = self.smin(d, wall, 0.08)
+            return d - 0.25 * pow(smoothstep(15.5, 19.8, f), 1.5)
+        }
+        // Distance to the liquid (negative inside) at fader position u;
+        // sec is 1 for deck B's liquid behind the sheet.
+        liquid: fn(p: vec2, u: float, sec: float) -> float {
+          let asp = self.aspect()
+          let shape = floor(clamp(self.user.y, 0.0, 1.0) * 5.0 + 0.5)
+          let side = floor(clamp(self.user.z, 0.0, 1.0) * 3.0 + 0.5)
+          let quarter = step(0.5, shape) * (1.0 - step(2.5, shape))
+          let edge = step(2.5, shape) * (1.0 - step(4.5, shape))
+          let par = side - 2.0 * floor(side / 2.0)
+          let mir = (1.0 - quarter) * par
+          let up = mix(1.0, 3.0, step(3.5, shape))
+          let k = quarter * side + edge * step(1.5, side) * up
+          let pm = vec2(p.x * (1.0 - 2.0 * mir), p.y)
+          let mut q = pm
+          if k > 0.5 && k < 1.5 {
+            q = vec2(pm.y, 0.0 - pm.x)
+          }
+          if k > 1.5 && k < 2.5 {
+            q = vec2(0.0 - pm.x, 0.0 - pm.y)
+          }
+          if k > 2.5 {
+            q = vec2(0.0 - pm.y, pm.x)
+          }
+          let odd = k - 2.0 * floor(k / 2.0)
+          let hx = mix(0.5 * asp, 0.5, odd)
+          let hy = mix(0.5, 0.5 * asp, odd)
+          let mut d = 10.0
+          if shape < 0.5 {
+            d = self.shape_plume(q, u, hx, hy)
+          }
+          if shape > 0.5 && shape < 1.5 {
+            d = self.shape_corner(q, u, hx, hy, sec)
+          }
+          if shape > 1.5 && shape < 2.5 {
+            d = self.shape_splat(q, u, hx, hy)
+          }
+          if shape > 2.5 && shape < 3.5 {
+            d = self.shape_flow(q, u, hx, hy)
+          }
+          if shape > 3.5 && shape < 4.5 {
+            d = self.shape_bulge(q, u, hx, hy, sec)
+          }
+          if shape > 4.5 {
+            d = self.shape_swirl(q, u, hx, hy)
+          }
+          return d + (1.0 - min(u * 40.0, 1.0)) * 4.0 - max(u * 40.0 - 39.0, 0.0) * 4.0
+        }
+        trans: fn(uv: vec2, t: float) -> vec4 {
+          let p = vec2((uv.x - 0.5) * self.aspect(), uv.y - 0.5)
+          let px = max(abs(dFdy(uv.y)), 0.00001)
+          let band = self.user.x * 0.45
+          let run = 1.0 - band
+          let d1 = self.liquid(p, clamp(t / run, 0.0, 1.0), 0.0)
+          let m1 = clamp(0.5 - d1 / (px * 1.2), 0.0, 1.0)
+          let mut m3 = m1
+          if band > 0.001 {
+            let d3 = self.liquid(p, clamp((t - band) / run, 0.0, 1.0), 1.0)
+            m3 = min(m1, clamp(0.5 - d3 / (px * 1.2), 0.0, 1.0))
+          }
+          let sheet = self.col_a.xyz.mix(self.col_b.xyz, clamp(uv.y * 0.6 + (1.0 - uv.x) * 0.5 - 0.05, 0.0, 1.0))
+          let c = self.deck_a(uv).xyz * (1.0 - m1) + sheet * (m1 - m3) + self.deck_b(uv).xyz * m3
+          return vec4(c, 1.0)
+        }
+    }
+}

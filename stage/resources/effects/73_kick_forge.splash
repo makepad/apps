@@ -1,0 +1,73 @@
+// KICK FORGE — steel shards on a drumhead are launched by every kick, glint and rain back down.
+// Dials: HEAT gains the launch impulse, RING the drumhead's radial wave, EMBER the glints fired by hats,
+// SIZE shrinks or swells the shards, SHARDS thins or heaps the metal, DRUM narrows or widens the drumhead,
+// SPARKS sprays fewer or more sparks per hit, PILE flattens or heaps the pile at the centre.
+// Reacts to the kick, bass and hats; the pulse term keeps it forging on the free-running clock.
+
+// Pattern: physics is stateless — position is a pure function of (phase, bpm, seeds), and a fading
+// gain pulls its own shards back down.
+{
+    name: "Kick Forge"
+    engine: "forge"
+    category: "generative"
+    seed: 11
+
+    shards: "floor(2200.5 + 3600.0*(p5 - 0.5))"
+    radius: "4.2 * (0.5 + p6)"
+    impulse: 9.0
+    gravity: 46.0        // high gravity = HIGH jumps (launches land per beat)
+    spin: 1.2
+    membrane_wave: 0.5
+    shard_size: "0.17 * (0.25 + 1.5*p4)"
+    scatter: 0.55
+    falloff: 0.55
+    pile: "0.6 * (0.25 + 1.5*p8)"
+    sparks: "500.0 + 1000.0*(p7 - 0.5)"
+    glint: 1.2
+
+    beat_pulse: 0.6
+    p0: "0.4 + 2.8*kick + 0.6*bassn"               // impulse gain — the kick moves the metal
+    p1: "0.35 + 1.1*bassn"              // membrane wave rides the lows
+    p2: "0.25 + 1.5*hat"              // hats fire the glints
+
+    // PERFORMANCE DIALS — the engine's own p-levers; touching one holds
+    // its audio binding above at a fixed gain (each knob rests where its
+    // binding rests in silence). Then the kernel keys, mid-knob the stock
+    // forge: SIZE (p4) the shard size x0.25..1.75, SHARDS (p5) 400..4000,
+    // DRUM (p6) the drumhead radius 2.1..6.3, SPARKS (p7) 0..1000 per hit,
+    // PILE (p8) the pile height x0.25..1.75.
+    dials: [
+        {name: "HEAT", bind: "p0", default: 0.4},
+        {name: "RING", bind: "p1", default: 0.35},
+        {name: "EMBER", bind: "p2", default: 0.25},
+        {name: "SIZE", bind: "p4", default: 0.5},
+        {name: "SHARDS", bind: "p5", default: 0.5},
+        {name: "DRUM", bind: "p6", default: 0.5},
+        {name: "SPARKS", bind: "p7", default: 0.5},
+        {name: "PILE", bind: "p8", default: 0.5}
+    ]
+
+    color_bg: #x070608
+    color_a: #x8a93a6      // cold steel
+    color_b: #xff7a2a      // forge ember
+    color_c: #xfff3d8      // white-hot glint
+
+    cam_orbit: 0.10
+    cam_height: 5.5
+    cam_fov: 52.0
+    fog: 0.030
+    glow: 1.3
+
+    post: [
+        Glow{gate: 1 threshold: 0.5 strength: "0.25 * (1.2 + 0.8*pulse)" radius: 0.75}
+    ]
+
+    // Inputs: t = flight heat 0..1, attr = (id, aux, r0, r1).
+    shader: draw.DrawVjFxForge {
+        fx_color: fn(t: float, attr: vec4, normal: vec3, wpos: vec3) -> vec4 {
+            let base = self.col_a.mix(self.col_b, fract(attr.w * 7.93))
+            let flash = self.col_c * (t * 0.55)
+            return vec4(base.xyz + flash.xyz, 1.0)
+        }
+    }
+}

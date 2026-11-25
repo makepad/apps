@@ -1,0 +1,111 @@
+// SPECTROGRAM CURTAIN — the audio texture shown almost raw, as the
+// waterfall it is: frequency across, time falling down the frame, palette
+// mapped straight onto magnitude. The honest picture of the analysis, and
+// the one to read when you want to SEE what the other presets are eating.
+//
+// The only liberties are a slow horizontal fold (so it hangs like cloth)
+// and a live edge at the top where the newest row lands.
+//
+// THE DIALS: DEPTH sets how many seconds hang down the cloth, FOLD how deep
+// the pleats are and how much they sway, LIFT how hot a level burns. LIGHT
+// dims (0) or lifts (1) the whole curtain, PLEATS hangs the cloth in a few
+// wide folds (0) or many narrow ones (1), EDGE darkens the frame's edges
+// from not at all (0) to a deep fall-off (1).
+{
+    name: "Spectrogram Curtain"
+    engine: "screen"
+    category: "generative"
+    seed: 2
+
+    beat_pulse: 0.35
+    glow: "pow(2.0, 2.0*p4 - 1.0)"
+
+    dials: [
+        {name: "DEPTH", bind: "p0", default: 0.5},
+        {name: "FOLD", bind: "p1", default: 0.5},
+        {name: "LIFT", bind: "p2", default: 0.5},
+        {name: "LIGHT", bind: "p4", default: 0.5},
+        {name: "PLEATS", bind: "p5", default: 0.5},
+        {name: "EDGE", bind: "p6", default: 0.5}
+    ]
+
+    color_bg: #x03030a
+    color_a: #x1b6bff
+    color_b: #xff5a2b
+    color_c: #xfff5d0
+
+    // HDR: the loudest threads burn over white; Glow lets them bleed
+    // into the cloth, halation warms them.
+    post: [
+        Glow{strength: 0.45 threshold: 1.0 radius: 0.6}
+        Halation{strength: 0.3 threshold: 1.1}
+        Vignette{amount: "0.4 + (p6 - 0.5)*0.8"}
+        Grain{amount: 0.03}
+    ]
+
+    shader: draw.DrawVjFxScreen {
+        // The spectrum read smoothly between bins and hops (the ring holds
+        // one texel per log bin and per hop).
+        fft_smooth: fn(f: float, age: float) -> float {
+            let bins = max(self.audio_dim.x, 2.0)
+            let x = clamp(f, 0.0, 1.0) * (bins - 1.0)
+            let x0 = floor(x)
+            let fx = x - x0
+            let rows = max(self.audio_dim.y, 2.0)
+            let yb = clamp(age, 0.0, 1.0) * (rows - 1.0)
+            let y0 = floor(yb)
+            let fy = yb - y0
+            let a = self.audio_fft(x0 / (bins - 1.0), y0 / (rows - 1.0))
+            let b = self.audio_fft((x0 + 1.0) / (bins - 1.0), y0 / (rows - 1.0))
+            let c = self.audio_fft(x0 / (bins - 1.0), (y0 + 1.0) / (rows - 1.0))
+            let d = self.audio_fft((x0 + 1.0) / (bins - 1.0), (y0 + 1.0) / (rows - 1.0))
+            return mix(mix(a, b, fx), mix(c, d, fx), fy)
+        }
+
+        fx_color: fn(uv: vec2, content: vec4, cmix: float) -> vec4 {
+            // THE CURTAIN: a heavy cloth hung in pleats. FOLD sets how deep
+            // the pleats are and how much they sway; the pleat's slope
+            // lights the cloth like a stage drape.
+            let fold = clamp(self.user.y, 0.0, 1.0)
+            let pleats = 14.0
+            let sway = sin(uv.y * 5.0 - self.time_beat.x * 0.8) * 0.03 * fold * uv.y
+            // PLEATS adds -8 to +8 folds to the stock 14 (none at the mid knob).
+            let more = floor(0.5 + 16.0 * (clamp(self.user_b.y, 0.0, 1.0) - 0.5))
+            let ph = (uv.x + sway) * pleats * 6.2831853 + (uv.x + sway) * more * 6.2831853
+            let slope = cos(ph) * (0.6 + 0.9 * fold)
+            let n = normalize(vec3(slope, 0.0, 1.0))
+            let key = clamp(dot(n, normalize(vec3(-0.5, 0.3, 0.8))), 0.0, 1.0)
+            let sheen = pow(key, 12.0)
+            // The weave of the cloth reads the spectrum: x is frequency,
+            // hanging down is time (the top edge is now).
+            let x = clamp(uv.x + sway + sin(ph) * 0.004 * fold, 0.0, 1.0)
+            let depth = 0.20 + 0.80 * clamp(self.user.x, 0.0, 1.0)
+            let age = clamp(uv.y * depth, 0.0, 1.0)
+            let v = self.fft_smooth(x, age)
+            let idle = 0.045 + 0.030 * sin(x * 47.0 + age * 30.0) + 0.020 * sin(uv.y * 61.0 - self.time_beat.x * 0.7)
+            let m0 = clamp(max(v, idle) * (0.7 + 1.0 * clamp(self.user.z, 0.0, 1.0)), 0.0, 1.2)
+            let m = m0 * m0 * 1.2
+            // Three-stop ramp: dark -> cold -> hot -> white (HDR at the top).
+            let mut glow = self.col_bg.xyz.mix(self.col_a.xyz, smoothstep(0.0, 0.45, m))
+            glow = glow.mix(self.col_b.xyz, smoothstep(0.35, 0.80, m))
+            glow = glow.mix(self.col_c.xyz * 1.8, smoothstep(0.80, 1.1, m))
+            // Threads: fine vertical warp lines catching the light.
+            let warp = 0.85 + 0.15 * sin(uv.x * 900.0)
+            let cloth = self.col_bg.xyz * 1.6 + self.col_a.xyz * 0.04
+            let mut rgb = cloth * (0.2 + 1.2 * key) + glow * (0.08 + 0.9 * key * key) * warp * 1.2
+            rgb = rgb + self.col_c.xyz * sheen * (0.08 + 0.3 * m)
+            // The live edge: the newest row burns along the rail.
+            let edge = exp(0.0 - uv.y * 70.0)
+            let now = self.fft_smooth(x, 0.0)
+            rgb = rgb + self.col_c.xyz * (edge * (0.2 + 2.0 * now))
+            // The rail and the spotlight pooling from above.
+            let rail = exp(0.0 - abs(uv.y - 0.012) * 300.0)
+            rgb = rgb + vec3(0.9, 0.8, 0.6) * rail * 0.4
+            let spot = exp(0.0 - pow((uv.x - 0.5) * 1.6, 2.0) * 3.0) * (1.0 - uv.y * 0.6)
+            rgb = rgb * (0.55 + 0.6 * spot)
+            // The curtain darkens as it falls out of memory; a floor shadow.
+            rgb = rgb * (1.0 - 0.35 * uv.y * uv.y)
+            return vec4(rgb * self.fog.y, 1.0)
+        }
+    }
+}

@@ -1,0 +1,264 @@
+// SMOKE BURST: a cartoon smoke cloud bursts up out of one point. A
+// cluster of round puffs, each with a grey shadow round it, swells until
+// a few huge puffs fill the frame. Then a ragged hole tears open in the
+// middle of the smoke with the next picture behind it; it spreads, and
+// the last of the smoke goes as curved wisps that thin away. BAND is how
+// long the smoke fills the frame. ORIGIN is where it bursts from, nine
+// flat steps: the frame centre, then the middle of the left, top, right
+// and bottom edges, then the top-left, top-right, bottom-right and
+// bottom-left corners; the default 0.5 rises from the bottom. PUFFS is
+// how many puffs across the cloud (left: a few big ones, right: many
+// small ones). SOOT turns the smoke from white and grey to sooty black
+// smoke (0 = white); it fades out toward both ends of the fader, and the
+// end frames stay deck A and deck B.
+//
+// The smoke is the palette's colour A, shaded in B.
+//
+// Pattern taught: toon-lit metaballs that grow by zooming. The puffs sit on a
+// jittered grid in the cloud's own coordinates, which are the frame's
+// divided by the cloud's growing scale, so the same handful of puffs
+// swells from a small cloud to a few that fill the frame. A pixel reads
+// its own cell and the 8 round it; each puff's radius stays under 1.25
+// cells, so none further away can reach. Each puff is a sphere: the
+// heights of the spheres run together with a smooth max (metaballs) and a
+// toon light gives two tones, white where the surface faces the light and
+// grey where it turns away, so every join and lower side is shaded. The
+// wisps are thin bands along the contours of a slow noise, left standing
+// where the hole has passed.
+{
+    name: "Smoke Burst"
+    engine: "transition"
+    color_a: #xffffff
+    color_b: #x707070
+    dials: [
+        {name: "BAND", bind: "p0", default: 0.0},
+        {name: "ORIGIN", bind: "p1", default: 0.5},
+        {name: "PUFFS", bind: "p2", default: 0.3},
+        {name: "SOOT", bind: "p4", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        // The smoke with SOOT: the stock smoke worked out again, coloured
+        // its own way (only between the ends).
+        smoke_dialled: fn(uv: vec2, t: float) -> vec4 {
+            let asp = self.aspect()
+            let p = vec2((uv.x - 0.5) * asp, uv.y - 0.5)
+            let px = max(abs(dFdy(uv.y)), 0.00001)
+            let band = clamp(self.user.x, 0.0, 1.0) * 0.3
+            let t_full = 0.3
+            let t_open = 0.36 + band
+            // The origin: centre, edge middles, corners.
+            let k = floor(clamp(self.user.y, 0.0, 1.0) * 8.0 + 0.5)
+            let e = vec2(0.5 * asp, 0.5)
+            let mut o = vec2(0.0, 0.0)
+            if k > 0.5 {
+                let kk = k - 1.0
+                let ang = kk * 1.5707963 + 3.14159265
+                o = vec2(cos(ang), sin(ang)) * e
+                if kk > 3.5 {
+                    let cj = kk - 4.0
+                    o = vec2((step(0.5, cj) - step(2.5, cj)) * 2.0 - 1.0, step(1.5, cj) * 2.0 - 1.0) * e
+                }
+            }
+            // The cloud's scale: small at first, huge when it fills.
+            let grow = smoothstep(0.0, t_full, t)
+            let n = mix(1.4, 3.0, clamp(self.user.z, 0.0, 1.0))
+            let scale = mix(0.3, 1.35, pow(grow, 1.1)) / n
+            let ctr = o - (o + vec2(0.0, 0.0)) * 0.25 * grow - vec2(0.0, 0.08) * (1.0 - grow)
+            let q = (p - ctr) / scale
+            let cell = floor(q)
+            // The cloud as metaballs: each puff is a sphere, its height over
+            // the frame; the heights run together with a smooth max, and
+            // the slope of the joined surface is tracked alongside.
+            let mut d1 = 9.0
+            let mut hgt = 0.0
+            let mut grad = vec2(0.0, 0.0)
+            for j in 0..3 {
+                for i in 0..3 {
+                    let c = cell + vec2(float(i) - 1.0, float(j) - 1.0)
+                    let h = hash22(c + vec2(13.0, 5.0))
+                    let h2 = hash22(c + vec2(2.0, 31.0))
+                    let pc = c + vec2(0.5, 0.5) + (h - vec2(0.5, 0.5)) * 0.5
+                    // Only the puffs within the cloud's round outline.
+                    let inside = step(length(pc * vec2(0.8, 1.0)), 2.1 + 0.5 * h2.y)
+                    let rad = (0.4 + 0.26 * h2.x) * inside
+                    let off = (q - pc) * vec2(1.0, 0.78 + 0.12 * h.y)
+                    let dd = length(off) - rad + (1.0 - inside) * 9.0
+                    d1 = min(d1, dd)
+                    let hs = sqrt(max(rad * rad - dot(off, off), 0.0))
+                    let gs = (0.0 - off) / max(hs, 0.02)
+                    let mk = clamp(0.5 + 0.5 * (hs - hgt) / 0.18, 0.0, 1.0)
+                    hgt = mix(hgt, hs, mk) + 0.18 * mk * (1.0 - mk)
+                    grad = mix(grad, gs, smoothstep(0.3, 0.7, mk))
+                }
+            }
+            // Fill: everything grey or white by the time the cloud is full.
+            let fill = smoothstep(t_full - 0.08, t_full, t)
+            // Toon light from the upper left and in front: where the
+            // surface faces it the smoke is white, elsewhere grey, with a
+            // hard step between. The joins between puffs and their lower
+            // sides fall in the grey.
+            let n = normalize(vec3(grad.x, grad.y, 1.0))
+            let lit = dot(n, normalize(vec3(-0.5, -0.7, 0.75)))
+            // Lit, and not the thin edge of a ball peeking out behind its
+            // neighbour: those slivers stay in the shade.
+            let dl = max((0.3 - lit) * 0.25, (0.26 - hgt) * 0.5)
+            let dw = max(d1, dl) * scale
+            // The grey: the cloud itself, and once it is full, the gaps
+            // between the puffs filled in with shadow.
+            let dg = (d1 - 0.12 - 2.0 * fill) * scale
+            // The hole: a ragged circle tearing open from the middle.
+            let open = smoothstep(t_open, t_open + 0.42, t)
+            // It tears open below the middle; the cloud pulls back upward.
+            let hc = ctr * 0.5 + vec2(0.06, 0.16)
+            let rp = length(p - hc)
+            let an = atan2(p.y - hc.y, p.x - hc.x)
+            let rag = 0.16 * snoise2(vec2(cos(an), sin(an)) * 1.7 + vec2(t * 0.8, 3.0)) + 0.05 * snoise2(vec2(cos(an), sin(an)) * 5.0 + vec2(1.0, t))
+            // The tear follows the puffs: it bites into the gaps first.
+            let hr = mix(0.0, 1.45 * sqrt(asp * asp + 1.0) / 2.04, pow(open, 0.85)) + rag * open - 0.45 * d1 * scale * open
+            let hole = rp - hr + (1.0 - step(0.0001, open)) * 9.0
+            // The wisps where the hole has passed, thinning away.
+            let since = clamp((0.0 - hole) / 0.2, 0.0, 1.0)
+            // The wisps: thin bands along the contours of a slow noise,
+            // rising, cut into pieces by a second one, thinning behind the
+            // tear; the grey under each is the same band a little lower.
+            let wp = p * 2.3 + vec2(0.0, t * 0.9)
+            let nv = snoise2(wp)
+            let gn = max(length(vec2(dFdx(nv), dFdy(nv))) / px, 0.1)
+            let cut = snoise2(p * 3.1 + vec2(5.0, 2.0)) + 0.15
+            let gc = max(length(vec2(dFdx(cut), dFdy(cut))) / px, 0.1)
+            let wb = 0.13 * (1.0 - since) * step(0.0001, open) * (1.0 - smoothstep(0.7, 0.9, t))
+            let dwisp = max((abs(nv) - wb) / gn, (0.0 - cut) / gc)
+            let dwisp_g = max((abs(nv + 0.035) - wb) / gn, (0.0 - cut) / gc)
+            let aa = px * 1.2
+            let white = clamp(0.5 - dw / aa, 0.0, 1.0)
+            let grey = clamp(0.5 - dg / aa, 0.0, 1.0)
+            let keep = clamp(0.5 + (hole - 0.02) / aa, 0.0, 1.0)
+            let keep_g = clamp(0.5 + hole / aa, 0.0, 1.0)
+            let wl = smoothstep(0.0, 0.01, wb)
+            let wisp = clamp(0.5 - dwisp / aa, 0.0, 1.0) * (1.0 - keep_g) * wl
+            let wisp_g = clamp(0.5 - dwisp_g / aa, 0.0, 1.0) * (1.0 - keep_g) * wl
+            let sm_w = max(white * keep, wisp)
+            let sm_g = max(grey * keep_g, wisp_g)
+            // Deck A until the smoke covers it all, deck B after.
+            let base = self.deck_a(uv).xyz.mix(self.deck_b(uv).xyz, step(t_full + 0.02, t))
+            // SOOT: white and grey smoke to sooty black.
+            let soot = self.user_b.x * sin(3.14159265 * t)
+            let ca = self.col_a.xyz.mix(vec3(0.3, 0.29, 0.3), soot)
+            let cb = self.col_b.xyz.mix(vec3(0.09, 0.08, 0.09), soot)
+            return vec4(base.mix(cb, sm_g).mix(ca, sm_w), 1.0)
+        }
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            // SOOT: the smoke worked out again (smoke_dialled), only while
+            // it is off its rest and the fader is between the ends, so the
+            // stock smoke below stands as it is and both end frames are the
+            // stock's.
+            if self.user_b.x * t * (1.0 - t) > 0.0 {
+                return self.smoke_dialled(uv, t)
+            }
+            let asp = self.aspect()
+            let p = vec2((uv.x - 0.5) * asp, uv.y - 0.5)
+            let px = max(abs(dFdy(uv.y)), 0.00001)
+            let band = clamp(self.user.x, 0.0, 1.0) * 0.3
+            let t_full = 0.3
+            let t_open = 0.36 + band
+            // The origin: centre, edge middles, corners.
+            let k = floor(clamp(self.user.y, 0.0, 1.0) * 8.0 + 0.5)
+            let e = vec2(0.5 * asp, 0.5)
+            let mut o = vec2(0.0, 0.0)
+            if k > 0.5 {
+                let kk = k - 1.0
+                let ang = kk * 1.5707963 + 3.14159265
+                o = vec2(cos(ang), sin(ang)) * e
+                if kk > 3.5 {
+                    let cj = kk - 4.0
+                    o = vec2((step(0.5, cj) - step(2.5, cj)) * 2.0 - 1.0, step(1.5, cj) * 2.0 - 1.0) * e
+                }
+            }
+            // The cloud's scale: small at first, huge when it fills.
+            let grow = smoothstep(0.0, t_full, t)
+            let n = mix(1.4, 3.0, clamp(self.user.z, 0.0, 1.0))
+            let scale = mix(0.3, 1.35, pow(grow, 1.1)) / n
+            let ctr = o - (o + vec2(0.0, 0.0)) * 0.25 * grow - vec2(0.0, 0.08) * (1.0 - grow)
+            let q = (p - ctr) / scale
+            let cell = floor(q)
+            // The cloud as metaballs: each puff is a sphere, its height over
+            // the frame; the heights run together with a smooth max, and
+            // the slope of the joined surface is tracked alongside.
+            let mut d1 = 9.0
+            let mut hgt = 0.0
+            let mut grad = vec2(0.0, 0.0)
+            for j in 0..3 {
+                for i in 0..3 {
+                    let c = cell + vec2(float(i) - 1.0, float(j) - 1.0)
+                    let h = hash22(c + vec2(13.0, 5.0))
+                    let h2 = hash22(c + vec2(2.0, 31.0))
+                    let pc = c + vec2(0.5, 0.5) + (h - vec2(0.5, 0.5)) * 0.5
+                    // Only the puffs within the cloud's round outline.
+                    let inside = step(length(pc * vec2(0.8, 1.0)), 2.1 + 0.5 * h2.y)
+                    let rad = (0.4 + 0.26 * h2.x) * inside
+                    let off = (q - pc) * vec2(1.0, 0.78 + 0.12 * h.y)
+                    let dd = length(off) - rad + (1.0 - inside) * 9.0
+                    d1 = min(d1, dd)
+                    let hs = sqrt(max(rad * rad - dot(off, off), 0.0))
+                    let gs = (0.0 - off) / max(hs, 0.02)
+                    let mk = clamp(0.5 + 0.5 * (hs - hgt) / 0.18, 0.0, 1.0)
+                    hgt = mix(hgt, hs, mk) + 0.18 * mk * (1.0 - mk)
+                    grad = mix(grad, gs, smoothstep(0.3, 0.7, mk))
+                }
+            }
+            // Fill: everything grey or white by the time the cloud is full.
+            let fill = smoothstep(t_full - 0.08, t_full, t)
+            // Toon light from the upper left and in front: where the
+            // surface faces it the smoke is white, elsewhere grey, with a
+            // hard step between. The joins between puffs and their lower
+            // sides fall in the grey.
+            let n = normalize(vec3(grad.x, grad.y, 1.0))
+            let lit = dot(n, normalize(vec3(-0.5, -0.7, 0.75)))
+            // Lit, and not the thin edge of a ball peeking out behind its
+            // neighbour: those slivers stay in the shade.
+            let dl = max((0.3 - lit) * 0.25, (0.26 - hgt) * 0.5)
+            let dw = max(d1, dl) * scale
+            // The grey: the cloud itself, and once it is full, the gaps
+            // between the puffs filled in with shadow.
+            let dg = (d1 - 0.12 - 2.0 * fill) * scale
+            // The hole: a ragged circle tearing open from the middle.
+            let open = smoothstep(t_open, t_open + 0.42, t)
+            // It tears open below the middle; the cloud pulls back upward.
+            let hc = ctr * 0.5 + vec2(0.06, 0.16)
+            let rp = length(p - hc)
+            let an = atan2(p.y - hc.y, p.x - hc.x)
+            let rag = 0.16 * snoise2(vec2(cos(an), sin(an)) * 1.7 + vec2(t * 0.8, 3.0)) + 0.05 * snoise2(vec2(cos(an), sin(an)) * 5.0 + vec2(1.0, t))
+            // The tear follows the puffs: it bites into the gaps first.
+            let hr = mix(0.0, 1.45 * sqrt(asp * asp + 1.0) / 2.04, pow(open, 0.85)) + rag * open - 0.45 * d1 * scale * open
+            let hole = rp - hr + (1.0 - step(0.0001, open)) * 9.0
+            // The wisps where the hole has passed, thinning away.
+            let since = clamp((0.0 - hole) / 0.2, 0.0, 1.0)
+            // The wisps: thin bands along the contours of a slow noise,
+            // rising, cut into pieces by a second one, thinning behind the
+            // tear; the grey under each is the same band a little lower.
+            let wp = p * 2.3 + vec2(0.0, t * 0.9)
+            let nv = snoise2(wp)
+            let gn = max(length(vec2(dFdx(nv), dFdy(nv))) / px, 0.1)
+            let cut = snoise2(p * 3.1 + vec2(5.0, 2.0)) + 0.15
+            let gc = max(length(vec2(dFdx(cut), dFdy(cut))) / px, 0.1)
+            let wb = 0.13 * (1.0 - since) * step(0.0001, open) * (1.0 - smoothstep(0.7, 0.9, t))
+            let dwisp = max((abs(nv) - wb) / gn, (0.0 - cut) / gc)
+            let dwisp_g = max((abs(nv + 0.035) - wb) / gn, (0.0 - cut) / gc)
+            let aa = px * 1.2
+            let white = clamp(0.5 - dw / aa, 0.0, 1.0)
+            let grey = clamp(0.5 - dg / aa, 0.0, 1.0)
+            let keep = clamp(0.5 + (hole - 0.02) / aa, 0.0, 1.0)
+            let keep_g = clamp(0.5 + hole / aa, 0.0, 1.0)
+            let wl = smoothstep(0.0, 0.01, wb)
+            let wisp = clamp(0.5 - dwisp / aa, 0.0, 1.0) * (1.0 - keep_g) * wl
+            let wisp_g = clamp(0.5 - dwisp_g / aa, 0.0, 1.0) * (1.0 - keep_g) * wl
+            let sm_w = max(white * keep, wisp)
+            let sm_g = max(grey * keep_g, wisp_g)
+            // Deck A until the smoke covers it all, deck B after.
+            let base = self.deck_a(uv).xyz.mix(self.deck_b(uv).xyz, step(t_full + 0.02, t))
+            let c = base.mix(self.col_b.xyz, sm_g).mix(self.col_a.xyz, sm_w)
+            let live = step(0.0001, t) * (1.0 - step(0.9999, t))
+            return vec4(base.mix(c, live), 1.0)
+        }
+    }
+}

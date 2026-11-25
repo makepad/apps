@@ -1,0 +1,41 @@
+// PAGE CURL — a heading in red over small white paragraphs, set flat like
+// a printed page. Each line arrives wound up as a tight scroll on the left
+// margin and unrolls to the right in reading order, the letters standing
+// on the outside of the roll and laying themselves flat as it travels, top
+// line first, every line a little after the one above. The page holds,
+// then peels away line by line from the bottom: each line curls down from
+// its last letter into a spiral (the end of the line at the core, its
+// start on the outside, the inner turns greying and sinking away) that
+// rolls over the margin to the left, lifts off the page and fades; the
+// heading goes last. CURL FROM picks where the roll comes from: BOTTOM
+// (the roll winds down the face of the page, in its plane), BACK (it winds
+// behind the page, away from the eye, rising over the lines above) or
+// FRONT (it winds out of the page toward the eye, over the reader, its
+// letters showing their backs); for BACK and FRONT the eye sits a little
+// above and to the right so the roll's depth reads. Timing: a phrase of
+// eight beats (the unroll over the first three and a half, the hold to
+// beat five, the peel to the end of the phrase); a new text restarts the
+// unroll from its arrival. The first line of the text is the heading (set
+// larger, never wider than the block); a blank line splits the paragraphs.
+//
+// Dials: CURL (how loose the roll), PACE (how long each line takes to
+// roll), LIFT (how far the roll rises off the page), CURL FROM (BACK below
+// a third, BOTTOM in the middle, FRONT above two thirds).
+//
+// Drawn by the kinetic kit `482_page_curl` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "Page Curl"
+    engine: "kinetic"
+    kit: "482_page_curl"
+    category: "generative"
+    seed: 445
+    text_source: "input"
+    text: "Kinetic Type\nKinetic type is the craft of setting written words in motion, so that every message can be read, followed and felt as it travels.\n\nEvery line keeps its own timing: the letters slide, turn and settle on the beat, while spacing, scale and rhythm carry the eye from one thought on to the next one."
+    pick_beats: 8
+    color_bg: #x000000
+    color_a: #xffffff
+    color_b: #x5a5a5a
+    color_c: #xff0000
+}

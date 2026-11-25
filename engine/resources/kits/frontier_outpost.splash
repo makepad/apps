@@ -1,0 +1,430 @@
+// FRONTIER OUTPOST KIT — a desert settlement on an alien world, as models.
+//
+//   use mod.libs.frontier_outpost.*
+//
+// Sand-blasted tech bolted onto sandstone: domed habitats, moisture towers
+// that pull water out of the dry air, sail canopies over a market, cargo
+// pods, a landing pad with a parked hauler, and a sky with two suns over a
+// line of mesas. Every piece is a function that authors ONE model with
+// game.model_new and returns its alias: call it once, place it as often as
+// you like (copies draw as one instanced batch; an unchanged program comes
+// from the cache).
+//
+// Conventions: metres, Y up, origin at the base centre, the front faces +Z.
+// Wall pieces (fo_tech_box, fo_conduit, fo_sign) have their BACK at z = 0,
+// so fo_wall seats them flush on the nearest wall.
+//
+// The buildings themselves are level.blockout legend entries (adobe and
+// sandstone materials, the facade kit's windows, doors, pipes and sand
+// drifts); these models dress them. See splashgame.md "Frontier outpost".
+//
+// Pieces:
+//   habitats: fo_dome(name, {radius, shell, glow, seed}), fo_vaporator(name,
+//             {height, metal, glow})
+//   street:   fo_canopy(name, {width, depth, color, color2}), fo_stall(name),
+//             fo_cargo(name, {color, glow}), fo_lamp(name, {glow}),
+//             fo_barrier(name)
+//   walls:    fo_tech_box(name, {glow}), fo_conduit(name, {length}),
+//             fo_sign(name, text, board, ink)
+//   roofs:    fo_antenna(name, {height})
+//   port:     fo_pad(name, {radius, label, glow}), fo_hauler(name, {hull, trim, glow})
+//   sky:      fo_sun(name, {radius, color, strength}), fo_mesa(name, {length,
+//             height, seed, color})
+// Placement: fo_at (ground, solid), fo_deco (ground, no collision), fo_wall
+//            (flush on the nearest wall), fo_up (exactly there, hanging free),
+//            fo_roof (on the roof below), fo_sky (far scenery).
+
+fn fo_rand(k) { return fract(abs(sin(k * 12.9898 + 7.233) * 43758.5453)) }
+fn fo_opt(v, d) { if v == nil { return d } return v }
+
+// ── placement ───────────────────────────────────────────────────────────
+// Yaw is in RADIANS (game.model), 0 = facing +Z.
+fn fo_at(alias, x, z, yaw) {
+    return game.model(alias, {pos: vec3(x, 0, z), yaw: yaw, scale: 1, exact: true, collide: true, snap: "down"})
+}
+fn fo_deco(alias, x, z, yaw) {
+    return game.model(alias, {pos: vec3(x, 0, z), yaw: yaw, scale: 1, exact: true, collide: false, snap: "down"})
+}
+fn fo_wall(alias, x, y, z) {
+    return game.model(alias, {pos: vec3(x, y, z), scale: 1, exact: true, collide: false, snap: "wall"})
+}
+fn fo_up(alias, x, y, z, yaw) {
+    return game.model(alias, {pos: vec3(x, y, z), yaw: yaw, scale: 1, exact: true, collide: false, snap: "none"})
+}
+// A spot with no roof under it (the ray lands on the ground) places nothing
+// and says so: a roof piece on the street is a ghost you walk through.
+fn fo_roof(alias, x, z, yaw) {
+    let hit = game.raycast(vec3(x, 60, z), vec3(0, -1, 0), 80)
+    if hit == nil || hit.pos.y < 1.5 {
+        game.log("fo_roof: no roof under (" + x + ", " + z + ") for " + alias)
+        return nil
+    }
+    return game.model(alias, {pos: vec3(x, hit.pos.y, z), yaw: yaw, scale: 1, exact: true, collide: false})
+}
+// Far scenery (suns, mesas) at a bearing: `deg` from +Z toward +X, `dist`
+// metres out, `y` up.
+fn fo_sky(alias, deg, dist, y) {
+    let a = deg * 0.0174533
+    return game.model(alias, {pos: vec3(sin(a) * dist, y, cos(a) * dist), yaw: a + 3.14159, scale: 1, exact: true, collide: false, snap: "none"})
+}
+
+// ── habitats ────────────────────────────────────────────────────────────
+// A domed habitat: a squat round wall under a low dome of sand-coloured
+// render, a riveted band where they meet, lit slit windows, a pressure
+// door on +Z, a vent cowl and a drain pipe.
+fn fo_dome(name, o) {
+    let r = fo_opt(o["radius"], 3.2)
+    let shell = fo_opt(o["shell"], #xd6b08a)
+    let glow = fo_opt(o["glow"], #xffb060)
+    let seed = fo_opt(o["seed"], 1)
+    let h = r * 0.42
+    let m = game.model_new(name, {class: "prop"})
+    let render = m.material({color: shell, roughness: 0.93, tile: 1.4, pattern: {kind: "fbm", color: #xa88262, scale: vec2(3, 3), size: 256, seed: seed, bump: 0.7}})
+    let band_mat = m.material({color: #x5e5a55, metallic: 0.65, roughness: 0.5, tile: 0.2, pattern: {kind: "fbm", color: #x7a4a2a, scale: vec2(6, 2), size: 128, seed: seed + 3}})
+    let slit_mat = m.material({color: #x1c1510, roughness: 0.3, emissive: glow, emissive_strength: 0.9})
+    let door_mat = m.material({color: #x55504a, metallic: 0.5, roughness: 0.55, tile: 0.4, pattern: {kind: "stripes", color: #x3e3a36, scale: vec2(1, 8), size: 128}})
+    let frame = m.material({color: #x3a3632, metallic: 0.6, roughness: 0.5})
+    let wall = m.cylinder({radius: r, height: h, segments: 36, pos: vec3(0, h * 0.5, 0), material: render})
+    let dome = m.sphere({radius: r, segments: 36, rings: 14, pos: vec3(0, h, 0), scale: vec3(1, 0.62, 1), material: render})
+    let band = m.cylinder({radius: r + 0.05, height: 0.22, segments: 36, pos: vec3(0, h, 0), material: band_mat})
+    let skirt = m.cylinder({radius: r + 0.12, height: 0.3, segments: 36, pos: vec3(0, 0.15, 0), material: band_mat})
+    m.collider(wall, "hull")
+    // Slit windows round the wall, lit from inside.
+    let n = max(3, floor(r * 1.4))
+    for k in 1..n {
+        let a = k * TAU / n
+        let p = vec3(sin(a) * r, h * 0.62, cos(a) * r)
+        let slit = m.decal(wall, {pos: p, normal: vec3(sin(a), 0, cos(a)), size: vec2(0.9, 0.28), depth: 0.3, material: slit_mat})
+    }
+    // The pressure door on +Z, framed, with a lit panel beside it.
+    let door_frame = m.box({size: vec3(1.5, 2.3, 0.3), radius: 0.12, pos: vec3(0, 1.15, r - 0.02), material: frame})
+    let door = m.box({size: vec3(1.15, 2.0, 0.1), radius: 0.05, pos: vec3(0, 1.05, r + 0.14), material: door_mat})
+    let door_panel = m.box({size: vec3(0.16, 0.24, 0.05), pos: vec3(0.95, 1.3, r + 0.1), material: slit_mat})
+    // Vent cowl and an antenna stub on the crown, a drain pipe down the side.
+    let cowl = m.cylinder({radius: r * 0.16, height: 0.45, segments: 12, pos: vec3(r * 0.25, h + r * 0.6, -r * 0.1), material: band_mat})
+    let cowl_cap = m.cylinder({radius: r * 0.2, height: 0.06, segments: 12, pos: vec3(r * 0.25, h + r * 0.6 + 0.26, -r * 0.1), material: band_mat})
+    let stub = m.cylinder({radius: 0.03, height: 1.2, segments: 6, pos: vec3(-r * 0.3, h + r * 0.55 + 0.5, r * 0.1), material: band_mat})
+    let drain = m.tube([vec3(-r * 0.72, h + 0.1, -r * 0.72), vec3(-r * 0.74, h * 0.4, -r * 0.74), vec3(-r * 0.74, 0.05, -r * 0.74)], {radius: 0.06, segments: 6, material: band_mat})
+    m.weathering({ao: 0.6, distance: 0.3, edges: 0.4})
+    return m.build()
+}
+
+// A moisture tower (vaporator): a tripod, a tall column of stacked
+// condenser fins, a collector bulb and a sensor cap with a lamp that shows
+// it is pulling water. ~height metres.
+fn fo_vaporator(name, o) {
+    let h = fo_opt(o["height"], 5.2)
+    let metal = fo_opt(o["metal"], #xb7b2a8)
+    let glow = fo_opt(o["glow"], #x7ff0ff)
+    let m = game.model_new(name, {class: "prop"})
+    let metal_mat = m.material({color: metal, metallic: 0.55, roughness: 0.55, tile: 0.4, pattern: {kind: "fbm", color: #x8c7058, scale: vec2(3, 8), size: 128, seed: 4, bump: 0.2}})
+    let dark = m.material({color: #x3a3835, metallic: 0.6, roughness: 0.5})
+    let fin_mat = m.material({color: #xd4d0c6, metallic: 0.7, roughness: 0.35})
+    let lamp_mat = m.material({color: #x10262a, emissive: glow, emissive_strength: 3.0, roughness: 0.2})
+    for k in 0..3 {
+        let a = k * TAU / 3
+        let leg = m.tube([vec3(sin(a) * 0.9, 0.0, cos(a) * 0.9), vec3(sin(a) * 0.35, 0.9, cos(a) * 0.35), vec3(0, 1.2, 0)], {radius: 0.05, segments: 6, material: dark})
+        let foot = m.box({size: vec3(0.3, 0.06, 0.3), pos: vec3(sin(a) * 0.9, 0.03, cos(a) * 0.9), material: dark})
+    }
+    let column = m.cylinder({radius: 0.16, height: h - 1.0, segments: 12, pos: vec3(0, 1.0 + (h - 1.0) * 0.5, 0), material: metal_mat})
+    let bulb = m.sphere({radius: 0.42, segments: 16, rings: 10, pos: vec3(0, 1.45, 0), scale: vec3(1, 1.25, 1), material: metal_mat})
+    let bulb_band = m.cylinder({radius: 0.44, height: 0.08, segments: 16, pos: vec3(0, 1.45, 0), material: dark})
+    let fins = floor((h - 2.6) / 0.28)
+    for k in 0..fins {
+        let y = 2.3 + k * 0.28
+        let r = 0.36 + 0.1 * sin(k * 0.7)
+        let fin = m.cylinder({radius: r, height: 0.03, segments: 16, pos: vec3(0, y, 0), material: fin_mat})
+    }
+    let cap = m.cone({radius: 0.3, top_radius: 0.08, height: 0.4, segments: 12, pos: vec3(0, h + 0.2, 0), material: dark})
+    let lamp = m.sphere({radius: 0.07, segments: 8, rings: 5, pos: vec3(0, h + 0.44, 0), material: lamp_mat})
+    let gauge = m.box({size: vec3(0.16, 0.22, 0.06), pos: vec3(0, 1.9, 0.19), material: lamp_mat})
+    m.collider(column, "hull")
+    m.weathering({ao: 0.4, distance: 0.1, edges: 0.5})
+    return m.build()
+}
+
+// ── street ──────────────────────────────────────────────────────────────
+// A sail canopy on four posts: a stretched, sagging striped cloth.
+fn fo_canopy(name, o) {
+    let w = fo_opt(o["width"], 5.0)
+    let d = fo_opt(o["depth"], 4.0)
+    let top = fo_opt(o["height"], 3.2)
+    let m = game.model_new(name, {class: "prop"})
+    let post_mat = m.material({color: #x4a4642, metallic: 0.6, roughness: 0.5})
+    let cloth_mat = m.material({color: fo_opt(o["color"], #xc8643a), roughness: 0.85, double_sided: true, tile: 1.0, pattern: {kind: "stripes", color: fo_opt(o["color2"], #xe6d6b8), scale: vec2(3, 1), size: 128}})
+    for sx in [-1, 1] {
+        for sz in [-1, 1] {
+            let lift = if sx * sz > 0 { 0.35 } else { 0.0 }
+            let post = m.cylinder({radius: 0.06, height: top + lift, segments: 8, pos: vec3(sx * w * 0.5, (top + lift) * 0.5, sz * d * 0.5), material: post_mat})
+        }
+    }
+    // A 5 x 4 grid of cloth, sagging to the middle, two corners lifted.
+    let verts = []
+    let uvs = []
+    let faces = []
+    for j in 0..5 {
+        for i in 0..6 {
+            let u = i / 5.0
+            let v = j / 4.0
+            let sag = 0.45 * sin(u * 3.14159) * sin(v * 3.14159)
+            let lift = 0.35 * (if u > 0.5 { u } else { 1.0 - u }) * (if (u > 0.5) == (v > 0.5) { 1.0 } else { 0.0 })
+            verts.push(vec3((u - 0.5) * w, top - sag + lift, (v - 0.5) * d))
+            uvs.push(vec2(u * w * 0.5, v * d * 0.5))
+        }
+    }
+    for j in 0..4 {
+        for i in 0..5 {
+            let k = j * 6 + i
+            faces.push([k, k + 1, k + 7, k + 6])
+        }
+    }
+    let cloth = m.mesh(verts, faces, {uvs: uvs, material: cloth_mat})
+    return m.build()
+}
+
+// A market stall: a counter with crates of glowing alien produce under a
+// small sail, a hanging lamp.
+fn fo_stall(name) {
+    let m = game.model_new(name, {class: "prop"})
+    let counter_mat = m.material({color: #x8a7a66, metallic: 0.3, roughness: 0.7, tile: 0.5, pattern: {kind: "fbm", color: #x6e5a44, scale: vec2(4, 4), size: 128, seed: 21, bump: 0.3}})
+    let crate = m.material({color: #x5a6068, metallic: 0.5, roughness: 0.55, tile: 0.3, pattern: {kind: "stripes", color: #x464b52, scale: vec2(6, 1), size: 128}})
+    let fruit_a = m.material({color: #x7a2a8a, emissive: #xd060ff, emissive_strength: 0.6, roughness: 0.4})
+    let fruit_b = m.material({color: #x2a7a6a, emissive: #x40ffd0, emissive_strength: 0.5, roughness: 0.4})
+    let fruit_c = m.material({color: #xc8902a, roughness: 0.5})
+    let cloth = m.material({color: #x3a6a8a, roughness: 0.85, double_sided: true, pattern: {kind: "stripes", color: #xe0d4ba, scale: vec2(4, 1), size: 128}})
+    let post_mat = m.material({color: #x3e3a36, metallic: 0.6, roughness: 0.5})
+    let lamp_mat = m.material({color: #x2a1a0a, emissive: #xffc070, emissive_strength: 3.0})
+    let counter = m.box({size: vec3(2.6, 0.95, 0.9), radius: 0.05, pos: vec3(0, 0.475, 0), material: counter_mat})
+    m.collider(counter, "box")
+    let fruits = [fruit_a, fruit_b, fruit_c]
+    for k in 0..3 {
+        let x = -0.85 + k * 0.85
+        let tray = m.box({size: vec3(0.7, 0.16, 0.6), radius: 0.02, pos: vec3(x, 1.03, 0.05), material: crate})
+        for f in 0..5 {
+            let fx = x - 0.22 + (f % 3) * 0.22
+            let fz = -0.12 + floor(f / 3) * 0.24
+            let f_part = m.sphere({radius: 0.08 + 0.02 * fo_rand(k * 5 + f), segments: 8, rings: 6, pos: vec3(fx, 1.18, fz), material: fruits[k]})
+        }
+    }
+    for sx in [-1, 1] {
+        let post = m.cylinder({radius: 0.04, height: 2.5, segments: 6, pos: vec3(sx * 1.3, 1.25, -0.45), material: post_mat})
+    }
+    let roof = m.box({size: vec3(2.9, 0.04, 1.5), pos: vec3(0, 2.45, 0.2), rot: vec3(-12, 0, 0), material: cloth})
+    let lamp_wire = m.cylinder({radius: 0.006, height: 0.4, segments: 4, pos: vec3(0, 2.2, 0.1), material: post_mat})
+    let lamp = m.sphere({radius: 0.09, segments: 10, rings: 6, pos: vec3(0, 1.98, 0.1), material: lamp_mat})
+    return m.build()
+}
+
+// A cargo pod: a rounded ribbed container on skids, hazard band, status
+// light. 2.4 x 1.3 x 1.3 m — cover, not scenery.
+fn fo_cargo(name, o) {
+    let m = game.model_new(name, {class: "prop"})
+    let shell = m.material({color: fo_opt(o["color"], #x9a8f7e), metallic: 0.45, roughness: 0.6, tile: 0.8, pattern: {kind: "fbm", color: #x7e6a52, scale: vec2(4, 4), size: 256, seed: 8, bump: 0.3}})
+    let ribs_mat = m.material({color: #x00000000, roughness: 0.7, alpha: "mask", pattern: {kind: "stripes", color: #x3a3632ff, scale: vec2(9, 1), size: 128}})
+    let band_mat = m.material({color: #x2a2622, roughness: 0.6, pattern: {kind: "stripes", color: #xe0a830, scale: vec2(8, 1), size: 128}})
+    let skid_mat = m.material({color: #x3a3632, metallic: 0.6, roughness: 0.5})
+    let led_mat = m.material({color: #x0a1a1a, emissive: fo_opt(o["glow"], #x60ffd0), emissive_strength: 2.5})
+    let body = m.box({size: vec3(2.4, 1.2, 1.3), radius: 0.16, segments: 3, pos: vec3(0, 0.72, 0), material: shell})
+    m.collider(body, "box")
+    for side in [-1, 1] {
+        let ribs = m.decal(body, {pos: vec3(0, 0.72, side * 0.65), normal: vec3(0, 0, side), size: vec2(1.9, 0.9), depth: 0.1, material: ribs_mat})
+        let skid = m.box({size: vec3(2.3, 0.12, 0.14), pos: vec3(0, 0.06, side * 0.5), material: skid_mat})
+    }
+    let band = m.decal(body, {pos: vec3(1.2, 0.72, 0), normal: vec3(1, 0, 0), size: vec2(1.2, 0.18), depth: 0.1, material: band_mat})
+    let led = m.box({size: vec3(0.04, 0.1, 0.1), pos: vec3(1.21, 1.05, 0.4), material: led_mat})
+    m.weathering({ao: 0.5, distance: 0.15, edges: 0.6})
+    return m.build()
+}
+
+// A street lamp: a tapered mast, an arm and a long light bar.
+fn fo_lamp(name, o) {
+    let m = game.model_new(name, {class: "prop"})
+    let mast_mat = m.material({color: #x5a5550, metallic: 0.6, roughness: 0.5, tile: 0.4, pattern: {kind: "fbm", color: #x7a5236, scale: vec2(2, 8), size: 128, seed: 5}})
+    let bar_mat = m.material({color: #x201a12, emissive: fo_opt(o["glow"], #xffd8a0), emissive_strength: 3.5})
+    let mast = m.cone({radius: 0.1, top_radius: 0.06, height: 4.2, segments: 8, pos: vec3(0, 2.1, 0), material: mast_mat})
+    let arm = m.box({size: vec3(0.08, 0.08, 1.1), pos: vec3(0, 4.15, 0.5), material: mast_mat})
+    let head = m.box({size: vec3(0.22, 0.1, 0.8), radius: 0.03, pos: vec3(0, 4.08, 0.8), material: mast_mat})
+    let bar = m.box({size: vec3(0.14, 0.03, 0.7), pos: vec3(0, 4.02, 0.8), material: bar_mat})
+    let base = m.box({size: vec3(0.4, 0.3, 0.4), radius: 0.05, pos: vec3(0, 0.15, 0), material: mast_mat})
+    m.collider(mast, "hull")
+    return m.build()
+}
+
+// A low blast barrier: a sloped composite block, knee high — cover.
+fn fo_barrier(name) {
+    let m = game.model_new(name, {class: "prop"})
+    let block_mat = m.material({color: #xb9a484, roughness: 0.85, tile: 1.0, pattern: {kind: "fbm", color: #x94795a, scale: vec2(3, 3), size: 256, seed: 12, bump: 0.8}})
+    let stripe_mat = m.material({color: #x2c2824, roughness: 0.6, pattern: {kind: "stripes", color: #xd89a2c, scale: vec2(6, 1), size: 128}})
+    let block = m.extrude([vec2(-0.6, 0), vec2(0.6, 0), vec2(0.35, 1.1), vec2(-0.35, 1.1)], {axis: "x", depth: 2.2, corner_radius: 0.06, material: block_mat})
+    // A box, not the sloped hull: a body pushing into a slope rides up it
+    // and drops back every tick (the step-up jitter bots showed).
+    m.collider(block, "box")
+    for side in [-1, 1] {
+        let stripe = m.decal(block, {pos: vec3(0, 0.95, side * 0.4), normal: vec3(0, 0.3, side), size: vec2(2.0, 0.14), depth: 0.2, material: stripe_mat})
+    }
+    m.weathering({ao: 0.5, distance: 0.2, edges: 0.6})
+    return m.build()
+}
+
+// ── walls ───────────────────────────────────────────────────────────────
+// A bolted-on junction box: a riveted housing, conduits up and down,
+// a vent grille and a status light. Back at z = 0.
+fn fo_tech_box(name, o) {
+    let m = game.model_new(name, {class: "prop"})
+    let case_mat = m.material({color: #x8e8a82, metallic: 0.5, roughness: 0.55, tile: 0.3, pattern: {kind: "fbm", color: #x7a5a3e, scale: vec2(4, 4), size: 128, seed: 17, bump: 0.2}})
+    let pipe = m.material({color: #x4c4844, metallic: 0.65, roughness: 0.45})
+    let vents_mat = m.material({color: #x00000000, roughness: 0.8, alpha: "mask", pattern: {kind: "vents", color: #x1a1816ff, scale: vec2(6, 1), size: 128}})
+    let led_mat = m.material({color: #x0a1a1a, emissive: fo_opt(o["glow"], #x60ffd0), emissive_strength: 2.5})
+    let case = m.box({size: vec3(0.9, 1.1, 0.34), radius: 0.05, pos: vec3(0, 0, 0.17), material: case_mat})
+    let vents = m.decal(case, {pos: vec3(0, -0.2, 0.34), normal: vec3(0, 0, 1), size: vec2(0.6, 0.3), depth: 0.1, material: vents_mat})
+    let led = m.box({size: vec3(0.08, 0.08, 0.03), pos: vec3(0.3, 0.38, 0.35), material: led_mat})
+    let led2 = m.box({size: vec3(0.08, 0.08, 0.03), pos: vec3(0.16, 0.38, 0.35), material: led_mat})
+    for k in [-1, 1] {
+        let up = m.cylinder({radius: 0.05, height: 1.4, segments: 8, pos: vec3(k * 0.25, 1.25, 0.1), material: pipe})
+        let down = m.cylinder({radius: 0.05, height: 1.2, segments: 8, pos: vec3(k * 0.2, -1.15, 0.1), material: pipe})
+    }
+    return m.build()
+}
+
+// A horizontal conduit run along a wall, `length` metres, on brackets.
+fn fo_conduit(name, o) {
+    let len = fo_opt(o["length"], 6.0)
+    let m = game.model_new(name, {class: "prop"})
+    let pipe = m.material({color: #x6e6a64, metallic: 0.6, roughness: 0.45, tile: 0.5, pattern: {kind: "fbm", color: #x7a4a2a, scale: vec2(8, 2), size: 128, seed: 3}})
+    let bracket = m.material({color: #x3a3632, metallic: 0.6, roughness: 0.5})
+    for k in 0..3 {
+        let p = m.cylinder({radius: 0.05 + 0.02 * k, height: len, segments: 8, rot: vec3(0, 0, 90), pos: vec3(0, k * 0.16, 0.12 + k * 0.03), material: pipe})
+    }
+    let n = floor(len / 1.5)
+    for k in 0..(n + 1) {
+        let br = m.box({size: vec3(0.06, 0.5, 0.26), pos: vec3(-len * 0.5 + k * len / max(n, 1), 0.16, 0.13), material: bracket})
+    }
+    return m.build()
+}
+
+// A lit sign panel (text on a backlit board). Back at z = 0.
+fn fo_sign(name, text, board, ink) {
+    let m = game.model_new(name, {class: "prop"})
+    let frame_mat = m.material({color: #x3a3632, metallic: 0.6, roughness: 0.5})
+    let board_mat = m.material({color: board, roughness: 0.4, emissive: board, emissive_strength: 0.5})
+    let text_mat = m.text_material(text, {color: ink, emissive: ink, resolution: 64})
+    let a = m.aspect(text_mat)
+    let w = 0.5 * a + 0.3
+    let frame = m.box({size: vec3(w + 0.12, 0.72, 0.1), radius: 0.03, pos: vec3(0, 0, 0.05), material: frame_mat})
+    let board_part = m.box({size: vec3(w, 0.6, 0.04), pos: vec3(0, 0, 0.11), material: board_mat})
+    let text_part = m.decal(board_part, {pos: vec3(0, 0, 0.13), normal: vec3(0, 0, 1), size: vec2(0.5 * a, 0.5), depth: 0.05, material: text_mat})
+    return m.build()
+}
+
+// ── roofs ───────────────────────────────────────────────────────────────
+// A comms mast: a lattice of rods, a small dish and a beacon.
+fn fo_antenna(name, o) {
+    let h = fo_opt(o["height"], 4.0)
+    let m = game.model_new(name, {class: "prop"})
+    let rod = m.material({color: #x8a8680, metallic: 0.7, roughness: 0.4})
+    let dish_mat = m.material({color: #xd8d2c6, roughness: 0.5})
+    let beacon_mat = m.material({color: #x300808, emissive: #xff3020, emissive_strength: 4.0})
+    for k in 0..3 {
+        let a = k * TAU / 3
+        let rail = m.cylinder({radius: 0.025, height: h, segments: 6, pos: vec3(sin(a) * 0.18, h * 0.5, cos(a) * 0.18), material: rod})
+    }
+    let rungs = floor(h / 0.5)
+    for k in 1..rungs {
+        let ring = m.torus({radius: 0.18, tube: 0.012, pos: vec3(0, k * 0.5, 0), material: rod})
+    }
+    let dish = m.lathe([vec2(0.0, 0.0), vec2(0.2, 0.02), vec2(0.4, 0.08), vec2(0.38, 0.09), vec2(0.19, 0.035), vec2(0.0, 0.015)], {segments: 20, caps: false, rot: vec3(-70, 0, 0), pos: vec3(0, h * 0.7, 0.3), material: dish_mat})
+    let beacon = m.sphere({radius: 0.07, segments: 8, rings: 5, pos: vec3(0, h + 0.07, 0), material: beacon_mat})
+    return m.build()
+}
+
+// ── the port ────────────────────────────────────────────────────────────
+// Landing-pad markings: a flat deck disc with a painted ring, a pad number
+// and a crown of landing lights. Lies on a floor (non-colliding, 4 cm).
+fn fo_pad(name, o) {
+    let r = fo_opt(o["radius"], 7.0)
+    let m = game.model_new(name, {class: "prop"})
+    let deck_mat = m.material({color: #x6e6862, metallic: 0.3, roughness: 0.7, tile: 2.0, pattern: {kind: "tiles", color: #x5a5550, scale: vec2(4, 4), size: 256, bump: 0.3}})
+    let paint = m.material({color: #xe0a830, roughness: 0.6})
+    let light = m.material({color: #x1a1008, emissive: fo_opt(o["glow"], #xffb040), emissive_strength: 4.0})
+    let label_mat = m.text_material(fo_opt(o["label"], "PAD 3"), {color: #xe0a830, resolution: 64})
+    let a = m.aspect(label_mat)
+    let deck = m.cylinder({radius: r, height: 0.04, segments: 48, pos: vec3(0, 0.02, 0), material: deck_mat})
+    let ring = m.torus({radius: r * 0.78, tube: 0.12, pos: vec3(0, 0.03, 0), scale: vec3(1, 0.15, 1), material: paint})
+    let label = m.decal(deck, {pos: vec3(0, 0.04, 0), normal: vec3(0, 1, 0), up: vec3(0, 0, -1), size: vec2(r * 0.9, r * 0.9 / a), depth: 0.1, material: label_mat})
+    for k in 0..16 {
+        let t = k * TAU / 16
+        let lamp = m.box({size: vec3(0.22, 0.06, 0.22), pos: vec3(sin(t) * (r - 0.3), 0.05, cos(t) * (r - 0.3)), material: light})
+    }
+    return m.build()
+}
+
+// A parked cargo hauler: a blunt boxy fuselage on four landing legs, a
+// glazed nose, two engine pods with glowing nozzles, a lowered ramp at the
+// back. ~11 m long (+Z is the nose) — big cover on an open pad.
+fn fo_hauler(name, o) {
+    let m = game.model_new(name, {class: "prop"})
+    let hull = m.material({color: fo_opt(o["hull"], #xb4aca0), metallic: 0.5, roughness: 0.5, tile: 1.2, pattern: {kind: "fbm", color: #x7e6048, scale: vec2(4, 4), size: 256, seed: 31, bump: 0.25}})
+    let panels_mat = m.material({color: #x00000000, roughness: 0.7, alpha: "mask", pattern: {kind: "tiles", color: #x3a342eff, scale: vec2(6, 3), size: 256}})
+    let trim = m.material({color: fo_opt(o["trim"], #x8a3a22), metallic: 0.4, roughness: 0.55})
+    let dark = m.material({color: #x2c2926, metallic: 0.6, roughness: 0.5})
+    let glass = m.material({color: #x14202a, metallic: 0.6, roughness: 0.05, emissive: #x203040, emissive_strength: 0.3})
+    let glow = m.material({color: #x201008, emissive: fo_opt(o["glow"], #xffa040), emissive_strength: 3.0})
+    let body = m.box({size: vec3(3.4, 2.8, 9.0), radius: 0.6, segments: 3, pos: vec3(0, 2.6, 0), material: hull})
+    m.collider(body, "box")
+    let spine = m.box({size: vec3(1.6, 0.5, 6.5), radius: 0.2, pos: vec3(0, 4.15, -0.5), material: hull})
+    let nose = m.sphere({radius: 1.7, segments: 20, rings: 12, pos: vec3(0, 2.7, 4.3), scale: vec3(1.0, 0.8, 0.9), material: hull})
+    let canopy = m.sphere({radius: 1.0, segments: 20, rings: 10, pos: vec3(0, 3.4, 4.6), scale: vec3(1.1, 0.55, 0.9), material: glass})
+    for side in [-1, 1] {
+        let panels = m.decal(body, {pos: vec3(side * 1.7, 2.6, 0), normal: vec3(side, 0, 0), size: vec2(8.0, 2.4), depth: 0.2, material: panels_mat})
+        let stripe = m.box({size: vec3(0.05, 0.3, 7.0), pos: vec3(side * 1.72, 3.3, -0.3), material: trim})
+        let pod = m.cylinder({radius: 0.75, height: 3.6, segments: 20, rot: vec3(90, 0, 0), pos: vec3(side * 2.5, 2.4, -2.6), material: hull})
+        let nozzle = m.cylinder({radius: 0.6, height: 0.3, segments: 20, rot: vec3(90, 0, 0), pos: vec3(side * 2.5, 2.4, -4.5), material: dark})
+        let burn = m.cylinder({radius: 0.45, height: 0.05, segments: 20, rot: vec3(90, 0, 0), pos: vec3(side * 2.5, 2.4, -4.66), material: glow})
+        let pylon = m.box({size: vec3(1.0, 0.3, 2.0), pos: vec3(side * 2.0, 2.5, -2.4), material: dark})
+        for fb in [-1, 1] {
+            let leg = m.tube([vec3(side * 1.3, 1.4, fb * 3.0), vec3(side * 1.9, 0.6, fb * 3.3), vec3(side * 2.0, 0.1, fb * 3.4)], {radius: 0.12, segments: 8, material: dark})
+            let foot = m.cylinder({radius: 0.4, height: 0.1, segments: 12, pos: vec3(side * 2.0, 0.05, fb * 3.4), material: dark})
+        }
+    }
+    let ramp = m.wedge({size: vec3(2.4, 1.2, 2.6), rot: vec3(0, 180, 0), pos: vec3(0, 0.6, -5.6), material: dark})
+    let ramp_lamp = m.box({size: vec3(2.2, 0.06, 0.06), pos: vec3(0, 1.25, -4.5), material: glow})
+    m.weathering({ao: 0.5, distance: 0.4, edges: 0.6})
+    return m.build()
+}
+
+// ── sky ─────────────────────────────────────────────────────────────────
+// A sun disc for the sky: a glowing sphere to set far out (400-480 m) with
+// fo_sky. The level's real light is game.sun; this is the second sun.
+fn fo_sun(name, o) {
+    let m = game.model_new(name, {class: "prop"})
+    let c = fo_opt(o["color"], #xfff0c8)
+    let sun = m.material({color: c, emissive: c, emissive_strength: fo_opt(o["strength"], 12.0), roughness: 1.0})
+    let halo_mat = m.material({color: c, emissive: c, emissive_strength: 1.5, alpha: 0.18, double_sided: true})
+    let r = fo_opt(o["radius"], 9.0)
+    let disc = m.sphere({radius: r, segments: 24, rings: 12, material: sun})
+    let halo = m.sphere({radius: r * 1.9, segments: 24, rings: 12, material: halo_mat})
+    return m.build()
+}
+
+// A line of flat-topped mesas and buttes, `length` long, for the horizon
+// (place 300-450 m out; the haze does the rest).
+fn fo_mesa(name, o) {
+    let len = fo_opt(o["length"], 500)
+    let h = fo_opt(o["height"], 60)
+    let seed = fo_opt(o["seed"], 1)
+    let m = game.model_new(name, {class: "prop"})
+    let rock = m.material({color: fo_opt(o["color"], #xb07a58), roughness: 1.0, tile: 20, pattern: {kind: "stripes", color: #x946246, scale: vec2(1, 9), size: 128}})
+    let prof = [vec2(len * 0.5, -5.0), vec2(-len * 0.5, -5.0)]
+    let n = 48
+    for i in 0..(n + 1) {
+        let t = i / (n * 1.0)
+        let x = -len * 0.5 + len * t
+        let s = 0.5 + 0.5 * sin(t * 9.0 + seed * 1.7) * sin(t * 4.0 + seed)
+        // Flat tops: a stepped height, softened only at the cliff edges.
+        let tier = floor(s * 3.0) / 3.0
+        let y = h * (0.25 + 0.75 * tier) * min(1.0, sin(t * 3.14159) * 3.0)
+        prof.push(vec2(x, max(y, 0.0)))
+    }
+    let mesa = m.extrude(prof, {axis: "z", depth: 40, material: rock})
+    return m.build()
+}

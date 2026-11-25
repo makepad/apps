@@ -1,0 +1,1463 @@
+// TUNNELS — flights down tunnels built of type, in one of seven forms the
+// FORM dial picks: a BAND TUNNEL of diamond section, its walls laid with
+// long bands of type; a FLY THROUGH a low, wide corridor lettered on every
+// side with a card of the line hanging ahead; a SQUARE TUNNEL of nested
+// frames, each lettered round its edges; a COIL TUNNEL, a title trailing a
+// tube of its own past round the frame; a SOMERSAULT down a square tunnel
+// ringed with tiles of type; a SQUARE SCREW, a twisted shaft of lettered
+// rings screwing toward the lens; a RING TUNNEL, a winding round bore
+// walled with rings of type. In every form the moving words travel left
+// on screen, so new words enter from the right and read in order.
+// BAND TUNNEL: flying down a diamond-section tunnel whose four walls are
+// laid with long bands of type running along the flight: each wall four
+// bands, the second white with black type, the rest black with white
+// type, so four white runways converge on a vanishing point high in the
+// frame. The tunnel is built of short frames that stream past the
+// camera; every bar each band slides its words a quarter of a copy along
+// with an eased glide against its reading (the words always move left,
+// new words entering from the right), alternate bands by different
+// amounts; every two bars a quarter-turn wave runs up the tunnel from the
+// far end, each frame snapping round a little after the one behind it, so
+// for a moment the walls break into zig-zags and settle aligned again. One
+// band carries its words in red.
+// FLY THROUGH: flying down a low, wide corridor built of type: the floor
+// and the ceiling are laid with rows of the line, each row in a thin grey
+// frame, streaming toward the camera a row a beat; the side walls each
+// carry one giant run of the line, so its letters rush past right at the
+// lens, huge and soft; both runs move left on screen (the right wall's
+// slides away into the far end), so the line always reads in order.
+// Straight ahead, in the middle of the corridor, hangs a black card in a
+// thin grey frame carrying the line, big and sharp. The view sways left
+// and right and rolls with it over two bars, so one wall swings in close
+// and then the other; the far end sinks into the dark. One floor row in
+// eight is red.
+// SQUARE TUNNEL: a deep corridor of nested frames, each frame a single
+// line of the words running round it clockwise, letter tops facing out,
+// the frames shrinking geometrically toward a vanishing point a little
+// below the centre so the walls read as a tunnel, the far ones fading
+// into the dark, grey hairlines running from the corners into the
+// vanishing point. No frame is fully lettered: each line stops short of
+// closing the loop, a small red arrow at its head pointing the way it
+// travels, and every frame starts its line somewhere else round the loop
+// (a golden-angle stagger), so the gaps wind into the tunnel as a spiral
+// instead of lining up. The lines crawl round their frames the way ticker
+// text runs (left along the readable top edge, new words coming in from
+// the right) in a slow eased surge every eight beats, the deeper frames
+// following later, so the surge rolls into the tunnel like a wave; every
+// two bars the whole tunnel pushes one frame deeper with an eased step,
+// the nearest frame sweeping out past the edges.
+// COIL TUNNEL: a title in tall, narrow type travelling round the frame in
+// quarter turns, trailing a tube of its own past back into depth: 34
+// copies of the title, each a moment older and a step further away,
+// recede from it toward a far end on the other side of the centre. Every
+// copy is a card with a fine keyline, the nearer hiding the one behind,
+// the cards in bands of four, black and grey by turns, so the tube is
+// ringed like a striped hose, its keylines white at the mouth and greying
+// into the dark. On each bar's downbeat the title is thrown a quarter turn
+// clockwise round a rounded-square orbit (slow off the mark, fast through
+// the middle, a little past and back), then holds on the next diagonal,
+// one full turn in a sixteen-beat phrase, the rows travelling one after
+// another a hair apart. The throw runs back down the tube: it swings round
+// behind the title like a clock hand and coils into an S, then
+// straightens toward the far corner while the title holds. The moment of
+// each throw rides back down the tube as one red keyline; a new text
+// starts a fresh tube.
+// SOMERSAULT: the eye somersaults down a square tunnel ringed with type:
+// a broad ring of tiles, each tile one copy of the line in a heavy
+// condensed cap, white tiles with black type and black tiles with white
+// type by turns, then a thin black ring where the line runs small and
+// grey between red arrows, fine grey rules between the rings and down the
+// corners. Once a bar the view tips a quarter turn forward over two beats
+// (eased, banking a little one way and then the other, the eye carried a
+// ring or so on), then holds for two, so a full somersault takes four
+// bars; floor and ceiling are lettered so the rows stand upright whenever
+// they face the eye. On every beat alternate broad rings slide their tiles
+// half a tile to the left, so the wall clicks from brick bond to
+// checkerboard and back; the thin rings run steadily left. The walls dim
+// into the black far end; a new text sends a ring of turned-over tiles
+// racing away down the tunnel. The tunnel's width follows the frame
+// (squarer than it), a tile a little over half the floor's width.
+// SQUARE SCREW: looking straight down a deep shaft of square section built
+// of short square rings, every ring lettered on all four walls with one
+// word of the text, big, the letter tops toward the far end, foreshortened
+// by the depth. The rings are turned a little more anticlockwise the
+// deeper they lie, so the shaft is twisted like a screw, square to the eye
+// at the first whole ring, small grey steps in the corners where a ring
+// turns past the one before. The rings come toward the eye one a beat, a
+// quick push that settles, each turning clockwise as it comes, so the
+// floor's words travel left; the nearest sweep out past the edges and the
+// far ones sink into the black. The text reads ring by ring into the
+// depth, and a new text sends a red pulse up the seams from the far end.
+// Each ring carries a fine grey rule round its near edge, one in eight a
+// red one; the walls are graphite with a dark crease in every corner. The
+// shaft is square in every frame, sized to the frame's shorter side.
+// RING TUNNEL: flying down a round bore that winds like a pipe, its wall
+// built of rings of type: a wide ring of big white capitals, then a narrow
+// ring of small grey ones between two fine grey rules, then a black
+// gutter, again and again into the dark, the letter tops toward the far
+// end, the wide rings turned half a copy against the ones before them
+// like courses of brick. The rings stream toward the lens and the whole
+// bore turns slowly clockwise, so the floor's words travel left. The bore
+// bends left, right, up and down as it goes, the deep rings bunching on
+// the inside of each bend; walls turned toward the eye are lit, grazing
+// ones in shade. On every bar a swell runs down the bore from the far end
+// to the lens, the wall bulging out as it passes, a thin red line riding
+// its crest. The bore is round in every frame, sized to the shorter side.
+// Each form keeps its own words, font, copies, picture, camera and
+// colours (`forms`): BAND TUNNEL "WORDS IN MOTION" in Roboto 820 at width
+// 84; FLY THROUGH "LET IT FLOW" in Roboto 860; SQUARE TUNNEL "DANCING" in
+// Roboto 760 at width 78 with its grey hairlines; COIL TUNNEL "SWING THOSE
+// LETTERS" in Roboto 900 at width 30; SOMERSAULT "TUMBLING LETTERS" in
+// Roboto 860 at width 34; SQUARE SCREW "DEEPER" in Roboto 860 at width
+// 112; RING TUNNEL "ROUND WE GO" in Roboto 820 at width 118.
+// Pattern: A PICTURE, A SURFACE AND A SCREEN. The glyphs draw flat into
+// a picture laid out for the form: BAND TUNNEL one seamless band across
+// an 8:1 picture; FLY THROUGH the line fitted to a 6:1 cell at its left;
+// SQUARE TUNNEL, SOMERSAULT and RING TUNNEL a seamless band of whole
+// copies; COIL TUNNEL the title's rows, each in its own slot of a 2:1
+// picture, with a marker carrying the widest row and the rows; SQUARE
+// SCREW each word in its own 3.2:1 slot. BAND TUNNEL: `grid` copies are
+// the walls: copy c is wall c mod 4 of frame c / 4; `surface(uv)` places
+// it from the flight (frames wrap from behind the camera to the far end,
+// unseen in the dark) and the turn wave (a function of depth and beat,
+// eased steps of a quarter turn); the look prints the bands from each
+// frame's own run of the text, so the print streams with its frame and
+// the seams close whenever the frames line up; the backdrop is the plain
+// black behind. The other forms have no grid: the backdrop draws the
+// tunnel. FLY THROUGH: the backdrop casts every pixel's ray into the
+// corridor (|x| = half width, |y| = half height, the width following the
+// frame's shape), finds the wall, floor or ceiling it hits and prints the
+// cell there: rows across the floor and ceiling, tiled along the walls,
+// all scrolled by the flight. Near the lens the print is sampled over a
+// disc (a depth-of-field softness); a pixel's footprint fades far print
+// to its grey. The line ahead is a plane on the view's heading (the
+// camera shares its sway), sized to the corridor so it stays whole and
+// big in a tall frame and in a wide one. SQUARE TUNNEL: the backdrop runs
+// the frames from the nearest in: frame i (its identity i plus the steps
+// pushed so far) has scale depth^(i - the push), its centre pulled toward
+// the vanishing point, the frame's shape the screen's; the first band
+// that contains the pixel unrolls it (mitred corners) to a distance round
+// the loop and reads the band there. COIL TUNNEL: the backdrop reads the
+// marker, sizes the title to the frame (40 % of its height, or 52 % of
+// its width in a tall frame) and the orbit to the room left round it;
+// copy k is the title k lags ago, scaled 1 / (1 + 0.05 k) toward a far
+// point mirrored across the centre; the copies are walked from the title
+// back, each row read at its own place on the orbit, and the cards laid
+// front to back, the keyline the card's edge measured in pixels from the
+// ink's own slope. SOMERSAULT: the backdrop casts each pixel's ray from
+// the eye (pitched by the tumble, banked) into the tunnel (|x| = half
+// width, |y| = 1), unrolls the wall it hits to a distance along it and a
+// depth, picks the ring from the depth and reads the band there. SQUARE
+// SCREW: the backdrop casts every pixel down the shaft, nearest ring
+// first, each ring turned by its depth; the first ring whose walls (or
+// front face) the ray meets is drawn, its word read from its slot. RING
+// TUNNEL: the backdrop steps every pixel's ray out down the bore until it
+// leaves it (its radius at that depth, swell and all, round the bent
+// axis), closes in on the wall, and reads the band at the hit's ring and
+// its angle round the axis.
+// Dials: FORM (seven equal ranges: BAND TUNNEL, FLY THROUGH, SQUARE
+// TUNNEL, COIL TUNNEL, SOMERSAULT, SQUARE SCREW, RING TUNNEL), SPEED (BAND
+// TUNNEL: frames per beat; FLY THROUGH: half, one or two rows a beat;
+// SQUARE SCREW: half a ring, one ring or two rings a beat; RING TUNNEL:
+// how fast the rings come), GLIDE (BAND TUNNEL: how far the bands slide
+// each bar; SQUARE TUNNEL: how far a surge carries the lines; SOMERSAULT:
+// how far a beat slides the tiles, and how fast the thin rings run), SWAY
+// (FLY THROUGH: how far the view swings and rolls; COIL TUNNEL: how far
+// round the frame the title travels; RING TUNNEL: how far the bore winds:
+// 0 straight), TWIST (BAND TUNNEL: how fast the turn wave runs; SQUARE
+// SCREW: how far each ring turns past the one in front: 0 a straight
+// shaft), LANES (BAND TUNNEL: bands per wall: 3, 4 or 5), SOFT (FLY
+// THROUGH: how soft the near letters are), STAGGER (SQUARE TUNNEL: how far
+// apart the frames start their lines; COIL TUNNEL: how far apart the rows
+// travel), DEPTH (SQUARE TUNNEL: how fast the frames shrink), PUSH (SQUARE
+// TUNNEL: how far a push carries: 0 none, 1 one frame; SOMERSAULT: how far
+// a turn carries the eye down the tunnel, half the dial: 0 none), TRAIL
+// (COIL TUNNEL: how far back in time the tube reaches), TUMBLE
+// (SOMERSAULT: a quarter turn every two bars, every bar or every two
+// beats), KICK (SQUARE SCREW: how much of the travel lands as a push on
+// the beat: 0 a steady glide), SWELL (RING TUNNEL: how far the bar's swell
+// bulges the wall: 0 none), BEAT (how hard the beat drives the motion: 0
+// glides with no hits on the beat, 1 the full beat; a light touch by
+// default. Each form's steps blend toward a steady motion at the same
+// pace: BAND TUNNEL's turn wave and the bands' glide, SQUARE TUNNEL's push
+// and surge, COIL TUNNEL's throws (the title glides round the frame),
+// SOMERSAULT's tumble and the tiles' click, SQUARE SCREW's push (on top of
+// KICK); and the hits shrink with it: the walls brightening on the beat,
+// SOMERSAULT's bank, COIL TUNNEL's red keyline, RING TUNNEL's swell and
+// the red line on its crest. FLY THROUGH has no beat in it to scale).
+Kinetic{
+    name: "TUNNELS"
+    text: "WORDS IN MOTION"  case: @upper  font: @roboto  weight: 820  axes: {wdth: 84}
+    size: 1.0  depth: 0.0
+    copies: 12
+    picture: {width: 4096 height: 512 view: 2.0}
+    grid: {u: 2 v: 2 copies: 176}
+    camera: {dist: 10.0 fov: 72}
+    colors: {bg: #x000000 a: #xffffff b: #x0d0d0d c: #xff0000}
+    dials: {form: 0.07 speed: 0.5 glide: 0.5 sway: 0.5 twist: 0.5 lanes: 0.5 soft: 0.5 stagger: 0.5 depth: 0.5 push: 1.0 trail: 0.5 tumble: 0.5 kick: 0.6 swell: 0.5 beat_amt: 0.25}
+    form_dial: @form
+    forms: [
+        {name: "BAND TUNNEL"},
+        {name: "FLY THROUGH" text: "LET IT FLOW" font: @roboto weight: 860 copies: 1 grid: nil camera: nil colors: {b: #x0b0b0b}},
+        {name: "SQUARE TUNNEL" text: "DANCING" font: @roboto axes: {wght: 760 wdth: 78} copies: 6 picture: {width: 2048 height: 256 view: 2.0} grid: nil camera: nil colors: {b: #x3c3c3c}},
+        {name: "COIL TUNNEL" text: "SWING THOSE LETTERS" font: @roboto axes: {wght: 900 wdth: 30} copies: 2 picture: {width: 2048 height: 1024 view: 2.0} grid: nil camera: nil colors: {b: #x242424}},
+        {name: "SOMERSAULT" text: "TUMBLING LETTERS" font: @roboto weight: 860 axes: {wdth: 34} copies: 6 picture: {width: 4096 height: 256 view: 2.0} grid: nil camera: nil colors: {b: #x4a4a4a}},
+        {name: "SQUARE SCREW" text: "DEEPER" font: @roboto axes: {wght: 860 wdth: 112} copies: 1 picture: {width: 2048 height: 1920 view: 2.0} grid: nil camera: nil colors: {b: #x161616}},
+        {name: "RING TUNNEL" text: "ROUND WE GO" font: @roboto axes: {wght: 820 wdth: 118} copies: 6 picture: {width: 4096 height: 512 view: 2.0} grid: nil camera: nil colors: {b: #x6e6e6e}}
+    ]
+    glyph: fn(g, o) {
+        if form < 0.14285714 {
+            // BAND TUNNEL: the seamless band: n copies of (text + gap)
+            // exactly span the width, the letters a little over half the
+            // band tall.
+            let per = width + 1.3 * height
+            let k0 = 0.42 * view_h / max(height, 0.001)
+            let n0 = max(floor(view_w / (per * k0) + 0.5), 1.0)
+            let n = if view_w / (n0 * per) * height > 0.5 * view_h { n0 + 1.0 } else { n0 }
+            let k = view_w / (n * per)
+            let x = 0.0 - view_w * 0.5 + (g.copy * per + 0.65 * height + width * 0.5 + g.rest.x) * k
+            o.pos = vec3(x, g.rest.y * k, 0.0)
+            o.scale = if g.copy < n - 0.5 { vec3(k) } else { vec3(0.0) }
+        } elif form < 0.28571429 {
+            // FLY THROUGH: one 6:1 cell at the picture's left, the line
+            // fitted inside it (caps 62 % of its height, or 90 % of its
+            // width for a long line).
+            let cw = view_h * 6.0
+            let k = min(0.62 * view_h / max(height, 0.001), 0.9 * cw / max(width, 0.001))
+            o.pos = vec3(0.0 - view_w * 0.5 + cw * 0.5 + g.rest.x * k, g.rest.y * k, 0.0)
+            o.scale = vec3(k)
+        } elif form < 0.42857143 {
+            // SQUARE TUNNEL: the band: n whole copies of (line + a word
+            // space) across the picture, the letters 70 % of its height.
+            let gap = size * 0.9
+            let k0 = 0.7 * view_h / max(height, 0.001)
+            let n = clamp(floor(view_w / ((width + gap) * k0) + 0.5), 1.0, 6.0)
+            let k = view_w / (n * (width + gap))
+            let per = view_w / n
+            let x = 0.0 - view_w * 0.5 + (g.copy + 0.5) * per + g.rest.x * k
+            let show = if g.copy > n - 0.5 { 0.0 } else { 1.0 }
+            o.pos = vec3(x, g.rest.y * k, 0.0)
+            o.scale = vec3(k * show)
+        } elif form < 0.57142857 {
+            // COIL TUNNEL:
+            // THE ROWS: the words set in rows of about equal width, as many
+            // rows as make the block a little wider than tall (a word is never
+            // split): the target width from the whole line's length, then a
+            // greedy fill, word by word.
+            let sp = 0.38 * size
+            let tot = 0.0 - sp
+            let maxw = 0.001
+            let cw = -1.0
+            let j = 0.0
+            while j < g.count - 0.5 {
+                let h = glyphs[int(j)]
+                if abs(h.word - cw) > 0.5 {
+                    cw = h.word
+                    tot = tot + sp + h.word_w
+                    maxw = max(maxw, h.word_w)
+                }
+                j = j + 1.0
+            }
+            let rt = max(floor(sqrt(max(tot, 0.001) / (2.2 * size)) + 0.5), 1.0)
+            let tw = max(maxw, tot / rt) * 1.04
+            let row = 0.0
+            let x = 0.0
+            let my_row = 0.0
+            let my_x = 0.0
+            let my_w = 0.0
+            let found = 0.0
+            let widest = 0.001
+            let wl = 1000000.0
+            cw = -1.0
+            j = 0.0
+            while j < g.count - 0.5 {
+                let h = glyphs[int(j)]
+                if abs(h.word - cw) > 0.5 {
+                    cw = h.word
+                    if x > 0.0 && x + sp + h.word_w > tw {
+                        widest = max(widest, x)
+                        row = row + 1.0
+                        x = 0.0
+                    }
+                    let at = if x > 0.0 { x + sp } else { 0.0 }
+                    if abs(h.word - g.word) < 0.5 {
+                        my_row = row
+                        my_x = at
+                        found = 1.0
+                    }
+                    x = at + h.word_w
+                    if found > 0.5 && abs(row - my_row) < 0.5 {
+                        my_w = x
+                    }
+                }
+                if abs(h.word - g.word) < 0.5 {
+                    wl = min(wl, h.rest.x - 0.5 * h.size.x * h.k)
+                }
+                j = j + 1.0
+            }
+            widest = max(widest, x)
+            let rows = row + 1.0
+            // THE PICTURE: every row in its own slot (the picture split in as
+            // many slots as rows), centred, all at one scale: caps 78 % of a
+            // slot, or the widest row 90 % of the picture's width.
+            let slot = view_h / rows
+            let k = min(0.78 * slot / max(size, 0.001), 0.9 * view_w / widest)
+            let y = 0.5 * view_h - (my_row + 0.5) * slot
+            o.pos = vec3((my_x + g.rest.x - wl - 0.5 * my_w) * k, y + (g.rest.y - g.line_c.y) * k, 0.0)
+            o.scale = vec3(k)
+            if g.copy > 0.5 {
+                // THE MARKER (copy 1 of the first letter): a small square at
+                // the picture's left edge whose colour carries the widest row
+                // in caps and the rows, for the screen.
+                let side = 0.03 * view_h
+                let on = 1.0 - step(0.5, g.index)
+                let v = clamp(widest / max(size, 0.001) / 64.0, 0.0, 0.999) * 255.0
+                o.pos = vec3(0.0 - 0.5 * view_w + 0.025 * view_h, 0.0, 0.0)
+                o.scale = vec3(side / max(g.size.x, 0.001), side / max(g.size.y, 0.001), 1.0) * on
+                o.color = vec4(floor(v) / 255.0, fract(v), (rows + 0.5) / 64.0, 1.0)
+            }
+        } elif form < 0.71428571 {
+            // SOMERSAULT: the seamless band: n whole copies of (line + a
+            // gap for the arrow) across the picture, the letters 70 % of
+            // its height.
+            let gap = size * 1.7
+            let k0 = 0.7 * view_h / max(height, 0.001)
+            let n = clamp(floor(view_w / ((width + gap) * k0) + 0.5), 1.0, 6.0)
+            let k = view_w / (n * (width + gap))
+            let per = view_w / n
+            let x = 0.0 - view_w * 0.5 + (g.copy + 0.5) * per + g.rest.x * k
+            let show = if g.copy > n - 0.5 { 0.0 } else { 1.0 }
+            o.pos = vec3(x, g.rest.y * k, 0.0)
+            o.scale = vec3(k * show)
+        } elif form < 0.85714286 {
+            // SQUARE SCREW: twelve slots, two across and six down, each
+            // 3.2:1 (the shape of one ring's wall); word w of the text in
+            // slot w, centred, its caps 60 % of the slot (smaller only when
+            // a long word would not fit 86 % of the slot's length).
+            let cw = view_w * 0.5
+            let ch = view_h / 6.0
+            let w = g.word
+            let col = w - 2.0 * floor(w / 2.0)
+            let row = floor(w / 2.0)
+            let lh = height / max(g.lines, 1.0)
+            let k = min(0.6 * ch / max(lh, 0.001), 0.86 * cw / max(g.word_w, 0.001))
+            let cx = 0.0 - view_w * 0.5 + (col + 0.5) * cw
+            let cy = view_h * 0.5 - (row + 0.5) * ch
+            o.pos = vec3(cx + (g.rest.x - g.word_c.x) * k, cy + (g.rest.y - g.word_c.y) * k, 0.0)
+            o.scale = if w < 11.5 { vec3(k) } else { vec3(0.0) }
+        } else {
+            // RING TUNNEL: the seamless band: n whole copies of (line + a
+            // word space) across the picture, the letters 70 % of its
+            // height.
+            let gap = size * 0.9
+            let k0 = 0.7 * view_h / max(height, 0.001)
+            let n = clamp(floor(view_w / ((width + gap) * k0) + 0.5), 1.0, 6.0)
+            let k = view_w / (n * (width + gap))
+            let per = view_w / n
+            let x = 0.0 - view_w * 0.5 + (g.copy + 0.5) * per + g.rest.x * k
+            let show = if g.copy > n - 0.5 { 0.0 } else { 1.0 }
+            o.pos = vec3(x, g.rest.y * k, 0.0)
+            o.scale = vec3(k * show)
+        }
+    }
+    // BAND TUNNEL: inside, a little low and to the right of the axis,
+    // pitched down so the vanishing point sits high in the frame; a slow
+    // roll. FLY THROUGH: the eye at the corridor's centre; the heading
+    // swings and the view rolls with it over two bars (shared with the
+    // backdrop as yaw, roll). The other forms draw on the screen alone;
+    // SOMERSAULT shares BEAT's pull on its tumble, worked out here once a
+    // frame (how far the steady somersault is from the eased quarter turns,
+    // times 1 - BEAT: exactly 0 at BEAT 1, so the backdrop's own tumble
+    // stands untouched there).
+    camera_fn: fn(c) {
+        if form < 0.14285714 {
+            c.eye = vec3(0.45, -0.55, 0.0)
+            c.target = vec3(0.45 + 0.08, -0.55 - 0.27, 1.0)
+            let r = 0.07 * sin(beat * 0.19634954)
+            c.up = vec3(sin(r), cos(r), 0.0)
+            c.fov = 72.0
+        } elif form < 0.28571429 {
+            let ph = beat * TAU / 8.0
+            let yaw = 0.2 * knob(sway) * cos(ph)
+            let roll = 0.15 * knob(sway) * cos(ph)
+            let f = vec3(sin(yaw), 0.0, 0.0 - cos(yaw))
+            let r = vec3(cos(yaw), 0.0, sin(yaw))
+            c.eye = vec3(0.0, 0.0, 0.0)
+            c.target = f
+            c.up = vec3(0.0, cos(roll), 0.0) + r * sin(roll)
+            c.fov = 62.0
+            c.share = vec4(yaw, roll, 0.0, 0.0)
+        } elif form >= 0.57142857 && form < 0.71428571 {
+            let tq = clamp(tumble, 0.0, 1.0)
+            let per = if tq < 0.334 { 8.0 } else { if tq < 0.667 { 4.0 } else { 2.0 } }
+            let xb = beat / per
+            let kq = floor(xb)
+            let tipd = min(per * 0.5, 2.0)
+            let ut = clamp((xb - kq) * per / tipd, 0.0, 1.0)
+            let st = kq + ut * ut * ut * (ut * (ut * 6.0 - 15.0) + 10.0)
+            // The steady somersault: a quarter turn every per beats, level
+            // on average with the eased one.
+            let steady = xb + 0.5 - 0.5 * tipd / per
+            c.share = vec4((steady - st) * (1.0 - beat_amt), 0.0, 0.0, 0.0)
+        }
+    }
+    // ---- BAND TUNNEL ----
+    // Frame f of 44 (copy / 4): its near edge z, its run index along the
+    // tunnel (unwrapped), streaming toward the camera SPEED frames a beat.
+    seg_z: fn(f: float) -> vec2 {
+        let len = 1.7
+        let cnt = 44.0
+        let fl = self.beat * 0.45 * knob(self.speed()) * len
+        let a = f * len - fl
+        let lap = floor(a / (cnt * len))
+        return vec2(a - lap * cnt * len - 2.4, f - lap * cnt)
+    }
+    // The turn at depth z: eased quarter turns every two bars, the wave
+    // starting at the far end and running toward the camera.
+    turn_at: fn(z: float) -> float {
+        let c = 14.0 * knob(self.twist())
+        let x = (self.beat + z / c) / 8.0
+        let q = floor(x)
+        let u = clamp((x - q) * 8.0 / 1.6, 0.0, 1.0)
+        let e = u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
+        // BEAT: toward a steady turn at the same pace (a quarter turn every
+        // two bars, the far end leading a little).
+        let st = q + e
+        return (st + (x + 0.4 - st) * (1.0 - self.beat_amt())) * 1.5707963
+    }
+    surface: fn(uv: vec2) -> vec3 {
+        let ci = floor(self.attr.x + 0.5)
+        let f = floor((ci + 0.5) / 4.0)
+        let w = ci - f * 4.0
+        let sz = self.seg_z(f)
+        let len = 1.7
+        let s = 2.0
+        let z = sz.x + uv.x * len * 0.94
+        let th = 0.7853982 + w * 1.5707963 + self.turn_at(sz.x + len * 0.5)
+        let n = vec2(cos(th), sin(th))
+        let t = vec2(0.0 - sin(th), cos(th))
+        let q = n * s + t * ((uv.y * 2.0 - 1.0) * s)
+        return vec3(q.x, q.y, z)
+    }
+    // The glyphs into the picture: white (COIL TUNNEL: their own colour,
+    // the marker carrying the title's layout); BAND TUNNEL's walls below.
+    look: fn() -> vec4 {
+        if self.face < 5.5 {
+            if self.form() > 0.42857143 && self.form() < 0.57142857 {
+                return vec4(self.color.xyz, 1.0)
+            }
+            return vec4(1.0, 1.0, 1.0, 1.0)
+        }
+        let ci = floor(self.attr.x + 0.5)
+        let f = floor((ci + 0.5) / 4.0)
+        let w = ci - f * 4.0
+        let sz = self.seg_z(f)
+        let len = 1.7
+        let s = 2.0
+        // Bands across the wall; the second one reversed (white).
+        let nb = floor(3.0 + 2.99 * clamp(self.lanes(), 0.0, 1.0))
+        let across = self.luv.y * nb
+        let b = floor(across)
+        let fy = across - b
+        let mid = 1.0 - step(0.5, abs(b - 1.0))
+        // Every band its own run of the text along the tunnel: the frame's
+        // run index places it, the bar's glide slides it (alternate bands
+        // by different amounts, eased, always against the reading: the line
+        // moves left).
+        let bw = 2.0 * s / nb
+        let per = bw * 8.0
+        let along = (sz.y + self.luv.x * 0.94) * len
+        let band_id = w * 4.0 + b
+        let amt = 1.0 - 0.5 * wrap(band_id, 2.0)
+        let bt = self.beat / 4.0
+        let k = floor(bt)
+        let g0 = clamp((bt - k) * 4.0 / 1.4, 0.0, 1.0)
+        let g = g0 * g0 * (3.0 - 2.0 * g0)
+        // BEAT: the bar's glide toward a steady slide at the same pace.
+        let gst = k + g
+        let gsb = gst + (bt + 0.325 - gst) * (1.0 - self.beat_amt())
+        let glide = amt * gsb * 0.25 * knob(self.glide())
+        let ua = along / per + glide + band_id * 0.31
+        let tu = fract(ua)
+        let tv = clamp(1.0 - fy, 0.0, 1.0)
+        let px = self.picture(vec2(tu, tv))
+        let raw = clamp(dot(px.xyz, vec3(0.299, 0.587, 0.114)), 0.0, 1.0)
+        let fw = clamp(abs(dFdx(raw)) + abs(dFdy(raw)), 0.04, 0.5)
+        let cut = smoothstep(0.5 - fw, 0.5 + fw, raw)
+        // How many texels of the band one pixel covers (grazing, far):
+        // past a few the print fades to its mean grey instead of fizzing.
+        let fpu = (abs(dFdx(ua)) + abs(dFdy(ua))) * 2048.0
+        let fpv = (abs(dFdx(fy)) + abs(dFdy(fy))) * 256.0
+        let foot = max(fpu, fpv)
+        let ink = mix(mix(cut, raw, smoothstep(0.8, 2.5, foot)), 0.16, smoothstep(12.0, 40.0, foot))
+        // The red band: one band of wall 0.
+        let red = (1.0 - step(0.5, w)) * (1.0 - step(0.5, b))
+        let paper = mix(self.col_b.xyz, self.col_a.xyz * 0.95, mid)
+        let type_c = mix(mix(self.col_a.xyz, self.col_c.xyz, red), self.col_bg.xyz, mid)
+        // Seams: a black gutter between bands and at the frames' edges.
+        let gw = max(abs(dFdx(across)) + abs(dFdy(across)), 0.0001)
+        let gm = 0.012 + 0.03 * ((1.0 - step(0.5, b)) * (1.0 - step(0.5, fy)) + step(nb - 1.5, b) * step(0.5, fy))
+        let gut = smoothstep(0.0, 1.2 * gw, min(fy, 1.0 - fy) - gm)
+        let ux = self.luv.x
+        let uw = max(abs(dFdx(ux)) + abs(dFdy(ux)), 0.0001)
+        let edge = smoothstep(0.0, 1.2 * uw, min(ux, 1.0 - ux) - 0.012)
+        let rgb0 = mix(paper, type_c, ink) * gut * edge
+        // A head lamp: walls facing the eye brighter; deep in the dark.
+        let d = length(self.eye() - self.wpos)
+        let nn = self.n()
+        let facing = clamp(dot(nn, self.vd()), 0.0, 1.0)
+        let lamp = 0.62 + 0.38 * sqrt(facing)
+        let fog = exp(0.0 - max(d - 5.0, 0.0) * 0.085)
+        let rgb = rgb0 * lamp * fog * (1.0 + 0.05 * (self.pulse * self.beat_amt()))
+        return vec4(rgb, 1.0)
+    }
+    // ---- FLY THROUGH ----
+    // The cell's ink at cell coords (u across 0..1, wrapped; v 0 top),
+    // softened over a disc of radius rad (cell units: u, v).
+    cell_ink: fn(u: float, v: float, rad: vec2) -> float {
+        let mut acc = 0.0
+        let mut wsum = 0.0
+        for t in 0..9 {
+            let a = float(t) * 0.7853982
+            let m = if t > 7 { 0.0 } else { 1.0 }
+            let ou = cos(a) * rad.x * m
+            let ov = sin(a) * rad.y * m
+            let px = self.picture(vec2(fract(u + ou) * 0.75, clamp(v + ov, 0.0, 1.0)))
+            let wt = if t > 7 { 2.0 } else { 1.0 }
+            acc = acc + clamp(dot(px.xyz, vec3(0.299, 0.587, 0.114)), 0.0, 1.0) * wt
+            wsum = wsum + wt
+        }
+        return acc / wsum
+    }
+    fly_through: fn() -> vec4 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let e = self.eye()
+        let r = self.ray(self.pos)
+        // The corridor: low and wide, its width following the frame.
+        let hy = 0.55
+        let hx = hy * clamp(asp * 1.25, 0.8, 3.2)
+        let q = clamp(self.speed(), 0.0, 1.0)
+        let rate = if q < 0.33 { 0.5 } else { if q < 0.67 { 1.0 } else { 2.0 } }
+        let rowh = 0.62
+        let fl = self.beat * rate * rowh
+        let tx = if abs(r.x) > 0.00001 { (sign(r.x) * hx - e.x) / r.x } else { 100000.0 }
+        let ty = if abs(r.y) > 0.00001 { (sign(r.y) * hy - e.y) / r.y } else { 100000.0 }
+        let t = min(tx, ty)
+        let p = e + r * t
+        let along = 0.0 - p.z + fl
+        let soft = smoothstep(2.4, 0.35, t) * knob(self.soft())
+        let mut ink = 0.0
+        let mut frame = 0.0
+        let mut red = 0.0
+        let mut fw = 0.0
+        if ty < tx {
+            // FLOOR / CEILING: a row of the line every rowh, each row in a
+            // thin frame; alternate rows staggered half a copy; the
+            // ceiling's letters stand toward the viewer.
+            let rv = along / rowh
+            let row = floor(rv)
+            let fy = rv - row
+            let cl = rowh * 6.0
+            let u = (p.x + hx) / cl + wrap(row, 2.0) * 0.5 + 0.25
+            let mut v = 1.0 - fy
+            if r.y > 0.0 {
+                v = fy
+            }
+            let rw = soft * 0.06
+            ink = self.cell_ink(u, (v - 0.12) / 0.76, vec2(rw / 6.0, rw))
+            ink = ink * step(0.0, (v - 0.12) / 0.76) * step((v - 0.12) / 0.76, 1.0)
+            let wv = max(abs(dFdx(rv)) + abs(dFdy(rv)), 0.0001)
+            let wu = max(abs(dFdx(p.x)) + abs(dFdy(p.x)), 0.0001)
+            let edge_v = 1.0 - smoothstep(0.0, 1.3 * wv, min(fy, 1.0 - fy) - 0.012)
+            let edge_u = 1.0 - smoothstep(0.0, 1.3 * wu, hx - abs(p.x) - 0.04)
+            frame = max(edge_v, edge_u)
+            red = (1.0 - step(0.5, wrap(row, 8.0))) * (1.0 - step(0.0, r.y))
+            fw = wv
+        } else {
+            // THE WALLS: one giant run of the line each, the near letters
+            // right at the lens.
+            // Both runs move left on screen: the left wall's comes on with
+            // the flight, the right wall's slides away into the far end.
+            let cl = 2.0 * hy * 6.0
+            let mut u = along / cl
+            if r.x > 0.0 {
+                u = (p.z + fl) / cl
+            }
+            let v = (hy - p.y) / (2.0 * hy)
+            let rw = soft * 0.09
+            ink = self.cell_ink(u, v, vec2(rw / 6.0, rw))
+            let wv = max(abs(dFdx(p.y)) + abs(dFdy(p.y)), 0.0001)
+            frame = 1.0 - smoothstep(0.0, 1.3 * wv, hy - abs(p.y) - 0.02)
+            fw = max(abs(dFdx(along)) + abs(dFdy(along)), 0.0001) / cl * 8.0
+        }
+        // Far print fades to its grey before it fizzes.
+        let fwi = clamp(abs(dFdx(ink)) + abs(dFdy(ink)), 0.04, 0.5)
+        let sharp = mix(smoothstep(0.5 - fwi, 0.5 + fwi, ink), ink, clamp(soft * 3.0, 0.0, 1.0))
+        let far = smoothstep(0.15, 0.6, fw)
+        let inkf = mix(sharp, 0.18, far)
+        let type_c = mix(self.col_a.xyz, self.col_c.xyz, red)
+        let mut rgb = mix(self.col_b.xyz, type_c, inkf)
+        rgb = mix(rgb, vec3(0.42, 0.42, 0.42), frame * (1.0 - soft) * 0.8)
+        rgb = rgb * exp(0.0 - max(t - 1.5, 0.0) * 0.12)
+        // THE LINE AHEAD: a black card on the view's heading carrying the
+        // line, a thin grey frame round it; sized so the words span about
+        // three fifths of a wide frame and most of a tall one.
+        let yaw = self.k_share.x
+        let cy = cos(yaw)
+        let sy = sin(yaw)
+        let rc = vec3(r.x * cy + r.z * sy, r.y, 0.0 - r.x * sy + r.z * cy)
+        let dist = 1.8
+        if rc.z < -0.01 {
+            let th = dist / (0.0 - rc.z)
+            let h = rc * th
+            let ta = self.k_misc.z / max(self.k_misc.w, 0.001)
+            let tfrac = min(0.62 * ta / 6.0, 0.9)
+            let wfrac = mix(0.78, 0.55, smoothstep(0.56, 1.78, asp))
+            let half_w = dist * 0.6009 * asp
+            let hw = wfrac * half_w / max(tfrac, 0.05)
+            let hh = hw / 6.0
+            let cu = (h.x + hw) / (2.0 * hw)
+            let cv = (hh - h.y) / (2.0 * hh)
+            let cwu = max(abs(dFdx(cu)) + abs(dFdy(cu)), 0.00001)
+            let cwv = max(abs(dFdx(cv)) + abs(dFdy(cv)), 0.00001)
+            let inside = clamp(min(min(cu, 1.0 - cu) / cwu, min(cv, 1.0 - cv) / cwv), 0.0, 1.0)
+            if inside > 0.0 {
+                let hi = self.cell_ink(cu, cv, vec2(0.0, 0.0))
+                let hwi = clamp(abs(dFdx(hi)) + abs(dFdy(hi)), 0.04, 0.5)
+                let hink = smoothstep(0.5 - hwi, 0.5 + hwi, hi)
+                let fu = min(cu, 1.0 - cu) * 6.0
+                let fv = min(cv, 1.0 - cv)
+                let rim = 1.0 - smoothstep(0.0, 1.3 * cwv, min(fu, fv) - 0.05)
+                let card = mix(self.col_b.xyz * 0.6, vec3(0.45, 0.45, 0.45), rim)
+                let ink_c = mix(card, self.col_a.xyz, hink)
+                rgb = mix(rgb, ink_c, inside)
+            }
+        }
+        return vec4(rgb, 1.0)
+    }
+    // ---- SQUARE TUNNEL ----
+    // (copies in the band, a copy's length in letter heights, the
+    // letters' height in picture v)
+    band_dims: fn() -> vec3 {
+        let size = self.k_text.x
+        let vh = 2.0 * size
+        let vw = 16.0 * size
+        let w = max(self.k_misc.z, 0.001)
+        let h = max(self.k_misc.w, 0.001)
+        let gap = size * 0.9
+        let k0 = 0.7 * vh / h
+        let n = clamp(floor(vw / ((w + gap) * k0) + 0.5), 1.0, 6.0)
+        let k = vw / (n * (w + gap))
+        return vec3(n, (w + gap) / h, k * h / vh)
+    }
+    glide_ease: fn(x: float) -> float {
+        let t = clamp(x, 0.0, 1.0)
+        let a = pow(t, 2.6)
+        return a / max(a + pow(1.0 - t, 2.6), 0.000001)
+    }
+    square_tunnel: fn() -> vec4 {
+        let res = self.k_view.xy
+        let asp = res.x / max(res.y, 1.0)
+        let b = self.beat
+        let px = 1.0 / max(res.y, 1.0)
+        let p = vec2((self.pos.x - 0.5) * asp, 0.5 - self.pos.y)
+        let dm = self.band_dims()
+        let nband = dm.x
+        let clen = dm.y
+        let lh = max(dm.z, 0.01)
+        // The frames take the screen's shape; the vanishing point sits a
+        // little below the centre and drifts slowly.
+        let w0 = asp * 0.5 - 0.035
+        let h0 = 0.5 - 0.035
+        let vp = vec2(sin(b * 0.098) * 0.04 * asp, 0.0 - 0.07 + cos(b * 0.077) * 0.025)
+        let r = 0.80 + 0.1 * clamp(self.depth(), 0.0, 1.0)
+        // The band's thickness: 62 % of the narrowest gap between frames.
+        let capk = 0.72 * (1.0 - r) * (min(w0, h0) - max(abs(vp.x), abs(vp.y)))
+        // The push: every 8 beats one frame deeper, eased over a beat.
+        let pt = b - 6.5
+        let pk = floor(pt / 8.0)
+        let pe = self.glide_ease(clamp((pt - pk * 8.0) / 1.25, 0.0, 1.0))
+        let pushk = clamp(self.push(), 0.0, 1.0)
+        // BEAT: the push toward a steady drift into the tunnel at the same
+        // pace (one frame every two bars).
+        let bamt = self.beat_amt()
+        let pst = pk + pe
+        let psb = pst + (pt / 8.0 + 0.42 - pst) * (1.0 - bamt)
+        let push = psb * pushk
+        let kd = floor(push)
+        let fd = push - kd
+        // Find the frame whose band holds the pixel (nearest first); the
+        // band is read after the loop (no texture reads inside it).
+        let mut hit = 0.0
+        let mut fi = 0.0
+        let mut fs = 1.0
+        let mut along = 0.0
+        let mut across = 0.0
+        let mut i = 0.0
+        loop {
+            if i > 17.5 {
+                break
+            }
+            let s = pow(r, i - fd)
+            let c = vp * (1.0 - s)
+            let ww = w0 * s
+            let hh = h0 * s
+            let d = p - c
+            let ax = abs(d.x)
+            let ay = abs(d.y)
+            if ax >= ww || ay >= hh {
+                break
+            }
+            let ex = ww - ax
+            let ey = hh - ay
+            if min(ex, ey) < capk * s {
+                // Unroll clockwise from the top-left corner, mitred.
+                if ey <= ex {
+                    if d.y > 0.0 {
+                        along = d.x + ww
+                    } else {
+                        along = 2.0 * ww + 2.0 * hh + (ww - d.x)
+                    }
+                    across = ey
+                } else {
+                    if d.x > 0.0 {
+                        along = 2.0 * ww + (hh - d.y)
+                    } else {
+                        along = 4.0 * ww + 2.0 * hh + (d.y + hh)
+                    }
+                    across = ex
+                }
+                hit = 1.0
+                fi = i
+                fs = s
+                break
+            }
+            i = i + 1.0
+        }
+        let s = fs
+        let cap = capk * s
+        let per = 4.0 * (w0 + h0) * s
+        // Letters fill 86 % of the band; a copy is clen letter heights.
+        let lhf = cap * 0.86
+        let copy_f = clen * lhf
+        let m = max(floor(0.8 * per / copy_f), 1.0)
+        let lenf = m * copy_f / per
+        // This frame's identity, its stagger and its swing.
+        let id = fi + kd
+        let stag = fract(id * 0.618034 * knob(self.stagger()) + 0.13)
+        // The crawl: the line runs back round its frame (left along the
+        // readable top edge, new words entering from the right) in an
+        // eased surge every eight beats, deeper frames later.
+        let lt = (b - id * 0.35) / 8.0
+        let ln = floor(lt)
+        let lf = lt - ln
+        let surge0 = 0.5 - 0.5 * cos(lf * 3.14159265)
+        // BEAT: the surge toward a steady crawl at the same pace.
+        let surge = surge0 + (lf - surge0) * (1.0 - bamt)
+        let s0 = stag - (wrap(ln, 64.0) + surge) * 0.22 * knob(self.glide())
+        let rel = fract(along / per - s0 + 2.0)
+        let fade = clamp((s - 0.05) / 0.5, 0.0, 1.0)
+        let tone = 0.22 + 0.78 * fade * fade
+        let shrink = smoothstep(1.5, 5.0, cap * res.y) * hit
+        let uu = fract(rel * per / (copy_f * nband))
+        let vv = 0.5 + (across / max(cap, 0.00001) - 0.5) * (cap / max(lhf, 0.00001)) * lh
+        let ink = self.ink(vec2(uu, clamp(vv, 0.0, 1.0))) * shrink * step(rel, lenf)
+        // The head: a red arrow just ahead of the line's start, pointing
+        // the way the line travels.
+        let hx = (rel - 1.0) * per / max(cap, 0.00001) + 0.75
+        let hy = across / max(cap, 0.00001) - 0.5
+        let arm = sd_segment(vec2(hx, hy), vec2(0.22, -0.3), vec2(-0.12, 0.0))
+        let arm2 = sd_segment(vec2(hx, hy), vec2(0.22, 0.3), vec2(-0.12, 0.0))
+        let aw = px / max(cap, 0.00001)
+        let arrow = (1.0 - smoothstep(0.075 - aw, 0.075 + aw, min(arm, arm2))) * shrink
+        // The corridor's edges: hairlines from the corners into the
+        // vanishing point, fading as they go.
+        let e1 = min(sd_segment(p, vec2(w0, h0) * 1.6, vp), sd_segment(p, vec2(0.0 - w0, h0) * 1.6, vp))
+        let e2 = min(sd_segment(p, vec2(w0, 0.0 - h0) * 1.6, vp), sd_segment(p, vec2(0.0 - w0, 0.0 - h0) * 1.6, vp))
+        let edge = (1.0 - smoothstep(0.35 * px, 1.4 * px, min(e1, e2))) * smoothstep(0.02, 0.35, length(p - vp))
+        let base = self.col_bg.xyz.mix(self.col_b.xyz, edge * 0.8)
+        let mut rgb = base.mix(self.col_a.xyz * tone, ink)
+        rgb = rgb.mix(self.col_c.xyz * (0.45 + 0.55 * fade), arrow)
+        return vec4(rgb, 1.0)
+    }
+    // ---- COIL TUNNEL ----
+    // The marker: (the widest row in caps, the rows), from the tap with
+    // the most ink of a 4 x 4 grid over it.
+    sw_meta: fn() -> vec2 {
+        let pa = self.k_pic.x / max(self.k_pic.y, 1.0)
+        let c = vec2(0.025 / pa, 0.5)
+        let s = vec2(0.015 / pa, 0.015)
+        let mut best = 0.0
+        let mut val = vec2(max(self.k_misc.z, 0.001) / max(self.k_text.x, 0.001), 1.0)
+        for j in 0..4 {
+            for i in 0..4 {
+                let t = self.pic_tex.sample_lod(c + vec2((float(i) - 1.5) / 4.0, (float(j) - 1.5) / 4.0) * s, 0.0)
+                if t.w > best && t.w > 0.5 {
+                    best = t.w
+                    val = vec2((floor(t.x / t.w * 255.0 + 0.5) + t.y / t.w) / 255.0 * 64.0, max(floor(t.z / t.w * 64.0), 1.0))
+                }
+            }
+        }
+        return val
+    }
+    // The orbit's angle at beat t: on each bar's downbeat a quarter turn
+    // clockwise over a beat and a half (slow off the mark, fast through the
+    // middle), a little past and back, then a hold to the next bar; the
+    // holds sit on the four diagonals. BEAT blends the throws toward a
+    // steady glide round the orbit at the same pace, the rows together (t0:
+    // the clock before the row's lag).
+    sw_phi: fn(t: float, t0: float) -> float {
+        let n = floor(t / 4.0)
+        let f = t - n * 4.0
+        let u = clamp(f / 1.5, 0.0, 1.0)
+        let e = u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
+        let o = 0.09 * (0.5 - 0.5 * cos(6.2831853 * clamp((f - 1.05) / 1.5, 0.0, 1.0)))
+        let st = n + e + o
+        return 0.7853982 - 1.5707963 * (st + (t0 / 4.0 + 0.33 - st) * (1.0 - self.beat_amt()))
+    }
+    // Where row j stands at beat t: its offset from the frame centre on a
+    // rounded-square orbit (sw.xy its half sizes), each row sw.z beats after
+    // the one that leads (the bottom row leads down the right side, the top
+    // row otherwise, so the rows never run into each other).
+    sw_off: fn(t: float, j: float, nl: float, sw: vec4) -> vec2 {
+        let n = floor(t / 4.0)
+        let down = 1.0 - step(0.5, wrap(n, 4.0))
+        let order = mix(j, nl - 1.0 - j, down)
+        let ph = self.sw_phi(t - order * sw.z, t)
+        let c = cos(ph)
+        let s = sin(ph)
+        let d = sqrt(sqrt(c * c * c * c + s * s * s * s))
+        return vec2(sw.x * c / d, sw.y * s / d)
+    }
+    // Row j's ink at r (screen units, the title at rest about its centre).
+    // lay = (cap height, rows, cap in the picture, row pitch in caps).
+    sw_line: fn(r: vec2, j: float, lay: vec4, foot: float, wr: float) -> float {
+        let cs = lay.x
+        let nl = lay.y
+        let kp = lay.z
+        let pitch = lay.w
+        let yj = ((nl - 1.0) * 0.5 - j) * pitch * cs
+        let l = vec2(r.x, r.y - yj) / cs
+        // Only a row of the text, inside its own band (every pixel works it
+        // out the same way, so the ink's slope is defined everywhere).
+        let keep = step(-0.5, j) * step(j, nl - 0.5) * step(abs(l.y), 0.5 * pitch + 0.05) * step(abs(l.x), 0.5 * wr + 0.3)
+        // Into the row's slot of the picture.
+        let vw = 2.0 * self.k_pic.x / max(self.k_pic.y, 1.0)
+        let yc = 1.0 - (j + 0.5) * 2.0 / nl
+        let uv = clamp(vec2(0.5 + l.x * kp / vw, 0.5 - (yc + l.y * kp) * 0.5), vec2(0.0, 0.0), vec2(1.0, 1.0))
+        // The ink is read over two pixels' footprint (a grid of up to
+        // 3 x 3 taps once that is more than a texel), so its edge is a
+        // ramp a couple of pixels wide everywhere: the keylines measure
+        // their distance on it.
+        let spread = 2.0 * foot
+        let du = spread / self.k_pic.x
+        let dv = spread / self.k_pic.y
+        let m = if spread < 1.0 { 1.0 } else { if spread < 2.5 { 2.0 } else { 3.0 } }
+        let mut acc = 0.0
+        for jj in 0..3 {
+            for ii in 0..3 {
+                if float(ii) < m - 0.5 && float(jj) < m - 0.5 {
+                    let o = vec2(((float(ii) + 0.5) / m - 0.5) * du, ((float(jj) + 0.5) / m - 0.5) * dv)
+                    acc = acc + self.pic_tex.sample_lod(uv + o, 0.0).x
+                }
+            }
+        }
+        return acc / (m * m) * keep
+    }
+    // The title's ink at x (screen units about the frame centre) at beat
+    // t: the row under the middle row's offset and its two neighbours, each
+    // read at its own place on the orbit.
+    sw_title: fn(x: vec2, t: float, lay: vec4, sw: vec4, wr: float) -> float {
+        let cs = lay.x
+        let nl = lay.y
+        let pitch = lay.w
+        let om = self.sw_off(t, (nl - 1.0) * 0.5, nl, sw)
+        let ry = x.y - om.y
+        let jm = clamp(floor(((nl - 1.0) * 0.5 * pitch * cs - ry) / (pitch * cs) + 0.5), 0.0, nl - 1.0)
+        let a = self.sw_line(x - self.sw_off(t, jm - 1.0, nl, sw), jm - 1.0, lay, sw.w, wr)
+        let b = self.sw_line(x - self.sw_off(t, jm, nl, sw), jm, lay, sw.w, wr)
+        let c = self.sw_line(x - self.sw_off(t, jm + 1.0, nl, sw), jm + 1.0, lay, sw.w, wr)
+        return max(max(a, b), c)
+    }
+    coil_tunnel: fn() -> vec4 {
+        let res = self.k_view.xy
+        let asp = res.x / max(res.y, 1.0)
+        let p = vec2((self.pos.x - 0.5) * asp, 0.5 - self.pos.y)
+        let beat = self.beat
+        // THE TITLE: the rows one above the other at 1.18 caps, as big as
+        // the frame allows beside its orbit: 40 % of its height, 52 % of
+        // its width.
+        let meta = self.sw_meta()
+        let wr = max(meta.x, 0.3)
+        let nl = max(meta.y, 1.0)
+        let pitch = 1.18
+        let bhc = (nl - 1.0) * pitch + 1.0
+        let cs = min(0.4 / bhc, 0.52 * asp / wr)
+        let bw = wr * cs
+        let bh = bhc * cs
+        // THE ORBIT: a share (SWAY) of the room the frame leaves round the
+        // title, so it always stays whole.
+        let share = min(0.82 * knob(self.sway()), 1.0)
+        let rx = max(0.5 * asp - 0.5 * bw - 0.035, 0.0) * share
+        let ry = max(0.5 - 0.5 * bh - 0.035, 0.0) * share
+        let stg = 0.04 * knob(self.stagger())
+        let vw = 2.0 * self.k_pic.x / max(self.k_pic.y, 1.0)
+        let kp = min(0.78 * 2.0 / nl, 0.9 * vw / wr)
+        let lay = vec4(cs, nl, kp, pitch)
+        // Texels per pixel at the title's scale.
+        let foot0 = kp * 0.5 * self.k_pic.y / max(cs * res.y, 1.0)
+        // THE TUBE: copy k is the title k lags ago, 1 / (1 + 0.05 k) its
+        // size (equal steps into depth), shrunk toward a far point across
+        // the centre (the title's offset at that moment, mirrored, twice);
+        // a new text's tube runs back from the title.
+        let lag = 0.05 * knob(self.trail())
+        let age = max(self.time - self.k_view.z, 0.0) * self.bpm / 60.0
+        let lw = max(0.6, cs * res.y / 80.0)
+        let swv = vec4(rx, ry, stg, foot0)
+        // The title itself: white, in front.
+        let c0 = self.sw_title(p, beat, lay, swv, wr)
+        let d0 = (c0 - 0.5) / max(length(vec2(dFdx(c0), dFdy(c0))), 0.0001)
+        let f0 = clamp(d0 + 0.5, 0.0, 1.0)
+        let mut prev = d0
+        let mut acc = f0
+        let mut col = self.col_a.xyz * f0
+        for i in 0..34 {
+            let k = float(i) + 1.0
+            let sk = 1.0 / (1.0 + 0.05 * k)
+            let tk = beat - k * lag
+            let vk = self.sw_off(tk, (nl - 1.0) * 0.5, nl, swv) * -2.0
+            let x = vk + (p - vk) / sk
+            let ck = self.sw_title(x, tk, lay, vec4(rx, ry, stg, foot0 / sk), wr)
+            let g = max(length(vec2(dFdx(ck), dFdy(ck))), 0.0001)
+            let dd = (ck - 0.5) / g
+            let fill = clamp(dd + 0.5, 0.0, 1.0)
+            let wk = lw * (0.45 + 0.55 * sk)
+            // Where the keylines crowd (an edge running into the far end)
+            // they dim instead of piling up into a bright seam.
+            let crowd = smoothstep(1.2, 4.0, abs(dd - prev))
+            prev = dd
+            let line0 = clamp(wk + 0.5 - abs(dd), 0.0, 1.0) * mix(0.05, 1.0, crowd)
+            let born = clamp((age - k * lag) / max(lag, 0.001) + 1.0, 0.0, 1.0)
+            // Depth: keylines white at the mouth, greying into the dark,
+            // the first of every band of four brighter (a rib); the copy
+            // carrying the moment of a throw red.
+            let deep = clamp(k / 34.0, 0.0, 1.0)
+            let rib = 1.0 - step(0.5, wrap(k - 1.0, 4.0))
+            let tone = mix(0.75, 0.32, deep) + 0.3 * rib
+            // (BEAT fades the red keyline with the throws.)
+            let red = (1.0 - step(lag, wrap(tk, 4.0))) * self.beat_amt()
+            let line = max(line0, clamp(wk * 1.8 + 0.5 - abs(dd), 0.0, 1.0) * red)
+            let lc = mix(self.col_a.xyz * min(tone, 1.0), self.col_c.xyz, red)
+            // The cards in bands of four, black and grey by turns, the grey
+            // sinking into the dark with depth.
+            let card = mix(self.col_bg.xyz, self.col_b.xyz * (1.0 - 0.6 * deep), wrap(floor((k - 1.0) / 4.0), 2.0))
+            let a = max(fill, line) * born
+            let here = mix(card, lc, line / max(max(fill, line), 0.0001))
+            col = col + max(here * a * (1.0 - acc), vec3(0.0, 0.0, 0.0))
+            acc = acc + a * (1.0 - acc)
+        }
+        let rgb = col + self.col_bg.xyz * (1.0 - acc)
+        return vec4(rgb, 1.0)
+    }
+    // ---- SOMERSAULT ----
+    // (copies in the band, a copy's length in letter heights, the letters'
+    // height in picture v)
+    som_band_dims: fn() -> vec3 {
+        let size = self.k_text.x
+        let vh = 2.0 * size
+        let vw = 32.0 * size
+        let w = max(self.k_misc.z, 0.001)
+        let h = max(self.k_misc.w, 0.001)
+        let gap = size * 1.7
+        let k0 = 0.7 * vh / h
+        let n = clamp(floor(vw / ((w + gap) * k0) + 0.5), 1.0, 6.0)
+        let k = vw / (n * (w + gap))
+        return vec3(n, (w + gap) / h, k * h / vh)
+    }
+    tip_ease: fn(x: float) -> float {
+        let u = clamp(x, 0.0, 1.0)
+        return u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
+    }
+    somersault: fn() -> vec4 {
+        let res = self.k_view.xy
+        let asp = res.x / max(res.y, 1.0)
+        let b = self.beat
+        let dm = self.som_band_dims()
+        let nband = dm.x
+        let clen = dm.y
+        let lh = max(dm.z, 0.01)
+        // The lens: the shorter side sees 70 degrees.
+        let tf = 0.7
+        let tx = if asp > 1.0 { tf * asp } else { tf }
+        let ty = if asp > 1.0 { tf } else { tf / asp }
+        // The tunnel: 2 high, its width following the frame (squarer
+        // than the frame itself, so a wide frame still sees the side walls
+        // close by and a tall one keeps the floor wide enough for a line).
+        let hy = 1.0
+        let hx = clamp(0.88 * sqrt(asp), 0.62, 1.4)
+        // The type: a tile (one copy of the line) a little over half a
+        // floor's width; the big band's letters 74 % of it, the thin band
+        // half as tall, its letters 60 % of it.
+        let lhb = min(0.3, 0.56 * 2.0 * hx / clen)
+        let hb = lhb / 0.74
+        let hs = hb * 0.5
+        let lhs = hs * 0.6
+        let lam = hb + hs
+        // The tumble: a quarter turn every bar (TUMBLE: two bars, one bar,
+        // two beats), eased; each turn carries the eye PUSH units on.
+        let tq = clamp(self.tumble(), 0.0, 1.0)
+        let per = if tq < 0.334 { 8.0 } else { if tq < 0.667 { 4.0 } else { 2.0 } }
+        let xb = b / per
+        let kq = floor(xb)
+        let tipd = min(per * 0.5, 2.0)
+        let ut = clamp((xb - kq) * per / tipd, 0.0, 1.0)
+        let e = self.tip_ease(ut)
+        // Each turn banks the view a little, one way then the other, level
+        // again by the hold. BEAT: the tumble toward a steady somersault at
+        // the same pace (its pull shared by camera_fn), the bank shrinking
+        // with it.
+        let bamt = self.beat_amt()
+        let bank = 0.16 * sin(ut * 3.14159265) * (1.0 - 2.0 * wrap(kq, 2.0)) * bamt
+        let stp = kq + e + self.k_share.x
+        let th = 0.0 - stp * 1.5707963
+        // (PUSH: the family's 1.0 is this form's 0.5: half the dial.)
+        let zc = stp * lam * 3.0 * clamp(0.5 * self.push(), 0.0, 1.0)
+        // The ray: R = +x, F = (0, sin th, cos th), U = (0, cos th, -sin th),
+        // R and U banked about F.
+        let sx0 = (self.pos.x * 2.0 - 1.0) * tx
+        let sy0 = (1.0 - self.pos.y * 2.0) * ty
+        let cb = cos(bank)
+        let sb = sin(bank)
+        let sx = sx0 * cb - sy0 * sb
+        let sy = sx0 * sb + sy0 * cb
+        let ct = cos(th)
+        let st = sin(th)
+        let d = vec3(sx, st + sy * ct, ct - sy * st)
+        let txw = if abs(d.x) > 0.00001 { hx / abs(d.x) } else { 100000.0 }
+        let tyw = if abs(d.y) > 0.00001 { hy / abs(d.y) } else { 100000.0 }
+        let t = min(txw, tyw)
+        let p = d * t
+        let wz = p.z + zc
+        let dist = t * length(d)
+        // The panel: along (reading direction), its length, which way the
+        // letter tops point (vdir 1: toward -z), the wall's number.
+        let mut s = 0.0
+        let mut wl = 2.0 * hx
+        let mut vdir = 1.0
+        let mut wid = 0.0
+        let mut nrm = vec3(0.0, 1.0, 0.0)
+        if tyw < txw {
+            s = p.x + hx
+            if d.y > 0.0 {
+                wid = 0.0
+                nrm = vec3(0.0, -1.0, 0.0)
+            } else {
+                wid = 1.0
+                vdir = -1.0
+            }
+        } else {
+            wl = 2.0 * hy
+            if d.x < 0.0 {
+                s = p.y + hy
+                wid = 2.0
+                nrm = vec3(1.0, 0.0, 0.0)
+            } else {
+                s = hy - p.y
+                wid = 3.0
+                nrm = vec3(-1.0, 0.0, 0.0)
+            }
+        }
+        // The rings: a big band and a thin one, again and again.
+        let zr = wz / lam
+        let ring = floor(zr)
+        let zz = (zr - ring) * lam
+        let big = 1.0 - step(hb, zz)
+        let z0 = hb * (1.0 - big)
+        let hh = mix(hs, hb, big)
+        let lhf = mix(lhs, lhb, big)
+        let fy = (zz - z0) / hh
+        let vb = if vdir > 0.0 { fy } else { 1.0 - fy }
+        // The crawl, always against the reading (the line moves left). The
+        // big bands are rows of tiles, one copy of the line each, white and
+        // black by turns; alternate rows slide on alternate beats, half a
+        // tile each with GLIDE at its middle, so the wall clicks between a
+        // checkerboard and a brick bond. The thin bands run steadily.
+        let gl = clamp(self.glide(), 0.0, 1.0)
+        let par = wrap(ring, 2.0)
+        let q = (b - par) * 0.5
+        let kq2 = floor(q)
+        let mv0 = kq2 + self.tip_ease((q - kq2) * 2.0 / 0.62)
+        // BEAT: the click toward a steady slide at the same pace.
+        let mv = mv0 + (q + 0.345 - mv0) * (1.0 - bamt)
+        let crawl = mix(b * 0.6 * gl, mv * gl, big)
+        let stag = mix(fract(ring * 0.381966 + wid * 0.29), 0.5 * par + wid * 0.31, big)
+        let copy_f = clen * lhf
+        let a = s / copy_f + crawl + stag
+        let uu = fract(a / nband)
+        let vv = 0.5 + (vb - 0.5) * (hh / lhf) * lh
+        let inrow = step(0.0, vv) * step(vv, 1.0)
+        let raw = self.ink(vec2(uu, clamp(vv, 0.0, 1.0))) * inrow
+        let fw = clamp(abs(dFdx(raw)) + abs(dFdy(raw)), 0.04, 0.5)
+        let cut = smoothstep(0.5 - fw, 0.5 + fw, raw)
+        let faw = max(abs(dFdx(a)) + abs(dFdy(a)), 0.00001)
+        let fpu = faw / nband * 4096.0
+        let fpv = (abs(dFdx(vv)) + abs(dFdy(vv))) * 256.0
+        let foot = max(fpu, fpv)
+        let ink = mix(mix(cut, raw, smoothstep(0.8, 2.5, foot)), 0.2, smoothstep(10.0, 36.0, foot))
+        // The tile's tone: white or black by turns along the row and from
+        // row to row; a pixel on a tile's edge (or one far off, covering
+        // many tiles) takes the mean.
+        let ta = floor(a)
+        let fa = a - ta
+        let white0 = wrap(ta + ring, 2.0)
+        let te = clamp(min(fa, 1.0 - fa) / faw - 0.5, 0.0, 1.0)
+        // A new text: a ring of rows with their tiles turned over races
+        // away from the eye down the tunnel.
+        let since = max(self.time - self.k_view.z, 0.0)
+        let front = since * 14.0
+        let rz = abs((ring + 0.5) * lam - zc)
+        let flash = step(rz, front) * step(front - 2.2 * lam, rz) * step(since, 3.0)
+        let white1 = abs(white0 - flash)
+        let white = mix(0.5, white1, te) * big
+        // The arrow between copies on the thin bands, pointing the way the
+        // line travels.
+        let gx = (fract(a + 0.5) - 0.5) * clen
+        let gy = (vb - 0.5) * hh / lhf
+        let arm = sd_segment(vec2(gx, gy), vec2(0.3, -0.46), vec2(-0.2, 0.0))
+        let arm2 = sd_segment(vec2(gx, gy), vec2(0.3, 0.46), vec2(-0.2, 0.0))
+        let aw = max(abs(dFdx(gx)) + abs(dFdy(gx)), 0.0001)
+        let arrow = (1.0 - smoothstep(0.14 - aw, 0.14 + aw, min(arm, arm2))) * (1.0 - big) * (1.0 - smoothstep(0.07, 0.2, aw))
+        // Seams: hairlines between the bands and down the corners.
+        let zw = max(abs(dFdx(zz)) + abs(dFdy(zz)), 0.00001)
+        let seam_z = 1.0 - smoothstep(0.6 * zw, 1.6 * zw, min(min(zz, abs(zz - hb)), lam - zz))
+        let sw = max(abs(dFdx(s)) + abs(dFdy(s)), 0.00001)
+        let seam_s = 1.0 - smoothstep(0.6 * sw, 1.8 * sw, min(s, wl - s))
+        // Paper and type: white tiles carry black type, black tiles white
+        // type; the thin bands are black with grey type.
+        let paper = mix(self.col_bg.xyz, self.col_a.xyz * 0.92, white)
+        let type_c = mix(mix(self.col_b.xyz * 1.5, self.col_a.xyz, big), self.col_bg.xyz, white)
+        let mut rgb = mix(paper, type_c, ink)
+        rgb = mix(rgb, self.col_c.xyz, arrow)
+        let dense = 1.0 - smoothstep(0.08, 0.3, zw / hs)
+        rgb = mix(rgb, self.col_b.xyz, max(seam_z * dense, seam_s) * 0.9)
+        // A head lamp and the dark far away.
+        let dn = d / max(length(d), 0.00001)
+        let facing = abs(dot(nrm, dn))
+        let lamp = 0.6 + 0.4 * sqrt(facing)
+        let fog = exp(0.0 - max(dist - 1.4, 0.0) * 0.32)
+        let ao = 0.72 + 0.28 * smoothstep(0.0, 0.6, min(s, wl - s))
+        rgb = rgb * lamp * fog * ao * (1.0 + 0.05 * (self.pulse * bamt))
+        return vec4(rgb, 1.0)
+    }
+    // ---- SQUARE SCREW ----
+    // How far the shaft has come toward the eye at beat b, in rings.
+    screw_push: fn(b: float) -> float {
+        let q = clamp(self.speed(), 0.0, 1.0)
+        let rate = if q < 0.33 { 0.5 } else { if q < 0.67 { 1.0 } else { 2.0 } }
+        let x = b * rate
+        let n = floor(x)
+        let f = x - n
+        let u = clamp(f / 0.42, 0.0, 1.0)
+        let e = 1.0 - pow(1.0 - u, 4.0)
+        // BEAT on top of KICK: 0 a steady glide.
+        return n + mix(f, e, clamp(self.kick(), 0.0, 1.0) * self.beat_amt())
+    }
+    square_screw: fn() -> vec4 {
+        let res = self.k_view.xy
+        let asp = res.x / max(res.y, 1.0)
+        // Screen in units of the frame's shorter side, the shaft's axis at
+        // its centre.
+        let sm = min(asp, 1.0)
+        let p = vec2((self.pos.x - 0.5) * asp, 0.5 - self.pos.y) / sm
+        let b = self.beat
+        let push = self.screw_push(b)
+        let kb = floor(push)
+        let fp = push - kb
+        // The shaft: half-width hs, rings dd deep (a wall 3.2:1, the shape
+        // of a word's slot), focal length ff; ring 0 starts behind
+        // everything the frame sees.
+        let hs = 1.0
+        let dd = 2.0 / 3.2
+        let ff = 0.9
+        let z0 = 0.3
+        // The twist per ring: square to the eye at the reading depth zr,
+        // turning further anticlockwise deeper in; it winds a little
+        // tighter and looser over eight bars.
+        let zr = 2.2
+        let tw = 0.28 * clamp(self.twist(), 0.0, 1.0) * (0.8 + 0.2 * cos(b * 0.19634954))
+        // The first ring the ray meets: its wall (hit 1) or its front face
+        // (hit 2), no texture reads in the loop.
+        let mut hit = 0.0
+        let mut zh = 0.0
+        let mut kk = 0.0
+        let mut qq = vec2(0.0, 0.0)
+        let mut zs_h = 0.0
+        let mut j = 0.0
+        loop {
+            if j > 17.5 {
+                break
+            }
+            let k = kb + j
+            let zs = z0 + (j - fp) * dd
+            let ze = zs + dd
+            let th = (zs + 0.5 * dd - zr) / dd * tw
+            let c = cos(th)
+            let s = sin(th)
+            let qr = vec2(c * p.x + s * p.y, 0.0 - s * p.x + c * p.y)
+            let ll = max(abs(qr.x), abs(qr.y))
+            let z = hs * ff / max(ll, 0.00001)
+            if z < ze {
+                hit = if z < zs { 2.0 } else { 1.0 }
+                zh = max(z, zs)
+                kk = k
+                qq = qr
+                zs_h = zs
+                break
+            }
+            j = j + 1.0
+        }
+        // The wall under the pixel (floor, right, ceiling, left), u across it
+        // in reading order, dv along it from the ring's near edge.
+        let wq = qq * (zh / ff)
+        let ax = abs(qq.x)
+        let ay = abs(qq.y)
+        let mut u = 0.0
+        let mut side = 0.0
+        if ay >= ax {
+            if qq.y < 0.0 {
+                u = wq.x
+            } else {
+                u = 0.0 - wq.x
+                side = 2.0
+            }
+        } else {
+            if qq.x > 0.0 {
+                u = wq.y
+                side = 1.0
+            } else {
+                u = 0.0 - wq.y
+                side = 3.0
+            }
+        }
+        let dv = clamp((zh - zs_h) / dd, 0.0, 1.0)
+        // The word on this ring: the text's first word on the ring that was
+        // the first whole one when the text arrived, the next words deeper.
+        let nw = clamp(floor(self.k_text.w + 0.5), 1.0, 12.0)
+        let ba = b - max(self.time - self.k_view.z, 0.0) * self.bpm / 60.0
+        let ka = floor(self.screw_push(ba)) + 3.0
+        let wi = wrap(kk - ka, nw)
+        let col = wrap(wi, 2.0)
+        let row = floor(wi / 2.0)
+        let uc = clamp((u / hs + 1.0) * 0.5, 0.004, 0.996)
+        let vc = clamp(1.0 - dv, 0.004, 0.996)
+        let uv = vec2((col + uc) * 0.5, (row + vc) / 6.0)
+        let pic = self.picture(uv)
+        let raw = clamp(dot(pic.xyz, vec3(0.299, 0.587, 0.114)), 0.0, 1.0)
+        let fwi = clamp(abs(dFdx(raw)) + abs(dFdy(raw)), 0.04, 0.5)
+        let cut = smoothstep(0.5 - fwi, 0.5 + fwi, raw)
+        let fpu = (abs(dFdx(uv.x)) + abs(dFdy(uv.x))) * 2048.0
+        let fpv = (abs(dFdx(uv.y)) + abs(dFdy(uv.y))) * 1920.0
+        let foot = max(fpu, fpv)
+        let ink = mix(mix(cut, raw, smoothstep(0.8, 2.5, foot)), 0.12, smoothstep(10.0, 40.0, foot))
+        let fog = exp(0.0 - max(zh - 1.2, 0.0) * 0.24)
+        let shade = if side > 0.5 && side < 1.5 { 0.78 } else { if side > 2.5 { 0.78 } else { 1.0 } }
+        let wall = self.col_b.xyz * shade
+        let type_c = self.col_a.xyz * (0.86 + 0.14 * shade)
+        // Seams: a black gutter at each ring's far edge, a fine grey rule at
+        // its near edge; red on one ring in eight.
+        let gw = max(abs(dFdx(dv)) + abs(dFdy(dv)), 0.0001)
+        let gut = smoothstep(0.0, 1.3 * gw, 1.0 - dv - 0.03)
+        // A new text sends a red pulse up the shaft from the far end to the
+        // first whole ring over two beats, where it dies.
+        let ab = max(self.time - self.k_view.z, 0.0) * self.bpm / 60.0
+        let jf = (zh - z0) / dd + 0.5
+        let fr = 14.0 - ab * 5.0
+        let wave = exp(0.0 - (jf - fr) * (jf - fr) * 0.6) * (1.0 - smoothstep(2.0, 2.6, ab)) * smoothstep(2.5, 4.5, jf)
+        let red = max(1.0 - step(0.5, wrap(kk, 8.0)), wave)
+        let rule = 1.0 - smoothstep(0.0, 1.3 * gw, dv - 0.012 - 0.01 * red - 0.03 * wave)
+        let rule_c = mix(vec3(0.42, 0.42, 0.42), self.col_c.xyz, red)
+        let mut rgb = mix(wall, type_c, ink) * gut
+        rgb = mix(rgb, rule_c, rule)
+        // Corner creases.
+        let cr = abs(ax - ay) / max(max(ax, ay), 0.0001)
+        let cw = max(abs(dFdx(cr)) + abs(dFdy(cr)), 0.0001)
+        rgb = rgb * (0.35 + 0.65 * smoothstep(0.0, 1.5 * cw, cr))
+        // A lip: the front face of a ring turned past the one before it.
+        let lip_c = mix(mix(self.col_b.xyz, self.col_a.xyz, 0.2), self.col_c.xyz, wave)
+        if hit > 1.5 {
+            rgb = lip_c
+        }
+        // The rings right at the lens sink into the dark.
+        let near = 0.5 + 0.5 * smoothstep(0.7, 1.7, zh)
+        rgb = rgb * fog * near
+        if hit < 0.5 {
+            rgb = self.col_bg.xyz
+        }
+        return vec4(rgb, 1.0)
+    }
+    // ---- RING TUNNEL ----
+    // (the band: SQUARE TUNNEL's band_dims, the same picture shape)
+    // The flight: how far down the bore the eye has come (in rings).
+    flight: fn(b: float) -> float {
+        let rate = 0.15 + 0.7 * clamp(self.speed(), 0.0, 1.0)
+        return b * rate
+    }
+    // The bore's axis at depth z ahead of the eye at sc, relative to the
+    // eye's own line of sight (the eye looks along the bore where it is):
+    // two slow snakes, across and up.
+    bend: fn(z: float, sc: float) -> vec2 {
+        let a = 2.0 * clamp(self.sway(), 0.0, 1.0)
+        let kx = 0.52359878
+        let ky = 0.78539816
+        let ax = a * 0.6 / kx
+        let ay = a * 0.36 / ky
+        let x = ax * (sin(kx * (sc + z)) - sin(kx * sc) - kx * cos(kx * sc) * z)
+        let y = ay * (sin(ky * (sc + z) + 1.3) - sin(ky * sc + 1.3) - ky * cos(ky * sc + 1.3) * z)
+        return vec2(x, y)
+    }
+    // The swell: its crest's depth this bar (the far end to the lens) and
+    // its height (0 when spent).
+    swell_at: fn(b: float) -> vec2 {
+        let x = wrap(b + 2.5, 4.0) / 3.4
+        let zb = 16.0 * pow(0.35 / 16.0, clamp(x, 0.0, 1.0))
+        let live = 1.0 - smoothstep(0.92, 1.0, x)
+        // BEAT scales the swell (and with it the red line on its crest).
+        return vec2(zb, 0.56 * clamp(self.swell() * self.beat_amt(), 0.0, 1.0) * live)
+    }
+    radius_at: fn(z: float, sw: vec2) -> float {
+        let wd = 0.22 + 0.1 * sw.x
+        let e = (z - sw.x) / wd
+        return 1.0 + sw.y * exp(0.0 - e * e)
+    }
+    // > 0 while the ray through p is still inside the bore at depth z.
+    gap_at: fn(p: vec2, z: float, sc: float, sw: vec2) -> float {
+        return self.radius_at(z, sw) - length(p * z - self.bend(z, sc))
+    }
+    ring_tunnel: fn() -> vec4 {
+        let res = self.k_view.xy
+        let asp = res.x / max(res.y, 1.0)
+        let b = self.beat
+        // Units: half the frame's shorter side, y up; the bore's radius at
+        // depth 1 meets the shorter side's edges.
+        let hs = 0.5 * min(asp, 1.0)
+        let p = vec2((self.pos.x - 0.5) * asp, 0.5 - self.pos.y) / hs
+        let sc = self.flight(b)
+        let sw = self.swell_at(b)
+        // Step out from the lens until the ray leaves the bore, then close
+        // in on the wall.
+        let mut z0 = 0.2
+        let mut z1 = 0.2
+        let mut hit = 0.0
+        let mut i = 0.0
+        loop {
+            if i > 64.5 {
+                break
+            }
+            z1 = z0 * 1.085
+            if self.gap_at(p, z1, sc, sw) < 0.0 {
+                hit = 1.0
+                break
+            }
+            z0 = z1
+            i = i + 1.0
+        }
+        for j in 0..12 {
+            let zm = 0.5 * (z0 + z1)
+            if self.gap_at(p, zm, sc, sw) < 0.0 {
+                z1 = zm
+            } else {
+                z0 = zm
+            }
+        }
+        let z = 0.5 * (z0 + z1)
+        let q = p * z - self.bend(z, sc)
+        let th = atan2(q.y, q.x)
+        // Along the bore: the ring pair (a wide ring, a narrow ring) and the
+        // place within it.
+        let w = z + sc
+        let id = floor(w)
+        let f = w - id
+        let fw = max(self.fwidth(w), 0.00001)
+        let dm = self.band_dims()
+        let nb = dm.x
+        let clen = dm.y
+        let lhv = max(dm.z, 0.01)
+        // The wide ring: f in [0.05, 0.63]; the narrow ring: [0.70, 0.93].
+        let lw = 0.58
+        let ln = 0.23
+        let m1 = max(floor(6.2831853 / (clen * 0.8 * lw) + 0.5), 1.0)
+        let mw = if 6.2831853 / (m1 * clen) > 0.9 * lw { m1 + 1.0 } else { m1 }
+        let lhw = 6.2831853 / (mw * clen)
+        let mn = max(ceil(6.2831853 / (clen * 0.62 * ln)), 1.0)
+        let lhn = 6.2831853 / (mn * clen)
+        // The turn: slow, clockwise (the floor's words travel left).
+        let spin = b * 0.1308997
+        let ang = (th + spin) / 6.2831853
+        let in_w = step(0.05, f) * step(f, 0.63)
+        let in_n = step(0.70, f) * step(f, 0.93)
+        let mut uu = 0.0
+        let mut vv = 0.0
+        let mut lh = lhw
+        if f < 0.665 {
+            let cw = ang * mw + 0.5 * wrap(id, 2.0)
+            uu = fract(cw / nb)
+            vv = 0.5 - (f - 0.34) * lhv / lhw
+        } else {
+            let cn = ang * mn + id * 0.37
+            uu = fract(cn / nb)
+            vv = 0.5 - (f - 0.815) * lhv / lhn
+            lh = lhn
+        }
+        let raw = self.ink(vec2(uu, clamp(vv, 0.0, 1.0))) * step(0.0, vv) * step(vv, 1.0)
+        // Detail: letters only a few pixels tall fade to their grey.
+        let px_l = lh / fw
+        let sharp = smoothstep(2.5, 7.0, px_l)
+        let fi = clamp(self.fwidth(raw), 0.04, 0.5)
+        let cut = smoothstep(0.5 - fi, 0.5 + fi, raw)
+        let ink = mix(0.18 * (in_w + in_n), cut, sharp) * (in_w + in_n)
+        // The narrow ring's rules.
+        let e1 = abs(f - 0.675)
+        let e2 = abs(f - 0.955)
+        let rule = (1.0 - smoothstep(0.004, 0.004 + 1.2 * fw, min(e1, e2))) * smoothstep(1.5, 4.0, 0.02 / fw)
+        // Light: the deep rings sink into the dark.
+        let fog = exp(0.0 - max(z - 1.1, 0.0) * 0.17) * hit
+        // Walls turned toward the eye (the outside of a bend, the back of
+        // the swell) spread over more pixels than a straight bore's and are
+        // lit; grazing ones (the inside of a bend) fall into shade.
+        let unit = 1.0 / (hs * res.y)
+        let gz = max(length(vec2(dFdx(z), dFdy(z))), 0.000001)
+        let spread = z * z * unit / gz
+        let lamp = mix(0.42, 1.0, smoothstep(0.3, 1.25, spread))
+        let tone = mix(self.col_a.xyz, self.col_b.xyz, step(0.665, f)) * fog * lamp
+        let mut rgb = self.col_bg.xyz.mix(tone, ink)
+        rgb = rgb.mix(self.col_b.xyz * 0.8 * fog, rule)
+        // The red line on the swell's crest.
+        let fz = max(self.fwidth(z), 0.00001)
+        let crest = (1.0 - smoothstep(1.3 * fz, 2.6 * fz, abs(z - sw.x))) * smoothstep(0.02, 0.1, sw.y) * hit
+        rgb = rgb.mix(self.col_c.xyz * (0.55 + 0.45 * fog), crest)
+        return vec4(rgb, 1.0)
+    }
+    // BAND TUNNEL: the black behind the walls; the other forms are drawn
+    // here whole, each by its own fn.
+    backdrop: fn() -> vec4 {
+        if self.form() < 0.14285714 {
+            return vec4(self.col_bg.xyz, 1.0)
+        }
+        if self.form() >= 0.14285714 && self.form() < 0.28571429 {
+            return self.fly_through()
+        }
+        if self.form() >= 0.28571429 && self.form() < 0.42857143 {
+            return self.square_tunnel()
+        }
+        if self.form() >= 0.42857143 && self.form() < 0.57142857 {
+            return self.coil_tunnel()
+        }
+        if self.form() >= 0.71428571 && self.form() < 0.85714286 {
+            return self.square_screw()
+        }
+        if self.form() >= 0.85714286 {
+            return self.ring_tunnel()
+        }
+        return self.somersault()
+    }
+}

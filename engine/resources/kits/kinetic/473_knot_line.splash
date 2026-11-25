@@ -1,0 +1,254 @@
+// KNOTS — the line on a square tube tied in a knot with cyclic symmetry,
+// seen face on, whole and centred on black: the tube's up and down faces
+// red with white type, its two sides white with black type, flat colours
+// with no lighting, a squarish section with rounded corners (as the
+// Truchet tubes) and a crisp split at each corner, and a black line along
+// every edge where the tube turns away from the eye, so a strand passing
+// in front of another is outlined. The sides show where TWIST turns the
+// section and where a strand dips under another. The type runs along the
+// knot on all four faces, upright on each face and reading along the
+// tube, a whole number of copies round the knot (as many as fit at a
+// steady letter size; a line too long for even one copy shrinks), and
+// crawls back along it in a steady glide, so where a strand runs
+// across the frame upright its words move left. The knot turns clockwise
+// in its own plane, once in sixteen bars; everything closes on sixteen
+// bars. Other angles come from the view gizmo.
+// KNOT picks the knot (a clean cut), simple to complex: 0 TORUS (the
+// plain ring), 1 TREFOIL (2,3), 2 QUATREFOIL (8_18, four loops),
+// 3 CINQUEFOIL (2,5), 4 4-LOBE (3,4), 5 SEPTAFOIL (2,7), 6 5-LOBE (3,5),
+// 7 5-LOBE (4,5), 8 NONAFOIL (2,9), 9 7-STAR (3,7); the dial's tenths in
+// that order. TWIST turns the section round the tube by whole half turns
+// per circuit (0, 180, 360, 540, 720 degrees), so up and down stay red and
+// the sides white all the way round, seamless; TORUS with 360 is a ring
+// with one full twist.
+// Pattern: A PICTURE ON A CURVE AT CONSTANT ARC LENGTH. `curve_fn` draws
+// the knot from `knot_pos` (one block below, the knot's plane with its
+// height as the curve's up); the engine spaces it evenly by arc length and
+// frames it with a closed parallel transport frame (no flips, the leftover
+// turn spread evenly), started square to the knot's plane, so `up` is the
+// side facing out of the plane. `surface(uv)` sweeps the section (u along
+// the knot, v round it a face a quarter, even across each face so the type
+// maps straight on), turns it by TWIST x u, then turns the knot in its
+// plane and fits it (its reach plus the section inside the frame's
+// shorter side at every aspect). The glyphs draw the line once, centred in
+// a 32:1 picture; the look prints it along each face by arc length in cap
+// heights (the side faces half a copy along) and finds the outline edge
+// from the face's own slope on screen. No march: the tube is a mesh.
+// Dials: KNOT (the ten knots above), TWIST (0, 180 (the rest), 360, 540,
+// 720 degrees per circuit), TEXT SIZE (the letters' height on a face),
+// SPEED (the crawl: a copy every 16, 8 or 4 beats).
+
+// ---- THE KNOTS ------------------------------------------------------------
+// knot_pos(k, t): knot k at t in 0..2 pi, (x, y) in the knot's plane and z
+// its height, scaled so its farthest point in the plane is at radius 1.
+// Cyclic symmetry about z: a turn of 2 pi / n with t moved on by a fixed
+// step maps it to itself. Complex form: x + i y.
+//  0 TORUS          e^(it), z = 0                                (unknot)
+//  1 TREFOIL (2,3)  (e^(2it) + 0.55 e^(-it)) / 1.55, z = 0.7 sin 3t / 1.55
+//  2 QUATREFOIL     (e^(it) + 2 e^(-3it)) / 3, z = (sin 4t + sin 8t) / 3
+//  3 CINQUEFOIL     (e^(2it) + 0.4 e^(-3it)) / 1.4, z = 0.55 sin 5t / 1.4
+//  4 4-LOBE (3,4)   (1 + 0.45 cos 4t) e^(3it) / 1.45, z = 0.45 sin 4t / 1.45
+//  5 SEPTAFOIL      (e^(2it) + 0.32 e^(-5it)) / 1.32, z = 0.4 sin 7t / 1.32
+//  6 5-LOBE (3,5)   (1 + 0.45 cos 5t) e^(3it) / 1.45, z = 0.45 sin 5t / 1.45
+//  7 5-LOBE (4,5)   (1 + 0.45 cos 5t) e^(4it) / 1.45, z = 0.45 sin 5t / 1.45
+//  8 NONAFOIL       (e^(2it) + 0.22 e^(-7it)) / 1.22, z = 0.3 sin 9t / 1.22
+//  9 7-STAR (3,7)   (1 + 0.45 cos 7t) e^(3it) / 1.45, z = 0.45 sin 7t / 1.45
+// The foils (2,q) cross alternately (the (2,q) torus knots, q crossings);
+// 4, 6, 7 and 9 lie on a torus (the (p,q) torus knots); QUATREFOIL is a
+// four-fold Fourier knot whose eight crossings alternate (the knot 8_18).
+fn knot_pos(k, t) {
+    if k < 0.5 {
+        vec3(cos(t), sin(t), 0.0)
+    } elif k < 1.5 {
+        vec3(cos(2.0 * t) + 0.55 * cos(t), sin(2.0 * t) - 0.55 * sin(t), 0.7 * sin(3.0 * t)) / 1.55
+    } elif k < 2.5 {
+        vec3(cos(t) + 2.0 * cos(3.0 * t), sin(t) - 2.0 * sin(3.0 * t), sin(4.0 * t) + sin(8.0 * t)) / 3.0
+    } elif k < 3.5 {
+        vec3(cos(2.0 * t) + 0.4 * cos(3.0 * t), sin(2.0 * t) - 0.4 * sin(3.0 * t), 0.55 * sin(5.0 * t)) / 1.4
+    } elif k < 4.5 {
+        vec3((1.0 + 0.45 * cos(4.0 * t)) * cos(3.0 * t), (1.0 + 0.45 * cos(4.0 * t)) * sin(3.0 * t), 0.45 * sin(4.0 * t)) / 1.45
+    } elif k < 5.5 {
+        vec3(cos(2.0 * t) + 0.32 * cos(5.0 * t), sin(2.0 * t) - 0.32 * sin(5.0 * t), 0.4 * sin(7.0 * t)) / 1.32
+    } elif k < 6.5 {
+        vec3((1.0 + 0.45 * cos(5.0 * t)) * cos(3.0 * t), (1.0 + 0.45 * cos(5.0 * t)) * sin(3.0 * t), 0.45 * sin(5.0 * t)) / 1.45
+    } elif k < 7.5 {
+        vec3((1.0 + 0.45 * cos(5.0 * t)) * cos(4.0 * t), (1.0 + 0.45 * cos(5.0 * t)) * sin(4.0 * t), 0.45 * sin(5.0 * t)) / 1.45
+    } elif k < 8.5 {
+        vec3(cos(2.0 * t) + 0.22 * cos(7.0 * t), sin(2.0 * t) - 0.22 * sin(7.0 * t), 0.3 * sin(9.0 * t)) / 1.22
+    } else {
+        vec3((1.0 + 0.45 * cos(7.0 * t)) * cos(3.0 * t), (1.0 + 0.45 * cos(7.0 * t)) * sin(3.0 * t), 0.45 * sin(7.0 * t)) / 1.45
+    }
+}
+// Its unit tangent (central difference).
+fn knot_tan(k, t) {
+    normalize(knot_pos(k, t + 0.0005) - knot_pos(k, t - 0.0005))
+}
+// The frame: the engine's closed parallel transport frame of knot_pos
+// (`curve: {closed: true}`), started from the height axis, so `up` is out
+// of the knot's plane; TWIST turns the section by a whole number of half
+// turns over the circuit on top of it (see `surface`).
+// The largest section half width the knot leaves room for (the section's
+// corners clear the nearest other strand and the tightest bend); the tube
+// uses 0.85 of it.
+fn knot_room(k) {
+    if k < 0.5 { 0.34 } elif k < 1.5 { 0.147 } elif k < 2.5 { 0.0776 } elif k < 3.5 { 0.128 } elif k < 4.5 { 0.158 }
+    elif k < 5.5 { 0.103 } elif k < 6.5 { 0.137 } elif k < 7.5 { 0.122 } elif k < 8.5 { 0.097 } else { 0.106 }
+}
+// KNOT snaps by range: ten knots, a tenth of the dial each.
+fn knot_index(p) {
+    clamp(floor(clamp(p, 0.0, 1.0) * 10.0), 0.0, 9.0)
+}
+// ---------------------------------------------------------------------------
+
+Kinetic{
+    name: "KNOTS"
+    text: "ROUND AND ROUND"  case: @upper  font: @bold
+    depth: 0.0  copies: 1
+    picture: {width: 4096 height: 128 view: 2.0}
+    grid: {u: 1024 v: 64 copies: 1}
+    curve: {points: 1024 closed: true}
+    colors: {bg: #x000000 a: #xffffff b: #x000000 c: #xff0000}
+    dials: {knot: 0.15 twist: 0.3 text_size: 0.5 speed: 0.5}
+    // The line once, centred, its caps two thirds of the picture's height
+    // (smaller only if it would not fit the 32:1 picture).
+    glyph: fn(g, o) {
+        let k = min(0.66 * view_h / max(size, 0.001), 0.97 * view_w / max(width, 0.001))
+        o.pos = vec3(g.rest.x * k, g.rest.y * k, 0.0)
+        o.scale = vec3(k)
+    }
+    // A long lens; the share: (the section's half width, knot, twist in
+    // half turns, crawl in copies). The camera kernel reads the dials as
+    // p1..p4.
+    camera_fn: fn(c) {
+        c.eye = vec3(0.0, 0.0, 60.0)
+        c.target = vec3(0.0, 0.0, 0.0)
+        c.fov = 5.19
+        let k = knot_index(p1)
+        let th = knot_room(k) * 0.85
+        let tw = floor(clamp(p2, 0.0, 1.0) * 4.999)
+        // The crawl: 1/16, 1/8 or 1/4 of a copy a beat, a steady glide;
+        // whole copies every sixteen bars.
+        let rate = if p4 < 0.3333 { 0.0625 } elif p4 < 0.6667 { 0.125 } else { 0.25 }
+        let lb = beat - 64.0 * floor(beat / 64.0)
+        let cr = lb * rate
+        c.share = vec4(th, k, tw, cr - floor(cr))
+    }
+    curve_fn: fn(c) {
+        let p = knot_pos(knot_index(p1), c.u * 6.2831853)
+        // The knot's plane as the curve's xz, its height as the curve's up.
+        c.pos = vec3(p.x, p.z, 0.0 - p.y)
+    }
+    // The squarish section (as the Truchet tubes): |a|^6 + |b|^6 = 1, a
+    // along a face's normal, b across it. v runs round it a face a
+    // quarter: face 0 up, 1 a side, 2 down, 3 the other side, each from
+    // one rounded corner (the diagonal |a| = |b|) to the next, even in b
+    // so the type maps straight onto the flat.
+    sect_v: fn(v: float) -> vec2 {
+        let q = v * 4.0
+        let k = min(floor(q), 3.0)
+        let bl = 0.8908987 * (2.0 * (q - k) - 1.0)
+        let al = pow(max(1.0 - pow(abs(bl), 6.0), 0.0), 0.16666667)
+        let m = k - 4.0 * floor(k / 4.0)
+        if m < 0.5 {
+            return vec2(al, bl)
+        }
+        if m < 1.5 {
+            return vec2(0.0 - bl, al)
+        }
+        if m < 2.5 {
+            return vec2(0.0 - al, 0.0 - bl)
+        }
+        return vec2(bl, 0.0 - al)
+    }
+    // The turn (vertex stage): the knot seen face on (its symmetry axis
+    // at the eye), turning clockwise in its plane once in 64 beats.
+    turn_v: fn(p: vec3) -> vec3 {
+        let lb = self.beat - 64.0 * floor(self.beat / 64.0)
+        let a = 0.0 - lb / 64.0 * 6.2831853
+        return vec3(p.x * cos(a) - p.y * sin(a), p.x * sin(a) + p.y * cos(a), p.z)
+    }
+    // THE SWEEP: u along the knot (arc fraction), v round the section
+    // (from the up face's middle, toward the side face).
+    surface: fn(uv: vec2) -> vec3 {
+        let sh = self.k_share
+        let th = sh.x
+        let s = uv.x
+        let c = self.curve_at(s)
+        let nm = self.curve_n(s)
+        let bn = self.curve_b(s)
+        let tw = sh.z * 3.1415927 * s
+        let e1 = nm * cos(tw) + bn * sin(tw)
+        let e2 = bn * cos(tw) - nm * sin(tw)
+        let ab = self.sect_v(uv.y) * th
+        let pc = c + e1 * ab.x + e2 * ab.y
+        // Curve space (x, height, -y) back to the knot's (x, y, height).
+        let pk = vec3(pc.x, 0.0 - pc.z, pc.y)
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let sc = 2.72 * min(asp, 1.0) * 0.94 / (1.0 + 1.26 * th)
+        return self.turn_v(pk) * sc
+    }
+    look: fn() -> vec4 {
+        if self.face < 5.5 {
+            return vec4(1.0, 1.0, 1.0, 1.0)
+        }
+        let sh = self.k_share
+        let th = max(sh.x, 0.001)
+        let s = self.luv.x
+        let q = self.luv.y * 4.0
+        let fk = min(floor(q), 3.0)
+        let f = q - fk
+        // Up and down (faces 0 and 2) red, the sides white; the rounded
+        // corner (the face's end) is the split, crisp.
+        let r0 = 1.0 - (fk - 2.0 * floor(fk * 0.5))
+        let dpx = min(f, 1.0 - f) / max(self.fwidth(f), 0.00001)
+        let red = mix(1.0 - r0, r0, clamp(0.5 + dpx, 0.0, 1.0))
+        let onred = r0
+        // Across the face toward the letters' up (the face normal across
+        // the run, so the type reads from outside on every face).
+        let v = 0.0 - 0.8908987 * (2.0 * f - 1.0)
+        // ---- the type ----
+        // Letters TEXT SIZE high on the face; as many whole copies round
+        // the knot as fit with a gap; shrunk only if one copy does not.
+        let wc = max(self.k_misc.z / max(self.k_text.x, 0.0001), 0.5)
+        let cap = 2.0 * th * (0.4 + 0.36 * clamp(self.p.z, 0.0, 1.0))
+        let tot = self.k_curve.x / cap
+        let fits = tot / (wc + 2.2)
+        let n = max(floor(fits), 1.0)
+        let sq = clamp(fits, 0.05, 1.0)
+        let slot = tot / n
+        let sig = s * n + sh.w + 0.5 * (1.0 - onred)
+        let xc = (fract(sig) - 0.5) * slot / sq
+        let yc = v * th / (cap * sq)
+        let pu = 0.5 + xc * 0.66 / 32.0
+        let pv = 0.5 - yc * 0.66
+        let inside = (1.0 - step(wc * 0.5 + 0.4, abs(xc))) * (1.0 - step(0.75, abs(yc)))
+        // Type too small or too steep to read settles into its plain face.
+        let foot = max(length(vec2(dFdx(xc), dFdx(yc))), length(vec2(dFdy(xc), dFdy(yc))))
+        let legible = 1.0 - smoothstep(0.1, 0.2, foot)
+        let ink = self.ink(vec2(clamp(pu, 0.0, 1.0), clamp(pv, 0.0, 1.0))) * inside * legible
+        let paper = mix(self.col_a.xyz, self.col_c.xyz, red)
+        let ty = mix(self.col_bg.xyz, self.col_a.xyz, red)
+        let mut rgb = mix(paper, ty, ink)
+        // THE OUTLINE: the face's slope across (luv.y) on screen gives the
+        // way to each neighbouring face; the face end whose neighbour turns
+        // away from the eye is a silhouette and gets a black line about
+        // 0.8 % of the frame's shorter side wide, so a strand in front of
+        // another is outlined.
+        let dw = dFdx(self.wpos)
+        let dh = dFdy(self.wpos)
+        let gx = dFdx(self.luv.y)
+        let gy = dFdy(self.luv.y)
+        let a11 = dot(dw, dw)
+        let a12 = dot(dw, dh)
+        let a22 = dot(dh, dh)
+        let dt = max(a11 * a22 - a12 * a12, 0.0000000001)
+        let gw = dw * ((a22 * gx - a12 * gy) / dt) + dh * ((a11 * gy - a12 * gx) / dt)
+        let side = dot(gw, self.vd())
+        let fl = max(length(vec2(gx, gy)) * 4.0, 0.000001)
+        let dist = if side > 0.0 { f / fl } else { (1.0 - f) / fl }
+        let lw = max(0.008 * min(self.k_view.x, self.k_view.y), 1.0)
+        let line = clamp(lw - dist + 0.5, 0.0, 1.0)
+        rgb = mix(rgb, vec3(0.0, 0.0, 0.0), line)
+        return vec4(rgb, 1.0)
+    }
+}

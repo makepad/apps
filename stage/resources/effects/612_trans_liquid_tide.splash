@@ -1,0 +1,102 @@
+// LIQUID TIDE: a tide of paint floods in from one side in long ragged
+// tongues. They run ahead along the flow, swell, and join into layered
+// sheets, with dark slits left between the layers. The slits shrink to
+// specks until the frame is one sheet of paint; deck B then floods in
+// through the same tongues. BAND is how long the paint stays (0 = deck B
+// floods straight in over deck A).
+// FROM is where the tide comes in: the left edge (the default), the right
+// edge, or up from the bottom; water never falls in from the top. CHOP is how ragged the
+// tongues are: at 0 long smooth layers, at 1 short broken ones.
+// FOAM runs a broken line of white foam along the edge of the incoming
+// picture (0 = none). WET darkens the outgoing picture just ahead of the
+// tide, like sand the water is about to reach (0 = dry). SOFT feathers
+// the edges of the tongues (0 = crisp). The three fade out toward both
+// ends of the fader, and the end frames stay deck A and deck B.
+//
+// The paint is the palette's colour A shading to B across the frame.
+//
+// Pattern taught: contours of a stretched field. The paint is everything
+// above a level of a noise field squeezed along the flow, so its shapes
+// come out as long tongues with pointed ends. The level falls with the
+// fader and with the distance from the side the tide comes in from, so
+// the near side floods first. The field drifts along the flow, which
+// makes the tongues run.
+{
+    name: "Liquid Tide"
+    engine: "transition"
+    color_a: #x21d4fd
+    color_b: #x2152ff
+    dials: [
+        {name: "BAND", bind: "p0", default: 0.0},
+        {name: "FROM", bind: "p1", default: 0.0},
+        {name: "CHOP", bind: "p2", default: 0.4},
+        {name: "FOAM", bind: "p4", default: 0.0},
+        {name: "WET", bind: "p5", default: 0.0},
+        {name: "SOFT", bind: "p6", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        // Distance to the paint (negative inside) at fader position u.
+        liquid: fn(p: vec2, u: float, px: float) -> float {
+            // From the left, the right or the bottom: water never falls in
+            // from the top.
+            let k = floor(clamp(self.user.y, 0.0, 1.0) * 2.0 + 0.5)
+            let d = vec2(1.0 - 2.0 * step(0.5, k), 0.0) * (1.0 - step(1.5, k)) + vec2(0.0, -1.0) * step(1.5, k)
+            let asp = self.aspect()
+            let along = dot(p, d)
+            let across = dot(p, vec2(0.0 - d.y, d.x))
+            let ha = 0.5 * (abs(d.x) * asp + abs(d.y))
+            let chop = clamp(self.user.z, 0.0, 1.0)
+            // Squeezed along the flow: tongues four to six times as long
+            // as they are tall, drifting along with the tide.
+            let sq = mix(5.5, 3.0, chop)
+            let q = vec2((along - u * 0.35) / sq, across) * 4.6
+            let w = vec2(snoise2(q * 0.7 + vec2(4.0, 1.0)), snoise2(q * 0.7 + vec2(9.0, 6.0)))
+            let qq = q + w * mix(0.25, 0.6, chop)
+            let m = 0.7 * snoise2(qq) + 0.3 * snoise2(qq * 2.1 + vec2(3.0, 8.0))
+            let g = max(length(vec2(dFdx(m), dFdy(m))) / px, 0.05)
+            // The level falls with the fader, the near side first.
+            let near = (along + ha) / (2.0 * ha)
+            let s = clamp(u * 1.4 - near * 0.32 + 0.02, 0.0, 1.0)
+            let th = 1.05 - 2.2 * pow(s, 0.85)
+            let dist = (th - m) / g
+            return dist + (1.0 - min(u * 40.0, 1.0)) * 0.2 - max(u * 40.0 - 39.0, 0.0) * 4.0
+        }
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            // FOAM, WET and SOFT: the tide worked out again from terms of
+            // its own, only while one of them is off its rest and the fader
+            // is between the ends, so the stock tide below stands as it is
+            // and both end frames are the stock's.
+            if (self.user_b.x + self.user_b.y + self.user_b.z) * t * (1.0 - t) > 0.0 {
+                let kp = vec2((uv.x - 0.5) * self.aspect(), uv.y - 0.5)
+                let kpx = max(abs(dFdy(uv.y)), 0.00001)
+                let kband = self.user.x * 0.45
+                let krun = 1.0 - kband
+                let kd1 = self.liquid(kp, clamp(t / krun, 0.0, 1.0), kpx)
+                let kd3 = self.liquid(kp + vec2(0.37, 0.21), clamp((t - kband) / krun, 0.0, 1.0), kpx)
+                let kfade = sin(3.14159265 * t)
+                let kaa = kpx * 1.2 + 0.045 * self.user_b.z * kfade
+                let km1 = clamp(0.5 - kd1 / kaa, 0.0, 1.0)
+                let km3 = min(km1, clamp(0.5 - kd3 / kaa, 0.0, 1.0)) * step(0.001, kband) + km1 * (1.0 - step(0.001, kband))
+                let kwet = self.user_b.y * kfade * exp(0.0 - max(kd1, 0.0) / 0.05) * (1.0 - km1)
+                let ka = self.deck_a(uv).xyz * (1.0 - 0.6 * kwet)
+                let kpaint = self.col_a.xyz.mix(self.col_b.xyz, clamp(uv.y * 0.6 + (1.0 - uv.x) * 0.5 - 0.05, 0.0, 1.0))
+                let kc = ka * (1.0 - km1) + kpaint * (km1 - km3) + self.deck_b(uv).xyz * km3
+                let kw = 0.008 * self.user_b.x * kfade
+                let kbits = 0.55 + 0.45 * smoothstep(-0.2, 0.2, snoise2(kp * 38.0))
+                let kfoam = clamp(0.5 - (abs(kd1 + kw) - kw) / (kpx * 1.2), 0.0, 1.0) * step(0.0005, kw) * kbits
+                return vec4(kc.mix(vec3(0.94, 0.98, 1.0), kfoam), 1.0)
+            }
+            let p = vec2((uv.x - 0.5) * self.aspect(), uv.y - 0.5)
+            let px = max(abs(dFdy(uv.y)), 0.00001)
+            let band = self.user.x * 0.45
+            let run = 1.0 - band
+            let d1 = self.liquid(p, clamp(t / run, 0.0, 1.0), px)
+            let d3 = self.liquid(p + vec2(0.37, 0.21), clamp((t - band) / run, 0.0, 1.0), px)
+            let m1 = clamp(0.5 - d1 / (px * 1.2), 0.0, 1.0)
+            let m3 = min(m1, clamp(0.5 - d3 / (px * 1.2), 0.0, 1.0)) * step(0.001, band) + m1 * (1.0 - step(0.001, band))
+            let paint = self.col_a.xyz.mix(self.col_b.xyz, clamp(uv.y * 0.6 + (1.0 - uv.x) * 0.5 - 0.05, 0.0, 1.0))
+            let c = self.deck_a(uv).xyz * (1.0 - m1) + paint * (m1 - m3) + self.deck_b(uv).xyz * m3
+            return vec4(c, 1.0)
+        }
+    }
+}

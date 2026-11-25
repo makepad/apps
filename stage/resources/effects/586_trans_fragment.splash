@@ -1,0 +1,164 @@
+// Ported from https://github.com/gl-transitions/gl-transitions (transitions/fragment.glsl) by lbl, MIT licence.
+// Original notice, kept as written: "Author: lbl", "License: MIT".
+//
+// FRAGMENT — deck A shatters into ten Voronoi shards around ten fixed
+// seed points, and each shard flies off in its own direction at its own
+// speed, uncovering deck B underneath; the shards are cut cleanly (a
+// pixel belongs to the nearest seed of the shard that carries it), so
+// the edges stay crisp all the way out. The original has no
+// parameters; these dials are the port's own.
+//
+// HOLD bends the shards' flight in time: 0 they leave at once, the
+// resting middle is the original's steady flight, 1 they hang in place
+// and then rush out; every shard is still gone by the end. FALL drops
+// the shards under gravity as they fly (0 = the original's straight
+// lines). SPIN turns every shard about its own seed as it flies, each
+// its own way (0 = no turn). COUNT is how many shards deck A breaks
+// into, 3 to 16 across the knob, resting on the original's 10.
+// SHRINK makes the shards shrink away as they fly, as if they fell
+// back from the screen (0 = the original's flat flight).
+//
+// Port notes (the same in every gl-transitions port): GL's uv runs
+// bottom-up and ours top-down, so the hook works on a flipped y and the
+// gl_from / gl_to helpers flip it back when they sample; `progress` is
+// the fader `t`; the from/to textures are deck A and B. The two ends
+// return deck A and deck B outright, as the original does; its
+// `continue` and `bool` become a flag and a nested `if`.
+//
+// The gl-transitions licence, which this port carries with it:
+//
+//   MIT License
+//
+//   Copyright (c) 2017-present gl-transitions contributors
+//
+//   Permission is hereby granted, free of charge, to any person obtaining
+//   a copy of this software and associated documentation files (the
+//   "Software"), to deal in the Software without restriction, including
+//   without limitation the rights to use, copy, modify, merge, publish,
+//   distribute, sublicense, and/or sell copies of the Software, and to
+//   permit persons to whom the Software is furnished to do so, subject to
+//   the following conditions:
+//
+//   The above copyright notice and this permission notice shall be
+//   included in all copies or substantial portions of the Software.
+//
+//   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+//   EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+//   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+//   NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+//   LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+//   OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+//   WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+{
+    name: "Fragment"
+    engine: "transition"
+    dials: [
+        {name: "HOLD", bind: "p0", default: 0.5},
+        {name: "FALL", bind: "p1", default: 0.0},
+        {name: "SPIN", bind: "p2", default: 0.0},
+        {name: "COUNT", bind: "p4", default: 0.5},
+        {name: "SHRINK", bind: "p5", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        random: fn(par: vec2) -> float {
+            return fract(sin(dot(par, vec2(12.9898, 78.233))) * 43758.5453)
+        }
+        random2: fn(par: vec2) -> vec2 {
+            let r = self.random(par)
+            return vec2(r, self.random(par + vec2(r, r)))
+        }
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            // HOLD, FALL, SPIN, COUNT and SHRINK: the shatter worked out
+            // again from terms of its own, only while one of them is off
+            // its rest and the fader is between the ends, so the stock
+            // shatter below stands as it is and both end frames are the
+            // stock's.
+            if (abs(self.user.x - 0.5) + self.user.y + self.user.z + abs(self.user_b.x - 0.5) + self.user_b.y) * t * (1.0 - t) > 0.0 {
+                let sp = vec2(uv.x, 1.0 - uv.y)
+                let sn = floor(mix(3.0, 17.0, self.user_b.x))
+                // The flight so far, bent by HOLD; it still ends at 7.5.
+                let sfly = 7.5 * pow(clamp(t * 8.0 - 0.5, 0.0, 7.5) / 7.5, pow(3.0, 2.0 * self.user.x - 1.0))
+                let mut scol = self.deck_b(uv)
+                let mut si = 0.0
+                loop {
+                    if si > sn - 0.5 {
+                        break
+                    }
+                    let sdir = normalize(self.random2(vec2(si, si + 11.0)))
+                    let sv = (1.0 + self.random(sdir) * 0.5) * 0.2
+                    let sseed = self.random2(vec2(si, si))
+                    let soff = sdir * (sfly * sv) - vec2(0.0, self.user.y * 0.04 * sfly * sfly)
+                    let sang = self.user.z * (self.random(vec2(si, 3.7)) - 0.5) * 1.2 * sfly
+                    let sw = (sp - soff - sseed) * (1.0 + self.user_b.y * 0.4 * sfly)
+                    let su = vec2(sw.x * cos(sang) - sw.y * sin(sang), sw.x * sin(sang) + sw.y * cos(sang)) + sseed
+                    let sinside = step(0.0, su.x) * step(su.x, 1.0) * step(0.0, su.y) * step(su.y, 1.0)
+                    let mut shit = 0.0
+                    if sinside > 0.5 {
+                        let sdi = distance(su, sseed)
+                        let mut sclose = 1.0
+                        let mut sj = 0.0
+                        loop {
+                            if sj > sn - 0.5 {
+                                break
+                            }
+                            if distance(su, self.random2(vec2(sj, sj))) < sdi {
+                                sclose = 0.0
+                            }
+                            sj = sj + 1.0
+                        }
+                        shit = sclose
+                    }
+                    if shit > 0.5 {
+                        scol = self.gl_from(su)
+                        break
+                    }
+                    si = si + 1.0
+                }
+                return scol
+            }
+            if t <= 0.0 {
+                return self.deck_a(uv)
+            }
+            if t >= 1.0 {
+                return self.deck_b(uv)
+            }
+            let p = vec2(uv.x, 1.0 - uv.y)
+            let time = t * 8.0
+            let mut col = self.deck_b(uv)
+            let mut i = 0.0
+            loop {
+                if i > 9.5 {
+                    break
+                }
+                // Shard i: its flight so far.
+                let dir = normalize(self.random2(vec2(i, i + 11.0)))
+                let v = (1.0 + self.random(dir) * 0.5) * 0.2
+                let u = p - dir * (clamp(time - 0.5, 0.0, 8.0) * v)
+                let inside = step(0.0, u.x) * step(u.x, 1.0) * step(0.0, u.y) * step(u.y, 1.0)
+                let mut hit = 0.0
+                if inside > 0.5 {
+                    // Does this point of the shard belong to seed i?
+                    let di = distance(u, self.random2(vec2(i, i)))
+                    let mut closest = 1.0
+                    let mut j = 0.0
+                    loop {
+                        if j > 9.5 {
+                            break
+                        }
+                        if distance(u, self.random2(vec2(j, j))) < di {
+                            closest = 0.0
+                        }
+                        j = j + 1.0
+                    }
+                    hit = closest
+                }
+                if hit > 0.5 {
+                    col = self.gl_from(u)
+                    break
+                }
+                i = i + 1.0
+            }
+            return col
+        }
+    }
+}

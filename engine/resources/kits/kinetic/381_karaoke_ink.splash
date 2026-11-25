@@ -1,0 +1,94 @@
+// KARAOKE INK — the line being sung, full width across the screen: the
+// words already sung burn in gold, the words still to come wait in blue,
+// and the frontier between them is a soft glowing pink edge that moves
+// through the letters as the singer goes (a wipe inside the letter being
+// sung, its edge a wet, wavering ink line), shimmering on the beat and
+// flaring with the voice; freshly sung ink glows hotter and cools to gold.
+// Pattern: A PICTURE THAT CARRIES THE WORDS. The glyphs draw flat into a
+// 4:1 picture (the line fitted as vj_fx did), and the look writes the
+// vj_fx text channels instead of white: R = coverage, G = how fresh the
+// ink is (1 just sung, cooling over a second), B = 1 where the pixel is
+// sung (the glyph's own sweep, g.sung, wiped across the letter in the
+// look, its edge wavering). At a glyph's anti-aliased edge G and B
+// are blended like R, so the backdrop reads them as a ratio to R: a box
+// average of B over R along the line is the sung FIELD, 1 inside sung
+// words, 0 inside waiting ones, ramping across the gap between them.
+// Dials: SWEEP (the edge's width), GLOW (the letters' gain), STRIP (width,
+// 0.62 to 1 of the frame's, so the line stays inside it),
+// WAITING (how bright the words still to come wait, 0.2x to 1.8x),
+// FRONTIER (the pink edge between sung and waiting, a quarter to three
+// times), WASH (the pink wash under the line, none to four times), LIFT
+// (where the line sits, from low on the screen to high), STRETCH (how tall
+// the letters stand, half to one and a half times), LEAN (slants the
+// letters back or forward like italics), BEAT (how hard the sung ink
+// brightens on the beat: 0 none, 1 full; a light touch by default).
+Kinetic{
+    name: "Karaoke Ink"
+    text: "Sing along with me"  font: @bold
+    depth: 0.0
+    picture: {width: 1024 height: 256 view: 2.0}
+    colors: {bg: #x05040c a: #x5f7cff b: #xff3fa4 c: #xffd36a}
+    dials: {sweep: 0.5 gain: 0.5 strip: 0.5 waiting: 0.5 frontier: 0.5 wash: 0.5 lift: 0.5 stretch: 0.5 lean: 0.5 beat_amt: 0.25}
+    post: [Glow{threshold: 0.85 strength: 0.45}]
+    glyph: fn(g, o) {
+        let k = min(0.92 * view_w / max(width, 0.001), 0.9 * view_h / (height + 0.5 * size))
+        o.pos = g.rest * k
+        o.scale = vec3(k)
+        // The sweep through this glyph (0..1), and how fresh its ink is:
+        // the letter under the wipe is 1, the ones behind it cool along the
+        // line (a second of the singer's pace behind is cold).
+        let sw = clamp(g.sung, 0.0, 1.0)
+        let behind = max(g.progress * g.count - g.index - 1.0, 0.0)
+        let fresh = if sw > 0.0 { exp(0.0 - behind * 0.35) } else { 0.0 }
+        o.attr = vec4(fresh, sw, g.seed, 0.0)
+    }
+    // The channels: R coverage, G freshness, B sung (the wipe inside the
+    // letter, its edge wavering like wet ink).
+    look: fn() -> vec4 {
+        let sw = self.attr.y
+        let wob = 0.06 * sin(self.luv.y * 19.0 + self.time * 4.0 + self.attr.z * 30.0)
+        let wipe = if sw > 0.999 { 1.0 } else { step(self.luv.x + wob, sw * 1.12 - 0.06) }
+        return vec4(1.0, self.attr.x, wipe, 1.0)
+    }
+    // The channel texel at strip uv; nothing outside the strip.
+    chan: fn(tuv: vec2) -> vec4 {
+        let inside = step(0.0, tuv.x) * step(tuv.x, 1.0) * step(0.0, tuv.y) * step(tuv.y, 1.0)
+        return self.picture(clamp(tuv, vec2(0.0, 0.0), vec2(1.0, 1.0))) * inside
+    }
+    backdrop: fn() -> vec4 {
+        let uv = self.pos
+        let uy = uv.y - (0.5 - self.p_b.z) * 0.5
+        let ux = uv.x - (0.5 - uy) * (self.p_c.x - 0.5)
+        let aspect = self.k_view.x / max(self.k_view.y, 1.0)
+        let pulse = self.pulse * self.beat_amt() * 0.6
+        // STRIP sets the strip's width; its height follows the 4:1.
+        let wfr = 0.62 + 0.6 * clamp(self.p.z, 0.0, 1.0) - max(self.p.z - 0.5, 0.0) * 0.44
+        let hfr = wfr * aspect / 4.0 * (0.5 + self.p_b.w)
+        let tuv = vec2((ux - 0.5) / wfr + 0.5, (uy - 0.5) / hfr + 0.5)
+        let t = self.chan(tuv)
+        let cov = clamp(t.x, 0.0, 1.0)
+        // THE SUNG FIELD: seven taps along the line, SWEEP wide.
+        let r = (0.004 + 0.05 * clamp(self.p.x, 0.0, 1.0)) / 3.0
+        let dx = vec2(r, 0.0)
+        let sum = self.chan(tuv - dx * 3.0) + self.chan(tuv - dx * 2.0) + self.chan(tuv - dx) + t + self.chan(tuv + dx) + self.chan(tuv + dx * 2.0) + self.chan(tuv + dx * 3.0)
+        let field = clamp(sum.z / max(sum.x, 0.02), 0.0, 1.0)
+        let sung = clamp(t.z / max(t.x, 0.02), 0.0, 1.0)
+        let fresh = clamp(t.y / max(t.x, 0.02), 0.0, 1.0) * sung
+        let front = clamp(field * (1.0 - field) * 4.0, 0.0, 1.0) * step(0.02, sum.x)
+        let voice = clamp(self.audio_env.y * 1.4, 0.0, 1.0)
+        let shimmer = 0.65 + 0.35 * sin(uv.y * 40.0 - self.phase * 6.2832)
+        let gn = 0.4 + 1.2 * clamp(self.p.y, 0.0, 1.0)
+        // Waiting ink: blue, a touch lighter toward the top of the letters;
+        // sung ink: gold, hotter (toward cream) while fresh.
+        let wait = (self.col_a.xyz * knob(self.p.w)) * (0.8 + 0.3 * (1.0 - clamp(tuv.y, 0.0, 1.0)))
+        let gold = self.col_c.xyz.mix(vec3(1.0, 0.97, 0.88), fresh * 0.4)
+        let base = wait.mix(gold, sung)
+        let hot = 1.0 + sung * (0.2 + 0.3 * pulse + 0.25 * fresh)
+        let edge = self.col_b.xyz * ((front * (0.25 + 3.0 * self.p_b.x * self.p_b.x)) * shimmer * (1.2 + 0.8 * voice))
+        let letter = (base * hot + edge) * cov * gn
+        // The room: dark, a low pink wash under the line that the voice lifts.
+        let wash = exp(0.0 - pow((uy - 0.62) * 4.0, 2.0)) * (4.0 * self.p_b.y * self.p_b.y) * (0.04 + 0.05 * voice)
+        let room = self.col_bg.xyz + self.col_b.xyz * (0.05 * uv.y * uv.y + wash)
+        return vec4(room * (1.0 - cov) + letter, 1.0)
+    }
+}

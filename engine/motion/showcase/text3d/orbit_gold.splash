@@ -1,0 +1,10 @@
+use mod.motion.*
+// Orbit reveal: the camera swings round a gold serif title with an ogee
+// moulding while the letters rise in, over a black mirror.
+Motion{
+    label: "Orbit reveal (3D)"
+    duration: 5.0
+    layers: [
+        Text3D{preset: @orbit_reveal text: "Luxe" font: Font{family: "Playfair Display" weight: 900} fit: 0.55}
+    ]
+}

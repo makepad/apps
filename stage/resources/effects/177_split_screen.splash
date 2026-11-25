@@ -1,0 +1,53 @@
+// SPLIT SCREEN — the frame divided along a tilted seam into two halves,
+// each independently zoomed — LEFT and RIGHT ride their own scale.
+//
+// DIALS: ANGLE tilts the seam. LEFT and RIGHT zoom each half on its own
+// (at the centre both show the picture at its own size). SLIP slides the
+// halves past each other along the seam: still at the centre, either way
+// toward the ends. PUMP breathes the halves against each other over the
+// bar, one zooming in while the other zooms out: still at 0. SHIFT moves
+// the seam off the centre, toward one side or the other.
+{
+    name: "Split Screen"
+    engine: "screen"
+    category: "transform"
+    input0: "test"
+
+    dials: [
+        {name: "ANGLE", bind: "p0", default: 0.5},
+        {name: "LEFT", bind: "p1", default: 0.5},
+        {name: "RIGHT", bind: "p2", default: 0.5},
+        {name: "SLIP", bind: "p4", default: 0.5},
+        {name: "PUMP", bind: "p5", default: 0.0},
+        {name: "SHIFT", bind: "p6", default: 0.5}
+    ]
+
+    post: [
+        Glow{gate: 1 threshold: 0.6 strength: 0.2625 radius: 0.5}
+    ]
+
+    shader: draw.DrawVjFxScreen {
+        fx_color: fn(uv: vec2, content: vec4, cmix: float) -> vec4 {
+            let pi = 3.14159265
+            let tau = 6.2831853
+            let ang = (self.user.x - 0.5) * pi * 0.6
+            let cs = cos(ang)
+            let sn = sin(ang)
+            let c = uv - vec2(0.5, 0.5)
+            // SHIFT: the seam moves along its normal, 0 at the centre.
+            let side = c.x * cs + c.y * sn - (self.user_b.z - 0.5) * 0.6
+            let sg = step(0.0, side) * 2.0 - 1.0
+            let za = 0.2 + 1.6 * self.user.y
+            let zb = 0.2 + 1.6 * self.user.z
+            // PUMP: the halves' zooms breathe in opposition over the bar.
+            let pump = 1.0 + self.user_b.y * 0.6 * sin(self.sig.x * tau) * sg
+            let z = mix(za, zb, step(0.0, side)) * pump
+            // SLIP: the halves slide along the seam in opposite directions.
+            let slip = vec2(-sn, cs) * ((self.user_b.x - 0.5) * 0.5 * sg)
+            let w = c / z + vec2(0.5, 0.5) + slip
+            let tex = self.tex0.sample(clamp(w, vec2(0.0, 0.0), vec2(1.0, 1.0)))
+            let seam = smoothstep(0.0, 0.006, abs(side))
+            return vec4(tex.xyz * (0.15 + 0.85 * seam), 1.0)
+        }
+    }
+}

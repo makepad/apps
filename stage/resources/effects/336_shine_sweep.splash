@@ -1,0 +1,25 @@
+// RAY SLICE — the console's TEXT field rebuilt from light spokes: rays
+// fan out from a centre, and each ray is kept only where it crosses a
+// letter, so the words are sliced into radial dashes. Once a bar the dashes
+// slide outward along their rays and back — a ripple that leaves the centre
+// first and reaches the rim last, stretching every dash as it travels —
+// each dash warming from cream to its own palette colour at the peak, and
+// a gloss band sweeps across the whole burst on top.
+//
+// Drawn by the kinetic kit `336_shine_sweep` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "Ray Slice"
+    engine: "kinetic"
+    kit: "336_shine_sweep"
+    category: "generative"
+    seed: 97
+    text_source: "input"
+    text: "OPEN THE SKY"
+    case: "upper"
+    color_bg: #x08070d
+    color_a: #xff6a3d
+    color_b: #x3ad6c4
+    color_c: #xf6efe2
+}

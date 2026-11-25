@@ -1,0 +1,54 @@
+// SLAT FIELD — the frame sliced into a rotatable grating of thin slats;
+// each slat shifts sideways by its own hashed amount, a jittered blind.
+//
+// DIALS: AMOUNT sets how far the slats shift. SIZE sets their thickness.
+// ANGLE turns the grating. SWAY sets each slat swinging to and fro at its
+// own pace: still at 0. SHADE lights each slat at its own level, the
+// blind's louvres catching the light: even at 0. ORDER trades the hashed
+// shifts for a regular staircase: hashed at 0, an even eight-slat stair
+// at 1.
+{
+    name: "Slat Field"
+    engine: "screen"
+    category: "transform"
+    input0: "test"
+
+    dials: [
+        {name: "AMOUNT", bind: "p0", default: 0.5},
+        {name: "SIZE", bind: "p1", default: 0.5},
+        {name: "ANGLE", bind: "p2", default: 0.5},
+        {name: "SWAY", bind: "p4", default: 0.0},
+        {name: "SHADE", bind: "p5", default: 0.0},
+        {name: "ORDER", bind: "p6", default: 0.0}
+    ]
+
+    post: [
+        Glow{gate: 1 threshold: 0.6 strength: 0.2625 radius: 0.5}
+    ]
+
+    shader: draw.DrawVjFxScreen {
+        fx_color: fn(uv: vec2, content: vec4, cmix: float) -> vec4 {
+            let pi = 3.14159265
+            let ang = (self.user.z - 0.5) * pi * 0.5
+            let cs = cos(ang)
+            let sn = sin(ang)
+            let c = uv - vec2(0.5, 0.5)
+            let rc = vec2(c.x * cs - c.y * sn, c.x * sn + c.y * cs)
+            let size = mix(0.012, 0.11, self.user.y)
+            let idx = floor(rc.y / size)
+            let h = fract(sin(idx * 12.9898 + 7.0) * 43758.5453)
+            // ORDER: from the hash (0) to an even staircase (1).
+            let hh = mix(h, fract(idx * 0.125 + 0.0625), self.user_b.z)
+            let amount = 0.02 + 0.11 * self.user.x
+            // SWAY: every slat swings at its own pace and phase.
+            let swing = self.user_b.x * 0.08 * sin(self.time_beat.x * (1.5 + 3.0 * h) + h * 6.2831853)
+            let disp = (hh - 0.5) * 2.0 * amount + swing
+            let rc2 = vec2(rc.x + disp, rc.y)
+            let c2 = vec2(rc2.x * cs + rc2.y * sn, -rc2.x * sn + rc2.y * cs)
+            let w = c2 + vec2(0.5, 0.5)
+            let tex = self.tex0.sample(clamp(w, vec2(0.0, 0.0), vec2(1.0, 1.0)))
+            // SHADE: each slat's own light level, even at 0.
+            return vec4(tex.xyz * (1.0 - self.user_b.y * 0.7 * h), 1.0)
+        }
+    }
+}

@@ -1,0 +1,41 @@
+use mod.scene.*; use mod.post; use mod.kernel
+// A modelled character and prop in a Stage scene (KERNELS.md §4 example 8,
+// §3.10): the same character_new and model_new builders a Sandbox game
+// uses, and the same kits. Every build is cached in Stage's store by
+// program hash (a second render fetches, never rebuilds); the character is
+// a skinned Model walking toward the stack, a kernel stacks twelve modelled
+// crates whose colliders come from their m.collider metadata, and the
+// character's kinematic capsule walks through the stack and shoves the crates aside.
+use mod.model.*
+use mod.libs.alien_flora.*
+
+let rio = character_new({preset: "adult" name: "stage-rio" height: 1.76 stylize: 0.2
+    skin: #xb07a52 hair: {style: "short" color: #x21160f}
+    outfit: [{kind: "jacket" color: #x1f6f5a open: true material: "nylon"} {kind: "pants" color: #x2a3040 material: "denim"}]})
+
+let crate = fn(name) {
+    let m = model_new(name, {class: "prop"})
+    let wood = m.material({color: #x8a5a32 roughness: 0.6 pattern: {kind: "planks" color: #x5a3a20 scale: vec2(1, 6) bump: 0.4}})
+    let body = m.box({size: vec3(0.6, 0.6, 0.6) radius: 0.03 material: wood})
+    m.collider(body, "box")
+    return m.build()
+}
+let stack = Kernel{
+    out: kernel.output(kernel.Body)
+    instance: fn(i) { out[i] = Body{pos: vec3(0.0, 0.3 + floor(float(i) / 3.0) * 0.61, float(i % 3) * 0.62 - 2.12) size: vec3(0.6, 0.6, 0.6)} }
+}
+let walk_to = tween(vec3(-3.6, 0, -1.5), vec3(0.9, 0, -1.5), 0, beat(12))
+Scene3D{ background: #x10131a bpm: 120 duration: 8
+    camera: Camera{position: vec3(2.5, 1.6, 4.5) target: vec3(0, 1, -0.5) fov: 40}
+    lights: [HemisphereLight{sky_color: #ffffff ground_color: #x3a3024 intensity: 0.8} DirectionalLight{position: vec3(-4, 10, 3) intensity: 2.6 cast_shadow: true}]
+    post: [post.Bloom{strength: 0.15} ColorGrade{contrast: 1.1}]
+    physics: Physics{step: 1 / 240 seed: 3
+        bodies: [Body{name: "floor" shape: @plane fixed: true} Body{name: "rio" kinematic: true shape: @capsule size: vec3(0.6, 1.7, 0.6) position: tween(vec3(-3.6, 0.85, -1.5), vec3(0.9, 0.85, -1.5), 0, beat(12))}]
+        spawn: [Spawn{at: 0 group: "crates" count: 12 model: crate("stage_crate") from: stack}]}
+    children: [
+        Mesh{geometry: PlaneGeometry{width: 16 height: 16} rotation: vec3(-90, 0, 0) material: MeshStandardMaterial{color: #x3b3530 roughness: 0.9}}
+        Model{name: "rio_node" src: rio animations: [AnimationClip{name: "walk" weight: 1}] position: walk_to rotation: vec3(0, -90, 0)}
+        Instances{source: bodies("crates") model: crate("stage_crate")}
+        Model{src: af_crystals("stage_crystals", {size: 1.2 glow: #xff5a1f}) position: vec3(2, 0, -3)}
+    ]
+}

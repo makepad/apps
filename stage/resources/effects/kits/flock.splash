@@ -1,0 +1,369 @@
+// FLOCK: a boids murmuration of oriented gliders, stepped every frame.
+//
+// The `boids` and `integrate` passes step every bird from last frame's state (separation,
+// alignment and weak cohesion over its neighbours, soft containment) and
+// steers it at a GOAL that jumps to a new hashed point every `goal_beats`
+// beats and drifts on a slow Lissajous, so the murmuration swings across
+// the volume with the music; an optional PREDATOR dives through the flock
+// on every bar and scatters it. State is kept between frames (pos, vel,
+// bank); the first frame starts the flock streaming round its goal.
+// The `mesh` pass emits per bird two wings and a tail fin on its banked
+// flight frame (the flap lives on the vertex stream: each vertex carries
+// its flap amplitude and the bird's phase; the vertex stage beats the
+// wings), and a comet trail stretched behind it by its speed.
+//
+// Vertex channels: id = bird, normal = the bird's banked up vector, aux =
+// speed01 (2 = the content backdrop quad, 3 = a trail), uv = (along the
+// body 0 nose .. 1 tail, flap phase), r0 = hue hash, r1 = flap amplitude
+// at this vertex (0 on the spine, full at the tips; a trail: its alpha).
+//
+// Keys: birds (320, 8..1000), size (0.14), flight_speed (2.4 cruise),
+// flap (3.0 flaps/s), bound (6.0), spacing (0.45 separation radius),
+// vision (1.6 neighbour radius), goal_beats (2), predator (0..1), additive
+// (0 solid silhouettes .. 1 neon), bank (1.0), bar_beats (shared: the
+// predator's bar), trails (0.5: comet trail length; 0 = none), shimmer
+// (1.0: the flash when a wing turns to the light). Bindings: p0..p3 free.
+// Hook: fx_color(t = speed01, attr = (id, speed01, hue, flap amplitude),
+// normal, wpos) -> the bird tint.
+//
+// Dials (what a document without its own block shows): TRAIL (p0), PUMP
+// (p1), GLOW (p2), the names a document routes; SIZE (p9) grows the
+// birds up to twice the size, COMET (p10) lengthens the comet trails by up
+// to 2 (and lights them where a document has none), SPEED (p11) flies
+// the flock up to two and a half times as fast. The three new ones rest
+// at 0, the stock, and act in the kernels.
+// Content (`content:` -> fog.z): a dim clip-space backdrop of the video.
+//
+// Instances: shape = (flap, additive, bound, 0), ext = (shimmer, 0, 0, 0).
+mod.draw.DrawVjFxFlock = mod.draw.DrawVjFxBase{
+    alpha_blend: true
+    depth_write: false
+
+    v_color: varying(vec4f)
+    v_uv: varying(vec2f)
+
+    // THE HOOK: the bird tint. t = speed01, attr = (bird, speed01, hue,
+    // flap amplitude).
+    fx_color: fn(t: float, attr: vec4, normal: vec3, wpos: vec3) -> vec4 {
+        let base = self.col_a.mix(self.col_b, attr.z)
+        let gain = 0.5 + 0.6 * t + self.time_beat.w * 0.35
+        return vec4(base.xyz * gain, 1.0)
+    }
+
+    vertex: fn() {
+        let attr = vec4(self.geom.geom_id, self.geom.geom_pad, self.geom.geom_tail_pad_0, self.geom.geom_tail_pad_1)
+        self.v_uv = self.geom.geom_uv
+        if attr.y > 1.5 && attr.y < 2.5 {
+            // The content backdrop: clip-space passthrough; v_color.w = -1.
+            self.v_color = vec4(self.geom.geom_uv.x, self.geom.geom_uv.y, 0.0, -1.0)
+            self.vertex_pos = vec4(self.geom.geom_pos.x, self.geom.geom_pos.y, 0.5, 1.0)
+            return self.vertex_pos
+        }
+        let cam = self.draw_pass.camera_inv * vec4(0.0, 0.0, 0.0, 1.0)
+        let cam_pos = cam.xyz / max(cam.w, 0.0001)
+        if attr.y > 2.5 {
+            // A comet trail: additive, fading along its length.
+            let pos = self.geom.geom_pos
+            let world = self.draw_list.view_transform * vec4(pos.x, pos.y, pos.z, 1.0)
+            let c = self.fx_color(0.5, vec4(attr.x, 0.5, attr.z, 0.0), self.geom.geom_normal, world.xyz)
+            let d = length(world.xyz - cam_pos)
+            let fogf = exp(0.0 - d * self.fog.x)
+            self.v_color = vec4(c.xyz * (attr.w * fogf * self.fog.y * (0.7 + 0.6 * self.time_beat.w)), 0.0)
+            self.vertex_pos = self.draw_pass.camera_projection * (self.draw_pass.camera_view * world)
+            return self.vertex_pos
+        }
+        let up = self.geom.geom_normal
+        let rate = self.shape.x * (0.75 + 0.5 * fract(attr.x * 0.6180339))
+        let fph = (self.time_beat.x * rate + self.geom.geom_uv.y) * 6.2831853
+        let flap = sin(fph) * (1.0 + self.time_beat.w * 0.4)
+        let pos = self.geom.geom_pos + up * (attr.w * flap)
+        let world = self.draw_list.view_transform * vec4(pos.x, pos.y, pos.z, 1.0)
+        let c = self.fx_color(attr.y, attr, up, world.xyz)
+        let body = 0.75 + 0.25 * (1.0 - self.geom.geom_uv.x)
+        let d = length(world.xyz - cam_pos)
+        let fogf = exp(0.0 - d * self.fog.x)
+        let additive = clamp(self.shape.y, 0.0, 1.0)
+        // Shimmer: as a wing sweeps through the light it flashes, the
+        // ripple that runs through a real murmuration.
+        let ldir = normalize(vec3(0.3, 0.9, 0.3))
+        let wing = clamp(attr.w * 4.0, 0.0, 1.0)
+        let glint = pow(clamp(0.5 + 0.5 * cos(fph - 1.2), 0.0, 1.0), 12.0) * wing * clamp(dot(up, ldir) * 0.5 + 0.5, 0.0, 1.0)
+        let lit = c.xyz * (body * self.fog.y) + self.col_c.xyz * (glint * self.ext.x * 1.4)
+        let faded = lit.mix(self.col_bg.xyz, 1.0 - fogf)
+        let addrgb = lit * fogf
+        let rgb = faded.mix(addrgb, additive)
+        self.v_color = vec4(rgb, 1.0 - additive)
+        self.vertex_pos = self.draw_pass.camera_projection * (self.draw_pass.camera_view * world)
+        return self.vertex_pos
+    }
+
+    pixel: fn() {
+        if self.v_color.w < -0.5 {
+            let cm = self.fog.z
+            let tx = self.tex0.sample(vec2(self.v_color.x, self.v_color.y))
+            let rgb = tx.xyz * (0.46 * (1.0 + self.time_beat.w * 0.10))
+            return vec4(rgb * cm, cm)
+        }
+        return self.v_color
+    }
+}
+
+{
+    engine: "flock"
+    aliases: ["murmuration"]
+    shader: "DrawVjFxFlock"
+    post: [mod.vjpost_types.Vignette{amount: 0.25}]
+    dials: [
+        {name: "TRAIL", bind: "p0", default: 0.5},
+        {name: "PUMP", bind: "p1", default: 0.5},
+        {name: "GLOW", bind: "p2", default: 0.5},
+        {name: "SIZE", bind: "p9", default: 0.0},
+        {name: "COMET", bind: "p10", default: 0.0},
+        {name: "SPEED", bind: "p11", default: 0.0}
+    ]
+    backdrop: 0.0
+    // THE STEP, in two passes so it spreads over the pool: `boids` sums
+    // one bird's neighbours an eighth of the flock at a time (eight
+    // elements a bird: part = sep xyz, ali xyz, coh xyz, count), then
+    // `integrate` adds the eighths, steers (goal, containment, predator)
+    // and moves the bird. s = 8 words a bird (pos xyz, hue, vel xyz,
+    // lateral steer), last frame's; integrate writes s2, swapped after.
+    boids: Kernel{
+        count: fn() { birds * 8 }
+        per_frame: true
+        birds: param(320, 8, 1000)
+        spacing: param(0.45, 0.05, 4)
+        vision: param(1.6, 0.05, 8)
+        s: input(f32)
+        pa: output(vec3, 12, 0, "part")
+        pb: output(vec3, 12, 3, "part")
+        pc: output(vec3, 12, 6, "part")
+        pd: output(f32, 12, 9, "part")
+        element: fn(e) {
+            let n = int(birds)
+            let i = e / 8
+            let q = e % 8
+            let b = i * 8
+            let p = vec3(s[b], s[b + 1], s[b + 2])
+            let sep_r = spacing
+            let vis_r = max(vision, sep_r)
+            let sep = vec3(0.0, 0.0, 0.0)
+            let ali = vec3(0.0, 0.0, 0.0)
+            let coh = vec3(0.0, 0.0, 0.0)
+            let cnt = 0.0
+            let per = (n + 7) / 8
+            for k in 0..125 {
+                let j = q * per + k
+                if k < per && j < n && j != i {
+                    let o = j * 8
+                    let dd = vec3(s[o], s[o + 1], s[o + 2]) - p
+                    let d2 = dot(dd, dd)
+                    if d2 < vis_r * vis_r {
+                        if d2 < sep_r * sep_r {
+                            sep = sep - dd * (1.0 / (d2 + 0.001))
+                        }
+                        ali = ali + vec3(s[o + 4], s[o + 5], s[o + 6])
+                        coh = coh + dd
+                        cnt = cnt + 1.0
+                    }
+                }
+            }
+            pa[e] = sep
+            pb[e] = ali
+            pc[e] = coh
+            pd[e] = cnt
+        }
+    }
+    integrate: Kernel{
+        count: fn() { birds }
+        per_frame: true
+        swap: [@s, @s2]
+        birds: param(320, 8, 1000)
+        flight_speed: param(2.4, 0.2, 20)
+        bound: param(6, 1, 40)
+        goal_beats: param(2, 0.5, 32)
+        predator: param(0, 0, 1)
+        bar_beats: param(4, 1, 32)
+        dt: param(0.0167)
+        beat: param(0)
+        bpm: param(120)
+        s: input(f32)
+        part: input(f32)
+        s2: output(f32, 8, 0)
+        s2b: output(vec3, 8, 1, "s2")
+        s2d: output(vec3, 8, 4, "s2")
+        s2e: output(f32, 8, 7, "s2")
+        element: fn(i) {
+            let b = i * 8
+            let p = vec3(s[b], s[b + 1], s[b + 2])
+            let hue = s[b + 3]
+            let v = vec3(s[b + 4], s[b + 5], s[b + 6])
+            let step = min(max(dt, 0.0001), 0.05)
+            // SPEED (p11): 0 is the stock cruise.
+            let fs = flight_speed * (1.0 + 1.5 * p11)
+            // The goal: a hashed point per goal_beats, drifting on a slow
+            // Lissajous so the flock always streams.
+            let gk = int(floor(beat / goal_beats))
+            let goal = vec3(rand11(seed, gk, 10) * 0.62, mix(-0.22, 0.38, rand01(seed, gk, 11)), rand11(seed, gk, 12) * 0.62) * bound
+            let tt = beat * 60.0 / max(bpm, 30.0)
+            let goal_dyn = goal + vec3(sin(tt * 0.47), 0.35 * sin(tt * 0.31), cos(tt * 0.41)) * (bound * 0.28)
+            if length(v) < 0.000001 {
+                // First frame: the flock already streaming round the goal,
+                // a loose swirl of banked gliders.
+                let a = rand01(seed, i, 1) * 6.2831853
+                let r = bound * mix(0.15, 0.45, sqrt(rand01(seed, i, 2)))
+                let pos = goal_dyn + vec3(cos(a) * r, rand11(seed, i, 3) * bound * 0.12, sin(a) * r)
+                let tang = vec3(0.0 - sin(a), rand11(seed, i, 4) * 0.15, cos(a))
+                s2[i] = pos.x
+                s2b[i] = vec3(pos.y, pos.z, rand01(seed, i, 6))
+                s2d[i] = normalize(tang) * fs
+                s2e[i] = 0.0
+                return
+            }
+            let sep = vec3(0.0, 0.0, 0.0)
+            let ali = vec3(0.0, 0.0, 0.0)
+            let coh = vec3(0.0, 0.0, 0.0)
+            let cnt = 0.0
+            for q in 0..8 {
+                let o = (i * 8 + q) * 12
+                sep = sep + vec3(part[o], part[o + 1], part[o + 2])
+                ali = ali + vec3(part[o + 3], part[o + 4], part[o + 5])
+                coh = coh + vec3(part[o + 6], part[o + 7], part[o + 8])
+                cnt = cnt + part[o + 9]
+            }
+            let st = sep * 1.15
+            if cnt > 0.0 {
+                st = st + (ali / cnt - v) * 0.55 + coh * (0.20 / cnt)
+            }
+            st = st + (goal_dyn - p) * 0.5
+            let r = length(p)
+            if r > bound * 0.85 {
+                st = st - p * ((r - bound * 0.85) / max(r, 0.001) * 3.0)
+            }
+            // The predator: every bar it dives through the goal point on a
+            // hashed line for 1.15 s.
+            if predator > 0.001 {
+                let bk = int(floor(beat / bar_beats))
+                let age = (beat - float(bk) * bar_beats) * 60.0 / max(bpm, 30.0)
+                if age < 1.15 {
+                    let a = rand01(seed, bk, 20) * 6.2831853
+                    let dir = vec3(cos(a), mix(-0.35, 0.1, rand01(seed, bk, 21)), sin(a))
+                    let pp = goal_dyn + dir * (bound * 1.1) - dir * (bound * 2.2 * (age / 1.15))
+                    let dp = p - pp
+                    let dl = length(dp)
+                    let scare_r = bound * 0.7
+                    if dl < scare_r {
+                        st = st + dp * (predator * 34.0 * (1.0 - dl / scare_r) / max(dl, 0.05))
+                    }
+                }
+            }
+            let vn = v + st * (step * 2.4)
+            let vl = max(length(vn), 0.0001)
+            let vc = clamp(vl, fs * 0.45, fs * 1.7)
+            vn = vn * (vc / vl)
+            let pn = p + vn * step
+            let f = vn / vc
+            let right = cross(f, vec3(0.0, 1.0, 0.0))
+            let rl = length(right)
+            let lat = if rl > 0.001 { dot(st, right / rl) } else { 0.0 }
+            s2[i] = pn.x
+            s2b[i] = vec3(pn.y, pn.z, hue)
+            s2d[i] = vn
+            s2e[i] = lat
+        }
+    }
+    mesh: Kernel{
+        count: fn() { birds + 1 }
+        topology: @quads
+        per_frame: true
+        birds: param(320, 8, 1000)
+        size: param(0.14, 0.01, 2)
+        flight_speed: param(2.4, 0.2, 20)
+        bank: param(1, 0, 4)
+        trails: param(0.5, 0, 4)
+        s: input(f32)
+        v: emit_buffer(12, 16)
+        element: fn(i) {
+            let n = int(birds)
+            if i == n {
+                // The content backdrop, first in paint order would be
+                // nicer; the pixel stage keeps it dim and behind (depth
+                // off, alpha 1 - its content).
+                for k in 0..4 {
+                    let c = vj.corner(k) * 2.0
+                    emit(v, vec3(c.x, c.y, 0.0), 0.0, vec3(0.0, 0.0, 1.0), 2.0, vec2(c.x * 0.5 + 0.5, 0.5 - c.y * 0.5), 0.0, 0.0)
+                }
+                return
+            }
+            if i > n { return }
+            let b = i * 8
+            let p = vec3(s[b], s[b + 1], s[b + 2])
+            let hue = s[b + 3]
+            let vv = vec3(s[b + 4], s[b + 5], s[b + 6])
+            let lat = s[b + 7]
+            let vl = max(length(vv), 0.0001)
+            let f = vv / vl
+            let r0 = cross(f, vec3(0.0, 1.0, 0.0))
+            let rl = length(r0)
+            let r = if rl < 0.001 { vec3(1.0, 0.0, 0.0) } else { r0 / rl }
+            let u0 = vec3(0.0, 1.0, 0.0) - r * clamp(lat * 0.11 * bank, -0.85, 0.85)
+            let u = u0 / max(length(u0), 0.001)
+            let fs = flight_speed * (1.0 + 1.5 * p11)
+            let vmin = fs * 0.45
+            let vmax = fs * 1.7
+            let speed01 = clamp((vl - vmin) / max(vmax - vmin, 0.001), 0.0, 1.0)
+            let ph = rand01(seed, i, 7)
+            let id = float(i)
+            // SIZE (p9) and COMET (p10): 0 is the stock.
+            let sz = size * (1.0 + 1.0 * p9)
+            let tr = trails + 2.0 * p10
+            let l = sz * 1.7
+            let w = sz * 2.1
+            let amp = w * 0.55
+            let nose = p + f * l
+            let tail = p - f * (l * 0.75)
+            let root = p - f * (l * 0.2)
+            let fin_top = tail + u * (l * 0.55) - f * (l * 0.12)
+            let body_mid = p - f * (l * 0.05)
+            // Wings and fin as quads with the last corner repeated.
+            emit(v, nose, id, u, speed01, vec2(0.0, ph), hue, 0.0)
+            emit(v, tail, id, u, speed01, vec2(1.0, ph), hue, 0.0)
+            emit(v, root - r * w, id, u, speed01, vec2(0.45, ph), hue, amp)
+            emit(v, root - r * w, id, u, speed01, vec2(0.45, ph), hue, amp)
+            emit(v, nose, id, u, speed01, vec2(0.0, ph), hue, 0.0)
+            emit(v, tail, id, u, speed01, vec2(1.0, ph), hue, 0.0)
+            emit(v, root + r * w, id, u, speed01, vec2(0.45, ph), hue, amp)
+            emit(v, root + r * w, id, u, speed01, vec2(0.45, ph), hue, amp)
+            emit(v, body_mid, id, u, speed01, vec2(0.6, ph), hue, 0.0)
+            emit(v, tail, id, u, speed01, vec2(1.0, ph), hue, 0.0)
+            emit(v, fin_top, id, u, speed01, vec2(0.85, ph), hue, 0.0)
+            emit(v, fin_top, id, u, speed01, vec2(0.85, ph), hue, 0.0)
+            if tr > 0.001 {
+                // The comet trail: a thin ribbon behind the bird, its
+                // length by its speed.
+                let tl = tr * vl * 0.25
+                let tw = r * (sz * 0.35)
+                emit(v, tail - tw, id, u, 3.0, vec2(0.0, 0.0), hue, 0.55)
+                emit(v, tail + tw, id, u, 3.0, vec2(0.0, 1.0), hue, 0.55)
+                emit(v, tail - f * tl + tw * 0.2, id, u, 3.0, vec2(1.0, 1.0), hue, 0.0)
+                emit(v, tail - f * tl - tw * 0.2, id, u, 3.0, vec2(1.0, 0.0), hue, 0.0)
+            }
+        }
+    }
+    frame: Kernel{
+        flap: param(3, 0.1, 16)
+        additive: param(0, 0, 1)
+        bound: param(6, 1, 40)
+        shimmer: param(1, 0, 4)
+        shape: output(vec4)
+        ext: output(vec4)
+        frame_target: output(vec4)
+        frame_height: output(f32)
+        element: fn(i) {
+            shape[0] = vec4(flap, additive, bound, 0.0)
+            ext[0] = vec4(shimmer, 0.0, 0.0, 0.0)
+            frame_target[0] = vec4(0.0, 0.0, 0.0, bound * 2.0)
+            frame_height[0] = bound * 0.32
+        }
+    }
+}

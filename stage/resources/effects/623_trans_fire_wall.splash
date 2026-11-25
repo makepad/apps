@@ -1,0 +1,215 @@
+// FIRE WALL: a flood of cartoon fire. A huge lobed mass of flame rolls
+// in over deck A until it fills the frame, then churns in flat yellow
+// and orange. Holes open in the orange, deck B shows through them, and
+// what is left of the fire breaks into pointed flame shapes that drift
+// up and away on the wind, streaming and leaning with its gusts; the last
+// of it is two separate flame licks, each with a round head, a curled
+// tail and a pale core, that drift on, shrink and go out.
+//
+// SIZE is how big the flame shapes are. FROM is where the flood comes in:
+// the left edge, the right edge (the default, 0.5) or up from the bottom;
+// fire rises, so never down from the top. CHURN is how much the
+// fire swirls (left: broad, calm shapes; right: tight, twisting ones).
+// GAS turns the fire from orange and yellow to a blue gas flame, violet
+// rims round pale cyan cores (0 = orange). INK draws a dark cartoon
+// outline round every piece of fire (0 = none). GLOW spills warm light
+// from the fire onto the picture round it (0 = none). The three fade out
+// toward both ends of the fader, and the end frames stay deck A and
+// deck B.
+//
+// The fire is the palette's colour A (the orange rim) and B (the yellow
+// core).
+//
+// Pattern taught: nested contours of one flowing field. The fire is
+// everything above a level of a smooth, domain-warped noise field that
+// drifts upward. Raising that level eats the fire from its valleys, so
+// holes open inside the orange first. Pieces pull apart at the field's
+// saddles, which is what gives them their pointed ends. The orange is a
+// band just above the level, the yellow everything higher, so each piece
+// keeps a rim and a core of its own until it shrinks away. Every edge is
+// measured in screen distance (the level difference divided by the
+// field's gradient), so rims keep their width and edges stay crisp.
+{
+    name: "Fire Wall"
+    engine: "transition"
+    color_a: #xffa002
+    color_b: #xffe600
+    dials: [
+        {name: "SIZE", bind: "p0", default: 0.5},
+        {name: "FROM", bind: "p1", default: 0.5},
+        {name: "CHURN", bind: "p2", default: 0.35},
+        {name: "GAS", bind: "p4", default: 0.0},
+        {name: "INK", bind: "p5", default: 0.0},
+        {name: "GLOW", bind: "p6", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        // The flowing fire field at `q` (units of the frame's height).
+        field: fn(q: vec2, t: float, churn: float) -> float {
+            let w = vec2(snoise2(q * 1.0 + vec2(3.1, 7.7) + vec2(t * 0.6, 0.0)), snoise2(q * 1.0 + vec2(8.3, 1.9) - vec2(0.0, t * 0.5)))
+            let qq = q + w * churn
+            return 0.7 * snoise2(qq * vec2(1.3, 1.05)) + 0.3 * snoise2(qq * vec2(2.7, 2.2) + vec2(2.0, 5.0))
+        }
+        // THE WIND: the field is carried along the flood's direction d in
+        // gusts that grow as the fire breaks up, stretched along the wind
+        // and sheared so the flames lean and stream with it.
+        wind: fn(p: vec2, d: vec2, t: float) -> vec2 {
+            let g = smoothstep(0.1, 0.5, t)
+            // the pattern slides downwind all the time, faster and faster,
+            // in gusts
+            let off = 0.4 * t + 2.6 * t * t + 0.06 * sin(t * 11.0) * g
+            let al = dot(p, d)
+            let ac = dot(p, vec2(0.0 - d.y, d.x))
+            let al2 = al * (1.0 - 0.35 * g) - off - (0.3 + 1.2 * smoothstep(0.4, 0.8, t)) * g * (p.y + 0.5) - 0.8 * smoothstep(0.45, 0.75, t) * sin(ac * 3.0 + 1.0) * 0.25
+            // late, the streamers curl into flame licks: an S along each,
+            // fluttering, and fuller toward their downwind heads
+            let lk = smoothstep(0.64, 0.72, t)
+            let ac2 = ac + lk * (0.09 * sin(al2 * 5.0 - t * 30.0) + 0.04 * sin(al2 * 12.0 + t * 45.0))
+            let al3 = al2 + lk * 0.05 * sin(ac * 9.0 + t * 30.0)
+            return d * al3 + vec2(0.0 - d.y, d.x) * ac2 * (1.0 + 0.45 * g) * (1.0 - 0.2 * lk)
+        }
+        // THE LAST TWO LICKS: once the field's fire has gone, the last of it
+        // is two separate flame licks, each a round head leading downwind,
+        // a tail that curls behind it and a pale core of its own; they
+        // drift with the wind, shrink and go out. Returns the distance to
+        // the lick (x) and to its core (y).
+        licks: fn(p: vec2, d: vec2, t: float, sz: float, asp: float) -> vec2 {
+            let live = smoothstep(0.607, 0.69, t) * (1.0 - smoothstep(0.72, 0.8, t))
+            if live <= 0.0 {
+                return vec2(9.0, 9.0)
+            }
+            let ax = normalize(vec2(d.x, 0.0 - 0.35 - abs(d.y)))
+            let nx = vec2(0.0 - ax.y, ax.x)
+            let age = t - 0.607
+            let mut dl = 9.0
+            let mut dc = 9.0
+            for i in 0..2 {
+                let fi = float(i)
+                let p0 = mix(vec2(0.36, 0.0 - 0.17), vec2(0.0 - 0.1, 0.27), fi) * vec2(min(asp / 1.7778, 1.0), 1.0)
+                let h = p0 + ax * (age * (4.0 + 0.4 * fi) - age * age * (6.0 + fi)) + vec2(0.0, 0.0 - 0.3 * age)
+                let r = sz * (0.088 - 0.014 * fi) * live
+                let L = r * 4.2
+                let fl = sin(t * 38.0 + fi * 2.0)
+                let side = 1.0 - 2.0 * fi
+                let p1 = h - ax * L * 0.35 + nx * side * L * (0.06 + 0.03 * fl)
+                let p2 = h - ax * L * 0.7 + nx * side * L * (0.32 + 0.05 * fl)
+                let p3 = h - ax * L * 0.95 + nx * side * L * (0.22 - 0.06 * fl)
+                let p4 = h - ax * L * 0.95 - nx * side * L * 0.02
+                let body = self.smin(self.smin(self.taper(p, h, p1, r, r * 0.8), self.taper(p, p1, p2, r * 0.8, r * 0.45), r * 0.3), self.smin(self.taper(p, p2, p3, r * 0.45, r * 0.22), self.taper(p, p3, p4, r * 0.22, r * 0.06), r * 0.2), r * 0.3)
+                let core = self.smin(self.taper(p, h - ax * r * 0.15, p1, r * 0.5, r * 0.38), self.taper(p, p1, p2, r * 0.38, r * 0.12), r * 0.2)
+                dl = min(dl, body)
+                dc = min(dc, core)
+            }
+            return vec2(dl, dc)
+        }
+        smin: fn(a: float, b: float, k: float) -> float {
+            let hh = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0)
+            return mix(b, a, hh) - k * hh * (1.0 - hh)
+        }
+        taper: fn(q: vec2, a: vec2, b: vec2, ra: float, rb: float) -> float {
+            let ba = b - a
+            let hh = clamp(dot(q - a, ba) / max(dot(ba, ba), 0.000001), 0.0, 1.0)
+            return length(q - a - ba * hh) - mix(ra, rb, hh)
+        }
+        // The fire with GAS, INK and GLOW, worked out from scratch (only
+        // between the ends).
+        fire_dialled: fn(uv: vec2, t: float) -> vec4 {
+            let kasp = self.aspect()
+            let kp = vec2((uv.x - 0.5) * kasp, uv.y - 0.5)
+            let kpx = max(abs(dFdy(uv.y)), 0.00001)
+            let ksz = mix(0.6, 1.5, clamp(self.user.x, 0.0, 1.0))
+            let kchurn = mix(0.15, 0.6, clamp(self.user.z, 0.0, 1.0))
+            let kk = floor(clamp(self.user.y, 0.0, 1.0) * 2.0 + 0.5)
+            let kd = vec2(1.0 - 2.0 * step(0.5, kk), 0.0) * (1.0 - step(1.5, kk)) + vec2(0.0, -1.0) * step(1.5, kk)
+            let kalong = dot(kp, kd)
+            let kacross = dot(kp, vec2(0.0 - kd.y, kd.x))
+            let kha = 0.5 * (abs(kd.x) * kasp + abs(kd.y))
+            let kfront = mix(0.0 - kha - 0.45, kha + 0.6, smoothstep(0.0, 0.2, t))
+            let klob = 0.2 * snoise2(vec2(kacross * 1.3 / ksz, t * 2.0 + 1.7)) + 0.05 * snoise2(vec2(kacross * 2.9 / ksz, t * 3.0 + 4.1))
+            let kdF = kalong - kfront + klob * ksz
+            let krise = t * 0.25 + 0.55 * smoothstep(0.35, 1.0, t)
+            let kwp = self.wind(kp, kd, t)
+            let km = self.field(kwp / ksz + vec2(t * 0.12, krise), t, kchurn)
+            let kg = max(length(vec2(dFdx(km), dFdy(km))) / kpx, 0.05)
+            let ks = smoothstep(0.29, 0.95, t)
+            let kth = 0.0 - 1.0 + 1.78 * (1.0 - pow(1.0 - ks, 1.8)) + 0.5 * smoothstep(0.8, 1.0, ks)
+            let kgone = 1.3 * pow(smoothstep(0.607, 0.75, t), 1.8)
+            let kdm = (kth - km + kgone) / kg
+            let klk = self.licks(kp, kd, t, ksz, kasp)
+            let kdfire = min(max(kdF, kdm), klk.x)
+            let kcy = mix(0.0 - 0.3, 0.06, smoothstep(0.08, 0.3, t))
+            let kdy = min(max(max((kcy - km) / kg, kdm + 0.036 * ksz), kdF + (0.085 + 0.03 * snoise2(vec2(kacross * 2.0, 7.0))) * ksz), klk.y)
+            let kaa = kpx * 0.8
+            let kin = clamp(0.5 - kdfire / kaa, 0.0, 1.0)
+            let kyel = clamp(0.5 - kdy / kaa, 0.0, 1.0)
+            let kfade = sin(3.14159265 * t)
+            let kgas = self.user_b.x * kfade
+            let kca = self.col_a.xyz.mix(vec3(0.45, 0.2, 1.0), kgas)
+            let kcb = self.col_b.xyz.mix(vec3(0.55, 0.95, 1.0), kgas)
+            let kglow = self.user_b.z * kfade * exp(0.0 - max(kdfire, 0.0) / 0.07) * 0.8
+            let kbase = self.deck_a(uv).xyz.mix(self.deck_b(uv).xyz, step(0.25, t)) + kca * kglow
+            let kw = 0.009 * self.user_b.y * kfade
+            let kink = clamp(0.5 - (abs(kdfire - kw) - kw) / kaa, 0.0, 1.0) * step(0.0005, kw)
+            return vec4(kbase.mix(vec3(0.16, 0.04, 0.03), kink).mix(kca.mix(kcb, kyel), kin), 1.0)
+        }
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            // GAS, INK and GLOW: the fire worked out again from terms of its
+            // own (fire_dialled), only while one of them is off its rest and
+            // the fader is between the ends, so the stock fire below stands
+            // as it is and both end frames are the stock's. One test per
+            // dial: a single test on their sum moved the stock on this driver.
+            if self.user_b.x * t * (1.0 - t) > 0.0 {
+                return self.fire_dialled(uv, t)
+            }
+            if self.user_b.y * t * (1.0 - t) > 0.0 {
+                return self.fire_dialled(uv, t)
+            }
+            if self.user_b.z * t * (1.0 - t) > 0.0 {
+                return self.fire_dialled(uv, t)
+            }
+            let asp = self.aspect()
+            let p = vec2((uv.x - 0.5) * asp, uv.y - 0.5)
+            let px = max(abs(dFdy(uv.y)), 0.00001)
+            let sz = mix(0.6, 1.5, clamp(self.user.x, 0.0, 1.0))
+            let churn = mix(0.15, 0.6, clamp(self.user.z, 0.0, 1.0))
+            // THE FRONT: a lobed edge rolling across along `d`.
+            // From the left, the right or the bottom: fire never pours down.
+            let k = floor(clamp(self.user.y, 0.0, 1.0) * 2.0 + 0.5)
+            let d = vec2(1.0 - 2.0 * step(0.5, k), 0.0) * (1.0 - step(1.5, k)) + vec2(0.0, -1.0) * step(1.5, k)
+            let along = dot(p, d)
+            let across = dot(p, vec2(0.0 - d.y, d.x))
+            let ha = 0.5 * (abs(d.x) * asp + abs(d.y))
+            let front = mix(0.0 - ha - 0.45, ha + 0.6, smoothstep(0.0, 0.2, t))
+            let lob = 0.2 * snoise2(vec2(across * 1.3 / sz, t * 2.0 + 1.7)) + 0.05 * snoise2(vec2(across * 2.9 / sz, t * 3.0 + 4.1))
+            let dF = along - front + lob * sz
+            // THE FIELD, drifting up (y runs down the screen) and churning.
+            let rise = t * 0.25 + 0.55 * smoothstep(0.35, 1.0, t)
+            let wp = self.wind(p, d, t)
+            let m = self.field(wp / sz + vec2(t * 0.12, rise), t, churn)
+            let g = max(length(vec2(dFdx(m), dFdy(m))) / px, 0.05)
+            // The level climbs fast while the holes open, then slowly, so
+            // the last pieces linger.
+            let s = smoothstep(0.29, 0.95, t)
+            let th = 0.0 - 1.0 + 1.78 * (1.0 - pow(1.0 - s, 1.8)) + 0.5 * smoothstep(0.8, 1.0, s)
+            // late, the field's last streamers burn away quickly and the
+            // last of the fire is two separate licks
+            let gone = 1.3 * pow(smoothstep(0.607, 0.75, t), 1.8)
+            let dm = (th - m + gone) / g
+            let lk = self.licks(p, d, t, sz, asp)
+            let dfire = min(max(dF, dm), lk.x)
+            // The yellow: above the marbling level (lower while the flood
+            // rolls in, so it starts mostly yellow), a rim in from the
+            // holes' edge and a broader one in from the front.
+            let cy = mix(0.0 - 0.3, 0.06, smoothstep(0.08, 0.3, t))
+            let rim = 0.036 * sz
+            let rimf = (0.085 + 0.03 * snoise2(vec2(across * 2.0, 7.0))) * sz
+            let dy = min(max(max((cy - m) / g, dm + rim), dF + rimf), lk.y)
+            let aa = px * 0.8
+            let inside = clamp(0.5 - dfire / aa, 0.0, 1.0)
+            let yellow = clamp(0.5 - dy / aa, 0.0, 1.0)
+            // Deck A until the fire has covered it all, deck B after.
+            let base = self.deck_a(uv).xyz.mix(self.deck_b(uv).xyz, step(0.25, t))
+            let fire = self.col_a.xyz.mix(self.col_b.xyz, yellow)
+            return vec4(base.mix(fire, inside), 1.0)
+        }
+    }
+}

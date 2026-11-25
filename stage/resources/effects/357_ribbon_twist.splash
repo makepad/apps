@@ -1,0 +1,26 @@
+// SWITCHBACK — three ribbons of type laid out like switchback roads:
+// long straight runs joined by tight U-turns, each ribbon standing on its
+// edge, stepped one above and behind the other like a flight of steps. The
+// console's TEXT crawls along every ribbon a step per beat, round the
+// turns and back, always reading the right way round from where the
+// camera stands; the ribbons lean in and out as a slow wave runs along
+// them, and their faces are cut into slats that step through a colour
+// gradient. Where a run shows its back, the back is plain ink.
+//
+// Drawn by the kinetic kit `357_ribbon_twist` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "Switchback"
+    engine: "kinetic"
+    kit: "357_ribbon_twist"
+    category: "generative"
+    seed: 24
+    text_source: "input"
+    text: "SWITCHBACK"
+    case: "upper"
+    color_bg: #x0e1116
+    color_a: #x2fd39a
+    color_b: #x6f55ff
+    color_c: #xfbf8f1
+}

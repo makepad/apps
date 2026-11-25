@@ -1,0 +1,77 @@
+// VIDEO TORUS 3D — the clip wrapped right around a fat revolving ring: u
+// runs around the major circle, v around the tube, so the picture bends
+// through real perspective as the ring leans and turns. A hot highlight
+// ring chases around the torus once per beat. Pattern taught here: the
+// torus surface uv as a video map, and a beat-phase sweep along uv.x.
+// Dials: THICK thins (left) or fattens the tube; SPIN speeds the
+// revolution; WAVE runs ripples over the surface; PUMP pushes the
+// picture's bright parts out of the ring; CHASE adds chasers, one to nine
+// round the ring; LEAN tips the axis the ring turns on one way (left) or
+// the other; EDGE lights the seam where the picture wraps.
+{
+    name: "Video Torus 3D"
+    engine: "videomesh"
+    // The cycle: the ring's revolution, one full turn.
+    loop_secs: 15.70796
+    category: "transform"
+    shape: "torus"
+    seed: 6
+
+    detail: 40
+    size: 3.6
+    fly: 0.7
+    relief: "0.2 * p1"
+
+    beat_pulse: 0.45
+    input0: "test"
+
+    dials: [
+        {name: "THICK", bind: "p4", default: 0.5},
+        {name: "SPIN", bind: "p0", default: 0.0},
+        {name: "WAVE", bind: "p5", default: 0.0},
+        {name: "PUMP", bind: "p1", default: 0.0},
+        {name: "CHASE", bind: "p6", default: 0.0},
+        {name: "LEAN", bind: "p7", default: 0.5},
+        {name: "EDGE", bind: "p2", default: 0.3}
+    ]
+
+    color_bg: #x060512
+    color_a: #x40e8c0
+    color_b: #xe84f9a
+    color_c: #xe6fff6
+
+    fog: 0.015
+
+    post: [
+        Glow{gate: 1 threshold: 0.7 strength: 0.2 radius: 0.5}
+    ]
+
+    // THE LOOK LIVES HERE — the wrapped texel plus the beat chaser:
+    // sweep = distance (around the ring) from the beat-phase point.
+    shader: draw.DrawVjFxVideomesh {
+        fx_axis: fn(id: float, hash: float) -> vec3 {
+            return vec3(0.3 + (self.user_b.w - 0.5) * 2.4, 1.0, 0.15)
+        }
+        fx_place: fn(id: float, hash: float, t: float) -> vec4 {
+            return vec4(0.0, 0.0, 0.0, self.cycle.y * 0.4 * (1.0 + clamp(self.user.x, 0.0, 4.0)))
+        }
+        // THICK scales the tube about its core circle; WAVE ripples the
+        // surface along its normal, on the cycle (whole turns per lap).
+        fx_warp: fn(pos: vec3, normal: vec3, uv: vec2, t: float) -> vec3 {
+            let core = vec3(pos.x, 0.0, pos.z) * (self.shape.z * 0.55 / max(length(vec2(pos.x, pos.z)), 0.0001))
+            let c = self.cycle.y
+            let rip = sin(pos.x * 3.0 + c * 2.0) * sin(pos.z * 3.0 - c * 1.6) * sin(pos.y * 4.0 + c * 0.8)
+            return pos + (pos - core) * ((self.user_b.x - 0.5) * 1.6)
+                + normal * (rip * self.user_b.y * 0.45)
+        }
+        fx_color: fn(t: float, attr: vec4, content: vec4, cmix: float) -> vec4 {
+            // CHASE: one chaser at rest, up to nine round the ring.
+            let d = abs(fract(self.v_uv.x * (1.0 + floor(self.user_b.z * 8.0)) - self.time_beat.z + 0.5) - 0.5) * 2.0
+            let chase = 1.0 - smoothstep(0.0, 0.16, d)
+            let lit = content.xyz * t
+            let hot = self.col_a.xyz * chase
+                * (0.5 + self.time_beat.w * 1.2 + clamp(self.user.z, 0.0, 4.0))
+            return vec4((lit + hot) * self.fog.y, 1.0)
+        }
+    }
+}

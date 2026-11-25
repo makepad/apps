@@ -1,0 +1,130 @@
+// Ported from https://github.com/gl-transitions/gl-transitions (transitions/GlitchDisplace.glsl) by Matt DesLauriers, MIT licence.
+// Original notice, kept as written: "Author: Matt DesLauriers",
+// "License: MIT".
+//
+// GLITCH DISPLACE — each deck tears the other apart by its own colours:
+// deck A's pixels push the lookup into deck B around and deck B's push
+// the lookup into deck A, so on the way through the frame is a grey,
+// doubled, displaced ghost of both pictures (brightened, as the original
+// does) that snaps from A to B on a steep exponential ease. The
+// original has no parameters; these dials are the port's own.
+//
+// DISPLACE is how far each deck's colours push the other's lookup: 0
+// not at all (a grey ghost over a straight crossfade), the resting
+// middle the original's, 1 twice as far. LEAN moves the snap: 0 deck A
+// holds late, the resting middle the original's half-way snap, 1 deck
+// B arrives early. COLOUR keeps the ghost's colour instead of the
+// original's grey (0 = grey). BRIGHT is the ghost's brightness, 0.5 to
+// 3.5 times its luma across the knob, resting on the original's 2.
+// SPLIT pulls the red and blue of the displaced deck B apart sideways
+// (0 = no split). Everything still lands clean on each deck at the ends.
+//
+// Port notes (the same in every gl-transitions port): GL's uv runs
+// bottom-up and ours top-down, so the hook works on a flipped y and the
+// gl_from / gl_to helpers flip it back when they sample; `progress` is
+// the fader `t`; the from/to textures are deck A and B. The original's
+// `displace` also computed three Voronoi fields it never used; they are
+// left out (they did not change a pixel).
+//
+// The gl-transitions licence, which this port carries with it:
+//
+//   MIT License
+//
+//   Copyright (c) 2017-present gl-transitions contributors
+//
+//   Permission is hereby granted, free of charge, to any person obtaining
+//   a copy of this software and associated documentation files (the
+//   "Software"), to deal in the Software without restriction, including
+//   without limitation the rights to use, copy, modify, merge, publish,
+//   distribute, sublicense, and/or sell copies of the Software, and to
+//   permit persons to whom the Software is furnished to do so, subject to
+//   the following conditions:
+//
+//   The above copyright notice and this permission notice shall be
+//   included in all copies or substantial portions of the Software.
+//
+//   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+//   EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+//   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+//   NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+//   LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+//   OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+//   WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+{
+    name: "Glitch Displace"
+    engine: "transition"
+    dials: [
+        {name: "DISPLACE", bind: "p0", default: 0.5},
+        {name: "LEAN", bind: "p1", default: 0.5},
+        {name: "COLOUR", bind: "p2", default: 0.0},
+        {name: "BRIGHT", bind: "p4", default: 0.5},
+        {name: "SPLIT", bind: "p5", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        // The texel-driven offset: the colour pushes the lookup.
+        displace: fn(tex: vec4, co: vec2, dot_depth: float, tex_depth: float, strength: float) -> vec2 {
+            let dx = (tex.x * dot_depth + 1.0 - tex.x * tex_depth - 1.0 + tex_depth * dot_depth) * strength
+            let dy = (tex.y * dot_depth + 1.0 - tex.y * tex_depth - 1.0 + tex_depth * dot_depth) * strength
+            return co + vec2(dx, dy)
+        }
+        ease1: fn(t: float) -> float {
+            if t <= 0.0 {
+                return 0.0
+            }
+            if t >= 1.0 {
+                return 1.0
+            }
+            if t < 0.5 {
+                return 0.5 * pow(2.0, 20.0 * t - 10.0)
+            }
+            return 1.0 - 0.5 * pow(2.0, 10.0 - t * 20.0)
+        }
+        ease2: fn(t: float) -> float {
+            if t >= 1.0 {
+                return 1.0
+            }
+            return 1.0 - pow(2.0, 0.0 - 10.0 * t)
+        }
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            let p = vec2(uv.x, 1.0 - uv.y)
+            let c1 = self.deck_a(uv)
+            let c2 = self.deck_b(uv)
+            let disp = self.displace(c1, p, 0.33, 0.7, 1.0 - self.ease1(t))
+            let disp2 = self.displace(c2, p, 0.33, 0.5, self.ease2(t))
+            let d1 = self.gl_to(disp)
+            let d2 = self.gl_from(disp2)
+            let val = self.ease1(t)
+            let lo = min(d2, d1)
+            let g = dot(lo.xyz, vec3(0.299, 0.587, 0.114)) * 2.0
+            let grey = vec4(g, g, g, 2.0)
+            let a = c1.mix(grey, smoothstep(0.0, 0.5, t))
+            let b = c2.mix(d1, smoothstep(1.0, 0.5, t))
+            // DISPLACE, LEAN, COLOUR, BRIGHT and SPLIT: the glitch worked
+            // out again from terms of its own, only while one of them is
+            // off its rest and the fader is between the ends, so the stock
+            // glitch above stands as it is and both end frames are the
+            // stock's. (Here after the stock terms: at the top of the hook
+            // the branch moved the stock on this driver.)
+            if (abs(self.user.x - 0.5) + abs(self.user.y - 0.5) + self.user.z + abs(self.user_b.x - 0.5) + self.user_b.y) * t * (1.0 - t) > 0.0 {
+                let gp = vec2(uv.x, 1.0 - uv.y)
+                let gc1 = self.deck_a(uv)
+                let gc2 = self.deck_b(uv)
+                let gt = pow(t, pow(3.0, 1.0 - 2.0 * self.user.y))
+                let gk = 2.0 * self.user.x
+                let gd = self.displace(gc1, gp, 0.33, 0.7, (1.0 - self.ease1(gt)) * gk)
+                let gd2 = self.displace(gc2, gp, 0.33, 0.5, self.ease2(gt) * gk)
+                let gs = vec2(self.user_b.y * 0.04, 0.0)
+                let g1 = vec4(self.gl_to(gd + gs).x, self.gl_to(gd).y, self.gl_to(gd - gs).z, 1.0)
+                let g2 = self.gl_from(gd2)
+                let glo = min(g2, g1)
+                let gb = mix(0.5, 3.5, self.user_b.x)
+                let gg = dot(glo.xyz, vec3(0.299, 0.587, 0.114))
+                let ghost = mix(vec3(gg, gg, gg), glo.xyz, self.user.z) * gb
+                let ga = gc1.mix(vec4(ghost.x, ghost.y, ghost.z, 1.0), smoothstep(0.0, 0.5, gt))
+                let gbb = gc2.mix(g1, smoothstep(1.0, 0.5, gt))
+                return ga.mix(gbb, self.ease1(gt))
+            }
+            return a.mix(b, val)
+        }
+    }
+}

@@ -1,0 +1,136 @@
+// FACET SLAM — deep, chamfered slabs of type punched from a hashed point
+// once a bar: a shock runs out from it, each letter slamming outward and
+// toward the camera with an expo ease (the nearer, the harder, later the
+// further away), yawing away from the blast and some whipping round a full
+// turn, then easing back home before the bar ends. The caps are near
+// white; the deep side walls are cut into facets, each a swatch of the
+// five-colour palette that steps every bar, darkening into the depth.
+// Dials: SLAM (how far), WHIP (the yaw and turns), LAG (how far the shock
+// lags across the line), FACETS (how many facets the walls are cut into),
+// SHOCK (how bright the shock ring runs), TUMBLE (how far the letters roll
+// away from the blast), STAGE (how bright the stage light behind the
+// word), BEAT (how hard the beat drives it: 0 no slam, each letter stepping
+// out and back once a bar at its own time with a soft ease, no shock ring,
+// flash or bump, the facets fading from swatch to swatch; 1 the full slam;
+// a light touch by default).
+fn ease_io(x) {
+    if x < 0.5 { 0.5 * pow(2.0, 20.0 * x - 10.0) } else { 1.0 - 0.5 * pow(2.0, 10.0 - 20.0 * x) }
+}
+fn origin() {
+    let b = floor(wrap(beat * 0.25, 4096.0))
+    let half = max(width * 0.5, 0.5)
+    vec3((fract(b * 0.382 + 0.1) * 2.0 - 1.0) * half * 0.8, (hash1(b * 1.7) - 0.5) * size, 0.0)
+}
+Kinetic{
+    name: "Facet Slam"
+    text: "FULL SEND"  case: @upper  font: @bold
+    size: 1.0  depth: 1.1  bevel: 0.06  bevel_type: @chamfer
+    camera: {dist: 8.6 height: 0.8 fov: 40}
+    colors: {bg: #x0c0918 a: #xff3d6e b: #x2fd4ff c: #xffd23a}
+    dials: {slam: 0.5 whip: 0.5 lag: 0.5 facets: 0.5 shock: 0.5 tumble: 0.5 stage: 0.5 beat_amt: 0.25}
+    post: [Glow{threshold: 1.15 strength: 0.45}]
+    glyph: fn(g, o) {
+        let half = max(width * 0.5, 0.5)
+        let org = origin()
+        let rest = vec3(g.rest.x, g.rest.y, 0.0)
+        // The stage: out over one beat after the shock reaches this letter,
+        // home again 0.6 beats later.
+        let dist = length(rest - org)
+        let dly = min(clamp(dist / (half * 1.4), 0.0, 1.0) * 0.8 * knob(lag), 1.35)
+        let bt = fract(beat * 0.25) * 4.0 - dly
+        let slam_e = ease_io(clamp(bt, 0.0, 1.0)) * (1.0 - ease_io(clamp(bt - 1.6, 0.0, 1.0)))
+        // BEAT under 1 trades the slam for steps spread off the beat: each
+        // letter goes out and back once a bar at its own time (a golden-ratio
+        // spread through the bar) over 1.2 beats with a soft ease, so only a
+        // few are out at any moment and the line reads; all are home at the
+        // bar line, so the new blast point never jumps.
+        let st = fract(g.index * 0.618034 + 0.31) * 2.8
+        let br = sin(PI * clamp((fract(beat * 0.25) * 4.0 - st) / 1.2, 0.0, 1.0))
+        let e = slam_e * beat_amt + br * br * (1.0 - beat_amt)
+        // The target: pushed out of the blast and toward the camera.
+        let d = rest - org
+        let dir = d / max(dist, 0.3)
+        let near = 1.0 - ease_io(clamp(dist / (half * 1.6), 0.0, 1.0))
+        let push = size * (0.25 + 0.9 * near) * knob(slam) * (0.85 + 0.4 * max(bass, band(0.1)))
+        o.pos = o.pos + vec3(dir.x * push * 0.7, dir.y * push * 0.5 + size * 0.2 * near, push * 0.6) * e
+        o.scale = vec3(1.0 + pulse * beat_amt * 0.03)
+        // Yaw away from the blast; some letters whip a whole turn or two.
+        let b = floor(wrap(beat * 0.25, 4096.0))
+        let h = hash1(g.index * 3.7 + b * 1.13)
+        let sp = knob(whip)
+        let turns = floor(clamp(h * 3.2 - 1.2, 0.0, 2.0)) * step(0.3, sp)
+        let yaw = sign(g.rest.x - org.x + 0.0001) * 0.6 * sp + turns * TAU
+        o.rot = qvec(vec3(0.0, yaw * e, atan2(dir.y, dir.x) * (0.3 * (tumble * tumble * 4.0)) * near * e))
+        o.attr = vec4(b, 0.0, 0.0, 0.0)
+    }
+    // The world normal back in the letter's own frame (the inverse turn).
+    unturn: fn(q: vec4, v: vec3) -> vec3 {
+        let u = vec3(0.0 - q.x, 0.0 - q.y, 0.0 - q.z)
+        let t = vec3(u.y * v.z - u.z * v.y, u.z * v.x - u.x * v.z, u.x * v.y - u.y * v.x) * 2.0
+        return v + t * q.w + vec3(u.y * t.z - u.z * t.y, u.z * t.x - u.x * t.z, u.x * t.y - u.y * t.x)
+    }
+    swatch: fn(k: float) -> vec3 {
+        let j = modf(max(k, 0.0), 5.0)
+        if j > 3.5 { return vec3(0.3, 1.0, 0.55) }
+        if j > 2.5 { return vec3(0.55, 0.32, 1.0) }
+        if j > 1.5 { return self.col_c.xyz }
+        if j > 0.5 { return self.col_b.xyz }
+        return self.col_a.xyz
+    }
+    look: fn() -> vec4 {
+        let n = self.n()
+        let vd = self.vd()
+        let l = normalize(vec3(0.4, 0.7, 0.6))
+        let key = max(dot(n, l), 0.0)
+        let fill = max(dot(n, normalize(vec3(-0.6, -0.2, 0.5))), 0.0)
+        let rim = pow(1.0 - clamp(abs(dot(n, vd)), 0.0, 1.0), 3.0)
+        let spec = pow(max(dot(n, normalize(vd + l)), 0.0), 40.0)
+        let fres = pow(1.0 - clamp(abs(dot(n, vd)), 0.0, 1.0), 2.0)
+        // The facet: the wall's own normal direction round the letter.
+        let ln = self.unturn(self.rot, n)
+        let seg = floor((atan2(ln.y, ln.x) / 6.2831853 + 0.5) * floor(14.0 * knob(self.facets())) + 0.5)
+        let ba = self.beat_amt()
+        let sk = floor(self.hash1(seg * 1.37 + self.info.w * 7.1) * 5.0) + self.attr.x
+        let sw_now = self.swatch(sk)
+        // BEAT under 1 spreads the bar's swatch step over the start of the
+        // bar (the whole bar at 0: a slow fade from the last bar's swatch).
+        let span = (1.0 - ba) * 4.0
+        let was = clamp((span - fract(self.beat * 0.25) * 4.0) / max(span, 0.0001), 0.0, 1.0)
+        let sw = sw_now + (self.swatch(sk + 4.0) - sw_now) * was
+        // Caps: warm paper white, a cool fill from below, the bar's swatch
+        // bleeding in at the edges as the letter flies.
+        let fly = clamp(abs(self.wpos.z) * 0.8, 0.0, 1.0)
+        let capc = vec3(1.0, 0.97, 0.92).mix(vec3(0.86, 0.92, 1.0), 0.5 - 0.5 * n.y)
+        let mut base = capc * (0.6 + 0.4 * key + 0.15 * fill) + sw * fres * 0.6 * (0.4 + fly)
+        if self.face > 0.5 {
+            let run = clamp(0.5 - self.lpos.z / 1.1, 0.0, 1.0)
+            base = sw * (0.3 + 0.8 * key + 0.25 * fill) * (1.0 - 0.45 * run)
+        }
+        if self.face > 2.5 { base = vec3(0.1, 0.09, 0.14) + sw * 0.35 * (0.4 + key) }
+        let lit = base + vec3(1.0, 1.0, 1.0) * spec * 0.7 + sw * rim * 0.3
+        return vec4(lit * (1.0 + self.pulse * ba * 0.15), 1.0)
+    }
+    // The shock: a ring running out of the bar's blast point over the
+    // text plane, and a soft stage light behind the word.
+    backdrop: fn() -> vec4 {
+        let uv = self.pos
+        let p = self.text_plane()
+        let half = max(self.k_misc.z * 0.5, 0.5)
+        let bi = floor(modf(self.beat * 0.25, 4096.0))
+        let org = vec2((fract(bi * 0.382 + 0.1) * 2.0 - 1.0) * half * 0.8, self.hash1(bi * 1.7) - 0.5)
+        let bt = fract(self.beat * 0.25) * 4.0
+        let r = length(p - org)
+        let front = bt * half * 2.2
+        let px = 1.0 / max(self.fwidth(p.y), 0.000001)
+        let dr = (r - front) * px
+        let ring = (exp(0.0 - dr * dr * 0.003) + 0.25 * exp(0.0 - max(0.0 - dr, 0.0) * 0.02) * step(dr, 0.0)) * exp(0.0 - bt * 1.4) * (0.7 + 0.8 * self.audio_hit.x) * (self.shock() * 2.0)
+        let core = exp(0.0 - r * r * 1.5) * exp(0.0 - bt * 5.0)
+        let sw = self.swatch(bi)
+        let glow = exp(0.0 - pow(length((uv - vec2(0.5, 0.5)) * vec2(1.6, 2.6)), 2.0)) * (self.stage() * self.stage() * 4.0)
+        let mut rgb = self.col_bg.xyz * (0.7 + 0.8 * glow) + self.col_b.xyz * glow * 0.05
+        // The ring and the flash are the beat's: gone at BEAT 0.
+        let ba = self.beat_amt()
+        rgb = rgb + sw * ring * 0.55 * ba + vec3(1.0, 0.95, 0.9) * core * 0.6 * ba
+        return vec4(rgb, 1.0)
+    }
+}

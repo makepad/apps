@@ -1,0 +1,14 @@
+[package]
+name = "makepad-kinetic-kits"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "The kinetic type kits (engine/resources/kits/kinetic/*.splash) compiled in by name, for every host of makepad-kinetic-type-live: Motion, the VJ, Sandbox"
+
+[lib]
+name = "makepad_kinetic_kits"
+
+# Files this crate reads outside its directory, for the app slices.
+[package.metadata.commercial]
+include = ["../resources/kits/kinetic"]

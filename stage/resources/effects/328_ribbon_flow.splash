@@ -1,0 +1,26 @@
+// HORIZON ROWS — the console's TEXT set in rows that shrink toward the
+// middle of the frame from both edges, each row smaller than the one
+// before it and carrying more copies of the line, so the whole frame reads
+// as two planes of type falling away to a horizon at the centre line. Big
+// rows scroll fast and small rows slowly, so the block has parallax; the
+// top half runs left, the bottom half right; and the rate at which the
+// rows shrink BREATHES over four bars, so rows are born at the horizon
+// and swell toward the edges, then sink back.
+//
+// Drawn by the kinetic kit `328_ribbon_flow` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "Horizon Rows"
+    engine: "kinetic"
+    kit: "328_ribbon_flow"
+    category: "generative"
+    seed: 73
+    text_source: "input"
+    text: "FAR AND NEAR"
+    case: "upper"
+    color_bg: #x0d0b14
+    color_a: #xfff3dc
+    color_b: #x2a2440
+    color_c: #xff5e3a
+}

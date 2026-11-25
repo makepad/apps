@@ -1,0 +1,56 @@
+// LORENZ STORM — glowing ribbons trace the two-winged Lorenz attractor butterfly.
+// Dials: PUMP scales the beat pulse, TRAIL lengthens the feedback smear, GLOW lifts the bloom strength,
+// RIBBONS sets how many ribbons fly (12..68), LENGTH shortens or lengthens each ribbon's tail,
+// WIDTH thins or fattens the ribbons, RUSH slows or speeds the flight round the wings,
+// ZOOM brings the butterfly closer or pushes it away.
+// Reacts to bass and the kick.
+
+// Pattern: the `field:` key swaps the ribbon engine's velocity field; here it runs the real Lorenz ODEs.
+{
+    name: "Lorenz Storm"
+    engine: "ribbons"
+    category: "generative"
+    seed: 28
+    field: "lorenz"
+
+    ribbons: "floor(40.5 + 56.0*(p4 - 0.5))"
+    trail: "floor(90.5 + 120.0*(p5 - 0.5))"
+    width: "0.09 * (0.25 + 1.5*p6)"
+    flow_speed: "2.4 * (0.25 + 1.5*p7)"
+    bound: 6.0
+
+    beat_pulse: "(0.2 + 0.6 * bassn + 0.4 * kick) * (0.2 + 1.6*p0)"
+    dials: [
+        {name: "PUMP", bind: "p0", default: 0.5},
+        {name: "TRAIL", bind: "p1", default: 0.5},
+        {name: "GLOW", bind: "p2", default: 0.5},
+        {name: "RIBBONS", bind: "p4", default: 0.5},
+        {name: "LENGTH", bind: "p5", default: 0.5},
+        {name: "WIDTH", bind: "p6", default: 0.5},
+        {name: "RUSH", bind: "p7", default: 0.5},
+        {name: "ZOOM", bind: "p8", default: 0.5}
+    ]
+
+    color_bg: #x080410
+    color_a: #xffaa44
+    color_b: #xff4488
+    color_c: #xffffff
+
+    cam_dist: "12.0 + 10.0*(p8 - 0.5)"
+    cam_orbit: 0.10
+    fog: 0.02
+
+    post: [
+        Feedback{amount: "min(0.75 + (p1-0.5)*0.44, 0.97)" zoom: 1.002 rotate: 0.0 dim: 0.93}
+        Glow{gate: 1 threshold: 0.4 strength: "0.25 * (1.4 * (0.25 + 1.5*p2))" radius: 0.75}
+    ]
+
+    // Inputs: t = trail age 0..1, attr = (ribbon, age, hue, side).
+    shader: draw.DrawVjFxRibbon {
+        fx_color: fn(t: float, attr: vec4, normal: vec3, wpos: vec3) -> vec4 {
+            let hue = attr.z
+            let base = self.col_a.mix(self.col_b, hue).mix(self.col_c, self.time_beat.w * 0.5)
+            return base
+        }
+    }
+}

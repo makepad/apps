@@ -1,0 +1,376 @@
+// HALO DIRECTOR — a call-and-response title director: every scene (two
+// beats by default) cuts to one of four stagings of the line, each easing
+// in on one scene and out on the next with its own curve: a HALO (three
+// copies wound round a ring, swinging up from a steep tilt), a single
+// FLIP-IN letter by letter, a PAIR sliding in from above and below,
+// turning in, or a STACK of three rows sliding past each other; at the
+// cut each staging is still part way in (a tilted ring, letters tipped
+// back, the pair part turned), never gone. Now and then a scene SWAPS:
+// the plate turns paper-bright and the ink goes dark. (The VJ deck steps
+// through lines of its text itself; a kit shows the text it is given.)
+// Upgraded: pearl letters (key, fill, highlight, a violet rim on the
+// sides), a violet bloom behind the line that swells on the kick, a
+// vignette, and a top-lit plate on the swap.
+// Where the line does not fit the frame's width (a square or tall frame)
+// each staging lays it out wrapped as well, in short rows (the halo's rows
+// on rings inside one another, the pair's and the stack's copies stacked
+// as blocks of two rows), and the vertex stage keeps whichever layout,
+// fitted to the frame, sets the letters bigger; a wide frame keeps the one
+// line as it was.
+// Dials: SCENE (scene length: 4, 2 or 1 beats), SWAP (how often the plate
+// flips), FILL (how wide the line fills the frame; past its width the line
+// wraps or shrinks to fit), ROLL (turns every staging about the middle of
+// the frame, either way), SPREAD (how far the staging spreads from the
+// middle, the letters keeping their size: tight, 0.7 times, to wide, 1.3
+// times), ITALIC (leans every letter back or forward), AURA (the violet
+// bloom behind the line, none to four times), BEAT (how hard the beat
+// drives the director: 1 the cuts on the beat, each staging easing in and
+// out on its own curve, the plate swapping and the bloom swelling on the
+// kick; below it each cut comes a scattered share of half a scene late,
+// off the beat, the stagings ease in and out softly, rippling along the
+// line so it is never empty, and the halo turns steadily; the swap and the
+// swell fade with it, none at 0; a light touch by default).
+fn scene_len(q) {
+    if clamp(q, 0.0, 1.0) < 0.34 { 4.0 } elif clamp(q, 0.0, 1.0) > 0.66 { 1.0 } else { 2.0 }
+}
+// How late staging k (an in scene and an out) starts, in scenes: a
+// scattered share of half a scene times 1 - BEAT (none at full BEAT).
+fn stage_late(k, free) { fract(wrap(k + 61.0, 61.0) * 0.618034 + 0.2) * 0.5 * free }
+// (scene no. mod 61, kind 0..3, in (0) or out (1), progress 0..1) at beat
+// b: a staging every two scenes, each starting stage_late after its
+// place, its two scenes splitting the time to the next.
+fn scene_of(b, scene, ba) {
+    let len = scene_len(scene)
+    let free = 1.0 - ba
+    let u = b / len
+    let k0 = floor(u * 0.5)
+    let held = 1.0 - step(stage_late(k0, free), u - k0 * 2.0)
+    let k = k0 - held
+    let a0 = k * 2.0 + stage_late(k, free)
+    let a1 = k * 2.0 + 2.0 + stage_late(k + 1.0, free)
+    let tau = (u - a0) / (a1 - a0) * 2.0
+    let z = floor(tau)
+    let kind = floor(hash1(wrap(k, 61.0) * 1.93 + 0.41) * 3.999)
+    vec4(wrap(k * 2.0 + z, 61.0), kind, z, tau - z)
+}
+fn ease_out_pick(x, pick) {
+    let t = clamp(x, 0.0, 1.0)
+    let u = 1.0 - t
+    let v = t - 1.0
+    if pick < 1.0 { snap(t, 5.0) } elif pick < 2.0 { 1.0 - u * u } elif pick < 3.0 { 1.0 - u * u * u * u * u } elif pick < 4.0 { sqrt(max(1.0 - u * u, 0.0)) } elif pick < 5.0 { 1.0 + 2.7 * v * v * v + 1.7 * v * v } else { 1.0 - exp(0.0 - t * 6.0) * cos(t * 10.0) }
+}
+// Eased in on an even scene, out on an odd one: on the scene's own curve
+// at full BEAT, below it toward a soft ease over the first (last) two
+// fifths of the scene. Above the default BEAT the staging never goes all
+// the way out: it holds at `lo` (a pose that still reads, never edge-on or
+// off the frame) around the cut, softly, so the cut goes from one readable
+// staging to the next; at the default and below the ripple keeps the line
+// up and nothing is held, except where `keep` says (the halo, whose ring
+// would pass edge-on all at once at any BEAT).
+fn presence(p, sc, ba, lo, keep) {
+    let pick = floor(hash1(sc.x * 2.71 + 0.17) * 5.999)
+    let x = if sc.z < 0.5 { p } else { 1.0 - p }
+    let v = clamp(x / 0.4, 0.0, 1.0)
+    let a = ease_out_pick(x, pick) * ba + v * v * (3.0 - 2.0 * v) * (1.0 - ba)
+    let w = max(clamp((ba - 0.25) / 0.75, 0.0, 1.0), keep)
+    let h = clamp(0.5 + 0.5 * (a - lo) / 0.1, 0.0, 1.0)
+    if w <= 0.0 || h >= 1.0 { a } else { a + (lo + (a - lo) * h + 0.1 * h * (1.0 - h) - a) * w }
+}
+Kinetic{
+    name: "Halo Director"
+    text: "HANDS UP"  case: @upper  font: @bold
+    size: 1.0  depth: 0.12
+    copies: 3
+    camera: {dist: 10.0 fov: 40}
+    colors: {bg: #x08070b a: #xf4f0ff b: #x201a33 c: #x7b5cff}
+    dials: {scene: 0.5 swap: 0.5 fill: 0.5 roll: 0.5 spread: 0.5 italic: 0.5 aura: 0.5 beat_amt: 0.25}
+    post: [Glow{threshold: 1.0 strength: 0.33}]
+    glyph: fn(g, o) {
+        let c = g.copy
+        let n = max(g.count, 1.0)
+        // Below full BEAT each letter runs the director a little behind the
+        // one before (a ripple along the line over a third of a scene), so
+        // a cut sweeps through the line and never leaves it empty; the
+        // halo's turn runs on the line's clock, steady at 0.
+        let calm = 1.0 - beat_amt
+        let len = scene_len(scene)
+        let sc = scene_of(beat - g.index / n * 0.3 * len * calm, scene, beat_amt)
+        let spin = scene_of(beat, scene, beat_amt).w * 1.4 * beat_amt + wrap(beat / len * 1.4, TAU) * calm
+        let tw = max(width, 0.001)
+        // The line's fill of the frame (the camera is fixed at 10, fov 40).
+        let k = clamp(2.0 * 10.0 * tan(0.3490659) * 1.7778 * 0.72 * knob(fill) / tw, 0.3, 4.0)
+        let dir = 1.0 - 2.0 * sc.z
+        // ---- the tall layout: the words wrapped to short rows ----
+        // pass 1: the line's ink, the words' widths and the space between
+        let sz = max(size, 0.0001)
+        let bx0 = 1000000.0
+        let bx1 = -1000000.0
+        let tot = 0.0
+        let maxw = 0.0
+        let nw = 0.0
+        let gap = -1.0
+        let wi = -1.0
+        let wl = 0.0
+        let wr = 0.0
+        let j = 0.0
+        while j < n + 0.5 {
+            let wj = if j > n - 0.5 { -7.0 } else { glyphs[int(j)].word }
+            if wi > -0.5 && abs(wj - wi) > 0.5 {
+                tot = tot + (wr - wl)
+                maxw = max(maxw, wr - wl)
+                nw = nw + 1.0
+            }
+            if j < n - 0.5 {
+                let gj = glyphs[int(j)]
+                let x0 = gj.rest.x - gj.size.x * 0.5
+                let x1 = gj.rest.x + gj.size.x * 0.5
+                bx0 = min(bx0, x0)
+                bx1 = max(bx1, x1)
+                if abs(gj.word - wi) > 0.5 {
+                    if wi > -0.5 && gap < 0.0 {
+                        gap = x0 - wr
+                    }
+                    wl = x0
+                    wr = x1
+                } else {
+                    wl = min(wl, x0)
+                    wr = max(wr, x1)
+                }
+                wi = gj.word
+            }
+            j = j + 1.0
+        }
+        let sp = if gap > 0.0 { gap } else { 0.3 * sz }
+        let inkw = max(bx1 - bx0, 0.001)
+        // pass 2: about five and a half caps a row for the flip-in (two
+        // rows for a short line), two rows for the others (their copies
+        // stack the rows already); this letter's row, its place in it, the
+        // rows' widths, and the letter size the halo's rings allow (each
+        // row on a ring inside the last, every row within its third of its
+        // ring)
+        let rmax = if sc.y > 0.5 && sc.y < 1.5 { 100.0 } else { 2.0 }
+        let rows = if nw < 1.5 { 1.0 } else { min(max(2.0, floor((tot + sp * (nw - 1.0)) / (5.5 * sz) + 0.5)), rmax) }
+        let wt = max(maxw, (tot + sp * (nw - 1.0)) / rows)
+        let lht = 1.45 * sz
+        let cr = TAU / 3.0 * 0.92 * 0.9
+        let line = 0.0
+        let lw = 0.0
+        let mline = 0.0
+        let moff = 0.0
+        let mlw = 0.0
+        let found = 0.0
+        let maxlw = 0.0
+        let sht = 1000000.0
+        wi = -1.0
+        j = 0.0
+        while j < n + 0.5 {
+            let wj = if j > n - 0.5 { -7.0 } else { glyphs[int(j)].word }
+            if wi > -0.5 && abs(wj - wi) > 0.5 {
+                let wd = wr - wl
+                let place = 0.0
+                if lw > 0.0001 && lw + sp + wd > wt * 1.02 {
+                    if found > 0.5 && abs(mline - line) < 0.5 {
+                        mlw = lw
+                    }
+                    maxlw = max(maxlw, lw)
+                    sht = min(sht, cr * 3.1 / (lw + cr * lht * line))
+                    line = line + 1.0
+                    lw = wd
+                } else {
+                    place = if lw > 0.0001 { lw + sp } else { 0.0 }
+                    lw = place + wd
+                }
+                if abs(wi - g.word) < 0.5 {
+                    mline = line
+                    moff = place - wl
+                    found = 1.0
+                }
+            }
+            if j < n - 0.5 {
+                let gj = glyphs[int(j)]
+                let x0 = gj.rest.x - gj.size.x * 0.5
+                let x1 = gj.rest.x + gj.size.x * 0.5
+                if abs(gj.word - wi) > 0.5 {
+                    wl = x0
+                    wr = x1
+                } else {
+                    wl = min(wl, x0)
+                    wr = max(wr, x1)
+                }
+                wi = gj.word
+            }
+            j = j + 1.0
+        }
+        if abs(mline - line) < 0.5 {
+            mlw = lw
+        }
+        maxlw = max(max(maxlw, lw), 0.001)
+        sht = min(sht, cr * 3.1 / max(lw + cr * lht * line, 0.001))
+        let lt = line + 1.0
+        // this letter in its row (the row centred), the row in the block
+        let xt = g.rest.x + moff - mlw * 0.5
+        let yrow = ((lt - 1.0) * 0.5 - mline) * lht
+        // Each staging lays the line out twice: on one line (o.pos, as it
+        // was) and wrapped (o.info.xyz, its letters o.info.w times as big);
+        // o.color carries the two layouts' widths, the wrapped one's height
+        // and (the halo) the turn from the one line's letter to the
+        // wrapped; o.attr.z is the part of the move that comes from off the
+        // frame (not fitted). The vertex stage fits and picks (`deform`).
+        let tall = vec4(0.0, 0.0, 0.0, 1.0)
+        let ext = vec4(1.0, 1.0, 1.0, 0.0)
+        let lift = 0.0
+        if sc.y < 0.5 {
+            // HALO: three copies round a ring of radius 3.1.
+            let a = presence(sc.w, sc, beat_amt, 0.35, 1.0)
+            let phi = (c + (g.rest.x / tw + 0.5) * 0.92) / 3.0 * TAU + spin
+            let tilt = (1.0 - a) * PI * 0.5 * dir
+            let r = 3.1
+            o.pos = vec3(r * sin(phi), r * cos(phi) * cos(tilt), r * cos(phi) * sin(tilt))
+            o.scale = vec3(TAU * r / 3.0 * 0.92 / tw * 0.9)
+            o.rot = quat_mul(qx(tilt), qz(0.0 - phi))
+            // wrapped: the rows on rings inside one another
+            let rj = r - mline * lht * sht
+            let phit = (c + 0.46) / 3.0 * TAU + xt * sht / 0.9 / max(rj, 0.001) + spin
+            tall = vec4(rj * sin(phit), rj * cos(phit) * cos(tilt), rj * cos(phit) * sin(tilt), sht / max(o.scale.x, 0.000001))
+            let dw = 2.0 * (r + 0.6 * sz * o.scale.x)
+            let dt = 2.0 * (r + 0.6 * sz * sht)
+            ext = vec4(dw, dt, dt, phi - phit)
+        } elif sc.y < 1.5 {
+            // FLIP-IN: the line, letter by letter; copy 0 only.
+            let a = presence(clamp((sc.w - g.index / n * 0.45) / 0.55, 0.0, 1.0), sc, beat_amt, 0.35, 0.0)
+            o.pos = vec3(g.rest.x * k, g.rest.y * k + (1.0 - a) * size * 0.8 * dir, 0.0)
+            o.scale = vec3(k * (1.0 - step(0.5, c)))
+            o.rot = qx((1.0 - a) * PI * 0.5 * dir)
+            tall = vec4(xt * k, (g.rest.y + yrow) * k + (1.0 - a) * size * 0.8 * dir, 0.0, 1.0)
+            ext = vec4(inkw * k, maxlw * k, ((lt - 1.0) * lht + 2.1 * sz) * k, 0.0)
+        } elif sc.y < 2.5 {
+            // PAIR: two copies from above and below, turning in.
+            let a = presence(sc.w, sc, beat_amt, 0.75, 0.0)
+            let dc = 1.0 - 2.0 * c
+            o.pos = vec3(g.rest.x * k * 0.55, mix(4.5 * dc * dir, dc * size * 0.75 * k * 0.55, a), 0.0)
+            o.scale = vec3(k * 0.55 * (1.0 - step(1.5, c)))
+            o.rot = qy((1.0 - a) * PI * dc)
+            // wrapped: the two blocks as far apart as the two lines were
+            let off = 0.5 * ((lt - 1.0) * lht + 1.5 * sz)
+            lift = (1.0 - a) * 4.5 * dc * dir
+            tall = vec4(xt * k * 0.55, a * (dc * off + yrow) * k * 0.55, 0.0, 1.0)
+            ext = vec4(inkw * k * 0.55, maxlw * k * 0.55, (2.0 * off + (lt - 1.0) * lht + 1.05 * sz) * k * 0.55, 0.0)
+        } else {
+            // STACK: three rows, the odd letters sliding against the even.
+            let a = presence(sc.w, sc, beat_amt, 0.5, 0.0)
+            let odd = wrap(g.index, 2.0)
+            let row = size * 1.2 * k * 0.42
+            let slide = (1.0 - a) * row * 2.0 * (1.0 - 2.0 * odd)
+            o.pos = vec3(g.rest.x * k * 0.42 * 1.25, (c - 1.0) * row + odd * row * 0.5 + slide, 0.0)
+            o.scale = vec3(k * 0.42 * (0.35 + 0.65 * clamp(a, 0.0, 1.0)))
+            // wrapped: each copy a block of rows, the blocks one on another,
+            // the rows far enough apart that a raised letter clears the row
+            // above (its letters are not the same)
+            let pt = row * 1.55
+            let yy = c * lt + (lt - 1.0 - mline) - (3.0 * lt - 1.0) * 0.5
+            tall = vec4(xt * k * 0.42 * 1.25, yy * pt + odd * row * 0.5 + slide, 0.0, 1.0)
+            ext = vec4(inkw * k * 0.525, maxlw * k * 0.525, (3.0 * lt - 1.0) * pt + 2.0 * row + 1.05 * sz * k * 0.42, 0.0)
+        }
+        // ROLL: the staging turned about the frame's middle; SPREAD: moved
+        // out from it; ITALIC: every letter leant. The wrapped layout turns
+        // and spreads the same way (its extents spread for the fit), and
+        // the move from off the frame keeps its upright share.
+        let ra = (roll - 0.5) * 1.2
+        let rc = cos(ra)
+        let rs = sin(ra)
+        let sf = 1.0 + (spread - 0.5) * 0.6
+        o.pos = vec3((o.pos.x * rc - o.pos.y * rs) * sf, (o.pos.x * rs + o.pos.y * rc) * sf, o.pos.z)
+        o.rot = quat_mul(qz(ra), o.rot)
+        o.shear = vec2((italic - 0.5) * 1.2, 0.0)
+        o.attr = vec4(sc.y, c, lift * rc * sf, 0.0)
+        o.info = vec4((tall.x * rc - tall.y * rs) * sf, (tall.x * rs + tall.y * rc) * sf, tall.z, tall.w)
+        o.color = vec4(ext.x * sf, ext.y * sf, ext.z * sf, ext.w)
+    }
+    // The frame's half height at the text (for the vertex stage's fit);
+    // the camera stays the default framing.
+    camera_fn: fn(c) {
+        c.share = vec4((c.eye.z - c.target.z) * tan(c.fov * 0.0087266463), 0.0, 0.0, 0.0)
+    }
+    // THE FIT (vertex stage): the one-line layout as it was while it fits
+    // the frame's width; where it does not (a square or tall frame) it is
+    // shrunk to fit, or the wrapped layout is used when that sets the
+    // letters bigger (fitted to the width and height). The part of a move
+    // that comes from off the frame (the pair's) is not shrunk.
+    deform: fn(p: vec3) -> vec3 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let hh = max(self.k_share.x, 0.0001)
+        let fw = 2.0 * hh * asp
+        let fh = 2.0 * hh
+        let ex = self.color
+        let fwide = min(1.0, 0.92 * fw / max(ex.x, 0.001))
+        let ftall = min(1.0, min(0.92 * fw / max(ex.y, 0.001), 0.9 * fh / max(ex.z, 0.001)))
+        let m = (1.0 - step(0.9999, fwide)) * step(fwide * 1.05, ftall * self.info.w)
+        let f = mix(fwide, ftall * self.info.w, m)
+        let lift = vec3(0.0, self.attr.z, 0.0)
+        let at = mix((self.pos - lift) * fwide, self.info.xyz * ftall, m) + lift
+        let q = self.rot
+        let back = self.qrot(vec4(0.0 - q.x, 0.0 - q.y, 0.0 - q.z, q.w), at - self.pos)
+        let sc = self.scale.x
+        let ss = sc + (1.0 - step(0.000001, abs(sc)))
+        let tw = ex.w * m
+        let cs = cos(tw)
+        let sn = sin(tw)
+        return vec3(p.x * cs - p.y * sn, p.x * sn + p.y * cs, p.z) * f + back / ss
+    }
+    // The scene's number (mod 61) as the glyphs' scene_of counts it (at
+    // the head of the line's ripple).
+    scene_no: fn() -> float {
+        let q = clamp(self.p.x, 0.0, 1.0)
+        let mut len = 2.0
+        if q < 0.34 {
+            len = 4.0
+        }
+        if q > 0.66 {
+            len = 1.0
+        }
+        let free = 1.0 - self.beat_amt()
+        let u = self.beat / len
+        let k0 = floor(u * 0.5)
+        let held = 1.0 - step(fract(modf(k0 + 61.0, 61.0) * 0.618034 + 0.2) * 0.5 * free, u - k0 * 2.0)
+        let k = k0 - held
+        let a0 = k * 2.0 + fract(modf(k + 61.0, 61.0) * 0.618034 + 0.2) * 0.5 * free
+        let a1 = k * 2.0 + 2.0 + fract(modf(k + 62.0, 61.0) * 0.618034 + 0.2) * 0.5 * free
+        let tau = (u - a0) / (a1 - a0) * 2.0
+        return modf(k * 2.0 + floor(tau), 61.0)
+    }
+    // 1 while the scene swaps the plate (times BEAT).
+    swapped: fn() -> float {
+        let s = self.scene_no()
+        return step(fract(sin(s * 12.9898 + 4.1) * 43758.5453), 0.3 * knob(self.p.y)) * self.beat_amt()
+    }
+    // Pearl letters: a soft key, a cool fill, a highlight and a violet
+    // rim on the sides; on a swapped plate the ink goes dark and matte.
+    look: fn() -> vec4 {
+        let nn = self.n()
+        let vd = self.vd()
+        let kd = normalize(vec3(0.3, 0.5, 0.8))
+        let key = max(dot(nn, kd), 0.0)
+        let fill = max(dot(nn, normalize(vec3(-0.6, -0.2, 0.6))), 0.0)
+        let spec = pow(max(dot(nn, normalize(kd + vd)), 0.0), 40.0)
+        let rim = pow(1.0 - clamp(abs(dot(nn, vd)), 0.0, 1.0), 2.5)
+        let cap = self.cap()
+        let sw = self.swapped()
+        let face = self.col_a.xyz.mix(self.col_b.xyz * 0.6, sw)
+        let body = face * (0.72 + 0.3 * key + 0.1 * fill) * (0.55 + 0.45 * cap)
+        let lit = body + (vec3(1.0, 1.0, 1.0) * spec * 0.25 + self.col_c.xyz * rim * 0.6 * (1.0 - cap)) * (1.0 - sw)
+        return vec4(lit, 1.0)
+    }
+    backdrop: fn() -> vec4 {
+        let sw = self.swapped()
+        // A violet bloom behind the line that swells on the kick, a
+        // vignette; a swapped plate is paper-bright, lit from the top.
+        let uv = self.pos
+        let aspect = self.k_view.x / max(self.k_view.y, 1.0)
+        let p = vec2((uv.x - 0.5) * aspect, uv.y - 0.5)
+        let kick = max(self.audio_hit.x, self.pulse * 0.5 * self.beat_amt())
+        let bloom = exp(0.0 - dot(p, p) * 3.5) * (0.07 + 0.08 * kick) * (4.0 * self.p_b.z * self.p_b.z)
+        let dark = self.col_bg.xyz * (1.0 - 0.4 * smoothstep(0.3, 1.1, length(p))) + self.col_c.xyz * bloom
+        let plate = self.col_a.xyz * (1.02 - 0.12 * uv.y) * (0.95 + 0.12 * kick)
+        return vec4(dark.mix(plate, sw), 1.0)
+    }
+}

@@ -1,0 +1,269 @@
+// SCALLOP CLOSE: the next picture closes in over the old one from every
+// edge, as a cartoon iris with a bright rim. Round scallops push in from
+// the corners and the old picture is left in a hole whose edge is a row
+// of round arcs meeting in sharp teeth; the hole shrinks and tilts, its
+// teeth grow long and ragged like flames, and it is squeezed into a
+// wobbly slit that pinches shut. With TAKES at the right it then does it
+// again, as a double take: a dark flash, and the closed picture cracks
+// open along a zigzag that tears wide into a ragged hole, which rounds
+// into scallops, shrinks, goes ragged once more and is gone.
+// BAND is how long a sheet of white shows between the two pictures: the
+// iris closes in white over deck A, then again in deck B; at 0 it closes
+// in deck B straight away.
+// TURN mirrors and turns it: as drawn, mirrored, upside down, both.
+// TAKES: one closing at the left of the dial, the double take at the
+// right.
+//
+// The rim is the palette's colour A (white), the sheet colour B (white),
+// the flash colour C (black).
+//
+// PUSH pushes in on deck A as the fader runs (0 = it stays put; 1 = it
+// grows by half). SETTLE brings deck B in zoomed and settles it to its own
+// size by the end (0 = it comes in at its size; 1 = from 1.7 times). DIM
+// darkens deck A as the fader runs, to nearly black by the end (0 = it
+// keeps its light). The two on deck A are nothing at the A end of the
+// fader and the one on deck B is nothing at the B end, so both end frames
+// stay as they are.
+//
+// Pattern taught: a hole as a band round a centre line. The old picture
+// shows where |y - c(x)| < h(x): c is the centre line (a tilt, a wobble,
+// a zigzag of growing amplitude) and h the half height (a superellipse
+// profile, or a constant). The top and bottom edges then take their own
+// offsets along x: round scallops (an arc per segment, so neighbours meet
+// in a sharp tooth) and narrow spikes with hashed lengths. A thin zigzag
+// band that widens leaves its corners standing as ragged spikes, so the
+// crack tears open by itself. The edge is anti-aliased by the field's
+// screen gradient; the rim is a band just outside it.
+{
+    name: "Scallop Close"
+    engine: "transition"
+    color_a: #xffffff
+    color_b: #xfffefe
+    color_c: #x000000
+    dials: [
+        {name: "BAND", bind: "p0", default: 0.5},
+        {name: "TURN", bind: "p1", default: 0.0},
+        {name: "TAKES", bind: "p2", default: 1.0},
+        {name: "PUSH", bind: "p4", default: 0.0},
+        {name: "SETTLE", bind: "p5", default: 0.0},
+        {name: "DIM", bind: "p6", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        // PUSH and DIM: deck A read again from terms of their own, only
+        // while one of them is off its rest and the fader is between the
+        // ends, so the stock read below stands as it is and both end
+        // frames are the stock's.
+        deck_a: fn(uv: vec2) -> vec4 {
+            let ft = clamp(self.user.w, 0.0, 1.0)
+            if (self.user_b.x + self.user_b.z) * ft * (1.0 - ft) > 0.0 {
+                let w = (uv - vec2(0.5, 0.5)) / (1.0 + 0.5 * self.user_b.x * ft) + vec2(0.5, 0.5)
+                let s = self.tex0.sample(min(max(w, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+                return vec4(s.xyz * (1.0 - 0.85 * self.user_b.z * ft), s.w)
+            }
+            return self.tex0.sample(min(max(uv, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+        }
+        // SETTLE: deck B read the same way.
+        deck_b: fn(uv: vec2) -> vec4 {
+            let ft = clamp(self.user.w, 0.0, 1.0)
+            if self.user_b.y * ft * (1.0 - ft) > 0.0 {
+                let w = (uv - vec2(0.5, 0.5)) / (1.0 + 0.7 * self.user_b.y * (1.0 - ft) * (1.0 - ft)) + vec2(0.5, 0.5)
+                return self.tex1.sample(min(max(w, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+            }
+            return self.tex1.sample(min(max(uv, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+        }
+        rp: fn(f: float, a: float, b: float) -> float {
+            return clamp((f - a) / (b - a), 0.0, 1.0)
+        }
+        h11: fn(x: float) -> float {
+            return fract(sin(x * 127.1 + 3.3) * 43758.5453)
+        }
+        // Round scallops of width P along an edge at x: 0 in the middle of
+        // a lobe, 1 at the sharp point between two lobes.
+        scallop: fn(x: float, P: float, ph: float) -> float {
+            let w = x + 0.12 * P * sin(x * 3.1 + ph)
+            let s = 2.0 * fract(w / P + ph) - 1.0
+            return 1.0 - sqrt(max(1.0 - s * s, 0.0))
+        }
+        // The half height of the hole at x: a lens on a block, k = (half
+        // width, half height), base the share of the height kept at the
+        // blunt ends; beyond them it drops steeply.
+        prof: fn(x: float, k: vec2, base: float) -> float {
+            let ex = clamp(abs(x) / max(k.x, 0.0001), 0.0, 1.0)
+            // Once it has closed (k.y below 0) it thins evenly.
+            return max(k.y, 0.0) * (base + (1.0 - base) * sqrt(max(1.0 - ex * ex, 0.0))) + min(k.y, 0.0) - 4.0 * max(abs(x) - k.x, 0.0)
+        }
+        // Narrow spikes along an edge: cells of width P, each with a hashed
+        // length (up to 1) and a sharp curved point.
+        spikes: fn(x: float, P: float, sd: float) -> float {
+            let k = floor(x / P)
+            let s = fract(x / P)
+            let hl = self.h11(k + sd)
+            let hw = 0.25 + 0.2 * self.h11(k + sd + 7.0)
+            let c = 0.5 + 0.25 * (self.h11(k + sd + 3.0) - 0.5)
+            let a = max(1.0 - abs(s - c) / hw, 0.0)
+            return a * a * (0.3 + 0.7 * hl * hl)
+        }
+        // A zigzag of unit amplitude and period P, rising slowly and
+        // falling steeply when sk is near 1, symmetric when it is 0.5.
+        zig: fn(x: float, P: float, sk: float) -> float {
+            let s = fract(x / P)
+            return mix(s / sk, (1.0 - s) / (1.0 - sk), step(sk, s)) * 2.0 - 1.0
+        }
+        // Distance from (x, y) to the segment a..b.
+        seg: fn(x: float, y: float, a: vec2, b: vec2) -> float {
+            let q = vec2(x, y) - a
+            let ab = b - a
+            let h = clamp(dot(q, ab) / max(dot(ab, ab), 0.0000001), 0.0, 1.0)
+            return length(q - ab * h)
+        }
+        // True distance to the zigzag crack: the polyline whose corners
+        // are the zigzag's (period P, rising share sk, amplitude amp) on a
+        // line of slope sl; its corners stay sharp at any amplitude.
+        zigd: fn(x: float, y: float, P: float, sk: float, amp: float, sl: float) -> float {
+            let k = floor((x + 0.1) / P)
+            let mut d = 9.0
+            for j in 0..3 {
+                let kk = k + float(j) - 1.0
+                let xa = kk * P - 0.1
+                let xb = (kk + sk) * P - 0.1
+                let xc = (kk + 1.0) * P - 0.1
+                let a = vec2(xa, sl * xa + 0.04 - amp)
+                let b = vec2(xb, sl * xb + 0.04 + amp)
+                let c = vec2(xc, sl * xc + 0.04 - amp)
+                d = min(d, min(self.seg(x, y, a, b), self.seg(x, y, b, c)))
+            }
+            return d
+        }
+        // Distance (frame heights, negative inside) to the hole of deck A
+        // at drawn frame f; x is across a 16:9 frame, y down.
+        hole: fn(x: float, y: float, f: float, two: float) -> float {
+            // First take: (a, b) the half width and height of the hole,
+            // keyed per drawing; the slit from 12 on.
+            let mut k = vec2(1.6, 0.9)
+            k = k + vec2(-0.1, -0.05) * self.rp(f, 1.0, 2.0)
+            k = k + vec2(-0.15, -0.1) * self.rp(f, 2.0, 3.0)
+            k = k + vec2(-0.3, -0.1) * self.rp(f, 3.0, 4.0)
+            k = k + vec2(-0.22, -0.12) * self.rp(f, 4.0, 5.0)
+            k = k + vec2(-0.08, -0.05) * self.rp(f, 5.0, 6.0)
+            k = k + vec2(-0.04, -0.04) * self.rp(f, 6.0, 7.0)
+            k = k + vec2(-0.04, -0.035) * self.rp(f, 7.0, 8.0)
+            k = k + vec2(-0.03, -0.025) * self.rp(f, 8.0, 9.5)
+            k = k + vec2(-0.05, -0.02) * self.rp(f, 9.5, 11.0)
+            k = k + vec2(0.05, -0.055) * self.rp(f, 11.0, 12.0)
+            k = k + vec2(0.07, -0.09) * self.rp(f, 12.0, 13.0)
+            k = k + vec2(0.1, -0.1) * self.rp(f, 13.0, 14.0)
+            k = k + vec2(0.15, 0.0) * self.rp(f, 14.0, 15.0)
+            k = k + vec2(0, -0.105) * self.rp(f, 15.0, 15.8)
+            let slope = 0.0 - 0.09 * self.rp(f, 5.0, 9.0) - 0.08 * self.rp(f, 10.0, 13.0)
+            let wob = 0.05 * sin(x * 2.6 + 2.2) * self.rp(f, 10.5, 14.0)
+            // Big cloud lobes push in first, then settle to a row of smaller ones.
+            let mut sc = 0.1 * self.rp(f, 3.0, 4.5) * (1.0 - self.rp(f, 11.5, 14.0))
+            let mut sp = 0.09 * self.rp(f, 10.5, 12.5) * (1.0 - self.rp(f, 15.0, 15.8))
+            let mut c = slope * x - 0.01 + wob
+            // The ends of the hole are rounder than an ellipse's.
+            let mut hh = self.prof(x, k, mix(0.1, 0.42, self.rp(f, 4.0, 6.0)))
+            let mut sct = self.scallop(x, 0.27, 0.62)
+            let mut scb = self.scallop(x, 0.43, 0.15)
+            let mut spt = self.spikes(x, 0.11, 77.0)
+            let mut spb = self.spikes(x, 0.2, 91.0)
+            let mut zz = 0.0
+            let mut op = 0.0
+            if two > 0.5 && f > 16.5 {
+                // Second take: a zigzag crack that tears open, then a
+                // scalloped hole that shrinks and goes ragged.
+                op = -0.05 + 0.037 * self.rp(f, 17.5, 18.0) + 0.058 * self.rp(f, 18.0, 19.0) + 0.18 * self.rp(f, 19.0, 20.0) + 0.1 * self.rp(f, 20.0, 21.0) + 0.12 * self.rp(f, 21.0, 22.5)
+                zz = 0.2 * self.rp(f, 17.0, 18.0) + 0.02 * self.rp(f, 18.0, 19.0) - 0.18 * self.rp(f, 19.0, 20.0) - 0.04 * self.rp(f, 20.0, 21.5)
+                let mut k2 = vec2(3, 0.5)
+                k2 = k2 + vec2(-2.1, 0.02) * self.rp(f, 21.0, 22.0)
+                k2 = k2 + vec2(-0.3, -0.05) * self.rp(f, 22.0, 23.0)
+                k2 = k2 + vec2(-0.12, -0.06) * self.rp(f, 23.0, 24.0)
+                k2 = k2 + vec2(-0.2, -0.13) * self.rp(f, 24.0, 25.0)
+                k2 = k2 + vec2(-0.13, -0.09) * self.rp(f, 25.0, 26.0)
+                k2 = k2 + vec2(-0.03, -0.09) * self.rp(f, 26.0, 27.0)
+                k2 = k2 + vec2(0.0, -0.06) * self.rp(f, 27.0, 28.0)
+                k2 = k2 + vec2(0.0, -0.04) * self.rp(f, 28.0, 29.0)
+                hh = min(op, self.prof(x, k2, 0.25))
+                c = 0.0 - 0.08 * x + 0.04 + zz * self.zig(x + 0.1, 0.36, mix(0.25, 0.45, self.rp(f, 18.0, 19.0)))
+                sc = 0.08 * self.rp(f, 21.0, 22.0) * (1.0 - self.rp(f, 24.0, 25.0))
+                sp = 0.11 * self.rp(f, 24.0, 25.0) * (1.0 - 0.6 * self.rp(f, 28.0, 29.5)) + 0.13 * self.rp(f, 19.3, 20.0) * (1.0 - self.rp(f, 21.0, 22.0))
+                sct = self.scallop(x, 0.3, 0.2)
+                scb = self.scallop(x, 0.48, 0.55)
+                spt = self.spikes(x, mix(0.09, 0.055, self.rp(f, 24.5, 26.0)), 133.0)
+                spb = self.spikes(x, mix(0.15, 0.08, self.rp(f, 24.5, 26.0)), 151.0)
+            }
+            let up = c - y
+            let top = up - hh + sc * (1.0 - sct) - sp * spt
+            let bot = 0.0 - up - hh + sc * (1.0 - scb) - sp * spb * mix(1.0, 0.0, two * step(21.0, f) * (1.0 - self.rp(f, 25.3, 26.3)))
+            let mut d = max(top, bot)
+            // First take: round cloud lobes push in from the corners and
+            // edges, each swelling from its own moment.
+            if f < 9.0 {
+                for i in 0..10 {
+                    let fi = float(i)
+                    let hb = self.h11(fi * 6.1 + 2.5)
+                    let hr = self.h11(fi * 2.9 + 4.5)
+                    // Round the frame's edge: corners first.
+                    let a = fi * 0.6283 + 0.3 + 0.3 * (hb - 0.5)
+                    let e = vec2(cos(a), sin(a))
+                    let ce = e / max(abs(e.x) / 1.12, abs(e.y) / 0.6)
+                    let bt = 0.3 + 1.2 * hb + 1.0 * (1.0 - smoothstep(0.55, 0.8, abs(e.x) * abs(e.y) * 2.4))
+                    let rk = (0.16 + 0.2 * hr) * self.rp(f, bt, bt + 2.2)
+                    d = max(d, rk - length(vec2(x, y) - ce))
+                }
+            }
+            if two > 0.5 && f > 16.5 && f < 18.9 {
+                // The crack itself, measured to its true zigzag.
+                let sk = mix(0.25, 0.45, self.rp(f, 18.0, 19.0))
+                let dz = self.zigd(x, y, 0.36, sk, zz, 0.0 - 0.08) - min(op, 0.2)
+                d = mix(dz, d, self.rp(f, 18.3, 18.9))
+            }
+            return d
+        }
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            let asp = self.aspect()
+            let px = max(abs(dFdy(uv.y)), 0.00001)
+            // TURN: as drawn, mirrored, upside down, both.
+            let kt = floor(clamp(self.user.y, 0.0, 1.0) * 3.0 + 0.5)
+            let mx = 1.0 - 2.0 * (kt - 2.0 * floor(kt / 2.0))
+            let my = 1.0 - 2.0 * step(1.5, kt)
+            let p = vec2((uv.x - 0.5) * asp * mx, (uv.y - 0.5) * my)
+            // Across a 16:9 frame; a narrow frame is not squeezed too far.
+            let x = p.x / max(asp / 1.7778, 0.6)
+            let two = step(0.5, self.user.z)
+            let fe = mix(16.0, 30.0, two)
+            let band = clamp(self.user.x, 0.0, 1.0) * 0.5
+            let run = 1.0 - band
+            let b = self.deck_b(uv).xyz
+            let mut c = self.deck_a(uv).xyz
+            for i in 0..2 {
+                let fi = float(i)
+                if fi > 0.5 || band > 0.001 {
+                    let u = clamp((t - band * fi) / run, 0.0, 1.0)
+                    let f = u * fe
+                    // Exact ends: nothing at u = 0, all cover at u = 1.
+                    let g0 = clamp((u - 0.008) * 60.0, 0.0, 1.0)
+                    let g1 = clamp((u - 0.975) * 60.0, 0.0, 1.0)
+                    let d = self.hole(x, p.y, f, two)
+                    let g = clamp(length(vec2(dFdx(d), dFdy(d))), px * 0.5, px * 2.5)
+                    let dn = d / g * px
+                    let cov = clamp(0.5 + dn / (px * 1.2), 0.0, 1.0) * g0
+                    // The rim, on the cover's side of the edge, softening
+                    // into it.
+                    let rw = 0.022
+                    // A crisp inner edge, the outer edge glowing off into the cover.
+                    let rim = clamp(0.5 + dn / (px * 1.2), 0.0, 1.0) * (1.0 - smoothstep(rw * 0.75, rw * 1.6, dn)) * g0
+                    let cover = self.col_b.xyz.mix(b, fi)
+                    c = c.mix(cover, cov)
+                    // The first thin crack is drawn dark so it reads on the sheet.
+                    let ck = two * step(16.5, f) * (1.0 - step(18.6, f))
+                    c = c.mix(self.col_a.xyz.mix(self.col_c.xyz, ck), rim * (1.0 - g1))
+                    // The flash between the takes.
+                    let fl = two * step(15.6, f) * step(f, 16.5)
+                    c = c.mix(self.col_c.xyz, fl * (1.0 - g1))
+                    c = c.mix(cover, g1)
+                }
+            }
+            return vec4(c, 1.0)
+        }
+    }
+}

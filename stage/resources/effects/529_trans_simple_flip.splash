@@ -1,0 +1,85 @@
+// Ported from https://github.com/gl-transitions/gl-transitions (transitions/SimpleFlip.glsl) by nwoeanhinnogaehr, MIT licence.
+// Original notice, kept as written: "Author: nwoeanhinnogaehr",
+// "License: MIT", "Ported from
+// https://gist.github.com/nwoeanhinnogaehr/408045772d255df97520".
+//
+// SIMPLE FLIP — the whole frame flips over like a single card turned
+// about its vertical centre line: deck A narrows to a sliver, black
+// behind it, and deck B widens out of the sliver on the other side. The
+// original has no parameters; the dials are this port's own. AXIS, left
+// half of the knob (the resting position) the card turns about the
+// vertical centre line, right half about the horizontal one. DEPTH puts
+// the turning card in perspective, the edge swinging toward you taller
+// than the one swinging away (0 = flat, the stock). SHADE darkens the
+// card as it turns away from the light, darkest edge-on (0 = flat). BACK
+// shows a dim picture of the two decks behind the card instead of black
+// (0 = black, the stock). All four are gone at both ends of the fader.
+//
+// Port notes (the same in every gl-transitions port): GL's uv runs
+// bottom-up and ours top-down, so the hook works on a flipped y and the
+// gl_from / gl_to helpers flip it back when they sample; `progress` is
+// the fader `t`; the from/to textures are deck A and B.
+// The card is edge-on at mid-fade; that division is guarded.
+//
+// The gl-transitions licence, which this port carries with it:
+//
+//   MIT License
+//
+//   Copyright (c) 2017-present gl-transitions contributors
+//
+//   Permission is hereby granted, free of charge, to any person obtaining
+//   a copy of this software and associated documentation files (the
+//   "Software"), to deal in the Software without restriction, including
+//   without limitation the rights to use, copy, modify, merge, publish,
+//   distribute, sublicense, and/or sell copies of the Software, and to
+//   permit persons to whom the Software is furnished to do so, subject to
+//   the following conditions:
+//
+//   The above copyright notice and this permission notice shall be
+//   included in all copies or substantial portions of the Software.
+//
+//   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+//   EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+//   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+//   NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+//   LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+//   OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+//   WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+{
+    name: "Simple Flip"
+    engine: "transition"
+    dials: [
+        {name: "AXIS", bind: "p4", default: 0.0},
+        {name: "DEPTH", bind: "p5", default: 0.0},
+        {name: "SHADE", bind: "p6", default: 0.0},
+        {name: "BACK", bind: "p7", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            // AXIS, DEPTH, SHADE and BACK: the card worked out again from
+            // terms of its own, only while one of them is up and the fader
+            // is between the ends, so the stock card below stands as it is
+            // and both end frames are the stock's. `tilt` is how far the
+            // card has turned away, 0 face-on and 1 edge-on.
+            if (self.user_b.x + self.user_b.y + self.user_b.z + self.user_b.w) * t * (1.0 - t) > 0.0 {
+                let ax = step(0.5, self.user_b.x)
+                let al = mix(uv.x, uv.y, ax)
+                let ac = mix(uv.y, uv.x, ax)
+                let hw = max(abs(t - 0.5), 0.00001)
+                let xl = (al - 0.5) / hw
+                let tilt = sqrt(max(0.0, 1.0 - 4.0 * hw * hw))
+                let yy = (ac - 0.5) / (1.0 + self.user_b.y * 0.6 * tilt * xl * (1.0 - 2.0 * step(0.5, t))) + 0.5
+                let qa = xl * 0.5 + 0.5
+                let q = mix(vec2(qa, yy), vec2(yy, qa), ax)
+                let card = step(abs(xl), 1.0) * step(abs(yy - 0.5), 0.5)
+                let c = self.deck_a(q).mix(self.deck_b(q), step(0.5, t)).xyz * (1.0 - self.user_b.z * 0.85 * tilt)
+                let back = self.deck_a(uv).mix(self.deck_b(uv), t).xyz * (0.4 * self.user_b.w)
+                return vec4(mix(back, c, card), 1.0)
+            }
+            let w = max(abs(t - 0.5), 0.00001)
+            let q = vec2((uv.x - 0.5) / w * 0.5 + 0.5, uv.y)
+            let c = self.deck_a(q).mix(self.deck_b(q), step(0.5, t))
+            return vec4(c.xyz * step(abs(uv.x - 0.5), abs(t - 0.5)), 1.0)
+        }
+    }
+}

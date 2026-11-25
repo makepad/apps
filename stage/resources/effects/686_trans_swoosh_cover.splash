@@ -1,0 +1,255 @@
+// SWOOSH COVER: grey smoke swells over the frame, then swooshes sweep it
+// away to the next picture. Grey puffs over dark grow from the middle,
+// rolling up one over another, until they fill the frame and drift; then
+// a jagged front of dark streaks sweeps them off up and to the right,
+// with blue swooshes with white cores flying ahead of it, each its own
+// size, curve, place and speed; behind them the next picture opens. The
+// swooshes thin into hooked commas that scatter and fly on up and to the
+// right, faster as they go, each turning its own way, and fade.
+// FLIP mirrors it left to right (smoke keeps its up and down).
+// BAND holds the full cover for longer, up to 0.4 of the throw.
+//
+// Colour A is the smoke (grey), B the dark between the puffs and the
+// streaks, C the swooshes (blue); their cores are white.
+//
+// PUSH pushes in on deck A as the fader runs (0 = it stays put; 1 = it
+// grows by half). SETTLE brings deck B in zoomed and settles it to its own
+// size by the end (0 = it comes in at its size; 1 = from 1.7 times). DIM
+// darkens deck A as the fader runs, to nearly black by the end (0 = it
+// keeps its light). The two on deck A are nothing at the A end of the
+// fader and the one on deck B is nothing at the B end, so both end frames
+// stay as they are.
+//
+// Pattern taught: closed-form particles. Each of 24 swooshes is a pure
+// function of its index (hashed place, length, width, curve, life) and its
+// age: it starts on the sweeping front, flies along its own heading turned
+// off the sweep, speeding up, and thins from a fresh crescent (a band
+// along a bowed line, pointed at both ends) to a comma that fades at the
+// end of its life; a bounding circle skips it for pixels far away. The
+// front is a slanted line whose position runs with the drawings, made
+// jagged by a hashed tooth per lane across it. The puffs are the 3x3 cell
+// field, one lobe per cell. The decks swap under the full smoke.
+{
+    name: "Swoosh Cover"
+    engine: "transition"
+    color_a: #x4f4f4f
+    color_b: #x272626
+    color_c: #x03acfe
+    dials: [
+        {name: "FLIP", bind: "p0", default: 0.0},
+        {name: "BAND", bind: "p1", default: 0.0},
+        {name: "PUSH", bind: "p4", default: 0.0},
+        {name: "SETTLE", bind: "p5", default: 0.0},
+        {name: "DIM", bind: "p6", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        // PUSH and DIM: deck A read again from terms of their own, only
+        // while one of them is off its rest and the fader is between the
+        // ends, so the stock read below stands as it is and both end
+        // frames are the stock's.
+        deck_a: fn(uv: vec2) -> vec4 {
+            let ft = clamp(self.user.w, 0.0, 1.0)
+            if (self.user_b.x + self.user_b.z) * ft * (1.0 - ft) > 0.0 {
+                let w = (uv - vec2(0.5, 0.5)) / (1.0 + 0.5 * self.user_b.x * ft) + vec2(0.5, 0.5)
+                let s = self.tex0.sample(min(max(w, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+                return vec4(s.xyz * (1.0 - 0.85 * self.user_b.z * ft), s.w)
+            }
+            return self.tex0.sample(min(max(uv, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+        }
+        // SETTLE: deck B read the same way.
+        deck_b: fn(uv: vec2) -> vec4 {
+            let ft = clamp(self.user.w, 0.0, 1.0)
+            if self.user_b.y * ft * (1.0 - ft) > 0.0 {
+                let w = (uv - vec2(0.5, 0.5)) / (1.0 + 0.7 * self.user_b.y * (1.0 - ft) * (1.0 - ft)) + vec2(0.5, 0.5)
+                return self.tex1.sample(min(max(w, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+            }
+            return self.tex1.sample(min(max(uv, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+        }
+        // Eight keys: x runs 0..7 between them.
+        k8: fn(x: float, v0: float, v1: float, v2: float, v3: float, v4: float, v5: float, v6: float, v7: float) -> float {
+            let mut r = v0 + (v1 - v0) * clamp(x, 0.0, 1.0) + (v2 - v1) * clamp(x - 1.0, 0.0, 1.0) + (v3 - v2) * clamp(x - 2.0, 0.0, 1.0)
+            r = r + (v4 - v3) * clamp(x - 3.0, 0.0, 1.0) + (v5 - v4) * clamp(x - 4.0, 0.0, 1.0) + (v6 - v5) * clamp(x - 5.0, 0.0, 1.0)
+            return r + (v7 - v6) * clamp(x - 6.0, 0.0, 1.0)
+        }
+        smin: fn(a: float, b: float, k: float) -> float {
+            let h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0)
+            return mix(b, a, h) - k * h * (1.0 - h)
+        }
+        // Coverage of a distance field, antialiased by its gradient.
+        ins: fn(d: float, px: float) -> float {
+            return clamp(0.5 - d / clamp(length(vec2(dFdx(d), dFdy(d))), px * 0.5, px * 3.0), 0.0, 1.0)
+        }
+        // Puffs in cell space (a cell holds one puff): each cell of the
+        // 3x3 round q holds a potato-shaped lobe with two hashed bulges,
+        // swelling in once the envelope reaches it (env.x its reach in
+        // cells; env.y 0: from the middle out, 1: from the box edges in,
+        // the box half sizes env.zw). The lobes are painted lowest last,
+        // each lit on top (moved up-left by sh) with a seam cw wide along
+        // its edge where it overlaps the ones behind. Returns the cloud,
+        // the lit tone and a wide union that fills the gaps between puffs.
+        cloud: fn(q: vec2, env: vec4, sh: float, cw: float, gr: float, sd: float) -> vec3 {
+            let id = floor(q)
+            let mut d = 9.0
+            let mut L = 9.0
+            let mut b = 9.0
+            for j in 0..3 {
+                for i in 0..3 {
+                    let c = id + vec2(float(i) - 1.0, float(j) - 1.0)
+                    let h = hash22(c + vec2(sd, sd * 0.37))
+                    let h2 = hash22(c * 1.7 + vec2(3.1, sd))
+                    let cc = c + 0.5 + (h - 0.5) * 0.6
+                    let ex = env.z - abs(cc.x)
+                    let ey = env.w - abs(cc.y)
+                    let e = mix(length(cc * vec2(0.85, 1.0)), min(ex, ey) + 0.3 * max(ex, ey) + 1.2 * (0.5 + 0.5 * sin(cc.x * 0.8 + sd) * sin(cc.y * 1.1 + 2.0 * sd)) - 0.3 * cc.x, env.y) + h2.x * 0.5
+                    let lf = clamp((env.x - e) * 1.6, 0.0, 1.0)
+                    let r = (0.56 + 0.5 * h2.y * h2.y) * (0.5 + 0.5 * lf) * step(0.001, lf) * gr
+                    let w = q - cc
+                    let l = max(length(w), 0.0001)
+                    let n = vec2(w.x * cos(h.x * 6.28) + w.y * sin(h.x * 6.28), w.y * cos(h.x * 6.28) - w.x * sin(h.x * 6.28)) / l
+                    let rf = r * (1.0 + 0.15 * (n.x * n.x - n.y * n.y) + 0.03 * n.x * (4.0 * n.x * n.x - 3.0)) - 9.0 * step(r, 0.01)
+                    let dl = l - rf
+                    L = min(max(L, 0.0 - dl), max(dl, length(w + vec2(0.05, 0.7) * sh * r) - rf * (1.0 - 0.1 * sh) + cw))
+                    d = min(d, dl)
+                    b = self.smin(b, dl, 0.3)
+                }
+            }
+            return vec3(d, L, b)
+        }
+        // Rays from the origin: n sectors, each holding one wedge of half
+        // angle up to hw (hashed) that starts near r0, as a distance.
+        rays: fn(q: vec2, n: float, hw: float, r0: float, sd: float) -> float {
+            let r = length(q)
+            let u = atan2(q.y, q.x + 0.00001) / 6.2831853 * n
+            let i = floor(u)
+            let h = hash22(vec2(i - n * floor(i / n), sd))
+            let rs = r0 * (0.6 + 0.8 * h.x)
+            return (abs(fract(u) - 0.3 - 0.4 * h.x) * 6.2831853 / n - hw * (0.4 + 0.9 * h.y) * smoothstep(rs, rs + 0.6, r)) * r
+        }
+        // A crescent from a to b, half width w at its middle, its line
+        // bowed sideways by k of its length; pointed at both ends, with
+        // spikes j of its width standing off its edges here and there.
+        bow: fn(p: vec2, a: vec2, b: vec2, w: float, k: float, j: float) -> float {
+            let ba = b - a
+            let t = clamp(dot(p - a, ba) / max(dot(ba, ba), 0.000001), 0.0, 1.0)
+            let e = 4.0 * t * (1.0 - t)
+            return length(p - a - ba * t - vec2(0.0 - ba.y, ba.x) * k * e) - w * pow(e, 0.6) * (1.0 + j * pow(max(sin(t * 29.0 + 3.0 * sin(t * 7.0)), 0.0), 6.0)) + 9.0 * step(w, 0.002)
+        }
+        // Paint colour c at coverage a over the premultiplied o.
+        ov: fn(o: vec4, c: vec3, a: float) -> vec4 {
+            return vec4(c * a, a) + o * (1.0 - a)
+        }
+        // A flower round the origin: n round petals reaching out to
+        // about R1, each its own size and width, with pointed notches
+        // between them at R0.
+        flower: fn(q: vec2, R0: float, R1: float, n: float, a0: float, sd: float) -> float {
+            let a = atan2(q.y, q.x + 0.00001)
+            let u = (a - a0) / 6.2831853 * n + 0.8 * sin(a + sd) + 0.35 * sin(2.0 * a + sd * 1.7)
+            let i = floor(u)
+            let hp = hash12(vec2(i - n * floor(i / n), sd))
+            let s = 2.0 * fract(u) - 1.0
+            return length(q) - R0 - (R1 - R0) * (0.35 + 0.65 * hp) * sqrt(max(1.0 - s * s, 0.0))
+        }
+        // The drawing at time fk (in drawings) at p (frame units, 2 high,
+        // y down; A the aspect): premultiplied colour and coverage.
+        cover: fn(p: vec2, fk: float, A: float, px: float) -> vec4 {
+            let F = floor(fk + 0.01)
+            let c1 = self.col_a.xyz
+            let c2 = self.col_b.xyz
+            let c3 = self.col_c.xyz
+            let wh = vec3(1.0, 1.0, 0.996)
+            let mut col = c1
+            let mut hole = 9.0
+            if F < 1.5 || F > 44.5 { return vec4(0.0, 0.0, 0.0, 0.0) }
+            let G = F + 1.0
+            if G < 12.5 {
+                let cz0 = mix(self.k8(G - 3.0, 0.11, 0.2, 0.35, 0.38, 0.46, 0.55, 0.61, 0.65), 0.65 * exp(0.08 * (G - 10.0)), step(10.0, G))
+                let wg = p - vec2(0.03, 0.0)
+                let cq = vec2(0.92 * wg.x - 0.39 * wg.y, 0.39 * wg.x + 0.92 * wg.y) / cz0
+                let ce = vec4(mix(self.k8(G - 3.0, 1.5, 2.3, 2.5, 2.6, 2.7, 2.85, 4.0, 6.0), 12.0, step(10.5, G)), 0.0, 0.0, 0.0)
+                let cs = vec4(0.42 * (1.0 - smoothstep(8.0, 13.0, G)), 0.08 * (1.0 - smoothstep(12.0, 16.5, G)), 1.02 + 0.12 * smoothstep(13.0, 17.0, G), 0.0)
+                let cl = self.cloud(cq, ce, cs.x, cs.y, cs.z, cs.w)
+                // THE CLOUD: puffs seen ever closer (cell size Z grows).
+                let Z = cz0
+                let T = ce.x
+                let q = cq
+                let sR = smoothstep(9.0, 12.0, G)
+                hole = 0.0 - min(min(cl.x, max(cl.z - 0.3, length(q * vec2(0.85, 1.0)) - T + 1.2)), cl.z + 0.2 - 1.0 * smoothstep(7.5, 11.0, G)) * Z
+                let dp = c2
+                col = dp.mix(c2, smoothstep(7.5, 10.5, G)).mix(dp.mix(c2, sR), self.ins(cl.x * Z, px)).mix(c1, self.ins(cl.y * Z, px))
+            } else {
+                let cq = vec2(p.x / (1.0 + 0.7 * step(18.5, F)), p.y) / 0.5 + vec2(0.3 * F, 0.0)
+                let mut cl = vec3(9.0, 9.0, 9.0)
+                if F < 27.5 { cl = self.cloud(cq, vec4(12.0, 0.0, 0.0, 0.0), 0.3, 0.06, 1.0, 9.0) }
+                // THE SWEEP: a front of dark streaks; swooshes, each its
+                // own size, curve, place and speed, thin into commas.
+                let dir = vec2(0.87, -0.5)
+                let nr = vec2(0.5, 0.87)
+                let tq = dot(p, nr)
+                let sq = dot(p, dir) + 0.18 * tq * tq
+                let sf = -1.9 + 0.95 * (F - 19.5)
+                let u = tq / 0.16 + 0.0
+                let hu = hash22(vec2(floor(u), 0.0 + 7.0))
+                let tri = 1.0 - abs(2.0 * fract(u) - 1.0)
+                hole = sq - sf - (0.1 + 0.5 * hu.x) * tri * tri + 9.0 * step(F, 19.5)
+                let u2 = tq / 0.29 + 0.4
+                let t2 = 1.0 - abs(2.0 * fract(u2) - 1.0)
+                let h2 = sq - sf + (0.1 + 0.9 * hash12(vec2(floor(u2), 0.0 + 2.0))) * t2 * t2 * t2 * clamp((25.0 - F) / 3.0, 0.0, 1.0)
+                if F < 27.5 {
+                    col = c2.mix(c1, self.ins(cl.y * 0.5, px))
+                }
+                let mut db = 9.0
+                let mut dk = 9.0
+                let mut dw = 9.0
+                if F > 19.5 {
+                    for i in 0..24 {
+                        let fi = float(i)
+                        let h = hash22(vec2(fi * 1.37 + 0.5, 0.0 + 3.0))
+                        let g = hash22(vec2(fi * 2.11 + 5.0, 0.0 + 4.0))
+                        let s0 = -2.0 + 3.8 * fract(fi * 0.618 + 0.3 * h.x)
+                        let ag = F - 19.5 - (s0 + 1.9) / 0.95 + 1.5 * h.y
+                        // Dark ones only ride the front and are gone soon after it.
+                        let dark = step(fract(h.y * 13.1), 0.25)
+                        let e = mix(6.0 + 14.0 * g.x, 3.0 + g.x, dark)
+                        if ag > 0.0 && ag < e {
+                            let ta = (-0.55 + (h.x - 0.5) * 0.6) * smoothstep(1.5, 4.5, ag)
+                            let dd = dir * cos(ta) + nr * sin(ta)
+                            let hd = dir * (s0 + 0.9 * (1.0 - exp(0.0 - ag / 1.5))) + nr * (fract(fi * 0.382 + 0.5 * h.y) - 0.5) * 3.3 + dd * (0.05 * ag + 0.004 * ag * ag)
+                            let L = (0.6 + 1.3 * g.y * g.y) * mix(0.7 + 0.3 * min(ag, 1.0), 0.22, smoothstep(2.5, 5.0, ag))
+                            let w = (0.03 + 0.07 * g.y) * mix(1.0, 0.33, smoothstep(2.5, 5.0, ag)) * clamp((e - ag) / 2.0, 0.0, 1.0) * mix(1.0, smoothstep(0.05, 0.35, min(A - abs(hd.x), 1.0 - abs(hd.y))), smoothstep(2.5, 3.5, ag))
+                            if length(p - hd + dd * L * 0.5) < L * 0.7 + w + 0.05 {
+                                let d = self.bow(p, hd - dd * L, hd, w, (g.x - 0.5) * 0.12 + sign(g.x - 0.5) * 0.07 * smoothstep(3.0, 6.0, ag), 0.0)
+                                db = min(db, d + 9.0 * dark)
+                                dk = min(dk, d + 9.0 * (1.0 - dark))
+                                dw = min(dw, d + 0.5 * w + 9.0 * (dark + step(2.5, ag)))
+                            }
+                        }
+                    }
+                }
+                let o = self.ov(self.ov(vec4(0.0, 0.0, 0.0, 0.0), c2, self.ins(0.0 - h2, px) * step(F, 27.5)), col, self.ins(0.0 - hole, px) * step(F, 27.5))
+                let gl = 0.25 * exp(0.0 - max(db, 0.0) / 0.018) * step(F, 25.5)
+                return self.ov(self.ov(self.ov(self.ov(o, c3, gl), c2, self.ins(dk, px)), c3, self.ins(db, px)), wh, self.ins(dw, px) * step(F, 25.5))
+            }
+            let ah = clamp(length(vec2(dFdx(hole), dFdy(hole))), px * 0.5, px * 3.0)
+            let cov = clamp(0.5 + hole / ah, 0.0, 1.0)
+            return vec4(col * cov, cov)
+        }
+
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            let asp = self.aspect()
+            let px = 2.0 * max(abs(dFdy(uv.y)), 0.00001)
+            let ux = mix(uv.x, 1.0 - uv.x, step(0.5, self.user.x))
+            let p = vec2((ux - 0.5) * asp, uv.y - 0.5) * 2.0
+            // The throw in drawings: 1.5 in to the full cover at 18, a hold
+            // (BAND) for the swap, then out to 45.
+            let band = clamp(self.user.y, 0.0, 1.0) * 0.4
+            let a = 0.379310 * (1.0 - band)
+            let fk = 1.5 + 16.5 * min(t / a, 1.0) + 27.0 * clamp((t - a - band) / (1.0 - a - band), 0.0, 1.0)
+            // Exact ends; the swap happens under the full cover.
+            let bm = max(step(a + 0.5 * band, t), step(0.9985, t))
+            let live = step(0.0015, t) * (1.0 - step(0.9985, t))
+            let o = self.cover(p, fk, asp, px) * live
+            let c = self.deck_a(uv).xyz.mix(self.deck_b(uv).xyz, bm)
+            return vec4(c * (1.0 - o.w) + o.xyz, 1.0)
+        }
+    }
+}

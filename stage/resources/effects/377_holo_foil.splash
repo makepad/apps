@@ -1,0 +1,22 @@
+// HOLO FOIL — the line being sung stamped in holographic foil: rainbow
+// colour that slides across the letters as they tilt on a travelling
+// wave, the whole spectrum stepping round one notch on every bar.
+//
+// Drawn by the kinetic kit `377_holo_foil` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "Holo Foil"
+    engine: "kinetic"
+    kit: "377_holo_foil"
+    category: "generative"
+    seed: 89
+    text_source: "lyrics"
+    text: "SHINE ON"
+    case: "upper"
+    loop_secs: 2.85599332
+    color_bg: #x07070b
+    color_a: #xe8e8ff
+    color_b: #x24243a
+    color_c: #xffffff
+}

@@ -1,0 +1,262 @@
+// TUNNEL: a tube around a closed curve (a (p,q) torus knot, or a 3D
+// Lissajous figure with `path: "lissajous"`), flown from the inside. The
+// tube is built once; the camera rides the curve (a lap is `60 / fly`
+// seconds, or THE CYCLE's seconds when the document declares `loop_secs`).
+//
+// The tube's frames are parallel-transported around the curve (no twist)
+// with the holonomy spread over the lap, so the closing seam lines up. One
+// vertex: id = around 0..1, normal = INWARD, aux = along 0..1, uv =
+// (around, along), r0 = a ring hash, r1 = the tube radius. shape = (bands,
+// tube, -, -).
+//
+// The look: neon rings and rails anti-aliased at any distance with an HDR
+// core, the rings' light spilling onto the wall around them, the wall a
+// faint panelled metal catching a grazing sheen, all fading into the
+// ground colour down the tube.
+mod.draw.DrawVjFxTunnel = mod.draw.DrawVjFxBase{
+    alpha_blend: false
+    depth_write: true
+
+    v_uv: varying(vec2f)
+    v_world: varying(vec3f)
+    v_n: varying(vec3f)
+
+    // The ring colour (a document hook), vertex stage: t = along 0..1,
+    // attr = (around, along, ring hash, tube), normal inward, wpos, content
+    // = input0 down the wall, cmix = pre-gated content strength.
+    fx_color: fn(t: float, attr: vec4, normal: vec3, wpos: vec3, content: vec4, cmix: float) -> vec4 {
+        return self.col_a.mix(self.col_b, t)
+    }
+
+    // The wall under the content (a document hook), pixel stage: the
+    // channel video as the tube's wallpaper, lit by the passing rings.
+    fx_wall: fn(uv: vec2, content: vec4, cmix: float, ring: float) -> vec3 {
+        return content.xyz * (0.55 + 0.22 * self.time_beat.w + ring * 0.30)
+    }
+
+    vertex: fn() {
+        let attr = vec4(self.geom.geom_id, self.geom.geom_pad, self.geom.geom_tail_pad_0, self.geom.geom_tail_pad_1)
+        // Breathing on the beat, a slow ripple along the tube.
+        let center = self.geom.geom_pos + self.geom.geom_normal * attr.w
+        let wob = 1.0 + self.time_beat.w * 0.10 + sin(attr.y * 44.0 + self.time_beat.x * 2.2) * 0.035
+        let pos = center - self.geom.geom_normal * (attr.w * wob)
+        let world = self.draw_list.view_transform * vec4(pos.x, pos.y, pos.z, 1.0)
+        self.v_world = world.xyz
+        self.v_uv = self.geom.geom_uv
+        self.v_n = self.geom.geom_normal
+        let vcmix = self.has_content * self.fog.z
+        let mut vtex = vec4(0.0, 0.0, 0.0, 1.0)
+        if vcmix > 0.001 {
+            let vuv = vec2(self.geom.geom_uv.x, fract(self.geom.geom_uv.y * 3.0 + fract(self.time_beat.x * 0.05)))
+            vtex = self.tex0.sample_nearest(vuv, 0.0)
+        }
+        self.v_color = self.fx_color(attr.y, attr, self.geom.geom_normal, world.xyz, vtex, vcmix)
+        self.vertex_pos = self.draw_pass.camera_projection * (self.draw_pass.camera_view * world)
+        return self.vertex_pos
+    }
+
+    // A filtered line: `ph` 0..1 across the period, `fw` the period per
+    // pixel, `w` the half-width (of the period). Below a pixel the line
+    // fades to its average cover (no shimmer down the tube).
+    aa_line: fn(ph: float, fw0: float, w: float) -> float {
+        let fw = max(fw0, 0.00001)
+        let d = abs(ph - 0.5)
+        let dw = max(w, fw)
+        let l = (1.0 - smoothstep(dw - fw, dw + fw, d)) * (w / dw)
+        return mix(l, w * 2.0, clamp(fw * 2.0 - 1.0, 0.0, 1.0))
+    }
+
+    pixel: fn() {
+        let along = self.v_uv.y
+        let around = self.v_uv.x
+        // Rings rush toward the viewer with the beat; rails run the length.
+        let rg = along * self.shape.x - fract(self.time_beat.y * 0.25)
+        let rl = around * 12.0
+        let fr = abs(dFdx(rg)) + abs(dFdy(rg))
+        let fl = abs(dFdx(rl)) + abs(dFdy(rl))
+        let ring_ph = fract(rg + 0.5)
+        let rail_ph = fract(rl + 0.5)
+        let ring_line = self.aa_line(ring_ph, fr, 0.035)
+        let rail_line = self.aa_line(rail_ph, fl, 0.03)
+        // The spill: each ring's light on the wall around it.
+        let rd = abs(ring_ph - 0.5) * 2.0
+        let spill = pow(1.0 - rd, 8.0) * 0.22
+        let ring = clamp(ring_line + spill, 0.0, 1.0)
+        let beat_gain = 0.65 + self.time_beat.w * 1.6
+        let cam = self.draw_pass.camera_inv * vec4(0.0, 0.0, 0.0, 1.0)
+        let eye = cam.xyz / max(cam.w, 0.0001)
+        let dv = self.v_world - eye
+        let d = length(dv)
+        let fog = exp(0.0 - d * self.fog.x)
+        // The wall: dark panels (a seam every ring and every other rail)
+        // with a grazing sheen of the ring colour.
+        let n = normalize(self.v_n)
+        let graze = pow(1.0 - abs(dot(n, dv / max(d, 0.0001))), 4.0)
+        let seam = self.aa_line(fract(rg * 0.5 + 0.25), fr * 0.5, 0.02) + self.aa_line(fract(rl * 0.5 + 0.25), fl * 0.5, 0.02)
+        let neon = self.v_color.xyz * (ring_line * 1.3 + spill * 0.5) * beat_gain + self.col_c.xyz * (rail_line * 0.6)
+        let mut base = self.v_color.xyz * (0.05 + 0.10 * graze + spill * 0.25) * (1.0 - clamp(seam, 0.0, 1.0) * 0.5)
+        let cmix = self.has_content * self.fog.z
+        if cmix > 0.001 {
+            let cuv = vec2(around, fract(along * 3.0 + fract(self.time_beat.x * 0.05)))
+            let texel = self.tex0.sample(cuv)
+            let wall = self.fx_wall(cuv, texel, cmix, ring)
+            base = mix(base, wall, clamp(cmix * 1.2, 0.0, 1.0))
+        }
+        let lit = (base + neon) * self.fog.y
+        // A soft knee over 1 (the scene is HDR): the neon cores keep a
+        // third of what they have above 1, enough to glow, not to flood.
+        let hi = max(lit - vec3(1.0, 1.0, 1.0), vec3(0.0, 0.0, 0.0))
+        let rgb = (min(lit, vec3(1.0, 1.0, 1.0)) + hi * 0.35).mix(self.col_bg.xyz, 1.0 - fog)
+        return vec4(rgb, 1.0)
+    }
+}
+
+{
+    engine: "tunnel"
+    shader: "DrawVjFxTunnel"
+    backdrop: 0.0
+    post: [mod.vjpost_types.Glow{strength: 0.7 threshold: 1.0}]
+    enums: {path: {knot: 0 lissajous: 1}}
+
+    // The transported frames: one element walks the whole curve (the
+    // transport is sequential), twice: once to measure the holonomy, once
+    // to emit each ring's corrected normal (xyz).
+    frames: Kernel{
+        count: 1
+        knot_p: param(2, -16, 16)
+        knot_q: param(3, -16, 16)
+        major: param(6, 0.1, 100)
+        path: param(0, 0, 1)
+        rings: param(720, 64, 2048)
+        fr: emit_buffer(vec4, 2048)
+        curve: fn(t: float) -> vec3 {
+            let a = t * 6.2831853
+            if path > 0.5 {
+                return vec3(sin(knot_p * a), sin(knot_q * a + 1.2) * 0.55, cos(a)) * major
+            }
+            let cq = cos(knot_q * a)
+            let sq = sin(knot_q * a)
+            return vec3((1.0 + 0.35 * cq) * cos(knot_p * a), 0.35 * sq * 1.4, (1.0 + 0.35 * cq) * sin(knot_p * a)) * major
+        }
+        element: fn(i) {
+            let n = floor(rings)
+            let nr = int(n)
+            let c0 = curve(0.0)
+            let c1 = curve(1.0 / n)
+            let t0 = normalize(c1 - c0 + vec3(0.0, 0.0, 0.000001))
+            let n0 = normalize(vec3(0.0, 1.0, 0.0) - t0 * t0.y + vec3(0.000001, 0.0, 0.0))
+            let nc = n0
+            let cur = c1
+            for k in 1..2048 {
+                if k < nr {
+                    let nxt = curve(float(k + 1) / n)
+                    let tk = normalize(nxt - cur + vec3(0.0, 0.0, 0.000001))
+                    nc = normalize(nc - tk * dot(nc, tk))
+                    cur = nxt
+                }
+            }
+            let ne = normalize(nc - t0 * dot(nc, t0))
+            let b0 = cross(t0, n0)
+            let hol = atan2(dot(ne, b0), dot(ne, n0))
+            nc = n0
+            cur = c0
+            for k in 0..2048 {
+                if k < nr {
+                    let nxt = curve(float(k + 1) / n)
+                    let tk = normalize(nxt - cur + vec3(0.0, 0.0, 0.000001))
+                    if k > 0 {
+                        nc = normalize(nc - tk * dot(nc, tk))
+                    }
+                    let c = 0.0 - hol * (float(k) / n)
+                    let fk = nc * cos(c) + cross(tk, nc) * sin(c)
+                    emit(fr, vec4(fk.x, fk.y, fk.z, 0.0))
+                    cur = nxt
+                }
+            }
+        }
+    }
+
+    // One strip a ring segment: sides + 1 columns (the closing one
+    // duplicated at around = 1), rings + 1 rings (the closing ring at
+    // along = 1 on ring 0): uv never runs backwards across a seam.
+    mesh: Kernel{
+        count: fn() { rings }
+        topology: @strip
+        knot_p: param(2, -16, 16)
+        knot_q: param(3, -16, 16)
+        major: param(6, 0.1, 100)
+        path: param(0, 0, 1)
+        rings: param(720, 64, 2048)
+        sides: param(22, 3, 48)
+        tube: param(1.35, 0.05, 50)
+        fr: input(f32)
+        v: emit_buffer(12, 98)
+        curve: fn(t: float) -> vec3 {
+            let a = t * 6.2831853
+            if path > 0.5 {
+                return vec3(sin(knot_p * a), sin(knot_q * a + 1.2) * 0.55, cos(a)) * major
+            }
+            let cq = cos(knot_q * a)
+            let sq = sin(knot_q * a)
+            return vec3((1.0 + 0.35 * cq) * cos(knot_p * a), 0.35 * sq * 1.4, (1.0 + 0.35 * cq) * sin(knot_p * a)) * major
+        }
+        element: fn(i) {
+            let n = floor(rings)
+            let nr = int(n)
+            let ns = int(sides)
+            for s in 0..49 {
+                if s <= ns {
+                    let around = float(s) / float(ns)
+                    let a = around * 6.2831853
+                    for side in 0..2 {
+                        let ri = i + int(side)
+                        let ci = ri % nr
+                        let t = float(ci) / n
+                        let c = curve(t)
+                        let tan = normalize(curve(t + 1.0 / n) - c + vec3(0.0, 0.0, 0.000001))
+                        let fn0 = vec3(fr[ci * 4], fr[ci * 4 + 1], fr[ci * 4 + 2])
+                        let bn = cross(tan, fn0)
+                        let radial = fn0 * cos(a) + bn * sin(a)
+                        let along = float(ri) / n
+                        let hash = fract(float(ci) * 0.6180339) * 0.9998 + 0.0001
+                        emit(v, c + radial * tube, around, vec3(0.0, 0.0, 0.0) - radial, along, vec2(around, along), hash, tube)
+                    }
+                }
+            }
+        }
+    }
+
+    // The camera rides the centreline, looking a little ahead.
+    frame: Kernel{
+        knot_p: param(2, -16, 16)
+        knot_q: param(3, -16, 16)
+        major: param(6, 0.1, 100)
+        path: param(0, 0, 1)
+        rings: param(720, 64, 2048)
+        tube: param(1.35, 0.05, 50)
+        fly: param(3.2, -600, 600)
+        bands: param(90, 1, 2000)
+        loop_secs: param(0, 0, 100000)
+        shape: output(vec4)
+        cam_eye: output(vec4)
+        cam_target: output(vec4)
+        curve: fn(t: float) -> vec3 {
+            let a = t * 6.2831853
+            if path > 0.5 {
+                return vec3(sin(knot_p * a), sin(knot_q * a + 1.2) * 0.55, cos(a)) * major
+            }
+            let cq = cos(knot_q * a)
+            let sq = sin(knot_q * a)
+            return vec3((1.0 + 0.35 * cq) * cos(knot_p * a), 0.35 * sq * 1.4, (1.0 + 0.35 * cq) * sin(knot_p * a)) * major
+        }
+        element: fn(i) {
+            let clock = if loop_secs > 0.0 { cycle_secs } else { time }
+            let lap = fract(clock * fly / 60.0)
+            let eye = curve(lap)
+            let target = curve(lap + 6.0 / floor(rings))
+            shape[0] = vec4(bands, tube, 0.0, 0.0)
+            cam_eye[0] = vec4(eye.x, eye.y, eye.z, 78.0)
+            cam_target[0] = vec4(target.x, target.y, target.z, 0.0)
+        }
+    }
+}

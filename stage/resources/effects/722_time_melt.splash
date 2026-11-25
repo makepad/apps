@@ -1,0 +1,142 @@
+// TIME MELT — time in patches: every part of the picture keeps its own
+// delay, so the frame melts into moments that do not belong together.
+//
+// PATTERN has eight stops, each pattern and then its flipped twin, where
+// live and past swap places: flow (a soft field of delay drifting across
+// the frame); cells (irregular cells like cracked glaze, each one
+// moment, their borders drifting slowly); mosaic (square tiles, each a
+// moment of its own, picked anew on every beat); bright (the live
+// picture's own brightness, softened a little, picks the delay: bright
+// parts lag behind; flipped, dark parts lag). SCALE sets the size of the
+// field, the cells and the tiles (and the contrast of the bright
+// pattern). BANDS steps the delays into flat moments (fully left:
+// smooth; then 2 .. 64). DEPTH is the longest delay, 0.1 .. 4 seconds.
+// The host's SPD sets the drift. The picture is the delayed video, which
+// never repeats, so the motion is no cycle and there is no transport.
+{
+    name: "Time Melt"
+    engine: "screen"
+    category: "transform"
+    input0: "test"
+    time_ring: 4
+
+    dials: [
+        {name: "DEPTH", bind: "p0", default: 0.5},
+        {name: "PATTERN", bind: "p1", default: 0.0},
+        {name: "SCALE", bind: "p2", default: 0.4},
+        {name: "BANDS", bind: "p4", default: 0.0}
+    ]
+
+    shader: draw.DrawVjFxScreenRing {
+        hash2: fn(q: vec2) -> float {
+            return fract(sin(dot(q, vec2(127.1, 311.7))) * 43758.5453)
+        }
+
+        // Value noise 0..1 on the unit lattice, smooth between points.
+        vnoise2: fn(q: vec2) -> float {
+            let i = floor(q)
+            let f = q - i
+            let u = f * f * (vec2(3.0, 3.0) - f * 2.0)
+            let a = self.hash2(i)
+            let b = self.hash2(i + vec2(1.0, 0.0))
+            let c = self.hash2(i + vec2(0.0, 1.0))
+            let e = self.hash2(i + vec2(1.0, 1.0))
+            return mix(mix(a, b, u.x), mix(c, e, u.x), u.y)
+        }
+
+        fx_color: fn(uv: vec2, content: vec4, cmix: float) -> vec4 {
+            let t = self.time_beat.x
+            let depth = 0.1 + 3.9 * clamp(self.user.x, 0.0, 1.0)
+            // PATTERN: eight stops, flow, cells, mosaic, bright, each
+            // followed by its flipped twin.
+            let stop = min(floor(clamp(self.user.y, 0.0, 1.0) * 8.0), 7.0)
+            let k = floor(stop * 0.5)
+            let flip = stop - 2.0 * k
+            let sc = clamp(self.user.z, 0.0, 1.0)
+            let aspect = self.view_size.x
+            let p = vec2(uv.x * aspect, uv.y)
+            // flow: two octaves of value noise, 2.5 .. 9 lattice cells a
+            // picture height (evenly in ratio; any coarser and a figure
+            // sits whole on one moment), the finer octave turned so the
+            // lattice never lines up into a grid. Each octave wanders on
+            // slow sines rather than a straight drift (setting off, in
+            // its own lattice cells a second across and down, at 0.07
+            // and 0.05 for the coarse octave and 0.04 and 0.09 for the
+            // fine one), so however long the document runs the noise is
+            // read near its origin, where it stays exact. Only the flow
+            // pattern needs it, the others overwrite it.
+            let mut d = 0.0
+            if k < 0.5 {
+                let f1 = 2.5 * exp(sc * 1.2809)
+                let w1 = vec2(40.0 * sin(t * 0.00175), 40.0 * sin(t * 0.00125))
+                let w2 = vec2(40.0 * sin(t * 0.001), 40.0 * sin(t * 0.00225))
+                let pr = vec2(p.x * 0.8 - p.y * 0.6, p.x * 0.6 + p.y * 0.8)
+                d = 0.65 * self.vnoise2(p * f1 + w1) + 0.35 * self.vnoise2(pr * f1 * 2.3 - w2)
+                d = clamp((d - 0.5) * 1.6 + 0.5, 0.0, 1.0)
+            }
+            if k > 0.5 && k < 1.5 {
+                // cells: the nearest of jittered points in the 3x3 cells
+                // around, each point one moment. A point circles inside
+                // its own cell, so the borders drift but never jump.
+                let q = p * mix(3.0, 14.0, sc)
+                let base = floor(q)
+                let mut best = 9.0
+                let mut pick = 0.0
+                for oy in 0..3 {
+                    for ox in 0..3 {
+                        let cell = base + vec2(float(ox) - 1.0, float(oy) - 1.0)
+                        let h = self.hash2(cell)
+                        let h2 = self.hash2(cell + vec2(19.1, 7.3))
+                        let jitter = vec2(0.5 + 0.4 * sin(0.3 * t + 6.2831853 * h), 0.5 + 0.4 * cos(0.27 * t + 6.2831853 * h2))
+                        let dist = length(cell + jitter - q)
+                        if dist < best {
+                            best = dist
+                            pick = h
+                        }
+                    }
+                }
+                d = pick
+            }
+            if k > 1.5 && k < 2.5 {
+                // mosaic: 4 .. 48 tiles across, new moments on every beat.
+                // The beat count is the song clock (thousands of beats an
+                // hour into a set), so its whole number is folded to 16
+                // seeds before it meets the tile: a raw count would push
+                // the hash's sine so far out that every tile came up alike,
+                // and even 64 seeds put its argument near 8e5, where the
+                // sine loses its precision on some GPUs. With 16 it stays
+                // under about 2e5 on a square picture or any wider.
+                let across = floor(mix(4.0, 48.0, sc))
+                let rows = max(floor(across / aspect + 0.5), 1.0)
+                let id = floor(uv * vec2(across, rows))
+                let seed = modf(floor(self.time_beat.y), 16.0)
+                d = self.hash2(id + vec2(17.0, 31.0) * seed)
+            }
+            if k > 2.5 {
+                // bright: the live picture's brightness, softened over a
+                // small disc so the fine texture of leaves and stone does
+                // not shatter the delay into specks.
+                let lw = vec3(0.299, 0.587, 0.114)
+                let r = vec2(0.02 / aspect, 0.02)
+                let mut l = dot(content.xyz, lw) * 0.12
+                for n in 0..8 {
+                    let a = float(n) * 0.7853982
+                    let o1 = uv + vec2(cos(a), sin(a)) * r
+                    let o2 = uv + vec2(cos(a + 0.3927), sin(a + 0.3927)) * r * 0.5
+                    l = l + dot(self.tex0.sample(clamp(o1, vec2(0.0, 0.0), vec2(1.0, 1.0))).xyz, lw) * 0.06
+                    l = l + dot(self.tex0.sample(clamp(o2, vec2(0.0, 0.0), vec2(1.0, 1.0))).xyz, lw) * 0.05
+                }
+                d = clamp((l - 0.5) * mix(1.0, 4.0, sc) + 0.5, 0.0, 1.0)
+            }
+            // BANDS: fully left smooth, else 2 .. 64 flat moments.
+            let bands = clamp(self.user_b.x, 0.0, 1.0)
+            let n = floor(2.0 + 62.0 * bands * bands)
+            if bands > 0.02 {
+                d = min(floor(d * n), n - 1.0) / max(n - 1.0, 1.0)
+            }
+            d = mix(d, 1.0 - d, flip)
+            let col = self.ring_back(uv, d * depth)
+            return vec4(col.xyz, 1.0)
+        }
+    }
+}

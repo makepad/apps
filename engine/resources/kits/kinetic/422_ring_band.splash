@@ -1,0 +1,1643 @@
+// RINGS — type round a ring, in one of seven forms the FORM dial picks:
+// RING BAND, a band of type tipped toward the camera; ROUNDED RING, a ring
+// of loose letters that winds into a coil and springs open; TWIN RINGS,
+// two broad bands of type linked like chain links; CRESCENT TUBES, a
+// twisted torus wrapped in bands of type; IMPOSSIBLE TYPE, an impossible
+// tribar whose printed faces circulate forever; CURL RING, a flat ribbon
+// ring of type that curls shut like a breaking wave and opens again; GYRO
+// RINGS, three rings of type nested like the gimbals of a gyroscope that
+// tumble round each other. Each form keeps its own words, font, picture
+// and glow (`forms:` below).
+// RING BAND: one long sentence printed round a ring that floats tipped
+// toward the camera: its near half shows the outside, white type on black,
+// and over it the far half shows the inside, pale paper with the same
+// sentence mirrored in black. A narrow black strip runs under the band
+// with the sentence again in small type, sliding along it a little faster.
+// The ring turns in pulls, an eighth of a turn a bar (most of it eased in
+// over the first beat and a half, the rest a steady drift), nods and rolls
+// slowly over eight bars, and a hairline orbit circles it. Small red arrows
+// sit in the gaps between repeats, pointing the way the band reads.
+// ROUNDED RING: the line laid twice (a long one once) round a ring of
+// loose letters (no band), seen from a little above, with two small blocks
+// between the repeats: the line again in small type, and under it a
+// running count of the bar and beat behind a red #. Every four bars the
+// ring breathes: it winds up into a tight coil of three stacked turns
+// while it whips round, then springs open into the ring again, overshooting
+// and settling; in between it turns slowly (the near side moving left) and
+// rocks from side to side, once a bar. Letters on the far side show their
+// backs and sink into the dark; as the ring winds up they dim one by one,
+// and come back one by one as it opens.
+// TWIN RINGS: two broad rings of type the same size, linked like two chain
+// links and standing still: a red ring with white type and a pale ring with
+// black type, each tipped back a little and turned a quarter either way so
+// they cross in an X, each passing through the other's opening with a clear
+// gap. Their near sides cross low in front and their far sides high behind,
+// the red one over the pale one at both. The bands are a quarter of the
+// rings' diameter and the letters fill a little under half their height.
+// The type runs round both rings at an even pace, a turn every eight beats
+// (the near side moving left, new words entering from the end of the
+// line); a sheen of light sweeps round the type and back every eight beats,
+// easing in and out; where a band passes in front it throws a soft shadow
+// on what lies behind it; a black mirror floor gives back a dimmed
+// reflection.
+// CRESCENT TUBES: a twisted torus seen face on, filling the frame, wrapped
+// in four bands of type (white with black type, black with white type) that
+// wind once round the tube on the way round the ring, so the white band
+// reads as a crescent running from the outer rim to a thin tip at the hole.
+// The bands roll over the tube toward the rim, an eighth of a turn a beat.
+// The torus spins clockwise in eased turns, a full turn every five beats,
+// and breathes with it; for ten beats it does only that, then it whirls
+// three extra turns in the next ten, carrying one red hairline along a band
+// edge. ZOOM pulls the camera back into a whole field of such tori that
+// come in from past the frame's corners; the field turns clockwise, a turn
+// every ten beats, and twice every twenty beats draws back to about 60 %
+// and comes in again. The loop closes every twenty beats.
+// IMPOSSIBLE TYPE: an impossible tribar, three square bars joined at right
+// angles into a triangle that cannot exist, drawn as a flat isometric
+// object: the faces that look the same way join round one corner into an L
+// (one band white with black print, one black with white print, one
+// charcoal with white print). Every face is printed with rows of the line
+// set along its bar; at each corner the rows turn on the mitre and carry on
+// round onto the next bar, so the print seems to circulate forever. The
+// rows crawl against their reading direction, with a small surge on every
+// beat; one row of the black band prints in red, a thread round the loop.
+// The hole in the middle shows the ground. The object sways a few degrees
+// over four bars on a black ground; with STROBE up the frame flips between
+// a black and a white ground on the beat (every two beats in the first half
+// of an eight-beat phrase, every beat in the second). A new text pours in
+// from the far end of every band, row after row, led by a thin red edge. In
+// a tall frame each face carries one row fewer, so the letters stay big.
+// CURL RING: one line printed round a wide flat ribbon ring tipped well
+// back, as if on a table seen from the front: a charcoal ribbon with the
+// line in big white capitals, tops toward the hole, a red rule along the
+// fixed inner edge and a small red square between repeats. Every eight
+// beats the ring curls shut and opens again: on beat 1 the outer edge lifts
+// at one point and rolls inward over the type like a breaking wave, a grey
+// curl whose back shows the print through it, mirrored, its shadow
+// darkening the type ahead; the curl runs both ways round until the whole
+// ring is rolled on beat 3, holds a beat, then lets go in the same order
+// and lies flat with a small kick past flat by beat 5. Each phrase the curl
+// starts three eighths of a turn further round; late in the phrase a low
+// ripple runs once round the lip. The line drifts round with a push on
+// every beat (the near side moving left) and the ring rocks a little. A new
+// text lands flat and whirls in, one whole repeat in two beats. The ring
+// fits the frame's shorter side; a tall frame stands it up a little.
+// GYRO RINGS: three flat rings of type nested like the gimbals of a
+// gyroscope inside a fixed bezel of fine ticks, each hung in the next on a
+// pair of small red pivots: the outer ring turns on the upright axis, the
+// middle one on the level axis, the inner one on the upright axis again,
+// with a thin axle through its middle. The outer and inner rings are
+// graphite with the line in white, the middle one white paper with the line
+// in black; each carries the line as many whole times as fit, tops outward,
+// running round (the top moving left), the inner rings a little faster. An
+// eight-beat phrase: for four beats the rings lie locked in one plane, a
+// flat target of words, with a small nod on every beat; on beat 4 the outer
+// ring swings off round the upright axis and a beat later the middle one
+// the other way round the level axis, each a whole turn with a long start
+// and a short swing past (the rings thin to lines and show their backs,
+// the type mirrored), and both lock again on the downbeat. The inner ring
+// turns back against the outer one, so like a rotor it holds its face to
+// the eye. The whole instrument is tipped a little and its tilt circles
+// once every four bars, like a top's precession. A new text whirls once
+// round each ring and settles.
+// Pattern: RING BAND is A PICTURE ON A SURFACE. The glyphs draw the
+// sentence as a seamless 32:1 strip (whole copies, a gap of 2.2 caps
+// between them); `surface(uv)` makes copy 0 the band (u round it, v down
+// it, the top three quarters the big line, the rest the small strip) and
+// copy 1 the orbit; a whole number of strips goes round each line, so the
+// ring has no seam. The ring is sized to the frame's aspect.
+// ROUNDED RING is GLYPHS ON A PATH (no picture: the letters are drawn on
+// the screen). Every element gets an arc position on one track (big copy,
+// small block, big copy, small block); the cycle gives the ring's openness
+// (radius factor), turn and rock; the angle is the arc position over the
+// opened radius, and while the ring is wound a helix offset stacks the
+// turns. Copies 0-1 are the big line, 2-3 the small line, 4.. the counter
+// digits (alphabet shapes). The camera works out the frame's aspect from
+// the default framing and stands back far enough to hold the ring in any
+// frame.
+// TWIN RINGS is A PICTURE ON A SURFACE, FOUR TIMES. The glyphs lay the line
+// end to end along the four rows of the picture, a tape (a letter split by
+// a row end is drawn at both ends); `surface(uv)` makes copies 0 and 1 the
+// two rings (u round from the front, v across) and copies 2 and 3 their
+// mirror images under the floor. The rings share one centre but for a
+// small step along the line where they cross, which links them without
+// touching. The letters keep their size whatever the length of the line: a
+// line that goes round a whole number of times (its gaps opened a little)
+// runs without a seam; a longer one shows only the part that fits and
+// scrolls through, its ends meeting on a stretch of each band that the
+// rings always hide. The pair is sized to the frame's aspect.
+// CRESCENT TUBES is A PICTURE ON A SURFACE: the glyphs draw the line as a
+// seamless strip (whole copies centred in equal slots across a 12.8:1
+// picture); grid copy k is torus k of a 7 x 7 lattice. `surface(uv)` is the
+// front half of the torus (u round the ring, v over the tube from the outer
+// rim to the hole) turned, scaled and placed from the camera share and the
+// zoom; the look winds the bands (tube angle plus ring angle times the
+// twist plus the roll) and prints the strip along each band. Sizes follow
+// the frame's shorter side; the tori stay round at every aspect.
+// IMPOSSIBLE TYPE is A PICTURE AND A SCREEN: the glyphs draw the line once,
+// flat, into a long picture strip (with a block under it carrying the
+// line's period); the backdrop casts each pixel onto the three bars (the
+// first in front of the third: the impossible joint), finds the face, the
+// band, the place along the band and across the bar, and reads the strip.
+// CURL RING is A PICTURE ON A SURFACE: the glyphs draw a seamless strip of
+// whole copies of the line (a 10:1 picture); `surface(uv)` lays the strip
+// once round a ribbon ring (u round it, v across it from the fixed inner
+// edge) and rolls its cross-section up as a tightening spiral from the
+// outer edge, the roll set by angle and beat; the look prints the strip on
+// the front, the print-through on the back.
+// GYRO RINGS is A PICTURE ON A SURFACE: the glyphs draw RING BAND's strip;
+// grid copy 0 is the bezel, 1-3 the rings (u round from the top,
+// clockwise; v across, from the outer edge), 4-9 the pivots, 10 the axle.
+// The camera kernel works out the gimbal angles for the phrase and hands
+// them to `surface(uv)` through the share; the look reads copy 0 of the
+// strip a whole number of times round each ring at the type's own
+// proportions. The instrument is sized to the frame's shorter side.
+// Dials: FORM (seven equal ranges: RING BAND, ROUNDED RING, TWIN RINGS,
+// CRESCENT TUBES, IMPOSSIBLE TYPE, CURL RING, GYRO RINGS), SPEED (RING
+// BAND: the small strip's slide; ROUNDED RING: the slow turn; TWIN RINGS:
+// how fast the type runs round; CRESCENT TUBES: how fast the bands roll;
+// IMPOSSIBLE TYPE: how fast the print crawls; CURL RING: how fast the line
+// drifts round; GYRO RINGS: how fast the type runs round the rings), ROCK
+// (RING BAND: how far the ring nods and rolls about its tipped pose,
+// still .. three times the stock; ROUNDED RING: how far it rocks;
+// IMPOSSIBLE TYPE: how far the object sways; CURL RING: how far the ring
+// tips and sways; GYRO RINGS: how far the instrument is tipped as it
+// precesses), PULL (RING BAND: how much of each bar's turn comes as a
+// pull), OPEN (ROUNDED RING: how far the coil winds, tight .. hardly at
+// all; CURL RING: how far the curl rolls in, the whole ribbon .. only the
+// lip), TEXT
+// SIZE (TWIN RINGS: the letters' height on the band), ORBIT (RING BAND: the
+// hairline orbit's brightness), MIRROR (TWIN RINGS: the reflection's
+// strength), SMALL (ROUNDED RING: the small blocks' size), ZOOM (CRESCENT
+// TUBES: 0 one torus filling the frame, up to the whole field at 1), TWIST
+// (CRESCENT TUBES: half turns of the bands round the tube per trip round
+// the ring: 0, 1, 2 (the rest), 3, 4), PULLBACK (CRESCENT TUBES: how far
+// the field draws back), ROWS (IMPOSSIBLE TYPE: rows of print a face, one
+// to four; two at the default), STROBE (IMPOSSIBLE TYPE: ground flips: off
+// at the bottom and by default, every beat at the top), TUMBLE (GYRO RINGS: how far the
+// rings turn each phrase: none (they rock out and back), one turn (the
+// middle of the dial), two), BEAT (how hard the beat drives the motion: 0
+// glides with no hits on the beat, 1 the full beat; a light touch by
+// default. RING BAND: the bar's pull blends into a steady turn at the same
+// pace. ROUNDED RING: the coil winds and opens softly, with no spring past
+// open, and its whip blends into a turn that is slow while the ring is open
+// and quicker while it is wound, three turns a cycle as before; the beat
+// digit's flash fades. TWIN RINGS has nothing on the beat. CRESCENT TUBES:
+// the eased turns blend into a steady spin at the same pace, the breath
+// fades, the field's draw-back eases out and in. IMPOSSIBLE TYPE: the
+// crawl's surge fades, and STROBE's flips fade with BEAT (their contrast
+// with its square: a faint lift by default, none at 0). CURL RING: the
+// drift's push on every beat blends into a steady drift, and the curl lets
+// go softly with no kick past flat. GYRO RINGS: the nod on every beat
+// fades, and the tumble eases in and out, each ring a little earlier and
+// landing at its own moment, so the two no longer swing past and land
+// together on the downbeat; the rings still lie locked for most of each
+// phrase).
+fn rr_seg(u, a, b) { clamp((u - a) / max(b - a, 0.0001), 0.0, 1.0) }
+// ROUNDED RING's cycle (16 beats): (openness, turn, rock, fade-in clock).
+fn rr_cycle(beat, wind_amt, rock_amt, turn_amt, bamt) {
+    let u = wrap(beat, 16.0)
+    let lo = 1.0 - 0.58 * clamp(wind_amt, 0.0, 1.5)
+    // Open: springs out over 1.5 beats past 1, settles by beat 3; swells
+    // from beat 13, closes over the last beat.
+    let a = rr_seg(u, 0.0, 1.5)
+    let ea = 1.0 - pow(1.0 - a, 3.0)
+    let b = rr_seg(u, 1.5, 3.0)
+    let eb = b * b * (3.0 - 2.0 * b)
+    let c = rr_seg(u, 13.0, 15.0)
+    let d = rr_seg(u, 15.0, 16.0)
+    let ed = d * d
+    let open0 = mix(lo, 1.16, ea) + (1.0 - 1.16) * eb * step(1.5, u)
+    let open1 = 1.0 + 0.12 * c * c * (3.0 - 2.0 * c)
+    let open_b = if u < 13.0 { open0 } else { mix(open1, lo, ed) }
+    // BEAT: toward a soft breath (no spring past open, no snap shut): it
+    // opens over the first three beats and winds over the last three, eased
+    // at both ends.
+    let so = rr_seg(u, 0.0, 3.0)
+    let sw = rr_seg(u, 13.0, 16.0)
+    let open_s = if u < 13.0 { mix(lo, 1.0, so * so * (3.0 - 2.0 * so)) } else { mix(1.0, lo, sw * sw * (3.0 - 2.0 * sw)) }
+    let open = open_b + (open_s - open_b) * (1.0 - bamt)
+    // Turn, always forward (the near side moves left): a whip of one
+    // turn, a slow stretch, a wind-up turn and a settle as it closes; the
+    // SPEED dial shares the slow stretch and the settle so a cycle is
+    // always three whole turns (seamless at any setting).
+    let w1 = 1.0 - pow(1.0 - rr_seg(u, 0.0, 3.0), 3.0)
+    let w2 = rr_seg(u, 3.0, 13.0)
+    let w3 = pow(rr_seg(u, 13.0, 15.2), 2.0)
+    let w4 = 1.0 - pow(1.0 - rr_seg(u, 15.2, 16.0), 2.0)
+    let k = clamp(turn_amt, 0.2, 1.3)
+    let turn_b = w1 + 0.75 * k * w2 + w3 + (1.0 - 0.75 * k) * w4
+    // BEAT: toward a turn without the whip, still three turns a cycle: its
+    // speed swells and ebbs smoothly, quickest while the ring is wound and
+    // as slow as the slow stretch while it is open.
+    let turn_s = u * 3.0 / 16.0 + (3.0 - 1.2 * k) / TAU * sin(u * TAU / 16.0)
+    let turn = (turn_b + (turn_s - turn_b) * (1.0 - bamt)) * TAU
+    // Rock: once a bar between the bursts.
+    let env = smoothstep(3.0, 4.5, u) * (1.0 - smoothstep(11.5, 13.0, u))
+    let rock = 0.2 * rock_amt * sin((u - 3.0) * PI * 0.5) * env
+    vec4(open, turn, rock, u)
+}
+// ROUNDED RING's track: (big copy width + gap, small block width,
+// circumference, repeats): the line goes round twice, or once when it is
+// long.
+fn rr_track(width, size, small) {
+    let gap = size * 1.5
+    let ws = max(width * 0.3 * small, size * 1.15 * small)
+    let reps = if width > size * 14.0 { 1.0 } else { 2.0 }
+    vec4(width + 2.0 * gap, ws, reps * (width + 2.0 * gap + ws), reps)
+}
+fn rr_rot(q, v) {
+    let t = vec3(q.y * v.z - q.z * v.y, q.z * v.x - q.x * v.z, q.x * v.y - q.y * v.x) * 2.0
+    v + t * q.w + vec3(q.y * t.z - q.z * t.y, q.z * t.x - q.x * t.z, q.x * t.y - q.y * t.x)
+}
+// CRESCENT TUBES: a cubic ease from (0,0) to (1,1) with handles (ax, ay)
+// and (bx, by), solved for x by halving.
+fn ease_bez(x, ax, ay, bx, by) {
+    let lo = 0.0
+    let hi = 1.0
+    let i = 0.0
+    let xc = clamp(x, 0.0, 1.0)
+    while i < 22.0 {
+        let s = (lo + hi) * 0.5
+        let u = 1.0 - s
+        let xs = 3.0 * u * u * s * ax + 3.0 * u * s * s * bx + s * s * s
+        lo = if xs < xc { s } else { lo }
+        hi = if xs < xc { hi } else { s }
+        i = i + 1.0
+    }
+    let s = (lo + hi) * 0.5
+    let u = 1.0 - s
+    3.0 * u * u * s * ay + 3.0 * u * s * s * by + s * s * s
+}
+// CRESCENT TUBES: the draw-back for beats x since it began: out in one beat
+// (quick, then settling), held a beat, in over one beat (slow, then quick).
+// Below full BEAT it eases toward one soft breath over the same three beats.
+fn zoom_dip(x, bamt) {
+    let a = ease_bez(x / 0.9867, 0.3333, 0.3333, 0.0, 1.0)
+    let b = 1.0 - ease_bez((x - 1.9733) / 0.9867, 1.0, 0.0, 0.6667, 0.6667)
+    let up = step(0.0, x) * (1.0 - step(0.9867, x))
+    let hold = step(0.9867, x) * (1.0 - step(1.9733, x))
+    let down = step(1.9733, x) * (1.0 - step(2.96, x))
+    let hard = a * up + hold + b * down
+    let soft = (0.5 - 0.5 * cos(x * TAU / 2.96)) * step(0.0, x) * (1.0 - step(2.96, x))
+    hard + (soft - hard) * (1.0 - bamt)
+}
+// IMPOSSIBLE TYPE: glyph i's place along the text laid out as one run (its
+// lines end to end, a word gap between them), from the run's start, and
+// the run's width: (x, width) in kernel units.
+fn ip_run(i, n) {
+    let gi = glyphs[int(i)]
+    let gap = 0.5 * size
+    let total = 0.0
+    let before = 0.0
+    let mine_lo = 0.0
+    for l in 0..6 {
+        let lo = 1000000.0
+        let hi = -1000000.0
+        for k in 0..64 {
+            if float(k) < n - 0.5 {
+                let gk = glyphs[k]
+                if abs(gk.line - float(l)) < 0.5 {
+                    lo = min(lo, gk.rest.x - gk.size.x * 0.5)
+                    hi = max(hi, gk.rest.x + gk.size.x * 0.5)
+                }
+            }
+        }
+        if hi > lo {
+            if abs(gi.line - float(l)) < 0.5 {
+                before = total
+                mine_lo = lo
+            }
+            total = total + (hi - lo) + gap
+        }
+    }
+    vec2(before + gi.rest.x - mine_lo, max(total - gap, 0.001))
+}
+// GYRO RINGS: an ease from 0 to 1 over x in 0..1 that starts softly and
+// swings a little past before it lands (zero speed at both ends).
+fn gy_ease(x) {
+    let t = clamp(x, 0.0, 1.0)
+    let u = t * t
+    let s = 0.9
+    let k = u - 1.0
+    1.0 + (s + 1.0) * k * k * k + s * k * k
+}
+// GYRO RINGS: one ring's angle at phrase beat u: a tumble from beat t0
+// landing on beat t1 (8 at full BEAT), `turns` whole turns (none: out a
+// little under a radian and back), its sense `sg`. Below full BEAT the
+// swing past blends toward an ease in and out.
+fn gy_angle(u, t0, t1, turns, sg, bamt) {
+    let x = clamp((u - t0) / (t1 - t0), 0.0, 1.0)
+    let e0 = gy_ease(x)
+    let e = e0 + (x * x * (3.0 - 2.0 * x) - e0) * (1.0 - bamt)
+    let whole = turns * 6.2831853 * e
+    let rock = 0.95 * sin(3.1415927 * clamp(x * x * (3.0 - 2.0 * x), 0.0, 1.0))
+    sg * (if turns < 0.5 { rock } else { whole })
+}
+Kinetic{
+    name: "RINGS"
+    text: "KINETIC TYPE PUTS EVERY WORD IN MOTION. LET THE LETTERS DANCE."
+    case: @upper  font: @roboto  weight: 780  axes: {wdth: 112}
+    depth: 0.0  copies: 16
+    picture: {width: 4096 height: 128 view: 2.0}
+    grid: {u: 256 v: 4 copies: 2}
+    colors: {bg: #x000000 a: #xffffff b: #x111111 c: #xff0000}
+    dials: {form: 0.1 speed: 0.5 rock: 0.5 pull: 0.5 open: 0.5 text_size: 0.5 orbit: 0.5 mirror: 0.5 small: 0.5 zoom: 0.0 twist: 0.5 pullback: 0.5 rows: 0.5 strobe: 0.0 tumble: 0.5 beat_amt: 0.25}
+    post: [Glow{threshold: 0.98 strength: 0.2}]
+    forms: [
+        {name: "RING BAND"},
+        {name: "ROUNDED RING" text: "SPLASH TYPE" font: @roboto weight: 760 axes: {wdth: 128} size: 1.0 copies: 14 alphabet: "0123456789:#" camera: {fov: 34} picture: nil grid: nil colors: {b: #x1a1a1a} post: [Glow{threshold: 0.95 strength: 0.3}]},
+        {name: "TWIN RINGS" text: "SPINNING WORDS" font: @inter weight: 650 copies: 2 picture: {width: 2048 height: 1024 view: 8.0} grid: {u: 256 v: 2 copies: 4} colors: {b: #x0c0c0c} post: [Glow{threshold: 0.92 strength: 0.3}]},
+        {name: "CRESCENT TUBES" text: "KEEP IT ROLLING" font: @inter weight: 600 copies: 12 picture: {width: 2048 height: 160 view: 2.0} grid: {u: 144 v: 36 copies: 49} colors: {b: #x000000} post: []},
+        {name: "IMPOSSIBLE TYPE" text: "ENDLESS TYPE" font: @roboto weight: 800 axes: {wdth: 72} size: 1.0 alphabet: "|" copies: 2 picture: {width: 4096 height: 128 view: 1.0} grid: nil colors: {b: #x333333} post: []},
+        {name: "CURL RING" text: "CURLING WORDS" font: @roboto weight: 700 axes: {wdth: 100} copies: 8 picture: {width: 1280 height: 128 view: 2.0} grid: {u: 240 v: 56 copies: 1} colors: {b: #x161616} post: [Glow{threshold: 0.95 strength: 0.18}]},
+        {name: "GYRO RINGS" text: "LETTERS IN ORBIT" font: @mono weight: 700 copies: 16 picture: {width: 4096 height: 128 view: 2.0} grid: {u: 256 v: 2 copies: 11} colors: {b: #x151515} post: [Glow{threshold: 0.93 strength: 0.18}]}
+    ]
+    glyph: fn(g, o) {
+        let fm = floor(clamp(form, 0.0, 0.9999) * 7.0)
+        // RING BAND's strip is worked out for every form (it is cheap);
+        // the other forms then work out their own record over it. The record is written once, at the end: written inside a
+        // branch, every element of every form runs slower.
+        let o_rot = o.rot
+        let o_shape = o.shape
+        let o_attr = o.attr
+        // RING BAND. The strip: whole copies of the line with a gap,
+        // the line box about 60 % of the strip's height.
+        let gap = size * 2.2
+        let k0 = 0.6 * view_h / max(height, 0.001)
+        let n0 = max(floor(view_w / ((width + gap) * k0) + 0.5), 1.0)
+        let n = if view_w / (n0 * (width + gap)) * height > 0.8 * view_h { n0 + 1.0 } else { n0 }
+        let k = view_w / (n * (width + gap))
+        let per = view_w / n
+        let x = 0.0 - view_w * 0.5 + (g.copy + 0.5) * per
+        let show = if g.copy > n - 0.5 { 0.0 } else { 1.0 }
+        let o_pos = vec3(x + g.rest.x * k, g.rest.y * k, 0.0)
+        let o_scale = vec3(k * show)
+        // GYRO RINGS draws RING BAND's strip: no branch of its own.
+        if fm > 0.5 && fm < 5.5 {
+            if fm < 1.5 {
+                // ROUNDED RING.
+                let sm = knob(small)
+                let tr = rr_track(width, size, sm)
+                let circ = tr.z
+                let rad = circ / TAU
+                let cy = rr_cycle(beat, knob(open), knob(rock), knob(speed), beat_amt)
+                let n = max(g.count, 1.0)
+                let c = g.copy
+                let blk_a = tr.x * 0.5 + tr.y * 0.5
+                let blk_b = circ * 0.5 + blk_a
+                let s = g.rest.x
+                let y = g.rest.y
+                let k = 1.0
+                let shp = g.shape
+                let red = 0.0
+                let digit = 0.0
+                if c > 0.5 && c < 1.5 {
+                    s = circ * 0.5 + g.rest.x
+                    k = if tr.w > 1.5 { 1.0 } else { 0.0 }
+                }
+                if c > 1.5 && c < 3.5 {
+                    // The small line, above the middle of its block.
+                    let ks = 0.3 * sm
+                    s = mix(blk_a, blk_b, c - 2.0) + g.rest.x * ks
+                    y = size * 0.36 * sm + g.rest.y * ks
+                    k = if c - 2.0 < tr.w - 0.5 { ks } else { 0.0 }
+                }
+                if c > 3.5 {
+                    // The counter: # bar bar : beat, under the small line.
+                    let j = (c - 4.0) * n + g.index
+                    let blk = floor(j / 5.0)
+                    let ch = j - blk * 5.0
+                    let bar_n = wrap(floor(beat / 4.0), 100.0)
+                    let bt = floor(wrap(beat, 4.0)) + 1.0
+                    let tens = floor(bar_n / 10.0)
+                    let ones = bar_n - tens * 10.0
+                    let code = if ch < 0.5 { 11.0 } elif ch < 1.5 { tens } elif ch < 2.5 { ones } elif ch < 3.5 { 10.0 } else { bt }
+                    shp = alpha0 + code
+                    red = if ch < 0.5 { 1.0 } else { 0.0 }
+                    digit = if ch > 3.5 { 1.0 } else { 0.0 }
+                    let ks = 0.27 * sm
+                    s = mix(blk_a, blk_b, blk) + (ch - 2.0) * size * 0.68 * ks
+                    y = 0.0 - size * 0.36 * sm
+                    k = if blk > tr.w - 0.5 { 0.0 } else { ks }
+                }
+                // Around the ring: the arc over the opened radius; while wound,
+                // a helix offset stacks the turns.
+                let op = max(cy.x, 0.2)
+                let th = s / (rad * op) - cy.y
+                let t = s / circ - 0.33
+                let pitch = size * 1.3 * clamp((1.0 - op) / 0.5, 0.0, 1.0)
+                let p = vec3(sin(th) * rad * op, y - t / op * pitch, cos(th) * rad * op)
+                let qr = quat_mul(qz(cy.z), qx(0.0 - cy.z * 0.35))
+                o_pos = rr_rot(qr, p)
+                o_rot = quat_mul(qr, qy(th))
+                o_scale = vec3(k, k, k)
+                o_shape = shp
+                // Front-ness, a staggered fade (down as it winds, up as it
+                // opens), the red #, the beat digit's flash.
+                let hs = hash1(g.index * 3.17 + c * 7.31 + 0.5)
+                let fin = clamp((cy.w - 0.1 - hs * 1.6) / 0.5, 0.0, 1.0)
+                let fout = 1.0 - clamp((cy.w - 13.6 - hs * 1.6) / 0.5, 0.0, 1.0)
+                o_attr = vec4(0.5 + 0.5 * cos(th), min(fin, fout), red, digit * pulse * beat_amt)
+            } elif fm > 4.5 {
+                // CURL RING. The strip: whole copies of the line with a gap
+                // of 1.6 caps, the line box about 70 % of the strip's height.
+                let gap = size * 1.6
+                let k0 = 0.7 * view_h / max(height, 0.001)
+                let n0 = max(floor(view_w / ((width + gap) * k0) + 0.5), 1.0)
+                let n = if view_w / (n0 * (width + gap)) * height > 0.95 * view_h { n0 + 1.0 } else { n0 }
+                let k = view_w / (n * (width + gap))
+                let per = view_w / n
+                let x = 0.0 - view_w * 0.5 + (g.copy + 0.5) * per
+                let show = if g.copy > n - 0.5 { 0.0 } else { 1.0 }
+                o_pos = vec3(x + g.rest.x * k, g.rest.y * k, 0.0)
+                o_scale = vec3(k * show)
+            } elif fm > 3.5 {
+                // IMPOSSIBLE TYPE. The strip: the line once along the top
+                // four fifths of the picture, half a gap before it, caps
+                // about half the strip (smaller only when a long line would
+                // not fit); under it, glyph 0's second copy is a block
+                // carrying the period (line plus gap) as a fraction of the
+                // picture's width, in two parts (coarse, fine).
+                let r = ip_run(g.index, g.count)
+                let gap = 1.0 * size
+                let per = r.y + gap
+                let sh = 0.8 * view_h
+                let k = min(0.62 * sh / size, (view_w - 0.2) / per)
+                if g.copy < 0.5 {
+                    let x = 0.0 - view_w * 0.5 + (gap * 0.5 + r.x) * k
+                    let y = view_h * 0.5 - sh * 0.5 + (g.rest.y - g.line_c.y) * k
+                    o_pos = vec3(x, y, 0.0)
+                    o_scale = vec3(k)
+                    o_attr = vec4(0.0, 0.0, 0.0, 0.0)
+                } else {
+                    let f = per * k / view_w
+                    let hi = floor(f * 255.0) / 255.0
+                    let lo = f * 255.0 - floor(f * 255.0)
+                    o_pos = vec3(0.0 - view_w * 0.5 + 0.5, 0.0 - view_h * 0.4, 0.0)
+                    o_shape = if alphas > 0.5 { alpha0 } else { g.shape }
+                    o_scale = vec3(3.0 / size, 0.08 / size, 1.0) * (1.0 - step(0.5, g.index))
+                    o_attr = vec4(hi, lo, 1.0, 0.0)
+                }
+            } elif fm > 2.5 {
+                // CRESCENT TUBES. The strip: whole copies of the line
+                // centred in equal slots across the picture, the caps two
+                // thirds of its height; a line too long for one slot shrinks
+                // to fit.
+                let gap = size * 1.5
+                let kt = 0.66 * view_h / max(size, 0.001)
+                let n = max(floor(view_w / ((width + gap) * kt)), 1.0)
+                let k = min(kt, view_w / (n * (width + gap)))
+                let per = view_w / n
+                let x = 0.0 - view_w * 0.5 + (g.copy + 0.5) * per
+                let show = if g.copy > n - 0.5 { 0.0 } else { 1.0 }
+                o_pos = vec3(x + g.rest.x * k, g.rest.y * k, 0.0)
+                o_scale = vec3(k * show)
+            } else {
+                // TWIN RINGS. The tape: four rows of the picture end to end,
+                // the letters at 0.47 of a row (a band's height) at TEXT SIZE
+                // 0.5, shrunk only past four rows of text. Copy 1 of a letter a
+                // row end splits is its other half on the next (or the last)
+                // row.
+                let row_h = view_h / 4.0
+                let row_len = view_w
+                let gap = size * 1.6
+                let k = min(0.47 * knob(text_size) * row_h / max(height, size * 0.5), 4.0 * row_len * 0.97 / (width + gap))
+                let sc = (g.rest.x + width * 0.5 + gap * 0.25) * k
+                let r = floor(sc / row_len)
+                let x = sc - r * row_len
+                let hw = g.size.x * 0.5 * k + size * 0.05
+                let twin = step(0.5, g.copy)
+                let past_end = step(row_len, x + hw)
+                let past_start = step(x - hw, 0.0) * (1.0 - past_end)
+                let hop = twin * (past_end - past_start)
+                let rr = r + hop
+                let xx = x - hop * row_len
+                let show = 1.0 - twin * (1.0 - max(past_end, past_start))
+                o_pos = vec3(xx - row_len * 0.5, view_h * 0.5 - (rr + 0.5) * row_h + g.rest.y * k, 0.0)
+                o_scale = vec3(k * show)
+            }
+        }
+        o.pos = o_pos
+        o.rot = o_rot
+        o.scale = o_scale
+        o.shape = o_shape
+        o.attr = o_attr
+    }
+    camera_fn: fn(c) {
+        let fm = floor(clamp(form, 0.0, 0.9999) * 7.0)
+        if fm < 0.5 {
+            c.eye = vec3(0.0, 0.7, 9.0)
+            c.target = vec3(0.0, 0.0, 0.0)
+            c.fov = 30.0
+        } elif fm < 1.5 {
+            // From a little above; far enough back to hold the ring in this
+            // frame. The default framing's distance gives the aspect: when
+            // the line's width decides it, dist = 0.575 width / (aspect
+            // tan), otherwise that is a lower bound, which only stands the
+            // camera further back.
+            let tn = tan(34.0 * PI / 360.0)
+            let asp = clamp(width * 0.575 / max(c.eye.z * tn, 0.001), 0.4, 3.0)
+            let tr = rr_track(width, size, knob(small))
+            let rad = tr.z / TAU
+            let el = mix(0.72, 0.36, clamp((asp - 0.56) / 1.0, 0.0, 1.0))
+            let dh = (rad * 1.18 + size * 0.7) / (tn * asp) + rad * 0.3
+            let dv = (rad * 1.2 * sin(el) + size * 1.6) / tn + rad * 0.45
+            let d = max(dh, dv) * 1.12
+            c.eye = vec3(sin(time * 0.11) * rad * 0.04, sin(el) * d, cos(el) * d)
+            c.target = vec3(0.0, 0.0 - size * 0.25, 0.0)
+            c.fov = 34.0
+        } elif fm < 2.5 {
+            // Straight on at the pair's centre, a long lens: the rings span
+            // a little over half the frame's height.
+            c.eye = vec3(0.0, 0.0, 13.04)
+            c.target = vec3(0.0, 0.0, 0.0)
+            c.fov = 24.7
+        } elif fm < 3.5 {
+            // CRESCENT TUBES: a long lens straight at the field; the share
+            // carries the loop's moves for the shaders: (field turn,
+            // draw-back, own turn, breath).
+            c.eye = vec3(0.0, 0.0, 30.0)
+            c.target = vec3(0.0, 0.0, 0.0)
+            c.fov = 10.36
+            let lb = beat - 20.0 * floor(beat / 20.0)
+            // The field: a clockwise turn every ten beats.
+            let fld = lb * 0.62831853
+            // Each torus: a clockwise turn every five beats, eased hard at
+            // both ends, and its breath (1.38 at the ends, 1.10 at the
+            // middle).
+            let tb = lb / 5.0
+            let tk = floor(tb)
+            let tu = tb - tk
+            // BEAT: the eased turns blend toward a steady spin at the same
+            // pace, and the breath fades (toward the size at rest).
+            let ost = tk + ease_bez(tu, 0.84, 0.0, 0.29, 1.0)
+            let own = (ost + (tb - ost) * (1.0 - beat_amt)) * 6.2831853
+            let dn = ease_bez(tu * 2.0, 1.0, 0.0, 0.6667, 0.3333)
+            let upb = ease_bez(tu * 2.0 - 1.0, 0.3333, 0.3333, 0.24, 1.0)
+            let br0 = if tu < 0.5 { 1.38 - 0.28 * dn } else { 1.10 + 0.28 * upb }
+            let br = br0 + (1.38 - br0) * (1.0 - beat_amt)
+            // The draw-back: at 0.72 and 13.68 beats of the loop, as deep as
+            // the camera is zoomed out.
+            let z = 1.0 - 0.39 * knob(pullback) * clamp(zoom, 0.0, 1.0) * (zoom_dip(lb - 0.72, beat_amt) + zoom_dip(lb - 13.68, beat_amt))
+            c.share = vec4(fld, z, own, br)
+        } elif fm > 5.5 {
+            // GYRO RINGS: straight in from the front; the share carries the
+            // gimbal angles (outer, middle, inner) for the vertex stage.
+            c.eye = vec3(0.0, 0.0, 10.0)
+            c.target = vec3(0.0, 0.0, 0.0)
+            c.fov = 30.0
+            let u = beat - 8.0 * floor(beat / 8.0)
+            let turns = floor(clamp(tumble, 0.0, 0.9999) * 3.0)
+            // A small nod on every beat (out, back past and settled), each
+            // ring its own way.
+            let f = fract(beat)
+            let nod = 0.1 * sin(f * 6.2831853) * exp(0.0 - f * 3.5) * beat_amt
+            // The outer ring sets off on beat 4, the middle one a beat later
+            // the other way (both landing on the downbeat); the inner one
+            // turns back against the outer one in its own frame, so like a
+            // rotor it holds its face to the eye. BEAT: below full BEAT the
+            // tumbles move off the beat (the outer ring from 3.5 to 7.25,
+            // the middle one from 4.5 to 7.75), so they no longer land
+            // together on the downbeat.
+            let calm = 1.0 - beat_amt
+            let a1 = gy_angle(u, 4.0 + (3.5 - 4.0) * calm, 8.0 + (7.25 - 8.0) * calm, turns, 1.0, beat_amt)
+            let a2 = gy_angle(u, 5.0 + (4.5 - 5.0) * calm, 8.0 + (7.75 - 8.0) * calm, turns, -1.0, beat_amt) - nod * 0.8
+            let a3 = nod * 0.6 - a1
+            c.share = vec4(a1 + nod, a2, a3, 0.0)
+        } elif fm > 4.5 {
+            // CURL RING: straight in from the front.
+            c.eye = vec3(0.0, 0.0, 11.0)
+            c.target = vec3(0.0, 0.0, 0.0)
+            c.fov = 27.0
+        }
+        // IMPOSSIBLE TYPE draws on the backdrop: the default framing.
+    }
+    // ---- RING BAND ----
+    // THE TURN (vertex stage): an eighth of a turn a bar, part of it a
+    // pull eased in over 1.5 beats, the rest a steady drift.
+    turn_v: fn() -> float {
+        let bars = self.beat / 4.0
+        let fb = fract(bars)
+        let x = clamp(fb * 4.0 / 1.5, 0.0, 1.0)
+        let e = 1.0 - pow(1.0 - x, 3.0)
+        let pl = clamp(0.25 + 0.6 * self.p.w, 0.0, 0.95)
+        // BEAT: the pull blends toward a steady turn at the same pace.
+        let st = floor(bars) + pl * e + (1.0 - pl) * fb
+        return 0.0 - 6.2831853 / 8.0 * (st + (bars - st) * (1.0 - self.beat_amt()))
+    }
+    // The ring's radius for the frame's aspect.
+    radius_v: fn() -> float {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        return 2.55 * clamp(asp / 1.6, 0.45, 1.0)
+    }
+    rb_surface: fn(uv: vec2) -> vec3 {
+        let r = self.radius_v()
+        let h = r * 0.3
+        let id = floor(self.attr.x + 0.5)
+        let a = uv.x * 6.2831853 + self.turn_v()
+        let mut p = vec3(sin(a) * r, (0.5 - uv.y) * h, cos(a) * r)
+        if id > 0.5 {
+            // The orbit: a hairline band round the ring, a little below
+            // its middle, not turning.
+            let ao = uv.x * 6.2831853
+            let ro = r * 1.2
+            p = vec3(sin(ao) * ro, (0.5 - uv.y) * r * 0.012 - h * 0.15, cos(ao) * ro)
+        }
+        // Tipped toward the camera (0.36) and rolled (-0.17), the stock
+        // pose (other angles come from the deck's view gizmo), both rocking
+        // about it over 8 bars: ROCK sets how far, still at 0 to three times
+        // the stock at 1. The stock lines stand, their factors held at the
+        // dial's rest (so they compile as they did).
+        let off = step(0.0001, abs(self.p.z - 0.5))
+        let rd = clamp(self.p.z, 0.0, 1.0)
+        let nd = knob(mix(self.p.z, 0.5, off))
+        let nr = mix(nd, (rd * 2.0) * (0.5 + rd), off)
+        let tip = 0.36 * nd + 0.07 * nr * sin(self.beat * 6.2831853 / 32.0)
+        let roll = 0.0 - 0.17 * nd + 0.05 * nr * sin(self.beat * 6.2831853 / 64.0 + 1.3)
+        let q = vec3(p.x, p.y * cos(tip) - p.z * sin(tip), p.y * sin(tip) + p.z * cos(tip))
+        return vec3(q.x * cos(roll) - q.y * sin(roll), q.x * sin(roll) + q.y * cos(roll), q.z)
+    }
+    radius_p: fn() -> float {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        return 2.55 * clamp(asp / 1.6, 0.45, 1.0)
+    }
+    // The strip's copies across the picture (as the glyph fn lays them).
+    strip_n: fn() -> float {
+        let sz = self.k_text.x
+        let tw = self.k_misc.z + sz * 2.2
+        let k0 = 0.6 * 2.0 * sz / max(self.k_misc.w, 0.001)
+        let n0 = max(floor(64.0 * sz / (tw * k0) + 0.5), 1.0)
+        let mut n = n0
+        if 64.0 * sz / (n0 * tw) * self.k_misc.w > 1.6 * sz {
+            n = n0 + 1.0
+        }
+        return n
+    }
+    rb_look: fn() -> vec4 {
+        let id = floor(self.attr.x + 0.5)
+        let nn = self.n()
+        let vd = self.vd()
+        if id > 0.5 {
+            // The orbit: long grey dashes, brighter on the near side.
+            let dsh = fract(self.luv.x * 96.0)
+            let fw = self.fwidth(self.luv.x * 96.0)
+            let on = smoothstep(0.0, fw * 1.5, dsh) * (1.0 - smoothstep(0.62 - fw * 1.5, 0.62, dsh))
+            let near = clamp(dot(normalize(self.wpos), normalize(self.eye())) * 0.5 + 0.5, 0.0, 1.0)
+            let gl = (0.18 + 0.4 * near) * knob(self.p_b.z)
+            return vec4(vec3(gl, gl, gl), on)
+        }
+        let r = self.radius_p()
+        let h = r * 0.3
+        let n = self.strip_n()
+        let v = self.luv.y
+        let split = 0.74
+        let big = 1.0 - step(split, v)
+        // Row geometry: height in world units and how many strips go round.
+        let rowh = mix(h * (1.0 - split), h * split, big)
+        let a_row = 6.2831853 * r / rowh
+        let m = max(floor(a_row / 32.0 + 0.5), 1.0)
+        let ly = mix((v - split) / (1.0 - split), v / split, big)
+        let slide = (1.0 - big) * fract(self.beat / 32.0 * knob(self.p.y))
+        let tu = fract(self.luv.x * m + slide)
+        let ink = self.ink(vec2(tu, 0.04 + 0.92 * ly))
+        // A red arrow in the gap between copies (big line only), pointing
+        // the way the line reads; the gap is at a copy cell's edge.
+        let cell = a_row / m / n
+        let cx = (fract(tu * n + 0.5) - 0.5) * cell
+        let ay = abs(ly - 0.5)
+        let aw = 0.15
+        let tri = (aw - cx) / (2.0 * aw) * 0.36 - ay
+        let fa = self.fwidth(cx) + self.fwidth(ly)
+        // Only every so many gaps carries one: two or three round the ring.
+        let gi = modf(floor(tu * n + 0.5), n)
+        let every = max(ceil(n * m / 3.0), 1.0)
+        let pick = 1.0 - step(0.5, modf(gi + m * 0.0, every))
+        let arrow = smoothstep(0.0, fa, tri) * step(0.0 - aw, cx) * step(cx, aw) * big * pick
+        // The face toward the eye: the outside is black with white type,
+        // the inside paper with the type mirrored in black (the grid's own
+        // normal points into the ring).
+        let inside = step(0.0, dot(self.nrm, vd))
+        let kd = normalize(vec3(0.4, 0.75, 0.55))
+        let key = max(dot(nn, kd), 0.0)
+        let facing = clamp(dot(nn, vd), 0.0, 1.0)
+        let sp = pow(max(dot(nn, normalize(kd + vd)), 0.0), 40.0)
+        let paper = vec3(0.92, 0.92, 0.9) * (0.62 + 0.28 * key + 0.18 * facing)
+        let lit_in = paper.mix(self.col_b.xyz, ink) + vec3(1.0, 1.0, 1.0) * sp * 0.12
+        let lit_out = (self.col_b.xyz * 1.2).mix(self.col_a.xyz * (0.8 + 0.2 * facing), ink) * (0.55 + 0.45 * facing) + vec3(1.0, 1.0, 1.0) * sp * 0.22 * (1.0 - ink)
+        // The small strip: black with white type on both faces.
+        let strip = (self.col_b.xyz * 0.6).mix(self.col_a.xyz * (0.7 + 0.25 * facing), ink)
+        let mut rgb = lit_out.mix(lit_in, inside)
+        rgb = rgb.mix(strip, 1.0 - big)
+        rgb = rgb.mix(self.col_c.xyz, arrow)
+        // Hairlines at the band's edges and between the two lines.
+        let fv = self.fwidth(v)
+        let e1 = 1.0 - smoothstep(fv * 0.5, fv * 2.0, min(v, 1.0 - v))
+        let e2 = 1.0 - smoothstep(fv * 0.4, fv * 1.6, abs(v - split))
+        rgb = rgb.mix(vec3(0.5, 0.5, 0.5), max(e1, e2) * 0.8)
+        // The far side sinks a little into the dark.
+        let d = length(self.eye() - self.wpos)
+        let dc = length(self.eye())
+        let z01 = clamp((d - (dc - r)) / (2.0 * r), 0.0, 1.0)
+        return vec4(rgb * (1.0 - 0.4 * smoothstep(0.3, 1.0, z01)), 1.0)
+    }
+    // ---- ROUNDED RING ----
+    // Its letters on the screen: lit from above, dimmer on the far side
+    // and as they fade, the red #, the beat digit's flash.
+    rr_look: fn() -> vec4 {
+        let nn = self.n()
+        let key = abs(dot(nn, normalize(vec3(-0.3, 0.6, 0.75))))
+        let front = self.attr.x
+        let fade = self.attr.y
+        let ink = self.col_a.xyz.mix(self.col_c.xyz, self.attr.z)
+        let flash = self.attr.w
+        let shade = (0.3 + 0.7 * front * front) * (0.8 + 0.25 * key)
+        let rgb = ink * shade * (0.45 + 0.55 * fade) + self.col_c.xyz * flash * 0.6
+        return vec4(rgb, 1.0)
+    }
+    // ---- TWIN RINGS ----
+    // (radius, -, floor height) for the frame's aspect: the pair fits the
+    // frame's height, and its width in a tall frame.
+    dims_v: fn() -> vec3 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let ra = 1.6 * min(1.0, asp / 0.65)
+        return vec3(ra, 0.0, 0.0 - 0.955 * ra)
+    }
+    // A ring's point (u round from the front, v across, 0 the top edge):
+    // a band 0.53 of the radius tall, tipped back 20 degrees, turned 45
+    // degrees (red one way, pale the other), stepped 0.05 of the radius
+    // along the line where the rings cross (red toward the eye).
+    ring_v: fn(uv: vec2, ra: float, ring: float) -> vec3 {
+        let a = uv.x * 6.2831853
+        let p = vec3(sin(a), (0.5 - uv.y) * 0.53, cos(a)) * ra
+        let tc = 0.9396926
+        let ts = 0.3420201
+        let q = vec3(p.x, p.y * tc - p.z * ts, p.y * ts + p.z * tc)
+        let zs = 0.7071068 * (2.0 * ring - 1.0)
+        let zc = 0.7071068
+        let side = 1.0 - 2.0 * ring
+        return vec3(q.x * zc - q.y * zs, q.x * zs + q.y * zc, q.z) + vec3(0.0, -0.4577, 0.8891) * (0.05 * ra * side)
+    }
+    tw_surface: fn(uv: vec2) -> vec3 {
+        let dm = self.dims_v()
+        let id = floor(self.attr.x + 0.5)
+        let ring = modf(id, 2.0)
+        let mut w = self.ring_v(uv, dm.x, ring)
+        if id > 1.5 {
+            // The reflections: mirrored about the floor.
+            w.y = 2.0 * dm.z - w.y
+        }
+        return w
+    }
+    dims_p: fn() -> vec3 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let ra = 1.6 * min(1.0, asp / 0.65)
+        return vec3(ra, 0.0, 0.0 - 0.955 * ra)
+    }
+    // A point into ring k's own frame (unturned, unstepped), radius 1.
+    to_ring: fn(p: vec3, ra: float, k: float) -> vec3 {
+        let side = 1.0 - 2.0 * k
+        let q0 = (p - vec3(0.0, -0.4577, 0.8891) * (0.05 * ra * side)) / ra
+        let zs = 0.0 - 0.7071068 * (2.0 * k - 1.0)
+        let zc = 0.7071068
+        let q = vec3(q0.x * zc - q0.y * zs, q0.x * zs + q0.y * zc, q0.z)
+        let tc = 0.9396926
+        let ts = -0.3420201
+        return vec3(q.x, q.y * tc - q.z * ts, q.y * ts + q.z * tc)
+    }
+    // How much ring k's band, where it lies in front of this pixel's
+    // point, darkens it: full over the band, fading out past its edges
+    // (the soft shadow a passing band throws on what is behind it).
+    shade_by: fn(o: vec3, p: vec3, ra: float, k: float) -> float {
+        let ol = self.to_ring(o, ra, k)
+        let pl = self.to_ring(p, ra, k)
+        let dl = pl - ol
+        let qa = max(dl.x * dl.x + dl.z * dl.z, 0.000001)
+        let qb = 2.0 * (ol.x * dl.x + ol.z * dl.z)
+        let qc = ol.x * ol.x + ol.z * ol.z - 1.0
+        let disc = qb * qb - 4.0 * qa * qc
+        let sq = sqrt(max(disc, 0.0))
+        let t1 = (0.0 - qb - sq) / (2.0 * qa)
+        let t2 = (0.0 - qb + sq) / (2.0 * qa)
+        let y1 = abs(ol.y + dl.y * t1) - 0.265
+        let y2 = abs(ol.y + dl.y * t2) - 0.265
+        let s1 = step(0.0, t1) * step(t1, 0.985) * (1.0 - smoothstep(0.0, 0.32, y1))
+        let s2 = step(0.0, t2) * step(t2, 0.985) * (1.0 - smoothstep(0.0, 0.32, y2))
+        return step(0.0, disc) * max(s1, s2)
+    }
+    // One read of the tape at s (wrapped to the period, squeezed to fit,
+    // blank past the text) and v across the band (0 the top edge).
+    tape_tap: fn(s: float, v: float, per: float, squeeze: float, len: float, row_len: float) -> float {
+        let t = (s - floor(s / per) * per) * squeeze
+        if t > len {
+            return 0.0
+        }
+        let row = min(floor(t / row_len), 3.0)
+        let x = t - row * row_len
+        let uv = vec2(x / row_len, (row + clamp(v, 0.01, 0.99)) / 4.0)
+        return clamp(dot(self.pic_tex.sample(uv).xyz, vec3(0.299, 0.587, 0.114)), 0.0, 1.0)
+    }
+    // The tape's ink at s, filtered over this pixel's footprint (a 3x3
+    // of reads when the band is squeezed small), every read in its own row.
+    tape_ink: fn(s: float, v: float, per: float, squeeze: float, len: float, row_len: float) -> float {
+        let sx = dFdx(s)
+        let sy = dFdy(s)
+        let vx = dFdx(v)
+        let vy = dFdy(v)
+        let pu = self.k_pic.x / row_len * squeeze
+        let pv = self.k_pic.y / 4.0
+        let d = max(length(vec2(sx * pu, vx * pv)), length(vec2(sy * pu, vy * pv)))
+        if d < 1.5 || d > 64.0 {
+            return self.tape_tap(s, v, per, squeeze, len, row_len)
+        }
+        let mut c = 0.0
+        for j in 0..3 {
+            for i in 0..3 {
+                let fi = (float(i) - 1.0) / 3.0
+                let fj = (float(j) - 1.0) / 3.0
+                c = c + self.tape_tap(s + fi * sx + fj * sy, v + fi * vx + fj * vy, per, squeeze, len, row_len)
+            }
+        }
+        return c / 9.0
+    }
+    tw_look: fn() -> vec4 {
+        let id = floor(self.attr.x + 0.5)
+        let ring = modf(id, 2.0)
+        let mirror = step(1.5, id)
+        let dm = self.dims_p()
+        let ra = dm.x
+        // The tape as the glyphs laid it (same sums): a band is a row.
+        let sz = self.k_text.x
+        let row_h = 2.0 * sz
+        let row_len = 8.0 * sz * self.k_pic.x / max(self.k_pic.y, 1.0)
+        let gap = sz * 1.6
+        let wd = self.k_misc.z
+        let kk = min(0.47 * knob(self.p_b.y) * row_h / max(self.k_misc.w, sz * 0.5), 4.0 * row_len * 0.97 / (wd + gap))
+        let per = (wd + gap) * kk
+        // The tape round the ring: a whole number of lines (gaps opened up
+        // to a third, letters narrowed at most a twentieth) runs seamless;
+        // a longer or awkward line has its ends meet on the stretch the
+        // rings always hide (red: u 0.44, behind the pale ring's front;
+        // pale: u 0.57, under the red ring at the far crossing).
+        let lr = 6.2831853 / 0.53 * row_h
+        let fit = floor(lr / per + 0.05)
+        let whole = step(0.5, fit) * step(lr / max(fit, 1.0) - per, 0.34 * per)
+        let period = mix(per, lr / max(fit, 1.0), whole)
+        let squeeze = max(per / period, 1.0)
+        let w = fract(self.luv.x - mix(0.4396, 0.5736, ring))
+        // A turn every eight beats at SPEED 0.5, against the reading
+        // direction (new words enter from the end; the near side moves
+        // left).
+        let run = self.beat / 8.0 * lr * knob(self.p.y)
+        let ly = self.luv.y
+        let cut_w = row_h * 0.3
+        let cut = smoothstep(0.0, cut_w, w * lr) * smoothstep(0.0, cut_w, (1.0 - w) * lr)
+        let ink = self.tape_ink(w * lr + run, ly, period, squeeze, per, row_len) * mix(cut, 1.0, whole)
+        // The sweep: a slanted sheen running round the ring and back over
+        // eight beats, easing at both ends, that turns the type metallic.
+        let ph = fract(self.beat / 8.0) * 2.0
+        let leg = min(ph, 2.0 - ph)
+        let ease = leg * leg * (3.0 - 2.0 * leg)
+        let su = 0.0 - 0.531 + 0.987 * ease
+        let sd = fract(self.luv.x - su - (ly - 0.5) * 0.024 + 0.5) - 0.5
+        let sweep = exp(0.0 - sd * sd / 0.00045)
+        // The side the eye sees: the grid's own normal points into the
+        // ring (out of it on a mirrored copy).
+        let vd = self.vd()
+        let nn = self.n()
+        let inside = step(0.0, dot(self.nrm, vd) * (1.0 - 2.0 * mirror))
+        let facing = clamp(dot(nn, vd), 0.0, 1.0)
+        let kd = normalize(vec3(-0.45, 0.6, 0.66))
+        let key = max(dot(nn, kd), 0.0)
+        let sp = pow(max(dot(nn, normalize(kd + vd)), 0.0), 40.0)
+        // Red: white type. Pale: black type. Inside faces a shade darker,
+        // their type mirrored. Under the sweep the type goes to steel.
+        let red_g = self.col_c.xyz * (0.55 + 0.3 * key + 0.2 * facing)
+        let white_t = self.col_a.xyz * (0.86 + 0.14 * facing)
+        let red_t = white_t.mix(vec3(0.62, 0.6, 0.58), sweep * 0.75)
+        let dark = red_g.mix(red_t, ink)
+        let pale_g = vec3(0.84, 0.84, 0.82) * (0.55 + 0.3 * key + 0.2 * facing)
+        let pale_t = vec3(0.02, 0.02, 0.02).mix(vec3(0.66, 0.66, 0.68), sweep * 0.8)
+        let pale = pale_g.mix(pale_t, ink)
+        let mut rgb = dark.mix(pale, ring)
+        rgb = rgb * (1.0 - 0.3 * inside) + vec3(1.0, 1.0, 1.0) * (sp * 0.18 + sweep * ink * 0.25)
+        // The soft shadow of whatever band passes in front.
+        let wl = vec3(self.wpos.x, mix(self.wpos.y, 2.0 * dm.z - self.wpos.y, mirror), self.wpos.z)
+        let e = self.eye()
+        let el = vec3(e.x, mix(e.y, 2.0 * dm.z - e.y, mirror), e.z)
+        let shadow = max(self.shade_by(el, wl, ra, 0.0), self.shade_by(el, wl, ra, 1.0))
+        rgb = rgb * (1.0 - 0.45 * shadow)
+        if mirror > 0.5 {
+            let dd = max(dm.z - self.wpos.y, 0.0)
+            let fade = exp(0.0 - dd / (0.32 * ra)) * 0.62 * knob(self.p_b.w)
+            return vec4(rgb * mix(0.6, 0.78, ring), clamp(fade, 0.0, 1.0))
+        }
+        return vec4(rgb, 1.0)
+    }
+    // ---- CRESCENT TUBES ----
+    // Copy k's place in the 7 x 7 lattice: (column, row, middle).
+    ct_cell: fn() -> vec3 {
+        let k = floor(self.attr.x + 0.5)
+        let j = floor(k / 7.0 + 0.001)
+        let i = k - j * 7.0 - 3.0
+        let jj = j - 3.0
+        let mid = (1.0 - step(0.5, abs(i))) * (1.0 - step(0.5, abs(jj)))
+        return vec3(i, jj, mid)
+    }
+    // The field (vertex stage).
+    ct_surface: fn(uv: vec2) -> vec3 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let s = 5.44 * min(asp, 1.0)
+        let ce = self.ct_cell()
+        let sh = self.k_share
+        // ZOOM: at 0 the middle torus fills the frame (1.66 times its size
+        // in the field) and the lattice is spread so its neighbours start
+        // past the frame's corners whichever way the field has turned; the
+        // camera pulls back evenly (in scale) and the spread closes as it
+        // rises, so the neighbours come in from outside to the whole field.
+        let u = clamp(self.p_c.y, 0.0, 1.0)
+        let kz = exp(0.5075 * (1.0 - u))
+        let hd = 0.5 * sqrt(asp * asp + 1.0) / min(asp, 1.0)
+        let e0 = max((hd + 0.5) / (0.6604 * 1.661), 1.0)
+        let spread = 1.0 + (e0 - 1.0) * (1.0 - u) * (1.0 - u)
+        // The middle torus holds still for ten beats, then spins three
+        // turns in the next ten (clockwise, like everything here).
+        let lb = self.beat - 20.0 * floor(self.beat / 20.0)
+        let solo = max(lb - 10.0, 0.0) * 1.8849556
+        let base = mix(sh.x, solo, ce.z)
+        let psi = base + sh.z
+        // The torus: ring 0.694, tube 0.306 of its outer radius; v runs
+        // over the front half of the tube, from the rim to the hole.
+        let th = uv.x * 6.2831853
+        let be = (uv.y * 1.16 - 0.08) * 3.1415927
+        let rho = 0.694 + 0.306 * cos(be)
+        let a = th - psi
+        let rout = 0.2006 * kz * s * sh.w
+        let lp = vec2(cos(a), sin(a)) * rho * rout
+        // The lattice, turned clockwise with the field.
+        let g0 = vec2(ce.x * 0.6717, 0.0 - ce.y * 0.6604) * s * kz * spread
+        let cf = cos(sh.x)
+        let sf = sin(sh.x)
+        let gp = vec2(g0.x * cf + g0.y * sf, g0.y * cf - g0.x * sf)
+        let zz = sh.y
+        let p = (gp + lp) * zz
+        return vec3(p.x, p.y, 0.306 * sin(be) * rout * zz)
+    }
+    // (a helper binds to one stage: the lattice cell again for the look)
+    ct_cell_p: fn() -> vec3 {
+        let k = floor(self.attr.x + 0.5)
+        let j = floor(k / 7.0 + 0.001)
+        let i = k - j * 7.0 - 3.0
+        let jj = j - 3.0
+        let mid = (1.0 - step(0.5, abs(i))) * (1.0 - step(0.5, abs(jj)))
+        return vec3(i, jj, mid)
+    }
+    ct_strip_n: fn() -> float {
+        let sz = self.k_text.x
+        let gap = sz * 1.5
+        return max(floor(25.6 * sz / ((self.k_misc.z + gap) * 1.32)), 1.0)
+    }
+    ct_look: fn() -> vec4 {
+        let ce = self.ct_cell_p()
+        let th = self.luv.x * 6.2831853
+        let be = (self.luv.y * 1.16 - 0.08) * 3.1415927
+        // The band coordinate: four bands round the tube, wound TWIST half
+        // turns round the ring, rolling over toward the rim (SPEED).
+        let tw = floor(clamp(self.p_c.z, 0.0, 1.0) * 4.0 + 0.5) * 0.5
+        let roll = self.beat * 0.5 * knob(self.p.y)
+        let q = (be + tw * th) / 1.5707963 + (roll - 4.0 * floor(roll / 4.0)) + 1.32
+        let fq = self.fwidth(q)
+        // Odd bands are black; their type runs half a slot along.
+        let q2 = q - 2.0 * floor(q * 0.5)
+        let d = if q2 < 1.0 { min(q2, 1.0 - q2) } else { 0.0 - min(q2 - 1.0, 2.0 - q2) }
+        let white = clamp(0.5 + d / max(fq, 0.0001), 0.0, 1.0)
+        let n = self.ct_strip_n()
+        let tv = 1.0 - fract(q)
+        let ink_w = self.ink(vec2(fract(self.luv.x + 0.75), tv))
+        let ink_b = self.ink(vec2(fract(self.luv.x + 0.75 + 0.5 / n), tv))
+        let on_w = mix(vec3(1.0, 1.0, 1.0), vec3(0.0, 0.0, 0.0), ink_w)
+        let on_b = mix(vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0), ink_b)
+        let mut rgb = mix(on_b, on_w, white)
+        // The rims fall off where the tube turns away.
+        let facing = sin(clamp(be, 0.0, 3.1415927))
+        rgb = rgb * smoothstep(0.0, 0.42, facing)
+        // The middle torus: one red hairline along a band edge.
+        let q4 = q - 4.0 * floor(q / 4.0)
+        let dl = min(q4, 4.0 - q4) / max(fq, 0.0001)
+        let line = (1.0 - smoothstep(1.0, 2.2, dl)) * smoothstep(0.1, 0.4, facing) * ce.z
+        rgb = mix(rgb, self.col_c.xyz, line)
+        return vec4(rgb, 1.0)
+    }
+    // ---- IMPOSSIBLE TYPE ----
+    // Into the picture: letters white, the block as (1, coarse, fine).
+    ip_look: fn() -> vec4 {
+        if self.attr.z > 0.5 {
+            return vec4(1.0, self.attr.x, self.attr.y, 1.0)
+        }
+        return vec4(1.0, 1.0, 1.0, 1.0)
+    }
+    // The period of the line in the picture (a fraction of its width).
+    ip_period: fn() -> float {
+        let d = self.pic_tex.sample_lod(vec2(0.5 / 32.0, 0.9), 0.0)
+        return max(d.y + d.z / 255.0, 0.01)
+    }
+    // A box's visible point along the ray through q0 (toward the eye is
+    // +t on (1,1,1)): (t of the face nearest the eye, hit).
+    ip_bx: fn(q0: vec3, lo: vec3, hi: vec3) -> vec2 {
+        let a = hi - q0
+        let b = lo - q0
+        let tf = min(min(a.x, a.y), a.z)
+        let tn = max(max(b.x, b.y), b.z)
+        return vec2(tf, step(tn, tf))
+    }
+    // The tribar at f (its own plane, upright, its legs ll long and one
+    // thick): (band, s along the band, a across the bar 0..1, hit). Band 0
+    // is the faces looking up (+z), 1 the +x faces, 2 the +y faces; each
+    // band is an L round one corner of the triangle.
+    ip_tribar: fn(f: vec2, ll: float) -> vec4 {
+        let xi = 0.0 - f.y
+        let yi = f.x
+        let d = xi / 0.8660254
+        let q0 = vec3((0.0 - 2.0 * yi / 3.0 - d) * 0.5, (0.0 - 2.0 * yi / 3.0 + d) * 0.5, 2.0 * yi / 3.0)
+        let m = ll - 1.0
+        let h1 = self.ip_bx(q0, vec3(0.0, 0.0, 0.0), vec3(ll, 1.0, 1.0))
+        let h2 = self.ip_bx(q0, vec3(m, 0.0, 0.0), vec3(ll, ll, 1.0))
+        let h3 = self.ip_bx(q0, vec3(m, m, 0.0), vec3(ll, ll, ll))
+        let mut id = 0.0
+        let mut t = 0.0
+        if h3.y > 0.5 {
+            id = 3.0
+            t = h3.x
+        }
+        if h2.y > 0.5 && (id < 0.5 || h2.x > t) {
+            id = 2.0
+            t = h2.x
+        }
+        // The impossible joint: the first leg always in front of the third.
+        if h1.y > 0.5 && (id < 1.5 || id > 2.5 || h1.x >= t) {
+            id = 1.0
+            t = h1.x
+        }
+        if id < 0.5 {
+            return vec4(0.0, 0.0, 0.0, 0.0)
+        }
+        let q = q0 + vec3(t, t, t)
+        let mut hi = vec3(ll, 1.0, 1.0)
+        if id > 1.5 {
+            hi = vec3(ll, ll, 1.0)
+        }
+        if id > 2.5 {
+            hi = vec3(ll, ll, ll)
+        }
+        let e = abs(hi - q)
+        let mut band = 0.0
+        let mut p = q.x
+        let mut r = q.y
+        if e.z <= e.x && e.z <= e.y {
+            if id > 2.5 {
+                p = q.x - m
+                r = q.y - m
+            }
+        } else {
+            if e.x <= e.y {
+                band = 1.0
+                p = q.y
+                r = q.z
+            } else {
+                band = 2.0
+                if id < 1.5 {
+                    p = q.z + m
+                    r = q.x
+                } else {
+                    p = q.z
+                    r = q.x - m
+                }
+            }
+        }
+        let s = p + r
+        let mut a = r
+        if s > ll {
+            a = ll - p
+        }
+        return vec4(band, s, clamp(a, 0.0, 1.0), 1.0)
+    }
+    // Ground flips: their count by beat b in the eight-beat phrase.
+    ip_flips: fn(b: float, k: float) -> float {
+        let w = b - 8.0 * floor(b / 8.0)
+        if k < 0.15 {
+            return 0.0
+        }
+        if k > 0.85 {
+            return floor(b)
+        }
+        return floor(min(w, 4.0) / 2.0) + max(floor(w) - 3.0, 0.0)
+    }
+    // The print on a tribar hit h: (rgb, red). nr rows a face, the crawl
+    // cr (rows).
+    ip_print: fn(h: vec4, ll: float, nr: float, cr: float) -> vec4 {
+        let band = h.x
+        // The reading direction: the faces round the top corner read
+        // against the loop, the others with it.
+        let mut rd = h.y
+        let mut up = h.z
+        if band < 0.5 {
+            rd = 2.0 * ll - h.y
+            up = 1.0 - h.z
+        }
+        let rr = up * nr
+        let row = clamp(floor(rr), 0.0, nr - 1.0)
+        let vin = rr - row
+        let per = self.ip_period()
+        let pv = per * 32.0 / 0.8
+        let u = rd * nr + cr + pv * (0.37 * row + 0.21 * band)
+        let x = (u / pv - floor(u / pv)) * per
+        let mut ink = self.pic_tex.sample_lod(vec2(x, (1.0 - vin) * 0.8), 0.0).x
+        // A new text pours in from the far end of every band, a red edge
+        // leading it.
+        let age = max(self.time - self.k_view.z, 0.0) * self.bpm / 60.0
+        let ur = clamp((age - 0.05 * row - 0.12 * band) / 2.2, 0.0, 1.0)
+        let fr = 1.01 - 1.1 * (1.0 - (1.0 - ur) * (1.0 - ur) * (1.0 - ur))
+        let rn = rd / (2.0 * ll)
+        ink = ink * step(fr, rn)
+        let edge = (1.0 - step(0.005, abs(rn - fr))) * step(fr, 1.0) * step(0.0, fr)
+        let mut face = self.col_a.xyz
+        let mut ik = self.col_bg.xyz
+        if band > 0.5 {
+            face = self.col_bg.xyz
+            ik = self.col_a.xyz
+        }
+        if band > 1.5 {
+            face = self.col_b.xyz
+        }
+        // The red thread: one row of the black band prints in red.
+        let red_row = step(0.5, band) * step(band, 1.5) * step(nr - 1.5, row) * step(1.5, nr)
+        return vec4(face.mix(ik, ink), max(ink * red_row, edge))
+    }
+    // One sample of the frame at p (frame-height units, y up): (rgb, red).
+    // ROCK sways it, SPEED crawls the print.
+    ip_shade: fn(p: vec2, aspect: float) -> vec4 {
+        let ll = 6.0
+        let ec = 0.57735 * (ll - 1.0)
+        let sc = min(0.86 / (1.5 * ec + 2.0), 0.9 * aspect / (1.7320508 * (ec + 1.0)))
+        let th = 0.06 * knob(self.p.z) * sin(6.2831853 * self.beat / 16.0)
+        let ct = cos(th)
+        let st = sin(th)
+        let pr = vec2(p.x * ct + p.y * st, p.y * ct - p.x * st) / sc
+        let cen = vec2((1.0 - ll) * 0.5, (ll - 1.0) * 0.8660254 / 3.0)
+        let f = pr + cen + vec2(0.0, 0.25 * ec)
+        // Rows a face: fewer when a tall frame makes the bars thin.
+        let nr = max(floor(1.0 + 3.0 * clamp(self.p_d.x, 0.0, 1.0) + 0.5) - step(aspect, 0.8), 1.0)
+        let b = self.beat
+        let fb = b - floor(b)
+        // BEAT: the surge on every beat fades.
+        let cr = 0.8 * knob(self.p.y) * (b + 0.45 * (1.0 - (1.0 - fb) * (1.0 - fb) * (1.0 - fb) - fb) * self.beat_amt())
+        let fl = self.ip_flips(b, self.p_d.y)
+        let inv = fl - 2.0 * floor(fl * 0.5)
+        let mut col = self.col_bg.xyz
+        let mut red = 0.0
+        // The hole shows the ground.
+        let h = self.ip_tribar(f, ll)
+        if h.w > 0.5 {
+            let c = self.ip_print(h, ll, nr, cr)
+            col = c.xyz
+            red = c.w
+        }
+        if inv > 0.5 {
+            // BEAT: the flip's contrast fades with the square of BEAT (a
+            // faint lift of the ground by default, so the print still reads
+            // on the flipped beats; none at 0).
+            let ba = self.beat_amt()
+            let iv = self.col_a.xyz + self.col_bg.xyz - col
+            col = iv + (col - iv) * (1.0 - ba * ba)
+        }
+        return vec4(col, red)
+    }
+    ip_backdrop: fn() -> vec4 {
+        let vp = self.k_view.xy
+        let aspect = vp.x / max(vp.y, 1.0)
+        let px = 1.0 / max(vp.y, 1.0)
+        let p = vec2((self.pos.x - 0.5) * aspect, 0.5 - self.pos.y)
+        let mut acc = vec3(0.0, 0.0, 0.0)
+        for j in 0..2 {
+            for i in 0..2 {
+                let o = (vec2(float(i), float(j)) - 0.5) * 0.5 * px
+                let c = self.ip_shade(p + o, aspect)
+                acc = acc + c.xyz.mix(self.col_c.xyz, c.w)
+            }
+        }
+        return vec4(acc * 0.25, 1.0)
+    }
+    // ---- CURL RING ----
+    // The ring (vertex stage). How far the ribbon is rolled at angle `al`
+    // (0 flat .. 1 the whole ribbon), this phrase's curl.
+    cr_curl_v: fn(al: float) -> float {
+        let k = floor(self.beat / 8.0)
+        let b8 = self.beat - 8.0 * k
+        let st = 1.5707963 + k * 2.3561945
+        let a = fract((st - al) / 6.2831853)
+        let dz = 0.5 - 0.5 * cos(6.2831853 * a)
+        let lam = b8 - 1.0 - dz
+        let x = clamp(lam, 0.0, 1.0)
+        let up = x * x * (3.0 - 2.0 * x)
+        let y = clamp((lam - 2.0) / 1.25, 0.0, 1.0)
+        let ym = y - 1.0
+        let bo0 = 1.0 + 2.4 * ym * ym * ym + 1.4 * ym * ym
+        // BEAT: the let-go blends toward a soft one with no kick past flat.
+        let bo = bo0 + (y * y * (3.0 - 2.0 * y) - bo0) * (1.0 - self.beat_amt())
+        let mut c = up
+        if lam > 2.0 {
+            c = 1.0 - bo
+        }
+        let cmax = 1.0 - 0.6 * clamp(self.p_b.x, 0.0, 1.0)
+        // A new text lands flat (readable from its first frame) and the
+        // curl comes back over two beats.
+        let since = max(self.time - self.k_view.z, 0.0) * self.bpm / 60.0
+        let calm = smoothstep(0.6, 2.2, since)
+        // The lip ripple: one crest running round the ring (against the
+        // reading, with the drift) over the second bar's last beats.
+        let l2 = clamp((b8 - 5.4) / 2.4, 0.0, 1.0)
+        let dd = abs(fract(a - l2 + 0.5) - 0.5)
+        let bump = exp(0.0 - dd * dd / 0.005) * sin(3.1415927 * l2) * 0.4
+        return (c * cmax + bump) * calm
+    }
+    // The cross-section at s from the fixed edge (0..w): (outward, toward
+    // the eye). Flat up to the curl's foot, then a spiral that tightens.
+    cr_section_v: fn(s: float, w: float, c: float) -> vec2 {
+        if c < 0.0 {
+            let t = s / w
+            return vec2(s, c * w * 0.6 * t * t)
+        }
+        let f = w * (1.0 - c)
+        let d = max(s - f, 0.0)
+        let r = w * (0.17 + 0.09 * c)
+        let b = 0.10
+        let len = r * 1.005 / b
+        let q = clamp(d / len, 0.0, 0.97)
+        let phi = 0.0 - log(1.0 - q) / b
+        let rho = r * (1.0 - q)
+        return vec2(min(s, f) + rho * sin(phi), r - rho * cos(phi))
+    }
+    cr_surface: fn(uv: vec2) -> vec3 {
+        let ra = 1.14
+        let w = 1.05
+        let al = 4.2 + 6.2831853 * uv.x
+        let s = w * uv.y
+        let c = self.cr_curl_v(al)
+        let sec = self.cr_section_v(s, w, c)
+        let rad = ra + sec.x
+        let p = vec3(cos(al) * rad, sin(al) * rad, sec.y)
+        // Tipped back (the top away) and turned a little, rocking.
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let rk = knob(self.p.z)
+        // A tall frame stands the ring up a little (rounder, so it fills more
+        // of the height it has).
+        let tall = clamp((asp - 0.56) / 0.44, 0.0, 1.0)
+        let tip = mix(0.5, 0.86, tall) + 0.05 * rk * sin(self.beat * 6.2831853 / 16.0)
+        let yaw = 0.12 * rk * sin(self.beat * 6.2831853 / 32.0 + 1.1)
+        let q = vec3(p.x, p.y * cos(tip) + p.z * sin(tip), p.z * cos(tip) - p.y * sin(tip))
+        let e = vec3(q.x * cos(yaw) + q.z * sin(yaw), q.y, q.z * cos(yaw) - q.x * sin(yaw))
+        return e * min(asp * 1.06, 1.4)
+    }
+    // The pixel stage: the curl again.
+    cr_curl_p: fn(al: float) -> float {
+        let k = floor(self.beat / 8.0)
+        let b8 = self.beat - 8.0 * k
+        let st = 1.5707963 + k * 2.3561945
+        let a = fract((st - al) / 6.2831853)
+        let dz = 0.5 - 0.5 * cos(6.2831853 * a)
+        let lam = b8 - 1.0 - dz
+        let x = clamp(lam, 0.0, 1.0)
+        let up = x * x * (3.0 - 2.0 * x)
+        let y = clamp((lam - 2.0) / 1.25, 0.0, 1.0)
+        let ym = y - 1.0
+        let bo0 = 1.0 + 2.4 * ym * ym * ym + 1.4 * ym * ym
+        // BEAT: the let-go blends toward a soft one with no kick past flat.
+        let bo = bo0 + (y * y * (3.0 - 2.0 * y) - bo0) * (1.0 - self.beat_amt())
+        let mut c = up
+        if lam > 2.0 {
+            c = 1.0 - bo
+        }
+        let cmax = 1.0 - 0.6 * clamp(self.p_b.x, 0.0, 1.0)
+        let since = max(self.time - self.k_view.z, 0.0) * self.bpm / 60.0
+        let calm = smoothstep(0.6, 2.2, since)
+        let l2 = clamp((b8 - 5.4) / 2.4, 0.0, 1.0)
+        let dd = abs(fract(a - l2 + 0.5) - 0.5)
+        let bump = exp(0.0 - dd * dd / 0.005) * sin(3.1415927 * l2) * 0.4
+        return (c * cmax + bump) * calm
+    }
+    // The copies of the line across the strip (as the glyph fn lays them).
+    cr_strip_n: fn() -> float {
+        let sz = self.k_text.x
+        let tw = self.k_misc.z + sz * 1.6
+        let k0 = 0.7 * 2.0 * sz / max(self.k_misc.w, 0.001)
+        let n0 = max(floor(20.0 * sz / (tw * k0) + 0.5), 1.0)
+        let mut n = n0
+        if 20.0 * sz / (n0 * tw) * self.k_misc.w > 1.9 * sz {
+            n = n0 + 1.0
+        }
+        return n
+    }
+    cr_look: fn() -> vec4 {
+        let u = self.luv.x
+        let v = self.luv.y
+        let n = self.cr_strip_n()
+        // The drift (the top moving left) and a new text's whirl: one whole
+        // copy in two beats.
+        let since = max(self.time - self.k_view.z, 0.0) * self.bpm / 60.0
+        let wx = clamp(since / 2.0, 0.0, 1.0)
+        let whirl = wx * wx * wx * (wx * (wx * 6.0 - 15.0) + 10.0) / n
+        let fb = fract(self.beat)
+        let push = 1.0 - (1.0 - fb) * (1.0 - fb) * (1.0 - fb)
+        // BEAT: the push on every beat blends toward a steady drift.
+        let dst = floor(self.beat) + 0.6 * push + 0.4 * fb
+        let drift = (dst + (self.beat - dst) * (1.0 - self.beat_amt())) / 48.0 * knob(self.p.y) + whirl
+        let tu = fract(u + drift)
+        let ink = self.ink(vec2(tu, v))
+        // Where this point is on the ribbon: in the curl or flat.
+        let al = 4.2 + 6.2831853 * u
+        let c = self.cr_curl_p(al)
+        let s = v
+        let foot = 1.0 - max(c, 0.0)
+        let inroll = smoothstep(0.0, 0.08, s - foot)
+        // The curl's shadow on the flat ribbon just inside its foot.
+        let shade = smoothstep(foot - 0.3, foot, s) * (1.0 - inroll) * clamp(c * 2.5, 0.0, 1.0)
+        let vd = self.vd()
+        let nn = self.n()
+        let front = step(dot(self.nrm, vd), 0.0)
+        let facing = clamp(dot(nn, vd), 0.0, 1.0)
+        let kd = normalize(vec3(-0.45, 0.65, 0.62))
+        let key = max(dot(nn, kd), 0.0)
+        let sp = pow(max(dot(nn, normalize(kd + vd)), 0.0), 36.0)
+        // A small red square in the gap between copies (the strip is 20
+        // caps long and 2 tall).
+        let cx = (fract(tu * n + 0.5) - 0.5) * 20.0 / n
+        let cy = (v - 0.5) * 2.0
+        let fq = self.fwidth(cx) + self.fwidth(cy)
+        let sq = max(abs(cx), abs(cy)) - 0.2
+        let mark = 1.0 - smoothstep(0.0 - fq * 0.5, fq * 0.5, sq)
+        // FRONT: charcoal, the line in white, a red rule by the fixed edge;
+        // inside the curl it sinks into shadow.
+        let fv = self.fwidth(v)
+        let rule = smoothstep(0.048 - fv, 0.048, v) * (1.0 - smoothstep(0.075, 0.075 + fv, v))
+        let ribbon = self.col_b.xyz * (0.7 + 0.5 * key + 0.3 * facing)
+        let type_w = self.col_a.xyz * (0.78 + 0.22 * facing)
+        let mut fr = ribbon.mix(type_w, ink)
+        fr = fr.mix(self.col_c.xyz * (0.8 + 0.2 * facing), max(rule, mark))
+        fr = fr * (1.0 - 0.65 * inroll) * (1.0 - 0.55 * shade) + vec3(1.0, 1.0, 1.0) * sp * 0.12
+        // BACK: pale grey paper, the print showing through it mirrored.
+        let paper = vec3(0.6, 0.6, 0.6) * (0.3 + 0.62 * key + 0.25 * facing)
+        let mut bk = paper.mix(paper * 0.45, ink * 0.8)
+        bk = bk + vec3(1.0, 1.0, 1.0) * sp * 0.35
+        let mut rgb = bk.mix(fr, front)
+        // A hairline along the outer edge.
+        let e1 = 1.0 - smoothstep(fv * 0.6, fv * 2.0, 1.0 - v)
+        rgb = rgb.mix(vec3(0.6, 0.6, 0.6), e1 * 0.8)
+        return vec4(rgb, 1.0)
+    }
+    // ---- GYRO RINGS ----
+    // The instrument (vertex stage). Copy id's (outer radius, inner radius,
+    // level in the gimbal chain, kind: 0 ring, 1 pivot, 2 axle).
+    gy_part_v: fn(id: float) -> vec4 {
+        if id < 0.5 { return vec4(1.0, 0.935, 0.0, 0.0) }
+        if id < 1.5 { return vec4(0.89, 0.67, 1.0, 0.0) }
+        if id < 2.5 { return vec4(0.615, 0.45, 2.0, 0.0) }
+        if id < 3.5 { return vec4(0.395, 0.26, 3.0, 0.0) }
+        if id < 5.5 { return vec4(0.945, 0.86, 1.0, 1.0) }
+        if id < 7.5 { return vec4(0.685, 0.6, 2.0, 1.0) }
+        if id < 9.5 { return vec4(0.465, 0.38, 3.0, 1.0) }
+        return vec4(0.22, -0.22, 3.0, 2.0)
+    }
+    gy_rx_v: fn(p: vec3, a: float) -> vec3 {
+        let c = cos(a)
+        let s = sin(a)
+        return vec3(p.x, p.y * c - p.z * s, p.y * s + p.z * c)
+    }
+    gy_ry_v: fn(p: vec3, a: float) -> vec3 {
+        let c = cos(a)
+        let s = sin(a)
+        return vec3(p.x * c + p.z * s, p.y, p.z * c - p.x * s)
+    }
+    gy_surface: fn(uv: vec2) -> vec3 {
+        let id = floor(self.attr.x + 0.5)
+        let pt = self.gy_part_v(id)
+        let th = uv.x * 6.2831853
+        // A ring: clockwise from the top, outer edge to inner.
+        let r = mix(pt.x, pt.y, uv.y)
+        let mut p = vec3(sin(th) * r, cos(th) * r, 0.0)
+        if pt.w > 0.5 {
+            // A pivot (a short rod on the axis its ring turns on, one at
+            // each end) or the axle (through the inner ring's middle).
+            let sg = 1.0 - 2.0 * modf(id, 2.0)
+            let d = mix(pt.x, pt.y, uv.y)
+            let rad = mix(0.017, 0.011, step(1.5, pt.w))
+            let ca = cos(th) * rad
+            let sa = sin(th) * rad
+            p = vec3(ca, d * sg, sa)
+            if id > 5.5 && id < 7.5 {
+                p = vec3(d * sg, ca, sa)
+            }
+            if pt.w > 1.5 {
+                p = vec3(ca, sa, d)
+            }
+        }
+        // The gimbal chain, innermost first.
+        let sh = self.k_share
+        if pt.z > 2.5 {
+            p = self.gy_ry_v(p, sh.z)
+        }
+        if pt.z > 1.5 {
+            p = self.gy_rx_v(p, sh.y)
+        }
+        if pt.z > 0.5 {
+            p = self.gy_ry_v(p, sh.x)
+        }
+        // Tipped by ROCK about an axis in the frame's plane that circles
+        // once every four bars.
+        let tau = 0.6 * clamp(self.rock(), 0.0, 1.0)
+        let ph = self.beat * 6.2831853 / 16.0 + 0.6
+        let k = vec3(cos(ph), sin(ph), 0.0)
+        let ct = cos(tau)
+        let st = sin(tau)
+        let kxp = vec3(k.y * p.z - k.z * p.y, k.z * p.x - k.x * p.z, k.x * p.y - k.y * p.x)
+        p = p * ct + kxp * st + k * (dot(k, p) * (1.0 - ct))
+        // Sized to the frame's shorter side.
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let s = 0.9 * 2.6794919 * min(asp, 1.0)
+        return p * s
+    }
+    // The look (pixel stage).
+    gy_part_p: fn(id: float) -> vec4 {
+        if id < 0.5 { return vec4(1.0, 0.935, 0.0, 0.0) }
+        if id < 1.5 { return vec4(0.89, 0.67, 1.0, 0.0) }
+        if id < 2.5 { return vec4(0.615, 0.45, 2.0, 0.0) }
+        if id < 3.5 { return vec4(0.395, 0.26, 3.0, 0.0) }
+        if id < 5.5 { return vec4(0.945, 0.86, 1.0, 1.0) }
+        if id < 7.5 { return vec4(0.685, 0.6, 2.0, 1.0) }
+        if id < 9.5 { return vec4(0.465, 0.38, 3.0, 1.0) }
+        return vec4(0.22, -0.22, 3.0, 2.0)
+    }
+    // The strip's copies across the picture (as the glyph fn lays them).
+    gy_strip_n: fn() -> float {
+        let sz = self.k_text.x
+        let tw = self.k_misc.z + sz * 2.2
+        let k0 = 0.6 * 2.0 * sz / max(self.k_misc.w, 0.001)
+        let n0 = max(floor(64.0 * sz / (tw * k0) + 0.5), 1.0)
+        let mut n = n0
+        if 64.0 * sz / (n0 * tw) * self.k_misc.w > 1.6 * sz {
+            n = n0 + 1.0
+        }
+        return n
+    }
+    gy_look: fn() -> vec4 {
+        let id = floor(self.attr.x + 0.5)
+        let pt = self.gy_part_p(id)
+        let u = self.luv.x
+        let v = self.luv.y
+        // ---- the type, read once for whichever ring this is ----
+        let ro = pt.x
+        let ri = pt.y
+        let rm = (ro + ri) * 0.5
+        let bw = max(ro - ri, 0.001)
+        let n = self.gy_strip_n()
+        // Whole copies round the ring at the type's own proportions.
+        let fit = 6.2831853 * rm * n / (32.0 * bw)
+        let cn = max(floor(fit + 0.35), 1.0)
+        let q = fit / cn
+        let hs = min(q, 1.15)
+        let vs = min(1.0, q / 0.85)
+        // Running round (the top moving left), the inner rings faster; a
+        // new text whirls one copy round over a beat and a half.
+        let lane = clamp(pt.z, 1.0, 3.0)
+        let run = self.beat / mix(28.0, 14.0, (lane - 1.0) * 0.5) * knob(self.speed())
+        let since = max(self.time - self.k_view.z, 0.0) * self.bpm / 60.0
+        let w = clamp(since / 1.5, 0.0, 1.0)
+        let whirl = w * w * w * (w * (w * 6.0 - 15.0) + 10.0) / cn
+        let cell = (u + run + whirl) * cn
+        let xc = 0.5 + (fract(cell) - 0.5) * q / hs
+        let tv = 0.5 + (v - 0.5) / vs
+        let inb = step(0.0, xc) * step(xc, 1.0) * step(0.0, tv) * step(tv, 1.0)
+        let ink = self.ink(vec2(clamp(xc, 0.0, 1.0) / n, clamp(tv, 0.0, 1.0))) * inb
+        // ---- light and sides ----
+        let fv = self.fwidth(v)
+        let tk = u * 72.0
+        let ftk = self.fwidth(tk)
+        let nn = self.n()
+        let vd = self.vd()
+        let facing = clamp(dot(nn, vd), 0.0, 1.0)
+        let front = 1.0 - step(0.0, dot(self.nrm, vd))
+        let kd = normalize(vec3(-0.35, 0.6, 0.72))
+        let key = max(dot(nn, kd), 0.0)
+        let sp = pow(max(dot(nn, normalize(kd + vd)), 0.0), 48.0)
+        let edge = 1.0 - smoothstep(fv * 0.5, fv * 1.6, min(v, 1.0 - v))
+        // The far side of a turning ring sinks a little into the dark.
+        let dz = length(self.eye() - self.wpos)
+        let dc = length(self.eye())
+        let far = clamp((dz - dc) / 2.0, 0.0, 1.0)
+        let dim = 1.0 - 0.45 * far
+        if id < 0.5 {
+            // The bezel: a hairline round its inside, a tick every five
+            // degrees (the outer half), every sixth one long and brighter.
+            let kk = floor(tk + 0.5)
+            let dt = abs(tk - kk)
+            let major = 1.0 - step(0.5, modf(kk, 6.0))
+            let line = 1.0 - smoothstep(ftk * 0.45, ftk * 1.1, dt)
+            let len = mix(0.5, 1.0, major)
+            let tick = line * (1.0 - step(len, v))
+            let ring = 1.0 - smoothstep(fv * 0.5, fv * 1.5, 1.0 - v)
+            let cov = max(tick, ring)
+            if cov < 0.01 {
+                discard()
+            }
+            let g = mix(0.42, 0.72, max(major * tick, ring * 0.5)) * dim
+            return vec4(vec3(g, g, g), cov)
+        }
+        if pt.w > 0.5 {
+            // Pivots red; the axle grey with red ends.
+            let tip = max(1.0 - step(0.08, v), step(0.92, v))
+            let axle = step(1.5, pt.w)
+            let base = self.col_c.xyz.mix(self.col_a.xyz.mix(self.col_c.xyz, tip) * mix(0.55, 1.0, tip), axle)
+            let rgb = base * (0.38 + 0.62 * facing) + vec3(1.0, 1.0, 1.0) * sp * 0.35
+            return vec4(rgb * dim, 1.0)
+        }
+        let paper = step(1.5, id) * (1.0 - step(2.5, id))
+        let lit = 0.62 + 0.28 * key + 0.16 * facing
+        // Graphite rings: white type, grey hairline edges; their backs a
+        // shade darker, the type greyed.
+        let g_base = self.col_b.xyz * mix(0.7, 1.0 + 0.6 * key, front)
+        let g_type = self.col_a.xyz * mix(0.58, 0.8 + 0.2 * facing, front)
+        let mut dark = g_base.mix(g_type, ink)
+        dark = dark.mix(vec3(0.5, 0.5, 0.5) * mix(0.6, 1.0, front), edge * 0.85)
+        // The paper ring: black type; its back grey.
+        let p_base = vec3(0.9, 0.9, 0.88) * lit * mix(0.62, 1.0, front)
+        let p_type = self.col_bg.xyz.mix(vec3(0.12, 0.12, 0.12), 1.0 - front)
+        let pap = p_base.mix(p_type, ink)
+        let mut rgb = dark.mix(pap, paper) + vec3(1.0, 1.0, 1.0) * sp * 0.22 * front
+        rgb = rgb * dim
+        return vec4(rgb, 1.0)
+    }
+    // ---- the hooks ----
+    surface: fn(uv: vec2) -> vec3 {
+        let fm = floor(clamp(self.p.x, 0.0, 0.9999) * 7.0)
+        if fm < 0.5 {
+            return self.rb_surface(uv)
+        }
+        if fm > 5.5 {
+            return self.gy_surface(uv)
+        }
+        if fm > 4.5 {
+            return self.cr_surface(uv)
+        }
+        if fm > 2.5 {
+            return self.ct_surface(uv)
+        }
+        return self.tw_surface(uv)
+    }
+    look: fn() -> vec4 {
+        let fm = floor(clamp(self.p.x, 0.0, 0.9999) * 7.0)
+        if fm > 0.5 && fm < 1.5 {
+            return self.rr_look()
+        }
+        if fm > 3.5 && fm < 4.5 {
+            return self.ip_look()
+        }
+        if self.face < 5.5 {
+            return vec4(1.0, 1.0, 1.0, 1.0)
+        }
+        if fm < 0.5 {
+            return self.rb_look()
+        }
+        if fm > 5.5 {
+            return self.gy_look()
+        }
+        if fm > 4.5 {
+            return self.cr_look()
+        }
+        if fm > 2.5 {
+            return self.ct_look()
+        }
+        return self.tw_look()
+    }
+    backdrop: fn() -> vec4 {
+        let fm = floor(clamp(self.p.x, 0.0, 0.9999) * 7.0)
+        if fm > 3.5 && fm < 4.5 {
+            return self.ip_backdrop()
+        }
+        let aspect = self.k_view.x / max(self.k_view.y, 1.0)
+        if fm < 0.5 {
+            let c = vec2((self.pos.x - 0.5) * aspect, (self.pos.y - 0.5) * 1.5)
+            let pool = exp(0.0 - dot(c, c) * 1.4) * 0.06
+            return vec4(self.col_bg.xyz + vec3(pool, pool, pool), 1.0)
+        }
+        if fm < 1.5 {
+            let c = vec2((self.pos.x - 0.5) * aspect, (self.pos.y - 0.52) * 1.8)
+            let pool = exp(0.0 - dot(c, c) * 1.2) * 0.05
+            return vec4(self.col_bg.xyz + vec3(pool, pool, pool), 1.0)
+        }
+        if fm > 4.5 && fm < 5.5 {
+            let q = vec2((self.pos.x - 0.5) * aspect, (self.pos.y - 0.5) * 1.3)
+            let pool = exp(0.0 - dot(q, q) * 1.6) * 0.05
+            return vec4(self.col_bg.xyz + vec3(pool, pool, pool), 1.0)
+        }
+        return vec4(self.col_bg.xyz, 1.0)
+    }
+}

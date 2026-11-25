@@ -1,0 +1,75 @@
+// PENDULUM CATHEDRAL — the camera stands inside a huge, slowly morphing harmonograph figure.
+// Dials: DETUNE splays the pendulum ratios, WIDTH sets the line width, DEPTH the z-depth of the figure,
+// HUE turns the light round the palette, TURNS winds the vault loose or dense, RATIO changes the figure's
+// ratio, DAMP lets the swing die out fast or ring on, THREADS draws each strand with one to five pens.
+// Line width swells with the bar like an organ; the figure morphs over 32 beats.
+
+// Pattern: `p2` adds depth to the third pendulum axis so the figure becomes architecture; grow is off
+// (the figure stands complete) and the drama comes from the morph and the width swell.
+{
+    name: "Pendulum Cathedral"
+    engine: "harmonograph"
+    category: "generative"
+    seed: 12
+
+    segments: 2400
+    strands: 2
+    freq_x: 2.0
+    freq_y: "3.0 + 4.0*(p6 - 0.5)"
+    freq_z: 2.0
+    damping: "0.3 * (0.25 + 1.5*p7)"
+    detune: 0.07
+    turns: "9.0 + 12.0*(p5 - 0.5)"
+    threads: "floor(3.5 + 4.0*(p8 - 0.5))"
+    width: 0.09
+    morph_beats: 32        // the liturgy pace
+
+    grow: "off"
+    p1: "0.5 * env(bar)"   // organ swell per bar
+    p2: 1.4                // the cathedral depth
+
+    // PERFORMANCE DIALS — the engine's own p-levers; WIDTH rests where
+    // the swell rests, DEPTH at the knob's ceiling (the doc holds 1.4
+    // until the knob is touched). HUE (p4) turns the light once round the
+    // palette (the look reads it, not the host's lever). Then the kernel
+    // keys, mid-knob the stock cathedral: TURNS (p5) 3..15 turns, RATIO
+    // (p6) freq_y 1..5 against freq_x 2, DAMP (p7) the decay x0.25..1.75,
+    // THREADS (p8) 1..5 pens a strand.
+    dials: [
+        {name: "DETUNE", bind: "p0", default: 0.0},
+        {name: "WIDTH", bind: "p1", default: 0.0},
+        {name: "DEPTH", bind: "p2", default: 1.0},
+        {name: "HUE", bind: "p4", default: 0.0},
+        {name: "TURNS", bind: "p5", default: 0.5},
+        {name: "RATIO", bind: "p6", default: 0.5},
+        {name: "DAMP", bind: "p7", default: 0.5},
+        {name: "THREADS", bind: "p8", default: 0.5}
+    ]
+
+    color_bg: #x060410
+    color_a: #x8060ff
+    color_b: #x30a0c0
+    color_c: #xfff8f0
+
+    cam_orbit: 0.16
+    cam_dist: 3.6
+    cam_height: 0.4
+    cam_fov: 70
+    fog: 0.10
+    glow: "1.0 + 0.6 * kick"
+    speed: "0.6 + 0.8 * energyn"
+
+    post: [
+        Glow{gate: 1 threshold: 0.4 strength: 0.35 radius: 0.75}
+        Feedback{amount: 0.4 zoom: 1.002 rotate: 0.0 dim: 0.93}
+    ]
+
+    // Inputs: t = curve position 0..1, attr = (strand, t, rnd, side).
+    shader: draw.DrawVjFxHarmono {
+        fx_color: fn(t: float, attr: vec4, normal: vec3, wpos: vec3) -> vec4 {
+            let strand01 = self.geom.geom_uv.y
+            let hue = fract(t * 0.85 + strand01 * 0.34 + self.user_b.x)
+            return self.col_a.mix(self.col_b, hue)
+        }
+    }
+}

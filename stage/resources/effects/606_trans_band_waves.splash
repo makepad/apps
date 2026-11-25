@@ -1,0 +1,141 @@
+// BAND WAVES — ribbons with waving edges open along the travel, one after
+// another across the frame, and swell until they close into a solid colour
+// band; deck B comes in behind through the same ribbons. The wave runs
+// along the ribbons while they grow, so they read as flags in a wind.
+// BAND is how long the colour stays (0 = the ribbons carry deck B straight
+// in). ANGLE is the direction the ribbons lie along, eight flat steps of
+// 45 degrees clockwise on screen from 0 = left to right; they open in
+// order across it. WAVES is how many ribbons, 2 at the left of the dial
+// to 9 at the right.
+//
+// SWELL is the height of the waves: straight ribbons at 0, the stock's
+// wave at mid-dial, twice as tall at 1.
+// LEAD is the light leading stripe's share of the band: none at 0, the
+// stock's third at mid-dial, two thirds at 1. HUE turns the band's two
+// colours round the colour wheel, up to half a turn at 1 (orange to
+// azure). GLASS turns the band into tinted glass, 0 flat paint to 1
+// clear: the stripe shows deck A through it and the band deck B, each in
+// its own colour.
+//
+// Pattern taught: bend the space, not the shape. The ribbons are plain
+// straight stripes in a coordinate that has a sine of the other axis
+// added to it; the distance is divided by the steepest slope the bend can
+// have so the edge stays one pixel soft where the wave is steep.
+{
+    name: "Band Waves"
+    engine: "transition"
+    color_a: #xff5a1f
+    color_b: #xfff1d6
+    dials: [
+        {name: "BAND", bind: "p0", default: 0.5},
+        {name: "ANGLE", bind: "p1", default: 0.0},
+        {name: "WAVES", bind: "p2", default: 0.3},
+        {name: "SWELL", bind: "p4", default: 0.5},
+        {name: "LEAD", bind: "p5", default: 0.5},
+        {name: "HUE", bind: "p6", default: 0.0},
+        {name: "GLASS", bind: "p7", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        // The colour turned round the grey axis by a radians.
+        hue_turn: fn(c: vec3, a: float) -> vec3 {
+            let k = 0.57735027
+            let ca = cos(a)
+            let sa = sin(a)
+            let g = (c.x + c.y + c.z) * (1.0 - ca) / 3.0
+            let r = c * ca + vec3(k * (c.z - c.y), k * (c.x - c.z), k * (c.y - c.x)) * sa + vec3(g, g, g)
+            return vec3(clamp(r.x, 0.0, 1.0), clamp(r.y, 0.0, 1.0), clamp(r.z, 0.0, 1.0))
+        }
+        // A colour seen as tinted glass over a picture.
+        glass_over: fn(paint: vec3, pic: vec3) -> vec3 {
+            let l = dot(pic, vec3(0.299, 0.587, 0.114))
+            return paint * (0.3 + 1.4 * l)
+        }
+        // The cover with the wave `k` times the stock's height; SWELL's.
+        cover_swell: fn(p: vec2, u: float, px: float, k: float) -> float {
+            let ka = floor(self.user.y * 8.0 + 0.5)
+            let a = ka * 0.78539816
+            let d = vec2(cos(a), sin(a))
+            let asp = self.aspect()
+            let along = dot(p, d)
+            let across = dot(p, vec2(0.0 - d.y, d.x))
+            let hc = 0.5 * (abs(d.y) * asp + abs(d.x))
+            let n = 2.0 + floor(self.user.z * 7.99)
+            let half = hc / n
+            let amp = half * 0.55 * k
+            let freq = 9.0
+            let bend = amp * sin(along * freq + u * 7.0) + amp * 0.4 * sin(along * freq * 0.53 - u * 4.0)
+            let reach = hc + amp * 1.4
+            let x = ((across + bend) / reach * 0.5 + 0.5) * n
+            let cell = clamp(floor(x), 0.0, n - 1.0)
+            let late = cell / max(n - 1.0, 1.0)
+            let g = clamp(u * 2.0 - late, 0.0, 1.0)
+            let cell_half = reach / n
+            let slope = sqrt(1.0 + amp * freq * amp * freq * 1.6)
+            let w = (cell_half + 2.0 * px * slope) * g - px * slope
+            let dist = (abs(x - cell - 0.5) * 2.0 * cell_half - w) / slope
+            return clamp(0.5 - dist / px, 0.0, 1.0)
+        }
+        cover: fn(p: vec2, u: float, px: float) -> float {
+            let k = floor(self.user.y * 8.0 + 0.5)
+            let a = k * 0.78539816
+            let d = vec2(cos(a), sin(a))
+            let asp = self.aspect()
+            let along = dot(p, d)
+            let across = dot(p, vec2(0.0 - d.y, d.x))
+            let hc = 0.5 * (abs(d.y) * asp + abs(d.x))
+            let n = 2.0 + floor(self.user.z * 7.99)
+            let half = hc / n
+            // The bend: about a wave and a half over the frame's height,
+            // travelling as the fader moves.
+            let amp = half * 0.55
+            let freq = 9.0
+            let bend = amp * sin(along * freq + u * 7.0) + amp * 0.4 * sin(along * freq * 0.53 - u * 4.0)
+            // The frame is n ribbons wide plus the bend's reach each side.
+            let reach = hc + amp * 1.4
+            let x = ((across + bend) / reach * 0.5 + 0.5) * n
+            let cell = clamp(floor(x), 0.0, n - 1.0)
+            let late = cell / max(n - 1.0, 1.0)
+            let g = clamp(u * 2.0 - late, 0.0, 1.0)
+            let cell_half = reach / n
+            let slope = sqrt(1.0 + amp * freq * amp * freq * 1.6)
+            let w = (cell_half + 2.0 * px * slope) * g - px * slope
+            let dist = (abs(x - cell - 0.5) * 2.0 * cell_half - w) / slope
+            return clamp(0.5 - dist / px, 0.0, 1.0)
+        }
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            // SWELL, LEAD, HUE and GLASS: the band worked out again from
+            // terms of its own, only while one of them is off its rest and
+            // the fader is between the ends, so the stock band below stands
+            // as it is and both end frames are the stock's.
+            if (abs(self.user_b.x - 0.5) + abs(self.user_b.y - 0.5) + self.user_b.z + self.user_b.w) * t * (1.0 - t) > 0.0 {
+                let sp = vec2((uv.x - 0.5) * self.aspect(), uv.y - 0.5)
+                let spx = max(abs(dFdy(uv.y)), 0.00001)
+                let sband = self.user.x * 0.45
+                let srun = 1.0 - sband
+                let sm1 = self.cover_swell(sp, smoothstep(0.0, 1.0, t / srun), spx, self.user_b.x * 2.0)
+                let sm2 = min(sm1, self.cover_swell(sp, smoothstep(0.0, 1.0, (t - sband * self.user_b.y * 0.66) / srun), spx, self.user_b.x * 2.0))
+                let sm3 = min(sm2, self.cover_swell(sp, smoothstep(0.0, 1.0, (t - sband) / srun), spx, self.user_b.x * 2.0))
+                let sa = self.deck_a(uv).xyz
+                let sb = self.deck_b(uv).xyz
+                let turn = self.user_b.z * 3.14159265
+                let scb = self.hue_turn(self.col_b.xyz, turn)
+                let sca = self.hue_turn(self.col_a.xyz, turn)
+                let sstripe = scb.mix(self.glass_over(scb, sa), self.user_b.w)
+                let sbody = sca.mix(self.glass_over(sca, sb), self.user_b.w)
+                let sc = sa * (1.0 - sm1) + sstripe * (sm1 - sm2) + sbody * (sm2 - sm3) + sb * sm3
+                return vec4(sc, 1.0)
+            }
+            let p = vec2((uv.x - 0.5) * self.aspect(), uv.y - 0.5)
+            let px = max(abs(dFdy(uv.y)), 0.00001)
+            let band = self.user.x * 0.45
+            let run = 1.0 - band
+            let m1 = self.cover(p, smoothstep(0.0, 1.0, t / run), px)
+            let m2 = min(m1, self.cover(p, smoothstep(0.0, 1.0, (t - band * 0.33) / run), px))
+            let m3 = min(m2, self.cover(p, smoothstep(0.0, 1.0, (t - band) / run), px))
+            let a = self.deck_a(uv)
+            let b = self.deck_b(uv)
+            let c = a.xyz * (1.0 - m1) + self.col_b.xyz * (m1 - m2) + self.col_a.xyz * (m2 - m3) + b.xyz * m3
+            return vec4(c, 1.0)
+        }
+    }
+}

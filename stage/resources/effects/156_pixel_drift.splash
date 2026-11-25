@@ -1,0 +1,75 @@
+// PIXEL DRIFT — every particle carries one texel of input0 and streams
+// steadily along one steerable heading, each texel's own phase offset so
+// the stream reads as a soft current rather than a lockstep scroll.
+// Dials: DIRECTION turns the heading, SPEED paces the stream, SPAN sets how
+// far each texel drifts (and the bloom), PIXEL sizes the pixels, WAVE
+// snakes the stream sideways, DEPTH tilts the current out of the plane
+// toward the viewer, GRID sets how many pixels carry the picture (left
+// coarser, right finer).
+{
+    name: "Pixel Drift"
+    engine: "particles"
+    // The stream loops: every texel drifts one full span and wraps, once per 1 / 0.57 s (mid SPEED).
+    loop_secs: 1.7543859649
+    category: "transform"
+    mode: "image"
+    seed: 156
+    input0: "test"
+
+    count: "floor(14400 * pow(16.0, 2.0 * min(p7 - 0.5, 0.0)) * (1.0 + 2.0 * max(p7 - 0.5, 0.0)))"
+    spread: 6.0
+    size: "0.085 * (0.4 + 1.2*p4) * pow(4.0, 0.0 - 2.0 * min(p7 - 0.5, 0.0)) / sqrt(1.0 + 2.0 * max(p7 - 0.5, 0.0))"
+    rate: 0.0
+
+    beat_pulse: "0.35 * (0.2 + 1.6*p1)"
+    // PERFORMANCE DIALS — mid-knob = the stock look, exact.
+    dials: [
+        {name: "DIRECTION", bind: "p0", default: 0.5},
+        {name: "SPEED", bind: "p1", default: 0.5},
+        {name: "SPAN", bind: "p2", default: 0.5},
+        {name: "PIXEL", bind: "p4", default: 0.5},
+        {name: "WAVE", bind: "p5", default: 0.0},
+        {name: "DEPTH", bind: "p6", default: 0.0},
+        {name: "GRID", bind: "p7", default: 0.5}
+    ]
+
+    color_bg: #x050508
+    color_a: #xffffff
+    color_b: #xffffff
+    color_c: #xffffff
+
+    cam_dist: 7.5
+    cam_height: 0.0
+    cam_orbit: 0.0
+    fog: 0.0
+
+    post: [
+        Glow{gate: 1 threshold: 0.55 strength: "0.25 * (1.1 * (0.25 + 1.5*p2))" radius: 0.5}
+    ]
+
+    // THE LOOK LIVES HERE: fx_center is the whole motion program. Every
+    // texel's HOME sits on the image-plane grid; this hook only decides
+    // where it drifts from there. Rewrite it and the current changes,
+    // everything else (geometry, the beat, the content coupling) keeps
+    // working because the block SUBCLASSES the engine shader.
+    // Params: mode/id/dir/t01/cyc/r0/r1 — see CONTRACT.md "particles".
+    shader: draw.DrawVjFxParticles {
+        fx_center: fn(mode: float, id: float, dir: vec3, t01: float, cyc: float, r0: float, r1: float) -> vec3 {
+            let spread = self.shape.y
+            let w = self.shape.w
+            let gx = modf(id, w)
+            let gy = floor(id / w)
+            let home = vec3((gx / w - 0.5) * spread * 1.2, (0.5 - gy / w) * spread * 1.2, 0.0)
+            let angle = self.user.x * 6.2831853
+            let speed = 0.12 + 0.9 * self.user.y
+            let span = spread * (0.5 + 1.1 * self.user.z)
+            let drift_t = fract(fract(self.cycle.y * speed) + r0) - 0.5
+            // WAVE swings each texel's heading to and fro along the stream
+            // (a snaking current); DEPTH tilts the current toward the viewer.
+            let along = (home.x * cos(angle) + home.y * sin(angle)) / spread
+            let wv = sin(along * 9.0 + drift_t * 6.2831853) * 0.3 * self.user_b.y
+            let stream = vec3(cos(angle) - sin(angle) * wv, sin(angle) + cos(angle) * wv, 1.2 * self.user_b.z) * (drift_t * span)
+            return home + stream
+        }
+    }
+}

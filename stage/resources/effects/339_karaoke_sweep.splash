@@ -1,0 +1,22 @@
+// KARAOKE SWEEP — the line being sung in white; the sung colour wipes
+// across it letter by letter, cutting clean through the letter under the
+// singer, so the words behind hold the sung colour and the words ahead
+// wait dim. The letters around the singer rise and bob on the beat, and the
+// louder the room the higher they rise.
+//
+// Drawn by the kinetic kit `339_karaoke_sweep` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "Karaoke Sweep"
+    engine: "kinetic"
+    kit: "339_karaoke_sweep"
+    category: "generative"
+    seed: 61
+    text_source: "lyrics"
+    text: "Sing it back to me"
+    color_bg: #x0a0614
+    color_a: #xffffff
+    color_b: #x3a2350
+    color_c: #xff3f9e
+}

@@ -1,0 +1,24 @@
+// TYPEWRITER — the NEXT lyric line typed out ahead of the singer, one
+// character per sixteenth, a blinking block caret riding the end of the
+// line. Each fresh character rattles through a few random tumbles before
+// it settles, glows phosphor green, and fades to white as the line grows.
+// The rate never lets a long line lag: it always finishes a beat before
+// the line is due, so the words are ready on the downbeat.
+//
+// Drawn by the kinetic kit `321_typewriter` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "Typewriter"
+    engine: "kinetic"
+    kit: "321_typewriter"
+    category: "generative"
+    seed: 53
+    text_source: "lyrics_next"
+    text: "type the next line"
+    case: "upper"
+    color_bg: #x020604
+    color_a: #xf4fff6
+    color_b: #x0c2a14
+    color_c: #x39ff7a
+}

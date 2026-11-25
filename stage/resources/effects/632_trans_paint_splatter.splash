@@ -1,0 +1,207 @@
+// PAINT SPLATTER: paint is flung across the frame. A ragged front of
+// strokes races in, flicking a few drops ahead of it; behind it the
+// strokes fatten and run together, and the slits of deck A left between
+// them shrink to slashes, then specks, and close.
+// FORM picks the throw, in four steps:
+// - streaks (left): slim parallel streaks, fat at the head and tapering
+//   back, sweep in from one side; slanted dashes are left between them;
+// - brush: a few wide bands with round heads race in, the long slits
+//   between them thinning to dashes;
+// - burst (middle): a splash bursts out of the frame's edge or corner,
+//   its fingers fanning out as rays with long thin slits along them;
+// - drips (three quarters and right): a front of short drippy fingers
+//   with round holes behind it.
+// ANGLE is the way the paint travels, a full turn (for the burst, the
+// way it fans out from its edge); the default sweeps up and to the left.
+// BAND is how long a sheet of paint (in the palette's colours) shows
+// between the two pictures; at 0 deck B is splattered straight in over
+// deck A.
+//
+// After BAND, ANGLE and FORM: SMEAR drags deck A along with the throw,
+// the way ANGLE sends the paint, streaking it as it goes (0 = it stays
+// put, the original; 1 = long streaks). SETTLE brings deck B in zoomed
+// and settles it to its own size by the end (0 = it comes in at its
+// size, the original; 1 = from 1.7 times). DIM darkens deck A as the
+// fader runs, to nearly black by the end (0 = it keeps its light, the
+// original). The two on deck A are nothing at the A end of the fader
+// and the one on deck B is nothing at the B end, so both end frames are
+// the original's.
+//
+// The paint sheet is the palette's colour A shading to B across the
+// frame.
+//
+// Pattern taught: shaped ellipses on a grid laid along the throw. The
+// frame is measured as `along` (how far the paint travels to get there: a
+// straight distance or a radius from the burst's source) and `across`
+// (lanes; for the burst an angle, so the lanes fan out). Each cell holds
+// one ellipse that is born when the front reaches it, stretches into a
+// stroke, then fattens slowly; its across coordinate is divided by a
+// profile along it, so it pinches to points or tapers like a teardrop. A
+// pixel reads 3 cells along and 3 lanes across. Neighbours join with
+// `smin`; each cell also cuts a slit of deck A on its lane's edge that
+// shrinks with age, so the last of deck A goes as slashes and specks
+// rather than all at once.
+{
+    name: "Paint Splatter"
+    engine: "transition"
+    color_a: #x21d4fd
+    color_b: #x2152ff
+    dials: [
+        {name: "BAND", bind: "p0", default: 0.0},
+        {name: "ANGLE", bind: "p1", default: 0.57},
+        {name: "FORM", bind: "p2", default: 0.0},
+        {name: "SMEAR", bind: "p4", default: 0.0},
+        {name: "SETTLE", bind: "p5", default: 0.0},
+        {name: "DIM", bind: "p6", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        // SMEAR and DIM: deck A read again from terms of their own, only
+        // while one of them is off its rest and the fader is between the
+        // ends, so the stock read below stands as it is and both end
+        // frames are the stock's.
+        deck_a: fn(uv: vec2) -> vec4 {
+            let ft = clamp(self.user.w, 0.0, 1.0)
+            if (self.user_b.x + self.user_b.z) * ft * (1.0 - ft) > 0.0 {
+                let dv = vec2(cos(self.user.y * 6.2831853) / self.aspect(), sin(self.user.y * 6.2831853)) * (0.26 * self.user_b.x * pow(ft, 0.8))
+                let mut acc = vec3(0.0, 0.0, 0.0)
+                for i in 0..8 {
+                    let v = uv - dv * (float(i) / 7.0)
+                    let w = vec2(1.0, 1.0) - abs(vec2(1.0, 1.0) - abs(v))
+                    acc = acc + self.tex0.sample(min(max(w, vec2(0.0, 0.0)), vec2(1.0, 1.0))).xyz
+                }
+                return vec4(acc * (0.125 - 0.10625 * self.user_b.z * ft), 1.0)
+            }
+            return self.tex0.sample(min(max(uv, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+        }
+        // SETTLE: deck B read the same way.
+        deck_b: fn(uv: vec2) -> vec4 {
+            let ft = clamp(self.user.w, 0.0, 1.0)
+            if self.user_b.y * ft * (1.0 - ft) > 0.0 {
+                let w = (uv - vec2(0.5, 0.5)) / (1.0 + 0.7 * self.user_b.y * (1.0 - ft) * (1.0 - ft)) + vec2(0.5, 0.5)
+                return self.tex1.sample(min(max(w, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+            }
+            return self.tex1.sample(min(max(uv, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+        }
+        smin: fn(a: float, b: float, k: float) -> float {
+            let h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0)
+            return mix(b, a, h) - k * h * (1.0 - h)
+        }
+        // Distance to an ellipse with semi-axes ab (q in its own axes).
+        oval: fn(q: vec2, ab: vec2) -> float {
+            let k = length(q / ab)
+            let g = length(q / (ab * ab))
+            return (k - 1.0) * k / max(g, 0.0001)
+        }
+        // Distance to the paint (negative inside) at fader position u.
+        splat: fn(p: vec2, u: float) -> float {
+            let asp = self.aspect()
+            let th = self.user.y * 6.2831853
+            let d = vec2(cos(th), sin(th))
+            let n = vec2(0.0 - d.y, d.x)
+            // The four throws: 0 streaks, 1 brush, 2 burst, 3 drips (the
+            // right end of the dial throws drips too).
+            let k = min(floor(clamp(self.user.z, 0.0, 1.0) * 4.0 + 0.5), 3.0)
+            let w1 = 1.0 - step(0.5, k)
+            let w5 = step(0.5, k) * (1.0 - step(1.5, k))
+            let w2 = step(1.5, k) * (1.0 - step(2.5, k))
+            let w3 = step(2.5, k)
+            let radial = w2
+            let cw = 0.09 * w1 + 0.065 * w2 + 0.09 * w3 + 0.22 * w5
+            let cl = 0.55 * w1 + 0.3 * w2 + 0.16 * w3 + 0.9 * w5
+            let tend = 0.6 * w1 + 0.42 * w2 + 0.66 * w3 + 0.46 * w5
+            let pw = 1.5 * w1 + 1.0 * w2 + 1.15 * w3 + 1.15 * w5
+            let b0 = 0.5 * w1 + 0.55 * w2 + 0.45 * w3 + 0.42 * w5
+            let pinch = 0.2 * w1 + 0.1 * w2 + 0.1 * w3 + 0.1 * w5
+            let tear = 0.35 * w1 + 0.35 * w2 + 0.25 * w3 + 0.5 * w5
+            let life = 0.22 * w1 + 0.2 * w2 + 0.22 * w3 + 0.38 * w5
+            // The slits left behind: length and width in cells, how many,
+            // how long they last.
+            let hl = 0.3 * w1 + 0.45 * w2 + 0.28 * w3 + 0.5 * w5
+            let hw = 0.26 * w1 + 0.3 * w2 + 0.26 * w3 + 0.14 * w5
+            let hn = 0.9 * w1 + 0.9 * w2 + 0.45 * w3 + 0.9 * w5
+            let hlife = 0.62 * w1 + 0.6 * w2 + 0.5 * w3 + 0.42 * w5
+            // `along`: how far the paint travels to get here.
+            let ha = 0.5 * (abs(d.x) * asp + abs(d.y))
+            let src = 0.0 - d * min(0.5 * asp / max(abs(d.x), 0.001), 0.5 / max(abs(d.y), 0.001)) * 1.04
+            let v = p - src
+            let r = length(v)
+            let rang = atan2(dot(v, n), dot(v, d))
+            let lin = dot(p, d)
+            let along = mix(lin + ha, r, radial)
+            let across = mix(dot(p, n), rang, radial)
+            let reach = mix(2.0 * ha, length(abs(src) + vec2(0.5 * asp, 0.5)), radial) + 0.15
+            // Radial lanes fan out: an angle across is worth the radius.
+            let rr = mix(1.0, r, radial)
+            let lane = floor(across / cw)
+            let mut dist = 10.0
+            let mut holes = 10.0
+            for j in 0..3 {
+                let li = lane + float(j) - 1.0
+                let shift = hash12(vec2(li, 7.0 + k))
+                let ci = floor(along / cl - shift)
+                for i in 0..3 {
+                    let c = vec2(ci + float(i) - 1.0, li)
+                    let h = hash22(c + vec2(17.0, 31.0 + k))
+                    let h2 = hash22(c + vec2(5.0, 71.0 + k))
+                    let s0 = (c.x + shift + 0.5 + (h.x - 0.5) * 0.3) * cl
+                    // When the front gets here, give or take: the early ones
+                    // fly ahead as drops.
+                    let fx = clamp(s0 / reach, 0.0, 1.0)
+                    let ts = tend * (1.0 - pow(1.0 - fx, 1.0 / pw)) + (h2.x - 0.6) * 0.05 + (shift - 0.5) * (0.07 + 0.06 * w1) + 0.08 * w5
+                    let age = u - ts
+                    let born = smoothstep(0.0, 0.04, age)
+                    // Late on every streak swells a little, so the last gaps
+                    // close before the end of the throw.
+                    let late = 1.0 + 0.5 * smoothstep(0.5, 0.9, u)
+                    let a = cl * (0.45 + 0.4 * h.y) * born * (0.3 + 0.7 * smoothstep(0.0, 0.1, age)) * late
+                    let b = cw * mix(b0 * (0.6 + 0.6 * h2.y), 0.8 + 0.12 * h.x, smoothstep(0.02, life * (0.6 + 0.8 * fract(h.y * 7.1)), age)) * born * late
+                    let o0 = vec2(along - s0, (across - (li + 0.5 + (h2.y - 0.5) * 0.3) * cw) * rr)
+                    // Shaped, not plain ovals: a smear pinches to points at
+                    // both ends, a streak is fat at its head and tapers back.
+                    let sx = clamp(o0.x / max(a, 0.00001), -1.0, 1.0)
+                    let o = vec2(o0.x, o0.y / max(1.0 - pinch * (1.0 - smoothstep(0.05, life, age)) * sx * sx + tear * sx, 0.25))
+                    // A burst's fingers keep their width however far out
+                    // they fly; its lanes widen, so they fatten to fill them.
+                    let bfan = min(mix(b0 * cw * (0.6 + 0.6 * h2.y), 0.85 * cw * rr, smoothstep(0.02, life, age)), 0.95 * cw * rr) * born
+                    let e = self.oval(o, vec2(max(a, 0.00001), max(mix(b, bfan, radial), 0.00001)))
+                    dist = self.smin(dist, e + (1.0 - step(0.0001, born)) * 2.0, cw * max(rr, 0.2) * 0.12)
+                    // A slit of deck A on the lane's edge, shrinking as it ages.
+                    let h3 = hash22(c + vec2(43.0, 13.0 + k))
+                    let hs = pow(1.0 - smoothstep(0.0, hlife * (0.35 + 0.9 * h3.y), age), 0.8) * step(1.0 - hn, h3.x) * mix(1.0, smoothstep(0.25, 0.8, r), radial)
+                    let ho = vec2(along - s0 - (h3.y - 0.5) * cl * 0.5, (across - (li + 1.0 + (h3.x - 0.5) * 0.2) * cw) * rr)
+                    let he = self.oval(ho, vec2(max(cl * hl * (0.5 + 0.8 * fract(h3.x * 5.7)) * hs, 0.00001), max(cw * hw * (0.5 + 0.8 * h2.x) * hs * rr, 0.00001)))
+                    holes = min(holes, he + (1.0 - step(0.0001, hs)) * 2.0)
+                }
+            }
+            // The body of the throw trails its front and is solid but for
+            // the slits.
+            let ft = clamp(u / tend, 0.0, 1.0)
+            let front = reach * (1.0 - pow(1.0 - ft, pw)) + max(u - tend, 0.0) * 3.0
+            let bf = 0.55 * w1 + 0.6 * w2 + 0.6 * w3 + 0.45 * w5
+            let wob = 0.04 * sin(across * 23.0 / max(cw * 10.0, 0.3) + 1.7) + 0.03 * sin(across * 57.0 / max(cw * 10.0, 0.3))
+            dist = self.smin(dist, along - front * bf + 0.05 + wob * front, cw * 0.4)
+            // The slits cut out with a smooth max.
+            let kk = cw * max(rr, 0.2) * 0.1
+            let hh = clamp(0.5 - 0.5 * (0.0 - holes - dist) / kk, 0.0, 1.0)
+            dist = mix(0.0 - holes, dist, hh) + kk * hh * (1.0 - hh)
+            return dist + (1.0 - min(u * 40.0, 1.0)) * 0.2 - max(u * 40.0 - 39.0, 0.0) * 4.0
+        }
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            let p = vec2((uv.x - 0.5) * self.aspect(), uv.y - 0.5)
+            let px = max(abs(dFdy(uv.y)), 0.00001)
+            let band = self.user.x * 0.45
+            let run = 1.0 - band
+            let d1 = self.splat(p, clamp(t / run, 0.0, 1.0))
+            let m1 = clamp(0.5 - d1 / (px * 1.2), 0.0, 1.0)
+            // The paint layer costs a second pass only when BAND shows it.
+            let mut m3 = m1
+            if band > 0.001 {
+                let d3 = self.splat(p, clamp((t - band) / run, 0.0, 1.0))
+                m3 = min(m1, clamp(0.5 - d3 / (px * 1.2), 0.0, 1.0))
+            }
+            let paint = self.col_a.xyz.mix(self.col_b.xyz, clamp(uv.y * 0.6 + (1.0 - uv.x) * 0.5 - 0.05, 0.0, 1.0))
+            let c = self.deck_a(uv).xyz * (1.0 - m1) + paint * (m1 - m3) + self.deck_b(uv).xyz * m3
+            return vec4(c, 1.0)
+        }
+    }
+}

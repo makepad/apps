@@ -1,0 +1,87 @@
+// LIQUID GRADIENT — a soft four-colour gradient that flows like ink in
+// water: wide bands of the palette (ground, then A, B and C) fold into each
+// other and drift, never quite repeating, with a slow swell on the beat. A
+// living background to put type or footage over.
+// FLOW is how fast it drifts, FOLD how far the bands are folded into each
+// other (left: broad calm bands, right: tight marbled curls), SCALE how big
+// the shapes are, SHIFT slides the palette (left: mostly the pale ground
+// and A, right: mostly B and the deep C), EDGE the vignette (left: open
+// corners, right: twice as dark).
+//
+// Pattern taught: a domain warp on a bounded clock. The colour is one
+// field read through two layers of noise, each layer's offset riding a
+// circle, and the two circles turning at rates whose ratio is not a simple
+// fraction, so the drift never repeats and the input to the noise stays
+// small however long the effect runs. With a picture under it the same
+// warp carries the picture, its brightness read through the palette, so
+// the footage is plainly there, folded into the ink.
+{
+    name: "Liquid Gradient"
+    engine: "screen"
+    category: "generative"
+    seed: 5
+
+    beat_pulse: 0.3
+
+    dials: [
+        {name: "FLOW", bind: "p0", default: 0.4},
+        {name: "FOLD", bind: "p1", default: 0.5},
+        {name: "SCALE", bind: "p2", default: 0.5},
+        {name: "SHIFT", bind: "p4", default: 0.5},
+        {name: "EDGE", bind: "p5", default: 0.5}
+    ]
+
+    color_bg: #xfff1e0
+    color_a: #xff8a1f
+    color_b: #xe0245e
+    color_c: #x4b2bc8
+
+    post: [
+        // EDGE (p5): the vignette 0..0.44; mid-knob is the stock.
+        Vignette{amount: "0.22 + (p5 - 0.5)*0.44"}
+        Grain{amount: 0.03}
+    ]
+
+    shader: draw.DrawVjFxScreen {
+        // A point on a circle of radius r turning at w (radians a second).
+        orbit: fn(t: float, w: float, r: float, phase: float) -> vec2 {
+            return vec2(cos(t * w + phase), sin(t * w + phase)) * r
+        }
+        // The four colours as one ramp: ground, A, B, C at 0, 1/3, 2/3, 1.
+        ramp: fn(f: float) -> vec3 {
+            let x = clamp(f, 0.0, 1.0) * 3.0
+            let c01 = self.col_bg.xyz.mix(self.col_a.xyz, smoothstep(0.0, 1.0, x))
+            let c12 = self.col_a.xyz.mix(self.col_b.xyz, smoothstep(1.0, 2.0, x))
+            let c23 = self.col_b.xyz.mix(self.col_c.xyz, smoothstep(2.0, 3.0, x))
+            return c01.mix(c12, step(1.0, x)).mix(c23, step(2.0, x))
+        }
+        // The warp: where in the field this point reads, at time t.
+        warp: fn(p: vec2, t: float, fold: float) -> vec2 {
+            let q = vec2(snoise2(p * 0.7 + self.orbit(t, 0.11, 1.7, 0.0)), snoise2(p * 0.7 + vec2(5.2, 1.3) + self.orbit(t, 0.077, 1.9, 2.0)))
+            let r = vec2(snoise2(p * 0.7 + q * 0.8 + self.orbit(t, 0.053, 2.3, 4.0)), snoise2(p * 0.7 + q * 0.8 + vec2(8.3, 2.8) + self.orbit(t, 0.131, 1.4, 1.0)))
+            return p + r * fold
+        }
+        fx_color: fn(uv: vec2, content: vec4, cmix: float) -> vec4 {
+            let aspect = clamp(abs(dFdy(uv.y)) / max(abs(dFdx(uv.x)), 0.000001), 0.3, 4.0)
+            let t = self.time_beat.x * (0.15 + 1.6 * clamp(self.user.x, 0.0, 1.0))
+            let scale = 0.4 + 1.2 * clamp(self.user.z, 0.0, 1.0)
+            let fold = (0.15 + 0.85 * clamp(self.user.y, 0.0, 1.0)) * (1.0 + 0.12 * self.time_beat.w)
+            let p = vec2((uv.x - 0.5) * aspect, uv.y - 0.5) * scale
+            let w = self.warp(p, t, fold)
+            // The field: a slow tilt across the frame plus the warped noise.
+            // SHIFT (p4) slides the field along the ramp: the term is
+            // exactly zero at mid-knob, the stock field.
+            let f = 0.5 + 0.42 * snoise2(w * 0.55) + 0.2 * (uv.y - uv.x * 0.4) + (self.user_b.x - 0.5) * 0.8
+            let ink = self.ramp(f)
+            // A soft sheen where the bands fold tightest.
+            let sheen = smoothstep(0.6, 1.0, snoise2(w * 0.9 + vec2(3.0, 9.0))) * 0.08
+            let rgb = ink + vec3(sheen, sheen, sheen)
+            // A picture under it, carried by the same warp, its brightness
+            // read through the palette.
+            let back = (w - p) / scale * vec2(1.0 / aspect, 1.0) * 0.025
+            let pic = self.tex0.sample(clamp(uv + back, vec2(0.0, 0.0), vec2(1.0, 1.0)))
+            let graded = self.ramp(1.0 - luma(pic.xyz)).mix(pic.xyz, 0.35)
+            return vec4(rgb.mix(graded, cmix), 1.0)
+        }
+    }
+}

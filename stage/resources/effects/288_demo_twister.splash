@@ -1,0 +1,52 @@
+// TWISTER TRIO — the Amiga "twister" as three real 3D prisms (the
+// demoscene kit), one per band (bass, mids, highs), spun along their
+// length over a copper-bar sky. Each bar's width and twist follow its
+// band's history read down the bar (top = now, bottom = seconds ago), so
+// a kick bulges the bar and bends its spine, then travels down it; the
+// face stripes step one notch per beat; loud slices burn.
+//
+// Dials: LEVEL sets how far the bands swell the bars, SPIN their spin,
+// SCOPE is the kit's p2 lever (the twister routine reads none yet), SIZE
+// thins or fattens the three bars, SKY dims or burns the copper-bar sky
+// behind them, LIGHT dims or lifts the whole scene.
+{
+    name: "Twister Trio"
+    engine: "demoscene"
+    category: "generative"
+    seed: 4
+
+    routine: "twister"
+    size: "1.0 + 1.6*(p4 - 0.5)"
+
+    beat_pulse: 0.8
+    // LIGHT (p6): the scene's light gain, 0.4..1.6.
+    glow: "1.0 + 1.2*(p6 - 0.5)"
+
+    dials: [
+        {name: "LEVEL", bind: "p0", default: 0.5},
+        {name: "SPIN", bind: "p1", default: 0.5},
+        {name: "SCOPE", bind: "p2", default: 0.5},
+        {name: "SIZE", bind: "p4", default: 0.5},
+        {name: "SKY", bind: "p5", default: 0.5},
+        {name: "LIGHT", bind: "p6", default: 0.5}
+    ]
+
+    color_bg: #x05020f
+    color_a: #xff4f5e
+    color_b: #x3fb8ff
+    color_c: #xfff0b0
+
+    // THE LOOK'S LAST WORD LIVES HERE: every pixel the kit draws passes
+    // through this grade (c premultiplied, alpha 0 = additive light; part
+    // = which piece of the scene, see the kit's header). Rewrite it to
+    // re-grade the effect; the scene, its motion and the sound keep working.
+    shader: draw.DrawVjFxDemo {
+        fx_color: fn(c: vec4, part: float) -> vec4 {
+            // The beat lifts the light a touch.
+            let lit = c.xyz * (1.0 + 0.08 * self.time_beat.w)
+            // SKY (p5): the copper-bar sky (part 3), 0.1..1.9 (0 at mid-knob).
+            let sky = lit * ((self.user_b.y - 0.5) * 1.8 * step(2.5, part) * step(part, 3.5))
+            return vec4(lit + sky, c.w)
+        }
+    }
+}

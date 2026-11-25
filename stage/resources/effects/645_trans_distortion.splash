@@ -1,0 +1,445 @@
+// Ported from https://github.com/robin-dela/hover-effect (src/hover-effect.js, the fragment shader) by Robin Delaporte and Aarni Koskela, MIT licence.
+//
+// DISTORTION — deck A is pushed off along a grey pattern while deck B is
+// pushed in from the other side along the same pattern, and the two cross-
+// fade on the way, so the picture tears along the pattern's shapes as it
+// changes: a soft liquid smear through clouds, broken bands through
+// stripes, shattered panes through a mosaic. The original's formula: every
+// pixel moves along the travel by the pattern's value there times STRENGTH,
+// deck A by the fader (t), deck B by what is left of it (1 - t), and the
+// result is mix(A, B, t), so the fader's ends are A and B untouched.
+//
+// MAP picks the pattern in twelve flat steps, each drawn here in the
+// spirit of the displacement maps the original ships with: triangle mosaic,
+// grain, clouds, stripes, scratches, caustics, sparkle, low-poly facets,
+// zigzag, wavy stripes, shards (nested triangles) and halftone. STRENGTH is the original's intensity, 0 (a plain dissolve) to
+// 1.2 across the knob (0.6 at rest). ANGLE is the way the pictures travel,
+// once round across the knob (0 = toward the right, a quarter = up, at rest
+// a half = toward the left, the original's own way), with a shelf on each
+// eighth. SCALE sizes the pattern, a third to almost three times the
+// original's (the middle). TURN turns the pattern under the travel, with a
+// shelf on each eighth: stripes running along the travel slide as bands,
+// across it they ripple.
+//
+// A gradient wipe from the lab takes the pattern's place when one is
+// picked by name (the document's `wipe:`; the gallery's WIPE row or a
+// dropped PNG changes it): the push reads the wipe's map at its full 16
+// bits instead of the drawn pattern, stretched over the frame as the
+// original stretches its map. SCALE and TURN size and turn the map about
+// the middle as they do the pattern (past its edges it is mirror-tiled,
+// so no edge shows), and MAP pushes the map's values apart or together
+// about their middle: as the map has them at rest, softer to the left (a
+// tenth of their spread at 0, the tear easing toward an even push), harder
+// to the right (sixteen times at 1, two levels with a narrow ramp between,
+// so the picture breaks into panes along the map's shapes). Without one
+// (an empty name, or a name the folder lacks) MAP's pattern shows as it
+// always did.
+//
+// Port notes: the original stretches its map over the picture and reads it
+// in GL's bottom-up uv; here the pattern is drawn in frame heights from the
+// middle with y down (the original's maps the right way up), so it keeps
+// its shape on any frame and a wide frame shows more of it. The original
+// turns the map's (r, g) by 45 degrees for deck A and by -135 for deck B, so
+// on a grey map both decks move along one line, A one way and B the other;
+// ANGLE turns that line, and the push is measured across the frame along it
+// (the whole width sideways, the whole height up and down), as the
+// original's uv push is. Its sqrt(2) (the length of a grey (v, v)) is kept.
+// The original clamps at the picture's edge, which smears the edge pixels
+// on a strong push; here the frame is mirror-tiled.
+//
+// The licence of the original, which this port carries with it:
+//
+//   MIT License
+//
+//   Copyright (c) 2018 Robin Delaporte, Aarni Koskela
+//
+//   Permission is hereby granted, free of charge, to any person obtaining a
+//   copy of this software and associated documentation files (the
+//   "Software"), to deal in the Software without restriction, including
+//   without limitation the rights to use, copy, modify, merge, publish,
+//   distribute, sublicense, and/or sell copies of the Software, and to
+//   permit persons to whom the Software is furnished to do so, subject to
+//   the following conditions:
+//
+//   The above copyright notice and this permission notice shall be
+//   included in all copies or substantial portions of the Software.
+//
+//   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+//   OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+//   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+//   IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+//   CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+//   TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+//   SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+{
+    name: "Distortion"
+    engine: "transition"
+    wipe: ""
+    dials: [
+        {name: "MAP", bind: "p0", default: 0.25},
+        {name: "STRENGTH", bind: "p1", default: 0.5},
+        {name: "ANGLE", bind: "p2", default: 0.5},
+        {name: "SCALE", bind: "p4", default: 0.5},
+        {name: "TURN", bind: "p5", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuoWipe {
+        // Two unrelated hashes of a lattice point, 0..1 each.
+        h2: fn(p: vec2) -> vec2 {
+            return vec2(hash_sin2(p), hash_sin2(p + vec2(41.7, 17.3)))
+        }
+        // Value noise: hashed lattice corners, smoothed between.
+        vnoise: fn(p: vec2) -> float {
+            let i = floor(p)
+            let f = fract(p)
+            let a = hash_sin2(i)
+            let b = hash_sin2(i + vec2(1.0, 0.0))
+            let c = hash_sin2(i + vec2(0.0, 1.0))
+            let d = hash_sin2(i + vec2(1.0, 1.0))
+            let u = f * f * (vec2(3.0, 3.0) - f * 2.0)
+            return mix(mix(a, b, u.x), mix(c, d, u.x), u.y)
+        }
+        // Octaves of the value noise, each turned and doubled, 0..1.
+        fbm: fn(p: vec2, octaves: float) -> float {
+            let mut q = p
+            let mut v = 0.0
+            let mut amp = 0.5
+            let mut norm = 0.0
+            let mut i = 0.0
+            loop {
+                if i > octaves - 0.5 {
+                    break
+                }
+                v = v + amp * self.vnoise(q)
+                norm = norm + amp
+                q = vec2(q.x * 1.6 - q.y * 1.2, q.x * 1.2 + q.y * 1.6) + vec2(5.3, 1.7)
+                amp = amp * 0.5
+                i = i + 1.0
+            }
+            return v / norm
+        }
+        // Mirror tiling: 0..1 as it is, 1..2 reflected, and so on both ways.
+        mirror: fn(q: vec2) -> vec2 {
+            let f = q - 2.0 * floor(q * 0.5)
+            return f + step(vec2(1.0, 1.0), f) * (vec2(2.0, 2.0) - 2.0 * f)
+        }
+
+        // ---- The jittered triangulation (facets, shards) -------------------
+        // A lattice point moved by up to `jit` of a cell either way.
+        corner: fn(g: vec2, jit: float) -> vec2 {
+            return g + (self.h2(g) - vec2(0.5, 0.5)) * jit
+        }
+        // Corner k (0, 1, 2) of triangle `half` of cell c; each cell is cut
+        // along one of its two diagonals, picked by a hash.
+        tri_vert: fn(c: vec2, half: float, k: float, jit: float) -> vec2 {
+            let flip = step(0.5, hash_sin2(c + vec2(3.3, 8.1)))
+            let a = self.corner(c, jit)
+            let b = self.corner(c + vec2(1.0, 0.0), jit)
+            let cc = self.corner(c + vec2(1.0, 1.0), jit)
+            let d = self.corner(c + vec2(0.0, 1.0), jit)
+            // Unflipped: (a, b, cc) and (a, cc, d); flipped: (a, b, d) and (b, cc, d).
+            let k0 = mix(a, mix(a, b, flip), half)
+            let k1 = mix(mix(b, b, flip), mix(cc, cc, flip), half)
+            let k2 = mix(mix(cc, d, flip), d, half)
+            let r = mix(k0, k1, step(0.5, k))
+            return mix(r, k2, step(1.5, k))
+        }
+        // The cell and half (x, y, half) of the triangle holding w.
+        tri_find: fn(w: vec2, jit: float) -> vec3 {
+            let base = floor(w)
+            let mut hit = vec3(base.x, base.y, 0.0)
+            let mut j = -1.0
+            loop {
+                if j > 1.5 {
+                    break
+                }
+                let mut i = -1.0
+                loop {
+                    if i > 1.5 {
+                        break
+                    }
+                    let c = base + vec2(i, j)
+                    let flip = step(0.5, hash_sin2(c + vec2(3.3, 8.1)))
+                    let a = self.corner(c, jit)
+                    let b = self.corner(c + vec2(1.0, 0.0), jit)
+                    let cc = self.corner(c + vec2(1.0, 1.0), jit)
+                    let d = self.corner(c + vec2(0.0, 1.0), jit)
+                    let in0 = in_triangle(w, a, b, mix(cc, d, flip))
+                    let in1 = in_triangle(w, mix(a, b, flip), cc, d)
+                    hit = mix(hit, vec3(c.x, c.y, 0.0), in0)
+                    hit = mix(hit, vec3(c.x, c.y, 1.0), in1)
+                    i = i + 1.0
+                }
+                j = j + 1.0
+            }
+            return hit
+        }
+        // Distance from p to the line through a and b.
+        line_dist: fn(p: vec2, a: vec2, b: vec2) -> float {
+            let e = b - a
+            return abs(e.x * (p.y - a.y) - e.y * (p.x - a.x)) / max(length(e), 0.00001)
+        }
+
+        // 0 TRIANGLE MOSAIC: narrow columns of triangles standing on their
+        // points, each a grey of its own, now and then a white one.
+        pat_triangles: fn(q: vec2) -> float {
+            let cw = 0.02128
+            let edge = 0.0425
+            let c = floor(q.x / cw)
+            let fx = q.x / cw - c
+            let o = 0.5 * (c - 2.0 * floor(c * 0.5))
+            let y = q.y / edge - o
+            let a = floor(y - 0.5 * fx)
+            let b = floor(y + 0.5 * fx)
+            let h = self.h2(vec2(c * 1.37 + a * 0.29, a * 3.1 + b * 7.7))
+            let v = 0.155 + 0.59 * h.x
+            return mix(v, 0.93, step(0.94, h.y))
+        }
+        // 1 GRAIN: fine light grain with dark specks and a faint mottle.
+        pat_grain: fn(q: vec2) -> float {
+            let h = hash_sin2(floor(q * 230.0))
+            let m = self.vnoise(q * 14.0)
+            return clamp(0.92 - 0.6 * h * h * h + 0.1 * (m - 0.5), 0.0, 1.0)
+        }
+        // 2 CLOUDS: soft puffs with deep black holes between them.
+        pat_clouds: fn(q: vec2) -> float {
+            let n = self.fbm(q * 4.0 + vec2(3.1, 7.4), 5.0)
+            return smoothstep(0.34, 0.74, n)
+        }
+        // 3 STRIPES: hard black and white bands, nine to a frame height.
+        pat_stripes: fn(q: vec2) -> float {
+            let f = fract(q.y * 9.0)
+            let d = abs(f - 0.725) - 0.275
+            return mix(1.0, 0.05, smoothstep(-0.012, 0.012, d))
+        }
+        // 4 SCRATCHES: fine horizontal scratches and grit, black on white,
+        // in denser and thinner rows.
+        pat_scratches: fn(q: vec2) -> float {
+            let a = self.vnoise(vec2(q.x * 9.0, q.y * 220.0))
+            let b = self.vnoise(vec2(q.x * 40.0 + 3.7, q.y * 600.0))
+            let g = hash_sin2(floor(vec2(q.x * 260.0, q.y * 520.0)))
+            let row = self.vnoise(vec2(1.3, q.y * 9.0))
+            let n = 0.45 * a + 0.25 * b + 0.18 * g + 0.2 * (row - 0.5)
+            return mix(0.13, 1.0, smoothstep(0.4, 0.52, n))
+        }
+        // 5 CAUSTICS: the light net on a pool floor, thick wobbly glowing
+        // threads round dark cells, some of them doubled.
+        pat_caustics: fn(q: vec2) -> float {
+            let s = vec2(q.x * 8.0, q.y * 5.0)
+            let w = s + 0.6 * vec2(self.fbm(s * 0.7, 2.0), self.fbm(s * 0.7 + vec2(9.2, 3.3), 2.0))
+            let e1 = self.cells(w)
+            let e2 = self.cells(w * 1.07 + vec2(0.31, 0.17))
+            let core = exp(0.0 - e1 * 9.0)
+            let glow = exp(0.0 - e1 * 3.0)
+            let twin = exp(0.0 - e2 * 12.0)
+            return clamp(0.24 + 0.08 * self.vnoise(s * 1.3) + 0.5 * core + 0.12 * glow + 0.22 * twin, 0.0, 1.0)
+        }
+        // How far w is from the nearest cell wall (second nearest centre less
+        // the nearest) of a jittered cell grid.
+        cells: fn(w: vec2) -> float {
+            let base = floor(w)
+            let mut f1 = 9.0
+            let mut f2 = 9.0
+            let mut j = -1.0
+            loop {
+                if j > 1.5 {
+                    break
+                }
+                let mut i = -1.0
+                loop {
+                    if i > 1.5 {
+                        break
+                    }
+                    let g = base + vec2(i, j)
+                    let d = length(w - g - vec2(0.15, 0.15) - 0.7 * self.h2(g))
+                    f2 = min(f2, max(f1, d))
+                    f1 = min(f1, d)
+                    i = i + 1.0
+                }
+                j = j + 1.0
+            }
+            return f2 - f1
+        }
+        // 6 SPARKLE: a haze, lighter in a band from the top left and dark
+        // toward the bottom right, strewn with soft bright specks and small
+        // sharp ones.
+        pat_sparkle: fn(q: vec2) -> float {
+            let band = smoothstep(0.7, -0.45, q.x * 0.9 + q.y * 1.2)
+            let haze = 0.04 + 0.36 * band * (0.55 + 0.9 * self.fbm(q * 2.0 + vec2(2.2, 0.4), 3.0))
+            let s1 = self.speck(q, 38.0, 0.16, 0.42, 0.55, 0.6)
+            let s2 = self.speck(vec2(q.x * 0.88 - q.y * 0.48, q.x * 0.48 + q.y * 0.88) + vec2(0.37, 0.11), 70.0, 0.14, 0.36, 0.5, 0.5)
+            let s3 = self.speck(vec2(q.x * 0.45 + q.y * 0.89, q.y * 0.45 - q.x * 0.89) + vec2(0.71, 0.53), 130.0, 0.12, 0.32, 0.5, 0.45)
+            return max(haze, max(s1, max(s2, s3)))
+        }
+        // One speck per cell of an n-to-a-height grid, kept with chance
+        // 1 - keep, its radius rmin..rmax of a cell, its edge soft over the
+        // last `soft` of the radius.
+        speck: fn(q: vec2, n: float, rmin: float, rmax: float, keep: float, soft: float) -> float {
+            let c = floor(q * n)
+            let h = self.h2(c)
+            let g = self.h2(c + vec2(19.1, 5.7))
+            let r = mix(rmin, rmax, g.x)
+            let ctr = vec2(r, r) + (vec2(1.0, 1.0) - vec2(2.0 * r, 2.0 * r)) * h
+            let d = length(q * n - c - ctr)
+            return (0.45 + 0.55 * g.y) * (1.0 - smoothstep(r * (1.0 - soft), r, d)) * step(keep, hash_sin2(c + vec2(2.9, 7.3)))
+        }
+        // 7 LOW-POLY FACETS: flat triangles, each lit across its face.
+        pat_facets: fn(q: vec2) -> float {
+            let w = q * 9.0
+            let id = self.tri_find(w, 0.7)
+            let a = self.tri_vert(id.xy, id.z, 0.0, 0.7)
+            let b = self.tri_vert(id.xy, id.z, 1.0, 0.7)
+            let c = self.tri_vert(id.xy, id.z, 2.0, 0.7)
+            let ctr = (a + b + c) / 3.0
+            let h = self.h2(id.xy * 1.7 + vec2(id.z * 5.1, 0.3))
+            let ga = h.y * 6.28318530718
+            let v = 0.3 + 0.48 * h.x + 0.32 * dot(w - ctr, vec2(cos(ga), sin(ga)))
+            return clamp(v, 0.02, 0.97)
+        }
+        // 8 ZIGZAG: thin black chevron lines on white, each V deeper than
+        // the gap between two lines, so they nest.
+        pat_zigzag: fn(q: vec2) -> float {
+            let sp = 0.0885
+            let per = 0.34
+            let amp = 0.163
+            let tri = abs(fract(q.x / per) - 0.5) * 2.0
+            let y = q.y - amp * tri
+            let dv = abs(fract(y / sp + 0.5) - 0.5) * sp
+            let slope = 4.0 * amp / per
+            let dist = dv / sqrt(1.0 + slope * slope)
+            return mix(0.18, 0.95, smoothstep(0.0026, 0.005, dist))
+        }
+        // 9 WAVY STRIPES: broad dark and light bands rising to the right,
+        // bending steep and flat and steep again.
+        pat_waves: fn(q: vec2) -> float {
+            let s = (q.y + 0.95 * q.x + 0.1 * sin(q.x * 7.0 + 0.9)) * 7.0
+            let f = fract(s)
+            let d = abs(f - 0.5) - 0.25
+            return mix(0.14, 0.95, smoothstep(-0.025, 0.025, d))
+        }
+        // 10 SHARDS: triangles filled with nested outlines, set apart by
+        // white seams.
+        pat_shards: fn(q: vec2) -> float {
+            let w = q * 5.0
+            let id = self.tri_find(w, 0.7)
+            let a = self.tri_vert(id.xy, id.z, 0.0, 0.7)
+            let b = self.tri_vert(id.xy, id.z, 1.0, 0.7)
+            let c = self.tri_vert(id.xy, id.z, 2.0, 0.7)
+            let dm = min(self.line_dist(w, a, b), min(self.line_dist(w, b, c), self.line_dist(w, c, a))) * 0.2
+            let sp = 0.012
+            let f = fract(dm / sp)
+            let line = smoothstep(0.44, 0.52, f) * (1.0 - smoothstep(0.84, 0.92, f)) * step(sp * 0.5, dm)
+            return mix(0.97, 0.38, line)
+        }
+        // 11 HALFTONE: grey diamond dots on white, bigger and denser toward
+        // the left.
+        pat_halftone: fn(q: vec2) -> float {
+            let n = 41.5
+            let c = floor(q * n)
+            let f = q * n - c - vec2(0.5, 0.5)
+            let h = self.h2(c)
+            let m = clamp(0.62 - 0.3 * q.x + 0.4 * (self.vnoise(q * 3.0) - 0.5), 0.0, 1.0)
+            let r = 0.52 * (0.45 + 0.55 * m) * (0.75 + 0.35 * h.x)
+            let dot_in = (1.0 - smoothstep(r - 0.05, r + 0.05, abs(f.x) + abs(f.y))) * step(0.12, h.y)
+            let grey = 0.35 + 0.55 * pow(hash_sin2(c + vec2(7.1, 2.9)), 0.6)
+            return mix(0.96, grey, dot_in)
+        }
+        // The pattern of step m at q.
+        pattern: fn(m: float, q: vec2) -> float {
+            if m < 0.5 {
+                return self.pat_triangles(q)
+            }
+            if m < 1.5 {
+                return self.pat_grain(q)
+            }
+            if m < 2.5 {
+                return self.pat_clouds(q)
+            }
+            if m < 3.5 {
+                return self.pat_stripes(q)
+            }
+            if m < 4.5 {
+                return self.pat_scratches(q)
+            }
+            if m < 5.5 {
+                return self.pat_caustics(q)
+            }
+            if m < 6.5 {
+                return self.pat_sparkle(q)
+            }
+            if m < 7.5 {
+                return self.pat_facets(q)
+            }
+            if m < 8.5 {
+                return self.pat_zigzag(q)
+            }
+            if m < 9.5 {
+                return self.pat_waves(q)
+            }
+            if m < 10.5 {
+                return self.pat_shards(q)
+            }
+            return self.pat_halftone(q)
+        }
+        // The picked wipe's map at uv under the dials `d` (MAP, SCALE,
+        // TURN as the host hands them). At rest (all three at their
+        // defaults) it is the map at uv itself.
+        wipe_v: fn(uv: vec2, d: vec3, asp: float) -> float {
+            let mm = clamp(d.x, 0.0, 1.0)
+            let sz = clamp(d.y, 0.0, 1.0)
+            let tv = clamp(d.z, 0.0, 1.0)
+            if abs(mm - 0.25) + abs(sz - 0.5) + abs(tv) < 0.000001 {
+                return self.wipe_at(uv)
+            }
+            // The frame point in frame heights from the middle, turned and
+            // sized as the pattern is, back to the map's uv, mirror-tiled.
+            let size = pow(2.0, (sz - 0.5) * 3.0)
+            let tn = self.shelf(tv)
+            let p = (uv - vec2(0.5, 0.5)) * vec2(asp, 1.0)
+            let ct = cos(tn)
+            let st = sin(tn)
+            let q = vec2(p.x * ct + p.y * st, p.y * ct - p.x * st) / size
+            let w = self.wipe_at(self.mirror(vec2(q.x / asp + 0.5, q.y + 0.5)))
+            // MAP: the spread about the middle, 0.1x at 0, 1x at rest (0.25),
+            // 16x at 1.
+            let h = max(mm - 0.25, 0.0) / 0.75
+            let c = mix(0.1 + 3.6 * mm, 1.0 + 15.0 * h * h, step(0.25, mm))
+            return clamp(0.5 + (w - 0.5) * c, 0.0, 1.0)
+        }
+        // An eighth-turn shelf: a dial within 0.012 of an eighth sits on it.
+        shelf: fn(v: float) -> float {
+            let snap = floor(v * 8.0 + 0.5) * 0.125
+            return mix(v, snap, step(abs(v - snap), 0.012)) * 6.28318530718
+        }
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            // The dials a picked wipe reads (`wipe_v`), read first: read
+            // inside the wipe's branch, or taken from the pattern's own
+            // size and turn, the compiler rounds the patterns another way
+            // and the stock look moves.
+            let wd = vec3(self.user.x, self.user_b.x, self.user_b.y)
+            let asp = self.aspect()
+            let m = floor(clamp(self.user.x, 0.0, 1.0) * 11.999)
+            let k = 1.2 * 1.41421356 * clamp(self.user.y, 0.0, 1.0)
+            let ang = self.shelf(clamp(self.user.z, 0.0, 1.0))
+            let size = pow(2.0, (clamp(self.user_b.x, 0.0, 1.0) - 0.5) * 3.0)
+            let turn = self.shelf(clamp(self.user_b.y, 0.0, 1.0))
+            // The pattern, in frame heights from the middle, turned and sized.
+            let p = (uv - vec2(0.5, 0.5)) * vec2(asp, 1.0)
+            let ct = cos(turn)
+            let st = sin(turn)
+            let mut v = self.pattern(m, vec2(p.x * ct + p.y * st, p.y * ct - p.x * st) / size)
+            // A picked wipe in the pattern's place (`wipe_v`), read after
+            // the pattern: in an else the compiler rounds the patterns
+            // another way and the stock look moves.
+            if self.wipe_info.x > 0.5 {
+                v = self.wipe_v(uv, wd, asp)
+            }
+            // The travel in uv, the whole frame across along it.
+            let c = cos(ang)
+            let s = sin(ang)
+            let dir = vec2(c, 0.0 - s * asp) / sqrt(c * c + s * s * asp * asp)
+            let a = self.deck_a(self.mirror(uv - dir * (k * v * t)))
+            let b = self.deck_b(self.mirror(uv + dir * (k * v * (1.0 - t))))
+            return a.mix(b, t)
+        }
+    }
+}

@@ -1,0 +1,23 @@
+// WAVE LINE — whatever the console's TEXT field says, as real extruded
+// letters riding a travelling sine: every glyph bobs on the wave and tilts
+// with its slope, the wave pumping on the beat. The first kinetic-text
+// preset and the one to fork for any "say this on the screen" look.
+//
+// Drawn by the kinetic kit `313_wave_line` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "Wave Line"
+    engine: "kinetic"
+    kit: "313_wave_line"
+    category: "generative"
+    seed: 5
+    text_source: "input"
+    text: "KINETIC TEXT"
+    case: "upper"
+    loop_secs: 2.85599332
+    color_bg: #x05060d
+    color_a: #xffc84a
+    color_b: #x2a1450
+    color_c: #x49e6ff
+}

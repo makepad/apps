@@ -1,0 +1,57 @@
+// PAN SCALE — a slow lissajous pan across the frame under a gentle zoom
+// and a shallow rotate: a hand-held reframe rather than a hard cut.
+//
+// Dials, in knob order: PAN, how far the lissajous pan wanders; ZOOM, the
+// framing from wide (0) to close (1); SPIN, how far the shallow rotate
+// sways; SLIDE, the frame held to the left (0) or right (1) of the
+// picture; LIFT, the frame held toward the top or the bottom; TILT, the
+// frame held turned either way; PUNCH, the zoom kicking in (right) or out
+// (left) on every beat. SLIDE, LIFT, TILT and PUNCH are off at their
+// centre.
+{
+    name: "Pan Scale"
+    engine: "screen"
+    category: "transform"
+    input0: "test"
+
+    dials: [
+        {name: "PAN", bind: "p0", default: 0.5},
+        {name: "ZOOM", bind: "p1", default: 0.5},
+        {name: "SPIN", bind: "p2", default: 0.5},
+        {name: "SLIDE", bind: "p4", default: 0.5},
+        {name: "LIFT", bind: "p5", default: 0.5},
+        {name: "TILT", bind: "p6", default: 0.5},
+        {name: "PUNCH", bind: "p7", default: 0.5}
+    ]
+
+    post: [
+        Glow{gate: 1 threshold: 0.6 strength: 0.2625 radius: 0.5}
+    ]
+
+    shader: draw.DrawVjFxScreen {
+        fx_color: fn(uv: vec2, content: vec4, cmix: float) -> vec4 {
+            let tau = 6.2831853
+            // SLIDE and LIFT hold the frame off-centre; PUNCH scales the
+            // zoom by the beat pulse. Both 0 / 1 at rest.
+            let panx = sin(self.sig.x * tau * 0.5) * 0.16 * (0.2 + 1.6 * self.user.x) + (self.user_b.x - 0.5) * 0.4
+            let pany = cos(self.sig.x * tau * 0.33) * 0.10 * (0.2 + 1.6 * self.user.x) + (self.user_b.y - 0.5) * 0.4
+            let zoom = (0.55 + 1.2 * self.user.y) * (1.0 + (self.user_b.w - 0.5) * 4.0 * self.time_beat.w)
+            let ang = sin(self.sig.x * tau * 0.2) * 0.05 * (0.2 + 1.6 * self.user.z)
+            let cs = cos(ang)
+            let sn = sin(ang)
+            // TILT turns the frame in square pixels (x scaled by the frame
+            // aspect) before the pan: a uv correction exactly 0 at rest.
+            let c0 = uv - vec2(0.5, 0.5)
+            let asp = max(self.rm.x, 0.01)
+            let ta = (self.user_b.z - 0.5) * 1.2
+            let tc = cos(ta)
+            let ts = sin(ta)
+            let ca = vec2(c0.x * asp, c0.y)
+            let c = uv + vec2((ca.x * tc - ca.y * ts - ca.x) / asp, ca.x * ts + ca.y * tc - ca.y) - vec2(0.5, 0.5)
+            let r = vec2(c.x * cs - c.y * sn, c.x * sn + c.y * cs) / zoom
+            let w = r + vec2(0.5 + panx, 0.5 + pany)
+            let tex = self.tex0.sample(clamp(w, vec2(0.0, 0.0), vec2(1.0, 1.0)))
+            return vec4(tex.xyz, 1.0)
+        }
+    }
+}

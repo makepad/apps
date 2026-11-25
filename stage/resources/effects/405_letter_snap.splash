@@ -1,0 +1,25 @@
+// LETTER SNAP — a title that assembles itself letter by letter: each
+// letter shoots in out of the depth toward the eye, stretched up to five
+// times its width and slanted hard, snaps flat into its place with a
+// violent ease, settles to a slightly wider or narrower cut (one letter in
+// the line keeps a lean), holds, then lifts a little and blinks out — and
+// the next cycle rolls new poses. The neighbours make room as a letter
+// swells, so the line always reads.
+//
+// Drawn by the kinetic kit `405_letter_snap` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "Letter Snap"
+    engine: "kinetic"
+    kit: "405_letter_snap"
+    category: "generative"
+    seed: 372
+    text_source: "input"
+    text: "CLICK INTO PLACE"
+    case: "upper"
+    color_bg: #x0a0b10
+    color_a: #xf2f1ea
+    color_b: #x1b2030
+    color_c: #x39d5cf
+}

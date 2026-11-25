@@ -1,0 +1,86 @@
+// MULTIPLY — deck B darkens deck A: the classic ink/paint combine,
+// result = a*b (the inverse logic of the additive family at 109).
+// GAIN is two-sided and carries three old tiles. RIGHT of centre B is
+// the ink, so B's shadows darken A. LEFT of centre B's NEGATIVE is the
+// ink, result = a*(1-b), so B's highlights darken A. The distance from
+// centre is the pre-gain, 0.5x at the centre up to 5x at either end. A
+// low gain dims A broadly under all of the ink; a high gain clips the
+// ink to white sooner, so FEWER pixels darken and only its deepest
+// tones still stamp A, the hard ink-stamp look.
+// GAIN has a flat zone on every old look, wide enough to hit live:
+//   0.6796875  Multiply, 1.25x (the resting position)
+//   0.9453125  Hard Multiply, 4.5x
+//   0.3203125  Multiply Invert, 1.25x on the negative
+//   0.0546875  the hard stamp on the negative, 4.5x (new)
+// and a dead zone at the centre, 0.5x, where only the side flips.
+// CURVE bends the fader response, KEY narrows the darken to the ink's
+// own shadows only (on the left those are B's highlights).
+// After those three: MONO inks with B's brightness only, so A keeps its
+// own colours and only darkens (0 = B's own colours). SLIP prints the
+// ink off register, B shifted down and to the right (0 = in register).
+// PAPER whitens A under the ink, so B prints on a paler page and its
+// shapes stand out (0 = A as it is).
+{
+    name: "Multiply"
+    engine: "transition"
+    engage: "ramp"
+    dials: [
+        {name: "GAIN", bind: "p0", default: 0.6796875},
+        {name: "CURVE", bind: "p1", default: 0.5},
+        {name: "KEY", bind: "p2", default: 0.0},
+        {name: "MONO", bind: "p4", default: 0.0},
+        {name: "SLIP", bind: "p5", default: 0.0},
+        {name: "PAPER", bind: "p6", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            let a = self.deck_a(uv)
+            let b = self.deck_b(uv)
+            let one = vec3(1.0, 1.0, 1.0)
+            // GAIN folds at the centre: the side picks the ink, the
+            // distance m from the centre is the gain.
+            let s = self.user.x * 2.0 - 1.0
+            let neg = 1.0 - step(0.0, s)
+            let m = abs(s)
+            // Five linear ramps. The soft pair and the hard pair each
+            // hold a flat zone between their two ramps, and m below
+            // 0.0625 is the dead zone. Every breakpoint and width is a
+            // binary fraction, so each old GAIN law lands on its old
+            // gain to the bit.
+            //   soft  m 0.0625..0.3125 and 0.40625..0.65625   0.5 to 2.0
+            //   span  m 0.65625..0.78125                      2.0 to 4.0
+            //   hard  m 0.78125..0.84375 and 0.9375..1.0      4.0 to 5.0
+            let soft = clamp((m - 0.0625) * 4.0, 0.0, 1.0) + clamp((m - 0.40625) * 4.0, 0.0, 1.0)
+            let span = clamp((m - 0.65625) * 8.0, 0.0, 1.0)
+            let hard = clamp((m - 0.78125) * 16.0, 0.0, 1.0) + clamp((m - 0.9375) * 16.0, 0.0, 1.0)
+            let gain = 0.5 + 0.75 * soft + 2.0 * span + 0.5 * hard
+            let tt = pow(clamp(t, 0.0, 1.0), pow(4.0, self.user.y * 2.0 - 1.0))
+            // neg is exactly 0 or 1, so both picks below are exact.
+            let src = b.xyz * (1.0 - neg) + (one - b.xyz) * neg
+            let mult = a.xyz * clamp(src * gain, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0))
+            let luma = dot(b.xyz, vec3(0.2126, 0.7152, 0.0722))
+            let lit = smoothstep(0.25, 0.75, luma)
+            let key = (1.0 - lit) * (1.0 - neg) + lit * neg
+            let gate = mix(1.0, key, self.user.z)
+            let composite = a.xyz.mix(mult, tt * gate)
+            let mut o = vec4(composite.x, composite.y, composite.z, 1.0)
+            // MONO, SLIP and PAPER: a second ink, worked out only when one
+            // of them is up and from terms of its own, so the compiler
+            // leaves the stock blend above as it is. At the A end of the
+            // fader the ink weighs 0 either way.
+            if self.user_b.x + self.user_b.y + self.user_b.z > 0.0 {
+                let bb = self.deck_b(uv - vec2(0.06, 0.09) * self.user_b.y).xyz
+                let lb = dot(bb, vec3(0.2126, 0.7152, 0.0722))
+                let bm = bb + (vec3(lb, lb, lb) - bb) * self.user_b.x
+                let src2 = bm * (1.0 - neg) + (one - bm) * neg
+                let page = a.xyz + (one - a.xyz) * (0.75 * self.user_b.z)
+                let mult2 = page * clamp(src2 * gain, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0))
+                let lit2 = smoothstep(0.25, 0.75, lb)
+                let key2 = (1.0 - lit2) * (1.0 - neg) + lit2 * neg
+                let c2 = a.xyz.mix(mult2, tt * mix(1.0, key2, self.user.z))
+                o = vec4(c2.x, c2.y, c2.z, 1.0)
+            }
+            return o
+        }
+    }
+}

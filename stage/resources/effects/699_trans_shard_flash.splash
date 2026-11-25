@@ -1,0 +1,236 @@
+// SHARD FLASH: a lopsided ring of light charges in the middle, cracks
+// into hooked shards round a lumpy ball, and the frame flashes full of
+// white beams on blue; the next picture shows between the beams as they
+// narrow into needles and run out past the edges, and a loose clump of
+// white flecks hangs in the middle, drifts apart and is gone.
+// The ring is a chain of uneven bulging segments with points of its own
+// length at the joints (one points inward, one has none); it jumps up on
+// twos, then each segment shrinks toward one end into a thin hooked shard
+// that flies out. The beams are uneven wedges, some missing, each with
+// its own width and its own moment to pull back from the middle.
+// BAND holds the full flash for longer, up to 0.3 of the throw.
+// SPIN turns the whole burst (a full turn over the dial).
+// GLOW is the strength of the blue glow round the ring, beams and flecks.
+//
+// The beams' blue and the flash are the palette's colour A (cyan), the
+// cores colour B (white), the glow colour C (deep blue).
+//
+// PUSH pushes in on deck A as the fader runs (0 = it stays put; 1 = it
+// grows by half). SETTLE brings deck B in zoomed and settles it to its own
+// size by the end (0 = it comes in at its size; 1 = from 1.7 times). DIM
+// darkens deck A as the fader runs, to nearly black by the end (0 = it
+// keeps its light). The two on deck A are nothing at the A end of the
+// fader and the one on deck B is nothing at the B end, so both end frames
+// stay as they are.
+//
+// Pattern taught: one clock in drawings, three polar layers. The throw is
+// mapped to drawings 0-23 with the flash held for BAND; the ring reads a
+// drawing number rounded to twos. The ring's angle is warped before it is
+// cut into segments, so the five segments come out of different lengths;
+// the distance to the joint gives each segment its bulge and each joint
+// its point. The beams are one wedge per angular sector, found by looking
+// at the sector and its two neighbours; a wedge's apex walks out from the
+// middle at its own pace, so the beams pull back unevenly. The flecks sit
+// on a jittered square grid inside a lumpy disc, each a lens pointing
+// roughly away from the middle.
+{
+    name: "Shard Flash"
+    engine: "transition"
+    color_a: #x00e1ff
+    color_b: #xffffff
+    color_c: #x0a6fc0
+    dials: [
+        {name: "BAND", bind: "p0", default: 0.0},
+        {name: "SPIN", bind: "p1", default: 0.0},
+        {name: "GLOW", bind: "p2", default: 0.7},
+        {name: "PUSH", bind: "p4", default: 0.0},
+        {name: "SETTLE", bind: "p5", default: 0.0},
+        {name: "DIM", bind: "p6", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        // PUSH and DIM: deck A read again from terms of their own, only
+        // while one of them is off its rest and the fader is between the
+        // ends, so the stock read below stands as it is and both end
+        // frames are the stock's.
+        deck_a: fn(uv: vec2) -> vec4 {
+            let ft = clamp(self.user.w, 0.0, 1.0)
+            if (self.user_b.x + self.user_b.z) * ft * (1.0 - ft) > 0.0 {
+                let w = (uv - vec2(0.5, 0.5)) / (1.0 + 0.5 * self.user_b.x * ft) + vec2(0.5, 0.5)
+                let s = self.tex0.sample(min(max(w, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+                return vec4(s.xyz * (1.0 - 0.85 * self.user_b.z * ft), s.w)
+            }
+            return self.tex0.sample(min(max(uv, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+        }
+        // SETTLE: deck B read the same way.
+        deck_b: fn(uv: vec2) -> vec4 {
+            let ft = clamp(self.user.w, 0.0, 1.0)
+            if self.user_b.y * ft * (1.0 - ft) > 0.0 {
+                let w = (uv - vec2(0.5, 0.5)) / (1.0 + 0.7 * self.user_b.y * (1.0 - ft) * (1.0 - ft)) + vec2(0.5, 0.5)
+                return self.tex1.sample(min(max(w, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+            }
+            return self.tex1.sample(min(max(uv, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+        }
+        h21: fn(c: vec2) -> float {
+            return fract(sin(dot(c, vec2(127.1, 311.7))) * 43758.5453)
+        }
+        // THE RING at drawing fd (1, 3 or 5): r, a from the middle; o picks
+        // this segment (0) or a neighbour (-1, 1), for the shards' reach.
+        ring: fn(r: float, a: float, fd: float, o: float) -> float {
+            let big = step(2.0, fd)
+            let brk = step(4.0, fd)
+            let rad = 0.115 + 0.12 * big + 0.06 * brk
+            let th = 0.032 + 0.018 * big - 0.026 * brk
+            // the angle warped, then cut into seven segments
+            let s = a / 6.2832 * 7.0 + 0.3 * sin(a * 2.0 + 0.9) + 0.14 * sin(a * 3.0 + 2.1)
+            let sg = floor(s) + o
+            let x = s - sg - 0.5
+            let hs = self.h21(vec2(sg - 7.0 * floor(sg / 7.0), 4.0))
+            let ht = self.h21(vec2(sg - 7.0 * floor(sg / 7.0), 9.0))
+            let hj = self.h21(vec2(sg + 1.0 - 7.0 * floor((sg + 1.0) / 7.0), 2.0))
+            // whole, the ring wobbles smoothly; broken, each shard flies
+            // out to its own distance
+            let rs = rad * (1.0 + 0.05 * sin(a * 2.0 + 1.3) + brk * (0.4 * hs - 0.1))
+            // a segment bulges out in its middle and thins to its joints
+            let bul = max(1.0 - 4.0 * x * x, 0.0)
+            let tw = th * (0.3 + 0.7 * bul) * (0.75 + 0.5 * ht)
+            let rr = r - rs - 0.35 * th * bul
+            // the point at the joint ahead: out, in, or none
+            let xb = 0.5 - x
+            let pl = rad * (0.3 + 0.6 * hj) * (0.6 + 0.4 * big)
+            let pk = pl * pow(max(1.0 - abs(xb) / 0.24, 0.0), 2.0) * step(0.0, xb) * step(hj, 0.9)
+            let out = mix(pk, 0.0, step(hj, 0.18))
+            let inw = mix(0.0, pk * 0.6, step(hj, 0.18))
+            let oe = 0.5 * tw + out
+            let ie = 0.5 * tw + inw
+            let drad = mix(0.0 - rr - ie, rr - oe, step(0.0, rr))
+            // broken: each segment shrinks to the end at its joint ahead, a
+            // thin hooked shard with the point; two are gone
+            let keep = 0.18 + 0.3 * ht
+            let dang = max(xb - keep, 0.0 - xb) * 6.2832 / 7.0 * max(r, 0.05)
+            let gone = step(0.7, hs) * 9.0
+            return max(drad, mix(abs(x) * 0.9 - 0.45, dang, brk)) + gone * brk
+        }
+        // THE BEAMS: q from the middle, the drawing f, the run-out scale ro,
+        // the number of sectors n. Distance to the nearest beam's white.
+        beams: fn(q: vec2, a: float, f: float, ro: float) -> float {
+            let n = 15.0
+            let si = floor(a / 6.2832 * n)
+            let wk = (2.1 - 0.4 * smoothstep(7.8, 10.0, f) - 0.9 * smoothstep(10.5, 16.0, f) - 0.4 * smoothstep(18.0, 21.0, f)) * (1.0 - smoothstep(20.0, 22.8, f))
+            let mut d = 9.0
+            for i in 0..3 {
+                let sc = si + float(i) - 1.0
+                let sm = sc - n * floor(sc / n)
+                let h1 = self.h21(vec2(sm, 1.3))
+                let h2 = self.h21(vec2(sm, 5.9))
+                let h3 = self.h21(vec2(sm, 8.2))
+                let an = (sc + 0.5 + 0.7 * (h1 - 0.5)) * 6.2832 / n
+                let dir = vec2(0.0 - cos(an), 0.0 - sin(an))
+                let al = dot(q, dir)
+                let pp = abs(q.x * dir.y - q.y * dir.x)
+                // the apex walks out from the middle at its own pace
+                let fr = f - 10.0 - 3.0 * h2
+                let r0 = 0.02 + ro * (0.02 * max(fr + 2.0, 0.0) + 0.07 * max(fr, 0.0) * (0.6 + 0.8 * h3))
+                let k = (0.055 + 0.1 * h3) * wk * (1.0 - 0.4 * h2)
+                let hw = max(al - r0, 0.0) * k
+                let dd = max(pp - hw, r0 - al) + step(h1, 0.12) * 9.0
+                d = min(d, dd)
+            }
+            return d
+        }
+        // THE FLECKS: q from the middle, the drawing f. Distance.
+        flecks: fn(q: vec2, f: float) -> float {
+            let gr = 0.85 + 0.25 * smoothstep(7.0, 22.0, f)
+            let sz = smoothstep(6.6, 8.0, f) * (1.0 - smoothstep(11.6, 14.6, f))
+            let cs = 0.052
+            let w = q / gr
+            let ci = floor(w / cs)
+            let mut d = 9.0
+            for j in 0..9 {
+                let fj = float(j)
+                let cell = ci + vec2(fj - 3.0 * floor(fj / 3.0) - 1.0, floor(fj / 3.0) - 1.0)
+                let h1 = self.h21(cell + vec2(3.1, 0.7))
+                let h2 = self.h21(cell + vec2(17.3, 9.1))
+                let h3 = self.h21(cell + vec2(5.7, 31.9))
+                let c = (cell + vec2(0.5, 0.5) + (vec2(h1, h2) - vec2(0.5, 0.5)) * 0.8) * cs
+                let rc = length(c)
+                let ca = atan2(c.y, c.x + 0.00001)
+                // a lumpy, lopsided clump, thinner in the middle
+                let lim = 0.2 * (1.0 + 0.25 * sin(ca * 2.0 + 0.6) + 0.12 * sin(ca * 5.0 + 2.0))
+                let live = step(rc, lim) * step(0.035, rc) * step(h3, 0.78)
+                let tn = ca + 0.7 * (h3 - 0.4)
+                let dir = vec2(cos(tn), sin(tn))
+                let l = (0.009 + 0.024 * h2 * h2 + 0.03 * rc) * sz
+                let v = (w - c) * gr
+                let al = dot(v, dir) / max(l, 0.0001)
+                let pp = abs(v.x * dir.y - v.y * dir.x)
+                let dd = max(pp - 0.36 * l * max(1.0 - al * al, 0.0), (abs(al) - 1.0) * l * 0.5)
+                d = min(d, dd + (1.0 - live * step(0.0001, l)) * 9.0)
+            }
+            return d
+        }
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            let asp = self.aspect()
+            let sd = min(asp, 1.0)
+            let px = max(abs(dFdy(uv.y)), 0.00001) / sd
+            // q from the middle in units of the frame's shorter side
+            let p0 = vec2((uv.x - 0.5) * asp, uv.y - 0.5) / sd
+            let ta = clamp(self.user.y, 0.0, 1.0) * 6.2832
+            // the burst sits a little right of and above the middle
+            let pc = p0 - vec2(0.08, 0.0 - 0.045)
+            let q = vec2(pc.x * cos(ta) + pc.y * sin(ta), pc.y * cos(ta) - pc.x * sin(ta))
+            let r = length(q)
+            let a = atan2(q.y, q.x + step(r, 0.0) * 0.0001) + 3.14159
+            let ro = (sqrt(asp * asp + 1.0) / sd + 0.2) / 2.04
+            let gl = clamp(self.user.z, 0.0, 1.0) * 1.3
+            // the clock in drawings: 0 to 6.6 up to the flash, the flash
+            // held for BAND, 6.6 to 23 after it
+            let bd = clamp(self.user.x, 0.0, 1.0) * 0.3
+            let t1 = 0.287 * (1.0 - bd)
+            let mut f = 6.6 * t / max(t1, 0.0001)
+            let mut c = self.deck_a(uv).xyz
+            if t >= t1 {
+                c = self.deck_b(uv).xyz
+                f = 6.6 + 16.4 * clamp((t - t1 - bd) / max(1.0 - t1 - bd, 0.0001), 0.0, 1.0)
+            }
+            let aa = px * 1.2
+            if f < 6.6 {
+                // the ring on twos, its shards, and the ball in the middle
+                let fd = floor((f + 1.05) * 0.5) * 2.0 - 1.0
+                let mut dw = 9.0
+                if fd > 0.0 {
+                    let r2 = r
+                    let a2 = a
+                    dw = self.ring(r2, a2, fd, 0.0)
+                    if fd > 4.0 {
+                        dw = min(dw, min(self.ring(r2, a2, fd, -1.0), self.ring(r2, a2, fd, 1.0)))
+                    }
+                    let rb = 0.075 * step(4.0, fd) * (1.0 + 0.2 * sin(3.0 * a2 + 0.4) + 0.1 * sin(7.0 * a2 + 2.0))
+                    dw = min(dw, r2 - rb + (1.0 - step(4.0, fd)) * 9.0)
+                }
+                let halo = exp(0.0 - max(dw, 0.0) / 0.022) * 0.9 * gl
+                c = mix(c, self.col_c.xyz, clamp(halo, 0.0, 1.0))
+                c = mix(c, self.col_a.xyz, clamp(0.5 - (dw - 0.006) / aa, 0.0, 1.0))
+                c = mix(c, self.col_b.xyz, clamp(0.5 - dw / aa, 0.0, 1.0))
+            } else {
+                // the full blue flash drains to a rim and a glow round
+                // each beam
+                let full = 1.0 - smoothstep(8.3, 8.9, f)
+                let db = self.beams(q, a, f, ro) + step(22.8, f) * 9.0
+                let dfk = self.flecks(q, f)
+                let rim = 0.004 + 0.012 * (1.0 - smoothstep(9.0, 16.0, f))
+                let gw = 0.012 + 0.025 * (1.0 - smoothstep(9.0, 13.0, f))
+                let fade = 1.0 - smoothstep(20.0, 22.8, f)
+                let glow = max(exp(0.0 - max(db, 0.0) / gw) * fade, exp(0.0 - max(dfk, 0.0) / 0.008) * 0.8 + 0.25 * exp(0.0 - r * r / 0.03) * smoothstep(6.6, 8.0, f) * (1.0 - smoothstep(11.6, 14.8, f)))
+                c = mix(c, self.col_c.xyz, clamp(glow * gl, 0.0, 1.0))
+                c = mix(c, self.col_a.xyz, max(full, clamp(0.5 - (db - rim) / aa, 0.0, 1.0)))
+                c = mix(c, self.col_b.xyz, clamp(0.5 - db / aa, 0.0, 1.0))
+                c = mix(c, self.col_a.xyz, clamp(0.5 - (dfk - 0.004) / aa, 0.0, 1.0))
+                c = mix(c, self.col_b.xyz, clamp(0.5 - dfk / aa, 0.0, 1.0))
+            }
+            // exact ends
+            c = mix(c, self.deck_a(uv).xyz, step(t, 0.0))
+            c = mix(c, self.deck_b(uv).xyz, step(1.0, t))
+            return vec4(c, 1.0)
+        }
+    }
+}

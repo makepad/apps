@@ -1,0 +1,95 @@
+// LETTER FLIP — the line being sung as a squad of thick letter slabs that
+// flip in drills: every bar the squad is called into a new formation (a
+// sweep from the left, one from the right, out from the middle, in from the
+// ends, odds before evens, word by word, or scattered) and each slab turns
+// a full turn about the bar's axis with a back-eased overshoot; between
+// flips every slab bobs and rocks on its own phase, lifted by the band of
+// the music under it. Seen a little from above so the slabs read thick:
+// saturated caps with a soft gradient, hot chamfers that catch a glint,
+// dark violet walls; only the glints bloom.
+// Dials: STAGGER (how far the drill spreads over the bar), OVERSHOOT, GROOVE,
+// TURNS (how many turns a flip makes: none, the slabs only bob, one, two),
+// THICK (the slabs' depth: thin plates to deep blocks), PAINT (the squad's
+// colours: all cream to twice as saturated), LEADING (the gap between the
+// lines: packed to wide), BEAT (how hard the beat drives the drill: 0 each
+// slab flips softly at its own moment, spread evenly through the bar, so a
+// few turn at a time and the line stays readable, the colours drift instead
+// of stepping and nothing pumps on the beat; 1 the full drill; a light
+// touch by default).
+fn order(drill, g, bar) {
+    let t = g.t
+    let words = max(g.words - 1.0, 1.0)
+    let par = wrap(floor(g.index + 0.5), 2.0)
+    let o = t
+    if drill > 0.5 { o = 1.0 - t }
+    if drill > 1.5 { o = abs(t - 0.5) * 2.0 }
+    if drill > 2.5 { o = 1.0 - abs(t - 0.5) * 2.0 }
+    if drill > 3.5 { o = par * 0.55 + t * 0.45 }
+    if drill > 4.5 { o = clamp(g.word / words, 0.0, 1.0) }
+    if drill > 5.5 { o = hash1(g.index * 7.13 + bar * 1.37) }
+    o
+}
+Kinetic{
+    name: "Letter Flip"
+    text: "EVERYBODY ON THE FLOOR"  case: @upper  font: @bold
+    size: 1.0  depth: 0.5  bevel: 0.05  bevel_type: @chamfer  wrap: 12.0  line_gap: 1.15
+    camera: {fov: 38 height: 1.2}
+    colors: {bg: #x07060b a: #xfff0d4 b: #x33245e c: #xff5a3c}
+    dials: {stagger: 0.5 overshoot: 0.5 groove: 0.5 turns: 0.5 thick: 0.5 paint: 0.5 leading: 0.5 beat_amt: 0.25}
+    post: [Glow{threshold: 1.1 strength: 0.45}]
+    glyph: fn(g, o) {
+        // BEAT takes the drill off the beat: below full BEAT each slab runs
+        // its own bar, lagged by its own share of it (spread evenly, in a
+        // scattered order), and flips late in it with a soft ease instead
+        // of the drill's overshoot, so the slabs turn one by one at their
+        // own moments, still a turn a bar, and most stand upright and
+        // readable at any time.
+        let calm = 1.0 - beat_amt
+        let bt = beat - fract(floor(g.index + 0.5) * 0.618034) * 4.0 * calm
+        let bar_n = floor(bt * 0.25)
+        let drill = floor(hash1(bar_n * 0.731 + 0.19) * 6.999)
+        let u = fract(bt * 0.25 + 0.12)
+        let at = order(drill, g, bar_n) * 0.5 * knob(stagger) * beat_amt + 0.8 * calm
+        let l = clamp((u - at) / (0.24 * beat_amt + 0.2 * calm), 0.0, 1.0)
+        let e = back_out(l, 1.70158 * knob(overshoot)) * beat_amt + smoothstep(0.0, 1.0, l) * calm
+        let pick = floor(hash1(bar_n * 2.17 + 0.4) * 2.999)
+        let ax = if pick > 1.5 { vec3(0.7071, 0.7071, 0.0) } elif pick > 0.5 { vec3(0.0, 1.0, 0.0) } else { vec3(1.0, 0.0, 0.0) }
+        let dir = 1.0 - 2.0 * wrap(bar_n, 2.0)
+        let tw = knob(groove)
+        let rock = sin(fract(beat * 0.5 + hash1(g.index * 5.1)) * TAU) * 0.06 * tw
+        let tn = floor(turns * 2.0 + 0.5)
+        o.rot = qvec(ax * (e * TAU * dir * tn) + vec3(0.0, 0.0, rock))
+        o.scale.z = o.scale.z * (1.0 + (thick - 0.5) * 1.5)
+        o.pos.y = o.pos.y * (1.0 + (leading - 0.5) * 0.4)
+        let bob = sin(fract(beat * 0.5 + hash1(g.index * 3.3)) * TAU) * size * 0.05 * tw * (0.6 + 0.8 * pulse * beat_amt)
+        let lvl = band(clamp(g.t, 0.0, 1.0) * 0.8 + 0.06)
+        o.pos.y = o.pos.y + bob + lvl * size * 0.18 * tw
+        o.pos.z = o.pos.z + lvl * size * 0.2
+        // The squad swatch: each word its colour, stepping per bar (below
+        // full BEAT it drifts toward the next one over the bar instead).
+        let sw = wrap(floor(g.word + 0.5) + bar_n, 4.0)
+        o.attr = vec4(sw, wrap(g.index, 2.0), fract(bt * 0.25) * calm, wrap(sw + 1.0, 4.0))
+    }
+    swatch: fn(k: float) -> vec3 {
+        if k > 2.5 { return vec3(0.62, 1.0, 0.55) }
+        if k > 1.5 { return vec3(1.0, 0.82, 0.3) }
+        if k > 0.5 { return vec3(0.45, 0.85, 1.0) }
+        return self.col_a.xyz
+    }
+    look: fn() -> vec4 {
+        let n = self.n()
+        let vd = self.vd()
+        let key = max(dot(n, vec3(0.35, 0.55, 0.76)), 0.0)
+        let fill = max(dot(n, vec3(-0.7, -0.2, 0.68)), 0.0)
+        let spec = self.spec(n, vd, 40.0)
+        let front0 = self.swatch(self.attr.x).mix(self.swatch(self.attr.w), self.attr.z).mix(self.col_a.xyz, self.attr.y * 0.6)
+        // PAINT: away from the cream (nothing at rest), clipped at black.
+        let front = max(front0 + (front0 - self.col_a.xyz) * (2.0 * self.paint() - 1.0), vec3(0.0, 0.0, 0.0))
+        let grad = 0.82 + 0.28 * (1.0 - self.luv.y)
+        let mut base = front * grad * (0.45 + 0.6 * key + 0.12 * fill) + vec3(1.0, 1.0, 1.0) * spec * 0.25
+        if self.face > 0.5 { base = self.col_c.xyz * (0.45 + 0.7 * key) }
+        if self.face > 1.5 { base = self.col_b.xyz * (0.45 + 0.8 * key + 0.3 * fill) + self.col_c.xyz * max(n.y, 0.0) * 0.3 }
+        if self.face > 2.5 { base = front.mix(self.col_c.xyz, 0.4) * (0.55 + 0.7 * key) + vec3(1.0, 0.95, 0.85) * spec * 1.3 }
+        return vec4(base * (1.0 + self.pulse * self.beat_amt() * 0.15 + self.audio_hit.x * 0.15), 1.0)
+    }
+}

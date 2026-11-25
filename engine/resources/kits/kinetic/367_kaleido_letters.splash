@@ -1,0 +1,106 @@
+// KALEIDOSCOPE — a word folded into a type mandala: the plane is cut into
+// mirrored wedges round the centre, the word tiles each wedge in rows
+// running outward, the whole figure turns one wedge a bar and pumps in and
+// out with the music, every wedge in its own hue. With a line of several
+// words (lyrics) a new word is picked every beat; the wedge count steps up
+// bar by bar.
+// Pattern: A PICTURE AND A SCREEN. The glyph fn lays the beat's word alone
+// into a 4:1 picture (the other words hidden, the word centred, its line
+// box to 90 % of the height); the backdrop does the polar fold (angle
+// modulo a wedge, mirrored) and colours by the unfolded wedge index.
+// Dials: WEDGES (4..10 at rest), ZOOM, HUE SPREAD, SWIRL (the wedges wound
+// into a spiral, either hand), HEART (the white glow at the centre, none
+// to four times), WASH (how strongly each wedge's hue washes the ground,
+// black to four times), PALE (how far the letters pale toward white, pure
+// hue to twice the stock), VIGNETTE (how dark the rim falls, none to
+// twice), BEAT (how hard the beat drives the mandala: below a half the
+// words go in order, one a bar, the word shrinking away and the next
+// growing in between two beats, and the wedge count steps four times
+// slower (held below a tenth); less BEAT eases the pump, the flare and the
+// hues' jump on the downbeat; 0 none of these on the beat, 1 the full
+// beat; a light touch by default).
+Kinetic{
+    name: "Kaleidoscope"
+    text: "MANDALA"  case: @upper  font: @bold
+    depth: 0.0
+    picture: {width: 1024 height: 256 view: 2.0}
+    colors: {bg: #x04020a a: #xff4fa8 b: #x3fd0ff c: #xfff4e0}
+    dials: {wedges: 0.5 zoom: 0.5 hue_spread: 0.5 swirl: 0.5 heart: 0.5 wash: 0.5 pale: 0.5 vignette: 0.5 beat_amt: 0.25}
+    post: [Glow{threshold: 1.0 strength: 0.3}]
+    glyph: fn(g, o) {
+        // A new word cut in on every beat; below BEAT 0.5 the words in
+        // order, one a bar, swapped softly off the beat: over three
+        // quarters of a beat around beat 2.5 of the bar the old word
+        // shrinks away as the next grows in (cos / sin, so the ink stays).
+        let pick = floor(hash1(floor(beat) * 1.37 + 5.1) * g.words)
+        let one = if g.words < 1.5 { 1.0 } else { 1.0 - step(0.5, abs(g.word - pick)) }
+        let q = (beat - 2.5) * 0.25
+        let ns = floor(q + 0.5)
+        let e = smoothstep(-0.375, 0.375, (q - ns) * 4.0) * 1.5707963
+        let nw = max(g.words, 1.0)
+        let wn = ns - floor(ns / nw) * nw
+        let wo = ns - 1.0 - floor((ns - 1.0) / nw) * nw
+        let soft = (1.0 - step(0.5, abs(g.word - wn))) * sin(e) + (1.0 - step(0.5, abs(g.word - wo))) * cos(e)
+        let sw = if beat_amt < 0.5 { soft } else { one }
+        let sm = if beat_amt < 0.5 { soft } else { 1.0 }
+        let sc = if g.words < 1.5 { 1.0 } else { sw }
+        let m = if g.words < 1.5 { 1.0 } else { sm }
+        let kh = 0.9 * view_h / (height + 0.5 * size)
+        let k = if g.words < 1.5 { min(0.92 * view_w / max(width, 0.001), kh) } else { kh }
+        let centre = if g.words < 1.5 { vec3(0.0) } else { vec3(g.word_c.x, 0.0, 0.0) }
+        o.pos = (g.rest - centre) * (k * m)
+        o.scale = vec3(k * sc)
+    }
+    look: fn() -> vec4 {
+        return vec4(1.0, 1.0, 1.0, 1.0)
+    }
+    backdrop: fn() -> vec4 {
+        let uv = self.pos
+        let aspect = self.k_view.x / max(self.k_view.y, 1.0)
+        let p = vec2((uv.x - 0.5) * aspect, uv.y - 0.5)
+        // WEDGES: 4..10 at rest, +2 then +4 over a three-bar cycle (each
+        // step four bars below BEAT 0.5; held at rest below 0.1).
+        let ba = self.beat_amt()
+        let base = 2.0 * floor(2.25 + 3.0 * clamp(self.p.x, 0.0, 1.0))
+        let per = 4.0 - 3.0 * step(0.5, ba)
+        let barn = modf(floor(self.beat * 0.25 / per), 3.0) * step(0.1, ba)
+        let n = base + 2.0 * barn
+        let seg = 6.2831853 / n
+        let rot = self.bar * seg
+        let r = length(p)
+        let a = atan2(p.y, p.x) + rot + 12.566371 + (self.p.w - 0.5) * 6.0 * r
+        let idx = floor(a / seg)
+        // The turn drops back one wedge on the downbeat, so the hues jump a
+        // wedge; less BEAT carries each wedge's hue on through the turn.
+        let hidx = idx + modf(floor(self.beat * 0.25), 4096.0) * (1.0 - ba)
+        let w0 = a - idx * seg
+        let w = min(w0, seg - w0)
+        let q = vec2(cos(w), sin(w)) * r
+        // ZOOM pumps with the energy (idle floor off the beat).
+        let e = max(self.audio_env.x, 0.35 + 0.35 * (self.pulse * 0.5) * ba)
+        let zm = 3.2 * knob(self.p.y) * (0.8 + 0.35 * e)
+        let flow = fract(self.beat * 0.125)
+        let tq = q * zm
+        let row = floor(tq.y * 2.0)
+        let tu = fract(tq.x * 0.5 - flow + row * 0.5)
+        let tv = fract(tq.y * 2.0)
+        let ink = self.ink(vec2(tu, 0.06 + 0.88 * tv))
+        // A soft drop shadow: the same print a hair further out, dark.
+        let tq2 = tq - vec2(0.0, 0.035)
+        let row2 = floor(tq2.y * 2.0)
+        let sh = self.ink(vec2(fract(tq2.x * 0.5 - flow + row2 * 0.5), 0.06 + 0.88 * fract(tq2.y * 2.0)))
+        let spread = knob(self.p.z)
+        let h = fract(hidx / n * spread + self.time * 0.02)
+        let hue = vec3(0.5, 0.5, 0.5) + vec3(0.5, 0.5, 0.5) * cos(6.2831853 * (vec3(h, h, h) + vec3(0.0, 0.33, 0.67)))
+        // Each wedge breathes with its own band of the spectrum.
+        let lvl = self.audio_fft(fract(hidx / n), 0.0)
+        let core = 1.0 - smoothstep(0.0, 0.12, r)
+        // Hot toward the centre, deeper toward the rim.
+        let heat = 1.0 - smoothstep(0.05, 0.75, r)
+        let letter = hue.mix(self.col_c.xyz, min((self.p_b.z * 2.0) * (0.12 + 0.3 * heat), 1.0)) * (0.75 + 0.45 * heat + 0.35 * lvl + 0.4 * (self.pulse * 0.5) * ba)
+        let ground = self.col_bg.xyz + hue * (self.p_b.y * self.p_b.y * 4.0) * (0.05 + 0.05 * lvl) * (1.0 - smoothstep(0.0, 0.9, r))
+        let under = ground * (1.0 - 0.7 * sh * (1.0 - ink))
+        let vig = 1.0 - 0.45 * (self.p_b.w * 2.0) * smoothstep(0.45, 1.0, r)
+        return vec4((under.mix(letter, ink) + self.col_c.xyz * (self.p_b.x * self.p_b.x * 4.0) * core * 0.35) * vig, 1.0)
+    }
+}

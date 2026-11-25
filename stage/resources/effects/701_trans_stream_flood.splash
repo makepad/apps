@@ -1,0 +1,259 @@
+// STREAM FLOOD: a thin stream of water shoots up from the bottom edge,
+// snakes across the frame with a round head and slaps the far side, where
+// it swells; the water then floods back over the frame from where it
+// struck. Its front is torn into slanted dark slivers that pinch into
+// drops, drift down and shrink, while the stream whips about and drains
+// into the flood. The last drops go and the water is the new picture.
+// FLIP sends the stream to the left side instead (0 = it strikes the
+// right side, 1 = the left).
+// BAND is how far the water runs ahead of the new picture: a sheet of the
+// water colour first, the picture flooding in behind it (0 = the water is
+// the new picture from the start).
+// LINGER is how long the drops hang on (0 = gone soon after the flood, 1 =
+// a few last drops till near the end).
+//
+// The water sheet is the palette's colour A (blue); colours B and C are
+// unused by the look and kept for the palette.
+//
+// PUSH pushes in on deck A as the fader runs (0 = it stays put; 1 = it
+// grows by half). SETTLE brings deck B in zoomed and settles it to its own
+// size by the end (0 = it comes in at its size; 1 = from 1.7 times). DIM
+// darkens deck A as the fader runs, to nearly black by the end (0 = it
+// keeps its light). The two on deck A are nothing at the A end of the
+// fader and the one on deck B is nothing at the B end, so both end frames
+// stay as they are.
+//
+// Pattern taught: a stream and a torn flood. The stream is a curve of
+// round cones whose head runs along it: thin at the root, round at the
+// head; once it strikes, a wave runs down it and its tail runs up after
+// the head, so it whips and drains. The flood is a disc that grows from
+// the strike, with holes cut out of it. Each hole is a bent teardrop of
+// two round cones on a slant; it opens wide just as the front reaches it,
+// so the front looks torn into slivers, then its length runs down faster
+// than its width, so it pinches into a drop that drifts down the slant
+// and shrinks to nothing at its own time.
+{
+    name: "Stream Flood"
+    engine: "transition"
+    color_a: #x00bcfc
+    color_b: #x7fe0ff
+    color_c: #x0a2a40
+    dials: [
+        {name: "FLIP", bind: "p0", default: 0.0},
+        {name: "BAND", bind: "p1", default: 0.0},
+        {name: "LINGER", bind: "p2", default: 0.5},
+        {name: "PUSH", bind: "p4", default: 0.0},
+        {name: "SETTLE", bind: "p5", default: 0.0},
+        {name: "DIM", bind: "p6", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        // PUSH and DIM: deck A read again from terms of their own, only
+        // while one of them is off its rest and the fader is between the
+        // ends, so the stock read below stands as it is and both end
+        // frames are the stock's.
+        deck_a: fn(uv: vec2) -> vec4 {
+            let ft = clamp(self.user.w, 0.0, 1.0)
+            if (self.user_b.x + self.user_b.z) * ft * (1.0 - ft) > 0.0 {
+                let w = (uv - vec2(0.5, 0.5)) / (1.0 + 0.5 * self.user_b.x * ft) + vec2(0.5, 0.5)
+                let s = self.tex0.sample(min(max(w, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+                return vec4(s.xyz * (1.0 - 0.85 * self.user_b.z * ft), s.w)
+            }
+            return self.tex0.sample(min(max(uv, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+        }
+        // SETTLE: deck B read the same way.
+        deck_b: fn(uv: vec2) -> vec4 {
+            let ft = clamp(self.user.w, 0.0, 1.0)
+            if self.user_b.y * ft * (1.0 - ft) > 0.0 {
+                let w = (uv - vec2(0.5, 0.5)) / (1.0 + 0.7 * self.user_b.y * (1.0 - ft) * (1.0 - ft)) + vec2(0.5, 0.5)
+                return self.tex1.sample(min(max(w, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+            }
+            return self.tex1.sample(min(max(uv, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+        }
+        // Distance to a cone from a (radius ra) to b (radius rb), round ends.
+        cone: fn(p: vec2, a: vec2, b: vec2, ra: float, rb: float) -> float {
+            let ba = b - a
+            let l = max(length(ba), 0.00001)
+            let h = clamp(dot(p - a, ba) / (l * l), 0.0, 1.0)
+            return length(p - a - ba * h) - mix(ra, rb, h * h * (3.0 - 2.0 * h))
+        }
+        smin: fn(a: float, b: float, k: float) -> float {
+            let h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0)
+            return mix(b, a, h) - k * h * (1.0 - h)
+        }
+        // A point of the stream's curve at u (0 root .. 1 strike), swayed
+        // by sw along its side.
+        path: fn(u: float, ex: vec2, sw: float, t: float) -> vec2 {
+            let p0 = vec2(0.12 * ex.x, 0.56)
+            let p1 = vec2(0.0 - 0.95 * ex.x, 0.0)
+            let p2 = vec2(0.05 * ex.x, -0.78)
+            let p3 = vec2(ex.x + 0.02, -0.14)
+            let v = 1.0 - u
+            let q = p0 * (v * v * v) + p1 * (3.0 * v * v * u) + p2 * (3.0 * v * u * u) + p3 * (u * u * u)
+            return q + vec2(0.35, 0.94) * sw * sin(u * 6.0 - t * 30.0) * u * (1.0 - u) * 2.2
+        }
+        // One hole: centre c, slant e, bend k, length ln, width wd, opened
+        // by the front at tf, gone after lf.
+        hole: fn(p: vec2, t: float, c: vec2, e: vec2, k: float, ln: float, wd: float, tf: float, lf: float, rf: float) -> float {
+            let ta = t - tf
+            let f = 1.0 - smoothstep(0.0, lf, ta)
+            let op = 1.0 + 0.6 * (1.0 - 0.6 * rf) * (1.0 - smoothstep(0.0, 0.08, ta)) * smoothstep(-0.05, 0.0, ta)
+            let w = wd * pow(f, 0.6) * op * (1.0 + 0.7 * rf)
+            let l = ln * (0.15 + 0.85 * pow(f, 0.8)) * op * (1.0 - 0.4 * rf)
+            let cc = c + vec2(-0.81, 0.58) * 0.12 * max(ta, 0.0)
+            // a bent bean: fat head down the slant, rounder tail up it
+            let n = vec2(0.0 - e.y, e.x)
+            let q = p - cc
+            let al = dot(q, e)
+            let ac = dot(q, n) - k * al * al / max(l, 0.001) * 1.6
+            return self.cone(vec2(al, ac), vec2(0.0 - 0.35 * l, 0.0), vec2(0.65 * l, 0.0), w, w * 0.55) + (1.0 - step(0.0001, f)) * 9.0
+        }
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            let asp = self.aspect()
+            let px = max(abs(dFdy(uv.y)), 0.00001)
+            let fl = step(0.5, self.user.x)
+            let ux = mix(uv.x, 1.0 - uv.x, fl)
+            let p = vec2((ux - 0.5) * asp, uv.y - 0.5)
+            let ex = vec2(0.5 * asp, 0.5)
+            let band = clamp(self.user.y, 0.0, 1.0)
+            let lin = clamp(self.user.z, 0.0, 1.0)
+            // early (strike and front): rounder holes, softer cuts, a wobblier front
+            let rf = 1.0 - smoothstep(0.38, 0.48, t)
+            let a = self.deck_a(uv).xyz
+            let b = self.deck_b(uv).xyz
+            // THE STREAM: head runs along the curve, then the tail after it
+            let uh = smoothstep(0.03, 0.19, t)
+            let ut = smoothstep(0.28, 0.42, t)
+            let sw = 0.15 * smoothstep(0.17, 0.26, t) * (1.0 - ut)
+            let mut ds = 9.0
+            let mut q0 = self.path(ut, ex, sw, t)
+            for i in 0..20 {
+                let u1 = mix(ut, uh, (float(i) + 1.0) / 20.0)
+                let q1 = self.path(u1, ex, sw, t)
+                let um = mix(ut, uh, float(i) / 20.0)
+                let r0 = 0.007 + 0.005 * um + 0.02 * smoothstep(0.85, 1.0, (um - ut) / max(uh - ut, 0.001)) * (1.0 - smoothstep(0.17, 0.2, t))
+                let r1 = 0.007 + 0.005 * u1 + 0.024 * smoothstep(0.85, 1.0, (u1 - ut) / max(uh - ut, 0.001)) * (1.0 - smoothstep(0.17, 0.2, t))
+                ds = min(ds, self.cone(p, q0, q1, r0, r1))
+                q0 = q1
+            }
+            // the tail end is round while it drains
+            ds = min(ds, length(p - self.path(ut, ex, sw, t)) - 0.012 * smoothstep(0.3, 0.34, t))
+            ds = ds + (1.0 - step(0.03, t)) * 9.0 + step(0.999, ut) * 9.0
+            // THE FLOOD from the strike: a slanted disc with a rolling rim
+            let sp = vec2(ex.x + 0.02, -0.14)
+            let fw = p - sp
+            let D = length(vec2(2.0 * ex.x, ex.y + 0.14)) + 0.15
+            let rho = D * pow(clamp((t - 0.185) / 0.33, 0.0, 1.0), 1.15) + 0.04 * smoothstep(0.185, 0.21, t) + D * smoothstep(0.5, 0.62, t)
+            let ang = atan2(fw.y, fw.x)
+            let df = length(fw * vec2(0.92, 1.12)) - rho + rho * 0.13 * sin(ang * 4.0 + 1.3 + t * 6.0) + rho * 0.07 * sin(ang * 9.0 - t * 9.0) - 0.07 * rho * (1.0 - rf) * (1.0 - smoothstep(0.35, 0.55, t)) * max(sin(dot(p, vec2(0.58, 0.81)) * 13.0 + 1.0) + 0.6 * sin(dot(p, vec2(0.58, 0.81)) * 31.0 + 2.0), 0.0) + rf * rho * 0.07 * sin(ang * 6.0 + t * 24.0) + (1.0 - step(0.185, t)) * 9.0
+            // the drops' times: LINGER stretches every life
+            let lk = 0.6 + 0.9 * lin
+            let mut dh = 9.0
+            let c0 = vec2(-0.4000 * 2.0 * ex.x, 0.2800)
+            let t0 = 0.185 + 0.33 * pow(clamp(length((c0 - sp) * vec2(0.92, 1.12)) / D, 0.0, 1.0), 0.87) - 0.01
+            let h0 = self.hole(p, t, c0, vec2(0.7843, -0.6203), 0.0484, 0.4400, 0.2000, t0, 0.3000 * lk, rf)
+            dh = mix(min(dh, h0), self.smin(dh, h0, 0.04), step(0.0001, rf))
+            let c1 = vec2(-0.1400 * 2.0 * ex.x, -0.3000)
+            let t1 = 0.185 + 0.33 * pow(clamp(length((c1 - sp) * vec2(0.92, 1.12)) / D, 0.0, 1.0), 0.87) - 0.01
+            let h1 = self.hole(p, t, c1, vec2(0.6512, -0.7589), 0.0849, 0.3800, 0.1300, t1, 0.3000 * lk, rf)
+            dh = mix(min(dh, h1), self.smin(dh, h1, 0.04), step(0.0001, rf))
+            let c2 = vec2(-0.4600 * 2.0 * ex.x, -0.2200)
+            let t2 = 0.185 + 0.33 * pow(clamp(length((c2 - sp) * vec2(0.92, 1.12)) / D, 0.0, 1.0), 0.87) - 0.01
+            let h2 = self.hole(p, t, c2, vec2(0.8197, -0.5728), -0.1123, 0.3200, 0.1300, t2, 0.3000 * lk, rf)
+            dh = mix(min(dh, h2), self.smin(dh, h2, 0.04), step(0.0001, rf))
+            let c3 = vec2(-0.0586 * 2.0 * ex.x, 0.0710)
+            let t3 = 0.185 + 0.33 * pow(clamp(length((c3 - sp) * vec2(0.92, 1.12)) / D, 0.0, 1.0), 0.87) - 0.01
+            let h3 = self.hole(p, t, c3, vec2(0.8272, -0.5619), -0.1231, 0.4912, 0.1106, t3, 0.4205 * lk, rf)
+            dh = mix(min(dh, h3), self.smin(dh, h3, 0.04), step(0.0001, rf))
+            let c4 = vec2(0.1225 * 2.0 * ex.x, 0.3088)
+            let t4 = 0.185 + 0.33 * pow(clamp(length((c4 - sp) * vec2(0.92, 1.12)) / D, 0.0, 1.0), 0.87) - 0.01
+            let h4 = self.hole(p, t, c4, vec2(0.6729, -0.7398), 0.0729, 0.1758, 0.0356, t4, 0.3345 * lk, rf)
+            dh = mix(min(dh, h4), self.smin(dh, h4, 0.04), step(0.0001, rf))
+            let c5 = vec2(0.4818 * 2.0 * ex.x, 0.4841)
+            let t5 = 0.185 + 0.33 * pow(clamp(length((c5 - sp) * vec2(0.92, 1.12)) / D, 0.0, 1.0), 0.87) - 0.01
+            let h5 = self.hole(p, t, c5, vec2(0.9064, -0.4225), -0.0764, 0.3885, 0.0956, t5, 0.3615 * lk, rf)
+            dh = mix(min(dh, h5), self.smin(dh, h5, 0.04), step(0.0001, rf))
+            let c6 = vec2(-0.3594 * 2.0 * ex.x, -0.4847)
+            let t6 = 0.185 + 0.33 * pow(clamp(length((c6 - sp) * vec2(0.92, 1.12)) / D, 0.0, 1.0), 0.87) - 0.01
+            let h6 = self.hole(p, t, c6, vec2(0.9255, -0.3787), 0.0766, 0.3408, 0.0574, t6, 0.2727 * lk, rf)
+            dh = mix(min(dh, h6), self.smin(dh, h6, 0.04), step(0.0001, rf))
+            let c7 = vec2(-0.3260 * 2.0 * ex.x, -0.2532)
+            let t7 = 0.185 + 0.33 * pow(clamp(length((c7 - sp) * vec2(0.92, 1.12)) / D, 0.0, 1.0), 0.87) - 0.01
+            let h7 = self.hole(p, t, c7, vec2(0.9500, -0.3123), -0.1202, 0.1514, 0.0341, t7, 0.4469 * lk, rf)
+            dh = mix(min(dh, h7), self.smin(dh, h7, 0.04), step(0.0001, rf))
+            let c8 = vec2(0.2616 * 2.0 * ex.x, -0.0916)
+            let t8 = 0.185 + 0.33 * pow(clamp(length((c8 - sp) * vec2(0.92, 1.12)) / D, 0.0, 1.0), 0.87) - 0.01
+            let h8 = self.hole(p, t, c8, vec2(0.7024, -0.7117), -0.1252, 0.4617, 0.0989, t8, 0.3782 * lk, rf)
+            dh = mix(min(dh, h8), self.smin(dh, h8, 0.04), step(0.0001, rf))
+            let c9 = vec2(0.2342 * 2.0 * ex.x, 0.4592)
+            let t9 = 0.185 + 0.33 * pow(clamp(length((c9 - sp) * vec2(0.92, 1.12)) / D, 0.0, 1.0), 0.87) - 0.01
+            let h9 = self.hole(p, t, c9, vec2(0.9146, -0.4044), 0.1412, 0.2147, 0.0629, t9, 0.4427 * lk, rf)
+            dh = mix(min(dh, h9), self.smin(dh, h9, 0.04), step(0.0001, rf))
+            let c10 = vec2(0.4157 * 2.0 * ex.x, -0.2919)
+            let t10 = 0.185 + 0.33 * pow(clamp(length((c10 - sp) * vec2(0.92, 1.12)) / D, 0.0, 1.0), 0.87) - 0.01
+            let h10 = self.hole(p, t, c10, vec2(0.6360, -0.7717), -0.1670, 0.1463, 0.0289, t10, 0.3679 * lk, rf)
+            dh = mix(min(dh, h10), self.smin(dh, h10, 0.04), step(0.0001, rf))
+            let c11 = vec2(0.0636 * 2.0 * ex.x, -0.3658)
+            let t11 = 0.185 + 0.33 * pow(clamp(length((c11 - sp) * vec2(0.92, 1.12)) / D, 0.0, 1.0), 0.87) - 0.01
+            let h11 = self.hole(p, t, c11, vec2(0.8397, -0.5430), -0.1273, 0.2776, 0.0790, t11, 0.2340 * lk, rf)
+            dh = mix(min(dh, h11), self.smin(dh, h11, 0.04), step(0.0001, rf))
+            let c12 = vec2(-0.0692 * 2.0 * ex.x, 0.4096)
+            let t12 = 0.185 + 0.33 * pow(clamp(length((c12 - sp) * vec2(0.92, 1.12)) / D, 0.0, 1.0), 0.87) - 0.01
+            let h12 = self.hole(p, t, c12, vec2(0.7992, -0.6010), 0.1548, 0.2642, 0.0669, t12, 0.4120 * lk, rf)
+            dh = mix(min(dh, h12), self.smin(dh, h12, 0.04), step(0.0001, rf))
+            let c13 = vec2(0.4817 * 2.0 * ex.x, -0.0385)
+            let t13 = 0.185 + 0.33 * pow(clamp(length((c13 - sp) * vec2(0.92, 1.12)) / D, 0.0, 1.0), 0.87) - 0.01
+            let h13 = self.hole(p, t, c13, vec2(0.9083, -0.4183), 0.0524, 0.1684, 0.0277, t13, 0.4333 * lk, rf)
+            dh = mix(min(dh, h13), self.smin(dh, h13, 0.04), step(0.0001, rf))
+            let c14 = vec2(-0.2048 * 2.0 * ex.x, 0.3073)
+            let t14 = 0.185 + 0.33 * pow(clamp(length((c14 - sp) * vec2(0.92, 1.12)) / D, 0.0, 1.0), 0.87) - 0.01
+            let h14 = self.hole(p, t, c14, vec2(0.6988, -0.7153), 0.0747, 0.1473, 0.0264, t14, 0.3492 * lk, rf)
+            dh = mix(min(dh, h14), self.smin(dh, h14, 0.04), step(0.0001, rf))
+            let c15 = vec2(0.2171 * 2.0 * ex.x, -0.4280)
+            let t15 = 0.185 + 0.33 * pow(clamp(length((c15 - sp) * vec2(0.92, 1.12)) / D, 0.0, 1.0), 0.87) - 0.01
+            let h15 = self.hole(p, t, c15, vec2(0.8754, -0.4835), 0.0486, 0.2699, 0.0609, t15, 0.3268 * lk, rf)
+            dh = mix(min(dh, h15), self.smin(dh, h15, 0.04), step(0.0001, rf))
+            let c16 = vec2(-0.2582 * 2.0 * ex.x, -0.0904)
+            let t16 = 0.185 + 0.33 * pow(clamp(length((c16 - sp) * vec2(0.92, 1.12)) / D, 0.0, 1.0), 0.87) - 0.01
+            let h16 = self.hole(p, t, c16, vec2(0.7767, -0.6298), -0.1385, 0.1592, 0.0298, t16, 0.4689 * lk, rf)
+            dh = mix(min(dh, h16), self.smin(dh, h16, 0.04), step(0.0001, rf))
+            let c17 = vec2(-0.3569 * 2.0 * ex.x, -0.0188)
+            let t17 = 0.185 + 0.33 * pow(clamp(length((c17 - sp) * vec2(0.92, 1.12)) / D, 0.0, 1.0), 0.87) - 0.01
+            let h17 = self.hole(p, t, c17, vec2(0.6801, -0.7332), -0.0602, 0.2043, 0.0469, t17, 0.3384 * lk, rf)
+            dh = mix(min(dh, h17), self.smin(dh, h17, 0.04), step(0.0001, rf))
+            let c18 = vec2(-0.2221 * 2.0 * ex.x, 0.4892)
+            let t18 = 0.185 + 0.33 * pow(clamp(length((c18 - sp) * vec2(0.92, 1.12)) / D, 0.0, 1.0), 0.87) - 0.01
+            let h18 = self.hole(p, t, c18, vec2(0.8991, -0.4377), -0.0405, 0.1625, 0.0330, t18, 0.3266 * lk, rf)
+            dh = mix(min(dh, h18), self.smin(dh, h18, 0.04), step(0.0001, rf))
+            let c19 = vec2(0.3263 * 2.0 * ex.x, 0.1670)
+            let t19 = 0.185 + 0.33 * pow(clamp(length((c19 - sp) * vec2(0.92, 1.12)) / D, 0.0, 1.0), 0.87) - 0.01
+            let h19 = self.hole(p, t, c19, vec2(0.8339, -0.5519), -0.0950, 0.1447, 0.0308, t19, 0.2975 * lk, rf)
+            dh = mix(min(dh, h19), self.smin(dh, h19, 0.04), step(0.0001, rf))
+            let c20 = vec2(-0.2376 * 2.0 * ex.x, 0.1527)
+            let t20 = 0.185 + 0.33 * pow(clamp(length((c20 - sp) * vec2(0.92, 1.12)) / D, 0.0, 1.0), 0.87) - 0.01
+            let h20 = self.hole(p, t, c20, vec2(0.7989, -0.6015), -0.1760, 0.1742, 0.0518, t20, 0.3968 * lk, rf)
+            dh = mix(min(dh, h20), self.smin(dh, h20, 0.04), step(0.0001, rf))
+            let c21 = vec2(0.4875 * 2.0 * ex.x, -0.4657)
+            let t21 = 0.185 + 0.33 * pow(clamp(length((c21 - sp) * vec2(0.92, 1.12)) / D, 0.0, 1.0), 0.87) - 0.01
+            let h21 = self.hole(p, t, c21, vec2(0.8917, -0.4527), -0.0814, 0.3154, 0.0836, t21, 0.2509 * lk, rf)
+            dh = mix(min(dh, h21), self.smin(dh, h21, 0.04), step(0.0001, rf))
+            // the flood with the holes cut out of it
+            // a smooth cut, so the water's edge stays round where a hole meets it
+            let hk = 0.035 + 0.07 * rf
+            let hm = clamp(0.5 + 0.5 * (df + dh) / hk, 0.0, 1.0)
+            let dw = mix(0.0 - dh, df, hm) + hk * hm * (1.0 - hm) - step(0.998, t) * 9.0
+            // the stream drains into the water: none of it inside the flood
+            // where the front cuts it the stream ends in a round head
+            let dsc = max(max(ds, 0.0 - df - 0.07), (rho * 1.08 + 0.03 - length(fw * vec2(0.92, 1.12))) * step(0.185, t) - (1.0 - step(0.185, t)) * 9.0)
+            let sk = 0.03
+            let sh = clamp(0.5 + 0.5 * (dsc - dw) / sk, 0.0, 1.0)
+            let d = mix(dsc, dw, sh) - sk * sh * (1.0 - sh)
+            // BAND: the water's own colour runs ahead of the new picture
+            let tc = 0.185 + 0.33 * pow(clamp(length(fw * vec2(0.92, 1.12)) / D, 0.0, 1.0), 0.87)
+            let wc = mix(b, self.col_a.xyz, step(t, tc + 0.35 * band) * step(0.0001, band))
+            let mut c = mix(a, wc, clamp(0.5 - d / (px * 0.8), 0.0, 1.0))
+            c = mix(c, a, step(t, 0.0))
+            c = mix(c, b, step(1.0, t))
+            return vec4(c, 1.0)
+        }
+    }
+}

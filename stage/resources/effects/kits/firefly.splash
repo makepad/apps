@@ -1,0 +1,269 @@
+// FIREFLY SYNCHRONY: a dark meadow of fireflies pulled into sync by the
+// music. `sync` 0 = every fly blinks on its own clock, 1 = the whole field
+// flashes as one on the beat (p0 adds to it, p1 scales the wander). The
+// flies are HDR light: their cores run past 1 for the glow kits, each lays
+// a pool of its light on the ground under it, they streak along their
+// flight, and the field's collective flash lights the grass tips.
+//
+// One stream, three kinds told apart by aux. Blade rows (aux 0..1 = along
+// the blade): id = row (0 root .. 2 tip), normal = lateral, uv = (side,
+// blade phase), r0 = hue hash, r1 = half width. Fly corners (aux 2 +
+// height class): id = fly index, normal = the ANCHOR the fly wanders
+// around, uv = corner, r0 = blink phase, r1 = blink rate seed. Light
+// pools (aux 4 + height class): the same channels as their fly.
+//
+// Dials (what a document without its own block shows): SYNC (p0) pulls
+// the field into sync, FLASH (p1) scales the wander; MOON (p9) raises the
+// moonlight on the grass up to four times (`moon`, times 1 + 3 MOON),
+// WALK (p10) carries the camera into the meadow by up to 0.6 of the
+// field. The two new ones rest at 0, the stock, and act in the frame
+// kernel. (The camera's aim is the view gizmo's: no dial. A grass
+// lean read in the blade's vertex stage moved the stock by 1 at rest on
+// this driver, whatever its form, so the blade stage stays as it was.)
+mod.draw.DrawVjFxFirefly = mod.draw.DrawVjFxBase{
+    v_uv: varying(vec2f)
+    v_flag: varying(float)
+
+    // Document hook: the firefly sprite (soft orb by default).
+    fx_sprite: fn(uv: vec2, tint: vec4) -> vec4 {
+        let d = length(uv - vec2(0.5, 0.5)) * 2.0
+        let core = 1.0 - smoothstep(0.0, 0.35, d)
+        let halo = 1.0 - smoothstep(0.08, 1.0, d)
+        let a = clamp(core + halo * 0.6, 0.0, 1.0)
+        return vec4(tint.xyz * a, 0.0)
+    }
+
+    // THE LOOK. attr.y < 1.5: a grass blade (t = along 0..1; return the lit
+    // blade colour, fogged toward col_bg by the engine). attr.y >= 2: a
+    // firefly (t = blink brightness 0..1; return the orb's body colour,
+    // multiplied by the blink gain). content = input0 at the fly's meadow
+    // anchor, cmix its pre-gated strength.
+    fx_color: fn(t: float, attr: vec4, content: vec4, cmix: float) -> vec4 {
+        if attr.y > 1.5 {
+            let mut body = self.col_b.mix(self.col_c, t * t).xyz
+            if cmix > 0.001 {
+                body = mix(body, content.xyz * (0.75 + 0.85 * t), clamp(cmix * 1.6, 0.0, 1.0))
+            }
+            return vec4(body, 1.0)
+        }
+        let base = self.col_a.mix(self.col_b, t * 0.7 + attr.z * 0.15)
+        let moon = self.shape.w * (0.25 + 0.75 * t)
+        let breath = 1.0 + self.time_beat.w * 0.18
+        return vec4(base.xyz * ((0.16 + moon) * breath * self.fog.y), 1.0)
+    }
+
+    // A fly's place and brightness at time `wt`: (centre, bright).
+    fly_at: fn(id: float, anchor: vec3, h01: float, attr: vec4, wt: float) -> vec4 {
+        // Wander: a stateless sum of sines per fly, a slow bob on top; p1
+        // scales it.
+        let amp = self.flow.x * (0.35 + 0.65 * h01) * clamp(1.0 + self.user.y, 0.0, 4.0)
+        let off = vec3(
+            sin(wt * 0.41 + id * 1.93) + 0.5 * sin(wt * 0.97 + id * 4.13),
+            0.5 * sin(wt * 0.31 + id * 2.71) + 0.15 * sin(wt * 2.3 + id * 0.7),
+            cos(wt * 0.37 + id * 3.17) + 0.5 * cos(wt * 0.83 + id * 1.31)
+        ) * amp
+        // THE sync law: blink phase = mix(own clock, beat phase, sync).
+        let sync = clamp(self.shape.x + self.user.x, 0.0, 1.0)
+        let intrinsic = fract(attr.z + self.time_beat.x * self.flow.y * (0.6 + 0.8 * attr.w))
+        let b = mix(intrinsic, self.time_beat.z, sync)
+        let bright = pow(1.0 - b, clamp(self.shape.y, 1.0, 24.0))
+        let c = anchor + off
+        return vec4(c.x, max(c.y, 0.05), c.z, bright)
+    }
+
+    // The field's collective light 0..1: the mean of the unsynced blinks
+    // (1 / (sharp + 1)) drawn toward the synced flash by `sync`.
+    field_light: fn() -> float {
+        let sharp = clamp(self.shape.y, 1.0, 24.0)
+        let sync = clamp(self.shape.x + self.user.x, 0.0, 1.0)
+        return mix(1.0 / (sharp + 1.0), pow(1.0 - self.time_beat.z, sharp), sync)
+    }
+
+    vertex: fn() {
+        let attr = vec4(self.geom.geom_id, self.geom.geom_pad, self.geom.geom_tail_pad_0, self.geom.geom_tail_pad_1)
+        let cmix = self.has_content * self.fog.z
+        if attr.y > 1.5 {
+            let id = attr.x
+            let anchor = self.geom.geom_normal
+            let h01 = fract(attr.y)
+            let now = self.fly_at(id, anchor, h01, attr, self.time_beat.x)
+            let bright = now.w
+            // Content coupling: each fly takes input0's colour at its
+            // meadow anchor (xz over the field -> uv); the look's hook
+            // does the mix.
+            let area = max(self.flow.z, 0.5)
+            let cuv = clamp(vec2(anchor.x, anchor.z) / (area * 2.0) + vec2(0.5, 0.5), vec2(0.0, 0.0), vec2(1.0, 1.0))
+            let texel = self.tex0.sample_nearest(cuv, 0.0)
+            let fly_attr = vec4(attr.x, 2.0 + h01, attr.z, attr.w)
+            let body = self.fx_color(bright, fly_attr, texel, cmix).xyz
+            // HDR: a lit core runs well past 1 (the glow kits take it).
+            let gain = (0.05 + 1.5 * bright * bright + 1.0 * bright) * self.fog.y
+            self.v_uv = self.geom.geom_uv
+            if attr.y > 3.5 {
+                // ---- LIGHT POOL: the fly's light on the ground under it ----
+                let r = (0.35 + 0.9 * now.y) * (0.6 + 0.8 * bright)
+                let p = vec3(now.x + self.geom.geom_pos.x * r * 2.0, 0.015, now.z + self.geom.geom_pos.y * r * 2.0)
+                let world = self.draw_list.view_transform * vec4(p.x, p.y, p.z, 1.0)
+                let fall = 0.04 / (1.0 + now.y * now.y * 2.5)
+                self.v_color = vec4(body * gain * fall, 1.0)
+                self.v_flag = 2.0
+                self.vertex_pos = self.draw_pass.camera_projection * (self.draw_pass.camera_view * world)
+                return self.vertex_pos
+            }
+            // ---- FIREFLY: a sprite streaked along its flight ----
+            let before = self.fly_at(id, anchor, h01, attr, self.time_beat.x - 0.09)
+            let world = self.draw_list.view_transform * vec4(now.x, now.y, now.z, 1.0)
+            let view_pos = self.draw_pass.camera_view * world
+            let view_prev = self.draw_pass.camera_view * (self.draw_list.view_transform * vec4(before.x, before.y, before.z, 1.0))
+            let size = self.shape.z * (0.55 + 0.65 * h01) * (0.45 + 1.9 * bright)
+            let travel = view_pos.xy - view_prev.xy
+            let len = length(travel)
+            let along = if len > 0.0001 { travel / len } else { vec2(0.0, 1.0) }
+            let across = vec2(0.0 - along.y, along.x)
+            let stretch = size + len * 0.6
+            let offset = across * (self.geom.geom_pos.x * size) + along * (self.geom.geom_pos.y * stretch)
+            self.v_color = vec4(body * gain, 1.0)
+            self.v_flag = 0.0
+            self.vertex_pos = self.draw_pass.camera_projection * vec4(view_pos.x + offset.x, view_pos.y + offset.y, view_pos.z, view_pos.w)
+            return self.vertex_pos
+        }
+        // ---- GRASS BLADE ----
+        let along = attr.y
+        // Wind: a gust front rolls across the field over the sway.
+        let wf = self.time_beat.x * self.anim.y
+        let gust = 0.6 + 0.4 * sin(self.geom.geom_pos.x * 0.21 - self.time_beat.x * 0.7 + self.geom.geom_pos.z * 0.13)
+        let bend = self.anim.x * along * along * 0.5 * gust
+        let pos = self.geom.geom_pos + vec3(
+            sin(wf + self.geom.geom_pos.x * 0.35 + self.geom.geom_pos.z * 0.22),
+            0.0,
+            cos(wf * 0.81 + self.geom.geom_pos.z * 0.33)
+        ) * bend
+        let world = self.draw_list.view_transform * vec4(pos.x, pos.y, pos.z, 1.0)
+        let cam = self.draw_pass.camera_inv * vec4(0.0, 0.0, 0.0, 1.0)
+        let d = length(world.xyz - cam.xyz / max(cam.w, 0.0001))
+        let fogf = exp(0.0 - d * self.fog.x)
+        let lit = self.fx_color(along, attr, vec4(0.0, 0.0, 0.0, 0.0), 0.0).xyz
+        // The field's flash lights the grass tips in the flies' colour.
+        let fly = self.fx_color(1.0, vec4(0.0, 2.5, 0.0, 0.0), vec4(0.0, 0.0, 0.0, 0.0), 0.0).xyz
+        let flash = fly * (self.field_light() * along * along * 0.2 * self.fog.y)
+        let rgb = (lit + flash).mix(self.col_bg.xyz, 1.0 - fogf)
+        self.v_color = vec4(rgb, 1.0)
+        self.v_uv = self.geom.geom_uv
+        self.v_flag = 1.0
+        self.vertex_pos = self.draw_pass.camera_projection * (self.draw_pass.camera_view * world)
+        return self.vertex_pos
+    }
+
+    pixel: fn() {
+        if self.v_flag > 1.5 {
+            // Light pool: a soft disc of the fly's light, added.
+            let d = length(self.v_uv - vec2(0.5, 0.5)) * 2.0
+            let a = exp(0.0 - d * d * 4.0) * (1.0 - smoothstep(0.8, 1.0, d))
+            return vec4(self.v_color.xyz * a, 0.0)
+        }
+        if self.v_flag > 0.5 {
+            // Blade: opaque overwrite under premultiplied blending.
+            return vec4(self.v_color.xyz, 1.0)
+        }
+        return self.fx_sprite(self.v_uv, self.v_color)
+    }
+}
+
+{
+    engine: "firefly"
+    aliases: ["fireflies"]
+    shader: "DrawVjFxFirefly"
+    dials: [
+        {name: "SYNC", bind: "p0", default: 0.3},
+        {name: "FLASH", bind: "p1", default: 0.5},
+        {name: "MOON", bind: "p9", default: 0.0},
+        {name: "WALK", bind: "p10", default: 0.0}
+    ]
+    backdrop: 0.45
+
+    // Grass first (opaque overwrite), then the flies' light pools and the
+    // flies (added): with depth writes off, emission order is the layering.
+    mesh: Kernel{
+        count: fn() { blades + flies }
+        topology: @quads
+        flies: param(700, 8, 4000)
+        blades: param(6000, 0, 20000)
+        area: param(8, 2, 60)
+        fly_height: param(1.7, 0.1, 20)
+        grass_height: param(0.8, 0.05, 4)
+        clump: param(0.5, 0, 1)
+        v: emit_buffer(12, 8)
+        blade_row: fn(base: vec3, lateral: vec3, hw: float, r: float, along: float, ph: float, hue: float, side: float) {
+            emit(v, base + lateral * (hw * side), r, lateral * side, along, vec2(side * 0.5 + 0.5, ph), hue, hw)
+        }
+        element: fn(i) {
+            let nb = int(blades)
+            if i < nb {
+                let x = vj.range(seed, i, 0, 0.0 - area, area)
+                let z = vj.range(seed, i, 1, 0.0 - area, area)
+                if rand01(seed, i, 2) < clump {
+                    let c = int(rand01(seed, i, 3) * 24.0)
+                    x = vj.range(seed, c, 100, 0.0 - area, area) + vj.range(seed, i, 4, -1.2, 1.2)
+                    z = vj.range(seed, c, 101, 0.0 - area, area) + vj.range(seed, i, 5, -1.2, 1.2)
+                }
+                let yaw = rand01(seed, i, 6) * 6.2831853
+                let lean = vj.range(seed, i, 7, -0.14, 0.14)
+                let h = grass_height * vj.range(seed, i, 8, 0.55, 1.3)
+                let w = 0.035 * vj.range(seed, i, 9, 0.7, 1.2)
+                let hue = rand01(seed, i, 10)
+                let ph = rand01(seed, i, 11)
+                let lateral = vec3(cos(yaw), 0.0, sin(yaw))
+                let up = vec3(lean, 1.0, lean * 0.6)
+                let root = vec3(x, 0.0, z)
+                let mid = root + up * (h * 0.55)
+                let tip = root + up * h
+                // Two quads, root to mid and mid to tip: (L, R, R', L').
+                blade_row(root, lateral, w, 0.0, 0.0, ph, hue, -1.0)
+                blade_row(root, lateral, w, 0.0, 0.0, ph, hue, 1.0)
+                blade_row(mid, lateral, w * 0.55, 1.0, 0.55, ph, hue, 1.0)
+                blade_row(mid, lateral, w * 0.55, 1.0, 0.55, ph, hue, -1.0)
+                blade_row(mid, lateral, w * 0.55, 1.0, 0.55, ph, hue, -1.0)
+                blade_row(mid, lateral, w * 0.55, 1.0, 0.55, ph, hue, 1.0)
+                blade_row(tip, lateral, w * 0.03, 2.0, 1.0, ph, hue, 1.0)
+                blade_row(tip, lateral, w * 0.03, 2.0, 1.0, ph, hue, -1.0)
+            } elif i < nb + int(flies) {
+                let f = i - nb
+                let h01 = rand01(seed, f, 20)
+                let anchor = vec3(vj.range(seed, f, 21, 0.0 - area, area), 0.25 + h01 * fly_height, vj.range(seed, f, 22, 0.0 - area, area))
+                let bp = rand01(seed, f, 23)
+                let br = rand01(seed, f, 24)
+                // The light pool (aux 4 + h), then the fly (aux 2 + h).
+                for kind in 0..2 {
+                    let aux = if kind == 0 { 4.0 + h01 } else { 2.0 + h01 }
+                    for k in 0..4 {
+                        let c = vj.corner(k)
+                        emit(v, vec3(c.x, c.y, 0.0), float(f), anchor, aux, vj.corner_uv(k), bp, br)
+                    }
+                }
+            }
+        }
+    }
+
+    frame: Kernel{
+        sync: param(0.35, 0, 1)
+        blink_sharp: param(7, 1, 24)
+        fly_size: param(0.1, 0.005, 2)
+        moon: param(0.35, 0, 2)
+        wander: param(0.55, 0, 20)
+        blink_rate: param(0.5, 0.01, 8)
+        area: param(8, 2, 60)
+        shape: output(vec4)
+        flow: output(vec4)
+        frame_target: output(vec4)
+        frame_height: output(f32)
+        element: fn(i) {
+            // MOON (p9): the moonlight on the blades up to four times; 0
+            // is the stock.
+            shape[0] = vec4(sync, blink_sharp, fly_size, moon * (1.0 + 3.0 * p9))
+            flow[0] = vec4(wander, blink_rate, area, 0.0)
+            // WALK (p10): 0 is the stock.
+            frame_target[0] = vec4(0.0, 0.9, 0.0 - area * 0.6 * p10, area * 1.05)
+            frame_height[0] = area * 0.28
+        }
+    }
+}

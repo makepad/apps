@@ -1,0 +1,100 @@
+// WATERFALL — the text printed at a slant on a crumpled sheet, the rows of
+// words sliding down and across it at two speeds like water over rock, the
+// creases catching a raking light.
+// Pattern: A PICTURE ON A SURFACE (see 354) — A FROZEN CRUMPLE. The glyphs
+// draw the text fitted into a 4:1 picture; `surface(uv)` is vj's square
+// sheet (half width 2.7) lifted by a value-noise lattice: one hashed height
+// per point of a 16 x 16 grid, bilinear in between, so the surface's
+// normals return the facet slopes and a Lambert term shades every crease.
+// The print is turned 0.3 rad and slid by two fract() drifts.
+// Upgraded: wet-paper lighting (glassy glints on the facets that sparkle
+// with the highs, a cool fill, a deeper foot) and a crumple that heaves
+// with the bass.
+// Dials: CRUMPLE (the jitter height), FLOW (the slide), LIGHT (the rake),
+// SLANT (how the print leans, tilted the other way to steep), WORDS (how
+// small the print runs, 0.5x to 1.5x as many words), SINK (how deep the
+// sheet darkens toward its foot, none to four times), SPARKLE (the glassy
+// glints on the facets, none to four times), WATER (how bright the sheet's
+// own blue is under the print, 0.2x to 1.8x), BEAT (how hard the beat
+// lifts the sheet's light: 0 no lift on the beat, only the sound's kick;
+// 1 the full beat; a light touch by default).
+// (vj pulses are scaled by the preset's beat_pulse, 0.4 here.)
+Kinetic{
+    name: "Waterfall"
+    text: "WATERFALL"  case: @upper  font: @bold
+    depth: 0.0
+    picture: {width: 1024 height: 256 view: 2.0}
+    grid: {u: 16 v: 16}
+    camera: {dist: 5.2 fov: 50}
+    colors: {bg: #x03121a a: #x7fe3ff b: #x0b3d57 c: #xe8fbff}
+    dials: {crumple: 0.5 flow: 0.5 light: 0.5 slant: 0.5 words: 0.5 sink: 0.5 sparkle: 0.5 water: 0.5 beat_amt: 0.25}
+    post: [Glow{threshold: 1.0 strength: 0.26}]
+    // The picture: vj's fit layout (the line box 90 % of the height, the
+    // longest line 92 % of the width).
+    glyph: fn(g, o) {
+        let k = min(0.92 * view_w / max(width, 0.001), 0.55 * view_h / max(height, 0.001))
+        o.pos = g.rest * k
+        o.scale = vec3(k)
+    }
+    // The vj orbit rig: reach 2.25 (size 3), fly 0.05, alt 0.5.
+    camera_fn: fn(c) {
+        let a = time * 0.0105
+        c.eye = vec3(sin(a) * 5.175, 0.5 + sin(time * 0.13) * 0.18, cos(a) * 5.175)
+        c.target = vec3(0.0, 0.0, 0.0)
+        c.fov = 50.0
+    }
+    // One hashed height per lattice point.
+    cell_h: fn(i: vec2) -> float {
+        return fract(sin(i.x * 12.9898 + i.y * 78.233 + 3.7) * 43758.5453)
+    }
+    // The sheet (v = 0 at the top) and its value-noise crumple; the grid is
+    // the lattice (16 x 16), so every vertex sits on a lattice point and the
+    // light reads soft facets, as vj did.
+    surface: fn(uv: vec2) -> vec3 {
+        let hw = 2.7
+        let x = (uv.x - 0.5) * 2.0 * hw
+        let y = (0.5 - uv.y) * 2.0 * hw
+        let cell = hw * 2.0 / 16.0
+        let q = vec2(x + hw, y + hw) / cell
+        let i = floor(q)
+        let f = q - i
+        let a = self.cell_h(i)
+        let b = self.cell_h(i + vec2(1.0, 0.0))
+        let c = self.cell_h(i + vec2(0.0, 1.0))
+        let d = self.cell_h(i + vec2(1.0, 1.0))
+        let h = mix(mix(a, b, f.x), mix(c, d, f.x), f.y)
+        return vec3(x, y, (h - 0.5) * cell * 0.9 * knob(self.p.x) * (1.0 + 0.3 * clamp(self.audio_env.x, 0.0, 1.0)))
+    }
+    look: fn() -> vec4 {
+        if self.face < 5.5 {
+            return vec4(1.0, 1.0, 1.0, 1.0)
+        }
+        let flow = knob(self.p.y)
+        let ca = cos(0.3)
+        let sa = sin(0.3)
+        let p = vec2(self.luv.x * (0.5 + self.p_b.x) * 3.0, self.luv.y * (0.5 + self.p_b.x) * 12.0)
+        let r0 = vec2(p.x * ca - p.y * sa, p.x * sa + p.y * ca)
+        let cb = cos((self.p.w - 0.5) * 1.2)
+        let sb = sin((self.p.w - 0.5) * 1.2)
+        let r = vec2(r0.x * cb - r0.y * sb, r0.x * sb + r0.y * cb)
+        let fall = fract(self.time * 0.4 * flow)
+        let across = fract(self.time * 0.2 * flow)
+        let ink = self.ink(vec2(fract(r.x + across), fract(r.y - fall)))
+        let paint = (self.col_b.xyz * knob(self.p_b.w)).mix(self.col_c.xyz, ink)
+        // WET PAPER: Lambert from a raking key over a low ambient, a
+        // glassy highlight on every facet that turns to the light (it
+        // glints brighter with the highs), a cool fill from below, and
+        // the sheet a shade deeper toward its foot.
+        let nn = self.n()
+        let vd = self.vd()
+        let kd = normalize(vec3(-0.55, 0.45, 0.7))
+        let diff = max(dot(nn, kd), 0.0)
+        let shade = 0.3 + 0.7 * pow(diff, knob(self.p.z))
+        let fill = max(dot(nn, normalize(vec3(0.5, -0.6, 0.6))), 0.0)
+        let glint = pow(max(dot(nn, normalize(kd + vd)), 0.0), 80.0) * (4.0 * self.p_b.z * self.p_b.z) * (0.25 + 0.35 * clamp(self.audio_env.z, 0.0, 1.0))
+        let foot = 1.0 - 0.25 * (smoothstep(0.3, 1.0, self.luv.y) * (4.0 * self.p_b.y * self.p_b.y))
+        let kick = max(self.audio_hit.x, self.pulse * self.beat_amt() * 0.4)
+        let lit = paint * shade * foot + self.col_a.xyz * (fill * 0.08 + kick * 0.05) + vec3(0.85, 0.97, 1.0) * glint
+        return vec4(lit, 1.0)
+    }
+}

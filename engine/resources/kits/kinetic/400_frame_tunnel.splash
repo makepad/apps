@@ -1,0 +1,140 @@
+// FRAME TUNNEL — a tunnel of nested six-sided frames flying at the eye,
+// every wall of every frame lettered with the words and each frame's
+// lettering running the other way to its neighbour's. The frames shrink
+// and turn as they recede, so the bore spirals into a small far hexagon;
+// the nearest frame sweeps out past the lens as a new one fades in at the
+// back, forever, and each hit gives the whole spiral a shake.
+// Pattern: A PICTURE AND A SCREEN. The glyphs draw flat into an 8:1
+// picture as one SEAMLESS band (the line repeated a whole number of times
+// across it), so a frame can run a whole number of repeats round its
+// perimeter with no seam. The backdrop is a depth stack looped by its
+// scroll fraction (layer i at depth i + 1 - fract(s)), drawn front to back,
+// the first wall hit wins; a pixel's polar angle picks the wall.
+// Upgraded: bevelled frames (lit toward the inner lip, a thin highlight
+// on it), the lips glowing with the bass at their depth so each kick
+// flies down the bore, and the shake driven by the kick.
+// Dials: PINCH (deeper frames pulled inward), TWIST (turn per frame),
+// SPEED (frames per beat), THICKNESS (how deep each frame's wall is, thin
+// rims to broad walls), STRIDE (how far apart the frames stand down the
+// bore, about half to one and a half times), LIP GLOW (the lit inner lip,
+// none to twice), HAZE (how fast the far frames sink into the dark, none
+// to twice), BEAT (how hard the beat shakes and flashes the spiral: 0 no
+// shake or flash on the beat, only the sound's kick, the frames still fly;
+// 1 the full beat; a light touch by default).
+Kinetic{
+    name: "Frame Tunnel"
+    text: "INTO THE FRAMES"  case: @upper  font: @bold
+    depth: 0.0
+    copies: 12
+    picture: {width: 2048 height: 256 view: 2.0}
+    colors: {bg: #x07060c a: #xfff4d6 b: #x2a1d5e c: #xff6a3d}
+    dials: {pinch: 0.5 twist: 0.5 speed: 0.5 thickness: 0.5 stride: 0.5 lip_glow: 0.5 haze: 0.5 beat_amt: 0.25}
+    post: [Glow{threshold: 1.0 strength: 0.3}]
+    // The seamless band: n copies of (text + gap) exactly span the width,
+    // the letters about half the band tall; copies past n are hidden.
+    glyph: fn(g, o) {
+        let per = width + 0.9 * height
+        let k0 = 0.5 * view_h / max(height, 0.001)
+        let n0 = max(floor(view_w / (per * k0) + 0.5), 1.0)
+        let n = if view_w / (n0 * per) * height > 0.7 * view_h { n0 + 1.0 } else { n0 }
+        let k = view_w / (n * per)
+        let x = 0.0 - view_w * 0.5 + (g.copy * per + 0.45 * height + width * 0.5 + g.rest.x) * k
+        o.pos = vec3(x, g.rest.y * k, 0.0)
+        o.scale = if g.copy < n - 0.5 { vec3(k) } else { vec3(0.0) }
+    }
+    look: fn() -> vec4 {
+        return vec4(1.0, 1.0, 1.0, 1.0)
+    }
+    backdrop: fn() -> vec4 {
+        let uv = self.pos
+        let aspect = self.k_view.x / max(self.k_view.y, 1.0)
+        let pulse = self.pulse * self.beat_amt() * 0.6
+        let p = vec2((uv.x - 0.5) * aspect, 0.5 - uv.y)
+        let sides = 6.0
+        let layers = 16.0
+        let seg = 6.2831853 / sides
+        let thalf = tan(seg * 0.5)
+        // The scroll clock: SPEED frames per beat, the lap for the parity.
+        let s = self.beat * 0.5 * knob(self.p.z)
+        let f = fract(s)
+        let lap = modf(floor(s), 2.0)
+        let pn = 0.045 * knob(self.p.x)
+        let tw = 0.16 * knob(self.p.y)
+        let shake = max(pulse, self.audio_hit.x) * 0.06
+        // The lettering crawl: one lap every 1 / 0.07 s.
+        let run = fract(self.time * 0.07)
+        let mut rgb = self.col_bg.xyz
+        // The loop only finds the first wall hit and keeps where it is;
+        // the wall is painted after it. The lettering's picture sample
+        // takes screen derivatives, and inside the 16-layer loop the D3D11
+        // compiler must unroll the loop for it and cannot (fxc X3511), so
+        // the whole backdrop would not compile there.
+        let mut hit = 0.0
+        let mut hi = 0.0
+        let mut hj = 0.0
+        let mut houter = 1.0
+        let mut hwall = 1.0
+        let mut hsector = 0.0
+        let mut hb = 0.0
+        let mut hr = 0.0
+        let mut i = 0.0
+        loop {
+            if i > layers - 0.5 {
+                break
+            }
+            let j = i + 1.0 - f
+            let z = 0.3 + j * (0.62 + (self.p_b.x - 0.5) * 0.6)
+            let outer = max(1.0 - pn * j, 0.08)
+            let wall = outer * (0.27 + (self.p.w - 0.5) * 0.3)
+            let a = tw * j + shake * sin(j * 1.7)
+            let w = p * (z / 0.95)
+            let ca = cos(a)
+            let sa = sin(a)
+            let l = vec2(w.x * ca + w.y * sa, 0.0 - w.x * sa + w.y * ca)
+            let ang = atan2(l.y, l.x) + 3.1415927
+            let sector = floor(ang / seg)
+            let b = ang - (sector + 0.5) * seg
+            let r = length(l) * cos(b)
+            if r < outer {
+                if r > outer - wall {
+                    hit = 1.0
+                    hi = i
+                    hj = j
+                    houter = outer
+                    hwall = wall
+                    hsector = sector
+                    hb = b
+                    hr = r
+                    break
+                }
+            }
+            i = i + 1.0
+        }
+        let j = hj
+        let across = (houter - hr) / hwall
+        let perim = sides * 2.0 * (houter - hwall * 0.5) * thalf
+        let reps = max(floor(perim / (hwall * 8.0) + 0.5), 1.0)
+        let along = 1.0 - (hsector + 0.5 + 0.5 * tan(hb) / thalf) / sides
+        let parity = modf(hi + lap, 2.0)
+        let dir = 1.0 - 2.0 * parity
+        let tu = fract(along * reps + run * dir * reps * 0.25)
+        let ink = self.ink(vec2(tu, clamp(across * 1.1 - 0.05, 0.0, 1.0)))
+        if hit > 0.5 {
+            let block = self.col_b.xyz.mix(self.col_b.xyz * 0.45 + self.col_c.xyz * 0.25, parity)
+            // A BEVELLED FRAME: the wall is lit brighter toward its
+            // inner lip and shadowed toward its outer one, the lip
+            // catching a thin highlight; the lip glows with the bass
+            // at that frame's depth (deeper frames show older sound,
+            // so a kick flies down the bore).
+            let bevel = 0.78 + 0.32 * smoothstep(0.0, 1.0, across)
+            let lip = 1.0 - smoothstep(0.0, 0.07, 1.0 - across)
+            let outer_lip = 1.0 - smoothstep(0.0, 0.05, across)
+            let lvl = clamp(self.audio_fft(0.12, j / layers * 0.8) * 1.2, 0.0, 1.0)
+            let lit = (block * bevel).mix(self.col_c.xyz * (0.9 + 0.8 * lvl), min(lip * (0.55 + 0.45 * lvl) * (2.0 * self.p_b.y), 1.0)).mix(self.col_c.xyz * 0.6, outer_lip * 0.6).mix(self.col_a.xyz, ink)
+            let fog = clamp(smoothstep(2.0, layers, j) * (2.0 * self.p_b.z), 0.0, 1.0)
+            let arrive = clamp(layers - j, 0.0, 1.0)
+            rgb = self.col_bg.xyz.mix(lit * (1.0 + 0.2 * pulse), (1.0 - fog) * arrive)
+        }
+        return vec4(rgb, 1.0)
+    }
+}

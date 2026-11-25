@@ -1,0 +1,45 @@
+// SPHERES — text round a sphere, in one of three forms the FORM dial
+// picks: TEXT SPHERE, one big sphere wrapped pole to pole in bands of
+// type; SPHERE GRID, a tumbling globe printed with rows of the line,
+// ringed by its line, that pulls back into a lattice of globes; OPENING
+// RINGS, a bracelet of type that unfolds into seven nested rings fanned
+// like a globe's meridians. Each form keeps its own words, font, picture,
+// grid and glow (`forms:` below).
+//
+// Dials: FORM (three equal ranges: TEXT SPHERE, SPHERE GRID, OPENING
+// RINGS), SPEED (TEXT SPHERE: how fast the type runs round the bands, 0
+// still, a word a bar at the default, three times that at the top; SPHERE
+// GRID: how fast the globes tumble, a tumble per bar at the default;
+// OPENING RINGS: how fast the type runs round the rings), TURN (SPHERE
+// GRID: the lattice's turn and back per four bars, off below the middle,
+// on from it; OPENING RINGS: the open globe's rolls about its hinge per
+// cycle, 0, 1 or 2), TEXT SIZE (TEXT SPHERE: letter height in the band,
+// 0.22..0.64 of it), BAND COUNT (TEXT SPHERE: 5..17 bands, 11 at the
+// default), TILT (TEXT SPHERE: the north pole's lean toward the camera,
+// 0..45 degrees, 16 at the default), ZOOM (SPHERE GRID: one globe at 0,
+// out to the full field at 1), STAGGER (SPHERE GRID: how far each row's
+// start steps along; 0 lines them up), FAN (OPENING RINGS: how far the
+// rings spread, a half globe .. a full one), BAND WIDTH (OPENING RINGS:
+// the band's width), BEAT (how hard the beat drives the motion: 0 glides
+// with no hits on the beat, 1 the full beat; a light touch by default.
+// Only OPENING RINGS has a hit on the beat: the rings' breath on every
+// beat shrinks with it, the cycle's unfold, roll, fold and flip keep their
+// timing; TEXT SPHERE and SPHERE GRID run at a steady pace and do not
+// change).
+//
+// Drawn by the kinetic kit `440_panorama_wall` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "SPHERES"
+    engine: "kinetic"
+    kit: "440_panorama_wall"
+    category: "generative"
+    seed: 403
+    text_source: "input"
+    case: "upper"
+    color_bg: #x000000
+    color_a: #xffffff
+    color_b: #x0c0c0c
+    color_c: #xff0000
+}

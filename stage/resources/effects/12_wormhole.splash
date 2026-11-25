@@ -1,0 +1,60 @@
+// WORMHOLE — a flight down the inside of a torus-knot tube, neon rings sweeping toward you.
+// Dials: PUMP scales the beat pulse, GLOW scales the glow, TRAIL lengthens the feedback smear; RINGS
+// the ring spacing down the bore (30..190 bands), BORE the tube's radius, BEND the knot's size (small =
+// tight turns), FACETS the tube's sides (6, a hexagonal duct, ..42), FOG how far down the tube you see.
+// Reacts to hits and loudness.
+
+// Pattern: ring phase rides beat position, not wall time, so a tempo change changes the flight.
+{
+    name: "Wormhole"
+    engine: "tunnel"
+    category: "generative"
+
+    knot_p: 3.0
+    knot_q: 2.0
+    major: "7.0 + 6.0 * (p6 - 0.5)"
+    tube: "1.5 + 1.6 * (p5 - 0.5)"
+    rings: 900
+    sides: "floor(24.5 + 36.0 * (p7 - 0.5))"
+    fly: 4.0
+    // The cycle: one lap of the flight around the tube, 60 / fly seconds.
+    loop_secs: 15.0
+    bands: "110.0 + 160.0 * (p4 - 0.5)"
+
+    beat_pulse: "(0.25 + 0.9 * hitpulse) * (0.2 + 1.6*p0)"
+    dials: [
+        {name: "PUMP", bind: "p0", default: 0.5},
+        {name: "GLOW", bind: "p1", default: 0.5},
+        {name: "TRAIL", bind: "p2", default: 0.5},
+        {name: "RINGS", bind: "p4", default: 0.5},
+        {name: "BORE", bind: "p5", default: 0.5},
+        {name: "BEND", bind: "p6", default: 0.5},
+        {name: "FACETS", bind: "p7", default: 0.5},
+        {name: "FOG", bind: "p8", default: 0.5}
+    ]
+
+    color_bg: #x030014
+    color_a: #x8040ff
+    color_b: #x30f0ff
+    color_c: #xff40a0
+
+    fog: "0.10 + 0.16 * (p8 - 0.5)"
+    glow: "(0.8 + 0.6 * loud) * (0.25 + 1.5*p1)"
+
+    post: [
+        Glow{gate: 1 threshold: 0.4 strength: 0.4 radius: 0.75}
+        Feedback{amount: "min(0.45 + (p2-0.5)*0.8, 0.97)" zoom: 1.015 rotate: 0.0 dim: 0.94}
+    ]
+
+    // Inputs: t = along the bore 0..1, attr = (around, along, ring hash,
+    // radius), content = the wall texel at this vertex, cmix = the
+    // pre-gated content strength (0 without real channel video). The
+    // wall DRAPE has its own pixel hook, `fx_wall` — this tunnel keeps
+    // the stock one.
+    shader: draw.DrawVjFxTunnel {
+        fx_color: fn(t: float, attr: vec4, normal: vec3, wpos: vec3,
+                     content: vec4, cmix: float) -> vec4 {
+            return self.col_a.mix(self.col_b, t)
+        }
+    }
+}

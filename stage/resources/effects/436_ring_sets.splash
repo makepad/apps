@@ -1,0 +1,44 @@
+// RING SETS — many rings of type set out together, in one of four forms
+// the FORM dial picks: RING GRID, LOOSE RINGS, BRACELETS, RING CHAIN. Each
+// form keeps its own words, font, picture and glow (`forms:` below).
+//
+// Dials: FORM (four equal ranges: RING GRID, LOOSE RINGS, BRACELETS, RING
+// CHAIN), SPEED (RING GRID: how fast the bands roll, and the slow drift
+// round; LOOSE RINGS: how fast the type runs round; BRACELETS: how fast
+// the bracelets turn; RING CHAIN: how far the links turn each bar, and how
+// fast the back chain glides and turns), PULL (RING GRID: how much of each
+// beat's roll comes as a push rather than a glide; RING CHAIN: how much of
+// each bar's turn comes as the tug), ROWS (RING GRID: rings across the
+// frame's shorter side, one to four; two at the default), LOOSE (LOOSE
+// RINGS: how far the small rings stray, nearly round one centre .. wide
+// orbits), TUMBLE (LOOSE RINGS: somersaults, off at the bottom, one a bar,
+// one every two beats at the top), ROCK (BRACELETS: how far the bracelets
+// wobble), STACK (BRACELETS: how many bracelets, two to six; three at the
+// default), LINKS (RING CHAIN: how many links in the front chain, three to
+// six; four at the default), BEAT (how hard the beat drives the motion: 0
+// glides with no hits on the beat, 1 the full beat; a light touch by
+// default. RING GRID: the pushes blend into the steady glide at the same
+// pace, the swell and the ripples fade, and the epicentre's dot and red
+// bezel swell and fade softly off the downbeat instead of springing up and
+// pulsing on every beat. LOOSE RINGS: each somersault starts a little
+// after the downbeat and eases in and out over longer, with no overshoot.
+// BRACELETS: the bar's surge blends into a steady turn at the same pace
+// and the dashes stop swelling. RING CHAIN: the tug blends into a steady
+// turn at the same pace, and its nudge and the rules' glow fade).
+//
+// Drawn by the kinetic kit `436_ring_sets` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "RING SETS"
+    engine: "kinetic"
+    kit: "436_ring_sets"
+    category: "generative"
+    seed: 399
+    text_source: "input"
+    case: "upper"
+    color_bg: #x000000
+    color_a: #xffffff
+    color_b: #x161616
+    color_c: #xff0000
+}

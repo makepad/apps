@@ -1,0 +1,214 @@
+// PAINT COVER: dry brush strokes paint over the whole frame, hide the cut,
+// and dark strokes sweep the paint away to the next picture. Three wide
+// bands go on from the bottom up, each swept by a light-blue coat, then a
+// white one, then a pink one, alternately from the left and from the
+// right; each stroke's leading end frays into dry-brush fingers that bend,
+// thicken and thin unevenly and end in rounded, uneven tips, and each band
+// keeps thin blue and white rims along its curved top. When the top band
+// is painted across, the frame is all paint and the pictures swap; then
+// strokes sweep the bands away in the same order and directions, their
+// fingers leading, and the next picture shows where they have passed.
+// FLIP X mirrors it left to right, FLIP Y top to bottom (paint has no up).
+// BAND holds the full cover for longer, up to 0.4 of the throw.
+//
+// Colour A is the last coat (pink), B the first (light blue), C the
+// second (white).
+//
+// PUSH pushes in on deck A as the fader runs (0 = it stays put; 1 = it
+// grows by half). SETTLE brings deck B in zoomed and settles it to its own
+// size by the end (0 = it comes in at its size; 1 = from 1.7 times). DIM
+// darkens deck A as the fader runs, to nearly black by the end (0 = it
+// keeps its light). The two on deck A are nothing at the A end of the
+// fader and the one on deck B is nothing at the B end, so both end frames
+// stay as they are.
+//
+// Pattern taught: a stroke as a moving front with a hashed fringe. A
+// stroke is everything behind a front line that runs across the frame;
+// ahead of the front, rows of fingers (some rows split in two) reach out
+// by hashed lengths. Each finger is measured along the stroke from the
+// front: the row is chosen after bending the pixel's height by an amount
+// that grows along the finger, so the fingers curve; their half-width
+// carries a lump or two and a taper, and the tip is a round cap. Coats are
+// strokes clipped to the band below a rim line; a sweep is the same stroke
+// at a later drawing that removes paint instead of laying it. Across
+// aspects positions are measured on a frame stretched by the square root
+// of the aspect's ratio to 16:9.
+{
+    name: "Paint Cover"
+    engine: "transition"
+    color_a: #xff3d80
+    color_b: #x6cc1ff
+    color_c: #xfefefe
+    dials: [
+        {name: "FLIP X", bind: "p0", default: 0.0},
+        {name: "FLIP Y", bind: "p1", default: 0.0},
+        {name: "BAND", bind: "p2", default: 0.0},
+        {name: "PUSH", bind: "p4", default: 0.0},
+        {name: "SETTLE", bind: "p5", default: 0.0},
+        {name: "DIM", bind: "p6", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        // PUSH and DIM: deck A read again from terms of their own, only
+        // while one of them is off its rest and the fader is between the
+        // ends, so the stock read below stands as it is and both end
+        // frames are the stock's.
+        deck_a: fn(uv: vec2) -> vec4 {
+            let ft = clamp(self.user.w, 0.0, 1.0)
+            if (self.user_b.x + self.user_b.z) * ft * (1.0 - ft) > 0.0 {
+                let w = (uv - vec2(0.5, 0.5)) / (1.0 + 0.5 * self.user_b.x * ft) + vec2(0.5, 0.5)
+                let s = self.tex0.sample(min(max(w, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+                return vec4(s.xyz * (1.0 - 0.85 * self.user_b.z * ft), s.w)
+            }
+            return self.tex0.sample(min(max(uv, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+        }
+        // SETTLE: deck B read the same way.
+        deck_b: fn(uv: vec2) -> vec4 {
+            let ft = clamp(self.user.w, 0.0, 1.0)
+            if self.user_b.y * ft * (1.0 - ft) > 0.0 {
+                let w = (uv - vec2(0.5, 0.5)) / (1.0 + 0.7 * self.user_b.y * (1.0 - ft) * (1.0 - ft)) + vec2(0.5, 0.5)
+                return self.tex1.sample(min(max(w, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+            }
+            return self.tex1.sample(min(max(uv, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+        }
+        // Coverage of one brush stroke: its front moves along dir from the
+        // far side from drawing t0 at speed v; it frays into round streaks.
+        stroke: fn(x: float, y: float, wv: float, t: float, t0: float, v: float, dir: float, id: float, px: float) -> float {
+            // Dry-brush fingers ahead of the front: rows, some split in two,
+            // each finger bending as it goes, thickening and thinning
+            // unevenly, tapering to a rounded uneven tip.
+            let front0 = -1.9 + v * (t - t0) + 0.6 * min(wv, 0.8) - 0.3 + 0.1 * sin(y * 4.0 + id * 1.7) + 0.08 * sin(y * 11.0 + id * 2.3)
+            let s0 = dir * x - front0
+            let sb = clamp(s0, 0.0, 1.2)
+            let yb = y + 0.05 * sin(sb * 4.5 + id * 2.1 + floor(y / 0.15) * 1.3) * sb
+            let hr0 = 0.17
+            let j0 = floor(yb / hr0)
+            let f0 = fract(yb / hr0)
+            let sp = step(0.85, hash12(vec2(j0, id + 3.0)))
+            let sub = floor(f0 * 2.0) * sp
+            let fw = mix(f0, fract(f0 * 2.0), sp)
+            let hr = hr0 * (1.0 - 0.5 * sp)
+            let hs = hash12(vec2(j0 * 2.0 + sub, id))
+            let hs2 = hash12(vec2(j0 * 2.0 + sub + 0.5, id + 7.0))
+            let L = 0.03 + 0.85 * hs * hs * hs + 0.1 * hs2
+            let sf = s0 - 0.06 * (hs2 - 0.5)
+            let u = clamp(sf / max(L, 0.01), 0, 1)
+            // A lump or two along the finger, and a taper toward its tip.
+            let T = hr * (0.36 + 0.08 * hs2) * (0.85 + 0.2 * sin(sf * 8.0 + hs * 17.0)) * (1.0 - 0.15 * u)
+            let dy = abs(fw - 0.5 + 0.12 * (hs - 0.5) * u) * hr
+            let tipc = L - T
+            let mut ef = max(dy - T, sf - L)
+            if sf > tipc { ef = length(vec2(sf - tipc, dy)) - T }
+            let e = min(sf + 0.04, ef)
+            let aa = clamp(length(vec2(dFdx(e), dFdy(e))), px * 0.5, px * 3.0)
+            return clamp(0.5 - e / aa, 0.0, 1.0) * step(t0, t)
+        }
+
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            let asp = self.aspect()
+            let pxu = max(abs(dFdy(uv.y)), 0.00001)
+            let ux = mix(uv.x, 1.0 - uv.x, step(0.5, self.user.x))
+            let uy = mix(uv.y, 1.0 - uv.y, step(0.5, self.user.y))
+            // Frame units (2 high), x measured as on a 16:9 frame, softened.
+            let xs = sqrt(1.7777778 / asp)
+            let q = vec2((ux - 0.5) * asp * xs, uy - 0.5) * 2.0
+            let px = 2.0 * pxu
+            // The throw in drawings: painted over by 38.6, a hold (BAND)
+            // for the swap, then swept away by 77.
+            let band = clamp(self.user.z, 0.0, 1.0) * 0.4
+            let ta = 38.0 / 76.4 * (1.0 - band)
+            let fd = 0.6 + 38.0 * min(t / ta, 1.0) + 38.4 * clamp((t - ta - band) / (1.0 - ta - band), 0.0, 1.0)
+            let ts = ta + 0.5 * band
+            let bq = abs(q) - vec2(asp * xs + 0.1, 1.1)
+            let dO = length(max(bq, vec2(0.0, 0.0))) + min(max(bq.x, bq.y), 0.0) - 0.08
+            let clip = clamp(0.5 - dO / px, 0.0, 1.0)
+            // The bands' curved tops, and thin rims of the first two coats.
+            let xn = q.x / 1.7
+            let top0 = 0.43 - 0.26 * xn * xn
+            let top1 = -0.43 - 0.16 * xn * xn
+            let top2 = -1.25 - 0.1 * xn * xn
+            let rb = 0.035 + 0.03 * sin(q.x * 2.3 + 1.0)
+            let rw = 0.025 + 0.02 * sin(q.x * 3.1 + 4.0)
+            let cP = self.col_a.xyz
+            let cB = self.col_b.xyz
+            let cW = self.col_c.xyz
+            let mut col = vec3(0.0, 0.0, 0.0)
+            let mut a = 0.0
+            // Each band: x/y position test, then its coats in order.
+            for b in 0..3 {
+                let bf = float(b)
+                let mut top = top0
+                let mut bot = 9.0
+                let mut dir = 1.0
+                let mut tb = 0.65
+                let mut tp = 11.3
+                let mut v = 0.55
+                let mut vp = 0.48
+                if b == 1 {
+                    top = top1
+                    bot = top0 + 0.15
+                    dir = -1.0
+                    tb = 10.5
+                    tp = 20.8
+                    v = 0.36
+                    vp = 0.33
+                }
+                if b == 2 {
+                    top = top2
+                    bot = top1 + 0.15
+                    tb = 23.2
+                    tp = 33.1
+                    v = 0.3
+                    vp = 0.28
+                }
+                let inb = clamp(0.5 - (q.y - bot) / px, 0.0, 1.0)
+                if fd > tb && inb > 0.0 {
+                    // The band's coats on their own, then the band over what is below.
+                    let wv = q.y - top
+                    let s1 = self.stroke(q.x, q.y, wv, fd, tb, v, dir, bf * 4.0 + 1.0, px) * clamp(0.5 - (top - q.y) / px, 0.0, 1.0)
+                    let s2 = self.stroke(q.x, q.y, wv, fd, tb + 6.0, v, dir, bf * 4.0 + 2.0, px) * clamp(0.5 - (top + rb - q.y) / px, 0.0, 1.0)
+                    let s3 = self.stroke(q.x, q.y, wv, fd, tp, vp, dir, bf * 4.0 + 3.0, px) * clamp(0.5 - (top + rb + rw - q.y) / px, 0.0, 1.0)
+                    let mut bc = cB * s1
+                    let mut ba = s1
+                    bc = bc * (1.0 - s2) + cW * s2
+                    ba = ba * (1.0 - s2) + s2
+                    bc = bc * (1.0 - s3) + cP * s3
+                    ba = ba * (1.0 - s3) + s3
+                    col = col * (1.0 - ba * inb) + bc * inb
+                    a = a * (1.0 - ba * inb) + ba * inb
+                }
+            }
+            // Dark strokes sweep the bands away, in the same order.
+            if fd > 38.9 {
+                for b in 0..3 {
+                    let bf = float(b)
+                    let mut top = top0 - 0.02
+                    let mut dir = 1.0
+                    let mut te = 39.0
+                    let mut ve = 0.48
+                    if b == 1 {
+                        top = top1 - 0.02
+                        dir = -1.0
+                        te = 48.5
+                        ve = 0.33
+                    }
+                    if b == 2 {
+                        top = -2.0
+                        te = 60.8
+                        ve = 0.28
+                    }
+                    if fd > te {
+                        let s4 = self.stroke(q.x, q.y, q.y - top, fd, te, ve, dir, bf * 4.0 + 4.0, px) * clamp(0.5 - (top - q.y) / px, 0.0, 1.0)
+                        col = col * (1.0 - s4)
+                        a = a * (1.0 - s4)
+                    }
+                }
+            }
+            a = a * clip
+            // Exact ends; the swap happens under the full cover.
+            let live = step(0.0015, t) * (1.0 - step(0.9985, t))
+            let bm = max(step(ts, t), step(0.9985, t))
+            let c = self.deck_a(uv).xyz.mix(self.deck_b(uv).xyz, bm)
+            return vec4(c * (1.0 - a * live) + col * clip * live, 1.0)
+        }
+    }
+}

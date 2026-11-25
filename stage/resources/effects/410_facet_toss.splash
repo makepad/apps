@@ -1,0 +1,25 @@
+// FACET TOSS — the console's TEXT field as deep letter slabs seen from
+// high up through a long lens, so the extrusions read square like an
+// isometric drawing. Once a bar the slabs are thrown: each takes a new
+// random tumble about all three axes, one letter pushed forward and the
+// next pushed back, the start of each throw rippling along the word; they
+// hold the pose for a beat so the patchwork of coloured side facets shows,
+// then fold back into the word before the downbeat.
+//
+// Drawn by the kinetic kit `410_facet_toss` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "Facet Toss"
+    engine: "kinetic"
+    kit: "410_facet_toss"
+    category: "generative"
+    seed: 62
+    text_source: "input"
+    text: "LOOSE CHANGE"
+    case: "upper"
+    color_bg: #xe9e4da
+    color_a: #xff4b3e
+    color_b: #x1f8bff
+    color_c: #xffc21f
+}

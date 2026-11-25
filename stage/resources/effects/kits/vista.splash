@@ -1,0 +1,683 @@
+// VISTA: landscapes in real 3D, played by the music. One kit, five scenes
+// (`scene:`), each a lit terrain mesh lifted in the vertex stage, a sky,
+// and the scene's own light: ember particles, rain, aurora curtains,
+// lightning as HDR hairlines (makepad-render-lines).
+//
+// * range: a dusk flight down a valley whose walls ARE the music. The last
+//   five seconds of spectrum are carved into the land: frequency runs
+//   outward from the river (treble at the banks, bass on the far
+//   massifs), time runs toward you (the newest sound is carved at the
+//   horizon, glowing like fresh lava) and the flight speed is locked to
+//   the history rate, so every ridge stays where it was cut.
+// * volcano: a volcano at night across a lava field. Seven lava rivers run
+//   down the cone, one band of the spectrum each, and what glows at a
+//   height is what that band played seconds ago; embers leave the crater
+//   with the bass of the moment they were thrown; lightning forks in the
+//   plume on the kicks.
+// * storm: a supercell over a dark plain: churning clouds, rain streaks
+//   that thicken with the loudness, forked lightning on the beat that
+//   lights the clouds, the rain and the ground.
+// * aurora: a mountain lake at night; aurora curtains hang over the ridge
+//   (brightness along a curtain = the mid band, height = time, so a phrase
+//   rises up the curtain) and double in the water.
+// * ocean: open sea at golden hour; the swells' height is the bass
+//   history laid from the horizon (now) to your feet (5 s ago), mids
+//   raise foam on the crests, highs glitter the sun path.
+//
+// Vertex channels: aux = part (0 sky, 1 aurora curtain, 2 terrain, 3
+// water, 4 particle), id = element / particle id, uv = (u, v) of the part,
+// r0 / r1 = hashes; terrain vertices carry their grid (x, z) in pos.
+//
+// Keys: scene (range | volcano | storm | aurora | ocean), speed (1.0),
+// relief (1.0 height scale), particles (1500, 0..3000), bolts (2, 0..3),
+// sun (1.0). Bindings: p0 = level (the music's hold on the land: carving,
+// swell, ember throw, curtain brightness), p1 = the scene's second lever
+// (range: ember glow; volcano: flow; storm: rain; aurora: fold; ocean:
+// foam), p2 = haze. In the storm p0 is also the strike gate: the chance
+// that a beat fires a bolt (0.5 the stock gate, 0 no strikes, 1 nearly
+// every beat).
+//
+// Dials, the stock list (a document with a dials block of its own shows
+// that instead): LEVEL (p0), MOOD (p1), HAZE (p2) as bound above, then one
+// in the default fx_color (the grade), so a document that writes its own
+// grade writes its own: WARM (p4, rest 0.5) cools the picture left of
+// centre and warms it right of centre; at rest the grade passes the
+// picture through untouched.
+//
+// Instances: shape = (scene, speed, relief, sun), flow = (flash, bolt x,
+// bolt z, energy), ext = (kick, drop, bass, time of day).
+mod.draw.DrawVjFxVista = mod.draw.DrawVjFxBase{
+    alpha_blend: true
+    depth_write: false
+
+    v_world: varying(vec3f)
+    v_n: varying(vec3f)
+    // (part, a, b, c): terrain = (2, heat, age, height01); curtain = (1,
+    // level, v, u); particle = (4, life, u, v)
+    v_attr: varying(vec4f)
+
+    // ---- vertex-stage helpers ---------------------------------------------
+    hash2: fn(p: vec2) -> float {
+        return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453)
+    }
+    vnoise: fn(p: vec2) -> float {
+        let i = floor(p)
+        let f = fract(p)
+        let u = f * f * (vec2(3.0, 3.0) - f * 2.0)
+        return mix(mix(self.hash2(i), self.hash2(i + vec2(1.0, 0.0)), u.x), mix(self.hash2(i + vec2(0.0, 1.0)), self.hash2(i + vec2(1.0, 1.0)), u.x), u.y)
+    }
+    fbm: fn(p: vec2) -> float {
+        return self.vnoise(p) * 0.5 + self.vnoise(p * 2.03 + vec2(7.0, 3.0)) * 0.25 + self.vnoise(p * 4.07 + vec2(1.0, 17.0)) * 0.125 + self.vnoise(p * 8.1 + vec2(9.0, 5.0)) * 0.0625
+    }
+    ridged: fn(p: vec2) -> float {
+        let a = 1.0 - abs(self.vnoise(p) * 2.0 - 1.0)
+        let b = 1.0 - abs(self.vnoise(p * 2.1 + vec2(5.0, 1.0)) * 2.0 - 1.0)
+        let c = 1.0 - abs(self.vnoise(p * 4.3 + vec2(2.0, 8.0)) * 2.0 - 1.0)
+        return a * a * 0.55 + b * b * 0.3 + c * c * 0.15
+    }
+    level: fn() -> float {
+        return 0.4 + 1.2 * clamp(self.user.x, 0.0, 1.0)
+    }
+
+    // The land at world (x, z): (height, heat, age).
+    land: fn(x: float, z: float) -> vec3 {
+        let scene = self.shape.x
+        let relief = self.shape.z
+        let t = self.time_beat.x
+        if scene < 0.5 {
+            // RANGE: flown over at the history rate; the spectrum carved in.
+            let zs = z - t * 23.6 * self.shape.y
+            let age = clamp((z + 130.0) / 130.0, 0.0, 1.0)
+            let valley = smoothstep(3.0, 26.0, abs(x))
+            let base = self.ridged(vec2(x, zs) * 0.035) * 16.0 * valley + self.fbm(vec2(x, zs) * 0.1) * 2.0
+            let f = clamp(abs(x) / 60.0, 0.0, 1.0)
+            let carve = self.audio_fft(f, age) * 14.0 * self.level() * valley
+            let heat = carve * (1.0 - age) * (1.0 - age)
+            return vec3((base + carve) * relief, heat, age)
+        }
+        if scene < 1.5 {
+            // VOLCANO: a cone with a crater on a cooling lava field.
+            let d = vec2(x, z + 62.0)
+            let r = length(d)
+            let cone = max(30.0 - r * 0.95, 0.0) + self.fbm(d * 0.15) * 3.0 * smoothstep(34.0, 10.0, r)
+            let crater = smoothstep(7.0, 0.0, r) * 6.0
+            let field = self.fbm(vec2(x, z) * 0.08) * 1.8
+            // Lava rivers: seven down the camera side, band k each; the
+            // glow at a radius is the band some seconds ago.
+            let ang = atan2(d.x, d.y)
+            let k = clamp(floor((ang + 1.2) / 2.4 * 7.0), 0.0, 6.0)
+            let centre = (k + 0.5) / 7.0 * 2.4 - 1.2
+            let meander = sin(r * 0.35 + k * 2.0) * 0.06
+            let river = exp(0.0 - pow((ang - centre - meander) * r * 0.9, 2.0)) * step(7.0, r) * smoothstep(34.0, 20.0, r)
+            let age = clamp((r - 7.0) / 26.0, 0.0, 1.0) * (0.9 - 0.6 * clamp(self.user.y, 0.0, 1.0))
+            let band = self.audio_fft(0.03 + k / 7.0 * 0.8, age)
+            let heat = river * (0.25 + band * 2.5 * self.level())
+            return vec3((cone - crater - river * 0.4) * relief + field, heat, age)
+        }
+        if scene < 2.5 {
+            // STORM: a dark plain rising to low hills at the horizon.
+            let hills = self.fbm(vec2(x, z) * 0.02) * 14.0 * smoothstep(-40.0, -120.0, z)
+            return vec3((self.fbm(vec2(x, z) * 0.12) * 1.5 + hills) * relief, 0.0, 0.0)
+        }
+        if scene < 3.5 {
+            // AURORA: the lake shore and the ridge behind it.
+            let ridge = self.ridged(vec2(x * 0.03, z * 0.02 + 3.0)) * 34.0 * smoothstep(-45.0, -85.0, z)
+            let shore = self.fbm(vec2(x, z) * 0.1) * 2.0 * smoothstep(-30.0, -45.0, z)
+            return vec3((ridge + shore) * relief - 0.6 * smoothstep(-40.0, -20.0, z), 0.0, 0.0)
+        }
+        // OCEAN: swells whose height is the bass history, now at the
+        // horizon, 5 s ago at your feet.
+        let age = clamp((z + 130.0) / 136.0, 0.0, 1.0)
+        let bass = self.audio_fft(0.04, 1.0 - age)
+        let amp = (0.25 + bass * 2.2 * self.level()) * relief
+        let w1 = sin(z * 0.18 + x * 0.05 + t * 1.1) * 1.0
+        let w2 = sin(z * 0.31 - x * 0.12 + t * 1.7) * 0.5
+        let w3 = sin(z * 0.53 + x * 0.21 + t * 2.3) * 0.25
+        let w4 = self.fbm(vec2(x * 0.3, z * 0.3 + t * 0.8)) * 0.5
+        return vec3((w1 + w2 + w3 + w4) * amp, 0.0, 1.0 - age)
+    }
+
+    vertex: fn() {
+        let part = self.geom.geom_pad
+        let scene = self.shape.x
+        let t = self.time_beat.x
+        let mut pos = self.geom.geom_pos
+        let mut n = self.geom.geom_normal
+        let mut attr = vec4(part, 0.0, 0.0, 0.0)
+        if part > 1.5 && part < 2.5 {
+            let x = pos.x
+            let z = pos.z
+            let h = self.land(x, z)
+            let e = 0.6
+            let hx = self.land(x + e, z).x
+            let hz = self.land(x, z + e).x
+            n = normalize(vec3(h.x - hx, e, h.x - hz))
+            pos = vec3(x, h.x, z)
+            attr = vec4(part, h.y, h.z, h.x / max(30.0 * self.shape.z, 1.0))
+        }
+        if part > 0.5 && part < 1.5 {
+            // AURORA CURTAIN: a sheet folding in the wind; its brightness
+            // is the mid band (position along it), height is time.
+            let u = self.geom.geom_uv.x
+            let v = self.geom.geom_uv.y
+            let fold = 0.4 + 1.2 * clamp(self.user.y, 0.0, 1.0)
+            let cid = self.geom.geom_id
+            let sway = sin(u * 9.0 + t * 0.35 + cid * 1.7) * 3.0 * fold + sin(u * 23.0 - t * 0.6 + cid) * 0.8 * fold
+            pos = pos + vec3(0.0, 0.0, sway)
+            let f = 0.25 + abs(u - 0.5) * 0.9
+            let lv = self.audio_fft(f, v * 0.6) * self.level()
+            let wave = exp(0.0 - pow(fract(u * 2.0 - t * 0.5 + cid * 0.3) - 0.5, 2.0) * 40.0) * self.ext.x
+            attr = vec4(part, 0.08 + lv * 1.6 + wave * 0.8, v, u)
+        }
+        if part > 3.5 {
+            // A PARTICLE: a closed form of (id, hashes, time) per scene,
+            // drawn as a streak along its motion.
+            let pid = self.geom.geom_id
+            let r0 = self.geom.geom_tail_pad_0
+            let r1 = self.geom.geom_tail_pad_1
+            let corner = self.geom.geom_uv - vec2(0.5, 0.5)
+            let mut p = vec3(0.0, 0.0, 0.0)
+            let mut vel = vec3(0.0, -1.0, 0.0)
+            let mut size = 0.05
+            let mut life = 0.0
+            if scene < 1.5 {
+                // EMBERS thrown from the crater with the bass of the moment
+                // they left it.
+                let span = 2.2
+                let tt = fract(t / span + r0) * span
+                let bass = self.audio_fft(0.05, clamp(tt / 5.5, 0.0, 1.0))
+                let a = r1 * 6.2831853
+                let up = 10.0 + 18.0 * bass * self.level()
+                let v0 = vec3(cos(a) * (2.0 + 5.0 * r0), up, sin(a) * (2.0 + 5.0 * r0))
+                let g = 9.0
+                p = vec3(0.0, 28.0 * self.shape.z - 3.0, -62.0) + v0 * tt - vec3(0.0, 0.5 * g * tt * tt, 0.0)
+                vel = v0 - vec3(0.0, g * tt, 0.0)
+                size = 0.12
+                life = tt / span
+            } else {
+                // RAIN in a box round the camera, thicker with the level.
+                let fall = 30.0
+                let y = 32.0 - fract(t * fall / 32.0 + r0) * 32.0
+                p = vec3((r1 - 0.5) * 70.0 + sin(t * 0.2) * 2.0, y, 4.0 - fract(r0 * 7.13 + r1 * 3.1) * 70.0)
+                vel = vec3(2.0, 0.0 - fall, 0.0)
+                size = 0.03
+                life = 0.5
+            }
+            // Beyond the rain's level these drops are not falling.
+            let keep = if scene > 1.5 { step(pid / max(self.ext.w, 1.0), 0.25 + 0.75 * clamp(self.user.y + self.sig.z * 0.4, 0.0, 1.0)) } else { 1.0 }
+            let world_c = self.draw_list.view_transform * vec4(p.x, p.y, p.z, 1.0)
+            let vc = self.draw_pass.camera_view * world_c
+            let tip = self.draw_pass.camera_view * (world_c + vec4(vel.x, vel.y, vel.z, 0.0) * 0.03)
+            let sd = tip.xy - vc.xy
+            let sl = max(length(sd), 0.0001)
+            let ax = sd / sl
+            let ay = vec2(0.0 - ax.y, ax.x)
+            let off = (ax * (corner.x * 2.0 * (size + sl)) + ay * (corner.y * 2.0 * size)) * keep
+            self.v_world = world_c.xyz
+            self.v_n = vec3(0.0, 0.0, 1.0)
+            self.v_attr = vec4(part, life, self.geom.geom_uv.x, self.geom.geom_uv.y)
+            self.vertex_pos = self.draw_pass.camera_projection * vec4(vc.x + off.x, vc.y + off.y, vc.z, vc.w)
+            return self.vertex_pos
+        }
+        if part < 0.5 {
+            // The sky: a quad at the far plane, following the camera.
+            self.v_world = pos
+            self.v_n = n
+            self.v_attr = vec4(0.0, self.geom.geom_uv.x, self.geom.geom_uv.y, 0.0)
+            self.vertex_pos = vec4(pos.x, pos.y, 0.9999, 1.0)
+            return self.vertex_pos
+        }
+        let world = self.draw_list.view_transform * vec4(pos.x, pos.y, pos.z, 1.0)
+        self.v_world = world.xyz
+        self.v_n = n
+        self.v_attr = attr
+        self.vertex_pos = self.draw_pass.camera_projection * (self.draw_pass.camera_view * world)
+        return self.vertex_pos
+    }
+
+    // ---- pixel-stage helpers ----------------------------------------------
+    hash_p: fn(p: vec2) -> float {
+        return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453)
+    }
+    noise_p: fn(p: vec2) -> float {
+        let i = floor(p)
+        let f = fract(p)
+        let u = f * f * (vec2(3.0, 3.0) - f * 2.0)
+        return mix(mix(self.hash_p(i), self.hash_p(i + vec2(1.0, 0.0)), u.x), mix(self.hash_p(i + vec2(0.0, 1.0)), self.hash_p(i + vec2(1.0, 1.0)), u.x), u.y)
+    }
+    fbm_p: fn(p: vec2) -> float {
+        return self.noise_p(p) * 0.5 + self.noise_p(p * 2.03 + vec2(7.0, 3.0)) * 0.25 + self.noise_p(p * 4.07 + vec2(1.0, 17.0)) * 0.125 + self.noise_p(p * 8.1 + vec2(9.0, 5.0)) * 0.0625
+    }
+
+    sun_dir: fn() -> vec3 {
+        let scene = self.shape.x
+        if scene < 0.5 {
+            return normalize(vec3(0.35, 0.12, -1.0))
+        }
+        if scene > 3.5 {
+            return normalize(vec3(sin(self.time_beat.x * 0.02) * 0.4, 0.08, -1.0))
+        }
+        return normalize(vec3(0.2, 0.6, -0.5))
+    }
+
+    // The sky seen along `rd`.
+    sky: fn(rd: vec3) -> vec3 {
+        let scene = self.shape.x
+        let t = self.time_beat.x
+        let up = clamp(rd.y, 0.0, 1.0)
+        let sd = self.sun_dir()
+        let sund = clamp(dot(rd, sd), 0.0, 1.0)
+        let sunk = self.shape.w
+        if scene < 0.5 || scene > 3.5 {
+            // DUSK / GOLDEN HOUR: warm horizon, blue overhead, an HDR sun
+            // with a wide scatter, a few lit clouds.
+            let mut c = self.col_bg.xyz.mix(self.col_b.xyz, pow(up, 0.6))
+            c = c + self.col_c.xyz * (pow(sund, 900.0) * 6.0 + pow(sund, 12.0) * 0.5) * sunk
+            let cl = self.fbm_p(vec2(rd.x / max(rd.y, 0.04), 1.0 / max(rd.y, 0.04)) * 0.6 + vec2(t * 0.01, 0.0))
+            let clouds = smoothstep(0.55, 0.8, cl) * smoothstep(0.02, 0.1, rd.y)
+            c = c.mix(self.col_c.xyz * 0.6 + self.col_bg.xyz * 0.6, clouds * 0.6)
+            return c
+        }
+        if scene < 1.5 {
+            // VOLCANIC NIGHT: a red glow low where the crater lights the
+            // plume, stars above.
+            let glow = exp(0.0 - abs(rd.x) * 4.0) * exp(0.0 - up * 3.0)
+            let plume = self.fbm_p(vec2(rd.x * 4.0, rd.y * 3.0 - t * 0.05)) * smoothstep(0.05, 0.4, rd.y) * exp(0.0 - abs(rd.x) * 3.0)
+            let mut c = self.col_bg.xyz + self.col_a.xyz * (glow * 0.35 + plume * 0.5 * (0.4 + self.ext.z))
+            c = c + vec3(0.9, 0.95, 1.0) * self.flow.x * plume * 2.0
+            let st = step(0.997, self.hash_p(floor(rd.xy * 500.0)))
+            return c + vec3(st, st, st) * up * 0.8
+        }
+        if scene < 2.5 {
+            // STORM: a churning cloud deck lit by the flash.
+            let q = vec2(rd.x / max(rd.y, 0.03), 1.0 / max(rd.y, 0.03)) * 0.25
+            let churn = 0.2 + 0.8 * clamp(self.user.z, 0.0, 1.0)
+            let cl = self.fbm_p(q + vec2(t * 0.02, t * 0.01 * churn)) * 0.7 + self.fbm_p(q * 2.7 - vec2(t * 0.03 * churn, 0.0)) * 0.3
+            let mut c = self.col_bg.xyz.mix(self.col_a.xyz, cl * 0.9)
+            let fx = exp(0.0 - pow((rd.x - self.flow.y * 0.01) * 3.0, 2.0))
+            c = c + self.col_c.xyz * self.flow.x * cl * (0.6 + 1.6 * fx)
+            return c
+        }
+        // AURORA NIGHT: stars and a faint green veil.
+        let st = step(0.996, self.hash_p(floor(rd.xy * 600.0)))
+        let tw = 0.6 + 0.4 * sin(t * 4.0 + self.hash_p(floor(rd.xy * 600.0) + vec2(3.0, 1.0)) * 40.0)
+        let veil = exp(0.0 - abs(rd.y - 0.25) * 6.0) * 0.08
+        return self.col_bg.xyz * (1.0 + up) + self.col_a.xyz * veil + vec3(st, st, st) * tw * up * 1.2
+    }
+
+    // THE DOCUMENT'S GRADE: every pixel the kit draws passes through here
+    // (c premultiplied; alpha 0 = additive light), with its part (see the
+    // vertex channels above). A document's `shader:` block rewrites it.
+    fx_color: fn(c: vec4, part: float) -> vec4 {
+        // WARM (p4, 0.5 at rest): red up and blue down right of centre,
+        // the other way left of it; both factors are exactly 1 at rest.
+        return vec4(c.xyz * vec3(0.75 + 0.5 * self.user_b.x, 1.0, 1.25 - 0.5 * self.user_b.x), c.w)
+    }
+
+    pixel: fn() {
+        return self.fx_color(self.scene_pixel(), self.v_attr.x)
+    }
+
+    scene_pixel: fn() -> vec4 {
+        let part = self.v_attr.x
+        let scene = self.shape.x
+        let haze = 0.3 + 1.2 * clamp(self.user.z, 0.0, 1.0)
+        if part < 0.5 {
+            // THE SKY: the view ray through this pixel.
+            // The view ray from the camera the frame kernel flies (ext2 =
+            // forward, tan(fov / 2)).
+            let ndc = vec2(self.v_attr.y * 2.0 - 1.0, 1.0 - self.v_attr.z * 2.0)
+            let fwd = normalize(self.ext2.xyz)
+            let right = normalize(cross(fwd, vec3(0.0, 1.0, 0.0)))
+            let upv = cross(right, fwd)
+            let rd = normalize(fwd + right * (ndc.x * self.ext2.w * self.rm.x) + upv * (ndc.y * self.ext2.w))
+            return vec4(self.sky(rd) * self.fog.y, 1.0)
+        }
+        let cam = self.draw_pass.camera_inv * vec4(0.0, 0.0, 0.0, 1.0)
+        let cp = cam.xyz / max(cam.w, 0.0001)
+        let vv = self.v_world - cp
+        let dist = length(vv)
+        let rd = vv / max(dist, 0.0001)
+        if part > 3.5 {
+            // A particle: a soft streak; embers burn hot and cool, rain is
+            // a faint glint lit by the flash.
+            let q = (vec2(self.v_attr.z, self.v_attr.w) - vec2(0.5, 0.5)) * 2.0
+            let a = exp(0.0 - q.y * q.y * 5.0) * smoothstep(1.0, 0.4, abs(q.x))
+            if a < 0.02 {
+                discard()
+            }
+            if scene < 1.5 {
+                let life = self.v_attr.y
+                let c = self.col_c.xyz.mix(self.col_a.xyz, life) * (3.0 * (1.0 - life) + 0.3)
+                return vec4(c * a * self.fog.y, 0.0)
+            }
+            let c = self.col_c.xyz * (0.10 + 1.5 * self.flow.x)
+            return vec4(c * a * self.fog.y, 0.0)
+        }
+        if part < 1.5 {
+            // AN AURORA CURTAIN: additive light, green at the hem to violet
+            // at the top, fine vertical rays, soft at both edges.
+            let v = self.v_attr.z
+            let u = self.v_attr.w
+            let rays = 0.6 + 0.4 * sin(u * 400.0 + self.time_beat.x * 2.0) * sin(u * 157.0)
+            let hem = smoothstep(0.0, 0.08, v) * smoothstep(1.0, 0.4, v)
+            let c = self.col_a.xyz.mix(self.col_b.xyz, smoothstep(0.2, 0.9, v))
+            let i = self.v_attr.y * hem * rays * (1.0 + 2.0 * exp(0.0 - v * 12.0))
+            return vec4(c * i * 1.4 * self.fog.y, 0.0)
+        }
+        let n = normalize(self.v_n)
+        let sd = self.sun_dir()
+        let fogc = self.sky(vec3(rd.x, max(rd.y, 0.02), rd.z))
+        let fogf = 1.0 - exp(0.0 - dist * 0.007 * haze)
+        if part > 2.5 {
+            // THE LAKE: a still mirror of the sky and the curtains' light,
+            // broken by a slow ripple.
+            let rip = vec3(sin(self.v_world.x * 0.9 + self.time_beat.x) * 0.02, 0.0, sin(self.v_world.z * 1.3 - self.time_beat.x * 0.7) * 0.02)
+            let rr = vec3(rd.x, abs(rd.y), rd.z) + rip
+            let fres = 0.25 + 0.75 * pow(1.0 - clamp(abs(rd.y), 0.0, 1.0), 5.0)
+            // The curtains doubled: their glow mirrored as a band just
+            // under the far shore, streaked by the ripple.
+            let streak = 0.6 + 0.4 * sin(self.v_world.x * 0.7 + self.time_beat.x * 0.5)
+            let aur = self.col_a.xyz.mix(self.col_b.xyz, smoothstep(0.08, 0.3, rr.y)) * exp(0.0 - rr.y * 9.0) * 0.9 * self.level_p() * streak
+            let c = (self.sky(rr) * 0.7 + aur) * fres
+            return vec4(c.mix(fogc, fogf * 0.3) * self.fog.y, 1.0)
+        }
+        // THE LAND.
+        let heat = self.v_attr.y
+        let h01 = self.v_attr.w
+        let dif = clamp(dot(n, sd), 0.0, 1.0)
+        let amb = 0.25 + 0.25 * n.y
+        let mut rgb = vec3(0.0, 0.0, 0.0)
+        if scene < 0.5 {
+            // Dusk rock, sunlit faces warm, shadowed faces blue, snow high
+            // and flat; the fresh carve glowing at the horizon.
+            let rock = self.col_a.xyz.mix(self.col_bg.xyz * 0.6, clamp(h01 * 1.4, 0.0, 1.0))
+            let snow = smoothstep(0.55, 0.8, h01) * smoothstep(0.6, 0.9, n.y)
+            let base = rock.mix(vec3(0.95, 0.9, 0.9), snow)
+            rgb = base * (self.col_bg.xyz * dif * 1.4 + self.col_b.xyz * amb * 0.5)
+            let ember = 0.4 + 1.6 * clamp(self.user.y, 0.0, 1.0)
+            rgb = rgb + self.col_c.xyz * heat * ember * 0.35
+            let river = smoothstep(3.0, 0.5, abs(self.v_world.x)) * smoothstep(0.1, 0.0, h01)
+            rgb = rgb.mix(self.sky(vec3(rd.x, abs(rd.y), rd.z)) * 0.8, river * 0.8)
+        } else { if scene < 1.5 {
+            // Basalt lit by the lava and the crater; the rivers glow HDR.
+            let rock = vec3(0.05, 0.04, 0.045)
+            let glow = self.col_a.xyz.mix(self.col_c.xyz, clamp(heat - 0.8, 0.0, 1.0))
+            let crater = exp(0.0 - length(self.v_world.xz - vec2(0.0, -62.0)) * 0.08) * (0.4 + self.ext.z)
+            rgb = rock * (0.3 + dif * 0.6) + self.col_a.xyz * crater * 0.4 * n.y + glow * heat * 2.2
+            let crust = smoothstep(0.55, 0.75, self.fbm_p(self.v_world.xz * 0.6))
+            rgb = rgb + self.col_a.xyz * crust * 0.06 * smoothstep(0.1, 0.0, h01)
+            rgb = rgb + vec3(0.8, 0.85, 1.0) * self.flow.x * 0.25 * n.y
+        } else { if scene < 2.5 {
+            // The plain under the storm: dark, wet, lit by the flash.
+            let wet = pow(1.0 - clamp(abs(rd.y), 0.0, 1.0), 3.0)
+            rgb = self.col_bg.xyz * (0.6 + 0.6 * n.y) + self.col_a.xyz * wet * 0.2 + self.col_c.xyz * self.flow.x * (0.25 * n.y + wet * 0.8)
+        } else { if scene < 3.5 {
+            // Night ridges: snow on the high flats, the aurora's green on
+            // the slopes that face it.
+            let snow = smoothstep(0.3, 0.6, h01) * smoothstep(0.5, 0.85, n.y)
+            let base = vec3(0.02, 0.025, 0.035).mix(vec3(0.5, 0.55, 0.6), snow)
+            let aur = self.col_a.xyz * clamp(dot(n, normalize(vec3(0.0, 0.5, 1.0))), 0.0, 1.0) * 0.25 * self.level_p()
+            rgb = base * (0.25 + 0.3 * n.y) + aur
+        } else {
+            // THE SEA: a deep body, the sky by Fresnel, the sun's glitter
+            // path, foam on the steep crests.
+            let fres = 0.04 + 0.96 * pow(1.0 - clamp(dot(n, 0.0 - rd), 0.0, 1.0), 5.0)
+            let rr = rd - n * (2.0 * dot(rd, n))
+            let refl = self.sky(vec3(rr.x, abs(rr.y), rr.z))
+            let deep = self.col_a.xyz * (0.25 + 0.5 * dif)
+            let glit = pow(clamp(dot(rr, sd), 0.0, 1.0), 400.0) * (4.0 + 6.0 * self.ext.z) * self.shape.w
+            let foam = smoothstep(0.8, 0.95, 1.0 - n.y + h01 * 0.3) * (0.2 + 1.0 * clamp(self.user.y, 0.0, 1.0))
+            rgb = deep.mix(refl, fres) + self.col_c.xyz * glit + vec3(0.9, 0.95, 1.0) * foam * 0.6
+        } } } }
+        return vec4(rgb.mix(fogc, fogf) * self.fog.y, 1.0)
+    }
+
+    level_p: fn() -> float {
+        return 0.4 + 1.2 * clamp(self.user.x, 0.0, 1.0)
+    }
+}
+
+{
+    engine: "vista"
+    aliases: ["landscape"]
+    shader: "DrawVjFxVista"
+    dials: [
+        "LEVEL", "MOOD", "HAZE",
+        {name: "WARM", bind: "p4", default: 0.5}
+    ]
+    enums: {scene: {range: 0 volcano: 1 storm: 2 aurora: 3 ocean: 4}}
+    post: [
+        mod.vjpost_types.Glow{strength: 0.5 threshold: 1.0 radius: 0.7}
+        mod.vjpost_types.Halation{strength: 0.3 threshold: 0.95}
+        mod.vjpost_types.Vignette{amount: 0.35}
+        mod.vjpost_types.Grain{amount: 0.03}
+    ]
+    // Elements in paint order (the painter's algorithm: no depth writes):
+    // the sky, 5 aurora curtains, 120 terrain bands far to near, the lake,
+    // 94 particle chunks of 32.
+    mesh: Kernel{
+        count: 221
+        topology: @indexed
+        scene: param(0, 0, 4)
+        particles: param(1500, 0, 3000)
+        v: emit_buffer(12, 194)
+        ix: emit_buffer(1, 576)
+        element: fn(i) {
+            if i == 0 {
+                // The sky: a clip-space quad (uv = screen).
+                emit(v, vec3(-1.0, -1.0, 0.0), 0.0, vec3(0.0, 0.0, 1.0), 0.0, vec2(0.0, 1.0), 0.0, 0.0)
+                emit(v, vec3(1.0, -1.0, 0.0), 0.0, vec3(0.0, 0.0, 1.0), 0.0, vec2(1.0, 1.0), 0.0, 0.0)
+                emit(v, vec3(1.0, 1.0, 0.0), 0.0, vec3(0.0, 0.0, 1.0), 0.0, vec2(1.0, 0.0), 0.0, 0.0)
+                emit(v, vec3(-1.0, 1.0, 0.0), 0.0, vec3(0.0, 0.0, 1.0), 0.0, vec2(0.0, 0.0), 0.0, 0.0)
+                emit(ix, 0.0)
+                emit(ix, 1.0)
+                emit(ix, 2.0)
+                emit(ix, 0.0)
+                emit(ix, 2.0)
+                emit(ix, 3.0)
+                return
+            }
+            if i < 6 {
+                // An aurora curtain: 48 columns x 2 rows, a sheet from
+                // y 16 to y 42 along a gentle arc over the ridge.
+                if scene < 2.5 || scene > 3.5 { return }
+                let c = i - 1
+                let z0 = -95.0 - float(c) * 9.0
+                let x0 = -90.0 + float(c) * 12.0
+                for k in 0..49 {
+                    let u = float(k) / 48.0
+                    let x = x0 + u * 150.0
+                    let z = z0 + sin(u * 3.1416 + float(c)) * 14.0
+                    emit(v, vec3(x, 16.0 + float(c) * 2.0, z), float(c), vec3(0.0, 0.0, 1.0), 1.0, vec2(u, 0.0), 0.0, 0.0)
+                    emit(v, vec3(x, 42.0 + float(c) * 3.0, z), float(c), vec3(0.0, 0.0, 1.0), 1.0, vec2(u, 1.0), 0.0, 0.0)
+                }
+                for k in 0..48 {
+                    let a = float(k * 2)
+                    emit(ix, a)
+                    emit(ix, a + 1.0)
+                    emit(ix, a + 3.0)
+                    emit(ix, a)
+                    emit(ix, a + 3.0)
+                    emit(ix, a + 2.0)
+                }
+                return
+            }
+            if i < 126 {
+                // A terrain band (far to near): 96 cells across, rows
+                // spaced ever closer toward the camera.
+                let j = i - 6
+                let s0 = 1.0 - float(j) / 120.0
+                let s1 = 1.0 - float(j + 1) / 120.0
+                let za = 8.0 - 140.0 * pow(s0, 1.7)
+                let zb = 8.0 - 140.0 * pow(s1, 1.7)
+                let wa = 30.0 + (8.0 - za) * 1.2
+                let wb = 30.0 + (8.0 - zb) * 1.2
+                for k in 0..97 {
+                    let u = float(k) / 96.0 - 0.5
+                    emit(v, vec3(u * wa * 2.0, 0.0, za), float(j), vec3(0.0, 1.0, 0.0), 2.0, vec2(u + 0.5, s0), 0.0, 0.0)
+                    emit(v, vec3(u * wb * 2.0, 0.0, zb), float(j), vec3(0.0, 1.0, 0.0), 2.0, vec2(u + 0.5, s1), 0.0, 0.0)
+                }
+                for k in 0..96 {
+                    let a = float(k * 2)
+                    emit(ix, a)
+                    emit(ix, a + 1.0)
+                    emit(ix, a + 3.0)
+                    emit(ix, a)
+                    emit(ix, a + 3.0)
+                    emit(ix, a + 2.0)
+                }
+                return
+            }
+            if i == 126 {
+                // The lake (aurora): a mirror from the shore to the camera.
+                if scene < 2.5 || scene > 3.5 { return }
+                let y = 0.02
+                emit(v, vec3(-300.0, y, -60.0), 0.0, vec3(0.0, 1.0, 0.0), 3.0, vec2(0.0, 0.0), 0.0, 0.0)
+                emit(v, vec3(300.0, y, -60.0), 0.0, vec3(0.0, 1.0, 0.0), 3.0, vec2(1.0, 0.0), 0.0, 0.0)
+                emit(v, vec3(300.0, y, 10.0), 0.0, vec3(0.0, 1.0, 0.0), 3.0, vec2(1.0, 1.0), 0.0, 0.0)
+                emit(v, vec3(-300.0, y, 10.0), 0.0, vec3(0.0, 1.0, 0.0), 3.0, vec2(0.0, 1.0), 0.0, 0.0)
+                emit(ix, 0.0)
+                emit(ix, 1.0)
+                emit(ix, 2.0)
+                emit(ix, 0.0)
+                emit(ix, 2.0)
+                emit(ix, 3.0)
+                return
+            }
+            // Particles (volcano embers, storm rain): 32 quads a chunk.
+            if scene < 0.5 || scene > 2.5 { return }
+            let c = i - 127
+            for q in 0..32 {
+                let pid = c * 32 + q
+                if float(pid) < particles {
+                    let r0 = rand01(seed, pid, 1)
+                    let r1 = rand01(seed, pid, 2)
+                    for k in 0..4 {
+                        emit(v, vec3(0.0, 0.0, 0.0), float(pid), vec3(0.0, 1.0, 0.0), 4.0, vj.corner_uv(k), r0, r1)
+                    }
+                    let a = float(q * 4)
+                    emit(ix, a)
+                    emit(ix, a + 1.0)
+                    emit(ix, a + 2.0)
+                    emit(ix, a)
+                    emit(ix, a + 2.0)
+                    emit(ix, a + 3.0)
+                }
+            }
+        }
+    }
+    // Lightning: forked bolts as HDR hairlines, every frame. A bolt is born
+    // on a beat whose hash passes the strike gate (the drop and the energy
+    // widen it) and decays over that beat, flickering.
+    lines: Kernel{
+        count: 3
+        scene: param(0, 0, 4)
+        bolts: param(2, 0, 3)
+        beat: param(0)
+        energyn: param(0)
+        drop: param(0)
+        kick: param(0)
+        relief: param(1, 0.2, 3)
+        p0: param(0)
+        seg: emit_buffer(12, 48)
+        element: fn(i) {
+            if scene < 0.5 || scene > 2.5 || float(i) >= bolts { return }
+            let bn = floor(beat)
+            let ph = beat - bn
+            // The storm's gate follows p0 (the stock gate at 0.5).
+            let gate = if scene < 1.5 { 0.35 + 0.5 * kick } else { 0.25 + 0.5 * energyn + 0.4 * drop + (p0 - 0.5) * 1.2 }
+            if rand01(seed, int(bn) * 7 + i, 1) > gate { return }
+            let fl = exp(0.0 - ph * 4.0) * (0.55 + 0.45 * step(0.5, fract(ph * 9.0 + rand01(seed, int(bn), 4))))
+            if fl < 0.02 { return }
+            let s = int(bn) * 13 + i * 5
+            let volcano = scene < 1.5
+            let start = if volcano { vec3(rand11(seed, s, 2) * 6.0, 28.0 * relief + 10.0, -62.0) } else { vec3(rand11(seed, s, 2) * 35.0, 34.0, -35.0 - rand01(seed, s, 3) * 40.0) }
+            let fall = if volcano { 1.2 } else { 1.45 }
+            let col = vec4(3.2 * fl, 3.4 * fl, 4.2 * fl, 1.0)
+            let p = start
+            let dir = vec3(0.0, -1.0, 0.0)
+            for k in 0..24 {
+                let jit = vec3(rand11(seed, s * 31 + k, 5), -0.2, rand11(seed, s * 31 + k, 6) * 0.5) * 1.1
+                let q = p + (dir + jit) * fall
+                emit(seg, p, q, 2.2 - float(k) * 0.05, col, 0.0)
+                // A fork every few steps: a short dimmer branch.
+                if k % 6 == 3 {
+                    let b = p
+                    let bd = vec3(rand11(seed, s * 17 + k, 7), -0.6, rand11(seed, s * 17 + k, 8) * 0.5)
+                    for m in 0..4 {
+                        let bj = vec3(rand11(seed, s * 53 + k * 7 + m, 9), -0.3, 0.0) * 0.7
+                        let bq = b + (bd + bj) * 1.0
+                        emit(seg, b, bq, 1.1, col * 0.55, 0.0)
+                        b = bq
+                    }
+                }
+                p = q
+                if p.y < 0.0 { break }
+            }
+        }
+    }
+    line_style: {blend: @add width: @pixels intensity: 1}
+    frame: Kernel{
+        scene: param(0, 0, 4)
+        speed: param(1, 0, 4)
+        relief: param(1, 0.2, 3)
+        sun: param(1, 0, 4)
+        particles: param(1500, 0, 3000)
+        bolts: param(2, 0, 3)
+        beat: param(0)
+        energyn: param(0)
+        drop: param(0)
+        kick: param(0)
+        bassn: param(0)
+        p0: param(0)
+        shape: output(vec4)
+        flow: output(vec4)
+        ext: output(vec4)
+        ext2: output(vec4)
+        cam_eye: output(vec4)
+        cam_target: output(vec4)
+        element: fn(i) {
+            // The flash: the brightest live bolt this beat (as `lines`).
+            let bn = floor(beat)
+            let ph = beat - bn
+            let flash = 0.0
+            let bx = 0.0
+            if scene > 0.5 && scene < 2.5 {
+                let gate = if scene < 1.5 { 0.35 + 0.5 * kick } else { 0.25 + 0.5 * energyn + 0.4 * drop + (p0 - 0.5) * 1.2 }
+                for b in 0..3 {
+                    if float(b) < bolts && rand01(seed, int(bn) * 7 + b, 1) <= gate {
+                        let f = exp(0.0 - ph * 4.0) * (0.55 + 0.45 * step(0.5, fract(ph * 9.0 + rand01(seed, int(bn), 4))))
+                        if f > flash {
+                            flash = f
+                            bx = rand11(seed, int(bn) * 13 + b * 5, 2) * 35.0
+                        }
+                    }
+                }
+            }
+            shape[0] = vec4(scene, speed, relief, sun)
+            flow[0] = vec4(flash, bx, 0.0, particles)
+            ext[0] = vec4(kick, drop, bassn, particles)
+            let t = time
+            let sway = sin(t * 0.09)
+            if scene < 0.5 {
+                cam_eye[0] = vec4(sway * 2.5, 11.0 * relief, 6.0, 60.0)
+                cam_target[0] = vec4(sway * 4.0, 4.0 * relief, -60.0, 0.0)
+            } elif scene < 1.5 {
+                cam_eye[0] = vec4(sway * 3.0, 5.0, 10.0, 58.0)
+                cam_target[0] = vec4(0.0, 16.0 * relief, -62.0, 0.0)
+            } elif scene < 2.5 {
+                cam_eye[0] = vec4(sway * 2.0, 3.0, 6.0, 64.0)
+                cam_target[0] = vec4(0.0, 9.0, -60.0, 0.0)
+            } elif scene < 3.5 {
+                cam_eye[0] = vec4(sway * 2.0, 2.2, 6.0, 62.0)
+                cam_target[0] = vec4(0.0, 12.0, -60.0, 0.0)
+            } else {
+                cam_eye[0] = vec4(sway * 1.5, 3.2, 6.0, 60.0)
+                cam_target[0] = vec4(0.0, 3.0, -60.0, 0.0)
+            }
+            let fw = cam_target[0].xyz - cam_eye[0].xyz
+            ext2[0] = vec4(fw.x, fw.y, fw.z, tan(cam_eye[0].w * 0.0087266))
+        }
+    }
+}

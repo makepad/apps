@@ -1,0 +1,4 @@
+ast_rdevicelaptopclipaaaaaaaaa=../../../../../../../../local/screencap/screencap-scope-20260928-205634-p89510-w0-1790628994568945000-0.mp4
+ast_rdevicephoneclipaaaaaaaaaa=../../../../../../../../local/agent_state/edits/scratch/L6-apprun/notes2c/run.mp4
+ast_rdevicemotiondocaaaaaaaaaa=device_real.motion.splash
+ast_rphonefollowdocaaaaaaaaaaa=phone_follow.motion.splash

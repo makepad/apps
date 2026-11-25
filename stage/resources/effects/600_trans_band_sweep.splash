@@ -1,0 +1,120 @@
+// BAND SWEEP — a flat-colour band crosses the frame behind a straight or
+// arrow-shaped edge: its front covers deck A, its back uncovers deck B.
+// BAND is how long the colour stays between the two (0 = no band, a hard
+// edge wipe straight from A to B); the first third of it is a lighter
+// leading stripe (colour B of the palette), the rest the band itself
+// (colour A). ANGLE is the travel direction in eight flat steps of 45
+// degrees, clockwise on screen from 0 = left to right. POINT bends the
+// edge: mid-dial is a straight edge, to the right the middle of the edge
+// leads (an arrow head), to the left the two ends lead (a notch).
+//
+// SOFT feathers every edge of the band, from the stock's crisp cel edge
+// at 0 to a soft wash about a seventh of the frame deep at mid-throw;
+// the soft fronts start and finish just outside the frame.
+// LEAD is the light leading stripe's share of the band: none at 0, the
+// stock's third at mid-dial, two thirds at 1. HUE turns the band's two
+// colours round the colour wheel, up to half a turn at 1 (orange to
+// azure). GLASS turns the band into tinted glass, 0 flat paint to 1
+// clear: the stripe shows deck A through it and the band deck B, each in
+// its own colour.
+//
+// Pattern taught: a shape wipe with a band is ONE coverage function read
+// at three fader positions. `cover(p, u)` says how much of a pixel the
+// shape holds when it has grown to u; the band is where the front (u1)
+// has arrived and the back (u3) has not, so the three reads are weights
+// that always add up to one picture: A, stripe, band, B. Each front is
+// eased, so an auto wipe starts and lands softly while the fader's ends
+// still give exactly deck A and deck B.
+{
+    name: "Band Sweep"
+    engine: "transition"
+    color_a: #xff5a1f
+    color_b: #xfff1d6
+    dials: [
+        {name: "BAND", bind: "p0", default: 0.5},
+        {name: "ANGLE", bind: "p1", default: 0.0},
+        {name: "POINT", bind: "p2", default: 0.5},
+        {name: "SOFT", bind: "p4", default: 0.0},
+        {name: "LEAD", bind: "p5", default: 0.5},
+        {name: "HUE", bind: "p6", default: 0.0},
+        {name: "GLASS", bind: "p7", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        // The colour turned round the grey axis by a radians.
+        hue_turn: fn(c: vec3, a: float) -> vec3 {
+            let k = 0.57735027
+            let ca = cos(a)
+            let sa = sin(a)
+            let g = (c.x + c.y + c.z) * (1.0 - ca) / 3.0
+            let r = c * ca + vec3(k * (c.z - c.y), k * (c.x - c.z), k * (c.y - c.x)) * sa + vec3(g, g, g)
+            return vec3(clamp(r.x, 0.0, 1.0), clamp(r.y, 0.0, 1.0), clamp(r.z, 0.0, 1.0))
+        }
+        // A colour seen as tinted glass over a picture.
+        glass_over: fn(paint: vec3, pic: vec3) -> vec3 {
+            let l = dot(pic, vec3(0.299, 0.587, 0.114))
+            return paint * (0.3 + 1.4 * l)
+        }
+        // Coverage 0..1 of the pixel at p (frame height = 1, centre 0)
+        // when the edge has travelled u of its way; px is one pixel.
+        cover: fn(p: vec2, u: float, px: float) -> float {
+            let k = floor(self.user.y * 8.0 + 0.5)
+            let a = k * 0.78539816
+            let d = vec2(cos(a), sin(a))
+            let asp = self.aspect()
+            let along = dot(p, d)
+            let across = dot(p, vec2(0.0 - d.y, d.x))
+            // Half the frame's extent along and across the travel.
+            let ha = 0.5 * (abs(d.x) * asp + abs(d.y))
+            let hc = 0.5 * (abs(d.y) * asp + abs(d.x))
+            // POINT: -1..1, flat for 0.08 either side of the middle.
+            let s = self.user.z * 2.0 - 1.0
+            let depth = (step(0.0, s) * 2.0 - 1.0) * max(abs(s) - 0.08, 0.0) / 0.92 * hc
+            // How far ahead of the edge's ends this pixel's part of it is.
+            let lead = depth * (1.0 - abs(across) / hc)
+            // The ends start and finish outside the frame by the depth,
+            // so u = 0 covers nothing and u = 1 everything.
+            let front = mix(0.0 - ha - max(depth, 0.0), ha - min(depth, 0.0), u)
+            let slope = sqrt(1.0 + (depth / hc) * (depth / hc))
+            return clamp(0.5 - (along - front - lead) / (slope * px), 0.0, 1.0)
+        }
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            // SOFT, LEAD, HUE and GLASS: the band worked out again from
+            // terms of its own, only while one of them is off its rest and
+            // the fader is between the ends, so the stock band below stands
+            // as it is and both end frames are the stock's. The feather
+            // fades out toward the ends of the throw.
+            if (self.user_b.x + abs(self.user_b.y - 0.5) + self.user_b.z + self.user_b.w) * t * (1.0 - t) > 0.0 {
+                let sp = vec2((uv.x - 0.5) * self.aspect(), uv.y - 0.5)
+                let sfe = self.user_b.x * 0.15 * min(t * (1.0 - t) * 8.0, 1.0)
+                let spx = max(abs(dFdy(uv.y)), 0.00001) + sfe
+                let sband = self.user.x * 0.45
+                let srun = 1.0 - sband
+                let sm1 = self.cover(sp, mix(0.0 - sfe * 1.5, 1.0 + sfe * 1.5, smoothstep(0.0, 1.0, t / srun)), spx)
+                let sm2 = self.cover(sp, mix(0.0 - sfe * 1.5, 1.0 + sfe * 1.5, smoothstep(0.0, 1.0, (t - sband * self.user_b.y * 0.66) / srun)), spx)
+                let sm3 = self.cover(sp, mix(0.0 - sfe * 1.5, 1.0 + sfe * 1.5, smoothstep(0.0, 1.0, (t - sband) / srun)), spx)
+                let sa = self.deck_a(uv).xyz
+                let sb = self.deck_b(uv).xyz
+                let turn = self.user_b.z * 3.14159265
+                let scb = self.hue_turn(self.col_b.xyz, turn)
+                let sca = self.hue_turn(self.col_a.xyz, turn)
+                let sstripe = scb.mix(self.glass_over(scb, sa), self.user_b.w)
+                let sbody = sca.mix(self.glass_over(sca, sb), self.user_b.w)
+                let sc = sa * (1.0 - sm1) + sstripe * (sm1 - sm2) + sbody * (sm2 - sm3) + sb * sm3
+                return vec4(sc, 1.0)
+            }
+            let p = vec2((uv.x - 0.5) * self.aspect(), uv.y - 0.5)
+            let px = max(abs(dFdy(uv.y)), 0.00001)
+            // The band lasts `band` of the throw, its stripe the first
+            // third of that; each front gets the rest to cross the frame.
+            let band = self.user.x * 0.45
+            let run = 1.0 - band
+            let m1 = self.cover(p, smoothstep(0.0, 1.0, t / run), px)
+            let m2 = self.cover(p, smoothstep(0.0, 1.0, (t - band * 0.33) / run), px)
+            let m3 = self.cover(p, smoothstep(0.0, 1.0, (t - band) / run), px)
+            let a = self.deck_a(uv)
+            let b = self.deck_b(uv)
+            let c = a.xyz * (1.0 - m1) + self.col_b.xyz * (m1 - m2) + self.col_a.xyz * (m2 - m3) + b.xyz * m3
+            return vec4(c, 1.0)
+        }
+    }
+}

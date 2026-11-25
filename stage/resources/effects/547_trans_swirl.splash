@@ -1,0 +1,94 @@
+// Ported from https://github.com/gl-transitions/gl-transitions (transitions/Swirl.glsl) by Sergey Kosarevsky, MIT licence.
+// Original notice, kept as written: "License: MIT", "Author: Sergey Kosarevsky", "( http://www.linderdaum.com )", "ported by gre from https://gist.github.com/corporateshark/cacfedb8cca0f5ce3f7c".
+//
+// SWIRL — the frame winds up into a whirlpool round its centre (tightest
+// in the middle, four turns at the peak) while the decks crossfade, then
+// unwinds onto deck B. The original has no parameters; the dials are
+// this port's own. TURNS sets how far it winds: 0 no turn at all (a
+// plain dissolve), the resting middle the original's four turns, 1
+// eight. PINCH drains the picture into the eye of the whirlpool as it
+// winds (0 = none, the stock). LEAN shifts the dissolve: 0 deck A holds
+// until late, the resting middle is the original's even dissolve, 1
+// deck B is there early. RADIUS sets the whirlpool's size: 0 only a
+// small disc in the middle turns, the resting middle is the original's
+// (the whole frame), 1 it turns the edges harder too. All four are gone
+// at both ends of the fader.
+//
+// Port notes (the same in every gl-transitions port): GL's uv runs
+// bottom-up and ours top-down, so the hook works on a flipped y and the
+// gl_from / gl_to helpers flip it back when they sample; `progress` is
+// the fader `t`; the from/to textures are deck A and B.
+//
+// The gl-transitions licence, which this port carries with it:
+//
+//   MIT License
+//
+//   Copyright (c) 2017-present gl-transitions contributors
+//
+//   Permission is hereby granted, free of charge, to any person obtaining
+//   a copy of this software and associated documentation files (the
+//   "Software"), to deal in the Software without restriction, including
+//   without limitation the rights to use, copy, modify, merge, publish,
+//   distribute, sublicense, and/or sell copies of the Software, and to
+//   permit persons to whom the Software is furnished to do so, subject to
+//   the following conditions:
+//
+//   The above copyright notice and this permission notice shall be
+//   included in all copies or substantial portions of the Software.
+//
+//   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+//   EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+//   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+//   NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+//   LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+//   OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+//   WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+{
+    name: "Swirl"
+    engine: "transition"
+    dials: [
+        {name: "TURNS", bind: "p4", default: 0.5},
+        {name: "PINCH", bind: "p5", default: 0.0},
+        {name: "LEAN", bind: "p6", default: 0.5},
+        {name: "RADIUS", bind: "p7", default: 0.5}
+    ]
+    shader: draw.DrawVjFxDuo {
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            // TURNS, PINCH, LEAN and RADIUS: the whirl worked out again
+            // from terms of its own, only while one of them is off its rest
+            // and the fader is between the ends, so the stock whirl below
+            // stands as it is and both end frames are the stock's.
+            if (abs(self.user_b.x - 0.5) + self.user_b.y + abs(self.user_b.z - 0.5) + abs(self.user_b.w - 0.5)) * t * (1.0 - t) > 0.0 {
+                let pp = vec2(uv.x, 1.0 - uv.y)
+                let rr = mix(0.25, 1.75, self.user_b.w)
+                let mut v = pp - vec2(0.5, 0.5)
+                let dv = length(v)
+                if dv < rr {
+                    let pc = (rr - dv) / rr
+                    let am = mix(mix(1.0, 0.0, (t - 0.5) / 0.5), mix(0.0, 1.0, t / 0.5), 1.0 - step(0.5000001, t))
+                    let th = pc * pc * am * 16.0 * 3.14159 * self.user_b.x
+                    let sn = sin(th)
+                    let cs = cos(th)
+                    v = vec2(dot(v, vec2(cs, 0.0 - sn)), dot(v, vec2(sn, cs))) * (1.0 + self.user_b.y * 1.5 * am * pc * pc)
+                }
+                let rv = v + vec2(0.5, 0.5)
+                let lw = mix(t, mix(t * t * t, 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t), step(0.5, self.user_b.z)), abs(2.0 * self.user_b.z - 1.0))
+                return self.gl_from(rv).mix(self.gl_to(rv), lw)
+            }
+            let p = vec2(uv.x, 1.0 - uv.y)
+            let radius = 1.0
+            let mut q = p - vec2(0.5, 0.5)
+            let dist = length(q)
+            if dist < radius {
+                let percent = (radius - dist) / radius
+                let a = mix(mix(1.0, 0.0, (t - 0.5) / 0.5), mix(0.0, 1.0, t / 0.5), 1.0 - step(0.5000001, t))
+                let theta = percent * percent * a * 8.0 * 3.14159
+                let s = sin(theta)
+                let c = cos(theta)
+                q = vec2(dot(q, vec2(c, 0.0 - s)), dot(q, vec2(s, c)))
+            }
+            let r = q + vec2(0.5, 0.5)
+            return self.gl_from(r).mix(self.gl_to(r), t)
+        }
+    }
+}

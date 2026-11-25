@@ -1,0 +1,66 @@
+// DUAL BLEND — the frame blends against a second, shifted copy of itself:
+// MODUS sweeps the operator from darkest-wins through a plain 50/50 mix
+// to brightest-wins, OFFSET sets how far the second copy is shifted,
+// AMOUNT how much of the blended result replaces the original. ANGLE
+// turns the shift's direction up to 135 degrees either way, SCALE shrinks
+// (0) or grows (1) the copy about the centre, TINT colours the copy col_a
+// so the two read apart.
+{
+    name: "Dual Blend"
+    engine: "screen"
+    category: "transform"
+    seed: 209
+    input0: "test"
+
+    beat_pulse: 0.4
+    // PERFORMANCE DIALS — at their defaults = the stock look, exact.
+    dials: [
+        {name: "MODUS", bind: "p0", default: 0.5},
+        {name: "OFFSET", bind: "p1", default: 0.5},
+        {name: "AMOUNT", bind: "p2", default: 0.5},
+        {name: "ANGLE", bind: "p4", default: 0.5},
+        {name: "SCALE", bind: "p5", default: 0.5},
+        {name: "TINT", bind: "p6", default: 0.0}
+    ]
+
+    color_bg: #x03040a
+    color_a: #x30ffd0
+    color_b: #xff3a86
+    color_c: #xfff0d0
+
+    post: [
+        Glow{gate: 1 threshold: 0.6 strength: 0.25 radius: 0.5}
+    ]
+
+    // THE LOOK LIVES HERE: the whole frame is this function. A second
+    // sample of the SAME input, shifted by OFFSET, is combined against
+    // the first with a MODUS that sweeps continuously from min to mix to
+    // max — a single input, never a second deck.
+    // Inputs: uv, content = input0 at uv, cmix = pre-gated content
+    // strength. Signals: self.time_beat (time, beat, phase, pulse),
+    // self.sig (bar, bpm, energy, dt), self.user (p0..p3),
+    // self.col_a/b/c/bg, self.fog (density, glow, content, -).
+    shader: draw.DrawVjFxScreen {
+        fx_color: fn(uv: vec2, content: vec4, cmix: float) -> vec4 {
+            let off = (0.01 + 0.09 * clamp(self.user.y, 0.0, 1.0)) * vec2(0.7, 0.4)
+            // ANGLE and SCALE move the coordinate ahead of the stock shift;
+            // the turn is gated, so the rest is the stock shift exactly.
+            let ta = (self.user_b.x - 0.5) * 4.712389
+            let turn = (vec2(off.x * cos(ta) - off.y * sin(ta), off.x * sin(ta) + off.y * cos(ta)) - off) * step(0.0001, abs(self.user_b.x - 0.5))
+            let zoom = (uv - vec2(0.5, 0.5)) * ((0.5 - self.user_b.y) * 0.5)
+            let uv2 = clamp(uv + turn + zoom + off, vec2(0.0, 0.0), vec2(1.0, 1.0))
+            let copy2 = self.tex0.sample(uv2)
+            let a = content.xyz
+            // TINT: the copy takes col_a.
+            let b = copy2.xyz + (copy2.xyz * self.col_a.xyz * 1.3 - copy2.xyz) * self.user_b.z
+            let mn = vec3(min(a.x, b.x), min(a.y, b.y), min(a.z, b.z))
+            let mx = vec3(max(a.x, b.x), max(a.y, b.y), max(a.z, b.z))
+            let nm = a.mix(b, 0.5)
+            let t = clamp(self.user.x, 0.0, 1.0) * 2.0
+            let stage1 = mn.mix(nm, clamp(t, 0.0, 1.0))
+            let blended = stage1.mix(mx, clamp(t - 1.0, 0.0, 1.0))
+            let rgb = a.mix(blended, clamp(self.user.z, 0.0, 1.0))
+            return vec4(rgb, 1.0)
+        }
+    }
+}

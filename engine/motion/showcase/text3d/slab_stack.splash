@@ -1,0 +1,10 @@
+use mod.motion.*
+// Slab stack: three heavy lines drop in one after another, bounce and
+// flash as they land.
+Motion{
+    label: "Slab stack (3D)"
+    duration: 4.0
+    layers: [
+        Text3D{preset: @slab_stack text: "BIG\nBOLD\nMOVES" font: Font{family: "Anton"} by: @line stagger: 0.35 fit: 0.5}
+    ]
+}

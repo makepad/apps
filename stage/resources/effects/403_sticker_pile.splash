@@ -1,0 +1,26 @@
+// STICKER PILE — the words sit still in the middle while their own letters
+// pile up around them like stickers on a laptop lid: one new letter every
+// sixteenth, shot out from behind the words, skidding to a stop in its own
+// place in the heap, tilted its own way and in its own colour, the ones
+// already there nudged aside by each arrival. A few of them keep tumbling
+// in front of the words. Every hit shoves the whole heap outward and it
+// settles back; at the end of each four-bar phrase the heap is swept away
+// and a new one, in a new palette, starts to grow.
+//
+// Drawn by the kinetic kit `403_sticker_pile` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "Sticker Pile"
+    engine: "kinetic"
+    kit: "403_sticker_pile"
+    category: "generative"
+    seed: 370
+    text_source: "input"
+    text: "PILE IT ON"
+    case: "upper"
+    color_bg: #x17151f
+    color_a: #xffd23f
+    color_b: #x3bceac
+    color_c: #xee4266
+}

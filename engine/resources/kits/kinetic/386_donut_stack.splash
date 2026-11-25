@@ -1,0 +1,128 @@
+// DONUT STACK — ten rings of striped text lined up down a dark tunnel,
+// each farther one set deeper and turning faster than the one before, the
+// words scrolling round every tube, lit by coloured lamps hanging between
+// the rings: warm at the mouth, violet close in, a dim blue deep down.
+// Pattern: A PICTURE ON A SURFACE (see 354) — COPIES OF A SURFACE, POINT
+// LIGHTS IN THE LOOK. The glyphs draw the text as vj_fx's `stripes`
+// picture (two bands, on two grounds in the look); the surface is drawn
+// ten times (`copies: 10`, `self.attr.x` the ring) and `surface(uv)` is
+// vj's torus turned to face the camera, ring i set at z = -i² x pitch and
+// rolled about the view axis at a rate that rises with i. Each lamp is a
+// position, a colour and a reach, summed as Lambert terms with a squared
+// falloff.
+// Upgraded: the lamps play the music (the warm one on the kick and
+// bass, violet on the mids, deep blue on the highs), a sheen and a rim
+// on every tube, the centre no longer blown out.
+// Dials: SPIN (how fast the rings turn), DEPTH (how far apart they sit),
+// LAMPS (the lamps' strength), GIRTH (how fat each tube is, 0.5x to 1.5x),
+// FLARE (the rings narrow into the depth like a funnel, or open out like a
+// horn), SKEW (each ring turned a step further round than the one before,
+// either way), STRIPES (bands of print round each tube, 3 to 11), MURK (how
+// fast the deep rings sink into the dark, not at all to four times), BEAT
+// (how hard the beat pumps the rings and the warm lamp: 0 none, both
+// following only the kick; 1 full; a light touch by default).
+// (vj pulses are scaled by the preset's beat_pulse, 0.5 here.)
+Kinetic{
+    name: "Donut Stack"
+    text: "DONUT"  case: @upper  font: @bold
+    depth: 0.0  copies: 24
+    picture: {width: 1024 height: 256 view: 2.0}
+    grid: {u: 64 v: 32 copies: 10}
+    camera: {dist: 3.7 fov: 50}
+    colors: {bg: #x02010a a: #xffcc1a b: #x0000ff c: #x1a00ff}
+    dials: {spin_rate: 0.5 spacing: 0.5 lamps: 0.5 girth: 0.5 flare: 0.5 skew: 0.5 stripes: 0.5 murk: 0.5 beat_amt: 0.25}
+    post: [Glow{threshold: 1.0 strength: 0.3}]
+    // The stripes picture: copy j of band b (copy = 2 j + b), a whole
+    // number of copies (text + a three-space gap) across the band, caps
+    // about half its height (vj: the line box 80 % of it); odd bands
+    // staggered half a copy.
+    glyph: fn(g, o) {
+        let bh = view_h * 0.5
+        let gap = height * 1.15
+        let n0 = max(floor(view_w / ((width + gap) * 0.5 * bh / max(height, 0.001)) + 0.5), 1.0)
+        let n = if view_w / (n0 * (width + gap)) * height > 0.63 * bh { n0 + 1.0 } else { n0 }
+        let k = view_w / (n * (width + gap))
+        let per = view_w / n
+        let band = wrap(g.copy, 2.0)
+        let j = floor(g.copy * 0.5)
+        let x = 0.0 - view_w * 0.5 + (j + 0.5 - band * 0.5) * per
+        let show = if j > n - 0.5 + band { 0.0 } else { 1.0 }
+        o.pos = vec3(x + g.rest.x * k, g.rest.y * k + (0.5 - band) * bh, 0.0)
+        o.scale = vec3(k * show)
+    }
+    // The vj orbit rig: reach 1.6 (size 1.6 plus spread 0.4), fly 0.05,
+    // alt 0: looking straight down the tunnel.
+    camera_fn: fn(c) {
+        let a = time * 0.0105
+        c.eye = vec3(sin(a) * 3.68, sin(time * 0.13) * 0.128, cos(a) * 3.68)
+        c.target = vec3(0.0, 0.0, 0.0)
+        c.fov = 50.0
+    }
+    // vj's torus of size 1.6 (ring 0.55 x size, tube 0.24 x size) in XZ,
+    // turned to face the camera, pumped 4 % on the beat; ring i rolled
+    // about z by t x (0.6 i + 0.12) and set back i² x pitch.
+    surface: fn(uv: vec2) -> vec3 {
+        let s = 1.6
+        let id = self.attr.x
+        let ph = uv.x * 6.2831853
+        let ps = uv.y * 6.2831853
+        let nr = vec3(sin(ph) * cos(ps), sin(ps), cos(ph) * cos(ps))
+        let w = vec3(sin(ph) * s * 0.55, 0.0, cos(ph) * s * 0.55) + (nr * (0.5 + self.p.w)) * (s * 0.24)
+        let f = vec3(w.x, 0.0 - w.z, w.y) * (1.0 + 0.015 * self.pulse * self.beat_amt() + 0.03 * self.audio_hit.x)
+        let pitch = s * 0.22 * knob(self.p.y)
+        let a = self.time * (0.6 * id + 0.12) * knob(self.p.x) + (self.p_b.y - 0.5) * id * 1.2
+        let r0 = vec3(f.x * cos(a) - f.y * sin(a), f.x * sin(a) + f.y * cos(a), f.z - id * id * pitch)
+        // FLARE widens or narrows ring i by 0.2 i of its size, only off
+        // rest (any rewrite at rest moved the stock by a rounding).
+        let fl = 1.0 + (self.p_b.x - 0.5) * id * 0.2
+        return if self.p_b.x == 0.5 { r0 } else { vec3(r0.x * fl, r0.y * fl, r0.z) }
+    }
+    // One lamp: Lambert with a squared falloff over its reach.
+    lamp: fn(nn: vec3, p: vec3, at: vec3, reach: float) -> float {
+        let d = at - p
+        let l = length(d)
+        let a = pow(clamp(1.0 - l / reach, 0.0, 1.0), 2.0)
+        return max(dot(nn, d / max(l, 0.0001)), 0.0) * a
+    }
+    look: fn() -> vec4 {
+        if self.face < 5.5 {
+            return vec4(1.0, 1.0, 1.0, 1.0)
+        }
+        // The stripes scroll round the tube; the ring runs clockwise as the
+        // camera sees it, so u reads backwards. Two bands: text #fff1d6 on
+        // #2a1a6e (even) and #e0457b (odd).
+        let tu = fract(0.0 - self.luv.x * 4.0)
+        let tv = fract(self.luv.y * floor(3.5 + 8.0 * clamp(self.p_b.z, 0.0, 1.0)) + fract(self.time * 0.3))
+        let odd = modf(floor(tv * 2.0), 2.0)
+        let ink = self.ink(vec2(tu, (odd + fract(tv * 2.0)) * 0.5))
+        let ground = vec3(0.165, 0.102, 0.431).mix(vec3(0.878, 0.271, 0.482), odd)
+        let paint = ground.mix(vec3(1.0, 0.945, 0.839), ink)
+        let nn = self.n()
+        let vd = self.vd()
+        let p = self.wpos
+        let s = 1.6
+        let gain = knob(self.p.z)
+        // THE LAMPS PLAY THE MUSIC: the warm lamp at the mouth swells on
+        // the kick and the bass, the violet one close in follows the
+        // mids, the deep blue one the highs (each over an idle glow).
+        let e = self.audio_env
+        let g1 = 0.75 + 0.2 * clamp(e.x, 0.0, 1.0) + 0.3 * max(self.audio_hit.x, self.pulse * self.beat_amt() * 0.4)
+        let g2 = 0.85 + 0.5 * clamp(e.z, 0.0, 1.0)
+        let g3 = 0.75 + 0.35 * clamp(e.y, 0.0, 1.0)
+        let k1 = self.lamp(nn, p, vec3(0.0, 0.0, 0.0 - s * 0.9), s * 7.0) * 2.4 * g1
+        let k2 = self.lamp(nn, p, vec3(0.0, 0.0, 0.0 - s * 18.0), s * 12.0) * 1.0 * g2
+        let k3 = self.lamp(nn, p, vec3(0.0, 0.0, 0.0 - s * 0.45), s * 5.0) * 1.6 * g3
+        let t = 0.4 + 0.6 * abs(dot(nn, vd))
+        let light = (self.col_a.xyz * k1 + self.col_b.xyz * k2 + self.col_c.xyz * k3) * gain
+            + self.col_b.xyz * 0.15 + vec3(0.55, 0.52, 0.55) * (0.45 + 0.3 * t)
+        // A soft sheen from the mouth and a violet rim on every tube.
+        let sheen = pow(max(dot(nn, normalize(normalize(vec3(0.0, 0.0, 0.0 - s * 0.9) - p) + vd)), 0.0), 30.0)
+        let rim = pow(1.0 - clamp(abs(dot(nn, vd)), 0.0, 1.0), 3.0)
+        let lit0 = paint * light * 0.92 + self.col_a.xyz * sheen * 0.3 * g1 + self.col_c.xyz * rim * 0.25
+        // A soft shoulder: hot light saturates instead of clipping white.
+        let lit = lit0 / (vec3(1.0, 1.0, 1.0) + lit0 * 0.3) * 1.25
+        // Depth: the deep rings sink into the background.
+        let fade = exp(0.0 - length(self.eye() - p) * (4.0 * self.p_b.w * self.p_b.w) / (s * 14.0))
+        return vec4(self.col_bg.xyz.mix(lit, fade), 1.0)
+    }
+}

@@ -1,0 +1,39 @@
+// STRETCH BOUNCE — a word that breathes between two bodies: hairline-thin
+// extended caps standing on a row of short floor bars, and tall, heavy,
+// condensed caps. Every eight beats the letters crouch (squash down and
+// spread), then spring up one after another, left to right, into the heavy
+// condensed cut on a damped spring: they overshoot tall, dip and settle,
+// their strokes swelling as they rise, the line closing up as they narrow.
+// While they stand every beat runs a small squash-and-stretch through the
+// word, front letter first, and a lighter diagonal band sweeps across it
+// once. Before the phrase ends they stretch up taller and thinner still,
+// one after another, then let go: they drop back to the thin wide cut with
+// a soft squash on landing and rest. The letters take white, red and grey
+// in turn; each stands on its own floor bar, which is pressed down by the
+// crouch and flashes red as its letter springs. A fine grain boils in the
+// fills.
+//
+// Dials: STAGGER (the delay from letter to letter), STRETCH (how tall the
+// heavy letters stand), HEFT (the stroke weight), KICK (the beat's squash
+// in the hold), BEAT (how hard the beat drives the word, on top of KICK: 0
+// no squash on the beat and the grain boils at its own moments, off the
+// beat, as often; 1 the full beat; a light touch by default).
+//
+// Drawn by the kinetic kit `484_stretch_bounce` (engine/resources/kits/kinetic):
+// its layout, motion, look and dials live there; this document picks
+// the words and names the palette the console starts from.
+{
+    name: "Stretch Bounce"
+    engine: "kinetic"
+    kit: "484_stretch_bounce"
+    category: "generative"
+    seed: 447
+    text_source: "input"
+    text: "BOOGIE"
+    case: "upper"
+    pick_beats: 8
+    color_bg: #x000000
+    color_a: #xffffff
+    color_b: #x8c8c8c
+    color_c: #xff0000
+}

@@ -1,0 +1,92 @@
+// ENDLESS FRAME — the picture falls into itself without end: every level is
+// the whole frame again, DEPTH times smaller, nested in the one before it,
+// and the camera dives one level each cycle, so the dive never arrives.
+// TWIST joins the levels into one continuous spiral: at the centre step the
+// frames nest straight, one step to the right is the classic spiral where
+// one turn round the centre is one level in, the end step a double spiral,
+// and the steps left of centre turn the other way. DEPTH sets how much
+// smaller each level is, from one and a half times (a dense stack of
+// frames) to ten times (one big spiral). SHAPE is the window each level
+// shows through: the picture's own frame, a round porthole at the middle,
+// a five-point star at the end. The beat nudges the dive forward a little.
+// DIVE is the dive's pace in whole levels a cycle, five steps: out two and
+// out one, still at the middle step, in one at rest, in two at the end.
+// TURN turns the picture inside its frames, up to a quarter turn either
+// way. FOG darkens the depth toward the vanishing point. WANDER sends the
+// vanishing point strolling round the frame.
+//
+// The map is conformal: log-polar about the centre, the plane multiplied
+// by (1 + i b) with b = TWIST * log(DEPTH) / tau, back through exp, then
+// folded by whole levels into the window. For a whole TWIST the fold undoes
+// the branch cut exactly, so the spiral has no seam.
+{
+    name: "Endless Frame"
+    engine: "screen"
+    category: "transform"
+    // The cycle: one level of the dive, 4 seconds.
+    loop_secs: 4.0
+    input0: "test"
+
+    dials: [
+        {name: "TWIST", bind: "p0", default: 0.7},
+        {name: "DEPTH", bind: "p1", default: 0.5},
+        {name: "SHAPE", bind: "p2", default: 0.0},
+        {name: "DIVE", bind: "p4", default: 0.7},
+        {name: "TURN", bind: "p5", default: 0.5},
+        {name: "FOG", bind: "p6", default: 0.0},
+        {name: "WANDER", bind: "p7", default: 0.0}
+    ]
+
+    post: [
+        Glow{gate: 1 threshold: 0.6 strength: 0.2625 radius: 0.5}
+    ]
+
+    shader: draw.DrawVjFxScreen {
+        fx_color: fn(uv: vec2, content: vec4, cmix: float) -> vec4 {
+            // TWIST: five steps, -2 .. 2 spirals a level; the centre step
+            // nests the frames straight.
+            let n = min(floor(self.user.x * 5.0), 4.0) - 2.0
+            // DEPTH: each level 1.5 .. 10.7 times smaller, 4 at the middle.
+            let ratio = 4.0 * pow(2.6667, (self.user.y - 0.5) * 2.0)
+            let s = log(ratio)
+            // SHAPE: the frame, round by the middle, the star at the end.
+            let m1 = clamp(self.user.z * 2.0, 0.0, 1.0)
+            let m2 = clamp(self.user.z * 2.0 - 1.0, 0.0, 1.0)
+            // Frame units: half the shorter side is 1, at any aspect.
+            let aspect = self.view_size.x
+            let unit = min(aspect, 1.0)
+            let hx = aspect / unit
+            let hy = 1.0 / unit
+            // WANDER: the vanishing point strolls a slow figure, up to two
+            // thirds of the shorter half-side off the middle.
+            let roam = vec2(sin(self.time_beat.x * 0.31), cos(self.time_beat.x * 0.23)) * (self.user_b.w * 0.65)
+            let p = vec2((uv.x - 0.5) * 2.0 * hx, (0.5 - uv.y) * 2.0 * hy) - roam
+            let r = max(length(p), 0.00001)
+            let lr = log(r)
+            let la = atan2(p.y, p.x)
+            // The twist, and the dive: one level a cycle, a nudge on the beat.
+            let b = n * s / 6.2831853
+            // DIVE: five steps, -2 .. 2 levels a cycle, one in at rest.
+            let dive = min(floor(self.user_b.x * 5.0), 4.0) - 2.0
+            let dsec = self.cycle.y * dive
+            let phase = modf(dsec * 0.25 + self.time_beat.w * 0.05, 1.0)
+            let wx = lr - b * la - s * phase
+            // TURN: the picture turns in its frames, a quarter turn either way.
+            let wy = la + (self.user_b.y - 0.5) * 3.1415927 + b * lr
+            let v = vec2(cos(wy), sin(wy)) * exp(wx)
+            // The window's size at v: the frame, the circle, the star.
+            let dr = max(abs(v.x) / hx, abs(v.y) / hy)
+            let dc = length(v)
+            let star = exp(m2 * 0.5 * abs(sin(2.5 * wy)))
+            let d = max(mix(dr, dc, m1) * star, 0.00001)
+            // The fold: that many whole levels back into the window.
+            let k = ceil(log(d) / s)
+            let f = v * exp(0.0 - s * k)
+            let w = vec2(f.x / hx * 0.5 + 0.5, 0.5 - f.y / hy * 0.5)
+            let tex = self.tex0.sample(clamp(w, vec2(0.0, 0.0), vec2(1.0, 1.0)))
+            // FOG: the depth darkens toward the vanishing point.
+            let fog = clamp(1.0 + self.user_b.z * lr * 0.5, 0.0, 1.0)
+            return vec4(tex.xyz * fog, 1.0)
+        }
+    }
+}

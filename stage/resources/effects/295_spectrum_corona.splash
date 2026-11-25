@@ -1,0 +1,194 @@
+// SPECTRUM CORONA — the spectrum as a sun. 120 radial bars ring a
+// dark core (angle = frequency, mirrored so the bass crowns the top and
+// the treble meets at the bottom, length = level); every bar carries a
+// PEAK RAY, a thin hot needle held at the loudest level of the last
+// ~0.6 s and falling back at a fixed rate, exactly like the peak-hold
+// caps on a studio analyser. Inside the ring the WAVEFORM runs round as
+// a halo, and outside it the last five seconds of spectrum stream away
+// as a faint polar spectrogram, so every kick leaves a ring travelling
+// out into the dark. At the centre, a quiet clock face shows the bar:
+// four ticks, the downbeat one larger, the current beat lit.
+//
+// Pattern taught: PEAK HOLD WITHOUT STATE. The hold is a max over a
+// handful of HISTORY reads of the spectrogram ring, each discounted by
+// how long ago it was (the fall slope). No feedback buffer, no CPU.
+// And: the screen's true aspect from derivatives (dFdy/dFdx of uv), so
+// the circle stays round in any window shape, and lines are sized in
+// real pixels.
+//
+// Dials: GAIN the level the bars read, HOLD how long the peak rays hang,
+// WAKE how far the spectrogram streams out, LIGHT lifts the whole picture
+// (or dims it a touch), SIZE shrinks or grows the whole corona, BARS sets
+// how many bars ring the core (30..90 a side), SPILL sets how much of the
+// bars the glow catches.
+{
+    name: "Spectrum Corona"
+    engine: "screen"
+    category: "generative"
+    seed: 41
+
+    beat_pulse: 0.6
+    // LIGHT (p4): the scene's light gain, 0.65..1.6 (a dark picture: it
+    // dims only a little).
+    glow: "1.0 + 1.2*max(p4 - 0.5, 0.0) - 0.7*max(0.5 - p4, 0.0)"
+
+    dials: [
+        {name: "GAIN", bind: "p0", default: 0.5},
+        {name: "HOLD", bind: "p1", default: 0.5},
+        {name: "WAKE", bind: "p2", default: 0.5},
+        {name: "LIGHT", bind: "p4", default: 0.5},
+        {name: "SIZE", bind: "p5", default: 0.5},
+        {name: "BARS", bind: "p6", default: 0.5},
+        {name: "SPILL", bind: "p7", default: 0.5}
+    ]
+
+    color_bg: #x03040a
+    color_a: #x8fd8ff
+    color_b: #x3a4cff
+    color_c: #xffc070
+
+    // The graph's post after the legacy stages' glow: a film finish: the hot readings halate, the corners fall off, a whisper of grain.
+    post: [
+        Halation{strength: 0.25 threshold: 1.0}
+        Vignette{amount: 0.3}
+        Grain{amount: 0.025}
+        // SPILL (p7): the glow's threshold, 0.77 down to 0.07.
+        Glow{gate: 1 threshold: "0.42 + 0.7*(0.5 - p7)" strength: "0.25 * (0.9 + 0.9*clamp((bass-0.42)*4.0, 0.0, 1.0))" radius: 1}
+    ]
+
+    shader: draw.DrawVjFxScreen {
+        // KICK: spectral flux in the low end (level now vs ~65 ms before),
+        // held with a short decay over the last ~130 ms of history. It
+        // follows the real drum, not the tempo clock: no kick, no flash.
+        kick_hit: fn() -> float {
+            // Shared onset detector (audio_tex.rs THE HIT SIGNALS).
+            return self.audio_hit.x
+        }
+
+        // Level at folded frequency f and age, with the idle floor: a slow
+        // travelling ripple so a silent rig still shows a living corona.
+        lvl: fn(f: float, age: float) -> float {
+            let idle = 0.05 + 0.035 * sin(f * 17.0 - self.time_beat.x * 0.9 + age * 30.0)
+            let tilt = 0.75 + 0.55 * f
+            return max((self.audio_fft(f, age) * tilt - 0.22) * 1.45, idle)
+        }
+
+        fx_color: fn(uv: vec2, content: vec4, cmix: float) -> vec4 {
+            let px = abs(dFdx(uv.x))
+            let aspect = abs(dFdy(uv.y)) / max(px, 0.000001)
+            // SIZE (p5): the corona's size, 0.6..1.4 times.
+            let p = vec2((uv.x - 0.5) * aspect, uv.y - 0.5) / (0.6 + 0.8 * self.user_b.y)
+            let pix = abs(dFdy(uv.y))
+            let r = length(p)
+            // f = 0 (bass) at the top, 1 (treble) at the bottom, both sides mirrored.
+            let a01 = acos(clamp(p.y / max(r, 0.00001), -1.0, 1.0)) / 3.14159265
+            let f = 1.0 - a01
+
+            let gain = 0.4 + 1.2 * clamp(self.user.x, 0.0, 1.0)
+            let bass = clamp((self.audio_env.x - 0.42) * 4.0, 0.0, 1.0)
+            let kick = self.kick_hit()
+            let core = 0.170 + 0.012 * bass
+            let span = 0.25
+
+            // ---- the bars -------------------------------------------------
+            // BARS (p6): bars a side, 30..90 (60 at rest).
+            let nbar = floor(60.5 + 60.0 * (self.user_b.z - 0.5))
+            let bi = floor(f * nbar)
+            let fc = (bi + 0.5) / nbar
+            let cell = fract(f * nbar)
+            // Bar width in ANGLE, converted to a pixel-true edge.
+            let arc = abs(cell - 0.5) * (3.14159265 / nbar) * r
+            let barw = (3.14159265 / nbar) * r * 0.36
+            let side = 1.0 - smoothstep(barw - pix, barw + pix, arc)
+            let lv = clamp(self.lvl(fc, 0.0) * gain, 0.0, 1.0)
+            let top = core + 0.010 + lv * span
+            let along = (r - core - 0.010) / max(top - core - 0.010, 0.0001)
+            let inbar = side * step(core + 0.010, r) * (1.0 - smoothstep(top - pix, top + pix, r))
+            // Bars are graded: cool at the root, white-hot at the tip.
+            let g = clamp(along, 0.0, 1.0)
+            let barcol = self.col_b.xyz.mix(self.col_a.xyz, g) * (0.35 + 0.9 * g * lv)
+
+            // ---- the peak rays: max over history, minus the fall ---------
+            let hold = 0.25 + 0.75 * clamp(self.user.y, 0.0, 1.0)
+            let mut pk = lv
+            let mut k = 1.0
+            loop {
+                if k > 10.5 {
+                    break
+                }
+                let age = k * 0.011 * hold
+                let fall = k * 0.028 / hold
+                pk = max(pk, clamp(self.lvl(fc, age) * gain, 0.0, 1.0) - fall)
+                k = k + 1.0
+            }
+            let pr = core + 0.010 + pk * span
+            // The ray: a short needle standing on the held level.
+            let raylen = 0.012 + 0.030 * pk
+            let rayw = barw * 0.28 + pix * 0.5
+            let rside = 1.0 - smoothstep(rayw - pix, rayw + pix, arc)
+            let ray = rside * smoothstep(pr - pix, pr + pix, r)
+                * (1.0 - smoothstep(pr + raylen - pix * 2.0, pr + raylen, r))
+            let raytip = exp(0.0 - abs(r - (pr + raylen * 0.5)) / max(raylen, 0.001) * 3.0)
+
+            // ---- the waveform halo ---------------------------------------
+            // The last ~60 ms of waveform wrapped once round, crossfaded
+            // at the seam so the circle closes.
+            let th = atan2(p.x, p.y) / 6.2831853 + 0.5
+            let w1 = self.audio_wave(1.0 - 0.045 * (1.0 - th))
+            let w2 = self.audio_wave(1.0 - 0.045 * (2.0 - th))
+            let seam = smoothstep(0.0, 0.08, th) * smoothstep(1.0, 0.92, th)
+            let w = mix(w2, w1, 0.5 + 0.5 * seam)
+            let wg = 0.030 / (0.06 + self.audio_env.w * 0.8)
+            let hr = core * 0.80 + clamp(w * wg, -0.05, 0.05)
+            let halo = exp(0.0 - abs(r - hr) / (pix * 1.4))
+            let halo_glow = exp(0.0 - abs(r - hr) / 0.012) * 0.25
+
+            // ---- the wake: polar spectrogram streaming outward ------------
+            let wake = clamp(self.user.z, 0.0, 1.0)
+            let r0 = core + span + 0.03
+            let age = (r - r0) * (1.1 - 0.7 * wake)
+            let mut wk = 0.0
+            if r > r0 && age < 1.0 {
+                // The wake runs along the SAME angular cells as the bars, as
+                // fine rays: each ray is that band's history, so a kick is
+                // a bead of light sliding outward along every ray at once.
+                let a0 = self.audio_fft(fc, age)
+                let a1 = self.audio_fft(fc, age + 0.004)
+                let h = max(a0, a1)
+                let rw = (3.14159265 / nbar) * r * 0.10 + pix * 0.6
+                let fine = 1.0 - smoothstep(rw - pix, rw + pix, arc)
+                wk = pow(clamp((h - 0.42) * 2.4, 0.0, 1.0), 2.0) * 1.3 * pow(1.0 - age, 1.2) * smoothstep(r0, r0 + 0.04, r) * (0.5 + 1.2 * wake) * fine
+            }
+
+            // ---- the bar clock at the centre ------------------------------
+            let bar = self.sig.x
+            let beatn = floor(bar * 4.0)
+            let ang = atan2(p.x, 0.0 - p.y) / 6.2831853 + 0.5
+            let tick = floor(ang * 4.0 + 0.5)
+            let tickc = fract(ang * 4.0 + 0.5) - 0.5
+            let tr = core * 0.52
+            let down = step(tick, 0.5) + step(3.5, tick)
+            let tsz = 0.008 + 0.006 * down
+            let tpos = vec2(sin(tick / 4.0 * 6.2831853), 0.0 - cos(tick / 4.0 * 6.2831853)) * tr
+            let dt = length(p - tpos)
+            let lit = step(abs(modf(tick, 4.0) - beatn), 0.5)
+            let dot = 1.0 - smoothstep(tsz - pix, tsz + pix, dt)
+            // A thin sweep arc showing the phase through the bar.
+            let sweep = step(ang, bar) * exp(0.0 - abs(r - tr) / (pix * 1.5)) * 0.55
+
+            // ---- compose --------------------------------------------------
+            let mut rgb = self.col_bg.xyz
+            // Core: a dark glass disc with a faint bass lamp.
+            let disc = 1.0 - smoothstep(core - pix, core + pix, r)
+            rgb = rgb * (1.0 - disc * 0.5)
+                + self.col_b.xyz * (exp(0.0 - r * 14.0) * (0.06 + 0.35 * bass))
+            rgb = rgb + self.col_a.xyz.mix(self.col_c.xyz, 0.35) * (wk * 0.9)
+            rgb = rgb + barcol * inbar
+            rgb = rgb + self.col_c.xyz * (ray * (0.9 + 0.6 * pk) + raytip * ray * 0.6)
+            rgb = rgb + vec3(1.0, 0.45, 0.85) * (halo * 0.85 + halo_glow) * (0.55 + 0.7 * clamp((self.audio_env.y - 0.4) * 3.0, 0.0, 1.0))
+            rgb = rgb + self.col_a.xyz * sweep
+            rgb = rgb + (self.col_a.xyz * 0.45 + self.col_c.xyz * (lit * (0.8 + 1.2 * kick))) * dot
+            return vec4(rgb * self.fog.y, 1.0)
+        }
+    }
+}

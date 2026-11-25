@@ -1,0 +1,1640 @@
+// BLOCKS — words printed on solid blocks, in one of seven forms the FORM
+// dial picks: STAIRS, a long flight of steps seen from the side; CUBE, a
+// turning cube of gridded sheets; CUBE TRAIL, a tumbling cube that throws
+// out a chain of cubes and a spiral trail; PILLAR, a tall square pillar
+// banded with rows of words, seen corner-on from close below; LETTER CUBE,
+// one huge letter that turns out to be the face of a liquid cube; LETTER
+// CUBES, a wall of small cubes that turn their letters round like a letter
+// board; INSIDE CUBE, the view from inside a room walled with strips of
+// words. Each form keeps its own type, words, picture and grid, and moves on
+// its own clock, as below; FORM cuts cleanly between them.
+// STAIRS: a long flight of wide, shallow steps seen from the side,
+// climbing diagonally from the lower left into the upper right, filling
+// the frame and running off its corners: every riser black with the line
+// set big in white, every tread white with the line in black, each face a
+// clean window that holds the words whole. Every two beats the whole
+// flight of words climbs one face: each line slides up its riser, folds
+// over the nosing and lies down on the tread above with a quick eased step
+// (a motion smear while it moves), so the type pours up the stairs a face
+// at a time and reads clean at rest. One line in seven is printed red, so
+// a red line climbs the flight; a hairline catches every nosing. The view
+// sways slowly up and down the stairs over four bars, and the flight's far
+// end fades into the dark.
+// CUBE: a cube seen from above one corner, every face a gridded sheet
+// carrying one paragraph: the words set as a block over a fine square
+// grid inside a firm border, two faces white with black type, four black
+// with white. On every bar the cube makes an eased turn about its upright
+// and holds: three quarter turns, then a swinging half turn that brings two
+// new faces round at once. As a face swings into view its words are set
+// letter by letter, the newest letter red, and as it swings away the words
+// leave letter by letter in reverse. The cube stands whole in the frame's
+// shorter side.
+// CUBE TRAIL: a black cube printed with the title on all six faces, edged
+// in white hairlines, tumbles end over end in the middle of the frame. On
+// the third beat six smaller cubes slide out of it, three each way (four
+// in a very wide frame), each step smaller, and the chain leans back into
+// the dark at both ends; then the whole chain swings a full turn round the
+// middle over two bars and drags a trail of fading copies of itself behind
+// it, each older copy a little farther back, so the sweep winds into a
+// spiral tunnel of cubes. The chain folds back into the lead cube, the
+// trail closes up, and the lead cube comes forward large and square to the
+// camera for a bar before it shrinks back to start again (a sixteen-beat
+// cycle). Small red arrows mark the lead cube. The chain lies across the
+// frame's longer side and the cubes size to its shorter side.
+// PILLAR: a tall square pillar towers corner-on in front of the camera,
+// seen from close below with a wide lens: its near edge looms up the middle
+// of the frame, both faces rush away to the sides, and it runs off the top
+// and the foot of the frame, narrowing as it climbs. Every face is ruled
+// into rows of the words set in white on a near-black block; each row is
+// one band that wraps round the pillar, the words repeated end to end, so a
+// row reads on across the near edge (a thin red line) onto the next face.
+// The middle row holds the words whole on each face; every row above and
+// below is set a quarter of a word further along, so the repeats climb the
+// pillar in a slow spiral. An eight-beat phrase in two moves, each a slide
+// of every band one whole word to the left with a long, soft start and
+// landing (a motion smear while it runs), so the words wrap round the near
+// edge and the pillar seems to turn a quarter; the move fastest just before
+// the downbeat brings a new text while the bands still slide, the other is
+// fastest on beat 4. The middle row moves first and the moves ripple up and
+// down the pillar row by row; the bands never empty.
+// LETTER CUBE: the text's first letter stands alone in the middle of the
+// frame, as big as a face allows, framed by four small red crop marks: the
+// cube it is printed on is black on black, so only its type shows. Every
+// two beats the cube makes a sharp eased eighth of a turn about its upright
+// (the face toward the eye moving to the left) and holds: square to the
+// eye, then over a corner tipped to show its lid, square again, then over a
+// corner tipped to show its floor. So the other faces come round: the whole
+// text as a poster (every line set to the face's full width and stacked
+// tight), the last word, the last letter, the poster again on the lid and
+// the first word on the floor; faces turned away print grey. On every beat
+// the cube rocks over to the other side and drifts a little; once a turn it
+// rolls a full turn in the frame's plane. The cube is liquid: its lower part
+// trails the turn by a fraction of a beat along a slow wave, so every swing
+// bends the type like a sheet in water, while at rest the faces lie flat
+// and read clean. A new text pops onto the faces letter by letter. The cube
+// stands whole in the frame's shorter side.
+// LETTER CUBES: a wall of small dark cubes laid in a running bond over the
+// whole frame and past its edges, every cube tipped back a little so its
+// lid shows, every side face printed with one letter in white. The phrase
+// runs through the rows like a letter board: a word gap is a blank cube,
+// and a cube with a small red arrow marks where the phrase starts again. A
+// cube turns a quarter about its own upright with a strong ease (a slow
+// start, a quick swing, a small settle past the mark), and the face on its
+// right comes round to the front. An eight-beat phrase: on the downbeat the
+// whole wall turns all but together and brings the phrase round again from
+// its first letter at the top left; every two beats a turn rippling over
+// the wall from the top left moves the whole phrase one cube to the left;
+// then the wall rests. A letter swinging in blurs across its face; side
+// faces dim as they turn away. The rows count only the cubes whose letters
+// stand whole in the frame, so the phrase reads on from row to row in every
+// shape.
+// INSIDE CUBE: standing inside a black cube, looking at its far wall
+// through a wide lens; the side behind the eye is open. Every wall is cut
+// into wide strips, each carrying the words set big, alternating solid
+// white type on a dark grey band and outlined type on black; the bands run
+// round the room at the corners and the floor and ceiling stack theirs in
+// depth, so the type on the near walls is huge and cut off by the frame
+// while the far wall's middle strip reads whole. The room darkens toward
+// the open side; a red hairline frames the far wall with a soft red glow,
+// the long corners are grey hairlines and the open edge a white one. Every
+// bar the view makes an eased move over three beats and holds, through four
+// poses on a sixteen-beat cycle (one stepped back out through the open
+// side, one dived in deep), each rolling and turning the view a little. As
+// the dive lands a red ring peels off the far wall and runs along the walls
+// toward the eye; a new text prints the same way, the far wall at once out
+// of a grey half-tone. A narrow frame widens its view so the far wall's
+// words stay whole in every shape.
+// Pattern: A PICTURE ON A SURFACE, per form (`forms:`, each with its
+// own font, words, picture, grid and copies). STAIRS: the line fitted into
+// one cell of an 8:1 picture the shape of a riser; the copies are the faces
+// (riser, tread, riser, ...) folded into the flight, and the look prints the
+// line where the climb puts it, so a line crossing a nosing bends over it
+// like paper. CUBE: the words wrapped and fitted into a square picture, each
+// letter tinted with its ordinal so the faces can set it letter by letter;
+// the copies are the six faces, turned by the quaternion the camera kernel
+// works out (eased turns, a product over the sixteen-bar cycle, shared as
+// c.share). CUBE TRAIL: the title flush left at the foot of a square
+// picture; the grid is a cube net (4 x 3 cells: the four sides in a band,
+// the lid and the floor above and below the front, folded so the net's
+// empty corners close up onto the cube's edges), one copy a cube: nine
+// slots (seven cubes, nine in a very wide frame) times the live chain and
+// its fifteen trailing copies, each copy the chain a tenth of a beat
+// earlier, a little smaller, sunk back as far as it lags behind and pushed
+// back along the line of sight. PILLAR: the words in eight strips of the
+// picture (strip s = the rows s away from the middle, each on its own row
+// delay), each strip the words once in a tile as wide as the words and a
+// word space and again a tile on, slid through the tile on the phrase
+// clock; the surface is the pillar's two near faces, with the lens, the
+// distance and the rows fitted to the frame in the vertex stage, and the
+// look prints each row's strip round the pillar, a quarter tile on per row,
+// with the smear from the same clock. LETTER CUBE: a 3 x 2 sheet of square
+// cells, one per face (six copies of the text, each placing only its face's
+// part: the first letter, the poster, the last word, the last letter, the
+// first word); the grid's six copies are folded into a cube in the vertex
+// stage, which works out the turn, tilt and rock at the beat and again a
+// little earlier the lower the point sits (the lag that bends it). LETTER
+// CUBES: the text into a 10 x 10 atlas, a slot a cell in reading order (a
+// blank slot after every word); the grid a cube net, one copy a cube (up to
+// 96), laid out, turned and tipped in the vertex stage; the look works out
+// which turn brings each face to the front and prints the slot the stream
+// gives it there. INSIDE CUBE: the block once into a 2 : 1 picture, its
+// extent shared by the camera kernel; the grid's five copies are the walls;
+// the eye stands still and the surface moves the room round it; the look
+// fits the block into each strip, solid or as an outline (a ring of taps).
+// The look prints the picture on the faces and lights them flat (the
+// stairs' nosings, the cube's grid and border, the edges and marks drawn).
+// Dials: FORM (seven equal ranges: STAIRS, CUBE, CUBE TRAIL, PILLAR, LETTER
+// CUBE, LETTER CUBES, INSIDE CUBE), SPEED (each form's tempo: STAIRS a face
+// every 4, 2 or 1 beats, CUBE a turn every two, one or half a bar, CUBE
+// TRAIL one to three tumbles a cycle, PILLAR each slide 2.3 to 1 beats long,
+// LETTER CUBE a step every 4, 2 or 1 beats, LETTER CUBES a march turn every
+// 4, 2 or 1 beats, INSIDE CUBE a move every two bars, bar or half bar), LEAN
+// (CUBE TRAIL: how far the chain and its trail lean back; LETTER CUBE: how
+// far the corner stops tip to show the lid and the floor; LETTER CUBES: how
+// far the cubes tip back), SMEAR (STAIRS and PILLAR: the motion smear;
+// LETTER CUBE: how far the cube's foot trails its turn, 0 = rigid; LETTER
+// CUBES: the blur of a turning letter), RISE (STAIRS: how steep the flight
+// is), SWAY (STAIRS: how far the view moves; PILLAR: how far the pillar
+// swings; LETTER CUBE: how far the cube rocks on the beat, 0 = no rock and
+// no roll; INSIDE CUBE: how far the view rolls and turns), CELLS (CUBE: 4,
+// 6 or 8 grid cells), SET AT (CUBE: how early in its swing a face is set),
+// TRAIL (CUBE TRAIL: how many copies follow the sweep), SPREAD (CUBE TRAIL:
+// how far apart the chain's cubes stand; LETTER CUBES: how far apart the
+// cubes stand), LAG (PILLAR: how far each row runs behind the one nearer
+// the middle), ROWS (INSIDE CUBE: 2, 3 or 4 strips a wall), BEAT (how hard
+// the beat drives the motion: 0 glides with no hits on the beat, 1 the full
+// beat; a light touch by default. STAIRS: each face rolls its line up at its
+// own moment, spread evenly through the step, so most faces stand and read;
+// CUBE and LETTER CUBE: each turn starts half a beat late and eases round
+// softly over a longer stretch, still coming to rest to be read, and LETTER
+// CUBE's rock on every beat shrinks with it; CUBE TRAIL: the edges' glint on
+// the beat; PILLAR: the two moves blend toward a steady slide at the same
+// pace; LETTER CUBES: the turns run half a beat late with a soft ease, each
+// ripple spread over the gap to the next and the downbeat turn rippling
+// like the others; INSIDE CUBE: the move spreads over the whole period, so
+// the view glides from pose to pose, and the scan's flare and ring shrink
+// with it).
+fn qmul(a, b) {
+    vec4(a.w * b.x + b.w * a.x + a.y * b.z - a.z * b.y, a.w * b.y + b.w * a.y + a.z * b.x - a.x * b.z, a.w * b.z + b.w * a.z + a.x * b.y - a.y * b.x, a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z)
+}
+// CUBE: turn j of the cycle about the upright: three quarter turns, then a
+// half turn.
+fn cube_step(j, a) {
+    if wrap(j, 4.0) > 2.5 { qy(0.0 - 2.0 * a) } else { qy(0.0 - a) }
+}
+// The quintic ease in and out: a long, soft start and landing.
+fn pl_q5(x) {
+    let t = clamp(x, 0.0, 1.0)
+    if t < 0.5 { 16.0 * t * t * t * t * t } else { 1.0 - 16.0 * (1.0 - t) * (1.0 - t) * (1.0 - t) * (1.0 - t) * (1.0 - t) }
+}
+// How far a band has slid (in words) at phrase beat u, its row dl beats
+// late: the downbeat move (begun in the phrase before, fastest just
+// before the downbeat, three fifths done on it), the move fastest on beat
+// 4, and the next downbeat move begun at the phrase's end; each mv beats.
+fn pl_moves(u, mv, dl) {
+    pl_q5((u + 0.6 * mv - dl) / mv) + pl_q5((u - dl - 4.0 + 0.5 * mv) / mv) + pl_q5((u - 8.0 + 0.6 * mv - dl) / mv)
+}
+// The form FORM picks: 0 STAIRS, 1 CUBE, 2 CUBE TRAIL, 3 PILLAR, 4 LETTER
+// CUBE, 5 LETTER CUBES, 6 INSIDE CUBE.
+fn form_of(x) { min(floor(clamp(x, 0.0, 1.0) * 7.0), 6.0) }
+Kinetic{
+    name: "BLOCKS"
+    text: "KEEP MOVING"  case: @upper  font: @roboto  weight: 780  axes: {wdth: 118}
+    depth: 0.0
+    picture: {width: 4096 height: 512 view: 2.0}
+    grid: {u: 2 v: 2 copies: 56}
+    camera: {dist: 12.0 fov: 40}
+    colors: {bg: #x000000 a: #xffffff b: #x0a0a0a c: #xff0000}
+    dials: {form: 0.0714 speed: 0.5 lean: 0.5 smear: 0.5 rise: 0.5 sway: 0.5 cells: 0.5 set_at: 0.5 trail: 0.5 spread: 0.5 lag: 0.5 rows: 0.5 beat_amt: 0.25}
+    form_dial: @form
+    forms: [
+        {name: "STAIRS"}
+        {name: "CUBE" text: "Animated text brings every lyric to life" font: @roboto weight: 780 axes: {wdth: 100} wrap: 10 align: @left line_gap: 1.12 copies: 1 picture: {width: 1024 height: 1024 view: 2.0} grid: {u: 2 v: 2 copies: 6} camera: {dist: 9.0 fov: 34} colors: {b: #x080808}}
+        {name: "CUBE TRAIL" text: "PUT WORDS IN MOTION" font: @roboto weight: 720 axes: {wdth: 92} wrap: 9.0 align: @left line_gap: 1.06 copies: 1 picture: {width: 1024 height: 1024 view: 8.0} grid: {u: 4 v: 3 copies: 144} camera: nil colors: {b: #x0b0b0b} post: [Glow{threshold: 0.96 strength: 0.18}]}
+        {name: "PILLAR" text: "ROTATE" font: @roboto weight: 640 axes: {wdth: 140} copies: 16 picture: {width: 2048 height: 2048 view: 16.0} grid: {u: 1 v: 1 copies: 2} camera: {dist: 10.0 fov: 100} colors: {b: #x121212}}
+        {name: "LETTER CUBE" text: "MOTION GRAPHICS FOLD YOUR WORDS INTO A CUBE THAT TURNS ON EVERY BEAT" font: @roboto weight: 860 axes: {wdth: 62} copies: 6 wrap: 9.0 align: @left line_gap: 1.0 picture: {width: 3072 height: 2048 view: 2.0} grid: {u: 18 v: 18 copies: 6} camera: nil colors: {b: #x5c5c5c}}
+        {name: "LETTER CUBES" text: "BLOCK PARTY" font: @roboto weight: 860 axes: {wdth: 122} picture: {width: 2048 height: 2048 view: 10.0} grid: {u: 4 v: 3 copies: 96} camera: nil colors: {b: #x121212} post: [Glow{threshold: 0.95 strength: 0.12}]}
+        {name: "INSIDE CUBE" text: "RHYTHM" font: @roboto weight: 820 wrap: 10 line_gap: 1.0 picture: {width: 2048 height: 1024 view: 2.0} grid: {u: 2 v: 2 copies: 5} camera: {dist: 1.0 fov: 78} colors: {b: #x141414}}
+    ]
+    // The glyphs into each form's own picture.
+    glyph: fn(g, o) {
+        let f = form_of(form)
+        if f < 0.5 {
+            // STAIRS: one cell at the left the shape of a riser
+            // (7.5 : 1), the line fitted inside it (caps 58 % of its
+            // height, or 92 % of its width for a long line).
+            let cw = view_h * 7.5
+            let k = min(0.58 * view_h / max(height, 0.001), 0.92 * cw / max(width, 0.001))
+            o.pos = vec3(0.0 - view_w * 0.5 + cw * 0.5 + g.rest.x * k, g.rest.y * k, 0.0)
+            o.scale = vec3(k)
+        } elif f < 1.5 {
+            // CUBE: the paragraph fitted (94 % of the width, 90 %
+            // of the height), each letter tinted with its ordinal
+            // (green = t).
+            let k = min(0.94 * view_w / max(width, 0.001), 0.9 * view_h / max(height, 0.001))
+            o.pos = g.rest * k
+            o.scale = vec3(k)
+            o.attr = vec4(g.t, 0.0, 0.0, 0.0)
+        } elif f < 2.5 {
+            // CUBE TRAIL: the title flush left in the lower part of
+            // the square, its block at most 72 % of the width and
+            // 38 % of the height, a margin of 12 % to the left and
+            // the foot.
+            let k = min(0.72 * view_w / max(width, 0.001), 0.38 * view_h / max(height, 0.001))
+            let cx = 0.0 - view_w * 0.38 + width * k * 0.5
+            let cy = 0.0 - view_h * 0.38 + height * k * 0.5
+            o.pos = vec3(cx + g.rest.x * k, cy + g.rest.y * k, 0.0)
+            o.scale = vec3(k)
+        } elif f < 3.5 {
+            // PILLAR: the words into the picture: strip s (copies 2s and
+            // 2s + 1), the caps 72 % of a strip, a tile = the words + a word
+            // space (at most the picture's width); the words slide through
+            // their tile on the phrase clock, each strip on its own delay
+            // (LAG).
+            let ns = 8.0
+            let sh = view_h / ns
+            let cap = 0.72 * sh
+            let k0 = cap / max(height, 0.001)
+            let tw0 = width * k0 + 0.42 * cap
+            let fit = min(1.0, view_w / tw0)
+            let k = k0 * fit
+            let tw = tw0 * fit
+            let s = floor(g.copy * 0.5 + 0.01)
+            let w = g.copy - s * 2.0
+            let ph = beat - 8.0 * floor(beat / 8.0)
+            let mv = 2.3 - 1.3 * clamp(speed, 0.0, 1.0)
+            // Each strip a little later than the one nearer the middle (LAG).
+            // The band only ever slides on: the words once in the tile and
+            // once a tile on, so every frame carries them.
+            let lg = 0.1 * clamp(lag, 0.0, 1.0)
+            // BEAT: the two moves blend toward a steady slide at the same
+            // pace (a word every four beats), so at 0 the bands glide on like
+            // a ticker and read all the way.
+            let ba = clamp(beat_amt, 0.0, 1.0)
+            let slid = pl_moves(ph, mv, s * lg) * ba + (ph - s * lg + 2.0 + 0.1 * mv) * 0.25 * (1.0 - ba)
+            let off = tw * (w - fract(slid))
+            let x = 0.0 - view_w * 0.5 + 0.21 * cap * fit + (g.rest.x + width * 0.5) * k + off
+            let y = view_h * 0.5 - (s + 0.5) * sh + g.rest.y * k
+            o.pos = vec3(x, y, 0.0)
+            o.scale = vec3(k)
+        } elif f < 4.5 {
+            // LETTER CUBE: the glyphs into a 3 x 2 sheet of square cells,
+            // one cell a face: 0 front: the first letter as big as the face
+            // allows; 1 right and 4 top: the whole text as a poster; 2
+            // back: the last word; 3 left: the last letter; 5 bottom: the
+            // first word.
+            let cs = view_h * 0.5
+            let c = g.copy
+            let row = floor(c / 3.0 + 0.001)
+            let col = c - 3.0 * row
+            let cx = (col - 1.0) * cs
+            let cy = (0.5 - row) * cs
+            // A new text pops on letter by letter over about a beat, each letter
+            // from half size with an overshoot, so a face is never empty (the
+            // first text stands at once).
+            let since = max(time - text_at, 0.0) * bpm / 60.0
+            let a = clamp((since - g.t * 0.5) / 0.4, 0.0, 1.0)
+            let pop = if text_at > 0.01 { 0.55 + 0.45 * back_out(a, 2.2) } else { 1.0 }
+            let kl = min(0.74 * cs / max(g.size.y, 0.001), 0.8 * cs / max(g.size.x, 0.001))
+            let kw = min(0.84 * cs / max(g.word_w, 0.001), 0.4 * cs / max(g.word_h, 0.001))
+            let o_pos = vec3(cx, cy, 0.0)
+            let o_k = 0.0
+            let poster = 0.0
+            if c < 0.5 {
+                o_k = kl * (1.0 - step(0.5, g.index))
+            } elif c < 2.5 {
+                if c < 1.5 {
+                    poster = 1.0
+                } else {
+                    o_pos = vec3(cx + (g.rest.x - g.word_c.x) * kw, cy + (g.rest.y - g.word_c.y) * kw, 0.0)
+                    o_k = kw * step(g.words - 1.5, g.word)
+                }
+            } elif c < 3.5 {
+                o_k = kl * step(g.count - 1.5, g.index)
+            } elif c < 4.5 {
+                poster = 1.0
+            } else {
+                o_pos = vec3(cx + (g.rest.x - g.word_c.x) * kw, cy + (g.rest.y - g.word_c.y) * kw, 0.0)
+                o_k = kw * (1.0 - step(0.5, g.word))
+            }
+            // THE POSTER (faces 1 and 4): every line of the block set to the
+            // face's full width and the lines stacked with a tight gap, so each
+            // line's size follows its length. One pass over the lines (their
+            // first letters) gives each line's ink width (the block is set flush
+            // left), the stack above this line and the whole stack's height.
+            if poster > 0.5 {
+                let gap = 0.14
+                let above = 0.0
+                let tot = 0.0
+                let s_last = 1.0
+                let myw = 1.0
+                let myl = 0.0
+                let prev = -1.0
+                let nn = int(g.count)
+                for j in 0..nn {
+                    let h = glyphs[j]
+                    if h.line > prev + 0.5 {
+                        prev = h.line
+                        let l0 = h.rest.x - h.size.x * 0.5
+                        let w = max(2.0 * (h.line_c.x - l0), size * 0.5)
+                        // A short line grows at most to a third of the width tall.
+                        let s = min(1.0 / w, 0.34 / size)
+                        let pitch = s * size * (1.0 + gap)
+                        if h.line < g.line - 0.5 {
+                            above = above + pitch
+                        }
+                        if abs(h.line - g.line) < 0.5 {
+                            myw = w
+                            myl = l0
+                        }
+                        tot = tot + pitch
+                        s_last = s
+                    }
+                }
+                let hh = tot - s_last * size * gap
+                let sm = min(1.0 / myw, 0.34 / size)
+                let x = (g.rest.x - myl - myw * 0.5) * sm
+                let y = hh * 0.5 - above - sm * size * 0.5 + (g.rest.y - g.line_c.y) * sm
+                let fit = min(0.9 * cs, 0.88 * cs / max(hh, 0.001))
+                o_pos = vec3(cx + x * fit, cy + y * fit, 0.0)
+                o_k = sm * fit
+            }
+            o.pos = o_pos
+            o.scale = vec3(o_k * pop)
+        } elif f < 5.5 {
+            // LETTER CUBES: the glyphs into a 10 x 10 atlas of square cells:
+            // the text's slots in reading order (one blank slot after every
+            // word; the last one, the gap before the phrase starts again,
+            // carries the red arrow), each letter centred in its cell, caps
+            // 58 % of the cell.
+            let na = 10.0
+            let slot = g.index + g.word
+            let cell = view_h / na
+            let cy = floor(slot / na)
+            let cx = slot - na * cy
+            let k0 = 0.58 * cell / max(size, 0.001)
+            let k = min(k0, 0.84 * cell / max(g.size.x, 0.001))
+            let show = 1.0 - step(na * na - 0.5, slot)
+            o.pos = vec3(0.0 - view_w * 0.5 + (cx + 0.5) * cell, view_h * 0.5 - (cy + 0.5) * cell, 0.0)
+            o.scale = vec3(k * show)
+        } else {
+            // INSIDE CUBE: the block fitted into the picture, centred.
+            let k = min(0.96 * view_w / max(width, 0.001), 0.9 * view_h / max(height, 0.001))
+            o.pos = g.rest * k
+            o.scale = vec3(k)
+        }
+    }
+    camera_fn: fn(c) {
+        let f = form_of(form)
+        if f < 0.5 {
+            // STAIRS: off to the right of the flight and above it,
+            // looking across it so the steps recede diagonally; swaying
+            // up and down the stairs over four bars.
+            let sw = sin(beat * 0.39269908) * knob(sway)
+            c.eye = vec3(7.2, 3.0 + 0.6 * sw, 6.6)
+            c.target = vec3(0.0, -0.1 + 0.3 * sw, 0.0)
+            c.fov = 40.0
+        } elif f < 1.5 {
+            // CUBE: from above one corner, drifting a little; the
+            // cube's turn goes to the faces as a quaternion.
+            let az = 0.62 + 0.12 * sin(beat * TAU / 32.0)
+            c.eye = vec3(sin(az) * 9.0, 4.6, cos(az) * 9.0)
+            c.target = vec3(0.0, -0.05, 0.0)
+            c.fov = 34.0
+            let q = clamp(speed, 0.0, 1.0)
+            let every = if q < 0.33 { 8.0 } else { if q < 0.67 { 4.0 } else { 2.0 } }
+            // BEAT: below full BEAT each turn starts half a beat after the
+            // bar and eases round softly (a smooth swell of speed) over five
+            // eighths of the period (two and a half beats at a turn a bar),
+            // then holds: off the beat, and the faces still rest and read.
+            let ba = clamp(beat_amt, 0.0, 1.0)
+            let calm = 1.0 - ba
+            let b = (beat - 0.5 * calm) / every
+            let k = floor(b)
+            let lt = min(1.6, every * 0.7) * ba + max(every * 0.625, min(2.5, every)) * calm
+            let u = clamp((b - k) * every / lt, 0.0, 1.0)
+            let e = u * u * u * (u * (u * 6.0 - 15.0) + 10.0) * ba + (u - sin(u * TAU) / TAU) * calm
+            let km = wrap(k, 16.0)
+            let r = vec4(0.0, 0.0, 0.0, 1.0)
+            for m in 0..16 {
+                if float(m) < km - 0.5 { r = qmul(cube_step(float(m), PI * 0.5), r) }
+            }
+            r = qmul(cube_step(km, e * PI * 0.5), r)
+            c.share = r
+        } elif f < 2.5 {
+            // CUBE TRAIL: straight on.
+            c.eye = vec3(0.0, 0.0, 11.0)
+            c.target = vec3(0.0, 0.0, 0.0)
+            c.fov = 28.0
+        } elif f < 3.5 {
+            // PILLAR: the eye at the origin looking down -z with a wide lens;
+            // the vertex stage narrows it to the frame's own angle of view.
+            c.eye = vec3(0.0, 0.0, 0.0)
+            c.target = vec3(0.0, 0.0, -10.0)
+            c.up = vec3(0.0, 1.0, 0.0)
+            c.fov = 100.0
+        } elif f < 4.5 {
+            // LETTER CUBE: straight on.
+            c.eye = vec3(0.0, 0.0, 14.0)
+            c.target = vec3(0.0, 0.0, 0.0)
+            c.up = vec3(0.0, 1.0, 0.0)
+            c.fov = 24.0
+        } elif f < 5.5 {
+            // LETTER CUBES: straight on from a little above, swaying slowly
+            // from side to side over sixteen bars.
+            let sw = sin(beat * TAU / 64.0)
+            c.eye = vec3(0.9 * sw, 0.4, 16.0)
+            c.target = vec3(0.0, 0.0, 0.0)
+            c.fov = 24.0
+        } else {
+            // INSIDE CUBE: a still eye at the origin looking down -z; the
+            // room moves round it (surface). The block's extent in the
+            // picture goes to the shaders.
+            c.eye = vec3(0.0, 0.0, 0.0)
+            c.target = vec3(0.0, 0.0, -1.0)
+            c.up = vec3(0.0, 1.0, 0.0)
+            c.fov = 78.0
+            let k = min(0.96 * view_w / max(width, 0.001), 0.9 * view_h / max(height, 0.001))
+            c.share = vec4(0.5 * width * k / max(view_w, 0.001), 0.5 * height * k / max(view_h, 0.001), width / max(height, 0.001), 0.0)
+        }
+    }
+    // The form for the vertex stage (a helper binds to one stage).
+    form_v: fn() -> float {
+        return min(floor(clamp(self.p.x, 0.0, 1.0) * 7.0), 6.0)
+    }
+    // CUBE TRAIL's surface comes last, after the other forms return:
+    // its stacked trail copies stay exactly where they stood on their own.
+    surface: fn(uv: vec2) -> vec3 {
+        let f = self.form_v()
+        if f < 0.5 {
+            return self.stairs_surface(uv)
+        }
+        if f < 1.5 {
+            return self.cube_surface(uv)
+        }
+        if f > 2.5 {
+            if f < 3.5 {
+                return self.pl_surface(uv)
+            }
+            if f < 4.5 {
+                return self.lc_surface(uv)
+            }
+            if f < 5.5 {
+                return self.lb_surface(uv)
+            }
+            return self.ic_surface(uv)
+        }
+        return self.trail_surface(uv)
+    }
+    // ---- STAIRS (vertex stage)
+    // The flight's size for the frame: a step about two thirds of a wide
+    // frame's width, nine tenths of a tall one's.
+    stair_fit: fn() -> float {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        return min(asp * 1.1, 2.0)
+    }
+    // Copy j: faces 0..55 (riser, tread, riser, ...); step 14 at the
+    // middle. Riser 0.5 high, 3.75 wide (7.5 : 1, the cell's shape).
+    stairs_surface: fn(uv: vec2) -> vec3 {
+        let j = floor(self.attr.x + 0.5)
+        let i = floor((j + 0.5) / 2.0)
+        let tread = j - i * 2.0
+        let h = 0.5
+        let d = h * (1.45 - 0.9 * clamp(self.p_b.x, 0.0, 1.0))
+        let w = h * 7.5
+        let x = (uv.x - 0.5) * w
+        let mut p = vec3(x, (i + uv.y) * h, 0.0 - i * d)
+        if tread > 0.5 {
+            p = vec3(x, (i + 1.0) * h, 0.0 - (i + uv.y) * d)
+        }
+        let q = p - vec3(0.0, 14.0 * h, 0.0 - 14.0 * d)
+        // A slight turn of the flight about the upright.
+        let th = -0.18
+        let c = cos(th)
+        let s = sin(th)
+        return vec3(q.x * c - q.z * s, q.y, q.x * s + q.z * c) * self.stair_fit()
+    }
+    // ---- CUBE (vertex stage)
+    // Face f's point at uv (v down) on a cube of half size h.
+    face_point: fn(f: float, uv: vec2, h: float) -> vec3 {
+        let a = (uv.x - 0.5) * 2.0 * h
+        let b = (0.5 - uv.y) * 2.0 * h
+        let mut p = vec3(a, b, h)
+        if f > 0.5 {
+            p = vec3(h, b, 0.0 - a)
+        }
+        if f > 1.5 {
+            p = vec3(0.0 - a, b, 0.0 - h)
+        }
+        if f > 2.5 {
+            p = vec3(0.0 - h, b, a)
+        }
+        if f > 3.5 {
+            p = vec3(a, h, 0.0 - b)
+        }
+        if f > 4.5 {
+            p = vec3(a, 0.0 - h, b)
+        }
+        return p
+    }
+    cube_surface: fn(uv: vec2) -> vec3 {
+        let f = floor(self.attr.x + 0.5)
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let h = 1.55 * min(1.0, asp * 1.02)
+        return self.qrot(self.k_share, self.face_point(f, uv, h))
+    }
+    // ---- CUBE TRAIL (vertex stage)
+    // The cycle is sixteen beats: the tumble runs over the first twelve,
+    // the chain slides out from beat 2, sweeps a turn from beat 3 to 12,
+    // folds back in by 12.5; the lead cube grows from 12 to 13.5, holds
+    // and shrinks back over the last beat.
+    // smootherstep
+    ease5_v: fn(x: float) -> float {
+        let t = clamp(x, 0.0, 1.0)
+        return t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+    }
+    // How far the chain has swept (0..1) at cycle beat u.
+    sweep_v: fn(u: float) -> float {
+        let x = clamp((u - 3.0) / 9.0, 0.0, 1.0)
+        let e = self.ease5_v(x)
+        return self.ease5_v(e * 0.6 + x * 0.4)
+    }
+    // The trail's strength now: the sweep's speed, 0 at rest and 1 at
+    // its fastest.
+    trail_env_v: fn(u: float) -> float {
+        let v = (self.sweep_v(u + 0.08) - self.sweep_v(u - 0.08)) / 0.16
+        return clamp(v / 0.2, 0.0, 1.0)
+    }
+    // How far cube n (1..3) has slid out at cycle beat u.
+    spread_v: fn(u: float, n: float) -> float {
+        let a = clamp((u - 1.9 - 0.18 * (n - 1.0)) / 1.3, 0.0, 1.0)
+        let ka = a - 1.0
+        let out = 1.0 + 2.2 * ka * ka * ka + 1.2 * ka * ka
+        let b = clamp((u - 11.0 - 0.18 * (4.0 - n)) / 1.4, 0.0, 1.0)
+        return out * (1.0 - self.ease5_v(b))
+    }
+    // The lead cube's growth at cycle beat u.
+    grow_v: fn(u: float) -> float {
+        let up = self.ease5_v((u - 12.0) / 1.5)
+        let down = self.ease5_v((u - 15.0) / 1.0)
+        return 1.0 + 0.78 * up * (1.0 - down)
+    }
+    trail_surface: fn(uv: vec2) -> vec3 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let s = min(asp, 1.0)
+        let id = floor(self.attr.x + 0.5)
+        let e = floor(id / 9.0 + 0.001)
+        let ci = id - e * 9.0
+        let i = ci - 4.0
+        let n = abs(i)
+        let sg = sign(i)
+        let now = self.beat - 16.0 * floor(self.beat / 16.0)
+        // The trail: copy e is the chain a tenth of a beat per step ago;
+        // shown only while the chain sweeps.
+        let trail_n = floor(4.0 + 11.0 * clamp(self.p_c.x, 0.0, 1.0) + 0.5)
+        let env = self.trail_env_v(now)
+        let b = self.beat - e * 0.1
+        let u = b - 16.0 * floor(b / 16.0)
+        let lean = knob(self.p.z)
+        // The net folded: grid point (gx, gy) to a cube corner.
+        let gx = floor(uv.x * 4.0 + 0.5)
+        let gy = floor(uv.y * 3.0 + 0.5)
+        let xs = step(1.5, gx) * (1.0 - step(3.5, gx))
+        let zs = step(0.5, gx) * (1.0 - step(2.5, gx))
+        let mid = step(0.5, gy) * (1.0 - step(2.5, gy))
+        let cx = xs * 2.0 - 1.0
+        let cy = 1.0 - 2.0 * step(1.5, gy)
+        let cz = mid * (zs * 2.0 - 1.0) - (1.0 - mid)
+        // Sizes: the lead cube, then each step out 13 % smaller.
+        let h0 = 1.22 * s
+        let hn = h0 * (1.0 - 0.13 * n)
+        let sp = 0.18 * knob(self.p_c.y)
+        // Centre of cube n along the chain (in lead-cube edges).
+        let d1 = 0.5 + sp + 0.435
+        let d2 = d1 + 0.435 + sp + 0.37
+        let d3 = d2 + 0.37 + sp + 0.305
+        let d4 = d3 + 0.305 + sp + 0.24
+        let dn = d1 * step(0.5, n) * (1.0 - step(1.5, n)) + d2 * step(1.5, n) * (1.0 - step(2.5, n)) + d3 * step(2.5, n) * (1.0 - step(3.5, n)) + d4 * step(3.5, n)
+        // The fourth pair only in a wide frame.
+        let wide = 1.0 - step(3.5, n) * (1.0 - smoothstep(1.85, 2.1, asp))
+        let out = if n < 0.5 { 1.0 } else { self.spread_v(u, n) * wide }
+        let grow = if n < 0.5 { self.grow_v(u) } else { 1.0 }
+        // The tumble: two turns about x and one about y over twelve beats
+        // (SPEED: one to three), the outer cubes a little behind.
+        let turns = floor(1.0 + 2.0 * clamp(self.p.y, 0.0, 1.0) + 0.5)
+        let tx = clamp((u - 0.25 * n) / 12.0, 0.0, 1.0)
+        let tu = 0.5 * self.ease5_v(tx) + 0.5 * tx * tx * (3.0 - 2.0 * tx)
+        let ax = 0.0 - 6.2831853 * turns * tu
+        let ay = 3.1415927 * turns * tu
+        // Each trailing copy a little smaller, so the trail tapers and a
+        // copy never pokes through the cube ahead of it.
+        let half = 0.5 * hn * grow * smoothstep(0.0, 0.35, out) * (1.0 - 0.015 * e)
+        let p0 = vec3(cx, cy, cz) * half
+        let p1 = vec3(p0.x * cos(ay) + p0.z * sin(ay), p0.y, p0.z * cos(ay) - p0.x * sin(ay))
+        let p2 = vec3(p1.x, p1.y * cos(ax) - p1.z * sin(ax), p1.y * sin(ax) + p1.z * cos(ax))
+        // Along the chain, leaning back at both ends.
+        let along = sg * dn * h0 * out
+        let back = 0.0 - 0.3 * lean * n * h0 * out
+        // The sweep: the chain's angle starts across the longer side
+        // (tilted), and a full turn clockwise over the sweep; the cubes
+        // turn with it but stand square at rest.
+        let base = 0.0 - 0.32 - 0.95 * (1.0 - smoothstep(0.75, 1.35, asp))
+        let sw = 0.0 - 6.2831853 * self.sweep_v(u)
+        let a = base + sw
+        // The trail sinks back as far as it lags behind in the sweep, so
+        // close copies stay hidden and the fast part winds into depth.
+        let lagged = max(self.sweep_v(now) - self.sweep_v(u), 0.0)
+        let sink = 3.5 * lean * h0 * lagged * step(0.5, e)
+        let pc = vec3(along * cos(a), along * sin(a), back - sink - 0.004 * e)
+        // A slight tip so the sweep runs through depth.
+        let tip = 0.22
+        let pt = vec3(pc.x, pc.y * cos(tip) - pc.z * sin(tip), pc.y * sin(tip) + pc.z * cos(tip))
+        let r = vec3(p2.x * cos(sw) - p2.y * sin(sw), p2.x * sin(sw) + p2.y * cos(sw), p2.z)
+        let w2 = pt + r
+        // Hidden: trail copies past TRAIL or with the chain at rest.
+        let live = step(e, 0.5) + (1.0 - step(e, 0.5)) * step(e, trail_n) * step(0.03, env) * step(0.0015, lagged)
+        if live < 0.5 {
+            return vec3(0.0, 0.0, -80.0)
+        }
+        // Each copy pushed back along the line of sight (the same picture
+        // on the screen, only farther): every copy stays behind the ones
+        // ahead of it, like layers stacked under the live chain. The line
+        // of sight runs from the kit's own eye, or from the frame's once a
+        // deck's view gizmo or dolly has moved the camera.
+        let e0 = vec3(0.0, 0.0, 11.0)
+        let ef = self.eye()
+        let eye = mix(e0, ef, step(0.001, length(ef - e0)))
+        return eye + (w2 - eye) * (1.0 + 0.15 * e)
+    }
+    // ---- PILLAR (vertex stage): the pillar's measures (tile aspect,
+    // tiles per face, rows, distance of the near edge in face widths). The
+    // lens: a diagonal half angle of 45 degrees whatever the frame's shape.
+    pl_pillar_v: fn() -> vec4 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let tv = 1.0 / sqrt(1.0 + asp * asp)
+        let th = tv * asp
+        let a0 = min(8.0, 0.72 * self.k_misc.z / max(self.k_misc.w, 0.001) + 0.3024)
+        let nt = clamp(floor(4.5 / a0), 1.0, 3.0)
+        let ae = a0 * nt
+        // Seen from below (the view tipped up 0.2): the foot of the frame
+        // sees the pillar nearest, so it is fitted there.
+        let lo = atan(tv) - 0.2
+        let foot = 1.0 / (0.98006658 - tan(lo) * 0.19866933)
+        let mw = mix(0.9, 0.64, smoothstep(0.6, 1.8, asp)) / (1.0 + 0.3 * clamp(self.p_b.y, 0.0, 1.0)) / foot
+        let cw = 0.70710678 * (1.0 / (mw * th) - 1.0)
+        let cr = 2.3 / (2.0 * tv * ae)
+        let c = max(max(cw, cr), 0.45)
+        let up = (c + 0.95) * tan(atan(tv) + 0.2) - c * 0.20271004
+        let down = (c + 0.95) * tan(lo) + c * 0.20271004
+        let rows = ceil(max(up, down) * ae) + 1.0
+        return vec4(a0, nt, 2.0 * min(rows, 30.0) + 1.0, c)
+    }
+    // The pillar's turn about its upright now: a little toward the left
+    // face, swaying over four bars (SWAY).
+    pl_turn_v: fn() -> float {
+        return 0.035 + 0.11 * clamp(self.p_b.y, 0.0, 1.0) * sin(self.beat * 0.39269908)
+    }
+    // Copy 0 the left face, 1 the right face; u across (left to right),
+    // v down. Face width 2; the near edge at the distance the frame needs,
+    // the outline kept in the middle of the frame as it turns.
+    pl_surface: fn(uv: vec2) -> vec3 {
+        let pg = self.pl_pillar_v()
+        let f = 2.0
+        let h = f * 0.70710678
+        let rowh = f / (pg.x * pg.y)
+        let d = pg.w * f
+        let j = floor(self.attr.x + 0.5)
+        let mut p2 = mix(vec2(0.0 - h, 0.0), vec2(0.0, h), uv.x)
+        if j > 0.5 {
+            p2 = mix(vec2(0.0, h), vec2(h, 0.0), uv.x)
+        }
+        let a = self.pl_turn_v()
+        let ca = cos(a)
+        let sa = sin(a)
+        let x = p2.x * ca + p2.y * sa
+        let z = p2.y * ca - p2.x * sa
+        // The far edges' places on the screen, and the shift that centres
+        // them.
+        let xl = (0.0 - h) * ca
+        let zl = h * sa
+        let xr = h * ca
+        let zr = 0.0 - h * sa
+        let mid = 0.5 * (xl / (d + h - zl) + xr / (d + h - zr))
+        // Eye-level row at the frame's middle where the near edge is; the
+        // view tipped up 0.2 so the pillar looms.
+        let y = (0.5 - uv.y) * pg.z * rowh + d * 0.20271004
+        let zw = z - d - h
+        let yt = y * 0.98006658 + zw * 0.19866933
+        let zt = zw * 0.98006658 - y * 0.19866933
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let tv = 1.0 / sqrt(1.0 + asp * asp)
+        let lens = 1.19175359 / tv
+        return vec3((x - mid * (d + h)) * lens, yt * lens, zt)
+    }
+    // ---- LETTER CUBE (vertex stage)
+    // Half the cube's edge: it stands whole in the frame's shorter side.
+    lc_half_v: fn() -> float {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        return 1.6 * min(1.0, asp)
+    }
+    // The step period in beats (SPEED): 4, 2 or 1.
+    lc_period_v: fn() -> float {
+        let q = clamp(self.speed(), 0.0, 1.0)
+        if q < 0.33 {
+            return 4.0
+        }
+        if q < 0.67 {
+            return 2.0
+        }
+        return 1.0
+    }
+    lc_snap_v: fn(x: float, k: float) -> float {
+        let t = clamp(x, 0.0, 1.0)
+        let a = pow(t, k)
+        return a / max(a + pow(1.0 - t, k), 0.000001)
+    }
+    // The tilt at stop n: square stops level, corner stops tipped to show
+    // the lid, then the floor (LEAN).
+    lc_tilt_v: fn(n: float) -> float {
+        let m = n - 4.0 * floor(n / 4.0)
+        let a = 0.1 + 0.7 * clamp(self.lean(), 0.0, 1.0)
+        if m > 0.5 && m < 1.5 {
+            return a
+        }
+        if m > 2.5 {
+            return 0.0 - a
+        }
+        return 0.0
+    }
+    // The rock's target on beat j: alternating sides, uneven.
+    lc_rock_v: fn(j: float) -> float {
+        let s = 1.0 - 2.0 * (j - 2.0 * floor(j / 2.0))
+        return s * (0.3 + 0.34 * self.hash1(j * 7.31 + 1.7))
+    }
+    // (yaw, tilt, roll) at beat b.
+    // BEAT: below full BEAT each step starts half a beat late and eases
+    // round softly (a smooth swell of speed) over half the period, two beats
+    // at least, the roll the same way over its step, so the cube still comes
+    // to rest square or over a corner to be read; the rock on every beat
+    // shrinks with BEAT (none at 0).
+    lc_pose_v: fn(b0: float) -> vec3 {
+        let per = self.lc_period_v()
+        let ba = clamp(self.beat_amt(), 0.0, 1.0)
+        let calm = 1.0 - ba
+        let b = b0 - 0.5 * calm
+        let k = floor(b / per)
+        let lt = 0.5 * per * ba + max(0.5 * per, min(2.0, per)) * calm
+        let u = clamp((b - k * per) / lt, 0.0, 1.0)
+        let e = self.lc_snap_v(u, 3.0) * ba + (u - sin(u * 6.2831853) / 6.2831853) * calm
+        let k8 = k - 8.0 * floor(k / 8.0)
+        let yaw = 0.0 - 0.78539816 * (k8 + e)
+        let tilt = mix(self.lc_tilt_v(k8), self.lc_tilt_v(k8 + 1.0), e)
+        let j = floor(b)
+        let f = b - j
+        let x = 1.0 - (1.0 - f) * (1.0 - f) * (1.0 - f)
+        let sw = clamp(self.sway(), 0.0, 1.0)
+        let rock = mix(self.lc_rock_v(j), self.lc_rock_v(j + 1.0), x) * sw * ba
+        let u2 = clamp((b - k * per) / per, 0.0, 1.0)
+        let fl = step(5.5, k8) * step(k8, 6.5) * (self.lc_snap_v(u2, 2.0) * ba + (u2 - sin(u2 * 6.2831853) / 6.2831853) * calm) * step(0.1, sw)
+        return vec3(yaw, tilt, rock - 6.2831853 * fl)
+    }
+    lc_turn_v: fn(p: vec3, q: vec3) -> vec3 {
+        let cy = cos(q.x)
+        let sy = sin(q.x)
+        let p1 = vec3(p.x * cy + p.z * sy, p.y, p.z * cy - p.x * sy)
+        let ct = cos(q.y)
+        let st = sin(q.y)
+        let p2 = vec3(p1.x, p1.y * ct - p1.z * st, p1.y * st + p1.z * ct)
+        let cr = cos(q.z)
+        let sr = sin(q.z)
+        return vec3(p2.x * cr - p2.y * sr, p2.x * sr + p2.y * cr, p2.z)
+    }
+    lc_surface: fn(uv: vec2) -> vec3 {
+        let f = floor(self.attr.x + 0.5)
+        let h = self.lc_half_v()
+        let p0 = self.face_point(f, uv, h)
+        let now = self.lc_turn_v(p0, self.lc_pose_v(self.beat))
+        let lag = 0.34 * clamp(self.smear(), 0.0, 1.0)
+        let xs = now.x / h
+        let wv = 0.13 * sin(xs * 2.3 + self.beat * 0.9) + 0.04 * sin(xs * 4.7 - self.beat * 1.4 + 1.1)
+        let w = clamp(0.5 - now.y / (3.4 * h) + wv, 0.0, 1.0)
+        let p = self.lc_turn_v(p0, self.lc_pose_v(self.beat - lag * w))
+        let fl = vec3(sin(self.beat * 0.55) * 0.05, sin(self.beat * 0.83 + 1.0) * 0.04, 0.0) * h
+        return p + fl
+    }
+    // ---- LETTER CUBES (vertex stage)
+    // (columns, rows, cube edge, pitch): the cube's edge a fifth of the
+    // frame's shorter side (a seventh in a tall frame, so a row still holds
+    // a word), SPREAD sets the gaps; a cube's margin round
+    // the frame.
+    lb_lat_v: fn() -> vec4 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let hh = 3.4009
+        let a = 2.0 * hh * min(asp, 1.0) / (5.0 + 2.0 * clamp((1.78 - asp) / 1.22, 0.0, 1.0))
+        let sp = clamp(self.spread(), 0.0, 1.0)
+        let pitch = a * (1.25 + 0.24 * min(sp, 0.5) + 0.5 * max(sp - 0.5, 0.0))
+        return vec4(ceil(2.0 * hh * asp / pitch) + 2.0, ceil(2.0 * hh / pitch) + 2.0, a, pitch)
+    }
+    // A strong ease in and out with a small settle past the mark.
+    lb_ease_v: fn(x: float) -> float {
+        let t = clamp(x, 0.0, 1.0)
+        let a = t * t * t
+        let b = (1.0 - t) * (1.0 - t) * (1.0 - t)
+        // BEAT: below full BEAT a soft ease (a smooth swell of speed) with
+        // no settle past the mark.
+        let ba = clamp(self.beat_amt(), 0.0, 1.0)
+        return (a / max(a + b, 0.000001) + 0.05 * sin(clamp((t - 0.62) / 0.38, 0.0, 1.0) * 3.1415927)) * ba + (t - sin(t * 6.2831853) / 6.2831853) * (1.0 - ba)
+    }
+    // Beats into the eight-beat phrase.
+    lb_clock_v: fn() -> float {
+        // BEAT: below full BEAT the phrase runs half a beat late, so the
+        // turns start and land between the beats.
+        let b = self.beat - 0.5 * (1.0 - clamp(self.beat_amt(), 0.0, 1.0))
+        return b - 8.0 * floor(b / 8.0)
+    }
+    // (every, turn length, ripple spread, when the downbeat turn starts),
+    // in beats.
+    lb_plan_v: fn() -> vec4 {
+        let q = clamp(self.speed(), 0.0, 1.0)
+        let e = if q < 0.333 { 4.0 } else { if q < 0.667 { 2.0 } else { 1.0 } }
+        let d = if e > 3.0 { 1.5 } else { if e > 1.5 { 1.0 } else { 0.56 } }
+        let s = if e > 3.0 { 1.1 } else { if e > 1.5 { 0.9 } else { 0.5 } }
+        return vec4(e, d, s, 8.0 - 0.5 * d - 0.15 * s)
+    }
+    // The cube's quarter turns at u beats into the phrase, `dl` beats late
+    // in the ripple: the downbeat turn (the whole wall all but together,
+    // centred on the downbeat, so it starts in the last phrase), then the
+    // rippling march turns, then the next downbeat turn starting.
+    lb_turns_v: fn(u: float, dl0: float) -> float {
+        let pl = self.lb_plan_v()
+        // BEAT: below full BEAT the ripple spreads over the whole gap to the
+        // next turn, so only a few cubes swing at any moment, and the
+        // downbeat turn ripples over the wall like the others instead of
+        // turning it all but together.
+        let ba = clamp(self.beat_amt(), 0.0, 1.0)
+        let dl = dl0 * (ba + (1.0 - ba) * max(pl.z, pl.x - pl.y) / pl.z)
+        let bs = pl.w + (0.3 * ba + (1.0 - ba)) * dl
+        let mut k = self.lb_ease_v((u + 8.0 - bs) / pl.y) - 1.0 + self.lb_ease_v((u - bs) / pl.y)
+        for i in 1..8 {
+            let t = float(i) * pl.x
+            if t + pl.z + pl.y <= pl.w + 0.05 {
+                k = k + self.lb_ease_v((u - t - dl) / pl.y)
+            }
+        }
+        return k
+    }
+    lb_delay_v: fn(col: float, row: float, lt: vec4) -> float {
+        let pl = self.lb_plan_v()
+        let fx = col / max(lt.x - 1.0, 1.0)
+        let fy = row / max(lt.y - 1.0, 1.0)
+        let j = fract(sin((col * 7.13 + row * 3.31) * 12.9898) * 43758.5453) - 0.5
+        return max(pl.z * (0.62 * fx + 0.38 * fy) + 0.08 * j, 0.0)
+    }
+    lb_surface: fn(uv: vec2) -> vec3 {
+        let lt = self.lb_lat_v()
+        let j = floor(self.attr.x + 0.5)
+        if j > lt.x * lt.y - 0.5 {
+            return vec3(0.0, 0.0, -80.0)
+        }
+        let row = floor(j / lt.x)
+        let col = j - row * lt.x
+        let odd = row - 2.0 * floor(row / 2.0)
+        let cx = (col - (lt.x - 1.0) * 0.5 + 0.5 * odd - 0.25) * lt.w
+        let cy = ((lt.y - 1.0) * 0.5 - row) * lt.w
+        // The net folded: grid point (gx, gy) to a cube corner.
+        let gx = floor(uv.x * 4.0 + 0.5)
+        let gy = floor(uv.y * 3.0 + 0.5)
+        let xs = step(1.5, gx) * (1.0 - step(3.5, gx))
+        let zs = step(0.5, gx) * (1.0 - step(2.5, gx))
+        let mid = step(0.5, gy) * (1.0 - step(2.5, gy))
+        // The turn about the cube's own upright (the face on the right
+        // comes round to the front); the cube draws in a little as it
+        // turns, so its corners clear its neighbours'.
+        let k = self.lb_turns_v(self.lb_clock_v(), self.lb_delay_v(col, row, lt))
+        let half = 0.5 * lt.z * (1.0 - 0.06 * sin(fract(k) * 3.1415927))
+        let p0 = vec3(xs * 2.0 - 1.0, 1.0 - 2.0 * step(1.5, gy), mid * (zs * 2.0 - 1.0) - (1.0 - mid)) * half
+        let a = 0.0 - 1.5707963 * k
+        let p1 = vec3(p0.x * cos(a) + p0.z * sin(a), p0.y, p0.z * cos(a) - p0.x * sin(a))
+        // LEAN: the upright tipped back so the lids show.
+        let l = 0.05 + 0.4 * clamp(self.lean(), 0.0, 1.0)
+        let p2 = vec3(p1.x, p1.y * cos(l) - p1.z * sin(l), p1.y * sin(l) + p1.z * cos(l))
+        return vec3(cx, cy, 0.0) + p2
+    }
+    // ---- INSIDE CUBE (vertex stage)
+    // Wall f at uv (v down), read upright from inside: 0 back, 1 left,
+    // 2 right, 3 floor, 4 ceiling; the mouth at z = 1.
+    ic_wall_v: fn(f: float, uv: vec2) -> vec3 {
+        let a = uv.x * 2.0 - 1.0
+        let b = 1.0 - uv.y * 2.0
+        let mut p = vec3(a, b, -1.0)
+        if f > 0.5 {
+            p = vec3(-1.0, b, 0.0 - a)
+        }
+        if f > 1.5 {
+            p = vec3(1.0, b, a)
+        }
+        if f > 2.5 {
+            p = vec3(a, -1.0, 0.0 - b)
+        }
+        if f > 3.5 {
+            p = vec3(a, 1.0, b)
+        }
+        return p
+    }
+    // Pose k of four: (yaw, pitch, roll, z of the eye).
+    ic_key_v: fn(k: float) -> vec4 {
+        let mut p = vec4(0.2, 0.07, 0.21, 0.7)
+        if k > 0.5 {
+            p = vec4(0.03, -0.07, -0.2, 2.15)
+        }
+        if k > 1.5 {
+            p = vec4(0.15, 0.1, -0.17, 0.62)
+        }
+        if k > 2.5 {
+            p = vec4(-0.2, -0.05, 0.17, 0.8)
+        }
+        return p
+    }
+    ic_pose_v: fn() -> vec4 {
+        let q = clamp(self.speed(), 0.0, 1.0)
+        let every = if q < 0.33 { 8.0 } else { if q < 0.67 { 4.0 } else { 2.0 } }
+        let b = self.beat / every
+        let k = floor(b)
+        let u = clamp((b - k) / 0.75, 0.0, 1.0)
+        // BEAT: below full BEAT the move spreads over the whole period with
+        // a soft swell of speed, so the view glides on from pose to pose,
+        // slowing as it passes each, with no hold and no landing on the bar.
+        let ba = clamp(self.beat_amt(), 0.0, 1.0)
+        let ul = b - k
+        let e = u * u * u * (u * (u * 6.0 - 15.0) + 10.0) * ba + (ul - sin(ul * 6.2831853) / 6.2831853) * (1.0 - ba)
+        let k0 = k - 4.0 * floor(k / 4.0)
+        let k1 = k0 + 1.0 - 4.0 * step(2.5, k0)
+        let p = mix(self.ic_key_v(k0), self.ic_key_v(k1), e)
+        let sv = clamp(self.sway(), 0.0, 1.0)
+        let sw = min(2.0 * sv, 1.0) + max(sv - 0.5, 0.0)
+        // A narrow frame turns less and steps out less far.
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let ys = mix(0.6, 1.0, smoothstep(0.6, 1.2, asp))
+        let z = min(p.w, 1.0) + max(p.w - 1.0, 0.0) * mix(0.75, 1.0, smoothstep(0.6, 1.4, asp))
+        return vec4(p.x * sw * ys, p.y * sw, p.z * sw, z)
+    }
+    ic_surface: fn(uv: vec2) -> vec3 {
+        let f = floor(self.attr.x + 0.5)
+        let p = self.ic_wall_v(f, uv)
+        let ps = self.ic_pose_v()
+        let eye = vec3(0.0 - 0.2 * ps.x, 0.15 * ps.y, ps.w)
+        let d = p - eye
+        let cy = cos(ps.x)
+        let sy = sin(ps.x)
+        let a = vec3(d.x * cy - d.z * sy, d.y, d.x * sy + d.z * cy)
+        let cp = cos(ps.y)
+        let sp = sin(ps.y)
+        let b = vec3(a.x, a.y * cp + a.z * sp, a.z * cp - a.y * sp)
+        let cr = cos(ps.z)
+        let sr = sin(ps.z)
+        let c = vec3(b.x * cr + b.y * sr, b.y * cr - b.x * sr, b.z)
+        // Fit: a narrow frame widens its view so its width still spans
+        // about 82 degrees (the back wall's words whole at every pose).
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let s = min(1.0, asp * 0.8098 / (0.86 + 0.24 * clamp(self.sway() * 2.0 - 1.0, 0.0, 1.0)))
+        return vec3(c.x * s, c.y * s, c.z)
+    }
+    // ---- the pixel stage
+    look: fn() -> vec4 {
+        let f = min(floor(clamp(self.p.x, 0.0, 1.0) * 7.0), 6.0)
+        if self.face < 5.5 {
+            // The glyphs in the picture: white; CUBE tints each letter
+            // with its ordinal (green = t).
+            if f > 0.5 && f < 1.5 {
+                return vec4(1.0, clamp(self.attr.x, 0.0, 1.0), 0.0, 1.0)
+            }
+            return vec4(1.0, 1.0, 1.0, 1.0)
+        }
+        if f < 0.5 {
+            return self.stairs_look()
+        }
+        if f < 1.5 {
+            return self.cube_look()
+        }
+        if f < 2.5 {
+            return self.trail_look()
+        }
+        if f < 3.5 {
+            return self.pl_look()
+        }
+        if f < 4.5 {
+            return self.lc_look()
+        }
+        if f < 5.5 {
+            return self.lb_look()
+        }
+        return self.ic_look()
+    }
+    // ---- STAIRS (pixel stage)
+    // The climb in faces at beat bt: a face a step, a step every 4, 2 or
+    // 1 beats (SPEED), each step eased (a gentle start, a firm landing),
+    // held until the next. BEAT: below full BEAT face j climbs on its own
+    // clock, lagged by its own share of the step (spread evenly, in a
+    // scattered order), so the faces roll their lines up one by one at
+    // their own moments, still a face a step, and most stand still and
+    // read at any time.
+    climb_at: fn(bt: float, j: float) -> float {
+        let q = clamp(self.p.y, 0.0, 1.0)
+        let every = if q < 0.33 { 4.0 } else { if q < 0.67 { 2.0 } else { 1.0 } }
+        let ba = clamp(self.beat_amt(), 0.0, 1.0)
+        let calm = 1.0 - ba
+        let b = (bt - fract(j * 0.618034) * every * calm) / every
+        let k = floor(b)
+        let u = clamp((b - k) * every / ((0.45 + 0.25 * every) * ba + (0.1 + 0.3 * every) * calm), 0.0, 1.0)
+        let e = u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
+        return k + e
+    }
+    stairs_look: fn() -> vec4 {
+        let j = floor(self.attr.x + 0.5)
+        let i = floor((j + 0.5) / 2.0)
+        let tread = j - i * 2.0
+        let f = clamp(self.luv.y, 0.0, 1.0)
+        // The line under this pixel: its place along the profile less the
+        // climb; the line's own number names it.
+        let cl = self.climb_at(self.beat, j)
+        let s = j + f - cl
+        let row = floor(s)
+        let fy = s - row
+        // Across: the face is the cell, so the line sits whole and centred.
+        let tu = clamp(self.luv.x, 0.0, 1.0) * 7.5 / 8.0
+        // The smear: while a step moves, taps along the climb.
+        let cl2 = self.climb_at(self.beat - 0.05, j)
+        let vel = clamp((cl - cl2) * knob(self.p.w), 0.0, 0.5)
+        let mut acc = 0.0
+        let mut wsum = 0.0
+        for t in 0..5 {
+            let o = (float(t) / 4.0 - 0.5) * vel
+            let yy = fract(fy + o)
+            let px = self.picture(vec2(tu, clamp(1.0 - yy, 0.0, 1.0)))
+            let wt = 1.0 - abs(float(t) - 2.0) * 0.2
+            acc = acc + clamp(dot(px.xyz, vec3(0.299, 0.587, 0.114)), 0.0, 1.0) * wt
+            wsum = wsum + wt
+        }
+        let raw = acc / wsum
+        let fw = clamp(abs(dFdx(raw)) + abs(dFdy(raw)), 0.04, 0.5)
+        let cut = smoothstep(0.5 - fw, 0.5 + fw, raw)
+        let ink = mix(cut, raw, smoothstep(0.02, 0.08, vel))
+        // Risers black with white type, treads white with black type; one
+        // line in seven red.
+        let red = 1.0 - step(0.5, wrap(row, 7.0))
+        let paper = mix(self.col_b.xyz, self.col_a.xyz * 0.95, tread)
+        let type_c = mix(mix(self.col_a.xyz, self.col_bg.xyz, tread), self.col_c.xyz, red)
+        let rgb0 = mix(paper, type_c, ink)
+        // The nosing: a pale hairline along a riser's top edge, a soft
+        // shadow at a tread's back where it meets the next riser; the
+        // step's ends a thin line.
+        let ew = max(abs(dFdx(f)) + abs(dFdy(f)), 0.0001)
+        let nose = (1.0 - tread) * (1.0 - smoothstep(0.0, 1.5 * ew, 1.0 - f - 0.012)) * 0.5
+        let back = tread * smoothstep(0.55, 1.0, f) * 0.25
+        let uw = max(abs(dFdx(self.luv.x)) + abs(dFdy(self.luv.x)), 0.0001)
+        let ends = (1.0 - smoothstep(0.0, 1.5 * uw, min(self.luv.x, 1.0 - self.luv.x) - 0.002)) * (1.0 - tread) * 0.35
+        // Light: treads take the key full, risers less; the flight sinks
+        // into the dark toward its far end and its foot.
+        let key = if tread > 0.5 { 1.0 } else { 0.84 }
+        let fade = smoothstep(27.5, 20.0, i) * smoothstep(0.0, 4.0, i)
+        let rgb = (rgb0 * (1.0 - back) + vec3(nose + ends, nose + ends, nose + ends)) * key * fade
+        return vec4(rgb, 1.0)
+    }
+    // ---- CUBE (pixel stage)
+    // The picture's ink and letter at uv: (ink, letter ordinal 0..1).
+    letter_at: fn(uv: vec2) -> vec2 {
+        let px = self.picture(uv)
+        let ink = clamp(px.x, 0.0, 1.0)
+        return vec2(ink, px.y / max(px.x, 0.02))
+    }
+    // How much of a line is set (0..1) and its newest letter, from the
+    // reveal r: (shown, newest).
+    set_mask: fn(t: float, r: float) -> vec2 {
+        let n = max(self.k_text.z, 1.0)
+        let idx = floor(t * (n - 1.0) + 0.5)
+        let shown = step(idx + 0.5, r * n)
+        let newest = shown * step(r * n - 1.5, idx) * step(r, 0.999)
+        return vec2(shown, newest)
+    }
+    cube_look: fn() -> vec4 {
+        let f = floor(self.attr.x + 0.5)
+        let uv = self.luv
+        let white = step(abs(f - 0.0), 0.5) + step(abs(f - 4.0), 0.5)
+        let paper = mix(self.col_b.xyz, self.col_a.xyz, white)
+        let inkc = mix(self.col_a.xyz, self.col_bg.xyz, white)
+        // How far this face has swung into view sets its type.
+        let nn = self.n()
+        let vd = self.vd()
+        let facing = clamp(dot(nn, vd), 0.0, 1.0)
+        let lo = 0.03 + 0.1 * clamp(self.p_b.w, 0.0, 1.0)
+        let r_title = smoothstep(lo, lo + 0.22, facing)
+        // The grid: N cells a side, hairlines, a firmer border.
+        let q = clamp(self.p_b.z, 0.0, 1.0)
+        let cells = if q < 0.33 { 4.0 } else { if q < 0.67 { 6.0 } else { 8.0 } }
+        let g = uv * cells
+        let gf = abs(fract(g) - 0.5)
+        let gw = vec2(max(abs(dFdx(g.x)) + abs(dFdy(g.x)), 0.0001), max(abs(dFdx(g.y)) + abs(dFdy(g.y)), 0.0001))
+        let lx = 1.0 - clamp((0.5 - gf.x) / gw.x - 0.35, 0.0, 1.0)
+        let ly = 1.0 - clamp((0.5 - gf.y) / gw.y - 0.35, 0.0, 1.0)
+        let gridl = max(lx, ly) * 0.42
+        let ew = max(abs(dFdx(uv.x)) + abs(dFdy(uv.x)), 0.0001)
+        let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y))
+        let border = 1.0 - smoothstep(0.0, 1.5 * ew, edge - 0.006)
+        // THE PARAGRAPH: the block over the face inside half a cell.
+        let m0 = 0.5 / cells
+        let puv = (uv - vec2(m0, m0)) / (1.0 - 2.0 * m0)
+        let pin = step(0.0, puv.x) * step(puv.x, 1.0) * step(0.0, puv.y) * step(puv.y, 1.0)
+        let la = self.letter_at(clamp(puv, vec2(0.0, 0.0), vec2(1.0, 1.0)))
+        let sm = self.set_mask(la.y, r_title)
+        let fw = clamp(abs(dFdx(la.x)) + abs(dFdy(la.x)), 0.04, 0.5)
+        let para = smoothstep(0.5 - fw, 0.5 + fw, la.x) * pin * sm.x
+        let para_new = para * sm.y
+        let mut rgb = mix(paper, inkc, gridl)
+        rgb = mix(rgb, inkc, para)
+        rgb = mix(rgb, self.col_c.xyz, para_new)
+        rgb = mix(rgb, mix(self.col_a.xyz * 0.7, self.col_bg.xyz, white), border)
+        // Light: a soft key from above the camera's left.
+        let key = max(dot(nn, normalize(vec3(-0.35, 0.8, 0.5))), 0.0)
+        let lit = min(0.66 + 0.28 * key + 0.12 * facing, 1.0)
+        return vec4(rgb * lit, 1.0)
+    }
+    // ---- CUBE TRAIL (pixel stage)
+    trail_look: fn() -> vec4 {
+        let id = floor(self.attr.x + 0.5)
+        let e = floor(id / 9.0 + 0.001)
+        let ci = id - e * 9.0
+        let lead = 1.0 - step(0.5, abs(ci - 4.0))
+        // The face of the net and its own uv (0,0 top left from outside).
+        let gu = clamp(self.luv.x * 4.0, 0.0, 3.999)
+        let gv = clamp(self.luv.y * 3.0, 0.0, 2.999)
+        let fuv = vec2(fract(gu), fract(gv))
+        // A flat normal from the surface itself, toward the eye.
+        let dx = dFdx(self.wpos)
+        let dy = dFdy(self.wpos)
+        let mut nn = normalize(cross(dx, dy))
+        let vd = self.vd()
+        if dot(nn, vd) < 0.0 {
+            nn = 0.0 - nn
+        }
+        let facing = clamp(dot(nn, vd), 0.0, 1.0)
+        let kd = normalize(vec3(-0.45, 0.6, 0.66))
+        let key = max(dot(nn, kd), 0.0)
+        let ink = self.ink(fuv)
+        // The cube's edges: a white hairline round every face.
+        let d = min(min(fuv.x, 1.0 - fuv.x), min(fuv.y, 1.0 - fuv.y))
+        let fw = self.fwidth(d)
+        let edge = 1.0 - smoothstep(fw * 0.7, fw * 1.9, d)
+        // The lead cube's mark: a small red arrow at the top right of
+        // every face, pointing the way the title reads.
+        let ap = fuv - vec2(0.84, 0.16)
+        let aw = 0.055
+        let fa = self.fwidth(fuv.x) * 1.5
+        let tri = (aw - ap.x) * 0.55 - abs(ap.y)
+        let arrow = smoothstep(0.0, fa, tri) * smoothstep(0.0, fa, ap.x + aw) * lead
+        // Faces near black, lit a touch from the upper left; type white.
+        let ground = self.col_b.xyz * (0.7 + 1.4 * key + 0.5 * facing)
+        let typec = self.col_a.xyz * (0.72 + 0.28 * facing)
+        let mut rgb = ground.mix(typec, ink)
+        // BEAT: the edges' glint on the beat shrinks with BEAT.
+        rgb = rgb.mix(self.col_a.xyz * (0.78 + 0.16 * facing + 0.12 * self.pulse * clamp(self.beat_amt(), 0.0, 1.0)), edge)
+        rgb = rgb.mix(self.col_c.xyz * (0.75 + 0.3 * facing), arrow)
+        // The trail fades with its age.
+        let age = e / 16.0
+        let dim = 1.0 - step(0.5, e) * (0.25 + 0.75 * age)
+        return vec4(rgb * dim, 1.0)
+    }
+    // ---- PILLAR (pixel stage): the same measures
+    pl_pillar_p: fn() -> vec4 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let tv = 1.0 / sqrt(1.0 + asp * asp)
+        let th = tv * asp
+        let a0 = min(8.0, 0.72 * self.k_misc.z / max(self.k_misc.w, 0.001) + 0.3024)
+        let nt = clamp(floor(4.5 / a0), 1.0, 3.0)
+        let ae = a0 * nt
+        // Seen from below (the view tipped up 0.2): the foot of the frame
+        // sees the pillar nearest, so it is fitted there.
+        let lo = atan(tv) - 0.2
+        let foot = 1.0 / (0.98006658 - tan(lo) * 0.19866933)
+        let mw = mix(0.9, 0.64, smoothstep(0.6, 1.8, asp)) / (1.0 + 0.3 * clamp(self.p_b.y, 0.0, 1.0)) / foot
+        let cw = 0.70710678 * (1.0 / (mw * th) - 1.0)
+        let cr = 2.3 / (2.0 * tv * ae)
+        let c = max(max(cw, cr), 0.45)
+        let up = (c + 0.95) * tan(atan(tv) + 0.2) - c * 0.20271004
+        let down = (c + 0.95) * tan(lo) + c * 0.20271004
+        let rows = ceil(max(up, down) * ae) + 1.0
+        return vec4(a0, nt, 2.0 * min(rows, 30.0) + 1.0, c)
+    }
+    // The phrase clock and the moves, as the kernel has them.
+    pl_q5_p: fn(x: float) -> float {
+        let t = clamp(x, 0.0, 1.0)
+        if t < 0.5 {
+            return 16.0 * t * t * t * t * t
+        }
+        let r = 1.0 - t
+        return 1.0 - 16.0 * r * r * r * r * r
+    }
+    pl_moves_p: fn(u: float, mv: float, dl: float) -> float {
+        return self.pl_q5_p((u + 0.6 * mv - dl) / mv) + self.pl_q5_p((u - dl - 4.0 + 0.5 * mv) / mv) + self.pl_q5_p((u - 8.0 + 0.6 * mv - dl) / mv)
+    }
+    // BEAT: the moves blended toward the steady slide, as the kernel has it.
+    pl_slid_p: fn(u: float, mv: float, dl: float) -> float {
+        let ba = clamp(self.beat_amt(), 0.0, 1.0)
+        return self.pl_moves_p(u, mv, dl) * ba + (u - dl + 2.0 + 0.1 * mv) * 0.25 * (1.0 - ba)
+    }
+    pl_look: fn() -> vec4 {
+        let pg = self.pl_pillar_p()
+        let j = floor(self.attr.x + 0.5)
+        let u = clamp(self.luv.x, 0.0, 1.0)
+        let v = clamp(self.luv.y, 0.0, 1.0)
+        // The row (0 across the middle of the frame, up positive) and the height in it.
+        let rp = (0.5 - v) * pg.z
+        let rr = floor(rp + 0.5)
+        let fy = rp + 0.5 - rr
+        // Along the band: tiles from the left face's far edge, each row a
+        // quarter tile further on; the row's strip.
+        let b = (j + u) * pg.y
+        let ut = fract(b - rr * 0.25)
+        let s = min(abs(rr), 7.0)
+        let pv = (s + 1.0 - clamp(fy, 0.02, 0.98)) / 8.0
+        let tile = pg.x / 8.0
+        // The smear: while the band slides, taps back along its path.
+        let mv = 2.3 - 1.3 * clamp(self.p.y, 0.0, 1.0)
+        let lg = 0.1 * clamp(self.p_c.z, 0.0, 1.0)
+        let u0 = self.beat - 8.0 * floor(self.beat / 8.0)
+        let vel = self.pl_slid_p(u0, mv, s * lg) - self.pl_slid_p(u0 - 0.06, mv, s * lg)
+        let sm = clamp(vel * 0.5 * knob(self.p.w), 0.0, 0.16)
+        // The word where it is now (filtered), and eleven taps back along
+        // its path that count only while it moves.
+        let mv_on = smoothstep(0.002, 0.02, sm)
+        let mut acc = self.ink(vec2(clamp(ut, 0.0005, 0.9995) * tile, pv))
+        let mut wsum = 1.0
+        for t in 1..12 {
+            let f = float(t) / 11.0
+            let q = vec2(clamp(fract(ut + f * sm), 0.0005, 0.9995) * tile, pv)
+            let px = clamp(dot(self.pic_tex.sample(q).xyz, vec3(0.299, 0.587, 0.114)), 0.0, 1.0)
+            let wt = (1.0 - 0.75 * f) * mv_on
+            acc = acc + px * wt
+            wsum = wsum + wt
+        }
+        let raw = acc / wsum
+        let fw = clamp(abs(dFdx(raw)) + abs(dFdy(raw)), 0.04, 0.5)
+        let cut = smoothstep(0.5 - fw, 0.5 + fw, raw)
+        let ink = mix(cut, min(raw * 1.4, 1.0), smoothstep(0.01, 0.05, sm))
+        // Light: the left face takes the key, the right face less; the far
+        // parts of the faces and the rows far from the middle sink into grey.
+        let key = if j < 0.5 { 1.0 } else { 0.8 }
+        let far = if j < 0.5 { 1.0 - u } else { u }
+        let vfall = 1.0 - 0.4 * smoothstep(1.5, 7.0, abs(rp))
+        let lit = key * (1.0 - 0.38 * far) * vfall
+        // The row rules: a grey hairline where two rows meet.
+        let fr = max(abs(dFdx(rp)) + abs(dFdy(rp)), 0.0001)
+        let er = min(fy, 1.0 - fy)
+        let rule = 1.0 - smoothstep(0.4 * fr, 1.2 * fr, er)
+        // The near edge: a thin red line; the far edges a grey one.
+        let fu = max(abs(dFdx(u)) + abs(dFdy(u)), 0.0001)
+        let dn = if j < 0.5 { 1.0 - u } else { u }
+        let df = if j < 0.5 { u } else { 1.0 - u }
+        let edge_n = 1.0 - smoothstep(0.7 * fu, 1.5 * fu, dn)
+        let edge_f = 1.0 - smoothstep(0.5 * fu, 1.3 * fu, df)
+        let paper = self.col_b.xyz * (0.8 + 0.5 * key)
+        let mut rgb = paper.mix(self.col_a.xyz * 0.2, rule)
+        rgb = rgb.mix(self.col_a.xyz * 0.35, edge_f)
+        rgb = rgb.mix(self.col_c.xyz / max(lit, 0.3), edge_n)
+        rgb = rgb.mix(self.col_a.xyz, ink)
+        return vec4(rgb * lit, 1.0)
+    }
+    // ---- LETTER CUBE (pixel stage): the print
+    lc_look: fn() -> vec4 {
+        let f = floor(self.attr.x + 0.5)
+        let row = floor(f / 3.0 + 0.001)
+        let col = f - 3.0 * row
+        let uv = clamp(self.luv, vec2(0.0, 0.0), vec2(1.0, 1.0))
+        let puv = vec2((col + uv.x) / 3.0, (row + uv.y) / 2.0)
+        let raw = self.ink(puv)
+        let fw = clamp(self.fwidth(raw), 0.04, 0.5)
+        let ink = smoothstep(0.5 - fw, 0.5 + fw, raw)
+        let nn = self.n()
+        let vd = self.vd()
+        let facing = clamp(dot(nn, vd), 0.0, 1.0)
+        let tone = 0.3 + 0.7 * pow(facing, 0.7)
+        let typec = self.col_b.xyz.mix(self.col_a.xyz, tone)
+        let mut rgb = self.col_bg.xyz.mix(typec, ink)
+        // Red crop marks in the corners of the face square to the eye.
+        let sq = smoothstep(0.965, 0.995, abs(nn.z))
+        let dx = min(uv.x, 1.0 - uv.x)
+        let dy = min(uv.y, 1.0 - uv.y)
+        let m = 0.045
+        let arm = 0.11
+        let t = 0.006
+        let ew = max(self.fwidth(uv.x) + self.fwidth(uv.y), 0.0005)
+        let hx = (1.0 - smoothstep(t - ew, t + ew, abs(dy - m))) * step(m - t, dx) * (1.0 - smoothstep(m + arm - ew, m + arm + ew, dx))
+        let hy = (1.0 - smoothstep(t - ew, t + ew, abs(dx - m))) * step(m - t, dy) * (1.0 - smoothstep(m + arm - ew, m + arm + ew, dy))
+        let mark = max(hx, hy) * sq
+        rgb = rgb.mix(self.col_c.xyz, mark)
+        return vec4(rgb, 1.0)
+    }
+    // ---- LETTER CUBES (pixel stage, the same clock)
+    lb_lat_p: fn() -> vec4 {
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let hh = 3.4009
+        let a = 2.0 * hh * min(asp, 1.0) / (5.0 + 2.0 * clamp((1.78 - asp) / 1.22, 0.0, 1.0))
+        let sp = clamp(self.spread(), 0.0, 1.0)
+        let pitch = a * (1.25 + 0.24 * min(sp, 0.5) + 0.5 * max(sp - 0.5, 0.0))
+        return vec4(ceil(2.0 * hh * asp / pitch) + 2.0, ceil(2.0 * hh / pitch) + 2.0, a, pitch)
+    }
+    lb_ease_p: fn(x: float) -> float {
+        let t = clamp(x, 0.0, 1.0)
+        let a = t * t * t
+        let b = (1.0 - t) * (1.0 - t) * (1.0 - t)
+        // BEAT: below full BEAT a soft ease (a smooth swell of speed) with
+        // no settle past the mark.
+        let ba = clamp(self.beat_amt(), 0.0, 1.0)
+        return (a / max(a + b, 0.000001) + 0.05 * sin(clamp((t - 0.62) / 0.38, 0.0, 1.0) * 3.1415927)) * ba + (t - sin(t * 6.2831853) / 6.2831853) * (1.0 - ba)
+    }
+    lb_clock_p: fn() -> float {
+        // BEAT: below full BEAT the phrase runs half a beat late, so the
+        // turns start and land between the beats.
+        let b = self.beat - 0.5 * (1.0 - clamp(self.beat_amt(), 0.0, 1.0))
+        return b - 8.0 * floor(b / 8.0)
+    }
+    lb_plan_p: fn() -> vec4 {
+        let q = clamp(self.speed(), 0.0, 1.0)
+        let e = if q < 0.333 { 4.0 } else { if q < 0.667 { 2.0 } else { 1.0 } }
+        let d = if e > 3.0 { 1.5 } else { if e > 1.5 { 1.0 } else { 0.56 } }
+        let s = if e > 3.0 { 1.1 } else { if e > 1.5 { 0.9 } else { 0.5 } }
+        return vec4(e, d, s, 8.0 - 0.5 * d - 0.15 * s)
+    }
+    // (turns, march turns in a phrase).
+    lb_turns_p: fn(u: float, dl0: float) -> vec2 {
+        let pl = self.lb_plan_p()
+        // BEAT: below full BEAT the ripple spreads over the whole gap to the
+        // next turn, so only a few cubes swing at any moment, and the
+        // downbeat turn ripples over the wall like the others instead of
+        // turning it all but together.
+        let ba = clamp(self.beat_amt(), 0.0, 1.0)
+        let dl = dl0 * (ba + (1.0 - ba) * max(pl.z, pl.x - pl.y) / pl.z)
+        let bs = pl.w + (0.3 * ba + (1.0 - ba)) * dl
+        let mut k = self.lb_ease_p((u + 8.0 - bs) / pl.y) - 1.0 + self.lb_ease_p((u - bs) / pl.y)
+        let mut n = 0.0
+        for i in 1..8 {
+            let t = float(i) * pl.x
+            if t + pl.z + pl.y <= pl.w + 0.05 {
+                k = k + self.lb_ease_p((u - t - dl) / pl.y)
+                n = n + 1.0
+            }
+        }
+        return vec2(k, n)
+    }
+    lb_delay_p: fn(col: float, row: float, lt: vec4) -> float {
+        let pl = self.lb_plan_p()
+        let fx = col / max(lt.x - 1.0, 1.0)
+        let fy = row / max(lt.y - 1.0, 1.0)
+        let j = fract(sin((col * 7.13 + row * 3.31) * 12.9898) * 43758.5453) - 0.5
+        return max(pl.z * (0.62 * fx + 0.38 * fy) + 0.08 * j, 0.0)
+    }
+    lb_look: fn() -> vec4 {
+        let lt = self.lb_lat_p()
+        let j = floor(self.attr.x + 0.5)
+        let row = floor(j / lt.x)
+        let col = j - row * lt.x
+        let dl = self.lb_delay_p(col, row, lt)
+        let u = self.lb_clock_p()
+        let tk = self.lb_turns_p(u, dl)
+        let k = tk.x
+        let jj = tk.y
+        let kk = floor(k)
+        let vel = (self.lb_turns_p(u + 0.04, dl).x - self.lb_turns_p(u - 0.04, dl).x) / 0.08
+        // The face of the net and its own uv (0,0 top left from outside).
+        let gu = clamp(self.luv.x * 4.0, 0.0, 3.999)
+        let gv = clamp(self.luv.y * 3.0, 0.0, 2.999)
+        let fc = floor(gu)
+        let band = step(0.5, gv) * (1.0 - step(2.0, gv))
+        let lid = 1.0 - step(1.0, gv)
+        let fuv = vec2(fract(gu), fract(gv))
+        // Which turn brings this face to the front, and so its letter: 0
+        // the phrase from its start (the downbeat turn), each march one on;
+        // past the last march the next phrase's start, below 0 the last
+        // phrase's end. Every face carries letters, so the wall is never
+        // bare.
+        let mr = fc - kk - 4.0 * floor((fc - kk) / 4.0)
+        let m = kk - 1.0 + mr
+        let mo = m - (jj + 1.0) * step(jj + 0.5, m) + (jj + 1.0) * step(m, -0.5)
+        let incoming = step(abs(m - kk - 1.0), 0.1)
+        let back = step(abs(m - kk - 2.0), 0.1)
+        let fade_in = 1.0 - incoming * (1.0 - smoothstep(0.0, 0.1, k - kk))
+        // A new text: every letter blinks off for a frame as it changes.
+        let since = (self.time - self.k_view.z) * self.bpm / 60.0
+        let blink = mix(1.0, smoothstep(0.0, 0.1, since), step(0.001, self.k_view.z))
+        let vis = fade_in * (1.0 - back) * band * blink
+        // The stream: the rows read on from one to the next like a page,
+        // over the cubes whose letters stand whole in the frame (the front
+        // faces sit a half cube nearer the eye; a cube cut by an edge shows
+        // the neighbour the stream gives it). Rows in a running bond
+        // alternate their counts.
+        let asp = self.k_view.x / max(self.k_view.y, 1.0)
+        let near = 1.0 - 0.5 * lt.z / 16.0
+        let lim = (3.4009 * asp * near - 0.32 * lt.z) / (lt.w * near)
+        let base_e = 0.0 - (lt.x - 1.0) * 0.5 - 0.25
+        let base_o = base_e + 0.5
+        let c0e = ceil(0.0 - lim - base_e)
+        let c0o = ceil(0.0 - lim - base_o)
+        let ne = max(floor(lim - base_e) - c0e + 1.0, 1.0)
+        let no = max(floor(lim - base_o) - c0o + 1.0, 1.0)
+        let odd = row - 2.0 * floor(row / 2.0)
+        let qc = col - mix(c0e, c0o, odd)
+        let cy = ((lt.y - 1.0) * 0.5 - row) * lt.w
+        let qr = floor((3.4009 * near - cy * near - 0.32 * lt.z) / (lt.w * near))
+        let r0 = row - qr
+        let p0 = r0 - 2.0 * floor(r0 / 2.0)
+        let roff = ceil(qr / 2.0) * mix(ne, no, p0) + floor(qr / 2.0) * mix(no, ne, p0)
+        let pp = max(self.k_text.z + self.k_text.w, 1.0)
+        let q = qc + roff + mo
+        let slot = q - pp * floor(q / pp)
+        // The gap before each repeat (a short text marks only every few
+        // repeats, so the red stays sparse).
+        let rep = floor(q / pp)
+        let every = ceil(9.0 / pp)
+        let gap = step(pp - 1.5, slot)
+        let mark = gap * (1.0 - step(0.5, rep - every * floor(rep / every)))
+        let ay = floor(slot / 10.0)
+        let ax = slot - 10.0 * ay
+        // SMEAR: taps across the face while it turns.
+        let amt = clamp(abs(vel) * 0.09 * knob(self.smear()), 0.0, 0.3)
+        let mut acc = 0.0
+        for t in 0..9 {
+            let o = (float(t) / 8.0 - 0.5) * amt
+            let fu = clamp(fuv.x + o, 0.0, 1.0)
+            acc = acc + self.ink(vec2((ax + fu) / 10.0, (ay + fuv.y) / 10.0))
+        }
+        let raw = acc / 9.0
+        let fw = clamp(self.fwidth(raw), 0.04, 0.5)
+        let cut = smoothstep(0.5 - fw, 0.5 + fw, raw)
+        let ink = mix(cut, raw, smoothstep(0.02, 0.08, amt)) * vis * (1.0 - gap)
+        // The red arrow on the gap, pointing the way the phrase runs.
+        let ap = fuv - vec2(0.5, 0.5)
+        let aw = self.fwidth(fuv.x) + 0.0001
+        let hx = ap.x + 0.27
+        let sd_head = min(min(0.85 * hx - abs(ap.y), 0.24 - hx), hx)
+        let sd_shaft = min(min(ap.x + 0.05, 0.27 - ap.x), 0.07 - abs(ap.y))
+        let arrow = clamp(max(sd_head, sd_shaft) / aw + 0.5, 0.0, 1.0) * mark * vis
+        // A flat normal toward the eye.
+        let dx = dFdx(self.wpos)
+        let dy = dFdy(self.wpos)
+        let mut nn = normalize(cross(dx, dy))
+        let vd = self.vd()
+        if dot(nn, vd) < 0.0 {
+            nn = 0.0 - nn
+        }
+        let facing = clamp(dot(nn, vd), 0.0, 1.0)
+        let key = max(dot(nn, normalize(vec3(-0.4, 0.75, 0.55))), 0.0)
+        // The cube's edges: a grey hairline round every face.
+        let d = min(min(fuv.x, 1.0 - fuv.x), min(fuv.y, 1.0 - fuv.y))
+        let ew = self.fwidth(d)
+        let edge = 1.0 - smoothstep(ew * 0.6, ew * 1.8, d)
+        let ground = self.col_b.xyz * (0.55 + 1.3 * key + 0.35 * lid)
+        let typec = self.col_a.xyz * (0.5 + 0.5 * facing)
+        let mut rgb = ground.mix(typec, ink)
+        rgb = rgb.mix(self.col_c.xyz * (0.7 + 0.3 * facing), arrow)
+        rgb = rgb.mix(self.col_a.xyz * (0.22 + 0.16 * key), edge)
+        return vec4(rgb, 1.0)
+    }
+    // ---- INSIDE CUBE (pixel stage)
+    // Depth along the room at the wall's uv: z (1 mouth, -1 back).
+    ic_wall_z: fn(f: float, uv: vec2) -> float {
+        let a = uv.x * 2.0 - 1.0
+        let b = 1.0 - uv.y * 2.0
+        let mut z = -1.0
+        if f > 0.5 {
+            z = 0.0 - a
+        }
+        if f > 1.5 {
+            z = a
+        }
+        if f > 2.5 {
+            z = 0.0 - b
+        }
+        if f > 3.5 {
+            z = b
+        }
+        return z
+    }
+    ic_look: fn() -> vec4 {
+        let f = floor(self.attr.x + 0.5)
+        let uv = clamp(self.luv, vec2(0.0, 0.0), vec2(1.0, 1.0))
+        let back = 1.0 - step(0.5, f)
+        let flat = step(2.5, f)
+        let z = self.ic_wall_z(f, uv)
+        let dep = (1.0 - z) * 0.5
+        // ROWS strips a wall: 2, 3 or 4.
+        let q = clamp(self.rows(), 0.0, 1.0)
+        let rn = if q < 0.33 { 2.0 } else { if q < 0.67 { 3.0 } else { 4.0 } }
+        let rv = uv.y * rn
+        let r = min(floor(rv), rn - 1.0)
+        let fr = rv - r
+        // The block fitted into a strip.
+        let sh = self.k_share
+        let ab = max(sh.z, 0.05)
+        let fit_w = min(0.86, 0.74 / rn * ab)
+        let fit_h = fit_w / ab
+        let bx = (uv.x - 0.5) / fit_w
+        let by = (fr - 0.5) / (fit_h * rn)
+        let puv = clamp(vec2(0.5 + bx * 2.0 * sh.x, 0.5 + by * 2.0 * sh.y), vec2(0.001, 0.001), vec2(0.999, 0.999))
+        let inside = step(abs(bx), 0.53) * step(abs(by), 0.6)
+        let raw = self.ink(puv) * inside
+        let fw = clamp(abs(dFdx(raw)) + abs(dFdy(raw)), 0.04, 0.5)
+        let solid_ink = smoothstep(0.5 - fw, 0.5 + fw, raw)
+        // The outline: a ring of taps (dilate less erode).
+        let ox = 5.0 / self.k_pic.x
+        let oy = 5.0 / self.k_pic.y
+        let t1 = self.pic_tex.sample(puv + vec2(ox, 0.0)).x
+        let t2 = self.pic_tex.sample(puv - vec2(ox, 0.0)).x
+        let t3 = self.pic_tex.sample(puv + vec2(0.0, oy)).x
+        let t4 = self.pic_tex.sample(puv - vec2(0.0, oy)).x
+        let t5 = self.pic_tex.sample(puv + vec2(ox, oy) * 0.7071).x
+        let t6 = self.pic_tex.sample(puv - vec2(ox, oy) * 0.7071).x
+        let t7 = self.pic_tex.sample(puv + vec2(ox, 0.0 - oy) * 0.7071).x
+        let t8 = self.pic_tex.sample(puv - vec2(ox, 0.0 - oy) * 0.7071).x
+        let dil = max(max(max(t1, t2), max(t3, t4)), max(max(t5, t6), max(t7, t8)))
+        let ero = min(min(min(t1, t2), min(t3, t4)), min(min(t5, t6), min(t7, t8)))
+        let outline = clamp((dil - ero) * 1.4, 0.0, 1.0) * inside
+        // Strips alternate solid and outlined type; the walls' bands carry
+        // round the corners, the floor and ceiling start solid at the back.
+        let odd = r - 2.0 * floor(r * 0.5)
+        let solid = mix(odd, 1.0 - odd, flat)
+        let ink = mix(outline, solid_ink, solid)
+        // Greys for depth: the room darkens toward the open mouth.
+        let lum = 0.36 + 0.64 * smoothstep(0.0, 1.0, dep)
+        let ground = mix(self.col_bg.xyz, self.col_b.xyz, solid) * (0.5 + 0.5 * lum)
+        let typec = self.col_a.xyz * lum * mix(0.78, 1.0, solid)
+        let mut rgb = ground
+        // THE SCAN, once a cycle as the view lands deep in the room (the
+        // end of the second move): the back wall's red frame flares and a
+        // red ring peels off it and runs along the four walls toward the
+        // eye, a faint red wash behind it. A new text prints the same way:
+        // the back wall at once, the walls as the ring passes.
+        let qs = clamp(self.speed(), 0.0, 1.0)
+        let every = if qs < 0.33 { 8.0 } else { if qs < 0.67 { 4.0 } else { 2.0 } }
+        let lb = self.beat / every
+        let cb = lb - 4.0 * floor(lb / 4.0)
+        let since = (cb - 1.75) * every
+        let su = clamp(since / 1.6, 0.0, 1.0)
+        let se = su * su * (3.0 - 2.0 * su)
+        let scan = step(0.0, since) * (1.0 - step(1.6, since))
+        let zr = mix(9.0, 2.0 * se - 1.0, scan)
+        // BEAT: the scan's flare, ring and wash shrink with BEAT (none at 0);
+        // a new text still prints with its ring.
+        let sba = clamp(self.beat_amt(), 0.0, 1.0)
+        let flash = step(0.0, since) * exp(0.0 - since * 1.3) * sba
+        let ts = (self.time - self.k_view.z) * self.bpm / 60.0
+        let pu = clamp(ts / 1.2, 0.0, 1.0)
+        let printing = step(0.0, ts) * (1.0 - step(1.2, ts))
+        let zp = mix(9.0, 2.0 * pu * pu * (3.0 - 2.0 * pu) - 1.0, printing)
+        // (The back wall prints from a half-tone grey, never blank, so the
+        // first frame already reads.)
+        let bprint = 1.0 - step(0.0, ts) * (1.0 - smoothstep(0.0, 0.15, ts)) * 0.5
+        let printed = mix(1.0 - smoothstep(zp - 0.004, zp + 0.004, z), bprint, back)
+        let pflash = step(0.0, ts) * exp(0.0 - max(ts, 0.0) * 1.6)
+        rgb = mix(ground, typec, ink * printed)
+        // The seams: the back wall's rim red, the long seams grey, the
+        // mouth's rim white.
+        let lat = mix(uv.y, uv.x, flat)
+        let d_back = mix(1.0 - dep, min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y)), back)
+        let d_mouth = dep + back * 10.0
+        let d_long = min(lat, 1.0 - lat) + back * 10.0
+        let ew = max(abs(dFdx(uv.x)) + abs(dFdy(uv.x)) + abs(dFdx(uv.y)) + abs(dFdy(uv.y)), 0.0001)
+        let fl = max(flash, pflash)
+        let red_l = 1.0 - smoothstep(0.0, 1.2 * ew, d_back - 0.004 - 0.004 * fl)
+        let red_g = exp(0.0 - d_back * mix(40.0, 18.0, fl)) * (0.18 + 0.16 * fl)
+        let grey_l = 1.0 - smoothstep(0.0, 1.2 * ew, d_long - 0.002)
+        let rim_l = 1.0 - smoothstep(0.0, 1.2 * ew, d_mouth - 0.004)
+        // The rings on the four walls (z, not the back wall).
+        let zw = max(abs(dFdx(z)) + abs(dFdy(z)), 0.0001)
+        let ring_s = (1.0 - smoothstep(0.0, 1.2 * zw, abs(z - zr) - 0.006)) * sba
+        let ring_p = 1.0 - smoothstep(0.0, 1.2 * zw, abs(z - zp) - 0.006)
+        let ring = max(ring_s, ring_p) * (1.0 - back)
+        let wash = (exp(0.0 - max(zr - z, 0.0) * 4.0) * step(z, zr) * scan * sba + exp(0.0 - max(zp - z, 0.0) * 4.0) * step(z, zp) * printing) * 0.1 * (1.0 - back)
+        rgb = mix(rgb, self.col_a.xyz * 0.42 * lum, grey_l)
+        rgb = mix(rgb, self.col_a.xyz * 0.7, rim_l)
+        rgb = rgb + self.col_c.xyz * (red_g + wash)
+        rgb = mix(rgb, self.col_c.xyz, max(red_l, ring))
+        return vec4(rgb, 1.0)
+    }
+    // The ground: plain colour bg; CUBE TRAIL and LETTER CUBES add a faint
+    // pool of light in the middle.
+    backdrop: fn() -> vec4 {
+        let f = min(floor(clamp(self.p.x, 0.0, 1.0) * 7.0), 6.0)
+        if f > 1.5 && f < 2.5 {
+            let aspect = self.k_view.x / max(self.k_view.y, 1.0)
+            let c = vec2((self.pos.x - 0.5) * aspect, self.pos.y - 0.5)
+            let pool = exp(0.0 - dot(c, c) * 2.4) * 0.05
+            return vec4(self.col_bg.xyz + vec3(pool, pool, pool), 1.0)
+        }
+        if f > 4.5 && f < 5.5 {
+            let aspect = self.k_view.x / max(self.k_view.y, 1.0)
+            let c = vec2((self.pos.x - 0.5) * aspect, self.pos.y - 0.5)
+            let pool = exp(0.0 - dot(c, c) * 2.0) * 0.03
+            return vec4(self.col_bg.xyz + vec3(pool, pool, pool), 1.0)
+        }
+        return vec4(self.col_bg.xyz, 1.0)
+    }
+}

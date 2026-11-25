@@ -1,0 +1,58 @@
+// SLOW STORM — a supercell rolling over a dark plain, in real 3D (the
+// vista kit, scene "storm"). The cloud deck churns; rain streaks fall
+// through the frame, thicker with the loudness and the RAIN dial; forked
+// lightning (HDR hairlines with branches) strikes on the beat, more often
+// with the energy and on a drop, and each bolt lights the clouds, the
+// rain and the wet ground as it flickers out over the beat.
+//
+// Dials: STRIKE (the kit's level lever, which the storm scene does not
+// read yet), RAIN how much rain falls, CHURN how fast the cloud deck
+// churns; BOLTS how many bolts can strike at once (rests at all three,
+// 0 = none), LIGHT the whole scene's light, VIGNETTE how dark the frame's
+// corners.
+{
+    name: "Slow Storm"
+    engine: "vista"
+    category: "generative"
+    seed: 5
+
+    scene: "storm"
+    particles: 2600
+    bolts: "floor(3.0 * p4 + 0.5)"
+    glow: "1.0 + 1.2 * (p5 - 0.5)"
+
+    beat_pulse: 0.5
+
+    dials: [
+        {name: "STRIKE", bind: "p0", default: 0.5},
+        {name: "RAIN", bind: "p1", default: 0.5},
+        {name: "CHURN", bind: "p2", default: 0.5},
+        {name: "BOLTS", bind: "p4", default: 1.0},
+        {name: "LIGHT", bind: "p5", default: 0.5},
+        {name: "VIGNETTE", bind: "p6", default: 0.5}
+    ]
+
+    color_bg: #x0a0d14
+    color_a: #x3a4a66
+    color_b: #x7f6aa0
+    color_c: #xd8e4ff
+
+    // The kit's own post, restated so VIGNETTE can reach the vignette.
+    post: [
+        Glow{strength: 0.5 threshold: 1.0 radius: 0.7}
+        Halation{strength: 0.3 threshold: 0.95}
+        Vignette{amount: "0.35 + 0.7 * (p6 - 0.5)"}
+        Grain{amount: 0.03}
+    ]
+
+    // THE LOOK'S LAST WORD LIVES HERE: every pixel the kit draws passes
+    // through this grade (c premultiplied, alpha 0 = additive light; part
+    // = which piece of the scene, see the kit's header). Rewrite it to
+    // re-grade the effect; the scene, its motion and the sound keep working.
+    shader: draw.DrawVjFxVista {
+        fx_color: fn(c: vec4, part: float) -> vec4 {
+            // The beat lifts the light a touch.
+            return vec4(c.xyz * (1.0 + 0.08 * self.time_beat.w), c.w)
+        }
+    }
+}

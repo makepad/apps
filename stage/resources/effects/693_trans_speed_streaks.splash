@@ -1,0 +1,295 @@
+// SPEED STREAKS: white streaks of light with a pink rim race in from the
+// left and swallow the frame, then break up and shoot off to the right.
+// Two short dashes flash on in the middle; then streaks set off from the
+// left edge lane by lane and run out to the right with round heads, the
+// dashes stretching with them, until they swell and close into one white
+// sheet with a few pink slits in it. The sheet holds a moment while the
+// slits shrink, then tears into long streaks, thick at their heads and
+// pointed at their tails, that shorten to short fat-headed streaks among
+// a spray of specks as they fly on, the small ones gone first, until only
+// a few specks are left. The torn streaks fan out a little from a point
+// far off to the left, like lines of speed, in a wide soft pink bloom.
+// BAND holds the white sheet for longer, up to 0.3 of the throw more.
+// TURN mirrors and turns it: the left of the dial is as drawn, then
+// mirrored, upside down, and both.
+// GLOW is the strength of the pink bloom round the streaks.
+//
+// Colour A is the streaks (white), B their rim and the slits (pink), C
+// the bloom.
+//
+// PUSH pushes in on deck A as the fader runs (0 = it stays put; 1 = it
+// grows by half). SETTLE brings deck B in zoomed and settles it to its own
+// size by the end (0 = it comes in at its size; 1 = from 1.7 times). DIM
+// darkens deck A as the fader runs, to nearly black by the end (0 = it
+// keeps its light). The two on deck A are nothing at the A end of the
+// fader and the one on deck B is nothing at the B end, so both end frames
+// stay as they are.
+//
+// Pattern taught: lanes and fanned cells. The cover is horizontal lanes,
+// each one streak anchored at the left edge whose head runs out by its own
+// timing (each pixel reads its lane and the two beside it). The break-up
+// cuts the frame into cells along lanes that fan out from a point far to
+// the left, one streak and maybe one speck per cell with hashed offset,
+// length, width and timing (each pixel reads its cell and eleven round
+// it). The decks swap under the held sheet.
+{
+    name: "Speed Streaks"
+    engine: "transition"
+    color_a: #xffffff
+    color_b: #xfe7cfc
+    color_c: #xfe90fd
+    dials: [
+        {name: "BAND", bind: "p0", default: 0.0},
+        {name: "TURN", bind: "p1", default: 0.0},
+        {name: "GLOW", bind: "p2", default: 0.7},
+        {name: "PUSH", bind: "p4", default: 0.0},
+        {name: "SETTLE", bind: "p5", default: 0.0},
+        {name: "DIM", bind: "p6", default: 0.0}
+    ]
+    shader: draw.DrawVjFxDuo {
+        // PUSH and DIM: deck A read again from terms of their own, only
+        // while one of them is off its rest and the fader is between the
+        // ends, so the stock read below stands as it is and both end
+        // frames are the stock's.
+        deck_a: fn(uv: vec2) -> vec4 {
+            let ft = clamp(self.user.w, 0.0, 1.0)
+            if (self.user_b.x + self.user_b.z) * ft * (1.0 - ft) > 0.0 {
+                let w = (uv - vec2(0.5, 0.5)) / (1.0 + 0.5 * self.user_b.x * ft) + vec2(0.5, 0.5)
+                let s = self.tex0.sample(min(max(w, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+                return vec4(s.xyz * (1.0 - 0.85 * self.user_b.z * ft), s.w)
+            }
+            return self.tex0.sample(min(max(uv, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+        }
+        // SETTLE: deck B read the same way.
+        deck_b: fn(uv: vec2) -> vec4 {
+            let ft = clamp(self.user.w, 0.0, 1.0)
+            if self.user_b.y * ft * (1.0 - ft) > 0.0 {
+                let w = (uv - vec2(0.5, 0.5)) / (1.0 + 0.7 * self.user_b.y * (1.0 - ft) * (1.0 - ft)) + vec2(0.5, 0.5)
+                return self.tex1.sample(min(max(w, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+            }
+            return self.tex1.sample(min(max(uv, vec2(0.0, 0.0)), vec2(1.0, 1.0)))
+        }
+        h21: fn(c: vec2) -> float {
+            return fract(sin(dot(c, vec2(127.1, 311.7))) * 43758.5453)
+        }
+        // max(a, b) with its corner rounded outside (the same outline)
+        rmax: fn(a: float, b: float) -> float {
+            return length(max(vec2(a, b), vec2(0.0, 0.0))) + min(max(a, b), 0.0)
+        }
+        // The cover at u (0..1): lanes of streaks that set off from the left
+        // edge one by one and run out to the right with round heads, and
+        // two short dashes in the middle that come first; the lanes swell
+        // until they close into one sheet. p from the frame centre in frame
+        // heights, asp the frame's width over its height. Distance to the
+        // nearest streak.
+        cover: fn(p: vec2, u: float, asp: float) -> float {
+            let lh = 0.1
+            let ly = floor(p.y / lh)
+            let xn = p.x / asp + 0.5
+            let mut d = 9.0
+            for j in 0..5 {
+                let cl = ly + float(j) - 2.0
+                let h1 = self.h21(vec2(cl, 3.0))
+                let h2 = self.h21(vec2(cl + 17.3, 9.1))
+                let h3 = self.h21(vec2(cl + 5.7, 31.9))
+                let h4 = self.h21(vec2(cl + 41.3, 3.7))
+                let yc = (cl + 0.5 + (h1 - 0.5) * 0.5) * lh
+                let bt = 0.18 + 0.48 * h2 * h2
+                let g = smoothstep(bt, min(bt + 0.55 + 0.3 * h3, 0.98), u)
+                // the head runs from the left edge out past the right one
+                let head = (0.03 + 1.2 * pow(g, 1.8)) * step(0.0001, g)
+                let wd = lh * (0.36 + 0.25 * h4) * (0.7 + 0.3 * g) * (1.0 + 1.1 * smoothstep(0.75, 0.98, u) * (1.0 - 0.7 * smoothstep(0.26, 0.4, abs(yc)))) * step(0.0001, g)
+                if wd > 0.0 {
+                    // full width behind the head, a round lens at it
+                    let ux = (xn - head) * asp
+                    let tp = clamp(0.0 - ux / (0.15 + 0.2 * h3), 0.0, 1.0)
+                    let dd = self.rmax(abs(p.y - yc) - wd * sqrt(tp), ux)
+                    d = min(d, dd)
+                }
+            }
+            // the two dashes in the middle that flash on first
+            for j in 0..2 {
+                let fj = float(j)
+                let yc = mix(-0.13, 0.2, fj)
+                let g = smoothstep(0.08 + 0.04 * fj, 0.75, u)
+                let hl = (0.02 + 0.3 * g * g) * step(0.0001, g)
+                let xc = 0.0 - 0.1 * asp + hl * 0.35
+                let sl = clamp((p.x - xc) / max(hl, 0.0001), -1.0, 1.0)
+                let wd = (0.006 + 0.03 * g) * sqrt(max(1.0 - sl * sl, 0.0))
+                if hl > 0.0 {
+                    d = min(d, self.rmax(abs(p.y - yc) - wd, abs(p.x - xc) - hl))
+                }
+            }
+            return d
+        }
+        // The held sheet at v (0..1): pink slits that shrink as it holds.
+        // Distance to the nearest slit.
+        slits: fn(p: vec2, v: float, asp: float) -> float {
+            let lh = 0.09
+            let ly = floor(p.y / lh)
+            let mut d = 9.0
+            for j in 0..3 {
+                let cl = ly + float(j) - 1.0
+                let h1 = self.h21(vec2(cl, 7.0))
+                let h2 = self.h21(vec2(cl + 3.1, 2.9))
+                let h3 = self.h21(vec2(cl + 8.3, 5.3))
+                let yc = (cl + 0.5 + (h2 - 0.5) * 0.4) * lh
+                if h1 < 0.55 && abs(yc) < 0.19 - 0.04 * v {
+                    let xc = (0.25 + 0.65 * h3 - 0.5) * asp
+                    let hl = (0.08 + 0.1 * h2) * (1.0 - 0.5 * v)
+                    let sl = clamp((p.x - xc) / hl, -1.0, 1.0)
+                    let wd = (0.014 + 0.016 * h3) * (1.0 - 0.5 * v) * sqrt(max(1.0 - sl * sl, 0.0))
+                    d = min(d, self.rmax(abs(p.y - yc) - wd, abs(p.x - xc) - hl))
+                }
+            }
+            return d
+        }
+        // The sheet at v (0..1 of the hold): a solid white middle with the
+        // pink slits, and top and bottom bands (the outer quarter or so) of
+        // packed streaks, the break-up's first drawing, on broad pink; the
+        // middle's edge ragged and rimmed, creeping in as it holds. Covers
+        // the whole frame: no deck shows.
+        sheet: fn(p: vec2, v: float, asp: float, sx: float, px: float) -> vec3 {
+            let xn = p.x / asp + 0.5
+            let ph = step(0.0, p.y)
+            let yb = 0.25 - 0.05 * v + 0.03 * sin(xn * 9.0 + 2.0 * ph) + 0.018 * sin(xn * 23.0 + 5.0 * ph)
+            let dm = abs(p.y) - yb
+            let d = min(dm, self.streaks(p, 0.015 + 0.05 * v, sx, 2.0).x)
+            let aa = clamp(length(vec2(dFdx(d), dFdy(d))), px * 0.5, px * 3.0)
+            let mf = clamp(0.5 - d / aa, 0.0, 1.0)
+            let mr = clamp(0.5 - (d - 0.006) / aa, 0.0, 1.0)
+            let hz = exp(0.0 - max(d - 0.006, 0.0) / 0.03)
+            let mut c = (self.col_c.xyz * (0.6 + 0.4 * hz)).mix(self.col_b.xyz, mr).mix(self.col_a.xyz, mf)
+            let sl = self.slits(p, v, asp)
+            let sa = clamp(length(vec2(dFdx(sl), dFdy(sl))), px * 0.5, px * 3.0)
+            let ms = clamp(0.5 - sl / sa, 0.0, 1.0)
+            let msr = clamp(0.5 - (sl - 0.004) / sa, 0.0, 1.0)
+            return c.mix(self.col_c.xyz, msr).mix(self.col_b.xyz, ms)
+        }
+        // The break-up at u (0..1): streaks on lanes that fan out from a
+        // point far to the left, fat at first (the sheet tears), then
+        // shortening to short streaks with fat round heads that fly on to
+        // the right, the small ones gone first; specks fly among them. sx
+        // the frame's width over 16:9. Distances to the nearest streak and speck.
+        streaks: fn(p: vec2, u: float, sx: float, fat: float) -> vec2 {
+            let vx = 0.0 - 2.2 * sx
+            let r = p.x - vx
+            let a = p.y / r
+            let da = 0.052
+            let dr = 0.95 * sx
+            let ci = vec2(floor(r / dr), floor(a / da))
+            let mut d = 9.0
+            let mut dsp = 9.0
+            for j in 0..12 {
+                let fj = float(j)
+                let cell = ci + vec2(fj - 4.0 * floor(fj / 4.0) - 2.0, floor(fj / 4.0) - 1.0)
+                let sd = cell + vec2(31.0, 17.0)
+                let h1 = self.h21(sd)
+                let h2 = self.h21(sd + vec2(17.3, 9.1))
+                let h3 = self.h21(sd + vec2(5.7, 31.9))
+                let h4 = self.h21(sd + vec2(41.3, 3.7))
+                let ac = (cell.y + 0.5 + (h1 - 0.5) * 0.8) * da
+                let lmax = dr * (0.5 + 0.5 * h2)
+                let wmax = da * (0.19 + 0.24 * h3) * step(0.22, h2)
+                let dt = 0.24 + 0.6 * h3 * (0.3 + 0.7 * h2)
+                let s = clamp(u / dt, 0.0, 1.0)
+                let f = (1.0 - s) * (1.0 - s)
+                let r0 = (cell.x + h4) * dr + dr * (0.1 + 0.3 * h1) * u
+                let len = lmax * (1.15 * f + 0.14) * step(s, 0.999)
+                let wd = wmax * (0.45 + 0.5 * f + 0.8 * f * f * f) * sqrt(1.0 - s) * (1.0 + 0.7 * smoothstep(0.15, 0.6, s)) * step(s, 0.999) * fat
+                let k = mix(0.7, 1.0, smoothstep(0.1, 0.5, s))
+                if wd > 0.0 {
+                    let rc = r0 + len * 0.5
+                    let sl = (r - rc) / max(len * 0.5, 0.0001)
+                    let prof = sqrt(max(1.0 - sl * sl, 0.0)) * (0.62 + 0.38 * k * sl)
+                    let perp = abs(a - ac) * r
+                    let dd = self.rmax(perp - wd * r * prof, (abs(sl) - 1.0) * len * 0.5)
+                    d = min(d, dd)
+                }
+                // a speck in some cells, flung on along its lane
+                let h5 = self.h21(sd + vec2(13.1, 27.7))
+                if h5 < 0.75 {
+                    let st = 0.1 + 0.45 * h5 * h2 * 1.3
+                    let lf = 0.25 + 0.35 * h4
+                    let q = clamp((u - st) / lf, 0.0, 1.0)
+                    let rad = (0.0028 + 0.003 * h3) * sqrt(1.0 - q) * step(st, u) * step(q, 0.999)
+                    if rad > 0.0 {
+                        let rs = (cell.x + h1) * dr + dr * (0.2 + 0.5 * h3) * u
+                        let as2 = (cell.y + 0.2 + 0.6 * h4) * da
+                        let e = vec2((r - rs) / (1.5 + 3.0 * h2), (a - as2) * r)
+                        dsp = min(dsp, length(e) - rad)
+                    }
+                }
+            }
+            return vec2(d, dsp)
+        }
+        trans: fn(uv: vec2, t: float) -> vec4 {
+            let asp = self.aspect()
+            let px = max(abs(dFdy(uv.y)), 0.00001)
+            // TURN: as drawn, mirrored, upside down, both.
+            let kq = floor(clamp(self.user.y, 0.0, 1.0) * 3.0 + 0.5)
+            let mx = 1.0 - 2.0 * (kq - 2.0 * floor(kq / 2.0))
+            let my = 1.0 - 2.0 * step(1.5, kq)
+            let p = vec2((uv.x - 0.5) * asp * mx, (uv.y - 0.5) * my)
+            let sx = max(asp / 1.7778, 0.6)
+            let band = clamp(self.user.x, 0.0, 1.0)
+            let gl = clamp(self.user.z, 0.0, 1.0)
+            // the cover runs to tc, the sheet holds to tu (longer with BAND),
+            // the decks swap halfway through the hold, then the break-up
+            // runs to the end
+            let tc = 0.27 - 0.08 * band
+            let tu = tc + 0.15 + 0.3 * band
+            let mut c = self.deck_a(uv).xyz
+            let mut d = 9.0
+            let mut gate = 0.0
+            let mut full = 0.0
+            let mut glw = 0.0
+            let mut sh = 0.0
+            let mut sv = 0.0
+            let mut dsk = 9.0
+            if t < tc {
+                let u = clamp(t / tc, 0.0, 1.0)
+                // exact ends: nothing at the start; the last tenth fades into
+                // the held sheet
+                gate = clamp((u - 0.008) * 60.0, 0.0, 1.0)
+                sh = smoothstep(0.84, 0.86, u)
+                d = self.cover(p, u, asp)
+                glw = 0.6 + 0.8 * u
+            } else {
+                if t < tu {
+                    let v = (t - tc) / (tu - tc)
+                    if v >= 0.5 { c = self.deck_b(uv).xyz }
+                    sh = 1.0
+                    sv = v
+                } else {
+                    c = self.deck_b(uv).xyz
+                    let u = clamp((t - tu) / (1.0 - tu), 0.0, 1.0)
+                    gate = clamp((0.985 - u) * 60.0, 0.0, 1.0)
+                    sh = clamp((0.006 - u) / 0.006, 0.0, 1.0)
+                    sv = 1.0
+                    let ds = self.streaks(p, u, sx, 1.0)
+                    d = ds.x
+                    dsk = ds.y
+                    glw = 1.2 * exp(0.0 - u / 0.28) + 0.12
+                }
+            }
+            let aa = clamp(length(vec2(dFdx(d), dFdy(d))), px * 0.5, px * 3.0)
+            let ow = 0.006
+            let mf = clamp(0.5 - d / aa, 0.0, 1.0) * gate
+            let mr = clamp(0.5 - (d - ow) / aa, 0.0, 1.0) * gate
+            // the soft pink bloom: a tight and a wide falloff, as measured
+            let dg = max(d - ow, 0.0)
+            let hg = glw * gl / 0.7 * (0.35 * exp(0.0 - dg / 0.006) + exp(0.0 - dg / 0.035)) * gate
+            let halo = (1.0 - exp(0.0 - hg)) * (1.0 - mr)
+            c = c.mix(self.col_c.xyz, halo * (1.0 - full)).mix(self.col_b.xyz, mr * (1.0 - full)).mix(self.col_a.xyz, max(mf, full))
+            // the specks: plain white, no bloom of their own
+            let msk = clamp(0.5 - dsk / clamp(length(vec2(dFdx(dsk), dFdy(dsk))), px * 0.5, px * 3.0), 0.0, 1.0) * gate
+            c = c.mix(self.col_a.xyz, msk)
+            // the held sheet over it (all of it while it holds)
+            if sh > 0.0 {
+                c = c.mix(self.sheet(p, sv, asp, sx, px), sh)
+            }
+            return vec4(c, 1.0)
+        }
+    }
+}

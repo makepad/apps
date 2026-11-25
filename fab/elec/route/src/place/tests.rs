@@ -9,6 +9,7 @@ type TestTask = Box<dyn FnOnce() + Send>;
 struct TestPool {
     sender: Option<std::sync::mpsc::Sender<TestTask>>,
     threads: Vec<std::thread::JoinHandle<()>>,
+    _pending: Arc<std::sync::Mutex<std::sync::mpsc::Receiver<TestTask>>>,
 }
 
 impl crate::worker::Spawn for TestPool {
@@ -24,17 +25,17 @@ impl Drop for TestPool {
     }
 }
 
-fn test_pool() -> Arc<dyn crate::worker::Spawn> {
+fn test_pool(helpers: usize) -> Arc<dyn crate::worker::Spawn> {
     let (sender, receiver) = std::sync::mpsc::channel::<TestTask>();
     let receiver = Arc::new(std::sync::Mutex::new(receiver));
-    let threads = (0..3).map(|_| {
+    let threads = (0..helpers).map(|_| {
         let receiver = receiver.clone();
         std::thread::spawn(move || loop {
             let next = receiver.lock().unwrap().recv();
             match next { Ok(task) => task(), Err(_) => break }
         })
     }).collect();
-    Arc::new(TestPool { sender: Some(sender), threads })
+    Arc::new(TestPool { sender: Some(sender), threads, _pending: receiver })
 }
 
 struct Rng(u64);
@@ -166,7 +167,7 @@ fn check_fixed_parts(mut board: Board) {
 
 #[test]
 fn problem_cost_legalise_and_seed() {
-    let pool = test_pool();
+    let pool = test_pool(3);
     for name in ["ledavr", "ledctl", "tonebox", "handheld", "drum16-placed"] {
         let started = Instant::now();
         let (board, circuit) = fixture(name);
@@ -247,24 +248,80 @@ fn lamps_conform_to_their_standing_leds() {
     let mut poses: Vec<_> = problem.movables.iter().map(|m| m.start).collect();
     let mut serial = poses.clone();
     let opts = SeedOpts { demand: true, ..SeedOpts::default() };
-    let report = decisions(seed_watched(&board, &circuit, &problem, &mut poses, &opts, &mut |_: &SeedRound| true, Some(&test_pool())));
-    assert_eq!(report, decisions(seed(&board, &circuit, &problem, &mut serial, &opts)));
+    use crate::progress::{CompareStep, JobPhase, Progress};
+    // On replay the comparison has finished on both workers. Any earlier offer fails here.
+    struct Watching(Arc<Progress>);
+    impl SeedWatch for Watching {
+        fn comparison_progress(&self) -> Option<Arc<Progress>> { Some(self.0.clone()) }
+        fn kept(&mut self, _: &SeedRound) -> bool {
+            assert!(matches!(self.0.status().phase, JobPhase::Compare { seated: CompareStep::Done, plain: CompareStep::Done, .. }));
+            true
+        }
+        fn matching(&mut self, _: usize, _: usize, _: fab_elec_core::BlockId) -> bool {
+            assert!(matches!(self.0.status().phase, JobPhase::Compare { seated: CompareStep::Done, plain: CompareStep::Done, .. }));
+            true
+        }
+    }
+    let pool = test_pool(3);
+    let phases = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = phases.clone();
+    let mut watch = Watching(Arc::new(Progress::new().with_status(move |s| seen.lock().unwrap().push(s.phase))));
+    let report = decisions(seed_watched(&board, &circuit, &problem, &mut poses, &opts, &mut watch, Some(&pool)));
+    let serial_phases = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = serial_phases.clone();
+    let mut serial_watch = Watching(Arc::new(Progress::new().with_status(move |s| seen.lock().unwrap().push(s.phase))));
+    assert_eq!(report, decisions(seed_watched(&board, &circuit, &problem, &mut serial, &opts, &mut serial_watch, None)));
     assert_eq!(poses, serial);
+    // A pool whose single worker nests exemplar trials inside a comparison run, and one with
+    // no worker at all, finish the same layouts and decisions as the serial order.
+    for helpers in [0, 1] {
+        let mut small = problem.movables.iter().map(|m| m.start).collect::<Vec<_>>();
+        let again = decisions(seed_watched(&board, &circuit, &problem, &mut small, &opts, &mut |_: &SeedRound| true, Some(&test_pool(helpers))));
+        assert_eq!(again, report, "{helpers}-worker pool decides as the serial order");
+        assert_eq!(small, serial, "{helpers}-worker pool places as the serial order");
+    }
     assert!(report.unplaced.is_empty(), "held LEDs: {:?}", report.unplaced);
-    // A stop during comparison ends at its first checkpoint. Neither private run
-    // can publish a partial or change the caller's poses before a winner exists.
-    struct Stop(std::cell::Cell<bool>);
+    let phases = phases.lock().unwrap();
+    assert_eq!(phases.first(), Some(&JobPhase::Compare { seated: CompareStep::Waiting, plain: CompareStep::Waiting, of: 1 }));
+    assert_eq!(phases.last(), Some(&JobPhase::Compare { seated: CompareStep::Done, plain: CompareStep::Done, of: 1 }));
+    // Every serial status is observable. Concurrent notifications may coalesce.
+    let serial_phases = serial_phases.lock().unwrap();
+    for seated_run in [true, false] {
+        let steps: Vec<_> = serial_phases.iter().map(|phase| match phase {
+            JobPhase::Compare { seated, plain, of: 1 } => if seated_run { seated } else { plain },
+            other => panic!("unexpected comparison phase {other:?}"),
+        }).collect();
+        assert!(steps.iter().any(|s| matches!(s, CompareStep::Round(n) if *n > 0)));
+        assert!(steps.contains(&&CompareStep::Group(0)));
+    }
+    // Cancel at the start of matching. A stopped comparison cannot replay either run.
+    struct Stop(Arc<Progress>);
     impl SeedWatch for Stop {
-        fn cancelled(&self) -> bool { self.0.set(true); true }
+        fn comparison_progress(&self) -> Option<Arc<Progress>> { Some(self.0.clone()) }
         fn kept(&mut self, _: &SeedRound) -> bool { panic!("offered a private placement") }
         fn matching(&mut self, _: usize, _: usize, _: fab_elec_core::BlockId) -> bool { panic!("offered a private group") }
     }
     let hand: Vec<_> = problem.movables.iter().map(|m| m.start).collect();
-    let mut stopped = hand.clone();
-    let mut stop = Stop(std::cell::Cell::new(false));
-    let partial = seed_watched(&board, &circuit, &problem, &mut stopped, &opts, &mut stop, None);
-    assert!(stop.0.get() && partial.seat_guard.is_none() && partial.conformed.is_empty());
-    assert_eq!(stopped, hand);
+    // With no helper to take a queued task, the caller must also finish the plain run.
+    let busy = test_pool(0);
+    for helpers in [&busy, &pool] {
+        let parallel = Arc::ptr_eq(helpers, &pool);
+        let progress = Arc::new_cyclic(|weak: &std::sync::Weak<Progress>| {
+            let weak = weak.clone();
+            Progress::new().with_status(move |s| {
+                if let JobPhase::Compare { plain, of: 1, .. } = s.phase {
+                    // A concurrent status can coalesce the last group and completion.
+                    if plain == CompareStep::Group(0) || (parallel && plain == CompareStep::Done) {
+                        weak.upgrade().unwrap().cancel();
+                    }
+                }
+            })
+        });
+        let mut stopped = hand.clone();
+        let partial = seed_watched(&board, &circuit, &problem, &mut stopped, &opts, &mut Stop(progress.clone()), Some(helpers));
+        assert!(progress.cancelled() && partial.seat_guard.is_none() && partial.conformed.is_empty());
+        assert_eq!(stopped, hand);
+    }
     let after = posed(&board, &problem, &poses, &[]);
     legal("ledctl", "held LEDs", &after, &problem, &edge_parts(&circuit));
 
@@ -485,8 +542,9 @@ fn check_held_panel(board: &Board, circuit: &fab_elec_circuit::Circuit, pool: &A
     eprintln!("panel held overflow (nm): after rounds {rounds_over}, after conform {final_over}");
 
     let mut again = hand;
-    let repeat = seed_watched(board, circuit, &problem, &mut again, &opts, &mut |_: &SeedRound| true, Some(pool));
-    assert_eq!(poses, again, "two pooled whole-board seeds with the panel held give identical poses");
+    // Both pipelines can occupy the only two workers during nested exemplar trials.
+    let repeat = seed_watched(board, circuit, &problem, &mut again, &opts, &mut |_: &SeedRound| true, Some(&test_pool(1)));
+    assert_eq!(poses, again, "serial and parallel seat comparisons with pooled exemplar trials agree on every pose");
     assert_eq!(report, decisions(repeat));
 }
 

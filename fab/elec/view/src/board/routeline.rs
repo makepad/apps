@@ -384,6 +384,17 @@ pub fn line_text(
                         _ => format!("Making room for the tracks, round {round}: {} of {} {parts} placed{room}", s.routed, s.total),
                     }
                 }
+                JobPhase::Compare { seated, plain, of } => {
+                    use fab_elec_route::progress::CompareStep;
+                    let step = |s| match s {
+                        CompareStep::Waiting => "waiting".into(),
+                        CompareStep::Round(0) => "initial placement".into(),
+                        CompareStep::Round(n) => format!("demand round {n}"),
+                        CompareStep::Group(n) => format!("matching group {} of {of}", n + 1),
+                        CompareStep::Done => "finished".into(),
+                    };
+                    format!("Comparing with and without the held groups' seats (with seats: {}, without seats: {})", step(seated), step(plain))
+                }
                 JobPhase::Match { group, of, first } => match block_of(first) {
                     Some(path) => format!("Matching repeated blocks: {} ({} of {of})", group_name(&path), group + 1),
                     None => format!("Matching repeated blocks ({} of {of})", group + 1),
@@ -399,7 +410,7 @@ pub fn line_text(
                     let mut chars = label.chars();
                     chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
                 }
-                (JobPhase::Seed { .. } | JobPhase::Match { .. }, ..) => hand.words(part_of).unwrap_or_default(),
+                (JobPhase::Seed { .. } | JobPhase::Match { .. } | JobPhase::Compare { .. }, ..) => hand.words(part_of).unwrap_or_default(),
                 _ => String::new(),
             };
             Some(LineText { line, note, buttons: vec![(LineButton::Stop, "Stop"), (LineButton::Discard, "Discard")] })
@@ -703,6 +714,10 @@ mod tests {
             "a demand round counts the parts placed and those without room");
         assert_eq!(placing(1, 9, 0).buttons.iter().map(|(b, _)| *b).collect::<Vec<_>>(), [LineButton::Stop, LineButton::Discard],
             "a place job stops and discards as a route does");
+        use fab_elec_route::progress::CompareStep;
+        let phase = JobPhase::Compare { seated: CompareStep::Group(2), plain: CompareStep::Round(1), of: 7 };
+        let comparing = job(JobStatus { phase, ..status }).unwrap();
+        assert!(comparing.line.contains("with seats: matching group 3 of 7") && comparing.line.contains("without seats: demand round 1"));
         let matching = |group, of, first| job(JobStatus { phase: JobPhase::Match { group, of, first }, current: None, ..status }).unwrap().line;
         assert_eq!(matching(2, 7, BlockId(4)), "Matching repeated blocks: keys.keys (3 of 7)",
             "conform names the group it matches by its first copy, index dropped, and counts from one");

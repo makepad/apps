@@ -85,7 +85,7 @@ use crate::snapshot::{next_tag, DesignSnapshot, ElecLive, RouteJobState, StateOf
 use crate::{ItemStates, StatesOf};
 use fab_elec_board::{Anchor, Board, BoardOp, ConnItem, Connectivity, Field, Item, ItemKind, Placed};
 use fab_elec_circuit::Violation;
-use fab_elec_core::{to_mm, Angle, BlockId, BoardId, CompId, FeatureRef, ItemId, LayerId, NetId, Nm, Sel, Side, P};
+use fab_elec_core::{to_mm, Angle, BBox, BlockId, BoardId, CompId, FeatureRef, ItemId, LayerId, NetId, Nm, Sel, Side, P};
 use fab_elec_design::{BenchOp, Design, DesignOp, Focus, FocusKind, FocusOrigin, PartRef, Place, ProbeOf};
 use fab_elec_route::{GestureKind, JobId, JobPhase, Method, Mode, Posture, ProposalSource, Reason, RouteProposal, Tier};
 use fab_elec_sim::heat::HeatField;
@@ -854,7 +854,13 @@ struct Chips {
     live: CanvasLive,
     shown: bool,
     timer: Timer,
+    /// "Place them anyway", while the chips offer it: the scope its press places with the panel
+    /// free. It stays through hovers until pressed, a click elsewhere, Escape or another note.
+    offer: Option<(BoardId, Vec<CompId>)>,
 }
+
+/// The chip of an offer that its press acts on.
+const OFFER_CHIP: u32 = 1;
 
 /// How long a key's chip stays when the pointer does not move off what it names.
 const NOTE_SECONDS: f64 = 3.0;
@@ -1575,6 +1581,18 @@ impl BoardPane {
 
     /// One canvas input (canvas::pane's grammar).
     fn input(&mut self, cx: &mut Cx, input: CanvasInput<Sel>) {
+        match &input {
+            CanvasInput::Click { at, .. } if self.click_offer(cx, *at) => return,
+            // Escape takes the offer away first: one step out.
+            CanvasInput::Escape if self.st.chips.as_ref().is_some_and(|chips| chips.offer.is_some()) => {
+                if let Some(chips) = self.st.chips.as_mut() {
+                    chips.offer = None;
+                }
+                self.clear_note(cx);
+                return;
+            }
+            _ => {}
+        }
         match input {
             CanvasInput::Hover(sel) => {
                 self.st.hover = match sel {
@@ -1955,8 +1973,9 @@ impl BoardPane {
         let at = self.pane.pointer_world().unwrap_or(self.pane.cam.center);
         let chips = match &mut self.st.chips {
             Some(chips) => chips,
-            None => self.st.chips.insert(Chips { layer: ChipLayer::default(), live: CanvasLive::off(cx), shown: false, timer: Timer::empty() }),
+            None => self.st.chips.insert(Chips { layer: ChipLayer::default(), live: CanvasLive::off(cx), shown: false, timer: Timer::empty(), offer: None }),
         };
+        chips.offer = None;
         chips.layer.set(vec![Chip { id: 0, kind, text, anchor: ChipAnchor::World { at, dx: 14.0, dy: 14.0 }, align: [0.0, 0.0] }], cx.seconds_since_app_start());
         chips.shown = true;
         chips.timer = cx.start_timeout(NOTE_SECONDS);
@@ -1972,11 +1991,58 @@ impl BoardPane {
             self.st.marked.clear();
             self.selection_marks();
         }
-        let Some(chips) = self.st.chips.as_mut().filter(|chips| chips.shown) else { return };
+        let Some(chips) = self.st.chips.as_mut().filter(|chips| chips.shown && chips.offer.is_none()) else { return };
         chips.shown = false;
         chips.layer.set(Vec::new(), cx.seconds_since_app_start());
         cx.stop_timer(chips.timer);
         self.redraw(cx);
+    }
+
+    /// The strip's Place held standing panel parts (`plan::PlacePress`): two chips over them say
+    /// why, and offer "Place them anyway", which places the whole scope with the panel free. The
+    /// offer stays until it is pressed, a click lands elsewhere, Escape, or another note.
+    fn offer_place(&mut self, cx: &mut Cx, unit: BoardId, press: plan::PlacePress) {
+        let Some(design) = self.design(cx) else { return };
+        let Some(board) = design.unit(unit).and_then(|found| found.board.as_deref()) else { return };
+        let bbox = press.held.iter().filter_map(|&comp| board.placed_of(comp)).fold(BBox::EMPTY, |b, placed| b.union(placed.bbox()));
+        if bbox.is_empty() {
+            return;
+        }
+        let center = bbox.center();
+        let at = [center.x as f64 / 1e6, center.y as f64 / 1e6];
+        let why = match press.held.len() {
+            1 => "1 panel part stays where it stands: the case is built round it".to_owned(),
+            n => format!("{n} panel parts stay where they stand: the case is built round them"),
+        };
+        log!("fab.board: place held {} panel parts on unit {}", press.held.len(), unit.0);
+        self.clear_note(cx);
+        let chips = match &mut self.st.chips {
+            Some(chips) => chips,
+            None => self.st.chips.insert(Chips { layer: ChipLayer::default(), live: CanvasLive::off(cx), shown: false, timer: Timer::empty(), offer: None }),
+        };
+        cx.stop_timer(chips.timer);
+        chips.layer.set(vec![
+            Chip { id: 0, kind: ChipKind::Info, text: why, anchor: ChipAnchor::World { at, dx: 14.0, dy: 14.0 }, align: [0.0, 0.0] },
+            Chip { id: OFFER_CHIP, kind: ChipKind::Value, text: "Place them anyway".into(), anchor: ChipAnchor::World { at, dx: 14.0, dy: 34.0 }, align: [0.0, 0.0] },
+        ], cx.seconds_since_app_start());
+        chips.shown = true;
+        chips.offer = Some((unit, press.parts));
+        self.redraw(cx);
+    }
+
+    /// A click while "Place them anyway" is offered: on its chip, the whole scope is placed with
+    /// the panel free; elsewhere the offer goes. True when the click was the offer's.
+    fn click_offer(&mut self, cx: &mut Cx, at: [f64; 2]) -> bool {
+        let screen = self.pane.cam.to_screen(at);
+        let Some(chips) = self.st.chips.as_mut().filter(|chips| chips.offer.is_some()) else { return false };
+        let pressed = chips.layer.hit([screen.x, screen.y]) == Some(OFFER_CHIP);
+        let (unit, parts) = chips.offer.take().expect("an offer");
+        if pressed {
+            log!("fab.board: place {} parts with the panel free on unit {}", parts.len(), unit.0);
+            cx.widget_action(self.uid, ViewAction::Place { unit, parts, all: false, free_panel: true });
+        }
+        self.clear_note(cx);
+        pressed
     }
 
     /// The Measure ruler with its length beside its end, or the Zone rectangle being dragged: one
@@ -2818,7 +2884,7 @@ impl BoardPane {
             Ok((place, _)) => {
                 log!("fab.board: place {} parts from the circuit on unit {}", place.len(), unit.0);
                 self.clear_note(cx);
-                cx.widget_action(self.uid, ViewAction::Place { unit, parts: Vec::new(), all: false });
+                cx.widget_action(self.uid, ViewAction::Place { unit, parts: Vec::new(), all: false, free_panel: false });
             }
             Err(why) => self.note(cx, ChipKind::Info, why, Vec::new()),
         }
@@ -2921,11 +2987,17 @@ impl BoardPane {
             StripPress::Shove => self.flip_shove(cx),
             StripPress::Place => {
                 let (Some(unit), Some(design)) = (self.st.unit, self.design(cx)) else { return };
-                match plan::place_scope(&design, unit, &self.st.parts.ids) {
-                    Ok(parts) => {
+                match plan::PlacePress::of(&design, unit, &self.st.parts.ids) {
+                    Ok(press) => {
+                        let parts = &press.parts;
                         log!("fab.board: place {} on unit {}", if parts.is_empty() { "the parts not on the board".to_owned() } else { format!("{} parts", parts.len()) }, unit.0);
                         self.clear_note(cx);
-                        cx.widget_action(self.uid, ViewAction::Place { unit, parts, all: false });
+                        if press.send() {
+                            cx.widget_action(self.uid, ViewAction::Place { unit, parts: parts.clone(), all: false, free_panel: false });
+                        }
+                        if !press.held.is_empty() {
+                            self.offer_place(cx, unit, press);
+                        }
                     }
                     Err(why) => self.note(cx, ChipKind::Info, why, Vec::new()),
                 }

@@ -11,7 +11,7 @@ mod legal;
 mod problem;
 mod seed;
 
-pub use cluster::{clusters, Clusters, Pull};
+pub use cluster::{clusters, identical_instances, Clusters, Pull};
 pub use cost::{Cost, CostTerms};
 pub use free::Free;
 pub use fab_elec_board::edge_parts_of as edge_parts;

@@ -127,6 +127,7 @@ fn problem_cost_legalise_and_seed() {
             check_halo_sides(&board);
         }
         check_legalise(name, &board, &circuit, &problem);
+        check_instances(name, &circuit, &problem);
         check_seed(name, &board, &circuit, &problem);
         let mut poses: Vec<_> = problem.movables.iter().map(|m| m.start).collect();
         let mut cost = Cost::new(&problem, &poses);
@@ -363,6 +364,34 @@ fn check_legalise(name: &str, board: &Board, circuit: &fab_elec_circuit::Circuit
 /// part keeps its side, a locked part stays); the nets come out
 /// no longer than 1.6 x the hand placement's; each inferred decoupling capacitor lands by its IC;
 /// and the same input gives the same placement.
+/// Repeated blocks group as copies of one another: each group's copies list their members in one
+/// relative path order with the same footprints, in a deterministic order. ledctl's eight lamps
+/// are one group; drum16's voices, keys and gates are seven; handheld and tonebox repeat nothing.
+fn check_instances(name: &str, circuit: &fab_elec_circuit::Circuit, problem: &PlaceProblem) {
+    let groups = identical_instances(circuit, problem);
+    assert_eq!(groups, identical_instances(circuit, problem), "{name}: the grouping is deterministic");
+    let comp = |m: usize| &circuit.comps[problem.movables[m].comp.ix()];
+    for (g, copies) in groups.iter().enumerate() {
+        let shape = |members: &Vec<usize>| members.iter().map(|&m| comp(m).part.footprint.as_ref().map(|f| f.name.as_str())).collect::<Vec<_>>();
+        assert!(copies.len() >= 2 && copies.iter().all(|members| !members.is_empty() && shape(members) == shape(&copies[0])),
+            "{name}: group {g}'s copies pair member by member with the same footprints");
+    }
+    let sizes: Vec<_> = groups.iter().map(|copies| (copies.len(), copies[0].len())).collect();
+    match name {
+        "ledctl" => {
+            assert_eq!(sizes, [(8, 2)], "ledctl: the eight lamps are one group of two parts each");
+            for (i, members) in groups[0].iter().enumerate() {
+                let paths: Vec<_> = members.iter().map(|&m| comp(m).path.as_str()).collect();
+                assert_eq!(paths, [format!("lamps[{i}].d"), format!("lamps[{i}].r")], "ledctl: lamp {i}'s members in relative path order");
+            }
+        }
+        "drum16-placed" => assert_eq!(sizes, [(16, 2), (4, 2), (20, 2), (7, 3), (3, 6), (3, 4), (4, 7)],
+            "drum16: its voices, keys and gates group as (copies, parts per copy)"),
+        "handheld" | "tonebox" => assert_eq!(sizes, [], "{name}: nothing repeats"),
+        _ => {}
+    }
+}
+
 fn check_seed(name: &str, board: &Board, circuit: &fab_elec_circuit::Circuit, problem: &PlaceProblem) {
     use fab_elec_circuit::{Edge, Intent, Target};
     use fab_elec_board::placement::placed_courtyard;

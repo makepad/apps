@@ -335,6 +335,15 @@ script_mod! {
                             FabTip{ place: TipPlace.Right text: "Fill: pour the ground net over the board on the active copper layer (F pours the net under the pointer)"
                                 a_fill := StripAct{ a11y: {label: "Fill"} draw_icon +: { svg: crate_resource("self://resources/icons/pour.svg") } }
                             }
+                            stitch_options := View{
+                                visible: false width: Fit height: Fit flow: Down spacing: 1
+                                FabTip{ place: TipPlace.Right text: "Stitch the selected pour or the net under the pointer with through vias"
+                                    a_stitch := mod.widgets.FabFlatButton{width: 42 height: 25 padding: 0 text: "Stitch" a11y: {label: "Stitch pours"}}
+                                }
+                                FabTip{ place: TipPlace.Right text: "Stitch grid pitch in millimetres"
+                                    stitch_pitch := mod.widgets.FabInput{width: 42 height: 22 text: "5 mm" a11y: {label: "Stitch pitch in millimetres"}}
+                                }
+                            }
                             FabTip{ place: TipPlace.Right text: "Check rules: the board's findings against its design rules"
                                 a_check := StripAct{ a11y: {label: "Check rules"} draw_icon +: { svg: crate_resource("self://resources/icons/check.svg") } }
                             }

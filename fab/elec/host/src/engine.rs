@@ -6,6 +6,7 @@ use crate::{circuits_named, CircuitChange, Cmd, CASE_KEEPOUT, DocSet, EvalDone, 
 use fab_elec_board::{zone, Board, BoardDelta, BoardOp, Factories, ItemKind, Origin, PortRoom, RuleMatrix, ZoneFill};
 use fab_elec_circuit::{CheckKind, Circuit, CircuitOp, Violation};
 use fab_elec_core::{BlockId, BoardId, Canon, CompId, CompRef, ContentHash, DocId, FeatureRef, ItemId, Seg, Sel, Severity};
+use fab_elec_design::action::ActionDef;
 use fab_elec_design::engines::{self, BoardResults, CheckTask, DesignResults, FillTask};
 use fab_elec_design::ops::{DesignApplied, DesignOpError};
 use fab_elec_design::{AssetBytes, AssetStep, By, Design, DesignOp, EntryKind, FileOp, OpEntry, OpLog, Place, Resolved, TextEdit, TextStep};
@@ -14,6 +15,7 @@ use fab_elec_lang::{BenchView, DocKind, Evaluated, Libs, SourceMap, SourceRange,
 use fab_elec_explore::rows::SheetRows;
 use fab_elec_route::place::ConformStatus;
 use fab_elec_route::{Base, JobId, Reason};
+use fab_elec_view::board::view::FillWaitNotice;
 use fab_elec_view::snapshot::{next_tag, Committed};
 use fab_elec_view::{CaseHeld, DesignSnapshot, Refusal, SheetIndex, StageFlags, StateOf, Tagged};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -21,15 +23,21 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{AcqRel, SeqCst}};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Instant;
 
+type ResultsResolver = fn(&Design, &DesignResults, &str, &[(String, String)]) -> Result<Plan, fab_elec_core::Diag>;
+
 #[derive(Clone, Copy)]
 enum ActionResolver {
     Plain(Resolver),
+    WithResults(&'static ActionDef, ResultsResolver),
     Authored(fn(&Design, Option<&Docs>, &str, &[(String, String)], By) -> Result<Plan, fab_elec_core::Diag>),
 }
 
 pub struct Engine {
     design: Arc<Design>,
     results: DesignResults,
+    /// Catalog presses waiting for their unit's committed pours. Other edits can pass them.
+    waiting_for_fills: VecDeque<(FillWaitNotice, Queued)>,
+    fill_wait_notice: Option<Box<dyn Fn(FillWaitNotice) + Send>>,
     /// Per unit the router holds: the base last sent to it.
     routed: BTreeMap<BoardId, Base>,
     /// Monotonic route job identities for this engine.
@@ -571,7 +579,7 @@ impl Engine {
     fn with_results(design: Design, results: DesignResults, factories: Arc<Factories>, steps: Arc<AtomicU64>, logged: Arc<AtomicU64>, head: String) -> Engine {
         let mut engine = Engine {
             design: Arc::new(design), results, routed: BTreeMap::new(), factories, preview: None, log: OpLog::default(),
-            jobs: 0, waiting_route: None, brings: HashMap::new(),
+            waiting_for_fills: VecDeque::new(), fill_wait_notice: None, jobs: 0, waiting_route: None, brings: HashMap::new(),
             preview_job: None, preview_next: None, preview_tickets: BTreeMap::new(), answer_notes: HashMap::new(), refused_preview: None,
             last_refusal: None, last_commit: None, refusals: 0,
             preview_seq: Arc::new(AtomicU64::new(0)), resolvers: Vec::new(),
@@ -617,6 +625,7 @@ impl Engine {
             .with_resolver("elec.part.flip", crate::board_actions::flip)
             .with_resolver("elec.part.align", crate::board_actions::align)
             .with_resolver("elec.part.distribute", crate::board_actions::distribute)
+            .with_results_resolver(&crate::board_actions::STITCH, crate::board_actions::stitch)
             .with_resolver("elec.place", crate::board_actions::place)
             .with_resolver("elec.part.body.set", crate::model_actions::body_set)
             .with_resolver("elec.factory.set", crate::edit_actions::factory_set)
@@ -646,6 +655,11 @@ impl Engine {
         self.register(prefix, ActionResolver::Plain(f))
     }
 
+    /// This action reads the named board's committed results once its fills are exact.
+    fn with_results_resolver(self, action: &'static ActionDef, resolve: ResultsResolver) -> Engine {
+        self.register(action.name, ActionResolver::WithResults(action, resolve))
+    }
+
     fn register(mut self, prefix: &'static str, f: ActionResolver) -> Engine {
         if let Some((_, resolver)) = self.resolvers.iter_mut().find(|(key, _)| *key == prefix) {
             *resolver = f;
@@ -653,6 +667,13 @@ impl Engine {
             self.resolvers.push((prefix, f));
         }
         self
+    }
+
+    fn resolver_for(&self, cmd: &Cmd) -> Option<ActionResolver> {
+        let Cmd::Invoke { tool, .. } = cmd else { return None };
+        self.resolvers.iter().filter(|(prefix, _)| {
+            tool.strip_prefix(*prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+        }).max_by_key(|(prefix, _)| prefix.len()).map(|(_, f)| *f)
     }
 
     /// Share the pane allocator before loading the engine; O(1) per load.
@@ -673,6 +694,37 @@ impl Engine {
 
     pub fn design(&self) -> &Arc<Design> {
         &self.design
+    }
+
+    /// Notify the strip when an action starts or finishes waiting for its unit's fills.
+    pub fn with_fill_wait_notice(mut self, notice: impl Fn(FillWaitNotice) + Send + 'static) -> Self {
+        self.fill_wait_notice = Some(Box::new(notice));
+        self
+    }
+
+    fn pour_pending(&self, unit: BoardId) -> bool {
+        self.results.boards.iter().any(|r| r.unit == unit && !r.pending.zones.is_empty())
+    }
+
+    /// Restore the ready presses to the head of the command queue in arrival order. An
+    /// earlier press can dirty the pour again before the next press gets its turn.
+    fn resume_fill_waiters(&mut self, queue: &mut VecDeque<Queued>) -> bool {
+        let mut ready = Vec::new();
+        let mut exact = BTreeMap::new();
+        for (wait, call) in std::mem::take(&mut self.waiting_for_fills) {
+            if self.pour_pending(wait.unit) {
+                self.waiting_for_fills.push_back((wait, call));
+            } else {
+                ready.push(call);
+                exact.insert((wait.unit, wait.action), FillWaitNotice { waiting: false, ..wait });
+            }
+        }
+        if let Some(notice) = &self.fill_wait_notice {
+            for wait in exact.into_values() { notice(wait); }
+        }
+        if ready.is_empty() { return false; }
+        for call in ready.into_iter().rev() { queue.push_front(call); }
+        true
     }
 
     pub fn results(&self) -> &DesignResults {
@@ -762,13 +814,44 @@ impl Engine {
             }
         }
         let mut case_changed = false;
-        // A commit took its live preview's results over (and so changed no board results).
+        // Committed results already include all changes up to a preview adoption or fill-dependent action.
         let mut carried = false;
-        while let Some(Queued { cmd, sample: tag, seq }) = queue.pop_front() {
-            if matches!(&cmd, Cmd::Undo | Cmd::Redo) {
+        let mut refreshed = false;
+        let mut merge_committed = |engine: &mut Self| {
+            let mut applied = false;
+            for (unit, zone, generation, rules, fill) in committed.drain(..) {
+                if engine.in_flight.get(&(unit, zone)).is_some_and(|(g, r)| *g == generation && Arc::ptr_eq(r, &rules)) {
+                    engine.in_flight.remove(&(unit, zone));
+                }
+                if let Some(results) = engines::merge_fill(&engine.results, &engine.design, unit, zone, generation, &rules, fill) {
+                    engine.results = results;
+                    applied = true;
+                }
+            }
+            applied
+        };
+        loop {
+            let resolver = queue.front().and_then(|call| self.resolver_for(&call.cmd));
+            if (matches!(resolver, Some(ActionResolver::WithResults(..))) || (queue.is_empty() && !self.waiting_for_fills.is_empty()))
+                && self.held.is_empty() && !self.eval_blocked() {
+                // Pass A normally follows the batch. Bring the board and committed fills up
+                // to date before resolving the action, including a move or zone removal in this inbox.
+                if (changed && !carried) || !deltas.is_empty() {
+                    let prior = std::mem::take(&mut deltas).into_iter().collect::<Vec<_>>();
+                    self.results = engines::update_held(&self.results, &self.design, &prior, &self.factories);
+                    refreshed = true;
+                    carried = true;
+                }
+                merged |= merge_committed(self);
+                if !self.waiting_for_fills.is_empty() && self.resume_fill_waiters(&mut queue) {
+                    continue; // A resumed call is now at the front. Select its resolver.
+                }
+            }
+            let Some(call) = queue.pop_front() else { break };
+            if matches!(&call.cmd, Cmd::Undo | Cmd::Redo) {
                 self.typing = None;
             }
-            let waits = match &cmd {
+            let waits = match &call.cmd {
                 Cmd::Undo | Cmd::Redo | Cmd::DiscardJob { .. } => !self.held.is_empty() || self.eval_blocked(),
                 Cmd::Commit { ops, .. } => !self.held.is_empty() || (self.needs_verify(ops) && self.eval_blocked()),
                 Cmd::Text { .. } => !self.held.is_empty(),
@@ -782,9 +865,21 @@ impl Engine {
                 | Cmd::CaseOutcome { .. } | Cmd::SetFactories(_) | Cmd::CaseFindings { .. } | Cmd::CaseKeepouts { .. } | Cmd::LibraryModels(_) | Cmd::LibraryDrop(_) => false,
             };
             if waits {
-                self.held.push_back(Queued { cmd, sample: tag, seq });
+                self.held.push_back(call);
                 continue;
             }
+            if let (Some(ActionResolver::WithResults(action, _)), Cmd::Invoke { args, .. }) = (resolver, &call.cmd) {
+                let unit = crate::edit_actions::arg(args, "unit").and_then(|name| self.design.unit_by_name(name.trim()));
+                if let Some(unit) = unit.map(|u| u.id).filter(|&id| self.pour_pending(id)) {
+                    let wait = FillWaitNotice { unit, action: action.name, label: action.label, waiting: true };
+                    if !self.waiting_for_fills.iter().any(|(pending, _)| *pending == wait) {
+                        if let Some(notice) = &self.fill_wait_notice { notice(wait); }
+                    }
+                    self.waiting_for_fills.push_back((wait, call));
+                    continue;
+                }
+            }
+            let Queued { cmd, sample: tag, seq } = call;
             match cmd {
                 Cmd::Commit { ops, place, label, circuits, expect, by, ticket } => {
                     let op = op_kind(&ops);
@@ -860,11 +955,9 @@ impl Engine {
                     }
                 }
                 Cmd::Invoke { tool, args, preview: want_preview, by, ticket } => {
-                    let resolver = self.resolvers.iter().filter(|(prefix, _)| {
-                        tool.strip_prefix(*prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
-                    }).max_by_key(|(prefix, _)| prefix.len()).map(|(_, f)| *f);
                     let resolved = match resolver {
                         Some(resolve) => match resolve {
+                            ActionResolver::WithResults(_, f) => f(&self.design, &self.results, &tool, &args),
                             ActionResolver::Plain(f) => f(&self.design, self.docs.as_ref(), &tool, &args),
                             ActionResolver::Authored(f) => f(&self.design, self.docs.as_ref(), &tool, &args, by),
                         }.map_err(|diag| Refused {
@@ -1105,7 +1198,7 @@ impl Engine {
                     // sample's live preview over it is exactly what the commit makes (the same ops
                     // on the same design): the commit takes its results over, held and merged fills
                     // included, so the drop shows no older fill and refills nothing it filled.
-                    let current = !changed && deltas.is_empty();
+                    let current = !changed && !refreshed && deltas.is_empty();
                     let (sample, carry) = if preview.as_ref().is_some_and(|s| s.seq == seq) {
                         let sample = preview.take().expect("the slot holds this sample");
                         let old = self.preview.take();
@@ -1471,7 +1564,7 @@ impl Engine {
         }
         // A committed change rebuilds the live sample over the new committed results; factory
         // changes also require rebasing a live preview's effective rules.
-        let rebase = changed || !deltas.is_empty();
+        let rebase = changed || refreshed || !deltas.is_empty();
         // A circuit result over old text stays visible until its replacement arrives. A running
         // job retries on completion; never queue the older visible sample behind a newer job.
         let text_moved = self.preview.as_ref().and_then(|live| live.carry.as_ref()).is_some_and(|carry| {
@@ -1575,23 +1668,13 @@ impl Engine {
             self.refusal_outcome(Some(ticket), &mut outcomes);
             refusal_changed = true;
         }
-        if changed || preview_changed || case_changed || refusal_changed || self.last_commit != commit_before || !deltas.is_empty()
+        if changed || refreshed || preview_changed || case_changed || refusal_changed || self.last_commit != commit_before || !deltas.is_empty()
             || self.preview.as_ref().map(|p| p.sample.seq) != preview_before {
             publish(self.make_snapshot(StageFlags::NONE));
             merged = false;
         }
 
-        for (unit, zone, generation, rules, fill) in committed {
-            if self.in_flight.get(&(unit, zone)).is_some_and(|(g, r)| *g == generation && Arc::ptr_eq(r, &rules)) {
-                self.in_flight.remove(&(unit, zone));
-            }
-            if let Some(results) = engines::merge_fill(
-                &self.results, &self.design, unit, zone, generation, &rules, fill,
-            ) {
-                self.results = results;
-                merged = true;
-            }
-        }
+        merged |= merge_committed(self);
         if merged || checks_merged {
             publish(self.make_snapshot(StageFlags::NONE));
         }
@@ -1648,7 +1731,7 @@ impl Engine {
             || self.docs.as_ref().map(Docs::revision) != revision {
             publish(self.make_snapshot(StageFlags::NONE));
         }
-        let waiting = !self.held.is_empty() || self.eval.is_some();
+        let waiting = !self.held.is_empty() || !self.waiting_for_fills.is_empty() || self.eval.is_some();
 
         let undo = self.log.head.checked_sub(1).map(|i| self.log.entries[i].seq);
         let redo = if self.logged.load(SeqCst) == self.redo_mark {

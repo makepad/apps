@@ -50,6 +50,10 @@ pub trait BuildHost: Send + Sync + 'static {
     /// ask for what the model will need beside it, so that builds alongside
     /// it instead of on its first use.
     fn requested(&self, _request: &ScriptModelRequest) {}
+    /// UI thread, as a build is submitted: the person waits for this product now (a load that
+    /// holds the world until it is in). Its compile then takes the pool's Visible class instead of
+    /// Background.
+    fn waited_on(&self, _request: &ScriptModelRequest) -> bool { false }
     /// Bytes of built products kept in memory in front of the store.
     fn memory_budget(&self) -> usize;
     /// The cache's store client root (single owner).
@@ -556,21 +560,29 @@ fn finish_follow_up(request: &ScriptModelRequest, later: BuildLater, cancel: &At
 }
 
 fn submit(pool: &TaskPool, request: ScriptModelRequest, cancel: Arc<AtomicBool>) -> Result<Running, ScriptModelRequest> {
-    // A product the memory front holds only prepares: it takes the light
-    // lane, so it never queues behind compiles. (A headset has one heavy
-    // worker: a cached car sat 5 min behind three tree compiles.)
+    // The lane says who waits for the product.
+    // - A product the memory front holds only prepares: Interactive, so it never queues behind
+    //   compiles. (A headset has one heavy worker: a cached car sat 5 min behind three tree
+    //   compiles.)
+    // - A compile the person waits for (`BuildHost::waited_on`: a held load): Visible, the class
+    //   of the person's other programs. At Background (macOS utility QoS, Linux nice +8), a cargo
+    //   build in a terminal took the cores. On a 16-core M-series Mac a fresh load took 14.9 s
+    //   quiet and 64.7 s under 16 default-QoS threads, against 30.6 s with the same threads at the
+    //   build's own QoS.
+    // - Any other compile, and the follow-up of every compile: Background.
     let cached = cache::memory_get(&request.hash).is_some();
-    let lane = if cached { Class::Visible } else { Class::Background };
+    let lane = if cached { Class::Interactive } else if host().waited_on(&request) { Class::Visible } else { Class::Background };
     let (session, variant) = host().store();
     let (sender, receiver) = sync_channel(1);
     let job = request.clone(); let flag = cancel.clone();
     let submitted = Instant::now();
     let after = host().after_build(&request, session.clone());
+    let follow_pool = pool.clone();
     pool.submit(lane, move || {
         let queued = submitted.elapsed();
         let mut result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build(&job, session, variant, &flag)))
             .unwrap_or_else(|_| Err("model build panicked".into()))
-            .map(|mut output| { output.timing = format!("queued {} ms, {}", queued.as_millis(), output.timing); output });
+            .map(|mut output| { output.timing = format!("queued {} ms on {lane:?}, {}", queued.as_millis(), output.timing); output });
         let mut publish = result.as_mut().ok().and_then(|output| output.publish.take());
         let follow_up = result.as_mut().ok().and_then(|output| output.follow_up.take());
         let mut named = result.as_ref().ok().map(|output| output.glb.clone());
@@ -581,27 +593,53 @@ fn submit(pool: &TaskPool, request: ScriptModelRequest, cancel: Arc<AtomicBool>)
         }
         let _ = sender.try_send(result);
         makepad_platform::thread::SignalToUI::set_ui_signal();
-        // Full detail is out; add all distance representations on this worker.
-        if let Some(later) = follow_up {
+        let Some(later) = follow_up else { return hand_over(&job, publish, named, after) };
+        // Full detail is out. Its distance representations are no one's wait: at Background,
+        // on this worker when it is a Background one, else as their own Background job, which
+        // frees this lane's worker for the next build.
+        let follow = move || {
             let started = Instant::now();
             let follow = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| finish_follow_up(&job, later, &flag)))
                 .unwrap_or_else(|_| Err("model follow-up panicked".into()));
             let follow = follow.map(|(product, later_publish)| { publish = Some(later_publish); named = Some(product.glb.clone()); product });
             FOLLOW_UPS.lock().unwrap_or_else(|e| e.into_inner()).push((job.clone(), started, follow));
             makepad_platform::thread::SignalToUI::set_ui_signal();
-        }
-        // The product is out. What is left waits on the store's answers: no CPU permit is held
-        // meanwhile (a dozen saves behind a busy store kept every Background permit for seconds,
-        // and the level's texture rows and the next compiles waited for one).
-        makepad_platform::thread::without_permit(|| {
-            if let Some(PublishLater { lock, session, glb, replaces_detail }) = publish {
-                cache::save(session, job.hash.clone(), job.title.clone(), glb, std::time::Duration::from_secs(30), replaces_detail);
-                drop(lock);
-            }
-            if let (Some(glb), Some(after)) = (named, after) { after(glb); }
-        });
+            hand_over(&job, publish, named, after);
+        };
+        if lane == Class::Background { follow() } else { at_background(&follow_pool, follow) }
     }).map_err(|_| request.clone())?.detach();
     Ok(Running { request, cancel, receiver, started: Instant::now(), cached })
+}
+
+/// The product is out. What is left waits on the store's answers: no CPU permit is held
+/// meanwhile (a dozen saves behind a busy store kept every Background permit for seconds, and
+/// the level's texture rows and the next compiles waited for one).
+fn hand_over(job: &ScriptModelRequest, publish: Option<PublishLater>, named: Option<Arc<[u8]>>, after: Option<Box<dyn FnOnce(Arc<[u8]>) + Send>>) {
+    makepad_platform::thread::without_permit(|| {
+        if let Some(PublishLater { lock, session, glb, replaces_detail }) = publish {
+            cache::save(session, job.hash.clone(), job.title.clone(), glb, std::time::Duration::from_secs(30), replaces_detail);
+            drop(lock);
+        }
+        if let (Some(glb), Some(after)) = (named, after) { after(glb); }
+    });
+}
+
+/// `work` as its own Background job. When the pool takes no more jobs (it is closing), it runs
+/// here and now instead, so a follow-up's count and its save still settle.
+fn at_background(pool: &TaskPool, work: impl FnOnce() + Send + 'static) {
+    let slot = Arc::new(std::sync::Mutex::new(Some(work)));
+    let queued = slot.clone();
+    let submitted = pool.submit(Class::Background, move || {
+        let work = queued.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(work) = work { work() }
+    });
+    match submitted {
+        Ok(task) => task.detach(),
+        Err(_) => {
+            let work = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(work) = work { work() }
+        }
+    }
 }
 
 /// Called every frame by the host: (progress, the products of current

@@ -785,7 +785,7 @@ fn a_route_start_waits_for_exact_fills() {
             let start = &step.routes[0];
             assert_eq!(start.ticket, Ticket(2), "only the newest parked route starts");
             assert_eq!(start.by, by, "the route start preserves the caller's author");
-            assert_eq!(start.job.job, fab_elec_route::JobId(2), "the strand numbers each resolved job");
+            assert_eq!(start.job.id(), fab_elec_route::JobId(2), "the strand numbers each resolved job");
             assert!(start.base.exact, "the route start carries exact committed fills");
             assert_eq!(start.base.hash, hash, "the route base hash is the committed board's content hash");
             assert_eq!(start.base.board.content_hash(), hash, "the route base board matches its committed hash");

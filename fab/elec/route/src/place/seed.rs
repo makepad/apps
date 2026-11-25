@@ -80,11 +80,33 @@ pub struct SeedReport {
     pub rounds: usize,
 }
 
+/// A seeding kept so far, as [`seed_watched`] tells it.
+pub struct SeedRound<'a> {
+    /// 0 for the first seeding, then each demand round kept.
+    pub round: usize,
+    /// One per movable: a legal spot, or for a part without room the pose it came with.
+    pub poses: &'a [Pose],
+    /// The movables without room.
+    pub unplaced: &'a [usize],
+    /// The demand map's overflow at these poses, with `SeedOpts::demand`.
+    pub overflow: Option<i64>,
+}
+
 /// Place every movable of `problem` afresh into `poses` (one per movable; a pose's side is kept
 /// unless a `side` intent names one, its point and rotation are not). Parts the circuit fixes to a
 /// spot keep their pose; those it fixes to an edge (`edge_slots`) take one on it. Locked parts are
 /// no movables.
 pub fn seed(board: &Board, circuit: &Circuit, problem: &PlaceProblem, poses: &mut [Pose], opts: &SeedOpts) -> SeedReport {
+    seed_watched(board, circuit, problem, poses, opts, &mut |_| true)
+}
+
+/// [`seed`], telling `watch` of the first seeding and of each demand round it keeps, for a job
+/// that shows its progress. A `false` from `watch` ends the rounds there, keeping the poses it was
+/// told of: a job stops between rounds, never inside one.
+pub fn seed_watched(
+    board: &Board, circuit: &Circuit, problem: &PlaceProblem, poses: &mut [Pose], opts: &SeedOpts,
+    watch: &mut dyn FnMut(&SeedRound) -> bool,
+) -> SeedReport {
     assert_eq!(poses.len(), problem.movables.len(), "one pose per movable");
     let found = clusters(board, circuit, problem);
     let comps = |t: &Target| match *t {
@@ -142,13 +164,16 @@ pub fn seed(board: &Board, circuit: &Circuit, problem: &PlaceProblem, poses: &mu
         best.expect("one pass ran")
     };
     let (mut report, mut trial) = run(None, &opts.halos);
+    fn told<'a>(report: &'a SeedReport, trial: &'a [Pose], overflow: Option<i64>) -> SeedRound<'a> {
+        SeedRound { round: report.rounds, poses: trial, unplaced: &report.unplaced, overflow }
+    }
     // Each round seeds with the map of the round before, and is kept while it lowers the map's
     // overflow (a non-negative integer, so the rounds end) and leaves no more parts without room.
     if opts.demand {
         let (cell, pitch) = (default_cell(board), pitch(board));
         let mut map = congestion(board, problem, &trial, cell);
         let mut halos = opts.halos.clone();
-        loop {
+        while watch(&told(&report, &trial, Some(map.over()))) {
             raise(board, problem, &trial, &map, pitch, &mut halos);
             let (next_report, next) = run(Some(&map), &halos);
             let next_map = congestion(board, problem, &next, cell);
@@ -156,6 +181,8 @@ pub fn seed(board: &Board, circuit: &Circuit, problem: &PlaceProblem, poses: &mu
             let rounds = report.rounds + 1;
             (report, trial, map) = (SeedReport { rounds, ..next_report }, next, next_map);
         }
+    } else {
+        watch(&told(&report, &trial, None));
     }
     poses.copy_from_slice(&trial);
     report

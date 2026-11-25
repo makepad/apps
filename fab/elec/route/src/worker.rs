@@ -58,12 +58,14 @@ use crate::progress::{NetStatus, Progress};
 use crate::proposal::{
     Checked, Explanation, JobId, JobStatus, ProposalId, ProposalSource, RouteEvent, RouteProposal, SampleCause, SampleRefused,
 };
-use crate::request::{Base, Effort, Engine, Method, RouteJob, RouteRequest, RouteScope};
+use crate::place::job::PlaceOffer;
+use crate::request::{Base, Effort, Engine, Method, PlaceJob, PlaceMode, RouteJob, RouteRequest, RouteScope};
 use crate::solution::{Reason, RouteMetrics, RouteSolution};
 use crate::solvers;
 use crate::world::RBase;
 use fab_elec_board::drc::drc_indexed;
 use fab_elec_board::{drc, BoardDelta, IndexChange, Origin, PieceIndex, ZoneFill};
+use fab_elec_circuit::{CheckKind, Violation};
 use fab_elec_core::{BoardId, ContentHash, NetId};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -289,9 +291,7 @@ impl RouteWorker {
                 Work::Request(RouteRequest::Restyle(job)) => {
                     self.unavailable(job.job, job.unit, "not available yet");
                 }
-                Work::Request(RouteRequest::Place(job)) => {
-                    self.unavailable(job.job, job.unit, "not available yet");
-                }
+                Work::Request(RouteRequest::Place(job)) => self.place(job),
             }
         }
     }
@@ -417,21 +417,7 @@ impl RouteWorker {
         });
         #[cfg(not(feature = "test-hooks"))]
         let after = None;
-        let status_publisher = self.publisher.clone();
-        let progress = checker.progress(PARTIAL_EVERY, PARTIAL_FLOOR, after, move |status| {
-            status_publisher.publish(RouteEvent::Status(JobStatus {
-                job: job.job,
-                unit: job.unit,
-                phase: status.phase,
-                current: status.current,
-                routed: status.routed,
-                failed: status.failed,
-                total: status.total,
-                attempt: status.attempt,
-                retry: status.retry,
-                blocked_by: status.blocked_by,
-            }));
-        });
+        let progress = checker.progress(PARTIAL_EVERY, PARTIAL_FLOOR, after, status_sink(self.publisher.clone(), job.job, job.unit));
         self.jobs.lock().unwrap_or_else(|e| e.into_inner()).insert(job.job, progress.clone());
         let jobs = self.jobs.clone();
         self.spawn.spawn(Box::new(move || {
@@ -439,7 +425,39 @@ impl RouteWorker {
             let mut problem = problem_on_pool(&base, world, &job.scope, job.style.unwrap_or_default(), job.effort);
             problem.reroute = job.reroute;
             let (step, solution) = output.solve(&problem, &progress, job.method);
-            checker.offer(step, Arc::new(solution), true);
+            checker.offer(step, Offer::Route(Arc::new(solution)), true);
+            let removed = jobs.lock().unwrap_or_else(|e| e.into_inner()).remove(&job.job);
+            drop(removed);
+        }));
+    }
+
+    /// `elec.place` with `@place`: off the thread, as a route job runs, with its progress in the job
+    /// map so `Cancel` stops it between seeding rounds. Each seeding kept is checked and published
+    /// as a proposal (`place::job`), the newest waiting offer replacing an older one.
+    fn place(&self, job: PlaceJob) {
+        let Some(unit) = self.units.get(&job.unit) else {
+            self.unavailable(job.job, job.unit, "no committed board for this unit");
+            return;
+        };
+        if job.mode != PlaceMode::Place {
+            self.unavailable(job.job, job.unit, "legalising is an edit (elec.place with mode @legalise), not a job");
+            return;
+        }
+        let base = unit.base.clone();
+        let publisher = self.publisher.clone();
+        let emit: Emit = Arc::new(move |proposal| publisher.publish(RouteEvent::Proposal(proposal)));
+        let output = unit.output(job.job, self.next_proposal.clone(), emit.clone());
+        let checker = Checker::new(output, self.spawn.clone());
+        let progress = Arc::new(Progress::new().with_status(status_sink(self.publisher.clone(), job.job, job.unit)));
+        self.jobs.lock().unwrap_or_else(|e| e.into_inner()).insert(job.job, progress.clone());
+        let (jobs, next_proposal) = (self.jobs.clone(), self.next_proposal.clone());
+        self.spawn.spawn(Box::new(move || {
+            heavy("place");
+            let offer = &mut |step, offer, last| checker.offer(step, Offer::Place(offer), last);
+            if let Err(why) = crate::place::job::run(&base.board, &job, &progress, offer) {
+                let id = ProposalId(next_proposal.fetch_add(1, Ordering::Relaxed));
+                emit(no_proposal(id, job.job, base.unit, (base.board.generation, base.hash), why));
+            }
             let removed = jobs.lock().unwrap_or_else(|e| e.into_inner()).remove(&job.job);
             drop(removed);
         }));
@@ -465,22 +483,48 @@ impl RouteWorker {
     }
 
     fn unavailable(&self, job: JobId, unit: BoardId, label: &str) {
-        self.publisher.publish(RouteEvent::Proposal(RouteProposal {
-            id: ProposalId(self.next_proposal.fetch_add(1, Ordering::Relaxed)),
-            source: ProposalSource::Job { job, step: 0 },
+        let id = ProposalId(self.next_proposal.fetch_add(1, Ordering::Relaxed));
+        let (generation, hash) = self.units.get(&unit).map_or((0, ContentHash::default()), |held| (held.base.board.generation, held.base.hash));
+        self.publisher.publish(RouteEvent::Proposal(no_proposal(id, job, unit, (generation, hash), label.into())));
+    }
+}
+
+/// A job's last proposal when it has none to make: no ops, `label` saying why, against the base
+/// (generation, hash) the worker holds.
+fn no_proposal(id: ProposalId, job: JobId, unit: BoardId, (base_generation, base_hash): (u64, ContentHash), label: String) -> RouteProposal {
+    RouteProposal {
+        id,
+        source: ProposalSource::Job { job, step: 0 },
+        unit,
+        base_generation,
+        base_hash,
+        ops: Vec::new(),
+        checked: None,
+        metrics: RouteMetrics::default(),
+        verified: false,
+        collisions: Vec::new(),
+        open: Vec::new(),
+        head: None,
+        solve_us: 0,
+        last: true,
+        label,
+    }
+}
+
+/// A job's status, published as the worker's `RouteEvent::Status`.
+fn status_sink(publisher: Publisher, job: JobId, unit: BoardId) -> impl Fn(NetStatus) + Send + Sync + 'static {
+    move |status| {
+        publisher.publish(RouteEvent::Status(JobStatus {
+            job,
             unit,
-            base_generation: self.units.get(&unit).map_or(0, |unit| unit.base.board.generation),
-            base_hash: self.units.get(&unit).map_or_else(ContentHash::default, |unit| unit.base.hash),
-            ops: Vec::new(),
-            checked: None,
-            metrics: RouteMetrics::default(),
-            verified: false,
-            collisions: Vec::new(),
-            open: Vec::new(),
-            head: None,
-            solve_us: 0,
-            last: true,
-            label: label.into(),
+            phase: status.phase,
+            current: status.current,
+            routed: status.routed,
+            failed: status.failed,
+            total: status.total,
+            attempt: status.attempt,
+            retry: status.retry,
+            blocked_by: status.blocked_by,
         }));
     }
 }
@@ -531,8 +575,14 @@ const PARTIAL_EVERY: Duration = Duration::from_millis(100);
 const PARTIAL_FLOOR: Duration = Duration::from_millis(33);
 
 struct CheckState {
-    waiting: Option<(u32, Arc<RouteSolution>, bool)>,
+    waiting: Option<(u32, Offer, bool)>,
     running: bool,
+}
+
+/// What a job hands its checker: a route's solution, or a place job's proposal.
+enum Offer {
+    Route(Arc<RouteSolution>),
+    Place(Arc<PlaceOffer>),
 }
 
 impl Checker {
@@ -559,7 +609,7 @@ impl Checker {
         let partials = self.clone();
         let progress = Arc::new(
             Progress::with_sink(every, move |step, solution| {
-                partials.offer(step, solution, false);
+                partials.offer(step, Offer::Route(solution), false);
                 if let Some(after) = &after {
                     after(step);
                 }
@@ -572,10 +622,10 @@ impl Checker {
         progress
     }
 
-    fn offer(self: &Arc<Self>, step: u32, solution: Arc<RouteSolution>, last: bool) {
+    fn offer(self: &Arc<Self>, step: u32, offer: Offer, last: bool) {
         let (replaced, start) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let replaced = state.waiting.replace((step, solution, last));
+            let replaced = state.waiting.replace((step, offer, last));
             let start = !state.running;
             if start {
                 state.running = true;
@@ -599,14 +649,17 @@ impl Checker {
                 }
                 offer
             };
-            let Some((step, solution, last)) = offer else {
+            let Some((step, offer, last)) = offer else {
                 // Idle again: ask for the router's next partial, outside the lock.
                 if let Some(progress) = self.progress.get().and_then(Weak::upgrade) {
                     progress.want_offer();
                 }
                 return;
             };
-            self.output.publish(step, &solution, last);
+            match &offer {
+                Offer::Route(solution) => self.output.publish(step, solution, last),
+                Offer::Place(place) => self.output.publish_place(step, place, last),
+            }
         }
     }
 }
@@ -662,6 +715,14 @@ impl JobOutput {
             }
             .into(),
         };
+        self.check_into(&mut proposal, |_| true);
+        (self.emit)(proposal);
+    }
+
+    /// Apply `proposal`'s ops to a copy of the base and check them there: its `checked`, the new
+    /// findings that `counts`, and whether it is verified (none), or a label saying the ops did not
+    /// apply.
+    fn check_into(&self, proposal: &mut RouteProposal, counts: fn(&Violation) -> bool) {
         let mut board = (*self.base.board).clone();
         let basis = self.basis.get();
         let state = State {
@@ -675,7 +736,7 @@ impl JobOutput {
         };
         match check(&mut board, &proposal.ops, &state) {
             Ok(out) => {
-                proposal.metrics.new_violations = out.new.len() as u32;
+                proposal.metrics.new_violations = out.new.iter().filter(|&&i| counts(&out.violations[i])).count() as u32;
                 proposal.verified = proposal.metrics.new_violations == 0;
                 proposal.checked = Some(Arc::new(Checked {
                     board: Arc::new(board),
@@ -683,8 +744,21 @@ impl JobOutput {
                     violations: Arc::new(out.violations),
                 }));
             }
-            Err(error) => proposal.label = format!("route application failed: {error}"),
+            Err(error) => proposal.label = format!("{} application failed: {error}", proposal.label),
         }
+    }
+
+    /// A place job's proposal, checked as a route's is: its ops applied to a copy of the base and
+    /// DRC run near them; `verified` means no new finding.
+    fn publish_place(&self, step: u32, place: &PlaceOffer, last: bool) {
+        let mut proposal = no_proposal(
+            ProposalId(self.next_proposal.fetch_add(1, Ordering::Relaxed)), self.job, self.base.unit,
+            (self.base.board.generation, self.base.hash), if last { "place" } else { "place (partial)" }.into(),
+        );
+        (proposal.source, proposal.last, proposal.ops) = (ProposalSource::Job { job: self.job, step }, last, place.ops.clone());
+        proposal.metrics.place = Some(place.metrics.clone());
+        // Placing makes connections for the router: an unrouted one is the job's purpose, not a fault.
+        self.check_into(&mut proposal, |v| v.kind != CheckKind::Unconnected);
         (self.emit)(proposal);
     }
 }
@@ -925,9 +999,9 @@ mod tests {
         };
 
         let (checker, proposals) = make_checker();
-        checker.offer(1, Arc::new(RouteSolution::default()), false);
-        checker.offer(2, Arc::new(RouteSolution::default()), false);
-        checker.offer(3, Arc::new(RouteSolution::default()), true);
+        checker.offer(1, Offer::Route(Arc::new(RouteSolution::default())), false);
+        checker.offer(2, Offer::Route(Arc::new(RouteSolution::default())), false);
+        checker.offer(3, Offer::Route(Arc::new(RouteSolution::default())), true);
         assert_eq!(queue.0.lock().unwrap_or_else(|e| e.into_inner()).len(), 1, "only one check task is queued");
         queue.run();
         assert_eq!(
@@ -937,9 +1011,9 @@ mod tests {
         );
 
         let (checker, proposals) = make_checker();
-        checker.offer(1, Arc::new(RouteSolution::default()), false);
+        checker.offer(1, Offer::Route(Arc::new(RouteSolution::default())), false);
         queue.run();
-        checker.offer(2, Arc::new(RouteSolution::default()), true);
+        checker.offer(2, Offer::Route(Arc::new(RouteSolution::default())), true);
         queue.run();
         assert_eq!(
             published(&proposals),
@@ -947,7 +1021,7 @@ mod tests {
             "offers checked one at a time are published in order, the final last"
         );
 
-        checker.offer(4, Arc::new(RouteSolution::default()), false);
+        checker.offer(4, Offer::Route(Arc::new(RouteSolution::default())), false);
         assert_eq!(
             queue.0.lock().unwrap_or_else(|e| e.into_inner()).len(),
             1,

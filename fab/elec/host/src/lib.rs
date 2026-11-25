@@ -29,4 +29,4 @@ pub use driver::{Driver, Drained, HostTx};
 pub use engine::{CheckJob, Engine, FillJob, Step, Written};
 pub use eval::{EvalJob, EvalDone, EvalOut, MISTAKE};
 pub use inbox::{circuits_named, CircuitChange, Cmd, DocSet, Inbox, Mailbox, Outcome, Sample, TaskResult, Ticket, CASE_KEEPOUT};
-pub use plan::{route_plan, Plan, Resolver, RouteStart};
+pub use plan::{route_plan, Job, Plan, Resolver, RouteStart};

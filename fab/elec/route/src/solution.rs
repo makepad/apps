@@ -4,7 +4,7 @@
 
 use fab_elec_board::{BoardOp, Item};
 use fab_elec_circuit::Measure;
-use fab_elec_core::{canon_enum, canon_struct, ItemId, LayerId, NetId, Nm, Sel, P};
+use fab_elec_core::{canon_enum, canon_struct, CompId, ItemId, LayerId, NetId, Nm, Sel, P};
 
 /// An engine's answer. After any transaction it is legal (E6 0.6): what it adds passes the
 /// verifier, and what is not done is listed in `open`.
@@ -167,14 +167,36 @@ pub struct RouteMetrics {
     /// Each kept rip-up attempt in the order kept, with each net's job copper before and after it:
     /// what an attempt cost the board, without a trace.
     pub kept: Vec<Kept>,
+    /// A place job's proposal: how its parts went on. `None` for routing.
+    pub place: Option<PlaceMetrics>,
 }
 
-// Additive: `kept` is written only when nonempty, tagged, so metrics without a kept attempt keep
-// their hash.
+/// A place job's proposal metrics (`elec.place`). Lengths in nm.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct PlaceMetrics {
+    /// Parts in the job's scope that went on a legal spot.
+    pub placed: u32,
+    /// Parts in scope with no legal spot: a part the job brought goes in the row under the board,
+    /// one already on it stays where it was.
+    pub no_room: Vec<CompId>,
+    /// Weighted net half-perimeters over the board's nets at the proposal's poses.
+    pub wirelength: i64,
+    /// The routing demand map's overflow at those poses (`place::congest`).
+    pub overflow: i64,
+    /// The demand rounds kept after the first seeding.
+    pub rounds: u32,
+    /// Solved tracks and vias taken off the nets of the parts placed again: the router lays them
+    /// again. Authored copper stays.
+    pub ripped: u32,
+}
+canon_struct!(PlaceMetrics { placed, no_room, wirelength, overflow, rounds, ripped });
+
+// Additive: `kept` is written only when nonempty and `place` only when set, each tagged, so
+// metrics without them keep their hash.
 impl fab_elec_core::canon::Canon for RouteMetrics {
     fn canon(&self, w: &mut fab_elec_core::canon::Writer) {
         let RouteMetrics {
-            nets_routed, nets_open, length, vias, bends, turning, min_margin, acute, new_violations, work, kept,
+            nets_routed, nets_open, length, vias, bends, turning, min_margin, acute, new_violations, work, kept, place,
         } = self;
         nets_routed.canon(w);
         nets_open.canon(w);
@@ -189,6 +211,10 @@ impl fab_elec_core::canon::Canon for RouteMetrics {
         if !kept.is_empty() {
             w.tag(1);
             kept.canon(w);
+        }
+        if let Some(place) = place {
+            w.tag(2);
+            place.canon(w);
         }
     }
 }

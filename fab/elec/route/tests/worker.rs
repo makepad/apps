@@ -497,3 +497,77 @@ fn bases_cost_nothing_on_the_worker_and_jobs_build_their_basis() {
     worker.join().expect("dropping the handle stops the worker");
     spawn.run();
 }
+
+/// Why: `elec.place` runs as a job off the worker's thread, as routing does. The parts the board
+/// does not place yet come with the job; each seeding it keeps is a checked proposal that adds
+/// them on legal spots inside the outline, its status counts them, and a cancel still ends it
+/// with a legal final proposal.
+#[test]
+fn place_job_brings_parts_onto_legal_spots_and_cancels() {
+    use fab_elec_board::placement::PlacementIndex;
+    use fab_elec_board::{Item, Placed};
+    use fab_elec_route::{JobPhase, PlaceJob, PlaceMode};
+    let design = ledctl();
+    let unit = &design.units[0];
+    let mut board = (**unit.board.as_ref().expect("fixture setup: ledctl unit 0 has a board")).clone();
+    // Three resistors leave the board for the tray, with the copper: the host brings them in the
+    // row under the outline, as the tray's own layout puts them.
+    board.tracks.clear();
+    board.vias.clear();
+    let below = board.outline_bbox().min.y - mm(10.0);
+    let mut add: Vec<Placed> = Vec::new();
+    for path in ["lamps[0].r", "lamps[1].r", "lamps[2].r"] {
+        let at = board.placed.iter().position(|p| p.path == path).expect("fixture setup: the resistors are placed");
+        let mut part = board.placed.remove(at);
+        part.at = P::new(part.at.x, below);
+        add.push(part);
+    }
+    board.reindex();
+    let base = base_of(Arc::new(board));
+    let (wake, wakes) = mpsc::channel();
+    let (handle, inbox) = route_channel(move || {
+        let _ = wake.send(());
+    });
+    let worker = RouteWorker::new(inbox, Arc::new(ThreadSpawn::default()));
+    let worker = thread::spawn(move || worker.run());
+    handle.request(RouteRequest::Base(base.clone())).unwrap();
+    let mut job = PlaceJob {
+        job: JobId(1), unit: base.unit, scope: add.iter().map(|p| p.comp).collect(), mode: PlaceMode::Place,
+        add: add.clone(), circuit: unit.circuit.clone(),
+    };
+    handle.request(RouteRequest::Place(job.clone())).unwrap();
+    let (stream, statuses) = job_stream(&handle, &wakes, job.job);
+    let last = stream.last().expect("a job ends with its final proposal");
+    let had = drc(&base.board, &base.conn, &base.rules, &base.fills, None).violations;
+    let was = FindingNets::of(&base.board, &base.conn);
+    for proposal in &stream {
+        let checked = proposal.checked.as_ref().expect("a place proposal applies");
+        let now = FindingNets::of(&checked.board, &checked.conn);
+        let new: Vec<_> = new_or_worse(&had, &was, &checked.violations, &now).into_iter()
+            .map(|i| format!("{:?} {}", checked.violations[i].kind, checked.violations[i].message)).collect();
+        assert!(proposal.verified, "{} is verified; new findings {new:#?}", proposal.label);
+    }
+    let place = last.metrics.place.as_ref().expect("a place proposal carries its metrics");
+    assert_eq!((place.placed, place.no_room.len(), place.ripped), (3, 0, 0), "the three parts find room and rip nothing");
+    let added: Vec<_> = last.ops.iter().filter_map(|op| match op {
+        BoardOp::Add(Item::Placed(p)) => Some(p),
+        _ => None,
+    }).collect();
+    assert_eq!(added.len(), 3, "the proposal adds each brought part once: {:?}", last.ops);
+    assert!(added.iter().zip(0..).all(|(p, k)| p.id == ItemId(base.board.next_item + k)), "brought parts take ids from the base's next_item on");
+    let checked = last.checked.as_ref().expect("a verified proposal has a checked board");
+    let outside: Vec<_> = PlacementIndex::new(&checked.board, None).outside_outline().into_iter().map(|(p, _)| p.refdes.clone()).collect();
+    assert!(outside.is_empty(), "every placed part lies inside the outline: {outside:?}");
+    assert!(statuses.iter().any(|s| matches!(s.phase, JobPhase::Seed { .. }) && s.total == 3 && s.routed == 3),
+        "the status counts the parts placed of those in scope: {statuses:?}");
+
+    job.job = JobId(2);
+    handle.request(RouteRequest::Place(job.clone())).unwrap();
+    handle.request(RouteRequest::Cancel(job.job)).unwrap();
+    let (stream, _) = job_stream(&handle, &wakes, job.job);
+    let cancelled = stream.last().expect("a cancelled job ends with its final proposal");
+    assert!(cancelled.verified && cancelled.metrics.place.is_some(), "a cancelled place job's final is legal: {}", cancelled.label);
+
+    drop(handle);
+    worker.join().expect("dropping the handle stops the worker");
+}

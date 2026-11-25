@@ -259,6 +259,30 @@ pub struct ChatPicture {
     pub label: String,
 }
 
+/// The conversation turn making a tool call, or a caller outside the conversation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChatCaller {
+    Turn(u64),
+    #[default]
+    Outside,
+}
+
+impl ChatCaller {
+    pub fn from_origin(origin: CallOrigin, turn: u64) -> Self {
+        match origin {
+            CallOrigin::Conversation => Self::Turn(turn),
+            CallOrigin::Remote => Self::Outside,
+        }
+    }
+
+    pub fn turn(self) -> Option<u64> {
+        match self {
+            Self::Turn(turn) => Some(turn),
+            Self::Outside => None,
+        }
+    }
+}
+
 /// What the product tells the chat.
 pub trait ChatHost {
     /// The chat's state, kept by the product.
@@ -269,10 +293,10 @@ pub trait ChatHost {
     fn chat_services(&mut self) -> Vec<ServiceManifest>;
     /// Run a tool for the chat; the id its answer comes back under.
     fn chat_call(&mut self, cx: &mut Cx, tool: &str, args: Value) -> u64;
-    /// Run a tool for the chat. The person's first line starts turn 1 and each new line starts
-    /// the next turn. Calls with [`CallOrigin::Remote`] have turn 0. A product that groups a
-    /// turn's work for undo keeps it here. By default the call runs as [`ChatHost::chat_call`].
-    fn chat_turn_call(&mut self, cx: &mut Cx, tool: &str, args: Value, _turn: u64) -> u64 {
+    /// Run a tool for its caller. The person's first line starts turn 1. Each new line starts
+    /// the next turn. Remote calls arrive as [`ChatCaller::Outside`]. A product can use the
+    /// turn to group work for undo. By default the call runs as [`ChatHost::chat_call`].
+    fn chat_turn_call(&mut self, cx: &mut Cx, tool: &str, args: Value, _caller: ChatCaller) -> u64 {
         self.chat_call(cx, tool, args)
     }
     /// The person sent a line: their turn `turn` starts (whether the model takes it now or at the
@@ -647,16 +671,15 @@ fn run_calls<H: ChatHost>(host: &mut H, cx: &mut Cx) {
     for (index, call) in calls {
         match makepad_strict_json::parse(call.args.as_bytes()) {
             Ok(args) => {
-                // Calls from outside the conversation have no turn, with or without a token.
-                let turn = if call.origin == CallOrigin::Remote { 0 } else { turn };
+                let caller = ChatCaller::from_origin(call.origin, turn);
                 let dock = host.chat_dock();
-                if turn > 0 && !dock.has_turn(turn) {
+                if caller == ChatCaller::Turn(turn) && !dock.has_turn(turn) {
                     dock.turn_calls.push((turn, call.call_id.clone()));
                     if dock.turn_actions.binary_search_by_key(&turn, |(turn, _)| *turn).is_ok() {
                         dock.turn_actions_changed = true;
                     }
                 }
-                let id = host.chat_turn_call(cx, &call.tool, args, turn);
+                let id = host.chat_turn_call(cx, &call.tool, args, caller);
                 host.chat_dock().inflight.push(Inflight { port: index, call_id: call.call_id, id, last_alive: now, last_sent: None });
             }
             Err(error) => host.chat_dock().ports[index].reply(ToolResult::refused(&call.call_id, format!("the arguments do not parse: {error}"))),

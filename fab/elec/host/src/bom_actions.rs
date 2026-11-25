@@ -315,6 +315,11 @@ pub fn alt_add(design: &Design, docs: Option<&Docs>, tool: &str, args: &Args, by
     check_tool(tool, &ALT_ADD, args)?;
     if arg(args, "mpn").unwrap().trim().is_empty() { return Err(error("mpn", "enter a manufacturer part number")); }
     let targets = targets(design, docs, args)?;
+    let author = match by {
+        By::Ai { .. } => Some("AI"),
+        By::Agent { .. } => Some("agent"),
+        By::Person | By::Disk => None,
+    };
     let mut ops = Vec::new();
     for c in &targets.parts {
         let used = c.fields.0.iter().chain(&c.part.fields.0).filter_map(|(k, _)| sheet::alternate_key(k).map(|(n, _)| n)).collect::<BTreeSet<_>>();
@@ -324,7 +329,7 @@ pub fn alt_add(design: &Design, docs: Option<&Docs>, tool: &str, args: &Args, by
             slot += 1;
         }
         for key in ["mpn", "supplier", "supplier_part", "note", "by"] {
-            let text = if key == "by" { matches!(by, By::Ai { .. }).then_some("AI") } else { arg(args, key) };
+            let text = if key == "by" { author } else { arg(args, key) };
             if let Some(value) = text {
                 ops.push(CircuitOp::SetField { comp: c.id, key: format!("alt.{slot}.{key}"), text: Some(value.into()) });
             }
@@ -589,7 +594,9 @@ mod tests {
         apply(&mut engine, Cmd::Undo);
         assert_eq!(engine.design().units[0].circuit, circuit);
         // Same fitted line, different existing alternates: each member uses its own next slot.
-        apply(&mut engine, invoke(ALT_ADD.name, &[("parts","reg.c_in"), ("mpn","first")], By::Person));
+        apply(&mut engine, invoke(ALT_ADD.name, &[("parts","reg.c_in"), ("mpn","first")], By::Agent { call: 8 }));
+        assert_eq!(engine.design().units[0].circuit.comp("reg.c_in").unwrap().fields.get("alt.1.by"), Some("agent"),
+            "the alternate must keep the outside agent's attribution");
         apply(&mut engine, invoke(ALT_ADD.name, &[("parts",&group.key), ("mpn","second")], By::Person));
         let options = fab_elec_bom::sheet(engine.design(), engine.design().units[0].id, &SheetView::default()).unwrap();
         let options = &options.rows.iter().find(|r| r.key == group.key).unwrap().alternates;
@@ -608,13 +615,13 @@ mod tests {
 
 pub const PRICE_SET: ActionDef = ActionDef {
     name: "elec.price.set", label: "Save part price", group: "BOM",
-    help: "Write a dated local price. Every AI write needs the person's approval and a source URL.",
+    help: "Write a dated local price. Every tool write needs the person's approval and a source URL.",
     fields: &[text("mpn",false,"MPN key, or supply a supplier and supplier part."),
         text("supplier",false,"Supplier for a supplier-part key."), text("supplier_part",false,"Supplier part number."),
         text("breaks",true,"Quantity=unit price pairs, or a list of objects with min and micros."),
         text("currency",true,"Three-letter currency code."), text("moq",false,"Minimum order, default 1."),
-        text("multiple",false,"Order multiple, default 1."), text("source",false,"Person's price source. AI writes are labelled AI lookup."),
-        text("url",false,"Source URL, required for an AI lookup.")],
+        text("multiple",false,"Order multiple, default 1."), text("source",false,"Person's price source. Tool writes are labelled AI lookup or Agent lookup."),
+        text("url",false,"Source URL, required for a tool lookup.")],
     returns: "ok: bool", inputs: &[], risk: Risk::Library, keys: "",
 };
 
@@ -646,16 +653,20 @@ pub fn price_request(args:&Args, by:By, date:&str) -> Result<PriceRequest,String
     let currency = field("currency");
     if currency.len()!=3 || !currency.bytes().all(|b| b.is_ascii_uppercase()) { return Err("enter a three-letter uppercase currency code".into()); }
     let positive = |k| arg(args,k).unwrap_or("1").trim().parse::<i64>().ok().filter(|n| *n>0).ok_or_else(|| format!("{k} must be a positive integer"));
-    let ai=matches!(by,By::Ai{..});
+    let source = match by {
+        By::Ai { .. } => "AI lookup",
+        By::Agent { .. } => "Agent lookup",
+        By::Person | By::Disk if field("source").is_empty() => "User entry",
+        By::Person | By::Disk => field("source"),
+    };
     let url=arg(args,"url").map(str::trim).filter(|s| !s.is_empty());
-    if ai && !url.is_some_and(|u| ["https://","http://"].into_iter().filter_map(|p| u.strip_prefix(p))
+    if by.is_tool() && !url.is_some_and(|u| ["https://","http://"].into_iter().filter_map(|p| u.strip_prefix(p))
         .any(|s| !s.split('/').next().unwrap_or("").is_empty() && !s.chars().any(char::is_whitespace))) {
-        return Err("AI lookup needs the source HTTP or HTTPS URL".into());
+        return Err(format!("{source} needs the source HTTP or HTTPS URL"));
     }
-    let source = if ai { "AI lookup" } else if field("source").is_empty() { "User entry" } else { field("source") };
     let e=Entry { key,currency:currency.into(),breaks:breaks_from_text(field("breaks"))?,moq:positive("moq")?,multiple:positive("multiple")?,
         source:Source {name:source.into(),date:date.into(),url:url.map(str::to_owned)},assembly_class:None };
-    Ok(if ai { PriceRequest::Review(PriceProposal(e)) } else { PriceRequest::Person(PriceWrite(e)) })
+    Ok(if by.is_tool() { PriceRequest::Review(PriceProposal(e)) } else { PriceRequest::Person(PriceWrite(e)) })
 }
 
 pub fn read_library(dir:&Path) -> Result<Library,String> {
@@ -725,9 +736,16 @@ mod price_tests {
         let mut fields=args(&[("mpn","TEST-CAP"),("breaks","1=0.80"),("currency","USD"),("source","receipt")]);
         let ai=By::Ai{turn:1,call:2};
         assert!(price_request(&fields,ai,"2026-11-25").is_err());
+        let agent = By::Agent { call: 3 };
+        assert!(matches!(price_request(&fields,agent,"2026-11-25"), Err(why) if why.contains("URL")),
+            "an agent must supply a source URL even when it supplies a source name");
         let PriceRequest::Person(write)=price_request(&fields,By::Person,"2026-11-25").unwrap() else {panic!()};
         write_price(&dir,write).unwrap();
         fields.push(("url".into(),"https://example.invalid/part".into()));
+        let PriceRequest::Review(proposal) = price_request(&fields,agent,"2026-11-25").unwrap() else {
+            panic!("an agent's price must wait for the person's approval");
+        };
+        assert_eq!(proposal.entry().source.name, "Agent lookup", "the review must identify the outside agent's lookup");
         fields.iter_mut().find(|f| f.0=="breaks").unwrap().1="1=0.60".into();
         for accept in [false,true] {
             let PriceRequest::Review(proposal)=price_request(&fields,ai,"2026-11-26").unwrap() else {panic!()};

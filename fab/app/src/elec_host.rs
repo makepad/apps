@@ -2677,8 +2677,8 @@ impl ElecHost {
         // Only proposals with a chat reply are queued (`release_calls`); one without is never shown.
         cx.global::<fab_elec_view::bom::PricePanels>().review = self.price_proposals.front().and_then(|(id, p)| {
             let entry = p.entry();
-            Some((id.reply?, Arc::new(format!("Save AI lookup for {}? {} · {} · {} · minimum {}, multiple {} · {}",
-                entry.key.label(), entry.break_label(), entry.currency, entry.source.date, entry.moq, entry.multiple,
+            Some((id.reply?, Arc::new(format!("Save {} for {}? {} · {} · {} · minimum {}, multiple {} · {}",
+                entry.source.name, entry.key.label(), entry.break_label(), entry.currency, entry.source.date, entry.moq, entry.multiple,
                 entry.source.url.as_deref().unwrap_or_default()))))
         });
         cx.redraw_all();
@@ -3010,7 +3010,7 @@ impl ElecHost {
     /// An edit waits while edits are not taken (the bed changing, an outside change waiting) and
     /// while a person's gesture is live, so it never ends their drag; a call made for another
     /// bed is refused when it would go. `call` is the chat call to answer (None: nobody waits);
-    /// every call is answered once (`take_answers`). An AI commit (`By::Ai`) sends its cue.
+    /// every call is answered once (`take_answers`). A tool commit sends its caller's cue.
     /// Cost on the UI: O(args) for the check and one mailbox push or pool submit; nothing per
     /// frame.
     pub fn run_action(&mut self, cx: &mut Cx, name: &str, args: Vec<(String, String)>, by: By, call: Option<u64>) {
@@ -3318,16 +3318,16 @@ impl ElecHost {
             }
             if next.name == FLASH_ASK.name {
                 let held = self.held_calls.pop_front().expect("a front call");
-                let answer = self.flash_ask(cx);
+                let answer = self.flash_ask(cx, held.by);
                 self.answer(held.call, answer);
                 continue;
             }
             if !self.settled || self.outside.is_some() || self.driver.previewing() {
                 return;
             }
-            // An AI edit's answer says what it did to the requirements: it starts from rows judged
+            // A tool edit's answer says what it did to the requirements: it starts from rows judged
             // on the latest commit, and from no other edit's.
-            if reply(next.call).is_some() && matches!(next.by, By::Ai { .. }) && !self.reqs_quiet(snap) {
+            if reply(next.call).is_some() && next.by.is_tool() && !self.reqs_quiet(snap) {
                 return;
             }
             if next.name == ELEC_TEXT {
@@ -3342,7 +3342,7 @@ impl ElecHost {
             if fab_elec_host::req_actions::is_req_edit(next.name) {
                 let mut held = self.held_calls.pop_front().expect("a front call");
                 let docs = snap.docs.clone().unwrap_or_default();
-                let person = !matches!(held.by, By::Ai { .. });
+                let person = !held.by.is_tool();
                 match fab_elec_host::req_actions::req_edit(&docs, held.name, &held.args, person) {
                     Ok(fab_elec_host::req_actions::ReqEdit::Text { doc, rev, text }) => {
                         held.text = Some(TextAsk { doc, rev, change: fab_elec_host::doc_actions::TextChange::Whole(text) });
@@ -3364,14 +3364,14 @@ impl ElecHost {
                 }
                 continue;
             }
-            let checks = reply(next.call).is_some() && matches!(next.by, By::Ai { .. })
+            let checks = reply(next.call).is_some() && next.by.is_tool()
                 && fab_elec_design::action::find(next.name).is_some_and(|def| def.answers_checks());
             if checks && !self.checks_quiet(snap) {
                 return;
             }
             let held = self.held_calls.pop_front().expect("a front call");
             let before = checks.then(|| shown_findings(snap));
-            let reqs = self.req_before(reply(held.call).is_some() && matches!(held.by, By::Ai { .. }), false);
+            let reqs = self.req_before(reply(held.call).is_some() && held.by.is_tool(), false);
             let (tx, rx) = std::sync::mpsc::channel();
             let binding = self.bind_call(held.call);
             self.driver.invoke(held.name.to_string(), held.args, false, held.by, tx);
@@ -3410,22 +3410,21 @@ impl ElecHost {
         if doc.rev != ask.rev {
             return refused(self, cx, format!("{} changed since rev {}: it is at rev {} now; read it again with elec.doc.read", doc.name, ask.rev, doc.rev));
         }
-        let checks = reply(held.call).is_some() && matches!(held.by, By::Ai { .. })
+        let checks = reply(held.call).is_some() && held.by.is_tool()
             && matches!(kind, Some(DocKind::Circuit | DocKind::Blocks | DocKind::Part));
         let check = (kind == Some(DocKind::Firmware)).then(|| self.firmware.check_input(&doc.name));
         let requirements = kind == Some(DocKind::Requirements);
-        // Only the person waives: an AI's requirements text may propose a waiver, not write one.
-        let ai = matches!(held.by, By::Ai { .. });
+        // The person approves a waiver. Tools can propose one.
+        let tool = held.by.is_tool();
         let (name, rev, base) = (doc.name.clone(), doc.rev, doc.text.clone());
         let for_form = form_name.is_some();
         let job = move || -> Result<TextChecked, String> {
             let refuse = |why: String| if for_form { why } else { format!("{{error: {}}}", fab_ai::out::quote(&why)) };
             let found = find_edits(&base, &ask.change).map_err(refuse)?;
             if requirements {
-                fab_elec_host::req_actions::check_text(doc.doc, &name, &base, &found.text, ai).map_err(refuse)?;
+                fab_elec_host::req_actions::check_text(doc.doc, &name, &base, &found.text, tool).map_err(refuse)?;
             }
-            // what an AI's text does to the person's requirements, for it to say
-            let said = if requirements && ai { fab_elec_host::req_actions::requirements_changed(&base, &found.text) } else { Vec::new() };
+            let said = if requirements && tool { fab_elec_host::req_actions::requirements_changed(&base, &found.text) } else { Vec::new() };
             let compiled = match check {
                 None => Ok(()),
                 Some(Ok(mut input)) => {
@@ -3491,7 +3490,7 @@ impl ElecHost {
             Ok(checked) => {
                 let before = check.checks.then(|| shown_findings(snap.expect("quiet checks have a snapshot")));
                 let writes = fab_elec_lang::DocKind::of_name(&check.name) == Some(fab_elec_lang::DocKind::Requirements);
-                let reqs = self.req_before(reply(check.call).is_some() && matches!(check.by, By::Ai { .. }), writes);
+                let reqs = self.req_before(reply(check.call).is_some() && check.by.is_tool(), writes);
                 let (tx, rx) = std::sync::mpsc::channel();
                 let label = format!("Edit {}", check.name);
                 let binding = self.bind_call(check.call);
@@ -3513,7 +3512,7 @@ impl ElecHost {
     /// `elec.flash.ask`: what the Flash to row shows, with the Firmware pane brought forward for
     /// the person (Follow AI and the area's outline, as an AI edit's cue). Refused when the
     /// running image cannot go to a board. O(boards).
-    fn flash_ask(&mut self, cx: &mut Cx) -> Result<String, String> {
+    fn flash_ask(&mut self, cx: &mut Cx, by: By) -> Result<String, String> {
         use fab_ai::out;
         use fab_elec_view::live::sim::FlashState;
         let fw = cx.get_global_ref::<ElecLive>().and_then(|live| live.sim.firmware.clone());
@@ -3544,7 +3543,8 @@ impl ElecHost {
             FlashState::BackupFailed(why) => format!("back-up failed: {why}"),
         };
         cx.action(ElecOutsideEdit {
-            origin: EditOrigin::Ai, label: "asks you to flash: choose the board under Flash to".into(),
+            origin: EditOrigin::tool(by).unwrap_or(EditOrigin::Elsewhere),
+            label: "asks you to flash: choose the board under Flash to".into(),
             sites: vec![], editors: vec![ElecEditor::Firmware], lines: vec![],
         });
         Ok(out::text(&out::obj(vec![
@@ -3710,13 +3710,13 @@ impl ElecHost {
                     }
                     let text = text.expect("a text change");
                     let made = self.made(seq, &created);
-                    if matches!(by, By::Ai { .. }) {
+                    if let Some(origin) = EditOrigin::tool(by) {
                         // The pane washes one range: from the first edit's lines to the last's.
                         let lines = text.lines.first().zip(text.lines.last()).map(|(first, last)| (text.doc.clone(), first.start..last.end));
                         let mut sites = sites;
                         sites.extend(created.into_iter().filter(|sel| !matches!(sel, Sel::Source { .. })));
                         cx.action(ElecOutsideEdit {
-                            origin: EditOrigin::Ai, label: fab_elec_host::edit_actions::cue_words(&label), sites,
+                            origin, label: fab_elec_host::edit_actions::cue_words(&label), sites,
                             editors: ElecEditor::of_doc(&text.doc).into_iter().collect(), lines: lines.into_iter().collect(),
                         });
                     }
@@ -3758,7 +3758,7 @@ impl ElecHost {
                         self.turn_steps.push((turn, seq));
                     }
                     let made = self.made(seq, &created);
-                    if matches!(by, By::Ai { .. }) {
+                    if let Some(origin) = EditOrigin::tool(by) {
                         let mut sites = targets;
                         for sel in created {
                             if !sites.contains(&sel) {
@@ -3766,7 +3766,7 @@ impl ElecHost {
                             }
                         }
                         let editors = site_editors(&sites);
-                        cx.action(ElecOutsideEdit { origin: EditOrigin::Ai, label: fab_elec_host::edit_actions::cue_words(&label), sites, editors, lines: vec![] });
+                        cx.action(ElecOutsideEdit { origin, label: fab_elec_host::edit_actions::cue_words(&label), sites, editors, lines: vec![] });
                     }
                     use fab_ai::out;
                     let (state, effect) = self.take_effect(circuit);

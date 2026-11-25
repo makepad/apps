@@ -169,6 +169,7 @@ fn actor(by: By) -> Value {
     match by {
         By::Person => obj(vec![("kind", s("person"))]),
         By::Ai { turn, call } => obj(vec![("kind", s("ai")), ("turn", number(turn)), ("call", number(call))]),
+        By::Agent { call } => obj(vec![("kind", s("agent")), ("call", number(call))]),
         By::Disk => obj(vec![("kind", s("disk"))]),
     }
 }

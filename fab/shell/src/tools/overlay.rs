@@ -174,6 +174,10 @@ const STRIP_WIDTH: f64 = 42.0;
 /// Where those lines wrap while the navigation gizmo is shown: left of its column (96 pt and the
 /// stage's 8 pt inset, `nav_col` in stage.rs), with a gap.
 const NAV_LEFT: f64 = 112.0;
+/// Under the gizmo's column (the stage's 6 pt top inset, the gizmo's 96 pt, a gap): where the lines
+/// start when the room left of it is narrower than `LINE_MIN`, and take the view's width instead.
+const NAV_BOTTOM: f64 = 110.0;
+const LINE_MIN: f64 = 160.0;
 
 /// A tool's strip is open beside the rail (Paint's, Sculpt's, Force's, Edit shape's).
 fn strip_open(state: &AppState) -> bool {
@@ -1217,8 +1221,10 @@ impl Widget for FabToolOverlay {
                 let proj = ViewProjector::new(*vs.camera(self.pane), rect);
                 let mechanics = state.ui.in_mode(PlateMode::Mechanics);
                 let left = RAIL_RIGHT + if strip_open(state) { STRIP_WIDTH } else { 0.0 };
-                let line_width = rect.size.x - left - if vs.overlays.nav_gizmo { NAV_LEFT } else { 16.0 };
-                let mut line_y = 46.0;
+                let full = rect.size.x - left - 16.0;
+                let beside = rect.size.x - left - if vs.overlays.nav_gizmo { NAV_LEFT } else { 16.0 };
+                // a narrow view leaves too little room left of the gizmo: the lines go under it
+                let (line_width, mut line_y) = if vs.overlays.nav_gizmo && beside < LINE_MIN { (full, NAV_BOTTOM) } else { (beside, 46.0) };
                 if mechanics {
                     self.draw_mech_check(cx, state, &proj, rect);
                 } else {
@@ -1248,14 +1254,12 @@ impl Widget for FabToolOverlay {
                         (true, _) => s.draft.clone(),
                         (false, _) => s.hint.clone(),
                     }) };
-                    if fitting && line_width > 0.0 {
+                    // wrapped at the lines' width, so a long hint never runs under the gizmo
+                    if (fitting || !hint.is_empty()) && line_width > 0.0 {
                         let walk = Walk::new(Size::Fixed(line_width), Size::fit()).with_abs_pos(rect.pos + dvec2(left, line_y));
                         self.draw_text_small.color = self.color_measure;
                         let drawn = self.draw_text_small.draw_walk_with_wrap(cx, walk, Align::default(), true, &hint);
                         line_y += (drawn.size.y + 4.0).max(20.0);
-                    } else if !fitting && !hint.is_empty() {
-                        self.small_text(cx, rect.pos + dvec2(left, line_y), &hint, self.color_measure);
-                        line_y += 20.0;
                     }
                 }
                 self.notice_revision = state.ui.notices.revision;

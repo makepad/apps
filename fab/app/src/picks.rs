@@ -60,8 +60,9 @@ fn ray(from: [f64; 3], dir: [f64; 3], pixel: [f64; 2]) -> Vec<(&'static str, Val
 }
 
 /// A pick as the view draws it.
-pub fn view(p: &fab_ai::picks::Pick) -> PickView {
-    PickView { id: p.id.clone(), kind: p.kind.name().to_string(), label: p.label.clone(), object: p.object.clone(), at: p.at, bounds: p.bounds, outline: Arc::new(p.outline.clone()), tint: p.tint.clone() }
+pub fn view(p: &fab_ai::picks::Pick) -> Option<PickView> {
+    // A pick on an earlier step is in that step's frame, and the whole part may not have it: not drawn here.
+    (p.on == p.object).then(|| PickView { id: p.id.clone(), kind: p.kind.name().to_string(), label: p.label.clone(), object: p.object.clone(), at: p.at, bounds: p.bounds, outline: Arc::new(p.outline.clone()), tint: p.tint.clone() })
 }
 
 /// The chat's chips: one per pick, its detail what the model is told.
@@ -207,7 +208,7 @@ impl App {
         let (rev, picks) = &done.status.picks;
         if *rev != self.state.picks.rev {
             self.state.picks.rev = *rev;
-            self.state.picks.list = Arc::new(picks.iter().map(view).collect());
+            self.state.picks.list = Arc::new(picks.iter().filter_map(view).collect());
             if self.state.picks.lit.as_ref().is_some_and(|id| !picks.iter().any(|p| &p.id == id)) {
                 self.state.picks.lit = None;
             }

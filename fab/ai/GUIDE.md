@@ -326,7 +326,7 @@ Each batch is one undo step. Pass the head from `fab.inspect` (or the last
 answer) as `expected` and a fresh `request_id`. A new object: `fab.script` with
 the whole source (and a new `script` file name). Answers are Splash values.
 
-On an exact part, what the person picks takes one-number gestures, the same as theirs: `fab.round` (edges), `fab.pull` (a face: the values that make it, else `m.brep.pull(b, {face: b.top by: 5mm})`, out or in below 0, its holes with it), `fab.hole` (`m.brep.hole(b, {on: b.top at: [5mm 10mm 0] diameter: 4mm})`, from that face wherever it goes, through unless given a depth; `h.wall`, a blind one's `h.floor`), `fab.shell` (open at the picked faces). Each makes the part's body its step and keeps the part's name.
+On an exact part, what the person picks takes one-number gestures, the same as theirs: `fab.round` (edges), `fab.pull` (a face: the values that make it, else `m.brep.pull(b, {face: b.top by: 5mm})`, out or in below 0, its holes with it), `fab.hole` (`m.brep.hole(b, {on: b.top at: [5mm 10mm 0] diameter: 4mm})`, from that face wherever it goes, through unless given a depth; `h.wall`, a blind one's `h.floor`), `fab.shell` (open at the picked faces). Each makes the part's body its step and keeps the part's name. In a `fab.select` pick, `on: "eased"` resolves a face or edge on that step even if a later step removes it, so you can build there with `after(eased)`.
 
 <!-- section: field -->
 ## field

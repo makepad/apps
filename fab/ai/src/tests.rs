@@ -1691,10 +1691,7 @@ fn holes_and_shells_from_picks() {
     assert!(!r.ok && r.text.contains("two faces share the name `leg1.top`") && head(&s) == h, "a pull by a name the copies share is refused: {}", r.text);
 }
 
-#[test]
-fn apply_inserts_a_step_in_the_middle_of_a_part() {
-    const FILE: &str = "cut.cad.splash";
-    const SECTION: &str = r#"let section = Path{from: [0 0]
+const CUT_SECTION: &str = r#"let section = Path{from: [0 0]
     front := LineTo{to: [40mm 0]}
     right := LineTo{to: [40mm 20mm]}
     back := LineTo{to: [0 20mm]}
@@ -1702,9 +1699,74 @@ fn apply_inserts_a_step_in_the_middle_of_a_part() {
 }
 let body = m.brep.extrude({sketch: section height: 30mm})
 "#;
+
+#[test]
+fn exact_picks_follow_a_step_through_an_insert() {
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    s.rebuild().unwrap();
+    let h = head(&s);
+    let source = format!("{PRELUDE}{CUT_SECTION}{}", r#"let eased = m.brep.fillet(body, 3mm, {edges: m.edge(body.side(section.front), body.side(section.right))})
+let shelled = m.brep.shell(eased, 2mm, {open: body.top})
+object(shelled)
+let block = m.box({size: [4mm 4mm 4mm]})
+object(block)
+"#);
+    tool_ok(&mut s, "script", &[("request_id", "cut"), ("expected", &h), ("script", "cut.cad.splash"), ("source", &source)]);
+    let select = |s: &mut Session, spec| s.call("select", &args(spec), None);
+    let reply = select(&mut s, r#"{"set":[{"solid":"shelled","select":"body.top","on":"eased"},{"solid":"shelled","select":"body.top"}]}"#);
+    assert!(reply.ok, "both the original top and the rim retain the name body.top: {}", reply.text);
+    let [top, rim] = s.picks.list.as_slice() else { panic!("the two named picks must both resolve") };
+    assert!(top.object == "cut/shelled" && top.on == "cut/eased" && rim.on == rim.object, "the printed part owns both picks and each has its own target");
+    assert_eq!(reply.text.matches("on: \"cut/eased\"").count(), 1, "only the step pick reports a separate target: {}", reply.text);
+    assert!(top.detail().contains("on step `eased`"), "the chat chip identifies the earlier step: {}", top.detail());
+    assert_eq!((top.selector.as_deref(), rim.selector.as_deref()), (Some("body.top"), Some("body.top")), "both picks write the original face name");
+    assert_eq!((top.outline.len(), rim.outline.len()), (5, 10), "each pick reads the body it is on: five edges bound the whole top, ten bound the shell rim");
+    assert!(top.what.contains("798.1 mm²") && rim.what.contains("222.3 mm²"), "the whole top and the rim report their own face areas: {} / {}", top.what, rim.what);
+    for pick in [top, rim] {
+        assert!(pick.outline.iter().all(|edge| !edge.is_empty() && edge.iter().all(|p| (p[1] - 30.0).abs() < 1e-6)), "both top outlines lie at Y = 30 mm in their target's frame");
+    }
+    let reply = select(&mut s, r#"{"set":{"solid":"shelled","kind":"face","at":[20,31,-10],"on":"eased"}}"#);
+    assert!(reply.ok, "a point over the opening can pick the earlier top: {}", reply.text);
+    let pick = &s.picks.list[0];
+    assert!(pick.selector.as_deref() == Some("body.top") && pick.at.is_some_and(|(p, _)| p.iter().zip([20.0, 30.0, -10.0]).all(|(a, b)| (a - b).abs() < 1e-6)), "the point snaps onto the center of eased's top: {:?}", pick.at);
+
+    let reply = select(&mut s, r#"{"set":[{"solid":"shelled","kind":"face","at":[0,15,-10]},{"solid":"shelled","kind":"face","at":[0,15,-10],"on":"cut/eased"}]}"#);
+    assert!(reply.ok, "model-point picks accept an instance-qualified step: {}", reply.text);
+    let [part, step] = s.picks.list.as_slice() else { panic!("the two outer-side point picks must both resolve") };
+    assert_eq!(step.selector.as_deref(), Some("body.side(section.left)"), "the model point selects the left side of the extrusion");
+    assert_eq!((&part.selector, &part.write), (&step.selector, &step.write), "a shared face writes the same selector and instructions from either body");
+
+    let reply = select(&mut s, r#"{"set":[{"solid":"shelled","on":"eased","select":"eased.face(m.edge(body.side(section.front), body.side(section.right)))"},{"solid":"shelled","on":"eased","select":"m.edge(body.side(section.back), body.side(section.left))"}]}"#);
+    assert!(reply.ok, "the step has both the fillet's face and the edge about to be beveled: {}", reply.text);
+    let fillet = s.picks.list[0].clone();
+    let edge_id = s.picks.list[1].id.clone();
+    let h = head(&s);
+    tool_ok(&mut s, "apply", &[("request_id", "chamfer"), ("expected", &h), ("script", "cut.cad.splash"), ("edits", "after(eased)\nlet eased = m.brep.chamfer(eased, 4mm, {edges: m.edge(body.side(section.back), body.side(section.left))})")]);
+    let reply = select(&mut s, "{}");
+    assert!(reply.ok && reply.text.contains("dropped") && reply.text.contains(&edge_id) && reply.text.contains("no longer meet"), "the bevel consumes the picked edge and reports why it dropped: {}", reply.text);
+    let [after] = s.picks.list.as_slice() else { panic!("the pick of the fillet face must survive the insert: {}", reply.text) };
+    assert!(after.id == fillet.id && after.on == "cut/eased" && after.object == "cut/shelled", "the surviving pick keeps its identity and follows eased onto the new step");
+    assert_eq!(after.selector.as_deref(), Some("eased_fillet.face(m.edge(body.side(section.front), body.side(section.right)))"), "the surviving face reads through the renamed fillet");
+    assert!(!fillet.outline.is_empty() && after.outline.len() == fillet.outline.len(), "the surviving fillet face keeps its boundary edges");
+    for (from, to) in [(&fillet.outline, &after.outline), (&after.outline, &fillet.outline)] {
+        let distance = from.iter().flatten().map(|p| to.iter().map(|edge| crate::picks::polyline_distance(edge, *p)).fold(f64::INFINITY, f64::min)).fold(0.0, f64::max);
+        assert!(distance < 1e-6, "the fillet outline stays within 1e-6 mm through the insert, measured {distance} mm");
+    }
+
+    let reply = select(&mut s, r#"{"camera":{},"x":10,"y":10,"on":"eased"}"#);
+    assert!(!reply.ok && reply.text.contains("a pixel picks what the view shows") && reply.text.contains("'select'") && reply.text.contains("'at'"), "a pixel cannot choose a step and its refusal explains both supported picks: {}", reply.text);
+    let reply = select(&mut s, r#"{"set":{"solid":"block","on":"eased","select":"body.top"}}"#);
+    assert!(!reply.ok && reply.text.contains("'cut/eased' is not a step of 'cut/block'"), "an unrelated exact step's refusal names both the step and the requested part: {}", reply.text);
+    let reply = select(&mut s, r#"{"set":{"solid":"block","on":"block","select":"block.top"}}"#);
+    assert!(!reply.ok && reply.text.contains("not an exact solid"), "selecting on a field solid explains that the step must be exact: {}", reply.text);
+}
+
+#[test]
+fn apply_inserts_a_step_in_the_middle_of_a_part() {
+    const FILE: &str = "cut.cad.splash";
     let round = |input: &str, datum: &str| format!("m.brep.fillet({input}, 3mm, {{edges: m.edge({datum}.side(section.front), {datum}.side(section.right))}})");
     let chamfer = |input: &str, datum: &str| format!("m.brep.chamfer({input}, 4mm, {{edges: m.edge({datum}.side(section.back), {datum}.side(section.left))}})");
-    let script = |ops: &str, last: &str| format!("{PRELUDE}{SECTION}{ops}\nlet shelled = m.brep.shell({last}, 2mm, {{open: body.top}})\nobject(shelled)\n");
+    let script = |ops: &str, last: &str| format!("{PRELUDE}{CUT_SECTION}{ops}\nlet shelled = m.brep.shell({last}, 2mm, {{open: body.top}})\nobject(shelled)\n");
     let original = script(&format!("let eased = {}", round("body", "body")), "eased");
     let write = |s: &mut Session, id: &str, source: &str| {
         let h = head(s);

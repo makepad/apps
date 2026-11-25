@@ -81,6 +81,7 @@ struct Opening {
     prefix: String,
     /// Electronics files at the last publication. Only the strand compares contents.
     disk: Mutex<Disk>,
+    mechanical: Mutex<super::mechanical::Saved>,
 }
 
 #[derive(Clone)]
@@ -114,7 +115,8 @@ impl Plate {
         let manifest = if loaded.manifest.is_empty() { "model.fab.splash" } else { &loaded.manifest };
         let prefix = fab_model::project::elec_dir(Path::new(manifest)).to_string_lossy().into_owned();
         let dir = session.plate.as_ref().map(|id| store.dir(id).join("journal"));
-        let opening = Arc::new(Opening { dir, pipe: OnceLock::new(), spawner: OnceLock::new(), checkpoint_order: OnceLock::new(), checkpoint: Mutex::new(Some(Arc::new(loaded.files))), prefix,
+        let mechanical = super::mechanical::Saved::opened(manifest, &loaded.files, session.model.state());
+        let opening = Arc::new(Opening { mechanical: Mutex::new(mechanical), dir, pipe: OnceLock::new(), spawner: OnceLock::new(), checkpoint_order: OnceLock::new(), checkpoint: Mutex::new(Some(Arc::new(loaded.files))), prefix,
             disk: Mutex::new(Disk { docs: crate::elec_host::electronics(session.model.docs()), assets: (**session.model.elec_assets()).clone() }) });
         beds.lock().unwrap().push((key, opening.clone()));
         Some(Self { opening, store, identity })
@@ -122,6 +124,7 @@ impl Plate {
 
     pub(crate) fn attach(&self, spawner: &ThreadSpawner) {
         self.opening.spawner.get_or_init(|| spawner.clone());
+        self.retry_worker();
     }
 
     fn pipe(&self) -> &Arc<Pipe> {
@@ -156,10 +159,38 @@ impl Plate {
         self.pipe().journal.sender.push(Ordered { order, checkpoint, record });
     }
 
-    fn send(&self, record: Record) -> u64 {
+    pub(super) fn send(&self, record: Record) -> u64 {
         let order = self.reserve();
         self.publish(order, record);
         order
+    }
+
+    pub(super) fn mechanical_changes(&self, old: &fab_model::State, model: &fab_model::FabModel) -> Vec<Change> {
+        self.opening.mechanical.lock().unwrap().changes(old, model)
+    }
+
+    pub(super) fn folder(&self) -> String {
+        // Production directories are always <plate id>/journal.
+        self.pipe().dir.parent().and_then(Path::file_name).unwrap_or_default().to_string_lossy().into_owned()
+    }
+
+    pub(super) fn effect(&self, call: Option<&Call>, seq: u64, by: By, label: &str, changes: Vec<Change>) {
+        let mut local = None;
+        let mut foreign = None;
+        let mut action = None;
+        if let Some(call) = call {
+            let mut state = call.state.lock().unwrap();
+            let seqs = if Arc::ptr_eq(self.pipe(), call.plate.pipe()) {
+                local = Some(call.id);
+                action = Some(call.action.clone());
+                &mut state.seqs
+            } else {
+                foreign = Some((call.reference.clone(), call.plate.folder()));
+                state.elsewhere.entry(self.folder()).or_default()
+            };
+            if seqs.last() != Some(&seq) { seqs.push(seq); }
+        }
+        self.send(Record::Effect { call: local, foreign, seq, actor: actor(by), label: label.into(), action, changes });
     }
 
     fn name(&self, name: &str) -> String { format!("{}/{name}", self.opening.prefix) }
@@ -178,6 +209,7 @@ pub(crate) fn arguments(args: &[(String, String)]) -> Value {
     Value::Arr(args.iter().map(|(k,v)| obj(vec![("name", s(k)), ("value", s(v))])).collect())
 }
 
+#[cfg(test)]
 pub(crate) fn text_args(ask: &crate::elec_host::TextAsk) -> Value {
     use fab_elec_host::doc_actions::TextChange;
     let mut fields = vec![("doc", s(&ask.doc)), ("rev", number(ask.rev))];
@@ -191,27 +223,77 @@ pub(crate) fn text_args(ask: &crate::elec_host::TextAsk) -> Value {
 pub(crate) struct Call {
     plate: Plate,
     id: u64,
+    reference: String,
     action: Value,
     state: Mutex<CallState>,
+}
+
+/// Holds completion until submitted work (including a job cancelled in flight) settles.
+pub(crate) struct Binding(pub(crate) Arc<Call>);
+
+impl Binding {
+    pub(crate) fn new(call: Arc<Call>) -> Arc<Self> {
+        call.state.lock().unwrap().tickets += 1;
+        Arc::new(Self(call))
+    }
+}
+
+impl Drop for Binding {
+    fn drop(&mut self) {
+        self.0.state.lock().unwrap().tickets -= 1;
+        self.0.publish_done();
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Work {
+    pub(crate) by: By,
+    pub(crate) person: Option<Arc<PersonReply>>,
+    pub(crate) journal: Option<Arc<Binding>>,
+}
+
+impl Work {
+    pub(crate) fn new(by: By, call: Option<&Arc<Call>>) -> Self {
+        Self { by, person: None, journal: call.cloned().map(Binding::new) }
+    }
 }
 
 #[derive(Default)]
 struct CallState {
     tickets: usize,
     seqs: Vec<u64>,
+    elsewhere: BTreeMap<String, Vec<u64>>,
+    finished: bool,
     /// Reset can deliver the original refusal while the old strand finishes a commit.
     /// Reserve the completion at delivery, publish once its final effects are known.
     done: Option<(u64, &'static str, String)>,
 }
 
 impl Call {
+    pub(crate) fn refused(plate: &Plate, by: By, name: &str, wire_id: &str, raw: &str, reason: &str) {
+        let mut who = actor(by);
+        if let Value::Obj(fields) = &mut who { fields.push(("wire_id".into(), s(wire_id))); }
+        Self::begin_as(plate, who, name, s(raw)).done("refused", reason.into());
+    }
+
     pub(crate) fn begin(plate: &Plate, by: By, name: &str, args: Value) -> Arc<Self> {
-        let id = plate.send(Record::Call { time: time_ms(), actor: actor(by), action: name.to_owned(), args: args.clone() });
-        Arc::new(Self { plate: plate.clone(), id, action: obj(vec![("name", s(name)), ("args", args)]), state: Default::default() })
+        Self::begin_as(plate, actor(by), name, args)
+    }
+
+    fn begin_as(plate: &Plate, actor: Value, name: &str, args: Value) -> Arc<Self> {
+        static SERIAL: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let reference = format!("call-{nanos:x}-{:x}-{:x}", std::process::id(), SERIAL.fetch_add(1, Ordering::Relaxed));
+        let id = plate.send(Record::Call { reference: reference.clone(), time: time_ms(), actor, action: name.to_owned(), args: args.clone() });
+        Arc::new(Self { plate: plate.clone(), id, reference, action: obj(vec![("name", s(name)), ("args", args)]), state: Default::default() })
     }
 
     pub(crate) fn done(&self, outcome: &'static str, reply: String) {
-        self.state.lock().unwrap().done = Some((self.plate.reserve(), outcome, reply));
+        let mut state = self.state.lock().unwrap();
+        if state.finished { return }
+        state.finished = true;
+        state.done = Some((self.plate.reserve(), outcome, reply));
+        drop(state);
         self.publish_done();
     }
 
@@ -220,8 +302,9 @@ impl Call {
         if state.tickets != 0 { return }
         if let Some((order, outcome, reply)) = state.done.take() {
             let seqs = std::mem::take(&mut state.seqs);
+            let elsewhere = std::mem::take(&mut state.elsewhere);
             drop(state);
-            self.plate.publish(order, Record::Done { call: self.id, outcome, reply, seqs });
+            self.plate.publish(order, Record::Done { call: self.id, outcome, reply, seqs, elsewhere });
         }
     }
 }
@@ -299,11 +382,7 @@ impl Electronics {
             if before == after { continue }
             let path = self.plate.name(name);
             changes.push(match (before, after) {
-                (Some(before), Some(after)) => {
-                    let edit = fab_elec_design::TextEdit::trimmed(fab_elec_core::DocId(0), before, after);
-                    Change { name: path, before: Some(sha256_hex(before.as_bytes())), after: Some(sha256_hex(after.as_bytes())),
-                        edits: vec![(edit.span.start as usize, edit.span.end as usize, edit.text)], blob: None }
-                }
+                (Some(before), Some(after)) => Change::text(path, before, after),
                 _ => Change::whole(path, before.map(|t| t.as_bytes()), after.map(|t| Arc::from(t.as_bytes()))),
             });
             if let Some(after) = after { disk.docs.insert(name.to_owned(), after.clone()); } else { disk.docs.remove(name); }
@@ -325,11 +404,7 @@ impl fab_elec_host::JournalSink for Electronics {
         let record = match event {
             JournalEvent::Effect { ticket, seq, by, label, changes: rows } => {
                 let call = ticket.and_then(|t| self.tickets.lock().unwrap().get(&t).cloned());
-                if let Some(call) = &call {
-                    let mut state = call.state.lock().unwrap();
-                    if state.seqs.last() != Some(&seq) { state.seqs.push(seq); }
-                }
-                Record::Effect { call: call.as_ref().map(|c| c.id), seq, actor: actor(by), label: label.to_owned(), action: call.map(|c| c.action.clone()), changes: self.changes(rows) }
+                return self.plate.effect(call.as_deref(), seq, by, label, self.changes(rows));
             }
             JournalEvent::History { undo, before, after, changes: rows } => Record::History { undo, before, after, changes: self.changes(rows) },
         };
@@ -379,7 +454,7 @@ impl Plate {
         let prefix = fab_model::project::elec_dir(Path::new(manifest)).to_str().unwrap().to_owned();
         let mut files: Files = docs.iter().map(|(name, text)| (format!("{prefix}/{name}"), Arc::from(text.as_bytes()))).collect();
         files.insert(manifest.into(), Arc::from(b"// fixture\nuse mod.fab.*\n".as_slice()));
-        let opening = Opening { dir: Some(dir.to_owned()), pipe: OnceLock::new(), spawner: OnceLock::new(), checkpoint_order: OnceLock::new(), checkpoint: Mutex::new(Some(Arc::new(files))), prefix,
+        let opening = Opening { mechanical: Default::default(), dir: Some(dir.to_owned()), pipe: OnceLock::new(), spawner: OnceLock::new(), checkpoint_order: OnceLock::new(), checkpoint: Mutex::new(Some(Arc::new(files))), prefix,
             disk: Mutex::new(Disk { docs: docs.clone(), assets: Default::default() }) };
         Self { opening: Arc::new(opening), store: fab_ai::plates::PlateStore::under(dir, dir), identity: Default::default() }
     }

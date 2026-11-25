@@ -12,7 +12,11 @@ use std::{
 };
 
 mod live;
-pub(crate) use live::{arguments, text_args, Call, Electronics, Plate, Quit};
+pub(crate) use live::{arguments, Binding, Call, Electronics, Plate, Quit, Work};
+#[cfg(test)]
+pub(crate) use live::text_args;
+mod mechanical;
+pub(crate) use mechanical::{ModelJournal, PersonReply};
 mod rebuild;
 pub use rebuild::rebuild;
 
@@ -26,9 +30,9 @@ fn time_ms() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_def
 
 pub(crate) enum Record {
     Checkpoint(Arc<Files>),
-    Call { time: u64, actor: Value, action: String, args: Value },
-    Done { call: u64, outcome: &'static str, reply: String, seqs: Vec<u64> },
-    Effect { call: Option<u64>, seq: u64, actor: Value, label: String, action: Option<Value>, changes: Vec<Change> },
+    Call { reference: String, time: u64, actor: Value, action: String, args: Value },
+    Done { call: u64, outcome: &'static str, reply: String, seqs: Vec<u64>, elsewhere: BTreeMap<String, Vec<u64>> },
+    Effect { call: Option<u64>, foreign: Option<(String, String)>, seq: u64, actor: Value, label: String, action: Option<Value>, changes: Vec<Change> },
     History { undo: bool, before: Option<u64>, after: Option<u64>, changes: Vec<Change> },
     Reload(Vec<Change>),
 }
@@ -44,6 +48,12 @@ pub(crate) struct Change {
 }
 
 impl Change {
+    fn text(name: String, old: &str, new: &str) -> Self {
+        let patch = fab_elec_design::TextEdit::trimmed(fab_elec_core::DocId(0), old, new);
+        Self { name, before: Some(sha256_hex(old.as_bytes())), after: Some(sha256_hex(new.as_bytes())),
+            edits: vec![(patch.span.start as usize, patch.span.end as usize, patch.text)], blob: None }
+    }
+
     fn whole(name: String, before: Option<&[u8]>, after: Option<Arc<[u8]>>) -> Self {
         Self { name, before: before.map(sha256_hex), after: after.as_deref().map(sha256_hex), edits: vec![], blob: after }
     }
@@ -74,16 +84,28 @@ impl Ordered {
                 }
                 ("checkpoint", vec![("files", Value::Arr(names))])
             }
-            Record::Call { time, actor, action, args } => ("call", vec![("id", number(prefix + self.order)), ("time_ms", number(*time)),
+            Record::Call { reference, time, actor, action, args } => ("call", vec![("id", number(prefix + self.order)), ("ref", s(reference)), ("time_ms", number(*time)),
                 ("actor", actor.clone()), ("action", s(action)), ("args", args.clone())]),
-            Record::Done { call, outcome, reply, seqs } => ("done", vec![("id", number(prefix + *call)), ("outcome", s(*outcome)),
+            Record::Done { call, outcome, reply, seqs, .. } => ("done", vec![("id", number(prefix + *call)), ("outcome", s(*outcome)),
                 ("reply", s(reply)), ("seqs", Value::Arr(seqs.iter().copied().map(number).collect()))]),
-            Record::Effect { call, seq, actor, label, action, changes: docs } => ("effect", vec![("call", call.map_or(Value::Null, |id| number(prefix + id))), ("seq", number(*seq)),
+            Record::Effect { call, seq, actor, label, action, changes: docs, .. } => ("effect", vec![("call", call.map_or(Value::Null, |id| number(prefix + id))), ("seq", number(*seq)),
                 ("actor", actor.clone()), ("label", s(label)), ("action", action.clone().unwrap_or(Value::Null)), ("changes", changes(docs)?)]),
             Record::History { undo, before, after, changes: docs } => ("history", vec![("direction", s(if *undo { "undo" } else { "redo" })),
                 ("before", before.map_or(Value::Null, number)), ("after", after.map_or(Value::Null, number)), ("changes", changes(docs)?)]),
             Record::Reload(docs) => ("reload", vec![("changes", changes(docs)?)]),
         };
+        match &self.record {
+            Record::Effect { foreign: Some((reference, journal)), .. } => {
+                fields.push(("call_ref", s(reference)));
+                fields.push(("call_journal", s(journal)));
+            }
+            Record::Done { elsewhere, .. } if !elsewhere.is_empty() => {
+                fields.push(("elsewhere", Value::Arr(elsewhere.iter().map(|(journal, seqs)| obj(vec![
+                    ("journal", s(journal)), ("seqs", Value::Arr(seqs.iter().copied().map(number).collect())),
+                ])).collect())));
+            }
+            _ => {}
+        }
         if let Some(checkpoint) = self.checkpoint { fields.push(("checkpoint", number(prefix + checkpoint))); }
         fields.push(("kind", s(kind)));
         fields.push(("order", number(prefix + self.order)));

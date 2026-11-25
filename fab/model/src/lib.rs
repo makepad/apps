@@ -266,7 +266,19 @@ pub struct LoadedProject {
     pub files: BTreeMap<String, Arc<[u8]>>,
 }
 
+/// A committed transition on the model worker. The live model holds the new state
+/// and can render its manifest with the same units used by the project writer.
+pub enum JournalEvent<'a> {
+    Commit { seq: u64, label: &'a str },
+    History { undo: bool, before: Option<u64>, after: Option<u64> },
+}
+
+pub trait JournalSink: Send + Sync {
+    fn receive(&self, event: JournalEvent<'_>, old: &State, model: &FabModel);
+}
+
 pub struct FabModel {
+    journal: Option<Arc<dyn JournalSink>>,
     pub opened_files: Option<LoadedProject>,
     pub name: String,
     /// The meshes scripts can import (`m.import("cat")`).
@@ -569,7 +581,11 @@ impl FabModel {
     pub fn open(name: &str, mut state: State) -> FabModel {
         paint::migrate_strokes(&mut state);
         let head = Head { generation: 0, content: content_hash(&state) };
-        FabModel { opened_files: None, name: name.into(), assets: Default::default(), facets: Default::default(), pictures: Default::default(), context: Default::default(), env: Default::default(), state, head, undo: VecDeque::new(), redo: Vec::new(), steps: Arc::new(AtomicU64::new(0)), logged: Arc::new(AtomicU64::new(0)), redo_mark: 0, receipts: VecDeque::new(), cache: Mutex::default(), solved: HashMap::new(), solved_asked: HashMap::new(), stored: HashMap::new(), docs: Arc::default(), docs_removed: BTreeMap::new(), docs_hashes: BTreeMap::new(), elec_assets: Arc::default(), elec_assets_hashes: BTreeMap::new(), elec_assets_removed: BTreeMap::new(), elec_memory: Arc::default() }
+        FabModel { journal: None, opened_files: None, name: name.into(), assets: Default::default(), facets: Default::default(), pictures: Default::default(), context: Default::default(), env: Default::default(), state, head, undo: VecDeque::new(), redo: Vec::new(), steps: Arc::new(AtomicU64::new(0)), logged: Arc::new(AtomicU64::new(0)), redo_mark: 0, receipts: VecDeque::new(), cache: Mutex::default(), solved: HashMap::new(), solved_asked: HashMap::new(), stored: HashMap::new(), docs: Arc::default(), docs_removed: BTreeMap::new(), docs_hashes: BTreeMap::new(), elec_assets: Arc::default(), elec_assets_hashes: BTreeMap::new(), elec_assets_removed: BTreeMap::new(), elec_memory: Arc::default() }
+    }
+
+    pub fn set_journal(&mut self, journal: Option<Arc<dyn JournalSink>>) {
+        self.journal = journal;
     }
 
     /// Set the window's number and logged-entry counters, shared with the electronics engine.
@@ -1652,6 +1668,9 @@ impl FabModel {
         }
         self.redo.clear();
         self.advance();
+        if let (Some(sink), Some(step)) = (&self.journal, self.undo.back()) {
+            sink.receive(JournalEvent::Commit { seq, label: &step.label }, &step.state, self);
+        }
     }
 
     fn advance(&mut self) {
@@ -1674,6 +1693,7 @@ impl FabModel {
         // What the state being left asks stays too, as an edit's does: going back and forth
         // compiles nothing.
         let _ = self.compile();
+        let before = self.undo_top();
         let step = match action {
             HistoryAction::Undo => self.undo.pop_back(),
             HistoryAction::Redo => self.redo.pop(),
@@ -1701,6 +1721,13 @@ impl FabModel {
             HistoryAction::Redo => self.undo.push_back(Step { state: old, label, seq }),
         }
         self.advance();
+        if let Some(sink) = &self.journal {
+            let undo = matches!(action, HistoryAction::Undo);
+            let previous = if undo { self.redo.last() } else { self.undo.back() };
+            if let Some(step) = previous {
+                sink.receive(JournalEvent::History { undo, before, after: self.undo_top() }, &step.state, self);
+            }
+        }
         Ok((self.head, c, ev))
     }
 }

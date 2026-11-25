@@ -25,6 +25,9 @@ pub struct Answer {
 
 #[derive(Default)]
 pub struct Calls {
+    work: HashMap<u64, crate::journal::Work>,
+    journal: HashMap<u64, Arc<crate::journal::Call>>,
+    cancelled: std::collections::HashSet<u64>,
     /// Calls the chat made that are still running: their tool.
     pub pending: HashMap<u64, String>,
     pub answers: HashMap<u64, Answer>,
@@ -33,8 +36,35 @@ pub struct Calls {
 }
 
 impl Calls {
+    pub(crate) fn begin(&mut self, plate: Option<&crate::journal::Plate>, by: fab_elec_design::By, id: u64, tool: &str, args: &makepad_strict_json::Value) {
+        let call = plate.map(|plate| crate::journal::Call::begin(plate, by, tool, args.clone()));
+        self.work.insert(id, crate::journal::Work::new(by, call.as_ref()));
+        if let Some(call) = call { self.journal.insert(id, call); }
+    }
+
+    pub(crate) fn work_for(&mut self, id: u64, tool: &str) -> Option<&crate::journal::Work> {
+        let work = self.work.get(&id);
+        if work.is_none() {
+            if self.cancelled.remove(&id) { self.pending.remove(&id); }
+            makepad_widgets::log!("fab: settled tool skipped: {} (call {})", tool, id);
+        }
+        work
+    }
+
+    pub(crate) fn complete(&mut self, id: u64, outcome: &'static str, reply: &str) {
+        if let Some(call) = self.journal.remove(&id) { call.done(outcome, reply.to_owned()); }
+    }
+
+    pub(crate) fn cancel(&mut self, id: u64) {
+        self.complete(id, "cancelled", "cancelled");
+        if self.work.remove(&id).is_some() { self.cancelled.insert(id); }
+        self.answers.remove(&id);
+    }
+
     pub fn finish(&mut self, id: u64, answer: Answer) {
-        if self.pending.remove(&id).is_some() {
+        self.work.remove(&id);
+        let cancelled = self.cancelled.remove(&id);
+        if self.pending.remove(&id).is_some() && !cancelled {
             self.answers.insert(id, answer);
         }
     }

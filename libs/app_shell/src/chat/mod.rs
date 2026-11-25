@@ -299,6 +299,8 @@ pub trait ChatHost {
     fn chat_turn_call(&mut self, cx: &mut Cx, tool: &str, args: Value, _caller: ChatCaller) -> u64 {
         self.chat_call(cx, tool, args)
     }
+    /// A call refused before dispatch. The argument text is private and may be malformed.
+    fn chat_refused(&mut self, _cx: &mut Cx, _tool: &str, _call_id: &str, _raw_args: &str, _reason: &str, _caller: ChatCaller) {}
     /// The person sent a line: their turn `turn` starts (whether the model takes it now or at the
     /// end of the turn it is in). A product ends here what showed for their last turn.
     fn chat_turn_started(&mut self, _cx: &mut Cx, _turn: u64) {}
@@ -669,9 +671,9 @@ fn run_calls<H: ChatHost>(host: &mut H, cx: &mut Cx) {
     }
     let turn = host.chat_dock().turn.max(1);
     for (index, call) in calls {
+        let caller = ChatCaller::from_origin(call.origin, turn);
         match makepad_strict_json::parse(call.args.as_bytes()) {
             Ok(args) => {
-                let caller = ChatCaller::from_origin(call.origin, turn);
                 let dock = host.chat_dock();
                 if caller == ChatCaller::Turn(turn) && !dock.has_turn(turn) {
                     dock.turn_calls.push((turn, call.call_id.clone()));
@@ -682,7 +684,11 @@ fn run_calls<H: ChatHost>(host: &mut H, cx: &mut Cx) {
                 let id = host.chat_turn_call(cx, &call.tool, args, caller);
                 host.chat_dock().inflight.push(Inflight { port: index, call_id: call.call_id, id, last_alive: now, last_sent: None });
             }
-            Err(error) => host.chat_dock().ports[index].reply(ToolResult::refused(&call.call_id, format!("the arguments do not parse: {error}"))),
+            Err(error) => {
+                let reason = format!("the arguments do not parse: {error}");
+                host.chat_refused(cx, &call.tool, &call.call_id, &call.args, &reason, caller);
+                host.chat_dock().ports[index].reply(ToolResult::refused(&call.call_id, reason));
+            }
         }
     }
     if host.chat_dock().inflight.is_empty() {

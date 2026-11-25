@@ -280,6 +280,7 @@ pub type Program = Option<(Arc<fab_model::program::Compiled>, Arc<Vec<fab_model:
 
 /// A finished job, posted to the UI.
 pub struct Done {
+    pub(crate) person: Option<Arc<crate::journal::PersonReply>>,
     pub id: u64,
     pub ok: bool,
     pub text: String,
@@ -387,7 +388,7 @@ pub enum HostAction {
     /// The review sheets of call `id`: (label, PNG) pairs.
     Sheets { id: u64, result: Result<review::Sheets, String>, made: Option<PathBuf> },
     /// A call's answer, come after its job left the model worker.
-    Answered { id: u64, ok: bool, text: String },
+    Answered { id: u64, ok: bool, text: String, person: Option<Arc<crate::journal::PersonReply>> },
     /// A call answered from what the review drew, off the model worker ([`compare`],
     /// [`crate::variant_sheet::read`]): its text and pictures (label, PNG).
     Pictured { id: u64, result: Result<(String, Vec<(String, Vec<u8>)>), String> },
@@ -452,6 +453,10 @@ pub struct ModelHost {
     /// viewport shows the running one's stage over the part ("Rebuilding… fillets 3/7").
     build_jobs: Vec<JobId>,
     next_id: u64,
+    plate_journal: Option<crate::journal::Plate>,
+    // Background reads can outlive Quit. The job and reply own the token, so a
+    // discarded job also closes immediately while the window is still open.
+    person_calls: Vec<std::sync::Weak<crate::journal::PersonReply>>,
     xr: bool,
     /// Previews queued with an older ticket never start: the newest asked is the one that runs.
     preview_version: Version,
@@ -486,7 +491,7 @@ pub struct ModelHost {
     docs_newest: Arc<Mutex<HashMap<u64, u64>>>,
     docs_seq: u64,
     /// Document replacements waiting for the electronics host's last documents.
-    held: Vec<(Job, Option<String>, Author)>,
+    held: Vec<(Job, Option<String>, Author, Option<crate::journal::Work>)>,
     barrier: bool,
     replacing: Arc<AtomicUsize>,
     switched_now: Arc<AtomicU64>,
@@ -624,7 +629,7 @@ fn show_grown(session: &mut Session, scenes: &mut Scenes, overhangs: bool, file:
         if faded {
             log!("fab: {part} faded in");
         }
-        Cx::post_action(HostAction::Done(Box::new(Done { images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), status: status(session), model_changed: settled, check_slice: None, source_files: None, source_problem: None, capped: None })));
+        Cx::post_action(HostAction::Done(Box::new(Done { person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), status: status(session), model_changed: settled, check_slice: None, source_files: None, source_problem: None, capped: None })));
         Cx::post_action(HostAction::GrownBuilt);
     }
     log!("fab: {part} shape built in {:.1} ms", started.elapsed().as_secs_f64() * 1e3);
@@ -1003,6 +1008,23 @@ fn job_words(job: &Job) -> String {
 
 /// What the job strip calls a worker job; none for work that never takes long enough
 /// to show (or shows its own progress elsewhere).
+fn model_author(by: fab_elec_design::By) -> Author {
+    use fab_elec_design::By;
+    match by {
+        By::Agent { .. } => Author::Agent,
+        By::Ai { .. } => Author::Ai,
+        By::Person | By::Disk => Author::Person,
+    }
+}
+
+fn authored_title(title: String, author: Author) -> String {
+    match author {
+        Author::Ai => format!("AI: {title}"),
+        Author::Agent => format!("Agent: {title}"),
+        Author::Person => title,
+    }
+}
+
 fn job_title(job: &Job) -> Option<String> {
     let file = |p: &std::path::Path| p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().to_string());
     Some(match job {
@@ -1327,7 +1349,7 @@ fn tool_job(id: u64, tool: &str, args: Value) -> Job {
 /// `fab.supports {verdicts: true}`: each piece's way out, a search too slow for the model worker. It
 /// runs at low priority, one task a piece, the person sees how far it got and can cancel it, and the
 /// call's answer waits for it.
-fn check_verdicts(pool: &TaskPool, id: u64, check: Arc<fab_ai::supports::VerdictJob>, running: Option<JobHandle>) {
+fn check_verdicts(pool: &TaskPool, id: u64, person: Option<Arc<crate::journal::PersonReply>>, check: Arc<fab_ai::supports::VerdictJob>, running: Option<JobHandle>) {
     let reporter = running.as_ref().map(JobHandle::reporter);
     let cancelled = move || reporter.as_ref().is_some_and(jobs::JobReporter::is_cancelled);
     let end = move |running: Option<JobHandle>, ok: bool, text: String| {
@@ -1340,7 +1362,7 @@ fn check_verdicts(pool: &TaskPool, id: u64, check: Arc<fab_ai::supports::Verdict
                 j.fail(job_reason(&text), false);
             }
         }
-        Cx::post_action(HostAction::Answered { id, ok, text });
+        Cx::post_action(HostAction::Answered { id, ok, text, person: person.clone() });
     };
     let tasks = pool.clone();
     let started = std::time::Instant::now();
@@ -1395,7 +1417,7 @@ fn check_verdicts(pool: &TaskPool, id: u64, check: Arc<fab_ai::supports::Verdict
 
 /// A read of the slice (`fab.weak_spots`, `fab.tubes`), off the model worker at low priority; a new
 /// slice or a shape edit ends it, Cancel too, and the call's answer waits for it.
-fn off_worker(pool: &TaskPool, id: u64, running: Option<JobHandle>, find: impl FnOnce(&(dyn Fn() -> bool + Sync)) -> Result<fab_ai::out::S, String> + Send + 'static) {
+fn off_worker(pool: &TaskPool, id: u64, person: Option<Arc<crate::journal::PersonReply>>, running: Option<JobHandle>, find: impl FnOnce(&(dyn Fn() -> bool + Sync)) -> Result<fab_ai::out::S, String> + Send + 'static) {
     let key = crate::live_slice::latest_toolpaths_key();
     let submitted = pool.submit_internal(Class::Background, move || {
         let reporter = running.as_ref().map(JobHandle::reporter);
@@ -1412,7 +1434,7 @@ fn off_worker(pool: &TaskPool, id: u64, running: Option<JobHandle>, find: impl F
             Ok(answer) => (true, fab_ai::out::text(&answer)),
             Err(e) => (false, format!("{{error: {}}}", fab_ai::out::quote(&e))),
         };
-        Cx::post_action(HostAction::Answered { id, ok, text });
+        Cx::post_action(HostAction::Answered { id, ok, text, person: person.clone() });
     });
     if let Ok(task) = submitted {
         task.detach();
@@ -1657,6 +1679,8 @@ fn plate_list(session: &Session, reads: &mut ListReads) -> fab::api::PlateList {
 }
 
 struct HostState {
+    journal: crate::journal::ModelJournal,
+    spawner: makepad_widgets::makepad_platform::thread::ThreadSpawner,
     /// Numbers come from this shared counter; a reservation takes one early.
     steps: Arc<AtomicU64>,
     /// The newest entry logged by either history.
@@ -1729,6 +1753,7 @@ impl HostState {
         let persist = self.persist;
         if persist {
             session.store = Some(plate_store());
+            self.journal.install(&mut session, Some(self.spawner.clone()));
         }
         // What the last run had on the bed (a crash, a quit, a live-patch relaunch) comes back
         // as it was left; else the empty model. The plate list goes first, read from the disk:
@@ -1774,7 +1799,7 @@ impl HostState {
         // The empty model: the bed alone, so the view has something from the start.
         if let Ok(ev) = recovered {
             let scene = self.scenes.of(&session, &ev, self.overhangs);
-            let done = Done { images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(&mut session, ev, scene)), status: status_after_job(previous_switch, &mut session), model_changed: true, check_slice: None, source_files: Some(Arc::new(session.source_files())), source_problem: None, capped: None };
+            let done = Done { person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(&mut session, ev, scene)), status: status_after_job(previous_switch, &mut session), model_changed: true, check_slice: None, source_files: Some(Arc::new(session.source_files())), source_problem: None, capped: None };
             Cx::post_action(HostAction::Done(Box::new(done)));
         }
         self.session = Some(session);
@@ -2185,7 +2210,7 @@ impl HostState {
             }
             if let Some(id) = job_call_id(&job) {
                 let text = "{error: \"cancelled\"}".to_string();
-                Cx::post_action(HostAction::Done(Box::new(Done { images: Vec::new(), id, ok: false, text, review: Mutex::new(None), update: None, status: status(&mut session), model_changed: false, check_slice: None, source_files: None, source_problem: None, capped: None })));
+                Cx::post_action(HostAction::Done(Box::new(Done { person: self.journal.person(), images: Vec::new(), id, ok: false, text, review: Mutex::new(None), update: None, status: status(&mut session), model_changed: false, check_slice: None, source_files: None, source_problem: None, capped: None })));
             }
             return;
         }
@@ -2227,7 +2252,7 @@ impl HostState {
                 let machine = match setup.machine() {
                     Ok(machine) => machine,
                     Err(e) => {
-                        Cx::post_action(HostAction::Done(Box::new(Done { images: Vec::new(), id: 0, ok: false, text: format!("{{error: {}}}", fab_ai::out::quote(&e)), review: Mutex::new(None), update: None, status: status(&mut session), model_changed: false, check_slice: None, source_files: None, source_problem: None, capped: None })));
+                        Cx::post_action(HostAction::Done(Box::new(Done { person: None, images: Vec::new(), id: 0, ok: false, text: format!("{{error: {}}}", fab_ai::out::quote(&e)), review: Mutex::new(None), update: None, status: status(&mut session), model_changed: false, check_slice: None, source_files: None, source_problem: None, capped: None })));
                         return;
                     }
                 };
@@ -2266,7 +2291,7 @@ impl HostState {
                     }
                     job.finish(&built, false);
                     if let Err(e) = built {
-                        Cx::post_action(HostAction::Done(Box::new(Done { images: Vec::new(), id: 0, ok: false, text: format!("{{error: {}}}", fab_ai::out::quote(&e)), review: Mutex::new(None), update: None, status: status(&mut session), model_changed: false, check_slice: None, source_files: None, source_problem: None, capped: None })));
+                        Cx::post_action(HostAction::Done(Box::new(Done { person: None, images: Vec::new(), id: 0, ok: false, text: format!("{{error: {}}}", fab_ai::out::quote(&e)), review: Mutex::new(None), update: None, status: status(&mut session), model_changed: false, check_slice: None, source_files: None, source_problem: None, capped: None })));
                         return;
                     }
                 }
@@ -2289,7 +2314,7 @@ impl HostState {
                     if *xr && changed {
                         post_xr_plate(&ev, 0);
                     }
-                    Cx::post_action(HostAction::Done(Box::new(Done { images: Vec::new(), id: 0, ok: error.is_none(), text: error.map(|e| format!("{{error: {}}}", fab_ai::out::quote(&e))).unwrap_or_default(), review: Mutex::new(None), update: Some(plate_update(&mut session, ev, scene)), status: status(&mut session), model_changed: changed, check_slice: None, source_files: None, source_problem: None, capped: None })));
+                    Cx::post_action(HostAction::Done(Box::new(Done { person: None, images: Vec::new(), id: 0, ok: error.is_none(), text: error.map(|e| format!("{{error: {}}}", fab_ai::out::quote(&e))).unwrap_or_default(), review: Mutex::new(None), update: Some(plate_update(&mut session, ev, scene)), status: status(&mut session), model_changed: changed, check_slice: None, source_files: None, source_problem: None, capped: None })));
                 }
                 return;
             }
@@ -2307,7 +2332,7 @@ impl HostState {
                 }
                 if let Some(ev) = session.last.clone() {
                     let scene = scenes.of(session, &ev, *overhangs);
-                    Cx::post_action(HostAction::Done(Box::new(Done { images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(&mut session, ev, scene)), status: status(&mut session), model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None })));
+                    Cx::post_action(HostAction::Done(Box::new(Done { person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(&mut session, ev, scene)), status: status(&mut session), model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None })));
                 }
                 return;
             }
@@ -2377,7 +2402,7 @@ impl HostState {
                     Ok(ev) => {
                         let scene = scenes.of(session, &ev, *overhangs);
                         let status = Status { case_generation: Some(generation), ..status(&mut session) };
-                        Cx::post_action(HostAction::Done(Box::new(Done { images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(&mut session, ev, scene)), status, model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None })));
+                        Cx::post_action(HostAction::Done(Box::new(Done { person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(&mut session, ev, scene)), status, model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None })));
                     }
                     Err(reason) => {
                         log!("fab: updating the electronics boards: {reason}");
@@ -2415,7 +2440,7 @@ impl HostState {
                         post_xr_plate(&ev, 0);
                     }
                     // The parts print with other tools: the slice is out of date.
-                    Cx::post_action(HostAction::Done(Box::new(Done { images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(&mut session, ev, scene)), status: status(&mut session), model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None })));
+                    Cx::post_action(HostAction::Done(Box::new(Done { person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(&mut session, ev, scene)), status: status(&mut session), model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None })));
                 }
                 return;
             }
@@ -2431,14 +2456,14 @@ impl HostState {
                         post_xr_plate(&ev, 0);
                     }
                     // the paint now prints as it shows: the slice that waited for it goes
-                    Cx::post_action(HostAction::Done(Box::new(Done { images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(&mut session, ev, scene)), status: status(&mut session), model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None })));
+                    Cx::post_action(HostAction::Done(Box::new(Done { person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(&mut session, ev, scene)), status: status(&mut session), model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None })));
                 }
                 return;
             }
             Job::BendsMeasured(content) => {
                 if let Some(ev) = session.bends_measured(content) {
                     let scene = scenes.of(session, &ev, *overhangs);
-                    Cx::post_action(HostAction::Done(Box::new(Done { images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(&mut session, ev, scene)), status: status(&mut session), model_changed: false, check_slice: None, source_files: None, source_problem: None, capped: None })));
+                    Cx::post_action(HostAction::Done(Box::new(Done { person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(&mut session, ev, scene)), status: status(&mut session), model_changed: false, check_slice: None, source_files: None, source_problem: None, capped: None })));
                 }
                 return;
             }
@@ -2466,7 +2491,7 @@ impl HostState {
                 *overhangs = on;
                 if let Some(ev) = session.last.clone() {
                     let scene = scenes.of(session, &ev, *overhangs);
-                    Cx::post_action(HostAction::Done(Box::new(Done { images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(&mut session, ev, scene)), status: status(&mut session), model_changed: false, check_slice: None, source_files: None, source_problem: None, capped: None })));
+                    Cx::post_action(HostAction::Done(Box::new(Done { person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(&mut session, ev, scene)), status: status(&mut session), model_changed: false, check_slice: None, source_files: None, source_problem: None, capped: None })));
                 }
                 return;
             }
@@ -2516,6 +2541,7 @@ impl HostState {
                 let docs = session.model.docs().clone();
                 let assets = session.model.elec_assets().clone();
                 let running = running.take();
+                let person = self.journal.person();
                 let read = move || {
                     let answer = crate::elec_host::board_answer(&docs, &assets,
                         args.get("board").and_then(Value::as_str), args.get("only").and_then(Value::as_str));
@@ -2530,11 +2556,11 @@ impl HostState {
                         Ok(text) => (true, text),
                         Err(e) => (false, format!("{{error: {}}}", fab_ai::out::quote(&e))),
                     };
-                    Cx::post_action(HostAction::Answered { id, ok, text });
+                    Cx::post_action(HostAction::Answered { id, ok, text, person: person.clone() });
                 };
                 if let Err(e) = pool.submit_named(Class::Background, "fab board read", read).map(|task| task.detach()) {
                     let text = format!("{{error: {}}}", fab_ai::out::quote(&format!("the board read could not start: {e}")));
-                    Cx::post_action(HostAction::Answered { id, ok: false, text });
+                    Cx::post_action(HostAction::Answered { id, ok: false, text, person: self.journal.person() });
                 }
                 return;
             }
@@ -2545,13 +2571,14 @@ impl HostState {
                 let assets = session.model.elec_assets().clone();
                 let Some(ev) = session.last.clone() else {
                     let text = format!("{{error: {}}}", fab_ai::out::quote("the plate has not built yet"));
-                    Cx::post_action(HostAction::Answered { id, ok: false, text });
+                    Cx::post_action(HostAction::Answered { id, ok: false, text, person: self.journal.person() });
                     return;
                 };
                 let scripts: Vec<(String, String, String)> = session.model.project().scripts.iter()
                     .filter_map(|s| Some((s.name.clone(), s.file.clone(), session.model.source(&s.file)?.to_string())))
                     .collect();
                 let running = running.take();
+                let person = self.journal.person();
                 let read = move || {
                     let script_of = |instance: &str| scripts.iter().find(|s| s.0 == instance).map(|s| (s.1.clone(), s.2.clone()));
                     let answer = crate::elec_host::align_answer(&docs, &assets, &ev, &script_of,
@@ -2567,11 +2594,11 @@ impl HostState {
                         Ok(text) => (true, text),
                         Err(e) => (false, format!("{{error: {}}}", fab_ai::out::quote(&e))),
                     };
-                    Cx::post_action(HostAction::Answered { id, ok, text });
+                    Cx::post_action(HostAction::Answered { id, ok, text, person: person.clone() });
                 };
                 if let Err(e) = pool.submit_named(Class::Background, "fab align", read).map(|task| task.detach()) {
                     let text = format!("{{error: {}}}", fab_ai::out::quote(&format!("the align could not start: {e}")));
-                    Cx::post_action(HostAction::Answered { id, ok: false, text });
+                    Cx::post_action(HostAction::Answered { id, ok: false, text, person: self.journal.person() });
                 }
                 return;
             }
@@ -2939,22 +2966,22 @@ impl HostState {
             }
         }
         if let Some(RenderRequest::Verdicts(check)) = &reply.render {
-            check_verdicts(pool, id, check.clone(), running.take());
+            check_verdicts(pool, id, self.journal.person(), check.clone(), running.take());
             return;
         }
         if let Some(RenderRequest::WeakSpots(find)) = &reply.render {
             let find = find.clone();
-            off_worker(pool, id, running.take(), move |stop| find.answer(stop));
+            off_worker(pool, id, self.journal.person(), running.take(), move |stop| find.answer(stop));
             return;
         }
         if let Some(RenderRequest::Tubes(find)) = &reply.render {
             let find = find.clone();
-            off_worker(pool, id, running.take(), move |stop| find.answer(stop));
+            off_worker(pool, id, self.journal.person(), running.take(), move |stop| find.answer(stop));
             return;
         }
         if let Some(RenderRequest::StrengthPlan(find)) = &reply.render {
             let find = find.clone();
-            off_worker(pool, id, running.take(), move |stop| find.answer(stop));
+            off_worker(pool, id, self.journal.person(), running.take(), move |stop| find.answer(stop));
             return;
         }
         let t = std::time::Instant::now();
@@ -3011,7 +3038,7 @@ impl HostState {
                 }
             }
         }
-        let done = Done { images: reply.images, id, ok: reply.ok, text: reply.text, review: Mutex::new(review), update, status: status_after_job(previous_switch, &mut session), model_changed: !measurement_only, check_slice, source_files, source_problem, capped };
+        let done = Done { person: self.journal.person(), images: reply.images, id, ok: reply.ok, text: reply.text, review: Mutex::new(review), update, status: status_after_job(previous_switch, &mut session), model_changed: !measurement_only, check_slice, source_files, source_problem, capped };
         // The list before the answer: what is on the bed now (a switch's plate) is the app's
         // before whoever asked acts on the answer. A click on the plate the switch left found
         // the list still naming it on the bed, and was dropped as a click on that plate.
@@ -3044,6 +3071,7 @@ pub fn builds_in_flight(_: &Cx) -> usize {
 impl Drop for ModelHost {
     /// A host dropped with builds still counted (a new host replaced it) takes them out.
     fn drop(&mut self) {
+        self.cancel_unanswered();
         BUILDS.fetch_sub(self.building, Ordering::AcqRel);
     }
 }
@@ -3064,7 +3092,7 @@ impl ModelHost {
         let docs_newest = Arc::new(Mutex::new(HashMap::new()));
         let replacing = Arc::new(AtomicUsize::new(0));
         let switched_now = Arc::new(AtomicU64::new(0));
-        let state = HostState { steps: steps.clone(), logged: logged.clone(), words: words.clone(), docs_newest: docs_newest.clone(), replacing: replacing.clone(), switched_now: switched_now.clone(), session: None, xr: false, overhangs: false, scenes: Scenes::on(cx.task_pool()), plates_seen: None, list_reads: ListReads::default(),
+        let state = HostState { journal: Default::default(), spawner: cx.thread_spawner(), steps: steps.clone(), logged: logged.clone(), words: words.clone(), docs_newest: docs_newest.clone(), replacing: replacing.clone(), switched_now: switched_now.clone(), session: None, xr: false, overhangs: false, scenes: Scenes::on(cx.task_pool()), plates_seen: None, list_reads: ListReads::default(),
             painting: 0, painting_run: None, paint_seen: Default::default(), paint_again: Default::default(), painting_alone: false, quitting: quitting.clone(), saved: saved.clone(), persist, retry_after: std::time::Instant::now(),
             pool: cx.task_pool(), stress_seen: 0, volumes_seen: std::sync::Weak::new(), veins_seen: 0, veins_asked: Default::default(), grows: grow_runs.clone(), grow_seen: 0, grow_next: 0, hub: Default::default(), recovery };
         let strand = Strand::with_state(&cx.task_pool(), "fab model", state);
@@ -3074,7 +3102,7 @@ impl ModelHost {
             state.words.lock().unwrap().set(None, None);
             state.switched_now.store(state.session.as_ref().map_or(0, |s| s.switched), Ordering::Release);
         }).detach();
-        ModelHost { steps, logged, words, grow_runs, strand, setup_version: Version::new(), overhang_list_version: Version::new(), fit_version: Version::new(), retry: HashMap::new(), call_jobs: HashMap::new(), build_jobs: Vec::new(), next_id: 1, xr: false, preview_version: Version::new(), preview_stops: Arc::default(), preview_gen: 0, thumbnail: ThumbnailSlot::default(), shape_held: Arc::new(AtomicUsize::new(0)), building: 0, load: None, recovery: recovery_job, quitting,
+        ModelHost { steps, logged, words, grow_runs, strand, setup_version: Version::new(), overhang_list_version: Version::new(), fit_version: Version::new(), retry: HashMap::new(), call_jobs: HashMap::new(), build_jobs: Vec::new(), next_id: 1, plate_journal: None, person_calls: Vec::new(), xr: false, preview_version: Version::new(), preview_stops: Arc::default(), preview_gen: 0, thumbnail: ThumbnailSlot::default(), shape_held: Arc::new(AtomicUsize::new(0)), building: 0, load: None, recovery: recovery_job, quitting,
             keeping: Arc::new(AtomicUsize::new(0)), saved, persist, pool: cx.task_pool(), docs_newest, docs_seq: 0, held: Vec::new(), barrier: false, replacing, switched_now }
     }
 
@@ -3324,17 +3352,17 @@ impl ModelHost {
     }
 
     fn queue_as(&mut self, job: Job, author: Author) {
-        let title = job_title(&job);
-        self.queue_inner(job, title, author, false);
+        let title = job_title(&job).map(|title| authored_title(title, author));
+        self.queue_inner(job, title, author, false, None);
     }
 
-    fn queue_inner(&mut self, job: Job, title: Option<String>, author: Author, counted: bool) {
+    fn queue_inner(&mut self, job: Job, title: Option<String>, author: Author, counted: bool, work: Option<crate::journal::Work>) {
         if replaces_document(&job) {
             if !counted {
                 self.replacing.fetch_add(1, Ordering::AcqRel);
             }
             if self.barrier {
-                self.held.push((job, title, author));
+                self.held.push((job, title, author, work));
                 return;
             }
         }
@@ -3375,10 +3403,10 @@ impl ModelHost {
         self.retry.retain(|id, _| held.contains(id));
         self.call_jobs.retain(|_, id| held.contains(id));
         self.build_jobs.retain(|id| held.contains(id));
-        self.queue_with(job, handle, author);
+        self.queue_with(job, handle, author, work);
     }
 
-    fn queue_with(&mut self, job: Job, handle: Option<JobHandle>, author: Author) {
+    fn queue_with(&mut self, job: Job, handle: Option<JobHandle>, author: Author, work: Option<crate::journal::Work>) {
         if let Some(h) = &handle {
             let mut words = self.words.lock().unwrap();
             h.stage(words.waiting(), None, None);
@@ -3411,7 +3439,7 @@ impl ModelHost {
                     h.cancelled();
                 }
             } else {
-                state.run((job, handle, author), ticket);
+                state.journal.clone().during(work, || state.run((job, handle, author), ticket));
             }
             state.switched_now.store(state.session.as_ref().map_or(0, |s| s.switched), Ordering::Release);
             if replacing {
@@ -3425,8 +3453,8 @@ impl ModelHost {
     pub fn hold_document_changes(&mut self, held: bool) {
         self.barrier = held;
         if !held {
-            for (job, title, author) in std::mem::take(&mut self.held) {
-                self.queue_inner(job, title, author, true);
+            for (job, title, author, work) in std::mem::take(&mut self.held) {
+                self.queue_inner(job, title, author, true, work);
             }
         }
     }
@@ -3480,17 +3508,11 @@ impl ModelHost {
         }
     }
 
-    /// A tool call an AI made (the chat, an outside agent): the job strip names it as the AI's.
-    pub fn chat_call(&mut self, tool: &str, args: Value) -> u64 {
-        let id = self.reserve_call_id();
-        self.chat_call_as(id, tool, args);
-        id
-    }
-
-    /// An AI call by the id it was given when it was asked for (it waited for a gesture to end).
-    pub fn chat_call_as(&mut self, id: u64, tool: &str, args: Value) {
-        let title = format!("AI: {}", tool_title(tool));
-        self.queue_inner(tool_job(id, tool, args), Some(title), Author::Ai, false);
+    /// Queue a chat or remote job with its original caller, including after a held gesture.
+    pub fn chat_call_as(&mut self, id: u64, tool: &str, args: Value, work: crate::journal::Work) {
+        let author = model_author(work.by);
+        let title = authored_title(tool_title(tool), author);
+        self.queue_inner(tool_job(id, tool, args), Some(title), author, false, Some(work));
     }
 
     /// Queue a tool call from the app. Its answer comes back as `HostAction::Done` with this id.
@@ -3502,7 +3524,29 @@ impl ModelHost {
 
     /// A tool invoked from Fab's own panels, such as a fix the person ticked.
     pub fn call_as_person(&mut self, tool: &str, args: Value) -> u64 {
-        self.call(tool, args)
+        let id = self.reserve_call_id();
+        let work = self.plate_journal.as_ref().map(|plate| crate::journal::PersonReply::begin(plate, tool, args.clone()));
+        if let Some(reply) = work.as_ref().and_then(|work| work.person.as_ref()) {
+            self.person_calls.retain(|pending| pending.strong_count() != 0);
+            self.person_calls.push(Arc::downgrade(reply));
+        }
+        let job = tool_job(id, tool, args);
+        let title = job_title(&job);
+        self.queue_inner(job, title, Author::Person, false, work);
+        id
+    }
+
+    /// The last save has answered. Reads whose results will never be delivered
+    /// close before the app asks its writers whether they can exit.
+    pub(crate) fn cancel_unanswered(&mut self) {
+        for pending in self.person_calls.drain(..).filter_map(|weak| weak.upgrade()) {
+            pending.receive(false, "cancelled");
+        }
+    }
+
+    pub fn receive_done(&mut self, done: &Done) {
+        self.plate_journal.clone_from(&done.status.journal);
+        if let Some(person) = &done.person { person.receive(done.ok, &done.text); }
     }
 
     /// App-owned read tools use the same id space without queuing model work.
@@ -3653,7 +3697,7 @@ impl ModelHost {
         if let Some(name) = name {
             args.push(("name".to_string(), Value::Str(name.to_string())));
         }
-        self.call("plates", Value::Obj(args.into_iter().collect()))
+        self.call_as_person("plates", Value::Obj(args.into_iter().collect()))
     }
 
     /// Move plate `plate`'s files and working copy to the trash.
@@ -3678,9 +3722,11 @@ impl ModelHost {
     }
 
     /// The completed image request has a chat call id for an agent and none for the Parts panel.
-    pub fn import_mesh(&mut self, id: u64, made: crate::img2mesh::Made, has_chat_call: bool) {
-        let author = if has_chat_call { Author::Ai } else { Author::Person };
-        self.queue_as(Job::ImportMesh { id, made: Box::new(made), render: has_chat_call }, author);
+    pub fn import_mesh(&mut self, id: u64, made: crate::img2mesh::Made, work: Option<crate::journal::Work>) {
+        let author = work.as_ref().map_or(Author::Person, |w| model_author(w.by));
+        let job = Job::ImportMesh { id, made: Box::new(made), render: work.is_some() };
+        let title = job_title(&job).map(|title| authored_title(title, author));
+        self.queue_inner(job, title, author, false, work);
     }
 
     pub fn make_printable(&mut self, object: &str) -> u64 {
@@ -4688,3 +4734,7 @@ mod load_hold_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "journal/model_session_test.rs"]
+mod journal_session;

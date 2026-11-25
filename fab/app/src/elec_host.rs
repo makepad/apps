@@ -758,7 +758,7 @@ fn price_date() -> String {
 
 pub struct ElecHost {
     journal: Option<crate::journal::Electronics>,
-    journal_calls: HashMap<u64, Arc<crate::journal::Call>>,
+    journal_calls: HashMap<u64, Arc<crate::journal::Binding>>,
     next_journal_call: u64,
     driver: Driver<FromEngine>,
     /// When the host started (`Cx::monotonic_now`), for the first snapshot's and scene's timing.
@@ -1180,6 +1180,7 @@ pub struct TextAsk {
 pub(crate) struct Recipient {
     reply: Option<u64>,
     journal: Option<u64>,
+    outer: bool,
 }
 type Delivery = Option<Recipient>;
 fn reply(call: Delivery) -> Option<u64> { call.and_then(|r| r.reply) }
@@ -3020,6 +3021,15 @@ impl ElecHost {
     fn queue_action(&mut self, cx: &mut Cx, name: &str, args: Vec<(String, String)>, by: By, caller: Option<EngineCaller>) {
         let reply = match caller { Some(EngineCaller::Chat(id)) => Some(id), _ => None };
         let call = self.begin_call(reply, by, name, || crate::journal::arguments(&args));
+        self.dispatch_action(cx, name, args, by, caller, call);
+    }
+
+    pub(crate) fn tool_action(&mut self, cx: &mut Cx, name: &str, args: Vec<(String, String)>, id: u64, work: &crate::journal::Work) {
+        let call = self.tool_delivery(id, work);
+        self.dispatch_action(cx, name, args, work.by, Some(EngineCaller::Chat(id)), call);
+    }
+
+    fn dispatch_action(&mut self, cx: &mut Cx, name: &str, args: Vec<(String, String)>, by: By, caller: Option<EngineCaller>, call: Delivery) {
         let Some(def) = fab_elec_design::action::find(name) else {
             let why = format!("no electronics action {name}");
             if let Some(EngineCaller::BoardEdit(tag)) = caller { cx.action(BoardEditDone { tag, refusal: Some(why.clone()) }); }
@@ -3042,9 +3052,19 @@ impl ElecHost {
     /// is compiled with the running bench's inputs first, and one engine text step commits it,
     /// one undo step. It waits behind the calls before it, and the calls after it wait for it.
     /// Cost on the UI: O(1) to hold; the search and the compile run on the pool.
+    #[cfg(test)]
     pub fn run_text(&mut self, cx: &mut Cx, ask: TextAsk, by: By, call: Option<u64>) {
         let caller = call.map(EngineCaller::Chat);
         let call = self.begin_call(call, by, ELEC_TEXT, || crate::journal::text_args(&ask));
+        self.queue_text(cx, ask, by, caller, call);
+    }
+
+    pub(crate) fn tool_text(&mut self, cx: &mut Cx, ask: TextAsk, id: u64, work: &crate::journal::Work) {
+        let call = self.tool_delivery(id, work);
+        self.queue_text(cx, ask, work.by, Some(EngineCaller::Chat(id)), call);
+    }
+
+    fn queue_text(&mut self, cx: &mut Cx, ask: TextAsk, by: By, caller: Option<EngineCaller>, call: Delivery) {
         self.held_calls.push_back(ActionCall { name: ELEC_TEXT, args: Vec::new(), by, call, bed: self.bed, caller, text: Some(ask) });
         self.release_calls(cx);
     }
@@ -3083,25 +3103,34 @@ impl ElecHost {
     }
 
     fn begin_call(&mut self, reply: Option<u64>, by: By, name: &str, args: impl FnOnce() -> makepad_strict_json::Value) -> Delivery {
-        let journal = self.journal.as_ref().map(|journal| {
+        let call = self.journal.as_ref().map(|journal| crate::journal::Call::begin(journal.plate(), by, name, args()));
+        self.delivery(reply, call.map(crate::journal::Binding::new), false)
+    }
+
+    fn tool_delivery(&mut self, id: u64, work: &crate::journal::Work) -> Delivery {
+        self.delivery(Some(id), work.journal.clone(), true)
+    }
+
+    fn delivery(&mut self, reply: Option<u64>, call: Option<Arc<crate::journal::Binding>>, outer: bool) -> Delivery {
+        let journal = call.map(|call| {
             self.next_journal_call += 1;
-            self.journal_calls.insert(self.next_journal_call, crate::journal::Call::begin(journal.plate(), by, name, args()));
+            self.journal_calls.insert(self.next_journal_call, call);
             self.next_journal_call
         });
-        (reply.is_some() || journal.is_some()).then_some(Recipient { reply, journal })
+        (reply.is_some() || journal.is_some()).then_some(Recipient { reply, journal, outer })
     }
 
     fn bind_call(&self, call: Delivery) -> Option<(crate::journal::Electronics, fab_elec_host::Ticket)> {
         let journal = self.journal.as_ref()?;
         let call = self.journal_calls.get(&call?.journal?)?;
         let ticket = self.driver.next_ticket();
-        journal.bind(ticket, call);
+        journal.bind(ticket, &call.0);
         Some((journal.clone(), ticket))
     }
 
     fn finish_answer(&mut self, dest: Recipient, outcome: &'static str, text: String) {
         if let Some(call) = dest.journal.and_then(|id| self.journal_calls.remove(&id)) {
-            call.done(outcome, text.clone());
+            if !dest.outer { call.0.done(outcome, text.clone()); }
         }
         if let Some(id) = dest.reply { self.answers.push((id, outcome == "ok", text)); }
     }

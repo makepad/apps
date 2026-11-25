@@ -68,7 +68,6 @@ impl<'a> Free<'a> {
             let near = BBox::new(window.min.add(body.min), window.max.add(body.max));
             self.index.obstacle_boxes(near, pose.side, |o| abut(o, body));
             if let Some(region) = &self.region {
-                region.hole_boxes().filter(|h| h.intersects(&near)).for_each(|h| abut(h, body));
                 // Inside an edge, the body's far side and the pads' far side abut it from within.
                 for (edge, own) in [(region.outline_box(), body), (region.inset_box(), pads)] {
                     if edge.is_empty() || own.is_empty() { continue }

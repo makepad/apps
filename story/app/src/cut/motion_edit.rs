@@ -1,6 +1,6 @@
 //! Nothing the AI makes is opaque: every cut and every Motion document is
 //! readable, editable Splash, seen two ways that both edit the same
-//! document live (CUTS.md §4, §10.2).
+//! document live.
 //!
 //! - **Timeline**: the cut's own timeline (`timeline.rs`); an opened
 //!   Graphic clip shows its Motion document as code on a timeline: its

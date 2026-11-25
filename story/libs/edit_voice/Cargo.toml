@@ -1,4 +1,4 @@
-# Voiceovers and subtitles for Stage's edits (CUTS.md §8.2, §8.3): voice
+# Voiceovers and subtitles for Stage's edits: voice
 # takes from TTS, their word timings, transcription of sources without a
 # script, the `vj-lyrics` v5 word timing file, SRT and WebVTT sidecars and
 # publishing takes and transcripts. Worker-safe: no UI, no platform loop.
@@ -22,8 +22,8 @@ indextts = ["dep:makepad-ai-speech", "makepad-ai-speech/indextts"]
 # Transcription of sources without a script: local whisper through the
 # karaoke alignment core (`makepad-audio-lyrics`).
 transcribe = ["dep:makepad-ai-speech", "makepad-ai-speech/whisper", "dep:makepad-audio-lyrics"]
-# Kokoro's own word timings (CUTS.md §9 P8) and whisper forced alignment of
-# known text (P9, used when the host gives a Synthesizer an aligner).
+# Kokoro's own word timings and whisper forced alignment of
+# known text (used when the host gives a Synthesizer an aligner).
 tts-timings = ["kokoro"]
 align = ["transcribe"]
 

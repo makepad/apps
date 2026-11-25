@@ -1,4 +1,4 @@
-//! `CutEval`: a cut as a pure function of time (CUTS.md §3.3). It reads
+//! `CutEval`: a cut as a pure function of time. It reads
 //! nothing and draws nothing: `frame_plan(t)` says which source frame to
 //! draw where, which effect at which local time, and in which order;
 //! `audio_plan(t0, t1)` says which audio to mix at which gains. The offline
@@ -14,7 +14,7 @@ use std::collections::HashMap;
 /// A texture a plan's op writes: the index of that op in `FramePlan::ops`.
 pub type Slot = usize;
 
-/// Media timestamps are 10 MHz ticks (CUTS.md §9: `pts = n * 10_000_000 /
+/// Media timestamps are 10 MHz ticks (frame n is at `pts = n * 10_000_000 /
 /// fps`).
 pub const TICKS_PER_SECOND: f64 = 10_000_000.0;
 
@@ -83,7 +83,7 @@ pub enum DrawKind {
     /// a `Title` lowered to the built-in "title" document), drawn into this
     /// texture by `fit` at `opacity`. `params` fill its inputs; `offset` is
     /// the cut time of its clock's 0 and `bpm` the cut's tempo, so its
-    /// musical time and signals follow the cut's (§10.3).
+    /// musical time and signals follow the cut's.
     Graphic { src: crate::graphic::GraphicSrc, params: Vec<(String, crate::graphic::InputValue)>, local_time: f64, offset: f64, bpm: f64, fit: Fit, opacity: f64 },
     /// An `AppView`: the picture the host holds for this node (a presented
     /// app window), placed in this texture by `fit` at its own size; a
@@ -100,7 +100,7 @@ pub enum DrawKind {
     Code { label: String, fit: Fit, rect: Option<[f64; 4]> },
 }
 
-/// The word-by-word state of a burned-in caption (§8.3).
+/// The word-by-word state of a burned-in caption.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Karaoke {
     /// The caption's index in `CutEval::captions` of its node.
@@ -113,7 +113,7 @@ pub struct Karaoke {
     /// elapsed fraction.
     pub highlight: f64,
     /// The safe region `[x, y, w, h]` in fractions of the frame the
-    /// caption is drawn into (§8.3): wrap its lines to this width and keep
+    /// caption is drawn into: wrap its lines to this width and keep
     /// the whole block inside it. The anchor and font size already fit it
     /// by estimate; a renderer that measures the text keeps it exact.
     pub safe: [f64; 4],
@@ -138,7 +138,7 @@ pub struct SubtitleFrame {
 }
 
 /// What a take is, once measured: its length and, when known, its word
-/// times in seconds from the take's start (§8.2).
+/// times in seconds from the take's start.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct TakeInfo {
     pub duration: f64,
@@ -170,12 +170,12 @@ pub struct PlacedLine {
     pub timed: bool,
     /// Whether `words` are not what the take says: the line is stale (its
     /// text or voice changed since the take) or its times are estimated.
-    /// The words are always the line's current text (§8.2: the text is the
+    /// The words are always the line's current text (the text is the
     /// truth); captions of such a line are provisional until the take is
     /// regenerated.
     pub provisional: bool,
     /// Whether the next line starts before this take ends: the take is cut
-    /// there, with a [`DECLICK`] fade (lines keep their times, §8.2).
+    /// there, with a [`DECLICK`] fade (lines keep their times).
     pub cut: bool,
     /// The take's timed phonemes in cut seconds (IPA in `text`), when it
     /// has them and says the line's current words; empty otherwise.
@@ -221,7 +221,7 @@ pub struct AudioSegment {
     pub line: Option<usize>,
 }
 
-/// A revision a cut depends on (CUTS.md §2: its manifest
+/// A revision a cut depends on (listed in its manifest's
 /// `dependencies`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Dep {
@@ -232,7 +232,7 @@ pub enum Dep {
     /// The `Video` render (asset and revision) a `run()` pins, with the run
     /// script revision it came from.
     Render { run: AssetRef, render: AssetRef },
-    /// A cut revision a compound clip nests (§3.1). Only this cut's own
+    /// A cut revision a compound clip nests. Only this cut's own
     /// references are listed; the nested cut's manifest lists its own.
     Cut(AssetRef),
 }
@@ -274,13 +274,13 @@ pub fn dependencies(doc: &CutDoc) -> Vec<Dep> {
             _ => {}
         }
     }
-    // A graphic's document and its asset params (§10.2).
+    // A graphic's document and its asset params.
     for graphic in &doc.graphics {
         for asset in graphic.assets() {
             push(Dep::Asset(asset));
         }
     }
-    // Every take of a Generate is pinned, chosen or not (§10.5).
+    // Every take of a Generate is pinned, chosen or not.
     for gen in &doc.generates {
         for take in &gen.takes {
             push(Dep::Asset(take.video.clone()));
@@ -300,7 +300,7 @@ pub struct CutEval<'a> {
     /// reads stay cheap: placed voice lines, the merged speech each ducked
     /// source ducks under, and every Subtitles node's captions.
     placed: HashMap<String, Vec<PlacedLine>>,
-    /// The evaluators of the cuts compound clips nest (§3.1), by revision.
+    /// The evaluators of the cuts compound clips nest, by revision.
     nested: HashMap<AssetRef, CutEval<'a>>,
     ducks: HashMap<String, Vec<(f64, f64)>>,
     captions: HashMap<String, Vec<Caption>>,
@@ -458,8 +458,8 @@ impl<'a> CutEval<'a> {
     }
 
     /// `lines` placed on the timeline, in time order; a line whose marker
-    /// is not resolved yet is left out. Every line starts at its own time
-    /// (§8.2); a take still sounding when the next line starts is cut there
+    /// is not resolved yet is left out. Every line starts at its own time;
+    /// a take still sounding when the next line starts is cut there
     /// with a [`DECLICK`] fade, so a voiceover's takes never play over each
     /// other ([`Self::voice_overlaps`] lists the cuts).
     fn place_lines(&self, lines: &[VoiceLine], voice: &VoiceSpec, run: Option<&RunRef>) -> Vec<PlacedLine> {
@@ -534,7 +534,7 @@ impl<'a> CutEval<'a> {
         node.span.map_or((0.0, self.doc.duration), |span| (span.start, span.end()))
     }
 
-    /// Fades and ducking at `t` (§8.1), the part of the gain that is not
+    /// Fades and ducking at `t`, the part of the gain that is not
     /// the authored `gain`.
     pub fn shape_gain(&self, node: &CutNode, t: f64) -> f64 {
         let (CutNodeKind::Clip { shape, .. } | CutNodeKind::AudioClip { shape, .. } | CutNodeKind::VoiceOver { shape, .. }) = &node.kind else { return 1.0 };
@@ -867,7 +867,7 @@ impl<'a> CutEval<'a> {
     }
 
     /// The plan of node `id`'s own picture at `t`, at the output size (a
-    /// Generate's input, §10.5): what the output plan would draw for it.
+    /// Generate's input): what the output plan would draw for it.
     pub fn node_plan(&self, id: &str, t: f64) -> FramePlan {
         let size = (self.doc.output.width, self.doc.output.height);
         let mut builder = PlanBuilder { eval: self, t, ops: Vec::new(), memo: HashMap::new(), unresolved: Vec::new() };
@@ -887,7 +887,7 @@ impl<'a> CutEval<'a> {
             Some(CutNodeKind::Output { audio, .. }) => audio.as_slice(),
             _ => &[],
         };
-        // Every sound is in the mix (§8.1): the output's entries in their
+        // Every sound is in the mix: the output's entries in their
         // order, then the audio sources it does not list, in source order.
         let mut sources = wires.iter().filter_map(|wire| self.node(&wire.node)).collect::<Vec<_>>();
         for node in &self.doc.nodes {
@@ -1088,7 +1088,7 @@ impl PlanBuilder<'_, '_> {
         }
     }
 
-    /// A Generate (§10.5): its chosen take stretched over its span, drawn
+    /// A Generate: its chosen take stretched over its span, drawn
     /// like a clip's source; its input while it has no take, and outside
     /// its span.
     fn build_generate(&mut self, gen: &crate::generate::GenerateNode, size: (u32, u32)) -> Option<Slot> {
@@ -1220,7 +1220,7 @@ impl PlanBuilder<'_, '_> {
                 };
                 self.push(node, size, kind)
             }
-            // A title is the built-in "title" Motion document (§10.2), at
+            // A title is the built-in "title" Motion document, at
             // the texture's own size.
             CutNodeKind::Title { text, anchor, font_size, .. } => {
                 let local = node.local(t);
@@ -1327,7 +1327,7 @@ fn shift_slots(kind: DrawKind, by: usize) -> DrawKind {
 }
 
 /// Source and destination rectangles placing a `source`-sized picture in a
-/// `target`-sized texture (§3.1 `fit`). Equal sizes are always 1:1.
+/// `target`-sized texture (the clip's `fit`). Equal sizes are always 1:1.
 /// `fit_rects` into the part `rect` (`[x, y, w, h]`, fractions of `target`)
 /// of the target; None is the whole of it.
 pub fn place_rects(source: (u32, u32), target: (u32, u32), fit: Fit, rect: Option<[f64; 4]>) -> (Rect, Rect) {

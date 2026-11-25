@@ -1,9 +1,9 @@
-//! The script API (CUTS.md §6.2) as natives on the `app` object a run's
+//! The script API as natives on the `app` object a run's
 //! `script: fn(app)` receives. Every native reads its arguments, hands them
 //! to [`Call::parse`](crate::call::Call::parse) and runs the result on the
 //! [`Runner`] to completion (the virtual clock: every call runs in whole
 //! frames and never retries input); the first failure ends the run (later
-//! calls do nothing). Calls also feed the focus track (§7.1).
+//! calls do nothing). Calls also feed the focus track.
 //!
 //! A dry script (`session: None`) only checks arguments and collects the
 //! targets, for validate mode's resolution against the launch dump.

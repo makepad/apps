@@ -1,4 +1,4 @@
-// The CUTS.md §3 example with canonical ids.
+// An example cut (clips, an app run, a transition, effects, a title, music) with canonical ids.
 use mod.flow.*
 use mod.cut.*
 

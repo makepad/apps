@@ -1,4 +1,4 @@
-//! Stage's Generate agent (CUTS.md §10.2–§10.4): a model makes a video as
+//! Stage's Generate agent: a model makes a video as
 //! ordinary Splash in the cut open on the CUT page, and checks its own
 //! work by looking at it.
 //!
@@ -12,7 +12,7 @@
 //!   without native tools.
 //! - [`guide`] — the system text: the authoring guide (the Claude Code
 //!   skill `stage-motion`), the process, the brief.
-//! - [`team`] — a director with parallel scene authors (CUTS.md §10.6).
+//! - [`team`] — a director with parallel scene authors.
 //! - [`diff`] — line diffs of documents.
 
 pub mod agent;

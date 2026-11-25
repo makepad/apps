@@ -17,7 +17,7 @@ use makepad_flow::{Graph, Literal, Loc, Node, NodeInputValue};
 use makepad_script::*;
 use std::collections::{HashMap, HashSet};
 
-/// Decoders a cut may hold open at one time (§10: 8 sources, 2 stay for
+/// Decoders a cut may hold open at one time (8 sources, 2 stay for
 /// the VJ decks).
 pub const MAX_ACTIVE_CLIPS: usize = 6;
 /// Span arithmetic tolerance, in seconds.
@@ -232,7 +232,7 @@ struct Loader<'a> {
     /// The cut's tempo: musical spans resolve against it until the host
     /// gives the music's grid (`CutDoc::with_timing`).
     bpm: f64,
-    /// Spans written with musical or spoken time (§10.3).
+    /// Spans written with musical or spoken time.
     bindings: Vec<crate::timing::TimeBinding>,
 }
 
@@ -263,7 +263,7 @@ impl<'a> Loader<'a> {
                         matches!(src, MediaRef::Asset(_)) || self.graph.edges.iter().any(|edge| edge.from_node == *id && edge.from_port == "audio")
                     }
                     Some(Literal::Bool(on)) => *on,
-                    // §8.1 writes `audio: 1`.
+                    // The flag may also be written as a number: `audio: 1` or `audio: 0`.
                     Some(Literal::Num(on)) if *on == 0.0 || *on == 1.0 => *on == 1.0,
                     Some(_) => {
                         self.push(DiagnosticKind::InvalidParam, &at, Some("audio"), format!("`{id}.audio` is true or false (or 1 or 0)"));
@@ -568,7 +568,7 @@ impl<'a> Loader<'a> {
         Some(Span { start, length })
     }
 
-    /// `span: [beat(8), beats(4)]` and the like (§10.3): recorded as a
+    /// `span: [beat(8), beats(4)]` and the like: recorded as a
     /// binding and placed now on a steady grid at the cut's `bpm`.
     fn musical_span(&mut self, at: &At, value: &Literal) -> Option<[f64; 2]> {
         use crate::timing::{TimeBinding, TimeSlot};
@@ -932,7 +932,7 @@ impl<'a> Loader<'a> {
         }
     }
 
-    /// `fade_in`, `fade_out` and `duck` (§8.1). Whether `duck.under` names
+    /// `fade_in`, `fade_out` and `duck`. Whether `duck.under` names
     /// real sources is checked with the whole graph.
     fn shape(&mut self, at: &At) -> AudioShape {
         let id = &at.node.id;
@@ -1216,7 +1216,7 @@ impl<'a> Loader<'a> {
         Animated::Keys(Keys { points: keys })
     }
 
-    /// Audio wiring (§8): `duck.under` names other audio sources, a
+    /// Audio wiring: `duck.under` names other audio sources, a
     /// voiceover whose lines use markers knows its run (the one run the
     /// clips play when it names none), and subtitles caption an audio
     /// source.
@@ -1297,7 +1297,7 @@ impl<'a> Loader<'a> {
         outputs.first().map(|node| node.id.clone())
     }
 
-    /// No more than [`MAX_ACTIVE_CLIPS`] clips play at any time (§10).
+    /// No more than [`MAX_ACTIVE_CLIPS`] clips play at any time.
     fn check_clip_limit(&mut self, nodes: &[CutNode]) {
         let mut events = Vec::new();
         for (index, node) in nodes.iter().enumerate() {
@@ -1331,7 +1331,7 @@ impl<'a> Loader<'a> {
 
 impl Loader<'_> {
     /// `Generate{input span flow frame_at prompt negative seed params fit
-    /// takes take track}` (CUTS.md §10.5).
+    /// takes take track}`.
     fn generate(&mut self, at: &At, span: Option<Span>) -> Option<crate::generate::GenerateNode> {
         use crate::generate::{GenTake, GenerateNode};
         let node = at.node;
@@ -1484,7 +1484,7 @@ impl Loader<'_> {
 }
 
 impl Loader<'_> {
-    /// `Graphic{src span fit params opacity track}` (CUTS.md §10.2).
+    /// `Graphic{src span fit params opacity track}`.
     fn graphic(&mut self, at: &At, span: Option<Span>) -> Option<crate::graphic::GraphicNode> {
         use crate::graphic::{GraphicNode, GraphicSrc};
         let node = at.node;

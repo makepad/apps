@@ -174,7 +174,7 @@ impl SourceFacts {
         None
     }
 
-    /// Why an edit cannot render this source at a set time (CUTS.md §3.3),
+    /// Why an edit cannot render this source at a set time,
     /// if it cannot: the text-level twin of `VjFxView::seek_refusal`, for
     /// lists that grey out effects without a VM. The parsed document stays
     /// the authority (renders refuse at load); a binding string that fails

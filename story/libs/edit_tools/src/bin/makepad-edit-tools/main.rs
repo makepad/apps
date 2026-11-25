@@ -1,5 +1,5 @@
-//! `makepad-edit-tools`: the agent loop over edits and motion documents
-//! (CUTS.md §10.2), for people and AI agents. Every command prints a short
+//! `makepad-edit-tools`: the agent loop over edits and motion documents,
+//! for people and AI agents. Every command prints a short
 //! human report, or with `--json` one JSON object on stdout.
 //!
 //! ```text

@@ -1,4 +1,4 @@
-//! CUTS.md §8: audio parameters, voiceovers and subtitles in the model.
+//! Audio parameters, voiceovers and subtitles in the model.
 
 use makepad_story_cut::audio::db_to_gain;
 use makepad_story_cut::*;

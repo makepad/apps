@@ -1,4 +1,4 @@
-//! Transitions the Final Cut way (CUTS.md §4): a transition dropped (or
+//! Transitions the Final Cut way: a transition dropped (or
 //! armed and clicked, or added with cmd-T) on the cut point between two
 //! adjacent clips on one track is centred on the cut. Each clip is extended
 //! into its media handles (the source beyond its out point, before its in

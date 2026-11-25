@@ -1,4 +1,4 @@
-//! The pure audio curves of a cut's mix (CUTS.md §8.1): fades, the
+//! The pure audio curves of a cut's mix: fades, the
 //! ducking envelope and integrated loudness (ITU-R BS.1770-4). Gains are
 //! functions of time, so a render reads them per sample and a preview at
 //! any point; nothing here holds state between calls.

@@ -1,4 +1,4 @@
-# The agent loop over edits and motion documents (CUTS.md §10.2): inspect,
+# The agent loop over edits and motion documents: inspect,
 # frame, strip, onion, timeline, audio analyze and draft renders, for people
 # and AI agents. A library (Stage's in-app AI calls it in process) and the
 # `makepad-edit-tools` CLI, which draws in its own hidden window only for
@@ -34,7 +34,7 @@ makepad-story-edit-render = { path = "../edit_render", default-features = false,
 makepad-content-packs = { path = "../../../../apps/engine/content_packs" }
 makepad-stage-vj-pack = { path = "../../../../apps/stage/libs/vj_pack", optional = true }
 makepad-kinetic-pack = { path = "../../../../apps/stage/libs/kinetic_pack", optional = true }
-# Motion documents (CUTS.md §10.2): loading, diagnostics, evaluation.
+# Motion documents: loading, diagnostics, evaluation.
 makepad-motion = { path = "../../../../apps/engine/motion", features = ["scene3d"] }
 # The document font table (families, files, where they are).
 makepad-doc-fonts = { path = "../../../../apps/engine/fonts" }

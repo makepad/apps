@@ -1,4 +1,4 @@
-//! The offline renderer (CUTS.md §10): for `n` in `0..N`, `t = n / fps`;
+//! The offline renderer: for `n` in `0..N`, `t = n / fps`;
 //! the frame is recorded once every clip frame and still it shows has
 //! arrived, read back once all its passes have painted, and handed to the
 //! encoder with `pts = n * 10_000_000 / fps`, with that frame's share of
@@ -68,7 +68,7 @@ pub struct RenderOptions {
     /// cache's half quality); the cut is still drawn at full size.
     pub half: bool,
     /// Clip loads hold slots of the host's decoder budget (Stage: the VJ
-    /// decks' budget, CUTS.md §11).
+    /// decks' budget).
     pub budget: Option<Arc<VideoBudget>>,
     /// Hash every frame into [`RenderResult::frame_hashes`] (off: zeros).
     pub hashes: bool,
@@ -149,7 +149,7 @@ pub struct RenderResult {
     /// The middle frame, BGRA, for the catalogue thumbnail.
     pub poster: Option<(Vec<u32>, u32, u32)>,
     /// SRT and WebVTT captions written next to the video, one pair per
-    /// Subtitles node (§8.3): `<stem>.<node>.srt` and `.vtt`, published
+    /// Subtitles node: `<stem>.<node>.srt` and `.vtt`, published
     /// with it ([`RenderResult::captions`] pairs them).
     pub sidecars: Vec<PathBuf>,
 }
@@ -558,7 +558,7 @@ impl CutRenderer {
         for (piece, of) in reading.pieces {
             if of == Of::Output { output.push(piece) } else { picture.push(piece) }
         }
-        // §1 principle 4: exactly the declared size, or nothing.
+        // Exactly the declared size, or nothing.
         let (width, height) = (self.engine.doc().output.width as usize, self.engine.doc().output.height as usize);
         let rows: usize = output.iter().map(|piece| piece.height).sum();
         if !output.is_empty() && (rows != height || output.iter().any(|piece| piece.width != width)) {
@@ -587,7 +587,7 @@ impl CutRenderer {
     }
 
     /// Whether the cut sounds at all: any audio source the mix plays
-    /// (every sounding source, §8.1). A cut without one gets no audio
+    /// (every sounding source). A cut without one gets no audio
     /// track.
     fn has_audio(&self) -> bool {
         if !self.options.audio || self.options.range.is_some() {

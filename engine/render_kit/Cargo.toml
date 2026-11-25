@@ -1,4 +1,4 @@
-# The rendering kit (CUTS.md §10.2): every VFX a motion graphic or an edit
+# The rendering kit: every VFX a motion graphic or an edit
 # clip needs, as GPU passes that are pure functions of `t` and keyable
 # parameters — temporal motion blur and echo, blurs, glow and bloom,
 # shadows, stroke, bevel, gradients, noise, displacement, blend modes,

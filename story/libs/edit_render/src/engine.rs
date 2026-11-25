@@ -6,7 +6,7 @@
 //! clip frames and stills it shows have arrived. The offline renderer and
 //! the CUT page's preview are both drivers of it.
 //!
-//! Clip loads and stills are held only near `t` (CUTS.md §11: from one
+//! Clip loads and stills are held only near `t` (from one
 //! second before a span to its end); clip loads are admitted by activity,
 //! the clips visible at `t` first, never by the order the cut lists them.
 
@@ -32,7 +32,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 /// How long before its span a clip's reader load opens, and a still
-/// decodes (CUTS.md §11).
+/// decodes.
 pub const READER_PREROLL: f64 = 1.0;
 
 /// A cut to draw, with what it needs from outside.
@@ -62,7 +62,7 @@ impl Default for EngineOptions {
 
 /// What the load worker found.
 struct Loaded {
-    /// The cut with every cut it nests (§3.1).
+    /// The cut with every cut it nests.
     tree: CutTree,
     media: HashMap<MediaRef, ResolvedMedia>,
     /// Still sizes, from their headers.
@@ -139,7 +139,7 @@ fn node_at<'t>(tree: &'t CutTree, path: &str) -> Option<&'t CutNode> {
 }
 
 /// A nested cut's own captions show only when every compound clip on
-/// the way to them says `subtitles: 1` (§3.1); the cut's own always.
+/// the way to them says `subtitles: 1`; the cut's own always.
 pub fn nested_captions_shown(tree: &CutTree, path: &str) -> bool {
     let Some((clips, _)) = path.rsplit_once('/') else { return true };
     let mut walked = String::new();
@@ -1716,7 +1716,7 @@ fn load(doc: Arc<CutDoc>, marks: &HashMap<RunRef, HashMap<String, f64>>, shared:
         resolver: None,
         later: Vec::new(),
     };
-    // Motion documents (§10.2): every library source and module the cut
+    // Motion documents: every library source and module the cut
     // names, then the documents the first frame shows, each loaded to find
     // what it uses; the others load ahead of the playhead once the cut is
     // up, in the order they first show (a frame waits for its own). A cut
@@ -1792,7 +1792,7 @@ fn load(doc: Arc<CutDoc>, marks: &HashMap<RunRef, HashMap<String, f64>>, shared:
         loaded.media.insert(src.clone(), resolved);
     }
     note(format!("media ({} resolved)", loaded.media.len()), &mut lap);
-    // A Generate's chosen take (§10.5, lane G1) plays as a source of its
+    // A Generate's chosen take (lane G1) plays as a source of its
     // own, in the cut and in every cut it nests.
     let takes: Vec<MediaRef> = std::iter::once(&loaded.tree.root).chain(loaded.tree.edits.values())
         .flat_map(makepad_story_cut::generate::generate_media).collect();
@@ -1869,7 +1869,7 @@ fn load(doc: Arc<CutDoc>, marks: &HashMap<RunRef, HashMap<String, f64>>, shared:
     Ok(loaded)
 }
 
-/// App runs' recorded data (§6): their marks place `marker()` cuts, and
+/// App runs' recorded data: their marks place `marker()` cuts, and
 /// graphics bound to a run follow it. With the marks in effect: the job's
 /// `marks`, else the run's own (a render without run.json, or a resolver
 /// that cannot read it, keeps the job's only).

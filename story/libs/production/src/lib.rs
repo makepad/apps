@@ -1,4 +1,4 @@
-//! A new video from one ask (CUTS.md §10.2, §10.6): the song written and
+//! A new video from one ask: the song written and
 //! sung on the AI Hub, its words timed, a storyboard over its sections,
 //! one Motion scene per section and the cut that lays them over the song.
 //!

@@ -1,4 +1,4 @@
-//! The tools on a motion document (CUTS.md §10.2) by itself, before it
+//! The tools on a motion document by itself, before it
 //! is placed in a cut: `inspect` (M1's teaching diagnostics, evaluation
 //! errors over time, missing fonts and assets, unknown or non-seekable
 //! effects, layers that never show or never reach the frame, text cut by

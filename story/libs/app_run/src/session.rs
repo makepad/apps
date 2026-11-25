@@ -1,4 +1,4 @@
-//! One hidden app instance on the virtual clock (CUTS.md §6.4 steps 2-5):
+//! One hidden app instance on the virtual clock:
 //! launched with the run's pixel size, scale and seed, driven through the
 //! remote commands, always shut down when the session is dropped.
 

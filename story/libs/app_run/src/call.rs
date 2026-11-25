@@ -1,4 +1,4 @@
-//! The script calls (CUTS.md §6.2) as data. [`Call::parse`] does all
+//! The script calls as data. [`Call::parse`] does all
 //! argument checking (names, options, ranges, defaults) once; AppRun's
 //! script natives and DECK's step records both end in it, and a
 //! [`Runner`](crate::runner::Runner) executes the result.

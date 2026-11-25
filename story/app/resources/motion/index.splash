@@ -1,4 +1,4 @@
-// The bundled motion library (D2, CUTS.md §10.2): every document with its
+// The bundled motion library (D2): every document with its
 // portrait cut and its category, in the order the library should list them.
 // Each file is a complete Motion document; `landscape` is 1920×1080 and
 // `portrait` 1080×1920 (the same design re-set for the Reels/TikTok/Shorts

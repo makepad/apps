@@ -1,7 +1,7 @@
 //! Exact clip frames through the Stage AV reader: `ReadVideoPair{at}`
 //! answers the frame at or before `at` and the one after it, so each answer
-//! covers the span of time its frame shows (CUTS.md §3.3). One load per
-//! clip node, opened ahead of its clip and closed after it (§11). A read is
+//! covers the span of time its frame shows. One load per
+//! clip node, opened ahead of its clip and closed after it. A read is
 //! never cancelled: the newest want is sent once the reads in flight are
 //! answered, then the frames next to it are read ahead in the direction the
 //! wants move, so playback finds its next frames here and a scrub always
@@ -35,7 +35,7 @@ pub enum FrameState {
 }
 
 /// Decoder slots the host shares with the cut (Stage: the budget of the
-/// VJ decks, CUTS.md §11). A slot is held from admission until the reader
+/// VJ decks). A slot is held from admission until the reader
 /// has let the load go.
 pub trait DecoderBudget {
     /// One slot, released when the returned lease drops; `Err` says what is

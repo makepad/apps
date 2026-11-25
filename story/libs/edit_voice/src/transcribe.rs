@@ -1,4 +1,4 @@
-//! Words of a source without a script (CUTS.md §8.3): local whisper
+//! Words of a source without a script: local whisper
 //! (large-v3-turbo), through the karaoke alignment core of
 //! `makepad-audio-lyrics` (cross-attention DTW, teacher-forced windows,
 //! onset snapping), keeping every word's end. Speech needs no source
@@ -96,7 +96,7 @@ impl Whisper {
     }
 }
 
-/// Forced alignment of known text (CUTS.md §9 P9), through
+/// Forced alignment of known text, through
 /// `WhisperState::align_text`.
 #[cfg(feature = "align")]
 impl ForcedAligner for Whisper {

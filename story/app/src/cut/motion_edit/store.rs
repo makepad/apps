@@ -1,5 +1,5 @@
 //! An opened graphic's library side: reading a Motion asset's source, and
-//! autosaving it as a new `AssetKind::Motion` revision (CUTS.md §10.2:
+//! autosaving it as a new `AssetKind::Motion` revision (it holds
 //! Source/Text `motion.splash`, a thumbnail, and every revision the
 //! document names as its dependencies). One long-lived worker with its own
 //! asset client; the UI thread only `try_send`s jobs and `try_recv`s

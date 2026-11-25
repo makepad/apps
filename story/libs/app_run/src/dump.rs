@@ -1,4 +1,4 @@
-//! The AI authoring blob (CUTS.md §6.6): an app's registry entry, its
+//! The AI authoring blob: an app's registry entry, its
 //! widget paths at the target output (from a hidden launch) and the script
 //! API, as one text.
 
@@ -9,7 +9,7 @@ use crate::plan::frames_for;
 use crate::session::{LaunchSpec, Session};
 use std::path::Path;
 
-/// The script API, as the host implements it (§6.2).
+/// The script API, as the host implements it.
 pub const API_TABLE: &str = "\
 Script API
 

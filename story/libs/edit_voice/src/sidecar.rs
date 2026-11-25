@@ -1,4 +1,4 @@
-//! Caption sidecars (CUTS.md §8.3): every render also writes its captions
+//! Caption sidecars: every render also writes its captions
 //! as SRT and WebVTT, from the same captions it burns in
 //! (`CutEval::captions`), in cut seconds.
 

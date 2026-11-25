@@ -1,4 +1,4 @@
-//! Nested edits (CUTS.md §3.1): `Clip{src: cut(id, rev)}` plays another
+//! Nested edits: `Clip{src: cut(id, rev)}` plays another
 //! edit inside this one. [`CutTree::load`] loads a cut with every cut it
 //! nests (through a resolver that returns a cut revision's source),
 //! refusing cycles and nesting deeper than [`MAX_NEST_DEPTH`];
@@ -9,7 +9,7 @@ use crate::model::*;
 use makepad_flow::Loc;
 use std::collections::HashMap;
 
-/// Edits nest at most this deep below the cut being loaded (§3.1).
+/// Edits nest at most this deep below the cut being loaded.
 pub const MAX_NEST_DEPTH: usize = 4;
 
 /// A cut and every cut revision it nests, at any depth, each loaded once.

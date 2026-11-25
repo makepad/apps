@@ -1,4 +1,4 @@
-//! The CUT page's timeline (CUTS.md §4, design §4.5): a projection of the
+//! The CUT page's timeline (design §4.5): a projection of the
 //! open cut drawn as an audio-style display on the `wave_*` roles.
 //!
 //! Top to bottom: a 28 px timecode ruler (tick ladder, dimmed zero groups,
@@ -133,7 +133,7 @@ pub struct TimelineHit {
     pub block: Option<String>,
 }
 
-/// One segment of the generate bar under the ruler (CUTS.md §10.5).
+/// One segment of the generate bar under the ruler.
 #[derive(Clone, Debug, PartialEq)]
 pub enum BarState {
     NeedsGeneration,
@@ -1933,7 +1933,7 @@ impl Widget for CutTimeline {
                     if b <= p0 || a >= p1 { vec![(p0, p1)] } else { [(p0, a), (b, p1)].into_iter().filter(|(q0, q1)| q1 - q0 > 3.0).collect() }
                 }).collect();
             }
-            // A Generate's band (§10.5) is violet, filled as it generates.
+            // A Generate's band is violet, filled as it generates.
             let (strip_hue, edge_hue) = if block.generate { (0x2a1f47ff, GENERATIVE) } else { (CutRole::EFFECT.strip, CutRole::EFFECT.hue) };
             for (p0, p1) in &pieces {
                 self.shape(cx, Rect { pos: dvec2(*p0, c.pos.y), size: dvec2(p1 - p0, c.size.y) }, 0.0, Self::color(strip_hue, 1.0), Self::color(edge_hue, 1.0), 1.0, 3.0);

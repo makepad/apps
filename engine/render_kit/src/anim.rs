@@ -1,6 +1,6 @@
 //! Keyable parameter values: every effect parameter is a [`Value`], either
 //! constant or keyed over time ([`Anim`]), so a frame is a pure function of
-//! `t`. Key semantics follow the edit model's `keys(...)` (CUTS.md §3.1):
+//! `t`. Key semantics follow the edit model's `keys(...)`:
 //! a key's ease shapes the segment that ARRIVES at it, the first key's value
 //! holds before it and the last key's after it.
 

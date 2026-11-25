@@ -1,4 +1,4 @@
-//! Rendering a cut (CUTS.md §9) from the CUT page: the standalone
+//! Rendering a cut from the CUT page: the standalone
 //! `makepad-edit-render export`, launched hidden with `--parent-pipe`, reads
 //! a render job (`makepad_story_edit_render::job`): the cut and every file
 //! it reads, named where they already lie (a folder cut's own files, the

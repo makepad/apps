@@ -1,5 +1,5 @@
 //! Tools as the agent sees them: the host's tools (Stage's control API,
-//! CUTS.md §10.4: edit, motion, assets and generation, app runs, audio,
+//! by family: edit, motion, assets and generation, app runs, audio,
 //! feedback) plus three the agent keeps for itself — `storyboard` (the
 //! plan the panel shows), `critique` (what the model saw and will change)
 //! and `finish` (refused until the work is clean).

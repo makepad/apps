@@ -1,4 +1,4 @@
-// mod.cut: the cut vocabulary (CUTS.md §3). The node prototypes are the
+// mod.cut: the cut vocabulary. The node prototypes are the
 // registered providers in mod.flow.
 mod.cut = {}
 mod.cut.Clip = mod.flow.Clip
@@ -40,7 +40,7 @@ mod.cut.keys = fn() {
     for i in 0..args.vec_len() { points.push(args[i]) }
     points
 }
-/** Musical and spoken time (§10.3), counting from 0; offsets in seconds. */
+/** Musical and spoken time, counting from 0; offsets in seconds. */
 mod.cut.beat = fn(n, offset = 0.0) { {time: @beat n: n offset: offset} }
 mod.cut.bar = fn(n, beat = 0.0, offset = 0.0) { {time: @bar n: n beat: beat offset: offset} }
 mod.cut.downbeat = fn(n, offset = 0.0) { {time: @downbeat n: n offset: offset} }

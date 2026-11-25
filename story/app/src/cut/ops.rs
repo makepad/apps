@@ -1,4 +1,4 @@
-//! The timeline's edits as graph edits (CUTS.md §4): each takes the cut's
+//! The timeline's edits as graph edits: each takes the cut's
 //! source and returns its next source, written through the patchers in
 //! `patch.rs`, and the loaded document that proves it. Pure; evaluates
 //! Splash, so it runs on the cut worker.
@@ -63,11 +63,11 @@ pub enum CutOp {
     Label(String),
     /// A header value of the cut: `output`, `duration`, `bpm`.
     Header { key: String, value: Value },
-    /// A voiceover with one line at `start` (CUTS.md §8.2).
+    /// A voiceover with one line at `start`.
     AddVoiceOver { start: f64, voice: String },
     /// A voiceover's lines, as a whole.
     SetLines { node: String, lines: Vec<VoiceLine> },
-    /// Captions of a voiceover, on top of the picture (§8.3).
+    /// Captions of a voiceover, on top of the picture.
     AddSubtitles { voice: String },
     /// A text title at `start` on the first free video track.
     AddTitle { start: f64, text: String },
@@ -200,7 +200,7 @@ pub fn apply(patcher: &Patcher, source: &str, op: &CutOp) -> Result<(String, Cut
     let written = match op {
         CutOp::Add { media, start, track } => add(patcher, source, &doc, media, *start, *track)?,
         CutOp::Move { node, start, track } if doc.graphic(node).is_some() => {
-            // A motion graphic (§10.2) lives in `doc.graphics`.
+            // A motion graphic lives in `doc.graphics`.
             let length = doc.graphic(node).and_then(|graphic| graphic.span).map_or(3.0, |span| span.length);
             let start = start.max(0.0);
             let source = extend(patcher, source, &doc, start + length)?;
@@ -311,7 +311,7 @@ pub fn timed_block(doc: &CutDoc, id: &str) -> Option<CutNode> {
         .or_else(|| doc.graphic(id).and_then(graphic_block))
 }
 
-/// A Graphic (§10.2) as the video block it is on the timeline: a Motion
+/// A Graphic as the video block it is on the timeline: a Motion
 /// document drawn over its span, like a title (which lowers to one), so
 /// everything that places, joins and extends blocks takes it the same way,
 /// with a title's unlimited handles. `None` without a span.
@@ -350,7 +350,7 @@ fn block_span(doc: &CutDoc, id: &str) -> Result<Span, String> {
     block(doc, id)?.span.ok_or_else(|| format!("`{id}` has no span"))
 }
 
-/// After every op (CUTS.md §4 invariants): an effect on a clip has the
+/// After every op (the cut model's invariants): an effect on a clip has the
 /// clip's span and track, a transition lies inside the overlap of the two
 /// clips it joins, and one whose clips no longer meet is gone. One op, so
 /// one undo step.
@@ -633,7 +633,7 @@ fn transition(patcher: &Patcher, source: &str, doc: &CutDoc, a: &str, b: &str, e
 pub fn chain_base(doc: &CutDoc, id: &str) -> String {
     let mut current = id.to_string();
     for _ in 0..=doc.nodes.len() + doc.generates.len() {
-        // A Generate (§10.5) wraps its input like an effect.
+        // A Generate wraps its input like an effect.
         if let Some(input) = doc.generate(&current).and_then(|gen| gen.input.as_ref()) {
             current = input.node.clone();
             continue;
@@ -1002,7 +1002,7 @@ fn add_subtitles(patcher: &Patcher, source: &str, doc: &CutDoc, voice: &str) -> 
         id: id.clone(),
         type_name: "Subtitles".into(),
         at: (600.0, 600.0),
-        // Film subtitles by default (CUTS.md §8.3): whole lines, no
+        // Film subtitles by default: whole lines, no
         // word-by-word highlight.
         params: vec![("style".into(), Value::id("movie")), ("max_words".into(), Value::num(8.0))],
         wires: vec![("source".into(), voice.to_string(), "audio".into())],
@@ -1072,7 +1072,7 @@ mod tests {
         apply(patcher, source, &op).unwrap_or_else(|error| panic!("{op:?}: {error}\n{source}"))
     }
 
-    /// G1's Generate over a clip wraps it like an effect (§10.5): it
+    /// G1's Generate over a clip wraps it like an effect: it
     /// follows the clip, and goes with it.
     #[test]
     fn a_generate_over_a_clip_follows_it_and_goes_with_it() {

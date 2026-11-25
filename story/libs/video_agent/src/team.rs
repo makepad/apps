@@ -1,4 +1,4 @@
-//! A director and parallel scene authors (CUTS.md §10.6): the way a long,
+//! A director and parallel scene authors: the way a long,
 //! chaptered video (a 2–3 minute music video with a recurring character)
 //! is made by one model directing several.
 //!

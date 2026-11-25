@@ -1,4 +1,4 @@
-//! Stage's edit model (CUTS.md §3, §7.2, §8): the `mod.cut` node set,
+//! Stage's edit model: the `mod.cut` node set,
 //! loading a cut's Splash into a typed document, evaluating it as a pure
 //! function of time into render, audio and caption plans, its
 //! dependencies, the automatic reframing camera, and the audio curves of
@@ -24,7 +24,7 @@ mod still;
 /// for the source-preserving writers.
 pub mod source;
 pub mod subtitle;
-/// Musical and spoken time in cuts (§10.3; lane M1).
+/// Musical and spoken time in cuts (lane M1).
 pub mod timing;
 
 pub use eval::*;

@@ -1,4 +1,4 @@
-# App runs (CUTS.md §6, §7.1): a typed Splash script that launches a
+# App runs: a typed Splash script that launches a
 # registry app hidden on the virtual clock, drives it through the remote
 # protocol, records it in process at an exact pixel size, and publishes the
 # MP4 and its run.json (marks, per-call frames, the focus track) as the

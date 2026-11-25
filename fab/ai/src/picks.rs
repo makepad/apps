@@ -519,6 +519,15 @@ fn tol_of(pixel: Option<(f64, f64)>, depth: f64, scale: f64) -> f64 {
 }
 
 impl Session {
+    /// The committed solid the tool's picks were resolved on.
+    pub(crate) fn build_on(&self, picks: &[&Pick]) -> Result<(&fab_model::program::Instance, usize), String> {
+        let first = picks.first().ok_or("no picks to build on")?;
+        if let Some(other) = picks.iter().find(|p| p.on != first.on) {
+            return Err(format!("the picks are on different steps: `{}` and `{}`", first.on, other.on));
+        }
+        self.compiled.as_ref().ok_or("nothing is built yet")?.part(&first.on).ok_or_else(|| format!("no solid '{}'", first.on))
+    }
+
     /// Solid `name`'s facts for a description.
     pub(crate) fn facts(&mut self, name: &str) -> Result<Facts, String> {
         let located = self.locate(name)?;

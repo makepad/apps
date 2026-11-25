@@ -46,17 +46,17 @@ impl Session {
     /// pointed at (no point: the face's own), `depth` deep (none: through).
     pub fn hole_plan(&mut self, ids: &[String], depth: Option<f64>) -> Result<Plan, String> {
         let picks = self.chosen_picks(ids)?;
-        let p = picks.iter().rev().find(|p| p.kind == Kind::Face).ok_or(NOTHING)?.clone();
+        let faces: Vec<_> = picks.iter().filter(|p| p.kind == Kind::Face).collect();
+        let p = *faces.last().ok_or(NOTHING)?;
         let Some(Named::Face(name)) = &p.named else { return Err(NOTHING.into()) };
-        let b = self.exact_body(&p.object)?.ok_or_else(|| format!("`{}` is not an exact part: a hole from a pick drills an exact part's face", p.object))?;
-        let c = self.compiled.clone().ok_or("nothing is built yet")?;
-        let (inst, emitted) = c.object(&p.object).ok_or_else(|| format!("no object '{}'", p.object))?;
+        let b = self.exact_body(&p.on)?.ok_or_else(|| format!("`{}` is not an exact part: a hole from a pick drills an exact part's face", p.on))?;
+        let (inst, k) = self.build_on(&faces)?;
         // (by its copy's own name, where the body holds the part twice)
         let mut copies = Own::new(&inst.script.program, b);
         let (face, name) = copies.face(name, p.at.map(|(q, _)| q))?;
         let face = copies.body.faces.iter().find(|f| f.id == face).expect("copies.face found it");
         let normal = face.normal.and_then(unit).ok_or_else(|| format!("a hole starts on a flat face: `{name}` is curved"))?;
-        let solid = &inst.script.program.solids[emitted.solid];
+        let solid = &inst.script.program.solids[k];
         if !solid.named || solid.call.is_some() {
             return Err(format!("`{}` has no `let` of its own at the top level: name its body to drill it", solid.id));
         }

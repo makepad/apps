@@ -43,7 +43,7 @@ pub struct Plan {
     pub min: f64,
     pub max: f64,
     pub step: f64,
-    /// The handle's spot and the way it drags out of the material, in `object`'s model frame.
+    /// The handle's spot and the way it drags out of the material, in the picked solid's model frame.
     pub at: [f64; 3],
     pub dir: [f64; 3],
     /// The picks it acts on.
@@ -191,22 +191,22 @@ impl Session {
         }
     }
 
-    /// Exact edges and chains of one part: a fillet (or chamfer) statement after its body.
+    /// Exact edges and chains on one step: a fillet (or chamfer) statement after it.
     fn round_exact(&mut self, edges: &[&Pick], chamfer: bool) -> Result<Plan, String> {
         let object = edges[0].object.clone();
         if edges.iter().any(|p| p.object != object) {
             return Err("the picked edges are on different parts: round one part's edges at a time".into());
         }
-        let c = self.compiled.clone().ok_or("nothing is built yet")?;
-        let (inst, emitted) = c.object(&object).ok_or_else(|| format!("no object '{object}'"))?;
+        let body = self.exact_body(&edges[0].on)?;
+        let (inst, k) = self.build_on(edges)?;
         let program = &inst.script.program;
-        let solid = &program.solids[emitted.solid];
+        let solid = &program.solids[k];
         if !solid.named || solid.call.is_some() {
             return Err(format!("`{}` has no `let` of its own at the top level: name its body to round its edges", solid.id));
         }
         // (each edge by its faces' copies' own names, where the body holds the part twice: by a
         // name the copies share it would round every copy's)
-        let mut own = self.exact_body(&object)?.map(|b| crate::hoist::Own::new(program, b));
+        let mut own = body.clone().map(|b| crate::hoist::Own::new(program, b));
         let selectors: Vec<String> = edges
             .iter()
             .map(|p| {
@@ -228,7 +228,7 @@ impl Session {
         // the material between its two faces' normals where they are flat
         let (mut at, normal) = last.at.unwrap_or(([0.0; 3], [0.0, 1.0, 0.0]));
         let pointed = last.at.is_some();
-        let dir = self.exact_body(&object).ok().flatten().and_then(|b| {
+        let dir = body.and_then(|b| {
             let crate::picks::Named::Edge(pair) = last.named.as_ref()? else { return None };
             let near = |e: &&makepad_csg_graph::BrepEntity| e.points.iter().map(|q| (0..3).map(|k| (q[k] - at[k]).powi(2)).sum::<f64>()).fold(f64::MAX, f64::min);
             let edge = inspect::edges_between(&b, &pair[0], &pair[1]).into_iter().min_by(|x, y| near(x).total_cmp(&near(y)))?;
@@ -263,7 +263,7 @@ impl Session {
     fn round_field(&mut self, p: &Pick) -> Result<Plan, String> {
         let c = self.compiled.clone().ok_or("nothing is built yet")?;
         let params = self.params()?;
-        let (at, normal) = self.handle_spot(p, &c);
+        let (at, normal) = self.handle_spot(p);
         let plan = |template: Template, then: Option<Template>, value: f64, says: String| Plan {
             object: p.object.clone(),
             label: "Round".into(),
@@ -348,7 +348,7 @@ impl Session {
     /// (the AI's), on the part's surface by the crease (the nearest points of its two solids'
     /// surfaces, taken in turn, meet on it) or by the edit's corner. A few surface queries, once
     /// per plan.
-    fn handle_spot(&mut self, p: &Pick, c: &fab_model::program::Compiled) -> ([f64; 3], [f64; 3]) {
+    fn handle_spot(&mut self, p: &Pick) -> ([f64; 3], [f64; 3]) {
         if let Some(at) = p.at {
             return at;
         }
@@ -369,8 +369,8 @@ impl Session {
                 }
             }
         }
-        let own = c.object(&p.object).map(|(inst, emitted)| fab_model::program::part_id(&inst.name, &inst.script.program.solids[emitted.solid].id));
-        own.and_then(|name| self.surface_query(&name).ok()).and_then(|s| s.nearest_model(q)).unwrap_or((q, [0.0, 1.0, 0.0]))
+        let on = self.build_on(&[p]).ok().map(|(inst, k)| fab_model::program::part_id(&inst.name, &inst.script.program.solids[k].id));
+        on.and_then(|id| self.surface_query(&id).ok()).and_then(|s| s.nearest_model(q)).unwrap_or((q, [0.0, 1.0, 0.0]))
     }
 
     /// The plate with a command's batch made (a round at a dragged value), evaluated, not

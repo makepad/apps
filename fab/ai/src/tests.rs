@@ -1082,6 +1082,42 @@ fn tool_ok(s: &mut Session, tool: &str, fields: &[(&str, &str)]) -> Reply {
     r
 }
 
+/// Commit the tool on the selected step, drag its new value through fab.apply, then
+/// undo each edit. `statement` is the expected inserted line, with "$" at the value.
+fn check_step_tool(s: &mut Session, op: round::Op, step: &str, old: &str, statement: &str, values: [u32; 2]) {
+    use fab_model::params::Writes;
+    let (tool, field) = match op {
+        round::Op::Round => ("round", "radius"),
+        round::Op::Pull => ("pull", "by"),
+        round::Op::Shell => ("shell", "thickness"),
+        round::Op::Hole => ("hole", "diameter"),
+        round::Op::Chamfer => unreachable!("these cases exercise Round, Pull, Shell and Hole"),
+    };
+    let plan = s.command_plan(&[], op).unwrap_or_else(|e| panic!("{tool} must plan on {step}: {e}"));
+    assert!(matches!(&plan.template.writes, Writes::After { solid, .. } if solid == step), "{tool}'s After must name {step}: {:?}", plan.template.writes);
+    let then = plan.then.expect("the inserted step must have a follow-up value site");
+    let file = &plan.template.file;
+    let before = s.model.source(file).unwrap().to_owned();
+    let binding = format!("let {step} = ");
+    let old_value = before.lines().find_map(|l| l.strip_prefix(&binding)).expect("the picked step must have a let");
+    let new_line = |v| statement.replace('$', &format!("{v}mm"));
+    let first = new_line(values[0]);
+    let commit = s.call(tool, &args(&format!(r#"{{"{field}":{}}}"#, values[0])), None);
+    assert!(commit.ok, "{tool} must build at {step}: {}", commit.text);
+    let inserted = s.model.source(file).unwrap().to_owned();
+    assert!(inserted.contains(&format!("let {old} = {old_value}\n{first}\n")), "{tool} must write its step immediately after the renamed {step}:\n{inserted}");
+    let drag = round::written(&then, &format!("{}mm", values[1]));
+    let h = head(s);
+    tool_ok(s, "apply", &[("request_id", &format!("drag-{tool}")), ("expected", &h), ("script", file), ("edits", &drag)]);
+    assert_eq!(s.model.source(file).unwrap(), inserted.replacen(&first, &new_line(values[1]), 1), "{tool}'s then must change just the new step's {field}");
+    let h = head(s);
+    tool_ok(s, "history", &[("expected", &h), ("action", "undo")]);
+    assert_eq!(s.model.source(file).unwrap(), inserted, "one undo must restore {tool}'s inserted value");
+    let h = head(s);
+    tool_ok(s, "history", &[("expected", &h), ("action", "undo")]);
+    assert_eq!(s.model.source(file).unwrap(), before, "one undo of the {tool} insert must restore the original source byte for byte");
+}
+
 /// The guide fits a tool result in every part, and each part is reachable.
 #[test]
 fn guide_fits_in_tool_results() {
@@ -1572,6 +1608,13 @@ fn a_face_pulled_by_a_step_of_its_own() {
     tool_ok(&mut s, "apply", &[("request_id", "b"), ("expected", &h), ("script", "slab.cad.splash"), ("edits", "let up = m.brep.pull(r, {face: plate.top by: 3mm})\nunobject(r)\nobject(up)")]);
     let b = body(&mut s);
     assert!((b.measure.volume - v1 - 3.0 * a1).abs() < 1e-3 * a1 && area(&b, "plate.top") > 0.0 && area(&b, "bore.wall") > 0.0, "the top out 3 mm with its hole: {} -> {}, top {a1} mm²", v1, b.measure.volume);
+    let r = s.call("select", &args(r#"{"set":{"solid":"slab/up","on":"r_chamfer","select":"plate.bottom"}}"#), None);
+    assert!(r.ok, "the box's bottom must resolve on the earlier chamfer: {}", r.text);
+    let plan = s.call("pull", &args("{}"), None);
+    assert!(plan.ok && plan.text.contains("set(plate.size.1, 10mm + <by>)"), "a value-driven pull at the chamfer must change the upstream box: {}", plan.text);
+    let r = s.call("select", &args(r#"{"set":{"solid":"slab/up","on":"r_chamfer","select":"r_chamfer.face(m.edge(plate.top, plate.front))"}}"#), None);
+    assert!(r.ok, "the chamfer's bevel must resolve before the later pulls: {}", r.text);
+    check_step_tool(&mut s, round::Op::Pull, "r_chamfer", "r_chamfer2", "let r_chamfer = m.brep.pull(r_chamfer2, {face: r_chamfer2.face(m.edge(plate.top, plate.front)) by: $})", [1, 2]);
     // The boss's top pulled 20 mm in: through the boss and the plate, a square hole.
     let (v2, a2) = (b.measure.volume, area(&b, "boss.top"));
     let h = head(&s);
@@ -1597,6 +1640,17 @@ fn holes_and_shells_from_picks() {
     let body = |s: &mut Session, object: &str| s.exact_body(object).unwrap().unwrap();
     let src = |s: &Session| s.model.source("cut.cad.splash").unwrap().to_string();
     let pi = std::f64::consts::PI;
+    let r = s.call("select", &args(r#"{"set":[{"solid":"cut/legs","on":"leg1","select":"leg1.top"},{"solid":"cut/legs","select":"leg2.top"}]}"#), None);
+    assert!(r.ok, "both leg tops must resolve in their selected bodies: {}", r.text);
+    let mixed = s.call("shell", &args("{}"), None);
+    assert!(!mixed.ok && mixed.text.contains("the picks are on different steps: `cut/leg1` and `cut/legs`"), "shell must name both steps of mixed picks: {}", mixed.text);
+    let pick = args(r#"{"set":{"solid":"cut/legs","on":"leg1","select":"leg1.top","at":[-19,5,0]}}"#);
+    let r = s.call("select", &pick, None);
+    assert!(r.ok, "the hole's spot must resolve on the placed leg before the union: {}", r.text);
+    check_step_tool(&mut s, round::Op::Hole, "leg1", "leg1_box", "let leg1 = m.brep.hole(leg1_box, {on: leg1_box.top at: [1mm, 5mm, 0mm] diameter: $})", [2, 3]);
+    let r = s.call("select", &pick, None);
+    assert!(r.ok, "the top to leave open must resolve on the leg before the union: {}", r.text);
+    check_step_tool(&mut s, round::Op::Shell, "leg1", "leg1_box", "let leg1 = m.brep.shell(leg1_box, $, {open: leg1_box.top})", [1, 2]);
     // A hole where c's top was pointed at (plate frame x 65), written in c's own frame: 4 mm
     // across, through.
     let r = s.call("select", &args(r#"{"set":[{"solid":"cut/c","select":"c.top","at":[65,10,0]}]}"#), None);
@@ -1922,6 +1976,9 @@ fn a_filleted_bracket_through_the_tools() {
     assert!(mass.contains("grams:") && mass.contains("centre_of_mass") && mass.contains("principal") && mass.contains("Fab's defaults"), "{mass}");
     assert!(mass.contains("check: @pass") && mass.contains("stands: true") && mass.contains("tip_angle") && mass.contains("outline"), "an L on its long foot stands: {mass}");
     // Round the outer bend by the two faces it joins, as read: the names hold through the bolts' cut.
+    let r = s.call("select", &args(r#"{"set":{"solid":"bracket/bracket","on":"corner","select":"m.edge(body.side(0), body.side(5))"}}"#), None);
+    assert!(r.ok, "the outer bend must resolve on the fillet before the bolt cut: {}", r.text);
+    check_step_tool(&mut s, round::Op::Round, "corner", "corner_fillet", "let corner = m.brep.fillet(corner_fillet, $, {edges: m.edge(body.side(0), body.side(5))})", [2, 3]);
     let h = head(&s);
     tool_ok(&mut s, "apply", &[("request_id", "n"), ("expected", &h), ("edits", "let outer = m.brep.fillet(bracket, 2mm, {edges: m.edge(body.side(0), body.side(5))})\nunobject(bracket)\nobject(outer)")]);
     let exact = tool_ok(&mut s, "exact", &[("object", "bracket/outer")]);

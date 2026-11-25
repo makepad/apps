@@ -501,7 +501,7 @@ mod tests {
         let original = fs::read_to_string(&layout).unwrap();
         fs::write(&house, r#"profile("Pilot", { format: "JLCPCB 2-layer" layers: [2]
             track: 0.15mm clearance: 0.15mm drill: 0.3mm annular: 0.13mm via_in_pad: false
-            board_min: [5mm 5mm] board_max: [400mm 500mm] thickness: [1.6mm] thickness_tol: 5% })"#).unwrap();
+            board_min: [5mm 5mm] board_max: [400mm 500mm] thickness: [1.6mm] thickness_tol_percent: 5 })"#).unwrap();
         fs::write(&layout, format!("{original}\nfactory(\"Pilot\")\n")).unwrap();
         let pilot = scratch.join("pilot");
         let (code, stdout, stderr) = command(project, &["--export", pilot.to_str().unwrap(), "--json"]);

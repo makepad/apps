@@ -245,7 +245,7 @@ fn project_factory_follows_text_history_and_exports_ledctl() {
 
     let profile = r#"profile("Pilot", {
         format: "JLCPCB 2-layer" layers: [2] track: 0.4mm clearance: 0.3mm drill: 0.3mm annular: 0.13mm
-        via_in_pad: false board_min: [5mm 5mm] board_max: [400mm 500mm] thickness: [1.6mm] thickness_tol: 5%
+        via_in_pad: false board_min: [5mm 5mm] board_max: [400mm 500mm] thickness: [1.6mm] thickness_tol_percent: 5
     })"#;
     let mut sources = fab_elec_fixtures::docs("ledctl").unwrap();
     let doc = sources.add("pilot.export.splash", profile).unwrap();

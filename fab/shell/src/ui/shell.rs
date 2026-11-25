@@ -1005,6 +1005,17 @@ impl FabShell {
         pane.set_lit_net(cx, net);
     }
 
+    /// Another view selected a group of parts (the schematic's box or its shift-clicks): the board
+    /// pane selects the same parts, so its Place and arrange tools take them. O(selected).
+    fn answer_board_group(&mut self, cx: &mut Cx, selected: &[fab_elec_core::Sel]) {
+        let dock = self.view.dock(cx, ids!(main.dock));
+        let tab = Editor::Board.tab();
+        let body = dock.borrow_mut().and_then(|mut dock| dock.items().get(&tab).map(|(_, body)| body.clone()));
+        let Some(body) = body else { return };
+        let Some(mut pane) = body.borrow_mut::<fab_elec_view::board::BoardPane>() else { return };
+        pane.set_selection(cx, selected);
+    }
+
     /// A view cleared the selection: the board pane clears its own and its lit net.
     fn answer_board_unfocus(&mut self, cx: &mut Cx) {
         let dock = self.view.dock(cx, ids!(main.dock));
@@ -2222,6 +2233,9 @@ impl Widget for FabShell {
                         self.scope_follows(cx, None);
                     }
                     _ => {}
+                }
+                if let Some(group) = a.as_widget_action().and_then(|w| w.action.downcast_ref::<fab_elec_view::ViewState>()) {
+                    self.answer_board_group(cx, &group.selected);
                 }
             }
         }

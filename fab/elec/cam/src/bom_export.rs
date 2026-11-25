@@ -341,6 +341,7 @@ impl BomItem {
             "${QUANTITY}" => "1".into(), "${ITEM_NUMBER}" => String::new(),
             "${DNP}" => flag(self.attributes.dnp),
             crate::tables::LCSC_PART => crate::tables::lcsc_number(&self.fields).into(),
+            crate::tables::SUPPLIER_KEY => self.fields.get("supplier").map(|s| s.trim().to_ascii_lowercase()).unwrap_or_default(),
             "${EXCLUDE_FROM_BOM}" => flag(self.attributes.exclude_from_bom),
             "${EXCLUDE_FROM_BOARD}" => flag(self.attributes.exclude_from_board),
             "${EXCLUDE_FROM_SIM}" => flag(self.attributes.exclude_from_sim),

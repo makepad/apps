@@ -7072,6 +7072,20 @@ test_t1()
         assert_eq!(conflicts, 0, "{name}: no part stands in a case keepout");
         assert!(metrics.no_room.is_empty(), "{name}: every part placed: {:?}", metrics.no_room);
 
+        // One press of Route on the kept board, with the person's default effort.
+        if name == "tonebox" {
+            mail.push(Cmd::Invoke { tool: "elec.route".into(), args: vec![], by: By::Person, preview: false, ticket: Ticket(2) });
+            let route = settle(&mut engine, &mail);
+            let [RouteStart { job: fab_elec_host::Job::Route(job), base, .. }] = route.routes.as_slice() else {
+                panic!("the placed tonebox starts a whole-board route")
+            };
+            // An empty list of preview steps checks just the final offer.
+            let offers = fab_elec_route::replay(base.clone(), job, Vec::new());
+            let [routed] = offers.as_slice() else { panic!("one final offer from Route") };
+            assert!(routed.verified, "the tonebox route must be safe to keep");
+            assert!(routed.open.is_empty(), "one Route press must finish tonebox: {:?}", routed.open);
+        }
+
         // Unchanged board inputs answer at once, against the newer design and with its stamp.
         let mut same = (**engine.design()).clone();
         same.generation += 1;

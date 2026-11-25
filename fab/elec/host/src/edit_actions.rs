@@ -129,8 +129,8 @@ route: {..}
             help: "interactive: straight copper at 45 degrees, as the board's router lays it; organic: smooth curved copper with teardrops.",
         },
         FieldDef {
-            name: "effort", kind: FieldKind::Int { min: 0, max: 1_000 }, required: false, default: "4",
-            help: "How hard the router tries: candidate paths per open net and via-reduction passes. More is slower and leaves fewer nets open.",
+            name: "effort", kind: FieldKind::Choice(&["full", "fast"]), required: false, default: "full",
+            help: "full: the router rips up and reroutes until a whole pass leaves no fewer nets open; fast: one pass, no rip-up, in seconds, naming each net it leaves open and what blocks it (for checking a placement).",
         },
         FieldDef {
             name: "reroute", kind: FieldKind::Bool, required: false, default: "false",

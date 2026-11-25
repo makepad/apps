@@ -346,7 +346,7 @@ fn a_base_without_a_delta_updates_like_a_fresh_unit() {
         method: Method::Interactive,
         engine: Engine::Grid,
         style: None,
-        effort: Effort(1),
+        effort: Effort::Full,
         layers: None,
         reroute: false,
     };
@@ -421,7 +421,7 @@ fn bases_cost_nothing_on_the_worker_and_jobs_build_their_basis() {
         method: Method::Interactive,
         engine: Engine::Grid,
         style: None,
-        effort: Effort(1),
+        effort: Effort::Full,
         layers: None,
         reroute: false,
     };

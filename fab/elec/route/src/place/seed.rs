@@ -18,6 +18,15 @@
 //! display that fills half the board, placed last) goes first on a second pass; the pass that
 //! leaves the fewest parts without room wins.
 //!
+//! Intents over room: a `near` end takes the nearest spot within the intent's max once its other
+//! end stands (spaced if one is, else packed), and only where none is, the nearest at all.
+//!
+//! Spacing: with `SeedOpts::halos` each part keeps its halo clear round its courtyard (two
+//! neighbours' halos add up), and takes the nearest legal spot where none has room for them. A
+//! decoupling capacitor keeps no halo and minds none, and it is part of its IC's body: it keeps
+//! the offset from its IC that the packed placement gave it, the IC goes only where its capacitors
+//! fit, and others keep the IC's halo clear of the whole body.
+//!
 //! Cost: O(n^2) to pick the order for n parts, plus four nearest searches per part. Each net keeps
 //! the box of its standing pins, so a part's wirelength and pull cost O(its nets).
 
@@ -28,18 +37,22 @@ use fab_elec_board::placement::{body_at, pads_box};
 use fab_elec_board::{Board, Placed};
 use fab_elec_circuit::{Circuit, Edge, Intent, Target};
 use fab_elec_parts::{Body3d, BodyPortKind};
-use fab_elec_core::{Angle, BBox, CompId, Nm, PadIx, Side, P};
+use fab_elec_core::{Angle, BBox, CompId, ItemId, Nm, PadIx, Side, P};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SeedOpts {
     /// The lattice the nearest-spot search falls back to.
     pub grid: Nm,
+    /// Room a part keeps clear round its courtyard for the tracks that pass it, by board item
+    /// (`Free::with_halo`); empty packs parts as tight as legal. A decoupling capacitor keeps none
+    /// of its own and counts as part of its IC: others keep the IC's halo clear of it too.
+    pub halos: BTreeMap<ItemId, Nm>,
 }
 
 impl Default for SeedOpts {
     fn default() -> Self {
-        Self { grid: 50_000 }
+        Self { grid: 50_000, halos: BTreeMap::new() }
     }
 }
 
@@ -79,12 +92,26 @@ pub fn seed(board: &Board, circuit: &Circuit, problem: &PlaceProblem, poses: &mu
         Some((comp, (edge, rot)))
     }).collect();
     let intents = Intents { stays, sides, edges };
+    // With spacing on, a decoupling capacitor is part of its IC's body: it keeps the offset from
+    // its IC that the packed placement gave it, and the IC goes only where its capacitors fit.
+    let mut bodies = Bodies::new();
+    if !opts.halos.is_empty() {
+        let mut packed = poses.to_vec();
+        seed(board, circuit, problem, &mut packed, &SeedOpts { halos: BTreeMap::new(), ..opts.clone() });
+        let index = |c: CompId| problem.movables.iter().position(|m| m.comp == c);
+        for &(cap, ic) in &found.decoupling {
+            let (Some(c), Some(i)) = (index(cap), index(ic)) else { continue };
+            let (pc, pi) = (packed[c], packed[i]);
+            if pc.side != pi.side || intents.stays.contains(&ic) { continue }
+            bodies.entry(i).or_default().push((c, pc.at.sub(pi.at).rotated(pi.rot.neg()), pc.rot.sub(pi.rot)));
+        }
+    }
     // A part that found no room goes first on the next pass, while that leaves fewer without room.
     let mut first = Vec::new();
     let mut best: Option<(SeedReport, Vec<Pose>)> = None;
     loop {
         let mut trial = poses.to_vec();
-        let report = pass(board, problem, &found, &intents, &first, &mut trial, opts);
+        let report = pass(board, problem, &found, &intents, &bodies, &first, &mut trial, opts);
         let new: Vec<usize> = report.unplaced.iter().copied().filter(|u| !first.contains(u)).collect();
         let done = report.unplaced.is_empty() || new.is_empty();
         if best.as_ref().is_none_or(|(b, _)| report.unplaced.len() < b.unplaced.len()) {
@@ -97,6 +124,10 @@ pub fn seed(board: &Board, circuit: &Circuit, problem: &PlaceProblem, poses: &mu
     poses.copy_from_slice(&trial);
     report
 }
+
+/// Each IC movable's decoupling capacitors that go on with it, as (movable, offset from the IC's
+/// anchor at rotation zero, rotation relative to the IC's).
+type Bodies = BTreeMap<usize, Vec<(usize, P, Angle)>>;
 
 /// What the circuit says of where its parts go.
 struct Intents {
@@ -156,12 +187,24 @@ pub(crate) fn edge_rotation(part: &Placed, body: Option<&Body3d>, side: Side, ed
 }
 
 /// One constructive pass: the parts of `first` in that order, then the rest by pull.
-fn pass(board: &Board, problem: &PlaceProblem, found: &Clusters, intents: &Intents, first: &[usize], poses: &mut [Pose], opts: &SeedOpts) -> SeedReport {
+#[allow(clippy::too_many_arguments)]
+fn pass(board: &Board, problem: &PlaceProblem, found: &Clusters, intents: &Intents, bodies: &Bodies, first: &[usize], poses: &mut [Pose], opts: &SeedOpts) -> SeedReport {
     let n = poses.len();
     let anchor: Vec<bool> = problem.movables.iter().map(|m| intents.stays.contains(&m.comp)).collect();
     // Anchors stand where `poses` has them (on their intent's side), not where the board does.
     let moving: BTreeSet<_> = problem.movables.iter().map(|m| m.item).collect();
     let mut free = Free::new(board, &moving, BTreeSet::new());
+    let decap: BTreeSet<CompId> = found.decoupling.iter().map(|&(cap, _)| cap).collect();
+    if !opts.halos.is_empty() {
+        let of_ic: BTreeMap<ItemId, ItemId> = found.decoupling.iter()
+            .filter_map(|&(cap, ic)| Some((board.placed_of(cap)?.id, board.placed_of(ic)?.id))).collect();
+        let halos = opts.halos.clone();
+        let body = of_ic.clone();
+        free = free.with_halo(
+            move |p: &Placed| halos.get(of_ic.get(&p.id).unwrap_or(&p.id)).copied().unwrap_or(0),
+            move |p: &Placed| body.get(&p.id).copied().unwrap_or(p.id),
+        );
+    }
     for (m, mv) in problem.movables.iter().enumerate().filter(|&(m, _)| anchor[m]) {
         poses[m].side = intents.sides.get(&mv.comp).copied().unwrap_or(poses[m].side);
         free.put(mv.item, poses[m]);
@@ -220,10 +263,13 @@ fn pass(board: &Board, problem: &PlaceProblem, found: &Clusters, intents: &Inten
         let best = |pick: &mut dyn Iterator<Item = usize>| pick
             .map(|m| (pull(m), pads(m), std::cmp::Reverse(problem.movables[m].comp), m))
             .max().map(|t| t.3);
-        let open = |m: &usize| !placed[*m] && !report.unplaced.contains(m);
+        // A capacitor of an IC's body waits for its IC (it goes on with it, or after it when it
+        // does not fit there).
+        let held = |m: usize| bodies.iter().any(|(&i, members)| !placed[i] && !report.unplaced.contains(&i) && members.iter().any(|&(c, ..)| c == m));
+        let open = |m: &usize| !placed[*m] && !report.unplaced.contains(m) && !held(*m);
         // A part whose pull stands (a decoupling capacitor once its IC does) goes next, before
         // anything else takes the room by its pin.
-        let tied = |m: &usize| found.pulls[*m].iter().any(|(p, _)| match *p {
+        let tied = |m: &usize| found.pulls[*m].iter().any(|(p, ..)| match *p {
             Pull::Pad(PinRef::Fixed(_)) => true,
             Pull::Pad(PinRef::Mov(j, _)) | Pull::Part(j) => placed[j],
         });
@@ -235,12 +281,35 @@ fn pass(board: &Board, problem: &PlaceProblem, found: &Clusters, intents: &Inten
         current = Some(found.of[m]);
 
         let (want, own) = want(problem, &found.pulls[m], &incident[m], &standing, &placed, poses, &found.of, m, middle);
+        // The `near` intents whose other end stands: each spot is judged against their max.
+        let nears: Vec<(Pull, Option<PadIx>, Nm)> = found.pulls[m].iter().filter_map(|&(to, own, max)| {
+            let stands = match to { Pull::Pad(PinRef::Fixed(_)) => true, Pull::Pad(PinRef::Mov(j, _)) | Pull::Part(j) => placed[j] };
+            Some((to, own, max?)).filter(|_| stands)
+        }).collect();
         let side = intents.sides.get(&problem.movables[m].comp).copied().unwrap_or(poses[m].side);
         let mut choice: Option<((i64, i128, usize), Pose)> = None;
         for (r, rot) in [Angle::ZERO, Angle::QUARTER, Angle::HALF, Angle::deg(270.0)].into_iter().enumerate() {
             // A pull on one of the part's pads wants that pad, not the anchor, at the point.
             let want = own.map_or(want, |pad| want.sub(problem.movables[m].pad_at(pad, Pose { at: P::ZERO, rot, side })));
-            let Some(at) = free.nearest(problem.movables[m].item, Pose { at: want, rot, side }, opts.grid) else { continue };
+            let (item, wanted) = (problem.movables[m].item, Pose { at: want, rot, side });
+            let within = |at: P| nears.iter().all(|&(to, own, max)| near_gap(board, problem, poses, m, own, Pose { at, rot, side }, to) <= max);
+            // The members of its body at the IC's anchor `at`.
+            let members = |at: P| bodies.get(&m).into_iter().flatten().filter(|&&(c, ..)| !placed[c])
+                .map(move |&(c, rel, drot)| (c, Pose { at: at.add(rel.rotated(rot)), rot: rot.add(drot), side }));
+            // A decoupling capacitor sits by its pin whatever the spacing. A `near` end takes the
+            // nearest spot within the intent's max, spaced if one is, else packed; an IC with a
+            // body, the nearest where its capacitors fit too. Only where no spot is, the nearest
+            // after all (the intent then shows as broken; spacing never leaves a part out).
+            let at = if decap.contains(&problem.movables[m].comp) {
+                (!nears.is_empty()).then(|| free.nearest_with(item, wanted, opts.grid, &within)).flatten()
+                    .or_else(|| free.nearest(item, wanted, opts.grid))
+            } else if bodies.contains_key(&m) || !nears.is_empty() {
+                let fit = |at: P| within(at) && members(at).all(|(c, pose)| free.fits(problem.movables[c].item, pose));
+                free.nearest_spaced_with(item, wanted, opts.grid, &fit).or_else(|| free.nearest_spaced(item, wanted, opts.grid))
+            } else {
+                free.nearest_spaced(item, wanted, opts.grid)
+            };
+            let Some(at) = at else { continue };
             let pose = Pose { at, rot, side };
             let length: i64 = incident[m].iter().map(|(i, own)| {
                 let mine = BBox::of_points(own.iter().map(|&pad| problem.movables[m].pad_at(pad, pose)));
@@ -255,6 +324,15 @@ fn pass(board: &Board, problem: &PlaceProblem, found: &Clusters, intents: &Inten
             Some((_, pose)) => {
                 placed[m] = true;
                 stand(problem, &incident[m], &mut standing, &mut free, poses, m, pose);
+                // Its body's capacitors go on with it where they fit.
+                let members: Vec<(usize, P, Angle)> = bodies.get(&m).into_iter().flatten().copied().filter(|&(c, ..)| !placed[c]).collect();
+                for (c, rel, drot) in members {
+                    let at = Pose { at: pose.at.add(rel.rotated(pose.rot)), rot: pose.rot.add(drot), side: pose.side };
+                    if free.fits(problem.movables[c].item, at) {
+                        placed[c] = true;
+                        stand(problem, &incident[c], &mut standing, &mut free, poses, c, at);
+                    }
+                }
             }
             None => report.unplaced.push(m),
         }
@@ -272,13 +350,31 @@ fn stand(problem: &PlaceProblem, incident: &[(usize, Vec<PadIx>)], standing: &mu
     free.put(problem.movables[m].item, pose);
 }
 
+/// How far apart a `near` intent's ends are with movable `m` at `pose`: from its own pad (its
+/// courtyard's box when the intent names no pin) to the other end's pad or courtyard box.
+fn near_gap(board: &Board, problem: &PlaceProblem, poses: &[Pose], m: usize, own: Option<PadIx>, pose: Pose, to: Pull) -> Nm {
+    let court = |j: usize, pose: Pose| {
+        let b = board.placed_item(problem.movables[j].item).map_or(BBox::EMPTY, |p| body_at(p, pose.at, pose.rot, pose.side, true).bbox());
+        if b.is_empty() { BBox::point(pose.at) } else { b }
+    };
+    let a = own.map_or_else(|| court(m, pose), |pad| BBox::point(problem.movables[m].pad_at(pad, pose)));
+    let b = match to {
+        Pull::Pad(PinRef::Fixed(p)) => BBox::point(p),
+        Pull::Pad(PinRef::Mov(j, pad)) => BBox::point(problem.movables[j].pad_at(pad, poses[j])),
+        Pull::Part(j) => court(j, poses[j]),
+    };
+    let dx = (a.min.x - b.max.x).max(b.min.x - a.max.x).max(0);
+    let dy = (a.min.y - b.max.y).max(b.min.y - a.max.y).max(0);
+    f64::from(dx).hypot(f64::from(dy)).ceil() as Nm
+}
+
 /// The point movable `m` is pulled to by what stands, and its own pad that point is for, if any.
 #[allow(clippy::too_many_arguments)]
 fn want(
-    problem: &PlaceProblem, pulls: &[(Pull, Option<PadIx>)], incident: &[(usize, Vec<PadIx>)], standing: &[BBox], placed: &[bool], poses: &[Pose],
+    problem: &PlaceProblem, pulls: &[(Pull, Option<PadIx>, Option<Nm>)], incident: &[(usize, Vec<PadIx>)], standing: &[BBox], placed: &[bool], poses: &[Pose],
     cluster: &[usize], m: usize, middle: P,
 ) -> (P, Option<PadIx>) {
-    for &(pull, own) in pulls {
+    for &(pull, own, _) in pulls {
         match pull {
             Pull::Pad(PinRef::Fixed(p)) => return (p, own),
             Pull::Pad(PinRef::Mov(j, pad)) if placed[j] => return (problem.movables[j].pad_at(pad, poses[j]), own),

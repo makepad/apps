@@ -3,7 +3,7 @@
 
 use super::Pose;
 use fab_elec_board::placement::{body_at, exact_box, hole_cores, pads_box, PlacementIndex, Region};
-use fab_elec_board::{resolve_rules, Board};
+use fab_elec_board::{resolve_rules, Board, Placed};
 use fab_elec_circuit::Edge;
 use fab_elec_core::{BBox, ItemId, Nm, P};
 use std::collections::BTreeSet;
@@ -14,13 +14,25 @@ pub struct Free<'a> {
     region: Option<Region>,
     /// Parts fixed to an edge: their bodies may overhang the outline.
     edge: BTreeSet<ItemId>,
+    /// Room each part's courtyard box keeps round it in a spaced search, the most any part keeps,
+    /// and the body each part belongs to.
+    halo: Option<(Box<dyn Fn(&Placed) -> Nm + 'a>, Nm, Box<dyn Fn(&Placed) -> ItemId + 'a>)>,
 }
 
 impl<'a> Free<'a> {
     /// Everything but `moving` is an obstacle; each moving part counts once it is `put`.
     pub fn new(board: &'a Board, moving: &BTreeSet<ItemId>, edge: BTreeSet<ItemId>) -> Self {
         let region = Region::new(board, resolve_rules(board, None).edge());
-        Self { board, index: PlacementIndex::without(board, moving), region, edge }
+        Self { board, index: PlacementIndex::without(board, moving), region, edge, halo: None }
+    }
+
+    /// Spaced searches keep `halo(part)` round each part's courtyard box, the halos of two
+    /// neighbours adding up, except between parts of one `body` (an IC and its decoupling
+    /// capacitors).
+    pub fn with_halo(mut self, halo: impl Fn(&Placed) -> Nm + 'a, body: impl Fn(&Placed) -> ItemId + 'a) -> Self {
+        let most = self.board.placed.iter().map(&halo).max().unwrap_or(0);
+        self.halo = Some((Box::new(halo), most, Box::new(body)));
+        self
     }
 
     pub fn fits(&self, id: ItemId, pose: Pose) -> bool {
@@ -47,18 +59,39 @@ impl<'a> Free<'a> {
     /// exact test. Cost: per window, O(k^2 log k) for k obstacles in it, plus one exact test per
     /// candidate tried.
     pub fn nearest(&self, id: ItemId, pose: Pose, grid: Nm) -> Option<P> {
-        self.search(id, pose, grid, None)
+        self.search(id, pose, grid, None, false, None)
+    }
+
+    /// As `nearest`, with every part's halo (`with_halo`) kept clear; where no spot has room for
+    /// them, the nearest legal spot after all, so spacing never leaves a part without a place.
+    pub fn nearest_spaced(&self, id: ItemId, pose: Pose, grid: Nm) -> Option<P> {
+        if self.halo.is_none() { return self.nearest(id, pose, grid) }
+        self.search(id, pose, grid, None, true, None).or_else(|| self.search(id, pose, grid, None, false, None))
+    }
+
+    /// As `nearest`, taking only spots `with` also accepts (within a `near` intent's max, where the
+    /// parts that go with this one fit too); None when no legal spot is accepted.
+    pub fn nearest_with(&self, id: ItemId, pose: Pose, grid: Nm, with: &dyn Fn(P) -> bool) -> Option<P> {
+        self.search(id, pose, grid, None, false, Some(with))
+    }
+
+    /// As `nearest_spaced`, taking only spots `with` also accepts; None when no legal spot is.
+    pub fn nearest_spaced_with(&self, id: ItemId, pose: Pose, grid: Nm, with: &dyn Fn(P) -> bool) -> Option<P> {
+        self.halo.as_ref().and_then(|_| self.search(id, pose, grid, None, true, Some(with)))
+            .or_else(|| self.nearest_with(id, pose, grid, with))
     }
 
     /// The legal spot nearest `pose.at` on `edge` of the outline's box: the part flush against
     /// it (its body's box meets that side, or its pads' box the inset's), sliding along it only.
     /// None when the board has no outline or the edge no room for the part.
     pub fn nearest_on_edge(&self, id: ItemId, pose: Pose, grid: Nm, edge: Edge) -> Option<P> {
-        self.search(id, pose, grid, Some(edge))
+        self.search(id, pose, grid, Some(edge), false, None)
     }
 
-    fn search(&self, id: ItemId, pose: Pose, grid: Nm, line: Option<Edge>) -> Option<P> {
-        if line.is_none() && self.fits(id, pose) { return Some(pose.at) }
+    fn search(&self, id: ItemId, pose: Pose, grid: Nm, line: Option<Edge>, spaced: bool, with: Option<&dyn Fn(P) -> bool>) -> Option<P> {
+        let halo = self.halo.as_ref().filter(|_| spaced);
+        let accept = |at: P| with.is_none_or(|w| w(at));
+        if line.is_none() && halo.is_none() && accept(pose.at) && self.fits(id, pose) { return Some(pose.at) }
         let part = self.board.placed_item(id)?;
         let shape = body_at(part, P::ZERO, pose.rot, pose.side, true);
         let body_exact = exact_box(&shape).is_some();
@@ -93,7 +126,7 @@ impl<'a> Free<'a> {
             Some(Edge::Top) => P::new(pose.at.x, allowed.max.y),
         };
         let (fixed_x, fixed_y) = (matches!(line, Some(Edge::Left | Edge::Right)), matches!(line, Some(Edge::Bottom | Edge::Top)));
-        if line.is_some() && self.fits(id, Pose { at: want, ..pose }) { return Some(want) }
+        if line.is_some() && halo.is_none() && accept(want) && self.fits(id, Pose { at: want, ..pose }) { return Some(want) }
         // Past `reach` the window holds everything: no obstacle or edge is left to find.
         let world = self.region.as_ref().map_or(BBox::EMPTY, Region::outline_box).union(self.index.bounds()).union(BBox::point(want));
         let world = BBox::new(world.min.sub(body.max), world.max.sub(body.min));
@@ -122,6 +155,19 @@ impl<'a> Free<'a> {
             if !cores.is_empty() {
                 let near = BBox::new(window.min.add(reach_cores.min), window.max.add(reach_cores.max));
                 self.index.exact_courts(near, pose.side.flipped(), |o| for &c in &cores { forbid(c, o) });
+            }
+            if let Some((halo, most, of)) = halo {
+                // Each courtyard on the side, grown by both halos: a spot inside is crowded.
+                let (own, body_of) = (halo(part), of(part));
+                let reach = own + most;
+                let near = BBox::new(near.min.sub(P::new(reach, reach)), near.max.add(P::new(reach, reach)));
+                self.index.courts_near(near, pose.side, |o, other| {
+                    if of(other) == body_of { return }
+                    let h = own + halo(other);
+                    let o = BBox::new(o.min.sub(P::new(h, h)), o.max.add(P::new(h, h)));
+                    abut(o, body);
+                    forbid(body, o);
+                });
             }
             forbidden.sort_unstable_by_key(|f| f.min.y);
             if let Some(region) = &self.region {
@@ -169,7 +215,7 @@ impl<'a> Free<'a> {
             }
             points.sort_unstable();
             points.dedup();
-            if let Some(&(_, y, x)) = points.iter().find(|&&(_, y, x)| self.fits(id, Pose { at: P::new(x, y), ..pose })) {
+            if let Some(&(_, y, x)) = points.iter().find(|&&(_, y, x)| accept(P::new(x, y)) && self.fits(id, Pose { at: P::new(x, y), ..pose })) {
                 return Some(P::new(x, y));
             }
             if r >= reach { return None }

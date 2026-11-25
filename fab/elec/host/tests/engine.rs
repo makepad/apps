@@ -302,6 +302,121 @@ fn project_factory_follows_text_history_and_exports_ledctl() {
 }
 
 #[test]
+fn factory_choice_round_trips_and_only_authored_minima_warn() {
+    use fab_elec_circuit::Measure;
+    use fab_elec_core::ClassId;
+    use fab_elec_design::TextEdit;
+    let mut sources = fab_elec_fixtures::docs("ledctl").unwrap();
+    let doc = sources.find("ledctl.pcb.splash").unwrap();
+    let original = sources.doc(doc).unwrap().text.clone();
+    let board = format!("{original}\nrules({{annular: 0.075mm}})\n");
+    sources.apply(&[TextEdit::trimmed(doc, &original, &board)]).unwrap();
+    let (design, docs) = Docs::load(sources, fab_elec_lang::std_libs());
+    let unit = design.units[0].id;
+    let mut engine = Engine::new(design, Arc::default(), Arc::default(), Arc::default(), "settings".into())
+        .with_docs(docs).with_app_tools();
+    let mail = Mailbox::default();
+    let invoke = |tool: &str, key: &str, value: &str| Cmd::Invoke { tool: tool.into(), args: vec![
+        ("board".into(), "ledctl".into()), (key.into(), value.into())], by: By::Person, ticket: Ticket(1), preview: false };
+    let run = |engine: &mut Engine, cmd| {
+        mail.push(cmd);
+        loop {
+            let step = engine.step(mail.take(), &mut |_| {});
+            assert!(step.rejected.is_empty(), "{:?}", step.rejected);
+            if step.evals.is_empty() && step.fills.is_empty() && step.checks.is_empty() { break; }
+            for task in step.evals { mail.result(task.run()); }
+            for task in step.fills { mail.result(task.run()); }
+            for task in step.checks { mail.result(task.run()); }
+        }
+    };
+    let text = |engine: &Engine| engine.docs().unwrap().text(doc).unwrap().clone();
+    run(&mut engine, invoke("elec.rules.set", "track", "0.10"));
+    let authored = text(&engine);
+    assert!(authored.contains("annular: 0.075mm") && authored.contains("track: 0.1mm"));
+    let coarse = "JLCPCB 2-layer";
+    let fine = "HDI 6-layer";
+    let choose = |name| invoke("elec.factory.set", "profile", name);
+    run(&mut engine, choose(coarse));
+    let selected = text(&engine);
+    assert!(selected.contains("factory(\"JLCPCB 2-layer\")"));
+    let docs = engine.docs().unwrap();
+    let reloaded = fab_elec_lang::evaluate(docs.sources(), docs.libs()).unwrap();
+    assert_eq!(reloaded.design.unit(unit).unwrap().factory.as_deref(), Some(coarse));
+    let effective = |snap: &DesignSnapshot| snap.of(&snap.rules, unit).unwrap().value.track_min(ClassId(0));
+    let snap = engine.snapshot();
+    assert_eq!(effective(&snap), 150_000);
+    let raised: Vec<_> = snap.violations.value.iter().filter(|v| v.rule.starts_with("factory:") && v.severity == Severity::Warning).collect();
+    assert_eq!(raised.len(), 2, "only track and explicitly standard annular were authored");
+    let track = raised.iter().find(|v| v.rule == "factory:JLCPCB 2-layer:track").unwrap();
+    assert_eq!((track.actual, track.required), (Some(Measure::Len(100_000)), Some(Measure::Len(150_000))));
+    assert_eq!(snap.design.unit(unit).unwrap().board.as_ref().unwrap().rules.base.track, Some(100_000));
+    run(&mut engine, Cmd::Undo);
+    assert_eq!(text(&engine), authored);
+    run(&mut engine, Cmd::Redo);
+    assert_eq!(text(&engine), selected);
+    run(&mut engine, choose(fine));
+    let snap = engine.snapshot();
+    assert_eq!(effective(&snap), 100_000);
+    assert!(text(&engine).contains("track: 0.1mm"));
+    assert!(!snap.violations.value.iter().any(|v| v.rule.starts_with("factory:") && v.severity == Severity::Warning));
+    assert!(snap.violations.value.iter().any(|v| v.rule == "factory:HDI 6-layer:layers"));
+    run(&mut engine, Cmd::Undo);
+    assert_eq!(text(&engine), selected);
+    let again = engine.snapshot();
+    assert!(again.violations.value.iter().any(|v| v.id == track.id));
+    let typed_line = "factory(  \"Misspelled\"  )";
+    let typed = selected.replace("factory(\"JLCPCB 2-layer\")", &format!("{typed_line} // typed by hand"));
+    let rev = engine.docs().unwrap().view().texts.iter().find(|t| t.doc == doc).unwrap().rev;
+    run(&mut engine, Cmd::Text { doc, base_rev: rev, edits: vec![TextEdit::trimmed(doc, &selected, &typed)],
+        group: None, label: "type a factory".into(), tag: None, by: By::Person, ticket: None });
+    let snap = engine.snapshot();
+    assert_eq!(snap.design.unit(unit).unwrap().factory.as_deref(), Some("Misspelled"));
+    assert_eq!(effective(&snap), 100_000);
+    let unknown: Vec<_> = snap.violations.value.iter().filter(|v| v.rule.starts_with("factory:")).collect();
+    assert_eq!(unknown.len(), 1);
+    assert_eq!(unknown[0].severity, Severity::Error);
+    assert!(unknown[0].message.contains(coarse) && unknown[0].message.contains(fine));
+    let [Sel::Source { doc: at, start, end }] = unknown[0].items.as_slice() else { panic!("expected factory source") };
+    assert_eq!(*at, doc);
+    assert_eq!(&typed[*start as usize..*end as usize], typed_line);
+    run(&mut engine, choose(fine));
+    run(&mut engine, Cmd::Undo);
+    assert_eq!(&*text(&engine), typed, "undo restores the exact previous factory line");
+}
+
+#[test]
+fn circuit_only_factory_is_in_memory_until_a_board_document_arrives() {
+    use fab_elec_host::DocSet;
+    let mut sources = fab_elec_lang::Sources::new();
+    sources.add("solo.ckt.splash", "let e = mod.elec\nlet gnd = e.net({name: \"GND\"})").unwrap();
+    let (design, docs) = Docs::load(sources, fab_elec_lang::std_libs());
+    let unit = design.units[0].id;
+    let mut engine = Engine::new(design, Arc::default(), Arc::default(), Arc::default(), "factory".into())
+        .with_docs(docs).with_app_tools();
+    let mail = Mailbox::default();
+    let choose = || Cmd::Invoke { tool: "elec.factory.set".into(), args: vec![("board".into(), "solo".into()),
+        ("profile".into(), "JLCPCB 2-layer".into())], by: By::Person, ticket: Ticket(1), preview: false };
+    mail.push(choose());
+    let step = engine.step(mail.take(), &mut |_| {});
+    assert!(step.rejected.is_empty(), "{:?}", step.rejected);
+    assert!(engine.log().entries[0].text.edits.is_empty());
+    assert_eq!(engine.design().unit(unit).unwrap().factory.as_deref(), Some("JLCPCB 2-layer"));
+    let pcb = "solo.pcb.splash";
+    mail.push(Cmd::Docs { set: vec![DocSet::Add { name: pcb.into(), text: "// layout\n".into() }],
+        label: "add a board document".into(), by: By::Person, ticket: None });
+    let added = engine.step(mail.take(), &mut |_| {});
+    for eval in added.evals { mail.result(eval.run()); }
+    engine.step(mail.take(), &mut |_| {});
+    assert_eq!(engine.design().unit(unit).unwrap().factory, None, "the new document supplies the factory");
+    mail.push(choose());
+    let step = engine.step(mail.take(), &mut |_| {});
+    assert!(step.rejected.is_empty(), "{:?}", step.rejected);
+    let sources = engine.docs().unwrap().sources();
+    assert!(sources.doc(sources.find(pcb).unwrap()).unwrap().text.contains("factory(\"JLCPCB 2-layer\")"),
+        "a document without a board(..) header still receives the choice");
+}
+
+#[test]
 fn stitch_fill_wait_allows_edits_before_stitching_the_exact_pour() {
     use fab_elec_design::action::{find, Risk};
     fab_elec_host::edit_actions::register_actions();

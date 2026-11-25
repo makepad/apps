@@ -5752,15 +5752,21 @@ bench("press", {circuit: "ledavr"}, fn(b, c) {
                 use mod.widgets.*
                 BoardPane{
                     tools: View{a_board := Button{text: "Board"}}
-                    settings: View{visible: false thickness := View{
-                        value := TextInput{} refusal := View{reason := Label{}}
-                    }}
+                    settings: View{visible: false
+                        thickness := View{value := TextInput{} refusal := View{reason := Label{}}}
+                        factory := View{picker := DropDown{} refusal := View{reason := Label{}}}
+                        track := View{value := TextInput{} limit := Label{} raised := Label{}}
+                        drill := View{value := TextInput{empty_text: "Inherited"}}
+                    }
                 }
             });
             WidgetRef::script_from_value(vm, value)
         });
         crate::chat::register_elec_actions();
-        let mut host = ElecHost::start(&mut cx, 1, None, ledctl_plate(), Arc::default(), Arc::default(), Arc::default());
+        let mut plate = ledctl_plate();
+        let pcb = Arc::make_mut(&mut plate).get_mut("ledctl.pcb.splash").unwrap();
+        *pcb = format!("{pcb}\nrules({{track: 0.10mm}})\n").into();
+        let mut host = ElecHost::start(&mut cx, 1, None, plate, Arc::default(), Arc::default(), Arc::default());
         idle(&mut host, &mut cx, "loaded");
         let unit = &host.design().unwrap().units[0];
         let before = unit.board.as_ref().unwrap().stackup.thickness;
@@ -5808,6 +5814,35 @@ bench("press", {circuit: "ledavr"}, fn(b, c) {
         pane.handle_event(&mut cx, &Event::Signal, &mut Scope::empty());
         assert_eq!(thickness(&host), before);
         assert_eq!(field.text(), old_value);
+
+        let picker = pane.drop_down(&cx, ids!(factory.picker));
+        let snap = host.driver.snap().unwrap();
+        let house = snap.profiles.iter().position(|p| p.name == "JLCPCB 2-layer").unwrap();
+        assert_eq!(picker.selected_label(), "No factory");
+        assert_eq!(pane.widget(&cx, ids!(drill.value)).text(), "");
+        assert_eq!(host.design().unwrap().units[0].board.as_ref().unwrap().rules.base.drill, None);
+        let select = cx.capture_actions(|cx| cx.widget_action(picker.widget_uid(), DropDownAction::Select(house)));
+        let actions = cx.capture_actions(|cx| pane.handle_event(cx, &Event::Actions(select), &mut Scope::empty()));
+        host.set_settled(false);
+        host.event(&mut cx, &Event::Actions(actions));
+        assert_eq!(host.held_calls.len(), 1);
+        let call = host.held_calls.front().unwrap();
+        assert_eq!((call.name, call.by), ("elec.factory.set", By::Person));
+        host.set_settled(true);
+        let answers = cx.capture_actions(|cx| { host.release_calls(cx); idle(&mut host, cx, "choose factory"); });
+        pane.handle_event(&mut cx, &Event::Actions(answers), &mut Scope::empty());
+        pane.handle_event(&mut cx, &Event::Signal, &mut Scope::empty());
+        assert_eq!(host.design().unwrap().units[0].factory.as_deref(), Some("JLCPCB 2-layer"));
+        assert_eq!(picker.selected_label(), "JLCPCB 2-layer (standard)");
+        let raised = pane.widget(&cx, ids!(track.raised));
+        assert!(raised.visible());
+        assert_eq!(raised.text(), "checks use 0.15 mm (factory)");
+        assert_eq!(pane.widget(&cx, ids!(track.value)).text(), "0.1");
+        host.undo(&mut cx);
+        idle(&mut host, &mut cx, "undo factory");
+        pane.handle_event(&mut cx, &Event::Signal, &mut Scope::empty());
+        assert_eq!(picker.selected_label(), "No factory");
+        assert!(!raised.visible());
     }
 
     #[test]

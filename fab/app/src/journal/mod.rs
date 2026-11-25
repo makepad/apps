@@ -1,5 +1,5 @@
-//! The private plate journal. Records are numbered at their producers. Only the writer opens
-//! files. A full mailbox retains its overflow until another send or a writer drain.
+//! The private plate journal. Producers number records; only the writer appends them.
+//! A full mailbox retains its overflow until another send or a writer drain.
 use makepad_core_util::sha256::sha256_hex;
 use makepad_strict_json::{obj, s, Value};
 use std::{
@@ -19,6 +19,7 @@ mod mechanical;
 pub(crate) use mechanical::{ModelJournal, PersonReply};
 mod rebuild;
 pub use rebuild::rebuild;
+pub mod reader;
 
 type Files = BTreeMap<String, Arc<[u8]>>;
 type Count = Arc<dyn Fn(usize) + Send + Sync>;
@@ -169,10 +170,11 @@ pub(crate) struct Journal {
     sender: Arc<Sender>,
 }
 
-#[derive(Default)]
 struct Progress {
     pending: AtomicU64,
     write_error: AtomicBool,
+    // Before startup's prefix scan, every byte already on disk belongs to a previous writer.
+    durable_end: AtomicU64,
 }
 
 struct Writer {
@@ -203,7 +205,7 @@ impl Journal {
     fn channel(dir: PathBuf, counter: Arc<AtomicU64>, capacity: usize, count: Count) -> (Self, Writer) {
         let (tx, rx) = mpsc::sync_channel(capacity);
         let backlog = Arc::new(Mutex::new(Backlog { records: VecDeque::new(), reported: false }));
-        let progress = Arc::new(Progress::default());
+        let progress = Arc::new(Progress { pending: 0.into(), write_error: false.into(), durable_end: u64::MAX.into() });
         (Self { counter, progress: progress.clone(), sender: Arc::new(Sender { tx, backlog: backlog.clone(), count }) }, Writer { dir, rx, backlog, progress, prefix: 0 })
     }
 
@@ -232,10 +234,14 @@ impl Writer {
         bytes.push(b'\n');
         let mut file = OpenOptions::new().create(true).append(true).open(self.dir.join(LOG))?;
         let at = file.metadata()?.len();
+        if self.progress.durable_end.load(Ordering::Relaxed) == u64::MAX {
+            self.progress.durable_end.store(at, Ordering::Release);
+        }
         if let Err(e) = file.write_all(&bytes).and_then(|()| file.sync_data()) {
             file.set_len(at)?;
             return Err(e);
         }
+        self.progress.durable_end.store(at + bytes.len() as u64, Ordering::Release);
         Ok(())
     }
     #[cfg(test)]

@@ -18,6 +18,14 @@ fn pipes() -> &'static Mutex<BTreeMap<PathBuf, Weak<Pipe>>> {
     PIPES.get_or_init(Default::default)
 }
 
+/// Reader worker only. Stat *before* consulting the registry: a writer that opens
+/// in between can only append after the prefix the reader has already observed.
+pub(super) fn durable_end(dir: &Path, observed_len: u64) -> u64 {
+    pipes().lock().unwrap().get(dir).and_then(Weak::upgrade).map_or(observed_len, |pipe| {
+        observed_len.min(pipe.journal.progress.durable_end.load(Ordering::Acquire))
+    })
+}
+
 impl Pipe {
     /// All openings of the same directory share its writer, even if a previously
     /// unnamed plate was adopted while an old engine still had a commit in flight.

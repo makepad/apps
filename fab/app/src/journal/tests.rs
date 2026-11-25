@@ -268,6 +268,7 @@ fn new_plate_import_links_the_origin_and_rebuilds_each_plate_independently() {
     assert_eq!(effect.get("call"), Some(&Value::Null));
     assert_eq!(effect.get("call_ref"), import.get("ref"));
     assert_eq!(effect.get("call_journal"), Some(&s(&a_id)));
+    reader::tests::check_foreign(&store.root, &b_id, effect.get("order").unwrap().as_u64().unwrap(), &a_id, &import);
     let done = a_rows.iter().find(|r| r.get("outcome").is_some() && r.get("id") == import.get("id")).unwrap();
     assert_eq!(done.get("seqs").unwrap().as_arr().unwrap().len(), 0);
     let elsewhere = done.get("elsewhere").unwrap().as_arr().unwrap();

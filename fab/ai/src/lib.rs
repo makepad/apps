@@ -356,7 +356,7 @@ pub fn manifest() -> ServiceManifest {
             schema(r#""solid":{"type":"string","description":"A solid from fab.tree: head, or doll/head."},"near":{"type":"array","description":"A model point [x y z] in mm, or a list of them.","items":{}}"#, &["solid", "near"]),
             Risk::Read,
         ))
-        .with_tool(ToolDef::new("tree", "The part tree: every solid's id (instance/binding), builder, line, what it is made of and the object it prints in; `features`: the named features of the printed objects with their kinds and boxes (model mm), to match what a person calls them; then the tunable parameters per part.", schema("", &[]), Risk::Read))
+        .with_tool(ToolDef::new("tree", "The part tree: every solid's id (instance/binding), builder, line, what it is made of and the object it prints in; `features`: the named features of the printed objects with their kinds and boxes (model mm), to match what a person calls them; then the tunable parameters per part. `steps` lists each plate part's build history in the person's words.", schema("", &[]), Risk::Read))
         .with_tool(ToolDef::new(
             "history",
             "Undo or redo one batch.",
@@ -1605,6 +1605,44 @@ pub fn script_solids(sc: &Script) -> S {
 /// The project's solids as the AI reads them: per instance, `instance/solid` ids.
 pub fn solids_value(c: &Compiled) -> S {
     arr(c.instances.iter().map(|i| obj(vec![("instance", s(&i.name)), ("script", s(&i.script.file)), ("solids", script_solids(&i.script))])))
+}
+
+fn step_value(step: fab_model::steps::Step) -> S {
+    let mut fields = vec![("n", int(step.n)), ("id", s(step.id)), ("verb", s(step.verb))];
+    if let Some(value) = step.value {
+        fields.push(("value", s(value)));
+    }
+    fields.push(("line", int(step.line)));
+    if !step.uses.is_empty() {
+        fields.push(("uses", arr(step.uses.iter().map(|b| s(b.to_string())))));
+    }
+    if step.off {
+        fields.push(("off", flag(true)));
+    }
+    if let Some(function) = step.made_in {
+        fields.push(("made_in", s(function)));
+    }
+    if !step.shared_with.is_empty() {
+        fields.push(("shared_with", arr(step.shared_with.into_iter().map(s))));
+    }
+    out::line(obj(fields))
+}
+
+fn steps_value(c: &Compiled, ev: &Evaluated) -> S {
+    let mut parts: HashMap<_, _> = ev.plate.placed_parts().map(|p| (p.object.as_str(), Vec::new())).collect();
+    for inst in &c.instances {
+        let part = |i: usize| fab_model::program::part_id(&inst.name, &inst.script.program.solids[i].id);
+        let bodies = inst.placed.iter().filter(|b| parts.contains_key(part(b.solid).as_str())).map(|b| (b.solid, b.object.as_str()));
+        for (i, steps) in fab_model::steps::body_steps(&inst.script, bodies) {
+            if let Some(list) = parts.get_mut(part(i).as_str()) {
+                *list = steps;
+            }
+        }
+    }
+    arr(ev.plate.placed_parts().map(|p| {
+        let steps = parts.remove(p.object.as_str()).unwrap_or_default();
+        obj(vec![("part", s(&p.object)), ("steps", arr(steps.into_iter().map(step_value)))])
+    }))
 }
 
 /// The scripts as the AI reads them: file, the objects each emits, its base instances,
@@ -3877,7 +3915,7 @@ impl Session {
                         let objects = self.objects(&ev).map(|o| format!("objects: {} ", out::text(&o))).unwrap_or_default();
                         // a test print is a feature of the model it lives on, with no code of its own
                         let tests = out::text(&arr(self.model.project().test_prints.iter().map(|t| obj(vec![("name", s(&t.name)), ("kind", s("test print")), ("object", s(t.part()))]))));
-                        Reply { images: Vec::new(), ok: true, text: format!("{{solids: {} features: {} {objects}test_prints: {tests} params: {}}}", out::text(&solids_value(&c)), out::text(&volumes::features_value(&c, &ev)), params::model_text(&model, &ev, false)), update: None, render: None }
+                        Reply { images: Vec::new(), ok: true, text: format!("{{solids: {} features: {} {objects}test_prints: {tests} steps: {} params: {}}}", out::text(&solids_value(&c)), out::text(&volumes::features_value(&c, &ev)), out::text(&steps_value(&c, &ev)), params::model_text(&model, &ev, false)), update: None, render: None }
                     }
                 }
             }

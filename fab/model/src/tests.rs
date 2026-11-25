@@ -136,6 +136,70 @@ fn prog(c: &Compiled) -> &makepad_model_script::lang::Program {
 const BRACKET: &str = "let plate = m.box({size: [60mm 6mm 40mm]})\nlet hole = m.cylinder({radius: 4mm height: 20mm segments: 48})\nlet bracket = m.subtract(plate, hole)\nobject(bracket)\n";
 
 #[test]
+fn part_steps_follow_the_written_build_and_model_edits() {
+    let source = src(r#"let edge = param(5mm, min: 1mm, max: 6mm)
+let profile = Rect{size: [12mm 12mm]}
+let l = m.brep.extrude({sketch: profile height: 8mm})
+let eased = m.brep.fillet(l, 0.1cm)
+let rounded = m.brep.fillet(eased, edge)
+let gussets = for x in [-1, 1] { m.brep.box({size: [2mm 2mm 2mm] at: [x * 6mm, 0, 0]}) }
+let braced = m.brep.union(rounded, gussets)
+let holes = for x in [-1, 1] {
+    [m.brep.cylinder({radius: 1mm height: 8mm at: [x * 3mm, 0, 0]}),
+     m.brep.cylinder({radius: 2mm height: 2mm at: [x * 3mm, 3mm, 0]})]
+}
+let drilled = m.brep.subtract(braced, holes)
+let bracket = m.brep.chamfer(drilled, 0.6mm)
+object(bracket)
+let twin = m.brep.mirror(l, {plane: @yz})
+fn make_pin(edge) { return m.brep.cylinder({radius: edge height: 2mm}) }
+let pin = make_pin(1mm)
+object([twin, pin], name: "Pair")
+let inset = m.brep.fillet(m.brep.box({size: [4mm 4mm 4mm]}), 0.2mm)
+object(inset)
+let block = m.brep.box({size: [8mm 8mm 8mm]})
+object(block)
+"#);
+    let model = FabModel::with_script("test", F, &source);
+    let script = model.compile_script(F).expect("the step examples compile without meshing");
+    let lists = steps::object_steps(&script, "bracket");
+    let [(body, spine)] = lists.as_slice() else { panic!("the bracket has one history") };
+    assert_eq!(spine, &steps::steps(&script, *body), "body and object queries give the same history");
+    let ids: Vec<_> = spine.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(ids, ["l", "eased", "rounded", "braced", "drilled", "bracket"], "only spine solids are steps");
+    assert_eq!(spine.iter().map(|s| s.verb.as_ref()).collect::<Vec<_>>(), ["Extrude", "Round", "Round", "Join", "Cut", "Chamfer"], "the history uses the tools' verbs");
+    assert_eq!(spine.iter().map(|s| s.value.as_deref()).collect::<Vec<_>>(), [Some("8 mm"), Some("1 mm"), Some("5 mm"), None, None, Some("0.6 mm")], "literals and declared parameters use display units");
+    assert_eq!(spine[3].uses.iter().map(ToString::to_string).collect::<Vec<_>>(), ["+gussets ×2"], "the join groups the two loop boxes");
+    assert_eq!(spine[4].uses.iter().map(ToString::to_string).collect::<Vec<_>>(), ["−holes ×4"], "the cut counts both cylinders from each pass");
+    for (i, step) in spine.iter().enumerate() {
+        assert_eq!(step.n, i + 1, "step numbers start at one in build order");
+        let line = source.lines().nth(step.line as usize - 1).expect("the step has a source line");
+        assert!(line.starts_with(&format!("let {} =", step.id)), "step {} points to its own builder line", step.n);
+    }
+    assert!(spine.windows(2).all(|w| w[0].line < w[1].line), "the bracket's lines follow its construction");
+    assert_eq!(spine[0].shared_with, ["Pair"], "the base names the other object built on it");
+    let pair = steps::object_steps(&script, "Pair");
+    assert_eq!(pair.len(), 2, "a multi-body object has a history for each body");
+    assert_eq!(pair[0].1[0].shared_with, ["bracket"], "sharing is visible from either object's history");
+    let pin = pair[1].1.last().expect("the pin has a step");
+    assert_eq!(pin.made_in.as_deref(), Some("make_pin"), "the function-made solid names its maker");
+    assert_eq!(pin.value.as_deref(), Some("edge"), "a function argument that shadows a declared param shows its written expression");
+    let inline = steps::object_steps(&script, "inset");
+    assert_eq!(inline[0].1.iter().map(|s| (s.id.as_str(), s.verb.as_ref())).collect::<Vec<_>>(), [("inset.box", "Box"), ("inset", "Round")], "the inline box keeps its own id and step");
+
+    let after = |code: &str| sc(Edit::After { solid: "block".into(), code: code.into() });
+    let (_, compiled) = model.edited(&[
+        after("m.brep.fillet(block, 1mm)"),
+        after("m.brep.shell(block, 0.5mm)"),
+        Change::Param { instance: "t".into(), name: "edge".into(), value: Some(0.003) },
+    ]).expect("the tool edits and parameter override compile through the model");
+    let script = &compiled.instances[0].script;
+    let edited = steps::object_steps(script, "block");
+    assert_eq!(edited[0].1.iter().map(|s| (s.id.as_str(), s.verb.as_ref())).collect::<Vec<_>>(), [("block_box", "Box"), ("block_fillet", "Round"), ("block", "Shell")], "After renames the earlier solids and keeps the body's history in build order");
+    assert_eq!(steps::object_steps(script, "bracket")[0].1[2].value.as_deref(), Some("3 mm"), "the headline follows this instance's current param value");
+}
+
+#[test]
 fn a_panel_applies_only_unclaimed_base_cuts_and_always_applies_generated_cuts() {
     use crate::program::{GenPart, GenSolid};
     use makepad_csg_graph::Op;

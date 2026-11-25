@@ -449,7 +449,11 @@ pub struct Solid {
     /// Made inside a fn of the script: the call at the top level it came from.
     pub call: Option<FnCall>,
     pub parent: Option<usize>,
+    /// The feature tree puts each solid under its first user.
     pub children: Vec<usize>,
+    /// The solids this step reads, in argument order, including repeated, shared and
+    /// bypassed operands. A value that never lowered to a solid has no entry.
+    pub inputs: Vec<usize>,
     /// Named by a `let`.
     pub named: bool,
     /// Bypassed when used as a boolean operand.
@@ -1275,12 +1279,33 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
             }
             Some(_) => return self.fields(&obj)?.err("'frame' must be Frame{name at rotate}"),
         };
-        self.solids.push(Solid { id: id.clone(), proto: proto.name, asset: None, node: NodeId(0), loc: obj.loc, span: site.map(|s| s.span), call: self.fn_calls[part].clone(), parent: None, children: Vec::new(), named, off, link, label, optics, keepouts, frame, picture: None, selectors: Vec::new() });
+        self.solids.push(Solid { id: id.clone(), proto: proto.name, asset: None, node: NodeId(0), loc: obj.loc, span: site.map(|s| s.span), call: self.fn_calls[part].clone(), parent: None, children: Vec::new(), inputs: Vec::new(), named, off, link, label, optics, keepouts, frame, picture: None, selectors: Vec::new() });
         self.memo.insert(part, index);
         self.lowering.push(index);
         let node = self.solid_op(&obj, &id, index);
         self.lowering.pop();
         self.solids[index].node = node?;
+        // The resolved arguments still include everything the geometry bypassed. Read
+        // each field once, with the positional fields first (including a panel's base).
+        fn collect(value: &V, memo: &HashMap<usize, usize>, index: usize, inputs: &mut Vec<usize>) {
+            match value {
+                V::Arr(items) => {
+                    for item in items {
+                        collect(item, memo, index, inputs);
+                    }
+                }
+                V::Obj(o) => {
+                    if let Some(&i) = o.part.and_then(|p| memo.get(&p)).filter(|&&i| i != index) {
+                        inputs.push(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let options = proto.fields.iter().map(|f| f.key).filter(|k| !proto.args.contains(k));
+        for value in proto.args.iter().copied().chain(options).filter_map(|key| obj.get(key)) {
+            collect(value, &self.memo, index, &mut self.solids[index].inputs);
+        }
         Ok(index)
     }
 

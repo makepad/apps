@@ -7,6 +7,27 @@ fn eval(src: &str) -> Result<Program, Vec<Diag>> {
 }
 
 #[test]
+fn solid_inputs_keep_argument_order_across_users_and_bypass() {
+    let p = eval(r#"let m = mod.model
+let base = m.brep.box({size: [8mm 6mm 4mm]})
+let cutter = m.brep.cylinder({radius: 1mm height: 8mm})
+let a = m.brep.subtract(base, cutter)
+let boss = m.brep.sphere({radius: 2mm off: true})
+let b = m.brep.union(base, boss)
+let eased = m.brep.fillet(a, 1mm)
+let twice = m.brep.union(base, [cutter, [cutter]])
+let panel = m.panel(base, {cuts: [cutter boss]})
+"#).expect("the shared exact parts compile");
+    let index = |id: &str| p.solids.iter().position(|s| s.id == id).expect(id);
+    let inputs = |id: &str| p.solids[index(id)].inputs.as_slice();
+    assert_eq!(inputs("a"), [index("base"), index("cutter")], "subtract reads each operand exactly once, base first");
+    assert_eq!(inputs("b"), [index("base"), index("boss")], "the second user keeps its shared base and bypassed boss");
+    assert_eq!(inputs("eased"), [index("a")], "the fillet reads just its source");
+    assert_eq!(inputs("twice"), [index("base"), index("cutter"), index("cutter")], "nested lists retain intentional repetitions");
+    assert_eq!(inputs("panel"), [index("base"), index("cutter"), index("boss")], "the panel reads its base before its optional cuts");
+}
+
+#[test]
 fn a_library_and_host_inputs_reach_the_script() {
     let libraries = [Library {
         file: "shelf.splash".into(),

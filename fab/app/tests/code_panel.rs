@@ -117,7 +117,7 @@ object(block)
     // ---- the tree lists the program; picking a feature selects it ----
     // Design is the workspace the app opens in.
     show_tab(&app, "Features");
-    let row = Selector::role(Role::ListItem).name("base box block level 1");
+    let row = Selector::role(Role::ListItem).name("base Box block level 1");
     app.locator(row.clone()).wait_visible().select();
     wait_name(&app, "1 feature");
 

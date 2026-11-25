@@ -1692,6 +1692,96 @@ fn holes_and_shells_from_picks() {
 }
 
 #[test]
+fn apply_inserts_a_step_in_the_middle_of_a_part() {
+    const FILE: &str = "cut.cad.splash";
+    const SECTION: &str = r#"let section = Path{from: [0 0]
+    front := LineTo{to: [40mm 0]}
+    right := LineTo{to: [40mm 20mm]}
+    back := LineTo{to: [0 20mm]}
+    left := LineTo{to: [0 0]}
+}
+let body = m.brep.extrude({sketch: section height: 30mm})
+"#;
+    let round = |input: &str, datum: &str| format!("m.brep.fillet({input}, 3mm, {{edges: m.edge({datum}.side(section.front), {datum}.side(section.right))}})");
+    let chamfer = |input: &str, datum: &str| format!("m.brep.chamfer({input}, 4mm, {{edges: m.edge({datum}.side(section.back), {datum}.side(section.left))}})");
+    let script = |ops: &str, last: &str| format!("{PRELUDE}{SECTION}{ops}\nlet shelled = m.brep.shell({last}, 2mm, {{open: body.top}})\nobject(shelled)\n");
+    let original = script(&format!("let eased = {}", round("body", "body")), "eased");
+    let write = |s: &mut Session, id: &str, source: &str| {
+        let h = head(s);
+        tool_ok(s, "script", &[("request_id", id), ("expected", &h), ("script", FILE), ("source", source)]);
+    };
+    let apply = |s: &mut Session, id: &str, edits: &str| {
+        let h = head(s);
+        call(s, "apply", &[("request_id", id), ("expected", &h), ("script", FILE), ("edits", edits)])
+    };
+    let undo = |s: &mut Session, source: &str| {
+        let h = head(s);
+        tool_ok(s, "history", &[("action", "undo"), ("expected", &h)]);
+        assert_eq!(s.model.source(FILE), Some(source), "one undo must restore the exact source");
+    };
+    let measure = |s: &mut Session| s.exact_body("cut/shelled").unwrap().expect("the shell is an exact body").measure;
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    s.rebuild().unwrap();
+
+    for (marker, was, first, second) in [
+        ("eased", "eased_fillet", round("body", "body"), chamfer("first", "body")),
+        ("body", "body_extrude", chamfer("body", "body"), round("first", "body")),
+    ] {
+        let hand = script(&format!("let first = {first}\nlet second = {second}"), "second");
+        write(&mut s, &format!("hand-{marker}"), &hand);
+        let expected = measure(&mut s);
+        write(&mut s, &format!("original-{marker}"), &original);
+        let edits = format!("after({marker})\nlet {marker} = {}", chamfer(marker, "body"));
+        let reply = apply(&mut s, marker, &edits);
+        assert!(reply.ok, "the insert at {marker} must build: {}", reply.text);
+        let text = s.model.source(FILE).unwrap();
+        let datum = if marker == "body" { was } else { "body" };
+        let fillet = if marker == "eased" { was } else { "eased" };
+        assert!(text.contains(&format!("let {marker} = {}", chamfer(was, datum))), "the chamfer reads the old step by its new name: {text}");
+        assert!(text.contains(&format!("let {fillet} = {}", round("body", datum))), "the fillet keeps the extrusion's named sides: {text}");
+        assert!(text.contains(&format!("let shelled = m.brep.shell(eased, 2mm, {{open: {datum}.top}})")), "the shell keeps the extrusion's named top: {text}");
+        let got = measure(&mut s);
+        assert!((got.volume - expected.volume).abs() < 1e-6, "inserting at {marker} must give the hand-written volume: {} vs {}", got.volume, expected.volume);
+        assert_eq!((got.faces, got.edges), (expected.faces, expected.edges), "inserting at {marker} must give the hand-written face and edge counts");
+        undo(&mut s, &original);
+    }
+
+    let cut = "after(eased)\nlet eased = m.brep.subtract(eased, m.brep.box({size: [400mm 10mm 400mm] at: [0 28mm 0]}))";
+    let before = s.model.head();
+    let refused = apply(&mut s, "consume-top", cut);
+    assert!(!refused.ok && refused.text.contains("shelled (BrepShell)") && refused.text.contains("lost its face"), "the consuming insert must name the downstream shell that lost its face: {}", refused.text);
+    assert_eq!(s.model.head(), before, "the refused insert must leave the committed head intact");
+
+    let repaired = apply(&mut s, "repair-shell", &format!("{cut}\nset(shelled.open, @closed)"));
+    assert!(repaired.ok, "the cut and the closed-shell repair must build together: {}", repaired.text);
+    assert_eq!(s.model.head().generation, before.generation + 1, "the insert and repair must make one commit");
+    let text = s.model.source(FILE).unwrap();
+    assert!(text.contains("let eased = m.brep.subtract(eased_fillet,") && text.contains("open: @closed"), "the commit must contain both the cut and the shell repair: {text}");
+    undo(&mut s, &original);
+
+    let inline = format!("{original}{}", r#"let inset = m.brep.mirror(m.brep.box({size: [20mm 12mm 20mm]}), {plane: @yz})
+fn drill(base) {
+    let drilled = m.brep.subtract(base, m.brep.cylinder({radius: 2mm height: 20mm}))
+    return drilled
+}
+object(drill(inset))
+"#);
+    write(&mut s, "inline", &inline);
+    let before = s.model.head();
+    let refused = apply(&mut s, "after-inline", "after(inset.box)");
+    assert!(!refused.ok && refused.text.contains("after(inset.box): an inline step has no `let` to build on: rename it first in the same batch: rename(inset.box, <name>) then after(<name>) and `let <name> = ...`"), "an inline step must explain the whole rename-and-insert batch: {}", refused.text);
+    let inserted = apply(&mut s, "name-and-insert", "rename(inset.box, stock)\nafter(stock)\nlet stock = m.brep.fillet(stock, 1mm)");
+    assert!(inserted.ok, "after must see the inline box renamed earlier in the batch: {}", inserted.text);
+    assert_eq!(s.model.head().generation, before.generation + 1, "renaming and inserting must make one commit");
+    let text = s.model.source(FILE).unwrap();
+    assert!(text.contains("let stock_box = m.brep.box(") && text.contains("let stock = m.brep.fillet(stock_box, 1mm)") && text.contains("m.brep.mirror(stock,"), "the mirror must build on the inserted fillet of the named box: {text}");
+    undo(&mut s, &inline);
+
+    let refused = apply(&mut s, "after-fn", "after(drilled)\nlet drilled = m.brep.fillet(drilled, 1mm)");
+    assert!(!refused.ok && refused.text.contains("'drilled' is made inside fn drill: it has no statement of its own to build on; change drill, or build on what it returns"), "the fn-made step must name its function and where to make the edit: {}", refused.text);
+}
+
+#[test]
 fn a_filleted_bracket_through_the_tools() {
     let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
     s.rebuild().unwrap();

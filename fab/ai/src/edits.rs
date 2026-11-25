@@ -135,6 +135,9 @@ pub fn parse(text: &str) -> Result<Vec<Edit>, String> {
             Some("after") => {
                 let [arg] = args.as_slice() else { return Err(at("after takes one name: after(name)".into())) };
                 let name = arg.path(src);
+                if name.contains(['.', '[', '#', '@']) {
+                    return Err(at(format!("after({name}): an inline step has no `let` to build on: rename it first in the same batch: rename({name}, <name>) then after(<name>) and `let <name> = ...`")));
+                }
                 match statements.peek().map(|(_, next)| &next.kind) {
                     Some(Kind::Let { keyword, names, pattern_span, value: Some(value) }) if keyword == "let" && names.len() == 1 && src[pattern_span.clone()] == *name => {
                         if let Anchor::Before(before) = &anchor {

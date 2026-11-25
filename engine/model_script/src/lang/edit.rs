@@ -1281,6 +1281,26 @@ fn collapse(syn: Syntax, call: &Loc, keep: &Loc, gone: &[String]) -> Result<Synt
     Ok(syn)
 }
 
+/// Visit reads while the outer `name` is visible. A local binding's initializer can still
+/// read it. The binding hides it for the rest of that statement list only.
+fn walk_after_reads<'a>(statements: impl IntoIterator<Item = &'a Node>, name: &str, read: &mut dyn FnMut(&Node)) {
+    fn visit(node: &Node, name: &str, read: &mut dyn FnMut(&Node)) {
+        match &node.kind {
+            Kind::Fn { params, .. } if params.iter().any(|p| p.name == name) => {}
+            Kind::Block(block) => walk_after_reads(&block.stmts, name, read),
+            Kind::Object { fields, .. } => walk_after_reads(fields.iter().map(|field| &field.value), name, read),
+            Kind::Ident(_) => read(node),
+            _ => node.for_each_child(&mut |child| visit(child, name, read)),
+        }
+    }
+    for stmt in statements {
+        visit(stmt, name, read);
+        if matches!(&stmt.kind, Kind::Let { names, .. } if names.iter().any(|n| n == name)) {
+            break;
+        }
+    }
+}
+
 /// `code` becomes `id` ([`Edit::After`]): its `let` goes right after `id`'s, which takes
 /// [`after_base`]'s name; the new code and the later dotted reads read that (a face of what `id`
 /// was keeps its name with it), later plain reads go on reading `id`, now the new solid, so the
@@ -1288,7 +1308,13 @@ fn collapse(syn: Syntax, call: &Loc, keep: &Loc, gone: &[String]) -> Result<Synt
 /// `id` again.
 fn after(p: &Program, id: &str, code: &str) -> Result<String, String> {
     let syn = &p.names.syntax;
-    let i = let_stmt(syn, id).ok_or_else(|| e(format!("'{id}' has no `let` of its own at the top level: name it first")))?;
+    let i = let_stmt(syn, id).ok_or_else(|| {
+        if let Some(s) = p.solid(id).filter(|s| s.call.is_some()) {
+            let f = maker(p, s);
+            return e(format!("'{id}' is made inside fn {f}: it has no statement of its own to build on; change {f}, or build on what it returns"));
+        }
+        e(format!("'{id}' has no `let` of its own at the top level: name it first in the same batch: rename({id}, <name>) then after(<name>) and `let <name> = ...`"))
+    })?;
     if p.solid(id).is_none() {
         return Err(e(format!("'{id}' is no solid")));
     }
@@ -1303,14 +1329,9 @@ fn after(p: &Program, id: &str, code: &str) -> Result<String, String> {
     };
     let Kind::Let { pattern_span, .. } = &syn.statements()[i].kind else { unreachable!() };
     let mut edits = vec![syntax::edit::Replace::new(pattern_span.clone(), was.clone())];
-    for stmt in &syn.statements()[i + 1..] {
-        stmt.walk(&Loc::default(), &mut |_, node| reads_was(node, syn.source(), false, &mut edits));
-        if matches!(&stmt.kind, Kind::Let { names, .. } if names.iter().any(|n| n == id)) {
-            break;
-        }
-    }
+    walk_after_reads(&syn.statements()[i + 1..], id, &mut |node| reads_was(node, syn.source(), false, &mut edits));
     let mut own = Vec::new();
-    new.walk(&mut |_, node: &Node| reads_was(node, new.source(), true, &mut own));
+    walk_after_reads(new.statements(), id, &mut |node| reads_was(node, new.source(), true, &mut own));
     let code = new.apply(&own).map_err(edit_err)?.source().trim().to_string();
     let renamed = syn.apply(&edits).map_err(edit_err)?;
     let at = if i + 1 == renamed.statements().len() { At::End } else { At::Before(i + 1) };

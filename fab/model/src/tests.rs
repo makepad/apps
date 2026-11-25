@@ -165,6 +165,14 @@ let inset = m.brep.fillet(m.brep.box({size: inset_size}), inset_radius)
 object(inset)
 let block = m.brep.box({size: [8mm 8mm 8mm]})
 object(block)
+fn by_parameter(block) { return block.top }
+fn by_local(other) {
+    if other {
+        let block = [block.front, other]
+        return block.len()
+    }
+    return block.back
+}
 "#);
     let mut model = FabModel::with_script("test", F, &source);
     let script = model.compile_script(F).expect("the step examples compile without meshing");
@@ -217,6 +225,11 @@ object(block)
         ("block_box", "Box"), ("block_fillet3", "Round"), ("block_fillet2", "Round"),
         ("block_fillet", "Round"), ("block_chamfer", "Chamfer"), ("block", "Shell"),
     ], "After numbers repeated fillets, names a different kind for its own builder, and keeps the steps in build order");
+    let text = script.source();
+    assert!(text.contains("fn by_parameter(block) { return block.top }"), "a parameter keeps its own dotted reads: {text}");
+    assert!(text.contains("let block = [block_box.front, other]"), "a local binding's initializer can still read the original box: {text}");
+    assert!(text.contains("return block.len()"), "a dotted read after the local binding belongs to the local: {text}");
+    assert!(text.contains("return block_box.back"), "a read after the nested block belongs to the original box again: {text}");
     assert_eq!(steps::object_steps(script, "bracket")[0].1[2].value.as_deref(), Some("3 mm"), "the headline follows this instance's current param value");
 
     let rollback = |solid: &str, to: &str| sc(Edit::Truncate { solid: solid.into(), to: to.into() });

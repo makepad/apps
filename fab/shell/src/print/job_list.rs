@@ -63,6 +63,14 @@ fn row(job: &CommittedJob, printer: Option<&follow::PrinterJob>, shown: Option<&
     let mut detail = String::new();
     if let Some(id) = &meta.printer {
         if let Some(name) = id.strip_prefix("virtual:") {
+            use makepad_fab_settings::family::{VIRTUAL_NOZZLES, VIRTUAL_TOOLCHANGER};
+            // Generated machines carry their virtual printer's id in the model. A twin
+            // carries its catalogue model, regardless of the name in the saved record.
+            let generated = meta.printer_model.rsplit_once(' ').is_some_and(|(family, id)|
+                id == name && matches!(family, VIRTUAL_NOZZLES | VIRTUAL_TOOLCHANGER));
+            let name = if meta.virtual_printer && !meta.machine_preset.is_empty() && !meta.printer_model.is_empty() && !generated {
+                &meta.machine_preset
+            } else { name };
             let _ = write!(detail, "{name} (virtual) · ");
         } else if let Some(name) = id.strip_prefix("printer:") {
             let _ = write!(detail, "{name} · ");

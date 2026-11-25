@@ -1,5 +1,5 @@
 //! A virtual printer has a bed, heads and loaded trays. Fab builds its machine
-//! profile from that layout so a plate can be set up and sliced without hardware.
+//! profile from that layout, or uses the catalogue machine that the printer stands in for.
 
 use crate::{family, machine::PLATES, profiles::RawPreset};
 use std::collections::HashMap;
@@ -26,9 +26,16 @@ pub struct Slot {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Source {
+    Generated,
+    Twin { preset: String, model: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VirtualPrinter {
     pub name: String,
     pub title: String,
+    pub source: Source,
     pub kind: Kind,
     pub heads: usize,
     pub slots: Vec<Slot>,
@@ -67,6 +74,7 @@ impl Kind {
 impl VirtualPrinter {
     /// Change the feed paths. Spools stay in the trays that keep their head and label.
     pub fn layout(&self, kind: Kind, heads: usize, trays_per_nozzle: usize, tpu: bool) -> Result<Self, String> {
+        if self.source != Source::Generated { return Err("A twin uses its machine preset's layout".into()); }
         kind.check_heads(heads)?;
         let mut places = Vec::new();
         match kind {
@@ -113,7 +121,7 @@ impl VirtualPrinter {
             };
             Slot { head, tray, path, material, colour }
         }).collect();
-        Self { name: self.name.clone(), title: self.title.clone(), kind, heads, slots }
+        Self { kind, heads, slots, ..self.clone() }
     }
 
     pub fn fab_material_slots(&self) -> Vec<String> {
@@ -123,17 +131,37 @@ impl VirtualPrinter {
         }).collect()
     }
 
+    /// The catalogue supplies the model and feed paths. Seed the stock of matching trays
+    /// from the retained loadout, including trays the person deliberately left empty.
+    pub fn twin(name: String, preset: &str, model: &str, heads: usize, places: Vec<(usize, String, SlotPath)>, stock: Vec<Slot>) -> Result<Self, String> {
+        let family = family::of_model(model).filter(|_| !model.is_empty()).ok_or(family::UNSUPPORTED)?;
+        let kind = match family.spools { family::Spools::Units => Kind::Nozzles, family::Spools::OnePerHead => Kind::Toolchanger };
+        kind.check_heads(heads)?;
+        let printer = Self {
+            name, title: format!("{preset} (virtual)"), kind, heads, slots: stock,
+            source: Source::Twin { preset: preset.into(), model: model.into() },
+        };
+        Ok(printer.with_slots(kind, heads, places))
+    }
+
     pub fn model(&self) -> String {
+        if let Source::Twin { model, .. } = &self.source { return model.clone(); }
         let prefix = match self.kind { Kind::Nozzles => family::VIRTUAL_NOZZLES, Kind::Toolchanger => family::VIRTUAL_TOOLCHANGER };
         format!("{prefix} {}", self.name)
     }
 
-    pub fn machine_preset_name(&self) -> String { format!("{} (virtual)", self.title) }
+    pub fn picker_title(&self) -> String {
+        match self.source { Source::Generated => format!("{} (virtual)", self.title), Source::Twin { .. } => self.title.clone() }
+    }
+
+    pub fn machine_preset_name(&self) -> String {
+        match &self.source { Source::Generated => self.picker_title(), Source::Twin { preset, .. } => preset.clone() }
+    }
 }
 
 pub fn presets() -> Vec<VirtualPrinter> {
     let printer = |name: &str, title: &str| VirtualPrinter {
-        name: name.into(), title: title.into(), kind: Kind::Nozzles, heads: 1, slots: Vec::new(),
+        name: name.into(), title: title.into(), source: Source::Generated, kind: Kind::Nozzles, heads: 1, slots: Vec::new(),
     };
     let mut printers: Vec<_> = [
         ("two-materials", "Two materials", Kind::Nozzles, 1, 2, false),
@@ -197,7 +225,7 @@ fn machine(printer: &VirtualPrinter) -> RawPreset {
 
 /// The printers and the process and filament presets all of them can use.
 pub fn builtin_presets(printers: &[VirtualPrinter]) -> Vec<RawPreset> {
-    let mut all: Vec<_> = printers.iter().map(machine).collect();
+    let mut all: Vec<_> = printers.iter().filter(|p| p.source == Source::Generated).map(machine).collect();
     let names: Vec<_> = all.iter().map(|m| m.name.clone()).collect();
     let mut process = preset("process", PROCESS.into());
     process.values.set_vec("compatible_printers", names.clone());
@@ -277,6 +305,9 @@ impl Saved {
         for printer in &self.printers {
             let kind = match printer.kind { Kind::Nozzles => "nozzles", Kind::Toolchanger => "toolchanger" };
             writeln!(text, "printer\t{}\t{}\t{kind}\t{}", printer.name, printer.title, printer.heads).unwrap();
+            if let Source::Twin { preset, model } = &printer.source {
+                writeln!(text, "twin\t{preset}\t{model}").unwrap();
+            }
             for slot in &printer.slots {
                 let path = match slot.path { SlotPath::Shared => "shared", SlotPath::Own => "own", SlotPath::Dedicated => "dedicated" };
                 let colour = slot.colour.map_or_else(|| "-".to_string(), |c| format!("{c:06X}"));
@@ -317,10 +348,17 @@ impl Saved {
                     };
                     let heads = heads.parse().map_err(|_| bad("invalid head count"))?;
                     kind.check_heads(heads).map_err(bad)?;
-                    saved.printers.push(VirtualPrinter { name: (*name).into(), title: (*title).into(), kind, heads, slots: Vec::new() });
+                    saved.printers.push(VirtualPrinter { name: (*name).into(), title: (*title).into(), source: Source::Generated, kind, heads, slots: Vec::new() });
                     header = line_no;
                     unit_heads.clear();
                     trays.clear();
+                }
+                ["twin", preset, model] => {
+                    let printer = saved.printers.last_mut().ok_or_else(|| bad("twin before printer"))?;
+                    if preset.trim().is_empty() || model.trim().is_empty() || printer.source != Source::Generated {
+                        return Err(bad("expected one machine preset and model for the twin"));
+                    }
+                    printer.source = Source::Twin { preset: (*preset).into(), model: (*model).into() };
                 }
                 ["slot", head, tray, path, material, colour] => {
                     let printer = saved.printers.last_mut().ok_or_else(|| bad("slot before printer"))?;
@@ -465,8 +503,25 @@ mod tests {
         assert_eq!(Saved::parse(&text).unwrap(), saved);
         assert_eq!(Saved::parse(&text).unwrap().to_text(), text);
         assert!(Saved::parse(&text.replacen("\tA1\t", "\t?\t", 1)).unwrap_err().contains("line 3:"));
+        let legacy = "printer\told\tOriginal\tnozzles\t1\nslot\t1\tA1\tshared\tPLA\tFFFFFF\n";
+        let original = Saved::parse(legacy).unwrap();
+        assert_eq!(original.printers[0].source, Source::Generated);
+        assert_eq!(original.to_text(), legacy);
+
+        let model = family::FAMILIES[1].models[0];
+        let stock = vec![Slot { head: 0, tray: "A1".into(), path: SlotPath::Own, material: None, colour: None }];
+        let twin = VirtualPrinter::twin("twin-1".into(), "Fixture 0.6", model, 2, vec![
+            (0, "A1".into(), SlotPath::Own), (1, "B1".into(), SlotPath::Own)
+        ], stock).unwrap();
+        assert_eq!(twin.kind, Kind::Toolchanger);
+        assert_eq!(twin.machine_preset_name(), "Fixture 0.6");
+        assert_eq!(twin.model(), model);
+        assert_eq!(twin.slots[0].material, None);
+        assert_eq!(twin.slots[1].material.as_deref(), Some("PLA"));
+        assert!(builtin_presets(std::slice::from_ref(&twin)).iter().all(|p| p.kind != "machine"));
+        saved.printers.push(twin);
         save_to(&path, &saved).unwrap();
-        saved.picked = Some("virtual:four-tools".into());
+        saved.picked = Some("virtual:twin-1".into());
         save_to(&path, &saved).unwrap();
         assert_eq!(load_from(&path).unwrap(), saved);
         fs::remove_file(path).unwrap();

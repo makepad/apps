@@ -39,3 +39,50 @@ pub const UNSUPPORTED_PRINTING: &str = "Printing to this printer isn't supported
 pub const fn printing_supported() -> bool { cfg!(not(any(windows, target_arch = "wasm32"))) }
 pub use model::{NozzleSide, PrinterState};
 pub use secrets::first_config_name;
+
+mod entries {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    pub(super) struct Counter(AtomicUsize);
+
+    impl Counter {
+        pub(super) fn enter(&self) { self.0.fetch_add(1, Ordering::Relaxed); }
+    }
+
+    macro_rules! boundaries {
+        ($($field:ident => $counter:ident),+ $(,)?) => {
+            $(pub(super) static $counter: Counter = Counter(AtomicUsize::new(0));)+
+
+            /// Used by the no-network tests to prove a virtual printer never enters these boundaries.
+            /// Counts only, with no names, hosts, paths or secrets. Nothing logs them.
+            #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+            pub struct EntryCounts { $(pub $field: usize,)+ }
+
+            /// Used by the no-network tests to prove a virtual printer never enters these boundaries.
+            /// Counts only, with no names, hosts, paths or secrets. Nothing logs them.
+            pub fn entry_counts() -> EntryCounts {
+                EntryCounts { $($field: $counter.0.load(Ordering::Relaxed),)+ }
+            }
+        };
+    }
+
+    boundaries! {
+        start => START,
+        config_load => CONFIG_LOAD,
+        config_load_file => CONFIG_LOAD_FILE,
+        credential => CREDENTIAL,
+        mqtt_connect => MQTT_CONNECT,
+        mqtt_tls => MQTT_TLS,
+        pinned_leaf => PINNED_LEAF,
+        storage_session => STORAGE_SESSION,
+        ftps_login => FTPS_LOGIN,
+        ftps_control_tls => FTPS_CONTROL_TLS,
+        ftps_data_tls => FTPS_DATA_TLS,
+        moonraker_http => MOONRAKER_HTTP,
+        moonraker_websocket => MOONRAKER_WEBSOCKET,
+        camera_open => CAMERA_OPEN,
+        rtsp_tls => RTSP_TLS,
+    }
+}
+
+pub use entries::{entry_counts, EntryCounts};

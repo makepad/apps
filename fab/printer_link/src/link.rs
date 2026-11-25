@@ -150,6 +150,7 @@ pub struct PrinterLink { shared: Arc<Shared>, seen: usize }
 
 impl PrinterLink {
     pub fn start(conf_name: &str) -> Self {
+        crate::entries::START.enter();
         Self::start_with(conf_name, run)
     }
 
@@ -363,6 +364,7 @@ pub(crate) struct Transfer {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn storage_session(name: &str) -> Result<crate::ftps::Ftps<crate::ftps::PrinterDialer>, String> {
+    crate::entries::STORAGE_SESSION.enter();
     use crate::{ftps::{Ftps, PrinterDialer}, secrets::PrinterConfig};
     let config = PrinterConfig::load(name).map_err(str::to_string)?;
     let leaf_pin = crate::tls::pinned_leaf(name).ok_or("the printer's certificate is not pinned yet (connect first)")?;
@@ -873,7 +875,7 @@ mod tests {
     fn either_printer_publishes_without_changing_the_other() {
         let start = |name: &str| {
             let mut link = PrinterLink::virtual_printer(crate::VirtualSetup {
-                name: name.into(), model: "Virtual".into(), numbered_heads: false, heads: 1, trays: Vec::new(),
+                name: name.into(), model: "Virtual".into(), numbered_heads: false, nozzle_diameters: vec![0.4], trays: Vec::new(),
             });
             // Drain the worker's first publication, after the initial Connecting revision.
             wait_until("first publication", || link.shared.revision.load(Ordering::Acquire) != 1);
@@ -892,6 +894,41 @@ mod tests {
         };
         check(&mut first, &mut second);
         check(&mut second, &mut first);
+    }
+
+    #[test]
+    fn only_the_real_link_enters_transport() {
+        // Other unit tests use the memory transports in parallel. Count in a process of our own.
+        const CHILD: &str = "FAB_LINK_ENTRY_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "link::tests::only_the_real_link_enters_transport", "--nocapture"])
+                .env(CHILD, "1").status().unwrap();
+            assert!(status.success(), "isolated entry counter test failed");
+            return;
+        }
+
+        const NAME: &str = "entry-fixture";
+        let before = crate::entry_counts();
+        let mut peer = PrinterLink::start_with(NAME, |shared, _| {
+            let printer = FakePrinter::default();
+            let _session = Session::connect(printer, SERIAL, &Secret::new(CODE.to_vec()), Instant::now()).unwrap();
+            publish(&shared, &Snapshot { status: ConnectionStatus::Connected, ..Default::default() });
+        });
+        // The public real constructor reuses the registered memory worker.
+        let real = PrinterLink::start(NAME);
+        wait_until("memory connection", || peer.poll().is_some_and(|s| s.status == ConnectionStatus::Connected));
+        let after = crate::entry_counts();
+        assert_eq!(after.start, before.start + 1);
+        assert_eq!(after.mqtt_connect, before.mqtt_connect + 1);
+        drop((real, peer));
+
+        let mut link = PrinterLink::virtual_printer(crate::VirtualSetup {
+            name: "Virtual fixture".into(), model: "Fixture".into(), numbered_heads: false, nozzle_diameters: vec![0.4], trays: Vec::new(),
+        });
+        link.send(Command::CheckStorage);
+        wait_until("virtual storage answer", || link.poll().is_some_and(|s| s.virtual_printer && s.storage_files.is_some()));
+        assert_eq!(crate::entry_counts(), after, "a virtual link entered a real printer path");
     }
 
     #[test]

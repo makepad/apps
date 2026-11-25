@@ -1715,6 +1715,7 @@ pub struct PrinterPicker {
     /// The selected menu label, shared by successive draws.
     pub title: String,
     pub presets: Vec<(String, String)>,
+    pub twin_presets: Vec<String>,
     pub layout: Option<VirtualControls>,
     pub note: String,
 }
@@ -1725,6 +1726,7 @@ pub struct PrinterPicker {
 pub enum PrintAction {
     /// Switch which printer reports to this panel.
     LinkPrinter(PrinterChoice),
+    MakeTwin(String),
     /// Change the feed paths of the linked virtual printer.
     VirtualLayout { kind: makepad_fab_settings::virtual_printer::Kind, heads: usize, trays: usize, tpu: bool },
     /// Restore a factory layout and its loaded spools to the linked virtual printer.

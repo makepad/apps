@@ -58,8 +58,8 @@ struct PendingTool {
     job: FrameJob<Result<PreparedTool, String>>,
 }
 
-fn validate(source: &str) -> Result<(), String> {
-    let problems = check(source);
+fn validate(source: &str, control: &makepad_score_live::PrepareControl) -> Result<(), String> {
+    let problems = check(source, control)?;
     if problems.is_empty() { Ok(()) } else { Err(format!("the score does not load:\n{}", problems.join("\n"))) }
 }
 
@@ -270,9 +270,9 @@ impl Jobs {
 }
 
 /// Render the WAV and its timing in memory before the writer receives them.
-fn prepare_wav(src: &str, seconds: Option<f64>, seed: Option<u64>) -> Result<(Vec<u8>, Json), String> {
-    let rendered = makepad_score_live::render(src, &RenderOpts { rate: 48_000.0, seconds, seed, params: Vec::new(), start: None, held: Vec::new() }, &NoSamples)
-        .map_err(|diags| diags.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("; "))?;
+fn prepare_wav(src: &str, seconds: Option<f64>, seed: Option<u64>, control: &makepad_score_live::PrepareControl) -> Result<(Vec<u8>, Json), String> {
+    let rendered = makepad_score_live::render(src, &RenderOpts { rate: 48_000.0, seconds, seed, params: Vec::new(), start: None, held: Vec::new() }, &NoSamples, control)
+        .map_err(|e| e.describe(|diags| diags.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("; ")))?;
     let wav = makepad_audio_synth::wav::stereo_wav_16(&rendered.left, &rendered.right, 48_000);
     Ok((wav, json::obj(vec![
         ("seconds", num(rendered.seconds())),
@@ -369,8 +369,8 @@ pub fn changed_lines(before: &str, after: &str, context: usize) -> String {
 
 /// The problems that keep `source_text` from being written: the library's
 /// `score_check` (its loops run for 8 bars).
-pub fn check(source_text: &str) -> Vec<String> {
-    tools::check_diags(source_text).iter().map(|d| d.to_string()).collect()
+pub fn check(source_text: &str, control: &makepad_score_live::PrepareControl) -> Result<Vec<String>, String> {
+    Ok(tools::check_diags(source_text, control).map_err(|e| e.to_string())?.iter().map(|d| d.to_string()).collect())
 }
 
 #[cfg(test)]
@@ -394,7 +394,7 @@ mod tests {
         let dir = temp_dir("render");
         let path = dir.join("techno.wav");
         let source = makepad_score_live::templates::template("techno").unwrap();
-        let (wav, out) = super::prepare_wav(source, Some(2.0), None).unwrap();
+        let (wav, out) = super::prepare_wav(source, Some(2.0), None, &makepad_score_live::PrepareControl::default()).unwrap();
         let out = super::write_file(&path, wav, out).unwrap();
         let bytes = std::fs::read(&path).unwrap();
         assert!(bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WAVE");
@@ -493,14 +493,16 @@ impl Desk {
                 };
             }
         }
+        // not cancellable yet: the WAV output request takes it in 3a-2b
+        let control = makepad_score_live::PrepareControl::default();
         let src = source.clone();
         let job = match cx.task_pool().submit_frame_job(Class::Visible, move || {
             if save {
                 // Saving a draft also preserves scores with diagnostics.
                 Ok((src.as_bytes().to_vec(), Json::Obj(Vec::new())))
             } else {
-                validate(&src)?;
-                prepare_wav(&src, seconds, seed)
+                validate(&src, &control)?;
+                prepare_wav(&src, seconds, seed, &control)
             }
         }) {
             Ok(job) => job,
@@ -635,8 +637,10 @@ impl Desk {
             }
         }
         self.frame = cx.new_next_frame();
+        // not cancellable yet: the checked edit request takes it in 3a-2b
+        let control = makepad_score_live::PrepareControl::default();
         self.jobs.submit_tool(cx, "edit", Some(self.revision), move || {
-            validate(&next)?;
+            validate(&next, &control)?;
             Ok(PreparedTool::Edit { source: next, title, fields: Vec::new() })
         })
     }
@@ -649,9 +653,11 @@ impl Desk {
                 let open = self.source.clone();
                 let args = args.clone();
                 self.frame = cx.new_next_frame();
-                self.jobs.submit_tool(cx, "check", None, move || tools::call("score_check", &args, Some(&open)).map(PreparedTool::Reply))
+                // not cancellable yet: the supplied-source check takes it in 3a-2b
+                let control = makepad_score_live::PrepareControl::default();
+                self.jobs.submit_tool(cx, "check", None, move || tools::call("score_check", &args, Some(&open), &control).map(PreparedTool::Reply))
             }
-            "score_guide" | "instrument_search" | "morph_params" | "tandem_params" | "tandem_patches" | "preset_search" => match tools::call(name, args, Some(&self.source)) {
+            "score_guide" | "instrument_search" | "morph_params" | "tandem_params" | "tandem_patches" | "preset_search" => match tools::metadata_only(name, args) {
                 Ok(value) => ok(value),
                 Err(message) => refused(message),
             },
@@ -678,6 +684,8 @@ impl Desk {
                 let edits = edits.clone();
                 let mut next = self.source.clone();
                 self.frame = cx.new_next_frame();
+                // not cancellable yet: the checked edit request takes it in 3a-2b
+                let control = makepad_score_live::PrepareControl::default();
                 self.jobs.submit_tool(cx, "edit", Some(self.revision), move || {
                     for (i, edit) in edits.iter().enumerate() {
                         let (Some(old), Some(new)) = (edit.get("old").and_then(Json::as_str), edit.get("new").and_then(Json::as_str)) else {
@@ -689,7 +697,7 @@ impl Desk {
                             n => return Err(format!("edit {}: `old` is in the score {n} times: give more of it", i + 1)),
                         }
                     }
-                    validate(&next)?;
+                    validate(&next, &control)?;
                     Ok(PreparedTool::Edit { source: next, title: None, fields: Vec::new() })
                 })
             }
@@ -768,7 +776,9 @@ impl Desk {
                 let args = args.clone();
                 let open = self.source.clone();
                 self.frame = cx.new_next_frame();
-                Answer::Later(self.jobs.spawn(cx, Class::Visible, move || tools::listen_args(&args, Some(&open)).map(|(value, _)| value)))
+                // not cancellable yet: the listen job takes it in 3a-2b
+                let control = makepad_score_live::PrepareControl::default();
+                Answer::Later(self.jobs.spawn(cx, Class::Visible, move || tools::listen_args(&args, Some(&open), &control).map(|(value, _)| value)))
             }
             "score_set" => {
                 let Some(live) = &self.live else { return refused("the score is not loaded") };

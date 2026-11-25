@@ -462,7 +462,7 @@ mod tests {
         slot().set_doc(doc.clone()).expect("the slot takes the score");
         slot().pump().expect("the slot prepares");
         let live = LiveScore::new_pumped(LiveConfig { instance: SLOT.into(), lookahead: 0.15, clock: engine.clock() }, TRANSPORT);
-        live.set_source(source);
+        live.set_source(source, &makepad_score_live::PrepareControl::default());
         engine.set_playing(true);
         let (mut l, mut r) = (vec![0.0f32; 512], vec![0.0f32; 512]);
         let mut peak = 0.0f32;

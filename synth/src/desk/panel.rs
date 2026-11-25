@@ -94,7 +94,7 @@ fn maker_system() -> &'static str {
 /// A short conversation with `system`: one turn, its whole answer (what
 /// came so far into `seen[k]`).
 pub(super) fn write_with(system: &str, text: String, cancel: &AtomicBool, monitor: &TurnMonitor, piece: &mut dyn FnMut(&str)) -> Result<String, String> {
-    crate::writer::turn(system, &[text], cancel, monitor, piece)
+    crate::writer::turn(system, &[text], &|| cancel.load(std::sync::atomic::Ordering::Relaxed), monitor, piece)
 }
 
 /// What a panel gesture did, for the status tool: a measure that it was
@@ -751,13 +751,15 @@ impl Desk {
         let seconds = (doc.beats_per_bar() * 2.0 * 60.0 / doc.clock.bpm.max(20.0)).min(8.0);
         let start = makepad_score_live::audition::first_beat(doc, &[node.to_string()]);
         let (node, name, choices) = (node.to_string(), gen.to_string(), choices.to_vec());
+        // not cancellable yet: the generator job takes it in 3a-2b
+        let control = makepad_score_live::PrepareControl::default();
         let job = cx.task_pool().submit_frame_job(Class::Visible, move || {
             let edits = generate::generate(&source, &node, &name, &choices)?;
-            let next = generate::apply(&source, &node, &edits)?;
+            let next = generate::apply(&source, &node, &edits, &control)?;
             let code = edits.iter().map(|e| format!("{}: {}", e.field, e.value.as_deref().unwrap_or("(removed)"))).collect::<Vec<_>>().join("\n");
             if write { return Ok((code, Generated::Write(next))); }
             let solo = source::set_field(&next, &node, "solo", "true").and_then(|s| apply_splices(&next, 0, &[s])).unwrap_or(next);
-            let (left, right, rate) = makepad_score_live::audition::render_in_place(&solo, start, seconds, 48_000.0)?;
+            let (left, right, rate) = makepad_score_live::audition::render_in_place(&solo, start, seconds, 48_000.0, &control)?;
             let peak = left.iter().chain(&right).fold(0.0f32, |m, x| m.max(x.abs()));
             let rms = (left.iter().chain(&right).map(|x| (*x as f64).powi(2)).sum::<f64>() / (left.len() + right.len()).max(1) as f64).sqrt() as f32;
             let db = |x: f32| if x > 1e-9 { (20.0 * x.log10() * 10.0).round() / 10.0 } else { -180.0 };

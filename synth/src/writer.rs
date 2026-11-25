@@ -7,12 +7,11 @@
 use makepad_ai_services::engine::models::build_model;
 use makepad_ai_services::engine::ModelEvent;
 use makepad_music_iter::gen::{TurnMonitor, Writer};
-use std::sync::atomic::{AtomicBool, Ordering};
 
 /// One turn: `turns` alternate user, assistant, user …; the last is the
 /// ask. Each piece of the answer goes to `delta` as it comes.
-pub fn turn(system: &str, turns: &[String], cancel: &AtomicBool, monitor: &TurnMonitor, delta: &mut dyn FnMut(&str)) -> Result<String, String> {
-    if cancel.load(Ordering::Relaxed) {
+pub fn turn(system: &str, turns: &[String], cancel: &dyn Fn() -> bool, monitor: &TurnMonitor, delta: &mut dyn FnMut(&str)) -> Result<String, String> {
+    if cancel() {
         return Err("stopped".into());
     }
     let settings = makepad_app_aichat::AiSettings::load();
@@ -41,7 +40,7 @@ pub fn turn(system: &str, turns: &[String], cancel: &AtomicBool, monitor: &TurnM
     // The model ends here too: closing a live CLI can wait for its child.
     makepad_widgets::makepad_platform::thread::without_permit(move || {
         loop {
-            if cancel.load(Ordering::Relaxed) {
+            if cancel() {
                 model.cancel();
                 return Err("stopped".into());
             }
@@ -74,7 +73,7 @@ pub struct AiWriter {
 }
 
 impl Writer for AiWriter {
-    fn chat(&self, system: &str, turns: &[String], cancel: &AtomicBool) -> Result<String, String> {
+    fn chat(&self, system: &str, turns: &[String], cancel: &dyn Fn() -> bool) -> Result<String, String> {
         turn(system, turns, cancel, &self.monitor, &mut |_| {})
     }
 

@@ -22,9 +22,8 @@ use makepad_strict_json::{self as json, Value as Json};
 use makepad_widgets::makepad_platform::file_dialogs::{FileDialog, FileDialogAction};
 use makepad_widgets::*;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use makepad_score_live::PrepareControl;
 use std::sync::mpsc::{channel, Receiver};
-use std::sync::Arc;
 
 script_mod! {
     use mod.prelude.widgets.*
@@ -161,13 +160,13 @@ struct Arranging {
     title: String,
     job: SongJob<(String, String)>,
     progress: Receiver<String>,
-    cancel: Arc<AtomicBool>,
+    cancel: PrepareControl,
     monitor: TurnMonitor,
 }
 
 impl Drop for Arranging {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        self.cancel.cancel();
         self.job.cancel();
     }
 }
@@ -457,7 +456,7 @@ impl SongLibrary {
         let title = entry.label();
         let writer = AiWriter::default();
         let monitor = writer.monitor.clone();
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = PrepareControl::default();
         let flag = cancel.clone();
         let job = match cx.task_pool().submit_frame_job(Class::Background, move || {
             let (arrangement, source) = open_entry(&entry)?;
@@ -566,12 +565,14 @@ pub fn tool(cx: &mut Cx, _ui: &WidgetRef, desk: &mut Desk, name: &str, args: &Js
     }
     let args = args.clone();
     desk.frame = cx.new_next_frame();
+    // not cancellable yet: the MIDI open request takes it in 3a-2b
+    let control = makepad_score_live::PrepareControl::default();
     desk.jobs.submit_tool(cx, "edit", Some(desk.revision), move || {
         let entries = index::load(&index::index_path()).map_err(|e| format!("the song library is not installed on this machine ({e}): install it from Resources"))?;
         let (entry, bytes) = tools::song(&entries, args.get("song").and_then(Json::as_str).unwrap_or(""))?;
         let presets = args.get("presets").and_then(Json::as_bool).unwrap_or(false);
         let imported = import::import(&bytes, &tools::about(&entry), &Options { presets, ..Options::default() })?;
-        let problems = crate::desk::run::check(&imported.source);
+        let problems = crate::desk::run::check(&imported.source, &control)?;
         if !problems.is_empty() {
             return Err(format!("the imported score does not load:\n{}", problems.join("\n")));
         }
@@ -615,7 +616,7 @@ mod tests {
         assert!(is_music_file(&path));
         let (title, source) = import_file(&path).unwrap();
         assert_eq!(title, "little arp");
-        assert!(crate::desk::run::check(&source).is_empty(), "{:?}", crate::desk::run::check(&source));
+        assert!(crate::desk::run::check(&source, &PrepareControl::default()).unwrap().is_empty(), "{:?}", crate::desk::run::check(&source, &PrepareControl::default()).unwrap());
         std::fs::remove_file(&path).unwrap();
         assert!(import_file(Path::new("/nowhere/x.txt")).is_err());
         assert!(!is_music_file(Path::new("notes.txt")));

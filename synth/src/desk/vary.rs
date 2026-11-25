@@ -94,7 +94,7 @@ fn same_kind(left: &Option<VaryAction>, right: &Option<VaryAction>) -> bool {
     }
 }
 
-fn prepare_action(source: &str, shaders: &Arc<CompiledShaders>, node: &str, action: Option<VaryAction>,
+fn prepare_action(control: &makepad_score_live::PrepareControl, source: &str, shaders: &Arc<CompiledShaders>, node: &str, action: Option<VaryAction>,
     previous: Option<Part>, cards: Vec<Part>, seed: u64, region: Option<(f64, f64)>, requested_region: Option<(f64, f64)>,
 ) -> Result<(Part, PreparedAction), String> {
     let loaded = shaders.evaluate(source).map_err(|errors| errors.into_iter().map(|d| d.message).collect::<Vec<_>>().join("; "))?;
@@ -111,18 +111,18 @@ fn prepare_action(source: &str, shaders: &Arc<CompiledShaders>, node: &str, acti
             PreparedAction::Cards(made)
         }
         Some(VaryAction::Audition(Some(i))) => {
-            let next = if i == 0 { None } else { Some(vary::apply_prepared(source, node, card(i)?, Some(shaders))?) };
+            let next = if i == 0 { None } else { Some(vary::apply_prepared(source, node, card(i)?, Some(shaders), control)?) };
             PreparedAction::Audition(i, next)
         }
         Some(VaryAction::Apply(i)) => {
             let part = card(i)?.clone();
-            let next = vary::apply(source, node, &part)?;
+            let next = vary::apply(source, node, &part, control)?;
             PreparedAction::Write(part, next)
         }
         Some(VaryAction::Merge(picks)) => {
             let parts: Vec<_> = std::iter::once(&original).chain(cards.iter()).collect();
             let merged = vary::merge(&parts, &picks);
-            let next = vary::apply(source, node, &merged)?;
+            let next = vary::apply(source, node, &merged, control)?;
             PreparedAction::Write(merged, next)
         }
         Some(action) => PreparedAction::Controls(action),
@@ -289,8 +289,10 @@ impl Desk {
                         let previous = voice.original.clone();
                         let cards = voice.cards.iter().map(|c| c.1.clone()).collect();
                         let (seed, region, requested_region) = (voice.seed, voice.region, request.region);
+                        // not cancellable yet: the panel action takes it in 3a-2b
+                        let control = makepad_score_live::PrepareControl::default();
                         cx.task_pool().submit_frame_job(Class::Visible, move || {
-                            prepare_action(&source, &shaders, &node, action, previous, cards, seed, region, requested_region)
+                            prepare_action(&control, &source, &shaders, &node, action, previous, cards, seed, region, requested_region)
                         }).map_err(|error| error.to_string())
                     }
                     _ => Err("the current score has not loaded".to_string()),

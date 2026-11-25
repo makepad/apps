@@ -1367,8 +1367,10 @@ impl Desk {
             self.audition = None;
             self.panel.preview = None;
             if let Some((_, previous)) = self.audition_job.take() { previous.cancel(); }
+            // not cancellable yet: the key or pad audition takes it in 3a-2b
+            let control = makepad_score_live::PrepareControl::default();
             match cx.task_pool().submit_frame_job(Class::Visible, move || {
-                let rendered = audition::render_key(&choice, &held, 48_000.0);
+                let rendered = audition::render_key(&choice, &held, 48_000.0, &control);
                 (format!("key:{node}"), rendered.map(|(l, r, rate)| (l, r, rate, None)))
             }) {
                 Ok(job) => self.audition_job = Some((self.revision, job)),
@@ -1424,10 +1426,13 @@ impl Desk {
                 });
                 let seconds = (2.0 * bar * 60.0 / bpm).min(8.0);
                 let (source, node, c) = (self.source.clone(), node.clone(), c.clone());
+                // not cancellable yet: the instrument audition takes it in 3a-2b
+                let control = makepad_score_live::PrepareControl::default();
                 match cx.task_pool().submit_frame_job(Class::Visible, move || {
-                    let rendered = match audition::in_place(&source, &node, &c, ahead.map(|(song, _)| song)) {
-                        Some((candidate, start)) => audition::render_in_place(&candidate, start, seconds, 48_000.0),
-                        None => audition::render_phrase(&c, 48_000.0),
+                    let rendered = match audition::in_place(&source, &node, &c, ahead.map(|(song, _)| song), &control) {
+                        Ok(Some((candidate, start))) => audition::render_in_place(&candidate, start, seconds, 48_000.0, &control),
+                        Err(reason) => Err(reason),
+                        Ok(None) => audition::render_phrase(&c, 48_000.0, &control),
                     };
                     (key, rendered.map(|(l, r, rate)| (l, r, rate, ahead.map(|(_, at)| at))))
                 }) {

@@ -564,7 +564,7 @@ impl BatchDesk {
         let dispatch = Arc::new(move |work: Box<dyn FnOnce() + Send>| {
             pool.submit(Class::Background, work).map(|job| job.detach()).map_err(|e| e.to_string())
         });
-        match Batch::start_on(Arc::new(writer), request, count, None, dispatch) {
+        match Batch::start_on(Arc::new(writer), request, count, None, dispatch, &makepad_score_live::PrepareControl::default()) {
             Ok((b, run)) => {
                 self.monitor = monitor;
                 self.not_responding = false;

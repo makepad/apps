@@ -282,6 +282,15 @@ script_mod! {
                                 FabTip{ place: TipPlace.Right text: "Draw a copper zone: drag its rectangle on the active copper layer; it fills with the net of the copper where the drag starts, else ground"
                                     t_zone := mod.widgets.FabTool{ a11y: {label: "Draw a copper zone"} draw_icon +: { svg: crate_resource("self://resources/icons/zone.svg") } }
                                 }
+                                FabTip{ place: TipPlace.Right text: "Drag a rectangle to replace the outer board outline"
+                                    t_outline := mod.widgets.FabTool{ a11y: {label: "Outline"} draw_icon +: { svg: crate_resource("self://resources/icons/shape.svg") } }
+                                }
+                                FabTip{ place: TipPlace.Right text: "Drag a keepout for copper and parts on the active layer"
+                                    t_keepout := mod.widgets.FabTool{ a11y: {label: "Keepout"} draw_icon +: { svg: crate_resource("self://resources/icons/no_connect.svg") } }
+                                }
+                                FabTip{ place: TipPlace.Right text: "Drag a rectangular cutout through the board"
+                                    t_cutout := mod.widgets.FabTool{ a11y: {label: "Cutout"} draw_icon +: { svg: crate_resource("self://resources/icons/cut_box.svg") } }
+                                }
                                 FabTip{ place: TipPlace.Right text: "Measure a distance: drag from one point to another"
                                     t_measure := mod.widgets.FabTool{ a11y: {label: "Measure a distance"} draw_icon +: { svg: crate_resource("self://resources/icons/measure.svg") } }
                                 }

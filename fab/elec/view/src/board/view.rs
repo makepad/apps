@@ -812,7 +812,7 @@ struct PaneState {
     /// The Measure tool's ruler (from, to), world mm, drawn until the next press or Escape.
     ruler: Option<[[f64; 2]; 2]>,
     /// The Zone tool's rectangle while it is dragged, world mm (min x, min y, max x, max y).
-    zone_box: Option<[f64; 4]>,
+    drag_box: Option<[f64; 4]>,
     /// The Select marquee while it is dragged.
     marquee: Option<BoardMarquee>,
     /// The strip's height as one column, measured while it stands so: past the pane's height
@@ -1676,13 +1676,13 @@ impl BoardPane {
             // Escape with no drag running: away with the ruler, and out of the armed tool.
             CanvasInput::Escape if self.st.armed != Armed::default() || self.st.ruler.is_some() => {
                 self.st.ruler = None;
-                self.st.zone_box = None;
+                self.st.drag_box = None;
                 self.set_armed(cx, self.st.armed.escape());
                 self.redraw(cx);
             }
             // Via places where it is clicked; Zone and Measure act on drags only.
             CanvasInput::Click { at, .. } if self.st.armed.tool == BoardTool::Via => self.place_via(cx, at),
-            CanvasInput::Click { .. } if matches!(self.st.armed.tool, BoardTool::Zone | BoardTool::Measure) => {}
+            CanvasInput::Click { .. } if self.tool_drags() => {}
             CanvasInput::DragStart { from, at, .. } if self.tool_drags() => {
                 self.st.press_at = Some(from);
                 self.tool_drag(cx, at, false);
@@ -2175,7 +2175,7 @@ impl BoardPane {
             let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
             let label = format!("{:.3} mm   dx {:.3}   dy {:.3}", dx.hypot(dy), dx, dy);
             ([a[0], a[1], b[0], b[1]], 0.0, Some((dvec2(b[0] as f64 + 10.0, b[1] as f64 + 6.0), label)))
-        } else if let Some(z) = self.st.zone_box {
+        } else if let Some(z) = self.st.drag_box {
             let (a, b) = (local([z[0], z[1]]), local([z[2], z[3]]));
             ([a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])], 1.0, None)
         } else if let Some([from, to]) = self.rubber() {
@@ -2891,11 +2891,11 @@ impl BoardPane {
 
     /// Whether the armed tool takes drags (Zone, Measure).
     fn tool_drags(&self) -> bool {
-        matches!(self.st.armed.tool, BoardTool::Zone | BoardTool::Measure)
+        matches!(self.st.armed.tool, BoardTool::Zone | BoardTool::Outline | BoardTool::Keepout | BoardTool::Cutout | BoardTool::Measure)
     }
 
-    /// A Zone or Measure drag from where its press went down to world `to`; `done` on release:
-    /// the ruler stays until the next press, the zone is added. O(1) per move.
+    /// A rectangle or Measure drag from where its press went down to world `to`; `done` on release:
+    /// the ruler stays until the next press, a rectangle commits one edit. O(1) per move.
     fn tool_drag(&mut self, cx: &mut Cx, to: [f64; 2], done: bool) {
         let Some(from) = self.st.press_at else { return };
         match self.st.armed.tool {
@@ -2905,11 +2905,11 @@ impl BoardPane {
                     self.set_armed(cx, self.st.armed.done());
                 }
             }
-            BoardTool::Zone => {
+            tool @ (BoardTool::Zone | BoardTool::Outline | BoardTool::Keepout | BoardTool::Cutout) => {
                 let rect = [from[0].min(to[0]), from[1].min(to[1]), from[0].max(to[0]), from[1].max(to[1])];
-                self.st.zone_box = (!done).then_some(rect);
+                self.st.drag_box = (!done).then_some(rect);
                 if done {
-                    self.add_zone(cx, from, rect);
+                    self.add_rectangle(cx, tool, from, rect);
                     self.set_armed(cx, self.st.armed.done());
                 }
             }
@@ -2956,15 +2956,29 @@ impl BoardPane {
         }
     }
 
-    /// The Zone tool's release: a zone over the grid-snapped rectangle on the active copper layer,
-    /// of the net of the copper where the drag began, else ground (`plan::zone`); one undo step.
-    fn add_zone(&mut self, cx: &mut Cx, from: [f64; 2], rect: [f64; 4]) {
+    /// Commit the grid-snapped drag with the same shape plan as the catalog action.
+    fn add_rectangle(&mut self, cx: &mut Cx, tool: BoardTool, from: [f64; 2], rect: [f64; 4]) {
         let Some(design) = self.design(cx) else { return };
         let Some(draw) = self.st.drawn.clone() else { return };
-        let net = self.net_at(&draw, from);
-        let layer = self.st.active.filter(|l| draw.board.copper_set().has(*l)).unwrap_or(LayerId::F_CU);
         let area = fab_elec_core::BBox::new(self.snapped([rect[0], rect[1]]), self.snapped([rect[2], rect[3]]));
-        match plan::zone(&design, draw.unit, area, net, layer) {
+        let points = plan::rect_points(area);
+        let edit = match tool {
+            BoardTool::Zone => {
+                let layer = self.st.active.filter(|l| draw.board.copper_set().has(*l)).unwrap_or(LayerId::F_CU);
+                plan::zone(&design, draw.unit, area, self.net_at(&draw, from), layer)
+            }
+            BoardTool::Outline => plan::outline(&design, draw.unit, &points),
+            BoardTool::Keepout => {
+                let active = self.st.active.unwrap_or(LayerId::F_CU);
+                let layer = if draw.board.copper_set().has(active) { active }
+                    else if active.side() == fab_elec_core::LayerSide::Back { LayerId::B_CU }
+                    else { LayerId::F_CU };
+                plan::keepout(&design, draw.unit, &points, fab_elec_core::LayerSet::one(layer), fab_elec_parts::Forbid::ALL, "Keep clear")
+            }
+            BoardTool::Cutout => plan::cutout(&design, draw.unit, &points, "Cutout"),
+            _ => return,
+        };
+        match edit {
             Ok(plan) => {
                 log!("fab.board: {}", plan.label);
                 self.clear_note(cx);

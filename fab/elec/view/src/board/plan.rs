@@ -387,6 +387,74 @@ fn stitch_clear(board: &Board, fills: &fab_elec_design::engines::BoardResults, v
     true
 }
 
+/// Corners of a drag rectangle, in contour order. Both drag directions have the same result.
+pub fn rect_points(bounds: BBox) -> [P; 4] {
+    [bounds.min, P::new(bounds.max.x, bounds.min.y), bounds.max, P::new(bounds.min.x, bounds.max.y)]
+}
+
+/// Validate the drawn ring before turning it into a PolySet, whose normalisation would
+/// otherwise remove crossings. An explicit closing point and stationary clicks are harmless.
+fn drawn_ring(points: &[P]) -> Result<Vec<P>, String> {
+    use fab_elec_core::geom::orient;
+    let mut ring = points.to_vec();
+    ring.dedup();
+    if ring.first() == ring.last() { ring.pop(); }
+    if ring.iter().collect::<HashSet<_>>().len() < 3 {
+        return Err("a contour needs at least three distinct points".into());
+    }
+    if ring.iter().all(|&p| orient(ring[0], ring[1], p) == 0) {
+        return Err("the contour has zero area".into());
+    }
+    let edges = || ring.iter().copied().zip(ring.iter().copied().cycle().skip(1));
+    for (i, (a, b)) in edges().enumerate() {
+        let next = ring[(i + 2) % ring.len()];
+        if orient(a, b, next) == 0 && !BBox::new(a, next).contains(b) {
+            return Err("the contour crosses itself".into());
+        }
+        for (j, (c, d)) in edges().enumerate().skip(i + 2) {
+            if i == 0 && j + 1 == ring.len() { continue; }
+            if BBox::new(a, b).intersects(&BBox::new(c, d))
+                && orient(a, b, c).signum() * orient(a, b, d).signum() <= 0
+                && orient(c, d, a).signum() * orient(c, d, b).signum() <= 0 {
+                return Err("the contour crosses itself".into());
+            }
+        }
+    }
+    Ok(ring)
+}
+
+fn drawn_contour(points: &[P]) -> Result<fab_elec_core::Contour, String> {
+    let ring = drawn_ring(points)?;
+    let path = ring[1..].iter().copied().fold(fab_elec_core::Path::new(ring[0]), fab_elec_core::Path::line);
+    Ok(fab_elec_core::Contour::new(path))
+}
+
+/// Replace the outer (first) contour. Every subsequent contour keeps its path and position.
+pub fn outline(design: &Design, unit: BoardId, contour: &[P]) -> Result<Plan, String> {
+    let board = design.unit(unit).and_then(|u| u.board.as_deref()).ok_or("no board here")?;
+    let mut contours = vec![drawn_contour(contour)?];
+    contours.extend(board.outline.iter().skip(1).cloned());
+    Ok(Plan { ops: vec![DesignOp::Board { unit, op: BoardOp::SetOutline(contours) }], label: "Set board outline".into() })
+}
+
+/// Add one authored keepout. Copper and parts already in the area are checked by DRC.
+pub fn keepout(design: &Design, unit: BoardId, area: &[P], layers: LayerSet, forbid: fab_elec_parts::Forbid,
+    reason: &str) -> Result<Plan, String> {
+    let board = design.unit(unit).and_then(|u| u.board.as_deref()).ok_or("no board here")?;
+    let item = fab_elec_board::BoardKeepout { id: ItemId(board.next_item), area: PolySet::from_ring_nonzero(drawn_ring(area)?),
+        layers, forbid, reason: reason.to_owned(), origin: Origin::Authored, z: None };
+    Ok(Plan { ops: vec![DesignOp::Board { unit, op: BoardOp::Add(Item::Keepout(item)) }], label: "Add keepout".into() })
+}
+
+/// Add one named, authored board cutout.
+pub fn cutout(design: &Design, unit: BoardId, contour: &[P], name: &str) -> Result<Plan, String> {
+    let board = design.unit(unit).and_then(|u| u.board.as_deref()).ok_or("no board here")?;
+    let item = fab_elec_board::Cutout { id: ItemId(board.next_item), contour: drawn_contour(contour)?,
+        name: name.to_owned(), origin: Origin::Authored };
+    let label = if name.is_empty() || name == "Cutout" { "Add cutout".to_owned() } else { format!("Add cutout {name}") };
+    Ok(Plan { ops: vec![DesignOp::Board { unit, op: BoardOp::Add(Item::Cutout(item)) }], label })
+}
+
 /// The Zone tool's drag: a copper zone over the rectangle `area` on `layer`, of `net` (the copper
 /// where the drag started) or else the circuit's ground. One `BoardOp::Add`, below every zone it
 /// overlaps (priority 0). `Err` is the chip text.
@@ -895,6 +963,59 @@ mod tests {
     use super::*;
     use fab_elec_core::{BBox, BlockId, FeatureRef, PolySet, SolverId, P};
     use std::sync::Arc;
+
+    #[test]
+    fn drawn_shapes_commit_once_and_undo_with_inner_contours_intact() {
+        use fab_elec_core::{Canon, Contour};
+        use fab_elec_parts::Forbid;
+        let mut design = fab_elec_fixtures::ledctl();
+        let unit = design.units[0].id;
+        let board = Arc::make_mut(design.units[0].board.as_mut().unwrap());
+        let inner = Contour::circle(P::mm(4.0, 6.0), 500_000);
+        board.outline.push(inner.clone());
+        let before = board.content_hash();
+        let p = [P::new(0, 0), P::new(0, 60), P::new(30, 30), P::new(60, 60), P::new(60, 0)];
+        let contour = Contour::new(p[1..].iter().copied().fold(fab_elec_core::Path::new(p[0]), fab_elec_core::Path::line));
+        let layers = LayerSet::one(LayerId::B_CU);
+        let plans = [outline(&design, unit, &p).unwrap(), keepout(&design, unit, &p, layers, Forbid::VIAS, "fixture").unwrap(),
+            cutout(&design, unit, &p, "slot").unwrap()];
+        for plan in plans {
+            let [DesignOp::Board { op, .. }] = plan.ops.as_slice() else { panic!("one board op for {}", plan.label) };
+            match op {
+                BoardOp::SetOutline(rings) => assert_eq!(rings, &[contour.clone(), inner.clone()]),
+                BoardOp::Add(Item::Keepout(k)) => {
+                    assert_eq!(k.area, PolySet::from_ring_nonzero(p.to_vec()));
+                    assert_eq!((k.layers, k.forbid, k.reason.as_str(), &k.origin), (layers, Forbid::VIAS, "fixture", &Origin::Authored));
+                }
+                BoardOp::Add(Item::Cutout(c)) => assert_eq!((&c.contour, c.name.as_str(), &c.origin), (&contour, "slot", &Origin::Authored)),
+                _ => panic!("unexpected op for {}", plan.label),
+            }
+            let steps = design.apply_all(&plan.ops, false).unwrap();
+            let [step] = steps.as_slice() else { panic!("one undo step for {}", plan.label) };
+            design.apply_all(&step.inverse(), true).unwrap();
+            assert_eq!(design.units[0].board.as_ref().unwrap().content_hash(), before);
+        }
+    }
+
+    #[test]
+    fn drawn_shapes_validate_the_input_ring_before_normalisation() {
+        let design = fab_elec_fixtures::ledctl();
+        let unit = design.units[0].id;
+        let p = P::new;
+        for (points, why) in [
+            (vec![p(1, 2), p(3, 4), p(1, 2)], "three distinct"),
+            (vec![p(0, 0), p(2, 1), p(4, 2)], "zero area"),
+            (vec![p(0, 0), p(5, 5), p(0, 4), p(4, 0)], "crosses itself"),
+            (vec![p(0, 0), p(4, 0), p(2, 0), p(2, 4)], "crosses itself"),
+        ] {
+            for result in [outline(&design, unit, &points), cutout(&design, unit, &points, "slot"),
+                keepout(&design, unit, &points, LayerSet::one(LayerId::F_CU), fab_elec_parts::Forbid::ALL, "")] {
+                assert!(result.unwrap_err().contains(why));
+            }
+        }
+        let closed = [p(0, 0), p(2, 0), p(2, 0), p(4, 0), p(4, 4), p(0, 0)];
+        assert!(outline(&design, unit, &closed).is_ok(), "redundant vertices still describe a triangle");
+    }
 
     #[test]
     fn stitch_rows_clear_holes_and_accept_tangent_disks_across_tile_seams() {

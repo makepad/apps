@@ -57,7 +57,7 @@ const DISTRIBUTE: ActionDef = ActionDef {
 
 const PLACE: ActionDef = ActionDef {
     name: "elec.place", label: "Place parts", group: "Board", risk: Risk::Edit, keys: "",
-    help: "Place parts on legal spots; locked parts stay fixed. @legalise moves illegally placed parts to the nearest legal spots. @place is a job that answers when it ends: parts go where their nets and the routing demand pull them, round the parts that stand, and a part with no room goes in the row under the board. Placing a part again takes the router's tracks and vias off its nets (authored and locked copper stay): route after placing.",
+    help: "Place parts on legal spots; locked parts stay fixed. @legalise moves illegally placed parts to the nearest legal spots. @place is a job that answers when it ends: parts go where their nets and the routing demand pull them, round the parts that stand, and a part with no room goes in the row under the board. A part placed again (its pose changes) takes off the unlocked tracks and vias laid to its old spot, hand-drawn ones included (the answer counts them by part in hand_drawn_removed; one undo brings them back), and the router's copper its new spot collides with; the rest of its nets and locked copper stay: route after placing.",
     returns: PART_PLACE.returns, inputs: &[],
     fields: &[
         FieldDef { required: false, help: "Part references or paths, comma-separated. @legalise: empty selects every unlocked part on the board. @place: empty selects the circuit's parts the board does not place yet and those outside its outline; named parts are placed again.", ..PARTS },

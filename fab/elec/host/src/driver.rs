@@ -1092,8 +1092,8 @@ fn route_args(unit: BoardId, nets: &[fab_elec_core::NetId], method: Method, rero
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fab_elec_board::{Anchor, BoardOp, Factories};
-    use fab_elec_core::{Canon, ContentHash, LayerId, NetId, P};
+    use fab_elec_board::{Anchor, BoardOp, Factories, Origin, Track};
+    use fab_elec_core::{mm, Canon, ContentHash, LayerId, NetId, PadIx, Path, P};
     use fab_elec_design::{Design, DesignOp, Resolved};
     use fab_elec_fixtures::ledctl;
     use fab_elec_route::{scope_nets, Gesture, GestureKind, ProposalId, RouteInbox, RouteMetrics, RouteProposal, RouteScope, SampleCause, SampleRefused, Tier, Work};
@@ -2111,6 +2111,26 @@ mod tests {
         // Without pours no fill job stands between a commit and the next job's start, so every
         // wait below is on a worker event (`show`).
         board.zones.clear();
+        // A hand-drawn track from lamps[3].d to its resistor, the LED moved a quarter of the way
+        // to the board's middle, off where its nets pull it: placing the LED again takes the
+        // track off, counted against the LED, and one undo brings it back.
+        let led = board.placed.iter().position(|p| p.path == "lamps[3].d").expect("fixture setup: lamps[3].d is placed");
+        let middle = board.outline_bbox().center();
+        let at = board.placed[led].at;
+        board.placed[led].at = at.add(P::new((middle.x - at.x) / 4, (middle.y - at.y) / 4));
+        let (led_id, led_ref) = (board.placed[led].id, board.placed[led].refdes.clone());
+        let resistor = board.placed.iter().find(|p| p.path == "lamps[3].r").expect("fixture setup: lamps[3].r is placed");
+        let (pad, net, far) = board.placed[led].pad_nets.iter().enumerate().find_map(|(k, net)| {
+            let net = (*net)?;
+            let j = resistor.pad_nets.iter().position(|n| *n == Some(net))?;
+            Some((PadIx(k as _), net, (resistor.id, PadIx(j as _), resistor.pad_at(PadIx(j as _))?)))
+        }).expect("fixture setup: the LED and its resistor share a net");
+        let from = board.placed[led].pad_at(pad).expect("fixture setup: the LED's pad");
+        let id = board.alloc_id();
+        board.tracks.push(Track {
+            id, net, layer: LayerId::F_CU, w: mm(0.25), widths: None, path: Path::new(from).line(far.2),
+            ends: [Anchor::Pad { placed: led_id, pad }, Anchor::Pad { placed: far.0, pad: far.1 }], locked: false, origin: Origin::Authored,
+        });
         board.reindex();
         let mut driver = Driver::<()>::new(&mut cx, steps.clone(), logged.clone());
         driver.load(&mut cx, None, move |_| {
@@ -2164,6 +2184,31 @@ mod tests {
         finish(&mut driver, &mut cx);
         assert!(matches!(receiver.try_recv(), Ok(Outcome::Refused(why)) if why.text.contains("all: true")),
             "with every part placed the call is refused and says how to place again");
+
+        let committed = |driver: &Driver<()>| driver.snap().and_then(|snap| snap.design.unit(unit)?.board.clone()).expect("the board stays");
+        let before = committed(&driver);
+        let hand = before.tracks.iter().find(|t| t.id == id).cloned().expect("the hand-drawn track is on the board");
+        let led_at = before.placed_item(led_id).map(|p| (p.at, p.rot, p.side));
+        let (reply, receiver) = mpsc::channel();
+        driver.invoke("elec.place".into(), vec![("mode".into(), "@place".into()), ("parts".into(), "lamps[3].d".into())], false, By::Ai { turn: 1, call: 3 }, reply);
+        finish(&mut driver, &mut cx);
+        let mut answer = None;
+        show(&mut driver, &mut cx, &wakes, |_, _| {
+            answer = answer.take().or_else(|| receiver.try_recv().ok());
+            answer.is_some()
+        });
+        let Some(Outcome::Done { notes, .. }) = answer else { panic!("placing the LED again answers Done") };
+        let counted = format!("[{{part: \"{led_ref}\" tracks: 1 vias: 0}}]");
+        assert!(notes.iter().any(|(key, value)| key == "hand_drawn_removed" && *value == counted),
+            "the answer counts the hand-drawn track against the LED: {notes:?}");
+        let placed = committed(&driver);
+        assert!(placed.placed_item(led_id).map(|p| (p.at, p.rot, p.side)) != led_at && placed.tracks.iter().all(|t| t.id != id),
+            "the LED moves and its hand-drawn track goes");
+        driver.undo();
+        settle(&mut driver, &mut cx);
+        let back = committed(&driver);
+        assert_eq!(back.tracks.iter().find(|t| t.id == id), Some(&hand), "one undo brings the hand-drawn track back as it was");
+        assert_eq!(back.placed_item(led_id).map(|p| (p.at, p.rot, p.side)), led_at, "and the LED where it stood");
         drop(driver);
         thread.join().expect("the route worker exits when its channel closes");
     }

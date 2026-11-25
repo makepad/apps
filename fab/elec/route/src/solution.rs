@@ -185,11 +185,25 @@ pub struct PlaceMetrics {
     pub overflow: i64,
     /// The demand rounds kept after the first seeding.
     pub rounds: u32,
-    /// Solved tracks and vias taken off the nets of the parts placed again: the router lays them
-    /// again. Authored copper stays.
+    /// Tracks and vias the proposal takes off: the unlocked copper laid to the old spots of the
+    /// parts whose pose changes, and the router's copper their new spots leave faulty. The router
+    /// lays them again; locked copper stays.
     pub ripped: u32,
+    /// Of those, the hand-drawn (authored) ones, by the part placed again that they were laid to.
+    pub hand: Vec<HandCopper>,
+    /// The checks after the first that took off router copper a new finding named.
+    pub fix_rounds: u32,
 }
-canon_struct!(PlaceMetrics { placed, no_room, wirelength, overflow, rounds, ripped });
+canon_struct!(PlaceMetrics { placed, no_room, wirelength, overflow, rounds, ripped, hand, fix_rounds });
+
+/// Hand-drawn tracks and vias a place proposal takes off with a part placed again.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct HandCopper {
+    pub comp: CompId,
+    pub tracks: u32,
+    pub vias: u32,
+}
+canon_struct!(HandCopper { comp, tracks, vias });
 
 // Additive: `kept` is written only when nonempty and `place` only when set, each tagged, so
 // metrics without them keep their hash.

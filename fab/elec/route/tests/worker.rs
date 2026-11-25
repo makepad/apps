@@ -571,3 +571,73 @@ fn place_job_brings_parts_onto_legal_spots_and_cancels() {
     drop(handle);
     worker.join().expect("dropping the handle stops the worker");
 }
+
+/// A part placed again takes with it only the unlocked copper that served its pads, and the
+/// router's copper its new spot collides with: the rest of its nets and all locked copper stay,
+/// the hand-drawn pieces are counted against the part, and the proposal finds nothing new (no end
+/// left anchored to nothing, no clearance broken). Handheld's MCU, which nearly every net of the
+/// board meets (ripping its whole nets would take most of the copper) and which has hand-drawn
+/// tracks to its expander.
+#[test]
+fn placing_a_part_again_rips_only_the_copper_it_needs() {
+    use fab_elec_board::Origin;
+    use fab_elec_route::{PlaceJob, PlaceMode};
+    use std::collections::BTreeSet;
+    let sources = fab_elec_fixtures::docs("handheld").expect("handheld is a stock project");
+    let design = fab_elec_lang::evaluate(&sources, &fab_elec_lang::std_libs())
+        .unwrap_or_else(|diags| panic!("handheld evaluates: {diags:?}")).design;
+    let unit = design.units.iter().find(|u| u.board.as_ref().is_some_and(|b| !b.placed.is_empty()))
+        .expect("fixture setup: handheld has a placed board");
+    let board = unit.board.clone().expect("a board");
+    let mcu = board.placed.iter().find(|p| p.refdes == "U1").expect("fixture setup: handheld's U1").clone();
+    let unlocked = |locked: bool, origin: &Origin| !locked && matches!(origin, Origin::Solved { .. } | Origin::Authored);
+    let nets: BTreeSet<_> = mcu.pad_nets.iter().flatten().copied().collect();
+    let whole = board.tracks.iter().filter(|t| unlocked(t.locked, &t.origin) && nets.contains(&t.net)).count()
+        + board.vias.iter().filter(|v| unlocked(v.locked, &v.origin) && nets.contains(&v.net)).count();
+    let at_mcu = |t: &&fab_elec_board::Track| t.ends.iter().any(|e| matches!(e, Anchor::Pad { placed, .. } if *placed == mcu.id));
+    let anchored: Vec<ItemId> = board.tracks.iter().filter(|t| unlocked(t.locked, &t.origin)).filter(at_mcu).map(|t| t.id).collect();
+    let hand_anchored = board.tracks.iter().filter(|t| !t.locked && matches!(t.origin, Origin::Authored)).filter(at_mcu).count();
+    assert!(!anchored.is_empty() && hand_anchored > 0, "fixture setup: router and hand-drawn tracks reach U1's pads");
+
+    let base = base_of(board.clone());
+    let (wake, wakes) = mpsc::channel();
+    let (handle, inbox) = route_channel(move || {
+        let _ = wake.send(());
+    });
+    let worker = RouteWorker::new(inbox, Arc::new(ThreadSpawn::default()));
+    let worker = thread::spawn(move || worker.run());
+    handle.request(RouteRequest::Base(base.clone())).unwrap();
+    let job = PlaceJob {
+        job: JobId(1), unit: base.unit, scope: vec![mcu.comp], mode: PlaceMode::Place, add: Vec::new(), circuit: unit.circuit.clone(),
+    };
+    handle.request(RouteRequest::Place(job.clone())).unwrap();
+    let (stream, _) = job_stream(&handle, &wakes, job.job);
+    let last = stream.last().expect("a job ends with its final proposal");
+    let checked = last.checked.as_ref().expect("a place proposal applies");
+    let had = drc(&base.board, &base.conn, &base.rules, &base.fills, None).violations;
+    let new: Vec<_> = new_or_worse(&had, &FindingNets::of(&base.board, &base.conn), &checked.violations, &FindingNets::of(&checked.board, &checked.conn))
+        .into_iter().map(|i| &checked.violations[i]).filter(|v| v.kind != fab_elec_circuit::CheckKind::Unconnected)
+        .map(|v| format!("{:?} {} {:?}", v.kind, v.message, v.items)).collect();
+    assert!(last.verified && new.is_empty(), "placing U1 again finds nothing new but unrouted connections: {new:#?}");
+    assert!(last.ops.iter().any(|op| matches!(op, BoardOp::SetField { item, .. } if *item == mcu.id)), "the placer moves U1: {:?}", last.ops);
+    let removed: BTreeSet<ItemId> = last.ops.iter().filter_map(|op| match op { BoardOp::Remove(id) => Some(*id), _ => None }).collect();
+    let place = last.metrics.place.as_ref().expect("a place proposal carries its metrics");
+    assert_eq!(place.ripped as usize, removed.len(), "the metrics count the copper the proposal removes");
+    assert!(anchored.iter().all(|id| removed.contains(id)), "every unlocked track that U1's pads anchor goes with it");
+    assert!(removed.len() < whole, "the rest of U1's nets stays: {} removed of the {whole} unlocked items on its nets", removed.len());
+    let locked = |id: &ItemId| match base.board.locate(*id) {
+        Some((fab_elec_board::ItemKind::Track, i)) => base.board.tracks[i].locked,
+        Some((fab_elec_board::ItemKind::Via, i)) => base.board.vias[i].locked,
+        _ => true,
+    };
+    assert!(!removed.iter().any(locked), "only unlocked tracks and vias are removed");
+    let hand_removed = removed.iter().filter(|id| base.board.locate(**id).is_some_and(|(kind, i)| match kind {
+        fab_elec_board::ItemKind::Track => matches!(base.board.tracks[i].origin, Origin::Authored),
+        fab_elec_board::ItemKind::Via => matches!(base.board.vias[i].origin, Origin::Authored),
+        _ => false,
+    })).count();
+    assert!(matches!(place.hand.as_slice(), [h] if h.comp == mcu.comp && (h.tracks + h.vias) as usize == hand_removed && h.tracks as usize >= hand_anchored),
+        "the hand-drawn copper removed is counted against U1 alone: {:?}, {hand_removed} removed, {hand_anchored} at its pads", place.hand);
+    drop(handle);
+    worker.join().expect("dropping the handle stops the worker");
+}

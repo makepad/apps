@@ -67,7 +67,7 @@ use super::tools::{apply_strip, flyout_anchor, method_name, strip_presses, Armed
 use crate::canvas::tools::{draw_bar, draw_strip, over_strip, ToolClicks, STRIP_INSET, STRIP_TOP};
 use super::marks::MarkOverlay;
 use crate::live::flags::ProbeFlags;
-use super::nodes::{probe_names, BoardItems};
+use super::nodes::{probe_names, BoardItems, PressItems};
 use super::plan;
 use super::rail::RailLayer;
 use super::scene::DrawScene;
@@ -130,6 +130,12 @@ script_mod! {
             zone: uniform(0.0)
             pixel: fn() {
                 let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                if self.zone > 2.5 {
+                    sdf.rect(self.seg.x, self.seg.y, max(1.0, self.seg.z - self.seg.x), max(1.0, self.seg.w - self.seg.y))
+                    sdf.fill_keep(vec4(self.ink.xyz, 0.08))
+                    sdf.stroke(self.ink, 1.0)
+                    return sdf.result
+                }
                 if self.zone > 1.5 {
                     sdf.move_to(self.seg.x, self.seg.y)
                     sdf.line_to(self.seg.z, self.seg.w)
@@ -626,6 +632,13 @@ impl PlacePreview {
     }
 }
 
+/// The Select marquee being dragged: its box (world mm, the press at one corner) and the
+/// selection at its press, which Shift adds to and a cancelled press puts back.
+struct BoardMarquee {
+    rect: [f64; 4],
+    before: Vec<Sel>,
+}
+
 #[derive(Default)]
 struct PaneState {
     unit: Option<BoardId>,
@@ -752,6 +765,8 @@ struct PaneState {
     ruler: Option<[[f64; 2]; 2]>,
     /// The Zone tool's rectangle while it is dragged, world mm (min x, min y, max x, max y).
     zone_box: Option<[f64; 4]>,
+    /// The Select marquee while it is dragged.
+    marquee: Option<BoardMarquee>,
     /// The strip's height as one column, measured while it stands so: past the pane's height
     /// it stands in two (its board actions beside the rest).
     strip_tall: f64,
@@ -1612,6 +1627,7 @@ impl BoardPane {
                 let far = |v: f64, lo: f64, hi: f64| if (v - lo).abs() <= (v - hi).abs() { hi } else { lo };
                 self.tool_drag(cx, [far(from[0], rect[0], rect[2]), far(from[1], rect[1], rect[3])], done);
             }
+            CanvasInput::Marquee { rect, done, shift } if self.st.armed.tool == BoardTool::Select => self.marquee(cx, rect, done, shift),
             CanvasInput::Click { key: Some(Sel::Item(_, _)), at, shift: true, .. }
                 if self.st.armed.tool == BoardTool::Select => {
                 let Some(draw) = self.st.drawn.clone() else { return };
@@ -1625,11 +1641,7 @@ impl BoardPane {
                     selected.push(sel);
                 }
                 self.set_selection(cx, &selected);
-                match selected.as_slice() {
-                    [] => cx.widget_action(self.uid, ViewAction::Unfocus),
-                    [sel] => cx.widget_action(self.uid, ViewAction::Focus(Focus { kind: FocusKind::Part, sel: sel.clone(), origin: FocusOrigin::Board })),
-                    _ => {}
-                }
+                self.publish_selection(cx);
             }
             CanvasInput::Click { key: None, shift: false, .. } | CanvasInput::Escape
                 if self.st.armed.tool == BoardTool::Select && !self.st.selected.is_empty() => {
@@ -1835,6 +1847,60 @@ impl BoardPane {
 
     /// The first part under world `at` on the drawn board (`BoardItems::part_at`), as a selection
     /// and its component: what a shift-click adds or takes away. O(hits).
+    /// The Select marquee, as the schematic's: it takes the parts wholly inside `rect` (world mm),
+    /// whichever way it is dragged; Shift adds them to the selection at its press. While it is
+    /// dragged the parts it would take show selected; released, the selection goes to the other
+    /// views; a press ended any other way puts the selection at the press back (`end_marquee`).
+    /// O(index hits in the band + selected) per move.
+    fn marquee(&mut self, cx: &mut Cx, rect: [f64; 4], done: bool, shift: bool) {
+        let Some(draw) = self.st.drawn.clone() else { return };
+        let Some(unit) = self.st.unit.filter(|unit| *unit == draw.unit) else { return };
+        let before = match self.st.marquee.take() {
+            Some(marquee) => marquee.before,
+            None => self.st.selected.clone(),
+        };
+        let order = self.pick_order();
+        let geom = &draw.geom;
+        let items = BoardItems { unit: geom.board.unit, board: &geom.board, scene: &geom.scene, pick: &geom.pick, items: &geom.items, order: &order };
+        let mut selected = if shift { before.clone() } else { Vec::new() };
+        let mut held: HashSet<CompId> = selected.iter().filter_map(|sel| part_target(&draw.board, sel).map(|(comp, _)| comp)).collect();
+        for (_, comp) in items.parts_inside(rect) {
+            if held.insert(comp) {
+                selected.push(Sel::Comp(fab_elec_core::CompRef { board: unit, comp }));
+            }
+        }
+        self.set_selection(cx, &selected);
+        if done {
+            self.publish_selection(cx);
+        } else {
+            self.st.marquee = Some(BoardMarquee { rect, before });
+        }
+        self.redraw(cx);
+    }
+
+    /// A Select marquee whose press ended without its release (Escape, a cancelled touch): the
+    /// selection at its press comes back. O(selected).
+    fn end_marquee(&mut self, cx: &mut Cx) {
+        if self.pane.pressed() { return; }
+        let Some(marquee) = self.st.marquee.take() else { return };
+        self.set_selection(cx, &marquee.before);
+        self.redraw(cx);
+    }
+
+    /// Tell the other views what this pane selected: nothing, one item (its focus), or a group
+    /// (the views' shared selection, as the schematic's marquee sends it). O(selected).
+    fn publish_selection(&self, cx: &mut Cx) {
+        match self.st.selected.as_slice() {
+            [] => cx.widget_action(self.uid, ViewAction::Unfocus),
+            [sel] => {
+                let part = self.st.drawn.as_ref().is_some_and(|draw| part_target(&draw.board, sel).is_some());
+                let kind = if part { FocusKind::Part } else { FocusKind::Board };
+                cx.widget_action(self.uid, ViewAction::Focus(Focus { kind, sel: sel.clone(), origin: FocusOrigin::Board }));
+            }
+            group => cx.widget_action(self.uid, crate::ViewState { selected: group.to_vec(), emphasis: Vec::new() }),
+        }
+    }
+
     fn part_under(&self, draw: &BoardDraw, at: [f64; 2]) -> Option<(Sel, CompId)> {
         let order = self.pick_order();
         let geom = &draw.geom;
@@ -1936,8 +2002,14 @@ impl BoardPane {
             let s = cam.to_screen(w) - rect.pos;
             [s.x as f32, s.y as f32]
         };
-        let ink = Tokens::for_theme(!self.light()).hover;
-        let (seg, zone, label) = if let Some([from, to]) = self.st.ruler {
+        let tokens = Tokens::for_theme(!self.light());
+        let mut ink = tokens.hover;
+        let (seg, zone, label) = if let Some(m) = &self.st.marquee {
+            // the Select marquee, in the selection's colour as the schematic draws its own
+            ink = tokens.selection;
+            let (a, b) = (local([m.rect[0], m.rect[1]]), local([m.rect[2], m.rect[3]]));
+            ([a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])], 3.0, None)
+        } else if let Some([from, to]) = self.st.ruler {
             let (a, b) = (local(from), local(to));
             let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
             let label = format!("{:.3} mm   dx {:.3}   dy {:.3}", dx.hypot(dy), dx, dy);
@@ -3530,12 +3602,14 @@ impl Widget for BoardPane {
             let Some(draw) = self.st.drawn.clone() else { return };
             let order = self.pick_order();
             let geom = &draw.geom;
-            let items = BoardItems { unit: geom.board.unit, board: &geom.board, scene: &geom.scene, pick: &geom.pick, items: &geom.items, order: &order };
+            let base = BoardItems { unit: geom.board.unit, board: &geom.board, scene: &geom.scene, pick: &geom.pick, items: &geom.items, order: &order };
+            let items = PressItems { base, select: self.st.armed.tool == BoardTool::Select, selected: &self.st.selected };
             self.pane.handle_event(cx, event, self.draw_bg.area(), &items)
         };
         for input in inputs {
             self.input(cx, input);
         }
+        self.end_marquee(cx);
         // A hovered pour's lit edge follows the pointer (uniforms only).
         if self.st.hover_pour && matches!(event, Event::MouseMove(_)) {
             self.redraw(cx);

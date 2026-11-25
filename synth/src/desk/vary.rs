@@ -6,6 +6,7 @@
 //! heard), from where the voice plays when the song was stopped; kept,
 //! applied or merged bar by bar (one edit).
 
+use super::run::RequestJob;
 use super::Desk;
 use makepad_score_live::vary::{self, Part};
 use makepad_music_iter::gen::TurnMonitor;
@@ -74,7 +75,7 @@ struct VariationRequest {
     action: Option<VaryAction>,
     region: Option<(f64, f64)>,
     reply: Option<u64>,
-    job: Option<FrameJob<Result<(Part, PreparedAction), String>>>,
+    job: Option<RequestJob<Result<(Part, PreparedAction), String>>>,
 }
 
 enum PreparedAction {
@@ -146,6 +147,8 @@ pub struct VaryDesk {
 }
 
 impl VaryDesk {
+    pub(super) fn cancel_requests(&mut self) { self.requests.clear(); }
+
     pub(super) fn not_responding(&self) -> bool {
         self.voices.values().filter_map(|voice| voice.ai.as_ref()).any(|ask| ask.monitor.not_responding())
     }
@@ -257,7 +260,7 @@ impl Desk {
         let pending = &mut self.vary.requests;
         pending.retain_mut(|old| {
             if !same_kind(&old.action, &action) { return true; }
-            if let Some(job) = old.job.take() { job.cancel(); }
+            if let Some(mut job) = old.job.take() { job.cancel(); }
             if let Some(id) = old.reply { self.jobs.panel_answer(id, Err("superseded".into())); }
             false
         });
@@ -274,7 +277,7 @@ impl Desk {
     pub(super) fn pump_panel_actions(&mut self, cx: &mut Cx, ui: &WidgetRef) {
         let Some(mut request) = self.vary.requests.pop_front() else { return };
         if self.revision != request.revision {
-            if let Some(job) = request.job { job.cancel(); }
+            if let Some(mut job) = request.job { job.cancel(); }
             if let Some(id) = request.reply { self.jobs.panel_answer(id, Err("superseded".into())); }
         } else {
             // A request that cannot start fails at once: it never waits on a closed pool.
@@ -289,10 +292,9 @@ impl Desk {
                         let previous = voice.original.clone();
                         let cards = voice.cards.iter().map(|c| c.1.clone()).collect();
                         let (seed, region, requested_region) = (voice.seed, voice.region, request.region);
-                        // not cancellable yet: the panel action takes it in 3a-2b
                         let control = makepad_score_live::PrepareControl::default();
-                        cx.task_pool().submit_frame_job(Class::Visible, move || {
-                            prepare_action(&control, &source, &shaders, &node, action, previous, cards, seed, region, requested_region)
+                        RequestJob::submit(cx, control, move |control| {
+                            prepare_action(control, &source, &shaders, &node, action, previous, cards, seed, region, requested_region)
                         }).map_err(|error| error.to_string())
                     }
                     _ => Err("the current score has not loaded".to_string()),
@@ -304,7 +306,7 @@ impl Desk {
             }
             let outcome = match failed {
                 Some(why) => Some(Err(why)),
-                None => request.job.as_mut().and_then(FrameJob::try_take).map(|result| result.map_err(|e| e.to_string()).and_then(|r| r)),
+                None => request.job.as_mut().and_then(RequestJob::try_take).map(|result| result.map_err(|e| e.to_string()).and_then(|r| r)),
             };
             if let Some(result) = outcome {
                 let answer = result

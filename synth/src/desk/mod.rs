@@ -371,7 +371,7 @@ pub struct Desk {
     /// one rendering or played, and the render's answer.
     audition: Option<(String, f64)>,
     auditioned: Option<String>,
-    audition_job: Option<(u64, FrameJob<Audition>)>,
+    audition_job: Option<(u64, run::RequestJob<Audition>)>,
     /// A kit's voice to play (a pad pressed on a lens or in the browser):
     /// (the score with that kit, node, drum).
     pub pad_audition: Option<(String, String, String)>,
@@ -1076,7 +1076,7 @@ impl Desk {
         let wants = self.doc.as_ref().is_some_and(|doc| doc.plays_gm_font());
         let have = *self.gm_known.get_or_insert_with(gm_font::installed);
         if wants && have && !gm_font::registered() && self.samples_asked.insert(gm_font::FONT.to_string()) {
-            self.jobs.spawn(cx, Class::Visible, || gm_font::ensure().map(|()| makepad_strict_json::obj(vec![("loaded", makepad_strict_json::Value::Int(1))])));
+            self.jobs.spawn(cx, Class::Visible, None, || gm_font::ensure().map(|()| makepad_strict_json::obj(vec![("loaded", makepad_strict_json::Value::Int(1))])));
         }
         let missing = wants && !have;
         if ui.view(cx, ids!(score_gm)).visible() != missing {
@@ -1171,7 +1171,7 @@ impl Desk {
             let missing: Vec<_> = makepad_score_live::render::missing_samples(&doc).into_iter().chain(makepad_score_live::render::missing_files(&doc))
                 .filter(|asset| self.samples_asked.insert(makepad_score_live::player::sample_name(asset))).collect();
             if !missing.is_empty() {
-                self.jobs.spawn(cx, Class::Visible, move || run::load_samples(missing));
+                self.jobs.spawn(cx, Class::Visible, None, move || run::load_samples(missing));
             }
             self.module = Some(doc.clone());
             self.panel.stats.modules_sent += 1;
@@ -1258,6 +1258,13 @@ impl Desk {
     }
 
     pub fn handle_event(&mut self, cx: &mut Cx, ui: &WidgetRef, event: &Event) {
+        if matches!(event, Event::Shutdown) {
+            self.jobs.cancel_score_requests();
+            self.audition_job = None;
+            self.cancel_generation();
+            self.vary.cancel_requests();
+            return;
+        }
         self.browser_windows_event(cx, ui, event);
         match event {
             // ⌘S saves the score anywhere in the window.
@@ -1366,11 +1373,10 @@ impl Desk {
         if let Some((node, choice)) = key {
             self.audition = None;
             self.panel.preview = None;
-            if let Some((_, previous)) = self.audition_job.take() { previous.cancel(); }
-            // not cancellable yet: the key or pad audition takes it in 3a-2b
+            if let Some((_, mut previous)) = self.audition_job.take() { previous.cancel(); }
             let control = makepad_score_live::PrepareControl::default();
-            match cx.task_pool().submit_frame_job(Class::Visible, move || {
-                let rendered = audition::render_key(&choice, &held, 48_000.0, &control);
+            match run::RequestJob::submit(cx, control, move |control| {
+                let rendered = audition::render_key(&choice, &held, 48_000.0, control);
                 (format!("key:{node}"), rendered.map(|(l, r, rate)| (l, r, rate, None)))
             }) {
                 Ok(job) => self.audition_job = Some((self.revision, job)),
@@ -1390,7 +1396,7 @@ impl Desk {
         match &choice {
             Some(c) if route != audition::bus::Route::Off => {
                 if self.audition.as_ref().is_none_or(|(k, _)| *k != c.key()) {
-                    if let Some((_, job)) = self.audition_job.take() { job.cancel(); }
+                    if let Some((_, mut job)) = self.audition_job.take() { job.cancel(); }
                     self.audition = Some((c.key(), now));
                     audition::bus::stop();
                 }
@@ -1400,7 +1406,7 @@ impl Desk {
                     audition::bus::stop();
                 }
                 if self.audition.take().is_some() {
-                    if let Some((_, job)) = self.audition_job.take() { job.cancel(); }
+                    if let Some((_, mut job)) = self.audition_job.take() { job.cancel(); }
                 }
                 if self.audition_job.is_none() {
                     return;
@@ -1426,13 +1432,12 @@ impl Desk {
                 });
                 let seconds = (2.0 * bar * 60.0 / bpm).min(8.0);
                 let (source, node, c) = (self.source.clone(), node.clone(), c.clone());
-                // not cancellable yet: the instrument audition takes it in 3a-2b
                 let control = makepad_score_live::PrepareControl::default();
-                match cx.task_pool().submit_frame_job(Class::Visible, move || {
-                    let rendered = match audition::in_place(&source, &node, &c, ahead.map(|(song, _)| song), &control) {
-                        Ok(Some((candidate, start))) => audition::render_in_place(&candidate, start, seconds, 48_000.0, &control),
+                match run::RequestJob::submit(cx, control, move |control| {
+                    let rendered = match audition::in_place(&source, &node, &c, ahead.map(|(song, _)| song), control) {
+                        Ok(Some((candidate, start))) => audition::render_in_place(&candidate, start, seconds, 48_000.0, control),
                         Err(reason) => Err(reason),
-                        Ok(None) => audition::render_phrase(&c, 48_000.0, &control),
+                        Ok(None) => audition::render_phrase(&c, 48_000.0, control),
                     };
                     (key, rendered.map(|(l, r, rate)| (l, r, rate, ahead.map(|(_, at)| at))))
                 }) {

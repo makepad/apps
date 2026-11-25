@@ -565,9 +565,8 @@ pub fn tool(cx: &mut Cx, _ui: &WidgetRef, desk: &mut Desk, name: &str, args: &Js
     }
     let args = args.clone();
     desk.frame = cx.new_next_frame();
-    // not cancellable yet: the MIDI open request takes it in 3a-2b
     let control = makepad_score_live::PrepareControl::default();
-    desk.jobs.submit_tool(cx, "edit", Some(desk.revision), move || {
+    desk.jobs.submit_tool(cx, "edit", Some(desk.revision), Some(control.clone()), move || {
         let entries = index::load(&index::index_path()).map_err(|e| format!("the song library is not installed on this machine ({e}): install it from Resources"))?;
         let (entry, bytes) = tools::song(&entries, args.get("song").and_then(Json::as_str).unwrap_or(""))?;
         let presets = args.get("presets").and_then(Json::as_bool).unwrap_or(false);

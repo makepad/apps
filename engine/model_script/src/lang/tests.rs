@@ -384,10 +384,12 @@ fn a_negative_array_item_needs_commas() {
 #[test]
 fn a_minus_inside_brackets_builds_with_a_warning() {
     let head = "use mod.model.*\nuse mod.fab.*\nlet m = mod.model\n";
-    let p = eval(&format!("{head}let k = m.box({{size: [10mm 10mm 12mm -2mm]}})\nplace(k)\n")).unwrap();
-    let says = "`12mm -2mm` inside [ ] reads as one value, 12mm - 2mm: write `12mm - 2mm`, or `12mm, -2mm` for two items";
-    let note = p.notes.iter().find(|n| n.message == says).unwrap_or_else(|| panic!("{:?}", p.notes));
-    assert_eq!(note.line, 4, "{note:?}");
+    let source = format!("{head}let k = m.box({{size: [10mm 10mm 12mm -2mm]}})\nplace(k)\n");
+    let p = eval(&source).unwrap();
+    let parsed = makepad_script::parser::parse_warnings(&source);
+    let [warning] = parsed.as_slice() else { panic!("the box should have one parser warning: {parsed:?}") };
+    let note = p.notes.iter().find(|n| n.message == warning.message).expect("the model must keep the parser's complete warning");
+    assert_eq!((note.line, note.col), (4, warning.column + 1), "the build note keeps the warning's document position");
     let written = eval(&format!("{head}let k = m.box({{size: [10mm, 10mm, 10mm]}})\nplace(k)\n")).unwrap();
     assert!(written.notes.is_empty(), "{:?}", written.notes);
 }

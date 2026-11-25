@@ -130,7 +130,7 @@ pub fn manifest() -> ServiceManifest {
         ))
         .with_tool(ToolDef::new(
             "colors",
-            "Each placed part's colours: index, sRGB hex, the print colour it prints as and its tool. Colour 0 is the part's own print colour.",
+            "Each placed part's colours: index, sRGB hex (as the live Model or Material colour mode shows it), the print colour it prints as and its tool. Colour 0 is the part's own print colour.",
             schema("", &[]),
             Risk::Read,
         ))
@@ -1373,11 +1373,21 @@ fn palette_value(c: &Compiled, ev: &Evaluated) -> S {
 }
 
 fn colors_text(ev: &Evaluated) -> String {
-    // a colour shows its tray's filament once the printer reports one: say so where the design
-    // asks another
+    // A colour's hex is what the live colour mode shows: the design's own colour (Model) or its
+    // linked tray's filament (Material). Where the other one differs, say it too.
+    let tray = |name: &str| if ev.printer_linked { ev.mapped.inks.get(name).copied().map(color_hex) } else { None };
     let asks = |name: &str, shown: [f32; 3]| {
+        let shown = color_hex(shown);
         let asked = ev.colors.iter().find(|c| c.name == name).filter(|c| c.rgb.is_none()).and_then(|c| c.design).map(color_hex);
-        asked.filter(|a| *a != color_hex(shown)).map_or_else(String::new, |a| format!(" (its tray's filament; the design asks {a})"))
+        match ev.colour_mode {
+            fab_plate::ColourMode::Material => match (asked, tray(name)) {
+                (Some(a), Some(_)) if a != shown => format!(" (its tray's filament; the design asks {a})"),
+                (Some(a), None) => format!(" (no linked tray holds it; the design asks {a})"),
+                _ => String::new(),
+            },
+            fab_plate::ColourMode::Model => tray(name).filter(|t| *t != shown)
+                .map_or_else(String::new, |t| format!(" (the design's colour; its tray's filament is {t})")),
+        }
     };
     let mut lines = Vec::new();
     for (i, part) in ev.plate.parts.iter().enumerate() {

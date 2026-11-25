@@ -30,7 +30,7 @@ use fab_printer_link::model::TrayId;
 use makepad_fab_gcode::process::Timeline as TimeModel;
 use makepad_fab_gcode::record::{flags, MoveKind, MoveRecord, Role};
 use makepad_fab_settings::machine::PLATES;
-use makepad_fab_settings::virtual_printer::{self, Kind as VirtualKind, Saved, VirtualPrinter};
+use makepad_fab_settings::virtual_printer::{self, Kind as VirtualKind, Saved, Source as VirtualSource, VirtualPrinter};
 use makepad_fab_settings::config::{parse_num, Config};
 use makepad_fab_settings::profiles::{installed_selection, JobSetup, Preset, ProfileStore, Selection};
 use makepad_widgets::makepad_platform::retained_instances::{InstanceSegment, RetainedInstances};
@@ -61,10 +61,17 @@ struct Entry {
     plates: Vec<String>,
 }
 
+struct TwinProfile {
+    printer: VirtualPrinter,
+    diameters: Vec<f64>,
+}
+
 /// The installed profiles: where they are and what they offer.
 pub struct Catalog {
     store: Arc<ProfileStore>,
     entries: Vec<Entry>,
+    /// Filament layouts resolved on the catalogue worker for the twin picker and restoration.
+    twins: HashMap<String, TwinProfile>,
     selection: Option<Selection>,
     /// Slicer profiles are installed: the presets aren't only the ones Fab carries itself.
     installed: bool,
@@ -451,9 +458,10 @@ impl ProfilesWorker {
 
 /// A test may supply its own home. A lane or a unit test without one keeps edits in memory.
 fn virtual_path() -> Option<std::path::PathBuf> {
-    if std::env::var_os("MAKEPAD_TEST_LANE").is_some() { return None; }
+    let test_home = std::env::var_os("MAKEPAD_TEST_HOME").filter(|p| !p.is_empty());
+    if test_home.is_none() && std::env::var_os("MAKEPAD_TEST_LANE").is_some() { return None; }
     if cfg!(test) {
-        return std::env::var_os("MAKEPAD_TEST_HOME").filter(|p| !p.is_empty())
+        return test_home
             .map(|home| std::path::PathBuf::from(home).join("virtual_printers.test.txt"));
     }
     Some(virtual_printer::path())
@@ -474,13 +482,68 @@ fn virtual_heads(vp: &VirtualPrinter) -> Vec<String> {
 }
 
 /// Translate the validated slot labels into the tray ids a real link would report.
-fn setup_of(vp: &VirtualPrinter, heads: &[String]) -> fab_printer_link::VirtualSetup {
+fn setup_of(vp: &VirtualPrinter, catalog: Option<&Catalog>) -> Option<fab_printer_link::VirtualSetup> {
+    let nozzle_diameters = match &vp.source {
+        VirtualSource::Generated => vec![0.4; vp.heads],
+        VirtualSource::Twin { preset, .. } => catalog?.twins.get(preset)?.diameters.clone(),
+    };
+    let heads = virtual_heads(vp);
     let trays = vp.slots.iter().map(|slot| {
-        let pos = colours::Position::parse(heads, &colours::head_word(heads, slot.head), &slot.tray)
+        let pos = colours::Position::parse(&heads, &colours::head_word(&heads, slot.head), &slot.tray)
             .expect("saved layouts have valid head and tray labels");
         fab_printer_link::VirtualTray { head: pos.head, id: pos.tray, material: slot.material.clone(), colour: slot.colour }
     }).collect();
-    fab_printer_link::VirtualSetup { name: vp.title.clone(), model: vp.model(), numbered_heads: vp.kind == VirtualKind::Toolchanger, heads: vp.heads, trays }
+    Some(fab_printer_link::VirtualSetup { name: vp.title.clone(), model: vp.model(), numbered_heads: vp.kind == VirtualKind::Toolchanger, nozzle_diameters, trays })
+}
+
+/// Restore profile geometry before a saved twin can be selected. True if any record was
+/// skipped. A skipped selection stays disconnected even if a real printer is configured.
+fn restore_twins(saved: &mut Saved, catalog: Option<&Catalog>) -> bool {
+    let before = saved.printers.len();
+    saved.printers.retain_mut(|p| {
+        let VirtualSource::Twin { preset, .. } = &p.source else { return true };
+        let Some(template) = catalog.and_then(|c| c.twins.get(preset)) else { return false };
+        let mut twin = template.printer.clone();
+        twin.name.clone_from(&p.name);
+        seed_twin(&mut twin, &p.slots);
+        *p = twin;
+        true
+    });
+    let skipped = saved.printers.len() != before;
+    if skipped && saved.picked.as_deref().and_then(|s| s.strip_prefix("virtual:")).is_some_and(|id| !saved.printers.iter().any(|p| p.name == id)) {
+        saved.picked = Some("printer:No printer".into());
+    }
+    skipped
+}
+
+fn seed_twin(twin: &mut VirtualPrinter, stock: &[virtual_printer::Slot]) {
+    let stock: HashMap<_, _> = stock.iter().map(|s| ((s.head, s.tray.as_str()), s)).collect();
+    for slot in &mut twin.slots {
+        if let Some(s) = stock.get(&(slot.head, slot.tray.as_str())) {
+            slot.material.clone_from(&s.material);
+            slot.colour = s.colour;
+        }
+    }
+}
+
+fn seed_retained(twin: &mut VirtualPrinter, text: &str) {
+    let (model, text) = loadout_model(text);
+    let Some(layout) = colours::parse_loadout(text, &virtual_heads(twin)) else { return };
+    let to = twin.model();
+    if !makepad_fab_settings::family::of_model(&to).is_some_and(|f| f.same_model(model.unwrap_or(&layout.printer), &to)) { return; }
+    let stock: HashMap<_, _> = layout.trays.iter().filter(|t| t.state != colours::TrayState::Unknown)
+        .map(|t| ((t.pos.head, t.pos.tray_text()), t)).collect();
+    for slot in &mut twin.slots {
+        if let Some(tray) = stock.get(&(slot.head, slot.tray.clone())) {
+            slot.material.clone_from(&tray.material);
+            slot.colour = tray.colour.map(srgb);
+        }
+    }
+}
+
+/// Older files only identify the loadout by its display name.
+fn loadout_model(text: &str) -> (Option<&str>, &str) {
+    text.strip_prefix("model\t").and_then(|s| s.split_once('\n')).map_or((None, text), |(m, rest)| (Some(m), rest))
 }
 
 /// Where the last known tray loadout lives: `~/.makepad/fab/trays.txt`.
@@ -768,8 +831,10 @@ impl Printing {
 
     /// Keep `l` as the loadout, and on disk for the next run (a few hundred bytes, written only
     /// when it changes).
-    fn keep_loadout(&mut self, l: colours::Layout) {
-        let text = colours::loadout_text(&l);
+    fn keep_loadout(&mut self, l: colours::Layout, reported_model: Option<&str>) {
+        let model = reported_model.unwrap_or(&self.machine_model);
+        let layout = colours::loadout_text(&l);
+        let text = if model.is_empty() || model.contains(['\r', '\n', '\t']) { layout } else { format!("model\t{model}\n{layout}") };
         if let Some(worker) = &self.profiles_worker {
             let snapshot = text.clone();
             worker.update(|w| w.loadout.replace(snapshot));
@@ -833,6 +898,17 @@ impl Printing {
         // A simulated printer (a file of status reports) stands in for the configured one.
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(path) = fab_printer_link::sim::sim_path() {
+            // The UI harness drives a separate process. Read its counters on request in a
+            // simulator test home, where each comparison spans the actual link workers.
+            if std::env::var_os("MAKEPAD_TEST_HOME").is_some() {
+                makepad_widgets::makepad_platform::remote::register_app_query(
+                    "printer-entry-counts", "", "printer boundary counts for the simulator test", |_| "",
+                    |_, _, _| {
+                        let counts = fab_printer_link::entry_counts();
+                        vec![format!(r#"{{"counts":"{counts:?}","start":{},"mqtt":{}}}"#, counts.start, counts.mqtt_connect)]
+                    },
+                );
+            }
             self.printer = Some(fab_printer_link::PrinterLink::simulate(path));
             state.links.picked = PrinterChoice::Real("Simulated printer".into());
         }
@@ -847,12 +923,18 @@ impl Printing {
                 names: fab_printer_link::secrets::config_names(), presets: virtual_printer::presets(),
                 loadout: std::fs::read_to_string(loadout_path()).ok(),
             });
-            Cx::post_action(PrintEvent::VirtualPrinters((*saved).clone()));
+            let has_twins = saved.printers.iter().any(|p| p.source != VirtualSource::Generated);
+            if !has_twins { Cx::post_action(PrintEvent::VirtualPrinters((*saved).clone())); }
             Cx::post_action(PrintEvent::JobsRead(jobs::read_all(&jobs::jobs_dir())));
             let dirs = ProfileStore::default_data_dirs();
             let imports = makepad_fab_settings::import::fab_profile_dir();
             let mut layout_revision = 0;
-            Cx::post_action(PrintEvent::Catalog(catalog_in(&dirs, &imports, &saved.printers).map(Arc::new)));
+            let catalog = catalog_in(&dirs, &imports, &saved.printers).map(Arc::new);
+            if has_twins && restore_twins(Arc::make_mut(&mut saved), catalog.as_deref()) {
+                log!("fab: skipped a virtual twin without a supported filament machine preset");
+            }
+            Cx::post_action(PrintEvent::Catalog(catalog));
+            if has_twins { Cx::post_action(PrintEvent::VirtualPrinters((*saved).clone())); }
             while rx.recv().is_ok() {
                 let work = std::mem::take(&mut *pending.lock().unwrap_or_else(|e| e.into_inner()));
                 if let Some(latest) = work.saved {
@@ -947,7 +1029,7 @@ impl Printing {
                 true
             }
             PrintEvent::VirtualPrinters(saved) => {
-                state.links.choices.extend(saved.printers.iter().map(|p| (PrinterChoice::Virtual(p.name.clone()), p.machine_preset_name())));
+                state.links.choices.extend(saved.printers.iter().map(|p| (PrinterChoice::Virtual(p.name.clone()), p.picker_title())));
                 state.links.choices.push((PrinterChoice::None, "No printer".into()));
                 self.virtuals = Some(Arc::new(saved.clone()));
                 // A running wire simulator owns the startup link, as before.
@@ -969,6 +1051,7 @@ impl Printing {
                 if c.as_ref().is_some_and(|c| c.layout_revision != self.layout_revision) { return false; }
                 self.invalidate(state);
                 self.catalog = c.clone();
+                self.twin_choices(state);
                 match c {
                     Some(cat) => {
                         state.profiles.available = true;
@@ -1002,6 +1085,7 @@ impl Printing {
                 self.invalidate(state);
                 if catalog.as_ref().is_some_and(|c| c.layout_revision == self.layout_revision) {
                     self.catalog = catalog.clone();
+                    self.twin_choices(state);
                     state.profiles.available = true;
                 }
                 if let Some((machine, process, _)) = select.as_ref().filter(|_| self.linked_virtual(state).is_none()) {
@@ -1326,6 +1410,48 @@ impl Printing {
         Ok(())
     }
 
+    fn twin_choices(&mut self, state: &mut PrintState) {
+        state.links.twin_presets = self.catalog.iter().flat_map(|c| {
+            c.entries.iter().filter(|e| e.kind == Kind::Machine && c.twins.contains_key(&e.name)).map(|e| e.name.clone())
+        }).collect();
+        // An import can replace a machine under its existing name.
+        let was_twin = self.linked_virtual(state).is_some_and(|p| p.source != VirtualSource::Generated);
+        let Some(saved) = self.virtuals.as_mut().filter(|s| s.printers.iter().any(|p| p.source != VirtualSource::Generated)) else { return };
+        if restore_twins(Arc::make_mut(saved), self.catalog.as_deref()) {
+            log!("fab: skipped a virtual twin without a supported filament machine preset");
+            state.links.choices.retain(|(choice, _)| match choice {
+                PrinterChoice::Virtual(name) => saved.printers.iter().any(|p| &p.name == name),
+                _ => true,
+            });
+        }
+        if was_twin {
+            if let Some(twin) = self.linked_virtual(state) {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let (Some(link), Some(setup)) = (&self.printer, setup_of(twin, self.catalog.as_deref())) { link.set_virtual(setup); }
+                #[cfg(target_arch = "wasm32")]
+                let _ = twin;
+            } else {
+                self.link_printer(state, &PrinterChoice::None);
+            }
+        }
+    }
+
+    fn make_twin(&mut self, state: &mut PrintState, preset: &str) -> Option<PrinterChoice> {
+        let template = self.catalog.as_ref()?.twins.get(preset)?;
+        let saved = self.virtuals.as_mut()?;
+        if let Some(existing) = saved.printers.iter().find(|p| p.source == template.printer.source) {
+            return Some(PrinterChoice::Virtual(existing.name.clone()));
+        }
+        let mut twin = template.printer.clone();
+        let taken: std::collections::HashSet<_> = saved.printers.iter().map(|p| p.name.as_str()).collect();
+        twin.name = (1usize..).map(|n| format!("twin-{n}")).find(|s| !taken.contains(s.as_str()))?;
+        if let Some(text) = &self.loadout_text { seed_retained(&mut twin, text); }
+        let pick = PrinterChoice::Virtual(twin.name.clone());
+        state.links.choices.push((pick.clone(), twin.picker_title()));
+        Arc::make_mut(saved).printers.push(twin);
+        Some(pick)
+    }
+
     /// The saved printer the card controls.
     fn linked_virtual(&self, state: &PrintState) -> Option<&VirtualPrinter> {
         let PrinterChoice::Virtual(name) = &state.links.picked else { return None };
@@ -1336,24 +1462,37 @@ impl Printing {
     fn select_virtual(&self, state: &mut PrintState) -> bool {
         let Some(vp) = self.linked_virtual(state) else { return false };
         state.settings.machine = vp.machine_preset_name();
-        state.settings.process = virtual_printer::PROCESS.into();
         state.settings.use_installed = true;
+        if vp.source == VirtualSource::Generated {
+            state.settings.process = virtual_printer::PROCESS.into();
+        } else {
+            self.refresh_lists(state);
+            let fits = &state.profiles.processes;
+            if !fits.contains(&state.settings.process) {
+                state.settings.process = self.catalog.as_ref().and_then(|c| c.selection.as_ref())
+                    .map(|s| &s.process).filter(|p| fits.contains(*p))
+                    .or_else(|| fits.iter().find(|p| p.contains("0.20"))).or(fits.first()).cloned().unwrap_or_default();
+            }
+        }
         true
     }
 
     /// Switch links immediately. The profiles worker remembers only an explicit pick.
     fn link_printer(&mut self, state: &mut PrintState, choice: &PrinterChoice) -> bool {
-        let was_virtual = state.links.layout.is_some();
+        let was_virtual = self.linked_virtual(state).is_some();
         let link = match choice {
             PrinterChoice::Virtual(name) => {
                 let Some(vp) = self.virtuals.as_ref().and_then(|s| s.printers.iter().find(|p| &p.name == name)) else {
-                    log!("fab: unknown virtual printer {name}");
+                    log!("fab: the selected virtual printer is unavailable");
                     return false;
                 };
                 #[cfg(target_arch = "wasm32")]
                 { let _ = vp; return false; }
                 #[cfg(not(target_arch = "wasm32"))]
-                Some(fab_printer_link::PrinterLink::virtual_printer(setup_of(vp, &virtual_heads(vp))))
+                {
+                    let Some(setup) = setup_of(vp, self.catalog.as_deref()) else { return false };
+                    Some(fab_printer_link::PrinterLink::virtual_printer(setup))
+                }
             }
             PrinterChoice::Real(name) => Some(fab_printer_link::PrinterLink::start(name)),
             PrinterChoice::None => None,
@@ -1364,10 +1503,15 @@ impl Printing {
         state.links.title = state.links.choices.iter().find(|(p, _)| p == choice).map(|(_, title)| title.clone()).unwrap_or_default();
         state.links.picked = choice.clone();
         state.links.note.clear();
-        state.links.layout = self.linked_virtual(state).map(virtual_controls);
+        state.links.layout = self.linked_virtual(state).filter(|p| p.source == VirtualSource::Generated).map(virtual_controls);
         if self.select_virtual(state) {
             // A job without mapped parts still needs a filament for its base values.
-            state.settings.materials = vec![JobMaterial { preset: virtual_printer::filament_preset("PLA"), color: [1.0; 4], nozzle: 0, tray: None, dedicated: false }];
+            let preset = if self.linked_virtual(state).is_some_and(|p| p.source == VirtualSource::Generated) {
+                virtual_printer::filament_preset("PLA")
+            } else {
+                state.profiles.filaments.first().cloned().unwrap_or_default()
+            };
+            state.settings.materials = vec![JobMaterial { preset, color: [1.0; 4], nozzle: 0, tray: None, dedicated: false }];
             self.refresh_lists(state);
             self.load_base_values(state);
         } else if was_virtual {
@@ -1395,8 +1539,8 @@ impl Printing {
         let Some(saved) = self.virtuals.as_mut() else { return };
         let Some(stored) = Arc::make_mut(saved).printers.iter_mut().find(|p| p.name == vp.name) else { return };
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(link) = &self.printer { link.set_virtual(setup_of(&vp, &virtual_heads(&vp))); }
-        state.links.layout = Some(virtual_controls(&vp));
+        if let (Some(link), Some(setup)) = (&self.printer, setup_of(&vp, self.catalog.as_deref())) { link.set_virtual(setup); }
+        state.links.layout = (vp.source == VirtualSource::Generated).then(|| virtual_controls(&vp));
         state.links.note.clear();
         *stored = vp;
         if rebuild {
@@ -1456,6 +1600,7 @@ impl Printing {
                 state.print_blocked = Some("Cancelled: nothing went to the printer.".into());
                 return false;
             }
+            PrintAction::UseInstalled(_) | PrintAction::SetMachine(_) if self.linked_virtual(state).is_some_and(|p| p.source != VirtualSource::Generated) => return false,
             PrintAction::UseInstalled(on) => {
                 let on = *on && self.catalog.is_some();
                 if on == state.settings.use_installed {
@@ -1531,6 +1676,10 @@ impl Printing {
                 }
                 return false;
             }
+            PrintAction::MakeTwin(preset) => {
+                let Some(pick) = self.make_twin(state, preset) else { return false };
+                return self.action(state, &PrintAction::LinkPrinter(pick), plate);
+            }
             PrintAction::LinkPrinter(pick) => {
                 let changed = state.links.picked != *pick || (matches!(pick, PrinterChoice::None) && self.printer.is_some());
                 if changed && !self.link_printer(state, pick) { return false; }
@@ -1551,6 +1700,7 @@ impl Printing {
             }
             PrintAction::ResetVirtual(name) => {
                 let Some(vp) = self.linked_virtual(state) else { return false };
+                if vp.source != VirtualSource::Generated { return false; }
                 let Some(preset) = self.factory.iter().find(|p| &p.name == name) else { return false };
                 let layout = VirtualPrinter { name: vp.name.clone(), title: vp.title.clone(), ..preset.clone() };
                 self.update_virtual(state, layout, true);
@@ -1579,7 +1729,7 @@ impl Printing {
                 if !colours::edit_tray(&mut l, *pos, edit) {
                     return false;
                 }
-                self.keep_loadout(l);
+                self.keep_loadout(l, None);
             }
             PrintAction::SetVirtualSpeed(speed) => {
                 if let Some(printer) = &self.printer { printer.set_virtual_speed(*speed); }
@@ -1836,7 +1986,7 @@ impl Printing {
         // A report with a toolhead the picked profile lacks is another printer's: not kept.
         let foreign = colours::drop_missing_heads(&mut layout);
         if layout.live && !foreign && !state.printer.as_ref().is_some_and(|p| p.virtual_printer) && self.loadout.as_ref().is_none_or(|k| !colours::same_loadout(k, &layout)) {
-            self.keep_loadout(layout.clone());
+            self.keep_loadout(layout.clone(), state.printer.as_ref().map(|p| p.model.as_str()));
         }
         let want = self.wanted_material(state);
         let Some(ev) = evaluated else {
@@ -1896,7 +2046,7 @@ impl Printing {
 
     /// The material type a colour asks for: the installed selection's first filament's, else PLA.
     fn wanted_material(&self, state: &PrintState) -> String {
-        if self.linked_virtual(state).is_some() { return "PLA".into(); }
+        if self.linked_virtual(state).is_some_and(|p| p.source == VirtualSource::Generated) { return "PLA".into(); }
         let cat = self.catalog.as_deref().filter(|_| state.settings.use_installed);
         cat.and_then(|c| c.selection.as_ref()?.filaments.first().and_then(|n| c.entries.iter().find(|e| e.kind == Kind::Filament && e.name == *n)).and_then(|e| e.material.clone()))
             .unwrap_or_else(|| "PLA".into())
@@ -1909,7 +2059,7 @@ impl Printing {
     fn preset_for(&self, state: &PrintState, tray: Option<&TrayView>, i: usize, material: Option<&str>) -> String {
         let Some(cat) = self.catalog.as_deref().filter(|_| state.settings.use_installed) else { return default_filament(material).into() };
         let machine = &state.settings.machine;
-        if self.linked_virtual(state).is_some_and(|vp| *machine == vp.machine_preset_name()) {
+        if self.linked_virtual(state).is_some_and(|vp| vp.source == VirtualSource::Generated && *machine == vp.machine_preset_name()) {
             return virtual_printer::filament_preset(tray.and_then(|t| t.material.as_deref()).or(material).unwrap_or("PLA"));
         }
         let fits = |e: &&Entry| e.kind == Kind::Filament && (e.user || e.compat.is_empty() || e.compat.iter().any(|c| c == machine));
@@ -1937,7 +2087,7 @@ impl Printing {
         // Read again only for other toolheads: the kept text rounds a reported colour.
         let heads = self.offline().heads;
         if self.loadout.as_ref().is_none_or(|l| l.heads != heads) {
-            self.loadout = self.loadout_text.as_deref().and_then(|t| colours::parse_loadout(t, &heads));
+            self.loadout = self.loadout_text.as_deref().and_then(|t| colours::parse_loadout(loadout_model(t).1, &heads));
         }
         // An unpicked plate starts as the printer's own (a settings change, not per frame).
         self.printer_plate = self.catalog.as_deref().filter(|_| state.settings.use_installed).and_then(|c| c.printer_plate(&state.settings.machine)).unwrap_or_default();
@@ -2501,6 +2651,27 @@ fn import_profiles(path: &std::path::Path, select: bool, dirs: &[std::path::Path
     Cx::post_action(PrintEvent::ProfilesImported { summary, select: chosen, catalog: catalog_in(dirs, imports, printers).map(|mut cat| { cat.layout_revision = layout_revision; Arc::new(cat) }) });
 }
 
+/// Build the virtual stock from the same offline positions the colour picker offers.
+fn twin_profile(preset: &Preset) -> Option<TwinProfile> {
+    use makepad_fab_settings::family::{of_profile, Package};
+    if fab_sla::printer::is_resin(&preset.values) { return None; }
+    match of_profile(&preset.values).ok()?.package { Package::GcodeThreeMf { .. } | Package::PlainGcode => {} }
+    let machine = machine_of(&preset.name, &preset.values).ok()?;
+    let offline = colours::Offline::of(&machine);
+    let slots = colours::layout(None, None, &offline, &|_| None).trays.into_iter().map(|tray| {
+        let path = match tray.path {
+            fab_plate::machine::SlotPath::Shared => virtual_printer::SlotPath::Shared,
+            fab_plate::machine::SlotPath::Own => virtual_printer::SlotPath::Own,
+            fab_plate::machine::SlotPath::Dedicated => virtual_printer::SlotPath::Dedicated,
+        };
+        (tray.pos.head, tray.pos.tray_text(), path)
+    }).collect();
+    let diameters = (0..offline.heads.len()).map(|i| parse_num(preset.values.raw("nozzle_diameter", i))
+        .filter(|d| d.is_finite() && *d > 0.0)).collect::<Option<Vec<_>>>()?;
+    let printer = VirtualPrinter::twin(String::new(), &preset.name, preset.values.str("printer_model"), offline.heads.len(), slots, Vec::new()).ok()?;
+    Some(TwinProfile { printer, diameters })
+}
+
 /// The catalogue of installed and imported files and Fab's built-in machines.
 fn catalog_in(dirs: &[std::path::PathBuf], imports: &std::path::Path, printers: &[VirtualPrinter]) -> Option<Catalog> {
     let files = ProfileStore::open(dirs, &[imports.to_path_buf()]);
@@ -2508,6 +2679,7 @@ fn catalog_in(dirs: &[std::path::PathBuf], imports: &std::path::Path, printers: 
     let store = files.with_builtin(fab_sla::printer::builtin_presets());
     let store = if printers.is_empty() { store } else { store.with_builtin(virtual_printer::builtin_presets(printers)) };
     let mut entries = Vec::new();
+    let mut twins = HashMap::new();
     let mut names: Vec<&String> = store.names().collect();
     names.sort();
     for name in names {
@@ -2529,6 +2701,11 @@ fn catalog_in(dirs: &[std::path::PathBuf], imports: &std::path::Path, printers: 
         if !user && !raw.instantiation {
             continue;
         }
+        if kind == Kind::Machine {
+            if let Some(twin) = store.resolve(name).ok().and_then(|preset| twin_profile(&preset)) {
+                twins.insert(name.clone(), twin);
+            }
+        }
         let compat = match raw.values.get("compatible_printers") {
             Some(v) => v.as_vec().into_iter().filter(|s| !s.is_empty()).collect(),
             None => Vec::new(),
@@ -2542,7 +2719,7 @@ fn catalog_in(dirs: &[std::path::PathBuf], imports: &std::path::Path, printers: 
     }
     // Keep picker order here so a printer pick only filters the list on the UI thread.
     entries.sort_by_cached_key(|e| (!e.user, e.name.to_lowercase()));
-    let virtual_calibration = printers.iter().map(|vp| {
+    let virtual_calibration = printers.iter().filter(|p| p.source == VirtualSource::Generated).map(|vp| {
         let machine = vp.machine_preset_name();
         let results = colours::MATERIALS.iter().map(|m| {
             let name = virtual_printer::filament_preset(m);
@@ -2551,7 +2728,7 @@ fn catalog_in(dirs: &[std::path::PathBuf], imports: &std::path::Path, printers: 
         }).collect();
         (machine, results)
     }).collect();
-    Some(Catalog { layout_revision: 0, virtual_calibration, selection: dirs.iter().find_map(|dir| installed_selection(dir)), store: Arc::new(store), entries, installed })
+    Some(Catalog { layout_revision: 0, virtual_calibration, selection: dirs.iter().find_map(|dir| installed_selection(dir)), store: Arc::new(store), entries, twins, installed })
 }
 
 impl Catalog {
@@ -4740,7 +4917,7 @@ mod tests {
             let presets = [printer, setup.process.clone(), setup.filaments[0].clone()].into_iter().map(|p| RawPreset {
                 name: p.name, kind: p.kind, values: p.values, from: "system".into(), ..Default::default()
             }).collect();
-            let cat = Catalog { layout_revision: 0, virtual_calibration: HashMap::new(), store: Arc::new(ProfileStore::open(&[], &[]).with_builtin(presets)), selection: None, entries: Vec::new(), installed: true };
+            let cat = Catalog { twins: HashMap::new(), layout_revision: 0, virtual_calibration: HashMap::new(), store: Arc::new(ProfileStore::open(&[], &[]).with_builtin(presets)), selection: None, entries: Vec::new(), installed: true };
             assert_eq!(resolve_setup(&settings, Some(&cat), &plate, &machine).err().as_deref(), Some(reason));
             assert!(!same_printer(model, model));
             if !model.is_empty() {
@@ -4814,7 +4991,7 @@ mod tests {
             let machine = machine_of(&name, &values).unwrap();
             assert_eq!(machine.nozzles.len(), vp.heads, "{name} heads");
             let offline = colours::Offline::of(&machine);
-            let setup = setup_of(&vp, &offline.heads);
+            let setup = setup_of(&vp, None).unwrap();
             let report = fab_printer_link::virtual_link::report(&setup);
             let layout = colours::layout(Some((&setup.name, &report)), None, &offline, &|_| None);
             assert!(layout.live);
@@ -4846,6 +5023,14 @@ mod tests {
         std::fs::create_dir(&imports).unwrap();
         let cat = Arc::new(catalog_in(&[], &imports, &printers).unwrap());
         std::fs::remove_dir(&imports).unwrap();
+        assert!(!cat.twins.contains_key(fab_sla::printer::BUILTIN_PRINTER.0), "no resin printer in the twin picker");
+        assert!(printers.iter().all(|p| cat.twins.contains_key(&p.machine_preset_name())), "built-in filament machines can be twinned");
+        let mut forged = printers[0].clone();
+        forged.source = VirtualSource::Twin { preset: fab_sla::printer::BUILTIN_PRINTER.0.into(), model: forged.model() };
+        let mut saved = Saved { picked: Some(format!("virtual:{}", forged.name)), printers: vec![forged, printers[1].clone()] };
+        assert!(restore_twins(&mut saved, Some(&cat)));
+        assert_eq!(saved.printers, [printers[1].clone()]);
+        assert_eq!(saved.picked.as_deref(), Some("printer:No printer"), "a rejected record stays disconnected");
         let plate = Plate { parts: vec![
             part("first", 1, None, cube([100.0, 100.0, 0.0], 4.0)),
             part("second", 2, None, cube([112.0, 100.0, 0.0], 4.0)),
@@ -4859,7 +5044,7 @@ mod tests {
             printing.event(&mut state, &PrintEvent::Catalog(Some(cat.clone())));
             let machine = printing.machine().unwrap();
             let offline = colours::Offline::of(machine);
-            let setup = setup_of(vp, &offline.heads);
+            let setup = setup_of(vp, None).unwrap();
             let report = fab_printer_link::virtual_link::report(&setup);
             let layout = colours::layout(Some((&vp.title, &report)), None, &offline, &|_| None);
             state.settings.materials = layout.trays.iter().take(2).map(|t| JobMaterial {
@@ -4900,7 +5085,7 @@ mod tests {
         printing.event(&mut state, &PrintEvent::Catalog(Some(catalog)));
         let machine = printing.machine().unwrap().clone();
         let heads = colours::Offline::of(&machine).heads;
-        let report = fab_printer_link::virtual_link::report(&setup_of(vp, &heads));
+        let report = fab_printer_link::virtual_link::report(&setup_of(vp, None).unwrap());
         state.printer = Some(Arc::new(fab_printer_link::Snapshot {
             name: vp.title.clone(), virtual_printer: true, state: Arc::new(report.clone()), ..Default::default()
         }));

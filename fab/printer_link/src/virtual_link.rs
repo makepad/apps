@@ -3,13 +3,14 @@
 use crate::model::{AmsUnit, CloudNozzleId, Colour, Extruder, LoadedSlot, Nozzle, PrinterState, Temperature, Tray, TrayId};
 use std::collections::BTreeMap;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct VirtualSetup {
     pub name: String,
     pub model: String,
     /// Numbered tools have one spool each. Otherwise the trays feed one or two nozzles.
     pub numbered_heads: bool,
-    pub heads: usize,
+    /// Nozzle diameters in mm, in profile head order.
+    pub nozzle_diameters: Vec<f64>,
     pub trays: Vec<VirtualTray>,
 }
 
@@ -44,7 +45,7 @@ pub fn report(setup: &VirtualSetup) -> PrinterState {
         ..Default::default()
     };
     let mut units = BTreeMap::new();
-    for head in 0..setup.heads {
+    for (head, &diameter) in setup.nozzle_diameters.iter().enumerate() {
         let id = if setup.numbered_heads {
             let Ok(h) = u8::try_from(head) else { break };
             let tray = Tray { id: Some(TrayId { ams: h, slot: 0 }), present: Some(false), ..Default::default() };
@@ -55,7 +56,7 @@ pub fn report(setup: &VirtualSetup) -> PrinterState {
             match head { 0 => CloudNozzleId(1), 1 => CloudNozzleId(0), _ => break }
         };
         state.extruders.push(Extruder { id: Some(id), ..Default::default() });
-        state.nozzles.push(Nozzle { id: Some(id), diameter: Some(0.4), kind: Some("hardened steel".into()) });
+        state.nozzles.push(Nozzle { id: Some(id), diameter: Some(diameter), kind: Some("hardened steel".into()) });
     }
     for slot in &setup.trays {
         let Some(extruder) = state.extruders.get_mut(slot.head) else { continue };
@@ -317,7 +318,7 @@ mod tests {
     }
 
     fn setup(numbered_heads: bool, heads: usize, trays: Vec<VirtualTray>) -> VirtualSetup {
-        VirtualSetup { name: "Virtual printer".into(), model: "Virtual model".into(), numbered_heads, heads, trays }
+        VirtualSetup { name: "Virtual printer".into(), model: "Virtual model".into(), numbered_heads, nozzle_diameters: vec![0.4; heads], trays }
     }
 
     #[test]
@@ -351,9 +352,10 @@ mod tests {
         assert_eq!((state.ams.len(), state.ams[0].trays.len(), state.external.len()), (1, 4, 1));
         assert_eq!(state.head_of(state.ams[0].extruder.unwrap()), Some(0));
         assert_eq!(state.external[0].id, Some(TrayId { ams: 254, slot: 254 }));
-        sides.heads = 2;
+        sides.nozzle_diameters = vec![0.6, 0.25];
         sides.trays.extend([slot(1, 1, 0), slot(1, 255, 255)]);
         let state = report(&sides);
+        assert_eq!(state.nozzles.iter().map(|n| n.diameter).collect::<Vec<_>>(), [Some(0.6), Some(0.25)]);
         assert_eq!(state.external.len(), 2);
         assert_eq!(state.head_of(state.ams[1].extruder.unwrap()), Some(1));
         for (head, side) in [NozzleSide::Left, NozzleSide::Right].into_iter().enumerate() {

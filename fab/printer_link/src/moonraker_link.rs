@@ -151,6 +151,7 @@ fn state(status: &Status, firmware: &str) -> PrinterState {
 enum Target { Configured(Arc<PrinterConfig>), Simulated(SimMoonraker) }
 impl Target {
     fn credentials(&self) -> Result<(&str, Option<Secret>), Error> {
+        crate::entries::CREDENTIAL.enter();
         match self {
             Self::Simulated(_) => Ok(("memory", None)),
             Self::Configured(config) => match &config.access {
@@ -181,12 +182,14 @@ impl Target {
         }
     }
     fn client(&self, stop: &Arc<AtomicBool>) -> Result<Client<Stream>, Error> {
+        crate::entries::MOONRAKER_HTTP.enter();
         let (host, key) = self.credentials()?;
         let mut client = Client::new(self.stream(false, stop)?, host, key)?;
         client.set_stop(stop.clone());
         Ok(client)
     }
     fn socket(&self, stop: &Arc<AtomicBool>, heads: usize) -> Result<StatusSocket<Stream>, Error> {
+        crate::entries::MOONRAKER_WEBSOCKET.enter();
         let (host, key) = self.credentials()?;
         StatusSocket::connect_stoppable(self.stream(true, stop)?, host, key, heads, Some(stop))
     }

@@ -651,6 +651,12 @@ pub struct FabPrinterPanel {
     tick: Timer,
 }
 
+fn choice_id(choice: &PrinterChoice) -> LiveId {
+    choice.id().map_or(live_id!(no_printer), |id| LiveId::from_str(&id))
+}
+
+fn twin_id(preset: &str) -> LiveId { LiveId::from_str(&format!("twin:{preset}")) }
+
 impl FabPrinterPanel {
     /// Set the link label and layout controls from the last pick or layout edit.
     fn sync_links(&self, cx: &mut Cx, p: &PrintState) {
@@ -680,8 +686,15 @@ impl FabPrinterPanel {
         for action in ui_actions(actions) {
             let FabUiAction::DropdownClicked { tag, anchor } = action else { continue };
             let items = if *tag == live_id!(printer_link) {
-                links.choices.iter().map(|(choice, title)| MenuItem::new(LiveId::from_str(title), title)
-                    .checked(*choice == links.picked && (*choice != PrinterChoice::None || p.printer.is_none()))).collect()
+                let mut items: Vec<_> = links.choices.iter().map(|(choice, title)| {
+                    MenuItem::new(choice_id(choice), title)
+                        .checked(*choice == links.picked && (*choice != PrinterChoice::None || p.printer.is_none()))
+                }).collect();
+                if !links.twin_presets.is_empty() {
+                    let twins = links.twin_presets.iter().map(|preset| MenuItem::new(twin_id(preset), preset)).collect();
+                    items.push(MenuItem::new(live_id!(make_twin), "Virtual twin of…").flyout(twins));
+                }
+                items
             } else if *tag == live_id!(virtual_kind) {
                 let Some(layout) = links.layout else { continue };
                 vec![MenuItem::new(live_id!(nozzles), "Nozzles").checked(layout.kind == VirtualKind::Nozzles),
@@ -692,8 +705,10 @@ impl FabPrinterPanel {
             open_menu(cx, *tag, items, *anchor, MenuPlace::Below);
         }
         if let Some(id) = menu_picked(actions, live_id!(printer_link)) {
-            if let Some((choice, _)) = links.choices.iter().find(|(_, title)| LiveId::from_str(title) == id) {
+            if let Some((choice, _)) = links.choices.iter().find(|(choice, _)| choice_id(choice) == id) {
                 cx.action(PrintAction::LinkPrinter(choice.clone()));
+            } else if let Some(preset) = links.twin_presets.iter().find(|preset| twin_id(preset) == id) {
+                cx.action(PrintAction::MakeTwin(preset.clone()));
             }
         }
         let Some(mut l) = links.layout else { return };

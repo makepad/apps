@@ -54,6 +54,7 @@ pub fn register_elec_actions() {
         fab_elec_mech::read::register_actions();
         fab_elec_host::edit_actions::register_actions();
         fab_elec_design::action::register(fab_elec_host::bom_actions::ASSEMBLY_ACTIONS);
+        fab_elec_design::action::register(&[fab_elec_host::bom_actions::PRICE_SET]);
         fab_elec_cam::actions::register_actions();
         fab_elec_design::action::register(crate::elec_host::SIM_ACTIONS);
         fab_elec_design::action::register(crate::elec_host::FW_ACTIONS);
@@ -179,6 +180,8 @@ mod tests {
         };
         let board = fab_elec_mech::read::ACTIONS[0].name;
         assert!(manifest.tool("board").is_some(), "the board read stays fab.board");
+        assert!(offered("elec_external").contains(&"elec.price.set".to_string()));
+        assert!(offered("elec_export").contains(&"elec.export".to_string()));
         let catalog = fab_elec_design::action::catalog();
         assert!(catalog.iter().any(|def| def.name == "elec.value.set"), "the app registers its edit actions");
         for def in catalog {

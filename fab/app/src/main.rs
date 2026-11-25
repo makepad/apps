@@ -3016,7 +3016,7 @@ impl App {
                 // A gesture that ends where the model is changed nothing. Compared with the
                 // committed plate: `state.params.parts` is a preview's while one shows, and the
                 // preview of the value let go is usually in by the release.
-                if good.is_none() && self.param_job.is_none() && self.committed_params.iter().find_map(|pp| pp.param(key)).is_some_and(|p| p.value == asked) {
+                if good.is_none() && self.param_job.is_none() && self.committed_params.iter().find_map(|pp| pp.param(key)).is_some_and(|p| p.formula.is_none() && p.value == asked) {
                     self.param_action(cx, &P::Cancel { object: object.clone() });
                     if let Some(m) = said {
                         self.state.ui.notices.say(NoticeView::Plate, m);
@@ -3053,6 +3053,23 @@ impl App {
                 let id = host.set_param(key, param_view::model_value(&asked), good.map(|g| (param_view::model_value(&g), decimals)));
                 self.param_job = Some(id);
                 self.param_commit = Some(ParamCommit { id, key: key.clone(), said, value: param_view::model_value(&asked) });
+            }
+            P::Link { object, key, code, value } => {
+                if self.param_job.is_none() && self.committed_params.iter().find_map(|pp| pp.param(key)).and_then(|p| p.formula.as_deref()) == Some(code.as_str()) {
+                    return;
+                }
+                self.forget_drag();
+                self.state.params.dragging = None;
+                live_slice::set_drag_live(false);
+                self.state.params.set_pending(key, fab::params::ParamValue::Num(*value));
+                if !self.field_drawn(object) && self.state.params.rebuilding.as_ref().is_none_or(|r| r.object != *object) {
+                    self.state.params.rebuilding = Some(fab::params::Rebuilding { object: object.clone(), since: Cx::time_now() });
+                }
+                let Some(host) = &mut self.host else { return };
+                self.preview_floor = host.cancel_preview();
+                let id = host.link_param(key, code.clone());
+                self.param_job = Some(id);
+                self.param_commit = Some(ParamCommit { id, key: key.clone(), said: None, value: fab_model::params::PValue::Num(*value) });
             }
             // the command at a pick (Round) ends: its handle goes
             P::EndCommand => self.round_end(cx),

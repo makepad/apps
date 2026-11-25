@@ -226,6 +226,10 @@ pub struct ParamView {
     pub kind: ParamKind,
     pub unit: String,
     pub value: ParamValue,
+    /// The expression the field follows, as written in its script.
+    pub formula: Option<String>,
+    /// The row can store a formula that reads declared parameters.
+    pub links: bool,
     /// How far a drag reaches; where nothing was declared it scales the drag and limits nothing.
     pub min: f64,
     pub max: f64,
@@ -241,7 +245,7 @@ pub struct ParamView {
     /// The objects it shapes (a small one's box is a faint hint on hover).
     pub objects: Vec<String>,
     pub handle: Option<ParamHandle>,
-    /// The literal's bytes in the program.
+    /// The value's bytes in the program.
     pub site: Option<std::ops::Range<usize>>,
     /// The print setting a region's row writes (`m.settings`): one not written (an empty
     /// `site`) shows the part's own value.
@@ -645,6 +649,8 @@ pub enum ParamAction {
     /// The edit: one undo step.
     /// A refused commit flashes the control at the held value without committing it.
     Commit { object: String, key: String, value: ParamValue },
+    /// A typed formula and its pending value in the row's units.
+    Link { object: String, key: String, code: String, value: f64 },
     /// A drag was cancelled: back to the committed plate.
     Cancel { object: String },
     /// The command at a pick ends (Esc): its handle goes, its value as committed.
@@ -824,6 +830,16 @@ pub fn within_limits(p: &ParamView, x: f64) -> f64 {
     let x = if matches!(p.kind, ParamKind::Count | ParamKind::Seed) { x.round() } else { x };
     let [lo, hi] = p.limits;
     x.max(lo.unwrap_or(f64::NEG_INFINITY)).min(hi.unwrap_or(f64::INFINITY))
+}
+
+/// The formula sent with an editor's Ended action when its row accepts links.
+pub(crate) fn typed_formula(p: &ParamView, actions: &makepad_widgets_core::Actions, uid: makepad_widgets_core::WidgetUid) -> Option<(f64, String)> {
+    use makepad_widgets_core::{ValueInputAction, WidgetActionsApi};
+    if !p.links { return None; }
+    actions.filter_widget_actions_cast::<ValueInputAction>(uid).filter_map(|action| match action {
+        ValueInputAction::Formula { value, script } => Some((value, script)),
+        _ => None,
+    }).last()
 }
 
 /// `p`'s `min` and `max` are only a drag's reach: its box takes a typed value past them.

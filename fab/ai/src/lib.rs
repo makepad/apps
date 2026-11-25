@@ -1901,6 +1901,15 @@ impl Session {
         }
     }
 
+    /// Link a field to declared parameters as one undo step.
+    pub fn link_param(&mut self, key: &str, code: &str) -> Reply {
+        let change = self.params().and_then(|parts| params::link(self.compiled.as_ref().unwrap(), &parts, key, code));
+        match change {
+            Ok(c) => self.commit("param", vec![c]),
+            Err(e) => Reply::err(e),
+        }
+    }
+
     /// The object scripts' sources (file -> text; what the code panel shows).
     pub fn scripts(&self) -> BTreeMap<String, String> {
         self.model.state().scripts.clone()

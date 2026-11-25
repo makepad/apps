@@ -1301,18 +1301,18 @@ fn parameters_drive_solids_and_carry_kinds_handles_and_edits() {
         &mut m,
         &mut e,
         "p1",
-        "let h = param(30mm, min: 5mm, max: 100mm, label: \"Height\")\nlet wall = param(2mm)\nlet post = m.cylinder({radius: wall * 4 height: h segments: 32})\nlet fins = for x in [-9mm, 9mm] {\n    m.box({size: [2mm 10mm 12mm] at: [x, 0, 0]})\n    m.box({size: [12mm 10mm 2mm] at: [0, 0, x]})\n}\nlet part = m.union(post, fins)\nobject(part)\n",
+        "let h = param(30mm, min: 5mm, max: 100mm, label: \"Height\")\nlet wall = param(2mm)\nlet post = m.cylinder({radius: wall * 4 height: h segments: 32})\nlet fins = for x in [-9mm, 9mm] {\n    m.box({size: [2mm 10mm 12mm] at: [x, 0, 0]})\n    m.box({size: [12mm 10mm 2mm] at: [0, 0, x]})\n}\nlet part = m.union(post, fins, {at: [wall + 1, 0, 0]})\nobject(part)\n",
     );
     // A 30 mm post of radius 8 with four fins round it.
     let size = ev.plate.parts[0].mesh.bounds().size();
-    assert!((size[2] - 30.0).abs() < 1e-6, "{size:?}");
+    assert!((size[2] - 30.0).abs() < 1e-6, "the post is 30 mm tall: {size:?}");
     assert!((size[0] - 20.0).abs() < 0.01, "fins reach 10 mm out: {size:?}");
     let model = params::model(&c, &ev);
-    assert_eq!(model.len(), 1);
+    assert_eq!(model.len(), 1, "the post and fins share a part");
     let pp = &model[0];
     let find = |k: &str| pp.params.iter().find(|p| p.key == k).unwrap_or_else(|| panic!("no {k}: {:?}", pp.params.iter().map(|p| &p.key).collect::<Vec<_>>()));
     let h = find("t/h");
-    assert!(h.declared && h.kind == params::Kind::Length && h.min == 5.0 && h.max == 100.0 && h.label == "Height", "{h:?}");
+    assert!(h.declared && h.kind == params::Kind::Length && h.min == 5.0 && h.max == 100.0 && h.label == "Height", "height carries its declared kind, bounds and label: {h:?}");
     // Declared bounds are limits; a range nothing declared is only a drag's reach, never a limit,
     // and the AI is told the limits alone.
     assert_eq!(h.limits, [Some(5.0), Some(100.0)], "the declared bounds hold a set value");
@@ -1320,36 +1320,89 @@ fn parameters_drive_solids_and_carry_kinds_handles_and_edits() {
     assert!(wall.max > wall.min && wall.limits == [None, None], "an undeclared range is reach only: {wall:?}");
     let text = params::model_text(&model, &ev, true);
     let line = |k: &str| text.lines().find(|l| l.contains(&format!("key: \"{k}\""))).unwrap_or_else(|| panic!("no {k} in {text}")).to_string();
-    assert!(line("t/h").contains("min: 5mm max: 100mm"), "{}", line("t/h"));
-    assert!(!line("t/wall").contains("max:"), "{}", line("t/wall"));
+    assert!(line("t/h").contains("min: 5mm max: 100mm"), "the AI sees both height limits: {}", line("t/h"));
+    assert!(!line("t/wall").contains("max:"), "the AI sees no limit for wall's soft reach: {}", line("t/wall"));
+    assert!(line("t/post.radius").contains("formula: \"wall * 4\""), "the AI sees the radius formula on its row: {}", line("t/post.radius"));
     // The arrow's tip moves half a millimetre per millimetre of height (a centred cylinder).
     match &h.anchor {
-        Some(params::Anchor::Linear { to, rate, .. }) => assert!((to[1] - 15.0).abs() < 1e-9 && (rate - 0.5).abs() < 1e-6, "{to:?} {rate}"),
-        other => panic!("{other:?}"),
+        Some(params::Anchor::Linear { to, rate, .. }) => assert!((to[1] - 15.0).abs() < 1e-9 && (rate - 0.5).abs() < 1e-6, "height's arrow follows the post top: {to:?} {rate}"),
+        other => panic!("height needs a linear handle: {other:?}"),
     }
     // `wall` sets a radius through `wall * 4`: its ring moves 4 mm per mm.
     match &find("t/wall").anchor {
-        Some(params::Anchor::Radius { rate, .. }) => assert!((rate - 4.0).abs() < 1e-6, "{rate}"),
-        other => panic!("{other:?}"),
+        Some(params::Anchor::Radius { rate, .. }) => assert!((rate - 4.0).abs() < 1e-6, "wall's ring follows four times its change: {rate}"),
+        other => panic!("wall needs the post's radius handle: {other:?}"),
     }
-    // Fields written as literals are listed; fields written as expressions are not.
-    assert!(!pp.params.iter().any(|p| p.key == "t/post.radius" || p.key == "t/post.height"));
+    let radius = find("t/post.radius");
+    assert_eq!(radius.value.num(), Some(8.0), "the linked radius is in millimetres");
+    assert_eq!(radius.formula.as_deref(), Some("wall * 4"), "the linked row keeps the expression as written");
+    assert!(radius.anchor.is_none() && params::can_link(radius), "the linked radius accepts formulas and leaves its handle to wall");
+    assert!(!pp.params.iter().any(|p| p.key == "t/post.height"), "a lone name keeps only its declared row");
+    assert!(!pp.params.iter().any(|p| p.key == "t/part.at.0"), "a bare addend with a different script value stays code-only");
+    assert_eq!(find("t/part.at.1").value.num(), Some(0.0), "the adjacent literal in the same position vector has a row");
     let fin = pp.params.iter().find(|p| p.key.ends_with(".size.1")).expect("a fin's height");
-    assert!(fin.kind == params::Kind::Length && (fin.value.num().unwrap() - 10.0).abs() < 1e-9);
-    assert_eq!(find("t/post.segments").kind, params::Kind::Count);
+    assert!(fin.kind == params::Kind::Length && (fin.value.num().unwrap() - 10.0).abs() < 1e-9, "the literal fin height is a length in millimetres");
+    assert_eq!(find("t/post.segments").kind, params::Kind::Count, "segments are a count");
+    let fin_key = &fin.key;
+    let is_fin = |p: &&params::Param| &p.key == fin_key;
+    let fin_height = |ev: &Evaluated| {
+        let (lo, hi) = ev.objects.iter().find(|o| o.name == fin.objects[0]).and_then(|o| o.bounds).expect("the fin has built bounds");
+        hi[1] - lo[1]
+    };
+    let link = params::link(&c, &model, fin_key, "wall * 5").expect("a literal field takes a formula");
+    assert_eq!(link, sc(Edit::Splice { range: fin.site.clone(), text: "wall * 5".into() }), "the link replaces exactly the fin height's source span");
+    let refused = params::link(&c, &model, "t/h", "wall * 5").expect_err("a declared parameter holds its own number");
+    assert!(refused.contains("Height") && refused.contains("holds a number"), "the refusal identifies the declared row: {refused}");
+    assert!(params::link(&c, &model, fin_key, "wall * foo(2)").is_err(), "a formula cannot call script code");
+    assert!(params::link(&c, &model, fin_key, "2 * 3").is_err(), "constant arithmetic goes through the number edit");
+    let ambiguous = params::link(&c, &model, fin_key, "wall + 1").expect_err("a link must mean the same in box and script units");
+    assert!(ambiguous.contains("wall + 1mm"), "the unit error gives the spelling for the intended sum: {ambiguous}");
+    // A ratio's box shows percent and its script holds a fraction: a plain name doubled is 10% in
+    // the box but a factor of 10 in Splash, so it is refused; a named fraction reads the same.
+    let (n, ratio) = (
+        makepad_script::syntax::quantity::NamedValue { name: "n".into(), label: "N".into(), value: 5.0, measure: makepad_script::syntax::quantity::Measure::Plain },
+        makepad_script::syntax::quantity::NamedValue { name: "ratio".into(), label: "Ratio".into(), value: 0.25, measure: makepad_script::syntax::quantity::Measure::Fraction },
+    );
+    assert!(params::formula_value("n * 2", params::Kind::Ratio, std::slice::from_ref(&n)).is_err(), "a ratio formula whose box and script readings differ is refused");
+    assert_eq!(params::formula_value("ratio * 2", params::Kind::Ratio, &[ratio]), Ok(0.5), "a ratio formula reads as the model's fraction");
     // A declared parameter is the instance's value; a part field is its script's literal.
     let edit = params::edit(&c, &model, "t/h", &params::PValue::Num(42.0)).unwrap();
-    assert!(matches!(&edit, Change::Param { instance, name, value: Some(v) } if instance == "t" && name == "h" && (v - 0.042).abs() < 1e-12), "{edit:?}");
+    assert!(matches!(&edit, Change::Param { instance, name, value: Some(v) } if instance == "t" && name == "h" && (v - 0.042).abs() < 1e-12), "declared height is set in metres on its instance: {edit:?}");
     let field = params::edit(&c, &model, "t/post.segments", &params::PValue::Num(40.0)).unwrap();
-    assert_eq!(field, sc(Edit::Set { site: "post.segments".into(), value: "40".into() }));
-    let (_, _, ev2) = apply(&mut m, &mut e, "p2", vec![edit]);
-    assert!((ev2.plate.parts[0].mesh.bounds().size()[2] - 42.0).abs() < 1e-6);
+    assert_eq!(field, sc(Edit::Set { site: "post.segments".into(), value: "40".into() }), "a literal count still uses Set");
+    let (_, c, ev2) = apply(&mut m, &mut e, "p2", vec![edit, link]);
+    assert!((ev2.plate.parts[0].mesh.bounds().size()[2] - 42.0).abs() < 1e-6, "the built post follows its edited height");
+    let model = params::model(&c, &ev2);
+    let linked = model[0].params.iter().find(is_fin).expect("the fin row survives linking");
+    assert_eq!(linked.formula.as_deref(), Some("wall * 5"), "the rebuilt model keeps the fin formula");
+    assert_eq!(linked.value.num(), Some(10.0), "the new link reads 10 mm");
+    assert!((fin_height(&ev2) - 10.0).abs() < 1e-6, "the linked fin is 10 mm tall");
     // A preview evaluates without committing.
     let before = m.head();
-    let c = m.compile().unwrap();
-    let (_, _, pv) = m.preview(&mut e, &[params::edit(&c, &params::model(&c, &ev2), "t/h", &params::PValue::Num(60.0)).unwrap()], None).unwrap();
-    assert!((pv.plate.parts[0].mesh.bounds().size()[2] - 60.0).abs() < 1e-6);
-    assert_eq!(m.head(), before);
+    let (_, _, pv) = m.preview(&mut e, &[params::edit(&c, &model, "t/h", &params::PValue::Num(60.0)).unwrap()], None).unwrap();
+    assert!((pv.plate.parts[0].mesh.bounds().size()[2] - 60.0).abs() < 1e-6, "the height preview rebuilds the post");
+    assert_eq!(m.head(), before, "a preview leaves the document head in place");
+
+    let wall_edit = params::edit(&c, &model, "t/wall", &params::PValue::Num(3.0)).unwrap();
+    let (_, c, ev) = apply(&mut m, &mut e, "wall", vec![wall_edit]);
+    let model = params::model(&c, &ev);
+    let linked = model[0].params.iter().find(is_fin).expect("the fin row survives a wall edit");
+    assert_eq!(linked.value.num(), Some(15.0), "the linked fin follows the instance's 3 mm wall");
+    assert!((fin_height(&ev) - 15.0).abs() < 1e-6, "the built fin follows the wall to 15 mm");
+    let zero = params::link(&c, &model, fin_key, "wall * (1mm / (wall - 3mm))").expect_err("the denominator is zero at the instance's wall value");
+    assert!(zero.contains("divides by zero"), "link validation uses the edited wall value: {zero}");
+    let relink = params::link(&c, &model, fin_key, "wall * 4").expect("an existing formula can be replaced");
+    assert_eq!(relink, sc(Edit::Splice { range: linked.site.clone(), text: "wall * 4".into() }), "relink replaces the whole old formula");
+    let (_, c, ev) = apply(&mut m, &mut e, "relink", vec![relink]);
+    let model = params::model(&c, &ev);
+    let linked = model[0].params.iter().find(is_fin).expect("the fin row survives relinking");
+    assert_eq!((linked.value.num(), linked.formula.as_deref()), (Some(12.0), Some("wall * 4")), "the rebuilt fin follows the replacement formula");
+    let unlink = params::edit(&c, &model, fin_key, &params::PValue::Num(12.0)).expect("a number unlinks the row");
+    assert_eq!(unlink, sc(Edit::Splice { range: linked.site.clone(), text: "12mm".into() }), "a number replaces the formula even at the same value");
+    let (_, c, ev) = apply(&mut m, &mut e, "unlink", vec![unlink]);
+    let model = params::model(&c, &ev);
+    let literal = model[0].params.iter().find(is_fin).expect("the fin row survives unlinking");
+    assert_eq!((literal.value.num(), literal.formula.as_deref()), (Some(12.0), None), "the rebuilt fin holds a literal again");
 }
 
 /// A cage lists each point as a point row with its handle at the built point, each face as a

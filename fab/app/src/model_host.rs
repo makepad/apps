@@ -86,6 +86,7 @@ pub enum Job {
     Place { id: u64, moves: Vec<fab_ai::PartMove> },
     /// Set a parameter as one undo step (the part panel, a shape handle, the headset).
     Param { id: u64, key: String, value: PValue, fallback: Option<(PValue, usize)>, asked: std::time::Instant },
+    Link { id: u64, key: String, code: String },
     /// Evaluate a live parameter or source preview, committing nothing. `since` is the count
     /// of `stops` when it was asked: a stop after it ends the build.
     Preview { gen: u64, req: PreviewReq, asked: std::time::Instant, stops: Arc<PreviewStops>, since: u64 },
@@ -1005,7 +1006,7 @@ fn job_title(job: &Job) -> Option<String> {
         Job::Call { tool, .. } => tool_title(tool),
         Job::ImportMesh { made, .. } => format!("Placing {}", made.name),
         Job::MakePrintable { .. } => "Making it printable".to_string(),
-        Job::Param { .. } | Job::Source { .. } | Job::Edit { .. } | Job::Command { .. } | Job::DeleteParts { .. } | Job::PaintEdit { .. } | Job::Place { .. } => "Rebuilding the plate".to_string(),
+        Job::Param { .. } | Job::Link { .. } | Job::Source { .. } | Job::Edit { .. } | Job::Command { .. } | Job::DeleteParts { .. } | Job::PaintEdit { .. } | Job::Place { .. } => "Rebuilding the plate".to_string(),
         Job::TestPrints { .. } | Job::LayTest { .. } => "Updating the test prints".to_string(),
         Job::History { undo, .. } => if *undo { "Undoing" } else { "Redoing" }.to_string(),
         Job::Quit { .. } => "Saving the plate before quitting".to_string(),
@@ -1208,7 +1209,7 @@ mod load_hold {
 fn builds_model(job: &Job) -> bool {
     match job {
         Job::SetEnv { .. } => true,
-        Job::ImportFile { .. } | Job::Calibration { .. } | Job::Open { .. } | Job::Demo { .. } | Job::Reload { .. } | Job::DeletePlate { .. } | Job::AddScripts { .. } | Job::ImportMesh { .. } | Job::MakePrintable { .. } | Job::Param { .. } | Job::Source { .. } | Job::Edit { .. } | Job::Command { .. } | Job::DeleteParts { .. } | Job::PaintEdit { .. } | Job::Place { .. } | Job::History { .. } => true,
+        Job::ImportFile { .. } | Job::Calibration { .. } | Job::Open { .. } | Job::Demo { .. } | Job::Reload { .. } | Job::DeletePlate { .. } | Job::AddScripts { .. } | Job::ImportMesh { .. } | Job::MakePrintable { .. } | Job::Param { .. } | Job::Link { .. } | Job::Source { .. } | Job::Edit { .. } | Job::Command { .. } | Job::DeleteParts { .. } | Job::PaintEdit { .. } | Job::Place { .. } | Job::History { .. } => true,
         Job::Call { tool, .. } => matches!(tool.as_str(), "apply" | "script" | "exact" | "edges" | "weave" | "place" | "lay_flat" | "new" | "plates"),
         _ => false,
     }
@@ -1476,7 +1477,7 @@ pub fn tool_title(tool: &str) -> String {
 /// The call id a job answers, when it answers one.
 fn job_call_id(job: &Job) -> Option<u64> {
     match job {
-        Job::ImportFile { id, .. } | Job::Calibration { id, .. } | Job::Call { id, .. } | Job::Open { id, .. } | Job::Demo { id, .. } | Job::Reload { id } | Job::DeletePlate { id, .. } | Job::AddScripts { id, .. } | Job::Place { id, .. } | Job::Param { id, .. } | Job::Source { id, .. } | Job::Edit { id, .. } | Job::Command { id, .. } | Job::DeleteParts { id, .. } | Job::TestPrints { id, .. } | Job::LayTest { id, .. } | Job::PaintEdit { id, .. } | Job::History { id, .. } | Job::ImportMesh { id, .. } | Job::MakePrintable { id, .. } => Some(*id),
+        Job::ImportFile { id, .. } | Job::Calibration { id, .. } | Job::Call { id, .. } | Job::Open { id, .. } | Job::Demo { id, .. } | Job::Reload { id } | Job::DeletePlate { id, .. } | Job::AddScripts { id, .. } | Job::Place { id, .. } | Job::Param { id, .. } | Job::Link { id, .. } | Job::Source { id, .. } | Job::Edit { id, .. } | Job::Command { id, .. } | Job::DeleteParts { id, .. } | Job::TestPrints { id, .. } | Job::LayTest { id, .. } | Job::PaintEdit { id, .. } | Job::History { id, .. } | Job::ImportMesh { id, .. } | Job::MakePrintable { id, .. } => Some(*id),
         _ => None,
     }
 }
@@ -1893,7 +1894,7 @@ impl HostState {
             return;
         }
         let listed = self.plates_seen;
-        let commit = matches!(queued.0, Job::Param { .. });
+        let commit = matches!(queued.0, Job::Param { .. } | Job::Link { .. });
         self.words.lock().unwrap().set(Some(job_words(&queued.0)), queued.1.as_ref().map(|j| j.id()));
         self.process(queued, ticket);
         self.words.lock().unwrap().set(Some("the stress and growth studies".to_string()), None);
@@ -2177,7 +2178,7 @@ impl HostState {
         let _current = jobs::enter(reporter);
         let can_retry = retry_copy(&job).is_some();
         // A refused parameter commit is reported by its cap line, not by the job strip.
-        let is_param = matches!(job, Job::Param { .. });
+        let is_param = matches!(job, Job::Param { .. } | Job::Link { .. });
         // Rulers and test prints alter the document, but never invalidate its printable geometry.
         let measurement_only = match &job {
             Job::Edit { edits, .. } => !edits.is_empty() && edits.iter().all(|e| matches!(e,
@@ -2692,6 +2693,14 @@ impl HostState {
                 }
                 let eval = reply.update.as_ref().map_or(0.0, |e| e.1.millis);
                 log!("fab: parameter {key}: {} in {:.0} ms (evaluation {eval:.0} ms){}", if reply.ok { "committed" } else { reply.text.as_str() }, started.elapsed().as_secs_f64() * 1000.0, capped.as_ref().map(|(value, _)| format!(" (capped at {value:?})")).unwrap_or_default());
+                (id, reply)
+            }
+            Job::Link { id, key, code } => {
+                let started = std::time::Instant::now();
+                let reply = session.link_param(&key, &code);
+                let status = if reply.ok { format!("linked to {code}") } else { reply.text.clone() };
+                let eval = reply.update.as_ref().map_or(0.0, |e| e.1.millis);
+                log!("fab: parameter {key}: {status} in {:.0} ms (evaluation {eval:.0} ms)", started.elapsed().as_secs_f64() * 1000.0);
                 (id, reply)
             }
             Job::RoundPlan { id, picks, op } => {
@@ -3248,6 +3257,12 @@ impl ModelHost {
     pub fn set_param(&mut self, key: &str, value: PValue, fallback: Option<(PValue, usize)>) -> u64 {
         let id = self.reserve_call_id();
         self.queue(Job::Param { id, key: key.to_string(), value, fallback, asked: std::time::Instant::now() });
+        id
+    }
+
+    pub fn link_param(&mut self, key: &str, code: String) -> u64 {
+        let id = self.reserve_call_id();
+        self.queue(Job::Link { id, key: key.to_string(), code });
         id
     }
 
@@ -4322,6 +4337,7 @@ mod person_first {
             Job::Place { id: 0, moves: Vec::new() },
             Job::Edit { id: 0, edits: Vec::new() },
             Job::Param { id: 0, key: "height".into(), value: PValue::Num(1.0), fallback: None, asked: Instant::now() },
+            Job::Link { id: 0, key: "post.radius".into(), code: "wall * 2".into() },
             Job::Source { id: 0, file: "part.cad.splash".into(), text: String::new(), param: None },
             Job::Call { id: 0, tool: "script".into(), args: Value::Null },
             Job::Open { id: 0, path: PathBuf::from("plate") },

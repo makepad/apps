@@ -2486,6 +2486,8 @@ impl Evaluator {
                 part.keepouts = p.solids[placed.solid].keepouts.iter().map(|k| fab_plate::Keepout {
                     board: k.board.clone(),
                     name: k.name.clone(),
+                    feature: k.feature.clone(),
+                    room: k.room,
                     area: k.area.clone(),
                     side: match k.side {
                         makepad_model_script::lang::KeepoutSide::Top => fab_plate::KeepoutSide::Top,

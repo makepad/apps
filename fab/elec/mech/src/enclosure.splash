@@ -398,6 +398,16 @@ fn el_has(list, s) {
 
 // ---- light pipes
 
+// A rectangle around the port's mouth in the board's own x and y coordinates.
+fn el_light_record(board, port, name, hx, hy, band) {
+    let x = port.at[0]
+    let y = port.at[1]
+    let record = {board: board name: name + (port.refdes ?? port.ref ?? "") z: band
+        area: [[x - hx, y - hy], [x + hx, y - hy], [x + hx, y + hy], [x - hx, y + hy]]}
+    if (port.feature ?? "") != "" { record.feature = port.feature }
+    return record
+}
+
 // Light pipes from the LEDs facing up to the lid's top face, printed in clear filament into an
 // opaque block that hangs from the roof (a printed clear pipe diffuses: its tip glows as a matte
 // face). Each LED gets a straight channel through the block and the roof, a stadium `along` wide
@@ -413,16 +423,16 @@ fn el_has(list, s) {
 //           throughput the share of the LED's light that leaves the tip, an estimate until a
 //           printed coupon measures it
 // Gives {lid: {add cut} pipes refused keepouts}: add the blocks and cut the channels, in place,
-// for the lid; keepouts the board space each block takes, as m.keepouts records ({board name
-// area z}: its plan in the board's frame, from its underside up to the roof, above the board's
-// top surface), for the lid to keep clear; pipes [{port ref feature pipe pipe_on entry}] each pipe as it prints (in the lid's print
+// for the lid; keepouts each LED's room and its share of the block, including the space a
+// refused group would need. Both follow the port's feature in the board's frame, from the
+// block's underside to the roof's. Pipes [{port ref feature pipe pipe_on entry}] each pipe as it prints (in the lid's print
 // pose, to be emitted as a later body of the lid's object, so it prints into the lid in its own
 // filament) and in place, labelled by its LED ("Light pipe D1"), with the LED's feature linked,
 // an `exit` frame on its tip (origin on the tip, Z out of it) and its optics; refused the
-// groups' reasons. A plain extrusion per
-// channel and a box per block: O(LEDs) solids, on the evaluator's worker.
+// groups' reasons. A plain extrusion and a block box per channel: O(LEDs) solids, on the evaluator's worker.
 fn light_block(ports, frame, shell, spec) {
-    let gap = spec.gap ?? 0.4mm
+    let line = 0.4mm
+    let gap = spec.gap ?? line
     let along = spec.along ?? 1.2mm
     let across = spec.across ?? 2mm
     let wall = spec.wall ?? 1.2mm
@@ -477,18 +487,30 @@ fn light_block(ports, frame, shell, spec) {
         let x1 = x0
         let z0 = g[0].mouth[2]
         let z1 = z0
+        let entry = 0
         for c in g {
             x0 = min(x0, c.mouth[0])
             x1 = max(x1, c.mouth[0])
             z0 = min(z0, c.mouth[2])
             z1 = max(z1, c.mouth[2])
+            entry = max(entry, c.mouth[1] + gap)
         }
         let row_x = x1 - x0 >= z1 - z0
+        let surface = frame.y0 + frame.thickness
+        let band = [entry - surface, shell.roof_in - surface]
         let chans = []
         for c in g {
             let hx = if g.len() < 2 { c.hx } else if row_x { along / 2 } else { across / 2 }
             let hz = if g.len() < 2 { c.hz } else if row_x { across / 2 } else { along / 2 }
             chans.push({port: c.port mouth: c.mouth hx: hx hz: hz})
+            if entry < shell.roof_in && (frame.board ?? "") != "" {
+                // The room follows the channel as cut along this group's row. The placer moves
+                // it with the port, and the next case run cuts the channel again.
+                let room = el_light_record(frame.board, c.port, "Light pipe room ", hx + line, hz + line, band)
+                room.room = true
+                keepouts.push(room)
+                keepouts.push(el_light_record(frame.board, c.port, "Light pipe block ", hx + wall, hz + wall, band))
+            }
         }
         let tight = ""
         for i in 0..chans.len() {
@@ -498,7 +520,7 @@ fn light_block(ports, frame, shell, spec) {
                 if i < j {
                     let gx = abs(a.mouth[0] - b.mouth[0]) - a.hx - b.hx
                     let gz = abs(a.mouth[2] - b.mouth[2]) - a.hz - b.hz
-                    if max(gx, gz) < 0.8mm - 0.001mm {
+                    if max(gx, gz) < 2 * line - 0.001mm {
                         tight = (a.port.ref ?? "") + " and " + (b.port.ref ?? "")
                     }
                 }
@@ -508,32 +530,12 @@ fn light_block(ports, frame, shell, spec) {
             refused.push("The light pipes of " + tight + " would leave less than two 0.4mm lines of lid between them: give the LEDs more room, or narrow the channels (along).")
             continue
         }
-        let bx0 = x0
-        let bx1 = x1
-        let bz0 = z0
-        let bz1 = z1
-        let entry = 0
-        for c in chans {
-            bx0 = min(bx0, c.mouth[0] - c.hx - wall)
-            bx1 = max(bx1, c.mouth[0] + c.hx + wall)
-            bz0 = min(bz0, c.mouth[2] - c.hz - wall)
-            bz1 = max(bz1, c.mouth[2] + c.hz + wall)
-            entry = max(entry, c.mouth[1] + gap)
+        let boxes = for c in chans {
+            m.box({size: [2 * (c.hx + wall), shell.roof_in - entry, 2 * (c.hz + wall)]
+                at: [c.mouth[0], (entry + shell.roof_in) / 2, c.mouth[2]]})
         }
-        let hi = shell.roof_in + 0.01mm
-        adds.push(m.box({size: [bx1 - bx0, hi - entry, bz1 - bz0] at: [(bx0 + bx1) / 2, (entry + hi) / 2, (bz0 + bz1) / 2]}))
-        // A part under the block must stay below its underside, as the LEDs do.
-        let surface = frame.y0 + frame.thickness
-        if entry < shell.roof_in && (frame.board ?? "") != "" {
-            let name = "Light pipe block"
-            for c in chans { name = name + " " + (c.port.refdes ?? c.port.ref ?? "") }
-            keepouts.push({
-                board: frame.board
-                name: name
-                area: [[bx0 + frame.cx, frame.cy - bz1], [bx1 + frame.cx, frame.cy - bz1], [bx1 + frame.cx, frame.cy - bz0], [bx0 + frame.cx, frame.cy - bz0]]
-                z: [entry - surface, shell.roof_in - surface]
-            })
-        }
+        let last = boxes.pop()
+        adds.push(if boxes.len() == 0 { last } else { m.union(last, boxes) })
         for c in chans {
             let section = Rect{size: [2 * c.hx, 2 * c.hz] corner: min(c.hx, c.hz) - 0.001mm}
             let feature = c.port.feature ?? ""

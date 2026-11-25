@@ -3193,22 +3193,29 @@ fn a_solid_states_how_light_passes_through_it() {
 }
 
 #[test]
-fn a_solid_keeps_board_space_clear() {
+fn a_solid_keeps_board_space_clear_with_keepouts() {
     use fab_plate::{Keepout, KeepoutSide};
 
     let (mut m, mut e) = setup();
     let record = r#"{board: "ledavr" name: "Pipe block" area: [[0mm, 0mm], [4mm, 0mm], [4mm, 2mm], [0mm, 2mm]] z: [1mm, 5mm]}"#;
-    let bottom = record.replace("name:", "side: @bottom name:");
-    let records = format!("{record}, {bottom}");
+    let bottom = record.replace("name:", r#"side: @bottom feature: "port:key" room: true name:"#);
+    let carried = record.replace("name:", r#"feature: "other:key" room: false name:"#);
+    let records = format!("{record}, {bottom}, {carried}");
     let body = format!("let plain = m.box({{size: [4mm 4mm 4mm]}})\nlet held = m.keepouts(m.box({{size: [2mm 4mm 2mm] at: [2mm 0 0]}}), [{records}])\nobject([plain, held], name: \"Lid\")\n");
     let top = Keepout {
         board: "ledavr".into(),
         name: "Pipe block".into(),
+        feature: None,
+        room: false,
         area: vec![[0.0, 0.0], [4.0, 0.0], [4.0, 2.0], [0.0, 2.0]],
         side: KeepoutSide::Top,
         z: [1.0, 5.0],
     };
-    let expected = [top.clone(), Keepout { side: KeepoutSide::Bottom, ..top }];
+    let expected = [
+        top.clone(),
+        Keepout { side: KeepoutSide::Bottom, feature: Some("port:key".into()), room: true, ..top.clone() },
+        Keepout { feature: Some("other:key".into()), ..top },
+    ];
     let (_, _, lid) = program(&mut m, &mut e, "keepouts", &body);
     assert_eq!(lid.plate.parts.len(), 2, "the object's two bodies have their own parts");
     let plain = lid.plate.parts.iter().find(|p| p.object == "t/plain").unwrap();
@@ -3237,6 +3244,10 @@ fn a_solid_keeps_board_space_clear() {
         (record.replace("[1mm, 5mm]", "[3mm, 1mm]"), "keepouts.z"),
         (bottom.replace("@bottom", "@left"), "keepouts.side"),
         (bottom.replace("@bottom", "\"bottom\""), "keepouts.side"),
+        (bottom.replace("\"port:key\"", "\"\""), "keepouts.feature"),
+        (bottom.replace("\"port:key\"", "@port"), "keepouts.feature"),
+        (bottom.replace("room: true", "room: 1"), "keepouts.room"),
+        (bottom.replace("room: true", "room: \"true\""), "keepouts.room"),
     ] {
         for solid in [
             format!("m.keepouts(m.box({{size: [1mm 1mm 1mm]}}), [{record}])"),

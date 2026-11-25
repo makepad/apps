@@ -1,6 +1,6 @@
 //! Pure key-action plans over a committed design.
 
-use fab_elec_board::text::{arrange_references, LabelBlocker};
+use fab_elec_board::text::{arrange_references, LabelBlocker, LABEL_NEAR};
 use fab_elec_board::{Anchor, Area, Board, BoardOp, Field, Flash, Item, Origin, Placed, Tent, Via, ViaKind, Zone, ZoneSettings};
 use fab_elec_circuit::NetKind;
 use fab_elec_core::{Angle, BBox, BoardId, CompId, ItemId, LayerId, LayerSet, NetId, Nm, PolySet, Side, P};
@@ -487,9 +487,6 @@ pub fn place_unplaced(design: &Design, unit: BoardId) -> Result<(Vec<Place>, Str
 fn mm(nm: Nm) -> String {
     format!("{} mm", nm as f64 / 1e6)
 }
-
-/// How far from an edited item a part's reference label is looked at again: a few label lengths.
-const LABEL_NEAR: Nm = 3_000_000;
 
 /// The reference labels an edit disturbs, re-placed: board `unit` after this unit's board ops in
 /// `ops`, then `arrange_references` over the parts within `LABEL_NEAR` of the items `items` and of

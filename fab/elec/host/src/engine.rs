@@ -2,16 +2,17 @@
 
 use crate::docs::Docs;
 use crate::eval::place_ops;
-use crate::{circuits_named, CircuitChange, Cmd, CASE_KEEPOUT, DocSet, EvalDone, EvalJob, EvalOut, Inbox, Outcome, Plan, Resolver, RouteStart, Sample, TaskResult, Ticket};
+use crate::{circuits_named, CircuitChange, Cmd, CASE_KEEPOUT, DocSet, EvalDone, EvalJob, EvalOut, Inbox, Job, Outcome, Plan, Resolver, RouteStart, Sample, TaskResult, Ticket};
 use fab_elec_board::{zone, Board, BoardDelta, BoardOp, Factories, ItemKind, Origin, RuleMatrix, ZoneFill};
 use fab_elec_circuit::{CheckKind, Circuit, CircuitOp, Violation};
 use fab_elec_core::{BoardId, Canon, CompRef, ContentHash, DocId, FeatureRef, ItemId, Seg, Sel, Severity};
 use fab_elec_design::engines::{self, BoardResults, CheckTask, DesignResults, FillTask};
 use fab_elec_design::ops::{DesignApplied, DesignOpError};
 use fab_elec_design::{AssetBytes, AssetStep, By, Design, DesignOp, EntryKind, FileOp, OpEntry, OpLog, Place, Resolved, TextEdit, TextStep};
+use makepad_widgets_core::makepad_script::syntax::write::quote;
 use fab_elec_lang::{BenchView, DocKind, Evaluated, Libs, SourceMap, SourceRange, Sources, UnitState};
 use fab_elec_explore::rows::SheetRows;
-use fab_elec_route::{Base, JobId, Reason, RouteJob};
+use fab_elec_route::{Base, JobId, Reason};
 use fab_elec_view::snapshot::{next_tag, Committed};
 use fab_elec_view::{CaseHeld, DesignSnapshot, Refusal, SheetIndex, StageFlags, StateOf, Tagged};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -27,7 +28,7 @@ pub struct Engine {
     /// Monotonic route job identities for this engine.
     jobs: u32,
     /// The newest route waiting for its unit's committed fills to become exact.
-    waiting_route: Option<(Ticket, By, RouteJob)>,
+    waiting_route: Option<(Ticket, By, Job)>,
     factories: Arc<Factories>,
     preview: Option<Live>,
     /// One circuit/bench preview runs independently of committed evaluation.
@@ -417,6 +418,31 @@ fn sharp_notes(sample: &Sample) -> Option<(BoardId, Vec<Violation>)> {
     Some((unit, notes))
 }
 
+/// A place job's answer fields (Splash values) from its proposal's metrics: the parts placed, those
+/// without room by reference, the wirelength and demand overflow in mm, the demand rounds kept and
+/// the tracks and vias it took off. `None` for any other sample. O(parts without room).
+fn place_notes(design: &Design, sample: &Sample) -> Option<Vec<(String, String)>> {
+    let proposal = sample.proposal.as_ref()?;
+    let place = proposal.metrics.place.as_ref()?;
+    let mm = |nm: i64| format!("{:.3}", nm as f64 / 1e6);
+    let mut notes = vec![("placed".to_owned(), place.placed.to_string())];
+    if !place.no_room.is_empty() {
+        let circuit = design.unit(proposal.unit).map(|unit| unit.circuit.clone());
+        let names: Vec<_> = place.no_room.iter().map(|comp| {
+            let refdes = circuit.as_ref().and_then(|c| c.comps.get(comp.ix())).map_or_else(|| format!("#{}", comp.0), |c| c.refdes.clone());
+            quote(&refdes)
+        }).collect();
+        notes.push(("no_room".to_owned(), format!("[{}]", names.join(" "))));
+    }
+    notes.push(("wirelength_mm".to_owned(), mm(place.wirelength)));
+    notes.push(("overflow_mm".to_owned(), mm(place.overflow)));
+    notes.push(("demand_rounds".to_owned(), place.rounds.to_string()));
+    if place.ripped > 0 {
+        notes.push(("ripped".to_owned(), place.ripped.to_string()));
+    }
+    Some(notes)
+}
+
 impl Engine {
     /// `steps` supplies numbers, including early reservations; `logged` tracks logged entries.
     /// The full results, fills included, computed inline: for tools and tests that need exact
@@ -724,18 +750,18 @@ impl Engine {
                     let (Resolved { ops, place, label }, notes) = match resolved {
                         Ok(Plan::Edit(edit)) => (edit, Vec::new()),
                         Ok(Plan::Noted { edit, notes }) => (edit, notes),
-                        Ok(Plan::Route(mut job)) => {
+                        Ok(Plan::Job(mut job)) => {
                             self.jobs += 1;
-                            job.job = JobId(self.jobs);
-                            let tag = job.job.tag();
+                            job.number(JobId(self.jobs));
+                            let tag = job.id().tag();
                             self.preview_tickets.insert(tag, (ticket, tool.clone()));
-                            let unit = job.unit;
+                            let unit = job.unit();
                             match self.design.unit(unit).filter(|found| found.board.is_some()) {
                                 Some(_) => {
                                     if let Some((old_ticket, _, old)) = self.waiting_route.take() {
-                                        let (_, label) = self.preview_tickets.remove(&old.job.tag())
+                                        let (_, label) = self.preview_tickets.remove(&old.id().tag())
                                             .expect("a parked route retains its caller");
-                                        rejected.push(self.refuse(label, "invoke", Some(old.job.tag()), Refused {
+                                        rejected.push(self.refuse(label, "invoke", Some(old.id().tag()), Refused {
                                             text: "replaced by a newer route".into(), site: None,
                                         }));
                                         self.refusal_outcome(Some(old_ticket), &mut outcomes);
@@ -860,6 +886,10 @@ impl Engine {
                         if let Some(notes) = sharp_notes(sample) {
                             engine.commit_notes.insert(sample.tag, notes);
                         }
+                        // A place job's answer says how its parts went on.
+                        if let (Some(notes), Some(&(ticket, _))) = (place_notes(&engine.design, sample), engine.preview_tickets.get(&sample.tag)) {
+                            engine.answer_notes.insert(ticket, notes);
+                        }
                     };
                     // Its sample was replaced in the slot after this commit was queued: commit it
                     // here, in this command's place, as a plain commit of the sample (verified
@@ -873,9 +903,9 @@ impl Engine {
                         }
                         self.preview = None;
                         self.clear_preview_jobs(seq);
+                        stash_notes(self, &sample);
                         let ticket = self.preview_tickets.remove(&tag).map(|(ticket, _)| ticket);
                         let reserved = self.needs_verify(&sample.ops).then(|| self.steps.fetch_add(1, SeqCst) + 1);
-                        stash_notes(self, &sample);
                         queue.push_front(Queued {
                             cmd: Cmd::Commit {
                                 ops: sample.ops, place: sample.place, label: sample.label, circuits: sample.circuits, expect: sample.expect,
@@ -1446,18 +1476,18 @@ impl Engine {
         // O(1) when no route is parked; otherwise its unit's committed base, once exact. Before the
         // bases below, so a started unit's base goes once, with its job.
         if let Some((_, _, job)) = &self.waiting_route {
-            match self.base_of(job.unit) {
+            match self.base_of(job.unit()) {
                 Some(base) if base.exact => {
                     let (ticket, by, job) = self.waiting_route.take().expect("a route is parked");
-                    self.routed.insert(job.unit, base.clone());
+                    self.routed.insert(job.unit(), base.clone());
                     routes.push(RouteStart { ticket, by, job, base });
                 }
                 Some(_) => {}
                 None => {
                     let (ticket, _, job) = self.waiting_route.take().expect("a route is parked");
-                    let (_, label) = self.preview_tickets.remove(&job.job.tag()).expect("a parked route retains its caller");
-                    rejected.push(self.refuse(label, "invoke", Some(job.job.tag()), Refused {
-                        text: format!("unit {} has no board", job.unit.0), site: None,
+                    let (_, label) = self.preview_tickets.remove(&job.id().tag()).expect("a parked route retains its caller");
+                    rejected.push(self.refuse(label, "invoke", Some(job.id().tag()), Refused {
+                        text: format!("unit {} has no board", job.unit().0), site: None,
                     }));
                     self.refusal_outcome(Some(ticket), &mut outcomes);
                     publish(self.make_snapshot(StageFlags::NONE));

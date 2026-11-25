@@ -12,12 +12,12 @@
 //! A snapshot hook releases the host's mirrors before the replaced snapshot is retired. Hosts
 //! with work between draining and kicking call those methods separately; otherwise use `event`.
 
-use crate::{circuits_named, gesture_sample, job_sample, Cmd, DocSet, Engine, Inbox, Mailbox, Outcome, RouteStart, Sample, Step, TaskResult, Ticket, Written};
+use crate::{circuits_named, gesture_sample, job_sample, Cmd, DocSet, Engine, Inbox, Job, Mailbox, Outcome, RouteStart, Sample, Step, TaskResult, Ticket, Written};
 use fab_elec_board::RuleMatrix;
 use fab_elec_core::{BoardId, ContentHash, DocId, ItemId};
 use fab_elec_circuit::CircuitOp;
 use fab_elec_design::{By, Design, DesignOp, TextEdit};
-use fab_elec_route::{route_channel, GestureId, GestureSample, JobId, JobPhase, JobStatus, Method, ProposalSource, RouteEvent, RouteHandle, RouteMetrics, RouteRequest, RouteWorker, Spawn};
+use fab_elec_route::{route_channel, GestureId, GestureSample, JobId, JobPhase, JobStatus, Method, ProposalSource, RouteEvent, RouteHandle, RouteMetrics, RouteRequest, RouteScope, RouteWorker, Spawn};
 use fab_elec_view::{DesignSnapshot, ElecLive, JobEnd, Refusal, RouteJobState, StageFlags, ViewAction};
 use makepad_widgets_core::makepad_platform::thread::{
     checkpoint_when_due, CancellationToken, Class, SignalToUI, Strand, TaskHandle, TaskPool, ThreadOptions, ThreadSpawner,
@@ -534,7 +534,7 @@ impl<X: Send + 'static> Driver<X> {
                     for RouteStart { ticket: _, by, job, base } in step.routes {
                         if self.router().is_none() {
                             self.mailbox.push(Cmd::RefusePreview {
-                                seq: self.next_seq(), tag: job.job.tag(), reason: "the route worker could not start".into(),
+                                seq: self.next_seq(), tag: job.id().tag(), reason: "the route worker could not start".into(),
                             });
                             continue;
                         }
@@ -542,21 +542,25 @@ impl<X: Send + 'static> Driver<X> {
                         let router = self.router.as_mut().expect("the route worker started");
                         // The invoke that started this route kept the running job first (`keep_job`).
                         debug_assert!(router.job.as_ref().is_none_or(|old| old.ended), "a route starts only after the running job was kept");
-                        let (unit, hash) = (job.unit, base.hash);
+                        let (id, unit, hash) = (job.id(), job.unit(), base.hash);
                         router.held.insert(base.unit, base.hash);
                         route_request(router, RouteRequest::Base(base));
-                        route_request(router, RouteRequest::Route(job.clone()));
+                        route_request(router, job.request());
                         router.job = Some(RunningJob {
-                            id: job.job, tag: job.job.tag(), unit, base: hash, by, reserved, seq: None, ended: false,
+                            id, tag: id.tag(), unit, base: hash, by, reserved, seq: None, ended: false,
                         });
                         self.job_metrics = None;
+                        // A place job's line counts parts from its first moment; its scope names them.
+                        let (phase, scope, method) = match &job {
+                            Job::Route(job) => (JobPhase::Nets, job.scope.clone(), job.method),
+                            Job::Place(job) => (JobPhase::Seed { round: 0 }, RouteScope::Parts(job.scope.clone()), Method::default()),
+                        };
                         self.job_state = Some(Arc::new(RouteJobState {
                             status: JobStatus {
-                                job: job.job, unit, phase: JobPhase::Nets, current: None, routed: 0, failed: 0, total: 0,
+                                job: id, unit, phase, current: None, routed: 0, failed: 0, total: 0,
                                 attempt: 0, retry: None, blocked_by: None,
                             },
-                            current_name: None, end: None, scope: Arc::new(job.scope.clone()),
-                            method: job.method, open: Arc::default(),
+                            current_name: None, end: None, scope: Arc::new(scope), method, open: Arc::default(),
                         }));
                     }
                     for job in step.fills {
@@ -685,7 +689,9 @@ impl<X: Send + 'static> Driver<X> {
         let ticket = Ticket(self.tickets);
         self.replies.insert(ticket, reply);
         self.tools.insert(ticket, tool.clone());
-        let route = tool == "elec.route";
+        // A job waits for the drag: it starts on the board the drag leaves.
+        let route = tool == "elec.route"
+            || tool == "elec.place" && args.iter().any(|(key, mode)| key == "mode" && mode.trim_start_matches('@') == "place");
         let cmd = Cmd::Invoke { tool, args, preview, by, ticket };
         if let Some(router) = self.router.as_mut().filter(|router| route && router.gesture.as_ref().is_some_and(|g| !g.ended)) {
             log!("electronics route: waits for the drag on the board to end");
@@ -903,6 +909,20 @@ impl<X: Send + 'static> Driver<X> {
                 let args = route_args(unit, &nets, method, reroute, board.as_deref())?;
                 let (reply, _) = std::sync::mpsc::channel();
                 self.invoke("elec.route".into(), args, false, By::Person, reply);
+            }
+            ViewAction::Place { unit, parts, all } => {
+                // By name, as the AI calls it; nobody waits on the reply (the job's state shows it).
+                let unit = self.snap.as_ref().and_then(|snap| snap.design.unit(unit))?;
+                let mut args = vec![("unit".to_owned(), unit.name.clone()), ("mode".to_owned(), "@place".to_owned())];
+                if !parts.is_empty() {
+                    let names: Vec<_> = parts.iter().filter_map(|c| unit.circuit.comps.get(c.ix())).map(|c| c.path.clone()).collect();
+                    args.push(("parts".to_owned(), names.join(",")));
+                }
+                if all {
+                    args.push(("all".to_owned(), "true".to_owned()));
+                }
+                let (reply, _) = std::sync::mpsc::channel();
+                self.invoke("elec.place".into(), args, false, By::Person, reply);
             }
             ViewAction::StopRoute(id) => {
                 self.stop_job(id);
@@ -1233,7 +1253,7 @@ mod tests {
         let nets = [NetId(0), NetId(1)];
         for (method, named, reroute) in [(Method::Interactive, &nets[..], false), (Method::Organic, &[][..], false), (Method::Organic, &nets[..], true)] {
             let args = route_args(unit.id, named, method, reroute, Some(board)).expect("the board is there");
-            let crate::Plan::Route(job) = crate::route_plan(&design, None, "elec.route", &args).expect("the pane's arguments resolve") else {
+            let crate::Plan::Job(Job::Route(job)) = crate::route_plan(&design, None, "elec.route", &args).expect("the pane's arguments resolve") else {
                 panic!("elec.route plans a route job");
             };
             assert_eq!((job.unit, job.method, job.reroute), (unit.id, method, reroute), "the job routes the pane's board by the pane's method, re-routing when asked ({args:?})");
@@ -2067,6 +2087,83 @@ mod tests {
         let snap = driver.snap().expect("the committed route is shown");
         assert!(snap.proposal.is_none(), "the finished route is committed, not previewed");
         assert_ne!(board_hash(&snap.design), before, "the finished route commits its copper");
+        drop(driver);
+        thread.join().expect("the route worker exits when its channel closes");
+    }
+
+    /// Why: the board strip's Update (the person's Place) and the AI's `elec.place` with `@place`
+    /// run a real place job through the tools a Fab session registers: the circuit's parts the
+    /// board does not place yet go on legal spots inside the outline, the job shows as placing
+    /// while it runs, its final commits as one undo step, the AI's answer counts what it placed,
+    /// and with nothing left to place the call is refused with what to do instead.
+    #[test]
+    fn a_place_job_brings_the_circuit_parts_onto_the_board() {
+        use fab_elec_board::placement::PlacementIndex;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let steps = Arc::new(AtomicU64::new(0));
+        let logged = Arc::new(AtomicU64::new(0));
+        let taken = ["lamps[0].r", "lamps[1].r", "lamps[2].r"];
+        let mut design = ledctl();
+        let board = Arc::make_mut(design.units[0].board.as_mut().expect("fixture setup: ledctl unit 0 has a board"));
+        board.placed.retain(|p| !taken.contains(&p.path.as_str()));
+        board.tracks.clear();
+        board.vias.clear();
+        // Without pours no fill job stands between a commit and the next job's start, so every
+        // wait below is on a worker event (`show`).
+        board.zones.clear();
+        board.reindex();
+        let mut driver = Driver::<()>::new(&mut cx, steps.clone(), logged.clone());
+        driver.load(&mut cx, None, move |_| {
+            Engine::new(design, Arc::new(Factories::new()), steps, logged, "place".into()).with_app_tools()
+        });
+        finish(&mut driver, &mut cx);
+        let (woke, wakes) = mpsc::channel();
+        let (handle, inbox) = route_channel(move || {
+            let _ = woke.send(());
+        });
+        let thread = std::thread::spawn(move || RouteWorker::new(inbox, Arc::new(OwnThreads)).run());
+        driver.router = Some(Router::new(handle));
+        let unit = BoardId(0);
+        let placed_inside = |snap: &DesignSnapshot| {
+            let board = snap.design.unit(unit).and_then(|u| u.board.as_deref()).expect("the board stays");
+            let outside: Vec<_> = PlacementIndex::new(board, None).outside_outline().into_iter().map(|(p, _)| p.path.clone()).collect();
+            taken.iter().all(|path| board.placed.iter().any(|p| p.path == *path)) && outside.is_empty()
+        };
+
+        assert!(driver.act(ViewAction::Place { unit, parts: vec![], all: false }).is_none(), "a place is not a broadcast action");
+        finish(&mut driver, &mut cx);
+        assert!(driver.router.as_ref().and_then(|router| router.job.as_ref()).is_some(), "the person's Place starts a job");
+        show(&mut driver, &mut cx, &wakes, |driver, snap| {
+            snap.job.as_ref().and_then(|state| state.end) == Some(JobEnd::Finished) && driver.undo_step().is_some()
+        });
+        let snap = driver.snap().expect("the placed board is shown");
+        let state = snap.job.as_ref().expect("the finished job keeps its state");
+        assert!(matches!(state.status.phase, JobPhase::Seed { .. }) && (state.status.total, state.status.routed) == (3, 3),
+            "the job shows as placing the three parts: {:?}", state.status);
+        assert!(placed_inside(snap), "the three parts are committed on legal spots inside the outline");
+        assert!(snap.proposal.is_none(), "the finished place is committed, not previewed");
+
+        driver.undo();
+        settle(&mut driver, &mut cx);
+        assert!(!placed_inside(driver.snap().expect("the undone board is shown")), "one undo takes the whole placement back");
+        let (reply, receiver) = mpsc::channel();
+        driver.invoke("elec.place".into(), vec![("mode".into(), "@place".into())], false, By::Ai { turn: 1, call: 1 }, reply);
+        finish(&mut driver, &mut cx);
+        let mut answer = None;
+        show(&mut driver, &mut cx, &wakes, |_, _| {
+            answer = answer.take().or_else(|| receiver.try_recv().ok());
+            answer.is_some()
+        });
+        let Some(Outcome::Done { notes, .. }) = answer else { panic!("the AI's place answers Done") };
+        assert!(notes.iter().any(|(key, value)| key == "placed" && value == "3") && notes.iter().any(|(key, _)| key == "wirelength_mm"),
+            "the answer counts the parts placed and their wirelength: {notes:?}");
+        assert!(placed_inside(driver.snap().expect("the AI's placement is shown")), "the AI's place lands the parts as the person's did");
+
+        let (reply, receiver) = mpsc::channel();
+        driver.invoke("elec.place".into(), vec![("mode".into(), "@place".into())], false, By::Ai { turn: 1, call: 2 }, reply);
+        finish(&mut driver, &mut cx);
+        assert!(matches!(receiver.try_recv(), Ok(Outcome::Refused(why)) if why.text.contains("all: true")),
+            "with every part placed the call is refused and says how to place again");
         drop(driver);
         thread.join().expect("the route worker exits when its channel closes");
     }

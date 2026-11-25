@@ -3,7 +3,8 @@
 
 use crate::gesture::{GestureId, Style};
 use crate::proposal::JobId;
-use fab_elec_board::{Board, BoardDelta, Connectivity, RuleMatrix, ZoneFill};
+use fab_elec_board::{Board, BoardDelta, Connectivity, Placed, RuleMatrix, ZoneFill};
+use fab_elec_circuit::Circuit;
 use fab_elec_core::{BBox, BoardId, Canon, ClassId, CompId, ContentHash, LayerSet, NetId};
 use std::sync::Arc;
 
@@ -121,9 +122,16 @@ pub struct RestyleJob {
 pub struct PlaceJob {
     pub job: JobId,
     pub unit: BoardId,
-    /// The parts to place or legalise; empty is every unlocked part.
+    /// The parts to place or legalise, among the board's and `add`'s; empty is every unlocked part.
     pub scope: Vec<CompId>,
     pub mode: PlaceMode,
+    /// Parts of the circuit the board does not place yet, made by the host as the tray's drop
+    /// makes them (footprint, pad nets, body band; ids from the base's `next_item` on), each at
+    /// its spot in the row under the board: the job places them, and its proposal adds each on the
+    /// spot it found, or in that row when it found no room.
+    pub add: Vec<Placed>,
+    /// The unit's circuit: its blocks and intents steer the seed.
+    pub circuit: Arc<Circuit>,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]

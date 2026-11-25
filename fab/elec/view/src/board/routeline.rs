@@ -323,6 +323,14 @@ pub fn line_text(key: LineKey, left: &[NetId], why: &[(NetId, String)], name_of:
                 },
                 JobPhase::Cleanup => format!("Cleaning up: {} of {} {} routed{open}", s.routed, s.total, nets(s.total)),
                 JobPhase::Relax { step } => format!("Relaxing the copper, step {step}: {} of {} {} routed{open}", s.routed, s.total, nets(s.total)),
+                JobPhase::Seed { round } => {
+                    let parts = if s.total == 1 { "part" } else { "parts" };
+                    let room = if s.failed > 0 { format!(", {} without room", s.failed) } else { String::new() };
+                    match round {
+                        0 => format!("Placing {} {parts}", s.total),
+                        _ => format!("Making room for the tracks, round {round}: {} of {} {parts} placed{room}", s.routed, s.total),
+                    }
+                }
             };
             let note = match (s.phase, s.blocked_by, s.retry) {
                 (JobPhase::Nets, Some(other), _) => {
@@ -624,6 +632,12 @@ mod tests {
         assert_eq!(organic(status).unwrap().line, "Organic: Routing SCL: 4 of 9 nets", "an organic job's grid pass says it is organic");
         assert_eq!(organic(JobStatus { phase: JobPhase::Relax { step: 7 }, current: None, ..status }).unwrap().line,
             "Relaxing the copper, step 7: 4 of 9 nets routed", "the relax says what it does");
+        let placing = |round, routed, failed| job(JobStatus { phase: JobPhase::Seed { round }, current: None, routed, failed, ..status }).unwrap();
+        assert_eq!(placing(0, 0, 0).line, "Placing 9 parts", "a place job's first seeding counts the parts in scope");
+        assert_eq!(placing(2, 8, 1).line, "Making room for the tracks, round 2: 8 of 9 parts placed, 1 without room",
+            "a demand round counts the parts placed and those without room");
+        assert_eq!(placing(1, 9, 0).buttons.iter().map(|(b, _)| *b).collect::<Vec<_>>(), [LineButton::Stop, LineButton::Discard],
+            "a place job stops and discards as a route does");
 
         let design = ledctl();
         let board = design.units.iter().find_map(|u| u.board.as_deref()).expect("ledctl has a board");

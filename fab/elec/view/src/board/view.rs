@@ -2590,15 +2590,16 @@ impl BoardPane {
         }
     }
 
-    /// Update from the circuit: the circuit's parts the board does not place yet, placed under
-    /// the board (`plan::place_unplaced`), one undo step; or a chip saying there are none.
+    /// Update from the circuit: the circuit's parts the board does not place yet, placed by the
+    /// placer as a job (`ViewAction::Place`), round the parts that stand; a part it finds no room
+    /// for goes in the row under the board (`plan::place_unplaced`). Or a chip saying there are none.
     fn place_from_circuit(&mut self, cx: &mut Cx) {
         let (Some(unit), Some(design)) = (self.st.unit, self.design(cx)) else { return };
         match plan::place_unplaced(&design, unit) {
-            Ok((place, label)) => {
-                log!("fab.board: {label}");
+            Ok((place, _)) => {
+                log!("fab.board: place {} parts from the circuit on unit {}", place.len(), unit.0);
                 self.clear_note(cx);
-                cx.widget_action(self.uid, ViewAction::Ops { ops: vec![], place, label });
+                cx.widget_action(self.uid, ViewAction::Place { unit, parts: Vec::new(), all: false });
             }
             Err(why) => self.note(cx, ChipKind::Info, why, Vec::new()),
         }

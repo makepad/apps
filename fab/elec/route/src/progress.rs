@@ -36,6 +36,10 @@ pub enum JobPhase {
     Cleanup,
     /// Relaxing all copper; `step` is the job's current step (no current net).
     Relax { step: u32 },
+    /// A place job seeding its parts: `round` 0 is the first seeding, each later one a round by
+    /// routing demand (`place::seed`). `routed` counts the parts placed, `failed` those without
+    /// room and `total` the parts in scope (no current net).
+    Seed { round: u32 },
 }
 
 /// Why an engine routes its current net again.
@@ -104,7 +108,7 @@ pub struct Progress {
     open: AtomicU32,
     current: AtomicU32,
     phase: AtomicU32,
-    relax_step: AtomicU32,
+    phase_step: AtomicU32,
     attempt: AtomicU32,
     retry: AtomicU32,
     blocked_by: AtomicU32,
@@ -138,7 +142,7 @@ impl fmt::Debug for Progress {
             .field("open", &self.open)
             .field("current", &self.current)
             .field("phase", &self.phase)
-            .field("relax_step", &self.relax_step)
+            .field("phase_step", &self.phase_step)
             .field("attempt", &self.attempt)
             .field("retry", &self.retry)
             .field("blocked_by", &self.blocked_by)
@@ -173,7 +177,7 @@ impl Progress {
             open: AtomicU32::new(0),
             current: AtomicU32::new(u32::MAX),
             phase: AtomicU32::new(0),
-            relax_step: AtomicU32::new(0),
+            phase_step: AtomicU32::new(0),
             attempt: AtomicU32::new(0),
             retry: AtomicU32::new(u32::MAX),
             blocked_by: AtomicU32::new(u32::MAX),
@@ -271,8 +275,12 @@ impl Progress {
             JobPhase::Nets => 0,
             JobPhase::Cleanup => 1,
             JobPhase::Relax { step } => {
-                self.relax_step.store(step, Ordering::Relaxed);
+                self.phase_step.store(step, Ordering::Relaxed);
                 2
+            }
+            JobPhase::Seed { round } => {
+                self.phase_step.store(round, Ordering::Relaxed);
+                3
             }
         };
         self.phase.store(phase, Ordering::Relaxed);
@@ -288,7 +296,8 @@ impl Progress {
         let phase = match self.phase.load(Ordering::Relaxed) {
             0 => JobPhase::Nets,
             1 => JobPhase::Cleanup,
-            _ => JobPhase::Relax { step: self.relax_step.load(Ordering::Relaxed) },
+            2 => JobPhase::Relax { step: self.phase_step.load(Ordering::Relaxed) },
+            _ => JobPhase::Seed { round: self.phase_step.load(Ordering::Relaxed) },
         };
         let current = self.current.load(Ordering::Relaxed);
         let blocked_by = self.blocked_by.load(Ordering::Relaxed);
@@ -315,6 +324,13 @@ impl Progress {
     /// The number of nets still open, as the engine last said.
     pub fn set_open(&self, n: u32) {
         self.open.store(n, Ordering::Relaxed);
+    }
+    /// A place job's counts: the parts placed and those without room so far (`NetStatus::routed`
+    /// and `failed`); published with the status.
+    pub fn set_placed(&self, placed: u32, without_room: u32) {
+        self.routed.store(placed, Ordering::Relaxed);
+        self.open.store(without_room, Ordering::Relaxed);
+        self.publish();
     }
     /// The most recently reported number of open nets.
     pub fn open(&self) -> u32 {

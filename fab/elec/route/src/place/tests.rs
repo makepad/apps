@@ -527,7 +527,9 @@ fn check_seed(name: &str, board: &Board, circuit: &fab_elec_circuit::Circuit, pr
     // it falls.
     use super::congest::{congestion, default_cell};
     let mut quiet = start.clone();
+    let took = Instant::now();
     let report = seed(board, circuit, problem, &mut quiet, &SeedOpts { demand: true, ..SeedOpts::default() });
+    let took = took.elapsed();
     assert!(report.unplaced.is_empty(), "{name}: demand seed: every part finds room: {:?}", report.unplaced);
     legal(name, "demand seed", &posed(board, problem, &quiet, &[]), problem, &edge_parts(circuit));
     let cell = default_cell(board);
@@ -536,7 +538,7 @@ fn check_seed(name: &str, board: &Board, circuit: &fab_elec_circuit::Circuit, pr
     // The gate's map row (seeded overflow no higher than the hand placement's), printed until the
     // measured routes show it separates the boards that route from those that do not.
     let hand_over = congestion(board, problem, &hand, cell).over();
-    eprintln!("{name}: demand seed: {} rounds, overflow {:.3} mm (packed {:.3}, hand {:.3}), wirelength {:.3} mm (packed {:.3}, hand {:.3})",
+    eprintln!("{name}: demand seed in {took:.1?}: {} rounds, overflow {:.3} mm (packed {:.3}, hand {:.3}), wirelength {:.3} mm (packed {:.3}, hand {:.3})",
         report.rounds, over as f64 / 1e6, packed_over as f64 / 1e6, hand_over as f64 / 1e6, wirelength as f64 / 1e6, ours as f64 / 1e6, theirs as f64 / 1e6);
     assert!(wirelength * 10 <= theirs * 16, "{name}: demand seed: wirelength {wirelength} within 1.6 x the hand placement's {theirs}");
     assert!(over <= packed_over && (report.rounds == 0) == (over == packed_over), "{name}: demand seed: a kept round lowers the overflow ({over} against packed {packed_over}, {} rounds)", report.rounds);

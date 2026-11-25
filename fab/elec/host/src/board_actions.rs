@@ -1,10 +1,14 @@
 //! Board placement edits. The Board strip, keys and catalog share the plans in the view.
 use crate::edit_actions::{arg, board_unit, check_tool, error, find_part, units, Args, PART_PLACE};
-use crate::{legal_plan::{legal_plan, legalise_scope, PlacementEdit, LEGALISE}, Docs, Plan};
-use fab_elec_core::{Angle, CompId, Diag};
+use crate::{legal_plan::{legal_plan, legalise_scope, PlacementEdit, LEGALISE}, Docs, Job, Plan};
+use fab_elec_board::placement::PlacementIndex;
+use fab_elec_board::{BoardOp, Item};
+use fab_elec_core::{Angle, CompId, Diag, ItemId, Side};
 use fab_elec_design::action::{ActionDef, FieldDef, FieldKind, Risk};
-use fab_elec_design::{Design, Unit};
+use fab_elec_design::{Design, DesignOp, PartRef, Unit};
+use fab_elec_route::{JobId, PlaceJob, PlaceMode};
 use fab_elec_view::board::plan::{self, Axis, Edge};
+use fab_elec_view::board::tray::placement_op;
 
 const PARTS: FieldDef = FieldDef {
     name: "parts", kind: FieldKind::Text, required: true, default: "",
@@ -52,14 +56,16 @@ const DISTRIBUTE: ActionDef = ActionDef {
 };
 
 const PLACE: ActionDef = ActionDef {
-    name: "elec.place", label: "Tidy parts", group: "Board", risk: Risk::Edit, keys: "",
-    help: "Move illegally placed parts to the nearest legal spots. Locked parts stay fixed.",
+    name: "elec.place", label: "Place parts", group: "Board", risk: Risk::Edit, keys: "",
+    help: "Place parts on legal spots; locked parts stay fixed. @legalise moves illegally placed parts to the nearest legal spots. @place is a job that answers when it ends: parts go where their nets and the routing demand pull them, round the parts that stand, and a part with no room goes in the row under the board. Placing a part again takes the router's tracks and vias off its nets (authored and locked copper stay): route after placing.",
     returns: PART_PLACE.returns, inputs: &[],
     fields: &[
-        FieldDef { required: false, help: "Part references or paths, comma-separated. Empty selects every unlocked part on the board.", ..PARTS },
-        FieldDef { name: "mode", kind: FieldKind::Choice(&["legalise"]), required: false, default: "legalise",
-            help: "Legalise the current placement." },
-        FieldDef { name: "pin", required: false, help: "Part references or paths to settle first, keeping their spots when legal.", ..PARTS },
+        FieldDef { required: false, help: "Part references or paths, comma-separated. @legalise: empty selects every unlocked part on the board. @place: empty selects the circuit's parts the board does not place yet and those outside its outline; named parts are placed again.", ..PARTS },
+        FieldDef { name: "mode", kind: FieldKind::Choice(&["legalise", "place"]), required: false, default: "legalise",
+            help: "legalise: make the current placement legal with the least movement. place: place the parts afresh." },
+        FieldDef { name: "all", kind: FieldKind::Bool, required: false, default: "false",
+            help: "@place: place every unlocked part again, and the parts the board does not place yet." },
+        FieldDef { name: "pin", required: false, help: "@legalise: part references or paths to settle first, keeping their spots when legal.", ..PARTS },
         UNIT,
     ],
 };
@@ -96,8 +102,55 @@ pub(crate) fn place(design: &Design, _: Option<&Docs>, tool: &str, args: &Args) 
         Some(unit) => unit,
         None => board_unit(design, "unit", arg(args, "unit"))?,
     };
+    if arg(args, "mode").is_some_and(|mode| mode.trim().trim_start_matches('@') == "place") {
+        let all = match arg(args, "all").map(str::trim) {
+            None | Some("false") => false,
+            Some("true") => true,
+            Some(_) => return Err(error("all", "expected true or false")),
+        };
+        return place_job(design, unit, ids, all);
+    }
     let (_, pin) = named_parts(std::slice::from_ref(unit), "pin", arg(args, "pin").unwrap_or(""))?;
     legalise_scope(unit, &ids, pin)
+}
+
+/// `elec.place` with `@place`: the job the worker runs (`fab_elec_route::place::job`). The parts it
+/// brings are the circuit's parts the board does not place yet, made as the tray's drop makes them
+/// and put in the row the tray's own layout gives under the board (`plan::place_unplaced`): where
+/// a part with no room stays. Its scope: the parts `named`; with `all`, every part on the board
+/// (the job's problem leaves locked ones fixed); else the parts outside the outline. The brought
+/// parts join the scope unless parts are named and they are not among them.
+/// Cost: O(parts of the unit) and one placement index of the board.
+fn place_job(design: &Design, unit: &Unit, named: Vec<CompId>, all: bool) -> Result<Plan, Diag> {
+    let board = unit.board.as_deref().ok_or_else(|| error("unit", format_args!("{} has no board", unit.name)))?;
+    let rows = plan::place_unplaced(design, unit.id).map(|(rows, _)| rows).unwrap_or_default();
+    let mut add = Vec::with_capacity(rows.len());
+    for row in rows {
+        let PartRef::Path(path) = &row.part else { continue };
+        let Some(comp) = unit.circuit.comp(path) else { continue };
+        if !named.is_empty() && !named.contains(&comp.id) { continue }
+        // A part without a footprint has nothing to place: it stays in the tray.
+        let Some(DesignOp::Board { op: BoardOp::Add(Item::Placed(mut part)), .. }) =
+            placement_op(design, unit.id, comp.id, row.at, Angle::ZERO, Side::Top) else { continue };
+        part.id = ItemId(board.next_item + add.len() as u32);
+        add.push(part);
+    }
+    let mut scope: Vec<CompId> = if !named.is_empty() {
+        named
+    } else if all {
+        board.placed.iter().map(|p| p.comp).collect()
+    } else {
+        PlacementIndex::new(board, None).outside_outline().into_iter().map(|(p, _)| p.comp).collect()
+    };
+    scope.extend(add.iter().map(|p| p.comp).filter(|c| !scope.contains(c)).collect::<Vec<_>>());
+    if scope.is_empty() {
+        return Err(error("parts", format_args!(
+            "every part of {} is on its board, inside the outline: name parts to place them again, or say all: true", unit.name,
+        )));
+    }
+    Ok(Plan::Job(Job::Place(PlaceJob {
+        job: JobId(0), unit: unit.id, scope, mode: PlaceMode::Place, add, circuit: unit.circuit.clone(),
+    })))
 }
 
 pub(crate) fn rotate(design: &Design, _: Option<&Docs>, tool: &str, args: &Args) -> Result<Plan, Diag> {

@@ -1327,7 +1327,12 @@ fn after_base(syn: &Syntax, id: &str) -> String {
         })
         .filter(|k| valid_name(&format!("{id}_{k}")))
         .unwrap_or_else(|| "base".into());
-    free_name(syn, format!("{id}_{kind}"), &[])
+    let suffix = format!("_{kind}");
+    let base = match id.rsplit_once(&suffix) {
+        Some((stem, number)) if number.bytes().all(|b| b.is_ascii_digit()) => format!("{stem}{suffix}"),
+        _ => format!("{id}{suffix}"),
+    };
+    free_name(syn, base, &[])
 }
 
 fn free_name(syn: &Syntax, base: String, taken: &[&str]) -> String {

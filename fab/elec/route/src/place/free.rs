@@ -157,17 +157,24 @@ impl<'a> Free<'a> {
                 self.index.exact_courts(near, pose.side.flipped(), |o| for &c in &cores { forbid(c, o) });
             }
             if let Some((halo, most, of)) = halo {
-                // Each courtyard on the side, grown by both halos: a spot inside is crowded.
+                // Each courtyard grown by both halos: a spot inside is crowded. A halo is routing
+                // room, and routing uses both layers and the vias between them: a part on the other
+                // side takes that room as surely as one on this side (its pads block the other
+                // layer and the via sites the escapes need). So the halos apply across the sides;
+                // where neither part keeps one, the sides pass each other as the courtyard rule allows.
                 let (own, body_of) = (halo(part), of(part));
                 let reach = own + most;
                 let near = BBox::new(near.min.sub(P::new(reach, reach)), near.max.add(P::new(reach, reach)));
-                self.index.courts_near(near, pose.side, |o, other| {
-                    if of(other) == body_of { return }
-                    let h = own + halo(other);
-                    let o = BBox::new(o.min.sub(P::new(h, h)), o.max.add(P::new(h, h)));
-                    abut(o, body);
-                    forbid(body, o);
-                });
+                for side in [pose.side, pose.side.flipped()] {
+                    self.index.courts_near(near, side, |o, other| {
+                        if of(other) == body_of { return }
+                        let h = own + halo(other);
+                        if side != pose.side && h == 0 { return }
+                        let o = BBox::new(o.min.sub(P::new(h, h)), o.max.add(P::new(h, h)));
+                        abut(o, body);
+                        forbid(body, o);
+                    });
+                }
             }
             forbidden.sort_unstable_by_key(|f| f.min.y);
             if let Some(region) = &self.region {

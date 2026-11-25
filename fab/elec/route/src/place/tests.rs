@@ -451,4 +451,48 @@ fn check_seed(name: &str, board: &Board, circuit: &fab_elec_circuit::Circuit, pr
     let mut again = start.clone();
     assert_eq!(seed(board, circuit, problem, &mut again, &SeedOpts::default()), report, "{name}: seed: the same report twice");
     assert_eq!(again, poses, "{name}: seed: the same placement twice");
+
+    // Each `near` holds: its ends (a pin's pad, else the part's courtyard box) no farther apart
+    // than its max.
+    let near_broken = |poses: &[Pose]| -> Vec<String> {
+        let b = posed(board, problem, poses, &[]);
+        let end = |t: &Target| -> Option<BBox> {
+            match *t {
+                Target::Comp(c) => b.placed_of(c).map(|p| placed_courtyard(p).bbox()),
+                Target::Pin(c, pin) => {
+                    let p = b.placed_of(c)?;
+                    let no = circuit.comps[c.ix()].part.pins.get(pin.ix())?.pads.first()?;
+                    let k = p.footprint.pads.iter().position(|pad| &pad.no == no)?;
+                    p.pad_at(PadIx(k as u16)).map(BBox::point)
+                }
+                Target::Block(_) => None,
+            }
+        };
+        circuit.intents.iter().filter_map(|i| match i {
+            Intent::Near { a, b: other, max } => {
+                let (x, y) = (end(a)?, end(other)?);
+                let dx = (x.min.x - y.max.x).max(y.min.x - x.max.x).max(0);
+                let dy = (x.min.y - y.max.y).max(y.min.y - x.max.y).max(0);
+                let d = f64::from(dx).hypot(f64::from(dy));
+                (d > f64::from(*max)).then(|| format!("{a:?}-{other:?} {:.2} mm > {:.2} mm", d / 1e6, f64::from(*max) / 1e6))
+            }
+            _ => None,
+        }).collect()
+    };
+    // The small fixtures hold every `near`. On drum16 a voice's op-amp can take the last pocket
+    // of room before its capacitors go on; its identical voices wait for instance replication.
+    let small = name != "drum16-placed";
+    assert!(!small || near_broken(&poses).is_empty(), "{name}: seed: every near intent holds: {:?}", near_broken(&poses));
+
+    // Spacing on (a 1 mm halo round every part): every part still finds room legally, each
+    // decoupling capacitor still sits by its IC, and every `near` still holds.
+    let halos = board.placed.iter().map(|p| (p.id, 1_000_000)).collect();
+    let mut spaced = start.clone();
+    let report = seed(board, circuit, problem, &mut spaced, &SeedOpts { halos, ..SeedOpts::default() });
+    assert!(report.unplaced.is_empty(), "{name}: spaced seed: every part finds room: {:?}", report.unplaced);
+    legal(name, "spaced seed", &posed(board, problem, &spaced, &[]), problem, &edge_parts(circuit));
+    assert_ne!(spaced, poses, "{name}: spacing moves parts");
+    let gaps: Vec<_> = report.decoupling.iter().map(|&(c, u)| (gap(&spaced, index(c), index(u)), gap(&hand, index(c), index(u)))).collect();
+    assert!(gaps.iter().all(|g| g.0 <= worst_hand), "{name}: spaced seed: each decoupling capacitor sits no farther from its IC than the hand placement's farthest (or 2 mm): (ours, hand) nm {gaps:?}");
+    assert!(!small || near_broken(&spaced).is_empty(), "{name}: spaced seed: every near intent holds: {:?}", near_broken(&spaced));
 }

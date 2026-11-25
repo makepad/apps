@@ -318,6 +318,14 @@ impl<'a> PlacementIndex<'a> {
         });
     }
 
+    /// The courtyards on `side` near `area`, with their parts.
+    pub fn courts_near(&self, area: BBox, side: Side, mut f: impl FnMut(BBox, &Placed)) {
+        self.court_index.query(area, |b, i| {
+            if self.courts[i].side == side { f(b, self.courts[i].part) }
+            ControlFlow::Continue(())
+        });
+    }
+
     /// The courtyards on `side` near `area` whose shape is their box.
     pub fn exact_courts(&self, area: BBox, side: Side, mut f: impl FnMut(BBox)) {
         self.court_index.query(area, |b, i| {

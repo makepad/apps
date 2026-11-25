@@ -2185,12 +2185,32 @@ mod tests {
         assert!(matches!(receiver.try_recv(), Ok(Outcome::Refused(why)) if why.text.contains("all: true")),
             "with every part placed the call is refused and says how to place again");
 
+        // Placing the whole board again arranges the eight lamps like one of them, says so per
+        // group, and one undo takes it all back.
+        let whole = board_hash(&driver.snap().expect("the AI's placement is shown").design);
+        let (reply, receiver) = mpsc::channel();
+        driver.invoke("elec.place".into(), vec![("mode".into(), "@place".into()), ("all".into(), "true".into())], false, By::Ai { turn: 1, call: 3 }, reply);
+        finish(&mut driver, &mut cx);
+        let mut answer = None;
+        show(&mut driver, &mut cx, &wakes, |_, _| {
+            answer = answer.take().or_else(|| receiver.try_recv().ok());
+            answer.is_some()
+        });
+        let Some(Outcome::Done { notes, .. }) = answer else { panic!("placing the whole board answers Done") };
+        let lamps: Vec<_> = (0..8).map(|i| format!("\"lamps[{i}]\"")).collect();
+        let lamps = format!("[{{copies: [{}] parts_each: 2 like: \"lamps[", lamps.join(" "));
+        assert!(notes.iter().any(|(key, rows)| key == "conformed" && rows.starts_with(&lamps) && rows.contains(" kept: true ")),
+            "the answer names the lamps' group, the lamp the others follow, and that it was kept: {notes:?}");
+        driver.undo();
+        settle(&mut driver, &mut cx);
+        assert_eq!(board_hash(&driver.snap().expect("the undone board is shown").design), whole, "one undo takes the whole placement back");
+
         let committed = |driver: &Driver<()>| driver.snap().and_then(|snap| snap.design.unit(unit)?.board.clone()).expect("the board stays");
         let before = committed(&driver);
         let hand = before.tracks.iter().find(|t| t.id == id).cloned().expect("the hand-drawn track is on the board");
         let led_at = before.placed_item(led_id).map(|p| (p.at, p.rot, p.side));
         let (reply, receiver) = mpsc::channel();
-        driver.invoke("elec.place".into(), vec![("mode".into(), "@place".into()), ("parts".into(), "lamps[3].d".into())], false, By::Ai { turn: 1, call: 3 }, reply);
+        driver.invoke("elec.place".into(), vec![("mode".into(), "@place".into()), ("parts".into(), "lamps[3].d".into())], false, By::Ai { turn: 1, call: 4 }, reply);
         finish(&mut driver, &mut cx);
         let mut answer = None;
         show(&mut driver, &mut cx, &wakes, |_, _| {

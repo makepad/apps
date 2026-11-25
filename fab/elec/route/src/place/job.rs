@@ -9,26 +9,28 @@
 //! (`PlaceMetrics::hand`), and the commit is one undo step, which brings it back. The worker then
 //! removes the router's copper the parts' new spots collide with, by the same walk (see
 //! `RouteWorker`'s `publish_place`). The first seeding is offered as soon as it stands, each demand
-//! round kept replaces it, and the last is offered again as final. A cancel ends the rounds at the
-//! next one and the final is the last offered: every offer is legal.
+//! round kept replaces it, then each group of repeated blocks the seed arranges alike (its conform),
+//! and the last is offered again as final, with the conform's rows (`PlaceMetrics::conformed`).
+//! While conform runs the job's phase names the group (`JobPhase::Match`). A cancel ends the
+//! rounds or groups at the next one and the final is the last offered: every offer is legal.
 //!
 //! Cost: one board clone with the brought parts added, the problem's build and the seed's own (see
 //! `seed`); each offer adds O(movables + tracks + vias) for its ops, O(tracks) per part placed
 //! again for its branches, O(pins) for its wirelength, and one more board clone with the ops
 //! applied for the label pass near the parts it moved.
 
-use super::{seed_watched, Cost, PlaceProblem, Pose, SeedOpts, SeedRound};
+use super::{seed_watched, ConformRow, Cost, PlaceProblem, Pose, SeedOpts, SeedRound, SeedWatch};
 use crate::progress::{JobPhase, Progress};
 use crate::request::PlaceJob;
-use crate::solution::{HandCopper, PlaceMetrics};
+use crate::solution::{Conformed, HandCopper, PlaceMetrics};
 use fab_elec_board::text::{arrange_references, LABEL_NEAR};
 use fab_elec_board::{Anchor, Board, BoardOp, Field, Item, ItemKind, Origin, Placed};
-use fab_elec_core::{CompId, ItemId};
+use fab_elec_core::{BlockId, CompId, ItemId};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// One proposal of a place job: its ops against the base and its metrics.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct PlaceOffer {
     pub ops: Vec<BoardOp>,
     pub metrics: PlaceMetrics,
@@ -40,7 +42,7 @@ pub(crate) struct PlaceOffer {
 /// design as it resolved the call, and the base is the committed board when the job starts. `Err`
 /// when a brought part still cannot go on the base; nothing is offered then.
 pub(crate) fn run(
-    base: &Board, job: &PlaceJob, progress: &Progress, offer: &mut dyn FnMut(u32, Arc<PlaceOffer>, bool),
+    base: &Board, job: &PlaceJob, progress: &Progress, offer: &mut dyn FnMut(u32, Arc<PlaceOffer>, bool), pool: Arc<dyn crate::worker::Spawn>,
 ) -> Result<(), String> {
     let mut board = base.clone();
     let mut add = Vec::with_capacity(job.add.len());
@@ -56,20 +58,58 @@ pub(crate) fn run(
     progress.set_total(problem.movables.len() as u32);
     progress.set_phase(JobPhase::Seed { round: 0 });
     let mut poses = start.clone();
-    let mut kept: Option<(u32, Arc<PlaceOffer>)> = None;
     let opts = SeedOpts { demand: true, ..SeedOpts::default() };
-    seed_watched(&board, &job.circuit, &problem, &mut poses, &opts, &mut |round| {
-        let made = Arc::new(proposal(base, &add, &problem, &start, round));
-        let step = round.round as u32;
-        progress.set_placed(made.metrics.placed, made.metrics.no_room.len() as u32);
-        offer(step, made.clone(), false);
-        kept = Some((step, made));
-        progress.set_phase(JobPhase::Seed { round: step + 1 });
-        !progress.cancelled()
-    });
-    let (step, last) = kept.expect("the seed tells of its first seeding");
-    offer(step, last, true);
+    let mut watch = Watch { base, add: &add, problem: &problem, start: &start, progress, offer, last: None, matching: false };
+    let report = seed_watched(&board, &job.circuit, &problem, &mut poses, &opts, &mut watch, Some(&pool));
+    let (step, mut last) = watch.last.take().expect("the seed tells of its first seeding");
+    if !report.conformed.is_empty() {
+        Arc::make_mut(&mut last).metrics.conformed = report.conformed.iter().map(conformed).collect();
+    }
+    (watch.offer)(step, last, true);
     Ok(())
+}
+
+/// The job's ear on its seed: each seeding kept becomes an offer, and the job's phase says which
+/// round, or which group of repeated blocks the seed is matching.
+struct Watch<'a> {
+    base: &'a Board,
+    add: &'a [Placed],
+    problem: &'a PlaceProblem,
+    start: &'a [Pose],
+    progress: &'a Progress,
+    offer: &'a mut dyn FnMut(u32, Arc<PlaceOffer>, bool),
+    last: Option<(u32, Arc<PlaceOffer>)>,
+    /// Conform has started: a group kept leaves the phase on the matching.
+    matching: bool,
+}
+
+impl SeedWatch for Watch<'_> {
+    fn kept(&mut self, round: &SeedRound) -> bool {
+        let made = Arc::new(proposal(self.base, self.add, self.problem, self.start, round));
+        let step = round.round as u32;
+        self.progress.set_placed(made.metrics.placed, made.metrics.no_room.len() as u32);
+        (self.offer)(step, made.clone(), false);
+        self.last = Some((step, made));
+        if !self.matching {
+            self.progress.set_phase(JobPhase::Seed { round: step + 1 });
+        }
+        !self.progress.cancelled()
+    }
+
+    fn matching(&mut self, group: usize, of: usize, first: BlockId) -> bool {
+        self.matching = true;
+        self.progress.set_phase(JobPhase::Match { group: group as u32, of: of as u32, first });
+        !self.progress.cancelled()
+    }
+}
+
+/// A conform row as the job's metrics keep it: its decisions, without its timings.
+fn conformed(row: &ConformRow) -> Conformed {
+    Conformed {
+        copies: row.blocks.clone(), parts_each: row.members_per_copy as u32, like: row.exemplar.map(|i| i as u32),
+        status: row.status, overflow: row.delta_over, wirelength: row.delta_wirelength, moved: row.moved as u32,
+        farthest: row.farthest_move,
+    }
 }
 
 /// The ops and metrics of one seeding kept: the brought parts first (each on its spot, or without
@@ -144,6 +184,8 @@ fn proposal(base: &Board, add: &[Placed], problem: &PlaceProblem, start: &[Pose]
         ripped,
         hand,
         fix_rounds: 0,
+        // the job adds the conform's rows to its final offer
+        conformed: Vec::new(),
     };
     PlaceOffer { ops, metrics }
 }

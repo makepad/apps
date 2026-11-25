@@ -17,7 +17,7 @@ pub use free::Free;
 pub use fab_elec_board::edge_parts_of as edge_parts;
 pub use legal::{legalise, LegalOpts, LegalReport};
 pub use problem::{BodyShape, Movable, Obstacle, PNet, PinRef, PlaceProblem, Pose};
-pub use seed::{seed, seed_watched, SeedOpts, SeedReport, SeedRound};
+pub use seed::{seed, seed_watched, ConformRow, ConformStatus, SeedOpts, SeedReport, SeedRound, SeedWatch};
 
 #[cfg(test)]
 mod tests;

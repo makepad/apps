@@ -35,12 +35,22 @@
 //! goes where the demand is, not to every part alike. A halo never shrinks, so the rounds cannot
 //! cycle; they end when one does not lower the map's overflow, and the best is kept.
 //!
+//! After the demand rounds, conform tries each copy of a repeated block as the exemplar for
+//! the whole group. Each body stays near its existing anchor and preserves held near limits.
+//! Among complete trials with no increase in broken nears or overflow, the least overflow,
+//! then wirelength, then copy index wins. Each accepted group stands for the next group's trials.
+//! For k copies this costs k trials of 4k nearest searches and one map each. The job pool and
+//! the caller share one board, problem, near limits and kept halos cloned or resolved per pass,
+//! and one pose snapshot per group. Each running trial owns its working poses, free space and
+//! map. Only the group's poses survive scoring. No group work runs in the UI loop.
+//!
 //! Cost: O(n^2) to pick the order for n parts, plus four nearest searches per part. Each net keeps
 //! the box of its standing pins, so a part's wirelength and pull cost O(its nets). A demand round
 //! adds one map (O(nets x cells in their boxes + pads)) and, per part, O(cells in its region x
 //! cells under it); the rounds are few, since each must lower an integer overflow.
 
-use super::cluster::{clusters, Clusters, Pull};
+use super::cluster::{clusters, identical_instances, Clusters, Pull};
+use crate::worker::Spawn;
 use super::congest::{congestion, default_cell, pitch, CongestionMap};
 use super::free::Free;
 use super::{PNet, PinRef, PlaceProblem, Pose};
@@ -48,8 +58,10 @@ use fab_elec_board::placement::{body_at, pads_box};
 use fab_elec_board::{Board, Placed};
 use fab_elec_circuit::{Circuit, Edge, Intent, Target};
 use fab_elec_parts::{Body3d, BodyPortKind};
-use fab_elec_core::{Angle, BBox, CompId, ItemId, Nm, PadIx, Side, P};
+use fab_elec_core::{Angle, BBox, BlockId, CompId, ItemId, Nm, PadIx, Side, P};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{atomic::{AtomicUsize, Ordering}, mpsc, Arc};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SeedOpts {
@@ -78,11 +90,46 @@ pub struct SeedReport {
     pub decoupling: Vec<(CompId, CompId)>,
     /// The demand rounds kept after the first seeding (`SeedOpts::demand`).
     pub rounds: usize,
+    /// Decisions in group order, up to cancellation. Timings measure this run.
+    pub conformed: Vec<ConformRow>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConformStatus {
+    Kept,
+    RefusedNear,
+    RefusedOver,
+    NoSpot,
+    SkippedUnplaced,
+    SkippedMixedSides,
+    SkippedFixed,
+}
+fab_elec_core::canon_tags!(ConformStatus);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConformRow {
+    /// Each copy's block instance, in copy order: `exemplar` indexes it.
+    pub blocks: Vec<BlockId>,
+    pub copies: usize,
+    pub members_per_copy: usize,
+    /// Zero-based chosen copy, or the best refused copy. None if no complete trial exists.
+    pub exemplar: Option<usize>,
+    pub passed: usize,
+    pub status: ConformStatus,
+    /// Signed nm, relative to the board before this group. Includes refused complete trials.
+    pub delta_over: Option<i64>,
+    pub delta_wirelength: Option<i64>,
+    /// Changed poses in that trial and the largest translation in nm.
+    pub moved: usize,
+    pub farthest_move: i64,
+    pub wall_time: Duration,
+    /// Sum of the individual trial durations, including overlapping work.
+    pub trial_time: Duration,
 }
 
 /// A seeding kept so far, as [`seed_watched`] tells it.
 pub struct SeedRound<'a> {
-    /// 0 for the first seeding, then each demand round kept.
+    /// 0 for the first seeding, then each demand round kept. Kept groups repeat the last round.
     pub round: usize,
     /// One per movable: a legal spot, or for a part without room the pose it came with.
     pub poses: &'a [Pose],
@@ -92,20 +139,35 @@ pub struct SeedRound<'a> {
     pub overflow: Option<i64>,
 }
 
+/// What a seed tells as it goes ([`seed_watched`]). A closure over [`SeedRound`] hears only the
+/// seedings kept.
+pub trait SeedWatch {
+    /// The first seeding, each demand round kept and each conform group kept. False ends the seed
+    /// at these poses.
+    fn kept(&mut self, round: &SeedRound) -> bool;
+    /// Conform starts on repeated-block group `group` (from 0) of `of`, whose first copy is the
+    /// block `first`. False ends the seed before it, keeping the groups already kept.
+    fn matching(&mut self, _group: usize, _of: usize, _first: BlockId) -> bool { true }
+}
+
+impl<F: FnMut(&SeedRound) -> bool> SeedWatch for F {
+    fn kept(&mut self, round: &SeedRound) -> bool { self(round) }
+}
+
 /// Place every movable of `problem` afresh into `poses` (one per movable; a pose's side is kept
 /// unless a `side` intent names one, its point and rotation are not). Parts the circuit fixes to a
 /// spot keep their pose; those it fixes to an edge (`edge_slots`) take one on it. Locked parts are
 /// no movables.
 pub fn seed(board: &Board, circuit: &Circuit, problem: &PlaceProblem, poses: &mut [Pose], opts: &SeedOpts) -> SeedReport {
-    seed_watched(board, circuit, problem, poses, opts, &mut |_| true)
+    seed_watched(board, circuit, problem, poses, opts, &mut |_: &SeedRound| true, None)
 }
 
-/// [`seed`], telling `watch` of the first seeding and of each demand round it keeps, for a job
-/// that shows its progress. A `false` from `watch` ends the rounds there, keeping the poses it was
-/// told of: a job stops between rounds, never inside one.
+/// [`seed`], telling `watch` of the first seeding, each demand round and each conform group kept,
+/// and of each conform group as it starts. Returning false ends the job at the poses just reported. With a pool, the calling worker and
+/// its helpers share the exemplar trials. Without one, the caller runs them in copy order.
 pub fn seed_watched(
     board: &Board, circuit: &Circuit, problem: &PlaceProblem, poses: &mut [Pose], opts: &SeedOpts,
-    watch: &mut dyn FnMut(&SeedRound) -> bool,
+    watch: &mut dyn SeedWatch, pool: Option<&Arc<dyn Spawn>>,
 ) -> SeedReport {
     assert_eq!(poses.len(), problem.movables.len(), "one pose per movable");
     let found = clusters(board, circuit, problem);
@@ -173,16 +235,21 @@ pub fn seed_watched(
         let (cell, pitch) = (default_cell(board), pitch(board));
         let mut map = congestion(board, problem, &trial, cell);
         let mut halos = opts.halos.clone();
-        while watch(&told(&report, &trial, Some(map.over()))) {
-            raise(board, problem, &trial, &map, pitch, &mut halos);
-            let (next_report, next) = run(Some(&map), &halos);
+        while watch.kept(&told(&report, &trial, Some(map.over()))) {
+            let mut next_halos = halos.clone();
+            raise(board, problem, &trial, &map, pitch, &mut next_halos);
+            let (next_report, next) = run(Some(&map), &next_halos);
             let next_map = congestion(board, problem, &next, cell);
-            if next_map.over() >= map.over() || next_report.unplaced.len() > report.unplaced.len() { break }
+            if next_map.over() >= map.over() || next_report.unplaced.len() > report.unplaced.len() {
+                conform(board, circuit, problem, &intents, &halos, opts.grid, &mut trial, &mut report, map.over(), watch, pool);
+                break
+            }
             let rounds = report.rounds + 1;
             (report, trial, map) = (SeedReport { rounds, ..next_report }, next, next_map);
+            halos = next_halos;
         }
     } else {
-        watch(&told(&report, &trial, None));
+        watch.kept(&told(&report, &trial, None));
     }
     poses.copy_from_slice(&trial);
     report
@@ -191,6 +258,314 @@ pub fn seed_watched(
 /// Each IC movable's decoupling capacitors that go on with it, as (movable, offset from the IC's
 /// anchor at rotation zero, rotation relative to the IC's).
 type Bodies = BTreeMap<usize, Vec<(usize, P, Angle)>>;
+
+/// A claim always delivers a slot, even if its helper unwinds inside the trial.
+struct Claim<'a, T> {
+    index: usize,
+    result: Option<T>,
+    finished: &'a mpsc::Sender<(usize, Option<T>)>,
+}
+
+impl<T> Drop for Claim<'_, T> {
+    fn drop(&mut self) {
+        let _ = self.finished.send((self.index, self.result.take()));
+    }
+}
+
+fn exemplar_trials<T: Send + 'static>(
+    count: usize, pool: Option<&Arc<dyn Spawn>>, trial: impl Fn(usize) -> T + Send + Sync + 'static,
+) -> Vec<Option<T>> {
+    let Some(pool) = pool else { return (0..count).map(|i| Some(trial(i))).collect() };
+    let (finished, results) = mpsc::channel();
+    let next = AtomicUsize::new(0);
+    let work = Arc::new(move || loop {
+        let index = next.fetch_add(1, Ordering::Relaxed);
+        if index >= count { break }
+        let mut claim = Claim { index, result: None, finished: &finished };
+        claim.result = Some(trial(index));
+    });
+    for _ in 1..count {
+        let work = Arc::downgrade(&work);
+        pool.spawn(Box::new(move || { if let Some(work) = work.upgrade() { work() } }));
+    }
+    work();
+    let mut slots: Vec<_> = (0..count).map(|_| None).collect();
+    // Every index is now claimed. Queued helpers can start after the entire job finishes.
+    for _ in 0..count {
+        let (index, value) = results.recv().expect("each claim returns its slot");
+        slots[index] = value;
+    }
+    slots
+}
+
+fn net_length(problem: &PlaceProblem, net: &PNet, pose: impl Fn(usize) -> Pose) -> i64 {
+    net.wirelength(BBox::of_points(net.pins.iter().map(|&p| match p {
+        PinRef::Fixed(at) => at,
+        PinRef::Mov(m, pad) => problem.movables[m].pad_at(pad, pose(m)),
+    })))
+}
+
+/// Geometry of a near end. Fixed footprints keep their full courtyard.
+#[derive(Clone, Copy)]
+enum NearPart {
+    Fixed(BBox),
+    Mov(usize, Option<PadIx>),
+}
+
+struct TrialNear {
+    a: Vec<NearPart>,
+    b: Vec<NearPart>,
+    max: Nm,
+}
+
+impl TrialNear {
+    fn holds(&self, bounds: impl Fn(NearPart) -> BBox) -> bool {
+        self.max >= 0 && self.a.iter().any(|&a| {
+            let a = bounds(a);
+            self.b.iter().any(|&b| {
+                let b = bounds(b);
+                let dx = (i64::from(a.min.x) - i64::from(b.max.x)).max(i64::from(b.min.x) - i64::from(a.max.x)).max(0);
+                let dy = (i64::from(a.min.y) - i64::from(b.max.y)).max(i64::from(b.min.y) - i64::from(a.max.y)).max(0);
+                i128::from(dx) * i128::from(dx) + i128::from(dy) * i128::from(dy) <= i128::from(self.max).pow(2)
+            })
+        })
+    }
+}
+
+struct ConformSearch {
+    board: Board,
+    problem: PlaceProblem,
+    halos: BTreeMap<ItemId, Nm>,
+    of_ic: BTreeMap<ItemId, ItemId>,
+    nears: Vec<TrialNear>,
+    grid: Nm,
+}
+
+impl ConformSearch {
+    fn new(board: &Board, circuit: &Circuit, problem: &PlaceProblem, report: &SeedReport, halos: &BTreeMap<ItemId, Nm>, grid: Nm) -> Self {
+        let of_ic = report.decoupling.iter().filter_map(|&(cap, ic)| Some((board.placed_of(cap)?.id, board.placed_of(ic)?.id))).collect();
+        let mov: BTreeMap<_, _> = problem.movables.iter().enumerate().map(|(m, p)| (p.comp, m)).collect();
+        let part = |c: CompId, pad: Option<PadIx>| {
+            let p = board.placed_of(c)?;
+            if let Some(&m) = mov.get(&c) { return Some(NearPart::Mov(m, pad)) }
+            let bounds = pad.and_then(|i| p.pad_at(i)).map(BBox::point)
+                .unwrap_or_else(|| body_at(p, p.at, p.rot, p.side, true).bbox());
+            Some(NearPart::Fixed(if bounds.is_empty() { BBox::point(p.at) } else { bounds }))
+        };
+        let end = |target: &Target| -> Vec<_> {
+            match *target {
+                Target::Block(b) => circuit.block_comps(b).into_iter().filter_map(|c| part(c, None)).collect(),
+                Target::Comp(c) => part(c, None).into_iter().collect(),
+                Target::Pin(c, pin) => {
+                    let pad = circuit.comps[c.ix()].part.pins[pin.ix()].pads.first().and_then(|no| {
+                        board.placed_of(c)?.footprint.pads.iter().position(|p| &p.no == no)
+                    });
+                    pad.and_then(|i| part(c, Some(PadIx(i as u16)))).into_iter().collect()
+                }
+            }
+        };
+        let nears = circuit.intents.iter().filter_map(|intent| {
+            let Intent::Near { a, b, max } = intent else { return None };
+            let (a, b) = (end(a), end(b));
+            (!a.is_empty() && !b.is_empty()).then_some(TrialNear { a, b, max: *max })
+        }).collect();
+        Self { board: board.clone(), problem: problem.clone(), halos: halos.clone(), of_ic, nears, grid }
+    }
+
+    fn bounds(&self, end: NearPart, pose_of: impl Fn(usize) -> Pose) -> BBox {
+        let (m, pad) = match end { NearPart::Fixed(b) => return b, NearPart::Mov(m, pad) => (m, pad) };
+        let (mv, pose) = (&self.problem.movables[m], pose_of(m));
+        if let Some(pad) = pad { return BBox::point(mv.pad_at(pad, pose)) }
+        let p = self.board.placed_item(mv.item).expect("a movable has a board item");
+        let b = body_at(p, pose.at, pose.rot, pose.side, true).bbox();
+        if b.is_empty() { BBox::point(pose.at) } else { b }
+    }
+
+    fn broken(&self, poses: &[Pose]) -> usize {
+        self.nears.iter().filter(|n| !n.holds(|end| self.bounds(end, |m| poses[m]))).count()
+    }
+
+    fn wirelength(&self, poses: &[Pose]) -> i64 {
+        self.problem.nets.iter().map(|net| net_length(&self.problem, net, |m| poses[m])).sum()
+    }
+
+    /// Each rotation is scored on the union of the body's nets, counting each net once.
+    /// Earlier copies have their trial poses and later copies still have their original nets.
+    fn trial(&self, poses: &[Pose], copies: &[Vec<usize>], anchor: usize, exemplar: usize) -> Option<Vec<Pose>> {
+        let problem = &self.problem;
+        let moving = problem.movables.iter().map(|mv| mv.item).collect();
+        let mut free = Free::new(&self.board, &moving, BTreeSet::new());
+        if !self.halos.is_empty() {
+            let owner = |p: &Placed| self.of_ic.get(&p.id).copied().unwrap_or(p.id);
+            free = free.with_halo(move |p| self.halos.get(&owner(p)).copied().unwrap_or(0), owner);
+        }
+        let group: BTreeSet<_> = copies.iter().flatten().copied().collect();
+        for (m, mv) in problem.movables.iter().enumerate() {
+            if !group.contains(&m) { free.put(mv.item, poses[m]) }
+        }
+        let reference = poses[copies[exemplar][anchor]];
+        let offsets: Vec<_> = copies[exemplar].iter().map(|&m| {
+            let p = poses[m];
+            (p.at.sub(reference.at).rotated(reference.rot.neg()), p.rot.sub(reference.rot))
+        }).collect();
+        let mut trial = poses.to_vec();
+        for copy in copies {
+            let i = copy[anchor];
+            let old = poses[i];
+            let slots: BTreeMap<_, _> = copy.iter().copied().zip(&offsets).collect();
+            let nets: Vec<_> = problem.nets.iter().filter(|net| net.weight != 0 && net.pins.iter().any(|p| {
+                matches!(p, PinRef::Mov(m, _) if slots.contains_key(m))
+            })).collect();
+            let held: Vec<_> = self.nears.iter().filter(|n| {
+                n.a.iter().chain(&n.b).any(|p| matches!(p, NearPart::Mov(m, _) if slots.contains_key(m)))
+                    && n.holds(|end| self.bounds(end, |m| trial[m]))
+            }).collect();
+            let member = |at: P, rot: Angle, (rel, drot): (P, Angle)| Pose {
+                at: at.add(rel.rotated(rot)), rot: rot.add(drot), side: old.side,
+            };
+            let mut best: Option<((i64, i128, bool), P, Angle)> = None;
+            for rot in [Angle::ZERO, Angle::QUARTER, Angle::HALF, Angle::QUARTER.neg()] {
+                let pose_at = |m: usize, at| slots.get(&m).map_or(trial[m], |&&offset| member(at, rot, offset));
+                let fits = |at| copy.iter().all(|&m| m == i || free.fits(problem.movables[m].item, pose_at(m, at)))
+                    && held.iter().all(|n| n.holds(|end| self.bounds(end, |m| pose_at(m, at))));
+                let Some(at) = free.nearest_spaced_with(problem.movables[i].item, Pose { rot, ..old }, self.grid, &fits) else { continue };
+                let length: i64 = nets.iter().map(|net| net_length(problem, net, |m| pose_at(m, at))).sum();
+                let key = (length, at.dist2(old.at), rot != old.rot);
+                if best.as_ref().is_none_or(|&(k, ..)| key < k) { best = Some((key, at, rot)) }
+            }
+            let (_, at, rot) = best?;
+            for (&m, &offset) in copy.iter().zip(&offsets) {
+                let pose = member(at, rot, offset);
+                // Also check the members against one another on the destination side.
+                if !free.fits(problem.movables[m].item, pose) { return None }
+                free.put(problem.movables[m].item, pose);
+                trial[m] = pose;
+            }
+        }
+        Some(trial)
+    }
+}
+
+/// All exemplars of a group read this same board state, including prior groups' kept poses.
+struct GroupTrials {
+    search: Arc<ConformSearch>,
+    copies: Vec<Vec<usize>>,
+    poses: Vec<Pose>,
+    anchor: usize,
+    cell: Nm,
+}
+
+struct Candidate {
+    members: Vec<Pose>,
+    over: i64,
+    wirelength: i64,
+    broken: usize,
+}
+
+impl GroupTrials {
+    fn evaluate(&self, index: usize) -> Option<Candidate> {
+        let search = &self.search;
+        let trial = search.trial(&self.poses, &self.copies, self.anchor, index)?;
+        Some(Candidate {
+            members: self.copies.iter().flatten().map(|&m| trial[m]).collect(),
+            over: congestion(&search.board, &search.problem, &trial, self.cell).over(),
+            wirelength: search.wirelength(&trial),
+            broken: search.broken(&trial),
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn conform(
+    board: &Board, circuit: &Circuit, problem: &PlaceProblem, intents: &Intents, halos: &BTreeMap<ItemId, Nm>, grid: Nm,
+    poses: &mut [Pose], report: &mut SeedReport, mut over: i64, watch: &mut dyn SeedWatch,
+    pool: Option<&Arc<dyn Spawn>>,
+) {
+    let groups = identical_instances(circuit, problem);
+    if groups.is_empty() { return }
+    let search = Arc::new(ConformSearch::new(board, circuit, problem, report, halos, grid));
+    let cell = default_cell(board);
+    let mut wirelength = search.wirelength(poses);
+    let mut broken = search.broken(poses);
+    let of = groups.len();
+    for (index, copies) in groups.into_iter().enumerate() {
+        let blocks: Vec<_> = copies.iter().map(|copy| copy_block(circuit, problem, copy)).collect();
+        if !watch.matching(index, of, blocks[0]) { break }
+        let start = Instant::now();
+        let mut row = ConformRow {
+            blocks, copies: copies.len(), members_per_copy: copies[0].len(), exemplar: None, passed: 0,
+            status: ConformStatus::NoSpot, delta_over: None, delta_wirelength: None,
+            moved: 0, farthest_move: 0, wall_time: Duration::ZERO, trial_time: Duration::ZERO,
+        };
+        if copies.iter().flatten().any(|m| report.unplaced.binary_search(m).is_ok()) {
+            row.status = ConformStatus::SkippedUnplaced;
+        } else if copies.iter().any(|c| c.iter().any(|&m| poses[m].side != poses[c[0]].side)) {
+            row.status = ConformStatus::SkippedMixedSides;
+        } else if copies.iter().flatten().any(|&m| {
+            let comp = problem.movables[m].comp;
+            intents.stays.contains(&comp) || intents.edges.contains_key(&comp)
+        }) {
+            row.status = ConformStatus::SkippedFixed;
+        } else {
+            let anchor = (0..row.members_per_copy).min_by_key(|&k| std::cmp::Reverse(problem.movables[copies[0][k]].pads.len())).unwrap();
+            let group = Arc::new(GroupTrials { search: search.clone(), poses: poses.to_vec(), copies, anchor, cell });
+            let work = group.clone();
+            let trials = exemplar_trials(row.copies, pool, move |index| {
+                let start = Instant::now();
+                (work.evaluate(index), start.elapsed())
+            });
+            // A complete trial places every member; the unplaced count is invariant. Rank passing
+            // trials first, or report the lowest-overflow refusal when none passes.
+            let best = trials.into_iter().enumerate().filter_map(|(index, slot)| {
+                let (candidate, time) = slot?;
+                row.trial_time += time;
+                let candidate = candidate?;
+                let status = if candidate.broken > broken { ConformStatus::RefusedNear }
+                    else if candidate.over > over { ConformStatus::RefusedOver }
+                    else { ConformStatus::Kept };
+                row.passed += usize::from(status == ConformStatus::Kept);
+                Some((index, status, candidate))
+            }).min_by_key(|(index, status, c)| (*status != ConformStatus::Kept, c.over, c.wirelength, *index));
+
+            if let Some((index, status, best)) = best {
+                row.exemplar = Some(index);
+                row.status = status;
+                row.delta_over = Some(best.over - over);
+                row.delta_wirelength = Some(best.wirelength - wirelength);
+                for (&m, pose) in group.copies.iter().flatten().zip(best.members) {
+                    if poses[m] != pose {
+                        row.moved += 1;
+                        let dist = (poses[m].at.dist2(pose.at) as f64).sqrt().round() as i64;
+                        row.farthest_move = row.farthest_move.max(dist);
+                    }
+                    if status == ConformStatus::Kept { poses[m] = pose }
+                }
+                if status == ConformStatus::Kept { (over, wirelength, broken) = (best.over, best.wirelength, best.broken) }
+            }
+        }
+        row.wall_time = start.elapsed();
+        let kept = row.status == ConformStatus::Kept;
+        report.conformed.push(row);
+        if kept && !watch.kept(&SeedRound { round: report.rounds, poses, unplaced: &report.unplaced, overflow: Some(over) }) { break }
+    }
+}
+
+/// The deepest block that holds every member of `copy`: the copy's block instance.
+fn copy_block(circuit: &Circuit, problem: &PlaceProblem, copy: &[usize]) -> BlockId {
+    let chain = |m: usize| {
+        let mut chain = vec![circuit.comps[problem.movables[m].comp.ix()].block];
+        while let Some(parent) = circuit.tree[chain[chain.len() - 1].ix()].parent { chain.push(parent) }
+        chain.reverse();
+        chain
+    };
+    let mut common = chain(copy[0]);
+    for &m in &copy[1..] {
+        let other = chain(m);
+        let same = common.iter().zip(&other).take_while(|(a, b)| a == b).count();
+        common.truncate(same);
+    }
+    *common.last().expect("every block descends from the root")
+}
 
 /// What the circuit says of where its parts go.
 struct Intents {

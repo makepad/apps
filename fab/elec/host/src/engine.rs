@@ -5,13 +5,14 @@ use crate::eval::place_ops;
 use crate::{circuits_named, CircuitChange, Cmd, CASE_KEEPOUT, DocSet, EvalDone, EvalJob, EvalOut, Inbox, Job, Outcome, Plan, Resolver, RouteStart, Sample, TaskResult, Ticket};
 use fab_elec_board::{zone, Board, BoardDelta, BoardOp, Factories, ItemKind, Origin, RuleMatrix, ZoneFill};
 use fab_elec_circuit::{CheckKind, Circuit, CircuitOp, Violation};
-use fab_elec_core::{BoardId, Canon, CompId, CompRef, ContentHash, DocId, FeatureRef, ItemId, Seg, Sel, Severity};
+use fab_elec_core::{BlockId, BoardId, Canon, CompId, CompRef, ContentHash, DocId, FeatureRef, ItemId, Seg, Sel, Severity};
 use fab_elec_design::engines::{self, BoardResults, CheckTask, DesignResults, FillTask};
 use fab_elec_design::ops::{DesignApplied, DesignOpError};
 use fab_elec_design::{AssetBytes, AssetStep, By, Design, DesignOp, EntryKind, FileOp, OpEntry, OpLog, Place, Resolved, TextEdit, TextStep};
 use makepad_widgets_core::makepad_script::syntax::write::quote;
 use fab_elec_lang::{BenchView, DocKind, Evaluated, Libs, SourceMap, SourceRange, Sources, UnitState};
 use fab_elec_explore::rows::SheetRows;
+use fab_elec_route::place::ConformStatus;
 use fab_elec_route::{Base, JobId, Reason};
 use fab_elec_view::snapshot::{next_tag, Committed};
 use fab_elec_view::{CaseHeld, DesignSnapshot, Refusal, SheetIndex, StageFlags, StateOf, Tagged};
@@ -442,6 +443,31 @@ fn place_notes(design: &Design, sample: &Sample) -> Option<Vec<(String, String)>
     if !place.hand.is_empty() {
         let parts: Vec<_> = place.hand.iter().map(|h| format!("{{part: {} tracks: {} vias: {}}}", refdes(h.comp), h.tracks, h.vias)).collect();
         notes.push(("hand_drawn_removed".to_owned(), format!("[{}]", parts.join(" "))));
+    }
+    if !place.conformed.is_empty() {
+        let block = |b: BlockId| quote(&circuit.as_ref().and_then(|c| c.tree.get(b.ix())).map_or_else(|| format!("#{}", b.0), |b| b.path.clone()));
+        let rows: Vec<_> = place.conformed.iter().map(|group| {
+            let copies: Vec<_> = group.copies.iter().map(|&b| block(b)).collect();
+            let mut row = format!("{{copies: [{}] parts_each: {}", copies.join(" "), group.parts_each);
+            if let Some(&like) = group.like.and_then(|i| group.copies.get(i as usize)) {
+                row += &format!(" like: {}", block(like));
+            }
+            let why = match group.status {
+                ConformStatus::Kept => None,
+                ConformStatus::RefusedNear => Some("breaks_near"),
+                ConformStatus::RefusedOver => Some("raises_overflow"),
+                ConformStatus::NoSpot => Some("no_room"),
+                ConformStatus::SkippedUnplaced => Some("part_without_room"),
+                ConformStatus::SkippedMixedSides => Some("two_sides"),
+                ConformStatus::SkippedFixed => Some("fixed_part"),
+            };
+            row += &why.map_or_else(|| " kept: true".to_owned(), |why| format!(" kept: false why: {}", quote(why)));
+            if let (Some(over), Some(length)) = (group.overflow, group.wirelength) {
+                row += &format!(" overflow_change_mm: {} wirelength_change_mm: {} moved: {}", mm(over), mm(length), group.moved);
+            }
+            row + "}"
+        }).collect();
+        notes.push(("conformed".to_owned(), format!("[{}]", rows.join(" "))));
     }
     Some(notes)
 }

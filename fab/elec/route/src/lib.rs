@@ -62,7 +62,7 @@ pub use proposal::{
     RouteProposal, SampleCause, SampleRefused, Tier,
 };
 pub use request::{Base, Effort, Engine, Method, PlaceJob, PlaceMode, RestyleJob, RouteJob, RouteRequest, RouteScope};
-pub use solution::{HandCopper, Kept, NetCopper, PlaceMetrics, Reason, RouteMetrics, RouteSolution, WorkCounts};
+pub use solution::{Conformed, HandCopper, Kept, NetCopper, PlaceMetrics, Reason, RouteMetrics, RouteSolution, WorkCounts};
 pub use source::{probe_copper, WorldSource};
 pub use verify::{new_pieces, verify};
 pub use worker::{replay, RouteWorker, Spawn};

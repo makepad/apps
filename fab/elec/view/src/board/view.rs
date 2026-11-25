@@ -85,7 +85,7 @@ use crate::snapshot::{next_tag, DesignSnapshot, ElecLive, RouteJobState, StateOf
 use crate::{ItemStates, StatesOf};
 use fab_elec_board::{Anchor, Board, BoardOp, ConnItem, Connectivity, Field, Item, ItemKind, Placed};
 use fab_elec_circuit::Violation;
-use fab_elec_core::{to_mm, Angle, BoardId, CompId, FeatureRef, ItemId, LayerId, NetId, Nm, Sel, Side, P};
+use fab_elec_core::{to_mm, Angle, BlockId, BoardId, CompId, FeatureRef, ItemId, LayerId, NetId, Nm, Sel, Side, P};
 use fab_elec_design::{BenchOp, Design, DesignOp, Focus, FocusKind, FocusOrigin, PartRef, Place, ProbeOf};
 use fab_elec_route::{GestureKind, JobId, JobPhase, Method, Mode, Posture, ProposalSource, Reason, RouteProposal, Tier};
 use fab_elec_sim::heat::HeatField;
@@ -3260,9 +3260,14 @@ impl BoardPane {
         let board = self.st.drawn.as_ref().map(|draw| draw.board.clone());
         let name_of = |net: NetId| board.as_ref().and_then(|b| b.nets.get(net.ix())).map(|n| n.name.clone());
         let part_of = |comp: CompId| board.as_ref().and_then(|b| b.placed_of(comp)).map(|p| p.refdes.clone());
+        let design = self.st.design.clone();
+        let block_of = |block: BlockId| {
+            let unit = design.as_ref()?.unit(board.as_ref()?.unit)?;
+            unit.circuit.tree.get(block.ix()).map(|b| b.path.clone())
+        };
         let why = self.st.left_open.as_ref().map_or(&[][..], |left| &left.why[..]);
         let line_rect = self.right_of_strip(rect);
-        self.route_line.draw(cx, line_rect, key, &self.st.still_open, why, name_of, part_of, &theme);
+        self.route_line.draw(cx, line_rect, key, &self.st.still_open, why, name_of, part_of, block_of, &theme);
         self.draw_drag(cx, &theme, active, &base);
         self.draw_keys(cx, &theme, active, &base, rect);
         self.draw_tool_marks(cx, rect);

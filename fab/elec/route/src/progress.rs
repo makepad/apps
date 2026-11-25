@@ -21,7 +21,7 @@
 //! settled, legal states.
 
 use crate::solution::RouteSolution;
-use fab_elec_core::NetId;
+use fab_elec_core::{BlockId, NetId};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -40,6 +40,9 @@ pub enum JobPhase {
     /// routing demand (`place::seed`). `routed` counts the parts placed, `failed` those without
     /// room and `total` the parts in scope (no current net).
     Seed { round: u32 },
+    /// A place job matching repeated blocks once its seeding stands (`place::seed`'s conform):
+    /// group `group` (from 0) of `of`, whose first copy is the block `first`.
+    Match { group: u32, of: u32, first: BlockId },
 }
 
 /// Why an engine routes its current net again.
@@ -109,6 +112,9 @@ pub struct Progress {
     current: AtomicU32,
     phase: AtomicU32,
     phase_step: AtomicU32,
+    /// `JobPhase::Match`'s `of` and `first`.
+    phase_of: AtomicU32,
+    phase_block: AtomicU32,
     attempt: AtomicU32,
     retry: AtomicU32,
     blocked_by: AtomicU32,
@@ -143,6 +149,8 @@ impl fmt::Debug for Progress {
             .field("current", &self.current)
             .field("phase", &self.phase)
             .field("phase_step", &self.phase_step)
+            .field("phase_of", &self.phase_of)
+            .field("phase_block", &self.phase_block)
             .field("attempt", &self.attempt)
             .field("retry", &self.retry)
             .field("blocked_by", &self.blocked_by)
@@ -178,6 +186,8 @@ impl Progress {
             current: AtomicU32::new(u32::MAX),
             phase: AtomicU32::new(0),
             phase_step: AtomicU32::new(0),
+            phase_of: AtomicU32::new(0),
+            phase_block: AtomicU32::new(0),
             attempt: AtomicU32::new(0),
             retry: AtomicU32::new(u32::MAX),
             blocked_by: AtomicU32::new(u32::MAX),
@@ -282,6 +292,12 @@ impl Progress {
                 self.phase_step.store(round, Ordering::Relaxed);
                 3
             }
+            JobPhase::Match { group, of, first } => {
+                self.phase_step.store(group, Ordering::Relaxed);
+                self.phase_of.store(of, Ordering::Relaxed);
+                self.phase_block.store(first.0, Ordering::Relaxed);
+                4
+            }
         };
         self.phase.store(phase, Ordering::Relaxed);
         self.current.store(u32::MAX, Ordering::Relaxed);
@@ -297,7 +313,12 @@ impl Progress {
             0 => JobPhase::Nets,
             1 => JobPhase::Cleanup,
             2 => JobPhase::Relax { step: self.phase_step.load(Ordering::Relaxed) },
-            _ => JobPhase::Seed { round: self.phase_step.load(Ordering::Relaxed) },
+            3 => JobPhase::Seed { round: self.phase_step.load(Ordering::Relaxed) },
+            _ => JobPhase::Match {
+                group: self.phase_step.load(Ordering::Relaxed),
+                of: self.phase_of.load(Ordering::Relaxed),
+                first: BlockId(self.phase_block.load(Ordering::Relaxed)),
+            },
         };
         let current = self.current.load(Ordering::Relaxed);
         let blocked_by = self.blocked_by.load(Ordering::Relaxed);

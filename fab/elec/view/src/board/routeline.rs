@@ -20,7 +20,7 @@ use super::theme::BoardTheme;
 use crate::snapshot::{JobEnd, RouteJobState};
 use fab_elec_board::{Board, BoardOp, Connectivity, Item, ItemKind};
 use fab_elec_circuit::Measure;
-use fab_elec_core::{CompId, CompRef, FeatureRef, ItemId, NetId, Sel, P};
+use fab_elec_core::{BlockId, CompId, CompRef, FeatureRef, ItemId, NetId, Sel, P};
 use fab_elec_route::{scope_nets, HandCopper, JobId, JobPhase, JobStatus, Reason};
 use makepad_widgets_core::*;
 
@@ -346,10 +346,21 @@ pub fn still_open(left: &LeftOpen, generation: u64, conn: &Connectivity) -> Vec<
     left.nets.iter().copied().filter(|net| conn.unrouted.binary_search(net).is_ok()).collect()
 }
 
+/// A group of repeated blocks by its first copy's path, the copy's index dropped: `keys[0]` is
+/// `keys`.
+fn group_name(path: &str) -> &str {
+    path.strip_suffix(']').and_then(|p| p.rsplit_once('['))
+        .filter(|(_, ix)| !ix.is_empty() && ix.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(path, |(base, _)| base)
+}
+
 /// The words for `key`, or None when the line shows nothing. `left` holds the nets the key's
 /// finished job left open and `why` its reasons, in words, for those it gave one; `name_of` names
-/// a net of the board.
-pub fn line_text(key: LineKey, left: &[NetId], why: &[(NetId, String)], name_of: impl Fn(NetId) -> Option<String>, part_of: impl Fn(CompId) -> Option<String>) -> Option<LineText> {
+/// a net of the board, `part_of` a part and `block_of` a block instance by its path.
+pub fn line_text(
+    key: LineKey, left: &[NetId], why: &[(NetId, String)], name_of: impl Fn(NetId) -> Option<String>,
+    part_of: impl Fn(CompId) -> Option<String>, block_of: impl Fn(BlockId) -> Option<String>,
+) -> Option<LineText> {
     let nets = |n: u32| if n == 1 { "net" } else { "nets" };
     match key {
         LineKey::Job { status: s, organic, hand } => {
@@ -373,6 +384,10 @@ pub fn line_text(key: LineKey, left: &[NetId], why: &[(NetId, String)], name_of:
                         _ => format!("Making room for the tracks, round {round}: {} of {} {parts} placed{room}", s.routed, s.total),
                     }
                 }
+                JobPhase::Match { group, of, first } => match block_of(first) {
+                    Some(path) => format!("Matching repeated blocks: {} ({} of {of})", group_name(&path), group + 1),
+                    None => format!("Matching repeated blocks ({} of {of})", group + 1),
+                },
             };
             let note = match (s.phase, s.blocked_by, s.retry) {
                 (JobPhase::Nets, Some(other), _) => {
@@ -384,7 +399,7 @@ pub fn line_text(key: LineKey, left: &[NetId], why: &[(NetId, String)], name_of:
                     let mut chars = label.chars();
                     chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
                 }
-                (JobPhase::Seed { .. }, ..) => hand.words(part_of).unwrap_or_default(),
+                (JobPhase::Seed { .. } | JobPhase::Match { .. }, ..) => hand.words(part_of).unwrap_or_default(),
                 _ => String::new(),
             };
             Some(LineText { line, note, buttons: vec![(LineButton::Stop, "Stop"), (LineButton::Discard, "Discard")] })
@@ -501,10 +516,15 @@ impl RouteLine {
 
     /// Draw the line for `key` at the top centre of `pane`; nothing for None or a key without words.
     /// `left` holds the nets the key's finished job left open; `name_of` names a net of the shown
-    /// board.
-    pub fn draw(&mut self, cx: &mut Cx2d, pane: Rect, key: Option<LineKey>, left: &[NetId], why: &[(NetId, String)], name_of: impl Fn(NetId) -> Option<String>, part_of: impl Fn(CompId) -> Option<String>, theme: &BoardTheme) {
+    /// board, `part_of` a part and `block_of` a block instance.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(
+        &mut self, cx: &mut Cx2d, pane: Rect, key: Option<LineKey>, left: &[NetId], why: &[(NetId, String)],
+        name_of: impl Fn(NetId) -> Option<String>, part_of: impl Fn(CompId) -> Option<String>,
+        block_of: impl Fn(BlockId) -> Option<String>, theme: &BoardTheme,
+    ) {
         if self.key != key || self.left != left {
-            self.text = key.and_then(|key| line_text(key, left, why, name_of, part_of));
+            self.text = key.and_then(|key| line_text(key, left, why, name_of, part_of, block_of));
             self.key = key;
             self.left = left.to_vec();
         }
@@ -638,7 +658,8 @@ mod tests {
     #[test]
     fn the_line_offers_routing_the_unrouted_nets_and_the_selection() {
         let line_text = |key| super::line_text(key, &[], &[], |n: NetId| [(NetId(3), "SCL"), (NetId(5), "GND")].iter().find(|(id, _)| *id == n).map(|(_, name)| (*name).to_owned()),
-            |c: CompId| (c == CompId(7)).then(|| "U1".to_owned()));
+            |c: CompId| (c == CompId(7)).then(|| "U1".to_owned()),
+            |b: BlockId| [(BlockId(4), "keys.keys[0]"), (BlockId(5), "snare.hiss")].iter().find(|(id, _)| *id == b).map(|(_, path)| (*path).to_owned()));
         assert_eq!(line_text(LineKey::Idle { unrouted: 0, selected: 0, left: None }), None, "a fully routed board shows no line");
         let one = line_text(LineKey::Idle { unrouted: 1, selected: 0, left: None }).expect("an unrouted net shows the line");
         assert_eq!((one.line.as_str(), one.buttons.as_slice()), ("1 net unrouted", &[(LineButton::RouteAll, "Route all")][..]),
@@ -682,6 +703,11 @@ mod tests {
             "a demand round counts the parts placed and those without room");
         assert_eq!(placing(1, 9, 0).buttons.iter().map(|(b, _)| *b).collect::<Vec<_>>(), [LineButton::Stop, LineButton::Discard],
             "a place job stops and discards as a route does");
+        let matching = |group, of, first| job(JobStatus { phase: JobPhase::Match { group, of, first }, current: None, ..status }).unwrap().line;
+        assert_eq!(matching(2, 7, BlockId(4)), "Matching repeated blocks: keys.keys (3 of 7)",
+            "conform names the group it matches by its first copy, index dropped, and counts from one");
+        assert_eq!(matching(0, 2, BlockId(5)), "Matching repeated blocks: snare.hiss (1 of 2)", "a copy's path without an index is its name");
+        assert_eq!(matching(0, 1, BlockId(9)), "Matching repeated blocks (1 of 1)", "a group whose block is unknown is still counted");
         let seed = JobStatus { phase: JobPhase::Seed { round: 1 }, current: None, ..status };
         let hand = |hand: HandLine| line_text(LineKey::Job { status: seed, organic: false, hand }).unwrap().note;
         assert_eq!(placing(1, 9, 0).note, "", "a place that takes no hand-drawn copper off adds no note");
@@ -722,20 +748,20 @@ mod tests {
         let key = |left| LineKey::Idle { unrouted: 6, selected: 0, left };
         let four = [NetId(3), NetId(5), NetId(6), NetId(8)];
         let why = [(NetId(3), "no path. Blocked by GND; try clearing their routes and routing again".to_owned())];
-        assert_eq!(line_text(key(Some(JobId(4))), &four, &why, name_of, |_| None).unwrap().note, "Still open after the last route: SCL, GND, VBUS and 1 more",
+        assert_eq!(line_text(key(Some(JobId(4))), &four, &why, name_of, |_| None, |_| None).unwrap().note, "Still open after the last route: SCL, GND, VBUS and 1 more",
             "the open nets are named, the first three and a count of the rest");
-        assert_eq!(line_text(key(Some(JobId(4))), &four[..1], &[], name_of, |_| None).unwrap().note, "Still open after the last route: SCL", "one open net");
-        assert_eq!(line_text(key(Some(JobId(4))), &four[..1], &[], name_of, |_| None).unwrap().buttons.iter().map(|(b, _)| *b).collect::<Vec<_>>(),
+        assert_eq!(line_text(key(Some(JobId(4))), &four[..1], &[], name_of, |_| None, |_| None).unwrap().note, "Still open after the last route: SCL", "one open net");
+        assert_eq!(line_text(key(Some(JobId(4))), &four[..1], &[], name_of, |_| None, |_| None).unwrap().buttons.iter().map(|(b, _)| *b).collect::<Vec<_>>(),
             [LineButton::RouteAll, LineButton::Reroute], "the nets a route left open can be re-routed");
-        assert_eq!(line_text(LineKey::Idle { unrouted: 6, selected: 1, left: Some(JobId(4)) }, &four[..1], &[], name_of, |_| None).unwrap()
+        assert_eq!(line_text(LineKey::Idle { unrouted: 6, selected: 1, left: Some(JobId(4)) }, &four[..1], &[], name_of, |_| None, |_| None).unwrap()
             .buttons.iter().map(|(b, _)| *b).collect::<Vec<_>>(), [LineButton::RouteAll, LineButton::Reroute, LineButton::RouteSelected],
             "Route selected, which comes and goes with the selection, comes last, so Re-route never moves with it");
-        assert!(line_text(key(None), &four, &why, name_of, |_| None).unwrap().buttons.iter().all(|(b, _)| *b != LineButton::Reroute),
+        assert!(line_text(key(None), &four, &why, name_of, |_| None, |_| None).unwrap().buttons.iter().all(|(b, _)| *b != LineButton::Reroute),
             "without nets a route left open there is nothing to re-route");
-        assert_eq!(line_text(key(Some(JobId(4))), &four[..1], &why, name_of, |_| None).unwrap().note,
+        assert_eq!(line_text(key(Some(JobId(4))), &four[..1], &why, name_of, |_| None, |_| None).unwrap().note,
             "SCL: no path. Blocked by GND; try clearing their routes and routing again", "one open net with its reason says why and what to try");
-        assert_eq!(line_text(key(None), &four, &why, name_of, |_| None).unwrap().note, "", "no finished job, no note");
-        assert_eq!(line_text(key(Some(JobId(4))), &[], &why, name_of, |_| None).unwrap().note, "", "a job that left nothing open adds no note");
+        assert_eq!(line_text(key(None), &four, &why, name_of, |_| None, |_| None).unwrap().note, "", "no finished job, no note");
+        assert_eq!(line_text(key(Some(JobId(4))), &[], &why, name_of, |_| None, |_| None).unwrap().note, "", "a job that left nothing open adds no note");
 
         let design = ledctl();
         let board = design.units.iter().find_map(|u| u.board.as_deref()).expect("ledctl has a board");

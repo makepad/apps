@@ -4,6 +4,39 @@ use fab_elec_core::{Angle, BBox, Nm, PadIx, Side, P};
 use std::sync::Arc;
 use std::time::Instant;
 
+type TestTask = Box<dyn FnOnce() + Send>;
+
+struct TestPool {
+    sender: Option<std::sync::mpsc::Sender<TestTask>>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl crate::worker::Spawn for TestPool {
+    fn spawn(&self, task: TestTask) {
+        self.sender.as_ref().unwrap().send(task).expect("the test pool is running");
+    }
+}
+
+impl Drop for TestPool {
+    fn drop(&mut self) {
+        self.sender.take();
+        for worker in self.threads.drain(..) { worker.join().expect("test worker finished") }
+    }
+}
+
+fn test_pool() -> Arc<dyn crate::worker::Spawn> {
+    let (sender, receiver) = std::sync::mpsc::channel::<TestTask>();
+    let receiver = Arc::new(std::sync::Mutex::new(receiver));
+    let threads = (0..3).map(|_| {
+        let receiver = receiver.clone();
+        std::thread::spawn(move || loop {
+            let next = receiver.lock().unwrap().recv();
+            match next { Ok(task) => task(), Err(_) => break }
+        })
+    }).collect();
+    Arc::new(TestPool { sender: Some(sender), threads })
+}
+
 struct Rng(u64);
 
 impl Rng {
@@ -115,6 +148,7 @@ fn check_fixed_parts(mut board: Board) {
 
 #[test]
 fn problem_cost_legalise_and_seed() {
+    let pool = test_pool();
     for name in ["ledavr", "ledctl", "tonebox", "handheld", "drum16-placed"] {
         let started = Instant::now();
         let (board, circuit) = fixture(name);
@@ -128,7 +162,7 @@ fn problem_cost_legalise_and_seed() {
         }
         check_legalise(name, &board, &circuit, &problem);
         check_instances(name, &circuit, &problem);
-        check_seed(name, &board, &circuit, &problem);
+        check_seed(name, &board, &circuit, &problem, &pool);
         let mut poses: Vec<_> = problem.movables.iter().map(|m| m.start).collect();
         let mut cost = Cost::new(&problem, &poses);
         let initial = cost.terms();
@@ -378,11 +412,11 @@ fn check_instances(name: &str, circuit: &fab_elec_circuit::Circuit, problem: &Pl
     }
     let sizes: Vec<_> = groups.iter().map(|copies| (copies.len(), copies[0].len())).collect();
     match name {
-        "ledctl" => {
-            assert_eq!(sizes, [(8, 2)], "ledctl: the eight lamps are one group of two parts each");
+        "ledctl" | "ledavr" => {
+            assert_eq!(sizes, [(8, 2)], "{name}: the eight lamps are one group of two parts each");
             for (i, members) in groups[0].iter().enumerate() {
                 let paths: Vec<_> = members.iter().map(|&m| comp(m).path.as_str()).collect();
-                assert_eq!(paths, [format!("lamps[{i}].d"), format!("lamps[{i}].r")], "ledctl: lamp {i}'s members in relative path order");
+                assert_eq!(paths, [format!("lamps[{i}].d"), format!("lamps[{i}].r")], "{name}: lamp {i}'s members in relative path order");
             }
         }
         "drum16-placed" => assert_eq!(sizes, [(16, 2), (4, 2), (20, 2), (7, 3), (3, 6), (3, 4), (4, 7)],
@@ -392,7 +426,7 @@ fn check_instances(name: &str, circuit: &fab_elec_circuit::Circuit, problem: &Pl
     }
 }
 
-fn check_seed(name: &str, board: &Board, circuit: &fab_elec_circuit::Circuit, problem: &PlaceProblem) {
+fn check_seed(name: &str, board: &Board, circuit: &fab_elec_circuit::Circuit, problem: &PlaceProblem, pool: &Arc<dyn crate::worker::Spawn>) {
     use fab_elec_circuit::{Edge, Intent, Target};
     use fab_elec_board::placement::placed_courtyard;
     use fab_elec_board::resolve_rules;
@@ -508,7 +542,7 @@ fn check_seed(name: &str, board: &Board, circuit: &fab_elec_circuit::Circuit, pr
 
     // Each `near` holds: its ends (a pin's pad, else the part's courtyard box) no farther apart
     // than its max.
-    let near_broken = |poses: &[Pose]| -> Vec<String> {
+    let near_broken = |poses: &[Pose]| -> Vec<(usize, String)> {
         let b = posed(board, problem, poses, &[]);
         let end = |t: &Target| -> Option<BBox> {
             match *t {
@@ -522,19 +556,19 @@ fn check_seed(name: &str, board: &Board, circuit: &fab_elec_circuit::Circuit, pr
                 Target::Block(_) => None,
             }
         };
-        circuit.intents.iter().filter_map(|i| match i {
+        circuit.intents.iter().enumerate().filter_map(|(id, i)| match i {
             Intent::Near { a, b: other, max } => {
                 let (x, y) = (end(a)?, end(other)?);
                 let dx = (x.min.x - y.max.x).max(y.min.x - x.max.x).max(0);
                 let dy = (x.min.y - y.max.y).max(y.min.y - x.max.y).max(0);
                 let d = f64::from(dx).hypot(f64::from(dy));
-                (d > f64::from(*max)).then(|| format!("{a:?}-{other:?} {:.2} mm > {:.2} mm", d / 1e6, f64::from(*max) / 1e6))
+                (d > f64::from(*max)).then(|| (id, format!("{a:?}-{other:?} {:.2} mm > {:.2} mm", d / 1e6, f64::from(*max) / 1e6)))
             }
             _ => None,
         }).collect()
     };
     // The small fixtures hold every `near`. On drum16 a voice's op-amp can take the last pocket
-    // of room before its capacitors go on; its identical voices wait for instance replication.
+    // of room before its capacitors go on in the packed seed.
     let small = name != "drum16-placed";
     assert!(!small || near_broken(&poses).is_empty(), "{name}: seed: every near intent holds: {:?}", near_broken(&poses));
 
@@ -556,8 +590,30 @@ fn check_seed(name: &str, board: &Board, circuit: &fab_elec_circuit::Circuit, pr
     // it falls.
     use super::congest::{congestion, default_cell};
     let mut quiet = start.clone();
+    let demand = SeedOpts { demand: true, ..SeedOpts::default() };
+    /// The last demand round's poses and overflow, the overflow of each group kept after it, and
+    /// the groups as conform starts them.
+    #[derive(Default)]
+    struct Told { last_round: Option<(usize, Vec<Pose>, i64)>, told_over: Vec<i64>, matched: Vec<(usize, usize, fab_elec_core::BlockId)> }
+    impl SeedWatch for Told {
+        fn kept(&mut self, s: &SeedRound) -> bool {
+            let over = s.overflow.expect("demand has a map");
+            if self.last_round.as_ref().is_none_or(|(r, _, _)| *r != s.round) {
+                self.last_round = Some((s.round, s.poses.to_vec(), over));
+            } else {
+                self.told_over.push(over);
+            }
+            true
+        }
+        fn matching(&mut self, group: usize, of: usize, first: fab_elec_core::BlockId) -> bool {
+            self.matched.push((group, of, first));
+            true
+        }
+    }
+    let mut told = Told::default();
     let took = Instant::now();
-    let report = seed(board, circuit, problem, &mut quiet, &SeedOpts { demand: true, ..SeedOpts::default() });
+    let report = seed_watched(board, circuit, problem, &mut quiet, &demand, &mut told, Some(pool));
+    let Told { last_round, told_over, matched } = told;
     let took = took.elapsed();
     assert!(report.unplaced.is_empty(), "{name}: demand seed: every part finds room: {:?}", report.unplaced);
     legal(name, "demand seed", &posed(board, problem, &quiet, &[]), problem, &edge_parts(circuit));
@@ -570,9 +626,71 @@ fn check_seed(name: &str, board: &Board, circuit: &fab_elec_circuit::Circuit, pr
     eprintln!("{name}: demand seed in {took:.1?}: {} rounds, overflow {:.3} mm (packed {:.3}, hand {:.3}), wirelength {:.3} mm (packed {:.3}, hand {:.3})",
         report.rounds, over as f64 / 1e6, packed_over as f64 / 1e6, hand_over as f64 / 1e6, wirelength as f64 / 1e6, ours as f64 / 1e6, theirs as f64 / 1e6);
     assert!(wirelength * 10 <= theirs * 16, "{name}: demand seed: wirelength {wirelength} within 1.6 x the hand placement's {theirs}");
-    assert!(over <= packed_over && (report.rounds == 0) == (over == packed_over), "{name}: demand seed: a kept round lowers the overflow ({over} against packed {packed_over}, {} rounds)", report.rounds);
+    let (_, before, mut previous_over) = last_round.expect("the seed reported round zero");
+    let groups = identical_instances(circuit, problem);
+    assert_eq!(report.conformed.len(), groups.len(), "{name}: every group has a decision");
+    assert_eq!(matched, report.conformed.iter().enumerate().map(|(i, row)| (i, groups.len(), row.blocks[0])).collect::<Vec<_>>(),
+        "{name}: watch hears each group as conform starts it, with its first copy's block");
+    assert!(over <= previous_over, "{name}: conform must preserve or reduce the last demand round's overflow");
+    let mut told = told_over.iter();
+    for (group, row) in groups.iter().zip(&report.conformed) {
+        let part = &circuit.comps[problem.movables[group[0][0]].comp.ix()].path;
+        eprintln!("CONFORM {name} {part} {row:?}");
+        assert_eq!((row.copies, row.members_per_copy), (group.len(), group[0].len()), "{name}: reported dimensions of {part}");
+        if row.status != ConformStatus::Kept { continue }
+        previous_over += row.delta_over.expect("a kept group has an overflow delta");
+        assert_eq!(told.next(), Some(&previous_over), "{name}: watch must receive the kept overflow for {part}");
+        let exemplar = &group[row.exemplar.expect("a kept group names its exemplar")];
+        let a = (0..exemplar.len()).min_by_key(|&k| std::cmp::Reverse(problem.movables[exemplar[k]].pads.len())).unwrap();
+        let origin = before[exemplar[a]];
+        for copy in group {
+            let anchor = quiet[copy[a]];
+            for (&m, &e) in copy.iter().zip(exemplar) {
+                let from = before[e];
+                let turn = anchor.rot.sub(origin.rot);
+                assert_eq!(quiet[m].at.sub(anchor.at), from.at.sub(origin.at).rotated(turn), "{name}: {part} member {m} must match the exemplar's offset");
+                assert_eq!(quiet[m].rot, from.rot.add(turn), "{name}: {part} member {m} must match the exemplar's rotation");
+            }
+        }
+    }
+    assert_eq!(told.next(), None, "{name}: watch only repeats a round for a kept group");
+    assert_eq!(over, previous_over, "{name}: kept groups' deltas must reproduce final overflow");
+    if matches!(name, "ledctl" | "ledavr") {
+        assert_eq!(report.conformed[0].status, ConformStatus::Kept, "{name}: the lamps must conform");
+        let blocks: Vec<_> = report.conformed[0].blocks.iter().map(|b| circuit.tree[b.ix()].path.as_str()).collect();
+        assert_eq!(blocks, (0..8).map(|i| format!("lamps[{i}]")).collect::<Vec<_>>(), "{name}: each copy is named by its lamp's block");
+    }
+    if matches!(name, "handheld" | "tonebox") {
+        assert!(report.conformed.is_empty(), "{name}: no repeated groups to conform");
+        assert_eq!(quiet, before, "{name}: conform must preserve the last round bit for bit");
+    }
+    let (broken_before, broken_after) = (near_broken(&before), near_broken(&quiet));
+    assert!(broken_after.iter().all(|(id, _)| broken_before.iter().any(|(old, _)| id == old)),
+        "{name}: conform broke a held near: {broken_before:?} before, {broken_after:?} after");
+    eprintln!("{name}: broken nears before {broken_before:?}, after {broken_after:?}");
+    if report.rounds == 0 && told_over.is_empty() {
+        assert_eq!(over, packed_over, "{name}: zero rounds and no kept group preserves packed overflow");
+    } else {
+        assert!(over < packed_over, "{name}: demand seed with a kept round or group must beat packed overflow");
+    }
     if name == "handheld" {
         assert!(over < packed_over, "{name}: demand seed: the overflow falls against the packed seed's ({over} against {packed_over})");
+    }
+
+    // Serial and pooled schedules agree. drum16's serial conform alone takes seconds, so the
+    // lamps carry the check: their trials share the pool as drum16's do.
+    if name != "drum16-placed" {
+        let mut serial = start;
+        let serial_report = seed(board, circuit, problem, &mut serial, &demand);
+        assert_eq!(quiet, serial, "{name}: pooled and serial demand seeding give identical poses");
+        let decisions = |mut r: SeedReport| {
+            for row in &mut r.conformed {
+                row.wall_time = std::time::Duration::ZERO;
+                row.trial_time = std::time::Duration::ZERO;
+            }
+            r
+        };
+        assert_eq!(decisions(report), decisions(serial_report), "{name}: every decision and placement metric must agree across schedules");
     }
 }
 

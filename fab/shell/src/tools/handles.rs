@@ -25,6 +25,7 @@ use crate::ui::parts::active_part;
 use super::fine_drag::{inside, readout_rect, Fine, SNAP_DEG, SNAP_MM, SNAP_SCALE};
 use super::picks;
 use makepad_widgets_core::*;
+use std::sync::Arc;
 
 script_mod! {
     use mod.prelude.fab.*
@@ -217,6 +218,11 @@ fn dragged(p: &ParamView, raw: ParamValue, grip: HandleGrip, fine: &mut [Fine], 
 struct Shape {
     target: Target,
     at: DVec2,
+}
+
+/// What a box shows a value as: a ratio in percent, anything else as it is.
+fn typed_scale(p: &ParamView) -> f64 {
+    if p.kind == ParamKind::Ratio { 100.0 } else { 1.0 }
 }
 
 /// A print settings box's size or position row as it reads on the plate, as its rows in the
@@ -873,6 +879,25 @@ impl FabShapeHandles {
         super::picks::active(state) && self.last_pick.is_some_and(|p| (pos - p).length() < 4.0)
     }
 
+    /// Open the value box for `p` (of part `part`): its unit, decimals and limits as the panel's
+    /// row has them, and the part's declared parameters as names it reads (`wall * 2`).
+    fn open_editor(&mut self, cx: &mut Cx, state: &AppState, p: &ParamView, part: usize) {
+        let scale = typed_scale(p);
+        self.editor.suffix = match p.unit.as_str() { "" => String::new(), "°" => "°".into(), u => format!(" {u}") };
+        // (a ratio's decimals are its fraction's: shown in percent, two fewer)
+        self.editor.precision = (precision(p.kind, p.step) as f64 - if p.kind == ParamKind::Ratio { 2.0 } else { 0.0 }).max(0.0);
+        // what a typed number is held to: the declared limits (none: any value)
+        let [lo, hi] = p.limits;
+        (self.editor.min, self.editor.max) = match (lo, hi) {
+            (Some(lo), Some(hi)) if hi > lo => (lo * scale, hi * scale),
+            _ => (0.0, 0.0),
+        };
+        let names = state.params.part(part).map(|pp| named_values(pp)).unwrap_or_else(|| Arc::from(Vec::new()));
+        self.editor.set_names(cx, names, false);
+        self.editor.set_value(cx, p.value.num().unwrap_or(0.0) * scale);
+        self.editor.begin_edit(cx);
+    }
+
     /// A new command at a pick (Round) opens its value box by its handle, once: drag the handle
     /// or type the value.
     fn open_command_box(&mut self, cx: &mut Cx, scope: &mut Scope) {
@@ -882,8 +907,8 @@ impl FabShapeHandles {
         let (Some(i), Some(at)) = (Self::wanted(state), self.shapes.iter().find(|s| matches!(&s.target, Target::HandleGrip { key, .. } if *key == c.param.key)).map(|s| s.at)) else { return };
         self.command_rev = c.rev;
         self.editing = Some((c.param.key.clone(), i, c.object.clone(), at));
-        self.editor.set_value(cx, c.param.value.num().unwrap_or(0.0));
-        self.editor.begin_edit(cx);
+        let p = c.param.clone();
+        self.open_editor(cx, state, &p, i);
         self.draw_prim.redraw(cx);
     }
 
@@ -1020,8 +1045,9 @@ impl Widget for FabShapeHandles {
                 // (a box left on the value it opened with commits nothing: a command's opens at a
                 // value below its range)
                 if let Some(p) = state.params.part(part).and_then(|pp| state.params.param_of(pp, &key)) {
+                    let v = v / typed_scale(p);
                     if state.params.shown_value(p).num().is_none_or(|was| (was - v).abs() > 1e-9) {
-                        Self::commit(cx, &object, &key, ParamValue::Num(clamp_value(p, v)));
+                        Self::commit(cx, &object, &key, ParamValue::Num(within_limits(p, v)));
                     }
                 }
                 self.draw_prim.redraw(cx);
@@ -1070,9 +1096,7 @@ impl Widget for FabShapeHandles {
                             self.editing = Some((key.clone(), i, pp.object.clone(), at));
                             self.drag = None;
                             state.params.dragging = None;
-                            let v = p.value.num().unwrap_or(0.0);
-                            self.editor.set_value(cx, v);
-                            self.editor.begin_edit(cx);
+                            self.open_editor(cx, state, p, i);
                             self.draw_prim.redraw(cx);
                             return;
                         }

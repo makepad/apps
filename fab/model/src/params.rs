@@ -273,8 +273,13 @@ pub struct Param {
     pub kind: Kind,
     pub unit: String,
     pub value: PValue,
+    /// How far a drag reaches (display units). Where the script declares no range, a span round
+    /// the value: it scales the drag and limits nothing.
     pub min: f64,
     pub max: f64,
+    /// The bounds a value is held to: the ones the script or the builder declares (display
+    /// units). A side with none takes any value; the model refuses one it cannot build.
+    pub limits: [Option<f64>; 2],
     pub step: f64,
     /// Choice labels and the Splash they write (`@xz`).
     pub choices: Vec<(String, String)>,
@@ -318,6 +323,11 @@ fn pretty(name: &str) -> String {
     let s = name.replace('_', " ");
     let mut c = s.chars();
     c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+}
+
+/// A declared range as the bounds a value is held to: none when it is empty.
+fn declared(min: f64, max: f64) -> [Option<f64>; 2] {
+    if max > min { [Some(min), Some(max)] } else { [None, None] }
 }
 
 /// Lengths to millimetres, angles to degrees.
@@ -611,6 +621,7 @@ fn instance_params(inst: &Instance, ev: &Evaluated, base: usize, rates: Option<&
                 value: PValue::Num(value),
                 min,
                 max,
+                limits: [v(q.call.min), v(q.call.max)],
                 step: v(q.call.step).unwrap_or(if matches!(kind, Kind::Count | Kind::Seed) { 1.0 } else { 0.1 }),
                 choices: Vec::new(),
                 site: span.clone(),
@@ -691,6 +702,7 @@ fn instance_params(inst: &Instance, ev: &Evaluated, base: usize, rates: Option<&
                             value: PValue::Choice(at),
                             min: 0.0,
                             max: 0.0,
+                            limits: [None, None],
                             step: 0.0,
                             choices: list.iter().map(|c| (pretty(c), format!("@{c}"))).collect(),
                             site: n.span.clone(),
@@ -716,6 +728,7 @@ fn instance_params(inst: &Instance, ev: &Evaluated, base: usize, rates: Option<&
                 };
                 let value = shown(kind, raw);
                 let (min, max) = if def.max > def.min { (shown(kind, def.min), shown(kind, def.max)) } else { (value.min(0.0), value.abs().max(1.0) * 4.0) };
+                let limits = if def.max > def.min { declared(min, max) } else { [None, None] };
                 let mut anchor = field_anchor(op, name, index).map(|a| a.transformed(&frame[..]));
                 if name == "at" {
                     if let Some(k) = index.filter(|k| *k < 3) {
@@ -737,6 +750,7 @@ fn instance_params(inst: &Instance, ev: &Evaluated, base: usize, rates: Option<&
                         value: PValue::Num(value),
                         min,
                         max,
+                        limits,
                         step: if def.step > 0.0 { shown(kind, def.step) } else { 0.1 },
                         choices: Vec::new(),
                         site: n.span.clone(),
@@ -817,6 +831,7 @@ fn call_params(inst: &Instance, listed: &[(Param, Vec<usize>)]) -> Vec<(Param, V
                         value: PValue::Num(value),
                         min: if value > 0.0 { 0.0 } else { value * 2.0 },
                         max: value.abs().max(1.0) * 4.0,
+                        limits: [None, None],
                         step: if kind == Kind::Count { 1.0 } else { 0.1 },
                         choices: Vec::new(),
                         site: n.span.clone(),
@@ -866,6 +881,7 @@ fn cage_rows(inst: &Instance, s: &Solid, i: usize, field: &str, items: &[Node], 
             value,
             min: 0.0,
             max: 0.0,
+            limits: [None, None],
             step: if face { 1.0 } else { 0.1 },
             choices: Vec::new(),
             site: n.span.clone(),
@@ -977,6 +993,7 @@ fn settings_params(inst: &Instance) -> Vec<(Param, Vec<usize>)> {
                     value,
                     min,
                     max,
+                    limits: declared(min, max),
                     step,
                     choices,
                     site,
@@ -1105,6 +1122,7 @@ fn pattern_params(inst: &Instance) -> Vec<(Param, Vec<usize>)> {
             value,
             min: def.map_or(0.0, |d| if kind.is_length() { shown(kind, d.min) } else { d.min }),
             max: def.map_or(0.0, |d| if kind.is_length() { shown(kind, d.max) } else { d.max }),
+            limits: def.map_or([None, None], |d| if kind.is_length() { declared(shown(kind, d.min), shown(kind, d.max)) } else { declared(d.min, d.max) }),
             step: def.map_or(0.0, |d| if kind.is_length() { shown(kind, d.step) } else { d.step }),
             choices,
             site,
@@ -1646,7 +1664,10 @@ fn param_text(p: &Param) -> String {
         PValue::Point(c) => list(c.iter().map(|x| format!("{}{}", num(*x), p.unit)).collect()),
         PValue::Profile(_) => "nil".into(),
     };
-    let range = if p.kind.is_numeric() && p.value.num().is_some() { format!(" min: {}{u} max: {}{u}", num(p.min), num(p.max), u = p.unit) } else { String::new() };
+    // the declared limits only: a drag's reach is no limit on a set value
+    let range = if p.kind.is_numeric() && p.value.num().is_some() {
+        p.limits.iter().zip(["min", "max"]).filter_map(|(l, n)| l.map(|x| format!(" {n}: {}{}", num(x), p.unit))).collect()
+    } else { String::new() };
     format!(
         "{{key: {} label: {} group: {} kind: @{} value: {v}{range}{}{}}}",
         q(&p.key),

@@ -627,7 +627,7 @@ script_mod! {
                 transform := PropSection{
                     header +: {hdr +: {icon +: {visible: true draw_icon +: {svg: crate_resource("self://resources/icons/move.svg")}} title +: {text: "Position"}}}
                     body +: {
-                        PropRow{
+                        anchor_row := PropRow{
                             label +: {text: "Anchor"}
                             value +: {anchor := PropDropDown{width: Fill labels: ["Origin" "Centre" "Corner"] a11y: {label: "Position anchor"}}}
                         }
@@ -2125,7 +2125,7 @@ impl Widget for FabPartPanel {
                 v.widget(cx, ids!(body.params_row)).set_visible(cx, !state.ui.on_screen(crate::ui::editors::Editor::Parameters));
                 v.button(cx, ids!(body.transform.buttons.make_printable)).set_visible(cx, p.imported_mesh);
                 let can_dup = !state.slice_blocks_edits();
-                for id in [ids!(body.transform.xy), ids!(body.transform.rs), ids!(body.transform.anchor)] {
+                for id in [ids!(body.transform.xy), ids!(body.transform.rs), ids!(body.transform.anchor_row)] {
                     v.widget(cx, id).set_visible(cx, can_dup);
                 }
                 v.button(cx, ids!(body.transform.buttons.drop)).set_enabled(cx, can_dup);

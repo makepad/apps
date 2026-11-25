@@ -49,8 +49,9 @@ pub enum CanvasInput<K> {
     DragEnd { key: K, at: [f64; 2] },
     /// Escape during an item drag: the view restores the committed state.
     DragCancel { key: K },
-    /// A marquee over empty canvas, its world box; `done` on release.
-    Marquee { rect: [f64; 4], done: bool, shift: bool },
+    /// A marquee's world box, with `done` on release. Left to right takes parts wholly inside.
+    /// `crossing` is true left of the press and takes parts the band touches. O(1) to emit either.
+    Marquee { rect: [f64; 4], done: bool, shift: bool, crossing: bool },
     /// A key, with the item under the pointer it acts on.
     Key { code: KeyCode, modifiers: KeyModifiers, under: Option<K> },
     /// Escape with no drag running: one step out (leave the reveal, then clear the selection).
@@ -490,7 +491,10 @@ impl<K: Clone + PartialEq + Hash + std::fmt::Debug> CanvasPane<K> {
                 if press.dragging {
                     match press.drags() {
                         Some(key) => out.push(CanvasInput::DragMove { key: key.clone(), at: cam.to_world(e.abs) }),
-                        None => out.push(CanvasInput::Marquee { rect: cam.rect_to_world(Rect { pos: press.start, size: e.abs - press.start }), done: false, shift: press.shift }),
+                        None => out.push(CanvasInput::Marquee {
+                            rect: cam.rect_to_world(Rect { pos: press.start, size: e.abs - press.start }),
+                            done: false, shift: press.shift, crossing: e.abs.x < press.start.x,
+                        }),
                     }
                 }
             }
@@ -503,7 +507,10 @@ impl<K: Clone + PartialEq + Hash + std::fmt::Debug> CanvasPane<K> {
                 } else if press.dragging {
                     match press.drags() {
                         Some(key) => out.push(CanvasInput::DragEnd { key: key.clone(), at: self.cam.to_world(e.abs) }),
-                        None => out.push(CanvasInput::Marquee { rect: self.cam.rect_to_world(Rect { pos: press.start, size: e.abs - press.start }), done: true, shift: press.shift }),
+                        None => out.push(CanvasInput::Marquee {
+                            rect: self.cam.rect_to_world(Rect { pos: press.start, size: e.abs - press.start }),
+                            done: true, shift: press.shift, crossing: e.abs.x < press.start.x,
+                        }),
                     }
                 } else {
                     out.push(CanvasInput::Click { key: press.key, at: self.cam.to_world(e.abs), clicks: press.clicks, shift: press.shift });

@@ -74,7 +74,7 @@ enum Marquee {
     #[default]
     Idle,
     Pressed,
-    Drawing { band: [f64; 4], before: Vec<(u32, String)>, states: Option<crate::ItemStates> },
+    Drawing { band: [f64; 4], crossing: bool, before: Vec<(u32, String)>, states: Option<crate::ItemStates> },
 }
 
 impl Marquee {
@@ -172,12 +172,15 @@ script_mod! {
             text_style: theme.font_regular{font_size: 11.0}
         }
         draw_marquee +: {
+            dash: uniform(0.0)
             pixel: fn() {
                 let px = 1.0 / self.draw_pass.dpi_factor
-                let sdf = Sdf2d.viewport_px(self.pos * self.rect_size, self.draw_pass.dpi_factor)
+                let p = self.pos * self.rect_size
+                let sdf = Sdf2d.viewport_px(p, self.draw_pass.dpi_factor)
                 sdf.rect(px * 0.5, px * 0.5, max(0.0, self.rect_size.x - px), max(0.0, self.rect_size.y - px))
                 sdf.fill_keep(vec4(self.color.rgb, 0.08))
-                sdf.stroke(self.color, px * 0.5)
+                let dash = if self.dash > 0.5 {step(2.5, mod(p.x + p.y, 7.0))} else {1.0}
+                sdf.stroke(vec4(self.color.rgb, self.color.a * dash), px * 0.5)
                 return sdf.result
             }
         }
@@ -2414,17 +2417,19 @@ impl ExplorerView {
         ByPath::new(&unit.circuit).find(picked.comp.ix(), self.drawn_path(picked)?).map(|n| n as u32)
     }
 
-    /// The held band shows the visible bodies wholly inside it. Each move and the release scan
-    /// the sheet and reveal's parts for visible bodies, plus the starting selection with Shift.
+    /// Left to right shows the bodies wholly inside the window. Right to left shows the bodies
+    /// overlapping the crossing band. For either direction each move and the release scan the
+    /// sheet and reveal's parts for visible bodies, plus the starting selection with Shift.
     /// `ByPath` builds an O(circuit parts) index only on the first index/path mismatch in that scan.
     /// Only a release whose selection differs from the press publishes it to the other views.
-    fn marquee(&mut self, cx: &mut Cx, rect: [f64; 4], done: bool, shift: bool) {
+    fn marquee(&mut self, cx: &mut Cx, rect: [f64; 4], done: bool, shift: bool, crossing: bool) {
         if matches!(self.marquee, Marquee::Pressed) {
             self.clear_note();
-            self.marquee = Marquee::Drawing { band: rect, before: self.selected.clone(), states: None };
+            self.marquee = Marquee::Drawing { band: rect, crossing, before: self.selected.clone(), states: None };
         }
-        let Marquee::Drawing { band, before, .. } = &mut self.marquee else { return };
+        let Marquee::Drawing { band, crossing: shown_crossing, before, .. } = &mut self.marquee else { return };
         *band = rect;
+        *shown_crossing = crossing;
         let unit = self.design.as_ref().and_then(|d| d.units.get(self.unit));
         let Some(unit) = unit.filter(|_| !self.dirty) else {
             if done { self.end_marquee(cx); }
@@ -2438,7 +2443,8 @@ impl ExplorerView {
         let mut paths = ByPath::new(&unit.circuit);
         for item in items.nodes(cam) {
             let Sel::Comp(picked) = item.sel else { continue };
-            if !item.rect.is_inside_of(band) { continue; }
+            let taken = if crossing { item.rect.intersects(band) } else { item.rect.is_inside_of(band) };
+            if !taken { continue; }
             let Some(path) = self.drawn_path(picked) else { continue };
             let Some(n) = paths.find(picked.comp.ix(), path) else { continue };
             if seen.insert(n as u32) { selected.push((n as u32, path.to_owned())); }
@@ -3082,7 +3088,8 @@ impl ExplorerView {
                     None => self.drag.release_pinned(now),
                 }
             }
-            CanvasInput::Marquee { rect, done, shift } if !matches!(self.marquee, Marquee::Idle) => self.marquee(cx, rect, done, shift),
+            CanvasInput::Marquee { rect, done, shift, crossing } if !matches!(self.marquee, Marquee::Idle) =>
+                self.marquee(cx, rect, done, shift, crossing),
             CanvasInput::DragStart { key, from, at } => {
                 if self.holding() {
                     if let Some(gesture) = &mut self.gesture { gesture.defer(from); }
@@ -4097,9 +4104,10 @@ impl Widget for ExplorerView {
         };
         pin_uniforms.with(tokens, |u| self.drag_pins.draw(cx, &mut self.draw_pin.draw_vars, u, &live));
         self.draw_flag_labels(cx, rect);
-        if let Marquee::Drawing { band, .. } = self.marquee {
+        if let Marquee::Drawing { band, crossing, .. } = self.marquee {
             let [r, g, b, a] = tokens.selection;
             self.draw_marquee.color = vec4(r, g, b, a);
+            self.draw_marquee.draw_vars.set_uniform(cx, id!(dash), &[if crossing { 1.0 } else { 0.0 }]);
             let mut band = self.pane.cam.rect_to_screen(band);
             let px = 1.0 / self.pane.cam.dpi;
             band.size.x = band.size.x.max(px);

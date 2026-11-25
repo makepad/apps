@@ -25,6 +25,16 @@ installed on request. The app is `makepad-app-synth`; its data lives in the Make
 `local/synth`. Third-party work it uses is credited in
 [`synth/CREDITS.md`](synth/CREDITS.md).
 
+## Story
+
+Makepad Story (`story/`) is the video and deck editor. CUT edits a film made of Splash documents
+(plates, motion graphics, voice and music) on a timeline and renders it in locked time to MP4 or a
+web page; DECK presents slides of live documents and running apps. An AI panel works on the open
+document beside you. The app is `makepad-story` (`story/app`); `story/apps/player` and
+`story/apps/doc-player` play a finished film or document natively and in the browser, and
+`tools/wasm-export` builds the web page. The example deck is `stage/content/motion-deck`.
+Third-party work Story uses is credited in [`story/app/CREDITS.md`](story/app/CREDITS.md).
+
 ## Shared crates
 
 `engine/` and `libs/` hold crates that Fab shares with other Makepad apps: the HDRI and
@@ -34,8 +44,7 @@ kit (`libs/explore_kit`) and the studio registry (`libs/studio_api`).
 
 ## Story's engine
 
-Makepad Story, the video and deck editor, is moving here, starting with the engine it shares with
-Stage and Makepad Work:
+The engine Story shares with Stage and Makepad Work:
 
 - **Motion** (`engine/motion`): motion graphics as Splash documents drawn on the GPU (kinetic type,
   shapes and SVG draw-ons, shader backgrounds, charts, UI mockups, voice- and beat-synced animation),

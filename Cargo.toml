@@ -177,3 +177,39 @@ makepad-wasm-export   = { path = "tools/wasm-export" }
 # The web export's trace host (tools/wasm-export/trace): an app's web build on Relax against a
 # virtual browser, its coverage, merge and the replay-B gate.
 makepad-web-trace     = { path = "tools/wasm-export/trace" }
+
+# Makepad Story, moved from the private repository with its players, libraries and tools (REPOMOVE).
+# Makepad Story: CUT and DECK.
+makepad-story         = { path = "story/app" }
+# The player: a finished film played natively and in the browser.
+makepad-story-player  = { path = "story/apps/player" }
+# One Stage document (a cut, a deck, a Motion document) played full-window by
+# Stage's engines, with a deterministic mode a tracer drives.
+makepad-story-doc-player = { path = "story/apps/doc-player" }
+# The AI control API tools every product window has.
+makepad-product-tools = { path = "libs/product_tools" }
+makepad-story-cut     = { path = "story/libs/cut" }
+# Decks: slides of looping cuts with transitions, live apps and demo steps (DECK).
+makepad-story-deck    = { path = "story/libs/deck" }
+# Voiceovers, word timings, transcripts and subtitle sidecars (CUTS.md §8).
+makepad-story-edit-voice = { path = "story/libs/edit_voice" }
+# The EDIT page's Generate agent: tools, loop, transcript and authoring guide (CUTS.md §10.2).
+makepad-story-video-agent = { path = "story/libs/video_agent" }
+# Audio as animation data: beats, onsets, energy, bands, sections; voice pitch, pauses, word emphasis (CUTS.md §10.3).
+makepad-story-audio-features = { path = "story/libs/audio_features" }
+# The edit renderer: locked-time frames, MP4 and the EDIT preview.
+makepad-story-edit-render = { path = "story/libs/edit_render" }
+# The agent loop CLI and library: inspect, frame, strip, onion, timeline,
+# audio analyze, draft renders (CUTS.md §10.2).
+makepad-story-edit-tools = { path = "story/libs/edit_tools" }
+# App runs: the AppRun script executor, focus track and publisher (CUTS.md §6).
+makepad-story-app-run = { path = "story/libs/app_run" }
+makepad-story-production = { path = "story/libs/production" }
+# The evaluation harness for AI-generated videos (`makepad-video-eval`).
+makepad-story-video-eval = { path = "story/libs/video_eval" }
+# The film bundle the browser player loads (`makepad-story-player-bundle`).
+makepad-story-player-bundle = { path = "story/tools/player_bundle" }
+# Web export: an edit compiled into one self-contained film.wasm (Share ->
+# Web export, `makepad-film-build`), and the pack its wasm carries.
+makepad-story-film-pack = { path = "story/libs/film_pack" }
+makepad-story-web-export = { path = "story/libs/web_export" }

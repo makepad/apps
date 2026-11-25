@@ -2,7 +2,7 @@
 //! a job's own slice, cut at the layer the printer reports (`layer_num` / `total_layer_num`) with
 //! that layer lit, what is still to print dimmed, and the nozzle placed along it by Fab's time model.
 //!
-//! - The printer's job is found among the committed ones by its name and layer count, never in the
+//! - The printer's job is found among its committed jobs by name and layer count, never in the
 //!   plate's slice. Without a copy, Monitor says what the printer runs and shows what it reports
 //!   (name, layer N / M, progress, time left). After a restart the same search finds the running
 //!   job again, and its slice is made from its package on a worker.
@@ -124,6 +124,12 @@ pub struct Follow {
     pub closed: bool,
     /// The printer's running job (None: idle, finished or no printer).
     pub job: Option<PrinterJob>,
+    /// Whose last saved job Monitor shows when the reporting printer is idle.
+    pub reporting_printer: Option<PrinterChoice>,
+    /// A report from this printer alone can settle a legacy job by absence.
+    sole_real: Option<PrinterChoice>,
+    /// The saved job identified by the printer's terminal report.
+    terminal_job: Option<String>,
     /// Where the head is by Fab's slice timing (preview seconds): what is later is still to print.
     pub live: f64,
     /// The playback that is not on screen: the other workspaces' while Monitor shows, Monitor's
@@ -137,7 +143,7 @@ pub struct Follow {
 
 impl Default for Follow {
     fn default() -> Self {
-        Follow { on: true, head_moves: false, monitor: false, jobs: Vec::new(), jobs_read: false, picked: None, confirm_start: None, unsaved: Vec::new(), closed: false, job: None, live: 0.0, hidden_play: Playback::default(), heard: None, stats: None }
+        Follow { on: true, head_moves: false, monitor: false, jobs: Vec::new(), jobs_read: false, picked: None, confirm_start: None, unsaved: Vec::new(), closed: false, job: None, reporting_printer: None, sole_real: None, terminal_job: None, live: 0.0, hidden_play: Playback::default(), heard: None, stats: None }
     }
 }
 
@@ -147,17 +153,45 @@ fn same_name(fab: &str, printer: &str, numbered: bool) -> bool {
     if numbered {
         return printer == fab_printer_link::job::plain_file_name(fab);
     }
-    let strip = |s: &str| s.trim().trim_end_matches(".gcode.3mf").trim_end_matches(".3mf").to_string();
+    fn strip(s: &str) -> &str { s.trim().trim_end_matches(".gcode.3mf").trim_end_matches(".3mf") }
     strip(fab) == strip(printer)
+}
+
+/// A saved model may already use the short name that the printer reports.
+fn legacy_model_matches(saved: &str, reported: &str) -> bool {
+    let saved = saved.trim();
+    !saved.is_empty() && (saved.eq_ignore_ascii_case(reported.trim()) || jobs::same_printer(reported, saved))
+}
+
+/// Before destinations were saved, all three reported facts are needed to identify a copy.
+fn matches_legacy_job(meta: &jobs::JobMeta, p: &fab_printer_link::Snapshot) -> bool {
+    let s = &p.state;
+    s.total_layers.is_some_and(|layers| layers > 0 && layers == meta.layers)
+        && s.job_name.as_deref().is_some_and(|name| !name.trim().is_empty() && same_name(&meta.name, name, s.numbered_heads))
+        && legacy_model_matches(&meta.printer_model, &p.model)
 }
 
 /// Fab's copy of a job the printer reports: the one it sent, by name and layer count, or an ended
 /// one of the same name and count printed again. A printer that doesn't say what it prints runs
 /// what Fab has just sent it. Queued jobs aren't on the printer, whatever their name.
-fn job_of_report(f: &Follow, name: Option<&str>, total: Option<u32>, numbered: bool) -> Option<usize> {
-    let fits = |j: &CommittedJob| total.filter(|t| *t > 0).is_none_or(|t| t == j.meta.layers) && name.is_none_or(|n| same_name(&j.meta.name, n, numbered));
-    f.jobs.iter().position(|j| j.state == JobState::Sent && fits(j))
-        .or_else(|| f.jobs.iter().position(|j| name.is_some() && j.state.ended() && fits(j)))
+fn job_of_report(f: &Follow, printer: &PrinterChoice, p: &fab_printer_link::Snapshot) -> Option<usize> {
+    let s = &p.state;
+    let fits = |j: &CommittedJob| s.total_layers.filter(|t| *t > 0).is_none_or(|t| t == j.meta.layers)
+        && s.job_name.as_deref().is_none_or(|n| same_name(&j.meta.name, n, s.numbered_heads));
+    let find = |sent: bool| {
+        let mut legacy = None;
+        for (i, j) in f.jobs.iter().enumerate() {
+            let eligible = if sent { j.state == JobState::Sent } else { j.state.ended() };
+            if !eligible || !j.meta.for_printer(printer) { continue; }
+            if j.meta.printer.is_some() {
+                if fits(j) { return Some(i); }
+            } else if legacy.is_none() && matches_legacy_job(&j.meta, p) {
+                legacy = Some(i);
+            }
+        }
+        legacy
+    };
+    find(true).or_else(|| s.job_name.as_ref().and_then(|_| find(false)))
 }
 
 impl Follow {
@@ -178,7 +212,8 @@ impl Follow {
         match &self.job {
             Some(job) => job.id.as_deref().and_then(|id| self.job_of(id)),
             None if self.closed => None,
-            None => self.jobs.iter().find(|j| j.state != JobState::Queued),
+            None => self.terminal_job.as_deref().and_then(|id| self.job_of(id)).or_else(|| self.jobs.iter().find(|j| j.state != JobState::Queued
+                && self.reporting_printer.as_ref().is_none_or(|printer| j.meta.printer.is_some() && j.meta.for_printer(printer)))),
         }
     }
 
@@ -196,6 +231,15 @@ impl Follow {
 }
 
 impl PrintState {
+    /// Refresh the config choices and the sole-printer exception when the config list arrives.
+    pub fn set_configured_printers(&mut self, names: &[String]) {
+        self.links.choices = names.iter().map(|n| (PrinterChoice::Real(n.clone()), n.clone())).collect();
+        self.follow.sole_real = match names {
+            [name] => Some(PrinterChoice::Real(name.clone())),
+            _ => None,
+        };
+    }
+
     /// The printer has a job, or one is on its way to it: a new one waits in the queue.
     pub fn printer_busy(&self) -> bool {
         self.printer.as_ref().is_some_and(|p| p.state.busy() || p.job.as_ref().is_some_and(|j| j.stage.active()))
@@ -281,7 +325,7 @@ pub fn layer_line(state: &PrintState, new: &fab_printer_link::Snapshot, now: f64
     if state.printer.as_ref().is_some_and(|old| old.state.layer == Some(layer)) {
         return None;
     }
-    let copy = job_of_report(&state.follow, s.job_name.as_deref(), s.total_layers, s.numbered_heads).map(|i| &state.follow.jobs[i]);
+    let copy = job_of_report(&state.follow, &state.links.picked, new).map(|i| &state.follow.jobs[i]);
     let total = s.total_layers.map_or("?".to_string(), |t| t.to_string());
     let elapsed = copy.filter(|j| !j.state.ended()).map_or("no Start print here".to_string(), |j| format!("{:.1} s since Start print", now - j.sent_at));
     let planned = copy.and_then(|j| j.preview.as_ref()).map_or("no slice".to_string(), |pv| format!("planned start {:.1} s", timeline::layer_span(pv, (layer - 1).min(pv.max_layer())).0));
@@ -293,12 +337,16 @@ pub fn layer_line(state: &PrintState, new: &fab_printer_link::Snapshot, now: f64
 /// How the jobs on the printer ended, from this report: the link's tracker for what it sent in
 /// this run of the app (a tracker from before the send says nothing about it), the printer's
 /// state for what a restart found.
-fn end_jobs(state: &mut PrintState, now: f64) {
-    let Some(p) = state.printer.clone() else { return };
-    if let Some(tracked) = p.job.as_ref().filter(|t| !t.stage.active()) {
+fn end_jobs(state: &mut PrintState, p: &fab_printer_link::Snapshot, matched: Option<usize>, now: f64) -> Option<usize> {
+    let printer = &state.links.picked;
+    let tracker = p.job.as_ref().filter(|t| p.job_sends != 0 && !t.stage.active());
+    let mut terminal_job = None;
+    if let Some(tracked) = tracker {
         // The link's tracker carries Fab's own name for the job, in every family.
-        let of_it = |j: &CommittedJob| j.state == JobState::Sent && !j.restored && p.job_sends >= j.link_send && same_name(&j.meta.name, &tracked.name, false);
-        if let Some(i) = state.follow.jobs.iter().position(of_it) {
+        terminal_job = state.follow.jobs.iter().position(|j| j.link_send == p.job_sends
+            && j.meta.for_printer(printer) && same_name(&j.meta.name, &tracked.name, false)
+            && (j.meta.printer.is_some() || matches_legacy_job(&j.meta, p)));
+        if let Some(i) = terminal_job.filter(|&i| state.follow.jobs[i].state == JobState::Sent) {
             let ended = match &tracked.stage {
                 JobStage::Finished => JobState::Finished,
                 JobStage::Failed(why) => JobState::Failed(why.clone()),
@@ -308,21 +356,31 @@ fn end_jobs(state: &mut PrintState, now: f64) {
         }
     }
     let s = &p.state;
-    let Some(gcode) = s.gcode_state.as_deref() else { return };
-    let running = job_of_report(&state.follow, s.job_name.as_deref(), s.total_layers, s.numbered_heads).filter(|_| s.busy());
+    let Some(gcode) = s.gcode_state.as_deref() else { return terminal_job };
+    let terminal = matches!(gcode, "FINISH" | "FAILED") && s.job_name.is_some();
+    let tracked_report = tracker.filter(|t| terminal && s.job_name.as_deref().is_some_and(|n| same_name(&t.name, n, s.numbered_heads)));
+    let running = matched.filter(|_| s.busy());
     for i in 0..state.follow.jobs.len() {
         let job = &state.follow.jobs[i];
-        if job.state != JobState::Sent || !job.restored || running == Some(i) {
+        if job.state != JobState::Sent || !job.restored || running == Some(i) || !job.meta.for_printer(printer) {
             continue;
         }
-        let same = s.job_name.as_deref().is_some_and(|n| same_name(&job.meta.name, n, s.numbered_heads));
-        let ended = match gcode {
-            "FINISH" if same => JobState::Finished,
-            "FAILED" if same => JobState::Failed("the printer reports the print failed or was stopped".into()),
-            _ => JobState::EndedUnseen,
+        // A terminal tracker from this link can identify a newer send of the very same file.
+        if tracked_report.is_some_and(|t| same_name(&job.meta.name, &t.name, false)) {
+            continue;
+        }
+        let ended = if terminal && matched == Some(i) {
+            if gcode == "FINISH" { JobState::Finished } else { JobState::Failed("the printer reports the print failed or was stopped".into()) }
+        } else {
+            if job.meta.printer.is_none() && (state.follow.sole_real.as_ref() != Some(printer)
+                || !legacy_model_matches(&job.meta.printer_model, &p.model)) {
+                continue;
+            }
+            JobState::EndedUnseen
         };
         end_job(&mut state.follow, i, ended, now);
     }
+    terminal_job.or_else(|| matched.filter(|&i| terminal && state.follow.jobs[i].state.ended()))
 }
 
 fn end_job(f: &mut Follow, i: usize, ended: JobState, now: f64) {
@@ -352,16 +410,38 @@ fn match_line(prev: Option<&PrinterJob>, f: &Follow) -> Option<String> {
     Some(match (job.id.as_deref().and_then(|id| f.job_of(id)), &job.unmatched) {
         (Some(copy), None) => format!("{on}: job {}, {}, {} layers, planned {:.0} s, head at {:.0} s of it", copy.meta.id, copy.state.label(), copy.meta.layers, copy.meta.planned, job.time),
         (_, why) => {
-            let named: Vec<String> = f.jobs.iter().filter(|j| job.name.as_deref().is_some_and(|n| same_name(&j.meta.name, n, false) || same_name(&j.meta.name, n, true))).map(|j| format!("{} layers {}", j.meta.layers, j.state.label())).collect();
+            let named: Vec<String> = f.jobs.iter().filter(|j| {
+                (j.meta.printer.is_some() || job.id.as_ref() == Some(&j.meta.id))
+                    && f.reporting_printer.as_ref().is_some_and(|printer| j.meta.for_printer(printer))
+                    && job.name.as_deref().is_some_and(|n| same_name(&j.meta.name, n, false) || same_name(&j.meta.name, n, true))
+            }).map(|j| format!("{} layers {}", j.meta.layers, j.state.label())).collect();
             format!("{on}: no slice: {}; saved under that name: [{}]", why.as_deref().unwrap_or("-"), named.join(", "))
         }
     })
+}
+
+/// A replacement link has its own send counter and tracker, even when returning to the same printer.
+pub fn unlink_printer(state: &mut PrintState, now: f64) {
+    for job in &mut state.follow.jobs {
+        if job.meta.for_printer(&state.links.picked) {
+            job.link_send = 0;
+            if job.state == JobState::Sent { job.restored = true; }
+        }
+    }
+    if state.printer.take().is_some() {
+        state.follow.heard = None;
+        printer_changed(state, now);
+    }
 }
 
 /// A new printer snapshot: rebuild the job and re-anchor the playhead. Returns true while
 /// the followed nozzle keeps moving (the caller asks for frames).
 pub fn printer_changed(state: &mut PrintState, now: f64) -> bool {
     let held = state.monitor_holds();
+    let reporting = state.printer.as_ref().map(|_| &state.links.picked);
+    if state.follow.reporting_printer.as_ref() != reporting {
+        state.follow.reporting_printer = reporting.cloned();
+    }
     let prev = state.follow.job.take();
     if let Some(report) = state.printer.as_ref().map(|p| Arc::as_ptr(&p.state) as usize) {
         if state.follow.heard.is_none_or(|(last, _)| last != report) {
@@ -372,8 +452,14 @@ pub fn printer_changed(state: &mut PrintState, now: f64) -> bool {
         state.follow.closed = false;
     }
     // How Fab's job went, frozen for its card and its view.
-    end_jobs(state, now);
-    let printer = state.printer.clone().filter(|p| p.state.busy());
+    let printer = state.printer.clone();
+    let matched = printer.as_ref().filter(|p| p.state.busy() || matches!(p.state.gcode_state.as_deref(), Some("FINISH" | "FAILED")))
+        .and_then(|p| job_of_report(&state.follow, &state.links.picked, p));
+    let terminal = printer.as_ref().and_then(|p| end_jobs(state, p, matched, now)).map(|i| &state.follow.jobs[i].meta.id);
+    if state.follow.terminal_job.as_ref() != terminal {
+        state.follow.terminal_job = terminal.cloned();
+    }
+    let printer = printer.filter(|p| p.state.busy());
     let job = printer.map(|p| {
         let s = &p.state;
         let gcode = s.gcode_state.clone().unwrap_or_default();
@@ -387,7 +473,7 @@ pub fn printer_changed(state: &mut PrintState, now: f64) -> bool {
             synced_at: now,
             ..Default::default()
         };
-        let copy = job_of_report(&state.follow, job.name.as_deref(), job.total_layers, s.numbered_heads).map(|i| &state.follow.jobs[i]);
+        let copy = matched.map(|i| &state.follow.jobs[i]);
         job.id = copy.map(|c| c.meta.id.clone());
         match copy.and_then(|c| c.preview.clone()) {
             Some(pv) => {
@@ -535,13 +621,14 @@ pub(crate) mod tests {
     /// A job on the printer's way, as Start print leaves it.
     fn sent(name: &str, preview: Arc<PrintPreview>, sent_at: f64) -> CommittedJob {
         CommittedJob {
-            meta: Arc::new(super::super::jobs::JobMeta { id: format!("id-{name}-{sent_at}"), name: name.into(), layers: preview.max_layer() + 1, planned: preview.total, ..Default::default() }),
+            meta: Arc::new(super::super::jobs::JobMeta { id: format!("id-{name}-{sent_at}"), name: name.into(), printer: PrinterChoice::Real("Sim".into()).id(), layers: preview.max_layer() + 1, planned: preview.total, ..Default::default() }),
             state: JobState::Sent, preview: Some(preview), sent_at, ..Default::default()
         }
     }
 
     fn report(state: &mut PrintState, reports: &mut Reports, json: &str, now: f64) -> bool {
         let s = reports.apply(json.as_bytes()).unwrap().unwrap();
+        state.links.picked = PrinterChoice::Real("Sim".into());
         state.printer = Some(Arc::new(Snapshot { name: "Sim".into(), status: ConnectionStatus::Connected, state: Arc::new(s), ..Default::default() }));
         printer_changed(state, now)
     }

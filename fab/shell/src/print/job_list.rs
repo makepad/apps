@@ -58,6 +58,13 @@ fn fill_rows(p: &PrintState, out: &mut Vec<JobRow>) {
             job.state.label()
         };
         let mut detail = String::new();
+        if let Some(id) = &meta.printer {
+            if let Some(name) = id.strip_prefix("virtual:") {
+                let _ = write!(detail, "{name} (virtual) · ");
+            } else if let Some(name) = id.strip_prefix("printer:") {
+                let _ = write!(detail, "{name} · ");
+            }
+        }
         if job.state.ended() && job.state != JobState::EndedUnseen {
             if let Some(ended) = job.ended_at {
                 let _ = write!(detail, "Elapsed {} · ", format_time(ended - job.sent_at));

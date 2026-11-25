@@ -81,14 +81,20 @@ pub(crate) fn directory() -> Option<PathBuf> {
 
 /// Lists names only. Call on an existing startup worker; never reads credentials.
 pub fn first_config_name() -> Option<String> {
-    let mut names: Vec<_> = std::fs::read_dir(directory()?).ok()?.filter_map(Result::ok).filter_map(|entry| {
+    config_names().into_iter().next()
+}
+
+/// The names offered by the picker, sorted without opening any configuration.
+pub fn config_names() -> Vec<String> {
+    let Some(entries) = directory().and_then(|dir| std::fs::read_dir(dir).ok()) else { return Vec::new() };
+    let mut names: Vec<_> = entries.filter_map(Result::ok).filter_map(|entry| {
         let path = entry.path();
         if path.extension()?.to_str()? != "conf" { return None; }
         let name = path.file_stem()?.to_str()?;
         valid_name(name).then(|| name.to_string())
     }).collect();
     names.sort();
-    names.into_iter().next()
+    names
 }
 
 impl PrinterConfig {
@@ -136,6 +142,7 @@ impl PrinterConfig {
         let model = model.filter(|s| !s.is_empty()).ok_or("missing printer model")?;
         use makepad_fab_settings::family::{of_reported, Link, UNKNOWN_PRINTER};
         let (serial, access) = match of_reported(model).ok_or(UNKNOWN_PRINTER)?.link {
+            Link::Virtual => return Err("a virtual printer needs no configuration file"),
             Link::Mqtt => {
                 if port.is_some() || api_key.is_some() { return Err("unknown printer configuration entry"); }
                 let serial = match serial {

@@ -25,11 +25,11 @@ fn alive(pid: u32) -> bool {
     Command::new("kill").arg("-0").arg(pid.to_string()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
 }
 
-/// The app's pid from its startup line in the run's app.log.
+/// The app's stderr startup line is included in the run's combined app.log.
 fn app_pid(log: &Path, deadline: Instant) -> u32 {
     loop {
         if let Ok(text) = std::fs::read_to_string(log) {
-            if let Some(pid) = text.lines().find_map(|l| l.strip_prefix("[makepad-remote] pid=")?.split_whitespace().next()?.parse().ok()) {
+            if let Some((pid, _, _)) = text.lines().find_map(makepad_remote::parse_startup_line) {
                 return pid;
             }
         }

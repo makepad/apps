@@ -533,10 +533,23 @@ fn a_field_part_reports_its_solids_volume() {
 fn render_camera_arguments_are_checked_not_clamped() {
     let dir = std::env::temp_dir().join(format!("fab-ai-render-camera-{}", std::process::id()));
     let mut s = Session::new(Machine::dual_nozzle_350(), dir.clone());
-    s.rebuild().unwrap();
-    let h = head(&s);
-    let r = call(&mut s, "script", &[("request_id", "a"), ("expected", &h), ("source", "use mod.model.*\nuse mod.fab.*\nlet m = mod.model\nobject(m.box({size: [20mm 20mm 20mm]}))\n")]);
-    assert!(r.ok, "{}", r.text);
+    let source = format!("{PRELUDE}let bracket = m.box({{size: [2mm 2mm 2mm]}})\nobject(bracket, name: \"wall_bracket\")\nlet lid = m.box({{size: [2mm 1mm 2mm]}})\nobject(lid)\n");
+    let project = "use mod.fab.*\nscript(\"parts.cad.splash\", name: \"first\")\nscript(\"parts.cad.splash\", name: \"second\")\nplace(\"first\", object: \"wall_bracket\", name: \"second/bracket\")\n";
+    s.model = FabModel::load("Parts", project, [("parts.cad.splash".into(), source)].into()).unwrap();
+    s.rebuild().expect("the two placements of the named boxes must build");
+    for selector in ["wall_bracket", "second/bracket"] {
+        let r = call(&mut s, "render", &[("object", selector)]);
+        let Some(RenderRequest::Sheets { objects, .. }) = r.render else { panic!("render must accept '{selector}' and queue its sheet: {}", r.text) };
+        assert_eq!(objects, ["second/bracket"], "the name and the qualified id must select the same solid even when another part uses that id as its name");
+    }
+    let r = call(&mut s, "render", &[("object", "absent")]);
+    assert!(!r.ok && r.text.contains("second/bracket (wall_bracket)") && r.text.contains("first/bracket (second/bracket)"),
+        "an unknown name must list each differently named part beside its solid id: {}", r.text);
+    assert!(r.text.contains("first/lid") && r.text.contains("second/lid") && !r.text.contains(" (lid)"),
+        "a part named after its own solid must appear as its qualified id alone: {}", r.text);
+    let r = call(&mut s, "render", &[("object", "lid")]);
+    assert!(!r.ok && r.render.is_none() && r.text.contains("names several printed parts") && r.text.contains("first/lid") && r.text.contains("second/lid"),
+        "a shared name must refuse the render and identify both matching solids: {}", r.text);
     for (bad, says) in [
         (r#"{"fov":500}"#, "'fov' 500 is out of range: degrees across the view, 5 to 120"),
         (r#"{"fov":2}"#, "'fov' 2 is out of range"),

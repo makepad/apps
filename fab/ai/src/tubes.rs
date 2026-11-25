@@ -814,9 +814,9 @@ impl Session {
             },
         };
         let parts: Vec<usize> = match str_arg(args, "object") {
-            Some(object) => match ev.plate.parts.iter().position(|p| p.object == object) {
-                Some(k) => vec![k],
-                None => return Reply::err(format!("no part '{object}' on the plate")),
+            Some(object) => match crate::printed_part_index(&ev.plate.parts, object) {
+                Ok(k) => vec![k],
+                Err(e) => return Reply::err(e),
             },
             None => (0..ev.plate.parts.len()).collect(),
         };

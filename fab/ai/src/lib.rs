@@ -267,7 +267,7 @@ pub fn manifest() -> ServiceManifest {
         .with_tool(ToolDef::new(
             "lay_flat",
             "Lay a whole part flat using the UI's Lay flat move, then drop it onto the bed, in one undo step. Give exactly one of normal (the face's outward plate normal) or point (on its surface in plate mm); fab.surface and fab.pick return plate and plate_normal. Usually used to put print strength along the layers. Returns the plate with rotate in degrees about X, then Y, then Z, as fab.inspect does. dry_run previews without committing.",
-            schema(&format!(r#"{REQ_PROP},{HEAD_PROP},"object":{{"type":"string","description":"The part's instance/object id from fab.tree or fab.inspect."}},"normal":{{"type":"array","items":{{"type":"number"}},"minItems":3,"maxItems":3}},"point":{{"type":"array","items":{{"type":"number"}},"minItems":3,"maxItems":3}},"dry_run":{{"type":"boolean"}}"#), &["request_id", "expected", "object"]),
+            schema(&format!(r#"{REQ_PROP},{HEAD_PROP},"object":{{"type":"string","description":"A printed part: its solid id (instance/solid) or its name from object(.., name:)."}},"normal":{{"type":"array","items":{{"type":"number"}},"minItems":3,"maxItems":3}},"point":{{"type":"array","items":{{"type":"number"}},"minItems":3,"maxItems":3}},"dry_run":{{"type":"boolean"}}"#), &["request_id", "expected", "object"]),
             Risk::Act,
         ))
         .with_tool(ToolDef::new(
@@ -364,7 +364,7 @@ pub fn manifest() -> ServiceManifest {
         .with_tool(ToolDef::new(
             "render",
             "Render the plate as image sheets for you to look at. Without arguments: eight views (four perspective volume views, front/side/near-top/underside). 'views' picks up to 8 by name (front, back, left, right, top, bottom, iso, iso_back, iso_left, iso_right, low, underside, or \"yaw,pitch\" degrees), 'object' shows one or more printed solids only. 'focus' frames every view on a region: a box [[x y z] [x y z]] or a ball {at: [x y z] radius: r} in plate mm; a solid's name (\"doll/head\", or head) frames that solid wherever its object sits; {mark: 2} frames the person's mark; {object: \"doll/head\" at: [x y z] radius: r} or {object: .. box: [[..] [..]]} is in that solid's model frame. 'distance' (mm, 1 to 5000, camera to the middle of what it frames) and 'fov' (degrees, 5 to 120; default 42) set the camera; by default it fits what it frames. 'ortho': true draws every view in parallel projection at one scale, with a scale bar and a mm grid (the label gives a view's width in mm). 'colours': \"spools\" shows the loaded trays' colours, not the design's. The picture budget goes to the views asked: one view comes back about 1000 px square, two or four 500, eight 370; each sheet's label says its views' size. The answer's 'cameras' maps a view's pixel to a ray. Field parts are traced from their fields, so a close-up shows the true surface. 'supports': true draws the planned supports. 'test_print': a piece. Example, a head close-up: {object: \"doll/figure\" views: [\"35,-15\"] focus: {at: [150 160 95] radius: 25} fov: 30}.",
-            schema(r#""views":{"type":"array","items":{"type":"string"}},"object":{},"test_print":{"description":"A test print's name, or a list: its piece alone, cut and closed, where it is on the model. While the Slicer slices test prints, a render with none of object, volume, spot and tubes shows those pieces on the bed, 'supports' too."},"on_bed":{"type":"boolean","description":"With test_print: where the pieces print."},"with_plate":{"type":"boolean","description":"With test_print: the whole plate, the piece's surface tinted."},"volume":{"description":"A print settings volume's name, or a list: the part's surface inside it comes out tinted."},"spot":{"description":"A row of the last fab.weak_spots, or a list: the part's surface there comes out tinted."},"tubes":{"type":"boolean","description":"The last fab.tubes list drawn on the part: each tube green lying flat to red standing, its axis past its ends, a ring in the layers' plane across it, and its name and angle written on the picture."},"focus":{"description":"What every view frames: [[x y z] [x y z]] or {at: [x y z], radius: mm} in plate mm; a solid's name (\"doll/head\"); or {object: solid, at: [x y z], radius: mm} / {object: solid, box: [[..] [..]]} in that solid's model frame."},"distance":{"type":"number","description":"mm from the camera to the middle of what it frames (1 to 5000); default: what fits."},"fov":{"type":"number","description":"Field of view, degrees (5 to 120); default 42."},"ortho":{"type":"boolean","description":"Parallel projection at one scale for every view, with a scale bar and a mm grid; default false."},"colours":{"type":"string","enum":["design","spools"],"description":"design (default): the model's own colours and paint; spools: the colours of the trays its print colours map to."},"supports":{"type":"boolean"},"marks":{"type":"boolean","description":"Draw the person's marks in the views (default true while there are marks); focus {mark: N} frames mark N."}"#, &[]),
+            schema(r#""views":{"type":"array","items":{"type":"string"}},"object":{"description":"A printed part: its solid id (instance/solid) or its name from object(.., name:). Accepts a list of parts."},"test_print":{"description":"A test print's name, or a list: its piece alone, cut and closed, where it is on the model. While the Slicer slices test prints, a render with none of object, volume, spot and tubes shows those pieces on the bed, 'supports' too."},"on_bed":{"type":"boolean","description":"With test_print: where the pieces print."},"with_plate":{"type":"boolean","description":"With test_print: the whole plate, the piece's surface tinted."},"volume":{"description":"A print settings volume's name, or a list: the part's surface inside it comes out tinted."},"spot":{"description":"A row of the last fab.weak_spots, or a list: the part's surface there comes out tinted."},"tubes":{"type":"boolean","description":"The last fab.tubes list drawn on the part: each tube green lying flat to red standing, its axis past its ends, a ring in the layers' plane across it, and its name and angle written on the picture."},"focus":{"description":"What every view frames: [[x y z] [x y z]] or {at: [x y z], radius: mm} in plate mm; a solid's name (\"doll/head\"); or {object: solid, at: [x y z], radius: mm} / {object: solid, box: [[..] [..]]} in that solid's model frame."},"distance":{"type":"number","description":"mm from the camera to the middle of what it frames (1 to 5000); default: what fits."},"fov":{"type":"number","description":"Field of view, degrees (5 to 120); default 42."},"ortho":{"type":"boolean","description":"Parallel projection at one scale for every view, with a scale bar and a mm grid; default false."},"colours":{"type":"string","enum":["design","spools"],"description":"design (default): the model's own colours and paint; spools: the colours of the trays its print colours map to."},"supports":{"type":"boolean"},"marks":{"type":"boolean","description":"Draw the person's marks in the views (default true while there are marks); focus {mark: N} frames mark N."}"#, &[]),
             Risk::Read,
         ))
         .with_tool(ToolDef::new(
@@ -376,7 +376,7 @@ pub fn manifest() -> ServiceManifest {
         .with_tool(ToolDef::new(
             tubes::TUBES_TOOL,
             "A print breaks along its layers: a tube standing up is at its weakest, lying flat at its strongest. The part's tube-like limbs, named or not, read from its layers, worst to break first: name (a feature, or 'limb near [x y z]'), axis, length, thinnest_radius, angle_to_bed (0 flat, 90 standing), carries_mm3, what lying flat would gain by the filament's model (an estimate), and a capsule target fab.settings_volume takes. After fab.orient and its slice each row says angle_before too. fab.render {tubes: true} draws them.",
-            schema(r#""object":{"type":"string"},"max_thickness":{"type":"number","description":"How thick a limb can be and still be looked for, mm. Left out: 15% of the part's longest side, and on a part with no features 6% too."}"#, &[]),
+            schema(r#""object":{"type":"string","description":"A printed part: its solid id (instance/solid) or its name from object(.., name:)."},"max_thickness":{"type":"number","description":"How thick a limb can be and still be looked for, mm. Left out: 15% of the part's longest side, and on a part with no features 6% too."}"#, &[]),
             Risk::Read,
         ))
         .with_tool(ToolDef::new(
@@ -400,13 +400,13 @@ pub fn manifest() -> ServiceManifest {
         .with_tool(ToolDef::new(
             variants::TOOL,
             "Two to six versions of the model side by side from one camera, to choose between: each a batch of fab.apply edits (set(w, 30mm), field(...), ...) built as its dry_run builds it, nothing committed. Every variant is drawn from the same views ('views': up to 2, default front; variants across, views down) and camera ('focus', 'distance', 'fov', 'ortho' as fab.render takes them; it frames all the variants together, so a bigger one looks bigger). The answer has each variant's diff against the plate as it is and its ready fab.apply call: apply the one you pick. A variant whose edits do not build is told with why. 'compare': {picture, fit, ortho, fov, background, rect, islands, shadows} reads each variant against a reference picture as fab.compare does, from the first view (or the view 'fit': true searches for once, on the plate as it is), and ranks them best match first, each with its IoU and the bands that differ most. Example: {variants: [{name: \"narrow\" edits: \"set(head_r, 9mm)\"} {name: \"wide\" edits: \"set(head_r, 12mm)\"}] views: [\"front\" \"right\"] compare: {picture: \"front.png\"}}. Guide section: compare.",
-            schema(r#""variants":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"edits":{"type":"string","description":"fab.apply's Splash statements: this variant's edits of one script."},"script":{"type":"string","description":"The script the edits are of; default: the one their set() sites name, else the project's only one."}},"required":["name","edits"]},"minItems":2,"maxItems":6},"views":{"type":"array","items":{"type":"string"},"maxItems":2,"description":"fab.render view names or \"yaw,pitch\" degrees; default front."},"object":{},"focus":{"description":"As fab.render's; default: all the variants together."},"distance":{"type":"number"},"fov":{"type":"number"},"ortho":{"type":"boolean"},"compare":{"type":"object","description":"A reference picture each variant is read against, as fab.compare takes it: picture, fit, ortho, fov, background, rect, islands, shadows, holes.","properties":{"picture":{"type":"string"},"fit":{"type":"boolean"},"ortho":{"type":"boolean"},"fov":{"type":"number"},"background":{"type":"number"},"rect":{"type":"array","items":{"type":"number"}},"islands":{"type":"boolean"},"shadows":{"type":"boolean"},"holes":{"type":"boolean"}},"required":["picture"]}"#, &["variants"]),
+            schema(r#""variants":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"edits":{"type":"string","description":"fab.apply's Splash statements: this variant's edits of one script."},"script":{"type":"string","description":"The script the edits are of; default: the one their set() sites name, else the project's only one."}},"required":["name","edits"]},"minItems":2,"maxItems":6},"views":{"type":"array","items":{"type":"string"},"maxItems":2,"description":"fab.render view names or \"yaw,pitch\" degrees; default front."},"object":{"description":"A printed part: its solid id (instance/solid) or its name from object(.., name:). Accepts a list of parts. Default: the whole plate."},"focus":{"description":"As fab.render's; default: all the variants together."},"distance":{"type":"number"},"fov":{"type":"number"},"ortho":{"type":"boolean"},"compare":{"type":"object","description":"A reference picture each variant is read against, as fab.compare takes it: picture, fit, ortho, fov, background, rect, islands, shadows, holes.","properties":{"picture":{"type":"string"},"fit":{"type":"boolean"},"ortho":{"type":"boolean"},"fov":{"type":"number"},"background":{"type":"number"},"rect":{"type":"array","items":{"type":"number"}},"islands":{"type":"boolean"},"shadows":{"type":"boolean"},"holes":{"type":"boolean"}},"required":["picture"]}"#, &["variants"]),
             Risk::Read,
         ))
         .with_tool(ToolDef::new(
             compare::TOOL,
             "Compare the model with a reference picture (a drawing or photo of what you are modelling) seen as one of fab.render's views, in numbers. The picture's figure is the largest piece a flood fill from its border over the background colour and its soft shadow leaves, holes open (the notes say what was left out; check the figure picture). The model is scaled and moved onto the figure by height, vertical middle and centre of area across, then: silhouette IoU, 16 height bands (widths in the reference and the model and the model's middle less the reference's, as shares of the figure's height and in mm, most different first) and a sheet: the reference, the model shaded, and the overlay. 'rect' [x0 y0 x1 y1] in picture fractions cuts the picture first (a screenshot's card, or the head alone); 'solid' (a name or list) cuts the model to what the view shows of those solids, to match. 'align' lays the model on a band of the figure ({band: [0 0.3] solid: \"head\"}) or on points ({points: {crown: {picture: [u v] plate: [x y z]} chin: ..}}) instead of its whole height. 'points' {name: [u v]} answers each picture spot in plate mm. 'fit': true searches yaw and pitch for the picture's view (then compare at it). 'background' (0 to 441, default 40) is how far a colour may be from the background's; 'islands': true keeps every piece, 'shadows': false the shadow. 'ortho': true for a drawing; 'fov' (degrees) matches a photo's lens. Example: {picture: \"front.png\" view: \"front\" points: {eye: [0.41 0.22]}}. Guide section: compare.",
-            schema(r#""picture":{"type":"string","description":"The name of a picture the person sent in this chat (chat.pictures lists them), or a picture file's path (PNG, JPEG, WebP, GIF or BMP)."},"view":{"type":"string","description":"A fab.render view name or \"yaw,pitch\" in degrees: the view the picture is seen from."},"fit":{"type":"boolean","description":"Search for the view instead."},"object":{"description":"A printed object, or a list of them (default: the whole plate)."},"rect":{"type":"array","items":{"type":"number"},"description":"[x0 y0 x1 y1], fractions of the picture from its top left."},"points":{"type":"object","description":"{name: [u v]}, fractions of the picture from its top left."},"background":{"type":"number"},"islands":{"type":"boolean","description":"Keep every piece of the figure, not only its largest."},"solid":{"description":"A solid's name (fab.tree lists them) or a list: the model's silhouette is what the view shows of them."},"align":{"type":"object","description":"{band: [from to] solid: name(s)}: the reference figure's rows from..to of its height (from its top) against what the view shows of the solids; or {points: {name: {picture: [u v] plate: [x y z]} ...}}: two or more picture points (fractions) onto plate points (mm)."},"shadows":{"type":"boolean","description":"false: the background's soft shadow is figure (default true: it is background)."},"holes":{"type":"boolean","description":"false: background the figure encloses is figure (default true: it is seen through, background)."},"ortho":{"type":"boolean"},"fov":{"type":"number"}"#, &["picture"]),
+            schema(r#""picture":{"type":"string","description":"The name of a picture the person sent in this chat (chat.pictures lists them), or a picture file's path (PNG, JPEG, WebP, GIF or BMP)."},"view":{"type":"string","description":"A fab.render view name or \"yaw,pitch\" in degrees: the view the picture is seen from."},"fit":{"type":"boolean","description":"Search for the view instead."},"object":{"description":"A printed part: its solid id (instance/solid) or its name from object(.., name:). Accepts a list of parts. Default: the whole plate."},"rect":{"type":"array","items":{"type":"number"},"description":"[x0 y0 x1 y1], fractions of the picture from its top left."},"points":{"type":"object","description":"{name: [u v]}, fractions of the picture from its top left."},"background":{"type":"number"},"islands":{"type":"boolean","description":"Keep every piece of the figure, not only its largest."},"solid":{"description":"A solid's name (fab.tree lists them) or a list: the model's silhouette is what the view shows of them."},"align":{"type":"object","description":"{band: [from to] solid: name(s)}: the reference figure's rows from..to of its height (from its top) against what the view shows of the solids; or {points: {name: {picture: [u v] plate: [x y z]} ...}}: two or more picture points (fractions) onto plate points (mm)."},"shadows":{"type":"boolean","description":"false: the background's soft shadow is figure (default true: it is background)."},"holes":{"type":"boolean","description":"false: background the figure encloses is figure (default true: it is seen through, background)."},"ortho":{"type":"boolean"},"fov":{"type":"number"}"#, &["picture"]),
             Risk::Read,
         ))
         .with_tool(ToolDef::new(
@@ -1458,6 +1458,31 @@ fn newly_off_bed(before: Option<&Evaluated>, next: &Evaluated) -> Option<fab_mod
         file: String::new(), line: 1, col: 1, id: part.object.clone(), op: "place".into(), lost: None,
         message: format!("place would put {} off the bed, at [{x:.2} {y:.2} {z:.2}] mm: {hint}", part.name),
     })
+}
+
+/// Resolve a printed part once, before a tool uses its solid id or plate index.
+fn printed_part_index(parts: &[fab_plate::Part], object: &str) -> Result<usize, String> {
+    if let Some(index) = parts.iter().position(|p| p.object == object) {
+        return Ok(index);
+    }
+    let mut named = parts.iter().enumerate().filter(|(_, p)| !p.name.is_empty() && p.name == object);
+    if let Some((index, first)) = named.next() {
+        if let Some((_, second)) = named.next() {
+            let mut ids = vec![first.object.as_str(), second.object.as_str()];
+            ids.extend(named.map(|(_, p)| p.object.as_str()));
+            return Err(format!("'{object}' names several printed parts: {}", ids.join(", ")));
+        }
+        return Ok(index);
+    }
+    let labels: Vec<String> = parts.iter().map(|p| {
+        let solid = fab_model::program::split_id(&p.object).map_or(p.object.as_str(), |(_, solid)| solid);
+        if p.name.is_empty() || p.name == solid || p.name == p.object {
+            p.object.clone()
+        } else {
+            format!("{} ({})", p.object, p.name)
+        }
+    }).collect();
+    Err(format!("'{object}' is not on the plate (printed objects: {})", labels.join(", ")))
 }
 
 /// The plate as the AI reads it.
@@ -3457,12 +3482,17 @@ impl Session {
         if args.get("normal").is_some() == args.get("point").is_some() {
             return Reply::err("give exactly one of 'normal' or 'point'; both or neither is invalid");
         }
-        let Some(object) = str_arg(args, "object") else { return Reply::err("missing 'object': the part's instance/object id from fab.inspect") };
+        let Some(object) = str_arg(args, "object") else { return Reply::err("missing 'object': the part's solid id or printed name from fab.inspect") };
         let Some(ev) = self.last.clone() else { return Reply::err("the plate is not built yet") };
-        if !ev.plate.placed_parts().any(|p| p.object == object) {
-            let names = ev.plate.placed_parts().map(|p| p.object.as_str()).collect::<Vec<_>>().join(", ");
-            return Reply::err(format!("unknown part '{object}'; the available parts are: {names}. Use an instance/object id from fab.inspect"));
-        }
+        // Lay flat also accepts the qualified id of a placement excluded from printing.
+        let object = if ev.plate.excluded.iter().any(|p| p.part.object == object) {
+            object
+        } else {
+            match printed_part_index(&ev.plate.parts, object) {
+                Ok(i) => &ev.plate.parts[i].object,
+                Err(e) => return Reply::err(e),
+            }
+        };
         let normal = match args.get("normal") {
             Some(value) => match point_arg::<3>(value) {
                 Ok(n) => n,
@@ -4013,9 +4043,9 @@ impl Session {
                 }
             }
             "render" => {
-                if self.last.as_ref().map_or(true, |e| e.plate.parts.is_empty()) {
+                let Some(ev) = self.last.clone().filter(|e| !e.plate.parts.is_empty()) else {
                     return Reply::err("nothing on the plate to render yet");
-                }
+                };
                 let list = |k: &str| -> Vec<String> {
                     match args.get(k) {
                         Some(Value::Str(s)) => vec![s.clone()],
@@ -4033,15 +4063,10 @@ impl Session {
                         return Reply::err(format!("unknown view '{v}': {} or \"yaw,pitch\" in degrees", VIEW_NAMES.join(", ")));
                     }
                 }
-                let objects = list("object");
-                if let Some(ev) = &self.last {
-                    for o in &objects {
-                        if !ev.plate.parts.iter().any(|p| &p.object == o) {
-                            let names: Vec<&str> = ev.plate.parts.iter().map(|p| p.object.as_str()).collect();
-                            return Reply::err(format!("'{o}' is not on the plate (printed objects: {})", names.join(", ")));
-                        }
-                    }
-                }
+                let objects = match compare::objects_arg(&ev, args) {
+                    Ok(objects) => objects,
+                    Err(e) => return Reply::err(e),
+                };
                 let camera = match camera_arg(args, &|name| self.locate(name), &|n| self.mark_box(n)) {
                     Ok(camera) => camera,
                     Err(e) => return Reply::err(e),
@@ -4051,7 +4076,6 @@ impl Session {
                 if !names.is_empty() || (self.test_mode && objects.is_empty() && !tubes && list("volume").is_empty() && list("spot").is_empty()) {
                     return self.render_pieces(&names, args, views, camera).unwrap_or_else(Reply::err);
                 }
-                let ev = self.last.clone().expect("the plate was checked above");
                 if tubes {
                     return match self.tubes_look(&ev, &objects, views) {
                         Ok(look) => Reply { images: Vec::new(), ok: true, text: look.answer.clone(), update: None, render: Some(RenderRequest::Look(Arc::new(look))) },

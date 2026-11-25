@@ -2093,7 +2093,8 @@ mod tests {
 
     /// Why: the board strip's Update (the person's Place) and the AI's `elec.place` with `@place`
     /// run a real place job through the tools a Fab session registers: the circuit's parts the
-    /// board does not place yet go on legal spots inside the outline, the job shows as placing
+    /// board does not place yet go on legal spots inside the outline (a part the circuit fixes to a
+    /// spot on that spot), the job shows as placing
     /// while it runs, its final commits as one undo step, the AI's answer counts what it placed,
     /// and with nothing left to place the call is refused with what to do instead.
     #[test]
@@ -2102,9 +2103,18 @@ mod tests {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let steps = Arc::new(AtomicU64::new(0));
         let logged = Arc::new(AtomicU64::new(0));
-        let taken = ["lamps[0].r", "lamps[1].r", "lamps[2].r"];
+        let taken = ["lamps[0].r", "lamps[1].r", "lamps[2].r", "btn.sw"];
         let mut design = ledctl();
+        // The button is fixed to a spot: where it stood, turned a half. Brought, it lands there
+        // instead of in the row under the board.
+        let spot = design.units[0].board.as_deref().and_then(|b| b.placed.iter().find(|p| p.path == taken[3]))
+            .map(|p| fab_elec_board::Spot { comp: p.comp, at: p.at, rot: Some(p.rot.add(fab_elec_core::Angle::HALF)) })
+            .expect("fixture setup: btn.sw is placed");
+        Arc::make_mut(&mut design.units[0].circuit).intents.push(fab_elec_circuit::Intent::Fixed {
+            t: fab_elec_circuit::Target::Comp(spot.comp), edge: None, at: Some(spot.at), rot: spot.rot,
+        });
         let board = Arc::make_mut(design.units[0].board.as_mut().expect("fixture setup: ledctl unit 0 has a board"));
+        board.spots = vec![spot];
         board.placed.retain(|p| !taken.contains(&p.path.as_str()));
         board.tracks.clear();
         board.vias.clear();
@@ -2149,6 +2159,10 @@ mod tests {
             let outside: Vec<_> = PlacementIndex::new(board, None).outside_outline().into_iter().map(|(p, _)| p.path.clone()).collect();
             taken.iter().all(|path| board.placed.iter().any(|p| p.path == *path)) && outside.is_empty()
         };
+        let on_spot = |snap: &DesignSnapshot| {
+            let board = snap.design.unit(unit).and_then(|u| u.board.as_deref()).expect("the board stays");
+            board.placed_of(spot.comp).is_some_and(|p| spot.holds(p))
+        };
 
         assert!(driver.act(ViewAction::Place { unit, parts: vec![], all: false }).is_none(), "a place is not a broadcast action");
         finish(&mut driver, &mut cx);
@@ -2158,9 +2172,10 @@ mod tests {
         });
         let snap = driver.snap().expect("the placed board is shown");
         let state = snap.job.as_ref().expect("the finished job keeps its state");
-        assert!(matches!(state.status.phase, JobPhase::Seed { .. }) && (state.status.total, state.status.routed) == (3, 3),
-            "the job shows as placing the three parts: {:?}", state.status);
-        assert!(placed_inside(snap), "the three parts are committed on legal spots inside the outline");
+        assert!(matches!(state.status.phase, JobPhase::Seed { .. }) && (state.status.total, state.status.routed) == (4, 4),
+            "the job shows as placing the four parts: {:?}", state.status);
+        assert!(placed_inside(snap), "the four parts are committed on legal spots inside the outline");
+        assert!(on_spot(snap), "the button fixed to a spot is brought onto it, turned as the spot says");
         assert!(snap.proposal.is_none(), "the finished place is committed, not previewed");
 
         driver.undo();
@@ -2175,9 +2190,10 @@ mod tests {
             answer.is_some()
         });
         let Some(Outcome::Done { notes, .. }) = answer else { panic!("the AI's place answers Done") };
-        assert!(notes.iter().any(|(key, value)| key == "placed" && value == "3") && notes.iter().any(|(key, _)| key == "wirelength_mm"),
+        assert!(notes.iter().any(|(key, value)| key == "placed" && value == "4") && notes.iter().any(|(key, _)| key == "wirelength_mm"),
             "the answer counts the parts placed and their wirelength: {notes:?}");
         assert!(placed_inside(driver.snap().expect("the AI's placement is shown")), "the AI's place lands the parts as the person's did");
+        assert!(on_spot(driver.snap().expect("the AI's placement is shown")), "the AI's place brings the button onto its spot too");
 
         let (reply, receiver) = mpsc::channel();
         driver.invoke("elec.place".into(), vec![("mode".into(), "@place".into())], false, By::Ai { turn: 1, call: 2 }, reply);

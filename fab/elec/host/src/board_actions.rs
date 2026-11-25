@@ -117,7 +117,7 @@ pub(crate) fn place(design: &Design, _: Option<&Docs>, tool: &str, args: &Args) 
 /// `elec.place` with `@place`: the job the worker runs (`fab_elec_route::place::job`). The parts it
 /// brings are the circuit's parts the board does not place yet, made as the tray's drop makes them
 /// and put in the row the tray's own layout gives under the board (`plan::place_unplaced`): where
-/// a part with no room stays. Its scope: the parts `named`; with `all`, every part on the board
+/// a part with no room stays. A part the circuit fixes to a spot is brought onto it. Its scope: the parts `named`; with `all`, every part on the board
 /// (the job's problem leaves locked ones fixed); else the parts outside the outline. The brought
 /// parts join the scope unless parts are named and they are not among them.
 /// Cost: O(parts of the unit) and one placement index of the board.
@@ -131,7 +131,7 @@ fn place_job(design: &Design, unit: &Unit, named: Vec<CompId>, all: bool) -> Res
         if !named.is_empty() && !named.contains(&comp.id) { continue }
         // A part without a footprint has nothing to place: it stays in the tray.
         let Some(DesignOp::Board { op: BoardOp::Add(Item::Placed(mut part)), .. }) =
-            placement_op(design, unit.id, comp.id, row.at, Angle::ZERO, Side::Top) else { continue };
+            placement_op(design, unit.id, comp.id, row.at, row.rot.unwrap_or(Angle::ZERO), row.side.unwrap_or(Side::Top)) else { continue };
         part.id = ItemId(board.next_item + add.len() as u32);
         add.push(part);
     }

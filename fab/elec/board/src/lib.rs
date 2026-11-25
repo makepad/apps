@@ -101,6 +101,8 @@ pub struct Board {
     /// The circuit's parts fixed to an edge mirrored (`edge_parts_of`): their courtyards may
     /// overhang the outline.
     pub edge_parts: Vec<CompId>,
+    /// The circuit's parts fixed to a spot mirrored (`spots_of`): DRC finds one standing elsewhere.
+    pub spots: Vec<Spot>,
     pub placed: Vec<Placed>,
     pub tracks: Vec<Track>,
     pub vias: Vec<Via>,
@@ -122,11 +124,12 @@ pub struct Board {
     /// Derived, kept by the op path like `index`; see `RingIndex`.
     pub rings: RingIndex,
 }
-// Additive: `edge_parts` is written only when there are some, so a board without keeps its hash.
+// Additive: `edge_parts` and `spots` are written only when there are some, so a board without
+// keeps its hash.
 impl fab_elec_core::canon::Canon for Board {
     fn canon(&self, w: &mut fab_elec_core::canon::Writer) {
         let Board {
-            unit, name, stackup, outline, nets, classes, pairs, edge_parts, placed, tracks, vias, zones, keepouts,
+            unit, name, stackup, outline, nets, classes, pairs, edge_parts, spots, placed, tracks, vias, zones, keepouts,
             holes, cutouts, graphics, texts, tunings, rules, generation: _, next_item: _, index: _, rings: _,
         } = self;
         unit.canon(w);
@@ -149,6 +152,10 @@ impl fab_elec_core::canon::Canon for Board {
         rules.canon(w);
         if !edge_parts.is_empty() {
             edge_parts.canon(w);
+        }
+        if !spots.is_empty() {
+            w.tag(1);
+            spots.canon(w);
         }
     }
 }
@@ -204,6 +211,41 @@ pub fn edge_parts_of(c: &Circuit) -> Vec<CompId> {
         }
     }
     parts.into_iter().collect()
+}
+
+/// A part its circuit fixes to a spot (`fixed(part, {at rot})`): its origin stands at `at`, turned
+/// `rot` when the intent names one.
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+pub struct Spot {
+    pub comp: CompId,
+    pub at: P,
+    pub rot: Option<Angle>,
+}
+canon_struct!(Spot { comp, at, rot });
+
+impl Spot {
+    /// The pose a part placed at this spot takes: `at`, and `rot` or else the pose's own.
+    pub fn pose(&self, rot: Angle) -> (P, Angle) {
+        (self.at, self.rot.unwrap_or(rot))
+    }
+
+    /// The part stands on its spot.
+    pub fn holds(&self, part: &Placed) -> bool {
+        part.at == self.at && self.rot.is_none_or(|rot| rot == part.rot)
+    }
+}
+
+/// The parts a circuit fixes to a spot, in intent order, a later intent for a part over an earlier
+/// one. A spot names one part: the language refuses one on a block, and a block target here gives
+/// none.
+pub fn spots_of(c: &Circuit) -> Vec<Spot> {
+    let mut spots: Vec<Spot> = Vec::new();
+    for intent in &c.intents {
+        let Intent::Fixed { t: Target::Comp(comp) | Target::Pin(comp, _), at: Some(at), rot, .. } = *intent else { continue };
+        spots.retain(|s| s.comp != comp);
+        spots.push(Spot { comp, at, rot });
+    }
+    spots
 }
 
 /// The circuit's differential pairs in intent order.
@@ -758,12 +800,13 @@ impl Board {
     pub fn new(unit: fab_elec_core::BoardId, name: &str) -> Board {
         Board { unit, name: name.into(), stackup: Stackup::standard_2_layer(), rules: Rules::standard(), ..Board::default() }
     }
-    /// Mirror the circuit's nets, classes, differential pairs and edge parts.
+    /// Mirror the circuit's nets, classes, differential pairs, edge parts and spots.
     pub fn mirror(&mut self, c: &Circuit) {
         self.nets = c.nets.iter().map(|n| BoardNet { name: n.name.clone(), class: n.class }).collect();
         self.classes = c.classes.clone();
         self.pairs = pairs_of(c);
         self.edge_parts = edge_parts_of(c);
+        self.spots = spots_of(c);
     }
     pub fn copper_count(&self) -> u8 {
         self.stackup.copper().len() as u8

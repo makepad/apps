@@ -435,10 +435,23 @@ fn check_seed(name: &str, board: &Board, circuit: &fab_elec_circuit::Circuit, pr
         Target::Comp(c) | Target::Pin(c, _) => vec![c],
         Target::Block(b) => circuit.block_comps(b),
     };
-    // Fixed to a spot (or to nothing more): the part keeps its pose. Fixed to an edge: it takes a slot there.
+    // Fixed to a spot: the part stands on it. Fixed to nothing more: it keeps its pose. Fixed to an
+    // edge: it takes a slot there.
     let fixed: Vec<_> = circuit.intents.iter().filter_map(|i| match i {
         Intent::Fixed { t, edge, at, .. } if edge.is_none() || at.is_some() => Some(comps(t)), _ => None,
     }).flatten().collect();
+    // handheld fixes its boot button where it stands. Here that part is fixed to its spot as well,
+    // starts in the board's middle turned a quarter, and the seed puts it back on its spot.
+    let spotted = (name == "handheld").then(|| {
+        let m = problem.movables.iter().find(|m| fixed.contains(&m.comp)).expect("handheld: a part fixed in place moves in a whole-board problem");
+        let mut spotted = circuit.clone();
+        spotted.intents.push(Intent::Fixed { t: Target::Comp(m.comp), edge: None, at: Some(m.start.at), rot: Some(m.start.rot) });
+        (m.comp, spotted)
+    });
+    let (spot, circuit) = match &spotted {
+        Some((comp, spotted)) => (Some(*comp), spotted),
+        None => (None, circuit),
+    };
     let slots = super::seed::edge_slots(board, circuit);
     let slotted: Vec<_> = slots.iter().map(|s| s.0).collect();
     for intent in &circuit.intents {
@@ -460,7 +473,7 @@ fn check_seed(name: &str, board: &Board, circuit: &fab_elec_circuit::Circuit, pr
     let middle = board.outline_bbox().center();
     let start: Vec<_> = problem.movables.iter().zip(&hand).map(|(m, &pose)| {
         let pose = Pose { side: side_of(m.comp).map_or(pose.side, Side::flipped), ..pose };
-        if slotted.contains(&m.comp) { Pose { at: middle, rot: pose.rot.add(Angle::QUARTER), ..pose } } else { pose }
+        if slotted.contains(&m.comp) || spot == Some(m.comp) { Pose { at: middle, rot: pose.rot.add(Angle::QUARTER), ..pose } } else { pose }
     }).collect();
     let mut poses = start.clone();
     let report = seed(board, circuit, problem, &mut poses, &SeedOpts::default());
@@ -469,6 +482,9 @@ fn check_seed(name: &str, board: &Board, circuit: &fab_elec_circuit::Circuit, pr
     for (i, m) in problem.movables.iter().enumerate() {
         let p = board.placed_item(m.item).expect("a movable is on the board");
         assert_eq!(poses[i].side, side_of(m.comp).unwrap_or(hand[i].side), "{name}: seed: {} sits on its intent's side, else its own", p.refdes);
+        if spot == Some(m.comp) {
+            assert_eq!(poses[i], hand[i], "{name}: seed: {}, fixed to a spot, is put back on it from the board's middle", p.refdes);
+        }
         if fixed.contains(&m.comp) {
             assert_eq!(poses[i], hand[i], "{name}: seed: {}, fixed by the circuit, keeps its pose", p.refdes);
         }

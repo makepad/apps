@@ -408,6 +408,8 @@ pub struct ObjectInfo {
 /// The evaluated model: the plate, its render meshes and the bed check.
 #[derive(Clone, Debug)]
 pub struct Evaluated {
+    /// The requested project gap in mm, before any object-by-object clearance.
+    pub arrange_gap: Option<f64>,
     /// One per plate part, same order: how its `place(...)` call reads.
     pub handles: Vec<PartHandles>,
     pub printability: Arc<fab_printability::Report>,
@@ -2187,14 +2189,22 @@ impl Evaluator {
             .collect()
     }
 
-    /// Evaluate a compiled project: every instance's placed objects, laid out on one plate.
-    ///
+    /// Lay out compiled scripts with the default pack. A project build uses its saved gap
+    /// through [`crate::FabModel::evaluate`].
+    pub fn evaluate(&mut self, c: &Compiled, cancelled: Option<&dyn Fn() -> bool>) -> Result<Evaluated, Failure> {
+        self.evaluate_with_gap(c, None, cancelled)
+    }
+
+    /// Evaluate with the spacing in bed mm from the project whose scripts were compiled.
     /// The job this thread works for (`makepad_jobs::current`) stops it too: a person's cancel
     /// in the status bar ends the build at its next check, and its steps report on that job.
-    pub fn evaluate(&mut self, c: &Compiled, cancelled: Option<&dyn Fn() -> bool>) -> Result<Evaluated, Failure> {
+    pub fn evaluate_with_gap(&mut self, c: &Compiled, arrange_gap: Option<f64>, cancelled: Option<&dyn Fn() -> bool>) -> Result<Evaluated, Failure> {
+        if let Some(mm) = arrange_gap {
+            crate::project::checked_arrange_gap(mm).map_err(|message| Failure::program(&makepad_model_script::lang::Diag { line: 1, col: 1, message }))?;
+        }
         let job = makepad_jobs::current();
         let asked = || cancelled.is_some_and(|c| c()) || job.as_ref().is_some_and(|j| j.is_cancelled());
-        let Some(guard) = self.memory_guard.clone() else { return self.evaluate_unguarded(c, Some(&asked)) };
+        let Some(guard) = self.memory_guard.clone() else { return self.evaluate_unguarded(c, arrange_gap, Some(&asked)) };
         let over: std::cell::RefCell<Option<String>> = Default::default();
         let last = std::cell::Cell::new(std::time::Instant::now());
         let stop = || {
@@ -2209,7 +2219,7 @@ impl Evaluator {
             *over.borrow_mut() = guard();
             over.borrow().is_some()
         };
-        self.evaluate_unguarded(c, Some(&stop)).map_err(|mut f| {
+        self.evaluate_unguarded(c, arrange_gap, Some(&stop)).map_err(|mut f| {
             if let Some(why) = over.borrow().clone() {
                 f.message = why;
             }
@@ -2219,19 +2229,19 @@ impl Evaluator {
 
     /// Keep the compiled scripts paired with the generated meshes for callers that
     /// publish both. Bare `evaluate` also resolves requests, for mesh-only callers.
-    pub(crate) fn evaluate_compiled(&mut self, c: Compiled, cancelled: Option<&dyn Fn() -> bool>) -> Result<(Compiled, Evaluated), Failure> {
-        let ev = self.evaluate(&c, cancelled)?;
+    pub(crate) fn evaluate_compiled(&mut self, c: Compiled, arrange_gap: Option<f64>, cancelled: Option<&dyn Fn() -> bool>) -> Result<(Compiled, Evaluated), Failure> {
+        let ev = self.evaluate_with_gap(&c, arrange_gap, cancelled)?;
         Ok((self.evaluated.take().unwrap_or(c), ev))
     }
 
-    fn evaluate_unguarded(&mut self, c: &Compiled, cancelled: Option<&dyn Fn() -> bool>) -> Result<Evaluated, Failure> {
+    fn evaluate_unguarded(&mut self, c: &Compiled, arrange_gap: Option<f64>, cancelled: Option<&dyn Fn() -> bool>) -> Result<Evaluated, Failure> {
         let started = std::time::Instant::now();
         self.evaluations += 1;
         self.evaluated = None;
         self.graph.begin();
         self.generated.begin();
         if c.instances.iter().all(|i| i.script.program.gen_requests.is_empty()) {
-            let ev = self.evaluate_meshes(c, cancelled)?;
+            let ev = self.evaluate_meshes(c, arrange_gap, cancelled)?;
             self.complete = true;
             return Ok(ev);
         }
@@ -2248,12 +2258,12 @@ impl Evaluator {
         // result yet, keep a first-pass image ready if resolution fails or is cancelled.
         // Some operations cannot mesh an empty operand; that does not prevent the
         // completed program from building once its generators have answered.
-        let fallback = if pending && !self.complete { self.evaluate_meshes(c, cancelled).ok() } else { None };
+        let fallback = if pending && !self.complete { self.evaluate_meshes(c, arrange_gap, cancelled).ok() } else { None };
         let inspected = self.last.clone();
         let last_parts = self.last_parts.clone();
         self.graph.draft = 1.0;
         let result = self.generated.resolve(c, &mut self.graph, cancelled).and_then(|resolved| {
-            let ev = self.evaluate_meshes(&resolved, cancelled)?;
+            let ev = self.evaluate_meshes(&resolved, arrange_gap, cancelled)?;
             if cancelled.is_some_and(|stop| stop()) {
                 if let Some((script, request)) = resolved.instances.iter().find_map(|i| i.script.program.gen_requests.first().map(|r| (&i.script, r))) {
                     return Err(crate::generated::failure(script, request, "cancelled".into()));
@@ -2286,7 +2296,7 @@ impl Evaluator {
         }
     }
 
-    fn evaluate_meshes(&mut self, c: &Compiled, cancelled: Option<&dyn Fn() -> bool>) -> Result<Evaluated, Failure> {
+    fn evaluate_meshes(&mut self, c: &Compiled, arrange_gap: Option<f64>, cancelled: Option<&dyn Fn() -> bool>) -> Result<Evaluated, Failure> {
         let started = std::time::Instant::now();
         let mut objects: Vec<ObjectInfo> = Vec::new();
         let mut parts: Vec<Part> = Vec::new();
@@ -2632,6 +2642,11 @@ impl Evaluator {
             })
             .collect();
         let by_object = c.settings.iter().rev().find(|(k, _)| k == "print_sequence").is_some_and(|(_, v)| v == "by object");
+        let requested = arrange_gap.unwrap_or(DEFAULT_ARRANGE_GAP);
+        let gap = shelf_gap(&self.machine, by_object, requested);
+        if gap > requested {
+            warnings.push(format!("Object-by-object printing raised the arrange gap from {requested} mm to {gap} mm for toolhead clearance."));
+        }
         // A grown pattern grows on its part's own shape in the model frame: a mesh part's before
         // the layout turns and moves it (exactly the model's, under TO_PRINTER), so where it
         // stands never changes the pattern.
@@ -2705,7 +2720,7 @@ impl Evaluator {
             .collect();
         // Each object stands where every nozzle its colours print with reaches.
         let nozzles = object_nozzles(&plans, &part_colors, &printed, &attached, &part_group, &colors, &mapped);
-        let (model_to_plate, frames, in_part, rest_gaps, unplaced) = layout(&self.machine, &self.rim, by_object, &mut parts, &mut render, &placements, &part_group, &nozzles, &part_fields, &part_rests, &part_solids, &attached, layer_height(&c.settings), &mut |shape, key, m| extent_of(shape, key, m));
+        let (model_to_plate, frames, in_part, rest_gaps, unplaced) = layout(&self.machine, &self.rim, by_object, gap, &mut parts, &mut render, &placements, &part_group, &nozzles, &part_fields, &part_rests, &part_solids, &attached, layer_height(&c.settings), &mut |shape, key, m| extent_of(shape, key, m));
         halt()?;
         warnings.extend(unplaced.into_iter().map(|(g, size)| no_room(&self.machine, &g, size, &nozzles[&g])));
         for ((part, steps), m) in parts.iter_mut().zip(print_steps).zip(&model_to_plate) {
@@ -2978,6 +2993,11 @@ impl Evaluator {
         content.update(&self.print_chord.to_bits().to_le_bytes());
         // What the job prints round the parts: where the layout puts them.
         content.update(format!("{:?}", self.rim).as_bytes());
+        if gap != DEFAULT_ARRANGE_GAP || by_object {
+            content.update(b"arrange");
+            content.update(&[by_object as u8]);
+            content.update(&gap.to_bits().to_le_bytes());
+        }
         let built_count = self.graph.built;
         halt()?;
         if let Some(step) = &plate_step {
@@ -3002,6 +3022,7 @@ impl Evaluator {
         self.last_parts = last_parts;
         self.last = Some(built);
         let mut ev = Evaluated {
+            arrange_gap,
             view: View { chord: self.graph.brep_chord, meshes: self.mesh_fields },
             viewed: vec![false; kept_shapes.len() + excluded_shapes.len()],
             shapes: kept_shapes.into_iter().chain(excluded_shapes).collect(),
@@ -3537,6 +3558,7 @@ fn layout(
     machine: &Machine,
     rim: &Rim,
     by_object: bool,
+    gap: f64,
     parts: &mut [Part],
     render: &mut [RenderMesh],
     placements: &BTreeMap<String, Placement>,
@@ -3555,16 +3577,16 @@ fn layout(
     let mut in_part = Vec::with_capacity(parts.len());
     // Model (x, y, z) to printer (x, -z, y), then each step below on the left.
     let mut frames = vec![TO_PRINTER; parts.len()];
-    let bounds_of = |parts: &[Part]| -> BTreeMap<&str, Bounds> {
+    let bounds_of = |parts: &[Part]| -> BTreeMap<String, Bounds> {
         let mut out: BTreeMap<&str, Bounds> = BTreeMap::new();
         for (i, (part, g)) in parts.iter().zip(group).enumerate() {
             if attached.get(i) == Some(&true) { continue; }
             let b = out.entry(g.as_str()).or_insert(Bounds::EMPTY);
             *b = b.union(&part.bounds());
         }
-        out
+        out.into_iter().map(|(k, v)| (k.to_string(), v)).collect()
     };
-    let before: BTreeMap<String, Bounds> = bounds_of(parts).into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+    let before = bounds_of(parts);
     for ((((part, rm), frame), g), field) in parts.iter_mut().zip(render.iter_mut()).zip(frames.iter_mut()).zip(group).zip(fields) {
         let Some(p) = placements.get(g) else { continue };
         if p.rotate == [0.0; 3] && p.scale == [1.0; 3] {
@@ -3612,7 +3634,7 @@ fn layout(
             }
         }
     }
-    let after: BTreeMap<String, Bounds> = bounds_of(parts).into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+    let after = bounds_of(parts);
     // Each part's lowest found solid point (printer z, as turned): its floor. What each object
     // rests on: its parts' lowest floor (the plate check tests the same). A field part's floor
     // comes with its box's proof. A part resting by a field alone (an assembly part's rest shape)
@@ -3670,7 +3692,7 @@ fn layout(
     // another).
     let mut slot: BTreeMap<&str, [f64; 2]> = BTreeMap::new();
     // Slots are sized by the objects as built (before their turns and scales), so turning or
-    // scaling one never moves another either.
+    // scaling one never moves another. The gap is the space between those slots.
     // A slot keeps what the job prints round the object (its brim and the skirt) where the
     // object's nozzles reach, and as far off the bed's edges.
     let reach = |g: &str, size: [f64; 2], height: f64| inset_on(machine.reach(nozzles.get(g).map_or(&[][..], Vec::as_slice)), machine.bed, rim.past(size, height));
@@ -3678,12 +3700,15 @@ fn layout(
         let (size, height) = ([b.max[0] - b.min[0], b.max[1] - b.min[1]], b.max[2] - b.min[2]);
         (g.as_str(), size, height, reach(g, size, height))
     }).collect();
-    let (slots, no_slot) = arrange(machine, &mut all, by_object);
+    let (slots, no_slot) = shelf_pack(machine, &mut all, by_object, gap);
     for (g, at) in slots {
         slot.insert(g, at);
     }
     // A placed object stands where it was put.
-    let unplaced: Vec<(String, [f64; 2])> = no_slot.into_iter().filter(|g| placements.get(*g).is_none_or(|p| p.at.is_none())).map(|g| (g.to_string(), [before[g].max[0] - before[g].min[0], before[g].max[1] - before[g].min[1]])).collect();
+    let unplaced = no_slot.into_iter().filter(|g| placements.get(*g).is_none_or(|p| p.at.is_none())).map(|g| {
+        let [w, d, _] = before[g].size();
+        (g.to_string(), [w, d])
+    }).collect();
     for (i, (part, rm)) in parts.iter_mut().zip(render.iter_mut()).enumerate() {
         let g = group[i].as_str();
         let xy = match (placements.get(g).and_then(|p| p.at), slot.get(g)) {
@@ -3852,9 +3877,17 @@ impl fab_plate::Held for PartHeld {
 /// allow. Returns each footprint's centre, and the objects whose region has no room for theirs
 /// (they stand where the bed alone puts them).
 pub fn arrange<'a>(machine: &Machine, items: &mut [(&'a str, [f64; 2], f64, Rect)], by_object: bool) -> (Vec<(&'a str, [f64; 2])>, Vec<&'a str>) {
-    // By object: the toolhead's clearance diameter, plus room for a brim or skirt on both
-    // sides and the spiral lift's sweep (the slice check measures between extrusion hulls).
-    let gap = if by_object { machine.clearance.max_radius + 24.0 } else { 8.0 };
+    shelf_pack(machine, items, by_object, shelf_gap(machine, by_object, DEFAULT_ARRANGE_GAP))
+}
+
+const DEFAULT_ARRANGE_GAP: f64 = 8.0;
+
+fn shelf_gap(machine: &Machine, by_object: bool, requested: f64) -> f64 {
+    // Keep the toolhead, brim or skirt, and spiral lift clear in sequential printing.
+    if by_object { requested.max(machine.clearance.max_radius + 24.0) } else { requested }
+}
+
+fn shelf_pack<'a>(machine: &Machine, items: &mut [(&'a str, [f64; 2], f64, Rect)], by_object: bool, gap: f64) -> (Vec<(&'a str, [f64; 2])>, Vec<&'a str>) {
     let bed = &machine.bed;
     let (bw, bd) = (bed.max[0] - bed.min[0], bed.max[1] - bed.min[1]);
     // Where a footprint may go as the rows are packed: its region, 5 mm inside the bed's edges.
@@ -4126,7 +4159,7 @@ mod extent_tests {
             let mut render = vec![RenderMesh::default(); parts.len()];
             let rests: Vec<_> = shapes.iter().map(|s| Some(s.clone())).collect();
             let (n, layer) = (parts.len(), 0.2);
-            layout(&machine, &Rim::default(), false, &mut parts, &mut render, &BTreeMap::new(), &vec!["stack".to_string(); n], &BTreeMap::new(), &vec![None; n], &rests, &rests.iter().map(|r| r.as_ref().map(|(s, _)| s.clone())).collect::<Vec<_>>(), &[], layer, &mut |shape, key, m| extent_of(shape, key, m));
+            layout(&machine, &Rim::default(), false, DEFAULT_ARRANGE_GAP, &mut parts, &mut render, &BTreeMap::new(), &vec!["stack".to_string(); n], &BTreeMap::new(), &vec![None; n], &rests, &rests.iter().map(|r| r.as_ref().map(|(s, _)| s.clone())).collect::<Vec<_>>(), &[], layer, &mut |shape, key, m| extent_of(shape, key, m));
             for (k, part) in parts.iter().enumerate().skip(1) {
                 assert!(machine::check_part(&machine, part).is_empty(), "no verdict before its proof");
                 part.prove_floor();
@@ -4166,7 +4199,7 @@ mod extent_tests {
             let group = vec!["assembly".to_string(); 2];
             let fields = vec![None, None];
             let rests: Vec<_> = shapes.iter().map(|s| Some((*s).clone())).collect();
-            let (_, _, _, gaps, _) = layout(&machine, &Rim::default(), false, &mut parts, &mut render, &BTreeMap::new(), &group, &BTreeMap::new(), &fields, &rests, &rests.iter().map(|r| r.as_ref().map(|(s, _)| s.clone())).collect::<Vec<_>>(), &[], 0.2, &mut |shape, key, m| extent_of(shape, key, m));
+            let (_, _, _, gaps, _) = layout(&machine, &Rim::default(), false, DEFAULT_ARRANGE_GAP, &mut parts, &mut render, &BTreeMap::new(), &group, &BTreeMap::new(), &fields, &rests, &rests.iter().map(|r| r.as_ref().map(|(s, _)| s.clone())).collect::<Vec<_>>(), &[], 0.2, &mut |shape, key, m| extent_of(shape, key, m));
             assert!(gaps.is_empty(), "a block's bottom closes: {gaps:?}");
             let (setter, other) = (rests_on, 1 - rests_on);
             assert_eq!(parts[setter].known_floor(), Some(0.0), "the lowest part is proven and rests on the bed");
@@ -4220,7 +4253,7 @@ mod extent_tests {
             }).collect();
             let mut render = vec![RenderMesh::default(); 2];
             let rests: Vec<_> = shapes.iter().map(|s| Some(s.clone())).collect();
-            let (_, _, _, gaps, _) = layout(&machine, &Rim::default(), false, &mut parts, &mut render, &BTreeMap::new(), &vec!["assembly".to_string(); 2], &BTreeMap::new(), &[None, None], &rests, &rests.iter().map(|r| r.as_ref().map(|(s, _)| s.clone())).collect::<Vec<_>>(), &[], 0.2, &mut |shape, key, m| extent_of(shape, key, m));
+            let (_, _, _, gaps, _) = layout(&machine, &Rim::default(), false, DEFAULT_ARRANGE_GAP, &mut parts, &mut render, &BTreeMap::new(), &vec!["assembly".to_string(); 2], &BTreeMap::new(), &[None, None], &rests, &rests.iter().map(|r| r.as_ref().map(|(s, _)| s.clone())).collect::<Vec<_>>(), &[], 0.2, &mut |shape, key, m| extent_of(shape, key, m));
             if sets {
                 let witness = |(shape, key): &(Arc<SdfShape>, [u8; 32])| bottom_of(shape, *key, &TO_PRINTER).unwrap();
                 let (b, block) = (witness(&shapes[0]), witness(&shapes[1]));
@@ -4575,6 +4608,7 @@ impl Evaluated {
             render.push(shown);
         }
         Evaluated {
+            arrange_gap: self.arrange_gap,
             handles: vec![PartHandles::default(); n],
             printability: Arc::new(fab_printability::Report::default()),
             content: self.content,

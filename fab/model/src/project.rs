@@ -69,6 +69,7 @@ const MAGIC: &[u8; 4] = b"FMSH";
 const FACETS_MAGIC: &[u8; 4] = b"FFCT";
 
 const ROOTS: &[RootFn] = &[
+    RootFn { name: "arrange", args: &["gap"], model: false },
     RootFn { name: "settings", args: &["values"], model: false },
     RootFn { name: "measure", args: &["points", "kind", "name"], model: false },
     RootFn { name: "test_print", args: &["name", "instance", "object", "link", "at", "size", "turn", "pose", "on", "brim"], model: false },
@@ -343,6 +344,8 @@ pub struct Project {
     pub scripts: Vec<ScriptRef>,
     /// One per emitted object the project places (objects without one are free).
     pub places: Vec<Placement>,
+    /// Requested space between shelf slots, in bed mm. None uses the default shelf pack.
+    pub arrange_gap: Option<f64>,
     /// Saved rulers in creation order; they have no evaluation or slicing effect.
     pub measures: Vec<Measure>,
     /// The test prints in creation order; they have no effect on the plate's own print.
@@ -355,7 +358,7 @@ pub struct Project {
 
 impl Default for Project {
     fn default() -> Self {
-        Self { imports: Arc::from([DEFAULT_IMPORT.to_string()]), scripts: Vec::new(), places: Vec::new(), measures: Vec::new(), test_prints: Vec::new(), settings: Vec::new(), colors: Vec::new() }
+        Self { imports: Arc::from([DEFAULT_IMPORT.to_string()]), scripts: Vec::new(), places: Vec::new(), arrange_gap: None, measures: Vec::new(), test_prints: Vec::new(), settings: Vec::new(), colors: Vec::new() }
     }
 }
 
@@ -365,6 +368,9 @@ impl std::fmt::Debug for Project {
         let mut project = f.debug_struct("Project");
         if !matches!(self.imports.as_ref(), [u] if u == DEFAULT_IMPORT) {
             project.field("imports", &self.imports);
+        }
+        if let Some(gap) = self.arrange_gap {
+            project.field("arrange_gap", &gap);
         }
         project.field("scripts", &self.scripts).field("places", &self.places).field("measures", &self.measures)
             .field("test_prints", &self.test_prints).field("settings", &self.settings).field("colors", &self.colors).finish()
@@ -465,6 +471,11 @@ pub fn parse(text: &str) -> Result<Project, Vec<Diag>> {
                     errors.push(diag(root.loc, format!("two test prints are named '{}'", t.name)));
                 } else {
                     project.test_prints.push(t);
+                }
+            }),
+            "arrange" => arrange_gap(root).map(|gap| {
+                if project.arrange_gap.replace(gap).is_some() {
+                    errors.push(diag(root.loc, "the project has two arrange statements: give the gap once"));
                 }
             }),
             "color" => color_def(root).map(|c| {
@@ -640,6 +651,15 @@ fn place_xy(root: &lang::Root, key: &str) -> Result<[f64; 2], Diag> {
     Ok([mm(x)?, mm(y)?])
 }
 
+pub(crate) fn checked_arrange_gap(mm: f64) -> Result<f64, String> {
+    if mm.is_finite() && mm >= 0.0 { Ok(mm) } else { Err("arrange: gap must be a finite, non-negative length".into()) }
+}
+
+fn arrange_gap(root: &lang::Root) -> Result<f64, Diag> {
+    let Some(V::Num(n)) = value(root, "gap") else { return Err(diag(root.loc, "arrange takes a length: arrange(gap: 5mm)")) };
+    checked_arrange_gap(n * UNIT).map_err(|e| diag(root.loc, e))
+}
+
 fn placement(root: &lang::Root) -> Result<Placement, Diag> {
     let bad = |m: String| diag(root.loc, format!("place: {m}"));
     let instance = match value(root, "instance") {
@@ -677,7 +697,10 @@ fn placement(root: &lang::Root) -> Result<Placement, Diag> {
         Some(n) if n.fract() == 0.0 && (1.0..=u32::MAX as f64).contains(&n) => n as u32,
         Some(_) => return Err(bad("'link' must be a positive integer; omit it for the original".into())),
     };
-    p.at = root.get("at").map(|_| place_xy(root, "at")).transpose()?;
+    p.at = match value(root, "at") {
+        Some(V::Id(id)) if id == "free" => None,
+        _ => root.get("at").map(|_| place_xy(root, "at")).transpose()?,
+    };
     p.rotate = match value(root, "rotate") {
         None => [0.0; 3],
         Some(V::Num(z)) => [0.0, 0.0, z.to_degrees()],
@@ -910,6 +933,7 @@ fn test_print(root: &lang::Root) -> Result<TestPrint, Diag> {
 }
 
 const EDIT_ROOTS: &[RootFn] = &[
+    RootFn { name: "arrange", args: &["gap"], model: false },
     RootFn { name: "settings", args: &["values"], model: false },
     RootFn { name: "measure", args: &["points", "kind", "name"], model: false },
     RootFn { name: "test_print", args: &["name", "instance", "object", "link", "at", "size", "turn", "pose", "on", "brim"], model: false },
@@ -982,6 +1006,7 @@ pub fn changes(text: &str) -> Result<Vec<crate::Change>, Vec<Diag>> {
                     let t = test_print(root)?;
                     out.push(Change::TestPrint { name: t.name.clone(), set: Some(t) });
                 }
+                "arrange" => out.push(Change::ArrangeGap(root.get("gap").map(|_| arrange_gap(root)).transpose()?)),
                 "color" => {
                     let c = color_def(root)?;
                     out.push(Change::Color { name: c.name.clone(), set: Some(c) });
@@ -1073,6 +1098,9 @@ pub fn write(project: &Project, unit: &dyn Fn(&str, &str) -> Unit) -> String {
     out.push('\n');
     // With selective imports the generated project calls may need their module path.
     let fab = if project.imports.iter().any(|u| u == DEFAULT_IMPORT) { "" } else { "mod.fab." };
+    if let Some(gap) = project.arrange_gap {
+        out.push_str(&format!("{fab}arrange(gap: {gap}mm)\n\n"));
+    }
     if !project.settings.is_empty() {
         out.push_str(&format!("{fab}settings({})\n\n", settings_text(&project.settings)));
     }

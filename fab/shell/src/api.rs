@@ -2021,6 +2021,8 @@ impl PlatePart {
 pub struct PlateInfo {
     /// Printed parts first (slicer indices), followed by excluded placements.
     pub parts: Vec<PlatePart>,
+    /// The project's requested shelf-pack gap in mm, before any sequential-print clearance.
+    pub arrange_gap: Option<f64>,
     pub nozzles: Vec<String>,
     /// The print colours (the project's, then implicit ones); where each prints is the
     /// printer mapping's (`PrintState::colors`).
@@ -2173,6 +2175,8 @@ pub enum PartAction {
     Drop { object: String },
     /// Spread every part over the plate.
     Arrange,
+    /// Change the spacing of the free parts, keeping explicit placements.
+    SetArrangeGap(f64),
     DuplicateLinked { object: String },
     DuplicateCopy { object: String },
     Delete { object: String },

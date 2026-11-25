@@ -262,6 +262,7 @@ pub fn edits(c: &Compiled, ev: &Evaluated, action: &PartAction) -> Result<Vec<Ch
             None => vec![Change::PlateSettings { set: Vec::new(), reset: vec![key.clone()] }],
         },
         PartAction::ClearPlateSettings => vec![Change::PlateSettings { set: Vec::new(), reset: ev.plate.settings.iter().map(|(k, _)| k.clone()).collect() }],
+        PartAction::SetArrangeGap(gap) => vec![Change::ArrangeGap(Some(*gap))],
         // Every object back to its slot in the plate's arrangement.
         PartAction::Arrange => {
             let mut out = Vec::new();
@@ -382,6 +383,7 @@ pub fn plate_info(c: Option<&Compiled>, ev: &Evaluated, revision: u64) -> PlateI
     let bed = &ev.machine.bed;
     PlateInfo {
         parts,
+        arrange_gap: ev.arrange_gap,
         settings: ev.plate.settings.clone(),
         nozzles: ev.machine.nozzles.iter().map(|z| z.name.clone()).collect(),
         colors: ev.colors.clone(),

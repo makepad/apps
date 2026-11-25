@@ -3349,6 +3349,42 @@ fn arrange_keeps_each_footprint_where_its_nozzles_reach() {
     assert_eq!((slots, unplaced), (vec![("wide", [175.0, 160.0])], vec!["wide"]));
     let why = eval::no_room(&machine, "wide", [310.0, 50.0], &[0, 1]);
     assert_eq!(why, "no room for 'wide' (310 × 50 mm) where the Left and Right nozzles both reach");
+
+    let body = src("let a = m.box({size: [12mm 2mm 12mm]})\nlet b = m.box({size: [8mm 2mm 8mm]})\nlet fixed = m.box({size: [2mm 2mm 2mm]})\nobject(a)\nobject(b)\nobject(fixed)\n");
+    let project = "use mod.fab.*\nscript(\"t.cad.splash\")\nplace(\"t\", object: \"fixed\", at: [45mm 55mm], scale: 2)\n";
+    let mut m = FabModel::load("gap", project, [(F.to_string(), body)].into()).expect("the plate with a fixed part must load");
+    let mut e = Evaluator::new(machine);
+    let check_gap = |ev: &Evaluated, want: f64| {
+        let bounds = |id: &str| ev.plate.parts.iter().find(|p| p.object == id).unwrap_or_else(|| panic!("the pack must keep {id}")).bounds();
+        let (a, b) = (bounds("t/a"), bounds("t/b"));
+        assert!((a.center()[1] - b.center()[1]).abs() < 0.01, "both free parts must fit on one row");
+        assert!((b.min[0] - a.max[0] - want).abs() < 0.01, "free footprints must have {want} mm between them: {a:?}, {b:?}");
+        let fixed = bounds("t/fixed").center();
+        assert!((fixed[0] - 45.0).abs() < 0.01 && (fixed[1] - 55.0).abs() < 0.01, "changing the pack must preserve the fixed placement: {fixed:?}");
+    };
+    check_gap(&m.evaluate(&mut e, None).expect("the default pack must build").1, 8.0);
+    let (_, mut job, ev) = apply(&mut m, &mut e, "gap", project::changes("arrange(gap: 5mm)").unwrap());
+    check_gap(&ev, 5.0);
+    assert_eq!(project::parse(&m.project_text()).unwrap().arrange_gap, Some(5.0), "the saved project must reload its gap in millimetres");
+    let floor = e.machine.clearance.max_radius + 24.0;
+    job.settings.push(("print_sequence".into(), "by object".into()));
+    let ev = e.evaluate_with_gap(&job, m.project().arrange_gap, None).expect("the sequential job must build with the project gap");
+    check_gap(&ev, floor);
+    assert!(ev.warnings.iter().any(|w| w.contains("5 mm") && w.contains(&format!("{floor} mm")) && w.contains("clearance")), "the plate must explain the raised gap: {:?}", ev.warnings);
+    assert_eq!(m.project().arrange_gap, Some(5.0), "sequential clearance must preserve the requested gap");
+    let ev = e.evaluate_with_gap(&job, Some(floor + 1.0), None).expect("the sequential job must accept a wider gap");
+    check_gap(&ev, floor + 1.0);
+    assert!(!ev.warnings.iter().any(|w| w.contains("raised the arrange gap")), "a gap above toolhead clearance must be kept without a raise note");
+    let (_, _, explicit) = apply(&mut m, &mut e, "eight", project::changes("arrange(gap: 8mm)").unwrap());
+    assert_eq!(m.project_text().matches("arrange(").count(), 1, "a second gap must replace the saved statement");
+    let (_, _, ev) = apply(&mut m, &mut e, "reset", project::changes("arrange()").unwrap());
+    check_gap(&ev, 8.0);
+    for (a, b) in explicit.plate.parts.iter().zip(&ev.plate.parts) {
+        assert_eq!(a.bounds(), b.bounds(), "an explicit 8 mm gap must give {} its default position", a.object);
+    }
+    assert!(!m.project_text().contains("arrange("), "reset must remove the project gap statement");
+    assert!(project::changes("arrange(gap: -1mm)").unwrap_err()[0].message.contains("non-negative"), "negative gaps must explain the allowed range");
+    assert_eq!(project::parse("use mod.fab.*\narrange(gap: 0.005)").unwrap().arrange_gap, Some(5.0), "unitless project lengths must be metres");
 }
 
 /// The layout keeps what the job prints round the parts (its skirt, a brim) where their nozzles

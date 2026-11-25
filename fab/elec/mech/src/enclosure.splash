@@ -422,19 +422,13 @@ fn el_light_record(board, port, name, hx, hy, band) {
 //   spec    {gap: 0.4mm  along: 1.2mm  across: 2mm  wall: 1.2mm  throughput: 0.2  source: @estimate}
 //           throughput the share of the LED's light that leaves the tip, an estimate until a
 //           printed coupon measures it
-// Gives {lid: {add cut} pipes refused keepouts}: add the blocks and cut the channels, in place,
-// for the lid; keepouts each LED's room and its share of the block, including the space a
-// refused group would need. Both follow the port's feature in the board's frame, from the
-// block's underside to the roof's. Pipes [{port ref feature pipe pipe_on entry}] each pipe as it prints (in the lid's print
-// pose, to be emitted as a later body of the lid's object, so it prints into the lid in its own
-// filament) and in place, labelled by its LED ("Light pipe D1"), with the LED's feature linked,
-// an `exit` frame on its tip (origin on the tip, Z out of it) and its optics; refused the
-// groups' reasons. A plain extrusion and a block box per channel: O(LEDs) solids, on the evaluator's worker.
-fn light_block(ports, frame, shell, spec) {
+// Gives every group's row, channels and entry height, including refused groups. The flat
+// channel and room lists follow group order; keepouts interleaves the room and block records.
+fn light_plan(ports, frame, shell, spec) {
     let line = 0.4mm
     let gap = spec.gap ?? line
-    let along = spec.along ?? 1.2mm
-    let across = spec.across ?? 2mm
+    let half_along = (spec.along ?? 1.2mm) / 2
+    let half_across = (spec.across ?? 2mm) / 2
     let wall = spec.wall ?? 1.2mm
     let lit = []
     for p in ports {
@@ -452,7 +446,7 @@ fn light_block(ports, frame, shell, spec) {
             }
             // the channel's short side along the LED's short side: u is model x, v model -z
             let on_x = u1 - u0 <= v1 - v0
-            lit.push({port: p mouth: el_at(frame, p.at) hx: if on_x { along / 2 } else { across / 2 } hz: if on_x { across / 2 } else { along / 2 }})
+            lit.push({port: p mouth: el_at(frame, p.at) hx: if on_x { half_along } else { half_across } hz: if on_x { half_across } else { half_along }})
         }
     }
     // LEDs whose blocks meet share one: merge every group the next LED's block meets.
@@ -476,9 +470,9 @@ fn light_block(ports, frame, shell, spec) {
         rest.push(merged)
         groups = rest
     }
-    let adds = []
-    let cuts = []
-    let pipes = []
+    let planned = []
+    let channels = []
+    let rooms = []
     let refused = []
     let keepouts = []
     for g in groups {
@@ -500,16 +494,19 @@ fn light_block(ports, frame, shell, spec) {
         let band = [entry - surface, shell.roof_in - surface]
         let chans = []
         for c in g {
-            let hx = if g.len() < 2 { c.hx } else if row_x { along / 2 } else { across / 2 }
-            let hz = if g.len() < 2 { c.hz } else if row_x { across / 2 } else { along / 2 }
-            chans.push({port: c.port mouth: c.mouth hx: hx hz: hz})
+            let hx = if g.len() < 2 { c.hx } else if row_x { half_along } else { half_across }
+            let hz = if g.len() < 2 { c.hz } else if row_x { half_across } else { half_along }
+            let channel = {port: c.port mouth: c.mouth hx: hx hz: hz block_hx: hx + wall block_hz: hz + wall}
+            chans.push(channel)
+            channels.push(channel)
             if entry < shell.roof_in && (frame.board ?? "") != "" {
                 // The room follows the channel as cut along this group's row. The placer moves
                 // it with the port, and the next case run cuts the channel again.
                 let room = el_light_record(frame.board, c.port, "Light pipe room ", hx + line, hz + line, band)
                 room.room = true
+                rooms.push(room)
                 keepouts.push(room)
-                keepouts.push(el_light_record(frame.board, c.port, "Light pipe block ", hx + wall, hz + wall, band))
+                keepouts.push(el_light_record(frame.board, c.port, "Light pipe block ", channel.block_hx, channel.block_hz, band))
             }
         }
         let tight = ""
@@ -528,10 +525,31 @@ fn light_block(ports, frame, shell, spec) {
         }
         if tight != "" {
             refused.push("The light pipes of " + tight + " would leave less than two 0.4mm lines of lid between them: give the LEDs more room, or narrow the channels (along).")
-            continue
         }
+        planned.push({chans: chans row_x: row_x entry: entry refused: tight != ""})
+    }
+    return {groups: planned chans: channels rooms: rooms keepouts: keepouts refused: refused}
+}
+
+// Gives {lid: {add cut} pipes refused keepouts}: add the blocks and cut the channels, in place,
+// for the lid; keepouts each LED's room and its share of the block, including the space a
+// refused group would need. Both follow the port's feature in the board's frame, from the
+// block's underside to the roof's. Pipes [{port ref feature pipe pipe_on entry}] each pipe as it prints (in the lid's print
+// pose, to be emitted as a later body of the lid's object, so it prints into the lid in its own
+// filament) and in place, labelled by its LED ("Light pipe D1"), with the LED's feature linked,
+// an `exit` frame on its tip (origin on the tip, Z out of it) and its optics; refused the
+// groups' reasons. A plain extrusion and a block box per channel: O(LEDs) solids, on the evaluator's worker.
+fn light_block(ports, frame, shell, spec) {
+    let plan = light_plan(ports, frame, shell, spec)
+    let adds = []
+    let cuts = []
+    let pipes = []
+    for g in plan.groups {
+        if g.refused { continue }
+        let chans = g.chans
+        let entry = g.entry
         let boxes = for c in chans {
-            m.box({size: [2 * (c.hx + wall), shell.roof_in - entry, 2 * (c.hz + wall)]
+            m.box({size: [2 * c.block_hx, shell.roof_in - entry, 2 * c.block_hz]
                 at: [c.mouth[0], (entry + shell.roof_in) / 2, c.mouth[2]]})
         }
         let last = boxes.pop()
@@ -559,7 +577,7 @@ fn light_block(ports, frame, shell, spec) {
             })
         }
     }
-    return {lid: {add: adds cut: cuts} pipes: pipes refused: refused keepouts: keepouts}
+    return {lid: {add: adds cut: cuts} pipes: pipes refused: plan.refused keepouts: plan.keepouts}
 }
 
 // ---- press pins
@@ -1320,6 +1338,7 @@ let el_library = {
     press_pin: press_pin
     shaft_knob: shaft_knob
     light_block: light_block
+    light_plan: light_plan
     lid_legends: lid_legends
     fixing: fixing
 }

@@ -56,7 +56,7 @@ use super::inst::{PadTemplate, StrokeTemplate, TriTemplate};
 use super::lists::{BoardTextures, BoardUniforms, StreamList};
 use super::heatkey::HeatKey;
 use super::routeline::{cut_words, left_open, pushed, selected_unrouted, still_open, unpushed_words, why_open, LeftOpen, LineButton, LineKey, RouteLine};
-use super::tools::{apply_strip, flyout_anchor, method_name, strip_presses, Armed, BoardStripAction, BoardTool, PartEdit, StripPress, StripShow, ARRANGEMENTS, METHODS, STRIP_PARTS};
+use super::tools::{apply_strip, flyout_anchor, method_name, strip_presses, Armed, BoardStripAction, BoardTool, PartEdit, StripPress, StripShow, Tidying, ARRANGEMENTS, METHODS, STRIP_PARTS};
 use crate::canvas::tools::{draw_bar, draw_strip, over_strip, ToolClicks, STRIP_INSET, STRIP_TOP};
 use super::marks::MarkOverlay;
 use crate::live::flags::ProbeFlags;
@@ -2699,6 +2699,11 @@ impl BoardPane {
                 }
             }
             StripPress::Shove => self.flip_shove(cx),
+            StripPress::Tidy => {
+                if let Some(unit) = self.st.unit {
+                    cx.action(BoardStripAction::Tidy { unit, parts: self.st.parts.ids.clone() });
+                }
+            }
             StripPress::Fill => self.pour(cx, None),
             // the host's Checks editor lists the findings
             StripPress::Check => cx.action(crate::ElecPanel::Checks),
@@ -2767,6 +2772,7 @@ impl BoardPane {
             clear_routes: !running && clearable,
             transform: self.st.parts.transform,
             arrange: self.st.parts.arrange,
+            tidy_busy: self.st.unit.zip(cx.get_global_ref::<Tidying>()).is_some_and(|(unit, busy)| busy.boards.contains(&unit)),
             shove: !self.st.walks,
         }
     }

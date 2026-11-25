@@ -2,7 +2,7 @@
 
 use crate::edit_actions::{arg, error, Args};
 use crate::Plan;
-use fab_elec_board::{BoardOp, Field, Item};
+use fab_elec_board::{Board, BoardOp, Field, Item};
 use fab_elec_core::{CompId, Diag, ItemId, P};
 use fab_elec_design::action::{FieldDef, FieldKind};
 use fab_elec_design::{DesignOp, Resolved, Unit};
@@ -66,34 +66,10 @@ fn adjust(unit: &Unit, edit: &mut Resolved, placement: PlacementEdit<'_>) -> Res
     }
     // An empty scope means the whole board to PlaceProblem.
     if moved_comps.is_empty() { return Ok(Vec::new()); }
-    let problem = PlaceProblem::new(&board, &moved_comps);
-    let mut poses: Vec<_> = problem.movables.iter().map(|m| m.start).collect();
-    let opts = LegalOpts { edge: edge_parts(&unit.circuit), ..Default::default() };
-    let report = legalise(&board, &problem, &mut poses, &opts);
-    let mut notes = Vec::new();
-    let part = |i: usize| board.placed_item(problem.movables[i].item).expect("a movable has a placement");
-    if !report.moved.is_empty() {
-        let mut rows = Vec::new();
-        for (i, distance) in report.moved {
-            let p = part(i);
-            let at = poses[i].at;
-            if let Some(old) = original.placed_item(p.id) {
-                let delta = |a: i32, b| a.checked_sub(b).ok_or_else(|| error("at", "move is outside the board coordinate range"));
-                let by = P::new(delta(at.x, old.at.x)?, delta(at.y, old.at.y)?);
-                let op = DesignOp::Board { unit: unit.id, op: BoardOp::Move { item: p.id, by } };
-                if let Some(&index) = move_ops.get(&p.id) {
-                    edit.ops[index] = op;
-                } else {
-                    // A rotation about the anchor or a flip in place did not need a Move before.
-                    edit.ops.push(op);
-                }
-            } else {
-                edit.place[0].at = at;
-            }
-            rows.push(format!("{{part: {} moved_mm: {:.3}}}", quote(&p.refdes), f64::from(distance) / 1_000_000.0));
-        }
-        notes.push(("legalised".into(), format!("[{}]", rows.join(" "))));
-        if let PlacementEdit::Group(selected) = placement {
+    let corrections = corrections(unit, &board, &moved_comps, Vec::new());
+    corrections.apply(unit, edit, &move_ops)?;
+    if let PlacementEdit::Group(selected) = placement {
+        if !corrections.moves.is_empty() {
             // The view arranged labels around the requested poses. Use the final poses instead.
             edit.ops.retain(|op| !matches!(op, DesignOp::Board { op: BoardOp::SetField { field: Field::Label(..), .. }, .. }));
             let selected: HashSet<_> = selected.iter().copied().collect();
@@ -101,9 +77,70 @@ fn adjust(unit: &Unit, edit: &mut Resolved, placement: PlacementEdit<'_>) -> Res
             edit.ops.extend(label_ops(unit.id, original, &edit.ops, &ids));
         }
     }
+    Ok(corrections.notes)
+}
+
+/// Tidy existing placements directly on the committed board. An empty scope covers the board.
+pub(crate) fn legalise_scope(unit: &Unit, scope: &[CompId], pin: Vec<CompId>) -> Result<Plan, Diag> {
+    let board = unit.board.as_deref().ok_or_else(|| error("unit", format_args!("{} has no board", unit.name)))?;
+    let corrections = corrections(unit, board, scope, pin);
+    if corrections.moves.is_empty() {
+        return Err(Diag::error("Every part already sits on a legal spot.", vec![]));
+    }
+    let mut edit = Resolved { label: "Tidy parts".into(), ..Default::default() };
+    corrections.apply(unit, &mut edit, &HashMap::new())?;
+    // label_ops visits the moved items and their neighbours.
+    edit.ops.extend(label_ops(unit.id, board, &edit.ops, &[]));
+    Ok(Plan::Noted { edit, notes: corrections.notes })
+}
+
+struct Corrections {
+    moves: Vec<(ItemId, P)>,
+    notes: Vec<(String, String)>,
+}
+
+fn corrections(unit: &Unit, board: &Board, scope: &[CompId], pin: Vec<CompId>) -> Corrections {
+    let problem = PlaceProblem::new(board, scope);
+    let mut poses: Vec<_> = problem.movables.iter().map(|m| m.start).collect();
+    let opts = LegalOpts { pin, edge: edge_parts(&unit.circuit), ..Default::default() };
+    let report = legalise(board, &problem, &mut poses, &opts);
+    let part = |i: usize| board.placed_item(problem.movables[i].item).expect("a movable has a placement");
+    let mut moves = Vec::new();
+    let mut notes = Vec::new();
+    if !report.moved.is_empty() {
+        let mut rows = Vec::new();
+        for (i, distance) in report.moved {
+            let p = part(i);
+            moves.push((p.id, poses[i].at));
+            rows.push(format!("{{part: {} moved_mm: {:.3}}}", quote(&p.refdes), f64::from(distance) / 1_000_000.0));
+        }
+        notes.push(("legalised".into(), format!("[{}]", rows.join(" "))));
+    }
     if !report.unplaced.is_empty() {
         let names: Vec<_> = report.unplaced.into_iter().map(|i| quote(&part(i).refdes)).collect();
         notes.push(("no_room".into(), format!("[{}]", names.join(" "))));
     }
-    Ok(notes)
+    Corrections { moves, notes }
+}
+
+impl Corrections {
+    /// Write moves relative to the committed board, replacing any requested move in place.
+    fn apply(&self, unit: &Unit, edit: &mut Resolved, move_ops: &HashMap<ItemId, usize>) -> Result<(), Diag> {
+        let original = unit.board.as_deref().expect("a placement plan has a board");
+        for &(item, at) in &self.moves {
+            if let Some(old) = original.placed_item(item) {
+                let delta = |a: i32, b| a.checked_sub(b).ok_or_else(|| error("at", "move is outside the board coordinate range"));
+                let by = P::new(delta(at.x, old.at.x)?, delta(at.y, old.at.y)?);
+                let op = DesignOp::Board { unit: unit.id, op: BoardOp::Move { item, by } };
+                if let Some(&index) = move_ops.get(&item) {
+                    edit.ops[index] = op;
+                } else {
+                    edit.ops.push(op);
+                }
+            } else {
+                edit.place[0].at = at;
+            }
+        }
+        Ok(())
+    }
 }

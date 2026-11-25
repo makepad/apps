@@ -325,6 +325,9 @@ script_mod! {
                                 }
                             }
                             mod.widgets.FabToolSep{ width: Fill margin: Inset{top: 3 bottom: 3} }
+                            FabTip{ place: TipPlace.Right text: "Move selected parts to legal spots. With no parts selected, tidy the whole board."
+                                a_tidy := StripAct{ a11y: {label: "Tidy: move parts to legal spots"} draw_icon +: { svg: crate_resource("self://resources/icons/place_plate.svg") } }
+                            }
                             FabTip{ place: TipPlace.Right text: "Fill: pour the ground net over the board on the active copper layer (F pours the net under the pointer)"
                                 a_fill := StripAct{ a11y: {label: "Fill"} draw_icon +: { svg: crate_resource("self://resources/icons/pour.svg") } }
                             }

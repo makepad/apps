@@ -1,6 +1,6 @@
 //! Board placement edits. The Board strip, keys and catalog share the plans in the view.
-use crate::edit_actions::{arg, check_tool, error, find_part, units, Args, PART_PLACE};
-use crate::{legal_plan::{legal_plan, PlacementEdit, LEGALISE}, Docs, Plan};
+use crate::edit_actions::{arg, board_unit, check_tool, error, find_part, units, Args, PART_PLACE};
+use crate::{legal_plan::{legal_plan, legalise_scope, PlacementEdit, LEGALISE}, Docs, Plan};
 use fab_elec_core::{Angle, CompId, Diag};
 use fab_elec_design::action::{ActionDef, FieldDef, FieldKind, Risk};
 use fab_elec_design::{Design, Unit};
@@ -51,25 +51,53 @@ const DISTRIBUTE: ActionDef = ActionDef {
     }, LEGALISE, UNIT],
 };
 
-pub(crate) static ACTIONS: &[ActionDef] = &[ROTATE, FLIP, ALIGN, DISTRIBUTE];
+const PLACE: ActionDef = ActionDef {
+    name: "elec.place", label: "Tidy parts", group: "Board", risk: Risk::Edit, keys: "",
+    help: "Move illegally placed parts to the nearest legal spots. Locked parts stay fixed.",
+    returns: PART_PLACE.returns, inputs: &[],
+    fields: &[
+        FieldDef { required: false, help: "Part references or paths, comma-separated. Empty selects every unlocked part on the board.", ..PARTS },
+        FieldDef { name: "mode", kind: FieldKind::Choice(&["legalise"]), required: false, default: "legalise",
+            help: "Legalise the current placement." },
+        FieldDef { name: "pin", required: false, help: "Part references or paths to settle first, keeping their spots when legal.", ..PARTS },
+        UNIT,
+    ],
+};
+
+pub(crate) static ACTIONS: &[ActionDef] = &[ROTATE, FLIP, ALIGN, DISTRIBUTE, PLACE];
 
 fn parts<'a>(design: &'a Design, tool: &str, action: &ActionDef, args: &Args) -> Result<(&'a Unit, Vec<CompId>), Diag> {
     check_tool(tool, action, args)?;
-    let scope = units(design, args)?;
-    let text = arg(args, "parts").expect("required field checked").trim();
+    let (board, parts) = named_parts(units(design, args)?, "parts", arg(args, "parts").expect("required field checked"))?;
+    Ok((board.ok_or_else(|| error("parts", "name at least one part"))?, parts))
+}
+
+fn named_parts<'a>(scope: &'a [Unit], field: &str, text: &str) -> Result<(Option<&'a Unit>, Vec<CompId>), Diag> {
+    let text = text.trim();
     let text = text.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(text);
     let mut board: Option<&Unit> = None;
     let mut parts = Vec::new();
     for name in text.split(|c: char| c == ',' || c.is_whitespace()).map(|s| s.trim_matches('"')).filter(|s| !s.is_empty()) {
-        let (unit, comp) = find_part(scope, "parts", name)?
-            .ok_or_else(|| error("parts", format_args!("no part {name}; elec.design.read lists them")))?;
+        let (unit, comp) = find_part(scope, field, name)?
+            .ok_or_else(|| error(field, format_args!("no part {name}; elec.design.read lists them")))?;
         if board.is_some_and(|other| other.id != unit.id) {
-            return Err(error("parts", "select parts on one board"));
+            return Err(error(field, "select parts on one board"));
         }
         board = Some(unit);
         parts.push(comp.id);
     }
-    Ok((board.ok_or_else(|| error("parts", "name at least one part"))?, parts))
+    Ok((board, parts))
+}
+
+pub(crate) fn place(design: &Design, _: Option<&Docs>, tool: &str, args: &Args) -> Result<Plan, Diag> {
+    check_tool(tool, &PLACE, args)?;
+    let (unit, ids) = named_parts(units(design, args)?, "parts", arg(args, "parts").unwrap_or(""))?;
+    let unit = match unit {
+        Some(unit) => unit,
+        None => board_unit(design, "unit", arg(args, "unit"))?,
+    };
+    let (_, pin) = named_parts(std::slice::from_ref(unit), "pin", arg(args, "pin").unwrap_or(""))?;
+    legalise_scope(unit, &ids, pin)
 }
 
 pub(crate) fn rotate(design: &Design, _: Option<&Docs>, tool: &str, args: &Args) -> Result<Plan, Diag> {

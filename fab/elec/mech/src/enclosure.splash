@@ -420,6 +420,8 @@ fn el_light_record(board, port, name, hx, hy, band) {
 //   ports   the board's ports; only @light ports facing up take a pipe
 //   frame   the case's board frame; shell the case's numbers (roof_in, top, lid_x)
 //   spec    {gap: 0.4mm  along: 1.2mm  across: 2mm  wall: 1.2mm  throughput: 0.2  source: @estimate}
+//           row: @x or @y sets the board axis for `along`, including for a lone LED.
+//           Omit row to follow the group or, for a lone LED, its opening.
 //           throughput the share of the LED's light that leaves the tip, an estimate until a
 //           printed coupon measures it
 // Gives every group's row, channels and entry height, including refused groups. The flat
@@ -430,22 +432,30 @@ fn light_plan(ports, frame, shell, spec) {
     let half_along = (spec.along ?? 1.2mm) / 2
     let half_across = (spec.across ?? 2mm) / 2
     let wall = spec.wall ?? 1.2mm
+    let row = nil
+    try { row = spec.row } catch {} ok {
+        mod.std.assert(row == @x || row == @y, "pipes.row must be @x or @y")
+    }
     let lit = []
     for p in ports {
         let d = el_dir(p.dir)
         if (p.kind ?? @plug) == @light && d[1] > 0.7 {
-            let u0 = p.opening[0][0]
-            let u1 = u0
-            let v0 = p.opening[0][1]
-            let v1 = v0
-            for q in p.opening {
-                u0 = min(u0, q[0])
-                u1 = max(u1, q[0])
-                v0 = min(v0, q[1])
-                v1 = max(v1, q[1])
+            let on_x = if row == nil {
+                // u is model x, v is model -z (board y).
+                let u0 = p.opening[0][0]
+                let u1 = u0
+                let v0 = p.opening[0][1]
+                let v1 = v0
+                for q in p.opening {
+                    u0 = min(u0, q[0])
+                    u1 = max(u1, q[0])
+                    v0 = min(v0, q[1])
+                    v1 = max(v1, q[1])
+                }
+                u1 - u0 <= v1 - v0
+            } else {
+                row == @x
             }
-            // the channel's short side along the LED's short side: u is model x, v model -z
-            let on_x = u1 - u0 <= v1 - v0
             lit.push({port: p mouth: el_at(frame, p.at) hx: if on_x { half_along } else { half_across } hz: if on_x { half_across } else { half_along }})
         }
     }
@@ -489,7 +499,7 @@ fn light_plan(ports, frame, shell, spec) {
             z1 = max(z1, c.mouth[2])
             entry = max(entry, c.mouth[1] + gap)
         }
-        let row_x = x1 - x0 >= z1 - z0
+        let row_x = if row == nil { x1 - x0 >= z1 - z0 } else { row == @x }
         let surface = frame.y0 + frame.thickness
         let band = [entry - surface, shell.roof_in - surface]
         let chans = []

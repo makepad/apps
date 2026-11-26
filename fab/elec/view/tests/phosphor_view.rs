@@ -442,15 +442,16 @@ fn run(case: Case) -> (usize, Vec<u8>, Vec<f64>) {
         }
         if let Event::Draw(event) = event {
             let s = state.as_mut().unwrap();
-            let ready = [&s.view.draw_accumulate.draw_vars, &s.view.draw_grade.draw_vars, &s.read.draw_vars]
-                .iter()
-                .all(|vars| vars.draw_shader_id.is_some_and(|id| cx.draw_shader_ready(id, false)));
+            let pending = cx.pipelines_pending();
+            // The first-frame gate can request another Draw before it submits the first one.
+            let waiting_for_start = s.warmup == 0 && (cx.frame_submission_serial() == 0 || pending != 0);
+            if !waiting_for_start {
+                assert_eq!(pending, 0, "no pipeline compiles during the measured frames, so no frame is held");
+            }
             let mut blended = None;
             let mut finished = false;
             let mut freezing = false;
-            if !ready {
-                assert_eq!(s.frames, 0, "pipelines must remain ready throughout the measured frames");
-                s.warmup = 0;
+            if waiting_for_start {
                 s.view.clear(cx);
             } else if s.warmup < 5 {
                 match s.warmup {

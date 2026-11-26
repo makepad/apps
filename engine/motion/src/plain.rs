@@ -1,5 +1,9 @@
 //! Motion data and its VM-free frame sampler.
 
+mod read;
+pub use read::{read, Source};
+pub mod subset;
+
 use crate::model::*;
 use crate::{LiveId, MotionFrame};
 use std::sync::Arc;

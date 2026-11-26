@@ -646,7 +646,8 @@ fn quit_waits_for_a_refused_call_and_only_overrides_a_write_error() {
             quit.answered();
             assert!(live::quit_for(&mut quit, &plate, no_note, |s| lines.push(s)));
             assert_eq!(lines.len(), 1);
-            assert!(lines[0].contains("3 for ") && lines[0].contains(root.to_str().unwrap()));
+            // The summary escapes paths, which doubles a Windows separator.
+            assert!(lines[0].contains("3 for ") && lines[0].contains(&root.display().to_string().escape_debug().to_string()));
             assert!(!live::quit_for(&mut quit, &plate, no_note, |_| panic!("duplicate exit")));
             fs::remove_file(&dir).unwrap();
         } else {
@@ -888,7 +889,7 @@ fn malformed_loss_note_is_logged_once_and_the_plate_keeps_recording() {
         assert!(writer.try_write(&writer.rx.recv().unwrap(), |line| lines.push(line)));
     }
     assert_eq!(lines.len(), 1);
-    assert!(lines[0].contains(path.to_str().unwrap()));
+    assert!(lines[0].contains(&format!("{path:?}")), "the skipped note is named by its escaped path");
     assert!(!lines[0].contains("unreadable"));
     assert_eq!(fs::read(&path).unwrap(), b"{unreadable");
     let rows = read_rows(&dir).unwrap();
@@ -921,7 +922,7 @@ fn unappliable_loss_note_leaves_room_for_valid_notes_and_calls() {
     assert!(writer.try_write(&writer.rx.recv().unwrap(), |line| lines.push(line)));
     assert!(stuck.exists() && !good.exists());
     assert_eq!(lines.len(), 1);
-    assert!(lines[0].contains(stuck.to_str().unwrap()));
+    assert!(lines[0].contains(&format!("{stuck:?}")), "the skipped note is named by its escaped path");
     let rows = read_rows(&dir).unwrap();
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].get("note").and_then(Value::as_str), Some("b"));

@@ -38,6 +38,7 @@ use makepad_widgets::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 use makepad_fab_slice::piece;
 use std::sync::Arc;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -62,6 +63,7 @@ struct Entry {
 }
 
 struct TwinProfile {
+    offline: Arc<colours::Offline>,
     printer: VirtualPrinter,
     diameters: Vec<f64>,
 }
@@ -92,7 +94,7 @@ impl std::fmt::Debug for Catalog {
 pub enum PrintEvent {
     Checked { id: u64, report: Arc<fab_printability::Report>, error: Option<String> },
     /// Configurations and original layouts for the printer and reset menus.
-    PrinterConfigs { names: Vec<String>, presets: Vec<VirtualPrinter>, loadout: Option<String> },
+    PrinterConfigs { names: Vec<String>, presets: Vec<VirtualPrinter>, loadouts: LoadoutFiles },
     /// Saved layouts arrive with the catalogue needed to construct their twins.
     VirtualPrinters { saved: Saved, catalog: Option<Arc<Catalog>>, kept_as: Option<String> },
     PrinterModesUnreadable(String),
@@ -281,9 +283,25 @@ struct Linked {
     virtual_mode: bool,
     epoch: u64,
     watched: Option<(String, usize)>,
+    background_profile: Option<Arc<colours::Offline>>,
 }
 
 impl Linked {
+    fn bind_background_profile(&mut self, catalog: Option<&Catalog>, model: &str) {
+        self.background_profile = catalog.and_then(|c| c.profile_for(model)).map(|p| p.offline.clone());
+        self.watch_heads(model, self.background_profile.as_ref().map_or(0, |p| p.heads.len()));
+    }
+
+    fn keep_background_loadout(&self, report: &fab_printer_link::Snapshot, files: &mut LoadoutFiles, worker: Option<&ProfilesWorker>) {
+        let Some(profile) = &self.background_profile else { return };
+        if report.virtual_printer { return; }
+        // The optional local preset name is only for the picker. Retained trays use the reported material.
+        let mut layout = colours::layout(Some((&report.name, &report.state)), None, profile, &|_| None);
+        if layout.live && !colours::drop_missing_heads(&mut layout) {
+            remember_loadout(files, worker, &self.id, &loadout_text(&layout, &report.model));
+        }
+    }
+
     fn watch_heads(&mut self, model: &str, heads: usize) {
         if self.watched.as_ref().is_some_and(|(previous, count)| previous == model && *count == heads) { return; }
         self.link.set_heads(model, heads);
@@ -352,7 +370,9 @@ pub struct Printing {
     /// trays while it is not reporting. Read from `loadout_text` with the picked printer's
     /// toolheads.
     loadout: Option<colours::Layout>,
-    /// The loadout as last kept in [`loadout_path`]. It is read again when a printer profile with
+    /// Contents by loadout file, including edits the worker has yet to save.
+    loadouts: LoadoutFiles,
+    /// The target's retained text. It is read again when a printer profile with
     /// other toolheads is picked, so a loadout kept by a printer with other toolheads is not offered.
     loadout_text: Option<String>,
     /// The bed plate was picked (by hand, or the installed selection names it): no default
@@ -441,6 +461,7 @@ impl Default for Printing {
             live_job: None,
             running: None,
             retries: HashMap::new(),
+            loadouts: LoadoutFiles::new(),
             loadout: None,
             loadout_text: None,
             plate_picked: false,
@@ -497,7 +518,7 @@ pub(crate) fn take_heads(state: &mut PrintState, tools: &[colours::Position], ch
 struct ProfileWork {
     saved: Option<Arc<Saved>>,
     rebuild: Option<u64>,
-    loadout: Option<String>,
+    loadouts: LoadoutFiles,
     imports: Vec<(std::path::PathBuf, bool)>,
 }
 
@@ -697,16 +718,76 @@ fn seed_layout(twin: &mut VirtualPrinter, layout: &colours::Layout) {
     }
 }
 
+fn loadout_text(layout: &colours::Layout, model: &str) -> String {
+    let text = colours::loadout_text(layout);
+    if model.is_empty() || model.contains(['\r', '\n', '\t']) { text } else { format!("model\t{model}\n{text}") }
+}
+
 /// Older files only identify the loadout by its display name.
 fn loadout_model(text: &str) -> (Option<&str>, &str) {
     text.strip_prefix("model\t").and_then(|s| s.split_once('\n')).map_or((None, text), |(m, rest)| (Some(m), rest))
 }
 
-/// Where the last known tray loadout lives: `~/.makepad/fab/trays.txt`.
-fn loadout_path() -> std::path::PathBuf {
-    makepad_fab_settings::home::user_home().join(".makepad").join("fab").join("trays.txt")
+/// Keys are relative to Fab's data directory. Only the no-printer choice uses the legacy file.
+type LoadoutFiles = HashMap<PathBuf, String>;
+
+fn loadout_file(id: &PrinterChoice) -> PathBuf {
+    use std::fmt::Write;
+    let (prefix, name) = match id {
+        PrinterChoice::Real(name) => ("printer-", name),
+        PrinterChoice::Virtual(name) => ("virtual-", name),
+        PrinterChoice::None => return PathBuf::from("trays.txt"),
+    };
+    let mut file = String::from(prefix);
+    for b in name.bytes() {
+        if b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' { file.push(b as char); }
+        else { write!(file, "_{b:02x}").unwrap(); }
+    }
+    file.push_str(".txt");
+    Path::new("trays").join(file)
 }
 
+fn read_loadouts() -> LoadoutFiles {
+    let dir = makepad_fab_settings::home::user_home().join(".makepad/fab");
+    let legacy = loadout_file(&PrinterChoice::None);
+    let mut files = LoadoutFiles::new();
+    if let Ok(text) = std::fs::read_to_string(dir.join(&legacy)) { files.insert(legacy, text); }
+    if let Ok(entries) = std::fs::read_dir(dir.join("trays")) {
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|kind| kind.is_file()) { continue; }
+            let file = Path::new("trays").join(entry.file_name());
+            if file.extension().is_some_and(|ext| ext == "txt") {
+                // An unreadable private file has no usable trays, but still rules out legacy adoption.
+                let text = std::fs::read_to_string(entry.path()).unwrap_or_else(|e| {
+                    log!("fab: could not read tray loadout {}: {e}", file.display());
+                    String::new()
+                });
+                files.insert(file, text);
+            }
+        }
+    }
+    files
+}
+
+fn write_loadouts(files: LoadoutFiles) {
+    if files.is_empty() { return; }
+    let dir = makepad_fab_settings::home::user_home().join(".makepad/fab");
+    for (file, text) in files {
+        if let Err(e) = fab_model::project::write_atomic(&dir.join(file), text.as_bytes()) {
+            log!("fab: could not keep the tray loadout: {e}");
+        }
+    }
+}
+
+fn remember_loadout(files: &mut LoadoutFiles, worker: Option<&ProfilesWorker>, id: &PrinterChoice, text: &str) {
+    let file = loadout_file(id);
+    if files.get(&file).is_some_and(|was| was == text) { return; }
+    files.insert(file.clone(), text.to_owned());
+    if let Some(worker) = worker {
+        let text = text.to_owned();
+        worker.update(|w| w.loadouts.insert(file, text));
+    }
+}
 
 /// What a failed print job's Retry runs again.
 #[derive(Clone)]
@@ -995,16 +1076,38 @@ impl Printing {
 
     /// Keep `l` as the loadout, and on disk for the next run (a few hundred bytes, written only
     /// when it changes).
-    fn keep_loadout(&mut self, l: colours::Layout, reported_model: Option<&str>) {
-        let model = reported_model.unwrap_or(&self.machine_model);
-        let layout = colours::loadout_text(&l);
-        let text = if model.is_empty() || model.contains(['\r', '\n', '\t']) { layout } else { format!("model\t{model}\n{layout}") };
-        if let Some(worker) = &self.profiles_worker {
-            let snapshot = text.clone();
-            worker.update(|w| w.loadout.replace(snapshot));
-        }
+    fn keep_loadout(&mut self, id: &PrinterChoice, l: colours::Layout, reported_model: Option<&str>) {
+        let text = loadout_text(&l, reported_model.unwrap_or(&self.machine_model));
+        remember_loadout(&mut self.loadouts, self.profiles_worker.as_ref(), id, &text);
         self.loadout_text = Some(text);
         self.loadout = Some(l);
+    }
+
+    fn select_loadout(&mut self, state: &PrintState) {
+        self.loadout_text = self.loadouts.get(&loadout_file(&state.links.picked)).cloned();
+        self.loadout = self.loadout_text.as_deref().and_then(|t| colours::parse_loadout(loadout_model(t).1, &self.offline().heads));
+        self.adopt_legacy_loadout(state);
+    }
+
+    /// Only the named real configuration can claim the legacy file. When it records a model,
+    /// wait for that printer to identify itself: the plate's selected profile can be any machine.
+    fn adopt_legacy_loadout(&mut self, state: &PrintState) {
+        if self.loadout_text.is_some() { return; }
+        let PrinterChoice::Real(name) = &state.links.picked else { return };
+        let Some(legacy) = self.loadouts.get(Path::new("trays.txt")) else { return };
+        let (model, text) = loadout_model(legacy);
+        if text.lines().next().and_then(|line| line.strip_prefix("printer\t")) != Some(name.as_str()) { return; }
+        let reported = state.target_printer().filter(|s| !s.virtual_printer);
+        if reported.is_some_and(|s| &s.name != name) { return; }
+        if let Some(model) = model {
+            let Some(report) = reported else { return };
+            if report.model.is_empty() || (report.model != model && !same_printer(&report.model, model)) { return; }
+        }
+        let Some(layout) = colours::parse_loadout(text, &self.offline().heads) else { return };
+        let text = legacy.clone();
+        remember_loadout(&mut self.loadouts, self.profiles_worker.as_ref(), &state.links.picked, &text);
+        self.loadout_text = Some(text);
+        self.loadout = Some(layout);
     }
 
     /// The printer the colours map onto with no reports: the selected printer's slots (none
@@ -1098,7 +1201,7 @@ impl Printing {
             let names = fab_printer_link::secrets::config_names();
             Cx::post_action(PrintEvent::PrinterConfigs {
                 names: names.clone(), presets: virtual_printer::presets(),
-                loadout: std::fs::read_to_string(loadout_path()).ok(),
+                loadouts: read_loadouts(),
             });
             let dirs = ProfileStore::default_data_dirs();
             let imports = makepad_fab_settings::import::fab_profile_dir();
@@ -1115,12 +1218,7 @@ impl Printing {
                         if let Err(e) = virtual_printer::save_to(path, &saved) { log!("fab: could not save virtual printers: {e}"); }
                     }
                 }
-                if let Some(text) = work.loadout {
-                    let path = loadout_path();
-                    if let Err(e) = std::fs::create_dir_all(path.parent().unwrap()).and_then(|_| std::fs::write(path, text)) {
-                        log!("fab: could not keep the tray loadout: {e}");
-                    }
-                }
+                write_loadouts(work.loadouts);
                 if let Some(revision) = work.rebuild {
                     layout_revision = revision;
                     let catalog = catalog_in(&dirs, &imports, &saved.printers).map(|mut cat| {
@@ -1197,7 +1295,7 @@ impl Printing {
                 state.links.note.clone_from(note);
                 true
             }
-            PrintEvent::PrinterConfigs { names, presets, loadout } => {
+            PrintEvent::PrinterConfigs { names, presets, loadouts } => {
                 let mut names = names.clone();
                 if self.simulator.is_some() && !names.iter().any(|n| n == SIMULATED_PRINTER) {
                     names.insert(0, SIMULATED_PRINTER.into());
@@ -1206,7 +1304,10 @@ impl Printing {
                 self.rebuild_virtual_choices(state);
                 state.links.presets = presets.iter().map(|p| (p.name.clone(), p.title.clone())).collect();
                 self.factory = presets.clone();
-                if self.loadout_text.is_none() { self.loadout_text = loadout.clone(); }
+                for (file, text) in loadouts {
+                    self.loadouts.entry(file.clone()).or_insert_with(|| text.clone());
+                }
+                self.select_loadout(state);
                 true
             }
             PrintEvent::VirtualPrinters { saved, catalog, kept_as } => {
@@ -1679,7 +1780,9 @@ impl Printing {
         }
         let mut twin = template.printer.clone();
         twin.name = twin_name(saved);
-        if let Some(text) = &self.loadout_text { seed_retained(&mut twin, text); }
+        if state.links.picked != PrinterChoice::None {
+            if let Some(text) = self.loadouts.get(&loadout_file(&state.links.picked)) { seed_retained(&mut twin, text); }
+        }
         let pick = PrinterChoice::Virtual(twin.name.clone());
         Arc::make_mut(saved).printers.push(twin);
         self.rebuild_virtual_choices(state);
@@ -1740,7 +1843,7 @@ impl Printing {
                 twin.name = twin_name(saved);
                 let layout = colours::layout(state.printer_of(&pick).map(|p| (p.name.as_str(), &*p.state)), None, &self.offline(), &|_| None);
                 if layout.live { seed_layout(&mut twin, &layout); }
-                else if let Some(text) = &self.loadout_text { seed_retained(&mut twin, text); }
+                else if let Some(text) = self.loadouts.get(&loadout_file(&pick)) { seed_retained(&mut twin, text); }
                 Arc::make_mut(self.virtuals.as_mut().unwrap()).printers.push(twin);
             }
         }
@@ -1795,7 +1898,7 @@ impl Printing {
         self.fleet.retain(|entry| &entry.id != id);
         state.printers.remove(id);
         self.installed_epoch += 1;
-        self.fleet.push(Linked { id: id.clone(), link, virtual_mode, epoch: self.installed_epoch, watched: None });
+        self.fleet.push(Linked { id: id.clone(), link, virtual_mode, epoch: self.installed_epoch, watched: None, background_profile: None });
     }
 
     fn replace_link(&mut self, state: &mut PrintState, choice: &PrinterChoice, link: Option<fab_printer_link::PrinterLink>, virtual_mode: bool) {
@@ -1832,6 +1935,7 @@ impl Printing {
                     self.replace_link(state, choice, None, false);
                     state.links.disconnected = true;
                     state.links.picked = choice.clone();
+                    self.select_loadout(state);
                     state.links.title = state.links.choices.iter().find(|(p, _)| p == choice).map(|(_, s)| s.clone()).unwrap_or_default();
                     state.links.layout = None;
                 }
@@ -1844,6 +1948,7 @@ impl Printing {
         state.head_moves.clear();
         state.links.title = state.links.choices.iter().find(|(p, _)| p == choice).map(|(_, title)| title.clone()).unwrap_or_default();
         state.links.picked = choice.clone();
+        self.select_loadout(state);
         state.links.disconnected = virtual_mode && matches!(choice, PrinterChoice::Real(_));
         state.links.note.clear();
         state.links.layout = self.linked_virtual(state).filter(|p| p.source == VirtualSource::Generated).map(virtual_controls);
@@ -2080,7 +2185,7 @@ impl Printing {
                 if !colours::edit_tray(&mut l, *pos, edit) {
                     return false;
                 }
-                self.keep_loadout(l, None);
+                self.keep_loadout(&state.links.picked, l, None);
             }
             PrintAction::SetVirtualSpeed(speed) => {
                 if let Some(entry) = self.linked(&state.links.picked) { entry.link.set_virtual_speed(*speed); }
@@ -2316,12 +2421,12 @@ impl Printing {
             let target = *id == state.links.picked;
             state.printers.set(id, snapshot.clone());
             if entry.watched.as_ref().is_none_or(|(model, _)| model != &snapshot.model) {
-                let heads = if target {
-                    self.machine.as_ref().ok().and_then(|m| profile_heads(&snapshot.model, &self.machine_model, m))
+                if target {
+                    let heads = self.machine.as_ref().ok().and_then(|m| profile_heads(&snapshot.model, &self.machine_model, m));
+                    entry.watch_heads(&snapshot.model, heads.unwrap_or(0));
                 } else {
-                    self.catalog.as_ref().and_then(|c| c.heads_for(&snapshot.model))
-                };
-                entry.watch_heads(&snapshot.model, heads.unwrap_or(0));
+                    entry.bind_background_profile(self.catalog.as_deref(), &snapshot.model);
+                }
             }
             if target {
                 // Monitor shows the target until M3.
@@ -2329,6 +2434,7 @@ impl Printing {
                 fab::print::follow::printer_changed(state, now);
                 polled.target = true;
             } else {
+                entry.keep_background_loadout(&snapshot, &mut self.loadouts, self.profiles_worker.as_ref());
                 fab::print::follow::reconcile_jobs(state, &entry.id, &snapshot, now);
                 polled.others = true;
             }
@@ -2349,8 +2455,8 @@ impl Printing {
         self.catalog = catalog;
         for entry in self.fleet.iter_mut().filter(|entry| entry.id != state.links.picked) {
             if let Some(snapshot) = state.printer_of(&entry.id) {
-                let heads = self.catalog.as_ref().and_then(|c| c.heads_for(&snapshot.model));
-                entry.watch_heads(&snapshot.model, heads.unwrap_or(0));
+                entry.bind_background_profile(self.catalog.as_deref(), &snapshot.model);
+                entry.keep_background_loadout(snapshot, &mut self.loadouts, self.profiles_worker.as_ref());
             }
         }
     }
@@ -2362,6 +2468,7 @@ impl Printing {
     /// it differs from the one it was built with (the model worker applies it).
     /// O(colours * trays).
     pub fn refresh_printer(&mut self, state: &mut PrintState, evaluated: Option<&Arc<Evaluated>>) -> Option<Arc<Mapped>> {
+        self.adopt_legacy_loadout(state);
         let installed = state.settings.use_installed.then_some(()).and(self.catalog.as_deref());
         let name_of = |idx: &str| installed.and_then(|c| preset_of_id(c, &state.settings.machine, idx));
         let snapshot = state.target_printer();
@@ -2370,7 +2477,7 @@ impl Printing {
         // A report with a toolhead the picked profile lacks is another printer's: not kept.
         let foreign = colours::drop_missing_heads(&mut layout);
         if layout.live && !foreign && !snapshot.is_some_and(|p| p.virtual_printer) && self.loadout.as_ref().is_none_or(|k| !colours::same_loadout(k, &layout)) {
-            self.keep_loadout(layout.clone(), snapshot.map(|p| p.model.as_str()));
+            self.keep_loadout(&state.links.picked, layout.clone(), snapshot.map(|p| p.model.as_str()));
         }
         let want = self.wanted_material(state);
         let Some(ev) = evaluated else {
@@ -2476,6 +2583,7 @@ impl Printing {
     fn load_base_values(&mut self, state: &mut PrintState) {
         let was_invalid = self.machine.is_err();
         self.machine = self.check_setup(state).machine();
+        self.adopt_legacy_loadout(state);
         // Read again only for other toolheads: the kept text rounds a reported colour.
         let heads = self.offline().heads;
         if self.loadout.as_ref().is_none_or(|l| l.heads != heads) {
@@ -3064,7 +3172,7 @@ fn twin_profile(preset: &Preset) -> Option<TwinProfile> {
     let diameters = (0..offline.heads.len()).map(|i| parse_num(preset.values.raw("nozzle_diameter", i))
         .filter(|d| d.is_finite() && *d > 0.0)).collect::<Option<Vec<_>>>()?;
     let printer = VirtualPrinter::twin(String::new(), &preset.name, preset.values.str("printer_model"), offline.heads.len(), slots, Vec::new()).ok()?;
-    Some(TwinProfile { printer, diameters })
+    Some(TwinProfile { printer, diameters, offline: Arc::new(offline) })
 }
 
 /// The catalogue of installed and imported files and Fab's built-in machines.
@@ -3127,11 +3235,10 @@ fn catalog_in(dirs: &[std::path::PathBuf], imports: &std::path::Path, printers: 
 }
 
 impl Catalog {
-    /// Head count of the first matching filament machine in picker order, resolved by the catalogue worker.
-    fn heads_for(&self, reported: &str) -> Option<usize> {
+    /// First matching filament machine in picker order, resolved by the catalogue worker.
+    fn profile_for(&self, reported: &str) -> Option<&TwinProfile> {
         self.entries.iter().filter(|e| e.kind == Kind::Machine).filter_map(|e| self.twins.get(&e.name))
             .find(|t| matches!(&t.printer.source, VirtualSource::Twin { model, .. } if same_printer(reported, model)))
-            .map(|t| t.printer.heads)
     }
 
     /// The default plate the model of printer preset `machine` records (reads preset files).
@@ -5462,10 +5569,178 @@ mod tests {
         }
     }
 
+    // Waits on progress, never on the clock: each round waits for the next publication from
+    // any link, so a report that never comes leaves a hung job rather than a timing flake.
+    // The counter is read before the check, so a publication during it is never missed.
+    fn wait_for(property: &str, mut ready: impl FnMut() -> bool) {
+        let mut said = false;
+        loop {
+            let seen = fab_printer_link::published();
+            if ready() { return; }
+            if !std::mem::replace(&mut said, true) { eprintln!("fleet test: waiting until {property}"); }
+            while fab_printer_link::published() == seen { std::thread::sleep(std::time::Duration::from_millis(2)); }
+        }
+    }
+
+    #[test]
+    fn loadout_filenames_preserve_printer_identity() {
+        let real = |name: &str| loadout_file(&PrinterChoice::Real(name.into()));
+        assert_ne!(real("A"), real("a"), "upper- and lower-case printers must have distinct loadout files");
+        assert_ne!(real("x"), loadout_file(&PrinterChoice::Virtual("x".into())), "real and virtual names must be distinct");
+        for (name, encoded) in [("a", "a"), ("A", "_41"), ("a/b", "a_2fb"), ("..", "_2e_2e"),
+            ("a b", "a_20b"), ("a-b0", "a-b0"), ("_41", "_5f41"), ("é", "_c3_a9")] {
+            assert_eq!(real(name), Path::new("trays").join(format!("printer-{encoded}.txt")), "{name} must form one escaped filename");
+        }
+        assert_eq!(loadout_file(&PrinterChoice::None), Path::new("trays.txt"), "no printer keeps the original hand-edit file");
+    }
+
+    #[test]
+    fn loadouts_survive_one_drain_and_restart() {
+        use std::fs;
+        const CHILD: &str = "FAB_TEST_LOADOUTS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let home = std::env::temp_dir().join(format!("fab-loadouts-{}", std::process::id()));
+            fs::create_dir(&home).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "print::tests::loadouts_survive_one_drain_and_restart", "--nocapture"])
+                .env(CHILD, "1").env("MAKEPAD_TEST_HOME", &home).status().unwrap();
+            fs::remove_dir_all(home).unwrap();
+            assert!(status.success(), "isolated loadout persistence case failed");
+            return;
+        }
+
+        // Hold the worker at its wake until all pending updates have arrived.
+        let (wake, wakes) = std::sync::mpsc::sync_channel(1);
+        let pending = Arc::new(std::sync::Mutex::new(ProfileWork::default()));
+        let drain = || {
+            wakes.recv().unwrap();
+            let work = std::mem::take(&mut *pending.lock().unwrap());
+            write_loadouts(work.loadouts);
+        };
+        let home = PathBuf::from(std::env::var_os("MAKEPAD_TEST_HOME").unwrap());
+        let dir = home.join(".makepad/fab");
+        let (a, b) = (PrinterChoice::Real("A".into()), PrinterChoice::Real("B".into()));
+        let presets = virtual_printer::presets();
+        let single = presets.iter().find(|p| p.name == "two-materials").unwrap();
+        second_family_profiles::install(&home);
+        let catalog = Arc::new(catalog_in(&ProfileStore::default_data_dirs(), &home.join("imports"), std::slice::from_ref(single)).unwrap());
+        let restart = || {
+            let worker = ProfilesWorker { pending: pending.clone(), wake: wake.clone() };
+            let mut printing = Printing { profiles_worker: Some(worker), catalog: Some(catalog.clone()), ..Default::default() };
+            let mut state = PrintState { settings: defaults_settings(), ..Default::default() };
+            state.settings.use_installed = true;
+            state.settings.machine = single.machine_preset_name();
+            state.settings.process = virtual_printer::PROCESS.into();
+            printing.load_base_values(&mut state);
+            printing.event(&mut state, &PrintEvent::PrinterConfigs {
+                names: vec!["A".into(), "B".into()], presets: vec![single.clone()], loadouts: read_loadouts(),
+            });
+            (printing, state)
+        };
+
+        // Both real configurations can report the same model. Only A owns this old file.
+        fs::create_dir_all(&dir).unwrap();
+        let legacy = format!("model\t{}\nprinter\tA\nnozzle\tA1\tAMS A\tloaded\tABS\t-\n", single.model());
+        fs::write(dir.join("trays.txt"), &legacy).unwrap();
+        let (mut printing, mut state) = restart();
+        assert_eq!(printing.loadout_text.as_ref(), Some(&legacy), "no printer must keep the legacy loadout");
+        let identify = |state: &mut PrintState, name: &str, model: String| {
+            state.printers.set(&state.links.picked, Arc::new(fab_printer_link::Snapshot {
+                name: name.into(), model, ..Default::default()
+            }));
+        };
+        state.links.picked = a.clone();
+        identify(&mut state, "A", second_family_profiles::model());
+        printing.select_loadout(&state);
+        assert!(printing.loadout.is_none(), "a mismatched reported model must not adopt legacy trays");
+        identify(&mut state, "other display name", single.model());
+        printing.refresh_printer(&mut state, None);
+        assert!(printing.loadout.is_none(), "a different reported display name must not adopt legacy trays");
+        identify(&mut state, "A", single.model());
+        printing.refresh_printer(&mut state, None);
+        assert_eq!(printing.loadout_text.as_ref(), Some(&legacy), "A must adopt the legacy loadout when its model matches");
+        drain();
+        assert_eq!(fs::read(dir.join(loadout_file(&a))).unwrap(), legacy.as_bytes(), "adoption must save A's own copy");
+        state.links.picked = b.clone();
+        identify(&mut state, "B", single.model());
+        printing.select_loadout(&state);
+        assert!(printing.loadout_text.is_none() && printing.loadout.is_none(), "B must never inherit A's legacy trays");
+        assert_eq!(fs::read(dir.join("trays.txt")).unwrap(), legacy.as_bytes(), "adoption must preserve every byte of trays.txt");
+
+        // A's hand edits and B's changed report arrive before one profiles-worker drain.
+        state.links.picked = a.clone();
+        printing.select_loadout(&state);
+        let pos = printing.loadout.as_ref().unwrap().trays[0].pos;
+        let edit = |material: &str| PrintAction::EditTray(pos, colours::TrayEdit::Material(material.into()));
+        printing.action(&mut state, &edit("PETG"), None);
+        printing.action(&mut state, &edit("PLA"), None);
+        let model = fab_model::FabModel::with_script("cube", "cube.cad.splash",
+            "use mod.fab.*\nobject(mod.model.box({size: [1.2mm 0.2mm 1.2mm]}))");
+        let mut evaluator = fab_model::eval::Evaluator::new(printing.machine().unwrap().clone());
+        let (_, mut plate) = model.evaluate(&mut evaluator, None).unwrap();
+        remap(&mut printing, &mut state, &mut plate);
+        let a_text = printing.loadout_text.clone().unwrap();
+        let (layout, mapping, materials) = (printing.loadout.clone(), state.colors.clone(), state.settings.materials.clone());
+        assert!(mapping.rows.iter().any(|r| r.used && r.pos == Some(pos)) && !materials.is_empty(), "A's edited tray must map the plate's material");
+
+        let b_file = home.join("background.jsonl");
+        fs::write(&b_file, "@head 0 1 PETG EF120AFF\n@head 3 1 TPU 16CF51FF\n").unwrap();
+        let b_model = second_family_profiles::model();
+        let older = format!("model\t{b_model}\nprinter\tB\ntool_1\tA1\tAMS A\tloaded\tABS\t-\n");
+        remember_loadout(&mut printing.loadouts, printing.profiles_worker.as_ref(), &b, &older);
+        printing.install(&mut state, &b, fab_printer_link::PrinterLink::simulate_moonraker(b_file, &b_model), false);
+        wait_for("B must report its own fourth head", || {
+            let flags = printing.poll_printer(&mut state);
+            assert!(!flags.target, "B's trays must be routed as a background report");
+            state.printer_of(&b).is_some_and(|s| s.state.tray(TrayId { ams: 3, slot: 0 }).is_some_and(|t| t.material.as_deref() == Some("TPU")))
+        });
+        assert_eq!(printing.loadout, layout, "B's report must leave A's kept layout unchanged");
+        assert_eq!(state.colors, mapping, "B's report must leave A's colour mapping unchanged");
+        assert_eq!(state.settings.materials, materials, "B's report must leave A's material settings unchanged");
+        let b_text = printing.loadouts[&loadout_file(&b)].clone();
+        drain();
+        let saved = read_loadouts();
+        assert!(saved.get(&loadout_file(&a)) == Some(&a_text) && saved.get(&loadout_file(&b)) == Some(&b_text),
+            "one drain must write both printers' own latest trays");
+        assert!(a_text.contains("\tPLA\t") && b_text.contains("tool_4\tD1\t") && b_text.contains("\tTPU\t"),
+            "each file must contain its own material and B's fourth head");
+        drop(printing);
+
+        // Exercise the picker with configured twins so a restart and both picks stay offline.
+        let (mut printing, mut state) = restart();
+        let mut modes = Saved::default();
+        for (config, preset) in [("A", single.machine_preset_name()), ("B", second_family_profiles::MACHINE.into())] {
+            let mut twin = catalog.twins[&preset].printer.clone();
+            twin.name = format!("twin-{config}");
+            twin.configured_for = Some(config.into());
+            modes.disconnected.insert(config.into());
+            modes.printers.push(twin);
+        }
+        printing.virtuals = Some(Arc::new(modes));
+        for (pick, expected) in [(&a, &a_text), (&b, &b_text), (&a, &a_text)] {
+            assert!(printing.link_printer(&mut state, pick), "the configured pick must succeed offline");
+            assert_eq!(printing.loadout_text.as_ref(), Some(expected), "a restarted pick must restore that printer's own text");
+            let parsed = colours::parse_loadout(loadout_model(expected).1, &printing.offline().heads).unwrap();
+            assert_eq!(printing.loadout.as_ref(), Some(&parsed), "the restored trays must use the picked profile's heads");
+            if pick == &b {
+                let twin = printing.make_twin(&mut state, second_family_profiles::MACHINE).unwrap();
+                let PrinterChoice::Virtual(name) = twin else { panic!("a standalone twin has a virtual id") };
+                let stock = &printing.virtuals.as_ref().unwrap().printers.iter().find(|p| p.name == name).unwrap().slots;
+                assert!(stock.iter().any(|s| s.head == 3 && s.material.as_deref() == Some("TPU")), "B's standalone twin must seed its fourth head from B");
+            }
+        }
+        printing.link_printer(&mut state, &PrinterChoice::None);
+        printing.action(&mut state, &edit("PETG"), None);
+        drain();
+        let saved = read_loadouts();
+        assert!(saved[Path::new("trays.txt")].contains("\tPETG\t"), "hand editing with no printer must update trays.txt");
+        assert_eq!((&saved[&loadout_file(&a)], &saved[&loadout_file(&b)]), (&a_text, &b_text), "no-printer edits must preserve both printers' trays");
+    }
+
     #[test]
     fn background_reports_leave_the_target_plate_and_slice_alone() {
         use fab_printer_link::{model::Colour, PrinterLink};
-        use std::{fs, io::Write, time::Duration};
+        use std::{fs, io::Write};
 
         // Both the publication counter and the live slicer belong to the process.
         const CHILD: &str = "FAB_TEST_FLEET_CHILD";
@@ -5478,18 +5753,6 @@ mod tests {
             fs::remove_dir_all(home).unwrap();
             assert!(status.success(), "isolated two-printer case failed");
             return;
-        }
-        // Waits on progress, never on the clock: each round waits for the next publication from
-        // any link, so a report that never comes leaves a hung job rather than a timing flake.
-        // The counter is read before the check, so a publication during it is never missed.
-        fn wait_for(property: &str, mut ready: impl FnMut() -> bool) {
-            let mut said = false;
-            loop {
-                let seen = fab_printer_link::published();
-                if ready() { return; }
-                if !std::mem::replace(&mut said, true) { eprintln!("fleet test: waiting until {property}"); }
-                while fab_printer_link::published() == seen { std::thread::sleep(Duration::from_millis(2)); }
-            }
         }
         let home = std::path::PathBuf::from(std::env::var_os("MAKEPAD_TEST_HOME").unwrap());
         let (a_file, b_file) = (home.join("a.jsonl"), home.join("b.jsonl"));

@@ -10,6 +10,7 @@ use super::*;
 use crate::{ProposalChecks, ProposalDoc, ProposalView};
 use fab_elec_core::Diag;
 use fab_elec_lang::SpanEdit;
+use fab_elec_view::snapshot::ProposalBoard;
 
 type Plan = (Sources, SpanEdit);
 
@@ -18,7 +19,13 @@ pub(super) struct Candidate {
     pub(super) profiles: Option<ResolvedProfiles>,
     pub(super) design: Arc<Design>,
     pub(super) results: DesignResults,
+    pub(super) sheets: Vec<Sheet>,
     pub(super) created: Vec<Sel>,
+}
+
+fn proposal_board(board: &BoardResults) -> ProposalBoard {
+    ProposalBoard { unit: board.unit, fills: board.fills.clone(),
+        pending_zones: board.pending.zones.iter().map(|&(id, _)| id).collect() }
 }
 
 enum HeldState {
@@ -123,14 +130,21 @@ fn check_requirements(sources: &Sources, changes: &[ProposalDoc], tool: bool) ->
 }
 
 impl Held {
+    fn clear_design(&mut self) -> &mut ProposalView {
+        let view = Arc::make_mut(&mut self.view);
+        view.design = None;
+        view.boards = Arc::default();
+        view.sheets = Arc::default();
+        view.created = Arc::default();
+        view
+    }
+
     /// A superseded verification may still be running. Its clock stays with that job.
     fn checking(&mut self, plan: Option<Plan>) {
         self.state = HeldState::Checking(plan);
-        let view = Arc::make_mut(&mut self.view);
+        let view = self.clear_design();
         view.run = Arc::default();
         view.state = ProposalState::Checking;
-        view.design = None;
-        view.created = Arc::default();
     }
 
     fn show_checks(&mut self, checks: Arc<ProposalChecks>) {
@@ -179,7 +193,7 @@ impl Engine {
         let state = if peer { ProposalState::Unchecked } else { ProposalState::Checking };
         let view = Arc::new(ProposalView {
             id, shown: 1, slot: slot.into(), label: label.into(), by, state, run: Arc::default(), docs: Arc::new(docs),
-            design: None, created: Arc::default(), checks: None,
+            design: None, boards: Arc::default(), sheets: Arc::default(), created: Arc::default(), checks: None,
         });
         if peer {
             outcomes.push((ticket, Outcome::Proposed { id, shown: view.shown, checks: None }));
@@ -262,6 +276,8 @@ impl Engine {
         p.show_checks(checks.clone());
         let view = Arc::make_mut(&mut p.view);
         view.design = Some(candidate.design.clone());
+        view.boards = Arc::new(candidate.results.boards.iter().map(proposal_board).collect());
+        view.sheets = Arc::new(candidate.sheets.iter().map(|s| (s.unit, s.index.clone())).collect());
         view.created = Arc::new(candidate.created.clone());
         view.state = ProposalState::Ready;
         p.state = HeldState::Ready(Box::new(candidate));
@@ -288,14 +304,21 @@ impl Engine {
     pub(super) fn merged_proposal_checks(&mut self, cases_changed: bool) -> bool {
         let mut changed = false;
         for i in 0..self.proposals.len() {
-            let HeldState::Ready(candidate) = &mut self.proposals[i].state else { continue };
+            let p = &mut self.proposals[i];
+            let HeldState::Ready(candidate) = &mut p.state else { continue };
             let mut merged = false;
-            for b in &mut candidate.results.boards {
+            for (index, b) in candidate.results.boards.iter_mut().enumerate() {
                 if !b.pending.whole && b.pending.zones.is_empty() { continue; }
                 let board = |d: &Design| d.unit(b.unit).and_then(|u| u.board.as_ref()).map(Arc::as_ptr);
                 if board(&candidate.design) != board(&self.design) { continue; }
                 let Some(current) = self.results.boards.iter().find(|r| r.unit == b.unit) else { continue };
-                if Arc::ptr_eq(&b.rules, &current.rules) && b.pending != current.pending {
+                let fills_changed = !Arc::ptr_eq(&b.fills, &current.fills);
+                if Arc::ptr_eq(&b.rules, &current.rules) && (fills_changed || b.pending != current.pending) {
+                    if fills_changed || !b.pending.zones.iter().map(|p| p.0).eq(current.pending.zones.iter().map(|p| p.0)) {
+                        let view = Arc::make_mut(&mut p.view);
+                        Arc::make_mut(&mut view.boards)[index] = proposal_board(current);
+                        changed = true;
+                    }
                     *b = current.clone();
                     merged = true;
                 }
@@ -317,11 +340,9 @@ impl Engine {
         let label = p.view.label.to_string();
         let ticket = p.ticket.take();
         let presses = std::mem::take(&mut p.presses);
-        let view = Arc::make_mut(&mut p.view);
+        let view = p.clear_design();
         view.state = state;
-        view.design = None;
         view.checks = None;
-        view.created = Arc::default();
         p.state = HeldState::Unusable;
         if ticket.is_some() { self.proposal_refusal(label.clone(), diag.clone(), ticket, rejected, outcomes); }
         for (_, ticket) in presses { self.proposal_refusal(label.clone(), diag.clone(), ticket, rejected, outcomes); }
@@ -417,7 +438,7 @@ impl Engine {
         }
         let held = self.proposals.remove(i);
         let HeldState::Ready(candidate) = held.state else { unreachable!("checked the carry stamp") };
-        let Candidate { design, results, created, carry, profiles } = *candidate;
+        let Candidate { design, results, sheets, created, carry, profiles } = *candidate;
         let by = match &held.view.by { ProposalAuthor::Local(by) => *by, ProposalAuthor::Peer { .. } => By::Person };
         let circuit = if self.design.units.len() != design.units.len() || design.units.iter().any(|u|
             self.design.unit(u.id).is_none_or(|old| !Arc::ptr_eq(&u.circuit, &old.circuit))) {
@@ -425,6 +446,7 @@ impl Engine {
         } else { CircuitChange::None };
         self.design = design;
         self.results = results;
+        self.sheets = sheets;
         let docs = self.docs.as_mut().unwrap();
         for unit in carry.replaced { docs.bump_epoch(unit); }
         docs.adopt_evaluated(Some(carry.sources), carry.evaluated, carry.benches);

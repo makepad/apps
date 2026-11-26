@@ -19,7 +19,7 @@ use fab_elec_board::{Connectivity, RuleMatrix, ZoneFill};
 use fab_elec_cam::Export;
 use fab_elec_circuit::Violation;
 use crate::live::sim::{LiveScreen, SimLive};
-use fab_elec_core::{BoardId, CompId, CompRef, Diag, DocId, NetId, Sel};
+use fab_elec_core::{BoardId, CompId, CompRef, Diag, DocId, ItemId, NetId, Sel};
 use fab_elec_design::{By, Design, DesignOp, Focus, Place, SystemNet, TextEdit, TimeCursor};
 use fab_elec_lang::sys_sim::SimSettings;
 use fab_elec_lang::{SourceMap, UnitState};
@@ -244,6 +244,14 @@ impl RunClock {
 }
 
 #[derive(Clone, Debug)]
+pub struct ProposalBoard {
+    pub unit: BoardId,
+    pub fills: Arc<Vec<ZoneFill>>,
+    /// Sorted zone ids whose published fills still owe a refill.
+    pub pending_zones: Arc<[ItemId]>,
+}
+
+#[derive(Clone, Debug)]
 pub struct ProposalView {
     pub id: ProposalId,
     pub shown: u64,
@@ -254,6 +262,9 @@ pub struct ProposalView {
     pub run: Arc<RunClock>,
     pub docs: Arc<Vec<ProposalDoc>>,
     pub design: Option<Arc<Design>>,
+    /// Ready geometry, shared with the held candidate. Both collections clear with the design.
+    pub boards: Arc<Vec<ProposalBoard>>,
+    pub sheets: Arc<std::collections::BTreeMap<BoardId, Arc<SheetIndex>>>,
     pub created: Arc<Vec<Sel>>,
     /// None until the first verification. While rechecking, the last summary is kept.
     pub checks: Option<Arc<ProposalChecks>>,

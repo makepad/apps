@@ -210,6 +210,9 @@ fn held_proposal_accepts_the_shown_design_in_one_step() {
     let landed = step(&mut engine, &mail);
     assert!(landed.rejected.is_empty() && landed.evals.is_empty(), "accept adopts without evaluating again");
     assert!(Arc::ptr_eq(engine.design(), candidate.design.as_ref().unwrap()), "accept commits the exact design shown");
+    let committed = engine.snapshot();
+    assert!(committed.sheets.iter().all(|s| Arc::ptr_eq(&s.value, &candidate.sheets[&s.unit.unwrap()])),
+        "accept installs the sheet indexes the person saw");
     let entries = &engine.log().entries;
     assert_eq!(entries.len(), 1, "the multi-document proposal takes one undo entry");
     assert_eq!(journal.try_iter().collect::<Vec<_>>(), [
@@ -263,9 +266,61 @@ fn change_doc(engine: &Engine, name: &str, text: String) -> Cmd {
 #[test]
 fn held_proposal_declined_replaced_or_stale_applies_nothing() {
     use fab_elec_host::ProposalState;
-    let (mut engine, mail) = proposal_fixture();
+    let layout = |unit| format!("board(\"{unit}\")\noutline([[[0mm, 0mm], [8mm, 0mm], [8mm, 8mm], [0mm, 8mm], [0mm, 0mm]]])\nzone(\"GND\", [\"F.Cu\"], @board)\n");
+    let mut sources = fab_elec_lang::Sources::new();
+    sources.add("probe.ckt.splash", PROBE_CIRCUIT).unwrap();
+    sources.add("shared.ckt.splash", PROBE_CIRCUIT).unwrap();
+    sources.add("shared.pcb.splash", layout("shared")).unwrap();
+    let (design, docs) = Docs::load(sources, fab_elec_lang::std_libs());
+    let mut engine = Engine::new_held(design, Arc::default(), Arc::default(), Arc::default(), "probe".into()).with_docs(docs).with_app_tools();
+    let mail = Mailbox::default();
     let start = engine.snapshot().docs.clone().unwrap();
-    let (first, shown, _) = propose_probe(&mut engine, &mail);
+    let circuit = start.texts.iter().find(|d| d.name == "probe.ckt.splash").unwrap();
+    let set = vec![
+        DocSet::Replace { name: circuit.name.clone(), base_rev: circuit.rev,
+            text: format!("{}let extra = e.r(2kohm, v33, gnd, {{package: \"0402\"}})\n", circuit.text).into() },
+        DocSet::Add { name: "probe.pcb.splash".into(), text: layout("probe").into() },
+    ];
+    mail.push(Cmd::Propose { set, slot: "schematic".into(), label: "Probe layout".into(),
+        by: fab_elec_host::ProposalAuthor::Local(By::Person), ticket: Ticket(1) });
+    let checking = step(&mut engine, &mail);
+    let [fill] = checking.fills.as_slice() else { panic!("only the shared board owes a committed zone refill") };
+    mail.result(checking.evals[0].run());
+    let ready = step(&mut engine, &mail);
+    let [(Ticket(1), Outcome::Proposed { id: first, shown, .. })] = ready.outcomes.as_slice()
+        else { panic!("the checked two-board proposal is ready: {:?}", ready.rejected) };
+    let (first, shown) = (*first, *shown);
+    let snap = engine.snapshot();
+    let view = &snap.proposals[0];
+    let design = view.design.as_ref().unwrap();
+    let probe = design.unit_by_name("probe").unwrap();
+    let shared = fill.task.unit;
+    assert_eq!(view.boards.len(), 2, "both candidate boards publish fills");
+    for unit in &design.units {
+        let zone = unit.board.as_ref().unwrap().zones[0].id;
+        let board = view.boards.iter().find(|b| b.unit == unit.id).unwrap();
+        assert_eq!(board.fills[0].zone, zone, "the published fill belongs to the candidate unit's zone");
+        assert_eq!(&*board.pending_zones, &[zone], "the candidate lists the zone whose fill is still owed");
+    }
+    let shared_board = view.boards.iter().find(|b| b.unit == shared).unwrap();
+    assert!(Arc::ptr_eq(&shared_board.fills, &snap.of(&snap.fills, shared).unwrap().value), "the unchanged board shares its committed fills");
+    assert!(Arc::ptr_eq(&view.sheets[&shared], &snap.of(&snap.sheets, shared).unwrap().value), "the unchanged circuit shares its committed sheet index");
+    let extra = probe.circuit.comp("extra").expect("the candidate circuit has the added resistor");
+    assert!(view.sheets[&probe.id].rows.comp(extra.id.0).is_some(), "the changed sheet has a row for its new resistor");
+
+    // A results-dependent call consumes the fill early in the step, then publishes its refusal.
+    mail.push(Cmd::Invoke { tool: "elec.zone.stitch".into(), args: vec![], preview: false, by: By::Person, ticket: Ticket(3) });
+    mail.result(fill.run());
+    let mut published = None;
+    let settled = engine.step(mail.take(), &mut |snap| published = Some(snap));
+    assert!(matches!(settled.outcomes.as_slice(), [(Ticket(3), Outcome::Refused(_))]), "the incomplete stitch call ends without editing the board");
+    let after = published.expect("the shared fill publishes the updated proposal");
+    let updated = &after.proposals[0];
+    let board = updated.boards.iter().find(|b| b.unit == shared).unwrap();
+    assert!(board.pending_zones.is_empty() && Arc::ptr_eq(&board.fills, &after.of(&after.fills, shared).unwrap().value)
+        && !Arc::ptr_eq(&board.fills, &shared_board.fills), "the shared board republishes the settled fill and clears its debt");
+    assert_eq!((&updated.checks, updated.shown), (&view.checks, shown), "settling geometry alone preserves the shown checks and revision");
+    assert!(Arc::ptr_eq(&updated.sheets, &view.sheets), "a fill settlement shares the published sheets");
     mail.push(decision(first, shown, false));
     let declined = step(&mut engine, &mail);
     assert!(matches!(declined.outcomes.as_slice(), [(_, Outcome::Declined { id })] if *id == first), "decline answers its ticket");
@@ -279,12 +334,14 @@ fn held_proposal_declined_replaced_or_stale_applies_nothing() {
         assert!(matches!(refused.outcomes.as_slice(), [(_, Outcome::Refused(r))] if r.text.contains("ended")),
             "a declined or replaced id refuses as ended");
     }
-    let circuit = start.texts.iter().find(|d| d.name == "probe.ckt.splash").unwrap();
     let other = format!("// person's edit\n{}", circuit.text);
     mail.push(change_doc(&engine, &circuit.name, other.clone()));
     let edited = step(&mut engine, &mail);
     run(&mut engine, &mail, edited);
-    assert!(matches!(engine.snapshot().proposals[0].state, ProposalState::Stale(_)), "a change to the proposed circuit makes it stale");
+    let snap = engine.snapshot();
+    let stale = &snap.proposals[0];
+    assert!(matches!(stale.state, ProposalState::Stale(_)), "a change to the proposed circuit makes it stale");
+    assert!(stale.design.is_none() && stale.boards.is_empty() && stale.sheets.is_empty(), "a stale proposal drops its drawable data");
     mail.push(decision(third, shown, true));
     let refused = step(&mut engine, &mail);
     assert!(matches!(refused.outcomes.as_slice(), [(_, Outcome::Refused(r))] if r.text.contains("changed")), "stale accept names the conflict");
@@ -313,7 +370,10 @@ fn held_proposal_rechecks_dependencies_and_parks_the_press() {
     mail.result(changed.evals[0].run());
     let recheck = step(&mut engine, &mail);
     assert_eq!(recheck.evals.len(), 1, "the candidate verifies against the new block");
-    let clock = engine.snapshot().proposals[0].run.clone();
+    let snap = engine.snapshot();
+    let checking = &snap.proposals[0];
+    assert!(checking.design.is_none() && checking.boards.is_empty() && checking.sheets.is_empty(), "a recheck clears the previous candidate geometry");
+    let clock = checking.run.clone();
     assert!(first.proposals[0].run.started().is_some() && !Arc::ptr_eq(&clock, &first.proposals[0].run)
         && clock.started().is_none(), "a queued re-verification has its own unstarted clock");
     mail.push(decision(id, shown, true));
@@ -389,6 +449,8 @@ fn held_proposal_rechecks_dependencies_and_parks_the_press() {
     let snap = engine.snapshot();
     assert!(matches!(&snap.proposals[1].state, fab_elec_host::ProposalState::Refused(reason) if reason.contains("draft_load")),
         "a mistake introduced only on re-verification leaves the refusal and its diagnostic on the row");
+    let refused = &snap.proposals[1];
+    assert!(refused.design.is_none() && refused.boards.is_empty() && refused.sheets.is_empty(), "a refused proposal has no drawable data");
     assert!(snap.proposals[0].design.is_some(), "failure of one slot leaves the other ready");
     mail.push(Cmd::Undo);
     let undo = step(&mut engine, &mail);

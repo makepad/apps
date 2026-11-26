@@ -1052,6 +1052,7 @@ impl Engine {
         // Committed results already include all changes up to a preview adoption or fill-dependent action.
         let mut carried = false;
         let mut refreshed = false;
+        let mut committed_fills_changed = false;
         let mut merge_committed = |engine: &mut Self| {
             let mut applied = false;
             for (unit, zone, generation, rules, fill) in committed.drain(..) {
@@ -1063,6 +1064,7 @@ impl Engine {
                     applied = true;
                 }
             }
+            committed_fills_changed |= applied;
             applied
         };
         let mut profiles_changed = false;
@@ -1952,7 +1954,7 @@ impl Engine {
         }
 
         merged |= merge_committed(self);
-        if !self.proposals.is_empty() && (merged || checks_merged || case_changed) {
+        if !self.proposals.is_empty() && (committed_fills_changed || checks_merged || case_changed) {
             proposals_changed |= self.merged_proposal_checks(case_changed);
         }
         if merged || checks_merged {
@@ -2281,11 +2283,12 @@ impl Engine {
             deltas.into_iter().collect()
         };
         let results = engines::update_held(&self.results, &design, &deltas, factories);
+        let sheets = self.preview_sheets(&design);
         let carry = Carry {
             sources_before, libs, factories: self.factories.clone(), sources: verified.sources,
             edit: verified.edit.into(), inverse, evaluated: verified.evaluated, benches, replaced, sites,
         };
-        (Candidate { carry, design, results, created, profiles }, deltas)
+        (Candidate { carry, design, results, sheets, created, profiles }, deltas)
     }
 
     fn finish_preview(&mut self, done: EvalDone, evals: &mut Vec<EvalJob>, rejected: &mut Vec<(String, String)>, outcomes: &mut Vec<(Ticket, Outcome)>) -> bool {
@@ -2302,10 +2305,9 @@ impl Engine {
                 self.refuse_preview(job.sample, Refused { text: diag.message, site }, rejected, outcomes);
             }
             EvalOut::Verified(Ok((verified, inverse))) => {
-                let (Candidate { design, results, created, carry, .. }, deltas) = self.verified_candidate(
+                let (Candidate { design, results, sheets, created, carry, .. }, deltas) = self.verified_candidate(
                     verified, inverse, job.sources, job.libs, done.benches, &done.same_boards, done.placed, false,
                 );
-                let sheets = self.preview_sheets(&design);
                 let seq = job.sample.seq;
                 if let Some((ticket, _)) = self.preview_tickets.remove(&job.sample.tag) {
                     outcomes.push((ticket, Outcome::Previewed { tag: job.sample.tag }));

@@ -1202,7 +1202,7 @@ impl Desk {
         let Some(pool) = &self.load_pool else { return };
         self.loads.start(|request| {
             let worker = request.clone();
-            match pool.submit_stepped_frame_job(Class::Visible, move || Self::revision_steps(worker, makepad_score_live::EVAL_SLICE)) {
+            match pool.submit_stepped_frame_job(Class::Visible, move || { let mut step = Self::revision_steps(worker, makepad_score_live::EVAL_SLICE); std::future::poll_fn(move |_| step()) }) {
                 Ok(job) => { self.loading = Some(request); Some(job) }
                 Err(error) => { log!("score load: {error}"); None }
             }

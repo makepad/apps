@@ -1,16 +1,17 @@
-# VJ Effects — the working contract
+# VJ effects: the effect document contract
 
-This file is the coordination contract for agents working on the VJ effect
-renderstack in parallel. Read it top to bottom before touching anything.
+This is the reference for the VJ effect renderstack: what an effect
+document is, the laws every shipped preset keeps, the shader hooks and
+their inputs, and the engines a document drives. The crate's code and
+tests cite its sections by name.
 
-**Editing documents while the VJ runs:** `apps/vj/LIVECODING.md`. Drop a
-`.splash` into `local/vjfx/` (or edit one in `resources/effects/`) and the
-store publishes a new revision of `vjfx/<file-stem>` without copying the
-file; the grid tile, its animated thumbnail and any slot RUNNING that
-document all follow within a second, and the compile verdict —
-`compile ok` or the shader compiler's own error text — lands in
-`local/vjfx/status/<stem>.status`. This file still owns what a document
-IS; that one owns the edit → live cycle.
+**Editing documents while the VJ runs:** drop a `.splash` into
+`local/vjfx/` (or edit one in `resources/effects/`) and the store
+publishes a new revision of `vjfx/<file-stem>` without copying the file;
+the grid tile, its animated thumbnail and any slot RUNNING that document
+all follow within a second, and the compile verdict — `compile ok` or the
+shader compiler's own error text — lands in
+`local/vjfx/status/<stem>.status`.
 
 ## THE FIRST THING TO KNOW: a document carries its own shader
 

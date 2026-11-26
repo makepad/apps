@@ -8068,6 +8068,7 @@ mod far_tier_shading {
         let frames = Rc::new(Cell::new((0, 0)));
         let (finished, drawn) = (done.clone(), frames.clone());
         let mut state: Option<(WindowHandle, DrawPass, DrawList2d, [(FabPrinterCamera, VirtualView); 4])> = None;
+        let mut viewport = None;
         let mut phase = 0;
         let size = dvec2(640.0, 360.0);
         let cx = Rc::new(RefCell::new(Cx::new(Box::new(move |cx, event| {
@@ -8109,6 +8110,39 @@ mod far_tier_shading {
                 let elapsed = start.elapsed();
                 let counts = cameras.each_ref().map(|(_, v)| v.recordings());
                 let dirty = cameras.each_ref().map(|(_, v)| cx.passes[v.pass().draw_pass_id()].paint_dirty);
+                if phase == 3 {
+                    // Record the viewport after the timed paints. Fit the same deposited cut to
+                    // a small target so each stream has beads in the viewport's far tier.
+                    let target = viewport.insert(Target::new(&mut cx, FAR));
+                    let [min, max] = preview.bounds.map(|p| vec3(p[0], p[1], p[2]) * 0.001);
+                    let mut eye = fab::Camera::default();
+                    eye.frame_bounds(&fab::api::Aabb { min, max }, FAR.0 as f32 / FAR.1 as f32);
+                    let frame = PrintFrame::camera(preview.clone(), next, fab_plate::ColourMode::Model, None).unwrap();
+                    target.paint(&mut cx, &frame, &TileLight::default(), &eye, false);
+
+                    // Both far shaders use the same quad mesh. Identify each stream by the
+                    // retained bead buffer and count the instance ranges its draw submitted.
+                    let quad = target.far.draw_vars.geometry_id.expect("the far tier has a quad mesh");
+                    let far_counts = |pass: &DrawPass| {
+                        let id = cx.passes[pass.draw_pass_id()].main_draw_list_id.unwrap();
+                        let items = &cx.draw_lists[id].draw_items;
+                        BeadStream::ALL.map(|stream| {
+                            let buffer = preview.beads.of(stream).id();
+                            (0..items.len()).map(|i| &items[i]).filter(|item| {
+                                item.kind.draw_call().and_then(|c| c.geometry_id) == Some(quad)
+                                    && item.retained_instances.as_ref().is_some_and(|r| r.id() == buffer)
+                            }).map(|item| {
+                                if item.instance_ranges.is_empty() { item.retained_instance_count }
+                                else { item.instance_ranges.iter().map(|r| r.len()).sum() }
+                            }).sum::<usize>()
+                        })
+                    };
+                    let viewport_far = far_counts(&target.pass);
+                    assert!(viewport_far.iter().all(|&n| n > 0), "the viewport draws all three far streams at the camera cut: {viewport_far:?}");
+                    let [surface, lining, core] = far_counts(cameras[0].1.pass());
+                    assert!(surface > 0, "the virtual camera draws far surface beads");
+                    assert_eq!([lining, core], [0, 0], "the virtual camera omits far Lining and Core instances");
+                }
                 cx.end_pass_sized_turtle();
                 list.end(&mut cx);
                 cx.end_pass(pass);

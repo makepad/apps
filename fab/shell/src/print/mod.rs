@@ -1771,35 +1771,58 @@ impl PrintRefusals {
     }
 }
 
-/// The latest snapshots by printer choice, in insertion order.
+struct PrinterReport {
+    id: PrinterChoice,
+    epoch: u64,
+    snapshot: Arc<fab_printer_link::Snapshot>,
+    handed: Option<(String, u64)>,
+}
+
+/// The latest reports and unacknowledged Print commands, in insertion order.
 #[derive(Default)]
-pub struct Printers(Vec<(PrinterChoice, u64, Arc<fab_printer_link::Snapshot>)>);
+pub struct Printers(Vec<PrinterReport>);
 
 impl Printers {
+    fn entry(&self, choice: &PrinterChoice) -> Option<&PrinterReport> {
+        self.0.iter().find(|e| &e.id == choice)
+    }
+
     pub fn get(&self, choice: &PrinterChoice) -> Option<&Arc<fab_printer_link::Snapshot>> {
-        self.0.iter().find(|(id, _, _)| id == choice).map(|(_, _, snapshot)| snapshot)
+        Some(&self.entry(choice)?.snapshot)
     }
 
     pub fn get_mut(&mut self, choice: &PrinterChoice) -> Option<&mut Arc<fab_printer_link::Snapshot>> {
-        self.0.iter_mut().find(|(id, _, _)| id == choice).map(|(_, _, snapshot)| snapshot)
+        Some(&mut self.0.iter_mut().find(|e| &e.id == choice)?.snapshot)
     }
 
     pub fn epoch_of(&self, choice: &PrinterChoice) -> Option<u64> {
-        self.0.iter().find(|(id, _, _)| id == choice).map(|(_, epoch, _)| *epoch)
+        Some(self.entry(choice)?.epoch)
+    }
+
+    pub fn handed(&self, choice: &PrinterChoice) -> Option<&(String, u64)> {
+        self.entry(choice)?.handed.as_ref()
+    }
+
+    pub fn hand_to(&mut self, choice: &PrinterChoice, job: String, link_send: u64) {
+        let entry = self.0.iter_mut().find(|e| &e.id == choice).expect("dispatch requires a current report");
+        entry.handed = Some((job, link_send));
     }
 
     pub fn set(&mut self, choice: &PrinterChoice, epoch: u64, snapshot: Arc<fab_printer_link::Snapshot>) {
-        if let Some((_, previous_epoch, previous)) = self.0.iter_mut().find(|(id, _, _)| id == choice) {
-            *previous_epoch = epoch;
-            *previous = snapshot;
+        if let Some(entry) = self.0.iter_mut().find(|e| &e.id == choice) {
+            if entry.epoch != epoch || entry.handed.as_ref().is_some_and(|(_, send)| snapshot.job_sends >= *send) {
+                entry.handed = None;
+            }
+            entry.epoch = epoch;
+            entry.snapshot = snapshot;
         } else {
-            self.0.push((choice.clone(), epoch, snapshot));
+            self.0.push(PrinterReport { id: choice.clone(), epoch, snapshot, handed: None });
         }
     }
 
     pub fn remove(&mut self, choice: &PrinterChoice) -> Option<Arc<fab_printer_link::Snapshot>> {
-        let index = self.0.iter().position(|(id, _, _)| id == choice)?;
-        Some(self.0.remove(index).2)
+        let index = self.0.iter().position(|e| &e.id == choice)?;
+        Some(self.0.remove(index).snapshot)
     }
 
     pub fn clear(&mut self) {
@@ -1950,7 +1973,7 @@ pub enum PrintAction {
     /// A queued job's Start: ask about the plate first (None: not now).
     AskStartJob(Option<String>),
     /// Start this queued job now: the plate is clear.
-    StartJob(String),
+    StartJob { id: String, ticket: PrintTicket },
     /// Take this queued job out of the queue, off the disk too.
     RemoveJob(String),
     /// The job is over and read: its card goes.
@@ -2253,7 +2276,10 @@ fn apply_play(state: &mut PrintState, action: &PrintAction) -> bool {
             follow::place(state, Cx::time_now());
         }
         PrintAction::AskStartJob(id) => state.follow.confirm_start = id.clone(),
-        PrintAction::StartJob(_) => state.follow.confirm_start = None,
+        PrintAction::StartJob { id, ticket } if state.follow.confirm_start.as_ref() == Some(id) => {
+            state.follow.confirm_start = None;
+            if ticket.printer != state.links.picked { return true; }
+        }
         PrintAction::RemoveJob(_) => {}
         _ => return false,
     }

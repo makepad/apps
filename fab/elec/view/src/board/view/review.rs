@@ -2,7 +2,7 @@
 //! with the pane until Back, so a comparison never becomes a source of edit geometry.
 use super::*;
 use super::super::shared::BoardSource;
-use crate::snapshot::ProposalView;
+use crate::{canvas::pane::review_chip, snapshot::ProposalView};
 use fab_elec_board::ZoneFill;
 
 #[derive(Default)]
@@ -14,6 +14,7 @@ pub(super) struct Comparison {
     fills: Weak<Vec<ZoneFill>>,
     created: Weak<Vec<Sel>>,
     drawn: Option<Arc<BoardDraw>>,
+    preparing: bool,
     pub(super) emphasis: Option<ItemStates>,
     pub(super) caption: String,
 }
@@ -24,10 +25,6 @@ impl Comparison {
         let unit = pane_unit.or_else(|| design.units.iter().find(|u| u.board.is_some()).map(|u| u.id));
         let board = unit.and_then(|id| design.unit(id)?.board.as_ref());
         let results = unit.and_then(|id| view.boards.iter().find(|b| b.unit == id));
-        self.caption = format!("Previewing {}", view.label);
-        if pane_unit.is_some() && board.is_none() { self.caption.push_str(" · This proposal removes this board"); }
-        let owed: usize = view.boards.iter().map(|b| b.pending_zones.len()).sum();
-        if owed != 0 { self.caption.push_str(&format!(" · {owed} zone{} not refilled yet", if owed == 1 { "" } else { "s" })); }
         if let Some((board, results)) = board.zip(results) {
             BoardDraws::set_source(cx, BoardSource::Proposal(view.id), board.clone(), results.fills.clone());
             if self.board.as_ptr() != Arc::as_ptr(board) || self.created.as_ptr() != Arc::as_ptr(&view.created) {
@@ -56,8 +53,24 @@ impl Comparison {
         self.bound = Arc::downgrade(view);
     }
 
+    /// Only a finished drawing for both proposed Arcs can use the proposal's item rows.
+    fn picture(&mut self, cx: &mut Cx, view: &Arc<ProposalView>, unit: Option<BoardId>,
+        live: Option<&Arc<BoardDraw>>, chip: &WidgetRef) -> Option<Arc<BoardDraw>> {
+        let rebound = self.bound.as_ptr() != Arc::as_ptr(view) || self.pane_unit != unit;
+        if rebound { self.bind(cx, view, unit); }
+        let current = self.current(cx, view);
+        let present = self.board.strong_count() != 0;
+        let preparing = present && current.is_none();
+        if rebound || self.preparing != preparing {
+            self.preparing = preparing;
+            self.caption = review_chip::caption(view, !present && unit.is_some(), preparing.then_some("drawing the proposal"));
+            chip.label(cx, ids!(preview_caption)).set_text(cx, &self.caption);
+        }
+        if preparing { live.or(self.drawn.as_ref()).cloned() } else { current }
+    }
+
     pub(super) fn shown_emphasis(&mut self) -> Option<&mut ItemStates> {
-        self.drawn.as_ref().filter(|d| Arc::as_ptr(&d.board) == self.board.as_ptr())?;
+        if self.preparing { return None; }
         self.emphasis.as_mut()
     }
 
@@ -103,16 +116,7 @@ impl BoardPane {
             self.st.hover_pour = false;
         }
         let review = self.st.review.get_or_insert_with(Comparison::default);
-        let rebound = review.bound.as_ptr() != Arc::as_ptr(view) || review.pane_unit != self.st.unit;
-        if rebound {
-            review.bind(cx, view, self.st.unit);
-            self.review_chip.label(cx, ids!(caption)).set_text(cx, &review.caption);
-        }
-        // Keep the last finished picture while the pool prepares this board. An absent
-        // board is deliberately empty. Emphasis belongs only to the bound candidate board.
-        let draw = review.board.upgrade().and_then(|_| review.current(cx, view)
-            .or_else(|| review.drawn.clone()).or_else(|| self.st.drawn.clone()));
-        if let Some(draw) = draw {
+        if let Some(draw) = review.picture(cx, view, self.st.unit, self.st.drawn.as_ref(), &self.review_chip) {
             if !review.drawn.as_ref().is_some_and(|old| Arc::ptr_eq(old, &draw)) {
                 let new_picture = review.drawn.as_ref().is_none_or(|old|
                     !Arc::ptr_eq(&old.batch, &draw.batch));
@@ -135,29 +139,7 @@ impl BoardPane {
                 self.review_bar.draw_abs(cx, Rect { pos: rect.pos + dvec2(0., rect.size.y - height), size: dvec2(rect.size.x, height) });
             }
         }
-        self.draw_review_chip(cx, scope, rect);
-    }
-
-    fn draw_review_chip(&self, cx: &mut Cx2d, scope: &mut Scope, rect: Rect) {
-        cx.widget_tree_insert_child(self.uid, live_id!(review_chip), self.review_chip.clone());
-        let mut walk = self.review_chip.walk(cx).with_abs_pos(rect.pos + dvec2(STRIP_INSET, STRIP_TOP));
-        let room = (rect.size.x - 2.0 * STRIP_INSET).max(0.0);
-        let fit = makepad_widgets_core::width_override::WidthOverride {
-            width: Some(Size::fit()), visible: Some(true), ..Default::default()
-        };
-        let caption = self.review_chip.child(id!(caption));
-        let slot = self.review_chip.child(id!(back_slot));
-        let back = slot.child(id!(back)).measure_width(cx, Some(&fit)).unwrap_or(room).ceil();
-        let layout = self.review_chip.borrow::<View>().unwrap().layout;
-        let inside = (room - layout.padding.width()).max(0.);
-        let show_caption = inside > back + layout.spacing;
-        if caption.visible() != show_caption { caption.set_visible(cx, show_caption); }
-        slot.borrow_mut::<View>().unwrap().walk.width = Size::Fixed(back.min(inside));
-        // At the sash's narrowest, even Back needs more than one line. Give it the
-        // entire inner width there; the Board's semantic value still has the full caption.
-        let words = if show_caption { caption.measure_width(cx, Some(&fit)).unwrap_or(inside) + layout.spacing } else { 0. };
-        walk.width = Size::Fixed((words + back + layout.padding.width()).ceil().min(room));
-        self.review_chip.draw_walk_all(cx, scope, walk);
+        review_chip::draw(cx, scope, self.uid, &self.review_chip, rect);
     }
 
     pub(super) fn comparison_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
@@ -166,7 +148,7 @@ impl BoardPane {
             BoardDraws::poll(cx);
             let changed = match (&self.st.review, &proposal) {
                 (Some(r), Some(p)) => r.bound.as_ptr() != Arc::as_ptr(p)
-                    || r.current(cx, p).is_some_and(|d| r.drawn.as_ref().is_none_or(|old| !Arc::ptr_eq(old, &d))),
+                    || r.current(cx, p).is_some_and(|d| r.preparing || r.drawn.as_ref().is_none_or(|old| !Arc::ptr_eq(old, &d))),
                 _ => true,
             };
             if changed { self.redraw(cx); }
@@ -174,9 +156,7 @@ impl BoardPane {
         let mut back = false;
         if let Some(view) = &proposal {
             if self.st.review.as_ref().and_then(|r| r.bound.upgrade()).is_some_and(|shown| shown.id == view.id) {
-                let actions = cx.capture_actions(|cx| self.review_chip.handle_event(cx, event, scope));
-                let button = self.review_chip.button(cx, ids!(back_slot.back));
-                back = button.clicked(&actions) || matches!(event, Event::Actions(actions) if button.clicked(actions));
+                back = review_chip::back(cx, event, scope, &self.review_chip);
             }
         }
         for input in self.pane.navigation(cx, event, self.draw_bg.area()) {
@@ -211,34 +191,52 @@ mod tests {
                 pending_zones: Arc::from([board.zones[0].id]) }]), sheets: Arc::default(),
             created: Arc::new(vec![Sel::Comp(CompRef { board: unit.id, comp: part.comp })]), checks: None });
         let mut cx = Cx::new(Box::new(|_, _| {}));
-        let mut review = Comparison::default();
-        review.bind(&mut cx, &view, None);
-        assert!(review.unit == Some(unit.id) && review.board.as_ptr() == Arc::as_ptr(board), "an unassigned pane follows the first candidate board");
-        assert!(review.caption.contains("Copper") && review.caption.contains("1 zone not refilled yet"), "the chip names the proposal and its real refill debt");
-        let emphasis = review.emphasis.as_mut().unwrap();
-        assert_eq!(emphasis.row(part.id.ix())[1], 1.0, "the created component emphasizes its placement's candidate row");
-        emphasis.take_dirty();
-        Arc::make_mut(&mut Arc::make_mut(&mut view).boards)[0].pending_zones = Arc::default();
-        review.bind(&mut cx, &view, Some(unit.id));
-        assert!(!review.caption.contains("refilled") && !review.emphasis.as_ref().unwrap().is_dirty(),
-            "settling fills updates the chip and keeps the same emphasis rows");
-        review.bind(&mut cx, &view, Some(BoardId(unit.id.0 + 1)));
-        assert!(review.board.upgrade().is_none() && review.emphasis.is_none() && review.caption.contains("removes this board"),
-            "a removed pane unit stays empty even when another candidate board exists");
-
-        // Exercise the chip's actual layout, including the button's themed text and padding.
         let pane = cx.with_vm(|vm| {
             makepad_widgets_core::script_mod_with(vm, Default::default(), &[makepad_widgets_pickers::pickers_mod]);
             crate::board::script_mod(vm);
             BoardPane::script_new_with_default(vm)
         });
+        BoardDraws::set_templates(&mut cx, Templates { stroke: StrokeTemplate::packed(), pad: PadTemplate::packed(), tri: TriTemplate::packed() });
+        BoardDraws::set_board(&mut cx, board.clone(), Arc::default());
+        let live = loop {
+            BoardDraws::poll(&mut cx);
+            if let Some(draw) = BoardDraws::current(&mut cx, unit.id) { break draw; }
+            assert!(cx.get_global::<BoardDraws>().drawing(), "the live fallback has a drawing in progress");
+            std::thread::yield_now();
+        };
+        let mut review = Comparison::default();
+        let fallback = review.picture(&mut cx, &view, None, Some(&live), &pane.review_chip);
+        assert!(fallback.is_some_and(|p| Arc::ptr_eq(&p, &live)) && review.shown_emphasis().is_none(),
+            "the installed live board stays visible without candidate emphasis while the pool draws");
+        assert!(review.unit == Some(unit.id) && review.board.as_ptr() == Arc::as_ptr(board), "an unassigned pane follows the first candidate board");
+        let caption = &review.caption;
+        assert!(caption.contains("Copper") && caption.contains("1 zone not refilled yet") && caption.ends_with("drawing the proposal"), "the chip names the proposal and its real refill debt");
+        let emphasis = review.emphasis.as_mut().unwrap();
+        assert_eq!(emphasis.row(part.id.ix())[1], 1.0, "the created component emphasizes its placement's candidate row");
+        emphasis.take_dirty();
+        Arc::make_mut(&mut Arc::make_mut(&mut view).boards)[0].pending_zones = Arc::default();
+        while review.current(&mut cx, &view).is_none() {
+            assert!(cx.get_global::<BoardDraws>().drawing(), "the proposed board has a drawing in progress");
+            BoardDraws::poll(&mut cx);
+            std::thread::yield_now();
+        }
+        let finished = review.picture(&mut cx, &view, Some(unit.id), Some(&live), &pane.review_chip).unwrap();
+        assert!(!Arc::ptr_eq(&finished, &live) && review.shown_emphasis().is_some() && !review.caption.contains("drawing the proposal"),
+            "only the finished candidate shows its own emphasis and clears the drawing notice");
+        assert!(!review.caption.contains("refilled") && !review.emphasis.as_ref().unwrap().is_dirty(),
+            "settling fills updates the chip and keeps the same emphasis rows");
+        let absent = review.picture(&mut cx, &view, Some(BoardId(unit.id.0 + 1)), Some(&live), &pane.review_chip);
+        assert!(absent.is_none() && review.emphasis.is_none() && review.caption.contains("removes this board"),
+            "a removed pane unit stays empty even when another candidate board exists");
+
+        // Exercise the chip's actual layout, including the button's themed text and padding.
         let pass = DrawPass::new(&mut cx);
         let mut list = DrawList2d::new(&mut cx);
         let layout = |cx: &mut Cx, list: &mut DrawList2d, text: &str, width: f64| {
             let size = dvec2(width, 128.0);
             pass.set_size(cx, size);
-            let caption = pane.review_chip.child(id!(caption));
-            let back = pane.review_chip.child(id!(back_slot)).child(id!(back));
+            let caption = pane.review_chip.child(id!(preview_caption));
+            let back = pane.review_chip.child(id!(preview_back_slot)).child(id!(preview_back));
             caption.set_text(cx, text);
             let event = DrawEvent::default();
             let mut draw = CxDraw::new(cx, &event);
@@ -246,7 +244,7 @@ mod tests {
             frame.begin_pass(&pass, Some(1.0));
             list.begin_always(&mut frame);
             frame.begin_root_turtle(size, Layout::flow_down());
-            pane.draw_review_chip(&mut frame, &mut Scope::empty(), Rect { pos: dvec2(0., 0.), size });
+            review_chip::draw(&mut frame, &mut Scope::empty(), pane.uid, &pane.review_chip, Rect { pos: dvec2(0., 0.), size });
             frame.end_pass_sized_turtle();
             list.end(&mut frame);
             frame.end_pass(&pass);

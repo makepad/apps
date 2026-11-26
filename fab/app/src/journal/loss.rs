@@ -24,17 +24,39 @@ pub(super) struct Note {
 impl Note {
     // A local range has no disk identity. Once reported, keep those rows
     // queued until exit. A writer with a known prefix can still drain.
-    pub(super) fn cut(dir: &Path, orders: &mut Orders) -> Option<Self> {
+    pub(super) fn cut(dir: &Path, orders: &mut Orders) -> Option<Vec<Self>> {
         let plate = dir.parent().and_then(plate_id).map(str::to_owned);
-        let from = *orders.outstanding.first()?;
-        let to = *orders.outstanding.last()?;
-        orders.cut_without_prefix = orders.prefix.is_none();
-        let prefix = orders.prefix.unwrap_or(0);
-        let range = Range { from: from + prefix, to: to + prefix, count: orders.outstanding.len() as u64, local: orders.prefix.is_none() };
-        static SERIAL: AtomicU64 = AtomicU64::new(0);
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-        let id = format!("{:x}-{:x}-{:x}", now.as_nanos(), std::process::id(), SERIAL.fetch_add(1, Ordering::Relaxed));
-        Some(Self { id, plate, time: now.as_millis() as u64, range })
+        let &last = orders.outstanding.last()?;
+        let mut notes = Vec::new();
+        let mut add = |first: u64, end: u64, base: Option<u64>, count: u64| {
+            if count == 0 { return }
+            let mut pending = orders.outstanding.range(first..=end);
+            let from = *pending.next().expect("a nonempty segment at the cut");
+            let to = pending.next_back().copied().unwrap_or(from);
+            let absolute = |n| base.map_or(n, |b| b + (n - first));
+            let range = Range { from: absolute(from), to: absolute(to), count, local: base.is_none() };
+            static SERIAL: AtomicU64 = AtomicU64::new(0);
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+            let id = format!("{:x}-{:x}-{:x}", now.as_nanos(), std::process::id(), SERIAL.fetch_add(1, Ordering::Relaxed));
+            notes.push(Self { id, plate: plate.clone(), time: now.as_millis() as u64, range });
+        };
+        let mut next = 1;
+        let mut remaining = orders.outstanding.len() as u64;
+        for s in &orders.segments.0 {
+            // Beyond a full segment every slot has been reserved. Count without
+            // walking the queue on the UI thread during forced quit.
+            let count = if last > s.last { s.last + 1 - s.first - s.spent } else { remaining };
+            add(s.first, s.last.min(last), Some(s.base), count);
+            remaining -= count;
+            next = s.last + 1;
+            if remaining == 0 { break }
+        }
+        if remaining != 0 {
+            add(next, last, None, remaining);
+            // Unclaimed locals have no disk identity. They may never acquire one after the cut.
+            orders.cut_without_prefix = true;
+        }
+        Some(notes)
     }
 
     fn fields(&self, range: Range) -> Vec<(&'static str, Value)> {
@@ -92,7 +114,7 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
 
 // Make each missing directory entry durable as well, including a working
 // plate's very first store folder. A non-directory at the destination fails.
-fn ensure_dir(dir: &Path) -> io::Result<()> {
+pub(super) fn ensure_dir(dir: &Path) -> io::Result<()> {
     if dir.as_os_str().is_empty() { return Ok(()) }
     match fs::symlink_metadata(dir) {
         Ok(m) if m.is_dir() => Ok(()),
@@ -112,33 +134,34 @@ fn ensure_dir(dir: &Path) -> io::Result<()> {
 }
 
 pub(super) struct Attempt {
-    note: Note,
+    notes: Vec<(Note, AtomicU8)>,
     dirs: Vec<PathBuf>,
-    tried: AtomicU8,
 }
 
 impl Attempt {
-    pub(super) fn new(note: Note, journal: &Path, settings: Option<&Path>) -> Self {
-        let dirs = match (journal.parent(), note.plate.as_deref()) {
+    pub(super) fn new(notes: Vec<Note>, journal: &Path, settings: Option<&Path>) -> Self {
+        let dirs = match (journal.parent(), notes[0].plate.as_deref()) {
             (Some(plate), Some(id)) => locations(plate, id, settings).collect(),
             _ => Vec::new(),
         };
-        Self { note, dirs, tried: 0.into() }
+        Self { notes: notes.into_iter().map(|n| (n, 0.into())).collect(), dirs }
     }
 
     pub(super) fn write(&self) {
-        for (i, dir) in self.dirs.iter().enumerate() {
-            self.tried.store(i as u8 + 1, Ordering::Release);
-            if self.note.write(dir).is_ok() { break }
+        for (note, tried) in &self.notes {
+            for (i, dir) in self.dirs.iter().enumerate() {
+                tried.store(i as u8 + 1, Ordering::Release);
+                if note.write(dir).is_ok() { break }
+            }
         }
     }
 
-    pub(super) fn count(&self) -> u64 { self.note.range.count }
+    pub(super) fn count(&self) -> u64 { self.notes.iter().map(|(n, _)| n.range.count).sum() }
 
     pub(super) fn summary(&self) -> String {
-        let paths: Vec<_> = self.dirs[..self.tried.load(Ordering::Acquire) as usize].iter()
-            .map(|dir| dir.join(self.note.file()).display().to_string().escape_debug().to_string()).collect();
-        format!("{} for {} (paths tried: {})", self.note.range.count, self.note.plate.as_deref().unwrap_or("unknown plate").escape_debug(),
+        let paths: Vec<_> = self.notes.iter().flat_map(|(n, tried)| self.dirs[..tried.load(Ordering::Acquire) as usize].iter()
+            .map(move |dir| dir.join(n.file()).display().to_string().escape_debug().to_string())).collect();
+        format!("{} for {} (paths tried: {})", self.count(), self.notes[0].0.plate.as_deref().unwrap_or("unknown plate").escape_debug(),
             if paths.is_empty() { "none".into() } else { paths.join(", ") })
     }
 }
@@ -239,6 +262,10 @@ impl Recovery {
                 if t.is_file() { Note::read(&path, id) } else { Err(invalid()) }
             });
             let Ok(note) = result else { skipped(&path, log); continue };
+            if note.range.to >> LIFE_BITS >= LAST_LIFE {
+                skipped(&path, log);
+                continue
+            }
             if !note.range.local {
                 let (first, last) = self.known.get_or_insert((note.range.from, note.range.to));
                 *first = (*first).min(note.range.from);
@@ -248,6 +275,8 @@ impl Recovery {
         }
         Ok(())
     }
+
+    pub(super) fn highest(&self) -> u64 { self.notes.iter().map(|(_, n)| n.range.to).max().unwrap_or(0) }
 
     pub(super) fn is_empty(&self) -> bool { self.notes.is_empty() }
 
@@ -259,16 +288,23 @@ impl Recovery {
         if self.notes.is_empty() { return }
         if row.get("kind").and_then(Value::as_str) == Some("lost") {
             if row.get("cause").and_then(Value::as_str) == Some("unwritten") {
-                if let Some(id) = row.get("note").and_then(Value::as_str) { self.seen.insert(id.to_owned()); }
+                if let Some(id) = row.get("note").and_then(Value::as_str) {
+                    self.seen.insert(id.to_owned());
+                    return
+                }
             }
-        } else if self.known.is_some_and(|(first, last)| first <= order && order <= last) {
+            // Both torn repairs and empty repair markers (which have no note)
+            // occupy a producer local in a packed life.
+            if order >> LIFE_BITS == 0 { return }
+        }
+        if self.known.is_some_and(|(first, last)| first <= order && order <= last) {
             self.survived.insert(order);
         }
     }
 
     pub(super) fn finish(mut self, writer: &Writer, mut highest: u64, log: &mut impl FnMut(String)) -> u64 {
         for (path, note) in self.notes {
-            if note.apply(writer, &mut highest, &mut self.seen, &self.survived, &path).is_err() {
+            if note.apply(writer, &mut highest, &mut self.seen, &self.survived, &path, log).is_err() {
                 skipped(&path, log);
             }
         }
@@ -278,15 +314,10 @@ impl Recovery {
 
 impl Note {
     fn apply(self, writer: &Writer, highest: &mut u64, seen: &mut BTreeSet<String>,
-        survived: &BTreeSet<u64>, path: &Path) -> io::Result<()> {
+        survived: &BTreeSet<u64>, path: &Path, log: &mut impl FnMut(String)) -> io::Result<()> {
         if !seen.contains(&self.id) {
             let range = self.range;
-            let prefix = if range.local { *highest } else { (*highest).max(range.to) };
-            // Both the marker and the next real record need a representable order.
-            let order = prefix.checked_add(1).filter(|n| *n < i64::MAX as u64).ok_or_else(invalid)?;
-            // Even if this marker cannot be written, new calls must not reuse
-            // the note's absolute orders and look like successful old retries.
-            *highest = prefix;
+            let order = writer.next_startup_order(highest, log)?;
             ensure_dir(&writer.dir)?;
             let lost = if range.local { range } else { range.missing(survived) };
             let mut fields = self.fields(lost);

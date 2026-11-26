@@ -36,17 +36,22 @@ pub(super) struct SettleWaiter {
 /// Subscribe for a record the reader has already found on disk. Until restart has
 /// published its prefix, every such record predates this writer's reservations.
 pub(crate) fn watch_settlement(dir: &Path, order: u64, notify: &SettleNotice) {
-    let remaining = writer_progress(dir).map_or(0, |progress| {
-        let mut orders = progress.orders.lock().unwrap();
-        let Some(through) = orders.prefix.and_then(|prefix| order.checked_sub(prefix)) else { return 0 };
-        let remaining = orders.outstanding.range(..=through).count();
-        if remaining > 0 {
-            orders.waiters.retain(|w| w.notify.strong_count() > 0);
-            orders.waiters.push(SettleWaiter { through, remaining, notify: Arc::downgrade(notify) });
-        }
-        remaining
-    });
+    let remaining = writer_progress(dir).map_or(0, |p| subscribe(&p, order, notify));
     notify(remaining);
+}
+
+pub(super) fn subscribe(progress: &Progress, order: u64, notify: &SettleNotice) -> usize {
+    let mut orders = progress.orders.lock().unwrap();
+    let Some(through) = orders.segments.through(order) else { return 0 };
+    // An order in a higher foreign life can be ahead of locals not reserved yet.
+    // A later producer must not satisfy this subscription in place of an earlier one.
+    let through = through.min(orders.outstanding.last().copied().unwrap_or(0));
+    let remaining = orders.outstanding.range(..=through).count();
+    if remaining > 0 {
+        orders.waiters.retain(|w| w.notify.strong_count() > 0);
+        orders.waiters.push(SettleWaiter { through, remaining, notify: Arc::downgrade(notify) });
+    }
+    remaining
 }
 
 // Called after sync. Deliver outside the writer's lock. Dropping the subscription

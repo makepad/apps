@@ -608,11 +608,13 @@ pub(crate) mod journal {
         Rebuilt(u64, Result<ReplayCopy, String>),
     }
 
-    fn error_reason(kind: io::ErrorKind) -> &'static str {
-        match kind {
-            io::ErrorKind::StorageFull => "the disk is full",
-            io::ErrorKind::PermissionDenied => "permission was denied",
-            io::ErrorKind::NotFound => "the journal file is missing",
+    fn error_reason(kind: impl Into<crate::journal::Failure>) -> &'static str {
+        use crate::journal::Failure::*;
+        match kind.into() {
+            NoFreeLives => "this journal has no free writer lives",
+            Io(io::ErrorKind::StorageFull) => "the disk is full",
+            Io(io::ErrorKind::PermissionDenied) => "permission was denied",
+            Io(io::ErrorKind::NotFound) => "the journal file is missing",
             _ => "the journal could not be read or written",
         }
     }
@@ -1408,7 +1410,7 @@ pub(crate) mod journal {
             assert!(!f.calls.answers.remove(&3).unwrap().ok);
             assert!(!store.home.exists());
 
-            f.browser.tool(&mut f.calls, 4, "journal_replay", &ask(rec(4)));
+            f.browser.tool(&mut f.calls, 4, "journal_replay", &ask(rec(crate::journal::at(1, 4) as i64)));
             f.pump_until(false, |f| f.browser.ready.is_some());
             let (file, name) = f.browser.project_to_open().unwrap();
             assert_eq!(name, "Bracket (before fab.workspace_edit)");
@@ -1427,18 +1429,18 @@ pub(crate) mod journal {
             let log = fs::read_to_string(store.dir(folder).join("journal/records.jsonl")).unwrap();
             let first = parse(log.lines().next().unwrap());
             assert_eq!(first.get("kind").and_then(Value::as_str), Some("checkpoint"));
-            assert_eq!(first.get("order").and_then(Value::as_u64), Some(1));
+            assert_eq!(first.get("order").and_then(Value::as_u64), Some(crate::journal::at(1, 1)));
             f.answer_open(true);
             let answer = wire_value(f.calls.answers.remove(&4).unwrap());
             assert_eq!(answer, obj(vec![("plate", s(&name))]));
             assert_eq!(contents(&source), before);
 
             // The effect includes the new file and gets its own reservation time.
-            f.press_replay(5);
+            f.press_replay(crate::journal::at(1, 5));
             f.update_until(|f| f.browser.ready.is_some());
             let (file, name) = f.browser.project_to_open().unwrap();
             let row = fs::read_to_string(dir.join("records.jsonl")).unwrap().lines()
-                .map(parse).find(|row| row.get("order").and_then(Value::as_u64) == Some(5)).unwrap();
+                .map(parse).find(|row| row.get("order").and_then(Value::as_u64) == Some(crate::journal::at(1, 5))).unwrap();
             let ms = row.get("time_ms").unwrap().as_u64().unwrap();
             assert_eq!(name, format!("Bracket (as of {})", makepad_civil_time::local_or_utc((ms / 1000) as i64).hm()));
             assert_eq!(fs::read(file.with_file_name("kept.txt")).unwrap(), b"recorded effect");
@@ -1461,23 +1463,23 @@ pub(crate) mod journal {
             let next = Call::begin(&live, By::Person, "fab.params", obj(vec![]));
             let later = Binding::new(next.clone());
             next.done("ok", String::new());  // Order 5 must not hold a replay through 4.
-            f.press_replay(4);
+            f.press_replay(crate::journal::at(1, 4));
             f.update_until(|f| f.page.replay_status.contains("1 earlier record"));
             assert!(f.page.replay_waiting && !store.home.exists());
             f.browser.action(&JournalAction::CancelReplay, &mut f.page);
             assert!(f.browser.replay.is_none() && !f.page.replay_waiting);
             f.browser.action(&JournalAction::Replay, &mut f.page);
             f.update_until(|f| f.page.replay_status.contains("1 earlier record"));
-            f.browser.action(&JournalAction::Select(RecordKey { folder: "a".into(), number: 1, damaged: false }), &mut f.page);
+            f.browser.action(&JournalAction::Select(RecordKey { folder: "a".into(), number: crate::journal::at(1, 1), damaged: false }), &mut f.page);
             assert!(f.browser.replay.is_none());
-            f.press_replay(4);
+            f.press_replay(crate::journal::at(1, 4));
             f.update_until(|f| f.page.replay_status.contains("1 earlier record"));
             drop(earlier);
             f.update_until(|f| f.browser.ready.is_some());
             assert_eq!(f.browser.project_to_open().unwrap().1, "Bracket (before fab.params)");
             f.answer_open(true);
             drop(later);
-            f.update_until(|f| f.page.rows.iter().any(|r| r.key.number == 5));
+            f.update_until(|f| f.page.rows.iter().any(|r| r.key.number == crate::journal::at(1, 5)));
         }
 
         #[test]
@@ -1486,14 +1488,14 @@ pub(crate) mod journal {
             let mut f = Fixture::new();
             f.replay_store();
             crate::journal::calls_fixture(&f.root.join("a"), false, false, false);
-            f.press_replay(5);
+            f.press_replay(crate::journal::at(1, 5));
             f.pause_rebuild();
             assert_eq!(f.page.replay_status, "Rebuilding: 1 of 5 records");
             assert_eq!(grouped(1_234_567), "1,234,567");
             f.browser.action(&JournalAction::Filter { actor: 0, kind: 2 }, &mut f.page);
             f.update_until(|f| !f.page.rows.is_empty());
             assert!(f.page.rows.iter().all(|row| row.context.starts_with("Result")));
-            let read = f.tool("journal_read", obj(vec![("record", rec(4))]));
+            let read = f.tool("journal_read", obj(vec![("record", rec(crate::journal::at(1, 4) as i64))]));
             assert_eq!(read.get("record").unwrap().get("action").unwrap().as_str(), Some("fab.workspace_edit"));
             assert!(f.browser.project_to_open().is_none());
             f.browser.replay.as_mut().unwrap().resume.take().unwrap().send(()).unwrap();
@@ -1510,7 +1512,7 @@ pub(crate) mod journal {
             let mut f = Fixture::new();
             let store = f.replay_store();
             crate::journal::calls_fixture(&f.root.join("a"), false, false, false);
-            f.press_replay(5);
+            f.press_replay(crate::journal::at(1, 5));
             f.pause_rebuild();
             let worker = Arc::downgrade(&f.browser.replay.as_ref().unwrap().progress);
             assert_eq!(fs::read_dir(&store.home).unwrap().count(), 1);
@@ -1522,7 +1524,7 @@ pub(crate) mod journal {
 
             // A click may also arrive after the worker sent the completed copy
             // and before the UI drains its delivery. That copy is still private.
-            f.press_replay(5);
+            f.press_replay(crate::journal::at(1, 5));
             f.pause_rebuild();
             let queued = std::mem::take(&mut f.browser.deliveries);
             f.browser.replay.as_mut().unwrap().resume.take().unwrap().send(()).unwrap();

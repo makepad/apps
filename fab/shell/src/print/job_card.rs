@@ -10,11 +10,23 @@ use super::jobs::{CommittedJob, JobState};
 use super::panel::temp_text;
 use super::*;
 use crate::api::AppState;
-use fab_printer_link::{ConnectionStatus, JobStage};
+use fab_printer_link::{ConnectionStatus, JobStage, Speed};
 
 script_mod! {
     use mod.prelude.fab.*
     use mod.widgets.*
+
+    // A virtual printer only: its print is simulated, and runs as fast as is asked. The job card
+    // and the Print confirm card share it.
+    mod.widgets.FabVirtualSpeed = View{
+        width: Fill height: Fit flow: Right{wrap: true} spacing: 4 visible: false
+        // The note takes its own line and wraps; the speeds keep together on the next.
+        virtual_note := mod.widgets.FabLabelDim{ width: Fill height: Fit text: "A virtual printer: this print is simulated. Speed" }
+        speed_1 := mod.widgets.FabSegmentTab{ text: "1×" a11y: {label: "Speed 1×"} }
+        speed_10 := mod.widgets.FabSegmentTab{ text: "10×" a11y: {label: "Speed 10×"} }
+        speed_60 := mod.widgets.FabSegmentTab{ text: "60×" a11y: {label: "Speed 60×"} }
+        speed_end := mod.widgets.FabSegmentTab{ text: "To the end" a11y: {label: "Speed to the end"} }
+    }
 
     mod.widgets.FabJobCardBase = #(FabJobCard::register_widget(vm))
     mod.widgets.FabJobCard = set_type_default() do mod.widgets.FabJobCardBase{
@@ -58,15 +70,7 @@ script_mod! {
                 remove := mod.widgets.FabButton{ text: "Remove" }
             }
         }
-        // A virtual printer only: its print is simulated, and runs as fast as is asked.
-        virtual_row := View{
-            width: Fill height: Fit flow: Right{wrap: true} spacing: 4 visible: false
-            virtual_note := mod.widgets.FabLabelDim{ width: Fit height: Fit text: "A virtual printer: this print is simulated. Speed" }
-            speed_1 := mod.widgets.FabSegmentTab{ text: "1×" a11y: {label: "Speed 1×"} }
-            speed_10 := mod.widgets.FabSegmentTab{ text: "10×" a11y: {label: "Speed 10×"} }
-            speed_60 := mod.widgets.FabSegmentTab{ text: "60×" a11y: {label: "Speed 60×"} }
-            speed_end := mod.widgets.FabSegmentTab{ text: "To the end" a11y: {label: "Speed to the end"} }
-        }
+        virtual_row := mod.widgets.FabVirtualSpeed{}
         start_confirm := View{
             width: Fill height: Fit flow: Down spacing: 6 visible: false
             question := mod.widgets.FabLabel{ width: Fill text: "Is the plate clear? The job starts at once." }
@@ -119,15 +123,34 @@ pub struct JobView {
     pub remove: bool,
     /// Still going: the times tick.
     pub running: bool,
-    /// A virtual printer's job runs at this speed, and the card offers the speeds (None: a
-    /// real printer, whose card has no such control).
-    pub virtual_speed: Option<fab_printer_link::Speed>,
+    /// The linked virtual printer's current speed when this card offers the speed controls.
+    pub virtual_speed: Option<Speed>,
 }
 
 /// The speeds the card offers a virtual printer's job, in the order of its buttons.
-const SPEEDS: [fab_printer_link::Speed; 4] = [
-    fab_printer_link::Speed::Times(1.0), fab_printer_link::Speed::Times(10.0), fab_printer_link::Speed::Times(60.0), fab_printer_link::Speed::ToEnd,
-];
+const SPEEDS: [Speed; 4] = [Speed::Times(1.0), Speed::Times(10.0), Speed::Times(60.0), Speed::ToEnd];
+const SPEED_BUTTONS: &[&[LiveId]] = ids_array!(speed_1, speed_10, speed_60, speed_end);
+
+pub(super) fn speed_before_start(p: &PrintState, printer: &fab_printer_link::Snapshot) -> Option<Speed> {
+    (printer.virtual_printer && !p.printer_busy()).then_some(printer.virtual_speed)
+}
+
+pub(super) fn sync_speed_row(cx: &mut Cx, row: &ViewRef, speed: Option<Speed>) {
+    row.set_visible(cx, speed.is_some());
+    if let Some(speed) = speed {
+        for (id, offered) in SPEED_BUTTONS.iter().zip(SPEEDS) {
+            let button = row.radio_button(cx, id);
+            if button.active(cx) != (speed == offered) {
+                button.set_active(cx, speed == offered, Animate::No);
+            }
+        }
+    }
+}
+
+pub(super) fn picked_speed(cx: &mut Cx, row: &ViewRef, actions: &Actions) -> Option<Speed> {
+    if !row.visible() { return None; }
+    row.radio_button_set(cx, SPEED_BUTTONS).selected(cx, actions).map(|i| SPEEDS[i])
+}
 
 /// What the printer says it is doing while it has a job.
 fn printer_doing(s: &fab_printer_link::model::PrinterState) -> String {
@@ -335,6 +358,11 @@ fn saved_view(job: &CommittedJob, p: &PrintState, now: f64) -> JobView {
     v.attention = matches!(job.state, JobState::Failed(_));
     v.start = job.state == JobState::Queued;
     v.remove = job.state == JobState::Queued;
+    if v.start {
+        v.virtual_speed = p.printer.as_deref()
+            .filter(|printer| p.job_destination_matches(m, printer))
+            .and_then(|printer| speed_before_start(p, printer));
+    }
     let mut times = Vec::new();
     if !matches!(job.state, JobState::Queued | JobState::Preparing | JobState::EndedUnseen) {
         times.push(format!("Elapsed {}", format_time(job.ended_at.unwrap_or(now) - job.sent_at)));
@@ -405,15 +433,8 @@ impl FabJobCard {
         v.button(cx, ids!(actions.remove)).set_visible(cx, job.remove);
         let asking = p.follow.confirm_start.is_some() && p.follow.confirm_start == p.follow.picked;
         v.view(cx, ids!(start_confirm)).set_visible(cx, supported && job.start && asking);
-        v.view(cx, ids!(virtual_row)).set_visible(cx, job.virtual_speed.is_some());
-        if let Some(speed) = job.virtual_speed {
-            for (id, offered) in [ids!(speed_1), ids!(speed_10), ids!(speed_60), ids!(speed_end)].into_iter().zip(SPEEDS) {
-                let button = v.radio_button(cx, id);
-                if button.active(cx) != (speed == offered) {
-                    button.set_active(cx, speed == offered, Animate::No);
-                }
-            }
-        }
+        let row = v.view(cx, ids!(virtual_row));
+        sync_speed_row(cx, &row, job.virtual_speed);
         if job.running && self.tick.is_empty() {
             self.tick = cx.start_timeout(1.0);
         }
@@ -474,8 +495,9 @@ impl Widget for FabJobCard {
         if v.button(cx, ids!(actions.remove)).clicked(actions) {
             if let Some(id) = picked() { cx.action(PrintAction::RemoveJob(id)); }
         }
-        if let Some(i) = v.radio_button_set(cx, ids_array!(speed_1, speed_10, speed_60, speed_end)).selected(cx, actions) {
-            cx.action(PrintAction::SetVirtualSpeed(SPEEDS[i]));
+        let row = v.view(cx, ids!(virtual_row));
+        if let Some(speed) = picked_speed(cx, &row, actions) {
+            cx.action(PrintAction::SetVirtualSpeed(speed));
         }
         if actions.iter().any(|a| a.downcast_ref::<PrintAction>().is_some()) {
             self.view.redraw(cx);
@@ -512,6 +534,39 @@ mod tests {
 
     const IDLE: &str = r#"{"print":{"msg":0,"gcode_state":"IDLE","bed_temper":24,"bed_target_temper":0}}"#;
     const HEATING: &str = r#"{"print":{"msg":0,"gcode_state":"PREPARE","stg_cur":2,"subtask_name":"block","bed_temper":41,"bed_target_temper":60,"device":{"extruder":{"info":[{"id":1,"temp":3932370}]}},"mc_percent":0,"mc_remaining_time":40}}"#;
+
+    #[test]
+    fn speed_before_start_follows_the_idle_link_on_both_cards() {
+        use super::super::jobs::JobMeta;
+
+        let speed = Speed::Times(60.0);
+        let mut p = state(&[IDLE], None);
+        p.links.picked = PrinterChoice::Real("Sim".into());
+        let printer = Arc::make_mut(p.printer.as_mut().unwrap());
+        printer.virtual_printer = true;
+        printer.virtual_speed = speed;
+        let meta = JobMeta { id: "block".into(), printer: Some("printer:Sim".into()), virtual_printer: true, ..Default::default() };
+        p.follow.picked = Some(meta.id.clone());
+        p.follow.jobs.push(CommittedJob { meta: Arc::new(meta), state: JobState::Queued, ..Default::default() });
+
+        let speeds = |p: &PrintState| {
+            let queued = job_view(p, 0.0).unwrap();
+            assert!(queued.start, "the selected job is queued");
+            (queued.virtual_speed, speed_before_start(p, p.printer.as_deref().unwrap()))
+        };
+        assert_eq!(speeds(&p), (Some(speed), Some(speed)), "both cards show the idle virtual link's speed");
+        p.links.picked = PrinterChoice::Real("Other".into());
+        assert_eq!(speeds(&p), (None, Some(speed)), "a job queued for another destination has no speed row");
+        p.links.picked = PrinterChoice::Real("Sim".into());
+        Arc::make_mut(p.printer.as_mut().unwrap()).job = Some(JobStatus { name: "other".into(), file: "other.3mf".into(), stage: JobStage::Starting });
+        assert_eq!(speeds(&p), (None, None), "a busy virtual link hides speed on both pre-start cards");
+
+        let printer = Arc::make_mut(p.printer.as_mut().unwrap());
+        printer.job = None;
+        printer.virtual_printer = false;
+        Arc::make_mut(&mut p.follow.jobs[0].meta).virtual_printer = false;
+        assert_eq!(speeds(&p), (None, None), "a real link hides speed on both pre-start cards");
+    }
 
     #[test]
     fn every_stage_says_what_is_going_on_and_has_its_way_out() {

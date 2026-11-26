@@ -310,7 +310,11 @@ pub fn view_text(p: &PrintState, pv: &PrintPreview) -> String {
     let name = known.or(job.and_then(|j| j.name.as_deref())).or(sent.map(|s| s.meta.name.as_str())).unwrap_or("");
     if p.following().is_some() {
         return match (job, sent) {
-            (Some(j), _) if j.layer > 0 => format!("{name}  ·  {}  ·  head position estimated from Fab's slice timing", j.doing()),
+            (Some(j), _) if j.layer > 0 => {
+                // A printer that reports its job's clock (a virtual one) places the head exactly.
+                let head = if j.rate.is_some() { "head position from the printer's clock" } else { "head position estimated from Fab's slice timing" };
+                format!("{name}  ·  {}  ·  {head}", j.doing())
+            }
             (Some(j), _) => format!("{name}  ·  {}  ·  nothing printed yet", j.doing()),
             (None, Some(s)) if s.state == JobState::Queued => format!("{name}  ·  queued, as it will go to the printer"),
             (None, Some(s)) if s.state == JobState::EndedUnseen => format!("{name}  ·  as it went to the printer: it ended while Fab was closed"),
@@ -776,6 +780,8 @@ pub(crate) mod tests {
         // Layer 2 of the slice runs from 20 s to 30 s.
         report(&mut s, 2, Some((22.5, 2.0)), 100.0);
         assert_eq!(s.follow.live, 22.5, "the printer's clock, not the layer's start or the time left");
+        let text = view_text(&s, &preview());
+        assert!(text.ends_with("head position from the printer's clock"), "a reported clock is not called an estimate: {text}");
         place(&mut s, 102.0);
         assert_eq!(s.follow.live, 26.5, "it runs at the reported rate");
         report(&mut s, 2, Some((27.0, 2.0)), 103.0);
@@ -789,6 +795,8 @@ pub(crate) mod tests {
         report(&mut s, 3, None, 150.0);
         assert_eq!(s.follow.live, 30.0);
         assert_eq!(s.follow.job.as_ref().unwrap().rate, None);
+        let text = view_text(&s, &preview());
+        assert!(text.ends_with("head position estimated from Fab's slice timing"), "without a clock the head is an estimate: {text}");
     }
 
     #[test]

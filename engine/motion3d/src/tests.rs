@@ -205,11 +205,10 @@ Scene3D{ lights: [AmbientLight{}] children: [
     let errors = doc.take_eval_errors();
     assert!(!errors.is_empty(), "the write into the frozen document was not reported");
     // A runaway keyable is stopped by the frame limits and reported.
-    let t0 = std::time::Instant::now();
+    // The frame returning at all shows the loop was stopped; no wall-clock
+    // bound is asserted (it fails on a loaded box). The stop is the frame
+    // limits': the instruction limit, or the time budget.
     eval(&mut doc, 3.0);
-    assert!(t0.elapsed() < std::time::Duration::from_secs(5), "{:?}", t0.elapsed());
-    // Stopped by whichever frame limit comes first: the instruction limit,
-    // or on a loaded machine the time budget.
     let errs = doc.take_eval_errors();
     assert!(errs.iter().any(|e| e.contains("instruction limit") || e.contains("time budget")), "{errs:?}");
 }

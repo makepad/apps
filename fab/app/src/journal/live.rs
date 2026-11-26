@@ -117,13 +117,14 @@ pub(super) fn read_boundary(dir: &Path, file: &File, known: Option<u64>) -> io::
 impl Pipe {
     /// All openings of the same directory share its writer, even if a previously
     /// unnamed plate was adopted while an old engine still had a commit in flight.
-    fn open(dir: PathBuf, settings: Option<&Path>) -> Arc<Self> {
+    fn open(dir: PathBuf, settings: Option<&Path>, create_plate: bool) -> Arc<Self> {
         let mut entries = pipes().lock().unwrap();
         if let Some(pipe) = entries.get(&dir).and_then(Weak::upgrade) { return pipe }
         let (journal, mut writer) = Journal::channel(dir.clone(), Arc::default(), 1,
             Arc::new(|n| makepad_widgets::log!("journal: {} records queued", n)));
         let settings = settings.map(Path::to_owned);
         writer.settings = settings.clone();
+        writer.create_plate = create_plate;
         let pipe = Arc::new(Self { settings, journal, writer: Mutex::new(Some(writer)), started: Default::default(), dir: dir.clone() });
         entries.insert(dir, Arc::downgrade(&pipe));
         pipe
@@ -167,7 +168,7 @@ impl Pipe {
 pub(crate) fn recover_loss_notes(store: fab_ai::plates::PlateStore, spawner: ThreadSpawner, pool: &TaskPool) {
     let discover = move || {
         let settings = store.root.parent();
-        loss::discover(&store, settings, |dir| Pipe::open(dir, settings).start(&spawner));
+        loss::discover(&store, settings, |dir| Pipe::open(dir, settings, true).start(&spawner));
     };
     match pool.submit_named(Class::Background, "Fab journal loss discovery", discover) {
         Ok(task) => task.detach(),
@@ -262,7 +263,7 @@ impl Plate {
     fn pipe(&self) -> &Arc<Pipe> {
         self.opening.pipe.get_or_init(|| {
             let dir = self.opening.dir.clone().unwrap_or_else(|| self.store.dir(self.identity.id()).join("journal"));
-            Pipe::open(dir, self.store.root.parent())
+            Pipe::open(dir, self.store.root.parent(), self.opening.dir.is_none())
         })
     }
 
@@ -695,6 +696,8 @@ impl Quit {
 #[cfg(test)]
 impl Plate {
     pub(crate) fn testing(dir: &Path, manifest: &str, docs: &fab_model::Docs) -> Self {
+        // The fixture represents an already opened, saved plate.
+        fs::create_dir_all(dir.parent().unwrap()).unwrap();
         let prefix = fab_model::project::elec_dir(Path::new(manifest)).to_str().unwrap().to_owned();
         let mut files: Files = docs.iter().map(|(name, text)| (format!("{prefix}/{name}"), Arc::from(text.as_bytes()))).collect();
         files.insert(manifest.into(), Arc::from(b"// fixture\nuse mod.fab.*\n".as_slice()));

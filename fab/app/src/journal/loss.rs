@@ -104,7 +104,7 @@ impl Note {
     }
 }
 
-fn sync_dir(dir: &Path) -> io::Result<()> {
+pub(super) fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     File::open(dir)?.sync_all()?;
     #[cfg(not(unix))]
@@ -318,7 +318,6 @@ impl Note {
         if !seen.contains(&self.id) {
             let range = self.range;
             let order = writer.next_startup_order(highest, log)?;
-            ensure_dir(&writer.dir)?;
             let lost = if range.local { range } else { range.missing(survived) };
             let mut fields = self.fields(lost);
             fields.extend([("kind", s("lost")), ("cause", s("unwritten")), ("order", number(order))]);
@@ -329,7 +328,8 @@ impl Note {
             seen.insert(self.id);
         }
         // After a crash, confirm the marker and its directory before unlink.
-        OpenOptions::new().write(true).open(writer.dir.join(LOG))?.sync_all()?;
+        writer.check_log()?;
+        writer.log_file()?.sync_all()?;
         sync_dir(&writer.dir)?;
         fs::remove_file(path)?;
         sync_dir(path.parent().ok_or_else(invalid)?)

@@ -115,6 +115,9 @@ makepad-xr-stream = { path = "../../../../libs/xr_stream" }
 makepad-xr-nav = { path = "../../../../libs/xr_nav" }
 makepad-xr-ui = { path = "../../../../libs/xr_ui" }
 
+[target.'cfg(windows)'.dependencies]
+makepad-windows-sys = { path = "../../../../libs/windows/sys" }
+
 [lints.rust]
 # Under the JIT (`cfg(relax)`) the live state's owner checks it is entered with no lock held.
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(relax)"] }

@@ -419,10 +419,43 @@ impl Saved {
 }
 
 pub fn load_from(path: &Path) -> Result<Saved, String> {
-    match fs::read_to_string(path) {
+    let mut text = fs::read_to_string(path);
+    if text.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+        // Recovery stages the safe modes before moving the unreadable file. A launch
+        // between the move and the final rename can finish installing those modes.
+        let pending = recovery_path(path);
+        match fs::hard_link(&pending, path) {
+            Ok(()) => { let _ = fs::remove_file(pending); }
+            Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::AlreadyExists) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        text = fs::read_to_string(path);
+    }
+    match text {
         Ok(text) => Saved::parse(&text),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Saved::default()),
         Err(e) => Err(e.to_string()),
+    }
+}
+
+pub fn recovery_path(path: &Path) -> PathBuf { path.with_added_extension("recovering") }
+
+/// Keep the unreadable bytes under the first free name before removing the original.
+pub fn set_aside(path: &Path) -> io::Result<PathBuf> {
+    let mut suffix = 1u64;
+    let mut kept = path.with_added_extension("unreadable");
+    loop {
+        match fs::hard_link(path, &kept) {
+            Ok(()) => {
+                fs::remove_file(path)?;
+                return Ok(kept);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                suffix += 1;
+                kept = path.with_added_extension(format!("unreadable.{suffix}"));
+            }
+            Err(e) => return Err(e),
+        }
     }
 }
 
@@ -454,6 +487,29 @@ pub fn save_to(path: &Path, saved: &Saved) -> io::Result<()> {
 mod tests {
     use super::*;
     use crate::profiles::ProfileStore;
+
+    #[test]
+    fn set_aside_preserves_each_unreadable_file() {
+        let dir = std::env::temp_dir().join(format!("fab-set-aside-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("virtual_printers.txt");
+        let first = path.with_added_extension("unreadable");
+        let second = path.with_added_extension("unreadable.2");
+        for (bytes, expected) in [(b"\xff\r\n", &first), (b"\x00\n!", &second)] {
+            fs::write(&path, bytes).unwrap();
+            assert_eq!(&set_aside(&path).unwrap(), expected, "use the first free backup name");
+            assert!(!path.try_exists().unwrap(), "remove the original after keeping it");
+        }
+        assert_eq!(fs::read(first).unwrap(), b"\xff\r\n", "preserve the first file byte for byte");
+        assert_eq!(fs::read(second).unwrap(), b"\x00\n!", "preserve the second file byte for byte");
+        assert_eq!(load_from(&path).unwrap(), Saved::default(), "old backups alone do not change a first run");
+        let fresh = Saved { picked: Some("printer:No printer".into()), disconnected: ["fixture".into()].into(), ..Saved::default() };
+        save_to(&recovery_path(&path), &fresh).unwrap();
+        assert_eq!(load_from(&path).unwrap(), fresh, "resume an interrupted recovery before treating the file as missing");
+        assert!(!recovery_path(&path).try_exists().unwrap(), "consume the staged replacement");
+        assert_eq!(load_from(&path).unwrap(), fresh, "subsequent launches read the installed modes");
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn preset_slots_and_profiles() {

@@ -3,6 +3,7 @@
 use makepad_core_util::sha256::sha256_hex;
 use makepad_strict_json::{obj, s, Value};
 use std::{
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
@@ -28,6 +29,12 @@ pub mod reader;
 
 type Files = BTreeMap<String, Arc<[u8]>>;
 type Count = Arc<dyn Fn(usize) + Send + Sync>;
+const LIFE_BITS: u32 = 40;
+const LAST_LIFE: u64 = (i64::MAX as u64) >> LIFE_BITS;
+const LIFE_MASK: u64 = (1 << LIFE_BITS) - 1;
+const LOCK: &str = "records.lock";
+#[cfg(test)]
+pub(crate) fn at(life: u64, n: u64) -> u64 { (life << LIFE_BITS) + n }
 const LOG: &str = "records.jsonl";
 const REPAIR: &str = "torn.pending";
 const RECORD_DEPTH: u32 = makepad_strict_json::TOOL_JSON_DEPTH + 4;
@@ -114,8 +121,13 @@ struct Reservation { order: u64, time_ms: u64 }
 struct Ordered { reservation: Reservation, checkpoint: Option<u64>, record: Record }
 
 impl Ordered {
+    #[cfg(test)]
     fn json(&self, dir: &Path, prefix: u64) -> io::Result<Value> {
-        let absolute = |n| prefix.checked_add(n).and_then(|v| i64::try_from(v).ok()).map(Value::Int).ok_or_else(invalid);
+        self.json_mapped(dir, |local| prefix.checked_add(local))
+    }
+
+    fn json_mapped(&self, dir: &Path, map: impl Fn(u64) -> Option<u64>) -> io::Result<Value> {
+        let absolute = |n| map(n).and_then(|v| i64::try_from(v).ok()).map(Value::Int).ok_or_else(invalid);
         let changes = |items: &[Change]| -> io::Result<Value> {
             Ok(Value::Arr(items.iter().map(|item| item.json(dir)).collect::<io::Result<_>>()?))
         };
@@ -219,14 +231,57 @@ pub(crate) struct Journal {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Health { Ok, Failing(io::ErrorKind) }
+pub enum Health { Ok, Failing(Failure) }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure { Io(io::ErrorKind), NoFreeLives }
+
+impl From<io::ErrorKind> for Failure {
+    fn from(kind: io::ErrorKind) -> Self { Self::Io(kind) }
+}
+
+#[derive(Debug)]
+struct NoFreeLives;
+impl std::fmt::Display for NoFreeLives {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("this journal has no free writer lives") }
+}
+impl std::error::Error for NoFreeLives {}
+
+#[derive(Clone, Copy)]
+struct Segment {
+    first: u64, // first producer local
+    last: u64,  // inclusive capacity
+    base: u64,  // absolute order of first
+    spent: u64, // acknowledged producer locals and locals reserved for repair
+}
+
+#[derive(Default, Clone)]
+struct Segments(Vec<Segment>);
+
+impl Segments {
+    fn index(&self, local: u64) -> Option<usize> {
+        let i = self.0.partition_point(|s| s.first <= local).checked_sub(1)?;
+        (local <= self.0[i].last).then_some(i)
+    }
+
+    fn absolute(&self, local: u64) -> Option<u64> {
+        let s = self.0[self.index(local)?];
+        Some(s.base + (local - s.first))
+    }
+
+    fn through(&self, order: u64) -> Option<u64> {
+        let i = self.0.partition_point(|s| s.base <= order).checked_sub(1)?;
+        let s = self.0[i];
+        // Startup markers alone can fill the first life before any producer local fits.
+        Some(s.first + (order - s.base).min(s.last.checked_sub(s.first)?))
+    }
+}
 
 #[derive(Default)]
 struct Orders {
     outstanding: BTreeSet<u64>,
     waiters: Vec<live::SettleWaiter>,
-    // The maximum file order from restart, added to each session-local reservation.
-    prefix: Option<u64>,
+    segments: Arc<Segments>,
     cut_without_prefix: bool,
 }
 
@@ -237,8 +292,9 @@ pub struct Progress {
     pending: AtomicU64,
     write_error: AtomicBool,
     health: Mutex<Health>,
-    // Before startup's prefix scan, every byte already on disk belongs to a previous writer.
+    // Before startup's life claim, every byte already on disk belongs to a previous writer.
     durable_end: AtomicU64,
+    lock_waits: AtomicU64,
 }
 
 impl Progress {
@@ -250,12 +306,35 @@ impl Progress {
 }
 
 struct Writer {
+    counter: Arc<AtomicU64>,
+    block_bits: u32,
+    life: Cell<Option<u64>>,
+    warned_life: Cell<bool>,
+    warned_lock: Cell<bool>,
+    pending_bases: RefCell<VecDeque<Rollover>>,
+    torn_local: Cell<Option<u64>>,
     progress: Arc<Progress>,
     // The configured settings root for fallback loss notes on a store-backed writer.
     settings: Option<PathBuf>,
     dir: PathBuf,
     rx: Receiver<Ordered>,
     backlog: Arc<Mutex<Backlog>>,
+}
+
+#[derive(Default)]
+struct LogTail {
+    highest: u64,
+    mine: u64,
+    after: Option<u64>,
+    fragment: Option<(u64, u64)>,
+    end: u64,
+}
+
+// A claimed rollover survives I/O retries, including a failed blob or base append.
+struct Rollover {
+    through: u64,
+    order: u64,
+    snapshot: Option<replay::Snapshot>,
 }
 
 /// Original byte range of a torn line, including one that lost only its newline.
@@ -350,8 +429,10 @@ impl Journal {
     fn channel(dir: PathBuf, counter: Arc<AtomicU64>, capacity: usize, count: Count) -> (Self, Writer) {
         let (tx, rx) = mpsc::sync_channel(capacity);
         let backlog = Arc::new(Mutex::new(Backlog { records: VecDeque::new(), reported: false }));
-        let progress = Arc::new(Progress { orders: Mutex::default(), pending: 0.into(), write_error: false.into(), health: Mutex::new(Health::Ok), durable_end: u64::MAX.into() });
-        (Self { counter, progress: progress.clone(), sender: Arc::new(Sender { tx, backlog: backlog.clone(), count }) }, Writer { dir, rx, backlog, progress, settings: None })
+        let progress = Arc::new(Progress { orders: Mutex::default(), pending: 0.into(), write_error: false.into(), health: Mutex::new(Health::Ok), lock_waits: 0.into(), durable_end: u64::MAX.into() });
+        (Self { counter: counter.clone(), progress: progress.clone(), sender: Arc::new(Sender { tx, backlog: backlog.clone(), count }) }, Writer { dir, rx, backlog, progress, settings: None, counter,
+            block_bits: LIFE_BITS, life: Cell::new(None), warned_life: Cell::new(false), warned_lock: Cell::new(false),
+            pending_bases: RefCell::default(), torn_local: Cell::new(None) })
     }
 
     fn reserve(&self) -> Reservation {
@@ -370,13 +451,20 @@ impl Journal {
 }
 
 impl Writer {
+    fn report_failure(&self, error: &io::Error, log: &mut impl FnMut(String)) {
+        let exhausted = error.get_ref().is_some_and(|cause| cause.is::<NoFreeLives>());
+        let failure = if exhausted { Failure::NoFreeLives } else { Failure::Io(error.kind()) };
+        let health = Health::Failing(failure);
+        let previous = std::mem::replace(&mut *self.progress.health.lock().unwrap(), health);
+        if !self.progress.write_error.swap(true, Ordering::AcqRel) || (exhausted && previous != health) {
+            let reason = if exhausted { NoFreeLives.to_string() } else { format!("{:?}", error.kind()) };
+            log(format!("journal: {}: {reason}", self.dir.join(LOG).display()));
+        }
+    }
+
     fn try_write(&self, row: &Ordered, mut log: impl FnMut(String)) -> bool {
         if let Err(e) = self.append(row, &mut log) {
-            let kind = e.kind();
-            *self.progress.health.lock().unwrap() = Health::Failing(kind);
-            if !self.progress.write_error.swap(true, Ordering::AcqRel) {
-                log(format!("journal: {}: {kind:?}", self.dir.join(LOG).display()));
-            }
+            self.report_failure(&e, &mut log);
             return false
         }
         let mut orders = self.progress.orders.lock().unwrap();
@@ -384,7 +472,10 @@ impl Writer {
             *self.progress.health.lock().unwrap() = Health::Ok;
             self.progress.write_error.store(false, Ordering::Release);
         }
-        orders.outstanding.remove(&row.reservation.order);
+        let local = row.reservation.order;
+        let i = orders.segments.index(local).expect("the durable row belongs to a claimed life");
+        Arc::make_mut(&mut orders.segments).0[i].spent += 1;
+        orders.outstanding.remove(&local);
         self.progress.pending.fetch_sub(1, Ordering::Release);
         let notices = live::settled(&mut orders, row.reservation.order);
         drop(orders);
@@ -392,69 +483,265 @@ impl Writer {
         true
     }
 
-    fn restart(&self, recovery: &mut loss::Recovery) -> io::Result<u64> {
-        if let Some(repair) = Repair::pending(&self.dir)? { repair.finish(self)?; }
-        let file = match File::open(self.dir.join(LOG)) {
-            Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
-            Err(e) => return Err(e),
+    fn append_lock(&self, log: &mut impl FnMut(String)) -> io::Result<File> {
+        let path = self.dir.join(LOCK);
+        let open = || OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path);
+        let file = match open() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                loss::ensure_dir(&self.dir)?;
+                open()?
+            }
+            result => result?,
         };
-        let mut highest = 0;
-        let mut after = None;
-        let tail = scan(file, reader::header, |_, row| {
+        let locked = match file.try_lock() {
+            Ok(()) => Ok(()),
+            Err(fs::TryLockError::WouldBlock) => {
+                self.progress.lock_waits.fetch_add(1, Ordering::Release);
+                file.lock()
+            }
+            Err(fs::TryLockError::Error(e)) => Err(e),
+        };
+        if let Err(e) = locked {
+            if !self.warned_lock.replace(true) {
+                log(format!("journal: {}: {:?}; recording without the append lock", path.display(), e.kind()));
+            }
+        }
+        Ok(file)
+    }
+
+    fn claim(&self, highest: u64, log: &mut impl FnMut(String)) -> io::Result<u64> {
+        let path = self.dir.join("life");
+        let previous = open_regular(&path).and_then(|file| {
+            let Some(mut file) = file else { return Ok(0) };
+            let mut text = String::new();
+            file.read_to_string(&mut text)?;
+            text.trim().parse::<u64>().ok().filter(|n| *n <= LAST_LIFE).ok_or_else(invalid)
+        }).unwrap_or_else(|e| {
+            if e.kind() != io::ErrorKind::NotFound && !self.warned_life.replace(true) {
+                log(format!("journal: {}: {:?}", path.display(), e.kind()));
+            }
+            0
+        });
+        let used = previous.max(highest >> LIFE_BITS);
+        if used >= LAST_LIFE { return Err(io::Error::other(NoFreeLives)) }
+        let life = used + 1;
+        let tmp = path.with_extension("tmp");
+        match fs::remove_file(&tmp) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        File::create_new(&tmp)?.write_all(life.to_string().as_bytes())?;
+        fs::rename(tmp, path)?;
+        self.life.set(Some(life));
+        Ok(life << LIFE_BITS)
+    }
+
+    fn capacity(&self) -> u64 { (1 << self.block_bits) - 1 }
+
+    // Before publication all rows in this life are recovery markers. If they
+    // fill it, there is no state checkpoint to carry into the next block.
+    fn next_startup_order(&self, highest: &mut u64, log: &mut impl FnMut(String)) -> io::Result<u64> {
+        if *highest & LIFE_MASK == self.capacity() { *highest = self.claim(*highest, log)?; }
+        Ok(*highest + 1)
+    }
+
+    fn scan_log(&self, recovery: &mut loss::Recovery) -> io::Result<LogTail> {
+        let mut state = LogTail::default();
+        let Some(file) = open_regular(&self.dir.join(LOG))? else { return Ok(state) };
+        state.end = file.metadata()?.len();
+        state.fragment = scan(file, reader::header, |_, row| {
             if let Some((order, row)) = row.and_then(|r| Some((r.get("order")?.as_u64()?, r))) {
                 recovery.observe(order, &row);
-                highest = highest.max(order);
-                after = Some(order);
+                state.highest = state.highest.max(order);
+                if Some(order >> LIFE_BITS) == self.life.get() { state.mine = state.mine.max(order); }
+                state.after = Some(order);
             }
         })?;
-        if let Some((at, bytes)) = tail {
-            highest += 1;
-            let order = i64::try_from(highest).map_err(|_| invalid())?;
-            let lost = obj(vec![("kind", s("lost")), ("cause", s("torn")), ("time_ms", number(time_ms())), ("at", number(at)), ("bytes", number(bytes)),
-                ("after", after.map_or(Value::Null, number)), ("order", Value::Int(order))]);
-            let repair = Repair { end: at + bytes, marker: lost.to_json().into_bytes() };
-            repair.stage(&self.dir)?;
-            repair.finish(self)?;
-        }
-        Ok(highest)
+        Ok(state)
+    }
+
+    fn repair(&self, tail: (u64, u64), after: Option<u64>, order: u64, foreign: bool) -> io::Result<()> {
+        let (at, bytes) = tail;
+        let mut fields = vec![("kind", s("lost")), ("cause", s("torn")), ("time_ms", number(time_ms())),
+            ("at", number(at)), ("bytes", number(bytes)), ("after", after.map_or(Value::Null, number)), ("order", number(order))];
+        if foreign { fields.push(("foreign", Value::Bool(true))); }
+        let repair = Repair { end: at + bytes, marker: obj(fields).to_json().into_bytes() };
+        repair.stage(&self.dir)?;
+        repair.finish(self)
     }
 
     fn prepare(&self, log: &mut impl FnMut(String)) -> io::Result<u64> {
-        {
-            let orders = self.progress.orders.lock().unwrap();
-            if let Some(prefix) = orders.prefix { return Ok(prefix) }
-            if orders.cut_without_prefix { return Err(io::ErrorKind::Interrupted.into()) }
-        }
-        let recovery = loss::Recovery::load(&self.dir, self.settings.as_deref(), log);
-        self.set_prefix(recovery, log)
+        let _lock = self.append_lock(log)?;
+        self.prepare_locked(false, log).inspect_err(|e| self.report_failure(e, log))
     }
 
-    // Discovery alone must not start a regular append or a torn-line repair
-    // when all of its notes were skipped (e.g. an unsafe destination).
     fn recover_notes(&self, log: &mut impl FnMut(String)) -> io::Result<()> {
-        let recovery = loss::Recovery::load(&self.dir, self.settings.as_deref(), log);
-        if !recovery.is_empty() { self.set_prefix(recovery, log)?; }
+        // Discovery cannot create a lock through a linked store or plate.
+        for dir in self.dir.ancestors().take(3) {
+            match fs::symlink_metadata(dir) {
+                Ok(m) if !m.is_dir() => return Err(invalid()),
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+        let _lock = self.append_lock(log)?;
+        self.prepare_locked(true, log).inspect_err(|e| self.report_failure(e, log)).map(|_| ())
+    }
+
+    fn prepare_locked(&self, notes_only: bool, log: &mut impl FnMut(String)) -> io::Result<u64> {
+        {
+            let orders = self.progress.orders.lock().unwrap();
+            if let Some(s) = orders.segments.0.first() { return Ok(s.base - 1) }
+            if orders.cut_without_prefix { return Err(io::ErrorKind::Interrupted.into()) }
+        }
+        let mut recovery = loss::Recovery::load(&self.dir, self.settings.as_deref(), log);
+        if notes_only && recovery.is_empty() { return Ok(0) }
+        // The forced-quit cut may have published this very writer's local note
+        // during discovery. Leave it for the next writer.
+        if self.progress.orders.lock().unwrap().cut_without_prefix { return Err(io::ErrorKind::Interrupted.into()) }
+        if let Some(repair) = Repair::pending(&self.dir)? { repair.finish(self)?; }
+        let scan = self.scan_log(&mut recovery).inspect_err(|_| recovery.warn_all(log))?;
+        let mut highest = match self.life.get() {
+            Some(life) => (life << LIFE_BITS).max(scan.mine),
+            None => self.claim(scan.highest.max(recovery.highest()), log)?,
+        };
+        self.progress.durable_end.store(scan.end, Ordering::Release);
+        if let Some(tail) = scan.fragment {
+            highest = self.next_startup_order(&mut highest, log)?;
+            self.repair(tail, scan.after, highest, false)?;
+        }
+        highest = recovery.finish(self, highest, log);
+        let mut orders = self.progress.orders.lock().unwrap();
+        if orders.cut_without_prefix { return Err(io::ErrorKind::Interrupted.into()) }
+        let capacity = self.capacity() - (highest & LIFE_MASK);
+        Arc::make_mut(&mut orders.segments).0.push(Segment { first: 1, last: capacity, base: highest + 1, spent: 0 });
+        Ok(highest)
+    }
+
+    fn tail_changed(&self) -> io::Result<bool> {
+        let path = self.dir.join(LOG);
+        let len = match fs::metadata(&path) {
+            Ok(m) => m.len(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        if len == self.progress.durable_end.load(Ordering::Acquire) { return Ok(false) }
+        if let Some(repair) = Repair::pending(&self.dir)? { repair.finish(self)?; return Ok(false) }
+        if len == 0 { return Ok(false) }
+        let mut file = OpenOptions::new().read(true).append(true).open(path)?;
+        file.seek(SeekFrom::End(-1))?;
+        let mut last = [0];
+        file.read_exact(&mut last)?;
+        Ok(last[0] != b'\n')
+    }
+
+    /// Keep a claimed base across retries. Reacquire the append lock before
+    /// publishing anything; another process can append or tear a row during replay.
+    fn rollover_base(&self, lock: &mut Option<File>, log: &mut impl FnMut(String)) -> io::Result<()> {
+        let mut pending = self.pending_bases.borrow_mut();
+        let Some(base) = pending.back_mut().filter(|b| b.snapshot.is_none()) else { return Ok(()) };
+        let end = match fs::metadata(self.dir.join(LOG)) {
+            Ok(m) => m.len(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(e),
+        };
+        drop(lock.take());
+        let start = std::time::Instant::now();
+        log(format!("journal: {}: rollover replay started through order {}", self.dir.display(), base.through));
+        let result = replay::snapshot(&self.dir, base.through, end, base.order);
+        let rows = result.as_ref().map_or(0, |s| s.rows);
+        let outcome = match &result {
+            Ok(s) if s.checkpoint.is_none() => "gap, no base",
+            Err(_) => "read failed",
+            _ => "complete",
+        };
+        log(format!("journal: {}: rollover replay ended ({rows} rows, {} ms, {outcome})", self.dir.display(), start.elapsed().as_millis()));
+        base.snapshot = Some(result?);
+        *lock = Some(self.append_lock(log)?);
         Ok(())
     }
 
-    fn set_prefix(&self, mut recovery: loss::Recovery, log: &mut impl FnMut(String)) -> io::Result<u64> {
-        // The forced quit may have published this writer's own note during the scan.
+    fn claim_segment(&self, previous: Segment, log: &mut impl FnMut(String)) -> io::Result<()> {
         if self.progress.orders.lock().unwrap().cut_without_prefix { return Err(io::ErrorKind::Interrupted.into()) }
-        let highest = self.restart(&mut recovery).inspect_err(|_| recovery.warn_all(log))?;
-        let prefix = recovery.finish(self, highest, log);
+        let mut notes = loss::Recovery::load(&self.dir, self.settings.as_deref(), log);
+        let highest = self.scan_log(&mut notes)?.highest.max(notes.highest());
+        let base = self.claim(highest, log)? + 1;
         let mut orders = self.progress.orders.lock().unwrap();
         if orders.cut_without_prefix { return Err(io::ErrorKind::Interrupted.into()) }
-        orders.prefix = Some(prefix);
-        Ok(prefix)
+        let first = previous.last + 1;
+        let last = first + self.capacity() - 2;
+        let spent = u64::from(self.torn_local.get().is_some_and(|n| (first..=last).contains(&n)));
+        Arc::make_mut(&mut orders.segments).0.push(Segment { first, last, base: base + 1, spent });
+        let through = previous.base - 1 + (first - previous.first);
+        self.pending_bases.borrow_mut().push_back(Rollover { through, order: base, snapshot: None });
+        Ok(())
+    }
+
+    fn write_record(&self, row: &Ordered, absolute: impl Fn(u64) -> Option<u64>) -> io::Result<()> {
+        let mut bytes = row.json_mapped(&self.dir, absolute)?.to_json().into_bytes();
+        bytes.push(b'\n');
+        self.append_bytes(&bytes)
     }
 
     fn append(&self, row: &Ordered, log: &mut impl FnMut(String)) -> io::Result<()> {
-        let prefix = self.prepare(log)?;
+        let mut lock = Some(self.append_lock(log)?);
+        self.prepare_locked(false, log)?;
         fs::create_dir_all(self.dir.join("blobs"))?;
-        let mut bytes = row.json(&self.dir, prefix)?.to_json().into_bytes();
-        bytes.push(b'\n');
-        self.append_bytes(&bytes)
+        // Another process may have completed our staged repair since the failed
+        // append. Its order has already been spent, even if our row still needs a retry.
+        if let Some(local) = self.torn_local.get() {
+            if let Some(repair) = Repair::pending(&self.dir)? { repair.finish(self)?; }
+            let absolute = self.progress.orders.lock().unwrap().segments.absolute(local);
+            if absolute == Some(self.scan_log(&mut loss::Recovery::default())?.mine) { self.torn_local.set(None); }
+        }
+        loop {
+            self.rollover_base(&mut lock, log)?;
+            let torn = self.tail_changed()?;
+            if let Some(local) = self.torn_local.get().filter(|_| !torn) {
+                let mut orders = self.progress.orders.lock().unwrap();
+                if self.counter.compare_exchange(local, local - 1, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                    if let Some(i) = orders.segments.index(local) { Arc::make_mut(&mut orders.segments).0[i].spent -= 1; }
+                    self.torn_local.set(None);
+                }
+            }
+            let segments = self.progress.orders.lock().unwrap().segments.clone();
+            let last = *segments.0.last().ok_or_else(invalid)?;
+            let marker = self.torn_local.get().or_else(|| torn.then(|| {
+                let mut orders = self.progress.orders.lock().unwrap();
+                let n = self.counter.fetch_add(1, Ordering::Relaxed) + 1;
+                if let Some(i) = orders.segments.index(n) { Arc::make_mut(&mut orders.segments).0[i].spent += 1; }
+                self.torn_local.set(Some(n));
+                n
+            }));
+            if row.reservation.order.max(marker.unwrap_or(0)) > last.last {
+                self.claim_segment(last, log)?;
+                continue
+            }
+            if let Some(local) = marker {
+                let order = segments.absolute(local).ok_or_else(invalid)?;
+                if torn {
+                    let scan = self.scan_log(&mut loss::Recovery::default())?;
+                    self.repair(scan.fragment.ok_or_else(invalid)?, scan.after, order, true)?;
+                } else {
+                    // A peer repaired the tail and later reservations pin this slot.
+                    let mut bytes = obj(vec![("kind", s("lost")), ("cause", s("unwritten")), ("count", number(0)),
+                        ("from", number(order)), ("to", number(order)), ("order", number(order)),
+                        ("time_ms", number(time_ms()))]).to_json().into_bytes();
+                    bytes.push(b'\n');
+                    self.append_bytes(&bytes)?;
+                }
+                self.torn_local.set(None);
+            }
+            let mut pending = self.pending_bases.borrow_mut();
+            while let Some(base) = pending.front() {
+                if let Some(row) = base.snapshot.as_ref().and_then(|s| s.checkpoint.as_ref()) {
+                    self.write_record(row, Some)?;
+                }
+                pending.pop_front();
+            }
+            return self.write_record(row, |n| segments.absolute(n))
+        }
     }
 
     fn append_bytes(&self, bytes: &[u8]) -> io::Result<()> {

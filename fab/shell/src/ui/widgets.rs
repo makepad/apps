@@ -758,8 +758,11 @@ script_mod! {
     // =====================================================================
 
     mod.widgets.FabCheckBox = CheckBox{
-        height: theme.prop_row_height
-        width: Fit
+        // As wide as its label, up to the room left on its line; a longer label wraps there
+        // and the box grows a row, so a narrow panel never clips it.
+        height: Fit{min: theme.prop_row_height}
+        width: Fit{max: FitBound.Rel{base: Base.Line factor: 1.0}}
+        flow: Right{wrap: true}
         align: Align{x: 0.0 y: 0.5}
         padding: Inset{left: 0 right: 0 top: 0 bottom: 0}
         margin: Inset{top: 0 bottom: 0 left: 0 right: 0}

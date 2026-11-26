@@ -18,6 +18,7 @@ pub(crate) struct Scenes3d {
 
 impl Scenes3d {
     pub fn begin_frame(&mut self, _cx: &mut Cx) {}
+    pub(super) fn waiting_document(&self) -> Option<&str> { None }
     pub(crate) fn release_all(&mut self, _cx: &mut Cx) {}
 
     pub fn errors(&self) -> Vec<String> {

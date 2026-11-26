@@ -57,6 +57,7 @@ name = "pixels"
 harness = false
 
 [dev-dependencies]
+makepad-core-util = { path = "../../../../libs/core_util" }
 # The GPU pixel tests draw Scene3D and run the frame tool: every test build
 # turns `scene3d` on, so a plain test run runs them.
 makepad-motion-draw = { path = ".", features = ["scene3d"] }

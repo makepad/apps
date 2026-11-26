@@ -470,3 +470,49 @@ fn forced_quit_recovers_outstanding_orders_once_and_marks_the_rebuild_gap() {
     }
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn diff_and_copy_ignore_a_zero_count_marker_and_reject_a_late_unwritten_range() {
+    use crate::journal::{Change, Ordered};
+    use fab::ui::journal_panel::JournalDiffUpdate;
+    let root = test_dir();
+    let folder: Arc<str> = "plate".into();
+    let dir = root.join(&*folder).join("journal");
+    fs::create_dir_all(dir.join("blobs")).unwrap();
+    let mut log = File::create(dir.join(LOG)).unwrap();
+    let mut append = |row: Value| { writeln!(log, "{}", row.to_json()).unwrap(); log.sync_data().unwrap(); };
+    let name = "part.splash";
+    let checkpoint = Record::Checkpoint { manifest: None, files: Arc::new(BTreeMap::from([
+        (name.to_owned(), Arc::from(&b"before\n"[..])),
+    ])) };
+    append(Ordered { order: 1, checkpoint: None, record: checkpoint }.json(&dir, 0).unwrap());
+    let marker = |order, from, count| obj(vec![("kind", s("lost")), ("cause", s("unwritten")),
+        ("order", Value::Int(order)), ("from", Value::Int(from)), ("to", Value::Int(from)), ("count", Value::Int(count))]);
+    append(marker(3, 1, 0)); // The retry for order 1 reached disk.
+    let effect = Record::Effect { call: None, foreign: None, seq: 1, actor: obj(vec![("kind", s("person"))]),
+        label: "edit".into(), action: None, changes: vec![Change::text(name.into(), "before\n", "after\n")] };
+    append(Ordered { order: 4, checkpoint: Some(1), record: effect }.json(&dir, 0).unwrap());
+
+    let mut store = Store::default();
+    let target = Target { folder: folder.clone(), generation: 1 };
+    let key = Key { folder: folder.clone(), position: Position::Order(4) };
+    store.folders.entry(folder.clone()).or_default().refresh(&root, &folder, &|| true).unwrap();
+    let check = |store: &mut Store, shown: Option<&Arc<DiffVersion>>, rendered| {
+        let b = Browse { root: &root, target: &target, store, current: &|| true };
+        let (version, update) = b.diffs(key.position, shown).unwrap();
+        let update = update.unwrap();
+        let [JournalDiffUpdate::Prepared(diff)] = update.as_slice() else { panic!("expected one updated document") };
+        assert_eq!(diff.text.is_some(), rendered);
+        let end = b.complete_end();
+        assert_eq!(b.script(&key, &key, Filter::default(), end).unwrap().contains("patch "), rendered);
+        (version, end)
+    };
+    let (version, end) = check(&mut store, None, true);
+    append(marker(5, 2, 1)); // The missing order precedes the selected effect.
+    store.folders.get_mut(&folder).unwrap().refresh(&root, &folder, &|| true).unwrap();
+    check(&mut store, Some(&version), false);
+    let b = Browse { root: &root, target: &target, store: &mut store, current: &|| true };
+    assert!(b.script(&key, &key, Filter::default(), end).unwrap().contains("patch "));
+    drop(log);
+    fs::remove_dir_all(root).unwrap();
+}

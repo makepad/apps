@@ -599,3 +599,49 @@ fn slow_model_save_shows_elapsed_until_its_answer() { model_save_at_quit(false);
 
 #[test]
 fn dropped_model_quit_reports_unsaved_edits_and_writes_the_loss_note() { model_save_at_quit(true); }
+
+/// A real model tool supplies the source and the effect bytes for the journal. The
+/// optional println is part of the replayed script edit, after the checkpoint.
+pub(crate) fn calls_fixture(root: &Path, print: bool, corrupt: bool, reserved: bool) -> PathBuf {
+    let manifest = "piece.fab.splash";
+    let initial = "// source fixture\nuse mod.fab.*\n";
+    let path = root.join(manifest);
+    fs::create_dir_all(root).unwrap();
+    fs::write(&path, initial).unwrap();
+    let mut session = fab_ai::Session::new(crate::print::CheckSetup::fab_defaults().machine().unwrap(), root.to_owned());
+    session.open(&path).unwrap();
+    let mut files = Files::from([(manifest.to_string(), Arc::from(initial.as_bytes()))]);
+    if reserved { files.insert(replay::REPORT_FILE.into(), Arc::from(&b"plate file"[..])); }
+    let dir = root.join("journal");
+    let (journal, writer) = Journal::channel(dir.clone(), Arc::default(), 32, Arc::new(|_| {}));
+    journal.send(Record::Checkpoint { manifest: Some(manifest.into()), files: Arc::new(files.clone()) });
+    let actor = obj(vec![("kind", s("person"))]);
+    let call = |action: &str, args| journal.send(Record::Call { reference: action.into(), time: 0, actor: actor.clone(), action: action.into(), args });
+    let done = |id, seqs| journal.send(Record::Done { call: id, outcome: "ok", reply: "private-reply-marker".into(), seqs, elsewhere: Default::default() });
+    done(call("fab.inspect", obj(vec![("marker", s("private-argument-marker"))])), vec![]);
+    let layout = call("fab.workspace_edit", obj(vec![]));
+    journal.send(Record::Effect { call: Some(layout), foreign: None, seq: 1, actor: actor.clone(), label: "layout".into(), action: None,
+        changes: vec![Change::whole("kept.txt".into(), None, Some(Arc::from(&b"recorded effect"[..])))] });
+    done(layout, vec![1]);
+    done(call("fab.unknown_fixture_action", obj(vec![])), vec![]);
+    journal.send(Record::Effect { call: None, foreign: None, seq: 2, actor: actor.clone(), label: "gesture".into(), action: None,
+        changes: vec![Change::text("kept.txt".into(), "recorded effect", "after gesture")] });
+    let print = if print { "mod.std.println(\"private-plate-output\")\n" } else { "" };
+    let source = format!("use mod.fab.*\nlet m = mod.model\n{print}let block = m.box({{size: [8mm 4mm 4mm]}})\nobject(block)\n");
+    let args = obj(vec![("script", s("block.cad.splash")), ("source", s(source)), ("request_id", s("private-argument-marker")),
+        ("expected", s(session.model.head().text()))]);
+    let id = call("fab.script", args.clone());
+    let old = session.model.state().clone();
+    let mut saved = mechanical::Saved::opened(manifest, &files, &old);
+    let reply = session.as_author(fab_ai::Author::Person).call("script", &args, None);
+    assert!(reply.ok, "fixture script must commit");
+    let mut changes = saved.changes(&old, &session.model);
+    assert!(changes.iter().any(|c| c.name == "block.cad.splash"));
+    if corrupt { changes[0].after = Some(sha256_hex(b"a different effect")); }
+    journal.send(Record::Effect { call: Some(id), foreign: None, seq: 3, actor: actor.clone(), label: "script".into(), action: None, changes });
+    done(id, vec![3]);
+    done(call("fab.params", obj(vec![])), vec![]);
+    drop(journal);
+    writer.run();
+    dir
+}

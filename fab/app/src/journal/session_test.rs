@@ -169,7 +169,19 @@ fn journal_links_a_ledctl_session_and_rebuilds_each_revision() {
         assert!(docs == expected, "rebuilt documents at {folder}");
         assert!(assets.is_empty());
     }
+    use journal::replay::{Mode, Outcome, Request, StepKind};
+    let replayed = root.join("calls");
+    let mut steps = Vec::new();
+    let report = journal::replay::replay(Request { journal: &dir, upto: None, into: &replayed, mode: Mode::Calls },
+        &mut |step| steps.push(step.clone())).unwrap();
+    assert_eq!(report.stopped, None, "the ledctl calls, including route and place, must reproduce their effects");
+    for action in ["elec.stackup.set", "fab.elec_edit", "elec.route", "elec.place"] {
+        assert!(steps.iter().any(|s| s.action.as_deref() == Some(action) && s.outcome == Outcome::Matched), "{action}");
+    }
+    assert!(steps.iter().any(|s| s.kind == StepKind::History && s.outcome == Outcome::Applied));
+    let (docs, _, _) = fab_model::project::load_elec(&replayed.join("ledctl.fab.splash")).unwrap();
+    assert_eq!(docs, sources(&host));
     let names: BTreeSet<_> = fs::read_dir(&root).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
-    assert_eq!(names, ["after".into(),"before".into(),"journal".into()].into());
+    assert_eq!(names, ["after".into(),"before".into(),"calls".into(),"journal".into()].into());
     fs::remove_dir_all(root).unwrap();
 }

@@ -55,6 +55,7 @@ use fab_elec_view::board::BoardDraws;
 use fab_elec_view::board::tools::Tidying;
 use fab_elec_view::board::view::{BoardEditDone, BoardEditPress, FillWaitNotice, StitchPress};
 use fab_elec_view::req_list::{AddRefused, ReqAction};
+use fab_elec_view::snapshot::ReqSummary;
 use fab_model::eval::Evaluated;
 use fab_model::program::ScriptEnv;
 use makepad_widgets::makepad_platform::thread::{to_ui_oneshot, Class, Strand, Ticket as TaskTicket, TaskHandle, ToUIOneshotReceiver, ToUIReceiver};
@@ -1194,7 +1195,7 @@ fn step_set(args: &[(String, String)], docs: Option<&fab_elec_view::DocsView>) -
 }
 
 /// The Review strip's bounded line diff, counted per document on the read pool.
-fn proposal_fields(id: u64, shown: u64, state: &str, docs: &[ProposalDoc], checks: Option<&ProposalChecks>)
+fn proposal_fields(id: u64, shown: u64, state: &str, docs: &[ProposalDoc], checks: Option<&ProposalChecks>, requirements: Option<&ReqSummary>)
     -> Vec<(&'static str, fab_ai::out::S)> {
     use fab_ai::out;
     use makepad_git::diff::{diff_lines_bounded, DiffOp};
@@ -1228,7 +1229,16 @@ fn proposal_fields(id: u64, shown: u64, state: &str, docs: &[ProposalDoc], check
         }));
         out::obj(vec![("counts", counts), ("pending", out::flag(checks.pending))])
     }));
-    vec![("id", out::int(id)), ("shown", out::int(shown)), ("state", out::s(state)), ("docs", docs), ("checks", checks)]
+    let mut fields = vec![("id", out::int(id)), ("shown", out::int(shown)), ("state", out::s(state)), ("docs", docs), ("checks", checks)];
+    if let Some(req) = requirements {
+        let details = |rows: &[(String, String)]| out::arr(rows.iter().map(|(name, why)|
+            out::obj(vec![("name", out::s(name)), ("why", out::s(why))])));
+        fields.push(("requirements", out::obj(vec![
+            ("pass", out::int(req.pass)), ("fail", out::int(req.fail)), ("unknown", out::int(req.unknown)), ("waived", out::int(req.waived)),
+            ("failures", details(&req.failures)), ("unjudged", details(&req.unjudged)),
+        ])));
+    }
+    fields
 }
 
 fn listed_proposal(p: &ProposalView) -> fab_ai::out::S {
@@ -1248,7 +1258,7 @@ fn listed_proposal(p: &ProposalView) -> fab_ai::out::S {
         ProposalAuthor::Local(By::Disk) => out::obj(vec![("kind", out::s("disk"))]),
         ProposalAuthor::Peer { label } => out::obj(vec![("kind", out::s("peer")), ("label", out::s(label.as_ref()))]),
     };
-    let mut fields = proposal_fields(p.id.0, p.shown, &state, &p.docs, p.checks.as_deref());
+    let mut fields = proposal_fields(p.id.0, p.shown, &state, &p.docs, p.checks.as_deref(), p.requirements.as_deref());
     fields.extend([("slot", out::s(p.slot.as_ref())), ("label", out::s(p.label.as_ref())), ("author", author)]);
     out::obj(fields)
 }
@@ -4017,10 +4027,10 @@ impl ElecHost {
                     None => self.answer(call, Err(refusal.text.clone())),
                 },
                 Ok(Outcome::Previewed { .. }) => self.answer(call, Err("the edit became a preview, which this path never asks for".into())),
-                Ok(Outcome::Proposed { id, shown, checks }) => {
+                Ok(Outcome::Proposed { id, shown, checks, requirements }) => {
                     self.pool_read(cx, call, move || {
                         let docs = proposed_docs.ok_or("the proposal's documents were not published")?;
-                        Ok(fab_ai::out::text(&fab_ai::out::obj(proposal_fields(id.0, shown, "ready", &docs, checks.as_deref()))))
+                        Ok(fab_ai::out::text(&fab_ai::out::obj(proposal_fields(id.0, shown, "ready", &docs, checks.as_deref(), requirements.as_deref()))))
                     });
                 }
                 Ok(Outcome::Declined { id }) => self.answer(call, Ok(format!("{{state: @declined id: {}}}", id.0))),
@@ -7062,6 +7072,18 @@ bench("board", {circuit: "handheld"}, fn(b, c) {
         fn field<'a>(row: &'a Node, name: &str) -> &'a Node {
             &row.field(name).unwrap_or_else(|| panic!("the reply contains {name}")).value
         }
+        fn assert_verdict(row: &Node, verdict: &ReqSummary) {
+            let summary = field(row, "requirements");
+            for (key, count) in [("pass", verdict.pass), ("fail", verdict.fail), ("unknown", verdict.unknown), ("waived", verdict.waived)] {
+                assert_eq!(field(summary, key).number(), Some(count as f64), "the tool reports the strip's {key} count");
+            }
+            for (key, details) in [("failures", &verdict.failures), ("unjudged", &verdict.unjudged)] {
+                let rows = field(summary, key).items().expect("requirement details are a list");
+                assert!(rows.iter().map(|r| (field(r, "name").string(), field(r, "why").string()))
+                    .eq(details.iter().map(|(name, why)| (Some(name.as_str()), Some(why.as_str())))),
+                    "{key} carries every requirement's name and reason from the strip in order");
+            }
+        }
         fn answer(host: &mut ElecHost, cx: &mut Cx, id: u64, ok: bool) -> Node {
             idle(host, cx, "proposal action");
             let answers = host.take_answers();
@@ -7094,7 +7116,7 @@ bench("board", {circuit: "handheld"}, fn(b, c) {
         let edit = |doc, op, text| obj(vec![("doc", s(doc)), ("op", s(op)), ("text", s(text))]);
         let after = before.replace("GND", "Ground");
         let brief = "brief.req.splash";
-        let requirements = "require(\"two layers\", board(\"probe\").layers, {max: 2})\n";
+        let requirements = "require(\"two layers\", board(\"probe\").layers, {max: 2})\nrequire(\"print time\", print.time, {max: 3h})\n";
         propose(&mut host, &mut cx, "schematic", vec![edit(brief, "create", requirements), edit(circuit, "replace", &after)], 1);
         while host.driver.snap().unwrap().proposals.is_empty() {
             host.event(&mut cx, &Event::Signal);
@@ -7111,7 +7133,7 @@ bench("board", {circuit: "handheld"}, fn(b, c) {
         assert!(field(&ready, "state").string() == Some("ready") && field(&ready, "id").number() == Some(id.0 as f64)
             && field(&ready, "shown").number() == Some(listed.shown as f64), "the verified reply names the shown candidate");
         let rows = field(&ready, "docs").items().unwrap();
-        for (doc, added, removed) in [(brief, 1., 0.), (circuit, 1., 1.)] {
+        for (doc, added, removed) in [(brief, 2., 0.), (circuit, 1., 1.)] {
             let row = rows.iter().find(|row| field(row, "doc").string() == Some(doc)).expect("the reply counts each document");
             assert_eq!((field(row, "added").number(), field(row, "removed").number()), (Some(added), Some(removed)),
                 "{doc} reports the planned lines added and removed");
@@ -7122,6 +7144,11 @@ bench("board", {circuit: "handheld"}, fn(b, c) {
         assert!(counts.len() == checks.counts.len() && counts.iter().map(|r| field(r, "count").number().unwrap() as usize).sum::<usize>()
             == checks.counts.values().sum::<usize>() && field(reported, "pending").ident() == Some(if checks.pending { "true" } else { "false" }),
             "the verified reply carries the check counts and their pending signal");
+        let verdict = listed.requirements.clone().expect("creating the brief publishes its verdict");
+        assert!(verdict.pass == 1 && verdict.fail == 0 && verdict.unknown == 1
+            && verdict.unjudged.iter().any(|(name, why)| name == "print time" && why == "not judged for a proposal"),
+            "the two-layer board meets the layer limit while print time remains unjudged");
+        assert_verdict(&ready, &verdict);
 
         host.run_action(&mut cx, step_actions::LIST.name, vec![], ai(2), Some(2));
         let list = answer(&mut host, &mut cx, 2, true);
@@ -7130,6 +7157,7 @@ bench("board", {circuit: "handheld"}, fn(b, c) {
             && field(row, "slot").string() == Some("schematic") && field(row, "label").string() == Some("Probe stage")
             && field(field(row, "author"), "kind").string() == Some("ai")
             && field(field(row, "author"), "call").number() == Some(1.), "list describes the ready proposal and its original AI caller");
+        assert_verdict(row, &verdict);
         propose(&mut host, &mut cx, "firmware", vec![edit("probe.fw.splash", "create", "")], 3);
         let refused = answer(&mut host, &mut cx, 3, false);
         assert!(field(&refused, "error").string().unwrap().contains("firmware") && host.driver.snap().unwrap().proposals.len() == 1,
@@ -7159,9 +7187,40 @@ bench("board", {circuit: "handheld"}, fn(b, c) {
         assert!(host.undo_step().is_some() && effect.get("seq").and_then(Value::as_u64) == host.undo_step()
             && effect.get("call") == accept.get("id") && effect.get("changes").and_then(Value::as_arr).unwrap().len() == 2,
             "the single effect links both document edits and the undo step to the person's Accept");
+
+        let copper = ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"].map(|layer|
+            format!(r#"{{copper: "{layer}" thickness: 0.035mm material: "copper"}}"#)).join(", ");
+        let board = format!("board(\"probe\")\nstackup({{finish: @enig thickness: 1.6mm mask: #080 silk: #fff layers: [{copper}]}})\n");
+        propose(&mut host, &mut cx, "layout", vec![edit("probe.pcb.splash", "create", &board)], 6);
+        let layout = answer(&mut host, &mut cx, 6, true);
+        let summary = field(&layout, "requirements");
+        let failures = field(summary, "failures").items().unwrap();
+        let [failure] = failures else { panic!("only the layer requirement fails on the four-layer proposal") };
+        assert!(field(summary, "fail").number() == Some(1.) && field(failure, "name").string() == Some("two layers")
+            && field(failure, "why").string().is_some_and(|why| why.starts_with('4') && why.contains("max 2")),
+            "the board-only proposal names the inherited requirement, measured layers and broken bound");
+        let held = host.driver.snap().unwrap().proposals.iter().find(|p| p.slot.as_ref() == "layout").unwrap();
+        let verdict = held.requirements.clone().unwrap();
+        assert_verdict(&layout, &verdict);
+        host.run_action(&mut cx, step_actions::LIST.name, vec![], ai(7), Some(7));
+        let list = answer(&mut host, &mut cx, 7, true);
+        let layout_row = |r: &Node| field(r, "slot").string() == Some("layout");
+        let row = field(&list, "proposals").items().unwrap().iter().find(|r| layout_row(r)).unwrap();
+        assert_eq!(field(row, "shown").number(), field(&layout, "shown").number(), "list and propose identify the same failed verdict's revision");
+        assert_verdict(row, &verdict);
+
         host.undo(&mut cx);
         idle(&mut host, &mut cx, "undo the whole stage");
         assert!(host.undo_step().is_none(), "one undo exhausts the accepted stage's history");
+        propose(&mut host, &mut cx, "layout", vec![edit("probe.pcb.splash", "create", &board)], 8);
+        let no_brief = answer(&mut host, &mut cx, 8, true);
+        assert!(field(&no_brief, "state").string() == Some("ready") && no_brief.field("requirements").is_none(),
+            "after Undo removes the only brief, the same board proposal has no requirements field");
+        host.run_action(&mut cx, step_actions::LIST.name, vec![], ai(9), Some(9));
+        let list = answer(&mut host, &mut cx, 9, true);
+        let row = field(&list, "proposals").items().unwrap().iter().find(|r| layout_row(r)).unwrap();
+        assert!(field(row, "id").number() == field(&no_brief, "id").number() && row.field("requirements").is_none(),
+            "list omits requirements for the same verified proposal without a brief");
         drop(host);
         while plate.pending() != 0 { std::thread::yield_now(); }
         std::fs::remove_dir_all(root).unwrap();

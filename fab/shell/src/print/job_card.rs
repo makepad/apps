@@ -352,6 +352,12 @@ fn saved_view(job: &CommittedJob, now: f64) -> JobView {
 
 #[derive(Script, ScriptHook, Widget)]
 pub struct FabJobCard {
+    #[rust]
+    control_destination: Option<ControlDestination>,
+    #[rust]
+    pause: Option<bool>,
+    #[rust]
+    preparing: bool,
     #[deref]
     view: View,
     #[rust]
@@ -361,7 +367,13 @@ pub struct FabJobCard {
 impl FabJobCard {
     fn sync(&mut self, cx: &mut Cx, state: &AppState) {
         let p = &state.print;
-        let Some(job) = job_view(p, Cx::time_now()) else { return };
+        let job = job_view(p, Cx::time_now());
+        self.control_destination = job.as_ref().filter(|j| j.cancel || j.stop || j.pause.is_some()).and_then(|_| {
+            p.resin_job.as_ref().map(ControlDestination::resin).or_else(|| ControlDestination::filament(p))
+        });
+        let Some(job) = job else { return };
+        self.pause = job.pause;
+        self.preparing = p.resin_job.is_none() && p.sending.is_some();
         // the resin printer's link is plain TCP: everywhere
         let supported = p.resin_job.is_some() || fab_printer_link::printing_supported();
         let v = &self.view;
@@ -386,7 +398,7 @@ impl FabJobCard {
         v.button(cx, ids!(actions.pause)).set_text(cx, if job.pause == Some(true) { "Resume" } else { "Pause" });
         v.button(cx, ids!(actions.stop)).set_visible(cx, supported && job.stop);
         v.button(cx, ids!(actions.close)).set_visible(cx, job.close);
-        v.view(cx, ids!(stop_confirm)).set_visible(cx, supported && job.stop && p.confirm_stop);
+        v.view(cx, ids!(stop_confirm)).set_visible(cx, supported && job.stop && self.control_destination.is_some() && p.confirm_stop == self.control_destination);
         v.button(cx, ids!(actions.start)).set_visible(cx, supported && job.start);
         v.button(cx, ids!(actions.remove)).set_visible(cx, job.remove);
         let asking = p.follow.confirm_start.is_some() && p.follow.confirm_start == p.follow.picked;
@@ -421,21 +433,31 @@ impl Widget for FabJobCard {
         let Event::Actions(actions) = event else { return };
         let Some(state) = scope.data.get::<AppState>() else { return };
         let v = &self.view;
-        // Before the printer has it: the package stops, or the upload does.
-        if v.button(cx, ids!(actions.cancel)).clicked(actions) {
-            cx.action(if state.print.sending.is_some() { PrintAction::CancelSend } else { PrintAction::PrinterControl(PrinterControl::Stop) });
+        if let Some(dest) = &self.control_destination {
+            if v.button(cx, ids!(actions.cancel)).clicked(actions) {
+                if self.preparing {
+                    if state.print.sending.is_some() && dest.matches(&state.print) { cx.action(PrintAction::CancelSend); }
+                } else {
+                    cx.action(PrintAction::PrinterControl(dest.clone(), PrinterControl::Stop));
+                }
+            }
+            if v.button(cx, ids!(actions.stop)).clicked(actions) {
+                cx.action(PrintAction::AskStop(dest.clone(), state.print.confirm_stop.as_ref() != Some(dest)));
+            }
+            if v.button(cx, ids!(stop_confirm.buttons.keep)).clicked(actions) {
+                cx.action(PrintAction::AskStop(dest.clone(), false));
+            }
+            if v.button(cx, ids!(stop_confirm.buttons.go)).clicked(actions) {
+                cx.action(PrintAction::PrinterControl(dest.clone(), PrinterControl::Stop));
+            }
+            if v.button(cx, ids!(actions.pause)).clicked(actions) {
+                if let Some(paused) = self.pause {
+                    cx.action(PrintAction::PrinterControl(dest.clone(), if paused { PrinterControl::Resume } else { PrinterControl::Pause }));
+                }
+            }
         }
         if v.button(cx, ids!(actions.close)).clicked(actions) {
             cx.action(PrintAction::CloseJob);
-        }
-        if v.button(cx, ids!(actions.stop)).clicked(actions) {
-            cx.action(PrintAction::AskStop(!state.print.confirm_stop));
-        }
-        if v.button(cx, ids!(stop_confirm.buttons.keep)).clicked(actions) {
-            cx.action(PrintAction::AskStop(false));
-        }
-        if v.button(cx, ids!(stop_confirm.buttons.go)).clicked(actions) {
-            cx.action(PrintAction::PrinterControl(PrinterControl::Stop));
         }
         let picked = || state.print.follow.picked.clone().or_else(|| state.print.follow.shown().map(|j| j.meta.id.clone()));
         if v.button(cx, ids!(actions.start)).clicked(actions) {
@@ -449,11 +471,6 @@ impl Widget for FabJobCard {
         }
         if v.button(cx, ids!(actions.remove)).clicked(actions) {
             if let Some(id) = picked() { cx.action(PrintAction::RemoveJob(id)); }
-        }
-        if v.button(cx, ids!(actions.pause)).clicked(actions) {
-            // the button says what it does: Resume while the job is paused
-            let paused = job_view(&state.print, Cx::time_now()).and_then(|j| j.pause) == Some(true);
-            cx.action(PrintAction::PrinterControl(if paused { PrinterControl::Resume } else { PrinterControl::Pause }));
         }
         if let Some(i) = v.radio_button_set(cx, ids_array!(speed_1, speed_10, speed_60, speed_end)).selected(cx, actions) {
             cx.action(PrintAction::SetVirtualSpeed(SPEEDS[i]));

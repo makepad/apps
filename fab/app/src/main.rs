@@ -4630,7 +4630,11 @@ impl App {
             self.resin.ask_export();
             return true;
         }
-        if self.resin_print_action(cx, a) {
+        if Self::resin_print_action(&mut self.state.print, &mut self.resin, a, sla::ResinView::control) {
+            if matches!(a, A::SendToPrinter) {
+                cx.action(ShellAction::SetWorkspace(Workspace::Monitor));
+            }
+            cx.redraw_all();
             return true;
         }
         if matches!(a, A::Slice) || (matches!(a, A::Export | A::AskPrint(true)) && !self.state.print.can_send()) {
@@ -4642,7 +4646,7 @@ impl App {
         }
         let mut changed = self.printing.action(&mut self.state.print, a, self.plate.as_ref());
         if changed { self.state.print.bump(); }
-        let printer_only = matches!(a, A::AskPrint(_) | A::AskStop(_) | A::SetPrintOption(..) | A::SendToPrinter | A::CancelSend | A::CloseJob | A::PrinterControl(_) | A::PickJob(_) | A::AskStartJob(_) | A::StartJob(_) | A::RemoveJob(_));
+        let printer_only = matches!(a, A::AskPrint(_) | A::AskStop(..) | A::SetPrintOption(..) | A::SendToPrinter | A::CancelSend | A::CloseJob | A::PrinterControl(..) | A::PickJob(_) | A::AskStartJob(_) | A::StartJob(_) | A::RemoveJob(_));
         // Start print went: Monitor shows it from here on.
         if matches!(a, A::SendToPrinter) && self.state.print.sending.is_some() {
             cx.action(ShellAction::SetWorkspace(Workspace::Monitor));
@@ -4685,27 +4689,31 @@ impl App {
         changed
     }
 
-    /// The Print editor's actions on a resin printer, or on its job: its print goes over its own
-    /// link (`sla::ResinView`). False when the action isn't one of these.
-    fn resin_print_action(&mut self, cx: &mut Cx, a: &fab::print::PrintAction) -> bool {
-        use fab::print::PrintAction as A;
-        let (resin, job) = (self.state.print.resin.is_some(), self.state.print.resin_job.is_some());
-        match a {
-            A::AskPrint(true) if resin => self.resin.look_for_printer(),
-            A::AskPrint(false) | A::AskStop(_) | A::AcceptErrors(_) | A::PickStick(_) if resin || job => {}
-            A::SaveOrientationTest if resin => self.resin.ask_test(),
-            A::SendToPrinter if resin => {
-                self.resin.ask_print();
-                // Start print went: Monitor shows it from here on
-                cx.action(ShellAction::SetWorkspace(Workspace::Monitor));
+    /// Dispatch a resin action. Filament controls pass through to Printing even while a resin job runs.
+    fn resin_print_action(
+        state: &mut fab::print::PrintState, resin: &mut sla::ResinView, action: &fab::print::PrintAction,
+        send_control: impl FnOnce(&mut sla::ResinView, fab::print::PrinterControl),
+    ) -> bool {
+        use fab::print::{ControlDestination, PrintAction as A};
+        let (on_resin, job) = (state.resin.is_some(), state.resin_job.is_some());
+        match action {
+            A::AskPrint(true) if on_resin => resin.look_for_printer(),
+            A::AskPrint(false) | A::AcceptErrors(_) | A::PickStick(_) if on_resin || job => {}
+            A::AskStop(ControlDestination::ResinJob { .. }, _) => {}
+            A::SaveOrientationTest if on_resin => resin.ask_test(),
+            A::SendToPrinter if on_resin => resin.ask_print(),
+            A::PrinterControl(dest @ ControlDestination::ResinJob { .. }, control) => {
+                if dest.matches(state) {
+                    send_control(resin, *control);
+                } else {
+                    log!("fab: ignored a printer control whose destination changed");
+                }
             }
-            A::PrinterControl(control) if job => self.resin.control(*control),
-            A::CloseJob if job => self.resin.close_job(&mut self.state.print),
+            A::CloseJob if job => resin.close_job(state),
             _ => return false,
         }
-        fab::print::apply(&mut self.state.print, a);
-        self.state.print.bump();
-        cx.redraw_all();
+        fab::print::apply(state, action);
+        state.bump();
         true
     }
 

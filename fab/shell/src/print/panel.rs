@@ -635,6 +635,8 @@ impl Widget for FabSettingsPanel {
 
 #[derive(Script, ScriptHook, Widget)]
 pub struct FabPrinterPanel {
+    #[rust]
+    control_destination: Option<ControlDestination>,
     #[deref]
     view: View,
     /// The press of Print last brought into view.
@@ -742,6 +744,7 @@ impl FabPrinterPanel {
             v.widget(cx, ids!(body)).set_scroll_pos(cx, dvec2(0.0, 0.0));
         }
         self.sync_links(cx, p);
+        self.control_destination = if p.resin.is_some() { None } else { ControlDestination::filament(p) };
         if let Some(r) = &p.resin {
             self.sync_resin(cx, state, r);
             return;
@@ -1032,11 +1035,13 @@ impl Widget for FabPrinterPanel {
             cx.action(PrintAction::AcceptErrors(on));
         }
         let card = v.view(cx, ids!(body.card));
-        if card.button(cx, ids!(controls.clear)).clicked(actions) {
-            cx.action(PrintAction::PrinterControl(PrinterControl::ClearError));
-        }
-        if card.button(cx, ids!(controls.storage)).clicked(actions) {
-            cx.action(PrintAction::PrinterControl(PrinterControl::CheckStorage));
+        if let Some(dest) = &self.control_destination {
+            if card.button(cx, ids!(controls.clear)).clicked(actions) {
+                cx.action(PrintAction::PrinterControl(dest.clone(), PrinterControl::ClearError));
+            }
+            if card.button(cx, ids!(controls.storage)).clicked(actions) {
+                cx.action(PrintAction::PrinterControl(dest.clone(), PrinterControl::CheckStorage));
+            }
         }
         if v.view(cx, ids!(body.orient)).button(cx, ids!(save)).clicked(actions) {
             cx.action(PrintAction::SaveOrientationTest);

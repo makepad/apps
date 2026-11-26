@@ -239,7 +239,7 @@ impl Engine {
             design: None, boards: Arc::default(), sheets: Arc::default(), created: Arc::default(), checks: None, requirements: None,
         });
         if peer {
-            outcomes.push((ticket, Outcome::Proposed { id, shown: view.shown, checks: None }));
+            outcomes.push((ticket, Outcome::Proposed { id, shown: view.shown, checks: None, requirements: None }));
         }
         let docs = self.docs.as_ref().unwrap();
         let touched = view.docs.iter().filter(|d| d.before.is_some()).filter_map(|d|
@@ -325,7 +325,7 @@ impl Engine {
         view.state = ProposalState::Ready;
         p.state = HeldState::Ready(Box::new(candidate));
         if let Some(ticket) = p.ticket.take() {
-            outcomes.push((ticket, Outcome::Proposed { id: job.id, shown: view.shown, checks: Some(checks) }));
+            outcomes.push((ticket, Outcome::Proposed { id: job.id, shown: view.shown, checks: Some(checks), requirements: view.requirements.clone() }));
         }
         for (shown, ticket) in p.presses.drain(..).rev() {
             queue.push_front(Queued { cmd: Cmd::Decide { id: job.id, shown, accept: true, ticket }, sample: None, seq: None });

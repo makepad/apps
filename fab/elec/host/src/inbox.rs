@@ -169,7 +169,12 @@ pub enum CircuitChange {
 
 /// The engine's answer to a ticketed command.
 pub enum Outcome {
-    Proposed { id: crate::ProposalId, shown: u64, checks: Option<Arc<crate::ProposalChecks>> },
+    Proposed {
+        id: crate::ProposalId,
+        shown: u64,
+        checks: Option<Arc<crate::ProposalChecks>>,
+        requirements: Option<Arc<fab_elec_view::snapshot::ReqSummary>>,
+    },
     Declined { id: crate::ProposalId },
     /// The logged edit, its author and any newly created items or affected source sites (a
     /// text commit's sites are the ranges it wrote, in the text after it). `targets` are what

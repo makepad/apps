@@ -8079,7 +8079,7 @@ mod far_tier_shading {
 
     #[test]
     fn four_virtual_cameras_reuse_their_pictures() {
-        use fab::ui::camera::{FabPrinterCamera, VirtualView};
+        use fab::ui::camera::{CameraTurns, FabPrinterCamera, VirtualView};
         std::env::set_var("MAKEPAD_HAL_BACKEND", "offscreen");
         let preview = slice_bench::with_demo_slice(|sliced, _| sliced.preview.clone());
         let _gpu = crate::live_slice::HUB_TESTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -8099,12 +8099,23 @@ mod far_tier_shading {
             }
         };
         let mut times = [first, preview.total * 0.8, preview.total * 0.85, preview.total * 0.9];
+        let starts = [next, times[1], times[2], times[3]].map(|mut after| {
+            let mut beads = preview.beads.each_in_time().map(|b| bead::t0(b) as f64);
+            std::array::from_fn::<_, 6, _>(|_| {
+                after = beads.find(|&t| t > after).expect("the demo has six more distinct bead starts");
+                after
+            })
+        });
         let done = Rc::new(Cell::new(false));
         let frames = Rc::new(Cell::new((0, 0)));
         let (finished, drawn) = (done.clone(), frames.clone());
         let mut state: Option<(WindowHandle, DrawPass, DrawList2d, [(FabPrinterCamera, VirtualView); 4])> = None;
-        let mut viewport = None;
+        let mut viewport: Option<Target> = None;
+        let mut turns = CameraTurns::default();
         let mut phase = 0;
+        let mut step = 0;
+        let mut recorded_at = [0; 4];
+        let mut refused_in_a_row = 0;
         let size = dvec2(640.0, 360.0);
         let cx = Rc::new(RefCell::new(Cx::new(Box::new(move |cx, event| {
             if matches!(event, Event::Startup) {
@@ -8127,24 +8138,49 @@ mod far_tier_shading {
                 let (_, pass, list, cameras) = state.as_mut().unwrap();
                 // Shader compilation or a GPU upload can request a repaint independently of
                 // the widget. Measure the cached frame once all four first pictures are complete.
-                let steady = phase == 1 && cameras.iter().all(|(_, v)| v.pass().painted_whole_since(cx, 0));
+                let steady = matches!(phase, 1 | 4 | 6) && cameras.iter().zip(recorded_at)
+                    .all(|((_, v), since)| v.pass().painted_whole_since(cx, since));
                 if phase == 2 { times[0] = within; }
                 if phase == 3 { times[0] = next; }
+                if phase == 5 { times = starts.map(|s| s[0]); }
+                if phase == 7 {
+                    times = starts.map(|s| s[1]);
+                    times[0] = starts[0][1 + step];
+                }
+                let before = cameras.each_ref().map(|(_, v)| v.recordings());
+                let dirty_before = cameras.each_ref().map(|(_, v)| cx.passes[v.pass().draw_pass_id()].paint_dirty);
                 let mut draw = CxDraw::new(cx, event);
                 let mut cx = Cx2d::new(&mut draw);
                 cx.begin_pass(pass, None);
                 list.begin_always(&mut cx);
                 cx.begin_root_turtle(size, Layout::flow_overlay());
+                if phase == 4 {
+                    // Let the viewport's first-use uploads and pipelines settle before the burst.
+                    cx.make_child_pass(&viewport.as_ref().unwrap().pass);
+                }
                 let start = std::time::Instant::now();
                 for (i, (host, view)) in cameras.iter_mut().enumerate() {
                     let card = size * 0.5;
                     let rect = Rect { pos: dvec2((i % 2) as f64 * card.x, (i / 2) as f64 * card.y), size: card };
-                    assert!(view.draw(&mut cx, host, rect, &preview, times[i], fab_plate::ColourMode::Model, &plate),
+                    assert!(view.draw(&mut cx, &mut turns, host, rect, &preview, times[i], fab_plate::ColourMode::Model, &plate),
                         "camera {i} presents its demo slice");
                 }
                 let elapsed = start.elapsed();
                 let counts = cameras.each_ref().map(|(_, v)| v.recordings());
                 let dirty = cameras.each_ref().map(|(_, v)| cx.passes[v.pass().draw_pass_id()].paint_dirty);
+                let records = (0..4).filter(|&i| counts[i] != before[i]).count();
+                assert!(records <= 1, "at most one virtual camera records per drawing: {before:?} -> {counts:?}");
+                let items = &cx.draw_lists[list.draw_list_id()].draw_items;
+                for (i, (_, view)) in cameras.iter().enumerate() {
+                    let texture = &cx.passes[view.pass().draw_pass_id()].color_textures[0].texture;
+                    let presents = (0..items.len()).any(|j| items[j].kind.draw_call()
+                        .is_some_and(|call| call.texture_slots[0].as_ref() == Some(texture)));
+                    assert_eq!(presents, counts[i] != 0, "camera {i} presents its held picture and leaves its first wait blank");
+                    if counts[i] != before[i] {
+                        recorded_at[i] = cx.repaint_id();
+                        view.pass().set_gpu_time_tag(&cx, phase as u64);
+                    }
+                }
                 if phase == 3 {
                     // Record the viewport after the timed paints. Fit the same deposited cut to
                     // a small target so each stream has beads in the viewport's far tier.
@@ -8182,18 +8218,27 @@ mod far_tier_shading {
                 list.end(&mut cx);
                 cx.end_pass(pass);
                 match phase {
-                    0 => {
-                        assert_eq!(counts, [1; 4], "each printer records its own first picture");
-                        assert_eq!(dirty, [true; 4], "all four new pictures request a paint");
-                        log!("four camera recordings, UI: {:.3} ms", elapsed.as_secs_f64() * 1000.0);
-                        phase += 1;
+                    0 | 5 => {
+                        let fill = phase == 0;
+                        let baseline = if fill { [0; 4] } else { [2, 1, 1, 1] };
+                        let expected = std::array::from_fn(|i| baseline[i] + u64::from(i <= step));
+                        assert_eq!(counts, expected, "fill and burst record one camera in oldest-ticket order");
+                        assert_eq!(dirty, std::array::from_fn(|i| i == step || (fill && dirty_before[i])),
+                            "only the granted camera marks its pass to paint");
+                        let label = if fill { "fill" } else { "burst" };
+                        log!("camera turns {label} frame {}, UI: {:.3} ms", step + 1, elapsed.as_secs_f64() * 1000.0);
+                        step += 1;
+                        if step == 4 { phase += 1; step = 0; }
                     }
-                    1 if steady => {
-                        assert_eq!(counts, [1; 4], "unchanged cameras reuse all four recordings");
+                    1 | 6 if steady => {
+                        let fill = phase == 1;
+                        assert_eq!(counts, if fill { [1; 4] } else { [3, 2, 2, 2] }, "unchanged cameras reuse all four recordings");
                         assert_eq!(dirty, [false; 4], "presenting four cached pictures marks no camera pass to paint");
                         log!("four cached cameras, UI: {:.3} ms", elapsed.as_secs_f64() * 1000.0);
-                        let gpu = cameras.each_ref().map(|(_, v)| v.pass().take_gpu_times_ms(&cx).last().copied());
-                        log!("four camera passes, last completed GPU paint in ms (None if unavailable): {gpu:?}");
+                        let gpu = cameras.each_ref().map(|(_, v)| v.pass().take_gpu_time_samples(&cx)
+                            .into_iter().rev().find(|(tag, _)| *tag == (phase - 1) as u64).map(|(_, ms)| ms));
+                        let label = if fill { "fill" } else { "burst" };
+                        log!("camera turns {label}, last completed GPU paint per frame (ms): {gpu:?}");
                         phase += 1;
                     }
                     2 => {
@@ -8205,7 +8250,16 @@ mod far_tier_shading {
                         assert_eq!(counts, [2, 1, 1, 1], "crossing a bead start records only the advancing printer");
                         assert_eq!(dirty, [true, false, false, false], "only the advancing camera requests a paint");
                         phase += 1;
-                        finished.set(true);
+                    }
+                    4 if steady && viewport.as_ref().unwrap().pass.painted_whole_since(&cx, 0) => { phase += 1; }
+                    7 => {
+                        if counts[0] == before[0] { refused_in_a_row += 1; } else { refused_in_a_row = 0; }
+                        assert!(refused_in_a_row <= 3, "the continuously advancing camera waits at most three drawings");
+                        step += 1;
+                        if step == 4 {
+                            assert_eq!(&counts[1..], &[3; 3], "a continuously advancing camera cannot starve the other three beyond four drawings");
+                        }
+                        if step == 5 { finished.set(true); }
                     }
                     _ => {}
                 }

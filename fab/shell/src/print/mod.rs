@@ -1230,6 +1230,7 @@ pub struct PrintState {
     pub revision: u64,
     pub printer: Option<Arc<fab_printer_link::Snapshot>>,
     pub camera: crate::ui::camera::PrinterCamera,
+    pub camera_turns: crate::ui::camera::CameraTurns,
     /// The print colours on the printer (each one's position, its material, its warnings):
     /// made again on a printer report or a project change, never per frame.
     pub colors: colours::Mapping,

@@ -37,7 +37,7 @@ pub struct TrackerDesk {
     built: (u64, u64),
     /// The read-only parts as played, for a revision; the job making the next.
     played: (u64, Played),
-    rx: Option<(u64, RequestJob<Result<Played, LoadError>>)>,
+    pub(super) rx: Option<(u64, RequestJob<Result<Played, LoadError>>)>,
     wired: bool,
     /// The track the instrument browser is open for.
     pub(super) browse: Option<TrackBrowse>,
@@ -106,7 +106,7 @@ impl Desk {
     }
 
     /// Only an applied, valid document supplies a tracker model and its played parts.
-    fn sync_tracker_model(&mut self, cx: &mut Cx, widget: &WidgetRef) {
+    pub(super) fn sync_tracker_model(&mut self, cx: &mut Cx, widget: &WidgetRef) {
         // What the code parts play, again when the source changes.
         self.tracker.cancel_stale_played(self.revision);
         if let Some(result) = self.tracker.rx.as_mut().and_then(|(_, job)| job.try_take()) {
@@ -118,8 +118,10 @@ impl Desk {
                 Err(error) => log!("score notes: {error}"),
             }
         }
-        if self.tracker.played.0 != self.revision && self.tracker.rx.is_none() {
-            let source = self.source.clone();
+        // Only the applied revision: a draft still loading (or stopped) is not evaluated a second time.
+        let wanted = self.tracker.played.0 != self.revision && self.tracker.rx.is_none();
+        if let Some(applied) = self.loads.applied.as_ref().filter(|load| wanted && load.revision == self.revision) {
+            let source = applied.source.clone();
             match RequestJob::submit(cx, PrepareControl::default(), move |control| tm::played_parts(&source, control)) {
                 Ok(job) => self.tracker.rx = Some((self.revision, job)),
                 Err(error) => { log!("score notes: {error}"); self.frame = cx.new_next_frame(); }

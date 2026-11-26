@@ -105,6 +105,14 @@ pub const REQ_WISH: ActionDef = ActionDef {
     inputs: &[], risk: Risk::Edit, keys: "",
 };
 
+pub const REQ_BRIEF: ActionDef = ActionDef {
+    name: "elec.req.brief", label: "Save brief", group: "Requirements",
+    help: "The person's brief, in their words, written from the Requirements tab. Only the person writes it: from a tool it is refused.",
+    returns: EDIT_RETURNS,
+    fields: &[FieldDef { name: "words", kind: FieldKind::Text, required: true, default: "", help: "The person's brief verbatim. Empty words remove it." }],
+    inputs: &[], risk: Risk::Edit, keys: "",
+};
+
 pub const REQ_REMOVE: ActionDef = ActionDef {
     name: "elec.req.remove",
     label: "Remove requirement",
@@ -138,11 +146,11 @@ pub const REQ_UNWAIVE: ActionDef = ActionDef {
     inputs: &[], risk: Risk::Edit, keys: "",
 };
 
-pub static ACTIONS: &[ActionDef] = &[REQ_LIST, REQ_ADD, REQ_WISH, REQ_REMOVE, REQ_WAIVE, REQ_UNWAIVE];
+pub static ACTIONS: &[ActionDef] = &[REQ_LIST, REQ_ADD, REQ_WISH, REQ_BRIEF, REQ_REMOVE, REQ_WAIVE, REQ_UNWAIVE];
 
 /// Whether `action` is one of the requirement edits [`req_edit`] writes.
 pub fn is_req_edit(action: &str) -> bool {
-    [REQ_ADD.name, REQ_WISH.name, REQ_REMOVE.name, REQ_WAIVE.name, REQ_UNWAIVE.name].contains(&action)
+    [REQ_ADD.name, REQ_WISH.name, REQ_BRIEF.name, REQ_REMOVE.name, REQ_WAIVE.name, REQ_UNWAIVE.name].contains(&action)
 }
 
 /// One undoable requirement edit: replace an existing document's text, or add a document.
@@ -158,37 +166,39 @@ pub enum ReqEdit {
 pub fn req_edit(docs: &DocsView, action: &str, args: &[(String, String)], person: bool) -> Result<ReqEdit, String> {
     use fab_elec_req::write;
     let arg = |key: &str| args.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
+    let brief = action == REQ_BRIEF.name;
+    if brief && !person { return Err("the brief is the person's own words: they write it in the Requirements tab".into()); }
     let name = arg("name").unwrap_or("").trim();
     let appends = action == REQ_ADD.name || action == REQ_WISH.name;
-    let add = |text: &str, doc: &ReqDoc| if action == REQ_WISH.name {
-        write::wish(text, doc, arg("words").unwrap_or(""))
-    } else {
-        write::add(text, doc, name, arg("measure").unwrap_or(""), arg("bound"))
+    let write = |text: &str, doc: &ReqDoc| match action {
+        "elec.req.brief" => write::brief(text, doc, arg("words").ok_or("words: required field is missing")?),
+        "elec.req.wish" => write::wish(text, doc, arg("words").unwrap_or("")),
+        "elec.req.add" => write::add(text, doc, name, arg("measure").unwrap_or(""), arg("bound")),
+        "elec.req.remove" => write::remove(text, doc, name),
+        "elec.req.waive" => write::waive(text, doc, name, arg("reason").unwrap_or(""), !person),
+        "elec.req.unwaive" => write::unwaive(text, doc, name),
+        _ => Err(format!("{action} is not a requirements edit")),
     };
     let texts: Vec<_> = docs.texts.iter().filter(|t| DocKind::of_name(&t.name) == Some(DocKind::Requirements)).collect();
     let Some(&first) = texts.first() else {
-        if !appends { return Err("the project has no requirements document yet".into()); }
+        if !appends && !brief { return Err("the project has no requirements document yet".into()); }
+        if brief && arg("words").is_some_and(|s| s.trim().is_empty()) { return Err("there is no brief to save".into()); }
         let stem = docs.texts.iter().find_map(|t| t.name.strip_suffix(DocKind::Circuit.suffix()))
             .unwrap_or("device");
         let doc = format!("{stem}{}", DocKind::Requirements.suffix());
         let empty = ReqDoc::default();
-        let text = add("", &empty)?;
+        let text = write("", &empty)?;
         check_text(empty.doc, &doc, "", &text, !person)?;
         return Ok(ReqEdit::New { doc, text });
     };
     let read = |t: &fab_elec_view::DocText| fab_elec_req::read(t.doc, &t.text).0;
-    let target = match appends {
-        true => first,
-        false => texts.iter().copied().find(|t| read(t).requirements.iter().any(|r| r.name == name)).unwrap_or(first),
+    let target = if appends { first } else {
+        texts.iter().copied().find(|t| {
+            let doc = read(t);
+            if brief { doc.brief.is_some() } else { doc.requirements.iter().any(|r| r.name == name) }
+        }).unwrap_or(first)
     };
-    let doc = read(target);
-    let text = match action {
-        "elec.req.add" | "elec.req.wish" => add(&target.text, &doc),
-        "elec.req.remove" => write::remove(&target.text, &doc, name),
-        "elec.req.waive" => write::waive(&target.text, &doc, name, arg("reason").unwrap_or(""), !person),
-        "elec.req.unwaive" => write::unwaive(&target.text, &doc, name),
-        _ => Err(format!("{action} is not a requirements edit")),
-    }?;
+    let text = write(&target.text, &read(target))?;
     Ok(ReqEdit::Text { doc: target.name.clone(), rev: target.rev, text })
 }
 
@@ -791,6 +801,25 @@ mod tests {
         assert_eq!(requirements_changed(&text.repeat(2), &text), ["took out the person's wish `warm light`"],
             "removing one of two identical wishes is narrated once");
         let original = "// start\nbrief(\"  Warm light  \")\n";
+        let brief_args = |s: &str| args(&[("words", s)]);
+        let words = "  Warm \"desk\" light\nwith a switch.  ";
+        let save = |docs: &DocsView, s, person| req_edit(docs, REQ_BRIEF.name, &brief_args(s), person);
+        let Ok(ReqEdit::New { doc: file, text: new }) = save(&DocsView::default(), words, true) else { panic!("the first brief creates a requirements file") };
+        assert!(file == "device.req.splash" && fab_elec_req::read(DocId(0), &new).0.brief.unwrap().words == words,
+            "the empty plate stores the person's quotes, newline and surrounding spaces verbatim");
+        assert_eq!(save(&DocsView::default(), " \n", true).unwrap_err(), "there is no brief to save", "an empty brief creates no file");
+        let (file, _, inserted) = edit(save(&docs, words, true).unwrap());
+        assert!(file == NAME && inserted == format!("{new}{}", fab_elec_fixtures::LEDCTL_REQ),
+            "a brief goes before the first requirements document's existing statements");
+        let mut two = docs.clone();
+        two.texts.push(DocText { doc: DocId(10), name: "other.req.splash".into(), text: original.into(), rev: 7 });
+        let (file, rev, replaced) = edit(save(&two, words, true).unwrap());
+        assert!(file == "other.req.splash" && rev == 7 && replaced == format!("// start\n{new}"),
+            "replacing the existing brief edits its own document and preserves the surrounding text");
+        assert_eq!(edit(save(&two, " \n", true).unwrap()), ("other.req.splash".into(), 7, "// start\n".into()),
+            "whitespace-only words remove the existing brief in place");
+        assert_eq!(save(&two, words, false).unwrap_err(), "the brief is the person's own words: they write it in the Requirements tab",
+            "a tool cannot write the person's brief");
         for (before, after) in [("// start\n", original), (original, "// start\n"),
             (original, "// start\nbrief(\"Cold light\")\n"), (original, "// start\nbrief( \"  Warm light  \")\n")] {
             assert_eq!(check_text(DocId(9), NAME, before, after, true).unwrap_err(),

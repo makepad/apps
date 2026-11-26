@@ -648,6 +648,14 @@ pub struct FabPrinterPanel {
     control_destination: Option<ControlDestination>,
     #[rust]
     mode_printer: Option<String>,
+    #[rust]
+    speed_destination: Option<ControlDestination>,
+    #[rust]
+    edit_owner: EditOwner,
+    #[rust]
+    layout: Option<VirtualControls>,
+    #[rust]
+    menu_edit: Option<(EditOwner, Option<VirtualControls>)>,
     #[deref]
     view: View,
     /// The press of Print last brought into view.
@@ -674,6 +682,8 @@ impl FabPrinterPanel {
     /// Set the link label and layout controls from the last pick or layout edit.
     fn sync_links(&mut self, cx: &mut Cx, p: &PrintState) {
         let links = &p.links;
+        if !self.edit_owner.matches(p) { self.edit_owner = EditOwner::shown(p); }
+        self.layout = links.layout;
         let label = if links.title.is_empty() { p.target_printer().map(|p| p.name.as_str()) } else { Some(links.title.as_str()) };
         self.view.label(cx, ids!(body.link.picker.label)).set_text(cx, label.unwrap_or("No printer"));
         self.mode_printer = match &links.picked {
@@ -709,7 +719,7 @@ impl FabPrinterPanel {
     }
 
     /// Open a picker or turn a control press into one complete layout change.
-    fn link_actions(&self, cx: &mut Cx, actions: &Actions, p: &PrintState) {
+    fn link_actions(&mut self, cx: &mut Cx, actions: &Actions, p: &PrintState) {
         let links = &p.links;
         if let Some(config) = &self.mode_printer {
             let modes = self.view.view(cx, ids!(body.link.modes));
@@ -736,24 +746,30 @@ impl FabPrinterPanel {
             } else if *tag == live_id!(virtual_reset) {
                 links.presets.iter().map(|(name, title)| MenuItem::new(LiveId::from_str(name), title)).collect()
             } else { continue };
+            self.menu_edit = Some((self.edit_owner.clone(), self.layout));
             open_menu(cx, *tag, items, *anchor, MenuPlace::Below);
         }
         if let Some(id) = menu_picked(actions, live_id!(printer_link)) {
             if let Some((choice, _)) = links.choices.iter().find(|(choice, _)| choice_id(choice) == id) {
                 cx.action(PrintAction::LinkPrinter(choice.clone()));
             } else if let Some(preset) = links.twin_presets.iter().find(|preset| twin_id(preset) == id) {
-                cx.action(PrintAction::MakeTwin(preset.clone()));
+                if let Some((owner, _)) = self.menu_edit.take() { cx.action(PrintAction::MakeTwin(owner, preset.clone())); }
             }
         }
-        let Some(mut l) = links.layout else { return };
         if let Some(id) = menu_picked(actions, live_id!(virtual_reset)) {
             if let Some((name, _)) = links.presets.iter().find(|(n, _)| LiveId::from_str(n) == id) {
-                cx.action(PrintAction::ResetVirtual(name.clone()));
+                if let Some((owner, _)) = self.menu_edit.take() { cx.action(PrintAction::ResetVirtual(owner, name.clone())); }
             }
             return;
         }
+        let kind_pick = menu_picked(actions, live_id!(virtual_kind));
+        let (owner, layout) = if kind_pick.is_some() {
+            let Some(menu) = self.menu_edit.as_ref() else { return };
+            (&menu.0, menu.1)
+        } else { (&self.edit_owner, self.layout) };
+        let Some(mut l) = layout else { return };
         let card = self.view.view(cx, ids!(body.virtual_card));
-        if let Some(id) = menu_picked(actions, live_id!(virtual_kind)) {
+        if let Some(id) = kind_pick {
             let kind = if id == live_id!(nozzles) { VirtualKind::Nozzles } else { VirtualKind::Toolchanger };
             if l.kind == kind { return; }
             l.kind = kind;
@@ -764,12 +780,13 @@ impl FabPrinterPanel {
         else if card.button(cx, ids!(trays_row.plus)).clicked(actions) { l.trays += 1; }
         else if let Some(on) = card.check_box(cx, ids!(tpu_row.tpu)).changed(actions) { l.tpu = on; }
         else { return; }
-        cx.action(PrintAction::VirtualLayout { kind: l.kind, heads: l.heads, trays: l.trays, tpu: l.tpu });
+        cx.action(PrintAction::VirtualLayout { owner: owner.clone(), kind: l.kind, heads: l.heads, trays: l.trays, tpu: l.tpu });
     }
 
     fn sync(&mut self, cx: &mut Cx, state: &AppState) {
         let p = &state.print;
         self.start_press = None;
+        self.speed_destination = None;
         self.sync_links(cx, p);
         let v = &self.view;
         // Every press of Print shows the top of the panel: the confirm card, or "No printer linked".
@@ -853,7 +870,9 @@ impl FabPrinterPanel {
                 self.start_press = Some(PrintAction::SendToPrinter { ticket: ticket.clone(), preview: preview.id });
             }
             let row = confirm.view(cx, ids!(speed_row));
-            job_card::sync_speed_row(cx, &row, job_card::speed_before_start(p, printer));
+            let speed = job_card::confirm_speed(p);
+            job_card::sync_speed_row(cx, &row, speed.as_ref().map(|(_, speed)| *speed));
+            self.speed_destination = speed.map(|(dest, _)| dest);
         }
         confirm.view(cx, ids!(stick_row)).set_visible(cx, false);
         let (question, progress) = confirm_question(p, &printer.name, state.plate.parts.is_empty());
@@ -1060,8 +1079,8 @@ impl Widget for FabPrinterPanel {
         let confirm = v.view(cx, ids!(body.confirm));
         if confirm.visible() {
             let row = confirm.view(cx, ids!(speed_row));
-            if let Some(speed) = job_card::picked_speed(cx, &row, actions) {
-                cx.action(PrintAction::SetVirtualSpeed(speed));
+            if let (Some(dest), Some(speed)) = (&self.speed_destination, job_card::picked_speed(cx, &row, actions)) {
+                cx.action(PrintAction::SetVirtualSpeed(dest.clone(), speed));
             }
         }
         if confirm.button(cx, ids!(buttons.cancel)).clicked(actions) {

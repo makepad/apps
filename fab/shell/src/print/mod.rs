@@ -1357,9 +1357,14 @@ impl PrintState {
         self.printers.get_mut(&self.links.picked)
     }
 
-    /// The latest snapshot of the printer Monitor shows, the target until M3.
+    /// The printer Monitor shows, the target until M3.
+    pub fn shown_choice(&self) -> &PrinterChoice {
+        &self.links.picked
+    }
+
+    /// The latest snapshot of the printer Monitor shows.
     pub fn shown_printer(&self) -> Option<&Arc<fab_printer_link::Snapshot>> {
-        self.target_printer()
+        self.printer_of(self.shown_choice())
     }
 
     /// The latest snapshot reported by this printer.
@@ -1771,20 +1776,28 @@ impl PrintRefusals {
     }
 }
 
-struct PrinterReport {
+struct PrinterEntry {
     id: PrinterChoice,
     epoch: u64,
+    report: Option<PrinterReport>,
+}
+
+struct PrinterReport {
     snapshot: Arc<fab_printer_link::Snapshot>,
     handed: Option<(String, u64)>,
 }
 
-/// The latest reports and unacknowledged Print commands, in insertion order.
+/// Installed incarnations, their latest reports and unacknowledged Print commands.
 #[derive(Default)]
-pub struct Printers(Vec<PrinterReport>);
+pub struct Printers(Vec<PrinterEntry>);
 
 impl Printers {
     fn entry(&self, choice: &PrinterChoice) -> Option<&PrinterReport> {
-        self.0.iter().find(|e| &e.id == choice)
+        self.0.iter().find(|e| &e.id == choice)?.report.as_ref()
+    }
+
+    fn report_mut(&mut self, choice: &PrinterChoice) -> Option<&mut PrinterReport> {
+        self.0.iter_mut().find(|e| &e.id == choice)?.report.as_mut()
     }
 
     pub fn get(&self, choice: &PrinterChoice) -> Option<&Arc<fab_printer_link::Snapshot>> {
@@ -1792,11 +1805,11 @@ impl Printers {
     }
 
     pub fn get_mut(&mut self, choice: &PrinterChoice) -> Option<&mut Arc<fab_printer_link::Snapshot>> {
-        Some(&mut self.0.iter_mut().find(|e| &e.id == choice)?.snapshot)
+        Some(&mut self.report_mut(choice)?.snapshot)
     }
 
     pub fn epoch_of(&self, choice: &PrinterChoice) -> Option<u64> {
-        Some(self.entry(choice)?.epoch)
+        Some(self.0.iter().find(|e| &e.id == choice)?.epoch)
     }
 
     pub fn handed(&self, choice: &PrinterChoice) -> Option<&(String, u64)> {
@@ -1804,25 +1817,29 @@ impl Printers {
     }
 
     pub fn hand_to(&mut self, choice: &PrinterChoice, job: String, link_send: u64) {
-        let entry = self.0.iter_mut().find(|e| &e.id == choice).expect("dispatch requires a current report");
-        entry.handed = Some((job, link_send));
+        self.report_mut(choice).expect("dispatch requires a current report").handed = Some((job, link_send));
+    }
+
+    /// Bind even controls drawn before the first report to this particular link.
+    pub fn install(&mut self, choice: &PrinterChoice, epoch: u64) {
+        self.remove(choice);
+        self.0.push(PrinterEntry { id: choice.clone(), epoch, report: None });
     }
 
     pub fn set(&mut self, choice: &PrinterChoice, epoch: u64, snapshot: Arc<fab_printer_link::Snapshot>) {
         if let Some(entry) = self.0.iter_mut().find(|e| &e.id == choice) {
-            if entry.epoch != epoch || entry.handed.as_ref().is_some_and(|(_, send)| snapshot.job_sends >= *send) {
-                entry.handed = None;
-            }
+            let handed = entry.report.take().and_then(|r| r.handed)
+                .filter(|(_, send)| entry.epoch == epoch && snapshot.job_sends < *send);
             entry.epoch = epoch;
-            entry.snapshot = snapshot;
+            entry.report = Some(PrinterReport { snapshot, handed });
         } else {
-            self.0.push(PrinterReport { id: choice.clone(), epoch, snapshot, handed: None });
+            self.0.push(PrinterEntry { id: choice.clone(), epoch, report: Some(PrinterReport { snapshot, handed: None }) });
         }
     }
 
     pub fn remove(&mut self, choice: &PrinterChoice) -> Option<Arc<fab_printer_link::Snapshot>> {
         let index = self.0.iter().position(|e| &e.id == choice)?;
-        Some(self.0.remove(index).snapshot)
+        Some(self.0.remove(index).report?.snapshot)
     }
 
     pub fn clear(&mut self) {
@@ -1841,19 +1858,45 @@ impl PrinterChoice {
     }
 }
 
+/// The printer an edit was drawn for, including an offline pick that has no worker.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EditOwner {
+    pub choice: PrinterChoice,
+    pub epoch: Option<u64>,
+}
+
+impl EditOwner {
+    pub fn shown(state: &PrintState) -> Self {
+        let choice = state.shown_choice();
+        Self { choice: choice.clone(), epoch: state.printers.epoch_of(choice) }
+    }
+
+    pub fn matches(&self, state: &PrintState) -> bool {
+        &self.choice == state.shown_choice() && self.epoch == state.printers.epoch_of(&self.choice)
+    }
+}
+
 /// The printer shown when a control was drawn. A configured printer can report in either mode.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ControlDestination {
-    Filament { choice: PrinterChoice, virtual_printer: bool },
+    Filament { choice: PrinterChoice, virtual_printer: bool, epoch: u64 },
     ResinJob { printer: String, stack: Option<u64>, started: Option<f64> },
 }
 
 impl ControlDestination {
     pub fn filament(state: &PrintState) -> Option<Self> {
-        let report = state.shown_printer()?;
-        (state.links.picked != PrinterChoice::None).then(|| Self::Filament {
-            choice: state.links.picked.clone(), virtual_printer: report.virtual_printer,
-        })
+        let choice = state.shown_choice();
+        if *choice == PrinterChoice::None { return None; }
+        let report = state.printer_of(choice)?;
+        Some(Self::Filament { choice: choice.clone(), virtual_printer: report.virtual_printer, epoch: state.printers.epoch_of(choice)? })
+    }
+
+    pub fn from_ticket(ticket: &PrintTicket) -> Self {
+        Self::Filament { choice: ticket.printer.clone(), virtual_printer: ticket.virtual_printer, epoch: ticket.epoch }
+    }
+
+    pub fn pause_or_resume(&self, paused: bool) -> PrintAction {
+        PrintAction::PrinterControl(self.clone(), if paused { PrinterControl::Resume } else { PrinterControl::Pause })
     }
 
     pub fn resin(job: &resin::ResinJob) -> Self {
@@ -1862,8 +1905,9 @@ impl ControlDestination {
 
     pub fn matches(&self, state: &PrintState) -> bool {
         match self {
-            Self::Filament { choice, virtual_printer } => choice != &PrinterChoice::None && choice == &state.links.picked
-                && state.shown_printer().is_some_and(|s| s.virtual_printer == *virtual_printer),
+            Self::Filament { choice, virtual_printer, epoch } => choice != &PrinterChoice::None && choice == state.shown_choice()
+                && state.printers.epoch_of(choice) == Some(*epoch)
+                && state.printer_of(choice).is_some_and(|s| s.virtual_printer == *virtual_printer),
             Self::ResinJob { printer, stack, started } => state.resin_job.as_ref().is_some_and(|j|
                 !j.ended() && &j.printer == printer && &j.stack == stack && &j.started == started),
         }
@@ -1901,11 +1945,11 @@ pub enum PrintAction {
     LinkPrinter(PrinterChoice),
     /// Choose a configured printer’s link mode.
     PrinterMode(String, bool),
-    MakeTwin(String),
+    MakeTwin(EditOwner, String),
     /// Change the feed paths of the linked virtual printer.
-    VirtualLayout { kind: makepad_fab_settings::virtual_printer::Kind, heads: usize, trays: usize, tpu: bool },
+    VirtualLayout { owner: EditOwner, kind: makepad_fab_settings::virtual_printer::Kind, heads: usize, trays: usize, tpu: bool },
     /// Restore a factory layout and its loaded spools to the linked virtual printer.
-    ResetVirtual(String),
+    ResetVirtual(EditOwner, String),
     /// Whole plate (false) or the ticked test prints (true): what the Slicer shows, slices and prints.
     TestMode(bool),
     Overhangs(bool),
@@ -1981,12 +2025,12 @@ pub enum PrintAction {
     /// Pause, resume, stop (confirmed), clear the error, list the storage (the app's).
     PrinterControl(ControlDestination, PrinterControl),
     /// How fast a virtual printer runs its job (the app's: it tells the held link).
-    SetVirtualSpeed(fab_printer_link::Speed),
+    SetVirtualSpeed(ControlDestination, fab_printer_link::Speed),
     /// Monitor follows the printer's job (on by default); manual playback turns it off.
     FollowPrinter(bool),
     /// Set what a tray of the offline loadout holds (the app's; a reporting printer's trays
     /// are its reports).
-    EditTray(colours::Position, colours::TrayEdit),
+    EditTray(EditOwner, colours::Position, colours::TrayEdit),
     /// Pick a branch of the shown slice's supports (its tree's place in [`PrintState::trees`],
     /// its lowest disc), or none.
     PickBranch(Option<(usize, u32)>),

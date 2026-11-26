@@ -2032,6 +2032,11 @@ impl SharedRenderer {
         self.pending.is_some()
     }
 
+    /// Sub-frames recorded for the current frame, or None when no frame is in progress.
+    pub fn sub_frames_recorded(&self) -> Option<usize> {
+        self.pending.as_ref().map(|p| p.recorded)
+    }
+
     pub fn reattach(&mut self, cx: &mut Cx2d) {
         // Record a fallback frame again once what it drew without is ready,
         // never while it is still building. A finished environment preparation

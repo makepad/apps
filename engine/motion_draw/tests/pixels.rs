@@ -797,6 +797,9 @@ fn plain_cases(b: &mut Batch) {
     let times = "0,0.5,0.75";
     let (normal, data) = (b.frames("plain_normal", &picture, times, 64, &[]), b.frames("plain_data", &picture, times, 64, &["--plain"]));
     b.case("a frame read as data", move |r, f| {
+        if !r.text(data).lines().any(|line| line == "drawing a peer data frame") {
+            f.push("the pixel job did not draw the peer reader's PlainFrame".into());
+        }
         if !r.errors(data).is_empty() {
             f.push(format!("a data frame reported a refusal or an error: {}", r.errors(data).join("; ")));
         }

@@ -33,8 +33,8 @@
 //! that frame recorded. `--param` fills an input (numbers, `#rrggbb`,
 //! `x,y` for a vec2, anything else is text). `--audio synthetic` gives the
 //! document a synthetic voice `vo` and music `m` (AudioFeatures::synthetic).
-//! `frames --plain` uses the usual document loader, then samples and draws
-//! the data frame. This exercises the drawing boundary independently of the reader.
+//! `frames --plain` draws admitted presentations through the peer reader. The
+//! full loader supplies host overrides, editor bounds, and tiles for rich layers.
 
 use crate::{decode_image, MotionDraw};
 use makepad_motion::*;
@@ -100,6 +100,7 @@ struct Job {
     path: String,
     doc: MotionDoc,
     plain: bool,
+    data: Option<PlainDoc>,
     times: Vec<f64>,
     width: u32,
     output: Output,
@@ -629,7 +630,12 @@ fn parse(argv: &[String]) -> Result<Job, String> {
     };
     let ambient = value("--ambient").map(|s| s.parse::<f64>().map_err(|_| format!("--ambient: `{s}` is not a number"))).transpose()?;
     let (models, files) = if plain { (Vec::new(), Vec::new()) } else { (list("--model")?, list("--file")?) };
-    Ok(Job { path, doc, plain, times, width, output, images: { let mut images = list("--image")?; images.extend(tree_images(&rest)?); images }, svgs, models, files, stall, realtime, warm, live, ambient, pick, bounds })
+    // Host parameters may change the shape of the loaded tree. Bounds use its
+    // rich item metrics. Ordinary presentations draw from the peer tree itself.
+    let data = if plain && !bounds && value("--param").is_none() {
+        plain::read(doc.source.text()).ok()
+    } else { None };
+    Ok(Job { path, doc, plain, data, times, width, output, images: { let mut images = list("--image")?; images.extend(tree_images(&rest)?); images }, svgs, models, files, stall, realtime, warm, live, ambient, pick, bounds })
 }
 
 fn fnv1a(bytes: &[u8]) -> u64 {
@@ -750,6 +756,9 @@ fn glyph_row(cx: &mut Cx, t: f64, last: &mut Option<GlyphCounters>) -> String {
 
 impl MotionHost {
     fn start(&mut self, cx: &mut Cx, job: Job) {
+        if job.data.is_some() {
+            self.report.push("drawing a peer data frame".into());
+        }
         if !job.pick.is_empty() {
             cx.set_pick_ids(true);
         }
@@ -922,7 +931,9 @@ impl MotionHost {
         if !self.readback_wait_logged && Cx::monotonic_now() - self.started > job.stall {
             let t = job.times[self.index.min(job.times.len() - 1)];
             let waiting = self.motion.as_ref().map_or(Vec::new(), |m| {
-                if job.plain {
+                if job.data.is_some() {
+                    Vec::new()
+                } else if job.plain {
                     m.missing_in_mode(job.doc.plain.eval(t).frame(), true).iter().map(|need| format!("{need:?}")).collect()
                 } else {
                     m.waiting_for(&job.doc.eval_live(t, job.ambient.unwrap_or(t)))
@@ -1139,43 +1150,53 @@ impl Widget for MotionHost {
             Step::Record => {
                 let t0 = Cx::monotonic_now();
                 let t = job.times[self.index];
-                let plain = job.plain.then(|| job.doc.plain.eval(t));
-                let evaluated;
-                let frame = if let Some(plain) = &plain {
-                    plain.frame()
-                } else {
-                    evaluated = job.doc.eval_live(t, job.ambient.unwrap_or(t));
-                    &evaluated
-                };
-                let t1 = Cx::monotonic_now();
-                if !frame.errors.is_empty() {
-                    for error in &frame.errors {
-                        self.report.push(format!("error at {}: {error}", frame.t));
-                    }
-                }
-                let missing = motion.missing_in_mode(frame, job.plain);
-                if !missing.is_empty() {
-                    finish(Err(format!("the document needs {missing:?}: pass them with --image/--svg/--model")));
-                }
-                if !job.plain && !motion.ready() {
-                    return DrawStep::done();
-                }
-                // Frames are pictures of their exact time (locked time): an
-                // HDR document with motion blur samples its shutter from the
-                // document.
                 motion.set_locked_time(!job.realtime);
-                if let Some(plain) = &plain {
-                    motion.draw_plain_fit(cx, plain, self.pixels, makepad_motion::Fit::Stretch);
+                let t1;
+                if let Some(data) = &job.data {
+                    let frame = data.eval(t);
+                    t1 = Cx::monotonic_now();
+                    for error in &frame.frame().errors {
+                        self.report.push(format!("error at {t}: {error}"));
+                    }
+                    motion.draw_plain_fit(cx, &frame, self.pixels, Fit::Stretch);
                 } else {
-                    let doc = job.doc.clone();
-                    let ambient = job.ambient;
-                    motion.set_frames(Some(std::sync::Arc::new(move |t| doc.eval_live(t, ambient.unwrap_or(t)))));
-                    motion.draw(cx, frame, self.pixels);
-                }
-                if job.bounds {
-                    for (_, item) in frame.walk() {
-                        if let Some(b) = motion.item_bounds(cx, item) {
-                            self.report.push(format!("bounds {} {} {:.2} {:.2} {:.2} {:.2}", frame.t, item.path, b[0], b[1], b[2], b[3]));
+                    let plain = job.plain.then(|| job.doc.plain.eval(t));
+                    let evaluated;
+                    let frame = if let Some(plain) = &plain {
+                        plain.frame()
+                    } else {
+                        evaluated = job.doc.eval_live(t, job.ambient.unwrap_or(t));
+                        &evaluated
+                    };
+                    t1 = Cx::monotonic_now();
+                    if !frame.errors.is_empty() {
+                        for error in &frame.errors {
+                            self.report.push(format!("error at {}: {error}", frame.t));
+                        }
+                    }
+                    let missing = motion.missing_in_mode(frame, job.plain);
+                    if !missing.is_empty() {
+                        finish(Err(format!("the document needs {missing:?}: pass them with --image/--svg/--model")));
+                    }
+                    if !job.plain && !motion.ready() {
+                        return DrawStep::done();
+                    }
+                    // Frames are pictures of their exact time (locked time): an
+                    // HDR document with motion blur samples its shutter from the
+                    // document.
+                    if let Some(plain) = &plain {
+                        motion.draw_plain_fit(cx, plain, self.pixels, makepad_motion::Fit::Stretch);
+                    } else {
+                        let doc = job.doc.clone();
+                        let ambient = job.ambient;
+                        motion.set_frames(Some(std::sync::Arc::new(move |t| doc.eval_live(t, ambient.unwrap_or(t)))));
+                        motion.draw(cx, frame, self.pixels);
+                    }
+                    if job.bounds {
+                        for (_, item) in frame.walk() {
+                            if let Some(b) = motion.item_bounds(cx, item) {
+                                self.report.push(format!("bounds {} {} {:.2} {:.2} {:.2} {:.2}", frame.t, item.path, b[0], b[1], b[2], b[3]));
+                            }
                         }
                     }
                 }

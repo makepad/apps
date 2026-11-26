@@ -135,7 +135,9 @@ makepad-stage-audio-wave = { path = "stage/libs/audio_wave" }
 makepad-stage-render-kit = { path = "engine/render_kit" }
 # Motion graphics: AI-authored Splash documents drawn on the GPU.
 makepad-motion        = { path = "engine/motion" }
+makepad-motion-plain  = { path = "engine/motion_plain" }
 # The document font table: families, files, licences, where the files are.
+makepad-doc-font-names = { path = "engine/font_names" }
 makepad-doc-fonts     = { path = "engine/fonts" }
 # Drawing Motion frames (installed effect packs' presets, and Scene3D behind a feature).
 makepad-motion-draw   = { path = "engine/motion_draw" }

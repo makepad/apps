@@ -1,11 +1,10 @@
 //! Read the peer vocabulary as data. The syntax tree is stored in an arena:
 //! let references share an index and never recursively own their expansion.
 
-use super::{subset, PlainDoc};
+use super::{subset, PlainDoc, Layer, LayerKind, RectProps, EllipseProps, PathProps, TextProps, GroupProps, RepeatProps};
 use crate::model::*;
 use makepad_splash_syntax::{self as syntax, Kind};
 use std::collections::HashMap;
-use std::sync::Arc;
 
 type Id = usize;
 
@@ -561,7 +560,7 @@ impl Lower<'_> {
             };
         }
         match &self.src.nodes[id].value {
-            Value::Color(c) => Ok(crate::load::unpack(*c)),
+            Value::Color(c) => Ok(crate::unpack(*c)),
             _ => Err("expected a colour".into()),
         }
     }
@@ -702,7 +701,7 @@ impl Lower<'_> {
             }
             Err("`stops` needs a strictly increasing list of seconds in the document's duration".into())
         }).unwrap_or_default();
-        PlainDoc { size, duration, fps, bpm, background, layers, stops, inputs, input_values, context: Arc::new(MotionContext::default()) }
+        PlainDoc { size, duration, fps, bpm, background, layers, stops, inputs, input_values }
     }
 
     fn layers(&mut self, id: Id, path: &str) -> Vec<Layer> {
@@ -794,7 +793,7 @@ impl Lower<'_> {
                     return Err("a keyed `svg` is not in the data subset".into());
                 }
                 let data = r.text(v)?;
-                crate::check_path_data(&data)?;
+                crate::geometry::check_path_data(&data)?;
                 let (_, numbers) = crate::geometry::PathTemplate::parse(&data)?;
                 if numbers.iter().any(|n| !(*n as f32).is_finite()) {
                     return Err("SVG path data needs finite coordinates".into());
@@ -808,7 +807,7 @@ impl Lower<'_> {
                     if let Value::List(items) = &r.src.nodes[v].value {
                         if items.len() >= 2 {
                             let points = items.iter().map(|&v| r.vec2(v)).collect::<Result<Vec<_>, _>>()?;
-                            return Ok(crate::load::points_path(&points, closed, smooth));
+                            return Ok(crate::geometry::points_path(&points, closed, smooth));
                         }
                     }
                     Err("`points` is an array of at least two vec2s".into())
@@ -841,7 +840,7 @@ impl Lower<'_> {
         let family = self.field(face, &path, "family", |r, v| {
             let name = r.text(v)?;
             if is_font_path(&name) { return Err(font_path_error(&name)); }
-            makepad_doc_fonts::family(&name).map(|f| f.name.to_owned()).ok_or_else(|| format!("font \"{name}\" is no document font"))
+            makepad_doc_font_names::family(&name).map(|f| f.name.to_owned()).ok_or_else(|| format!("font \"{name}\" is no document font"))
         }).unwrap_or(default.0);
         let weight = self.field(face, &path, "weight", |r, v| {
             let weight = r.num(v)?;
@@ -855,24 +854,22 @@ impl Lower<'_> {
         if self.src.field(id, "text").is_none() {
             self.err(id, path, "text", "a Text needs `text: \"…\"` (or `source: voice(@vo)` for a voiceover's words)");
         }
-        let source = TextSource::Text(self.field(id, path, "text", |r, v| r.text(v)).unwrap_or_default());
+        let text = self.field(id, path, "text", |r, v| r.text(v)).unwrap_or_default();
         let (font, weight, italic) = self.face(id, path);
         let by = self.choice(id, path, "by", &[("whole", TextBy::Whole), ("word", TextBy::Word), ("letter", TextBy::Letter),
             ("char", TextBy::Letter), ("line", TextBy::Line), ("syllable", TextBy::Syllable)], TextBy::Whole);
         if by == TextBy::Syllable {
             self.err(id, path, "by", "`by: @syllable` needs the syllables of a voiceover: `source: voice(@vo)`");
         }
-        LayerKind::Text {
-            source, font, weight, italic, by, stagger: self.stagger(id, path),
+        LayerKind::Text { text, props: TextProps {
+            font, weight, italic, by, stagger: self.stagger(id, path),
             size: self.prop(id, path, "size", [72.]), color: self.prop(id, path, "color", [1.; 4]),
             align: self.choice(id, path, "align", &[("left", Align::Left), ("right", Align::Right), ("center", Align::Center), ("centre", Align::Center)], Align::Left),
             valign: self.choice(id, path, "valign", &[("top", VAlign::Top), ("bottom", VAlign::Bottom), ("center", VAlign::Center), ("centre", VAlign::Center), ("middle", VAlign::Center)], VAlign::Top),
             wrap: self.text_width(id, path, "wrap"), fit: self.text_width(id, path, "fit"),
             line_height: self.field(id, path, "line_height", |r, v| r.num(v)).unwrap_or(1.2),
             tracking: self.prop(id, path, "tracking", [0.]), reveal: self.optional_prop(id, path, "reveal"),
-            ranges: Vec::new(), axes: Vec::new(), voice: VoiceStyle::default(),
-            plate: None, caret: None, path: None, flicker: None, only: None, stroke: None,
-        }
+        } }
     }
 
     fn layer(&mut self, id: Id, path: &str, mut children: Vec<Layer>, mask: Option<Box<Layer>>) -> Option<Layer> {
@@ -893,13 +890,13 @@ impl Lower<'_> {
                 if ty == "Path" {
                     let data = self.path_data(id, path);
                     let join = self.choice(id, path, "join", &[("round", Join::Round), ("miter", Join::Miter), ("bevel", Join::Bevel)], Join::Round);
-                    LayerKind::Path { data, fill, stroke, width, trim_start, trim_end, cap, join }
+                    LayerKind::Path(PathProps { data, fill, stroke, width, trim_start, trim_end, cap, join })
                 } else if ty == "Rect" {
                     let size = self.prop(id, path, "size", [0.; 2]);
-                    LayerKind::Rect { size, fill, stroke, width, trim_start, trim_end, cap, radius: self.prop(id, path, "radius", [0.]) }
+                    LayerKind::Rect(RectProps { size, fill, stroke, width, trim_start, trim_end, cap, radius: self.prop(id, path, "radius", [0.]) })
                 } else {
                     let size = self.prop(id, path, "size", [0.; 2]);
-                    LayerKind::Ellipse { size, fill, stroke, width, trim_start, trim_end, cap }
+                    LayerKind::Ellipse(EllipseProps { size, fill, stroke, width, trim_start, trim_end, cap })
                 }
             }
             "Group" => {
@@ -909,7 +906,7 @@ impl Lower<'_> {
                 }
                 let mask_mode = self.choice(id, path, "mask_mode", &[("alpha", MaskMode::Alpha), ("inverse", MaskMode::Inverse),
                     ("alpha_inverse", MaskMode::Inverse), ("luma", MaskMode::Luma), ("luma_inverse", MaskMode::LumaInverse)], MaskMode::Alpha);
-                LayerKind::Group { layers: children, mask, mask_mode, stagger: self.stagger(id, path), size, post: GroupPost(Vec::new()), glyphs: false }
+                LayerKind::Group { layers: children, mask, props: GroupProps { mask_mode, stagger: self.stagger(id, path), size } }
             }
             "Repeat" => {
                 let count = self.field(id, path, "count", |r, v| {
@@ -933,9 +930,9 @@ impl Lower<'_> {
                     },
                     _ => RepeatLayout::Line,
                 };
-                LayerKind::Repeat { layer: Box::new(children.pop()?), items: Vec::new(), count, layout,
+                LayerKind::Repeat { layer: Box::new(children.pop()?), props: RepeatProps { count, layout,
                     delay: self.seconds(id, path, "delay"), step: self.step(id, path, "step"), jitter: self.step(id, path, "jitter"),
-                    seed: self.field(id, path, "seed", |r,v| r.num(v)).unwrap_or(1.) as u32 }
+                    seed: self.field(id, path, "seed", |r,v| r.num(v)).unwrap_or(1.) as u32 } }
             }
             _ => {
                 self.err(id, path, "", format!("expected an admitted layer; cannot lower `{ty}` here"));
@@ -973,8 +970,8 @@ impl Lower<'_> {
         let visible = self.field(id, path, "visible", |r, v| r.boolean(v)).unwrap_or(true);
         let locked = self.field(id, path, "locked", |r, v| r.boolean(v)).unwrap_or(false);
         let hard_cut = self.field(id, path, "hard_cut", |r, v| r.boolean(v)).unwrap_or(false);
-        let mut layer = Layer { name, path: path.to_string(), loc: self.src.loc(self.src.nodes[id].offset), span, transform, opacity, blur, feather, feather_side, effects: Vec::new(), blend, kind, animated: false, visible, locked, hard_cut, data: None };
-        layer.animated = crate::load::animated(&layer);
+        let mut layer = Layer { name, path: path.to_string(), loc: self.src.loc(self.src.nodes[id].offset), span, transform, opacity, blur, feather, feather_side, blend, kind, animated: false, visible, locked, hard_cut };
+        layer.animated = layer.is_animated();
         Some(layer)
     }
 }

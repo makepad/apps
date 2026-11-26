@@ -12,6 +12,7 @@ use makepad_widgets::makepad_platform::thread::{SubmitError, TaskError};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::task::Poll;
 
 /// A tool's answer: now, or when job `id` is done.
 pub enum Answer {
@@ -57,6 +58,14 @@ impl<T> RequestJob<T> {
     ) -> Result<Self, SubmitError> where T: Send + 'static {
         let worker = control.clone();
         let frame = cx.task_pool().submit_frame_job(Class::Visible, move || work(&worker))?;
+        Ok(Self { frame, control: Some(control) })
+    }
+
+    fn submit_stepped<F>(cx: &Cx, control: PrepareControl,
+        start: impl FnOnce(PrepareControl) -> F + Send + 'static,
+    ) -> Result<Self, SubmitError> where F: FnMut() -> Poll<T> + 'static, T: Send + 'static {
+        let worker = control.clone();
+        let frame = cx.task_pool().submit_stepped_frame_job(Class::Visible, move || start(worker))?;
         Ok(Self { frame, control: Some(control) })
     }
 
@@ -259,13 +268,21 @@ impl Jobs {
     pub(crate) fn submit_tool(&mut self, cx: &Cx, kind: &'static str, revision: Option<u64>, control: Option<PrepareControl>,
         work: impl FnOnce() -> Result<PreparedTool, String> + Send + 'static,
     ) -> Answer {
+        self.start_tool(kind, revision, || {
+            cx.task_pool().submit_frame_job(Class::Visible, work).map(|frame| RequestJob { frame, control })
+        })
+    }
+
+    fn start_tool(&mut self, kind: &'static str, revision: Option<u64>,
+        submit: impl FnOnce() -> Result<RequestJob<Result<PreparedTool, String>>, SubmitError>,
+    ) -> Answer {
         if let Some(index) = self.tools.iter().position(|pending| pending.kind == kind) {
             let mut old = self.tools.remove(index);
             old.job.cancel();
             self.panel_answer(old.id, Err("superseded".into()));
         }
-        let job = match cx.task_pool().submit_frame_job(Class::Visible, work) {
-            Ok(frame) => RequestJob { frame, control },
+        let job = match submit() {
+            Ok(job) => job,
             Err(error) => return refused(error.to_string()),
         };
         let id = self.panel_request();
@@ -301,9 +318,13 @@ impl Jobs {
 
 
     pub fn spawn(&mut self, cx: &Cx, class: Class, control: Option<PrepareControl>, work: impl FnOnce() -> JobResult + Send + 'static) -> u64 {
+        self.start_job(|| cx.task_pool().submit_frame_job(class, work).map(|frame| RequestJob { frame, control }))
+    }
+
+    fn start_job(&mut self, submit: impl FnOnce() -> Result<RequestJob<JobResult>, SubmitError>) -> u64 {
         let id = self.panel_request();
-        match cx.task_pool().submit_frame_job(class, work) {
-            Ok(frame) => self.pending.push((id, RequestJob { frame, control })),
+        match submit() {
+            Ok(job) => self.pending.push((id, job)),
             Err(error) => self.finish_job(id, Err(error.to_string())),
         }
         id
@@ -467,6 +488,28 @@ pub fn check(source_text: &str, control: &makepad_score_live::PrepareControl) ->
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_new_revision_cancels_a_sliced_map_callback() {
+        use super::Desk;
+        use makepad_score_live::model::LoadResult;
+        use std::{task::Poll, time::Duration};
+
+        let mut desk = Desk::default();
+        desk.loads.submit(1, "[1].map(fn(v) { loop {} })\n", |job| job.cancel());
+        // Drive the desk's worker closure one slice at a time, as a page without workers does.
+        let mut worker = None;
+        desk.loads.start(|request| {
+            worker = Some(Desk::revision_steps(request, Duration::ZERO));
+            None
+        });
+        let mut step = worker.unwrap();
+        for _ in 0..4 {
+            assert!(step().is_pending() && desk.loads.pending(), "the callback keeps the desk revision loading between polls");
+        }
+        desk.loads.submit(2, "Score{}\n", |job| job.cancel());
+        assert!(matches!(step(), Poll::Ready(LoadResult::Cancelled)), "superseding the revision stops its suspended evaluation on the next poll");
+    }
+
     #[test]
     fn replacing_and_dropping_jobs_cancels_their_score_words() {
         use super::*;
@@ -804,11 +847,16 @@ impl Desk {
         let base = args.get("base_revision").and_then(Json::as_i64);
         match name {
             "score_check" => {
-                let open = self.source.clone();
-                let args = args.clone();
+                let source = match tools::source_of(args, Some(&self.source)) {
+                    Ok(source) => source,
+                    Err(error) => return refused(error),
+                };
                 self.frame = cx.new_next_frame();
-                let control = makepad_score_live::PrepareControl::default();
-                self.jobs.submit_tool(cx, "check", None, Some(control.clone()), move || tools::call("score_check", &args, Some(&open), &control).map(PreparedTool::Reply))
+                self.jobs.start_tool("check", None, || RequestJob::submit_stepped(cx, PrepareControl::default(), move |word| {
+                    makepad_score_live::model::load_steps(source, word, makepad_score_live::EVAL_SLICE, |source, result, word| {
+                        tools::check_after_load(source, result, word).map(PreparedTool::Reply).map_err(|error| error.to_string())
+                    })
+                }))
             }
             "score_guide" | "instrument_search" | "morph_params" | "tandem_params" | "tandem_patches" | "preset_search" => match tools::metadata_only(name, args) {
                 Ok(value) => ok(value),
@@ -925,11 +973,17 @@ impl Desk {
                 ]))
             }
             "score_listen" => {
+                let source = match tools::source_of(args, Some(&self.source)) {
+                    Ok(source) => source,
+                    Err(error) => return refused(error),
+                };
                 let args = args.clone();
-                let open = self.source.clone();
                 self.frame = cx.new_next_frame();
-                let control = makepad_score_live::PrepareControl::default();
-                Answer::Later(self.jobs.spawn(cx, Class::Visible, Some(control.clone()), move || tools::listen_args(&args, Some(&open), &control).map(|(value, _)| value)))
+                Answer::Later(self.jobs.start_job(|| RequestJob::submit_stepped(cx, PrepareControl::default(), move |word| {
+                    makepad_score_live::model::load_steps(source, word, makepad_score_live::EVAL_SLICE, move |source, result, word| {
+                        tools::listen_args_after_load(&args, source, result, word).map(|(value, _)| value)
+                    })
+                })))
             }
             "score_set" => {
                 let Some(live) = &self.live else { return refused("the score is not loaded") };

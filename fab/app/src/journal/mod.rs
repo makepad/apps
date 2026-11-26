@@ -14,9 +14,11 @@ use std::{
 
 mod loss;
 mod live;
+mod presence;
 pub(crate) use live::recover_loss_notes;
 pub(crate) use live::{arguments, Binding, Call, Electronics, Plate, Quit, Work};
 pub use live::writer_progress;
+pub(crate) use live::release_presence;
 pub(crate) use live::{watch_settlement, SettleNotice};
 #[cfg(test)]
 pub(crate) use live::text_args;

@@ -185,6 +185,7 @@ struct Opening {
     dir: Option<PathBuf>,
     pipe: OnceLock<Arc<Pipe>>,
     spawner: OnceLock<ThreadSpawner>,
+    presence: OnceLock<Option<super::presence::Watch>>,
     manifest: String,
     checkpoint: Mutex<Option<Arc<Files>>>,
     checkpoint_order: OnceLock<u64>,
@@ -205,15 +206,32 @@ impl std::fmt::Debug for Plate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("Journal plate") }
 }
 
+type Beds = Vec<(Weak<fab_ai::WorkingId>, Arc<Opening>)>;
+fn beds() -> &'static Mutex<Beds> {
+    static BEDS: OnceLock<Mutex<Beds>> = OnceLock::new();
+    BEDS.get_or_init(Default::default)
+}
+
+/// Close this process's presence file for the plate folder `plate`, before the folder moves
+/// (Windows refuses to rename a folder with a handle open inside). Entries whose working id is
+/// gone but not yet swept count too; a released opening starts no new watch.
+pub(crate) fn release_presence(plate: &Path) {
+    let openings: Vec<_> = beds().lock().unwrap().iter().map(|(_, o)| o.clone()).collect();
+    for opening in openings {
+        if opening.dir.as_deref().and_then(Path::parent) == Some(plate) {
+            // an opening not yet attached takes no watch after this
+            if let Some(watch) = opening.presence.get_or_init(|| None) { watch.release(); }
+        }
+    }
+}
+
 impl Plate {
     pub(crate) fn opened(session: &mut fab_ai::Session) -> Option<Self> {
-        type Beds = Vec<(Weak<fab_ai::WorkingId>, Arc<Opening>)>;
-        static BEDS: OnceLock<Mutex<Beds>> = OnceLock::new();
         let loaded = session.model.opened_files.take();
         let store = session.store.clone()?;
         let identity = session.working_id.clone();
         let key = Arc::downgrade(&identity);
-        let beds = BEDS.get_or_init(Default::default);
+        let beds = beds();
         {
             let mut beds = beds.lock().unwrap();
             beds.retain(|(k, _)| k.strong_count() != 0);
@@ -226,7 +244,7 @@ impl Plate {
         let prefix = fab_model::project::elec_dir(Path::new(manifest)).to_string_lossy().into_owned();
         let dir = session.plate.as_ref().map(|id| store.dir(id).join("journal"));
         let mechanical = super::mechanical::Saved::opened(manifest, &loaded.files, session.model.state());
-        let opening = Arc::new(Opening { manifest: manifest.to_owned(), mechanical: Mutex::new(mechanical), dir, pipe: OnceLock::new(), spawner: OnceLock::new(), checkpoint_order: OnceLock::new(), checkpoint: Mutex::new(Some(Arc::new(loaded.files))), prefix,
+        let opening = Arc::new(Opening { manifest: manifest.to_owned(), mechanical: Mutex::new(mechanical), dir, pipe: OnceLock::new(), spawner: OnceLock::new(), presence: OnceLock::new(), checkpoint_order: OnceLock::new(), checkpoint: Mutex::new(Some(Arc::new(loaded.files))), prefix,
             disk: Mutex::new(Disk { docs: crate::elec_host::electronics(session.model.docs()), assets: (**session.model.elec_assets()).clone() }) });
         beds.lock().unwrap().push((key, opening.clone()));
         Some(Self { opening, store, identity })
@@ -234,6 +252,10 @@ impl Plate {
 
     pub(crate) fn attach(&self, spawner: &ThreadSpawner) {
         self.opening.spawner.get_or_init(|| spawner.clone());
+        // a saved plate's folder, beside journal/; a plate-less session takes no presence
+        if let Some(plate) = self.opening.dir.as_deref().and_then(Path::parent) {
+            self.opening.presence.get_or_init(|| super::presence::Watch::start(plate.to_owned(), spawner));
+        }
         self.retry_worker();
     }
 
@@ -242,6 +264,11 @@ impl Plate {
             let dir = self.opening.dir.clone().unwrap_or_else(|| self.store.dir(self.identity.id()).join("journal"));
             Pipe::open(dir, self.store.root.parent())
         })
+    }
+
+    /// Another Fab process has this plate open. One atomic read.
+    pub(crate) fn elsewhere(&self) -> bool {
+        self.opening.presence.get().and_then(Option::as_ref).is_some_and(|w| w.elsewhere())
     }
 
     pub(crate) fn retry_worker(&self) {
@@ -671,7 +698,7 @@ impl Plate {
         let prefix = fab_model::project::elec_dir(Path::new(manifest)).to_str().unwrap().to_owned();
         let mut files: Files = docs.iter().map(|(name, text)| (format!("{prefix}/{name}"), Arc::from(text.as_bytes()))).collect();
         files.insert(manifest.into(), Arc::from(b"// fixture\nuse mod.fab.*\n".as_slice()));
-        let opening = Opening { manifest: manifest.to_owned(), mechanical: Default::default(), dir: Some(dir.to_owned()), pipe: OnceLock::new(), spawner: OnceLock::new(), checkpoint_order: OnceLock::new(), checkpoint: Mutex::new(Some(Arc::new(files))), prefix,
+        let opening = Opening { manifest: manifest.to_owned(), mechanical: Default::default(), dir: Some(dir.to_owned()), pipe: OnceLock::new(), spawner: OnceLock::new(), presence: OnceLock::new(), checkpoint_order: OnceLock::new(), checkpoint: Mutex::new(Some(Arc::new(files))), prefix,
             disk: Mutex::new(Disk { docs: docs.clone(), assets: Default::default() }) };
         Self { opening: Arc::new(opening), store: fab_ai::plates::PlateStore::under(dir, dir), identity: Default::default() }
     }

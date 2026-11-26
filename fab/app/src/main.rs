@@ -2751,6 +2751,7 @@ impl App {
             }
             let hidden = ev.plate.excluded.len() - inserts - boards;
             self.state.ui.document_info = counts_text(ev.plate.parts.len(), hidden, inserts, boards, &self.status);
+            // handle_event adds the second-window notice back before it builds the caption
             self.state.print.model_markers = Some(markers);
             // Frame on the first plate, and again when parts first appear on it.
             let frame = (!self.framed || (!had_parts && !self.state.plate.parts.is_empty())) && !std::mem::take(&mut self.keep_view);
@@ -6639,6 +6640,19 @@ impl AppMain for App {
         // The caption draws in its own list: it follows the state after the event that changed
         // it, whose redraws re-record it (redraws in the draw itself are not seen).
         if !matches!(event, Event::Draw(_)) {
+            // the second-window notice rides the caption's info text (a worker raises the signal)
+            const ALSO_OPEN: &str = "This plate is also open in another Fab window";
+            let also = self.status.journal.as_ref().is_some_and(|p| p.elsewhere());
+            let info = &mut self.state.ui.document_info;
+            if also != info.ends_with(ALSO_OPEN) {
+                if also {
+                    if !info.is_empty() { info.push_str(" · "); }
+                    info.push_str(ALSO_OPEN);
+                } else {
+                    let keep = info.len() - ALSO_OPEN.len();
+                    info.truncate(info[..keep].trim_end_matches(" · ").len());
+                }
+            }
             let caption = Caption::of(&self.state);
             let requirements = cx.get_global_ref::<fab_elec_view::ElecLive>().and_then(|live| live.requirements.as_ref());
             let report_changed = self.caption.is_none()

@@ -106,7 +106,7 @@ struct FileRequest {
     source: Arc<str>,
     // A render of a still-loading score resolves its default name on the pool.
     path: Option<PathBuf>,
-    name_job: Option<FrameJob<PathBuf>>,
+    name_job: Option<RequestJob<Result<PathBuf, makepad_score_live::LoadError>>>,
     save: bool,
     default_save: bool,
     remote: bool,
@@ -138,7 +138,6 @@ pub struct Jobs {
     next: u64,
     pending: Vec<(u64, RequestJob<JobResult>)>,
     running: Vec<u64>,
-    panel_read: Option<(u64, FrameJob<Json>)>,
     tools: Vec<PendingTool>,
     files: Vec<FileRequest>,
     document: u64,
@@ -160,6 +159,7 @@ impl Jobs {
         for (_, job) in &mut self.pending { job.cancel_score(); }
         for tool in &mut self.tools { tool.job.cancel_score(); }
         for request in &mut self.files {
+            if let Some(job) = &mut request.name_job { job.cancel_score(); }
             if let FileState::Preparing(job) = &mut request.state { job.cancel_score(); }
         }
     }
@@ -174,7 +174,7 @@ impl Jobs {
     fn supersede_file(&mut self, index: usize) {
         let request = self.files.remove(index);
         if let FileState::Preparing(mut job) = request.state { job.cancel(); }
-        if let Some(job) = request.name_job { job.cancel(); }
+        if let Some(mut job) = request.name_job { job.cancel(); }
         if request.remote { self.panel_answer(request.id, Err("superseded".into())); }
         else { self.running.retain(|id| *id != request.id); }
     }
@@ -187,13 +187,27 @@ impl Jobs {
         }
     }
 
+    /// The same reply ID owns this read until it is answered or cancelled.
+    fn submit_score_read(&mut self, cx: &Cx, kind: &'static str, revision: Option<u64>,
+        read: impl FnOnce(&PrepareControl) -> Result<PreparedTool, String> + Send + 'static,
+    ) -> Answer {
+        let control = PrepareControl::default();
+        self.submit_tool(cx, kind, revision, Some(control.clone()), move || read(&control))
+    }
+
+    pub(crate) fn cancel_tool(&mut self, id: u64, reason: &str) {
+        if let Some(index) = self.tools.iter().position(|tool| tool.id == id) {
+            let mut tool = self.tools.remove(index);
+            tool.job.cancel();
+            self.panel_answer(id, Err(reason.into()));
+        }
+    }
+
     pub(crate) fn submit_tool(&mut self, cx: &Cx, kind: &'static str, revision: Option<u64>, control: Option<PrepareControl>,
         work: impl FnOnce() -> Result<PreparedTool, String> + Send + 'static,
     ) -> Answer {
-        if let Some(i) = self.tools.iter().position(|pending| pending.kind == kind) {
-            let mut old = self.tools.remove(i);
-            old.job.cancel();
-            self.panel_answer(old.id, Err("superseded".into()));
+        if let Some(old) = self.tools.iter().find(|pending| pending.kind == kind) {
+            self.cancel_tool(old.id, "superseded");
         }
         let job = match cx.task_pool().submit_frame_job(Class::Visible, work) {
             Ok(frame) => RequestJob { frame, control },
@@ -217,27 +231,6 @@ impl Jobs {
             return Some((self.tools.remove(i).id, result));
         }
         None
-    }
-
-    fn panel_read(&mut self, job: FrameJob<Json>) -> u64 {
-        if let Some((id, old)) = self.panel_read.take() {
-            old.cancel();
-            self.panel_answer(id, Err("superseded".into()));
-        }
-        let id = self.panel_request();
-        self.panel_read = Some((id, job));
-        id
-    }
-
-    /// An outstanding read needs another frame, including on a threadless page.
-    pub(super) fn pump_panel_reads(&mut self) -> bool {
-        let Some((id, job)) = self.panel_read.as_mut() else { return false };
-        if let Some(result) = job.try_take() {
-            let id = *id;
-            self.panel_read = None;
-            self.panel_answer(id, result.map_err(|e| e.to_string()));
-        }
-        self.panel_read.is_some()
     }
 
     pub(super) fn panel_request(&mut self) -> u64 {
@@ -422,7 +415,7 @@ mod tests {
     #[test]
     fn replacing_and_dropping_jobs_cancels_their_score_words() {
         use super::*;
-        let cx = Cx::new(Box::new(|_, _| {}));
+        let mut cx = Cx::new(Box::new(|_, _| {}));
         let mut jobs = Jobs::default();
         let old = PrepareControl::default();
         let current = PrepareControl::default();
@@ -438,9 +431,26 @@ mod tests {
         assert!(jobs.done.remove(&old_id).unwrap().unwrap_err().contains("superseded"), "the replaced check answers its caller");
         assert!(!current.is_cancelled(), "the replacement owns a fresh word");
         assert!(!listen.is_cancelled(), "replacing a check leaves the listen running");
+        let Answer::Later(id) = jobs.submit_score_read(&cx, "score_text", None, |_| Ok(PreparedTool::Reply(Json::Null))) else {
+            panic!("the transcription should start")
+        };
+        let word = jobs.tools.iter().find(|tool| tool.id == id).unwrap().job.control.clone().unwrap();
+        jobs.cancel_tool(id, "the transcription was cancelled");
+        assert!(word.is_cancelled(), "the reply ID reaches the transcription's VM word");
+        assert_eq!(jobs.take(id).unwrap().unwrap_err(), "the transcription was cancelled");
+        assert!(jobs.take(id).is_none(), "the stopped call answers exactly once");
+        assert!(!current.is_cancelled(), "stopping one reply leaves the other reply running");
         drop(jobs);
         assert!(current.is_cancelled(), "dropping the jobs stops the retained check");
         assert!(listen.is_cancelled(), "dropping the jobs also stops the independent listen");
+        let mut desk = Desk::default();
+        assert!(matches!(desk.file_request(&mut cx, None, false, false, None, None, true), Answer::Later(_)));
+        let file = &desk.jobs.files[0];
+        let name = file.name_job.as_ref().expect("an unapplied source needs a name job").control.as_ref().unwrap();
+        let FileState::Preparing(data) = &file.state else { panic!("the file is still preparing") };
+        let render = data.control.clone().unwrap();
+        name.cancel();
+        assert!(render.is_cancelled(), "the name and WAV data run under the same request's word");
         super::super::tracker_desk::check_replaced_tracker_compile(&cx);
     }
 
@@ -528,12 +538,17 @@ impl Desk {
 
     pub(crate) fn midi_tool(&mut self, cx: &mut Cx, name: &str, args: &Json) -> Answer {
         let Some(name) = makepad_midi_library::tools::TOOLS.iter().find(|tool| tool.name == name).map(|t| t.name) else { return refused("no such music tool"); };
-        let open = self.source.clone();
-        let programs = self.loads.shaders.clone().filter(|_| self.loads.diags.is_empty() && self.loads.applied.as_ref().is_some_and(|r| r.revision == self.revision));
         let args = args.clone();
         self.frame = cx.new_next_frame();
+        if name == "score_text" {
+            let open = self.source.clone();
+            let programs = self.loads.shaders.clone().filter(|_| self.loads.diags.is_empty() && self.loads.applied.as_ref().is_some_and(|r| r.revision == self.revision));
+            return self.jobs.submit_score_read(cx, name, None, move |control| {
+                makepad_midi_library::tools::score_text_controlled(&args, Some(&open), programs.as_deref(), control).map(PreparedTool::Reply)
+            });
+        }
         self.jobs.submit_tool(cx, name, None, None, move || {
-            makepad_midi_library::tools::call_with_shaders(name, &args, Some(&open), programs.as_deref()).map(PreparedTool::Reply)
+            makepad_midi_library::tools::call_library(name, &args).map(PreparedTool::Reply)
         })
     }
 
@@ -550,14 +565,20 @@ impl Desk {
     ) -> Answer {
         let source: Arc<str> = Arc::from(self.source.as_str());
         let mut path = path.map(|p| output_path(&p));
+        let control = PrepareControl::default();
         let mut name_job = None;
         if path.is_none() {
             if self.loads.applied.as_ref().is_some_and(|r| r.revision == self.revision) {
                 path = Some(wav_path(self.doc.as_ref().map_or("", |d| d.label.as_str())));
             } else {
                 let text = source.clone();
-                name_job = match cx.task_pool().submit_frame_job(Class::Visible, move ||
-                    wav_path(&makepad_score_live::model::evaluated_label(&text).unwrap_or_default())) {
+                name_job = match RequestJob::submit(cx, control.clone(), move |control| {
+                    match makepad_score_live::model::evaluated_label_controlled(&text, control) {
+                        Ok(label) => Ok(wav_path(label.as_deref().unwrap_or(""))),
+                        Err(makepad_score_live::LoadError::Problems(_)) => Ok(wav_path("")),
+                        Err(cancelled) => Err(cancelled),
+                    }
+                }) {
                     Ok(job) => Some(job), Err(error) => return refused(error.to_string()),
                 };
             }
@@ -567,7 +588,6 @@ impl Desk {
                 self.jobs.supersede_file(i);
             }
         }
-        let control = makepad_score_live::PrepareControl::default();
         let src = source.clone();
         let job = match RequestJob::submit(cx, control, move |control| {
             if save {
@@ -596,9 +616,9 @@ impl Desk {
         let mut i = 0;
         while i < jobs.files.len() {
             let file = &mut jobs.files[i];
-            if let Some(answer) = file.name_job.as_mut().and_then(FrameJob::try_take) {
+            if let Some(answer) = file.name_job.as_mut().and_then(RequestJob::try_take) {
                 file.name_job = None;
-                match answer {
+                match answer.map_err(|e| e.to_string()).and_then(|result| result.map_err(|e| e.to_string())) {
                     Ok(path) => {
                         let id = file.id;
                         file.path = Some(path.clone());
@@ -606,7 +626,7 @@ impl Desk {
                     }
                     Err(error) => {
                         let request = jobs.files.remove(i);
-                        jobs.finish_file(&request, Err(error.to_string()));
+                        jobs.finish_file(&request, Err(error));
                         continue;
                     }
                 }
@@ -875,8 +895,8 @@ impl Desk {
             }
             "score_library" => {
                 self.frame = cx.new_next_frame();
-                self.jobs.submit_tool(cx, "library", None, None, || Ok(PreparedTool::Reply(json::obj(vec![
-                    ("scores", Json::Arr(library::saved_scores().into_iter().map(|(title, path)| {
+                self.jobs.submit_score_read(cx, "library", None, |control| Ok(PreparedTool::Reply(json::obj(vec![
+                    ("scores", Json::Arr(library::saved_scores(control).map_err(|e| e.to_string())?.into_iter().map(|(title, path)| {
                         json::obj(vec![("title", text(title)), ("name", text(path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()))])
                     }).collect()))
                 ]))))
@@ -885,8 +905,8 @@ impl Desk {
                 let Some(name) = args.get("name").and_then(Json::as_str) else { return refused("`name`: a score of score_library") };
                 let name = name.to_owned();
                 self.frame = cx.new_next_frame();
-                self.jobs.submit_tool(cx, "edit", Some(self.revision), None, move || {
-                    let path = library::find(&name).ok_or_else(|| format!("no score `{name}` in the library"))?;
+                self.jobs.submit_score_read(cx, "edit", Some(self.revision), move |control| {
+                    let path = library::find(&name, control).map_err(|e| e.to_string())?.ok_or_else(|| format!("no score `{name}` in the library"))?;
                     let (doc, source) = Document::open_file(&path)?;
                     Ok(PreparedTool::Open(doc, source))
                 })
@@ -975,14 +995,21 @@ impl Desk {
                 let valid = self.loads.diags.is_empty();
                 let node = node.to_string();
                 let playing_part = view.playing.and_then(|i| parts.get(i).cloned());
-                let job = cx.task_pool().submit_frame_job(Class::Visible, move || {
+                self.frame = cx.new_next_frame();
+                self.jobs.submit_score_read(cx, "vary_status", None, move |control| {
                     let cards: Vec<Json> = view.cards.iter().zip(&parts).enumerate().map(|(i, (card, part))| {
                         json::obj(vec![("card", Json::Int(i as i64)), ("label", text(card.label.clone())),
                             ("kept", Json::Bool(card.kept)), ("beats", num(part.beats)),
                             ("first_cycle", Json::Int(part.first as i64)), ("notes", text(part.text()))])
                     }).collect();
-                    let live_part = if valid { programs.evaluate(&played).ok().and_then(|loaded| makepad_score_live::vary::part_from(loaded, &node).ok()) } else { None };
-                    json::obj(vec![
+                    let live_part = if valid {
+                        match programs.evaluate_controlled(&played, control) {
+                            Ok(loaded) => makepad_score_live::vary::part_from(loaded, &node).ok(),
+                            Err(makepad_score_live::LoadError::Problems(_)) => None,
+                            Err(cancelled) => return Err(cancelled.to_string()),
+                        }
+                    } else { None };
+                    Ok(PreparedTool::Reply(json::obj(vec![
                         ("revision", Json::Int(revision as i64)),
                         ("cards", Json::Arr(cards)),
                         ("busy", view.busy.map_or(Json::Null, text)),
@@ -997,15 +1024,8 @@ impl Desk {
                             _ => Json::Null,
                         }),
                         ("ai_made", ai_made.map_or(Json::Null, |(n, s)| json::obj(vec![("variants", Json::Int(n as i64)), ("seconds", num(s))]))),
-                    ])
-                });
-                match job {
-                    Ok(job) => {
-                        self.frame = cx.new_next_frame();
-                        Answer::Later(self.jobs.panel_read(job))
-                    }
-                    Err(error) => refused(error.to_string()),
-                }
+                    ])))
+                })
             }
             "score_generate" => {
                 let (Some(node), Some(gen)) = (args.get("node").and_then(Json::as_str), args.get("generator").and_then(Json::as_str)) else { return refused("`node` and `generator`") };

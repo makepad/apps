@@ -4,7 +4,8 @@
 //! samples added from anywhere.
 
 use super::batch::{MusicSongs, SongRow, SongsAction};
-use super::Desk;
+use super::{run::RequestJob, Desk};
+use makepad_score_live::{LoadError, PrepareControl};
 use crate::library::{self, Document, FILE_REV};
 use makepad_edit_values::Edit;
 use makepad_widgets::makepad_platform::file_dialogs::{FileDialog, FileDialogAction};
@@ -39,12 +40,12 @@ pub struct LibPane {
     /// The rows are made again on the next turn.
     pub dirty: bool,
     selected: Option<usize>,
-    titles: Option<FrameJob<Vec<(String, PathBuf)>>>,
+    pub(super) titles: Option<RequestJob<Result<Vec<(String, PathBuf)>, LoadError>>>,
 }
 
 impl LibPane {
     fn refresh(&mut self, cx: &Cx, open: &Document) {
-        if let Some(old) = self.titles.take() { old.cancel(); }
+        if let Some(mut old) = self.titles.take() { old.cancel(); }
         let want = self.search.to_lowercase();
         let hit = |text: &str| want.is_empty() || text.to_lowercase().contains(&want);
         self.rows = match self.lane {
@@ -55,7 +56,7 @@ impl LibPane {
                 rows.extend(paths.iter().map(|path| (library::file_title(path), path)).filter(|(title, _)| hit(title))
                     .map(|(title, path)| Row::Score { title, path: path.clone() }));
                 if !paths.is_empty() {
-                    match cx.task_pool().submit_frame_job(Class::Visible, move || library::titles(paths)) {
+                    match RequestJob::submit(cx, PrepareControl::default(), move |word| library::titles(paths, word)) {
                         Ok(job) => self.titles = Some(job),
                         Err(error) => log!("score library titles: {error}"),
                     }
@@ -224,10 +225,10 @@ impl Desk {
         if self.lib.dirty {
             self.lib.dirty = false;
             self.lib.refresh(cx, &self.document);
-        } else if let Some(result) = self.lib.titles.as_mut().and_then(FrameJob::try_take) {
+        } else if let Some(result) = self.lib.titles.as_mut().and_then(RequestJob::try_take) {
             self.lib.titles = None;
             match result {
-                Ok(titles) => {
+                Ok(Ok(titles)) => {
                     let selected_path = self.lib.selected.and_then(|i| match self.lib.rows.get(i) {
                         Some(Row::Score { path, .. }) => Some(path.clone()), _ => None,
                     });
@@ -239,6 +240,8 @@ impl Desk {
                         self.lib.selected = self.lib.rows.iter().position(|row| matches!(row, Row::Score { path, .. } if *path == selected));
                     }
                 }
+                Ok(Err(LoadError::Cancelled)) => {}
+                Ok(Err(error)) => log!("score library titles: {error}"),
                 Err(error) => log!("score library titles: {error}"),
             }
         } else {

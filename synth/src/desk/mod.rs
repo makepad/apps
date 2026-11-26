@@ -920,7 +920,6 @@ impl Desk {
         self.poll_load(cx);
         self.pump_panel_actions(cx, ui);
         self.pump_generation(cx, ui);
-        if self.jobs.pump_panel_reads() { self.frame = cx.new_next_frame(); }
         self.pump_audio(&pool);
         self.update_audio_status(cx, ui);
         let Some(live) = &self.live else {
@@ -1302,6 +1301,8 @@ impl Desk {
     pub fn handle_event(&mut self, cx: &mut Cx, ui: &WidgetRef, event: &Event) {
         if matches!(event, Event::Shutdown) {
             self.jobs.cancel_score_requests();
+            self.lib.titles = None;
+            self.panel.library_job = None;
             self.tracker.cancel_played();
             self.audition_job = None;
             self.cancel_generation();

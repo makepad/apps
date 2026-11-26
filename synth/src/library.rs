@@ -5,6 +5,7 @@
 //! document open at the last stop.
 
 use crate::paths;
+use makepad_score_live::{LoadError, PrepareControl};
 use std::path::{Path, PathBuf};
 
 /// The open score as a document.
@@ -177,14 +178,18 @@ pub fn samples() -> Vec<PathBuf> {
 pub const FILE_REV: &str = "file";
 
 /// A library score by its file name (with or without `.score`) or title.
-pub fn find(name: &str) -> Option<PathBuf> {
+pub fn find(name: &str, control: &PrepareControl) -> Result<Option<PathBuf>, LoadError> {
     let want = name.trim().trim_end_matches(".score");
-    saved_scores().into_iter().find(|(title, path)| path.file_stem().is_some_and(|s| s == want) || title.eq_ignore_ascii_case(want)).map(|(_, p)| p)
+    Ok(saved_scores(control)?.into_iter().find(|(title, path)| path.file_stem().is_some_and(|s| s == want) || title.eq_ignore_ascii_case(want)).map(|(_, p)| p))
 }
 
 /// A score's title: its `label`, else its file's name.
-pub fn title_of(source: &str, path: &Path) -> String {
-    makepad_score_live::model::evaluated_label(source).unwrap_or_else(|| file_title(path))
+pub fn title_of(source: &str, path: &Path, control: &PrepareControl) -> Result<String, LoadError> {
+    match makepad_score_live::model::evaluated_label_controlled(source, control) {
+        Ok(Some(label)) => Ok(label),
+        Ok(None) | Err(LoadError::Problems(_)) => Ok(file_title(path)),
+        Err(cancelled) => Err(cancelled),
+    }
 }
 
 pub fn file_title(path: &Path) -> String {
@@ -200,14 +205,15 @@ pub fn score_files() -> Vec<PathBuf> {
     files.into_iter().map(|(_, path)| path).collect()
 }
 
-pub fn saved_scores() -> Vec<(String, PathBuf)> {
-    titles(score_files())
+pub fn saved_scores(control: &PrepareControl) -> Result<Vec<(String, PathBuf)>, LoadError> {
+    titles(score_files(), control)
 }
 
-pub fn titles(paths: Vec<PathBuf>) -> Vec<(String, PathBuf)> {
+pub fn titles(paths: Vec<PathBuf>, control: &PrepareControl) -> Result<Vec<(String, PathBuf)>, LoadError> {
+    if control.is_cancelled() { return Err(LoadError::Cancelled); }
     paths.into_iter().map(|p| {
         let text = std::fs::read_to_string(&p).unwrap_or_default();
-        (title_of(&text, &p), p)
+        Ok((title_of(&text, &p, control)?, p))
     }).collect()
 }
 
@@ -217,10 +223,13 @@ mod tests {
 
     #[test]
     fn a_title_is_the_label_else_the_file_name() {
+        let word = PrepareControl::default();
         let blank = makepad_score_live::templates::template("techno").unwrap();
-        let label = makepad_score_live::ScoreDoc::load_controlled(blank, &makepad_score_live::PrepareControl::default()).unwrap().label.clone();
-        assert_eq!(title_of(blank, Path::new("x.score")), if label.is_empty() { "x".to_string() } else { label });
-        assert_eq!(title_of("not a score", Path::new("/a/night_drive.score")), "night drive");
+        let label = makepad_score_live::ScoreDoc::load_controlled(blank, &word).unwrap().label.clone();
+        assert_eq!(title_of(blank, Path::new("x.score"), &word).unwrap(), if label.is_empty() { "x".to_string() } else { label });
+        assert_eq!(title_of("not a score", Path::new("/a/night_drive.score"), &word).unwrap(), "night drive");
+        word.cancel();
+        assert_eq!(title_of(blank, Path::new("x.score"), &word), Err(LoadError::Cancelled), "a cancelled read cannot supply a file-name fallback");
     }
 
     #[test]

@@ -14,6 +14,7 @@ use makepad_synth_panel::host::{Card, Track, Variants, VaryAction};
 use makepad_widgets::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use makepad_score_live::model::CompiledShaders;
+use makepad_score_live::{LoadError, PrepareControl};
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -98,7 +99,7 @@ fn same_kind(left: &Option<VaryAction>, right: &Option<VaryAction>) -> bool {
 fn prepare_action(control: &makepad_score_live::PrepareControl, source: &str, shaders: &Arc<CompiledShaders>, node: &str, action: Option<VaryAction>,
     previous: Option<Part>, cards: Vec<Part>, seed: u64, region: Option<(f64, f64)>, requested_region: Option<(f64, f64)>,
 ) -> Result<(Part, PreparedAction), String> {
-    let loaded = shaders.evaluate(source).map_err(|errors| errors.into_iter().map(|d| d.message).collect::<Vec<_>>().join("; "))?;
+    let loaded = shaders.evaluate_controlled(source, control).map_err(|error| error.describe(|errors| errors.into_iter().map(|d| d.message).collect::<Vec<_>>().join("; ")))?;
     let original = vary::part_from(loaded, node)?;
     let same = previous.as_ref().is_some_and(|part| same_notes(part, &original));
     let cards = if same { &cards[..] } else { &[] };
@@ -139,7 +140,7 @@ pub struct VaryDesk {
     pub tracks: Vec<Track>,
     pub(super) tracks_rev: u64,
     requests: VecDeque<VariationRequest>,
-    tracks_job: Option<(u64, FrameJob<Vec<Track>>)>,
+    tracks_job: Option<(u64, RequestJob<Result<Vec<Track>, LoadError>>)>,
     /// The card the composer plays in place: (voice, card), and whether
     /// the audition started the song (it stops it again).
     pub live: Option<(String, usize)>,
@@ -147,7 +148,10 @@ pub struct VaryDesk {
 }
 
 impl VaryDesk {
-    pub(super) fn cancel_requests(&mut self) { self.requests.clear(); }
+    pub(super) fn cancel_requests(&mut self) {
+        self.requests.clear();
+        self.tracks_job = None;
+    }
 
     pub(super) fn not_responding(&self) -> bool {
         self.voices.values().filter_map(|voice| voice.ai.as_ref()).any(|ask| ask.monitor.not_responding())
@@ -178,14 +182,14 @@ impl VaryDesk {
 }
 
 /// The voices of a score as the tree shows them (cycle notes included).
-fn tracks_of(source: &str, shaders: &makepad_score_live::model::CompiledShaders) -> Vec<Track> {
-    let Ok(loaded) = shaders.evaluate(source) else { return Vec::new() };
+fn tracks_of(source: &str, shaders: &CompiledShaders, control: &PrepareControl) -> Result<Vec<Track>, LoadError> {
+    let loaded = shaders.evaluate_controlled(source, control)?;
     let doc = loaded.doc.clone();
     let cycles = makepad_score_live::render::cycle_notes_of(loaded);
     let bar = doc.beats_per_bar();
     let sections: Vec<(String, f64, Vec<String>)> = doc.arrange.iter().filter_map(|name| doc.sections.iter().find(|s| &s.name == name)).map(|s| (s.name.clone(), s.bars * bar, s.loops.clone())).collect();
     let outline = makepad_score_live::source::outline(source);
-    doc.loops.iter().filter(|l| l.stinger.is_none()).map(|l| {
+    Ok(doc.loops.iter().filter(|l| l.stinger.is_none()).map(|l| {
         let cycle = cycles.iter().find(|(n, ..)| *n == l.name);
         let notes = cycle.map(|(_, _, _, notes, durs)| notes.iter().enumerate().map(|(i, (b, n, v, h))| (*b, *n, durs.get(i).copied().filter(|d| *d > 0.0).unwrap_or(0.25), *v, *h)).collect()).unwrap_or_default();
         let inst_label = l.play.as_deref().and_then(|p| outline.node(p)).map(|c| {
@@ -212,7 +216,7 @@ fn tracks_of(source: &str, shaders: &makepad_score_live::model::CompiledShaders)
                 }).collect()
             },
         }
-    }).collect()
+    }).collect())
 }
 
 /// What an AI variant writer is told.
@@ -227,16 +231,16 @@ impl Desk {
     /// The tree's voices, made again when the score changes.
     pub(super) fn pump_tracks(&mut self, cx: &mut Cx) {
         let Some(applied) = &self.loads.applied else { return };
-        if !self.loads.diags.is_empty() { return; }
         let revision = applied.revision;
         let desk = &mut self.vary;
         if desk.tracks_job.as_ref().is_some_and(|(r, _)| *r != revision) {
-            if let Some((_, job)) = desk.tracks_job.take() { job.cancel(); }
+            if let Some((_, mut job)) = desk.tracks_job.take() { job.cancel(); }
         }
+        if !self.loads.diags.is_empty() { return; }
         if desk.tracks_rev != revision && desk.tracks_job.is_none() {
             let Some(shaders) = self.loads.shaders.clone() else { return };
             let source = applied.source.clone();
-            match cx.task_pool().submit_frame_job(Class::Visible, move || tracks_of(&source, &shaders)) {
+            match RequestJob::submit(cx, PrepareControl::default(), move |word| tracks_of(&source, &shaders, word)) {
                 Ok(job) => desk.tracks_job = Some((revision, job)),
                 Err(error) => log!("score tracks: {error}"),
             }
@@ -245,7 +249,9 @@ impl Desk {
             desk.tracks_job = None;
             desk.tracks_rev = revision;
             match result {
-                Ok(tracks) => { desk.tracks = tracks; makepad_editor_panel::changed(); }
+                Ok(Ok(tracks)) => { desk.tracks = tracks; makepad_editor_panel::changed(); }
+                Ok(Err(LoadError::Problems(_))) => { desk.tracks.clear(); makepad_editor_panel::changed(); }
+                Ok(Err(LoadError::Cancelled)) => {}
                 Err(error) => log!("score tracks: {error}"),
             }
         }

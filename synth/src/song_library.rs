@@ -561,7 +561,7 @@ pub fn tool(cx: &mut Cx, _ui: &WidgetRef, desk: &mut Desk, name: &str, args: &Js
         return desk.midi_tool(cx, name, args);
     }
     if name != "midi_open" {
-        return Answer::Done(tools::call(name, args, Some(&desk.source)));
+        return Answer::Done(tools::call_library(name, args));
     }
     let args = args.clone();
     desk.frame = cx.new_next_frame();

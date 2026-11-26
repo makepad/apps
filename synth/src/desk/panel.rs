@@ -26,6 +26,7 @@ use makepad_music_iter::gen::TurnMonitor;
 use makepad_score_live::held::{self, Target};
 use makepad_score_live::instruments::Choice;
 use makepad_score_live::model::ScoreDoc;
+use makepad_score_live::{LoadError, PrepareControl};
 use makepad_score_live::source;
 use makepad_synth_panel::host as synth;
 use makepad_synth_panel::live::TelemetrySource;
@@ -153,7 +154,7 @@ pub struct ScorePanel {
     drive: Option<(String, std::collections::VecDeque<f64>, bool)>,
     making: Option<Making>,
     /// The library's instruments for the switch, while they are read.
-    library_job: Option<FrameJob<makepad_score_live::instruments::Available>>,
+    pub(super) library_job: Option<RequestJob<Result<makepad_score_live::instruments::Available, LoadError>>>,
     library_read: bool,
     /// The panel's asks, and each one's state.
     ask_status: Vec<(u64, String)>,
@@ -269,11 +270,12 @@ fn source_type(doc: &ScoreDoc, node: &str) -> Option<String> {
 
 /// What the instrument switch offers beyond the built-ins: the instruments
 /// of the person's saved scores (each once). Off the UI thread.
-fn library_instruments() -> makepad_score_live::instruments::Available {
+fn library_instruments(control: &PrepareControl) -> Result<makepad_score_live::instruments::Available, LoadError> {
     use makepad_score_live::instruments::{self, Available};
     let mut available = Available::default();
     let mut seen = std::collections::HashSet::new();
-    for (title, path) in crate::library::saved_scores() {
+    for (title, path) in crate::library::saved_scores(control)? {
+        if control.is_cancelled() { return Err(LoadError::Cancelled); }
         let Ok(source) = std::fs::read_to_string(&path) else { continue };
         for choice in instruments::instruments_of(&source, &title) {
             if seen.insert(choice.key()) {
@@ -281,7 +283,7 @@ fn library_instruments() -> makepad_score_live::instruments::Available {
             }
         }
     }
-    available
+    Ok(available)
 }
 
 impl Desk {
@@ -297,7 +299,7 @@ impl Desk {
         // thread, for the instrument switch.
         if !self.panel.library_read {
             self.panel.library_read = true;
-            match cx.task_pool().submit_frame_job(Class::Visible, library_instruments) {
+            match RequestJob::submit(cx, PrepareControl::default(), library_instruments) {
                 Ok(job) => self.panel.library_job = Some(job),
                 Err(error) => log!("library instruments: {error}"),
             }
@@ -306,7 +308,9 @@ impl Desk {
             if let Some(done) = job.try_take() {
                 self.panel.library_job = None;
                 match done {
-                    Ok(available) => self.panel.shared.borrow_mut().available = available,
+                    Ok(Ok(available)) => self.panel.shared.borrow_mut().available = available,
+                    Ok(Err(LoadError::Cancelled)) => {}
+                    Ok(Err(error)) => log!("library instruments: {error}"),
                     Err(error) => log!("library instruments: {error}"),
                 }
             } else {

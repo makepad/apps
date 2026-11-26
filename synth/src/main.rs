@@ -43,7 +43,7 @@ script_mod! {
                 caption_bar +: {
                     draw_bg.color: stage.bg
                     caption_label +: {
-                        flow: Right spacing: 0 align: Align{x: 0.0 y: 0.5}
+                        height: 28 flow: Right spacing: 0 align: Align{x: 0.0 y: 0.5}
                         label +: {visible: false}
                         caption_icon +: {width: 0 height: 0 margin: 0}
                         // the traffic lights' room where macOS draws them over the caption

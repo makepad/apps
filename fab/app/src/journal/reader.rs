@@ -1,4 +1,4 @@
-//! Read-only plate journal browsing. File offsets follow durable appends; page keys follow
+//! Read-only plate journal browsing. File offsets follow complete lines; page keys follow
 //! creation order. All file access, indexing and JSON decoding belong to the reader worker.
 #[path = "sessions.rs"]
 pub(crate) mod sessions;
@@ -130,6 +130,8 @@ pub(super) struct Index {
     foreign: HashMap<Position, (Box<str>, Box<str>)>,
     scanned: u64,
     partial: Vec<u8>,
+    // Only the last line of a contended sample can still be rolled back.
+    provisional: Vec<u8>,
     last_order: Option<Position>,
     revisions: std::cell::RefCell<HashMap<String, script::CachedRevision>>,
     verified_prefix: Arc<()>,
@@ -248,12 +250,33 @@ impl Index {
             *self = Self::default();
             return Ok(changed)
         };
-        let end = live::durable_end(&root.join(folder).join("journal"), &file)?;
-        let reset = end < self.scanned;
+        let dir = root.join(folder).join("journal");
+        let mut changed = false;
+        loop {
+            let known = self.provisional.is_empty().then_some(self.scanned);
+            let boundary = live::read_boundary(&dir, &file, known)?;
+            changed |= self.scan_to(&file, boundary, current)?;
+            if boundary.still_current(&dir, &file)? || !current() { return Ok(changed) }
+        }
+    }
+
+    fn scan_to(&mut self, mut file: &File, boundary: live::ReadBoundary, current: &impl Fn() -> bool) -> io::Result<bool> {
+        let end = boundary.end;
+        let mut reset = end < self.scanned;
+        if !reset && !self.provisional.is_empty() {
+            // A failed sync can truncate and then replace a row before the next
+            // refresh, even with exactly the same length. Check its bytes once
+            // more before trusting the cached order and joins.
+            let len = self.provisional.len() as u64;
+            file.seek(SeekFrom::Start(self.scanned - len))?;
+            let mut actual = Vec::new();
+            (&mut file).take(len).read_to_end(&mut actual)?;
+            reset = actual != self.provisional;
+        }
         if reset { *self = Self::default(); }
+        if boundary.settled { self.provisional = Vec::new(); }
         let old_count = self.entries.len();
         if end > self.scanned {
-            let mut file = file;
             file.seek(SeekFrom::Start(self.scanned))?;
             let mut input = BufReader::new(file.take(end - self.scanned));
             let mut line = std::mem::take(&mut self.partial);
@@ -264,16 +287,19 @@ impl Index {
                     Ok(n) => n,
                     Err(error) => {
                         line.truncate(before);
-                        self.partial = line;
+                        if boundary.settled { self.partial = line; } else { self.scanned -= before as u64; }
                         return Err(error)
                     }
                 };
                 self.scanned += read as u64;
                 if read == 0 || line.last() != Some(&b'\n') { break }
                 self.insert(start, &line);
+                if !boundary.settled { std::mem::swap(&mut self.provisional, &mut line); }
                 line.clear();
             }
-            if !line.is_empty() { self.partial = line; }
+            if !line.is_empty() {
+                if boundary.settled { self.partial = line; } else { self.scanned -= line.len() as u64; }
+            }
         }
         Ok(reset || self.entries.len() != old_count)
     }
@@ -294,9 +320,13 @@ impl Index {
             return Ok(obj(vec![("kind", s("diagnostic")), ("offset", super::number(offset)), ("reason", s("Damaged journal record"))]))
         }
         let entry = self.entries.get(&pos).ok_or_else(invalid)?;
+        if !self.provisional.is_empty() && entry.offset == self.scanned - self.provisional.len() as u64 {
+            return parse(&self.provisional)
+        }
         input.seek(SeekFrom::Start(entry.offset))?;
         let mut line = Vec::new();
         input.read_until(b'\n', &mut line)?;
+        if line.last() != Some(&b'\n') { return Err(invalid()) }
         parse(&line)
     }
 
@@ -486,7 +516,7 @@ impl Worker {
         let mut last_error = None;
         let mut health = super::Health::Ok;
         loop {
-            // Notifications coalesce durable appends. A request always refreshes immediately.
+            // Requests refresh immediately. An idle watch also discovers peer appends.
             let command = match self.commands.recv_timeout(Duration::from_millis(250)) {
                 Ok(c) => Some(c),
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,

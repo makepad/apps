@@ -69,6 +69,72 @@ fn assert_gap(dir: &Path, order: u64, dest: &Path, at: u64) {
 }
 
 #[test]
+fn an_idle_writers_reader_sees_a_peer_and_never_lists_an_unfinished_repair() {
+    use crate::journal::{number, Journal, Repair, LOCK};
+    let root = test_dir();
+    let dir = root.join("plate/journal");
+    let a = Plate::testing(&dir, "a.fab.splash", &Default::default());
+    let writer_a = a.take_writer();
+    a.checkpoint();
+    drain(&writer_a);
+    let local_end = writer_a.progress.durable_end.load(Ordering::Acquire);
+    assert!(live::writer_progress(&dir).is_some(), "A must have a registered live writer");
+    let mut reader = start(&root, "plate");
+    let (b, writer_b) = Journal::channel(dir.clone(), Arc::default(), 1, Arc::new(|_| ()));
+    b.send(Record::Checkpoint { manifest: Some("b.fab.splash".into()),
+        files: Arc::new([("b.fab.splash".into(), Arc::from(b"// fixture\nuse mod.fab.*\n".as_slice()))].into()) });
+    drain(&writer_b);
+    let all = Filter::default();
+    // A request runs the same refresh as an idle watch tick. It also guarantees
+    // a reply if Changed regresses, without waiting for a timer to fire.
+    reader.request(Request::Page { filter: all, anchor: None, size: 10 }).unwrap();
+    assert!(matches!(reader.replies.recv().unwrap().answer, Answer::Changed), "B's append must notify A's tab");
+    let Answer::Page { rows, .. } = reader.replies.recv().unwrap().answer else { panic!("expected A's updated page") };
+    assert_eq!(rows.iter().map(|r| r.key.position).collect::<Vec<_>>(),
+        [Position::Order(packed(2, 1)), Position::Order(packed(1, 1))], "the page must include both openings");
+    assert_eq!(writer_a.progress.durable_end.load(Ordering::Acquire), local_end, "A must remain idle");
+    assert_copy(&dir, packed(2, 1), &root.join("peer"), "b.fab.splash");
+
+    let lock = fs::OpenOptions::new().read(true).write(true).open(dir.join(LOCK)).unwrap();
+    lock.lock().unwrap();
+    let mut log = fs::OpenOptions::new().append(true).open(dir.join(LOG)).unwrap();
+    let at = log.metadata().unwrap().len();
+    let fragment = format!(r#"{{"kind":"checkpoint","order":{},"files":[]}}"#, packed(2, 2));
+    log.write_all(fragment.as_bytes()).unwrap();
+    assert_eq!(count(&mut reader, all), 2, "an in-flight row needs its newline even when the JSON parses");
+    File::unlock(&lock).unwrap();
+    assert_eq!(count(&mut reader, all), 2, "a dead writer's fragment must stay off the page");
+    // With no writer mid-row the fragment is a tear: the latest state is unknown until
+    // a writer repairs it, while replay through the last complete row still works.
+    let error = crate::journal::rebuild(&dir, None, &root.join("latest")).unwrap_err();
+    assert_eq!(error.to_string(), format!("the journal has damage at byte {at} between the checkpoint and the requested record"),
+        "a dead writer's unrepaired fragment must stop the latest replay");
+    assert!(!root.join("latest").exists(), "a gap must be reported before creating the destination");
+    assert_copy(&dir, packed(2, 1), &root.join("before-repair"), "b.fab.splash");
+
+    lock.lock().unwrap();
+    let end = at + fragment.len() as u64;
+    let marker = obj(vec![("kind", s("lost")), ("cause", s("torn")), ("order", number(packed(2, 2))),
+        ("at", number(at)), ("bytes", number(end - at)), ("after", number(packed(2, 1)))]);
+    let repair = Repair { end, marker: marker.to_json().into_bytes() };
+    repair.stage(&dir).unwrap();
+    for piece in [b"\n".as_slice(), &repair.marker[..8], &repair.marker[8..], b"\n"] {
+        log.write_all(piece).unwrap();
+        let bound = live::read_boundary(&dir, &log, None).unwrap();
+        assert!(bound.repairing && bound.end == end, "a pending repair caps every sample before the separator");
+        assert_eq!(count(&mut reader, all), 2, "the fragment must never become a selectable checkpoint");
+    }
+    repair.finish(&writer_b).unwrap();
+    drop((log, lock));
+    let (rows, _) = page(&mut reader, all, None, 10);
+    assert_eq!(rows.len(), 4, "the finished repair publishes its diagnostic and marker together");
+    assert!(rows.iter().any(|r| r.key.position == Position::Diagnostic(at)));
+    assert!(rows.iter().any(|r| r.key.position == Position::Order(packed(2, 2)) && r.kind == Kind::Lost));
+    drop(reader);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn torn_tail_is_preserved_once_before_the_next_checkpoint_and_call() {
     for tail in [b"{\"broken\":\xff".as_slice(), format!(r#"{{"kind":"call","order":{0},"id":{0},"ref":"torn","actor":{{"kind":"ai"}}}}"#, packed(2, 1)).as_bytes()] {
         let root = test_dir();
@@ -267,15 +333,11 @@ fn a_partial_tail_waits_and_a_damaged_line_has_an_address() {
     let all = Filter::default();
     assert_eq!(count(&mut reader, Filter { actor: Some(Actor::Disk), kind: Some(Kind::Effect) }), 1);
     let offset = writer.progress.durable_end.load(Ordering::Acquire);
+    let lock = fs::OpenOptions::new().read(true).write(true).open(dir.join(crate::journal::LOCK)).unwrap();
+    lock.lock().unwrap();
     let mut file = fs::OpenOptions::new().append(true).open(dir.join(LOG)).unwrap();
     file.write_all(b"{malformed}\n{\"kind\":\"history\",\"order\":3}\n{\"kind\":\"done\",\"order\":5,\"id\":4}").unwrap();
-    assert_eq!(count(&mut reader, all), 2, "even a complete line waits for the writer's sync");
-    let publish = |file: &File| {
-        file.sync_data().unwrap();
-        writer.progress.durable_end.store(file.metadata().unwrap().len(), Ordering::Release);
-    };
-    publish(&file);
-    assert_eq!(count(&mut reader, all), 4, "a missing newline keeps the tail out");
+    assert_eq!(count(&mut reader, all), 4, "only newline-terminated rows are visible before sync");
     let (rows, _) = page(&mut reader, all, None, 10);
     let diagnostic = &rows.iter().find(|r| r.kind == Kind::Diagnostic).unwrap().key;
     assert_eq!(diagnostic.position, Position::Diagnostic(offset));
@@ -283,13 +345,26 @@ fn a_partial_tail_waits_and_a_damaged_line_has_an_address() {
     assert_eq!(record.get("offset").and_then(Value::as_u64), Some(offset));
     assert!(rows.iter().any(|r| r.kind == Kind::History), "records after damage remain readable");
     file.write_all(b"\n").unwrap();
-    publish(&file);
+    file.sync_data().unwrap();
     let ai = Filter { actor: Some(Actor::Ai), kind: Some(Kind::Done) };
     assert_eq!(count(&mut reader, all), 5);
     assert_eq!(count(&mut reader, ai), 0);
     file.write_all(b"{\"kind\":\"call\",\"order\":4,\"id\":4,\"actor\":{\"kind\":\"ai\"}}\n").unwrap();
-    publish(&file);
+    file.sync_data().unwrap();
     assert_eq!(count(&mut reader, ai), 1, "a done resolves its actor even when its call arrives later");
+    let rollback = file.metadata().unwrap().len();
+    file.write_all(b"{\"kind\":\"reload\",\"order\":6}\n").unwrap();
+    let reloads = Filter { kind: Some(Kind::Reload), actor: None };
+    assert_eq!(page(&mut reader, reloads, None, 2).0[0].key.position, Position::Order(6));
+    // Windows requires write-data access to truncate. Keep the append handle
+    // for the replacement and the sidecar lock across both operations.
+    fs::OpenOptions::new().write(true).open(dir.join(LOG)).unwrap().set_len(rollback).unwrap();
+    file.write_all(b"{\"kind\":\"reload\",\"order\":7}\n").unwrap();
+    file.sync_data().unwrap();
+    drop((file, lock));
+    let (rows, _) = page(&mut reader, reloads, None, 2);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].key.position, Position::Order(7), "a same-length replacement must retire the rolled-back row");
     drop(reader);
     fs::remove_dir_all(root).unwrap();
 }

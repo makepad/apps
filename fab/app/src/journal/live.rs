@@ -69,17 +69,48 @@ pub(super) fn settled(orders: &mut Orders, order: u64) -> Vec<(SettleNotice, usi
     notices
 }
 
-/// Use a published sync boundary or a stationary prefix left by a previous writer.
-/// A length sampled during repair can include its separator but only half its marker.
-pub(super) fn durable_end(dir: &Path, file: &File) -> io::Result<u64> {
+#[derive(Clone, Copy)]
+pub(super) struct ReadBoundary {
+    // Both consumers stop at complete lines within this byte limit.
+    pub end: u64,
+    pub settled: bool,
+    pub repairing: bool,
+}
+
+impl ReadBoundary {
+    /// A rollback can replace the bytes underneath a contended scan. If a
+    /// repair started or the log grew during that scan, finish the new prefix
+    /// before publishing any of its rows (including a provisional separator).
+    pub fn still_current(self, dir: &Path, file: &File) -> io::Result<bool> {
+        Ok(self.settled || (Repair::pending(dir)?.is_none() && file.metadata()?.len() == self.end))
+    }
+}
+
+/// Sample only; release the sidecar before scanning the log. An idle local
+/// writer's last sync says nothing about how far a peer has since written.
+pub(super) fn read_boundary(dir: &Path, file: &File, known: Option<u64>) -> io::Result<ReadBoundary> {
     loop {
-        let observed = file.metadata()?.len();
-        if let Some(progress) = writer_progress(dir) {
-            let end = progress.durable_end.load(Ordering::Acquire);
-            if end != u64::MAX { return Ok(if end <= observed { end } else { end.min(file.metadata()?.len()) }) }
+        let mut observed = file.metadata()?.len();
+        if known == Some(observed) {
+            return Ok(ReadBoundary { end: observed, settled: true, repairing: false })
         }
-        if let Some(repair) = Repair::pending(dir)? { return Ok(observed.min(repair.end)) }
-        if observed == file.metadata()?.len() { return Ok(observed) }
+        let lock = open_regular(&dir.join(LOCK));
+        let settled = match &lock {
+            Ok(Some(f)) if f.try_lock_shared().is_ok() => {
+                observed = file.metadata()?.len();
+                true
+            }
+            // A cooperating writer creates the sidecar before appending. The
+            // length sampled BEFORE this lookup is safe in a legacy journal.
+            Ok(None) => true,
+            _ => false,
+        };
+        if let Some(repair) = Repair::pending(dir)? {
+            return Ok(ReadBoundary { end: file.metadata()?.len().min(repair.end), settled: true, repairing: true })
+        }
+        // If the sample included just the separator, the pending file existed
+        // then. Its removal implies the marker grew the log beyond that sample.
+        if observed == file.metadata()?.len() { return Ok(ReadBoundary { end: observed, settled, repairing: false }) }
     }
 }
 

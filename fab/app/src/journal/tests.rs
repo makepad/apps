@@ -462,6 +462,27 @@ fn exhausted_writer_lives_report_once_and_keep_the_row_pending() {
 }
 
 #[test]
+fn rollback_truncates_a_failed_append_and_the_next_row_parses() {
+    let dir = temp();
+    let path = dir.join(LOG);
+    fs::write(&path, b"{\"kind\":\"reload\",\"changes\":[],\"order\":1}\n").unwrap();
+    let at = fs::metadata(&path).unwrap().len();
+    // The writer's failed append leaves part of a row through its append-only handle.
+    OpenOptions::new().append(true).open(&path).unwrap().write_all(b"{\"kind\":\"rel").unwrap();
+    roll_back(&path, at).expect("the rollback must shorten the log on every platform");
+    assert_eq!(fs::metadata(&path).unwrap().len(), at, "the partial row must be gone");
+    let (journal, writer) = Journal::channel(dir.clone(), Arc::default(), 1, Arc::new(|_| ()));
+    journal.send(call());
+    let mut lines = Vec::new();
+    assert!(writer.try_write(&writer.rx.recv().unwrap(), |line| lines.push(line)), "the next append must succeed");
+    assert!(lines.is_empty(), "a clean rollback leaves nothing to repair or report");
+    let rows = read_rows(&dir).unwrap();
+    assert_eq!(rows.len(), 2, "the old row and the new one, with no torn marker");
+    assert_eq!(rows[1].get("kind").and_then(Value::as_str), Some("call"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn append_failure_reports_only_path_and_kind_then_retries_the_same_record() {
     let root = temp();
     let dir = root.join("plate/journal");

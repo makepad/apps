@@ -1228,7 +1228,7 @@ pub struct PrintState {
     pub exported: Option<std::path::PathBuf>,
     /// Bumped on every change the viewport must redraw for.
     pub revision: u64,
-    pub printer: Option<Arc<fab_printer_link::Snapshot>>,
+    pub printers: Printers,
     pub camera: crate::ui::camera::PrinterCamera,
     pub camera_turns: crate::ui::camera::CameraTurns,
     /// The print colours on the printer (each one's position, its material, its warnings):
@@ -1319,6 +1319,26 @@ impl StreamedIssues {
 }
 
 impl PrintState {
+    /// The latest snapshot of the printer the plate is prepared for.
+    pub fn target_printer(&self) -> Option<&Arc<fab_printer_link::Snapshot>> {
+        self.printer_of(&self.links.picked)
+    }
+
+    /// The target snapshot, for fixtures that update its report in place.
+    pub fn target_printer_mut(&mut self) -> Option<&mut Arc<fab_printer_link::Snapshot>> {
+        self.printers.get_mut(&self.links.picked)
+    }
+
+    /// The latest snapshot of the printer Monitor shows, the target until M3.
+    pub fn shown_printer(&self) -> Option<&Arc<fab_printer_link::Snapshot>> {
+        self.target_printer()
+    }
+
+    /// The latest snapshot reported by this printer.
+    pub fn printer_of(&self, choice: &PrinterChoice) -> Option<&Arc<fab_printer_link::Snapshot>> {
+        self.printers.get(choice)
+    }
+
     /// The slice in a word and a fraction: `Slicing` with its progress, `Failed`, `Sliced` while
     /// the shown slice is current, `Waiting` when the Slice view is open and the slice is not
     /// there yet, `Off` when nothing asks for one (Sliced, Monitor, Print and Export each slice
@@ -1364,7 +1384,7 @@ impl PrintState {
     /// printability check still running.
     pub fn firm_blocker(&self) -> Option<String> {
         // A used print colour with no tray would silently print with the first material's spool.
-        if self.printer.is_some() {
+        if self.target_printer().is_some() {
             let mut open = self.colors.rows.iter().filter(|r| r.used && r.unassigned());
             if let Some(first) = open.next() {
                 let more = open.count();
@@ -1689,6 +1709,37 @@ pub enum PrinterChoice {
     Virtual(String),
 }
 
+/// The latest snapshots by printer choice, in insertion order.
+#[derive(Default)]
+pub struct Printers(Vec<(PrinterChoice, Arc<fab_printer_link::Snapshot>)>);
+
+impl Printers {
+    pub fn get(&self, choice: &PrinterChoice) -> Option<&Arc<fab_printer_link::Snapshot>> {
+        self.0.iter().find(|(id, _)| id == choice).map(|(_, snapshot)| snapshot)
+    }
+
+    pub fn get_mut(&mut self, choice: &PrinterChoice) -> Option<&mut Arc<fab_printer_link::Snapshot>> {
+        self.0.iter_mut().find(|(id, _)| id == choice).map(|(_, snapshot)| snapshot)
+    }
+
+    pub fn set(&mut self, choice: &PrinterChoice, snapshot: Arc<fab_printer_link::Snapshot>) {
+        if let Some(previous) = self.get_mut(choice) {
+            *previous = snapshot;
+        } else {
+            self.0.push((choice.clone(), snapshot));
+        }
+    }
+
+    pub fn remove(&mut self, choice: &PrinterChoice) -> Option<Arc<fab_printer_link::Snapshot>> {
+        let index = self.0.iter().position(|(id, _)| id == choice)?;
+        Some(self.0.remove(index).1)
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
 impl PrinterChoice {
     /// The destination saved in the printer picker and in a committed job.
     pub fn id(&self) -> Option<String> {
@@ -1709,7 +1760,7 @@ pub enum ControlDestination {
 
 impl ControlDestination {
     pub fn filament(state: &PrintState) -> Option<Self> {
-        let report = state.printer.as_ref()?;
+        let report = state.shown_printer()?;
         (state.links.picked != PrinterChoice::None).then(|| Self::Filament {
             choice: state.links.picked.clone(), virtual_printer: report.virtual_printer,
         })
@@ -1722,7 +1773,7 @@ impl ControlDestination {
     pub fn matches(&self, state: &PrintState) -> bool {
         match self {
             Self::Filament { choice, virtual_printer } => choice != &PrinterChoice::None && choice == &state.links.picked
-                && state.printer.as_ref().is_some_and(|s| s.virtual_printer == *virtual_printer),
+                && state.shown_printer().is_some_and(|s| s.virtual_printer == *virtual_printer),
             Self::ResinJob { printer, stack, started } => state.resin_job.as_ref().is_some_and(|j|
                 !j.ended() && &j.printer == printer && &j.stack == stack && &j.started == started),
         }

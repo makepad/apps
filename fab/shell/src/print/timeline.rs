@@ -643,7 +643,7 @@ fn material_row(mode: fab_plate::ColourMode, p: &PrintState, tool: usize, color:
         if !kind.is_empty() && kind != "?" {
             what.push(kind);
         }
-        if let Some([r, g, b, _]) = row.spool().filter(|_| p.printer.is_some()) {
+        if let Some([r, g, b, _]) = row.spool().filter(|_| p.target_printer().is_some()) {
             what.push(format!("{} spool", colour_word([r, g, b])));
         } else {
             what.push("spool colour not reported".into());

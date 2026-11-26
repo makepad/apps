@@ -516,8 +516,9 @@ impl PrinterCamera {
 impl FabPrinterCamera {
     fn draw_virtual(&mut self, cx: &mut Cx2d, rect: Rect, state: &mut AppState) -> &'static str {
         let print = &mut state.print;
+        let snapshot = print.shown_printer().cloned();
+        let report = snapshot.as_deref();
         let view = print.camera.virtual_view.get_or_insert_with(|| VirtualView::new(cx, self.draw_bg.color));
-        let report = print.printer.as_deref();
         let send = report.map_or(0, |p| p.job_sends);
         // A whole new print may have run while both hosts were hidden.
         if view.send != send {
@@ -607,7 +608,7 @@ impl Widget for FabPrinterCamera {
                     live.feed.status.lock().unwrap_or_else(|e| e.into_inner()).clone()
                 } else { String::new() }
             }
-            _ => match state.and_then(|s| s.print.printer.as_deref()) {
+            _ => match state.and_then(|s| s.print.shown_printer()) {
                 None => "No printer is linked. Pick a virtual printer in the Printer panel, or add yours in ~/.makepad/fab/printers.".into(),
                 Some(p) if p.status != ConnectionStatus::Connected => p.status.label().into(),
                 Some(_) => "This printer offers no live view (check the camera setting on the printer).".into(),
@@ -766,7 +767,7 @@ mod tests {
             let mut snapshot = Snapshot { name: display.into(), status: ConnectionStatus::Connected, virtual_printer, ..Default::default() };
             Arc::make_mut(&mut snapshot.state).camera = true;
             state.print.camera.update_source(&state.print.links.picked, held_real, Some(&snapshot));
-            state.print.printer = Some(Arc::new(snapshot));
+            state.print.printers.set(&state.print.links.picked, Arc::new(snapshot));
         };
         report(&mut state, false, true, config);
         assert_eq!(draw(&mut cx, &mut state), [false; 2]);
@@ -887,7 +888,7 @@ mod tests {
         draw(&mut cx, &mut state);
         assert_eq!(count(&state), 6, "PiP alone records the newest time");
         state.print.follow.job = None;
-        Arc::make_mut(&mut Arc::make_mut(state.print.printer.as_mut().unwrap()).state).gcode_state = Some("FINISH".into());
+        Arc::make_mut(&mut Arc::make_mut(state.print.target_printer_mut().unwrap()).state).gcode_state = Some("FINISH".into());
         draw(&mut cx, &mut state);
         let view = state.print.camera.virtual_view.as_ref().unwrap();
         assert_eq!(view.moment.as_ref().unwrap().1.time, preview.total, "a finish takes the clock to the end");
@@ -899,7 +900,7 @@ mod tests {
             preview.bounds[1][2] as f64, w as f64 / h as f64), "the first recording frames the job's full extrusion height");
         draw(&mut cx, &mut state);
         assert_eq!(count(&state), 7, "the final picture stays cached");
-        Arc::make_mut(state.print.printer.as_mut().unwrap()).job_sends += 1;
+        Arc::make_mut(state.print.target_printer_mut().unwrap()).job_sends += 1;
         draw(&mut cx, &mut state);
         assert_eq!(status(&cx)[1], NO_JOB, "a newer send with no matched preview cannot inherit the previous print's picture");
         assert_eq!(fab_printer_link::entry_counts().camera_open, before, "virtual draws never open the camera feed");

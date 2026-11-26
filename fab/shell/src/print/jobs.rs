@@ -545,7 +545,7 @@ mod tests {
             p.links.picked = choice.clone();
             let state = PrinterState { gcode_state: Some(gcode.into()), job_name: name.map(str::to_string), total_layers: layers, ..Default::default() };
             let job = tracker.map(|stage| JobStatus { name: "cube".into(), file: String::new(), stage });
-            p.printer = Some(Arc::new(Snapshot { state: Arc::new(state), model: model.into(), job, job_sends: 1, virtual_printer: matches!(choice, PrinterChoice::Virtual(_)), ..Default::default() }));
+            p.printers.set(choice, Arc::new(Snapshot { state: Arc::new(state), model: model.into(), job, job_sends: 1, virtual_printer: matches!(choice, PrinterChoice::Virtual(_)), ..Default::default() }));
             follow::printer_changed(p, 10.0);
         };
         let report = |p: &mut PrintState, choice: &PrinterChoice, gcode: &str, tracker| publish(p, choice, gcode, "H2D", Some("cube"), Some(4), tracker);

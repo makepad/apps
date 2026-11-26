@@ -450,7 +450,7 @@ fn confirm_question(p: &PrintState, printer: &str, empty_plate: bool) -> (String
         SliceStatus::Running { progress, stage } => (format!("Preparing the print for {printer}: {stage}…"), Some(*progress)),
         SliceStatus::Failed(e) => (format!("The slice failed, so there is nothing to print: {}. Print tries again.", e.lines().next().unwrap_or("internal slicer error")), None),
         _ if p.can_send() && p.printer_busy() => (format!("{printer} is busy. Queue the sliced plate? It waits in Monitor and starts only when you press Start there."), None),
-        _ if p.can_send() && p.printer.as_ref().is_some_and(|s| s.virtual_printer) => (format!("Start a Virtual print of the sliced plate on {printer}?"), None),
+        _ if p.can_send() && p.target_printer().is_some_and(|s| s.virtual_printer) => (format!("Start a Virtual print of the sliced plate on {printer}?"), None),
         _ if p.can_send() => (format!("Print the sliced plate on {printer}? It uploads to the printer's USB drive and starts at once."), None),
         _ => (format!("Preparing the print for {printer}: the slice is about to start…"), None),
     }
@@ -672,15 +672,15 @@ impl FabPrinterPanel {
     /// Set the link label and layout controls from the last pick or layout edit.
     fn sync_links(&mut self, cx: &mut Cx, p: &PrintState) {
         let links = &p.links;
-        let label = if links.title.is_empty() { p.printer.as_ref().map(|p| p.name.as_str()) } else { Some(links.title.as_str()) };
+        let label = if links.title.is_empty() { p.target_printer().map(|p| p.name.as_str()) } else { Some(links.title.as_str()) };
         self.view.label(cx, ids!(body.link.picker.label)).set_text(cx, label.unwrap_or("No printer"));
         self.mode_printer = match &links.picked {
-            PrinterChoice::Real(config) if p.resin.is_none() && (p.printer.is_some() || links.disconnected) => Some(config.clone()),
+            PrinterChoice::Real(config) if p.resin.is_none() && (p.target_printer().is_some() || links.disconnected) => Some(config.clone()),
             _ => None,
         };
         let modes = self.view.view(cx, ids!(body.link.modes));
         modes.set_visible(cx, self.mode_printer.is_some());
-        let disconnected = p.printer.as_ref().map_or(links.disconnected, |s| s.virtual_printer);
+        let disconnected = p.target_printer().map_or(links.disconnected, |s| s.virtual_printer);
         for (id, active) in [(ids!(connected), !disconnected), (ids!(disconnected), disconnected)] {
             let button = modes.radio_button(cx, id);
             if button.active(cx) != active { button.set_active(cx, active, Animate::No); }
@@ -717,7 +717,7 @@ impl FabPrinterPanel {
             let items = if *tag == live_id!(printer_link) {
                 let mut items: Vec<_> = links.choices.iter().map(|(choice, title)| {
                     MenuItem::new(choice_id(choice), title)
-                        .checked(*choice == links.picked && (*choice != PrinterChoice::None || p.printer.is_none()))
+                        .checked(*choice == links.picked && (*choice != PrinterChoice::None || p.target_printer().is_none()))
                 }).collect();
                 if !links.twin_presets.is_empty() {
                     let twins = links.twin_presets.iter().map(|preset| MenuItem::new(twin_id(preset), preset)).collect();
@@ -778,14 +778,14 @@ impl FabPrinterPanel {
         }
         v.view(cx, ids!(body.orient)).set_visible(cx, false);
         let none = v.view(cx, ids!(body.none));
-        none.set_visible(cx, p.printer.is_none());
+        none.set_visible(cx, p.shown_printer().is_none());
         none.label(cx, ids!(title)).set_text(cx, NO_PRINTER.0);
         none.label(cx, ids!(text)).set_text(cx, NO_PRINTER.1);
         for path in [ids!(body.card), ids!(body.trays_card)] {
-            v.view(cx, path).set_visible(cx, p.printer.is_some());
+            v.view(cx, path).set_visible(cx, p.shown_printer().is_some());
         }
         v.view(cx, ids!(body.map_card)).set_visible(cx, true);
-        let Some(printer) = &p.printer else {
+        let Some(printer) = p.shown_printer() else {
             v.view(cx, ids!(body.job)).set_visible(cx, false);
             v.view(cx, ids!(body.confirm)).set_visible(cx, false);
             v.view(cx, ids!(body.stats_card)).set_visible(cx, false);

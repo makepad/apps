@@ -171,7 +171,7 @@ impl Widget for FabTrayGrid {
         use crate::ui::popover::{menu_picked, open_menu, MenuPlace};
         let Some(state) = scope.data.get::<AppState>() else { return };
         let p = &state.print;
-        if !p.printer.as_ref().is_some_and(|p| p.virtual_printer) { return; }
+        if !p.target_printer().is_some_and(|p| p.virtual_printer) { return; }
         let menu = LiveId::from_str(&format!("fab_grid_tray:{:?}", self.uid));
         if let Event::Actions(actions) = event {
             if let Some(edit) = menu_picked(actions, menu).and_then(colours::tray_edit_pick) {
@@ -190,7 +190,7 @@ impl Widget for FabTrayGrid {
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         self.items.clear();
-        let Some(printer) = scope.data.get::<AppState>().and_then(|s| s.print.printer.clone()) else {
+        let Some(printer) = scope.data.get::<AppState>().and_then(|s| s.print.target_printer().cloned()) else {
             cx.walk_turtle(Walk { height: Size::Fixed(0.0), ..walk });
             return DrawStep::done();
         };

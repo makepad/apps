@@ -290,11 +290,11 @@ fn source_type(doc: &ScoreDoc, node: &str) -> Option<String> {
 
 /// What the instrument switch offers beyond the built-ins: the instruments
 /// of the person's saved scores (each once). Off the UI thread.
-fn library_instruments(control: &PrepareControl) -> Result<makepad_score_live::instruments::Available, LoadError> {
+async fn library_instruments(control: &PrepareControl) -> Result<makepad_score_live::instruments::Available, LoadError> {
     use makepad_score_live::instruments::{self, Available};
     let mut available = Available::default();
     let mut seen = std::collections::HashSet::new();
-    for (title, path) in crate::library::saved_scores(control)? {
+    for (title, path) in crate::library::saved_scores(control).await? {
         if control.is_cancelled() { return Err(LoadError::Cancelled); }
         let Ok(source) = std::fs::read_to_string(&path) else { continue };
         for choice in instruments::instruments_of(&source, &title) {
@@ -319,7 +319,7 @@ impl Desk {
         // thread, for the instrument switch.
         if !self.panel.library_read {
             self.panel.library_read = true;
-            match RequestJob::submit(cx, PrepareControl::default(), |control| async move { library_instruments(&control) }) {
+            match RequestJob::submit(cx, PrepareControl::default(), |control| async move { library_instruments(&control).await }) {
                 Ok(job) => self.panel.library_job = Some(job),
                 Err(error) => log!("library instruments: {error}"),
             }

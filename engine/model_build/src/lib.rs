@@ -247,19 +247,23 @@ fn auto_lod_ops(doc: &makepad_model::Document) -> Vec<Operation> {
     if doc.skeleton().is_some() { return Vec::new(); }
     let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
     let mut parts = Vec::new();
-    for (name, mesh) in doc.objects() {
+    for (name, geometry) in doc.geometries() {
         let world = match doc.scene().world_matrix(name) {
             Ok(world) => world,
             Err(error) => { log!("automatic LOD part '{}': {}", name, error); continue; }
         };
         let (mut part_lo, mut part_hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-        for v in mesh.vertices() {
-            let position = transform_point(world, v.position);
+        let mut include = |p| {
+            let position = transform_point(world, p);
             for d in 0..3 { part_lo[d] = part_lo[d].min(position[d]); part_hi[d] = part_hi[d].max(position[d]); }
+        };
+        match geometry {
+            makepad_model::ObjectGeometry::Editable(m) => m.vertices().iter().for_each(|v| include(v.position)),
+            makepad_model::ObjectGeometry::Baked(m) => m.positions.iter().for_each(|p| include(p.map(f64::from))),
         }
         if part_lo.iter().chain(&part_hi).any(|v| !v.is_finite()) { continue; }
         for d in 0..3 { lo[d] = lo[d].min(part_lo[d]); hi[d] = hi[d].max(part_hi[d]); }
-        if name.starts_with("__") { continue; }
+        if matches!(geometry, makepad_model::ObjectGeometry::Baked(_)) || name.starts_with("__") { continue; }
         let hide = match doc.scene().lods.get(name).map(Vec::as_slice) {
             Some([level]) if level.target_faces == 0 => Some(level),
             Some(_) => continue,
@@ -311,16 +315,21 @@ fn next_material(doc: &makepad_model::Document) -> u32 {
 /// radius in the XY plane, uvs = corner x radius (libs/render impostor.rs;
 /// the shader turns the quad toward the camera and picks the frames).
 fn impostor_ops(b: &makepad_render::impostor::ImpostorBake, distance: f64, material: u32, limits: &makepad_model::Limits) -> Result<Vec<Operation>, String> {
-    use makepad_model::{mesh::Polygon, Material, RgbaImage, SurfaceAlpha, SurfaceChannel, SurfaceLayer, SurfaceMaterial, SurfaceOperation};
+    use makepad_model::{BakedMesh, Material, RgbaImage, SurfaceAlpha, SurfaceChannel, SurfaceLayer, SurfaceMaterial, SurfaceOperation};
     let image = |px: &[u8]| { let side = ((px.len() / 4) as f64).sqrt() as u32; RgbaImage { width: side, height: side, pixels: px.to_vec() } };
-    let [cx, cy, cz] = b.center.map(|v| v as f64);
-    let r = b.radius as f64;
+    let [cx, cy, cz] = b.center;
+    let r = b.radius;
     let crown = if b.crown { 1.0 } else { 0.0 };
     let shading = makepad_gltf::GlbShading { wind: 0.0, clearcoat: 0.0, flake: 0.0, impostor: distance, rim: 0.0, crown, plate: 0.0, lamp: None, ..Default::default() };
     let surface = SurfaceMaterial { base_color: [1.0; 4], metallic: 0.0, roughness: 0.9, alpha: SurfaceAlpha::Mask, alpha_cutoff: 0.5, double_sided: true, shading: Some(shading), ..SurfaceMaterial::default() };
     let layer = |channel: SurfaceChannel, name: &str, px: &[u8]| Operation::Surface(SurfaceOperation::Layer { material, channel, layer: SurfaceLayer::new(name, image(px)) });
     let mips = |channel: SurfaceChannel, name: &str| Operation::Surface(SurfaceOperation::Mips { material, channel, layer: name.into() });
-    let quad = Polygon { vertices: vec![0, 1, 2, 3], uvs: vec![[-r, -r], [r, -r], [r, r], [-r, r]], material };
+    let quad = Operation::Baked { object: "impostor-quad".into(), mesh: Arc::new(BakedMesh {
+        positions: vec![[cx-r, cy+r, cz], [cx-r, cy-r, cz], [cx+r, cy-r, cz], [cx+r, cy+r, cz]],
+        normals: vec![[0., 0., 1.]; 4], uvs: Some(vec![[-r,r], [-r,-r], [r,-r], [r,r]]),
+        indices: vec![0, 1, 2, 2, 3, 0], runs: vec![(material, 0..6)],
+    }) };
+    quad.check(limits).map_err(|e| e.to_string())?;
     Ok(vec![
         Operation::SetMaterial { material, value: Material { color: [1.0; 3], base_color_png: Vec::new() } },
         Operation::Surface(SurfaceOperation::Material { material, value: surface }),
@@ -331,7 +340,7 @@ fn impostor_ops(b: &makepad_render::impostor::ImpostorBake, distance: f64, mater
         // No authored mips: the loader's Data16 mips average the 16-bit
         // depth whole and the occlusion byte (material_surface.rs).
         layer(SurfaceChannel::Occlusion, "impostor-depth", &b.depth),
-        Operation::polygon_mesh("impostor-quad", &[[cx - r, cy - r, cz], [cx + r, cy - r, cz], [cx + r, cy + r, cz], [cx - r, cy + r, cz]], &[quad], limits).map_err(|e| e.to_string())?,
+        quad,
     ])
 }
 
@@ -1556,7 +1565,13 @@ mod auto_lod_tests {
             assert_eq!(picks, [level; 2], "{what}: each copy draws the same level");
         }
         // Variant k is the level drawn from distances[k] (level k + 1).
-        let far = StaticModel::parse_glb(&plan.variant_glb(last - 1, 64 << 20).unwrap()).unwrap();
+        let far_glb = plan.variant_glb(last - 1, 64 << 20).unwrap();
+        let loaded = makepad_gltf::load_gltf_from_bytes(&far_glb, None).unwrap();
+        let stand_in = loaded.document.meshes_slice().iter().position(|m| m.name.as_deref() == Some("impostor-quad")).unwrap();
+        let quad = makepad_gltf::decode_mesh_primitive(&loaded, stand_in, 0).unwrap();
+        let r = bake.radius;
+        assert_eq!(quad.texcoords0.unwrap(), [[-r,r], [-r,-r], [r,-r], [r,r]], "far TEXCOORD_0 keeps signed sphere radius");
+        let far = StaticModel::parse_glb(&far_glb).unwrap();
         assert!(far.draw_layers.iter().any(|l| l.pbr.surface.as_ref().is_some_and(|s| s.impostor > 0.0)), "the far level draws the stand-in");
     }
 
@@ -1593,5 +1608,30 @@ mod auto_lod_tests {
         let resumed = super::LastCompile::new(restored.clone(), plan.lods).compile(&mut CompileCache::default(), &|| false).unwrap().glb;
         assert!(String::from_utf8_lossy(&fresh).contains("MSFT_lod"), "the fixture gets automatic levels");
         assert!(fresh == resumed, "a resumed build makes the fresh build's product, byte for byte ({} vs {} B)", fresh.len(), resumed.len());
+        let bake = makepad_render::impostor::ImpostorBake {
+            albedo: [60, 120, 40, 255].repeat(4), normal: vec![128, 128, 255, 255], depth: vec![128, 0, 128, 255],
+            size: 2, center: [0.; 3], radius: 3., crown: false,
+        };
+        let mut quad = super::impostor_ops(&bake, 100., 0, &Limits::default()).unwrap().pop().unwrap();
+        let key = |op| {
+            let (_, captured) = super::verbs::capture_programs(|| super::verbs::request_builtin_model("stand-in", "prop", vec![ProgramOp::Op(op)]));
+            super::cache::product_key(&captured[0].hash)
+        };
+        let original = key(quad.clone());
+        let Operation::Baked { mesh, .. } = &mut quad else { panic!("stand-in geometry") };
+        let x = &mut std::sync::Arc::make_mut(mesh).positions[0][0];
+        *x = f32::from_bits(x.to_bits() ^ 1);
+        assert_ne!(key(quad), original, "one position byte changes the store product key");
+        let with_quad = |mut doc: Document, cache: &mut CompileCache| {
+            let ops = super::impostor_ops(&bake, 100., super::next_material(&doc), doc.limits()).unwrap();
+            doc.apply(makepad_model::Transaction { expected: doc.head(), request_id: "stand-in".into(), operations: ops }, None).unwrap();
+            assert!(doc.geometries().any(|(n, g)| n == "impostor-quad" && matches!(g, makepad_model::ObjectGeometry::Baked(_))));
+            let lods = super::auto_lod_ops(&doc);
+            assert!(matches!(&lods[..], [Operation::Scene(makepad_model::SceneOperation::Lods { object, levels })]
+                if object == "tyre" && levels[0].distance > 45.), "the stand-in affects distances but only the tyre gets levels");
+            super::LastCompile::new(doc, lods).compile(cache, &|| false).unwrap().glb
+        };
+        let fresh = with_quad(built.document, &mut cache);
+        assert_eq!(fresh, with_quad(restored, &mut CompileCache::default()), "the resumed stand-in and its material match the fresh one");
     }
 }

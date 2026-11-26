@@ -234,15 +234,21 @@ struct Archive {
 
 impl Archive {
     fn read(dir: &Path, upto: Option<u64>) -> io::Result<Self> {
-        let file = open_regular(&dir.join(LOG))?.ok_or(io::ErrorKind::NotFound)?;
-        let durable = live::durable_end(dir, &file)?;
-        Self::read_prefix(file, durable, upto)
+        let mut file = open_regular(&dir.join(LOG))?.ok_or(io::ErrorKind::NotFound)?;
+        loop {
+            let boundary = live::read_boundary(dir, &file, None)?;
+            // Under the shared sample no cooperating writer is mid-row, so an unterminated
+            // tail is a dead writer's tear. Only a contended sample may hold a row in flight.
+            let archive = Self::read_prefix(&file, boundary.end, upto, boundary.settled || boundary.repairing)?;
+            if boundary.still_current(dir, &file)? { return Ok(archive) }
+            file.rewind()?;
+        }
     }
 
-    fn read_prefix(file: File, durable: u64, upto: Option<u64>) -> io::Result<Self> {
+    fn read_prefix(file: impl Read, end: u64, upto: Option<u64>, torn_is_damage: bool) -> io::Result<Self> {
         let mut positions = Positions::default();
         let mut rows = BTreeMap::new();
-        let tail = scan(file.take(durable), reader::parse, |offset, row| {
+        let tail = scan(file.take(end), reader::parse, |offset, row| {
             let Some((order, kind, row)) = row.and_then(|r| Some((r.get("order")?.as_u64()?,
                 Kind::from_name(r.get("kind")?.as_str()?), r))) else {
                 positions.damaged(offset);
@@ -251,7 +257,7 @@ impl Archive {
             positions.record(order, offset, kind, (kind == Kind::Lost).then_some(&row));
             if upto.is_none_or(|end| order <= end) { rows.insert(order, row); }
         })?;
-        if let Some((at, _)) = tail { positions.damaged(at); }
+        if let Some((at, _)) = tail.filter(|_| torn_is_damage) { positions.damaged(at); }
         Ok(Self { positions, rows })
     }
 
@@ -388,7 +394,7 @@ pub(super) struct Snapshot {
 /// the selected life. The scan and verified walk run after releasing the lock.
 pub(super) fn snapshot(dir: &Path, through: u64, end: u64, base: u64) -> io::Result<Snapshot> {
     let Some(file) = open_regular(&dir.join(LOG))? else { return Ok(Snapshot { rows: 0, checkpoint: None }) };
-    let archive = Archive::read_prefix(file, end, Some(through))?;
+    let archive = Archive::read_prefix(file, end, Some(through), true)?;
     let walk = archive.positions.through(Some(through));
     let rows = archive.positions.records.range(walk.start..=through).count();
     // Rollover seals the previous segment. Even an outstanding final local

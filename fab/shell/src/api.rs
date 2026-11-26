@@ -1448,6 +1448,8 @@ pub struct UiState {
     /// The open document's name and a short line about it (parts, build).
     pub document_name: String,
     pub document_info: String,
+    /// The plate is also open in another Fab window (the caption's icon).
+    pub also_open: bool,
     /// The nozzle-zone overlay on the plate (each nozzle's reach, keep-outs,
     /// ceilings): off by default, on while its chip is toggled.
     pub show_zones: bool,
@@ -1632,6 +1634,7 @@ impl Default for UiState {
             page: None,
             document_name: String::new(),
             document_info: String::new(),
+            also_open: false,
             show_zones: false,
             camera_pip: false,
             gizmo: GizmoMode::Off,

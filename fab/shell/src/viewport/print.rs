@@ -2344,7 +2344,7 @@ pub fn draw_print_placed(
 ) -> u32 {
     let eyes = cx.cx.xr_pass_eyes().map(|(eyes, eye_px)| (eyes.map(|(view, projection)| BeadView::placed(&view, &projection, place)), FarSight::of(&eyes, eye_px, place)));
     let eyes = eyes.as_ref().map(|(views, sight)| (views.as_slice(), *sight));
-    draw_print_forward(cx, frame, palette, place, light, paths, head, eyes, true)
+    draw_print_forward(cx, frame, palette, place, light, paths, head, eyes, true, &[])
 }
 
 /// One display-mapped eye on a BGRA8 target. The caller sets the pass to this view and
@@ -2363,7 +2363,10 @@ pub fn draw_print_eye(
     let views = [BeadView::new(&fab_view, projection)];
     let sight = FarSight::new(&fab_view, projection, pixels);
     let light = TileLight { display: true, ..*light };
-    draw_print_forward(cx, frame, palette, PrintPlacement::IDENTITY, &light, paths, head, Some((&views, sight)), false)
+    // Buried interior is visible only through gaps. The camera repaints often, so its far tier
+    // draws just the surface.
+    let omit_far = &[BeadStream::Core, BeadStream::Lining];
+    draw_print_forward(cx, frame, palette, PrintPlacement::IDENTITY, &light, paths, head, Some((&views, sight)), false, omit_far)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2377,9 +2380,16 @@ fn draw_print_forward(
     head: &mut DrawFabHead,
     eyes: Option<(&[BeadView], FarSight)>,
     headset: bool,
+    omit_far: &[BeadStream],
 ) -> u32 {
     let tex = palette.textures(cx.cx, frame);
-    let ranges = eyes.map(|(views, sight)| tiers.ranges(frame, views, sight, headset));
+    let ranges = eyes.map(|(views, sight)| {
+        let [near, mut far] = tiers.ranges(frame, views, sight, headset);
+        for &stream in omit_far {
+            far[stream as usize].clear();
+        }
+        [near, far]
+    });
     let mut calls = draw_beads(cx, frame, &tex, true, place, light, ranges.as_ref().map(|r| &r[0]), &mut path.draw_vars);
     if let Some(far_ranges) = ranges.as_ref().map(|r| &r[1]).filter(|r| r.iter().any(|s| !s.is_empty())) {
         calls += draw_beads(cx, frame, &tex, true, place, light, Some(far_ranges), &mut far.draw_vars);

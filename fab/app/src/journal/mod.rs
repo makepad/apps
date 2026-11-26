@@ -3,8 +3,7 @@
 use makepad_core_util::sha256::sha256_hex;
 use makepad_strict_json::{obj, s, Value};
 use std::{
-    cell::Cell,
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -12,7 +11,9 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+mod loss;
 mod live;
+pub(crate) use live::recover_loss_notes;
 pub(crate) use live::{arguments, Binding, Call, Electronics, Plate, Quit, Work};
 pub use live::writer_progress;
 #[cfg(test)]
@@ -179,7 +180,18 @@ pub(crate) struct Journal {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Health { Ok, Failing(io::ErrorKind) }
 
+#[derive(Default)]
+struct Orders {
+    outstanding: BTreeSet<u64>,
+    // The maximum file order from restart, added to each session-local reservation.
+    prefix: Option<u64>,
+    cut_without_prefix: bool,
+}
+
 pub struct Progress {
+    // No I/O under this lock. Reservations, durable acknowledgements and the
+    // forced-quit cut share one ordering, even when records arrive out of order.
+    orders: Mutex<Orders>,
     pending: AtomicU64,
     write_error: AtomicBool,
     health: Mutex<Health>,
@@ -197,9 +209,8 @@ impl Progress {
 
 struct Writer {
     progress: Arc<Progress>,
-    /// The order at creation is the ordinal in this writer's suffix. On surviving a
-    /// restart, the old prefix length in order numbers is added to records and links alike.
-    prefix: Cell<Option<u64>>,
+    // The configured settings root for fallback loss notes on a store-backed writer.
+    settings: Option<PathBuf>,
     dir: PathBuf,
     rx: Receiver<Ordered>,
     backlog: Arc<Mutex<Backlog>>,
@@ -305,13 +316,16 @@ impl Journal {
     fn channel(dir: PathBuf, counter: Arc<AtomicU64>, capacity: usize, count: Count) -> (Self, Writer) {
         let (tx, rx) = mpsc::sync_channel(capacity);
         let backlog = Arc::new(Mutex::new(Backlog { records: VecDeque::new(), reported: false }));
-        let progress = Arc::new(Progress { pending: 0.into(), write_error: false.into(), health: Mutex::new(Health::Ok), durable_end: u64::MAX.into() });
-        (Self { counter, progress: progress.clone(), sender: Arc::new(Sender { tx, backlog: backlog.clone(), count }) }, Writer { dir, rx, backlog, progress, prefix: Cell::new(None) })
+        let progress = Arc::new(Progress { orders: Mutex::default(), pending: 0.into(), write_error: false.into(), health: Mutex::new(Health::Ok), durable_end: u64::MAX.into() });
+        (Self { counter, progress: progress.clone(), sender: Arc::new(Sender { tx, backlog: backlog.clone(), count }) }, Writer { dir, rx, backlog, progress, settings: None })
     }
 
     fn reserve(&self) -> u64 {
-        self.progress.pending.fetch_add(1, Ordering::AcqRel);
-        self.counter.fetch_add(1, Ordering::Relaxed) + 1
+        let mut orders = self.progress.orders.lock().unwrap();
+        let order = self.counter.fetch_add(1, Ordering::Relaxed) + 1;
+        orders.outstanding.insert(order);
+        self.progress.pending.fetch_add(1, Ordering::Release);
+        order
     }
 
     fn send(&self, record: Record) -> u64 {
@@ -322,8 +336,8 @@ impl Journal {
 }
 
 impl Writer {
-    fn try_write(&self, row: &Ordered, log: impl FnOnce(String)) -> bool {
-        if let Err(e) = self.append(row) {
+    fn try_write(&self, row: &Ordered, mut log: impl FnMut(String)) -> bool {
+        if let Err(e) = self.append(row, &mut log) {
             let kind = e.kind();
             *self.progress.health.lock().unwrap() = Health::Failing(kind);
             if !self.progress.write_error.swap(true, Ordering::AcqRel) {
@@ -331,15 +345,17 @@ impl Writer {
             }
             return false
         }
+        let mut orders = self.progress.orders.lock().unwrap();
         if self.progress.write_error() {
             *self.progress.health.lock().unwrap() = Health::Ok;
             self.progress.write_error.store(false, Ordering::Release);
         }
-        self.progress.pending.fetch_sub(1, Ordering::AcqRel);
+        orders.outstanding.remove(&row.order);
+        self.progress.pending.fetch_sub(1, Ordering::Release);
         true
     }
 
-    fn restart(&self) -> io::Result<u64> {
+    fn restart(&self, recovery: &mut loss::Recovery) -> io::Result<u64> {
         if let Some(repair) = Repair::pending(&self.dir)? { repair.finish(self)?; }
         let file = match File::open(self.dir.join(LOG)) {
             Ok(file) => file,
@@ -349,7 +365,8 @@ impl Writer {
         let mut highest = 0;
         let mut after = None;
         let tail = scan(file, reader::header, |_, row| {
-            if let Some(order) = row.and_then(|r| r.get("order").and_then(Value::as_u64)) {
+            if let Some((order, row)) = row.and_then(|r| Some((r.get("order")?.as_u64()?, r))) {
+                recovery.observe(order, &row);
                 highest = highest.max(order);
                 after = Some(order);
             }
@@ -366,11 +383,37 @@ impl Writer {
         Ok(highest)
     }
 
-    fn append(&self, row: &Ordered) -> io::Result<()> {
-        let prefix = match self.prefix.get() {
-            Some(prefix) => prefix,
-            None => { let prefix = self.restart()?; self.prefix.set(Some(prefix)); prefix }
-        };
+    fn prepare(&self, log: &mut impl FnMut(String)) -> io::Result<u64> {
+        {
+            let orders = self.progress.orders.lock().unwrap();
+            if let Some(prefix) = orders.prefix { return Ok(prefix) }
+            if orders.cut_without_prefix { return Err(io::ErrorKind::Interrupted.into()) }
+        }
+        let recovery = loss::Recovery::load(&self.dir, self.settings.as_deref(), log);
+        self.set_prefix(recovery, log)
+    }
+
+    // Discovery alone must not start a regular append or a torn-line repair
+    // when all of its notes were skipped (e.g. an unsafe destination).
+    fn recover_notes(&self, log: &mut impl FnMut(String)) -> io::Result<()> {
+        let recovery = loss::Recovery::load(&self.dir, self.settings.as_deref(), log);
+        if !recovery.is_empty() { self.set_prefix(recovery, log)?; }
+        Ok(())
+    }
+
+    fn set_prefix(&self, mut recovery: loss::Recovery, log: &mut impl FnMut(String)) -> io::Result<u64> {
+        // The forced quit may have published this writer's own note during the scan.
+        if self.progress.orders.lock().unwrap().cut_without_prefix { return Err(io::ErrorKind::Interrupted.into()) }
+        let highest = self.restart(&mut recovery).inspect_err(|_| recovery.warn_all(log))?;
+        let prefix = recovery.finish(self, highest, log);
+        let mut orders = self.progress.orders.lock().unwrap();
+        if orders.cut_without_prefix { return Err(io::ErrorKind::Interrupted.into()) }
+        orders.prefix = Some(prefix);
+        Ok(prefix)
+    }
+
+    fn append(&self, row: &Ordered, log: &mut impl FnMut(String)) -> io::Result<()> {
+        let prefix = self.prepare(log)?;
         fs::create_dir_all(self.dir.join("blobs"))?;
         let mut bytes = row.json(&self.dir, prefix)?.to_json().into_bytes();
         bytes.push(b'\n');

@@ -328,6 +328,40 @@ struct CameraKey {
     size: [usize; 2],
 }
 
+/// One recording per drawing. Only waiters seen in the preceding drawing have priority,
+/// so a hidden or removed camera cannot hold the slot indefinitely.
+#[derive(Default)]
+pub struct CameraTurns {
+    drawing: u64,
+    taken: bool,
+    next_ticket: u64,
+    previous_oldest: Option<u64>,
+    oldest_refused: Option<u64>,
+}
+
+impl CameraTurns {
+    fn take(&mut self, drawing: u64, ticket: &mut Option<u64>) -> bool {
+        if self.drawing != drawing {
+            self.drawing = drawing;
+            self.taken = false;
+            self.previous_oldest = self.oldest_refused.take();
+        }
+        let id = *ticket.get_or_insert_with(|| {
+            let id = self.next_ticket;
+            self.next_ticket += 1;
+            id
+        });
+        if !self.taken && self.previous_oldest.is_none_or(|oldest| id <= oldest) {
+            self.taken = true;
+            *ticket = None;
+            true
+        } else {
+            self.oldest_refused = Some(self.oldest_refused.map_or(id, |oldest| oldest.min(id)));
+            false
+        }
+    }
+}
+
 pub struct VirtualView {
     pass: DrawPass,
     list: DrawList2d,
@@ -336,7 +370,8 @@ pub struct VirtualView {
     palette: PrintPalette,
     tiers: FarTiers,
     key: Option<CameraKey>,
-    moment: Option<CameraMoment>,
+    moment: Option<(Arc<PrintPreview>, CameraMoment)>,
+    ticket: Option<u64>,
     send: u64,
     recordings: u64,
     status: Arc<&'static str>,
@@ -354,7 +389,7 @@ impl VirtualView {
         pass.set_color_texture(cx, &colour, DrawPassClearColor::ClearWith(background));
         pass.set_depth_texture(cx, &depth, DrawPassClearDepth::ClearWith(1.0));
         Self { pass, list: DrawList2d::new(cx), colour, frame: None, palette: PrintPalette::default(),
-            tiers: FarTiers::default(), key: None, moment: None, send: 0, recordings: 0, status: Arc::new(NO_JOB) }
+            tiers: FarTiers::default(), key: None, moment: None, ticket: None, send: 0, recordings: 0, status: Arc::new(NO_JOB) }
     }
 
     pub fn pass(&self) -> &DrawPass { &self.pass }
@@ -362,17 +397,24 @@ impl VirtualView {
     pub fn recordings(&self) -> u64 { self.recordings }
 
     /// Present one visible camera. A new report samples the timeline once, even if both hosts draw.
-    pub fn draw(&mut self, cx: &mut Cx2d, camera: &mut FabPrinterCamera, rect: Rect,
+    pub fn draw(&mut self, cx: &mut Cx2d, turns: &mut CameraTurns, camera: &mut FabPrinterCamera, rect: Rect,
         preview: &Arc<PrintPreview>, time: f64, colours: ColourMode, plate: &PlateInfo) -> bool {
-        cx.make_child_pass(&self.pass);
-        if self.key.is_none_or(|k| k.preview != preview.id) || self.moment.as_ref().is_none_or(|m| m.time != time) {
-            self.moment = Some(CameraMoment::at(preview, time));
+        if self.moment.as_ref().is_none_or(|(p, m)| p.id != preview.id || m.time != time) {
+            self.moment = Some((preview.clone(), CameraMoment::at(preview, time)));
         }
-        let moment = self.moment.as_ref().unwrap();
+        let (_, moment) = self.moment.as_ref().unwrap();
         let key = CameraKey { preview: preview.id, cut: moment.cut.0, whole_layer: moment.layers[3],
             active_head: moment.visible_head, colours, bed_min: plate.bed_min, bed_max: plate.bed_max,
             height: plate.max_height, size: CAMERA_SIZE };
-        if self.key != Some(key) {
+        let stale = self.key != Some(key);
+        let record = stale && turns.take(cx.drawing_id(), &mut self.ticket);
+        if stale && !record {
+            let host = cx.get_current_draw_list_id().unwrap();
+            cx.redraw_list(host);
+            if self.frame.is_none() { return true }
+        }
+        cx.make_child_pass(&self.pass);
+        if record {
             self.key = Some(key);
             self.frame = PrintFrame::camera_at(preview.clone(), moment, colours, self.frame.take());
             self.record(cx, camera, key);
@@ -482,6 +524,7 @@ impl FabPrinterCamera {
             view.send = send;
             view.frame = None;
             view.key = None;
+            view.moment = None;
         }
         let mut status = NO_JOB;
         let input = match &print.follow.job {
@@ -490,23 +533,24 @@ impl FabPrinterCamera {
                 if job.preview.is_none() {
                     view.key = None;
                     view.frame = None;
+                    view.moment = None;
                 }
                 job.preview.as_ref().map(|p| (p.clone(), job.time))
             }
             Some(_) => None,
-            None => view.frame.as_ref().zip(view.moment.as_ref()).map(|(f, moment)| {
+            None => view.moment.as_ref().map(|(preview, moment)| {
                 // Follow releases the running job on its terminal report. Finish deposits
                 // everything; a stopped print stays at the time the printer reached.
                 let time = match report.map(|p| &p.state) {
-                    Some(s) if s.gcode_state.as_deref() == Some("FINISH") => f.preview.total,
+                    Some(s) if s.gcode_state.as_deref() == Some("FINISH") => preview.total,
                     Some(s) if s.gcode_state.as_deref() == Some("FAILED") => s.print_seconds.unwrap_or(moment.time),
                     _ => moment.time,
                 };
-                (f.preview.clone(), time)
+                (preview.clone(), time)
             }),
         };
         if let Some((preview, time)) = input {
-            if view.draw(cx, self, rect, &preview, time, state.view.colours, &state.plate) {
+            if view.draw(cx, &mut print.camera_turns, self, rect, &preview, time, state.view.colours, &state.plate) {
                 status = JOB_PICTURE;
             }
         } else {
@@ -671,10 +715,13 @@ mod tests {
         let pass = DrawPass::new(&mut cx);
         let mut list = DrawList2d::new(&mut cx);
         let offscreen = std::cell::Cell::new(false);
+        let draw_other_first = std::cell::Cell::new(false);
+        let retry_only = std::cell::Cell::new(false);
+        let mut other_view = None;
         let mut draw = |cx: &mut Cx, state: &mut AppState| {
             let size = dvec2(320.0, 206.0);
             pass.set_size(cx, size);
-            cx.redraw_all();
+            if !retry_only.replace(false) { cx.redraw_all(); }
             let event = std::mem::take(&mut cx.new_draw_event);
             {
                 let mut draw = CxDraw::new(cx, &event);
@@ -682,6 +729,12 @@ mod tests {
                 frame.begin_pass(&pass, Some(1.0));
                 list.begin_always(&mut frame);
                 frame.begin_root_turtle(size, Layout::default());
+                if draw_other_first.replace(false) {
+                    std::mem::swap(&mut other_view, &mut state.print.camera.virtual_view);
+                    views[1].borrow_mut::<FabPrinterCamera>().unwrap()
+                        .draw_virtual(&mut frame, Rect { pos: dvec2(0.0, 0.0), size }, state);
+                    std::mem::swap(&mut other_view, &mut state.print.camera.virtual_view);
+                }
                 if offscreen.get() {
                     // A child of a card whose own turtle is entirely past the viewport edge.
                     let card = Walk::abs_rect(Rect { pos: dvec2(size.x + 10.0, 0.0), size });
@@ -757,8 +810,21 @@ mod tests {
         job.preview = Some(preview.clone());
         job.time = 15.0;
         let count = |s: &AppState| s.print.camera.virtual_view.as_ref().unwrap().recordings;
+        let dock = || views[0].borrow::<FabPrinterCamera>().unwrap();
+        draw_other_first.set(true);
         draw(&mut cx, &mut state);
-        assert_eq!(count(&state), 1, "one visible dock records once");
+        assert_eq!(count(&state), 0, "the dock records nothing while its first picture waits");
+        assert_eq!(dock().label.text(), "", "the dock label stays empty while its first picture waits");
+        assert_eq!(status(&cx)[0], JOB_PICTURE, "the dock reports the job picture during its first wait");
+        assert!(!dock().draw_picture.draw_vars.area.is_valid(&cx), "the waiting dock draws no picture quad");
+        let waiting_rect = dock().draw_bg.area().rect(&cx);
+        assert!(waiting_rect.size.x > 0.0 && waiting_rect.size.y > 0.0, "the waiting dock occupies a visible tile");
+        retry_only.set(true);
+        draw(&mut cx, &mut state);
+        assert_eq!(count(&state), 1, "the dock records its first picture on the next drawing");
+        assert!(dock().draw_picture.draw_vars.area.is_valid(&cx), "the dock presents its first picture on the next drawing");
+        assert_eq!(dock().draw_bg.area().rect(&cx), waiting_rect, "the dock keeps its tile rect when the first picture arrives");
+        assert_eq!(dock().label.text(), "", "the dock label stays empty when its first picture arrives");
         assert_eq!(status(&cx)[0], JOB_PICTURE, "the dock describes the job picture");
         let camera_pass = state.print.camera.virtual_view.as_ref().unwrap().pass.draw_pass_id();
         let pass_camera = |cx: &Cx| {
@@ -772,7 +838,7 @@ mod tests {
         let retained = cx.passes[camera_pass].main_draw_list_id.expect("the camera recorded its list");
         draw(&mut cx, &mut state);
         assert_eq!(count(&state), 1, "the same key reuses the camera recording");
-        assert_eq!(timeline.0.load(Ordering::Relaxed), 1, "a cached draw does not sample the reported time again");
+        assert_eq!(timeline.0.load(Ordering::Relaxed), 2, "each camera samples the reported time once across the wait, retry and cached draw");
         assert!(!cx.passes[camera_pass].paint_dirty, "a cached camera does not request a paint");
         assert_eq!(cx.passes[camera_pass].main_draw_list_id, Some(retained), "a cached draw never begins the camera pass");
         assert!(!cx.pass_attachment_is_stale(camera_pass), "a cached draw reattaches the camera pass");
@@ -784,8 +850,20 @@ mod tests {
         draw(&mut cx, &mut state);
         assert_eq!(count(&state), 1, "a card outside the viewport does not record an advanced cut");
         offscreen.set(false);
+        draw_other_first.set(true);
         draw(&mut cx, &mut state);
-        assert_eq!(count(&state), 2, "a visible report crossing a bead start records again");
+        let waiting = state.print.camera.virtual_view.as_ref().unwrap();
+        assert_eq!(waiting.recordings, 1, "the dock waits when another camera took this drawing");
+        assert_eq!(waiting.frame.as_ref().unwrap().cut, preview.cut_at(17.0), "a refused dock retains the frame its picture shows");
+        assert!(!cx.passes[camera_pass].paint_dirty, "presenting the previous picture requests no camera paint");
+        let picture = views[0].borrow::<FabPrinterCamera>().unwrap().draw_picture.draw_vars.area;
+        assert!(picture.is_valid(&cx) && status(&cx)[0] == JOB_PICTURE, "a refused dock presents its picture without a status label");
+        assert!(cx.new_draw_event.draw_lists.contains(&picture.draw_list_id().unwrap()), "the refused dock requests its own next drawing");
+        retry_only.set(true);
+        draw(&mut cx, &mut state);
+        assert_eq!(count(&state), 2, "the refused dock records on its requested drawing without another report");
+        assert_eq!(state.print.camera.virtual_view.as_ref().unwrap().frame.as_ref().unwrap().cut, preview.cut_at(21.0),
+            "the retry records the visible report that crossed a bead start");
         assert_eq!(pass_camera(&cx), first_camera, "the view and projection stay fixed when the next layer starts");
         state.print.follow.job.as_mut().unwrap().time = 23.0;
         draw(&mut cx, &mut state);
@@ -812,7 +890,7 @@ mod tests {
         Arc::make_mut(&mut Arc::make_mut(state.print.printer.as_mut().unwrap()).state).gcode_state = Some("FINISH".into());
         draw(&mut cx, &mut state);
         let view = state.print.camera.virtual_view.as_ref().unwrap();
-        assert_eq!(view.moment.as_ref().unwrap().time, preview.total, "a finish takes the clock to the end");
+        assert_eq!(view.moment.as_ref().unwrap().1.time, preview.total, "a finish takes the clock to the end");
         assert!(view.frame.as_ref().unwrap().heads.is_empty(), "the heads disappear when deposition finishes");
         assert_eq!(view.frame.as_ref().unwrap().cut, preview.cut_at(preview.total), "a terminal report records the final cut");
         assert_eq!(pass_camera(&cx), first_camera, "the final cut keeps the first recording's view and projection");

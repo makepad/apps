@@ -5533,10 +5533,24 @@ mod tests {
             let setup = setup_of(vp, None).unwrap();
             let report = fab_printer_link::virtual_link::report(&setup);
             let layout = colours::layout(Some((&vp.title, &report)), None, &offline, &|_| None);
-            state.settings.materials = layout.trays.iter().take(2).map(|t| JobMaterial {
+            let material = |t: &colours::TrayView| JobMaterial {
                 preset: printing.preset_for(&state, Some(t), 0, None), color: t.colour.unwrap(),
                 nozzle: t.pos.head, tray: Some(t.pos.tray), dedicated: t.dedicated(),
-            }).collect();
+            };
+            // Every head may print the generated filaments: a material on each loaded tray resolves
+            // to a job whose filaments are printable on their own nozzles (the option's default
+            // allows the first two only).
+            let mut every = state.settings.clone();
+            every.materials = layout.trays.iter().filter(|t| t.colour.is_some()).map(material).collect();
+            let job = makepad_fab_settings::machine::Job::new(resolve_setup(&every, Some(&cat), &plate, machine).unwrap().build_config());
+            let filaments = fab_printability::Materials::from_job(&job).filaments;
+            let nozzles: std::collections::BTreeSet<_> = filaments.iter().filter_map(|f| f.nozzle).collect();
+            assert_eq!(nozzles.len(), vp.heads, "{name}: a material on every head");
+            for (i, f) in filaments.iter().enumerate() {
+                let n = f.nozzle.unwrap();
+                assert!(f.printable & (1 << n) != 0, "{name}: filament {} ({}) is not printable on its nozzle {}", i + 1, f.kind, n + 1);
+            }
+            state.settings.materials = layout.trays.iter().take(2).map(material).collect();
             let sliced = run_slice(0, &state.settings, Some(&cat), &plate, machine, name).unwrap();
             sliced.checked.as_ref().unwrap_or_else(|why| panic!("{name}: {why}"));
             let heads: std::collections::BTreeSet<_> = sliced.preview.beads.each()

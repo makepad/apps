@@ -458,11 +458,6 @@ pub struct App {
     /// Something wanted slices when last looked (`slice_wanted`).
     #[rust]
     slice_was_wanted: bool,
-    /// The colour mapping the model worker is putting on the plate: no slice goes out until
-    /// the plate has it (sliced before, its parts would print on the tools of the mapping
-    /// before, which the job's new materials refuse).
-    #[rust]
-    mapping_sent: Option<Arc<fab_model::eval::Mapped>>,
     #[rust]
     colour_printer_linked: bool,
     /// The Mechanics workspace's live sim.
@@ -3661,6 +3656,7 @@ impl App {
     /// once it has it).
     fn remap(&mut self) {
         let before = self.state.print.settings.materials.clone();
+        let before_mapping = self.printing.mapping.clone();
         let mapped = self.printing.refresh_printer(&mut self.state.print, self.plate.as_ref());
         let linked = self.state.print.printer.is_some();
         if self.colour_printer_linked != linked {
@@ -3670,12 +3666,11 @@ impl App {
         self.state.view.missing_spool_colours = self.state.print.colors.rows.iter()
             .filter(|r| r.used && r.tray.as_ref().and_then(|t| t.colour).is_none()).count();
         let changed = before != self.state.print.settings.materials;
-        if changed {
+        if changed || before_mapping != self.printing.mapping {
             if let Some(host) = &mut self.host { host.print_setup(self.printing.check_setup(&self.state.print)); }
             live_slice::set_print_setup(self.printing.check_setup(&self.state.print));
         }
         if let (Some(mapped), Some(host)) = (mapped, &mut self.host) {
-            self.mapping_sent = Some(mapped.clone());
             host.mapped(mapped);
         }
         if changed {
@@ -4919,11 +4914,9 @@ impl App {
 
     /// The edited plate goes to whatever wants a slice now. Print, Export or Slice asks for the settle.
     fn request_reslice(&mut self) {
-        if let Some(mapped) = &self.mapping_sent {
-            if self.plate.as_ref().is_some_and(|ev| *ev.mapped != **mapped) {
-                return;
-            }
-            self.mapping_sent = None;
+        if self.plate.as_ref().is_some_and(|ev| self.printing.plate_waits(&self.state.print, ev).is_some()) {
+            print::Printing::mark_shown_slice_stale(&mut self.state.print);
+            return;
         }
         if self.slice_wanted() {
             if self.live_view.is_none() && self.slice_shown() { self.live_view = Some(live_slice::LiveSlice::start()); }

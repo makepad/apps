@@ -186,6 +186,54 @@ pub struct CaseHeld {
     pub cased: bool,
 }
 
+/// A decision names one proposal across all loads and engines in the process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProposalId(pub u64);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProposalAuthor {
+    Local(By),
+    /// The person checking and accepting a peer's text owns the local history entry.
+    /// The journal will record the peer label in slice 3.
+    Peer { label: Arc<str> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProposalChecks {
+    pub counts: std::collections::BTreeMap<(fab_elec_circuit::CheckKind, fab_elec_core::Severity), usize>,
+    pub pending: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProposalState {
+    Unchecked,
+    Checking,
+    Ready,
+    Stale(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProposalDoc {
+    pub name: String,
+    pub before: Option<Arc<str>>,
+    pub after: Option<Arc<str>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProposalView {
+    pub id: ProposalId,
+    pub shown: u64,
+    pub slot: Arc<str>,
+    pub label: Arc<str>,
+    pub by: ProposalAuthor,
+    pub state: ProposalState,
+    pub docs: Arc<Vec<ProposalDoc>>,
+    pub design: Option<Arc<Design>>,
+    pub created: Arc<Vec<Sel>>,
+    /// None until the first verification. While rechecking, the last summary is kept.
+    pub checks: Option<Arc<ProposalChecks>>,
+}
+
 /// What every view reads.
 #[derive(Clone, Debug)]
 pub struct DesignSnapshot {
@@ -197,6 +245,8 @@ pub struct DesignSnapshot {
     pub profile_diags: Arc<Vec<Diag>>,
     /// The live preview, drawn over the ghost.
     pub preview: Option<Arc<Design>>,
+    /// Held document sets, independent of the live gesture.
+    pub proposals: Arc<Vec<Arc<ProposalView>>>,
     /// The tag of the sample shown by the live preview.
     pub preview_tag: Option<u64>,
     /// The live preview's author, for its accent styling.
@@ -331,6 +381,8 @@ impl Invocation {
 /// What a view emits; the host applies it (views never touch the model or the text).
 #[derive(Clone, PartialEq, Debug)]
 pub enum ViewAction {
+    ProposalDecision { id: ProposalId, shown: u64, accept: bool },
+    CheckProposal(ProposalId),
     /// Keep the original pane action for hosts that operate without a journal.
     Planned { call: Invocation, action: Box<ViewAction> },
     /// The planner answered the press locally. Nothing is submitted to the engine.

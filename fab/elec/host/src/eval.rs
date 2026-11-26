@@ -30,6 +30,8 @@ pub struct EvalJob {
     pub verify: Option<Vec<DesignOp>>,
     /// A checked text change (`Cmd::CheckedText`) to apply and verify instead.
     pub text: Option<Vec<TextEdit>>,
+    /// A document set already planned against `sources`.
+    pub plan: Option<(Sources, SpanEdit)>,
     /// Footprints resolved after verification has added the sample's or commit's parts.
     pub place: Vec<Place>,
 }
@@ -68,15 +70,21 @@ impl EvalJob {
     /// (one enumeration VM when a definition document changed, else one cache read), all on the pool.
     pub fn run(&self) -> TaskResult {
         let mut placed = Vec::new();
-        let out = match (&self.verify, &self.text) {
-            (_, Some(edits)) => EvalOut::Verified(text_verified(&self.sources, &self.libs, &self.prev, edits.clone(), &NO_CANCEL)
+        let out = match (&self.verify, &self.text, &self.plan) {
+            (_, _, Some((sources, edit))) => EvalOut::Verified(
+                fab_elec_lang::docs_verified(sources.clone(), &self.libs, &self.prev, edit.clone(), &NO_CANCEL)
+                    .map(|verified| {
+                        let inverse = verified.edit.inverse(&self.sources, &self.prev.map).into();
+                        (verified, inverse)
+                    }).map_err(first_mistake)),
+            (_, Some(edits), None) => EvalOut::Verified(text_verified(&self.sources, &self.libs, &self.prev, edits.clone(), &NO_CANCEL)
                 .map(|verified| {
                     let inverse = verified.edit.inverse(&self.sources, &self.prev.map).into();
                     (verified, inverse)
                 })
                 .map_err(first_mistake)),
-            (None, None) => EvalOut::Evaluated(evaluate_from(Some(&self.prev), &self.sources, &self.libs, &NO_CANCEL).map_err(EvalError::into_diags)),
-            (Some(ops), None) => EvalOut::Verified(self.verify(ops).map(|(verified, items)| {
+            (None, None, None) => EvalOut::Evaluated(evaluate_from(Some(&self.prev), &self.sources, &self.libs, &NO_CANCEL).map_err(EvalError::into_diags)),
+            (Some(ops), None, None) => EvalOut::Verified(self.verify(ops).map(|(verified, items)| {
                 // A commit that adds a document and edits it (a part's first e.body, in a new
                 // models document) inverts against the text with that document added.
                 let inverse = if ops.iter().any(|op| matches!(op, DesignOp::File(_))) {

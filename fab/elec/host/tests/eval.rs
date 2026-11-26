@@ -110,6 +110,299 @@ let v33 = e.net({name: "3V3" kind: @power volts: 3.3V})
 let r = e.r(1kohm, v33, gnd, {package: "0402"})
 "#;
 
+const PROBE_BLOCK: &str = r#"let e = mod.elec
+let load = e.block({
+    name: "Load"
+    ports: {top: e.port(@power_in) gnd: e.port(@ground)}
+    params: {r: 1kohm}
+    build: fn(p, o) {
+        let r = e.r(o.r, p.top, p.gnd, {package: "0402"})
+    }
+})
+"#;
+
+fn proposal_fixture() -> (Engine, Mailbox) {
+    let circuit = PROBE_CIRCUIT.replace("use mod.std.*", "use mod.project.*")
+        .replace("e.r(1kohm, v33, gnd, {package: \"0402\"})", "load({top: v33 gnd: gnd}, {r: 1kohm})");
+    let mut sources = fab_elec_lang::Sources::new();
+    sources.add("load.blocks.splash", PROBE_BLOCK).unwrap();
+    sources.add("probe.ckt.splash", circuit).unwrap();
+    let libs = fab_elec_lang::std_libs();
+    let ev = evaluate(&sources, &libs).expect("the one-resistor project block evaluates");
+    let (design, docs) = Docs::from_evaluated(sources, ev);
+    (Engine::new(design, Arc::default(), Arc::default(), Arc::default(), "probe".into()).with_docs(docs), Mailbox::default())
+}
+
+fn proposed_changes(engine: &Engine) -> Vec<DocSet> {
+    let doc = engine.docs().unwrap().view().texts.iter().find(|doc| doc.name == "probe.ckt.splash").unwrap();
+    vec![DocSet::Add { name: "brief.req.splash".into(), text: "require(\"two layers\", board(\"probe\").layers, {max: 2})\n".into() },
+        DocSet::Replace { name: doc.name.clone(), base_rev: doc.rev, text: doc.text.replace("1kohm", "2kohm").into() }]
+}
+
+fn propose_probe(engine: &mut Engine, mail: &Mailbox) -> (fab_elec_host::ProposalId, u64, u64) {
+    mail.push(Cmd::Propose { set: proposed_changes(engine), slot: "schematic".into(), label: "Probe schematic".into(),
+        by: fab_elec_host::ProposalAuthor::Local(By::Ai { turn: 1, call: 1 }), ticket: Ticket(1) });
+    let sent = step(engine, mail);
+    assert_eq!(sent.evals.len(), 1, "a local proposal runs one independent verification");
+    let verification = sent.evals[0].id;
+    let shown = run(engine, mail, sent);
+    let [(Ticket(1), Outcome::Proposed { id, shown, checks: Some(_) })] = shown.outcomes.as_slice()
+        else { panic!("the proposer gets the checked proposal identity") };
+    (*id, *shown, verification)
+}
+
+#[test]
+fn held_proposal_accepts_the_shown_design_in_one_step() {
+    let (mut engine, mail) = proposal_fixture();
+    let before = engine.snapshot();
+    let checks = |snap: &fab_elec_view::DesignSnapshot| fab_elec_host::edit_actions::check_list(snap, &[]).unwrap();
+    let (id, shown, verification) = propose_probe(&mut engine, &mail);
+    let held = engine.snapshot();
+    assert_eq!(held.proposals[0].id, id, "the outcome names the visible proposal");
+    assert_eq!(held.proposals[0].shown, shown, "the outcome names the visible checks");
+    assert_eq!(held.docs.as_ref().unwrap().texts, before.docs.as_ref().unwrap().texts, "a proposal preserves all committed texts and revisions");
+    assert!(engine.log().entries.is_empty(), "the AI proposal creates no history");
+    assert!(Arc::ptr_eq(&held.design, &before.design), "the committed design keeps its identity");
+    assert!(held.preview.is_none(), "a proposal leaves the gesture slot empty");
+    assert_eq!(checks(&held), checks(&before), "elec.check.list keeps reading the live design");
+    let candidate = &held.proposals[0];
+    let accept = |id, shown| Cmd::Decide { id, shown, accept: true, ticket: None };
+    mail.push(accept(id, shown));
+    let landed = step(&mut engine, &mail);
+    assert!(landed.rejected.is_empty() && landed.evals.is_empty(), "accept adopts without evaluating again");
+    assert!(Arc::ptr_eq(engine.design(), candidate.design.as_ref().unwrap()), "accept commits the exact design shown");
+    let entries = &engine.log().entries;
+    assert_eq!(entries.len(), 1, "the multi-document proposal takes one undo entry");
+    assert_eq!(entries[0].by, By::Ai { turn: 1, call: 1 }, "the accepted entry credits the local author");
+    assert_eq!((entries[0].text.edits.len(), entries[0].text.present.len(), entries[0].text_inverse.edits.len(),
+        entries[0].text_inverse.present.len()), (1, 1, 1, 1), "both history directions record the replacement and creation");
+    let installed = texts(&engine);
+    let docs = engine.docs().unwrap();
+    for change in candidate.docs.iter() {
+        assert_eq!(docs.sources().find(&change.name).and_then(|id| docs.text(id)), change.after.as_ref(), "accept installs the shown bytes for {}", change.name);
+    }
+    let first_id = docs.sources().find("brief.req.splash").unwrap();
+    for (index, undo) in [true, false, true].into_iter().enumerate() {
+        mail.push(if undo { Cmd::Undo } else { Cmd::Redo });
+        let history = step(&mut engine, &mail);
+        if index == 0 {
+            assert_eq!(history.evals[0].id, verification + 1, "accept left the evaluation counter at the proposal verification");
+        }
+        run(&mut engine, &mail, history);
+        if undo {
+            let expected: Vec<_> = before.docs.as_ref().unwrap().texts.iter().map(|d| (d.doc, d.text.clone())).collect();
+            assert_eq!(texts(&engine), expected, "one undo restores the circuit bytes and removes the requirements");
+        } else {
+            assert_eq!(texts(&engine), installed, "one redo restores both documents");
+        }
+    }
+    let (again, shown, _) = propose_probe(&mut engine, &mail);
+    mail.push(accept(again, shown));
+    let landed = step(&mut engine, &mail);
+    assert!(landed.rejected.is_empty(), "the same creation can be accepted after undo");
+    let current = engine.docs().unwrap().sources();
+    assert!(current.find("brief.req.splash").is_some_and(|id| id != first_id) && current.doc(first_id).is_none(),
+        "reusing the absent name allocates a fresh id and leaves the undone document absent");
+}
+
+fn decision(id: fab_elec_host::ProposalId, shown: u64, accept: bool) -> Cmd {
+    Cmd::Decide { id, shown, accept, ticket: Some(Ticket(2)) }
+}
+
+fn change_doc(engine: &Engine, name: &str, text: String) -> Cmd {
+    let doc = engine.docs().unwrap().view().texts.iter().find(|d| d.name == name).unwrap();
+    Cmd::Docs { set: vec![DocSet::Replace { name: name.into(), base_rev: doc.rev, text: text.into() }],
+        by: By::Person, label: name.into(), ticket: None }
+}
+
+#[test]
+fn held_proposal_declined_replaced_or_stale_applies_nothing() {
+    use fab_elec_host::ProposalState;
+    let (mut engine, mail) = proposal_fixture();
+    let start = engine.snapshot().docs.clone().unwrap();
+    let (first, shown, _) = propose_probe(&mut engine, &mail);
+    mail.push(decision(first, shown, false));
+    let declined = step(&mut engine, &mail);
+    assert!(matches!(declined.outcomes.as_slice(), [(_, Outcome::Declined { id })] if *id == first), "decline answers its ticket");
+    assert_eq!(engine.docs().unwrap().view().texts, start.texts, "decline preserves texts and revisions");
+    assert!(engine.log().entries.is_empty(), "decline creates no history");
+    let (second, _, _) = propose_probe(&mut engine, &mail);
+    let (third, shown, _) = propose_probe(&mut engine, &mail);
+    for ended in [first, second] {
+        mail.push(decision(ended, shown, true));
+        let refused = step(&mut engine, &mail);
+        assert!(matches!(refused.outcomes.as_slice(), [(_, Outcome::Refused(r))] if r.text.contains("ended")),
+            "a declined or replaced id refuses as ended");
+    }
+    let circuit = start.texts.iter().find(|d| d.name == "probe.ckt.splash").unwrap();
+    let other = format!("// person's edit\n{}", circuit.text);
+    mail.push(change_doc(&engine, &circuit.name, other.clone()));
+    let edited = step(&mut engine, &mail);
+    run(&mut engine, &mail, edited);
+    assert!(matches!(engine.snapshot().proposals[0].state, ProposalState::Stale(_)), "a change to the proposed circuit makes it stale");
+    mail.push(decision(third, shown, true));
+    let refused = step(&mut engine, &mail);
+    assert!(matches!(refused.outcomes.as_slice(), [(_, Outcome::Refused(r))] if r.text.contains("changed")), "stale accept names the conflict");
+    let docs = engine.docs().unwrap();
+    assert_eq!(docs.text(circuit.doc).unwrap().as_ref(), other, "stale accept keeps the person's circuit");
+    assert!(docs.sources().find("brief.req.splash").is_none(), "stale accept does not create the other document");
+    assert_eq!(engine.log().entries.len(), 1, "only the person's edit entered history");
+}
+
+#[test]
+fn held_proposal_rechecks_dependencies_and_parks_the_press() {
+    let (mut engine, mail) = proposal_fixture();
+    let (id, shown, _) = propose_probe(&mut engine, &mail);
+    let initial = engine.snapshot().proposals[0].checks.clone().unwrap();
+    let extra = PROBE_BLOCK.replace("let r = e.r", "let parallel = e.r(o.r, p.top, p.gnd, {package: \"0402\"})\n        let r = e.r");
+    mail.push(change_doc(&engine, "load.blocks.splash", extra));
+    let changed = step(&mut engine, &mail);
+    assert_eq!(changed.evals.len(), 1, "the committed block evaluates first");
+    mail.result(changed.evals[0].run());
+    let recheck = step(&mut engine, &mail);
+    assert_eq!(recheck.evals.len(), 1, "the candidate verifies against the new block");
+    mail.push(decision(id, shown, true));
+    let parked = step(&mut engine, &mail);
+    assert!(parked.outcomes.is_empty() && parked.evals.is_empty(), "a press during re-verification waits for the existing job");
+    mail.result(recheck.evals[0].run());
+    let refused = step(&mut engine, &mail);
+    let snap = engine.snapshot();
+    let current = &snap.proposals[0];
+    assert_ne!(current.checks.as_ref().unwrap().counts, initial.counts, "the block's second resistor changes the candidate ERC");
+    assert_eq!(current.shown, shown + 1, "changed checks advance the shown revision once");
+    assert!(matches!(refused.outcomes.as_slice(), [(_, Outcome::Refused(r))] if r.text.contains("SinglePinNet")),
+        "the parked press is refused with the changed check");
+    assert!(engine.docs().unwrap().sources().find("brief.req.splash").is_none(), "the obsolete press applies nothing");
+    mail.push(decision(id, current.shown, true));
+    let accepted = step(&mut engine, &mail);
+    assert!(accepted.evals.is_empty() && accepted.rejected.is_empty(), "accepting the new checks adopts directly");
+    let docs = engine.docs().unwrap();
+    let fresh = evaluate(docs.sources(), docs.libs()).unwrap();
+    let expected = Design { generation: engine.design().generation, ..fresh.design };
+    assert_eq!(engine.design().as_ref(), &expected, "the committed design equals a fresh evaluation at the same generation");
+
+    mail.push(Cmd::Undo);
+    let undo = step(&mut engine, &mail);
+    run(&mut engine, &mail, undo);
+    let (id, shown, _) = propose_probe(&mut engine, &mail);
+    mail.push(Cmd::Docs { set: vec![DocSet::Add { name: "other.req.splash".into(), text: "// other brief".into() }],
+        label: "Other requirements".into(), by: By::Person, ticket: None });
+    let changed = step(&mut engine, &mail);
+    run(&mut engine, &mail, changed);
+    assert_eq!(engine.snapshot().proposals[0].shown, shown, "an unrelated document keeps the shown revision");
+    mail.push(decision(id, shown, true));
+    assert!(step(&mut engine, &mail).rejected.is_empty(), "the same press accepts after an unrelated change");
+
+    let doc = engine.docs().unwrap().view().texts.iter().find(|d| d.name == "brief.req.splash").unwrap();
+    mail.push(Cmd::Propose { slot: "requirements".into(), label: "Another requirement".into(), by: fab_elec_host::ProposalAuthor::Local(By::Person),
+        set: vec![DocSet::Replace { name: doc.name.clone(), base_rev: doc.rev, text: "// deferred requirement".into() }], ticket: Ticket(3) });
+    let started = step(&mut engine, &mail);
+    run(&mut engine, &mail, started);
+    let waiting = engine.snapshot().proposals[0].id;
+    let unit = &engine.design().units[0];
+    let ends = unit.circuit.nets.iter().take(2).map(|n| End::Net(n.id)).collect();
+    mail.preview(Sample { seq: 1, tag: 9, place: vec![], label: "resistor".into(), by: By::Person, proposal: None, notes: vec![],
+        circuits: vec![], expect: None, ops: vec![DesignOp::Circuit { unit: unit.id, op: CircuitOp::AddPart {
+            stmt: "let r = e.r(1kohm, _n0, _n1, {package: \"0402\"})".into(), after: None, ends, hint: None } }] });
+    let gesture = step(&mut engine, &mail);
+    run(&mut engine, &mail, gesture);
+    assert!(engine.snapshot().preview.is_some(), "the gesture gets a live preview alongside the held proposal");
+    mail.push(Cmd::CommitPreview { seq: 1, tag: 9 });
+    let gesture = step(&mut engine, &mail);
+    run(&mut engine, &mail, gesture);
+    let snap = engine.snapshot();
+    assert!(snap.preview.is_none() && snap.proposals[0].id == waiting && snap.proposals[0].design.is_some(),
+        "committing the gesture leaves the independent proposal ready on its new base");
+
+    // Only the proposed circuit uses draft_load. Losing its definition keeps the committed
+    // project valid but introduces a mistake into the held proposal.
+    let block_text = engine.docs().unwrap().view().texts.iter().find(|d| d.name == "load.blocks.splash").unwrap().text.clone();
+    mail.push(change_doc(&engine, "load.blocks.splash", format!("{block_text}\nlet draft_load = load\n")));
+    let block = step(&mut engine, &mail);
+    run(&mut engine, &mail, block);
+    let doc = engine.docs().unwrap().view().texts.iter().find(|d| d.name == "probe.ckt.splash").unwrap();
+    mail.push(Cmd::Propose { slot: "draft".into(), label: "Draft block".into(), by: fab_elec_host::ProposalAuthor::Local(By::Person),
+        set: vec![DocSet::Replace { name: doc.name.clone(), base_rev: doc.rev, text: doc.text.replace("= load(", "= draft_load(").into() }],
+        ticket: Ticket(4) });
+    let draft = step(&mut engine, &mail);
+    run(&mut engine, &mail, draft);
+    assert_eq!(engine.snapshot().proposals.len(), 2, "distinct slots keep independent verified candidates");
+    mail.push(change_doc(&engine, "load.blocks.splash", block_text.to_string()));
+    let block = step(&mut engine, &mail);
+    run(&mut engine, &mail, block);
+    let snap = engine.snapshot();
+    assert!(matches!(&snap.proposals[1].state, fab_elec_host::ProposalState::Stale(reason) if reason.contains("draft_load")),
+        "a mistake introduced only on re-verification makes that proposal stale with its diagnostic");
+    assert!(snap.proposals[0].design.is_some(), "failure of one slot leaves the other ready");
+}
+
+#[test]
+fn held_proposal_requires_a_local_press_to_check_peer_text() {
+    use fab_elec_host::{ProposalAuthor, ProposalState};
+    let (mut engine, mail) = proposal_fixture();
+    for name in ["elec.step.accept", "elec.step.decline", "elec.step.check"] {
+        assert!(fab_elec_design::action::find(name).is_none(), "a tool cannot invoke the decision {name}");
+    }
+    let ai = ProposalAuthor::Local(By::Ai { turn: 3, call: 1 });
+    let mut last_eval = 0;
+    for (name, text, reason) in [("waive.req.splash", "waive(\"test\", \"because\")", "only the person waives"),
+        ("program.fw.splash", "", "firmware"), ("lost.pcb.splash", "", "lost.pcb.splash")] {
+        mail.push(Cmd::Propose { set: vec![DocSet::Add { name: name.into(), text: text.into() }],
+            slot: "stage".into(), label: "Stage".into(), by: ai.clone(), ticket: Ticket(4) });
+        let mut result = step(&mut engine, &mail);
+        if name.ends_with(".pcb.splash") {
+            assert_eq!(result.evals.len(), 1, "a local candidate verifies on the pool");
+            assert!(engine.snapshot().proposals.is_empty(), "unverified local text is never shown");
+            last_eval = result.evals[0].id;
+            mail.result(result.evals[0].run());
+            result = step(&mut engine, &mail);
+        }
+        assert!(matches!(result.outcomes.as_slice(), [(_, Outcome::Refused(r))] if r.text.contains(reason)),
+            "proposing {name} returns the specific refusal");
+        assert!(engine.snapshot().proposals.is_empty() && engine.log().entries.is_empty(), "a refused proposal is never shown or logged");
+    }
+
+    let peer = ProposalAuthor::Peer { label: "Design partner".into() };
+    mail.push(Cmd::Propose { set: vec![DocSet::Add { name: "waive.req.splash".into(), text: "waive(\"test\", \"because\")".into() }],
+        slot: "stage".into(), label: "Stage".into(), by: peer.clone(), ticket: Ticket(4) });
+    let waived = step(&mut engine, &mail);
+    assert!(matches!(waived.outcomes.as_slice(), [(_, Outcome::Refused(r))] if r.text.contains("only the person waives")),
+        "a peer's text may propose a waiver but never grant one");
+    assert!(waived.evals.is_empty() && engine.snapshot().proposals.is_empty(), "a peer's refused waiver starts no evaluation and is never shown");
+    mail.push(Cmd::Propose { slot: "stage".into(), set: proposed_changes(&engine), label: "Probe".into(), by: peer.clone(), ticket: Ticket(4) });
+    let held = step(&mut engine, &mail);
+    let [(Ticket(4), Outcome::Proposed { id, shown, checks: None })] = held.outcomes.as_slice()
+        else { panic!("the peer proposal answers immediately with no checks") };
+    let (id, shown) = (*id, *shown);
+    let snap = engine.snapshot();
+    let v = &snap.proposals[0];
+    assert!(held.evals.is_empty() && v.by == peer && v.state == ProposalState::Unchecked, "receiving peer text starts no evaluation");
+    assert!(v.design.is_none() && v.checks.is_none() && v.docs.len() == 2, "only the peer's document diffs are available");
+    mail.push(decision(id, shown, true));
+    let refused = step(&mut engine, &mail);
+    assert!(matches!(refused.outcomes.as_slice(), [(_, Outcome::Refused(r))] if r.text.contains("check it first")),
+        "the person must check a peer proposal before accepting");
+    assert!(refused.evals.is_empty() && engine.log().entries.is_empty(), "an unchecked accept starts no work and applies nothing");
+    mail.push(Cmd::CheckProposal { id, ticket: None });
+    let check = step(&mut engine, &mail);
+    assert_eq!(check.evals.len(), 1, "the person's check press starts the first evaluation of the peer's text");
+    assert_eq!(check.evals[0].id, last_eval + 1, "the unchecked proposal and its refused accept left the evaluation counter unchanged");
+    mail.push(decision(id, shown, true));
+    let parked = step(&mut engine, &mail);
+    assert!(parked.outcomes.is_empty(), "a press while checking waits for the first peer verification");
+    mail.result(check.evals[0].run());
+    let first = step(&mut engine, &mail);
+    assert!(matches!(first.outcomes.as_slice(), [(_, Outcome::Refused(r))] if r.text.contains("first verified checks")),
+        "a press on unchecked text cannot accept the newly shown checks");
+    let checked = engine.snapshot();
+    let v = &checked.proposals[0];
+    assert!(v.state == ProposalState::Ready && v.design.is_some() && v.checks.is_some(), "the checked peer candidate is ready");
+    mail.push(decision(id, v.shown, true));
+    let accepted = step(&mut engine, &mail);
+    assert!(accepted.rejected.is_empty() && engine.log().entries.len() == 1, "the checked peer proposal installs one entry");
+    assert_eq!(engine.log().entries[0].by, By::Person, "the person owns the locally accepted peer edit");
+}
+
 #[test]
 fn document_set_plans_verify_before_install() {
     use fab_elec_lang::{docs_verified, NO_CANCEL};
@@ -687,6 +980,7 @@ fn ai_calls_in_a_burst_each_commit_and_answer_with_their_author_and_sites() {
         }
         Outcome::Refused(refusal) => (ticket.0, Err(refusal.text.clone())),
         Outcome::Previewed { .. } => (ticket.0, Err("previewed".into())),
+        Outcome::Proposed { .. } | Outcome::Declined { .. } => panic!("direct edits never return proposal decisions"),
     }).collect();
     assert_eq!(answered, vec![
         (1, Ok(("boot_r to 4.7k".into(), By::Ai { turn: 0, call: 1 }))),

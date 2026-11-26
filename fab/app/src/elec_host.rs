@@ -3728,6 +3728,8 @@ impl ElecHost {
                             None
                         }
                         Ok(Outcome::Refused(r)) => Some(r.text.clone()),
+                        Ok(Outcome::Proposed { .. }) => Some("the board edit is proposed for review".into()),
+                        Ok(Outcome::Declined { .. }) => Some("the board edit was declined".into()),
                         _ => Some("the board closed before the edit finished".into()),
                     };
                     self.answer(dest, refusal.clone().map_or_else(|| Ok("{ok: true}".into()), Err));
@@ -3744,6 +3746,8 @@ impl ElecHost {
                 let result = match &outcome {
                     Ok(Outcome::Done { label, .. }) => Ok(label.clone()),
                     Ok(Outcome::Refused(refusal)) => Err(refusal.text.clone()),
+                    Ok(Outcome::Proposed { .. }) => Err("BOM edit proposed for review".into()),
+                    Ok(Outcome::Declined { .. }) => Err("BOM edit declined".into()),
                     _ => Err("BOM edit did not complete".into()),
                 };
                 cx.action(fab_elec_view::bom::EditResult(result));
@@ -3752,6 +3756,8 @@ impl ElecHost {
                 let why = match &outcome {
                     Ok(Outcome::Refused(r)) => Some(r.text.as_str()),
                     Ok(Outcome::Previewed { .. }) => Some("The Add became a preview."),
+                    Ok(Outcome::Proposed { .. }) => Some("The Add is proposed for review."),
+                    Ok(Outcome::Declined { .. }) => Some("The Add was declined."),
                     Err(()) => Some("The plate changed before the requirement was added."),
                     Ok(Outcome::Done { .. }) => None,
                 };
@@ -3762,6 +3768,8 @@ impl ElecHost {
                     Ok(Outcome::Done { seq, sites, .. }) => self.scope_done(*seq, sites.clone(), edit),
                     Ok(Outcome::Refused(refusal)) => edit.refuse(refusal.text.clone()),
                     Ok(Outcome::Previewed { .. }) => edit.refuse("the edit became a preview".into()),
+                    Ok(Outcome::Proposed { .. }) => edit.refuse("the edit is proposed for review".into()),
+                    Ok(Outcome::Declined { .. }) => edit.refuse("the edit was declined".into()),
                     Err(()) => edit.refuse("the plate's electronics loaded again: nothing was applied".into()),
                 }
             }
@@ -3856,6 +3864,8 @@ impl ElecHost {
                     None => self.answer(call, Err(refusal.text.clone())),
                 },
                 Ok(Outcome::Previewed { .. }) => self.answer(call, Err("the edit became a preview, which this path never asks for".into())),
+                Ok(Outcome::Proposed { id, shown, .. }) => self.answer(call, Ok(format!("{{state: @proposed id: {} shown: {shown}}}", id.0))),
+                Ok(Outcome::Declined { id }) => self.answer(call, Ok(format!("{{state: @declined id: {}}}", id.0))),
                 Err(()) => self.answer(call, Err("the plate's electronics loaded again: nothing was applied".into())),
             }
         }

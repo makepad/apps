@@ -403,6 +403,8 @@ fn a_route_crosses_an_opening_the_padded_plane_calls_hard_and_a_track_keepout_by
     let route = GridRouter::default().route(&p, &Progress::new());
     let (_, connected) = apply_clean(&p, &route);
     assert!(connected.unrouted.is_empty(), "the router's via pad joins all three terminals across the track keepout: {:?}", route.open);
+    assert!(route.open.is_empty(), "the router reports the net joined by its via pad as routed: {:?}", route.open);
+    assert_eq!(route.metrics.nets_open as usize, route.open.len(), "the open-net count matches the via-pad result");
 }
 
 
@@ -444,6 +446,9 @@ fn a_refill_keeps_the_island_the_routed_tracks_reach_across_a_keepout() {
     assert!(p.fills[0].is_empty() && fills[0].layer(LayerId::F_CU).unwrap().kept().any(|(_, poly)| poly.contains(in_wall)),
         "refilling keeps copper inside the track-and-via keepout that the first fill discarded");
     assert!(conn.unrouted.is_empty(), "the retained island electrically connects the router's tracks on both sides");
+    assert!(sol.open.is_empty(), "the router reports the net joined by the refilled island as routed: {:?}", sol.open);
+    assert_eq!(sol.metrics.nets_open as usize, sol.open.len(), "the open-net count matches the refilled result");
+    assert_eq!(sol.metrics.nets_routed, 1, "the routed-net count includes the net joined by the refill");
     let drc = drc(&after, &conn, &p.rules, &fills, None);
     assert!(drc.violations.is_empty(), "the complete refilled board passes DRC: {:?}", drc.violations);
 }

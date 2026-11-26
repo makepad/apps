@@ -35,6 +35,7 @@ default = ["models"]
 models = ["dep:makepad-stage-model-host"]
 
 [dependencies]
+makepad-core-util = { path = "../../../../libs/core_util" }
 # The VM (the forms module names it directly; the widget library re-exports it).
 makepad-script = { path = "../../../../platform/script" }
 makepad-script-compute-sched = { path = "../../../../platform/script/compute_sched" }

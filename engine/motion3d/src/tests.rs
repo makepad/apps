@@ -265,18 +265,18 @@ fn kit_errors_teach() {
     assert!(text.iter().any(|t| t.contains("push_in")), "{text:?}");
 }
 
-#[cfg(feature = "packs")]
 #[test]
 fn every_fx_preset_loads_and_evaluates() {
-    // the presets' engines are the effect pack's, which a host installs (the tool does)
-    makepad_stage_vj_pack::install();
+    // The tree, metaballs and ribbons grow on the effect pack's engines, which a host installs; none is here, so
+    // they grow nothing, and a static one says its geometry is empty (the pack's own tests grow them).
     for name in crate::kits::FX {
         let src = format!("use mod.scene.*; Scene3D{{ look: @studio camera: Camera{{}} children: [Fx{{preset: @{name} count: 200 start: 0.2 from: \"a\" to: \"b\"}}] }}");
         let mut doc = load(&src);
-        assert!(doc.warnings.is_empty(), "{name}: {:?}", doc.warnings.iter().map(|d| d.to_string()).collect::<Vec<_>>());
+        let engine = matches!(*name, "tree" | "metaballs" | "ribbons");
+        assert!(doc.warnings.iter().all(|d| engine && d.to_string().contains("the geometry is empty")), "{name}: {:?}", doc.warnings.iter().map(|d| d.to_string()).collect::<Vec<_>>());
         let a = eval(&mut doc, 0.9);
         let b = eval(&mut doc, 0.9);
-        assert!(!a.meshes.is_empty() || !a.points.is_empty() || name == &"burst" || name == &"sparks", "{name} draws nothing");
+        assert!(!a.meshes.is_empty() || !a.points.is_empty() || engine || name == &"burst" || name == &"sparks", "{name} draws nothing");
         assert_eq!(a.meshes.iter().map(|m| m.instances.clone()).collect::<Vec<_>>(), b.meshes.iter().map(|m| m.instances.clone()).collect::<Vec<_>>(), "{name} is deterministic");
     }
 }

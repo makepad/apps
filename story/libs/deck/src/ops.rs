@@ -648,9 +648,6 @@ fn nested_ctor(id: &str, rev: &str, length: f64) -> String {
 /// The most bullets a text slide lays out.
 pub const MAX_BULLETS: usize = 12;
 
-/// The preset a title slide's background is: a slow generative galaxy.
-const TITLE_BACKGROUND: &str = "04_galaxy";
-
 fn build(source: &str, name: &str, cut: &NewCut) -> Result<Built, String> {
     let mut namer = Namer { source, taken: Vec::new() };
     let mut lets = String::new();
@@ -676,7 +673,6 @@ fn build(source: &str, name: &str, cut: &NewCut) -> Result<Built, String> {
                 return Err("a title slide needs a `title`".into());
             }
             let headline = namer.take(&format!("{name}_title"));
-            let background = namer.take(&format!("{name}_bg"));
             let sub = subtitle.as_ref().filter(|text| !text.trim().is_empty()).map(|_| namer.take(&format!("{name}_sub")));
             let main = namer.take(&format!("{name}_main"));
             let out = namer.take(&format!("{name}_out"));
@@ -685,11 +681,10 @@ fn build(source: &str, name: &str, cut: &NewCut) -> Result<Built, String> {
                 "Title{{text: {} span: [0.0, 8.0]{anchor} font_size: keys([0.0, 112.0], [4.0, 124.0, @ease_in_out], [8.0, 112.0, @ease_in_out])}}",
                 source::string_literal(title)
             ));
-            add(&mut lets, &mut members, &background, format!("Fx{{input: {headline}.out(@frame) effect: \"{TITLE_BACKGROUND}\" span: [0.0, 8.0]}}"));
             if let (Some(id), Some(text)) = (&sub, subtitle) {
                 add(&mut lets, &mut members, id, format!("Title{{text: {} span: [0.0, 8.0] anchor: vec2(0.5, 0.58) font_size: 52.0}}", source::string_literal(text)));
             }
-            let mut layers = vec![&background, &headline];
+            let mut layers = vec![&headline];
             layers.extend(sub.as_ref());
             add(&mut lets, &mut members, &main, stack_of(&layers));
             add(&mut lets, &mut members, &out, format!("CutOutput{{frame: {main}.out(@frame)}}"));
@@ -786,7 +781,7 @@ pub fn new_deck_source(title: &str) -> Result<String, String> {
     }
     let built = build("", "title", &NewCut::Title { title: title.to_string(), subtitle: None })?;
     let source = format!(
-        "use mod.flow.*\nuse mod.cut.*\nuse mod.deck.*\n\n{}\nDeck{{\n    title: {}\n    output: {{width: 1920 height: 1080}}\n    transition: transition(0.6, \"101_trans_dissolve\")\n    slides: [\n        Slide{{\n            name: @title\n            cut: {}\n        }}\n    ]\n}}\n",
+        "use mod.flow.*\nuse mod.cut.*\nuse mod.deck.*\n\n{}\nDeck{{\n    title: {}\n    output: {{width: 1920 height: 1080}}\n    transition: transition(0.6, \"\")\n    slides: [\n        Slide{{\n            name: @title\n            cut: {}\n        }}\n    ]\n}}\n",
         built.lets,
         source::string_literal(title),
         flow_text((1920, 1080), &built, "        ")

@@ -588,33 +588,55 @@ fn set_layer_dials(view: &mut dyn EffectView, params: &[(String, f64)]) {
 mod tests {
     use super::*;
 
-    /// A MOTION LAYER DRIVES THE DIALS THE CARD DOES: `p1`..`p3` go to the
-    /// document's first three dials in its list order (here p5, p0, p9),
-    /// `p4` to the host's lever p3, below 0 leaves a dial to the document,
-    /// and no other slot is touched.
+    /// A view that keeps the dials its host set.
+    #[derive(Default)]
+    struct Dials {
+        card: Vec<Option<f32>>,
+        lever: Option<f32>,
+    }
+
+    impl EffectView for Dials {
+        fn set_linear_output(&mut self, _: bool) {}
+        fn wants_deck_inputs(&self) -> bool {
+            false
+        }
+        fn set_input_texture(&mut self, _: usize, _: Option<Texture>) {}
+        fn set_card_dials(&mut self, card: &[Option<f32>], lever: Option<f32>) {
+            (self.card, self.lever) = (card.to_vec(), lever);
+        }
+        fn set_signals(&mut self, _: [f32; 4]) {}
+        fn set_audio(&mut self, _: Option<makepad_audio_reactive::AudioFrame>) {}
+        fn set_speed_scale(&mut self, _: f32) {}
+        fn set_bpm(&mut self, _: f64) {}
+        fn set_time(&mut self, _: &mut Cx, _: f64, _: f64, _: f64) {}
+        fn render_live(&mut self, _: &mut Cx2d, _: DVec2) -> Option<Texture> {
+            None
+        }
+        fn live_passes(&self) -> Option<(DrawPassId, DrawPassId)> {
+            None
+        }
+        fn live_output_painted(&self, _: &Cx, _: u64) -> bool {
+            true
+        }
+        fn live_output_exact(&self) -> bool {
+            true
+        }
+        fn user_override(&self) -> Vec<Option<f32>> {
+            Vec::new()
+        }
+    }
+
+    /// A MOTION LAYER DRIVES THE CARD'S DIALS: `p1`..`p3` are the card's
+    /// three dials and `p4` the lever, below 0 leaves a dial to the
+    /// document, and other parameters (`speed`) are not dials. (Which of
+    /// a document's dials the card's reach is the effect pack's.)
     #[test]
-    fn a_shader_layer_drives_the_dials_in_list_order_and_p4_the_lever() {
-        makepad_stage_vj_pack::install();
-        let mut cx = Cx::new(Box::new(|_, _| {}));
-        cx.with_vm(|vm| {
-            makepad_widgets::script_mod(vm);
-            makepad_content_packs::script_mod(vm);
-        });
-        let source = "{\n    engine: \"screen\"\n    dials: [{name: \"B\", bind: \"p5\", default: 0.2}, {name: \"A\", bind: \"p0\", default: 0.1}, {name: \"C\", bind: \"p9\", default: 0.3}, {name: \"D\", bind: \"p1\"}]\n}";
-        let prepared = packs::library().expect("the VJ pack").prepare(&mut cx, "layer_dials", source).expect("the document loads");
-        let built = (prepared.build)();
-        let mut view = (prepared.install)(&mut cx, built);
+    fn a_shader_layer_drives_the_card_dials_and_p4_the_lever() {
+        let mut view = Dials::default();
         let params: Vec<(String, f64)> = [("p3", 0.4), ("p1", 0.9), ("p2", -1.0), ("p4", 0.7), ("speed", 2.0)].iter().map(|(n, v)| (n.to_string(), *v)).collect();
-        set_layer_dials(view.as_mut(), &params);
-        let slots = view.user_override().len();
-        let mut want = vec![None; slots];
-        want[5] = Some(0.9);
-        want[9] = Some(0.4);
-        want[3] = Some(0.7);
-        assert_eq!(view.user_override(), want, "p1 -> p5, p2 left, p3 -> p9, p4 -> the lever");
-        set_layer_dials(view.as_mut(), &[("p2".to_string(), 0.5)]);
-        let mut want = vec![None; slots];
-        want[0] = Some(0.5);
-        assert_eq!(view.user_override(), want, "an unset dial and an unset p4 leave theirs to the document");
+        set_layer_dials(&mut view, &params);
+        assert_eq!((view.card.as_slice(), view.lever), (&[Some(0.9), None, Some(0.4)][..], Some(0.7)), "p1, p2 left, p3; p4 the lever");
+        set_layer_dials(&mut view, &[("p2".to_string(), 0.5)]);
+        assert_eq!((view.card.as_slice(), view.lever), (&[None, Some(0.5), None][..], None), "an unset dial and an unset p4 leave theirs to the document");
     }
 }

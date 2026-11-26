@@ -24,7 +24,7 @@ const RENDERER: &[&str] = &[
     "apps/apps/engine/motion", "apps/apps/engine/motion_draw",
     "apps/apps/engine/kinetic_type", "apps/apps/engine/kinetic_kits",
     "apps/apps/story/libs/edit_render", "apps/apps/engine/render_kit",
-    "apps/apps/stage/libs/vj_fx", "apps/apps/engine/motion3d",
+    "apps/apps/engine/motion3d",
     "apps/apps/story/libs/cut",
 ];
 

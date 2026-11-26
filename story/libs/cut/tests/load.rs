@@ -50,10 +50,10 @@ fn loads_the_spec_example() {
     assert_eq!(run.render_id, "ast_rbzhbuglyvqk6nprgjwvl2o33q");
 
     let CutNodeKind::Transition { a, b, effect, mix: None, .. } = &doc.node("wipe").unwrap().kind else { panic!() };
-    assert_eq!((a.as_ref().unwrap().node.as_str(), b.as_ref().unwrap().node.as_str(), effect.as_str()), ("intro", "demo", "vjfx/zoom_blur"));
+    assert_eq!((a.as_ref().unwrap().node.as_str(), b.as_ref().unwrap().node.as_str(), effect.as_str()), ("intro", "demo", ""));
 
     let CutNodeKind::Fx { params, effect: EffectRef::Preset(effect), .. } = &doc.node("glow").unwrap().kind else { panic!() };
-    assert_eq!(effect, "vjfx/bloom");
+    assert_eq!(effect, "kit/bloom");
     let Animated::Keys(keys) = &params[0] else { panic!() };
     assert_eq!(keys.points, [KeyPoint::new(0.0, [0.2], Ease::Linear), KeyPoint::new(3.0, [0.8], Ease::EaseOut)]);
 

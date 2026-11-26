@@ -16,11 +16,9 @@ name = "makepad-story-player"
 path = "src/main.rs"
 
 [features]
-default = ["scene3d", "vj"]
+default = ["scene3d"]
 # Scene3D, Seq3D and Text3D layers (motion3d).
 scene3d = ["makepad-motion/scene3d", "makepad-motion-draw/scene3d"]
-# vj_fx presets: Shader layers naming a preset (the VJ effect pack).
-vj = ["dep:makepad-stage-vj-pack"]
 # One film built in: the film builder's pack (`MAKEPAD_FILM_PACK` names it)
 # embedded in the binary, read without copies; the song streams beside the
 # page.
@@ -38,7 +36,6 @@ makepad-motion-draw = { path = "../../../../apps/engine/motion_draw", default-fe
 makepad-stage-motion3d = { path = "../../../../apps/engine/motion3d", default-features = false }
 # Effects and KineticText through the packs this player installs.
 makepad-content-packs = { path = "../../../../apps/engine/content_packs" }
-makepad-stage-vj-pack = { path = "../../../../apps/stage/libs/vj_pack", optional = true }
 makepad-kinetic-pack = { path = "../../../../apps/stage/libs/kinetic_pack" }
 # Kernels generated as wasm and linked into this module's table (wasm32).
 makepad-script-compute = { path = "../../../../../platform/script/compute", features = ["vm"] }

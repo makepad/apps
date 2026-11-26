@@ -41,9 +41,8 @@ use std::path::PathBuf;
 
 app_main!(App);
 
-/// The frame tool draws Stage's documents: the VJ effect and kinetic text packs.
+/// The frame tool draws documents with the kinetic text pack.
 fn install_packs() {
-    makepad_stage_vj_pack::install();
     makepad_kinetic_pack::install();
 }
 

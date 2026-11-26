@@ -102,8 +102,6 @@ impl AppMain for App {
         // by their web paths, before the theme asks for them.
         #[cfg(feature = "film")]
         bundle::provide_pack_resources(vm.host.cx_mut(), FILM_PACK);
-        #[cfg(feature = "vj")]
-        makepad_stage_vj_pack::install();
         makepad_kinetic_pack::install();
         makepad_widgets::script_mod(vm);
         makepad_content_packs::script_mod(vm);

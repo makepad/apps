@@ -231,6 +231,20 @@ pub fn inspect_motion(source: &str, name: &str, resolver: Option<&mut dyn MediaR
         let motion::LayerKind::Shader { program: motion::ShaderProgram::Preset(name), text, .. } = &layer.kind else { continue };
         let bare = name.strip_prefix("vjfx/").unwrap_or(name);
         match packs::resolve(bare) {
+            // A KineticText draws on a kinetic text pack's kit.
+            None if text.is_some() => {
+                let text_packs = makepad_content_packs::text_packs();
+                if !text_packs.iter().any(|pack| pack.has_kit(name)) {
+                    issues.push(place(
+                        Issue::new(Severity::Error, "effect.unknown", format!("there is no kinetic type kit `{bare}`")).hint(if text_packs.is_empty() {
+                            makepad_content_packs::text::missing(bare)
+                        } else {
+                            "`makepad-motion kinetic` lists the kits".to_string()
+                        }),
+                        &layer.path,
+                    ));
+                }
+            }
             None => issues.push(place(
                 Issue::new(Severity::Error, "effect.unknown", format!("there is no bundled effect `{name}`")).hint(if makepad_content_packs::effect_packs().is_empty() {
                     packs::missing("a vjfx/ preset")
@@ -581,7 +595,6 @@ mod tests {
 
     #[test]
     fn a_motion_document_is_inspected_over_time() {
-        makepad_stage_vj_pack::install();
         let report = inspect_motion(DOC, "t.motion.splash", None, &InspectOptions::default());
         let codes: Vec<(&str, Option<&str>)> = report.issues.iter().map(|i| (i.code.as_str(), i.node.as_deref())).collect();
         assert!(report.ok(), "{}", report.to_text());
@@ -595,7 +608,6 @@ mod tests {
 
     #[test]
     fn a_full_scenes_model_resolves_through_the_media_table() {
-        makepad_stage_vj_pack::install();
         let dir = std::env::temp_dir().join(format!("edit_tools_motion_glb_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let glb = dir.join("car.glb");
@@ -617,7 +629,6 @@ mod tests {
     /// for another tool's word.
     #[test]
     fn a_scenes_unread_fields_are_reported_at_their_lines() {
-        makepad_stage_vj_pack::install();
         let doc = "use mod.motion.*; use mod.scene; Motion{size: vec2(640, 360) duration: 2.0 layers: [\n\
                    Scene3D{camera: Camera{position: vec3(0, 0, 6)} lights: [scene.PointLight{power: 3}]\n\
                    children: [scene.Mesh{geometry: scene.BoxGeometry{} colour: #ff0000}]}]}";
@@ -629,15 +640,19 @@ mod tests {
         assert!(report.ok(), "warnings only: {}", report.to_text());
     }
 
+    /// A KineticText draws on the kinetic text pack's kit; a VJ preset with
+    /// no effect pack installed is reported as needing it.
+    #[cfg(feature = "packs")]
     #[test]
-    fn kinetic_text_with_its_own_words_is_seekable() {
-        makepad_stage_vj_pack::install();
-        let seekable = "use mod.motion.*; Motion{size: vec2(640, 360) duration: 2.0 layers: [KineticText{preset: \"340_clock_flip\" text: \"10:59\"}]}";
-        let report = inspect_motion(seekable, "clock.splash", None, &InspectOptions::default());
-        assert!(!report.issues.iter().any(|i| i.code == "effect.not_seekable"), "{}", report.to_text());
-        let refused = "use mod.motion.*; Motion{size: vec2(640, 360) duration: 2.0 layers: [Shader{effect: \"vjfx/01_fireworks\"}]}";
-        let report = inspect_motion(refused, "fw.splash", None, &InspectOptions::default());
-        assert!(report.issues.iter().any(|i| i.code == "effect.not_seekable"), "{}", report.to_text());
+    fn kinetic_text_draws_on_its_kit_and_a_preset_without_its_pack_is_reported() {
+        makepad_kinetic_pack::install();
+        let kinetic = "use mod.motion.*; Motion{size: vec2(640, 360) duration: 2.0 layers: [KineticText{preset: \"340_clock_flip\" text: \"10:59\"}]}";
+        let report = inspect_motion(kinetic, "clock.splash", None, &InspectOptions::default());
+        assert!(!report.issues.iter().any(|i| i.code.starts_with("effect.")), "{}", report.to_text());
+        let vj = "use mod.motion.*; Motion{size: vec2(640, 360) duration: 2.0 layers: [Shader{effect: \"vjfx/01_fireworks\"}]}";
+        let report = inspect_motion(vj, "fw.splash", None, &InspectOptions::default());
+        let issue = report.issues.iter().find(|i| i.code == "effect.unknown").unwrap_or_else(|| panic!("{}", report.to_text()));
+        assert!(issue.hint.as_deref().is_some_and(|hint| hint.contains("needs the VJ effect pack")), "{issue:?}");
     }
 
     fn codes(source: &str) -> Vec<(String, Option<String>)> {
@@ -647,7 +662,6 @@ mod tests {
 
     #[test]
     fn empty_heads_tails_and_gaps_are_reported() {
-        makepad_stage_vj_pack::install();
         let doc = r#"use mod.motion.*; Motion{size: vec2(1920, 1080) duration: 8.0 fps: 30 background: #000000 layers: [
             Rect{at: vec2(0, 0) size: vec2(1920, 1080) fill: #101010}
             Text{text: "One" size: 120 at: vec2(960, 500) align: @center span: [1.0, 2.0]}
@@ -667,7 +681,6 @@ mod tests {
 
     #[test]
     fn a_final_state_clipped_or_outside_the_margins_is_reported_and_fit_fixes_it() {
-        makepad_stage_vj_pack::install();
         let wide = r#"use mod.motion.*; Motion{size: vec2(1080, 1920) duration: 3.0 fps: 30 layers: [
             Text{text: "This headline is far too wide to fit" size: 140 at: vec2(540, 900) align: @center}
         ]}"#;
@@ -684,7 +697,6 @@ mod tests {
 
     #[test]
     fn text_that_never_holds_is_noted() {
-        makepad_stage_vj_pack::install();
         let moving = r#"use mod.motion.*; Motion{size: vec2(1920, 1080) duration: 4.0 fps: 30 layers: [
             Text{text: "Always moving" size: 100 at: vec2(960, 500) align: @center x: tween(-200, 200, 0, 4)}
         ]}"#;
@@ -697,7 +709,6 @@ mod tests {
 
     #[test]
     fn motion_load_errors_keep_their_place_and_hint() {
-        makepad_stage_vj_pack::install();
         let report = inspect_motion("use mod.motion.*; Motion{\n  size: vec2(100, 100) duration: 1.0\n  layers: [Rect{sise: vec2(1, 1)}]\n}", "bad.splash", None, &InspectOptions::default());
         assert!(!report.ok());
         let issue = &report.issues[0];
@@ -706,7 +717,6 @@ mod tests {
 
     #[test]
     fn a_motion_timeline_lists_inputs_and_layers() {
-        makepad_stage_vj_pack::install();
         let timeline = timeline_motion(DOC).unwrap();
         assert_eq!(timeline.frames, 60);
         assert_eq!(timeline.inputs, vec![("headline".to_string(), "\"Hello\"".to_string())]);
@@ -717,7 +727,6 @@ mod tests {
 
     #[test]
     fn layout_checks_use_the_existing_inspect_report_and_options() {
-        makepad_stage_vj_pack::install();
         let source = include_str!("../../../../../apps/engine/motion/fixtures/inspect/strokes.splash");
         let report = inspect_motion(source, "strokes.splash", None, &InspectOptions::default());
         assert!(report.ok(), "{}", report.to_text());
@@ -735,7 +744,6 @@ mod tests {
     /// the document and the fix, as text and as JSON.
     #[test]
     fn inspect_reports_pops_with_their_time_layer_and_fix() {
-        makepad_stage_vj_pack::install();
         let source = include_str!("../../../../../apps/engine/motion/fixtures/inspect/pops.splash");
         let report = inspect_motion(source, "pops.splash", None, &InspectOptions::default());
         let pops: Vec<(&str, Option<&str>, Option<(f64, f64)>)> = report.issues.iter().filter(|i| i.code.starts_with("layer.pop")).map(|i| (i.code.as_str(), i.node.as_deref(), i.at)).collect();
@@ -752,7 +760,6 @@ mod tests {
     /// `frame --names`: each drawn layer's box and label at the time.
     #[test]
     fn frame_layers_are_the_drawn_layers_with_their_boxes() {
-        makepad_stage_vj_pack::install();
         let source = include_str!("../../../../../apps/engine/motion/fixtures/inspect/pops.splash");
         let layers = frame_layers(source, 2.5).unwrap();
         let labels: Vec<&str> = layers.iter().map(|l| l.label.as_str()).collect();
@@ -767,7 +774,6 @@ mod tests {
 
     #[test]
     fn timeline_text_and_scenes_preserve_visibility_gaps() {
-        makepad_stage_vj_pack::install();
         let source = include_str!("../../../../../apps/engine/motion/fixtures/inspect/timeline.splash");
         let timeline = timeline_motion(source).unwrap();
         let text = timeline.to_text();

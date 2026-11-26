@@ -479,11 +479,10 @@ mod tests {
 
     #[test]
     fn the_timeline_lists_scenes_lanes_and_wiring() {
-        makepad_stage_vj_pack::install();
         let nodes = format!(
             "let a = Clip{{src: {a} span: [0.0, 2.5] fit: @fill}}\n\
              let b = Clip{{src: {b} in: 0.5 span: [1.5, 2.5] fit: @fit track: 1}}\n\
-             let w = Transition{{a: a.out(@frame) b: b.out(@frame) effect: \"vjfx/102_trans_wipe\" span: [1.5, 1.0]}}\n\
+             let w = Transition{{a: a.out(@frame) b: b.out(@frame) effect: \"\" span: [1.5, 1.0]}}\n\
              let title = Title{{text: \"Hello\" span: [0.5, 3.0] anchor: vec2(0.5, 0.85) font_size: 28 track: 2}}\n\
              let top = Stack{{layers: [w.out(@frame), title.out(@frame)]}}\n\
              let music = AudioClip{{src: {a} span: [0.0, 4.0] gain: keys([0.0, 0.0], [0.5, 1.0])}}\n\
@@ -500,7 +499,7 @@ mod tests {
         assert_eq!(timeline.scenes[2].nodes, vec!["a", "b", "title", "w", "music"]);
         let text = timeline.to_text();
         assert!(text.contains("V2  b"), "{text}");
-        assert!(text.contains("vjfx/102_trans_wipe from a to b"), "{text}");
+        assert!(text.contains("dissolve from a to b"), "{text}");
         assert!(text.contains("top <- w, title"), "{text}");
         assert!(text.contains("gain keys(2)"), "{text}");
         let json = timeline.to_json().to_json();

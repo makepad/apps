@@ -122,24 +122,3 @@ fn convert(fx: &FxMesh, p: &EngineParams) -> Mesh {
     }
     m
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[cfg(feature = "packs")]
-    #[test]
-    fn engines_build_valid_deterministic_meshes() {
-        // the engines are the effect pack's, which a host installs (the tool does)
-        makepad_stage_vj_pack::install();
-        for kind in [EngineKind::Tree, EngineKind::Metaballs, EngineKind::Ribbons] {
-            let p = EngineParams { kind, count: if kind == EngineKind::Tree { 1 } else { 6 }, ..EngineParams::default() };
-            let a = build(&p, 1.25);
-            a.validate().unwrap();
-            assert!(a.triangle_count() > 10, "{kind:?}");
-            assert_eq!(a, build(&p, 1.25), "{kind:?} is a pure function of t");
-        }
-        let p = EngineParams { kind: EngineKind::Metaballs, count: 5, ..EngineParams::default() };
-        assert_ne!(build(&p, 0.0).positions, build(&p, 2.0).positions, "metaballs move");
-    }
-}

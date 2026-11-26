@@ -1,8 +1,7 @@
 # makepad-story-doc-player: one Stage document (a film's cut, a Motion
 # document or a presentation deck) played full-window with its sound, by the
 # engines Stage draws and mixes it with (the cut renderer's engine and
-# compositor, Motion, kinetic type, the vj_fx effects, the audio engine, the
-# script VM) and none of Stage's editor, library, store, AI or chrome.
+# compositor, Motion, kinetic type, the audio engine, the script VM) and none of Stage's editor, library, store, AI or chrome.
 #
 # Deterministic mode (`--deterministic`) steps the clock along the timeline
 # one frame at a time and draws every frame exactly (locked time, every asset
@@ -31,9 +30,8 @@ makepad-story-deck = { path = "../../libs/deck", default-features = false }
 # The cut engine and compositor, the slide mixer and the mixdown; no store,
 # encoder or model host.
 makepad-story-edit-render = { path = "../../libs/edit_render", default-features = false }
-# Stage's documents draw with the VJ effect and kinetic text packs installed.
+# Documents draw with the kinetic text pack installed.
 makepad-content-packs = { path = "../../../../apps/engine/content_packs" }
-makepad-stage-vj-pack = { path = "../../../../apps/stage/libs/vj_pack" }
 makepad-kinetic-pack = { path = "../../../../apps/stage/libs/kinetic_pack" }
 # The audio engine the sound plays through (an AudioDeck into the device).
 makepad-stage-live-audio = { path = "../../../../apps/stage/libs/live_audio" }

@@ -18,8 +18,8 @@ use makepad_story_cut::{CutDoc, CutNode, CutNodeKind, MediaRef, SourceTime, Span
 
 /// A new transition's length, seconds.
 pub const DEFAULT_TRANSITION: f64 = 1.0;
-/// cmd-T's transition.
-pub const DEFAULT_PRESET: &str = "101_trans_dissolve";
+/// cmd-T's transition: the dissolve (a transition without a preset).
+pub const DEFAULT_PRESET: &str = "";
 
 /// A transition planned on a cut: the cut, where it lands, and what the
 /// status line says about it.

@@ -19,9 +19,9 @@ path = "src/bin/makepad-edit-tools/main.rs"
 
 [features]
 default = ["packs"]
-# The `makepad-edit-tools` tool installs Stage's VJ effect and kinetic text
-# packs; the library checks and draws effects only through the interface.
-packs = ["dep:makepad-stage-vj-pack", "dep:makepad-kinetic-pack", "makepad-story-edit-render/packs"]
+# The `makepad-edit-tools` tool installs the kinetic text pack; the library
+# checks and draws effects only through the interface.
+packs = ["dep:makepad-kinetic-pack", "makepad-story-edit-render/packs"]
 
 [dependencies]
 # The one loudness meter.
@@ -32,7 +32,6 @@ makepad-story-cut = { path = "../cut" }
 makepad-story-edit-render = { path = "../edit_render", default-features = false, features = ["store", "export", "models"] }
 # Effect presets and their text-level seekability, from the installed packs.
 makepad-content-packs = { path = "../../../../apps/engine/content_packs" }
-makepad-stage-vj-pack = { path = "../../../../apps/stage/libs/vj_pack", optional = true }
 makepad-kinetic-pack = { path = "../../../../apps/stage/libs/kinetic_pack", optional = true }
 # Motion documents: loading, diagnostics, evaluation.
 makepad-motion = { path = "../../../../apps/engine/motion", features = ["scene3d"] }
@@ -49,7 +48,3 @@ makepad-asset-data = { path = "../../../../apps/engine/asset/data" }
 makepad-strict-json = { path = "../../../../../libs/strict_json" }
 # PNG output of frames, strips and onion trails.
 makepad-zune-png = { path = "../../../../../libs/zune/zune-png", version = "0.5.2" }
-
-[dev-dependencies]
-# The tests check cuts naming VJ presets.
-makepad-stage-vj-pack = { path = "../../../../apps/stage/libs/vj_pack" }

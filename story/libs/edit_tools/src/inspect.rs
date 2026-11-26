@@ -991,7 +991,6 @@ pub(crate) mod tests {
 
     #[test]
     fn a_load_error_is_reported_at_its_place_with_a_fix() {
-        makepad_stage_vj_pack::install();
         let doc = edit("let t = Title{text: \"hi\" span: [0.0, 1.0] anchr: vec2(0.5, 0.5)}\nlet out = CutOutput{frame: t.out(@frame)}", "t, out", "{width: 640 height: 360 fps: 30}", 1.0);
         let report = inspect(&doc, None, &InspectOptions::default());
         assert!(!report.ok());
@@ -1006,7 +1005,6 @@ pub(crate) mod tests {
 
     #[test]
     fn a_clean_edit_has_no_errors_and_notes_what_it_could_not_check() {
-        makepad_stage_vj_pack::install();
         let doc = edit(
             "let t = Title{text: \"Hello\" span: [0.0, 2.0] anchor: vec2(0.5, 0.5) font_size: 40}\nlet out = CutOutput{frame: t.out(@frame)}",
             "t, out",
@@ -1021,7 +1019,6 @@ pub(crate) mod tests {
 
     #[test]
     fn overflow_outside_safe_zones_gaps_and_unknown_effects_are_found() {
-        makepad_stage_vj_pack::install();
         let nodes = "let wide = Title{text: \"This headline is far too long for a phone\" span: [0.0, 2.0] anchor: vec2(0.5, 0.5) font_size: 120}\n\
                      let low = Title{text: \"Buy\" span: [0.0, 2.0] anchor: vec2(0.5, 0.95) font_size: 60 track: 1}\n\
                      let off = Title{text: \"x\" span: [0.0, 2.0] anchor: vec2(1.4, 0.5) track: 2}\n\
@@ -1037,7 +1034,7 @@ pub(crate) mod tests {
         let gap = report.issues.iter().find(|issue| issue.code == "frame.gap").unwrap();
         assert_eq!(gap.at, Some((2.0, 3.0)));
         let bloom = report.issues.iter().find(|issue| issue.code == "effect.unknown").unwrap();
-        assert!(bloom.hint.as_deref().unwrap().contains("bloom"), "{bloom:?}");
+        assert!(bloom.hint.as_deref().unwrap().contains("needs the VJ effect pack"), "no effect pack is installed: {bloom:?}");
         assert!(!report.ok());
         let text = report.to_text();
         assert!(text.contains("t.splash:"), "{text}");
@@ -1045,14 +1042,13 @@ pub(crate) mod tests {
 
     #[test]
     fn overlaps_on_one_row_are_warned_unless_a_transition_joins_them() {
-        makepad_stage_vj_pack::install();
         let a_ref = asset_ref(0x0a);
         let nodes = format!(
             "let a = Clip{{src: {a_ref} span: [0.0, 2.0]}}\n\
              let b = Clip{{src: {a_ref} span: [1.5, 1.5]}}\n\
              let c = Clip{{src: {a_ref} span: [3.0, 1.0]}}\n\
              let d = Clip{{src: {a_ref} span: [3.5, 0.02]}}\n\
-             let w = Transition{{a: a.out(@frame) b: b.out(@frame) effect: \"vjfx/102_trans_wipe\" span: [1.5, 0.5]}}\n\
+             let w = Transition{{a: a.out(@frame) b: b.out(@frame) effect: \"\" span: [1.5, 0.5]}}\n\
              let s = Stack{{layers: [w.out(@frame), c.out(@frame), d.out(@frame)]}}\n\
              let out = CutOutput{{frame: s.out(@frame)}}"
         );
@@ -1065,21 +1061,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_non_seekable_preset_is_refused() {
-        makepad_stage_vj_pack::install();
-        // Find a bundled preset the text scan refuses.
-        let refused = packs::presets().into_iter().find(|(_, source)| effect_refusal(source, false).is_some()).map(|(name, _)| name).unwrap();
-        let nodes = format!(
-            "let t = Title{{text: \"a\" span: [0.0, 1.0]}}\nlet fx = Fx{{input: t.out(@frame) effect: \"vjfx/{refused}\" span: [0.0, 1.0]}}\nlet out = CutOutput{{frame: fx.out(@frame)}}"
-        );
-        let doc = edit(&nodes, "t, fx, out", "{width: 640 height: 360 fps: 30}", 1.0);
-        let report = inspect(&doc, None, &InspectOptions::default());
-        assert!(codes(&report).contains(&("effect.not_seekable", Severity::Error)), "{}", report.to_text());
-    }
-
-    #[test]
     fn missing_media_is_found_through_the_resolver() {
-        makepad_stage_vj_pack::install();
         let nodes = format!("let a = Clip{{src: {} span: [0.0, 1.0]}}\nlet out = CutOutput{{frame: a.out(@frame)}}", asset_ref(0x0a));
         let doc = edit(&nodes, "a, out", "{width: 640 height: 360 fps: 30}", 1.0);
         let mut media = makepad_story_edit_render::LocalMedia::new();
@@ -1091,7 +1073,6 @@ pub(crate) mod tests {
 
     #[test]
     fn a_graphic_s_motion_document_is_checked_with_its_params() {
-        makepad_stage_vj_pack::install();
         let dir = std::env::temp_dir().join(format!("edit_tools_graphic_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let motion = dir.join("bad.motion.splash");

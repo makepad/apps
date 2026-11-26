@@ -39,7 +39,7 @@ use mod.cut.*
 let bg    = Graphic{src: graphic("plates/background.splash") span: [0.0, 30.0] fit: @fill}
 let hook  = Graphic{src: graphic("plates/hook.splash") span: [0.0, 4.0] params: {headline: "Start here"}}
 let demo  = Clip{src: graphic("media/demo.mp4") in: 0.0 span: [4.0, 8.0] fit: @fill}
-let cut   = Transition{a: hook.out(@frame) b: demo.out(@frame) effect: "101_trans_dissolve" span: [3.6, 0.8]}
+let cut   = Transition{a: hook.out(@frame) b: demo.out(@frame) effect: "" span: [3.6, 0.8]}
 let main  = Stack{layers: [bg.out(@frame), cut.out(@frame)]}
 let vo    = VoiceOver{voice: {engine: @kokoro id: "bm_daniel" speed: 1.0}
                       lines: [line("Start with one tap.", 0.4) line("Type, and save as you go.", 4.3)]}
@@ -114,7 +114,7 @@ Motion{
 | `Text` | `text font size color align valign wrap line_height tracking by stagger feather feather_side`; `font` is a face value `Font{family: "Inter" weight: 800 italic: true axes: {wdth: 90}}` (a string is an error); keyable axes `wdth wght slnt axes: {GRAD: 50}` over the Font's; `inside` (layer shown only inside the letters); typewriter `reveal caret caret_color`; count-up `number decimals grouping prefix suffix tabular`; box hugging the text `plate plate_pad plate_radius plate_stroke plate_width plate_reveal plate_each` |
 | `Image` / `Video` | `src size fit` (`Video` + `in speed`) |
 | `Group` | `layers mask mask_mode(@alpha/@inverse/@luma/@luma_inverse) mask_feather stagger size` (§2d) |
-| `Shader` | `effect: "…"` (vj_fx look) or `pixel: fn() {…}`, `params speed size`, `input: @below`: living backgrounds, grain, audio-reactive looks, lenses |
+| `Shader` | `effect: "…"` (a render-kit look, `"kit/grain"`, or an installed effect pack's preset) or `pixel: fn() {…}`, `params speed size`, `input: @below`: living backgrounds, grain, audio-reactive looks, lenses |
 | `Scene3D` | `model: asset(…)` (GLB) `camera lights nodes materials background exposure size`, or a full scene document (MOTION3D.md; §3) |
 | `Widget` | `ui: fn(props) { View{…} }` (Splash widget DSL, reads `props.name`) `props size`: UI that must look real |
 | `Vector` | `svg:` / `icon: "stage/play"` / `src:`, `size parts draw_on stagger trace fill stroke feather feather_side` (§2b) |
@@ -612,7 +612,7 @@ Motion{duration: 3 background: #10141b layers: [
 
 - **Vector shapes and type** carry messages; one focal element per scene. **Shader**: cheap full-frame life (slow gradients, grain, light leaks, beat-pulsed glow), low contrast behind type. **Scene3D** hero: one model, slow orbit or push-in, key + fill. **Widget**: UI that must look exact. **Video/Image**: context, scrimmed under type. Never stack three media in one scene.
 - **Scene3D as one world** for lyric films, explainers, diagram/wireframe worlds, landscapes, data surfaces: one world with camera moves beats cuts between flat panels. Build it from primitives (MOTION3D.md "Build worlds from primitives"; start from `engine/motion3d/showcase/descent/descent.splash`), with material `hooks` for isolines, grids and hatching as shader code.
-- Custom looks/transitions: vj_fx Splash documents that are bounded functions of `time` and `beat` (no feedback, no integration), else unseekable and refused in edits. A Motion document over a cut is a graphic transition (shape wipe, stripe push).
+- Custom looks/transitions: effect pack documents (Stage's VJ pack) that are bounded functions of `time` and `beat` (no feedback, no integration), else unseekable and refused in edits. A Motion document over a cut is a graphic transition (shape wipe, stripe push).
 
 Read the reference beside this file before writing that kind of layer:
 - [3D scenes](../../motion3d/MOTION3D.md) — `Scene3D{…}` nodes, materials, lights, cameras, instancing, 3D type, GLB models, post, recipes; `makepad-motion check` and inspect check the scenes of a Motion document, `frame`/`strip` draw them; `makepad-motion3d check|strip` for a scene file on its own.
@@ -758,7 +758,7 @@ A world two plates show is one module. A plate another plate replays exports its
 - `@sag` letters droop below the line in turn, then fall away · `@break_through` each line punches through the one before, which drops to a hollow outline · `@fill_frame` tiled edge to edge row by row, crushed into one thin line at `collapse:` (`rows:`; `highlight_color` every third row) · `@unmask` each word a [MASK] pill flipping to reveal it · `@mirror` flips to its mirror image (`mirror: @vertical`: upside down) · `@spark` a spark runs along, letters white-hot then accent [`highlight_color: #ff5a1f`].
 - `@highlight` marker box sweeps behind each line · `@underline` a line sweeps under each line · `@on_path` letters slide along a path [`path: "M 0 300 C 400 0, 800 600, 1200 300"`] · `@word_swap` one slot cycles words, rising in and out [`text: "" words: ["makers", "teams", "you"] hold: 1.2`].
 - Big words in a box [`size: vec2(900, 700)`]: `@stack` stacked, each filling the width · `@grid` two-column grid · `@rotated` every other on its side.
-- `@scramble` junk characters decode · `@split_flap` departures-board flips · `@ticker` news ticker · `@led_ticker` LED board: these four are vj_fx kinetic presets (Rogier's engine) in their own look; for the other 80+ mechanisms use `KineticText{preset: …}`.
+- `@scramble` junk characters decode · `@split_flap` departures-board flips · `@ticker` news ticker · `@led_ticker` LED board: these four are kinetic type kits in their own look; for the other 80+ mechanisms use `KineticText{preset: …}`.
 - `@mask_up` / `@mask_down` each line slides up out of / drops out of its own invisible box, a true line mask: a Group per line masked by its box · `@outline_fill` outline, then fills letter by letter (text minus a slightly shrunk copy, an inverse matte; a self-tracing stroke is a `Vector` of the word with `draw_on`).
 - A variable family (Inter, Roboto Flex, Archivo, …) draws exactly the Font's weight and axes; a static family draws its nearest face. Weight is set on the Font (not keyed); `wght`, `wdth` and `@breathe` animate. Animators are entrances (frame 0 empty): open on content with a negative `start` or a still layer under them.
 

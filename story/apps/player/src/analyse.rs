@@ -344,13 +344,12 @@ impl Analyser {
             }
         }
         // The player's subsystem features this film needs (its cargo
-        // features): Scene3D when a kernel or 3D type was used; the VJ
-        // effects when a Shader layer asked for a vj_fx preset or effect.
+        // features): Scene3D when a kernel or 3D type was used.
         if !self.kernels.is_empty() || self.text3d {
             m.features.insert("scene3d".into());
         }
         if makepad_motion_draw::vj_effects_used() {
-            m.features.insert("vj".into());
+            self.note("warning", "the film names VJ effects (a vjfx/ preset or a library effect), which need the VJ effect pack; the player has none, so it cannot draw them");
         }
         // Per kernel: the size of its scalar and four wide code (the scalar
         // form of the four wide kernels built here only to compare).

@@ -309,7 +309,7 @@ fn a_new_deck_is_one_title_slide_and_a_dissolve() {
     let doc = DeckDoc::load(&source).unwrap();
     assert_eq!(doc.title, "Quarterly review");
     assert_eq!(names(&doc), ["title"]);
-    assert_eq!(doc.transition.effect, "101_trans_dissolve");
+    assert_eq!(doc.transition.effect, "", "the dissolve");
     assert_eq!(doc.transition.seconds, 0.6);
     assert!(source.contains("text: \"Quarterly review\""));
     assert!(new_deck_source("  ").is_err());

@@ -40,7 +40,7 @@ fn a_node_that_comes_and_goes_moves() {
 fn a_clip_an_effect_or_a_transition_moves() {
     let clip = format!("let a = Clip{{src: asset(\"{ID}\", \"{REV}\")}}\nlet out = CutOutput{{frame: a.out(@frame)}}");
     assert!(!cut(&clip, "a, out").picture_is_still());
-    let fx = format!("let a = Still{{src: asset(\"{ID}\", \"{REV}\")}}\nlet f = Fx{{input: a.out(@frame) effect: \"vjfx/grain\"}}\nlet out = CutOutput{{frame: f.out(@frame)}}");
+    let fx = format!("let a = Still{{src: asset(\"{ID}\", \"{REV}\")}}\nlet f = Fx{{input: a.out(@frame) effect: \"kit/grain\"}}\nlet out = CutOutput{{frame: f.out(@frame)}}");
     assert!(!cut(&fx, "a, f, out").picture_is_still());
     let still = format!("let a = Still{{src: asset(\"{ID}\", \"{REV}\")}}\nlet out = CutOutput{{frame: a.out(@frame)}}");
     assert!(cut(&still, "a, out").picture_is_still());

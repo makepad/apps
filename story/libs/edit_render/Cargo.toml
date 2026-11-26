@@ -27,9 +27,9 @@ export = ["dep:makepad-mp4-index", "dep:jpeg-encoder"]
 # Scene3D's modelled props built by Stage's model host (a render waits for
 # them); a player of finished documents draws without it.
 models = ["dep:makepad-stage-model-host", "makepad-stage-motion3d/models", "makepad-motion/models", "makepad-motion-draw/models"]
-# The `makepad-edit-render` tool installs Stage's VJ effect and kinetic text
-# packs; the library draws effects only through the pack interface.
-packs = ["dep:makepad-stage-vj-pack", "dep:makepad-kinetic-pack"]
+# The `makepad-edit-render` tool installs the kinetic text pack; the library
+# draws effects only through the pack interface.
+packs = ["dep:makepad-kinetic-pack"]
 
 [dependencies]
 relax-attr = { path = "../../../../../libs/relax/attr" }
@@ -42,7 +42,6 @@ makepad-story-cut = { path = "../cut" }
 makepad-story-edit-voice = { path = "../edit_voice", default-features = false }
 # Effects and transitions through the packs a host installed (seekable views).
 makepad-content-packs = { path = "../../../../apps/engine/content_packs" }
-makepad-stage-vj-pack = { path = "../../../../apps/stage/libs/vj_pack", optional = true }
 makepad-kinetic-pack = { path = "../../../../apps/stage/libs/kinetic_pack", optional = true }
 # Exact clip frames: `ReadVideo{at}` is the frame at or before `at`; Stage's
 # decoder budget, shared with the VJ decks.
@@ -76,9 +75,5 @@ makepad-mp4-index = { path = "../../../../../libs/mp4_index", optional = true }
 jpeg-encoder = { path = "../../../../../libs/jpeg-encoder", version = "0.6.1", optional = true }
 
 [dev-dependencies]
-# The dial test runs a VJ document through the pack.
-makepad-stage-vj-pack = { path = "../../../../apps/stage/libs/vj_pack" }
-# The transitions test holds the VJ library's transition list to the A -> B law.
-makepad-stage-vj-fx = { path = "../../../../apps/stage/libs/vj_fx", default-features = false }
 # A real store over loopback for the publish test.
 makepad-asset-store = { path = "../../../../apps/engine/asset/store" }

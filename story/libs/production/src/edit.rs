@@ -31,8 +31,8 @@ pub fn transition_secs(bpm: f64) -> f64 {
     ((60.0 / bpm) * 1000.0).round().clamp(300.0, 800.0) / 1000.0
 }
 
-/// The transition preset on the section cuts.
-pub const TRANSITION: &str = "101_trans_dissolve";
+/// The transition on the section cuts: the dissolve (no preset).
+pub const TRANSITION: &str = "";
 
 /// The tempo the beats keep: the median beat length.
 pub fn bpm(beats: &[f64]) -> f64 {
@@ -111,7 +111,7 @@ mod tests {
         // The first scene runs a beat past its section, under the transition.
         assert!(source.contains(&format!("let s_intro1 = Graphic{{src: asset(\"ast_aaaaaaaaaaaaaaaaaaaaaaaaaa\", \"{rev}\") span: [0.000, 5.000] fit: @fill}}")), "{source}");
         assert!(source.contains(&format!("let s_verse1 = Graphic{{src: asset(\"ast_clonebaaaaaaaaaaaaaaaaaaaa\", \"{rev}\") span: [4.500, 15.500] fit: @fill}}")), "{source}");
-        assert!(source.contains("let cut1 = Transition{a: s_intro1.out(@frame) b: s_verse1.out(@frame) effect: \"101_trans_dissolve\" span: [4.500, 0.500]}"), "{source}");
+        assert!(source.contains("let cut1 = Transition{a: s_intro1.out(@frame) b: s_verse1.out(@frame) effect: \"\" span: [4.500, 0.500]}"), "{source}");
         assert!(source.contains("let main = Stack{layers: [conn(1, cut1.out(@frame))]}"), "{source}");
         assert!(source.contains("audio: [conn(1, song.out(@audio))]"), "{source}");
         assert!(source.contains("bpm: 120\n"), "{source}");

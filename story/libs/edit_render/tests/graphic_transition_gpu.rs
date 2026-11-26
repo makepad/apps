@@ -48,7 +48,7 @@ fn a_transition_mixes_two_graphics() {
     std::fs::write(dir.join("media.txt"), format!("{red}=red.splash\n{blue}=blue.splash\n")).unwrap();
     std::fs::write(dir.join("cut.splash"), format!(
         "use mod.flow.*\nuse mod.cut.*\nlet a = Graphic{{src: asset(\"{red}\", \"{rev}\") span: [0.0, 2.5]}}\nlet b = Graphic{{src: asset(\"{blue}\", \"{rev}\") span: [1.5, 2.5]}}\n\
-         let tr = Transition{{a: a.out(@frame) b: b.out(@frame) effect: \"101_trans_dissolve\" span: [1.5, 1.0]}}\nlet st = Stack{{layers: [tr.out(@frame)]}}\nlet out = CutOutput{{frame: st.out(@frame)}}\n\
+         let tr = Transition{{a: a.out(@frame) b: b.out(@frame) effect: \"\" span: [1.5, 1.0]}}\nlet st = Stack{{layers: [tr.out(@frame)]}}\nlet out = CutOutput{{frame: st.out(@frame)}}\n\
          Flow{{\n    kind: @cut\n    output: {{width: 640 height: 360 fps: 30}}\n    duration: 4.0\n    bpm: 120\n    a, b, tr, st, out\n}}\n"
     )).unwrap();
     let out = run(&["render", "--edit", &s("cut.splash"), "--media-file", &s("media.txt"), "--out", &s("out.mp4"), "--dump", &s("."), "--every", "2"]);

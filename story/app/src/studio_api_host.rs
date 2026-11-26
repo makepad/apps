@@ -2771,6 +2771,10 @@ fn effect_arg(effect: &str, transition: bool) -> Result<Result<String, AssetRef>
         let (id, rev) = rest.split_once(':').ok_or_else(|| ToolError::invalid("a library effect is `asset:<asset_id>:<revision>`"))?;
         return Ok(Err(AssetRef { id: id.to_string(), rev: rev.to_string() }));
     }
+    // A transition without a preset is the dissolve.
+    if transition && effect.is_empty() {
+        return Ok(Ok(String::new()));
+    }
     let Some((pack, name, source)) = makepad_content_packs::effects::resolve(effect) else {
         if makepad_content_packs::effect_packs().is_empty() {
             return Err(ToolError::new(ErrorKind::NotAvailable, makepad_content_packs::effects::missing(&format!("`{effect}`"))));

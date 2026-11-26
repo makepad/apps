@@ -49,6 +49,6 @@ Motion{
                 blob(C, vec2(860, 960), vec2(1100, 820), 30, in(@c3), 1.5)
             ]
         }
-        Shader{effect: "vjfx/grain" opacity: 0.06}
+        Shader{effect: "kit/grain" opacity: 0.06}
     ]
 }

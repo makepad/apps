@@ -387,22 +387,23 @@ mod tests {
 
     #[test]
     fn effect_edits_load_for_effects_and_transitions() {
-        makepad_stage_vj_pack::install();
         let dir = std::env::temp_dir().join(format!("edit_tools_cards_{}", std::process::id()));
         let options = StripOptions::default();
-        let effect = packs::presets().into_iter().map(|(n, _)| n).find(|n| !packs::is_transition(n) && crate::inspect::effect_refusal(packs::resolve(n).unwrap().2, false).is_none()).unwrap();
-        let (doc, _) = effect_edit(&EffectSpec::Preset(format!("vjfx/{effect}")), &options, &dir).unwrap();
+        let library = |seed: u8, engine: &str| EffectSpec::Library {
+            asset: AssetRef { id: fixed_id(seed), rev: fixed_rev(&[seed]) },
+            source: format!("{{\n    engine: \"{engine}\"\n}}"),
+        };
+        let (doc, _) = effect_edit(&library(0xe0, "screen"), &options, &dir).unwrap();
         assert!(doc.node("fx").is_some() && doc.node("title").is_some());
-        let transition = packs::presets().into_iter().map(|(n, _)| n).find(|n| packs::is_transition(n)).unwrap();
-        let (doc, _) = effect_edit(&EffectSpec::Preset(transition.to_string()), &options, &dir).unwrap();
+        let (doc, _) = effect_edit(&library(0xe1, "transition"), &options, &dir).unwrap();
         assert!(matches!(doc.node("fx").unwrap().kind, makepad_story_cut::CutNodeKind::Transition { .. }));
+        // A preset is an installed effect pack's; none is installed here.
         assert!(effect_edit(&EffectSpec::Preset("vjfx/nope".into()), &options, &dir).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn kit_params_parse_by_shape() {
-        makepad_stage_vj_pack::install();
         let value = |pair: &str| match kit_param(pair).unwrap().1 {
             Anim::Const(value) => value,
             _ => panic!("{pair} is not a constant"),
@@ -420,7 +421,6 @@ mod tests {
 
     #[test]
     fn the_cards_differ() {
-        makepad_stage_vj_pack::install();
         let (a, b) = (test_card(0, (64, 36)), test_card(1, (64, 36)));
         assert_eq!(a.rgba.len(), 64 * 36 * 4);
         assert_ne!(a.rgba, b.rgba);

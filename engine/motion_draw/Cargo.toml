@@ -14,9 +14,9 @@ default = ["models"]
 # Scene3D's modelled props built by Stage's model host (motion3d's
 # `models`); a player of finished documents turns the defaults off.
 models = ["makepad-stage-motion3d?/models", "makepad-motion/models"]
-# The frame tool's packs: it draws Stage's documents with the VJ effect and
-# kinetic text packs installed (the library itself only knows the interface).
-packs = ["dep:makepad-stage-vj-pack", "dep:makepad-kinetic-pack"]
+# The frame tool's packs: it draws documents with the kinetic text pack
+# installed (the library itself only knows the interface).
+packs = ["dep:makepad-kinetic-pack"]
 # Full Scene3D, Seq3D and Text3D layers, drawn by motion3d.
 scene3d = ["dep:makepad-stage-motion3d", "makepad-motion/scene3d"]
 
@@ -46,7 +46,6 @@ makepad-script-compute = { path = "../../../../platform/script/compute", feature
 makepad-tween-script = { path = "../../../../libs/tween/script" }
 # R2's render kit: blur, feather and layer `effects: [...]`.
 makepad-stage-render-kit = { path = "../render_kit" }
-makepad-stage-vj-pack = { path = "../../stage/libs/vj_pack", optional = true }
 makepad-kinetic-pack = { path = "../../stage/libs/kinetic_pack", optional = true }
 makepad-stage-motion3d = { path = "../motion3d", optional = true, default-features = false }
 
@@ -75,5 +74,3 @@ required-features = ["packs", "scene3d"]
 [dev-dependencies]
 # Decoding frames in the GPU pixel tests.
 makepad-zune-png = { path = "../../../../libs/zune/zune-png" }
-# The dial test runs a VJ document through the pack.
-makepad-stage-vj-pack = { path = "../../stage/libs/vj_pack" }

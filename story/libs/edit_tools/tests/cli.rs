@@ -46,7 +46,7 @@ fn fixture(name: &str) -> PathBuf {
         "use mod.flow.*\nuse mod.cut.*\n\n\
          let card  = Still{{src: asset(\"{s}\", \"{sr}\") span: [0.0, 2.0] fit: @fit}}\n\
          let card2 = Still{{src: asset(\"{s}\", \"{sr}\") span: [1.0, 1.0] fit: @fill track: 1}}\n\
-         let fade  = Transition{{a: card.out(@frame) b: card2.out(@frame) effect: \"vjfx/101_trans_dissolve\" span: [1.0, 0.5]}}\n\
+         let fade  = Transition{{a: card.out(@frame) b: card2.out(@frame) effect: \"\" span: [1.0, 0.5]}}\n\
          let title = Title{{text: \"Edit tools\" span: [0.5, 1.5] anchor: vec2(0.5, 0.5) font_size: 28 track: 2}}\n\
          let top   = Stack{{layers: [fade.out(@frame), title.out(@frame)]}}\n\
          let tone  = AudioClip{{src: asset(\"{a}\", \"{ar}\") span: [0.0, 1.0]}}\n\
@@ -187,10 +187,7 @@ fn frame_strip_onion_draft_render_and_effect_strips_on_the_gpu() {
     assert_eq!(render.get("width").and_then(Value::as_i64), Some(160));
     assert!(std::fs::metadata(dir.join("draft.mp4")).unwrap().len() > 1000);
 
-    // Effect strips: a vj_fx transition over the test cards, a render-kit effect.
-    let (code, wipe) = run_json(&dir, &["effect-strip", "vjfx/102_trans_wipe", "--count", "4", "--size", "320x180", "--width", "160", "--out", "wipe.png"]);
-    assert_eq!(code, 0, "{}", wipe.to_json());
-    assert_eq!(wipe.get("frames").and_then(Value::as_arr).unwrap().len(), 4);
+    // An effect strip: a render-kit effect over the test card.
     let (code, glow) = run_json(&dir, &["effect-strip", "kit/glow", "--param", "radius=16", "--count", "3", "--size", "320x180", "--width", "160", "--out", "glow.png"]);
     assert_eq!(code, 0, "{}", glow.to_json());
     assert!(png_size(&dir.join("glow.png")).0 > 160);

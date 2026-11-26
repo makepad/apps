@@ -1382,10 +1382,7 @@ impl MatchEvent for App {
 impl AppMain for App {
     fn script_mod(vm: &mut ScriptVm) -> ScriptValue {
         #[cfg(feature = "packs")]
-        {
-            makepad_stage_vj_pack::install();
-            makepad_kinetic_pack::install();
-        }
+        makepad_kinetic_pack::install();
         makepad_widgets::script_mod(vm);
         makepad_content_packs::script_mod(vm);
         makepad_story_edit_render::script_mod(vm);
@@ -1520,8 +1517,8 @@ use mod.cut.*
 
 let a     = Clip{{src: asset("{a}", "{a_rev}") in: 0.0 span: [0.0, 2.5] fit: @fill}}
 let b     = Clip{{src: asset("{b}", "{b_rev}") in: 0.5 span: [1.5, 2.5] fit: @fit}}
-let wipe  = Transition{{a: a.out(@frame) b: b.out(@frame) effect: "vjfx/102_trans_wipe" span: [1.5, 1.0]}}
-let tint  = Fx{{input: wipe.out(@frame) effect: "vjfx/201_hue_cycle" span: [0.0, 4.0] p2: keys([0.0, 0.2], [4.0, 0.8, @ease_out])}}
+let wipe  = Transition{{a: a.out(@frame) b: b.out(@frame) effect: "" span: [1.5, 1.0]}}
+let tint  = Fx{{input: wipe.out(@frame) effect: "kit/hue_saturation" span: [0.0, 4.0] p2: keys([0.0, 0.2], [4.0, 0.8, @ease_out])}}
 let title = Title{{text: "L5 edit render" span: [0.5, 3.0] anchor: vec2(0.5, 0.85) font_size: 28}}
 let late  = Title{{text: "Zwölf Qüxj 42%" span: [2.2, 1.8] anchor: vec2(0.5, 0.15) font_size: 20}}
 let subs  = Subtitles{{source: a.out(@audio) transcript: asset("{t}", "{t_rev}") anchor: vec2(0.5, 0.62) max_words: 4 font_size: 22}}
@@ -1559,7 +1556,7 @@ Flow{{
     std::fs::write(&still_path, &jpeg).map_err(|e| e.to_string())?;
     let (s, s_rev) = (fixture_id(0xc3), revision_of(&still_path)?);
     // The same clips at 1080 x 1920, 60 fps: a still with keyed opacity, a
-    // dissolve preset, a keyed Reframe and a Stack in three blend modes.
+    // dissolve, a keyed Reframe and a Stack in three blend modes.
     let tall = format!(
         r#"// The L5 renderer fixture at 9:16: stills, a dissolve, a reframe and blends.
 use mod.flow.*
@@ -1568,7 +1565,7 @@ use mod.cut.*
 let a     = Clip{{src: asset("{a}", "{a_rev}") span: [0.0, 4.0] fit: @fill}}
 let b     = Clip{{src: asset("{b}", "{b_rev}") span: [0.0, 4.0] fit: @fit}}
 let card  = Still{{src: asset("{s}", "{s_rev}") span: [0.0, 4.0] fit: @fit opacity: keys([0.0, 0.0], [1.0, 1.0])}}
-let fade  = Transition{{a: a.out(@frame) b: b.out(@frame) effect: "vjfx/101_trans_dissolve" span: [1.0, 2.0]}}
+let fade  = Transition{{a: a.out(@frame) b: b.out(@frame) effect: "" span: [1.0, 2.0]}}
 let crop  = Reframe{{input: a.out(@frame) mode: @keys crop: keys([0.0, [0.0, 0.0, 202.5, 360.0]], [4.0, [437.5, 0.0, 202.5, 360.0]])}}
 let mixed = Stack{{layers: [fade.out(@frame), crop.out(@frame), card.out(@frame)] blend: [@normal, @screen, @multiply]}}
 let title = Title{{text: "9:16" span: [0.0, 4.0] anchor: vec2(0.5, 0.1) font_size: 96}}

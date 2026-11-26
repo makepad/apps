@@ -648,7 +648,7 @@ mod tests {
             Ellipse{at: vec2(10, 10) size: vec2(4, 4)}
         ]}
         Image{src: asset("a", "b") scale: keys([0, 0.9], [1.2, 1.0, @ease_out])}
-        Shader{effect: "vjfx/grain" opacity: 0.15}
+        Shader{effect: "kit/grain" opacity: 0.15}
     ]
 }"#;
 

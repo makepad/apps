@@ -518,9 +518,6 @@ Flow{
 
     #[test]
     fn blocks_bands_tracks_and_keys() {
-        // The band's label is the VJ pack's preset title.
-        #[cfg(feature = "packs")]
-        makepad_stage_vj_pack::install();
         let doc = CutDoc::load(EDIT).unwrap_or_else(|diags| panic!("{}", super::super::patch::diagnostics(diags)));
         let mut titles = HashMap::new();
         titles.insert("ast_aeaqcaibaeaqcaibaeaqcaibae".to_string(), "Intro".to_string());
@@ -532,8 +529,8 @@ Flow{
         let fx = projection.block("fx").unwrap();
         assert_eq!((fx.kind, fx.track, fx.keys.clone()), (BlockKind::Effect, 0, vec![4.0, 6.0]));
         assert_eq!(projection.bands[0].tracks, (0, 1));
-        #[cfg(feature = "packs")]
-        assert_eq!(projection.bands[0].label, "Pixel Dissolve");
+        // No effect pack is installed: the band's label comes from the preset's id.
+        assert_eq!(projection.bands[0].label, "Pixel dissolve");
     }
 
     #[test]

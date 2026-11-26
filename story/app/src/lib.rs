@@ -140,13 +140,10 @@ impl AppMain for StoryApp {
         makepad_flowgraph::script_mod(vm);
         // Inline value controls in code views (Motion's Source view).
         makepad_code_values::script_mod(vm);
-        // Motion, the edit renderer and the tools draw the VJ effects and the
-        // kinetic type kits through these packs, when Story has them.
+        // Motion, the edit renderer and the tools draw the kinetic type kits
+        // through their pack, when Story has it.
         #[cfg(feature = "packs")]
-        {
-            makepad_kinetic_pack::install();
-            makepad_stage_vj_pack::install();
-        }
+        makepad_kinetic_pack::install();
         makepad_live_frame::script_mod(vm);
         makepad_stage_ui::script_mod(vm);
         makepad_flow_ui::theme::script_mod(vm);
@@ -155,10 +152,7 @@ impl AppMain for StoryApp {
         structure::script_mod(vm);
         makepad_flow_ui::script_mod(vm);
         makepad_stage_ui::live_grid::script_mod(vm);
-        // The pages' effect picker: the VJ pack's, or none without it.
-        #[cfg(feature = "packs")]
-        makepad_stage_vj_pack::picker::script_mod(vm);
-        #[cfg(not(feature = "packs"))]
+        // The pages' effect picker: the installed effect pack's, none here.
         makepad_content_packs::picker::script_mod(vm);
         makepad_app_shell::theme_choice::script_mod(vm);
         // The graphic desk's editor panels: every panel isolate gets the

@@ -52,7 +52,7 @@ fn export(dir: &Path, tag: &str, width: u32, height: u32) -> (u64, f64, u64) {
     let id = AssetId::from_bytes([0x4b; 16]).to_string();
     let r = rev(&clip);
     let edit = format!(
-        "use mod.flow.*\nuse mod.cut.*\n\nlet a = Clip{{src: asset(\"{id}\", \"{r}\") span: [0.0, 2.5] fit: @fill}}\nlet b = Clip{{src: asset(\"{id}\", \"{r}\") in: 1.0 span: [1.5, 2.5] fit: @fill}}\nlet wipe = Transition{{a: a.out(@frame) b: b.out(@frame) effect: \"vjfx/102_trans_wipe\" span: [1.5, 1.0]}}\nlet tint = Fx{{input: wipe.out(@frame) effect: \"vjfx/201_hue_cycle\" span: [0.0, 4.0]}}\nlet out = CutOutput{{frame: tint.out(@frame) audio: []}}\n\nFlow{{\n    kind: @cut\n    label: \"uhd {tag}\"\n    output: {{width: {width} height: {height} fps: {FPS}}}\n    duration: {SECONDS}.0\n    a, b, wipe, tint, out\n}}\n"
+        "use mod.flow.*\nuse mod.cut.*\n\nlet a = Clip{{src: asset(\"{id}\", \"{r}\") span: [0.0, 2.5] fit: @fill}}\nlet b = Clip{{src: asset(\"{id}\", \"{r}\") in: 1.0 span: [1.5, 2.5] fit: @fill}}\nlet wipe = Transition{{a: a.out(@frame) b: b.out(@frame) effect: \"\" span: [1.5, 1.0]}}\nlet tint = Fx{{input: wipe.out(@frame) effect: \"kit/hue_saturation\" span: [0.0, 4.0]}}\nlet out = CutOutput{{frame: tint.out(@frame) audio: []}}\n\nFlow{{\n    kind: @cut\n    label: \"uhd {tag}\"\n    output: {{width: {width} height: {height} fps: {FPS}}}\n    duration: {SECONDS}.0\n    a, b, wipe, tint, out\n}}\n"
     );
     let edit_path = dir.join(format!("{tag}.splash"));
     std::fs::write(&edit_path, edit).unwrap();

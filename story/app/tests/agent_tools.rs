@@ -65,11 +65,11 @@ const SKIP: &[(&str, &str)] = &[
 const ABSENT: &[(&str, &str, &str)] = &[
     ("cut_panel_make", "is not installed here", "no model command line"),
     ("editor_deep", "no deep make has run", "reads what editor_make (a model) made"),
-    ("write_effect", "needs the VJ effect pack", "Story is built without its effect packs (feature `packs`)"),
+    ("write_effect", "needs the VJ effect pack", "Story carries no effect pack"),
     ("read_effect", "no preset", "no effect pack: list_effects is empty"),
     ("add_effect", "guard", "no effect pack: list_effects is empty"),
-    ("add_transition", "needs the VJ effect pack", "Story is built without its effect packs (feature `packs`)"),
-];
+    ("add_transition", "neither meet at a cut", "the sample's blocks (a title, a voice-over, a sound) meet at no cut on one track"),
+    ];
 
 /// Known broken, to fix: the tool, what it answers (empty: it never
 /// answers, so it is not called) and why.

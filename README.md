@@ -54,9 +54,10 @@ The engine Story shares with Stage and Makepad Work:
   rendering kit (`engine/render_kit`) and the content packs (`engine/content_packs`).
 - **Assets** (`engine/asset/{client,store,importer}`, `engine/model_build`, `engine/model_host`,
   `engine/audio_media`): the asset library, its store and importers, and the model build service.
-- **Stage libraries** (`stage/libs/`): the VJ effects (`vj_fx`, with the effect documents in
-  `stage/resources/effects`), live video, the asset stream, audio waveforms, datamosh and Stage's UI
-  parts.
+- **Stage libraries** (`stage/libs/`): the asset stream, audio waveforms, live audio, the kinetic
+  type pack, the motion pickers and Stage's UI parts. Effect packs plug into Motion through the
+  content packs; this repository carries none, so a document that names a pack's preset (a
+  `vjfx/...` effect) is reported as needing that pack.
 - **Storyboards** (`story/libs/storyboard`): the 2D board where a person and the AI work out a
   video's story before the cut is made from it, written as plain Splash data.
 

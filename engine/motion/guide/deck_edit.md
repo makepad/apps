@@ -47,9 +47,10 @@ Thumbnails are cached final stills, including every beat; they never play the sl
   Slide names are unique snake_case.
 - **Transitions:** `set_deck` `{"transition": {...}}` for the default, `set_slide` `{index, enter, exit}` for one
   slide (`null` clears it so the default applies), or patch the `transition(seconds, "preset", {p1: …})` calls in
-  deck.splash. A key press caps a change at 0.35 s, so a calmer deck uses gentler presets, not longer ones:
-  `"101_trans_dissolve"` (cross-fade, the calmest), `"570_trans_defocus_blur"`, `"521_trans_slide_over"`,
-  `"105_trans_push"` (both slides travel), `"102_trans_wipe"`. Glitch/burn/datamosh presets are loud.
+  deck.splash. A key press caps a change at 0.35 s, so a calmer deck uses gentler changes, not longer ones.
+  `""` (no preset) is the dissolve, the calmest, and needs no effect pack. With the VJ effect pack installed
+  (Stage), its presets: `"570_trans_defocus_blur"`, `"521_trans_slide_over"`, `"105_trans_push"` (both slides
+  travel), `"102_trans_wipe"`; its glitch/burn/datamosh presets are loud.
 - **Notes, beats, how a slide plays:** `set_slide` `{index, notes, beats, play}`.
 - **Live apps:** `add_app_slide` `{app, after}` with a registry id from `list_apps`; a compact app slide keeps its
   `app: "…"` field when it moves.

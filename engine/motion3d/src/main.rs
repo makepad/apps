@@ -595,8 +595,6 @@ impl MatchEvent for App {
 
 impl AppMain for App {
     fn script_mod(vm: &mut ScriptVm) -> ScriptValue {
-        #[cfg(feature = "packs")]
-        makepad_stage_vj_pack::install();
         makepad_widgets::script_mod(vm);
         makepad_stage_motion3d::shared::script_mod(vm);
         self::script_mod(vm)

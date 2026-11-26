@@ -127,7 +127,7 @@ keeps the copied file's relative references pointing at their original targets.
 ```splash
 Slide{name: @feather graphic: "slides/feather_soft_edges" duration: 4.0
       play: @hold notes: "Soft edges." beats: [1.0, 2.5]
-      enter: transition(0.4, "101_trans_dissolve")}
+      enter: transition(0.4, "")}
 Slide{name: @counter app: "counter" duration: 6.0 size: [900, 600]}
 ```
 
@@ -253,7 +253,7 @@ let words_out = CutOutput{frame: words.out(@frame)}
 Deck{
     title: "Stage tour"
     output: {width: 1920 height: 1080}
-    transition: transition(0.6, "101_trans_dissolve")      // between slides, unless a slide says otherwise
+    transition: transition(0.6, "")      // the dissolve between slides, unless a slide says otherwise
     slides: [
         Slide{
             name: @title
@@ -263,7 +263,7 @@ Deck{
                 duration: 6.0
                 words, words_out
             }
-            enter: transition(1.2, "520_trans_split_slide")
+            enter: transition(1.2, "520_trans_split_slide")      // an effect pack's preset (Stage's VJ pack)
             notes: "Said aloud, shown to the presenter only."
             target_seconds: 30.0
         }

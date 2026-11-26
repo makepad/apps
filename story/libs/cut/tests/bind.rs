@@ -50,7 +50,7 @@ fn a_clip_filling_the_output_places_its_run_by_the_fit() {
 fn a_reframe_crop_moves_the_placement_with_it() {
     let d = doc(
         &format!(
-            "let demo = Clip{{src: {RUN} span: [0.0, 4.0]}}\nlet fx = Fx{{input: demo.out(@frame) effect: \"vjfx/grain\"}}\nlet tall = Reframe{{input: fx.out(@frame) mode: @keys crop: keys([0.0, [0.0, 0.0, 540.0, 960.0]], [2.0, [1000.0, 100.0, 540.0, 960.0]])}}\nlet out = CutOutput{{frame: tall.out(@frame)}}"
+            "let demo = Clip{{src: {RUN} span: [0.0, 4.0]}}\nlet fx = Fx{{input: demo.out(@frame) effect: \"kit/grain\"}}\nlet tall = Reframe{{input: fx.out(@frame) mode: @keys crop: keys([0.0, [0.0, 0.0, 540.0, 960.0]], [2.0, [1000.0, 100.0, 540.0, 960.0]])}}\nlet out = CutOutput{{frame: tall.out(@frame)}}"
         ),
         "demo, fx, tall, out",
     );

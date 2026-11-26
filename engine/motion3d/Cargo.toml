@@ -22,10 +22,7 @@ name = "makepad-motion3d"
 path = "src/main.rs"
 
 [features]
-default = ["models", "packs"]
-# The `makepad-motion3d` tool installs the VJ effect pack (EngineGeometry's
-# engines); the library itself only knows the pack interface.
-packs = ["dep:makepad-stage-vj-pack"]
+default = ["models"]
 # Modelled props and characters (`mod.model`, `Model{src: crate("c")}`)
 # built by Stage's model host into its store. Without it a scene that
 # places a built model loads and draws without it (a player of finished
@@ -53,7 +50,6 @@ makepad-svg = { path = "../../../../libs/svg" }
 makepad-csg-boolean = { path = "../../../../libs/csg/csg_boolean" }
 # The procedural engines (EngineGeometry) of the effect pack the host installed.
 makepad-content-packs = { path = "../content_packs" }
-makepad-stage-vj-pack = { path = "../../stage/libs/vj_pack", optional = true }
 # Meshes, primitives, shapes, curves, noise; the glyph extruder and 3D letters.
 makepad-geom3d = { path = "../../../../libs/geom3d" }
 # Image-based lighting (the environment maps and their prefilter).

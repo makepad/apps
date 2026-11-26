@@ -48,15 +48,15 @@ impl Shader {
                 ShaderProgram::Preset(String::new())
             }
             (Some(_), Some(_)) => {
-                c.err(at, "effect", "a Shader runs a vj_fx `effect` or its own `pixel` function, not both".into(), None);
+                c.err(at, "effect", "a Shader runs an `effect` or its own `pixel` function, not both".into(), None);
                 ShaderProgram::Preset(String::new())
             }
             (Some(other), None) => {
-                c.err(at, "effect", format!("`effect` names a vj_fx preset (\"vjfx/grain\") or is `asset(id, rev)` of a VjEffect, not {}", other.kind()), None);
+                c.err(at, "effect", format!("`effect` names a render-kit effect (\"kit/grain\") or an effect pack's preset, or is `asset(id, rev)` of a VjEffect, not {}", other.kind()), None);
                 ShaderProgram::Preset(String::new())
             }
             (None, None) => {
-                c.err(at, "effect", "a Shader needs `effect: \"vjfx/…\"` or `pixel: fn() { … }`".into(),
+                c.err(at, "effect", "a Shader needs `effect: \"kit/…\"` (or an effect pack's preset) or `pixel: fn() { … }`".into(),
                     Some("inline: `pixel: fn() { let d = length(self.pos - vec2(0.5)); return vec4(1.0, 0.5, 0.2, 1.0) * smoothstep(0.5, 0.2, d) }`"));
                 ShaderProgram::Preset(String::new())
             }

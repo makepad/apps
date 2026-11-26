@@ -1,5 +1,0 @@
-# How each effect document is rated, one to five, in the effect gallery
-# (libs/vj_fx/examples/effect_gallery.rs: keys 1 to 5 rate the shown
-# document, 0 clears its rating): one line a rated document, its file stem
-# and its rating, sorted by stem; an unrated document has no line. Written
-# by the gallery on every change.

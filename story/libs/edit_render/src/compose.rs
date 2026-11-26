@@ -1269,49 +1269,7 @@ pub fn kit_effect(name: &str, dials: &[f64; 4]) -> Result<Effect, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{caption_rows, edit_dial, set_edit_dials};
-    use makepad_content_packs::effects::{self as packs, EffectView};
-    use makepad_widgets::*;
-
-    fn loaded(source: &str) -> Box<dyn EffectView> {
-        makepad_stage_vj_pack::install();
-        let mut cx = Cx::new(Box::new(|_, _| {}));
-        cx.with_vm(|vm| {
-            makepad_widgets::script_mod(vm);
-            makepad_content_packs::script_mod(vm);
-        });
-        let prepared = packs::library().expect("the VJ pack").prepare(&mut cx, "edit_dials", source).expect("the document loads");
-        let built = (prepared.build)();
-        (prepared.install)(&mut cx, built)
-    }
-
-    /// AN EDIT DRIVES THE DIALS THE CARD DOES: p1..p3 go to the document's
-    /// first three dials in its list order (here p5, p0, p9), p4 or a
-    /// transition's mix to the host's lever p3, below 0 leaves a dial to
-    /// the document, and no other slot is touched.
-    #[test]
-    fn an_edit_drives_the_dials_in_list_order_and_the_lever_on_p3() {
-        let mut view = loaded("{\n    engine: \"screen\"\n    dials: [{name: \"B\", bind: \"p5\", default: 0.2}, {name: \"A\", bind: \"p0\", default: 0.1}, {name: \"C\", bind: \"p9\", default: 0.3}, {name: \"D\", bind: \"p1\"}]\n}");
-        let slots = view.user_override().len();
-        let slot = |pairs: &[(usize, f32)]| {
-            let mut want = vec![None; slots];
-            for (index, value) in pairs {
-                want[*index] = Some(*value);
-            }
-            want
-        };
-        let params = [0.9, -1.0, 0.4, 0.7];
-        set_edit_dials(view.as_mut(), &params, edit_dial(params[3]));
-        assert_eq!(view.user_override(), slot(&[(5, 0.9), (9, 0.4), (3, 0.7)]), "an Fx node: p1 -> p5, p2 left, p3 -> p9, p4 -> the lever");
-        set_edit_dials(view.as_mut(), &[0.25, 0.5, -1.0, 0.0], Some(0.6));
-        assert_eq!(view.user_override(), slot(&[(5, 0.25), (0, 0.5), (3, 0.6)]), "a transition: the mix is the lever, its own p4 is not");
-        // A bundled document listed off p0: 228's RELIEF, TWIST and SHAPE
-        // (p4, p5, p6) are what an edit's p1..p3 move.
-        let (_, _, source) = packs::resolve("228_inside_cube").expect("228 is bundled");
-        let mut view = loaded(source);
-        set_edit_dials(view.as_mut(), &[0.1, 0.2, 0.3, -1.0], None);
-        assert_eq!(view.user_override(), slot(&[(4, 0.1), (5, 0.2), (6, 0.3)]));
-    }
+    use super::caption_rows;
 
     #[test]
     fn caption_rows_wrap_at_the_width_and_keep_every_word() {

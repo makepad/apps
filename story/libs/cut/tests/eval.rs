@@ -106,7 +106,7 @@ fn frame_plan_during_the_transition() {
 
     let DrawKind::Transition { a: Some(0), b: Some(1), mix, params, local_time, effect, .. } = &op(&plan, "wipe").kind else { panic!() };
     assert!(close(*mix, 0.5) && close(params[3], 0.5) && close(*local_time, 0.5));
-    assert_eq!((effect.as_str(), params[0]), ("vjfx/zoom_blur", -1.0));
+    assert_eq!((effect.as_str(), params[0]), ("", -1.0));
 
     let DrawKind::Effect { input: Some(2), local_time, beat, params, .. } = &op(&plan, "glow").kind else { panic!() };
     assert!(close(*local_time, 5.5) && close(*beat, 11.0) && close(params[0], 0.8));
@@ -395,9 +395,9 @@ fn library_transitions_and_effects_are_asset_revisions() {
     let DrawKind::Transition { effect, effect_asset, mix, .. } = &op(&plan, "x").kind else { panic!() };
     assert_eq!((effect.as_str(), effect_asset.clone(), *mix), ("", Some(fx.clone()), 0.5));
     // Presets are unchanged; a run() or edit() is not an effect.
-    let preset = body.replace(&format!("effect: asset(\"{FX}\", \"{REV}\") span: [2.0, 2.0]"), "effect: \"vjfx/zoom_blur\" span: [2.0, 2.0]");
+    let preset = body.replace(&format!("effect: asset(\"{FX}\", \"{REV}\") span: [2.0, 2.0]"), "effect: \"kit/zoom_blur\" span: [2.0, 2.0]");
     let doc = CutDoc::load(&edit(&preset, "a, b, x, g, out", 30.0, 6.0)).unwrap();
-    assert_eq!(doc.node("x").unwrap().kind.effect_ref(), Some(EffectRef::Preset("vjfx/zoom_blur".into())));
+    assert_eq!(doc.node("x").unwrap().kind.effect_ref(), Some(EffectRef::Preset("kit/zoom_blur".into())));
     let bad = body.replace(&format!("effect: asset(\"{FX}\", \"{REV}\") span: [2.0, 2.0]"), &format!("effect: cut(\"{FX}\", \"{REV}\") span: [2.0, 2.0]"));
     let Err(diags) = CutDoc::load(&edit(&bad, "a, b, x, g, out", 30.0, 6.0)) else { panic!() };
     assert!(diags.iter().any(|d| d.kind == DiagnosticKind::InvalidRef && d.node.as_deref() == Some("x")), "{diags:#?}");

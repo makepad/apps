@@ -19,9 +19,11 @@ fn printer(app: &TestApp) -> Value {
     makepad_strict_json::parse_depth(result.get("text").and_then(Value::as_str).unwrap().as_bytes(), 64).unwrap()
 }
 
-fn two_colour_plate(dir: &std::path::Path, center: usize) -> std::path::PathBuf {
+const SMALL_BLOCK: &str = "let block = m.box({size: [4mm 1.2mm 4mm] at: [0mm 0.6mm 0mm]})\nobject(block)";
+
+fn two_colour_plate(dir: &std::path::Path, center: usize, block: &str) -> std::path::PathBuf {
     let plate = dir.join("blocks.fab.splash");
-    std::fs::write(dir.join("block.cad.splash"), format!("{}let block = m.box({{size: [4mm 1.2mm 4mm] at: [0mm 0.6mm 0mm]}})\nobject(block)\n", fab_model::program::EMPTY)).unwrap();
+    std::fs::write(dir.join("block.cad.splash"), format!("{}{block}\n", fab_model::program::EMPTY)).unwrap();
     std::fs::write(&plate, format!(r#"use mod.fab.*
 script("block.cad.splash")
 color("White", rgb: #xf4f4f0)
@@ -32,13 +34,65 @@ place("block", object: "block", link: 1, at: [{}mm {center}mm], name: "Dark bloc
     plate
 }
 
+/// Keep the letterboxed picture from the app's drawable, including its colour badge.
+/// Count the light block inside the picture, clear of the badge and dock controls.
+fn camera_picture(app: &TestApp, artifacts: &std::path::Path, name: &str) -> usize {
+    use makepad_zune_png::{PngDecoder, PngEncoder, makepad_zune_core::{bytestream::ZCursor, options::EncoderOptions}};
+    let camera = app.locator(Selector::role(Role::Image).name("Printer camera")).wait_visible().snapshot();
+    assert_eq!(camera.value, "3D view of the job", "the capture shows this printer's job");
+    let window = app.locator(Selector::role(Role::Window)).snapshot();
+    let bytes = std::fs::read(app.screenshot()).unwrap();
+    let mut decoder = PngDecoder::new(ZCursor::new(&bytes));
+    let pixels = decoder.decode_raw().unwrap();
+    let (w, h) = decoder.dimensions().unwrap();
+    let colour = decoder.colorspace().unwrap();
+    let channels = colour.num_components();
+    let (sx, sy) = (w as f32 / window.bounds.w, h as f32 / window.bounds.h);
+    let rect = camera.bounds;
+    let height = rect.h.min(rect.w * 9.0 / 16.0);
+    let width = height * 16.0 / 9.0;
+    let x = rect.x - window.bounds.x + (rect.w - width) * 0.5;
+    let y = rect.y - window.bounds.y + (rect.h - height) * 0.5;
+    let (x0, x1) = ((x * sx).ceil() as usize, ((x + width) * sx).floor() as usize);
+    let (y0, y1) = ((y * sy).ceil() as usize, ((y + height) * sy).floor() as usize);
+    assert!(x0 < x1 && x1 <= w && y0 < y1 && y1 <= h, "the camera picture fits the app grab");
+    let mut crop = Vec::new();
+    let mut printed = 0;
+    for row in y0..y1 {
+        let line = &pixels[(row * w + x0) * channels..(row * w + x1) * channels];
+        crop.extend_from_slice(line);
+        if row > y0 + (y1 - y0) / 5 && row < y1 - (y1 - y0) / 5 {
+            for p in line.chunks_exact(channels) {
+                // White filament is light and neutral. The bed and background are dark,
+                // and the two nozzle heads have saturated colours.
+                let (r, g, b) = (p[0], p[1], p[2]);
+                let low = r.min(g).min(b);
+                printed += usize::from(low > 100 && r.max(g).max(b) - low < 25);
+            }
+        }
+    }
+    let options = EncoderOptions::default().set_width(x1 - x0).set_height(y1 - y0)
+        .set_colorspace(colour).set_depth(makepad_zune_png::makepad_zune_core::bit_depth::BitDepth::Eight);
+    let mut png = Vec::new();
+    PngEncoder::new(&crop, options).encode(&mut png).unwrap();
+    std::fs::write(artifacts.join(name), &png).unwrap();
+    if let Some(keep) = std::env::var_os("DEVHUB_KEEP") {
+        std::fs::write(std::path::Path::new(&keep).join(name), png).unwrap();
+    }
+    printed
+}
+
 #[test]
 fn virtual_toolchanger_maps_two_colours_and_slices() {
     let mut config = TestConfig::current_package(env!("CARGO_MANIFEST_DIR"), env!("CARGO_PKG_NAME"), "virtual_toolchanger_maps_two_colours_and_slices").unwrap();
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
     let dir = std::env::temp_dir().join(format!("fab-virtual-plate-{}-{nonce}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
-    let plate = two_colour_plate(&dir, 100);
+    // Run-to-end stops for the embedded insert. That cut is stable until Resume.
+    let plate = two_colour_plate(&dir, 100, r#"let block = m.box({size: [9mm 24mm 14mm] at: [0mm 12mm 0mm]})
+object(block)
+insert(m.box({size: [2mm 1mm 2mm] at: [0mm 5mm 0mm]}), name: "Pin", into: "block", embed: true)"#);
+    let artifacts = config.artifacts_dir.clone();
     config.app_args = vec!["--open".into(), plate.display().to_string()];
     config.env.insert("FAB_PRINTER_VIRTUAL".into(), "four-tools".into());
     config.env.insert("MAKEPAD_TEST_HOME".into(), dir.display().to_string());
@@ -73,6 +127,10 @@ fn virtual_toolchanger_maps_two_colours_and_slices() {
         workspace_row::press(&app, "Monitor");
         app.locator(Selector::all().name("A virtual printer: this print is simulated. Speed")).wait_visible();
         app.locator(Selector::all().name("Speed to the end")).click();
+        let resume = app.locator(Selector::role(Role::Button).name("Resume")).wait_visible();
+        let mid = camera_picture(&app, &artifacts, "camera-mid.png");
+        assert!(mid > 0, "the paused print has white filament pixels against the bed");
+        resume.press();
         let jobs_dir = dir.join(".makepad/fab/jobs");
         app.wait_until(|| {
             // Print writes a job's folder before it is whole: read it once job.txt is there.
@@ -83,6 +141,9 @@ fn virtual_toolchanger_maps_two_colours_and_slices() {
             let state = jobs.first().map(|(_, saved)| saved.state.clone());
             (state != Some(fab::print::jobs::JobState::Finished)).then(|| format!("waiting for the saved job to read Finished: {:?}", state.map(|s| s.label())))
         });
+        let end = camera_picture(&app, &artifacts, "camera-end.png");
+        assert!(end > mid, "the finished print shows more filament pixels: {end} vs {mid} at the insert");
+        println!("virtual camera filament pixels: {mid} at the insert, {end} at the end");
     });
     std::fs::remove_dir_all(dir).unwrap();
     result.unwrap();
@@ -126,7 +187,7 @@ fn a_filament_twin_sends_the_same_package_without_entering_a_real_link() {
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
     let dir = std::env::temp_dir().join(format!("fab-twin-{}-{nonce}", std::process::id()));
     simulated_profiles::install(&dir);
-    let plate = two_colour_plate(&dir, 40);
+    let plate = two_colour_plate(&dir, 40, SMALL_BLOCK);
     let sim = dir.join("reports.jsonl");
     std::fs::write(&sim, format!("@capture-upload\n@upload 0\n@read-wait 5\n{TWO_SPOOLS}\n")).unwrap();
     config.app_args = vec!["--open".into(), plate.display().to_string()];
@@ -218,7 +279,7 @@ fn configured_printer_starts_disconnected_and_only_connects_on_request() {
     saved.printers.push(twin);
     let prefs = dir.join(".makepad/fab/virtual_printers.txt");
     virtual_printer::save_to(&prefs, &saved).unwrap();
-    let plate = two_colour_plate(&dir, 40);
+    let plate = two_colour_plate(&dir, 40, SMALL_BLOCK);
     let sim = dir.join("reports.jsonl");
     std::fs::write(&sim, format!("{TWO_SPOOLS}\n")).unwrap();
     config.app_args = vec!["--open".into(), plate.display().to_string()];

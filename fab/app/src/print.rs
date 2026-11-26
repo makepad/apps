@@ -7281,8 +7281,7 @@ pub(crate) mod slice_bench {
         let snapshot = fab_printer_link::Snapshot { serial_suffix: Some("0001".into()), ..Default::default() };
         let meta = job_meta(sliced, &destination, Some(&snapshot), &fab_printer_link::PrintOptions::default(), Vec::new());
         assert_eq!(meta.serial_suffix.as_deref(), Some("0001"), "confirm captures the reported suffix");
-        // The app packages a job and previews a package on its workers, never on its UI thread,
-        // which this test's thread is (it made the runtime's Cx): a fan-out is refused there.
+        // As in the app, package the job and rebuild its preview on workers.
         fn off_ui<T: Send>(f: impl FnOnce() -> T + Send) -> T {
             std::thread::scope(|s| s.spawn(f).join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
         }
@@ -7332,11 +7331,15 @@ pub(crate) mod slice_bench {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// One layer count everywhere: the settled preview's layers (what Monitor matches a
-    /// printer's job against), the G-code's `total layer number` (what the printer reports)
-    /// and the toolpaths' layers (what the streamed preview shows).
-    #[test]
-    fn the_preview_the_gcode_and_the_toolpaths_count_the_same_layers() {
+    /// Both tests read the same settled demo. The GPU runtime stays on the thread that slices it.
+    pub(super) fn with_demo_slice<R>(check: impl FnOnce(&Sliced, usize) -> R) -> R {
+        static DEMO: std::sync::OnceLock<(Sliced, usize)> = std::sync::OnceLock::new();
+        let (sliced, paths) = DEMO.get_or_init(slice_demo);
+        check(sliced, *paths)
+    }
+
+    /// The settled bracket and vase from the opening plate, through the live slice engine.
+    fn slice_demo() -> (Sliced, usize) {
         makepad_fab_toolpath::par::set_threads(makepad_fab_toolpath::par::budget_threads(std::thread::available_parallelism().map_or(4, |n| n.get())).min(8));
         let mut src = demo();
         src.0.push_str("\nsettings({layer_height: 0.6})\n");
@@ -7365,10 +7368,20 @@ pub(crate) mod slice_bench {
         };
         let job = crate::live_slice::PrintJob { gen: 0, settings: setup.settings.clone(), colours: setup.settings.materials.iter().map(|m| m.color).collect(), model_colours: tool_colours(&ev, None).model, shared_tools: Vec::new(), machine: ev.machine.clone(), name: "count".into(), objects: Arc::from([]), check: None, fallback: None, catalog: None, tests: None, melts: Vec::new() };
         let sliced = finish_sliced(&job, &settled, Arc::from([]));
-        let header: usize = settled.gcode.text().unwrap().lines().find_map(|l| l.strip_prefix("; total layer number: ")).and_then(|n| n.trim().parse().ok()).expect("the G-code's layer count");
-        let preview = sliced.preview.max_layer() as usize + 1;
-        assert_eq!((preview, paths.expect("toolpaths")), (header, header), "settled preview and toolpaths against the G-code's layer count");
-        committed_job_round_trip(&sliced);
+        (sliced, paths.expect("toolpaths"))
+    }
+
+    /// One layer count everywhere: the settled preview's layers (what Monitor matches a
+    /// printer's job against), the G-code's `total layer number` (what the printer reports)
+    /// and the toolpaths' layers (what the streamed preview shows).
+    #[test]
+    fn the_preview_the_gcode_and_the_toolpaths_count_the_same_layers() {
+        with_demo_slice(|sliced, paths| {
+            let header: usize = sliced.settled.gcode.text().unwrap().lines().find_map(|l| l.strip_prefix("; total layer number: ")).and_then(|n| n.trim().parse().ok()).expect("the G-code's layer count");
+            let preview = sliced.preview.max_layer() as usize + 1;
+            assert_eq!((preview, paths), (header, header), "settled preview and toolpaths against the G-code's layer count");
+            committed_job_round_trip(sliced);
+        });
     }
 
     /// The bench prints in the plate's colours, so the numbers it settles to count the purge: a
@@ -7868,6 +7881,112 @@ mod far_tier_shading {
             println!("far tier: {}: {n} pixels, far {far:.1}, whole {whole:.1} (8-bit), far - whole {:+.2} levels", case.name, far - whole);
             assert!((far - whole).abs() <= case.bar, "{}: the far beads read {:+.2} levels from the beads drawn whole (bar {})", case.name, far - whole, case.bar);
         }
+    }
+
+    #[test]
+    fn four_virtual_cameras_reuse_their_pictures() {
+        use fab::ui::camera::{FabPrinterCamera, VirtualView};
+        std::env::set_var("MAKEPAD_HAL_BACKEND", "offscreen");
+        let preview = slice_bench::with_demo_slice(|sliced, _| sliced.preview.clone());
+        let _gpu = crate::live_slice::HUB_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let _cx = crate::cx_owned();
+        let machine = Machine::dual_nozzle_350();
+        let plate = fab::PlateInfo { bed_min: machine.bed.min, bed_max: machine.bed.max, max_height: machine.max_height, ..Default::default() };
+
+        // Pick two instants *inside* an extrusion in the final third, and the next bead start.
+        let (first, within, next) = {
+            let mut late = preview.beads.each_in_time().skip_while(|b| (bead::t0(b) as f64) < preview.total * 0.7).peekable();
+            loop {
+                let b = late.next().expect("the demo has late extrusions");
+                let start = bead::t0(b) as f64;
+                let next = bead::t0(late.peek().expect("another bead follows")) as f64;
+                let length = next.min(bead::t1(b) as f64) - start;
+                if length > 0.0 { break (start + length * 0.25, start + length * 0.75, next) }
+            }
+        };
+        let mut times = [first, preview.total * 0.8, preview.total * 0.85, preview.total * 0.9];
+        let done = Rc::new(Cell::new(false));
+        let frames = Rc::new(Cell::new((0, 0)));
+        let (finished, drawn) = (done.clone(), frames.clone());
+        let mut state: Option<(WindowHandle, DrawPass, DrawList2d, [(FabPrinterCamera, VirtualView); 4])> = None;
+        let mut phase = 0;
+        let size = dvec2(640.0, 360.0);
+        let cx = Rc::new(RefCell::new(Cx::new(Box::new(move |cx, event| {
+            if matches!(event, Event::Startup) {
+                cx.with_vm(|vm| { makepad_widgets::script_mod(vm); fab::script_mod(vm); });
+                let mut window = WindowHandle::new(cx);
+                window.configure_window(cx, size, dvec2(0.0, 0.0), false, "Printer cameras".into());
+                let pass = DrawPass::new(cx);
+                window.set_pass(cx, &pass);
+                let cameras = std::array::from_fn(|_| {
+                    let camera = cx.with_vm(|vm| FabPrinterCamera::script_new_with_default(vm));
+                    let view = VirtualView::new(cx, vec4(0.06, 0.07, 0.08, 1.0));
+                    view.pass().set_gpu_timing_enabled(cx, true);
+                    (camera, view)
+                });
+                state = Some((window, pass, DrawList2d::new(cx), cameras));
+                cx.redraw_all();
+            }
+            if matches!(event, Event::NextFrame(_)) { cx.redraw_all(); }
+            if let Event::Draw(event) = event {
+                let (_, pass, list, cameras) = state.as_mut().unwrap();
+                // Shader compilation or a GPU upload can request a repaint independently of
+                // the widget. Measure the cached frame once all four first pictures are complete.
+                let steady = phase == 1 && cameras.iter().all(|(_, v)| v.pass().painted_whole_since(cx, 0));
+                if phase == 2 { times[0] = within; }
+                if phase == 3 { times[0] = next; }
+                let mut draw = CxDraw::new(cx, event);
+                let mut cx = Cx2d::new(&mut draw);
+                cx.begin_pass(pass, None);
+                list.begin_always(&mut cx);
+                cx.begin_root_turtle(size, Layout::flow_overlay());
+                let start = std::time::Instant::now();
+                for (i, (host, view)) in cameras.iter_mut().enumerate() {
+                    let card = size * 0.5;
+                    let rect = Rect { pos: dvec2((i % 2) as f64 * card.x, (i / 2) as f64 * card.y), size: card };
+                    assert!(view.draw(&mut cx, host, rect, &preview, times[i], fab_plate::ColourMode::Model, &plate),
+                        "camera {i} presents its demo slice");
+                }
+                let elapsed = start.elapsed();
+                let counts = cameras.each_ref().map(|(_, v)| v.recordings());
+                let dirty = cameras.each_ref().map(|(_, v)| cx.passes[v.pass().draw_pass_id()].paint_dirty);
+                cx.end_pass_sized_turtle();
+                list.end(&mut cx);
+                cx.end_pass(pass);
+                match phase {
+                    0 => {
+                        assert_eq!(counts, [1; 4], "each printer records its own first picture");
+                        assert_eq!(dirty, [true; 4], "all four new pictures request a paint");
+                        log!("four camera recordings, UI: {:.3} ms", elapsed.as_secs_f64() * 1000.0);
+                        phase += 1;
+                    }
+                    1 if steady => {
+                        assert_eq!(counts, [1; 4], "unchanged cameras reuse all four recordings");
+                        assert_eq!(dirty, [false; 4], "presenting four cached pictures marks no camera pass to paint");
+                        log!("four cached cameras, UI: {:.3} ms", elapsed.as_secs_f64() * 1000.0);
+                        let gpu = cameras.each_ref().map(|(_, v)| v.pass().take_gpu_times_ms(&cx).last().copied());
+                        log!("four camera passes, last completed GPU paint in ms (None if unavailable): {gpu:?}");
+                        phase += 1;
+                    }
+                    2 => {
+                        assert_eq!(counts, [1; 4], "advancing inside one bead reuses the recording");
+                        assert_eq!(dirty, [false; 4], "an intra-bead report requests no paint");
+                        phase += 1;
+                    }
+                    3 => {
+                        assert_eq!(counts, [2, 1, 1, 1], "crossing a bead start records only the advancing printer");
+                        assert_eq!(dirty, [true, false, false, false], "only the advancing camera requests a paint");
+                        phase += 1;
+                        finished.set(true);
+                    }
+                    _ => {}
+                }
+                drawn.set((drawn.get().0 + 1, phase));
+                if !finished.get() { let _ = cx.new_next_frame(); }
+            }
+        }))));
+        cx.borrow_mut().init_cx_os();
+        capture(&cx, &done, &frames);
     }
 
     /// The window's pixels once `done` holds and the frame that drew it finished: its width and

@@ -94,8 +94,8 @@ pub enum PrintEvent {
     /// Configurations and original layouts for the printer and reset menus.
     PrinterConfigs { names: Vec<String>, presets: Vec<VirtualPrinter>, loadout: Option<String> },
     /// Saved layouts arrive with the catalogue needed to construct their twins.
-    VirtualPrinters(Saved, Option<Arc<Catalog>>),
-    PrinterModesUnreadable,
+    VirtualPrinters { saved: Saved, catalog: Option<Arc<Catalog>>, kept_as: Option<String> },
+    PrinterModesUnreadable(String),
     ReleaseTestPackages,
     Catalog(Option<Arc<Catalog>>),
     Progress { gen: u64, progress: f32, stage: String },
@@ -502,6 +502,81 @@ fn virtual_path() -> Option<std::path::PathBuf> {
             .map(|home| std::path::PathBuf::from(home).join("virtual_printers.test.txt"));
     }
     Some(virtual_printer::path())
+}
+
+/// Without a readable profile for a configured printer, give it a twin of the first
+/// built-in layout. Its configuration is never opened to guess a model.
+fn fresh_printer_modes(names: &[String]) -> Saved {
+    let mut saved = Saved {
+        picked: Some("printer:No printer".into()),
+        disconnected: names.iter().cloned().collect(),
+        ..Saved::default()
+    };
+    let mut template = saved.printers[0].clone();
+    template.source = VirtualSource::Twin { preset: template.machine_preset_name(), model: template.model() };
+    for (index, config) in names.iter().enumerate() {
+        saved.printers.push(VirtualPrinter {
+            name: format!("twin-{}", index + 1), configured_for: Some(config.clone()), ..template.clone()
+        });
+    }
+    saved
+}
+
+fn load_printer_modes(path: Option<&std::path::Path>, names: &[String]) -> Result<(Saved, Option<String>), String> {
+    let Some(path) = path else { return Ok((Saved::default(), None)); };
+    if let Ok(saved) = virtual_printer::load_from(path) { return Ok((saved, None)); }
+
+    let not_kept = |e: std::io::Error| {
+        let kind = e.kind();
+        log!("fab: could not keep unreadable printer settings aside ({kind})");
+        format!("Fab could not read the saved printer modes. No printer was linked. The file could not be kept aside ({kind}).")
+    };
+    let fresh = fresh_printer_modes(names);
+    let pending = virtual_printer::recovery_path(path);
+    virtual_printer::save_to(&pending, &fresh).map_err(not_kept)?;
+    let kept = virtual_printer::set_aside(path).map_err(|e| {
+        // Another recovery may have just removed the original and need the staged file.
+        if e.kind() != std::io::ErrorKind::NotFound { let _ = std::fs::remove_file(&pending); }
+        not_kept(e)
+    })?;
+    let name = kept.file_name().unwrap().to_string_lossy().into_owned();
+    if let Err(e) = std::fs::rename(&pending, path) {
+        // A concurrent reader can already have installed the staged replacement.
+        if e.kind() != std::io::ErrorKind::NotFound || !path.is_file() {
+            let kind = e.kind();
+            log!("fab: kept unreadable printer settings as {name}, could not install fresh settings ({kind})");
+            return Err(format!("Fab kept its unreadable printer settings as {name}. Fresh settings could not be installed ({kind}). No printer was linked."));
+        }
+    }
+    log!("fab: kept unreadable printer settings as {name}");
+    Ok((fresh, Some(name)))
+}
+
+/// Read and publish modes on the profiles worker. Twins wait for the catalogue.
+fn read_printer_profiles(
+    path: Option<&std::path::Path>, names: &[String],
+    load_catalog: impl FnOnce(&[VirtualPrinter]) -> Option<Arc<Catalog>>, mut post: impl FnMut(PrintEvent),
+) -> Arc<Saved> {
+    let (mut saved, mut kept_as, modes_known) = match load_printer_modes(path, names) {
+        Ok((saved, kept_as)) => (saved, kept_as, true),
+        Err(note) => {
+            post(PrintEvent::PrinterModesUnreadable(note));
+            (Saved::default(), None, false)
+        }
+    };
+    let has_twins = saved.printers.iter().any(|p| p.source != VirtualSource::Generated);
+    if modes_known && !has_twins {
+        post(PrintEvent::VirtualPrinters { saved: saved.clone(), catalog: None, kept_as: kept_as.take() });
+    }
+    let catalog = load_catalog(&saved.printers);
+    if has_twins && restore_twins(&mut saved, catalog.as_deref()) {
+        log!("fab: skipped a virtual twin without a supported filament machine preset");
+    }
+    if modes_known && has_twins {
+        post(PrintEvent::VirtualPrinters { saved: saved.clone(), catalog: catalog.clone(), kept_as });
+    }
+    post(PrintEvent::Catalog(catalog));
+    Arc::new(saved)
 }
 
 /// Count ordinary trays on a nozzle separately from external spools.
@@ -994,26 +1069,18 @@ impl Printing {
         self.profiles_worker = Some(ProfilesWorker { wake, pending: pending.clone() });
         let path = virtual_path();
         let started = std::thread::Builder::new().name("fab-profiles".into()).spawn(move || {
-            let loaded = path.as_ref().map(|p| virtual_printer::load_from(p)).transpose();
-            let modes_known = loaded.is_ok();
-            if !modes_known { Cx::post_action(PrintEvent::PrinterModesUnreadable); }
-            let mut saved = Arc::new(loaded.ok().flatten().unwrap_or_default());
+            let names = fab_printer_link::secrets::config_names();
             Cx::post_action(PrintEvent::PrinterConfigs {
-                names: fab_printer_link::secrets::config_names(), presets: virtual_printer::presets(),
+                names: names.clone(), presets: virtual_printer::presets(),
                 loadout: std::fs::read_to_string(loadout_path()).ok(),
             });
-            let has_twins = saved.printers.iter().any(|p| p.source != VirtualSource::Generated);
-            if modes_known && !has_twins { Cx::post_action(PrintEvent::VirtualPrinters((*saved).clone(), None)); }
-            Cx::post_action(PrintEvent::JobsRead(jobs::read_all(&jobs::jobs_dir())));
             let dirs = ProfileStore::default_data_dirs();
             let imports = makepad_fab_settings::import::fab_profile_dir();
+            let mut saved = read_printer_profiles(path.as_deref(), &names, |printers| {
+                Cx::post_action(PrintEvent::JobsRead(jobs::read_all(&jobs::jobs_dir())));
+                catalog_in(&dirs, &imports, printers).map(Arc::new)
+            }, Cx::post_action);
             let mut layout_revision = 0;
-            let catalog = catalog_in(&dirs, &imports, &saved.printers).map(Arc::new);
-            if has_twins && restore_twins(Arc::make_mut(&mut saved), catalog.as_deref()) {
-                log!("fab: skipped a virtual twin without a supported filament machine preset");
-            }
-            if modes_known && has_twins { Cx::post_action(PrintEvent::VirtualPrinters((*saved).clone(), catalog.clone())); }
-            Cx::post_action(PrintEvent::Catalog(catalog));
             while rx.recv().is_ok() {
                 let work = std::mem::take(&mut *pending.lock().unwrap_or_else(|e| e.into_inner()));
                 if let Some(latest) = work.saved {
@@ -1100,8 +1167,8 @@ impl Printing {
     pub fn event(&mut self, state: &mut PrintState, ev: &PrintEvent) -> bool {
         match ev {
             PrintEvent::Checked { .. } => false,
-            PrintEvent::PrinterModesUnreadable => {
-                state.links.note = "Fab could not read the saved printer modes. No printer was linked.".into();
+            PrintEvent::PrinterModesUnreadable(note) => {
+                state.links.note.clone_from(note);
                 true
             }
             PrintEvent::PrinterConfigs { names, presets, loadout } => {
@@ -1116,13 +1183,15 @@ impl Printing {
                 if self.loadout_text.is_none() { self.loadout_text = loadout.clone(); }
                 true
             }
-            PrintEvent::VirtualPrinters(saved, catalog) => {
+            PrintEvent::VirtualPrinters { saved, catalog, kept_as } => {
                 if catalog.is_some() { self.catalog = catalog.clone(); }
                 self.virtuals = Some(Arc::new(saved.clone()));
                 self.rebuild_virtual_choices(state);
                 // Restore the pick only after the profiles worker has read its mode.
                 if self.printer.is_none() {
-                    let pick = if let Ok(name) = std::env::var("FAB_PRINTER_VIRTUAL") {
+                    let pick = if kept_as.is_some() {
+                        PrinterChoice::None
+                    } else if let Ok(name) = std::env::var("FAB_PRINTER_VIRTUAL") {
                         PrinterChoice::Virtual(name)
                     } else if let Some(value) = &saved.picked {
                         if let Some(name) = value.strip_prefix("virtual:") { PrinterChoice::Virtual(name.into()) }
@@ -1132,6 +1201,9 @@ impl Printing {
                         state.links.choices.iter().find(|(p, _)| matches!(p, PrinterChoice::Real(_))).map(|(p, _)| p.clone()).unwrap_or_default()
                     };
                     self.link_printer(state, &pick);
+                }
+                if let Some(name) = kept_as {
+                    state.links.note = format!("Fab could not read its saved printer settings, so it kept them as {name} and started fresh. No printer is linked, and your printers start in Virtual mode until you switch them to Connected.");
                 }
                 true
             }
@@ -5277,16 +5349,89 @@ mod tests {
         let mut saved = Saved::default();
         saved.disconnected.insert(config.into());
         saved.picked = pick.id();
-        printing.event(&mut p, &PrintEvent::VirtualPrinters(saved.clone(), None));
+        printing.event(&mut p, &PrintEvent::VirtualPrinters { saved: saved.clone(), catalog: None, kept_as: None });
         assert_eq!(p.links.picked, pick);
         assert!(printing.printer.is_none() && p.links.note.contains("no saved layout"));
         let mut twin = saved.printers[0].clone();
         twin.configured_for = Some(config.into());
         twin.source = VirtualSource::Twin { preset: "unavailable".into(), model: twin.model() };
         saved.printers = vec![twin];
-        printing.event(&mut p, &PrintEvent::VirtualPrinters(saved, None));
+        printing.event(&mut p, &PrintEvent::VirtualPrinters { saved, catalog: None, kept_as: None });
         assert!(printing.printer.is_none() && p.links.note.contains("preset is unavailable"));
         assert_eq!(fab_printer_link::entry_counts(), before);
+    }
+
+    #[test]
+    fn unreadable_printer_modes_recover_without_a_real_link() {
+        // Isolate the process-wide entry counters from other printer tests.
+        const CHILD: &str = "FAB_TEST_PRINTER_RECOVERY_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "print::tests::unreadable_printer_modes_recover_without_a_real_link", "--nocapture"])
+                .env(CHILD, "1").env("FAB_PRINTER_VIRTUAL", "four-tools").status().unwrap();
+            assert!(status.success(), "isolated printer settings recovery failed");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("fab-print-recovery-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("virtual_printers.txt");
+        let invalid = b"unreadable\r\n";
+        std::fs::write(&path, invalid).unwrap();
+        let first = path.with_added_extension("unreadable");
+        std::fs::write(&first, b"previous").unwrap();
+        let names = ["fixture-1".to_owned(), "fixture-2".to_owned()];
+        let before = fab_printer_link::entry_counts();
+        let mut printing = Printing::default();
+        let mut state = PrintState { settings: defaults_settings(), ..Default::default() };
+        state.set_configured_printers(&names);
+        read_printer_profiles(Some(&path), &names, |ps| catalog_in(&[], &dir, ps).map(Arc::new), |event| {
+            printing.event(&mut state, &event);
+        });
+        assert_eq!(std::fs::read(path.with_added_extension("unreadable.2")).ok().as_deref(), Some(invalid.as_slice()),
+            "keep the unreadable settings byte for byte before starting fresh");
+        let saved = printing.virtuals.as_deref().expect("post VirtualPrinters after keeping the file");
+        assert_eq!(saved.disconnected, names.iter().cloned().collect(), "start every configured printer in Virtual mode");
+        assert_eq!(saved.picked.as_deref(), Some("printer:No printer"), "publish an explicit no-printer pick");
+        let persisted = virtual_printer::load_from(&path).expect("fresh settings are readable on restart");
+        assert_eq!(persisted.disconnected, saved.disconnected, "keep all printers disconnected across restarts");
+        assert_eq!(persisted.picked, saved.picked, "keep the no-printer pick across restarts");
+        assert_eq!(state.links.picked, PrinterChoice::None, "startup restores no printer");
+        assert!(printing.printer.is_none(), "handling the published modes must leave the link empty");
+        assert_eq!(state.links.note, "Fab could not read its saved printer settings, so it kept them as virtual_printers.txt.unreadable.2 and started fresh. No printer is linked, and your printers start in Virtual mode until you switch them to Connected.",
+            "the startup note identifies the actual backup by filename");
+        let pick = PrinterChoice::Real(names[1].clone());
+        assert!(printing.action(&mut state, &PrintAction::LinkPrinter(pick.clone()), None), "accept an explicit configured pick");
+        assert_eq!(state.links.picked, pick, "link the chosen configuration");
+        let snapshot = printing.printer.as_mut().and_then(|link| link.poll()).expect("the pick creates a printer link");
+        assert!(snapshot.virtual_printer, "the chosen link reports a virtual printer");
+        assert_eq!(fab_printer_link::entry_counts(), before, "startup and the explicit pick avoid every real printer boundary");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unreadable_printer_modes_stay_unknown_when_set_aside_fails() {
+        let dir = std::env::temp_dir().join(format!("fab-print-set-aside-failure-{}", std::process::id()));
+        let path = dir.join("virtual_printers.txt");
+        // A nonempty directory cannot be hard-linked or replaced with a settings file.
+        std::fs::create_dir_all(&path).unwrap();
+        let original = path.join("original");
+        std::fs::write(&original, b"untouched").unwrap();
+        let kind = std::fs::hard_link(&path, path.with_added_extension("unreadable")).unwrap_err().kind();
+        let mut printing = Printing::default();
+        let mut state = PrintState::default();
+        let names = ["fixture".to_owned()];
+        state.set_configured_printers(&names);
+        read_printer_profiles(Some(&path), &names, |_| None, |event| { printing.event(&mut state, &event); });
+        assert!(printing.virtuals.is_none(), "a failed set-aside must not publish fresh modes");
+        assert!(printing.printer.is_none(), "a failed set-aside must leave startup unlinked");
+        assert_eq!(state.links.note, format!("Fab could not read the saved printer modes. No printer was linked. The file could not be kept aside ({kind})."),
+            "explain the set-aside failure with only its I/O error kind");
+        assert!(!printing.action(&mut state, &PrintAction::LinkPrinter(PrinterChoice::Real(names[0].clone())), None),
+            "a manual pick is still blocked while the modes are unknown");
+        assert_eq!(std::fs::read(original).unwrap(), b"untouched", "preserve the original contents");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "leave no backup or fresh settings beside the original");
+        assert_eq!(std::fs::read_dir(&path).unwrap().count(), 1, "leave the original directory unchanged");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

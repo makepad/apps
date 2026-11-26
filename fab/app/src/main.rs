@@ -3468,7 +3468,7 @@ impl App {
     fn poll_quit(&mut self, cx: &mut Cx) {
         let now = std::time::Instant::now();
         if let Some(line) = self.journal_quit.saving_line(now) {
-            let bar = self.ui.widget(cx, ids!(caption));
+            let bar = self.ui.widget(cx, ids!(caption_label.caption));
             fab::ui::topbar::quit_status(cx, &bar, Some(&line));
         }
         if self.journal_quit.ready(cx, now) { cx.quit(); }
@@ -3768,7 +3768,7 @@ impl App {
         self.printing.live_input(&mut self.state.print, Some(&ev), swaps.into(), None);
         self.state.print.bump();
         // Live fields affect the viewport and the panels which show slice status or summaries.
-        fab::ui::redraw_now(cx, &self.ui, &[ids!(tab_viewport), ids!(tab_part), ids!(tab_slice), ids!(tab_settings), ids!(tab_printer), ids!(caption), ids!(xr)]);
+        fab::ui::redraw_now(cx, &self.ui, &[ids!(tab_viewport), ids!(tab_part), ids!(tab_slice), ids!(tab_settings), ids!(tab_printer), ids!(caption_label.caption), ids!(xr)]);
     }
 
     /// A preview plate resliced (its draft meshes), the layer the view shows first. Every step
@@ -4986,7 +4986,7 @@ impl App {
         self.printing.live_input(&mut self.state.print, self.plate.as_ref(), Arc::from([]), Some((part, m)));
         self.state.print.bump();
         // Live placement affects the view, placement/slice summaries and slicing status.
-        fab::ui::redraw_now(cx, &self.ui, &[ids!(tab_viewport), ids!(tab_part), ids!(tab_slice), ids!(tab_settings), ids!(tab_printer), ids!(caption), ids!(xr)]);
+        fab::ui::redraw_now(cx, &self.ui, &[ids!(tab_viewport), ids!(tab_part), ids!(tab_slice), ids!(tab_settings), ids!(tab_printer), ids!(caption_label.caption), ids!(xr)]);
     }
 
     /// One batch of model operations as one undoable transaction, against
@@ -5743,14 +5743,14 @@ impl MatchEvent for App {
                 cx.redraw_all();
                 if self.live_view.is_none() && self.printing.live_toolpaths(&mut self.state.print, *revision) {
                     self.state.print.bump();
-                    fab::ui::redraw_now(cx, &self.ui, &[ids!(tab_slice), ids!(tab_settings), ids!(tab_printer), ids!(caption)]);
+                    fab::ui::redraw_now(cx, &self.ui, &[ids!(tab_slice), ids!(tab_settings), ids!(tab_printer), ids!(caption_label.caption)]);
                 }
             }
             if let Some(live_slice::LiveAction::Failed { revision, error }) = action.downcast_ref::<live_slice::LiveAction>() {
                 self.printing.live_failed(&mut self.state.print, *revision, error);
                 self.state.print.bump();
                 // Slice failure is shown by the stage, slice/job/printer panels and caption.
-                fab::ui::redraw_now(cx, &self.ui, &[ids!(tab_viewport), ids!(tab_slice), ids!(tab_settings), ids!(tab_printer), ids!(caption)]);
+                fab::ui::redraw_now(cx, &self.ui, &[ids!(tab_viewport), ids!(tab_slice), ids!(tab_settings), ids!(tab_printer), ids!(caption_label.caption)]);
             }
             if let Some(a) = action.downcast_ref::<xr::FabXrAction>() {
                 self.xr_action(cx, a);
@@ -5767,7 +5767,7 @@ impl MatchEvent for App {
                                 self.journal_quit.answered();
                                 None
                             };
-                            let bar = self.ui.widget(cx, ids!(caption));
+                            let bar = self.ui.widget(cx, ids!(caption_label.caption));
                             fab::ui::topbar::quit_status(cx, &bar, status);
                             self.poll_quit(cx);
                         }
@@ -5984,7 +5984,7 @@ impl MatchEvent for App {
                 makepad_widgets::JobAction::Next(job) => self.next_step(cx, *job),
             }
         }
-        let caption = self.ui.widget(cx, ids!(caption));
+        let caption = self.ui.widget(cx, ids!(caption_label.caption));
         fab::ui::topbar::handle_actions(cx, &caption, actions, &self.state);
         // The Design workspace's Add menu (the feature tree's bar).
         let add_menu = live_id!(fab_add_feature);
@@ -6279,7 +6279,7 @@ impl AppMain for App {
             self.state.print.stale = self.state.print.preview.is_some();
             self.state.print.stale_parts = None;
             self.state.print.bump();
-            fab::ui::redraw_now(cx, &self.ui, &[ids!(tab_slice), ids!(tab_settings), ids!(tab_printer), ids!(caption)]);
+            fab::ui::redraw_now(cx, &self.ui, &[ids!(tab_slice), ids!(tab_settings), ids!(tab_printer), ids!(caption_label.caption)]);
         }
         // The system's audio devices: Listen opens the default output while anything is heard.
         if let Event::AudioDevices(devices) = event {
@@ -6669,11 +6669,11 @@ impl AppMain for App {
                 || requirements.map(Arc::as_ptr) != self.caption_requirements.as_ref().map(Arc::as_ptr);
             if report_changed {
                 self.caption_requirements = requirements.cloned();
-                let bar = self.ui.widget(cx, ids!(caption));
+                let bar = self.ui.widget(cx, ids!(caption_label.caption));
                 fab::ui::topbar::sync_requirements(cx, &bar, self.caption_requirements.as_deref());
             }
             if self.caption.as_ref() != Some(&caption) {
-                let bar = self.ui.widget(cx, ids!(caption));
+                let bar = self.ui.widget(cx, ids!(caption_label.caption));
                 fab::ui::topbar::sync(cx, &bar, &caption);
                 self.caption = Some(caption);
             }

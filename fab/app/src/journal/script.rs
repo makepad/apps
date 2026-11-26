@@ -373,6 +373,9 @@ fn invocation(call: Option<&Value>, done: Option<&Value>) -> (String, bool) {
         None => return (format!("# {name} has no recorded outcome"), false),
         _ => return (format!("# Malformed outcome for {name}"), false),
     }
+    if call.get("replay").and_then(Value::as_bool) == Some(false) {
+        return (format!("# {name}: the person's decision, copied as its edits"), false);
+    }
     if wrapper && name == outer { return (format!("# Malformed arguments for {outer}"), false); }
     let args = if wrapper {
         args.and_then(|v| v.get("args")).filter(|v| !v.is_null()).cloned().unwrap_or_else(|| obj(vec![]))

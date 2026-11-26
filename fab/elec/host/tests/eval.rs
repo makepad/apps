@@ -10,6 +10,7 @@ use fab_elec_lang::{board_doc::{self, Ledger}, evaluate, UnitState, SYSTEM_DOC};
 use fab_elec_view::board::plan::label_ops;
 use fab_elec_view::{StageFlags, StateOf};
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::mpsc;
 use std::sync::Arc;
 
 /// A real document-backed controller, matching the board-splice tests' setup.
@@ -151,11 +152,49 @@ fn propose_probe(engine: &mut Engine, mail: &Mailbox) -> (fab_elec_host::Proposa
     (*id, *shown, verification)
 }
 
+#[derive(Debug, PartialEq)]
+enum JournalNotice {
+    Decision(Ticket, String, Vec<(String, String)>),
+    Effect(Option<Ticket>, By),
+    Done(Result<u64, String>),
+}
+
+fn record_decisions(engine: Engine) -> (Engine, mpsc::Receiver<JournalNotice>) {
+    struct Sink(mpsc::Sender<JournalNotice>);
+    type Reply = Box<dyn FnOnce(Result<u64, String>) + Send + Sync>;
+    impl fab_elec_host::JournalSink for Sink {
+        fn gesture(&self, _: Ticket, _: &str, _: &[(String, String)]) -> Option<Reply> {
+            panic!("a proposal press must never bind a gesture");
+        }
+        fn decision(&self, ticket: Ticket, name: &str, args: &[(String, String)]) -> Option<Reply> {
+            self.0.send(JournalNotice::Decision(ticket, name.into(), args.to_vec())).unwrap();
+            let tx = self.0.clone();
+            Some(Box::new(move |result| tx.send(JournalNotice::Done(result)).unwrap()))
+        }
+        fn receive(&self, event: fab_elec_host::JournalEvent<'_>) {
+            if let fab_elec_host::JournalEvent::Effect { ticket, by, .. } = event {
+                self.0.send(JournalNotice::Effect(ticket, by)).unwrap();
+            }
+        }
+    }
+    let (tx, rx) = mpsc::channel();
+    (engine.with_journal(Some(Arc::new(Sink(tx)))), rx)
+}
+
 #[test]
 fn held_proposal_accepts_the_shown_design_in_one_step() {
-    let (mut engine, mail) = proposal_fixture();
+    let (engine, mail) = proposal_fixture();
+    let (mut engine, journal) = record_decisions(engine);
     let before = engine.snapshot();
     let checks = |snap: &fab_elec_view::DesignSnapshot| fab_elec_host::edit_actions::check_list(snap, &[]).unwrap();
+    let (ended, shown, _) = propose_probe(&mut engine, &mail);
+    mail.push(decision(ended, shown, false));
+    let decline = step(&mut engine, &mail);
+    assert!(matches!(decline.outcomes.as_slice(), [(_, Outcome::Declined { .. })]), "the declined press ends the proposal");
+    mail.push(decision(ended, shown, true));
+    let refusal = step(&mut engine, &mail);
+    assert!(matches!(refusal.outcomes.as_slice(), [(_, Outcome::Refused(_))]), "a press on the ended proposal is refused");
+    assert!(journal.try_recv().is_err(), "proposing, declining and a refused press leave the journal empty");
     let (id, shown, verification) = propose_probe(&mut engine, &mail);
     let held = engine.snapshot();
     assert_eq!(held.proposals[0].id, id, "the outcome names the visible proposal");
@@ -167,12 +206,18 @@ fn held_proposal_accepts_the_shown_design_in_one_step() {
     assert_eq!(checks(&held), checks(&before), "elec.check.list keeps reading the live design");
     let candidate = &held.proposals[0];
     let accept = |id, shown| Cmd::Decide { id, shown, accept: true, ticket: None };
-    mail.push(accept(id, shown));
+    mail.push(decision(id, shown, true));
     let landed = step(&mut engine, &mail);
     assert!(landed.rejected.is_empty() && landed.evals.is_empty(), "accept adopts without evaluating again");
     assert!(Arc::ptr_eq(engine.design(), candidate.design.as_ref().unwrap()), "accept commits the exact design shown");
     let entries = &engine.log().entries;
     assert_eq!(entries.len(), 1, "the multi-document proposal takes one undo entry");
+    assert_eq!(journal.try_iter().collect::<Vec<_>>(), [
+        JournalNotice::Decision(Ticket(2), "elec.step.accept".into(), vec![("proposal".into(), id.0.to_string()),
+            ("slot".into(), "schematic".into()), ("label".into(), "Probe schematic".into()), ("author".into(), "ai".into())]),
+        JournalNotice::Effect(Some(Ticket(2)), By::Ai { turn: 1, call: 1 }),
+        JournalNotice::Done(Ok(entries[0].seq)),
+    ], "one decision binds the AI-authored effect to the press ticket and completes with its undo step");
     assert_eq!(entries[0].by, By::Ai { turn: 1, call: 1 }, "the accepted entry credits the local author");
     assert_eq!((entries[0].text.edits.len(), entries[0].text.present.len(), entries[0].text_inverse.edits.len(),
         entries[0].text_inverse.present.len()), (1, 1, 1, 1), "both history directions record the replacement and creation");
@@ -339,7 +384,8 @@ fn held_proposal_rechecks_dependencies_and_parks_the_press() {
 #[test]
 fn held_proposal_requires_a_local_press_to_check_peer_text() {
     use fab_elec_host::{ProposalAuthor, ProposalState};
-    let (mut engine, mail) = proposal_fixture();
+    let (engine, mail) = proposal_fixture();
+    let (mut engine, journal) = record_decisions(engine);
     for name in ["elec.step.accept", "elec.step.decline", "elec.step.check"] {
         assert!(fab_elec_design::action::find(name).is_none(), "a tool cannot invoke the decision {name}");
     }
@@ -397,10 +443,17 @@ fn held_proposal_requires_a_local_press_to_check_peer_text() {
     let checked = engine.snapshot();
     let v = &checked.proposals[0];
     assert!(v.state == ProposalState::Ready && v.design.is_some() && v.checks.is_some(), "the checked peer candidate is ready");
+    assert!(journal.try_recv().is_err(), "checking peer text and refusing the parked press bind no journal call");
     mail.push(decision(id, v.shown, true));
     let accepted = step(&mut engine, &mail);
     assert!(accepted.rejected.is_empty() && engine.log().entries.len() == 1, "the checked peer proposal installs one entry");
     assert_eq!(engine.log().entries[0].by, By::Person, "the person owns the locally accepted peer edit");
+    assert_eq!(journal.try_iter().collect::<Vec<_>>(), [
+        JournalNotice::Decision(Ticket(2), "elec.step.accept".into(), vec![("proposal".into(), id.0.to_string()),
+            ("slot".into(), "stage".into()), ("label".into(), "Probe".into()), ("author".into(), "peer".into()),
+            ("peer".into(), "Design partner".into())]),
+        JournalNotice::Effect(Some(Ticket(2)), By::Person), JournalNotice::Done(Ok(engine.log().entries[0].seq)),
+    ], "the decision names the peer and its linked effect belongs to the person who accepted");
 }
 
 #[test]

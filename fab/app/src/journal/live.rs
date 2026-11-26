@@ -734,18 +734,22 @@ impl Call {
     pub(crate) fn refused(plate: &Plate, by: By, name: &str, wire_id: &str, raw: &str, reason: &str) {
         let mut who = actor(by);
         if let Value::Obj(fields) = &mut who { fields.push(("wire_id".into(), s(wire_id))); }
-        Self::begin_as(plate, who, name, s(raw)).done("refused", reason.into());
+        Self::begin_as(plate, who, name, s(raw), true).done("refused", reason.into());
     }
 
     pub(crate) fn begin(plate: &Plate, by: By, name: &str, args: Value) -> Arc<Self> {
-        Self::begin_as(plate, actor(by), name, args)
+        Self::begin_as(plate, actor(by), name, args, true)
     }
 
-    fn begin_as(plate: &Plate, actor: Value, name: &str, args: Value) -> Arc<Self> {
+    pub(super) fn decision(plate: &Plate, name: &str, args: &[(String, String)]) -> Arc<Self> {
+        Self::begin_as(plate, actor(By::Person), name, arguments(args), false)
+    }
+
+    fn begin_as(plate: &Plate, actor: Value, name: &str, args: Value, replay: bool) -> Arc<Self> {
         static SERIAL: AtomicU64 = AtomicU64::new(0);
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
         let reference = format!("call-{nanos:x}-{:x}-{:x}", std::process::id(), SERIAL.fetch_add(1, Ordering::Relaxed));
-        let id = plate.send(Record::Call { reference: reference.clone(), actor, action: name.to_owned(), args: args.clone() });
+        let id = plate.send(Record::Call { reference: reference.clone(), actor, action: name.to_owned(), args: args.clone(), replay });
         Arc::new(Self { plate: plate.clone(), id, reference, action: obj(vec![("name", s(name)), ("args", args)]), state: Default::default() })
     }
 
@@ -870,18 +874,27 @@ impl Drop for GestureBinding {
     }
 }
 
-impl fab_elec_host::JournalSink for Electronics {
-    fn gesture(&self, ticket: Ticket, name: &str, args: &[(String, String)]) -> Option<Box<dyn FnOnce(Result<u64, String>) + Send + Sync>> {
-        let call = Call::begin(&self.plate, By::Person, name, arguments(args));
+impl Electronics {
+    fn bind_press(&self, ticket: Ticket, call: Arc<Call>) -> Box<dyn FnOnce(Result<u64, String>) + Send + Sync> {
         self.bind(ticket, &call);
         let guard = GestureBinding(self.clone(), ticket, call);
-        Some(Box::new(move |result| {
+        Box::new(move |result| {
             match result {
                 Ok(seq) => guard.2.done("ok", format!("{{seq: {seq}}}")),
                 Err(reason) => guard.2.done("refused", reason),
             }
             drop(guard);
-        }))
+        })
+    }
+}
+
+impl fab_elec_host::JournalSink for Electronics {
+    fn gesture(&self, ticket: Ticket, name: &str, args: &[(String, String)]) -> Option<Box<dyn FnOnce(Result<u64, String>) + Send + Sync>> {
+        Some(self.bind_press(ticket, Call::begin(&self.plate, By::Person, name, arguments(args))))
+    }
+
+    fn decision(&self, ticket: Ticket, name: &str, args: &[(String, String)]) -> Option<Box<dyn FnOnce(Result<u64, String>) + Send + Sync>> {
+        Some(self.bind_press(ticket, Call::decision(&self.plate, name, args)))
     }
 
     fn receive(&self, event: JournalEvent<'_>) {

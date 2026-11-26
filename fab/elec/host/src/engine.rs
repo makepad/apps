@@ -69,6 +69,9 @@ type GestureReply = Box<dyn FnOnce(Result<u64, String>) + Send + Sync>;
 pub trait JournalSink: Send + Sync {
     /// Bind a verified person invocation and supply its completion. Effect-only sinks can omit it.
     fn gesture(&self, _ticket: Ticket, _name: &str, _args: &[(String, String)]) -> Option<GestureReply> { None }
+    /// Bind a person's decision on held work. The journal records the call but never replays it.
+    /// Copy as script writes its effects as patches.
+    fn decision(&self, _ticket: Ticket, _name: &str, _args: &[(String, String)]) -> Option<GestureReply> { None }
     fn receive(&self, event: JournalEvent<'_>);
 }
 

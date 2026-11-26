@@ -914,6 +914,9 @@ impl<'a> Calls<'a> {
         match step.kind {
             StepKind::Checkpoint => {}
             StepKind::Call => {
+                if row.get("replay").and_then(Value::as_bool) == Some(false) {
+                    return Ok(Outcome::NotReplayable { reason: "a person's decision; its edits are recorded as its effects".into() });
+                }
                 let action = string(row, "action")?;
                 let args = field(row, "args")?;
                 let how = dispatch(action, args, None);

@@ -959,7 +959,10 @@ impl<X: Send + 'static> Driver<X> {
     pub fn act(&mut self, action: ViewAction) -> Option<ViewAction> {
         let mut host_action = None;
         match action {
-            ViewAction::ProposalDecision { id, shown, accept } => self.push(Cmd::Decide { id, shown, accept, ticket: None }),
+            ViewAction::ProposalDecision { id, shown, accept } => {
+                self.tickets += 1;
+                self.push(Cmd::Decide { id, shown, accept, ticket: Some(Ticket(self.tickets)) });
+            }
             ViewAction::CheckProposal(id) => self.push(Cmd::CheckProposal { id, ticket: None }),
             ViewAction::Planned { call, action } => {
                 let edit = match *action {

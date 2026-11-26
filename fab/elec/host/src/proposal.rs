@@ -437,6 +437,23 @@ impl Engine {
             self.profile_view = Arc::downgrade(docs.view());
         }
         let seq = self.steps.fetch_add(1, SeqCst) + 1;
+        if let (Some(ticket), Some(journal)) = (ticket, &self.journal) {
+            let author = match &held.view.by {
+                ProposalAuthor::Local(By::Person) => "person",
+                ProposalAuthor::Local(By::Ai { .. }) => "ai",
+                ProposalAuthor::Local(By::Agent { .. }) => "agent",
+                ProposalAuthor::Local(By::Disk) => "disk",
+                ProposalAuthor::Peer { .. } => "peer",
+            };
+            let mut args = vec![("proposal".into(), id.0.to_string()), ("slot".into(), held.view.slot.to_string()),
+                ("label".into(), held.view.label.to_string()), ("author".into(), author.into())];
+            if let ProposalAuthor::Peer { label } = &held.view.by {
+                args.push(("peer".into(), label.to_string()));
+            }
+            if let Some(reply) = journal.decision(ticket, "elec.step.accept", &args) {
+                self.gesture_replies.insert(ticket, reply);
+            }
+        }
         self.log.push(OpEntry { seq, by, label: held.view.label.to_string(), ops: vec![], inverse: vec![],
             text: carry.edit, text_inverse: carry.inverse, epochs: vec![], kind: EntryKind::Eval, group: None });
         self.logged.fetch_max(seq, SeqCst);

@@ -8,7 +8,7 @@ use std::{
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
     num::NonZeroU64,
     path::{Component, Path, PathBuf},
-    sync::{atomic::{AtomicU64, Ordering}, mpsc, Arc},
+    sync::{atomic::{AtomicU64, Ordering}, mpsc, Arc, Mutex},
     time::Duration,
 };
 
@@ -48,6 +48,7 @@ pub struct Row {
     pub actor: Option<Actor>,
     pub call_time_ms: Option<u64>,
     pub label: String,
+    pub changed_files: Option<usize>,
 }
 
 pub enum Partner { None, NotFound, Found { key: Key, record: Value } }
@@ -55,6 +56,7 @@ pub enum Partner { None, NotFound, Found { key: Key, record: Value } }
 pub enum Answer {
     /// The watched folder has been scanned, or its set of complete lines changed.
     Changed,
+    Health(super::Health),
     Page { rows: Vec<Row>, next: Option<Key> },
     Count(usize),
     Detail { record: Value, partner: Partner },
@@ -110,6 +112,7 @@ pub(super) struct Index {
     entries: BTreeMap<Position, Entry>,
     calls: HashMap<u64, (Position, Option<u64>)>,
     dones: HashMap<u64, Position>,
+    effects: HashMap<u64, Vec<Position>>,
     references: HashMap<Box<str>, Position>,
     foreign: HashMap<Position, (Box<str>, Box<str>)>,
     scanned: u64,
@@ -159,6 +162,9 @@ impl Index {
                 self.references.retain(|_, p| *p != pos);
             }
             (Kind::Done, Some(id)) => { self.dones.remove(&id.get()); }
+            (Kind::Effect, Some(id)) => {
+                if let Some(rows) = self.effects.get_mut(&id.get()) { rows.retain(|p| p != &pos); }
+            }
             _ => { self.foreign.remove(&pos); }
         }
         self.diagnostic(at);
@@ -195,7 +201,9 @@ impl Index {
                         self.foreign.insert(pos, (folder.into(), reference.into()));
                     }
                 }
-                uint("call").and_then(NonZeroU64::new)
+                let local = uint("call").and_then(NonZeroU64::new);
+                if let Some(call) = local { self.effects.entry(call.get()).or_default().push(pos); }
+                local
             }
             _ => None,
         };
@@ -268,11 +276,11 @@ impl Index {
         parse(&line)
     }
 
-    fn page(&self, root: &Path, target: &Target, filter: Filter, anchor: Option<Key>, size: usize,
+    fn page(&self, root: &Path, target: &Target, filter: Filter, anchor: Option<Key>, inclusive: bool, size: usize,
         current: &impl Fn() -> bool) -> io::Result<Answer> {
-        use std::ops::Bound::{Included, Unbounded};
+        use std::ops::Bound::{Excluded, Included, Unbounded};
         if anchor.as_ref().is_some_and(|k| k.folder != target.folder) { return Ok(Answer::NotFound) }
-        let upper = anchor.map_or(Unbounded, |k| Included(k.position));
+        let upper = anchor.map_or(Unbounded, |k| if inclusive { Included(k.position) } else { Excluded(k.position) });
         let mut matching = self.entries.range((Unbounded, upper)).rev()
             .take_while(|_| current()).filter(|(_, entry)| self.matches(entry, filter));
         let mut rows = Vec::new();
@@ -287,8 +295,31 @@ impl Index {
                 Kind::Done => "outcome", Kind::Diagnostic => "reason", _ => "kind",
             };
             let call_time_ms = entry.call.and_then(|id| self.calls.get(&id.get())?.1);
+            let field = |key| record.get(key).and_then(Value::as_str).unwrap_or_default();
+            let label = match entry.kind {
+                Kind::Done => {
+                    let call = entry.call.and_then(|id| self.calls.get(&id.get()));
+                    let call = call.map(|(pos, _)| self.record(input, *pos)).transpose()?;
+                    match call.as_ref().and_then(|v| v.get("action")).and_then(Value::as_str) {
+                        Some(action) => format!("{action} · {}", field("outcome")),
+                        None => field("outcome").to_owned(),
+                    }
+                }
+                Kind::History => {
+                    let head = |key| record.get(key).and_then(Value::as_u64).map_or_else(|| "start".into(), |n| n.to_string());
+                    format!("{} · {} → {}", field("direction"), head("before"), head("after"))
+                }
+                Kind::Checkpoint => "Plate opened".into(),
+                Kind::Reload => "Documents reloaded".into(),
+                Kind::Diagnostic => "Damaged journal line".into(),
+                Kind::Lost => match record.get("bytes").and_then(Value::as_u64) {
+                    Some(n) => format!("Recording gap · {n} torn bytes"), None => "Recording gap".into(),
+                },
+                _ => field(title).to_owned(),
+            };
             rows.push(Row { key: key(pos), kind: entry.kind, actor: self.actor(entry), call_time_ms,
-                label: record.get(title).and_then(Value::as_str).unwrap_or_default().to_owned() });
+                changed_files: record.get(if entry.kind == Kind::Checkpoint { "files" } else { "changes" })
+                    .and_then(Value::as_arr).map(<[_]>::len), label });
         }
         Ok(Answer::Page { rows, next: matching.next().map(|(&pos, _)| key(pos)) })
     }
@@ -338,6 +369,7 @@ impl Store {
     }
 }
 
+#[derive(Clone)]
 struct Watch {
     target: Target,
     replies: mpsc::Sender<Reply>,
@@ -345,16 +377,66 @@ struct Watch {
 
 impl Watch {
     fn reply(&self, answer: Answer) {
-        let _ = self.replies.send(Reply { target: self.target.clone(), answer });
+        if self.replies.send(Reply { target: self.target.clone(), answer }).is_ok() {
+            makepad_widgets::SignalToUI::set_ui_signal();
+        }
     }
 }
 
-struct Command { watch: Watch, request: Option<Request> }
+/// A request can project its page or detail on the reader thread. The caller never receives
+/// access to another folder's index, or to the filesystem.
+pub(crate) struct Browse<'a> {
+    root: &'a Path,
+    target: &'a Target,
+    store: &'a mut Store,
+    current: &'a dyn Fn() -> bool,
+}
+
+impl Browse<'_> {
+    pub fn page(&self, filter: Filter, before: Option<Key>, count: usize) -> io::Result<(Vec<Row>, Option<Key>)> {
+        let index = self.store.folders.get(&self.target.folder).ok_or_else(invalid)?;
+        match index.page(self.root, self.target, filter, before, false, count, &self.current)? {
+            Answer::Page { rows, next } => Ok((rows, next)),
+            _ => Err(io::ErrorKind::NotFound.into()),
+        }
+    }
+
+    /// The end of the last complete line. A continued read keeps this boundary even if an
+    /// effect with an earlier creation order arrives between its parts.
+    pub fn complete_end(&self) -> u64 {
+        self.store.folders.get(&self.target.folder).map_or(0, |i| i.scanned - i.partial.len() as u64)
+    }
+
+    /// Names from this plate's committed effects, even when a call was cancelled before settling.
+    pub fn changed_by(&self, call: u64, end: u64) -> io::Result<Vec<String>> {
+        let Some(index) = self.store.folders.get(&self.target.folder) else { return Ok(Vec::new()) };
+        let Some(positions) = index.effects.get(&call) else { return Ok(Vec::new()) };
+        let file = log_file(self.root, &self.target.folder)?.ok_or(io::ErrorKind::NotFound)?;
+        let mut file = BufReader::new(file);
+        let mut names = std::collections::BTreeSet::new();
+        for &position in positions.iter().take_while(|_| (self.current)()) {
+            if index.entries.get(&position).ok_or_else(invalid)?.offset >= end { break }
+            let row = index.record(&mut file, position)?;
+            for change in row.get("changes").and_then(Value::as_arr).unwrap_or_default() {
+                if let Some(name) = change.get("name").and_then(Value::as_str) { names.insert(name.to_owned()); }
+            }
+        }
+        Ok(names.into_iter().collect())
+    }
+
+    pub fn detail(&mut self, key: Key) -> io::Result<Answer> {
+        self.store.detail(self.root, self.target, key, &self.current)
+    }
+}
+
+type Query = Box<dyn FnOnce(io::Result<Browse<'_>>) + Send>;
+struct Command { watch: Watch, request: Option<Request>, query: Option<Query> }
 
 struct Worker {
     root: PathBuf,
     commands: mpsc::Receiver<Command>,
     generation: Arc<AtomicU64>,
+    selected: Arc<Mutex<Option<Watch>>>,
 }
 
 impl Worker {
@@ -366,6 +448,7 @@ impl Worker {
         let mut store = Store::default();
         let mut watching: Option<Watch> = None;
         let mut last_error = None;
+        let mut health = super::Health::Ok;
         loop {
             // Notifications coalesce durable appends. A request always refreshes immediately.
             let command = match self.commands.recv_timeout(Duration::from_millis(250)) {
@@ -375,26 +458,44 @@ impl Worker {
             };
             let mut request = None;
             let mut opened = false;
+            let mut query = None;
             if let Some(command) = command {
-                if self.generation.load(Ordering::Acquire) != command.watch.target.generation { continue }
-                opened = command.request.is_none();
-                watching = Some(command.watch);
-                request = command.request;
+                if self.generation.load(Ordering::Acquire) == command.watch.target.generation {
+                    query = command.query;
+                    opened = command.request.is_none() && query.is_none();
+                    watching = Some(command.watch);
+                    request = command.request;
+                } else {
+                    // A superseded command can occupy the only slot during a switch. Scan the
+                    // selected plate now so its first real delivery also services any queued work.
+                    watching = self.selected.lock().unwrap().clone();
+                    opened = true;
+                }
             }
             let Some(watch) = &watching else { continue };
             let active = || self.generation.load(Ordering::Acquire) == watch.target.generation;
             if !active() { continue }
             let requested = request.is_some();
+            let dir = self.root.join(&*watch.target.folder).join("journal");
+            let observed = live::writer_progress(&dir).map_or(super::Health::Ok, |p| p.health());
+            if observed != health || (opened && observed != super::Health::Ok) {
+                watch.reply(Answer::Health(observed));
+            }
+            health = observed;
             let result = store.refresh(&self.root, &watch.target, &|| scan_current(watch.target.generation)).and_then(|changed| {
                 if !active() { return Ok(None) }
                 if changed || opened || last_error.is_some() { watch.reply(Answer::Changed); }
+                if let Some(f) = query.take() {
+                    f(Ok(Browse { root: &self.root, target: &watch.target, store: &mut store, current: &active }));
+                    return Ok(None)
+                }
                 let Some(index) = store.folders.get(&watch.target.folder) else { return Ok(Some(Answer::NotFound)) };
                 let answer = match request {
                     None => return Ok(None),
                     Some(Request::Count(Filter { actor: None, kind: None })) => Answer::Count(index.entries.len()),
                     Some(Request::Count(filter)) => Answer::Count(index.entries.values().take_while(|_| active())
                         .filter(|entry| index.matches(entry, filter)).count()),
-                    Some(Request::Page { filter, anchor, size }) => index.page(&self.root, &watch.target, filter, anchor, size, &active)?,
+                    Some(Request::Page { filter, anchor, size }) => index.page(&self.root, &watch.target, filter, anchor, true, size, &active)?,
                     Some(Request::Detail(key)) => store.detail(&self.root, &watch.target, key, &active)?,
                 };
                 Ok(Some(answer))
@@ -403,6 +504,7 @@ impl Worker {
             match result {
                 Ok(answer) => { last_error = None; if let Some(a) = answer { watch.reply(a); } }
                 Err(e) => {
+                    if let Some(f) = query { f(Err(e.kind().into())); }
                     if opened || requested || last_error != Some(e.kind()) { watch.reply(Answer::Error(e.kind())); }
                     last_error = Some(e.kind());
                 }
@@ -418,6 +520,7 @@ pub struct Reader {
     waiting: VecDeque<Command>,
     reported: bool,
     generation: Arc<AtomicU64>,
+    selected: Arc<Mutex<Option<Watch>>>,
     watch: Option<Watch>,
     replies: mpsc::Receiver<Reply>,
 }
@@ -426,9 +529,10 @@ impl Reader {
     fn channel(root: PathBuf) -> (Self, Worker) {
         let (commands, inbox) = mpsc::sync_channel(1);
         let generation = Arc::new(AtomicU64::new(0));
+        let selected = Arc::new(Mutex::new(None));
         let (_, replies) = mpsc::channel();
-        (Self { commands, generation: generation.clone(), waiting: VecDeque::new(), reported: false, watch: None, replies },
-            Worker { root, commands: inbox, generation })
+        (Self { commands, generation: generation.clone(), selected: selected.clone(), waiting: VecDeque::new(), reported: false, watch: None, replies },
+            Worker { root, commands: inbox, generation, selected })
     }
 
     pub fn start(spawner: &ThreadSpawner, plates_root: PathBuf) -> Result<Self, SpawnError> {
@@ -444,16 +548,26 @@ impl Reader {
         self.replies = rx;
         self.waiting.clear();
         self.reported = false;
-        self.watch = Some(Watch { target: target.clone(), replies: tx });
-        self.enqueue(None)?;
+        let watch = Watch { target: target.clone(), replies: tx };
+        self.watch = Some(watch.clone());
+        *self.selected.lock().unwrap() = self.watch.clone();
+        // A full slot holds an older generation. Its receiver picks up this watch instead.
+        let command = Command { watch, request: None, query: None };
+        if let Err(mpsc::TrySendError::Disconnected(_)) = self.commands.try_send(command) {
+            return Err(io::ErrorKind::BrokenPipe.into())
+        }
         Ok(target)
     }
 
-    pub fn request(&mut self, request: Request) -> io::Result<()> { self.enqueue(Some(request)) }
+    pub fn request(&mut self, request: Request) -> io::Result<()> { self.enqueue(Some(request), None) }
 
-    fn enqueue(&mut self, request: Option<Request>) -> io::Result<()> {
+    pub(crate) fn query(&mut self, run: impl FnOnce(io::Result<Browse<'_>>) + Send + 'static) -> io::Result<()> {
+        self.enqueue(None, Some(Box::new(run)))
+    }
+
+    fn enqueue(&mut self, request: Option<Request>, query: Option<Query>) -> io::Result<()> {
         let Some(watch) = &self.watch else { return Err(invalid()) };
-        self.waiting.push_back(Command { watch: Watch { target: watch.target.clone(), replies: watch.replies.clone() }, request });
+        self.waiting.push_back(Command { watch: Watch { target: watch.target.clone(), replies: watch.replies.clone() }, request, query });
         self.flush()
     }
 

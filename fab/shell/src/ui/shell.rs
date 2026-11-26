@@ -228,6 +228,7 @@ script_mod! {
                 Viewport := FabStage{}
                 Device := FabDevice3d{}
                 Plates := FabPlatesPanel{}
+                Journal := FabJournalPanel{}
                 Parts := FabPartsPanel{}
                 Part := FabPartPanel{}
                 Slicer := FabSlicerPanel{}

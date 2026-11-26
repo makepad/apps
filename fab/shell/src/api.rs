@@ -2531,6 +2531,7 @@ pub struct AppState {
     pub progress_card: Option<ProgressCard>,
     /// The plates and the demos (File > Open Recent shows the newest plates).
     pub plates: PlateList,
+    pub journal: crate::ui::journal_panel::JournalPage,
     pub ui: UiState,
     pub tool: Tool,
     pub snap: SnapOptions,
@@ -3698,6 +3699,7 @@ impl Default for AppState {
             load: LoadStatus::Idle,
             progress_card: None,
             plates: PlateList::default(),
+            journal: Default::default(),
             ui: UiState::default(),
             tool: Tool::Select,
             snap: SnapOptions::default(),

@@ -6610,7 +6610,8 @@ impl AppMain for App {
             self.drawn_print = self.state.print.revision;
         }
         let shown = self.state.ui.on_screen(fab::ui::editors::Editor::Journal);
-        if self.journal_browser.update(shown, matches!(event, Event::Signal), &mut self.state.journal, &mut self.calls) {
+        let updated = self.journal_browser.update(shown, matches!(event, Event::Signal), &mut self.state.journal, &mut self.calls);
+        if self.journal_browser.progress_frame(cx, event, shown, &mut self.state.journal) || updated {
             fab::ui::redraw_now(cx, &self.ui, &[ids!(tab_journal)]);
         }
         if let Some((file, name)) = self.journal_browser.project_to_open() {

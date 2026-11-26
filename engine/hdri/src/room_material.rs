@@ -18,7 +18,7 @@
 //! their own way (paint peels, plaster takes stains and leaks from the ceiling's seam, brick keeps remnants of plaster,
 //! a concrete floor takes oil and repairs).
 //!
-//! The techniques follow the references the owner pointed to (the add-ons survey, local/agent_state: a tile
+//! The techniques follow the references the owner pointed to (a survey of material add-ons: a tile
 //! coordinate core with a random per element and a texture read at an offset per element, Voronoi edge distance for
 //! terrazzo's angular chips, masks from the distance to a seam with a wandering radius, FBM thresholded into patches
 //! with a lip), written our own way; the look targets are photographs of real walls and floors.

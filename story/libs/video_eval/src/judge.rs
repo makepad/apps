@@ -1,5 +1,5 @@
 //! The visual score: a vision review of the contact sheet and key frames
-//! against the written rubric (`design/MOTION-RUBRIC.md`, the part between
+//! against the written rubric (the file `--rubric` names, the part between
 //! its `judge` markers). The reviewer is a chat provider that accepts
 //! images; the default is the Claude Code CLI with Opus 5.5, the user's
 //! configured and logged-in backend, so no credential passes through here.

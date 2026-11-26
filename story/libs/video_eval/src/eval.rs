@@ -90,7 +90,7 @@ pub struct Ctx {
     pub strip_count: u32,
 }
 
-/// The rubric's overall score (see MOTION-RUBRIC.md "Overall").
+/// The rubric's overall score (see the rubric's "Overall").
 pub fn overall(r: &CaseResult) -> f64 {
     if !r.success || r.facts.is_none() {
         return 0.0;

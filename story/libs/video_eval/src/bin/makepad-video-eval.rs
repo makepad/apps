@@ -41,8 +41,8 @@ COMMON: [--judge claude-cli[:MODEL]|none] [--rubric FILE] [--edit-tools BIN|none
 The generator command gets {request} {out} {result} {model} substituted (see the crate docs);
 `--generator stage` is Stage's headless Generate (target/release/makepad-stage, hidden), on an isolated
 copy-on-write clone of local/asset-library ({library} = <out>/.library), never the person's library.
-Defaults: judge claude-cli:claude-opus-5-5, rubric local/agent_state/edits/design/MOTION-RUBRIC.md,
-edit tools target/release/makepad-edit-tools, out local/video-eval/<time>-<label>.";
+Defaults: judge claude-cli:claude-opus-5-5 (a judge needs --rubric FILE), edit tools
+target/release/makepad-edit-tools, out local/video-eval/<time>-<label>.";
 
 struct Args {
     positional: Vec<String>,
@@ -131,11 +131,14 @@ fn ctx(args: &Args, root: &Path) -> Result<Ctx, String> {
         "none" => None,
         j => Some(j.to_string()),
     };
-    let rubric_path = args.get("--rubric").map(PathBuf::from).unwrap_or_else(|| root.join("local/agent_state/edits/design/MOTION-RUBRIC.md"));
-    let rubric = match std::fs::read_to_string(&rubric_path) {
-        Ok(text) => Some(Rubric::parse(&text)),
-        Err(_) if judge.is_none() => None,
-        Err(e) => return Err(format!("rubric {}: {e} (pass --rubric FILE or --judge none)", rubric_path.display())),
+    let rubric = match args.get("--rubric").map(PathBuf::from) {
+        Some(rubric_path) => match std::fs::read_to_string(&rubric_path) {
+            Ok(text) => Some(Rubric::parse(&text)),
+            Err(_) if judge.is_none() => None,
+            Err(e) => return Err(format!("rubric {}: {e} (pass --rubric FILE or --judge none)", rubric_path.display())),
+        },
+        None if judge.is_none() => None,
+        None => return Err("the judge needs a rubric: pass --rubric FILE (or --judge none)".into()),
     };
     Ok(Ctx {
         tools,

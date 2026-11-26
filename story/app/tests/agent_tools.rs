@@ -63,7 +63,7 @@ const SKIP: &[(&str, &str)] = &[
 
 /// Tools this test's Story cannot serve, with the error they answer and why.
 const ABSENT: &[(&str, &str, &str)] = &[
-    ("cut_panel_make", "is not installed here", "no model command line"),
+    ("cut_panel_make", "uses no model", "the launch says no model (MAKEPAD_AI_PROVIDER=none), even where `claude` is installed"),
     ("editor_deep", "no deep make has run", "reads what editor_make (a model) made"),
     ("write_effect", "needs the VJ effect pack", "Story carries no effect pack"),
     ("read_effect", "no preset", "no effect pack: list_effects is empty"),
@@ -356,9 +356,6 @@ fn config() -> TestConfig {
     }
     config.env.insert("MAKEPAD_MUTE".to_string(), "1".to_string());
     config.env.insert("MAKEPAD_AI_PROVIDER".to_string(), "none".to_string());
-    // No model command line on any box (ABSENT's cut_panel_make): an override that names no file
-    // stops the CLI lookup there, so a box with `claude` installed never runs it from this test.
-    config.env.insert("CLAUDE_CODE_PATH".to_string(), scratch.join("no-model-cli").display().to_string());
     // The installable fonts the cut cards' plates set text in (Archivo, Cormorant), as a person
     // who installed them has: the fresh home has none, and a plate naming one is an error.
     config.env.insert("MAKEPAD_FONTS_DIR".to_string(), concat!(env!("CARGO_MANIFEST_DIR"), "/../../../apps/engine/motion/tests/fonts").to_string());

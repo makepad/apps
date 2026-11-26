@@ -337,6 +337,34 @@ fn display_cases(b: &mut Batch) {
         }
     });
 
+    // A point light by a mirror floor: the floor's reflection draws the
+    // scene again from the mirrored camera, and the sphere above it is lit
+    // as without the mirror. The camera looks at the sphere's centre; its
+    // lit side faces the light, up and to the right.
+    let lit = |reflectivity: &str| format!("use mod.motion.*; use mod.scene; Motion{{size: vec2(320, 180) duration: 1.0 background: #000000 layers: [
+        Scene3D{{size: vec2(320, 180) background: #000000
+            camera: Camera{{position: vec3(0, 1.2, 5) target: vec3(0, 0.8, 0) fov: 40}}
+            lights: [scene.AmbientLight{{intensity: 0.02}} scene.PointLight{{position: vec3(1.5, 1.8, 2) color: #ffffff intensity: 25 distance: 8}}]
+            children: [scene.Mesh{{geometry: scene.SphereGeometry{{radius: 0.6}} position: vec3(0, 0.8, 0) material: scene.MeshStandardMaterial{{color: #c8c8c8 roughness: 0.5}}}}
+                scene.Ground{{y: 0 reflectivity: {reflectivity}}}]}}]}}");
+    let (mirrored, plain) = (b.source("lamp_mirror", &lit("0.6"), "0.5", 320), b.source("lamp_plain", &lit("0"), "0.5", 320));
+    b.case("a point light by a mirror", move |r, f| {
+        // the mean luminance of a 5x5 block round a fraction of the frame
+        let lum = |img: &Image, fx: f32, fy: f32| {
+            let (cx, cy) = ((fx * img.w as f32) as i32, (fy * img.h as f32) as i32);
+            let px = |x: i32, y: i32| { let c = img.at((x as f32 + 0.5) / img.w as f32, (y as f32 + 0.5) / img.h as f32); 0.2126 * c[0] as f32 + 0.7152 * c[1] as f32 + 0.0722 * c[2] as f32 };
+            (-2..=2).flat_map(|dy| (-2..=2).map(move |dx| (dx, dy))).map(|(dx, dy)| px(cx + dx, cy + dy)).sum::<f32>() / 25.0
+        };
+        let (m, p) = (r.image(mirrored, 0), r.image(plain, 0));
+        let (lit_plain, dark_plain, lit_mirror) = (lum(&p, 0.555, 0.435), lum(&p, 0.445, 0.565), lum(&m, 0.555, 0.435));
+        if lit_plain < dark_plain + 40.0 {
+            f.push(format!("the point light does not light the sphere's near side: {lit_plain:.0} vs {dark_plain:.0} on the far side"));
+        }
+        if (lit_mirror - lit_plain).abs() > 6.0 {
+            f.push(format!("the mirror changes how the point light lights the sphere above it: {lit_mirror:.0} with the mirror, {lit_plain:.0} without"));
+        }
+    });
+
     // A Scene3D's 2D layer a post pass samples with `sample_grad` carries a
     // mip chain: one-pixel stripes read over an eight-pixel footprint are an
     // even grey, while a plain `sample` of the layer (level 0) shows every

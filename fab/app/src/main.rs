@@ -1016,6 +1016,14 @@ impl App {
         changed
     }
 
+    fn check_elec_plate(docs: &fab_model::Docs, action: &str) -> Result<(), &'static str> {
+        if docs.is_empty() && !matches!(action, "elec.req.list" | "elec.req.add" | "elec.req.wish"
+            | "elec.step.list" | "elec.step.propose" | "elec.doc.list") {
+            return Err("This plate has no electronics: it has no electronics documents.");
+        }
+        Ok(())
+    }
+
     /// `fab.elec_read` / `fab.elec_edit` call `id`: its `action` with its `args` run through
     /// the electronics host as the caller (`ElecHost::run_action`), the path a person's command takes
     /// too. `help` answers an action's entry from the catalog. The answer comes through
@@ -1059,8 +1067,8 @@ impl App {
                 None => format!("fab.{tool} has no action {action}; it has {}", names()),
             });
         }
-        if self.status.docs.is_empty() {
-            return refuse(&mut self.calls, "This plate has no electronics: it has no electronics documents.".into());
+        if let Err(why) = Self::check_elec_plate(&self.status.docs, action) {
+            return refuse(&mut self.calls, why.into());
         }
         // What the person typed lands first, as before a bed switch.
         self.send_typing();
@@ -1106,8 +1114,8 @@ impl App {
             (Some(_), None) => return refuse(&mut self.calls, "edits: an array of {old new}"),
             (None, None) => return refuse(&mut self.calls, "give edits: [{old new}], or the whole text"),
         };
-        if self.status.docs.is_empty() {
-            return refuse(&mut self.calls, "This plate has no electronics: it has no electronics documents.");
+        if let Err(why) = Self::check_elec_plate(&self.status.docs, fab_ai::ELEC_TEXT_TOOL) {
+            return refuse(&mut self.calls, why);
         }
         // What the person typed lands first: the call's revision is checked against it.
         self.send_typing();

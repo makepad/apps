@@ -77,7 +77,7 @@ makepad-text-mesh = { path = "../../../../libs/text_mesh" }
 # use, and Stage's model host builds and caches its programs in Stage's store.
 makepad-model-script = { path = "../../../apps/engine/model_script" }
 makepad-stage-model-host = { path = "../model_host", optional = true }
-# Rendered frames and strips are written as PNG.
+# Rendered frames, strips and the screen-fit fixture are written as PNG.
 makepad-zune-png = { path = "../../../../libs/zune/zune-png", version = "0.5.2" }
 
 [dev-dependencies]

@@ -448,15 +448,15 @@ fn match_line(prev: Option<&PrinterJob>, f: &Follow) -> Option<String> {
 
 /// A replacement link has its own send counter and tracker, even when returning to the same printer.
 /// A link that never reported lets go of its jobs too: without a report, every job for the
-/// picked printer is reset, since clearing a send number, leaving a job's end to the printer's
+/// retired printer is reset, since clearing a send number, leaving a job's end to the printer's
 /// reports and stopping a twin's virtual print are right for any of them.
-pub fn unlink_printer(state: &mut PrintState, stopped: Option<&str>, now: f64) {
-    let previous = state.printers.remove(&state.links.picked);
+pub fn unlink_printer(state: &mut PrintState, printer: &PrinterChoice, stopped: Option<&str>, now: f64) {
+    let previous = state.printers.remove(printer);
     for i in 0..state.follow.jobs.len() {
         let job = &mut state.follow.jobs[i];
         let ours = match &previous {
-            Some(report) => job.meta.for_report(&state.links.picked, report),
-            None => job.meta.for_printer(&state.links.picked),
+            Some(report) => job.meta.for_report(printer, report),
+            None => job.meta.for_printer(printer),
         };
         if !ours { continue; }
         job.link_send = 0;
@@ -468,7 +468,7 @@ pub fn unlink_printer(state: &mut PrintState, stopped: Option<&str>, now: f64) {
             }
         }
     }
-    if previous.is_some() {
+    if previous.is_some() && printer == &state.links.picked {
         state.follow.heard = None;
         printer_changed(state, now);
     }
@@ -716,7 +716,8 @@ pub(crate) mod tests {
         meta.id = "twin".into();
         meta.virtual_printer = true;
         state.follow.jobs.push(twin);
-        unlink_printer(&mut state, Some("Switched back to Connected."), 2.0);
+        let pick = state.links.picked.clone();
+        unlink_printer(&mut state, &pick, Some("Switched back to Connected."), 2.0);
         let twin = &state.follow.jobs[1];
         assert_eq!(twin.state, JobState::Stopped);
         let saved = twin.saved(3.0, 10.0);
@@ -737,14 +738,14 @@ pub(crate) mod tests {
         assert_eq!(state.follow.jobs[0].state, JobState::Finished, "the real printer finishes its own job");
 
         // A link that never reported lets go of what it sent all the same.
-        unlink_printer(&mut state, None, 3.0);
+        unlink_printer(&mut state, &pick, None, 3.0);
         let printer = state.links.picked.id();
         for (id, virtual_printer, link_send) in [("unheard-twin", true, 1), ("unheard-real", false, 2)] {
             let meta = jobs::JobMeta { id: id.into(), name: "cube".into(), printer: printer.clone(), virtual_printer, layers: 4, ..Default::default() };
             state.follow.jobs.push(CommittedJob { meta: Arc::new(meta), state: JobState::Sent, link_send, ..Default::default() });
         }
         assert!(state.target_printer().is_none());
-        unlink_printer(&mut state, Some("Switched back to Connected."), 4.0);
+        unlink_printer(&mut state, &pick, Some("Switched back to Connected."), 4.0);
         let twin = state.follow.job_of("unheard-twin").unwrap();
         assert_eq!((&twin.state, twin.link_send, twin.stopped_reason.as_deref()), (&JobState::Stopped, 0, Some("Switched back to Connected.")), "an unheard twin's print stops when it is unlinked");
         let real = state.follow.job_of("unheard-real").unwrap();

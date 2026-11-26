@@ -1614,6 +1614,16 @@ pub fn revisions() -> Option<(u64, u64)> {
     HUB.get().map(|h| h.engine.revisions())
 }
 
+/// Tests: blocks until the shown slice's engine runs no driver, so its [`revisions`] rest. The
+/// engine answers a settle before it marks the revision served. A wait on the engine's own change
+/// notification, not on the clock.
+#[cfg(test)]
+pub(crate) fn wait_idle() {
+    if let Some(h) = HUB.get() {
+        h.engine.wait_idle();
+    }
+}
+
 /// The whole live slice's print times once edits rest: the time model without G-code text,
 /// in the background, answered as `PrintEvent::Estimated` (a preview that plays). A shape
 /// change stops it.

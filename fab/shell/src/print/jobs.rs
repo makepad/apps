@@ -565,7 +565,7 @@ mod tests {
 
         report(&mut p, &a, "RUNNING", None);
         let before = p.follow.jobs[0].saved(10.0, 10.0);
-        follow::unlink_printer(&mut p, None, 10.0);
+        follow::unlink_printer(&mut p, &a, None, 10.0);
         assert_eq!(p.follow.jobs[0].saved(10.0, 10.0), before, "switching away preserves A's saved state");
         p.follow.jobs.push(CommittedJob { meta: Arc::new(newer), state: JobState::Sent, link_send: 1, ..Default::default() });
         report(&mut p, &a, "FINISH", Some(JobStage::Finished));
@@ -574,7 +574,7 @@ mod tests {
         assert_eq!(p.follow.jobs[0].link_send, 0, "unlink clears the old send number");
         report(&mut p, &a, "FINISH", Some(JobStage::Finished));
         assert_eq!(p.follow.jobs[0].state, JobState::Sent, "a repeated terminal report still belongs to the new send");
-        follow::unlink_printer(&mut p, None, 10.0);
+        follow::unlink_printer(&mut p, &a, None, 10.0);
 
         let absent = JobMeta { id: "absent".into(), name: "bracket".into(), ..old.clone() };
         p.follow.jobs.push(CommittedJob::restored(old, sent.clone(), 10.0, 10.0));

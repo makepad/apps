@@ -431,7 +431,7 @@ fn forced_quit_recovers_outstanding_orders_once_and_marks_the_rebuild_gap() {
         assert_eq!(note.get("plate").and_then(Value::as_str), Some(id));
         assert!(note.get("time_ms").and_then(Value::as_u64).is_some());
         assert!(note.get("note").and_then(Value::as_str).is_some());
-        assert!(attempt.summary().contains(path.to_str().unwrap()));
+        assert!(attempt.summary().contains(&path.display().to_string().escape_debug().to_string()));
         let mut found = Vec::new();
         loss::discover(&store, Some(&root), |dir| found.push(dir));
         assert_eq!(found, [dir.clone()]);

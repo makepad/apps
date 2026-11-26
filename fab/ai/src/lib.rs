@@ -3275,8 +3275,22 @@ impl Session {
     pub fn delete_plate(&mut self, id: &str, trash: &dyn Fn(&Path) -> Result<(), String>) -> Result<Option<Arc<Evaluated>>, String> {
         let store = self.store.clone().ok_or("this session keeps no plates")?;
         let on_bed = self.plate.as_deref() == Some(id);
+        let record_path = store.dir(id).join("plate");
+        let record = if on_bed {
+            Some(std::fs::read(&record_path).map_err(|e| format!("{}: {e}", record_path.display()))?)
+        } else { None };
         store.remove(id)?;
-        let bed = if on_bed { Some(self.next_on_bed()?) } else { None };
+        let bed = if let Some(record) = record {
+            match self.next_on_bed() {
+                Ok(bed) => Some(bed),
+                Err(error) => {
+                    // Keep even fields this build did not interpret in the original record.
+                    project::write_atomic(&record_path, &record).map_err(|restore|
+                        format!("{error}; the plate record could not be restored: {restore}"))?;
+                    return Err(error)
+                }
+            }
+        } else { None };
         self.kept.retain(|d| d.plate.as_deref() != Some(id));
         store.delete(id, trash)?;
         self.plates_rev += 1;

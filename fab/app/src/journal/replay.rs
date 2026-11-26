@@ -20,6 +20,7 @@ fn file_name(row: &Value) -> io::Result<&str> {
     Ok(name)
 }
 fn blob(dir: &Path, hash: &str) -> io::Result<Vec<u8>> {
+    let _read = reader::ReadPermit::take(dir)?;
     let blobs = dir.join("blobs");
     if !fs::symlink_metadata(&blobs)?.is_dir() { return Err(invalid()) }
     let mut file = open_regular(&blobs.join(hash))?.ok_or(io::ErrorKind::NotFound)?;
@@ -236,14 +237,12 @@ struct Archive {
 
 impl Archive {
     fn read(dir: &Path, upto: Option<u64>, source: Option<&reader::VerifiedLog>) -> io::Result<Self> {
-        let opened;
-        let mut file = match source {
-            Some(log) => &log.file,
-            None => {
-                opened = open_regular(&dir.join(LOG))?.ok_or(io::ErrorKind::NotFound)?;
-                &opened
-            }
+        let _read = reader::ReadPermit::take(dir)?;
+        let opened = match source {
+            Some(log) => log.file()?,
+            None => open_regular(&dir.join(LOG))?.ok_or(io::ErrorKind::NotFound)?,
         };
+        let mut file = &opened;
         loop {
             // A pool job may start after the selected journal was moved. Keep
             // using the verified handle even when a contended sample needs a retry.

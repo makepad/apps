@@ -13,7 +13,7 @@ fn array<'a>(row: &'a Value, key: &str) -> io::Result<&'a [Value]> { field(row, 
 
 struct Selection<'a> {
     index: &'a Index,
-    file: BufReader<File>,
+    file: BufReader<ReadingLog>,
     dir: PathBuf,
     end: u64,
     positions: Option<Arc<Positions>>,

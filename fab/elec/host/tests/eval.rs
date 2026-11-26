@@ -352,6 +352,85 @@ fn held_proposal_declined_replaced_or_stale_applies_nothing() {
 }
 
 #[test]
+fn held_board_proposal_judges_the_whole_brief_and_binds_its_verdict() {
+    use fab_elec_host::req_actions::{design_facts, report};
+    use fab_elec_req::Status;
+    let brief = r#"require("fits the opening", board("probe").size, {max: [10mm 10mm]})
+require("probe routing", board("probe").unrouted, {max: 100})
+require("shared routing", board("shared").unrouted, {max: 100})
+require("shared checks", checks(@drc, {unit: "shared"}).errors, {max: 100})
+require("project DRC", checks(@drc).warnings, {max: 100})
+require("project ERC", checks(@erc).errors, {max: 100})
+require("fits the case", case("probe").fits)
+require("starts up", bench("power"))
+require("voltage", bench("power").expect("rail"))
+require("print time", print.time, {max: 3h})
+require("print mass", print.filament, {max: 40g})
+"#;
+    let layout = |name, edge| format!("board(\"{name}\")\noutline([[[0mm, 0mm], [{edge}mm, 0mm], [{edge}mm, {edge}mm], [0mm, {edge}mm], [0mm, 0mm]]])\n");
+    let mut sources = fab_elec_lang::Sources::new();
+    sources.add("probe.ckt.splash", PROBE_CIRCUIT).unwrap();
+    sources.add("shared.ckt.splash", PROBE_CIRCUIT).unwrap();
+    let board = sources.add("probe.pcb.splash", layout("probe", 8)).unwrap();
+    sources.add("shared.pcb.splash", layout("shared", 8) + "zone(\"GND\", [\"F.Cu\"], @board)\n").unwrap();
+    sources.add("targets.req.splash", brief).unwrap();
+    sources.add("waivers.req.splash", r#"waive("print mass", "prototype")"#).unwrap();
+    let (design, docs) = Docs::load(sources, fab_elec_lang::std_libs());
+    let mut engine = Engine::new_held(design, Arc::default(), Arc::default(), Arc::default(), "probe".into()).with_docs(docs);
+    let mail = Mailbox::default();
+    mail.push(Cmd::Propose { set: vec![DocSet::Replace { name: "probe.pcb.splash".into(),
+        base_rev: revision(&engine, board), text: layout("probe", 12).into() }],
+        slot: "layout".into(), label: "Wider board".into(), by: fab_elec_host::ProposalAuthor::Local(By::Person), ticket: Ticket(1) });
+    let started = step(&mut engine, &mail);
+    mail.result(started.evals[0].run());
+    let ready = step(&mut engine, &mail);
+    let [(Ticket(1), Outcome::Proposed { id, .. })] = ready.outcomes.as_slice() else { panic!("the board-only proposal verifies: {:?}", ready.rejected) };
+    let snap = engine.snapshot();
+    let req = snap.proposals[0].requirements.as_ref().expect("the proposal inherits the complete brief");
+    assert!(req.fail == 1 && req.failures[0].0 == "fits the opening" && req.failures[0].1.contains("12") && req.failures[0].1.contains("max 10"),
+        "the untouched size requirement names the candidate measurement and the bound it breaks");
+    let (live, _) = report(snap.docs.as_ref().unwrap(), &design_facts(&snap));
+    assert_eq!(live.row("fits the opening").unwrap().status, Status::Pass, "the committed board still fits the opening");
+    for name in ["fits the case", "starts up", "voltage", "print time"] {
+        assert!(req.unjudged.iter().any(|(n, reason)| n == name && reason == "not judged for a proposal"),
+            "{name} is unknown because its app producer has not judged the candidate");
+    }
+    assert_eq!(req.waived, 1, "the person's waiver in another candidate document still applies");
+    for name in ["shared routing", "shared checks", "project DRC"] {
+        assert!(req.unjudged.iter().any(|(n, reason)| n == name && reason.contains("pending")), "{name} depends on the outstanding copper work");
+    }
+    assert_eq!(req.pass, 2, "pending copper on the shared board allows current ERC and the probe's routing to pass");
+
+    let [fill] = started.fills.as_slice() else { panic!("only the shared board has a fill in flight") };
+    mail.result(fill.run());
+    let filled = step(&mut engine, &mail);
+    assert_eq!(engine.snapshot().proposals[0].requirements.as_ref(), Some(req), "a refill alone leaves whole-board checks unjudged");
+    let [check] = filled.checks.as_slice() else { panic!("the shared board now runs its whole-board check") };
+    mail.result(check.run());
+    step(&mut engine, &mail);
+    let settled = engine.snapshot();
+    let held = &settled.proposals[0];
+    let judged = held.requirements.as_ref().unwrap();
+    assert_eq!((judged.pass, judged.fail, judged.unknown, judged.waived), (5, 1, 4, 1),
+        "settled copper republishes the scoped and whole-project verdicts, keeping app measures unknown");
+
+    // Keep the same failing row and counts, changing only the bound in its explanation.
+    mail.push(change_doc(&engine, "targets.req.splash", brief.replace("10mm", "9mm")));
+    let edit = step(&mut engine, &mail);
+    run(&mut engine, &mail, edit);
+    let latest = engine.snapshot();
+    let shown = &latest.proposals[0];
+    assert_eq!(shown.checks, held.checks, "a requirement-only edit leaves the candidate check summary identical");
+    assert!(shown.shown == held.shown + 1 && shown.requirements.as_ref().unwrap().failures[0].1.contains("max 9"),
+        "a changed failure reason alone advances the decision revision");
+    mail.push(decision(*id, held.shown, true));
+    let obsolete = step(&mut engine, &mail);
+    assert!(matches!(obsolete.outcomes.as_slice(), [(_, Outcome::Refused(r))] if r.text.contains("requirement results changed")),
+        "Accept on the old revision explains the changed requirements");
+    assert_eq!(engine.docs().unwrap().text(board).unwrap().as_ref(), layout("probe", 8), "the obsolete Accept leaves the committed board untouched");
+}
+
+#[test]
 fn held_proposal_rechecks_dependencies_and_parks_the_press() {
     let (mut engine, mail) = proposal_fixture();
     let (id, shown, _) = propose_probe(&mut engine, &mail);

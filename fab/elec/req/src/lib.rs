@@ -25,7 +25,7 @@ pub mod write;
 #[cfg(test)]
 mod tests;
 
-pub use judge::{judge, BenchFacts, BenchRun, CaseFacts, CheckFacts, Facts, FindingFact, Focus, Outcome, PrintFacts, Producers, Report, Row, Status, UnitFacts, BoardMeasures, Verdict};
+pub use judge::{judge, judge_with_unavailable, BenchFacts, BenchRun, CaseFacts, CheckFacts, Facts, FindingFact, Focus, Outcome, PrintFacts, Producers, Report, Row, Status, UnitFacts, BoardMeasures, Verdict};
 pub use read::{read, units};
 
 use fab_elec_core::DocId;

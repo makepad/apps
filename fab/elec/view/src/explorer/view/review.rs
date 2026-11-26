@@ -362,7 +362,7 @@ mod tests {
         let view = Arc::new(ProposalView {
             id: ProposalId(1), shown: 1, slot: "sheet".into(), label: "Circuit".into(),
             by: ProposalAuthor::Local(fab_elec_design::By::Person), state: ProposalState::Ready,
-            run: Arc::default(), docs: Arc::default(), checks: None, design: Some(proposed.clone()),
+            run: Arc::default(), docs: Arc::default(), checks: None, requirements: None, design: Some(proposed.clone()),
             boards: Arc::default(), sheets: Arc::new([(unit.id, changed_rows.clone())].into()),
             created: Arc::new(vec![Sel::Comp(CompRef { board: unit.id, comp: CompId(0) })]),
         });

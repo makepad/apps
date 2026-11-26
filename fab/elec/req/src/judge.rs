@@ -247,6 +247,12 @@ impl Measured {
 
 /// Judge every requirement of `docs` against `facts`. O(requirements x findings + facts).
 pub fn judge(docs: &[ReqDoc], facts: &Facts) -> Report {
+    judge_with_unavailable(docs, facts, |_| None)
+}
+
+/// Judge with a reason for each measure whose producer has no current evidence for this
+/// design. The ordinary cross-document naming and waiver rules apply to those rows too.
+pub fn judge_with_unavailable<'a>(docs: &[ReqDoc], facts: &Facts, unavailable: impl Fn(&Measure) -> Option<&'a str>) -> Report {
     let mut report = Report::default();
     let mut seen: Vec<&str> = Vec::new();
     for doc in docs {
@@ -256,7 +262,7 @@ pub fn judge(docs: &[ReqDoc], facts: &Facts) -> Report {
                 continue;
             }
             seen.push(&r.name);
-            report.rows.push(row(doc.doc, r, facts));
+            report.rows.push(row(doc.doc, r, facts, unavailable(&r.measure)));
         }
     }
     for doc in docs {
@@ -296,10 +302,11 @@ fn source(doc: DocId, span: &Range<u32>) -> Sel {
     Sel::Source { doc, start: span.start, end: span.end }
 }
 
-fn row(doc: DocId, r: &Requirement, facts: &Facts) -> Row {
+fn row(doc: DocId, r: &Requirement, facts: &Facts, unavailable: Option<&str>) -> Row {
     let dim = r.measure.dim();
     let m = measure(&r.measure, facts);
-    let (status, value) = match &m.got {
+    let got = unavailable.map_or(m.got, |why| Got::Unknown(why.to_owned()));
+    let (status, value) = match &got {
         Got::Unknown(why) => (Status::Unknown(why.clone()), None),
         Got::Value(v) => {
             let shown = show(*v, dim);

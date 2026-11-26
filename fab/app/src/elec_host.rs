@@ -1632,7 +1632,7 @@ impl ElecHost {
             self.outside = Some(docs);
             if self.driver.idle() {
                 let docs = self.outside.take().expect("the bed's outside documents");
-                self.restart(cx, docs);
+                self.restart(cx, docs, true);
             }
             return;
         }
@@ -1640,7 +1640,8 @@ impl ElecHost {
         // does not have was changed on disk, outside the app. Another plate's load shows no edit.
         self.edit_pending = None;
         self.flashes.clear();
-        if plate.is_some() && plate == self.plate {
+        let same_plate = plate.is_some() && plate == self.plate;
+        if same_plate {
             self.outside_edit(cx, EditOrigin::Disk, &electronics(&docs));
         }
         self.assets = assets;
@@ -1651,7 +1652,7 @@ impl ElecHost {
         // Another plate's bench is a run of its own: a Stop of the one before does not hold it,
         // so the first want (a shown scope, Play) plays it.
         self.sim_resume = true;
-        self.restart(cx, docs);
+        self.restart(cx, docs, same_plate);
     }
 
     /// Send what `now` changes against the documents the engine has or is about to load, once the
@@ -1714,8 +1715,8 @@ impl ElecHost {
 
     /// Drop the engine's history, preview, commands, fills, case inputs, scene, bench, selection
     /// and drawn boards, then load `docs`. Old results reach receivers that are gone. Cost:
-    /// O(units) releases on the UI; the old engine and inbox are dropped on the strand.
-    fn restart(&mut self, cx: &mut Cx, docs: Arc<fab_model::Docs>) {
+    /// O(units) releases and a copy of the ended proposal labels on the UI. The strand drops the old engine and inbox.
+    fn restart(&mut self, cx: &mut Cx, docs: Arc<fab_model::Docs>, same_plate: bool) {
         // a bench call waiting on the old documents' run is answered once, as an engine call is
         let waits = std::mem::take(&mut self.status_waits).into_iter().map(|wait| wait.call)
             .chain(std::mem::take(&mut self.step_waits).into_iter().map(|wait| wait.call));
@@ -1765,7 +1766,16 @@ impl ElecHost {
             }
         }
         self.sim_no_bench_logged = false;
+        let ended = self.driver.snap().filter(|s| same_plate && !s.proposals.is_empty()).map(|s| {
+            let labels = s.proposals.iter().map(|p| p.label.as_ref()).collect::<Vec<_>>().join(", ");
+            Arc::from(format!("The documents were reloaded: {labels} ended."))
+        });
         let old = self.driver.reset();
+        if cx.has_global::<ElecLive>() {
+            let live = cx.get_global::<ElecLive>();
+            if !same_plate || ended.is_some() { live.ended_proposals = ended; }
+            live.proposals_reloading = true;
+        }
         let retiring: Vec<_> = self.engine_calls.iter_mut().filter_map(|call| call.binding.take()).collect();
         if !retiring.is_empty() {
             self.driver.on_strand(move || {
@@ -2424,13 +2434,14 @@ impl ElecHost {
         }
         if self.outside.is_some() && self.driver.idle() {
             let docs = self.outside.take().expect("the bed's outside documents");
-            self.restart(cx, docs);
+            self.restart(cx, docs, true);
             changed = true;
         }
         self.driver.kick();
         changed |= self.driver.mark_backlog();
         if changed {
             if let Some(snap) = self.driver.show(cx) {
+                cx.get_global::<ElecLive>().proposals_reloading = false;
                 self.publish_boards(cx, &snap);
                 self.judge_requirements(cx, &snap);
                 #[cfg(debug_assertions)]

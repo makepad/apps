@@ -445,6 +445,10 @@ pub enum ViewAction {
 /// item states (`shared/item-state.md`); schematic rows come from ESCH's SheetRows.
 pub struct ElecLive {
     pub snap: Arc<DesignSnapshot>,
+    /// Same-plate reload notice, dismissed locally by the Review strip.
+    pub ended_proposals: Option<Arc<str>>,
+    /// The global still holds the previous engine's snapshot until the replacement is published.
+    pub proposals_reloading: bool,
     /// The router's newest answer to the live gesture, written by the host in the frame it
     /// arrives; replaced answers are retired to the engine strand. None outside a route drag.
     pub gesture: Option<Arc<RouteProposal>>,
@@ -498,7 +502,7 @@ pub enum ElecPanel {
 
 impl ElecLive {
     pub fn new(snap: Arc<DesignSnapshot>) -> ElecLive {
-        ElecLive { snap, gesture: None, sim: SimLive::default(), states: Vec::new(), title: String::new(), chosen_bench: None, check: None, opened: None, traces: Arc::default(), shown_unit: None, requirements: None, bom: None }
+        ElecLive { snap, ended_proposals: None, proposals_reloading: false, gesture: None, sim: SimLive::default(), states: Vec::new(), title: String::new(), chosen_bench: None, check: None, opened: None, traces: Arc::default(), shown_unit: None, requirements: None, bom: None }
     }
 
     pub fn run_bench(&self) -> Option<&fab_elec_lang::BenchView> {

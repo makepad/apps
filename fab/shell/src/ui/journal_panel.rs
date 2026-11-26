@@ -212,6 +212,12 @@ script_mod! {
     use mod.widgets.*
 
     let DiffEditor = #(JournalDiffEditor::register_widget(vm))
+    mod.widgets.FabJournalDiffEditor = DiffEditor{width: Fill height: 172
+        editor +: {read_only: true show_gutter: true word_wrap: false empty_page_at_end: false
+            draw_bg +: {color: fab.color_editor}
+            draw_text +: {text_style: theme.font_code{font_size: 9.0}}
+        }
+    }
     let Entry = #(JournalItem::register_widget(vm))
     mod.widgets.FabJournalPanelBase = #(FabJournalPanel::register_widget(vm))
     mod.widgets.FabJournalPanel = set_type_default() do mod.widgets.FabJournalPanelBase{
@@ -273,12 +279,7 @@ script_mod! {
             diffs := FlatList{width: Fill height: Fit flow: Down
                 Document := View{width: Fill height: Fit flow: Down spacing: 3
                     name := FabLabel{width: Fill height: Fit}
-                    editor := DiffEditor{width: Fill height: 172
-                        editor +: {read_only: true show_gutter: true word_wrap: false empty_page_at_end: false
-                            draw_bg +: {color: fab.color_editor}
-                            draw_text +: {text_style: theme.font_code{font_size: 9.0}}
-                        }
-                    }
+                    editor := mod.widgets.FabJournalDiffEditor{}
                 }
             }
             text := FabLabel{width: Fill height: Fit}
@@ -527,6 +528,12 @@ struct JournalDiffEditor {
     #[redraw] #[rust] area: Area,
     #[live] editor: CodeEditor,
     #[rust] session: Option<Rc<RefCell<CodeSession>>>,
+}
+
+pub(super) fn bind_diff_editor(cx: &mut Cx, widget: &WidgetRef, session: Rc<RefCell<CodeSession>>, first: usize) {
+    if let Some(mut editor) = widget.borrow_mut::<JournalDiffEditor>() {
+        editor.bind(cx, &Some((session, first)));
+    }
 }
 
 impl JournalDiffEditor {

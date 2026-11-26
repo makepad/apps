@@ -57,7 +57,7 @@ pub enum Job {
     /// A `fab.*` tool call (`tool` is the short name).
     Call { id: u64, tool: String, args: Value },
     /// Open a project (`.fab.splash`), or an object script (`.cad.splash`) as a new project.
-    Open { id: u64, path: PathBuf },
+    Open { id: u64, path: PathBuf, name: Option<String> },
     ImportFile { id: u64, path: PathBuf, new_plate: bool },
     MakeCalibration { step: fab_calibrate::Step, setup: crate::print::CheckSetup, colour: [f32; 4] },
     Calibration { id: u64, coupon: Arc<fab_calibrate::Coupon>, colour: [f32; 4] },
@@ -1543,7 +1543,7 @@ fn job_call_id(job: &Job) -> Option<u64> {
 fn retry_copy(job: &Job) -> Option<Job> {
     match job {
         Job::Call { tool, args, .. } if tool == "export" || tool == "save" => Some(Job::Call { id: 0, tool: tool.clone(), args: args.clone() }),
-        Job::Open { path, .. } => Some(Job::Open { id: 0, path: path.clone() }),
+        Job::Open { path, name, .. } => Some(Job::Open { id: 0, path: path.clone(), name: name.clone() }),
         Job::ImportFile { path, new_plate, .. } => Some(Job::ImportFile { id: 0, path: path.clone(), new_plate: *new_plate }),
         Job::AddScripts { paths, .. } => Some(Job::AddScripts { id: 0, paths: paths.clone() }),
         _ => None,
@@ -2977,8 +2977,13 @@ impl HostState {
                 return;
             }
             Job::Calibration { id, coupon, colour } => (id, session.calibration(&coupon, colour)),
-            Job::Open { id, path } => {
+            Job::Open { id, path, name } => {
                 let put = session.open(&path);
+                if let (Ok(_), Some(name)) = (&put, name) {
+                    // The normal post-job autosave persists the display name, including
+                    // punctuation the store omits from its folder name.
+                    session.model.name = name;
+                }
                 (id, on_bed(&mut session, &path.display().to_string(), put))
             }
         };
@@ -3500,7 +3505,7 @@ impl ModelHost {
         let id = self.reserve_call_id();
         let copy = match copy {
             Job::Call { tool, args, .. } => Job::Call { id, tool, args },
-            Job::Open { path, .. } => Job::Open { id, path },
+            Job::Open { path, name, .. } => Job::Open { id, path, name },
             Job::ImportFile { path, new_plate, .. } => Job::ImportFile { id, path, new_plate },
             Job::AddScripts { paths, .. } => Job::AddScripts { id, paths },
             other => other,
@@ -3688,9 +3693,9 @@ impl ModelHost {
         id
     }
 
-    pub fn open(&mut self, path: PathBuf) -> u64 {
+    pub fn open(&mut self, path: PathBuf, name: Option<String>) -> u64 {
         let id = self.reserve_call_id();
-        self.queue(Job::Open { id, path });
+        self.queue(Job::Open { id, path, name });
         id
     }
 
@@ -4470,7 +4475,7 @@ mod person_first {
             Job::Link { id: 0, key: "post.radius".into(), code: "wall * 2".into() },
             Job::Source { id: 0, file: "part.cad.splash".into(), text: String::new(), param: None },
             Job::Call { id: 0, tool: "script".into(), args: Value::Null },
-            Job::Open { id: 0, path: PathBuf::from("plate") },
+            Job::Open { id: 0, path: PathBuf::from("plate"), name: None },
             Job::Reload { id: 0 },
         ]
     }

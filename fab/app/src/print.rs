@@ -293,6 +293,8 @@ pub struct Printing {
     layout_revision: u64,
     catalog: Option<Arc<Catalog>>,
     machine: Result<Machine, String>,
+    /// The colour mapping used to resolve the Print editor's current materials.
+    pub(super) mapping: Option<Arc<Mapped>>,
     gen: u64,
     /// Only a requested settle can answer; an edit withdraws it without a new generation.
     slice_gen: Option<u64>,
@@ -396,6 +398,7 @@ impl Default for Printing {
             layout_revision: 0,
             catalog: None,
             machine: CheckSetup::fab_defaults().machine(),
+            mapping: None,
             gen: 0,
             slice_gen: None,
             live: None,
@@ -614,8 +617,7 @@ struct SliceJob {
     tray_colours: Vec<[f32; 4]>,
     gen: u64,
     check: Option<u64>,
-    settings: PrintSettings,
-    catalog: Option<Arc<Catalog>>,
+    setup: CheckSetup,
     source: SliceSource,
     name: String,
 }
@@ -658,7 +660,7 @@ impl SliceJob {
         let ev = self.source.plate();
         let machine = ev.machine.clone();
         let palettes = tool_colours(ev, Some(&self.tray_colours));
-        let setup = CheckSetup { settings: self.settings.clone(), catalog: self.catalog.clone() };
+        let setup = self.setup.clone();
         // The plate is copied on the slicer link's thread, not here (the UI's).
         let source = self.source.clone();
         let (plate_id, parts) = match &self.source {
@@ -697,7 +699,7 @@ impl SliceJob {
         } else {
             None
         };
-        let catalog = if self.settings.use_installed { self.catalog.clone() } else { None };
+        let catalog = self.setup.catalog;
         let objects: Arc<[String]> = match &self.source {
             SliceSource::Model(ev, ..) => ev.plate.parts.iter().map(|p| p.object.clone()).collect(),
             SliceSource::Tests(ev, _, plan) => plan.objects(&ev.plate.parts.iter().map(|p| p.object.as_str()).collect::<Vec<_>>()).into(),
@@ -707,7 +709,7 @@ impl SliceJob {
             SliceSource::Model(ev, ..) => melt_steps(&ev.plate),
             SliceSource::Tests(..) => Vec::new(),
         };
-        let job = crate::live_slice::PrintJob { gen: self.gen, settings: self.settings, colours: palettes.material, model_colours: palettes.model, shared_tools: palettes.shared_tools, machine, name: self.name, objects, check: self.check, fallback, catalog, tests, melts };
+        let job = crate::live_slice::PrintJob { gen: self.gen, settings: self.setup.settings, colours: palettes.material, model_colours: palettes.model, shared_tools: palettes.shared_tools, machine, name: self.name, objects, check: self.check, fallback, catalog, tests, melts };
         (job, crate::live_slice::SliceInput { plate_id, settings_id, parts, make })
     }
 
@@ -719,13 +721,13 @@ impl SliceJob {
 
     fn clone_for_report(&self) -> SliceJob {
         let source = self.source.clone();
-        SliceJob { tray_colours: self.tray_colours.clone(), gen: self.gen, check: self.check, settings: self.settings.clone(), catalog: self.catalog.clone(), source, name: self.name.clone() }
+        SliceJob { tray_colours: self.tray_colours.clone(), gen: self.gen, check: self.check, setup: self.setup.clone(), source, name: self.name.clone() }
     }
 
     fn mesh_report(&self) -> Arc<fab_printability::Report> {
         let ev = self.source.plate();
         let (plate, machine) = (&ev.plate, &ev.machine);
-        match resolve_setup(&self.settings, self.catalog.as_deref(), plate, machine) {
+        match resolve_setup(&self.setup.settings, self.setup.catalog.as_deref(), plate, machine) {
             Ok(setup) => {
                 let materials = fab_printability::Materials::from_job(&makepad_fab_settings::machine::Job::new(setup.build_config()));
                 Arc::new(ev.analyse(&materials))
@@ -738,6 +740,7 @@ impl SliceJob {
 /// Immutable settings snapshot for the model worker; preset resolution is I/O.
 #[derive(Clone)]
 pub struct CheckSetup {
+    mapping: Option<Arc<Mapped>>,
     settings: PrintSettings,
     catalog: Option<Arc<Catalog>>,
 }
@@ -745,7 +748,14 @@ pub struct CheckSetup {
 impl CheckSetup {
     /// Fab's own defaults (no installed profiles read yet).
     pub fn fab_defaults() -> Self {
-        CheckSetup { settings: defaults_settings(), catalog: None }
+        CheckSetup { settings: defaults_settings(), catalog: None, mapping: None }
+    }
+
+    /// A rebuilt plate must carry the mapping that assigned these materials to nozzles.
+    pub fn plate_waits(&self, ev: &Evaluated) -> Option<&'static str> {
+        let mapping = self.mapping.as_ref()?;
+        (!Arc::ptr_eq(mapping, &ev.mapped) && mapping != &ev.mapped)
+            .then_some("Updating the plate for the printer's colours")
     }
 
     /// The selected print profile's name.
@@ -818,6 +828,7 @@ impl CheckSetup {
     /// The job the app would slice a model with: setup, its paint streams (none: a model's
     /// paint is on its parts) and a name for it.
     pub fn model_job(&self, ev: &Evaluated) -> Result<(JobSetup, Vec<Vec<String>>, String), String> {
+        if let Some(why) = self.plate_waits(ev) { return Err(why.into()); }
         let paint = Vec::new();
         let job = self.job_setup(&ev.plate, &ev.machine)?;
         Ok((job, paint, format!("the app's print setup: {} / {}", self.settings.machine, self.settings.process)))
@@ -904,21 +915,28 @@ impl Printing {
         }
     }
 
-    fn machine_for(&self, ev: &Evaluated) -> Result<&Machine, String> {
-        let machine = self.machine()?;
-        if !machine.same_volume(&ev.machine) {
-            return Err("Updating the plate for the selected printer".into());
+    /// The Print editor already has the resolved machine, so a bed check here needs no I/O.
+    pub(super) fn plate_waits(&self, state: &PrintState, ev: &Evaluated) -> Option<&'static str> {
+        self.check_setup(state).plate_waits(ev).or_else(|| {
+            let machine = self.machine.as_ref().ok()?;
+            (!machine.same_volume(&ev.machine)).then_some("Updating the plate for the selected printer")
+        })
+    }
+
+    /// Keep the previous slice visible while the plate rebuilds. Print must wait for its replacement.
+    pub(super) fn mark_shown_slice_stale(state: &mut PrintState) {
+        if state.preview.is_some() {
+            state.stale = true;
         }
-        Ok(machine)
     }
 
     pub fn check_setup(&self, state: &PrintState) -> CheckSetup {
-        CheckSetup { settings: state.settings.clone(), catalog: if state.settings.use_installed { self.catalog.clone() } else { None } }
+        CheckSetup { settings: state.settings.clone(), catalog: if state.settings.use_installed { self.catalog.clone() } else { None }, mapping: self.mapping.clone() }
     }
 
     pub fn check_slice(&mut self, id: u64, state: &PrintState, ev: &Arc<Evaluated>) {
-        if let Err(e) = self.machine_for(ev) {
-            Cx::post_action(PrintEvent::Checked { id, report: ev.printability.clone(), error: Some(e) });
+        if let Some(error) = self.plate_waits(state, ev).map(str::to_owned).or_else(|| self.machine().err()) {
+            Cx::post_action(PrintEvent::Checked { id, report: ev.printability.clone(), error: Some(error) });
             return;
         }
         let source = match self.tests.as_ref().map(|tests| piece::test_plan(&ev.plate, &ev.machine, tests).map(|plan| (tests.clone(), plan))) {
@@ -929,7 +947,7 @@ impl Printing {
                 return;
             }
         };
-        SliceJob { tray_colours: reported_tool_colours(state), gen: 0, check: Some(id), settings: state.settings.clone(), catalog: if state.settings.use_installed { self.catalog.clone() } else { None }, source, name: "check".into() }.send();
+        SliceJob { tray_colours: reported_tool_colours(state), gen: 0, check: Some(id), setup: self.check_setup(state), source, name: "check".into() }.send();
     }
 
     /// The app shuts down: the printer link closes, so a relaunch under `makepad run` does not
@@ -2204,6 +2222,7 @@ impl Printing {
         }
         let want = self.wanted_material(state);
         let Some(ev) = evaluated else {
+            self.mapping = None;
             state.colors = colours::resolve(&[], &[], layout, &want, &[], &[]);
             self.refresh_plates(state);
             return None;
@@ -2255,7 +2274,14 @@ impl Printing {
         self.refresh_plates(state);
         let mapped = mapped_of(&mapping);
         state.colors = mapping;
-        (*ev.mapped != mapped).then(|| Arc::new(mapped))
+        if *ev.mapped == mapped {
+            self.mapping = Some(ev.mapped.clone());
+            None
+        } else {
+            let mapped = Arc::new(mapped);
+            self.mapping = Some(mapped.clone());
+            Some(mapped)
+        }
     }
 
     /// The material type a colour asks for: the installed selection's first filament's, else PLA.
@@ -2393,6 +2419,7 @@ impl Printing {
 
     /// What would slice now, as it would.
     fn next_input(&self, state: &PrintState, plate: Option<&Arc<Evaluated>>) -> Option<(crate::live_slice::PrintJob, crate::live_slice::SliceInput)> {
+        if self.plate_waits(state, plate?).is_some() { return None; }
         let (source, name) = self.source(plate, Arc::from([]), None).ok()?;
         Some(self.job(state, source, name).prepare())
     }
@@ -2421,7 +2448,7 @@ impl Printing {
 
     /// The plate and settings of a live edit, kept until Print, Export or Slice asks to settle.
     pub fn live_input(&mut self, state: &mut PrintState, plate: Option<&Arc<Evaluated>>, swaps: Arc<[crate::live_slice::FieldSwap]>, moved: Option<(usize, crate::live_slice::PartTransform)>) {
-        if self.wait_for_growth(state, plate) {
+        if self.wait_for_plate(state, plate) {
             return;
         }
         state.fit_warning = self.fit_warning(plate);
@@ -2618,7 +2645,6 @@ impl Printing {
     fn source(&self, plate: Option<&Arc<Evaluated>>, swaps: Arc<[crate::live_slice::FieldSwap]>, moved: Option<(usize, crate::live_slice::PartTransform)>) -> Result<(SliceSource, String), Option<String>> {
         self.machine().map_err(Some)?;
         let ev = plate.cloned().ok_or_else(|| Some("there is no model on the plate yet".to_string()))?;
-        self.machine_for(&ev).map_err(Some)?;
         if ev.plate.parts.is_empty() {
             return Err(ev.plate.excluded.is_empty().then(|| "there is nothing on the plate to slice".to_string()));
         }
@@ -2652,21 +2678,19 @@ impl Printing {
     }
 
     fn job(&self, state: &PrintState, source: SliceSource, name: String) -> SliceJob {
-        let settings = state.settings.clone();
-        let catalog = if settings.use_installed { self.catalog.clone() } else { None };
-        SliceJob { tray_colours: reported_tool_colours(state), gen: self.gen, check: None, settings, catalog, source, name }
+        SliceJob { tray_colours: reported_tool_colours(state), gen: self.gen, check: None, setup: self.check_setup(state), source, name }
     }
 
     fn slice(&mut self, state: &mut PrintState, plate: Option<&Arc<Evaluated>>) -> bool {
         self.reask = None;
+        if self.wait_for_plate(state, plate) {
+            // The rebuilt or fully grown plate resumes this request.
+            self.reask = Some(self.reask.unwrap_or(false));
+            return true;
+        }
         if let Err(e) = self.machine() {
             self.stop_slice(state);
             state.status = SliceStatus::Failed(e);
-            return true;
-        }
-        if self.wait_for_growth(state, plate) {
-            // asked again once the patterns have grown (`resume_asked`)
-            self.reask = Some(self.reask.unwrap_or(false));
             return true;
         }
         state.fit_warning = self.fit_warning(plate);
@@ -2694,6 +2718,7 @@ impl Printing {
         }
         let changed = self.slice(state, plate);
         self.export_waits = export && self.slice_gen.is_some();
+        if let Some(waiting) = &mut self.reask { *waiting |= export; }
         changed
     }
 
@@ -2702,18 +2727,22 @@ impl Printing {
         self.slice_gen.is_some()
     }
 
-    /// A part's grown pattern shows a state on its way, not the one that prints: nothing slices
-    /// it (the one in progress, of an older plate, stops; a settled one asked for is asked again
-    /// once it has grown) and the status says how far it has grown. False when none grows.
-    fn wait_for_growth(&mut self, state: &mut PrintState, plate: Option<&Arc<Evaluated>>) -> bool {
-        let Some(ev) = plate.filter(|ev| ev.patterns_pending()) else { return false };
+    /// Hold the editor's slice until the model worker has applied the printer settings and
+    /// its patterns have finished growing. Other views may still own the engine.
+    fn wait_for_plate(&mut self, state: &mut PrintState, plate: Option<&Arc<Evaluated>>) -> bool {
+        let Some(ev) = plate else { return false };
+        let status = match self.plate_waits(state, ev) {
+            Some(why) => SliceStatus::Running { progress: 0.0, stage: why.into() },
+            None if ev.patterns_pending() => growing_status(ev),
+            None => return false,
+        };
         let own = self.slice_gen.is_some() || self.live.is_some();
         self.invalidate(state);
         state.streamed = None;
         if own {
             crate::live_slice::cancel();
         }
-        state.status = growing_status(ev);
+        state.status = status;
         true
     }
 
@@ -2774,7 +2803,7 @@ impl Printing {
         if !state.can_send() {
             let changed = self.slice(state, plate);
             self.export_waits = self.slice_gen.is_some();
-            // a slice waiting for a pattern to grow writes the file once it is in
+            // An export waiting for the plate writes the file once its slice is in.
             if self.reask.is_some() {
                 self.reask = Some(true);
             }
@@ -6899,6 +6928,10 @@ pub(crate) mod slice_bench {
     }
     impl SliceRuntime {
         pub(crate) fn new() -> Self {
+            Self::with_events(|_| {})
+        }
+
+        fn with_events(mut observe: impl FnMut(&Event) + 'static) -> Self {
             use makepad_widgets::makepad_platform::makepad_hal::{Hal, OpenReq, open_flags, backend_id};
             let guard = crate::live_slice::HUB_TESTS.lock().unwrap_or_else(|e| e.into_inner());
             let cx_guard = crate::cx_owned();
@@ -6923,6 +6956,7 @@ pub(crate) mod slice_bench {
                     startup.set(true);
                 }
                 if matches!(event, Event::Draw(_) | Event::NextFrame(_)) { frames.set(frames.get() + 1); }
+                observe(event);
                 host.event(cx, event);
                 if let (Event::Draw(event), Some((_, pass, root))) = (event, render.as_mut()) {
                     let mut draw = CxDraw::new(cx, event);
@@ -7021,7 +7055,7 @@ pub(crate) mod slice_bench {
         let mut settings = defaults_settings();
         let colours = tool_colours(ev, None).model;
         settings.materials = colours.into_iter().enumerate().map(|(i, color)| JobMaterial { preset: String::new(), color, nozzle: i % 2, tray: None, dedicated: false }).collect();
-        CheckSetup { settings, catalog: None }
+        CheckSetup { settings, catalog: None, mapping: Some(ev.mapped.clone()) }
     }
 
     /// What one Print editor slice showed: progress and the streamed layers over time.
@@ -7385,7 +7419,7 @@ pub(crate) mod slice_bench {
     fn sliced_and_changes(engine: &makepad_fab_slice::live::LiveEngine, rx: &std::sync::mpsc::Receiver<LiveEvent>, ev: &Arc<Evaluated>, state: &PrintState) -> (Arc<makepad_fab_slice::live::Settled>, Arc<makepad_fab_gcode::heads::Changes>) {
         let mut settings = defaults_settings();
         settings.materials = state.settings.materials.clone();
-        let setup = CheckSetup { settings, catalog: None };
+        let setup = CheckSetup { settings, catalog: None, mapping: Some(ev.mapped.clone()) };
         engine.settle(1, crate::live_slice::input_for(crate::live_slice::plate_id(ev), &setup, Arc::new(ev.plate.printable()), ev.machine.clone(), Some(&ev.frames), Some(&ev.fields)));
         let (mut settled, mut changes) = (None, None);
         while settled.is_none() || changes.is_none() {
@@ -7398,6 +7432,82 @@ pub(crate) mod slice_bench {
             }
         }
         (settled.unwrap(), changes.unwrap())
+    }
+
+    /// The model worker is between its old and new colour mappings when the person asks to slice.
+    fn check_plate_wait(printing: &mut Printing, state: &mut PrintState, old: &Arc<Evaluated>, rebuilt: &Arc<Evaluated>) {
+        let colours = "Updating the plate for the printer's colours";
+        let bed = "Updating the plate for the selected printer";
+        let waiting = |why: &str| SliceStatus::Running { progress: 0.0, stage: why.into() };
+        let setup = printing.check_setup(state);
+        assert_eq!(setup.plate_waits(old), Some(colours), "the new materials require the rebuilt plate");
+        assert_eq!(crate::live_slice::send_live_plate(old, setup.clone()), Err(colours), "XR skips the old plate before submitting it");
+        assert!(state.can_send(), "the finished slice was printable before the wait");
+        let shown = state.preview.clone().unwrap();
+        Printing::mark_shown_slice_stale(state);
+        assert!(!state.can_send(), "the shown slice for the old mapping must not be sent");
+        assert!(state.settled && Arc::ptr_eq(state.preview.as_ref().unwrap(), &shown), "the wait keeps the finished preview on screen");
+
+        let (checked, checks) = std::sync::mpsc::channel();
+        let (sliced, slices) = std::sync::mpsc::channel();
+        let old_report = old.printability.clone();
+        {
+            // The pool creates its own Cx once. Do that before installing the receiver for these actions.
+            let _cx = crate::cx_owned();
+            crate::live_slice::init_for_tests();
+        }
+        let mut runtime = SliceRuntime::with_events(move |event| {
+            if let Event::Actions(actions) = event {
+                for action in actions {
+                    match action.downcast_ref::<PrintEvent>() {
+                        Some(PrintEvent::Checked { id: 1, report, error }) if Arc::ptr_eq(report, &old_report) => {
+                            checked.send(error.clone()).unwrap();
+                        }
+                        Some(PrintEvent::Sliced { gen, result, seconds }) => {
+                            sliced.send(PrintEvent::Sliced { gen: *gen, result: result.clone(), seconds: *seconds }).unwrap();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+        printing.check_slice(1, state, old);
+        assert_eq!(runtime.recv(&checks).as_deref(), Some(colours));
+        let mut slice_answer = |generation: u64| loop {
+            let event = runtime.recv(&slices);
+            if matches!(event, PrintEvent::Sliced { gen, .. } if gen == generation) { break event; }
+        };
+        assert!(printing.action(state, &PrintAction::AskPrint(true), Some(old)), "Print asks for a new slice");
+        assert_eq!(state.status, waiting(colours), "an asked slice waits for the printer's colours");
+        assert_eq!(printing.reask, Some(false));
+        assert!(!printing.slice_asked());
+
+        let mut old_bed = (**rebuilt).clone();
+        old_bed.machine.max_height += 1.0;
+        printing.resume_asked(state, Some(&Arc::new(old_bed)));
+        assert_eq!(state.status, waiting(bed), "the same ask also waits for the printer's bed");
+        assert_eq!(printing.reask, Some(false));
+
+        assert_eq!(setup.plate_waits(rebuilt), None, "an equal mapping is ready even in a different Arc");
+        assert!(printing.resume_asked(state, Some(rebuilt)));
+        assert!(printing.slice_asked() && printing.reask.is_none());
+        assert!(printing.event(state, &slice_answer(printing.gen)));
+        assert!(matches!(state.status, SliceStatus::Done { .. }), "the resumed slice finished: {:?}", state.status);
+        assert!(state.can_send(), "the finished slice for the rebuilt plate can be sent");
+
+        assert!(printing.refresh_printer(state, Some(rebuilt)).is_none(), "the model worker already applied this mapping");
+        assert_eq!(printing.check_setup(state).plate_waits(old), Some(colours), "refresh keeps the mapping even without another hand-off");
+        printing.live_input(state, Some(old), Arc::from([]), None);
+        assert_eq!(state.status, waiting(colours), "a live edit waits for the printer's colours");
+        assert!(printing.live.is_none());
+        let mut wrong = (**rebuilt).clone();
+        let part = &mut wrong.plate.parts[0];
+        part.nozzle = Some(1 - part.nozzle.unwrap());
+        assert_eq!(printing.plate_waits(state, &wrong), None);
+        printing.slice(state, Some(&Arc::new(wrong)));
+        assert!(printing.event(state, &slice_answer(printing.gen)));
+        assert!(matches!(&state.status, SliceStatus::Failed(e) if e.contains("must print on nozzle") && e.contains("is mapped to nozzle")),
+            "a real part/material mismatch reaches the slicer: {:?}", state.status);
     }
 
     /// Two tall blocks an automatic pick puts on one head swap there on every layer: the plate's
@@ -7416,12 +7526,15 @@ pub(crate) mod slice_bench {
         let scripts = blocks.iter().map(|(file, _, _, h)| (format!("{file}.cad.splash"), block(h))).collect();
         let ev = plate(&(project, scripts));
         let (mut printing, mut state) = (Printing::default(), PrintState::default());
+        state.settings = defaults_settings();
         let mapped = printing.refresh_printer(&mut state, Some(&ev)).expect("the plate takes the mapping");
         let mut first_ev = (*ev).clone();
         first_ev.set_mapped(mapped);
         let first_ev = Arc::new(first_ev);
         let (engine, rx) = crate::live_slice::cpu_engine();
         let (first, changes) = sliced_and_changes(&engine, &rx, &first_ev, &state);
+        state.set_preview(build_preview_of_layers(&first.layers, &first.timeline, tool_colours(&first_ev, None).for_tools(&first.tools),
+            &first_ev.machine, &first.stats, Arc::from([])));
         let (choices, room) = printing.head_choices.clone();
         let choice = choose_heads(&changes, &choices, &room);
         assert!(first.timeline.filament_swaps >= 20, "the tall blocks share a head: {} swaps", first.timeline.filament_swaps);
@@ -7432,9 +7545,11 @@ pub(crate) mod slice_bench {
         let moved: Vec<&colours::Row> = state.colors.rows.iter().filter(|r| r.moved.as_ref().is_some_and(|m| !m.stays)).collect();
         assert!(!moved.is_empty() && moved.iter().all(|r| r.how == colours::How::Auto && r.moved.as_ref().unwrap().why().contains("saving")), "{:?}", state.colors.rows);
         let mut second_ev = (*ev).clone();
-        second_ev.set_mapped(mapped);
+        second_ev.set_mapped(Arc::new((*mapped).clone()));
+        let second_ev = Arc::new(second_ev);
+        check_plate_wait(&mut printing, &mut state, &first_ev, &second_ev);
         let (planned, traced) = (engine.parts_planned(), engine.traced_count());
-        let (second, changes) = sliced_and_changes(&engine, &rx, &Arc::new(second_ev), &state);
+        let (second, changes) = sliced_and_changes(&engine, &rx, &second_ev, &state);
         assert_eq!((engine.parts_planned(), engine.traced_count()), (planned, traced), "the nozzles are alike: only the writer runs again");
         assert_eq!(second.timeline.filament_swaps as usize, choice.count.swaps, "the slice swaps as weighed");
         assert!(second.timeline.filament_swaps * 2 < first.timeline.filament_swaps, "{} swaps, from {}", second.timeline.filament_swaps, first.timeline.filament_swaps);

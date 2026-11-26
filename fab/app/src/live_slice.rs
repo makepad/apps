@@ -1719,13 +1719,14 @@ pub fn edited_fields(ev: &Evaluated, swaps: &[FieldSwap]) -> Vec<Option<fab_mode
     fields
 }
 
-fn send_live_plate(ev: &Arc<Evaluated>) {
-    let setup = hub().setup.lock().as_ref().map(|(_, s)| s.clone()).unwrap_or_else(CheckSetup::fab_defaults);
+pub(super) fn send_live_plate(ev: &Arc<Evaluated>, setup: CheckSetup) -> Result<(), &'static str> {
+    if let Some(why) = setup.plate_waits(ev) { return Err(why); }
     let (id, settings, parts) = (plate_id(ev), setup.id_for(&ev.plate), ev.plate.parts.len());
     let inserts = ev.plate.excluded.iter().enumerate().filter_map(|(i, p)| p.insert.as_ref().map(|_| i)).collect();
     drop(hub().insert_plate.set(Arc::new(InsertPlate { id, evaluated: ev.clone(), inserts })));
     let ev = ev.clone();
     hub().engine.set_input_with(id, settings, parts, Arc::new(move || input_for(plate_id(&ev), &setup, Arc::new(ev.plate.printable()), ev.machine.clone(), Some(&ev.frames), Some(&ev.fields))));
+    Ok(())
 }
 
 /// A live edit or settle's input: its identity, part count, and how to build it (on the
@@ -2149,6 +2150,7 @@ impl AiSlices {
 
 impl fab_ai::supports::SliceSource for AiSlices {
     fn input(&self, ev: &Evaluated) -> Result<(LiveInput, String), String> {
+        if let Some(why) = self.setup.plate_waits(ev) { return Err(why.into()); }
         let input = input_for(plate_id(ev), &self.setup, Arc::new(ev.plate.printable()), ev.machine.clone(), Some(&ev.frames), Some(&ev.fields));
         let name = format!("the app's print setup: {} / {}", self.setup.calibration_names().0, self.setup.process());
         Ok((input, name))
@@ -3475,7 +3477,9 @@ impl LiveSlice {
         let view = ViewSettings { layer_height: layer_height.clamp(0.04, 1.0), machine: Some(plate.machine.clone()), colours, tests: view().tests.clone(), melts: crate::print::melt_steps(&plate.plate) };
         drop(hub().view.set(Arc::new(view)));
         hub().released.store(true, Ordering::Relaxed);
-        send_live_plate(&plate);
+        if let Err(why) = send_live_plate(&plate, print_setup()) {
+            log!("fab live: the plate waits: {why}");
+        }
     }
 
     /// A part's transform now, on the part as the plate has it (coalescing).

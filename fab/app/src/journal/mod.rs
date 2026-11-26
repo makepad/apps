@@ -16,6 +16,7 @@ mod live;
 pub(crate) use live::recover_loss_notes;
 pub(crate) use live::{arguments, Binding, Call, Electronics, Plate, Quit, Work};
 pub use live::writer_progress;
+pub(crate) use live::{watch_settlement, SettleNotice};
 #[cfg(test)]
 pub(crate) use live::text_args;
 mod mechanical;
@@ -32,12 +33,45 @@ const REPAIR: &str = "torn.pending";
 const RECORD_DEPTH: u32 = makepad_strict_json::TOOL_JSON_DEPTH + 4;
 
 fn invalid() -> io::Error { io::Error::from(io::ErrorKind::InvalidData) }
+/// Opens a regular file for reading without following a symlink at its final component.
+pub(super) fn open_regular(path: &Path) -> io::Result<Option<File>> {
+    let before = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => meta,
+        Ok(_) => return Err(invalid()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let opened = file.metadata()?;
+    if !opened.is_file() { return Err(invalid()) }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (before.dev(), before.ino()) != (opened.dev(), opened.ino()) { return Err(invalid()) }
+    }
+    #[cfg(not(unix))]
+    let _ = before;
+    Ok(Some(file))
+}
+
 fn number(n: u64) -> Value { Value::Int(i64::try_from(n).expect("journal order fits in JSON")) }
 fn time_ms() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64 }
 
 pub(crate) enum Record {
     Checkpoint { manifest: Option<String>, files: Arc<Files> },
-    Call { reference: String, time: u64, actor: Value, action: String, args: Value },
+    Call { reference: String, actor: Value, action: String, args: Value },
     Done { call: u64, outcome: &'static str, reply: String, seqs: Vec<u64>, elsewhere: BTreeMap<String, Vec<u64>> },
     Effect { call: Option<u64>, foreign: Option<(String, String)>, seq: u64, actor: Value, label: String, action: Option<Value>, changes: Vec<Change> },
     History { undo: bool, before: Option<u64>, after: Option<u64>, changes: Vec<Change> },
@@ -74,7 +108,10 @@ impl Change {
     }
 }
 
-struct Ordered { order: u64, checkpoint: Option<u64>, record: Record }
+#[derive(Clone, Copy)]
+struct Reservation { order: u64, time_ms: u64 }
+
+struct Ordered { reservation: Reservation, checkpoint: Option<u64>, record: Record }
 
 impl Ordered {
     fn json(&self, dir: &Path, prefix: u64) -> io::Result<Value> {
@@ -94,7 +131,7 @@ impl Ordered {
                 if let Some(name) = manifest { fields.push(("manifest", s(name))); }
                 ("checkpoint", fields)
             }
-            Record::Call { reference, time, actor, action, args } => ("call", vec![("id", absolute(self.order)?), ("ref", s(reference)), ("time_ms", number(*time)),
+            Record::Call { reference, actor, action, args } => ("call", vec![("id", absolute(self.reservation.order)?), ("ref", s(reference)),
                 ("actor", actor.clone()), ("action", s(action)), ("args", args.clone())]),
             Record::Done { call, outcome, reply, seqs, .. } => ("done", vec![("id", absolute(*call)?), ("outcome", s(*outcome)),
                 ("reply", s(reply)), ("seqs", Value::Arr(seqs.iter().copied().map(number).collect()))]),
@@ -117,8 +154,9 @@ impl Ordered {
             _ => {}
         }
         if let Some(checkpoint) = self.checkpoint { fields.push(("checkpoint", absolute(checkpoint)?)); }
+        fields.push(("time_ms", number(self.reservation.time_ms)));
         fields.push(("kind", s(kind)));
-        fields.push(("order", absolute(self.order)?));
+        fields.push(("order", absolute(self.reservation.order)?));
         Ok(obj(fields))
     }
 }
@@ -186,6 +224,7 @@ pub enum Health { Ok, Failing(io::ErrorKind) }
 #[derive(Default)]
 struct Orders {
     outstanding: BTreeSet<u64>,
+    waiters: Vec<live::SettleWaiter>,
     // The maximum file order from restart, added to each session-local reservation.
     prefix: Option<u64>,
     cut_without_prefix: bool,
@@ -239,17 +278,9 @@ struct Repair { end: u64, marker: Vec<u8> }
 impl Repair {
     fn pending(dir: &Path) -> io::Result<Option<Self>> {
         let path = dir.join(REPAIR);
-        match fs::symlink_metadata(&path) {
-            Ok(m) if !m.is_file() => return Err(invalid()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e),
-            Ok(_) => {}
-        }
-        let marker = match fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e),
-        };
+        let Some(mut file) = open_regular(&path)? else { return Ok(None) };
+        let mut marker = Vec::new();
+        file.read_to_end(&mut marker)?;
         let row = reader::parse(&marker)?;
         let range = torn_range(&row).ok_or_else(invalid)?;
         if row.get("order").and_then(Value::as_u64).is_none() || marker.contains(&b'\n') { return Err(invalid()) }
@@ -323,18 +354,18 @@ impl Journal {
         (Self { counter, progress: progress.clone(), sender: Arc::new(Sender { tx, backlog: backlog.clone(), count }) }, Writer { dir, rx, backlog, progress, settings: None })
     }
 
-    fn reserve(&self) -> u64 {
+    fn reserve(&self) -> Reservation {
         let mut orders = self.progress.orders.lock().unwrap();
         let order = self.counter.fetch_add(1, Ordering::Relaxed) + 1;
         orders.outstanding.insert(order);
         self.progress.pending.fetch_add(1, Ordering::Release);
-        order
+        Reservation { order, time_ms: time_ms() }
     }
 
     fn send(&self, record: Record) -> u64 {
-        let order = self.reserve();
-        self.sender.push(Ordered { order, checkpoint: None, record });
-        order
+        let reservation = self.reserve();
+        self.sender.push(Ordered { reservation, checkpoint: None, record });
+        reservation.order
     }
 }
 
@@ -353,8 +384,11 @@ impl Writer {
             *self.progress.health.lock().unwrap() = Health::Ok;
             self.progress.write_error.store(false, Ordering::Release);
         }
-        orders.outstanding.remove(&row.order);
+        orders.outstanding.remove(&row.reservation.order);
         self.progress.pending.fetch_sub(1, Ordering::Release);
+        let notices = live::settled(&mut orders, row.reservation.order);
+        drop(orders);
+        for (notify, remaining) in notices { notify(remaining); }
         true
     }
 
@@ -377,7 +411,7 @@ impl Writer {
         if let Some((at, bytes)) = tail {
             highest += 1;
             let order = i64::try_from(highest).map_err(|_| invalid())?;
-            let lost = obj(vec![("kind", s("lost")), ("cause", s("torn")), ("at", number(at)), ("bytes", number(bytes)),
+            let lost = obj(vec![("kind", s("lost")), ("cause", s("torn")), ("time_ms", number(time_ms())), ("at", number(at)), ("bytes", number(bytes)),
                 ("after", after.map_or(Value::Null, number)), ("order", Value::Int(order))]);
             let repair = Repair { end: at + bytes, marker: lost.to_json().into_bytes() };
             repair.stage(&self.dir)?;
@@ -458,4 +492,4 @@ impl Writer {
 mod tests;
 
 #[cfg(test)]
-pub(crate) use tests::temp as test_dir;
+pub(crate) use tests::{calls_fixture, temp as test_dir};

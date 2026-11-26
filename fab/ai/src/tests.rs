@@ -167,9 +167,11 @@ fn paint_tab_edits_use_the_paint_files_text_and_error_lines() {
 #[test]
 fn place_parts_moves_a_part_as_one_undo_step() {
     let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir());
+    let source = "use mod.model.*\nuse mod.fab.*\nlet m = mod.model\nlet cube = m.box({size: [20mm 20mm 20mm] at: [12mm 10mm 4mm]})\nobject(cube)\n";
+    // A project may also have a source file that no script line has placed yet.
+    s.model = FabModel::load("Plate", "use mod.fab.*\n", [("spare.cad.splash".into(), source.into())].into()).unwrap();
     s.rebuild().unwrap();
     let h = head(&s);
-    let source = "use mod.model.*\nuse mod.fab.*\nlet m = mod.model\nlet cube = m.box({size: [20mm 20mm 20mm] at: [12mm 10mm 4mm]})\nobject(cube)\n";
     let r = call(&mut s, "script", &[("request_id", "a"), ("expected", &h), ("script", "cube.cad.splash"), ("source", source)]);
     assert!(r.ok, "{}", r.text);
     let before = s.last.clone().unwrap().plate.parts[0].mesh.bounds();
@@ -248,6 +250,51 @@ fn place_parts_moves_a_part_as_one_undo_step() {
     let r = call(&mut s, "apply", &[("request_id", "resize"), ("expected", &h), ("script", "cube.cad.splash"), ("edits", edit)]);
     assert!(r.ok, "the shape edit on the packed plate must build: {}", r.text);
     check_gap(&s, 18.0);
+
+    let edits = r#"script("cube.cad.splash")
+place("cube", at: [70mm 80mm])"#;
+    let fields = format!(r#""edits":{}"#, quoted(edits));
+    let notes = |reply: Reply| {
+        assert!(reply.ok, "{}", reply.text);
+        let answer = makepad_script::syntax::parse_value(&reply.text).unwrap();
+        let Some(again) = answer.field("again") else { return Vec::new() };
+        again.value.items().expect("again must be an array").iter().map(|n| n.string().expect("the note must be plain text").to_string()).collect()
+    };
+    let check_hints = |note: &str, file: &str, existing: &str, new: &str| {
+        for hint in [format!(r#"script("{file}")"#), format!(r#"remove("{new}")"#), format!(r#"place("{existing}", at:"#)] {
+            assert!(note.contains(&hint), "missing {hint} in {note}");
+        }
+    };
+    let check_plate = |s: &Session, instances: &[&str]| {
+        let parts = &s.last.as_ref().unwrap().plate.parts;
+        for instance in instances {
+            let id = format!("{instance}/cube");
+            assert!(parts.iter().any(|p| p.object == id), "the batch must leave {id} on the plate");
+        }
+    };
+    let h = head(&s);
+    let count = s.model.project().scripts.len();
+    let preview = notes(mutation(&mut s, "place", "preview", &format!(r#"{fields},"dry_run":true"#)));
+    assert_eq!(head(&s), h, "preview must leave the plate alone");
+    let committed = notes(mutation(&mut s, "place", "again", &fields));
+    assert_eq!(committed, preview, "preview and commit must explain the same addition");
+    assert_eq!(committed.len(), 1, "the bare cube addition should get one note");
+    let new = s.model.project().scripts.get(count).expect("the commit must add a cube instance").name.clone();
+    check_hints(&committed[0], "cube.cad.splash", "cube", &new);
+    check_plate(&s, &["cube", &new]);
+    assert_eq!(s.model.project().place("cube", "cube").unwrap().at, Some([70.0, 80.0]), "the batch must move the original cube");
+
+    let edits = format!(r#"script("cube.cad.splash", name: "extra")
+script("spare.cad.splash")
+script("spare.cad.splash")
+remove("{new}")
+script("cube.cad.splash")"#);
+    let committed = notes(mutation(&mut s, "place", "spares", &format!(r#""edits":{}"#, quoted(&edits))));
+    assert_eq!(committed.len(), 1, "only the second spare should get a note");
+    check_hints(&committed[0], "spare.cad.splash", "spare", "spare2");
+    assert!(!committed.iter().any(|note| note.contains("extra")), "the named addition must have no note");
+    assert!(!committed.iter().any(|note| note.contains(&new)), "the re-added cube instance must have no note");
+    check_plate(&s, &["cube", "extra", "spare", "spare2", &new]);
 }
 
 #[test]

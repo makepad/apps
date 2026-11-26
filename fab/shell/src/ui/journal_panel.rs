@@ -47,13 +47,33 @@ pub struct JournalRow {
     pub context: String,
 }
 
+#[derive(Clone)]
+pub struct JournalSession {
+    pub folder: Arc<str>,
+    pub title: String,
+    pub description: String,
+    pub copy_name: String,
+}
+
+#[derive(Default)]
+pub enum JournalSource {
+    #[default]
+    Plate,
+    Sessions,
+    Session(JournalSession),
+}
+
 #[derive(Default)]
 pub struct JournalPage {
     /// The dock's visibility mask starts with every bit set. A draw confirms this tab is on screen.
     pub drawn: bool,
     pub rows: Arc<[JournalRow]>,
+    pub source: JournalSource,
+    pub sessions: Arc<[JournalSession]>,
     pub selected: Option<RecordKey>,
     pub detail: String,
+    pub replay_status: String,
+    pub replay_waiting: bool,
     pub through: Option<RecordKey>,
     pub count: usize,
     diffs: Rc<[ShownDiff]>,
@@ -112,10 +132,15 @@ impl RecordKey {
 
 #[derive(Clone, Debug)]
 pub enum JournalAction {
+    ThisPlate,
+    Sessions,
+    BrowseSession(Arc<str>),
     Filter { actor: usize, kind: usize },
     Select(RecordKey),
     Extend(RecordKey),
     Copy,
+    Replay,
+    CancelReplay,
     Older,
     Newer,
 }
@@ -133,9 +158,12 @@ script_mod! {
         show_bg: true draw_bg +: {color: fab.color_editor}
         health := FabLabel{width: Fill height: Fit visible: false draw_text +: {color: fab.color_warning}}
         filters := View{width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 6
+            source := PropDropDown{width: 198 labels: ["This plate" "Sessions without a saved plate"] a11y: {label: "Journal source"}}
+            sessions := FabButton{text: "Back to sessions" visible: false}
             actor := PropDropDown{width: 104 labels: ["All actors" "Person" "AI" "Agent"] a11y: {label: "Journal actor"}}
             kind := PropDropDown{width: 110 labels: ["All records" "Call" "Result" "Edit" "History" "Reload" "Checkpoint" "Lost" "Damaged" "Other"] a11y: {label: "Record kind"}}
         }
+        session := FabLabel{width: Fill height: Fit visible: false}
         message := FabLabelDim{width: Fill height: Fit visible: false}
         list := PortalList{
             width: Fill height: Fill flow: Down auto_tail: false reuse_items: true
@@ -161,6 +189,11 @@ script_mod! {
         detail := ScrollYView{
             visible: false width: Fill height: Fill flow: Down spacing: 5
             FabHr{}
+            replay_bar := View{width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 5
+                replay := FabButton{text: "Replay from here"}
+                cancel := FabButton{text: "Cancel" visible: false}
+            }
+            replay_status := FabLabelDim{width: Fill height: Fit visible: false}
             diffs := FlatList{width: Fill height: Fit flow: Down
                 Document := View{width: Fill height: Fit flow: Down spacing: 3
                     name := FabLabel{width: Fill height: Fit}
@@ -177,17 +210,51 @@ script_mod! {
     }
 }
 
+#[derive(Clone)]
+enum Items {
+    Records(Arc<[JournalRow]>),
+    Sessions(Arc<[JournalSession]>),
+}
+
+impl Items {
+    fn len(&self) -> usize {
+        match self { Self::Records(rows) => rows.len(), Self::Sessions(rows) => rows.len() }
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Records(a), Self::Records(b)) => Arc::ptr_eq(a, b),
+            (Self::Sessions(a), Self::Sessions(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
+    fn labels(&self, i: usize) -> Option<(&str, &str)> {
+        match self {
+            Self::Records(rows) => rows.get(i).map(|r| (r.title.as_str(), r.context.as_str())),
+            Self::Sessions(rows) => rows.get(i).map(|s| (s.title.as_str(), s.description.as_str())),
+        }
+    }
+
+    fn press(&self, i: usize, extend: bool) -> Option<JournalAction> {
+        match self {
+            Self::Records(rows) => rows.get(i).map(|r| if extend { JournalAction::Extend(r.key.clone()) } else { JournalAction::Select(r.key.clone()) }),
+            Self::Sessions(rows) => rows.get(i).map(|s| JournalAction::BrowseSession(s.folder.clone())),
+        }
+    }
+}
+
 #[derive(Script, ScriptHook, Widget)]
 struct JournalItem {
     #[deref] view: View,
-    #[rust] bound: Option<(Arc<[JournalRow]>, usize)>,
+    #[rust] bound: Option<(Items, usize)>,
     #[rust] selected: bool,
 }
 
 impl JournalItem {
-    fn row(&self) -> Option<&JournalRow> {
-        let (rows, index) = self.bound.as_ref()?;
-        rows.get(*index)
+    fn press(&self, extend: bool) -> Option<JournalAction> {
+        let (items, index) = self.bound.as_ref()?;
+        items.press(*index, extend)
     }
 }
 
@@ -196,16 +263,16 @@ impl Widget for JournalItem {
         node.role = a11y_tree::Role::ListItem;
         node.actions = a11y_tree::Actions::PRESS;
         node.states.set(a11y_tree::States::SELECTED, self.selected);
-        if let Some(row) = self.row() {
-            makepad_platform::a11y::set_string(&mut node.name, &row.title);
-            makepad_platform::a11y::set_string(&mut node.description, &row.context);
+        if let Some((title, description)) = self.bound.as_ref().and_then(|(items, i)| items.labels(*i)) {
+            makepad_platform::a11y::set_string(&mut node.name, title);
+            makepad_platform::a11y::set_string(&mut node.description, description);
         }
     }
 
     fn handle_action(&mut self, cx: &mut Cx, request: &a11y_tree::ActionRequest, _: &mut Scope) -> a11y_tree::ActionResult {
         if request.action == a11y_tree::Actions::PRESS {
-            if let Some(row) = self.row() {
-                cx.action(JournalAction::Select(row.key.clone()));
+            if let Some(action) = self.press(false) {
+                cx.action(action);
                 return a11y_tree::ActionResult::Handled
             }
         }
@@ -216,8 +283,8 @@ impl Widget for JournalItem {
         let actions = cx.capture_actions(|cx| self.view.handle_event(cx, event, scope));
         if let Some(ViewAction::FingerUp(up)) = actions.find_widget_action(self.view.widget_uid()).map(|a| a.cast()) {
             if !up.cancelled && up.is_over && !up.is_sweep && up.device.is_primary_hit() {
-                if let Some(row) = self.row() {
-                    cx.action(if up.modifiers.shift { JournalAction::Extend(row.key.clone()) } else { JournalAction::Select(row.key.clone()) });
+                if let Some(action) = self.press(up.modifiers.shift) {
+                    cx.action(action);
                 }
             }
         }
@@ -241,11 +308,17 @@ impl Widget for FabJournalPanel {
         self.view.handle_event(cx, event, scope);
         let Event::Actions(actions) = event else { return };
         let page = &scope.data.get::<AppState>().unwrap().journal;
+        if let Some(selected) = self.view.drop_down(cx, ids!(filters.source)).selected(actions) {
+            cx.action(if selected == 0 { JournalAction::ThisPlate } else { JournalAction::Sessions });
+        }
+        if self.view.button(cx, ids!(filters.sessions)).clicked(actions) { cx.action(JournalAction::Sessions); }
         let actor = self.view.drop_down(cx, ids!(filters.actor)).selected(actions);
         let kind = self.view.drop_down(cx, ids!(filters.kind)).selected(actions);
         if actor.is_some() || kind.is_some() {
             cx.action(JournalAction::Filter { actor: actor.unwrap_or(page.actor), kind: kind.unwrap_or(page.kind) });
         }
+        if self.view.button(cx, ids!(detail.replay_bar.replay)).clicked(actions) { cx.action(JournalAction::Replay); }
+        if self.view.button(cx, ids!(detail.replay_bar.cancel)).clicked(actions) { cx.action(JournalAction::CancelReplay); }
         if self.view.button(cx, ids!(copy_bar.copy)).clicked(actions) { cx.action(JournalAction::Copy); }
         if self.view.button(cx, ids!(pages.older)).clicked(actions) { cx.action(JournalAction::Older); }
         if self.view.button(cx, ids!(pages.newer)).clicked(actions) { cx.action(JournalAction::Newer); }
@@ -258,13 +331,25 @@ impl Widget for FabJournalPanel {
         let compact = cx.peek_walk_turtle(walk).size.x < 350.0;
         if self.revision != Some(page.revision) {
             self.revision = Some(page.revision);
+            let listing = matches!(page.source, JournalSource::Sessions);
+            self.view.drop_down(cx, ids!(filters.source)).set_selected_item(cx, usize::from(!matches!(page.source, JournalSource::Plate)));
+            self.view.widget(cx, ids!(filters.actor)).set_visible(cx, !listing);
+            self.view.widget(cx, ids!(filters.kind)).set_visible(cx, !listing);
+            let session = match &page.source { JournalSource::Session(s) => Some(s), _ => None };
+            self.view.widget(cx, ids!(filters.sessions)).set_visible(cx, session.is_some());
+            self.view.widget(cx, ids!(session)).set_visible(cx, session.is_some());
+            if let Some(s) = session { self.view.label(cx, ids!(session)).set_text(cx, &s.title); }
             self.view.drop_down(cx, ids!(filters.actor)).set_selected_item(cx, page.actor);
             self.view.drop_down(cx, ids!(filters.kind)).set_selected_item(cx, page.kind);
             for (path, text) in [(ids!(health).as_slice(), page.health.as_str()), (ids!(message).as_slice(), page.message.as_str())] {
                 self.view.label(cx, path).set_text(cx, text);
                 self.view.widget(cx, path).set_visible(cx, !text.is_empty());
             }
-            self.view.widget(cx, ids!(detail)).set_visible(cx, !page.detail.is_empty() || !page.diffs.is_empty());
+            self.view.widget(cx, ids!(detail)).set_visible(cx, !page.detail.is_empty() || !page.diffs.is_empty() || !page.replay_status.is_empty());
+            self.view.widget(cx, ids!(detail.replay_bar.replay)).set_visible(cx, page.count == 1 && !page.replay_waiting);
+            self.view.widget(cx, ids!(detail.replay_bar.cancel)).set_visible(cx, page.replay_waiting);
+            self.view.label(cx, ids!(detail.replay_status)).set_text(cx, &page.replay_status);
+            self.view.widget(cx, ids!(detail.replay_status)).set_visible(cx, !page.replay_status.is_empty());
             self.view.widget(cx, ids!(copy_bar)).set_visible(cx, page.count > 0);
             self.view.label(cx, ids!(copy_bar.count)).set_text(cx, &format!("{} {} selected", page.count, if page.count == 1 { "record" } else { "records" }));
             self.view.label(cx, ids!(detail.text)).set_text(cx, &page.detail);
@@ -276,7 +361,7 @@ impl Widget for FabJournalPanel {
             self.view.portal_list(cx, ids!(list)).set_first_id_and_scroll(0, 0.0);
             self.navigation = Some(page.navigation);
         }
-        let rows = page.rows.clone();
+        let rows = if matches!(page.source, JournalSource::Sessions) { Items::Sessions(page.sessions.clone()) } else { Items::Records(page.rows.clone()) };
         let diffs = page.diffs.clone();
         let anchor = page.selected.clone();
         let through = page.through.clone();
@@ -296,16 +381,16 @@ impl Widget for FabJournalPanel {
             let Some(mut list) = step.borrow_mut::<PortalList>() else { continue };
             list.set_item_range(cx, 0, rows.len());
             while let Some(i) = list.next_visible_item(cx) {
-                let Some(row) = rows.get(i) else { continue };
+                let Some((title, context)) = rows.labels(i) else { continue };
                 let item = list.item(cx, i, live_id!(Row));
                 if let Some(mut widget) = item.borrow_mut::<JournalItem>() {
                     widget.view.layout.flow = if compact { Flow::Down } else { Flow::right() };
-                    if !widget.bound.as_ref().is_some_and(|(bound, index)| Arc::ptr_eq(bound, &rows) && *index == i) {
-                        widget.view.label(cx, ids!(title)).set_text(cx, &row.title);
-                        widget.view.label(cx, ids!(context)).set_text(cx, &row.context);
+                    if !widget.bound.as_ref().is_some_and(|(bound, index)| bound.same(&rows) && *index == i) {
+                        widget.view.label(cx, ids!(title)).set_text(cx, title);
+                        widget.view.label(cx, ids!(context)).set_text(cx, context);
                         widget.bound = Some((rows.clone(), i));
                     }
-                    widget.selected = row.key.between(anchor.as_ref(), through.as_ref());
+                    widget.selected = matches!(&rows, Items::Records(records) if records[i].key.between(anchor.as_ref(), through.as_ref()));
                     let selected = widget.selected as u8 as f32;
                     widget.view.draw_bg.set_dyn_instance(cx, live_id!(selected), &[selected]);
                 }

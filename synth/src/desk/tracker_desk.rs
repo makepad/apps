@@ -7,6 +7,8 @@ use super::tracker::{ScoreTracker, TrackerAction, TrackerLive};
 use super::tracker_model::{self as tm, Played};
 use super::code::ScoreEditor;
 use super::Desk;
+use super::run::RequestJob;
+use makepad_score_live::{LoadError, PrepareControl};
 use makepad_synth_panel::browser::{InstrumentBrowser, InstrumentBrowserAction};
 use crate::audio;
 use makepad_code_editor::code_view::CodeView;
@@ -35,7 +37,7 @@ pub struct TrackerDesk {
     built: (u64, u64),
     /// The read-only parts as played, for a revision; the job making the next.
     played: (u64, Played),
-    rx: Option<(u64, FrameJob<Played>)>,
+    rx: Option<(u64, RequestJob<Result<Played, LoadError>>)>,
     wired: bool,
     /// The track the instrument browser is open for.
     pub(super) browse: Option<TrackBrowse>,
@@ -48,6 +50,16 @@ pub struct TrackerDesk {
 
 /// The notes a live MIDI channel keeps.
 const LIVE_NOTES: usize = 1024;
+
+impl TrackerDesk {
+    pub(super) fn cancel_stale_played(&mut self, revision: u64) {
+        if self.rx.as_ref().is_some_and(|(rev, _)| *rev != revision) { self.cancel_played(); }
+    }
+
+    pub(super) fn cancel_played(&mut self) {
+        if let Some((_, mut job)) = self.rx.take() { job.cancel(); }
+    }
+}
 
 impl Desk {
     /// The tracker's turn: a model when the source changed, where the
@@ -96,19 +108,19 @@ impl Desk {
     /// Only an applied, valid document supplies a tracker model and its played parts.
     fn sync_tracker_model(&mut self, cx: &mut Cx, widget: &WidgetRef) {
         // What the code parts play, again when the source changes.
-        if self.tracker.rx.as_ref().is_some_and(|(r, _)| *r != self.revision) {
-            if let Some((_, job)) = self.tracker.rx.take() { job.cancel(); }
-        }
+        self.tracker.cancel_stale_played(self.revision);
         if let Some(result) = self.tracker.rx.as_mut().and_then(|(_, job)| job.try_take()) {
             self.tracker.rx = None;
             match result {
-                Ok(notes) => self.tracker.played = (self.revision, notes),
+                Ok(Ok(notes)) => self.tracker.played = (self.revision, notes),
+                Ok(Err(LoadError::Problems(_))) => self.tracker.played = (self.revision, Played::default()),
+                Ok(Err(LoadError::Cancelled)) => {}
                 Err(error) => log!("score notes: {error}"),
             }
         }
         if self.tracker.played.0 != self.revision && self.tracker.rx.is_none() {
             let source = self.source.clone();
-            match cx.task_pool().submit_frame_job(Class::Visible, move || tm::played_parts(&source)) {
+            match RequestJob::submit(cx, PrepareControl::default(), move |control| tm::played_parts(&source, control)) {
                 Ok(job) => self.tracker.rx = Some((self.revision, job)),
                 Err(error) => { log!("score notes: {error}"); self.frame = cx.new_next_frame(); }
             }
@@ -336,4 +348,35 @@ impl Desk {
             }
         }
     }
+}
+
+#[cfg(test)]
+pub(super) fn check_replaced_tracker_compile(cx: &Cx) {
+    use std::sync::mpsc::sync_channel;
+    use std::time::Duration;
+
+    let source = r#"use mod.score.*
+let clock = Clock{}
+let pulse = Shader{code: "fn voice() { gate * velocity }"}
+Score{clock pulse}
+"#;
+    let timeout = Duration::from_secs(5);
+    let (started, inside) = sync_channel(1);
+    let (resume, paused) = sync_channel(1);
+    let (finished, outcome) = sync_channel(1);
+    let job = RequestJob::submit(cx, PrepareControl::default(), move |control| {
+        makepad_score_live::model::on_next_shader_compile(move || {
+            started.send(()).unwrap();
+            paused.recv_timeout(timeout).expect("the tracker revision should be replaced");
+        });
+        let notes = tm::played_parts(source, control);
+        // Observe the score worker's result, even though its FrameJob has been discarded.
+        finished.send(matches!(&notes, Err(LoadError::Cancelled))).unwrap();
+        notes
+    }).unwrap();
+    let mut tracker = TrackerDesk { rx: Some((1, job)), ..Default::default() };
+    inside.recv_timeout(timeout).expect("the old tracker must enter its shader compile");
+    tracker.cancel_stale_played(2);
+    resume.send(()).unwrap();
+    assert!(outcome.recv_timeout(timeout).unwrap(), "replacing the tracker revision stops its active compile");
 }

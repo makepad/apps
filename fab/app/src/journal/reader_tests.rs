@@ -470,3 +470,254 @@ fn forced_quit_recovers_outstanding_orders_once_and_marks_the_rebuild_gap() {
     }
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn diff_and_copy_ignore_a_zero_count_marker_and_reject_a_late_unwritten_range() {
+    use crate::journal::{Change, Ordered, Reservation};
+    use fab::ui::journal_panel::JournalDiffUpdate;
+    let root = test_dir();
+    let folder: Arc<str> = "plate".into();
+    let dir = root.join(&*folder).join("journal");
+    fs::create_dir_all(dir.join("blobs")).unwrap();
+    let mut log = File::create(dir.join(LOG)).unwrap();
+    let mut append = |row: Value| { writeln!(log, "{}", row.to_json()).unwrap(); log.sync_data().unwrap(); };
+    let name = "part.splash";
+    let checkpoint = Record::Checkpoint { manifest: None, files: Arc::new(BTreeMap::from([
+        (name.to_owned(), Arc::from(&b"before\n"[..])),
+    ])) };
+    append(Ordered { reservation: Reservation { order: 1, time_ms: 0 }, checkpoint: None, record: checkpoint }.json(&dir, 0).unwrap());
+    let marker = |order, from, count| obj(vec![("kind", s("lost")), ("cause", s("unwritten")),
+        ("order", Value::Int(order)), ("from", Value::Int(from)), ("to", Value::Int(from)), ("count", Value::Int(count))]);
+    append(marker(3, 1, 0)); // The retry for order 1 reached disk.
+    let effect = Record::Effect { call: None, foreign: None, seq: 1, actor: obj(vec![("kind", s("person"))]),
+        label: "edit".into(), action: None, changes: vec![Change::text(name.into(), "before\n", "after\n")] };
+    append(Ordered { reservation: Reservation { order: 4, time_ms: 0 }, checkpoint: Some(1), record: effect }.json(&dir, 0).unwrap());
+
+    let mut store = Store::default();
+    let target = Target { folder: folder.clone(), generation: 1 };
+    let key = Key { folder: folder.clone(), position: Position::Order(4) };
+    store.folders.entry(folder.clone()).or_default().refresh(&root, &folder, &|| true).unwrap();
+    let check = |store: &mut Store, shown: Option<&Arc<DiffVersion>>, rendered| {
+        let b = Browse { root: &root, target: &target, store, current: &|| true };
+        let (version, update) = b.diffs(key.position, shown).unwrap();
+        let update = update.unwrap();
+        let [JournalDiffUpdate::Prepared(diff)] = update.as_slice() else { panic!("expected one updated document") };
+        assert_eq!(diff.text.is_some(), rendered);
+        let end = b.complete_end();
+        assert_eq!(b.script(&key, &key, Filter::default(), end).unwrap().contains("patch "), rendered);
+        (version, end)
+    };
+    let (version, end) = check(&mut store, None, true);
+    append(marker(5, 2, 1)); // The missing order precedes the selected effect.
+    store.folders.get_mut(&folder).unwrap().refresh(&root, &folder, &|| true).unwrap();
+    check(&mut store, Some(&version), false);
+    let b = Browse { root: &root, target: &target, store: &mut store, current: &|| true };
+    assert!(b.script(&key, &key, Filter::default(), end).unwrap().contains("patch "));
+    drop(log);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn unsaved_session_inventory_excludes_saved_live_and_nonliteral_folders() {
+    use fab_ai::plates::{Plate as StoredPlate, PlateStore, Origin};
+    let root = test_dir();
+    let store = PlateStore::under(&root, &root.join("copies"));
+    let names = ["working-a-1-0", "working-b-1-0", "working-c-1-0", "working-d-1-0",
+        "working-e-1-0", "working-f-1-0", "working-1-z-0", "working-1-2-3-extra"];
+    for id in names { fs::create_dir_all(store.dir(id).join("journal")).unwrap(); }
+    let dir = store.dir(names[0]).join("journal");
+    fs::write(dir.join(LOG), b"{\"kind\":\"call\",\"order\":1,\"id\":1,\"time_ms\":60000}\n{\"kind\":\"lost\",\"order\":2}\n").unwrap();
+    fs::write(store.dir(names[1]).join("plate"), b"malformed").unwrap();
+    for (id, removed) in [(names[2], true), (names[3], false)] {
+        store.write(&StoredPlate { id: id.into(), name:"Fixture".into(), file: None, saved: String::new(),
+            edited: 0, modified: false, origin: Origin::Plate, printer: String::new(), removed }).unwrap();
+    }
+    let live = Plate::testing(&store.dir(names[4]).join("journal"), "fixture.fab.splash", &Default::default());
+    let _writer = live.take_writer();
+    #[cfg(unix)]
+    {
+        let elsewhere = root.join("elsewhere");
+        fs::create_dir_all(elsewhere.join("journal")).unwrap();
+        let linked = store.dir("working-11-1-0");
+        fs::create_dir(&linked).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, linked.join("journal")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, store.dir("working-12-1-0")).unwrap();
+    }
+    let sessions = sessions::list(&store.root, names[5], &|| true).unwrap();
+    assert_eq!(sessions.len(), 1, "only the unregistered, inactive session is eligible");
+    assert_eq!(&*sessions[0].folder, names[0]);
+    assert_eq!(sessions[0].start_ms, Some(60_000));
+    assert_eq!(sessions[0].records, 2);
+    assert!(sessions[0].lost, "a loss marker must be visible on the session row");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn journal_source_opens_refuse_linked_blobs_logs_and_repairs() {
+    use crate::journal::replay::{replay, Mode, Request};
+    let root = test_dir();
+    let folder = "working-a-b-c";
+    let source = root.join(folder);
+    let dir = crate::journal::calls_fixture(&source, false, false, false);
+    let rejects = |case: &str| {
+        let copy = root.join(case);
+        let result = replay(Request { journal: &dir, upto: Some(1), into: &copy, mode: Mode::State }, &mut |_| {});
+        assert!(result.is_err() || result.unwrap().stopped.is_some(), "{case}: State replay followed the link");
+        assert!(!copy.join("piece.fab.splash").exists(), "{case}: replay produced a manifest from a link");
+    };
+    #[cfg(windows)]
+    let junction_target = root.join("junction-target");
+    #[cfg(windows)]
+    fs::create_dir(&junction_target).unwrap();
+    let with_link = |target: &Path, path: &Path, check: &dyn Fn()| {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, path).unwrap();
+        #[cfg(windows)]
+        {
+            // File symlinks need administrator rights or developer mode, both unavailable
+            // on the test box. A junction is also a reparse point reported as a link.
+            let original = path.parent().unwrap().join(target);
+            let target = if original.is_dir() { &original } else { &junction_target };
+            let output = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"]).arg(path).arg(target).output().unwrap();
+            assert!(output.status.success(), "mklink /J failed for {}", path.display());
+            assert!(fs::symlink_metadata(path).unwrap().is_symlink(), "junction was not reported as a link at {}", path.display());
+        }
+        check();
+        #[cfg(unix)]
+        fs::remove_file(path).unwrap();
+        #[cfg(windows)]
+        fs::remove_dir(path).unwrap();
+    };
+    let link_in_place = |path: &Path, check: &dyn Fn()| {
+        let saved = dir.join("fixture-target");
+        fs::rename(path, &saved).unwrap();
+        with_link(&saved, path, check);
+        fs::rename(saved, path).unwrap();
+    };
+    let bytes = fs::read(source.join("piece.fab.splash")).unwrap();
+    link_in_place(&dir.join("blobs").join(crate::journal::sha256_hex(&bytes)), &|| rejects("linked-blob"));
+    link_in_place(&dir.join("blobs"), &|| rejects("linked-blobs-directory"));
+    link_in_place(&dir.join(LOG), &|| {
+        assert!(sessions::list(&root, "current", &|| true).unwrap().is_empty(), "linked log was listed");
+        assert!(Index::default().refresh(&root, folder, &|| true).is_err(), "linked log was browsed");
+        rejects("linked-log");
+    });
+    fs::write(dir.join("valid-repair"), br#"{"kind":"lost","cause":"torn","at":0,"bytes":0,"order":2}"#).unwrap();
+    with_link(Path::new("valid-repair"), &dir.join("torn.pending"), &|| {
+        assert!(crate::journal::Repair::pending(&dir).is_err(), "linked torn.pending supplied a repair");
+        rejects("linked-repair");
+    });
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn journal_unsaved_session_browse_copy_recover_and_tool_isolation() {
+    use crate::chat::{journal::Browser, Calls};
+    use fab::ui::journal_panel::{JournalAction as Act, JournalPage, RecordKey};
+    use fab_ai::{plates::PlateStore, Session};
+    use makepad_widgets::Cx;
+    fn contents(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut files = BTreeMap::new();
+        for e in fs::read_dir(dir).unwrap() {
+            let e = e.unwrap();
+            if e.file_type().unwrap().is_dir() {
+                for (p, bytes) in contents(&e.path()) { files.insert(PathBuf::from(e.file_name()).join(p), bytes); }
+            } else { files.insert(PathBuf::from(e.file_name()), fs::read(e.path()).unwrap()); }
+        }
+        files
+    }
+    let _guard = crate::cx_shared();
+    let root = test_dir();
+    let store = PlateStore::under(&root, &root.join("copies"));
+    let mut session = Session::new(crate::print::CheckSetup::fab_defaults().machine().unwrap(), store.home.clone());
+    session.store = Some(store.clone());
+    let plate = Plate::opened(&mut session).unwrap();
+    let current = plate.reader_location().1;
+    open_and_record(&store.dir(current).join("journal"), "current.fab.splash");
+    let folder = "working-a-b-c";
+    let source = store.dir(folder);
+    let journal = crate::journal::calls_fixture(&source, false, false, false);
+    let rows = crate::journal::read_rows(&journal).unwrap();
+    let before = contents(&source);
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    let mut browser = Browser::default();
+    let mut page = JournalPage::default();
+    let mut calls = Calls::default();
+    browser.select(&mut cx, Some(&plate), "Current plate", &mut calls, &mut page);
+    macro_rules! until {
+        ($condition:expr) => {{
+            let start = std::time::Instant::now();
+            loop {
+                page.drawn = true;
+                browser.update(true, true, &mut page, &mut calls);
+                if $condition { break }
+                assert!(start.elapsed() < Duration::from_secs(5), "worker did not deliver {}", stringify!($condition));
+                thread::yield_now();
+            }
+        }};
+    }
+    until!(page.rows.len() == 3);
+    browser.action(&Act::Sessions, &mut page);
+    until!(page.sessions.len() == 1);
+    browser.action(&Act::BrowseSession(folder.into()), &mut page);
+    until!(page.rows.len() == rows.len());
+    let key = RecordKey { folder: folder.into(), number: 9, damaged: false };
+    browser.action(&Act::Select(key), &mut page);
+    until!(page.count == 1);
+    assert!(page.diff_session(0).is_some(), "the session's text edit must open a diff");
+    browser.action(&Act::Copy, &mut page);
+    let mut clipboard;
+    until!({ clipboard = browser.take_clipboard(); clipboard.is_some() });
+    assert!(clipboard.unwrap().starts_with("patch "), "the session's direct edit copies as a patch");
+
+    let rec = |f: &str, order| obj(vec![("folder", s(f)), ("order", Value::Int(order))]);
+    browser.tool(&mut calls, 7, "journal_list", &obj(vec![]));
+    until!(calls.answers.contains_key(&7));
+    let list = parse(calls.answers.remove(&7).unwrap().text.as_bytes()).unwrap();
+    let listed = list.get("rows").unwrap().as_arr().unwrap();
+    assert_eq!(listed.len(), 3, "list must stay on the current plate");
+    assert!(listed.iter().all(|r| r.get("key").unwrap().get("folder").unwrap().as_str() == Some(current)));
+    for (tool, args) in [
+        ("journal_read", obj(vec![("record", rec(folder, 2))])),
+        ("journal_copy", obj(vec![("from", rec(folder, 2)), ("to", rec(folder, 2))])),
+        ("journal_replay", obj(vec![("record", rec(folder, 9))])),
+    ] {
+        browser.tool(&mut calls, 7, tool, &args);
+        until!(calls.answers.contains_key(&7));
+        assert!(!calls.answers.remove(&7).unwrap().ok, "{tool} accepted a browsed session's key");
+    }
+    browser.tool(&mut calls, 7, "journal_read", &obj(vec![("record", rec(current, 2))]));
+    until!(calls.answers.contains_key(&7));
+    let answer = calls.answers.remove(&7).unwrap();
+    assert!(answer.ok && answer.text.contains("inspect"), "read must use the current reader");
+    browser.tool(&mut calls, 7, "journal_copy", &obj(vec![("from", rec(current, 2)), ("to", rec(current, 2))]));
+    until!(calls.answers.contains_key(&7));
+    let answer = calls.answers.remove(&7).unwrap();
+    assert!(answer.ok && answer.text.contains("inspect"), "copy must use the current reader");
+    browser.tool(&mut calls, 7, "journal_replay", &obj(vec![("record", rec(current, 2))]));
+    until!(browser.project_to_open().is_some());
+    let (file, name) = browser.project_to_open().unwrap();
+    assert!(file.ends_with("current.fab.splash") && name.starts_with("Current plate"), "tool replay must use the current checkpoint");
+    browser.opening(Some(42), &mut page, &mut calls);
+    browser.opened(42, true, &mut page, &mut calls);
+    assert!(calls.answers.remove(&7).unwrap().ok);
+    browser.action(&Act::Replay, &mut page);
+    until!(browser.project_to_open().is_some());
+    let (file, name) = browser.project_to_open().unwrap();
+    let hm = |row: &Value| makepad_civil_time::local_or_utc((row.get("time_ms").unwrap().as_u64().unwrap() / 1000) as i64).hm();
+    assert_eq!(name, format!("Unsaved session from {} (as of {})", hm(&rows[1]), hm(&rows[8])));
+    assert!(fs::read(file.with_file_name("kept.txt")).unwrap() == b"after gesture", "recover the selected revision");
+    assert!(!file.with_file_name("block.cad.splash").exists(), "a later effect must stay out of this copy");
+    assert!(session.open(&file).is_ok(), "the rebuilt manifest must open as a plate");
+    assert!(store.find_file(&file).is_some(), "the copy must have its own plate record");
+    browser.opening(Some(43), &mut page, &mut calls);
+    browser.opened(43, true, &mut page, &mut calls);
+    assert!(contents(&source) == before, "reading and recovery must leave every source file unchanged");
+    browser.action(&Act::ThisPlate, &mut page);
+    until!(page.rows.len() == 3);
+    assert!(page.rows.iter().all(|r| r.key.folder.as_ref() == current), "switching back restores the plate on the bed");
+    drop(browser);
+    fs::remove_dir_all(root).unwrap();
+}

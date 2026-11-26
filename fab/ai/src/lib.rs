@@ -1747,6 +1747,42 @@ fn str_arg<'a>(args: &'a Value, k: &str) -> Option<&'a str> {
     args.get(k).and_then(Value::as_str)
 }
 
+/// Report surviving bare copies using the instance names on the resulting plate.
+fn place_again(before: &project::Project, edits: &[Change], after: &project::Project) -> Vec<S> {
+    let mut known_names: HashSet<_> = before.scripts.iter().map(|script| script.name.as_str()).collect();
+    let mut files: BTreeMap<&str, (Option<&str>, Vec<&str>)> = BTreeMap::new();
+    for change in edits {
+        match change {
+            Change::AddInstance { file, source: None, name: None, .. } => { files.entry(file.as_str()).or_default(); }
+            // A bare addition that reuses a name added and removed in this batch can hide a note.
+            Change::AddInstance { name: Some(name), .. } => { known_names.insert(name.as_str()); }
+            _ => {}
+        }
+    }
+    for script in &after.scripts {
+        let Some((existing, added)) = files.get_mut(script.file.as_str()) else { continue };
+        if known_names.contains(script.name.as_str()) {
+            existing.get_or_insert(script.name.as_str());
+        } else {
+            added.push(script.name.as_str());
+        }
+    }
+    let mut notes = Vec::new();
+    for (file, (existing, added)) in files {
+        let mut added = added.into_iter();
+        let Some(existing) = existing.or_else(|| added.next()) else { continue };
+        let existing = out::quote(existing);
+        for new in added {
+            let new = out::quote(new);
+            notes.push(s(format!(
+                "With {file} already on the plate as {existing}, script({}) adds another instance, {new} (use remove({new}) to take it off or place({existing}, at: ..) alone to move the existing one).",
+                out::quote(file),
+            )));
+        }
+    }
+    notes
+}
+
 fn point_arg<const N: usize>(value: &Value) -> Result<[f64; N], String> {
     let a = value.as_arr().filter(|a| a.len() == N).ok_or_else(|| format!("expected {N} coordinates in mm"))?;
     let mut point = [0.0; N];
@@ -4230,11 +4266,20 @@ impl Session {
                         }
                     }
                 };
+                let place_before = (tool == "place" && edits.iter().any(|change| matches!(change, Change::AddInstance { name: None, source: None, .. })))
+                    .then(|| self.model.project().clone());
+                let add_notes = |fields: &mut Vec<(&str, S)>, project: &project::Project| {
+                    if let Some(before) = &place_before {
+                        let notes = place_again(before, &edits, project);
+                        if !notes.is_empty() { fields.push(("again", arr(notes))); }
+                    }
+                };
                 let before = self.last.clone();
                 if args.get("dry_run").and_then(Value::as_bool) == Some(true) {
                     return match self.model.preview(&mut self.eval, &edits, cancelled) {
-                        Ok((_, c, ev)) => {
+                        Ok((state, c, ev)) => {
                             let mut fields = vec![("dry_run", flag(true)), ("committed", flag(false)), ("built", checks::built_value(before.as_deref(), &ev, false))];
+                            add_notes(&mut fields, &state.project);
                             if !placements.is_empty() { fields.push(("placements", arr(placements))); }
                             let changed = self.compiled.as_deref().map(|was| checks::expects_changed(was, &c)).unwrap_or_default();
                             if !changed.is_empty() {
@@ -4257,6 +4302,7 @@ impl Session {
                             ("added", arr(applied.added.iter().map(s))),
                             ("changed", arr(applied.changed.iter().map(s))),
                         ];
+                        add_notes(&mut fields, self.model.project());
                         if !placements.is_empty() { fields.push(("placements", arr(placements))); }
                         if let (Some(b), Some((_, e))) = (&before, &built) {
                             fields.push(("diff", plate_diff(b, e)));

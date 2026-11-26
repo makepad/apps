@@ -17,8 +17,18 @@ pub const CASE_KEEPOUT: &str = "case:";
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Ticket(pub u64);
 
+/// The original edit or the tagged preview the person released. An expired tag still
+/// answers its press, without committing a newer sample from another pane.
+pub enum PlannerEdit {
+    Direct { edit: fab_elec_design::Resolved, circuits: Vec<(BoardId, Weak<Circuit>)> },
+    Release { seq: Option<u64>, tag: u64 },
+}
+
 /// Ordered edits and control messages for the engine strand.
 pub enum Cmd {
+    /// A view's identified planner press. The strand checks the proposed invocation against
+    /// the actual edit (or the exact released sample) before linking the journal.
+    Planner { call: fab_elec_view::snapshot::Invocation, edit: PlannerEdit, ticket: Ticket },
     /// Ops as one undo step. `expect` is the board content hash the ops were made against and
     /// `circuits` the unit circuits their ids name ([`circuits_named`]); a mismatch of either
     /// rejects the whole command, applying nothing and reporting it in `Step::rejected`.
@@ -240,7 +250,7 @@ impl Mailbox {
         let mut inbox = self.lock();
         if let Some(old) = inbox.preview.replace(s) {
             let named = inbox.cmds.iter().rev()
-                .any(|(_, cmd)| matches!(cmd, Cmd::CommitPreview { seq, tag } if *seq == old.seq && *tag == old.tag));
+                .any(|(_, cmd)| matches!(cmd, Cmd::CommitPreview { seq, tag } | Cmd::Planner { edit: PlannerEdit::Release { seq: Some(seq), tag }, .. } if *seq == old.seq && *tag == old.tag));
             if named {
                 inbox.committing.push(old);
             } else {

@@ -169,7 +169,224 @@ fn journal_links_a_ledctl_session_and_rebuilds_each_revision() {
         assert!(docs == expected, "rebuilt documents at {folder}");
         assert!(assets.is_empty());
     }
+    use journal::replay::{Mode, Outcome, Request, StepKind};
+    let replayed = root.join("calls");
+    let mut steps = Vec::new();
+    let report = journal::replay::replay(Request { journal: &dir, upto: None, into: &replayed, mode: Mode::Calls },
+        &mut |step| steps.push(step.clone())).unwrap();
+    assert_eq!(report.stopped, None, "the ledctl calls, including route and place, must reproduce their effects");
+    for action in ["elec.stackup.set", "fab.elec_edit", "elec.route", "elec.place"] {
+        assert!(steps.iter().any(|s| s.action.as_deref() == Some(action) && s.outcome == Outcome::Matched), "{action}");
+    }
+    assert!(steps.iter().any(|s| s.kind == StepKind::History && s.outcome == Outcome::Applied));
+    let (docs, _, _) = fab_model::project::load_elec(&replayed.join("ledctl.fab.splash")).unwrap();
+    assert_eq!(docs, sources(&host));
     let names: BTreeSet<_> = fs::read_dir(&root).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
-    assert_eq!(names, ["after".into(),"before".into(),"journal".into()].into());
+    assert_eq!(names, ["after".into(),"before".into(),"calls".into(),"journal".into()].into());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn journal_planner_gestures_replay_the_gestures_document_hashes() {
+    use crate::journal::{self, reader::{Filter, Key, Position, Reader}, Plate};
+    use fab_elec_core::{Angle, PinIx};
+    use fab_elec_view::board::{plan::{Arrangement, Axis, Edge}, tools::{BoardTool, PartEdit}, view::{part_gesture, shape_gesture}};
+    use fab_elec_view::explorer::view::{self as sheet, Gesture, Planned, Target, Toward};
+    use makepad_core_util::sha256::sha256_hex;
+    use makepad_strict_json::Value;
+    use std::fs;
+
+    let _guard = crate::cx_shared();
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    crate::chat::register_elec_actions();
+    let root = journal::test_dir();
+    let dir = root.join("gesture").join("journal");
+    let mut docs = (*ledctl_plate()).clone();
+    let text = &docs["ledctl.ckt.splash"];
+    docs.insert("ledctl.ckt.splash".into(), format!("{text}\nlet test_net = e.net({{name: \"WITNESS\"}})\nlet witness = e.r(10kohm, test_net, v33, {{package: \"0402\"}})\nlet spare = e.r(1kohm, gnd, v33)\n").into());
+    let docs = Arc::new(docs);
+    let plate = Plate::testing(&dir, "ledctl.fab.splash", &docs);
+    let open = |cx: &mut Cx, plate| ElecHost::open(cx, plate, 1, None, docs.clone(), Arc::default(), Arc::default(), Arc::default());
+    let mut person = open(&mut cx, None);
+    idle(&mut person, &mut cx, "gesture fixture");
+    person.plate_open(&mut cx, Some(plate.clone()), 1, None, docs.clone(), Arc::default());
+    idle(&mut person, &mut cx, "attach the demo journal");
+    let mut replay = open(&mut cx, None);
+    idle(&mut replay, &mut cx, "replay fixture");
+    let hashes = |host: &ElecHost| -> BTreeMap<_, _> {
+        host.driver.snap().unwrap().docs.as_ref().unwrap().texts.iter()
+            .map(|d| (d.name.clone(), sha256_hex(d.text.as_bytes()))).collect()
+    };
+    let durable = || {
+        let until = Instant::now() + HANG_GUARD;
+        while plate.pending() != 0 { assert!(Instant::now() < until); std::thread::yield_now(); }
+        journal::read_rows(&dir).unwrap()
+    };
+    let num = |r: &Value, field: &str| r.get(field).and_then(Value::as_u64);
+    let kind = |r: &Value, k: &str| r.get("kind").and_then(Value::as_str) == Some(k);
+    let mut rotate = None;
+    let names = ["elec.part.rotate", "elec.part.flip", "elec.part.align", "elec.part.distribute",
+        "elec.board.outline", "elec.keepout.add", "elec.cutout.add", "elec.net.disconnect",
+        "elec.pin.nc", "elec.pin.nc", "elec.net.connect", "elec.net.rename", "elec.part.rename",
+        "elec.part.add", "elec.part.remove"];
+    for (i, name) in names.into_iter().enumerate() {
+        let snap = person.driver.snap().unwrap().clone();
+        let u = &snap.design.units[0];
+        let board = u.board.as_ref().unwrap();
+        let id = |path| u.circuit.comp(path).expect("fixture component").id;
+        let witness = id("witness");
+        let pin = Target::Pin { comp: witness, pin: PinIx(0), toward: Toward::Across };
+        let wire = |name| Target::Wire { net: u.circuit.net(name).unwrap().id, run: 0, seg: 0, at: [0,0] };
+        let mut preview = None;
+        let mut submit = |planned: Planned, call, land: bool| {
+            let Planned::Edit(r) = planned else { panic!("{name}: the real gesture must plan an edit") };
+            let action = if land {
+                let tag = fab_elec_view::snapshot::next_tag();
+                preview = Some(ViewAction::Preview { tag, ops: r.ops, place: r.place, label: r.label, notes: vec![] });
+                ViewAction::Land(tag)
+            } else { ViewAction::Ops { ops: r.ops, place: r.place, label: r.label } };
+            fab_elec_view::snapshot::Invocation::attach(call, action)
+        };
+        let action = match i {
+            0 => part_gesture(&snap.design, u.id, &[id("reg.u")], PartEdit::Rotate(Angle::deg(90.0))),
+            1 => part_gesture(&snap.design, u.id, &[id("reg.u")], PartEdit::Flip),
+            2 => part_gesture(&snap.design, u.id, &[id("reg.c_in"), id("reg.c_out")], PartEdit::Arrange(Arrangement::Align(Edge::Left))),
+            3 => part_gesture(&snap.design, u.id, &[id("lamps[0].r"), id("lamps[1].r"), id("lamps[7].r")], PartEdit::Arrange(Arrangement::Distribute(Axis::X))),
+            4..=6 => {
+                let tool = [BoardTool::Outline, BoardTool::Keepout, BoardTool::Cutout][i-4];
+                let points = if i == 4 { [(0,0), (52,0), (52,32), (0,32)] } else { [(2,2), (5,2), (5,5), (2,5)] };
+                shape_gesture(tool, &snap.design, board, Some(fab_elec_core::LayerId::B_CU), None,
+                    points.map(|(x,y)| P::new(x*1_000_000+1,y*1_000_000)).to_vec())
+            }
+            7..=11 | 14 => {
+                let gesture = match i {
+                    7 => Gesture::Delete(pin),
+                    8 | 9 => Gesture::NoConnect(pin),
+                    10 => Gesture::Wire { from: pin, to: wire("GND") },
+                    11 => Gesture::NameNet { target: wire("WITNESS"), to: "RENAMED".into() },
+                    _ => Gesture::Delete(Target::None),
+                };
+                let parts = if i == 14 { vec![witness] } else { vec![] };
+                let (p, call) = sheet::key_plan(u, u, gesture, &parts);
+                submit(p, call.expect("the sheet can name its target"), i == 10)
+            }
+            12 => {
+                let (p, call) = sheet::reference_gesture(u, witness, "R200").unwrap();
+                submit(p, call.unwrap(), false)
+            }
+            13 => {
+                let entry = snap.catalog.as_ref().unwrap().entries.iter().find(|e| e.stem == "r").unwrap();
+                let p = sheet::plan_drop(&u.circuit, &sheet::template_of(entry), pin, 0, None).planned;
+                let key = fab_elec_view::library::EntryKey { name: entry.name.clone(), lib: entry.lib.clone() };
+                let call = sheet::library_invocation(u, &key, pin, &p).expect("a series drop has catalog arguments");
+                submit(p, call, true)
+            }
+            _ => unreachable!(),
+        };
+        let ViewAction::Planned { call: proposed, .. } = &action else { panic!("{name}: the view must identify this gesture") };
+        assert_eq!(proposed.name, name);
+        let expected_args = journal::arguments(&proposed.args);
+        let before = hashes(&replay);
+        assert!(before == hashes(&person), "{name}: both paths start from identical documents");
+        if let Some(preview) = preview { person.act(&mut cx, preview); idle(&mut person, &mut cx, "shown preview"); }
+        let prior = person.undo_step();
+        let sent = cx.capture_actions(|cx| fab_elec_view::snapshot::Invocation::send(cx, makepad_widgets::WidgetUid(1), action));
+        let [widget] = sent.as_slice() else { panic!("{name}: one press must emit one widget action") };
+        let sent = widget.as_widget_action().and_then(|w| w.action.downcast_ref::<ViewAction>()).unwrap();
+        assert!(matches!(sent, ViewAction::Planned { .. }), "{name}: a demo attached after host startup must retain the widget's invocation");
+        person.act(&mut cx, sent.clone());
+        idle(&mut person, &mut cx, name);
+        let seq = person.undo_step().filter(|s| Some(*s) != prior).unwrap_or_else(|| panic!("{name}: the press must commit"));
+        let rows = durable();
+        let effect = rows.iter().find(|r| kind(r,"effect") && num(r,"seq") == Some(seq)).expect("the actual undo step has an effect");
+        let call_id = num(effect, "call").unwrap_or_else(|| panic!("{name}: the effect must link to the press"));
+        let calls: Vec<_> = rows.iter().filter(|r| kind(r,"call") && num(r,"id") == Some(call_id)).collect();
+        let [call] = calls.as_slice() else { panic!("{name}: expected one call") };
+        assert_eq!(call.get("actor").and_then(|v| v.get("kind")).and_then(Value::as_str), Some("person"));
+        assert!(call.get("args") == Some(&expected_args), "{name}: the arguments published by the pane must reach the call");
+        assert_eq!(call.get("action").and_then(Value::as_str), Some(name));
+        let done: Vec<_> = rows.iter().filter(|r| kind(r,"done") && num(r,"id") == Some(call_id)).collect();
+        assert!(matches!(done.as_slice(), [r] if r.get("outcome").and_then(Value::as_str) == Some("ok")
+            && r.get("seqs").and_then(Value::as_arr).is_some_and(|seqs| seqs.len() == 1 && seqs[0].as_u64() == Some(seq))), "{name}: one done must name this undo step");
+        let args = call.get("args").unwrap().as_arr().unwrap().iter().map(|pair| {
+            let field = |f| pair.get(f).unwrap().as_str().unwrap().to_owned();
+            (field("name"), field("value"))
+        }).collect();
+        replay.run_action(&mut cx, name, args, By::Person, None);
+        idle(&mut replay, &mut cx, "invoke recorded arguments");
+        let after = hashes(&replay);
+        let changes = effect.get("changes").unwrap().as_arr().unwrap();
+        assert!(!changes.is_empty() && before != after, "{name}: replay must change source");
+        for change in changes {
+            let path = change.get("name").unwrap().as_str().unwrap().trim_start_matches("ledctl.elec/");
+            assert!(change.get("before").and_then(Value::as_str) == before.get(path).map(String::as_str), "{name}: before hash differs");
+            assert!(change.get("after").and_then(Value::as_str) == after.get(path).map(String::as_str), "{name}: replay differs from the recorded effect");
+        }
+        assert!(after == hashes(&person), "{name}: every replayed document must match the gesture");
+        if i == 0 { rotate = Some((num(call,"order").unwrap(), num(done[0],"order").unwrap())); }
+    }
+
+    // Pulling an attached end onto a different named net changes only that pin.
+    // The connect action starts a new wire and would join the nets, or refuse.
+    let u = &person.driver.snap().unwrap().design.units[0];
+    let spare = u.circuit.comp("spare").unwrap().id;
+    let from = Target::WireEnd { comp: spare, pin: PinIx(0), net: u.circuit.net_of(spare, PinIx(0)).unwrap() };
+    let to = Target::Wire { net: u.circuit.net_of(spare, PinIx(1)).unwrap(), run: 0, seg: 0, at: [0,0] };
+    let wire = Gesture::Wire { from, to };
+    let planned = sheet::plan(&u.circuit, &wire);
+    let candidate = sheet::sheet_invocation(u, &wire, &[], &planned);
+    let Planned::Edit(edit) = planned else { panic!("moving the end must plan the rewiring") };
+    let tag = fab_elec_view::snapshot::next_tag();
+    let calls_before = durable().iter().filter(|r| kind(r, "call")).count();
+    let prior = person.undo_step();
+    person.act(&mut cx, ViewAction::Preview { tag, ops: edit.ops, place: edit.place, label: edit.label, notes: vec![] });
+    let landing = candidate.map_or(ViewAction::CommitPreview, |call| call.attach(ViewAction::Land(tag)));
+    person.act(&mut cx, landing);
+    idle(&mut person, &mut cx, "relocate the wire end");
+    let rows = durable();
+    assert_ne!(person.undo_step(), prior, "the original wire-end gesture must still commit");
+    assert_eq!(rows.iter().filter(|r| kind(r, "call")).count(), calls_before, "moving an end must not claim a catalog connect");
+    assert!(rows.iter().any(|r| kind(r, "effect") && num(r, "seq") == person.undo_step()
+        && r.get("call").is_some_and(Value::is_null)), "wire relocation must copy as its own source patch");
+
+    let u = &person.driver.snap().unwrap().design.units[0];
+    let board = u.board.as_ref().unwrap();
+    let placed = board.placed_of(u.circuit.comp("reg.u").unwrap().id).unwrap();
+    person.act(&mut cx, ViewAction::Preview { tag: fab_elec_view::snapshot::next_tag(), ops: vec![DesignOp::Board { unit: u.id,
+        op: BoardOp::Move { item: placed.id, by: P::new(100_000,0) } }], label: "Drag".into(), place: vec![], notes: vec![] });
+    person.act(&mut cx, ViewAction::CommitPreview);
+    idle(&mut person, &mut cx, "plain drag");
+    let rows = durable();
+    assert!(rows.iter().any(|r| kind(r,"effect") && num(r,"seq") == person.undo_step() && r.get("call").is_some_and(Value::is_null)), "a drag must remain a plain effect");
+    let u = &person.driver.snap().unwrap().design.units[0];
+    let back = part_gesture(person.design().unwrap(), u.id, &[u.circuit.comp("reg.u").unwrap().id], PartEdit::Rotate(Angle::deg(-90.0)));
+    let ViewAction::Planned { call, .. } = back else { panic!("Shift+R must retain its signed quarter turn") };
+    assert!(call.args.iter().any(|(k, v)| k == "by" && v == "-90"), "the script must preserve the direction of Shift+R");
+    let refused = part_gesture(person.design().unwrap(), u.id, &[], PartEdit::Flip);
+    person.act(&mut cx, refused);
+    let rows = durable();
+    assert!(rows.last().is_some_and(|r| kind(r,"done") && r.get("outcome").and_then(Value::as_str) == Some("refused")
+        && r.get("seqs").unwrap().as_arr().unwrap().is_empty()), "an empty selection records its refused press");
+    let mut reader = Reader::start(&cx.thread_spawner(), root.clone()).unwrap();
+    let watch = reader.select("gesture").unwrap();
+    let (a,b) = rotate.unwrap();
+    let key = move |order| Key { folder: watch.folder.clone(), position: Position::Order(order) };
+    let (tx, rx) = std::sync::mpsc::channel();
+    reader.query(move |browse| {
+        let bview = browse.unwrap();
+        tx.send(bview.script(&key(a), &key(b), Filter::default(), bview.complete_end()).unwrap()).unwrap();
+    }).unwrap();
+    let until = Instant::now() + HANG_GUARD;
+    let script = loop {
+        reader.try_recv().unwrap();
+        if let Ok(text) = rx.try_recv() { break text }
+        assert!(Instant::now() < until);
+        std::thread::yield_now();
+    };
+    assert!(script.lines().count() == 1 && script.starts_with("elec.part.rotate "), "Copy as script must emit one rotate invocation");
+    let args = makepad_strict_json::parse(script.split_once(' ').unwrap().1.as_bytes()).unwrap();
+    assert_eq!(args.get("legalise").and_then(Value::as_str), Some("off"));
+    assert_eq!(args.get("by").and_then(Value::as_str), Some("90"));
+    drop((reader, person, replay, plate));
     fs::remove_dir_all(root).unwrap();
 }

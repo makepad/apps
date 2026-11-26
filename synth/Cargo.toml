@@ -26,6 +26,7 @@ tweaker = ["dep:makepad-widgets-tweaker", "makepad-widgets/data", "makepad-widge
 localai = ["makepad-score-live/neural"]
 
 [dev-dependencies]
+makepad-score-live = { path = "../../../libs/score_live", features = ["test-compile-hook"] }
 makepad-test = { path = "../../../libs/makepad_test" }
 # The chat test's remote commands.
 makepad-remote = { path = "../../../libs/remote" }
@@ -76,3 +77,7 @@ makepad-ai-services = { path = "../../../libs/ai/services", features = ["engine"
 name = "Makepad Synth"
 identifier = "nl.makepad.synth"
 icon = "resources/synth-icon.png"
+
+[package.metadata.makepad.audio-tests]
+"test:rewind" = "its transport runs on the output device's callback"
+"test:chat_turn" = "the fugue turn checks the score is playing, which runs on the output device's callback"

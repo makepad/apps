@@ -458,11 +458,6 @@ pub struct App {
     /// Something wanted slices when last looked (`slice_wanted`).
     #[rust]
     slice_was_wanted: bool,
-    /// The colour mapping the model worker is putting on the plate: no slice goes out until
-    /// the plate has it (sliced before, its parts would print on the tools of the mapping
-    /// before, which the job's new materials refuse).
-    #[rust]
-    mapping_sent: Option<Arc<fab_model::eval::Mapped>>,
     #[rust]
     colour_printer_linked: bool,
     /// The Mechanics workspace's live sim.
@@ -939,7 +934,7 @@ impl App {
                 return true;
             }
             if fab_model::project::is_project(path) {
-                self.open_project(path.clone());
+                self.open_project(path.clone(), None);
                 return true;
             }
             // A picture prints in full colour (Parts > Add > Colour picture…, or dropped); the AI
@@ -1860,7 +1855,7 @@ impl App {
             return;
         }
         match path {
-            Some(p) if p.ends_with(".fab.splash") || p.ends_with(".cad.splash") => self.open_project(std::path::PathBuf::from(p)),
+            Some(p) if p.ends_with(".fab.splash") || p.ends_with(".cad.splash") => { self.open_project(std::path::PathBuf::from(p), None); }
             Some(p) if fab_ai::import::is_mesh_file(std::path::Path::new(&p)) || img2mesh::is_picture(std::path::Path::new(&p)) => {
                 cx.action(ShellAction::OpenFile(std::path::PathBuf::from(p)));
             }
@@ -2092,13 +2087,11 @@ impl App {
         self.demo_pending = false;
     }
 
-    fn open_project(&mut self, path: std::path::PathBuf) {
+    fn open_project(&mut self, path: std::path::PathBuf, name: Option<String>) -> Option<u64> {
         self.bed_asked();
         self.send_typing();
         self.demo_card = None;
-        if let Some(host) = &mut self.host {
-            host.open(path);
-        }
+        self.host.as_mut().map(|host| host.open(path, name))
     }
 
     /// The electronics host and the model host in step ([`elec_host::ElecHost::sync_model`]).
@@ -2404,8 +2397,9 @@ impl App {
             }
         }
         let switched = done.status.switched != self.status.switched;
-        if switched || self.status.journal.is_none() {
-            self.journal_browser.select(cx, done.status.journal.as_ref(), &mut self.calls, &mut self.state.journal);
+        self.journal_browser.opened(done.id, done.ok, &mut self.state.journal, &mut self.calls);
+        if switched || self.status.journal.is_none() || done.status.name != self.status.name {
+            self.journal_browser.select(cx, done.status.journal.as_ref(), &done.status.name, &mut self.calls, &mut self.state.journal);
         }
         self.status = done.status.clone();
         self.follow_turn();
@@ -3661,6 +3655,7 @@ impl App {
     /// once it has it).
     fn remap(&mut self) {
         let before = self.state.print.settings.materials.clone();
+        let before_mapping = self.printing.mapping.clone();
         let mapped = self.printing.refresh_printer(&mut self.state.print, self.plate.as_ref());
         let linked = self.state.print.printer.is_some();
         if self.colour_printer_linked != linked {
@@ -3670,12 +3665,11 @@ impl App {
         self.state.view.missing_spool_colours = self.state.print.colors.rows.iter()
             .filter(|r| r.used && r.tray.as_ref().and_then(|t| t.colour).is_none()).count();
         let changed = before != self.state.print.settings.materials;
-        if changed {
+        if changed || before_mapping != self.printing.mapping {
             if let Some(host) = &mut self.host { host.print_setup(self.printing.check_setup(&self.state.print)); }
             live_slice::set_print_setup(self.printing.check_setup(&self.state.print));
         }
         if let (Some(mapped), Some(host)) = (mapped, &mut self.host) {
-            self.mapping_sent = Some(mapped.clone());
             host.mapped(mapped);
         }
         if changed {
@@ -4919,11 +4913,9 @@ impl App {
 
     /// The edited plate goes to whatever wants a slice now. Print, Export or Slice asks for the settle.
     fn request_reslice(&mut self) {
-        if let Some(mapped) = &self.mapping_sent {
-            if self.plate.as_ref().is_some_and(|ev| *ev.mapped != **mapped) {
-                return;
-            }
-            self.mapping_sent = None;
+        if self.plate.as_ref().is_some_and(|ev| self.printing.plate_waits(&self.state.print, ev).is_some()) {
+            print::Printing::mark_shown_slice_stale(&mut self.state.print);
+            return;
         }
         if self.slice_wanted() {
             if self.live_view.is_none() && self.slice_shown() { self.live_view = Some(live_slice::LiveSlice::start()); }
@@ -6618,8 +6610,13 @@ impl AppMain for App {
             self.drawn_print = self.state.print.revision;
         }
         let shown = self.state.ui.on_screen(fab::ui::editors::Editor::Journal);
-        if self.journal_browser.update(shown, matches!(event, Event::Signal), &mut self.state.journal, &mut self.calls) {
+        let updated = self.journal_browser.update(shown, matches!(event, Event::Signal), &mut self.state.journal, &mut self.calls);
+        if self.journal_browser.progress_frame(cx, event, shown, &mut self.state.journal) || updated {
             fab::ui::redraw_now(cx, &self.ui, &[ids!(tab_journal)]);
+        }
+        if let Some((file, name)) = self.journal_browser.project_to_open() {
+            let job = self.open_project(file, Some(name));
+            self.journal_browser.opening(job, &mut self.state.journal, &mut self.calls);
         }
         if let Some(text) = self.journal_browser.take_clipboard() { cx.copy_to_clipboard(&text); }
         switch_watch::mark("the widgets");
@@ -7117,7 +7114,7 @@ fn the_colour_mode_tool_sets_and_reads_the_viewport() {
 impl App {
     fn dispatch_tool(&mut self, cx: &mut Cx, id: u64, tool: &str, args: Value) {
         let tool = chat::short_tool(tool).to_string();
-        if matches!(tool.as_str(), "journal_list" | "journal_read" | "journal_copy") {
+        if matches!(tool.as_str(), "journal_list" | "journal_read" | "journal_copy" | "journal_replay") {
             self.journal_browser.tool(&mut self.calls, id, &tool, &args);
             return;
         }
@@ -7473,7 +7470,7 @@ impl ChatHost for App {
             let made = model_host::documents_dir().canonicalize();
             if let (Ok(path), Ok(made)) = (path, made) {
                 if path.starts_with(&made) && path != made {
-                    self.open_project(path);
+                    self.open_project(path, None);
                     return;
                 }
             }

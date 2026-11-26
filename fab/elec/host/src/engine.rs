@@ -1,6 +1,7 @@
 //! The strand's state and its apply, held-results, and completed-fill passes.
 
 use crate::docs::Docs;
+use crate::inbox::PlannerEdit;
 use crate::eval::place_ops;
 use crate::{circuits_named, CircuitChange, Cmd, CASE_KEEPOUT, DocSet, EvalDone, EvalJob, EvalOut, Inbox, Job, Outcome, Plan, Resolver, RouteStart, Sample, TaskResult, Ticket};
 use fab_elec_board::{zone, Board, BoardDelta, BoardOp, Factories, ItemKind, Origin, PortRoom, RuleMatrix, ZoneFill};
@@ -59,7 +60,11 @@ pub enum JournalEvent<'a> {
     History { undo: bool, before: Option<u64>, after: Option<u64>, changes: JournalStep<'a> },
 }
 
+type GestureReply = Box<dyn FnOnce(Result<u64, String>) + Send + Sync>;
+
 pub trait JournalSink: Send + Sync {
+    /// Bind a verified person invocation and supply its completion. Effect-only sinks can omit it.
+    fn gesture(&self, _ticket: Ticket, _name: &str, _args: &[(String, String)]) -> Option<GestureReply> { None }
     fn receive(&self, event: JournalEvent<'_>);
 }
 
@@ -93,6 +98,8 @@ pub struct Engine {
     /// Invoke callers wait until their evaluated sample is shown or refused; route callers
     /// keep their job tag until a commit or refusal answers them.
     preview_tickets: BTreeMap<u64, (Ticket, String)>,
+    gesture_replies: HashMap<Ticket, GestureReply>,
+    gesture_landings: HashMap<u64, Ticket>,
     /// Answer fields waiting for the resolved commit, including while it is evaluated or retried.
     answer_notes: HashMap<Ticket, Vec<(String, String)>>,
     /// A later drop can report the exact refusal of this sample.
@@ -667,7 +674,7 @@ impl Engine {
             journal: None, design: Arc::new(design), results, routed: BTreeMap::new(), base_factories: factories.clone(), factories,
             profiles: Arc::default(), profile_diags: Arc::default(), profile_inputs: Vec::new(), profile_view: Weak::new(), factory_checks: Default::default(), preview: None, log: OpLog::default(),
             waiting_for_fills: VecDeque::new(), fill_wait_notice: None, jobs: 0, waiting_route: None, brings: HashMap::new(),
-            preview_job: None, preview_next: None, preview_tickets: BTreeMap::new(), answer_notes: HashMap::new(), refused_preview: None,
+            preview_job: None, preview_next: None, preview_tickets: BTreeMap::new(), gesture_replies: HashMap::new(), gesture_landings: HashMap::new(), answer_notes: HashMap::new(), refused_preview: None,
             last_refusal: None, last_commit: None, refusals: 0,
             preview_seq: Arc::new(AtomicU64::new(0)), resolvers: Vec::new(),
             sheets: Vec::new(),
@@ -847,7 +854,11 @@ impl Engine {
     }
 
     fn resolver_for(&self, cmd: &Cmd) -> Option<ActionResolver> {
-        let Cmd::Invoke { tool, .. } = cmd else { return None };
+        let tool = match cmd {
+            Cmd::Invoke { tool, .. } => tool.as_str(),
+            Cmd::Planner { call, .. } => call.name,
+            _ => return None,
+        };
         self.resolvers.iter().filter(|(prefix, _)| {
             tool.strip_prefix(*prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
         }).max_by_key(|(prefix, _)| prefix.len()).map(|(_, f)| *f)
@@ -1040,7 +1051,8 @@ impl Engine {
                 // the circuit it reads, so it waits behind them like an undo (a burst of circuit
                 // edits would otherwise stamp each on a circuit the one before replaces).
                 Cmd::Invoke { .. } => !self.held.is_empty() || self.eval_blocked(),
-                Cmd::RouteBase { .. } | Cmd::CommitPreview { .. } | Cmd::CancelPreview { .. } | Cmd::RefusePreview { .. }
+                Cmd::Planner { edit: PlannerEdit::Direct { edit, .. }, .. } => !self.held.is_empty() || (self.needs_verify(&edit.ops) && self.eval_blocked()),
+                Cmd::Planner { .. } | Cmd::RouteBase { .. } | Cmd::CommitPreview { .. } | Cmd::CancelPreview { .. } | Cmd::RefusePreview { .. }
                 | Cmd::CaseOutcome { .. } | Cmd::SetFactories(_) | Cmd::CaseFindings { .. } | Cmd::CaseKeepouts { .. } | Cmd::LibraryModels(_) | Cmd::LibraryDrop(_) => false,
             };
             if waits {
@@ -1060,6 +1072,48 @@ impl Engine {
             }
             let Queued { cmd, sample: tag, seq } = call;
             match cmd {
+                Cmd::Planner { call, edit, ticket } => {
+                    let planned = match &edit {
+                        PlannerEdit::Direct { edit, .. } => Some((&edit.ops, &edit.place)),
+                        PlannerEdit::Release { seq, tag } => committing.iter().chain(preview.iter())
+                            .chain(self.preview.iter().map(|p| &p.sample))
+                            .chain(self.preview_next.iter()).chain(self.preview_job.iter().map(|p| &p.sample))
+                            .find(|s| Some(s.seq) == *seq && s.tag == *tag).map(|s| (&s.ops, &s.place)),
+                    };
+                    let has_plan = planned.is_some();
+                    // The resolver uses the before documents. Keep hints, other insertion sites,
+                    // ambiguous names and different wiring semantics all leave a plain effect.
+                    let binding = self.journal.as_ref().and_then(|journal| {
+                        let exact = match (resolver, planned) {
+                            (Some(ActionResolver::Plain(resolve)), Some((ops, place))) =>
+                                matches!(resolve(&self.design, self.docs.as_ref(), call.name, &call.args),
+                                    Ok(Plan::Edit(e)) if &e.ops == ops && &e.place == place),
+                            (_, None) => true, // the drop still gets its recorded refusal
+                            _ => false,
+                        };
+                        if exact { journal.gesture(ticket, call.name, &call.args) } else { None }
+                    });
+                    let bound = binding.map(|reply| { self.gesture_replies.insert(ticket, reply); ticket });
+                    let cmd = match edit {
+                        PlannerEdit::Direct { edit, circuits } => Cmd::Commit {
+                            ops: edit.ops, place: edit.place, label: edit.label, circuits, expect: None, by: By::Person, ticket: bound,
+                        },
+                        PlannerEdit::Release { seq, tag } => {
+                            if let Some(ticket) = bound { self.gesture_landings.insert(tag, ticket); }
+                            let Some(seq) = seq.filter(|_| has_plan) else {
+                                // A restart can reuse a sample sequence. Only its original tag
+                                // can settle this release, even if another pane now has that seq.
+                                let refused = self.refused_preview.as_ref().is_some_and(|(_, r)| r.sample == Some(tag))
+                                    && seq.is_some_and(|seq| self.answer_refused(seq, &mut rejected));
+                                if !refused { rejected.push(self.ended(tag)); }
+                                refusal_changed = true;
+                                continue;
+                            };
+                            Cmd::CommitPreview { seq, tag }
+                        }
+                    };
+                    queue.push_front(Queued { cmd, sample: None, seq: None });
+                }
                 Cmd::Commit { ops, place, label, circuits, expect, by, ticket } => {
                     let op = op_kind(&ops);
                     if let Err(refused) = self.check_circuits(&circuits) {
@@ -1978,6 +2032,16 @@ impl Engine {
         }
         // Keep retired snapshots, answers and samples alive through every publish and all engine work.
         drop((dead, dead_answers, dead_samples));
+        for (ticket, outcome) in &outcomes {
+            if let Some(reply) = self.gesture_replies.remove(ticket) {
+                match outcome {
+                    Outcome::Done { seq, .. } => reply(Ok(*seq)),
+                    Outcome::Refused(r) => reply(Err(r.text.clone())),
+                    // A press commits its edit; a preview is not its answer, so it keeps waiting.
+                    Outcome::Previewed { .. } => { self.gesture_replies.insert(*ticket, reply); }
+                }
+            }
+        }
         Step { fills, checks, routes, parked, bases, evals, waiting, rejected, outcomes, undo, redo, docs }
     }
 
@@ -2118,6 +2182,7 @@ impl Engine {
         }
         let (_, refusal) = self.refused_preview.take().expect("this sample was refused");
         rejected.push((refusal.label.clone(), refusal.text.clone()));
+        self.finish_gesture_refusal(refusal.sample, &refusal.text);
         self.last_refusal = Some(refusal);
         true
     }
@@ -2453,12 +2518,20 @@ impl Engine {
         Ok(ops)
     }
 
+    fn finish_gesture_refusal(&mut self, tag: Option<u64>, text: &str) {
+        if let Some(reply) = tag.and_then(|tag| self.gesture_landings.remove(&tag))
+            .and_then(|ticket| self.gesture_replies.remove(&ticket)) {
+            reply(Err(text.to_owned()));
+        }
+    }
+
     fn refuse(&mut self, label: String, op: &'static str, sample: Option<u64>, refused: Refused) -> (String, String) {
         if let Some(tag) = sample {
             self.commit_notes.remove(&tag);
         }
         self.refusals += 1;
         let Refused { text, site } = refused;
+        self.finish_gesture_refusal(sample, &text);
         let reason = crate::refusal::reason(&text);
         self.last_refusal = Some(Arc::new(Refusal {
             seq: self.refusals, label: label.clone(), op, text: text.clone(), reason, site, sample,
@@ -2499,6 +2572,7 @@ impl Engine {
         }
         let ticket = ticket.or_else(|| tag.filter(|tag| *tag >= JobId(0).tag())
             .and_then(|tag| self.preview_tickets.remove(&tag).map(|(ticket, _)| ticket)));
+        let ticket = ticket.or_else(|| tag.and_then(|tag| self.gesture_landings.remove(&tag)));
         self.journal_effect(ticket);
         let Some(entry) = self.log.entries.last() else { return };
         self.last_commit = Some(Arc::new(Committed { seq: entry.seq, tag, by: entry.by, created: created.clone() }));

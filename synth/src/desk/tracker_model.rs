@@ -22,7 +22,7 @@ use makepad_edit_values::{apply_splices, normalize_splices, Splice};
 use makepad_score_live::instruments::Choice;
 use makepad_score_live::model::{InstKind, ScoreDoc};
 use makepad_score_live::source::{self, Tok, Token};
-use makepad_score_live::theory;
+use makepad_score_live::{theory, LoadError, PrepareControl};
 use makepad_score_player::presets;
 use std::collections::HashMap;
 
@@ -664,13 +664,13 @@ fn list_event(n: &makepad_score_live::model::ListNote, drums: bool) -> Ev {
 /// run over the song once, without sound. Off the UI thread.
 pub type Played = HashMap<String, Vec<(f64, f32, f32, f32, bool)>>;
 
-pub fn played_parts(source: &str) -> Played {
+pub fn played_parts(source: &str, control: &PrepareControl) -> Result<Played, LoadError> {
     use makepad_score_live::compose::Composer;
-    let Ok(loaded) = makepad_score_live::model::load(source) else { return Played::default() };
+    let loaded = makepad_score_live::load_controlled(source, control)?;
     let fixed: Vec<String> = loaded.doc.loops.iter().filter(|l| l.code.is_some()).map(|l| l.name.clone()).collect();
     let mut out = Played::default();
     if fixed.is_empty() {
-        return out;
+        return Ok(out);
     }
     let doc = &loaded.doc;
     let bar = doc.beats_per_bar().max(1.0);
@@ -684,6 +684,7 @@ pub fn played_parts(source: &str) -> Played {
     let mut events = Vec::new();
     let mut until = 0.0;
     while until < end {
+        if control.is_cancelled() { return Err(LoadError::Cancelled); }
         until = (until + bar).min(end);
         composer.pump(until, &mut events);
         events.clear();
@@ -695,7 +696,7 @@ pub fn played_parts(source: &str) -> Played {
             }
         }
     }
-    out
+    Ok(out)
 }
 
 impl TrackModel {
@@ -1078,7 +1079,7 @@ mod tests {
     const SRC: &str = "use mod.score.*\nlet clock = Clock{bpm: 120 sig: [4 4]}\nlet kit = Drums{kit: @analog_hybrid}\nlet keys = Synth{preset: @epiano}\nlet piano = Instrument{kind: @piano}\nlet kick = Loop{play: kit hits: \"x...|x.o.\" note: @kick}\nlet line = Loop{play: keys notes: [[0 @c4 1 0.5] [1 @e4] [2 @g4 0.5 0.7]] beats: 4}\nlet rh = [\n    [0 @c5 1 0.5]\n    [1 @d5 1 0.5]\n]\nlet lh = [[0 @c3 2 0.4] [0 @g3 2 0.4] [0 @pedal 1]]\nlet p = Loop{play: piano beats: 4 notes: [rh lh]}\nlet pad = Loop{play: keys beats: 4 code: fn(i) { play(@c3, {dur: 4}) sleep(4) }}\nScore{clock kit keys piano kick line p pad}\n";
 
     fn model() -> TrackModel {
-        let doc = makepad_score_live::model::load(SRC).unwrap().doc;
+        let doc = makepad_score_live::load_controlled(SRC, &PrepareControl::default()).unwrap().doc;
         build(&doc, SRC)
     }
 
@@ -1141,7 +1142,7 @@ mod tests {
         let s = edit(SRC, vec![i]);
         assert!(s.contains("    [1 @d5 1 0.5]\n    [2 @e5 1 0.5]\n]"), "{s}");
         // Every edit still loads.
-        makepad_score_live::model::load(&s).unwrap();
+        makepad_score_live::load_controlled(&s, &PrepareControl::default()).unwrap();
     }
 
     #[test]
@@ -1162,7 +1163,7 @@ mod tests {
         let moves = [Move { ev: 0, beat: 1.0, pitch: 36.0, dur: 0.25 }, Move { ev: 1, beat: 0.0, pitch: 36.0, dur: 0.25 }];
         let s = edit(SRC, move_events(kick, &moves));
         assert!(s.contains("hits: \"x...|x.o.\""), "{s}");
-        makepad_score_live::model::load(&s).unwrap();
+        makepad_score_live::load_controlled(&s, &PrepareControl::default()).unwrap();
     }
 
     #[test]
@@ -1175,7 +1176,7 @@ mod tests {
         assert!(own.contains("let kick_inst = Synth{preset: @acid}\n"), "{own}");
         assert!(own.contains("let kick = Loop{play: kick_inst"), "{own}");
         assert!(own.contains("let hat = Loop{play: box"), "{own}");
-        assert!(makepad_score_live::model::ScoreDoc::load(&own).is_ok(), "{own}");
+        assert!(makepad_score_live::ScoreDoc::load_controlled(&own, &PrepareControl::default()).is_ok(), "{own}");
         let back = drop_own_instrument(&own, "kick", &name, Some("box")).unwrap();
         assert_eq!(apply_splices(&own, 0, &back).unwrap(), src);
     }
@@ -1192,7 +1193,7 @@ mod tests {
     fn tracker_hits_split_keeps_every_hit_in_time() {
         let src = "use mod.score.*\nlet clock = Clock{bpm: 120 sig: [4 4]}\nlet kit = Drums{kit: @analog_hybrid}\nlet kick = Loop{play: kit hits: \"x...x...x...x...\" note: @kick}\nScore{clock kit kick}\n";
         let loads = |s: &str| {
-            if let Err(d) = makepad_score_live::model::load(s) {
+            if let Err(d) = makepad_score_live::load_controlled(s, &PrepareControl::default()) {
                 panic!("does not load: {d:?}\n{s}");
             }
         };

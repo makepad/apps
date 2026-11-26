@@ -947,6 +947,37 @@ fn snapped(at: [f64; 2], grid_mm: f64) -> P {
 
 const CLOSE_RADIUS: f64 = 6.0; // logical screen points, independent of zoom
 
+/// Build the press from the selection on the displayed board. A direct transform never
+/// requests the catalog's optional move to the nearest legal placement.
+pub fn part_gesture(design: &Design, unit: BoardId, parts: &[CompId], edit: PartEdit) -> ViewAction {
+    use crate::snapshot::Invocation;
+    let (name, mut args, planned) = match edit {
+        PartEdit::Rotate(by) => {
+            let degrees = if by > Angle::HALF { by.degrees() - 360.0 } else { by.degrees() };
+            ("elec.part.rotate", vec![("by", degrees.to_string())], plan::rotate(design, unit, parts, by))
+        }
+        PartEdit::Flip => ("elec.part.flip", vec![], plan::flip(design, unit, parts)),
+        PartEdit::Arrange(plan::Arrangement::Align(edge)) => ("elec.part.align", vec![("edge", edge.name().into())], plan::align(design, unit, parts, edge)),
+        PartEdit::Arrange(plan::Arrangement::Distribute(axis)) => ("elec.part.distribute", vec![("axis", axis.name().into())], plan::distribute(design, unit, parts, axis)),
+    };
+    let action = match planned {
+        Ok(edit) => ViewAction::Ops { ops: edit.ops, place: edit.place, label: edit.label },
+        Err(why) => ViewAction::PlanRefused(why),
+    };
+    let Some(unit) = design.unit(unit) else { return action };
+    let Some(names) = parts.iter().map(|&id| Invocation::part(unit, id)).collect::<Option<Vec<_>>>() else { return action };
+    args.push(("parts", names.join(", ")));
+    args.push(("legalise", "off".into()));
+    Invocation::new(name, &unit.name, args).attach(action)
+}
+
+fn keepout_layer(board: &Board, active: Option<LayerId>) -> LayerId {
+    let active = active.unwrap_or(LayerId::F_CU);
+    if board.copper_set().has(active) { active }
+    else if active.side() == fab_elec_core::LayerSide::Back { LayerId::B_CU }
+    else { LayerId::F_CU }
+}
+
 impl DrawnShape {
     fn near_start(&self, at: [f64; 2], px_per_mm: f64) -> bool {
         let first = self.points[0];
@@ -961,16 +992,36 @@ impl DrawnShape {
             }
             BoardTool::Outline => plan::outline(design, board.unit, &self.points),
             BoardTool::Keepout => {
-                let active = active.unwrap_or(LayerId::F_CU);
-                let layer = if board.copper_set().has(active) { active }
-                    else if active.side() == fab_elec_core::LayerSide::Back { LayerId::B_CU }
-                    else { LayerId::F_CU };
+                let layer = keepout_layer(board, active);
                 plan::keepout(design, board.unit, &self.points, fab_elec_core::LayerSet::one(layer), fab_elec_parts::Forbid::ALL, "Keep clear")
             }
             BoardTool::Cutout => plan::cutout(design, board.unit, &self.points, "Cutout"),
             _ => unreachable!("only shape tools finish a drawing"),
         }
     }
+}
+
+/// Complete a polygon or drag rectangle using the snapped integer vertices of the drawing.
+pub fn shape_gesture(tool: BoardTool, design: &Design, board: &Board, active: Option<LayerId>, net: Option<NetId>, points: Vec<P>) -> ViewAction {
+    let shape = DrawnShape { from: [0.0; 2], points };
+    let action = match shape.plan(tool, design, board, active, net) {
+        Ok(edit) => ViewAction::Ops { ops: edit.ops, place: vec![], label: edit.label },
+        Err(why) => ViewAction::PlanRefused(why),
+    };
+    let mut fields = Vec::new();
+    let name = match tool {
+        BoardTool::Outline => "elec.board.outline",
+        BoardTool::Cutout => "elec.cutout.add",
+        BoardTool::Keepout => {
+            fields.push(("layers", keepout_layer(board, active).name()));
+            fields.push(("reason", "Keep clear".into()));
+            "elec.keepout.add"
+        }
+        _ => return action,
+    };
+    let Some(unit) = design.unit(board.unit) else { return action };
+    fields.push(("points", shape.points.iter().map(|p| format!("{} {}", to_mm(p.x), to_mm(p.y))).collect::<Vec<_>>().join(", ")));
+    crate::snapshot::Invocation::new(name, &unit.name, fields).attach(action)
 }
 
 impl ShapeGesture {
@@ -2051,20 +2102,17 @@ impl BoardPane {
         let Some(board) = design.unit(unit).and_then(|u| u.board.as_deref()) else { return };
         let hovered = under.and_then(|sel| part_target(board, sel)).map(|(comp, _)| comp);
         let parts = if self.st.parts.ids.is_empty() { hovered.as_slice() } else { &self.st.parts.ids };
-        let planned = match edit {
-            PartEdit::Rotate(by) => plan::rotate(&design, unit, parts, by),
-            PartEdit::Flip => plan::flip(&design, unit, parts),
-            PartEdit::Arrange(plan::Arrangement::Align(edge)) => plan::align(&design, unit, parts, edge),
-            PartEdit::Arrange(plan::Arrangement::Distribute(axis)) => plan::distribute(&design, unit, parts, axis),
-        };
-        match planned {
-            Ok(edit) => {
-                self.clear_note(cx);
-                log!("fab.board: {}", edit.label);
-                cx.widget_action(self.uid, ViewAction::Ops { ops: edit.ops, place: edit.place, label: edit.label });
-            }
-            Err(why) => self.note(cx, ChipKind::Refused, why, Vec::new()),
+        self.send_part_or_shape(cx, part_gesture(&design, unit, parts, edit));
+    }
+
+    fn send_part_or_shape(&mut self, cx: &mut Cx, action: ViewAction) {
+        let inner = if let ViewAction::Planned { action, .. } = &action { action.as_ref() } else { &action };
+        match inner {
+            ViewAction::Ops { .. } => self.clear_note(cx),
+            ViewAction::PlanRefused(why) => self.note(cx, ChipKind::Refused, why.clone(), Vec::new()),
+            _ => return,
         }
+        crate::snapshot::Invocation::send(cx, self.uid, action);
     }
 
     /// Delete or Backspace: delete exactly the hovered item, one undo step at the press, and fade
@@ -3300,15 +3348,7 @@ impl BoardPane {
         let Some(draw) = self.st.drawn.clone().filter(|d| Some(d.unit) == self.st.unit) else { return };
         let tool = self.st.armed.tool;
         let net = if tool == BoardTool::Zone { self.net_at(&draw, shape.from) } else { None };
-        let edit = shape.plan(tool, &design, &draw.board, self.st.active, net);
-        match edit {
-            Ok(plan) => {
-                log!("fab.board: {}", plan.label);
-                self.clear_note(cx);
-                cx.widget_action(self.uid, ViewAction::Ops { ops: plan.ops, place: vec![], label: plan.label });
-            }
-            Err(why) => self.note(cx, ChipKind::Refused, why, Vec::new()),
-        }
+        self.send_part_or_shape(cx, shape_gesture(tool, &design, &draw.board, self.st.active, net, shape.points));
         self.set_armed(cx, self.st.armed.done());
     }
 

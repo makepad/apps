@@ -122,8 +122,9 @@ insert(m.box({size: [2mm 1mm 2mm] at: [0mm 5mm 0mm]}), name: "Pin", into: "block
             assert_eq!(row.get("tray").and_then(Value::as_str), Some(tray), "{row:?}");
         }
         // Print it. The card of a virtual printer offers the speeds: To the end runs the job
-        // through all its stages at once.
-        app.locator(Selector::role(Role::Button).name("Start print")).press();
+        // through all its stages at once. Start print shows once the safety check has passed,
+        // which can be after the slice reads Sliced.
+        app.locator(Selector::role(Role::Button).name("Start print")).wait_visible().press();
         workspace_row::press(&app, "Monitor");
         app.locator(Selector::all().name("A virtual printer: this print is simulated. Speed")).wait_visible();
         app.locator(Selector::all().name("Speed to the end")).click();

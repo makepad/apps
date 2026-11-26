@@ -431,18 +431,24 @@ mod tests {
         assert!(jobs.done.remove(&old_id).unwrap().unwrap_err().contains("superseded"), "the replaced check answers its caller");
         assert!(!current.is_cancelled(), "the replacement owns a fresh word");
         assert!(!listen.is_cancelled(), "replacing a check leaves the listen running");
-        let Answer::Later(id) = jobs.submit_score_read(&cx, "score_text", None, |_| Ok(PreparedTool::Reply(Json::Null))) else {
-            panic!("the transcription should start")
-        };
-        let word = jobs.tools.iter().find(|tool| tool.id == id).unwrap().job.control.clone().unwrap();
-        jobs.cancel_tool(id, "the transcription was cancelled");
-        assert!(word.is_cancelled(), "the reply ID reaches the transcription's VM word");
-        assert_eq!(jobs.take(id).unwrap().unwrap_err(), "the transcription was cancelled");
-        assert!(jobs.take(id).is_none(), "the stopped call answers exactly once");
-        assert!(!current.is_cancelled(), "stopping one reply leaves the other reply running");
         drop(jobs);
         assert!(current.is_cancelled(), "dropping the jobs stops the retained check");
         assert!(listen.is_cancelled(), "dropping the jobs also stops the independent listen");
+
+        // Replies get jobs of their own: `take` polls, and a poll would collect the listen once the pool finished it.
+        let mut replies = Jobs::default();
+        let other = PrepareControl::default();
+        assert!(matches!(replies.submit_tool(&cx, "check", None, Some(other.clone()), reply), Answer::Later(_)));
+        let Answer::Later(id) = replies.submit_score_read(&cx, "score_text", None, |_| Ok(PreparedTool::Reply(Json::Null))) else {
+            panic!("the transcription should start")
+        };
+        let word = replies.tools.iter().find(|tool| tool.id == id).unwrap().job.control.clone().unwrap();
+        replies.cancel_tool(id, "the transcription was cancelled");
+        assert!(word.is_cancelled(), "the reply ID reaches the transcription's VM word");
+        assert_eq!(replies.take(id).unwrap().unwrap_err(), "the transcription was cancelled");
+        assert!(replies.take(id).is_none(), "the stopped call answers exactly once");
+        assert!(!other.is_cancelled(), "stopping one reply leaves the other reply running");
+        drop(replies);
         let mut desk = Desk::default();
         assert!(matches!(desk.file_request(&mut cx, None, false, false, None, None, true), Answer::Later(_)));
         let file = &desk.jobs.files[0];

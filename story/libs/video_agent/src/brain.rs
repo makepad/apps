@@ -434,7 +434,7 @@ impl<P: ChatProvider> Brain for TextBrain<P> {
 #[cfg(feature = "hub")]
 mod hub {
     use super::*;
-    use makepad_ai_hub::hub_chat::{HubChatConfig, HubChatSession};
+    use makepad_ai_hub::hub_chat::{ChatReach, HubChatConfig, HubChatSession};
     use makepad_ai_hub::local_llm::{ChatEvent, LocalLlmConfig, ToolSpec};
 
     /// The fleet chat on the LAN. The session's election is given no local
@@ -452,6 +452,7 @@ mod hub {
         pub fn new(model: Option<String>, label: String, system: &str, tools: &[ToolDef]) -> Self {
             let tools = tools.iter().map(|tool| ToolSpec::new(tool.name.clone(), tool.description.clone(), tool.parameters.clone())).collect();
             let session = HubChatSession::start(HubChatConfig {
+                reach: ChatReach::Lan,
                 llm: LocalLlmConfig::new(std::path::PathBuf::new()),
                 preferred_model: model,
                 // The hub row has no Claude menu: a hub that runs it on its

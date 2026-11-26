@@ -1244,7 +1244,7 @@ pub struct PrintState {
     pub head_moves: Vec<colours::Moved>,
     /// The Print button was pressed: the confirm card shows (nothing is sent yet) until Cancel,
     /// Start print or Stop.
-    pub confirm_print: bool,
+    pub confirm_print: Option<PrintConfirm>,
     /// Counts the presses of Print: each one brings the confirm card back into view.
     pub confirm_asked: u64,
     /// While the confirm card shows: what stops Start print now, whatever the slice is doing
@@ -1253,16 +1253,16 @@ pub struct PrintState {
     /// The confirm card's "Print anyway" tick: the slice (its preview id) whose printability
     /// errors the person accepted. Off on every opening of the card; a new slice is another id.
     pub accept_errors: Option<u64>,
-    /// The job whose package is being made for the printer (Start print was pressed).
-    pub sending: Option<String>,
+    /// Jobs whose package or queued recheck is in progress, with the printer each was admitted for.
+    pub sending: Vec<Sending>,
     /// The destination whose Stop confirmation is open.
     pub confirm_stop: Option<ControlDestination>,
     pub print_options: fab_printer_link::PrintOptions,
     /// The print safety check of the shown slice (Ok: what passed; Err: why it is refused).
     /// Start print is offered only after a pass.
     pub print_check: Option<Result<String, String>>,
-    /// Why the last Print could not go out, said at the top of the panel.
-    pub print_blocked: Option<String>,
+    /// Each printer's most recent refusal, shown on its panel or job card.
+    pub print_blocked: PrintRefusals,
     /// The layer the slice view looks at (the layer slider's top): a live
     /// slicer slices around it first.
     pub focus_layer: Option<u32>,
@@ -1319,6 +1319,34 @@ impl StreamedIssues {
 }
 
 impl PrintState {
+    pub fn ticket_for(&self, printer: &PrinterChoice) -> Option<PrintTicket> {
+        Some(PrintTicket {
+            printer: printer.clone(),
+            virtual_printer: self.printer_of(printer)?.virtual_printer,
+            epoch: self.printers.epoch_of(printer)?,
+        })
+    }
+
+    /// A card opened before the first report binds once, while it still has the same target.
+    pub fn bind_print_ticket(&mut self) {
+        if let Some(PrintConfirm::AwaitingReport(id)) = &self.confirm_print {
+            if id == &self.links.picked {
+                if let Some(ticket) = self.ticket_for(id) {
+                    self.confirm_print = Some(PrintConfirm::Filament(ticket));
+                }
+            }
+        }
+    }
+
+    pub fn sending_for(&self, printer: &PrinterChoice) -> Option<&Sending> {
+        self.sending.iter().find(|send| &send.printer == printer)
+    }
+
+    pub fn take_sending(&mut self, job: &str) -> Option<Sending> {
+        let at = self.sending.iter().position(|send| send.job == job)?;
+        Some(self.sending.remove(at))
+    }
+
     /// The latest snapshot of the printer the plate is prepared for.
     pub fn target_printer(&self) -> Option<&Arc<fab_printer_link::Snapshot>> {
         self.printer_of(&self.links.picked)
@@ -1709,30 +1737,69 @@ pub enum PrinterChoice {
     Virtual(String),
 }
 
+/// The filament link that owned the report shown on the confirmation card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrintTicket {
+    pub printer: PrinterChoice,
+    pub virtual_printer: bool,
+    pub epoch: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PrintConfirm {
+    AwaitingReport(PrinterChoice),
+    Filament(PrintTicket),
+    Resin,
+}
+
+pub struct Sending {
+    pub job: String,
+    pub printer: PrinterChoice,
+}
+
+#[derive(Default)]
+pub struct PrintRefusals(Vec<(PrinterChoice, String)>);
+
+impl PrintRefusals {
+    pub fn get(&self, printer: &PrinterChoice) -> Option<&str> {
+        self.0.iter().find(|(id, _)| id == printer).map(|(_, why)| why.as_str())
+    }
+
+    pub fn set(&mut self, printer: &PrinterChoice, why: Option<String>) {
+        self.0.retain(|(id, _)| id != printer);
+        if let Some(why) = why { self.0.push((printer.clone(), why)); }
+    }
+}
+
 /// The latest snapshots by printer choice, in insertion order.
 #[derive(Default)]
-pub struct Printers(Vec<(PrinterChoice, Arc<fab_printer_link::Snapshot>)>);
+pub struct Printers(Vec<(PrinterChoice, u64, Arc<fab_printer_link::Snapshot>)>);
 
 impl Printers {
     pub fn get(&self, choice: &PrinterChoice) -> Option<&Arc<fab_printer_link::Snapshot>> {
-        self.0.iter().find(|(id, _)| id == choice).map(|(_, snapshot)| snapshot)
+        self.0.iter().find(|(id, _, _)| id == choice).map(|(_, _, snapshot)| snapshot)
     }
 
     pub fn get_mut(&mut self, choice: &PrinterChoice) -> Option<&mut Arc<fab_printer_link::Snapshot>> {
-        self.0.iter_mut().find(|(id, _)| id == choice).map(|(_, snapshot)| snapshot)
+        self.0.iter_mut().find(|(id, _, _)| id == choice).map(|(_, _, snapshot)| snapshot)
     }
 
-    pub fn set(&mut self, choice: &PrinterChoice, snapshot: Arc<fab_printer_link::Snapshot>) {
-        if let Some(previous) = self.get_mut(choice) {
+    pub fn epoch_of(&self, choice: &PrinterChoice) -> Option<u64> {
+        self.0.iter().find(|(id, _, _)| id == choice).map(|(_, epoch, _)| *epoch)
+    }
+
+    pub fn set(&mut self, choice: &PrinterChoice, epoch: u64, snapshot: Arc<fab_printer_link::Snapshot>) {
+        if let Some((_, previous_epoch, previous)) = self.0.iter_mut().find(|(id, _, _)| id == choice) {
+            *previous_epoch = epoch;
             *previous = snapshot;
         } else {
-            self.0.push((choice.clone(), snapshot));
+            self.0.push((choice.clone(), epoch, snapshot));
         }
     }
 
     pub fn remove(&mut self, choice: &PrinterChoice) -> Option<Arc<fab_printer_link::Snapshot>> {
-        let index = self.0.iter().position(|(id, _)| id == choice)?;
-        Some(self.0.remove(index).1)
+        let index = self.0.iter().position(|(id, _, _)| id == choice)?;
+        Some(self.0.remove(index).2)
     }
 
     pub fn clear(&mut self) {
@@ -1873,9 +1940,11 @@ pub enum PrintAction {
     /// The resin printer's orientation test: saved to the stick (the app's).
     SaveOrientationTest,
     /// Confirmed: upload the sliced plate and start it (the app's).
-    SendToPrinter,
+    SendToPrinter { ticket: PrintTicket, preview: u64 },
+    /// The resin card confirms its own layer stack.
+    SendResin { stack: u64 },
     /// Cancel while the package is being made: nothing goes to the printer.
-    CancelSend,
+    CancelSend(String),
     /// Monitor's list: show this job (None: the printer's, or the last).
     PickJob(Option<String>),
     /// A queued job's Start: ask about the plate first (None: not now).
@@ -2104,21 +2173,28 @@ fn apply_play(state: &mut PrintState, action: &PrintAction) -> bool {
             state.confirm_stop = None;
             if *on {
                 // Already open: it stays as it is (a tick on the plate check too), back in view.
-                if !state.confirm_print {
+                if state.confirm_print.is_none() || state.resin.is_some() != matches!(state.confirm_print, Some(PrintConfirm::Resin)) {
+                    state.confirm_print = Some(if state.resin.is_some() {
+                        PrintConfirm::Resin
+                    } else {
+                        PrintConfirm::AwaitingReport(state.links.picked.clone())
+                    });
+                    state.bind_print_ticket();
                     state.print_options.plate_clear = false;
                     state.accept_errors = None;
                     if let Some(r) = state.resin.as_mut() {
                         r.accepted = None;
                     }
                 }
-                state.print_blocked = None;
+                state.print_blocked.set(&state.links.picked, None);
                 state.confirm_asked += 1;
+            } else {
+                state.confirm_print = None;
             }
-            state.confirm_print = *on;
         }
         PrintAction::AskStop(dest, true) if dest.matches(state) => {
             state.confirm_stop = Some(dest.clone());
-            state.confirm_print = false;
+            state.confirm_print = None;
         }
         PrintAction::AskStop(dest, false) | PrintAction::PrinterControl(dest, PrinterControl::Stop)
             if state.confirm_stop.as_ref() == Some(dest) => state.confirm_stop = None,
@@ -2143,11 +2219,20 @@ fn apply_play(state: &mut PrintState, action: &PrintAction) -> bool {
             PrintOption::Timelapse => state.print_options.timelapse = *on,
             PrintOption::PlateClear => state.print_options.plate_clear = *on,
         },
-        PrintAction::SendToPrinter => { state.confirm_print = false; state.print_options.plate_clear = false; }
-        PrintAction::CancelSend => {}
+        PrintAction::SendToPrinter { ticket, .. } => {
+            if matches!(&state.confirm_print, Some(PrintConfirm::Filament(card)) if ticket == card) {
+                state.confirm_print = None;
+                state.print_options.plate_clear = false;
+            }
+        }
+        PrintAction::SendResin { .. } if state.confirm_print == Some(PrintConfirm::Resin) => {
+            state.confirm_print = None;
+            state.print_options.plate_clear = false;
+        }
+        PrintAction::CancelSend(_) => {}
         PrintAction::CloseJob => {
             let held = state.monitor_holds();
-            state.print_blocked = None;
+            state.print_blocked.set(&state.links.picked, None);
             state.follow.picked = None;
             state.follow.confirm_start = None;
             state.follow.closed = true;

@@ -643,6 +643,8 @@ impl Widget for FabSettingsPanel {
 #[derive(Script, ScriptHook, Widget)]
 pub struct FabPrinterPanel {
     #[rust]
+    start_press: Option<PrintAction>,
+    #[rust]
     control_destination: Option<ControlDestination>,
     #[rust]
     mode_printer: Option<String>,
@@ -686,8 +688,11 @@ impl FabPrinterPanel {
             if button.active(cx) != active { button.set_active(cx, active, Animate::No); }
         }
         let note = self.view.label(cx, ids!(body.link_note));
-        note.set_visible(cx, !links.note.is_empty());
-        note.set_text(cx, &links.note);
+        // With no filament report there is no job card to show the target's refusal.
+        let refusal = p.print_blocked.get(&links.picked).filter(|_| p.target_printer().is_none() && p.resin.is_none());
+        let text = refusal.unwrap_or(&links.note);
+        note.set_visible(cx, !text.is_empty());
+        note.set_text(cx, text);
         let card = self.view.view(cx, ids!(body.virtual_card));
         card.set_visible(cx, links.layout.is_some() && p.resin.is_none());
         let Some(layout) = links.layout else { return };
@@ -764,6 +769,7 @@ impl FabPrinterPanel {
 
     fn sync(&mut self, cx: &mut Cx, state: &AppState) {
         let p = &state.print;
+        self.start_press = None;
         self.sync_links(cx, p);
         let v = &self.view;
         // Every press of Print shows the top of the panel: the confirm card, or "No printer linked".
@@ -841,8 +847,11 @@ impl FabPrinterPanel {
         // The confirm card: open from the press until Cancel or Start print, whatever the slice is
         // doing; the app's checks decide what stands in the way.
         let confirm = v.view(cx, ids!(body.confirm));
-        confirm.set_visible(cx, supported && p.confirm_print);
-        if supported && p.confirm_print {
+        confirm.set_visible(cx, supported && p.confirm_print.is_some());
+        if supported && p.confirm_print.is_some() {
+            if let (Some(PrintConfirm::Filament(ticket)), Some(preview)) = (&p.confirm_print, &p.preview) {
+                self.start_press = Some(PrintAction::SendToPrinter { ticket: ticket.clone(), preview: preview.id });
+            }
             let row = confirm.view(cx, ids!(speed_row));
             job_card::sync_speed_row(cx, &row, job_card::speed_before_start(p, printer));
         }
@@ -867,7 +876,7 @@ impl FabPrinterPanel {
         let said: Vec<&str> = accepted.as_deref().into_iter().chain(blocker).collect();
         confirm.label(cx, ids!(blocker)).set_text(cx, &said.join("\n"));
         confirm.label(cx, ids!(blocker)).set_visible(cx, !said.is_empty());
-        confirm.button(cx, ids!(buttons.go)).set_visible(cx, p.can_send() && blocker.is_none());
+        confirm.button(cx, ids!(buttons.go)).set_visible(cx, self.start_press.is_some() && p.can_send() && blocker.is_none());
         confirm.button(cx, ids!(buttons.go)).set_text(cx, if p.printer_busy() { "Queue print" } else { "Start print" });
         let errors = self.show_issue(cx, &confirm, p);
         // Printability errors alone, on a settled slice: the person may print anyway.
@@ -971,8 +980,9 @@ impl FabPrinterPanel {
 
         // the confirm card: open from the press until Cancel or Start print
         let confirm = v.view(cx, ids!(body.confirm));
-        confirm.set_visible(cx, p.confirm_print);
-        if p.confirm_print {
+        confirm.set_visible(cx, p.confirm_print == Some(PrintConfirm::Resin));
+        if p.confirm_print == Some(PrintConfirm::Resin) {
+            self.start_press = Some(PrintAction::SendResin { stack: r.stack });
             confirm.view(cx, ids!(speed_row)).set_visible(cx, false);
         }
         let empty = state.plate.parts.is_empty();
@@ -1058,7 +1068,7 @@ impl Widget for FabPrinterPanel {
             cx.action(PrintAction::AskPrint(false));
         }
         if confirm.button(cx, ids!(buttons.go)).clicked(actions) {
-            cx.action(PrintAction::SendToPrinter);
+            if let Some(press) = &self.start_press { cx.action(press.clone()); }
         }
         if confirm.button(cx, ids!(show_issue)).clicked(actions) {
             let errors = state.print.print_errors();

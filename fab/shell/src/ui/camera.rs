@@ -767,7 +767,7 @@ mod tests {
             let mut snapshot = Snapshot { name: display.into(), status: ConnectionStatus::Connected, virtual_printer, ..Default::default() };
             Arc::make_mut(&mut snapshot.state).camera = true;
             state.print.camera.update_source(&state.print.links.picked, held_real, Some(&snapshot));
-            state.print.printers.set(&state.print.links.picked, Arc::new(snapshot));
+            state.print.printers.set(&state.print.links.picked, 1, Arc::new(snapshot));
         };
         report(&mut state, false, true, config);
         assert_eq!(draw(&mut cx, &mut state), [false; 2]);

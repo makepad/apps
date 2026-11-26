@@ -687,7 +687,7 @@ pub(crate) mod tests {
     fn report(state: &mut PrintState, reports: &mut Reports, json: &str, now: f64) -> bool {
         let s = reports.apply(json.as_bytes()).unwrap().unwrap();
         state.links.picked = PrinterChoice::Real("Sim".into());
-        state.printers.set(&state.links.picked, Arc::new(Snapshot { name: "Sim".into(), status: ConnectionStatus::Connected, state: Arc::new(s), ..Default::default() }));
+        state.printers.set(&state.links.picked, 1, Arc::new(Snapshot { name: "Sim".into(), status: ConnectionStatus::Connected, state: Arc::new(s), ..Default::default() }));
         printer_changed(state, now)
     }
 
@@ -701,7 +701,7 @@ pub(crate) mod tests {
             let status = fab_printer_link::model::PrinterState {
                 gcode_state: Some(gcode.into()), job_name: Some("cube".into()), total_layers: Some(4), ..Default::default()
             };
-            state.printers.set(&state.links.picked, Arc::new(Snapshot { virtual_printer, serial_suffix: serial.map(str::to_string), state: Arc::new(status), ..Default::default() }));
+            state.printers.set(&state.links.picked, 1, Arc::new(Snapshot { virtual_printer, serial_suffix: serial.map(str::to_string), state: Arc::new(status), ..Default::default() }));
             printer_changed(state, 1.0);
         };
         for gcode in ["IDLE", "FINISH", "RUNNING"] {
@@ -805,7 +805,7 @@ pub(crate) mod tests {
                 print_seconds: clock.map(|c| c.0), print_rate: clock.map(|c| c.1), ..Default::default()
             };
             s.links.picked = PrinterChoice::Real("Sim".into());
-            s.printers.set(&s.links.picked, Arc::new(Snapshot { name: "Sim".into(), status: ConnectionStatus::Connected, state: Arc::new(status), ..Default::default() }));
+            s.printers.set(&s.links.picked, 1, Arc::new(Snapshot { name: "Sim".into(), status: ConnectionStatus::Connected, state: Arc::new(status), ..Default::default() }));
             printer_changed(s, now)
         };
         // Layer 2 of the slice runs from 20 s to 30 s.

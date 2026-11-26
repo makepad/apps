@@ -4638,7 +4638,7 @@ impl App {
             return true;
         }
         if Self::resin_print_action(&mut self.state.print, &mut self.resin, a, sla::ResinView::control) {
-            if matches!(a, A::SendToPrinter) {
+            if matches!(a, A::SendResin { .. }) {
                 cx.action(ShellAction::SetWorkspace(Workspace::Monitor));
             }
             cx.redraw_all();
@@ -4648,14 +4648,15 @@ impl App {
             // A live input settles verbatim; otherwise slice the committed plate.
             self.focus_slice();
         }
-        if matches!(a, A::SendToPrinter) {
+        if matches!(a, A::SendToPrinter { .. }) {
             self.printing.plate_scripts = self.scripts.clone();
         }
+        let before = self.state.print.sending.len();
         let mut changed = self.printing.action(&mut self.state.print, a, self.plate.as_ref());
         if changed { self.state.print.bump(); }
-        let printer_only = matches!(a, A::AskPrint(_) | A::AskStop(..) | A::SetPrintOption(..) | A::SendToPrinter | A::CancelSend | A::CloseJob | A::PrinterControl(..) | A::PickJob(_) | A::AskStartJob(_) | A::StartJob(_) | A::RemoveJob(_));
+        let printer_only = matches!(a, A::AskPrint(_) | A::AskStop(..) | A::SetPrintOption(..) | A::SendToPrinter { .. } | A::SendResin { .. } | A::CancelSend(_) | A::CloseJob | A::PrinterControl(..) | A::PickJob(_) | A::AskStartJob(_) | A::StartJob(_) | A::RemoveJob(_));
         // Start print went: Monitor shows it from here on.
-        if matches!(a, A::SendToPrinter) && self.state.print.sending.is_some() {
+        if matches!(a, A::SendToPrinter { .. }) && self.state.print.sending.len() > before {
             cx.action(ShellAction::SetWorkspace(Workspace::Monitor));
         }
         if changed && !printer_only && !matches!(a, A::Slice | A::Export) {
@@ -4708,7 +4709,8 @@ impl App {
             A::AskPrint(false) | A::AcceptErrors(_) | A::PickStick(_) if on_resin || job => {}
             A::AskStop(ControlDestination::ResinJob { .. }, _) => {}
             A::SaveOrientationTest if on_resin => resin.ask_test(),
-            A::SendToPrinter if on_resin => resin.ask_print(),
+            A::SendResin { stack } if matches!(state.confirm_print, Some(fab::print::PrintConfirm::Resin))
+                && state.resin.as_ref().is_some_and(|r| r.stack == *stack) => resin.ask_print(),
             A::PrinterControl(dest @ ControlDestination::ResinJob { .. }, control) => {
                 if dest.matches(state) {
                     send_control(resin, *control);
@@ -5419,7 +5421,7 @@ impl MatchEvent for App {
                 changed |= self.dispatch(cx, a);
                 follow |= shows_workspace(a);
             }
-            follow |= action.downcast_ref::<fab::print::PrintAction>().is_some() || action.downcast_ref::<print::PrintEvent>().is_some();
+            follow |= action.downcast_ref::<fab::print::PrintAction>().is_some();
             if let Some(FileDialogAction::FileSelected { id, paths }) = action.downcast_ref::<FileDialogAction>() {
                 if *id == live_id!(fab_import) {
                     for path in paths { cx.action(ShellAction::ImportFile(path.clone())); }
@@ -5651,7 +5653,11 @@ impl MatchEvent for App {
                     }
                     self.calls.finish(*id, chat::Answer { ok: error.is_none(), text: fab_ai::out::text(&value), images: Vec::new() });
                 }
-                if self.printing.event(&mut self.state.print, ev) {
+                let outcome = self.printing.event(&mut self.state.print, ev);
+                follow |= outcome == print::PrintOutcome::Target || !matches!(ev, print::PrintEvent::Packaged { .. } | print::PrintEvent::JobChecked { .. });
+                if outcome == print::PrintOutcome::JobRows {
+                    cx.redraw_all();
+                } else if outcome == print::PrintOutcome::Target {
                     self.state.print.bump();
                     if matches!(ev, print::PrintEvent::Catalog(_) | print::PrintEvent::ProfilesImported { .. }) {
                         if let Some(host) = &mut self.host { host.print_setup(self.printing.check_setup(&self.state.print)); }
@@ -6592,7 +6598,8 @@ impl AppMain for App {
         self.frame_shown_job(cx);
         // The confirm card says what stops Start print as it is now, before this event's draw (a
         // resin printer's card asks its own).
-        if self.state.print.confirm_print && self.state.print.resin.is_none() {
+        if self.state.print.confirm_print.is_some() && self.state.print.resin.is_none() {
+            self.state.print.bind_print_ticket();
             if self.printing.confirm_slice(&mut self.state.print, self.plate.as_ref()) {
                 self.state.print.bump();
                 cx.redraw_all();

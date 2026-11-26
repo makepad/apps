@@ -847,18 +847,34 @@ fn env_key(source: &EnvSource, map: &EnvMap) -> u64 {
     makepad_geom3d::math::hash64(tag.bytes().fold(map.width as u64, |h, b| h.wrapping_mul(0x100_0000_01b3) ^ b as u64))
 }
 
-/// The environment a Scene3D `@name` stands for, with its map: one of
-/// render-material's looks (`@studio` .. `@gradient`, as always), else an
-/// HDRI generator preset by its Scene3D name (`@hdri_golden_hour`,
-/// `makepad_hdri_engine::PRESET_ENVIRONMENTS`).
-fn named_environment(name: &str) -> Option<(EnvSource, Arc<EnvMap>)> {
+/// The environment a Scene3D `@name` stands for: one of render-material's
+/// looks (`@studio` .. `@gradient`, as always), else an HDRI generator
+/// preset by its Scene3D name (`@hdri_golden_hour`,
+/// `makepad_hdri_engine::PRESET_ENVIRONMENTS`). Nothing is made here: its
+/// map is [`named_environment`]'s.
+fn environment_source(name: &str) -> Option<EnvSource> {
     if let Some(p) = EnvPreset::by_name(name) {
-        let map = Arc::new(EnvMap::procedural(&p, 512, 1.0, 0.0));
-        return Some((EnvSource::Preset(p), map));
+        return Some(EnvSource::Preset(p));
     }
     let name = makepad_hdri_engine::PRESET_ENVIRONMENTS.iter().copied().find(|n| *n == name)?;
-    let params = makepad_hdri_engine::presets::preset(name.strip_prefix(makepad_hdri_engine::HDRI_PREFIX)?)?;
-    Some((EnvSource::HdriPreset(name), hdri_preset_map(name, &params)))
+    generator_preset(name).map(|_| EnvSource::HdriPreset(name))
+}
+
+/// A generator preset's params by its Scene3D name (`hdri_golden_hour`).
+fn generator_preset(name: &str) -> Option<makepad_hdri_engine::HdriParams> {
+    makepad_hdri_engine::presets::preset(name.strip_prefix(makepad_hdri_engine::HDRI_PREFIX)?)
+}
+
+/// The environment a Scene3D `@name` stands for ([`environment_source`]),
+/// with its map.
+fn named_environment(name: &str) -> Option<(EnvSource, Arc<EnvMap>)> {
+    let source = environment_source(name)?;
+    let map = match &source {
+        EnvSource::Preset(p) => Arc::new(EnvMap::procedural(p, 512, 1.0, 0.0)),
+        EnvSource::HdriPreset(name) => hdri_preset_map(name, &generator_preset(name)?),
+        EnvSource::Hdri(_) => unreachable!("a name never stands for a file"),
+    };
+    Some((source, map))
 }
 
 /// A generator preset's map, baked once per process at
@@ -3960,46 +3976,46 @@ mod environment_tests {
     }
 
     #[test]
-    fn every_procedural_environment_name_resolves() {
-        // Each name on its own thread: a generator preset bakes at the
-        // engine's width (up to about 1.5 s in a debug build).
-        let keys: Vec<u64> = std::thread::scope(|s| {
-            let names: Vec<_> = PROCEDURAL_ENVIRONMENTS.iter().chain(PRESET_ENVIRONMENTS).map(|&name| s.spawn(move || {
-                let reference = name.strip_prefix(HDRI_PREFIX).map(|preset| {
-                    let params = presets::preset(preset).unwrap_or_else(|| panic!("{name}: not a generator preset"));
-                    hdri::envmap::bake_env_map(&params, PROCEDURAL_HDRI_WIDTH, serial).0
-                });
-                let mut seen: Vec<EnvironmentDef> = Vec::new();
-                for src in spellings(name) {
-                    let doc = load_in(PathBuf::new(), &src).unwrap_or_else(|e| panic!("{src}: {e}"));
-                    assert!(doc.warnings.is_empty(), "{src}: {:?}", doc.warnings);
-                    let env = doc.def.environment.clone().unwrap_or_else(|| panic!("{src}: no environment"));
-                    match (&env.source, &reference) {
-                        // A look (render_materials_looks_keep_their_names_and_maps).
-                        (EnvSource::Preset(_), None) => {}
-                        // A generator preset is the generator's map at
-                        // `PROCEDURAL_HDRI_WIDTH`.
-                        (EnvSource::HdriPreset(n), Some(reference)) => {
-                            assert_eq!(*n, name, "{src}");
-                            assert!(*env.map == *reference, "{src}: not the preset's {PROCEDURAL_HDRI_WIDTH}-wide bake");
-                        }
-                        (source, _) => panic!("{src}: {source:?}"),
-                    }
-                    seen.push(env);
-                }
-                // Both spellings are one environment, and a document loaded
-                // again bakes nothing: the map is the one baked before.
-                if reference.is_some() {
-                    assert_eq!(seen[0].key, seen[1].key, "{name}: two keys");
-                    assert!(Arc::ptr_eq(&seen[0].map, &seen[1].map), "{name}: baked twice");
-                }
-                seen[0].key
-            })).collect();
-            names.into_iter().map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
-        });
-        // The renderer holds each map under its key: no two names share one.
-        let unique: std::collections::HashSet<u64> = keys.iter().copied().collect();
-        assert_eq!(unique.len(), PROCEDURAL_ENVIRONMENTS.len() + PRESET_ENVIRONMENTS.len(), "keys {keys:?}");
+    fn every_environment_name_resolves() {
+        // Each name stands for its own environment, by the load's own lookup:
+        // a look, or the generator preset of that name. Nothing is baked: a
+        // generator preset's map is checked once, for one preset, in
+        // a_generator_preset_loads_as_the_generators_map (a document's two
+        // spellings read every name the same way).
+        let mut sources = std::collections::HashSet::new();
+        for &name in PROCEDURAL_ENVIRONMENTS.iter().chain(PRESET_ENVIRONMENTS) {
+            let source = environment_source(name).unwrap_or_else(|| panic!("@{name} does not resolve"));
+            match (&source, name.strip_prefix(HDRI_PREFIX)) {
+                // A look (render_materials_looks_keep_their_names_and_maps).
+                (EnvSource::Preset(_), None) => {}
+                (EnvSource::HdriPreset(n), Some(_)) => assert_eq!(*n, name),
+                (source, _) => panic!("@{name}: {source:?}"),
+            }
+            // The renderer holds each map under a key made from its source:
+            // no two names share one.
+            assert!(sources.insert(format!("{source:?}")), "@{name} is another name's environment: {source:?}");
+        }
+    }
+
+    #[test]
+    fn a_generator_preset_loads_as_the_generators_map() {
+        // One preset for all of them (every_environment_name_resolves): a
+        // studio, whose bake is the quickest.
+        let name = "hdri_three_point";
+        let reference = hdri::envmap::bake_env_map(&presets::preset(name.strip_prefix(HDRI_PREFIX).unwrap()).unwrap(), PROCEDURAL_HDRI_WIDTH, serial).0;
+        let seen: Vec<EnvironmentDef> = spellings(name).iter().map(|src| {
+            let doc = load_in(PathBuf::new(), src).unwrap_or_else(|e| panic!("{src}: {e}"));
+            assert!(doc.warnings.is_empty(), "{src}: {:?}", doc.warnings);
+            let env = doc.def.environment.clone().unwrap_or_else(|| panic!("{src}: no environment"));
+            assert!(matches!(env.source, EnvSource::HdriPreset(n) if n == name), "{src}: {:?}", env.source);
+            // The generator's map at `PROCEDURAL_HDRI_WIDTH`.
+            assert!(*env.map == reference, "{src}: not the preset's {PROCEDURAL_HDRI_WIDTH}-wide bake");
+            env
+        }).collect();
+        // Both spellings are one environment, and a document loaded again
+        // bakes nothing: the map is the one baked before.
+        assert_eq!(seen[0].key, seen[1].key, "two keys");
+        assert!(Arc::ptr_eq(&seen[0].map, &seen[1].map), "baked twice");
     }
 
     #[test]

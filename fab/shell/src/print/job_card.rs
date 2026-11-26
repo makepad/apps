@@ -133,8 +133,24 @@ pub struct JobView {
 const SPEEDS: [Speed; 4] = [Speed::Times(1.0), Speed::Times(10.0), Speed::Times(60.0), Speed::ToEnd];
 const SPEED_BUTTONS: &[&[LiveId]] = ids_array!(speed_1, speed_10, speed_60, speed_end);
 
-pub(super) fn speed_before_start(p: &PrintState, printer: &fab_printer_link::Snapshot) -> Option<Speed> {
-    (printer.virtual_printer && !p.printer_busy()).then_some(printer.virtual_speed)
+fn speed_before_start(p: &PrintState, choice: &PrinterChoice) -> Option<Speed> {
+    let printer = p.printer_of(choice)?;
+    (printer.virtual_printer && !p.printer_busy_for(choice)).then_some(printer.virtual_speed)
+}
+
+pub fn confirm_speed(p: &PrintState) -> Option<(ControlDestination, Speed)> {
+    let PrintConfirm::Filament(ticket) = p.confirm_print.as_ref()? else { return None };
+    let dest = ControlDestination::from_ticket(ticket);
+    if !dest.matches(p) { return None; }
+    Some((dest, speed_before_start(p, &ticket.printer)?))
+}
+
+impl JobView {
+    /// The owner of the live controls and speed row on this rendered job card.
+    pub fn control_destination(&self, p: &PrintState) -> Option<ControlDestination> {
+        if !self.cancel && !self.stop && self.pause.is_none() && self.virtual_speed.is_none() { return None; }
+        p.resin_job.as_ref().map(ControlDestination::resin).or_else(|| ControlDestination::filament(p))
+    }
 }
 
 pub(super) fn sync_speed_row(cx: &mut Cx, row: &ViewRef, speed: Option<Speed>) {
@@ -366,11 +382,11 @@ fn saved_view(job: &CommittedJob, p: &PrintState, now: f64) -> JobView {
     }
     v.start = job.state == JobState::Queued;
     v.remove = job.state == JobState::Queued;
-    if let Some(printer) = p.shown_printer().filter(|printer| p.job_destination_matches(m, printer)) {
+    if let Some(printer) = p.shown_printer().filter(|printer| p.job_destination_matches_for(p.shown_choice(), m, printer)) {
         v.virtual_speed = match job.state {
             // Fab marks the job sent before the link worker publishes its first report.
             JobState::Sent if printer.virtual_printer => Some(printer.virtual_speed),
-            JobState::Preparing | JobState::Queued => speed_before_start(p, printer),
+            JobState::Preparing | JobState::Queued => speed_before_start(p, p.shown_choice()),
             _ => None,
         };
     }
@@ -411,9 +427,7 @@ impl FabJobCard {
     fn sync(&mut self, cx: &mut Cx, state: &AppState) {
         let p = &state.print;
         let job = job_view(p, Cx::time_now());
-        self.control_destination = job.as_ref().filter(|j| j.cancel || j.stop || j.pause.is_some()).and_then(|_| {
-            p.resin_job.as_ref().map(ControlDestination::resin).or_else(|| ControlDestination::filament(p))
-        });
+        self.control_destination = job.as_ref().and_then(|j| j.control_destination(p));
         self.preparing = job.as_ref().and_then(|j| j.cancel_job.clone());
         self.queued_start = None;
         let Some(job) = job else { return };
@@ -498,7 +512,7 @@ impl Widget for FabJobCard {
             }
             if v.button(cx, ids!(actions.pause)).clicked(actions) {
                 if let Some(paused) = self.pause {
-                    cx.action(PrintAction::PrinterControl(dest.clone(), if paused { PrinterControl::Resume } else { PrinterControl::Pause }));
+                    cx.action(dest.pause_or_resume(paused));
                 }
             }
         }
@@ -519,8 +533,8 @@ impl Widget for FabJobCard {
             if let Some(id) = picked() { cx.action(PrintAction::RemoveJob(id)); }
         }
         let row = v.view(cx, ids!(virtual_row));
-        if let Some(speed) = picked_speed(cx, &row, actions) {
-            cx.action(PrintAction::SetVirtualSpeed(speed));
+        if let (Some(dest), Some(speed)) = (&self.control_destination, picked_speed(cx, &row, actions)) {
+            cx.action(PrintAction::SetVirtualSpeed(dest.clone(), speed));
         }
         if actions.iter().any(|a| a.downcast_ref::<PrintAction>().is_some()) {
             self.view.redraw(cx);
@@ -604,7 +618,7 @@ mod tests {
         let speeds = |p: &PrintState| {
             let queued = job_view(p, 0.0).unwrap();
             assert!(queued.start, "the selected job is queued");
-            (queued.virtual_speed, speed_before_start(p, p.target_printer().unwrap()))
+            (queued.virtual_speed, speed_before_start(p, &p.links.picked))
         };
         assert_eq!(speeds(&p), (None, None), "a real link hides speed on both pre-start cards");
         let printer = Arc::make_mut(p.target_printer_mut().unwrap());

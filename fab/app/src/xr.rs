@@ -1300,10 +1300,10 @@ impl FabXr {
         }
         let monitor = state.filter(|_| mode == Some(PlateMode::Monitor)).map(|s| &s.print);
         let confirm_stop = monitor.is_some_and(|p| p.confirm_stop.as_ref().is_some_and(|dest|
-            matches!(dest, ControlDestination::Filament { .. }) && dest.matches(p)));
+            MonitorControls::shown(p).is_some_and(|controls| controls.destination == *dest)));
         if let Some(p) = monitor {
             // a new snapshot of the printer is a new Arc
-            for v in [p.shown_printer().map_or(0, |s| Arc::as_ptr(s) as u64), confirm_stop as u64, p.follow.on as u64] {
+            for v in [p.shown_printer().map_or(0, |s| Arc::as_ptr(s) as u64), p.printers.epoch_of(p.shown_choice()).unwrap_or(0), confirm_stop as u64, p.follow.on as u64] {
                 key = (key ^ v).wrapping_mul(0x100_0000_01b3);
             }
         }
@@ -2643,13 +2643,18 @@ impl MonitorControls {
     fn action(&self, id: u32) -> Option<PrintAction> {
         let dest = &self.destination;
         Some(match id {
-            item::PRINTER_PAUSE => PrintAction::PrinterControl(dest.clone(), if self.paused { PrinterControl::Resume } else { PrinterControl::Pause }),
+            item::PRINTER_PAUSE => dest.pause_or_resume(self.paused),
             item::PRINTER_STOP => PrintAction::AskStop(dest.clone(), true),
             item::PRINTER_STOP_NO => PrintAction::AskStop(dest.clone(), false),
             item::PRINTER_STOP_YES => PrintAction::PrinterControl(dest.clone(), PrinterControl::Stop),
             _ => return None,
         })
     }
+}
+
+#[cfg(test)]
+pub(super) fn monitor_pause_press(p: &PrintState) -> Option<PrintAction> {
+    MonitorControls::shown(p)?.action(item::PRINTER_PAUSE)
 }
 
 /// The printer panel's job and status: what the printer reports, Pause and Stop while a job runs

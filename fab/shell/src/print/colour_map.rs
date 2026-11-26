@@ -152,7 +152,9 @@ pub struct FabColorLink {
     /// The tray whose contents menu is up (a right-click on the slot while the printer does
     /// not report).
     #[rust]
-    tray_editing: Option<super::colours::Position>,
+    tray_editing: Option<(EditOwner, super::colours::Position)>,
+    #[rust]
+    owner: EditOwner,
     /// Each drawn spot: its rect, row (colour name) and kind.
     #[rust]
     spots: Vec<(Rect, String, Spot)>,
@@ -439,10 +441,11 @@ impl Widget for FabColorLink {
                     return;
                 }
                 let Some(state) = scope.data.get::<AppState>() else { return };
+                if !self.owner.matches(&state.print) { return; }
                 let m = &state.print.colors;
                 let tray = self.spots.iter().find(|(r, _, spot)| *spot == Spot::Mapping && r.contains(fe.abs)).and_then(|(_, name, _)| m.row(name)).and_then(|row| row.pos).filter(|_| !m.layout.live || state.print.target_printer().is_some_and(|p| p.virtual_printer)).and_then(|pos| m.layout.tray(pos));
                 if let Some(t) = tray {
-                    self.tray_editing = Some(t.pos);
+                    self.tray_editing = Some((self.owner.clone(), t.pos));
                     self.hint.clear(cx, uid);
                     open_menu(cx, self.tray_edit_id(), super::colours::tray_edit_menu(t, &m.layout.heads), Rect { pos: fe.abs, size: dvec2(0.0, 0.0) }, MenuPlace::At);
                 }
@@ -460,8 +463,8 @@ impl Widget for FabColorLink {
         let Event::Actions(actions) = event else { return };
         let Some(state) = scope.data.get::<AppState>() else { return };
         if let Some(pick) = menu_picked(actions, self.tray_edit_id()) {
-            if let (Some(pos), Some(edit)) = (self.tray_editing.take(), super::colours::tray_edit_pick(pick)) {
-                cx.action(super::PrintAction::EditTray(pos, edit));
+            if let (Some((owner, pos)), Some(edit)) = (self.tray_editing.take(), super::colours::tray_edit_pick(pick)) {
+                cx.action(super::PrintAction::EditTray(owner, pos, edit));
             }
         }
         if let Some(pick) = menu_picked(actions, self.menu_id()) {
@@ -495,6 +498,7 @@ impl Widget for FabColorLink {
         self.spots.clear();
         self.text.clear();
         let Some(state) = scope.data.get::<AppState>() else { return DrawStep::done() };
+        if !self.owner.matches(&state.print) { self.owner = EditOwner::shown(&state.print); }
         let heads = &state.print.colors.layout.heads;
         let row = self.row.clone();
         if self.editing.as_ref().is_some_and(|n| row.as_ref().is_none_or(|r| r.name != *n)) {

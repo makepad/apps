@@ -190,7 +190,7 @@ pub fn job_view(p: &PrintState, now: f64) -> Option<JobView> {
     let shown = p.follow.shown();
     // A job picked in the list that isn't on the printer, and any job with no printer to ask.
     let Some(printer) = p.printer.as_ref().filter(|_| p.follow.picked.is_none() || p.follow.shown_printing().is_some()) else {
-        return shown.map(|job| saved_view(job, now));
+        return shown.map(|job| saved_view(job, p, now));
     };
     let s = &*printer.state;
     let tracked = printer.job.as_ref().filter(|_| shown.is_none_or(|j| printer.job_sends >= j.link_send));
@@ -249,7 +249,7 @@ pub fn job_view(p: &PrintState, now: f64) -> Option<JobView> {
                 v.running = true;
                 printer_percent(&mut v);
             }
-            _ => return shown.map(|job| saved_view(job, now)),
+            _ => return shown.map(|job| saved_view(job, p, now)),
         }
         if p.follow.closed && !v.running {
             return None;
@@ -319,12 +319,13 @@ fn steps_text(pauses: &[super::PreviewPause], melts: &[super::PreviewMelt]) -> S
 }
 
 /// A saved job not on the printer: what it is, how it went, and what can be done with it.
-fn saved_view(job: &CommittedJob, now: f64) -> JobView {
+fn saved_view(job: &CommittedJob, p: &PrintState, now: f64) -> JobView {
     let mut v = JobView { close: true, ..Default::default() };
     let m = &job.meta;
     v.phase = match &job.state {
         JobState::Preparing => "Preparing the package for the printer".into(),
         JobState::Queued => "Queued: it starts when you press Start".into(),
+        JobState::Sent if p.unwatched_while_virtual(job) => "Not watched while Virtual".into(),
         JobState::Sent => "On its way to the printer".into(),
         JobState::Finished => "Finished".into(),
         JobState::Failed(why) => format!("Failed: {why}."),
@@ -342,11 +343,12 @@ fn saved_view(job: &CommittedJob, now: f64) -> JobView {
     v.times = times.join("  ·  ");
     let grams: f64 = m.filament_g.iter().sum();
     let mut detail = vec![m.name.clone(), format!("{} layers", m.layers)];
+    if m.virtual_printer { detail.push("Virtual".into()); }
     if grams > 0.0 { detail.push(format!("{grams:.1} g")); }
     v.detail = detail.join("  ·  ");
     v.accepted = super::jobs::accepted_line(&m.accepted);
     v.steps = steps_text(&m.pauses, &m.melts);
-    v.note = job.unreadable.clone().unwrap_or_else(|| if job.loading { "Reading the job's slice…".into() } else { String::new() });
+    v.note = job.stopped_reason.clone().or_else(|| job.unreadable.clone()).unwrap_or_else(|| if job.loading { "Reading the job's slice…".into() } else { String::new() });
     v
 }
 
@@ -553,7 +555,7 @@ mod tests {
         let meta = JobMeta { name: "block".into(), pauses, melts, ..Default::default() };
         let steps = "Pause before layer 36, at 7.20 mm: place M3 nut\nPause before layer 61, at 12.20 mm: place Magnet, Board\nAfter the print: melt in 4 × M3 inserts into Base, the iron at 215 °C\nAfter the print: melt in 1 × M2 insert into Lid, the iron at the filament's print temperature";
         let queued = CommittedJob::restored(meta.clone(), SavedState { state: JobState::Queued, ..Default::default() }, 0.0, 0.0);
-        assert_eq!(saved_view(&queued, 0.0).steps, steps);
+        assert_eq!(saved_view(&queued, &PrintState::default(), 0.0).steps, steps);
         let paused = |layer: u32| {
             let report = format!(r#"{{"print":{{"msg":1,"gcode_state":"PAUSE","stg_cur":16,"layer_num":{layer},"total_layer_num":100}}}}"#);
             let mut p = state(&[HEATING, &report], Some(JobStage::Paused));

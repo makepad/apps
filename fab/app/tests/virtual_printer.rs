@@ -189,3 +189,125 @@ fn a_filament_twin_sends_the_same_package_without_entering_a_real_link() {
     std::fs::remove_dir_all(dir).unwrap();
     result.unwrap();
 }
+
+#[test]
+fn configured_printer_starts_disconnected_and_only_connects_on_request() {
+    use fab::print::jobs::{self, JobState};
+    use makepad_fab_settings::virtual_printer::{self, Saved, Source};
+
+    const CONFIG: &str = "Simulated printer";
+    let test = "configured_printer_starts_disconnected_and_only_connects_on_request";
+    let mut config = TestConfig::current_package(env!("CARGO_MANIFEST_DIR"), env!("CARGO_PKG_NAME"), test).unwrap();
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("fab-disconnected-{}-{nonce}", std::process::id()));
+    simulated_profiles::install(&dir);
+    let model = simulated_profiles::model();
+    let mut saved = Saved::default();
+    let mut twin = saved.printers.iter().find(|p| p.name == "dual-nozzle").unwrap().clone();
+    twin.name = "configured-twin".into();
+    twin.title = format!("{} (virtual)", simulated_profiles::MACHINE);
+    twin.source = Source::Twin { preset: simulated_profiles::MACHINE.into(), model: model.clone() };
+    twin.configured_for = Some(CONFIG.into());
+    for slot in &mut twin.slots {
+        slot.colour = match slot.tray.as_str() { "A1" => Some(0xF4F4F0), "B1" => Some(0x161616), _ => None };
+        slot.material = slot.colour.map(|_| "PLA".into());
+    }
+    let destination = format!("printer:{CONFIG}");
+    saved.picked = Some(destination.clone());
+    saved.disconnected.insert(CONFIG.into());
+    saved.printers.push(twin);
+    let prefs = dir.join(".makepad/fab/virtual_printers.txt");
+    virtual_printer::save_to(&prefs, &saved).unwrap();
+    let plate = two_colour_plate(&dir, 40);
+    let sim = dir.join("reports.jsonl");
+    std::fs::write(&sim, format!("{TWO_SPOOLS}\n")).unwrap();
+    config.app_args = vec!["--open".into(), plate.display().to_string()];
+    config.env.insert("MAKEPAD_TEST_HOME".into(), dir.display().to_string());
+    config.env.insert("FAB_PRINTER_SIM".into(), sim.display().to_string());
+    config.env.insert("FAB_PRINTER_SIM_MODEL".into(), model.clone());
+    config.env.insert("FAB_TEST_HOLD_PACKAGE".into(), "1".into());
+    let result = run_with_config(config, |app| {
+        let quiet = || {
+            let counts = entries(&app);
+            assert_eq!(counts.get("start").and_then(Value::as_u64), Some(0), "disconnected printer entered PrinterLink::start");
+            assert_eq!(counts.get("mqtt").and_then(Value::as_u64), Some(0), "disconnected printer entered MQTT CONNECT");
+            let zero = fab_printer_link::EntryCounts {
+                start: 0, config_load: 0, config_load_file: 0, credential: 0, mqtt_connect: 0, mqtt_tls: 0,
+                pinned_leaf: 0, storage_session: 0, ftps_login: 0, ftps_control_tls: 0, ftps_data_tls: 0,
+                moonraker_http: 0, moonraker_websocket: 0, camera_open: 0, rtsp_tls: 0,
+            };
+            assert_eq!(counts.get("counts").and_then(Value::as_str).unwrap(), format!("{zero:?}"));
+        };
+        let jobs_dir = dir.join(".makepad/fab/jobs");
+        let wait_job = |wanted: JobState, count: usize| {
+            app.wait_until(|| {
+                // A startup read cleans up partial writes. Wait until this commit is whole.
+                let committed = std::fs::read_dir(&jobs_dir).into_iter().flatten().flatten().filter(|e|
+                    !e.file_name().to_string_lossy().starts_with('.') && e.path().join("job.txt").is_file()).count();
+                if committed < count { return Some("waiting for the package commit".into()); }
+                let jobs = jobs::read_all(&jobs_dir);
+                let Some((meta, saved)) = jobs.iter().find(|(_, s)| s.state == wanted) else {
+                    return Some(format!("waiting for the saved job to be {}", wanted.label()));
+                };
+                assert_eq!(meta.printer.as_deref(), Some(destination.as_str()));
+                assert!(meta.virtual_printer);
+                assert_eq!(meta.machine_preset, simulated_profiles::MACHINE);
+                assert_eq!(saved.state, wanted);
+                None
+            });
+            quiet();
+        };
+        workspace_row::press(&app, "Monitor");
+        // Both workers publish Ready. By then a wrongly constructed simulator entered MQTT.
+        app.locator(Selector::all().name("Ready")).wait_visible();
+        quiet();
+        let snapshot = printer(&app);
+        assert_eq!(snapshot.get("name").and_then(Value::as_str), Some(CONFIG));
+        assert_eq!(snapshot.get("model").and_then(Value::as_str), Some(model.as_str()));
+        assert_eq!(snapshot.get("virtual_printer").and_then(Value::as_bool), Some(true));
+        assert_eq!(snapshot.get("serial_suffix"), Some(&Value::Null));
+        app.locator(Selector::all().name(&format!("{CONFIG} (Virtual)"))).wait_visible();
+        app.locator(Selector::all().name("Virtual mode")).wait_visible();
+        app.locator(Selector::id("storage")).wait_visible().press();
+        app.wait_until(|| {
+            let status = printer(&app);
+            let error = status.get("storage_files").and_then(|s| s.get("error")).and_then(Value::as_str);
+            (error != Some("a virtual printer keeps no files")).then(|| "waiting for virtual Check Storage".into())
+        });
+        quiet();
+
+        print_two_spools(&app);
+        app.locator(Selector::all().name("Connected mode")).press();
+        app.locator(Selector::all().name("A job is being prepared for this printer. Wait before switching modes.")).wait_visible();
+        quiet();
+        app.command(Duration::from_secs(30), &["printer-release-packages"], &[]);
+        app.locator(Selector::all().name("Speed to the end")).wait_visible().click();
+        wait_job(JobState::Finished, 1);
+        app.locator(Selector::all().name("Speed 1×")).click();
+
+        app.locator(Selector::id("print")).click();
+        app.locator(Selector::role(Role::CheckBox).name("The plate is clear: the last print is off the bed")).wait_visible().check(true);
+        app.locator(Selector::role(Role::Button).name("Start print")).wait_visible().press();
+        let gcode = || printer(&app).get("gcode_state").and_then(Value::as_str).unwrap_or("").to_string();
+        app.wait_until(|| (gcode() != "RUNNING").then(|| "waiting for the second virtual print".into()));
+        app.locator(Selector::role(Role::Button).name("Pause")).wait_visible().press();
+        app.wait_until(|| (gcode() != "PAUSE").then(|| "waiting for Pause".into()));
+        quiet();
+        app.locator(Selector::role(Role::Button).name("Resume")).wait_visible().press();
+        app.wait_until(|| (gcode() != "RUNNING").then(|| "waiting for Resume".into()));
+        app.locator(Selector::role(Role::Button).name("Stop…")).wait_visible().press();
+        app.locator(Selector::role(Role::Button).name("Stop print")).wait_visible().press();
+        wait_job(JobState::Stopped, 2);
+
+        app.locator(Selector::all().name("Connected mode")).press();
+        app.wait_until(|| (entries(&app).get("mqtt").and_then(Value::as_u64).unwrap() == 0)
+            .then(|| "waiting for the Connected simulator's MQTT CONNECT".into()));
+        app.wait_until(|| {
+            let saved = virtual_printer::load_from(&prefs).unwrap();
+            (saved.disconnected.contains(CONFIG) || saved.twin_for(CONFIG).is_none() || saved.picked.as_ref() != Some(&destination))
+                .then(|| "waiting for Connected mode with its own twin retained".into())
+        });
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+    result.unwrap();
+}

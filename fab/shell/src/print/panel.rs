@@ -167,7 +167,12 @@ script_mod! {
                 FabTip{width: Fill text: "Choose the printer whose trays Fab uses"
                     picker := Pick{tag: @printer_link owner: @printer_link}
                 }
+                modes := View{width: Fit height: Fit flow: Right visible: false
+                    connected := mod.widgets.FabSegmentTab{text: "Connected" a11y: {label: "Connected mode"}}
+                    disconnected := mod.widgets.FabSegmentTab{text: "Virtual" a11y: {label: "Virtual mode"}}
+                }
             }
+            link_note := mod.widgets.FabLabelSmall{width: Fill height: Fit text: "" visible: false}
             none := mod.widgets.FabCard{
                 visible: true
                 title := mod.widgets.FabTitleLabel{ text: "" }
@@ -280,7 +285,6 @@ script_mod! {
                 FabTip{width: Fill text: "Replace the layout and tray contents with a preset"
                     reset := Pick{tag: @virtual_reset owner: @virtual_reset label +: {text: "Reset to preset"}}
                 }
-                note := mod.widgets.FabLabelSmall{width: Fill height: Fit flow: Right{wrap: true} text: ""}
                 mod.widgets.FabLabelSmall{width: Fill height: Fit flow: Right{wrap: true} text: "Set slot contents in the trays below or in the colour list."}
             }
             trays_card := mod.widgets.FabCard{
@@ -396,6 +400,7 @@ pub fn printer_telemetry(p: &fab_printer_link::Snapshot) -> String {
     }
     lines.push(rest.join(" · "));
     match s.storage {
+        _ if p.virtual_printer => lines.push("Virtual printer · simulated storage".into()),
         Some(false) => lines.push("No USB drive in the printer: insert one to print.".into()),
         None if p.status == fab_printer_link::ConnectionStatus::Connected => lines.push("Storage not reported yet.".into()),
         _ => {}
@@ -444,6 +449,7 @@ fn confirm_question(p: &PrintState, printer: &str, empty_plate: bool) -> (String
         SliceStatus::Running { progress, stage } => (format!("Preparing the print for {printer}: {stage}…"), Some(*progress)),
         SliceStatus::Failed(e) => (format!("The slice failed, so there is nothing to print: {}. Print tries again.", e.lines().next().unwrap_or("internal slicer error")), None),
         _ if p.can_send() && p.printer_busy() => (format!("{printer} is busy. Queue the sliced plate? It waits in Monitor and starts only when you press Start there."), None),
+        _ if p.can_send() && p.printer.as_ref().is_some_and(|s| s.virtual_printer) => (format!("Start a Virtual print of the sliced plate on {printer}?"), None),
         _ if p.can_send() => (format!("Print the sliced plate on {printer}? It uploads to the printer's USB drive and starts at once."), None),
         _ => (format!("Preparing the print for {printer}: the slice is about to start…"), None),
     }
@@ -637,6 +643,8 @@ impl Widget for FabSettingsPanel {
 pub struct FabPrinterPanel {
     #[rust]
     control_destination: Option<ControlDestination>,
+    #[rust]
+    mode_printer: Option<String>,
     #[deref]
     view: View,
     /// The press of Print last brought into view.
@@ -661,10 +669,24 @@ fn twin_id(preset: &str) -> LiveId { LiveId::from_str(&format!("twin:{preset}"))
 
 impl FabPrinterPanel {
     /// Set the link label and layout controls from the last pick or layout edit.
-    fn sync_links(&self, cx: &mut Cx, p: &PrintState) {
+    fn sync_links(&mut self, cx: &mut Cx, p: &PrintState) {
         let links = &p.links;
         let label = if links.title.is_empty() { p.printer.as_ref().map(|p| p.name.as_str()) } else { Some(links.title.as_str()) };
         self.view.label(cx, ids!(body.link.picker.label)).set_text(cx, label.unwrap_or("No printer"));
+        self.mode_printer = match &links.picked {
+            PrinterChoice::Real(config) if p.resin.is_none() && (p.printer.is_some() || links.disconnected) => Some(config.clone()),
+            _ => None,
+        };
+        let modes = self.view.view(cx, ids!(body.link.modes));
+        modes.set_visible(cx, self.mode_printer.is_some());
+        let disconnected = p.printer.as_ref().map_or(links.disconnected, |s| s.virtual_printer);
+        for (id, active) in [(ids!(connected), !disconnected), (ids!(disconnected), disconnected)] {
+            let button = modes.radio_button(cx, id);
+            if button.active(cx) != active { button.set_active(cx, active, Animate::No); }
+        }
+        let note = self.view.label(cx, ids!(body.link_note));
+        note.set_visible(cx, !links.note.is_empty());
+        note.set_text(cx, &links.note);
         let card = self.view.view(cx, ids!(body.virtual_card));
         card.set_visible(cx, links.layout.is_some() && p.resin.is_none());
         let Some(layout) = links.layout else { return };
@@ -678,13 +700,17 @@ impl FabPrinterPanel {
         card.button(cx, ids!(trays_row.minus)).set_enabled(cx, layout.trays > 0);
         card.widget(cx, ids!(tpu_row)).set_visible(cx, nozzles);
         card.check_box(cx, ids!(tpu_row.tpu)).set_active(cx, layout.tpu, Animate::No);
-        card.label(cx, ids!(note)).set_visible(cx, !links.note.is_empty());
-        card.label(cx, ids!(note)).set_text(cx, &links.note);
     }
 
     /// Open a picker or turn a control press into one complete layout change.
     fn link_actions(&self, cx: &mut Cx, actions: &Actions, p: &PrintState) {
         let links = &p.links;
+        if let Some(config) = &self.mode_printer {
+            let modes = self.view.view(cx, ids!(body.link.modes));
+            if let Some(i) = modes.radio_button_set(cx, ids_array!(connected, disconnected)).selected(cx, actions) {
+                cx.action(PrintAction::PrinterMode(config.clone(), i == 1));
+            }
+        }
         for action in ui_actions(actions) {
             let FabUiAction::DropdownClicked { tag, anchor } = action else { continue };
             let items = if *tag == live_id!(printer_link) {
@@ -737,13 +763,13 @@ impl FabPrinterPanel {
 
     fn sync(&mut self, cx: &mut Cx, state: &AppState) {
         let p = &state.print;
+        self.sync_links(cx, p);
         let v = &self.view;
         // Every press of Print shows the top of the panel: the confirm card, or "No printer linked".
         if self.asked != p.confirm_asked {
             self.asked = p.confirm_asked;
             v.widget(cx, ids!(body)).set_scroll_pos(cx, dvec2(0.0, 0.0));
         }
-        self.sync_links(cx, p);
         self.control_destination = if p.resin.is_some() { None } else { ControlDestination::filament(p) };
         if let Some(r) = &p.resin {
             self.sync_resin(cx, state, r);
@@ -768,7 +794,8 @@ impl FabPrinterPanel {
         let card = v.view(cx, ids!(body.card));
         card.label(cx, ids!(head.names.name)).set_text(cx, &printer.name);
         let suffix = printer.serial_suffix.as_ref().map(|s| format!(" · …{s}")).unwrap_or_default();
-        card.label(cx, ids!(head.names.model)).set_text(cx, &format!("{}{suffix}", printer.model));
+        let mode = if printer.virtual_printer { " · Virtual" } else { "" };
+        card.label(cx, ids!(head.names.model)).set_text(cx, &format!("{}{suffix}{mode}", printer.model));
         let (pill_state, pill_text) = printer_status(printer);
         let pill = card.view(cx, ids!(head.pill));
         if let Some(mut pill) = pill.borrow_mut() {
@@ -823,6 +850,7 @@ impl FabPrinterPanel {
             crate::ui::widgets::set_progress(cx, &bar, f as f32);
         }
         let check = match &p.print_check {
+            Some(Ok(what)) if p.can_send() && printer.virtual_printer => format!("Safety check {what}."),
             Some(Ok(what)) if p.can_send() => format!("Safety check {what}. The printer homes and levels the bed itself first."),
             _ => String::new(),
         };

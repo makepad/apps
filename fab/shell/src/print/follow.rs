@@ -251,6 +251,18 @@ impl PrintState {
         };
     }
 
+    pub fn unwatched_while_virtual(&self, job: &CommittedJob) -> bool {
+        job.state == JobState::Sent && !job.meta.virtual_printer && job.meta.for_printer(&self.links.picked)
+            && (job.meta.printer.is_some() || self.follow.sole_real.as_ref() == Some(&self.links.picked))
+            && self.printer.as_ref().is_some_and(|s| s.virtual_printer)
+    }
+
+    /// Legacy queued jobs can start only on the sole configured real printer.
+    pub fn job_destination_matches(&self, meta: &jobs::JobMeta, report: &fab_printer_link::Snapshot) -> bool {
+        meta.for_report(&self.links.picked, report)
+            && (meta.printer.is_some() || self.follow.sole_real.as_ref() == Some(&self.links.picked))
+    }
+
     /// The printer has a job, or one is on its way to it: a new one waits in the queue.
     pub fn printer_busy(&self) -> bool {
         self.printer.as_ref().is_some_and(|p| p.state.busy() || p.job.as_ref().is_some_and(|j| j.stage.active()))
@@ -432,11 +444,19 @@ fn match_line(prev: Option<&PrinterJob>, f: &Follow) -> Option<String> {
 }
 
 /// A replacement link has its own send counter and tracker, even when returning to the same printer.
-pub fn unlink_printer(state: &mut PrintState, now: f64) {
-    for job in &mut state.follow.jobs {
-        if job.meta.for_printer(&state.links.picked) {
+pub fn unlink_printer(state: &mut PrintState, stopped: Option<&str>, now: f64) {
+    if let Some(report) = &state.printer {
+        for i in 0..state.follow.jobs.len() {
+            let job = &mut state.follow.jobs[i];
+            if !job.meta.for_report(&state.links.picked, report) { continue; }
             job.link_send = 0;
-            if job.state == JobState::Sent { job.restored = true; }
+            if job.state == JobState::Sent {
+                job.restored = true;
+                if let Some(why) = stopped.filter(|_| job.meta.virtual_printer) {
+                    job.stopped_reason = Some(why.into());
+                    end_job(&mut state.follow, i, JobState::Stopped, now);
+                }
+            }
         }
     }
     if state.printer.take().is_some() {
@@ -670,6 +690,19 @@ pub(crate) mod tests {
             assert!(state.follow.shown().is_none(), "a twin's {gcode} cannot show the real job");
         }
         assert!(match_line(None, &state.follow).unwrap().ends_with("saved under that name: []"), "the twin's diagnostics exclude the real job");
+        assert!(state.unwatched_while_virtual(&state.follow.jobs[0]));
+        let mut twin = state.follow.jobs[0].clone();
+        let meta = Arc::make_mut(&mut twin.meta);
+        meta.id = "twin".into();
+        meta.virtual_printer = true;
+        state.follow.jobs.push(twin);
+        unlink_printer(&mut state, Some("Switched back to Connected."), 2.0);
+        let twin = &state.follow.jobs[1];
+        assert_eq!(twin.state, JobState::Stopped);
+        let saved = twin.saved(3.0, 10.0);
+        assert_eq!(saved.stopped_reason.as_deref(), Some("Switched back to Connected."));
+        assert!(state.follow.unsaved.iter().any(|id| id == "twin"));
+        assert_eq!(state.follow.jobs[0].state, JobState::Sent);
         for gcode in ["IDLE", "FINISH", "RUNNING"] {
             report(&mut state, false, Some("0002"), gcode);
             assert_eq!(state.follow.jobs[0].state, JobState::Sent, "a replacement machine's {gcode} leaves the original job running");

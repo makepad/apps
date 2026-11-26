@@ -44,7 +44,7 @@ kit (`libs/explore_kit`) and the studio registry (`libs/studio_api`).
 
 ## Story's engine
 
-The engine Story shares with Stage and Makepad Work:
+The engine Story shares with Stage:
 
 - **Motion** (`engine/motion`): motion graphics as Splash documents drawn on the GPU (kinetic type,
   shapes and SVG draw-ons, shader backgrounds, charts, UI mockups, voice- and beat-synced animation),

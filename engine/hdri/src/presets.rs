@@ -1038,11 +1038,9 @@ fn bridge() -> HdriParams {
 
 /// The Bridge after dark (2026-11-07): the same underpass under a moonlit night, the sun 25
 /// degrees under the west-northwest horizon and a bright moon low in the east-southeast, the
-/// road bending to the right 40 m past the north mouth (a 120 m radius), and street lamps along
-/// it outside the bridge, one every 30 m on both sides, 9 m up: they light the road and the
-/// verge and show as lamps on poles. The bridge's own rows under the deck are turned up to the
-/// tunnel's level (5.5 EV, dim against the day in the Bridge): at night they are the underpass's
-/// only light, and they light the road under the deck as the street lamps light it outside.
+/// road bending to the right 40 m ahead of the viewer, past the north mouth (a 120 m radius).
+/// The bridge's own rows under the deck are turned up to the tunnel's level (5.5 EV, dim against
+/// the day in the Bridge). At night they are the underpass's only light and light the road under the deck.
 fn bridge_at_night() -> HdriParams {
     let mut p = bridge();
     for light in &mut p.lights {
@@ -1064,10 +1062,6 @@ fn bridge_at_night() -> HdriParams {
         ground.curve = Some("right".to_string());
         ground.curve_radius_m = Some(120.0);
         ground.curve_start_m = Some(40.0);
-        ground.lamps = Some(10);
-        ground.lamp_spacing_m = Some(30.0);
-        ground.lamp_side = Some("both".to_string());
-        ground.lamp_height_m = Some(9.0);
     }
     p
 }

@@ -139,12 +139,12 @@ fn ink_columns(path: &std::path::Path, width: usize) -> [usize; 2] {
 }
 
 /// An external font (Stage's Resources panel) draws in its own face in a
-/// Text, a Draw2D `c.text` and a KineticText once its files are on the
-/// machine; when they are not, the text draws in the default face, exactly
-/// as the document naming Inter, and the run says so once. The installed
-/// face here is
-/// Anton (bundled, condensed) placed where Archivo's variable files go
-/// under `MAKEPAD_FONTS_DIR`: a face whose advances are nothing like Inter's.
+/// Text and a Draw2D `c.text` once its files are on the machine (a
+/// KineticText's is the kinetic text pack's own pixel test); when they are
+/// not, the text draws in the default face, exactly as the document naming
+/// Inter, and the run says so once. The installed face here is Anton
+/// (bundled, condensed) placed where Archivo's variable files go under
+/// `MAKEPAD_FONTS_DIR`: a face whose advances are nothing like Inter's.
 #[test]
 fn an_external_font_draws_in_its_own_face_once_installed() {
     let out = dir("external_font");
@@ -156,10 +156,9 @@ fn an_external_font_draws_in_its_own_face_once_installed() {
     }
     let missing = out.join("missing");
     std::fs::create_dir_all(&missing).unwrap();
-    let docs: [(&str, fn(&str) -> String); 3] = [
+    let docs: [(&str, fn(&str) -> String); 2] = [
         ("text", |font: &str| format!("use mod.motion.*; Motion{{size: vec2(640, 320) duration: 1.0 background: #000000 layers: [Text{{text: \"MOVE\" font: Font{{family: \"{font}\"}} size: 120 color: #ffffff at: vec2(40, 100)}}]}}")),
         ("draw2d", |font: &str| format!("use mod.motion.*; Motion{{size: vec2(640, 320) duration: 1.0 background: #000000 layers: [Draw2D{{draw: fn(c, t, edit) {{ c.text(\"MOVE\", 40, 160, {{px: 160 font: Font{{family: \"{font}\"}} color: #ffffff}}) }}}}]}}")),
-        ("kinetic", |font: &str| format!("use mod.motion.*; Motion{{size: vec2(640, 360) duration: 4.0 background: #000000 layers: [KineticText{{preset: \"321_typewriter\" text: \"MOVE TYPE\" font: Font{{family: \"{font}\"}}}}]}}")),
     ];
     for (name, doc) in docs {
         let frame = |font: &str, fonts: &std::path::Path, tag: &str| {
@@ -183,11 +182,9 @@ fn an_external_font_draws_in_its_own_face_once_installed() {
         assert_eq!(hashes(&drawn), inter, "{name}: not installed, the text draws in the default face");
         let said = "font Archivo is not installed: drawn with the default face; install it in Resources for the intended look";
         assert_eq!(drawn.matches(said).count(), 1, "{name}: said once: {drawn}");
-        if name != "kinetic" {
-            // Anton is condensed: the same word is far narrower than Inter's.
-            let (a, b) = (ink_columns(&own_png, 320), ink_columns(&inter_png, 320));
-            assert!((a[1] - a[0]) * 10 < (b[1] - b[0]) * 8, "{name}: the installed face's own advances: {a:?} vs Inter {b:?}");
-        }
+        // Anton is condensed: the same word is far narrower than Inter's.
+        let (a, b) = (ink_columns(&own_png, 320), ink_columns(&inter_png, 320));
+        assert!((a[1] - a[0]) * 10 < (b[1] - b[0]) * 8, "{name}: the installed face's own advances: {a:?} vs Inter {b:?}");
     }
 }
 

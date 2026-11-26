@@ -1477,6 +1477,11 @@ pub struct SharedRenderer {
     /// The last frame's cascades were drawn (or it needs none).
     shadows_warm: bool,
     csm_frames: u32,
+    /// Recordings of this frame (since [`Self::new_frame`]) whose cascades
+    /// were whole, and whether its last recording drew the scene's world
+    /// before its own draw (a mirror, the frame behind glass).
+    frame_cascades: u32,
+    aux_world: bool,
     /// Whether the sub-frames of the frame in progress saw the environment
     /// alike (see [`SubframeEnvironment`]).
     sub_env: SubframeEnvironment,
@@ -1557,6 +1562,8 @@ impl SharedRenderer {
             shadow_mode: None,
             shadows_warm: false,
             csm_frames: 0,
+            frame_cascades: 0,
+            aux_world: false,
             sub_env: SubframeEnvironment::default(),
             ao_frame: None,
             ao_count: 0,
@@ -1947,6 +1954,24 @@ impl SharedRenderer {
             self.renderer.environment_preparations(),
             self.sub_env.unsettled,
         );
+        // What else a whole paint waits for, and what records the frame again (`reattach`).
+        out.push_str(&format!(
+            ", building {}, sub-frame tail {}, shadows warm {} ({} cascade frames), ao warm {} ({} recordings), environment needs a draw {}, \
+             recorded without aux {} (ready {}), items {} (ready {}), lines {} (ready {})",
+            self.pending.is_some(),
+            self.sub_tail.is_some(),
+            self.shadows_warm,
+            self.csm_frames,
+            self.ao_warm(),
+            self.ao_count,
+            self.renderer.environment_needs_draw(),
+            self.recorded_without[0],
+            self.aux_ready(cx),
+            self.recorded_without[1],
+            self.renderer.items_ready(cx),
+            self.recorded_without[2],
+            self.lines.as_ref().is_none_or(|l| l.ready(cx, true)),
+        ));
         for (i, id) in passes.iter().enumerate() {
             let p = &cx.passes[*id];
             out.push_str(&format!("; pass {i} dirty {} painted {}", p.paint_dirty, p.painted_serial));
@@ -2056,6 +2081,7 @@ impl SharedRenderer {
     /// without it from its first, whatever was recorded before (a frame
     /// must not depend on what the renderer drew earlier).
     pub fn new_frame(&mut self) {
+        self.frame_cascades = 0;
         self.ao_frame = None;
         self.ao_count = 0;
         self.ao_frame_index = None;
@@ -2463,6 +2489,7 @@ impl SharedRenderer {
                 self.renderer.set_custom_material_texture(&makepad_render::splash_material_name(glass_program_id(&f.meshes[i].material)), Some(behind.clone()));
             }
         }
+        self.aux_world = self.refl_live || !glass_items.is_empty();
         let (scene_pass, root_list, scene_list, line_list) = self.scene_pass.as_mut().unwrap();
         scene_pass.set_color_texture(cx.cx, &color, DrawPassClearColor::ClearWith(vec4(clear[0], clear[1], clear[2], clear[3])));
         scene_pass.set_depth_texture(cx.cx, &depth, DrawPassClearDepth::ClearWith(1.0));
@@ -2503,10 +2530,19 @@ impl SharedRenderer {
             let st = self.renderer.draw_scene_full(cx3d, scene_list, &mut draws, &world, state, None, Some(&mut d.models));
             self.stats.instances = (st.static_instances + st.dyn_instances) as usize;
             // The cascades a frame renders are the ones its receivers read
-            // from the second recording on: whole once two in a row drew.
+            // from the second recording on: whole once two in a row drew. A
+            // recording counts whenever its cascades are whole: drawn with
+            // no caster in view (a title before its letters rise) or kept
+            // from the last drawing (a still frame recorded again), not only
+            // when they drew a caster, or such a frame never warms.
             let casters = world.items.iter().any(|i| i.flags.contains(scene::ItemFlags::CAST_SHADOW));
-            self.csm_frames = if st.csm_draws > 0 { self.csm_frames + 1 } else { 0 };
-            self.shadows_warm = !(sun_shadow && casters) || self.csm_frames >= 3;
+            self.csm_frames = if st.csm_whole { self.csm_frames + 1 } else { 0 };
+            self.frame_cascades = if st.csm_whole { self.frame_cascades + 1 } else { 0 };
+            // A mirror or the frame behind glass draws the world before this
+            // draw, and its shadows are the cascades as the recording before
+            // left them: a new frame (a seek) is whole for it from its own
+            // second recording, not when the renderer has warmed.
+            self.shadows_warm = !(sun_shadow && casters) || (self.csm_frames >= 3 && (!self.aux_world || self.frame_cascades >= 2));
         }
         if let Some(lr) = self.lines.as_mut() {
             line_list.begin_always(cx);

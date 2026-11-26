@@ -2309,6 +2309,12 @@ pub(crate) mod gates {
         (arrived, go)
     }
 
+    /// Take `at` down if no thread reached it: its receiver then ends at once (a thread that
+    /// finished or panicked without coming there), instead of waiting for an arrival.
+    pub(crate) fn disarm(at: &'static str) {
+        ARMED.lock().unwrap().retain(|g| g.0 != at);
+    }
+
     /// This thread stops at the armed places (no other thread does).
     pub(crate) fn mark() {
         MARKED.with(|m| m.set(true));
@@ -3726,7 +3732,6 @@ mod tests {
     /// parks, rather than leaving it for a next event (none comes once a slice is done).
     #[test]
     fn a_take_while_the_owner_holds_what_it_applied_gets_it_out() {
-        const STUCK: std::time::Duration = std::time::Duration::from_secs(5);
         let owner = LiveOwner::new();
         let published = std::sync::atomic::AtomicUsize::new(0);
         // a part's layer is applied; a message for now publishes on its own (as the checks' do)
@@ -3746,11 +3751,20 @@ mod tests {
         let state = owner.inbox.lock().unwrap().state.take().expect("the state is parked");
         let (arrived, go) = gates::arm("owner holds");
         std::thread::scope(|scope| {
-            scope.spawn(|| {
+            // An owner that ends or panics without holding takes the gate down: the wait below
+            // fails at once. One that never gets there (a stalled build of its code) is the
+            // runner's hang cut, whose stacks show this named thread where it waits.
+            struct Disarm;
+            impl Drop for Disarm {
+                fn drop(&mut self) { gates::disarm("owner holds"); }
+            }
+            std::thread::Builder::new().name("live owner under test".into()).spawn_scoped(scope, || {
+                let _disarm = Disarm;
                 gates::mark();
                 owner.run(state, vec![Msg::Part(event_of((2, 11, 1, 0, 0, 0))), Msg::StartView], true, &work);
-            });
-            arrived.recv_timeout(STUCK).expect("the owner holds the layer it applied");
+            }).expect("the owner's thread");
+            // No deadline: the owner applies one layer first, whose code a loaded box may still be building.
+            arrived.recv().expect("the owner holds the layer it applied");
             assert!(!owner.took(), "the view takes the newest with nothing held yet: it asks for nothing");
             drop(go);
         });

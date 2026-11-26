@@ -123,6 +123,9 @@ struct Job {
     /// the id image took; then the last frame again (`after the pick: frame
     /// <t> <rgba hash>`), which the pick must have left as it was.
     pick: Vec<[f64; 2]>,
+    /// `--bounds`: each frame's items' boxes as an editor selects them
+    /// (`MotionDraw::item_bounds`): `bounds <t> <path> x0 y0 x1 y1`.
+    bounds: bool,
 }
 
 /// `--set line:col=value`: the bytes of the literal starting at that
@@ -154,7 +157,7 @@ fn live_set(text: &str, arg: &str) -> Result<(std::ops::Range<usize>, makepad_mo
 type GpuByPass = std::collections::HashMap<String, (f64, usize)>;
 
 fn usage() -> String {
-    "usage: makepad-motion check <doc.splash> | frames <doc.splash> --at t,t,... --out <dir> [--width px] [--stall seconds per frame, 120] [--param name=value]... \
+    "usage: makepad-motion check <doc.splash> | frames <doc.splash> --at t,t,... --out <dir> [--width px] [--stall seconds per frame, 120] [--bounds (each item's selection box)] [--param name=value]... \
      [--image id:rev=file]... [--svg id:rev=file]... [--model id:rev=file]... [--file id:rev=file]... [--module id:rev=file.splash]... [--audio synthetic [--voice \"text\"] [--wps 2.5] [--voice-start 0.5] [--bpm 120]] \
      | strip <doc.splash> --count n --out <file.png> [--width px] [same options] \
      | thumbnail <doc.splash> --out <file.png> [--width px] [--pick x,y]... [same options] \
@@ -600,6 +603,7 @@ fn parse(argv: &[String]) -> Result<Job, String> {
     }
     let stall = value("--stall").map_or(Ok(120.0), |s| s.parse::<f64>().map_err(|_| format!("--stall: `{s}`")))?.max(1.0);
     let realtime = argv.iter().any(|a| a == "--realtime");
+    let bounds = argv.iter().any(|a| a == "--bounds");
     let pick = rest.windows(2).filter(|w| w[0] == "--pick").map(|w| {
         let p = &w[1];
         p.split_once(',').and_then(|(x, y)| Some([x.trim().parse::<f64>().ok()?, y.trim().parse::<f64>().ok()?])).ok_or_else(|| format!("--pick {p}: expected x,y"))
@@ -617,7 +621,7 @@ fn parse(argv: &[String]) -> Result<Job, String> {
         None => 0,
     };
     let ambient = value("--ambient").map(|s| s.parse::<f64>().map_err(|_| format!("--ambient: `{s}` is not a number"))).transpose()?;
-    Ok(Job { path, doc, times, width, output, images: { let mut images = list("--image")?; images.extend(tree_images(&rest)?); images }, svgs, models: list("--model")?, files: list("--file")?, stall, realtime, warm, live, ambient, pick })
+    Ok(Job { path, doc, times, width, output, images: { let mut images = list("--image")?; images.extend(tree_images(&rest)?); images }, svgs, models: list("--model")?, files: list("--file")?, stall, realtime, warm, live, ambient, pick, bounds })
 }
 
 fn fnv1a(bytes: &[u8]) -> u64 {
@@ -1138,9 +1142,7 @@ impl Widget for MotionHost {
                 let ambient = job.ambient;
                 motion.set_frames(Some(std::sync::Arc::new(move |t| doc.eval_live(t, ambient.unwrap_or(t)))));
                 motion.draw(cx, &frame, self.pixels);
-                if std::env::var_os("MAKEPAD_MOTION_BOUNDS").is_some() {
-                    // Each item's box as an editor selects it (lane M5's
-                    // selection test): `bounds <t> <path> x0 y0 x1 y1`.
+                if job.bounds {
                     for (_, item) in frame.walk() {
                         if let Some(b) = motion.item_bounds(cx, item) {
                             self.report.push(format!("bounds {} {} {:.2} {:.2} {:.2} {:.2}", frame.t, item.path, b[0], b[1], b[2], b[3]));

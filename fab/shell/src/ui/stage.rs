@@ -2081,7 +2081,7 @@ impl Widget for FabStage {
             let compact = width < 320.0;
             let stacked = width < 220.0;
             let colours = state.view.colours;
-            let key = (colours, state.colour_notice_tools(), p.printer.is_some(), state.view.missing_spool_colours, slice, held, p.play.color, p.finish, width, strip);
+            let key = (colours, state.colour_notice_tools(), p.target_printer().is_some(), state.view.missing_spool_colours, slice, held, p.play.color, p.finish, width, strip);
             if self.draw_keys.colours != Some(key) {
                 self.draw_keys.colours = Some(key);
                 measure_colours = true;

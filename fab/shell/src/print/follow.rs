@@ -254,7 +254,7 @@ impl PrintState {
     pub fn unwatched_while_virtual(&self, job: &CommittedJob) -> bool {
         job.state == JobState::Sent && !job.meta.virtual_printer && job.meta.for_printer(&self.links.picked)
             && (job.meta.printer.is_some() || self.follow.sole_real.as_ref() == Some(&self.links.picked))
-            && self.printer.as_ref().is_some_and(|s| s.virtual_printer)
+            && self.shown_printer().is_some_and(|s| s.virtual_printer)
     }
 
     /// Legacy queued jobs can start only on the sole configured real printer.
@@ -265,7 +265,7 @@ impl PrintState {
 
     /// The printer has a job, or one is on its way to it: a new one waits in the queue.
     pub fn printer_busy(&self) -> bool {
-        self.printer.as_ref().is_some_and(|p| p.state.busy() || p.job.as_ref().is_some_and(|j| j.stage.active()))
+        self.target_printer().is_some_and(|p| p.state.busy() || p.job.as_ref().is_some_and(|j| j.stage.active()))
     }
 
     /// Monitor shows a job: the one the printer runs, or a committed one until its card is
@@ -305,7 +305,7 @@ pub fn view_text(p: &PrintState, pv: &PrintPreview) -> String {
     let sent = p.follow.shown();
     // A printer that numbers its heads names a job by the file it was uploaded as: once Fab
     // knows the job, it goes by Fab's name.
-    let numbered = p.printer.as_ref().is_some_and(|printer| printer.state.numbered_heads);
+    let numbered = p.shown_printer().is_some_and(|printer| printer.state.numbered_heads);
     let known = job.filter(|_| numbered).and_then(|j| j.id.as_deref()).and_then(|id| p.follow.job_of(id)).map(|c| c.meta.name.as_str());
     let name = known.or(job.and_then(|j| j.name.as_deref())).or(sent.map(|s| s.meta.name.as_str())).unwrap_or("");
     if p.following().is_some() {
@@ -349,7 +349,7 @@ pub fn view_text(p: &PrintState, pv: &PrintPreview) -> String {
 pub fn layer_line(state: &PrintState, new: &fab_printer_link::Snapshot, now: f64) -> Option<String> {
     let s = &new.state;
     let layer = s.layer.filter(|l| *l > 0 && s.busy())?;
-    if state.printer.as_ref().is_some_and(|old| old.state.layer == Some(layer)) {
+    if state.printer_of(&state.links.picked).is_some_and(|old| old.state.layer == Some(layer)) {
         return None;
     }
     let copy = job_of_report(&state.follow, &state.links.picked, new).map(|i| &state.follow.jobs[i]);
@@ -452,9 +452,10 @@ fn match_line(prev: Option<&PrinterJob>, f: &Follow) -> Option<String> {
 /// picked printer is reset, since clearing a send number, leaving a job's end to the printer's
 /// reports and stopping a twin's virtual print are right for any of them.
 pub fn unlink_printer(state: &mut PrintState, stopped: Option<&str>, now: f64) {
+    let previous = state.printers.remove(&state.links.picked);
     for i in 0..state.follow.jobs.len() {
         let job = &mut state.follow.jobs[i];
-        let ours = match &state.printer {
+        let ours = match &previous {
             Some(report) => job.meta.for_report(&state.links.picked, report),
             None => job.meta.for_printer(&state.links.picked),
         };
@@ -468,7 +469,7 @@ pub fn unlink_printer(state: &mut PrintState, stopped: Option<&str>, now: f64) {
             }
         }
     }
-    if state.printer.take().is_some() {
+    if previous.is_some() {
         state.follow.heard = None;
         printer_changed(state, now);
     }
@@ -478,22 +479,22 @@ pub fn unlink_printer(state: &mut PrintState, stopped: Option<&str>, now: f64) {
 /// the followed nozzle keeps moving (the caller asks for frames).
 pub fn printer_changed(state: &mut PrintState, now: f64) -> bool {
     let held = state.monitor_holds();
-    let reporting = state.printer.as_ref().map(|_| &state.links.picked);
+    let printer = state.printer_of(&state.links.picked).cloned();
+    let reporting = printer.as_ref().map(|_| &state.links.picked);
     if state.follow.reporting_printer.as_ref() != reporting {
         state.follow.reporting_printer = reporting.cloned();
     }
-    state.follow.reporting_snapshot.clone_from(&state.printer);
+    state.follow.reporting_snapshot.clone_from(&printer);
     let prev = state.follow.job.take();
-    if let Some(report) = state.printer.as_ref().map(|p| Arc::as_ptr(&p.state) as usize) {
+    if let Some(report) = printer.as_ref().map(|p| Arc::as_ptr(&p.state) as usize) {
         if state.follow.heard.is_none_or(|(last, _)| last != report) {
             state.follow.heard = Some((report, now));
         }
     }
-    if state.printer.as_ref().is_some_and(|p| p.state.busy()) {
+    if state.shown_printer().is_some_and(|p| p.state.busy()) {
         state.follow.closed = false;
     }
     // How Fab's job went, frozen for its card and its view.
-    let printer = state.printer.clone();
     let matched = printer.as_ref().filter(|p| p.state.busy() || matches!(p.state.gcode_state.as_deref(), Some("FINISH" | "FAILED")))
         .and_then(|p| job_of_report(&state.follow, &state.links.picked, p));
     let terminal = printer.as_ref().and_then(|p| end_jobs(state, p, matched, now)).map(|i| &state.follow.jobs[i].meta.id);
@@ -676,7 +677,7 @@ pub(crate) mod tests {
     fn report(state: &mut PrintState, reports: &mut Reports, json: &str, now: f64) -> bool {
         let s = reports.apply(json.as_bytes()).unwrap().unwrap();
         state.links.picked = PrinterChoice::Real("Sim".into());
-        state.printer = Some(Arc::new(Snapshot { name: "Sim".into(), status: ConnectionStatus::Connected, state: Arc::new(s), ..Default::default() }));
+        state.printers.set(&state.links.picked, Arc::new(Snapshot { name: "Sim".into(), status: ConnectionStatus::Connected, state: Arc::new(s), ..Default::default() }));
         printer_changed(state, now)
     }
 
@@ -690,7 +691,7 @@ pub(crate) mod tests {
             let status = fab_printer_link::model::PrinterState {
                 gcode_state: Some(gcode.into()), job_name: Some("cube".into()), total_layers: Some(4), ..Default::default()
             };
-            state.printer = Some(Arc::new(Snapshot { virtual_printer, serial_suffix: serial.map(str::to_string), state: Arc::new(status), ..Default::default() }));
+            state.printers.set(&state.links.picked, Arc::new(Snapshot { virtual_printer, serial_suffix: serial.map(str::to_string), state: Arc::new(status), ..Default::default() }));
             printer_changed(state, 1.0);
         };
         for gcode in ["IDLE", "FINISH", "RUNNING"] {
@@ -732,7 +733,7 @@ pub(crate) mod tests {
             let meta = jobs::JobMeta { id: id.into(), name: "cube".into(), printer: printer.clone(), virtual_printer, layers: 4, ..Default::default() };
             state.follow.jobs.push(CommittedJob { meta: Arc::new(meta), state: JobState::Sent, link_send, ..Default::default() });
         }
-        assert!(state.printer.is_none());
+        assert!(state.target_printer().is_none());
         unlink_printer(&mut state, Some("Switched back to Connected."), 4.0);
         let twin = state.follow.job_of("unheard-twin").unwrap();
         assert_eq!((&twin.state, twin.link_send, twin.stopped_reason.as_deref()), (&JobState::Stopped, 0, Some("Switched back to Connected.")), "an unheard twin's print stops when it is unlinked");
@@ -759,7 +760,7 @@ pub(crate) mod tests {
         assert_eq!(layer_line(&s, &snapshot, 143.0), None);
         // A job Fab has no copy of: the printer's numbers alone.
         s.follow.jobs.clear();
-        s.printer = None;
+        s.printers.clear();
         s.follow.job = None;
         let snapshot = next(&mut r, r#"{"print":{"msg":1,"layer_num":4}}"#);
         assert_eq!(layer_line(&s, &snapshot, 150.0).as_deref(), Some("layer 4 / 4: no Start print here, no slice, printer 61 %, 12 min left"));
@@ -793,7 +794,7 @@ pub(crate) mod tests {
                 print_seconds: clock.map(|c| c.0), print_rate: clock.map(|c| c.1), ..Default::default()
             };
             s.links.picked = PrinterChoice::Real("Sim".into());
-            s.printer = Some(Arc::new(Snapshot { name: "Sim".into(), status: ConnectionStatus::Connected, state: Arc::new(status), ..Default::default() }));
+            s.printers.set(&s.links.picked, Arc::new(Snapshot { name: "Sim".into(), status: ConnectionStatus::Connected, state: Arc::new(status), ..Default::default() }));
             printer_changed(s, now)
         };
         // Layer 2 of the slice runs from 20 s to 30 s.

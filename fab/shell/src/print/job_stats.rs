@@ -299,7 +299,7 @@ impl Widget for FabColourRows {
             if self.job {
                 p.job_stats().map_or_else(Vec::new, |(pv, stats)| filament_rows(state.view.colours, p, pv, stats))
             } else {
-                p.printer.as_ref().map_or_else(Vec::new, |printer| head_rows(printer))
+                p.shown_printer().map_or_else(Vec::new, |printer| head_rows(printer))
             }
         });
         let rect = cx.walk_turtle(Walk { height: Size::Fixed(rows.len() as f64 * ROW_H), ..walk });

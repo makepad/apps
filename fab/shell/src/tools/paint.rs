@@ -75,7 +75,7 @@ fn preview_colour(state: &AppState, target: PaintTarget, name: Option<&str>, mod
     let row = name.and_then(|n| state.print.colors.row(n));
     match state.view.colours {
         fab_plate::ColourMode::Model => row.map_or(model, |r| r.design),
-        fab_plate::ColourMode::Material => state.print.printer.as_ref().and_then(|_| row?.spool())
+        fab_plate::ColourMode::Material => state.print.target_printer().and_then(|_| row?.spool())
             .map_or(fab_plate::UNMAPPED_RGB, |[r, g, b, _]| [r, g, b]),
     }
 }
@@ -439,7 +439,8 @@ mod tests {
         assert_eq!(selected(&state), model);
         state.view.colours = fab_plate::ColourMode::Material;
         assert_eq!(selected(&state), fab_plate::UNMAPPED_RGB, "a saved loadout is offline");
-        state.print.printer = Some(Default::default());
+        state.print.links.picked = crate::print::PrinterChoice::Real("Printer".into());
+        state.print.printers.set(&state.print.links.picked, Default::default());
         assert_eq!(selected(&state), spool);
         state.print.colors.rows[0].tray.as_mut().unwrap().colour = None;
         assert_eq!(selected(&state), fab_plate::UNMAPPED_RGB, "mapped tray without ink");

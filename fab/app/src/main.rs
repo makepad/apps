@@ -959,7 +959,7 @@ impl App {
         let old_colours = self.state.view.colours;
         let core_changed = self.state.apply_core(action);
         if self.state.view.colours != old_colours {
-            if let Some(host) = &mut self.host { host.colour_mode(self.state.view.colours, self.state.print.printer.is_some()); }
+            if let Some(host) = &mut self.host { host.colour_mode(self.state.view.colours, self.state.print.target_printer().is_some()); }
             for widget in self.ui.widgets(cx, &[ids!(viewport)]).iter() {
                 if let Some(mut view) = widget.borrow_mut::<fab::viewport::FabViewport>() {
                     view.set_print_colours(cx, self.state.view.colours);
@@ -3657,7 +3657,7 @@ impl App {
         let before = self.state.print.settings.materials.clone();
         let before_mapping = self.printing.mapping.clone();
         let mapped = self.printing.refresh_printer(&mut self.state.print, self.plate.as_ref());
-        let linked = self.state.print.printer.is_some();
+        let linked = self.state.print.target_printer().is_some();
         if self.colour_printer_linked != linked {
             self.colour_printer_linked = linked;
             if let Some(host) = &mut self.host { host.colour_mode(self.state.view.colours, linked); }
@@ -3690,7 +3690,7 @@ impl App {
         }
         // Connection progress is not a printer status. Wait for its first actual report,
         // regardless of whether the jobs or the report arrived first.
-        if !self.state.print.printer.as_ref().is_some_and(|p| p.state.gcode_state.is_some()) {
+        if !self.state.print.shown_printer().is_some_and(|p| p.state.gcode_state.is_some()) {
             return;
         }
         self.startup_monitor_done = true;
@@ -5804,7 +5804,7 @@ impl MatchEvent for App {
                     }
                     HostAction::Colours(shown) => {
                         let (ev, scene) = &**shown;
-                        if ev.colour_mode == self.state.view.colours && ev.printer_linked == self.state.print.printer.is_some() && self.plate.as_ref().is_some_and(|p| p.content == ev.content) {
+                        if ev.colour_mode == self.state.view.colours && ev.printer_linked == self.state.print.target_printer().is_some() && self.plate.as_ref().is_some_and(|p| p.content == ev.content) {
                             let started = std::time::Instant::now();
                             let parts = match &mut self.state.plate.whole {
                                 Some(whole) => Arc::make_mut(whole),
@@ -6408,7 +6408,7 @@ impl AppMain for App {
                 let test_lane = std::env::var_os("MAKEPAD_TEST_LANE").is_some();
                 let own_plates = std::env::var_os("FAB_PLATES").is_some_and(|v| v == "1");
                 let mut host = ModelHost::start(cx, (!driven && !test_lane) || own_plates);
-                host.colour_mode(self.state.view.colours, self.state.print.printer.is_some());
+                host.colour_mode(self.state.view.colours, self.state.print.target_printer().is_some());
                 self.host = Some(host);
                 // a plate still building keeps the remote's `settled` false
                 cx.register_async_load_probe("build", model_host::builds_in_flight);
@@ -7147,7 +7147,7 @@ impl App {
             // Opens the confirm row only: the user's Start print is the one way to start a print.
             self.calls.pending.insert(id, tool);
             let verdict = match &self.state.print.print_check {
-                _ if self.state.print.printer.is_none() => "No printer is linked.".to_string(),
+                _ if self.state.print.target_printer().is_none() => "No printer is linked.".to_string(),
                 _ if self.state.print.stale => "The slice is out of date: slice again first.".to_string(),
                 Some(Ok(what)) => format!("The Print editor's confirm row is open; the safety check {what}. The user must press Start print."),
                 Some(Err(why)) => format!("Refused: {why}"),
@@ -7263,7 +7263,7 @@ impl App {
         if tool == "printer" {
             self.calls.pending.insert(id, tool);
             let colours = print::colours_json(&self.state.print.colors);
-            let text = self.state.print.printer.as_ref().map(|p| p.inspect(colours.clone()).to_json())
+            let text = self.state.print.target_printer().map(|p| p.inspect(colours.clone()).to_json())
                 .unwrap_or_else(|| makepad_strict_json::obj(vec![("status", makepad_strict_json::s("Not configured")), ("ams", makepad_strict_json::Value::Arr(Vec::new())), ("colours", colours)]).to_json());
             self.calls.finish(id, chat::Answer { ok: true, text, images: Vec::new() });
             return;

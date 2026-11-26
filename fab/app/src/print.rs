@@ -367,7 +367,7 @@ struct KeptSlice {
     last: Option<Arc<Sliced>>,
 }
 
-/// Only the held link publishes `state.printer`; replacing the link clears that snapshot.
+/// Only the held link publishes its snapshot; replacing the link clears that snapshot.
 pub(super) fn send_filament_control(
     state: &PrintState, dest: &ControlDestination, control: PrinterControl, send: impl FnOnce(fab_printer_link::Command),
 ) {
@@ -1544,7 +1544,7 @@ impl Printing {
     fn send_job(&self, state: &mut PrintState, epoch: u64, destination: &PrinterChoice, job: fab_printer_link::safety::ValidatedJob, meta: &JobMeta, options: fab_printer_link::PrintOptions) -> Result<(), String> {
         if epoch != self.epoch || &state.links.picked != destination { return Err(SWITCHED.into()); }
         let printer = self.printer.as_ref().ok_or("No printer is linked.")?;
-        let snapshot = state.printer.as_ref().ok_or("The printer has not reported yet.")?;
+        let snapshot = state.target_printer().ok_or("The printer has not reported yet.")?;
         if !state.job_destination_matches(meta, snapshot) { return Err(WRONG_DESTINATION.into()); }
         printer_can_start(snapshot, &options)?;
         trays_fit(snapshot, job.facts(), &meta.trays, &meta.used, &options)?;
@@ -1568,7 +1568,7 @@ impl Printing {
         if state.sending.is_some() { return Err("A job is being prepared for the printer.".into()); }
         let meta = state.follow.job_of(id).filter(|j| j.state == JobState::Queued).map(|j| j.meta.clone()).ok_or("This job isn't queued any more.")?;
         let options = fab_printer_link::PrintOptions { flow_calibration: meta.flow_calibration, timelapse: meta.timelapse, plate_clear: true };
-        let snapshot = state.printer.as_ref().ok_or("The printer has not reported yet.")?;
+        let snapshot = state.target_printer().ok_or("The printer has not reported yet.")?;
         if !state.job_destination_matches(&meta, snapshot) { return Err(WRONG_DESTINATION.into()); }
         printer_can_start(snapshot, &options)?;
         if !same_printer(&snapshot.model, &meta.printer_model) {
@@ -1706,7 +1706,7 @@ impl Printing {
                 let mut twin = template.printer.clone();
                 twin.configured_for = Some(config.into());
                 twin.name = twin_name(saved);
-                let layout = colours::layout(state.printer.as_ref().map(|p| (p.name.as_str(), &*p.state)), None, &self.offline(), &|_| None);
+                let layout = colours::layout(state.printer_of(&pick).map(|p| (p.name.as_str(), &*p.state)), None, &self.offline(), &|_| None);
                 if layout.live { seed_layout(&mut twin, &layout); }
                 else if let Some(text) = &self.loadout_text { seed_retained(&mut twin, text); }
                 Arc::make_mut(self.virtuals.as_mut().unwrap()).printers.push(twin);
@@ -1959,7 +1959,7 @@ impl Printing {
                         state.sending = Some(sliced.name.clone());
                         // Monitor shows this very slice from now on, and follows it.
                         let destination = state.links.picked.clone();
-                        let meta = Arc::new(job_meta(&sliced, &destination, state.printer.as_deref(), &state.print_options, state.accepted_errors()));
+                        let meta = Arc::new(job_meta(&sliced, &destination, state.target_printer().map(Arc::as_ref), &state.print_options, state.accepted_errors()));
                         if !meta.accepted.is_empty() {
                             log!("fab print: printed anyway: {}", jobs::accepted_line(&meta.accepted));
                         }
@@ -2139,7 +2139,7 @@ impl Printing {
         if let Some(why) = state.print_blocker() { return Err(why); }
         if self.printer.is_none() { return Err("No printer is linked.".into()); }
         if state.sending.is_some() { return Err("A job is being prepared for the printer.".into()); }
-        let snapshot = state.printer.as_ref().ok_or("The printer has not reported yet.")?;
+        let snapshot = state.target_printer().ok_or("The printer has not reported yet.")?;
         // A busy printer takes the job into the queue; what its start asks of the printer waits.
         let busy = state.printer_busy();
         if busy {
@@ -2257,12 +2257,12 @@ impl Printing {
     /// The caller maps the colours again (`refresh_printer`) on a new report.
     pub fn poll_printer(&mut self, state: &mut PrintState) -> bool {
         let Some(snapshot) = self.printer.as_mut().and_then(|p| p.poll()) else { return false };
-        log_printer_change(state.printer.as_deref(), &snapshot);
+        log_printer_change(state.printer_of(&state.links.picked).map(Arc::as_ref), &snapshot);
         if let Some(line) = fab::print::follow::layer_line(state, &snapshot, Cx::time_now()) {
             log!("fab printer: {line}");
         }
         state.camera.update_source(&state.links.picked, !self.held_virtual, Some(&snapshot));
-        state.printer = Some(snapshot);
+        state.printers.set(&state.links.picked, snapshot);
         self.tell_printer_heads(state);
         fab::print::follow::printer_changed(state, Cx::time_now());
         true
@@ -2271,7 +2271,7 @@ impl Printing {
     /// The linked printer is watched for as many heads as its printer profile has: the
     /// selected profile, when it is that printer's, else none.
     fn tell_printer_heads(&self, state: &PrintState) {
-        let (Some(link), Some(snapshot)) = (&self.printer, state.printer.as_deref()) else { return };
+        let (Some(link), Some(snapshot)) = (&self.printer, state.printer_of(&state.links.picked)) else { return };
         let heads = self.machine.as_ref().ok().and_then(|machine| profile_heads(&snapshot.model, &self.machine_model, machine));
         link.set_heads(&snapshot.model, heads.unwrap_or(0));
     }
@@ -2285,12 +2285,13 @@ impl Printing {
     pub fn refresh_printer(&mut self, state: &mut PrintState, evaluated: Option<&Arc<Evaluated>>) -> Option<Arc<Mapped>> {
         let installed = state.settings.use_installed.then_some(()).and(self.catalog.as_deref());
         let name_of = |idx: &str| installed.and_then(|c| preset_of_id(c, &state.settings.machine, idx));
-        let printer = state.printer.as_ref().map(|p| (p.name.as_str(), &*p.state));
+        let snapshot = state.target_printer();
+        let printer = snapshot.map(|p| (p.name.as_str(), &*p.state));
         let mut layout = colours::layout(printer, self.loadout.as_ref(), &self.offline(), &name_of);
         // A report with a toolhead the picked profile lacks is another printer's: not kept.
         let foreign = colours::drop_missing_heads(&mut layout);
-        if layout.live && !foreign && !state.printer.as_ref().is_some_and(|p| p.virtual_printer) && self.loadout.as_ref().is_none_or(|k| !colours::same_loadout(k, &layout)) {
-            self.keep_loadout(layout.clone(), state.printer.as_ref().map(|p| p.model.as_str()));
+        if layout.live && !foreign && !snapshot.is_some_and(|p| p.virtual_printer) && self.loadout.as_ref().is_none_or(|k| !colours::same_loadout(k, &layout)) {
+            self.keep_loadout(layout.clone(), snapshot.map(|p| p.model.as_str()));
         }
         let want = self.wanted_material(state);
         let Some(ev) = evaluated else {
@@ -3364,7 +3365,7 @@ fn unmapped_colour() -> [f32; 4] {
 /// Only a linked printer can report the spool colour shown by a preview.
 fn reported_tool_colours(state: &PrintState) -> Vec<[f32; 4]> {
     state.settings.materials.iter().map(|m| {
-        state.printer.as_ref().and_then(|_| state.colors.layout.tray(colours::Position { head: m.nozzle, tray: m.tray? }))
+        state.target_printer().and_then(|_| state.colors.layout.tray(colours::Position { head: m.nozzle, tray: m.tray? }))
             .and_then(|t| t.colour).unwrap_or_else(unmapped_colour)
     }).collect()
 }
@@ -5488,7 +5489,7 @@ mod tests {
         loaded.slots[0].material = Some("PETG".into());
         loaded.slots[0].colour = Some(0x136D8A);
         let report = fab_printer_link::virtual_link::report(&setup_of(&loaded, None).unwrap());
-        p.printer = Some(Arc::new(fab_printer_link::Snapshot { state: Arc::new(report), ..Default::default() }));
+        p.printers.set(&p.links.picked, Arc::new(fab_printer_link::Snapshot { state: Arc::new(report), ..Default::default() }));
         p.sending = Some("block".into());
         assert!(printing.switch_mode(&mut p, config, true).unwrap_err().contains("being prepared"));
         p.sending = None;
@@ -5625,12 +5626,12 @@ mod tests {
                 let modes = &mut Arc::make_mut(printing.virtuals.as_mut().unwrap()).disconnected;
                 if virtual_mode { modes.insert(SIMULATED_PRINTER.into()); } else { modes.clear(); }
                 assert!(printing.link_printer(p, &choice));
-                p.printer = Some(Arc::new(fab_printer_link::Snapshot { virtual_printer: virtual_mode, ..Default::default() }));
+                p.printers.set(&p.links.picked, Arc::new(fab_printer_link::Snapshot { virtual_printer: virtual_mode, ..Default::default() }));
             };
             link(&mut printing, &mut p, was_virtual);
             let epoch = printing.epoch;
             let options = p.print_options;
-            let meta = Arc::new(job_meta(&sliced, &choice, p.printer.as_deref(), &options, Vec::new()));
+            let meta = Arc::new(job_meta(&sliced, &choice, p.target_printer().map(Arc::as_ref), &options, Vec::new()));
             let id = meta.id.clone();
             p.follow.jobs.push(CommittedJob { meta: meta.clone(), ..Default::default() });
             p.sending = Some(meta.name.clone());
@@ -5676,7 +5677,7 @@ mod tests {
         let machine = printing.machine().unwrap().clone();
         let heads = colours::Offline::of(&machine).heads;
         let report = fab_printer_link::virtual_link::report(&setup_of(vp, None).unwrap());
-        state.printer = Some(Arc::new(fab_printer_link::Snapshot {
+        state.printers.set(&state.links.picked, Arc::new(fab_printer_link::Snapshot {
             name: vp.title.clone(), virtual_printer: true, state: Arc::new(report.clone()), ..Default::default()
         }));
         let layout = colours::layout(Some((&vp.title, &report)), None, &colours::Offline::of(&machine), &|_| None);
@@ -5716,7 +5717,7 @@ m.fill(m.box({size: [7mm 0.3mm 4mm] at: [0 0.22mm 0]}), Material{albedo: #f02020
         ev.plate.settings.extend([("filament_retraction_minimum_travel".into(), "0".into()),
             ("filament_z_hop_types".into(), "Normal Lift".into()), ("filament_z_hop".into(), "0.4".into())]);
         let package = |printing: &Printing, state: &PrintState, ev: &mut Evaluated, mode, expected: &[[f32; 4]], displayed: &[[f32; 4]]| {
-            ev.set_colour_view(mode, state.printer.is_some());
+            ev.set_colour_view(mode, state.target_printer().is_some());
             let source = SliceSource::Model(Arc::new(ev.clone()), Arc::from([]), None);
             let (job, input) = printing.job(state, source, "painted".into()).prepare();
             let identity = (input.plate_id, input.settings_id);
@@ -5728,7 +5729,7 @@ m.fill(m.box({size: [7mm 0.3mm 4mm] at: [0 0.22mm 0]}), Material{albedo: #f02020
             assert_eq!(job.colours, displayed, "the Material preview shows only reported ink");
             let res = makepad_fab_slice::live::slice_frames(&setup, &input.plate, input.frames.as_deref().unwrap(), &input.paint, None).unwrap();
             let sliced = finish_test_slice(job, setup, res, &input.plate);
-            let meta = job_meta(&sliced, &destination, state.printer.as_deref(), &state.print_options, Vec::new());
+            let meta = job_meta(&sliced, &destination, state.target_printer().map(Arc::as_ref), &state.print_options, Vec::new());
             assert!(meta.virtual_printer, "confirm captures the virtual destination");
             assert_eq!(meta.used.len(), 2, "both painted filaments printed");
             assert_eq!(meta.colours, expected, "held jobs retain the actual print colours");
@@ -5766,12 +5767,12 @@ m.fill(m.box({size: [7mm 0.3mm 4mm] at: [0 0.22mm 0]}), Material{albedo: #f02020
         for tray in no_ink.ams.iter_mut().flat_map(|unit| &mut unit.trays).chain(&mut no_ink.external) {
             tray.colour = None;
         }
-        Arc::make_mut(state.printer.as_mut().unwrap()).state = Arc::new(no_ink);
+        Arc::make_mut(state.target_printer_mut().unwrap()).state = Arc::new(no_ink);
         remap(&mut printing, &mut state, &mut ev);
         let red = [unmapped_colour(); 2];
         package(&printing, &state, &mut ev, ColourMode::Material, &fallback, &red);
 
-        state.printer = None;
+        state.printers.clear();
         printing.loadout = Some(layout);
         remap(&mut printing, &mut state, &mut ev);
         package(&printing, &state, &mut ev, ColourMode::Material, &tray_colours, &red);
@@ -7508,7 +7509,7 @@ pub(crate) mod slice_bench {
         p.follow.jobs.push(CommittedJob::restored(saved[0].0.clone(), saved[0].1.clone(), now, wall));
         let mut reports = fab_printer_link::model::Reports::default();
         let report = format!(r#"{{"print":{{"msg":0,"gcode_state":"RUNNING","stg_cur":0,"subtask_name":"{}","layer_num":2,"total_layer_num":{},"mc_remaining_time":10}}}}"#, meta.name, meta.layers);
-        p.printer = Some(Arc::new(fab_printer_link::Snapshot { status: fab_printer_link::ConnectionStatus::Connected, state: Arc::new(reports.apply(report.as_bytes()).unwrap().unwrap()), ..Default::default() }));
+        p.printers.set(&p.links.picked, Arc::new(fab_printer_link::Snapshot { status: fab_printer_link::ConnectionStatus::Connected, state: Arc::new(reports.apply(report.as_bytes()).unwrap().unwrap()), ..Default::default() }));
         printer_changed(&mut p, now);
         assert!(p.monitor_holds() && p.monitor_preview().is_none(), "its slice is on its way");
         assert_eq!(p.follow.job.as_ref().and_then(|j| j.id.as_deref()), Some(meta.id.as_str()));

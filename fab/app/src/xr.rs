@@ -1303,7 +1303,7 @@ impl FabXr {
             matches!(dest, ControlDestination::Filament { .. }) && dest.matches(p)));
         if let Some(p) = monitor {
             // a new snapshot of the printer is a new Arc
-            for v in [p.printer.as_ref().map_or(0, |s| Arc::as_ptr(s) as u64), confirm_stop as u64, p.follow.on as u64] {
+            for v in [p.shown_printer().map_or(0, |s| Arc::as_ptr(s) as u64), confirm_stop as u64, p.follow.on as u64] {
                 key = (key ^ v).wrapping_mul(0x100_0000_01b3);
             }
         }
@@ -2634,7 +2634,7 @@ struct MonitorControls {
 
 impl MonitorControls {
     fn shown(p: &PrintState) -> Option<Self> {
-        let report = &p.printer.as_ref()?.state;
+        let report = &p.shown_printer()?.state;
         let paused = report.gcode_state.as_deref() == Some("PAUSE");
         if !report.busy() { return None; }
         Some(Self { destination: ControlDestination::filament(p)?, paused })
@@ -2656,7 +2656,7 @@ impl MonitorControls {
 /// (Stop asks first), following the job. Sending a print stays on the desktop.
 fn monitor_rows(rows: &mut makepad_xr_ui::Rows, state: Option<&fab::AppState>, controls: Option<&MonitorControls>, confirm_stop: bool) {
     let Some(p) = state.map(|s| &s.print) else { return };
-    let Some(printer) = &p.printer else {
+    let Some(printer) = p.shown_printer() else {
         rows.row(Height::Fixed(40.0)).text("No printer linked", Tone::Meta, Width::FILL);
         return;
     };
@@ -3747,7 +3747,7 @@ mod tests {
 
         let mut p = PrintState::default();
         p.links.picked = PrinterChoice::Real("fixture".into());
-        p.printer = Some(Arc::new(Snapshot {
+        p.printers.set(&p.links.picked, Arc::new(Snapshot {
             status: ConnectionStatus::Connected,
             state: Arc::new(PrinterState { gcode_state: Some("RUNNING".into()), ..Default::default() }),
             ..Default::default()
@@ -3777,14 +3777,16 @@ mod tests {
         assert!(p.confirm_stop.is_none());
 
         for was_virtual in [false, true] {
-            Arc::make_mut(p.printer.as_mut().unwrap()).virtual_printer = was_virtual;
+            Arc::make_mut(p.target_printer_mut().unwrap()).virtual_printer = was_virtual;
             let shown = MonitorControls::shown(&p).unwrap();
-            Arc::make_mut(p.printer.as_mut().unwrap()).virtual_printer = !was_virtual;
+            Arc::make_mut(p.target_printer_mut().unwrap()).virtual_printer = !was_virtual;
             let (resin, filament) = dispatch(&mut p, shown.action(item::PRINTER_STOP_YES).unwrap());
             assert!(resin.is_empty() && filament.is_empty(), "got a stale Stop after switching from virtual={was_virtual}");
         }
         let shown = MonitorControls::shown(&p).unwrap();
+        let other_report = p.target_printer().unwrap().clone();
         p.links.picked = PrinterChoice::Real("other fixture".into());
+        p.printers.set(&p.links.picked, other_report);
         let (resin, filament) = dispatch(&mut p, shown.action(item::PRINTER_PAUSE).unwrap());
         assert!(resin.is_empty() && filament.is_empty(), "a different configured printer received XR Pause");
     }

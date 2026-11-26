@@ -4059,7 +4059,7 @@ impl AppState {
         // A held job uses the palettes at send time, including after a different printer links.
         if held { return None; }
         if self.view.colours == fab_plate::ColourMode::Material {
-            if self.print.printer.is_none() {
+            if self.print.target_printer().is_none() {
                 return Some("No printer linked: every colour shows red until one is (pick a virtual printer in the Printer panel)".into());
             }
             match self.view.missing_spool_colours {

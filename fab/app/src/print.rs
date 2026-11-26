@@ -5240,6 +5240,41 @@ mod tests {
                 assert_eq!(preview_of_package(&[], &meta).err().as_deref(), Some(reason));
             }
         }
+
+        // A single-nozzle printer of the default family, its machine profile as BambuStudio
+        // installs a P1S, X1C, A1 or H2S: no per-nozzle areas, heights 0. The gate's printer
+        // reaches the whole bed, and the safety check takes its machine.
+        let mut one = Machine::dual_nozzle_350();
+        one.nozzles.truncate(1);
+        one.nozzles[0].reach = one.bed;
+        one.slots.retain(|s| s.nozzle == 0);
+        let single = defaults_setup(&defaults_settings(), &one, 1);
+        let mut printer = single.machine.clone();
+        printer.values.set_str("printer_model", "Bambu Lab P1S");
+        printer.values.set_vec("extruder_printable_area", Vec::new());
+        printer.values.set_vec("extruder_printable_height", vec!["0".into()]);
+        printer.values.set_vec("extruder_offset", vec!["0x0".into()]);
+        // An installed PLA, as the gate reads one: its type, range and print temperatures.
+        let mut pla = single.filaments[0].clone();
+        for (key, value) in [("filament_type", "PLA"), ("nozzle_temperature_range_low", "190"), ("nozzle_temperature_range_high", "240"), ("nozzle_temperature_initial_layer", "220"), ("nozzle_temperature", "220")] {
+            pla.values.set_vec(key, vec![value.into()]);
+        }
+        let presets = [printer, single.process.clone(), pla.clone()].into_iter().map(|p| RawPreset {
+            name: p.name, kind: p.kind, values: p.values, from: "system".into(), ..Default::default()
+        }).collect();
+        let cat = Catalog { twins: HashMap::new(), layout_revision: 0, virtual_calibration: HashMap::new(), store: Arc::new(ProfileStore::open(&[], &[]).with_builtin(presets)), selection: None, entries: Vec::new(), installed: true };
+        let gate = gate_profile_of(&cat, &single.machine.name, std::slice::from_ref(&pla)).expect("the single-nozzle printer's gate profile");
+        assert_eq!(gate.extruder_areas, vec![gate.printable_area.clone()], "a single nozzle without an area of its own reaches the whole bed");
+        settings.materials = vec![JobMaterial { preset: single.filaments[0].name.clone(), color: [0.9, 0.9, 0.9, 1.0], nozzle: 0, tray: None, dedicated: false }];
+        let setup = resolve_setup(&settings, Some(&cat), &plate, &one).expect("the single-nozzle printer's job");
+        let sliced = makepad_fab_slice::plate::slice_plate_painted_with(&setup, &plate, &[], &|_, _| {}).expect("the single-nozzle printer slices");
+        // The check takes its machine: no refusal of its areas, nozzles or build volume. (The
+        // fixture starts with Fab's own default sequence, not a printer's, so the check still
+        // refuses its moves; an installed profile carries the printer's own sequence.)
+        if let Err(refusal) = fab_printer_link::safety::check_gcode(&sliced.gcode, &gate_profile(&cat, &setup).unwrap()) {
+            let machine: Vec<_> = refusal.0.iter().filter(|v| matches!(v.rule, "machine" | "build volume" | "nozzle offset" | "nozzle diameter" | "nozzle map" | "filament")).collect();
+            assert!(machine.is_empty(), "the safety check refuses a single-nozzle printer's machine: {machine:?}");
+        }
     }
 
     #[test]

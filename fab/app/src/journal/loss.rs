@@ -18,6 +18,7 @@ pub(super) struct Note {
     id: String,
     plate: Option<String>,
     time: u64,
+    journal: Option<Incarnation>,
     range: Range,
 }
 
@@ -38,7 +39,8 @@ impl Note {
             static SERIAL: AtomicU64 = AtomicU64::new(0);
             let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
             let id = format!("{:x}-{:x}-{:x}", now.as_nanos(), std::process::id(), SERIAL.fetch_add(1, Ordering::Relaxed));
-            notes.push(Self { id, plate: plate.clone(), time: now.as_millis() as u64, range });
+            let journal = base.and(orders.incarnation);
+            notes.push(Self { id, plate: plate.clone(), time: now.as_millis() as u64, journal, range });
         };
         let mut next = 1;
         let mut remaining = orders.outstanding.len() as u64;
@@ -68,12 +70,17 @@ impl Note {
 
     fn file(&self) -> String { format!("{NAME}{}.json", self.id) }
 
+    fn foreign_to(&self, current: Incarnation) -> bool {
+        !self.range.local && self.journal != Some(current)
+    }
+
     fn write(&self, dir: &Path) -> io::Result<()> {
         if let Some(parent) = dir.parent() { ensure_dir(parent)?; }
         ensure_dir(dir)?;
         let path = dir.join(self.file());
         let tmp = path.with_extension("tmp");
         let mut fields = self.fields(self.range);
+        if let Some(id) = self.journal { fields.push(("journal", s(id.to_string()))); }
         fields.push(("plate", s(self.plate.as_deref().ok_or_else(invalid)?)));
         let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         let result = (|| {
@@ -94,8 +101,14 @@ impl Note {
         let local = match row.get("prefix") {
             None => false, Some(v) if v.as_str() == Some("unknown") => true, _ => return Err(invalid()),
         };
+        let journal = match row.get("journal") {
+            None => None,
+            Some(_) if local => return Err(invalid()),
+            Some(Value::Null) => None,
+            Some(value) => Some(value.as_str().and_then(Incarnation::parse).ok_or_else(invalid)?),
+        };
         let range = Range { count: n("count")?, from: n("from")?, to: n("to")?, local };
-        let note = Self { range, plate: Some(plate.into()), id: id.into(), time: n("time_ms")? };
+        let note = Self { range, plate: Some(plate.into()), id: id.into(), time: n("time_ms")?, journal };
         if range.from == 0 || range.count == 0 || range.to < range.from || range.count > range.to - range.from + 1
             || row.get("plate").and_then(Value::as_str) != Some(plate) || path.file_name().and_then(|n| n.to_str()) != Some(&note.file()) {
             return Err(invalid())
@@ -222,15 +235,16 @@ pub(super) struct Recovery {
     // flight, or a failed writer's retry, may have landed before exit.
     survived: BTreeSet<u64>,
     known: Option<(u64, u64)>,
+    highest: u64,
 }
 
 impl Recovery {
-    pub(super) fn load(journal: &Path, settings: Option<&Path>, log: &mut impl FnMut(String)) -> Self {
+    pub(super) fn load(journal: &Path, current: Incarnation, settings: Option<&Path>, log: &mut impl FnMut(String)) -> Self {
         let mut recovery = Self::default();
         let Some(plate) = journal.parent() else { return recovery };
         let Some(id) = plate_id(plate) else { return recovery };
         for dir in locations(plate, id, settings) {
-            if let Err(e) = recovery.collect(&dir, id, log) {
+            if let Err(e) = recovery.collect(&dir, id, current, log) {
                 if e.kind() != io::ErrorKind::NotFound { skipped(&dir, log); }
             }
         }
@@ -251,7 +265,7 @@ impl Recovery {
         recovery
     }
 
-    fn collect(&mut self, dir: &Path, id: &str, log: &mut impl FnMut(String)) -> io::Result<()> {
+    fn collect(&mut self, dir: &Path, id: &str, current: Incarnation, log: &mut impl FnMut(String)) -> io::Result<()> {
         let parent = dir.parent().ok_or_else(invalid)?;
         if !parent.as_os_str().is_empty() && !fs::symlink_metadata(parent)?.is_dir() { return Err(invalid()) }
         for file in entries(dir)?.into_iter().flatten() {
@@ -262,21 +276,24 @@ impl Recovery {
                 if t.is_file() { Note::read(&path, id) } else { Err(invalid()) }
             });
             let Ok(note) = result else { skipped(&path, log); continue };
-            if note.range.to >> LIFE_BITS >= LAST_LIFE {
-                skipped(&path, log);
-                continue
-            }
-            if !note.range.local {
-                let (first, last) = self.known.get_or_insert((note.range.from, note.range.to));
-                *first = (*first).min(note.range.from);
-                *last = (*last).max(note.range.to);
+            if !note.foreign_to(current) {
+                if note.range.to >> LIFE_BITS >= LAST_LIFE {
+                    skipped(&path, log);
+                    continue
+                }
+                self.highest = self.highest.max(note.range.to);
+                if !note.range.local {
+                    let (first, last) = self.known.get_or_insert((note.range.from, note.range.to));
+                    *first = (*first).min(note.range.from);
+                    *last = (*last).max(note.range.to);
+                }
             }
             self.notes.push((path, note));
         }
         Ok(())
     }
 
-    pub(super) fn highest(&self) -> u64 { self.notes.iter().map(|(_, n)| n.range.to).max().unwrap_or(0) }
+    pub(super) fn highest(&self) -> u64 { self.highest }
 
     pub(super) fn is_empty(&self) -> bool { self.notes.is_empty() }
 
@@ -302,9 +319,10 @@ impl Recovery {
         }
     }
 
-    pub(super) fn finish(mut self, writer: &Writer, mut highest: u64, log: &mut impl FnMut(String)) -> u64 {
+    pub(super) fn finish(mut self, writer: &Writer, current: Incarnation, mut highest: u64, log: &mut impl FnMut(String)) -> u64 {
         for (path, note) in self.notes {
-            if note.apply(writer, &mut highest, &mut self.seen, &self.survived, &path, log).is_err() {
+            let survivors = (!note.foreign_to(current)).then_some(&self.survived);
+            if note.apply(writer, &mut highest, &mut self.seen, survivors, &path, log).is_err() {
                 skipped(&path, log);
             }
         }
@@ -314,12 +332,18 @@ impl Recovery {
 
 impl Note {
     fn apply(self, writer: &Writer, highest: &mut u64, seen: &mut BTreeSet<String>,
-        survived: &BTreeSet<u64>, path: &Path, log: &mut impl FnMut(String)) -> io::Result<()> {
+        survived: Option<&BTreeSet<u64>>, path: &Path, log: &mut impl FnMut(String)) -> io::Result<()> {
         if !seen.contains(&self.id) {
             let range = self.range;
             let order = writer.next_startup_order(highest, log)?;
-            let lost = if range.local { range } else { range.missing(survived) };
+            let lost = match survived {
+                Some(orders) if !range.local => range.missing(orders),
+                _ => range,
+            };
             let mut fields = self.fields(lost);
+            if survived.is_none() {
+                fields.push(("journal", self.journal.map_or(Value::Null, |id| s(id.to_string()))));
+            }
             fields.extend([("kind", s("lost")), ("cause", s("unwritten")), ("order", number(order))]);
             let mut bytes = obj(fields).to_json().into_bytes();
             bytes.push(b'\n');
@@ -366,7 +390,8 @@ impl Range {
 }
 
 pub(super) fn file_range(row: &Value) -> Option<(u64, u64)> {
-    if row.get("kind")?.as_str()? != "lost" || row.get("cause")?.as_str()? != "unwritten" || row.get("prefix").is_some() {
+    if row.get("kind")?.as_str()? != "lost" || row.get("cause")?.as_str()? != "unwritten"
+        || row.get("prefix").is_some() || row.get("journal").is_some() {
         return None
     }
     let (from, to) = (row.get("from")?.as_u64()?, row.get("to")?.as_u64()?);

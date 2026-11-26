@@ -665,6 +665,11 @@ fn heads_without_their_own_areas_reach_the_whole_printable_volume() {
     let first = family::FAMILIES.iter().find(|f| f.flavor == Flavor::Mask).unwrap().models[0];
     let p = MachineProfile::from_settings(&settings(first, "0"), vec![]).expect("claimed fixture");
     assert_eq!((p.extruder_areas.len(), p.extruder_heights), (0, vec![0.0]));
+    // A single-nozzle printer of the default family (a P1S, X1C, A1 or H2S: its installed profile
+    // leaves the per-nozzle keys at their defaults, no areas and height 0) reaches the whole volume.
+    let one = |k: &str| if k == "nozzle_diameter" { vec!["0.4".to_string()] } else { settings(first, "0")(k) };
+    let p = MachineProfile::from_settings(&one, vec![]).expect("claimed fixture");
+    assert_eq!((p.extruder_areas, p.extruder_heights), (vec![area.clone()], vec![40.0]), "a single nozzle of the default family reaches the whole bed");
 }
 
 #[test]

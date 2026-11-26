@@ -144,6 +144,8 @@ impl Positions {
         self.records.insert(order, (offset, kind));
         if kind == Kind::Checkpoint { self.checkpoints.insert(order, offset); }
         if let Some(row) = loss {
+            // These rows belonged to another journal. Show the marker, but never open a gap here.
+            if row.get("cause").and_then(Value::as_str) == Some("unwritten") && row.get("journal").is_some() { return }
             self.losses.push(Loss {
                 order, offset, diagnostic: row.get("at").and_then(Value::as_u64).unwrap_or(offset),
                 range: loss::file_range(row), empty: row.get("count").and_then(Value::as_u64) == Some(0),

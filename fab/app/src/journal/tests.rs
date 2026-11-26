@@ -898,6 +898,182 @@ fn third_quit_leaves_without_waiting_for_the_loss_note_worker() {
 }
 
 #[test]
+fn a_foreign_loss_marker_does_not_interrupt_rebuild_of_local_rows() {
+    let root = temp();
+    let dir = root.join("journal");
+    fs::create_dir(&dir).unwrap();
+    let checkpoint = obj(vec![("kind", s("checkpoint")), ("order", number(at(1, 1))), ("files", Value::Arr(vec![]))]);
+    let reload = |order| obj(vec![("kind", s("reload")), ("order", number(order)), ("changes", Value::Arr(vec![]))]);
+    let mut results = Vec::new();
+    let other = s("0123456789abcdef0123456789abcdef");
+    for (marker_order, selected, origin) in [(at(2, 1), at(1, 2), other.clone()), (at(1, 2), at(1, 3), other), (at(1, 2), at(1, 3), Value::Null)] {
+        let marker = obj(vec![("kind", s("lost")), ("cause", s("unwritten")), ("order", number(marker_order)),
+            ("count", number(1)), ("from", number(at(1, 2))), ("to", number(at(1, 2))),
+            ("journal", origin)]);
+        assert_eq!(loss::file_range(&marker), None, "the original range belongs to another journal");
+        let mut log = File::create(dir.join(LOG)).unwrap();
+        let effect = reload(selected);
+        let rows = if marker_order < selected { [&checkpoint, &marker, &effect] } else { [&checkpoint, &effect, &marker] };
+        for row in rows { writeln!(log, "{}", row.to_json()).unwrap(); }
+        drop(log);
+        results.push(rebuild(&dir, Some(selected), &root.join(results.len().to_string())).map_err(|e| e.kind()));
+    }
+    fs::remove_dir_all(root).unwrap();
+    assert_eq!(results[0], Ok(()), "a separate recovery life cannot interrupt the local selection");
+    assert_eq!(results[1], Ok(()), "a foreign marker inside the selection is evidence about another journal");
+    assert_eq!(results[2], Ok(()), "an unattributed older note cannot interrupt a selected revision either");
+}
+
+#[test]
+fn a_replacement_journals_reused_orders_cannot_discount_a_delayed_note() {
+    let root = temp();
+    let dir = root.join("plate/journal");
+    let channel = || Journal::channel(dir.clone(), Arc::default(), 4, Arc::new(|_| ()));
+    let (a, old) = channel();
+    a.send(call());
+    assert!(old.try_write(&old.rx.recv().unwrap(), |_| ()));
+    let original = fs::read_to_string(dir.join(INCARNATION)).unwrap();
+    a.reserve();
+    a.reserve();
+    let cut = loss::Note::cut(&dir, &mut a.progress.orders.lock().unwrap()).unwrap();
+    let delayed = loss::Attempt::new(cut, &dir, None);
+    drop((old, a));
+
+    let archive = root.join("archived");
+    fs::rename(&dir, &archive).unwrap();
+    let (b, new) = channel();
+    let files = [("part.splash".to_owned(), Arc::from(b"replacement".as_slice()))].into();
+    b.send(Record::Checkpoint { manifest: None, files: Arc::new(files) });
+    b.send(Record::Reload(vec![]));
+    for _ in 0..2 { assert!(new.try_write(&new.rx.recv().unwrap(), |_| ())); }
+    drop((new, b));
+    let current = fs::read_to_string(dir.join(INCARNATION)).unwrap();
+    assert_ne!(original, current, "a fresh journal at the same path needs a fresh id");
+    delayed.write();
+    let plate = dir.parent().unwrap();
+    let note = fs::read_dir(plate).unwrap().map(|e| e.unwrap().path())
+        .find(|path| path.extension().is_some_and(|e| e == "json")).unwrap();
+    assert_eq!(reader::parse(&fs::read(&note).unwrap()).unwrap().get("journal").and_then(Value::as_str), Some(original.as_str()));
+
+    let (_, recovery) = channel();
+    recovery.recover_notes(&mut |_| ()).unwrap();
+    let rows = read_rows(&dir).unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[1].get("order").and_then(Value::as_u64), Some(at(1, 2)), "the replacement really reused the first lost order");
+    let marker = &rows[2];
+    assert_eq!(marker.get("kind").and_then(Value::as_str), Some("lost"));
+    assert_eq!(marker.get("journal").and_then(Value::as_str), Some(original.as_str()));
+    assert_eq!(marker.get("count").and_then(Value::as_u64), Some(2), "neither old loss belongs to the replacement");
+    assert_eq!(loss::file_range(marker), None);
+    assert!(!note.exists());
+    let copy = root.join("copy");
+    rebuild(&dir, None, &copy).unwrap();
+    assert_eq!(fs::read(copy.join("part.splash")).unwrap(), b"replacement");
+    assert_eq!(read_rows(&archive).unwrap().len(), 1);
+    drop(recovery);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn changed_incarnation_permanently_refuses_a_bound_writer() {
+    let root = temp();
+    let dir = root.join("journal");
+    let (j, writer) = Journal::channel(dir.clone(), Arc::default(), 1, Arc::new(|_| ()));
+    j.send(call());
+    assert!(writer.try_write(&writer.rx.recv().unwrap(), |_| ()));
+    let path = dir.join(INCARNATION);
+    let original = fs::read(&path).unwrap();
+    let log = fs::read(dir.join(LOG)).unwrap();
+    let life = fs::read(dir.join("life")).unwrap();
+    j.send(call());
+    let pending = writer.rx.recv().unwrap();
+    fs::write(&path, Incarnation::mint().to_string()).unwrap();
+    let mut messages = Vec::new();
+    assert!(writer.prepare(&mut |s| messages.push(s)).is_err(), "an existing segment must still check its journal");
+    assert_eq!(j.progress.health(), Health::Failing(Failure::IncarnationChanged));
+    fs::write(&path, original).unwrap();
+    assert!(!writer.try_write(&pending, |s| messages.push(s)), "restoring the file cannot revive a displaced writer");
+    assert_eq!(messages.len(), 1);
+    assert_eq!(j.progress.pending(), 1);
+    assert_eq!(fs::read(dir.join(LOG)).unwrap(), log);
+    assert_eq!(fs::read(dir.join("life")).unwrap(), life);
+    drop(writer);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn rollover_rechecks_the_incarnation_before_publishing_a_base() {
+    let root = temp();
+    let dir = root.join("journal");
+    let (j, mut writer) = Journal::channel(dir.clone(), Arc::default(), 1, Arc::new(|_| ()));
+    writer.block_bits = 2;
+    for row in [Record::Checkpoint { manifest: None, files: Arc::default() }, Record::Reload(vec![]), Record::Reload(vec![])] {
+        j.send(row);
+        assert!(writer.try_write(&writer.rx.recv().unwrap(), |_| ()));
+    }
+    let before = fs::read(dir.join(LOG)).unwrap();
+    j.send(call());
+    let pending = writer.rx.recv().unwrap();
+    let incarnation = dir.join(INCARNATION);
+    assert!(!with_probe(move |point| {
+        if point == "reading rollover prefix" { fs::write(&incarnation, Incarnation::mint().to_string())?; }
+        Ok(())
+    }, || writer.try_write(&pending, |_| ())));
+    assert_eq!(j.progress.health(), Health::Failing(Failure::IncarnationChanged));
+    assert_eq!(j.progress.pending(), 1);
+    assert!(writer.pending_bases.borrow()[0].snapshot.is_none());
+    assert_eq!(fs::read(dir.join(LOG)).unwrap(), before, "no base or triggering row can be published after the change");
+    drop(writer);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn old_journal_gets_one_durable_incarnation_and_keeps_its_checkpoint() {
+    for corrupt in [false, true] {
+        let root = temp();
+        let dir = root.join("journal");
+        fs::create_dir_all(dir.join("blobs")).unwrap();
+        File::create(root.join(LIFETIME)).unwrap();
+        let files = [("legacy.splash".to_owned(), Arc::from(b"original".as_slice()))].into();
+        let opening = Ordered { reservation: Reservation { order: 1, time_ms: 0 }, checkpoint: None,
+            record: Record::Checkpoint { manifest: None, files: Arc::new(files) } };
+        let old = format!("{}\n", opening.json(&dir, 0).unwrap().to_json());
+        fs::write(dir.join(LOG), &old).unwrap();
+        let path = dir.join(INCARNATION);
+        if corrupt { fs::write(&path, [0xff; 32]).unwrap(); }
+        let channel = || Journal::channel(dir.clone(), Arc::default(), 1, Arc::new(|_| ()));
+        let (j, first) = channel();
+        j.send(call());
+        let row = first.rx.recv().unwrap();
+        let mut warnings = Vec::new();
+        let observing = dir.clone();
+        assert!(!with_probe(move |point| {
+            if point == "incarnation directory sync" {
+                let row_lock = File::open(observing.join(LOCK))?;
+                assert!(matches!(row_lock.try_lock(), Err(fs::TryLockError::WouldBlock)), "the id must be published under the row lock");
+                return Err(io::ErrorKind::StorageFull.into())
+            }
+            Ok(())
+        }, || first.try_write(&row, |s| warnings.push(s))));
+        let id = fs::read_to_string(&path).unwrap();
+        assert!(Incarnation::parse(&id).is_some());
+        assert!(!dir.join("life").exists(), "a life cannot be claimed until the id and its directory are durable");
+        assert!(first.try_write(&row, |s| warnings.push(s)));
+        let (_, second) = channel();
+        second.prepare(&mut |s| warnings.push(s)).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), id);
+        assert_eq!(warnings.len(), 1 + usize::from(corrupt), "one injected I/O failure, plus one warning for a malformed id");
+        if corrupt { assert!(warnings[0].contains(&format!("{path:?}"))); }
+        assert!(fs::read(dir.join(LOG)).unwrap().starts_with(old.as_bytes()));
+        let copy = root.join("copy");
+        rebuild(&dir, Some(1), &copy).unwrap();
+        assert_eq!(fs::read(copy.join("legacy.splash")).unwrap(), b"original");
+        drop((first, second));
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
 fn loss_note_discounts_a_retry_that_became_durable_before_exit() {
     let root = temp();
     for all in [false, true] {
@@ -930,6 +1106,40 @@ fn loss_note_discounts_a_retry_that_became_durable_before_exit() {
         }
         assert_eq!(rebuild(&dir, None, &root.join("copy")).is_ok(), all);
     }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn prefix_unknown_loss_note_refuses_any_journal_field() {
+    let root = temp();
+    let dir = root.join("journal");
+    let channel = || Journal::channel(dir.clone(), Arc::default(), 1, Arc::new(|_| ()));
+    let (j, _) = channel();
+    j.reserve();
+    let notes = loss::Note::cut(&dir, &mut j.progress.orders.lock().unwrap()).unwrap();
+    loss::Attempt::new(notes, &dir, None).write();
+    let path = fs::read_dir(&root).unwrap().map(|e| e.unwrap().path()).find(|p| p.extension().is_some_and(|s| s == "json")).unwrap();
+    let original = fs::read(&path).unwrap();
+    let note = reader::parse(&original).unwrap();
+    assert!(note.get("journal").is_none() && note.get("prefix").and_then(Value::as_str) == Some("unknown"));
+    for field in [s(Incarnation::mint().to_string()), Value::Null] {
+        let Value::Obj(mut fields) = note.clone() else { panic!("expected the on-disk note") };
+        fields.push(("journal".into(), field));
+        let damaged = Value::Obj(fields).to_json();
+        fs::write(&path, &damaged).unwrap();
+        let (_, recovery) = channel();
+        recovery.recover_notes(&mut |_| ()).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), damaged.as_bytes(), "a rejected note must remain intact");
+        assert_eq!(fs::metadata(dir.join(LOG)).unwrap().len(), 0);
+    }
+    fs::write(&path, original).unwrap();
+    let (_, recovery) = channel();
+    recovery.recover_notes(&mut |_| ()).unwrap();
+    assert!(!path.exists(), "the original prefix-unknown note is still accepted");
+    let rows = read_rows(&dir).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].get("journal").is_none() && rows[0].get("prefix").and_then(Value::as_str) == Some("unknown"));
+    drop(recovery);
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -970,28 +1180,43 @@ fn unappliable_loss_note_leaves_room_for_valid_notes_and_calls() {
     let root = temp();
     let dir = root.join("journal");
     let plate = root.file_name().unwrap().to_str().unwrap();
+    fs::create_dir(&dir).unwrap();
+    File::create(root.join(LIFETIME)).unwrap();
+    let current = Incarnation::mint().to_string();
+    fs::write(dir.join(INCARNATION), &current).unwrap();
     // The first note parses but its marker would exceed the journal order type.
-    let write_note = |id, order| {
+    let write_note = |id, order, origin: Option<&str>| {
         let path = root.join(format!("loss-{id}.json"));
-        let fields = obj(vec![("note", s(id)), ("plate", s(plate)), ("time_ms", number(0)), ("count", number(1)),
-            ("from", number(order)), ("to", number(order))]);
-        fs::write(&path, fields.to_json()).unwrap();
+        let mut fields = vec![("note", s(id)), ("plate", s(plate)), ("time_ms", number(0)), ("count", number(1)),
+            ("from", number(order)), ("to", number(order))];
+        if let Some(origin) = origin { fields.push(("journal", s(origin))); }
+        fs::write(&path, obj(fields).to_json()).unwrap();
         path
     };
-    let stuck = write_note("a", i64::MAX as u64);
-    let good = write_note("b", 1);
+    let stuck = write_note("a", i64::MAX as u64, Some(&current));
+    let good = write_note("b", 1, Some(&current));
+    let older = write_note("c", i64::MAX as u64, None);
+    let other = Incarnation::mint().to_string();
+    let foreign = write_note("d", at(LAST_LIFE - 1, 2), Some(&other));
     let (journal, writer) = Journal::channel(dir.clone(), Arc::default(), 1, Arc::new(|_| ()));
     journal.send(call());
     let mut lines = Vec::new();
     assert!(writer.try_write(&writer.rx.recv().unwrap(), |line| lines.push(line)));
-    assert!(stuck.exists() && !good.exists());
+    assert!(stuck.exists() && !good.exists() && !older.exists() && !foreign.exists());
     assert_eq!(lines.len(), 1);
     assert!(lines[0].contains(&format!("{stuck:?}")), "the skipped note is named by its escaped path");
     let rows = read_rows(&dir).unwrap();
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 4);
     assert_eq!(rows[0].get("note").and_then(Value::as_str), Some("b"));
-    assert_eq!(rows[1].get("kind").and_then(Value::as_str), Some("call"));
-    assert_eq!(rows[1].get("order").and_then(Value::as_u64), Some(at(1, 2)));
+    assert!(rows[0].get("journal").is_none(), "a same-journal marker retains its range");
+    assert!(rows[1].get("journal").is_some_and(Value::is_null), "an older absolute note is explicitly unattributed");
+    assert_eq!(rows[2].get("journal").and_then(Value::as_str), Some(other.as_str()));
+    for marker in &rows[1..3] {
+        assert_eq!(loss::file_range(marker), None);
+        assert_eq!(marker.get("count").and_then(Value::as_u64), Some(1));
+    }
+    assert_eq!(rows[3].get("kind").and_then(Value::as_str), Some("call"));
+    assert_eq!(rows[3].get("order").and_then(Value::as_u64), Some(at(1, 4)), "foreign ranges cannot exhaust or advance this journal's life counter");
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -1301,6 +1526,38 @@ fn a_lock_error_marks_before_recording_and_retries_an_exclusive_holder() {
             drop((w, outer));
             fs::remove_dir_all(root).unwrap();
         }
+    }
+}
+
+#[test]
+fn row_lock_error_still_publishes_an_incarnation_and_records_the_first_call() {
+    for corrupt in [false, true] {
+        let root = temp();
+        let dir = root.join("journal");
+        let path = dir.join(INCARNATION);
+        if corrupt {
+            File::create(root.join(LIFETIME)).unwrap();
+            fs::create_dir(&dir).unwrap();
+            fs::write(&path, b"incomplete").unwrap();
+        }
+        let (journal, writer) = Journal::channel(dir.clone(), Arc::default(), 1, Arc::new(|_| ()));
+        journal.send(call());
+        let marker = root.join(UNLOCKED);
+        assert!(with_probe(move |point| {
+            if point == "row try" { return Err(io::ErrorKind::Unsupported.into()) }
+            if point == "incarnation directory sync" {
+                assert!(marker.is_file(), "unlocked recording must be marked before the id is published");
+            }
+            Ok(())
+        }, || writer.try_write(&writer.rx.recv().unwrap(), |_| ())), "the first call must be written without a row lock");
+        assert!(Incarnation::parse(&fs::read_to_string(path).unwrap()).is_some());
+        assert!(root.join(UNLOCKED).is_file());
+        assert_eq!(journal.progress.pending(), 0);
+        let rows = read_rows(&dir).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get("ref").and_then(Value::as_str), Some("call-fixture"));
+        drop(writer);
+        fs::remove_dir_all(root).unwrap();
     }
 }
 

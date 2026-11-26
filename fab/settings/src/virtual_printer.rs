@@ -240,6 +240,11 @@ pub fn builtin_presets(printers: &[VirtualPrinter]) -> Vec<RawPreset> {
         ("travel_speed", "400"), ("default_acceleration", "8000"), ("outer_wall_acceleration", "4000"), ("travel_acceleration", "9000"),
     ] { process.values.set_str(key, value); }
     all.push(process);
+    // A generated filament prints on every head of every generated printer. The option's own
+    // default (3) allows only the first two nozzles, which refused a tool changer's third and
+    // fourth heads. A bit past a machine's own nozzles is never read.
+    let heads = printers.iter().filter(|p| p.source == Source::Generated).map(|p| p.heads).max().unwrap_or(1);
+    let printable = (u64::MAX >> (64 - heads.clamp(1, 64))).to_string();
     // Material, density, nozzle temperature and range, flow limit, bed temperature.
     for (kind, density, nozzle, low, high, flow, bed) in [
         ("PLA", "1.24", "210", "190", "230", "18", "55"),
@@ -258,7 +263,7 @@ pub fn builtin_presets(printers: &[VirtualPrinter]) -> Vec<RawPreset> {
             ("filament_type", kind), ("filament_density", density), ("filament_diameter", "1.75"), ("filament_flow_ratio", "1"),
             ("filament_max_volumetric_speed", flow), ("filament_volume_type", "standard"), ("nozzle_temperature_range_low", low),
             ("nozzle_temperature_range_high", high), ("nozzle_temperature_initial_layer", nozzle), ("nozzle_temperature", nozzle),
-            ("required_nozzle_HRC", "0"), ("chamber_temperatures", "0"),
+            ("required_nozzle_HRC", "0"), ("chamber_temperatures", "0"), ("filament_printable", printable.as_str()),
         ] { f.values.set_vec(key, vec![value.into()]); }
         for (_, key) in PLATES {
             f.values.set_vec(key, vec![bed.into()]);

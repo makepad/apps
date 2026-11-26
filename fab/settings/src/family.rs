@@ -115,7 +115,9 @@ const TOOLCHANGER_FAMILY: Family = Family {
 };
 
 /// Every family Fab prints for.
-pub const FAMILIES: &[&Family] = &[DEFAULT, &TOOLCHANGER_FAMILY, &Family {
+/// A static, so each family has one address: callers and tests may compare families by identity
+/// (`std::ptr::eq`). A `const` would let each use make its own copy of the families it lists.
+pub static FAMILIES: &[&Family] = &[DEFAULT, &TOOLCHANGER_FAMILY, &Family {
     models: &[VIRTUAL_NOZZLES],
     maker: "Fab ",
     link: Link::Virtual,

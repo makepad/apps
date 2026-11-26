@@ -27,8 +27,458 @@ fn two_producers_preserve_creation_order() {
     sent.sort_unstable();
     let mut disk: Vec<_> = read_rows(&dir).unwrap().iter().map(|r| r.get("order").unwrap().as_u64().unwrap()).collect();
     disk.sort_unstable();
-    assert_eq!(disk, sent);
-    assert_eq!(disk, (1..=80).collect::<Vec<_>>());
+    assert_eq!(disk, sent.into_iter().map(|n| at(1, n)).collect::<Vec<_>>());
+    assert_eq!(disk, (1..=80).map(|n| at(1, n)).collect::<Vec<_>>());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn two_writers_on_one_journal_keep_every_row_whole_and_uniquely_ordered() {
+    let root = temp();
+    let channel = |dir: &Path| Journal::channel(dir.to_owned(), Arc::default(), 4, Arc::new(|_| ()));
+    let named_call = |reference: &str| Record::Call {
+        reference: reference.into(), actor: s("person"), action: "elec.check.list".into(), args: obj(vec![]),
+    };
+    let source = b"// shared checkpoint\nuse mod.fab.*\n";
+    let checkpoint = |name: &str| Record::Checkpoint {
+        manifest: Some(name.into()), files: Arc::new([(name.into(), Arc::from(source.as_slice()))].into()),
+    };
+    let write_next = |writer: &Writer| writer.try_write(&writer.rx.try_recv().unwrap(), |_| ());
+    let seed_note = |dir: &Path| {
+        let (journal, writer) = channel(dir);
+        journal.send(Record::Checkpoint { manifest: None, files: Arc::default() });
+        journal.send(named_call("before-cut"));
+        assert!(write_next(&writer) && write_next(&writer), "both rows before the cut must be durable");
+        journal.send(named_call("outstanding"));
+        let note = loss::Note::cut(dir, &mut journal.progress.orders.lock().unwrap()).unwrap();
+        loss::Attempt::new(note, dir, None).write();
+        let path = fs::read_dir(dir.parent().unwrap()).unwrap().map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|ext| ext == "json")).expect("the cut must leave a loss note");
+        let bytes = fs::read(&path).unwrap();
+        let note = reader::parse(&bytes).unwrap();
+        (path, bytes, note.get("note").unwrap().as_str().unwrap().to_owned())
+    };
+    let markers = |rows: &[Value], note: &str| rows.iter().filter(|r|
+        r.get("cause").and_then(Value::as_str) == Some("unwritten")
+        && r.get("kind").and_then(Value::as_str) == Some("lost")
+        && r.get("note").and_then(Value::as_str) == Some(note)).count();
+    let unique = |rows: &[Value]| {
+        let mut seen = BTreeSet::new();
+        rows.iter().all(|r| r.get("order").and_then(Value::as_u64).is_some_and(|order| seen.insert(order)))
+    };
+    // The production scan runs headers through reader::Index and reports the
+    // byte offset of each damaged, duplicate or disowned row.
+    let diagnostics = |bytes: &[u8]| {
+        let mut offsets = Vec::new();
+        scan(bytes, reader::header, |at, row| if row.is_none() { offsets.push(at) }).unwrap();
+        offsets
+    };
+    // Keep independent observations even when the first property fails on this writer.
+    let mut failures = Vec::new();
+    let mut check = |holds: bool, message: &str| if !holds { failures.push(message.to_owned()); };
+
+    // A. Both startup scans can finish before either opening writes its checkpoint.
+    let dir = root.join("interleaved/journal");
+    let (path, note_bytes, note) = seed_note(&dir);
+    let (a, writer_a) = channel(&dir);
+    let (b, writer_b) = channel(&dir);
+    for (journal, writer, name, refs) in [
+        (&a, &writer_a, "a.fab.splash", ["a1", "a2"]),
+        (&b, &writer_b, "b.fab.splash", ["b1", "b2"]),
+    ] {
+        let opening = journal.send(checkpoint(name));
+        for reference in refs {
+            journal.sender.push(Ordered {
+                reservation: journal.reserve(), checkpoint: Some(opening), record: named_call(reference),
+            });
+        }
+        writer.prepare(&mut |_| ()).expect("each writer must prepare its opening");
+    }
+    for writer in [&writer_a, &writer_b, &writer_a, &writer_a, &writer_b, &writer_b] {
+        assert!(write_next(writer), "each interleaved append must succeed");
+    }
+    let bytes = fs::read(dir.join(LOG)).unwrap();
+    let lines: Vec<_> = bytes.split_inclusive(|b| *b == b'\n').collect();
+    let rows: Vec<_> = lines.iter().filter_map(|line| reader::parse(line).ok()).collect();
+    check(rows.len() == lines.len() && bytes.ends_with(b"\n"), "A: every line on disk must be complete and parse");
+    check(rows.len() == 9, "A: both earlier rows, the marker and all six interleaved rows must survive");
+    check(unique(&rows), "A: every order on disk must be unique");
+    check(diagnostics(&bytes).is_empty(), "A: the reader's Index must have no diagnostic");
+    let order_of = |field, value| rows.iter().find(|r| r.get(field).and_then(Value::as_str) == Some(value))
+        .and_then(|r| r.get("order")?.as_u64()).unwrap();
+    let life_a = order_of("manifest", "a.fab.splash") >> LIFE_BITS;
+    let life_b = order_of("manifest", "b.fab.splash") >> LIFE_BITS;
+    check(life_a != life_b, "A: independent writers must claim distinct lives");
+    for (life, refs) in [(life_a, ["a1", "a2"]), (life_b, ["b1", "b2"])] {
+        check(refs.iter().all(|r| order_of("ref", r) >> LIFE_BITS == life), "A: each opening and its calls must share a life");
+    }
+    let mut lives = BTreeMap::<u64, BTreeSet<u64>>::new();
+    for n in rows.iter().filter_map(|r| r.get("order")?.as_u64()) {
+        lives.entry(n >> LIFE_BITS).or_default().insert(n & LIFE_MASK);
+    }
+    check(lives.values().all(|ns| ns.iter().copied().eq(1..=ns.len() as u64)), "A: every life must be dense from its first order");
+    for name in ["a.fab.splash", "b.fab.splash"] {
+        let order = rows.iter().find(|r| r.get("manifest").and_then(Value::as_str) == Some(name))
+            .and_then(|r| r.get("order")?.as_u64());
+        let copy = root.join(name);
+        check(order.is_some_and(|at| rebuild(&dir, Some(at), &copy).is_ok()), &format!("A: rebuild must succeed at the {name} checkpoint"));
+        let restored = fs::read(copy.join(name)).ok();
+        check(restored.as_deref() == Some(source.as_slice()), &format!("A: rebuild must restore {name} at its checkpoint"));
+    }
+
+    // B. A consumer can die after syncing its marker and before unlinking the note.
+    check(markers(&rows, &note) == 1, "B: the original note must have exactly one unwritten marker");
+    check(!path.try_exists().unwrap(), "B: the consumed note file must be gone");
+    fs::write(&path, note_bytes).unwrap();
+    let (_, third) = channel(&dir);
+    third.prepare(&mut |_| ()).expect("a third writer must prepare with the restored note");
+    let rows = read_rows(&dir).unwrap();
+    check(markers(&rows, &note) == 1, "B: restoring the note beside its marker must leave exactly one marker");
+    check(!path.try_exists().unwrap(), "B: the restored note file must be gone");
+
+    // C. First appends pass the barrier together, each with its own unprepared writer.
+    let race = |first: Writer, second: Writer| {
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let start = |writer: Writer| {
+            let barrier = barrier.clone();
+            thread::spawn(move || {
+                let row = writer.rx.try_recv().unwrap();
+                barrier.wait();
+                writer.try_write(&row, |_| ());
+                writer.progress.health()
+            })
+        };
+        let first = start(first);
+        let second = start(second);
+        [first.join().unwrap(), second.join().unwrap()]
+    };
+    for trial in 0..3 {
+        let dir = root.join(format!("preparers-{trial}/journal"));
+        let (_, _, note) = seed_note(&dir);
+        let (a, first) = channel(&dir);
+        let (b, second) = channel(&dir);
+        a.send(named_call("first"));
+        b.send(named_call("second"));
+        let health = race(first, second);
+        let rows = read_rows(&dir).unwrap();
+        check(health == [Health::Ok; 2], "C: both preparers must append their row");
+        check(markers(&rows, &note) == 1, "C: concurrent preparers must leave exactly one unwritten marker");
+        check(unique(&rows), "C: concurrent preparers must leave every order unique");
+    }
+
+    // D. A is still prepared when the other process leaves an unterminated line.
+    let at = fs::metadata(dir.join(LOG)).unwrap().len();
+    let fragment = br#"{"kind":"call","ref":"dead"#;
+    OpenOptions::new().append(true).open(dir.join(LOG)).unwrap().write_all(fragment).unwrap();
+    a.send(named_call("after-fragment"));
+    assert!(write_next(&writer_a), "D: the live writer must acknowledge its next row");
+    let bytes = fs::read(dir.join(LOG)).unwrap();
+    let suffix = &bytes[at as usize..];
+    let rows: Vec<_> = suffix.split_inclusive(|b| *b == b'\n').filter(|line| line.ends_with(b"\n"))
+        .filter_map(|line| reader::parse(line).ok()).collect();
+    check(rows.iter().any(|r| r.get("ref").and_then(Value::as_str) == Some("after-fragment")),
+        "D: the live writer's next row must parse on its own line");
+    check(rows.iter().filter_map(torn_range).eq([at..at + fragment.len() as u64]),
+        "D: one torn marker must identify the dead writer's fragment");
+    check(suffix.strip_prefix(fragment).is_some_and(|rest| rest.starts_with(b"\n")),
+        "D: the fragment must end at its own newline");
+    check(diagnostics(&bytes).into_iter().filter(|offset| *offset >= at).eq([at]),
+        "D: the reader must index exactly one diagnostic at the fragment");
+
+    let live_order = rows.iter().find(|r| r.get("ref").and_then(Value::as_str) == Some("after-fragment"))
+        .and_then(|r| r.get("order")?.as_u64());
+    check(live_order.is_some_and(|n| rebuild(&dir, Some(n), &root.join("after-tear")).is_ok()),
+        "D: replay through the live writer's next row must report no gap");
+    check(rows.iter().any(|r| torn_range(r).is_some() && r.get("order").and_then(Value::as_u64).map(|n| n >> LIFE_BITS) == Some(life_a)),
+        "D: the torn marker must belong to the live writer's life");
+
+    // E. Model the interval between two writes of a single row on another handle.
+    let flight = root.join("in-flight/journal");
+    fs::create_dir_all(&flight).unwrap();
+    let lock = File::create(flight.join(LOCK)).unwrap();
+    lock.lock().unwrap();
+    let mut log = File::create(flight.join(LOG)).unwrap();
+    let half = br#"{"kind":"reload","#;
+    log.write_all(half).unwrap();
+    let (j, w) = channel(&flight);
+    j.send(named_call("after-flight"));
+    let worker = thread::spawn(move || w.try_write(&w.rx.recv().unwrap(), |_| ()));
+    let start = std::time::Instant::now();
+    while j.progress.lock_waits.load(Ordering::Acquire) == 0 && !worker.is_finished() {
+        assert!(start.elapsed() < Duration::from_secs(5), "E: the second writer must reach the append lock");
+        thread::yield_now();
+    }
+    check(j.progress.lock_waits.load(Ordering::Acquire) > 0, "E: the second writer must wait for the row in flight");
+    check(fs::read(flight.join(LOG)).unwrap() == half, "E: the log must remain readable while the append lock is held");
+    log.write_all(b"\"changes\":[],\"order\":1}\n").unwrap();
+    log.sync_data().unwrap();
+    drop((log, lock));
+    check(worker.join().unwrap(), "E: the waiting writer must append after release");
+    let rows = read_rows(&flight).unwrap();
+    check(rows.len() == 2 && rows[0].get("order").and_then(Value::as_u64) == Some(1)
+        && rows[1].get("ref").and_then(Value::as_str) == Some("after-flight"), "E: both complete rows must survive in file order");
+    check(rows.iter().all(|r| torn_range(r).is_none()), "E: an in-flight row must never receive a torn marker");
+
+    // Isolate blob publication from note recovery and startup. Both checkpoints need
+    // the same previously absent hash. Exercise the real create/write/sync/rename.
+    let blob_dir = root.join("shared-blob/journal");
+    let (a, first) = channel(&blob_dir);
+    let (b, second) = channel(&blob_dir);
+    for (journal, writer) in [(&a, &first), (&b, &second)] {
+        journal.send(checkpoint("shared.fab.splash"));
+        writer.prepare(&mut |_| ()).expect("both blob writers must prepare");
+    }
+    let health = race(first, second);
+    check(health == [Health::Ok; 2], &format!("Blob: both writers must append a checkpoint using the same new blob (writers: {health:?})"));
+    let blob = fs::read(blob_dir.join("blobs").join(sha256_hex(source)));
+    check(blob.as_deref().ok() == Some(source.as_slice()), "Blob: the published blob must contain the complete checkpoint bytes");
+
+    fs::remove_dir_all(root).unwrap();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn rollover_rebuilds_only_its_writer_and_maps_outstanding_reservations() {
+    let root = temp();
+    let channel = |dir: &Path| {
+        let (j, mut w) = Journal::channel(dir.to_owned(), Arc::default(), 8, Arc::new(|_| ()));
+        w.block_bits = 2; // Three usable slots; rolled segments reserve the first for their base.
+        (j, w)
+    };
+    let cp = |name: &str| Record::Checkpoint {
+        manifest: Some(name.into()), files: Arc::new([(name.into(), Arc::from(b"private fixture bytes".as_slice()))].into()),
+    };
+    let write = |w: &Writer, messages: &mut Vec<String>| {
+        assert!(w.try_write(&w.rx.try_recv().unwrap(), |s| messages.push(s)), "the queued row must sync");
+    };
+    let dir = root.join("complete/journal");
+    let mut messages = Vec::new();
+    let (a, first) = channel(&dir);
+    let opening = a.send(cp("a.fab.splash"));
+    let reload = |content: &[u8]| a.sender.push(Ordered { reservation: a.reserve(), checkpoint: Some(opening),
+        record: Record::Reload(vec![Change::whole("part".into(), None, Some(Arc::from(content)))]) });
+    a.send(Record::Reload(vec![]));
+    a.send(Record::Reload(vec![]));
+    for _ in 0..3 { write(&first, &mut messages); }
+    let (b, second) = channel(&dir);
+    b.send(cp("b.fab.splash"));
+    b.send(Record::Reload(vec![]));
+    for _ in 0..2 { write(&second, &mut messages); }
+    reload(b"first change");
+    write(&first, &mut messages);
+    a.send(Record::Reload(vec![]));
+    write(&first, &mut messages);
+    a.send(Record::Reload(vec![]));
+    write(&first, &mut messages);
+    let rows = read_rows(&dir).unwrap();
+    let ns: Vec<_> = rows.iter().map(|r| r.get("order").unwrap().as_u64().unwrap()).collect();
+    assert_eq!(ns, [at(1,1),at(1,2),at(1,3),at(2,1),at(2,2),at(3,1),at(3,2),at(3,3),at(4,1),at(4,2)],
+        "each life must have distinct, dense orders, starting with its own checkpoint");
+    assert_eq!(rows[6].get("checkpoint").and_then(Value::as_u64), Some(at(1,1)), "the producer's opening keeps its absolute order");
+    assert_eq!(rows[5].get("manifest"), rows[0].get("manifest"), "the rolled base must carry its opening's manifest");
+    scan(File::open(dir.join(LOG)).unwrap(), reader::header, |_, r| assert!(r.is_some(), "the reader must accept every row")).unwrap();
+    for (n, name, part) in [(at(3,1),"a",false),(at(3,2),"a",true),(at(3,3),"a",true),(at(4,2),"a",true),(at(2,2),"b",false)] {
+        let copy = root.join(n.to_string());
+        rebuild(&dir, Some(n), &copy).expect("each selected life must rebuild its own files");
+        assert_eq!(fs::read(copy.join(format!("{name}.fab.splash"))).unwrap(), b"private fixture bytes");
+        assert!(!copy.join(if name == "a" { "b.fab.splash" } else { "a.fab.splash" }).exists(), "a foreign opening must stay out of the copy");
+        assert_eq!(fs::read(copy.join("part")).ok().as_deref(), part.then_some(b"first change".as_slice()), "later rows must apply to the rolled base");
+    }
+    assert_eq!(messages.len(), 4, "each rollover must log its start and finish once");
+    for (pair, through) in messages.chunks_exact(2).zip([at(1,3), at(3,3)]) {
+        assert_eq!(pair[0], format!("journal: {}: rollover replay started through order {through}", dir.display()));
+        assert!(pair[1].contains("ended (3 rows,") && pair[1].contains(" ms, complete)"));
+    }
+    assert!(messages.iter().all(|m| !m.contains("private fixture bytes") && !m.contains("first change")), "replay logs must omit contents");
+
+    let dir = root.join("incomplete/journal");
+    let (a, first) = channel(&dir);
+    a.send(cp("a.fab.splash"));
+    write(&first, &mut messages);
+    let missing = a.reserve(); // Local 2 is still held by a producer.
+    a.send(Record::Reload(vec![])); // Local 3 fills life 1.
+    write(&first, &mut messages);
+    let (b, second) = channel(&dir);
+    b.send(cp("b.fab.splash"));
+    write(&second, &mut messages);
+    a.reserve(); // Local 4 maps to (3,2); local 5 actually lands first.
+    a.send(Record::Reload(vec![]));
+    write(&first, &mut messages);
+    let notice: SettleNotice = Arc::new(|_| ());
+    assert_eq!(live::subscribe(&first.progress, at(2,1), &notice), 1, "a foreign life waits only for earlier local reservations");
+    let copy = root.join("missing-base");
+    let stop = replay::state(&dir, None, &copy, &mut |_| ()).unwrap().stopped.unwrap();
+    assert_eq!(stop.order, at(3,3), "a gap names the first actual row in the life without a base");
+    assert_eq!(stop.outcome, replay::Outcome::Gap { reason: "no checkpoint in the requested range".into() });
+    scan(File::open(dir.join(LOG)).unwrap(), reader::header, |_, row| {
+        assert!(row.is_some(), "the reader must accept a life with its rollover base absent");
+    }).unwrap();
+    assert!(!copy.exists());
+    assert_eq!(messages.iter().filter(|s| s.contains("gap, no base")).count(), 1, "a failed rollover replay logs the gap once");
+    a.reserve(); // Local 6 has no claim yet.
+    let notes = loss::Note::cut(&dir, &mut a.progress.orders.lock().unwrap()).unwrap();
+    loss::Attempt::new(notes, &dir, None).write();
+    let mut ranges = BTreeSet::new();
+    for file in fs::read_dir(dir.parent().unwrap()).unwrap().map(Result::unwrap) {
+        if file.path().extension().is_some_and(|e| e == "json") {
+            let note = reader::parse(&fs::read(file.path()).unwrap()).unwrap();
+            let n = |k| note.get(k).unwrap().as_u64().unwrap();
+            ranges.insert((note.get("prefix").is_some(), n("from"), n("to"), n("count")));
+        }
+    }
+    assert_eq!(ranges, [(false,at(1,2),at(1,2),1),(false,at(3,2),at(3,2),1),(true,6,6,1)].into(),
+        "the cut must preserve each claimed range and report the unclaimed suffix as local");
+    assert!(first.try_write(&Ordered { reservation: missing, checkpoint: None, record: Record::Reload(vec![]) }, |_| ()),
+        "an absolute reservation can still become durable after the cut");
+    assert!(read_rows(&dir).unwrap().iter().all(|r| r.get("order").and_then(Value::as_u64) != Some(at(3,1))),
+        "a previous gap must leave the new life without a base");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn damaged_life_claim_recovers_from_the_log_and_replaces_the_file() {
+    let root = temp();
+    for case in ["empty", "garbage", "invalid-utf8", "out-of-range", #[cfg(unix)] "link"] {
+        let dir = root.join(case).join("journal");
+        fs::create_dir_all(&dir).unwrap();
+        let life = dir.join("life");
+        fs::write(&life, "2").unwrap();
+        let (seed, writer) = Journal::channel(dir.clone(), Arc::default(), 1, Arc::new(|_| ()));
+        seed.send(Record::Reload(vec![]));
+        assert!(writer.try_write(&writer.rx.recv().unwrap(), |s| panic!("{s}")));
+
+        match case {
+            "empty" => fs::write(&life, []).unwrap(),
+            "garbage" => fs::write(&life, "private damaged claim contents").unwrap(),
+            "invalid-utf8" => fs::write(&life, [0xff]).unwrap(),
+            "out-of-range" => fs::write(&life, (LAST_LIFE + 1).to_string()).unwrap(),
+            #[cfg(unix)]
+            "link" => {
+                fs::remove_file(&life).unwrap();
+                fs::write(dir.join("target"), LAST_LIFE.to_string()).unwrap();
+                std::os::unix::fs::symlink(dir.join("target"), &life).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let (j, w) = Journal::channel(dir.clone(), Arc::default(), 1, Arc::new(|_| ()));
+        j.send(call());
+        let row = w.rx.recv().unwrap();
+        let mut logs = Vec::new();
+        // The failed publication leaves the damaged claim in place for a second read.
+        fs::create_dir(dir.join("life.tmp")).unwrap();
+        assert!(w.append(&row, &mut |s| logs.push(s)).is_err());
+        fs::remove_dir(dir.join("life.tmp")).unwrap();
+        assert!(w.try_write(&row, |s| logs.push(s)), "{case}: a damaged claim must let the writer record");
+        assert_eq!(logs, [format!("journal: {}: InvalidData", life.display())], "{case}: log only the path and kind, once");
+        let orders: Vec<_> = read_rows(&dir).unwrap().iter().map(|r| r.get("order").unwrap().as_u64().unwrap()).collect();
+        assert_eq!(orders, [at(3,1), at(4,1)], "{case}: claim from the highest life in the log");
+        assert!(fs::symlink_metadata(&life).unwrap().is_file());
+        assert_eq!(fs::read_to_string(&life).unwrap(), "4");
+        if case == "link" { assert_eq!(fs::read_to_string(dir.join("target")).unwrap(), LAST_LIFE.to_string()); }
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_spent_torn_marker_local_keeps_its_life_dense_after_a_peer_repairs_the_fragment() {
+    for prepared in [false, true] { spent_torn_marker_after_peer_repair(prepared); }
+}
+
+fn spent_torn_marker_after_peer_repair(prepared: bool) {
+    let root = temp();
+    let dir = root.join("plate/journal");
+    let channel = || Journal::channel(dir.clone(), Arc::default(), 4, Arc::new(|_| ()));
+    let write = |w: &Writer| assert!(w.try_write(&w.rx.try_recv().unwrap(), |_| ()), "the queued row must sync");
+    let (a, mut first) = channel();
+    first.block_bits = 3;
+    a.send(Record::Checkpoint { manifest: None, files: Arc::default() });
+    write(&first);
+    let (b, second) = channel();
+    if prepared { second.prepare(&mut |_| ()).unwrap(); }
+
+    let at_byte = fs::metadata(dir.join(LOG)).unwrap().len();
+    OpenOptions::new().append(true).open(dir.join(LOG)).unwrap().write_all(br#"{"kind":"call""#).unwrap();
+    a.send(Record::Reload(vec![Change::whole("part".into(), None, Some(Arc::from(b"recovered file".as_slice())))]));
+    let retry = first.rx.try_recv().unwrap();
+    // Blocking torn.tmp fails staging after allocation. Blocking torn.pending
+    // would fail the earlier tail check before the writer takes a local.
+    let staging = dir.join("torn.tmp");
+    fs::create_dir(&staging).unwrap();
+    assert!(!first.try_write(&retry, |_| ()), "the blocked marker stage must fail");
+    assert_eq!(first.torn_local.get(), Some(3));
+    assert_eq!(a.send(Record::Reload(vec![])), 4, "a later reservation must pin the spent local");
+    fs::remove_dir(&staging).unwrap();
+    b.send(Record::Reload(vec![]));
+    write(&second);
+    let notes = loss::Note::cut(&dir, &mut a.progress.orders.lock().unwrap()).unwrap();
+    loss::Attempt::new(notes, &dir, None).write();
+    assert!(first.try_write(&retry, |_| ()), "the original producer row must survive retry");
+    write(&first);
+    for _ in 5..=8 { a.send(Record::Reload(vec![])); write(&first); }
+    let (_, consumer) = channel();
+    consumer.recover_notes(&mut |_| ()).unwrap();
+
+    let mut rows = BTreeMap::new();
+    let mut damage = Vec::new();
+    scan(File::open(dir.join(LOG)).unwrap(), reader::parse, |offset, row| match row {
+        Some(r) => { rows.insert(r.get("order").unwrap().as_u64().unwrap(), r); }
+        None => damage.push(offset),
+    }).unwrap();
+    assert_eq!(damage, [at_byte], "only the original fragment may be a diagnostic");
+    assert_eq!(rows.values().filter(|r| torn_range(r).is_some()).count(), 1, "the fragment gets one torn marker");
+    assert!(rows.range(at(1,1)..=at(1,7)).map(|(&n, _)| n).eq(at(1,1)..=at(1,7)), "life 1 must be dense");
+    let spent = &rows[&at(1,3)];
+    assert_eq!(loss::file_range(spent), Some((at(1,3), at(1,3))));
+    assert_eq!(spent.get("count").and_then(Value::as_u64), Some(0), "the spent local must report zero loss");
+    let recovered = rows.values().find(|r| r.get("note").is_some()).expect("the cut must be acknowledged");
+    assert_eq!(recovered.get("count").and_then(Value::as_u64), Some(0), "both producer retries in the cut landed");
+    assert_eq!(rows[&at(3,1)].get("kind").and_then(Value::as_str), Some("checkpoint"), "rollover must publish the full base");
+    for order in [at(1,3), at(3,1), at(3,2)] {
+        let copy = root.join(order.to_string());
+        rebuild(&dir, Some(order), &copy).expect("the spent local and rolled life must replay without a gap");
+        assert_eq!(fs::read(copy.join("part")).unwrap(), b"recovered file");
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn exhausted_writer_lives_report_once_and_keep_the_row_pending() {
+    let dir = temp();
+    fs::write(dir.join("life"), LAST_LIFE.to_string()).unwrap();
+    let (j, w) = Journal::channel(dir.clone(), Arc::default(), 1, Arc::new(|_| ()));
+    j.send(call());
+    let row = w.rx.recv().unwrap();
+    let mut logs = Vec::new();
+    for _ in 0..2 {
+        assert!(!w.try_write(&row, |s| logs.push(s)), "an exhausted journal must refuse the append");
+        assert_eq!(w.progress.health(), Health::Failing(Failure::NoFreeLives), "the Journal tab must receive the distinct failure");
+        assert_eq!(w.progress.pending(), 1, "the failed row must stay outstanding for retry");
+    }
+    assert_eq!(logs.len(), 1);
+    assert!(logs[0].contains("this journal has no free writer lives"));
+    assert!(!dir.join(LOG).exists(), "exhaustion must not append a marker or row");
+    assert_eq!(fs::read_to_string(dir.join("life")).unwrap(), LAST_LIFE.to_string());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn rollback_truncates_a_failed_append_and_the_next_row_parses() {
+    let dir = temp();
+    let path = dir.join(LOG);
+    fs::write(&path, b"{\"kind\":\"reload\",\"changes\":[],\"order\":1}\n").unwrap();
+    let at = fs::metadata(&path).unwrap().len();
+    // The writer's failed append leaves part of a row through its append-only handle.
+    OpenOptions::new().append(true).open(&path).unwrap().write_all(b"{\"kind\":\"rel").unwrap();
+    roll_back(&path, at).expect("the rollback must shorten the log on every platform");
+    assert_eq!(fs::metadata(&path).unwrap().len(), at, "the partial row must be gone");
+    let (journal, writer) = Journal::channel(dir.clone(), Arc::default(), 1, Arc::new(|_| ()));
+    journal.send(call());
+    let mut lines = Vec::new();
+    assert!(writer.try_write(&writer.rx.recv().unwrap(), |line| lines.push(line)), "the next append must succeed");
+    assert!(lines.is_empty(), "a clean rollback leaves nothing to repair or report");
+    let rows = read_rows(&dir).unwrap();
+    assert_eq!(rows.len(), 2, "the old row and the new one, with no torn marker");
+    assert_eq!(rows[1].get("kind").and_then(Value::as_str), Some("call"));
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -52,7 +502,7 @@ fn append_failure_reports_only_path_and_kind_then_retries_the_same_record() {
     for _ in 0..2 {
         assert!(!writer.try_write(&row, |line| lines.push(line)));
         assert!(progress.write_error());
-        assert_eq!(progress.health(), Health::Failing(kind));
+        assert_eq!(progress.health(), Health::Failing(kind.into()));
         assert_eq!(progress.pending(), 1);
     }
     assert_eq!(lines, [format!("journal: {}: {kind:?}", path.display())]);
@@ -123,7 +573,7 @@ fn rebuild_applies_only_the_requested_prefix() {
     let change = |before: &[u8], after: &[u8]| Change::whole(name.into(), Some(before), Some(Arc::from(after)));
     journal.send(Record::Checkpoint { manifest: None, files: Arc::new([(name.into(), Arc::from(&b"one"[..]))].into()) });
     let call_id = journal.send(call());
-    let at = journal.send(Record::Effect { call: None, foreign: None, seq: 7, actor: s("person"), label: "type".into(), action: None, changes: vec![Change {
+    let effect = journal.send(Record::Effect { call: None, foreign: None, seq: 7, actor: s("person"), label: "type".into(), action: None, changes: vec![Change {
         name: name.into(), before: Some(sha256_hex(b"one")), after: Some(sha256_hex(b"once")),
         edits: vec![(2, 2, "c".into())], blob: None,
     }] });
@@ -132,7 +582,7 @@ fn rebuild_applies_only_the_requested_prefix() {
     journal.send(Record::Reload(vec![change(b"one", b"outside")]));
     drop(journal);
     writer.run();
-    for (bound, folder, expected) in [(Some(at), "point", "once"), (None, "final", "outside")] {
+    for (bound, folder, expected) in [(Some(at(1, effect)), "point", "once"), (None, "final", "outside")] {
         let dest = root.join(folder);
         rebuild(&dir, bound, &dest).unwrap();
         assert_eq!(fs::read_to_string(dest.join(name)).unwrap(), expected);
@@ -217,7 +667,8 @@ fn quit_waits_for_a_refused_call_and_only_overrides_a_write_error() {
             quit.answered();
             assert!(live::quit_for(&mut quit, &plate, no_note, |s| lines.push(s)));
             assert_eq!(lines.len(), 1);
-            assert!(lines[0].contains("3 for ") && lines[0].contains(root.to_str().unwrap()));
+            // The summary escapes paths, which doubles a Windows separator.
+            assert!(lines[0].contains("3 for ") && lines[0].contains(&root.display().to_string().escape_debug().to_string()));
             assert!(!live::quit_for(&mut quit, &plate, no_note, |_| panic!("duplicate exit")));
             fs::remove_file(&dir).unwrap();
         } else {
@@ -414,7 +865,7 @@ fn loss_note_discounts_a_retry_that_became_durable_before_exit() {
             (journal, writer)
         };
         let (j, w) = channel();
-        assert_eq!(w.prepare(&mut |_| ()).unwrap(), 0);
+        assert_eq!(w.prepare(&mut |_| ()).unwrap(), at(1, 0));
         j.send(Record::Checkpoint { manifest: None, files: Arc::default() });
         let row = w.rx.recv().unwrap();
         let second = j.reserve();
@@ -427,11 +878,11 @@ fn loss_note_discounts_a_retry_that_became_durable_before_exit() {
         }
         drop((j, w));
         let (_, w) = channel();
-        assert_eq!(w.prepare(&mut |_| ()).unwrap(), 3);
+        assert_eq!(w.prepare(&mut |_| ()).unwrap(), at(2, 1));
         let rows = read_rows(&dir).unwrap();
         let loss = rows.iter().find(|r| r.get("cause").and_then(Value::as_str) == Some("unwritten")).unwrap();
         let (count, from) = if all { (0, 1) } else { (1, 2) };
-        for (key, n) in [("count", count), ("from", from), ("to", 2)] {
+        for (key, n) in [("count", count), ("from", at(1, from)), ("to", at(1, 2))] {
             assert_eq!(loss.get(key).and_then(Value::as_u64), Some(n));
         }
         assert_eq!(rebuild(&dir, None, &root.join("copy")).is_ok(), all);
@@ -459,14 +910,14 @@ fn malformed_loss_note_is_logged_once_and_the_plate_keeps_recording() {
         assert!(writer.try_write(&writer.rx.recv().unwrap(), |line| lines.push(line)));
     }
     assert_eq!(lines.len(), 1);
-    assert!(lines[0].contains(path.to_str().unwrap()));
+    assert!(lines[0].contains(&format!("{path:?}")), "the skipped note is named by its escaped path");
     assert!(!lines[0].contains("unreadable"));
     assert_eq!(fs::read(&path).unwrap(), b"{unreadable");
     let rows = read_rows(&dir).unwrap();
     assert_eq!(rows.len(), 2);
     for (i, row) in rows.iter().enumerate() {
         assert_eq!(row.get("kind").and_then(Value::as_str), Some("call"));
-        assert_eq!(row.get("order").and_then(Value::as_u64), Some(i as u64 + 1));
+        assert_eq!(row.get("order").and_then(Value::as_u64), Some(at(i as u64 + 1, 1)));
     }
     fs::remove_dir_all(root).unwrap();
 }
@@ -492,12 +943,12 @@ fn unappliable_loss_note_leaves_room_for_valid_notes_and_calls() {
     assert!(writer.try_write(&writer.rx.recv().unwrap(), |line| lines.push(line)));
     assert!(stuck.exists() && !good.exists());
     assert_eq!(lines.len(), 1);
-    assert!(lines[0].contains(stuck.to_str().unwrap()));
+    assert!(lines[0].contains(&format!("{stuck:?}")), "the skipped note is named by its escaped path");
     let rows = read_rows(&dir).unwrap();
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].get("note").and_then(Value::as_str), Some("b"));
     assert_eq!(rows[1].get("kind").and_then(Value::as_str), Some("call"));
-    assert_eq!(rows[1].get("order").and_then(Value::as_u64), Some(3));
+    assert_eq!(rows[1].get("order").and_then(Value::as_u64), Some(at(1, 2)));
     fs::remove_dir_all(root).unwrap();
 }
 

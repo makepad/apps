@@ -316,18 +316,17 @@ mod tests {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let mut desk = Desk::default();
         let word = PrepareControl::default();
-        let worker = word.clone();
         let (done, completed) = channel();
         // Listen uses the jobs list, outside the tool-preparation queue.
-        let request = desk.jobs.spawn(&cx, Class::Visible, Some(word.clone()), move || {
+        let request = desk.jobs.start_job(&cx, word.clone(), move |worker| async move {
             let source = "use mod.score.*\nmod.std.log(\"held_chat_score_evaluation\")\nlet sum = 0\nfor i in 0..2048 { sum += i }\nScore{}";
             let result = read_document_controlled(source, &worker);
             done.send(matches!(result, Err(LoadError::Cancelled))).unwrap();
             result.map(|_| Json::Null).map_err(|error| error.to_string())
         });
         let other = PrepareControl::default();
-        let Answer::Later(independent) = desk.jobs.submit_tool(&cx, "score_text", None, Some(other.clone()),
-            || Ok(PreparedTool::Reply(Json::Null))) else { panic!("the independent tool must be admitted") };
+        let Answer::Later(independent) = desk.jobs.submit_tool(&cx, "score_text", None, other.clone(),
+            |_| async { Ok(PreparedTool::Reply(Json::Null)) }) else { panic!("the independent tool must be admitted") };
         let release = entry.recv_timeout(Duration::from_secs(10)).expect("the score VM reached its log call");
         let (port, link) = AiServicePort::in_process(manifest()).unwrap();
         let ServiceUp::Register { port_tag, .. } = link.up.try_recv().unwrap().msg else { panic!("missing port registration") };

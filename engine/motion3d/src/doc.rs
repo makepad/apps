@@ -570,12 +570,16 @@ impl Scene3dDoc {
         self.audio = Some(now);
     }
 
-    /// Whether a shader material's hooks sample the 2D layer `name` with
-    /// gradients or at a level (`self.name.sample_grad(` / `.sample_lod(`):
-    /// the layer's picture then carries a mip chain.
+    /// Whether a shader material's hooks, or a post pass that reads it,
+    /// sample the 2D layer `name` with gradients or at a level
+    /// (`self.name.sample_grad(` / `.sample_lod(`): the layer's picture then
+    /// carries a mip chain.
     pub fn samples_minified(&self, name: &str) -> bool {
+        fn calls(text: &str, name: &str) -> bool {
+            [".sample_grad(", ".sample_lod("].iter().any(|call| text.contains(&format!("self.{name}{call}")))
+        }
         fn hooks_sample(m: &MaterialDef, name: &str) -> bool {
-            m.shader.as_ref().is_some_and(|h| h.fields.iter().any(|(_, text)| [".sample_grad(", ".sample_lod("].iter().any(|call| text.contains(&format!("self.{name}{call}")))))
+            m.shader.as_ref().is_some_and(|h| h.fields.iter().any(|(_, text)| calls(text, name)))
         }
         fn node_samples(n: &NodeDef, name: &str) -> bool {
             let own = match &n.kind {
@@ -586,7 +590,11 @@ impl Scene3dDoc {
             };
             own || n.children.iter().any(|c| node_samples(c, name))
         }
-        node_samples(&self.def.root, name)
+        // `post: [Pass{reads: ["name"] pixel: fn() -> vec4 {..}}]`, its pixel fn or a helper.
+        let in_post = self.def.post.graph.iter().any(|p| {
+            p.decl.reads.iter().any(|r| r == name) && (calls(p.decl.pixel.text(), name) || p.decl.helpers.iter().any(|h| calls(h.code.text(), name)))
+        });
+        node_samples(&self.def.root, name) || in_post
     }
 
     /// A new evaluation (frame or sub-frame) begins: what `memo()` kept for

@@ -188,7 +188,7 @@ fn the_audio_root_plays_the_score_slot_through_its_score_node() {
     use makepad_audio_engine::feed::{automation_feed, loop_feed, tempo_feed};
     use makepad_score_live::compose::Composer;
     let source = makepad_score_live::templates::template("techno").unwrap();
-    let loaded = makepad_score_live::model::load(source).unwrap();
+    let loaded = makepad_score_live::model::load_controlled(source, &makepad_score_live::PrepareControl::default()).unwrap();
     let doc = loaded.doc.clone();
     let bpm = makepad_score_live::render::transport_bpm(&doc);
     // Its own slot (the other tests' roots play `score`, empty).

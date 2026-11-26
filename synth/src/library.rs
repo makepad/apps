@@ -218,7 +218,7 @@ mod tests {
     #[test]
     fn a_title_is_the_label_else_the_file_name() {
         let blank = makepad_score_live::templates::template("techno").unwrap();
-        let label = makepad_score_live::ScoreDoc::load(blank).unwrap().label.clone();
+        let label = makepad_score_live::ScoreDoc::load_controlled(blank, &makepad_score_live::PrepareControl::default()).unwrap().label.clone();
         assert_eq!(title_of(blank, Path::new("x.score")), if label.is_empty() { "x".to_string() } else { label });
         assert_eq!(title_of("not a score", Path::new("/a/night_drive.score")), "night drive");
     }

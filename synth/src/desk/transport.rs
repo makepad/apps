@@ -102,7 +102,7 @@ Score{label: "t" clock kit kick intro drop arrange: [intro drop intro]}
 "#;
 
     fn piece() -> Arrangement {
-        Arrangement::of(&ScoreDoc::load(PIECE).expect("the piece loads"))
+        Arrangement::of(&ScoreDoc::load_controlled(PIECE, &makepad_score_live::PrepareControl::default()).expect("the piece loads"))
     }
 
     #[test]
@@ -129,7 +129,7 @@ Score{label: "t" clock kit kick intro drop arrange: [intro drop intro]}
 
     #[test]
     fn a_score_of_loops_scrubs_its_longest_cycle() {
-        let doc = ScoreDoc::load(PIECE).expect("the piece loads");
+        let doc = ScoreDoc::load_controlled(PIECE, &makepad_score_live::PrepareControl::default()).expect("the piece loads");
         let c = Arrangement::cycle(&doc, 14.0);
         assert!(c.cycle);
         assert_eq!(c.bands.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), vec!["1", "2", "3", "4"]);

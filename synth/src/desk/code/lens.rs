@@ -897,7 +897,7 @@ mod tests {
     fn a_shader_lens_shows_its_params_as_declared() {
         let code = "let cutoff = param(900, 30, 16000, {unit: hz curve: log label: Cutoff})\nlet res = param(0.5, 0, 0.98, {unit: percent})\nlet wave = param(saw, {choices: [saw square]})\nlet drive = param(1, 1, 8)\nfn voice() { vec2(cutoff * res * wave * drive, 0) }";
         let src = format!("use mod.score.*\nlet clock = Clock{{}}\nlet lead = Shader{{code: {code:?} res: 0.35 wave: @square}}\nlet line = Loop{{play: lead beats: 1 notes: [[0 @c4 0.5 1]]}}\nScore{{clock lead line}}\n");
-        let doc = ScoreDoc::load(&src).expect("loads");
+        let doc = ScoreDoc::load_controlled(&src, &makepad_score_live::PrepareControl::default()).expect("loads");
         let lenses = build(&doc, &src, &source::outline(&src), &Folds::default(), &Palette::HOUSE);
         let lead = lenses.lenses.iter().find(|l| l.node == "lead").expect("a lens for the shader");
         let LensKind::Inst { modules, .. } = &lead.kind else { panic!("an instrument lens") };
@@ -908,7 +908,7 @@ mod tests {
     #[test]
     fn every_node_gets_a_lens_with_knobs_from_the_tables() {
         let src = makepad_score_live::templates::template("techno").expect("the techno template");
-        let doc = ScoreDoc::load(src).expect("loads");
+        let doc = ScoreDoc::load_controlled(src, &makepad_score_live::PrepareControl::default()).expect("loads");
         let outline = source::outline(src);
         let lenses = build(&doc, src, &outline, &Folds::default(), &Palette::HOUSE);
         assert!(lenses.lenses.iter().any(|l| matches!(l.kind, LensKind::Clock { .. })));
@@ -931,7 +931,7 @@ mod tests {
     #[test]
     fn midi_in_and_arp_cards_come_from_their_tables() {
         let src = "use mod.score.*\nlet clock = Clock{bpm: 120}\nlet s = Synth{preset: @pluck}\nlet keys = MidiIn{device: \"Keystation\" channel: 2}\nlet arp = Arp{in: keys pattern: @updown rate: 1/16 octaves: 2}\nlet l = Loop{play: s in: arp}\nScore{clock s keys arp l}\n";
-        let doc = ScoreDoc::load(src).expect("loads");
+        let doc = ScoreDoc::load_controlled(src, &makepad_score_live::PrepareControl::default()).expect("loads");
         let outline = source::outline(src);
         let lenses = build(&doc, src, &outline, &Folds::default(), &Palette::HOUSE);
         let keys = lenses.lenses.iter().find(|l| l.node == "keys").expect("the MidiIn's lens");
@@ -948,7 +948,7 @@ mod tests {
     #[test]
     fn a_synth_is_modules_in_signal_order_with_fixed_knobs() {
         let src = "use mod.score.*\nlet clock = Clock{bpm: 120}\nlet s = Synth{preset: @acid release: 0.4 cutoff: 900}\nlet l = Loop{play: s hits: \"x...\"}\nScore{clock s l}\n";
-        let doc = ScoreDoc::load(src).expect("loads");
+        let doc = ScoreDoc::load_controlled(src, &makepad_score_live::PrepareControl::default()).expect("loads");
         let outline = source::outline(src);
         let lenses = build(&doc, src, &outline, &Folds::default(), &Palette::HOUSE);
         let synth = lenses.lenses.iter().find(|l| l.node == "s").expect("the synth's lens");

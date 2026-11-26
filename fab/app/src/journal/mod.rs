@@ -40,20 +40,66 @@ const LOCK: &str = "records.lock";
 #[cfg(test)]
 pub(crate) fn at(life: u64, n: u64) -> u64 { (life << LIFE_BITS) + n }
 const LOG: &str = "records.jsonl";
+const INCARNATION: &str = "incarnation";
 const REPAIR: &str = "torn.pending";
 const RECORD_DEPTH: u32 = makepad_strict_json::TOOL_JSON_DEPTH + 4;
 
 fn invalid() -> io::Error { io::Error::from(io::ErrorKind::InvalidData) }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Incarnation(u128);
+
+impl Incarnation {
+    fn mint() -> Self {
+        static SERIAL: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+        let allocation = Box::new(0u8);
+        let seed = format!("{nanos}:{}:{serial}:{:p}", std::process::id(), &*allocation);
+        let digest = makepad_core_util::sha256::sha256(seed.as_bytes());
+        Self(u128::from_be_bytes(digest[..16].try_into().unwrap()))
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        if text.len() != 32 || !text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) { return None }
+        u128::from_str_radix(text, 16).ok().map(Self)
+    }
+
+    fn read(mut file: &File) -> io::Result<Option<Self>> {
+        if file.metadata()?.len() != 32 { return Ok(None) }
+        let mut bytes = [0; 32];
+        file.read_exact(&mut bytes)?;
+        Ok(std::str::from_utf8(&bytes).ok().and_then(Self::parse))
+    }
+}
+
+impl std::fmt::Display for Incarnation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{:032x}", self.0) }
+}
+
+// Windows needs write access and directory semantics to flush a newly published name.
+fn sync_parent(dir: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use makepad_windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+        OpenOptions::new().write(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0).open(dir)?.sync_all()?;
+    }
+    loss::sync_dir(dir)
+}
+
 /// Opens a regular file for reading without following a symlink at its final component.
 pub(super) fn open_regular(path: &Path) -> io::Result<Option<File>> {
+    open_regular_with(path, OpenOptions::new().read(true))
+}
+
+fn open_regular_with(path: &Path, options: &mut OpenOptions) -> io::Result<Option<File>> {
     let before = match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_file() => meta,
         Ok(_) => return Err(invalid()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    let mut options = OpenOptions::new();
-    options.read(true);
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
@@ -284,18 +330,22 @@ pub(crate) struct Journal {
 pub enum Health { Ok, Failing(Failure) }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Failure { Io(io::ErrorKind), NoFreeLives }
+pub enum Failure { Io(io::ErrorKind), NoFreeLives, IncarnationChanged }
 
 impl From<io::ErrorKind> for Failure {
     fn from(kind: io::ErrorKind) -> Self { Self::Io(kind) }
 }
 
-#[derive(Debug)]
-struct NoFreeLives;
-impl std::fmt::Display for NoFreeLives {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("this journal has no free writer lives") }
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(kind) => write!(f, "{kind:?}"),
+            Self::NoFreeLives => f.write_str("this journal has no free writer lives"),
+            Self::IncarnationChanged => f.write_str("this writer's journal incarnation changed"),
+        }
+    }
 }
-impl std::error::Error for NoFreeLives {}
+impl std::error::Error for Failure {}
 
 #[derive(Clone, Copy)]
 struct Segment {
@@ -332,6 +382,7 @@ struct Orders {
     outstanding: BTreeSet<u64>,
     waiters: Vec<live::SettleWaiter>,
     segments: Arc<Segments>,
+    incarnation: Option<Incarnation>,
     cut_without_prefix: bool,
 }
 
@@ -384,6 +435,8 @@ struct Writer {
     counter: Arc<AtomicU64>,
     block_bits: u32,
     life: Cell<Option<u64>>,
+    incarnation_changed: Cell<bool>,
+    warned_incarnation: Cell<bool>,
     warned_life: Cell<bool>,
     warned_lock: Cell<bool>,
     // A failed rollback's kind, reported with the append's own failure.
@@ -529,6 +582,7 @@ impl Journal {
             lifetime: RefCell::default(), handles: OnceCell::new(), create_plate: true,
             marker_pending: Cell::new(false),
             block_bits: LIFE_BITS, life: Cell::new(None), warned_life: Cell::new(false), warned_lock: Cell::new(false),
+            incarnation_changed: Cell::new(false), warned_incarnation: Cell::new(false),
             rollback_failed: Cell::new(None), warned_rollback: Cell::new(false), pending_bases: RefCell::default(), torn_local: Cell::new(None) })
     }
 
@@ -554,13 +608,12 @@ impl Writer {
                 log(format!("journal: {}: rollback failed: {kind:?}; the next append repairs the tail", self.dir.join(LOG).display()));
             }
         }
-        let exhausted = error.get_ref().is_some_and(|cause| cause.is::<NoFreeLives>());
-        let failure = if exhausted { Failure::NoFreeLives } else { Failure::Io(error.kind()) };
+        let failure = error.get_ref().and_then(|cause| cause.downcast_ref::<Failure>()).copied()
+            .unwrap_or(Failure::Io(error.kind()));
         let health = Health::Failing(failure);
         let previous = std::mem::replace(&mut *self.progress.health.lock().unwrap(), health);
-        if !self.progress.write_error.swap(true, Ordering::AcqRel) || (exhausted && previous != health) {
-            let reason = if exhausted { NoFreeLives.to_string() } else { format!("{:?}", error.kind()) };
-            log(format!("journal: {}: {reason}", self.dir.join(LOG).display()));
+        if !self.progress.write_error.swap(true, Ordering::AcqRel) || (!matches!(failure, Failure::Io(_)) && previous != health) {
+            log(format!("journal: {}: {failure}", self.dir.join(LOG).display()));
         }
     }
 
@@ -600,13 +653,7 @@ impl Writer {
         #[cfg(test)]
         tests::probe("marker sync")?;
         marker.sync_all()?;
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            use makepad_windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
-            OpenOptions::new().write(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0).open(plate)?.sync_all()?;
-        }
-        loss::sync_dir(plate)?;
+        sync_parent(plate)?;
         Ok(marker)
     }
 
@@ -671,7 +718,12 @@ impl Writer {
     }
 
     fn row_lock(&self, file: Arc<File>, log: &mut impl FnMut(String)) -> io::Result<RowLock> {
-        let result = match file.try_lock() {
+        let try_lock = || {
+            #[cfg(test)]
+            tests::probe("row try").map_err(fs::TryLockError::Error)?;
+            file.try_lock()
+        };
+        let result = match try_lock() {
             Ok(()) => Ok(()),
             Err(fs::TryLockError::WouldBlock) => {
                 self.progress.lock_waits.fetch_add(1, Ordering::Release);
@@ -690,6 +742,7 @@ impl Writer {
     }
 
     fn enter(&self, recovery: bool, log: &mut impl FnMut(String)) -> io::Result<Option<RowLock>> {
+        if self.incarnation_changed.get() { return Err(io::Error::other(Failure::IncarnationChanged)) }
         let plate = self.dir.parent().ok_or_else(invalid)?;
         if let Some(handles) = self.handles.get() {
             let lock = self.row_lock(handles.row.clone(), log)?;
@@ -744,6 +797,50 @@ impl Writer {
         self.enter(false, log)?.ok_or_else(invalid)
     }
 
+    fn incarnation(&self, _lock: &RowLock, log: &mut impl FnMut(String)) -> io::Result<Incarnation> {
+        let path = self.dir.join(INCARNATION);
+        let bound = self.progress.orders.lock().unwrap().incarnation;
+        // Windows requires write access for the initial flush. Subsequent identity checks only read.
+        let file = open_regular_with(&path, OpenOptions::new().read(true).write(cfg!(windows) && bound.is_none()))?;
+        let found = file.as_ref().map(Incarnation::read).transpose()?.flatten();
+        if let Some(id) = bound {
+            if found == bound { return Ok(id) }
+            // Even restoring the old name or bytes cannot revive a displaced writer.
+            self.incarnation_changed.set(true);
+            return Err(io::Error::other(Failure::IncarnationChanged))
+        }
+
+        let id = match (file, found) {
+            (Some(file), Some(id)) => {
+                // A previous creator may have died after writing the complete id but before sync.
+                file.sync_all()?;
+                id
+            }
+            (file, _) => {
+                // Without working locks, concurrent creators can replace a fresh id.
+                // The displaced writer fails permanently with IncarnationChanged. Its loss
+                // note accounts for unwritten rows, and replacing the id leaves the log intact.
+                if let Some(invalid_file) = file {
+                    drop(invalid_file);
+                    if !self.warned_incarnation.replace(true) {
+                        log(format!("journal: replacing invalid incarnation at {path:?}"));
+                    }
+                    fs::remove_file(&path)?;
+                }
+                let id = Incarnation::mint();
+                let mut file = File::create_new(&path)?;
+                file.write_all(id.to_string().as_bytes())?;
+                file.sync_all()?;
+                id
+            }
+        };
+        #[cfg(test)]
+        tests::probe("incarnation directory sync")?;
+        sync_parent(&self.dir)?;
+        self.progress.orders.lock().unwrap().incarnation = Some(id);
+        Ok(id)
+    }
+
     fn claim(&self, highest: u64, log: &mut impl FnMut(String)) -> io::Result<u64> {
         let path = self.dir.join("life");
         let previous = open_regular(&path).and_then(|file| {
@@ -758,7 +855,7 @@ impl Writer {
             0
         });
         let used = previous.max(highest >> LIFE_BITS);
-        if used >= LAST_LIFE { return Err(io::Error::other(NoFreeLives)) }
+        if used >= LAST_LIFE { return Err(io::Error::other(Failure::NoFreeLives)) }
         let life = used + 1;
         let tmp = path.with_extension("tmp");
         match fs::remove_file(&tmp) {
@@ -808,8 +905,8 @@ impl Writer {
     }
 
     fn prepare(&self, log: &mut impl FnMut(String)) -> io::Result<u64> {
-        let _lock = self.append_lock(log)?;
-        self.prepare_locked(false, log).inspect_err(|e| self.report_failure(e, log))
+        let lock = self.append_lock(log)?;
+        self.prepare_locked(&lock, false, log).inspect_err(|e| self.report_failure(e, log))
     }
 
     fn recover_notes(&self, log: &mut impl FnMut(String)) -> io::Result<()> {
@@ -821,17 +918,20 @@ impl Writer {
                 _ => {}
             }
         }
-        let Some(_lock) = self.enter(true, log)? else { return Ok(()) };
-        self.prepare_locked(true, log).inspect_err(|e| self.report_failure(e, log)).map(|_| ())
+        let Some(lock) = self.enter(true, log)? else { return Ok(()) };
+        self.prepare_locked(&lock, true, log).inspect_err(|e| self.report_failure(e, log)).map(|_| ())
     }
 
-    fn prepare_locked(&self, notes_only: bool, log: &mut impl FnMut(String)) -> io::Result<u64> {
-        {
+    fn prepare_locked(&self, lock: &RowLock, notes_only: bool, log: &mut impl FnMut(String)) -> io::Result<u64> {
+        let claimed = {
             let orders = self.progress.orders.lock().unwrap();
-            if let Some(s) = orders.segments.0.first() { return Ok(s.base - 1) }
-            if orders.cut_without_prefix { return Err(io::ErrorKind::Interrupted.into()) }
-        }
-        let mut recovery = loss::Recovery::load(&self.dir, self.settings.as_deref(), log);
+            let base = orders.segments.0.first().map(|s| s.base - 1);
+            if base.is_none() && orders.cut_without_prefix { return Err(io::ErrorKind::Interrupted.into()) }
+            base
+        };
+        let incarnation = self.incarnation(lock, log)?;
+        if let Some(base) = claimed { return Ok(base) }
+        let mut recovery = loss::Recovery::load(&self.dir, incarnation, self.settings.as_deref(), log);
         if notes_only && recovery.is_empty() { return Ok(0) }
         // The forced-quit cut may have published this very writer's local note
         // during discovery. Leave it for the next writer.
@@ -847,7 +947,7 @@ impl Writer {
             highest = self.next_startup_order(&mut highest, log)?;
             self.repair(tail, scan.after, highest, false)?;
         }
-        highest = recovery.finish(self, highest, log);
+        highest = recovery.finish(self, incarnation, highest, log);
         let mut orders = self.progress.orders.lock().unwrap();
         if orders.cut_without_prefix { return Err(io::ErrorKind::Interrupted.into()) }
         let capacity = self.capacity() - (highest & LIFE_MASK);
@@ -890,14 +990,20 @@ impl Writer {
             _ => "complete",
         };
         log(format!("journal: {}: rollover replay ended ({rows} rows, {} ms, {outcome})", self.dir.display(), start.elapsed().as_millis()));
-        *lock = Some(self.append_lock(log)?);
+        let reacquired = self.append_lock(log)?;
+        self.incarnation(&reacquired, log)?;
+        *lock = Some(reacquired);
         base.snapshot = Some(result?);
         Ok(())
     }
 
     fn claim_segment(&self, previous: Segment, log: &mut impl FnMut(String)) -> io::Result<()> {
-        if self.progress.orders.lock().unwrap().cut_without_prefix { return Err(io::ErrorKind::Interrupted.into()) }
-        let mut notes = loss::Recovery::load(&self.dir, self.settings.as_deref(), log);
+        let incarnation = {
+            let orders = self.progress.orders.lock().unwrap();
+            if orders.cut_without_prefix { return Err(io::ErrorKind::Interrupted.into()) }
+            orders.incarnation.ok_or_else(invalid)?
+        };
+        let mut notes = loss::Recovery::load(&self.dir, incarnation, self.settings.as_deref(), log);
         let highest = self.scan_log(&mut notes)?.highest.max(notes.highest());
         let base = self.claim(highest, log)? + 1;
         let mut orders = self.progress.orders.lock().unwrap();
@@ -918,8 +1024,9 @@ impl Writer {
     }
 
     fn append(&self, row: &Ordered, log: &mut impl FnMut(String)) -> io::Result<()> {
-        let mut lock = Some(self.append_lock(log)?);
-        self.prepare_locked(false, log)?;
+        let lock = self.append_lock(log)?;
+        self.prepare_locked(&lock, false, log)?;
+        let mut lock = Some(lock);
         // Another process may have completed our staged repair since the failed
         // append. Its order has already been spent, even if our row still needs a retry.
         if let Some(local) = self.torn_local.get() {

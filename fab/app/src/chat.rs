@@ -612,6 +612,7 @@ pub(crate) mod journal {
         use crate::journal::Failure::*;
         match kind.into() {
             NoFreeLives => "this journal has no free writer lives",
+            IncarnationChanged => "this plate's journal was replaced",
             Io(io::ErrorKind::StorageFull) => "the disk is full",
             Io(io::ErrorKind::PermissionDenied) => "permission was denied",
             Io(io::ErrorKind::NotFound) => "the journal file is missing",

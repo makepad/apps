@@ -911,3 +911,75 @@ fn journal_tab_removes_and_empties_only_confirmed_sessions_and_relists() {
     drop(browser);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn moving_plate_reads_as_missing_and_releases_the_queued_replay_handle() {
+    let root = test_dir();
+    let folder = "saved";
+    let plate = root.join(folder);
+    let dir = plate.join("journal");
+    open_and_record(&dir, "plate.fab.splash");
+    let mut store = Store { folders: Default::default() };
+    let target = Target { folder: folder.into(), generation: 1 };
+    store.refresh(&root, &target, &|| true).unwrap();
+    let browse = Browse { root: &root, target: &target, store: &mut store, current: &|| true };
+    let key = browse.page(Filter::default(), None, 1).unwrap().0.pop().unwrap().key;
+    let (_, abandoned) = browse.replay_record(&key).unwrap();
+    let observed = abandoned.file.clone();
+    drop(abandoned);
+    assert!(observed.lock().unwrap().is_none(), "abandoning a replay must close its handle before unregistering it");
+    let (_, queued) = browse.replay_record(&key).unwrap();
+    let read = log_file(&root, folder).unwrap().unwrap();
+    let p = plate.clone();
+    let (draining, seen) = mpsc::channel();
+    let moving = thread::spawn(move || crate::journal::tests::with_probe(move |point| {
+        if point == "waiting for journal reads" { draining.send(()).unwrap(); }
+        Ok(())
+    }, || MovingPlate::begin(&p).unwrap()));
+    seen.recv().unwrap();
+    assert!(!moving.is_finished(), "a move must wait for the open read");
+    drop(read);
+    let moving = moving.join().unwrap();
+    assert!(matches!(store.refresh(&root, &target, &|| true).unwrap(), Refresh::Replaced));
+    assert!(log_file(&root, folder).unwrap().is_none(), "a moving plate is missing on every reopen");
+    assert!(queued.file().is_err_and(|e| e.kind() == io::ErrorKind::NotFound), "a queued replay must surrender its verified handle");
+    let bin = root.join("trash");
+    fs::rename(&plate, &bin).unwrap();
+    fs::rename(bin, &plate).unwrap();
+    drop(moving);
+    store.refresh(&root, &target, &|| true).unwrap();
+    assert_eq!(store.folders[&target.folder].token(), Some(key.journal), "releasing the move makes the original journal readable again");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn model_host_delete_moves_a_plate_with_a_reader_sample() {
+    let root = test_dir();
+    let (mut session, opening, plate) = crate::journal::tests::saved_opening(&root);
+    let store = session.store.clone().unwrap();
+    let id = session.plate.clone().unwrap();
+    opening.send(crate::journal::tests::call());
+    opening.measured_writer()();
+    let (sample, _) = log_file(&store.root, &id).unwrap().unwrap();
+    let (release, proceed) = mpsc::channel();
+    let reader = thread::spawn(move || { proceed.recv().unwrap(); drop(sample); });
+    let bin = root.join("bin");
+    fs::create_dir(&bin).unwrap();
+    #[cfg(windows)]
+    let draining = release.clone();
+    crate::journal::tests::with_probe(move |_point| {
+        #[cfg(windows)]
+        if _point == "waiting for journal reads" { draining.send(()).unwrap(); }
+        Ok(())
+    }, || crate::model_host::delete_saved_plate(&mut session, &id, std::process::id(), &|path| {
+        fs::rename(path, bin.join(path.file_name().unwrap())).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        if path == plate { release.send(()).unwrap(); }
+        Ok(())
+    })).unwrap();
+    drop(release);
+    reader.join().unwrap();
+    assert!(bin.join(&id).join("journal").join(LOG).is_file() && !plate.exists(),
+        "an in-process sample must allow the plate-folder rename");
+    fs::remove_dir_all(root).unwrap();
+}

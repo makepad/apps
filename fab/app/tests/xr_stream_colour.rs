@@ -70,7 +70,7 @@ fn coloured(app: TestApp, request: &std::path::Path) {
     assert!(reply.contains("red/"), "the part is placed: {reply}");
     let (mut seq, mut best, mut asked, mut log_seen) = (0, 0usize, false, Vec::<String>::new());
     wait_poll(&app, || {
-        if let Ok(t) = app.log_since(seq) {
+        { let t = app.log_since(seq).expect("the app's log");
             seq = t.last_seq;
             log_seen.extend(t.lines.iter().filter(|l| l.contains("xr selftest: ") || l.contains("xr host: dump") || l.contains("tile")).cloned());
             for l in &t.lines {

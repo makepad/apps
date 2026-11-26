@@ -9,7 +9,7 @@ use makepad_widgets_core::*;
 use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::{Arc, Weak}};
 use fab_elec_core::Severity;
 use fab_elec_design::By;
-use fab_elec_view::{snapshot::{ProposalAuthor, ProposalDoc, ProposalId, ProposalState, ProposalView}, ViewAction};
+use fab_elec_view::{snapshot::{ProposalAuthor, ProposalDoc, ProposalId, ProposalState, ProposalView, RunClock}, ViewAction};
 use makepad_git::diff::{diff_lines_bounded, DiffOp};
 
 struct Row {
@@ -18,9 +18,22 @@ struct Row {
     author: String,
     label: Arc<str>,
     state: String,
+    refused: bool,
+    seconds: Option<u64>,
     checks: Option<(usize, usize, bool)>,
     check_enabled: Option<bool>,
     accept_tip: Option<&'static str>,
+}
+
+fn elapsed(clock: &RunClock) -> Option<u64> {
+    clock.started().map(|start| start.elapsed().as_secs())
+}
+
+fn checking_text(seconds: Option<u64>) -> String {
+    match seconds {
+        Some(seconds) => format!("Checking… {seconds} s"),
+        None => "Waiting…".into(),
+    }
 }
 
 impl Row {
@@ -36,13 +49,17 @@ impl Row {
             let count = |level| c.counts.iter().filter(|((_, s), _)| *s == level).map(|(_, n)| n).sum();
             (count(Severity::Error), count(Severity::Warning), c.pending)
         });
+        let seconds = if view.state == ProposalState::Checking { elapsed(&view.run) } else { None };
         let (state, accept_tip) = match &view.state {
             ProposalState::Unchecked => ("Text only, not checked".into(), Some("Check it first")),
-            ProposalState::Checking => ("Checking…".into(), checks.is_none().then_some("Checking…")),
+            ProposalState::Checking => (checking_text(seconds),
+                checks.is_none().then_some(if seconds.is_some() { "Checking…" } else { "Waiting…" })),
             ProposalState::Ready => (String::new(), None),
+            ProposalState::Refused(why) => (format!("Not usable: {why}"), Some("Not usable")),
             ProposalState::Stale(why) => (format!("Out of date: {why}"), Some("Out of date")),
         };
-        Self { id: view.id, shown: view.shown, author, label: view.label.clone(), checks, state, accept_tip,
+        Self { id: view.id, shown: view.shown, author, label: view.label.clone(), checks, state, seconds,
+            refused: matches!(view.state, ProposalState::Refused(_)), accept_tip,
             check_enabled: matches!(view.by, ProposalAuthor::Peer { .. }).then_some(view.state == ProposalState::Unchecked) }
     }
 
@@ -104,6 +121,12 @@ script_mod! {
                     author := FabLabel{}
                 }
                 label := FabLabel{width: Fit{max: FitBound.Rel{base: Base.Full factor: 1.0}}}
+                spinner := LoadingSpinner{visible: false width: 14 height: 14
+                    draw_bg +: {color: fab.color_text_dim stroke_width: 2.0}
+                }
+                refusal := FabLabel{visible: false width: Fit{max: FitBound.Rel{base: Base.Full factor: 1.0}}
+                    draw_text +: {color: fab.color_error}
+                }
                 state := FabLabelDim{width: Fit{max: FitBound.Rel{base: Base.Full factor: 1.0}}}
                 errors := FabLabel{draw_text +: {color: fab.color_error}}
                 warnings := FabLabel{draw_text +: {color: fab.color_warning}}
@@ -251,8 +274,12 @@ impl ShownRow {
         let band = self.widget.widget(cx, ids!(band));
         band.label(cx, ids!(chip.author)).set_text(cx, &self.model.author);
         band.label(cx, ids!(label)).set_text(cx, &self.model.label);
-        band.label(cx, ids!(state)).set_text(cx, &self.model.state);
-        band.widget(cx, ids!(state)).set_visible(cx, !self.model.state.is_empty());
+        let state = if self.model.refused { ids!(refusal) } else { ids!(state) };
+        band.label(cx, state).set_text(cx, &self.model.state);
+        band.widget(cx, ids!(state)).set_visible(cx, !self.model.refused && !self.model.state.is_empty());
+        band.widget(cx, ids!(refusal)).set_visible(cx, self.model.refused);
+        band.widget(cx, ids!(spinner)).set_visible(cx, self.model.seconds.is_some());
+        band.button(cx, ids!(decline)).set_text(cx, if self.model.refused { "Dismiss" } else { "Decline" });
         let (errors, warnings, pending) = self.model.checks.unwrap_or_default();
         let has_problems = errors > 0 || warnings > 0;
         for (id, count, word) in [(ids!(errors), errors, "error"), (ids!(warnings), warnings, "warning")] {
@@ -274,6 +301,20 @@ impl ShownRow {
             (ids!(decline), self.model.decide(false)), (ids!(check), self.model.check())] {
             band.widget(cx, path).set_action_data(action);
         }
+    }
+
+    fn show_seconds(&mut self, cx: &mut Cx, seconds: u64) {
+        if self.model.seconds == Some(seconds) { return; }
+        if self.model.seconds.is_none() {
+            self.widget.view(cx, ids!(band.spinner)).set_visible(cx, true);
+            if self.model.accept_tip.is_some() {
+                self.model.accept_tip = Some("Checking…");
+                self.widget.tip(cx, ids!(band.accept_tip)).set_text("Checking…");
+            }
+        }
+        self.model.seconds = Some(seconds);
+        self.model.state = checking_text(Some(seconds));
+        self.widget.label(cx, ids!(band.state)).set_text(cx, &self.model.state);
     }
 
     fn documents(&mut self, cx: &mut Cx, template: &ScriptObjectRef) {
@@ -322,35 +363,75 @@ pub struct ReviewStrip {
     #[deref] view: View,
     #[live] row_template: ScriptObjectRef,
     #[live] doc_template: ScriptObjectRef,
-    #[rust] rows: HashMap<u64, ShownRow>,
+    #[rust] rows: HashMap<Arc<str>, ShownRow>,
+    #[rust] waiting: Vec<(Arc<str>, Arc<RunClock>)>,
+    #[rust] running: Vec<(Arc<str>, Arc<RunClock>)>,
+    #[rust] frame: NextFrame,
     #[rust] notice: Option<Arc<str>>,
     #[rust] busy: bool,
 }
 
 impl ReviewStrip {
+    /// A pool start posts a signal. Waiting rows need no timer or frame to discover it.
+    fn started(&mut self, cx: &mut Cx) {
+        self.waiting.retain(|(slot, clock)| {
+            let Some(seconds) = elapsed(clock) else { return true };
+            self.rows.get_mut(slot).unwrap().show_seconds(cx, seconds);
+            self.running.push((slot.clone(), clock.clone()));
+            false
+        });
+        self.request_frame(cx);
+    }
+
+    fn request_frame(&mut self, cx: &mut Cx) {
+        if self.running.is_empty() {
+            self.frame = NextFrame::default();
+        } else if self.frame == NextFrame::default() {
+            self.frame = cx.new_next_frame();
+        }
+    }
+
     pub(super) fn sync(&mut self, cx: &mut Cx, proposals: &[Arc<ProposalView>], notice: Option<Arc<str>>) {
         if !same_arc(self.notice.as_ref(), notice.as_ref()) {
             self.view.view(cx, ids!(notice)).set_visible(cx, notice.is_some());
             if let Some(text) = &notice { self.view.label(cx, ids!(notice.note)).set_text(cx, text); }
             self.notice = notice;
         }
+        self.waiting.clear();
+        self.running.clear();
         let mut old = std::mem::take(&mut self.rows);
         let mut children = Vec::with_capacity(proposals.len());
         for proposal in proposals {
-            let mut row = old.remove(&proposal.id.0).unwrap_or_else(|| ShownRow::new(cx, &self.row_template, proposal));
+            let mut row = old.remove(&proposal.slot).unwrap_or_else(|| ShownRow::new(cx, &self.row_template, proposal));
             row.update(cx, &self.doc_template, proposal);
             self.busy |= row.count.0.is_some() || row.expanded;
-            children.push((LiveId(proposal.id.0), row.widget.clone()));
-            self.rows.insert(proposal.id.0, row);
+            children.push((LiveId::from_str(&proposal.slot), row.widget.clone()));
+            if proposal.state == ProposalState::Checking {
+                self.waiting.push((proposal.slot.clone(), proposal.run.clone()));
+            }
+            self.rows.insert(proposal.slot.clone(), row);
         }
         let list = self.view.widget(cx, ids!(list));
         section_rows(cx, &list, children);
+        self.started(cx);
     }
 }
 
 impl Widget for ReviewStrip {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         self.view.handle_event(cx, event, scope);
+        if !self.waiting.is_empty() && matches!(event, Event::Signal) {
+            self.started(cx);
+        }
+        if self.frame.is_event(event).is_some() {
+            self.frame = NextFrame::default();
+            for (slot, clock) in &self.running {
+                if let Some(seconds) = elapsed(clock) {
+                    self.rows.get_mut(slot).unwrap().show_seconds(cx, seconds);
+                }
+            }
+            self.view.area().redraw(cx);
+        }
         if self.busy && matches!(event, Event::Signal) {
             self.busy = false;
             for row in self.rows.values_mut() { self.busy |= row.poll(cx); }
@@ -391,6 +472,7 @@ impl Widget for ReviewStrip {
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        self.request_frame(cx);
         self.view.draw_walk(cx, scope, walk)
     }
 }
@@ -412,7 +494,7 @@ mod tests {
             docs: Arc::new(vec![doc("brief.req.splash", None, Some("one\ntwo\n")),
                 doc("board.ckt.splash", Some("keep\nold\n"), Some("keep\nnew\n")),
                 doc("old.req.splash", Some("remove\n"), None)]),
-            design: None, created: Arc::default(), checks: None,
+            run: Arc::default(), design: None, created: Arc::default(), checks: None,
         };
         let unchecked = Row::of(&view);
         assert_eq!((&*unchecked.author, &*unchecked.state), ("Partner (peer)", "Text only, not checked"), "peer text names its origin and verification state");
@@ -421,7 +503,7 @@ mod tests {
         view.state = ProposalState::Checking;
         let first = Row::of(&view);
         assert!(first.check_enabled == Some(false) && first.check().is_none(), "the peer check stays present and disabled during checking");
-        assert!(first.decide(true).is_none() && first.accept_tip == Some("Checking…"), "first verification disables Accept");
+        assert!(first.decide(true).is_none() && first.accept_tip == Some("Waiting…"), "waiting for first verification disables Accept");
         view.checks = Some(Arc::new(ProposalChecks { counts: Default::default(), pending: true }));
         assert!(Row::of(&view).checks == Some((0, 0, true)) && Row::of(&view).decide(true).is_some(),
             "a recheck with shown checks permits a parked accept and reports pending work");
@@ -444,7 +526,8 @@ mod tests {
         assert_eq!(document_summary(&view.docs[..1], &|| true).as_deref(), Some("+2 −0 in 1 document"), "a single document uses the singular");
 
         // Keep the same texts through a check update between press and release.
-        view.state = ProposalState::Ready;
+        view.state = ProposalState::Checking;
+        let checks = view.checks.take();
         let mut proposal = Arc::new(view);
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let mut strip = cx.with_vm(|vm| {
@@ -457,13 +540,29 @@ mod tests {
             ReviewStrip::script_new_with_default(vm)
         });
         strip.sync(&mut cx, std::slice::from_ref(&proposal), None);
-        let id = proposal.id.0;
-        let row = &strip.rows[&id];
+        let slot = proposal.slot.clone();
+        let row = &strip.rows[&slot];
+        assert!(row.model.state == "Waiting…" && !row.widget.view(&cx, ids!(band.spinner)).visible()
+            && strip.frame == NextFrame::default(), "queued verification shows Waiting without animation");
+        proposal.run.start();
+        strip.handle_event(&mut cx, &Event::Signal, &mut Scope::empty());
+        let row = &strip.rows[&slot];
+        assert!(row.model.state.starts_with("Checking… ") && row.model.state.ends_with(" s")
+            && row.model.accept_tip == Some("Checking…") && row.widget.view(&cx, ids!(band.spinner)).visible()
+            && strip.frame != NextFrame::default(),
+            "a worker start wakes the row, shows elapsed seconds and requests spinner frames");
+        let ready = Arc::make_mut(&mut proposal);
+        ready.state = ProposalState::Ready;
+        ready.checks = checks;
+        strip.sync(&mut cx, std::slice::from_ref(&proposal), None);
+        let row = &strip.rows[&slot];
+        assert!(strip.frame == NextFrame::default() && !row.widget.view(&cx, ids!(band.spinner)).visible(),
+            "publishing Ready stops the frame requests and hides the spinner");
         assert!(row.editors.is_empty(), "a collapsed row owns no prepared editor or diff job");
         let review = row.widget.widget(&cx, ids!(band.review));
         let click = cx.capture_actions(|cx| cx.widget_action(review.widget_uid(), ButtonAction::Clicked(Default::default())));
         strip.handle_event(&mut cx, &Event::Actions(click), &mut Scope::empty());
-        let row = &strip.rows[&id];
+        let row = &strip.rows[&slot];
         let doc = proposal.docs[0].name.clone();
         let editor = row.editors[&doc].widget.widget_uid();
         let accept = row.widget.widget(&cx, ids!(band.accept_tip.accept));
@@ -477,10 +576,51 @@ mod tests {
         let expected = ViewAction::ProposalDecision { id: proposal.id, shown: proposal.shown, accept: true };
         Arc::make_mut(&mut proposal).shown += 1;
         strip.sync(&mut cx, std::slice::from_ref(&proposal), None);
-        assert_eq!(strip.rows[&id].editors[&doc].widget.widget_uid(), editor, "a revision with the same texts keeps its diff editor");
+        assert_eq!(strip.rows[&slot].editors[&doc].widget.widget_uid(), editor, "a revision with the same texts keeps its diff editor");
         let end = press(&mut cx, ButtonAction::Clicked(Default::default()));
         let emitted = cx.capture_actions(|cx| strip.handle_event(cx, &Event::Actions(end), &mut Scope::empty()));
         let decisions: Vec<_> = emitted.iter().filter_map(|a| a.as_widget_action()?.action.downcast_ref::<ViewAction>()).collect();
         assert_eq!(decisions, [&expected], "a check update during the press sends exactly the revision the person pressed");
+
+        // Bind a prepared session directly so this identity check is independent of pool speed.
+        let (document, layout, first) = JournalDiff::text(&doc, "", "one\ntwo\n", &|| true)
+            .expect("the created document prepares").text.unwrap();
+        let session = Rc::new(RefCell::new(CodeSession::from_prepared(CodeDocument::from_prepared_diff(document), layout).unwrap()));
+        let bound_session = Rc::downgrade(&session);
+        let row = &strip.rows[&slot];
+        let unchanged = &row.editors[&doc].widget;
+        let changed_doc = proposal.docs[1].name.clone();
+        let old_editor = row.editors[&changed_doc].widget.widget_uid();
+        let wrapper = unchanged.widget(&cx, ids!(diff.editor));
+        bind_diff_editor(&mut cx, &wrapper, session, first);
+        drop(wrapper);
+        let old = proposal.id;
+        let next = Arc::make_mut(&mut proposal);
+        next.id = ProposalId(old.0 + 1);
+        next.shown = 1;
+        next.run = Arc::default();
+        Arc::make_mut(&mut next.docs)[1].after = Some("replacement".into());
+        strip.sync(&mut cx, std::slice::from_ref(&proposal), None);
+        let row = &strip.rows[&slot];
+        assert!(strip.rows.len() == 1 && row.expanded && row.editors[&doc].widget.widget_uid() == editor
+            && bound_session.upgrade().is_some(), "same-slot replacement keeps the expansion and the unchanged document's bound session");
+        assert!(row.editors[&changed_doc].widget.widget_uid() != old_editor && row.editors[&changed_doc].job.0.is_some(),
+            "only the changed document receives a new editor and preparation job");
+        let click = press(&mut cx, ButtonAction::Clicked(Default::default()));
+        let emitted = cx.capture_actions(|cx| strip.handle_event(cx, &Event::Actions(click), &mut Scope::empty()));
+        assert!(emitted.iter().filter_map(|a| a.as_widget_action()?.action.downcast_ref::<ViewAction>())
+            .eq([&ViewAction::ProposalDecision { id: proposal.id, shown: 1, accept: true }]),
+            "a fresh click on the retained row carries the replacement's id and shown revision");
+        let next = Arc::make_mut(&mut proposal);
+        next.state = ProposalState::Refused("missing circuit".into());
+        next.checks = None;
+        strip.sync(&mut cx, std::slice::from_ref(&proposal), None);
+        let row = &strip.rows[&slot];
+        assert!(row.model.refused && row.model.state == "Not usable: missing circuit"
+            && row.widget.widget(&cx, ids!(band.refusal)).visible() && !row.widget.widget(&cx, ids!(band.state)).visible(),
+            "the refused row shows its reason in the error-coloured label");
+        assert!(row.model.accept_tip == Some("Not usable") && row.model.decide(true).is_none()
+            && row.model.decide(false).is_some() && strip.frame == NextFrame::default(),
+            "a refusal explains disabled Accept, remains dismissible and requests no animation");
     }
 }

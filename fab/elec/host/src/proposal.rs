@@ -26,13 +26,12 @@ enum HeldState {
     /// Some until the single proposal job slot takes the newest plan.
     Checking(Option<Plan>),
     Ready(Box<Candidate>),
-    /// The reason is shared with the snapshot.
-    Stale,
+    /// The snapshot carries the terminal state and its reason.
+    Unusable,
 }
 
 pub(super) struct Held {
     pub(super) view: Arc<ProposalView>,
-    pub(super) visible: bool,
     set: Vec<DocSet>,
     base: Option<BaseStamp>,
     // Includes the existing boards removed implicitly by a circuit deletion.
@@ -124,6 +123,16 @@ fn check_requirements(sources: &Sources, changes: &[ProposalDoc], tool: bool) ->
 }
 
 impl Held {
+    /// A superseded verification may still be running. Its clock stays with that job.
+    fn checking(&mut self, plan: Option<Plan>) {
+        self.state = HeldState::Checking(plan);
+        let view = Arc::make_mut(&mut self.view);
+        view.run = Arc::default();
+        view.state = ProposalState::Checking;
+        view.design = None;
+        view.created = Arc::default();
+    }
+
     fn show_checks(&mut self, checks: Arc<ProposalChecks>) {
         let view = Arc::make_mut(&mut self.view);
         if let Some(old) = view.checks.as_ref().filter(|old| **old != checks) {
@@ -137,8 +146,11 @@ impl Held {
             self.summary_change = differences.join(", ");
             view.shown += 1;
         }
-        if self.visible && view.checks.is_none() {
-            self.summary_change = "the peer text now has its first verified checks".into();
+        if view.checks.is_none() {
+            self.summary_change = match &view.by {
+                ProposalAuthor::Peer { .. } => "the peer text now has its first verified checks",
+                ProposalAuthor::Local(_) => "the proposed text now has its first verified checks",
+            }.into();
             view.shown += 1;
         }
         view.checks = Some(checks);
@@ -166,7 +178,7 @@ impl Engine {
         let peer = matches!(by, ProposalAuthor::Peer { .. });
         let state = if peer { ProposalState::Unchecked } else { ProposalState::Checking };
         let view = Arc::new(ProposalView {
-            id, shown: 1, slot: slot.into(), label: label.into(), by, state, docs: Arc::new(docs),
+            id, shown: 1, slot: slot.into(), label: label.into(), by, state, run: Arc::default(), docs: Arc::new(docs),
             design: None, created: Arc::default(), checks: None,
         });
         if peer {
@@ -177,7 +189,7 @@ impl Engine {
             docs.view().texts.iter().find(|t| t.name == d.name).map(|t| (t.doc, t.rev))).collect();
         let base = Some(BaseStamp::new(self, docs));
         let state = if peer { HeldState::Unchecked(plan) } else { HeldState::Checking(Some(plan)) };
-        self.proposals.push(Held { view, visible: peer, set, base, touched, summary_change: String::new(), state,
+        self.proposals.push(Held { view, set, base, touched, summary_change: String::new(), state,
             ticket: (!peer).then_some(ticket), presses: vec![] });
     }
 
@@ -200,19 +212,18 @@ impl Engine {
         if let Err(diag) = check_requirements(sources, &p.view.docs, true) {
             let label = p.view.label.to_string();
             Arc::make_mut(&mut p.view).state = ProposalState::Stale(diag.message.clone());
-            p.state = HeldState::Stale;
+            p.state = HeldState::Unusable;
             return self.proposal_refusal(label, diag, ticket, rejected, outcomes);
         }
         let HeldState::Unchecked(plan) = std::mem::replace(&mut p.state, HeldState::Checking(None)) else { unreachable!() };
-        p.state = HeldState::Checking(Some(plan));
-        Arc::make_mut(&mut p.view).state = ProposalState::Checking;
+        p.checking(Some(plan));
         p.ticket = ticket;
     }
 
     pub(super) fn schedule_proposal(&mut self, jobs: &mut Vec<EvalJob>) {
         if self.proposal_job.is_some() { return; }
-        let Some((id, plan)) = self.proposals.iter_mut().find_map(|p| match &mut p.state {
-            HeldState::Checking(plan) => plan.take().map(|plan| (p.view.id, plan)),
+        let Some((id, (sources, edit), run)) = self.proposals.iter_mut().find_map(|p| match &mut p.state {
+            HeldState::Checking(plan) => plan.take().map(|plan| (p.view.id, plan, p.view.run.clone())),
             _ => None,
         }) else { return };
         let docs = self.docs.as_ref().expect("a proposal has documents");
@@ -220,7 +231,7 @@ impl Engine {
         let job = EvalJob {
             id: self.evals, preview: None, sources: docs.sources().clone(), libs: docs.libs().clone(),
             prev: Arc::new(docs.prev(&self.design)), benches: docs.bench_views().clone(),
-            verify: None, text: None, place: vec![], plan: Some(plan),
+            verify: None, text: None, place: vec![], plan: Some((sources, edit, run)),
         };
         self.proposal_job = Some(ProposalJob { job: job.id, id, before: job.sources.clone(), libs: job.libs.clone() });
         jobs.push(job);
@@ -233,14 +244,15 @@ impl Engine {
         let held = &self.proposals[i];
         if !matches!(held.state, HeldState::Checking(None)) { return; }
         if self.eval_blocked() || !held.base.as_ref().is_some_and(|b| b.matches(self, self.docs.as_ref().unwrap().revision())) {
-            self.proposals[i].base = None;
+            let p = &mut self.proposals[i];
+            if p.base.take().is_some() { p.checking(None); }
             return;
         }
         let EvalOut::Verified(result) = done.out else { unreachable!("a planned document set is verified") };
         let (verified, inverse) = match result {
             Ok(ok) => ok,
             Err(d) => {
-                self.stale_proposal(i, d, rejected, outcomes);
+                self.unusable_proposal(i, ProposalState::Refused(d.message.clone()), d, rejected, outcomes);
                 return;
             }
         };
@@ -252,7 +264,6 @@ impl Engine {
         view.design = Some(candidate.design.clone());
         view.created = Arc::new(candidate.created.clone());
         view.state = ProposalState::Ready;
-        p.visible = true;
         p.state = HeldState::Ready(Box::new(candidate));
         if let Some(ticket) = p.ticket.take() {
             outcomes.push((ticket, Outcome::Proposed { id: job.id, shown: view.shown, checks: Some(checks) }));
@@ -301,21 +312,17 @@ impl Engine {
         changed
     }
 
-    fn stale_proposal(&mut self, i: usize, diag: Diag, rejected: &mut Vec<(String, String)>, outcomes: &mut Vec<(Ticket, Outcome)>) {
+    fn unusable_proposal(&mut self, i: usize, state: ProposalState, diag: Diag, rejected: &mut Vec<(String, String)>, outcomes: &mut Vec<(Ticket, Outcome)>) {
         let p = &mut self.proposals[i];
         let label = p.view.label.to_string();
         let ticket = p.ticket.take();
         let presses = std::mem::take(&mut p.presses);
-        if p.visible {
-            let view = Arc::make_mut(&mut p.view);
-            view.state = ProposalState::Stale(diag.message.clone());
-            view.design = None;
-            view.checks = None;
-            view.created = Arc::default();
-            p.state = HeldState::Stale;
-        } else {
-            self.proposals.remove(i);
-        }
+        let view = Arc::make_mut(&mut p.view);
+        view.state = state;
+        view.design = None;
+        view.checks = None;
+        view.created = Arc::default();
+        p.state = HeldState::Unusable;
         if ticket.is_some() { self.proposal_refusal(label.clone(), diag.clone(), ticket, rejected, outcomes); }
         for (_, ticket) in presses { self.proposal_refusal(label.clone(), diag.clone(), ticket, rejected, outcomes); }
     }
@@ -328,7 +335,7 @@ impl Engine {
         let mut changed = false;
         for i in (0..self.proposals.len()).rev() {
             let p = &self.proposals[i];
-            if matches!(p.view.state, ProposalState::Stale(_)) || p.base.as_ref().is_some_and(|b| b.matches(self, revision)) {
+            if matches!(p.state, HeldState::Unusable) || p.base.as_ref().is_some_and(|b| b.matches(self, revision)) {
                 continue;
             }
             let docs = self.docs.as_ref().unwrap();
@@ -340,13 +347,9 @@ impl Engine {
                 // The previous lowering still owns the circuit-to-board cascade. Re-plan only
                 // once that lowering follows the latest documents. A peer still needs its press.
                 let p = &mut self.proposals[i];
-                p.base = None;
+                if p.base.take().is_none() { continue; } // Already waiting on this evaluation.
                 if !matches!(p.state, HeldState::Unchecked(_)) {
-                    p.state = HeldState::Checking(None);
-                    let view = Arc::make_mut(&mut p.view);
-                    view.state = ProposalState::Checking;
-                    view.design = None;
-                    view.created = Arc::default();
+                    p.checking(None);
                 }
                 changed = true;
                 continue;
@@ -357,7 +360,7 @@ impl Engine {
                 })
             };
             match result {
-                Err(d) => self.stale_proposal(i, d, rejected, outcomes),
+                Err(d) => self.unusable_proposal(i, ProposalState::Stale(d.message.clone()), d, rejected, outcomes),
                 Ok(plan) => {
                     let base = BaseStamp::new(self, docs);
                     let p = &mut self.proposals[i];
@@ -365,11 +368,7 @@ impl Engine {
                     if matches!(p.state, HeldState::Unchecked(_)) {
                         p.state = HeldState::Unchecked(plan);
                     } else {
-                        p.state = HeldState::Checking(Some(plan));
-                        let view = Arc::make_mut(&mut p.view);
-                        view.state = ProposalState::Checking;
-                        view.design = None;
-                        view.created = Arc::default();
+                        p.checking(Some(plan));
                     }
                 }
             }
@@ -380,7 +379,7 @@ impl Engine {
 
     pub(super) fn decide(&mut self, id: ProposalId, shown: u64, accept: bool, ticket: Option<Ticket>,
         rejected: &mut Vec<(String, String)>, outcomes: &mut Vec<(Ticket, Outcome)>) -> bool {
-        let Some(i) = self.proposals.iter().position(|p| p.view.id == id && p.visible) else {
+        let Some(i) = self.proposals.iter().position(|p| p.view.id == id) else {
             self.proposal_refusal("Proposal".into(), Diag::error("this proposal has ended", vec![]), ticket, rejected, outcomes);
             return false;
         };
@@ -393,6 +392,7 @@ impl Engine {
             return false;
         } else {
             match &held.view.state {
+                ProposalState::Refused(_) => Some("this proposal is not usable".into()),
                 ProposalState::Stale(reason) => Some(reason.clone()),
                 ProposalState::Unchecked => Some("check it first".into()),
                 ProposalState::Checking => {

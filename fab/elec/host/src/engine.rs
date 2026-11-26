@@ -3012,7 +3012,7 @@ impl Engine {
         let (violations, awaiting) = self.shown_findings(design, sources, results, live.as_ref().map_or(&[], |(_, notes)| notes.as_slice()), None, false);
         let checking = results.boards.iter().filter(|b| b.pending.whole).map(|b| b.unit).collect();
         Arc::new(DesignSnapshot {
-            proposals: Arc::new(self.proposals.iter().filter(|p| p.visible).map(|p| p.view.clone()).collect()),
+            proposals: Arc::new(self.proposals.iter().map(|p| p.view.clone()).collect()),
             profiles: self.profiles.clone(), profile_diags: self.profile_diags.clone(),
             design: self.design.clone(),
             preview: self.preview.as_ref().map(|p| p.design.clone()),

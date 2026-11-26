@@ -25,7 +25,8 @@ use fab_elec_lang::sys_sim::SimSettings;
 use fab_elec_lang::{SourceMap, UnitState};
 use fab_elec_route::{GestureId, GestureSample, JobId, JobStatus, Method, Reason, RouteProposal, RouteScope};
 use makepad_widgets_core::Texture;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// A preview tag unique across every pane of the process.
@@ -210,6 +211,7 @@ pub enum ProposalState {
     Checking,
     Ready,
     Stale(String),
+    Refused(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -217,6 +219,28 @@ pub struct ProposalDoc {
     pub name: String,
     pub before: Option<Arc<str>>,
     pub after: Option<Arc<str>>,
+}
+
+/// The pool start of one verification, shared by its job and all views of that run.
+#[derive(Debug, Default)]
+pub struct RunClock(AtomicU64);
+
+static RUN_BASE: OnceLock<Instant> = OnceLock::new();
+
+impl RunClock {
+    pub fn started(&self) -> Option<Instant> {
+        // Store offset + 1 so even a job starting exactly at the base has a timestamp.
+        let nanos = self.0.load(Relaxed).checked_sub(1)?;
+        Some(*RUN_BASE.get()? + Duration::from_nanos(nanos))
+    }
+
+    pub fn start(&self) {
+        let base = RUN_BASE.get_or_init(Instant::now);
+        let start = base.elapsed().as_nanos() as u64 + 1;
+        if self.0.compare_exchange(0, start, Relaxed, Relaxed).is_ok() {
+            makepad_widgets_core::SignalToUI::set_ui_signal();
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -227,6 +251,7 @@ pub struct ProposalView {
     pub label: Arc<str>,
     pub by: ProposalAuthor,
     pub state: ProposalState,
+    pub run: Arc<RunClock>,
     pub docs: Arc<Vec<ProposalDoc>>,
     pub design: Option<Arc<Design>>,
     pub created: Arc<Vec<Sel>>,

@@ -1,4 +1,4 @@
-//! Document-backed evaluation, adoption and history ordering without a scheduler or clock.
+//! Document-backed evaluation, adoption and history ordering without a scheduler or window.
 
 use fab_elec_board::{Board, BoardKeepout, BoardOp, CarriedKeepout, Factories, Item, Origin, PortRoom};
 use fab_elec_circuit::{CircuitOp, End, QtyUnit, Quantity, Value};
@@ -298,14 +298,24 @@ fn held_proposal_declined_replaced_or_stale_applies_nothing() {
 fn held_proposal_rechecks_dependencies_and_parks_the_press() {
     let (mut engine, mail) = proposal_fixture();
     let (id, shown, _) = propose_probe(&mut engine, &mail);
-    let initial = engine.snapshot().proposals[0].checks.clone().unwrap();
+    let first = engine.snapshot();
+    let initial = first.proposals[0].checks.clone().unwrap();
     let extra = PROBE_BLOCK.replace("let r = e.r", "let parallel = e.r(o.r, p.top, p.gnd, {package: \"0402\"})\n        let r = e.r");
     mail.push(change_doc(&engine, "load.blocks.splash", extra));
     let changed = step(&mut engine, &mail);
     assert_eq!(changed.evals.len(), 1, "the committed block evaluates first");
+    let waiting_clock = engine.snapshot().proposals[0].run.clone();
+    mail.push(decision(id, shown - 1, false));
+    let obsolete = step(&mut engine, &mail);
+    assert!(matches!(obsolete.outcomes.as_slice(), [(_, Outcome::Refused(_))])
+        && waiting_clock.started().is_none() && Arc::ptr_eq(&waiting_clock, &engine.snapshot().proposals[0].run),
+        "republishing while the committed block evaluates preserves the waiting clock");
     mail.result(changed.evals[0].run());
     let recheck = step(&mut engine, &mail);
     assert_eq!(recheck.evals.len(), 1, "the candidate verifies against the new block");
+    let clock = engine.snapshot().proposals[0].run.clone();
+    assert!(first.proposals[0].run.started().is_some() && !Arc::ptr_eq(&clock, &first.proposals[0].run)
+        && clock.started().is_none(), "a queued re-verification has its own unstarted clock");
     mail.push(decision(id, shown, true));
     let parked = step(&mut engine, &mail);
     assert!(parked.outcomes.is_empty() && parked.evals.is_empty(), "a press during re-verification waits for the existing job");
@@ -313,6 +323,7 @@ fn held_proposal_rechecks_dependencies_and_parks_the_press() {
     let refused = step(&mut engine, &mail);
     let snap = engine.snapshot();
     let current = &snap.proposals[0];
+    assert!(clock.started().is_some() && Arc::ptr_eq(&current.run, &clock), "publishing checks preserves that verification's clock");
     assert_ne!(current.checks.as_ref().unwrap().counts, initial.counts, "the block's second resistor changes the candidate ERC");
     assert_eq!(current.shown, shown + 1, "changed checks advance the shown revision once");
     assert!(matches!(refused.outcomes.as_slice(), [(_, Outcome::Refused(r))] if r.text.contains("SinglePinNet")),
@@ -376,9 +387,24 @@ fn held_proposal_rechecks_dependencies_and_parks_the_press() {
     let block = step(&mut engine, &mail);
     run(&mut engine, &mail, block);
     let snap = engine.snapshot();
-    assert!(matches!(&snap.proposals[1].state, fab_elec_host::ProposalState::Stale(reason) if reason.contains("draft_load")),
-        "a mistake introduced only on re-verification makes that proposal stale with its diagnostic");
+    assert!(matches!(&snap.proposals[1].state, fab_elec_host::ProposalState::Refused(reason) if reason.contains("draft_load")),
+        "a mistake introduced only on re-verification leaves the refusal and its diagnostic on the row");
     assert!(snap.proposals[0].design.is_some(), "failure of one slot leaves the other ready");
+    mail.push(Cmd::Undo);
+    let undo = step(&mut engine, &mail);
+    run(&mut engine, &mail, undo);
+    assert!(Arc::ptr_eq(&snap.proposals[1], &engine.snapshot().proposals[1]),
+        "restoring the dependency leaves the refused proposal untouched");
+    mail.push(Cmd::Propose { slot: "draft".into(), label: "Replacement".into(), set: vec![DocSet::Add {
+        name: "replacement.req.splash".into(), text: "// next draft".into() }],
+        by: fab_elec_host::ProposalAuthor::Local(By::Person), ticket: Ticket(5) });
+    let replaced = step(&mut engine, &mail);
+    let newest = engine.snapshot();
+    assert!(newest.proposals.len() == 2 && newest.proposals[1].id != snap.proposals[1].id
+        && newest.proposals[1].state == fab_elec_host::ProposalState::Checking,
+        "a new proposal replaces the refused row in the same slot on arrival");
+    assert!(matches!(run(&mut engine, &mail, replaced).outcomes.as_slice(), [(Ticket(5), Outcome::Proposed { .. })]),
+        "the replacement ticket receives its own verification result");
 }
 
 #[test]
@@ -390,23 +416,48 @@ fn held_proposal_requires_a_local_press_to_check_peer_text() {
         assert!(fab_elec_design::action::find(name).is_none(), "a tool cannot invoke the decision {name}");
     }
     let ai = ProposalAuthor::Local(By::Ai { turn: 3, call: 1 });
-    let mut last_eval = 0;
     for (name, text, reason) in [("waive.req.splash", "waive(\"test\", \"because\")", "only the person waives"),
-        ("program.fw.splash", "", "firmware"), ("lost.pcb.splash", "", "lost.pcb.splash")] {
+        ("program.fw.splash", "", "firmware")] {
         mail.push(Cmd::Propose { set: vec![DocSet::Add { name: name.into(), text: text.into() }],
             slot: "stage".into(), label: "Stage".into(), by: ai.clone(), ticket: Ticket(4) });
-        let mut result = step(&mut engine, &mail);
-        if name.ends_with(".pcb.splash") {
-            assert_eq!(result.evals.len(), 1, "a local candidate verifies on the pool");
-            assert!(engine.snapshot().proposals.is_empty(), "unverified local text is never shown");
-            last_eval = result.evals[0].id;
-            mail.result(result.evals[0].run());
-            result = step(&mut engine, &mail);
-        }
-        assert!(matches!(result.outcomes.as_slice(), [(_, Outcome::Refused(r))] if r.text.contains(reason)),
+        let result = step(&mut engine, &mail);
+        assert!(matches!(result.outcomes.as_slice(), [(Ticket(4), Outcome::Refused(r))] if r.text.contains(reason)),
             "proposing {name} returns the specific refusal");
-        assert!(engine.snapshot().proposals.is_empty() && engine.log().entries.is_empty(), "a refused proposal is never shown or logged");
+        assert!(result.evals.is_empty() && engine.snapshot().proposals.is_empty() && engine.log().entries.is_empty(),
+            "a planning refusal starts no job, shows no proposal and logs no edit");
     }
+
+    let name = "lost.pcb.splash";
+    mail.push(Cmd::Propose { set: vec![DocSet::Add { name: name.into(), text: "".into() }],
+        slot: "stage".into(), label: "Stage".into(), by: ai, ticket: Ticket(4) });
+    let mut published = None;
+    let arrival = engine.step(mail.take(), &mut |s| published = Some(s));
+    let snap = published.expect("arrival publishes the planned text before verification");
+    let [local] = snap.proposals.as_slice() else { panic!("arrival shows exactly one planned proposal") };
+    assert!(local.state == ProposalState::Checking && local.checks.is_none() && local.design.is_none(),
+        "a local arrival shows its checking state before checks or a design exist");
+    assert!(matches!(local.docs.as_slice(), [doc] if doc.name == name && doc.before.is_none() && doc.after.as_deref() == Some("")),
+        "the arrival carries the exact planned document");
+    assert!(arrival.evals.len() == 1 && arrival.outcomes.is_empty() && local.run.started().is_none(),
+        "a queued job has neither a start time nor a verification outcome");
+    let last_eval = arrival.evals[0].id;
+    let done = arrival.evals[0].run();
+    assert!(local.run.started().is_some(), "the pool starts the published clock before its result is delivered");
+    mail.result(done);
+    let result = step(&mut engine, &mail);
+    let failed = engine.snapshot();
+    let reason = match &result.outcomes[..] {
+        [(Ticket(4), Outcome::Refused(r))] if r.text.contains(name) => &r.text,
+        _ => panic!("the proposer's ticket receives the specific verification refusal"),
+    };
+    assert!(matches!(&failed.proposals[..], [v] if v.id == local.id && v.state == ProposalState::Refused(reason.to_string())
+        && v.design.is_none() && v.checks.is_none() && Arc::ptr_eq(&v.docs, &local.docs)), "a refusal keeps the text and ticket reason on the row");
+    mail.push(decision(local.id, local.shown, true));
+    assert!(matches!(step(&mut engine, &mail).outcomes.as_slice(), [(_, Outcome::Refused(r))] if r.text == "this proposal is not usable"),
+        "accepting a refused proposal explains why it cannot be used");
+    mail.push(decision(local.id, local.shown, false));
+    assert!(matches!(step(&mut engine, &mail).outcomes.as_slice(), [(_, Outcome::Declined { id })] if *id == local.id)
+        && engine.snapshot().proposals.is_empty() && engine.log().entries.is_empty(), "dismiss ends the refused row without an edit");
 
     let peer = ProposalAuthor::Peer { label: "Design partner".into() };
     mail.push(Cmd::Propose { set: vec![DocSet::Add { name: "waive.req.splash".into(), text: "waive(\"test\", \"because\")".into() }],

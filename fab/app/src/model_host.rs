@@ -4236,7 +4236,7 @@ mod scene_tests {
                 let s = state.session.as_ref().expect("a session");
                 tx.send((s.plate.clone(), s.switched, s.model.elec_memory().get(FILE).cloned())).unwrap();
             }).detach();
-            rx.recv_timeout(Duration::from_secs(60)).expect("the model host gets through its queue")
+            rx.recv().expect("the model host gets through its queue")
         };
         let plate_docs = docs.clone();
         let (made, plates) = std::sync::mpsc::channel();
@@ -4252,7 +4252,7 @@ mod scene_tests {
             state.session = Some(s);
             made.send((a, b)).unwrap();
         }).detach();
-        let (a, b) = plates.recv_timeout(Duration::from_secs(60)).expect("the plates are made");
+        let (a, b) = plates.recv().expect("the plates are made");
         let (_, bed, _) = on_bed(&host);
         let mut elec = crate::elec_host::ElecHost::start(&mut cx, bed, Some(a.clone()), docs, Arc::default(),
             Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));

@@ -5828,6 +5828,11 @@ mod tests {
             printing.reconcile(state);
         }
         assert!(state.settled && matches!(state.status, SliceStatus::Done { .. }), "A must have a settled slice: {:?}", state.status);
+        // The answer comes before the engine marks A's revision served: let it finish, so the
+        // revisions a test keeps are the ones that rest.
+        crate::live_slice::wait_idle();
+        let (input, served) = crate::live_slice::revisions().unwrap();
+        assert_eq!(served, input, "A's settled input must be the served one once the engine rests");
         runtime
     }
 

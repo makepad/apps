@@ -16,8 +16,7 @@ use makepad_draw::*;
 use makepad_render_material::ibl;
 
 use super::noise::hash01;
-use super::lamp_model::{LampHit, LampMaterial, LampMesh};
-use super::params::{FloorKind, FloorParams, FloorPattern, LampModel, LampSide, PlazaJoints, RoadBeside, FLOOR_FAR_SHORE_RANGE};
+use super::params::{FloorKind, FloorParams, FloorPattern, PlazaJoints, RoadBeside, FLOOR_FAR_SHORE_RANGE};
 use super::rain_water::RainOnWater;
 use super::weather::SNOW_ALBEDO;
 use std::sync::Arc;
@@ -247,14 +246,6 @@ pub struct FloorModel {
     /// Road: its centre line on the ground (straight or bent) and its half width, metres.
     road: RoadPath,
     half: f32,
-    /// Road: the street lamps along it, their model (lamp_model.rs), their colour (luminance 1), their lights'
-    /// radiance per unit of it (LAMP_INTENSITY over the light's area at the lamps' height) and how lit they are (0 by
-    /// day, 1 after dusk: `with_lamps_lit`).
-    lamps: Vec<StreetLamp>,
-    lamp_model: LampModel,
-    lamp_colour: Vec3f,
-    lamp_radiance: f32,
-    lamps_lit: f32,
     haze: f32,
     /// Road: the verge's width beyond its edge, metres (`FloorParams::verge_m`: VERGE_M beside grass, 0 beside the rest).
     verge: f32,
@@ -516,11 +507,6 @@ impl FloorModel {
             third: Vec3f::default(),
             road: RoadPath::new(0.0, 0.0, 0.0),
             half: 0.0,
-            lamps: Vec::new(),
-            lamp_model: LampModel::Modern,
-            lamp_colour: super::studio::kelvin_to_rgb(LAMP_KELVIN),
-            lamp_radiance: 0.0,
-            lamps_lit: 0.0,
             haze: 1.0,
             verge: VERGE_M,
             summit: SUMMIT_MIN_M,
@@ -561,10 +547,6 @@ impl FloorModel {
                 model.verge = floor.verge_m();
                 model.road = RoadPath::new(floor.heading_deg, floor.signed_curve_radius(), floor.curve_start());
                 model.half = 0.5 * width;
-                model.lamp_model = floor.lamp_model();
-                let mesh = LampMesh::get(model.lamp_model);
-                model.lamps = street_lamps(&floor, &model.road, model.half, mesh);
-                model.lamp_radiance = LAMP_INTENSITY / (floor.lamp_height() * floor.lamp_height() * mesh.light_area);
                 model.drift = (field - under) * DISTANT_HUE;
             }
             FloorKind::Plaza => {
@@ -759,14 +741,7 @@ impl FloorModel {
         self
     }
 
-    /// The lamps lit `lit` (0 by day, 1 after dusk: `Env` sets it from the sun's elevation).
-    pub fn with_lamps_lit(mut self, lit: f32) -> FloorModel {
-        self.lamps_lit = lit.clamp(0.0, 1.0);
-        self
-    }
-
-    /// The air's haze (the sky's atmosphere haze, weathered: 1 a clear day's, more in hazy weather), which the
-    /// street lamps' glow scales with (`lamp_halo`).
+    /// The air's haze (the sky's atmosphere haze, weathered: 1 a clear day's, more in hazy weather).
     pub fn with_haze(mut self, haze: f32) -> FloorModel {
         self.haze = haze.clamp(0.0, 10.0);
         self
@@ -776,7 +751,7 @@ impl FloorModel {
     /// transmittance over the distance to the ground point, exp(-r / V) with V the visibility, NIGHT_VISIBILITY_M in a
     /// clear sky's haze and less in step with the haze; the rest of the look is the night air's own light
     /// (`Env::floor_ground`). By day the atmosphere blends the ground into its bright haze over the lowest degrees
-    /// (`Atmosphere::sky_over`); by night that air is dark, and a road lit by its lamps or the moon runs on to the
+    /// (`Atmosphere::sky_over`); by night that air is dark, and a road lit by the moon runs on to the
     /// horizon rather than fading to black a few degrees down (the owner's "why does the road stop").
     pub fn night_keep(&self, d: Vec3f) -> f32 {
         if !(d.y < 0.0) {
@@ -786,168 +761,9 @@ impl FloorModel {
         (-r * self.haze / NIGHT_VISIBILITY_M).exp()
     }
 
-    /// The level of a lit light's glow in the night air round it, as a share of the light's radiance: LAMP_HALO in
-    /// a clear sky's haze, in step with the haze (the aerosols the light scatters off); `lamps_seen`'s halo is its
-    /// shape.
-    pub fn lamp_halo(&self) -> f32 {
-        LAMP_HALO * self.haze
-    }
-
-    /// How lit the street lamps are (0 none, or by day).
-    pub fn lamps_lit(&self) -> f32 {
-        if self.lamps.is_empty() { 0.0 } else { self.lamps_lit }
-    }
-
-    /// The road's street lamps (none but on a Road with lamps).
-    pub fn lamps(&self) -> &[StreetLamp] {
-        &self.lamps
-    }
-
-    /// The street lamps' colour (luminance 1).
-    pub fn lamp_colour(&self) -> Vec3f {
-        self.lamp_colour
-    }
-
-    /// The street lamps' model.
-    pub fn lamp_model(&self) -> LampModel {
-        self.lamp_model
-    }
-
-    /// A lit light's radiance per unit of the lamps' colour: LAMP_INTENSITY over the light's area (the model's, at
-    /// the lamps' height). 0 without lamps.
-    pub fn lamp_radiance(&self) -> f32 {
-        if self.lamps.is_empty() { 0.0 } else { self.lamp_radiance }
-    }
-
     /// The road's centre line.
     pub fn road(&self) -> &RoadPath {
         &self.road
-    }
-
-    /// The light the street lamps put on a face at `p` (metres from the viewer, the ground at -eye) facing `n`
-    /// (unit): irradiance, their colour in, by how lit they are. Each lamp is a cut-off luminaire: full intensity to
-    /// about 70 degrees off its downward axis, fading to nothing at the horizontal (`LAMP_CUTOFF`), over a Lambert
-    /// face by the inverse square with the head's near-field term, as a room's lights fall on its floor
-    /// (`room::facing`). Nothing by day or without lamps.
-    pub fn lamp_irradiance(&self, p: Vec3f, n: Vec3f) -> Vec3f {
-        let lit = self.lamps_lit();
-        if !(lit > 0.0) {
-            return Vec3f::default();
-        }
-        let mut e = 0.0f32;
-        for lamp in &self.lamps {
-            let v = lamp.head - p;
-            let r2 = v.dot(v).max(1.0e-4);
-            let inv = 1.0 / r2.sqrt();
-            let at_face = n.dot(v) * inv;
-            let down = v.y * inv;
-            if !(at_face > 0.0) || !(down > 0.0) {
-                continue;
-            }
-            let cut = smooth(0.0, LAMP_CUTOFF, down);
-            e += LAMP_INTENSITY * cut * at_face / (r2 + LAMP_NEAR);
-        }
-        self.lamp_colour * (e * lit)
-    }
-
-    /// The street lamps along `d` (unit, from the viewer) for a lookup `texel` radians wide: rays cast through the
-    /// lamps' model (lamp_model.rs) over the texel, the nearest face each meets shaded by `shade` (its point, metres
-    /// from the viewer; its normal; its material), summed into `colour` with the share of the texel the lights
-    /// (`head`) and the rest (`housing`) cover. A texel finer than the lamp's pole takes two rays a side; a coarser
-    /// one casts a grid of rays as fine as the pole, up to 32 x 32, so a far lamp is a faint line at its share of the
-    /// texel, never a speck; a light finer than the grid is drawn as a disc of its angular radius at its share of the
-    /// texel instead. The halo (the light's glow in the night air: its shape 1/(1 + (r / r0)^2)^2 round each light
-    /// with r0 the light's angular radius, gone by four radii; its level `lamp_halo`, a faint, tight glow that
-    /// scales with the haze, never a lens effect or a disc) comes apart, outside what the lamps cover, for the map
-    /// to put at the lights' level.
-    pub fn lamps_seen(&self, d: Vec3f, texel: f32, shade: &dyn Fn(Vec3f, Vec3f, LampMaterial) -> Vec3f) -> LampCover {
-        let mut seen = LampCover::default();
-        if self.lamps.is_empty() {
-            return seen;
-        }
-        let mesh = LampMesh::get(self.lamp_model);
-        let hr = (d.x * d.x + d.z * d.z).sqrt();
-        // the lamps whose bound the look (widened by the texel) passes through, and the finest feature among them
-        let mut near: Vec<&StreetLamp> = Vec::new();
-        let mut finest = f32::INFINITY;
-        for lamp in &self.lamps {
-            // (the lamp's azimuth band: its bound spans about this much of the turn)
-            let reach = (2.0 * lamp.bound_r / lamp.dist_xz + 2.0 * texel).min(std::f32::consts::PI);
-            if hr > 1.0e-6 && (d.x * lamp.az.x + d.z * lamp.az.y) / hr < reach.cos() {
-                continue;
-            }
-            let dist = lamp.bound.length().max(1.0e-3);
-            let cos = (d.dot(lamp.bound) / dist).clamp(-1.0, 1.0);
-            let half = (lamp.bound_r / dist).min(1.0).asin() + texel;
-            if cos.acos() <= half {
-                near.push(lamp);
-                finest = finest.min(lamp.scale * mesh.pole_r / dist);
-            }
-        }
-        if !near.is_empty() {
-            let n = if texel > 0.0 { ((texel / finest).ceil().max(1.0) as usize * 2).clamp(2, 32) } else { 1 };
-            let w = 1.0 / (n * n) as f32;
-            // a light finer than the grid: a disc at its share of the texel (the rays may miss it altogether)
-            let mut fine: Vec<bool> = Vec::with_capacity(near.len());
-            for lamp in &near {
-                let dist = lamp.head.length().max(1.0e-3);
-                let alpha = (lamp.scale * mesh.light_r / dist).atan();
-                let is_fine = texel > 0.0 && alpha < texel / n as f32;
-                fine.push(is_fine);
-                if is_fine {
-                    let beta = (d.dot(lamp.head) / dist).clamp(-1.0, 1.0).acos();
-                    let draw = alpha.max(0.56 * texel);
-                    let cover = (1.0 - smooth(draw - 0.5 * texel, draw + 0.5 * texel, beta)) * (alpha / draw) * (alpha / draw);
-                    if cover > 0.0 {
-                        seen.head += cover;
-                        seen.colour += shade(lamp.head, vec3f(0.0, -1.0, 0.0), LampMaterial::Light) * cover;
-                    }
-                }
-            }
-            // the texel's two tangent directions
-            let e1 = if d.y.abs() < 0.9 { Vec3f::cross(d, vec3f(0.0, 1.0, 0.0)).normalize() } else { Vec3f::cross(d, vec3f(1.0, 0.0, 0.0)).normalize() };
-            let e2 = Vec3f::cross(d, e1);
-            for i in 0..n {
-                for j in 0..n {
-                    let sd = if n == 1 {
-                        d
-                    } else {
-                        let (u, v) = (((i as f32 + 0.5) / n as f32 - 0.5) * texel, ((j as f32 + 0.5) / n as f32 - 0.5) * texel);
-                        (d + e1 * u + e2 * v).normalize()
-                    };
-                    let mut best: Option<LampHit> = None;
-                    for (lamp, &is_fine) in near.iter().zip(&fine) {
-                        if let Some(hit) = lamp.cast(mesh, sd) {
-                            if (hit.material != LampMaterial::Light || !is_fine) && best.map_or(true, |b| hit.t < b.t) {
-                                best = Some(hit);
-                            }
-                        }
-                    }
-                    if let Some(hit) = best {
-                        seen.colour += shade(sd * hit.t, hit.n, hit.material) * w;
-                        if hit.material == LampMaterial::Light {
-                            seen.head += w;
-                        } else {
-                            seen.housing += w;
-                        }
-                    }
-                }
-            }
-        }
-        // the halos round the lights, outside what the lamps cover
-        let over = (seen.head + seen.housing).min(1.0);
-        for lamp in &self.lamps {
-            let dist = lamp.head.length().max(1.0e-3);
-            let alpha = (lamp.scale * mesh.light_r / dist).atan();
-            let cos = (d.dot(lamp.head) / dist).clamp(-1.0, 1.0);
-            if cos < (4.0 * alpha).cos() {
-                continue;
-            }
-            let beta = cos.acos();
-            seen.halo += (1.0 / (1.0 + (beta / alpha).powi(2))).powi(2) * (1.0 - smooth(2.0 * alpha, 4.0 * alpha, beta));
-        }
-        seen.halo *= 1.0 - over;
-        seen
     }
 
     /// A Road's asphalt share at the ground point along `d` (unit, below the horizon): 1 on the road, 0 beside it,
@@ -1834,7 +1650,7 @@ const SPECKLE_SD: f32 = 0.115;
 ///
 /// A road is two grounds, the asphalt and what lies beside it, and it bends: the ratio at the road's azimuths just
 /// inside R is the asphalt's (and its paint's), which painted radially out to the horizon drew a straight road over
-/// the bent far road (the owner's "the lamps are not following the curvation", 2026-11-08). So where the far model
+/// the bent far road. So where the far model
 /// tells its own material apart (`material`: the road's share at a ground point), the asphalt takes one ratio over
 /// the whole turn and the ground beside it the bins', each texel by its own share; a far point then takes the ratio
 /// of what it is, wherever the road runs.
@@ -2343,126 +2159,9 @@ impl RoadPath {
     }
 }
 
-/// A street lamp beside the road (metres from the viewer, the ground at -eye): its model (lamp_model.rs) stands
-/// with its foot at `foot`, scaled by `scale` (the lamp's height), its arm turned along `arm` (unit, x and z: in
-/// over the road); `head` is its light's centre. Its bounding sphere, its distance on the ground and its azimuth
-/// (unit, x and z) serve the lookup's cull.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct StreetLamp {
-    pub foot: Vec3f,
-    pub head: Vec3f,
-    pub scale: f32,
-    pub arm: Vec2f,
-    bound: Vec3f,
-    bound_r: f32,
-    dist_xz: f32,
-    az: Vec2f,
-}
-
-impl StreetLamp {
-    /// A point of the model (its unit, the module's frame) in the map's (metres from the viewer).
-    fn place(&self, p: Vec3f) -> Vec3f {
-        self.foot + self.turn(p) * self.scale
-    }
-
-    /// A direction of the model's frame in the map's: the arm's +z along `arm`, y up.
-    fn turn(&self, v: Vec3f) -> Vec3f {
-        vec3f(v.x * self.arm.y + v.z * self.arm.x, v.y, -v.x * self.arm.x + v.z * self.arm.y)
-    }
-
-    /// The map's direction in the model's frame.
-    fn unturn(&self, v: Vec3f) -> Vec3f {
-        vec3f(v.x * self.arm.y - v.z * self.arm.x, v.y, v.x * self.arm.x + v.z * self.arm.y)
-    }
-
-    /// Where the look from the viewer along `d` (unit) meets this lamp, in the map's frame (metres), if it does.
-    fn cast(&self, mesh: &LampMesh, d: Vec3f) -> Option<LampHit> {
-        let ro = self.unturn(-self.foot) * (1.0 / self.scale);
-        let hit = mesh.hit(ro, self.unturn(d))?;
-        Some(LampHit { t: hit.t * self.scale, n: self.turn(hit.n), material: hit.material })
-    }
-}
-
-/// What the street lamps cover of a lookup (`FloorModel::lamps_seen`): the lights' share, their halo's factor, the
-/// rest's share (the poles and the heads' casings) and the shaded colour of all the lamps cover.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct LampCover {
-    pub head: f32,
-    pub halo: f32,
-    pub housing: f32,
-    pub colour: Vec3f,
-}
-
-/// A street lamp's radiant intensity straight down, per unit of its colour's luminance: about a modern LED
-/// fitting's over a road (its pool as bright as the Bridge preset's rows put on the road under its deck).
-pub const LAMP_INTENSITY: f32 = 160.0;
-/// The head's near-field term (its area over pi, as `room::facing` has it).
-const LAMP_NEAR: f32 = 0.1;
-/// A cut-off luminaire: full intensity down to this cosine from its downward axis (about 70 degrees), then fading to
-/// nothing at the horizontal.
-const LAMP_CUTOFF: f32 = 0.35;
-/// The lamps' colour temperature: warm white LED.
-const LAMP_KELVIN: f32 = 3000.0;
-/// The pole stands this far off the asphalt's edge.
-const LAMP_OFF_EDGE: f32 = 0.8;
 /// The night air's visibility in a clear sky's haze (1): the distance over which the ground's light falls to 1/e on
 /// its way to the viewer (`FloorModel::night_keep`); a clear night's meteorological range.
 const NIGHT_VISIBILITY_M: f32 = 20_000.0;
-/// The glow's level round a lit light in a clear sky's haze (1), as a share of the light's radiance where the glow's
-/// shape is 1 (`FloorModel::lamp_halo`, `lamps_seen`): next to the light about the night sky's level, a faint
-/// glow in the air round a small, bright luminaire; a lamp's old halo at 1/400 drew a disc five times the light.
-pub const LAMP_HALO: f32 = 1.0 / 20000.0;
-
-/// The street lamps of `floor` along `road` (a road `half` wide to each side): the nearest `lamps` lamp places
-/// ahead and behind the viewer, one every `lamp_spacing`, none within `lamps_from` (a hybrid's room), each the
-/// model `mesh` with its foot LAMP_OFF_EDGE off the asphalt on its side, its arm turned in over the road, scaled to
-/// `lamp_height` (its light's centre that high). Both stands a lamp on each side at every place, Staggered every
-/// other one across. Far to near.
-fn street_lamps(floor: &FloorParams, road: &RoadPath, half: f32, mesh: &LampMesh) -> Vec<StreetLamp> {
-    let count = floor.lamp_count() as usize;
-    if count == 0 {
-        return Vec::new();
-    }
-    let spacing = floor.lamp_spacing().max(1.0);
-    let from = floor.lamps_from().max(0.0);
-    let (height, eye) = (floor.lamp_height(), floor.eye_m);
-    // the places: the nearest `count` of (k + 1/2) spacing, k from -K to K, past `from`
-    let mut places: Vec<(f32, i32)> = Vec::new();
-    let mut k = 0i32;
-    while places.len() < count && k < 10_000 {
-        for u in [(k as f32 + 0.5) * spacing, -(k as f32 + 0.5) * spacing] {
-            if u.abs() >= from && places.len() < count {
-                places.push((u, k));
-            }
-        }
-        k += 1;
-    }
-    let side = floor.lamp_side();
-    let mut lamps = Vec::new();
-    for (u, k) in places {
-        let sides: &[f32] = match side {
-            LampSide::Left => &[1.0],
-            LampSide::Right => &[-1.0],
-            LampSide::Both => &[1.0, -1.0],
-            LampSide::Staggered => {
-                if k % 2 == 0 { &[1.0] } else { &[-1.0] }
-            }
-        };
-        let (p, t) = road.point(u);
-        let n = RoadPath::left_of(t);
-        for &s in sides {
-            let off = s * (half + LAMP_OFF_EDGE);
-            let foot = vec3f(p[0] + n[0] * off, -eye, p[1] + n[1] * off);
-            let dist_xz = (foot.x * foot.x + foot.z * foot.z).sqrt().max(1.0e-3);
-            let mut lamp = StreetLamp { foot, head: foot, scale: height, arm: vec2f(-s * n[0], -s * n[1]), bound: foot, bound_r: height * mesh.bound_r, dist_xz, az: vec2f(foot.x / dist_xz, foot.z / dist_xz) };
-            lamp.head = lamp.place(mesh.light);
-            lamp.bound = lamp.place(mesh.bound);
-            lamps.push(lamp);
-        }
-    }
-    lamps.sort_by(|a, b| b.dist_xz.partial_cmp(&a.dist_xz).unwrap_or(std::cmp::Ordering::Equal));
-    lamps
-}
 
 /// A mid grey concrete paving's albedo (linear): what lies beside a road set to Concrete.
 const CONCRETE_ALBEDO: [f32; 3] = [0.36, 0.35, 0.33];
@@ -2590,7 +2289,7 @@ fn grass_snow(length_m: f32) -> f32 {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::super::*;
-    use super::{v3, FloorModel, LampMaterial, LampMesh, SeaEdge, FLOOR_FAR_SHORE_RANGE, SNOW_ALBEDO};
+    use super::{v3, FloorModel, SeaEdge, FLOOR_FAR_SHORE_RANGE, SNOW_ALBEDO};
 
     /// Runs every index on four scoped threads, interleaved, as fan_out would.
     fn four_threads(n: usize, f: &(dyn Fn(usize) + Sync)) {
@@ -2936,87 +2635,17 @@ pub(crate) mod tests {
         assert_ne!(model.sample(dir_from_az_el(0.0, el), 0.0).albedo, asphalt, "and the field straight north at that depression");
     }
 
-    /// Street lamps (2026-11-07): the nearest places ahead and behind, one every spacing, on the side asked, their
-    /// heads over the road; none within `lamps_from`; a bent road's lamps follow it. Their light falls on the ground
-    /// under them after dusk, nothing by day.
     #[test]
-    fn street_lamps_stand_along_the_road_and_light_it_after_dusk() {
-        let floor = FloorParams { lamps: Some(6), lamp_spacing_m: Some(30.0), lamp_side: Some("right".to_string()), lamp_height_m: Some(9.0), ..floor_of("road") };
-        let model = FloorModel::new(&floor, false);
-        let lamps = model.lamps();
-        assert_eq!(lamps.len(), 6);
-        let mut along: Vec<f32> = lamps.iter().map(|l| -l.foot.z).collect();
-        along.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        assert_eq!(along, [-75.0, -45.0, -15.0, 15.0, 45.0, 75.0], "the nearest six places, half a spacing from the viewer");
-        let half = 0.5 * 2.0 * 3.5;
-        let mesh = LampMesh::get(LampModel::Modern);
-        assert_eq!(model.lamp_model(), LampModel::Modern);
-        for l in lamps {
-            assert!((l.foot.x - (half + 0.8)).abs() < 1.0e-4, "the pole off the right (east) edge: {:?}", l.foot);
-            assert!((l.head.x - (half + 0.8 - 9.0 * mesh.light.z)).abs() < 1.0e-3 && (l.head.y - (9.0 - floor.eye_m)).abs() < 1.0e-3, "the light in over the road at the arm's reach, 9 m up: {:?}", l.head);
-            assert!(l.foot.y == -floor.eye_m && l.scale == 9.0 && l.arm == vec2f(-1.0, 0.0), "{l:?}");
-        }
-        let classic = FloorModel::new(&FloorParams { lamp_model: Some("classic".to_string()), ..floor.clone() }, false);
-        assert_eq!(classic.lamp_model(), LampModel::Classic);
-        assert!(classic.lamps()[0].head.x < lamps[0].head.x - 0.5, "the classic arm reaches farther: {:?} against {:?}", classic.lamps()[0].head, lamps[0].head);
-        // both sides: two posts a place; staggered: one, alternating; none within the room's reach
-        let both = FloorModel::new(&FloorParams { lamp_side: Some("both".to_string()), ..floor.clone() }, false);
-        assert_eq!(both.lamps().len(), 12);
-        assert_eq!(both.lamps().iter().filter(|l| l.foot.x < 0.0).count(), 6);
-        let staggered = FloorModel::new(&FloorParams { lamp_side: Some("staggered".to_string()), lamps_from_m: Some(20.0), ..floor.clone() }, false);
-        assert_eq!(staggered.lamps().len(), 6);
-        assert!(staggered.lamps().iter().all(|l| l.foot.z.abs() >= 20.0), "none within 20 m");
-        assert_eq!(staggered.lamps().iter().filter(|l| l.foot.x < 0.0).count(), 2, "every other place across: 45, 105 west; 75, 135 east and their mirrors");
-        // on a bend the far lamps stand beside the bent road
-        let bent = FloorModel::new(&FloorParams { curve: Some("right".to_string()), curve_radius_m: Some(60.0), curve_start_m: Some(20.0), lamps: Some(8), ..floor.clone() }, false);
-        let far = bent.lamps().iter().max_by(|a, b| (-a.foot.z).partial_cmp(&-b.foot.z).unwrap()).unwrap();
-        let f = bent.road().frame(far.foot.x, far.foot.z);
-        assert!((f.v + (half + 0.8)).abs() < 1.0e-3, "the pole stays off the right edge round the bend: {f:?}");
-        assert!(far.foot.x > 20.0, "and the road has turned east by then: {:?}", far.foot);
-        // the light: nothing by day; after dusk the ground under a head is lit, the ground between two lamps less,
-        // and a face turned away from the lamp not at all
-        let dark = FloorModel::new(&floor, false).with_lamps_lit(1.0);
-        let up = vec3f(0.0, 1.0, 0.0);
-        let under = vec3f(lamps[0].head.x, -floor.eye_m, -15.0);
-        let between = vec3f(lamps[0].head.x, -floor.eye_m, -30.0);
-        assert_eq!(model.lamp_irradiance(under, up), Vec3f::default(), "by day the lamps are off");
-        let (e_under, e_between) = (dark.lamp_irradiance(under, up), dark.lamp_irradiance(between, up));
-        assert!(e_under.y > 1.0 && e_under.x > e_under.z, "lit, warm: {e_under:?}");
-        assert!(e_between.y < 0.6 * e_under.y && e_between.y > 0.05 * e_under.y, "dimmer between: {e_between:?}");
-        assert_eq!(dark.lamp_irradiance(under, vec3f(0.0, -1.0, 0.0)), Vec3f::default());
-        // seen: a look at the light meets it (shaded as the light), one at the pole's middle the pole, both whole
-        // with no texel; the halo lies round the light, not on it; nothing the other way
-        let shade = |_: Vec3f, _: Vec3f, m: LampMaterial| if m == LampMaterial::Light { vec3f(1.0, 1.0, 1.0) } else { vec3f(0.5, 0.5, 0.5) };
-        let to_light = (lamps[0].head + vec3f(0.0, -0.02, 0.0)).normalize();
-        let seen = dark.lamps_seen(to_light, 0.0, &shade);
-        assert!(seen.head >= 1.0 && seen.housing == 0.0 && seen.halo == 0.0 && seen.colour == vec3f(1.0, 1.0, 1.0), "the light, the halo round it, not on it: {seen:?}");
-        let (az, el) = az_el_from_dir(lamps[0].head.normalize());
-        let alpha = (9.0 * mesh.light_r / lamps[0].head.length()).atan().to_degrees();
-        let beside = dark.lamps_seen(dir_from_az_el(az, el - 2.0 * alpha), 0.0, &shade);
-        assert!(beside.head == 0.0 && beside.halo > 0.02 && beside.halo < 0.05, "two radii under the light: {beside:?}");
-        assert_eq!(dark.lamps_seen(dir_from_az_el(az, el - 4.5 * alpha), 0.0, &shade).halo, 0.0, "gone by four radii");
-        // the glow's level: faint, and in step with the haze
-        assert!((dark.lamp_halo() - super::LAMP_HALO).abs() < 1.0e-9 && super::LAMP_HALO < 1.0e-4, "{}", dark.lamp_halo());
-        let hazy = FloorModel::new(&floor, false).with_lamps_lit(1.0).with_haze(3.0);
-        assert!((hazy.lamp_halo() - 3.0 * super::LAMP_HALO).abs() < 1.0e-9, "{}", hazy.lamp_halo());
+    fn night_visibility_depends_on_distance_and_haze() {
+        let floor = floor_of("road");
+        let clear = FloorModel::new(&floor, false);
+        let hazy = FloorModel::new(&floor, false).with_haze(3.0);
         // by night the ground's light runs on: nearly all of it from 100 m, over half from 10 km in clear air, less in
         // haze; none at or above the horizon
         let look = |r: f32| vec3f(0.0, -floor.eye_m, -r).normalize();
-        assert!(dark.night_keep(look(100.0)) > 0.99 && dark.night_keep(look(10_000.0)) > 0.55 && dark.night_keep(look(10_000.0)) < 0.65, "{} {}", dark.night_keep(look(100.0)), dark.night_keep(look(10_000.0)));
+        assert!(clear.night_keep(look(100.0)) > 0.99 && clear.night_keep(look(10_000.0)) > 0.55 && clear.night_keep(look(10_000.0)) < 0.65, "{} {}", clear.night_keep(look(100.0)), clear.night_keep(look(10_000.0)));
         assert!(hazy.night_keep(look(10_000.0)) < 0.25, "{}", hazy.night_keep(look(10_000.0)));
-        assert_eq!(dark.night_keep(vec3f(0.0, 0.0, -1.0)), 0.0);
-        let on_pole = (lamps[0].foot + vec3f(0.0, 4.0, 0.0)).normalize();
-        let seen = dark.lamps_seen(on_pole, 0.0, &shade);
-        assert!(seen.head == 0.0 && seen.housing >= 1.0 && seen.colour == vec3f(0.5, 0.5, 0.5), "{seen:?}");
-        assert_eq!(dark.lamps_seen(dir_from_az_el(180.0, 30.0), 0.0, &shade), super::LampCover::default());
-        // a far light finer than the texel (a 256 wide map's: 1.4 degrees; the light at 75 m is 0.3) covers its share,
-        // never the whole texel, and a texel on the pole where the pole is finer than it is a faint line
-        let texel = std::f32::consts::TAU / 256.0;
-        let far = lamps.iter().min_by(|a, b| a.head.z.partial_cmp(&b.head.z).unwrap()).unwrap();
-        let seen = dark.lamps_seen(far.head.normalize(), texel, &shade);
-        assert!(seen.head > 0.0 && seen.head < 0.5, "{seen:?}");
-        let seen = dark.lamps_seen((far.foot + vec3f(0.0, 4.0, 0.0)).normalize(), texel, &shade);
-        assert!(seen.housing > 0.0 && seen.housing < 0.3, "{seen:?}");
+        assert_eq!(clear.night_keep(vec3f(0.0, 0.0, -1.0)), 0.0);
     }
 
     /// Plan hdri-8 §3.8 (D2: one water model): the far lake's open water is the weather's full-water ground for the

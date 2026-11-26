@@ -1713,8 +1713,8 @@ pub fn relit_ground(d: Vec3f, ground: Vec3f, gain: Vec3f) -> Vec3f {
 /// What [`haze_relit`] reads along a ground-side direction (only where the ground side still blends into the haze):
 /// the stack's light just above the horizon along its azimuth over the clear sky's luminance there (`ring`, the
 /// horizon ring's), the clear sky's horizon haze along that azimuth, its lit ground, its ground side along the
-/// direction itself, and the night's part of the ground side there (`Env::night_ground_side`: the night sky's and
-/// the lamps' light on the ground, through the night air), which the day's clear sky never explains.
+/// direction itself, and the night's part of the ground side there (`Env::night_ground_side`: the night sky's
+/// light on the ground, through the night air), which the day's clear sky never explains.
 pub(crate) struct HazeFrame {
     pub(crate) ring: Vec3f,
     pub(crate) haze: Vec3f,
@@ -1733,7 +1733,7 @@ pub(crate) struct HazeFrame {
 /// reached the ground, which read no `frame()`. (Round 4 took the ring's ratio over the whole clear blend, the sunlit
 /// clear ground's share too: toward the sun the ground side rose to 1.75 times the horizon's light 1.5 degrees down,
 /// a lighter strip under the horizon.) The night's part of `c` (`HazeFrame::night`) passes through untouched: it is
-/// the night sky's and the street lamps' light, which the clear day sky's light never explains, so relighting it by
+/// the night sky's light, which the clear day sky's light never explains, so relighting it by
 /// the stack's day light took a lit road to black over the lowest three degrees (the owner's "why does the road
 /// stop", 2026-11-07); the deck's own take on the night's light is the night sky's (the moon it hides).
 pub(crate) fn haze_relit(d: Vec3f, c: Vec3f, gain: Vec3f, frame: &dyn Fn() -> HazeFrame) -> Vec3f {

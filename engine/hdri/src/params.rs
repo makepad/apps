@@ -2901,18 +2901,6 @@ pub const FLOOR_CURVE_RADIUS_RANGE: (f32, f32) = (20.0, 2000.0);
 /// Road: `curve_start_m`, where the bend starts along the road, metres ahead of the viewer; 0 or less puts the viewer
 /// on the bend, which began that far behind.
 pub const FLOOR_CURVE_START_RANGE: (f32, f32) = (-300.0, 500.0);
-/// Road: `lamps`, the street lamps along the road (0: none).
-pub const FLOOR_LAMPS_RANGE: (u32, u32) = (0, 40);
-/// Road: `lamp_spacing_m`, metres from one lamp to the next along the road.
-pub const FLOOR_LAMP_SPACING_RANGE: (f32, f32) = (10.0, 100.0);
-/// Road: `lamp_side`, which side of the road the lamps stand on (`LampSide`): left, right, both, or staggered (every
-/// other one across).
-pub const ROAD_LAMP_SIDE_NAMES: &[&str] = &["left", "right", "both", "staggered"];
-/// Road: `lamp_height_m`, the lamps' height over the road, metres.
-pub const FLOOR_LAMP_HEIGHT_RANGE: (f32, f32) = (4.0, 15.0);
-/// Road: `lamp_model`, the lamps' model (`LampModel`, lamp_model.rs): modern, an LED head on a straight pole with a
-/// short arm; classic, a globe lamp on a curved pole.
-pub const ROAD_LAMP_MODEL_NAMES: &[&str] = &["modern", "classic"];
 /// Plaza: `tile_m`, metres (a sett of 10 cm to a car park's concrete slab of 6 m).
 pub const FLOOR_TILE_RANGE: (f32, f32) = (0.1, 6.0);
 /// Mountain: `drop_m`, the drop below the summit in metres.
@@ -3005,21 +2993,6 @@ pub struct FloorParams {
     /// stands on the bend, which began that far behind. None: 30. A room standing on the road (a tunnel, a bridge)
     /// keeps the bend past its mouths.
     pub curve_start_m: Option<f32>,
-    /// Road: the street lamps along it (FLOOR_LAMPS_RANGE), the nearest that many lamp places ahead and behind, lit
-    /// after dusk. None: 0.
-    pub lamps: Option<u32>,
-    /// Road: metres from one lamp to the next (FLOOR_LAMP_SPACING_RANGE). None: 30.
-    pub lamp_spacing_m: Option<f32>,
-    /// Road: which side the lamps stand on (`ROAD_LAMP_SIDE_NAMES`). None: right.
-    pub lamp_side: Option<String>,
-    /// Road: the lamps' height over the road, metres (FLOOR_LAMP_HEIGHT_RANGE). None: 8.
-    pub lamp_height_m: Option<f32>,
-    /// Road: the lamps' model (`ROAD_LAMP_MODEL_NAMES`). None: modern.
-    pub lamp_model: Option<String>,
-    /// Road: no lamp stands within this many metres of the viewer along the road (a hybrid studio's map sets it to
-    /// its room's mouths, so the lamps stand outside: under a bridge's deck or in a tunnel the room's own lights
-    /// shine). None: 0.
-    pub lamps_from_m: Option<f32>,
     /// Plaza: what fills the joints (`FLOOR_JOINT_NAMES`). None: open, as before the fills.
     pub joints: Option<String>,
     /// Road, Plaza, Rock, Sand: the plants neglected ground sprouts, 0..1 (FLOOR_OVERGROWTH_RANGE): tufts of the Grass
@@ -3034,22 +3007,6 @@ pub enum RoadCurve {
     Straight,
     Left,
     Right,
-}
-
-/// Typed view of `FloorParams::lamp_side`, in ROAD_LAMP_SIDE_NAMES' order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum LampSide {
-    Left,
-    Right,
-    Both,
-    Staggered,
-}
-
-/// Typed view of `FloorParams::lamp_model`, in ROAD_LAMP_MODEL_NAMES' order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum LampModel {
-    Modern,
-    Classic,
 }
 
 /// Typed view of `FloorParams::beside`, in ROAD_BESIDE_NAMES' order.
@@ -3098,12 +3055,6 @@ impl Default for FloorParams {
             curve: None,
             curve_radius_m: None,
             curve_start_m: None,
-            lamps: None,
-            lamp_spacing_m: None,
-            lamp_side: None,
-            lamp_height_m: None,
-            lamp_model: None,
-            lamps_from_m: None,
             joints: None,
             overgrowth: None,
         }
@@ -3232,44 +3183,6 @@ impl FloorParams {
         }
     }
 
-    /// Road: the street lamps along it (0 when None).
-    pub fn lamp_count(&self) -> u32 {
-        self.lamps.unwrap_or(0)
-    }
-
-    /// Road: metres from one lamp to the next (30 when None).
-    pub fn lamp_spacing(&self) -> f32 {
-        self.lamp_spacing_m.unwrap_or(30.0)
-    }
-
-    /// Road: which side the lamps stand on; None or an unknown string is Right.
-    pub fn lamp_side(&self) -> LampSide {
-        match self.lamp_side.as_deref() {
-            Some(c) if is_choice(c, "left") => LampSide::Left,
-            Some(c) if is_choice(c, "both") => LampSide::Both,
-            Some(c) if is_choice(c, "staggered") => LampSide::Staggered,
-            _ => LampSide::Right,
-        }
-    }
-
-    /// Road: the lamps' height over the road, metres (8 when None).
-    pub fn lamp_height(&self) -> f32 {
-        self.lamp_height_m.unwrap_or(8.0)
-    }
-
-    /// Road: the lamps' model; None or an unknown string is Modern.
-    pub fn lamp_model(&self) -> LampModel {
-        match self.lamp_model.as_deref() {
-            Some(c) if is_choice(c, "classic") => LampModel::Classic,
-            _ => LampModel::Modern,
-        }
-    }
-
-    /// Road: no lamp within this many metres of the viewer along the road (0 when None).
-    pub fn lamps_from(&self) -> f32 {
-        self.lamps_from_m.unwrap_or(0.0)
-    }
-
     /// Road, Plaza, Rock, Sand: the overgrowth (0 when None); the other kinds take none.
     pub fn overgrowth(&self) -> f32 {
         match self.kind() {
@@ -3281,8 +3194,7 @@ impl FloorParams {
     /// The kind's own numbers in the order of §3's tables, the rest 0 (the GPU ask's `params`, plan hdri-8 §4.9):
     /// Grass length, dryness, wind; Sand ripples, dunes; Snow softness, sparkle; Rock stone size, gravel; Road lanes,
     /// heading, wear, lane width, what lies beside it (`RoadBeside` as its index; markings apart, the verge's width
-    /// follows from it), the bend's signed radius (`signed_curve_radius`: 0 straight) and where it starts (the lamps
-    /// are the engine's, not the relief's);
+    /// follows from it), the bend's signed radius (`signed_curve_radius`: 0 straight) and where it starts;
     /// Plaza tile size and the joints' fill (`PlazaJoints` as its index; the pattern apart); Mountain drop, ruggedness,
     /// snow line; Lake far shore, ripples, shore. The eighth is the overgrowth on the kinds that take it (`overgrowth`).
     pub fn kind_numbers(&self) -> [f32; 8] {
@@ -3357,24 +3269,6 @@ impl FloorParams {
         }
         if let Some(s) = self.curve_start_m.as_mut() {
             f.range(prefix, "curve_start_m", s, FLOOR_CURVE_START_RANGE.0, FLOOR_CURVE_START_RANGE.1, 30.0);
-        }
-        if let Some(n) = self.lamps.as_mut() {
-            f.int(prefix, "lamps", n, FLOOR_LAMPS_RANGE.0, FLOOR_LAMPS_RANGE.1);
-        }
-        if let Some(s) = self.lamp_spacing_m.as_mut() {
-            f.range(prefix, "lamp_spacing_m", s, FLOOR_LAMP_SPACING_RANGE.0, FLOOR_LAMP_SPACING_RANGE.1, 30.0);
-        }
-        if let Some(c) = self.lamp_side.as_mut() {
-            f.choice(prefix, "lamp_side", c, ROAD_LAMP_SIDE_NAMES);
-        }
-        if let Some(h) = self.lamp_height_m.as_mut() {
-            f.range(prefix, "lamp_height_m", h, FLOOR_LAMP_HEIGHT_RANGE.0, FLOOR_LAMP_HEIGHT_RANGE.1, 8.0);
-        }
-        if let Some(c) = self.lamp_model.as_mut() {
-            f.choice(prefix, "lamp_model", c, ROAD_LAMP_MODEL_NAMES);
-        }
-        if let Some(m) = self.lamps_from_m.as_mut() {
-            f.range(prefix, "lamps_from_m", m, 0.0, 1000.0, 0.0);
         }
         if let Some(j) = self.joints.as_mut() {
             f.choice(prefix, "joints", j, FLOOR_JOINT_NAMES);

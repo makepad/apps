@@ -34,7 +34,7 @@
 use makepad_draw::*;
 
 use crate::floor::FloorLighting;
-use crate::lamp_model::TriBvh;
+use crate::tri_bvh::TriBvh;
 use crate::noise::hash01;
 use crate::params::{CandleHolder, CandleKind, CandleLayout, CandleMetal, CandleMount, CandleParams};
 use crate::studio::kelvin_to_rgb;

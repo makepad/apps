@@ -83,7 +83,7 @@ pub mod cloud_lift;
 pub mod cloud_species;
 pub mod skyline;
 pub mod floor;
-pub mod lamp_model;
+pub mod tri_bvh;
 pub mod light_model;
 pub mod paint;
 pub mod paint_raster;
@@ -199,10 +199,6 @@ pub const PRESET_ENVIRONMENTS: &[&str] = &[
     "hdri_small_dark_studio", "hdri_wooden_daylight", "hdri_neon_studio", "hdri_umbrella_cyc", "hdri_car_studio",
     "hdri_car_showroom", "hdri_hexagon_studio", "hdri_road_tunnel", "hdri_bridge", "hdri_bridge_at_night", "hdri_led_portal", "hdri_open_boxes", "hdri_umbrellas", "hdri_open_loft", "hdri_factory_hall",
 ];
-
-/// The street lamps' albedos by material (lamp_model.rs `LampMaterial`: the pole's dark painted steel, the light's
-/// frosted glass or LED window by day, the head's casing).
-const LAMP_ALBEDO: [f32; 3] = [0.16, 0.7, 0.45];
 
 /// How far off a room's axis the ground's road may bow at the room's mouth before its bend is moved past the mouth
 /// (metres; the road's lanes are 3.5 m wide).
@@ -483,14 +479,10 @@ impl Env {
                 // under the skyline (its block on, from the params alone, so both phases agree) the floor carries the
                 // strip's sea on and a Lake's water runs to the horizon (plan hdri-8 §3.10)
                 let under_skyline = params.skyline.as_ref().is_some_and(|block| block.on);
-                // a road's street lamps come on over civil dusk: off with the sun on the horizon, lit 6 degrees under
-                let elevation = atmosphere::sun_direction(&params.sky.sun).y.clamp(-1.0, 1.0).asin().to_degrees();
-                let lamps_lit = 1.0 - smoothstep(-6.0, 0.0, elevation);
-                // their glow in the night air scales with the weathered haze (the layers' haze, below)
                 let haze = weather::weathered_sky(&params.sky).atmosphere.haze;
                 // the rain on its water: rings by the feet, a sheen beyond (the weather lane, rain_water.rs)
                 let rain = params.sky.weather.as_ref().and_then(weather::rain_on_water);
-                floor::FloorModel::new(floor, snow).with_skyline(under_skyline, images.skyline_sea.clone()).with_lamps_lit(lamps_lit).with_haze(haze).with_rain(rain)
+                floor::FloorModel::new(floor, snow).with_skyline(under_skyline, images.skyline_sea.clone()).with_haze(haze).with_rain(rain)
             }),
             _ => None,
         };
@@ -684,12 +676,11 @@ impl Env {
                         // mouth (a bend of radius r over a room 2 m long bows m^2 / 2 r) starts past the farther
                         // mouth (the camera may stand off the room's middle); a gentler one, or a short room (a
                         // bridge over a sweeping bend), keeps the bend where it was asked, the viewer on it too.
-                        // The street lamps stand outside the room, whose own lights light the road under its deck.
+                        // The room's own lights light the road under its deck.
                         let mouth = if north_south { 0.5 * room.depth_m + (room.offset_z * room.depth_m).abs() } else { 0.5 * room.width_m + (room.offset_x * room.width_m).abs() };
                         if floor.curve() != RoadCurve::Straight && mouth * mouth / (2.0 * floor.curve_radius()) > ROOM_BEND_SAGITTA_M {
                             floor.curve_start_m = Some(floor.curve_start().max(mouth + 1.0));
                         }
-                        floor.lamps_from_m = Some(mouth + 2.0);
                     }
                 }
             } else {
@@ -1193,41 +1184,6 @@ impl Env {
     /// the map's own field lays them, the strip's ground between them. Without
     /// a skyline the base is drawn exactly as before.
     fn base_at(&self, d: Vec3f, without: Option<KeyTerm>, at: Sampling) -> Vec3f {
-        let c = self.base_under_lamps(d, without, at);
-        self.street_lamps_over(d, c, at)
-    }
-
-    /// The road's street lamps over the base along `d` (`floor::FloorModel::lamps_seen`, the lamp models of
-    /// lamp_model.rs): each face the lookup meets is shaded by its material's albedo (LAMP_ALBEDO: the painted pole,
-    /// the head's casing, the light's glass) under the floor's light (`floor_lit`: the sky by the face's normal, the
-    /// key light by its cosine) and the street lamps' own light; after dusk the light's faces glow at the light's
-    /// radiance (`FloorModel::lamp_radiance`, the lamps' colour), with a faint glow in the night air round each
-    /// (`FloorModel::lamp_halo`, in step with the haze; never a lens effect).
-    /// They stand near, in front of the skyline and the ground alike. Nothing without a floor with lamps.
-    fn street_lamps_over(&self, d: Vec3f, c: Vec3f, at: Sampling) -> Vec3f {
-        let Some(floor) = &self.floor else { return c };
-        if floor.lamps().is_empty() || self.atmo.is_none() {
-            return c;
-        }
-        let lit = floor.lamps_lit();
-        let glow = if lit > 0.0 { floor.lamp_colour() * (floor.lamp_radiance() * lit) } else { Vec3f::default() };
-        let key_dir = self.floor_light().and_then(|light| light.key_dir).map(vec);
-        let light = &self.floor_lit;
-        let shade = |p: Vec3f, n: Vec3f, material: lamp_model::LampMaterial| -> Vec3f {
-            let albedo = Vec3f::all(LAMP_ALBEDO[material as usize]);
-            let key = key_dir.map_or(0.0, |k| n.dot(k).max(0.0));
-            let e = light.day(arr(n), key) + light.night(arr(n), key) + floor.lamp_irradiance(p, n);
-            let c = albedo * e * (1.0 / std::f32::consts::PI);
-            if material == lamp_model::LampMaterial::Light { c + glow } else { c }
-        };
-        let seen = floor.lamps_seen(d, at.texel, &shade);
-        if !(seen.housing > 0.0 || seen.head > 0.0 || seen.halo > 0.0) {
-            return c;
-        }
-        c * (1.0 - seen.housing - seen.head).max(0.0) + seen.colour + glow * (seen.halo * floor.lamp_halo())
-    }
-
-    fn base_under_lamps(&self, d: Vec3f, without: Option<KeyTerm>, at: Sampling) -> Vec3f {
         // A Mountain's valley takes everything below the horizon (plan hdri-8 Q4): the strip only what stands above it.
         if d.y < 0.0 && self.floor_takes_all() {
             return self.base_under_skyline(d, without, at);
@@ -1671,7 +1627,7 @@ impl Env {
 
     /// The floor's ground along `d` (plan hdri-8): the day's radiance before the haze blend, how much of that blend
     /// it keeps, and the night's radiance. The far model is lit as the flat ground was (by the night's irradiance on
-    /// level ground, `NightSky::ground_irradiance`, and the street lamps); the planes, where they reach, by the key's
+    /// level ground, `NightSky::ground_irradiance`); the planes, where they reach, by the key's
     /// term and the sky's light on their tilted faces (`floor::FloorLighting`), their albedo under the distant map's
     /// shade, blended in by their share. By night both run on to the horizon through the night air
     /// (`floor::FloorModel::night_keep`), where they meet the night's glow (`NightSky::glow_at_horizon`): the glow's
@@ -1681,12 +1637,6 @@ impl Env {
         let kind = self.floor.as_ref().map_or(FloorKind::Grass, |floor| floor.kind());
         let far = &here.far;
         let keep = here.keep(kind);
-        // the road's street lamps on the ground point (after dusk): with the night's light, by the texel's normal
-        let lamps = |n: Vec3f| match &self.floor {
-            Some(floor) if floor.lamps_lit() > 0.0 && d.y < 0.0 => floor.lamp_irradiance(d * (floor.eye_m() / -d.y), n),
-            _ => Vec3f::default(),
-        };
-        let up = vec3f(0.0, 1.0, 0.0);
         // the night: a ground whose albedo times irradiance is `lit`, seen through the night air
         let night_over = |lit: Vec3f| -> Vec3f {
             let (Some(night), Some(floor)) = (&self.night, &self.floor) else { return Vec3f::default() };
@@ -1697,7 +1647,7 @@ impl Env {
             lit * (keep / std::f32::consts::PI) + night.glow_at_horizon(d) * (1.0 - keep)
         };
         let night_irradiance = self.night.as_ref().map_or(Vec3f::default(), |night| night.ground_irradiance());
-        let far_ground = || (atmo.ground_radiance(far.albedo), night_over(far.albedo * (night_irradiance + lamps(up))));
+        let far_ground = || (atmo.ground_radiance(far.albedo), night_over(far.albedo * night_irradiance));
         let Some((t, w)) = &here.near else {
             let (day, night) = far_ground();
             return (day + self.floor_carry(d, at, far), keep, night);
@@ -1707,7 +1657,7 @@ impl Env {
         // (and the light the ground round a tilted face bounces onto it: the far model's ground there, its water none)
         let (bounce_day, bounce_night) = lit.bounce(t.normal, far.albedo * (1.0 - far.water));
         let near_day = albedo * (lit.day(t.normal, t.key) + bounce_day) * (1.0 / std::f32::consts::PI);
-        let near_night = night_over(albedo * (lit.night(t.normal, t.key) + bounce_night + lamps(vec(t.normal))));
+        let near_night = night_over(albedo * (lit.night(t.normal, t.key) + bounce_night));
         if *w >= 1.0 {
             (near_day + self.floor_carry(d, at, far), keep, near_night)
         } else {
@@ -1793,7 +1743,7 @@ impl Env {
     }
 
     /// The night's part of the ground side along `d` (below the horizon), as `sky_layers_on` adds it: the floor's
-    /// night ground (`floor_ground`, the night sky's and the lamps' light through the night air) or, without a floor,
+    /// night ground (`floor_ground`, the night sky's light through the night air) or, without a floor,
     /// the night sky's ground and its glow's fade into it. Nothing above the horizon or without a night sky. What a
     /// cloud stack's relighting of the ground side leaves alone (`weather::haze_relit`).
     fn night_ground_side(&self, d: Vec3f, atmo: &atmosphere::Atmosphere, at: Sampling, here: Option<&floor::FloorHere>) -> Vec3f {
@@ -5557,11 +5507,6 @@ mod hybrid_ground_tests {
         assert!(far < 0.2 * outside, "and fade with the distance: {far} at 40 m");
     }
 
-    /// Road bends and street lamps (2026-11-07): the Bridge at night keeps its road straight between the mouths (the
-    /// bend starts past the north one, however near it was asked), stands its lamps outside the bridge, and its lamps
-    /// light the road out there: the ground under the first lamp is lit far over the moonlit road without lamps, and
-    /// a lamp's head seen through the mouth is far brighter than the night sky beside it. By day the same preset's
-    /// lamps are off: the ground reads as without them.
     #[test]
     fn a_road_runs_on_to_the_horizon_by_night() {
         // a moonless night over a straight road (the Bridge at night's road, no bend, no bridge): by starlight the
@@ -5570,10 +5515,9 @@ mod hybrid_ground_tests {
         // is mostly still the road, the rest the night's glow it meets at the horizon
         let mut p = presets::preset("Starry night").unwrap();
         let mut floor = presets::preset("Bridge at night").unwrap().floor.unwrap();
-        (floor.curve, floor.lamps) = (Some("straight".to_string()), Some(0));
-        p.floor = Some(floor.clone());
+        floor.curve = Some("straight".to_string());
+        p.floor = Some(floor);
         let env = Env::new_cancellable(&p, &ImageSet::default(), &|| false).unwrap();
-        assert!(env.floor_model().unwrap().lamps().is_empty());
         let eye = env.floor_model().unwrap().eye_m();
         let road = |r: f32| env.radiance(vec3f(1.0, -eye, -r).normalize()).y;
         let (near, far, farther) = (road(30.0), road(300.0), road(5000.0));
@@ -5583,14 +5527,6 @@ mod hybrid_ground_tests {
         let under = env.radiance(vec3f(0.3, -1.0e-5, -1.0).normalize());
         let over = env.radiance(vec3f(0.3, 1.0e-5, -1.0).normalize());
         assert!(under.y > 0.0 && (under.y - over.y).abs() < 0.35 * over.y.max(under.y), "the horizon meets: {under:?} under, {over:?} over");
-        // with lamps along it the far model, beyond the planes, carries their pools: under the seventh lamp (195 m)
-        // brighter than between the sixth and it (180 m)
-        floor.lamps = Some(14);
-        p.floor = Some(floor);
-        let lit = Env::new_cancellable(&p, &ImageSet::default(), &|| false).unwrap();
-        assert_eq!(lit.floor_model().unwrap().lamps().len(), 28, "fourteen places, both sides");
-        let road = |r: f32| lit.radiance(vec3f(0.0, -eye, -r).normalize()).y;
-        assert!(road(195.0) > 1.1 * road(180.0) && road(195.0) > 3.0 * far, "under the far lamp {} against between {} and starlight {far}", road(195.0), road(180.0));
     }
 
     #[test]
@@ -5600,7 +5536,7 @@ mod hybrid_ground_tests {
         // straight ahead, where the hand-over's ratio used to paint the asphalt's azimuths out to the horizon
         let mut p = presets::preset("Clear noon").unwrap();
         let mut floor = presets::preset("Bridge at night").unwrap().floor.unwrap();
-        (floor.curve, floor.curve_radius_m, floor.curve_start_m, floor.lamps) = (Some("right".to_string()), Some(120.0), Some(40.0), Some(0));
+        (floor.curve, floor.curve_radius_m, floor.curve_start_m) = (Some("right".to_string()), Some(120.0), Some(40.0));
         p.floor = Some(floor);
         let env = Env::new_for_width_par(&p, &ImageSet::default(), 2048, &|| false, &caster::serial_rows).unwrap();
         let fl = env.floor.as_ref().unwrap();
@@ -5636,9 +5572,8 @@ mod hybrid_ground_tests {
 
     #[test]
     fn a_cloud_deck_leaves_the_night_road_its_light() {
-        // the same moonless road with lamps under a Stratocumulus layer: the stack relights the ground side with its
-        // day light over the lowest three degrees (`weather::haze_relit`), which used to take the lamplit road to
-        // black from 30 m out; the night's part passes through now, so the road 100 m ahead keeps its light
+        // Under a Stratocumulus layer the stack relights the ground with daylight over the lowest three degrees
+        // (`weather::haze_relit`). The moonless road ahead keeps its starlight.
         let mut p = presets::preset("Starry night").unwrap();
         let mut floor = presets::preset("Bridge at night").unwrap().floor.unwrap();
         floor.curve = Some("straight".to_string());
@@ -5652,21 +5587,17 @@ mod hybrid_ground_tests {
         let road = |env: &Env, r: f32| env.radiance(vec3f(0.0, -eye, -r).normalize()).y;
         for r in [45.0f32, 105.0, 165.0] {
             let (a, b) = (road(&clear, r), road(&decked, r));
-            assert!(b > 0.5 * a && b < 2.0 * a, "under the deck the lamplit road {r} m on is {b}, in the clear {a}");
+            assert!(b > 0.5 * a && b < 2.0 * a, "under the deck the starlit road {r} m on is {b}, in the clear {a}");
         }
     }
 
     #[test]
-    fn the_bridge_at_night_bends_past_its_mouth_and_its_lamps_light_the_road() {
+    fn a_sharp_road_bend_starts_past_the_bridge_or_tunnel_mouth() {
         let p = presets::preset("Bridge at night").unwrap();
         let env = Env::new_cancellable(&p, &ImageSet::default(), &|| false).unwrap();
         let model = env.floor_model().expect("the outside's ground");
         let numbers = model.ask_numbers();
         assert_eq!((numbers[5], numbers[6]), (120.0, 40.0), "bending right from 40 m");
-        let lamps = model.lamps();
-        assert_eq!(lamps.len(), 20, "ten places, both sides");
-        assert!(lamps.iter().all(|l| l.foot.z.abs() >= 8.0), "every lamp stands outside the 12 m bridge");
-        assert!(model.lamps_lit() == 1.0, "lit: the sun is 25 degrees down");
         // the viewer on the bend: the 12 m bridge bows 0.15 m off a 120 m bend at its mouth, so the bend stays where it
         // was asked; a sharp one (40 m: 0.45 m... 30 m: 0.6 m) starts a metre past the north mouth (6 m), and so does any
         // under the 60 m tunnel (3.75 m off at 120 m)
@@ -5682,29 +5613,5 @@ mod hybrid_ground_tests {
         (ground.curve, ground.curve_radius_m, ground.curve_start_m) = (Some("left".to_string()), Some(120.0), Some(10.0));
         let tunnel_env = Env::new_cancellable(&tunnel, &ImageSet::default(), &|| false).unwrap();
         assert_eq!(tunnel_env.floor_model().unwrap().ask_numbers()[5..7], [-120.0, 31.0], "the tunnel's bend starts past its 30 m mouth");
-        // the ground under the first north lamp's head (15 m up the road, 1.2 m up... the head over the east lane)
-        let under = |p: &HdriParams| {
-            let env = Env::new_cancellable(p, &ImageSet::default(), &|| false).unwrap();
-            let e = env.radiance(vec3f(2.65, -1.2, -15.0).normalize());
-            e.x + e.y + e.z
-        };
-        let mut unlit = p.clone();
-        unlit.floor.as_mut().unwrap().lamps = Some(0);
-        let (lit, dark) = (under(&p), under(&unlit));
-        assert!(lit > 10.0 * dark, "the lamp lights the road under it: {lit} against {dark} without lamps");
-        // the head itself, seen through the north mouth over the east lane: the lamp's own glow, far over the sky
-        let head = lamps.iter().filter(|l| l.head.z < 0.0 && l.head.x > 0.0).max_by(|a, b| b.head.z.partial_cmp(&a.head.z).unwrap()).unwrap().head;
-        let sky_beside = env.radiance(dir_from_az_el(az_el_from_dir(head.normalize()).0 + 3.0, az_el_from_dir(head.normalize()).1));
-        let glow = env.radiance(head.normalize());
-        assert!(glow.x + glow.y + glow.z > 100.0 * (sky_beside.x + sky_beside.y + sky_beside.z), "{glow:?} against the sky {sky_beside:?}");
-        // by day the lamps are off and the road reads as the Bridge's
-        let mut day = p.clone();
-        day.sky.sun.elevation_deg = 45.0;
-        let day_env = Env::new_cancellable(&day, &ImageSet::default(), &|| false).unwrap();
-        assert_eq!(day_env.floor_model().unwrap().lamps_lit(), 0.0);
-        let mut day_unlit = day.clone();
-        day_unlit.floor.as_mut().unwrap().lamps = Some(0);
-        let (a, b) = (under(&day), under(&day_unlit));
-        assert!((a - b).abs() < 1.0e-3 * a.max(1.0e-6), "{a} against {b}");
     }
 }

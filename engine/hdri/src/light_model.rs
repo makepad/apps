@@ -3,8 +3,8 @@
 //!
 //! A light placed in 3D (`LightParams::in_space`, plan P1) of a kind that has a model is drawn as that model instead
 //! of as its flat face. The model is generated here in code, small and parametric, from the light's size and its
-//! modifier's settings (no model files): a triangle list under the bounding volume hierarchy the street lamps use
-//! (lamp_model.rs `TriBvh`), cast per ray in the studio's draw loop (`Studio::apply_entries`, the bake and the
+//! modifier's settings (no model files): a triangle list under the bounding volume hierarchy
+//! (tri_bvh.rs `TriBvh`), cast per ray in the studio's draw loop (`Studio::apply_entries`, the bake and the
 //! preview alike).
 //!
 //! The model lives in the face's own frame (`space::space_frame`): x to the viewer's right as the face shows it, y
@@ -40,7 +40,7 @@ use std::sync::Arc;
 
 use makepad_draw::*;
 
-use super::lamp_model::TriBvh;
+use super::tri_bvh::TriBvh;
 use super::modifier::Modifier;
 use super::params::{Blend, CandleMount, CandleParams, LightParams, ModifierKind, SpaceParams};
 use super::shaped::box_x_sign;

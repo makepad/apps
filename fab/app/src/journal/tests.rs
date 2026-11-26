@@ -87,7 +87,7 @@ fn held_writer_retains_overflow_without_waiting() {
 
 fn write_checkpoint(dir: &Path, loaded: fab_model::LoadedProject) {
     let (journal, writer) = Journal::channel(dir.to_owned(), Arc::default(), 4, Arc::new(|_| {}));
-    journal.send(Record::Checkpoint(Arc::new(loaded.files)));
+    journal.send(Record::Checkpoint { manifest: Some(loaded.manifest), files: Arc::new(loaded.files) });
     drop(journal);
     writer.run();
 }
@@ -103,7 +103,13 @@ fn rebuild_keeps_the_manifest_that_was_opened() {
     let journal = root.join("journal");
     write_checkpoint(&journal, model.opened_files.take().unwrap());
     let copy = root.join("copy");
-    rebuild(&journal, None, &copy).unwrap();
+    let mut steps = Vec::new();
+    let report = replay::state(&journal, None, &copy, &mut |step| steps.push(step.clone())).unwrap();
+    assert!(report.stopped.is_none());
+    assert_eq!(report.manifest.as_deref(), Some("case.fab.splash"));
+    assert_eq!(report.steps, steps.len());
+    assert!(matches!(&steps[..], [step] if step.kind == replay::StepKind::Checkpoint && step.outcome == replay::Outcome::Applied));
+    assert_eq!(read_rows(&journal).unwrap()[0].get("manifest").and_then(Value::as_str), Some("case.fab.splash"));
     assert_eq!(fs::read(copy.join("case.fab.splash")).unwrap(), original);
     fs::remove_dir_all(root).unwrap();
 }
@@ -115,7 +121,7 @@ fn rebuild_applies_only_the_requested_prefix() {
     let (journal, writer) = Journal::channel(dir.clone(), Arc::default(), 4, Arc::new(|_| {}));
     let name = "board.elec/main.pcb.splash";
     let change = |before: &[u8], after: &[u8]| Change::whole(name.into(), Some(before), Some(Arc::from(after)));
-    journal.send(Record::Checkpoint(Arc::new([(name.into(), Arc::from(&b"one"[..]))].into())));
+    journal.send(Record::Checkpoint { manifest: None, files: Arc::new([(name.into(), Arc::from(&b"one"[..]))].into()) });
     let call_id = journal.send(call());
     let at = journal.send(Record::Effect { call: None, foreign: None, seq: 7, actor: s("person"), label: "type".into(), action: None, changes: vec![Change {
         name: name.into(), before: Some(sha256_hex(b"one")), after: Some(sha256_hex(b"once")),
@@ -183,7 +189,9 @@ fn quit_waits_for_a_refused_call_and_only_overrides_a_write_error() {
         let progress = writer.progress.clone();
         let worker = thread::spawn(move || {
             gate.recv().unwrap();
-            writer.batch(writer.rx.recv().unwrap());
+            let first = writer.rx.recv().unwrap();
+            if broken { assert!(!writer.try_write(&first, |_| ())); }
+            else { writer.batch(first); }
         });
         let mut host = ElecHost::open(&mut cx, Some(plate.clone()), 1, None, Arc::default(), Arc::default(), Arc::default(), Arc::default());
         host.run_action(&mut cx, "unregistered-private-action", vec![], By::Person, None);
@@ -191,30 +199,42 @@ fn quit_waits_for_a_refused_call_and_only_overrides_a_write_error() {
         assert_eq!(plate.pending(), 3); // opening, refused call, done
         assert!(!dir.exists());
         let mut quit = Quit::default();
-        quit.saved = true; // the clean model's save has already answered
+        if !broken { quit.answered(); } // exercise both orders of the save and journal acknowledgements
         let mut lines = Vec::new();
-        assert!(!live::quit_for(&mut quit, &plate, |s| lines.push(s)));
+        let no_note = |_, _| panic!("no loss to record");
+        assert!(!live::quit_for(&mut quit, &plate, no_note, |s| lines.push(s)));
         if broken {
             fs::write(&dir, b"occupied").unwrap();
             open.send(()).unwrap();
             while !progress.write_error.load(Ordering::Acquire) { thread::yield_now(); }
-            assert!(!live::quit_for(&mut quit, &plate, |s| lines.push(s)));
+            assert!(!live::quit_for(&mut quit, &plate, no_note, |s| lines.push(s)));
             quit.repeat();
-            assert!(live::quit_for(&mut quit, &plate, |s| lines.push(s)));
-            assert_eq!(lines, [format!("journal: unwritten records: 3 in {}", dir.display())]);
-            assert!(!live::quit_for(&mut quit, &plate, |_| panic!("duplicate exit")));
+            assert!(!live::quit_for(&mut quit, &plate, |notes, done| {
+                for note in notes.iter() { note.write(); }
+                done.send(()).unwrap();
+            }, |_| panic!("the worker has only been queued")));
+            assert!(!live::quit_for(&mut quit, &plate, no_note, |_| panic!("the note finished before the model save")));
+            quit.answered();
+            assert!(live::quit_for(&mut quit, &plate, no_note, |s| lines.push(s)));
+            assert_eq!(lines.len(), 1);
+            assert!(lines[0].contains("3 for ") && lines[0].contains(root.to_str().unwrap()));
+            assert!(!live::quit_for(&mut quit, &plate, no_note, |_| panic!("duplicate exit")));
             fs::remove_file(&dir).unwrap();
         } else {
             quit.repeat();
-            assert!(!live::quit_for(&mut quit, &plate, |s| lines.push(s)));
+            assert!(!live::quit_for(&mut quit, &plate, no_note, |s| lines.push(s)));
             open.send(()).unwrap();
         }
         worker.join().unwrap();
-        assert_eq!(plate.pending(), 0);
-        if !broken { assert!(live::quit_for(&mut quit, &plate, |_| panic!("healthy writer"))); }
-        let rows = read_rows(&dir).unwrap();
-        assert!(rows.iter().any(|r| r.get("outcome").and_then(Value::as_str) == Some("refused")));
-        assert_eq!(rows.len(), 3);
+        if broken {
+            assert_eq!(plate.pending(), 3);
+        } else {
+            assert_eq!(plate.pending(), 0);
+            assert!(live::quit_for(&mut quit, &plate, no_note, |_| panic!("healthy writer")));
+            let rows = read_rows(&dir).unwrap();
+            assert!(rows.iter().any(|r| r.get("outcome").and_then(Value::as_str) == Some("refused")));
+            assert_eq!(rows.len(), 3);
+        }
         fs::remove_dir_all(root).unwrap();
     }
 }
@@ -353,3 +373,229 @@ fn undelivered_and_cancelled_panel_replies_finish_once() {
     assert_eq!(outcomes, ["cancelled", "ok", "refused", "cancelled"]);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn third_quit_leaves_without_waiting_for_the_loss_note_worker() {
+    let root = temp();
+    let dir = root.join("plate/journal");
+    let plate = Plate::testing(&dir, "model.fab.splash", &Default::default());
+    let writer = plate.take_writer();
+    plate.checkpoint();
+    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir(dir.join(LOG)).unwrap();
+    assert!(!writer.try_write(&writer.rx.recv().unwrap(), |_| ()));
+    let mut quit = Quit::default();
+    let mut held = None;
+    quit.repeat();
+    assert!(!live::quit_for(&mut quit, &plate, |notes, done| held = Some((notes, done)), |_| panic!("still writing")));
+    assert!(held.is_some());
+    let no_second_worker = |_, _| panic!("the note is already queued");
+    assert!(!live::quit_for(&mut quit, &plate, no_second_worker, |_| panic!("still writing")));
+    quit.repeat();
+    assert!(!live::quit_for(&mut quit, &plate, no_second_worker, |_| panic!("the model save is still pending")));
+    quit.answered();
+    let mut lines = Vec::new();
+    assert!(live::quit_for(&mut quit, &plate, no_second_worker, |msg| lines.push(msg)));
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].contains("1 for plate") && lines[0].contains("paths tried: none"));
+    assert!(!live::quit_for(&mut quit, &plate, no_second_worker, |_| panic!("already exited")));
+    drop(held);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn loss_note_discounts_a_retry_that_became_durable_before_exit() {
+    let root = temp();
+    for all in [false, true] {
+        let dir = root.join(if all { "plates/all/journal" } else { "plates/some/journal" });
+        let channel = || {
+            let (journal, mut writer) = Journal::channel(dir.clone(), Arc::default(), 1, Arc::new(|_| ()));
+            writer.settings = Some(root.clone());
+            (journal, writer)
+        };
+        let (j, w) = channel();
+        assert_eq!(w.prepare(&mut |_| ()).unwrap(), 0);
+        j.send(Record::Checkpoint { manifest: None, files: Arc::default() });
+        let row = w.rx.recv().unwrap();
+        let second = j.reserve();
+        let note = loss::Note::cut(&dir, &mut j.progress.orders.lock().unwrap()).unwrap();
+        loss::Attempt::new(note, &dir, Some(&root)).write();
+        assert!(w.try_write(&row, |_| panic!("the retry can write")));
+        if all {
+            let row = Ordered { order: second, checkpoint: None, record: call() };
+            assert!(w.try_write(&row, |_| panic!("the retry can write")));
+        }
+        drop((j, w));
+        let (_, w) = channel();
+        assert_eq!(w.prepare(&mut |_| ()).unwrap(), 3);
+        let rows = read_rows(&dir).unwrap();
+        let loss = rows.iter().find(|r| r.get("cause").and_then(Value::as_str) == Some("unwritten")).unwrap();
+        let (count, from) = if all { (0, 1) } else { (1, 2) };
+        for (key, n) in [("count", count), ("from", from), ("to", 2)] {
+            assert_eq!(loss.get(key).and_then(Value::as_u64), Some(n));
+        }
+        assert_eq!(rebuild(&dir, None, &root.join("copy")).is_ok(), all);
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn malformed_loss_note_is_logged_once_and_the_plate_keeps_recording() {
+    let root = temp();
+    let plate = root.join("fixture");
+    let dir = plate.join("journal");
+    fs::create_dir(&plate).unwrap();
+    let path = plate.join("loss-damaged.json");
+    fs::write(&path, b"{unreadable").unwrap();
+
+    let mut lines = Vec::new();
+    // An idle discovery and separate producer openings can see the same note.
+    let channel = || Journal::channel(dir.clone(), Arc::default(), 1, Arc::new(|_| ()));
+    let (_, idle) = channel();
+    idle.recover_notes(&mut |line| lines.push(line)).unwrap();
+    for _ in 0..2 {
+        let (journal, writer) = channel();
+        journal.send(call());
+        assert!(writer.try_write(&writer.rx.recv().unwrap(), |line| lines.push(line)));
+    }
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].contains(path.to_str().unwrap()));
+    assert!(!lines[0].contains("unreadable"));
+    assert_eq!(fs::read(&path).unwrap(), b"{unreadable");
+    let rows = read_rows(&dir).unwrap();
+    assert_eq!(rows.len(), 2);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row.get("kind").and_then(Value::as_str), Some("call"));
+        assert_eq!(row.get("order").and_then(Value::as_u64), Some(i as u64 + 1));
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn unappliable_loss_note_leaves_room_for_valid_notes_and_calls() {
+    let root = temp();
+    let dir = root.join("journal");
+    let plate = root.file_name().unwrap().to_str().unwrap();
+    // The first note parses but its marker would exceed the journal order type.
+    let write_note = |id, order| {
+        let path = root.join(format!("loss-{id}.json"));
+        let fields = obj(vec![("note", s(id)), ("plate", s(plate)), ("time_ms", number(0)), ("count", number(1)),
+            ("from", number(order)), ("to", number(order))]);
+        fs::write(&path, fields.to_json()).unwrap();
+        path
+    };
+    let stuck = write_note("a", i64::MAX as u64);
+    let good = write_note("b", 1);
+    let (journal, writer) = Journal::channel(dir.clone(), Arc::default(), 1, Arc::new(|_| ()));
+    journal.send(call());
+    let mut lines = Vec::new();
+    assert!(writer.try_write(&writer.rx.recv().unwrap(), |line| lines.push(line)));
+    assert!(stuck.exists() && !good.exists());
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].contains(stuck.to_str().unwrap()));
+    let rows = read_rows(&dir).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].get("note").and_then(Value::as_str), Some("b"));
+    assert_eq!(rows[1].get("kind").and_then(Value::as_str), Some("call"));
+    assert_eq!(rows[1].get("order").and_then(Value::as_u64), Some(3));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn loss_without_a_plate_path_still_reports_the_count() {
+    let dir = Path::new("");
+    let (journal, _) = Journal::channel(dir.to_owned(), Arc::default(), 1, Arc::new(|_| ()));
+    journal.reserve();
+    let note = loss::Note::cut(dir, &mut journal.progress.orders.lock().unwrap()).unwrap();
+    let attempt = loss::Attempt::new(note, dir, None);
+    attempt.write();
+    assert!(attempt.summary().contains("1 for unknown plate"));
+    assert!(attempt.summary().contains("paths tried: none"));
+}
+
+fn model_save_at_quit(gone: bool) {
+    use crate::model_host::{HostAction, ModelHost};
+    use makepad_widgets::{Cx, Event};
+    use std::time::Instant;
+
+    let _owner = crate::cx_owned();
+    let (send, answers) = mpsc::channel();
+    let mut cx = Cx::new(Box::new(move |_, event| {
+        if let Event::Actions(actions) = event {
+            for action in actions {
+                match action.downcast_ref::<HostAction>() {
+                    Some(HostAction::Quit { id }) => send.send((*id, false)).unwrap(),
+                    Some(HostAction::QuitHostGone { id }) => send.send((*id, true)).unwrap(),
+                    _ => (),
+                }
+            }
+        }
+    }));
+    if gone { cx.use_closed_task_pool(); }
+    let mut host = ModelHost::start(&cx, false);
+    let root = temp();
+    let dir = root.join("plate/journal");
+    let plate = Plate::testing(&dir, "model.fab.splash", &Default::default());
+    let _writer = plate.take_writer();
+    let mut quit = Quit::default();
+    let asked = Instant::now();
+    quit.begin(asked);
+    host.hold_document_changes(true);
+    let id = host.quit(None);
+    assert!(host.document_waits());
+    let no_note = |_, _| panic!("no loss note expected");
+    let no_log = |_| panic!("no loss expected");
+    let later = asked + Duration::from_secs(400);
+    assert!(quit.saving_line(asked).unwrap().contains("Saving the plate"));
+    assert!(quit.saving_line(asked + Duration::from_millis(800)).is_none());
+    assert!(quit.saving_line(asked + Duration::from_secs(4)).unwrap().contains("4 s"));
+    assert!(!live::quit_for_at(&mut quit, &plate, later, no_note, no_log));
+    cx.handle_action_receiver();
+    assert!(answers.try_recv().is_err());
+
+    // On a closed pool the released job is dropped in Strand::submit. On
+    // the live pool it runs the save. Both deliver exactly one tagged answer.
+    if gone {
+        quit.repeat();
+        quit.repeat();
+        assert!(!live::quit_for_at(&mut quit, &plate, later, no_note, no_log));
+    }
+    host.hold_document_changes(false);
+    let watch = Instant::now();
+    let outcome = loop {
+        cx.handle_action_receiver();
+        if let Ok(answer) = answers.try_recv() { break answer }
+        assert!(watch.elapsed() < Duration::from_secs(60), "quit job did not answer");
+        thread::yield_now();
+    };
+    assert_eq!(outcome, (id, gone));
+    assert!(answers.try_recv().is_err());
+    if gone {
+        plate.checkpoint(); // healthy writer, one reserved record
+        let line = quit.host_gone(later);
+        assert!(line.contains("host stopped") && line.contains("unsaved") && line.contains("Journal entries kept"));
+        let mut writing = None;
+        let mut lines = Vec::new();
+        assert!(!live::quit_for_at(&mut quit, &plate, later, |notes, done| writing = Some((notes, done)), |s| lines.push(s)));
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("journals=1, outstanding=1") && !lines[0].contains(dir.to_str().unwrap()));
+        let after_display = later + Duration::from_secs(60);
+        assert!(!live::quit_for_at(&mut quit, &plate, after_display, no_note, no_log));
+        let (notes, done) = writing.unwrap();
+        for note in notes.iter() { note.write(); }
+        done.send(()).unwrap();
+        assert!(fs::read_dir(dir.parent().unwrap()).unwrap().flatten().any(|f| f.file_name().to_string_lossy().starts_with("loss-")));
+        assert!(live::quit_for_at(&mut quit, &plate, after_display, no_note, no_log));
+    } else {
+        quit.answered();
+        assert!(live::quit_for_at(&mut quit, &plate, later, no_note, no_log));
+    }
+    assert!(quit.saving_line(later).is_none());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn slow_model_save_shows_elapsed_until_its_answer() { model_save_at_quit(false); }
+
+#[test]
+fn dropped_model_quit_reports_unsaved_edits_and_writes_the_loss_note() { model_save_at_quit(true); }

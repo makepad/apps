@@ -145,7 +145,25 @@ pub enum Job {
     /// run, so its save holds what the person sees. A failed save is logged and the copy on disk
     /// stays as it was (nothing is pruned); the answer ([`HostAction::Quit`]) comes either way.
     /// `asked`: when the quit was asked, for the log line that says how long it waited.
-    Quit { id: u64, asked: std::time::Instant },
+    Quit { reply: Arc<QuitReply>, asked: std::time::Instant },
+}
+
+/// Owned by the quit job, including while the electronics barrier holds it.
+/// The submitting thread keeps a reference until the pool fast path or the
+/// strand fallback has taken ownership. Only the last drop answers the UI.
+pub struct QuitReply {
+    id: u64,
+    answered: AtomicBool,
+}
+
+impl Drop for QuitReply {
+    fn drop(&mut self) {
+        Cx::post_action(if self.answered.load(Ordering::Acquire) {
+            HostAction::Quit { id: self.id }
+        } else {
+            HostAction::QuitHostGone { id: self.id }
+        });
+    }
 }
 
 /// Each veins request of a placed part with the printer's up in its source's frame (where the
@@ -361,6 +379,8 @@ pub enum HostAction {
     Ready,
     /// The quit's save ran ([`Job::Quit`] `id`): the app quits now.
     Quit { id: u64 },
+    /// The save request lost its last owner without an answer.
+    QuitHostGone { id: u64 },
     OverhangList(Box<((u64, u64), fab_printability::OverhangList)>),
     /// What a part's panel says of a grown feature.
     GrowLine(fab::params::GrowLine),
@@ -1752,7 +1772,9 @@ impl HostState {
         };
         let persist = self.persist;
         if persist {
-            session.store = Some(plate_store());
+            let store = plate_store();
+            crate::journal::recover_loss_notes(store.clone(), self.spawner.clone(), &self.pool);
+            session.store = Some(store);
             self.journal.install(&mut session, Some(self.spawner.clone()));
         }
         // What the last run had on the bed (a crash, a quit, a live-patch relaunch) comes back
@@ -1909,7 +1931,7 @@ impl HostState {
             }
             return;
         }
-        if let Job::Quit { id, asked } = queued.0 {
+        if let Job::Quit { reply, asked } = queued.0 {
             // Saved now even when an earlier save failed and its retry waits: this is the last one.
             let persist = self.persist;
             let saved = match self.session.as_mut() {
@@ -1923,7 +1945,7 @@ impl HostState {
             if let Some(j) = queued.1 {
                 j.done();
             }
-            Cx::post_action(HostAction::Quit { id });
+            reply.answered.store(true, Ordering::Release);
             return;
         }
         if let Job::Painted(painted) = queued.0 {
@@ -3244,18 +3266,20 @@ impl ModelHost {
         self.overhang_list_version.bump();
         self.fit_version.bump();
         let id = self.reserve_call_id();
-        let doing = self.words.lock().unwrap().doing.clone();
+        let reply = Arc::new(QuitReply { id, answered: false.into() });
+        let doing = self.words.lock().ok().and_then(|words| words.doing.clone());
         let keeping = self.keeping.load(Ordering::Acquire);
         if keeping == 0 && self.held.is_empty() && !self.barrier && self.saved.load(Ordering::Acquire) {
             let store = self.persist.then(plate_store);
             let written = view.clone();
+            let fast_reply = reply.clone();
             let leave = move || {
                 if let (Some(store), Some((plate, view))) = (&store, &written) {
                     write_view(store, plate, view);
                 }
                 let left = doing.map_or(String::new(), |doing| format!("; the worker's job ({doing}) keeps nothing and is left"));
                 log!("fab: quitting {:.0} ms after it was asked, the plate's edits saved before it{left}", asked.elapsed().as_secs_f64() * 1e3);
-                Cx::post_action(HostAction::Quit { id });
+                fast_reply.answered.store(true, Ordering::Release);
             };
             match self.pool.submit_named(Class::Interactive, "fab quit", leave) {
                 Ok(task) => {
@@ -3271,7 +3295,7 @@ impl ModelHost {
         if let Some((plate, view)) = view {
             self.queue(Job::SaveView { plate, view });
         }
-        self.queue(Job::Quit { id, asked });
+        self.queue(Job::Quit { reply, asked });
         id
     }
 
@@ -4560,6 +4584,40 @@ mod person_first {
         while !slice.is_finished() {
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn quit_without_a_session_answers_and_finishes_its_job() {
+        let _cx = crate::cx_owned();
+        let (send, answers) = std::sync::mpsc::channel();
+        let mut cx = Cx::new(Box::new(move |_, event| {
+            if let Event::Actions(actions) = event {
+                for action in actions {
+                    match action.downcast_ref::<HostAction>() {
+                        Some(HostAction::Quit { id }) => send.send(*id).unwrap(),
+                        Some(HostAction::QuitHostGone { .. }) => panic!("the quit ran on a live model host"),
+                        _ => (),
+                    }
+                }
+            }
+        }));
+        let mut host = ModelHost::start(&cx, false);
+        let id = host.reserve_call_id();
+        let reply = Arc::new(QuitReply { id, answered: false.into() });
+        let handle = JobSpec::new("Saving the plate before quitting").start();
+        let job_id = handle.id();
+        let (done, ran) = std::sync::mpsc::channel();
+        host.strand.submit(Class::Interactive, Ticket::none(), move |state| {
+            state.session = None;
+            let quit = Job::Quit { reply, asked: Instant::now() };
+            state.run((quit, Some(handle), Author::Person), Ticket::none());
+            done.send(()).unwrap();
+        }).detach();
+        ran.recv().unwrap();
+        cx.handle_action_receiver();
+        assert_eq!(answers.try_iter().collect::<Vec<_>>(), [id]);
+        // The job board removes a fleeting success from its history.
+        assert!(jobs::board().get(job_id).is_none_or(|j| matches!(j.end, jobs::JobEnd::Done { next: None })));
     }
 
     /// Why: a quit dropped every edit still queued behind a long job (the pool's close drops a

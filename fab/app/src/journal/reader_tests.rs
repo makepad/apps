@@ -59,6 +59,10 @@ fn assert_copy(dir: &Path, order: u64, dest: &Path, manifest: &str) {
 }
 
 fn assert_gap(dir: &Path, order: u64, dest: &Path, at: u64) {
+    let mut steps = Vec::new();
+    let report = crate::journal::replay::state(dir, Some(order), dest, &mut |step| steps.push(step.clone())).unwrap();
+    assert!(matches!(steps.last(), Some(step) if matches!(step.outcome, crate::journal::replay::Outcome::Gap { .. })));
+    assert_eq!(report.stopped.as_ref(), steps.last());
     let error = crate::journal::rebuild(dir, Some(order), dest).unwrap_err();
     assert_eq!(error.to_string(), format!("the journal has damage at byte {at} between the checkpoint and the requested record"));
     assert!(!dest.exists(), "a gap must be reported before creating the destination");
@@ -360,5 +364,109 @@ fn foreign_links_only_open_literal_sibling_journals() {
             "the local effect remains available when its call cannot be resolved safely");
     }
     drop(reader);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn forced_quit_recovers_outstanding_orders_once_and_marks_the_rebuild_gap() {
+    use crate::journal::{loss, Journal};
+    let root = test_dir();
+    let store = fab_ai::plates::PlateStore::under(&root, &root);
+    for local in [false, true] {
+        let id = if local { "working-1-2-3" } else { "saved-plate" };
+        let plate = store.dir(id);
+        let dir = plate.join("journal");
+        let channel = || {
+            let (j, mut w) = Journal::channel(dir.clone(), Arc::default(), 1, Arc::new(|_| ()));
+            w.settings = Some(root.clone());
+            (j, w)
+        };
+        let checkpoint = || Record::Checkpoint { manifest: None, files: Arc::default() };
+        let (j, w) = channel();
+        j.send(checkpoint());
+        drain(&w);
+        drop((j, w));
+
+        let saved = root.join("parked");
+        let (j, w) = channel();
+        if local {
+            // A file in place of the plate deterministically defeats both the
+            // prefix scan and the primary note, even for a privileged user.
+            fs::rename(&plate, &saved).unwrap();
+            fs::write(&plate, b"occupied").unwrap();
+            j.send(Record::Reload(vec![]));
+            assert!(!w.try_write(&w.rx.recv().unwrap(), |_| ()));
+            j.reserve();
+        } else {
+            assert_eq!(w.prepare(&mut |_| ()).unwrap(), 1);
+            j.reserve(); // absolute order 2, still with its producer
+            j.send(Record::Reload(vec![]));
+            drain(&w);   // order 3 is durable
+            j.reserve(); // order 4
+            j.send(Record::Reload(vec![]));
+            drain(&w);   // order 5 is durable
+            j.reserve(); // order 6
+        }
+        let note = loss::Note::cut(&dir, &mut j.progress.orders.lock().unwrap()).unwrap();
+        let attempt = loss::Attempt::new(note, &dir, Some(&root));
+        attempt.write();
+        let note_dir = if local { root.join("journal-loss").join(id) } else { plate.clone() };
+        let path = fs::read_dir(&note_dir).unwrap().flatten().map(|f| f.path())
+            .find(|p| p.extension().is_some_and(|e| e == "json")).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let note = parse(&bytes).unwrap();
+        let (count, first, last) = if local { (2, 1, 2) } else { (3, 2, 6) };
+        let check_range = |row: &Value| {
+            for (key, expected) in [("count", count), ("from", first), ("to", last)] {
+                assert_eq!(row.get(key).and_then(Value::as_u64), Some(expected));
+            }
+            assert_eq!(row.get("prefix").and_then(Value::as_str), local.then_some("unknown"));
+        };
+        check_range(&note);
+        assert_eq!(note.get("plate").and_then(Value::as_str), Some(id));
+        assert!(note.get("time_ms").and_then(Value::as_u64).is_some());
+        assert!(note.get("note").and_then(Value::as_str).is_some());
+        assert!(attempt.summary().contains(path.to_str().unwrap()));
+        let mut found = Vec::new();
+        loss::discover(&store, Some(&root), |dir| found.push(dir));
+        assert_eq!(found, [dir.clone()]);
+        if local {
+            fs::remove_file(&plate).unwrap();
+            fs::rename(&saved, &plate).unwrap();
+            // This is still the quitting writer. Its local orders cannot turn
+            // into writes under a freshly discovered prefix after the cut.
+            assert_eq!(w.prepare(&mut |_| ()).unwrap_err().kind(), io::ErrorKind::Interrupted);
+            assert!(path.exists());
+        }
+        drop((w, j));
+
+        let marker = if local { 2 } else { 7 };
+        let (_, w) = channel();
+        assert_eq!(w.prepare(&mut |_| ()).unwrap(), marker);
+        assert!(!path.exists());
+        // Reproduce the on-disk state at death after sync but before unlink.
+        fs::write(&path, &bytes).unwrap();
+        let (j, w) = channel();
+        assert_eq!(w.prepare(&mut |_| ()).unwrap(), marker);
+        assert!(!path.exists());
+        let mut reader = start(&store.root, id);
+        let (rows, _) = page(&mut reader, Filter::default(), None, 10);
+        assert_eq!(rows.iter().filter(|r| r.kind == Kind::Lost).count(), 1);
+        let key = rows.iter().find(|r| r.kind == Kind::Lost).unwrap().key.clone();
+        assert_eq!(key.position, Position::Order(marker));
+        let Answer::Detail { record, .. } = ask(&mut reader, Request::Detail(key)) else { panic!("missing loss record") };
+        check_range(&record);
+        assert_eq!(record.get("cause").and_then(Value::as_str), Some("unwritten"));
+        assert_eq!(record.get("note"), note.get("note"));
+
+        let copy = root.join(id);
+        for order in [if local { marker } else { 3 }, marker] {
+            assert_eq!(crate::journal::rebuild(&dir, Some(order), &copy).unwrap_err().kind(), io::ErrorKind::InvalidData);
+            assert!(!copy.exists());
+        }
+        j.send(checkpoint());
+        drain(&w);
+        crate::journal::rebuild(&dir, Some(marker + 1), &copy).unwrap();
+    }
     fs::remove_dir_all(root).unwrap();
 }

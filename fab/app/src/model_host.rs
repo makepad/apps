@@ -2950,7 +2950,12 @@ impl HostState {
             }
             Job::DeletePlate { id, plate } => {
                 let trash_home = makepad_fab_settings::home::user_home();
-                let trash = |path: &std::path::Path| fab_ai::plates::move_to_trash(&trash_home, path);
+                let store_dir = session.store.as_ref().map(|s| s.dir(&plate));
+                let trash = |path: &std::path::Path| {
+                    // this window's presence file sits inside the folder about to move
+                    if store_dir.as_deref() == Some(path) { crate::journal::release_presence(path); }
+                    fab_ai::plates::move_to_trash(&trash_home, path)
+                };
                 (id, match session.delete_plate(&plate, &trash) {
                     Ok(Some(ev)) => {
                         let what = session.model.name.clone();

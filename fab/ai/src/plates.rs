@@ -511,6 +511,11 @@ impl PlateStore {
     /// folder of its own) and its working copy; it is off the list. `trash` moves one path.
     pub fn delete(&self, id: &str, trash: &dyn Fn(&Path) -> Result<(), String>) -> Result<(), String> {
         let plate = self.read(id).ok_or_else(|| format!("no plate {id}"))?;
+        // The id folder moves first. If that rename is refused (on Windows, a handle open
+        // inside), nothing else has moved: the plate stays taken off the list with every file
+        // kept. A later failure on a project file leaves a project the person can still open
+        // from its file.
+        trash(&self.dir(id))?;
         if let Some(file) = &plate.file {
             let dir = file.parent().unwrap_or(Path::new("."));
             if dir.parent() == Some(self.home.as_path()) && projects_in(dir).len() == 1 {
@@ -523,7 +528,7 @@ impl PlateStore {
                 }
             }
         }
-        trash(&self.dir(id))
+        Ok(())
     }
 }
 

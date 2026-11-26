@@ -147,7 +147,7 @@ fn propose_probe(engine: &mut Engine, mail: &Mailbox) -> (fab_elec_host::Proposa
     assert_eq!(sent.evals.len(), 1, "a local proposal runs one independent verification");
     let verification = sent.evals[0].id;
     let shown = run(engine, mail, sent);
-    let [(Ticket(1), Outcome::Proposed { id, shown, checks: Some(_) })] = shown.outcomes.as_slice()
+    let [(Ticket(1), Outcome::Proposed { id, shown, checks: Some(_), requirements: Some(_) })] = shown.outcomes.as_slice()
         else { panic!("the proposer gets the checked proposal identity") };
     (*id, *shown, verification)
 }
@@ -609,7 +609,7 @@ fn held_proposal_requires_a_local_press_to_check_peer_text() {
     assert!(waived.evals.is_empty() && engine.snapshot().proposals.is_empty(), "a peer's refused waiver starts no evaluation and is never shown");
     mail.push(Cmd::Propose { slot: "stage".into(), set: proposed_changes(&engine), label: "Probe".into(), by: peer.clone(), ticket: Ticket(4) });
     let held = step(&mut engine, &mail);
-    let [(Ticket(4), Outcome::Proposed { id, shown, checks: None })] = held.outcomes.as_slice()
+    let [(Ticket(4), Outcome::Proposed { id, shown, checks: None, requirements: None })] = held.outcomes.as_slice()
         else { panic!("the peer proposal answers immediately with no checks") };
     let (id, shown) = (*id, *shown);
     let snap = engine.snapshot();

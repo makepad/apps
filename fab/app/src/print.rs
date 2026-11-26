@@ -350,6 +350,7 @@ pub struct Printing {
     simulator: Option<std::path::PathBuf>,
     /// The profiles worker serializes saves, imports and catalogue rebuilds.
     profiles_worker: Option<ProfilesWorker>,
+    job_writer: Option<JobWriter>,
     /// The saved choices and the original layouts for resetting a printer.
     virtuals: Option<Arc<Saved>>,
     factory: Vec<VirtualPrinter>,
@@ -462,6 +463,7 @@ impl Default for Printing {
             published: 0,
             simulator: None,
             profiles_worker: None,
+            job_writer: None,
             virtuals: None,
             factory: Vec::new(),
             layout_revision: 0,
@@ -560,6 +562,41 @@ impl ProfilesWorker {
             Err(std::sync::mpsc::TrySendError::Disconnected(())) => log!("fab: the profiles worker stopped"),
         }
         replaced
+    }
+}
+
+/// One writer owns the state-file renames. Each job keeps its newest pending state.
+struct JobWriter {
+    pending: Arc<std::sync::Mutex<HashMap<String, SavedState>>>,
+    wake: std::sync::mpsc::SyncSender<()>,
+}
+
+impl JobWriter {
+    fn channel() -> (Self, std::sync::mpsc::Receiver<()>) {
+        let (wake, wakes) = std::sync::mpsc::sync_channel(1);
+        (Self { pending: Default::default(), wake }, wakes)
+    }
+
+    fn save(&self, saves: Vec<(String, SavedState)>) {
+        if saves.is_empty() { return; }
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).extend(saves);
+        if let Err(std::sync::mpsc::TrySendError::Disconnected(())) = self.wake.try_send(()) {
+            log!("fab jobs: the job writer stopped");
+        }
+    }
+
+    fn spawn(&self, dir: PathBuf, wakes: std::sync::mpsc::Receiver<()>, on_error: fn(&str, std::io::Error))
+        -> std::io::Result<std::thread::JoinHandle<()>>
+    {
+        let pending = self.pending.clone();
+        std::thread::Builder::new().name("fab-jobs".into()).spawn(move || {
+            while wakes.recv().is_ok() {
+                let batch = std::mem::take(&mut *pending.lock().unwrap_or_else(|e| e.into_inner()));
+                for (id, saved) in batch {
+                    if let Err(e) = jobs::save_state(&dir, &id, &saved) { on_error(&id, e); }
+                }
+            }
+        })
     }
 }
 
@@ -1183,9 +1220,10 @@ impl Printing {
         self.fleet.clear();
         self.pending_twins.clear();
         self.profiles_worker = None;
+        self.job_writer = None;
     }
 
-    /// Start the worker that owns catalogue reads and preference writes.
+    /// Start the catalogue and job-state workers.
     pub fn start(&mut self, state: &mut PrintState) {
         // The issue markers wait to be asked for.
         state.hide_markers = true;
@@ -1215,6 +1253,12 @@ impl Printing {
                 );
             }
             self.simulator = Some(path);
+        }
+        if self.job_writer.is_none() {
+            let (writer, wakes) = JobWriter::channel();
+            let started = writer.spawn(jobs::jobs_dir(), wakes, |id, e| log!("fab jobs: {id} could not be saved: {e}"));
+            if let Err(e) = started { log!("fab jobs: could not start the job writer: {e}"); }
+            self.job_writer = Some(writer);
         }
         let (wake, rx) = std::sync::mpsc::sync_channel(1);
         let pending = Arc::new(std::sync::Mutex::new(ProfileWork::default()));
@@ -1667,20 +1711,13 @@ impl Printing {
         if changed { PrintOutcome::Target } else { PrintOutcome::Unchanged }
     }
 
-    /// What the jobs ask of the disk now: `state.txt` files behind, previews wanted and let go.
-    /// Workers do the work; with nothing to do this is one scan of a short list, no allocation.
+    /// Queue dirty job states and keep previews for the jobs being printed or shown.
     pub fn sync_jobs(&mut self, state: &mut PrintState) {
-        let dir = || jobs::jobs_dir();
-        if !state.follow.unsaved.is_empty() {
+        if let Some(writer) = self.job_writer.as_ref().filter(|_| !state.follow.unsaved.is_empty()) {
             let (now, wall) = (Cx::time_now(), jobs::wall_now());
             let unsaved = std::mem::take(&mut state.follow.unsaved);
-            let saves: Vec<(String, SavedState)> = unsaved.into_iter().filter_map(|id| state.follow.job_of(&id).filter(|j| j.state != JobState::Preparing).map(|j| (id, j.saved(now, wall)))).collect();
-            let dir = dir();
-            crate::live_slice::run_shown("fab job state", move || {
-                for (id, saved) in &saves {
-                    if let Err(e) = jobs::save_state(&dir, id, saved) { log!("fab jobs: {id} could not be saved: {e}"); }
-                }
-            });
+            let saves = unsaved.into_iter().filter_map(|id| state.follow.job_of(&id).filter(|j| j.state != JobState::Preparing).map(|j| (id, j.saved(now, wall)))).collect();
+            writer.save(saves);
         }
         let f = &state.follow;
         let index = |id: Option<&str>| id.and_then(|id| f.jobs.iter().position(|j| j.meta.id == id));
@@ -1695,7 +1732,7 @@ impl Printing {
             }
             if make && job.preview.is_none() && !job.loading && job.unreadable.is_none() && job.state != JobState::Preparing {
                 job.loading = true;
-                let (id, meta, dir) = (job.meta.id.clone(), job.meta.clone(), dir());
+                let (id, meta, dir) = (job.meta.id.clone(), job.meta.clone(), jobs::jobs_dir());
                 crate::live_slice::run_shown("fab job preview", move || {
                     let began = std::time::Instant::now();
                     let result = jobs::read_package(&dir, &id).map_err(|e| e.to_string()).and_then(|package| preview_of_package(&package, &meta));
@@ -5676,6 +5713,34 @@ mod tests {
             if !std::mem::replace(&mut said, true) { eprintln!("fleet test: waiting until {property}"); }
             while fab_printer_link::published() == seen { std::thread::sleep(std::time::Duration::from_millis(2)); }
         }
+    }
+
+    #[test]
+    fn finished_job_state_survives_a_pending_sent_save() {
+        let id = JobMeta::new_id("block", jobs::wall_now());
+        let dir = std::env::temp_dir().join(format!("fab-job-writer-{}-{id}", std::process::id()));
+        let meta = Arc::new(JobMeta { id: id.clone(), name: "block".into(), ..Default::default() });
+        jobs::commit(&dir, &meta, &SavedState { state: JobState::Queued, ..Default::default() }, b"package", &Default::default()).unwrap();
+
+        let (writer, wakes) = JobWriter::channel();
+        let mut printing = Printing { job_writer: Some(writer), ..Default::default() };
+        let mut state = PrintState::default();
+        state.follow.jobs.push(CommittedJob { meta, ..Default::default() });
+        // Deliver two UI events before the writer takes its first wake.
+        for stage in [JobState::Sent, JobState::Finished] {
+            state.follow.jobs[0].state = stage;
+            state.follow.changed(&id);
+            printing.sync_jobs(&mut state);
+        }
+        let writer = printing.job_writer.take().unwrap();
+        let thread = writer.spawn(dir.clone(), wakes, |id, e| panic!("save failed for {id}: {e}")).unwrap();
+        drop(writer);
+        let drained = thread.join();
+        let rows = jobs::read_all(&dir);
+        std::fs::remove_dir_all(dir).unwrap();
+        drained.expect("the job writer must drain without a save error");
+        assert_eq!(rows.first().map(|(_, saved)| &saved.state), Some(&JobState::Finished),
+            "the saved job must read back Finished after a pending Sent save");
     }
 
     #[test]

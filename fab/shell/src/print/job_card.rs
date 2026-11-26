@@ -20,7 +20,8 @@ script_mod! {
     // and the Print confirm card share it.
     mod.widgets.FabVirtualSpeed = View{
         width: Fill height: Fit flow: Right{wrap: true} spacing: 4 visible: false
-        virtual_note := mod.widgets.FabLabelDim{ width: Fit height: Fit text: "A virtual printer: this print is simulated. Speed" }
+        // The note takes its own line and wraps; the speeds keep together on the next.
+        virtual_note := mod.widgets.FabLabelDim{ width: Fill height: Fit text: "A virtual printer: this print is simulated. Speed" }
         speed_1 := mod.widgets.FabSegmentTab{ text: "1×" a11y: {label: "Speed 1×"} }
         speed_10 := mod.widgets.FabSegmentTab{ text: "10×" a11y: {label: "Speed 10×"} }
         speed_60 := mod.widgets.FabSegmentTab{ text: "60×" a11y: {label: "Speed 60×"} }

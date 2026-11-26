@@ -194,6 +194,7 @@ script_mod! {
                 flow_cali := mod.widgets.FabCheckBox{ text: "Flow calibration" }
                 timelapse := mod.widgets.FabCheckBox{ text: "Timelapse" }
                 plate_clear := mod.widgets.FabCheckBox{ text: "The plate is clear: the last print is off the bed" }
+                speed_row := mod.widgets.FabVirtualSpeed{}
                 buttons := View{
                     width: Fill height: Fit flow: Right spacing: 6
                     go := mod.widgets.FabButtonAccent{ text: "Start print" }
@@ -841,6 +842,10 @@ impl FabPrinterPanel {
         // doing; the app's checks decide what stands in the way.
         let confirm = v.view(cx, ids!(body.confirm));
         confirm.set_visible(cx, supported && p.confirm_print);
+        if supported && p.confirm_print {
+            let row = confirm.view(cx, ids!(speed_row));
+            job_card::sync_speed_row(cx, &row, job_card::speed_before_start(p, printer));
+        }
         confirm.view(cx, ids!(stick_row)).set_visible(cx, false);
         let (question, progress) = confirm_question(p, &printer.name, state.plate.parts.is_empty());
         confirm.label(cx, ids!(question)).set_text(cx, &question);
@@ -967,6 +972,9 @@ impl FabPrinterPanel {
         // the confirm card: open from the press until Cancel or Start print
         let confirm = v.view(cx, ids!(body.confirm));
         confirm.set_visible(cx, p.confirm_print);
+        if p.confirm_print {
+            confirm.view(cx, ids!(speed_row)).set_visible(cx, false);
+        }
         let empty = state.plate.parts.is_empty();
         confirm.label(cx, ids!(question)).set_text(cx, &resin::question(r, empty));
         // the stick it goes to, when there is more than one to pick from
@@ -1040,6 +1048,12 @@ impl Widget for FabPrinterPanel {
         }
         let v = &self.view;
         let confirm = v.view(cx, ids!(body.confirm));
+        if confirm.visible() {
+            let row = confirm.view(cx, ids!(speed_row));
+            if let Some(speed) = job_card::picked_speed(cx, &row, actions) {
+                cx.action(PrintAction::SetVirtualSpeed(speed));
+            }
+        }
         if confirm.button(cx, ids!(buttons.cancel)).clicked(actions) {
             cx.action(PrintAction::AskPrint(false));
         }

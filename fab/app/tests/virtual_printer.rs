@@ -7,7 +7,7 @@ mod simulated_profiles;
 mod workspace_row;
 
 use makepad_strict_json::Value;
-use makepad_test::{run_with_config, Role, Selector, TestApp, TestConfig};
+use makepad_test::{run_with_config, Locator, Role, Selector, TestApp, TestConfig};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Read the same mapping that the printer panel's colour list shows.
@@ -159,7 +159,7 @@ fn entries(app: &TestApp) -> Value {
         .expect("the simulator test reads the app process's entry counters")
 }
 
-fn print_two_spools(app: &TestApp) {
+fn prepare_two_spools(app: &TestApp) -> Locator {
     app.wait_until(|| {
         let p = printer(app);
         let mapped = p.get("colours").and_then(Value::as_arr).is_some_and(|rows| {
@@ -176,7 +176,7 @@ fn print_two_spools(app: &TestApp) {
         assert_ne!(status, "Failed", "the two-colour fixture must slice");
         (status != "Sliced").then(|| format!("waiting for slice: {status}"))
     });
-    app.locator(Selector::role(Role::Button).name("Start print")).wait_visible().press();
+    app.locator(Selector::role(Role::Button).name("Start print")).wait_visible()
 }
 
 #[test]
@@ -196,7 +196,7 @@ fn a_filament_twin_sends_the_same_package_without_entering_a_real_link() {
     config.env.insert("FAB_PRINTER_SIM_MODEL".into(), simulated_profiles::model());
     let result = run_with_config(config, |app| {
         workspace_row::press(&app, "Monitor");
-        print_two_spools(&app);
+        prepare_two_spools(&app).press();
         app.wait_until(|| (!fab_printer_link::sim::started_path(&sim).is_file()).then(|| "waiting for the simulated printer to receive the start command".to_string()));
         let sent = std::fs::read(sim.with_extension("uploaded")).expect("the bytes handed to simulated storage");
         let dir_jobs = dir.join(".makepad/fab/jobs");
@@ -223,7 +223,7 @@ fn a_filament_twin_sends_the_same_package_without_entering_a_real_link() {
         let snapshot = printer(&app);
         assert_eq!(snapshot.get("name").and_then(Value::as_str), Some(title.as_str()));
         assert_eq!(snapshot.get("model").and_then(Value::as_str), Some(simulated_profiles::model().as_str()));
-        print_two_spools(&app);
+        prepare_two_spools(&app).press();
         app.locator(Selector::all().name("Speed to the end")).wait_visible().click();
         app.wait_until(|| {
             if std::fs::read_dir(&dir_jobs).unwrap().flatten().filter(|e| !e.file_name().to_string_lossy().starts_with('.') && e.path().join("job.txt").is_file()).count() != 2 {
@@ -337,13 +337,15 @@ fn configured_printer_starts_disconnected_and_only_connects_on_request() {
         });
         quiet();
 
-        print_two_spools(&app);
+        let start = prepare_two_spools(&app);
+        app.locator(Selector::id("speed_row.speed_end").name("Speed to the end")).wait_visible().click();
+        start.press();
         app.locator(Selector::all().name("Connected mode")).press();
         app.locator(Selector::all().name("A job is being prepared for this printer. Wait before switching modes.")).wait_visible();
         quiet();
         app.command(Duration::from_secs(30), &["printer-release-packages"], &[]);
-        app.locator(Selector::all().name("Speed to the end")).wait_visible().click();
         wait_job(JobState::Finished, 1);
+        app.locator(Selector::id("virtual_row.speed_end")).wait_checked(true);
         app.locator(Selector::all().name("Speed 1×")).click();
 
         app.locator(Selector::id("print")).click();

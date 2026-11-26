@@ -395,7 +395,7 @@ struct Route {
     /// The track a dragged segment could not push and walks round instead, as its chip says it.
     walked: Option<String>,
     /// Reports for preview pictures still on screen or being built on the drawing worker.
-    tune_readout: TuneReadout,
+    readout: RouteReadout,
     /// Why the host refused the gesture's newest sample, until an answer follows (the chip says it,
     /// so a drag the router does not answer is never silent), and that refusal's `seq`.
     refused: Option<String>,
@@ -411,24 +411,77 @@ struct Route {
     chip: Option<String>,
 }
 
-#[derive(Default)]
-struct TuneReadout {
-    labels: Vec<(Weak<Board>, fab_elec_route::ProposalId, Arc<str>)>,
+struct ReadoutLabel {
+    board: Weak<Board>,
+    id: fab_elec_route::ProposalId,
+    conn: Option<Weak<Connectivity>>,
+    text: String,
 }
 
-impl TuneReadout {
-    fn remember(&mut self, board: &Arc<Board>, id: fab_elec_route::ProposalId, report: &fab_elec_route::meander::Report) {
-        let label = match self.labels.last() {
-            Some((b, last, _)) if *last == id && b.as_ptr() == Arc::as_ptr(board) => return,
-            Some((_, last, label)) if *last == id => Arc::clone(label),
-            _ => Arc::from(tune_text(report)),
+#[derive(Default)]
+struct RouteReadout {
+    labels: Vec<ReadoutLabel>,
+}
+
+impl RouteReadout {
+    fn cache(&mut self, board: &Arc<Board>, id: fab_elec_route::ProposalId, conn: Option<&Arc<Connectivity>>, text: impl FnOnce() -> String) -> bool {
+        if self.labels.last().is_some_and(|old| old.id == id && old.board.as_ptr() == Arc::as_ptr(board)
+            && old.conn.as_ref().map(Weak::as_ptr) == conn.map(Arc::as_ptr)) {
+            return false;
+        }
+        self.labels.retain(|old| old.board.strong_count() != 0 && old.board.as_ptr() != Arc::as_ptr(board));
+        self.labels.push(ReadoutLabel { board: Arc::downgrade(board), id, conn: conn.map(Arc::downgrade), text: text() });
+        true
+    }
+
+    fn remember(&mut self, board: &Arc<Board>, id: fab_elec_route::ProposalId, report: &fab_elec_route::meander::Report) -> bool {
+        self.cache(board, id, None, || tune_text(report))
+    }
+
+    fn remember_pair(&mut self, snap: &DesignSnapshot, net: NetId, mate: NetId) -> bool {
+        let Some(p) = &snap.proposal else { return false };
+        let Some(report) = &p.pair else { return false };
+        let Some(board) = snap.preview.as_ref().and_then(|d| d.unit(p.unit)).and_then(|u| u.board.as_ref()) else { return false };
+        // A board-first load can publish the preview while still holding the committed
+        // connectivity. Only a preview result for this board can qualify either leg.
+        let conn = if snap.checking(p.unit) { None } else {
+            snap.conn.iter().find(|c| c.of == StateOf::Preview && c.unit == Some(p.unit)
+                && c.generation == board.generation).map(|c| &c.value)
         };
-        self.labels.retain(|(b, _, _)| b.strong_count() != 0 && b.as_ptr() != Arc::as_ptr(board));
-        self.labels.push((Arc::downgrade(board), id, label));
+        self.cache(board, p.id, conn, || {
+            use fab_elec_board::length::{difference_text, net_lengths, Measurement};
+            let pair = board.pairs.iter().find(|p| (p.p == net && p.n == mate) || (p.p == mate && p.n == net));
+            let Some(pair) = pair else { return "the pair declaration has changed".to_string() };
+            let nets = [pair.p, pair.n];
+            let lengths = conn.map(|c| net_lengths(board, c, &nets));
+            let leg = |name: &str, net, nm: i64| {
+                let mut text = format!("{name} {:.3} mm", nm as f64 / 1e6);
+                if let Some(length) = lengths.as_ref().and_then(|l| l.get(&net)) {
+                    if length.partial { text.push_str(" (partial)"); }
+                    if length.measurement == Measurement::NoStackup { text.push_str(" (vias not counted: no stackup)"); }
+                }
+                text
+            };
+            let mut text = format!("{}   {}", leg("P", pair.p, report.p_length), leg("N", pair.n, report.n_length));
+            let tol = board.length_matches.iter().filter(|m| matches!(m.nets.as_slice(), [a, b] if [*a, *b] == nets || [*b, *a] == nets)).map(|m| m.tol).min();
+            if let Some(tol) = tol {
+                let (skew, allowed) = difference_text(report.skew, tol);
+                text.push_str(&format!("\nskew {skew}   tolerance {allowed}"));
+            } else {
+                text.push_str(&format!("\nskew {:.3} mm", report.skew as f64 / 1e6));
+            }
+            if conn.is_none() { text.push_str("   checking connectivity"); }
+            if let Some(block) = &report.blocked {
+                let leg = if block.leg == pair.p { "P" } else { "N" };
+                text.push_str(&format!("\n{leg} blocked at ({:.3}, {:.3}) mm by {}\nneeds {:.3} mm",
+                    to_mm(block.at.x), to_mm(block.at.y), block.source.reason(), block.need as f64 / 1e6));
+            }
+            text
+        })
     }
 
     fn shown(&self, board: &Arc<Board>) -> Option<&str> {
-        self.labels.iter().rev().find(|(b, _, _)| b.as_ptr() == Arc::as_ptr(board)).map(|(_, _, label)| label.as_ref())
+        self.labels.iter().rev().find(|label| label.board.as_ptr() == Arc::as_ptr(board)).map(|label| label.text.as_str())
     }
 }
 
@@ -858,6 +911,8 @@ struct PaneState {
     press_at: Option<[f64; 2]>,
     /// Logical pins when the Tune press landed, before the drag threshold.
     tune_press: Option<(BoardId, Arc<fab_elec_circuit::Circuit>)>,
+    /// Both starting terminals are picked on this picture, even if a new board arrives before the drag threshold.
+    pair_press: Option<(Arc<BoardDraw>, Arc<fab_elec_board::RuleMatrix>, LayerId)>,
     /// The Measure tool's ruler (from, to), world mm, drawn until the next press or Escape.
     ruler: Option<[[f64; 2]; 2]>,
     /// The shape being drawn, local to this pane and unit until a close or drag release.
@@ -1790,7 +1845,17 @@ impl BoardPane {
             CanvasInput::Press { key: Sel::Item(unit, _), down: true } if self.st.armed.tool == BoardTool::Tune => {
                 self.st.tune_press = self.design(cx).and_then(|d| Some((unit, d.unit(unit)?.circuit.clone())));
             }
-            CanvasInput::Press { down: false, .. } => self.st.tune_press = None,
+            CanvasInput::Press { key: Sel::Item(unit, _), down: true } if self.st.armed.tool == BoardTool::RoutePair => {
+                self.st.pair_press = self.st.drawn.as_ref().filter(|d| d.unit == unit).and_then(|d| {
+                    let snap = &cx.get_global_ref::<ElecLive>()?.snap;
+                    let rules = snap.of(&snap.rules, unit)?;
+                    Some((d.clone(), rules.value.clone(), self.st.active.unwrap_or(LayerId::F_CU)))
+                });
+            }
+            CanvasInput::Press { down: false, .. } => {
+                self.st.tune_press = None;
+                self.st.pair_press = None;
+            }
             CanvasInput::Hover(sel) => {
                 self.st.hover = match sel {
                     Some(Sel::Item(_, item)) => Some(item),
@@ -1810,6 +1875,8 @@ impl BoardPane {
                 self.redraw(cx);
             }
             CanvasInput::Key { code, modifiers, .. } if self.route_key(cx, code, modifiers) => {}
+            CanvasInput::Key { code: KeyCode::KeyX, modifiers, .. }
+                if modifiers.shift && !(modifiers.control || modifiers.alt || modifiers.logo) => self.set_armed(cx, self.st.armed.key(BoardTool::RoutePair)),
             CanvasInput::Key { code: KeyCode::KeyR, modifiers, under }
                 if self.st.armed.tool == BoardTool::Select && !(modifiers.control || modifiers.alt || modifiers.logo) => {
                 let by = if modifiers.shift { Angle::QUARTER.neg() } else { Angle::QUARTER };
@@ -2369,8 +2436,8 @@ impl BoardPane {
         };
         let tokens = Tokens::for_theme(!self.light());
         if let Some(Drag::Route(route)) = &self.st.drag {
-            if matches!(route.routing.g.kind, GestureKind::Tune { .. }) {
-                let label = route.refused.as_deref().or_else(|| route.tune_readout.shown(&self.st.drawn.as_ref()?.board));
+            if matches!(route.routing.g.kind, GestureKind::Tune { .. } | GestureKind::RoutePair { .. }) {
+                let label = route.refused.as_deref().or_else(|| route.readout.shown(&self.st.drawn.as_ref()?.board));
                 if let Some(label) = label {
                     let p = route.routing.g.cursor;
                     let at = cam.to_screen([to_mm(p.x), to_mm(p.y)]) + dvec2(10.0, 6.0);
@@ -2461,7 +2528,11 @@ impl BoardPane {
     /// takes on the picture on screen, in the pane's own pick order (`BoardItems::pressed`,
     /// `gesture::classify`): O(hits).
     fn begin_drag(&mut self, cx: &mut Cx, unit: BoardId, from: [f64; 2], at: [f64; 2]) {
-        let Some(draw) = self.st.drawn.clone() else { return };
+        let pair_press = self.st.pair_press.take().filter(|(draw, _, _)| draw.unit == unit);
+        let draw = if self.st.armed.tool == BoardTool::RoutePair {
+            pair_press.as_ref().map(|(d, _, _)| d.clone())
+        } else { self.st.drawn.clone() };
+        let Some(draw) = draw else { return };
         let (p, tol) = (nm(from), self.pick_nm());
         let order = self.pick_order();
         let geom = &draw.geom;
@@ -2475,6 +2546,17 @@ impl BoardPane {
             if let Some((_, circuit)) = self.st.tune_press.take().filter(|(id, _)| routes && *id == unit) {
                 if let Some(routing) = tune_hit(&geom.board, &pressed, p).and_then(|hit| Routing::tune(&geom.board, hit, circuit)) {
                     self.begin_route(cx, routing, draw, at);
+                }
+            }
+            return;
+        }
+        if self.st.armed.tool == BoardTool::RoutePair {
+            if let Some((_, rules, active)) = pair_press {
+                let pressed = classify(&geom.board, &pressed, p, tol, active, false);
+                match Routing::pair(&geom.board, &rules, pressed) {
+                    Ok(Some(routing)) => self.begin_route(cx, routing, draw, at),
+                    Ok(None) => {}
+                    Err(why) => self.note(cx, ChipKind::Refused, why, Vec::new()),
                 }
             }
             return;
@@ -2523,14 +2605,14 @@ impl BoardPane {
     /// Copper drawing or a segment drag starts on the picture at the press, which the gesture keeps.
     fn begin_route(&mut self, cx: &mut Cx, mut routing: Routing, frozen: Arc<BoardDraw>, at: [f64; 2]) {
         self.end_drag(Some(&mut *cx));
-        if routing.draws() {
+        if matches!(routing.g.kind, GestureKind::Route) {
             if let Some(w) = self.st.track_w { routing.set_width(w); }
             routing.g.mode = self.route_mode();
         }
         log!("fab.board: gesture {} from {:?} on {:?}", routing.id.0, routing.g.start, routing.g.layer);
         self.st.drag = Some(Drag::Route(Route {
             routing, frozen, seen: None, landing: None, sent: VecDeque::new(), waits: Vec::new(), blocked: None, walked: None,
-            tune_readout: TuneReadout::default(), refused: None, refusal_seq: 0, finished: None, cut: None, cut_seen: None, chip: None,
+            readout: RouteReadout::default(), refused: None, refusal_seq: 0, finished: None, cut: None, cut_seen: None, chip: None,
         }));
         self.move_route(cx, at, false);
     }
@@ -2545,7 +2627,7 @@ impl BoardPane {
         let landing = release.then(Self::release_landing);
         let uid = self.uid;
         let Some(route) = self.st.route_mut().filter(|r| r.landing.is_none()) else { return };
-        if release && matches!(route.routing.g.kind, GestureKind::Tune { .. }) && cx.has_global::<ElecLive>() {
+        if release && matches!(route.routing.g.kind, GestureKind::Tune { .. } | GestureKind::RoutePair { .. }) && cx.has_global::<ElecLive>() {
             if let Some(prior) = cx.get_global::<ElecLive>().snap.last_refusal.as_ref().filter(|r| r.sample == Some(route.routing.id.tag())) {
                 // The release sends a fresh sample. Its answer may be legal even if the last one wasn't.
                 route.refusal_seq = prior.seq;
@@ -2602,24 +2684,27 @@ impl BoardPane {
         });
         let uid = self.uid;
         let Some(route) = self.st.route_mut() else { return };
+        let mut redraw = false;
         if shown == Some(route.routing.id) {
             if let Some((p, report)) = snap.proposal.as_ref().and_then(|p| Some((p, p.metrics.tune.as_ref()?.as_ref().ok()?))) {
                 if let Some(board) = snap.live().unit(p.unit).and_then(|u| u.board.as_ref()) {
-                    route.tune_readout.remember(board, p.id, report);
+                    redraw |= route.readout.remember(board, p.id, report);
                 }
+            }
+            if let (Some(net), GestureKind::RoutePair { mate, .. }) = (route.routing.g.net, &route.routing.g.kind) {
+                redraw |= route.readout.remember_pair(snap, net, *mate);
             }
         }
         // A refused sample of a released gesture ends it before any commit; its preview goes.
-        let tune = matches!(route.routing.g.kind, GestureKind::Tune { .. });
+        let measured = matches!(route.routing.g.kind, GestureKind::Tune { .. } | GestureKind::RoutePair { .. });
         if route.landing.as_ref().is_some_and(|l| !l.sent && refused == Some(l.tag))
-            && (!tune || refusal.as_ref().is_some_and(|r| r.seq != route.refusal_seq)) {
+            && (!measured || refusal.as_ref().is_some_and(|r| r.seq != route.refusal_seq)) {
             log!("fab.board: gesture {} refused before its commit", route.routing.id.0);
-            let why = refusal.as_ref().filter(|_| tune).map(|r| r.reason.clone());
+            let why = refusal.as_ref().filter(|_| measured).map(|r| r.reason.clone());
             self.end_drag(Some(cx));
             if let Some(why) = why { self.note(cx, ChipKind::Refused, why, Vec::new()); }
             return;
         }
-        let mut redraw = false;
         if let Some(answer) = answer.filter(|a| route.seen.as_ref().is_none_or(|seen| !Arc::ptr_eq(seen, a))) {
             // The hand part's ops, from the stretch answer the Finish follows.
             let hand = route.routing.answer.as_ref().map(|kept| kept.ops.len());
@@ -2828,6 +2913,16 @@ impl BoardPane {
         }
         if code == KeyCode::Slash && modifiers.shift {
             return false;
+        }
+        if self.st.route_mut().is_some_and(|r| r.landing.is_none() && matches!(r.routing.g.kind, GestureKind::RoutePair { .. })) {
+            let why = match code {
+                KeyCode::KeyV => "pair vias come next",
+                KeyCode::KeyW => "pair track widths come from the net classes",
+                KeyCode::KeyF => "automatic finish is unavailable for pairs",
+                _ => "the pointer trail sets the pair bends",
+            };
+            self.note(cx, ChipKind::Refused, why.into(), Vec::new());
+            return true;
         }
         let widths = if code == KeyCode::KeyW { self.route_widths(cx) } else { None };
         let uid = self.uid;
@@ -3373,7 +3468,7 @@ impl BoardPane {
     /// Arm a tool (or go back to Select); the strip shows it at the next draw.
     fn set_armed(&mut self, cx: &mut Cx, armed: Armed) {
         if self.st.armed != armed {
-            if self.st.armed.tool != armed.tool { self.cancel_shape(); self.st.tune_press = None; }
+            if self.st.armed.tool != armed.tool { self.cancel_shape(); self.st.tune_press = None; self.st.pair_press = None; }
             log!("fab.board: tool {:?}{}", armed.tool, if armed.kept { " (kept)" } else { "" });
             self.st.armed = armed;
             self.redraw(cx);
@@ -4066,7 +4161,7 @@ impl Widget for BoardPane {
         if matches!(event, Event::MouseMove(_)) {
             self.sync_stitch_target(cx);
         }
-        if self.st.armed.tool == BoardTool::Tune && !self.pane.pressed() {
+        if matches!(self.st.armed.tool, BoardTool::Tune | BoardTool::RoutePair) && !self.pane.pressed() {
             let pointer = match event { Event::MouseMove(e) => Some(e.abs), Event::MouseUp(e) => Some(e.abs), _ => None };
             if let Some(p) = pointer.filter(|p| self.st.rect.contains(*p)) {
                 let at = self.pane.cam.to_world(p);
@@ -4075,7 +4170,13 @@ impl Widget for BoardPane {
                     let geom = &draw.geom;
                     let items = BoardItems { unit: draw.unit, board: &geom.board, scene: &geom.scene, pick: &geom.pick, items: &geom.items, order: &order };
                     let hits = items.pressed(at, HIT_RADIUS / self.pane.cam.px_per_unit.max(1e-12));
-                    cx.set_cursor(if tune_hit(&geom.board, &hits, nm(at)).is_some() { MouseCursor::Hand } else { MouseCursor::Default });
+                    let hand = if self.st.armed.tool == BoardTool::RoutePair {
+                        let press = classify(&geom.board, &hits, nm(at), self.pick_nm(), self.st.active.unwrap_or(LayerId::F_CU), true);
+                        matches!(press, Press::Route { start: Anchor::Pad { .. }, net, .. } if geom.board.pairs.iter().any(|p| p.p == net || p.n == net))
+                    } else {
+                        tune_hit(&geom.board, &hits, nm(at)).is_some()
+                    };
+                    cx.set_cursor(if hand { MouseCursor::Hand } else { MouseCursor::Default });
                 }
             }
         }
@@ -4224,7 +4325,7 @@ mod tests {
 
     #[test]
     fn tune_readout_keeps_the_reported_lengths_and_measurement_qualifiers() {
-        use super::TuneReadout;
+        use super::RouteReadout;
         use fab_elec_board::Board;
         use fab_elec_core::BoardId;
         use fab_elec_route::ProposalId;
@@ -4236,7 +4337,7 @@ mod tests {
         let values = |s: &str| s.split_whitespace().filter_map(|v| v.trim_end_matches(',').parse::<f64>().ok()).collect::<Vec<_>>();
         let a = Arc::new(Board::new(BoardId(0), "A"));
         let b = Arc::new((*a).clone());
-        let mut labels = TuneReadout::default();
+        let mut labels = RouteReadout::default();
         labels.remember(&a, ProposalId(1), &report);
         report.reached = 41_234_000;
         report.short_by = 3_766_000;
@@ -4247,6 +4348,114 @@ mod tests {
         let text = labels.shown(&b).unwrap();
         assert_eq!(values(text), [41.234, 45., 3.766]);
         assert!(text.contains("short") && text.contains("partial") && text.contains("vias not counted: no stackup"));
+    }
+
+    #[test]
+    fn pair_release_joins_both_pads_in_one_step_and_waits_for_its_preview_connectivity() {
+        use super::{classify, snap_target, Press, RouteReadout, Routing};
+        use super::super::{nodes::Pressed, pick::Hit, scene::{Role, Tag}};
+        use fab_elec_board::{connect, resolve_rules, Anchor};
+        use fab_elec_core::{Canon, LayerId, PadIx};
+        use fab_elec_design::DesignOp;
+        use fab_elec_route::{head, Base, GestureKind, ProposalId, RBase};
+        let mut sources = fab_elec_lang::Sources::new();
+        sources.add("pair.ckt.splash", r#"use mod.elec.*
+let e = mod.elec
+let p = e.net({name: "P"})
+let n = e.net({name: "N"})
+let a = e.r(1kohm, p, n)
+let b = e.r(1kohm, p, n)
+let c = e.r(1kohm, e.net({name: "other"}), e.net({name: "return"}))
+e.pair(p, n, {gap: 0.6mm skew: 0.1mm})
+"#).unwrap();
+        sources.add("pair.pcb.splash", r#"board("pair")
+outline([[[0mm 0mm] [40mm 0mm] [40mm 30mm] [0mm 30mm] [0mm 0mm]]])
+place("a", [10mm 5mm])
+place("b", [25mm 20mm], {rot: -90deg})
+place("c", [35mm 5mm])
+"#).unwrap();
+        let design = Arc::new(fab_elec_lang::evaluate(&sources, &fab_elec_lang::std_libs()).unwrap().design);
+        let unit = &design.units[0];
+        let board = unit.board.as_ref().unwrap();
+        let pair = board.pairs[0];
+        let layer = LayerId::F_CU;
+        let rules = Arc::new(resolve_rules(board, None));
+        let pad = |part: &str, net| {
+            let placed = board.placed_of(unit.circuit.comp(part).unwrap().id).unwrap();
+            let i = placed.pad_nets.iter().position(|v| *v == Some(net)).unwrap();
+            let a = Anchor::Pad { placed: placed.id, pad: PadIx(i as u16) };
+            let p = board.anchor_pos(a).unwrap();
+            let hit = Hit { layer, tag: Tag { item: placed.id, sub: i as u32, role: Role::Pad }, net: Some(net), index: 0, poly: false, dist: 0 };
+            (a, p, hit)
+        };
+        let press = |at, hit| classify(board, &[Pressed::Copper(hit)], at, 0, layer, true);
+        let (a, at, hit) = pad("a", pair.p);
+        let ordinary = press(at, hit);
+        assert!(matches!(Routing::start(&ordinary, board, unit.id).unwrap().g.kind, GestureKind::Route));
+        let mut drag = Routing::pair(board, &rules, ordinary).unwrap().unwrap();
+        let (mate, mate_at, _) = pad("a", pair.n);
+        assert_eq!(drag.g.start, a);
+        assert!(matches!(drag.g.kind, GestureKind::RoutePair { mate: n, mate_start, mate_start_at }
+            if n == pair.n && mate_start == mate && mate_start_at == mate_at));
+        let (_, at, hit) = pad("c", board.net("other").unwrap());
+        assert!(Routing::pair(board, &rules, press(at, hit)).unwrap().is_none());
+        assert!(Routing::pair(board, &rules, Press::Nothing).unwrap().is_none());
+
+        let base_conn = Arc::new(connect(board, &[]));
+        assert!(base_conn.unrouted.contains(&pair.p) && base_conn.unrouted.contains(&pair.n));
+        let base = Base::new(board.clone(), rules, base_conn.clone(), Arc::default());
+        drag.moved(P::mm(10., 20.), 0, None);
+        let (arrival, at, hit) = pad("b", pair.n);
+        let target = snap_target(board, &[hit], &drag.g).unwrap();
+        assert_eq!(target.0, arrival);
+        let sample = drag.release(at, 0, Some(target));
+        let answer = Arc::new(head::answer(&base, &RBase::build(board), &sample, &mut head::GestureState::default(), ProposalId(1)).proposal().unwrap());
+        assert!(answer.verified, "{:?}", answer.metrics.pair_refusal);
+        assert!(drag.offer(&answer) && drag.commit_ready());
+        let report = answer.pair.as_ref().unwrap();
+        assert!(report.blocked.is_none());
+        let ops: Vec<_> = answer.ops.iter().cloned().map(|op| DesignOp::Board { unit: unit.id, op }).collect();
+        let mut preview = (*design).clone();
+        let applied = preview.apply_all(&ops, false).unwrap();
+        let [step] = applied.as_slice() else { panic!("both legs form one undo step") };
+        let drawn = preview.units[0].board.as_ref().unwrap().clone();
+        assert_eq!(drawn.tracks.len(), 2);
+        assert!(drawn.tracks.iter().flat_map(|t| t.ends).all(|a| matches!(a, Anchor::Pad { .. })));
+        let mut snap = snapshot(design.clone());
+        snap.preview = Some(Arc::new(preview.clone()));
+        snap.proposal = Some(answer.clone());
+        let tag = |of, generation, value| Tagged { unit: Some(unit.id), of, generation, value };
+        snap.conn.push(tag(StateOf::Committed, board.generation, base_conn.clone()));
+        snap.checking.push(unit.id);
+        // Even a preview-tagged result is provisional while the unit owes its checks.
+        snap.conn.push(tag(StateOf::Preview, drawn.generation, base_conn.clone()));
+        let mut labels = RouteReadout::default();
+        assert!(labels.remember_pair(&snap, pair.p, pair.n));
+        let pending = labels.shown(&drawn).unwrap();
+        assert!(pending.contains("checking connectivity") && !pending.contains("partial"));
+        let values = |s: &str| s.split_whitespace().filter_map(|v| v.parse::<f64>().ok()).collect::<Vec<_>>();
+        let nums = values(pending);
+        assert_eq!(nums.len(), 4);
+        assert_eq!(pending.split_whitespace().filter(|word| *word == "mm").count(), nums.len());
+        assert!((nums[0] * 1e6 - report.p_length as f64).abs() <= 500.);
+        assert!((nums[1] * 1e6 - report.n_length as f64).abs() <= 500.);
+        assert!((nums[2] * 1e6 - report.skew as f64).abs() <= 5000.);
+        assert_eq!(nums[3], 0.1);
+        // When checking clears, an older generation still cannot qualify the legs.
+        snap.conn.pop();
+        snap.conn.push(tag(StateOf::Preview, board.generation, base_conn));
+        snap.checking.clear();
+        assert!(!labels.remember_pair(&snap, pair.p, pair.n));
+        let joined = Arc::new(connect(&drawn, &[]));
+        assert!(!joined.unrouted.contains(&pair.p) && !joined.unrouted.contains(&pair.n));
+        snap.conn.push(tag(StateOf::Preview, drawn.generation, joined));
+        assert!(labels.remember_pair(&snap, pair.p, pair.n));
+        let done = labels.shown(&drawn).unwrap();
+        assert!(!done.contains("partial") && !done.contains("checking connectivity"));
+        assert_eq!(values(done), nums);
+        assert!(!labels.remember_pair(&snap, pair.p, pair.n));
+        preview.apply_all(&step.inverse(), true).unwrap();
+        assert_eq!(preview.units[0].board.as_ref().unwrap().content_hash(), board.content_hash());
     }
 
     #[test]

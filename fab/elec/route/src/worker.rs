@@ -214,8 +214,10 @@ pub fn replay(base: Base, job: &RouteJob, steps: Vec<u32>) -> Vec<RouteProposal>
 /// collision already found by the verifier must therefore reach the pane as a refusal.
 /// Intermediate shove and Finish tiers may still clear it before release.
 pub(crate) fn gesture_event(base: &Base, proposal: RouteProposal) -> RouteEvent {
-    if let (ProposalSource::Gesture { id, seq, .. }, Some(Err(reason))) = (proposal.source, &proposal.metrics.tune) {
-        return RouteEvent::Refused(SampleRefused { id, seq, unit: base.unit, cause: SampleCause::Invalid, text: reason.clone() });
+    if let ProposalSource::Gesture { id, seq, .. } = proposal.source {
+        if let Some(reason) = proposal.metrics.pair_refusal.as_ref().or_else(|| proposal.metrics.tune.as_ref()?.as_ref().err()) {
+            return RouteEvent::Refused(SampleRefused { id, seq, unit: base.unit, cause: SampleCause::Invalid, text: reason.clone() });
+        }
     }
     if proposal.last && !proposal.verified && !proposal.collisions.is_empty() && !base.board.pairs.is_empty() {
         let track_net = |sel: &Sel| {

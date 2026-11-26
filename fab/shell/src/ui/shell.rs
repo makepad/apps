@@ -292,6 +292,9 @@ script_mod! {
                                 FabTip{ place: TipPlace.Right text: "Route a track (X): drag copper from a pad or a track's end, once. Double-click (or X twice) keeps it"
                                     t_route := mod.widgets.FabTool{ a11y: {label: "Route a track"} draw_icon +: { svg: crate_resource("self://resources/icons/route.svg") } }
                                 }
+                                FabTip{ place: TipPlace.Right text: "Route pair (Shift+X). Drag from either pad of a differential pair to draw both tracks"
+                                    t_pair := mod.widgets.FabTool{ a11y: {label: "Route pair"} draw_icon +: { svg: crate_resource("self://resources/icons/route_pair.svg") } }
+                                }
                                 FabTip{ place: TipPlace.Right text: "Tune length (T). Drag along a track to select its span and sideways to set the fold height"
                                     t_tune := mod.widgets.FabTool{ a11y: {label: "Tune net length"} draw_icon +: { svg: crate_resource("self://resources/icons/tune.svg") } }
                                 }

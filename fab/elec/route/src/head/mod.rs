@@ -24,6 +24,7 @@
 mod drag;
 mod finish;
 pub mod obstacles;
+mod pair;
 mod push;
 mod ride;
 mod shove;
@@ -245,7 +246,7 @@ pub fn answer_counted(
     state.hulls.clear_added();
     let dragged = matches!(gesture.kind, GestureKind::DragSeg { .. } | GestureKind::DragCorner { .. });
     let stretched = matches!(gesture.kind, GestureKind::DragParts | GestureKind::DragVia(_));
-    if !matches!(gesture.kind, GestureKind::Route | GestureKind::Tune { .. }) && !dragged && !stretched {
+    if !matches!(gesture.kind, GestureKind::Route | GestureKind::RoutePair { .. } | GestureKind::Tune { .. }) && !dragged && !stretched {
         return (Answer::Refused(SampleCause::Unsupported, "only drawing copper and dragging tracks, parts and vias are answered yet"), 0);
     }
     // Drags push in either mode (`drag`, `stretch`); a route pushes in Shove (`push`).
@@ -260,6 +261,11 @@ pub fn answer_counted(
     }
     if let GestureKind::Tune { track, from, to, circuit } = &gesture.kind {
         let result = tune::answer(base, world, sample, id, *track, *from, *to, circuit, started);
+        state.newest = Some((board.generation, sample.seq));
+        return (Answer::Proposal(result), 0);
+    }
+    if let GestureKind::RoutePair { mate, mate_start, mate_start_at } = gesture.kind {
+        let result = pair::answer(base, world, sample, id, (mate, mate_start, mate_start_at), started);
         state.newest = Some((board.generation, sample.seq));
         return (Answer::Proposal(result), 0);
     }

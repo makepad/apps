@@ -115,7 +115,7 @@ impl Desk {
                 Ok(Ok(notes)) => self.tracker.played = (self.revision, notes),
                 Ok(Err(LoadError::Problems(_))) => self.tracker.played = (self.revision, Played::default()),
                 Ok(Err(LoadError::Cancelled)) => {}
-                Ok(Err(error @ LoadError::Unfinished { .. })) => makepad_widgets::log!("tracker: {error}"),
+                Ok(Err(error @ (LoadError::Unfinished { .. } | LoadError::Memory { .. }))) => makepad_widgets::log!("tracker: {error}"),
                 Err(error) => log!("score notes: {error}"),
             }
         }

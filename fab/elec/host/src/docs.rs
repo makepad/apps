@@ -151,6 +151,11 @@ impl Docs {
         self.rev.iter().sum::<u64>() + self.asset_rev
     }
 
+    /// True when `texts()` would contain no files. Stops at the first present file without allocating.
+    pub(crate) fn is_empty(&self) -> bool {
+        !self.sources.all_docs().iter().any(|d| d.present && d.is_file())
+    }
+
     /// The project documents by file name, as the plate stores them: O(documents) Arc clones. An
     /// empty system document is no file (the plate's load adds one back).
     pub fn texts(&self) -> Arc<BTreeMap<String, Arc<str>>> {

@@ -369,9 +369,8 @@ pub struct DocsWrite {
     pub bases: Vec<Version>,
 }
 
-/// The engine's design and documents for a bed's electronics documents: an empty design and no
-/// documents when there are none, so a plate without electronics shows no board (user, 11-19:
-/// it showed the stock controller's), else the plate's own, as they read. Documents that do not
+/// The engine's design and editable documents for a bed. A plate without electronics starts
+/// with zero units and no files, ready for its first document. Documents that do not
 /// evaluate load as an empty design with their notes, never as the stock ones, so a first edit
 /// cannot write stock text over the person's board. A file whose name is no electronics document is not
 /// loaded; the bed keeps its other files because the model host's write replaces only electronics
@@ -386,9 +385,6 @@ pub struct DocsWrite {
 pub(super) fn plate_project(docs: &fab_model::Docs, assets: &fab_model::ElecAssets, part_library: Option<&std::path::Path>)
     -> (Design, Option<Docs>, BTreeMap<String, String>, BTreeMap<String, String>)
 {
-    if docs.is_empty() {
-        return (Design::default(), None, BTreeMap::new(), BTreeMap::new());
-    }
     let (mut sources, refused) = plate_sources(docs);
     for (name, message) in refused {
         log!("electronics: the plate's file {name} is kept as it is and not loaded: {message}");
@@ -407,7 +403,7 @@ pub(super) fn plate_project(docs: &fab_model::Docs, assets: &fab_model::ElecAsse
 enum FromEngine {
     /// The loaded design's boards, sent before the engines run, so the board pane draws them
     /// at once (without fills); the first snapshot follows with the engines' results.
-    Loaded { boards: Vec<Arc<Board>> },
+    Loaded { boards: Vec<Arc<Board>>, doc_load_rev: u64 },
     Case(CaseUpdate),
     FillWait(FillWaitNotice),
     /// The plate scene of the live design asked for as `seq` (the loaded design's is 0).
@@ -1627,7 +1623,10 @@ impl ElecHost {
             if let Some(journal) = &journal { journal.loaded(&docs, &assets); }
             let (design, docs, keys, library) = plate_project(&docs, &assets, crate::part_models::library().as_deref());
             let boards = design.units.iter().filter_map(|u| u.board.clone()).collect();
-            tx.send(FromEngine::Loaded { boards });
+            // The load's revision also names new files when the initial snapshot has no documents.
+            let docs = docs.expect("every plate loads an editable document set");
+            let doc_load_rev = docs.view().texts.first().expect("plate_sources ensures a system document").rev;
+            tx.send(FromEngine::Loaded { boards, doc_load_rev });
             let scene_design = design.clone();
             let pool_tx = scene_tx.clone();
             match pool.submit_named(Class::Visible, "elec scene for the plate", move || {
@@ -1647,8 +1646,8 @@ impl ElecHost {
                 .with_app_tools()
                 .with_fill_wait_notice(move |notice| fill_tx.send(FromEngine::FillWait(notice)))
                 .with_mesh_keys(keys)
-                .with_library_keys(library);
-            let engine = match docs { Some(docs) => engine.with_docs(docs), None => engine };
+                .with_library_keys(library)
+                .with_docs(docs);
             engine.with_journal(journal.map(|journal| Arc::new(journal) as Arc<dyn fab_elec_host::JournalSink>))
         });
     }
@@ -2370,7 +2369,6 @@ impl ElecHost {
                         }
                     }
                     if first {
-                        self.doc_load_rev = snap.docs.as_ref().and_then(|d| d.texts.first()).map_or(0, |d| d.rev);
                         log!("electronics: the engine's first snapshot {:.0} ms after the host started", (Cx::monotonic_now() - self.started) * 1e3);
                         if let Some((mut edit, before)) = self.edit_pending.take() {
                             let changes = before.map(|before| fab_elec_view::live::edit_diff::design_changes(&before, &snap.design, &edit.lines)).unwrap_or_default();
@@ -2432,7 +2430,8 @@ impl ElecHost {
                 }
                 Drained::Host { msg, shown } => match msg {
                     FromEngine::FillWait(wait) => cx.action(wait),
-                    FromEngine::Loaded { boards } => {
+                    FromEngine::Loaded { boards, doc_load_rev } => {
+                        self.doc_load_rev = doc_load_rev;
                         if !shown {
                             for board in boards {
                                 self.drawn.insert(board.unit);
@@ -5878,8 +5877,97 @@ bench("press", {circuit: "ledavr"}, fn(b, c) {
         let units = host.design().expect("the plain plate's design").units.len();
         assert_eq!(units, 0, "the plain plate's design has no unit for a board pane or a list to show");
 
-        let mut fresh = ElecHost::start(&mut cx, 3, None, Arc::default(), Arc::default(), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        crate::chat::register_elec_actions();
+        let mut plate = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), std::env::temp_dir());
+        let mut fresh = ElecHost::start(&mut cx, 3, None, plate.model.docs().clone(), Arc::default(), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
         assert!(next_scene(&mut fresh, &mut cx, "a plain plate first").boards.is_empty(), "a plain plate opened first shows no board either");
+        idle(&mut fresh, &mut cx, "the empty plate opens");
+
+        let unpublished = |host: &ElecHost| {
+            let snap = host.driver.snap().expect("the engine has published its plate");
+            snap.docs.is_none() && snap.catalog.is_none() && snap.source_map.is_none() && snap.benches.is_empty()
+        };
+        assert!(unpublished(&fresh) && fresh.undo_step().is_none() && fresh.take_docs().is_none() && !plate.modified(),
+            "opening the empty plate publishes no project documents or catalog and leaves it clean");
+        for name in ["elec.req.list", "elec.req.add", "elec.req.wish", "elec.step.list", "elec.step.propose", "elec.doc.list"] {
+            assert_eq!(crate::App::check_elec_plate(plate.model.docs(), name), Ok(()), "{name} can start on a plate without electronics");
+        }
+        for name in ["elec.check.list", fab_ai::ELEC_TEXT_TOOL] {
+            assert_eq!(crate::App::check_elec_plate(plate.model.docs(), name),
+                Err("This plate has no electronics: it has no electronics documents."), "{name} keeps the empty plate's refusal");
+        }
+        let call = |host: &mut ElecHost, cx: &mut Cx, name, args, id| {
+            host.run_action(cx, name, args, By::Ai { turn: 1, call: id }, Some(id));
+            idle(host, cx, name);
+            let replies = host.take_answers();
+            let [(answered, ok, text)] = replies.as_slice() else { panic!("{name} answers once: {replies:?}") };
+            assert!(*answered == id && *ok, "{name} answers the caller successfully: {text}");
+            makepad_script::syntax::parse_value(text).expect("the reply is a Splash object")
+        };
+        let requirements = call(&mut fresh, &mut cx, "elec.req.list", vec![], 1);
+        assert_eq!(requirements.field("documents").unwrap().value.number(), Some(0.), "the empty plate lists zero requirements documents");
+        for (name, field, id) in [("elec.step.list", "proposals", 2), ("elec.doc.list", "docs", 3)] {
+            let list = call(&mut fresh, &mut cx, name, vec![], id);
+            assert!(list.field(field).unwrap().value.items().unwrap().is_empty(), "{name} returns an empty list on the empty plate");
+        }
+
+        let land = |host: &mut ElecHost, plate: &mut fab_ai::Session| {
+            let write = host.take_docs().expect("the commit sends its document changes to the model");
+            let (docs, _) = merge_files(plate.model.docs(), plate.model.elec_assets(), &write.bases, &write.docs, &write.assets)
+                .expect("the write applies to the model's current files");
+            plate.model.set_docs(Arc::new(docs));
+            host.docs_landed(host.bed(), &write.docs);
+        };
+        let doc = "device.req.splash";
+        let wish = call(&mut fresh, &mut cx, "elec.req.wish", vec![("words".into(), "warm light".into())], 4);
+        let rev = wish.field("rev").expect("Wish answers with its revision").value.number().unwrap() as u64;
+        let wish_step = fresh.undo_step().expect("creating the first document adds an undo step");
+        land(&mut fresh, &mut plate);
+        assert!(plate.modified() && plate.model.docs().keys().map(String::as_str).eq([doc]),
+            "the model receives only device.req.splash as the first file");
+        let list = call(&mut fresh, &mut cx, "elec.req.list", vec![], 5);
+        let wishes = list.field("wishes").unwrap().value.items().unwrap();
+        assert!(wishes.len() == 1 && wishes[0].field("doc").unwrap().value.string() == Some(doc)
+            && wishes[0].field("words").unwrap().value.string() == Some("warm light"), "the first wish is listed in its new document");
+        let replace = fab_elec_host::doc_actions::TextChange::Replace(vec![("warm light".into(), "soft light".into())]);
+        let (ok, answer, _) = ai_text(&mut fresh, &mut cx, doc, rev, replace, 6);
+        assert!(ok, "fab.elec_text can replace the wish at the revision returned by its create: {answer}");
+        fresh.undo(&mut cx);
+        idle(&mut fresh, &mut cx, "undo the text replacement");
+        assert_eq!(fresh.undo_step(), Some(wish_step), "undoing the replacement returns to the single Wish step");
+        fresh.undo(&mut cx);
+        idle(&mut fresh, &mut cx, "undo the first wish");
+        land(&mut fresh, &mut plate);
+        assert!(unpublished(&fresh) && fresh.undo_step().is_none() && fresh.redo_step() == Some(wish_step)
+            && plate.model.docs().is_empty() && !plate.modified(), "one undo removes the first file and its catalog, keeps Redo, and restores a clean plate");
+
+        use makepad_strict_json::{obj, s, Value};
+        let text = r#"require("ERC clean", checks(@erc).errors, {max: 0})"#;
+        let edits = crate::splash_arg(&Value::Arr(vec![obj(vec![("doc", s(doc)), ("op", s("create")), ("text", s(text))])]));
+        for (id, accept) in [(7, false), (8, true)] {
+            let args = vec![("slot".into(), "requirements".into()), ("label".into(), "First requirement".into()), ("edits".into(), edits.clone())];
+            call(&mut fresh, &mut cx, "elec.step.propose", args, id);
+            let proposal = fresh.driver.snap().unwrap().proposals[0].clone();
+            let verdict = proposal.requirements.as_ref().expect("the candidate judges its first requirement");
+            assert!(proposal.state == ProposalState::Ready && verdict.pass == 0 && verdict.unknown == 1
+                && verdict.unjudged.iter().any(|(name, why)| name == "ERC clean" && why == "nothing to check yet: the project has no circuit"),
+                "the first document verifies, with ERC unknown until there is a circuit");
+            assert!(unpublished(&fresh) && fresh.take_docs().is_none(), "a held first document sends no files to the plate");
+            fresh.act(&mut cx, ViewAction::ProposalDecision { id: proposal.id, shown: proposal.shown, accept });
+            idle(&mut fresh, &mut cx, "decide the requirements proposal");
+            if !accept {
+                assert!(fresh.driver.snap().unwrap().proposals.is_empty() && fresh.undo_step().is_none() && fresh.take_docs().is_none() && !plate.modified(),
+                    "declining the proposal leaves the empty plate clean");
+            }
+        }
+        land(&mut fresh, &mut plate);
+        assert_eq!(plate.model.docs()[doc].as_ref(), text, "Accept commits exactly the proposed first document");
+        let list = call(&mut fresh, &mut cx, "elec.req.list", vec![], 9);
+        let rows = list.field("requirements").unwrap().value.items().unwrap();
+        assert!(list.field("pass").unwrap().value.number() == Some(0.) && rows.len() == 1
+            && rows[0].field("status").unwrap().value.ident() == Some("unknown")
+            && rows[0].field("why").unwrap().value.string() == Some("nothing to check yet: the project has no circuit"),
+            "the committed ERC requirement still reports unknown with the missing circuit as its reason");
     }
 
     /// Fable H1 (11-16): a circuit preview's sheet texels come from the preview circuit and its own

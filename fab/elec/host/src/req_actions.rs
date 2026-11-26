@@ -153,7 +153,8 @@ pub enum ReqEdit {
 }
 
 /// Write the named requirement's document, or add to the first requirements document. The
-/// first circuit names a project's first requirements document. Only a person grants a waiver.
+/// first circuit names a project's first requirements document, or `device` on a plate without a circuit.
+/// Only a person grants a waiver.
 pub fn req_edit(docs: &DocsView, action: &str, args: &[(String, String)], person: bool) -> Result<ReqEdit, String> {
     use fab_elec_req::write;
     let arg = |key: &str| args.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
@@ -168,7 +169,7 @@ pub fn req_edit(docs: &DocsView, action: &str, args: &[(String, String)], person
     let Some(&first) = texts.first() else {
         if !appends { return Err("the project has no requirements document yet".into()); }
         let stem = docs.texts.iter().find_map(|t| t.name.strip_suffix(DocKind::Circuit.suffix()))
-            .ok_or("the project has no circuit document to name its requirements document")?;
+            .unwrap_or("device");
         let doc = format!("{stem}{}", DocKind::Requirements.suffix());
         let empty = ReqDoc::default();
         let text = add("", &empty)?;
@@ -777,8 +778,8 @@ mod tests {
         assert_eq!(req_edit(&project, REQ_ADD.name, &target, false),
             Ok(ReqEdit::New { doc: "ledctl.req.splash".into(), text: "require(\"two layers\", board(\"ledctl\").layers, {max: 2})\n".into() }),
             "the first circuit names the new document, containing the requested statement alone");
-        assert!(req_edit(&DocsView::default(), REQ_ADD.name, &target, true).unwrap_err().contains("no circuit document"),
-            "without a circuit, Add explains why it cannot name the document");
+        assert!(matches!(req_edit(&DocsView::default(), REQ_ADD.name, &target, true), Ok(ReqEdit::New { doc, .. }) if doc == "device.req.splash"),
+            "without a circuit, Add creates device.req.splash");
         let wish = args(&[("words", " warm light ")]);
         let (name, _, wished) = edit(req_edit(&docs, REQ_WISH.name, &wish, false).unwrap());
         assert!(name == NAME && requirements_changed(fab_elec_fixtures::LEDCTL_REQ, &wished) == ["added the wish `warm light`"],

@@ -8,7 +8,7 @@ use makepad_widgets_core::{button::ButtonAction, tip::TipWidgetRefExt};
 use makepad_widgets_core::*;
 use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::{Arc, Weak}};
 use fab_elec_core::Severity;
-use fab_elec_design::By;
+use fab_elec_design::{By, Design};
 use fab_elec_view::{snapshot::{ProposalAuthor, ProposalDoc, ProposalId, ProposalState, ProposalView, RunClock}, ViewAction};
 use makepad_git::diff::{diff_lines_bounded, DiffOp};
 
@@ -75,6 +75,22 @@ impl Row {
     }
 }
 
+fn preview_tip(view: &ProposalView, committed: Option<&Design>) -> Option<&'static str> {
+    match &view.state {
+        ProposalState::Unchecked => Some("Check it first"),
+        ProposalState::Checking => Some("Still checking"),
+        ProposalState::Stale(_) => Some("Out of date"),
+        ProposalState::Refused(_) => Some("Not usable"),
+        ProposalState::Ready => {
+            let differs = view.design.as_deref().zip(committed).is_some_and(|(new, old)| {
+                new.units.len() != old.units.len() || new.units.iter().zip(&old.units).any(|(a, b)|
+                    a.id != b.id || !Arc::ptr_eq(&a.circuit, &b.circuit) || !same_arc(a.board.as_ref(), b.board.as_ref()))
+            });
+            (!differs).then_some("Nothing to preview: the design does not change")
+        }
+    }
+}
+
 fn document_count(n: usize) -> String {
     format!("in {n} document{}", if n == 1 { "" } else { "s" })
 }
@@ -105,10 +121,11 @@ fn document_summary(docs: &[ProposalDoc], current: &dyn Fn() -> bool) -> Option<
 
 const CHECK_WIDTH: f64 = 72.0;
 const REVIEW_WIDTH: f64 = 92.0;
+const PREVIEW_WIDTH: f64 = 104.0;
 const ACCEPT_WIDTH: f64 = 64.0;
 const DECLINE_WIDTH: f64 = 72.0;
 const ACTION_GAP: f64 = 6.0;
-const ACTIONS_WIDTH: f64 = CHECK_WIDTH + REVIEW_WIDTH + ACCEPT_WIDTH + DECLINE_WIDTH + 3.0 * ACTION_GAP;
+const ACTIONS_WIDTH: f64 = CHECK_WIDTH + REVIEW_WIDTH + PREVIEW_WIDTH + ACCEPT_WIDTH + DECLINE_WIDTH + 4.0 * ACTION_GAP;
 // The band's horizontal padding, the text group's minimum width and the inter-group gap.
 const WIDE_WIDTH: f64 = 12.0 + 240.0 + 8.0 + ACTIONS_WIDTH + 8.0;
 
@@ -155,6 +172,7 @@ script_mod! {
                     align: Align{x: 1.0 y: 0.5} spacing: #(ACTION_GAP)
                     check := FabButton{width: #(CHECK_WIDTH) text: "Check it"}
                     review := FabButton{width: #(REVIEW_WIDTH) text: "Review"}
+                    preview_tip := FabTip{preview := FabButton{width: #(PREVIEW_WIDTH) text: "Preview"}}
                     accept_tip := FabTip{accept := FabButton{width: #(ACCEPT_WIDTH) text: "Accept"}}
                     decline := FabButton{width: #(DECLINE_WIDTH) text: "Decline"}
                 }
@@ -277,13 +295,15 @@ struct ShownRow {
     editors: HashMap<String, Document>,
     // A check summary may change between pointer-down and click. Keep the press's drawn revision.
     pressed: HashMap<WidgetUid, ViewAction>,
+    preview_press: Option<ProposalId>,
+    preview_bound: Weak<ProposalView>,
 }
 
 impl ShownRow {
     fn new(cx: &mut Cx, template: &ScriptObjectRef, proposal: &Arc<ProposalView>, compact: bool) -> Self {
         let mut row = Self { bound: Arc::downgrade(proposal), model: Row::of(proposal), widget: instance(cx, template),
             docs: proposal.docs.clone(), summary: String::new(), count: Job(None),
-            expanded: false, editors: HashMap::new(), pressed: HashMap::new() };
+            expanded: false, editors: HashMap::new(), pressed: HashMap::new(), preview_press: None, preview_bound: Weak::new() };
         if compact { row.set_compact(cx, true); }
         row.count_lines(cx);
         row.header(cx);
@@ -417,6 +437,9 @@ pub struct ReviewStrip {
     #[rust] notice: Option<Arc<str>>,
     #[rust] busy: bool,
     #[rust] compact: bool,
+    #[rust] previewing: Option<ProposalId>,
+    #[rust] preview_base: Weak<Design>,
+    #[rust] gesture: bool,
 }
 
 impl ReviewStrip {
@@ -455,10 +478,25 @@ impl ReviewStrip {
         self.waiting.clear();
         self.running.clear();
         let mut old = std::mem::take(&mut self.rows);
+        let live = cx.get_global_ref::<ElecLive>();
+        let base = live.map(|l| l.snap.design.clone());
+        let gesture = live.is_some_and(|l| l.snap.preview.is_some());
+        let base_changed = base.as_ref().is_some_and(|d| self.preview_base.as_ptr() != Arc::as_ptr(d)) || self.gesture != gesture;
+        self.preview_base = base.as_ref().map(Arc::downgrade).unwrap_or_default();
+        self.gesture = gesture;
         let mut children = Vec::with_capacity(proposals.len());
         for proposal in proposals {
             let mut row = old.remove(&proposal.slot).unwrap_or_else(|| ShownRow::new(cx, &self.row_template, proposal, self.compact));
             row.update(cx, &self.doc_template, proposal);
+            if base_changed || row.preview_bound.as_ptr() != Arc::as_ptr(proposal) {
+                let tip = preview_tip(proposal, base.as_deref()).or(gesture.then_some("A gesture preview is showing"));
+                let button = row.widget.button(cx, ids!(band.actions.preview_tip.preview));
+                button.set_enabled(cx, tip.is_none());
+                row.widget.widget(cx, ids!(band.actions.preview_tip.preview)).set_action_data(proposal.id);
+                button.set_text(cx, if self.previewing == Some(proposal.id) { "End preview" } else { "Preview" });
+                row.widget.tip(cx, ids!(band.actions.preview_tip)).set_text(tip.unwrap_or(""));
+                row.preview_bound = Arc::downgrade(proposal);
+            }
             self.busy |= row.count.0.is_some() || row.expanded;
             children.push((LiveId::from_str(&proposal.slot), row.widget.clone()));
             if proposal.state == ProposalState::Checking {
@@ -474,6 +512,11 @@ impl ReviewStrip {
 
 impl Widget for ReviewStrip {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        if matches!(event, Event::KeyDown(k) if k.key_code == KeyCode::Escape && !k.is_repeat)
+            && !cx.key_focus_takes_text() && cx.get_global_ref::<ElecLive>().is_some_and(|live| live.previewing.is_some()) {
+            ElecLive::select_preview(cx, None);
+            return;
+        }
         self.view.handle_event(cx, event, scope);
         if !self.waiting.is_empty() && matches!(event, Event::Signal) {
             self.started(cx);
@@ -503,6 +546,23 @@ impl Widget for ReviewStrip {
         let uid = self.widget_uid();
         for row in self.rows.values_mut() {
             let controls = row.widget.widget(cx, ids!(band.actions));
+            let preview = controls.widget(cx, ids!(preview_tip.preview)).widget_uid();
+            for event in actions.filter_widget_actions(preview) {
+                let Some(&drawn) = event.data.as_deref().and_then(|d| d.downcast_ref::<ProposalId>()) else { continue };
+                match event.cast::<ButtonAction>() {
+                    ButtonAction::Pressed(_) => row.preview_press = Some(drawn),
+                    ButtonAction::Released(_) => row.preview_press = None,
+                    ButtonAction::Clicked(_) => {
+                        let id = row.preview_press.take().unwrap_or(drawn);
+                        let Some(live) = cx.get_global_ref::<ElecLive>() else { continue };
+                        if live.proposals_reloading || live.snap.preview.is_some() || !live.snap.proposals.iter().any(|p|
+                            p.id == id && preview_tip(p, Some(&live.snap.design)).is_none()) { continue; }
+                        let next = (live.previewing != Some(id)).then_some(id);
+                        ElecLive::select_preview(cx, next);
+                    }
+                    _ => {}
+                }
+            }
             if controls.button(cx, ids!(review)).clicked(actions) {
                 row.expanded = !row.expanded;
                 row.documents(cx, &self.doc_template);
@@ -528,6 +588,14 @@ impl Widget for ReviewStrip {
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        let selected = cx.get_global_ref::<ElecLive>().and_then(|l| l.previewing);
+        if self.previewing != selected {
+            for row in self.rows.values().filter(|r| Some(r.model.id) == selected || Some(r.model.id) == self.previewing) {
+                row.widget.button(cx, ids!(band.actions.preview_tip.preview)).set_text(cx,
+                    if Some(row.model.id) == selected { "End preview" } else { "Preview" });
+            }
+            self.previewing = selected;
+        }
         let width = cx.peek_walk_turtle(walk).size.x;
         self.arrange(cx, width);
         self.request_frame(cx);
@@ -554,11 +622,14 @@ mod tests {
                 doc("old.req.splash", Some("remove\n"), None)]),
             run: Arc::default(), design: None, boards: Arc::default(), sheets: Arc::default(), created: Arc::default(), checks: None,
         };
+        let committed = Design::default();
+        assert_eq!(preview_tip(&view, Some(&committed)), Some("Check it first"), "unchecked text explains its disabled Preview");
         let unchecked = Row::of(&view);
         assert_eq!((&*unchecked.author, &*unchecked.state), ("Partner (peer)", "Text only, not checked"), "peer text names its origin and verification state");
         assert_eq!(unchecked.check(), Some(ViewAction::CheckProposal(view.id)), "the unchecked peer offers a local check of its own id");
         assert!(unchecked.decide(true).is_none() && unchecked.accept_tip == Some("Check it first"), "unchecked text explains its disabled Accept");
         view.state = ProposalState::Checking;
+        assert_eq!(preview_tip(&view, Some(&committed)), Some("Still checking"), "checking text cannot be previewed");
         let first = Row::of(&view);
         assert!(first.check_enabled == Some(false) && first.check().is_none(), "the peer check stays present and disabled during checking");
         assert!(first.decide(true).is_none() && first.accept_tip == Some("Waiting…"), "waiting for first verification disables Accept");
@@ -567,6 +638,16 @@ mod tests {
             "a recheck with shown checks permits a parked accept and reports pending work");
         view.by = ProposalAuthor::Local(By::Ai { turn: 1, call: 1 });
         view.state = ProposalState::Ready;
+        view.design = Some(Arc::new(committed.clone()));
+        assert_eq!(preview_tip(&view, Some(&committed)), Some("Nothing to preview: the design does not change"), "a Ready text-only edit leaves Preview disabled");
+        let changed = Arc::make_mut(view.design.as_mut().unwrap());
+        changed.units.push(fab_elec_design::Unit { id: fab_elec_core::BoardId(0), name: "probe".into(),
+            kind: fab_elec_design::UnitKind::Board, circuit: Arc::default(), board: None, supplied: vec![], factory: None });
+        assert!(preview_tip(&view, Some(&committed)).is_none(), "a proposal adding its first unit can be previewed");
+        let mut same = (**view.design.as_ref().unwrap()).clone();
+        assert!(preview_tip(&view, Some(&same)).is_some(), "a separate design with shared circuit and board has no visual change");
+        same.units[0].circuit = Arc::new((*same.units[0].circuit).clone());
+        assert!(preview_tip(&view, Some(&same)).is_none(), "a changed circuit enables Preview for an existing unit");
         let ready = Row::of(&view);
         assert!(ready.author == "AI" && ready.state.is_empty() && ready.check_enabled.is_none(), "ready local work has no peer check or extra state label");
         view.id = ProposalId(18);
@@ -602,8 +683,8 @@ mod tests {
         let band = strip.rows[&slot].widget.view(&cx, ids!(band));
         let actions = strip.rows[&slot].widget.view(&cx, ids!(band.actions));
         assert!(actions.borrow().unwrap().children.iter().map(|(id, _)| *id)
-            .eq([id!(check), id!(review), id!(accept_tip), id!(decline)]),
-            "Check it occupies the optional leftmost place before Review, Accept and Decline");
+            .eq([id!(check), id!(review), id!(preview_tip), id!(accept_tip), id!(decline)]),
+            "Check it occupies the optional leftmost place before Review, Preview, Accept and Decline");
         strip.arrange(&cx, WIDE_WIDTH - 1.0);
         assert!(band.borrow().unwrap().layout.flow == Flow::Down && actions.borrow().unwrap().walk.width == Size::fill()
             && actions.borrow().unwrap().layout.flow == Flow::right_wrap(),

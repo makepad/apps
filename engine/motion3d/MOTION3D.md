@@ -480,9 +480,10 @@ The same builders and kits Sandbox's games use: `use mod.model.*` gives `model_n
 (the builder: `m.material m.box m.sphere m.cylinder m.cone m.subtract m.socket m.collider
 m.rig_humanoid m.import …`, then `m.build()` returns the model), `character_new({preset name height
 stylize skin hair outfit clips …})` (or `character_new("halcyon_warden")`), `character_presets()`,
-`build_progress()` and `model_status(m)`. `use mod.libs.alien_flora.*` loads a model kit
-(`engine/resources/kits`: alien_flora, city_cars, foliage, frontier_outpost, station, …; its
-builder functions work, its level-placement helpers are Sandbox's). Place a built model with
+`build_progress()` and `model_status(m)`. `use mod.libs.alien_flora.*` loads a model kit from
+the kit folders a host installs (Stage installs the game kits: alien_flora, city_cars, foliage,
+frontier_outpost, station, …; a kit's builder functions work, its level-placement helpers are
+Sandbox's). A host without kits says none are installed. Place a built model with
 `Model{src: m}`, as instance geometry with `Instances{source: bodies("g") model: m}` (one
 instance set per material; `material` replaces them all), and as a physics collider with
 `Body{model: m}` / `Spawn{model: m}` (its `m.collider` metadata: a hull for dynamic bodies,

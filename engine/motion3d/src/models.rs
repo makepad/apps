@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! use mod.model.*                       // model_new, character_new, character_presets, ...
-//! use mod.libs.alien_flora.*            // the same model kits the games load
+//! use mod.libs.alien_flora.*            // a model kit, when the host installed its kits
 //! let rio = character_new({preset: "adult" name: "stage-rio"})
 //! let crate = fn(name) {
 //!     let m = model_new(name, {class: "prop"})
@@ -26,10 +26,11 @@
 //! ([`crate::doc::Scene3dDoc::models_changed`]). Locked time never shows a
 //! frame without its models (MustComplete).
 //!
-//! Kits are `engine/resources/kits/<name>.splash`, the files Sandbox's
-//! games read: a document names one as `mod.libs.<name>` and gets its
+//! Kits are `<name>.splash` files in the kit folders a host installs
+//! ([`install_kit_folder`]; Stage installs the game kits Sandbox's games
+//! read): a document names one as `mod.libs.<name>` and gets its
 //! functions (a kit's `game` is `mod.model`; its placement helpers are
-//! Sandbox's and do nothing useful here).
+//! Sandbox's and do nothing useful here). A host without one has no kits.
 
 use crate::glb::GlbModel;
 use crate::script::{Diagnostic, Loc};
@@ -133,9 +134,16 @@ pub fn register(vm: &mut ScriptVm) {
 
 // ── kits ────────────────────────────────────────────────────────────────
 
-/// The shared kit folder (Sandbox's games read the same files).
-fn kit_dir() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../resources/kits")
+static KIT_FOLDERS: std::sync::RwLock<Vec<std::path::PathBuf>> = std::sync::RwLock::new(Vec::new());
+
+/// A folder of model kits (`<name>.splash`) a host installs, read fresh at
+/// each load: `use mod.libs.<name>.*` names one of its files. Installing a
+/// folder again does nothing.
+pub fn install_kit_folder(dir: std::path::PathBuf) {
+    let mut folders = KIT_FOLDERS.write().unwrap_or_else(|e| e.into_inner());
+    if !folders.contains(&dir) {
+        folders.push(dir);
+    }
 }
 
 /// How a document names a kit: `use mod.libs.<name>.*`.
@@ -153,7 +161,12 @@ pub(crate) fn load_kits(vm: &mut ScriptVm, source: &str) -> Result<(), Vec<Diagn
         return Ok(());
     }
     let at = |message: String| Diagnostic::error(Loc { line: 1, col: 1 }, "kit".to_string(), message);
-    let folder = imports::FolderModules::new(vec![kit_dir()], "kits");
+    let folders = KIT_FOLDERS.read().unwrap_or_else(|e| e.into_inner()).clone();
+    if folders.is_empty() {
+        let names = wanted.iter().map(|r| format!("`mod.libs.{}`", r.key())).collect::<Vec<_>>().join(", ");
+        return Err(vec![at(format!("{names}: no model kits are installed here (a host installs its kit folders)"))]);
+    }
+    let folder = imports::FolderModules::new(folders, "kits");
     let loaded = imports::resolve(&wanted, &folder, Some(NAMED)).map_err(|errors| errors.into_iter().map(at).collect::<Vec<_>>())?;
     let libs = vm.new_module(id!(libs));
     let mut uses = imports::language_core(vm).to_vec();
@@ -343,15 +356,18 @@ mod tests {
         assert_eq!(names, vec!["alien_flora".to_string(), "foliage".to_string()]);
     }
 
-    /// `mod.model` and the shared kits in a Scene3D: the builders post
-    /// their programs, and every placed built model waits for its build
-    /// (no host pumps here: nothing installs).
+    /// `mod.model` in a Scene3D: the builders post their programs, and
+    /// every placed built model waits for its build (no host pumps here:
+    /// nothing installs). A kit with no kit folder installed is refused.
     #[test]
-    fn a_scene_builds_with_the_shared_builders_and_kits_and_waits_for_them() {
+    fn a_scene_builds_with_the_shared_builders_and_waits_for_them() {
         let _turn = MAILBOX.lock().unwrap_or_else(|e| e.into_inner());
+        let resolver = FileResolver::default();
+        let kit = Scene3dDoc::load("use mod.scene.*\nuse mod.libs.alien_flora.*\nScene3D{children: []}", LoadOptions { name: "kit".into(), inputs: HashMap::new(), resolver: &resolver, first_line: 1, origin_file: None, song: None });
+        let Err(diags) = kit else { panic!("a kit loaded with no kit folder installed") };
+        assert!(diags.iter().any(|d| d.message.contains("`mod.libs.alien_flora`: no model kits are installed here")), "{diags:?}");
         let doc = load(
             r#"use mod.scene.*; use mod.model.*
-use mod.libs.alien_flora.*
 let crate = fn(name) {
     let m = model_new(name, {class: "prop"})
     let body = m.box({size: vec3(0.6, 0.6, 0.6) material: "wood"})
@@ -363,11 +379,10 @@ Scene3D{ lights: [AmbientLight{}]
     children: [
         Model{src: crate("pm2_test_crate")}
         Instances{source: bodies("c") model: crate("pm2_test_crate")}
-        Model{src: af_crystals("pm2_test_crystals", {size: 1.0})}
     ] }"#,
         );
         let aliases: Vec<&str> = doc.models.iter().map(|m| m.alias.as_str()).collect();
-        assert_eq!(aliases, vec!["gen/mdl/pm2-test-crate", "gen/mdl/pm2-test-crystals"]);
+        assert_eq!(aliases, vec!["gen/mdl/pm2-test-crate"]);
         assert!(doc.models.iter().all(|m| m.hash.is_none()));
         assert!(doc.waiting_for_models());
         assert!(!doc.models_changed());
@@ -375,7 +390,7 @@ Scene3D{ lights: [AmbientLight{}]
         assert_eq!(doc.def.root.children.len(), 1);
         assert!(matches!(doc.def.root.children[0].kind, crate::scene::NodeKind::Light(_)));
         let posted = makepad_model_script::model_verbs::pending_script_models();
-        assert!(posted.contains("gen/mdl/pm2-test-crate") && posted.contains("gen/mdl/pm2-test-crystals"));
+        assert!(posted.contains("gen/mdl/pm2-test-crate"));
         // Its collider is its `m.collider` metadata: the 0.6 m box, as a hull
         // for a dynamic body and as triangles for a fixed one.
         let request = makepad_model_script::model_verbs::take_script_model_requests().into_iter().find(|r| r.alias == "gen/mdl/pm2-test-crate").expect("posted");

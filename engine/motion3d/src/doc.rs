@@ -386,7 +386,7 @@ impl Scene3dDoc {
         // `mod.libs.<name>`: the shared model kits, evaluated first.
         vm.with(None, |vm| crate::models::load_kits(vm, lowered)).map_err(|mut e| {
             for d in &mut e {
-                d.hint = Some("kits are the files in engine/resources/kits; write `use mod.libs.alien_flora.*`".into());
+                d.hint = Some("kits are the `<name>.splash` files in the kit folders the host installed; write `use mod.libs.<name>.*`".into());
             }
             e
         })?;

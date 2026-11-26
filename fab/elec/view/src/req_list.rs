@@ -41,9 +41,22 @@ script_mod! {
         heading := View{
             width: Fill height: 26 flow: Right align: Align{y: 0.5}
             header := Line{width: Fill height: Fill text: #(EMPTY) draw_text +: {text_style: theme.font_bold{font_size: 9}}}
+            Tip{text: "Write the brief Fab drafts requirements from" req_brief_open := Press{text: "Brief"}}
             Tip{text: "Add a requirement" open_add := Press{text: "Add" a11y_name: "Add a requirement"}}
         }
         req_brief_shown := Label{width: Fill height: Fit visible: false}
+        req_brief_box := View{
+            width: Fill height: Fit flow: Down spacing: 3 visible: false
+            req_brief_input := TextInput{
+                width: Fill height: 84 is_multiline: true submit_on_enter: false
+                empty_text: "Your brief" a11y: {label: "Your brief"}
+            }
+            View{width: Fill height: Fit flow: Right{wrap: true} spacing: 4
+                req_brief_save_tip := Tip{text: "Save the brief" req_brief_save := Press{text: "Save brief" enabled: false}}
+                Tip{text: "Close the brief" req_brief_close := Press{text: "Close"}}
+            }
+            req_brief_refusal := Label{width: Fill height: Fit visible: false a11y: {live: @Polite} draw_text +: {color: theme.color_error}}
+        }
         form := View{
             width: Fill height: Fit flow: Down spacing: 3 visible: false
             Tip{text: "Choose what Fab measures" template := Pick{a11y: {label: "Measure template"}}}
@@ -55,7 +68,7 @@ script_mod! {
             Tip{text: "Name this requirement in your own words" req_name := Field{empty_text: "Requirement name" a11y: {label: "Requirement name"}}}
             Tip{text: "Enter a maximum, or a Splash bound using min, max or is" bound := Field{a11y: {label: "Bound"}}}
             View{width: Fill height: Fit flow: Right{wrap: true} spacing: 4
-                Tip{text: "Add this requirement" submit := Press{text: "Add" a11y_name: "Add this requirement"}}
+                req_submit_tip := Tip{text: "Add this requirement" submit := Press{text: "Add" a11y_name: "Add this requirement"}}
                 Tip{text: "Close the Add form" cancel := Press{text: "Cancel"}}
             }
             refusal := Label{width: Fill height: Fit visible: false a11y: {live: @Polite} draw_text +: {color: theme.color_error}}
@@ -126,11 +139,38 @@ impl ReqAction {
     }
 }
 
-/// A refused Add, returned to the form waiting for that name.
+/// The form and the submitted words that a refusal belongs to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReqForm {
+    Add(String),
+    Brief(String),
+}
+
 #[derive(Clone, Debug)]
 pub struct AddRefused {
-    pub name: String,
+    pub form: ReqForm,
     pub why: String,
+}
+
+struct SavingBrief {
+    words: String,
+    refusal: std::cell::Cell<Option<String>>,
+}
+
+#[derive(Default)]
+struct SavingBriefs(Vec<std::rc::Weak<SavingBrief>>);
+
+impl AddRefused {
+    pub fn post(self, cx: &mut Cx) {
+        // An off-screen tab misses the action. Keep its refusal with the submitted words
+        // until the tab draws again. A closed editor keeps no draft alive here.
+        if let ReqForm::Brief(words) = &self.form {
+            for save in cx.global::<SavingBriefs>().0.iter().filter_map(std::rc::Weak::upgrade) {
+                if save.words == *words { save.refusal.set(Some(self.why.clone())); }
+            }
+        }
+        cx.action(self);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -447,6 +487,8 @@ pub struct ReqList {
     #[rust] rows: Vec<(RowText, RowControls)>,
     #[rust] adding: bool,
     #[rust] pending: Option<PendingAdd>,
+    #[rust] brief_open: bool,
+    #[rust] brief_pending: Option<std::rc::Rc<SavingBrief>>,
     #[rust] units: Vec<String>,
     #[rust] design: std::sync::Weak<Design>,
     #[rust] refresh_header: bool,
@@ -467,6 +509,73 @@ impl ScriptHook for ReqList {
 }
 
 impl ReqList {
+    fn saved_brief(&self) -> &str {
+        self.shown.as_ref().and_then(|s| s.report.brief.as_ref()).map_or("", |b| b.words.as_str())
+    }
+
+    fn set_brief_open(&mut self, cx: &mut Cx, open: bool) {
+        self.brief_open = open;
+        self.view.widget(cx, ids!(req_brief_box)).set_visible(cx, open);
+        if open {
+            self.view.text_input(cx, ids!(req_brief_input)).set_text(cx, self.saved_brief());
+        } else {
+            self.view.label(cx, ids!(req_brief_refusal)).set_visible(cx, false);
+        }
+        self.show_brief(cx);
+    }
+
+    fn show_brief(&mut self, cx: &mut Cx) {
+        let shown = self.view.label(cx, ids!(req_brief_shown));
+        shown.set_visible(cx, !self.brief_open && !self.saved_brief().is_empty());
+        if let Some(label) = self.shown.as_ref().and_then(|s| brief_label(&s.report)) {
+            shown.set_text(cx, &label);
+            shown.set_text_color(cx, self.color_text_dim);
+        }
+        if self.brief_pending.as_ref().is_some_and(|save| self.matches_saved_brief(&save.words)) {
+            self.brief_pending = None;
+        }
+        if self.brief_open {
+            let words = self.view.text_input(cx, ids!(req_brief_input)).text();
+            self.brief_save_state(cx, &words);
+        }
+    }
+
+    fn matches_saved_brief(&self, words: &str) -> bool {
+        // The writer removes the statement for whitespace alone. Every other byte is significant.
+        self.saved_brief() == if words.trim().is_empty() { "" } else { words }
+    }
+
+    fn brief_save_state(&self, cx: &mut Cx, words: &str) {
+        let reason = if self.brief_pending.is_some() { Some("Saving the brief") }
+            else if self.matches_saved_brief(words) { Some("Nothing to save: this is the saved brief") }
+            else { None };
+        self.view.button(cx, ids!(req_brief_save)).set_enabled(cx, reason.is_none());
+        self.view.tip(cx, ids!(req_brief_save_tip)).set_text(reason.unwrap_or("Save the brief"));
+    }
+
+    fn save_brief(&mut self, cx: &mut Cx) {
+        let words = self.view.text_input(cx, ids!(req_brief_input)).text();
+        if self.brief_pending.is_some() || self.matches_saved_brief(&words) { return; }
+        let save = std::rc::Rc::new(SavingBrief { words: words.clone(), refusal: Default::default() });
+        let pending = &mut cx.global::<SavingBriefs>().0;
+        pending.retain(|p| p.strong_count() != 0);
+        pending.push(std::rc::Rc::downgrade(&save));
+        self.brief_pending = Some(save);
+        self.view.label(cx, ids!(req_brief_refusal)).set_visible(cx, false);
+        self.brief_save_state(cx, &words);
+        cx.widget_action(self.widget_uid(), ReqAction::run("elec.req.brief", vec![("words".into(), words)]));
+    }
+
+    fn take_brief_refusal(&mut self, cx: &mut Cx) {
+        let Some(why) = self.brief_pending.as_ref().and_then(|save| save.refusal.take()) else { return };
+        self.brief_pending = None;
+        let label = self.view.label(cx, ids!(req_brief_refusal));
+        label.set_text(cx, &why);
+        label.set_visible(cx, true);
+        let words = self.view.text_input(cx, ids!(req_brief_input)).text();
+        self.brief_save_state(cx, &words);
+    }
+
     fn template(&self, cx: &mut Cx) -> Option<Template> {
         let at = self.view.drop_down(cx, ids!(template)).selected_item().checked_sub(1)?;
         TEMPLATES.get(at).map(|&(_, template)| template)
@@ -527,6 +636,10 @@ impl ReqList {
         self.view.widget(cx, ids!(bound)).set_visible(cx, template.is_some_and(Template::has_bound));
         self.view.text_input(cx, ids!(req_name)).set_empty_text(cx,
             if template == Some(Template::Wish) { "The wish, in your words" } else { "Requirement name" }.into());
+        let submit_name = if template == Some(Template::Wish) { "Add this wish" } else { "Add this requirement" };
+        self.view.tip(cx, ids!(req_submit_tip)).set_text(submit_name);
+        let mut submit = self.view.widget(cx, ids!(submit));
+        script_apply_eval!(cx, submit, { a11y_name: #(submit_name) });
         let hint = match template {
             Some(Template::Board("size")) => "Maximum [width height], with length units",
             Some(Template::Print("time")) => "Maximum print time, with time unit",
@@ -591,6 +704,7 @@ impl ReqList {
     }
 
     fn sync(&mut self, cx: &mut Cx) {
+        self.take_brief_refusal(cx);
         if self.adding { self.sync_units(cx); }
         let live = cx.get_global_ref::<ElecLive>();
         let report = live.and_then(|live| live.requirements.as_ref());
@@ -613,13 +727,7 @@ impl ReqList {
         self.refresh_header = false;
         let heading = self.shown.as_ref().map_or_else(|| EMPTY.to_owned(), |shown| header(&shown.report));
         self.view.label(cx, ids!(header)).set_text(cx, &heading);
-        let brief = self.view.label(cx, ids!(req_brief_shown));
-        let words = self.shown.as_ref().and_then(|shown| brief_label(&shown.report));
-        brief.set_visible(cx, words.is_some());
-        if let Some(words) = words {
-            brief.set_text(cx, &words);
-            brief.set_text_color(cx, self.color_text_dim);
-        }
+        self.show_brief(cx);
         let mistakes = self.view.label(cx, ids!(mistakes));
         let notes = self.shown.as_ref().map_or(&[][..], |shown| shown.mistakes.as_slice());
         let count = notes.len();
@@ -641,13 +749,28 @@ impl Widget for ReqList {
         let actions = cx.capture_actions(|cx| self.view.handle_event(cx, event, scope));
         if let Event::Actions(sent) = event {
             for refusal in sent.iter().filter_map(|a| a.downcast_ref::<AddRefused>()) {
-                if self.pending.as_ref().is_some_and(|p| p.words == refusal.name) {
-                    self.pending = None;
-                    self.set_refusal(cx, &refusal.why);
+                match &refusal.form {
+                    ReqForm::Add(name) if self.pending.as_ref().is_some_and(|p| p.words == *name) => {
+                        self.pending = None;
+                        self.set_refusal(cx, &refusal.why);
+                    }
+                    ReqForm::Brief(_) => self.take_brief_refusal(cx),
+                    _ => {}
                 }
             }
         }
         if !actions.is_empty() {
+            if self.view.button(cx, ids!(req_brief_open)).clicked(&actions) {
+                self.set_brief_open(cx, !self.brief_open);
+            } else if self.brief_open {
+                if self.view.button(cx, ids!(req_brief_close)).clicked(&actions) {
+                    self.set_brief_open(cx, false);
+                } else if self.view.button(cx, ids!(req_brief_save)).clicked(&actions) {
+                    self.save_brief(cx);
+                } else if let Some(words) = self.view.text_input(cx, ids!(req_brief_input)).changed(&actions) {
+                    self.brief_save_state(cx, &words);
+                }
+            }
             if self.view.button(cx, ids!(open_add)).clicked(&actions) {
                 self.set_form(cx, true);
             } else if self.adding {
@@ -835,6 +958,60 @@ brief("Light the workbench")"#;
 
         let catalog = |action, pairs: &[(&str, &str)]| ReqAction::run(action,
             pairs.iter().map(|&(k, v)| (k.to_owned(), v.to_owned())).collect());
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut editor = cx.with_vm(|vm| {
+            makepad_widgets_core::script_mod_with(vm, Default::default(), &[makepad_widgets_pickers::pickers_mod]);
+            super::script_mod(vm);
+            ReqList::script_new_with_default(vm)
+        });
+        editor.shown = Some(Arc::new(shown.clone()));
+        editor.set_brief_open(&mut cx, true);
+        let input = editor.view.text_input(&cx, ids!(req_brief_input));
+        let saved = editor.view.label(&cx, ids!(req_brief_shown));
+        let save = editor.view.button(&cx, ids!(req_brief_save));
+        let tip = editor.view.tip(&cx, ids!(req_brief_save_tip));
+        assert!(input.text() == "Light the workbench" && !saved.visible(), "opening Brief prefills the saved words and hides the separate label");
+        assert!(save.disabled(&cx) && tip.borrow().unwrap().text == "Nothing to save: this is the saved brief",
+            "Save explains why it is disabled for the saved words");
+        let draft = "  Light the \"bench\".\nKeep it warm.  ";
+        input.set_text(&mut cx, draft);
+        editor.brief_save_state(&mut cx, draft);
+        assert!(!save.disabled(&cx), "editing the saved brief enables Save");
+        let actions = cx.capture_actions(|cx| editor.save_brief(cx));
+        assert!(actions.iter().any(|a| a.as_widget_action().and_then(|a| a.action.downcast_ref::<ReqAction>())
+            == Some(&catalog("elec.req.brief", &[("words", draft)]))), "Save emits the person's exact multiline words");
+        assert!(save.disabled(&cx) && tip.borrow().unwrap().text == "Saving the brief", "the save stays pending until the host reports its outcome");
+        let refusal = editor.view.label(&cx, ids!(req_brief_refusal));
+        AddRefused { form: ReqForm::Add(draft.into()), why: "different form".into() }.post(&mut cx);
+        editor.take_brief_refusal(&mut cx);
+        assert!(save.disabled(&cx) && !refusal.visible(), "an Add refusal for the same words cannot end a brief save");
+        AddRefused { form: ReqForm::Brief(draft.into()), why: "document changed".into() }.post(&mut cx);
+        editor.sync(&mut cx);
+        assert!(refusal.visible() && refusal.text() == "document changed" && !save.disabled(&cx) && input.text() == draft,
+            "even when the tab missed the refusal event, its next sync explains the failure and leaves the draft ready to retry");
+        editor.shown = Some(Arc::new(shown.clone()));
+        cx.capture_actions(|cx| editor.save_brief(cx));
+        input.set_text(&mut cx, "still typing");
+        Arc::make_mut(editor.shown.as_mut().unwrap()).report.brief.as_mut().unwrap().words = draft.into();
+        editor.show_brief(&mut cx);
+        assert!(!save.disabled(&cx) && input.text() == "still typing" && !refusal.visible(),
+            "publication acknowledges the submitted words without overwriting later typing");
+        editor.set_brief_open(&mut cx, false);
+        assert!(saved.visible() && saved.text() == format!("Brief: {draft}"), "closing the box shows the newly saved brief");
+        editor.set_brief_open(&mut cx, true);
+        assert_eq!(input.text(), draft, "reopening restores the published words verbatim");
+
+        editor.set_form(&mut cx, true);
+        let picker = editor.view.drop_down(&cx, ids!(template));
+        let submit = editor.view.button(&cx, ids!(submit));
+        for (index, name) in [(TEMPLATES.len(), "Add this wish"), (1, "Add this requirement")] {
+            picker.set_selected_item(&mut cx, index);
+            editor.form_fields(&mut cx);
+            let mut node = Default::default();
+            submit.borrow().unwrap().semantics(&cx, &mut node);
+            assert!(node.name == name && editor.view.tip(&cx, ids!(req_submit_tip)).borrow().unwrap().text == name,
+                "the chosen template names the submit button and its tooltip {name}");
+        }
         let expressions = [
             r#"board("ledctl").size"#, r#"board("ledctl").layers"#, r#"board("ledctl").parts"#,
             r#"board("ledctl").unplaced"#, r#"board("ledctl").unrouted"#,

@@ -54,7 +54,7 @@ use fab_elec_view::{board_rows, board_texels, part_rows, sheet_rows, sheet_texel
 use fab_elec_view::board::BoardDraws;
 use fab_elec_view::board::tools::Tidying;
 use fab_elec_view::board::view::{BoardEditDone, BoardEditPress, FillWaitNotice, StitchPress};
-use fab_elec_view::req_list::{AddRefused, ReqAction};
+use fab_elec_view::req_list::{AddRefused, ReqAction, ReqForm};
 use fab_elec_view::snapshot::ReqSummary;
 use fab_model::eval::Evaluated;
 use fab_model::program::ScriptEnv;
@@ -1259,11 +1259,12 @@ fn listed_proposal(p: &ProposalView) -> fab_ai::out::S {
     out::obj(fields)
 }
 
-/// A person's pending Add form is identified by its requirement name or wish words.
-fn add_form<'a>(action: &str, by: By, args: &'a [(String, String)]) -> Option<&'a str> {
+/// Match a refusal to the form and words that the person submitted.
+fn add_form(action: &str, by: By, args: &[(String, String)]) -> Option<ReqForm> {
     if by != By::Person { return None; }
-    let key = match action { "elec.req.add" => "name", "elec.req.wish" => "words", _ => return None };
-    args.iter().find(|(k, _)| k == key).map(|(_, v)| v.trim())
+    let key = match action { "elec.req.add" => "name", "elec.req.wish" | "elec.req.brief" => "words", _ => return None };
+    let (_, words) = args.iter().find(|(k, _)| k == key)?;
+    Some(if action == "elec.req.brief" { ReqForm::Brief(words.clone()) } else { ReqForm::Add(words.trim().into()) })
 }
 
 /// `fab.elec_text`: a change of a document's text, held in order with the catalog calls
@@ -1375,7 +1376,7 @@ fn shown_findings(snap: &fab_elec_view::DesignSnapshot) -> Vec<u64> {
 /// A text change the engine commits: its document, the revision it was made for, each edit's
 /// lines in the new text (0-based) and whether it compiled (Err: why it was not compiled).
 struct TextDone {
-    form_name: Option<String>,
+    form: Option<ReqForm>,
     doc: String,
     rev: u64,
     lines: Vec<std::ops::Range<usize>>,
@@ -1394,7 +1395,7 @@ struct TextDone {
 /// A text change on its check: what goes to the engine once it passes, and the check's result
 /// (Err: the call's whole answer, nothing committed).
 struct TextCheck {
-    form_name: Option<String>,
+    form: Option<ReqForm>,
     call: Delivery,
     by: By,
     /// Whether the AI's answer waits for the findings on this edit's commit.
@@ -3263,9 +3264,9 @@ impl ElecHost {
         std::mem::take(&mut self.answers)
     }
 
-    fn refuse_form(&mut self, cx: &mut Cx, call: Delivery, form: Option<&str>, why: String) {
-        if let Some(name) = form {
-            cx.action(AddRefused { name: name.into(), why: why.clone() });
+    fn refuse_form(&mut self, cx: &mut Cx, call: Delivery, form: Option<ReqForm>, why: String) {
+        if let Some(form) = form {
+            AddRefused { form, why: why.clone() }.post(cx);
         }
         self.answer(call, Err(why));
     }
@@ -3383,7 +3384,7 @@ impl ElecHost {
             }
             let Some(next) = self.held_calls.front() else { return };
             // A call queued behind the first Add must see the newly committed document.
-            if self.engine_calls.iter().any(|c| matches!(c.name, "elec.req.add" | "elec.req.wish")) { return; }
+            if self.engine_calls.iter().any(|c| matches!(c.name, "elec.req.add" | "elec.req.wish" | "elec.req.brief")) { return; }
             if next.bed != self.bed {
                 let held = self.held_calls.pop_front().expect("a front call");
                 if let Some(EngineCaller::BoardEdit(tag)) = held.caller { cx.action(BoardEditDone { tag, refusal: Some("the plate changed before the board edit".into()) }); }
@@ -3563,7 +3564,7 @@ impl ElecHost {
             if fab_elec_host::req_actions::is_req_edit(next.name) {
                 let mut held = self.held_calls.pop_front().expect("a front call");
                 let docs = snap.docs.clone().unwrap_or_default();
-                let person = !held.by.is_tool();
+                let person = if held.name == "elec.req.brief" { held.by == By::Person } else { !held.by.is_tool() };
                 match fab_elec_host::req_actions::req_edit(&docs, held.name, &held.args, person) {
                     Ok(fab_elec_host::req_actions::ReqEdit::Text { doc, rev, text }) => {
                         held.text = Some(TextAsk { doc, rev, change: fab_elec_host::doc_actions::TextChange::Whole(text) });
@@ -3577,7 +3578,7 @@ impl ElecHost {
                         let (tx, rx) = std::sync::mpsc::channel();
                         let binding = self.bind_call(held.call);
                         self.driver.docs(vec![DocSet::Add { name: doc.clone(), text: text.into() }], format!("Add {doc}"), held.by, tx);
-                        let text = TextDone { form_name: add_form(held.name, held.by, &held.args).map(str::to_owned),
+                        let text = TextDone { form: add_form(held.name, held.by, &held.args),
                             doc, rev: self.doc_load_rev, lines, compiled: Ok(()), id: None, evaluated: None, said };
                         self.engine_calls.push(EngineCall { dest: held.call, binding, call: held.caller, name: held.name, rx, text: Some(text), scope: None, before: None, reqs });
                     }
@@ -3610,8 +3611,8 @@ impl ElecHost {
     /// `release_calls` sends it on. O(documents) on the UI thread.
     fn text_call(&mut self, cx: &mut Cx, held: ActionCall, snap: &DesignSnapshot) {
         use fab_elec_host::doc_actions::{find_doc, find_edits, kind_word};
-        let form_name = add_form(held.name, held.by, &held.args).map(str::to_owned);
-        let refused = |host: &mut Self, cx: &mut Cx, why| host.refuse_form(cx, held.call, form_name.as_deref(), why);
+        let form = add_form(held.name, held.by, &held.args);
+        let refused = |host: &mut Self, cx: &mut Cx, why| host.refuse_form(cx, held.call, form.clone(), why);
         let ask = held.text.expect("a text call holds its change");
         let Some(docs) = snap.docs.as_deref() else {
             return refused(self, cx, "the plate's electronics documents are not loaded".into());
@@ -3638,7 +3639,7 @@ impl ElecHost {
         // The person approves a waiver. Tools can propose one.
         let tool = held.by.is_tool();
         let (name, rev, base) = (doc.name.clone(), doc.rev, doc.text.clone());
-        let for_form = form_name.is_some();
+        let for_form = form.is_some();
         let job = move || -> Result<TextChecked, String> {
             let refuse = |why: String| if for_form { why } else { format!("{{error: {}}}", fab_ai::out::quote(&why)) };
             let found = find_edits(&base, &ask.change).map_err(refuse)?;
@@ -3670,7 +3671,7 @@ impl ElecHost {
         match cx.task_pool().submit_named(Class::Interactive, "elec text check", move || { let _ = tx.send(job()); }) {
             Ok(task) => {
                 task.detach();
-                self.text_check = Some(TextCheck { form_name, call: held.call, by: held.by, checks, bed: held.bed, doc: doc.doc, name: doc.name, rev, rx, result: None });
+                self.text_check = Some(TextCheck { form, call: held.call, by: held.by, checks, bed: held.bed, doc: doc.doc, name: doc.name, rev, rx, result: None });
             }
             Err(error) => refused(self, cx, format!("the check could not start: {error}; nothing was committed")),
         }
@@ -3689,7 +3690,7 @@ impl ElecHost {
             check.result = Some(match check.rx.try_recv() {
                 Ok(result) => result,
                 Err(TryRecvError::Empty) => return false,
-                Err(TryRecvError::Disconnected) if check.form_name.is_some() => Err("The check stopped before it answered.".into()),
+                Err(TryRecvError::Disconnected) if check.form.is_some() => Err("The check stopped before it answered.".into()),
                 Err(TryRecvError::Disconnected) => Err("{error: \"the check stopped before it answered: nothing was committed\"}".into()),
             });
         }
@@ -3698,11 +3699,11 @@ impl ElecHost {
         }
         let check = self.text_check.take().expect("a text check");
         if check.bed != bed {
-            self.refuse_form(cx, check.call, check.form_name.as_deref(), "another plate went on the bed while the call waited: nothing was applied".into());
+            self.refuse_form(cx, check.call, check.form, "another plate went on the bed while the call waited: nothing was applied".into());
             return true;
         }
         match check.result.expect("a checked text change") {
-            Err(why) if check.form_name.is_some() => self.refuse_form(cx, check.call, check.form_name.as_deref(), why),
+            Err(why) if check.form.is_some() => self.refuse_form(cx, check.call, check.form, why),
             Err(text) => {
                 if let Some(call) = check.call {
                     self.finish_answer(call, "refused", text);
@@ -3721,7 +3722,7 @@ impl ElecHost {
                     self.driver.text(check.doc, check.rev, vec![checked.edit], label, check.by, tx);
                 }
                 let text = TextDone {
-                    form_name: check.form_name, doc: check.name, rev: check.rev, lines: checked.lines, compiled: checked.compiled, id: Some(check.doc), evaluated: checked.evaluated,
+                    form: check.form, doc: check.name, rev: check.rev, lines: checked.lines, compiled: checked.compiled, id: Some(check.doc), evaluated: checked.evaluated,
                     said: checked.said,
                 };
                 self.engine_calls.push(EngineCall { dest: check.call, binding, call: reply(check.call).map(EngineCaller::Chat), name: ELEC_TEXT, rx, text: Some(text), scope: None, before, reqs });
@@ -3915,16 +3916,16 @@ impl ElecHost {
                 };
                 cx.action(fab_elec_view::bom::EditResult(result));
             }
-            if let Some(name) = text.as_ref().and_then(|t| t.form_name.as_ref()) {
+            if let Some(form) = text.as_ref().and_then(|t| t.form.as_ref()) {
                 let why = match &outcome {
                     Ok(Outcome::Refused(r)) => Some(r.text.as_str()),
-                    Ok(Outcome::Previewed { .. }) => Some("The Add became a preview."),
-                    Ok(Outcome::Proposed { .. }) => Some("The Add is proposed for review."),
-                    Ok(Outcome::Declined { .. }) => Some("The Add was declined."),
-                    Err(()) => Some("The plate changed before the requirement was added."),
+                    Ok(Outcome::Previewed { .. }) => Some("The edit became a preview."),
+                    Ok(Outcome::Proposed { .. }) => Some("The edit is proposed for review."),
+                    Ok(Outcome::Declined { .. }) => Some("The edit was declined."),
+                    Err(()) => Some("The plate changed before the edit finished."),
                     Ok(Outcome::Done { .. }) => None,
                 };
-                if let Some(why) = why { cx.action(AddRefused { name: name.clone(), why: why.into() }); }
+                if let Some(why) = why { AddRefused { form: form.clone(), why: why.into() }.post(cx); }
             }
             if let Some(edit) = scope {
                 match &outcome {
@@ -5941,6 +5942,37 @@ bench("press", {circuit: "ledavr"}, fn(b, c) {
         assert!(unpublished(&fresh) && fresh.undo_step().is_none() && fresh.redo_step() == Some(wish_step)
             && plate.model.docs().is_empty() && !plate.modified(), "one undo removes the first file and its catalog, keeps Redo, and restores a clean plate");
 
+        let first = "  A warm desk light.  ";
+        let second = "  A \"warm\" light\nfor the bench.  ";
+        let save = |host: &mut ElecHost, cx: &mut Cx, words: &str| {
+            host.run_action(cx, "elec.req.brief", vec![("words".into(), words.into())], By::Person, None);
+            idle(host, cx, "the person's brief is saved");
+        };
+        save(&mut fresh, &mut cx, first);
+        land(&mut fresh, &mut plate);
+        let brief_step = fresh.undo_step().expect("creating the brief is an undo step");
+        let first_file = plate.model.docs()[doc].clone();
+        assert!(plate.model.docs().len() == 1 && first_file.as_ref() == format!("brief(\"{first}\")\n"),
+            "Save brief on the empty plate creates only device.req.splash with the person's brief");
+        save(&mut fresh, &mut cx, second);
+        land(&mut fresh, &mut plate);
+        let listed = call(&mut fresh, &mut cx, "elec.req.list", vec![], 10);
+        let brief = &listed.field("brief").expect("the revised brief is listed").value;
+        assert!(listed.field("documents").unwrap().value.number() == Some(1.) && brief.field("doc").unwrap().value.string() == Some(doc)
+            && brief.field("words").unwrap().value.string() == Some(second), "a second Save replaces the brief in place, preserving every word");
+        fresh.run_action(&mut cx, "elec.req.brief", vec![("words".into(), "different".into())], By::Ai { turn: 1, call: 11 }, Some(11));
+        idle(&mut fresh, &mut cx, "the AI receives the brief's authorship refusal");
+        assert!(matches!(fresh.take_answers().as_slice(), [(11, false, why)] if why.contains("the brief is the person's own words: they write it in the Requirements tab"))
+            && fresh.take_docs().is_none(), "a tool cannot replace the person's brief");
+        fresh.undo(&mut cx);
+        idle(&mut fresh, &mut cx, "undo the replacement brief");
+        land(&mut fresh, &mut plate);
+        assert!(plate.model.docs()[doc] == first_file && fresh.undo_step() == Some(brief_step), "one Undo restores the first brief verbatim");
+        fresh.undo(&mut cx);
+        idle(&mut fresh, &mut cx, "undo the first Save brief");
+        land(&mut fresh, &mut plate);
+        assert!(unpublished(&fresh) && !plate.modified() && fresh.undo_step().is_none(), "creating the first brief took exactly one undo step");
+
         use makepad_strict_json::{obj, s, Value};
         let text = r#"require("ERC clean", checks(@erc).errors, {max: 0})"#;
         let edits = crate::splash_arg(&Value::Arr(vec![obj(vec![("doc", s(doc)), ("op", s("create")), ("text", s(text))])]));
@@ -6544,7 +6576,7 @@ bench("press", {circuit: "ledavr"}, fn(b, c) {
             "one undo removes the newly created requirements document");
 
         let words = vec![("words".into(), "warm light".into())];
-        assert_eq!(add_form("elec.req.wish", By::Person, &words), Some("warm light"), "a refused wish returns to the form waiting for its words");
+        assert_eq!(add_form("elec.req.wish", By::Person, &words), Some(ReqForm::Add("warm light".into())), "a refused wish returns to the form waiting for its words");
         host.run_action(&mut cx, "elec.req.wish", words, By::Ai { turn: 0, call: 24 }, Some(24));
         host.run_action(&mut cx, "elec.req.list", vec![], By::Ai { turn: 0, call: 25 }, Some(25));
         idle(&mut host, &mut cx, "the first wish and the read queued after it");

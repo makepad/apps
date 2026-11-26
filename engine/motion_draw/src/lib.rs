@@ -27,6 +27,9 @@
 
 pub mod coverage;
 mod draw2d;
+/// The frame tool (`makepad-motion`, and hosts' pixel tests), on full Scene3D.
+#[cfg(feature = "scene3d")]
+pub mod frame_tool;
 mod scene;
 pub mod paint;
 #[cfg(feature = "scene3d")]

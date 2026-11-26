@@ -311,6 +311,9 @@ struct Writer {
     life: Cell<Option<u64>>,
     warned_life: Cell<bool>,
     warned_lock: Cell<bool>,
+    // A failed rollback's kind, reported with the append's own failure.
+    rollback_failed: Cell<Option<io::ErrorKind>>,
+    warned_rollback: Cell<bool>,
     pending_bases: RefCell<VecDeque<Rollover>>,
     torn_local: Cell<Option<u64>>,
     progress: Arc<Progress>,
@@ -335,6 +338,12 @@ struct Rollover {
     through: u64,
     order: u64,
     snapshot: Option<replay::Snapshot>,
+}
+
+/// Undo a failed append. On Windows an append-only handle cannot change the
+/// file's length, so the rollback opens its own write handle by path.
+fn roll_back(path: &Path, at: u64) -> io::Result<()> {
+    OpenOptions::new().write(true).open(path)?.set_len(at)
 }
 
 /// Original byte range of a torn line, including one that lost only its newline.
@@ -432,7 +441,7 @@ impl Journal {
         let progress = Arc::new(Progress { orders: Mutex::default(), pending: 0.into(), write_error: false.into(), health: Mutex::new(Health::Ok), lock_waits: 0.into(), durable_end: u64::MAX.into() });
         (Self { counter: counter.clone(), progress: progress.clone(), sender: Arc::new(Sender { tx, backlog: backlog.clone(), count }) }, Writer { dir, rx, backlog, progress, settings: None, counter,
             block_bits: LIFE_BITS, life: Cell::new(None), warned_life: Cell::new(false), warned_lock: Cell::new(false),
-            pending_bases: RefCell::default(), torn_local: Cell::new(None) })
+            rollback_failed: Cell::new(None), warned_rollback: Cell::new(false), pending_bases: RefCell::default(), torn_local: Cell::new(None) })
     }
 
     fn reserve(&self) -> Reservation {
@@ -452,6 +461,11 @@ impl Journal {
 
 impl Writer {
     fn report_failure(&self, error: &io::Error, log: &mut impl FnMut(String)) {
+        if let Some(kind) = self.rollback_failed.take() {
+            if !self.warned_rollback.replace(true) {
+                log(format!("journal: {}: rollback failed: {kind:?}; the next append repairs the tail", self.dir.join(LOG).display()));
+            }
+        }
         let exhausted = error.get_ref().is_some_and(|cause| cause.is::<NoFreeLives>());
         let failure = if exhausted { Failure::NoFreeLives } else { Failure::Io(error.kind()) };
         let health = Health::Failing(failure);
@@ -745,13 +759,16 @@ impl Writer {
     }
 
     fn append_bytes(&self, bytes: &[u8]) -> io::Result<()> {
-        let mut file = OpenOptions::new().create(true).append(true).open(self.dir.join(LOG))?;
+        let path = self.dir.join(LOG);
+        let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
         let at = file.metadata()?.len();
         if self.progress.durable_end.load(Ordering::Relaxed) == u64::MAX {
             self.progress.durable_end.store(at, Ordering::Release);
         }
         if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_data()) {
-            file.set_len(at)?;
+            drop(file);
+            // The caller still holds the append lock. The append's own error wins.
+            if let Err(rollback) = roll_back(&path, at) { self.rollback_failed.set(Some(rollback.kind())); }
             return Err(e);
         }
         self.progress.durable_end.store(at + bytes.len() as u64, Ordering::Release);

@@ -191,7 +191,8 @@ script_mod! {
                         }
                     }
                     // Offscreen review passes for fab.render (1x1, invisible).
-                    review := mod.widgets.FabReviewRenderer{}
+                    // A lookup by `review` would find the shell's strip first.
+                    review_renderer := mod.widgets.FabReviewRenderer{}
                     // The headset's view, in a process that serves one (1x1, invisible).
                     xr := mod.widgets.FabXr{}
                 }
@@ -4772,7 +4773,7 @@ impl App {
 
     /// Run the review renderer: start a queued request, collect frames.
     fn pump_review(&mut self, cx: &mut Cx) {
-        let widget = self.ui.widget(cx, ids!(review));
+        let widget = self.ui.widget(cx, ids!(review_renderer));
         let Some(mut renderer) = widget.borrow_mut::<review::FabReviewRenderer>() else { return };
         if let Some(captured) = renderer.poll(cx) {
             match captured.result {

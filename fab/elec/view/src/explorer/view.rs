@@ -39,7 +39,8 @@ use super::tools::{annotate_pressed, apply_strip, bar_presses, check_pressed, co
 use crate::live::segs::{Prepared, TreeOwner};
 use crate::{ElecLive, ElecPanel, ViewAction};
 use crate::library::{library_drag_entry, EntryKey, LibraryAction};
-use crate::snapshot::next_tag;
+use crate::snapshot::{next_tag, Invocation};
+pub use fab_elec_explore::{edit::{Target, Toward}, plan::{plan, Gesture, Planned}};
 use fab_elec_bench::ValueIndex;
 // Hosts can supply sheet rows and inspect view actions without another dependency.
 pub use fab_elec_circuit::{CircuitOp, End};
@@ -48,8 +49,9 @@ pub use fab_elec_explore::rows::{RowIndex, SheetKey, SheetRows};
 use fab_elec_circuit::{Circuit, NetKind, SheetHints};
 use fab_elec_core::{BoardId, CompId, CompRef, NetId, NetRef};
 use fab_elec_design::{BenchOp, Design, DesignOp, Focus, FocusKind, FocusOrigin, ProbeOf, Unit};
-use fab_elec_explore::{edit::Target, legible::legible_labels, plan::{delete, delete_parts, label_net, mirror_part, plan, turn_part, Gesture, Planned}, sheet, KeepBase, Opts, SheetLayout};
+use fab_elec_explore::{legible::legible_labels, plan::{delete, delete_parts, label_net, mirror_part, turn_part}, sheet, KeepBase, Opts, SheetLayout};
 use fab_elec_explore::plan_drop::{Template, TemplateKind};
+pub use fab_elec_explore::plan_drop::plan_drop;
 use fab_elec_explore::plan_paste::{plan_paste, CopiedPart};
 use fab_elec_lang::{CatalogEntry, CatalogKind};
 use fab_elec_parts::PartKind;
@@ -302,7 +304,7 @@ impl WireMeasure {
 }
 
 /// A catalog entry as a drop plan takes it: a passive whose part is a capacitor decouples.
-fn template_of(entry: &CatalogEntry) -> Template {
+pub fn template_of(entry: &CatalogEntry) -> Template {
     let kind = match entry.kind {
         CatalogKind::Passive if entry.part.as_ref().is_some_and(|part| part.kind == PartKind::Capacitor) => TemplateKind::Capacitor,
         CatalogKind::Passive => TemplateKind::Passive,
@@ -315,12 +317,110 @@ fn template_of(entry: &CatalogEntry) -> Template {
     }
 }
 
+/// The semantic Delete and Q presses, including a multi-part selection.
+pub fn key_plan(unit: &Unit, shown: &Unit, gesture: Gesture, parts: &[CompId]) -> (Planned, Option<Invocation>) {
+    let planned = match gesture {
+        Gesture::Delete(_) if parts.len() > 1 => delete_parts(&unit.circuit, parts),
+        Gesture::Delete(target) => delete(&unit.circuit, target, parts.first().copied()),
+        _ => plan(&shown.circuit, &gesture),
+    };
+    let call = sheet_invocation(unit, &gesture, parts, &planned);
+    (planned, call)
+}
+
+/// The reference field's Enter press, including switching a stored reference back to automatic.
+pub fn reference_gesture(unit: &Unit, part: CompId, text: &str) -> Option<(Planned, Option<Invocation>)> {
+    let component = unit.circuit.comps.get(part.ix())?;
+    let field = card::reference_field(unit.id, component);
+    let planned = match field.submission(text) {
+        Some((label, op)) => Planned::Edit(fab_elec_design::Resolved {
+            ops: vec![DesignOp::Circuit { unit: unit.id, op }], place: vec![], label,
+        }),
+        None => Planned::Nothing { chip: "the reference did not change".into() },
+    };
+    let call = Invocation::part(unit, part).map(|part|
+        Invocation::new("elec.part.rename", &unit.name, [("part", part.into()), ("to", text.into())]));
+    Some((planned, call))
+}
+
+fn pin_name(unit: &Unit, target: Target) -> Option<String> {
+    let (Target::Pin { comp, pin, .. } | Target::WireEnd { comp, pin, .. }) = target else { return None };
+    let part = Invocation::part(unit, comp)?;
+    let name = &unit.circuit.comps.get(comp.ix())?.part.pins.get(pin.ix())?.name;
+    Some(format!("{part}.{name}"))
+}
+
+/// Inputs of the sheet gesture, before the planner consumes its selected parts and targets.
+pub fn sheet_invocation(unit: &Unit, gesture: &Gesture, selected: &[CompId], planned: &Planned) -> Option<Invocation> {
+    let pin = |p| pin_name(unit, p);
+    let (name, fields) = match gesture {
+        Gesture::Delete(target) if selected.len() > 1 || pin(*target).is_none() => {
+            let names = selected.iter().map(|&id| Invocation::part(unit, id)).collect::<Option<Vec<_>>>()?;
+            if names.is_empty() { return None }
+            ("elec.part.remove", vec![("parts", names.join(", "))])
+        }
+        Gesture::Delete(target) => ("elec.net.disconnect", vec![("pin", pin(*target)?)]),
+        Gesture::NoConnect(target @ (Target::Pin { comp, pin: ix, .. } | Target::WireEnd { comp, pin: ix, .. })) => {
+            let marked = unit.circuit.comps.get(comp.ix())?.nc.contains(ix);
+            ("elec.pin.nc", vec![("pin", pin(*target)?), ("nc", (!marked).to_string())])
+        }
+        Gesture::NameNet { target, to } => ("elec.net.rename", vec![("net", label_net(&unit.circuit, *target).ok()?.name.clone()), ("to", to.clone())]),
+        Gesture::Wire { from, to } => {
+            if matches!(from, Target::WireEnd { .. }) && matches!(planned, Planned::Edit(r) if matches!(r.ops.as_slice(), [DesignOp::Circuit { op: CircuitOp::Disconnect { .. }, .. }])) {
+                ("elec.net.disconnect", vec![("pin", pin(*from)?)])
+            } else {
+                let to = match to {
+                    Target::Wire { net, .. } | Target::Tag { net, .. } => unit.circuit.nets.get(net.ix())?.name.clone(),
+                    _ => pin(*to)?,
+                };
+                ("elec.net.connect", vec![("pin", pin(*from)?), ("to", to)])
+            }
+        }
+        Gesture::Global { target, name } | Gesture::NameEnd { from: target, name } => {
+            if matches!(planned, Planned::Edit(r) if matches!(r.ops.as_slice(), [DesignOp::Circuit { op: CircuitOp::Rename { .. }, .. }])) {
+                ("elec.net.rename", vec![("net", label_net(&unit.circuit, *target).ok()?.name.clone()), ("to", name.clone())])
+            } else { ("elec.net.connect", vec![("pin", pin(*target)?), ("to", name.clone())]) }
+        }
+        _ => return None,
+    };
+    Some(Invocation::new(name, &unit.name, fields))
+}
+
+/// A Library drop keeps its actual Library key, target and chosen pin idiom. The
+/// strand compares the whole edit, including insertion position and layout hints.
+pub fn library_invocation(unit: &Unit, key: &EntryKey, target: Target, planned: &Planned) -> Option<Invocation> {
+    let mut fields = vec![("part", key.name.clone()), ("lib", key.lib.clone())];
+    let Planned::Edit(edit) = planned else { return None };
+    match edit.ops.as_slice() {
+        [DesignOp::Circuit { op: CircuitOp::InsertSeries { .. }, .. }] => fields.push(("series", pin_name(unit, target)?)),
+        [DesignOp::Circuit { op: CircuitOp::AddPart { ends, hint: None, .. }, .. }] => {
+            let mut words = Vec::new();
+            for (at, end) in ends.iter().enumerate() {
+                let word = match end {
+                    End::Open => "-".into(),
+                    End::Net(net) => {
+                        let pinned = match target { Target::Pin { comp, pin, .. } | Target::WireEnd { comp, pin, .. } =>
+                            at == 0 && unit.circuit.net_of(comp, pin) == Some(*net), _ => false };
+                        if pinned { pin_name(unit, target)? } else { unit.circuit.nets.get(net.ix())?.name.clone() }
+                    }
+                    End::Pin(comp, pin) => pin_name(unit, Target::Pin { comp: *comp, pin: *pin, toward: fab_elec_explore::edit::Toward::Across })?,
+                    End::Shared(_) => return None,
+                };
+                words.push(word);
+            }
+            fields.push(("ends", words.join(", ")));
+        }
+        _ => return None,
+    }
+    Some(Invocation::new("elec.part.add", &unit.name, fields))
+}
+
 /// The current catalog's entry for `key`, carried as a part under its title.
 fn library_template(cx: &mut Cx, key: &EntryKey) -> Option<Carried> {
     if !cx.has_global::<ElecLive>() { return None; }
     let catalog = cx.get_global::<ElecLive>().snap.catalog.clone()?;
     let entry = catalog.entries.iter().find(|entry| entry.lib == key.lib && entry.name == key.name)?;
-    Some(Carried::Part(Arc::new(template_of(entry)), entry.title.clone()))
+    Some(Carried::Part(Arc::new(template_of(entry)), entry.title.clone(), key.clone()))
 }
 
 /// Whether the open Library would take more than two fifths of the sheet.
@@ -343,7 +443,7 @@ fn power_flag_entry(cx: &Cx) -> Option<&CatalogEntry> {
 /// (from the Power flyout) to tie pins to.
 #[derive(Clone)]
 enum Carried {
-    Part(Arc<Template>, String),
+    Part(Arc<Template>, String, EntryKey),
     Rail(NetId, sheet::TagKind, String),
 }
 
@@ -1548,11 +1648,18 @@ impl ExplorerView {
             return true;
         }
         let at = edit.at;
-        let planned = plan(&end.circuit, &Gesture::NameEnd { from: edit.target, name: text.into() });
+        let gesture = Gesture::NameEnd { from: edit.target, name: text.into() };
+        let planned = plan(&end.circuit, &gesture);
+        let call = submit.then(|| self.design.as_ref()?.unit(edit.board).and_then(|u| sheet_invocation(u, &gesture, &[], &planned))).flatten();
         if submit && !matches!(planned, Planned::Refused { .. }) {
             self.close_value_edit(cx);
-            if matches!(planned, Planned::Edit(_)) { self.send_sheet_plan(cx, planned, at); }
+            self.send_identified_plan(cx, planned, at, call);
             return true;
+        }
+        if submit {
+            if let (Some(call), Planned::Refused { chip, .. }) = (call, &planned) {
+                Invocation::send(cx, self.uid, call.attach(ViewAction::PlanRefused(chip.clone())));
+            }
         }
         let other = end.circuit.net(text.trim()).map(|net| net.id)
             .filter(|id| !edit.net.as_ref().is_some_and(|(start, _)| start == id));
@@ -1603,9 +1710,15 @@ impl ExplorerView {
         if self.wire_name_text(cx, text, true) { return; }
         let edit = match &self.name_edit {
             Some(NameEdit::Reference(edit)) => {
-                if let Some((label, op)) = edit.submission(text) {
-                    let op = DesignOp::Circuit { unit: edit.part.board, op };
-                    self.send_card_edit(cx, label, op);
+                if let Some(unit) = self.design.as_ref().and_then(|d| d.unit(edit.part.board)) {
+                    if self.name_edit.as_ref().is_some_and(|field| field.matches(&unit.circuit)) {
+                        match reference_gesture(unit, edit.part.comp, text) {
+                            Some((Planned::Edit(r), call)) => self.send_card_plan(cx, r.label, r.ops, call),
+                            Some((Planned::Nothing { chip }, Some(call))) =>
+                                Invocation::send(cx, self.uid, call.attach(ViewAction::PlanRefused(chip))),
+                            _ => {}
+                        }
+                    }
                 }
                 self.close_value_edit(cx);
                 return;
@@ -1615,6 +1728,10 @@ impl ExplorerView {
         };
         let at = edit.at;
         if text.trim().is_empty() {
+            if let Some((unit, (_, name))) = self.design.as_ref().and_then(|d| d.unit(edit.board)).zip(edit.net.as_ref()) {
+                let call = Invocation::new("elec.net.rename", &unit.name, [("net", name.clone()), ("to", text.into())]);
+                Invocation::send(cx, self.uid, call.attach(ViewAction::PlanRefused("enter a net name".into())));
+            }
             self.show_note(cx, "enter a net name".into(), at, true);
             return;
         }
@@ -1625,8 +1742,9 @@ impl ExplorerView {
         };
         if edit.net.is_none() { self.last_global = text.trim().to_string(); }
         let planned = plan(&unit.circuit, &gesture);
+        let call = sheet_invocation(unit, &gesture, &[], &planned);
         self.close_value_edit(cx);
-        self.send_sheet_plan(cx, planned, at);
+        self.send_identified_plan(cx, planned, at, call);
     }
 
     fn close_value_edit(&mut self, cx: &mut Cx) {
@@ -2163,7 +2281,11 @@ impl ExplorerView {
         };
         self.carry_last = Some(carried.clone());
         let mut gesture = match carried {
-            Carried::Part(template, title) => EditGesture::carry(frozen, template, &title, at),
+            Carried::Part(template, title, key) => {
+                let mut gesture = EditGesture::carry(frozen, template, &title, at);
+                gesture.library_key = Some(key);
+                gesture
+            }
             Carried::Rail(net, kind, name) => EditGesture::rail(frozen, net, kind, &name, at),
         };
         self.wire_measure = WireMeasure::default();
@@ -2219,7 +2341,7 @@ impl ExplorerView {
                     actions.iter().rev().find_map(|action| match action.downcast_ref::<StripAction>()? {
                         StripAction::Rail(name) => self.rail(name),
                         StripAction::PowerFlag => power_flag_entry(cx)
-                            .map(|entry| Carried::Part(Arc::new(template_of(entry)), "Power flag".into())),
+                            .map(|entry| Carried::Part(Arc::new(template_of(entry)), "Power flag".into(), EntryKey { name: entry.name.clone(), lib: entry.lib.clone() })),
                         StripAction::PowerMenu { .. } => None,
                     })
                 });
@@ -2296,10 +2418,21 @@ impl ExplorerView {
         cx.widget_action(self.uid, action);
     }
 
+    fn send_wire_landing(&mut self, cx: &mut Cx) {
+        let action = self.gesture.as_ref().and_then(|g| Some(g.invocation()?.attach(ViewAction::Land(g.tag()?))))
+            .unwrap_or(ViewAction::CommitPreview);
+        Invocation::send(cx, self.uid, action);
+    }
+
     /// Send one machine result and retain only useful refusal/no-op notes after it ends.
     fn wire_step(&mut self, cx: &mut Cx, step: Step) {
+        if let Some((call, why)) = step.refused_call {
+            Invocation::send(cx, self.uid, call.attach(ViewAction::PlanRefused(why)));
+        }
         if let Some(action) = step.action {
-            if action != ViewAction::CommitPreview || !self.keep_carry(cx) { self.wire_send(cx, action); }
+            if action == ViewAction::CommitPreview {
+                if !self.keep_carry(cx) { self.send_wire_landing(cx); }
+            } else { self.wire_send(cx, action); }
         }
         if matches!(step.phase, Phase::Idle | Phase::FlyBack) {
             let Some(mut gesture) = self.gesture.take() else { return };
@@ -2483,22 +2616,15 @@ impl ExplorerView {
         };
         if shown.id != unit.id { return; }
         let gesture = gesture(target);
-        if matches!(gesture, Gesture::Delete(_)) && self.selected.len() > 1 {
-            let parts: Vec<_> = self.selected.iter().map(|(node, _)| CompId(*node)).collect();
-            let planned = delete_parts(&unit.circuit, &parts);
-            self.send_sheet_plan(cx, planned, pointer.unwrap_or(self.pane.cam.center));
-            return;
-        }
         if let Target::Pin { comp, .. } | Target::WireEnd { comp, .. } = target {
             let Some(current) = unit.circuit.comps.get(comp.ix()) else { return };
             // The visible id must still name the same component in the latest design.
             if !shown.circuit.comps.get(comp.ix()).is_some_and(|shown| shown.path == current.path) { return; }
         }
-        let planned = match gesture {
-            Gesture::Delete(target) => delete(&unit.circuit, target, self.selected_node().map(CompId)),
-            gesture => plan(&shown.circuit, &gesture),
-        };
-        self.send_sheet_plan(cx, planned, pointer.unwrap_or(self.pane.cam.center));
+        let parts: Vec<_> = if self.selected.len() > 1 { self.selected.iter().map(|(node, _)| CompId(*node)).collect() }
+            else { self.selected_node().map(CompId).into_iter().collect() };
+        let (planned, call) = key_plan(unit, shown, gesture, &parts);
+        self.send_identified_plan(cx, planned, pointer.unwrap_or(self.pane.cam.center), call);
     }
 
     /// Copy the selection in pick order. Only a copy press parses its statements and reads
@@ -2610,6 +2736,10 @@ impl ExplorerView {
 
     /// Publish this edit once and remember its click or key position for a host refusal.
     fn send_sheet_plan(&mut self, cx: &mut Cx, planned: Planned, at: [f64; 2]) {
+        self.send_identified_plan(cx, planned, at, None);
+    }
+
+    fn send_identified_plan(&mut self, cx: &mut Cx, planned: Planned, at: [f64; 2], call: Option<Invocation>) {
         if self.note.is_some() {
             self.clear_note();
             self.draw_bg.redraw(cx);
@@ -2624,14 +2754,18 @@ impl ExplorerView {
                     .as_ref().map_or(0, |refusal| refusal.seq)).unwrap_or(0);
                 self.key_sent = Some((r.label.clone(), at, seen));
                 self.own_edit = Some(self.gen);
-                cx.widget_action(self.uid, ViewAction::Ops { ops: r.ops, place: r.place, label: r.label });
+                let action = ViewAction::Ops { ops: r.ops, place: r.place, label: r.label };
+                Invocation::send(cx, self.uid, match call { Some(call) => call.attach(action), None => action });
                 return;
             }
-            Planned::Nothing { chip } if !chip.is_empty() => (chip, false),
+            Planned::Nothing { chip } => (chip, false),
             Planned::Refused { chip, .. } => (chip, true),
-            _ => return,
         };
-        self.show_note(cx, chip, at, refused);
+        if let Some(call) = call {
+            let reason = if chip.is_empty() { "nothing changed".into() } else { chip.clone() };
+            Invocation::send(cx, self.uid, call.attach(ViewAction::PlanRefused(reason)));
+        }
+        if !chip.is_empty() { self.show_note(cx, chip, at, refused); }
     }
 
     /// Arm a tool (or go back to Select); the strip shows it at the next draw.

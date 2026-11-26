@@ -443,7 +443,30 @@ impl Electronics {
 
 }
 
+/// Cancelling a plate while a released edit is in flight closes its journal call too.
+struct GestureBinding(Electronics, Ticket, Arc<Call>);
+
+impl Drop for GestureBinding {
+    fn drop(&mut self) {
+        self.2.done("cancelled", "cancelled".into());
+        self.0.unbind(self.1);
+    }
+}
+
 impl fab_elec_host::JournalSink for Electronics {
+    fn gesture(&self, ticket: Ticket, name: &str, args: &[(String, String)]) -> Option<Box<dyn FnOnce(Result<u64, String>) + Send + Sync>> {
+        let call = Call::begin(&self.plate, By::Person, name, arguments(args));
+        self.bind(ticket, &call);
+        let guard = GestureBinding(self.clone(), ticket, call);
+        Some(Box::new(move |result| {
+            match result {
+                Ok(seq) => guard.2.done("ok", format!("{{seq: {seq}}}")),
+                Err(reason) => guard.2.done("refused", reason),
+            }
+            drop(guard);
+        }))
+    }
+
     fn receive(&self, event: JournalEvent<'_>) {
         let record = match event {
             JournalEvent::Effect { ticket, seq, by, label, changes: rows } => {

@@ -8,7 +8,7 @@ use crate::features::{VoiceFeatures, WordState};
 use crate::frame::*;
 use crate::model::*;
 use crate::value::Evaluated;
-use crate::Ease;
+use crate::{Ease, PlainDoc};
 
 /// Character layers (lane CH1).
 mod character;
@@ -17,12 +17,37 @@ use makepad_script::*;
 use std::sync::Arc;
 
 /// The value a property function gave.
-enum FnOut {
+pub(crate) enum FnOut {
     Nums(Vec<f64>),
     Color(Color),
 }
 
-impl MotionDoc {
+/// Operations that need the VM of a loaded Motion document.
+pub(crate) trait Calls {
+    fn call_fn(&self, index: usize, t: f64, i: usize, edit: f64) -> Result<FnOut, String>;
+    fn call_draw2d(&self, index: usize, local: f64, edit: f64) -> Result<(crate::draw2d::Draw2dFrame, Vec<String>), String>;
+    fn scene_source(&self, scene: &SceneSource) -> Result<SceneSource, String>;
+}
+
+struct NoCalls;
+
+const NEEDS_VM: &str = "a property function needs the document's VM; this document was read as data";
+
+impl Calls for NoCalls {
+    fn call_fn(&self, _: usize, _: f64, _: usize, _: f64) -> Result<FnOut, String> {
+        Err(NEEDS_VM.into())
+    }
+
+    fn call_draw2d(&self, _: usize, _: f64, _: f64) -> Result<(crate::draw2d::Draw2dFrame, Vec<String>), String> {
+        Err(NEEDS_VM.into())
+    }
+
+    fn scene_source(&self, _: &SceneSource) -> Result<SceneSource, String> {
+        Err(NEEDS_VM.into())
+    }
+}
+
+impl Calls for MotionDoc {
     /// Call property function `index` as `fn(local, i, edit)`: the layer's
     /// clock, the unit's index and the host's time.
     fn call_fn(&self, index: usize, t: f64, i: usize, edit: f64) -> Result<FnOut, String> {
@@ -43,6 +68,41 @@ impl MotionDoc {
         })
     }
 
+    /// A Draw2D layer's `draw` function at layer time `local`.
+    fn call_draw2d(&self, index: usize, local: f64, edit: f64) -> Result<(crate::draw2d::Draw2dFrame, Vec<String>), String> {
+        self.with_evaluated(|evaluated| {
+            let Some(&function) = self.run.fns.get(index) else {
+                return Err("the draw function is missing from the document's evaluation".into());
+            };
+            let (out, errors) = evaluated.with_vm(|vm| {
+                vm.capture_errors();
+                let (out, _) = vm.eval_bounded(&crate::value::DRAW_LIMITS, |vm| crate::draw2d::eval(vm, function, local, edit));
+                (out, vm.take_error_records())
+            });
+            let (picture, mut messages) = out;
+            for error in &errors {
+                messages.push(error.message().to_owned());
+            }
+            Ok((picture, messages))
+        })
+    }
+
+    fn scene_source(&self, scene: &SceneSource) -> Result<SceneSource, String> {
+        Ok(match scene {
+            SceneSource::Template { source, inputs } => {
+                // The frame's instance values, followed by the layer's overrides.
+                let held = self.vm.with(|e| e.host.host.inputs.clone());
+                let inputs = self.inputs.iter().map(|decl| decl.name.clone())
+                    .zip(held.iter().map(|(_, value)| value.clone())).chain(inputs.iter().cloned()).collect();
+                SceneSource::Template { source: source.clone(), inputs }
+            }
+            #[cfg(feature = "scene3d")]
+            SceneSource::Object(_) => scene.clone(),
+        })
+    }
+}
+
+impl MotionDoc {
     /// A post pass uniform given as `fn(t)` that returns a vector is a
     /// vector uniform: its width is read from one call at t = 0 (every
     /// frame calls it again; a failing call is reported by the frame).
@@ -65,25 +125,6 @@ impl MotionDoc {
                 d.width = width;
             }
         }
-    }
-
-    /// A Draw2D layer's `draw` function at layer time `local`.
-    fn call_draw2d(&self, index: usize, local: f64, edit: f64) -> Result<(crate::draw2d::Draw2dFrame, Vec<String>), String> {
-        self.with_evaluated(|evaluated| {
-            let Some(&function) = self.run.fns.get(index) else {
-                return Err("the draw function is missing from the document's evaluation".into());
-            };
-            let (out, errors) = evaluated.with_vm(|vm| {
-                vm.capture_errors();
-                let (out, _) = vm.eval_bounded(&crate::value::DRAW_LIMITS, |vm| crate::draw2d::eval(vm, function, local, edit));
-                (out, vm.take_error_records())
-            });
-            let (picture, mut messages) = out;
-            for error in &errors {
-                messages.push(error.message().to_owned());
-            }
-            Ok((picture, messages))
-        })
     }
 
     /// Run `f` with this document's VM.
@@ -137,35 +178,23 @@ impl MotionDoc {
         let _turn = self.vm.turn();
         let _lent = LentInputs::new(&self.vm, &mut inputs.slots);
         self.vm.with(|e| e.new_frame(t, live));
-        let mut ev = Evaluator { doc: self, errors: Vec::new(), edit: t + self.context.offset, instance: 0, root: 0, freezing: false, group_post: Vec::new() };
-        let mut items = Vec::new();
-        let mut data_layers: Vec<(String, Vec<Item>)> = Vec::new();
-        for (root, layer) in self.layers.iter().enumerate() {
-            ev.root = root;
-            let item = ev.layer(layer, t, 0.0, &Affine::IDENTITY, true);
-            match (&layer.data, &layer.name) {
-                (Some(_), Some(name)) => data_layers.push((name.clone(), item.into_iter().collect())),
-                (Some(_), None) => {}
-                _ => items.extend(item),
-            }
-        }
+        let mut ev = Evaluator::new(&self.plain, self, t);
+        let mut data_layers = Vec::new();
+        let items = ev.layers_at(t, Some(&mut data_layers));
         let camera = self.camera.as_ref().map(|camera| camera.iter().map(|(name, arg)| (name.clone(), ev.arg(arg, t))).collect());
         let post = (!self.post.is_empty()).then(|| ev.post_at(&self.post, t));
         let motion_blur = self.motion_blur.as_ref().map(|m| {
             let [shutter] = ev.sample(&m.shutter, t, 0);
             (shutter.clamp(0.0, 720.0), m.max, m.tol)
         });
-        let errors = ev.errors;
+        let mut frame = ev.into_frame(t, items);
+        frame.camera = camera;
+        frame.post = post;
+        frame.motion_blur = motion_blur;
+        frame.hdr = self.hdr;
+        frame.data_layers = data_layers;
         self.collect_garbage();
-        let group_post = std::mem::take(&mut ev.group_post);
-        MotionFrame { t, size: self.size, background: self.background, items, camera, fps: self.fps, hdr: self.hdr, post, group_post, motion_blur, data_layers, errors }
-    }
-
-    /// Frame times of the document at its own frame rate: `n / fps` for
-    /// every frame that starts before `duration`.
-    pub fn frame_times(&self) -> Vec<f64> {
-        let n = (self.duration * self.fps - 1e-9).ceil().max(1.0) as usize;
-        (0..n).map(|k| k as f64 / self.fps).collect()
+        frame
     }
 }
 
@@ -247,7 +276,8 @@ fn read_out(vm: &ScriptVm, value: ScriptValue) -> Result<FnOut, String> {
 }
 
 struct Evaluator<'a> {
-    doc: &'a MotionDoc,
+    doc: &'a PlainDoc,
+    calls: &'a dyn Calls,
     errors: Vec<Diagnostic>,
     /// The frame's time on the host's clock (`edit` in property functions).
     edit: f64,
@@ -262,7 +292,44 @@ struct Evaluator<'a> {
     group_post: Vec<(String, (std::sync::Arc<Vec<makepad_render_graph::PassDecl>>, Vec<makepad_render_graph::PassValues>))>,
 }
 
-impl Evaluator<'_> {
+pub(crate) fn eval_plain(doc: &PlainDoc, t: f64) -> MotionFrame {
+    let mut ev = Evaluator::new(doc, &NoCalls, t);
+    let items = ev.layers_at(t, None);
+    ev.into_frame(t, items)
+}
+
+impl<'a> Evaluator<'a> {
+    fn new(doc: &'a PlainDoc, calls: &'a dyn Calls, t: f64) -> Self {
+        Self { doc, calls, errors: Vec::new(), edit: t + doc.context.offset, instance: 0, root: 0, freezing: false, group_post: Vec::new() }
+    }
+
+    fn layers_at(&mut self, t: f64, mut data_layers: Option<&mut Vec<(String, Vec<Item>)>>) -> Vec<Item> {
+        let mut items = Vec::new();
+        for (root, layer) in self.doc.layers.iter().enumerate() {
+            self.root = root;
+            if layer.data.is_some() && data_layers.is_none() {
+                continue;
+            }
+            let item = self.layer(layer, t, 0.0, &Affine::IDENTITY, true);
+            if layer.data.is_some() {
+                if let (Some(data_layers), Some(name)) = (data_layers.as_mut(), &layer.name) {
+                    data_layers.push((name.clone(), item.into_iter().collect()));
+                }
+            } else {
+                items.extend(item);
+            }
+        }
+        items
+    }
+
+    fn into_frame(self, t: f64, items: Vec<Item>) -> MotionFrame {
+        MotionFrame {
+            t, items, size: self.doc.size, background: self.doc.background, fps: self.doc.fps,
+            camera: None, post: None, motion_blur: None, hdr: false, data_layers: Vec::new(),
+            group_post: self.group_post, errors: self.errors,
+        }
+    }
+
     /// Post passes and their uniform values at `t`.
     fn post_at(&mut self, post: &[crate::model::PostPassSpec], t: f64) -> (std::sync::Arc<Vec<makepad_render_graph::PassDecl>>, Vec<makepad_render_graph::PassValues>) {
         let decls = std::sync::Arc::new(post.iter().map(|p| p.decl.clone()).collect::<Vec<_>>());
@@ -300,7 +367,7 @@ impl Evaluator<'_> {
                 let kind = Some(blend.value_kind.unwrap_or(N));
                 blend.sample(x, y, |p| self.sample_kind(p, t, i, kind), |a, b, w| std::array::from_fn(|k| a[k] + (b[k] - a[k]) * w))
             }
-            Prop::Fn(f) => match self.doc.call_fn(f.index, t, i + self.instance, self.edit) {
+            Prop::Fn(f) => match self.calls.call_fn(f.index, t, i + self.instance, self.edit) {
                 Ok(FnOut::Nums(values)) => {
                     if kind.is_some_and(|kind| kind != values.len()) {
                         self.fn_error(f, format!("mismatched blend value kinds: returned {} components, expected {}", values.len(), kind.unwrap()));
@@ -752,18 +819,12 @@ impl Evaluator<'_> {
                 bpm: self.doc.bpm,
                 textures: textures.clone(),
                 videos: videos.clone(),
-                scene: match scene {
-                    // The document's, then the layer's own (a Text3D's look), which win.
-                    SceneSource::Template { source, inputs } => SceneSource::Template {
-                        source: source.clone(),
-                        inputs: {
-                            // The values the frame's instance holds (in the VM for the frame).
-                            let held = self.doc.vm.with(|e| e.host.host.inputs.clone());
-                            self.doc.inputs.iter().map(|decl| decl.name.clone()).zip(held.iter().map(|(_, value)| value.clone())).chain(inputs.iter().cloned()).collect()
-                        },
-                    },
-                    #[cfg(feature = "scene3d")]
-                    SceneSource::Object(_) => scene.clone(),
+                scene: match self.calls.scene_source(scene) {
+                    Ok(scene) => scene,
+                    Err(message) => {
+                        self.errors.push(Diagnostic::error(*loc, layer.path.clone(), message));
+                        return None;
+                    }
                 },
                 first_line: loc.line,
                 size: size.as_ref().map_or(self.doc.size, |s| self.sample(s, lt, 0)),
@@ -823,7 +884,7 @@ impl Evaluator<'_> {
             },
             LayerKind::Draw2d { draw, size } => {
                 let size = size.as_ref().map_or(self.doc.size, |p| self.sample(p, lt, 0));
-                match self.doc.call_draw2d(draw.index, lt, self.edit) {
+                match self.calls.call_draw2d(draw.index, lt, self.edit) {
                     Ok((picture, messages)) => {
                         for message in messages {
                             self.errors.push(Diagnostic::error(draw.loc, layer.path.clone(), message));

@@ -2,7 +2,7 @@
 //! `Motion{...}` Splash value. Every value here is a plain copy of the
 //! source's; the source stays the document's truth (EDITS.md §1).
 
-use crate::Ease;
+use crate::{Ease, PlainDoc};
 use crate::features::AudioFeatures;
 use crate::signals::{LiveSignals, SignalSource};
 use crate::timing::{Length, TimeExpr, Timing};
@@ -233,6 +233,44 @@ pub struct Track<const N: usize> {
     pub after: Extrap,
 }
 
+impl<const N: usize> Track<N> {
+    /// Sampling uses the first and last keys as endpoints. Segment lookup and
+    /// endpoint slopes require finite, strictly increasing times in seconds.
+    /// Interpolation uses finite values and handle offsets in every component.
+    /// A repeating track divides elapsed time by a finite, positive period.
+    /// Musical and spoken keys, implicit repeat periods, and SVG morphs use the legacy loader path,
+    /// where sampling handles empty keys and guards zero spans and repeat periods.
+    pub fn new(keys: Vec<Key<N>>, repeat: Option<Repeat>, before: Extrap, after: Extrap) -> Result<Self, String> {
+        if keys.is_empty() {
+            return Err("a track needs at least one key".into());
+        }
+        for (index, key) in keys.iter().enumerate() {
+            if !key.t.value.is_finite() {
+                return Err(format!("key {index}'s time must be finite"));
+            }
+            if index > 0 && key.t.value <= keys[index - 1].t.value {
+                return Err(format!("key times must increase: key {index} must follow the previous key"));
+            }
+            if key.v.iter().any(|v| !v.is_finite()) {
+                return Err(format!("key {index}'s value must be finite in every component"));
+            }
+            if let Some(handles) = key.bez {
+                for offset in [handles.r#in, handles.out].into_iter().flatten() {
+                    if offset.iter().any(|v| !v.is_finite()) {
+                        return Err(format!("key {index}'s handle offsets must be finite"));
+                    }
+                }
+            }
+        }
+        if let Some(repeat) = &repeat {
+            if !repeat.period.value.is_finite() || repeat.period.value <= 0.0 {
+                return Err("a repeat period must be finite and positive".into());
+            }
+        }
+        Ok(Self { keys, repeat, before, after })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Repeat {
     /// The loop's length; the track's own keys cover `[first key, first key + period)`.
@@ -255,8 +293,8 @@ pub struct FnProp {
 }
 
 /// One blend space for keyable values and named character poses. Values are
-/// row-major; a 1D blend has no y driver and one row at 0. Grid allocation
-/// and shape validation happen at load; sampling uses the property samplers.
+/// row-major; a 1D blend has no y driver and one row at 0.
+/// [`BlendForm::new`] checks the grid before it is sampled.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BlendForm<T> {
     pub x: Prop<1>,
@@ -271,6 +309,27 @@ pub struct BlendForm<T> {
 }
 
 impl<T> BlendForm<T> {
+    /// Segment lookup indexes the first stop of each axis and interpolates
+    /// between finite, strictly increasing stops. A 1D blend uses one row at
+    /// zero. Row-major lookup requires exactly one value per row and column pair.
+    pub fn new(x: Prop<1>, y: Option<Prop<1>>, cols: Vec<f64>, rows: Vec<f64>, values: Vec<T>, value_kind: Option<usize>, ease: Ease) -> Result<Self, String> {
+        for (name, axis) in [("cols", &cols), ("rows", &rows)] {
+            if axis.is_empty() {
+                return Err(format!("blend {name} needs at least one stop"));
+            }
+            if axis.iter().any(|v| !v.is_finite()) || axis.windows(2).any(|pair| pair[0] >= pair[1]) {
+                return Err(format!("blend {name} stops must be finite and strictly increasing"));
+            }
+        }
+        if y.is_none() && rows.as_slice() != [0.0] {
+            return Err("a 1D blend has one row at zero".into());
+        }
+        if rows.len().checked_mul(cols.len()) != Some(values.len()) {
+            return Err("a blend needs one value per grid cell".into());
+        }
+        Ok(Self { x, y, cols, rows, values, value_kind, ease })
+    }
+
     /// Sample at most four values and mix across x, then y. Clamping and
     /// exact stops avoid sampling unused values (including their functions).
     pub fn sample<V>(&self, x: f64, y: f64, mut value: impl FnMut(&T) -> V, mix: impl Fn(V, V, f64) -> V) -> V {
@@ -288,7 +347,7 @@ impl<T> BlendForm<T> {
 }
 
 /// Adjacent stops and linear weight. Axes are nonempty, finite and strictly
-/// increasing (checked at load). Exact stops and clamped ends select one
+/// increasing (checked by [`BlendForm::new`]). Exact stops and clamped ends select one
 /// value, including a singleton axis. NaN follows the first-stop rule used
 /// by key tracks; it never indexes outside the grid.
 fn blend_segment(stops: &[f64], x: f64) -> (usize, usize, f64) {
@@ -318,6 +377,14 @@ pub enum Prop<const N: usize> {
 }
 
 impl<const N: usize> Prop<N> {
+    /// Sampling returns a constant's components directly. Each must be finite.
+    pub fn finite(value: [f64; N]) -> Result<Self, String> {
+        if value.iter().any(|v| !v.is_finite()) {
+            return Err("a constant property must be finite in every component".into());
+        }
+        Ok(Self::Const(value))
+    }
+
     pub fn is_animated(&self) -> bool {
         match self {
             Prop::Const(_) => false,
@@ -1430,16 +1497,7 @@ pub struct MotionDoc {
     pub tags: Vec<String>,
     /// `camera: Camera{…}`: the comp camera of 2.5D effects (R2's kit).
     pub camera: Option<Vec<(String, EffectArg)>>,
-    /// Width and height in document units; a renderer draws it at any
-    /// scale (the output's size over this).
-    pub size: [f64; 2],
-    pub duration: f64,
-    /// The frame rate tools sample it at when nothing else says (60 by
-    /// default; within an edit it follows the edit's rate).
-    pub fps: f64,
-    /// Tempo of musical references when the context has no beat grid.
-    pub bpm: f64,
-    pub background: Option<Color>,
+    pub plain: PlainDoc,
     /// `color: @hdr`: the frame is linear half-float light (colours over 1
     /// glow), tone mapped once after `post`; the default is the 8-bit
     /// display frame.
@@ -1450,18 +1508,13 @@ pub struct MotionDoc {
     /// `motion_blur: MotionBlur{shutter samples tol}`: the whole frame
     /// sampled over its shutter.
     pub motion_blur: Option<MotionBlurSpec>,
-    pub inputs: Vec<InputDecl>,
-    /// The inputs' current values, in `inputs` order.
-    pub input_values: Vec<InputValue>,
     /// Per declared input: whether the document read it while it evaluated
     /// (it decides structure: a layer's text, a count), so a changed value
     /// needs [`MotionDoc::reevaluate`]. The others are read by property
     /// functions at frame time and take effect at the next
     /// [`MotionDoc::eval_with`].
     pub structural: Vec<bool>,
-    pub layers: Vec<Layer>,
     pub warnings: Vec<Diagnostic>,
-    pub context: Arc<MotionContext>,
     /// Whether any property is a function (the evaluation then runs the
     /// document's VM; see [`crate::eval`]).
     pub has_functions: bool,
@@ -1477,6 +1530,20 @@ pub struct MotionDoc {
     /// An editor's document: its place in the literal-site map (a sink
     /// `Cx::patch_literal` reaches), for as long as it lives.
     pub(crate) _literals: Option<Arc<crate::schema::DocLiterals>>,
+}
+
+impl std::ops::Deref for MotionDoc {
+    type Target = PlainDoc;
+
+    fn deref(&self) -> &PlainDoc {
+        &self.plain
+    }
+}
+
+impl std::ops::DerefMut for MotionDoc {
+    fn deref_mut(&mut self) -> &mut PlainDoc {
+        &mut self.plain
+    }
 }
 
 /// The identifier of the input named `name`, for a host that holds names (an
@@ -1529,7 +1596,7 @@ impl MotionDoc {
         InstanceInputs { slots: Arc::new((*self.own).clone()) }
     }
 
-    /// Write the input at `index` (from [`MotionDoc::input_index`]). No
+    /// Write the input at `index` (from [`PlainDoc::input_index`]). No
     /// allocation for a value that holds none. The value is coerced to the
     /// input's type as a host's params are; one that does not fit is an error.
     pub fn write_input(&self, inputs: &mut InstanceInputs, index: usize, value: InputValue) -> Result<InputWrite, String> {
@@ -1554,19 +1621,6 @@ impl MotionDoc {
         self.vm.with(|e| e.evaluations)
     }
 
-    /// The index of the declared input `id`: resolved once by a host, which
-    /// then writes by index.
-    pub fn input_index(&self, id: LiveId) -> Option<usize> {
-        self.inputs.iter().position(|input| input.id == id)
-    }
-
-    /// Whether the document declares `pointer_x` and/or `pointer_y`: a host
-    /// with a presenter's pointer ([`MotionDoc::eval_pointer`]) feeds only
-    /// these documents.
-    pub fn declares_pointer(&self) -> bool {
-        self.input_index(input_id("pointer_x")).is_some() || self.input_index(input_id("pointer_y")).is_some()
-    }
-
     /// The frame at `t` with the pointer over the picture as fractions 0..1
     /// (x left to right, y top to bottom), -1 on both while it is not over
     /// it, written to the declared `pointer_x` / `pointer_y`. A document
@@ -1585,51 +1639,6 @@ impl MotionDoc {
         self.eval_with_live(t, live, &mut inputs)
     }
 
-    /// The inputs' current values as the document's VM reads them (declaration order).
-    pub(crate) fn slots(&self) -> Vec<(LiveId, InputValue)> {
-        self.inputs.iter().map(|decl| decl.id).zip(self.input_values.iter().cloned()).collect()
-    }
-
-    pub fn input(&self, id: LiveId) -> Option<&InputValue> {
-        self.input_values.get(self.input_index(id)?)
-    }
-
-    /// Every layer, depth first (groups before their children, masks after
-    /// their group's children).
-    pub fn all_layers(&self) -> Vec<&Layer> {
-        fn walk<'a>(layers: &'a [Layer], out: &mut Vec<&'a Layer>) {
-            for layer in layers {
-                out.push(layer);
-                if let LayerKind::Bones(rig) = &layer.kind {
-                    walk(&rig.layers, out);
-                }
-                if let LayerKind::Group { layers, mask, .. } = &layer.kind {
-                    walk(layers, out);
-                    if let Some(mask) = mask {
-                        walk(std::slice::from_ref(mask), out);
-                    }
-                }
-                if let LayerKind::Repeat { layer, .. } = &layer.kind {
-                    walk(std::slice::from_ref(layer), out);
-                }
-                if let LayerKind::FlyThrough { layers, .. } = &layer.kind {
-                    walk(layers, out);
-                }
-                if let LayerKind::Anchored { layer, .. } = &layer.kind {
-                    walk(std::slice::from_ref(layer.as_ref()), out);
-                }
-                if let LayerKind::Scene3dDoc { layers, .. } = &layer.kind {
-                    for (_, layer) in layers {
-                        walk(std::slice::from_ref(layer), out);
-                    }
-                }
-            }
-        }
-        let mut out = Vec::new();
-        walk(&self.layers, &mut out);
-        out
-    }
-
     /// Whether every frame of the document is the same picture: no layer
     /// (at any depth) is animated or confined to a span, no data layer, and
     /// the document has no camera, post pass or motion blur. Judged from the
@@ -1643,40 +1652,5 @@ impl MotionDoc {
             && self.camera.is_none()
             && self.motion_blur.is_none()
             && self.all_layers().iter().all(|layer| !layer.animated && layer.span.is_none() && layer.data.is_none())
-    }
-
-    /// Every library revision the document uses (its manifest's
-    /// dependencies), each once, in source order.
-    pub fn dependencies(&self) -> Vec<AssetRef> {
-        let mut out: Vec<AssetRef> = Vec::new();
-        let mut push = |media: &Media| {
-            if let Media::Asset(asset) = media {
-                if !out.contains(asset) {
-                    out.push(asset.clone());
-                }
-            }
-        };
-        for layer in self.all_layers() {
-            match &layer.kind {
-                LayerKind::Svg { src, .. } | LayerKind::Image { src, .. } | LayerKind::Video { src, .. } | LayerKind::Scene3D { model: src, .. } | LayerKind::Vector { src, .. } => push(src),
-                LayerKind::Shader { program: ShaderProgram::Effect(asset), .. } => push(&Media::Asset(asset.clone())),
-                // A character drawn from a library SVG (lane CH1).
-                LayerKind::Character(ch) => {
-                    if let crate::character::Model::Asset(asset) = &ch.model {
-                        push(&Media::Asset(asset.clone()));
-                    }
-                }
-                LayerKind::Scene3dDoc { assets, textures, videos, .. } => {
-                    for asset in assets {
-                        push(&Media::Asset(asset.clone()));
-                    }
-                    for (_, media) in textures.iter().chain(videos) {
-                        push(media);
-                    }
-                }
-                _ => {}
-            }
-        }
-        out
     }
 }

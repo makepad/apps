@@ -441,6 +441,7 @@ mod tests {
         drop(jobs);
         assert!(current.is_cancelled(), "dropping the jobs stops the retained check");
         assert!(listen.is_cancelled(), "dropping the jobs also stops the independent listen");
+        super::super::tracker_desk::check_replaced_tracker_compile(&cx);
     }
 
     #[test]

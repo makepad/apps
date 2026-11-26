@@ -26,6 +26,7 @@ tweaker = ["dep:makepad-widgets-tweaker", "makepad-widgets/data", "makepad-widge
 localai = ["makepad-score-live/neural"]
 
 [dev-dependencies]
+makepad-score-live = { path = "../../../libs/score_live", features = ["test-compile-hook"] }
 makepad-test = { path = "../../../libs/makepad_test" }
 # The chat test's remote commands.
 makepad-remote = { path = "../../../libs/remote" }

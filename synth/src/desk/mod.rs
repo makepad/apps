@@ -1106,6 +1106,7 @@ impl Desk {
     /// Hand the source to the composer and the slot when it changed.
     pub fn send(&mut self) {
         if self.loads.submit(self.revision, &self.source, |job| job.cancel()) {
+            self.tracker.cancel_stale_played(self.revision);
             self.variant_live = None;
             self.variant_shaders = None;
             self.start_load();
@@ -1260,6 +1261,7 @@ impl Desk {
     pub fn handle_event(&mut self, cx: &mut Cx, ui: &WidgetRef, event: &Event) {
         if matches!(event, Event::Shutdown) {
             self.jobs.cancel_score_requests();
+            self.tracker.cancel_played();
             self.audition_job = None;
             self.cancel_generation();
             self.vary.cancel_requests();

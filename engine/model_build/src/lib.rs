@@ -54,8 +54,12 @@ pub trait BuildHost: Send + Sync + 'static {
     /// holds the world until it is in). Its compile then takes the pool's Visible class instead of
     /// Background.
     fn waited_on(&self, _request: &ScriptModelRequest) -> bool { false }
-    /// Bytes of built products kept in memory in front of the store.
+    /// Bytes of built products kept in memory in front of the store, and the working memory each
+    /// build may hold beside its document (its share).
     fn memory_budget(&self) -> usize;
+    /// Bytes of working memory a follow-up may hold when its share refused it and it runs alone:
+    /// the app's whole budget for generated models.
+    fn alone_budget(&self) -> usize { self.memory_budget() }
     /// The cache's store client root (single owner).
     fn client_root(&self) -> PathBuf;
     /// The folder of the same-machine build locks.
@@ -125,8 +129,14 @@ impl FollowUpPlan {
 }
 /// Finished follow-ups, for `poll` to hand over like any product.
 static FOLLOW_UPS: std::sync::Mutex<Vec<(ScriptModelRequest, Instant, Result<Product, String>)>> = std::sync::Mutex::new(Vec::new());
-/// Follow-ups building on a worker or finished and not yet handed over by `poll`.
+/// Follow-ups building on a worker, waiting to run alone, or finished and not yet handed over
+/// by `poll`.
 static FOLLOW_UPS_PENDING: AtomicUsize = AtomicUsize::new(0);
+/// Follow-ups building (from when their full detail goes out until they finish or wait), and the
+/// ones waiting to run alone: their share of working memory refused them (see `poll`).
+static FOLLOW_UP_LOAD: std::sync::Mutex<FollowUpLoad> = std::sync::Mutex::new(FollowUpLoad { building: 0, waiting: VecDeque::new() });
+struct FollowUpLoad { building: usize, waiting: VecDeque<(FollowUp, Derive)> }
+fn follow_up_load() -> std::sync::MutexGuard<'static, FollowUpLoad> { FOLLOW_UP_LOAD.lock().unwrap_or_else(|e| e.into_inner()) }
 /// The aliases of those follow-ups, one entry per follow-up.
 static FOLLOW_UP_ALIASES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
@@ -154,6 +164,8 @@ struct Builds {
     pool: Option<TaskPool>,
     waiting: VecDeque<ScriptModelRequest>,
     running: Vec<Running>,
+    /// A follow-up runs alone: new compiles wait until it is done.
+    alone: bool,
 }
 #[derive(Clone, Copy)]
 struct StartInstant(Instant);
@@ -472,21 +484,114 @@ fn build_detail(detail: &makepad_model::ProgramBuildDetail, script_textures: &[m
         ms(c.evaluation), ms(c.mesh_packing), ms(c.tangents), ms(c.png), ms(c.glb_assembly), ms(c.texture_work), ms(c.other))
 }
 
-/// Compile only new export inputs. Delivery reports failures per part while
-/// preserving all other levels; never discard the complete automatic plan.
-fn compile_follow_up(document: &makepad_model::Document, compiled: &mut makepad_model::CompileCache, lods: Vec<Operation>, cancelled: &dyn Fn() -> bool) -> Result<makepad_model::CompiledModel, String> {
-    if lods.is_empty() { return document.compile_with_cache(compiled, Some(cancelled)).map_err(|e| e.to_string()); }
-    let mut lodded = document.clone();
-    // Every part's LOD levels go in one transaction: a transaction has no operation count bound.
-    let head = lodded.head();
-    lodded.apply(makepad_model::Transaction { request_id: "auto-lod".into(), expected: head, operations: lods }, Some(cancelled)).map_err(|e| e.to_string())?;
-    lodded.compile_with_cache(compiled, Some(cancelled)).map_err(|e| e.to_string())
+/// A follow-up's last compile: its document at its last use (no undo history or checkpoint
+/// beside the state: the full detail has its own row) and the automatic levels it still applies.
+struct LastCompile { last: makepad_model::LastUse, lods: Vec<Operation>, limit: usize }
+impl LastCompile {
+    fn new(document: makepad_model::Document, lods: Vec<Operation>) -> Self {
+        let limit = document.limits().mesh.max_bytes;
+        Self { last: document.into_last_use(), lods, limit }
+    }
+    fn set_limit(&mut self, bytes: usize) { self.limit = bytes; self.last.set_memory_limit(bytes); }
+    /// Compile only new export inputs. Delivery reports failures per part while preserving all
+    /// other levels; never discard the complete automatic plan. Every part's levels go in one
+    /// transaction (it has no operation count bound), applied once: a refusal leaves the work as
+    /// it was, to compile again under a larger limit.
+    fn compile(&mut self, compiled: &mut makepad_model::CompileCache, cancelled: &dyn Fn() -> bool) -> Result<makepad_model::CompiledModel, makepad_model::Error> {
+        if !self.lods.is_empty() {
+            self.last.apply("auto-lod", self.lods.clone(), Some(cancelled))?;
+            self.lods.clear();
+        }
+        self.last.compile_with_cache(compiled, Some(cancelled))
+    }
+    /// A refusal a larger limit lets through, said for the log (what the refused step needed);
+    /// None for any other error. The model's other byte budgets (`Budget`, by name) count too:
+    /// the build checked its counts and dimensions, and the levels add none. An operation's own
+    /// storage is refused beside what the document holds (the rest of the limit).
+    fn refusal(&self, error: &makepad_model::Error) -> Option<String> {
+        use makepad_model::{Error, mesh::MeshError};
+        match error {
+            Error::WorkingBytes { .. } => Some(error.to_string()),
+            Error::Mesh(MeshError::Budget { resource: "bytes", requested, limit }) => Some(format!("mesh work: needs {:.1} MiB, limit {:.1} MiB",
+                mib(self.limit.saturating_sub(*limit as usize).saturating_add(*requested as usize)), mib(self.limit))),
+            Error::Budget(what) => Some(format!("{what}: over the limit of {:.1} MiB", mib(self.limit))),
+            _ => None,
+        }
+    }
+}
+
+/// A follow-up's last compile under its limit. Under its share (`alone` None) a refusal for
+/// working memory hands the work back with what it needed (`Ok(Err(why))`), to wait and run
+/// alone. Alone it holds the whole budget (`alone`), and when even that is short, any (logged).
+fn compile_last(alias: &str, work: &mut LastCompile, compiled: &mut makepad_model::CompileCache, alone: Option<usize>, cancelled: &dyn Fn() -> bool) -> Result<Result<makepad_model::CompiledModel, String>, String> {
+    if let Some(whole) = alone { work.set_limit(whole); }
+    match work.compile(compiled, cancelled) {
+        Ok(product) => Ok(Ok(product)),
+        Err(error) => match (work.refusal(&error), alone) {
+            (Some(why), None) => Ok(Err(why)),
+            (Some(why), Some(whole)) => {
+                // A slower build that finishes beats a refused one.
+                log!("script model '{alias}' follow-up runs uncapped, over the whole budget of {:.1} MiB ({why})", mib(whole));
+                work.set_limit(usize::MAX);
+                work.compile(compiled, cancelled).map(Ok).map_err(|e| e.to_string())
+            }
+            (None, _) => Err(error.to_string()),
+        },
+    }
+}
+fn mib(bytes: usize) -> f64 { bytes as f64 / 1048576.0 }
+
+/// A follow-up past its full-detail save and its impostor: the last compile, and what goes with
+/// its product.
+struct Derive {
+    work: LastCompile,
+    compiled: makepad_model::CompileCache,
+    warnings: Vec<String>,
+    bake: std::time::Duration,
+    lock: cache::BuildLock,
+    session: Option<StoreSession>,
+}
+/// A follow-up on a worker: its request, and what it hands over after its product (`hand_over`).
+struct FollowUp {
+    job: ScriptModelRequest,
+    flag: Arc<AtomicBool>,
+    publish: Option<PublishLater>,
+    named: Option<Arc<[u8]>>,
+    after: Option<Box<dyn FnOnce(Arc<[u8]>) + Send>>,
+}
+enum Stage { Begin(BuildLater), Derive(Derive) }
+
+/// Runs a follow-up to its product, or, when its share refused it, to the queue of follow-ups
+/// waiting to run alone (`poll` starts them).
+fn run_follow_up(mut f: FollowUp, stage: Stage, alone: Option<usize>) {
+    let started = Instant::now();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let derive = match stage { Stage::Begin(later) => begin_follow_up(&f.job, later, &f.flag)?, Stage::Derive(derive) => derive };
+        finish_follow_up(&f.job, derive, &f.flag, alone)
+    })).unwrap_or_else(|_| Err("model follow-up panicked".into()));
+    let result = match result {
+        Ok(Err((derive, why))) => {
+            log!("script model '{}' follow-up waits to run alone, over a build's share of {:.1} MiB ({why})", f.job.alias, mib(derive.work.limit));
+            let mut load = follow_up_load();
+            load.building -= 1;
+            load.waiting.push_back((f, derive));
+            drop(load);
+            makepad_platform::thread::SignalToUI::set_ui_signal();
+            return;
+        }
+        Ok(Ok((product, later_publish))) => { f.publish = Some(later_publish); f.named = Some(product.glb.clone()); Ok(product) }
+        Err(error) => Err(error),
+    };
+    FOLLOW_UPS.lock().unwrap_or_else(|e| e.into_inner()).push((f.job.clone(), started, result));
+    follow_up_load().building -= 1;
+    makepad_platform::thread::SignalToUI::set_ui_signal();
+    hand_over(&f.job, f.publish, f.named, f.after);
 }
 
 /// One worker follow-up for all distance representations, installed under
 /// the same revision. Unchanged mesh parts, tangents and encoded surface
 /// images come from the first compile; load-ready images hit the encode memo.
-fn finish_follow_up(request: &ScriptModelRequest, later: BuildLater, cancel: &AtomicBool) -> Result<(Product, PublishLater), String> {
+fn begin_follow_up(request: &ScriptModelRequest, later: BuildLater, cancel: &AtomicBool) -> Result<Derive, String> {
     use makepad_model::Transaction;
     let cancelled = || cancel.load(Ordering::Acquire) || makepad_platform::thread::checkpoint_when_due().is_err();
     let t0 = Instant::now();
@@ -539,12 +644,24 @@ fn finish_follow_up(request: &ScriptModelRequest, later: BuildLater, cancel: &At
         // includes the impostor quad in the bounds used for automatic LODs.
         if !lods.is_empty() { lods = auto_lod_ops(&document); }
     }
-    let t_bake = t0.elapsed();
+    let bake = t0.elapsed();
     step_done();
+    Ok(Derive { work: LastCompile::new(document, lods), compiled, warnings, bake, lock: later.lock, session: later.session })
+}
+
+/// The follow-up's last compile and its product, or the work back with what it needed when its
+/// share refused it (`Ok(Err(..))`, see `compile_last`).
+fn finish_follow_up(request: &ScriptModelRequest, mut derive: Derive, cancel: &AtomicBool, alone: Option<usize>) -> Result<Result<(Product, PublishLater), (Derive, String)>, String> {
+    let cancelled = || cancel.load(Ordering::Acquire) || makepad_platform::thread::checkpoint_when_due().is_err();
     if cancel.load(Ordering::Acquire) || makepad_platform::thread::checkpoint().is_err() {
         return Err("superseded by a newer revision".into());
     }
-    let product = compile_follow_up(&document, &mut compiled, lods, &cancelled)?;
+    let t0 = Instant::now();
+    let product = match compile_last(&request.alias, &mut derive.work, &mut derive.compiled, alone, &cancelled)? {
+        Ok(product) => product,
+        Err(why) => return Ok(Err((derive, why))),
+    };
+    let mut warnings = derive.warnings;
     warnings.extend(product.warnings);
     let glb = product.glb;
     let t_lods = t0.elapsed();
@@ -554,9 +671,9 @@ fn finish_follow_up(request: &ScriptModelRequest, later: BuildLater, cancel: &At
     cache::memory_put(&request.hash, glb.clone());
     let t_prepare = Instant::now();
     let prepared = host().prepare(request, &glb)?;
-    let timing = format!("distance representations after install: bake {} ms, lods {} ms, ktx2 {} ms, prepare {} ms", t_bake.as_millis(), (t_lods - t_bake).as_millis(), (t_prepare - t0 - t_lods).as_millis(), t_prepare.elapsed().as_millis());
-    let publish = PublishLater { lock: later.lock, session: later.session, glb: glb.clone(), replaces_detail: true };
-    Ok((Product { glb, prepared, cached: false, warnings, review: None, timing, settled: true, publish: None, follow_up: None }, publish))
+    let timing = format!("distance representations after install: bake {} ms, lods {} ms, ktx2 {} ms, prepare {} ms", derive.bake.as_millis(), t_lods.as_millis(), (t_prepare - t0 - t_lods).as_millis(), t_prepare.elapsed().as_millis());
+    let publish = PublishLater { lock: derive.lock, session: derive.session, glb: glb.clone(), replaces_detail: true };
+    Ok(Ok((Product { glb, prepared, cached: false, warnings, review: None, timing, settled: true, publish: None, follow_up: None }, publish)))
 }
 
 fn submit(pool: &TaskPool, request: ScriptModelRequest, cancel: Arc<AtomicBool>) -> Result<Running, ScriptModelRequest> {
@@ -583,13 +700,14 @@ fn submit(pool: &TaskPool, request: ScriptModelRequest, cancel: Arc<AtomicBool>)
         let mut result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build(&job, session, variant, &flag)))
             .unwrap_or_else(|_| Err("model build panicked".into()))
             .map(|mut output| { output.timing = format!("queued {} ms on {lane:?}, {}", queued.as_millis(), output.timing); output });
-        let mut publish = result.as_mut().ok().and_then(|output| output.publish.take());
+        let publish = result.as_mut().ok().and_then(|output| output.publish.take());
         let follow_up = result.as_mut().ok().and_then(|output| output.follow_up.take());
-        let mut named = result.as_ref().ok().map(|output| output.glb.clone());
+        let named = result.as_ref().ok().map(|output| output.glb.clone());
         // Counted before the product goes out: whoever installs it sees its follow-up coming.
         if follow_up.is_some() {
             FOLLOW_UP_ALIASES.lock().unwrap_or_else(|e| e.into_inner()).push(job.alias.clone());
             FOLLOW_UPS_PENDING.fetch_add(1, Ordering::AcqRel);
+            follow_up_load().building += 1;
         }
         let _ = sender.try_send(result);
         makepad_platform::thread::SignalToUI::set_ui_signal();
@@ -597,15 +715,7 @@ fn submit(pool: &TaskPool, request: ScriptModelRequest, cancel: Arc<AtomicBool>)
         // Full detail is out. Its distance representations are no one's wait: at Background,
         // on this worker when it is a Background one, else as their own Background job, which
         // frees this lane's worker for the next build.
-        let follow = move || {
-            let started = Instant::now();
-            let follow = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| finish_follow_up(&job, later, &flag)))
-                .unwrap_or_else(|_| Err("model follow-up panicked".into()));
-            let follow = follow.map(|(product, later_publish)| { publish = Some(later_publish); named = Some(product.glb.clone()); product });
-            FOLLOW_UPS.lock().unwrap_or_else(|e| e.into_inner()).push((job.clone(), started, follow));
-            makepad_platform::thread::SignalToUI::set_ui_signal();
-            hand_over(&job, publish, named, after);
-        };
+        let follow = move || run_follow_up(FollowUp { job, flag, publish, named, after }, Stage::Begin(later), None);
         if lane == Class::Background { follow() } else { at_background(&follow_pool, follow) }
     }).map_err(|_| request.clone())?.detach();
     Ok(Running { request, cancel, receiver, started: Instant::now(), cached })
@@ -699,6 +809,7 @@ pub fn poll() -> (bool, Vec<Finished>) {
             }
         }
         FOLLOW_UPS_PENDING.fetch_sub(follow_ups.len(), Ordering::AcqRel);
+        if b.alone && follow_up_load().building == 0 { b.alone = false; }
         b.running.retain_mut(|running| match running.receiver.try_recv() {
             Ok(result) => { finished.push((running.request.clone(), running.started, result)); false }
             Err(TryRecvError::Empty) => true,
@@ -771,7 +882,7 @@ pub fn poll() -> (bool, Vec<Finished>) {
         // look up a cached product; hold new compiles briefly instead of
         // repeating work the store already has.
         let store_pending = store.is_none() && b.started.elapsed() < std::time::Duration::from_secs(10);
-        while !store_pending && b.running.iter().filter(|r| !r.cached).count() < pool.worker_count().max(1) {
+        while !store_pending && !b.alone && b.running.iter().filter(|r| !r.cached).count() < pool.worker_count().max(1) {
             // Compile slots go to programs the store does not have (probed
             // misses, or anything when there is no store).
             let Some(position) = b.waiting.iter().position(|r| review_wanted || store.is_none() || match cache::probe_state(&r.hash) {
@@ -788,6 +899,23 @@ pub fn poll() -> (bool, Vec<Finished>) {
                     verbs::mark_script_model_failed(&request.alias, &request.hash, "model worker pool is closed");
                     changed = true;
                 }
+            }
+        }
+        // A follow-up its share refused runs alone, under the whole budget: once nothing compiles,
+        // waits to, or follows up. New compiles wait meanwhile (products the memory front holds
+        // only prepare, and go on). One that is no longer wanted ends as superseded.
+        if !b.alone && b.waiting.is_empty() && b.running.iter().all(|r| r.cached) {
+            let mut load = follow_up_load();
+            let next = if load.building == 0 { load.waiting.pop_front() } else { None };
+            if let Some((follow, derive)) = next {
+                load.building += 1;
+                drop(load);
+                b.alone = true;
+                let whole = host().alone_budget();
+                if verbs::script_model_wanted(&follow.job.alias).as_deref() == Some(follow.job.hash.as_str()) {
+                    log!("script model '{}' follow-up runs alone, under the whole budget of {:.1} MiB", follow.job.alias, mib(whole));
+                } else { follow.flag.store(true, Ordering::Release); }
+                at_background(&pool, move || run_follow_up(follow, Stage::Derive(derive), Some(whole)));
             }
         }
         verbs::set_script_models_running(b.running.iter().map(|r| r.request.alias.clone()).collect());
@@ -831,7 +959,7 @@ mod auto_lod_tests {
                 assert_eq!(levels[2].target_faces, 4);
             }
         }
-        let product = super::compile_follow_up(&doc, &mut CompileCache::default(), lods, &|| false).unwrap();
+        let product = super::LastCompile::new(doc.clone(), lods).compile(&mut CompileCache::default(), &|| false).unwrap();
         assert!(product.warnings.is_empty(), "a protected cube that cannot reduce keeps its mesh and the build succeeds quietly");
         assert_eq!(doc.scene().lods["authored"], authored, "the authored source remains unchanged");
         let mut plan = makepad_render::asset_lod::AssetLodPlan::parse(&product.glb, 1024 * 1024).unwrap().unwrap();
@@ -1093,7 +1221,7 @@ mod auto_lod_tests {
             }
         }
 
-        let product = super::compile_follow_up(&doc, &mut CompileCache::default(), lods, &|| false).unwrap();
+        let product = super::LastCompile::new(doc.clone(), lods).compile(&mut CompileCache::default(), &|| false).unwrap();
         assert!(product.warnings.is_empty(), "{:?}", product.warnings);
         let parsed = makepad_gltf::parse_glb_bytes(&product.glb).unwrap();
         let gltf = LoadedGltf { kind: GltfContainerKind::Glb, document: parsed.document,
@@ -1225,7 +1353,7 @@ mod auto_lod_tests {
         let mut reference = dense.document.clone();
         reference.apply(Transaction { request_id: "auto-lod".into(), expected: reference.head(), operations: plan.lods.clone() }, None).unwrap();
         let expected = reference.compile(None).unwrap().glb;
-        let glb = super::compile_follow_up(&dense.document, &mut cache, plan.lods, &|| false).unwrap().glb;
+        let glb = super::LastCompile::new(dense.document.clone(), plan.lods).compile(&mut cache, &|| false).unwrap().glb;
         let text = String::from_utf8_lossy(&glb);
         assert!(text.contains("MSFT_lod") && text.contains("MAKEPAD_lod_distances"));
         assert_eq!(glb, expected, "reuse must preserve the old single-step GLB bytes");
@@ -1242,10 +1370,39 @@ mod auto_lod_tests {
         let lods = super::auto_lod_ops(&combined);
         let mut expected = combined.clone();
         expected.apply(Transaction { request_id: "auto-lod".into(), expected: expected.head(), operations: lods.clone() }, None).unwrap();
-        let combined_glb = super::compile_follow_up(&combined, &mut cache, lods, &|| false).unwrap().glb;
+        let combined_glb = super::LastCompile::new(combined.clone(), lods).compile(&mut cache, &|| false).unwrap().glb;
         assert_eq!(combined_glb, expected.compile(None).unwrap().glb, "one combined follow-up keeps both impostor and LOD output bytes");
         let small = build(8, &mut CompileCache::default());
         assert!(super::FollowUpPlan::new(&small.document, None, false).is_some(), "small parts receive automatic levels");
+    }
+
+    /// A follow-up its share refuses hands back its work with what it needed, then runs alone:
+    /// under the whole budget, or past that uncapped. Either way it makes the product it makes
+    /// under no limit at all, byte for byte.
+    #[test]
+    fn a_follow_up_its_share_refuses_waits_then_runs_alone_to_the_same_bytes() {
+        use makepad_model::{CompileCache, ProgramOp};
+        let ops = [ProgramOp::Mesh(makepad_model::MeshPrimitive::Sphere { object: "ball".into(), radius: 1.0, segments: 16, rings: 8, smooth: true })];
+        let mut fetch = |_: &str| -> Result<Vec<u8>, String> { Err("no fetch".into()) };
+        let built = makepad_model::build_program_with_cache(&ops, makepad_model::Limits::default(), &mut fetch, None, &mut CompileCache::default()).map_err(|e| e.message).unwrap();
+        let plan = super::FollowUpPlan::new(&built.document, None, false).expect("the sphere gets automatic levels");
+        let expected = super::LastCompile::new(built.document.clone(), plan.lods.clone()).compile(&mut CompileCache::default(), &|| false).unwrap().glb;
+        let whole = built.document.limits().mesh.max_bytes;
+        for alone in [whole, 1] {
+            let mut work = super::LastCompile::new(built.document.clone(), plan.lods.clone());
+            work.set_limit(1);
+            let mut compiled = CompileCache::default();
+            let why = match super::compile_last("ball", &mut work, &mut compiled, None, &|| false) {
+                Ok(Err(why)) => why,
+                other => panic!("a share of one byte hands the follow-up back: {:?}", other.map(|r| r.map(|p| p.glb.len()))),
+            };
+            assert!(why.starts_with("document working bytes: needs ") && why.ends_with(" MiB, limit 0.0 MiB"), "the refusal says what the follow-up needed: {why}");
+            let glb = match super::compile_last("ball", &mut work, &mut compiled, Some(alone), &|| false) {
+                Ok(Ok(product)) => product.glb,
+                other => panic!("alone under {alone} bytes, the follow-up runs (uncapped past it): {:?}", other.map(|r| r.map(|p| p.glb.len()))),
+            };
+            assert!(glb == expected, "the follow-up that waited makes the product, byte for byte (alone under {alone} bytes)");
+        }
     }
 
     /// A wide, short model (a bush) gets a far stand-in whose quad carries the bounding
@@ -1277,7 +1434,7 @@ mod auto_lod_tests {
         let operations = super::impostor_ops(&bake, 100.0, super::next_material(&document), document.limits()).unwrap();
         document.apply(Transaction { request_id: "impostor".into(), expected: document.head(), operations }, None).unwrap();
         let lods = super::auto_lod_ops(&document);
-        let settled_glb = super::compile_follow_up(&document, &mut cache, lods, &|| false).unwrap().glb;
+        let settled_glb = super::LastCompile::new(document.clone(), lods).compile(&mut cache, &|| false).unwrap().glb;
         let settled = StaticModel::parse_glb(&settled_glb).unwrap();
         let bounds = |m: &StaticModel| [m.min.x, m.min.y, m.min.z, m.max.x, m.max.y, m.max.z];
         assert!((full.min.y + 0.5).abs() < 1e-5 && (full.max.y - 0.5).abs() < 1e-5, "the full-detail product is the body: {:?}", bounds(&full));
@@ -1328,9 +1485,9 @@ mod auto_lod_tests {
         // A plan: the follow-up right after the build (in-memory document, the
         // build's cache) and the resumed one (decoded source, empty cache).
         let plan = super::FollowUpPlan::new(&built.document, None, false).expect("the fixture gets automatic levels");
-        let fresh = super::compile_follow_up(&built.document, &mut cache, plan.lods, &|| false).unwrap().glb;
+        let fresh = super::LastCompile::new(built.document.clone(), plan.lods).compile(&mut cache, &|| false).unwrap().glb;
         let plan = super::FollowUpPlan::new(&restored, None, false).expect("the resumed build gets the same levels");
-        let resumed = super::compile_follow_up(&restored, &mut CompileCache::default(), plan.lods, &|| false).unwrap().glb;
+        let resumed = super::LastCompile::new(restored.clone(), plan.lods).compile(&mut CompileCache::default(), &|| false).unwrap().glb;
         assert!(String::from_utf8_lossy(&fresh).contains("MSFT_lod"), "the fixture gets automatic levels");
         assert!(fresh == resumed, "a resumed build makes the fresh build's product, byte for byte ({} vs {} B)", fresh.len(), resumed.len());
     }

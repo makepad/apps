@@ -24,7 +24,6 @@ pub const BUILTIN: &[(&str, &str, &str)] = &[
     ("accents", "1", include_str!("../modules/accents.splash")),
     ("camera2d", "1", include_str!("../modules/camera2d.splash")),
     ("color", "1", include_str!("../modules/color.splash")),
-    ("cel", "1", include_str!("../modules/cel.splash")),
     ("film", "1", include_str!("../modules/film.splash")),
     ("kinetic", "1", include_str!("../modules/kinetic.splash")),
     ("numbers", "1", include_str!("../modules/numbers.splash")),

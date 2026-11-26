@@ -23,7 +23,7 @@ pub fn rows(p: &PrintState, _now: f64) -> Vec<JobRow> {
     let shown = p.follow.shown().map(|j| j.meta.id.as_str());
     let mut order = Vec::new();
     fill_order(&p.follow, &mut order);
-    order.into_iter().map(|i| row(&p.follow.jobs[i], p.follow.job.as_ref(), shown)).collect()
+    order.into_iter().map(|i| row(&p.follow.jobs[i], p, shown)).collect()
 }
 
 fn fill_order(f: &follow::Follow, order: &mut Vec<usize>) {
@@ -49,16 +49,16 @@ fn fill_order(f: &follow::Follow, order: &mut Vec<usize>) {
     order.truncate(len);
 }
 
-fn row(job: &CommittedJob, printer: Option<&follow::PrinterJob>, shown: Option<&str>) -> JobRow {
+fn row(job: &CommittedJob, p: &PrintState, shown: Option<&str>) -> JobRow {
     let meta = &job.meta;
-    let state = if let Some(live) = printer.filter(|live| live.id.as_deref() == Some(meta.id.as_str())) {
+    let state = if let Some(live) = p.follow.job.as_ref().filter(|live| live.id.as_deref() == Some(meta.id.as_str())) {
         let mut state = format!("Layer {}", live.layer_text());
         if let Some(progress) = live.progress {
             let _ = write!(state, " · {progress:.0} %");
         }
         state
     } else {
-        job.state.label()
+        if p.unwatched_while_virtual(job) { "Not watched while Virtual".into() } else { job.state.label() }
     };
     let mut detail = String::new();
     if let Some(id) = &meta.printer {
@@ -71,9 +71,11 @@ fn row(job: &CommittedJob, printer: Option<&follow::PrinterJob>, shown: Option<&
             let name = if meta.virtual_printer && !meta.machine_preset.is_empty() && !meta.printer_model.is_empty() && !generated {
                 &meta.machine_preset
             } else { name };
-            let _ = write!(detail, "{name} (virtual) · ");
+            let mode = if meta.virtual_printer { " (virtual)" } else { "" };
+            let _ = write!(detail, "{name}{mode} · ");
         } else if let Some(name) = id.strip_prefix("printer:") {
-            let _ = write!(detail, "{name} · ");
+            let mode = if meta.virtual_printer { " (Virtual)" } else { "" };
+            let _ = write!(detail, "{name}{mode} · ");
         }
     }
     if job.state.ended() && job.state != JobState::EndedUnseen {
@@ -251,7 +253,7 @@ impl Widget for FabJobList {
                 let Some(&job_index) = self.order.get(index) else { continue };
                 let Some(state) = scope.data.get::<AppState>() else { continue };
                 let f = &state.print.follow;
-                let row = row(&f.jobs[job_index], f.job.as_ref(), shown.as_deref());
+                let row = row(&f.jobs[job_index], &state.print, shown.as_deref());
                 let item = list.item(cx, index, live_id!(Row));
                 if let Some(mut widget) = item.borrow_mut::<FabJobRow>() {
                     widget.sync(cx, &row);

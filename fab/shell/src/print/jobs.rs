@@ -341,6 +341,7 @@ impl JobState {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SavedState {
     pub state: JobState,
+    pub stopped_reason: Option<String>,
     /// Wall-clock seconds it was started and ended.
     pub started: Option<f64>,
     pub ended: Option<f64>,
@@ -353,6 +354,7 @@ impl SavedState {
         let mut out = format!("state={}\nreached={}\n", self.state.word(), self.reached);
         if let Some(t) = self.started { out.push_str(&format!("started={t}\n")); }
         if let Some(t) = self.ended { out.push_str(&format!("ended={t}\n")); }
+        if let Some(why) = &self.stopped_reason { out.push_str(&format!("stopped_reason={}\n", one_line(why))); }
         if let JobState::Failed(why) = &self.state { out.push_str(&format!("why={}\n", one_line(why))); }
         out
     }
@@ -369,7 +371,7 @@ impl SavedState {
             _ => return None,
         };
         let time = |key: &str| map.get(key).and_then(|v| v.parse().ok());
-        Some(SavedState { state, started: time("started"), ended: time("ended"), reached: time("reached").unwrap_or(0.0) })
+        Some(SavedState { stopped_reason: map.get("stopped_reason").map(|s| s.to_string()), state, started: time("started"), ended: time("ended"), reached: time("reached").unwrap_or(0.0) })
     }
 }
 
@@ -428,6 +430,7 @@ pub fn read_all(dir: &Path) -> Vec<(JobMeta, SavedState)> {
 /// A job Fab holds: what is on disk, and its preview while it is wanted.
 #[derive(Clone, Debug, Default)]
 pub struct CommittedJob {
+    pub stopped_reason: Option<String>,
     pub meta: Arc<JobMeta>,
     pub state: JobState,
     /// Its own preview: made from its package, or the slice its package was made from. Immutable,
@@ -458,6 +461,7 @@ impl CommittedJob {
             ended_at: saved.ended.map(here),
             reached: saved.reached,
             state: saved.state,
+            stopped_reason: saved.stopped_reason,
             restored: true,
             ..Default::default()
         }
@@ -468,6 +472,7 @@ impl CommittedJob {
         let there = |t: f64| wall - (now - t);
         SavedState {
             state: self.state.clone(),
+            stopped_reason: self.stopped_reason.clone(),
             started: (!matches!(self.state, JobState::Queued | JobState::Preparing)).then(|| there(self.sent_at)),
             ended: self.ended_at.map(there),
             reached: self.reached,
@@ -560,7 +565,7 @@ mod tests {
 
         report(&mut p, &a, "RUNNING", None);
         let before = p.follow.jobs[0].saved(10.0, 10.0);
-        follow::unlink_printer(&mut p, 10.0);
+        follow::unlink_printer(&mut p, None, 10.0);
         assert_eq!(p.follow.jobs[0].saved(10.0, 10.0), before, "switching away preserves A's saved state");
         p.follow.jobs.push(CommittedJob { meta: Arc::new(newer), state: JobState::Sent, link_send: 1, ..Default::default() });
         report(&mut p, &a, "FINISH", Some(JobStage::Finished));
@@ -569,7 +574,7 @@ mod tests {
         assert_eq!(p.follow.jobs[0].link_send, 0, "unlink clears the old send number");
         report(&mut p, &a, "FINISH", Some(JobStage::Finished));
         assert_eq!(p.follow.jobs[0].state, JobState::Sent, "a repeated terminal report still belongs to the new send");
-        follow::unlink_printer(&mut p, 10.0);
+        follow::unlink_printer(&mut p, None, 10.0);
 
         let absent = JobMeta { id: "absent".into(), name: "bracket".into(), ..old.clone() };
         p.follow.jobs.push(CommittedJob::restored(old, sent.clone(), 10.0, 10.0));
@@ -633,7 +638,7 @@ mod tests {
         assert_eq!(read_package(&dir, "a").unwrap(), b"the package");
         assert_eq!(std::fs::read_to_string(dir.join("a/plate/dir_plate.fab.splash")).unwrap(), "text");
         // Only the state changes, whole.
-        let ended = SavedState { state: JobState::Failed("no filament".into()), started: Some(100.5), ended: Some(200.25), reached: 55.5 };
+        let ended = SavedState { state: JobState::Failed("no filament".into()), started: Some(100.5), ended: Some(200.25), reached: 55.5, ..Default::default() };
         save_state(&dir, "a", &ended).unwrap();
         assert_eq!(read_all(&dir), vec![(m, ended)]);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -692,8 +697,8 @@ mod tests {
     #[test]
     fn a_restored_job_keeps_its_times_across_the_app_clock() {
         // Started 600 s before this run's clock reads 1000.
-        let job = CommittedJob::restored(meta("a", 5000.0), SavedState { state: JobState::Sent, started: Some(5000.0), ended: None, reached: 12.5 }, 1000.0, 5600.0);
+        let job = CommittedJob::restored(meta("a", 5000.0), SavedState { state: JobState::Sent, started: Some(5000.0), ended: None, reached: 12.5, ..Default::default() }, 1000.0, 5600.0);
         assert_eq!((job.sent_at, job.ended_at, job.reached, job.restored), (400.0, None, 12.5, true));
-        assert_eq!(job.saved(1000.0, 5600.0), SavedState { state: JobState::Sent, started: Some(5000.0), ended: None, reached: 12.5 });
+        assert_eq!(job.saved(1000.0, 5600.0), SavedState { state: JobState::Sent, started: Some(5000.0), ended: None, reached: 12.5, ..Default::default() });
     }
 }

@@ -1,16 +1,17 @@
 //! Desktop command entry. Evaluates the saved plate and its electronics synchronously.
-use crate::{elec_export, elec_host::{plate_project, CaseBridge, CaseUpdate}};
+use crate::elec_export;
 use fab_elec_circuit::{CheckKind, Violation};
-use fab_elec_core::{Diag, Sel, Severity};
-use fab_elec_host::{req_actions::{self, AppFacts}, Docs, Engine, Mailbox};
-use fab_elec_lang::UnitState;
+use fab_elec_core::{Sel, Severity};
+use fab_elec_host::{req_actions::{self, AppFacts}, Engine};
 use fab_elec_req::Status;
 use fab_elec_view::{board::findings::FindingCounts, DesignSnapshot};
-use fab_model::{eval::Evaluator, project};
+#[cfg(test)]
+use fab_model::project;
 use makepad_strict_json::{obj, s, Value};
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::sync::Arc;
 
 struct Commit {
@@ -35,93 +36,9 @@ fn fab_commit() -> Commit {
     Commit { source: if sha.is_some() { "checkout at run time" } else { "not run beside its checkout" }, sha }
 }
 
-fn document_error(docs: &Docs) -> Option<String> {
-    let view = docs.view();
-    let describe = |diag: &Diag| {
-        let site = diag.sel.iter().find_map(|sel| match sel {
-            Sel::Source { doc, start, .. } => {
-                let source = docs.sources().doc(*doc)?;
-                let (line, col) = docs.sources().line_col(*doc, *start)?;
-                Some(format!("{}:{line}:{col}: ", source.name))
-            }
-            _ => None,
-        }).unwrap_or_default();
-        format!("{site}{}", diag.message)
-    };
-    let mut failures = Vec::new();
-    let units = view.units.iter().map(|(_, name, state)| ("unit", name, state));
-    let benches = docs.bench_views().iter().map(|bench| ("bench", &bench.out.name, &bench.out.state));
-    for (kind, name, state) in units.chain(benches) {
-        if *state != UnitState::Built {
-            let why = state.diags().iter().map(&describe).collect::<Vec<_>>().join(", ");
-            failures.push(format!("{kind} {name} did not evaluate: {why}"));
-        }
-    }
-    failures.extend(view.notes.iter().filter(|d| d.severity == Severity::Error).map(describe));
-    (!failures.is_empty()).then(|| failures.join("; "))
-}
-
-/// The loader reads the plate once. Freeze its actual board inputs before any CAD script
-/// compiles, then publish the evaluated case using the window's own case bridge.
 fn evaluate(path: &Path) -> Result<(Engine, AppFacts), String> {
-    if !project::is_project(path) {
-        return Err("expected a .fab.splash project".into());
-    }
-    let (mut model, (mut engine, mut bridge, mut update)) = project::load_with_env(path, |texts, assets| {
-        let (design, docs, keys, library) = plate_project(texts, assets, crate::part_models::library().as_deref());
-        if let Some(why) = docs.as_ref().and_then(document_error) {
-            return Err(why);
-        }
-        let mut engine = Engine::new(design, Arc::default(),
-            Arc::default(), Arc::default(), "headless".into()).with_app_tools().with_mesh_keys(keys).with_library_keys(library);
-        if let Some(docs) = docs {
-            engine = engine.with_docs(docs);
-        }
-        let mut bridge = CaseBridge::default();
-        let update = bridge.cover(engine.design().clone()).ok_or("the case did not supply initial inputs")?;
-        let CaseUpdate::Set { env, .. } = &update else {
-            return Err("the case supplied no environment for the new plate".into());
-        };
-        Ok((env.clone(), (engine, bridge, update)))
-    })?;
-    let mut evaluator = Evaluator::new(crate::print::CheckSetup::fab_defaults().machine()?);
-    loop {
-        update = match update {
-            CaseUpdate::Set { generation, env } => {
-                let inputs = Arc::downgrade(&env.inputs);
-                model.set_env(env);
-                let (_, evaluated) = model.evaluate(&mut evaluator, None).map_err(|e| e.to_string())?;
-                if let Some(lost) = evaluated.lost.first() {
-                    return Err(format!("{}:{}: {}", lost.file, lost.line, lost.message));
-                }
-                bridge.reply(&inputs, Some(generation), Ok(Arc::new(evaluated)))
-                    .ok_or("the case did not accept its evaluated board inputs")?
-            }
-            CaseUpdate::Checked { run, commands, failed } => {
-                let generation = engine.design().generation;
-                let mail = Mailbox::default();
-                for cmd in commands { mail.push(cmd); }
-                settle(&mut engine, &mail)?;
-                if engine.design().generation == generation {
-                    return Ok((engine, AppFacts { case_run: Some(run), case_failed: failed, ..AppFacts::default() }));
-                }
-                bridge.cover(engine.design().clone()).ok_or("the case did not cover the settled design")?
-            }
-        };
-    }
-}
-
-fn settle(engine: &mut Engine, mail: &Mailbox) -> Result<(), String> {
-    loop {
-        let step = engine.step(mail.take(), &mut |_| {});
-        if let Some((label, why)) = step.rejected.first() {
-            return Err(format!("{label}: {why}"));
-        }
-        if step.fills.is_empty() && step.checks.is_empty() && step.evals.is_empty() { return Ok(()) }
-        for job in step.fills { mail.result(job.run()); }
-        for job in step.checks { mail.result(job.run()); }
-        for job in step.evals { mail.result(job.run()); }
-    }
+    let runner = crate::journal::replay::Runner::open(path, crate::part_models::library().as_deref())?;
+    Ok((runner.engine, runner.facts))
 }
 
 fn finding(snap: &DesignSnapshot, v: &Violation) -> Value {
@@ -290,7 +207,54 @@ impl Output<'_> {
     }
 }
 
+const REPLAY_HELP: &str = "--headless --replay <journal> --into <directory> [--to <order>] [--calls]\nThe plate's own output appears as it does when the plate runs in Fab. The report is replay-report.json in the destination directory.";
+
+fn replay_command(args: &[OsString], stdout: &mut dyn Write) -> io::Result<u8> {
+    use crate::journal::replay::{self, Counts, Mode, Request};
+    if args.iter().any(|arg| arg == "--help") { writeln!(stdout, "{REPLAY_HELP}")?; return Ok(0) }
+    let mut args = args.iter().peekable();
+    let path = |arg: &&OsString| !arg.is_empty() && !arg.to_string_lossy().starts_with("--");
+    let journal = args.next_if(path).map(PathBuf::from);
+    let mut into = None;
+    let mut upto = None;
+    let mut mode = Mode::State;
+    let mut valid = true;
+    while let Some(flag) = args.next() {
+        match flag.to_str() {
+            Some("--into") if into.is_none() => { into = args.next_if(path).map(PathBuf::from); valid &= into.is_some(); }
+            Some("--to") if upto.is_none() => {
+                upto = args.next_if(path).and_then(|v| v.to_str()?.parse::<u64>().ok());
+                valid &= upto.is_some();
+            }
+            Some("--calls") if mode == Mode::State => mode = Mode::Calls,
+            _ => valid = false,
+        }
+    }
+    let Some((journal, into)) = journal.zip(into).filter(|_| valid) else {
+        writeln!(stdout, "{REPLAY_HELP}")?;
+        return Ok(2)
+    };
+    let mut counts = Counts::default();
+    let report = match replay::replay(Request { journal: &journal, into: &into, upto, mode }, &mut |s| counts.add(s)) {
+        Ok(r) => r,
+        Err(e) => {
+            let reason = if e.to_string() == replay::RESERVED { replay::RESERVED.to_owned() }
+                else { format!("replay could not read the journal or write the destination ({})", e.kind()) };
+            writeln!(stdout, "{reason}")?;
+            return Ok(2)
+        }
+    };
+    writeln!(stdout, "{} steps", report.steps)?;
+    for (outcome, count) in counts.outcomes { writeln!(stdout, "{outcome} {count}")?; }
+    for (reason, count) in counts.reasons { writeln!(stdout, "not_replayable {count} {reason}")?; }
+    if let Some(s) = &report.stopped { writeln!(stdout, "stop {} {} {}", s.order, s.kind.name(), s.outcome.name())?; }
+    writeln!(stdout, "{}", replay::REPORT_FILE)?;
+    Ok(u8::from(report.stopped.is_some()))
+}
+
 fn run(args: Vec<OsString>, stdout: &mut dyn Write, stderr: &mut dyn Write) -> io::Result<u8> {
+    if args.first().is_some_and(|arg| arg == "--replay") { return replay_command(&args[1..], stdout) }
+    if args.as_slice() == [OsString::from("--help")] { writeln!(stdout, "{REPLAY_HELP}")?; return Ok(0) }
     let mut out = Output { json: args.iter().any(|a| a == "--json"), stdout, stderr };
     let project = args.first().filter(|p| !p.to_string_lossy().starts_with("--")).map(PathBuf::from);
     let mut code = 0;
@@ -694,4 +658,75 @@ mod tests {
         assert!(fab_elec_host::edit_actions::checks_current(&snap) && snap.awaiting.is_empty());
         assert_eq!(contents(&project_dir), cased);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn headless_journal_calls_keep_the_report_separate_and_stop_at_the_first_difference() {
+    use crate::journal::{calls_fixture, replay::REPORT_FILE};
+    use std::fs;
+    let root = crate::journal::test_dir();
+    let mut reference = None;
+    for (folder, print, corrupt, reserved) in [
+        ("plain", false, false, false), ("printing", true, false, false),
+        ("different", false, true, false), ("collision", false, false, true),
+    ] {
+        let journal = calls_fixture(&root.join(folder), print, corrupt, reserved);
+        let into = root.join(format!("copy-{folder}"));
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = run(vec!["--replay".into(), journal.clone().into(), "--into".into(), into.clone().into(), "--calls".into()],
+            &mut stdout, &mut stderr).unwrap();
+        let status = String::from_utf8(stdout).unwrap();
+        if reserved {
+            assert_ne!(code, 0);
+            assert!(status.contains(REPORT_FILE));
+            assert!(!into.exists());
+            continue
+        }
+        let bytes = fs::read(into.join(REPORT_FILE)).unwrap();
+        let json = makepad_strict_json::parse(&bytes).unwrap();
+        assert_eq!(code, u8::from(corrupt), "fixture {folder}: {:?}", json.get("stop"));
+        for text in [status.as_str(), std::str::from_utf8(&bytes).unwrap()] {
+            for marker in ["private-argument-marker", "private-reply-marker", "private-plate-output", "let block ="] {
+                assert!(!text.contains(marker));
+            }
+        }
+        assert_eq!(status.lines().last(), Some(REPORT_FILE));
+        assert!(stderr.is_empty());
+        let steps = json.get("steps").unwrap().as_arr().unwrap();
+        let outcome = |action| steps.iter().find(|s| s.get("action").and_then(Value::as_str) == Some(action))
+            .and_then(|s| s.get("outcome")?.as_str());
+        assert_eq!(outcome("fab.workspace_edit"), Some("not_replayable"));
+        assert_eq!(outcome("fab.unknown_fixture_action"), Some("not_replayable"));
+        assert_eq!(outcome("fab.inspect"), Some("matched"));
+        if corrupt {
+            let stop = json.get("stop").unwrap();
+            assert_eq!(stop.get("action").and_then(Value::as_str), Some("fab.script"));
+            assert_eq!(stop.get("outcome").and_then(Value::as_str), Some("mismatch"));
+            assert_eq!(outcome("fab.params"), None);
+            assert_eq!(fs::read_dir(&into).unwrap().count(), 1);
+        } else {
+            assert_eq!(outcome("fab.script"), Some("matched"));
+            assert_eq!(outcome("fab.params"), Some("matched"));
+            assert_eq!(fs::read(into.join("kept.txt")).unwrap(), b"after gesture");
+            assert!(fs::read_to_string(into.join("block.cad.splash")).unwrap().contains("private-plate-output") == print);
+            assert_eq!(json.get("manifest").and_then(Value::as_str), Some("piece.fab.splash"));
+            assert_eq!(json.get("counts").unwrap().get("not_replayable").and_then(Value::as_u64), Some(2));
+            if let Some(first) = &reference { assert_eq!(&bytes, first); } else { reference = Some(bytes); }
+            if folder == "plain" {
+                let mut records = fs::OpenOptions::new().append(true).open(journal.join("records.jsonl")).unwrap();
+                writeln!(records, "damaged").unwrap();
+                records.sync_data().unwrap();
+                let stopped = root.join("state-gap");
+                let code = run(vec!["--replay".into(), journal.into(), "--into".into(), stopped.clone().into()],
+                    &mut Vec::new(), &mut Vec::new()).unwrap();
+                assert_ne!(code, 0);
+                let report = makepad_strict_json::parse(&fs::read(stopped.join(REPORT_FILE)).unwrap()).unwrap();
+                assert_eq!(report.get("stop").and_then(|s| s.get("outcome")).and_then(Value::as_str), Some("gap"));
+                assert_eq!(fs::read_dir(stopped).unwrap().count(), 1);
+            }
+        }
+    }
+    fs::remove_dir_all(root).unwrap();
 }

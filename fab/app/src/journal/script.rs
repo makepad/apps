@@ -1,7 +1,8 @@
 //! Worker-side inspection of a selection. The file boundary fixes which calls, outcomes,
 //! actor joins and effects existed when a continued copy began.
 use super::*;
-use crate::journal::replay::apply;
+use crate::journal::replay::{apply, Positions};
+use std::borrow::Cow;
 use fab::ui::journal_panel::{DiffRowKind, DiffRowSpec, JournalDiff, JournalDiffUpdate};
 use makepad_git::diff::{diff_lines_bounded, DiffOp};
 use std::collections::BTreeSet;
@@ -15,6 +16,7 @@ struct Selection<'a> {
     file: BufReader<File>,
     dir: PathBuf,
     end: u64,
+    positions: Option<Arc<Positions>>,
     current: &'a dyn Fn() -> bool,
 }
 
@@ -24,7 +26,7 @@ impl Browse<'_> {
         Ok(Selection {
             index: self.store.folders.get(&self.target.folder).ok_or_else(invalid)?,
             file: BufReader::new(log_file(self.root, &self.target.folder)?.ok_or(io::ErrorKind::NotFound)?),
-            dir: self.root.join(&*self.target.folder).join("journal"), end, current: self.current,
+            dir: self.root.join(&*self.target.folder).join("journal"), end, positions: None, current: self.current,
         })
     }
 
@@ -154,8 +156,8 @@ pub(super) struct CachedRevision {
 }
 
 struct Revision {
-    before: Option<Vec<u8>>,
-    after: Option<Vec<u8>>,
+    before: Option<Arc<[u8]>>,
+    after: Option<Arc<[u8]>>,
 }
 
 fn text(bytes: &[u8]) -> Option<&str> {
@@ -209,89 +211,68 @@ impl Selection<'_> {
         self.index.record(&mut self.file, pos)
     }
 
-    /// Rebuild can locate an undecodable line only by its physical offset. As in
-    /// rebuild, a hole in creation order makes a later damaged line ambiguous,
-    /// unless its entire disk prefix predates a recovered tear.
-    fn check_damage(&mut self, checkpoint: Position, checkpoint_at: u64, pos: Position) -> io::Result<()> {
-        if self.index.entries.range(Position::Diagnostic(0)..).next().is_none() { return Ok(()) }
-        let mut recovered = None;
-        for (&p, entry) in self.index.entries.range(..checkpoint) {
-            if entry.kind == Kind::Lost && entry.offset < self.end && torn_at(&self.row(p)?, entry.offset).is_some() {
-                recovered = Some(recovered.map_or(entry.offset, |old: u64| old.max(entry.offset)));
-            }
-        }
-        let Position::Order(mut expected) = checkpoint else { return Err(invalid()) };
-        let mut through = checkpoint_at;
-        let mut hole = false;
-        for (&p, entry) in self.index.entries.range(checkpoint..=pos) {
+    // Reuse the reader's durable index. Only loss markers need their payload to
+    // locate a gap. Call arguments and replies are never read to prepare a diff.
+    fn positions(&mut self) -> io::Result<Arc<Positions>> {
+        if let Some(positions) = &self.positions { return Ok(positions.clone()) }
+        let mut positions = Positions::default();
+        for (&pos, entry) in &self.index.entries {
+            if !(self.current)() { return Err(io::ErrorKind::Interrupted.into()) }
             if entry.offset >= self.end { continue }
-            let Position::Order(n) = p else { return Err(invalid()) };
-            hole |= n != expected;
-            expected = n.saturating_add(1);
-            through = through.max(entry.offset);
-        }
-        let gap = self.index.entries.range(Position::Diagnostic(0)..).any(|(_, e)| {
-            e.offset < self.end && recovered.is_none_or(|at| e.offset > at)
-                && (hole || (checkpoint_at < e.offset && e.offset <= through))
-        });
-        if gap { Err(invalid()) } else { Ok(()) }
-    }
-
-    /// Reconstruct just this file from the applicable checkpoint. A second change to the
-    /// same file in one effect addresses the revision left by the first one.
-    fn revision(&mut self, pos: Position, name: &str) -> io::Result<Arc<Revision>> {
-        use std::ops::Bound::{Excluded, Included};
-        let (&checkpoint, cp) = self.index.entries.range(..=pos).rev().find(|(_, e)| e.kind == Kind::Checkpoint && e.offset < self.end).ok_or_else(invalid)?;
-        let Position::Order(start) = checkpoint else { return Err(invalid()) };
-        self.check_damage(checkpoint, cp.offset, pos)?;
-        // A continued copy sees its original durable end. It must neither use nor
-        // populate today's cache after a late record has been added to the index.
-        let latest = self.end == self.index.scanned - self.index.partial.len() as u64;
-        let previous = if latest {
-            self.index.revisions.borrow().get(name)
-                .filter(|c| c.checkpoint == checkpoint && c.position <= pos)
-                .map(|c| (c.position, c.bytes.clone()))
-        } else { None };
-        let mut files = BTreeMap::new();
-        let resume = if let Some((previous, revision)) = previous {
-            if previous == pos { return Ok(revision) }
-            if let Some(bytes) = &revision.after { files.insert(name.to_owned(), bytes.clone()); }
-            previous
-        } else {
-            let row = self.row(checkpoint)?;
-            for file in array(&row, "files")? {
-                if string(file, "name")? != name { continue }
-                let change = obj(vec![("name", s(name)), ("before", Value::Null), ("after", field(file, "hash")?.clone()), ("blob", Value::Bool(true))]);
-                apply(&self.dir, &mut files, &change)?;
-            }
-            checkpoint
-        };
-        let mut result = Revision { before: None, after: None };
-        let mut applied = false;
-        for (&p, e) in self.index.entries.range((Excluded(resume), Included(pos))) {
-            if e.offset >= self.end { continue }
-            match e.kind {
-                Kind::Checkpoint | Kind::Call | Kind::Done => continue,
-                Kind::Effect | Kind::History | Kind::Reload => (),
-                _ => return Err(invalid()),
-            }
-            let row = self.row(p)?;
-            if row.get("checkpoint").and_then(Value::as_u64).is_some_and(|cp| cp != start) { continue }
-            if p == pos { result.before = files.get(name).cloned(); }
-            for change in array(&row, "changes")? {
-                if string(change, "name")? == name {
-                    apply(&self.dir, &mut files, change)?;
-                    applied |= p == pos;
+            match pos {
+                Position::Diagnostic(at) => positions.damaged(at),
+                Position::Order(order) => {
+                    let lost = (entry.kind == Kind::Lost).then(|| self.row(pos)).transpose()?;
+                    positions.record(order, entry.offset, entry.kind, lost.as_ref());
                 }
             }
         }
-        if !applied { return Err(invalid()) }
-        result.after = files.remove(name);
-        let result = Arc::new(result);
-        if latest {
-            self.index.revisions.borrow_mut().insert(name.to_owned(), CachedRevision { checkpoint, position: pos, bytes: result.clone() });
+        let positions = Arc::new(positions);
+        self.positions = Some(positions.clone());
+        Ok(positions)
+    }
+
+    fn revision(&mut self, pos: Position, name: &str) -> io::Result<Arc<Revision>> {
+        let Position::Order(order) = pos else { return Err(invalid()) };
+        // A continued copy sees its original durable end. A late append can
+        // change today's revision without changing the one that copy asked for.
+        let latest = self.end == self.index.scanned - self.index.partial.len() as u64;
+        let cached = latest.then(|| self.index.revisions.borrow().get(name)
+            .map(|c| (c.checkpoint, c.position, c.bytes.clone()))).flatten();
+        if let Some((_, previous, revision)) = &cached {
+            if *previous == pos { return Ok(revision.clone()) }
         }
-        Ok(result)
+        let positions = self.positions()?;
+        let walk = positions.through(Some(order));
+        let checkpoint = Position::Order(walk.start);
+        let mut files = BTreeMap::new();
+        let mut last = None;
+        let mut resume = None;
+        if let Some((cp, Position::Order(previous), revision)) = cached {
+            if cp == checkpoint && previous < order {
+                last = revision.after.clone();
+                if let Some(bytes) = &last { files.insert(name.to_owned(), bytes.clone()); }
+                resume = Some(previous);
+            }
+        }
+        let dir = self.dir.clone();
+        let mut result = None;
+        let stopped = walk.visit(&dir, Some(name), resume, &mut files,
+            |n| self.row(Position::Order(n)).map(Cow::Owned),
+            |step, row, files| {
+                let after = files.get(name).cloned();
+                if step.order == order && changed_names(row)?.contains(name) {
+                    result = Some(Arc::new(Revision { before: last.take(), after: after.clone() }));
+                }
+                last = after;
+                Ok(None)
+            })?;
+        if stopped.is_some() { return Err(invalid()) }
+        let revision = result.ok_or_else(invalid)?;
+        if latest {
+            self.index.revisions.borrow_mut().insert(name.to_owned(), CachedRevision { checkpoint, position: pos, bytes: revision.clone() });
+        }
+        Ok(revision)
     }
 
     fn copy_record(&mut self, pos: Position, calls: &mut HashMap<u64, bool>, lines: &mut BTreeMap<Position, Vec<String>>, out: &mut Vec<String>) -> io::Result<()> {
@@ -323,7 +304,7 @@ impl Selection<'_> {
                     let name = string(change, "name")?;
                     if seen.insert(name) {
                         match self.revision(pos, name) {
-                            Ok(rev) => { if let Some(bytes) = &rev.before { files.insert(name.to_owned(), bytes.clone()); } }
+                            Ok(rev) => { if let Some(bytes) = &rev.before { files.insert(name.to_owned(), bytes.to_vec()); } }
                             Err(e) => {
                                 if e.kind() == io::ErrorKind::Interrupted { return Err(e) }
                                 out.push(format!("# {} for {}", problem(&e), s(name).to_json()));

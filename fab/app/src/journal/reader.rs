@@ -19,6 +19,15 @@ use std::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind { Call, Done, Effect, History, Reload, Checkpoint, Lost, Other, Diagnostic }
 
+impl Kind {
+    pub(super) fn from_name(name: &str) -> Self {
+        match name {
+            "call" => Kind::Call, "done" => Kind::Done, "effect" => Kind::Effect, "history" => Kind::History,
+            "reload" => Kind::Reload, "checkpoint" => Kind::Checkpoint, "lost" => Kind::Lost, _ => Kind::Other,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Actor { Person, Ai, Agent, Disk }
 
@@ -189,10 +198,7 @@ impl Index {
         let (Some(order), Some(kind)) = (uint("order"), string("kind")) else { return false };
         let pos = Position::Order(order);
         if self.entries.contains_key(&pos) { return false }
-        let kind = match kind {
-            "call" => Kind::Call, "done" => Kind::Done, "effect" => Kind::Effect, "history" => Kind::History,
-            "reload" => Kind::Reload, "checkpoint" => Kind::Checkpoint, "lost" => Kind::Lost, _ => Kind::Other,
-        };
+        let kind = Kind::from_name(kind);
         let id = match kind {
             Kind::Call | Kind::Done => {
                 let Some(id) = uint("id").and_then(NonZeroU64::new) else { return false };
@@ -229,7 +235,7 @@ impl Index {
         };
         // A late append can change a revision that the reader has already verified.
         let watching = !self.revisions.get_mut().is_empty() || Arc::strong_count(&self.verified_prefix) > 1;
-        if watching && (kind == Kind::Checkpoint || self.entries.range(pos..Position::Diagnostic(0)).next().is_some()) {
+        if watching && (matches!(kind, Kind::Checkpoint | Kind::Lost) || self.entries.range(pos..Position::Diagnostic(0)).next().is_some()) {
             self.invalidate_revisions();
         }
         self.entries.insert(pos, Entry { offset, kind, own_actor, call: id });

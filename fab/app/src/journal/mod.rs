@@ -458,4 +458,4 @@ impl Writer {
 mod tests;
 
 #[cfg(test)]
-pub(crate) use tests::temp as test_dir;
+pub(crate) use tests::{calls_fixture, temp as test_dir};

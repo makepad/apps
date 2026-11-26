@@ -59,6 +59,10 @@ fn assert_copy(dir: &Path, order: u64, dest: &Path, manifest: &str) {
 }
 
 fn assert_gap(dir: &Path, order: u64, dest: &Path, at: u64) {
+    let mut steps = Vec::new();
+    let report = crate::journal::replay::state(dir, Some(order), dest, &mut |step| steps.push(step.clone())).unwrap();
+    assert!(matches!(steps.last(), Some(step) if matches!(step.outcome, crate::journal::replay::Outcome::Gap { .. })));
+    assert_eq!(report.stopped.as_ref(), steps.last());
     let error = crate::journal::rebuild(dir, Some(order), dest).unwrap_err();
     assert_eq!(error.to_string(), format!("the journal has damage at byte {at} between the checkpoint and the requested record"));
     assert!(!dest.exists(), "a gap must be reported before creating the destination");
@@ -377,7 +381,7 @@ fn forced_quit_recovers_outstanding_orders_once_and_marks_the_rebuild_gap() {
             w.settings = Some(root.clone());
             (j, w)
         };
-        let checkpoint = || Record::Checkpoint(Arc::default());
+        let checkpoint = || Record::Checkpoint { manifest: None, files: Arc::default() };
         let (j, w) = channel();
         j.send(checkpoint());
         drain(&w);

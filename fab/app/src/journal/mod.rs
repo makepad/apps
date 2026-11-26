@@ -20,6 +20,7 @@ pub use live::writer_progress;
 pub(crate) use live::text_args;
 mod mechanical;
 pub(crate) use mechanical::{ModelJournal, PersonReply};
+pub mod replay;
 mod rebuild;
 pub use rebuild::rebuild;
 pub mod reader;
@@ -35,7 +36,7 @@ fn number(n: u64) -> Value { Value::Int(i64::try_from(n).expect("journal order f
 fn time_ms() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64 }
 
 pub(crate) enum Record {
-    Checkpoint(Arc<Files>),
+    Checkpoint { manifest: Option<String>, files: Arc<Files> },
     Call { reference: String, time: u64, actor: Value, action: String, args: Value },
     Done { call: u64, outcome: &'static str, reply: String, seqs: Vec<u64>, elsewhere: BTreeMap<String, Vec<u64>> },
     Effect { call: Option<u64>, foreign: Option<(String, String)>, seq: u64, actor: Value, label: String, action: Option<Value>, changes: Vec<Change> },
@@ -82,14 +83,16 @@ impl Ordered {
             Ok(Value::Arr(items.iter().map(|item| item.json(dir)).collect::<io::Result<_>>()?))
         };
         let (kind, mut fields) = match &self.record {
-            Record::Checkpoint(files) => {
+            Record::Checkpoint { manifest, files } => {
                 let mut names = Vec::with_capacity(files.len());
                 for (name, bytes) in files.iter() {
                     let hash = sha256_hex(bytes);
                     put_blob(dir, &hash, bytes)?;
                     names.push(obj(vec![("name", s(name)), ("hash", s(hash))]));
                 }
-                ("checkpoint", vec![("files", Value::Arr(names))])
+                let mut fields = vec![("files", Value::Arr(names))];
+                if let Some(name) = manifest { fields.push(("manifest", s(name))); }
+                ("checkpoint", fields)
             }
             Record::Call { reference, time, actor, action, args } => ("call", vec![("id", absolute(self.order)?), ("ref", s(reference)), ("time_ms", number(*time)),
                 ("actor", actor.clone()), ("action", s(action)), ("args", args.clone())]),

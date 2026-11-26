@@ -110,6 +110,7 @@ struct Opening {
     dir: Option<PathBuf>,
     pipe: OnceLock<Arc<Pipe>>,
     spawner: OnceLock<ThreadSpawner>,
+    manifest: String,
     checkpoint: Mutex<Option<Arc<Files>>>,
     checkpoint_order: OnceLock<u64>,
     prefix: String,
@@ -150,7 +151,7 @@ impl Plate {
         let prefix = fab_model::project::elec_dir(Path::new(manifest)).to_string_lossy().into_owned();
         let dir = session.plate.as_ref().map(|id| store.dir(id).join("journal"));
         let mechanical = super::mechanical::Saved::opened(manifest, &loaded.files, session.model.state());
-        let opening = Arc::new(Opening { mechanical: Mutex::new(mechanical), dir, pipe: OnceLock::new(), spawner: OnceLock::new(), checkpoint_order: OnceLock::new(), checkpoint: Mutex::new(Some(Arc::new(loaded.files))), prefix,
+        let opening = Arc::new(Opening { manifest: manifest.to_owned(), mechanical: Mutex::new(mechanical), dir, pipe: OnceLock::new(), spawner: OnceLock::new(), checkpoint_order: OnceLock::new(), checkpoint: Mutex::new(Some(Arc::new(loaded.files))), prefix,
             disk: Mutex::new(Disk { docs: crate::elec_host::electronics(session.model.docs()), assets: (**session.model.elec_assets()).clone() }) });
         beds.lock().unwrap().push((key, opening.clone()));
         Some(Self { opening, store, identity })
@@ -180,7 +181,7 @@ impl Plate {
         let pipe = self.pipe();
         let order = *self.opening.checkpoint_order.get_or_init(|| {
             let files = self.opening.checkpoint.lock().unwrap().take().expect("first record of this opening");
-            pipe.journal.send(Record::Checkpoint(files))
+            pipe.journal.send(Record::Checkpoint { manifest: Some(self.opening.manifest.clone()), files })
         });
         self.retry_worker();
         order
@@ -570,7 +571,7 @@ impl Plate {
         let prefix = fab_model::project::elec_dir(Path::new(manifest)).to_str().unwrap().to_owned();
         let mut files: Files = docs.iter().map(|(name, text)| (format!("{prefix}/{name}"), Arc::from(text.as_bytes()))).collect();
         files.insert(manifest.into(), Arc::from(b"// fixture\nuse mod.fab.*\n".as_slice()));
-        let opening = Opening { mechanical: Default::default(), dir: Some(dir.to_owned()), pipe: OnceLock::new(), spawner: OnceLock::new(), checkpoint_order: OnceLock::new(), checkpoint: Mutex::new(Some(Arc::new(files))), prefix,
+        let opening = Opening { manifest: manifest.to_owned(), mechanical: Default::default(), dir: Some(dir.to_owned()), pipe: OnceLock::new(), spawner: OnceLock::new(), checkpoint_order: OnceLock::new(), checkpoint: Mutex::new(Some(Arc::new(files))), prefix,
             disk: Mutex::new(Disk { docs: docs.clone(), assets: Default::default() }) };
         Self { opening: Arc::new(opening), store: fab_ai::plates::PlateStore::under(dir, dir), identity: Default::default() }
     }

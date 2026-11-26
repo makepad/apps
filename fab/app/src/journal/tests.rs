@@ -87,7 +87,7 @@ fn held_writer_retains_overflow_without_waiting() {
 
 fn write_checkpoint(dir: &Path, loaded: fab_model::LoadedProject) {
     let (journal, writer) = Journal::channel(dir.to_owned(), Arc::default(), 4, Arc::new(|_| {}));
-    journal.send(Record::Checkpoint(Arc::new(loaded.files)));
+    journal.send(Record::Checkpoint { manifest: Some(loaded.manifest), files: Arc::new(loaded.files) });
     drop(journal);
     writer.run();
 }
@@ -103,7 +103,13 @@ fn rebuild_keeps_the_manifest_that_was_opened() {
     let journal = root.join("journal");
     write_checkpoint(&journal, model.opened_files.take().unwrap());
     let copy = root.join("copy");
-    rebuild(&journal, None, &copy).unwrap();
+    let mut steps = Vec::new();
+    let report = replay::state(&journal, None, &copy, &mut |step| steps.push(step.clone())).unwrap();
+    assert!(report.stopped.is_none());
+    assert_eq!(report.manifest.as_deref(), Some("case.fab.splash"));
+    assert_eq!(report.steps, steps.len());
+    assert!(matches!(&steps[..], [step] if step.kind == replay::StepKind::Checkpoint && step.outcome == replay::Outcome::Applied));
+    assert_eq!(read_rows(&journal).unwrap()[0].get("manifest").and_then(Value::as_str), Some("case.fab.splash"));
     assert_eq!(fs::read(copy.join("case.fab.splash")).unwrap(), original);
     fs::remove_dir_all(root).unwrap();
 }
@@ -115,7 +121,7 @@ fn rebuild_applies_only_the_requested_prefix() {
     let (journal, writer) = Journal::channel(dir.clone(), Arc::default(), 4, Arc::new(|_| {}));
     let name = "board.elec/main.pcb.splash";
     let change = |before: &[u8], after: &[u8]| Change::whole(name.into(), Some(before), Some(Arc::from(after)));
-    journal.send(Record::Checkpoint(Arc::new([(name.into(), Arc::from(&b"one"[..]))].into())));
+    journal.send(Record::Checkpoint { manifest: None, files: Arc::new([(name.into(), Arc::from(&b"one"[..]))].into()) });
     let call_id = journal.send(call());
     let at = journal.send(Record::Effect { call: None, foreign: None, seq: 7, actor: s("person"), label: "type".into(), action: None, changes: vec![Change {
         name: name.into(), before: Some(sha256_hex(b"one")), after: Some(sha256_hex(b"once")),
@@ -409,7 +415,7 @@ fn loss_note_discounts_a_retry_that_became_durable_before_exit() {
         };
         let (j, w) = channel();
         assert_eq!(w.prepare(&mut |_| ()).unwrap(), 0);
-        j.send(Record::Checkpoint(Arc::default()));
+        j.send(Record::Checkpoint { manifest: None, files: Arc::default() });
         let row = w.rx.recv().unwrap();
         let second = j.reserve();
         let note = loss::Note::cut(&dir, &mut j.progress.orders.lock().unwrap()).unwrap();

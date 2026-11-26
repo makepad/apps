@@ -1,5 +1,5 @@
 use super::*;
-use crate::journal::{test_dir, Binding, Call, Plate, Record, Writer};
+use crate::journal::{at as packed, test_dir, Binding, Call, Plate, Record, Writer};
 use std::io::Write;
 use std::thread;
 
@@ -70,13 +70,13 @@ fn assert_gap(dir: &Path, order: u64, dest: &Path, at: u64) {
 
 #[test]
 fn torn_tail_is_preserved_once_before_the_next_checkpoint_and_call() {
-    for tail in [b"{\"broken\":\xff".as_slice(), br#"{"kind":"call","order":6,"id":6,"ref":"torn","actor":{"kind":"ai"}}"#] {
+    for tail in [b"{\"broken\":\xff".as_slice(), format!(r#"{{"kind":"call","order":{0},"id":{0},"ref":"torn","actor":{{"kind":"ai"}}}}"#, packed(2, 1)).as_bytes()] {
         let root = test_dir();
         let dir = root.join("plate/journal");
         let path = dir.join(LOG);
         open_and_record(&dir, "old.fab.splash");
         let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
-        file.write_all(b"{\"kind\":\"reload\",\"changes\":[],\"order\":5}\n{\"kind\":\"reload\",\"changes\":[],\"order\":4}\n").unwrap();
+        file.write_all(format!("{{\"kind\":\"reload\",\"changes\":[],\"order\":{}}}\n{{\"kind\":\"reload\",\"changes\":[],\"order\":{}}}\n", packed(1, 5), packed(1, 4)).as_bytes()).unwrap();
         let at = file.metadata().unwrap().len();
         file.write_all(tail).unwrap();
         drop(file);
@@ -90,15 +90,15 @@ fn torn_tail_is_preserved_once_before_the_next_checkpoint_and_call() {
         let suffix: Vec<_> = bytes[prefix.len()+1..].split(|b| *b == b'\n').filter(|line| !line.is_empty())
             .map(|line| parse(line).unwrap()).collect();
         assert_eq!(suffix.iter().map(|r| r.get("kind").unwrap().as_str().unwrap()).collect::<Vec<_>>(), ["lost","checkpoint","call","done"]);
-        assert_eq!(suffix.iter().map(|r| r.get("order").unwrap().as_u64().unwrap()).collect::<Vec<_>>(), [6,7,8,9]);
+        assert_eq!(suffix.iter().map(|r| r.get("order").unwrap().as_u64().unwrap()).collect::<Vec<_>>(), [packed(2, 1),packed(2, 2),packed(2, 3),packed(2, 4)]);
         let lost = &suffix[0];
         assert_eq!(lost.get("cause").and_then(Value::as_str), Some("torn"));
         assert_eq!(lost.get("at").and_then(Value::as_u64), Some(at));
         assert_eq!(lost.get("bytes").and_then(Value::as_u64), Some(tail.len() as u64));
-        assert_eq!(lost.get("after").and_then(Value::as_u64), Some(4), "after is the last physical record; order uses the maximum");
+        assert_eq!(lost.get("after").and_then(Value::as_u64), Some(packed(1, 4)), "after is the last physical record; order uses the maximum");
         for row in &suffix[2..] {
-            assert_eq!(row.get("id").and_then(Value::as_u64), Some(8));
-            assert_eq!(row.get("checkpoint").and_then(Value::as_u64), Some(7));
+            assert_eq!(row.get("id").and_then(Value::as_u64), Some(packed(2, 3)));
+            assert_eq!(row.get("checkpoint").and_then(Value::as_u64), Some(packed(2, 2)));
         }
         let (rows, _) = page(&mut reader, Filter { kind: Some(Kind::Diagnostic), actor: None }, None, 2);
         assert!(matches!(rows.as_slice(), [row] if row.key.position == Position::Diagnostic(at)));
@@ -106,16 +106,20 @@ fn torn_tail_is_preserved_once_before_the_next_checkpoint_and_call() {
         for actor in [Actor::Person, Actor::Ai, Actor::Agent, Actor::Disk] {
             assert_eq!(count(&mut reader, Filter { actor: Some(actor), ..filter }), 0);
         }
-        assert_copy(&dir, 5, &root.join("old"), "old.fab.splash");
-        assert_gap(&dir, 6, &root.join("gap"), at);
-        assert_copy(&dir, 8, &root.join("new"), "new.fab.splash");
+        assert_copy(&dir, packed(1, 5), &root.join("old"), "old.fab.splash");
+        let dest = root.join("gap");
+        let gap = crate::journal::replay::state(&dir, Some(packed(2, 1)), &dest, &mut |_| {}).unwrap().stopped.unwrap();
+        assert_eq!(gap.order, packed(2, 1));
+        assert_eq!(gap.outcome, crate::journal::replay::Outcome::Gap { reason: "no checkpoint in the requested range".into() });
+        assert!(!dest.exists(), "a gap must be reported before creating the destination");
+        assert_copy(&dir, packed(2, 3), &root.join("new"), "new.fab.splash");
         open_and_record(&dir, "third.fab.splash");
         assert_eq!(count(&mut reader, filter), 1, "the same torn bytes are reported only once");
-        assert_copy(&dir, 12, &root.join("third"), "third.fab.splash");
+        assert_copy(&dir, packed(3, 3), &root.join("third"), "third.fab.splash");
         // Order 13 is still outstanding. The old torn bytes provably belong to the previous writer.
         fs::OpenOptions::new().append(true).open(&path).unwrap()
-            .write_all(b"{\"kind\":\"reload\",\"changes\":[],\"order\":14}\n").unwrap();
-        assert_copy(&dir, 14, &root.join("late"), "third.fab.splash");
+            .write_all(format!("{{\"kind\":\"reload\",\"changes\":[],\"order\":{}}}\n", packed(3, 5)).as_bytes()).unwrap();
+        assert_copy(&dir, packed(3, 5), &root.join("late"), "third.fab.splash");
         fs::remove_dir_all(root).unwrap();
     }
 }
@@ -126,20 +130,20 @@ fn damage_in_the_middle_blocks_its_revision_and_spares_the_next_opening() {
     let dir = root.join("plate/journal");
     open_and_record(&dir, "old.fab.splash");
     let mut file = fs::OpenOptions::new().append(true).open(dir.join(LOG)).unwrap();
-    file.write_all(b"{\"kind\":\"reload\",\"order\":6,\"changes\":[]}\n").unwrap();
+    file.write_all(format!("{{\"kind\":\"reload\",\"order\":{},\"changes\":[]}}\n", packed(1, 6)).as_bytes()).unwrap();
     let at = file.metadata().unwrap().len();
-    file.write_all(b"\xff\n{\"kind\":\"reload\",\"order\":5,\"changes\":[]}\n").unwrap();
+    file.write_all(&[b"\xff\n", format!("{{\"kind\":\"reload\",\"order\":{},\"changes\":[]}}\n", packed(1, 5)).as_bytes()].concat()).unwrap();
     drop(file);
     open_and_record(&dir, "new.fab.splash");
     let mut reader = start(&root, "plate");
     let (rows, _) = page(&mut reader, Filter::default(), None, 10);
     assert_eq!(rows[0].key.position, Position::Diagnostic(at));
-    assert_eq!(rows[1].key.position, Position::Order(9));
+    assert_eq!(rows[1].key.position, Position::Order(packed(2, 3)));
     assert_eq!(count(&mut reader, Filter { kind: Some(Kind::Lost), actor: None }), 0);
-    assert_copy(&dir, 3, &root.join("before"), "old.fab.splash");
-    assert_gap(&dir, 5, &root.join("crossing"), at);
-    assert_gap(&dir, 6, &root.join("late"), at);
-    assert_copy(&dir, 8, &root.join("after"), "new.fab.splash");
+    assert_copy(&dir, packed(1, 3), &root.join("before"), "old.fab.splash");
+    assert_gap(&dir, packed(1, 5), &root.join("crossing"), at);
+    assert_gap(&dir, packed(1, 6), &root.join("late"), at);
+    assert_copy(&dir, packed(2, 2), &root.join("after"), "new.fab.splash");
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -152,9 +156,10 @@ fn an_interrupted_repair_finishes_the_same_marker() {
         open_and_record(&dir, "old.fab.splash");
         let path = dir.join(LOG);
         let at = fs::metadata(&path).unwrap().len();
-        let tail = br#"{"kind":"checkpoint","order":4,"files":[]}"#;
-        let marker = obj(vec![("kind", s("lost")), ("cause", s("torn")), ("order", number(4)),
-            ("at", number(at)), ("bytes", number(tail.len() as u64)), ("after", number(3))]);
+        let tail = format!(r#"{{"kind":"checkpoint","order":{},"files":[]}}"#, packed(1, 4));
+        let tail = tail.as_bytes();
+        let marker = obj(vec![("kind", s("lost")), ("cause", s("torn")), ("order", number(packed(1, 4))),
+            ("at", number(at)), ("bytes", number(tail.len() as u64)), ("after", number(packed(1, 3)))]);
         let suffix = format!("\n{}\n", marker.to_json());
         let end = at + tail.len() as u64;
         let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
@@ -165,13 +170,13 @@ fn an_interrupted_repair_finishes_the_same_marker() {
 
         let mut reader = start(&root, "plate");
         assert_eq!(count(&mut reader, Filter::default()), 3, "a partial repair cannot publish a spurious checkpoint");
-        assert_gap(&dir, 4, &root.join("incomplete"), at);
+        assert_gap(&dir, packed(1, 4), &root.join("incomplete"), at);
         open_and_record(&dir, "new.fab.splash");
         let bytes = fs::read(path).unwrap();
         assert!(bytes[at as usize..].starts_with(tail));
         assert!(bytes[end as usize..].starts_with(suffix.as_bytes()));
         assert_eq!(count(&mut reader, Filter { kind: Some(Kind::Lost), actor: None }), 1);
-        assert_copy(&dir, 6, &root.join("new"), "new.fab.splash");
+        assert_copy(&dir, packed(2, 2), &root.join("new"), "new.fab.splash");
         assert!(!dir.join(REPAIR).exists());
         fs::remove_dir_all(root).unwrap();
     }
@@ -187,8 +192,8 @@ fn a_torn_first_record_has_no_preceding_order() {
     let bytes = fs::read(dir.join(LOG)).unwrap();
     let lost = parse(bytes.split(|b| *b == b'\n').nth(1).unwrap()).unwrap();
     assert_eq!(lost.get("after"), Some(&Value::Null));
-    assert_eq!(lost.get("order").and_then(Value::as_u64), Some(1));
-    assert_copy(&dir, 3, &root.join("after"), "new.fab.splash");
+    assert_eq!(lost.get("order").and_then(Value::as_u64), Some(packed(1, 1)));
+    assert_copy(&dir, packed(1, 3), &root.join("after"), "new.fab.splash");
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -398,7 +403,7 @@ fn forced_quit_recovers_outstanding_orders_once_and_marks_the_rebuild_gap() {
             assert!(!w.try_write(&w.rx.recv().unwrap(), |_| ()));
             j.reserve();
         } else {
-            assert_eq!(w.prepare(&mut |_| ()).unwrap(), 1);
+            assert_eq!(w.prepare(&mut |_| ()).unwrap(), packed(2, 0));
             j.reserve(); // absolute order 2, still with its producer
             j.send(Record::Reload(vec![]));
             drain(&w);   // order 3 is durable
@@ -415,7 +420,7 @@ fn forced_quit_recovers_outstanding_orders_once_and_marks_the_rebuild_gap() {
             .find(|p| p.extension().is_some_and(|e| e == "json")).unwrap();
         let bytes = fs::read(&path).unwrap();
         let note = parse(&bytes).unwrap();
-        let (count, first, last) = if local { (2, 1, 2) } else { (3, 2, 6) };
+        let (count, first, last) = if local { (2, 1, 2) } else { (3, packed(2, 1), packed(2, 5)) };
         let check_range = |row: &Value| {
             for (key, expected) in [("count", count), ("from", first), ("to", last)] {
                 assert_eq!(row.get(key).and_then(Value::as_u64), Some(expected));
@@ -440,14 +445,14 @@ fn forced_quit_recovers_outstanding_orders_once_and_marks_the_rebuild_gap() {
         }
         drop((w, j));
 
-        let marker = if local { 2 } else { 7 };
+        let marker = if local { packed(2, 1) } else { packed(3, 1) };
         let (_, w) = channel();
         assert_eq!(w.prepare(&mut |_| ()).unwrap(), marker);
         assert!(!path.exists());
         // Reproduce the on-disk state at death after sync but before unlink.
         fs::write(&path, &bytes).unwrap();
         let (j, w) = channel();
-        assert_eq!(w.prepare(&mut |_| ()).unwrap(), marker);
+        assert_eq!(w.prepare(&mut |_| ()).unwrap(), if local { packed(3, 0) } else { packed(4, 0) });
         assert!(!path.exists());
         let mut reader = start(&store.root, id);
         let (rows, _) = page(&mut reader, Filter::default(), None, 10);
@@ -460,13 +465,13 @@ fn forced_quit_recovers_outstanding_orders_once_and_marks_the_rebuild_gap() {
         assert_eq!(record.get("note"), note.get("note"));
 
         let copy = root.join(id);
-        for order in [if local { marker } else { 3 }, marker] {
+        for order in [if local { marker } else { packed(2, 2) }, marker] {
             assert_eq!(crate::journal::rebuild(&dir, Some(order), &copy).unwrap_err().kind(), io::ErrorKind::InvalidData);
             assert!(!copy.exists());
         }
         j.send(checkpoint());
         drain(&w);
-        crate::journal::rebuild(&dir, Some(marker + 1), &copy).unwrap();
+        crate::journal::rebuild(&dir, Some(if local { packed(3, 1) } else { packed(4, 1) }), &copy).unwrap();
     }
     fs::remove_dir_all(root).unwrap();
 }
@@ -562,7 +567,7 @@ fn journal_source_opens_refuse_linked_blobs_logs_and_repairs() {
     let dir = crate::journal::calls_fixture(&source, false, false, false);
     let rejects = |case: &str| {
         let copy = root.join(case);
-        let result = replay(Request { journal: &dir, upto: Some(1), into: &copy, mode: Mode::State }, &mut |_| {});
+        let result = replay(Request { journal: &dir, upto: Some(packed(1, 1)), into: &copy, mode: Mode::State }, &mut |_| {});
         assert!(result.is_err() || result.unwrap().stopped.is_some(), "{case}: State replay followed the link");
         assert!(!copy.join("piece.fab.splash").exists(), "{case}: replay produced a manifest from a link");
     };
@@ -663,7 +668,7 @@ fn journal_unsaved_session_browse_copy_recover_and_tool_isolation() {
     until!(page.sessions.len() == 1);
     browser.action(&Act::BrowseSession(folder.into()), &mut page);
     until!(page.rows.len() == rows.len());
-    let key = RecordKey { folder: folder.into(), number: 9, damaged: false };
+    let key = RecordKey { folder: folder.into(), number: packed(1, 9), damaged: false };
     browser.action(&Act::Select(key), &mut page);
     until!(page.count == 1);
     assert!(page.diff_session(0).is_some(), "the session's text edit must open a diff");
@@ -680,23 +685,23 @@ fn journal_unsaved_session_browse_copy_recover_and_tool_isolation() {
     assert_eq!(listed.len(), 3, "list must stay on the current plate");
     assert!(listed.iter().all(|r| r.get("key").unwrap().get("folder").unwrap().as_str() == Some(current)));
     for (tool, args) in [
-        ("journal_read", obj(vec![("record", rec(folder, 2))])),
-        ("journal_copy", obj(vec![("from", rec(folder, 2)), ("to", rec(folder, 2))])),
-        ("journal_replay", obj(vec![("record", rec(folder, 9))])),
+        ("journal_read", obj(vec![("record", rec(folder, packed(1, 2) as i64))])),
+        ("journal_copy", obj(vec![("from", rec(folder, packed(1, 2) as i64)), ("to", rec(folder, packed(1, 2) as i64))])),
+        ("journal_replay", obj(vec![("record", rec(folder, packed(1, 9) as i64))])),
     ] {
         browser.tool(&mut calls, 7, tool, &args);
         until!(calls.answers.contains_key(&7));
         assert!(!calls.answers.remove(&7).unwrap().ok, "{tool} accepted a browsed session's key");
     }
-    browser.tool(&mut calls, 7, "journal_read", &obj(vec![("record", rec(current, 2))]));
+    browser.tool(&mut calls, 7, "journal_read", &obj(vec![("record", rec(current, packed(1, 2) as i64))]));
     until!(calls.answers.contains_key(&7));
     let answer = calls.answers.remove(&7).unwrap();
     assert!(answer.ok && answer.text.contains("inspect"), "read must use the current reader");
-    browser.tool(&mut calls, 7, "journal_copy", &obj(vec![("from", rec(current, 2)), ("to", rec(current, 2))]));
+    browser.tool(&mut calls, 7, "journal_copy", &obj(vec![("from", rec(current, packed(1, 2) as i64)), ("to", rec(current, packed(1, 2) as i64))]));
     until!(calls.answers.contains_key(&7));
     let answer = calls.answers.remove(&7).unwrap();
     assert!(answer.ok && answer.text.contains("inspect"), "copy must use the current reader");
-    browser.tool(&mut calls, 7, "journal_replay", &obj(vec![("record", rec(current, 2))]));
+    browser.tool(&mut calls, 7, "journal_replay", &obj(vec![("record", rec(current, packed(1, 2) as i64))]));
     until!(browser.project_to_open().is_some());
     let (file, name) = browser.project_to_open().unwrap();
     assert!(file.ends_with("current.fab.splash") && name.starts_with("Current plate"), "tool replay must use the current checkpoint");

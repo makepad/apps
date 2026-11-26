@@ -1,5 +1,7 @@
 //! Read-only plate journal browsing. File offsets follow durable appends; page keys follow
 //! creation order. All file access, indexing and JSON decoding belong to the reader worker.
+#[path = "sessions.rs"]
+pub(crate) mod sessions;
 #[path = "script.rs"]
 mod script;
 pub(crate) use script::DiffVersion;
@@ -101,9 +103,7 @@ fn log_file(root: &Path, folder: &str) -> io::Result<Option<File>> {
     for path in [&plate, &journal] {
         if !missing(fs::symlink_metadata(path))?.is_some_and(|m| m.is_dir()) { return Ok(None) }
     }
-    let path = journal.join(LOG);
-    if !missing(fs::symlink_metadata(&path))?.is_some_and(|m| m.is_file()) { return Ok(None) }
-    missing(File::open(path))
+    super::open_regular(&journal.join(LOG))
 }
 
 pub(super) fn parse(bytes: &[u8]) -> io::Result<Value> {
@@ -395,6 +395,7 @@ impl Store {
 
 #[derive(Clone)]
 struct Watch {
+    unsaved: bool,
     target: Target,
     replies: mpsc::Sender<Reply>,
 }
@@ -517,7 +518,12 @@ impl Worker {
                 watch.reply(Answer::Health(observed));
             }
             health = observed;
-            let result = store.refresh(&self.root, &watch.target, &|| scan_current(watch.target.generation)).and_then(|changed| {
+            let mut refresh = || store.refresh(&self.root, &watch.target, &|| scan_current(watch.target.generation));
+            let result = (if watch.unsaved {
+                sessions::eligible(&self.root, &watch.target.folder).and_then(|ok| {
+                    if ok { refresh() } else { Err(io::ErrorKind::NotFound.into()) }
+                })
+            } else { refresh() }).and_then(|changed| {
                 if !active() { return Ok(None) }
                 if changed || opened || last_error.is_some() { watch.reply(Answer::Changed); }
                 if let Some(f) = query.take() {
@@ -576,14 +582,18 @@ impl Reader {
         Ok(reader)
     }
 
-    pub fn select(&mut self, folder: &str) -> io::Result<Target> {
+    pub fn select(&mut self, folder: &str) -> io::Result<Target> { self.watch_folder(folder, false) }
+
+    pub(crate) fn select_session(&mut self, folder: &str) -> io::Result<Target> { self.watch_folder(folder, true) }
+
+    fn watch_folder(&mut self, folder: &str, unsaved: bool) -> io::Result<Target> {
         if !literal(folder) { return Err(invalid()) }
         let target = Target { folder: Arc::from(folder), generation: self.generation.fetch_add(1, Ordering::AcqRel) + 1 };
         let (tx, rx) = mpsc::channel();
         self.replies = rx;
         self.waiting.clear();
         self.reported = false;
-        let watch = Watch { target: target.clone(), replies: tx };
+        let watch = Watch { target: target.clone(), replies: tx, unsaved };
         self.watch = Some(watch.clone());
         *self.selected.lock().unwrap() = self.watch.clone();
         // A full slot holds an older generation. Its receiver picks up this watch instead.
@@ -596,13 +606,19 @@ impl Reader {
 
     pub fn request(&mut self, request: Request) -> io::Result<()> { self.enqueue(Some(request), None) }
 
+    pub(crate) fn list_sessions(&mut self, root: PathBuf, deliver: impl FnOnce(io::Result<Vec<sessions::Session>>) + Send + 'static) -> io::Result<()> {
+        let target = self.watch.as_ref().ok_or_else(invalid)?.target.clone();
+        let generation = self.generation.clone();
+        self.query(move |_| deliver(sessions::list(&root, &target.folder, &|| generation.load(Ordering::Acquire) == target.generation)))
+    }
+
     pub(crate) fn query(&mut self, run: impl FnOnce(io::Result<Browse<'_>>) + Send + 'static) -> io::Result<()> {
         self.enqueue(None, Some(Box::new(run)))
     }
 
     fn enqueue(&mut self, request: Option<Request>, query: Option<Query>) -> io::Result<()> {
         let Some(watch) = &self.watch else { return Err(invalid()) };
-        self.waiting.push_back(Command { watch: Watch { target: watch.target.clone(), replies: watch.replies.clone() }, request, query });
+        self.waiting.push_back(Command { watch: watch.clone(), request, query });
         self.flush()
     }
 

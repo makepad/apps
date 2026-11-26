@@ -312,7 +312,7 @@ mod tests {
 pub(crate) mod journal {
     use super::{Answer, Calls, MAX_RESULT_BYTES};
     use crate::journal::{reader::{Actor, Answer as Read, Browse, DiffVersion, Filter, Key, Kind, Partner, Position, Reader}, Health, Plate};
-    use fab::ui::journal_panel::{JournalAction, JournalDiff, JournalDiffUpdate, JournalPage, JournalRow, RecordKey};
+    use fab::ui::journal_panel::{JournalAction, JournalDiff, JournalDiffUpdate, JournalPage, JournalRow, JournalSession, JournalSource, RecordKey};
     use makepad_ai_services::wire::{Risk, ServiceManifest, ToolDef};
     use makepad_strict_json::{obj, s, Value};
     use makepad_widgets::{makepad_platform::thread::{Class, TaskPool, ThreadSpawner}, Cx, Event, NextFrame, ToUIReceiver};
@@ -589,7 +589,17 @@ pub(crate) mod journal {
         text
     }
 
+    fn session_row(session: crate::journal::reader::sessions::Session) -> JournalSession {
+        let time = session.start_ms.map(|ms| makepad_civil_time::local_or_utc((ms / 1000) as i64));
+        let title = time.as_ref().map_or_else(|| "Start time unavailable".into(), |t| format!("{} · {}", t.date_text(), t.hm()));
+        let copy_name = time.map_or_else(|| "Unsaved session".into(), |t| format!("Unsaved session from {}", t.hm()));
+        let description = format!("{} {}{}", session.records, if session.records == 1 { "record" } else { "records" },
+            if session.lost { " · Recording gap" } else { "" });
+        JournalSession { folder: session.folder, title, description, copy_name }
+    }
+
     enum Delivery {
+        Sessions(io::Result<Arc<[JournalSession]>>),
         Page { revision: u64, rows: Arc<[JournalRow]>, more: bool, detail: String, count: usize, end: u64, diff_version: Option<Arc<DiffVersion>>, diffs: Option<Vec<JournalDiffUpdate>> },
         Clipboard(io::Result<String>),
         Tool(u64, Result<String, &'static str>),
@@ -725,7 +735,11 @@ pub(crate) mod journal {
 
     #[derive(Default)]
     pub(crate) struct Browser {
+        // Tool requests always use this reader, which follows the plate on the bed.
         reader: Option<Reader>,
+        archive: Option<(JournalSession, Reader)>,
+        panel_deliveries: ToUIReceiver<Delivery>,
+        current_health: String,
         location: Option<Location>,
         active: bool,
         deliveries: ToUIReceiver<Delivery>,
@@ -766,6 +780,9 @@ pub(crate) mod journal {
             self.location = location.map(|(root, folder)| Location { root: root.into(), folder: folder.into(), spawner: cx.thread_spawner(), pool: cx.task_pool() });
             for id in self.pending.drain() { finish(calls, id, Err("The plate changed.")); }
             self.deliveries = Default::default();
+            self.panel_deliveries = Default::default();
+            self.archive = None;
+            self.current_health.clear();
             self.pages.clear();
             self.in_flight = false;
             self.dirty = true;
@@ -796,10 +813,14 @@ pub(crate) mod journal {
             if self.replay.is_some() || self.opening.is_some() { return Err("A replay copy is already in progress.") }
             if self.plate.is_none() { return Err("No current plate.") }
             let location = self.location.as_ref().ok_or("No current plate.")?;
-            if &*key.folder != location.folder { return Err("The record belongs to another plate.") }
+            let (folder, reader) = match (&mut self.archive, call) {
+                (Some((session, reader)), None) => (&*session.folder, Some(reader)),
+                _ => (location.folder.as_str(), self.reader.as_mut()),
+            };
+            if &*key.folder != folder { return Err("The record belongs to another plate.") }
             let Position::Order(order) = key.position else { return Err(GAP) };
-            let reader = self.reader.as_mut().ok_or("Journal reader unavailable.")?;
-            let dir = location.root.join(&location.folder).join("journal");
+            let reader = reader.ok_or("Journal reader unavailable.")?;
+            let dir = location.root.join(folder).join("journal");
             self.replay_generation += 1;
             let generation = self.replay_generation;
             let send = self.deliveries.sender();
@@ -837,7 +858,11 @@ pub(crate) mod journal {
             let send = self.deliveries.sender();
             let key = request.key.clone();
             let progress = request.progress.clone();
-            if let (Some(reader), Some((store, plate)), Some(location)) = (&mut self.reader, self.plate.clone(), &self.location) {
+            let (reader, source) = match (&mut self.archive, request.call) {
+                (Some((session, reader)), None) => (Some(reader), self.plate.as_ref().map(|(s, _)| (s.clone(), session.copy_name.clone()))),
+                _ => (self.reader.as_mut(), self.plate.clone()),
+            };
+            if let (Some(reader), Some((store, plate)), Some(location)) = (reader, source, &self.location) {
                 let pool = location.pool.clone();
                 let send = send.clone();
                 if reader.query(move |browse| {
@@ -982,9 +1007,61 @@ pub(crate) mod journal {
             else { finish(calls, id, Err("Journal reader unavailable.")); }
         }
 
+        fn change_source(&mut self, source: JournalSource, page: &mut JournalPage) {
+            let archive = if let JournalSource::Session(session) = &source {
+                let Some(location) = &self.location else { return };
+                let reader = Reader::start(&location.spawner, location.root.clone()).ok()
+                    .and_then(|mut r| { r.select_session(&session.folder).ok()?; Some(r) });
+                let Some(reader) = reader else {
+                    page.message = "The session reader could not start.".into();
+                    page.revision += 1;
+                    return
+                };
+                Some((session.clone(), reader))
+            } else { None };
+            self.archive = archive;
+            // Outstanding tools retain their primary reader and their answer channel.
+            self.panel_deliveries = Default::default();
+            if self.replay.as_ref().is_some_and(|r| r.call.is_none()) {
+                self.replay = None;
+                self.ready = None;
+            }
+            self.clipboard = None;
+            self.diff_version = None;
+            self.pages.clear();
+            self.in_flight = false;
+            self.dirty = true;
+            self.revision += 1;
+            page.reset();
+            if matches!(source, JournalSource::Plate) { page.health.clone_from(&self.current_health); }
+            page.source = source;
+        }
+
+        fn refresh_sessions(&mut self, page: &mut JournalPage) {
+            self.dirty = false;
+            let Some(location) = &self.location else {
+                page.message = "No plate store is configured.".into();
+                page.revision += 1;
+                return
+            };
+            let tx = self.panel_deliveries.sender();
+            self.in_flight = self.reader.as_mut().is_some_and(|r| r.list_sessions(location.root.clone(), move |result| {
+                let _ = tx.send(Delivery::Sessions(result.map(|s| s.into_iter().map(session_row).collect())));
+            }).is_ok());
+            if !self.in_flight { page.message = "The journal reader could not start.".into(); page.revision += 1; }
+        }
+
         pub fn action(&mut self, action: &JournalAction, page: &mut JournalPage) {
             let previous = (page.selected.clone(), page.through.clone());
             match action {
+                JournalAction::ThisPlate => { self.change_source(JournalSource::Plate, page); return }
+                JournalAction::Sessions => { self.change_source(JournalSource::Sessions, page); return }
+                JournalAction::BrowseSession(folder) => {
+                    if let Some(session) = page.sessions.iter().find(|s| s.folder == *folder) {
+                        self.change_source(JournalSource::Session(session.clone()), page);
+                    }
+                    return
+                }
                 JournalAction::Replay if page.count == 1 => {
                     if let Some(selected) = page.selected.as_ref() {
                         match self.start_replay(reader_key(selected), None) {
@@ -997,12 +1074,13 @@ pub(crate) mod journal {
                 }
                 JournalAction::CancelReplay if page.replay_waiting => { self.cancel_replay(page); return }
                 JournalAction::Copy => {
-                    if let (Some(reader), Some(from)) = (&mut self.reader, &page.selected) {
+                    let reader = self.archive.as_mut().map(|(_, r)| r).or(self.reader.as_mut());
+                    if let (Some(reader), Some(from)) = (reader, &page.selected) {
                         let to = reader_key(page.through.as_ref().unwrap_or(from));
                         let from = reader_key(from);
                         let filter = page_filter(page);
                         let end = self.selection_end;
-                        let tx = self.deliveries.sender();
+                        let tx = self.panel_deliveries.sender();
                         if page.count > 0 && reader.query(move |browse| {
                             let text = browse.and_then(|b| b.script(&from, &to, filter, end));
                             let _ = tx.send(Delivery::Clipboard(text));
@@ -1049,16 +1127,17 @@ pub(crate) mod journal {
         }
 
         fn refresh(&mut self, page: &mut JournalPage) {
-            let Some(reader) = &mut self.reader else {
+            if matches!(page.source, JournalSource::Sessions) { self.refresh_sessions(page); return }
+            let Some(reader) = self.archive.as_mut().map(|(_, r)| r).or(self.reader.as_mut()) else {
                 self.dirty = false;
                 if self.location.is_some() { page.message = "The journal reader could not start.".into(); page.revision += 1; }
                 else {
-                    self.in_flight = self.deliveries.sender().send(Delivery::Page { revision: self.revision,
+                    self.in_flight = self.panel_deliveries.sender().send(Delivery::Page { revision: self.revision,
                         rows: Arc::default(), more: false, detail: String::new(), count: 0, end: 0, diff_version: None, diffs: None }).is_ok();
                 }
                 return
             };
-            let tx = self.deliveries.sender();
+            let tx = self.panel_deliveries.sender();
             let revision = self.revision;
             let filter = page_filter(page);
             let before = self.pages.last().cloned();
@@ -1108,36 +1187,58 @@ pub(crate) mod journal {
             let old_revision = page.revision;
             if shown && page.drawn { self.activate(); }
             if signal {
-                if let Some(reader) = &mut self.reader {
+                for (reader, displayed, primary) in [
+                    (self.reader.as_mut(), matches!(page.source, JournalSource::Plate), true),
+                    (self.archive.as_mut().map(|(_, r)| r), matches!(page.source, JournalSource::Session(_)), false),
+                ] {
+                    let Some(reader) = reader else { continue };
                     loop {
                         match reader.try_recv() {
                             Ok(Some(reply)) => match reply.answer {
-                                Read::Changed => self.dirty = true,
-                                Read::Health(health) => {
-                                    page.health = match health { Health::Ok => String::new(),
+                                Read::Changed if displayed => self.dirty = true,
+                                Read::Health(health) if primary => {
+                                    self.current_health = match health { Health::Ok => String::new(),
                                         Health::Failing(kind) => format!("Recording paused because {}. Recording will resume when it can.", error_reason(kind)) };
-                                    page.revision += 1;
+                                    if displayed { page.health.clone_from(&self.current_health); page.revision += 1; }
                                 }
-                                Read::Error(kind) => { page.message = format!("Journal unavailable because {}.", error_reason(kind)); page.revision += 1; }
+                                Read::Error(kind) if displayed => {
+                                    let source = std::mem::take(&mut page.source);
+                                    page.reset();
+                                    page.source = source;
+                                    page.message = format!("Journal unavailable because {}.", error_reason(kind));
+                                    self.diff_version = None;
+                                    self.revision += 1;
+                                }
                                 _ => (),
                             },
                             Ok(None) => break,
                             Err(_) => {
-                                page.message = "Journal reader unavailable.".into();
-                                page.revision += 1;
-                                if self.replay.take().is_some() {
+                                if displayed { page.message = "Journal reader unavailable.".into(); page.revision += 1; }
+                                if self.replay.as_ref().is_some_and(|r| r.call.is_some() && primary || r.call.is_none() && displayed) {
+                                    self.replay = None;
                                     page.replay_status = "Journal reader unavailable.".into();
                                     page.replay_waiting = false;
                                     self.ready = None;
                                 }
-                                for id in self.pending.drain() { finish(calls, id, Err("Journal reader unavailable.")); }
+                                if primary { for id in self.pending.drain() { finish(calls, id, Err("Journal reader unavailable.")); } }
                                 break
                             }
                         }
                     }
                 }
-                while let Ok(reply) = self.deliveries.try_recv() {
+                while let Ok(reply) = self.deliveries.try_recv().or_else(|_| self.panel_deliveries.try_recv()) {
                     match reply {
+                        Delivery::Sessions(result) => {
+                            self.in_flight = false;
+                            match result {
+                                Ok(sessions) => {
+                                    page.message = if sessions.is_empty() { "No sessions without a saved plate.".into() } else { String::new() };
+                                    page.sessions = sessions;
+                                }
+                                Err(e) => page.message = format!("Sessions unavailable because {}.", error_reason(e.kind())),
+                            }
+                            page.revision += 1;
+                        }
                         Delivery::Settling(generation, n) => self.settled(generation, n, page),
                         Delivery::Rebuilt(generation, result) => self.rebuilt(generation, result, page, calls),
                         Delivery::Tool(id, answer) => { if self.pending.remove(&id) { finish(calls, id, answer); } }

@@ -33,6 +33,39 @@ const REPAIR: &str = "torn.pending";
 const RECORD_DEPTH: u32 = makepad_strict_json::TOOL_JSON_DEPTH + 4;
 
 fn invalid() -> io::Error { io::Error::from(io::ErrorKind::InvalidData) }
+/// Opens a regular file for reading without following a symlink at its final component.
+pub(super) fn open_regular(path: &Path) -> io::Result<Option<File>> {
+    let before = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => meta,
+        Ok(_) => return Err(invalid()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let opened = file.metadata()?;
+    if !opened.is_file() { return Err(invalid()) }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (before.dev(), before.ino()) != (opened.dev(), opened.ino()) { return Err(invalid()) }
+    }
+    #[cfg(not(unix))]
+    let _ = before;
+    Ok(Some(file))
+}
+
 fn number(n: u64) -> Value { Value::Int(i64::try_from(n).expect("journal order fits in JSON")) }
 fn time_ms() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64 }
 
@@ -245,17 +278,9 @@ struct Repair { end: u64, marker: Vec<u8> }
 impl Repair {
     fn pending(dir: &Path) -> io::Result<Option<Self>> {
         let path = dir.join(REPAIR);
-        match fs::symlink_metadata(&path) {
-            Ok(m) if !m.is_file() => return Err(invalid()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e),
-            Ok(_) => {}
-        }
-        let marker = match fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e),
-        };
+        let Some(mut file) = open_regular(&path)? else { return Ok(None) };
+        let mut marker = Vec::new();
+        file.read_to_end(&mut marker)?;
         let row = reader::parse(&marker)?;
         let range = torn_range(&row).ok_or_else(invalid)?;
         if row.get("order").and_then(Value::as_u64).is_none() || marker.contains(&b'\n') { return Err(invalid()) }

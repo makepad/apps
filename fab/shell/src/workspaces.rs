@@ -121,7 +121,7 @@ impl Origin {
                 let (code, width) = code;
                 let plate = T::split(Vertical, FromB(STEPS_H), plate(), T::area(Editor::Steps));
                 let centre = if code { T::split(Horizontal, FromB(width.unwrap_or(CODE_START_W)), plate, T::area(Editor::Code)) } else { plate };
-                let left = T::stack(&[Editor::Plates, Editor::Parts, Editor::Features], 1);
+                let left = T::stack(&[Editor::Plates, Editor::Parts, Editor::Features, Editor::Journal], 1);
                 let top = T::stack(&[Editor::Part, Editor::Slicer, Editor::Settings, Editor::Printer, Editor::Calibrate], 0);
                 let below = T::stack(&[Editor::Parameters, Editor::Overrides, Editor::Strength, Editor::TestPrints], 0);
                 let right = T::split(Vertical, Weighted(0.5), top, below);

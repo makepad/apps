@@ -78,6 +78,7 @@ pub enum Editor {
     /// The project's targets and the evidence for each verdict.
     Requirements,
     Bom,
+    Journal,
 }
 
 /// The kinds of editor the app's gates ask about: a sim, a host or a park follows whether an
@@ -98,7 +99,7 @@ pub enum Family {
 /// Experimental's editors are offered only while View › Experimental has their family on.
 pub const MENU: [(&str, &[Editor]); 7] = [
     ("3D views", &[Editor::Viewport, Editor::Device]),
-    ("Plate data", &[Editor::Plates, Editor::Parts, Editor::Part, Editor::Parameters, Editor::Paint, Editor::Features, Editor::Steps, Editor::Code]),
+    ("Plate data", &[Editor::Plates, Editor::Parts, Editor::Part, Editor::Parameters, Editor::Paint, Editor::Features, Editor::Steps, Editor::Code, Editor::Journal]),
     ("Print", &[Editor::Slicer, Editor::Overrides, Editor::TestPrints, Editor::Settings, Editor::Printer, Editor::Calibrate, Editor::Camera, Editor::Jobs]),
     ("Analysis", &[Editor::Slice, Editor::Strength, Editor::Force, Editor::Mechanics, Editor::Performance]),
     ("Electronics", &[Editor::Circuit, Editor::Board, Editor::Library, Editor::Checks, Editor::Requirements, Editor::Bom, Editor::Bench, Editor::BoardControls, Editor::Scope, Editor::Transport, Editor::Firmware]),
@@ -126,7 +127,7 @@ const fn def(editor: Editor, tab: LiveId, kind: LiveId, name: &'static str, titl
 }
 
 /// Every editor, in [`Editor`]'s order.
-pub const EDITORS: [EditorDef; 40] = [
+pub const EDITORS: [EditorDef; 41] = [
     def(Editor::Viewport, live_id!(tab_viewport), live_id!(Viewport), "Plate", "Plate", true),
     def(Editor::Device, live_id!(tab_device), live_id!(Device), "3D view", "3D view", false),
     def(Editor::Plates, live_id!(tab_plates), live_id!(Plates), "Plates", "Plates", false),
@@ -167,6 +168,7 @@ pub const EDITORS: [EditorDef; 40] = [
     def(Editor::ModelSources, live_id!(tab_model_sources), live_id!(ModelSources), "Model sources", "Model sources", false),
     def(Editor::Requirements, live_id!(tab_requirements), live_id!(Requirements), "Requirements", "Requirements", false),
     def(Editor::Bom, live_id!(tab_bom), live_id!(Bom), "BOM", "BOM", false),
+    def(Editor::Journal, live_id!(tab_journal), live_id!(Journal), "Journal", "Journal", false),
 ];
 
 // The table is in the enum's order, so an editor finds its row by its discriminant; each editor

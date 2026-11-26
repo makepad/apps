@@ -707,6 +707,8 @@ pub struct App {
     quitting: Option<u64>,
     #[rust]
     journal_quit: journal::Quit,
+    #[rust]
+    journal_browser: chat::journal::Browser,
     /// Commits in flight, keyed by job and file so switching tabs cannot misroute an answer.
     #[rust]
     source_commits: std::collections::BTreeMap<u64, (String, Arc<String>)>,
@@ -2402,6 +2404,9 @@ impl App {
             }
         }
         let switched = done.status.switched != self.status.switched;
+        if switched || self.status.journal.is_none() {
+            self.journal_browser.select(cx, done.status.journal.as_ref(), &mut self.calls, &mut self.state.journal);
+        }
         self.status = done.status.clone();
         self.follow_turn();
         // another document: its history is new; else the person's steps since the AI's last turn
@@ -5396,6 +5401,9 @@ impl MatchEvent for App {
         let mut changed = false;
         let mut follow = false;
         for action in actions {
+            if let Some(journal) = action.downcast_ref::<fab::ui::journal_panel::JournalAction>() {
+                self.journal_browser.action(journal, &mut self.state.journal);
+            }
             if let Some(redraw) = action.downcast_ref::<fab::ui::Redraw>() {
                 fab::ui::redraw_now(cx, &self.ui, redraw.0);
             }
@@ -6586,6 +6594,10 @@ impl AppMain for App {
         if let Event::Draw(_) = event {
             self.drawn_print = self.state.print.revision;
         }
+        let shown = self.state.ui.on_screen(fab::ui::editors::Editor::Journal);
+        if self.journal_browser.update(shown, matches!(event, Event::Signal), &mut self.state.journal, &mut self.calls) {
+            fab::ui::redraw_now(cx, &self.ui, &[ids!(tab_journal)]);
+        }
         switch_watch::mark("the widgets");
         self.follow_brush(cx);
         if self.host.is_some() {
@@ -7081,6 +7093,10 @@ fn the_colour_mode_tool_sets_and_reads_the_viewport() {
 impl App {
     fn dispatch_tool(&mut self, cx: &mut Cx, id: u64, tool: &str, args: Value) {
         let tool = chat::short_tool(tool).to_string();
+        if matches!(tool.as_str(), "journal_list" | "journal_read") {
+            self.journal_browser.tool(&mut self.calls, id, &tool, &args);
+            return;
+        }
         if let Err(refused) = fab_ai::check_arguments(&tool, &args) {
             self.calls.pending.insert(id, tool);
             self.calls.finish(id, chat::Answer { ok: false, text: format!("{{error: {}}}", fab_ai::out::quote(&refused)), images: Vec::new() });

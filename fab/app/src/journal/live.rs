@@ -177,6 +177,13 @@ impl Plate {
         self.opening.mechanical.lock().unwrap().changes(old, model)
     }
 
+    /// The store and folder the reader may watch. Reserving a working id is memory-only.
+    pub(crate) fn reader_location(&self) -> (&Path, &str) {
+        let folder = self.opening.dir.as_deref().and_then(Path::parent).and_then(Path::file_name)
+            .and_then(|name| name.to_str()).unwrap_or_else(|| self.identity.id());
+        (&self.store.root, folder)
+    }
+
     pub(super) fn folder(&self) -> String {
         // Production directories are always <plate id>/journal.
         self.pipe().dir.parent().and_then(Path::file_name).unwrap_or_default().to_string_lossy().into_owned()

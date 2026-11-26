@@ -57,6 +57,19 @@ pub struct JournalSession {
     pub copy_name: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemovedRevision {
+    pub incarnation: Option<u128>,
+    pub length: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RemovedSession {
+    pub name: std::ffi::OsString,
+    /// None when the inventory could not verify the archive. Empty keeps it.
+    pub revision: Option<RemovedRevision>,
+}
+
 #[derive(Default)]
 pub enum JournalSource {
     #[default]
@@ -72,6 +85,8 @@ pub struct JournalPage {
     pub rows: Arc<[JournalRow]>,
     pub source: JournalSource,
     pub sessions: Arc<[JournalSession]>,
+    pub removed: Arc<[RemovedSession]>,
+    pub empty_confirm: Option<Arc<[RemovedSession]>>,
     pub remove_confirm: Option<Arc<str>>,
     pub selected: Option<RecordKey>,
     pub detail: String,
@@ -91,6 +106,10 @@ pub struct JournalPage {
 }
 
 impl JournalPage {
+    pub fn can_empty(&self) -> bool {
+        matches!(self.source, JournalSource::Sessions) && !self.removed.is_empty()
+    }
+
     pub fn reset(&mut self) {
         *self = Self { revision: self.revision + 1, navigation: self.navigation + 1, ..Self::default() };
     }
@@ -139,6 +158,7 @@ pub enum JournalAction {
     Sessions,
     BrowseSession(Arc<str>),
     RemoveSession { folder: Arc<str>, token: u64 },
+    EmptyRemoved,
     Filter { actor: usize, kind: usize },
     Select(RecordKey),
     Extend(RecordKey),
@@ -165,6 +185,7 @@ script_mod! {
             source := PropDropDown{width: 198 labels: ["This plate" "Sessions without a saved plate"] a11y: {label: "Journal source"}}
             sessions := FabButton{text: "Back to sessions" visible: false}
             remove := FabButton{text: "Remove session…" visible: false}
+            empty := FabButton{text: "Empty removed sessions…" visible: false}
             actor := PropDropDown{width: 104 labels: ["All actors" "Person" "AI" "Agent"] a11y: {label: "Journal actor"}}
             kind := PropDropDown{width: 110 labels: ["All records" "Call" "Result" "Edit" "History" "Reload" "Checkpoint" "Lost" "Damaged" "Other"] a11y: {label: "Record kind"}}
         }
@@ -173,6 +194,11 @@ script_mod! {
             confirm := View{visible: false width: Fill height: Fill flow: Right align: Align{y: 0.5} spacing: 4
                 FabLabelSmall{width: Fill text: "Remove this session?" max_lines: 1 text_overflow: TextOverflow.Ellipsis}
                 remove_yes := FabButton{text: "Remove"}
+                keep := FabButton{text: "Cancel"}
+            }
+            empty_confirm := View{visible: false width: Fill height: Fill flow: Right align: Align{y: 0.5} spacing: 4
+                question := FabLabelSmall{width: Fill max_lines: 1 text_overflow: TextOverflow.Ellipsis}
+                empty_yes := FabButton{text: "Delete"}
                 keep := FabButton{text: "Cancel"}
             }
         }
@@ -324,6 +350,21 @@ impl Widget for FabJournalPanel {
             cx.action(if selected == 0 { JournalAction::ThisPlate } else { JournalAction::Sessions });
         }
         if self.view.button(cx, ids!(filters.sessions)).clicked(actions) { cx.action(JournalAction::Sessions); }
+        if matches!(page.source, JournalSource::Sessions) {
+            if page.empty_confirm.is_some() {
+                if self.view.button(cx, ids!(session_bar.empty_confirm.empty_yes)).clicked(actions) {
+                    cx.action(JournalAction::EmptyRemoved);
+                } else if self.view.button(cx, ids!(session_bar.empty_confirm.keep)).clicked(actions) {
+                    page.empty_confirm = None;
+                    page.revision += 1;
+                    self.view.redraw(cx);
+                }
+            } else if page.can_empty() && self.view.button(cx, ids!(filters.empty)).clicked(actions) {
+                page.empty_confirm = Some(page.removed.clone());
+                page.revision += 1;
+                self.view.redraw(cx);
+            }
+        }
         if let JournalSource::Session(session) = &page.source {
             if let Some(token) = session.token {
                 if self.view.button(cx, ids!(filters.remove)).clicked(actions) {
@@ -368,9 +409,16 @@ impl Widget for FabJournalPanel {
             self.view.widget(cx, ids!(filters.sessions)).set_visible(cx, session.is_some());
             let confirming = session.is_some_and(|s| s.token.is_some() && page.remove_confirm.as_ref() == Some(&s.folder));
             self.view.widget(cx, ids!(filters.remove)).set_visible(cx, session.is_some_and(|s| s.token.is_some()));
-            self.view.widget(cx, ids!(session_bar)).set_visible(cx, session.is_some());
+            let empty_count = page.empty_confirm.as_ref().filter(|_| listing).map(|a| a.len());
+            self.view.widget(cx, ids!(filters.empty)).set_visible(cx, page.can_empty() || empty_count.is_some());
+            self.view.widget(cx, ids!(session_bar)).set_visible(cx, session.is_some() || page.can_empty() || empty_count.is_some());
             self.view.widget(cx, ids!(session_bar.confirm)).set_visible(cx, confirming);
-            self.view.widget(cx, ids!(session_bar.session)).set_visible(cx, !confirming);
+            self.view.widget(cx, ids!(session_bar.session)).set_visible(cx, session.is_some() && !confirming);
+            self.view.widget(cx, ids!(session_bar.empty_confirm)).set_visible(cx, empty_count.is_some());
+            if let Some(n) = empty_count {
+                // Short enough for a narrow panel; the Empty button above says what they are.
+                self.view.label(cx, ids!(session_bar.empty_confirm.question)).set_text(cx, &format!("Delete {n} for good?"));
+            }
             if let Some(s) = session { self.view.label(cx, ids!(session_bar.session)).set_text(cx, &s.title); }
             self.view.drop_down(cx, ids!(filters.actor)).set_selected_item(cx, page.actor);
             self.view.drop_down(cx, ids!(filters.kind)).set_selected_item(cx, page.kind);
@@ -475,7 +523,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn journal_panel_remove_confirmation_keeps_the_list_rect() {
+    fn journal_panel_remove_and_empty_confirmations_keep_the_list_rect() {
         use makepad_widgets_core::makepad_draw::cx_draw::CxDraw;
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let panel = cx.with_vm(|vm| {
@@ -544,5 +592,33 @@ mod tests {
         state.journal.source = JournalSource::Session(JournalSession { token: None, ..session });
         draw(&mut cx, &mut state, 320.);
         assert!(!panel.widget(&cx, ids!(filters.remove)).visible(), "a folder without a log cannot be confirmed");
+
+        state.journal.reset();
+        state.journal.source = JournalSource::Sessions;
+        draw(&mut cx, &mut state, 320.);
+        assert!(!panel.widget(&cx, ids!(filters.empty)).visible(), "no archive means no Empty button");
+        let first = RemovedSession { name: "first".into(), revision: None };
+        let inventory: Arc<[RemovedSession]> = vec![first.clone()].into();
+        for width in [640., 250.] {
+            state.journal.removed = inventory.clone();
+            state.journal.revision += 1;
+            let before = draw(&mut cx, &mut state, width);
+            assert!(panel.widget(&cx, ids!(filters.empty)).visible());
+            click(&mut cx, &mut state, ids!(filters.empty));
+            state.journal.removed = vec![first.clone(), RemovedSession { name: "later".into(), revision: None }].into();
+            assert_eq!(draw(&mut cx, &mut state, width), before, "Empty confirmation moved the list at width {width}");
+            assert!(panel.widget(&cx, ids!(session_bar.empty_confirm)).visible());
+            assert_eq!(panel.label(&cx, ids!(session_bar.empty_confirm.question)).text(), "Delete 1 for good?");
+            assert!(Arc::ptr_eq(state.journal.empty_confirm.as_ref().unwrap(), &inventory), "a refresh cannot enlarge the confirmation");
+            let cancelled = click(&mut cx, &mut state, ids!(session_bar.empty_confirm.keep));
+            assert!(!cancelled.iter().any(|a| a.downcast_ref::<JournalAction>().is_some()));
+            assert_eq!(draw(&mut cx, &mut state, width), before);
+            assert!(!panel.widget(&cx, ids!(session_bar.empty_confirm)).visible());
+        }
+        click(&mut cx, &mut state, ids!(filters.empty));
+        draw(&mut cx, &mut state, 250.);
+        assert_eq!(panel.label(&cx, ids!(session_bar.empty_confirm.question)).text(), "Delete 2 for good?");
+        let confirmed = click(&mut cx, &mut state, ids!(session_bar.empty_confirm.empty_yes));
+        assert_eq!(confirmed.iter().filter(|a| matches!(a.downcast_ref::<JournalAction>(), Some(JournalAction::EmptyRemoved))).count(), 1);
     }
 }

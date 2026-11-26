@@ -312,8 +312,8 @@ mod tests {
 pub(crate) mod journal {
     use super::{Answer, Calls, MAX_RESULT_BYTES};
     use crate::journal::{reader::{Actor, Answer as Read, Browse, DiffVersion, Filter, Key, Kind, Partner, Position, Reader, VerifiedLog}, Health, Plate};
-    use crate::journal::remove::{remove_session, Refusal, Removed};
-    use fab::ui::journal_panel::{JournalAction, JournalDiff, JournalDiffUpdate, JournalPage, JournalRow, JournalSession, JournalSource, RecordKey};
+    use crate::journal::remove::{empty_removed, remove_session, Emptied, Refusal, Removed};
+    use fab::ui::journal_panel::{JournalAction, JournalDiff, JournalDiffUpdate, JournalPage, JournalRow, JournalSession, JournalSource, RecordKey, RemovedSession};
     use makepad_ai_services::wire::{Risk, ServiceManifest, ToolDef};
     use makepad_strict_json::{obj, s, Value};
     use makepad_widgets::{makepad_platform::thread::{Class, TaskPool, ThreadSpawner}, Cx, Event, NextFrame, ToUIReceiver};
@@ -614,8 +614,9 @@ pub(crate) mod journal {
     }
 
     enum Delivery {
-        Sessions(io::Result<Arc<[JournalSession]>>),
+        Sessions(io::Result<(Arc<[JournalSession]>, Arc<[RemovedSession]>)>),
         Removed { root: PathBuf, folder: Arc<str>, token: u64, result: Result<Removed, Refusal> },
+        Emptied { root: PathBuf, result: Emptied },
         Page { revision: u64, rows: Arc<[JournalRow]>, more: bool, detail: String, count: usize, end: u64, diff_version: Option<Arc<DiffVersion>>, diffs: Option<Vec<JournalDiffUpdate>> },
         Clipboard(io::Result<String>),
         Tool(u64, Result<String, &'static str>),
@@ -763,6 +764,7 @@ pub(crate) mod journal {
         panel_deliveries: ToUIReceiver<Delivery>,
         // Navigation replaces the panel channel. Keep a pending move until its worker answers.
         removal: Option<ToUIReceiver<Delivery>>,
+        emptying: Option<ToUIReceiver<Delivery>>,
         showing_remove_outcome: bool,
         current_health: String,
         location: Option<Location>,
@@ -1075,10 +1077,35 @@ pub(crate) mod journal {
                 return
             };
             let tx = self.panel_deliveries.sender();
-            self.in_flight = self.reader.as_mut().is_some_and(|r| r.list_sessions(location.root.clone(), move |result| {
-                let _ = tx.send(Delivery::Sessions(result.map(|s| s.into_iter().map(session_row).collect())));
+            let root = location.root.clone();
+            self.in_flight = self.reader.as_mut().is_some_and(|r| r.list_sessions(root.clone(), move |result| {
+                let inventory = result.and_then(|sessions| {
+                    let removed = crate::journal::reader::sessions::list_removed(&root)?;
+                    Ok((sessions.into_iter().map(session_row).collect(), removed))
+                });
+                let _ = tx.send(Delivery::Sessions(inventory));
             }).is_ok());
             if !self.in_flight { page.message = "The journal reader could not start.".into(); page.revision += 1; }
+        }
+
+        fn start_empty(&mut self, page: &mut JournalPage) {
+            if self.emptying.is_some() || !matches!(page.source, JournalSource::Sessions) { return }
+            let (Some(location), Some((store, _))) = (&self.location, &self.plate) else { return };
+            let Some(confirmed) = page.empty_confirm.take() else { return };
+            let store = store.clone();
+            let delivery = ToUIReceiver::default();
+            let tx = delivery.sender();
+            page.revision += 1;
+            match location.pool.submit_named(Class::Background, "Fab journal empty removed sessions", move || {
+                let result = empty_removed(&store, &confirmed, &mut |line| makepad_widgets::log!("{}", line));
+                let _ = tx.send(Delivery::Emptied { root: store.root, result });
+            }) {
+                Ok(task) => { self.emptying = Some(delivery); task.detach(); }
+                Err(_) => {
+                    page.message = "Fab could not start emptying removed sessions.".into();
+                    self.showing_remove_outcome = true;
+                }
+            }
         }
 
         fn start_remove(&mut self, folder: &Arc<str>, token: u64, page: &mut JournalPage) {
@@ -1128,6 +1155,7 @@ pub(crate) mod journal {
                 JournalAction::ThisPlate => { self.change_source(JournalSource::Plate, page); return }
                 JournalAction::Sessions => { self.change_source(JournalSource::Sessions, page); return }
                 JournalAction::RemoveSession { folder, token } => { self.start_remove(folder, *token, page); return }
+                JournalAction::EmptyRemoved => { self.start_empty(page); return }
                 JournalAction::BrowseSession(folder) => {
                     if let Some(session) = page.sessions.iter().find(|s| s.folder == *folder) {
                         self.change_source(JournalSource::Session(session.clone()), page);
@@ -1333,8 +1361,17 @@ pub(crate) mod journal {
                     }
                 }
                 while let Some(reply) = self.deliveries.try_recv().ok().or_else(|| self.panel_deliveries.try_recv().ok())
-                    .or_else(|| self.removal.as_ref()?.try_recv().ok()) {
+                    .or_else(|| self.removal.as_ref()?.try_recv().ok())
+                    .or_else(|| self.emptying.as_ref()?.try_recv().ok()) {
                     match reply {
+                        Delivery::Emptied { root, result } => {
+                            self.emptying = None;
+                            if self.location.as_ref().is_some_and(|l| l.root == root) && matches!(page.source, JournalSource::Sessions) {
+                                self.change_source(JournalSource::Sessions, page);
+                                page.message = result.message();
+                                self.showing_remove_outcome = true;
+                            }
+                        }
                         Delivery::Removed { root, folder, token, result } => {
                             self.removal = None;
                             if self.location.as_ref().is_none_or(|l| l.root != root) { continue }
@@ -1347,11 +1384,12 @@ pub(crate) mod journal {
                         Delivery::Sessions(result) => {
                             self.in_flight = false;
                             match result {
-                                Ok(sessions) => {
+                                Ok((sessions, removed)) => {
                                     if !self.showing_remove_outcome {
                                         page.message = if sessions.is_empty() { "No sessions without a saved plate.".into() } else { String::new() };
                                     }
                                     page.sessions = sessions;
+                                    page.removed = removed;
                                 }
                                 Err(e) => page.message = format!("Sessions unavailable because {}.", error_reason(e.kind())),
                             }

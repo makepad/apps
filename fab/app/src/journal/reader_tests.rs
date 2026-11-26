@@ -803,7 +803,7 @@ fn journal_unsaved_session_browse_copy_recover_and_tool_isolation() {
 }
 
 #[test]
-fn journal_tab_removes_only_the_confirmed_session_and_relists_after_a_change() {
+fn journal_tab_removes_and_empties_only_confirmed_sessions_and_relists() {
     use crate::chat::{journal::Browser, Calls};
     use fab::ui::journal_panel::{JournalAction, JournalPage, JournalSource};
     use fab_ai::{plates::{PlateStore, REMOVED_SESSIONS}, Session};
@@ -886,6 +886,28 @@ fn journal_tab_removes_only_the_confirmed_session_and_relists_after_a_change() {
     let moved = page.revision;
     until!(page.revision != moved); // the empty inventory has arrived
     assert!(page.sessions.is_empty() && page.message.is_empty(), "relisting after the last move is silent too");
+
+    assert!(page.can_empty() && page.removed.len() == 2, "the list offers Empty for the two archived sessions");
+    let archives = store.root.join(REMOVED_SESSIONS);
+    page.empty_confirm = Some(page.removed.clone());
+    fs::OpenOptions::new().append(true).open(archives.join(other).join(LOG)).unwrap().write_all(b"\n").unwrap();
+    browser.action(&JournalAction::EmptyRemoved, &mut page);
+    let submitted = page.revision;
+    browser.action(&JournalAction::EmptyRemoved, &mut page);
+    assert_eq!(page.revision, submitted, "a second Empty must not submit another worker");
+    until!(page.removed.len() == 1);
+    assert_eq!(page.message, "1 removed session changed since you looked. It is kept.");
+    assert!(archives.join(other).is_dir() && !archives.join(&*folder).exists());
+
+    page.empty_confirm = Some(page.removed.clone());
+    let late = "working-a-b-e";
+    open_and_record(&store.dir(late).join("journal"), "late.fab.splash");
+    crate::journal::remove::remove_session(&store, late, test_token(&store.root, late), &mut |_| ()).unwrap();
+    browser.action(&JournalAction::EmptyRemoved, &mut page);
+    until!(page.removed.len() == 1 && page.removed[0].name == late);
+    assert!(matches!(page.source, JournalSource::Sessions) && page.message.is_empty(),
+        "deleting the confirmed list must relist silently, including the new arrival");
+    assert!(!archives.join(other).exists() && archives.join(late).join(LOG).is_file());
     drop(browser);
     fs::remove_dir_all(root).unwrap();
 }

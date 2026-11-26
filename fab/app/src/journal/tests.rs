@@ -1947,7 +1947,8 @@ fn reader_reindexes_a_replacement_journal_even_when_length_and_order_repeat() {
 mod removal {
     use super::*;
     use fab_ai::plates::{PlateStore, REMOVED_SESSIONS};
-    use remove::{remove_session, Refusal, Removed};
+    use remove::{empty_removed, remove_session, Emptied, Refusal, Removed, EMPTY_LOCK};
+    use reader::sessions::list_removed;
 
     const ID: &str = "working-1-2-3";
 
@@ -1979,6 +1980,112 @@ mod removal {
     fn listed(store: &PlateStore, id: &str) -> u64 {
         reader::sessions::list(&store.root, "", &|| true).unwrap().into_iter()
             .find(|session| &*session.folder == id).unwrap().token.unwrap()
+    }
+
+    fn archive(store: &PlateStore, id: &str) -> PathBuf {
+        seed(store, id);
+        assert_eq!(remove_session(store, id, listed(store, id), &mut |_| ()), Ok(Removed::Moved));
+        store.root.join(REMOVED_SESSIONS).join(id)
+    }
+
+    #[test]
+    fn empty_keeps_unconfirmed_changed_and_busy_archives() {
+        let (root, store) = store();
+        let changed = archive(&store, ID);
+        let busy = archive(&store, "working-1-2-4");
+        let verified = archive(&store, "working-1-2-5");
+        let no_lock = archive(&store, "working-1-2-6");
+        // Earlier archives can have neither an incarnation nor a log.
+        fs::remove_file(verified.join(INCARNATION)).unwrap();
+        fs::remove_file(verified.join(LOG)).unwrap();
+        let confirmed = list_removed(&store.root).unwrap();
+        assert_eq!(confirmed.len(), 4, "listing must leave all four archives in place");
+        let late = archive(&store, "working-1-2-7");
+        let late_bytes = contents(&late);
+        OpenOptions::new().append(true).open(changed.join(LOG)).unwrap().write_all(b"\n").unwrap();
+        let changed_bytes = contents(&changed);
+        let row = File::open(busy.join(LOCK)).unwrap();
+        row.try_lock().unwrap();
+        fs::remove_file(no_lock.join(LOCK)).unwrap();
+        let result = empty_removed(&store, &confirmed, &mut |_| ());
+        assert_eq!(result, Emptied { deleted: 1, kept: 3 });
+        assert_eq!(result.message(), "3 removed sessions changed since you looked. They are kept.");
+        assert!(!verified.exists(), "the explicit Empty deletes the verified archive");
+        assert!(contents(&late) == late_bytes, "an archive added after confirmation must survive");
+        assert!(contents(&changed) == changed_bytes, "a changed length must preserve the archive");
+        assert!(busy.join(LOG).is_file() && no_lock.join(LOG).is_file());
+        drop(row);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn empty_confirmation_when_an_archive_name_is_reused() {
+        let (root, store) = store();
+        let path = archive(&store, ID);
+        let first = list_removed(&store.root).unwrap();
+        let second = list_removed(&store.root).unwrap();
+        let replacement = seed(&store, ID);
+        let expected = contents(&replacement);
+        let incarnation = fs::read(replacement.join(INCARNATION)).unwrap();
+        assert!(fs::read(path.join(INCARNATION)).unwrap() != incarnation);
+        let peer = store.clone();
+        let stale = second.clone();
+        let contended = Arc::new(AtomicBool::new(false));
+        let observed = contended.clone();
+        with_probe(move |point| {
+            if point == "empty verified" {
+                let lock = File::open(peer.root.join(REMOVED_SESSIONS).join(EMPTY_LOCK))?;
+                assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)), "Empty must still own the archive-wide lock");
+                assert_eq!(empty_removed(&peer, &stale, &mut |_| ()), Emptied { deleted: 0, kept: 1 },
+                    "a second confirmed Empty must keep A at the first deleter's last check");
+                observed.store(true, Ordering::Release);
+            }
+            Ok(())
+        }, || assert_eq!(empty_removed(&store, &first, &mut |_| ()), Emptied { deleted: 1, kept: 0 }));
+        assert!(contended.load(Ordering::Acquire));
+        // No Empty can still have a verified delete pending when Remove reuses the name.
+        assert_eq!(remove_session(&store, ID, listed(&store, ID), &mut |_| ()), Ok(Removed::Moved));
+        assert_eq!(empty_removed(&store, &second, &mut |_| ()), Emptied { deleted: 0, kept: 1 });
+        assert!(fs::read(path.join(INCARNATION)).unwrap() == incarnation && contents(&path) == expected,
+            "retrying A's confirmation must preserve B and its incarnation");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn empty_never_follows_archive_or_lock_links() {
+        let (root, store) = store();
+        let verified = archive(&store, ID);
+        let replaced = archive(&store, "working-1-2-4");
+        let archive_dir = store.root.join(REMOVED_SESSIONS);
+        let confirmed = list_removed(&store.root).unwrap();
+        let outside = root.join("outside-store");
+        fs::rename(&replaced, &outside).unwrap();
+        let expected = contents(&outside);
+        let link = |path: &Path| {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&outside, path).unwrap();
+            #[cfg(windows)]
+            assert!(std::process::Command::new("cmd").args(["/C", "mklink", "/J"])
+                .arg(path).arg(&outside).output().unwrap().status.success());
+        };
+        link(&replaced);
+        link(&verified.join("linked-directory"));
+        let empty_lock = archive_dir.join(EMPTY_LOCK);
+        link(&empty_lock);
+        assert_eq!(list_removed(&store.root).unwrap().len(), 1, "linked entries must be excluded");
+        assert_eq!(empty_removed(&store, &confirmed, &mut |_| ()), Emptied { deleted: 0, kept: 2 },
+            "a linked Empty lock must keep the entire confirmation");
+        #[cfg(unix)]
+        fs::remove_file(&empty_lock).unwrap();
+        #[cfg(windows)]
+        fs::remove_dir(&empty_lock).unwrap();
+        assert_eq!(empty_removed(&store, &confirmed, &mut |_| ()), Emptied { deleted: 1, kept: 1 });
+        assert!(!verified.exists());
+        assert!(fs::symlink_metadata(&replaced).unwrap().file_type().is_symlink());
+        assert!(contents(&outside) == expected, "removing a nested link must preserve its target byte for byte");
+        assert!(archive_dir.is_dir() && empty_lock.is_file());
+        assert!(list_removed(&store.root).unwrap().is_empty());
+        fs::remove_dir_all(root).unwrap();
     }
 
     // Include empty directories, sidecars and blobs. Relative keys survive a rename.

@@ -1,5 +1,7 @@
 //! A confirmed Remove runs on a worker. Recovery and the archive rename commit independently.
 use super::*;
+use super::reader::sessions::{real_directory, removed_revision};
+use fab::ui::journal_panel::RemovedSession;
 use fab_ai::plates::{PlateStore, REMOVED_SESSIONS};
 use std::fmt;
 
@@ -39,11 +41,12 @@ fn eligible(root: &Path, folder: &str) -> Result<(), Refusal> {
 
 fn lock(path: &Path, plate: &Path) -> Result<File, Refusal> {
     let file = open_regular_with(path, OpenOptions::new().read(true).write(true)).map_err(|_| Refusal::CannotLock)?.ok_or_else(|| Refusal::Legacy(plate.to_owned()))?;
-    file.try_lock().map_err(|e| match e {
-        fs::TryLockError::WouldBlock => Refusal::Open,
-        fs::TryLockError::Error(_) => Refusal::CannotLock,
-    })?;
-    if same_file(&file, path).ok() != Some(Some(true)) { return Err(Refusal::CannotLock) }
+    exclusive(file, path).map_err(|e| if e.kind() == io::ErrorKind::WouldBlock { Refusal::Open } else { Refusal::CannotLock })
+}
+
+fn exclusive(file: File, path: &Path) -> io::Result<File> {
+    file.try_lock()?;
+    if same_file(&file, path)? != Some(true) { return Err(invalid()) }
     Ok(file)
 }
 
@@ -134,4 +137,81 @@ pub(crate) fn remove_session(store: &PlateStore, folder: &str, confirmed_token: 
         }
     }
     Ok(outcome)
+}
+
+pub(super) const EMPTY_LOCK: &str = ".empty.lock";
+
+fn empty_lock(archive: &Path) -> io::Result<File> {
+    let path = archive.join(EMPTY_LOCK);
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    let file = match options.create_new(true).open(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            open_regular_with(&path, options.create_new(false))?.ok_or(io::ErrorKind::NotFound)?
+        }
+        Err(e) => return Err(e),
+    };
+    exclusive(file, &path)
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+pub(crate) struct Emptied {
+    pub deleted: usize,
+    pub kept: usize,
+}
+
+impl Emptied {
+    pub fn message(&self) -> String {
+        match self.kept {
+            0 => String::new(),
+            1 => "1 removed session changed since you looked. It is kept.".into(),
+            n => format!("{n} removed sessions changed since you looked. They are kept."),
+        }
+    }
+}
+
+fn delete_confirmed(archive: &Path, entry: &RemovedSession) -> io::Result<()> {
+    let confirmed = entry.revision.as_ref().ok_or_else(invalid)?;
+    if Path::new(&entry.name).file_name() != Some(entry.name.as_os_str()) || entry.name == EMPTY_LOCK { return Err(invalid()) }
+    let dir = archive.join(&entry.name);
+    if !real_directory(&dir)? { return Err(invalid()) }
+    let path = dir.join(LOCK);
+    let file = open_regular_with(&path, OpenOptions::new().read(true).write(true))?.ok_or(io::ErrorKind::NotFound)?;
+    let _row = exclusive(file, &path)?;
+    if removed_revision(&dir)? != *confirmed { return Err(invalid()) }
+    #[cfg(windows)]
+    drop(_row);
+    #[cfg(test)]
+    tests::probe("empty verified")?;
+    fs::remove_dir_all(dir)
+}
+
+pub(crate) fn empty_removed(store: &PlateStore, confirmed: &[RemovedSession], log: &mut impl FnMut(String)) -> Emptied {
+    if confirmed.is_empty() { return Emptied::default() }
+    let archive = store.root.join(REMOVED_SESSIONS);
+    let acquire = || {
+        if !real_directory(&store.root)? || !real_directory(&archive)? { return Err(invalid()) }
+        empty_lock(&archive)
+    };
+    // Serialize Empties until their deletes return. On Windows a peer could
+    // otherwise empty A after our row unlock, and Remove could reuse A's name.
+    let _empty = match acquire() {
+        Ok(lock) => lock,
+        Err(e) => {
+            log(format!("journal: {}: {:?}", archive.display(), e.kind()));
+            return Emptied { deleted: 0, kept: confirmed.len() }
+        }
+    };
+    let mut result = Emptied::default();
+    for entry in confirmed {
+        match delete_confirmed(&archive, entry) {
+            Ok(()) => result.deleted += 1,
+            Err(e) => {
+                result.kept += 1;
+                log(format!("journal: {}: {:?}", archive.display(), e.kind()));
+            }
+        }
+    }
+    result
 }

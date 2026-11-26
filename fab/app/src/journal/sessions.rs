@@ -1,5 +1,6 @@
 //! A read-only inventory of working journals. Run only on the reader worker.
 use super::{invalid, live, missing, Index, Kind};
+use fab::ui::journal_panel::{RemovedRevision, RemovedSession};
 use std::{fs, io, path::Path, sync::Arc};
 
 #[derive(Clone)]
@@ -63,4 +64,31 @@ pub(in crate::journal) fn list(root: &Path, own: &str, current: &impl Fn() -> bo
     }
     sessions.sort_unstable_by(|a, b| b.start_ms.cmp(&a.start_ms).then_with(|| a.folder.cmp(&b.folder)));
     Ok(sessions)
+}
+
+pub(in crate::journal) fn real_directory(path: &Path) -> io::Result<bool> {
+    Ok(missing(fs::symlink_metadata(path))?.is_some_and(|m| m.is_dir()))
+}
+
+pub(in crate::journal) fn removed_revision(dir: &Path) -> io::Result<RemovedRevision> {
+    if !real_directory(dir)? { return Err(invalid()) }
+    let incarnation = super::read_incarnation(dir)?.map(|id| id.0);
+    let length = missing(fs::symlink_metadata(dir.join(super::LOG)))?.map(|m| {
+        if m.is_file() { Ok(m.len()) } else { Err(invalid()) }
+    }).transpose()?;
+    Ok(RemovedRevision { incarnation, length })
+}
+
+pub(crate) fn list_removed(root: &Path) -> io::Result<Arc<[RemovedSession]>> {
+    let archive = root.join(fab_ai::plates::REMOVED_SESSIONS);
+    if !real_directory(root)? || !real_directory(&archive)? { return Ok(Arc::default()) }
+    let mut removed = Vec::new();
+    for child in fs::read_dir(archive)? {
+        let child = child?;
+        let name = child.file_name();
+        if name == crate::journal::remove::EMPTY_LOCK || !child.file_type()?.is_dir() { continue }
+        removed.push(RemovedSession { name, revision: removed_revision(&child.path()).ok() });
+    }
+    removed.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    Ok(removed.into())
 }

@@ -455,7 +455,7 @@ mod tests {
     #[test]
     fn a_template_plays_through_the_apps_root() {
         let source = makepad_score_live::templates::template("techno").expect("the techno template");
-        let doc = ScoreDoc::load(source).expect("the template loads");
+        let doc = ScoreDoc::load_controlled(source, &makepad_score_live::PrepareControl::default()).expect("the template loads");
         let mut engine = Engine::default();
         engine.set_bpm(doc.clock.bpm);
         engine.build(48_000).expect("the root builds");

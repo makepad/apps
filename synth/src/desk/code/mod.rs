@@ -1392,7 +1392,7 @@ mod tests {
             let mut list = DrawList2d::new(cx);
             root.widget(cx, ids!(code)).set_text(cx, SCORE);
             draw(cx, &pass, &mut list, &root);
-            let doc = makepad_score_live::ScoreDoc::load(SCORE).expect("the score loads");
+            let doc = makepad_score_live::ScoreDoc::load_controlled(SCORE, &makepad_score_live::PrepareControl::default()).expect("the score loads");
             let p = makepad_look::palette::get(cx);
             let lenses = lens::build(&doc, SCORE, &source::outline(SCORE), &folds::Folds::default(), &p);
             root.borrow_mut::<ScoreEditor>().unwrap().set_lenses(cx, SCORE, lenses);

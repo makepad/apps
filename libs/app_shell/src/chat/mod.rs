@@ -815,7 +815,20 @@ fn pump_look<H: ChatHost>(host: &mut H, cx: &mut Cx, panel: &WidgetRef) {
     // A line sent: the next one gets a fresh picture.
     let lines = panel.borrow::<AiChatPanel>().and_then(|chat| chat.state().map(|state| state.entries.iter().filter(|entry| matches!(entry, Entry::User { .. })).count())).unwrap_or(0);
     let dock = host.chat_dock();
-    if lines != dock.look.lines {
+    let line_sent = lines != dock.look.lines;
+    // A late readback for a line already sent must not become the next line's picture.
+    if line_sent || key.is_none() {
+        if let Some(ticket) = dock.look.grab.take().and_then(|(waiting, _, _)| waiting.ticket) {
+            cx.cancel_texture_readback(ticket);
+        }
+    }
+    if !line_sent && dock.look.attached.is_some() && key.is_none() {
+        if let Some(mut chat) = panel.borrow_mut::<AiChatPanel>() {
+            let _ = chat.set_next_line_picture(None);
+        }
+        dock.look.attached = None;
+    }
+    if line_sent {
         dock.look.lines = lines;
         dock.look.attached = None;
     }
@@ -827,7 +840,7 @@ fn pump_look<H: ChatHost>(host: &mut H, cx: &mut Cx, panel: &WidgetRef) {
         let image = frame.and_then(|pixels: Pixels| pixels.fit(picture::EDGE).png());
         match image {
             Ok(png) => {
-                let sent = panel.borrow_mut::<AiChatPanel>().map(|mut chat| chat.attach_for_model(vec![ModelImage { label, png: Arc::from(png) }]));
+                let sent = panel.borrow_mut::<AiChatPanel>().map(|mut chat| chat.set_next_line_picture(Some(ModelImage { label, png: Arc::from(png) })));
                 if matches!(sent, Some(Err(_))) {
                     dock.look.refused = Some(look.clone());
                 }

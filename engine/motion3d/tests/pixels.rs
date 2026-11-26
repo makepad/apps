@@ -2,8 +2,8 @@
 //! what their pixels must show (a colour at a place, one render against
 //! another). All cases share one hidden window and GPU context.
 
-use makepad_stage_motion3d::frame_tool::{set_batch, Job, Options, Picture};
-use std::path::PathBuf;
+use makepad_stage_motion3d::frame_tool::{encode_png, set_batch, Job, Options, Picture};
+use std::path::{Path, PathBuf};
 
 mod entry {
     use makepad_stage_motion3d::frame_tool::App;
@@ -28,10 +28,12 @@ struct Test {
 fn main() {
     let start = std::time::Instant::now();
     std::env::set_var("MAKEPAD_HIDE_WINDOWS", "1");
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("motion3d_pixels_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create the pixel test fixture directory");
 
     let mut jobs = Vec::new();
     let mut checks = Vec::new();
-    for case in tests() {
+    for case in tests(&dir) {
         let mut labels = Vec::new();
         for (i, (source, t, opts)) in case.renders.into_iter().enumerate() {
             let label = format!("{}#{i}", case.name);
@@ -53,6 +55,7 @@ fn main() {
         if !failures.is_empty() {
             return Err(failures.join("\n"));
         }
+        std::fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         Ok(format!("pixels: {count} cases in {:.1} s", start.elapsed().as_secs_f64()))
     });
     makepad_widgets::makepad_platform::run_app(entry::on_app_thread);
@@ -228,7 +231,7 @@ Scene3D{{
     }
 }
 
-fn tests() -> Vec<Test> {
+fn tests(dir: &Path) -> Vec<Test> {
     let one = |src: String| vec![(src, 0.0, small())];
     let mut t = vec![
         Test {
@@ -501,9 +504,369 @@ fn tests() -> Vec<Test> {
                 if a[0] > a[2] + 10 && (b[0] as i32 - b[2] as i32).abs() < 4 { Ok(format!("{a:?} vs {b:?}")) } else { Err(format!("{a:?} vs {b:?}")) }
             },
         },
+
+        Test {
+            name: "transparent_surface_blends",
+            renders: one(format!("use mod.scene.*; Scene3D{{ background: #0000ff tone_mapping: @none {CAM} lights: [AmbientLight{{}}] children: [Mesh{{geometry: PlaneGeometry{{width: 3 height: 3}} material: MeshBasicMaterial{{color: #ff0000 opacity: 0.5}}}}] }}")),
+            check: |p| {
+                let c = p[0].at(0.5, 0.5);
+                if c[0] > 140 && c[2] > 140 && c[1] < 30 { Ok(format!("{c:?}")) } else { Err(format!("{c:?} is not a red-over-blue mix")) }
+            },
+        },
+
+
+        Test {
+            name: "glass_refracts_what_is_behind",
+            renders: {
+                let doc = |glass: bool| {
+                    let s = if glass { "Mesh{geometry: SphereGeometry{radius: 1.2} material: MeshPhysicalMaterial{color: #ffffff transmission: 1 roughness: 0.05 ior: 1.5 thickness: 1}}" } else { "" };
+                    format!("use mod.scene.*; use mod.post; Scene3D{{ background: #000000 {CAM} lights: [AmbientLight{{intensity: 1}}] children: [Instances{{geometry: BoxGeometry{{width: 0.3 height: 3 depth: 0.1}} layout: LineLayout{{count: 9 start: vec3(-2, 0, -3) end: vec3(2, 0, -3)}} material: MeshBasicMaterial{{color: #ff8800}}}} {s}] }}")
+                };
+                vec![(doc(true), 0.0, small()), (doc(false), 0.0, small())]
+            },
+            check: |p| {
+                let d = diff_fraction(&p[0], &p[1], 30);
+                let inside = lum(p[0].at(0.5, 0.5)) + lum(p[0].at(0.45, 0.5)) + lum(p[0].at(0.55, 0.5));
+                // Through the sphere the stripes show (orange and dark
+                // across its middle row), not a plain surface.
+                let row: Vec<[u8; 4]> = (0..21).map(|k| p[0].at(0.42 + k as f32 * 0.008, 0.5)).collect();
+                let orange = row.iter().filter(|c| c[0] > 150 && c[1] > 60 && c[1] < 180 && c[2] < 90).count();
+                let dark = row.iter().filter(|c| lum(**c) < 90.0).count();
+                if d > 0.02 && inside > 30.0 && orange >= 3 && dark >= 3 { Ok(format!("{:.1}% of pixels bent, through: {orange} orange {dark} dark of 21", d * 100.0)) } else { Err(format!("{:.2}% changed, inside {inside:.0}, through: {orange} orange {dark} dark of 21", d * 100.0)) }
+            },
+        },
+
+
+        Test {
+            name: "fog_fades_distance",
+            renders: one("use mod.scene.*; Scene3D{ background: #000000 tone_mapping: @none fog: Fog{color: #000000 near: 4 far: 30} camera: Camera{position: vec3(0, 0, 5) target: vec3(0, 0, -10) fov: 40} lights: [AmbientLight{}] children: [Mesh{geometry: BoxGeometry{} position: vec3(-1.2, 0, 0) material: MeshBasicMaterial{color: #ffffff}} Mesh{geometry: BoxGeometry{width: 6 height: 6 depth: 1} position: vec3(8, 0, -20) material: MeshBasicMaterial{color: #ffffff}}] }".into()),
+            check: |p| {
+                let near_l = lum(p[0].at(0.3, 0.5));
+                let far_l = p[0].rgba.chunks_exact(4).enumerate().filter(|(i, _)| (i % p[0].width) as f32 > p[0].width as f32 * 0.6).map(|(_, c)| lum([c[0], c[1], c[2], 0])).fold(0.0f32, f32::max);
+                if near_l > 200.0 && far_l > 5.0 && far_l < near_l * 0.7 { Ok(format!("near {near_l:.0} far {far_l:.0}")) } else { Err(format!("near {near_l:.0} far {far_l:.0}")) }
+            },
+        },
+
+
+        Test {
+            name: "shader_material_hooks_compile",
+            renders: one(format!("use mod.scene.*; use mod.post; Scene3D{{ background: #000000 {CAM} lights: [AmbientLight{{intensity: 2}}] children: [Mesh{{geometry: SphereGeometry{{radius: 1.2}} material: ShaderMaterial{{uniforms: {{amount: 1}} surface: fn(p: vec3, n: vec3, uv: vec2, t: float) -> vec4 {{ return vec4(0.0, self.u_custom.x, 0.0, 1.0) }} vertex_displace: fn(p: vec3, n: vec3, uv: vec2, t: float) -> vec3 {{ return p * 1.1 }}}}}}] }}")),
+            check: |p| {
+                let c = p[0].at(0.5, 0.5);
+                if c[1] > 60 && (c[1] as i32) > 2 * c[0] as i32 && (c[1] as i32) > 2 * c[2] as i32 { Ok(format!("{c:?}")) } else { Err(format!("{c:?} is not the hook's green")) }
+            },
+        },
+
+
+        Test {
+            name: "depth_of_field_blurs_out_of_focus",
+            renders: {
+                let doc = |post: &str| format!("use mod.scene.*; use mod.post; Scene3D{{ background: #000000 camera: Camera{{position: vec3(0, 0, 4) target: vec3(0, 0, 0) fov: 50}} post: [{post}] lights: [AmbientLight{{}}] children: [\
+                    Instances{{geometry: BoxGeometry{{width: 0.08 height: 1 depth: 0.08}} layout: LineLayout{{count: 24 start: vec3(-2, 0.9, 0) end: vec3(2, 0.9, 0)}} material: MeshBasicMaterial{{color: #ffffff}}}}\
+                    Instances{{geometry: BoxGeometry{{width: 0.4 height: 5 depth: 0.4}} layout: LineLayout{{count: 24 start: vec3(-12, -2, -18) end: vec3(12, -2, -18)}} material: MeshBasicMaterial{{color: #ffffff}}}}] }}");
+                let big = Options { size: (512, 288), ..Options::default() };
+                vec![(doc("post.DepthOfField{focus: 4.1 aperture: 24 max_blur: 32}"), 0.0, big.clone()), (doc(""), 0.0, big)]
+            },
+            check: |p| {
+                let (far_b, far_s) = (sharpness(&p[0], 0.6, 0.95), sharpness(&p[1], 0.6, 0.95));
+                let (near_b, near_s) = (sharpness(&p[0], 0.15, 0.35), sharpness(&p[1], 0.15, 0.35));
+                if far_b < far_s * 0.75 && near_b > near_s * 0.9 { Ok(format!("far {far_s:.1}->{far_b:.1}, near {near_s:.1}->{near_b:.1}")) } else { Err(format!("far {far_s:.1}->{far_b:.1}, near {near_s:.1}->{near_b:.1}")) }
+            },
+        },
+
+
+        Test {
+            name: "motion_blur_smears_fast_motion",
+            renders: {
+                let doc = |post: &str| format!("use mod.scene.*; use mod.post; Scene3D{{ background: #000000 tone_mapping: @none {CAM} post: [{post}] lights: [AmbientLight{{}}] children: [Mesh{{geometry: BoxGeometry{{width: 0.6 height: 0.6 depth: 0.6}} position: tween(vec3(-3, 0, 0), vec3(3, 0, 0), 0, 0.5) material: MeshBasicMaterial{{color: #ffffff}}}}] }}");
+                vec![(doc("post.MotionBlur{shutter: 360 samples: 8}"), 0.25, small()), (doc(""), 0.25, small())]
+            },
+            check: |p| {
+                let partial = |q: &Picture| fraction(q, |c| lum(c) > 20.0 && lum(c) < 220.0);
+                let (a, b) = (partial(&p[0]), partial(&p[1]));
+                if a > b + 0.01 { Ok(format!("partial coverage {:.1}% vs {:.1}%", a * 100.0, b * 100.0)) } else { Err(format!("partial coverage {:.2}% vs {:.2}%", a * 100.0, b * 100.0)) }
+            },
+        },
+
+
+        Test {
+            // A preview's motion blur: the camera's screen motion between two
+            // frames (the graph's VelocityBlur), one frame per paint. A box
+            // under a panning camera smears; locked time would sum
+            // sub-frames instead.
+            name: "realtime_velocity_blur_smears_a_pan",
+            renders: {
+                let doc = |blur: &str| format!("use mod.scene.*; use mod.post; Scene3D{{ background: #000000 tone_mapping: @none camera: Camera{{position: tween(vec3(-2, 0, 5), vec3(2, 0, 5), 0, 1) target: tween(vec3(-2, 0, 0), vec3(2, 0, 0), 0, 1) fov: 40}} post: [{blur}] lights: [AmbientLight{{}}] children: [Mesh{{geometry: BoxGeometry{{width: 0.4 height: 1 depth: 0.4}} material: MeshBasicMaterial{{color: #ffffff}}}}] }}");
+                let rt = || Options { realtime: true, ..small() };
+                vec![(doc("post.MotionBlur{shutter: 360}"), 0.45, rt()), (doc("post.MotionBlur{shutter: 360}"), 0.5, rt()), (doc(""), 0.5, small())]
+            },
+            check: |p| {
+                let partial = |q: &Picture| fraction(q, |c| lum(c) > 20.0 && lum(c) < 220.0);
+                let (a, b) = (partial(&p[1]), partial(&p[2]));
+                if a > b + 0.01 { Ok(format!("partial coverage {:.1}% vs {:.1}%", a * 100.0, b * 100.0)) } else { Err(format!("partial coverage {:.2}% vs {:.2}%", a * 100.0, b * 100.0)) }
+            },
+        },
+
+
+        Test {
+            name: "outline_separates_two_outlined_surfaces",
+            renders: {
+                // Two outlined spheres, one partly in front of the other:
+                // the outline follows the id change between them too, so
+                // the middle row crosses three outlines (left, seam, right),
+                // not only the two of their union's silhouette.
+                one(format!("use mod.scene.*; use mod.post; Scene3D{{ background: #000000 tone_mapping: @none {CAM} post: [post.Outline{{color: #ffff00 thickness: 3}}] lights: [AmbientLight{{}}] children: [Mesh{{outline: true geometry: SphereGeometry{{radius: 1}} position: vec3(-0.6, 0, 0) material: MeshBasicMaterial{{color: #2020ff}}}} Mesh{{outline: true geometry: SphereGeometry{{radius: 1}} position: vec3(0.6, 0, 0.5) material: MeshBasicMaterial{{color: #2020ff}}}}] }}"))
+            },
+            check: |p| {
+                let q = &p[0];
+                let y = q.height / 2;
+                let yellow = |x: usize| { let c = q.px(x, y); c[0] > 180 && c[1] > 180 && c[2] < 90 };
+                let runs = (0..q.width).filter(|&x| yellow(x) && (x == 0 || !yellow(x - 1))).count();
+                if runs >= 3 { Ok(format!("{runs} outlines across the middle")) } else { Err(format!("{runs} outlines across the middle")) }
+            },
+        },
+
+
+        Test {
+            name: "orthographic_camera_keeps_the_near_half",
+            renders: one("use mod.scene.*; Scene3D{ background: #000000 tone_mapping: @none camera: OrthographicCamera{position: vec3(0, 0, 50) target: vec3(0, 0, 0) height: 4 near: 0.1 far: 100} lights: [AmbientLight{}] children: [Mesh{geometry: BoxGeometry{} position: vec3(-1, 0, 40) material: MeshBasicMaterial{color: #ff0000}} Mesh{geometry: BoxGeometry{} position: vec3(1, 0, -40) material: MeshBasicMaterial{color: #00ff00}}] }".into()),
+            check: |p| {
+                let (near_box, far_box) = (p[0].at(0.5 - 1.0 / 7.1, 0.5), p[0].at(0.5 + 1.0 / 7.1, 0.5));
+                if near_box[0] > 200 && far_box[1] > 200 { Ok(format!("near {near_box:?} far {far_box:?}")) } else { Err(format!("near {near_box:?} far {far_box:?}")) }
+            },
+        },
+
+
+        Test {
+            name: "supersampling_smooths_edges",
+            renders: {
+                let doc = |aa: u32| format!("use mod.scene.*; use mod.post; Scene3D{{ background: #000000 tone_mapping: @none antialias: {aa} {CAM} lights: [AmbientLight{{}}] children: [Mesh{{geometry: BoxGeometry{{}} rotation: vec3(0, 0, 17) material: MeshBasicMaterial{{color: #ffffff}}}}] }}");
+                vec![(doc(3), 0.0, small()), (doc(1), 0.0, small())]
+            },
+            check: |p| {
+                let partial = |q: &Picture| fraction(q, |c| lum(c) > 20.0 && lum(c) < 235.0);
+                let (a, b) = (partial(&p[0]), partial(&p[1]));
+                if a > b * 2.0 && a > 0.003 { Ok(format!("edge pixels {:.2}% vs {:.2}%", a * 100.0, b * 100.0)) } else { Err(format!("edge pixels {:.2}% vs {:.2}%", a * 100.0, b * 100.0)) }
+            },
+        },
+
+
+        Test {
+            // The deformers run in the vertex shader: a half page curl clears
+            // the right of a sheet, explode opens gaps in a sphere, and a
+            // ripple changes a lit plane's shading.
+            name: "vertex_deformers_move_the_surface",
+            renders: {
+                let sheet = |d: &str| format!("use mod.scene.*; use mod.post; Scene3D{{ background: #000000 tone_mapping: @none {CAM} lights: [AmbientLight{{}}] children: [Mesh{{geometry: PlaneGeometry{{width: 3 height: 1.7 width_segments: 96}} {d} material: MeshBasicMaterial{{color: #ffffff side: @double}}}}] }}");
+                let ball = |d: &str| format!("use mod.scene.*; use mod.post; Scene3D{{ background: #000000 tone_mapping: @none {CAM} lights: [AmbientLight{{}}] children: [Mesh{{geometry: IcosahedronGeometry{{radius: 1 detail: 2}} {d} material: MeshBasicMaterial{{color: #ffffff}}}}] }}");
+                let pool = |d: &str| format!("use mod.scene.*; use mod.post; Scene3D{{ background: #000000 tone_mapping: @none {CAM} lights: [DirectionalLight{{position: vec3(2, 1, 3) intensity: 2}}] children: [Mesh{{geometry: PlaneGeometry{{width: 4 height: 3 width_segments: 128 height_segments: 128}} {d} material: MeshStandardMaterial{{color: #ffffff roughness: 0.6}}}}] }}");
+                vec![
+                    (sheet("curl: 0.5 curl_radius: 0.3"), 0.0, small()),
+                    (sheet(""), 0.0, small()),
+                    (ball("explode: 1.2"), 0.0, small()),
+                    (ball(""), 0.0, small()),
+                    (pool("ripple: 0.08 ripple_frequency: 1.5"), 0.0, small()),
+                    (pool(""), 0.0, small()),
+                ]
+            },
+            check: |p| {
+                let (curled, flat) = (lum(p[0].at(0.68, 0.5)), lum(p[1].at(0.68, 0.5)));
+                let ball_diff = diff_fraction(&p[2], &p[3], 40);
+                let pool_diff = diff_fraction(&p[4], &p[5], 12);
+                let msg = format!("curl {flat:.0}->{curled:.0}, explode {:.1}% changed, ripple {:.1}% changed", ball_diff * 100.0, pool_diff * 100.0);
+                if flat > 200.0 && curled < 60.0 && ball_diff > 0.05 && pool_diff > 0.05 { Ok(msg) } else { Err(msg) }
+            },
+        },
+
+
+        Test {
+            // Ink: a dark rim around the silhouette (the inverted hull);
+            // without it, none.
+            name: "ink_hull_outlines_the_silhouette",
+            renders: {
+                let doc = |look: &str| format!("use mod.scene.*; Scene3D{{ background: #ffffff tone_mapping: @none {CAM} lights: [AmbientLight{{intensity: 0.6}} DirectionalLight{{position: vec3(2, 3, 4) intensity: 1.5}}] children: [Mesh{{geometry: SphereGeometry{{radius: 1 width_segments: 48 height_segments: 32}} material: MeshStandardMaterial{{color: #ff8040 {look}}}}}] }}");
+                // Ink widths are 1080p pixels: 16 is about 2 px at this size.
+                vec![(doc("ink: 16"), 0.0, small()), (doc(""), 0.0, small())]
+            },
+            check: |p| {
+                let dark = |q: &Picture| fraction(q, |c| lum(c) < 40.0);
+                let (toon, plain) = (dark(&p[0]), dark(&p[1]));
+                let msg = format!("dark rim {:.2}% vs {:.2}%", toon * 100.0, plain * 100.0);
+                if toon > 0.004 && toon > plain * 3.0 + 0.002 { Ok(msg) } else { Err(msg) }
+            },
+        },
+
+
+        Test {
+            // Contour isolines of a heightfield draw ink lines on paper, and
+            // light shafts spill light from a bright point into dark space.
+            name: "contour_lines_and_light_shafts",
+            renders: {
+                let terrain = "use mod.scene.*; Scene3D{ background: #f0ebe0 tone_mapping: @none camera: Camera{position: vec3(0, 6, 6) target: vec3(0, 0, 0) fov: 40} lights: [AmbientLight{}] children: [Fx{preset: @contour_terrain radius: 5 amount: 0.9 spacing: 0.12 color: #f0ebe0 color2: #000000}] }".to_string();
+                let sun = |shafts: &str| format!("use mod.scene.*; use mod.post; Scene3D{{ background: #000000 tone_mapping: @none {CAM} post: [{shafts}] lights: [AmbientLight{{}}] children: [Mesh{{name: \"sun\" geometry: SphereGeometry{{radius: 0.3}} material: MeshBasicMaterial{{color: #ffffff}}}}] }}");
+                vec![(terrain, 0.0, small()), (sun("LightShafts{node: \"sun\" strength: 2 decay: 0.97 threshold: 0.3}"), 0.0, small()), (sun(""), 0.0, small())]
+            },
+            check: |p| {
+                let ink = fraction(&p[0], |c| lum(c) < 80.0);
+                let halo = |q: &Picture| lum(q.at(0.62, 0.5));
+                let (with, without) = (halo(&p[1]), halo(&p[2]));
+                let msg = format!("ink {:.1}%, spill {with:.0} vs {without:.0}", ink * 100.0);
+                if ink > 0.015 && ink < 0.6 && with > without + 8.0 { Ok(msg) } else { Err(msg) }
+            },
+        },
+
+
+        Test {
+            // Shader code the author writes: a `shade_fn` hook recolours a
+            // surface after lighting, a `PostPass` inverts the frame.
+            name: "shade_fn_and_post_pass_run",
+            renders: {
+                let doc = |post: &str| format!("use mod.scene.*; use mod.post; Scene3D{{ background: #000000 tone_mapping: @none {CAM} post: [{post}] lights: [AmbientLight{{}}] children: [Mesh{{geometry: BoxGeometry{{width: 1.5 height: 1.5 depth: 1.5}} material: MeshBasicMaterial{{color: #ff0000 hooks: {{\n shade_fn: fn(c: vec4, p: vec3, n: vec3, uv: vec2, t: float) -> vec4 {{ return vec4(0.0, c.x, 0.0, 1.0) }}\n}}}}}}] }}");
+                vec![(doc(""), 0.0, small()), (doc("PostPass{code: fn(uv: vec2, c: vec3) -> vec3 { return vec3(1.0, 1.0, 1.0) - c }}"), 0.0, small())]
+            },
+            check: |p| {
+                let (c, bg) = (p[0].at(0.5, 0.5), p[1].at(0.05, 0.05));
+                let msg = format!("hooked {c:?}, inverted background {bg:?}");
+                if c[1] > 200 && c[0] < 30 && bg[0] > 200 && bg[1] > 200 { Ok(msg) } else { Err(msg) }
+            },
+        },
+
+
+        Test {
+            // Seeks (KERNELS.md P6.2 item 4): locked-time frames in random
+            // order equal the same frames in linear order, with shadows,
+            // SSAO, particles and a moving mesh (nothing a frame shows may
+            // depend on the frames drawn before it).
+            name: "seeks_equal_linear_order",
+            renders: {
+                let doc = format!("use mod.scene.*; use mod.post; Scene3D{{ background: #101010 {CAM} environment: Environment{{preset: @sunset}} post: [post.Bloom{{}} SSAO{{}}] lights: [DirectionalLight{{position: vec3(2, 4, 3) cast_shadow: true}}] children: [Mesh{{geometry: TorusKnotGeometry{{radius: 0.8 tube: 0.25}} rotation: spin(vec3(20, 40, 0)) displace: 0.1 material: MeshPhysicalMaterial{{color: #ff5a36 clearcoat: 1}}}} Particles{{count: 200 rate: 100 speed: 2 turbulence: 1}}] }}");
+                // linear 0.4, 1.1, 1.9; then seeks 1.9, 0.4, 1.1
+                [0.4, 1.1, 1.9, 1.9, 0.4, 1.1].iter().map(|t| (doc.clone(), *t, small())).collect()
+            },
+            check: |p| {
+                let same = (0..3).all(|k| p[k].rgba == p[[4, 5, 3][k]].rgba);
+                let moved = p[0].rgba != p[1].rgba;
+                let msg = format!("{:016x} {:016x} {:016x} / {:016x} {:016x} {:016x}", p[0].hash(), p[1].hash(), p[2].hash(), p[4].hash(), p[5].hash(), p[3].hash());
+                if same && moved { Ok(msg) } else { Err(msg) }
+            },
+        },
+
+
+        Test {
+            name: "material_zoo_all_shade",
+            renders: one(format!("use mod.scene.*; Scene3D{{ background: #000000 camera: Camera{{position: vec3(0, 0, 12) fov: 40}} environment: Environment{{preset: @studio}} lights: [DirectionalLight{{position: vec3(2, 3, 4) intensity: 2}}] children: [\
+                Mesh{{position: vec3(-5, 0, 0) geometry: SphereGeometry{{}} material: MeshToonMaterial{{color: #3388ff steps: 3}}}}\
+                Mesh{{position: vec3(-3, 0, 0) geometry: SphereGeometry{{}} material: MeshMatcapMaterial{{matcap: @gold}}}}\
+                Mesh{{position: vec3(-1, 0, 0) geometry: SphereGeometry{{}} material: MeshNormalMaterial{{}}}}\
+                Mesh{{position: vec3(1, 0, 0) geometry: SphereGeometry{{}} material: MeshLambertMaterial{{color: #ff4444}}}}\
+                Mesh{{position: vec3(3, 0, 0) geometry: SphereGeometry{{}} material: MeshStandardMaterial{{color: #44ff44 wireframe: true}}}}\
+                Mesh{{position: vec3(5, 0, 0) geometry: SphereGeometry{{}} material: MeshPhysicalMaterial{{color: #ffffff clearcoat: 1 iridescence: 1 sheen: 1}}}}\
+            ] }}")),
+            check: |p| {
+                let cols = [0.5 - 5.0 / 17.6, 0.5 - 3.0 / 17.6, 0.5 - 1.0 / 17.6, 0.5 + 1.0 / 17.6, 0.5 + 5.0 / 17.6];
+                let px: Vec<[u8; 4]> = cols.iter().map(|x| p[0].at(*x, 0.5)).collect();
+                let dark: Vec<_> = px.iter().filter(|c| lum(**c) < 10.0).collect();
+                let distinct = (0..px.len()).all(|i| (i + 1..px.len()).all(|j| (0..3).any(|k| (px[i][k] as i32 - px[j][k] as i32).abs() > 12)));
+                let wire = fraction(&p[0], |c| c[1] > 60 && c[0] < c[1] / 2);
+                if dark.is_empty() && distinct && wire > 0.0005 { Ok(format!("{px:?}")) } else { Err(format!("{px:?} (dark {}, distinct {distinct}, wire {wire})", dark.len())) }
+            },
+        },
     ];
+
+    // Screen pictures never stretch: a 400×200 picture of four columns
+    // (red, green, blue, white; top half bright, bottom half dim) on a
+    // square screen, filled, covered, contained and cropped.
+    {
+        let pic = fit_picture(dir);
+        let mut opts = small();
+        opts.media.insert("fitpic".into(), pic.clone());
+        let doc = |mat: &str| format!("use mod.scene.*; use mod.post; Scene3D{{ background: #000000 tone_mapping: @none camera: Camera{{position: vec3(0, 0, 5) target: vec3(0, 0, 0) fov: 30}} lights: [AmbientLight{{}}] children: [Mesh{{geometry: PlaneGeometry{{width: 2 height: 2}} material: MeshBasicMaterial{{map: asset(\"fitpic\", \"1\") {mat}}}}}] }}");
+        t.push(Test {
+            name: "screen_fit_cover_contain_crop",
+            renders: vec![
+                (doc("fit: @fill"), 0.0, opts.clone()),
+                (doc("fit: @cover"), 0.0, opts.clone()),
+                (doc("fit: @contain"), 0.0, opts.clone()),
+                (doc("fit: @cover crop: [300, 0, 100, 100]"), 0.0, opts.clone()),
+                (doc("fit: @cover crop: [0, 100, 100, 100]"), 0.0, opts.clone()),
+                (doc("fit: @cover crop: keys([0, [0, 0, 100, 200]], [1, [300, 0, 100, 200]])"), 1.0, opts.clone()),
+            ],
+            check: |p| {
+                // The plane spans the middle of the frame: x 0.5 ± 0.19 (16:9), y 0.5 ± 0.34.
+                let at = |q: &Picture, u: f32, v: f32| q.at(0.5 + (u - 0.5) * 0.37, 0.5 + (v - 0.5) * 0.66);
+                let dom = |c: [u8; 4]| if c[0] > 150 && c[1] > 150 && c[2] > 150 { 'W' } else if c[0] > c[1] && c[0] > c[2] { 'R' } else if c[1] > c[2] { 'G' } else { 'B' };
+                let fill = dom(at(&p[0], 0.1, 0.3));
+                // Upright: the picture's bright top half is at the top.
+                let upright = lum(at(&p[0], 0.1, 0.2)) > lum(at(&p[0], 0.1, 0.8)) + 20.0;
+                let cover = dom(at(&p[1], 0.1, 0.3));
+                let bar = lum(at(&p[2], 0.5, 0.1));
+                let inside = at(&p[2], 0.1, 0.4)[0] as f32;
+                let white = dom(at(&p[3], 0.5, 0.5));
+                let (dim, bright) = (at(&p[4], 0.5, 0.5), at(&p[3], 0.5, 0.5));
+                let followed = dom(at(&p[5], 0.75, 0.3));
+                let msg = format!("upright {upright} fill {fill} cover {cover} contain bar {bar:.0} inside {inside:.0} crop top-right {white} bottom-left {dim:?} keys→{followed}");
+                if upright && fill == 'R' && cover == 'G' && bar < 10.0 && inside > 200.0 && white == 'W' && dim[0] > 60 && dim[0] < 200 && dim[1] < 40 && bright[0] > 200 && followed == 'W' { Ok(msg) } else { Err(msg) }
+            },
+        });
+
+
+        // The same picture as a screen: the host's texture by name.
+        let check = t.last().unwrap().check;
+        let mut opts = small();
+        opts.textures.insert("fitpic".into(), pic);
+        let doc = |mat: &str| format!("use mod.scene.*; use mod.post; Scene3D{{ background: #000000 tone_mapping: @none camera: Camera{{position: vec3(0, 0, 5) target: vec3(0, 0, 0) fov: 30}} lights: [AmbientLight{{}}] children: [Mesh{{geometry: PlaneGeometry{{width: 2 height: 2}} material: MeshBasicMaterial{{texture: \"fitpic\" {mat}}}}}] }}");
+        t.push(Test {
+            name: "screen_texture_fit_cover_contain_crop",
+            renders: vec![
+                (doc("fit: @fill"), 0.0, opts.clone()),
+                (doc("fit: @cover"), 0.0, opts.clone()),
+                (doc("fit: @contain"), 0.0, opts.clone()),
+                (doc("fit: @cover crop: [300, 0, 100, 100]"), 0.0, opts.clone()),
+                (doc("fit: @cover crop: [0, 100, 100, 100]"), 0.0, opts.clone()),
+                (doc("fit: @cover crop: keys([0, [0, 0, 100, 200]], [1, [300, 0, 100, 200]])"), 1.0, opts.clone()),
+            ],
+            check,
+        });
+    }
     // Last, so the cases before it record in the order they always have.
     t.push(sun_disc_points_move_the_shadow_edge());
     t
+}
+
+
+/// Sum of absolute horizontal differences in a band of rows (sharpness).
+fn sharpness(p: &Picture, y0: f32, y1: f32) -> f32 {
+    let (a, b) = ((y0 * p.height as f32) as usize, (y1 * p.height as f32) as usize);
+    let mut s = 0.0;
+    for y in a..b {
+        for x in 1..p.width {
+            s += (lum(p.px(x, y)) - lum(p.px(x - 1, y))).abs();
+        }
+    }
+    s / ((b - a) * p.width) as f32
+}
+
+
+/// The fit test's picture, written once to the temp directory.
+fn fit_picture(dir: &Path) -> PathBuf {
+    let (w, h) = (400usize, 200usize);
+    let mut rgba = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let c: [u8; 3] = match x / 100 {
+                0 => [255, 0, 0],
+                1 => [0, 255, 0],
+                2 => [0, 0, 255],
+                _ => [255, 255, 255],
+            };
+            let k = if y < 100 { 1.0 } else { 0.5 };
+            let i = (y * w + x) * 4;
+            rgba[i..i + 4].copy_from_slice(&[(c[0] as f32 * k) as u8, (c[1] as f32 * k) as u8, (c[2] as f32 * k) as u8, 255]);
+        }
+    }
+    let png = encode_png(&Picture { width: w, height: h, rgba }).expect("encode the screen-fit fixture");
+    let path = dir.join("motion3d_fit_picture.png");
+    std::fs::write(&path, png).expect("write the screen-fit fixture");
+    path
 }
 

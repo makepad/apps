@@ -1,7 +1,7 @@
 //! Worker-side inspection of a selection. The file boundary fixes which calls, outcomes,
 //! actor joins and effects existed when a continued copy began.
 use super::*;
-use crate::journal::rebuild::apply;
+use crate::journal::replay::apply;
 use fab::ui::journal_panel::{DiffRowKind, DiffRowSpec, JournalDiff, JournalDiffUpdate};
 use makepad_git::diff::{diff_lines_bounded, DiffOp};
 use std::collections::BTreeSet;

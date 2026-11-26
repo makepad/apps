@@ -23,15 +23,17 @@ fn blob(dir: &Path, hash: &str) -> io::Result<Vec<u8>> {
     if sha256_hex(&bytes) != hash { return Err(invalid()) }
     Ok(bytes)
 }
-fn apply(dir: &Path, files: &mut Files, change: &Value) -> io::Result<()> {
+/// One recorded change, verified against the bytes before it and the hash after it.
+/// Copy as script applies the same change over owned bytes.
+pub(super) fn apply<B: AsRef<[u8]> + From<Vec<u8>>>(dir: &Path, files: &mut BTreeMap<String, B>, change: &Value) -> io::Result<()> {
     let name = file_name(change)?;
     let mut old = files.remove(name);
-    if digest(change, "before")? != old.as_deref().map(sha256_hex).as_deref() { return Err(invalid()) }
+    if digest(change, "before")? != old.as_ref().map(|b| sha256_hex(b.as_ref())).as_deref() { return Err(invalid()) }
     let Some(hash) = digest(change, "after")? else { return Ok(()) };
     let contents = if field(change, "blob")?.as_bool() == Some(true) {
         blob(dir, hash)?
     } else {
-        let mut bytes = old.take().ok_or_else(invalid)?.to_vec();
+        let mut bytes = old.take().ok_or_else(invalid)?.as_ref().to_vec();
         let mut limit = bytes.len();
         for edit in array(change, "edits")?.iter().rev() {
             let index = |key| field(edit, key)?.as_u64().and_then(|x| usize::try_from(x).ok()).ok_or_else(invalid);

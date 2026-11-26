@@ -408,10 +408,12 @@ fn parse(argv: &[String]) -> Result<Job, String> {
         finish(Ok(lines.join("\n")));
     }
     if mode == "kinetic" {
-        // The kinetic type presets a KineticText can name.
-        let names: Vec<&str> = makepad_content_packs::effects::presets().into_iter().map(|(name, _)| name)
-            .filter(|name| makepad_content_packs::effects::is_text(name)).collect();
-        finish(Ok(names.join("\n")));
+        // The kits a KineticText's `preset:` can name (a text pack's).
+        let kits = makepad_content_packs::text::kits();
+        if kits.is_empty() {
+            finish(Ok("no KineticText kits: they come with a text pack (Stage's kinetic text pack), which this tool has not installed".into()));
+        }
+        finish(Ok(kits.join("\n")));
     }
     if mode == "text3d" {
         // The Text3D presets (a text pack's) and materials.

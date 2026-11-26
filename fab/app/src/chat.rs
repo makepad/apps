@@ -311,13 +311,17 @@ mod tests {
 /// The panel and both tools project the same reader pages and linked details on the worker.
 pub(crate) mod journal {
     use super::{Answer, Calls, MAX_RESULT_BYTES};
-    use crate::journal::{reader::{Actor, Answer as Read, Browse, DiffVersion, Filter, Key, Kind, Partner, Position, Reader}, Health, Plate};
+    use crate::journal::{reader::{Actor, Answer as Read, Browse, DiffVersion, Filter, Key, Kind, Partner, Position, Reader, VerifiedLog}, Health, Plate};
     use fab::ui::journal_panel::{JournalAction, JournalDiff, JournalDiffUpdate, JournalPage, JournalRow, JournalSession, JournalSource, RecordKey};
     use makepad_ai_services::wire::{Risk, ServiceManifest, ToolDef};
     use makepad_strict_json::{obj, s, Value};
     use makepad_widgets::{makepad_platform::thread::{Class, TaskPool, ThreadSpawner}, Cx, Event, NextFrame, ToUIReceiver};
     use std::{collections::HashSet, fmt::Write, io, path::PathBuf, sync::{Arc, OnceLock, atomic::{AtomicBool, AtomicUsize, Ordering}}};
 
+    const EARLIER: &str = "This record belongs to an earlier journal of this plate. List the records again.";
+    const REPLACED: &str = "This journal was replaced, so the selection was cleared.";
+    const COPY_ERROR: &str = "The selected records could not be copied.";
+    const UNAVAILABLE: &str = "Record unavailable.";
     const PAGE: usize = 32;
     const ACTORS: &[(&str, Actor)] = &[("person", Actor::Person), ("ai", Actor::Ai), ("agent", Actor::Agent)];
     const KINDS: &[(&str, Kind)] = &[("call", Kind::Call), ("done", Kind::Done), ("effect", Kind::Effect),
@@ -325,7 +329,7 @@ pub(crate) mod journal {
         ("lost", Kind::Lost), ("diagnostic", Kind::Diagnostic), ("other", Kind::Other)];
 
     pub(super) fn tools(manifest: ServiceManifest) -> ServiceManifest {
-        let key = r#"{"type":"object","description":"A record key returned by journal_list, with folder and order (offset for a damaged line)."}"#;
+        let key = r#"{"type":"object","description":"A record key returned by journal_list, with folder, journal and order (offset for a damaged line).","properties":{"folder":{"type":"string"},"journal":{"type":"string","pattern":"^[0-9a-f]{16}$"},"order":{"type":"integer"},"offset":{"type":"integer"}},"required":["folder","journal"],"oneOf":[{"required":["order"]},{"required":["offset"]}]}"#;
         manifest.with_tool(ToolDef::new("journal_list",
             "Rows of this plate's local journal (who, what, when), newest first, a page at a time. No file contents. Pass before from the reply to continue.",
             format!(r#"{{"type":"object","properties":{{"actor":{{"type":"string","enum":["all","person","ai","agent"]}},"kind":{{"type":"string","enum":["all","call","done","effect","history","reload","checkpoint","lost","diagnostic","other"]}},"before":{key},"count":{{"type":"integer","minimum":1,"default":{PAGE}}}}},"additionalProperties":false}}"#), Risk::Read))
@@ -342,25 +346,29 @@ pub(crate) mod journal {
 
     fn key(k: &Key) -> RecordKey {
         let (number, damaged) = match k.position { Position::Order(n) => (n, false), Position::Diagnostic(n) => (n, true) };
-        RecordKey { folder: k.folder.clone(), number, damaged }
+        RecordKey { folder: k.folder.clone(), journal: k.journal, number, damaged }
     }
 
     fn reader_key(k: &RecordKey) -> Key {
-        Key { folder: k.folder.clone(), position: if k.damaged { Position::Diagnostic(k.number) } else { Position::Order(k.number) } }
+        Key { folder: k.folder.clone(), journal: k.journal, position: if k.damaged { Position::Diagnostic(k.number) } else { Position::Order(k.number) } }
     }
 
     fn key_json(k: &RecordKey) -> Value {
-        obj(vec![("folder", s(&*k.folder)), (if k.damaged { "offset" } else { "order" }, Value::Int(k.number as i64))])
+        obj(vec![("folder", s(&*k.folder)), ("journal", s(format!("{:016x}", k.journal))), (if k.damaged { "offset" } else { "order" }, Value::Int(k.number as i64))])
     }
 
     fn parse_key(v: &Value, folder: &str) -> Result<Key, &'static str> {
         if v.get("folder").and_then(Value::as_str) != Some(folder) { return Err("The record belongs to another plate.") }
+        let malformed = "Expected a record key with an order or diagnostic offset.";
+        let journal = v.get("journal").and_then(Value::as_str)
+            .filter(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+            .and_then(|s| u64::from_str_radix(s, 16).ok()).ok_or(malformed)?;
         let position = match (v.get("order"), v.get("offset")) {
             (Some(n), None) => n.as_u64().map(Position::Order),
             (None, Some(n)) => n.as_u64().map(Position::Diagnostic),
             _ => None,
-        }.ok_or("Expected a record key with an order or diagnostic offset.")?;
-        Ok(Key { folder: folder.into(), position })
+        }.ok_or(malformed)?;
+        Ok(Key { folder: folder.into(), journal, position })
     }
 
     fn name<T: Eq>(values: &[(&'static str, T)], item: &T) -> &'static str {
@@ -409,7 +417,7 @@ pub(crate) mod journal {
         Read(Key, Option<Cursor>),
         Copy { from: Key, to: Key, filter: Filter, scope: Value, cursor: Option<(usize, u64)> },
     }
-    struct Cursor { offset: usize, joined: bool, end: u64 }
+    struct Cursor { offset: usize, partner: Value, end: u64 }
 
     fn documents(browse: &Browse<'_>, record: &Value, end: u64) -> io::Result<Option<Vec<String>>> {
         if !matches!(record.get("kind").and_then(Value::as_str), Some("call" | "done")) { return Ok(None) }
@@ -460,15 +468,21 @@ pub(crate) mod journal {
                 let cursor = args.get("cursor").map(|v| {
                     if v.get("record") != args.get("record") { return Err("Cursor belongs to another record.") }
                     let offset = v.get("offset").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).ok_or("Invalid cursor offset.")?;
-                    let joined = v.get("joined").and_then(Value::as_bool).ok_or("Invalid cursor.")?;
+                    let partner = v.get("partner").ok_or("Invalid cursor.")?.clone();
                     let end = v.get("end").and_then(Value::as_u64).ok_or("Invalid cursor.")?;
-                    Ok(Cursor { offset, joined, end })
+                    Ok(Cursor { offset, partner, end })
                 }).transpose()?;
                 Ok(Self::Read(key, cursor))
             }
         }
 
         fn run(self, browse: &mut Browse<'_>) -> Result<String, &'static str> {
+            let stale = |k: &Key| Some(k.journal) != browse.journal();
+            if match &self {
+                Self::List(_, before, _) => before.as_ref().is_some_and(stale),
+                Self::Read(k, _) => stale(k),
+                Self::Copy { from, to, .. } => stale(from) || stale(to),
+            } { return Err(EARLIER) }
             match self {
                 Self::List(filter, before, count) => list(browse, filter, before, count),
                 Self::Copy { from, to, filter, scope, cursor } => {
@@ -530,17 +544,17 @@ pub(crate) mod journal {
         let partner = match partner {
             Partner::None => Value::Null,
             Partner::NotFound => s("not found"),
-            Partner::Found { key: k, record } if cursor.as_ref().is_none_or(|c| c.joined) => obj(vec![("key", key_json(&key(&k))), ("record", record)]),
+            Partner::Found { key: k, record } if cursor.as_ref().is_none_or(|c| !c.partner.is_null()) => obj(vec![("key", key_json(&key(&k))), ("record", record)]),
             Partner::Found { .. } => s("not found"),
         };
-        let joined = matches!(partner, Value::Obj(_));
-        if cursor.as_ref().is_some_and(|c| c.joined != joined) { return Err("The linked record is no longer available.") }
+        let partner_key = partner.get("key").cloned().unwrap_or(Value::Null);
+        if cursor.as_ref().is_some_and(|c| c.partner != partner_key) { return Err("The linked record is no longer available.") }
         let mut fields = vec![("record", record), ("partner", partner)];
         if let Some(names) = documents { fields.push(("documents", Value::Arr(names.into_iter().map(s).collect()))); }
         let text = obj(fields).to_json();
         if cursor.is_none() && text.len() <= MAX_RESULT_BYTES { return Ok(text) }
         parts(&text, cursor.map_or(0, |c| c.offset), |offset| obj(vec![("record", key_json(&key(k))),
-            ("offset", Value::Int(offset as i64)), ("joined", Value::Bool(joined)), ("end", Value::Int(journal_end as i64))]))
+            ("offset", Value::Int(offset as i64)), ("partner", partner_key.clone()), ("end", Value::Int(journal_end as i64))]))
     }
 
     fn parts(text: &str, from: usize, continuation: impl Fn(usize) -> Value) -> Result<String, &'static str> {
@@ -671,7 +685,7 @@ pub(crate) mod journal {
     }
 
     impl ReplayCopy {
-        fn rebuild(store: &fab_ai::plates::PlateStore, plate: &str, key: &Key, record: &Value, progress: &RebuildProgress, pool: TaskPool) -> Result<Self, String> {
+        fn rebuild(store: &fab_ai::plates::PlateStore, plate: &str, key: &Key, record: &Value, log: VerifiedLog, progress: &RebuildProgress, pool: TaskPool) -> Result<Self, String> {
             use crate::journal::replay::{replay_controlled, Mode, Request, REPORT_FILE};
             use std::fs;
             let Position::Order(order) = key.position else { return Err(GAP.into()) };
@@ -698,13 +712,16 @@ pub(crate) mod journal {
             };
             let journal = store.dir(&key.folder).join("journal");
             let report = replay_controlled(Request { journal: &journal, upto: Some(order), into: &folder, mode: Mode::State },
-                &mut |_| {}, Some(&mut |done, total| progress.record(done, total)));
+                &mut |_| {}, Some(&mut |done, total| progress.record(done, total)), Some(&log));
             let report = match report {
                 Ok(report) => report,
                 Err(error) => {
                     fs::remove_dir(&folder).map_err(write_error)?;
                     return Err(match error.kind() {
-                        io::ErrorKind::InvalidData | io::ErrorKind::NotFound => GAP.into(),
+                        // Missing checkpoint blobs are reported in the walk as gaps.
+                        // A vanished archive fails the read itself.
+                        io::ErrorKind::NotFound => UNAVAILABLE.into(),
+                        io::ErrorKind::InvalidData => GAP.into(),
                         _ => write_error(error),
                     })
                 }
@@ -821,7 +838,6 @@ pub(crate) mod journal {
                 _ => (location.folder.as_str(), self.reader.as_mut()),
             };
             if &*key.folder != folder { return Err("The record belongs to another plate.") }
-            let Position::Order(order) = key.position else { return Err(GAP) };
             let reader = reader.ok_or("Journal reader unavailable.")?;
             let dir = location.root.join(folder).join("journal");
             self.replay_generation += 1;
@@ -833,10 +849,14 @@ pub(crate) mod journal {
             let selected = key.clone();
             reader.query(move |browse| {
                 let Some(notice) = observer.upgrade() else { return };
-                if browse.and_then(|b| b.replay_record(&selected)).is_err() {
-                    let _ = send.send(Delivery::Rebuilt(generation, Err("Record unavailable.".into())));
-                } else {
-                    crate::journal::watch_settlement(&dir, order, &notice);
+                let validation = browse.map_err(|_| UNAVAILABLE).and_then(|b| {
+                    if call.is_some() && b.journal() != Some(selected.journal) { return Err(EARLIER) }
+                    let Position::Order(order) = selected.position else { return Err(GAP) };
+                    b.replay_record(&selected).map(|_| order).map_err(|_| UNAVAILABLE)
+                });
+                match validation {
+                    Ok(order) => crate::journal::watch_settlement(&dir, order, &notice),
+                    Err(reason) => { let _ = send.send(Delivery::Rebuilt(generation, Err(reason.into()))); }
                 }
             }).map_err(|_| "Journal reader unavailable.")?;
             self.replay = Some(ReplayRequest { generation, key, call, _notice: notice, remaining: None,
@@ -870,15 +890,15 @@ pub(crate) mod journal {
                 let send = send.clone();
                 if reader.query(move |browse| {
                     if progress.cancelled.load(Ordering::Acquire) { return }
-                    let Ok(record) = browse.and_then(|b| b.replay_record(&key)) else {
-                        let _ = send.send(Delivery::Rebuilt(generation, Err("Record unavailable.".into())));
+                    let Ok((record, log)) = browse.and_then(|b| b.replay_record(&key)) else {
+                        let _ = send.send(Delivery::Rebuilt(generation, Err(UNAVAILABLE.into())));
                         return
                     };
                     let reply = send.clone();
                     let cleanup = pool.clone();
                     match pool.submit_named(Class::Background, "rebuild journal copy", move || {
                         if progress.cancelled.load(Ordering::Acquire) { return }
-                        let result = ReplayCopy::rebuild(&store, &plate, &key, &record, &progress, cleanup);
+                        let result = ReplayCopy::rebuild(&store, &plate, &key, &record, log, &progress, cleanup);
                         let _ = reply.send(Delivery::Rebuilt(generation, result));
                     }) {
                         Ok(task) => task.detach(),
@@ -1087,7 +1107,7 @@ pub(crate) mod journal {
                         if page.count > 0 && reader.query(move |browse| {
                             let text = browse.and_then(|b| b.script(&from, &to, filter, end));
                             let _ = tx.send(Delivery::Clipboard(text));
-                        }).is_err() { page.message = "The selected records could not be copied.".into(); page.revision += 1; }
+                        }).is_err() { page.message = COPY_ERROR.into(); page.revision += 1; }
                     }
                     return
                 }
@@ -1114,6 +1134,7 @@ pub(crate) mod journal {
                 page.rows = Arc::default();
                 page.message.clear();
             }
+            if page.message.starts_with(REPLACED) { page.message.clear(); }
             if (page.selected.as_ref(), page.through.as_ref()) != (previous.0.as_ref(), previous.1.as_ref()) {
                 if self.replay.as_ref().is_some_and(|r| r.call.is_none() && r.remaining != Some(0)) {
                     self.cancel_replay(page);
@@ -1158,7 +1179,7 @@ pub(crate) mod journal {
                         let positions = browse.range(&k, through.as_ref().unwrap_or(&k), filter, end)?;
                         count = positions.len();
                         if let [position] = positions.as_slice() {
-                            let k = Key { folder: k.folder, position: *position };
+                            let k = Key { position: *position, ..k };
                             match browse.detail(k.clone())? {
                                 Read::Detail { record, partner } => {
                                     match browse.diffs(k.position, shown.as_ref()) {
@@ -1199,6 +1220,38 @@ pub(crate) mod journal {
                         match reader.try_recv() {
                             Ok(Some(reply)) => match reply.answer {
                                 Read::Changed if displayed => self.dirty = true,
+                                Read::Replaced => {
+                                    if self.replay.as_ref().is_some_and(|r| r.key.folder == reply.target.folder) {
+                                        self.replay_generation += 1;
+                                        if let Some(id) = self.replay.take().and_then(|r| r.call) {
+                                            self.pending.remove(&id);
+                                            finish(calls, id, Err(EARLIER));
+                                        }
+                                        self.ready = None;
+                                        page.replay_waiting = false;
+                                        page.replay_status = UNAVAILABLE.into();
+                                        page.revision += 1;
+                                    }
+                                    if displayed {
+                                        self.pages.clear();
+                                        self.diff_version = None;
+                                        self.selection_end = 0;
+                                        self.clipboard = None;
+                                        self.revision += 1;
+                                        self.dirty = true;
+                                        page.selected = None;
+                                        page.through = None;
+                                        page.rows = Arc::default();
+                                        page.count = 0;
+                                        page.detail.clear();
+                                        page.set_diffs(Vec::new());
+                                        page.message = if page.message.ends_with(COPY_ERROR) {
+                                            format!("{REPLACED} {COPY_ERROR}")
+                                        } else { REPLACED.into() };
+                                        page.navigation += 1;
+                                        page.revision += 1;
+                                    }
+                                }
                                 Read::Health(health) if primary => {
                                     self.current_health = match health { Health::Ok => String::new(),
                                         Health::Failing(kind) => format!("Recording paused because {}. Recording will resume when it can.", error_reason(kind)) };
@@ -1247,7 +1300,12 @@ pub(crate) mod journal {
                         Delivery::Tool(id, answer) => { if self.pending.remove(&id) { finish(calls, id, answer); } }
                         Delivery::Clipboard(result) => match result {
                             Ok(text) => self.clipboard = Some(text),
-                            Err(_) => { page.message = "The selected records could not be copied.".into(); page.revision += 1; }
+                            Err(_) => {
+                                page.message = if page.message.starts_with(REPLACED) {
+                                    format!("{REPLACED} {COPY_ERROR}")
+                                } else { COPY_ERROR.into() };
+                                page.revision += 1;
+                            }
                         },
                         Delivery::Page { revision, rows, more, detail, count, end, diff_version, diffs } => {
                             self.in_flight = false;
@@ -1260,9 +1318,11 @@ pub(crate) mod journal {
                             if let Some(diffs) = diffs { page.set_diffs(diffs); }
                             page.older = more;
                             page.newer = !self.pages.is_empty();
-                            page.message = if page.rows.is_empty() {
-                                if page.actor == 0 && page.kind == 0 { "No journal records." } else { "No matching records." }.into()
-                            } else { String::new() };
+                            if !page.message.starts_with(REPLACED) {
+                                page.message = if page.rows.is_empty() {
+                                    if page.actor == 0 && page.kind == 0 { "No journal records." } else { "No matching records." }.into()
+                                } else { String::new() };
+                            }
                             page.revision += 1;
                         }
                         Delivery::Failed(revision, kind) => {
@@ -1341,7 +1401,10 @@ pub(crate) mod journal {
         impl Drop for Fixture {
             fn drop(&mut self) { self.browser.reader.take(); fs::remove_dir_all(&self.root).unwrap(); }
         }
-        fn rec(order: i64) -> Value { obj(vec![("folder", s("a")), ("order", Value::Int(order))]) }
+        fn record_keys(f: &Fixture) -> impl Fn(i64) -> Value {
+            let journal = crate::journal::reader::test_token(&f.root, "a");
+            move |order| key_json(&RecordKey { folder: "a".into(), journal, number: order as u64, damaged: false })
+        }
         fn parse(text: &str) -> Value { makepad_strict_json::parse(text.as_bytes()).unwrap() }
 
         impl Fixture {
@@ -1355,8 +1418,8 @@ pub(crate) mod journal {
             }
 
             fn press_replay(&mut self, order: u64) {
-                let key = RecordKey { folder: "a".into(), number: order, damaged: false };
-                self.update_until(|f| f.page.rows.iter().any(|r| r.key == key));
+                self.update_until(|f| f.page.rows.iter().any(|r| r.key.number == order && !r.key.damaged));
+                let key = self.page.rows.iter().find(|r| r.key.number == order && !r.key.damaged).unwrap().key.clone();
                 self.browser.action(&JournalAction::Select(key), &mut self.page);
                 self.update_until(|f| f.page.count == 1);
                 self.browser.action(&JournalAction::Replay, &mut self.page);
@@ -1406,6 +1469,7 @@ pub(crate) mod journal {
             let manifest = fs::read(source.join("piece.fab.splash")).unwrap();
             let tools = crate::chat::services().pop().unwrap();
             assert!(tools.tool("journal_replay").is_some_and(|t| t.risk == Risk::Request));
+            let rec = record_keys(&f);
             let ask = |key| obj(vec![("record", key)]);
             f.browser.tool(&mut f.calls, 3, "journal_replay", &ask(obj(vec![("folder",s("b")),("order",Value::Int(4))])));
             assert!(!f.calls.answers.remove(&3).unwrap().ok);
@@ -1471,7 +1535,7 @@ pub(crate) mod journal {
             assert!(f.browser.replay.is_none() && !f.page.replay_waiting);
             f.browser.action(&JournalAction::Replay, &mut f.page);
             f.update_until(|f| f.page.replay_status.contains("1 earlier record"));
-            f.browser.action(&JournalAction::Select(RecordKey { folder: "a".into(), number: crate::journal::at(1, 1), damaged: false }), &mut f.page);
+            f.browser.action(&JournalAction::Select(RecordKey { folder: "a".into(), journal: f.page.rows[0].key.journal, number: crate::journal::at(1, 1), damaged: false }), &mut f.page);
             assert!(f.browser.replay.is_none());
             f.press_replay(crate::journal::at(1, 4));
             f.update_until(|f| f.page.replay_status.contains("1 earlier record"));
@@ -1496,6 +1560,7 @@ pub(crate) mod journal {
             f.browser.action(&JournalAction::Filter { actor: 0, kind: 2 }, &mut f.page);
             f.update_until(|f| !f.page.rows.is_empty());
             assert!(f.page.rows.iter().all(|row| row.context.starts_with("Result")));
+            let rec = record_keys(&f);
             let read = f.tool("journal_read", obj(vec![("record", rec(crate::journal::at(1, 4) as i64))]));
             assert_eq!(read.get("record").unwrap().get("action").unwrap().as_str(), Some("fab.workspace_edit"));
             assert!(f.browser.project_to_open().is_none());
@@ -1607,6 +1672,7 @@ pub(crate) mod journal {
             f.append("a", r#"{"kind":"lost","order":5,"cause":"torn"}"#);
             f.select("a");
             f.update_until(|f| f.page.rows.len() == 4);
+            let rec = record_keys(&f);
             let first = f.tool("journal_list", obj(vec![("count", Value::Int(2))]));
             let rows = first.get("rows").unwrap().as_arr().unwrap();
             assert_eq!(rows[0].get("kind").unwrap().as_str(), Some("diagnostic"));
@@ -1656,6 +1722,114 @@ pub(crate) mod journal {
         }
 
         #[test]
+        fn journal_replacement_invalidates_detail_copy_replay_and_tool_keys() {
+            use std::sync::mpsc;
+            let _guard = crate::cx_shared();
+            let mut f = Fixture::new();
+            let store = f.replay_store();
+            for (folder, tag) in [("a", "a"), ("b", "b")] {
+                let dir = store.dir(folder).join("journal");
+                let hash = makepad_core_util::sha256::sha256_hex(tag.as_bytes());
+                fs::create_dir_all(dir.join("blobs")).unwrap();
+                fs::write(dir.join("blobs").join(&hash), tag).unwrap();
+                fs::write(dir.join("incarnation"), tag.repeat(32)).unwrap();
+                let file = obj(vec![("name", s("piece.fab.splash")), ("hash", s(hash))]);
+                f.append(folder, &obj(vec![("kind", s("checkpoint")), ("order", Value::Int(1)),
+                    ("files", Value::Arr(vec![file]))]).to_json());
+            }
+            let dir = store.dir("a").join("journal");
+            let next = store.dir("b").join("journal");
+            assert_eq!(fs::metadata(dir.join("records.jsonl")).unwrap().len(),
+                fs::metadata(next.join("records.jsonl")).unwrap().len(), "length cannot distinguish these fixtures");
+            f.update_until(|f| f.page.rows.len() == 1);
+            let old = f.page.rows[0].key.clone();
+            f.browser.action(&JournalAction::Select(old.clone()), &mut f.page);
+            f.browser.action(&JournalAction::Extend(old.clone()), &mut f.page);
+            f.update_until(|f| f.page.count == 1 && f.page.through.is_some());
+
+            // Hold a Browse after its scan. The pool also gets exactly the log that
+            // settled() would send it, before any of the opens under test.
+            let (validated, handle) = mpsc::channel();
+            let (resume, gate) = mpsc::channel();
+            let (result, inspected) = mpsc::channel();
+            let k = reader_key(&old);
+            f.browser.reader.as_mut().unwrap().query(move |browse| {
+                let mut b = browse.unwrap();
+                validated.send(b.replay_record(&k).unwrap()).unwrap();
+                if gate.recv().is_err() { return }
+                let detail_missing = matches!(b.detail(k.clone()), Ok(Read::NotFound));
+                let copy = b.script(&k, &k, Filter::default(), b.complete_end());
+                result.send((detail_missing, copy.err().map(|e| e.kind()))).unwrap();
+            }).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let (record, log) = loop {
+                f.browser.update(true, true, &mut f.page, &mut f.calls);
+                if let Ok(pair) = handle.try_recv() { break pair }
+                assert!(std::time::Instant::now() < deadline, "reader must deliver the validated source");
+                std::thread::yield_now();
+            };
+            f.browser.action(&JournalAction::Replay, &mut f.page);
+            f.browser.action(&JournalAction::Copy, &mut f.page);
+            let archived = f.root.join("archived");
+            // Windows permits renaming the shared-open file itself, but can refuse
+            // a rename of its parent while the file is still inside it.
+            #[cfg(windows)]
+            fs::rename(dir.join("records.jsonl"), f.root.join("held-log")).unwrap();
+            fs::rename(&dir, &archived).unwrap();
+            fs::rename(&next, &dir).unwrap();
+            #[cfg(windows)]
+            fs::rename(f.root.join("held-log"), archived.join("records.jsonl")).unwrap();
+            resume.send(()).unwrap();
+
+            let (missing, copy_error) = inspected.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            assert!(missing, "detail validated against A must never return B's record");
+            assert_eq!(copy_error, Some(io::ErrorKind::NotFound), "copy must refuse B's bytes under A's offsets");
+            let pool = f.cx.task_pool();
+            let cleanup = pool.clone();
+            let target = store.clone();
+            let k = reader_key(&old);
+            let mut job = pool.submit_named(Class::Background, "verify replay handoff", move || {
+                ReplayCopy::rebuild(&target, "Original", &k, &record, log, &RebuildProgress::default(), cleanup).err()
+            }).unwrap();
+            f.update_until(|_| job.is_finished());
+            let reason = job.try_take().unwrap().unwrap();
+            assert_eq!(reason.as_deref(), Some(UNAVAILABLE), "a pool job validated on A must refuse the replacement");
+            assert_eq!(fs::read_dir(&store.home).unwrap().count(), 0, "replay must not publish a copy of B");
+
+            f.update_until(|f| f.page.rows.first().is_some_and(|row| row.key.journal != old.journal));
+            assert_eq!(f.page.replay_status, UNAVAILABLE, "the replay press must report the vanished record");
+            assert!(f.page.selected.is_none() && f.page.through.is_none(), "both endpoints of the old selection must be cleared");
+            assert!(f.page.message.contains(REPLACED), "the tab must explain why it cleared the selection");
+            assert!(f.browser.take_clipboard().is_none(), "the pending copy must never reach the clipboard");
+            let stale = key_json(&old);
+            for (tool, args) in [
+                ("journal_list", obj(vec![("before", stale.clone())])),
+                ("journal_read", obj(vec![("record", stale.clone())])),
+                ("journal_copy", obj(vec![("from", stale.clone()), ("to", stale.clone())])),
+                ("journal_replay", obj(vec![("record", stale)])),
+            ] {
+                f.browser.tool(&mut f.calls, 9, tool, &args);
+                f.update_until(|f| f.calls.answers.contains_key(&9));
+                let error = wire_value(f.calls.answers.remove(&9).unwrap());
+                assert_eq!(error.get("error").and_then(Value::as_str), Some(EARLIER), "{tool} must ask for fresh keys");
+            }
+            let unbound = obj(vec![("folder", s("a")), ("order", Value::Int(1))]);
+            assert_eq!(parse_key(&unbound, "a").unwrap_err(), "Expected a record key with an order or diagnostic offset.",
+                "a key without a token is malformed");
+
+            // Only the incarnation changes this time. Observe the reader's reply directly.
+            fs::write(dir.join("incarnation"), "c".repeat(32)).unwrap();
+            let reader = f.browser.reader.as_mut().unwrap();
+            reader.request(crate::journal::reader::Request::Count(Filter::default())).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                if reader.try_recv().unwrap().is_some_and(|r| matches!(r.answer, Read::Replaced)) { break }
+                assert!(std::time::Instant::now() < deadline, "changing the incarnation alone must deliver Replaced");
+                std::thread::yield_now();
+            }
+        }
+
+        #[test]
         fn journal_list_pages_by_encoded_bytes_and_continues_after_the_last_key() {
             let _guard = crate::cx_shared();
             let mut f = Fixture::new();
@@ -1697,6 +1871,7 @@ pub(crate) mod journal {
             f.append("a", &record.to_json());
             f.select("a");
             assert!(f.browser.reader.is_none());
+            let rec = record_keys(&f);
             for already_done in [false, true] {
                 let mut args = vec![("record", rec(1))];
                 let mut text = String::new();
@@ -1764,6 +1939,7 @@ pub(crate) mod journal {
                 ("after",binary_after.clone()), ("blob",Value::Bool(true)),("edits",Value::Arr(vec![]))])]))], 11, "effect");
             // A reserved order can reach disk after the panel has opened its diff.
             for n in (12..=40).filter(|&n| n != 30) { append(&f, vec![("changes",Value::Arr(vec![]))], n, "history"); }
+            let rec = record_keys(&f);
             let ask = |from,to| obj(vec![("from",rec(from)),("to",rec(to))]);
             f.select("a");
             assert!(f.page.message.is_empty(), "wait for the first page before showing an empty state");
@@ -1883,6 +2059,7 @@ pub(crate) mod journal {
             f.append("a", r#"{"order":10,"id":9,"kind":"done","outcome":"cancelled"}"#);
             f.append("a", r#"{"order":11,"kind":"effect","changes":"malformed"}"#);
             f.select("a");
+            let rec = record_keys(&f);
             let args = |from,to| obj(vec![("from",rec(from)),("to",rec(to))]);
             let result = f.tool("journal_copy", args(2,6));
             let mut lines = result.get("script").unwrap().as_str().unwrap().lines();
@@ -1926,6 +2103,7 @@ pub(crate) mod journal {
             f.append("a", r#"{"kind":"lost","order":5}"#);
             f.append("a", "damaged");
             f.select("a");
+            let rec = record_keys(&f);
             let endpoints = vec![("from",rec(1)),("to",rec(5))];
             let mut params = endpoints.clone();
             let mut script = String::new();

@@ -1895,3 +1895,51 @@ fn rollback_cannot_truncate_a_different_log() {
     drop(held);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn reader_reindexes_a_replacement_journal_even_when_length_and_order_repeat() {
+    let _guard = crate::cx_shared();
+    let cx = makepad_widgets::Cx::new(Box::new(|_, _| {}));
+    let root = temp();
+    let dir = root.join("plate/journal");
+    let next = root.join("next");
+    let archived = root.join("archived");
+    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir(&next).unwrap();
+    let row = |kind: &str| {
+        let mut bytes = obj(vec![("kind", s(kind)), ("changes", Value::Arr(vec![])), ("order", number(at(1, 1)))]).to_json();
+        if kind == "reload" { bytes.push(' '); } // Same length as "history", including the newline.
+        bytes.push('\n');
+        bytes
+    };
+    fs::write(dir.join(LOG), row("history")).unwrap();
+    fs::write(next.join(LOG), row("reload")).unwrap();
+    let mut reader = reader::Reader::start(&cx.thread_spawner(), root.clone()).unwrap();
+    reader.select("plate").unwrap();
+    let page = |reader: &mut reader::Reader, after: Box<dyn FnOnce() + Send>| {
+        let (tx, rx) = mpsc::channel();
+        reader.query(move |browse| {
+            let (rows, _) = browse.unwrap().page(reader::Filter::default(), None, 1).unwrap();
+            let kind = rows[0].kind;
+            // Replace between two requests, so no poll can observe the intermediate empty path.
+            after();
+            tx.send(kind).unwrap();
+        }).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            reader.try_recv().unwrap();
+            if let Ok(kind) = rx.try_recv() { break kind }
+            assert!(std::time::Instant::now() < deadline, "the journal reader must deliver the page");
+            thread::yield_now();
+        }
+    };
+    let before = page(&mut reader, Box::new(move || {
+        fs::rename(&dir, archived).unwrap();
+        fs::rename(next, dir).unwrap();
+    }));
+    let after = page(&mut reader, Box::new(|| {}));
+    drop(reader);
+    fs::remove_dir_all(root).unwrap();
+    assert_eq!(before, reader::Kind::History);
+    assert_eq!(after, reader::Kind::Reload, "the new journal must never inherit the moved log's index");
+}

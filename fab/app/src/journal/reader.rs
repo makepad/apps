@@ -6,7 +6,7 @@ pub(crate) mod sessions;
 mod script;
 pub(crate) use script::DiffVersion;
 
-use super::{invalid, live, obj, s, torn_at, Value, LOG, RECORD_DEPTH};
+use super::{FileId, Incarnation, INCARNATION, invalid, live, obj, s, torn_at, Value, LOG, RECORD_DEPTH};
 use makepad_widgets::makepad_platform::thread::{SpawnError, ThreadOptions, ThreadSpawner};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
@@ -45,7 +45,7 @@ pub struct Filter {
 pub enum Position { Order(u64), Diagnostic(u64) }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Key { pub folder: Arc<str>, pub position: Position }
+pub struct Key { pub folder: Arc<str>, pub journal: u64, pub position: Position }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target { pub folder: Arc<str>, pub generation: u64 }
@@ -71,6 +71,7 @@ pub enum Partner { None, NotFound, Found { key: Key, record: Value } }
 pub enum Answer {
     /// The watched folder has been scanned, or its set of complete lines changed.
     Changed,
+    Replaced,
     Health(super::Health),
     Page { rows: Vec<Row>, next: Option<Key> },
     Count(usize),
@@ -96,15 +97,66 @@ fn missing<T>(result: io::Result<T>) -> io::Result<Option<T>> {
 
 /// The root comes from the plate store. Only literal directory entries and regular
 /// files under that root can supply a journal (including for foreign call lookups).
-fn log_file(root: &Path, folder: &str) -> io::Result<Option<File>> {
+fn log_file(root: &Path, folder: &str) -> io::Result<Option<(File, FileId)>> {
     if !literal(folder) { return Ok(None) }
     let plate = root.join(folder);
     let journal = plate.join("journal");
     for path in [&plate, &journal] {
         if !missing(fs::symlink_metadata(path))?.is_some_and(|m| m.is_dir()) { return Ok(None) }
     }
-    super::open_regular(&journal.join(LOG))
+    let Some((file, metadata)) = super::open_regular_with_metadata(&journal.join(LOG), fs::OpenOptions::new().read(true))?
+        else { return Ok(None) };
+    #[cfg(unix)]
+    let id = FileId::from_metadata(&metadata);
+    #[cfg(not(unix))]
+    let id = { let _ = metadata; FileId::of(&file)? };
+    Ok(Some((file, id)))
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Binding {
+    incarnation: Option<Incarnation>,
+    file: FileId,
+    token: u64,
+}
+
+fn read_incarnation(dir: &Path) -> io::Result<Option<Incarnation>> {
+    super::open_regular(&dir.join(INCARNATION))?.map(|f| Incarnation::read(&f)?.ok_or_else(invalid)).transpose()
+}
+
+impl Binding {
+    fn new(incarnation: Option<Incarnation>, file: FileId) -> Self {
+        // Fixed-width big-endian fields; an absent incarnation differs from id zero.
+        let mut bytes = [0; 33];
+        if let Some(id) = incarnation {
+            bytes[0] = 1;
+            bytes[1..17].copy_from_slice(&id.0.to_be_bytes());
+        }
+        bytes[17..25].copy_from_slice(&file.0.to_be_bytes());
+        bytes[25..].copy_from_slice(&file.1.to_be_bytes());
+        let hash = makepad_core_util::sha256::sha256(&bytes);
+        Self { incarnation, file, token: u64::from_be_bytes(hash[..8].try_into().unwrap()) }
+    }
+}
+
+/// The replay pool receives the handle verified by the reader. It never resolves
+/// the record key against another log at the same path.
+pub(crate) struct VerifiedLog {
+    pub(super) file: File,
+    binding: Binding,
+}
+
+impl VerifiedLog {
+    pub(super) fn require_current(&self, dir: &Path) -> io::Result<()> {
+        if read_incarnation(dir)? != self.binding.incarnation || self.binding.file.matches_path(&dir.join(LOG))? == Some(false) {
+            return Err(io::ErrorKind::NotFound.into())
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Refresh { Unchanged, Changed, Replaced }
 
 pub(super) fn parse(bytes: &[u8]) -> io::Result<Value> {
     // Tool arguments can use the full tool nesting allowance inside the journal envelope.
@@ -122,6 +174,7 @@ struct Entry {
 /// standalone typing and drag effects pay for neither strings nor a call timestamp.
 #[derive(Default)]
 pub(super) struct Index {
+    binding: Option<Binding>,
     entries: BTreeMap<Position, Entry>,
     calls: HashMap<u64, (Position, Option<u64>)>,
     dones: HashMap<u64, Position>,
@@ -244,19 +297,50 @@ impl Index {
         true
     }
 
-    fn refresh(&mut self, root: &Path, folder: &str, current: &impl Fn() -> bool) -> io::Result<bool> {
-        let Some(file) = log_file(root, folder)? else {
-            let changed = !self.entries.is_empty();
-            *self = Self::default();
-            return Ok(changed)
-        };
+    fn token(&self) -> Option<u64> { self.binding.map(|b| b.token) }
+
+    fn open_log(&self, root: &Path, folder: &str) -> io::Result<File> {
+        let binding = self.binding.ok_or(io::ErrorKind::NotFound)?;
+        let (file, id) = log_file(root, folder)?.ok_or(io::ErrorKind::NotFound)?;
+        if id != binding.file { return Err(io::ErrorKind::NotFound.into()) }
+        Ok(file)
+    }
+
+    fn refresh(&mut self, root: &Path, folder: &str, current: &impl Fn() -> bool) -> io::Result<Refresh> {
         let dir = root.join(folder).join("journal");
+        loop {
+            let Some((file, id)) = log_file(root, folder)? else {
+                let replaced = self.binding.is_some();
+                *self = Self::default();
+                return Ok(if replaced { Refresh::Replaced } else { Refresh::Unchanged })
+            };
+            let incarnation = read_incarnation(&dir)?;
+            if missing(id.matches_path(&dir.join(LOG)))?.is_none_or(|same| same == Some(false)) {
+                if !current() { return Ok(Refresh::Unchanged) }
+                continue
+            }
+            if self.binding.is_some_and(|b| b.file == id && b.incarnation == incarnation) {
+                return self.scan(&dir, &file, current)
+            }
+            // Publish a new binding only after its scan succeeds. A transient read
+            // error must not turn the replacement notification into an ordinary append.
+            let mut next = Self { binding: Some(Binding::new(incarnation, id)), ..Self::default() };
+            let scanned = next.scan(&dir, &file, current)?;
+            let change = if self.binding.is_some() { Refresh::Replaced } else { scanned };
+            *self = next;
+            return Ok(change)
+        }
+    }
+
+    fn scan(&mut self, dir: &Path, file: &File, current: &impl Fn() -> bool) -> io::Result<Refresh> {
         let mut changed = false;
         loop {
             let known = self.provisional.is_empty().then_some(self.scanned);
-            let boundary = live::read_boundary(&dir, &file, known)?;
-            changed |= self.scan_to(&file, boundary, current)?;
-            if boundary.still_current(&dir, &file)? || !current() { return Ok(changed) }
+            let boundary = live::read_boundary(dir, file, known)?;
+            changed |= self.scan_to(file, boundary, current)?;
+            if boundary.still_current(dir, file)? || !current() {
+                return Ok(if changed { Refresh::Changed } else { Refresh::Unchanged })
+            }
         }
     }
 
@@ -273,7 +357,7 @@ impl Index {
             (&mut file).take(len).read_to_end(&mut actual)?;
             reset = actual != self.provisional;
         }
-        if reset { *self = Self::default(); }
+        if reset { *self = Self { binding: self.binding, ..Self::default() }; }
         if boundary.settled { self.provisional = Vec::new(); }
         let old_count = self.entries.len();
         if end > self.scanned {
@@ -333,15 +417,16 @@ impl Index {
     fn page(&self, root: &Path, target: &Target, filter: Filter, anchor: Option<Key>, inclusive: bool, size: usize,
         current: &impl Fn() -> bool) -> io::Result<Answer> {
         use std::ops::Bound::{Excluded, Included, Unbounded};
-        if anchor.as_ref().is_some_and(|k| k.folder != target.folder) { return Ok(Answer::NotFound) }
+        if anchor.as_ref().is_some_and(|k| k.folder != target.folder || Some(k.journal) != self.token()) { return Ok(Answer::NotFound) }
         let upper = anchor.map_or(Unbounded, |k| if inclusive { Included(k.position) } else { Excluded(k.position) });
         let mut matching = self.entries.range((Unbounded, upper)).rev()
             .take_while(|_| current()).filter(|(_, entry)| self.matches(entry, filter));
         let mut rows = Vec::new();
         let mut file = None;
-        let key = |position| Key { folder: target.folder.clone(), position };
+        let Some(journal) = self.token() else { return Ok(Answer::Page { rows, next: None }) };
+        let key = |position| Key { folder: target.folder.clone(), journal, position };
         for (&pos, entry) in matching.by_ref().take(size) {
-            if file.is_none() { file = log_file(root, &target.folder)?.map(BufReader::new); }
+            if file.is_none() { file = missing(self.open_log(root, &target.folder))?.map(BufReader::new); }
             let Some(input) = &mut file else { return Ok(Answer::NotFound) };
             let record = self.record(input, pos)?;
             let title = match entry.kind {
@@ -385,15 +470,15 @@ struct Store {
 }
 
 impl Store {
-    fn refresh(&mut self, root: &Path, target: &Target, current: &impl Fn() -> bool) -> io::Result<bool> {
+    fn refresh(&mut self, root: &Path, target: &Target, current: &impl Fn() -> bool) -> io::Result<Refresh> {
         self.folders.entry(target.folder.clone()).or_default().refresh(root, &target.folder, current)
     }
 
     fn detail(&mut self, root: &Path, target: &Target, key: Key, current: &impl Fn() -> bool) -> io::Result<Answer> {
         let Some(index) = self.folders.get(&target.folder) else { return Ok(Answer::NotFound) };
-        if key.folder != target.folder { return Ok(Answer::NotFound) }
+        if key.folder != target.folder || Some(key.journal) != index.token() { return Ok(Answer::NotFound) }
         let Some(entry) = index.entries.get(&key.position) else { return Ok(Answer::NotFound) };
-        let Some(file) = log_file(root, &key.folder)? else { return Ok(Answer::NotFound) };
+        let Some(file) = missing(index.open_log(root, &key.folder))? else { return Ok(Answer::NotFound) };
         let mut input = BufReader::new(file);
         let record = index.record(&mut input, key.position)?;
         let mut partner = Partner::None;
@@ -401,7 +486,7 @@ impl Store {
             let pos = if entry.kind == Kind::Call { index.dones.get(&id.get()).copied() }
                 else { index.calls.get(&id.get()).map(|c| c.0) };
             partner = match pos {
-                Some(position) => Partner::Found { key: Key { folder: key.folder, position }, record: index.record(&mut input, position)? },
+                Some(position) => Partner::Found { key: Key { position, ..key }, record: index.record(&mut input, position)? },
                 None => Partner::NotFound,
             }
         } else if let Some((folder, reference)) = index.foreign.get(&key.position).cloned() {
@@ -413,8 +498,8 @@ impl Store {
                 let foreign = self.folders.entry(folder.clone()).or_default();
                 foreign.refresh(root, &folder, current)?;
                 if let Some(&position) = foreign.references.get(reference.as_ref()) {
-                    if let Some(file) = log_file(root, &folder)? {
-                        partner = Partner::Found { key: Key { folder, position }, record: foreign.record(&mut BufReader::new(file), position)? };
+                    if let (Some(journal), Some(file)) = (foreign.token(), missing(foreign.open_log(root, &folder))?) {
+                        partner = Partner::Found { key: Key { folder, journal, position }, record: foreign.record(&mut BufReader::new(file), position)? };
                     }
                 }
             }
@@ -448,15 +533,18 @@ pub(crate) struct Browse<'a> {
 }
 
 impl Browse<'_> {
+    pub(crate) fn journal(&self) -> Option<u64> { self.store.folders.get(&self.target.folder)?.token() }
+
     /// Only the selected row in the watched plate. Rebuilding never needs a linked
     /// call's contents, even when the record has a partner in another journal.
-    pub(crate) fn replay_record(&self, key: &Key) -> io::Result<Value> {
+    pub(crate) fn replay_record(&self, key: &Key) -> io::Result<(Value, VerifiedLog)> {
         let missing = || io::Error::from(io::ErrorKind::NotFound);
-        if key.folder != self.target.folder { return Err(missing()) }
+        if key.folder != self.target.folder || Some(key.journal) != self.journal() { return Err(missing()) }
         let index = self.store.folders.get(&key.folder).ok_or_else(missing)?;
         if !index.entries.contains_key(&key.position) { return Err(missing()) }
-        let file = log_file(self.root, &key.folder)?.ok_or_else(missing)?;
-        index.record(&mut BufReader::new(file), key.position)
+        let file = index.open_log(self.root, &key.folder)?;
+        let log = VerifiedLog { file: file.try_clone()?, binding: index.binding.ok_or_else(missing)? };
+        Ok((index.record(&mut BufReader::new(file), key.position)?, log))
     }
 
     pub fn page(&self, filter: Filter, before: Option<Key>, count: usize) -> io::Result<(Vec<Row>, Option<Key>)> {
@@ -477,7 +565,7 @@ impl Browse<'_> {
     pub fn changed_by(&self, call: u64, end: u64) -> io::Result<Vec<String>> {
         let Some(index) = self.store.folders.get(&self.target.folder) else { return Ok(Vec::new()) };
         let Some(positions) = index.effects.get(&call) else { return Ok(Vec::new()) };
-        let file = log_file(self.root, &self.target.folder)?.ok_or(io::ErrorKind::NotFound)?;
+        let file = index.open_log(self.root, &self.target.folder)?;
         let mut file = BufReader::new(file);
         let mut names = std::collections::BTreeSet::new();
         for &position in positions.iter().take_while(|_| (self.current)()) {
@@ -555,7 +643,8 @@ impl Worker {
                 })
             } else { refresh() }).and_then(|changed| {
                 if !active() { return Ok(None) }
-                if changed || opened || last_error.is_some() { watch.reply(Answer::Changed); }
+                if changed == Refresh::Replaced { watch.reply(Answer::Replaced); }
+                else if changed == Refresh::Changed || opened || last_error.is_some() { watch.reply(Answer::Changed); }
                 if let Some(f) = query.take() {
                     f(Ok(Browse { root: &self.root, target: &watch.target, store: &mut store, current: &active }));
                     return Ok(None)
@@ -679,6 +768,13 @@ impl Reader {
 
 impl Drop for Reader {
     fn drop(&mut self) { self.generation.fetch_add(1, Ordering::Release); }
+}
+
+#[cfg(test)]
+pub(crate) fn test_token(root: &Path, folder: &str) -> u64 {
+    let mut index = Index::default();
+    index.refresh(root, folder, &|| true).unwrap();
+    index.token().unwrap()
 }
 
 #[cfg(test)]

@@ -412,7 +412,7 @@ fn switching_plate_during_scan_discards_the_old_generation() {
 pub(in crate::journal) fn check_foreign(root: &Path, folder: &str, order: u64, origin: &str, expected: &Value) {
     let mut reader = start(root, folder);
     assert_eq!(count(&mut reader, Filter { actor: Some(Actor::Person), kind: Some(Kind::Call) }), 1);
-    let key = Key { folder: folder.into(), position: Position::Order(order) };
+    let key = Key { folder: folder.into(), journal: test_token(root, folder), position: Position::Order(order) };
     let Answer::Detail { partner: Partner::Found { key, record }, .. } = ask(&mut reader, Request::Detail(key))
         else { panic!("foreign effect must open the originating call") };
     assert_eq!(&*key.folder, origin);
@@ -575,7 +575,7 @@ fn diff_and_copy_ignore_a_zero_count_marker_and_reject_a_late_unwritten_range() 
 
     let mut store = Store::default();
     let target = Target { folder: folder.clone(), generation: 1 };
-    let key = Key { folder: folder.clone(), position: Position::Order(4) };
+    let key = Key { folder: folder.clone(), journal: test_token(&root, &folder), position: Position::Order(4) };
     store.folders.entry(folder.clone()).or_default().refresh(&root, &folder, &|| true).unwrap();
     let check = |store: &mut Store, shown: Option<&Arc<DiffVersion>>, rendered| {
         let b = Browse { root: &root, target: &target, store, current: &|| true };
@@ -743,7 +743,7 @@ fn journal_unsaved_session_browse_copy_recover_and_tool_isolation() {
     until!(page.sessions.len() == 1);
     browser.action(&Act::BrowseSession(folder.into()), &mut page);
     until!(page.rows.len() == rows.len());
-    let key = RecordKey { folder: folder.into(), number: packed(1, 9), damaged: false };
+    let key = RecordKey { folder: folder.into(), journal: page.rows[0].key.journal, number: packed(1, 9), damaged: false };
     browser.action(&Act::Select(key), &mut page);
     until!(page.count == 1);
     assert!(page.diff_session(0).is_some(), "the session's text edit must open a diff");
@@ -752,7 +752,7 @@ fn journal_unsaved_session_browse_copy_recover_and_tool_isolation() {
     until!({ clipboard = browser.take_clipboard(); clipboard.is_some() });
     assert!(clipboard.unwrap().starts_with("patch "), "the session's direct edit copies as a patch");
 
-    let rec = |f: &str, order| obj(vec![("folder", s(f)), ("order", Value::Int(order))]);
+    let rec = |f: &str, order| obj(vec![("folder", s(f)), ("journal", s(format!("{:016x}", test_token(&store.root, f)))), ("order", Value::Int(order))]);
     browser.tool(&mut calls, 7, "journal_list", &obj(vec![]));
     until!(calls.answers.contains_key(&7));
     let list = parse(calls.answers.remove(&7).unwrap().text.as_bytes()).unwrap();

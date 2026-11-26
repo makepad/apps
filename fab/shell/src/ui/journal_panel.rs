@@ -35,6 +35,7 @@ struct ShownDiff {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecordKey {
+    pub journal: u64,
     pub folder: Arc<str>,
     pub number: u64,
     /// A damaged line has a byte offset instead of an order.
@@ -126,7 +127,7 @@ impl RecordKey {
         let Some(a) = anchor else { return false };
         let b = through.unwrap_or(a);
         let position = |k: &RecordKey| (k.damaged, k.number);
-        self.folder == a.folder && (position(a).min(position(b))..=position(a).max(position(b))).contains(&position(self))
+        self.folder == a.folder && self.folder == b.folder && self.journal == a.journal && self.journal == b.journal && (position(a).min(position(b))..=position(a).max(position(b))).contains(&position(self))
     }
 }
 

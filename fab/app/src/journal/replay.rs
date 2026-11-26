@@ -235,15 +235,26 @@ struct Archive {
 }
 
 impl Archive {
-    fn read(dir: &Path, upto: Option<u64>) -> io::Result<Self> {
-        let mut file = open_regular(&dir.join(LOG))?.ok_or(io::ErrorKind::NotFound)?;
+    fn read(dir: &Path, upto: Option<u64>, source: Option<&reader::VerifiedLog>) -> io::Result<Self> {
+        let opened;
+        let mut file = match source {
+            Some(log) => &log.file,
+            None => {
+                opened = open_regular(&dir.join(LOG))?.ok_or(io::ErrorKind::NotFound)?;
+                &opened
+            }
+        };
         loop {
-            let boundary = live::read_boundary(dir, &file, None)?;
+            // A pool job may start after the selected journal was moved. Keep
+            // using the verified handle even when a contended sample needs a retry.
+            if let Some(log) = source { log.require_current(dir)?; }
+            file.rewind()?;
+            let boundary = live::read_boundary(dir, file, None)?;
             // Under the shared sample no cooperating writer is mid-row, so an unterminated
             // tail is a dead writer's tear. Only a contended sample may hold a row in flight.
-            let archive = Self::read_prefix(&file, boundary.end, upto, boundary.settled || boundary.repairing)?;
-            if boundary.still_current(dir, &file)? { return Ok(archive) }
-            file.rewind()?;
+            let archive = Self::read_prefix(file, boundary.end, upto, boundary.settled || boundary.repairing)?;
+            if let Some(log) = source { log.require_current(dir)?; }
+            if boundary.still_current(dir, file)? { return Ok(archive) }
         }
     }
 
@@ -419,7 +430,7 @@ pub(super) fn snapshot(dir: &Path, file: impl Read, through: u64, end: u64, base
 }
 
 pub(super) fn state(journal: &Path, upto: Option<u64>, into: &Path, progress: &mut dyn FnMut(&Step)) -> io::Result<Report> {
-    let archive = Archive::read(journal, upto)?;
+    let archive = Archive::read(journal, upto, None)?;
     let walk = archive.positions.through(upto);
     let mut files = Files::new();
     let mut steps = 0;
@@ -1040,12 +1051,12 @@ impl Counts {
 pub(crate) type WalkProgress<'a> = dyn FnMut(usize, usize) -> io::Result<()> + 'a;
 
 pub fn replay(request: Request<'_>, progress: &mut dyn FnMut(&Step)) -> io::Result<Report> {
-    replay_controlled(request, progress, None)
+    replay_controlled(request, progress, None, None)
 }
 
 pub(crate) fn replay_controlled(request: Request<'_>, progress: &mut dyn FnMut(&Step),
-    control: Option<&mut WalkProgress<'_>>) -> io::Result<Report> {
-    let archive = Archive::read(request.journal, request.upto)?;
+    control: Option<&mut WalkProgress<'_>>, source: Option<&reader::VerifiedLog>) -> io::Result<Report> {
+    let archive = Archive::read(request.journal, request.upto, source)?;
     let walk = archive.positions.through(request.upto);
     // Check the whole selected opening, including files created by a later effect,
     // before claiming a destination or running code from the plate.

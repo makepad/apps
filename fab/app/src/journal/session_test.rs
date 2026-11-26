@@ -370,10 +370,10 @@ fn journal_planner_gestures_replay_the_gestures_document_hashes() {
     let mut reader = Reader::start(&cx.thread_spawner(), root.clone()).unwrap();
     let watch = reader.select("gesture").unwrap();
     let (a,b) = rotate.unwrap();
-    let key = move |order| Key { folder: watch.folder.clone(), position: Position::Order(order) };
     let (tx, rx) = std::sync::mpsc::channel();
     reader.query(move |browse| {
         let bview = browse.unwrap();
+        let key = |order| Key { folder: watch.folder.clone(), journal: bview.journal().unwrap(), position: Position::Order(order) };
         tx.send(bview.script(&key(a), &key(b), Filter::default(), bview.complete_end()).unwrap()).unwrap();
     }).unwrap();
     let until = Instant::now() + HANG_GUARD;

@@ -94,6 +94,10 @@ pub(super) fn open_regular(path: &Path) -> io::Result<Option<File>> {
 }
 
 fn open_regular_with(path: &Path, options: &mut OpenOptions) -> io::Result<Option<File>> {
+    Ok(open_regular_with_metadata(path, options)?.map(|(file, _)| file))
+}
+
+fn open_regular_with_metadata(path: &Path, options: &mut OpenOptions) -> io::Result<Option<(File, fs::Metadata)>> {
     let before = match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_file() => meta,
         Ok(_) => return Err(invalid()),
@@ -120,7 +124,7 @@ fn open_regular_with(path: &Path, options: &mut OpenOptions) -> io::Result<Optio
     }
     #[cfg(not(unix))]
     let _ = before;
-    Ok(Some(file))
+    Ok(Some((file, opened)))
 }
 
 #[cfg(windows)]
@@ -135,22 +139,44 @@ fn file_id(file: &File) -> io::Result<(u32, u64)> {
     Ok((info.dwVolumeSerialNumber, (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow)))
 }
 
-fn same_file(file: &File, path: &Path) -> io::Result<Option<bool>> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileId(u64, u64);
+
+impl FileId {
     #[cfg(unix)]
-    {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
         use std::os::unix::fs::MetadataExt;
-        let named = fs::symlink_metadata(path)?;
-        let held = file.metadata()?;
-        Ok(Some(named.is_file() && (held.dev(), held.ino()) == (named.dev(), named.ino())))
+        Self(meta.dev() as u64, meta.ino())
     }
-    #[cfg(windows)]
-    {
-        let named = open_regular(path)?.ok_or(io::ErrorKind::NotFound)?;
-        Ok(Some(file_id(file)? == file_id(&named)?))
+
+    fn of(file: &File) -> io::Result<Self> {
+        #[cfg(unix)]
+        { Ok(Self::from_metadata(&file.metadata()?)) }
+        #[cfg(windows)]
+        { let (volume, index) = file_id(file)?; Ok(Self(volume.into(), index)) }
+        // Fab journals run on Unix and Windows.
+        #[cfg(not(any(unix, windows)))]
+        { let _ = file; Ok(Self(0, 0)) }
     }
-    // Fab journals run on Unix and Windows. Other targets have no file identity check.
-    #[cfg(not(any(unix, windows)))]
-    { let _ = (file, path); Ok(None) }
+
+    fn matches_path(self, path: &Path) -> io::Result<Option<bool>> {
+        #[cfg(unix)]
+        {
+            let named = fs::symlink_metadata(path)?;
+            Ok(Some(named.is_file() && self == Self::from_metadata(&named)))
+        }
+        #[cfg(windows)]
+        {
+            let named = open_regular(path)?.ok_or(io::ErrorKind::NotFound)?;
+            Ok(Some(self == Self::of(&named)?))
+        }
+        #[cfg(not(any(unix, windows)))]
+        { let _ = path; Ok(None) }
+    }
+}
+
+fn same_file(file: &File, path: &Path) -> io::Result<Option<bool>> {
+    FileId::of(file)?.matches_path(path)
 }
 
 fn require_same(file: &File, path: &Path) -> io::Result<()> {

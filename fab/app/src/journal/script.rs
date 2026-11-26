@@ -23,9 +23,10 @@ struct Selection<'a> {
 impl Browse<'_> {
     fn selection(&self, end: u64) -> io::Result<Selection<'_>> {
         if end > self.complete_end() { return Err(invalid()) }
+        let index = self.store.folders.get(&self.target.folder).ok_or_else(invalid)?;
         Ok(Selection {
-            index: self.store.folders.get(&self.target.folder).ok_or_else(invalid)?,
-            file: BufReader::new(log_file(self.root, &self.target.folder)?.ok_or(io::ErrorKind::NotFound)?),
+            index,
+            file: BufReader::new(index.open_log(self.root, &self.target.folder)?),
             dir: self.root.join(&*self.target.folder).join("journal"), end, positions: None, current: self.current,
         })
     }
@@ -34,7 +35,7 @@ impl Browse<'_> {
         if from.folder != self.target.folder || to.folder != from.folder || end > self.complete_end() { return Err(invalid()) }
         let index = self.store.folders.get(&from.folder).ok_or_else(invalid)?;
         for key in [from, to] {
-            if !index.entries.get(&key.position).is_some_and(|e| e.offset < end) { return Err(io::ErrorKind::NotFound.into()) }
+            if Some(key.journal) != index.token() || !index.entries.get(&key.position).is_some_and(|e| e.offset < end) { return Err(io::ErrorKind::NotFound.into()) }
         }
         let mut positions = Vec::new();
         for (&pos, entry) in index.entries.range(from.position.min(to.position)..=from.position.max(to.position)) {

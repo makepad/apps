@@ -189,7 +189,7 @@ mod tests {
             by: ProposalAuthor::Local(By::Person), state: ProposalState::Ready, design: Some(design.clone()), run: Arc::default(),
             docs: Arc::default(), boards: Arc::new(vec![ProposalBoard { unit: unit.id, fills: Arc::default(),
                 pending_zones: Arc::from([board.zones[0].id]) }]), sheets: Arc::default(),
-            created: Arc::new(vec![Sel::Comp(CompRef { board: unit.id, comp: part.comp })]), checks: None });
+            created: Arc::new(vec![Sel::Comp(CompRef { board: unit.id, comp: part.comp })]), checks: None, requirements: None });
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let pane = cx.with_vm(|vm| {
             makepad_widgets_core::script_mod_with(vm, Default::default(), &[makepad_widgets_pickers::pickers_mod]);

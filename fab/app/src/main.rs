@@ -1016,6 +1016,14 @@ impl App {
         changed
     }
 
+    fn check_elec_plate(docs: &fab_model::Docs, action: &str) -> Result<(), &'static str> {
+        if docs.is_empty() && !matches!(action, "elec.req.list" | "elec.req.add" | "elec.req.wish"
+            | "elec.step.list" | "elec.step.propose" | "elec.doc.list") {
+            return Err("This plate has no electronics: it has no electronics documents.");
+        }
+        Ok(())
+    }
+
     /// `fab.elec_read` / `fab.elec_edit` call `id`: its `action` with its `args` run through
     /// the electronics host as the caller (`ElecHost::run_action`), the path a person's command takes
     /// too. `help` answers an action's entry from the catalog. The answer comes through
@@ -1059,8 +1067,8 @@ impl App {
                 None => format!("fab.{tool} has no action {action}; it has {}", names()),
             });
         }
-        if self.status.docs.is_empty() {
-            return refuse(&mut self.calls, "This plate has no electronics: it has no electronics documents.".into());
+        if let Err(why) = Self::check_elec_plate(&self.status.docs, action) {
+            return refuse(&mut self.calls, why.into());
         }
         // What the person typed lands first, as before a bed switch.
         self.send_typing();
@@ -1106,8 +1114,8 @@ impl App {
             (Some(_), None) => return refuse(&mut self.calls, "edits: an array of {old new}"),
             (None, None) => return refuse(&mut self.calls, "give edits: [{old new}], or the whole text"),
         };
-        if self.status.docs.is_empty() {
-            return refuse(&mut self.calls, "This plate has no electronics: it has no electronics documents.");
+        if let Err(why) = Self::check_elec_plate(&self.status.docs, fab_ai::ELEC_TEXT_TOOL) {
+            return refuse(&mut self.calls, why);
         }
         // What the person typed lands first: the call's revision is checked against it.
         self.send_typing();
@@ -4655,7 +4663,7 @@ impl App {
         let before = self.state.print.sending.len();
         let mut changed = self.printing.action(&mut self.state.print, a, self.plate.as_ref());
         if changed { self.state.print.bump(); }
-        let printer_only = matches!(a, A::AskPrint(_) | A::AskStop(..) | A::SetPrintOption(..) | A::SendToPrinter { .. } | A::SendResin { .. } | A::CancelSend(_) | A::CloseJob | A::PrinterControl(..) | A::PickJob(_) | A::AskStartJob(_) | A::StartJob(_) | A::RemoveJob(_));
+        let printer_only = matches!(a, A::AskPrint(_) | A::AskStop(..) | A::SetPrintOption(..) | A::SendToPrinter { .. } | A::SendResin { .. } | A::CancelSend(_) | A::CloseJob | A::PrinterControl(..) | A::PickJob(_) | A::AskStartJob(_) | A::StartJob { .. } | A::RemoveJob(_));
         // Start print went: Monitor shows it from here on.
         if matches!(a, A::SendToPrinter { .. }) && self.state.print.sending.len() > before {
             cx.action(ShellAction::SetWorkspace(Workspace::Monitor));
@@ -4678,6 +4686,10 @@ impl App {
             }
         }
         changed |= fab::print::apply(&mut self.state.print, a);
+        if matches!(a, A::StartJob { ticket, .. } if ticket.printer != self.state.print.links.picked) {
+            cx.redraw_all();
+            return changed;
+        }
         if let fab::print::PrintAction::Overhangs(on) = a {
             if let Some(host) = &mut self.host { host.overhangs(*on); }
         }
@@ -5422,7 +5434,8 @@ impl MatchEvent for App {
                 changed |= self.dispatch(cx, a);
                 follow |= shows_workspace(a);
             }
-            follow |= action.downcast_ref::<fab::print::PrintAction>().is_some();
+            follow |= action.downcast_ref::<fab::print::PrintAction>().is_some_and(|a|
+                !matches!(a, fab::print::PrintAction::StartJob { ticket, .. } if ticket.printer != self.state.print.links.picked));
             if let Some(FileDialogAction::FileSelected { id, paths }) = action.downcast_ref::<FileDialogAction>() {
                 if *id == live_id!(fab_import) {
                     for path in paths { cx.action(ShellAction::ImportFile(path.clone())); }

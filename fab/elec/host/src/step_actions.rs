@@ -16,7 +16,18 @@ checks: {..}
     kind: text
     severity: text
     count: int
-  pending: bool",
+  pending: bool
+requirements: {..}  the person's requirements judged on the proposed design; absent when the project has none
+  pass: int
+  fail: int
+  unknown: int
+  waived: int
+  failures: [{..}]  each requirement the proposal breaks
+    name: text  the person's words
+    why: text  what was measured and the bound it breaks
+  unjudged: [{..}]  each requirement the proposal cannot settle yet
+    name: text
+    why: text",
     fields: &[
         FieldDef { name: "slot", kind: FieldKind::Text, required: true, default: "",
             help: "The stage and scope, such as requirements or schematic:power. A new proposal replaces the pending one in this slot." },
@@ -51,7 +62,18 @@ pub const LIST: ActionDef = ActionDef {
       kind: text
       severity: text
       count: int
-    pending: bool",
+    pending: bool
+  requirements: {..}  the person's requirements judged on the proposed design; absent when the project has none
+    pass: int
+    fail: int
+    unknown: int
+    waived: int
+    failures: [{..}]  each requirement the proposal breaks
+      name: text  the person's words
+      why: text  what was measured and the bound it breaks
+    unjudged: [{..}]  each requirement the proposal cannot settle yet
+      name: text
+      why: text",
     fields: &[], inputs: &[], risk: Risk::Read, keys: "",
 };
 

@@ -12,6 +12,7 @@ use makepad_widgets::makepad_platform::thread::{SubmitError, TaskError};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::task::Poll;
 
 /// A tool's answer: now, or when job `id` is done.
 pub enum Answer {
@@ -57,6 +58,14 @@ impl<T> RequestJob<T> {
     ) -> Result<Self, SubmitError> where T: Send + 'static {
         let worker = control.clone();
         let frame = cx.task_pool().submit_frame_job(Class::Visible, move || work(&worker))?;
+        Ok(Self { frame, control: Some(control) })
+    }
+
+    fn submit_stepped<F>(cx: &Cx, control: PrepareControl,
+        start: impl FnOnce(PrepareControl) -> F + Send + 'static,
+    ) -> Result<Self, SubmitError> where F: FnMut() -> Poll<T> + 'static, T: Send + 'static {
+        let worker = control.clone();
+        let frame = cx.task_pool().submit_stepped_frame_job(Class::Visible, move || { let mut step = start(worker); std::future::poll_fn(move |_| step()) })?;
         Ok(Self { frame, control: Some(control) })
     }
 
@@ -259,13 +268,21 @@ impl Jobs {
     pub(crate) fn submit_tool(&mut self, cx: &Cx, kind: &'static str, revision: Option<u64>, control: Option<PrepareControl>,
         work: impl FnOnce() -> Result<PreparedTool, String> + Send + 'static,
     ) -> Answer {
+        self.start_tool(kind, revision, || {
+            cx.task_pool().submit_frame_job(Class::Visible, work).map(|frame| RequestJob { frame, control })
+        })
+    }
+
+    fn start_tool(&mut self, kind: &'static str, revision: Option<u64>,
+        submit: impl FnOnce() -> Result<RequestJob<Result<PreparedTool, String>>, SubmitError>,
+    ) -> Answer {
         if let Some(index) = self.tools.iter().position(|pending| pending.kind == kind) {
             let mut old = self.tools.remove(index);
             old.job.cancel();
             self.panel_answer(old.id, Err("superseded".into()));
         }
-        let job = match cx.task_pool().submit_frame_job(Class::Visible, work) {
-            Ok(frame) => RequestJob { frame, control },
+        let job = match submit() {
+            Ok(job) => job,
             Err(error) => return refused(error.to_string()),
         };
         let id = self.panel_request();
@@ -301,9 +318,13 @@ impl Jobs {
 
 
     pub fn spawn(&mut self, cx: &Cx, class: Class, control: Option<PrepareControl>, work: impl FnOnce() -> JobResult + Send + 'static) -> u64 {
+        self.start_job(|| cx.task_pool().submit_frame_job(class, work).map(|frame| RequestJob { frame, control }))
+    }
+
+    fn start_job(&mut self, submit: impl FnOnce() -> Result<RequestJob<JobResult>, SubmitError>) -> u64 {
         let id = self.panel_request();
-        match cx.task_pool().submit_frame_job(class, work) {
-            Ok(frame) => self.pending.push((id, RequestJob { frame, control })),
+        match submit() {
+            Ok(job) => self.pending.push((id, job)),
             Err(error) => self.finish_job(id, Err(error.to_string())),
         }
         id
@@ -467,6 +488,138 @@ pub fn check(source_text: &str, control: &makepad_score_live::PrepareControl) ->
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_new_revision_cancels_a_sliced_map_callback() {
+        use super::Desk;
+        use makepad_score_live::model::LoadResult;
+        use std::{task::Poll, time::Duration};
+
+        let mut desk = Desk::default();
+        desk.loads.submit(1, "[1].map(fn(v) { loop {} })\n", |job| job.cancel());
+        // Drive the desk's worker closure one slice at a time, as a page without workers does.
+        let mut worker = None;
+        desk.loads.start(|request| {
+            worker = Some(Desk::revision_steps(request, Duration::ZERO));
+            None
+        });
+        let mut step = worker.unwrap();
+        for _ in 0..4 {
+            assert!(step().is_pending() && desk.loads.pending(), "the callback keeps the desk revision loading between polls");
+        }
+        desk.loads.submit(2, "Score{}\n", |job| job.cancel());
+        assert!(matches!(step(), Poll::Ready(LoadResult::Cancelled)), "superseding the revision stops its suspended evaluation on the next poll");
+    }
+
+    #[test]
+    fn transport_stop_cancels_the_visible_evaluation_and_keeps_the_applied_score() {
+        use super::*;
+        use crate::desk::{LoadActivity, LoadCaption, LoadResult, INIT_STATUS_DELAY};
+        use std::{sync::mpsc::channel, time::{Duration, Instant}};
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut view = cx.with_vm(View::script_new);
+        let label = WidgetRef::new_with_inner(Box::new(cx.with_vm(Label::script_new)));
+        let badge = WidgetRef::new_with_inner(Box::new(cx.with_vm(Label::script_new)));
+        view.children.push((live_id!(score_init), label.clone()));
+        view.children.push((live_id!(score_state), badge.clone()));
+        let ui = WidgetRef::new_with_inner(Box::new(view));
+        set_ui_root(&mut cx, &ui);
+        let mut desk = Desk::default();
+        desk.slot = makepad_score_live::node::slot("test_desk_stop");
+        let pool = cx.task_pool();
+        desk.load_pool = Some(pool.clone());
+        let timeout = Duration::from_secs(10);
+        let edit = |desk: &mut Desk, source: &str| {
+            desk.revision += 1;
+            desk.source = source.into();
+            assert!(desk.loads.submit(desk.revision, source, |job| job.cancel()), "a new edit gets its own word");
+        };
+        let apply = |desk: &mut Desk, cx: &mut Cx| {
+            let deadline = Instant::now() + timeout;
+            while !desk.poll_load(cx) {
+                assert!(desk.loads.pending(), "the finite score must be valid: {:?}", desk.loads.diags);
+                assert!(Instant::now() < deadline, "the finite edit must load and apply");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        edit(&mut desk, "use mod.score.*\nlet clock = Clock{}\nScore{label: \"First\" clock}");
+        apply(&mut desk, &mut cx);
+        let good = desk.revision;
+        let shaders = desk.loads.shaders.clone().unwrap();
+        desk.note_fields.push(("pad".into(), "amp".into(), "wired".into()));
+        desk.pump_caption(&mut cx, &ui);
+        assert!(badge.text().starts_with("Loaded"), "plan notes badge the applied revision");
+        desk.sync_tracker_model(&mut cx, &ui);
+        assert!(desk.tracker.rx.is_some(), "the applied revision gets its played parts");
+
+        let runaway = "[1].map(fn(v) { loop {} })";
+        edit(&mut desk, runaway);
+        desk.sync_tracker_model(&mut cx, &ui);
+        assert!(desk.tracker.rx.is_none(), "a draft that has not loaded starts no second evaluation of its own");
+        desk.document.title = "Draft".into();
+        let (entered, inside) = channel();
+        let (release, resume) = channel();
+        let (finished, outcome) = channel();
+        let mut token = None;
+        desk.loads.start(|request| {
+            desk.loading = Some(request.clone());
+            let job = pool.submit_frame_job(Class::Visible, move || {
+                let mut step = Desk::revision_steps(request, Duration::ZERO);
+                assert!(step().is_pending(), "the runaway yields a slice");
+                entered.send(()).unwrap();
+                resume.recv_timeout(timeout).expect("the test releases the suspended revision");
+                let Poll::Ready(result) = step() else { panic!("Stop must end the very next slice") };
+                finished.send(matches!(result, LoadResult::Cancelled)).unwrap();
+                result
+            }).unwrap();
+            token = Some(job.token());
+            Some(job)
+        });
+        inside.recv_timeout(timeout).expect("the evaluation started");
+        desk.update_audio_status(&mut cx, &ui, 0.0);
+        desk.stop(&mut cx, &ui);
+        assert!(desk.loads.pending(), "Stop during the caption delay leaves the evaluation alone");
+        desk.show_load_caption(&mut cx, &ui, Some(LoadCaption::Running(LoadActivity::Initialising)));
+        desk.stop(&mut cx, &ui);
+        assert!(desk.loads.pending(), "an init caption is not a document Stop");
+        desk.update_audio_status(&mut cx, &ui, INIT_STATUS_DELAY);
+        assert_eq!(label.text(), "Still evaluating…", "the transport sees the running document's caption");
+        desk.transport(true);
+        desk.stop(&mut cx, &ui);
+        release.send(()).unwrap();
+        assert!(outcome.recv_timeout(timeout).unwrap(), "the document answers Cancelled");
+        assert!(token.unwrap().is_cancelled() && !desk.loads.pending() && desk.loading.is_none(), "Stop clears the job and the wanted revision together");
+        assert!(!desk.engine.playing(), "the same Stop still stops playback");
+        desk.send();
+        assert!(!desk.loads.pending() && !desk.poll_load(&mut cx), "an incidental send cannot restart or apply the stopped revision");
+        assert_eq!(label.text(), "Evaluation stopped", "the status belongs to the stopped draft");
+        assert_eq!(desk.source, runaway, "Stop keeps the typed source");
+        assert_eq!(desk.loads.applied.as_ref().unwrap().revision, good, "the applied revision stays accepted");
+        assert_eq!(desk.doc.as_ref().unwrap().label, "First", "the accepted document stays installed");
+        assert_eq!(desk.applied_title, "First", "the draft's title never becomes the applied title");
+        assert!(Arc::ptr_eq(&shaders, desk.loads.shaders.as_ref().unwrap()), "the accepted shader programs stay installed");
+        assert_eq!(desk.note_fields[0].2, "wired", "the playing generation keeps its plan notes");
+        desk.pump_caption(&mut cx, &ui);
+        assert!(!badge.text().contains("Loaded"), "the old plan notes cannot badge the stopped draft as loaded");
+
+        edit(&mut desk, runaway);
+        let mut refused = None;
+        desk.loads.start(|request| { refused = Some(request); None });
+        // The previous frame's evaluation can still be visible when the new submission is refused.
+        desk.show_load_caption(&mut cx, &ui, Some(LoadCaption::Running(LoadActivity::Evaluating)));
+        desk.stop(&mut cx, &ui);
+        let mut step = Desk::revision_steps(refused.unwrap(), Duration::ZERO);
+        assert!(matches!(step(), Poll::Ready(LoadResult::Cancelled)), "Stop reaches a wanted word even before admission");
+        desk.loads.start(|_| panic!("a stopped submission must never retry"));
+
+        edit(&mut desk, "use mod.score.*\nlet clock = Clock{}\nScore{label: \"Next\" clock}");
+        apply(&mut desk, &mut cx);
+        desk.update_audio_status(&mut cx, &ui, Cx::time_now());
+        assert!(desk.shown_activity.is_none(), "the next edit clears the stopped caption");
+        assert_eq!(desk.loads.applied.as_ref().unwrap().revision, desk.revision, "the next revision applies normally");
+        assert_eq!(desk.applied_title, "Next", "the title advances with the new score");
+    }
+
     #[test]
     fn replacing_and_dropping_jobs_cancels_their_score_words() {
         use super::*;
@@ -804,11 +957,16 @@ impl Desk {
         let base = args.get("base_revision").and_then(Json::as_i64);
         match name {
             "score_check" => {
-                let open = self.source.clone();
-                let args = args.clone();
+                let source = match tools::source_of(args, Some(&self.source)) {
+                    Ok(source) => source,
+                    Err(error) => return refused(error),
+                };
                 self.frame = cx.new_next_frame();
-                let control = makepad_score_live::PrepareControl::default();
-                self.jobs.submit_tool(cx, "check", None, Some(control.clone()), move || tools::call("score_check", &args, Some(&open), &control).map(PreparedTool::Reply))
+                self.jobs.start_tool("check", None, || RequestJob::submit_stepped(cx, PrepareControl::default(), move |word| {
+                    makepad_score_live::model::load_steps(source, word, makepad_score_live::EVAL_SLICE, |source, result, word| {
+                        tools::check_after_load(source, result, word).map(PreparedTool::Reply).map_err(|error| error.to_string())
+                    })
+                }))
             }
             "score_guide" | "instrument_search" | "morph_params" | "tandem_params" | "tandem_patches" | "preset_search" => match tools::metadata_only(name, args) {
                 Ok(value) => ok(value),
@@ -925,11 +1083,17 @@ impl Desk {
                 ]))
             }
             "score_listen" => {
+                let source = match tools::source_of(args, Some(&self.source)) {
+                    Ok(source) => source,
+                    Err(error) => return refused(error),
+                };
                 let args = args.clone();
-                let open = self.source.clone();
                 self.frame = cx.new_next_frame();
-                let control = makepad_score_live::PrepareControl::default();
-                Answer::Later(self.jobs.spawn(cx, Class::Visible, Some(control.clone()), move || tools::listen_args(&args, Some(&open), &control).map(|(value, _)| value)))
+                Answer::Later(self.jobs.start_job(|| RequestJob::submit_stepped(cx, PrepareControl::default(), move |word| {
+                    makepad_score_live::model::load_steps(source, word, makepad_score_live::EVAL_SLICE, move |source, result, word| {
+                        tools::listen_args_after_load(&args, source, result, word).map(|(value, _)| value)
+                    })
+                })))
             }
             "score_set" => {
                 let Some(live) = &self.live else { return refused("the score is not loaded") };

@@ -5,12 +5,14 @@
 use crate::edit_actions::check_family;
 use fab_elec_circuit::{CheckKind, Violation};
 use fab_elec_core::{Diag, DocId, Sel, Severity};
+use fab_elec_design::Design;
 use fab_elec_design::action::{ActionDef, FieldDef, FieldKind, Risk};
 use fab_elec_lang::DocKind;
 use fab_elec_req::{BenchFacts, BenchRun, BoardMeasures, CaseFacts, CheckFacts, Facts, Family, FindingFact, Outcome, PrintFacts, Producers, ReqDoc, Report, Status, UnitFacts, Verdict};
 use fab_elec_view::instruments::bench_setup::BenchCheck;
 use fab_elec_view::{DesignSnapshot, DocsView, ReqShown};
 use makepad_widgets_core::makepad_script::syntax::write::quote;
+use std::collections::HashSet;
 use std::fmt::Write;
 use std::sync::Arc;
 
@@ -45,7 +47,15 @@ requirements: [{..}]  in document order
   proposed: text  the reason of a waiver proposed for the person to accept or decline; it waives nothing yet
   was: choice pass|fail|unknown  a waived requirement's status without its waiver
   doc: text  its document
-  line: int  where it is written",
+  line: int  where it is written
+wishes: [{..}]  the person's wishes, listed and never judged; absent when none
+  words: text
+  doc: text
+  line: int
+brief: {..}  the person's brief, verbatim; absent when none
+  words: text
+  doc: text
+  line: int",
     fields: &[FieldDef {
         name: "from", kind: FieldKind::Int { min: 0, max: i64::MAX }, required: false, default: "0",
         help: "The first requirement of the page: a reply's next.",
@@ -87,6 +97,14 @@ pub const REQ_ADD: ActionDef = ActionDef {
     inputs: &[], risk: Risk::Edit, keys: "",
 };
 
+pub const REQ_WISH: ActionDef = ActionDef {
+    name: "elec.req.wish", label: "Add wish", group: "Requirements",
+    help: "Write one of the person's wishes in their words: what they want that Fab does not measure. It is listed and never judged. Never turn a wish into a requirement with a bound the person did not give.",
+    returns: EDIT_RETURNS,
+    fields: &[FieldDef { name: "words", kind: FieldKind::Text, required: true, default: "", help: "The wish in the person's words." }],
+    inputs: &[], risk: Risk::Edit, keys: "",
+};
+
 pub const REQ_REMOVE: ActionDef = ActionDef {
     name: "elec.req.remove",
     label: "Remove requirement",
@@ -120,11 +138,11 @@ pub const REQ_UNWAIVE: ActionDef = ActionDef {
     inputs: &[], risk: Risk::Edit, keys: "",
 };
 
-pub static ACTIONS: &[ActionDef] = &[REQ_LIST, REQ_ADD, REQ_REMOVE, REQ_WAIVE, REQ_UNWAIVE];
+pub static ACTIONS: &[ActionDef] = &[REQ_LIST, REQ_ADD, REQ_WISH, REQ_REMOVE, REQ_WAIVE, REQ_UNWAIVE];
 
 /// Whether `action` is one of the requirement edits [`req_edit`] writes.
 pub fn is_req_edit(action: &str) -> bool {
-    [REQ_ADD.name, REQ_REMOVE.name, REQ_WAIVE.name, REQ_UNWAIVE.name].contains(&action)
+    [REQ_ADD.name, REQ_WISH.name, REQ_REMOVE.name, REQ_WAIVE.name, REQ_UNWAIVE.name].contains(&action)
 }
 
 /// One undoable requirement edit: replace an existing document's text, or add a document.
@@ -135,17 +153,23 @@ pub enum ReqEdit {
 }
 
 /// Write the named requirement's document, or add to the first requirements document. The
-/// first circuit names a project's first requirements document. Only a person grants a waiver.
+/// first circuit names a project's first requirements document, or `device` on a plate without a circuit.
+/// Only a person grants a waiver.
 pub fn req_edit(docs: &DocsView, action: &str, args: &[(String, String)], person: bool) -> Result<ReqEdit, String> {
     use fab_elec_req::write;
     let arg = |key: &str| args.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
     let name = arg("name").unwrap_or("").trim();
-    let add = |text: &str, doc: &ReqDoc| write::add(text, doc, name, arg("measure").unwrap_or(""), arg("bound"));
+    let appends = action == REQ_ADD.name || action == REQ_WISH.name;
+    let add = |text: &str, doc: &ReqDoc| if action == REQ_WISH.name {
+        write::wish(text, doc, arg("words").unwrap_or(""))
+    } else {
+        write::add(text, doc, name, arg("measure").unwrap_or(""), arg("bound"))
+    };
     let texts: Vec<_> = docs.texts.iter().filter(|t| DocKind::of_name(&t.name) == Some(DocKind::Requirements)).collect();
     let Some(&first) = texts.first() else {
-        if action != REQ_ADD.name { return Err("the project has no requirements document yet".into()); }
+        if !appends { return Err("the project has no requirements document yet".into()); }
         let stem = docs.texts.iter().find_map(|t| t.name.strip_suffix(DocKind::Circuit.suffix()))
-            .ok_or("the project has no circuit document to name its requirements document")?;
+            .unwrap_or("device");
         let doc = format!("{stem}{}", DocKind::Requirements.suffix());
         let empty = ReqDoc::default();
         let text = add("", &empty)?;
@@ -153,13 +177,13 @@ pub fn req_edit(docs: &DocsView, action: &str, args: &[(String, String)], person
         return Ok(ReqEdit::New { doc, text });
     };
     let read = |t: &fab_elec_view::DocText| fab_elec_req::read(t.doc, &t.text).0;
-    let target = match action == REQ_ADD.name {
+    let target = match appends {
         true => first,
         false => texts.iter().copied().find(|t| read(t).requirements.iter().any(|r| r.name == name)).unwrap_or(first),
     };
     let doc = read(target);
     let text = match action {
-        "elec.req.add" => add(&target.text, &doc),
+        "elec.req.add" | "elec.req.wish" => add(&target.text, &doc),
         "elec.req.remove" => write::remove(&target.text, &doc, name),
         "elec.req.waive" => write::waive(&target.text, &doc, name, arg("reason").unwrap_or(""), !person),
         "elec.req.unwaive" => write::unwaive(&target.text, &doc, name),
@@ -186,9 +210,22 @@ pub fn requirements(docs: &DocsView) -> (Vec<ReqDoc>, Vec<Diag>) {
 /// What the design and its checks measure, from the shown state (the preview's when one is live),
 /// as `elec.check.list` reads it. The case, bench and slice producers are the app's: this marks
 /// none of them read, and lists the benches by name only ([`app_facts`] adds them).
-/// O(units + findings + benches).
+/// One pass over benches in addition to the board measures and findings below.
 pub fn design_facts(snap: &DesignSnapshot) -> Facts {
-    let design = snap.live();
+    // A finding that waits for a pour's refill is not shown yet: the checks are not current
+    // until it is, so no requirement passes on a list that may still grow.
+    let mut pending: Vec<String> = crate::edit_actions::pending_checks(snap.stale).into_iter().map(str::to_owned).collect();
+    if !snap.awaiting.is_empty() {
+        pending.push("pour refills".into());
+    }
+    let mut facts = measured_facts(snap.live(), &snap.violations.value, &snap.awaiting, pending);
+    facts.benches = snap.benches.iter().map(|bench| BenchFacts { bench: bench.out.name.clone(), run: None }).collect();
+    facts
+}
+
+/// Board measures and current, scoped findings for exactly this design. Walk each board's
+/// outline, placements and components once. Each finding looks up its unit and refill status.
+pub(crate) fn measured_facts(design: &Design, violations: &[Violation], awaiting: &[u64], pending: Vec<String>) -> Facts {
     let units = design.units.iter().map(|unit| UnitFacts {
         unit: unit.name.clone(),
         board: unit.board.as_ref().map(|board| {
@@ -197,23 +234,20 @@ pub fn design_facts(snap: &DesignSnapshot) -> Facts {
                 (f64::from(outline.max.x) - f64::from(outline.min.x)) * 1e-9,
                 (f64::from(outline.max.y) - f64::from(outline.min.y)) * 1e-9,
             ]);
+            let placed: HashSet<_> = board.placed.iter().map(|p| p.comp).collect();
+            let unplaced = unit.circuit.comps.iter()
+                .filter(|c| c.part.kind != fab_elec_parts::PartKind::PowerFlag && !placed.contains(&c.id)).count();
             BoardMeasures {
                 size,
                 layers: u32::from(board.copper_count()),
                 parts: board.placed.len() as u32,
-                unplaced: fab_elec_view::board::tray::unplaced(design, unit.id).len() as u32,
+                unplaced: unplaced as u32,
             }
         }),
     }).collect();
-    // A finding that waits for a pour's refill is not shown yet: the checks are not current
-    // until it is, so no requirement passes on a list that may still grow.
-    let mut pending: Vec<String> = crate::edit_actions::pending_checks(snap.stale).into_iter().map(str::to_owned).collect();
-    if !snap.awaiting.is_empty() {
-        pending.push("pour refills".into());
-    }
     let unit_of = |v: &Violation| v.unit.or_else(|| v.items.iter().find_map(Sel::unit)).and_then(|id| design.unit(id)).map(|u| u.name.clone());
-    let findings = snap.violations.value.iter()
-        .filter(|v| snap.awaiting.binary_search(&v.id).is_err())
+    let findings = violations.iter()
+        .filter(|v| awaiting.binary_search(&v.id).is_err())
         .map(|v| FindingFact {
             id: v.id,
             unit: unit_of(v),
@@ -233,7 +267,6 @@ pub fn design_facts(snap: &DesignSnapshot) -> Facts {
     Facts {
         units,
         checks: Some(CheckFacts { current: pending.is_empty(), pending, findings }),
-        benches: snap.benches.iter().map(|bench| BenchFacts { bench: bench.out.name.clone(), run: None }).collect(),
         ..Facts::default()
     }
 }
@@ -320,15 +353,18 @@ pub fn shown(docs: &DocsView, facts: &Facts) -> Option<ReqShown> {
     if documents == 0 {
         return None;
     }
-    let at = report.rows.iter().map(|row| {
-        let (doc, line) = located(docs, &[Sel::Source { doc: row.doc, start: row.span.start, end: row.span.end }]);
-        (Arc::from(doc), line)
-    }).collect();
+    let position = |doc, start| {
+        let (name, line) = source_line(docs, doc, start);
+        (Arc::from(name), line)
+    };
+    let at = report.rows.iter().map(|r| position(r.doc, r.span.start)).collect();
+    let wish_at = report.wishes.iter().map(|w| position(w.doc, w.span.start)).collect();
+    let brief_at = report.brief.as_ref().map(|b| position(b.doc, b.span.start));
     let mistakes = report.notes.iter().map(|note| {
         let (doc, line) = located(docs, &note.sel);
         if doc.is_empty() { note.message.clone() } else { format!("{doc}:{line}: {}", note.message) }
     }).collect();
-    Some(ReqShown { report, at, mistakes })
+    Some(ReqShown { report, at, wish_at, brief_at, mistakes })
 }
 
 /// `elec.req.list` over `facts`: totals, the documents' mistakes and one page of rows.
@@ -341,7 +377,7 @@ pub fn req_list(docs: &DocsView, facts: &Facts, args: &[(String, String)]) -> Re
     let total = report.rows.len();
     let mut out = String::new();
     write!(out, "{{met: {} documents: {documents} pass: {} fail: {} unknown: {} waived: {} total: {total}",
-        total > 0 && report.met(), report.pass, report.fail, report.unknown, report.waived).unwrap();
+        report.met(), report.pass, report.fail, report.unknown, report.waived).unwrap();
     if report.proposed > 0 {
         write!(out, " proposed: {}", report.proposed).unwrap();
     }
@@ -358,6 +394,14 @@ pub fn req_list(docs: &DocsView, facts: &Facts, args: &[(String, String)]) -> Re
         }
         out.push(']');
     }
+    let words = |w: &fab_elec_req::WishRow| {
+        let (doc, line) = source_line(docs, w.doc, w.span.start);
+        format!("{{words: {} doc: {} line: {line}}}", quote(&w.words), quote(doc))
+    };
+    if !report.wishes.is_empty() {
+        write!(out, " wishes: [{}]", report.wishes.iter().map(words).collect::<Vec<_>>().join(" ")).unwrap();
+    }
+    if let Some(b) = &report.brief { write!(out, " brief: {}", words(b)).unwrap(); }
     out.push_str(" requirements: [");
     for row in report.rows.get(from..end).unwrap_or_default() {
         write!(out, "{{name: {} status: {}", quote(&row.name), row.status.word()).unwrap();
@@ -466,6 +510,18 @@ pub fn requirements_changed(before: &str, after: &str) -> Vec<String> {
     let (now, _) = fab_elec_req::read(DocId(0), after);
     let stated = |r: &fab_elec_req::Requirement| if r.bound_text.is_empty() { r.measure_text.clone() } else { format!("{} {}", r.measure_text, r.bound_text) };
     let mut lines = Vec::new();
+    let mut wishes = |new: &[fab_elec_req::Wish], old: &[fab_elec_req::Wish], action: &str| {
+        let mut remaining = std::collections::HashMap::new();
+        for w in old { *remaining.entry(w.words.as_str()).or_insert(0usize) += 1; }
+        for w in new {
+            match remaining.get_mut(w.words.as_str()) {
+                Some(n) if *n > 0 => *n -= 1,
+                _ => lines.push(format!("{action} `{}`", w.words)),
+            }
+        }
+    };
+    wishes(&now.wishes, &was.wishes, "added the wish");
+    wishes(&was.wishes, &now.wishes, "took out the person's wish");
     for r in &now.requirements {
         match was.requirements.iter().find(|w| w.name == r.name) {
             None => lines.push(format!("added the requirement `{}`: {}", r.name, stated(r))),
@@ -495,6 +551,13 @@ pub fn check_text(doc: DocId, name: &str, before: &str, after: &str, ai: bool) -
     let (new_doc, now) = fab_elec_req::read(doc, after);
     // Only the person waives: an AI's text may propose a waiver, take one out, or leave them be.
     if ai {
+        let old = old_doc.brief.as_ref().map(|b| &before[b.span.start as usize..b.span.end as usize]);
+        let new = new_doc.brief.as_ref().map(|b| &after[b.span.start as usize..b.span.end as usize]);
+        if old != new {
+            let line = new_doc.brief.as_ref().map(|b| line_of(after, b.span.start as usize))
+                .or_else(|| old_doc.brief.as_ref().map(|b| line_of(before, b.span.start as usize))).unwrap();
+            return Err(format!("{name}:{line}: the brief is the person's own words: leave brief(..) as it is"));
+        }
         let granted = |d: &ReqDoc| d.waivers.iter().filter(|w| !w.proposed).map(|w| (w.name.clone(), w.reason.clone())).collect::<Vec<_>>();
         let before = granted(&old_doc);
         if let Some(w) = new_doc.waivers.iter().find(|w| !w.proposed && !before.contains(&(w.name.clone(), w.reason.clone()))) {
@@ -527,6 +590,10 @@ pub fn located<'a>(docs: &'a DocsView, sel: &[Sel]) -> (&'a str, usize) {
         Sel::Source { doc, start, .. } => docs.texts.iter().find(|text| text.doc == *doc).map(|text| (text.name.as_str(), line_of(&text.text, *start as usize))),
         _ => None,
     }).unwrap_or(("", 0))
+}
+
+fn source_line(docs: &DocsView, doc: DocId, start: u32) -> (&str, usize) {
+    located(docs, &[Sel::Source { doc, start, end: start }])
 }
 
 fn line_of(text: &str, at: usize) -> usize {
@@ -711,7 +778,37 @@ mod tests {
         assert_eq!(req_edit(&project, REQ_ADD.name, &target, false),
             Ok(ReqEdit::New { doc: "ledctl.req.splash".into(), text: "require(\"two layers\", board(\"ledctl\").layers, {max: 2})\n".into() }),
             "the first circuit names the new document, containing the requested statement alone");
-        assert!(req_edit(&DocsView::default(), REQ_ADD.name, &target, true).unwrap_err().contains("no circuit document"),
-            "without a circuit, Add explains why it cannot name the document");
+        assert!(matches!(req_edit(&DocsView::default(), REQ_ADD.name, &target, true), Ok(ReqEdit::New { doc, .. }) if doc == "device.req.splash"),
+            "without a circuit, Add creates device.req.splash");
+        let wish = args(&[("words", " warm light ")]);
+        let (name, _, wished) = edit(req_edit(&docs, REQ_WISH.name, &wish, false).unwrap());
+        assert!(name == NAME && requirements_changed(fab_elec_fixtures::LEDCTL_REQ, &wished) == ["added the wish `warm light`"],
+            "Wish appends to the existing document and narrates the addition");
+        let Ok(ReqEdit::New { doc, text }) = req_edit(&project, REQ_WISH.name, &wish, true) else { panic!("Wish can create the first document") };
+        assert!(doc == NAME && fab_elec_req::read(DocId(9), &text).0.wishes[0].words == "warm light",
+            "Wish uses Add's first-circuit naming rule and trims the words");
+        assert!(req_edit(&docs, REQ_WISH.name, &args(&[("words", " ")]), true).is_err(), "an empty wish is refused");
+        assert_eq!(requirements_changed(&text.repeat(2), &text), ["took out the person's wish `warm light`"],
+            "removing one of two identical wishes is narrated once");
+        let original = "// start\nbrief(\"  Warm light  \")\n";
+        for (before, after) in [("// start\n", original), (original, "// start\n"),
+            (original, "// start\nbrief(\"Cold light\")\n"), (original, "// start\nbrief( \"  Warm light  \")\n")] {
+            assert_eq!(check_text(DocId(9), NAME, before, after, true).unwrap_err(),
+                format!("{NAME}:2: the brief is the person's own words: leave brief(..) as it is"),
+                "adding, removing or rewriting the brief is refused at its source line");
+        }
+        let with_req = format!("require(\"layers\", board(\"ledctl\").layers, {{max: 2}})\n{original}{text}");
+        assert!(check_text(DocId(9), NAME, original, &with_req, true).is_ok(),
+            "moving an unchanged brief while adding a requirement is allowed");
+        let list = req_list(&self::docs(&with_req), &design_facts(&snap), &args(&[("from", "1")])).unwrap();
+        let reply = makepad_widgets_core::makepad_script::syntax::parse_value(&list).unwrap();
+        let brief = &reply.field("brief").unwrap().value;
+        let [wish] = reply.field("wishes").unwrap().value.items().unwrap() else { panic!("one wish on every page") };
+        for (row, words, line) in [(brief, "  Warm light  ", 3.), (wish, "warm light", 4.)] {
+            assert!(row.field("words").unwrap().value.string() == Some(words) && row.field("doc").unwrap().value.string() == Some(NAME)
+                && row.field("line").unwrap().value.number() == Some(line), "the unpaged words retain their text, document and line");
+        }
+        assert!(reply.field("total").unwrap().value.number() == Some(1.) && reply.field("requirements").unwrap().value.items().unwrap().is_empty(),
+            "paging counts only measured requirements");
     }
 }

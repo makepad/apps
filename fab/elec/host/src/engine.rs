@@ -3013,6 +3013,7 @@ impl Engine {
         let live = self.preview.as_ref().and_then(|p| sharp_notes(&p.sample));
         let (violations, awaiting) = self.shown_findings(design, sources, results, live.as_ref().map_or(&[], |(_, notes)| notes.as_slice()), None, false);
         let checking = results.boards.iter().filter(|b| b.pending.whole).map(|b| b.unit).collect();
+        let docs = self.docs.as_ref().filter(|d| !d.is_empty());
         Arc::new(DesignSnapshot {
             proposals: Arc::new(self.proposals.iter().map(|p| p.view.clone()).collect()),
             profiles: self.profiles.clone(), profile_diags: self.profile_diags.clone(),
@@ -3040,10 +3041,10 @@ impl Engine {
             last_refusal: self.last_refusal.clone(),
             export: vec![], proposal: self.preview.as_ref().and_then(|p| p.sample.proposal.clone()), head: self.head.clone(), stale,
             job: None,
-            source_map: self.docs.as_ref().map(|d| d.map().clone()),
-            benches: self.docs.as_ref().map_or_else(Default::default, |d| d.bench_views().clone()),
-            docs: self.docs.as_ref().map(|d| d.view().clone()),
-            catalog: self.docs.as_ref().map(|d| d.catalog().clone()),
+            source_map: docs.map(|d| d.map().clone()),
+            benches: docs.map_or_else(Default::default, |d| d.bench_views().clone()),
+            docs: docs.map(|d| d.view().clone()),
+            catalog: docs.map(|d| d.catalog().clone()),
         })
     }
 }

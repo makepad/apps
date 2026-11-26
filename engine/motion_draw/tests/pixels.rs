@@ -337,6 +337,28 @@ fn display_cases(b: &mut Batch) {
         }
     });
 
+    // The batch's first use of this generator preset takes the cold load path.
+    let preset = b.source("cold_scene_preset", r#"use mod.motion.*; use mod.scene;
+        Motion{size: vec2(64, 64) duration: 1.0 background: #000000 layers: [
+            Scene3D{name: "cold_preset" size: vec2(64, 64) environment: @hdri_three_point
+                camera: Camera{position: vec3(0, 0, 4) target: vec3(0, 0, 0) fov: 38}
+                children: [scene.Mesh{geometry: scene.SphereGeometry{radius: 0.6} material: scene.MeshBasicMaterial{color: #ff0000}}]}]}"#, "0", 64);
+    b.case("a scene's first preset bake", move |r, f| {
+        for (operation, count) in makepad_core_util::ui_thread::violations() {
+            if operation == "a generator preset's environment bake" {
+                f.push(format!("{operation} ran on the UI thread {count} time(s)"));
+            }
+        }
+        if r.files(preset).len() != 1 || !r.errors(preset).is_empty() {
+            f.push(format!("expected one rendered scene frame: {}", r.text(preset)));
+            return;
+        }
+        let center = r.image(preset, 0).at(0.5, 0.5);
+        if center[0] < 150 || center[1] > 100 || center[2] > 100 {
+            f.push(format!("the red sphere should cover the black backdrop at the center, got {center:?}"));
+        }
+    });
+
     // A point light by a mirror floor: the floor's reflection draws the
     // scene again from the mirrored camera, as a view of the scene's draw.
     // The sphere above the mirror is lit as without it, its image in the
@@ -344,16 +366,21 @@ fn display_cases(b: &mut Batch) {
     // floor below it as deeply with the mirror as without. The camera looks
     // at the sphere's centre; its lit side faces the light, up and to the
     // right.
-    let lit = |reflectivity: &str, intensity: &str| format!("use mod.motion.*; use mod.scene; Motion{{size: vec2(320, 180) duration: 1.0 background: #000000 layers: [
+    let lamp = |intensity: &str| format!("scene.PointLight{{position: vec3(1.5, 1.8, 2) color: #ffffff intensity: {intensity} distance: 8 cast_shadow: true}}");
+    let lit = |reflectivity: &str, lamp: &str| format!("use mod.motion.*; use mod.scene; Motion{{size: vec2(320, 180) duration: 1.0 background: #000000 layers: [
         Scene3D{{size: vec2(320, 180) background: #000000
             camera: Camera{{position: vec3(0, 1.2, 5) target: vec3(0, 0.8, 0) fov: 40}}
-            lights: [scene.AmbientLight{{intensity: 0.02}} scene.PointLight{{position: vec3(1.5, 1.8, 2) color: #ffffff intensity: {intensity} distance: 8 cast_shadow: true}}]
+            lights: [scene.AmbientLight{{intensity: 0.02}} {lamp}]
             children: [scene.Mesh{{geometry: scene.SphereGeometry{{radius: 0.6}} position: vec3(0, 0.8, 0) material: scene.MeshStandardMaterial{{color: #c8c8c8 roughness: 0.5}}}}
                 scene.Mesh{{geometry: scene.BoxGeometry{{width: 0.4 height: 0.05 depth: 0.4}} position: vec3(1.5, 1.0, 2) material: scene.MeshStandardMaterial{{color: #c8c8c8 roughness: 0.5}}}}
                 scene.Ground{{y: 0 reflectivity: {reflectivity}}}]}}]}}");
     // The mirror's 0.5 s is drawn first, then after a seek to 0.1 s.
-    let mirrored = b.source("lamp_mirror", &lit("0.6", "25"), "0.5,0.1,0.5", 320);
-    let (plain, unlit) = (b.source("lamp_plain", &lit("0", "25"), "0.5", 320), b.source("lamp_unlit", &lit("0.6", "0"), "0.5", 320));
+    let mirrored = b.source("lamp_mirror", &lit("0.6", &lamp("25")), "0.5,0.1,0.5", 320);
+    let no_lamp = b.doc("no_lamp", &lit("0.6", ""));
+    let first = b.frames("no_lamp_first", &no_lamp, "0.5", 320, &[]);
+    let plain = b.source("lamp_plain", &lit("0", &lamp("25")), "0.5", 320);
+    let unlit = b.source("lamp_unlit", &lit("0.6", &lamp("0")), "0.5", 320);
+    let later = b.frames("no_lamp_later", &no_lamp, "0.5", 320, &[]);
     b.case("a point light by a mirror", move |r, f| {
         // the mean luminance of a 5x5 block round a fraction of the frame
         let lum = |img: &Image, fx: f32, fy: f32| {
@@ -386,6 +413,23 @@ fn display_cases(b: &mut Batch) {
         let frames = r.hashes(mirrored);
         if frames.len() != 3 || frames[0] != frames[2] {
             f.push(format!("0.5 s after a seek to 0.1 s is not 0.5 s drawn first: {frames:?}"));
+        }
+    });
+    b.case("a mirror floor after shadowed frames", move |r, f| {
+        let base = r.image(later, 0);
+        for (job, why) in [
+            (first, "a frame drawn while a material warms was read back as final"),
+            (unlit, "a point light at intensity 0 changed the frame"),
+        ] {
+            let img = r.image(job, 0);
+            if (img.w, img.h, img.ch) != (base.w, base.h, base.ch) {
+                f.push(format!("{why}: frame dimensions or channel count differ"));
+                continue;
+            }
+            let n = img.px.iter().zip(&base.px).filter(|(x, y)| x.abs_diff(**y) > 2).count();
+            if n != 0 {
+                f.push(format!("{why}: {n} values differ"));
+            }
         }
     });
 

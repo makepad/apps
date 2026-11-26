@@ -9,7 +9,7 @@ use makepad_widgets_core::*;
 use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::{Arc, Weak}};
 use fab_elec_core::Severity;
 use fab_elec_design::{By, Design};
-use fab_elec_view::{snapshot::{ProposalAuthor, ProposalDoc, ProposalId, ProposalState, ProposalView, RunClock}, ViewAction};
+use fab_elec_view::{snapshot::{ProposalAuthor, ProposalDoc, ProposalId, ProposalState, ProposalView, ReqSummary, RunClock}, ViewAction};
 use makepad_git::diff::{diff_lines_bounded, DiffOp};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -24,6 +24,8 @@ struct Row {
     reason: Option<Reason>,
     seconds: Option<u64>,
     checks: Option<(usize, usize, bool)>,
+    requirements: Option<Arc<ReqSummary>>,
+    no_problems: bool,
     check_enabled: Option<bool>,
     accept_tip: Option<&'static str>,
 }
@@ -61,7 +63,10 @@ impl Row {
             ProposalState::Refused(why) => (format!("Not usable: {why}"), Some("Not usable"), Some(Reason::Refused)),
             ProposalState::Stale(why) => (format!("Out of date: {why}"), Some("Out of date"), Some(Reason::Stale)),
         };
+        let no_problems = view.state == ProposalState::Ready && checks == Some((0, 0, false))
+            && view.requirements.as_ref().is_none_or(|r| r.fail == 0 && r.unknown == 0);
         Self { id: view.id, shown: view.shown, author, label: view.label.clone(), checks, state, seconds,
+            requirements: view.requirements.clone(), no_problems,
             reason, accept_tip,
             check_enabled: matches!(view.by, ProposalAuthor::Peer { .. }).then_some(view.state == ProposalState::Unchecked) }
     }
@@ -163,6 +168,8 @@ script_mod! {
                     }
                     errors := FabLabel{draw_text +: {color: fab.color_error}}
                     warnings := FabLabel{draw_text +: {color: fab.color_warning}}
+                    review_req_fail := FabLabel{visible: false draw_text +: {color: fab.color_error}}
+                    review_req_unknown := FabLabelDim{visible: false}
                     ok := FabLabel{text: "No problems" draw_text +: {color: fab.color_ok}}
                     pending := FabLabelDim{text: "checks still running"}
                     summary := FabLabelDim{}
@@ -181,6 +188,10 @@ script_mod! {
                 draw_text +: {color: fab.color_error}
             }
             stale_detail := FabLabelDim{visible: false width: Fill height: Fit padding: Inset{left: 12 right: 8 top: 4}}
+            review_req_fail_detail := FabLabel{visible: false width: Fill height: Fit padding: Inset{left: 12 right: 8 top: 4}
+                draw_text +: {color: fab.color_error}
+            }
+            review_req_unknown_detail := FabLabelDim{visible: false width: Fill height: Fit padding: Inset{left: 12 right: 8 top: 4}}
             content := View{width: Fill height: Fit flow: Down}
             SolidView{width: Fill height: 1 draw_bg +: {color: fab.color_border}}
         }
@@ -337,7 +348,16 @@ impl ShownRow {
             }
             field.set_visible(cx, has_problems);
         }
-        words.widget(cx, ids!(ok)).set_visible(cx, self.model.checks.is_some() && !has_problems);
+        let (fail, unknown) = self.model.requirements.as_ref().map_or((0, 0), |r| (r.fail, r.unknown));
+        let failures = words.label(cx, ids!(review_req_fail));
+        if fail > 0 {
+            failures.set_text(cx, &format!("{fail} {}", if fail == 1 { "requirement fails" } else { "requirements fail" }));
+        }
+        failures.set_visible(cx, fail > 0);
+        let unjudged = words.label(cx, ids!(review_req_unknown));
+        if unknown > 0 { unjudged.set_text(cx, &format!("{unknown} not judged")); }
+        unjudged.set_visible(cx, unknown > 0);
+        words.widget(cx, ids!(ok)).set_visible(cx, self.model.no_problems);
         words.widget(cx, ids!(pending)).set_visible(cx, pending);
         words.label(cx, ids!(summary)).set_text(cx, &self.summary);
         let check = actions.button(cx, ids!(check));
@@ -349,14 +369,26 @@ impl ShownRow {
             (ids!(decline), self.model.decide(false)), (ids!(check), self.model.check())] {
             actions.widget(cx, path).set_action_data(action);
         }
-        self.show_reason(cx);
+        self.show_details(cx);
     }
 
-    fn show_reason(&self, cx: &mut Cx) {
+    fn show_details(&self, cx: &mut Cx) {
         for (path, reason) in [(ids!(refusal_detail), Reason::Refused), (ids!(stale_detail), Reason::Stale)] {
             let label = self.widget.label(cx, path);
             let show = self.expanded && self.model.reason == Some(reason);
             if show { label.set_text(cx, &self.model.state); }
+            label.set_visible(cx, show);
+        }
+        let req = self.model.requirements.as_deref();
+        for (path, rows) in [(ids!(review_req_fail_detail), req.map(|r| r.failures.as_slice())),
+            (ids!(review_req_unknown_detail), req.map(|r| r.unjudged.as_slice()))] {
+            let rows = rows.unwrap_or_default();
+            let label = self.widget.label(cx, path);
+            let show = self.expanded && !rows.is_empty();
+            if show {
+                let text = rows.iter().map(|(name, why)| format!("{name}: {why}")).collect::<Vec<_>>().join("\n");
+                label.set_text(cx, &text);
+            }
             label.set_visible(cx, show);
         }
     }
@@ -566,7 +598,7 @@ impl Widget for ReviewStrip {
             if controls.button(cx, ids!(review)).clicked(actions) {
                 row.expanded = !row.expanded;
                 row.documents(cx, &self.doc_template);
-                row.show_reason(cx);
+                row.show_details(cx);
                 self.busy |= row.expanded;
             }
             for path in [ids!(accept_tip.accept).as_slice(), ids!(decline), ids!(check)] {
@@ -620,7 +652,7 @@ mod tests {
             docs: Arc::new(vec![doc("brief.req.splash", None, Some("one\ntwo\n")),
                 doc("board.ckt.splash", Some("keep\nold\n"), Some("keep\nnew\n")),
                 doc("old.req.splash", Some("remove\n"), None)]),
-            run: Arc::default(), design: None, boards: Arc::default(), sheets: Arc::default(), created: Arc::default(), checks: None,
+            run: Arc::default(), design: None, boards: Arc::default(), sheets: Arc::default(), created: Arc::default(), checks: None, requirements: None,
         };
         let committed = Design::default();
         assert_eq!(preview_tip(&view, Some(&committed)), Some("Check it first"), "unchecked text explains its disabled Preview");
@@ -813,5 +845,44 @@ mod tests {
         let stale = strip.rows[&slot].widget.label(&cx, ids!(stale_detail));
         assert!(stale.visible() && stale.text() == "Out of date: the circuit changed" && !detail.visible(),
             "expanding stale work shows its complete reason in the dim label");
+
+        let widget = &strip.rows[&slot].widget;
+        let ok = widget.label(&cx, ids!(band.words.ok));
+        let fail = widget.label(&cx, ids!(band.words.review_req_fail));
+        let unknown = widget.label(&cx, ids!(band.words.review_req_unknown));
+        let failure_detail = widget.label(&cx, ids!(review_req_fail_detail));
+        let unknown_detail = widget.label(&cx, ids!(review_req_unknown_detail));
+        let ready = Arc::make_mut(&mut proposal);
+        ready.state = ProposalState::Ready;
+        ready.checks = Some(Arc::new(ProposalChecks { counts: Default::default(), pending: false }));
+        ready.requirements = Some(Arc::new(ReqSummary { fail: 1,
+            failures: vec![("fits opening".into(), "12 mm, required max 10 mm".into())], ..Default::default() }));
+        strip.sync(&mut cx, std::slice::from_ref(&proposal), None);
+        assert!(fail.visible() && fail.text() == "1 requirement fails" && !ok.visible(),
+            "a failed requirement replaces the all-clear even with clean checks");
+        assert!(failure_detail.visible() && failure_detail.text().contains("fits opening: 12 mm, required max 10 mm"),
+            "expanded Review names the failing requirement and its reason");
+
+        Arc::make_mut(&mut proposal).requirements = Some(Arc::new(ReqSummary { unknown: 1,
+            unjudged: vec![("starts up".into(), "not judged for a proposal".into())], ..Default::default() }));
+        strip.sync(&mut cx, std::slice::from_ref(&proposal), None);
+        assert!(unknown.visible() && unknown.text() == "1 not judged" && !ok.visible() && !fail.visible(),
+            "an unjudged requirement has its own count and prevents an all-clear");
+        assert!(unknown_detail.visible() && unknown_detail.text().contains("starts up: not judged for a proposal") && !failure_detail.visible(),
+            "expanded Review gives the current unknown reason and drops the old failure");
+
+        Arc::make_mut(&mut proposal).requirements = Some(Arc::new(ReqSummary { pass: 1, ..Default::default() }));
+        strip.sync(&mut cx, std::slice::from_ref(&proposal), None);
+        assert!(ok.visible() && ok.text() == "No problems" && !unknown.visible() && !unknown_detail.visible(),
+            "a passing brief with settled clean checks shows the all-clear");
+        Arc::make_mut(Arc::make_mut(&mut proposal).checks.as_mut().unwrap()).pending = true;
+        strip.sync(&mut cx, std::slice::from_ref(&proposal), None);
+        assert!(!ok.visible() && strip.rows[&slot].widget.label(&cx, ids!(band.words.pending)).visible(),
+            "pending checks never share the row with an all-clear");
+        let checking = Arc::make_mut(&mut proposal);
+        Arc::make_mut(checking.checks.as_mut().unwrap()).pending = false;
+        checking.state = ProposalState::Checking;
+        strip.sync(&mut cx, std::slice::from_ref(&proposal), None);
+        assert!(!ok.visible(), "a recheck cannot give an all-clear from the last verified results");
     }
 }

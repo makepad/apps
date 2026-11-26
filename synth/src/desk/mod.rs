@@ -49,6 +49,8 @@ use makepad_score_live::{source, LiveConfig, LiveScore, Status};
 use makepad_score_live::model::{LoadActivity, LoadProgress, LoadResult, RevisionLoad, RevisionLoads};
 use makepad_widgets::*;
 use makepad_widgets::value_input::ValueInputWidgetRefExt;
+use std::task::Poll;
+use std::time::Duration;
 use tabs::{PaneTabs, TabsAction};
 
 script_mod! {
@@ -292,6 +294,22 @@ const BPM_JOIN: f64 = 0.8;
 /// The pause after typing before the text is applied.
 const SETTLE: f64 = 0.35;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoadCaption {
+    Running(LoadActivity),
+    Stopped,
+}
+
+impl LoadCaption {
+    fn text(self) -> &'static str {
+        match self {
+            Self::Running(LoadActivity::Evaluating) => "Still evaluating…",
+            Self::Running(LoadActivity::Initialising) => "Still initialising…",
+            Self::Stopped => "Evaluation stopped",
+        }
+    }
+}
+
 /// An audition's render: (what it auditions, the clip and when, or why not).
 type Audition = (String, Result<(Vec<f32>, Vec<f32>, f32, Option<f64>), String>);
 
@@ -311,7 +329,7 @@ pub struct Desk {
     loads: RevisionLoads<FrameJob<LoadResult>>,
     loading: Option<RevisionLoad>,
     load_progress: LoadProgress,
-    shown_activity: Option<LoadActivity>,
+    shown_activity: Option<LoadCaption>,
     overruns: u64,
     /// While a melody variant auditions: the score with that part played
     /// instead, what the composer plays (the document stays as it is); any
@@ -592,8 +610,7 @@ impl Desk {
             self.frame = cx.new_next_frame();
         }
         if ui.button(cx, ids!(score_stop)).clicked(actions) {
-            self.transport(false);
-            self.seek(0.0, 0.0);
+            self.stop(cx, ui);
         }
         // The caption's tempo: written to the score's clock, a scrub's steps
         // one undo step, each sounding as it lands.
@@ -917,11 +934,11 @@ impl Desk {
         self.pump_library(cx, ui);
         self.pump_gm(cx, ui);
         self.pump_audition(cx);
-        self.poll_load(cx);
+        if self.poll_load(cx) { self.document.keep(&self.source); }
         self.pump_panel_actions(cx, ui);
         self.pump_generation(cx, ui);
         self.pump_audio(&pool);
-        self.update_audio_status(cx, ui);
+        self.update_audio_status(cx, ui, Cx::time_now());
         let Some(live) = &self.live else {
             if self.jobs.busy() { self.frame = cx.new_next_frame(); }
             return;
@@ -965,7 +982,8 @@ impl Desk {
             (Some(_), true) => (Some(p.amber), "Edited".to_string(), "Changed since it was saved".to_string()),
             (Some(_), false) => (None, "Saved".to_string(), "As saved in the library".to_string()),
         };
-        let state = if self.status.document_diags(&self.loads).is_empty() && !self.note_fields.is_empty() {
+        let state = if self.loads.applied.as_ref().is_some_and(|load| load.revision == self.revision)
+            && self.status.document_diags(&self.loads).is_empty() && !self.note_fields.is_empty() {
             format!("Loaded · {state}")
         } else { state };
         let (dot, state, tip) = match &self.music_open_error {
@@ -1145,20 +1163,11 @@ impl Desk {
         }
     }
 
-    fn update_audio_status(&mut self, cx: &mut Cx, ui: &WidgetRef) {
-        let activity = self.load_progress.sample(self.loading.as_ref(), self.slot.initialising(), Cx::time_now(), INIT_STATUS_DELAY);
-        if activity != self.shown_activity {
-            self.shown_activity = activity;
-            let label = ui.label(cx, ids!(score_init));
-            if let Some(activity) = activity {
-                label.set_text(cx, match activity {
-                    LoadActivity::Evaluating => "Still evaluating…",
-                    LoadActivity::Initialising => "Still initialising…",
-                });
-            }
-            ui.widget(cx, ids!(score_init)).set_visible(cx, activity.is_some());
-            ui.widget(cx, ids!(score_state)).set_visible(cx, activity.is_none());
-        }
+    fn update_audio_status(&mut self, cx: &mut Cx, ui: &WidgetRef, now: f64) {
+        let activity = self.load_progress.sample(self.loading.as_ref(), self.slot.initialising(), now, INIT_STATUS_DELAY);
+        let caption = activity.map(LoadCaption::Running)
+            .or_else(|| self.loads.stopped(self.revision).then_some(LoadCaption::Stopped));
+        self.show_load_caption(cx, ui, caption);
         let overruns = makepad_widgets::makepad_platform::audio_deadline::audio_overruns();
         if overruns != self.overruns {
             self.overruns = overruns;
@@ -1166,29 +1175,47 @@ impl Desk {
         }
     }
 
+    fn show_load_caption(&mut self, cx: &mut Cx, ui: &WidgetRef, caption: Option<LoadCaption>) {
+        if caption != self.shown_activity {
+            self.shown_activity = caption;
+            if let Some(caption) = caption {
+                ui.label(cx, ids!(score_init)).set_text(cx, caption.text());
+            }
+            ui.widget(cx, ids!(score_init)).set_visible(cx, caption.is_some());
+            ui.widget(cx, ids!(score_state)).set_visible(cx, caption.is_none());
+        }
+    }
+
+    fn revision_steps(request: RevisionLoad, slice: Duration) -> impl FnMut() -> Poll<LoadResult> {
+        let revision = request.revision;
+        let mut step = request.steps(slice);
+        move || {
+            let result = step();
+            if matches!(result, Poll::Ready(LoadResult::Cancelled)) {
+                log!("score: load of revision {} cancelled", revision);
+            }
+            result
+        }
+    }
+
     fn start_load(&mut self) {
         let Some(pool) = &self.load_pool else { return };
         self.loads.start(|request| {
             let worker = request.clone();
-            match pool.submit_frame_job(Class::Visible, move || {
-                let result = worker.run();
-                if matches!(result, LoadResult::Cancelled) {
-                    log!("score: load of revision {} cancelled", worker.revision);
-                }
-                result
-            }) {
+            match pool.submit_stepped_frame_job(Class::Visible, move || { let mut step = Self::revision_steps(worker, makepad_score_live::EVAL_SLICE); std::future::poll_fn(move |_| step()) }) {
                 Ok(job) => { self.loading = Some(request); Some(job) }
                 Err(error) => { log!("score load: {error}"); None }
             }
         });
     }
 
-    fn poll_load(&mut self, cx: &mut Cx) {
+    /// Apply a finished revision. A newly loaded document may have given the draft a title to keep.
+    fn poll_load(&mut self, cx: &mut Cx) -> bool {
         if self.retry_played {
             self.send_played();
             if self.retry_played { self.frame = cx.new_next_frame(); }
         }
-        if !self.loads.pending() { return; }
+        if !self.loads.pending() { return false; }
         self.start_load();
         let doc = self.loads.take(|job| Some(match job.try_take()? {
             Ok(result) => result,
@@ -1199,10 +1226,11 @@ impl Desk {
         }));
         if self.loads.pending() {
             self.frame = cx.new_next_frame();
-            return;
+            return false;
         }
         self.loading = None;
         self.code_shown = 0;
+        let loaded = doc.is_some();
         if let Some(doc) = doc {
             self.arranged = 0;
             self.note_version.1 = 0;
@@ -1226,9 +1254,11 @@ impl Desk {
             self.played.clear();
             self.send_played();
             if self.retry_played { self.frame = cx.new_next_frame(); }
-            self.document.keep(&self.source);
         }
-        self.applied_title.clone_from(&self.document.title);
+        if self.loads.applied.as_ref().is_some_and(|load| load.revision == self.revision) {
+            self.applied_title.clone_from(&self.document.title);
+        }
+        loaded
     }
 
     /// Replace the source (a template, an import, the AI, a lens): the code
@@ -1268,6 +1298,16 @@ impl Desk {
             }
         }
         self.engine.set_playing(play);
+    }
+
+    fn stop(&mut self, cx: &mut Cx, ui: &WidgetRef) {
+        self.transport(false);
+        self.seek(0.0, 0.0);
+        if self.shown_activity == Some(LoadCaption::Running(LoadActivity::Evaluating)) && self.loads.pending() {
+            self.loads.stop(|job| job.cancel());
+            self.loading = None;
+            self.show_load_caption(cx, ui, Some(LoadCaption::Stopped));
+        }
     }
 
     /// Start the piece over from scratch at beat 0; playing or stopped it

@@ -32,7 +32,16 @@ fn reads_every_statement_form_and_locates_each_mistake() {
     assert_eq!(doc.waivers[0].reason, "first prototype: time is no concern");
 
     // Each mistake is an error at what is wrong, saying how to write it.
+    let (words, notes) = read(DocId(7), "wish(\" warm \")\nbrief(\" keep this\\nline \")\nwish(\"warm\")\nbrief(\"other\")");
+    assert_eq!(words.brief.unwrap().words, " keep this\nline ", "the first brief keeps its decoded whitespace");
+    assert!(words.wishes.iter().map(|w| w.words.as_str()).eq(["warm", "warm"]), "wishes trim their ends and can repeat");
+    assert_eq!(notes.len(), 1, "only the second brief is rejected");
     let cases: &[(&str, &str, &str)] = &[
+        ("wish(\"  \")", "a wish is empty: write it in the person's words", "\"  \""),
+        ("brief(\"\")", "a brief is empty: write the person's brief", "\"\""),
+        ("brief(\"one\")\nbrief(\"two\")", "a requirements document holds one brief(..)", "brief(\"two\")"),
+        ("wish(3)", "takes one string", "3"),
+        ("brief(\"one\", \"two\")", "takes one string", "brief(\"one\", \"two\")"),
         ("require(\"a\", board(\"x\").colour, {max: 1})", "not colour", "board(\"x\").colour"),
         ("require(\"a\", wattage, {max: 1})", "not a measure", "wattage"),
         ("require(\"a\", print.time, {max: 3mm})", "a time", "3mm"),
@@ -151,6 +160,28 @@ fn judges_pass_fail_unknown_waived_and_stale() {
     assert!(matches!(&unsliced.row("under 40 g of filament").unwrap().status, Status::Unknown(why) if why.contains("not sliced yet")), "with the slicer and no slice, says to slice");
     assert!(!empty.met());
 
+    let wishes = read(DocId(8), "wish(\"warm light\")").0;
+    let only = judge(std::slice::from_ref(&wishes), &facts());
+    assert!(only.rows.is_empty() && !only.met() && only.met_count() == (0, 0)
+        && (only.pass, only.fail, only.unknown, only.waived) == (0, 0, 0, 0), "wishes alone are listed outside every verdict and count");
+    let first = read(DocId(9), "brief(\"original\")\nwish(\"solid\")").0;
+    let second = read(DocId(10), "brief(\"repeat\")").0;
+    let combined = judge(&[first, wishes, second], &facts());
+    assert!(combined.wishes.iter().map(|w| (w.doc, w.words.as_str())).eq([(DocId(9), "solid"), (DocId(8), "warm light")]),
+        "wishes keep document order and source identity");
+    assert!(combined.brief.unwrap().words == "original" && matches!(combined.notes.as_slice(), [note]
+        if note.message == "the project has one brief: this one repeats it" && matches!(note.sel.as_slice(), [Sel::Source { doc: DocId(10), start: 0, .. }])),
+        "the first project brief wins and the repeated brief has a located error");
+    let mut no_units = facts();
+    no_units.checks.as_mut().unwrap().findings.clear();
+    assert_eq!(judge(&docs, &no_units).row("ERC clean").unwrap().status, Status::Pass, "current empty findings pass with a circuit");
+    no_units.units.clear();
+    let empty_plate = judge(&docs, &no_units);
+    for name in ["ERC clean", "DRC clean"] {
+        assert_eq!(empty_plate.row(name).unwrap().status, Status::Unknown("nothing to check yet: the project has no circuit".into()),
+            "{name} cannot count even current empty findings without a circuit, scoped or unscoped");
+    }
+
     // Checks still running: their rows are unknown and stale; a fixed DRC then passes.
     let mut running = facts();
     let checks = running.checks.as_mut().unwrap();
@@ -196,6 +227,22 @@ fn writes_each_statement_as_one_edit() {
         doc
     };
     let ledctl = doc(LEDCTL);
+    let wished = write::wish(LEDCTL, &ledctl, "  warm LEDs  ").unwrap();
+    assert!(doc(&wished).wishes[0].words == "warm LEDs" && wished.find("wish(") < wished.find("waive("),
+        "a wish keeps the person's words and uses Add's insertion point before the waiver");
+    let words = "  Backslash \\, a \"quote\"\nand a second line.  ";
+    let with_brief = write::brief(&wished, &doc(&wished), words).unwrap();
+    assert!(with_brief.starts_with("brief(") && with_brief.ends_with(&wished)
+        && doc(&with_brief).brief.unwrap().words.as_bytes() == words.as_bytes(), "the first statement round-trips every byte of the brief");
+    let middle = format!("// heading\n{with_brief}");
+    let replaced = write::brief(&middle, &doc(&middle), "new words").unwrap();
+    assert!(replaced.starts_with("// heading\nbrief(") && replaced.ends_with(&wished) && doc(&replaced).brief.unwrap().words == "new words",
+        "replacing an existing brief preserves the surrounding text");
+    let removed = write::brief(&replaced, &doc(&replaced), " \n ").unwrap();
+    assert_eq!(removed, format!("// heading\n{wished}"), "clearing the brief removes just that statement");
+    assert_eq!(write::brief(&removed, &doc(&removed), "").unwrap(), removed, "clearing a missing brief leaves every byte alone");
+    assert!(write::add(LEDCTL, &ledctl, "x", "print.time, {max: 3h})\nwish(\"extra\"", None).is_err(),
+        "Add cannot inject a second statement of the new grammar");
     let names = |d: &ReqDoc| d.requirements.iter().map(|r| r.name.clone()).collect::<Vec<_>>();
 
     let added = write::add(LEDCTL, &ledctl, "under 25 g", "board(\"ledctl\").layers", Some("{max: 4}")).unwrap();

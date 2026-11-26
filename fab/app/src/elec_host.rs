@@ -55,6 +55,7 @@ use fab_elec_view::board::BoardDraws;
 use fab_elec_view::board::tools::Tidying;
 use fab_elec_view::board::view::{BoardEditDone, BoardEditPress, FillWaitNotice, StitchPress};
 use fab_elec_view::req_list::{AddRefused, ReqAction};
+use fab_elec_view::snapshot::ReqSummary;
 use fab_model::eval::Evaluated;
 use fab_model::program::ScriptEnv;
 use makepad_widgets::makepad_platform::thread::{to_ui_oneshot, Class, Strand, Ticket as TaskTicket, TaskHandle, ToUIOneshotReceiver, ToUIReceiver};
@@ -368,9 +369,8 @@ pub struct DocsWrite {
     pub bases: Vec<Version>,
 }
 
-/// The engine's design and documents for a bed's electronics documents: an empty design and no
-/// documents when there are none, so a plate without electronics shows no board (user, 11-19:
-/// it showed the stock controller's), else the plate's own, as they read. Documents that do not
+/// The engine's design and editable documents for a bed. A plate without electronics starts
+/// with zero units and no files, ready for its first document. Documents that do not
 /// evaluate load as an empty design with their notes, never as the stock ones, so a first edit
 /// cannot write stock text over the person's board. A file whose name is no electronics document is not
 /// loaded; the bed keeps its other files because the model host's write replaces only electronics
@@ -385,9 +385,6 @@ pub struct DocsWrite {
 pub(super) fn plate_project(docs: &fab_model::Docs, assets: &fab_model::ElecAssets, part_library: Option<&std::path::Path>)
     -> (Design, Option<Docs>, BTreeMap<String, String>, BTreeMap<String, String>)
 {
-    if docs.is_empty() {
-        return (Design::default(), None, BTreeMap::new(), BTreeMap::new());
-    }
     let (mut sources, refused) = plate_sources(docs);
     for (name, message) in refused {
         log!("electronics: the plate's file {name} is kept as it is and not loaded: {message}");
@@ -406,7 +403,7 @@ pub(super) fn plate_project(docs: &fab_model::Docs, assets: &fab_model::ElecAsse
 enum FromEngine {
     /// The loaded design's boards, sent before the engines run, so the board pane draws them
     /// at once (without fills); the first snapshot follows with the engines' results.
-    Loaded { boards: Vec<Arc<Board>> },
+    Loaded { boards: Vec<Arc<Board>>, doc_load_rev: u64 },
     Case(CaseUpdate),
     FillWait(FillWaitNotice),
     /// The plate scene of the live design asked for as `seq` (the loaded design's is 0).
@@ -1194,7 +1191,7 @@ fn step_set(args: &[(String, String)], docs: Option<&fab_elec_view::DocsView>) -
 }
 
 /// The Review strip's bounded line diff, counted per document on the read pool.
-fn proposal_fields(id: u64, shown: u64, state: &str, docs: &[ProposalDoc], checks: Option<&ProposalChecks>)
+fn proposal_fields(id: u64, shown: u64, state: &str, docs: &[ProposalDoc], checks: Option<&ProposalChecks>, requirements: Option<&ReqSummary>)
     -> Vec<(&'static str, fab_ai::out::S)> {
     use fab_ai::out;
     use makepad_git::diff::{diff_lines_bounded, DiffOp};
@@ -1228,7 +1225,16 @@ fn proposal_fields(id: u64, shown: u64, state: &str, docs: &[ProposalDoc], check
         }));
         out::obj(vec![("counts", counts), ("pending", out::flag(checks.pending))])
     }));
-    vec![("id", out::int(id)), ("shown", out::int(shown)), ("state", out::s(state)), ("docs", docs), ("checks", checks)]
+    let mut fields = vec![("id", out::int(id)), ("shown", out::int(shown)), ("state", out::s(state)), ("docs", docs), ("checks", checks)];
+    if let Some(req) = requirements {
+        let details = |rows: &[(String, String)]| out::arr(rows.iter().map(|(name, why)|
+            out::obj(vec![("name", out::s(name)), ("why", out::s(why))])));
+        fields.push(("requirements", out::obj(vec![
+            ("pass", out::int(req.pass)), ("fail", out::int(req.fail)), ("unknown", out::int(req.unknown)), ("waived", out::int(req.waived)),
+            ("failures", details(&req.failures)), ("unjudged", details(&req.unjudged)),
+        ])));
+    }
+    fields
 }
 
 fn listed_proposal(p: &ProposalView) -> fab_ai::out::S {
@@ -1248,15 +1254,16 @@ fn listed_proposal(p: &ProposalView) -> fab_ai::out::S {
         ProposalAuthor::Local(By::Disk) => out::obj(vec![("kind", out::s("disk"))]),
         ProposalAuthor::Peer { label } => out::obj(vec![("kind", out::s("peer")), ("label", out::s(label.as_ref()))]),
     };
-    let mut fields = proposal_fields(p.id.0, p.shown, &state, &p.docs, p.checks.as_deref());
+    let mut fields = proposal_fields(p.id.0, p.shown, &state, &p.docs, p.checks.as_deref(), p.requirements.as_deref());
     fields.extend([("slot", out::s(p.slot.as_ref())), ("label", out::s(p.label.as_ref())), ("author", author)]);
     out::obj(fields)
 }
 
-/// A person's pending Add form is identified by the requirement name it is waiting to see.
+/// A person's pending Add form is identified by its requirement name or wish words.
 fn add_form<'a>(action: &str, by: By, args: &'a [(String, String)]) -> Option<&'a str> {
-    if by != By::Person || action != "elec.req.add" { return None; }
-    args.iter().find(|(k, _)| k == "name").map(|(_, v)| v.trim())
+    if by != By::Person { return None; }
+    let key = match action { "elec.req.add" => "name", "elec.req.wish" => "words", _ => return None };
+    args.iter().find(|(k, _)| k == key).map(|(_, v)| v.trim())
 }
 
 /// `fab.elec_text`: a change of a document's text, held in order with the catalog calls
@@ -1616,7 +1623,10 @@ impl ElecHost {
             if let Some(journal) = &journal { journal.loaded(&docs, &assets); }
             let (design, docs, keys, library) = plate_project(&docs, &assets, crate::part_models::library().as_deref());
             let boards = design.units.iter().filter_map(|u| u.board.clone()).collect();
-            tx.send(FromEngine::Loaded { boards });
+            // The load's revision also names new files when the initial snapshot has no documents.
+            let docs = docs.expect("every plate loads an editable document set");
+            let doc_load_rev = docs.view().texts.first().expect("plate_sources ensures a system document").rev;
+            tx.send(FromEngine::Loaded { boards, doc_load_rev });
             let scene_design = design.clone();
             let pool_tx = scene_tx.clone();
             match pool.submit_named(Class::Visible, "elec scene for the plate", move || {
@@ -1636,8 +1646,8 @@ impl ElecHost {
                 .with_app_tools()
                 .with_fill_wait_notice(move |notice| fill_tx.send(FromEngine::FillWait(notice)))
                 .with_mesh_keys(keys)
-                .with_library_keys(library);
-            let engine = match docs { Some(docs) => engine.with_docs(docs), None => engine };
+                .with_library_keys(library)
+                .with_docs(docs);
             engine.with_journal(journal.map(|journal| Arc::new(journal) as Arc<dyn fab_elec_host::JournalSink>))
         });
     }
@@ -2359,7 +2369,6 @@ impl ElecHost {
                         }
                     }
                     if first {
-                        self.doc_load_rev = snap.docs.as_ref().and_then(|d| d.texts.first()).map_or(0, |d| d.rev);
                         log!("electronics: the engine's first snapshot {:.0} ms after the host started", (Cx::monotonic_now() - self.started) * 1e3);
                         if let Some((mut edit, before)) = self.edit_pending.take() {
                             let changes = before.map(|before| fab_elec_view::live::edit_diff::design_changes(&before, &snap.design, &edit.lines)).unwrap_or_default();
@@ -2421,7 +2430,8 @@ impl ElecHost {
                 }
                 Drained::Host { msg, shown } => match msg {
                     FromEngine::FillWait(wait) => cx.action(wait),
-                    FromEngine::Loaded { boards } => {
+                    FromEngine::Loaded { boards, doc_load_rev } => {
+                        self.doc_load_rev = doc_load_rev;
                         if !shown {
                             for board in boards {
                                 self.drawn.insert(board.unit);
@@ -3373,7 +3383,7 @@ impl ElecHost {
             }
             let Some(next) = self.held_calls.front() else { return };
             // A call queued behind the first Add must see the newly committed document.
-            if self.engine_calls.iter().any(|c| c.name == fab_elec_host::req_actions::REQ_ADD.name) { return; }
+            if self.engine_calls.iter().any(|c| matches!(c.name, "elec.req.add" | "elec.req.wish")) { return; }
             if next.bed != self.bed {
                 let held = self.held_calls.pop_front().expect("a front call");
                 if let Some(EngineCaller::BoardEdit(tag)) = held.caller { cx.action(BoardEditDone { tag, refusal: Some("the plate changed before the board edit".into()) }); }
@@ -4017,10 +4027,10 @@ impl ElecHost {
                     None => self.answer(call, Err(refusal.text.clone())),
                 },
                 Ok(Outcome::Previewed { .. }) => self.answer(call, Err("the edit became a preview, which this path never asks for".into())),
-                Ok(Outcome::Proposed { id, shown, checks }) => {
+                Ok(Outcome::Proposed { id, shown, checks, requirements }) => {
                     self.pool_read(cx, call, move || {
                         let docs = proposed_docs.ok_or("the proposal's documents were not published")?;
-                        Ok(fab_ai::out::text(&fab_ai::out::obj(proposal_fields(id.0, shown, "ready", &docs, checks.as_deref()))))
+                        Ok(fab_ai::out::text(&fab_ai::out::obj(proposal_fields(id.0, shown, "ready", &docs, checks.as_deref(), requirements.as_deref()))))
                     });
                 }
                 Ok(Outcome::Declined { id }) => self.answer(call, Ok(format!("{{state: @declined id: {}}}", id.0))),
@@ -5867,8 +5877,97 @@ bench("press", {circuit: "ledavr"}, fn(b, c) {
         let units = host.design().expect("the plain plate's design").units.len();
         assert_eq!(units, 0, "the plain plate's design has no unit for a board pane or a list to show");
 
-        let mut fresh = ElecHost::start(&mut cx, 3, None, Arc::default(), Arc::default(), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        crate::chat::register_elec_actions();
+        let mut plate = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), std::env::temp_dir());
+        let mut fresh = ElecHost::start(&mut cx, 3, None, plate.model.docs().clone(), Arc::default(), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
         assert!(next_scene(&mut fresh, &mut cx, "a plain plate first").boards.is_empty(), "a plain plate opened first shows no board either");
+        idle(&mut fresh, &mut cx, "the empty plate opens");
+
+        let unpublished = |host: &ElecHost| {
+            let snap = host.driver.snap().expect("the engine has published its plate");
+            snap.docs.is_none() && snap.catalog.is_none() && snap.source_map.is_none() && snap.benches.is_empty()
+        };
+        assert!(unpublished(&fresh) && fresh.undo_step().is_none() && fresh.take_docs().is_none() && !plate.modified(),
+            "opening the empty plate publishes no project documents or catalog and leaves it clean");
+        for name in ["elec.req.list", "elec.req.add", "elec.req.wish", "elec.step.list", "elec.step.propose", "elec.doc.list"] {
+            assert_eq!(crate::App::check_elec_plate(plate.model.docs(), name), Ok(()), "{name} can start on a plate without electronics");
+        }
+        for name in ["elec.check.list", fab_ai::ELEC_TEXT_TOOL] {
+            assert_eq!(crate::App::check_elec_plate(plate.model.docs(), name),
+                Err("This plate has no electronics: it has no electronics documents."), "{name} keeps the empty plate's refusal");
+        }
+        let call = |host: &mut ElecHost, cx: &mut Cx, name, args, id| {
+            host.run_action(cx, name, args, By::Ai { turn: 1, call: id }, Some(id));
+            idle(host, cx, name);
+            let replies = host.take_answers();
+            let [(answered, ok, text)] = replies.as_slice() else { panic!("{name} answers once: {replies:?}") };
+            assert!(*answered == id && *ok, "{name} answers the caller successfully: {text}");
+            makepad_script::syntax::parse_value(text).expect("the reply is a Splash object")
+        };
+        let requirements = call(&mut fresh, &mut cx, "elec.req.list", vec![], 1);
+        assert_eq!(requirements.field("documents").unwrap().value.number(), Some(0.), "the empty plate lists zero requirements documents");
+        for (name, field, id) in [("elec.step.list", "proposals", 2), ("elec.doc.list", "docs", 3)] {
+            let list = call(&mut fresh, &mut cx, name, vec![], id);
+            assert!(list.field(field).unwrap().value.items().unwrap().is_empty(), "{name} returns an empty list on the empty plate");
+        }
+
+        let land = |host: &mut ElecHost, plate: &mut fab_ai::Session| {
+            let write = host.take_docs().expect("the commit sends its document changes to the model");
+            let (docs, _) = merge_files(plate.model.docs(), plate.model.elec_assets(), &write.bases, &write.docs, &write.assets)
+                .expect("the write applies to the model's current files");
+            plate.model.set_docs(Arc::new(docs));
+            host.docs_landed(host.bed(), &write.docs);
+        };
+        let doc = "device.req.splash";
+        let wish = call(&mut fresh, &mut cx, "elec.req.wish", vec![("words".into(), "warm light".into())], 4);
+        let rev = wish.field("rev").expect("Wish answers with its revision").value.number().unwrap() as u64;
+        let wish_step = fresh.undo_step().expect("creating the first document adds an undo step");
+        land(&mut fresh, &mut plate);
+        assert!(plate.modified() && plate.model.docs().keys().map(String::as_str).eq([doc]),
+            "the model receives only device.req.splash as the first file");
+        let list = call(&mut fresh, &mut cx, "elec.req.list", vec![], 5);
+        let wishes = list.field("wishes").unwrap().value.items().unwrap();
+        assert!(wishes.len() == 1 && wishes[0].field("doc").unwrap().value.string() == Some(doc)
+            && wishes[0].field("words").unwrap().value.string() == Some("warm light"), "the first wish is listed in its new document");
+        let replace = fab_elec_host::doc_actions::TextChange::Replace(vec![("warm light".into(), "soft light".into())]);
+        let (ok, answer, _) = ai_text(&mut fresh, &mut cx, doc, rev, replace, 6);
+        assert!(ok, "fab.elec_text can replace the wish at the revision returned by its create: {answer}");
+        fresh.undo(&mut cx);
+        idle(&mut fresh, &mut cx, "undo the text replacement");
+        assert_eq!(fresh.undo_step(), Some(wish_step), "undoing the replacement returns to the single Wish step");
+        fresh.undo(&mut cx);
+        idle(&mut fresh, &mut cx, "undo the first wish");
+        land(&mut fresh, &mut plate);
+        assert!(unpublished(&fresh) && fresh.undo_step().is_none() && fresh.redo_step() == Some(wish_step)
+            && plate.model.docs().is_empty() && !plate.modified(), "one undo removes the first file and its catalog, keeps Redo, and restores a clean plate");
+
+        use makepad_strict_json::{obj, s, Value};
+        let text = r#"require("ERC clean", checks(@erc).errors, {max: 0})"#;
+        let edits = crate::splash_arg(&Value::Arr(vec![obj(vec![("doc", s(doc)), ("op", s("create")), ("text", s(text))])]));
+        for (id, accept) in [(7, false), (8, true)] {
+            let args = vec![("slot".into(), "requirements".into()), ("label".into(), "First requirement".into()), ("edits".into(), edits.clone())];
+            call(&mut fresh, &mut cx, "elec.step.propose", args, id);
+            let proposal = fresh.driver.snap().unwrap().proposals[0].clone();
+            let verdict = proposal.requirements.as_ref().expect("the candidate judges its first requirement");
+            assert!(proposal.state == ProposalState::Ready && verdict.pass == 0 && verdict.unknown == 1
+                && verdict.unjudged.iter().any(|(name, why)| name == "ERC clean" && why == "nothing to check yet: the project has no circuit"),
+                "the first document verifies, with ERC unknown until there is a circuit");
+            assert!(unpublished(&fresh) && fresh.take_docs().is_none(), "a held first document sends no files to the plate");
+            fresh.act(&mut cx, ViewAction::ProposalDecision { id: proposal.id, shown: proposal.shown, accept });
+            idle(&mut fresh, &mut cx, "decide the requirements proposal");
+            if !accept {
+                assert!(fresh.driver.snap().unwrap().proposals.is_empty() && fresh.undo_step().is_none() && fresh.take_docs().is_none() && !plate.modified(),
+                    "declining the proposal leaves the empty plate clean");
+            }
+        }
+        land(&mut fresh, &mut plate);
+        assert_eq!(plate.model.docs()[doc].as_ref(), text, "Accept commits exactly the proposed first document");
+        let list = call(&mut fresh, &mut cx, "elec.req.list", vec![], 9);
+        let rows = list.field("requirements").unwrap().value.items().unwrap();
+        assert!(list.field("pass").unwrap().value.number() == Some(0.) && rows.len() == 1
+            && rows[0].field("status").unwrap().value.ident() == Some("unknown")
+            && rows[0].field("why").unwrap().value.string() == Some("nothing to check yet: the project has no circuit"),
+            "the committed ERC requirement still reports unknown with the missing circuit as its reason");
     }
 
     /// Fable H1 (11-16): a circuit preview's sheet texels come from the preview circuit and its own
@@ -6443,6 +6542,21 @@ bench("press", {circuit: "ledavr"}, fn(b, c) {
         idle(&mut host, &mut cx, "undo document creation");
         assert!(host.driver.snap().unwrap().docs.as_ref().unwrap().texts.iter().all(|d| d.name != name),
             "one undo removes the newly created requirements document");
+
+        let words = vec![("words".into(), "warm light".into())];
+        assert_eq!(add_form("elec.req.wish", By::Person, &words), Some("warm light"), "a refused wish returns to the form waiting for its words");
+        host.run_action(&mut cx, "elec.req.wish", words, By::Ai { turn: 0, call: 24 }, Some(24));
+        host.run_action(&mut cx, "elec.req.list", vec![], By::Ai { turn: 0, call: 25 }, Some(25));
+        idle(&mut host, &mut cx, "the first wish and the read queued after it");
+        let answers = host.take_answers();
+        assert!(answers.iter().any(|(id, ok, text)| *id == 24 && *ok && text.contains("added the wish `warm light`")),
+            "a first wish creates the document and answers with its narration");
+        assert!(answers.iter().any(|(id, ok, text)| *id == 25 && *ok && text.contains("met: false")
+            && text.contains("total: 0") && text.contains("words: \"warm light\"")), "the following list sees the wish outside the met count");
+        host.undo(&mut cx);
+        idle(&mut host, &mut cx, "undo the first wish");
+        assert!(host.driver.snap().unwrap().docs.as_ref().unwrap().texts.iter().all(|d| d.name != name),
+            "one Undo takes the first wish and its document out together");
 
         // Each AI edit's answer says what it did to the person's requirements once they are judged
         // on its commit, and an AI change of a requirement's own text says so in lines to repeat.
@@ -7062,6 +7176,18 @@ bench("board", {circuit: "handheld"}, fn(b, c) {
         fn field<'a>(row: &'a Node, name: &str) -> &'a Node {
             &row.field(name).unwrap_or_else(|| panic!("the reply contains {name}")).value
         }
+        fn assert_verdict(row: &Node, verdict: &ReqSummary) {
+            let summary = field(row, "requirements");
+            for (key, count) in [("pass", verdict.pass), ("fail", verdict.fail), ("unknown", verdict.unknown), ("waived", verdict.waived)] {
+                assert_eq!(field(summary, key).number(), Some(count as f64), "the tool reports the strip's {key} count");
+            }
+            for (key, details) in [("failures", &verdict.failures), ("unjudged", &verdict.unjudged)] {
+                let rows = field(summary, key).items().expect("requirement details are a list");
+                assert!(rows.iter().map(|r| (field(r, "name").string(), field(r, "why").string()))
+                    .eq(details.iter().map(|(name, why)| (Some(name.as_str()), Some(why.as_str())))),
+                    "{key} carries every requirement's name and reason from the strip in order");
+            }
+        }
         fn answer(host: &mut ElecHost, cx: &mut Cx, id: u64, ok: bool) -> Node {
             idle(host, cx, "proposal action");
             let answers = host.take_answers();
@@ -7094,7 +7220,7 @@ bench("board", {circuit: "handheld"}, fn(b, c) {
         let edit = |doc, op, text| obj(vec![("doc", s(doc)), ("op", s(op)), ("text", s(text))]);
         let after = before.replace("GND", "Ground");
         let brief = "brief.req.splash";
-        let requirements = "require(\"two layers\", board(\"probe\").layers, {max: 2})\n";
+        let requirements = "require(\"two layers\", board(\"probe\").layers, {max: 2})\nrequire(\"print time\", print.time, {max: 3h})\n";
         propose(&mut host, &mut cx, "schematic", vec![edit(brief, "create", requirements), edit(circuit, "replace", &after)], 1);
         while host.driver.snap().unwrap().proposals.is_empty() {
             host.event(&mut cx, &Event::Signal);
@@ -7111,7 +7237,7 @@ bench("board", {circuit: "handheld"}, fn(b, c) {
         assert!(field(&ready, "state").string() == Some("ready") && field(&ready, "id").number() == Some(id.0 as f64)
             && field(&ready, "shown").number() == Some(listed.shown as f64), "the verified reply names the shown candidate");
         let rows = field(&ready, "docs").items().unwrap();
-        for (doc, added, removed) in [(brief, 1., 0.), (circuit, 1., 1.)] {
+        for (doc, added, removed) in [(brief, 2., 0.), (circuit, 1., 1.)] {
             let row = rows.iter().find(|row| field(row, "doc").string() == Some(doc)).expect("the reply counts each document");
             assert_eq!((field(row, "added").number(), field(row, "removed").number()), (Some(added), Some(removed)),
                 "{doc} reports the planned lines added and removed");
@@ -7122,6 +7248,11 @@ bench("board", {circuit: "handheld"}, fn(b, c) {
         assert!(counts.len() == checks.counts.len() && counts.iter().map(|r| field(r, "count").number().unwrap() as usize).sum::<usize>()
             == checks.counts.values().sum::<usize>() && field(reported, "pending").ident() == Some(if checks.pending { "true" } else { "false" }),
             "the verified reply carries the check counts and their pending signal");
+        let verdict = listed.requirements.clone().expect("creating the brief publishes its verdict");
+        assert!(verdict.pass == 1 && verdict.fail == 0 && verdict.unknown == 1
+            && verdict.unjudged.iter().any(|(name, why)| name == "print time" && why == "not judged for a proposal"),
+            "the two-layer board meets the layer limit while print time remains unjudged");
+        assert_verdict(&ready, &verdict);
 
         host.run_action(&mut cx, step_actions::LIST.name, vec![], ai(2), Some(2));
         let list = answer(&mut host, &mut cx, 2, true);
@@ -7130,6 +7261,7 @@ bench("board", {circuit: "handheld"}, fn(b, c) {
             && field(row, "slot").string() == Some("schematic") && field(row, "label").string() == Some("Probe stage")
             && field(field(row, "author"), "kind").string() == Some("ai")
             && field(field(row, "author"), "call").number() == Some(1.), "list describes the ready proposal and its original AI caller");
+        assert_verdict(row, &verdict);
         propose(&mut host, &mut cx, "firmware", vec![edit("probe.fw.splash", "create", "")], 3);
         let refused = answer(&mut host, &mut cx, 3, false);
         assert!(field(&refused, "error").string().unwrap().contains("firmware") && host.driver.snap().unwrap().proposals.len() == 1,
@@ -7159,9 +7291,40 @@ bench("board", {circuit: "handheld"}, fn(b, c) {
         assert!(host.undo_step().is_some() && effect.get("seq").and_then(Value::as_u64) == host.undo_step()
             && effect.get("call") == accept.get("id") && effect.get("changes").and_then(Value::as_arr).unwrap().len() == 2,
             "the single effect links both document edits and the undo step to the person's Accept");
+
+        let copper = ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"].map(|layer|
+            format!(r#"{{copper: "{layer}" thickness: 0.035mm material: "copper"}}"#)).join(", ");
+        let board = format!("board(\"probe\")\nstackup({{finish: @enig thickness: 1.6mm mask: #080 silk: #fff layers: [{copper}]}})\n");
+        propose(&mut host, &mut cx, "layout", vec![edit("probe.pcb.splash", "create", &board)], 6);
+        let layout = answer(&mut host, &mut cx, 6, true);
+        let summary = field(&layout, "requirements");
+        let failures = field(summary, "failures").items().unwrap();
+        let [failure] = failures else { panic!("only the layer requirement fails on the four-layer proposal") };
+        assert!(field(summary, "fail").number() == Some(1.) && field(failure, "name").string() == Some("two layers")
+            && field(failure, "why").string().is_some_and(|why| why.starts_with('4') && why.contains("max 2")),
+            "the board-only proposal names the inherited requirement, measured layers and broken bound");
+        let held = host.driver.snap().unwrap().proposals.iter().find(|p| p.slot.as_ref() == "layout").unwrap();
+        let verdict = held.requirements.clone().unwrap();
+        assert_verdict(&layout, &verdict);
+        host.run_action(&mut cx, step_actions::LIST.name, vec![], ai(7), Some(7));
+        let list = answer(&mut host, &mut cx, 7, true);
+        let layout_row = |r: &Node| field(r, "slot").string() == Some("layout");
+        let row = field(&list, "proposals").items().unwrap().iter().find(|r| layout_row(r)).unwrap();
+        assert_eq!(field(row, "shown").number(), field(&layout, "shown").number(), "list and propose identify the same failed verdict's revision");
+        assert_verdict(row, &verdict);
+
         host.undo(&mut cx);
         idle(&mut host, &mut cx, "undo the whole stage");
         assert!(host.undo_step().is_none(), "one undo exhausts the accepted stage's history");
+        propose(&mut host, &mut cx, "layout", vec![edit("probe.pcb.splash", "create", &board)], 8);
+        let no_brief = answer(&mut host, &mut cx, 8, true);
+        assert!(field(&no_brief, "state").string() == Some("ready") && no_brief.field("requirements").is_none(),
+            "after Undo removes the only brief, the same board proposal has no requirements field");
+        host.run_action(&mut cx, step_actions::LIST.name, vec![], ai(9), Some(9));
+        let list = answer(&mut host, &mut cx, 9, true);
+        let row = field(&list, "proposals").items().unwrap().iter().find(|r| layout_row(r)).unwrap();
+        assert!(field(row, "id").number() == field(&no_brief, "id").number() && row.field("requirements").is_none(),
+            "list omits requirements for the same verified proposal without a brief");
         drop(host);
         while plate.pending() != 0 { std::thread::yield_now(); }
         std::fs::remove_dir_all(root).unwrap();

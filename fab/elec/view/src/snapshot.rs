@@ -205,6 +205,18 @@ pub struct ProposalChecks {
     pub pending: bool,
 }
 
+/// Requirement verdicts for the whole proposed project. Detail entries are (name, reason)
+/// in document order, so Review can explain each failed or unavailable measurement.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReqSummary {
+    pub pass: usize,
+    pub fail: usize,
+    pub unknown: usize,
+    pub waived: usize,
+    pub failures: Vec<(String, String)>,
+    pub unjudged: Vec<(String, String)>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProposalState {
     Unchecked,
@@ -268,6 +280,8 @@ pub struct ProposalView {
     pub created: Arc<Vec<Sel>>,
     /// None until the first verification. While rechecking, the last summary is kept.
     pub checks: Option<Arc<ProposalChecks>>,
+    /// Published with checks and retained through a recheck. None without a requirements document.
+    pub requirements: Option<Arc<ReqSummary>>,
 }
 
 /// What every view reads.
@@ -525,6 +539,9 @@ pub struct ReqShown {
     pub report: fab_elec_req::Report,
     /// Per row of `report`, the document it is written in and its 1-based line.
     pub at: Vec<(Arc<str>, usize)>,
+    /// Source positions for the unmeasured wishes and the project's brief.
+    pub wish_at: Vec<(Arc<str>, usize)>,
+    pub brief_at: Option<(Arc<str>, usize)>,
     /// The documents' mistakes and notes in words, each led by its document and line.
     pub mistakes: Vec<String>,
 }
@@ -630,7 +647,7 @@ pub(crate) mod tests {
         let view = Arc::new(ProposalView { id, shown: 1, slot: "stage".into(), label: "Stage".into(),
             by: ProposalAuthor::Local(By::Person), state: ProposalState::Ready, design: Some(design.clone()),
             run: Arc::default(), docs: Arc::default(), boards: Arc::default(), sheets: Arc::default(),
-            created: Arc::default(), checks: None });
+            created: Arc::default(), checks: None, requirements: None });
         snap.proposals = Arc::new(vec![view.clone()]);
         let mut live = ElecLive::new(Arc::new(snap.clone()));
         live.previewing = Some(id);

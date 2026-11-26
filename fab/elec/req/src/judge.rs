@@ -189,10 +189,20 @@ pub struct Row {
     pub proposed: Option<String>,
 }
 
+/// Unmeasured words and the source statement that supplied them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WishRow {
+    pub doc: DocId,
+    pub words: String,
+    pub span: Range<u32>,
+}
+
 /// Every requirement of the project, judged, in document order.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Report {
     pub rows: Vec<Row>,
+    pub wishes: Vec<WishRow>,
+    pub brief: Option<WishRow>,
     /// Located mistakes across documents: a name used twice, a waiver of no requirement.
     pub notes: Vec<Diag>,
     pub pass: usize,
@@ -206,7 +216,7 @@ pub struct Report {
 impl Report {
     /// Every requirement passes or is waived: nothing fails and nothing is unknown.
     pub fn met(&self) -> bool {
-        self.fail == 0 && self.unknown == 0
+        !self.rows.is_empty() && self.fail == 0 && self.unknown == 0
     }
 
     /// Rows that pass or are waived, of all rows.
@@ -256,6 +266,14 @@ pub fn judge_with_unavailable<'a>(docs: &[ReqDoc], facts: &Facts, unavailable: i
     let mut report = Report::default();
     let mut seen: Vec<&str> = Vec::new();
     for doc in docs {
+        report.wishes.extend(doc.wishes.iter().map(|w| WishRow { doc: doc.doc, words: w.words.clone(), span: w.span.clone() }));
+        if let Some(b) = &doc.brief {
+            if report.brief.is_some() {
+                report.notes.push(Diag::error("the project has one brief: this one repeats it", vec![source(doc.doc, &b.span)]));
+            } else {
+                report.brief = Some(WishRow { doc: doc.doc, words: b.words.clone(), span: b.span.clone() });
+            }
+        }
         for r in &doc.requirements {
             if seen.contains(&r.name.as_str()) {
                 report.notes.push(Diag::error(format!("two requirements are named {:?}: give each its own words", r.name), vec![source(doc.doc, &r.span)]));
@@ -386,6 +404,9 @@ fn measure(m: &Measure, facts: &Facts) -> Measured {
             out
         }
         Measure::Checks { family, unit: only, count: of } => {
+            if facts.units.is_empty() {
+                return Measured::unknown("nothing to check yet: the project has no circuit", "checks", Focus::Findings);
+            }
             if let Some(u) = only {
                 if let Err(why) = unit(facts, u) {
                     return Measured::unknown(why, "checks", Focus::Findings);

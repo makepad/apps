@@ -2347,6 +2347,10 @@ impl ElecHost {
         let mut changed = self.driver.drain(cx, &mut |cx, tx, message| {
             match message {
                 Drained::Snapshot { snap, first } => {
+                    if cx.has_global::<ElecLive>() && cx.get_global::<ElecLive>().end_invalid_preview(snap) {
+                        BoardDraws::keep_preview(cx, None, snap);
+                        cx.redraw_all();
+                    }
                     for call in &mut self.engine_calls {
                         if let Some(EngineCaller::Proposal { slot, docs }) = &mut call.call {
                             if let Some(view) = snap.proposals.iter().find(|p| p.slot.as_ref() == slot.as_str()) {

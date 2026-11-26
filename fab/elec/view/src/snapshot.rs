@@ -485,6 +485,8 @@ pub struct ElecLive {
     pub ended_proposals: Option<Arc<str>>,
     /// The global still holds the previous engine's snapshot until the replacement is published.
     pub proposals_reloading: bool,
+    /// The person's chosen design comparison, shared by Board panes.
+    pub previewing: Option<ProposalId>,
     /// The router's newest answer to the live gesture, written by the host in the frame it
     /// arrives; replaced answers are retired to the engine strand. None outside a route drag.
     pub gesture: Option<Arc<RouteProposal>>,
@@ -538,7 +540,38 @@ pub enum ElecPanel {
 
 impl ElecLive {
     pub fn new(snap: Arc<DesignSnapshot>) -> ElecLive {
-        ElecLive { snap, ended_proposals: None, proposals_reloading: false, gesture: None, sim: SimLive::default(), states: Vec::new(), title: String::new(), chosen_bench: None, check: None, opened: None, traces: Arc::default(), shown_unit: None, requirements: None, bom: None }
+        ElecLive { snap, ended_proposals: None, proposals_reloading: false, previewing: None, gesture: None, sim: SimLive::default(), states: Vec::new(), title: String::new(), chosen_bench: None, check: None, opened: None, traces: Arc::default(), shown_unit: None, requirements: None, bom: None }
+    }
+
+    fn preview_in<'a>(&self, snap: &'a DesignSnapshot, chosen: Option<ProposalId>) -> Option<&'a Arc<ProposalView>> {
+        let id = chosen?;
+        if self.proposals_reloading || snap.preview.is_some() { return None; }
+        snap.proposals.iter().find(|p| p.id == id && p.state == ProposalState::Ready && p.design.is_some())
+    }
+
+    /// Select a comparison from the strip, or return from one of its panes. The old source's
+    /// finished boards can be adopted even when its last Board pane is hidden.
+    pub fn select_preview(cx: &mut makepad_widgets_core::Cx, next: Option<ProposalId>) {
+        let live = cx.get_global::<ElecLive>();
+        if live.previewing != next && (next.is_none() || live.preview_in(&live.snap, next).is_some()) {
+            live.previewing = next;
+            let snap = live.snap.clone();
+            crate::board::BoardDraws::keep_preview(cx, next, &snap);
+            cx.redraw_all();
+        }
+    }
+
+    pub fn previewed(&self) -> Option<&Arc<ProposalView>> {
+        self.preview_in(&self.snap, self.previewing)
+    }
+
+    /// Check every incoming publication, including intermediate pictures in one UI event.
+    pub fn end_invalid_preview(&mut self, snap: &DesignSnapshot) -> bool {
+        if self.previewing.is_some() && self.preview_in(snap, self.previewing).is_none() {
+            self.previewing = None;
+            return true;
+        }
+        false
     }
 
     pub fn run_bench(&self) -> Option<&fab_elec_lang::BenchView> {
@@ -570,5 +603,59 @@ impl ElecLive {
     /// The live display panel of one part, None for a part that is not one. Cost: O(panels).
     pub fn screen(&self, comp: CompRef) -> Option<&LiveScreen> {
         self.sim.screens.iter().find(|screen| screen.comp == comp)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub(crate) fn snapshot(design: Arc<fab_elec_design::Design>) -> DesignSnapshot {
+        DesignSnapshot {
+            proposals: Default::default(),
+            profiles: Arc::default(), profile_diags: Arc::default(),
+            design, preview: None, preview_tag: None, preview_by: None, created: vec![], last_commit: None,
+            sheets: vec![], proposal: None, job: None, conn: vec![], rules: vec![], fills: vec![], sysnets: None, export: vec![], benches: Arc::default(),
+            violations: Tagged { unit: None, of: StateOf::Committed, generation: 0, value: Arc::new(vec![]) },
+            awaiting: Arc::new(vec![]), cases: Arc::default(), checking: vec![], last_refusal: None, stale: StageFlags::default(), head: String::new(),
+            source_map: None, docs: None, catalog: None,
+        }
+    }
+
+    #[test]
+    fn preview_requires_continuously_ready_work() {
+        let design = Arc::new(Design::default());
+        let mut snap = snapshot(design.clone());
+        let id = ProposalId(1);
+        let view = Arc::new(ProposalView { id, shown: 1, slot: "stage".into(), label: "Stage".into(),
+            by: ProposalAuthor::Local(By::Person), state: ProposalState::Ready, design: Some(design.clone()),
+            run: Arc::default(), docs: Arc::default(), boards: Arc::default(), sheets: Arc::default(),
+            created: Arc::default(), checks: None });
+        snap.proposals = Arc::new(vec![view.clone()]);
+        let mut live = ElecLive::new(Arc::new(snap.clone()));
+        live.previewing = Some(id);
+        assert!(Arc::ptr_eq(live.previewed().unwrap(), &view) && !live.end_invalid_preview(&snap),
+            "a ready proposal retains the chosen picture");
+        let mut ends = |next: &DesignSnapshot, reloading: bool, why: &str| {
+            live.previewing = Some(id);
+            live.proposals_reloading = reloading;
+            assert!(live.end_invalid_preview(next), "{why} ends the preview");
+            live.proposals_reloading = false;
+            assert!(live.previewed().is_none(), "{why} cannot resume on the old Ready view");
+        };
+        ends(&snap, true, "reload");
+        snap.preview = Some(design);
+        ends(&snap, false, "a gesture picture");
+        snap.preview = None;
+        for state in [ProposalState::Unchecked, ProposalState::Checking, ProposalState::Stale("changed".into()), ProposalState::Refused("error".into())] {
+            Arc::make_mut(&mut snap.proposals)[0] = Arc::new(ProposalView { state: state.clone(), ..(*view).clone() });
+            ends(&snap, false, &format!("{state:?}"));
+        }
+        Arc::make_mut(&mut snap.proposals)[0] = Arc::new(ProposalView { design: None, ..(*view).clone() });
+        ends(&snap, false, "loss of the verified design");
+        Arc::make_mut(&mut snap.proposals)[0] = Arc::new(ProposalView { id: ProposalId(2), ..(*view).clone() });
+        ends(&snap, false, "replacement in the same slot");
+        snap.proposals = Arc::default();
+        ends(&snap, false, "accept or dismissal");
     }
 }

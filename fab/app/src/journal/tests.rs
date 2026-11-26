@@ -9,7 +9,7 @@ pub(crate) fn temp() -> PathBuf {
 }
 
 fn call() -> Record {
-    Record::Call { reference: "call-fixture".into(), time: time_ms(), actor: s("person"), action: "elec.check.list".into(), args: obj(vec![]) }
+    Record::Call { reference: "call-fixture".into(), actor: s("person"), action: "elec.check.list".into(), args: obj(vec![]) }
 }
 
 #[test]
@@ -422,7 +422,7 @@ fn loss_note_discounts_a_retry_that_became_durable_before_exit() {
         loss::Attempt::new(note, &dir, Some(&root)).write();
         assert!(w.try_write(&row, |_| panic!("the retry can write")));
         if all {
-            let row = Ordered { order: second, checkpoint: None, record: call() };
+            let row = Ordered { reservation: second, checkpoint: None, record: call() };
             assert!(w.try_write(&row, |_| panic!("the retry can write")));
         }
         drop((j, w));
@@ -616,7 +616,7 @@ pub(crate) fn calls_fixture(root: &Path, print: bool, corrupt: bool, reserved: b
     let (journal, writer) = Journal::channel(dir.clone(), Arc::default(), 32, Arc::new(|_| {}));
     journal.send(Record::Checkpoint { manifest: Some(manifest.into()), files: Arc::new(files.clone()) });
     let actor = obj(vec![("kind", s("person"))]);
-    let call = |action: &str, args| journal.send(Record::Call { reference: action.into(), time: 0, actor: actor.clone(), action: action.into(), args });
+    let call = |action: &str, args| journal.send(Record::Call { reference: action.into(), actor: actor.clone(), action: action.into(), args });
     let done = |id, seqs| journal.send(Record::Done { call: id, outcome: "ok", reply: "private-reply-marker".into(), seqs, elsewhere: Default::default() });
     done(call("fab.inspect", obj(vec![("marker", s("private-argument-marker"))])), vec![]);
     let layout = call("fab.workspace_edit", obj(vec![]));

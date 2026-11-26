@@ -417,6 +417,17 @@ pub(crate) struct Browse<'a> {
 }
 
 impl Browse<'_> {
+    /// Only the selected row in the watched plate. Rebuilding never needs a linked
+    /// call's contents, even when the record has a partner in another journal.
+    pub(crate) fn replay_record(&self, key: &Key) -> io::Result<Value> {
+        let missing = || io::Error::from(io::ErrorKind::NotFound);
+        if key.folder != self.target.folder { return Err(missing()) }
+        let index = self.store.folders.get(&key.folder).ok_or_else(missing)?;
+        if !index.entries.contains_key(&key.position) { return Err(missing()) }
+        let file = log_file(self.root, &key.folder)?.ok_or_else(missing)?;
+        index.record(&mut BufReader::new(file), key.position)
+    }
+
     pub fn page(&self, filter: Filter, before: Option<Key>, count: usize) -> io::Result<(Vec<Row>, Option<Key>)> {
         let index = self.store.folders.get(&self.target.folder).ok_or_else(invalid)?;
         match index.page(self.root, self.target, filter, before, false, count, &self.current)? {

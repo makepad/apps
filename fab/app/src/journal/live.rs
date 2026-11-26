@@ -25,6 +25,45 @@ pub fn writer_progress(dir: &Path) -> Option<Arc<Progress>> {
     pipes().lock().unwrap().get(dir)?.upgrade().map(|pipe| pipe.journal.progress.clone())
 }
 
+pub(crate) type SettleNotice = Arc<dyn Fn(usize) + Send + Sync>;
+
+pub(super) struct SettleWaiter {
+    through: u64,
+    remaining: usize,
+    notify: Weak<dyn Fn(usize) + Send + Sync>,
+}
+
+/// Subscribe for a record the reader has already found on disk. Until restart has
+/// published its prefix, every such record predates this writer's reservations.
+pub(crate) fn watch_settlement(dir: &Path, order: u64, notify: &SettleNotice) {
+    let remaining = writer_progress(dir).map_or(0, |progress| {
+        let mut orders = progress.orders.lock().unwrap();
+        let Some(through) = orders.prefix.and_then(|prefix| order.checked_sub(prefix)) else { return 0 };
+        let remaining = orders.outstanding.range(..=through).count();
+        if remaining > 0 {
+            orders.waiters.retain(|w| w.notify.strong_count() > 0);
+            orders.waiters.push(SettleWaiter { through, remaining, notify: Arc::downgrade(notify) });
+        }
+        remaining
+    });
+    notify(remaining);
+}
+
+// Called after sync. Deliver outside the writer's lock. Dropping the subscription
+// cancels a wait without waking a thread or waiting for a failed disk.
+pub(super) fn settled(orders: &mut Orders, order: u64) -> Vec<(SettleNotice, usize)> {
+    let mut notices = Vec::new();
+    orders.waiters.retain_mut(|w| {
+        let Some(notify) = w.notify.upgrade() else { return false };
+        if order <= w.through {
+            w.remaining -= 1;
+            notices.push((notify, w.remaining));
+        }
+        w.remaining > 0
+    });
+    notices
+}
+
 /// Use a published sync boundary or a stationary prefix left by a previous writer.
 /// A length sampled during repair can include its separator but only half its marker.
 pub(super) fn durable_end(dir: &Path, file: &File) -> io::Result<u64> {
@@ -187,20 +226,20 @@ impl Plate {
         order
     }
 
-    fn reserve(&self) -> u64 {
+    fn reserve(&self) -> Reservation {
         self.checkpoint();
         self.pipe().journal.reserve()
     }
 
-    fn publish(&self, order: u64, record: Record) {
+    fn publish(&self, reservation: Reservation, record: Record) {
         let checkpoint = self.opening.checkpoint_order.get().copied();
-        self.pipe().journal.sender.push(Ordered { order, checkpoint, record });
+        self.pipe().journal.sender.push(Ordered { reservation, checkpoint, record });
     }
 
     pub(super) fn send(&self, record: Record) -> u64 {
-        let order = self.reserve();
-        self.publish(order, record);
-        order
+        let reservation = self.reserve();
+        self.publish(reservation, record);
+        reservation.order
     }
 
     pub(super) fn mechanical_changes(&self, old: &fab_model::State, model: &fab_model::FabModel) -> Vec<Change> {
@@ -213,6 +252,8 @@ impl Plate {
             .and_then(|name| name.to_str()).unwrap_or_else(|| self.identity.id());
         (&self.store.root, folder)
     }
+
+    pub(crate) fn store(&self) -> &fab_ai::plates::PlateStore { &self.store }
 
     pub(super) fn folder(&self) -> String {
         // Production directories are always <plate id>/journal.
@@ -311,7 +352,7 @@ struct CallState {
     finished: bool,
     /// Reset can deliver the original refusal while the old strand finishes a commit.
     /// Reserve the completion at delivery, publish once its final effects are known.
-    done: Option<(u64, &'static str, String)>,
+    done: Option<(Reservation, &'static str, String)>,
 }
 
 impl Call {
@@ -329,7 +370,7 @@ impl Call {
         static SERIAL: AtomicU64 = AtomicU64::new(0);
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
         let reference = format!("call-{nanos:x}-{:x}-{:x}", std::process::id(), SERIAL.fetch_add(1, Ordering::Relaxed));
-        let id = plate.send(Record::Call { reference: reference.clone(), time: time_ms(), actor, action: name.to_owned(), args: args.clone() });
+        let id = plate.send(Record::Call { reference: reference.clone(), actor, action: name.to_owned(), args: args.clone() });
         Arc::new(Self { plate: plate.clone(), id, reference, action: obj(vec![("name", s(name)), ("args", args)]), state: Default::default() })
     }
 

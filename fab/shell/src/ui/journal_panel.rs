@@ -54,6 +54,8 @@ pub struct JournalPage {
     pub rows: Arc<[JournalRow]>,
     pub selected: Option<RecordKey>,
     pub detail: String,
+    pub replay_status: String,
+    pub replay_waiting: bool,
     pub through: Option<RecordKey>,
     pub count: usize,
     diffs: Rc<[ShownDiff]>,
@@ -116,6 +118,8 @@ pub enum JournalAction {
     Select(RecordKey),
     Extend(RecordKey),
     Copy,
+    Replay,
+    CancelReplay,
     Older,
     Newer,
 }
@@ -161,6 +165,11 @@ script_mod! {
         detail := ScrollYView{
             visible: false width: Fill height: Fill flow: Down spacing: 5
             FabHr{}
+            replay_bar := View{width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 5
+                replay := FabButton{text: "Replay from here"}
+                cancel := FabButton{text: "Cancel" visible: false}
+            }
+            replay_status := FabLabelDim{width: Fill height: Fit visible: false}
             diffs := FlatList{width: Fill height: Fit flow: Down
                 Document := View{width: Fill height: Fit flow: Down spacing: 3
                     name := FabLabel{width: Fill height: Fit}
@@ -246,6 +255,8 @@ impl Widget for FabJournalPanel {
         if actor.is_some() || kind.is_some() {
             cx.action(JournalAction::Filter { actor: actor.unwrap_or(page.actor), kind: kind.unwrap_or(page.kind) });
         }
+        if self.view.button(cx, ids!(detail.replay_bar.replay)).clicked(actions) { cx.action(JournalAction::Replay); }
+        if self.view.button(cx, ids!(detail.replay_bar.cancel)).clicked(actions) { cx.action(JournalAction::CancelReplay); }
         if self.view.button(cx, ids!(copy_bar.copy)).clicked(actions) { cx.action(JournalAction::Copy); }
         if self.view.button(cx, ids!(pages.older)).clicked(actions) { cx.action(JournalAction::Older); }
         if self.view.button(cx, ids!(pages.newer)).clicked(actions) { cx.action(JournalAction::Newer); }
@@ -264,7 +275,11 @@ impl Widget for FabJournalPanel {
                 self.view.label(cx, path).set_text(cx, text);
                 self.view.widget(cx, path).set_visible(cx, !text.is_empty());
             }
-            self.view.widget(cx, ids!(detail)).set_visible(cx, !page.detail.is_empty() || !page.diffs.is_empty());
+            self.view.widget(cx, ids!(detail)).set_visible(cx, !page.detail.is_empty() || !page.diffs.is_empty() || !page.replay_status.is_empty());
+            self.view.widget(cx, ids!(detail.replay_bar.replay)).set_visible(cx, page.count == 1 && !page.replay_waiting);
+            self.view.widget(cx, ids!(detail.replay_bar.cancel)).set_visible(cx, page.replay_waiting);
+            self.view.label(cx, ids!(detail.replay_status)).set_text(cx, &page.replay_status);
+            self.view.widget(cx, ids!(detail.replay_status)).set_visible(cx, !page.replay_status.is_empty());
             self.view.widget(cx, ids!(copy_bar)).set_visible(cx, page.count > 0);
             self.view.label(cx, ids!(copy_bar.count)).set_text(cx, &format!("{} {} selected", page.count, if page.count == 1 { "record" } else { "records" }));
             self.view.label(cx, ids!(detail.text)).set_text(cx, &page.detail);

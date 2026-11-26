@@ -335,6 +335,9 @@ pub(crate) mod journal {
         .with_tool(ToolDef::new("journal_copy",
             "The records from `from` to `to` as a replayable script: one catalog call per line, source patches for direct edits, and comment lines for what can't be replayed. For long scripts, pass the cursor back and concatenate the parts.",
             format!(r#"{{"type":"object","properties":{{"from":{key},"to":{key},"actor":{{"type":"string","enum":["all","person","ai","agent"]}},"kind":{{"type":"string","enum":["all","call","done","effect","history","reload","checkpoint","lost","diagnostic","other"]}},"cursor":{{"type":"object"}}}},"required":["from","to"],"additionalProperties":false}}"#), Risk::Read))
+        .with_tool(ToolDef::new("journal_replay",
+            "Rebuild the current plate through this record, inclusive, and open the copy as its own plate. A call record precedes its edit. Returns the new plate's name.",
+            format!(r#"{{"type":"object","properties":{{"record":{key}}},"required":["record"],"additionalProperties":false}}"#), Risk::Request))
     }
 
     fn key(k: &Key) -> RecordKey {
@@ -591,6 +594,8 @@ pub(crate) mod journal {
         Clipboard(io::Result<String>),
         Tool(u64, Result<String, &'static str>),
         Failed(u64, io::ErrorKind),
+        Settling(u64, usize),
+        Rebuilt(u64, Result<ReplayCopy, String>),
     }
 
     fn error_reason(kind: io::ErrorKind) -> &'static str {
@@ -600,6 +605,65 @@ pub(crate) mod journal {
             io::ErrorKind::NotFound => "the journal file is missing",
             _ => "the journal could not be read or written",
         }
+    }
+
+    const GAP: &str = "The journal is damaged or incomplete before this record. Try an earlier record.";
+
+    struct ReplayCopy { name: String, folder: PathBuf, manifest: Option<String> }
+
+    impl ReplayCopy {
+        fn rebuild(store: &fab_ai::plates::PlateStore, plate: &str, key: &Key, record: &Value) -> Result<Self, String> {
+            use crate::journal::replay::{replay, Mode, Request, REPORT_FILE};
+            use std::fs;
+            let Position::Order(order) = key.position else { return Err(GAP.into()) };
+            let name = if record.get("kind").and_then(Value::as_str) == Some("call") {
+                let action = record.get("action").and_then(Value::as_str).ok_or(GAP)?;
+                format!("{plate} (before {action})")
+            } else if let Some(ms) = record.get("time_ms").and_then(Value::as_u64) {
+                let time = makepad_civil_time::local_or_utc((ms / 1000) as i64);
+                format!("{plate} (as of {})", time.hm())
+            } else {
+                format!("{plate} (replay)")
+            };
+            let write_error = |err: io::Error| format!("The replay copy could not be written ({err}).");
+            fs::create_dir_all(&store.home).map_err(write_error)?;
+            // Claim a new folder exclusively, including against a simultaneous Save.
+            let folder = loop {
+                let mut folder = store.new_file(&name);
+                folder.pop();
+                match fs::create_dir(&folder) {
+                    Ok(()) => break folder,
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists && folder.is_dir() => continue,
+                    Err(e) => return Err(write_error(e)),
+                }
+            };
+            let journal = store.dir(&key.folder).join("journal");
+            let report = replay(Request { journal: &journal, upto: Some(order), into: &folder, mode: Mode::State }, &mut |_| {});
+            let report = match report {
+                Ok(report) => report,
+                Err(error) => {
+                    fs::remove_dir(&folder).map_err(write_error)?;
+                    return Err(match error.kind() {
+                        io::ErrorKind::InvalidData | io::ErrorKind::NotFound => GAP.into(),
+                        _ => write_error(error),
+                    })
+                }
+            };
+            fs::remove_file(folder.join(REPORT_FILE)).map_err(write_error)?;
+            if report.stopped.is_some() {
+                fs::remove_dir(&folder).map_err(write_error)?;
+                return Err(GAP.into())
+            }
+            Ok(Self { name, folder, manifest: report.manifest })
+        }
+    }
+
+    struct ReplayRequest {
+        generation: u64,
+        key: Key,
+        call: Option<u64>,
+        notice: crate::journal::SettleNotice,
+        remaining: Option<usize>,
     }
 
     struct Location { root: PathBuf, folder: String, spawner: ThreadSpawner }
@@ -621,10 +685,16 @@ pub(crate) mod journal {
         diff_version: Option<Arc<DiffVersion>>,
         clipboard: Option<String>,
         located: bool,
+        plate: Option<(fab_ai::plates::PlateStore, String)>,
+        replay_generation: u64,
+        replay: Option<ReplayRequest>,
+        ready: Option<ReplayCopy>,
+        opening: Option<(u64, ReplayCopy, Option<u64>)>,
     }
 
     impl Browser {
-        pub fn select(&mut self, cx: &mut Cx, plate: Option<&Plate>, calls: &mut Calls, page: &mut JournalPage) {
+        pub fn select(&mut self, cx: &mut Cx, plate: Option<&Plate>, name: &str, calls: &mut Calls, page: &mut JournalPage) {
+            self.plate = plate.map(|plate| (plate.store().clone(), name.to_owned()));
             self.select_location(cx, plate.map(Plate::reader_location), calls, page);
         }
 
@@ -632,6 +702,8 @@ pub(crate) mod journal {
             let old = self.location.as_ref().map(|l| (l.root.as_path(), l.folder.as_str()));
             if self.located && location == old { return }
             self.located = true;
+            self.replay = None;
+            self.ready = None;
             self.clipboard = None;
             self.diff_version = None;
             if old.map(|p| p.0) != location.map(|p| p.0) { self.reader = None; }
@@ -664,10 +736,140 @@ pub(crate) mod journal {
             }
         }
 
+        fn start_replay(&mut self, key: Key, call: Option<u64>) -> Result<(), &'static str> {
+            if self.replay.is_some() || self.opening.is_some() { return Err("A replay copy is already in progress.") }
+            if self.plate.is_none() { return Err("No current plate.") }
+            let location = self.location.as_ref().ok_or("No current plate.")?;
+            if &*key.folder != location.folder { return Err("The record belongs to another plate.") }
+            let Position::Order(order) = key.position else { return Err(GAP) };
+            let reader = self.reader.as_mut().ok_or("Journal reader unavailable.")?;
+            let dir = location.root.join(&location.folder).join("journal");
+            self.replay_generation += 1;
+            let generation = self.replay_generation;
+            let send = self.deliveries.sender();
+            let notice: crate::journal::SettleNotice = Arc::new(move |n| { let _ = send.send(Delivery::Settling(generation, n)); });
+            let observer = Arc::downgrade(&notice);
+            let send = self.deliveries.sender();
+            let selected = key.clone();
+            reader.query(move |browse| {
+                let Some(notice) = observer.upgrade() else { return };
+                if browse.and_then(|b| b.replay_record(&selected)).is_err() {
+                    let _ = send.send(Delivery::Rebuilt(generation, Err("Record unavailable.".into())));
+                } else {
+                    crate::journal::watch_settlement(&dir, order, &notice);
+                }
+            }).map_err(|_| "Journal reader unavailable.")?;
+            self.replay = Some(ReplayRequest { generation, key, call, notice, remaining: None });
+            if let Some(id) = call { self.pending.insert(id); }
+            Ok(())
+        }
+
+        fn settled(&mut self, generation: u64, count: usize, page: &mut JournalPage) {
+            let Some(request) = &mut self.replay else { return };
+            if request.generation != generation || request.remaining.is_some_and(|n| n <= count) { return }
+            request.remaining = Some(count);
+            page.replay_waiting = count > 0 && request.call.is_none();
+            page.replay_status = match count {
+                0 => "Rebuilding the copy…".into(),
+                1 => "Waiting for 1 earlier record to finish…".into(),
+                n => format!("Waiting for {n} earlier records to finish…"),
+            };
+            page.revision += 1;
+            if count != 0 { return }
+            let send = self.deliveries.sender();
+            let key = request.key.clone();
+            let active = Arc::downgrade(&request.notice);
+            if let (Some(reader), Some((store, plate))) = (&mut self.reader, self.plate.clone()) {
+                let send = send.clone();
+                if reader.query(move |browse| {
+                    if active.upgrade().is_none() { return }
+                    let result = browse.and_then(|b| b.replay_record(&key)).map_err(|_| "Record unavailable.".to_owned())
+                        .and_then(|record| ReplayCopy::rebuild(&store, &plate, &key, &record));
+                    let _ = send.send(Delivery::Rebuilt(generation, result));
+                }).is_ok() { return }
+            }
+            let _ = send.send(Delivery::Rebuilt(generation, Err("Journal reader unavailable.".into())));
+        }
+
+        fn cancel_wait(&mut self, page: &mut JournalPage) {
+            if self.replay.as_ref().is_some_and(|r| r.call.is_none() && r.remaining != Some(0)) {
+                self.replay = None;
+                page.replay_waiting = false;
+                page.replay_status.clear();
+                page.revision += 1;
+            }
+        }
+
+        fn rebuilt(&mut self, generation: u64, result: Result<ReplayCopy, String>, page: &mut JournalPage, calls: &mut Calls) {
+            if self.replay.as_ref().is_none_or(|r| r.generation != generation) { return }
+            page.replay_waiting = false;
+            let (message, ok, name) = match result {
+                Ok(copy) if copy.manifest.is_some() => {
+                    self.ready = Some(copy);
+                    page.replay_status = "Copy rebuilt. Opening the plate…".into();
+                    page.revision += 1;
+                    return
+                }
+                Ok(copy) => (format!("Copy rebuilt in {}. There is no single plate file to open.", copy.folder.display()), true, Some(copy.name)),
+                Err(error) => (error, false, None),
+            };
+            let call = self.replay.take().and_then(|r| r.call);
+            self.reply_replay(call, ok, name.as_deref(), &message, calls);
+            page.replay_status = message;
+            page.revision += 1;
+        }
+
+        fn reply_replay(&mut self, call: Option<u64>, ok: bool, name: Option<&str>, message: &str, calls: &mut Calls) {
+            if let Some(id) = call {
+                self.pending.remove(&id);
+                let mut fields = Vec::new();
+                if let Some(name) = name { fields.push(("plate", s(name))); }
+                if !message.is_empty() { fields.push((if ok { "status" } else { "error" }, s(message))); }
+                calls.finish(id, Answer { ok, text: obj(fields).to_json(), images: vec![] });
+            }
+        }
+
+        pub fn project_to_open(&self) -> Option<(PathBuf, String)> {
+            let copy = self.ready.as_ref()?;
+            Some((copy.folder.join(copy.manifest.as_ref()?), copy.name.clone()))
+        }
+
+        pub fn opening(&mut self, job: Option<u64>, page: &mut JournalPage, calls: &mut Calls) {
+            let Some(copy) = self.ready.take() else { return };
+            let call = self.replay.take().and_then(|r| r.call);
+            if let Some(id) = job {
+                self.opening = Some((id, copy, call));
+            } else {
+                self.open_result(copy, call, false, page, calls);
+            }
+        }
+
+        pub fn opened(&mut self, id: u64, ok: bool, page: &mut JournalPage, calls: &mut Calls) {
+            if self.opening.as_ref().is_none_or(|o| o.0 != id) { return }
+            if let Some((_, copy, call)) = self.opening.take() {
+                self.open_result(copy, call, ok, page, calls);
+            }
+        }
+
+        fn open_result(&mut self, copy: ReplayCopy, call: Option<u64>, ok: bool, page: &mut JournalPage, calls: &mut Calls) {
+            let message = if ok { String::new() } else { format!("Copy rebuilt in {}. Fab could not open the plate.", copy.folder.display()) };
+            self.reply_replay(call, ok, Some(&copy.name), &message, calls);
+            page.replay_status = message;
+            page.revision += 1;
+        }
+
         pub fn tool(&mut self, calls: &mut Calls, id: u64, tool: &str, args: &Value) {
             calls.pending.insert(id, tool.into());
             self.activate();
             let folder = self.location.as_ref().map_or("", |l| l.folder.as_str());
+            if tool == "journal_replay" {
+                let request = match args {
+                    Value::Obj(fields) if fields.len() == 1 => args.get("record").ok_or("Expected a record key.").and_then(|v| parse_key(v, folder)),
+                    _ => Err("Expected a record key on this plate."),
+                };
+                if let Err(e) = request.and_then(|key| self.start_replay(key, Some(id))) { finish(calls, id, Err(e)); }
+                return
+            }
             let request = match Tool::parse(tool, args, folder) {
                 Ok(request) => request,
                 Err(e) => { finish(calls, id, Err(e)); return }
@@ -690,6 +892,17 @@ pub(crate) mod journal {
         pub fn action(&mut self, action: &JournalAction, page: &mut JournalPage) {
             let previous = (page.selected.clone(), page.through.clone());
             match action {
+                JournalAction::Replay if page.count == 1 => {
+                    if let Some(selected) = page.selected.as_ref() {
+                        match self.start_replay(reader_key(selected), None) {
+                            Ok(()) => { page.replay_status = "Preparing the replay…".into(); page.replay_waiting = true; }
+                            Err(e) => page.replay_status = e.into(),
+                        }
+                        page.revision += 1;
+                    }
+                    return
+                }
+                JournalAction::CancelReplay => { self.cancel_wait(page); return }
                 JournalAction::Copy => {
                     if let (Some(reader), Some(from)) = (&mut self.reader, &page.selected) {
                         let to = reader_key(page.through.as_ref().unwrap_or(from));
@@ -728,6 +941,8 @@ pub(crate) mod journal {
                 page.message.clear();
             }
             if (page.selected.as_ref(), page.through.as_ref()) != (previous.0.as_ref(), previous.1.as_ref()) {
+                self.cancel_wait(page);
+                if self.replay.is_none() && self.opening.is_none() { page.replay_status.clear(); }
                 page.count = 0;
                 page.set_diffs(Vec::new());
                 page.detail.clear();
@@ -815,6 +1030,11 @@ pub(crate) mod journal {
                             Err(_) => {
                                 page.message = "Journal reader unavailable.".into();
                                 page.revision += 1;
+                                if self.replay.take().is_some() {
+                                    page.replay_status = "Journal reader unavailable.".into();
+                                    page.replay_waiting = false;
+                                    self.ready = None;
+                                }
                                 for id in self.pending.drain() { finish(calls, id, Err("Journal reader unavailable.")); }
                                 break
                             }
@@ -823,6 +1043,8 @@ pub(crate) mod journal {
                 }
                 while let Ok(reply) = self.deliveries.try_recv() {
                     match reply {
+                        Delivery::Settling(generation, n) => self.settled(generation, n, page),
+                        Delivery::Rebuilt(generation, result) => self.rebuilt(generation, result, page, calls),
                         Delivery::Tool(id, answer) => { if self.pending.remove(&id) { finish(calls, id, answer); } }
                         Delivery::Clipboard(result) => match result {
                             Ok(text) => self.clipboard = Some(text),
@@ -922,6 +1144,175 @@ pub(crate) mod journal {
         }
         fn rec(order: i64) -> Value { obj(vec![("folder", s("a")), ("order", Value::Int(order))]) }
         fn parse(text: &str) -> Value { makepad_strict_json::parse(text.as_bytes()).unwrap() }
+
+        impl Fixture {
+            fn replay_store(&mut self) -> fab_ai::plates::PlateStore {
+                let store = fab_ai::plates::PlateStore {
+                    root: self.root.clone(), home: self.root.join("copies"), demos: self.root.join("demos"),
+                };
+                self.select("a");
+                self.browser.plate = Some((store.clone(), "Bracket".into()));
+                store
+            }
+
+            fn press_replay(&mut self, order: u64) {
+                let key = RecordKey { folder: "a".into(), number: order, damaged: false };
+                self.update_until(|f| f.page.rows.iter().any(|r| r.key == key));
+                self.browser.action(&JournalAction::Select(key), &mut self.page);
+                self.update_until(|f| f.page.count == 1);
+                self.browser.action(&JournalAction::Replay, &mut self.page);
+            }
+
+            fn answer_open(&mut self, ok: bool) {
+                self.browser.opening(Some(42), &mut self.page, &mut self.calls);
+                self.browser.opened(42, ok, &mut self.page, &mut self.calls);
+            }
+        }
+
+        #[test]
+        fn journal_replay_copies_before_the_call_and_answers_only_for_the_current_plate() {
+            let _guard = crate::cx_shared();
+            let mut f = Fixture::new();
+            let store = f.replay_store();
+            let source = f.root.join("a");
+            let dir = crate::journal::calls_fixture(&source, false, false, false);
+            fn contents(dir: &std::path::Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+                let mut files = std::collections::BTreeMap::new();
+                for entry in fs::read_dir(dir).unwrap() {
+                    let entry = entry.unwrap();
+                    if entry.file_type().unwrap().is_dir() {
+                        for (path, bytes) in contents(&entry.path()) { files.insert(PathBuf::from(entry.file_name()).join(path), bytes); }
+                    } else { files.insert(PathBuf::from(entry.file_name()), fs::read(entry.path()).unwrap()); }
+                }
+                files
+            }
+            let before = contents(&source);
+            let manifest = fs::read(source.join("piece.fab.splash")).unwrap();
+            let tools = crate::chat::services().pop().unwrap();
+            assert!(tools.tool("journal_replay").is_some_and(|t| t.risk == Risk::Request));
+            let ask = |key| obj(vec![("record", key)]);
+            f.browser.tool(&mut f.calls, 3, "journal_replay", &ask(obj(vec![("folder",s("b")),("order",Value::Int(4))])));
+            assert!(!f.calls.answers.remove(&3).unwrap().ok);
+            assert!(!store.home.exists());
+
+            f.browser.tool(&mut f.calls, 4, "journal_replay", &ask(rec(4)));
+            f.pump_until(false, |f| f.browser.ready.is_some());
+            let (file, name) = f.browser.project_to_open().unwrap();
+            assert_eq!(name, "Bracket (before fab.workspace_edit)");
+            assert_eq!(file.parent().unwrap().parent(), Some(store.home.as_path()));
+            assert_eq!(contents(file.parent().unwrap()), [(PathBuf::from("piece.fab.splash"), manifest)].into());
+            assert!(!f.calls.answers.contains_key(&4));
+            let mut session = fab_ai::Session::new(crate::print::CheckSetup::fab_defaults().machine().unwrap(), store.home.clone());
+            session.store = Some(store.clone());
+            assert!(session.open(&file).is_ok());
+            let copy_journal = crate::journal::Plate::opened(&mut session).unwrap();
+            let (_, folder) = copy_journal.reader_location();
+            assert!(!store.dir(folder).join("journal").exists());
+            let flush = copy_journal.measured_writer();
+            crate::journal::Call::begin(&copy_journal, fab_elec_design::By::Person, "inspect", obj(vec![])).done("ok", String::new());
+            flush();
+            let log = fs::read_to_string(store.dir(folder).join("journal/records.jsonl")).unwrap();
+            let first = parse(log.lines().next().unwrap());
+            assert_eq!(first.get("kind").and_then(Value::as_str), Some("checkpoint"));
+            assert_eq!(first.get("order").and_then(Value::as_u64), Some(1));
+            f.answer_open(true);
+            let answer = wire_value(f.calls.answers.remove(&4).unwrap());
+            assert_eq!(answer, obj(vec![("plate", s(&name))]));
+            assert_eq!(contents(&source), before);
+
+            // The effect includes the new file and gets its own reservation time.
+            f.press_replay(5);
+            f.update_until(|f| f.browser.ready.is_some());
+            let (file, name) = f.browser.project_to_open().unwrap();
+            let row = fs::read_to_string(dir.join("records.jsonl")).unwrap().lines()
+                .map(parse).find(|row| row.get("order").and_then(Value::as_u64) == Some(5)).unwrap();
+            let ms = row.get("time_ms").unwrap().as_u64().unwrap();
+            assert_eq!(name, format!("Bracket (as of {})", makepad_civil_time::local_or_utc((ms / 1000) as i64).hm()));
+            assert_eq!(fs::read(file.with_file_name("kept.txt")).unwrap(), b"recorded effect");
+            f.answer_open(true);
+            assert_eq!(contents(&source), before);
+        }
+
+        #[test]
+        fn journal_replay_waits_for_the_earlier_reservation_and_can_cancel() {
+            use crate::journal::{Binding, Call};
+            use fab_elec_design::By;
+            let _guard = crate::cx_shared();
+            let mut f = Fixture::new();
+            let store = f.replay_store();
+            let live = Plate::testing(&store.dir("a").join("journal"), "part.fab.splash", &Default::default());
+            live.attach(&f.cx.thread_spawner());
+            let first = Call::begin(&live, By::Person, "fab.inspect", obj(vec![]));
+            let earlier = Binding::new(first.clone());
+            first.done("ok", String::new()); // Order 3 is held by this ticket.
+            let next = Call::begin(&live, By::Person, "fab.params", obj(vec![]));
+            let later = Binding::new(next.clone());
+            next.done("ok", String::new());  // Order 5 must not hold a replay through 4.
+            f.press_replay(4);
+            f.update_until(|f| f.page.replay_status.contains("1 earlier record"));
+            assert!(f.page.replay_waiting && !store.home.exists());
+            f.browser.action(&JournalAction::CancelReplay, &mut f.page);
+            assert!(f.browser.replay.is_none() && !f.page.replay_waiting);
+            f.browser.action(&JournalAction::Replay, &mut f.page);
+            f.update_until(|f| f.page.replay_status.contains("1 earlier record"));
+            f.browser.action(&JournalAction::Select(RecordKey { folder: "a".into(), number: 1, damaged: false }), &mut f.page);
+            assert!(f.browser.replay.is_none());
+            f.press_replay(4);
+            f.update_until(|f| f.page.replay_status.contains("1 earlier record"));
+            drop(earlier);
+            f.update_until(|f| f.browser.ready.is_some());
+            assert_eq!(f.browser.project_to_open().unwrap().1, "Bracket (before fab.params)");
+            f.answer_open(true);
+            drop(later);
+            f.update_until(|f| f.page.rows.iter().any(|r| r.key.number == 5));
+        }
+
+        #[test]
+        fn journal_replay_keeps_an_ambiguous_copy_and_leaves_no_folder_for_a_gap() {
+            let _guard = crate::cx_shared();
+            let mut f = Fixture::new();
+            let store = f.replay_store();
+            let journal = store.dir("a").join("journal");
+            let manifest = b"use mod.fab.*";
+            let hash = makepad_core_util::sha256::sha256_hex(manifest);
+            fs::create_dir_all(journal.join("blobs")).unwrap();
+            fs::write(journal.join("blobs").join(&hash), manifest).unwrap();
+            let file = |n| obj(vec![("name", s(n)), ("hash", s(&hash))]);
+            f.append("a", &obj(vec![("order",Value::Int(1)),("kind",s("checkpoint")),
+                ("files", Value::Arr(vec![file("a.fab.splash"),file("b.fab.splash")]))]).to_json());
+            f.append("a", r#"{"order":2,"id":2,"kind":"call","action":"fab.inspect","time_ms":60000}"#);
+            f.append("a", r#"{"order":3,"kind":"effect","call":2,"changes":[]}"#);
+            f.press_replay(3); // Old effect: the call has a time but this record has none.
+            f.update_until(|f| f.page.replay_status.contains("no single plate file"));
+            let folder = store.home.join("Bracket (replay)");
+            assert!(f.page.replay_status.contains(folder.to_str().unwrap()));
+            assert!(folder.join("a.fab.splash").is_file() && folder.join("b.fab.splash").is_file());
+            assert!(f.browser.project_to_open().is_none());
+            f.append("a", r#"{"order":5,"kind":"lost","cause":"unwritten","from":4,"to":4,"count":1}"#);
+            f.append("a", r#"{"order":6,"kind":"reload","changes":[]}"#);
+            f.press_replay(6);
+            f.update_until(|f| f.page.replay_status.contains("earlier record") && !f.page.replay_waiting);
+            assert!(f.page.replay_status.contains("damaged or incomplete"));
+            assert!(f.browser.project_to_open().is_none());
+            assert_eq!(fs::read_dir(&store.home).unwrap().count(), 1);
+
+            // A later checkpoint supersedes the gap. Its manifest asks the normal
+            // project loader for a sidecar that was never in the journal.
+            let needs_script = b"use mod.fab.*\nscript(\"missing.cad.splash\", name: \"part\")\n";
+            let hash = makepad_core_util::sha256::sha256_hex(needs_script);
+            fs::write(journal.join("blobs").join(&hash), needs_script).unwrap();
+            f.append("a", &obj(vec![("order",Value::Int(7)),("kind",s("checkpoint")),("manifest",s("part.fab.splash")),
+                ("files", Value::Arr(vec![obj(vec![("name",s("part.fab.splash")),("hash",s(hash))])]))]).to_json());
+            f.press_replay(7);
+            f.update_until(|f| f.browser.ready.is_some());
+            let (file, _) = f.browser.project_to_open().unwrap();
+            let mut session = fab_ai::Session::new(crate::print::CheckSetup::fab_defaults().machine().unwrap(), store.home.clone());
+            let open = session.open(&file);
+            assert!(open.as_ref().err().is_some_and(|e| e.contains("missing.cad.splash")));
+            f.answer_open(open.is_ok());
+            assert!(f.page.replay_status.contains("rebuilt") && f.page.replay_status.contains("could not open"));
+            assert!(f.page.replay_status.contains(file.parent().unwrap().to_str().unwrap()) && file.exists());
+        }
 
         #[test]
         fn journal_tab_and_tools_share_rows_links_filters_and_plate_selection() {

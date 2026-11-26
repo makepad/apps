@@ -934,7 +934,7 @@ impl App {
                 return true;
             }
             if fab_model::project::is_project(path) {
-                self.open_project(path.clone());
+                self.open_project(path.clone(), None);
                 return true;
             }
             // A picture prints in full colour (Parts > Add > Colour picture…, or dropped); the AI
@@ -1855,7 +1855,7 @@ impl App {
             return;
         }
         match path {
-            Some(p) if p.ends_with(".fab.splash") || p.ends_with(".cad.splash") => self.open_project(std::path::PathBuf::from(p)),
+            Some(p) if p.ends_with(".fab.splash") || p.ends_with(".cad.splash") => { self.open_project(std::path::PathBuf::from(p), None); }
             Some(p) if fab_ai::import::is_mesh_file(std::path::Path::new(&p)) || img2mesh::is_picture(std::path::Path::new(&p)) => {
                 cx.action(ShellAction::OpenFile(std::path::PathBuf::from(p)));
             }
@@ -2087,13 +2087,11 @@ impl App {
         self.demo_pending = false;
     }
 
-    fn open_project(&mut self, path: std::path::PathBuf) {
+    fn open_project(&mut self, path: std::path::PathBuf, name: Option<String>) -> Option<u64> {
         self.bed_asked();
         self.send_typing();
         self.demo_card = None;
-        if let Some(host) = &mut self.host {
-            host.open(path);
-        }
+        self.host.as_mut().map(|host| host.open(path, name))
     }
 
     /// The electronics host and the model host in step ([`elec_host::ElecHost::sync_model`]).
@@ -2399,8 +2397,9 @@ impl App {
             }
         }
         let switched = done.status.switched != self.status.switched;
-        if switched || self.status.journal.is_none() {
-            self.journal_browser.select(cx, done.status.journal.as_ref(), &mut self.calls, &mut self.state.journal);
+        self.journal_browser.opened(done.id, done.ok, &mut self.state.journal, &mut self.calls);
+        if switched || self.status.journal.is_none() || done.status.name != self.status.name {
+            self.journal_browser.select(cx, done.status.journal.as_ref(), &done.status.name, &mut self.calls, &mut self.state.journal);
         }
         self.status = done.status.clone();
         self.follow_turn();
@@ -6614,6 +6613,10 @@ impl AppMain for App {
         if self.journal_browser.update(shown, matches!(event, Event::Signal), &mut self.state.journal, &mut self.calls) {
             fab::ui::redraw_now(cx, &self.ui, &[ids!(tab_journal)]);
         }
+        if let Some((file, name)) = self.journal_browser.project_to_open() {
+            let job = self.open_project(file, Some(name));
+            self.journal_browser.opening(job, &mut self.state.journal, &mut self.calls);
+        }
         if let Some(text) = self.journal_browser.take_clipboard() { cx.copy_to_clipboard(&text); }
         switch_watch::mark("the widgets");
         self.follow_brush(cx);
@@ -7110,7 +7113,7 @@ fn the_colour_mode_tool_sets_and_reads_the_viewport() {
 impl App {
     fn dispatch_tool(&mut self, cx: &mut Cx, id: u64, tool: &str, args: Value) {
         let tool = chat::short_tool(tool).to_string();
-        if matches!(tool.as_str(), "journal_list" | "journal_read" | "journal_copy") {
+        if matches!(tool.as_str(), "journal_list" | "journal_read" | "journal_copy" | "journal_replay") {
             self.journal_browser.tool(&mut self.calls, id, &tool, &args);
             return;
         }
@@ -7466,7 +7469,7 @@ impl ChatHost for App {
             let made = model_host::documents_dir().canonicalize();
             if let (Ok(path), Ok(made)) = (path, made) {
                 if path.starts_with(&made) && path != made {
-                    self.open_project(path);
+                    self.open_project(path, None);
                     return;
                 }
             }

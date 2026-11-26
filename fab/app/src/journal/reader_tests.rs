@@ -473,7 +473,7 @@ fn forced_quit_recovers_outstanding_orders_once_and_marks_the_rebuild_gap() {
 
 #[test]
 fn diff_and_copy_ignore_a_zero_count_marker_and_reject_a_late_unwritten_range() {
-    use crate::journal::{Change, Ordered};
+    use crate::journal::{Change, Ordered, Reservation};
     use fab::ui::journal_panel::JournalDiffUpdate;
     let root = test_dir();
     let folder: Arc<str> = "plate".into();
@@ -485,13 +485,13 @@ fn diff_and_copy_ignore_a_zero_count_marker_and_reject_a_late_unwritten_range() 
     let checkpoint = Record::Checkpoint { manifest: None, files: Arc::new(BTreeMap::from([
         (name.to_owned(), Arc::from(&b"before\n"[..])),
     ])) };
-    append(Ordered { order: 1, checkpoint: None, record: checkpoint }.json(&dir, 0).unwrap());
+    append(Ordered { reservation: Reservation { order: 1, time_ms: 0 }, checkpoint: None, record: checkpoint }.json(&dir, 0).unwrap());
     let marker = |order, from, count| obj(vec![("kind", s("lost")), ("cause", s("unwritten")),
         ("order", Value::Int(order)), ("from", Value::Int(from)), ("to", Value::Int(from)), ("count", Value::Int(count))]);
     append(marker(3, 1, 0)); // The retry for order 1 reached disk.
     let effect = Record::Effect { call: None, foreign: None, seq: 1, actor: obj(vec![("kind", s("person"))]),
         label: "edit".into(), action: None, changes: vec![Change::text(name.into(), "before\n", "after\n")] };
-    append(Ordered { order: 4, checkpoint: Some(1), record: effect }.json(&dir, 0).unwrap());
+    append(Ordered { reservation: Reservation { order: 4, time_ms: 0 }, checkpoint: Some(1), record: effect }.json(&dir, 0).unwrap());
 
     let mut store = Store::default();
     let target = Target { folder: folder.clone(), generation: 1 };

@@ -10,7 +10,7 @@
 //! formats: MOD, S3M, XM, IT, SID, NSF, SPC, VGM, GBS). The library's tools
 //! for the chat are here too.
 
-use crate::desk::run::Answer;
+use crate::desk::run::{Answer, RequestJob};
 use crate::desk::Desk;
 use crate::library::Document;
 use crate::writer::AiWriter;
@@ -158,17 +158,9 @@ impl OpenMusic {
 
 struct Arranging {
     title: String,
-    job: SongJob<(String, String)>,
+    job: RequestJob<Result<(String, String), String>>,
     progress: Receiver<String>,
-    cancel: PrepareControl,
     monitor: TurnMonitor,
-}
-
-impl Drop for Arranging {
-    fn drop(&mut self) {
-        self.cancel.cancel();
-        self.job.cancel();
-    }
 }
 
 /// A search of the online catalogue, or the picked game downloading.
@@ -457,8 +449,7 @@ impl SongLibrary {
         let writer = AiWriter::default();
         let monitor = writer.monitor.clone();
         let cancel = PrepareControl::default();
-        let flag = cancel.clone();
-        let job = match cx.task_pool().submit_frame_job(Class::Background, move || {
+        let job = match RequestJob::submit_in(cx, Class::Background, cancel, move |flag| async move {
             let (arrangement, source) = open_entry(&entry)?;
             let arranged = arranger::arrange(&writer, &arrangement, &source, &flag, &|p| {
                 let _ = say.send(p.to_string());
@@ -474,7 +465,7 @@ impl SongLibrary {
             }
         };
         self.status = format!("Arranging {title}…");
-        self.arranging = Some(Arranging { title, job, progress, cancel, monitor });
+        self.arranging = Some(Arranging { title, job, progress, monitor });
         self.run(cx);
         ui.label(cx, ids!(songs_status)).set_text(cx, &self.status);
         ui.button(cx, ids!(songs_stop)).set_visible(cx, true);
@@ -529,7 +520,7 @@ impl SongLibrary {
             self.status = format!("Arranging {title}: {line}");
         }
         let quiet = arranging.monitor.not_responding();
-        let done = take_result(&mut arranging.job);
+        let done = arranging.job.try_take().map(|done| done.map_err(|error| error.to_string()).and_then(|result| result));
         if let Some(result) = done {
             self.arranging = None;
             match result {
@@ -565,20 +556,29 @@ pub fn tool(cx: &mut Cx, _ui: &WidgetRef, desk: &mut Desk, name: &str, args: &Js
     }
     let args = args.clone();
     desk.frame = cx.new_next_frame();
-    let control = makepad_score_live::PrepareControl::default();
-    desk.jobs.submit_tool(cx, "edit", Some(desk.revision), Some(control.clone()), move || {
+    submit_import(cx, desk, move || {
         let entries = index::load(&index::index_path()).map_err(|e| format!("the song library is not installed on this machine ({e}): install it from Resources"))?;
         let (entry, bytes) = tools::song(&entries, args.get("song").and_then(Json::as_str).unwrap_or(""))?;
         let presets = args.get("presets").and_then(Json::as_bool).unwrap_or(false);
         let imported = import::import(&bytes, &tools::about(&entry), &Options { presets, ..Options::default() })?;
-        let problems = crate::desk::run::check(&imported.source, &control)?;
+        Ok((entry.label(), imported))
+    })
+}
+
+// Finish decoding before awaiting the score so a suspended request holds no MIDI data.
+pub(crate) fn submit_import(cx: &Cx, desk: &mut Desk,
+    import: impl FnOnce() -> Result<(String, import::Imported), String> + Send + 'static,
+) -> Answer {
+    desk.jobs.submit_tool(cx, "edit", Some(desk.revision), PrepareControl::default(), move |control| async move {
+        let (title, import::Imported { source, parts, sections, .. }) = import()?;
+        let problems = crate::desk::run::check_async(&source, &control).await?;
         if !problems.is_empty() {
             return Err(format!("the imported score does not load:\n{}", problems.join("\n")));
         }
-        let parts = imported.parts.iter().map(|p| json::obj(vec![("name", json::s(p.name.clone())), ("role", json::s(p.role.name())), ("voice", json::s(p.voice.about())), ("notes", Json::Int(p.notes as i64))])).collect();
-        let sections = imported.sections.iter().map(|s| json::obj(vec![("name", json::s(s.name.clone())), ("bars", Json::Int((s.to - s.from) as i64))])).collect();
-        Ok(crate::desk::run::PreparedTool::Edit { source: imported.source, title: Some(entry.label()),
-            fields: vec![("song".into(), json::s(entry.label())), ("parts".into(), Json::Arr(parts)), ("sections".into(), Json::Arr(sections))] })
+        let parts = parts.iter().map(|p| json::obj(vec![("name", json::s(p.name.clone())), ("role", json::s(p.role.name())), ("voice", json::s(p.voice.about())), ("notes", Json::Int(p.notes as i64))])).collect();
+        let sections = sections.iter().map(|s| json::obj(vec![("name", json::s(s.name.clone())), ("bars", Json::Int((s.to - s.from) as i64))])).collect();
+        let fields = vec![("song".into(), json::s(title.clone())), ("parts".into(), Json::Arr(parts)), ("sections".into(), Json::Arr(sections))];
+        Ok(crate::desk::run::PreparedTool::Edit { source, title: Some(title), fields })
     })
 }
 

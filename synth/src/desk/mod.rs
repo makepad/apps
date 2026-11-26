@@ -1105,7 +1105,7 @@ impl Desk {
         let wants = self.doc.as_ref().is_some_and(|doc| doc.plays_gm_font());
         let have = *self.gm_known.get_or_insert_with(gm_font::installed);
         if wants && have && !gm_font::registered() && self.samples_asked.insert(gm_font::FONT.to_string()) {
-            self.jobs.spawn(cx, Class::Visible, None, || gm_font::ensure().map(|()| makepad_strict_json::obj(vec![("loaded", makepad_strict_json::Value::Int(1))])));
+            self.jobs.spawn(cx, Class::Visible, || gm_font::ensure().map(|()| makepad_strict_json::obj(vec![("loaded", makepad_strict_json::Value::Int(1))])));
         }
         let missing = wants && !have;
         if ui.view(cx, ids!(score_gm)).visible() != missing {
@@ -1243,7 +1243,7 @@ impl Desk {
             let missing: Vec<_> = makepad_score_live::render::missing_samples(&doc).into_iter().chain(makepad_score_live::render::missing_files(&doc))
                 .filter(|asset| self.samples_asked.insert(makepad_score_live::player::sample_name(asset))).collect();
             if !missing.is_empty() {
-                self.jobs.spawn(cx, Class::Visible, None, move || run::load_samples(missing));
+                self.jobs.spawn(cx, Class::Visible, move || run::load_samples(missing));
             }
             self.module = Some(doc.clone());
             self.panel.stats.modules_sent += 1;
@@ -1462,8 +1462,8 @@ impl Desk {
             self.panel.preview = None;
             if let Some((_, mut previous)) = self.audition_job.take() { previous.cancel(); }
             let control = makepad_score_live::PrepareControl::default();
-            match run::RequestJob::submit(cx, control, move |control| {
-                let rendered = audition::render_key(&choice, &held, 48_000.0, control);
+            match run::RequestJob::submit(cx, control, move |control| async move {
+                let rendered = audition::render_key(&choice, &held, 48_000.0, &control);
                 (format!("key:{node}"), rendered.map(|(l, r, rate)| (l, r, rate, None)))
             }) {
                 Ok(job) => self.audition_job = Some((self.revision, job)),
@@ -1520,11 +1520,11 @@ impl Desk {
                 let seconds = (2.0 * bar * 60.0 / bpm).min(8.0);
                 let (source, node, c) = (self.source.clone(), node.clone(), c.clone());
                 let control = makepad_score_live::PrepareControl::default();
-                match run::RequestJob::submit(cx, control, move |control| {
-                    let rendered = match audition::in_place(&source, &node, &c, ahead.map(|(song, _)| song), control) {
-                        Ok(Some((candidate, start))) => audition::render_in_place(&candidate, start, seconds, 48_000.0, control),
+                match run::RequestJob::submit(cx, control, move |control| async move {
+                    let rendered = match audition::in_place(&source, &node, &c, ahead.map(|(song, _)| song), &control) {
+                        Ok(Some((candidate, start))) => audition::render_in_place(&candidate, start, seconds, 48_000.0, &control),
                         Err(reason) => Err(reason),
-                        Ok(None) => audition::render_phrase(&c, 48_000.0, control),
+                        Ok(None) => audition::render_phrase(&c, 48_000.0, &control),
                     };
                     (key, rendered.map(|(l, r, rate)| (l, r, rate, ahead.map(|(_, at)| at))))
                 }) {

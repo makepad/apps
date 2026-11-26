@@ -1,7 +1,7 @@
 //! A light's modifier (`LightParams::modifier`): what a real studio light's
 //! face looks like up close, generated from the owner's photographed plates
-//! (3D Collective, HDR Light Studio, area light maps; measured in
-//! local/agent_state/hdri/studio/refs-lamps-measures.md, nothing copied):
+//! (3D Collective, HDR Light Studio, area light maps; measured, nothing
+//! copied):
 //! a softbox's flash seen through two layers of cloth (2.3 x its median at
 //! the centre, half of that half way out, a floor of 0.3), the inner
 //! baffle's hot core and folds inside the box's lit silver walls, the open

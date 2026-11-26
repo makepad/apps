@@ -18,8 +18,8 @@
 //! walls.
 //!
 //! The brightness from the ring to the opening then follows the plate's
-//! measured profile (local/agent_state/hdri/studio/refs-lamps-measures.md,
-//! the photographed open boxes RLS012 and RLS019, smoothed), so the walls
+//! measured profile (the photographed open boxes RLS012 and RLS019,
+//! smoothed), so the walls
 //! sit where the real ones do while the lighting keeps the folds' detail;
 //! the softbox is darkened toward the lamp after that. Over it all lies the
 //! foil's glitter: grains finer than the folds, each a tiny facet at its own

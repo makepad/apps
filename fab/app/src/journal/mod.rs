@@ -216,7 +216,7 @@ fn time_ms() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_def
 
 pub(crate) enum Record {
     Checkpoint { manifest: Option<String>, files: Arc<Files> },
-    Call { reference: String, actor: Value, action: String, args: Value },
+    Call { reference: String, actor: Value, action: String, args: Value, replay: bool },
     Done { call: u64, outcome: &'static str, reply: String, seqs: Vec<u64>, elsewhere: BTreeMap<String, Vec<u64>> },
     Effect { call: Option<u64>, foreign: Option<(String, String)>, seq: u64, actor: Value, label: String, action: Option<Value>, changes: Vec<Change> },
     History { undo: bool, before: Option<u64>, after: Option<u64>, changes: Vec<Change> },
@@ -281,7 +281,7 @@ impl Ordered {
                 if let Some(name) = manifest { fields.push(("manifest", s(name))); }
                 ("checkpoint", fields)
             }
-            Record::Call { reference, actor, action, args } => ("call", vec![("id", absolute(self.reservation.order)?), ("ref", s(reference)),
+            Record::Call { reference, actor, action, args, .. } => ("call", vec![("id", absolute(self.reservation.order)?), ("ref", s(reference)),
                 ("actor", actor.clone()), ("action", s(action)), ("args", args.clone())]),
             Record::Done { call, outcome, reply, seqs, .. } => ("done", vec![("id", absolute(*call)?), ("outcome", s(*outcome)),
                 ("reply", s(reply)), ("seqs", Value::Arr(seqs.iter().copied().map(number).collect()))]),
@@ -292,6 +292,7 @@ impl Ordered {
             Record::Reload(docs) => ("reload", vec![("changes", changes(docs)?)]),
         };
         match &self.record {
+            Record::Call { replay: false, .. } => fields.push(("replay", Value::Bool(false))),
             Record::Effect { foreign: Some((reference, journal)), .. } => {
                 fields.push(("call_ref", s(reference)));
                 fields.push(("call_journal", s(journal)));

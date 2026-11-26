@@ -4354,6 +4354,7 @@ mod tests {
 
     fn snapshot(design: Arc<fab_elec_design::Design>) -> DesignSnapshot {
         DesignSnapshot {
+            proposals: Default::default(),
             profiles: Arc::default(), profile_diags: Arc::default(),
             design, preview: None, preview_tag: None, preview_by: None, created: vec![], last_commit: None,
             sheets: vec![], proposal: None, job: None, conn: vec![], rules: vec![], fills: vec![], sysnets: None, export: vec![], benches: Arc::default(),

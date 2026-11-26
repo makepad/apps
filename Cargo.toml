@@ -2,7 +2,7 @@
 #
 # `fab/` is Fab: the 3D modeler and slicer (design, mechanics, slicing and printing) and its
 # electronics suite (schematic, board, routing, simulation, firmware and the bench). The app is
-# `makepad-fab` (fab/app). `create/` is Makepad Work, where two people and their AIs finish
+# `makepad-fab` (fab/app). `synth/` is
 # Makepad Synth. `engine/` and `libs/` hold the shared crates Fab and other apps use: the HDRI and
 # atmosphere engine, the asset data model, the model scripts, the app shell, the explorer's motion
 # kit and the studio registry, and Story's engine (Motion and the asset stack), which
@@ -115,7 +115,7 @@ makepad-app-synth     = { path = "synth" }
 makepad-explore-kit   = { path = "libs/explore_kit" }
 makepad-studio-api    = { path = "libs/studio_api" }
 
-# Makepad Story's crates and the engine crates it shares with Stage and Work, moved here with Story:
+# Makepad Story's crates and the engine crates it shares with Stage, moved here with Story:
 # the motion engine with its fonts, kits and renderers, the asset stack and the Stage libraries.
 # Storyboards: the 2D board the edit is made from, its diffs and incremental edit updates.
 makepad-story-storyboard = { path = "story/libs/storyboard" }
@@ -150,7 +150,7 @@ makepad-stage-motion3d = { path = "engine/motion3d" }
 makepad-content-packs = { path = "engine/content_packs" }
 
 # Moved from the private repository with Story (REPOMOVE): the motion engine, its fonts, kits and
-# renderers, the asset stack and the Stage libraries Story and Work build on.
+# renderers, the asset stack and the Stage libraries Story builds on.
 makepad-app-asset-server = { path = "stage/apps/asset-server" }
 makepad-flow-assets   = { path = "engine/flow_assets" }
 # The asset store connection and host the product windows share.

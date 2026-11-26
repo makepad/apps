@@ -14,6 +14,9 @@
 
 use crate::api::*;
 use crate::print::trays::DrawFabChip;
+use crate::ui::review_strip::ReviewStrip;
+use fab_elec_view::snapshot::{ElecLive, ProposalView};
+use std::sync::{Arc, Weak};
 use crate::ui::device3d::FabDevice3d;
 use crate::ui::keymap::{self, ShortcutId as Key};
 use crate::ui::popover::{menu_picked, open_menu, MenuItem, MenuPlace};
@@ -176,6 +179,11 @@ script_mod! {
                 View{width: Fill height: 1}
                 keep := mod.widgets.FabButton{text: "Keep" height: 22 a11y: {label: "Keep this layout"}}
                 back := mod.widgets.FabButton{text: "Back" height: 22 a11y: {label: "Back to your workspace"}}
+            }
+            review_area := ScrollYView{
+                visible: false width: Fill height: Fit{max: FitBound.Rel{base: Base.Full factor: 0.5}}
+                flow: Down
+                review := mod.widgets.ReviewStrip{}
             }
             dock := Dock{
                 width: Fill
@@ -888,6 +896,12 @@ pub struct FabShell {
     /// The temporary layout's strip as last synced: its words and whether the AI opened it.
     #[rust]
     temp_strip: Option<(String, bool)>,
+    #[rust]
+    review_elec: bool,
+    #[rust]
+    review_proposals: Option<Weak<Vec<Arc<ProposalView>>>>,
+    #[rust]
+    review_notice: Option<Arc<str>>,
     /// At a phone's width, an editor asked for that no area held yet: the area its Reveal puts
     /// it in becomes the one in use.
     #[rust]
@@ -1309,6 +1323,36 @@ impl FabShell {
             .or_else(|| areas.first().map(|(a, _)| *a))
     }
 
+    /// A signal can reach a layout without a viewport to invalidate. Request a draw then,
+    /// and bind changed rows only as they are drawn. Unchanged identities cost O(1).
+    fn sync_review(&mut self, cx: &mut Cx, drawing: bool) {
+        let live = cx.get_global_ref::<ElecLive>().filter(|_| self.review_elec);
+        let proposals = live.filter(|l| !l.proposals_reloading && !l.snap.proposals.is_empty()).map(|l| &l.snap.proposals);
+        let notice = live.and_then(|l| l.ended_proposals.as_ref());
+        if proposals.map(Arc::as_ptr) == self.review_proposals.as_ref().map(Weak::as_ptr)
+            && notice.map(Arc::as_ptr) == self.review_notice.as_ref().map(Arc::as_ptr) {
+            return;
+        }
+        if !drawing {
+            self.view.area().redraw(cx);
+            return;
+        }
+        let was_visible = self.review_proposals.is_some() || self.review_notice.is_some();
+        let proposals = proposals.cloned();
+        self.review_proposals = proposals.as_ref().map(Arc::downgrade);
+        self.review_notice = notice.cloned();
+        let area = self.view.view(cx, ids!(main.review_area));
+        let visible = proposals.is_some() || self.review_notice.is_some();
+        if visible != was_visible {
+            area.set_visible(cx, visible);
+            self.view.area().redraw(cx);
+        }
+        let widget = area.widget(cx, ids!(review));
+        if let Some(mut strip) = widget.borrow_mut::<ReviewStrip>() {
+            strip.sync(cx, proposals.as_ref().map_or(&[], |p| p.as_slice()), self.review_notice.clone());
+        };
+    }
+
     /// The temporary layout's strip shown with `strip`'s words (the spark in the AI's colour when
     /// the AI opened it), or hidden. On a change only.
     fn sync_temp_strip(&mut self, cx: &mut Cx, strip: Option<(String, bool)>) {
@@ -1353,6 +1397,7 @@ impl FabShell {
             self.pressed_area = Some((def.id, area));
         }
         self.areas = Some(def.tree.clone());
+        self.review_elec = self.shows_elec();
         let map = self.present_now(&def.tree, &[]);
         self.apply_layout(cx, map);
     }
@@ -2228,6 +2273,7 @@ pub struct LightEditors(pub Vec<Editor>);
 
 impl Widget for FabShell {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        if matches!(event, Event::Signal) { self.sync_review(cx, false); }
         if let Event::Actions(actions) = event {
             if self.nub_actions(cx, actions) {
                 return;
@@ -2459,6 +2505,7 @@ impl Widget for FabShell {
         if self.corner.is_none() {
             self.fit_transport(cx);
         }
+        self.sync_review(cx, true);
         let step = self.view.draw_walk(cx, scope, walk);
         if step.is_step() {
             return step;

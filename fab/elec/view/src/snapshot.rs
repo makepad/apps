@@ -25,7 +25,8 @@ use fab_elec_lang::sys_sim::SimSettings;
 use fab_elec_lang::{SourceMap, UnitState};
 use fab_elec_route::{GestureId, GestureSample, JobId, JobStatus, Method, Reason, RouteProposal, RouteScope};
 use makepad_widgets_core::Texture;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// A preview tag unique across every pane of the process.
@@ -186,6 +187,78 @@ pub struct CaseHeld {
     pub cased: bool,
 }
 
+/// A decision names one proposal across all loads and engines in the process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProposalId(pub u64);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProposalAuthor {
+    Local(By),
+    /// The person checking and accepting a peer's text owns the local history entry.
+    /// The journal will record the peer label in slice 3.
+    Peer { label: Arc<str> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProposalChecks {
+    pub counts: std::collections::BTreeMap<(fab_elec_circuit::CheckKind, fab_elec_core::Severity), usize>,
+    pub pending: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProposalState {
+    Unchecked,
+    Checking,
+    Ready,
+    Stale(String),
+    Refused(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProposalDoc {
+    pub name: String,
+    pub before: Option<Arc<str>>,
+    pub after: Option<Arc<str>>,
+}
+
+/// The pool start of one verification, shared by its job and all views of that run.
+#[derive(Debug, Default)]
+pub struct RunClock(AtomicU64);
+
+static RUN_BASE: OnceLock<Instant> = OnceLock::new();
+
+impl RunClock {
+    pub fn started(&self) -> Option<Instant> {
+        // Store offset + 1 so even a job starting exactly at the base has a timestamp.
+        let nanos = self.0.load(Relaxed).checked_sub(1)?;
+        Some(*RUN_BASE.get()? + Duration::from_nanos(nanos))
+    }
+
+    pub fn start(&self) {
+        let base = RUN_BASE.get_or_init(Instant::now);
+        let start = base.elapsed().as_nanos() as u64 + 1;
+        if self.0.compare_exchange(0, start, Relaxed, Relaxed).is_ok() {
+            makepad_widgets_core::SignalToUI::set_ui_signal();
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ProposalView {
+    pub id: ProposalId,
+    pub shown: u64,
+    pub slot: Arc<str>,
+    pub label: Arc<str>,
+    pub by: ProposalAuthor,
+    pub state: ProposalState,
+    pub run: Arc<RunClock>,
+    pub docs: Arc<Vec<ProposalDoc>>,
+    pub design: Option<Arc<Design>>,
+    pub created: Arc<Vec<Sel>>,
+    /// None until the first verification. While rechecking, the last summary is kept.
+    pub checks: Option<Arc<ProposalChecks>>,
+}
+
 /// What every view reads.
 #[derive(Clone, Debug)]
 pub struct DesignSnapshot {
@@ -197,6 +270,8 @@ pub struct DesignSnapshot {
     pub profile_diags: Arc<Vec<Diag>>,
     /// The live preview, drawn over the ghost.
     pub preview: Option<Arc<Design>>,
+    /// Held document sets, independent of the live gesture.
+    pub proposals: Arc<Vec<Arc<ProposalView>>>,
     /// The tag of the sample shown by the live preview.
     pub preview_tag: Option<u64>,
     /// The live preview's author, for its accent styling.
@@ -331,6 +406,8 @@ impl Invocation {
 /// What a view emits; the host applies it (views never touch the model or the text).
 #[derive(Clone, PartialEq, Debug)]
 pub enum ViewAction {
+    ProposalDecision { id: ProposalId, shown: u64, accept: bool },
+    CheckProposal(ProposalId),
     /// Keep the original pane action for hosts that operate without a journal.
     Planned { call: Invocation, action: Box<ViewAction> },
     /// The planner answered the press locally. Nothing is submitted to the engine.
@@ -393,6 +470,10 @@ pub enum ViewAction {
 /// item states (`shared/item-state.md`); schematic rows come from ESCH's SheetRows.
 pub struct ElecLive {
     pub snap: Arc<DesignSnapshot>,
+    /// Same-plate reload notice, dismissed locally by the Review strip.
+    pub ended_proposals: Option<Arc<str>>,
+    /// The global still holds the previous engine's snapshot until the replacement is published.
+    pub proposals_reloading: bool,
     /// The router's newest answer to the live gesture, written by the host in the frame it
     /// arrives; replaced answers are retired to the engine strand. None outside a route drag.
     pub gesture: Option<Arc<RouteProposal>>,
@@ -446,7 +527,7 @@ pub enum ElecPanel {
 
 impl ElecLive {
     pub fn new(snap: Arc<DesignSnapshot>) -> ElecLive {
-        ElecLive { snap, gesture: None, sim: SimLive::default(), states: Vec::new(), title: String::new(), chosen_bench: None, check: None, opened: None, traces: Arc::default(), shown_unit: None, requirements: None, bom: None }
+        ElecLive { snap, ended_proposals: None, proposals_reloading: false, gesture: None, sim: SimLive::default(), states: Vec::new(), title: String::new(), chosen_bench: None, check: None, opened: None, traces: Arc::default(), shown_unit: None, requirements: None, bom: None }
     }
 
     pub fn run_bench(&self) -> Option<&fab_elec_lang::BenchView> {

@@ -695,6 +695,74 @@ fn journal_source_opens_refuse_linked_blobs_logs_and_repairs() {
 }
 
 #[test]
+fn journal_copies_an_accepted_proposal_as_its_document_patches() {
+    use crate::journal::{replay, Change};
+    use fab_elec_design::By;
+    let root = test_dir();
+    let folder: Arc<str> = "plate".into();
+    let dir = root.join(&*folder).join("journal");
+    let before = "use mod.elec.*\n";
+    let after = "use mod.elec.*\nlet sense = mod.elec.net({name: \"SENSE\"})\n";
+    let circuit = "probe.elec/probe.ckt.splash";
+    let requirements = "probe.elec/brief.req.splash";
+    let brief = "// measure the sense voltage\n";
+    let docs = [("probe.ckt.splash".into(), before.into())].into();
+    let plate = Plate::testing(&dir, "probe.fab.splash", &docs);
+    let writer = plate.take_writer();
+    let accept = "elec.step.accept";
+    let call = Call::decision(&plate, accept, &[("proposal".into(), "7".into()), ("slot".into(), "schematic".into()),
+        ("label".into(), "Add sense".into()), ("author".into(), "ai".into())]);
+    plate.effect(Some(&call), 1, By::Ai { turn: 1, call: 1 }, "Add sense", vec![
+        Change::whole(requirements.into(), None, Some(Arc::from(brief.as_bytes()))),
+        Change::text(circuit.into(), before, after),
+    ]);
+    call.done("ok", "{seq: 1}".into());
+    Call::begin(&plate, By::Person, "elec.check.list", obj(vec![])).done("ok", "[]".into());
+    drain(&writer);
+
+    let log = fs::read_to_string(dir.join(LOG)).unwrap();
+    let call_line = |name: &str| log.lines().find(|line| {
+        let row = makepad_strict_json::parse(line.as_bytes()).unwrap();
+        row.get("action").and_then(Value::as_str) == Some(name)
+    }).expect("the call is present on disk");
+    let decision = call_line(accept);
+    assert!(decision.contains(r#""replay":false"#), "the durable decision explicitly disables replay");
+    assert!(!call_line("elec.check.list").contains(r#""replay":"#), "a replayable call retains its original row format");
+    let row = makepad_strict_json::parse(decision.as_bytes()).unwrap();
+    assert_eq!(row.get("actor").and_then(|a| a.get("kind")).and_then(Value::as_str), Some("person"),
+        "the decision call credits the person who pressed Accept");
+    let order = row.get("order").and_then(Value::as_u64).unwrap();
+    let mut store = Store::default();
+    let target = Target { folder: folder.clone(), generation: 1 };
+    store.folders.entry(folder.clone()).or_default().refresh(&root, &folder, &|| true).unwrap();
+    let browse = Browse { root: &root, target: &target, store: &mut store, current: &|| true };
+    let key = |position| Key { folder: folder.clone(), journal: browse.journal().unwrap(), position: Position::Order(position) };
+    let script = browse.script(&key(order), &key(order + 2), Filter::default(), browse.complete_end()).unwrap();
+    assert!(script.lines().any(|line| line == "# elec.step.accept: the person's decision, copied as its edits"),
+        "the copied decision explains how its edits are represented");
+    assert!(!script.lines().any(|line| line.starts_with("elec.step.accept ")), "the script cannot invoke a transient proposal id");
+    let patches: Vec<_> = script.lines().filter_map(|line| line.strip_prefix("patch "))
+        .map(|args| makepad_strict_json::parse(args.as_bytes()).unwrap()).collect();
+    assert!(patches.iter().any(|p| p.get("doc").and_then(Value::as_str) == Some(requirements)
+        && p.get("op").and_then(Value::as_str) == Some("create") && p.get("text").and_then(Value::as_str) == Some(brief)),
+        "the creation patch contains the proposed requirements text");
+    assert!(patches.iter().any(|p| p.get("doc").and_then(Value::as_str) == Some(circuit)
+        && p.get("edits").and_then(Value::as_arr).is_some_and(|edits| !edits.is_empty())),
+        "the circuit patch contains the edits to the checkpoint text");
+
+    let copy = root.join("replayed");
+    let mut decision_outcome = None;
+    let report = replay::replay(replay::Request { journal: &dir, upto: Some(order + 2), into: &copy, mode: replay::Mode::Calls },
+        &mut |step| if step.order == order { decision_outcome = Some(step.outcome.clone()); }).unwrap();
+    assert!(matches!(decision_outcome, Some(replay::Outcome::NotReplayable { reason })
+        if reason == "a person's decision; its edits are recorded as its effects"), "Calls replay identifies the person's decision before dispatch");
+    assert!(report.stopped.is_none() && fs::read_to_string(copy.join(circuit)).unwrap() == after
+        && fs::read_to_string(copy.join(requirements)).unwrap() == brief, "replay restores both accepted documents from the effect");
+    drop((call, plate, writer));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn journal_unsaved_session_browse_copy_recover_and_tool_isolation() {
     use crate::chat::{journal::Browser, Calls};
     use fab::ui::journal_panel::{JournalAction as Act, JournalPage, RecordKey};

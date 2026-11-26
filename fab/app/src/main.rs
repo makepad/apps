@@ -6606,6 +6606,7 @@ impl AppMain for App {
         if self.journal_browser.update(shown, matches!(event, Event::Signal), &mut self.state.journal, &mut self.calls) {
             fab::ui::redraw_now(cx, &self.ui, &[ids!(tab_journal)]);
         }
+        if let Some(text) = self.journal_browser.take_clipboard() { cx.copy_to_clipboard(&text); }
         switch_watch::mark("the widgets");
         self.follow_brush(cx);
         if self.host.is_some() {
@@ -7101,7 +7102,7 @@ fn the_colour_mode_tool_sets_and_reads_the_viewport() {
 impl App {
     fn dispatch_tool(&mut self, cx: &mut Cx, id: u64, tool: &str, args: Value) {
         let tool = chat::short_tool(tool).to_string();
-        if matches!(tool.as_str(), "journal_list" | "journal_read") {
+        if matches!(tool.as_str(), "journal_list" | "journal_read" | "journal_copy") {
             self.journal_browser.tool(&mut self.calls, id, &tool, &args);
             return;
         }

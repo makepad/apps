@@ -24,7 +24,7 @@ fn blob(dir: &Path, hash: &str) -> io::Result<Vec<u8>> {
     if sha256_hex(&bytes) != hash { return Err(invalid()) }
     Ok(bytes)
 }
-fn apply(dir: &Path, files: &mut BTreeMap<String, Vec<u8>>, change: &Value) -> io::Result<()> {
+pub(super) fn apply(dir: &Path, files: &mut BTreeMap<String, Vec<u8>>, change: &Value) -> io::Result<()> {
     let name = file_name(change)?;
     let mut old = files.remove(name);
     if digest(change, "before")? != old.as_deref().map(sha256_hex).as_deref() { return Err(invalid()) }

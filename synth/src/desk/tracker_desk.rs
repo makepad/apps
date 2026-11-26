@@ -36,7 +36,7 @@ pub struct TrackerDesk {
     /// The revision the model was built for, and the played parts it has.
     built: (u64, u64),
     /// The read-only parts as played, for a revision; the job making the next.
-    played: (u64, Played),
+    pub(super) played: (u64, Played),
     pub(super) rx: Option<(u64, RequestJob<Result<Played, LoadError>>)>,
     wired: bool,
     /// The track the instrument browser is open for.
@@ -122,7 +122,7 @@ impl Desk {
         let wanted = self.tracker.played.0 != self.revision && self.tracker.rx.is_none();
         if let Some(applied) = self.loads.applied.as_ref().filter(|load| wanted && load.revision == self.revision) {
             let source = applied.source.clone();
-            match RequestJob::submit(cx, PrepareControl::default(), move |control| tm::played_parts(&source, control)) {
+            match RequestJob::submit(cx, PrepareControl::default(), move |control| async move { tm::played_parts_async(&source, &control).await }) {
                 Ok(job) => self.tracker.rx = Some((self.revision, job)),
                 Err(error) => { log!("score notes: {error}"); self.frame = cx.new_next_frame(); }
             }
@@ -366,12 +366,12 @@ Score{clock pulse}
     let (started, inside) = sync_channel(1);
     let (resume, paused) = sync_channel(1);
     let (finished, outcome) = sync_channel(1);
-    let job = RequestJob::submit(cx, PrepareControl::default(), move |control| {
+    let job = RequestJob::submit(cx, PrepareControl::default(), move |control| async move {
         makepad_score_live::model::on_next_shader_compile(move || {
             started.send(()).unwrap();
             paused.recv_timeout(timeout).expect("the tracker revision should be replaced");
         });
-        let notes = tm::played_parts(source, control);
+        let notes = tm::played_parts_async(source, &control).await;
         // Observe the score worker's result, even though its FrameJob has been discarded.
         finished.send(matches!(&notes, Err(LoadError::Cancelled))).unwrap();
         notes

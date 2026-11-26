@@ -1579,6 +1579,67 @@ pub fn job_reason(text: &str) -> String {
     }
 }
 
+/// Runs on the model strand. Only the first Trash call commits the retirement:
+/// a failed removed flag or successor must leave the current opening recording.
+pub(crate) fn delete_saved_plate(session: &mut Session, id: &str, own_pid: u32,
+    trash: &dyn Fn(&std::path::Path) -> Result<(), String>) -> Result<Option<Arc<Evaluated>>, String> {
+    use crate::journal;
+    use std::cell::Cell;
+    use std::io::ErrorKind;
+
+    const OPEN: &str = "This plate is open in another Fab window. Close it there first.";
+    let store = session.store.as_ref().ok_or("this session keeps no plates")?;
+    if !journal::reader::literal(id) { return Err("Invalid plate id.".into()) }
+    let plate = store.dir(id);
+    if !std::fs::symlink_metadata(&plate).is_ok_and(|m| m.is_dir()) { return Err(format!("no plate {id}")) }
+    let others = journal::other_presence_holders(&plate, own_pid)
+        .map_err(|_| "Fab couldn't check whether this plate is open in another window. It is kept.")?;
+    if others != 0 { return Err(OPEN.into()) }
+
+    // (busy only while another Delete of this plate holds it)
+    let pause = journal::pause_plate(&plate).map_err(|_| "Fab couldn't prepare this plate's journal for the Trash. It is kept.")?;
+    let lock = match journal::delete_lock(&plate) {
+        Ok(lock) => Some(lock),
+        Err(e) if e.kind() == ErrorKind::WouldBlock => { pause.resume(); return Err(OPEN.into()) }
+        Err(e) => {
+            log!("journal: {}: {:?}", plate.display(), e.kind());
+            None
+        }
+    };
+    let prepared = Cell::new(Some(pause.prepare().map_err(|e| e.to_string())?));
+    let retired = Cell::new(None);
+    #[cfg(windows)]
+    let (lock, moving) = (Cell::new(lock), Cell::new(None));
+    let moved = Cell::new(false);
+    let result = session.delete_plate(id, &|path| {
+        if path != plate { return trash(path) }
+        if let Some(ready) = prepared.take() {
+            retired.set(Some(ready.commit().map_err(|e| e.to_string())?));
+            journal::release_presence(path);
+            #[cfg(windows)]
+            {
+                drop(lock.take());
+                moving.set(Some(journal::reader::MovingPlate::begin(path).map_err(|e| e.to_string())?));
+            }
+        }
+        trash(path)?;
+        moved.set(true);
+        Ok(())
+    });
+    #[cfg(windows)]
+    drop(moving.take());
+    drop(lock);
+    drop(prepared);
+    if moved.get() {
+        if let Err(e) = journal::finish_delete_notes(&plate, trash) {
+            log!("journal: could not move fallback for {}: {:?}", plate.display(), e.kind());
+        }
+    }
+    // Discovery can acquire a new gate for this directory only after cleanup.
+    drop(retired);
+    result
+}
+
 /// A document put on the bed: built, or the bed as it was when it does not build (or the build
 /// was cancelled).
 fn on_bed(session: &mut Session, what: &str, put: Result<Arc<Evaluated>, String>) -> fab_ai::Reply {
@@ -2950,13 +3011,8 @@ impl HostState {
             }
             Job::DeletePlate { id, plate } => {
                 let trash_home = makepad_fab_settings::home::user_home();
-                let store_dir = session.store.as_ref().map(|s| s.dir(&plate));
-                let trash = |path: &std::path::Path| {
-                    // this window's presence file sits inside the folder about to move
-                    if store_dir.as_deref() == Some(path) { crate::journal::release_presence(path); }
-                    fab_ai::plates::move_to_trash(&trash_home, path)
-                };
-                (id, match session.delete_plate(&plate, &trash) {
+                let trash = |path: &std::path::Path| fab_ai::plates::move_to_trash(&trash_home, path);
+                (id, match delete_saved_plate(session, &plate, std::process::id(), &trash) {
                     Ok(Some(ev)) => {
                         let what = session.model.name.clone();
                         on_bed(&mut session, &what, Ok(ev))

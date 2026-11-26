@@ -291,6 +291,9 @@ impl SceneLoad {
 /// drawing: their loads, for workers (see [`LOADED`]); their models' files
 /// are those given with [`crate::MotionDraw::set_file`].
 pub(crate) fn scene_loads(md: &MotionDraw, frame: &makepad_motion::MotionFrame) -> Vec<SceneLoad> {
+    if md.plain {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     for (_, item) in frame.walk() {
         let ItemKind::Scene3dDoc { scene, first_line, size, local_time, edit_offset, bpm, .. } = &item.kind else { continue };
@@ -611,7 +614,11 @@ fn adopt(cx: &mut Cx2d, owned: &HashSet<DrawPassId>, container: DrawPassId) {
 /// Record a motion3d scene item into its container; the container's
 /// texture, or `None` (the reason is in the errors).
 pub(super) fn render(md: &mut MotionDraw, cx: &mut Cx2d, item: &Item, scale: f64) -> Option<Texture> {
+    if md.refuse_plain_item(item) {
+        return None;
+    }
     let ItemKind::Scene3dDoc { scene, first_line, size, local_time, edit_offset, fps, bpm, signals, textures, videos, layers, .. } = &item.kind else { return None };
+    md.scenes3d.placed.insert(item.path.clone(), (item.transform(*size), *size));
     let px = ((size[0] * scale).ceil().max(1.0) as u32, (size[1] * scale).ceil().max(1.0) as u32);
     // The document's tempo, so `beat(n)` in the scene is the document's beat
     // (a `bpm:` in the scene itself still wins).
@@ -794,10 +801,6 @@ impl Scenes3d {
         let a = scene.layer.as_ref()?.anchors().iter().find(|a| a.name == node)?.clone();
         let (m, size) = self.placed.get(path)?;
         Some((m.apply([a.screen[0] as f64 * size[0], a.screen[1] as f64 * size[1]]), a.in_front))
-    }
-
-    pub(super) fn place(&mut self, path: &str, m: Affine, size: [f64; 2]) {
-        self.placed.insert(path.to_string(), (m, size));
     }
 }
 

@@ -11,6 +11,8 @@
 //! layer drawn there. The HDR frame (`color: @hdr`): colours show as authored,
 //! what is emissive blooms, motion blur smears, data layers, the render kit,
 //! Scene3D post stages, the film kits, fills over one and fused passes.
+//! A frame read as data (`--plain`) draws the document's exact pixels, and
+//! its shader, widget and post pass are refused and tiled, never run.
 //!
 //! A harness=false test: it runs in the default test runs, frames at the
 //! smallest size that still shows each property.
@@ -144,6 +146,7 @@ fn main() {
     let mut batch = Batch { out: out.clone(), jobs: Vec::new(), cases: Vec::new() };
     display_cases(&mut batch);
     hdr_cases(&mut batch);
+    plain_cases(&mut batch);
     let Batch { jobs, cases, .. } = batch;
     set_batch(jobs, move |reports| {
         let reports = Reports(reports.to_vec());
@@ -746,6 +749,101 @@ fn hdr_cases(b: &mut Batch) {
         }
         if worst > 2 || over1 as f64 >= n as f64 * 0.001 {
             f.push(format!("fused and apart differ: worst {worst}, {over1} of {n} pixels over 1 level"));
+        }
+    });
+}
+
+fn plain_cases(b: &mut Batch) {
+    // A frame read as data (`--plain`) draws exactly what the document
+    // draws, and logs nothing.
+    let picture = b.doc("plain_picture", r#"use mod.motion.*; Motion{
+        size: vec2(64, 32) duration: 1 background: #000000 layers: [
+            Rect{size: vec2(4, 4) fill: #ff0000 x: keys([0, 0], [0.5, 12], [1, 18])}
+            Ellipse{at: vec2(24, 2) size: vec2(8, 8) fill: #00ff00}
+            Path{svg: "M 1 20 L 12 25 L 1 30 Z" fill: #ff8800}
+            Text{text: "A" at: vec2(40, 8) size: 12 color: #ffffff}
+            Group{at: vec2(16, 16) mask: Ellipse{size: vec2(16, 12) fill: #ffffff}
+                layers: [Rect{size: vec2(20, 12) fill: #0088ff opacity: tween(0.2, 1, 0, 1)}]}
+        ]
+    }"#);
+    let times = "0,0.5,0.75";
+    let (normal, data) = (b.frames("plain_normal", &picture, times, 64, &[]), b.frames("plain_data", &picture, times, 64, &["--plain"]));
+    b.case("a frame read as data", move |r, f| {
+        if !r.errors(data).is_empty() {
+            f.push(format!("a data frame reported a refusal or an error: {}", r.errors(data).join("; ")));
+        }
+        let distinct: std::collections::HashSet<_> = r.hashes(normal).into_iter().collect();
+        if distinct.len() != 3 {
+            f.push(format!("the keys and the tween give {} distinct reference frames, not 3: {}", distinct.len(), r.text(normal)));
+            return;
+        }
+        let (want, got) = (r.files(normal), r.files(data));
+        if got.len() != want.len() {
+            f.push(format!("{} data frames drawn: {}", got.len(), r.text(data)));
+            return;
+        }
+        for (k, (want, got)) in want.iter().zip(&got).enumerate() {
+            if std::fs::read(want).ok() != std::fs::read(got).ok() {
+                f.push(format!("the data frame {k} differs from the document's PNG"));
+            }
+        }
+    });
+
+    // Its shader, widget and post pass never run: each is refused once by
+    // item path over two frames, and drawn as a grey tile in its place.
+    let refused = b.doc("plain_refused", r#"use mod.motion.*; use mod.post; Motion{
+        size: vec2(64, 24) duration: 1 background: #000000 layers: [
+            Shader{at: vec2(2, 6) size: vec2(12, 12) input: @below pixel: fn() { return vec4(1.0, 0.0, 1.0, 1.0) }}
+            Group{post: [post.Pass{reads: [@color] pixel: fn() -> vec4 { return vec4(1.0, 0.0, 0.0, 1.0) }}] layers: [
+                Widget{at: vec2(18, 6) size: vec2(12, 12) ui: fn(props) { View{} }}
+                Rect{at: vec2(34, 6) size: vec2(12, 12) fill: #00ff00}
+            ]}
+            Rect{at: vec2(50, 6) size: vec2(12, 12) fill: #808080 opacity: 0.25}
+        ]
+    }"#);
+    let job = b.frames("plain_refused", &refused, "0,0.5", 64, &["--plain"]);
+    b.case("a data frame's code is refused", move |r, f| {
+        let refusals: Vec<_> = r.text(job).lines().filter(|line| line.contains("is not drawn")).collect();
+        if refusals.len() != 3 {
+            f.push(format!("{} refusals over two frames, not 3: {}", refusals.len(), r.text(job)));
+        }
+        for (path, reason) in [("layers[0]", ": a shader"), ("layers[1].layers[0]", ": a widget"), ("layers[1]", " with its post pass: a post pass")] {
+            let message = format!("motion: {path} is not drawn{reason} runs code, and this picture was read as data");
+            if refusals.iter().filter(|line| line.contains(&message)).count() != 1 {
+                f.push(format!("not one refusal for {path}"));
+            }
+        }
+        let frames = r.files(job).len();
+        if frames != 2 {
+            f.push(format!("{frames} frames drawn: {}", r.text(job)));
+            return;
+        }
+        for k in 0..2 {
+            let img = r.image(job, k);
+            let at = |x: usize| {
+                let i = (12 * img.w + x) * img.ch;
+                [img.px[i], img.px[i + 1], img.px[i + 2], if img.ch == 4 { img.px[i + 3] } else { 255 }]
+            };
+            let grey = at(56);
+            if !(grey[0] > 0 && grey[0] == grey[1] && grey[1] == grey[2]) {
+                f.push(format!("frame {k}: the reference grey rectangle is missing: {grey:?}"));
+                continue;
+            }
+            for (left, kind) in [(2, "shader"), (18, "widget")] {
+                let center = at(left + 6);
+                if !center.iter().zip(grey).all(|(a, b)| a.abs_diff(b) <= 1) {
+                    f.push(format!("frame {k}: the {kind} tile is {center:?}, not the 25% grey {grey:?}"));
+                }
+                if !(at(left)[0] < center[0] && at(left + 1) == center) {
+                    f.push(format!("frame {k}: the {kind} tile has no one-pixel darker outline"));
+                }
+            }
+            if at(40) != [0, 255, 0, 255] {
+                f.push(format!("frame {k}: the post group's green child is {:?}, not its own colour", at(40)));
+            }
+            if at(0) != [0, 0, 0, 255] {
+                f.push(format!("frame {k}: a refused pass painted outside the item boxes: {:?}", at(0)));
+            }
         }
     });
 }

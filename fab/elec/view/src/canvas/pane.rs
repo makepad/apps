@@ -18,6 +18,8 @@
 //! view), O(1) otherwise. Per frame: `Nav::step`, the hover fade, nothing else; frames are asked
 //! only while the camera or the fade moves. Semantic nodes are gathered at draw time from
 //! `CanvasItems::nodes` for what the camera shows, so their count follows the view, not the design.
+pub(crate) mod review_chip;
+
 use super::camera::{Camera2d, CanvasItems, CanvasNode};
 use super::looks::STATE_SECONDS;
 use super::nav::Nav;
@@ -312,6 +314,14 @@ impl<K: Clone + PartialEq + Hash + std::fmt::Debug> CanvasPane<K> {
     /// its fit. Otherwise keeps the world point at the pane's centre. O(1) per draw.
     pub fn place(&mut self, cx: &Cx2d, rect: Rect, bounds: Option<[f64; 4]>) {
         self.place_at(rect, cx.current_dpi_factor(), bounds);
+    }
+
+    /// A source switch keeps an already placed camera, including when floating controls
+    /// have just changed its covered inset. Future resizes still respect the person's fit.
+    pub(crate) fn place_comparison(&mut self, cx: &Cx2d, rect: Rect, bounds: [f64; 4]) {
+        let fit = (!self.placed).then_some(bounds);
+        self.inset_changed = false;
+        self.place(cx, rect, fit);
     }
 
     /// [`Self::place`] at `dpi` physical pixels per point.

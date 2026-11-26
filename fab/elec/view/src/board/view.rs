@@ -96,6 +96,7 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Weak};
 
 script_mod! {
+    #(crate::canvas::pane::review_chip::script_mod(vm))
     use mod.prelude.widgets_internal.*
     use mod.widgets.*
 
@@ -123,17 +124,7 @@ script_mod! {
         settings: View{visible: false}
         status: View{visible: false}
         review_bar: mod.draw.DrawColor{}
-        review_chip: RoundedView{
-            width: Fit height: Fit flow: Right align: Align{y: 0.5} spacing: 8 padding: Inset{left: 8 right: 4 top: 3 bottom: 3}
-            draw_bg +: {color: theme.color_surface_container border_color: theme.color_focus border_size: 1.0 border_radius: 4.0}
-            caption := Label{width: Fill max_lines: 1 text_overflow: Ellipsis draw_text +: {color: theme.color_focus}}
-            back_slot := View{height: Fit
-                back := Button{text: "Back to design" width: Fill height: Fit flow: Right{wrap: true}
-                    padding: Inset{left: 3 right: 3 top: 4 bottom: 4}
-                    label_walk: Walk{width: Fill height: Fit} label_align: Align{x: 0.5}
-                }
-            }
-        }
+        review_chip: mod.widgets.ProposalChip{}
         draw_line: mod.draw.DrawCanvasLine{}
         draw_box: mod.draw.DrawCanvasBox{}
         draw_polygon: mod.draw.DrawVector{}

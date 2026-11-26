@@ -219,7 +219,7 @@ pub async fn titles(paths: Vec<PathBuf>, control: &PrepareControl) -> Result<Vec
     for path in paths {
         let text = std::fs::read_to_string(&path).unwrap_or_default();
         let title = match title_of(&text, &path, &control).await {
-            Err(error @ LoadError::Unfinished { .. }) => {
+            Err(error @ (LoadError::Unfinished { .. } | LoadError::Memory { .. })) => {
                 makepad_widgets::log!("{}: {error}", path.display());
                 file_title(&path)
             }

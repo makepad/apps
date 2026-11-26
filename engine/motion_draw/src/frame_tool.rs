@@ -33,6 +33,8 @@
 //! that frame recorded. `--param` fills an input (numbers, `#rrggbb`,
 //! `x,y` for a vec2, anything else is text). `--audio synthetic` gives the
 //! document a synthetic voice `vo` and music `m` (AudioFeatures::synthetic).
+//! `frames --plain` uses the usual document loader, then samples and draws
+//! the data frame. This exercises the drawing boundary independently of the reader.
 
 use crate::{decode_image, MotionDraw};
 use makepad_motion::*;
@@ -97,6 +99,7 @@ struct Job {
     /// The document's file, as given.
     path: String,
     doc: MotionDoc,
+    plain: bool,
     times: Vec<f64>,
     width: u32,
     output: Output,
@@ -154,7 +157,7 @@ fn live_set(text: &str, arg: &str) -> Result<(std::ops::Range<usize>, makepad_mo
 type GpuByPass = std::collections::HashMap<String, (f64, usize)>;
 
 fn usage() -> String {
-    "usage: makepad-motion check <doc.splash> | frames <doc.splash> --at t,t,... --out <dir> [--width px] [--stall seconds per frame, 120] [--param name=value]... \
+    "usage: makepad-motion check <doc.splash> | frames <doc.splash> --at t,t,... --out <dir> [--plain] [--width px] [--stall seconds per frame, 120] [--param name=value]... \
      [--image id:rev=file]... [--svg id:rev=file]... [--model id:rev=file]... [--file id:rev=file]... [--module id:rev=file.splash]... [--audio synthetic [--voice \"text\"] [--wps 2.5] [--voice-start 0.5] [--bpm 120]] \
      | strip <doc.splash> --count n --out <file.png> [--width px] [same options] \
      | thumbnail <doc.splash> --out <file.png> [--width px] [--pick x,y]... [same options] \
@@ -432,6 +435,10 @@ fn parse(argv: &[String]) -> Result<Job, String> {
     }
     let rest: Vec<String> = args.cloned().collect();
     let path = rest.first().ok_or_else(usage)?.clone();
+    let plain = rest.iter().any(|arg| arg == "--plain");
+    if plain && mode != "frames" {
+        return Err("--plain applies to the frames command".into());
+    }
     let value = |name: &str| rest.windows(2).find(|w| w[0] == name).map(|w| w[1].clone());
     let list = |name: &str| rest.windows(2).filter(|w| w[0] == name).map(|w| media_arg(&w[1])).collect::<Result<Vec<_>, _>>();
     // An editor's documents keep their literals as values of their own.
@@ -617,7 +624,8 @@ fn parse(argv: &[String]) -> Result<Job, String> {
         None => 0,
     };
     let ambient = value("--ambient").map(|s| s.parse::<f64>().map_err(|_| format!("--ambient: `{s}` is not a number"))).transpose()?;
-    Ok(Job { path, doc, times, width, output, images: { let mut images = list("--image")?; images.extend(tree_images(&rest)?); images }, svgs, models: list("--model")?, files: list("--file")?, stall, realtime, warm, live, ambient, pick })
+    let (models, files) = if plain { (Vec::new(), Vec::new()) } else { (list("--model")?, list("--file")?) };
+    Ok(Job { path, doc, plain, times, width, output, images: { let mut images = list("--image")?; images.extend(tree_images(&rest)?); images }, svgs, models, files, stall, realtime, warm, live, ambient, pick })
 }
 
 fn fnv1a(bytes: &[u8]) -> u64 {
@@ -786,7 +794,10 @@ impl MotionHost {
     fn done(&mut self, cx: &mut Cx) {
         let job = self.job.as_ref().unwrap();
         if let Some(motion) = &self.motion {
-            for error in motion.errors() {
+            // Plain refusals have already been printed by the renderer.
+            // A batch also needs them in the report it hands its caller.
+            let errors = if job.plain && !in_batch() { motion.draw_errors() } else { motion.errors() };
+            for error in errors {
                 self.report.push(format!("error {error}"));
             }
         }
@@ -905,7 +916,14 @@ impl MotionHost {
         let Some(job) = &self.job else { return };
         // Per frame: a long run of frames is fine, one frame stuck is not.
         if !self.readback_wait_logged && Cx::monotonic_now() - self.started > job.stall {
-            let waiting = self.motion.as_ref().map_or(Vec::new(), |m| m.waiting_for(&{ let t = job.times[self.index.min(job.times.len() - 1)]; job.doc.eval_live(t, job.ambient.unwrap_or(t)) }));
+            let t = job.times[self.index.min(job.times.len() - 1)];
+            let waiting = self.motion.as_ref().map_or(Vec::new(), |m| {
+                if job.plain {
+                    m.missing_in_mode(job.doc.plain.eval(t).frame(), true).iter().map(|need| format!("{need:?}")).collect()
+                } else {
+                    m.waiting_for(&job.doc.eval_live(t, job.ambient.unwrap_or(t)))
+                }
+            });
             let state = self.motion.as_ref().map_or(String::new(), |m| m.debug_state(cx));
             let stalled = format!("{}: no frame at {} s after {} s (waiting for {waiting:?}; {state}); a frame that takes longer (many motion blur samples at a large size) can be given --stall <seconds>", job.path, job.times[self.index.min(job.times.len() - 1)], job.stall);
             if !in_batch() {
@@ -987,7 +1005,7 @@ impl MotionHost {
     fn picked(&mut self, image: &makepad_widgets::PickImage) {
         let Some(job) = &self.job else { return };
         let t = *job.times.last().unwrap_or(&0.0);
-        let frame = job.doc.eval_traced(t);
+        let frame = if job.plain { job.doc.plain.eval(t).into_frame() } else { job.doc.eval_traced(t) };
         for p in job.pick.clone() {
             self.picked_at(image, &frame, p);
         }
@@ -1116,28 +1134,40 @@ impl Widget for MotionHost {
         match self.step {
             Step::Record => {
                 let t0 = Cx::monotonic_now();
-                let frame = { let t = job.times[self.index]; job.doc.eval_live(t, job.ambient.unwrap_or(t)) };
+                let t = job.times[self.index];
+                let plain = job.plain.then(|| job.doc.plain.eval(t));
+                let evaluated;
+                let frame = if let Some(plain) = &plain {
+                    plain.frame()
+                } else {
+                    evaluated = job.doc.eval_live(t, job.ambient.unwrap_or(t));
+                    &evaluated
+                };
                 let t1 = Cx::monotonic_now();
                 if !frame.errors.is_empty() {
                     for error in &frame.errors {
                         self.report.push(format!("error at {}: {error}", frame.t));
                     }
                 }
-                let missing = motion.missing(&frame);
+                let missing = motion.missing_in_mode(frame, job.plain);
                 if !missing.is_empty() {
                     finish(Err(format!("the document needs {missing:?}: pass them with --image/--svg/--model")));
                 }
-                if !motion.ready() {
+                if !job.plain && !motion.ready() {
                     return DrawStep::done();
                 }
                 // Frames are pictures of their exact time (locked time): an
                 // HDR document with motion blur samples its shutter from the
                 // document.
                 motion.set_locked_time(!job.realtime);
-                let doc = job.doc.clone();
-                let ambient = job.ambient;
-                motion.set_frames(Some(std::sync::Arc::new(move |t| doc.eval_live(t, ambient.unwrap_or(t)))));
-                motion.draw(cx, &frame, self.pixels);
+                if let Some(plain) = &plain {
+                    motion.draw_plain_fit(cx, plain, self.pixels, makepad_motion::Fit::Stretch);
+                } else {
+                    let doc = job.doc.clone();
+                    let ambient = job.ambient;
+                    motion.set_frames(Some(std::sync::Arc::new(move |t| doc.eval_live(t, ambient.unwrap_or(t)))));
+                    motion.draw(cx, frame, self.pixels);
+                }
                 if std::env::var_os("MAKEPAD_MOTION_BOUNDS").is_some() {
                     // Each item's box as an editor selects it (lane M5's
                     // selection test): `bounds <t> <path> x0 y0 x1 y1`.

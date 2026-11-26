@@ -355,3 +355,74 @@ fn a_shader_reads_its_data_exactly() {
     }
     assert!(seen.len() > 200, "the data's values show ({} levels)", seen.len());
 }
+
+#[test]
+fn plain_drawing_matches_and_never_runs_code() {
+    let out = dir("plain_drawing");
+    let doc = out.join("picture.splash");
+    let frames = |name: &str, times: &str, plain: bool| {
+        let target = out.join(name);
+        let mut args = vec!["frames", doc.to_str().unwrap(), "--width", "64", "--at", times, "--out", target.to_str().unwrap()];
+        if plain {
+            args.push("--plain");
+        }
+        (run(&args), target)
+    };
+    std::fs::write(&doc, r#"use mod.motion.*; Motion{
+        size: vec2(64, 32) duration: 1 background: #000000 layers: [
+            Rect{size: vec2(4, 4) fill: #ff0000 x: keys([0, 0], [0.5, 12], [1, 18])}
+            Ellipse{at: vec2(24, 2) size: vec2(8, 8) fill: #00ff00}
+            Path{svg: "M 1 20 L 12 25 L 1 30 Z" fill: #ff8800}
+            Text{text: "A" at: vec2(40, 8) size: 12 color: #ffffff}
+            Group{at: vec2(16, 16) mask: Ellipse{size: vec2(16, 12) fill: #ffffff}
+                layers: [Rect{size: vec2(20, 12) fill: #0088ff opacity: tween(0.2, 1, 0, 1)}]}
+        ]
+    }"#).unwrap();
+    let times = "0,0.5,0.75";
+    let (normal_log, normal) = frames("normal", times, false);
+    let (plain_log, plain) = frames("data", times, true);
+    assert!(!plain_log.contains("is not drawn") && !plain_log.contains("error "), "a data frame reported a refusal or evaluation error: {plain_log}");
+    let distinct: std::collections::HashSet<_> = hashes(&normal_log).into_iter().collect();
+    assert_eq!(distinct.len(), 3, "the keys and tween must produce three distinct reference pictures");
+    for (i, t) in [0.0, 0.5, 0.75].iter().enumerate() {
+        let file = format!("frame_{i:03}_{t:06.3}.png");
+        let expected = std::fs::read(normal.join(&file)).expect("the normal draw wrote its PNG");
+        let actual = std::fs::read(plain.join(&file)).expect("the plain draw wrote its PNG");
+        assert!(expected == actual, "plain and normal PNG bytes differ at {t} s");
+    }
+
+    std::fs::write(&doc, r#"use mod.motion.*; use mod.post; Motion{
+        size: vec2(64, 24) duration: 1 background: #000000 layers: [
+            Shader{at: vec2(2, 6) size: vec2(12, 12) input: @below pixel: fn() { return vec4(1.0, 0.0, 1.0, 1.0) }}
+            Group{post: [post.Pass{reads: [@color] pixel: fn() -> vec4 { return vec4(1.0, 0.0, 0.0, 1.0) }}] layers: [
+                Widget{at: vec2(18, 6) size: vec2(12, 12) ui: fn(props) { View{} }}
+                Rect{at: vec2(34, 6) size: vec2(12, 12) fill: #00ff00}
+            ]}
+            Rect{at: vec2(50, 6) size: vec2(12, 12) fill: #808080 opacity: 0.25}
+        ]
+    }"#).unwrap();
+    let (report, target) = frames("refused", "0,0.5", true);
+    let refusals: Vec<_> = report.lines().filter(|line| line.contains("is not drawn")).collect();
+    assert_eq!(refusals.len(), 3, "two frames must log exactly three distinct refusals: {report}");
+    for (path, reason) in [
+        ("layers[0]", ": a shader"),
+        ("layers[1].layers[0]", ": a widget"),
+        ("layers[1]", " with its post pass: a post pass"),
+    ] {
+        let message = format!("motion: {path} is not drawn{reason} runs code, and this picture was read as data");
+        assert_eq!(refusals.iter().filter(|line| line.contains(&message)).count(), 1, "expected one refusal for {path}: {report}");
+    }
+    for file in ["frame_000_00.000.png", "frame_001_00.500.png"] {
+        let rgba = pixels(&target.join(file));
+        let at = |x: usize| &rgba[(12 * 64 + x) * 4..(12 * 64 + x + 1) * 4];
+        let grey = at(56);
+        assert!(grey[0] > 0 && grey[0] == grey[1] && grey[1] == grey[2], "{file}: reference grey rectangle is missing");
+        for (left, kind) in [(2, "shader"), (18, "widget")] {
+            let center = at(left + 6);
+            assert!(center.iter().zip(grey).all(|(a, b)| a.abs_diff(*b) <= 1), "{file}: {kind} tile should match 25% grey, got {center:?}, expected {grey:?}");
+            assert!(at(left)[0] < center[0] && at(left + 1) == center, "{file}: {kind} tile needs a one-pixel darker outline");
+        }
+        assert_eq!(at(40), [0, 255, 0, 255], "{file}: the post group's green child must draw in its own colour");
+        assert_eq!(at(0), [0, 0, 0, 255], "{file}: a refused pass painted outside the item boxes");
+    }
+}

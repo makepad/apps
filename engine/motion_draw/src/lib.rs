@@ -44,7 +44,7 @@ mod widget;
 pub use widget::widget_ui;
 
 use makepad_motion::frame::*;
-use makepad_motion::geometry;
+use makepad_motion::{geometry, PlainFrame};
 use makepad_motion::model::{Blend, Cap, Fit, Join, Media, ShaderProgram};
 use makepad_motion::render_effects::{camera_spec, kit_effect};
 use makepad_stage_render_kit::{Camera as KitCamera, Painted as KitPainted, RenderKit};
@@ -560,7 +560,29 @@ pub enum Need {
     EditFrame(String, u64),
 }
 
+// The standalone editor/compiler entry points have no MotionDraw argument.
+// They must also refuse document code throughout a plain recording on this thread.
+thread_local! {
+    static PLAIN_RECORDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct PlainRecording<'a> {
+    draw: &'a mut MotionDraw,
+    previous_draw: bool,
+    previous_thread: bool,
+}
+
+impl Drop for PlainRecording<'_> {
+    fn drop(&mut self) {
+        self.draw.plain = self.previous_draw;
+        PLAIN_RECORDING.set(self.previous_thread);
+    }
+}
+
 pub struct MotionDraw {
+    plain: bool,
+    /// Refusals already logged, by document path, for the life of this draw.
+    plain_errors: std::collections::BTreeMap<String, String>,
     /// Meshes this recording asked for past what can be made (memory, one
     /// GPU buffer), each said once: "too much geometry: N vertices in
     /// layer X". The shapes before that point draw; a recording without
@@ -607,7 +629,7 @@ pub struct MotionDraw {
     /// Textures prepared for this frame by item path (and text unit).
     prepared: HashMap<(String, usize), Texture>,
     /// The kept picture of the frame's static bottom layers.
-    static_cache: Option<(u64, RenderTarget)>,
+    static_cache: Option<((u64, bool), RenderTarget)>,
     recorded: Option<(u64, Vec<DrawPassId>, Vec<String>)>,
     last: Option<DrawPassId>,
     output: Option<Texture>,
@@ -713,7 +735,7 @@ impl MotionDraw {
         }
         if let Some((key, target)) = &mut self.static_cache {
             target.release(cx);
-            *key = 0;
+            key.0 = 0;
         }
         self.graph = Default::default();
         self.accum = Default::default();
@@ -730,6 +752,7 @@ impl MotionDraw {
             width: 2, height: 2, data: Some(vec![0; 4]), updated: TextureUpdated::Full,
         });
         Self {
+            plain: false, plain_errors: Default::default(),
             geometry_errors: Vec::new(), layer_path: String::new(), vector_layer: String::new(),
             pick_names: Vec::new(), pick_ids: HashMap::new(), pick_path: String::new(),
             draws, pool: RenderTargetPool::new(TARGET_IDLE_FRAMES), spans: Vec::new(), passes: Vec::new(), base: Affine::IDENTITY, pixels: (1, 1), transparent,
@@ -755,6 +778,7 @@ impl MotionDraw {
     /// scene loading, loaded or drawing is not asked for again. A scene
     /// that leaves a draw keeps its document the same way.
     pub fn scene_loads(&self, frame: &MotionFrame) -> Vec<SceneLoad> {
+        if self.plain { return Vec::new(); }
         scene3d::scene_loads(self, frame)
     }
 
@@ -846,16 +870,20 @@ impl MotionDraw {
 
     /// What `frame` needs from the host that has not been given.
     pub fn missing(&self, frame: &MotionFrame) -> Vec<Need> {
+        self.missing_in_mode(frame, self.plain)
+    }
+
+    fn missing_in_mode(&self, frame: &MotionFrame, plain: bool) -> Vec<Need> {
         let mut out = Vec::new();
         for (_, item) in frame.walk() {
             let need = match &item.kind {
                 ItemKind::Image { src: src @ Media::Asset(_), .. } if !self.images.contains_key(src) => Need::Image(src.clone()),
                 ItemKind::Svg { src: src @ Media::Asset(_), .. } if !self.svgs.contains_key(src) => Need::Svg(src.clone()),
                 ItemKind::Vector { src: src @ Media::Asset(_), .. } if !self.vectors.markups.contains_key(src) => Need::Svg(src.clone()),
-                ItemKind::Scene3D { model: src @ Media::Asset(_), .. } if !self.scenes.has(src) => Need::Model(src.clone()),
+                ItemKind::Scene3D { model: src @ Media::Asset(_), .. } if !plain && !self.scenes.has(src) => Need::Model(src.clone()),
                 ItemKind::Video { src: src @ Media::Asset(_), .. } if !self.videos.contains_key(&item.path) => Need::VideoFrame(item.path.clone(), src.clone()),
                 ItemKind::Video { src: Media::Backdrop, source_time, .. } if !self.videos.contains_key(&item.path) => Need::EditFrame(item.path.clone(), source_time.to_bits()),
-                ItemKind::Scene3dDoc { textures, videos, .. } => {
+                ItemKind::Scene3dDoc { textures, videos, .. } if !plain => {
                     for (_, media) in textures {
                         if matches!(media, Media::Asset(_)) && !self.images.contains_key(media) && !out.contains(&Need::Image(media.clone())) {
                             out.push(Need::Image(media.clone()));
@@ -869,7 +897,7 @@ impl MotionDraw {
                     }
                     continue;
                 }
-                ItemKind::Shader { .. } => match self.shaders.needs_source(item) {
+                ItemKind::Shader { .. } if !plain => match self.shaders.needs_source(item) {
                     Some(asset) => Need::Effect(asset),
                     None => continue,
                 },
@@ -890,6 +918,12 @@ impl MotionDraw {
     /// Problems found while drawing (shader compile errors, effect builds,
     /// widget evaluation), each once, with the layer path.
     pub fn errors(&self) -> Vec<String> {
+        let mut out = self.draw_errors();
+        out.extend(self.plain_errors.values().cloned());
+        out
+    }
+
+    fn draw_errors(&self) -> Vec<String> {
         let mut out = self.shaders.errors();
         out.extend(self.kit_errors.iter().cloned());
         out.extend(self.widgets.errors());
@@ -1039,9 +1073,66 @@ impl MotionDraw {
         self.draw_placed(cx, frame, pixels, base)
     }
 
+    /// Draw a frame read as data at `base`. A widget, shader or 3D scene
+    /// draws as a neutral tile. Refusals are reported once per item path.
+    pub fn draw_plain(&mut self, cx: &mut Cx2d, frame: &PlainFrame, pixels: (u32, u32), base: Affine) -> Drawn {
+        debug_assert!(!frame.frame().hdr);
+        let previous_draw = std::mem::replace(&mut self.plain, true);
+        let guard = PlainRecording { draw: self, previous_draw, previous_thread: PLAIN_RECORDING.replace(true) };
+        guard.draw.draw_placed(cx, frame.frame(), pixels, base)
+    }
+
+    /// Draw a frame read as data with the placement used by [`Self::draw_fit`].
+    pub fn draw_plain_fit(&mut self, cx: &mut Cx2d, frame: &PlainFrame, pixels: (u32, u32), fit: Fit) -> Drawn {
+        let base = fit_transform([pixels.0 as f64, pixels.1 as f64], frame.frame().size, fit);
+        self.draw_plain(cx, frame, pixels, base)
+    }
+
+    fn plain_refusal(&mut self, path: &str, what: &str, with_post: bool) {
+        if !self.plain_errors.contains_key(path) {
+            let suffix = if with_post { " with its post pass" } else { "" };
+            let message = format!("motion: {path} is not drawn{suffix}: {what} runs code, and this picture was read as data");
+            makepad_widgets::log!("{message}");
+            self.plain_errors.insert(path.to_owned(), message);
+        }
+    }
+
+    /// Preparation sinks leave the tile to the item's turn in its canvas,
+    /// where it has the correct transform, mask and stacking order.
+    fn refuse_plain_item(&mut self, item: &Item) -> bool {
+        if !self.plain {
+            return false;
+        }
+        let what = match item.kind {
+            ItemKind::Widget { .. } => "a widget",
+            ItemKind::Shader { .. } => "a shader",
+            ItemKind::Scene3D { .. } | ItemKind::Scene3dDoc { .. } => "a 3D scene",
+            _ => return false,
+        };
+        self.plain_refusal(&item.path, what, false);
+        true
+    }
+
+    fn plain_tile(&mut self, cx: &mut Cx2d, item: &Item) {
+        let size = item.box_size().unwrap_or_default();
+        let m = self.pixel_map(item, size);
+        // Measure perpendicular to each edge in target pixels. Even a
+        // stretched or sheared placement then has a one-pixel inside rim.
+        let area = (m.a * m.d - m.b * m.c).abs();
+        if area == 0.0 { return; }
+        let x = area / m.c.hypot(m.d);
+        let y = area / m.a.hypot(m.b);
+        let placement = m.then(&Affine::scale(1.0 / x, 1.0 / y));
+        self.flush_vector(cx);
+        self.note_kind("vector");
+        paint::sdf(cx, &mut self.draws.shape, &placement, [size[0] * x, size[1] * y], paint::Shape::Rect { radius: 0.0 },
+            vec4(0.5, 0.5, 0.5, 1.0), vec4(0.25, 0.25, 0.25, 1.0), -1.0, 1.0,
+            0.0, DrawFeatherSide::Both, 0.25 * item.opacity.clamp(0.0, 1.0));
+    }
+
     /// Render into `pixels` with an explicit map from authored document units.
     pub fn draw_placed(&mut self, cx: &mut Cx2d, frame: &MotionFrame, pixels: (u32, u32), base: Affine) -> Drawn {
-        if frame.hdr {
+        if !self.plain && frame.hdr {
             return self.draw_hdr(cx, frame, pixels, base);
         }
         self.hdr = false;
@@ -1060,7 +1151,7 @@ impl MotionDraw {
         // whose glyphs are not rasterised yet does): watch for it.
         let asked = std::mem::replace(&mut cx.new_draw_event.redraw_all, false);
         let missing = self.missing(frame);
-        let exact = missing.is_empty() && self.ready() && self.inputs_pending.is_none();
+        let exact = missing.is_empty() && (self.plain || self.ready()) && self.inputs_pending.is_none();
         self.inexact = if !missing.is_empty() { format!("missing {missing:?}") } else if let Some(why) = &self.inputs_pending { why.clone() } else if !exact { format!("not ready (shaders {}, scenes {})", self.shaders.ready(), self.scenes.ready()) } else { String::new() };
         self.fresh_glyphs = false;
         // Targets this recording does not use go free; long-idle ones give
@@ -1068,7 +1159,23 @@ impl MotionDraw {
         self.pool.next_frame(cx);
         self.draw2d.begin_frame();
         self.prepared.clear();
-        self.group_posts = frame.group_post.iter().cloned().collect();
+        if self.plain {
+            self.group_posts.clear();
+            for (path, _) in &frame.group_post {
+                self.plain_refusal(path, "a post pass", true);
+            }
+            for (present, path, what) in [
+                (frame.post.is_some(), "post", "a post pass"),
+                (frame.camera.is_some(), "camera", "a camera"),
+                (frame.motion_blur.is_some(), "motion_blur", "motion blur"),
+            ] {
+                if present {
+                    self.plain_refusal(path, what, false);
+                }
+            }
+        } else {
+            self.group_posts = frame.group_post.iter().cloned().collect();
+        }
         let posted: std::collections::HashSet<String> = self.group_posts.keys().cloned().collect();
         self.group_graphs.retain(|path, _| posted.contains(path));
         self.scenes3d.begin_frame(cx);
@@ -1080,7 +1187,7 @@ impl MotionDraw {
         self.backdrop = None;
         self.frame_t = frame.t;
         self.fps = frame.fps;
-        self.camera = frame.camera.as_ref().and_then(|camera| camera_spec(camera).ok()).map(|spec| spec.at(frame.t, [self.pixels.0 as f64, self.pixels.1 as f64]));
+        self.camera = frame.camera.as_ref().filter(|_| !self.plain).and_then(|camera| camera_spec(camera).ok()).map(|spec| spec.at(frame.t, [self.pixels.0 as f64, self.pixels.1 as f64]));
         self.pixels = (pixels.0.max(1), pixels.1.max(1));
         self.base = base;
         let clear = frame.background.map_or(vec4(0.0, 0.0, 0.0, 0.0), |c| {
@@ -1093,6 +1200,7 @@ impl MotionDraw {
         if prefix > 0 {
             let key = frame.static_key() ^ ((self.pixels.0 as u64) << 32 | self.pixels.1 as u64) ^ (self.hdr as u64) << 63
                 ^ LiveId::from_str(&format!("{:?}", self.base)).0;
+            let key = (key, self.plain);
             let fresh = self.static_cache.as_ref().is_some_and(|(k, _)| *k == key);
             if !fresh {
                 let mut kept = match self.static_cache.take() {
@@ -1259,6 +1367,12 @@ impl MotionDraw {
     /// passes, the tone map into an 8-bit target, @display and @final
     /// passes. Records into the frame's spans; returns the picture.
     fn post(&mut self, cx: &mut Cx2d, frame: &MotionFrame, color: Texture, pixels: (u32, u32)) -> Texture {
+        if self.plain {
+            if frame.post.is_some() {
+                self.plain_refusal("post", "a post pass", false);
+            }
+            return color;
+        }
         // Post resamples what was drawn: it passes their ids on.
         cx.set_pick_id(0);
         let (decls, values): (&[makepad_render_graph::PassDecl], Vec<makepad_render_graph::PassValues>) = match &frame.post {
@@ -1348,6 +1462,10 @@ impl MotionDraw {
     /// post comes after).
     fn group_post(&mut self, cx: &mut Cx2d, path: &str, color: Texture) -> Texture {
         let Some(key) = self.group_post_of(path) else { return color };
+        if self.plain {
+            self.plain_refusal(&key, "a post pass", true);
+            return color;
+        }
         let Some((decls, values)) = self.group_posts.get(&key).cloned() else { return color };
         let pixels = self.pixels;
         let mut graph = self.group_graphs.remove(&key).unwrap_or_default();
@@ -1406,7 +1524,7 @@ impl MotionDraw {
         if !exact {
             // What was kept may be incomplete too: draw it again next time.
             if let Some((key, _)) = &mut self.static_cache {
-                *key = 0;
+                key.0 = 0;
             }
         }
         self.exact = exact;
@@ -1594,7 +1712,7 @@ impl MotionDraw {
                 self.draw_item(cx, item, current.index());
             }
         }
-        let warm = self.warm.is_some() && !std::mem::replace(&mut self.warm_drawn, true);
+        let warm = !self.plain && self.warm.is_some() && !std::mem::replace(&mut self.warm_drawn, true);
         if warm && self.hdr {
             self.warm_vector_emit(cx);
         }
@@ -1736,6 +1854,10 @@ impl MotionDraw {
     /// and open a new canvas holding the result. `None` for every other item.
     fn below_item(&mut self, cx: &mut Cx2d, item: &Item, current: &mut Canvas, kept: &mut Option<&mut RenderTarget>) -> Option<Canvas> {
         let full = [self.pixels.0 as f64, self.pixels.1 as f64];
+        if self.refuse_plain_item(item) {
+            // The caller draws its tile directly over the open canvas.
+            return None;
+        }
         let reads_below = match &item.kind {
             ItemKind::Shader { below: true, .. } => true,
             _ => item.blend != Blend::Normal || shows_backdrop(item),
@@ -1820,7 +1942,7 @@ impl MotionDraw {
     }
 
     fn prepare_item(&mut self, cx: &mut Cx2d, item: &Item) {
-        if item.opacity <= 0.0 {
+        if item.opacity <= 0.0 || self.refuse_plain_item(item) {
             return;
         }
         if let ItemKind::Fly { inner, target, letter, zoom } = &item.kind {
@@ -1831,6 +1953,7 @@ impl MotionDraw {
             return;
         }
         if let ItemKind::Anchored { inner, scene, node } = &item.kind {
+            if self.plain { return; } // A plain frame has no scene to project this anchor.
             if let Some((p, true)) = self.scenes3d.anchor(scene, node) {
                 let saved = self.base;
                 self.base = saved.then(&Affine::translate(p[0], p[1]));
@@ -1926,7 +2049,6 @@ impl MotionDraw {
             }
             ItemKind::Scene3dDoc { size, .. } => {
                 let m = self.pixel_map(item, *size);
-                self.scenes3d.place(&item.path, item.transform(*size), *size);
                 if let Some(texture) = scene3d::render(self, cx, item, self.layer_scale(*size, m.mean_scale())) {
                     self.prepared.insert((item.path.clone(), 0), texture);
                 }
@@ -2044,6 +2166,10 @@ impl MotionDraw {
         if opacity <= 0.0 {
             return;
         }
+        if self.refuse_plain_item(item) {
+            self.plain_tile(cx, item);
+            return;
+        }
         if let ItemKind::Fly { inner, target, letter, zoom } = &item.kind {
             let saved = self.base;
             self.base = self.fly_camera(cx, inner, target, *letter, *zoom).then(&saved);
@@ -2053,6 +2179,7 @@ impl MotionDraw {
         }
         if let ItemKind::Anchored { inner, scene, node } = &item.kind {
             // Hidden until its scene has drawn, and while behind the camera.
+            if self.plain { return; } // A plain frame has no scene to project this anchor.
             if let Some((p, true)) = self.scenes3d.anchor(scene, node) {
                 let saved = self.base;
                 self.base = saved.then(&Affine::translate(p[0], p[1]));

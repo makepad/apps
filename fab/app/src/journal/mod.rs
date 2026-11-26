@@ -15,6 +15,7 @@ use std::{
 mod loss;
 mod live;
 mod presence;
+pub(crate) mod remove;
 pub(crate) use live::recover_loss_notes;
 pub(crate) use live::{arguments, Binding, Call, Electronics, Plate, Quit, Work};
 pub use live::writer_progress;

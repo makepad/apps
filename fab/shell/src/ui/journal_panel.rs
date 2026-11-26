@@ -50,6 +50,7 @@ pub struct JournalRow {
 
 #[derive(Clone)]
 pub struct JournalSession {
+    pub token: Option<u64>,
     pub folder: Arc<str>,
     pub title: String,
     pub description: String,
@@ -71,6 +72,7 @@ pub struct JournalPage {
     pub rows: Arc<[JournalRow]>,
     pub source: JournalSource,
     pub sessions: Arc<[JournalSession]>,
+    pub remove_confirm: Option<Arc<str>>,
     pub selected: Option<RecordKey>,
     pub detail: String,
     pub replay_status: String,
@@ -136,6 +138,7 @@ pub enum JournalAction {
     ThisPlate,
     Sessions,
     BrowseSession(Arc<str>),
+    RemoveSession { folder: Arc<str>, token: u64 },
     Filter { actor: usize, kind: usize },
     Select(RecordKey),
     Extend(RecordKey),
@@ -161,10 +164,18 @@ script_mod! {
         filters := View{width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 6
             source := PropDropDown{width: 198 labels: ["This plate" "Sessions without a saved plate"] a11y: {label: "Journal source"}}
             sessions := FabButton{text: "Back to sessions" visible: false}
+            remove := FabButton{text: "Remove session…" visible: false}
             actor := PropDropDown{width: 104 labels: ["All actors" "Person" "AI" "Agent"] a11y: {label: "Journal actor"}}
             kind := PropDropDown{width: 110 labels: ["All records" "Call" "Result" "Edit" "History" "Reload" "Checkpoint" "Lost" "Damaged" "Other"] a11y: {label: "Record kind"}}
         }
-        session := FabLabel{width: Fill height: Fit visible: false}
+        session_bar := View{visible: false width: Fill height: 26 flow: Right align: Align{y: 0.5} spacing: 4
+            session := FabLabel{width: Fill height: Fit}
+            confirm := View{visible: false width: Fill height: Fill flow: Right align: Align{y: 0.5} spacing: 4
+                FabLabelSmall{width: Fill text: "Remove this session?" max_lines: 1 text_overflow: TextOverflow.Ellipsis}
+                remove_yes := FabButton{text: "Remove"}
+                keep := FabButton{text: "Cancel"}
+            }
+        }
         message := FabLabelDim{width: Fill height: Fit visible: false}
         list := PortalList{
             width: Fill height: Fill flow: Down auto_tail: false reuse_items: true
@@ -308,11 +319,28 @@ impl Widget for FabJournalPanel {
         if !scope.data.get::<AppState>().is_some_and(|s| s.ui.on_screen(super::editors::Editor::Journal)) { return }
         self.view.handle_event(cx, event, scope);
         let Event::Actions(actions) = event else { return };
-        let page = &scope.data.get::<AppState>().unwrap().journal;
+        let page = &mut scope.data.get_mut::<AppState>().unwrap().journal;
         if let Some(selected) = self.view.drop_down(cx, ids!(filters.source)).selected(actions) {
             cx.action(if selected == 0 { JournalAction::ThisPlate } else { JournalAction::Sessions });
         }
         if self.view.button(cx, ids!(filters.sessions)).clicked(actions) { cx.action(JournalAction::Sessions); }
+        if let JournalSource::Session(session) = &page.source {
+            if let Some(token) = session.token {
+                if self.view.button(cx, ids!(filters.remove)).clicked(actions) {
+                    page.remove_confirm = Some(session.folder.clone());
+                    page.revision += 1;
+                    self.view.redraw(cx);
+                } else if page.remove_confirm.as_ref() == Some(&session.folder) {
+                    let yes = self.view.button(cx, ids!(session_bar.confirm.remove_yes)).clicked(actions);
+                    if yes || self.view.button(cx, ids!(session_bar.confirm.keep)).clicked(actions) {
+                        page.remove_confirm = None;
+                        page.revision += 1;
+                        self.view.redraw(cx);
+                        if yes { cx.action(JournalAction::RemoveSession { folder: session.folder.clone(), token }); }
+                    }
+                }
+            }
+        }
         let actor = self.view.drop_down(cx, ids!(filters.actor)).selected(actions);
         let kind = self.view.drop_down(cx, ids!(filters.kind)).selected(actions);
         if actor.is_some() || kind.is_some() {
@@ -338,8 +366,12 @@ impl Widget for FabJournalPanel {
             self.view.widget(cx, ids!(filters.kind)).set_visible(cx, !listing);
             let session = match &page.source { JournalSource::Session(s) => Some(s), _ => None };
             self.view.widget(cx, ids!(filters.sessions)).set_visible(cx, session.is_some());
-            self.view.widget(cx, ids!(session)).set_visible(cx, session.is_some());
-            if let Some(s) = session { self.view.label(cx, ids!(session)).set_text(cx, &s.title); }
+            let confirming = session.is_some_and(|s| s.token.is_some() && page.remove_confirm.as_ref() == Some(&s.folder));
+            self.view.widget(cx, ids!(filters.remove)).set_visible(cx, session.is_some_and(|s| s.token.is_some()));
+            self.view.widget(cx, ids!(session_bar)).set_visible(cx, session.is_some());
+            self.view.widget(cx, ids!(session_bar.confirm)).set_visible(cx, confirming);
+            self.view.widget(cx, ids!(session_bar.session)).set_visible(cx, !confirming);
+            if let Some(s) = session { self.view.label(cx, ids!(session_bar.session)).set_text(cx, &s.title); }
             self.view.drop_down(cx, ids!(filters.actor)).set_selected_item(cx, page.actor);
             self.view.drop_down(cx, ids!(filters.kind)).set_selected_item(cx, page.kind);
             for (path, text) in [(ids!(health).as_slice(), page.health.as_str()), (ids!(message).as_slice(), page.message.as_str())] {
@@ -435,5 +467,82 @@ impl Widget for JournalDiffEditor {
             self.area = self.editor.area();
         }
         DrawStep::done()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn journal_panel_remove_confirmation_keeps_the_list_rect() {
+        use makepad_widgets_core::makepad_draw::cx_draw::CxDraw;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let panel = cx.with_vm(|vm| {
+            makepad_widgets_core::script_mod_with(vm, WindowFamilies::default(), &[makepad_widgets_fab::fab_mod]);
+            crate::theme::script_mod(vm);
+            makepad_code_editor::script_mod(vm);
+            crate::ui::script_mod_kit(vm);
+            super::script_mod(vm);
+            let value = vm.eval(script! { use mod.widgets.* FabJournalPanel{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        let mut state = AppState::default();
+        let session = JournalSession {
+            folder: "working-a-b-c".into(), token: Some(17), title: "Unsaved session".into(),
+            description: String::new(), copy_name: String::new(),
+        };
+        state.journal.source = JournalSource::Session(session.clone());
+        let pass = DrawPass::new(&mut cx);
+        let mut list = DrawList2d::new(&mut cx);
+        let overlay = makepad_widgets_core::makepad_draw::overlay::Overlay { draw_list: DrawList::new(&mut cx) };
+        let mut draw = |cx: &mut Cx, state: &mut AppState, width| {
+            let size = dvec2(width, 390.);
+            pass.set_size(cx, size);
+            cx.redraw_all();
+            let event = std::mem::take(&mut cx.new_draw_event);
+            let mut draw = CxDraw::new(cx, &event);
+            let mut frame = Cx2d::new(&mut draw);
+            frame.begin_pass(&pass, Some(1.0));
+            list.begin_always(&mut frame);
+            overlay.begin(&mut frame);
+            frame.begin_root_turtle(size, Layout::flow_down());
+            panel.draw_all(&mut frame, &mut Scope::with_data(state));
+            overlay.end(&mut frame);
+            frame.end_pass_sized_turtle();
+            list.end(&mut frame);
+            frame.end_pass(&pass);
+            panel.widget(&frame, ids!(list)).area().rect(&frame)
+        };
+        let click = |cx: &mut Cx, state: &mut AppState, path: &[LiveId]| {
+            let actions = cx.capture_actions(|cx| {
+                cx.widget_action(panel.widget(cx, path).widget_uid(), ButtonAction::Clicked(Default::default()));
+            });
+            cx.capture_actions(|cx| panel.handle_event(cx, &Event::Actions(actions), &mut Scope::with_data(state)))
+        };
+        for width in [640., 320.] {
+            let before = draw(&mut cx, &mut state, width);
+            assert!(before.size.x > 0. && before.size.y > 0., "the list must have been laid out");
+            assert!(panel.widget(&cx, ids!(filters.remove)).visible());
+            click(&mut cx, &mut state, ids!(filters.remove));
+            let confirming = draw(&mut cx, &mut state, width);
+            assert!(panel.widget(&cx, ids!(session_bar.confirm)).visible());
+            assert!(!panel.widget(&cx, ids!(session_bar.session)).visible());
+            assert_eq!(confirming, before, "confirmation moved the list at width {width}");
+            let cancelled = click(&mut cx, &mut state, ids!(session_bar.confirm.keep));
+            assert!(!cancelled.iter().any(|a| a.downcast_ref::<JournalAction>().is_some()), "Cancel must only close the confirmation");
+            assert_eq!(draw(&mut cx, &mut state, width), before);
+            assert!(!panel.widget(&cx, ids!(session_bar.confirm)).visible());
+            assert!(panel.widget(&cx, ids!(session_bar.session)).visible());
+        }
+        click(&mut cx, &mut state, ids!(filters.remove));
+        draw(&mut cx, &mut state, 320.);
+        let confirmed = click(&mut cx, &mut state, ids!(session_bar.confirm.remove_yes));
+        assert_eq!(confirmed.iter().filter(|a| matches!(a.downcast_ref::<JournalAction>(),
+            Some(JournalAction::RemoveSession { folder, token: 17 }) if folder == &session.folder)).count(), 1);
+        state.journal.reset();
+        state.journal.source = JournalSource::Session(JournalSession { token: None, ..session });
+        draw(&mut cx, &mut state, 320.);
+        assert!(!panel.widget(&cx, ids!(filters.remove)).visible(), "a folder without a log cannot be confirmed");
     }
 }

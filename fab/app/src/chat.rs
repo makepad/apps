@@ -312,6 +312,7 @@ mod tests {
 pub(crate) mod journal {
     use super::{Answer, Calls, MAX_RESULT_BYTES};
     use crate::journal::{reader::{Actor, Answer as Read, Browse, DiffVersion, Filter, Key, Kind, Partner, Position, Reader, VerifiedLog}, Health, Plate};
+    use crate::journal::remove::{remove_session, Refusal, Removed};
     use fab::ui::journal_panel::{JournalAction, JournalDiff, JournalDiffUpdate, JournalPage, JournalRow, JournalSession, JournalSource, RecordKey};
     use makepad_ai_services::wire::{Risk, ServiceManifest, ToolDef};
     use makepad_strict_json::{obj, s, Value};
@@ -609,11 +610,12 @@ pub(crate) mod journal {
         let copy_name = time.map_or_else(|| "Unsaved session".into(), |t| format!("Unsaved session from {}", t.hm()));
         let description = format!("{} {}{}", session.records, if session.records == 1 { "record" } else { "records" },
             if session.lost { " · Recording gap" } else { "" });
-        JournalSession { folder: session.folder, title, description, copy_name }
+        JournalSession { folder: session.folder, token: session.token, title, description, copy_name }
     }
 
     enum Delivery {
         Sessions(io::Result<Arc<[JournalSession]>>),
+        Removed { root: PathBuf, folder: Arc<str>, token: u64, result: Result<Removed, Refusal> },
         Page { revision: u64, rows: Arc<[JournalRow]>, more: bool, detail: String, count: usize, end: u64, diff_version: Option<Arc<DiffVersion>>, diffs: Option<Vec<JournalDiffUpdate>> },
         Clipboard(io::Result<String>),
         Tool(u64, Result<String, &'static str>),
@@ -759,6 +761,9 @@ pub(crate) mod journal {
         reader: Option<Reader>,
         archive: Option<(JournalSession, Reader)>,
         panel_deliveries: ToUIReceiver<Delivery>,
+        // Navigation replaces the panel channel. Keep a pending move until its worker answers.
+        removal: Option<ToUIReceiver<Delivery>>,
+        showing_remove_outcome: bool,
         current_health: String,
         location: Option<Location>,
         active: bool,
@@ -792,6 +797,7 @@ pub(crate) mod journal {
             let old = self.location.as_ref().map(|l| (l.root.as_path(), l.folder.as_str()));
             if self.located && location == old { return }
             self.located = true;
+            self.showing_remove_outcome = false;
             self.replay = None;
             self.ready = None;
             self.clipboard = None;
@@ -1043,6 +1049,7 @@ pub(crate) mod journal {
                 Some((session.clone(), reader))
             } else { None };
             self.archive = archive;
+            self.showing_remove_outcome = false;
             // Outstanding tools retain their primary reader and their answer channel.
             self.panel_deliveries = Default::default();
             if self.replay.as_ref().is_some_and(|r| r.call.is_none()) {
@@ -1074,11 +1081,53 @@ pub(crate) mod journal {
             if !self.in_flight { page.message = "The journal reader could not start.".into(); page.revision += 1; }
         }
 
+        fn start_remove(&mut self, folder: &Arc<str>, token: u64, page: &mut JournalPage) {
+            if self.removal.is_some() { return }
+            let JournalSource::Session(session) = &page.source else { return };
+            if session.folder != *folder || session.token.is_none() { return }
+            if session.token != Some(token) {
+                self.remove_outcome(Err(Refusal::Changed), page);
+                return
+            }
+            let (Some(location), Some((store, _))) = (&self.location, &self.plate) else { return };
+            let store = store.clone();
+            let folder = folder.clone();
+            let delivery = ToUIReceiver::default();
+            let tx = delivery.sender();
+            page.remove_confirm = None;
+            page.revision += 1;
+            match location.pool.submit_named(Class::Background, "Fab journal remove session", move || {
+                let result = remove_session(&store, &folder, token, &mut |line| makepad_widgets::log!("{}", line));
+                let _ = tx.send(Delivery::Removed { root: store.root, folder, token, result });
+            }) {
+                Ok(task) => { self.removal = Some(delivery); task.detach(); }
+                Err(_) => {
+                    page.message = "Fab could not start the session removal.".into();
+                    self.showing_remove_outcome = true;
+                }
+            }
+        }
+
+        fn remove_outcome(&mut self, result: Result<Removed, Refusal>, page: &mut JournalPage) {
+            if result.is_ok() || matches!(result, Err(Refusal::Changed)) {
+                self.change_source(JournalSource::Sessions, page);
+            }
+            page.remove_confirm = None;
+            page.message = match result {
+                Ok(moved) => moved.warning().unwrap_or_default().into(),
+                Err(refused) => refused.to_string(),
+            };
+            // An ordinary page or inventory refresh must keep the outcome, including silent success.
+            self.showing_remove_outcome = true;
+            page.revision += 1;
+        }
+
         pub fn action(&mut self, action: &JournalAction, page: &mut JournalPage) {
             let previous = (page.selected.clone(), page.through.clone());
             match action {
                 JournalAction::ThisPlate => { self.change_source(JournalSource::Plate, page); return }
                 JournalAction::Sessions => { self.change_source(JournalSource::Sessions, page); return }
+                JournalAction::RemoveSession { folder, token } => { self.start_remove(folder, *token, page); return }
                 JournalAction::BrowseSession(folder) => {
                     if let Some(session) = page.sessions.iter().find(|s| s.folder == *folder) {
                         self.change_source(JournalSource::Session(session.clone()), page);
@@ -1130,6 +1179,7 @@ pub(crate) mod journal {
                 _ => return,
             }
             if matches!(action, JournalAction::Older | JournalAction::Newer | JournalAction::Filter { .. }) {
+                self.showing_remove_outcome = false;
                 page.navigation += 1;
                 page.rows = Arc::default();
                 page.message.clear();
@@ -1282,13 +1332,25 @@ pub(crate) mod journal {
                         }
                     }
                 }
-                while let Ok(reply) = self.deliveries.try_recv().or_else(|_| self.panel_deliveries.try_recv()) {
+                while let Some(reply) = self.deliveries.try_recv().ok().or_else(|| self.panel_deliveries.try_recv().ok())
+                    .or_else(|| self.removal.as_ref()?.try_recv().ok()) {
                     match reply {
+                        Delivery::Removed { root, folder, token, result } => {
+                            self.removal = None;
+                            if self.location.as_ref().is_none_or(|l| l.root != root) { continue }
+                            match &page.source {
+                                JournalSource::Session(s) if s.folder == folder && s.token == Some(token) => self.remove_outcome(result, page),
+                                JournalSource::Sessions if result.is_ok() || matches!(result, Err(Refusal::Changed)) => self.remove_outcome(result, page),
+                                _ => (),
+                            }
+                        }
                         Delivery::Sessions(result) => {
                             self.in_flight = false;
                             match result {
                                 Ok(sessions) => {
-                                    page.message = if sessions.is_empty() { "No sessions without a saved plate.".into() } else { String::new() };
+                                    if !self.showing_remove_outcome {
+                                        page.message = if sessions.is_empty() { "No sessions without a saved plate.".into() } else { String::new() };
+                                    }
                                     page.sessions = sessions;
                                 }
                                 Err(e) => page.message = format!("Sessions unavailable because {}.", error_reason(e.kind())),
@@ -1318,7 +1380,7 @@ pub(crate) mod journal {
                             if let Some(diffs) = diffs { page.set_diffs(diffs); }
                             page.older = more;
                             page.newer = !self.pages.is_empty();
-                            if !page.message.starts_with(REPLACED) {
+                            if !self.showing_remove_outcome && !page.message.starts_with(REPLACED) {
                                 page.message = if page.rows.is_empty() {
                                     if page.actor == 0 && page.kind == 0 { "No journal records." } else { "No matching records." }.into()
                                 } else { String::new() };

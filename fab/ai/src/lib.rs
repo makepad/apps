@@ -991,6 +991,8 @@ impl Drop for AuthoredSession<'_> {
 }
 
 /// Shared by the model worker and electronics host until a demo becomes a listed plate.
+/// Working ids are never reused across processes. Only the minting session produces
+/// records in its plate-less folder.
 /// Reserving the identity performs no I/O. Only creating the plate writes its list record.
 #[derive(Default, Debug)]
 pub struct WorkingId(std::sync::OnceLock<String>);

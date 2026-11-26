@@ -801,3 +801,91 @@ fn journal_unsaved_session_browse_copy_recover_and_tool_isolation() {
     drop(browser);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn journal_tab_removes_only_the_confirmed_session_and_relists_after_a_change() {
+    use crate::chat::{journal::Browser, Calls};
+    use fab::ui::journal_panel::{JournalAction, JournalPage, JournalSource};
+    use fab_ai::{plates::{PlateStore, REMOVED_SESSIONS}, Session};
+
+    let _guard = crate::cx_shared();
+    let root = test_dir();
+    let store = PlateStore::under(&root, &root.join("copies"));
+    let mut session = Session::new(crate::print::CheckSetup::fab_defaults().machine().unwrap(), store.home.clone());
+    session.store = Some(store.clone());
+    let plate = Plate::opened(&mut session).unwrap();
+    let folder: Arc<str> = "working-a-b-c".into();
+    let other = "working-a-b-d";
+    let dir = store.dir(&folder).join("journal");
+    open_and_record(&dir, "recover.fab.splash");
+    open_and_record(&store.dir(other).join("journal"), "keep.fab.splash");
+
+    let mut cx = makepad_widgets::Cx::new(Box::new(|_, _| {}));
+    let mut browser = Browser::default();
+    let mut page = JournalPage::default();
+    let mut calls = Calls::default();
+    browser.select(&mut cx, Some(&plate), "Current plate", &mut calls, &mut page);
+    macro_rules! until {
+        ($condition:expr) => {{
+            let start = std::time::Instant::now();
+            loop {
+                page.drawn = true;
+                browser.update(true, true, &mut page, &mut calls);
+                if $condition { break }
+                assert!(start.elapsed() < Duration::from_secs(5), "worker did not deliver {}", stringify!($condition));
+                thread::yield_now();
+            }
+        }};
+    }
+    browser.action(&JournalAction::Sessions, &mut page);
+    until!(page.sessions.len() == 2);
+    let listed_token = |page: &JournalPage| page.sessions.iter().find(|s| s.folder == folder).unwrap().token.unwrap();
+    let token = listed_token(&page);
+    let press = |token| JournalAction::RemoveSession { folder: folder.clone(), token };
+    browser.action(&JournalAction::BrowseSession(folder.clone()), &mut page);
+    until!(!page.rows.is_empty());
+    let lock = File::open(store.dir(&folder).join(crate::journal::LIFETIME)).unwrap();
+    lock.try_lock_shared().unwrap();
+    page.remove_confirm = Some(folder.clone());
+    browser.action(&press(token), &mut page);
+    until!(page.message == "This session is open in Fab right now.");
+    assert!(matches!(&page.source, JournalSource::Session(s) if s.folder == folder), "a busy session stays open for browsing");
+    assert!(page.remove_confirm.is_none(), "a refusal dismisses the in-place confirmation");
+    drop(lock);
+
+    // Replace just the incarnation after the displayed session was confirmed.
+    let incarnation = dir.join(crate::journal::INCARNATION);
+    let old = u128::from_str_radix(&fs::read_to_string(&incarnation).unwrap(), 16).unwrap();
+    fs::write(incarnation, format!("{:032x}", old ^ 1)).unwrap();
+    let replacement = test_token(&store.root, &folder);
+    assert_ne!(replacement, token);
+    browser.action(&press(token), &mut page);
+    let submitted = page.revision;
+    browser.action(&press(token), &mut page);
+    assert_eq!(page.revision, submitted, "a repeated confirmation must not submit a second move");
+    browser.action(&press(replacement), &mut page);
+    assert_eq!(page.revision, submitted, "a second Remove must do nothing while the first awaits delivery");
+    until!(matches!(page.source, JournalSource::Sessions) && page.sessions.len() == 2);
+    assert_eq!(page.message, "This session changed. Look again.", "relisting must preserve the refusal");
+    assert_eq!(listed_token(&page), replacement, "the list must carry the replacement's own token");
+    assert!(!store.root.join(REMOVED_SESSIONS).exists(), "neither press may move an unconfirmed replacement");
+
+    browser.action(&JournalAction::BrowseSession(folder.clone()), &mut page);
+    until!(!page.rows.is_empty());
+    browser.action(&press(replacement), &mut page);
+    until!(matches!(page.source, JournalSource::Sessions) && page.sessions.len() == 1);
+    assert_eq!(page.sessions[0].folder.as_ref(), other, "the fresh inventory omits just the confirmed session");
+    assert!(page.message.is_empty(), "a committed move is silent");
+    assert!(!dir.exists() && store.root.join(REMOVED_SESSIONS).join(&*folder).join(LOG).is_file());
+
+    let last = page.sessions[0].clone();
+    browser.action(&JournalAction::BrowseSession(last.folder.clone()), &mut page);
+    until!(!page.rows.is_empty());
+    browser.action(&JournalAction::RemoveSession { folder: last.folder, token: last.token.unwrap() }, &mut page);
+    until!(matches!(page.source, JournalSource::Sessions));
+    let moved = page.revision;
+    until!(page.revision != moved); // the empty inventory has arrived
+    assert!(page.sessions.is_empty() && page.message.is_empty(), "relisting after the last move is silent too");
+    drop(browser);
+    fs::remove_dir_all(root).unwrap();
+}

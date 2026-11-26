@@ -264,7 +264,11 @@ impl Plate {
 
     fn pipe(&self) -> &Arc<Pipe> {
         self.opening.pipe.get_or_init(|| {
-            let dir = self.opening.dir.clone().unwrap_or_else(|| self.store.dir(self.identity.id()).join("journal"));
+            let dir = self.opening.dir.clone().unwrap_or_else(|| {
+                let id = self.identity.id();
+                debug_assert_eq!(reader::sessions::working_id(id).map(|(_, pid)| pid), Some(std::process::id()));
+                self.store.dir(id).join("journal")
+            });
             Pipe::open(dir, self.store.root.parent(), self.opening.dir.is_none())
         })
     }

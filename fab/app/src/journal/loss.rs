@@ -207,6 +207,26 @@ fn is_note(entry: &fs::DirEntry) -> bool {
     entry.file_name().to_str().is_some_and(|s| s.starts_with(NAME) && s.ends_with(".json"))
 }
 
+/// Search both publication locations using the same note validation as recovery.
+pub(super) fn has_note(plate: &Path, settings: Option<&Path>, matching: Option<Incarnation>) -> io::Result<bool> {
+    let id = plate_id(plate).ok_or_else(invalid)?;
+    for dir in locations(plate, id, settings) {
+        match fs::symlink_metadata(dir.parent().ok_or_else(invalid)?) {
+            Ok(meta) if meta.is_dir() => (),
+            Ok(_) => return Err(invalid()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        }
+        for entry in entries(&dir)?.into_iter().flatten() {
+            let entry = entry?;
+            if is_note(&entry) && Note::read(&entry.path(), id).is_ok_and(|note| {
+                matching.is_none_or(|current| !note.range.local && note.journal == Some(current))
+            }) { return Ok(true) }
+        }
+    }
+    Ok(false)
+}
+
 // Discovery and a later producer can open separate generations of the same
 // writer. A note left for inspection gets one diagnostic per process.
 pub(super) fn skipped(path: &Path, log: &mut impl FnMut(String)) {

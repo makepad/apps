@@ -24,6 +24,9 @@ use crate::AUTOSAVE_FILE;
 use fab_model::project;
 use std::path::{Path, PathBuf};
 
+/// Reserved store directory for journals put away by the person.
+pub const REMOVED_SESSIONS: &str = "removed-sessions";
+
 /// Where a plate came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Origin {
@@ -279,7 +282,7 @@ impl PlateStore {
         let Ok(list) = std::fs::read_dir(&self.root) else { return Vec::new() };
         list.flatten().filter_map(|e| {
             let id = e.file_name().into_string().ok()?;
-            e.path().is_dir().then(|| self.read(&id)).flatten()
+            (id != REMOVED_SESSIONS && e.path().is_dir()).then(|| self.read(&id)).flatten()
         }).collect()
     }
 

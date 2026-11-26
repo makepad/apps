@@ -83,7 +83,7 @@ pub enum Answer {
 pub struct Reply { pub target: Target, pub answer: Answer }
 
 pub(super) fn literal(folder: &str) -> bool {
-    !folder.contains(['/', '\\', ':', '\0']) &&
+    folder != fab_ai::plates::REMOVED_SESSIONS && !folder.contains(['/', '\\', ':', '\0']) &&
         matches!(Path::new(folder).components().next(), Some(Component::Normal(_)))
 }
 
@@ -122,6 +122,20 @@ struct Binding {
 
 fn read_incarnation(dir: &Path) -> io::Result<Option<Incarnation>> {
     super::open_regular(&dir.join(INCARNATION))?.map(|f| Incarnation::read(&f)?.ok_or_else(invalid)).transpose()
+}
+
+/// Called under the Remove freeze. Use the very same binding as a listed session.
+pub(super) fn confirmed_binding(root: &Path, folder: &str) -> io::Result<(u64, Option<Incarnation>)> {
+    let dir = root.join(folder).join("journal");
+    let (_log, file) = log_file(root, folder)?.ok_or(io::ErrorKind::NotFound)?;
+    let incarnation = bound_incarnation(&dir, file)?;
+    Ok((Binding::new(incarnation, file).token, incarnation))
+}
+
+fn bound_incarnation(dir: &Path, file: FileId) -> io::Result<Option<Incarnation>> {
+    let incarnation = read_incarnation(dir)?;
+    if file.matches_path(&dir.join(LOG))? == Some(false) { return Err(io::ErrorKind::NotFound.into()) }
+    Ok(incarnation)
 }
 
 impl Binding {
@@ -314,11 +328,10 @@ impl Index {
                 *self = Self::default();
                 return Ok(if replaced { Refresh::Replaced } else { Refresh::Unchanged })
             };
-            let incarnation = read_incarnation(&dir)?;
-            if missing(id.matches_path(&dir.join(LOG)))?.is_none_or(|same| same == Some(false)) {
+            let Some(incarnation) = missing(bound_incarnation(&dir, id))? else {
                 if !current() { return Ok(Refresh::Unchanged) }
                 continue
-            }
+            };
             if self.binding.is_some_and(|b| b.file == id && b.incarnation == incarnation) {
                 return self.scan(&dir, &file, current)
             }

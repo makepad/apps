@@ -1943,3 +1943,601 @@ fn reader_reindexes_a_replacement_journal_even_when_length_and_order_repeat() {
     assert_eq!(before, reader::Kind::History);
     assert_eq!(after, reader::Kind::Reload, "the new journal must never inherit the moved log's index");
 }
+
+mod removal {
+    use super::*;
+    use fab_ai::plates::{PlateStore, REMOVED_SESSIONS};
+    use remove::{remove_session, Refusal, Removed};
+
+    const ID: &str = "working-1-2-3";
+
+    fn store() -> (PathBuf, PlateStore) {
+        let root = temp();
+        let store = PlateStore::under(&root, &root.join("projects"));
+        (root, store)
+    }
+
+    fn channel(dir: &Path) -> (Journal, Writer) {
+        Journal::channel(dir.to_owned(), Arc::default(), 4, Arc::new(|_| ()))
+    }
+
+    fn write(j: &Journal, w: &Writer, record: Record) {
+        j.send(record);
+        assert!(w.try_write(&w.rx.try_recv().unwrap(), |_| ()));
+    }
+
+    fn seed(store: &PlateStore, id: &str) -> PathBuf {
+        let dir = store.dir(id).join("journal");
+        let (j, w) = channel(&dir);
+        write(&j, &w, Record::Checkpoint {
+            manifest: Some("demo.fab.splash".into()),
+            files: Arc::new([("demo.fab.splash".into(), Arc::from(b"before".as_slice()))].into()),
+        });
+        dir
+    }
+
+    fn listed(store: &PlateStore, id: &str) -> u64 {
+        reader::sessions::list(&store.root, "", &|| true).unwrap().into_iter()
+            .find(|session| &*session.folder == id).unwrap().token.unwrap()
+    }
+
+    // Include empty directories, sidecars and blobs. Relative keys survive a rename.
+    fn contents(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+        fn visit(dir: &Path, base: &Path, out: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
+            for child in fs::read_dir(dir).unwrap() {
+                let child = child.unwrap();
+                let path = child.path();
+                let name = path.strip_prefix(base).unwrap().to_owned();
+                let kind = child.file_type().unwrap();
+                if kind.is_dir() {
+                    out.insert(name, None);
+                    visit(&path, base, out);
+                } else {
+                    assert!(kind.is_file());
+                    out.insert(name, Some(fs::read(&path).unwrap()));
+                }
+            }
+        }
+        let mut files = BTreeMap::new();
+        visit(dir, dir, &mut files);
+        files
+    }
+
+    fn note_at(plate: &Path) -> PathBuf {
+        fs::read_dir(plate).unwrap().map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|e| e == "json")).unwrap()
+    }
+
+    #[test]
+    fn remove_legacy_session_keeps_recovery_on_changed_confirmation() {
+        for with_note in [false, true] {
+            let (root, store) = store();
+            let dir = seed(&store, ID);
+            fs::remove_file(dir.join(INCARNATION)).unwrap();
+            let old = listed(&store, ID);
+            if with_note {
+                let (j, _) = channel(&dir);
+                j.reserve();
+                cut_note(&j, &dir, &root).write();
+                let note = note_at(&store.dir(ID));
+                let result = remove_session(&store, ID, old, &mut |_| ());
+                assert_eq!(result.unwrap_err().to_string(), "This session changed. Look again.");
+                assert!(!note.exists(), "the recovery preceding the refusal consumed the note");
+                assert_eq!(read_rows(&dir).unwrap().iter().filter(|r| r.get("kind").and_then(Value::as_str) == Some("lost")).count(), 1);
+                assert_ne!(listed(&store, ID), old);
+            }
+            let before = contents(&dir);
+            assert_eq!(remove_session(&store, ID, listed(&store, ID), &mut |_| ()), Ok(Removed::Moved));
+            let archive = store.root.join(REMOVED_SESSIONS).join(ID);
+            assert!(contents(&archive) == before, "the move preserves the state after recovery");
+            assert_eq!(archive.join(INCARNATION).exists(), with_note, "Remove itself must never assign an id");
+            assert!(store.dir(ID).join(LIFETIME).is_file());
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn remove_parent_sync_failure_reports_the_committed_move() {
+        let (root, store) = store();
+        let dir = seed(&store, ID);
+        let before = contents(&dir);
+        let syncs = Arc::new(AtomicU64::new(0));
+        let observer = syncs.clone();
+        let outcome = with_probe(move |point| {
+            if point == "remove parent sync" && observer.fetch_add(1, Ordering::Relaxed) == 0 {
+                return Err(io::ErrorKind::PermissionDenied.into())
+            }
+            Ok(())
+        }, || remove_session(&store, ID, listed(&store, ID), &mut |_| ())).unwrap();
+        assert_eq!(syncs.load(Ordering::Relaxed), 2, "both parents must be attempted");
+        assert_eq!(outcome.warning(), Some("The session was moved, but Fab could not confirm the move was saved to disk."));
+        assert!(!dir.exists());
+        assert!(contents(&store.root.join(REMOVED_SESSIONS).join(ID)) == before, "the archive bytes changed");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn remove_freezes_lazy_rows_and_keeps_the_successors_lock_name() {
+        let (root, store) = store();
+        let dir = seed(&store, ID);
+        let token = listed(&store, ID);
+        let before = contents(&dir);
+        let (j, w) = channel(&dir);
+        j.send(call());
+        j.send(Record::Reload(vec![]));
+        let first = w.rx.recv().unwrap();
+        let path = store.dir(ID).join(LIFETIME);
+        let successor = File::open(&path).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut work = Some((w, first));
+        let path_in_hook = path.clone();
+        let progress = j.progress.clone();
+        with_probe(move |point| {
+            if point == "remove checked" {
+                let (w, first) = work.take().unwrap();
+                assert!(!w.try_write(&first, |_| ()), "an unprepared producer cannot enter during Remove");
+                assert_eq!(progress.pending(), 2);
+                let opened = File::open(&path_in_hook).unwrap();
+                assert!(matches!(opened.try_lock_shared(), Err(fs::TryLockError::WouldBlock)));
+                tx.send((w, first, opened)).unwrap();
+            }
+            Ok(())
+        }, || remove_session(&store, ID, token, &mut |_| ())).unwrap();
+        let (w, first, opened) = rx.recv().unwrap();
+        assert_eq!(same_file(&successor, &path).unwrap(), Some(true));
+        opened.try_lock_shared().expect("a successor can acquire the very handle opened during Remove");
+        assert_eq!(same_file(&opened, &path).unwrap(), Some(true));
+        assert!(w.try_write(&first, |_| ()));
+        assert!(w.try_write(&w.rx.try_recv().unwrap(), |_| ()));
+        assert_eq!(j.progress.pending(), 0);
+        assert_eq!(read_rows(&dir).unwrap().len(), 2, "both queued reservations were acknowledged once");
+        assert!(!store.dir(ID).join(UNLOCKED).exists());
+        let archive = store.root.join(REMOVED_SESSIONS);
+        assert!(contents(&archive.join(ID)) == before, "retry cannot alter the archived blobs, log or life");
+        let after = contents(&dir);
+        drop((w, opened, successor));
+        let next = listed(&store, ID);
+        assert_ne!(next, token);
+        assert_eq!(remove_session(&store, ID, token, &mut |_| ()), Err(Refusal::Changed));
+        remove_session(&store, ID, next, &mut |_| ()).unwrap();
+        assert!(contents(&archive.join(format!("{ID} 2"))) == after, "the suffix must name the second journal");
+        assert!(contents(&archive.join(ID)) == before, "the first archive must keep its bytes");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_unprepared_producer_can_publish_a_loss_note_while_remove_holds_the_lock() {
+        let (root, store) = store();
+        let dir = seed(&store, ID);
+        let archive = store.root.join(REMOVED_SESSIONS).join(ID);
+        let before = contents(&dir);
+        let (journal, _writer) = channel(&dir);
+        let settings = root.clone();
+        let source = dir.clone();
+        with_probe(move |point| {
+            if point != "remove checked" { return Ok(()) }
+            let dir = &source;
+            let plate = dir.parent().unwrap();
+            let root = &settings;
+            journal.send(call());
+            let notes = loss::Note::cut(dir, &mut journal.progress.orders.lock().unwrap()).unwrap();
+            let attempt = loss::Attempt::new(notes, dir, Some(root));
+            attempt.write();
+            let note = fs::read_dir(plate).unwrap().map(|e| e.unwrap().path())
+                .find(|p| p.extension().is_some_and(|ext| ext == "json")).expect("the late cut must publish its note");
+            let bytes = fs::read(&note).unwrap();
+            let row = reader::parse(&bytes).unwrap();
+            assert_eq!(row.get("prefix").and_then(Value::as_str), Some("unknown"));
+            assert_eq!(row.get("count").and_then(Value::as_u64), Some(1));
+            fs::rename(&note, note.with_extension("tmp")).unwrap();
+            attempt.write();
+            let fallback = root.join("journal-loss/working-1-2-3").join(note.file_name().unwrap());
+            assert!(fs::read(fallback).unwrap() == bytes, "the fallback must work while the same lock is held");
+            assert_eq!(journal.progress.pending(), 1, "the call still has no durable row");
+            fs::rename(note.with_extension("tmp"), &note).unwrap();
+            let discovering = PlateStore::under(root, &root.join("projects"));
+            let mut woke = false;
+            loss::discover_for_recovery(&discovering, &mut |_| (), |found, create| {
+                let (_, mut recovery) = channel(&found);
+                recovery.settings = Some(root.clone());
+                recovery.create_plate = create;
+                assert_eq!(recovery.recover_notes(&mut |_| ()).unwrap_err().kind(), io::ErrorKind::WouldBlock,
+                    "discovery must defer while Remove holds the lifetime lock");
+                woke = true;
+            });
+            assert!(woke && fs::read(note).unwrap() == bytes);
+            Ok(())
+        }, || remove_session(&store, ID, listed(&store, ID), &mut |_| ())).unwrap();
+        let local = note_at(&store.dir(ID));
+        let fallback = root.join("journal-loss").join(ID).join(local.file_name().unwrap());
+        assert!(fs::read(&local).unwrap() == fs::read(&fallback).unwrap(), "Remove touches neither publication");
+        loss::discover_for_recovery(&store, &mut |_| (), |dir, create| recover_discovered_writer(&store, dir, create, &mut Vec::new()));
+        assert!(!local.exists() && !fallback.exists());
+        let rows = read_rows(&dir).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get("prefix").and_then(Value::as_str), Some("unknown"));
+        assert_eq!(loss::file_range(&rows[0]), None);
+        assert_ne!(fs::read(dir.join(INCARNATION)).unwrap(), fs::read(archive.join(INCARNATION)).unwrap());
+        assert!(contents(&archive) == before, "the archived files changed");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn remove_refuses_during_shared_prepare_row_contention_rollover_and_adoption() {
+        let (root, store) = store();
+        let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), store.home.clone());
+        session.store = Some(store.clone());
+        let second = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), store.home.clone());
+        let id = session.working_id.id().to_owned();
+        assert_ne!(id, second.working_id.id(), "two sessions must mint different working ids");
+        let dir = seed(&store, &id);
+        let token = listed(&store, &id);
+        let busy = {
+            let store = store.clone();
+            let folder = id.clone();
+            move || assert_eq!(remove_session(&store, &folder, token, &mut |_| ()), Err(Refusal::Open))
+        };
+        let (a, mut first) = channel(&dir);
+        first.block_bits = 2;
+        let before_row = busy.clone();
+        with_probe(move |point| {
+            if point == "before row lock" { before_row(); }
+            Ok(())
+        }, || write(&a, &first, Record::Checkpoint { manifest: None, files: Arc::default() }));
+        let (b, peer) = channel(&dir);
+        // The peer is blocked in the real OS row lock, with its shared lifetime already held.
+        let row = File::open(dir.join(LOCK)).unwrap();
+        row.try_lock().unwrap();
+        b.send(call());
+        let waiting = peer.progress.clone();
+        let peer = thread::spawn(move || {
+            assert!(peer.try_write(&peer.rx.recv().unwrap(), |_| ()));
+            peer
+        });
+        while waiting.lock_waits.load(Ordering::Acquire) == 0 { thread::yield_now(); }
+        busy();
+        drop(row);
+        let peer = peer.join().unwrap();
+        busy();
+        write(&a, &first, Record::Reload(vec![]));
+        write(&a, &first, Record::Reload(vec![]));
+        let mut replayed = false;
+        a.send(call());
+        assert!(first.try_write(&first.rx.recv().unwrap(), |line| {
+            if line.contains("rollover replay started") {
+                let free = File::open(dir.join(LOCK)).unwrap();
+                free.try_lock().expect("only the lifetime lock guards the rollover read");
+                drop(free);
+                busy();
+                replayed = true;
+            }
+        }));
+        assert!(replayed);
+        drop(first);
+        busy(); // the second shared holder alone still protects adoption
+        assert!(!store.dir(&id).join("plate").exists());
+        let adopting = id.clone();
+        let overlap = with_probe(move |point| {
+            if point == "remove recovered" {
+                session.save(None).unwrap();
+                assert_eq!(session.plate.as_deref(), Some(adopting.as_str()));
+            }
+            Ok(())
+        }, || remove_session(&store, &id, token, &mut |_| ()));
+        assert_eq!(overlap, Err(Refusal::Open), "Save publishing the record during Remove remains protected");
+        assert_eq!(remove_session(&store, &id, token, &mut |_| ()), Err(Refusal::Ineligible));
+        assert!(!store.dir(&id).join(UNLOCKED).exists(), "ordinary contention leaves no marker");
+        drop(peer);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn remove_recovers_an_earlier_absolute_note_and_preserves_one_arriving_at_recheck() {
+        let (root, store) = store();
+        let dir = store.dir(ID).join("journal");
+        let (j, w) = channel(&dir);
+        write(&j, &w, call());
+        j.reserve();
+        let note = cut_note(&j, &dir, &root);
+        drop(w);
+        let token = listed(&store, ID);
+        let plate = store.dir(ID);
+        let settings = root.clone();
+        let after_recovery = Arc::new(Mutex::new(None));
+        let observed = after_recovery.clone();
+        let refused = with_probe(move |point| {
+            if point == "remove recovered" {
+                note.write();
+                let primary = note_at(&plate);
+                let fallback = settings.join("journal-loss").join(ID);
+                fs::create_dir_all(&fallback)?;
+                fs::copy(&primary, fallback.join(primary.file_name().unwrap()))?;
+                *observed.lock().unwrap() = Some(contents(&settings));
+            }
+            Ok(())
+        }, || remove_session(&store, ID, token, &mut |_| ()));
+        assert_eq!(refused, Err(Refusal::Arrived));
+        assert!(contents(&root) == after_recovery.lock().unwrap().take().unwrap(),
+            "refusal must preserve both locks, the log and both copies of the new note");
+
+        // This time the absolute note precedes recovery. Its marker travels with the journal.
+        let primary = note_at(&store.dir(ID));
+        let fallback = root.join("journal-loss").join(ID).join(primary.file_name().unwrap());
+        remove_session(&store, ID, token, &mut |_| ()).unwrap();
+        assert!(!primary.exists() && !fallback.exists());
+        let rows = read_rows(&store.root.join(REMOVED_SESSIONS).join(ID)).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(loss::file_range(&rows[1]), Some((at(1, 2), at(1, 2))));
+        assert_eq!(rows[1].get("count").and_then(Value::as_u64), Some(1));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn remove_keeps_late_absolute_loss_when_replacement_reuses_the_order() {
+        let (root, store) = store();
+        let dir = store.dir(ID).join("journal");
+        let (j, w) = channel(&dir);
+        write(&j, &w, call());
+        j.reserve();
+        let note = cut_note(&j, &dir, &root);
+        drop(w);
+        let token = listed(&store, ID);
+        let old = fs::read_to_string(dir.join(INCARNATION)).unwrap();
+        remove_session(&store, ID, token, &mut |_| ()).unwrap();
+        let archive = store.root.join(REMOVED_SESSIONS).join(ID);
+        let before = contents(&archive);
+        let (next, writer) = channel(&dir);
+        write(&next, &writer, call());
+        write(&next, &writer, call());
+        drop(writer);
+        note.write();
+        let primary = note_at(&store.dir(ID));
+        let bytes = fs::read(&primary).unwrap();
+        let fallback_dir = root.join("journal-loss").join(ID);
+        fs::create_dir_all(&fallback_dir).unwrap();
+        let fallback = fallback_dir.join(primary.file_name().unwrap());
+        fs::write(&fallback, &bytes).unwrap();
+        let recover = || loss::discover_for_recovery(&store, &mut |_| (), |dir, create|
+            recover_discovered_writer(&store, dir, create, &mut Vec::new()));
+        thread::scope(|scope| {
+            let gate = Arc::new(std::sync::Barrier::new(2));
+            for _ in 0..2 {
+                let gate = gate.clone();
+                let store = &store;
+                scope.spawn(move || loss::discover_for_recovery(store, &mut |_| (), |dir, create| {
+                    gate.wait(); // both discoveries have found the two publications
+                    recover_discovered_writer(store, dir, create, &mut Vec::new());
+                }));
+            }
+        });
+        // Reproduce the durable state of a crash after marker sync, before either unlink.
+        fs::write(&primary, &bytes).unwrap();
+        fs::write(&fallback, &bytes).unwrap();
+        recover();
+        let rows = read_rows(&dir).unwrap();
+        assert_eq!(rows.len(), 3, "recovering the same note twice cannot duplicate its marker");
+        assert_eq!(rows[1].get("order").and_then(Value::as_u64), Some(at(1, 2)));
+        assert_eq!(rows[2].get("journal").and_then(Value::as_str), Some(old.as_str()));
+        assert_eq!(rows[2].get("count").and_then(Value::as_u64), Some(1));
+        assert_eq!(loss::file_range(&rows[2]), None);
+        assert!(!primary.exists() && !fallback.exists());
+        assert!(contents(&archive) == before, "the archived files changed");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn only_a_readable_absolute_note_for_the_confirmed_journal_blocks_the_move() {
+        let (root, store) = store();
+        let dir = store.dir(ID).join("journal");
+        let (j, w) = channel(&dir);
+        write(&j, &w, call());
+        j.reserve();
+        let foreign = cut_note(&j, &dir, &root);
+        drop(w);
+        remove_session(&store, ID, listed(&store, ID), &mut |_| ()).unwrap();
+        seed(&store, ID);
+        let (j, _) = channel(&dir);
+        j.reserve();
+        let local = cut_note(&j, &dir, &root);
+        let plate = store.dir(ID);
+        let publications = Arc::new(Mutex::new(BTreeMap::new()));
+        let captured = publications.clone();
+        with_probe(move |point| {
+            if point == "remove recovered" {
+                foreign.write();
+                local.write();
+                fs::write(plate.join("loss-unreadable.json"), b"{")?;
+                for e in fs::read_dir(&plate)? {
+                    let path = e?.path();
+                    if path.extension().is_some_and(|ext| ext == "json") {
+                        captured.lock().unwrap().insert(path.clone(), fs::read(path)?);
+                    }
+                }
+            }
+            Ok(())
+        }, || remove_session(&store, ID, listed(&store, ID), &mut |_| ())).unwrap();
+        let published = publications.lock().unwrap();
+        assert_eq!(published.len(), 3);
+        for (path, bytes) in published.iter() {
+            assert!(fs::read(path).unwrap() == *bytes, "the final check can inspect notes but cannot consume them");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn remove_refusals_preserve_files_and_store_scans_ignore_the_archive() {
+        let (root, store) = store();
+        let dir = seed(&store, ID);
+        let token = listed(&store, ID);
+        let plate = store.dir(ID);
+        let check = |folder, token, expected| {
+            let before = contents(&root);
+            assert_eq!(remove_session(&store, folder, token, &mut |_| ()), Err(expected));
+            assert!(contents(&root) == before, "a refusal changed the fixture");
+        };
+        for folder in ["../working-1-2-3", "working-01-2-3", "removed-sessions", "working-1-2-3/journal"] {
+            check(folder, token, Refusal::Ineligible);
+        }
+        check(ID, token ^ 1, Refusal::Changed);
+        for file in [plate.join(LIFETIME), dir.join(LOCK)] {
+            fs::remove_file(&file).unwrap();
+            check(ID, token, Refusal::Legacy(plate.clone()));
+            fs::create_dir(&file).unwrap();
+            check(ID, token, Refusal::CannotLock);
+            fs::remove_dir(&file).unwrap();
+            File::create_new(&file).unwrap();
+            let busy = File::open(&file).unwrap();
+            busy.try_lock_shared().unwrap();
+            check(ID, token, Refusal::Open);
+        }
+        fs::write(plate.join(UNLOCKED), []).unwrap();
+        check(ID, token, Refusal::Unlocked);
+        fs::remove_file(plate.join(UNLOCKED)).unwrap();
+        let archive = store.root.join(REMOVED_SESSIONS);
+        fs::write(&archive, b"keep").unwrap();
+        check(ID, token, Refusal::CannotMove);
+        fs::remove_file(&archive).unwrap();
+        fs::write(plate.join("plate"), b"unreadable as a plate").unwrap();
+        let (j, _) = channel(&dir);
+        j.reserve();
+        cut_note(&j, &dir, &root).write();
+        check(ID, token, Refusal::Ineligible); // even readable notes are untouched at step zero
+        fs::remove_file(plate.join("plate")).unwrap();
+        remove_session(&store, ID, token, &mut |_| ()).unwrap();
+        // A scan that enters the reserved folder would find both a plate record and a note.
+        let saved = store.create("fixture", None, String::new(), fab_ai::plates::Origin::Plate).unwrap();
+        fs::rename(store.dir(&saved.id).join("plate"), archive.join("plate")).unwrap();
+        fs::write(archive.join("loss-reserved.json"), []).unwrap();
+        assert!(store.all().is_empty());
+        assert!(reader::sessions::list(&store.root, "", &|| true).unwrap().is_empty());
+        loss::discover(&store, Some(&root), |_| panic!("discovery woke for the archive"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_freeze_excludes_the_row_or_displaces_the_unlocked_waiter() {
+        for writer_first in [true, false] {
+            let (root, store) = store();
+            let dir = seed(&store, ID);
+            let before = contents(&dir);
+            let token = listed(&store, ID);
+            let (j, w) = channel(&dir);
+            j.send(call());
+            let item = w.rx.recv().unwrap();
+            let failed_lock = || Err(io::Error::from(io::ErrorKind::Unsupported));
+            if writer_first {
+                let observer = store.clone();
+                let tries = Arc::new(AtomicU64::new(0));
+                let failures = tries.clone();
+                with_probe(move |point| {
+                    if point == "shared try" {
+                        failures.fetch_add(1, Ordering::Relaxed);
+                        return failed_lock()
+                    }
+                    if point == "acquired row lock" {
+                        assert_eq!(remove_session(&observer, ID, token, &mut |_| ()), Err(Refusal::Open),
+                            "the freeze must refuse even when the writer lacks a lifetime lock");
+                    }
+                    Ok(())
+                }, || assert!(w.try_write(&item, |_| ())));
+                assert_eq!(tries.load(Ordering::Relaxed), 2);
+                assert_eq!(read_rows(&dir).unwrap().len(), 2);
+                drop(w);
+            } else {
+                let (start, ready) = mpsc::channel();
+                let waiting = j.progress.clone();
+                let worker = thread::spawn(move || {
+                    ready.recv().unwrap();
+                    let mut tries = 0;
+                    with_probe(move |point| {
+                        if point == "shared try" { tries += 1; return failed_lock() }
+                        if point == "row try" { assert_eq!(tries, 2); }
+                        Ok(())
+                    }, || w.try_write(&item, |_| ()))
+                });
+                with_probe(move |point| {
+                    if point == "remove checked" {
+                        start.send(()).unwrap();
+                        while waiting.lock_waits.load(Ordering::Acquire) == 0 { thread::yield_now(); }
+                    }
+                    Ok(())
+                }, || remove_session(&store, ID, token, &mut |_| ())).unwrap();
+                assert!(!worker.join().unwrap(), "a waiter on the moved row lock must fail identity validation");
+                assert_eq!(j.progress.pending(), 1);
+                assert!(matches!(j.progress.health(), Health::Failing(_)));
+                assert!(contents(&store.root.join(REMOVED_SESSIONS).join(ID)) == before, "the archive bytes changed");
+            }
+            assert!(store.dir(ID).join(UNLOCKED).is_file());
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn remove_windows_open_child_refuses_rename_after_releasing_the_row_lock() {
+        let (root, store) = store();
+        let dir = seed(&store, ID);
+        let before = contents(&dir);
+        let token = listed(&store, ID);
+        let open = File::open(dir.join(LOG)).unwrap();
+        assert_eq!(remove_session(&store, ID, token, &mut |_| ()), Err(Refusal::Open));
+        assert!(contents(&dir) == before, "the refused rename changed the journal");
+        drop(open);
+        assert_eq!(remove_session(&store, ID, token, &mut |_| ()), Ok(Removed::Moved));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn remove_refuses_linked_source_and_archive_directories() {
+        let (root, store) = store();
+        let dir = seed(&store, ID);
+        let token = listed(&store, ID);
+        let outside = root.join("outside-store");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("keep"), b"fixture").unwrap();
+        let before = contents(&outside);
+        let link = |name: &Path| {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&outside, name).unwrap();
+            #[cfg(windows)]
+            assert!(std::process::Command::new("cmd").args(["/C", "mklink", "/J"])
+                .arg(name).arg(&outside).output().unwrap().status.success());
+        };
+        let unlink = |name: &Path| {
+            #[cfg(unix)]
+            fs::remove_file(name).unwrap();
+            #[cfg(windows)]
+            fs::remove_dir(name).unwrap();
+        };
+        let archive = store.root.join(REMOVED_SESSIONS);
+        link(&archive);
+        let original = contents(&dir);
+        assert_eq!(remove_session(&store, ID, token, &mut |_| ()), Err(Refusal::CannotMove));
+        assert!(contents(&dir) == original, "the linked archive changed the source");
+        unlink(&archive);
+        let saved = store.dir(ID).join("original");
+        fs::rename(&dir, &saved).unwrap();
+        link(&dir);
+        assert_eq!(remove_session(&store, ID, token, &mut |_| ()), Err(Refusal::Ineligible));
+        assert!(contents(&outside) == before, "the linked target changed");
+        unlink(&dir);
+        assert!(contents(&saved) == original, "the source bytes changed");
+        fs::rename(&saved, &dir).unwrap();
+        // Recovery opens the sidecars too. A readable note must not turn a link
+        // into a write outside the store before the exclusive checks begin.
+        let (j, _) = channel(&dir);
+        j.reserve();
+        cut_note(&j, &dir, &root).write();
+        let note = note_at(&store.dir(ID));
+        let bytes = fs::read(&note).unwrap();
+        let row_lock = dir.join(LOCK);
+        fs::remove_file(&row_lock).unwrap();
+        link(&row_lock);
+        assert_eq!(remove_session(&store, ID, token, &mut |_| ()), Err(Refusal::CannotLock));
+        assert!(contents(&outside) == before, "the linked target changed");
+        assert!(fs::read(&note).unwrap() == bytes, "refusing the linked sidecar must preserve the note");
+        unlink(&row_lock);
+        fs::remove_dir_all(root).unwrap();
+    }
+}

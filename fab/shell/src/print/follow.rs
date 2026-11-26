@@ -346,13 +346,13 @@ pub fn view_text(p: &PrintState, pv: &PrintPreview) -> String {
 /// time Fab's slice planned for it, from the reports Fab already has. `now`: as
 /// `CommittedJob::sent_at`. `state` still holds the previous report; only the copy of the job this
 /// report is about gives the times.
-pub fn layer_line(state: &PrintState, new: &fab_printer_link::Snapshot, now: f64) -> Option<String> {
+pub fn layer_line(state: &PrintState, printer: &PrinterChoice, new: &fab_printer_link::Snapshot, now: f64) -> Option<String> {
     let s = &new.state;
     let layer = s.layer.filter(|l| *l > 0 && s.busy())?;
-    if state.printer_of(&state.links.picked).is_some_and(|old| old.state.layer == Some(layer)) {
+    if state.printer_of(printer).is_some_and(|old| old.state.layer == Some(layer)) {
         return None;
     }
-    let copy = job_of_report(&state.follow, &state.links.picked, new).map(|i| &state.follow.jobs[i]);
+    let copy = job_of_report(&state.follow, printer, new).map(|i| &state.follow.jobs[i]);
     let total = s.total_layers.map_or("?".to_string(), |t| t.to_string());
     let elapsed = copy.filter(|j| !j.state.ended()).map_or("no Start print here".to_string(), |j| format!("{:.1} s since Start print", now - j.sent_at));
     let planned = copy.and_then(|j| j.preview.as_ref()).map_or("no slice".to_string(), |pv| format!("planned start {:.1} s", timeline::layer_span(pv, (layer - 1).min(pv.max_layer())).0));
@@ -364,8 +364,7 @@ pub fn layer_line(state: &PrintState, new: &fab_printer_link::Snapshot, now: f64
 /// How the jobs on the printer ended, from this report: the link's tracker for what it sent in
 /// this run of the app (a tracker from before the send says nothing about it), the printer's
 /// state for what a restart found.
-fn end_jobs(state: &mut PrintState, p: &fab_printer_link::Snapshot, matched: Option<usize>, now: f64) -> Option<usize> {
-    let printer = &state.links.picked;
+fn end_jobs(state: &mut PrintState, printer: &PrinterChoice, p: &fab_printer_link::Snapshot, matched: Option<usize>, now: f64) -> Option<usize> {
     let tracker = p.job.as_ref().filter(|t| p.job_sends != 0 && !t.stage.active());
     let mut terminal_job = None;
     if let Some(tracked) = tracker {
@@ -475,6 +474,15 @@ pub fn unlink_printer(state: &mut PrintState, stopped: Option<&str>, now: f64) {
     }
 }
 
+/// Match this report and record job endings. Return the matching and terminal history rows.
+pub fn reconcile_jobs(state: &mut PrintState, printer: &PrinterChoice, report: &fab_printer_link::Snapshot, now: f64) -> (Option<usize>, Option<usize>) {
+    let matched = if report.state.busy() || matches!(report.state.gcode_state.as_deref(), Some("FINISH" | "FAILED")) {
+        job_of_report(&state.follow, printer, report)
+    } else { None };
+    let terminal = end_jobs(state, printer, report, matched, now);
+    (matched, terminal)
+}
+
 /// A new printer snapshot: rebuild the job and re-anchor the playhead. Returns true while
 /// the followed nozzle keeps moving (the caller asks for frames).
 pub fn printer_changed(state: &mut PrintState, now: f64) -> bool {
@@ -495,9 +503,11 @@ pub fn printer_changed(state: &mut PrintState, now: f64) -> bool {
         state.follow.closed = false;
     }
     // How Fab's job went, frozen for its card and its view.
-    let matched = printer.as_ref().filter(|p| p.state.busy() || matches!(p.state.gcode_state.as_deref(), Some("FINISH" | "FAILED")))
-        .and_then(|p| job_of_report(&state.follow, &state.links.picked, p));
-    let terminal = printer.as_ref().and_then(|p| end_jobs(state, p, matched, now)).map(|i| &state.follow.jobs[i].meta.id);
+    let (matched, terminal) = printer.as_ref().map(|p| {
+        let shown = state.links.picked.clone();
+        reconcile_jobs(state, &shown, p, now)
+    }).unwrap_or_default();
+    let terminal = terminal.map(|i| &state.follow.jobs[i].meta.id);
     if state.follow.terminal_job.as_ref() != terminal {
         state.follow.terminal_job = terminal.cloned();
     }
@@ -750,20 +760,20 @@ pub(crate) mod tests {
         let next = |r: &mut Reports, json: &str| Snapshot { state: Arc::new(r.apply(json.as_bytes()).unwrap().unwrap()), ..Default::default() };
         // Nothing printed yet, no line.
         let snapshot = next(&mut r, r#"{"print":{"msg":1,"stg_cur":2}}"#);
-        assert_eq!(layer_line(&s, &snapshot, 110.0), None);
+        assert_eq!(layer_line(&s, &s.links.picked, &snapshot, 110.0), None);
         // Layer 3, the printer's numbering: index 2 of the slice, planned at 30 s.
         let snapshot = next(&mut r, r#"{"print":{"msg":1,"gcode_state":"RUNNING","layer_num":3,"mc_percent":60,"mc_remaining_time":12}}"#);
-        assert_eq!(layer_line(&s, &snapshot, 142.5).as_deref(), Some("layer 3 / 4: 42.5 s since Start print, planned start 30.0 s, printer 60 %, 12 min left"));
+        assert_eq!(layer_line(&s, &s.links.picked, &snapshot, 142.5).as_deref(), Some("layer 3 / 4: 42.5 s since Start print, planned start 30.0 s, printer 60 %, 12 min left"));
         // The same layer again says nothing.
         report(&mut s, &mut r, r#"{"print":{"msg":1}}"#, 142.5);
         let snapshot = next(&mut r, r#"{"print":{"msg":1,"mc_percent":61}}"#);
-        assert_eq!(layer_line(&s, &snapshot, 143.0), None);
+        assert_eq!(layer_line(&s, &s.links.picked, &snapshot, 143.0), None);
         // A job Fab has no copy of: the printer's numbers alone.
         s.follow.jobs.clear();
         s.printers.clear();
         s.follow.job = None;
         let snapshot = next(&mut r, r#"{"print":{"msg":1,"layer_num":4}}"#);
-        assert_eq!(layer_line(&s, &snapshot, 150.0).as_deref(), Some("layer 4 / 4: no Start print here, no slice, printer 61 %, 12 min left"));
+        assert_eq!(layer_line(&s, &s.links.picked, &snapshot, 150.0).as_deref(), Some("layer 4 / 4: no Start print here, no slice, printer 61 %, 12 min left"));
     }
 
     /// A reconnect that missed job A's end: the report of job B doesn't borrow A's times.
@@ -774,10 +784,10 @@ pub(crate) mod tests {
         let mut r = Reports::default();
         report(&mut s, &mut r, r#"{"print":{"msg":0,"gcode_state":"RUNNING","subtask_name":"a","layer_num":2,"total_layer_num":4}}"#, 110.0);
         let snapshot = Snapshot { state: Arc::new(r.apply(br#"{"print":{"msg":1,"subtask_name":"b","layer_num":3,"total_layer_num":4,"mc_percent":60,"mc_remaining_time":12}}"#).unwrap().unwrap()), ..Default::default() };
-        assert_eq!(layer_line(&s, &snapshot, 150.0).as_deref(), Some("layer 3 / 4: no Start print here, no slice, printer 60 %, 12 min left"));
+        assert_eq!(layer_line(&s, &s.links.picked, &snapshot, 150.0).as_deref(), Some("layer 3 / 4: no Start print here, no slice, printer 60 %, 12 min left"));
         // The other way round: job A's own report has its times.
         let snapshot = Snapshot { state: Arc::new(r.apply(br#"{"print":{"msg":1,"subtask_name":"a","layer_num":4}}"#).unwrap().unwrap()), ..Default::default() };
-        assert_eq!(layer_line(&s, &snapshot, 150.0).as_deref(), Some("layer 4 / 4: 50.0 s since Start print, planned start 40.0 s, printer 60 %, 12 min left"));
+        assert_eq!(layer_line(&s, &s.links.picked, &snapshot, 150.0).as_deref(), Some("layer 4 / 4: 50.0 s since Start print, planned start 40.0 s, printer 60 %, 12 min left"));
     }
 
     /// A virtual printer's reported clock is the playhead, exactly, and runs at its rate; a

@@ -6580,12 +6580,13 @@ impl AppMain for App {
         switch_watch::mark("before the app's actions");
         self.match_event(cx, event);
         switch_watch::mark("the app's actions");
-        if self.printing.poll_printer(&mut self.state.print) {
+        let polled = self.printing.poll_printer(&mut self.state.print);
+        if polled.target {
             self.state.print.bump();
             self.remap();
             self.follow_printer(cx);
-            cx.redraw_all();
         }
+        if polled.target || polled.others { cx.redraw_all(); }
         self.resume_monitor(cx);
         self.printing.sync_jobs(&mut self.state.print);
         self.frame_shown_job(cx);

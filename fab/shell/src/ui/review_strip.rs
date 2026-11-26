@@ -12,13 +12,16 @@ use fab_elec_design::By;
 use fab_elec_view::{snapshot::{ProposalAuthor, ProposalDoc, ProposalId, ProposalState, ProposalView, RunClock}, ViewAction};
 use makepad_git::diff::{diff_lines_bounded, DiffOp};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reason { Refused, Stale }
+
 struct Row {
     id: ProposalId,
     shown: u64,
     author: String,
     label: Arc<str>,
     state: String,
-    refused: bool,
+    reason: Option<Reason>,
     seconds: Option<u64>,
     checks: Option<(usize, usize, bool)>,
     check_enabled: Option<bool>,
@@ -50,16 +53,16 @@ impl Row {
             (count(Severity::Error), count(Severity::Warning), c.pending)
         });
         let seconds = if view.state == ProposalState::Checking { elapsed(&view.run) } else { None };
-        let (state, accept_tip) = match &view.state {
-            ProposalState::Unchecked => ("Text only, not checked".into(), Some("Check it first")),
+        let (state, accept_tip, reason) = match &view.state {
+            ProposalState::Unchecked => ("Text only, not checked".into(), Some("Check it first"), None),
             ProposalState::Checking => (checking_text(seconds),
-                checks.is_none().then_some(if seconds.is_some() { "Checking…" } else { "Waiting…" })),
-            ProposalState::Ready => (String::new(), None),
-            ProposalState::Refused(why) => (format!("Not usable: {why}"), Some("Not usable")),
-            ProposalState::Stale(why) => (format!("Out of date: {why}"), Some("Out of date")),
+                checks.is_none().then_some(if seconds.is_some() { "Checking…" } else { "Waiting…" }), None),
+            ProposalState::Ready => (String::new(), None, None),
+            ProposalState::Refused(why) => (format!("Not usable: {why}"), Some("Not usable"), Some(Reason::Refused)),
+            ProposalState::Stale(why) => (format!("Out of date: {why}"), Some("Out of date"), Some(Reason::Stale)),
         };
         Self { id: view.id, shown: view.shown, author, label: view.label.clone(), checks, state, seconds,
-            refused: matches!(view.state, ProposalState::Refused(_)), accept_tip,
+            reason, accept_tip,
             check_enabled: matches!(view.by, ProposalAuthor::Peer { .. }).then_some(view.state == ProposalState::Unchecked) }
     }
 
@@ -100,6 +103,15 @@ fn document_summary(docs: &[ProposalDoc], current: &dyn Fn() -> bool) -> Option<
     current().then(|| format!("+{added} −{removed} {}", document_count(docs.len())))
 }
 
+const CHECK_WIDTH: f64 = 72.0;
+const REVIEW_WIDTH: f64 = 92.0;
+const ACCEPT_WIDTH: f64 = 64.0;
+const DECLINE_WIDTH: f64 = 72.0;
+const ACTION_GAP: f64 = 6.0;
+const ACTIONS_WIDTH: f64 = CHECK_WIDTH + REVIEW_WIDTH + ACCEPT_WIDTH + DECLINE_WIDTH + 3.0 * ACTION_GAP;
+// The band's horizontal padding, the text group's minimum width and the inter-group gap.
+const WIDE_WIDTH: f64 = 12.0 + 240.0 + 8.0 + ACTIONS_WIDTH + 8.0;
+
 script_mod! {
     use mod.prelude.fab.*
     use mod.widgets.*
@@ -115,29 +127,42 @@ script_mod! {
         row_template: View{
             width: Fill height: Fit flow: Down
             band := Band{
-                chip := RoundedView{
-                    width: Fit height: Fit padding: Inset{left: 5 right: 5 top: 2 bottom: 2}
-                    draw_bg +: {color: fab.color_header border_color: fab.color_border border_size: 1.0 border_radius: fab.radius}
-                    author := FabLabel{}
+                flow: Right
+                words := View{width: Fill height: Fit flow: Flow.Right{wrap: true} align: Align{y: 0.5} spacing: 8
+                    chip := RoundedView{
+                        width: Fit height: Fit padding: Inset{left: 5 right: 5 top: 2 bottom: 2}
+                        draw_bg +: {color: fab.color_header border_color: fab.color_border border_size: 1.0 border_radius: fab.radius}
+                        author := FabLabel{}
+                    }
+                    label := FabLabel{width: Fit{max: FitBound.Rel{base: Base.Full factor: 1.0}}}
+                    spinner := LoadingSpinner{visible: false width: 14 height: 14
+                        draw_bg +: {color: fab.color_text_dim stroke_width: 2.0}
+                    }
+                    refusal := FabLabel{visible: false width: Fit{max: FitBound.Rel{base: Base.Full factor: 1.0}}
+                        max_lines: 1 text_overflow: TextOverflow.Ellipsis draw_text +: {color: fab.color_error}
+                    }
+                    state := FabLabelDim{width: Fit{max: FitBound.Rel{base: Base.Full factor: 1.0}}
+                        max_lines: 1 text_overflow: TextOverflow.Ellipsis
+                    }
+                    errors := FabLabel{draw_text +: {color: fab.color_error}}
+                    warnings := FabLabel{draw_text +: {color: fab.color_warning}}
+                    ok := FabLabel{text: "No problems" draw_text +: {color: fab.color_ok}}
+                    pending := FabLabelDim{text: "checks still running"}
+                    summary := FabLabelDim{}
                 }
-                label := FabLabel{width: Fit{max: FitBound.Rel{base: Base.Full factor: 1.0}}}
-                spinner := LoadingSpinner{visible: false width: 14 height: 14
-                    draw_bg +: {color: fab.color_text_dim stroke_width: 2.0}
+                actions := View{
+                    width: #(ACTIONS_WIDTH) height: Fit flow: Flow.Right{wrap: true}
+                    align: Align{x: 1.0 y: 0.5} spacing: #(ACTION_GAP)
+                    check := FabButton{width: #(CHECK_WIDTH) text: "Check it"}
+                    review := FabButton{width: #(REVIEW_WIDTH) text: "Review"}
+                    accept_tip := FabTip{accept := FabButton{width: #(ACCEPT_WIDTH) text: "Accept"}}
+                    decline := FabButton{width: #(DECLINE_WIDTH) text: "Decline"}
                 }
-                refusal := FabLabel{visible: false width: Fit{max: FitBound.Rel{base: Base.Full factor: 1.0}}
-                    draw_text +: {color: fab.color_error}
-                }
-                state := FabLabelDim{width: Fit{max: FitBound.Rel{base: Base.Full factor: 1.0}}}
-                errors := FabLabel{draw_text +: {color: fab.color_error}}
-                warnings := FabLabel{draw_text +: {color: fab.color_warning}}
-                ok := FabLabel{text: "No problems" draw_text +: {color: fab.color_ok}}
-                pending := FabLabelDim{text: "checks still running"}
-                summary := FabLabelDim{}
-                review := FabButton{text: "Review"}
-                check := FabButton{text: "Check it"}
-                accept_tip := FabTip{accept := FabButton{text: "Accept"}}
-                decline := FabButton{text: "Decline"}
             }
+            refusal_detail := FabLabel{visible: false width: Fill height: Fit padding: Inset{left: 12 right: 8 top: 4}
+                draw_text +: {color: fab.color_error}
+            }
+            stale_detail := FabLabelDim{visible: false width: Fill height: Fit padding: Inset{left: 12 right: 8 top: 4}}
             content := View{width: Fill height: Fit flow: Down}
             SolidView{width: Fill height: 1 draw_bg +: {color: fab.color_border}}
         }
@@ -145,7 +170,7 @@ script_mod! {
             width: Fill height: Fit flow: Down
             padding: Inset{left: 12 right: 8 top: 4 bottom: 4}
             label := FabLabel{}
-            diff := View{visible: false width: Fill height: Fit editor := mod.widgets.FabJournalDiffEditor{}}
+            diff := View{visible: false width: Fill height: Fit editor := mod.widgets.FabJournalDiffEditor{height: Fit{max: FitBound.Abs(172)}}}
         }
         notice := Band{
             visible: false
@@ -255,10 +280,11 @@ struct ShownRow {
 }
 
 impl ShownRow {
-    fn new(cx: &mut Cx, template: &ScriptObjectRef, proposal: &Arc<ProposalView>) -> Self {
+    fn new(cx: &mut Cx, template: &ScriptObjectRef, proposal: &Arc<ProposalView>, compact: bool) -> Self {
         let mut row = Self { bound: Arc::downgrade(proposal), model: Row::of(proposal), widget: instance(cx, template),
             docs: proposal.docs.clone(), summary: String::new(), count: Job(None),
             expanded: false, editors: HashMap::new(), pressed: HashMap::new() };
+        if compact { row.set_compact(cx, true); }
         row.count_lines(cx);
         row.header(cx);
         row
@@ -271,50 +297,71 @@ impl ShownRow {
     }
 
     fn header(&self, cx: &mut Cx) {
-        let band = self.widget.widget(cx, ids!(band));
-        band.label(cx, ids!(chip.author)).set_text(cx, &self.model.author);
-        band.label(cx, ids!(label)).set_text(cx, &self.model.label);
-        let state = if self.model.refused { ids!(refusal) } else { ids!(state) };
-        band.label(cx, state).set_text(cx, &self.model.state);
-        band.widget(cx, ids!(state)).set_visible(cx, !self.model.refused && !self.model.state.is_empty());
-        band.widget(cx, ids!(refusal)).set_visible(cx, self.model.refused);
-        band.widget(cx, ids!(spinner)).set_visible(cx, self.model.seconds.is_some());
-        band.button(cx, ids!(decline)).set_text(cx, if self.model.refused { "Dismiss" } else { "Decline" });
+        let words = self.widget.widget(cx, ids!(band.words));
+        let actions = self.widget.widget(cx, ids!(band.actions));
+        let refused = self.model.reason == Some(Reason::Refused);
+        words.label(cx, ids!(chip.author)).set_text(cx, &self.model.author);
+        words.label(cx, ids!(label)).set_text(cx, &self.model.label);
+        let state = if refused { ids!(refusal) } else { ids!(state) };
+        words.label(cx, state).set_text(cx, &self.model.state);
+        words.widget(cx, ids!(state)).set_visible(cx, !refused && !self.model.state.is_empty());
+        words.widget(cx, ids!(refusal)).set_visible(cx, refused);
+        words.widget(cx, ids!(spinner)).set_visible(cx, self.model.seconds.is_some());
+        actions.button(cx, ids!(decline)).set_text(cx, if refused { "Dismiss" } else { "Decline" });
         let (errors, warnings, pending) = self.model.checks.unwrap_or_default();
         let has_problems = errors > 0 || warnings > 0;
         for (id, count, word) in [(ids!(errors), errors, "error"), (ids!(warnings), warnings, "warning")] {
-            let field = band.label(cx, id);
+            let field = words.label(cx, id);
             if has_problems {
                 field.set_text(cx, &format!("{count} {word}{}", if count == 1 { "" } else { "s" }));
             }
             field.set_visible(cx, has_problems);
         }
-        band.widget(cx, ids!(ok)).set_visible(cx, self.model.checks.is_some() && !has_problems);
-        band.widget(cx, ids!(pending)).set_visible(cx, pending);
-        band.label(cx, ids!(summary)).set_text(cx, &self.summary);
-        let check = band.button(cx, ids!(check));
+        words.widget(cx, ids!(ok)).set_visible(cx, self.model.checks.is_some() && !has_problems);
+        words.widget(cx, ids!(pending)).set_visible(cx, pending);
+        words.label(cx, ids!(summary)).set_text(cx, &self.summary);
+        let check = actions.button(cx, ids!(check));
         check.set_visible(cx, self.model.check_enabled.is_some());
         check.set_enabled(cx, self.model.check_enabled == Some(true));
-        band.button(cx, ids!(accept_tip.accept)).set_enabled(cx, self.model.accept_tip.is_none());
-        band.tip(cx, ids!(accept_tip)).set_text(self.model.accept_tip.unwrap_or(""));
+        actions.button(cx, ids!(accept_tip.accept)).set_enabled(cx, self.model.accept_tip.is_none());
+        actions.tip(cx, ids!(accept_tip)).set_text(self.model.accept_tip.unwrap_or(""));
         for (path, action) in [(ids!(accept_tip.accept).as_slice(), self.model.decide(true)),
             (ids!(decline), self.model.decide(false)), (ids!(check), self.model.check())] {
-            band.widget(cx, path).set_action_data(action);
+            actions.widget(cx, path).set_action_data(action);
+        }
+        self.show_reason(cx);
+    }
+
+    fn show_reason(&self, cx: &mut Cx) {
+        for (path, reason) in [(ids!(refusal_detail), Reason::Refused), (ids!(stale_detail), Reason::Stale)] {
+            let label = self.widget.label(cx, path);
+            let show = self.expanded && self.model.reason == Some(reason);
+            if show { label.set_text(cx, &self.model.state); }
+            label.set_visible(cx, show);
+        }
+    }
+
+    fn set_compact(&self, cx: &Cx, compact: bool) {
+        if let Some(mut band) = self.widget.view(cx, ids!(band)).borrow_mut() {
+            band.layout.flow = if compact { Flow::Down } else { Flow::right() };
+        }
+        if let Some(mut actions) = self.widget.view(cx, ids!(band.actions)).borrow_mut() {
+            actions.walk.width = if compact { Size::fill() } else { Size::Fixed(ACTIONS_WIDTH) };
         }
     }
 
     fn show_seconds(&mut self, cx: &mut Cx, seconds: u64) {
         if self.model.seconds == Some(seconds) { return; }
         if self.model.seconds.is_none() {
-            self.widget.view(cx, ids!(band.spinner)).set_visible(cx, true);
+            self.widget.view(cx, ids!(band.words.spinner)).set_visible(cx, true);
             if self.model.accept_tip.is_some() {
                 self.model.accept_tip = Some("Checking…");
-                self.widget.tip(cx, ids!(band.accept_tip)).set_text("Checking…");
+                self.widget.tip(cx, ids!(band.actions.accept_tip)).set_text("Checking…");
             }
         }
         self.model.seconds = Some(seconds);
         self.model.state = checking_text(Some(seconds));
-        self.widget.label(cx, ids!(band.state)).set_text(cx, &self.model.state);
+        self.widget.label(cx, ids!(band.words.state)).set_text(cx, &self.model.state);
     }
 
     fn documents(&mut self, cx: &mut Cx, template: &ScriptObjectRef) {
@@ -329,7 +376,7 @@ impl ShownRow {
             }
         }
         section_rows(cx, &self.widget, children);
-        self.widget.button(cx, ids!(band.review)).set_text(cx, if self.expanded { "Hide review" } else { "Review" });
+        self.widget.button(cx, ids!(band.actions.review)).set_text(cx, if self.expanded { "Hide review" } else { "Review" });
     }
 
     fn update(&mut self, cx: &mut Cx, doc_template: &ScriptObjectRef, view: &Arc<ProposalView>) {
@@ -347,7 +394,7 @@ impl ShownRow {
     fn poll(&mut self, cx: &mut Cx) -> bool {
         if let Some(Ok(Some(summary))) = self.count.take() {
             self.summary = summary;
-            self.widget.label(cx, ids!(band.summary)).set_text(cx, &self.summary);
+            self.widget.label(cx, ids!(band.words.summary)).set_text(cx, &self.summary);
         }
         let mut pending = self.count.0.is_some();
         for editor in self.editors.values_mut() {
@@ -369,6 +416,7 @@ pub struct ReviewStrip {
     #[rust] frame: NextFrame,
     #[rust] notice: Option<Arc<str>>,
     #[rust] busy: bool,
+    #[rust] compact: bool,
 }
 
 impl ReviewStrip {
@@ -391,6 +439,13 @@ impl ReviewStrip {
         }
     }
 
+    fn arrange(&mut self, cx: &Cx, width: f64) {
+        let compact = width < WIDE_WIDTH;
+        if self.compact == compact { return; }
+        self.compact = compact;
+        for row in self.rows.values() { row.set_compact(cx, compact); }
+    }
+
     pub(super) fn sync(&mut self, cx: &mut Cx, proposals: &[Arc<ProposalView>], notice: Option<Arc<str>>) {
         if !same_arc(self.notice.as_ref(), notice.as_ref()) {
             self.view.view(cx, ids!(notice)).set_visible(cx, notice.is_some());
@@ -402,7 +457,7 @@ impl ReviewStrip {
         let mut old = std::mem::take(&mut self.rows);
         let mut children = Vec::with_capacity(proposals.len());
         for proposal in proposals {
-            let mut row = old.remove(&proposal.slot).unwrap_or_else(|| ShownRow::new(cx, &self.row_template, proposal));
+            let mut row = old.remove(&proposal.slot).unwrap_or_else(|| ShownRow::new(cx, &self.row_template, proposal, self.compact));
             row.update(cx, &self.doc_template, proposal);
             self.busy |= row.count.0.is_some() || row.expanded;
             children.push((LiveId::from_str(&proposal.slot), row.widget.clone()));
@@ -447,14 +502,15 @@ impl Widget for ReviewStrip {
         }
         let uid = self.widget_uid();
         for row in self.rows.values_mut() {
-            let band = row.widget.widget(cx, ids!(band));
-            if band.button(cx, ids!(review)).clicked(actions) {
+            let controls = row.widget.widget(cx, ids!(band.actions));
+            if controls.button(cx, ids!(review)).clicked(actions) {
                 row.expanded = !row.expanded;
                 row.documents(cx, &self.doc_template);
+                row.show_reason(cx);
                 self.busy |= row.expanded;
             }
             for path in [ids!(accept_tip.accept).as_slice(), ids!(decline), ids!(check)] {
-                let button = band.widget(cx, path).widget_uid();
+                let button = controls.widget(cx, path).widget_uid();
                 for event in actions.filter_widget_actions(button) {
                     let Some(Some(command)) = event.data.as_deref().and_then(|d| d.downcast_ref::<Option<ViewAction>>()) else { continue };
                     match event.cast::<ButtonAction>() {
@@ -472,6 +528,8 @@ impl Widget for ReviewStrip {
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        let width = cx.peek_walk_turtle(walk).size.x;
+        self.arrange(cx, width);
         self.request_frame(cx);
         self.view.draw_walk(cx, scope, walk)
     }
@@ -541,14 +599,27 @@ mod tests {
         });
         strip.sync(&mut cx, std::slice::from_ref(&proposal), None);
         let slot = proposal.slot.clone();
+        let band = strip.rows[&slot].widget.view(&cx, ids!(band));
+        let actions = strip.rows[&slot].widget.view(&cx, ids!(band.actions));
+        assert!(actions.borrow().unwrap().children.iter().map(|(id, _)| *id)
+            .eq([id!(check), id!(review), id!(accept_tip), id!(decline)]),
+            "Check it occupies the optional leftmost place before Review, Accept and Decline");
+        strip.arrange(&cx, WIDE_WIDTH - 1.0);
+        assert!(band.borrow().unwrap().layout.flow == Flow::Down && actions.borrow().unwrap().walk.width == Size::fill()
+            && actions.borrow().unwrap().layout.flow == Flow::right_wrap(),
+            "below the text and action budget the controls wrap beneath the text");
+        strip.arrange(&cx, WIDE_WIDTH);
+        assert!(band.borrow().unwrap().layout.flow == Flow::right() && actions.borrow().unwrap().walk.width == Size::Fixed(ACTIONS_WIDTH)
+            && actions.borrow().unwrap().layout.align.x == 1.0 && !strip.rows[&slot].widget.button(&cx, ids!(band.actions.check)).visible(),
+            "a wide local row reserves the whole right-aligned column even with Check it hidden");
         let row = &strip.rows[&slot];
-        assert!(row.model.state == "Waiting…" && !row.widget.view(&cx, ids!(band.spinner)).visible()
+        assert!(row.model.state == "Waiting…" && !row.widget.view(&cx, ids!(band.words.spinner)).visible()
             && strip.frame == NextFrame::default(), "queued verification shows Waiting without animation");
         proposal.run.start();
         strip.handle_event(&mut cx, &Event::Signal, &mut Scope::empty());
         let row = &strip.rows[&slot];
         assert!(row.model.state.starts_with("Checking… ") && row.model.state.ends_with(" s")
-            && row.model.accept_tip == Some("Checking…") && row.widget.view(&cx, ids!(band.spinner)).visible()
+            && row.model.accept_tip == Some("Checking…") && row.widget.view(&cx, ids!(band.words.spinner)).visible()
             && strip.frame != NextFrame::default(),
             "a worker start wakes the row, shows elapsed seconds and requests spinner frames");
         let ready = Arc::make_mut(&mut proposal);
@@ -556,16 +627,16 @@ mod tests {
         ready.checks = checks;
         strip.sync(&mut cx, std::slice::from_ref(&proposal), None);
         let row = &strip.rows[&slot];
-        assert!(strip.frame == NextFrame::default() && !row.widget.view(&cx, ids!(band.spinner)).visible(),
+        assert!(strip.frame == NextFrame::default() && !row.widget.view(&cx, ids!(band.words.spinner)).visible(),
             "publishing Ready stops the frame requests and hides the spinner");
         assert!(row.editors.is_empty(), "a collapsed row owns no prepared editor or diff job");
-        let review = row.widget.widget(&cx, ids!(band.review));
+        let review = row.widget.widget(&cx, ids!(band.actions.review));
         let click = cx.capture_actions(|cx| cx.widget_action(review.widget_uid(), ButtonAction::Clicked(Default::default())));
         strip.handle_event(&mut cx, &Event::Actions(click), &mut Scope::empty());
         let row = &strip.rows[&slot];
         let doc = proposal.docs[0].name.clone();
         let editor = row.editors[&doc].widget.widget_uid();
-        let accept = row.widget.widget(&cx, ids!(band.accept_tip.accept));
+        let accept = row.widget.widget(&cx, ids!(band.actions.accept_tip.accept));
         let press = |cx: &mut Cx, button: ButtonAction| {
             let mut data = WidgetActionData::default();
             data.set_box(accept.action_data().expect("drawn Accept has a proposal binding"));
@@ -593,6 +664,27 @@ mod tests {
         let old_editor = row.editors[&changed_doc].widget.widget_uid();
         let wrapper = unchanged.widget(&cx, ids!(diff.editor));
         bind_diff_editor(&mut cx, &wrapper, session, first);
+        let Size::Fit { max: Some(FitBound::Abs(cap)), .. } = wrapper.walk(&mut cx).height else {
+            panic!("the Review editor caps its content height")
+        };
+        let pass = DrawPass::new(&mut cx);
+        let size = dvec2(WIDE_WIDTH, cap * 2.0);
+        pass.set_size(&mut cx, size);
+        let mut list = DrawList2d::new(&mut cx);
+        {
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(&mut cx, &event);
+            let mut frame = Cx2d::new(&mut draw);
+            frame.begin_pass(&pass, Some(1.0));
+            list.begin_always(&mut frame);
+            frame.begin_root_turtle(size, Layout::flow_down());
+            wrapper.draw_all(&mut frame, &mut Scope::empty());
+            let used = frame.turtle().used().y;
+            assert!(used > 0.0 && used < cap, "a short prepared diff uses its content height below the cap: {used}");
+            frame.end_pass_sized_turtle();
+            list.end(&mut frame);
+            frame.end_pass(&pass);
+        }
         drop(wrapper);
         let old = proposal.id;
         let next = Arc::make_mut(&mut proposal);
@@ -612,15 +704,33 @@ mod tests {
             .eq([&ViewAction::ProposalDecision { id: proposal.id, shown: 1, accept: true }]),
             "a fresh click on the retained row carries the replacement's id and shown revision");
         let next = Arc::make_mut(&mut proposal);
-        next.state = ProposalState::Refused("missing circuit".into());
+        let why = "missing circuit at the proposed connection\ncheck the source document for the other end of the connection";
+        next.state = ProposalState::Refused(why.into());
         next.checks = None;
         strip.sync(&mut cx, std::slice::from_ref(&proposal), None);
         let row = &strip.rows[&slot];
-        assert!(row.model.refused && row.model.state == "Not usable: missing circuit"
-            && row.widget.widget(&cx, ids!(band.refusal)).visible() && !row.widget.widget(&cx, ids!(band.state)).visible(),
+        assert!(row.model.reason == Some(Reason::Refused) && row.model.state == format!("Not usable: {why}")
+            && row.widget.widget(&cx, ids!(band.words.refusal)).visible() && !row.widget.widget(&cx, ids!(band.words.state)).visible(),
             "the refused row shows its reason in the error-coloured label");
         assert!(row.model.accept_tip == Some("Not usable") && row.model.decide(true).is_none()
             && row.model.decide(false).is_some() && strip.frame == NextFrame::default(),
             "a refusal explains disabled Accept, remains dismissible and requests no animation");
+        let header = row.widget.label(&cx, ids!(band.words.refusal));
+        let detail = row.widget.label(&cx, ids!(refusal_detail));
+        assert!(header.borrow().unwrap().max_lines == 1 && header.borrow().unwrap().text_overflow
+            == makepad_widgets_core::makepad_draw::shader::draw_text::TextOverflow::Ellipsis,
+            "even a multiline refusal is drawn in one header line with an ellipsis");
+        assert!(detail.visible() && detail.borrow().unwrap().max_lines == 0 && detail.text() == row.model.state,
+            "the expanded error label wraps the complete refusal");
+        let click = cx.capture_actions(|cx| cx.widget_action(review.widget_uid(), ButtonAction::Clicked(Default::default())));
+        strip.handle_event(&mut cx, &Event::Actions(click), &mut Scope::empty());
+        assert!(!detail.visible(), "collapsing Review hides the full reason");
+        Arc::make_mut(&mut proposal).state = ProposalState::Stale("the circuit changed".into());
+        strip.sync(&mut cx, std::slice::from_ref(&proposal), None);
+        let click = cx.capture_actions(|cx| cx.widget_action(review.widget_uid(), ButtonAction::Clicked(Default::default())));
+        strip.handle_event(&mut cx, &Event::Actions(click), &mut Scope::empty());
+        let stale = strip.rows[&slot].widget.label(&cx, ids!(stale_detail));
+        assert!(stale.visible() && stale.text() == "Out of date: the circuit changed" && !detail.visible(),
+            "expanding stale work shows its complete reason in the dim label");
     }
 }

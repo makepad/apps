@@ -66,6 +66,10 @@ impl<T> RequestJob<T> {
         Some(result)
     }
 
+    pub(super) fn word(&self) -> Option<&PrepareControl> {
+        self.control.as_ref()
+    }
+
     fn cancel_score(&mut self) {
         if let Some(control) = self.control.take() { control.cancel(); }
     }
@@ -78,6 +82,24 @@ impl<T> RequestJob<T> {
 
 impl<T> Drop for RequestJob<T> {
     fn drop(&mut self) { self.cancel_score(); }
+}
+
+/// Observed only while this reply is pending in chat.
+pub(crate) struct ReplyEvaluation {
+    word: PrepareControl,
+    since: Option<f64>,
+}
+
+impl ReplyEvaluation {
+    pub(crate) fn seconds(&mut self, now: f64) -> Option<u64> {
+        // A reply owns a fresh word and never renews it, so both counts belong to this call.
+        if !self.word.script_running() && !self.word.executing() {
+            self.since = None;
+            return None;
+        }
+        let elapsed = now - *self.since.get_or_insert(now);
+        (elapsed >= super::INIT_STATUS_DELAY).then_some(elapsed as u64)
+    }
 }
 
 /// The worker returns data. Only the frame pump can install an accepted edit.
@@ -154,6 +176,19 @@ pub struct Jobs {
     loaded: usize,
 }
 
+impl Desk {
+    pub(crate) fn reply_evaluation(&self, id: u64) -> Option<ReplyEvaluation> {
+        let word = self.jobs.word(id).or_else(|| self.vary.reply_word(id)).or_else(|| self.panel.reply_word(id))?;
+        Some(ReplyEvaluation { word: word.clone(), since: None })
+    }
+
+    pub(crate) fn cancel_reply(&mut self, id: u64, reason: &str) {
+        if self.jobs.stop_job(id) || self.vary.stop_reply(id) || self.panel.stop_reply(id) {
+            self.jobs.panel_answer(id, Err(reason.into()));
+        }
+    }
+}
+
 impl Jobs {
     pub(super) fn cancel_score_requests(&mut self) {
         for (_, job) in &mut self.pending { job.cancel_score(); }
@@ -195,19 +230,39 @@ impl Jobs {
         self.submit_tool(cx, kind, revision, Some(control.clone()), move || read(&control))
     }
 
-    pub(crate) fn cancel_tool(&mut self, id: u64, reason: &str) {
-        if let Some(index) = self.tools.iter().position(|tool| tool.id == id) {
-            let mut tool = self.tools.remove(index);
-            tool.job.cancel();
-            self.panel_answer(id, Err(reason.into()));
+    fn word(&self, id: u64) -> Option<&PrepareControl> {
+        if let Some(tool) = self.tools.iter().find(|tool| tool.id == id) { return tool.job.word(); }
+        if let Some((_, job)) = self.pending.iter().find(|(request, _)| *request == id) { return job.word(); }
+        match &self.files.iter().find(|out| out.id == id)?.state {
+            FileState::Preparing(job) => job.word(),
+            FileState::Writing(_) => None,
         }
+    }
+
+    fn stop_job(&mut self, id: u64) -> bool {
+        if let Some(i) = self.tools.iter().position(|tool| tool.id == id) {
+            self.tools.remove(i).job.cancel();
+        } else if let Some(i) = self.pending.iter().position(|(request, job)| *request == id && job.word().is_some()) {
+            self.pending.swap_remove(i).1.cancel();
+        } else if let Some(i) = self.files.iter().position(|out| out.id == id && matches!(out.state, FileState::Preparing(_))) {
+            let out = self.files.remove(i);
+            if let Some(mut job) = out.name_job { job.cancel(); }
+            if let FileState::Preparing(mut job) = out.state { job.cancel(); }
+        } else if let Some(i) = self.reads.iter().position(|(request, _)| *request == id) {
+            self.reads.swap_remove(i);
+        } else {
+            return false;
+        }
+        true
     }
 
     pub(crate) fn submit_tool(&mut self, cx: &Cx, kind: &'static str, revision: Option<u64>, control: Option<PrepareControl>,
         work: impl FnOnce() -> Result<PreparedTool, String> + Send + 'static,
     ) -> Answer {
-        if let Some(old) = self.tools.iter().find(|pending| pending.kind == kind) {
-            self.cancel_tool(old.id, "superseded");
+        if let Some(index) = self.tools.iter().position(|pending| pending.kind == kind) {
+            let mut old = self.tools.remove(index);
+            old.job.cancel();
+            self.panel_answer(old.id, Err("superseded".into()));
         }
         let job = match cx.task_pool().submit_frame_job(Class::Visible, work) {
             Ok(frame) => RequestJob { frame, control },
@@ -436,17 +491,17 @@ mod tests {
         assert!(listen.is_cancelled(), "dropping the jobs also stops the independent listen");
 
         // Replies get jobs of their own: `take` polls, and a poll would collect the listen once the pool finished it.
-        let mut replies = Jobs::default();
+        let mut replies = Desk::default();
         let other = PrepareControl::default();
-        assert!(matches!(replies.submit_tool(&cx, "check", None, Some(other.clone()), reply), Answer::Later(_)));
-        let Answer::Later(id) = replies.submit_score_read(&cx, "score_text", None, |_| Ok(PreparedTool::Reply(Json::Null))) else {
+        assert!(matches!(replies.jobs.submit_tool(&cx, "check", None, Some(other.clone()), reply), Answer::Later(_)));
+        let Answer::Later(id) = replies.jobs.submit_score_read(&cx, "score_text", None, |_| Ok(PreparedTool::Reply(Json::Null))) else {
             panic!("the transcription should start")
         };
-        let word = replies.tools.iter().find(|tool| tool.id == id).unwrap().job.control.clone().unwrap();
-        replies.cancel_tool(id, "the transcription was cancelled");
+        let word = replies.jobs.tools.iter().find(|tool| tool.id == id).unwrap().job.control.clone().unwrap();
+        replies.cancel_reply(id, "the transcription was cancelled");
         assert!(word.is_cancelled(), "the reply ID reaches the transcription's VM word");
-        assert_eq!(replies.take(id).unwrap().unwrap_err(), "the transcription was cancelled");
-        assert!(replies.take(id).is_none(), "the stopped call answers exactly once");
+        assert_eq!(replies.jobs.take(id).unwrap().unwrap_err(), "the transcription was cancelled");
+        assert!(replies.jobs.take(id).is_none(), "the stopped call answers exactly once");
         assert!(!other.is_cancelled(), "stopping one reply leaves the other reply running");
         drop(replies);
         let mut desk = Desk::default();
@@ -455,8 +510,12 @@ mod tests {
         let name = file.name_job.as_ref().expect("an unapplied source needs a name job").control.as_ref().unwrap();
         let FileState::Preparing(data) = &file.state else { panic!("the file is still preparing") };
         let render = data.control.clone().unwrap();
+        let id = file.id;
         name.cancel();
         assert!(render.is_cancelled(), "the name and WAV data run under the same request's word");
+        desk.cancel_reply(id, "render cancelled");
+        assert!(desk.jobs.files.is_empty(), "a stopped preparation can never hand off to the WAV writer");
+        assert_eq!(desk.jobs.take(id).unwrap().unwrap_err(), "render cancelled");
         super::super::tracker_desk::check_replaced_tracker_compile(&cx);
     }
 

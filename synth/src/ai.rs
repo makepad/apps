@@ -6,7 +6,7 @@
 //! (the score, where it plays, the voice the person is on) and offers the
 //! page's suggestions as chips.
 
-use crate::desk::run::Answer;
+use crate::desk::run::{Answer, ReplyEvaluation};
 use crate::desk::Desk;
 use makepad_ai_services::port::{AiServicePort, PortEvent};
 use makepad_ai_services::wire::{CardLayout, Risk, ServiceCall, ServiceManifest, ToolDef, ToolResult};
@@ -114,13 +114,20 @@ fn suggestions(markers: Vec<String>, rated: bool, busy: bool) -> Vec<Suggestion>
     chips
 }
 
+struct PendingCall {
+    reply: u64,
+    // Stop already answered the chat. Still collect the product's terminal result.
+    call_id: Option<String>,
+    evaluation: Option<ReplyEvaluation>,
+    shown: Option<u64>,
+}
+
 /// The chat's side of the app.
 #[derive(Default)]
 pub struct Ai {
     port: Option<AiServicePort>,
     linked: bool,
-    /// Calls answered when their job is done: (job, call id).
-    pending: Vec<(u64, String)>,
+    pending: Vec<PendingCall>,
     /// What the chat was last told, and the chips last offered.
     context: String,
     chips: String,
@@ -164,34 +171,62 @@ impl Ai {
         };
         match answer {
             Answer::Done(result) => self.reply(&call.call_id, result, &call.tool),
-            Answer::Later(job) => self.pending.push((job, call.call_id)),
+            Answer::Later(reply) => self.pending.push(PendingCall {
+                reply, call_id: Some(call.call_id), evaluation: desk.reply_evaluation(reply), shown: None,
+            }),
         }
+    }
+
+    fn cancel(&mut self, desk: &mut Desk, call_id: &str) {
+        if let Some(call) = self.pending.iter_mut().find(|call| call.call_id.as_deref() == Some(call_id)) {
+            desk.cancel_reply(call.reply, "the call was cancelled");
+            call.call_id = None;
+            call.evaluation = None;
+        }
+    }
+
+    fn pump_calls(&mut self, desk: &mut Desk, now: Option<f64>) {
+        let Some(port) = &self.port else { return };
+        self.pending.retain_mut(|call| {
+            if let Some(result) = desk.jobs.take(call.reply) {
+                if let Some(id) = &call.call_id {
+                    port.reply(match result {
+                        Ok(value) => ToolResult::ok(id, value.to_json(), "done"),
+                        Err(reason) => ToolResult::refused(id, reason),
+                    });
+                }
+                return false;
+            }
+            if let (Some(now), Some(eval), Some(id)) = (now, &mut call.evaluation, &call.call_id) {
+                let seconds = eval.seconds(now);
+                if seconds != call.shown {
+                    call.shown = seconds;
+                    match seconds {
+                        Some(n) => port.progress(id, &format!("Evaluating the score… {n} s"), 0),
+                        None => port.progress(id, "running", 0),
+                    }
+                }
+            }
+            true
+        });
     }
 
     /// Every app event: calls in, finished jobs answered, the chat told
     /// what is on screen.
     pub fn handle_event(&mut self, cx: &mut Cx, ui: &WidgetRef, desk: &mut Desk, event: &Event) {
         self.ensure_port(cx, ui);
-        let mut calls = Vec::new();
-        if let Some(port) = self.port.as_mut() {
-            for ev in port.handle_event(cx, event) {
-                if let PortEvent::Call(call) = ev {
-                    calls.push(call);
-                }
+        let events = self.port.as_mut().map(|port| port.handle_event(cx, event)).unwrap_or_default();
+        for event in events {
+            match event {
+                PortEvent::Call(call) => self.call(cx, ui, desk, call),
+                PortEvent::Cancel { call_id } => self.cancel(desk, &call_id),
+                _ => {}
             }
-        }
-        for call in calls {
-            self.call(cx, ui, desk, call);
         }
         if !self.pending.is_empty() {
-            desk.jobs.poll();
-            let pending = std::mem::take(&mut self.pending);
-            for (job, call_id) in pending {
-                match desk.jobs.take(job) {
-                    Some(result) => self.reply(&call_id, result, "done"),
-                    None => self.pending.push((job, call_id)),
-                }
-            }
+            // Busy desk jobs already request frames. Other events still collect completed replies.
+            let now = matches!(event, Event::NextFrame(_)).then(Cx::time_now);
+            self.pump_calls(desk, now);
         }
         // The bridge's `/ai` routes reach this one panel. The window's F10
         // overlay is never opened: a second engine on the process's registry
@@ -240,5 +275,87 @@ impl Ai {
         for ask in std::mem::take(&mut desk.panel.chat_asks) {
             panel.say(cx, ask);
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) static TEST_LOG_TAP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stopped_chat_evaluation_has_progress_and_one_terminal_answer() {
+        use makepad_widgets::makepad_script::makepad_error_log::{set_log_tap, LogLevel};
+        use makepad_score_live::{model::read_document_controlled, LoadError, PrepareControl};
+        use std::sync::{mpsc::{channel, Sender}, Mutex};
+        use std::time::Duration;
+        use crate::desk::run::PreparedTool;
+        use makepad_ai_services::wire::{EndpointId, HostedDown, ServiceDown, ServiceUp};
+        static ENTERED: Mutex<Option<Sender<Sender<()>>>> = Mutex::new(None);
+        fn tap(message: &str, _: LogLevel) {
+            if !message.contains("held_chat_score_evaluation") { return; }
+            let sender = ENTERED.lock().unwrap().take();
+            if let Some(sender) = sender {
+                let (release, held) = channel();
+                if sender.send(release).is_ok() {
+                    makepad_widgets::makepad_platform::thread::without_permit(|| held.recv().ok());
+                }
+            }
+        }
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) { set_log_tap(None); ENTERED.lock().unwrap().take(); }
+        }
+        let _owner = TEST_LOG_TAP.lock().unwrap_or_else(|e| e.into_inner());
+        let (entered, entry) = channel();
+        *ENTERED.lock().unwrap() = Some(entered);
+        set_log_tap(Some(tap));
+        let _reset = Reset;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut desk = Desk::default();
+        let word = PrepareControl::default();
+        let worker = word.clone();
+        let (done, completed) = channel();
+        // Listen uses the jobs list, outside the tool-preparation queue.
+        let request = desk.jobs.spawn(&cx, Class::Visible, Some(word.clone()), move || {
+            let source = "use mod.score.*\nmod.std.log(\"held_chat_score_evaluation\")\nlet sum = 0\nfor i in 0..2048 { sum += i }\nScore{}";
+            let result = read_document_controlled(source, &worker);
+            done.send(matches!(result, Err(LoadError::Cancelled))).unwrap();
+            result.map(|_| Json::Null).map_err(|error| error.to_string())
+        });
+        let other = PrepareControl::default();
+        let Answer::Later(independent) = desk.jobs.submit_tool(&cx, "score_text", None, Some(other.clone()),
+            || Ok(PreparedTool::Reply(Json::Null))) else { panic!("the independent tool must be admitted") };
+        let release = entry.recv_timeout(Duration::from_secs(10)).expect("the score VM reached its log call");
+        let (port, link) = AiServicePort::in_process(manifest()).unwrap();
+        let ServiceUp::Register { port_tag, .. } = link.up.try_recv().unwrap().msg else { panic!("missing port registration") };
+        let endpoint = EndpointId("synth-window".into());
+        link.down.send(HostedDown { to: None, msg: ServiceDown::Registered { port_tag, endpoint: endpoint.clone() } }).unwrap();
+        let mut ai = Ai { port: Some(port), linked: true, ..Ai::default() };
+        for (reply, call) in [(request, "turn"), (independent, "outside")] {
+            ai.pending.push(PendingCall { reply, call_id: Some(call.into()), evaluation: desk.reply_evaluation(reply), shown: None });
+        }
+        ai.pump_calls(&mut desk, Some(1.0));
+        ai.pump_calls(&mut desk, Some(1.19));
+        assert!(link.up.try_iter().all(|event| !matches!(event.msg, ServiceUp::Progress { .. })), "short evaluations stay quiet");
+        ai.pump_calls(&mut desk, Some(4.1));
+        ai.pump_calls(&mut desk, Some(4.2));
+        let notes: Vec<_> = link.up.try_iter().filter_map(|event| match event.msg {
+            ServiceUp::Progress { call_id, note, .. } => Some((call_id, note)), _ => None,
+        }).collect();
+        assert_eq!(notes, [("turn".into(), "Evaluating the score… 3 s".into())], "only a change in shown seconds goes to the port");
+        link.down.send(HostedDown { to: Some(endpoint), msg: ServiceDown::Cancel { call_id: "turn".into() } }).unwrap();
+        ai.handle_event(&mut cx, &WidgetRef::default(), &mut desk, &Event::Signal);
+        assert!(word.is_cancelled(), "Stop reaches the held call's VM word");
+        assert!(!other.is_cancelled(), "the independent reply keeps its own word");
+        release.send(()).unwrap();
+        assert!(completed.recv_timeout(Duration::from_secs(10)).unwrap(), "the held VM returns Cancelled");
+        ai.pump_calls(&mut desk, None);
+        assert!(desk.jobs.take(request).is_none(), "the product's cancellation was consumed");
+        assert!(link.up.try_iter().all(|event| !matches!(event.msg, ServiceUp::Result(_))), "Stop already answered the chat");
+        assert_eq!(ai.pending.len(), 1, "only the independent call stays pending");
+        assert_eq!(ai.pending[0].reply, independent);
     }
 }

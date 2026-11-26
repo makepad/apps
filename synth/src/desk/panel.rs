@@ -179,6 +179,26 @@ enum Generated {
 }
 
 impl ScorePanel {
+    pub(super) fn reply_word(&self, id: u64) -> Option<&makepad_score_live::PrepareControl> {
+        self.generator_job.as_ref().filter(|request| request.reply == Some(id))?.job.word()
+    }
+
+    fn stop_generation(&mut self) -> Option<u64> {
+        let mut request = self.generator_job.take()?;
+        request.job.cancel();
+        *request.state.borrow_mut() = synth::GeneratorState::Idle;
+        panel::changed();
+        request.reply
+    }
+
+    pub(super) fn stop_reply(&mut self, id: u64) -> bool {
+        if self.generator_job.as_ref().is_some_and(|request| request.reply == Some(id)) {
+            self.stop_generation();
+            return true;
+        }
+        false
+    }
+
     /// Play a control as a hand would (`score_panel_drive`).
     pub fn drive(&mut self, path: &str, values: Vec<f64>, hold: bool) {
         self.drive = Some((path.to_string(), values.into(), hold));
@@ -736,10 +756,8 @@ impl Desk {
     }
 
     pub(super) fn cancel_generation(&mut self) {
-        if let Some(mut old) = self.panel.generator_job.take() {
-            old.job.cancel();
-            *old.state.borrow_mut() = synth::GeneratorState::Idle;
-            if let Some(id) = old.reply { self.jobs.panel_answer(id, Err("superseded".into())); }
+        if let Some(id) = self.panel.stop_generation() {
+            self.jobs.panel_answer(id, Err("superseded".into()));
         }
     }
 

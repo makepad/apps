@@ -76,6 +76,7 @@ struct VariationRequest {
     action: Option<VaryAction>,
     region: Option<(f64, f64)>,
     reply: Option<u64>,
+    word: PrepareControl,
     job: Option<RequestJob<Result<(Part, PreparedAction), String>>>,
 }
 
@@ -148,6 +149,20 @@ pub struct VaryDesk {
 }
 
 impl VaryDesk {
+    pub(super) fn reply_word(&self, id: u64) -> Option<&PrepareControl> {
+        self.requests.iter().find(|request| request.reply == Some(id)).map(|request| &request.word)
+    }
+
+    pub(super) fn stop_reply(&mut self, id: u64) -> bool {
+        let Some(i) = self.requests.iter().position(|request| request.reply == Some(id)) else { return false };
+        let request = self.requests.remove(i).unwrap();
+        match request.job {
+            Some(mut job) => job.cancel(),
+            None => request.word.cancel(),
+        }
+        true
+    }
+
     pub(super) fn cancel_requests(&mut self) {
         self.requests.clear();
         self.tracks_job = None;
@@ -274,7 +289,7 @@ impl Desk {
         if voice.ai.is_none() {
             voice.busy = None;
         }
-        pending.push_back(VariationRequest { revision, node: node.into(), action, region, reply, job: None });
+        pending.push_back(VariationRequest { revision, node: node.into(), action, region, reply, word: PrepareControl::default(), job: None });
         self.frame = cx.new_next_frame();
         makepad_editor_panel::changed();
         Ok(())
@@ -298,8 +313,7 @@ impl Desk {
                         let previous = voice.original.clone();
                         let cards = voice.cards.iter().map(|c| c.1.clone()).collect();
                         let (seed, region, requested_region) = (voice.seed, voice.region, request.region);
-                        let control = makepad_score_live::PrepareControl::default();
-                        RequestJob::submit(cx, control, move |control| {
+                        RequestJob::submit(cx, request.word.clone(), move |control| {
                             prepare_action(control, &source, &shaders, &node, action, previous, cards, seed, region, requested_region)
                         }).map_err(|error| error.to_string())
                     }

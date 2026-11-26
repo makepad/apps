@@ -44,46 +44,26 @@ pub fn exercise(app: &TestApp, drafts: &Path, status_tool: &str, read_tool: &str
     // The tracker's read-only reason is its grid's description (empty while it edits).
     let banner = || app.locator(Selector::raw("role=grid name=Tracker").text_contains("does not load"));
 
-    // The draft is written after submission. Wait for that exact source so
-    // the two edits cannot collapse into one in the editor's typing debounce.
-    // The long revision must still be loading when the replacement below is
-    // submitted: after a tool read, the typing and the editor's 0.35 s pause.
-    // Four constants of about 0.65 s each on a Linux node (each under the
-    // per-constant cost limit) give that window a wide margin; the superseded
-    // load stops within about a millisecond, so the margin costs no wall time.
-    // The same loop shape as one constant that loads (distinct, so none is shared).
-    let constants: String = [("sin", '+'), ("cos", '+'), ("sin", '-'), ("cos", '-')].iter().enumerate().map(|(k, (f, op))| format!(
-        "fn s{k}() {{ var x = 0.0 for i in 0..1400 {{ for j in 0..1400 {{ x += {f}(float(i{op}j)) }} }} x }} let c{k} = s{k}() ")).collect();
-    let slow = score("Obsolete edit", &format!("{constants}fn voice() {{ gate * (c0 + c1 + c2 + c3) * 0.0001 }}"));
+    // The real init writes a shared table. Wait for its execution guard before
+    // replacing it, independently of typing debounce and worker speed.
+    let slow = score("Obsolete edit", "let t=[0.0;2] fn init(){ for i in 0..1000000000 { for j in 0..1000000000 { t[0] += float(j) } } } fn voice(){ gate*t[0] }");
     edit(app, &slow);
-    select_code(app);
-    app.wait_until(|| {
-        let submitted = std::fs::read_dir(drafts).unwrap().flatten().any(|entry|
-            std::fs::read_to_string(entry.path()).is_ok_and(|text| text == slow));
-        (!submitted).then(|| "waiting for the long revision to be submitted".into())
-    });
+    title(app, "Still initialising…");
+    let log_cursor = app.log_since(0).unwrap().last_seq;
     // Remote reads now wait for the pending revision. The visible title is
     // the applied revision and can be observed without waiting for the load.
     title(app, "First edit");
     if has_tracker {
         assert_eq!(banner().count(), 0, "the tracker must not call a pending load a failed one");
     }
-    // An invalid replacement retains the last good title. If the slow revision
-    // ever applied, its title would survive the replacement and fail this check.
-    app.type_text(score("Invalid edit", "fn voice() { missing_guard_voice }"));
-    app.wait_until(|| {
-        let status = tool(app, status_tool, "{}");
-        let problems = status.get("problems").unwrap().as_arr().unwrap();
-        (!problems.iter().any(|p| p.as_str().is_some_and(|p| p.contains("missing_guard_voice"))))
-            .then(|| format!("waiting for the replacement diagnostic, got {problems:?}"))
-    });
-    assert!(app.locator(Selector::raw("role=static_text").name("First edit")).count() > 0,
-        "the obsolete document replaced the last good title: {}", tool(app, read_tool, read_args).to_json());
-    if has_tracker {
-        banner().wait_count(1);
-    }
     edit(app, &score("Replacement edit", VOICE));
     title(app, "Replacement edit");
+    app.wait_until(|| {
+        let log = app.log_since(log_cursor).unwrap();
+        (!log.lines.iter().any(|line| line.contains("score: load of revision ") && line.contains(" cancelled")))
+            .then(|| "waiting for the obsolete initializer to return cancelled".into())
+    });
+    app.locator(Selector::raw("role=static_text").name("Still initialising…")).wait_count(0);
     assert!(tool(app, read_tool, read_args).to_json().contains("Replacement edit"));
 
     let button = |id| app.locator(Selector::id(id)).click();
@@ -109,6 +89,25 @@ pub fn exercise(app: &TestApp, drafts: &Path, status_tool: &str, read_tool: &str
         (!sounding).then(|| "the restarted loop has yet to play".into())
     });
     button("score_stop");
+    // A later invalid revision keeps the playing document and shows its own problem.
+    edit(app, &score("Invalid edit", "fn voice() { missing_guard_voice }"));
+    app.wait_until(|| {
+        let status = tool(app, status_tool, "{}");
+        let problems = status.get("problems").unwrap().as_arr().unwrap();
+        (!problems.iter().any(|p| p.as_str().is_some_and(|p| p.contains("missing_guard_voice"))))
+            .then(|| format!("waiting for the replacement diagnostic, got {problems:?}"))
+    });
+    assert!(app.locator(Selector::raw("role=static_text").name("Replacement edit")).count() > 0,
+        "the invalid document replaced the last good title: {}", tool(app, read_tool, read_args).to_json());
+    if has_tracker {
+        banner().wait_count(1);
+    }
+    edit(app, &score("Replacement edit", VOICE));
+    app.wait_until(|| {
+        let status = tool(app, status_tool, "{}");
+        (!status.get("problems").unwrap().as_arr().unwrap().is_empty())
+            .then(|| "waiting for the restored score to apply".into())
+    });
     exercise_panel(app, status_tool.split_once('.').unwrap().0, has_tracker);
     drop_midi(app, drafts, read_tool, read_args);
     documents(app, drafts, status_tool.split_once('.').unwrap().0, has_tracker);

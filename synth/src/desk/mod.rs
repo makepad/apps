@@ -46,7 +46,7 @@ use makepad_edit_values::{apply_splices, normalize_splices, Edit};
 use makepad_editor_panel::EditorPanelWidgetRefExt;
 use makepad_score_live::model::ScoreDoc;
 use makepad_score_live::{source, LiveConfig, LiveScore, Status};
-use makepad_score_live::model::{LoadResult, RevisionLoads};
+use makepad_score_live::model::{LoadResult, RevisionLoad, RevisionLoads};
 use makepad_widgets::*;
 use makepad_widgets::value_input::ValueInputWidgetRefExt;
 use tabs::{PaneTabs, TabsAction};
@@ -97,7 +97,11 @@ script_mod! {
             score_name := Label{width: Fit text: "" draw_text +: {color: stage.text_hi text_style: theme.font_bold{font_size: 10}}}
             View{width: Fit height: Fit flow: Right spacing: 5 margin: Inset{left: 2} align: Align{y: 0.5}
                 score_dot := RoundedView{visible: false width: 6 height: 6 show_bg: true draw_bg +: {color: stage.amber border_radius: 3.0}}
-                score_state := Meta{}}
+                score_status_text := View{width: 166 height: 26 flow: Down clip_x: true
+                    View{width: Fill height: 13 flow: Overlay align: Align{y: 0.5}
+                        score_state := Meta{height: 13 padding: 0 align: Align{y: 0.5}}
+                        score_init := Meta{height: 13 padding: 0 align: Align{y: 0.5} visible: false text: "Still initialising…"}}
+                    score_overruns := Meta{height: 13 padding: 0 align: Align{y: 0.5}}}}
         }
         // The transport: play/pause, stop, where it is and its tempo.
         // Seeking and loops are the tracker's.
@@ -305,6 +309,10 @@ pub struct Desk {
     applied_title: String,
     load_pool: Option<TaskPool>,
     loads: RevisionLoads<FrameJob<LoadResult>>,
+    loading: Option<RevisionLoad>,
+    initialising: bool,
+    executing_since: Option<f64>,
+    overruns: u64,
     /// While a melody variant auditions: the score with that part played
     /// instead, what the composer plays (the document stays as it is); any
     /// change to the document ends it.
@@ -406,10 +414,13 @@ pub struct Desk {
     side: Side,
 }
 
+/// How long an init runs before the status says so (a quick one never shows).
+const INIT_STATUS_DELAY: f64 = 0.2;
+
 impl Default for Desk {
     fn default() -> Self {
         Desk {
-            engine: Engine::default(), live: None, module: None, source: String::new(), revision: 0, music_open_error: None, applied_title: String::new(), load_pool: None, loads: RevisionLoads::default(), variant_live: None, variant_shaders: None, played: String::new(), retry_played: false,
+            engine: Engine::default(), live: None, module: None, source: String::new(), revision: 0, music_open_error: None, applied_title: String::new(), load_pool: None, loads: RevisionLoads::default(), loading: None, initialising: false, executing_since: None, overruns: 0, variant_live: None, variant_shaders: None, played: String::new(), retry_played: false,
             doc: None, status: Status::default(), typed: false, timer: Timer::default(), frame: NextFrame::default(), midi_stamp: 0, idle: Timer::default(),
             started: false, code_shown: 0, slot: audio::slot(), note_version: (0, 0), note_fields: Vec::new(), note_marks: Vec::new(), loops_shown: Vec::new(), folds: Folds::default(), menu: false, arrangement: transport::Arrangement::default(), arranged: 0, looping: None,
             bpm_written: None, bpm_shown: None, bpm_typed_at: f64::NEG_INFINITY, document: Document::default(), gesture: 0, panel: panel::ScorePanel::default(), vary: vary::VaryDesk::default(),
@@ -911,6 +922,7 @@ impl Desk {
         self.pump_generation(cx, ui);
         if self.jobs.pump_panel_reads() { self.frame = cx.new_next_frame(); }
         self.pump_audio(&pool);
+        self.update_audio_status(cx, ui);
         let Some(live) = &self.live else {
             if self.jobs.busy() { self.frame = cx.new_next_frame(); }
             return;
@@ -1106,6 +1118,7 @@ impl Desk {
     /// Hand the source to the composer and the slot when it changed.
     pub fn send(&mut self) {
         if self.loads.submit(self.revision, &self.source, |job| job.cancel()) {
+            self.loading = None;
             self.tracker.cancel_stale_played(self.revision);
             self.variant_live = None;
             self.variant_shaders = None;
@@ -1133,11 +1146,38 @@ impl Desk {
         }
     }
 
+    fn update_audio_status(&mut self, cx: &mut Cx, ui: &WidgetRef) {
+        // Shown once an init has run for a moment, so a quick one never flashes.
+        let executing = self.loading.as_ref().is_some_and(RevisionLoad::executing) || self.slot.initialising();
+        let now = Cx::time_now();
+        let since = if executing { *self.executing_since.get_or_insert(now) } else { self.executing_since = None; now };
+        let initialising = now - since >= INIT_STATUS_DELAY;
+        if initialising != self.initialising {
+            self.initialising = initialising;
+            ui.widget(cx, ids!(score_init)).set_visible(cx, initialising);
+            ui.widget(cx, ids!(score_state)).set_visible(cx, !initialising);
+        }
+        let overruns = makepad_widgets::makepad_platform::audio_deadline::audio_overruns();
+        if overruns != self.overruns {
+            self.overruns = overruns;
+            ui.label(cx, ids!(score_overruns)).set_text(cx, &format!("Audio overruns {overruns}"));
+        }
+    }
+
     fn start_load(&mut self) {
         let Some(pool) = &self.load_pool else { return };
-        self.loads.start(|request| match pool.submit_frame_job(Class::Visible, move || request.run()) {
-            Ok(job) => Some(job),
-            Err(error) => { log!("score load: {error}"); None }
+        self.loads.start(|request| {
+            let worker = request.clone();
+            match pool.submit_frame_job(Class::Visible, move || {
+                let result = worker.run();
+                if matches!(result, LoadResult::Cancelled) {
+                    log!("score: load of revision {} cancelled", worker.revision);
+                }
+                result
+            }) {
+                Ok(job) => { self.loading = Some(request); Some(job) }
+                Err(error) => { log!("score load: {error}"); None }
+            }
         });
     }
 
@@ -1159,6 +1199,7 @@ impl Desk {
             self.frame = cx.new_next_frame();
             return;
         }
+        self.loading = None;
         self.code_shown = 0;
         if let Some(doc) = doc {
             self.arranged = 0;

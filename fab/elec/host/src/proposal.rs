@@ -148,7 +148,7 @@ fn plan(docs: Option<&Docs>, set: &[DocSet], by: &ProposalAuthor) -> Result<(Pla
     // Only the person waives. A tool's text and a peer's text may propose a waiver, never grant one;
     // the check reads the requirements text and runs nothing, so it applies to a peer's text too.
     let not_the_person = match by { ProposalAuthor::Local(author) => author.is_tool(), ProposalAuthor::Peer { .. } => true };
-    check_requirements(&sources, &changes, not_the_person)?;
+    check_requirements(docs.sources(), &sources, &changes, not_the_person)?;
     // A set has at most one replacement per document. Its start is unchanged in the new text.
     edit.written = edit.edits.iter().map(|e| SourceRange { doc: e.doc, span: e.span.start..e.span.start + e.text.len() as u32 })
         .chain(edit.present.iter().filter(|(_, present)| *present).map(|&(doc, _)| SourceRange {
@@ -157,8 +157,9 @@ fn plan(docs: Option<&Docs>, set: &[DocSet], by: &ProposalAuthor) -> Result<(Pla
     Ok(((sources, edit), changes))
 }
 
-fn check_requirements(sources: &Sources, changes: &[ProposalDoc], tool: bool) -> Result<(), Diag> {
+fn check_requirements(before: &Sources, after: &Sources, changes: &[ProposalDoc], tool: bool) -> Result<(), Diag> {
     for change in changes {
+        let sources = if change.after.is_none() { before } else { after };
         if let Some(id) = sources.find(&change.name).filter(|_| DocKind::of_name(&change.name) == Some(DocKind::Requirements)) {
             crate::req_actions::check_text(id, &change.name, change.before.as_deref().unwrap_or(""),
                 change.after.as_deref().unwrap_or(""), tool)
@@ -266,7 +267,7 @@ impl Engine {
             let label = p.view.label.to_string();
             return self.proposal_refusal(label, Diag::error("this proposal is no longer unchecked", vec![]), ticket, rejected, outcomes);
         };
-        if let Err(diag) = check_requirements(sources, &p.view.docs, true) {
+        if let Err(diag) = check_requirements(self.docs.as_ref().expect("a proposal has documents").sources(), sources, &p.view.docs, true) {
             let label = p.view.label.to_string();
             Arc::make_mut(&mut p.view).state = ProposalState::Stale(diag.message.clone());
             p.state = HeldState::Unusable;

@@ -1263,10 +1263,11 @@ fn listed_proposal(p: &ProposalView) -> fab_ai::out::S {
     out::obj(fields)
 }
 
-/// A person's pending Add form is identified by the requirement name it is waiting to see.
+/// A person's pending Add form is identified by its requirement name or wish words.
 fn add_form<'a>(action: &str, by: By, args: &'a [(String, String)]) -> Option<&'a str> {
-    if by != By::Person || action != "elec.req.add" { return None; }
-    args.iter().find(|(k, _)| k == "name").map(|(_, v)| v.trim())
+    if by != By::Person { return None; }
+    let key = match action { "elec.req.add" => "name", "elec.req.wish" => "words", _ => return None };
+    args.iter().find(|(k, _)| k == key).map(|(_, v)| v.trim())
 }
 
 /// `fab.elec_text`: a change of a document's text, held in order with the catalog calls
@@ -3383,7 +3384,7 @@ impl ElecHost {
             }
             let Some(next) = self.held_calls.front() else { return };
             // A call queued behind the first Add must see the newly committed document.
-            if self.engine_calls.iter().any(|c| c.name == fab_elec_host::req_actions::REQ_ADD.name) { return; }
+            if self.engine_calls.iter().any(|c| matches!(c.name, "elec.req.add" | "elec.req.wish")) { return; }
             if next.bed != self.bed {
                 let held = self.held_calls.pop_front().expect("a front call");
                 if let Some(EngineCaller::BoardEdit(tag)) = held.caller { cx.action(BoardEditDone { tag, refusal: Some("the plate changed before the board edit".into()) }); }
@@ -6453,6 +6454,21 @@ bench("press", {circuit: "ledavr"}, fn(b, c) {
         idle(&mut host, &mut cx, "undo document creation");
         assert!(host.driver.snap().unwrap().docs.as_ref().unwrap().texts.iter().all(|d| d.name != name),
             "one undo removes the newly created requirements document");
+
+        let words = vec![("words".into(), "warm light".into())];
+        assert_eq!(add_form("elec.req.wish", By::Person, &words), Some("warm light"), "a refused wish returns to the form waiting for its words");
+        host.run_action(&mut cx, "elec.req.wish", words, By::Ai { turn: 0, call: 24 }, Some(24));
+        host.run_action(&mut cx, "elec.req.list", vec![], By::Ai { turn: 0, call: 25 }, Some(25));
+        idle(&mut host, &mut cx, "the first wish and the read queued after it");
+        let answers = host.take_answers();
+        assert!(answers.iter().any(|(id, ok, text)| *id == 24 && *ok && text.contains("added the wish `warm light`")),
+            "a first wish creates the document and answers with its narration");
+        assert!(answers.iter().any(|(id, ok, text)| *id == 25 && *ok && text.contains("met: false")
+            && text.contains("total: 0") && text.contains("words: \"warm light\"")), "the following list sees the wish outside the met count");
+        host.undo(&mut cx);
+        idle(&mut host, &mut cx, "undo the first wish");
+        assert!(host.driver.snap().unwrap().docs.as_ref().unwrap().texts.iter().all(|d| d.name != name),
+            "one Undo takes the first wish and its document out together");
 
         // Each AI edit's answer says what it did to the person's requirements once they are judged
         // on its commit, and an AI change of a requirement's own text says so in lines to repeat.

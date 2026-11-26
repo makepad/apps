@@ -539,6 +539,9 @@ pub struct ReqShown {
     pub report: fab_elec_req::Report,
     /// Per row of `report`, the document it is written in and its 1-based line.
     pub at: Vec<(Arc<str>, usize)>,
+    /// Source positions for the unmeasured wishes and the project's brief.
+    pub wish_at: Vec<(Arc<str>, usize)>,
+    pub brief_at: Option<(Arc<str>, usize)>,
     /// The documents' mistakes and notes in words, each led by its document and line.
     pub mistakes: Vec<String>,
 }

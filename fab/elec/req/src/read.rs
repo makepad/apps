@@ -4,7 +4,7 @@
 //! Cost: one parse of the text (a second, line by line, only when the whole text does not parse)
 //! and O(statements) after it.
 
-use crate::{Bound, CountOf, Dim, Family, Measure, ReqDoc, Requirement, Value, Waiver};
+use crate::{Bound, Brief, CountOf, Dim, Family, Measure, ReqDoc, Requirement, Value, Waiver, Wish};
 use fab_elec_core::{Diag, DocId, Sel};
 use makepad_script::syntax::{self, Field, Kind, Node};
 use makepad_script::units::UnitTable;
@@ -27,7 +27,7 @@ const MEASURES: &str = "board(\"unit\").size|layers|parts|unplaced|unrouted, che
 /// Read a requirements document. Statements that read are kept even when others do not; the
 /// errors are located in `doc`. Names repeated in this document are errors at the second.
 pub fn read(doc: DocId, text: &str) -> (ReqDoc, Vec<Diag>) {
-    let mut out = ReqDoc { doc, requirements: Vec::new(), waivers: Vec::new() };
+    let mut out = ReqDoc { doc, ..ReqDoc::default() };
     let mut errors = Vec::new();
     let units = units();
     match syntax::parse_with(text, &units) {
@@ -104,8 +104,32 @@ impl Read<'_> {
                     }
                 }
             }
+            Some((word @ ("brief" | "wish"), args)) => {
+                let [arg] = args else {
+                    self.error::<()>(n, format!("{word} takes one string"));
+                    return;
+                };
+                let Some(words) = arg.string() else {
+                    self.error::<()>(arg, format!("{word} takes one string"));
+                    return;
+                };
+                let span = self.span(n);
+                if word == "wish" {
+                    if words.trim().is_empty() {
+                        self.error::<()>(arg, "a wish is empty: write it in the person's words");
+                    } else {
+                        out.wishes.push(Wish { words: words.trim().into(), span });
+                    }
+                } else if out.brief.is_some() {
+                    self.error::<()>(n, "a requirements document holds one brief(..)");
+                } else if words.trim().is_empty() {
+                    self.error::<()>(arg, "a brief is empty: write the person's brief");
+                } else {
+                    out.brief = Some(Brief { words: words.into(), span });
+                }
+            }
             _ => {
-                self.error::<()>(n, "a requirements document holds require(name, measure, bound), waive(name, reason) and propose_waiver(name, reason) statements");
+                self.error::<()>(n, "a requirements document holds require(name, measure, bound), waive(name, reason), propose_waiver(name, reason), wish(words) and brief(words) statements");
             }
         }
     }

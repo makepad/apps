@@ -136,6 +136,7 @@ struct Loss {
     range: Option<(u64, u64)>,
     empty: bool,
     repaired: bool,
+    foreign: bool,
 }
 
 impl Positions {
@@ -147,6 +148,7 @@ impl Positions {
                 order, offset, diagnostic: row.get("at").and_then(Value::as_u64).unwrap_or(offset),
                 range: loss::file_range(row), empty: row.get("count").and_then(Value::as_u64) == Some(0),
                 repaired: torn_at(row, offset).is_some(),
+                foreign: row.get("foreign").and_then(Value::as_bool) == Some(true),
             });
         }
     }
@@ -155,9 +157,12 @@ impl Positions {
 
     pub(super) fn through(&self, upto: Option<u64>) -> Walk<'_> {
         let highest = self.records.last_key_value().map_or(0, |(&order, _)| order);
-        let end = upto.unwrap_or(highest);
-        let Some((&start, &checkpoint_at)) = self.checkpoints.range(..=end).next_back() else {
-            let order = self.records.range(..=end).next().map_or(0, |(&order, _)| order);
+        // A recovery-only life contributes evidence about older rows, but no state.
+        let end = upto.unwrap_or_else(|| self.records.iter().rev().find(|(_, (_, k))| *k != Kind::Lost)
+            .and_then(|(&n, _)| self.records.range(..=(n | LIFE_MASK)).next_back().map(|(&last, _)| last)).unwrap_or(highest));
+        let base = end & !LIFE_MASK;
+        let Some((&start, &checkpoint_at)) = self.checkpoints.range(base..=end).next_back() else {
+            let order = self.records.range(base..=end).next().map_or(base, |(&order, _)| order);
             return Walk { positions: self, start: order, end, gap: Some(Step {
                 order, kind: StepKind::Lost, action: None,
                 outcome: Outcome::Gap { reason: "no checkpoint in the requested range".into() },
@@ -171,7 +176,8 @@ impl Positions {
         for lost in &self.losses {
             if let Some((from, to)) = lost.range {
                 let first = from.max(start);
-                let last = to.min(end);
+                // Latest state includes a known unwritten tail after its last durable row.
+                let last = to.min(if upto.is_none() { end | LIFE_MASK } else { end });
                 if lost.empty || first > last { continue }
                 let mut want = first;
                 for (&order, _) in self.records.range(first..=last) {
@@ -179,7 +185,7 @@ impl Positions {
                     want += 1;
                 }
                 if want <= last { mark(want, lost.offset); }
-            } else if (start..=end).contains(&lost.order) {
+            } else if !(lost.foreign && lost.repaired) && (start..=end).contains(&lost.order) {
                 mark(lost.order, lost.diagnostic);
             }
         }
@@ -187,7 +193,7 @@ impl Positions {
             // An undecodable line has no order. Prefer the first missing order,
             // otherwise the first selected row after it. A recovered tear before
             // the checkpoint supersedes damage in its disk prefix.
-            let recovered = self.losses.iter().filter(|m| m.order < start && m.repaired).map(|m| m.offset).max();
+            let recovered = self.losses.iter().filter(|m| m.offset < checkpoint_at && m.order < start && m.repaired).map(|m| m.offset).max();
             let mut through = checkpoint_at;
             let mut expected = start;
             let mut missing = None;
@@ -197,7 +203,13 @@ impl Positions {
                 expected = order + 1;
             }
             if expected <= end.min(highest) { missing.get_or_insert(expected); }
-            if let Some(&at) = self.damage.iter().find(|&&at| recovered.is_none_or(|last| at > last)
+            // A peer doing startup repair cannot tag the tear as foreign. If this
+            // packed life subsequently wrote again and every selected slot is present,
+            // that repaired fragment cannot be a missing row of this walk.
+            let dense = base != 0 && missing.is_none() && self.records.contains_key(&end);
+            if let Some(&at) = self.damage.iter().find(|&&at| !self.losses.iter().any(|m| m.repaired && m.diagnostic == at
+                && (m.foreign || (dense && m.order & !LIFE_MASK != base && m.offset < through)))
+                && recovered.is_none_or(|last| at > last)
                 && (missing.is_some() || (at > checkpoint_at && (upto.is_none_or(|u| u > highest) || at <= through)))) {
                 let first = missing.or_else(|| self.records.range(start..=end)
                     .find(|(_, (offset, _))| *offset >= at).map(|(&order, _)| order));
@@ -222,10 +234,14 @@ struct Archive {
 
 impl Archive {
     fn read(dir: &Path, upto: Option<u64>) -> io::Result<Self> {
-        let mut positions = Positions::default();
-        let mut rows = BTreeMap::new();
         let file = open_regular(&dir.join(LOG))?.ok_or(io::ErrorKind::NotFound)?;
         let durable = live::durable_end(dir, &file)?;
+        Self::read_prefix(file, durable, upto)
+    }
+
+    fn read_prefix(file: File, durable: u64, upto: Option<u64>) -> io::Result<Self> {
+        let mut positions = Positions::default();
+        let mut rows = BTreeMap::new();
         let tail = scan(file.take(durable), reader::parse, |offset, row| {
             let Some((order, kind, row)) = row.and_then(|r| Some((r.get("order")?.as_u64()?,
                 Kind::from_name(r.get("kind")?.as_str()?), r))) else {
@@ -317,6 +333,9 @@ impl Walk<'_> {
         mut visit: impl FnMut(Step, &Value, &Files) -> io::Result<Option<Step>>,
         mut control: Option<&mut WalkProgress<'_>>) -> io::Result<Option<Step>>
     {
+        let opening = if self.positions.checkpoints.contains_key(&self.start) {
+            read(self.start)?.get("checkpoint").and_then(Value::as_u64).unwrap_or(self.start)
+        } else { self.start };
         let first = after.map_or(self.start, |n| n.saturating_add(1).max(self.start));
         if first > self.end { return Ok(self.gap.clone()) }
         let records = self.positions.records.range(first..=self.end)
@@ -328,7 +347,7 @@ impl Walk<'_> {
             if kind == Kind::Done || (only.is_some() && kind == Kind::Call) { continue }
             let row = read(order)?;
             let row = row.as_ref();
-            if row.get("checkpoint").and_then(Value::as_u64).is_some_and(|cp| cp != self.start) { continue }
+            if row.get("checkpoint").and_then(Value::as_u64).is_some_and(|cp| cp != opening && cp != self.start) { continue }
             let kind = match row.get("kind").and_then(Value::as_str) {
                 Some("checkpoint") => StepKind::Checkpoint,
                 Some("call") => StepKind::Call,
@@ -358,6 +377,38 @@ impl Walk<'_> {
         if let Some(check) = control { check(total, total)?; }
         Ok(self.gap.clone())
     }
+}
+
+pub(super) struct Snapshot {
+    pub(super) rows: usize,
+    pub(super) checkpoint: Option<Ordered>,
+}
+
+/// A fixed byte prefix sampled under the append lock. Only this writer owns
+/// the selected life. The scan and verified walk run after releasing the lock.
+pub(super) fn snapshot(dir: &Path, through: u64, end: u64, base: u64) -> io::Result<Snapshot> {
+    let Some(file) = open_regular(&dir.join(LOG))? else { return Ok(Snapshot { rows: 0, checkpoint: None }) };
+    let archive = Archive::read_prefix(file, end, Some(through))?;
+    let walk = archive.positions.through(Some(through));
+    let rows = archive.positions.records.range(walk.start..=through).count();
+    // Rollover seals the previous segment. Even an outstanding final local
+    // with no loss marker or damaged line must prevent a partial snapshot.
+    if rows as u64 != through - walk.start + 1 { return Ok(Snapshot { rows, checkpoint: None }) }
+    let mut files = Files::new();
+    let mut name = None;
+    let mut opening = None;
+    let stop = walk.visit(dir, None, None, &mut files, |n| archive.row(n), |step, row, _| {
+        if step.kind == StepKind::Checkpoint {
+            name = row.get("manifest").and_then(Value::as_str).map(str::to_owned);
+            opening = Some(row.get("checkpoint").and_then(Value::as_u64).unwrap_or(step.order));
+        }
+        Ok(None)
+    })?;
+    let checkpoint = stop.is_none().then(|| Ordered {
+        reservation: Reservation { order: base, time_ms: time_ms() }, checkpoint: opening,
+        record: Record::Checkpoint { manifest: name, files: Arc::new(files) },
+    });
+    Ok(Snapshot { rows, checkpoint })
 }
 
 pub(super) fn state(journal: &Path, upto: Option<u64>, into: &Path, progress: &mut dyn FnMut(&Step)) -> io::Result<Report> {
@@ -765,10 +816,10 @@ struct Recorded<'a> {
 }
 
 impl Archive {
-    fn calls(&self, start: u64) -> BTreeMap<u64, Recorded<'_>> {
+    fn calls(&self, start: u64, opening: u64) -> BTreeMap<u64, Recorded<'_>> {
         let mut calls = BTreeMap::<u64, Recorded<'_>>::new();
-        for (_, row) in self.rows.range(start..) {
-            if row.get("checkpoint").and_then(Value::as_u64).is_some_and(|cp| cp != start) { continue }
+        for (_, row) in self.rows.range(start..=(start | LIFE_MASK)) {
+            if row.get("checkpoint").and_then(Value::as_u64).is_some_and(|cp| cp != start && cp != opening) { continue }
             match row.get("kind").and_then(Value::as_str) {
                 Some("effect") => if let Some(id) = row.get("call").and_then(Value::as_u64) {
                     calls.entry(id).or_default().effects.push(row);
@@ -834,8 +885,8 @@ struct Calls<'a> {
 }
 
 impl<'a> Calls<'a> {
-    fn new(archive: &'a Archive, start: u64) -> Self {
-        Self { recorded: archive.calls(start), matched: BTreeSet::new(), live: None,
+    fn new(archive: &'a Archive, start: u64, opening: u64) -> Self {
+        Self { recorded: archive.calls(start, opening), matched: BTreeSet::new(), live: None,
             reload: true, model_changed: false, reopened_model: false }
     }
 
@@ -991,8 +1042,9 @@ pub(crate) fn replay_controlled(request: Request<'_>, progress: &mut dyn FnMut(&
     let walk = archive.positions.through(request.upto);
     // Check the whole selected opening, including files created by a later effect,
     // before claiming a destination or running code from the plate.
-    for (_, row) in archive.rows.range(walk.start..) {
-        if row.get("checkpoint").and_then(Value::as_u64).is_some_and(|cp| cp != walk.start) { continue }
+    let opening = archive.rows.get(&walk.start).and_then(|r| r.get("checkpoint")?.as_u64()).unwrap_or(walk.start);
+    for (_, row) in archive.rows.range(walk.start..=walk.end) {
+        if row.get("checkpoint").and_then(Value::as_u64).is_some_and(|cp| cp != walk.start && cp != opening) { continue }
         for key in ["files", "changes"] {
             for item in row.get(key).and_then(Value::as_arr).into_iter().flatten() {
                 if item.get("name").and_then(Value::as_str).and_then(|s| s.split('/').next()) == Some(REPORT_FILE) {
@@ -1003,7 +1055,7 @@ pub(crate) fn replay_controlled(request: Request<'_>, progress: &mut dyn FnMut(&
     }
     let mut copy = Copy::claim(request.into)?;
     let mut files = Files::new();
-    let mut calls = (request.mode == Mode::Calls).then(|| Calls::new(&archive, walk.start));
+    let mut calls = (request.mode == Mode::Calls).then(|| Calls::new(&archive, walk.start, opening));
     let mut manifest_name = None;
     let mut steps = Vec::new();
     let mut counts = Counts::default();

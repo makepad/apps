@@ -3,7 +3,7 @@
 //! an emissive colour blooms through the render graph's Glow while white
 //! type does not, and whole-frame motion blur smooths a fast edge. Needs a GPU and a window server:
 //!
-//! `cargo test --release -p makepad-motion-draw --features packs,scene3d --test hdr_pixels`
+//! `cargo test --release -p makepad-motion-draw --features scene3d --test hdr_pixels`
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

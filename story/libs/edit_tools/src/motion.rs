@@ -640,15 +640,14 @@ mod tests {
         assert!(report.ok(), "warnings only: {}", report.to_text());
     }
 
-    /// A KineticText draws on the kinetic text pack's kit; a VJ preset with
-    /// no effect pack installed is reported as needing it.
-    #[cfg(feature = "packs")]
+    /// With no text pack installed, a KineticText's kit is reported as
+    /// missing, and a VJ preset as needing the VJ effect pack.
     #[test]
-    fn kinetic_text_draws_on_its_kit_and_a_preset_without_its_pack_is_reported() {
-        makepad_kinetic_pack::install();
+    fn kinetic_text_and_a_vj_preset_without_their_packs_are_reported() {
         let kinetic = "use mod.motion.*; Motion{size: vec2(640, 360) duration: 2.0 layers: [KineticText{preset: \"340_clock_flip\" text: \"10:59\"}]}";
         let report = inspect_motion(kinetic, "clock.splash", None, &InspectOptions::default());
-        assert!(!report.issues.iter().any(|i| i.code.starts_with("effect.")), "{}", report.to_text());
+        let issue = report.issues.iter().find(|i| i.code == "effect.unknown").unwrap_or_else(|| panic!("{}", report.to_text()));
+        assert!(issue.message.contains("340_clock_flip") && issue.hint.as_deref().is_some_and(|hint| hint.contains("needs the kinetic text pack")), "{issue:?}");
         let vj = "use mod.motion.*; Motion{size: vec2(640, 360) duration: 2.0 layers: [Shader{effect: \"vjfx/01_fireworks\"}]}";
         let report = inspect_motion(vj, "fw.splash", None, &InspectOptions::default());
         let issue = report.issues.iter().find(|i| i.code == "effect.unknown").unwrap_or_else(|| panic!("{}", report.to_text()));

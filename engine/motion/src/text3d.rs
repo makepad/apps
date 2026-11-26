@@ -1,8 +1,9 @@
 //! `Text3D{...}` Motion layers: 3D kinetic typography in one line.
 //!
 //! A Text3D layer names a preset (`preset: @chrome_title`) and the words.
-//! The presets are Splash: the built-in module `mod.motion.modules.text3d`
-//! (`modules/text3d.splash`), each preset its look (the defaults a layer
+//! The presets are Splash: the module `mod.motion.modules.text3d`, which a
+//! host installs with its text pack ([`crate::modules::install`]; Stage's
+//! kinetic text pack), each preset its look (the defaults a layer
 //! overrides) and a `build` function that fills a motion3d `Scene3D`
 //! round motion3d's `Text3D` node (per-letter meshes): the camera, the
 //! preset's lights, environment, floor and post, and the per-unit
@@ -121,9 +122,11 @@ pub struct Look {
     pub align: String,
 }
 
-/// Every preset, in the module's order.
+/// Every preset, in the module's order; none when no host installed the
+/// `text3d` module.
 pub fn presets() -> Vec<Preset> {
-    let text = crate::modules::builtin("text3d").expect("mod.motion.modules.text3d").text;
+    let Some(module) = crate::modules::builtin("text3d") else { return Vec::new() };
+    let text = module.text;
     let mut evaluated = crate::value::evaluate(&crate::model::DocSource::file(&text), crate::MotionContext::default().signals, 0.0, &[], &crate::modules::NoModules, None).unwrap_or_else(|diags| panic!("mod.motion.modules.text3d: {diags:?}"));
     assert!(evaluated.errors.is_empty(), "mod.motion.modules.text3d: {:?}", evaluated.errors);
     let root = evaluated.root;
@@ -290,6 +293,9 @@ fn unpack(c: u32) -> Color {
 /// the font, and the framing.
 pub fn lower(spec: &Text3dSpec) -> Result<Vec<(String, InputValue)>, String> {
     let all = presets();
+    if all.is_empty() {
+        return Err(format!("no Text3D preset `@{}`: the Text3D presets come with a text pack (Stage's kinetic text pack), which this host has not installed", spec.preset.trim().trim_start_matches('@')));
+    }
     let key = spec.preset.trim().trim_start_matches('@').replace('-', "_").to_ascii_lowercase();
     let preset = all.iter().find(|p| p.name == key).ok_or_else(|| {
         format!("no Text3D preset `@{}`; presets: {}", spec.preset, all.iter().map(|p| format!("@{}", p.name)).collect::<Vec<_>>().join(" "))
@@ -435,164 +441,3 @@ pub fn lower(spec: &Text3dSpec) -> Result<Vec<(String, InputValue)>, String> {
     Ok(vec![("text3d".to_string(), InputValue::Record(c.into_iter().map(|(k, v)| (k.to_string(), v)).collect()))])
 }
 
-// The presets are checked through motion3d's reader and evaluator.
-#[cfg(all(test, feature = "scene3d"))]
-mod tests {
-    use super::*;
-    use makepad_stage_motion3d::anim::SyntheticMusic;
-    use makepad_stage_motion3d::doc::{FileResolver, LoadOptions, Scene3dDoc};
-    use makepad_stage_motion3d::eval::{EvalCache, EvalInput};
-    use makepad_stage_motion3d::script::InputValue as M3;
-
-    fn spec(preset: &str, text: &str) -> Text3dSpec {
-        Text3dSpec { text: text.into(), preset: preset.into(), size: [1920.0, 1080.0], fit: 0.8, seed: 1, ..Default::default() }
-    }
-
-    fn m3(v: &InputValue) -> M3 {
-        match v {
-            InputValue::Number(n) => M3::Number(*n),
-            InputValue::Text(t) => M3::Text(t.clone()),
-            InputValue::Color(c) => M3::Color([c[0] as f32, c[1] as f32, c[2] as f32, c[3] as f32]),
-            InputValue::Bool(b) => M3::Bool(*b),
-            InputValue::List(l) => M3::List(l.iter().map(m3).collect()),
-            InputValue::Record(r) => M3::Record(r.iter().map(|(k, v)| (k.clone(), m3(v))).collect()),
-            other => panic!("{other:?}"),
-        }
-    }
-
-    /// A layer's scene, loaded as Motion's drawing side loads it.
-    fn load(spec: &Text3dSpec) -> Scene3dDoc {
-        let inputs = lower(spec).unwrap_or_else(|e| panic!("{}: {e}", spec.preset));
-        let resolver = FileResolver { base: PathBuf::from("/"), assets: Default::default(), library: None };
-        let modules = crate::modules::resolve(SCENE, &crate::modules::NoModules).unwrap();
-        let inputs = inputs.iter().map(|(k, v)| (k.clone(), m3(v))).collect();
-        match Scene3dDoc::load_with_modules(SCENE, LoadOptions { name: "t".into(), inputs, resolver: &resolver, first_line: 1, origin_file: None, song: None }, &modules) {
-            Ok(doc) => doc,
-            Err(diags) => panic!("{}: {}", spec.preset, diags.iter().map(|d| format!("{}:{} {}", d.loc.line, d.loc.col, d.message)).collect::<Vec<_>>().join("\n")),
-        }
-    }
-
-    /// The `text3d` input's field `name`.
-    fn field(spec: &Text3dSpec, name: &str) -> InputValue {
-        let inputs = lower(spec).unwrap();
-        let InputValue::Record(fields) = &inputs[0].1 else { panic!() };
-        fields.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone()).unwrap_or_else(|| panic!("no {name}"))
-    }
-
-    /// Every instance matrix and material of the frame, bit for bit.
-    fn fingerprint(doc: &mut Scene3dDoc, t: f32) -> Vec<u32> {
-        let music = SyntheticMusic::default();
-        let mut cache = EvalCache::default();
-        let frame = doc.eval(&EvalInput { t, aspect: 16.0 / 9.0, audio: &music, edit_offset: 0.0 }, &mut cache);
-        let mut out = vec![frame.meshes.len() as u32];
-        for m in &frame.meshes {
-            out.extend(m.instances.iter().flat_map(|r| r.transform.v.into_iter().chain([r.tint.x, r.tint.y, r.tint.z, r.tint.w])).map(|f| f.to_bits()));
-            out.extend(m.material.color.iter().chain(m.material.emissive.iter()).map(|f| f.to_bits()));
-            out.push(m.material.opacity.to_bits());
-        }
-        out.extend(frame.camera.position.iter().map(|f| f.to_bits()));
-        out
-    }
-
-    #[test]
-    fn every_preset_builds_loads_and_is_deterministic() {
-        for p in presets() {
-            let name = p.name.as_str();
-            let text = if name == "slab_stack" || name == "split_slide" || name == "depth_parallax" { "BIG BOLD\nMOVES" } else if name == "led_roll" { "57.9" } else { "Motion" };
-            let spec = Text3dSpec { pulse: 0.5, exit: Some(4.0), ..spec(name, text) };
-            let mut a = load(&spec);
-            assert!(a.warnings.is_empty(), "{name}: {:?}", a.warnings.iter().map(|d| format!("{}:{} {}", d.loc.line, d.loc.col, d.message)).collect::<Vec<_>>());
-            let mut b = load(&spec);
-            // Frame n at n / fps, in any order, from separate loads.
-            let times = [0.0f32, 12.0 / 30.0, 45.0 / 30.0, 150.0 / 30.0];
-            let fa: Vec<Vec<u32>> = times.iter().map(|t| fingerprint(&mut a, *t)).collect();
-            let fb: Vec<Vec<u32>> = times.iter().rev().map(|t| fingerprint(&mut b, *t)).collect();
-            for (k, f) in fa.iter().enumerate() {
-                assert_eq!(f, &fb[times.len() - 1 - k], "{name} at {}", times[k]);
-            }
-            // Something is on screen once the entrance is done.
-            assert!(fa[2][0] > 0, "{name}: nothing drawn at 1.5 s");
-            assert_ne!(fa[0], fa[2], "{name}: nothing moves");
-        }
-    }
-
-    #[test]
-    fn fit_frames_the_block_and_errors_teach() {
-        let d = |text: &str| match field(&spec("chrome_title", text), "d") {
-            InputValue::Number(d) => d,
-            other => panic!("{other:?}"),
-        };
-        assert!(d("A MUCH LONGER TITLE") > d("HI") * 2.0);
-        assert!(lower(&spec("nope", "x")).unwrap_err().contains("@chrome_title"));
-        let err = lower(&Text3dSpec { material: Some("wood".into()), ..spec("chrome_title", "x") }).unwrap_err();
-        assert!(err.contains("@glass"), "{err}");
-        assert_eq!(field(&Text3dSpec { background: Some(None), ..spec("neon_sign", "ok") }, "has_bg"), InputValue::Bool(false));
-        assert!(presets().len() >= 12);
-    }
-
-    /// The AI reads presets from `makepad-motion text3d` and the skill:
-    /// every preset says its look, use and length, every family has some,
-    /// and the skill's tables list every one.
-    #[test]
-    fn presets_describe_themselves_and_the_skill_lists_them() {
-        let all = presets();
-        assert!(all.len() >= 40, "{}", all.len());
-        for f in Family::ALL {
-            assert!(all.iter().any(|p| p.family == f), "no {} preset", f.name());
-        }
-        let skill = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("guide/SKILL.md")).unwrap();
-        let mut names = std::collections::HashSet::new();
-        for p in &all {
-            assert!(names.insert(p.name.clone()), "{} twice", p.name);
-            assert!(!p.about.is_empty() && !p.best.is_empty() && p.length > 0.0, "{}", p.name);
-            assert!(p.describe().contains(&p.best));
-            assert!(skill.contains(&format!("`@{}`", p.name)), "SKILL.md does not list @{}", p.name);
-        }
-    }
-
-    /// The scoreboard face: the board glyphs load and the left digit lands
-    /// exactly at `duration`.
-    #[test]
-    fn led_roll_takes_board_glyphs_and_lands_on_time() {
-        let mut doc = load(&Text3dSpec { duration: Some(1.5), background: Some(None), ..spec("led_roll", "-$1,234:56%") });
-        assert!(doc.warnings.is_empty());
-        let settled = fingerprint(&mut doc, 1.5);
-        assert_eq!(settled, fingerprint(&mut doc, 3.0), "everything has landed at `duration`");
-        assert_ne!(fingerprint(&mut doc, 1.4), settled, "the left digit is still turning just before");
-    }
-
-    /// A space is a blank cell: padded board text keeps its columns.
-    #[test]
-    fn led_roll_spaces_take_a_cell() {
-        let (mut a, mut b) = (load(&spec("led_roll", "1 AB")), load(&spec("led_roll", "1AB")));
-        let (fa, fb) = (fingerprint(&mut a, 3.0), fingerprint(&mut b, 3.0));
-        assert_eq!(fa[0], fb[0], "a space draws nothing");
-        assert_ne!(fa, fb, "but moves the next columns over");
-    }
-
-    /// `words: voice(@vo) line: i`: the sung line's word times, relative to
-    /// the layer's start, become the karaoke list; the text defaults to the line.
-    #[test]
-    fn karaoke_locks_to_the_vocal() {
-        use crate::features::{AudioFeatures, FeatureWord, VoiceFeatures};
-        let word = |text: &str, start: f64, end: f64, line: u32| FeatureWord { text: text.into(), start, end, emphasis: 0.5, line, syllables: Vec::new() };
-        let voice = VoiceFeatures {
-            words: vec![word("ONE", 1.0, 1.2, 0), word("RIBBON", 3.0, 3.5, 1), word("OF", 3.5, 3.7, 1), word("SUNRISE", 3.7, 4.6, 1)],
-            lines: vec![(1.0, 1.2), (3.0, 4.6)],
-            ..VoiceFeatures::default()
-        };
-        let context = crate::MotionContext { signals: std::sync::Arc::new(AudioFeatures { voices: vec![("vo".into(), voice)], music: Vec::new() }), ..crate::MotionContext::default() };
-        let doc = crate::MotionDoc::load_with(r#"use mod.motion.*; Motion{size: vec2(1920, 1080) duration: 3.0 layers: [Text3D{preset: @karaoke_slab words: voice(@vo) line: 1 span: [3.0, 2.0]}]}"#, &[], context).unwrap();
-        let crate::LayerKind::Scene3dDoc { scene: crate::SceneSource::Template { inputs, .. }, .. } = &doc.layers[0].kind else { panic!("{:?}", doc.layers[0].kind.type_name()) };
-        let InputValue::Record(c) = &inputs[0].1 else { panic!() };
-        let get = |name: &str| c.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone()).unwrap();
-        let pair = |a: f64, b: f64| InputValue::List(vec![InputValue::Number(a), InputValue::Number(b)]);
-        let InputValue::List(times) = get("word_times") else { panic!() };
-        let near = |v: &InputValue, a: f64, b: f64| matches!(v, InputValue::List(p) if matches!((&p[0], &p[1]), (InputValue::Number(x), InputValue::Number(y)) if (x - a).abs() < 1e-9 && (y - b).abs() < 1e-9));
-        assert!(times.len() == 3 && near(&times[0], 0.0, 0.5) && near(&times[1], 0.5, 0.7) && near(&times[2], 0.7, 1.6), "{times:?} vs {:?}", pair(0.0, 0.5));
-        assert_eq!(get("text"), InputValue::Text("RIBBON OF SUNRISE".into()));
-        // Without the voice: a warning, and an even fill.
-        let doc = crate::MotionDoc::load(r#"use mod.motion.*; Motion{size: vec2(1920, 1080) duration: 3.0 layers: [Text3D{preset: @karaoke_slab text: "A B" words: voice(@vo) line: 1}]}"#).unwrap();
-        assert!(doc.warnings.iter().any(|w| w.message.contains("evenly")), "{:?}", doc.warnings);
-    }
-}

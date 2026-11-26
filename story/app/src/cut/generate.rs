@@ -328,7 +328,11 @@ fn menus() -> String {
     out.push_str("- Style kits (`Motion{style: @kit}`): ");
     out.push_str(&style::kits().iter().map(|kit| format!("@{} ({})", kit.name, kit.suits)).collect::<Vec<_>>().join("; "));
     out.push_str(&format!("\n- Text animators (`Text{{animate: @name}}`): {}", names(typography::animators().iter().map(|(name, _, _)| format!("@{name}")).collect())));
-    out.push_str(&format!("\n- Text3D presets (`Text3D{{preset: @name text: …}}`): {}", names(text3d::presets().iter().map(|preset| format!("@{}", preset.name)).collect())));
+    // The Text3D presets come with a host's text pack; without one there are none to offer.
+    let text3d_presets = text3d::presets();
+    if !text3d_presets.is_empty() {
+        out.push_str(&format!("\n- Text3D presets (`Text3D{{preset: @name text: …}}`): {}", names(text3d_presets.iter().map(|preset| format!("@{}", preset.name)).collect())));
+    }
     out.push_str(&format!("\n- Seq3D templates (`Seq3D{{template: @name text: …}}`): {}", names(seq3d::templates().iter().map(|(name, _)| format!("@{name}")).collect())));
     out.push_str(&format!("\n- 3D Fx presets (`Fx{{preset: @name}}` in a Scene3D): {}", names(kits::FX.iter().map(|name| format!("@{name}")).collect())));
     out.push_str(&format!("\n- Device mockups (`Device{{kind: @name screen: …}}`): {}; 3D fields: {}", names(kits::DEVICES.iter().map(|n| format!("@{n}")).collect()), names(kits::FIELDS.iter().map(|n| format!("@{n}")).collect())));

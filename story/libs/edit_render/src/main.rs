@@ -1381,8 +1381,6 @@ impl MatchEvent for App {
 
 impl AppMain for App {
     fn script_mod(vm: &mut ScriptVm) -> ScriptValue {
-        #[cfg(feature = "packs")]
-        makepad_kinetic_pack::install();
         makepad_widgets::script_mod(vm);
         makepad_content_packs::script_mod(vm);
         makepad_story_edit_render::script_mod(vm);

@@ -49,15 +49,15 @@ The engine Story shares with Stage and Makepad Work:
 - **Motion** (`engine/motion`): motion graphics as Splash documents drawn on the GPU (kinetic type,
   shapes and SVG draw-ons, shader backgrounds, charts, UI mockups, voice- and beat-synced animation),
   with its authoring guide for people and AI models in `engine/motion/guide/`. Beside it: 3D scenes
-  (`engine/motion3d`), drawing (`engine/motion_draw`), the document fonts (`engine/fonts`), kinetic
-  type and its kits (`engine/kinetic_type`, `engine/kinetic_kits`, `engine/resources/kits`), the
-  rendering kit (`engine/render_kit`) and the content packs (`engine/content_packs`).
+  (`engine/motion3d`), drawing (`engine/motion_draw`), the document fonts (`engine/fonts`), the
+  rendering kit (`engine/render_kit`) and the content packs (`engine/content_packs`), through which
+  a host's packs draw kinetic text kits and effects.
 - **Assets** (`engine/asset/{client,store,importer}`, `engine/model_build`, `engine/model_host`,
   `engine/audio_media`): the asset library, its store and importers, and the model build service.
-- **Stage libraries** (`stage/libs/`): the asset stream, audio waveforms, live audio, the kinetic
-  type pack, the motion pickers and Stage's UI parts. Effect packs plug into Motion through the
-  content packs; this repository carries none, so a document that names a pack's preset (a
-  `vjfx/...` effect) is reported as needing that pack.
+- **Stage libraries** (`stage/libs/`): the asset stream, audio waveforms, live audio, the motion
+  pickers and Stage's UI parts. Effect and text packs plug into Motion through the content packs;
+  this repository carries none, so a document that names a pack's preset (a `vjfx/...` effect, a
+  KineticText kit, a Text3D preset) is reported as needing that pack.
 - **Storyboards** (`story/libs/storyboard`): the 2D board where a person and the AI work out a
   video's story before the cut is made from it, written as plain Splash data.
 

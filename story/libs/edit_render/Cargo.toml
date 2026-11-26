@@ -19,7 +19,7 @@ path = "src/main.rs"
 required-features = ["store", "export", "models"]
 
 [features]
-default = ["store", "export", "models", "packs"]
+default = ["store", "export", "models"]
 # The asset store: `StoreMedia`, render jobs (`job`), publishing a render.
 store = ["dep:makepad-asset-client", "makepad-story-edit-voice/publish"]
 # Files out: MP4 joins (`mux`), JPEG dumps, thumbnails for publishing.
@@ -27,9 +27,6 @@ export = ["dep:makepad-mp4-index", "dep:jpeg-encoder"]
 # Scene3D's modelled props built by Stage's model host (a render waits for
 # them); a player of finished documents draws without it.
 models = ["dep:makepad-stage-model-host", "makepad-stage-motion3d/models", "makepad-motion/models", "makepad-motion-draw/models"]
-# The `makepad-edit-render` tool installs the kinetic text pack; the library
-# draws effects only through the pack interface.
-packs = ["dep:makepad-kinetic-pack"]
 
 [dependencies]
 relax-attr = { path = "../../../../../libs/relax/attr" }
@@ -42,7 +39,6 @@ makepad-story-cut = { path = "../cut" }
 makepad-story-edit-voice = { path = "../edit_voice", default-features = false }
 # Effects and transitions through the packs a host installed (seekable views).
 makepad-content-packs = { path = "../../../../apps/engine/content_packs" }
-makepad-kinetic-pack = { path = "../../../../apps/stage/libs/kinetic_pack", optional = true }
 # Exact clip frames: `ReadVideo{at}` is the frame at or before `at`; Stage's
 # decoder budget, shared with the VJ decks.
 makepad-stage-asset-stream = { path = "../../../../apps/stage/libs/asset_stream" }

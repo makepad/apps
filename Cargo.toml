@@ -139,19 +139,13 @@ makepad-motion        = { path = "engine/motion" }
 makepad-doc-fonts     = { path = "engine/fonts" }
 # Drawing Motion frames (installed effect packs' presets, and Scene3D behind a feature).
 makepad-motion-draw   = { path = "engine/motion_draw" }
-# Kinetic type: glyph shapes and records, a Splash animator kernel per glyph
-# and the instanced glyph draw the kits run on (Motion, the VJ, Sandbox).
-makepad-kinetic-type-live = { path = "engine/kinetic_type" }
-# The kinetic type kits by name (Motion, the VJ, Sandbox).
-makepad-kinetic-kits  = { path = "engine/kinetic_kits" }
 # 3D motion graphics at three.js level: the Scene3D layer's scene graph,
 # geometry, materials, lights, GLB animation and post.
 makepad-stage-motion3d = { path = "engine/motion3d" }
 # The content expansion interface Motion, the edit renderer and the tools draw
-# effects and kinetic text through, and the kinetic type kits' pack on it. A host
-# installs any other effect pack it carries (Stage installs its VJ effects).
+# effects and kinetic text through. A host installs the packs it carries (Stage
+# installs its VJ effects and its kinetic text).
 makepad-content-packs = { path = "engine/content_packs" }
-makepad-kinetic-pack  = { path = "stage/libs/kinetic_pack" }
 
 # Moved from the private repository with Story (REPOMOVE): the motion engine, its fonts, kits and
 # renderers, the asset stack and the Stage libraries Story and Work build on.

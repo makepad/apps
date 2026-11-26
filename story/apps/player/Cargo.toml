@@ -34,9 +34,8 @@ makepad-doc-fonts = { path = "../../../../apps/engine/fonts" }
 makepad-motion-draw = { path = "../../../../apps/engine/motion_draw", default-features = false }
 # Scene3D kernels compile ahead of the frame that shows them.
 makepad-stage-motion3d = { path = "../../../../apps/engine/motion3d", default-features = false }
-# Effects and KineticText through the packs this player installs.
+# Effects and KineticText through the packs a host installs (none here).
 makepad-content-packs = { path = "../../../../apps/engine/content_packs" }
-makepad-kinetic-pack = { path = "../../../../apps/stage/libs/kinetic_pack" }
 # Kernels generated as wasm and linked into this module's table (wasm32).
 makepad-script-compute = { path = "../../../../../platform/script/compute", features = ["vm"] }
 # Audio programs generated as wasm and linked the same way (wasm32).

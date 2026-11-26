@@ -2855,6 +2855,8 @@ pub mod code {
                     out.push((name, params));
                 }
             }
+            // The modules a host installed (a pack's, at its start) declare theirs too.
+            let installed = crate::modules::installed().into_iter().map(|(_, _, source)| source);
             for src in [
                 include_str!("../modules/song.splash"),
                 include_str!("../modules/strokes.splash"),
@@ -2865,9 +2867,8 @@ pub mod code {
                 include_str!("../modules/print.splash"),
                 include_str!("../modules/sparks.splash"),
                 include_str!("../modules/spectrum.splash"),
-                include_str!("../modules/text3d.splash"),
                 include_str!("../../../../../platform/script/compute/std/shared.splash"),
-            ] {
+            ].into_iter().chain(installed) {
                 out.extend(outline_unnamed(src, &lex(src)).fns);
             }
             for (name, params) in [

@@ -1,8 +1,0 @@
-use mod.motion.*
-// Neon sign from real tubes: round tubes bent along each letter's centre
-// line, buzzing on, a letter failing now and then.
-Motion{
-    label: "Neon tubes (3D)"
-    duration: 5.0
-    layers: [Text3D{preset: @neon_tube text: "OPEN LATE" font: Font{family: "Inter" weight: 500} fit: 0.7}]
-}

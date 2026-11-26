@@ -14,9 +14,6 @@ default = ["models"]
 # Scene3D's modelled props built by Stage's model host (motion3d's
 # `models`); a player of finished documents turns the defaults off.
 models = ["makepad-stage-motion3d?/models", "makepad-motion/models"]
-# The frame tool's packs: it draws documents with the kinetic text pack
-# installed (the library itself only knows the interface).
-packs = ["dep:makepad-kinetic-pack"]
 # Full Scene3D, Seq3D and Text3D layers, drawn by motion3d.
 scene3d = ["dep:makepad-stage-motion3d", "makepad-motion/scene3d"]
 
@@ -46,30 +43,25 @@ makepad-script-compute = { path = "../../../../platform/script/compute", feature
 makepad-tween-script = { path = "../../../../libs/tween/script" }
 # R2's render kit: blur, feather and layer `effects: [...]`.
 makepad-stage-render-kit = { path = "../render_kit" }
-makepad-kinetic-pack = { path = "../../stage/libs/kinetic_pack", optional = true }
 makepad-stage-motion3d = { path = "../motion3d", optional = true, default-features = false }
 
 # The frame tool: check, frames, strips, onion skins, inspect.
 [[bin]]
 name = "makepad-motion"
 path = "src/bin/makepad-motion.rs"
-required-features = ["packs", "scene3d"]
+required-features = ["scene3d"]
 
 [[test]]
 name = "pixels"
-required-features = ["packs", "scene3d"]
-
-[[test]]
-name = "text3d_pixels"
-required-features = ["packs", "scene3d"]
+required-features = ["scene3d"]
 
 [[test]]
 name = "selection_bounds"
-required-features = ["packs", "scene3d"]
+required-features = ["scene3d"]
 
 [[test]]
 name = "hdr_pixels"
-required-features = ["packs", "scene3d"]
+required-features = ["scene3d"]
 
 [dev-dependencies]
 # Decoding frames in the GPU pixel tests.

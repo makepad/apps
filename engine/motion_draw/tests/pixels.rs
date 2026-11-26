@@ -3,7 +3,7 @@
 //! times look alike where the document animates), and the pictures hold
 //! what the documents say (colours where shapes are). Needs a GPU and a window server:
 //!
-//! `cargo test --release -p makepad-motion-draw --features packs,scene3d --test pixels`
+//! `cargo test --release -p makepad-motion-draw --features scene3d --test pixels`
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -90,31 +90,6 @@ fn effects_blur_trims_and_text_draw() {
     let b = run(&["frames", &doc.to_string_lossy(), "--at", "1", "--width", "320", "--out", &out.join("b").to_string_lossy()]);
     assert_eq!(hashes(&a), hashes(&b), "effects render identically twice");
     assert!(!a.contains("error "), "{a}");
-}
-
-/// KineticText on the GPU: representative vj_fx kinetic type presets draw
-/// (not the empty frame), move, and are seekable (a frame is the same drawn
-/// alone as after another). `makepad-motion kinetic` lists all of them.
-/// (The scramble's decode — its first two beats — re-flags every glyph it
-/// changes on the frame it is seen, so it is seekable once decoded.)
-#[test]
-fn kinetic_text_draws_moves_and_seeks() {
-    let out = dir("kinetic");
-    let blank = out.join("blank.splash");
-    std::fs::write(&blank, "use mod.motion.*; Motion{size: vec2(640, 360) duration: 4.0 background: #101418 layers: []}").unwrap();
-    let empty = hashes(&run(&["frames", &blank.to_string_lossy(), "--at", "2.5", "--width", "320", "--out", &out.join("blank").to_string_lossy()]));
-    let listed = run(&["kinetic"]);
-    for preset in ["318_letter_flip", "321_typewriter", "343_scramble_decode", "372_voxel_morph"] {
-        assert!(listed.lines().any(|line| line == preset), "{preset} is a kinetic preset");
-        let doc = out.join(format!("{preset}.splash"));
-        std::fs::write(&doc, format!("use mod.motion.*; Motion{{size: vec2(640, 360) duration: 4.0 background: #101418 layers: [KineticText{{preset: \"{preset}\" text: \"MOVE TYPE\"}}]}}")).unwrap();
-        let alone = hashes(&run(&["frames", &doc.to_string_lossy(), "--at", "2.5", "--width", "320", "--out", &out.join(format!("{preset}_a")).to_string_lossy()]));
-        let first = if preset == "343_scramble_decode" { "1.2,2.5" } else { "0.3,2.5" };
-        let after = hashes(&run(&["frames", &doc.to_string_lossy(), "--at", first, "--width", "320", "--out", &out.join(format!("{preset}_b")).to_string_lossy()]));
-        assert_ne!(alone[0], empty[0], "{preset} draws");
-        assert_eq!(alone[0], after[1], "{preset} is seekable");
-        assert_ne!(after[0], after[1], "{preset} moves");
-    }
 }
 
 /// Every font a Text can name draws ink: its face resolves wherever the

@@ -1,7 +1,0 @@
-use mod.motion.*
-// DEPTH as a flat poster word with receding echo copies.
-Motion{
-    label: "Depth echo (3D)"
-    duration: 2.0
-    layers: [Text3D{preset: @depth_echo text: "DEPTH" fit: 0.6}]
-}

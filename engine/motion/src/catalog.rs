@@ -203,6 +203,13 @@ mod tests {
             if cfg!(not(feature = "scene3d")) && matches!(kind, "Text3D" | "Seq3D") {
                 continue;
             }
+            // Text3D's presets come with a host's text pack: with none installed its
+            // example is refused for that reason alone.
+            if kind == "Text3D" && crate::text3d::presets().is_empty() {
+                let diags = MotionDoc::load(example).expect_err("a Text3D without presets");
+                assert!(diags.iter().all(|d| d.message.contains("this host has not installed")), "{diags:?}");
+                continue;
+            }
             if let Err(diags) = MotionDoc::load(example) {
                 panic!("{kind}:\n{}", diags.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("\n"));
             }

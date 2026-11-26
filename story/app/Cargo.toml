@@ -28,9 +28,6 @@ default = ["tweaker"]
 # The design overlay (Shift+F10 with the dev overlays on). On for development
 # builds; the Runner's releases build without it (--no-default-features).
 tweaker = ["dep:makepad-widgets-tweaker", "makepad-widgets/data", "makepad-widgets/dock", "makepad-widgets/fab"]
-# The content packs: the kinetic type kits, drawn by Motion, the edit
-# renderer and the tools. Off, Story draws on Motion alone.
-packs = ["dep:makepad-kinetic-pack"]
 # The chat's Local provider: the hub's election (fleet chat node on the LAN,
 # or a model on this machine). A release builds with it only when the Runner compiles with CUDA.
 localai = ["makepad-app-aichat/localai"]
@@ -98,7 +95,6 @@ makepad-stage-ui = { path = "../../../apps/stage/libs/stage_ui" }
 makepad-stage-motion-pickers = { path = "../../../apps/stage/libs/motion_pickers" }
 # The sound root: one deck of the audio engine playing the preview feed.
 makepad-stage-live-audio = { path = "../../../apps/stage/libs/live_audio" }
-makepad-kinetic-pack = { path = "../../../apps/stage/libs/kinetic_pack", optional = true }
 # Story's crates.
 makepad-story-cut = { path = "../libs/cut" }
 makepad-story-deck = { path = "../libs/deck" }

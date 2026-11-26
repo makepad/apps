@@ -244,9 +244,6 @@ fn effect_strip(args: &Args) -> ! {
 }
 
 fn main() {
-    // The tool checks and draws cuts with the kinetic text pack.
-    #[cfg(feature = "packs")]
-    makepad_kinetic_pack::install();
     let argv: Vec<String> = std::env::args().collect();
     let args = match Args::parse(&argv) {
         Ok(args) => args,

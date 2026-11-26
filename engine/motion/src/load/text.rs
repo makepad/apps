@@ -528,8 +528,8 @@ impl crate::layers::Range {
 
 impl KineticText {
     /// `KineticText{preset: "321_typewriter" text: "…" | source: voice(@vo) p1..p4 speed size font wdth wght slnt backdrop}`:
-    /// a kinetic type kit (engine/resources/kits/kinetic) showing the
-    /// document's words.
+    /// a kinetic type kit (a text pack's, such as Stage's kinetic text
+    /// pack) showing the document's words.
     pub(super) fn read(&self, c: &mut Reader, at: &At) -> LayerKind {
         let preset = match self.preset.look(c) {
             Some(Look::Str(name)) | Some(Look::Id(name)) if !name.trim().is_empty() => {

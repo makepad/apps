@@ -41,11 +41,6 @@ use std::path::PathBuf;
 
 app_main!(App);
 
-/// The frame tool draws documents with the kinetic text pack.
-fn install_packs() {
-    makepad_kinetic_pack::install();
-}
-
 script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
@@ -336,16 +331,18 @@ fn parse(args: &[String]) -> Result<Job, String> {
     }
     if mode == "kinetic" {
         // The kinetic type presets a KineticText can name.
-        install_packs();
         let names: Vec<&str> = makepad_content_packs::effects::presets().into_iter().map(|(name, _)| name)
             .filter(|name| makepad_content_packs::effects::is_text(name)).collect();
         finish(Ok(names.join("\n")));
     }
     if mode == "text3d" {
-        // The Text3D presets and materials.
+        // The Text3D presets (a text pack's) and materials.
         use makepad_motion::text3d::{presets, Family};
         let all = presets();
         let mut lines = Vec::new();
+        if all.is_empty() {
+            lines.push("no Text3D presets: they come with a text pack (Stage's kinetic text pack), which this tool has not installed".to_string());
+        }
         for family in Family::ALL {
             lines.push(format!("## {}", family.name()));
             lines.extend(all.iter().filter(|p| p.family == family).map(|p| p.describe()));
@@ -1145,7 +1142,6 @@ impl AppMain for App {
         if std::env::args().any(|a| a == "--pick") {
             vm.host.cx_mut().enable_pick_variants();
         }
-        install_packs();
         makepad_widgets::script_mod(vm);
         makepad_content_packs::script_mod(vm);
         makepad_motion_draw::script_mod(vm);

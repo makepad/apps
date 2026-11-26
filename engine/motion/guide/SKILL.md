@@ -649,7 +649,7 @@ Storyboard rows: `sections` (one `storyboard_add` of notes: span, `sections_in_w
 
 ## 4c. Lyric films
 
-Give each sung line its own typographic scene. In [the karaoke showcase](../showcase/text3d/lyric_karaoke.splash), three pairs of word times control which word takes the accent. [The descent scene](../../motion3d/showcase/descent/descent.splash) shows how to carry a line along a curve and into a new set.
+Give each sung line its own typographic scene. In the Text3D karaoke showcase (it comes with Stage's kinetic text pack), three pairs of word times control which word takes the accent. [The descent scene](../../motion3d/showcase/descent/descent.splash) shows how to carry a line along a curve and into a new set.
 
 1. **Build the set around a word.** On the shot card, put the sung line in `lyric` and the visual idea in `why`. For “A red thread of sun”, unwind a line of light from a spool on the quay. At “Day hems the skyline”, let the roofs form stitches, then roll the camera on “night pulls one seam” to show their reflection. Give each set the length of its line.
 2. **Typography is the vocal.** Each word lands on its sung syllable, never a guessed stagger; the current word in the accent, others the type colour; stressed words slam (bigger, wide heavy face, 110% → 100% with a flash).
@@ -758,7 +758,7 @@ A world two plates show is one module. A plate another plate replays exports its
 - `@sag` letters droop below the line in turn, then fall away · `@break_through` each line punches through the one before, which drops to a hollow outline · `@fill_frame` tiled edge to edge row by row, crushed into one thin line at `collapse:` (`rows:`; `highlight_color` every third row) · `@unmask` each word a [MASK] pill flipping to reveal it · `@mirror` flips to its mirror image (`mirror: @vertical`: upside down) · `@spark` a spark runs along, letters white-hot then accent [`highlight_color: #ff5a1f`].
 - `@highlight` marker box sweeps behind each line · `@underline` a line sweeps under each line · `@on_path` letters slide along a path [`path: "M 0 300 C 400 0, 800 600, 1200 300"`] · `@word_swap` one slot cycles words, rising in and out [`text: "" words: ["makers", "teams", "you"] hold: 1.2`].
 - Big words in a box [`size: vec2(900, 700)`]: `@stack` stacked, each filling the width · `@grid` two-column grid · `@rotated` every other on its side.
-- `@scramble` junk characters decode · `@split_flap` departures-board flips · `@ticker` news ticker · `@led_ticker` LED board: these four are kinetic type kits in their own look; for the other 80+ mechanisms use `KineticText{preset: …}`.
+- `@scramble` junk characters decode · `@split_flap` departures-board flips · `@ticker` news ticker · `@led_ticker` LED board: these four are kinetic type kits in their own look; for the other 80+ mechanisms use `KineticText{preset: …}`. The kits come with a text pack (Stage's kinetic text pack); without one, a KineticText says it needs the pack.
 - `@mask_up` / `@mask_down` each line slides up out of / drops out of its own invisible box, a true line mask: a Group per line masked by its box · `@outline_fill` outline, then fills letter by letter (text minus a slightly shrunk copy, an inverse matte; a self-tracing stroke is a `Vector` of the word with `draw_on`).
 - A variable family (Inter, Roboto Flex, Archivo, …) draws exactly the Font's weight and axes; a static family draws its nearest face. Weight is set on the Font (not keyed); `wght`, `wdth` and `@breathe` animate. Animators are entrances (frame 0 empty): open on content with a negative `start` or a still layer under them.
 
@@ -811,7 +811,7 @@ Motion{size: vec2(960, 360) duration: 4 background: #10141c
 
 ## 5b. 3D typography (`Text3D`)
 
-Extruded, bevelled type with its own camera, lights, floor and post, animated per letter, word, line or shard: a preset + words, the rest overridable defaults. Pure like `Scene3D`; start it on a beat (`span: [beat(8), bars(2)]`) and layer 2D type or scrims around it.
+Extruded, bevelled type with its own camera, lights, floor and post, animated per letter, word, line or shard: a preset + words, the rest overridable defaults. The presets come with a text pack (Stage's kinetic text pack); a host without one has none, and a Text3D layer says so. Pure like `Scene3D`; start it on a beat (`span: [beat(8), bars(2)]`) and layer 2D type or scrims around it.
 
 ```splash
 Text3D{preset: @chrome_title text: in(@headline) font: Font{family: "Inter" weight: 900} fit: @safe exit_at: 4.0}

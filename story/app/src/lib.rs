@@ -140,10 +140,6 @@ impl AppMain for StoryApp {
         makepad_flowgraph::script_mod(vm);
         // Inline value controls in code views (Motion's Source view).
         makepad_code_values::script_mod(vm);
-        // Motion, the edit renderer and the tools draw the kinetic type kits
-        // through their pack, when Story has it.
-        #[cfg(feature = "packs")]
-        makepad_kinetic_pack::install();
         makepad_live_frame::script_mod(vm);
         makepad_stage_ui::script_mod(vm);
         makepad_flow_ui::theme::script_mod(vm);

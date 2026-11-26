@@ -57,7 +57,6 @@ Built-in Splash modules for Motion documents: `use mod.motion.*` (the document's
 | `stroke` / `note` / `dimension` / `plot_text` / `lyric_row` / `camera_key` | a pen-plot scene written as a build program: each call places one stroke, note, dimension, written word, lyric row or camera key, timed on the music, collected at load for the layers to draw (stage-motion plot.md) | `plot` | open |
 | `film_post` | the film's post chain: aberration, bloom with halation, the tone shoulder, vignette, grain, with frame shake, zoom, flash and fade | `film` | most plates |
 | `detect_box` | a detector's HUD box following something: corner brackets, a signal tag, a sub-line, popping in and shrinking away | `film` | — |
-| `text3d_presets` / `text3d_scene` | the Text3D presets: each its look and `build(c, s)`, filling a Scene3D round motion3d's Text3D node; `text3d_scene(c)` is what a Text3D layer draws | `text3d` | — |
 | `layout_word` | a plain string laid out letter by letter by a font (each letter's centre, left edge, advance), for words drawn a letter at a time | `words` | spacetime |
 | `slam` | grotesk scale impact, white-hot flash, trailing outline echoes and optional font axis punch | `kinetic` | kinetic showcase |
 | `rise_letters` | laid-out letters rising and fading in with individual delays and optional slams | `kinetic` | kinetic showcase |

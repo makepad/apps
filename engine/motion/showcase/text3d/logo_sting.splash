@@ -1,8 +1,0 @@
-use mod.motion.*
-// Logo sting: the wordmark slams in, wide and heavy, with an orange spark
-// burst; the period is the accent dot; at 2.4 s it collapses into the dot.
-Motion{
-    label: "Logo sting (3D)"
-    duration: 3.0 bpm: 120
-    layers: [Text3D{preset: @logo_slam text: "MOTION." font: Font{family: "wide" weight: 900} fit: 0.62 exit_at: 2.4}]
-}

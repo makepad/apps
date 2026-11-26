@@ -1,7 +1,0 @@
-use mod.motion.*
-// Engraved banknote lettering over a guilloché ground.
-Motion{
-    label: "Banknote (3D)"
-    duration: 4.0
-    layers: [Text3D{preset: @banknote text: "ONE HUNDRED" fit: 0.7}]
-}

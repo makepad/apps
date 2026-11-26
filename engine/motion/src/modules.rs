@@ -1,9 +1,9 @@
 //! Splash modules a Motion document imports (the effects library and an
 //! AI's own): `use mod.motion.modules.<name>.*` for a built-in module
 //! (`engine/motion/modules/<name>.splash`, one effect family each, listed in
-//! its INDEX.md), `let m = import(asset("<id>", "<rev>"))` for a library
-//! revision the host resolves (a Motion asset tagged `module`, pinned like
-//! any asset). A module is ordinary Splash whose last expression is an
+//! its INDEX.md) or one a host installed ([`install`]), `let m =
+//! import(asset("<id>", "<rev>"))` for a library revision the host
+//! resolves (a Motion asset tagged `module`, pinned like any asset). A module is ordinary Splash whose last expression is an
 //! object of its exports; it sees what a document sees (math, the shared
 //! stdlib, `mod.motion`) and imports modules the same way. Loading is
 //! `makepad-script-compute`'s ([`imports`]).
@@ -35,7 +35,6 @@ pub const BUILTIN: &[(&str, &str, &str)] = &[
     ("spectrum", "1", include_str!("../modules/spectrum.splash")),
     ("strokes", "1", include_str!("../modules/strokes.splash")),
     ("style", "1", include_str!("../modules/style.splash")),
-    ("text3d", "1", include_str!("../modules/text3d.splash")),
     ("words", "1", include_str!("../modules/words.splash")),
 ];
 
@@ -45,7 +44,25 @@ pub fn builtin(name: &str) -> Option<ModuleSource> {
     if name == "seq3d" {
         return Some(ModuleSource::new(name, "1", makepad_stage_motion3d::seq3d::MODULE));
     }
-    BUILTIN.iter().find(|m| m.0 == name).map(|m| ModuleSource::new(m.0, m.1, m.2))
+    BUILTIN.iter().copied().chain(installed()).find(|m| m.0 == name).map(|m| ModuleSource::new(m.0, m.1, m.2))
+}
+
+static INSTALLED: std::sync::RwLock<Vec<(&'static str, &'static str, &'static str)>> = std::sync::RwLock::new(Vec::new());
+
+/// A named module a host installs beside the built-ins (a content pack's
+/// own, such as the Text3D presets): `mod.motion.modules.<name>` to every
+/// document, as a built-in is. A name already built in or installed keeps
+/// its first source.
+pub fn install(name: &'static str, version: &'static str, source: &'static str) {
+    let mut installed = INSTALLED.write().unwrap_or_else(|e| e.into_inner());
+    if !BUILTIN.iter().any(|m| m.0 == name) && !installed.iter().any(|m| m.0 == name) {
+        installed.push((name, version, source));
+    }
+}
+
+/// The modules hosts installed, in install order: name, version, source.
+pub fn installed() -> Vec<(&'static str, &'static str, &'static str)> {
+    INSTALLED.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// The host's module resolver in a [`crate::MotionContext`]: library
@@ -105,7 +122,8 @@ impl ModuleResolver for WithBuiltins<'_> {
     fn path(&self, from: &str, path: &str) -> Result<ModuleSource, String> { self.0.path(from, path) }
     fn validate(&self, source: &str, file: &str) -> Result<(), Vec<String>> { self.0.validate(source, file) }
     fn named_hint(&self, name: &str) -> String {
-        let names: Vec<&str> = BUILTIN.iter().map(|m| m.0).collect();
+        let installed = installed();
+        let names: Vec<&str> = BUILTIN.iter().chain(installed.iter()).map(|m| m.0).collect();
         let near = makepad_script::suggest::nearest(name, names.iter().copied(), 1).first().copied();
         match near {
             Some(n) => format!(" Did you mean `mod.motion.modules.{n}`?"),

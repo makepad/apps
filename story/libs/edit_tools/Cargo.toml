@@ -17,12 +17,6 @@ name = "makepad_story_edit_tools"
 name = "makepad-edit-tools"
 path = "src/bin/makepad-edit-tools/main.rs"
 
-[features]
-default = ["packs"]
-# The `makepad-edit-tools` tool installs the kinetic text pack; the library
-# checks and draws effects only through the interface.
-packs = ["dep:makepad-kinetic-pack", "makepad-story-edit-render/packs"]
-
 [dependencies]
 # The one loudness meter.
 makepad-audio-dsp = { path = "../../../../../libs/audio_dsp" }
@@ -32,7 +26,6 @@ makepad-story-cut = { path = "../cut" }
 makepad-story-edit-render = { path = "../edit_render", default-features = false, features = ["store", "export", "models"] }
 # Effect presets and their text-level seekability, from the installed packs.
 makepad-content-packs = { path = "../../../../apps/engine/content_packs" }
-makepad-kinetic-pack = { path = "../../../../apps/stage/libs/kinetic_pack", optional = true }
 # Motion documents: loading, diagnostics, evaluation.
 makepad-motion = { path = "../../../../apps/engine/motion", features = ["scene3d"] }
 # The document font table (families, files, where they are).

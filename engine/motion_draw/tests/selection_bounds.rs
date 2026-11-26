@@ -4,7 +4,7 @@
 //! no more room than the line pitch leaves above and below the glyphs.
 //! Drawn on the real GPU through `makepad-motion` in a hidden window:
 //!
-//! `cargo test --release -p makepad-motion-draw --features packs,scene3d --test selection_bounds`
+//! `cargo test --release -p makepad-motion-draw --features scene3d --test selection_bounds`
 
 use std::path::PathBuf;
 use std::process::Command;

@@ -30,9 +30,8 @@ makepad-story-deck = { path = "../../libs/deck", default-features = false }
 # The cut engine and compositor, the slide mixer and the mixdown; no store,
 # encoder or model host.
 makepad-story-edit-render = { path = "../../libs/edit_render", default-features = false }
-# Documents draw with the kinetic text pack installed.
+# Effects and KineticText through the packs a host installs (none here).
 makepad-content-packs = { path = "../../../../apps/engine/content_packs" }
-makepad-kinetic-pack = { path = "../../../../apps/stage/libs/kinetic_pack" }
 # The audio engine the sound plays through (an AudioDeck into the device).
 makepad-stage-live-audio = { path = "../../../../apps/stage/libs/live_audio" }
 # The documents' font table (the browser fetches their faces with them).

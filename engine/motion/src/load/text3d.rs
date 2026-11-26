@@ -111,7 +111,8 @@ impl Text3D {
             Err(message) => {
                 let field = if message.contains("preset") { "preset" } else if message.contains("material") { "material" } else if message.contains("font") { "font" } else { "text" };
                 let presets = text3d::presets().iter().map(|p| format!("@{}", p.name)).collect::<Vec<_>>().join(" ");
-                c.err(at, field, message, Some(&format!("`Text3D{{preset: @chrome_title text: \"TITLE\"}}`; presets: {presets}")));
+                let hint = (!presets.is_empty()).then(|| format!("`Text3D{{preset: @chrome_title text: \"TITLE\"}}`; presets: {presets}"));
+                c.err(at, field, message, hint.as_deref());
                 LayerKind::Group { layers: Vec::new(), mask: None, mask_mode: MaskMode::Alpha, stagger: crate::model::Stagger::none(), size: None, post: Default::default(), glyphs: false }
             }
         }

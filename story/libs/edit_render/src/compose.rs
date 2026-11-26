@@ -465,6 +465,31 @@ impl Compositor {
         below
     }
 
+    /// `picture` as the output shows it: over the output's opaque black,
+    /// as [`Self::finish`] lays the result (an alpha export keeps its
+    /// transparency, and the picture is returned as it is). A Freeze's
+    /// picture is the frame the cut showed: what is under the graphic does
+    /// not show through the frozen frame's transparent parts (a dissolve
+    /// into a fitted clip leaves its bars part transparent).
+    fn as_shown(&mut self, cx: &mut Cx2d, picture: &Texture, size: (u32, u32), spans: &mut Vec<(DrawPassId, DrawPassId)>, passes: &mut Vec<DrawPassId>) -> Texture {
+        if self.transparent {
+            return picture.clone();
+        }
+        let index = self.pool.take(cx, size, RenderTargetFormat::Bgra8, "edit_freeze");
+        let pass = &mut self.pool[index];
+        pass.begin(cx, vec4(0.0, 0.0, 0.0, 1.0));
+        let draw = &mut self.draws.texture;
+        draw.draw_vars.set_texture(0, picture);
+        draw.src = vec4(0.0, 0.0, 1.0, 1.0);
+        draw.opacity = 1.0;
+        draw.draw_abs(cx, Rect { pos: dvec2(0.0, 0.0), size: dvec2(size.0 as f64, size.1 as f64) });
+        pass.end(cx);
+        let id = pass.pass.draw_pass_id();
+        spans.push((id, id));
+        passes.push(id);
+        pass.texture.clone()
+    }
+
     /// The target the last recorded frame lands in.
     pub fn output(&self) -> Option<&Texture> {
         self.outputs[self.current].as_ref().map(|out| &out.texture)
@@ -753,6 +778,7 @@ impl Compositor {
                     // not summed into this one's shutter: it waits for it.
                     for (path, layers) in self.graphic_edit_frames.get(&op.node).cloned().unwrap_or_default() {
                         let picture = self.stack(cx, &slots, &layers, op.size, &mut spans, &mut passes).unwrap_or_else(|| black.clone());
+                        let picture = self.as_shown(cx, &picture, op.size, &mut spans, &mut passes);
                         self.graphics.set_video_frame(cx, &op.node, &path, picture, op.size.0, op.size.1);
                         if let Some((slot, _)) = layers.iter().find(|(slot, _)| !settled[*slot]) {
                             self.graphics.set_pictures_pending(&op.node, format!("the picture of `{path}` waits for `{}`", plan.ops[*slot].node));

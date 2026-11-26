@@ -249,11 +249,14 @@ fn an_hdr_graphic_with_motion_blur_and_a_scene_pass_finishes() {
 }
 
 /// A graphic's `Freeze` shows the cut under it at the freeze's time
-/// (Motion's `Need::CutFrame`): over the fixture, past its dissolve, a
-/// full-frame freeze at its own start (the frame's own layers, not drawn
-/// twice) and one half a second later (that time's layers, drawn first)
-/// both show exactly the plain render's frame at that time for the whole
-/// span, and the preview shows the render's frames.
+/// (Motion's `Need::CutFrame`): over the fixture, a full-frame freeze at
+/// its own start (the frame's own layers, not drawn twice) and one half a
+/// second later (that time's layers, drawn first) both show exactly the
+/// plain render's frame at that time for the whole span, and the preview
+/// shows the render's frames. The span starts in the fixture's dissolve
+/// into its fitted clip, whose bars are part transparent while it mixes:
+/// the frozen frame is the frame as shown, so the live layers under the
+/// graphic do not show through it.
 #[test]
 fn a_freeze_shows_the_edit_at_its_time() {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("edit_render_freeze_{}", std::process::id()));
@@ -264,21 +267,21 @@ fn a_freeze_shows_the_edit_at_its_time() {
     let fixture = std::fs::read_to_string(dir.join("fixture/fixture.splash")).unwrap();
     let media = std::fs::read_to_string(dir.join("fixture/media.txt")).unwrap();
     let (id, rev) = ("ast_stufm3o7yer634iv7s5tliljom", "arev_5ab3f998fd4a7b6860a9337b9924be40ad341d12276e341079ce2093539c715f");
-    // The graphic over everything for 2.5..3.5 s.
+    // The graphic over everything for 2.0..3.0 s.
     let edit = fixture
-        .replace("let out   = ", &format!("let g     = Graphic{{src: asset(\"{id}\", \"{rev}\") span: [2.5, 1.0]}}\nlet top2  = Stack{{layers: [top.out(@frame), g.out(@frame)]}}\nlet out   = "))
+        .replace("let out   = ", &format!("let g     = Graphic{{src: asset(\"{id}\", \"{rev}\") span: [2.0, 1.0]}}\nlet top2  = Stack{{layers: [top.out(@frame), g.out(@frame)]}}\nlet out   = "))
         .replace("CutOutput{frame: top.out(@frame)", "CutOutput{frame: top2.out(@frame)")
         .replace("subs, top, music", "subs, top, g, top2, music");
     std::fs::write(dir.join("fixture/freeze.splash"), edit).unwrap();
-    for (time, at) in [("0.0", 75), ("0.5", 90)] {
+    for (time, at) in [("0.0", 60), ("0.5", 75)] {
         std::fs::write(dir.join(format!("freeze_{time}.splash")), format!("use mod.motion.*; Motion{{size: vec2(640, 360) duration: 1.0 layers: [Freeze{{time: {time} size: vec2(640, 360)}}]}}")).unwrap();
         std::fs::write(dir.join(format!("fixture/media_{time}.txt")), format!("{media}{id}={}\n", s(&format!("freeze_{time}.splash")))).unwrap();
         let out = run(&["render", "--edit", &s("fixture/freeze.splash"), "--media-file", &s(&format!("fixture/media_{time}.txt")), "--out", &s(&format!("f{time}.mp4")), "--hashes", &s(&format!("f{time}.txt"))]);
         assert!(out.contains("done 120 frames 640x360"), "{out}");
         let frozen = hashes(&dir.join(format!("f{time}.txt")));
-        assert_eq!(frozen[..75], plain[..75], "before the graphic");
-        assert_eq!(frozen[105..], plain[105..], "after the graphic");
-        assert!(frozen[75..105].iter().all(|h| *h == plain[at]), "freeze at {time}: every frame of the span is the cut's frame {at}");
+        assert_eq!(frozen[..60], plain[..60], "before the graphic");
+        assert_eq!(frozen[90..], plain[90..], "after the graphic");
+        assert!(frozen[60..90].iter().all(|h| *h == plain[at]), "freeze at {time}: every frame of the span is the cut's frame {at}");
         let preview = run(&["preview", "--edit", &s("fixture/freeze.splash"), "--media-file", &s(&format!("fixture/media_{time}.txt")),
             "--at", "@70,@20,@89,@60", "--hashes", &s(&format!("f{time}.txt"))]);
         assert_eq!(preview.matches("= render frame").count(), 8, "{preview}");

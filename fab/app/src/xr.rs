@@ -3747,7 +3747,7 @@ mod tests {
 
         let mut p = PrintState::default();
         p.links.picked = PrinterChoice::Real("fixture".into());
-        p.printers.set(&p.links.picked, Arc::new(Snapshot {
+        p.printers.set(&p.links.picked, 1, Arc::new(Snapshot {
             status: ConnectionStatus::Connected,
             state: Arc::new(PrinterState { gcode_state: Some("RUNNING".into()), ..Default::default() }),
             ..Default::default()
@@ -3786,7 +3786,7 @@ mod tests {
         let shown = MonitorControls::shown(&p).unwrap();
         let other_report = p.target_printer().unwrap().clone();
         p.links.picked = PrinterChoice::Real("other fixture".into());
-        p.printers.set(&p.links.picked, other_report);
+        p.printers.set(&p.links.picked, 1, other_report);
         let (resin, filament) = dispatch(&mut p, shown.action(item::PRINTER_PAUSE).unwrap());
         assert!(resin.is_empty() && filament.is_empty(), "a different configured printer received XR Pause");
     }

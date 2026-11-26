@@ -114,6 +114,8 @@ pub struct JobView {
     /// The connection when it is not up, printer errors, the last command's answer.
     pub note: String,
     pub cancel: bool,
+    /// A preparing row cancels this admission. Upload and resin cancellation use their link.
+    pub cancel_job: Option<String>,
     /// Pause offered (false) or Resume (true).
     pub pause: Option<bool>,
     pub stop: bool,
@@ -218,18 +220,20 @@ pub fn job_view(p: &PrintState, now: f64) -> Option<JobView> {
     let s = &*printer.state;
     let tracked = printer.job.as_ref().filter(|_| shown.is_none_or(|j| printer.job_sends >= j.link_send));
     // The job this report is about: its own times, never another's.
-    let sent = shown.filter(|j| p.sending.as_ref().is_none_or(|name| *name == j.meta.name));
+    let preparing = p.sending_for(&p.links.picked).and_then(|send| p.follow.job_of(&send.job));
+    let sent = preparing.or(shown);
     let mut v = JobView::default();
-    let mut name = p.sending.clone();
+    let mut name = preparing.map(|job| job.meta.name.clone());
     let printer_percent = |v: &mut JobView| {
         v.fraction = s.progress.map(|pc| (pc / 100.0).clamp(0.0, 1.0) as f32);
     };
-    if p.sending.is_some() {
+    if let Some(job) = preparing {
+        v.cancel_job = Some(job.meta.id.clone());
         v.phase = "Preparing the package for the printer".to_string();
         v.cancel = true;
         v.running = true;
-    } else if let Some(why) = &p.print_blocked {
-        v.phase = why.clone();
+    } else if let Some(why) = p.print_blocked.get(&p.links.picked) {
+        v.phase = why.to_owned();
         v.attention = true;
         v.close = true;
     } else {
@@ -282,7 +286,7 @@ pub fn job_view(p: &PrintState, now: f64) -> Option<JobView> {
     let name = name.or_else(|| sent.map(|j| j.meta.name.clone()));
 
     let planned = sent.map(|j| j.meta.planned);
-    let elapsed = sent.filter(|_| p.print_blocked.is_none()).map(|j| j.ended_at.unwrap_or(now) - j.sent_at);
+    let elapsed = sent.filter(|_| p.print_blocked.get(&p.links.picked).is_none()).map(|j| j.ended_at.unwrap_or(now) - j.sent_at);
     let mut times = Vec::new();
     if let Some(e) = elapsed {
         times.push(format!("Elapsed {}", format_time(e)));
@@ -356,6 +360,10 @@ fn saved_view(job: &CommittedJob, p: &PrintState, now: f64) -> JobView {
         JobState::EndedUnseen => "It ended while Fab was closed: how isn't known.".into(),
     };
     v.attention = matches!(job.state, JobState::Failed(_));
+    if job.state == JobState::Preparing && p.sending.iter().any(|sending| sending.job == m.id) {
+        v.cancel = true;
+        v.cancel_job = Some(m.id.clone());
+    }
     v.start = job.state == JobState::Queued;
     v.remove = job.state == JobState::Queued;
     if let Some(printer) = p.shown_printer().filter(|printer| p.job_destination_matches(m, printer)) {
@@ -390,7 +398,7 @@ pub struct FabJobCard {
     #[rust]
     pause: Option<bool>,
     #[rust]
-    preparing: bool,
+    preparing: Option<String>,
     #[deref]
     view: View,
     #[rust]
@@ -404,9 +412,9 @@ impl FabJobCard {
         self.control_destination = job.as_ref().filter(|j| j.cancel || j.stop || j.pause.is_some()).and_then(|_| {
             p.resin_job.as_ref().map(ControlDestination::resin).or_else(|| ControlDestination::filament(p))
         });
+        self.preparing = job.as_ref().and_then(|j| j.cancel_job.clone());
         let Some(job) = job else { return };
         self.pause = job.pause;
-        self.preparing = p.resin_job.is_none() && p.sending.is_some();
         // the resin printer's link is plain TCP: everywhere
         let supported = p.resin_job.is_some() || fab_printer_link::printing_supported();
         let v = &self.view;
@@ -459,14 +467,14 @@ impl Widget for FabJobCard {
         let Event::Actions(actions) = event else { return };
         let Some(state) = scope.data.get::<AppState>() else { return };
         let v = &self.view;
-        if let Some(dest) = &self.control_destination {
-            if v.button(cx, ids!(actions.cancel)).clicked(actions) {
-                if self.preparing {
-                    if state.print.sending.is_some() && dest.matches(&state.print) { cx.action(PrintAction::CancelSend); }
-                } else {
-                    cx.action(PrintAction::PrinterControl(dest.clone(), PrinterControl::Stop));
-                }
+        if v.button(cx, ids!(actions.cancel)).clicked(actions) {
+            if let Some(id) = &self.preparing {
+                cx.action(PrintAction::CancelSend(id.clone()));
+            } else if let Some(dest) = &self.control_destination {
+                cx.action(PrintAction::PrinterControl(dest.clone(), PrinterControl::Stop));
             }
+        }
+        if let Some(dest) = &self.control_destination {
             if v.button(cx, ids!(actions.stop)).clicked(actions) {
                 cx.action(PrintAction::AskStop(dest.clone(), state.print.confirm_stop.as_ref() != Some(dest)));
             }
@@ -528,7 +536,7 @@ mod tests {
         }
         let mut p = PrintState::default();
         p.links.picked = PrinterChoice::Real("Sim".into());
-        p.printers.set(&p.links.picked, Arc::new(Snapshot {
+        p.printers.set(&p.links.picked, 1, Arc::new(Snapshot {
             name: "Sim".into(), status: ConnectionStatus::Connected, state: Arc::new(s.unwrap()),
             job: job.map(|stage| JobStatus { name: "block".into(), file: "block.gcode.3mf".into(), stage }),
             ..Default::default()
@@ -553,8 +561,8 @@ mod tests {
         });
         let mut p = PrintState::default();
         p.links.picked = b.clone();
-        p.printers.set(&b, busy.clone());
-        p.printers.set(&a, idle.clone());
+        p.printers.set(&b, 1, busy.clone());
+        p.printers.set(&a, 1, idle.clone());
         assert!(p.printer_busy(), "B's own job must make B busy when targeted");
 
         p.links.picked = a.clone();
@@ -594,7 +602,7 @@ mod tests {
         assert_eq!(speeds(&p), (Some(speed), Some(speed)), "both cards show the idle virtual link's speed");
         let other_report = p.target_printer().unwrap().clone();
         p.links.picked = PrinterChoice::Real("Other".into());
-        p.printers.set(&p.links.picked, other_report);
+        p.printers.set(&p.links.picked, 1, other_report);
         assert_eq!(speeds(&p), (None, Some(speed)), "a job queued for another destination has no speed row");
         p.links.picked = PrinterChoice::Real("Sim".into());
         Arc::make_mut(p.target_printer_mut().unwrap()).job = Some(JobStatus { name: "other".into(), file: "other.3mf".into(), stage: JobStage::Starting });
@@ -603,14 +611,14 @@ mod tests {
         Arc::make_mut(p.target_printer_mut().unwrap()).job = None;
         p.follow.picked = None;
         p.follow.jobs[0].state = JobState::Preparing;
-        p.sending = Some("block".into());
+        p.sending.push(Sending { job: p.follow.jobs[0].meta.id.clone(), printer: p.links.picked.clone() });
         let card = |p: &PrintState| job_view(p, 0.0).unwrap();
         let saved_speed = |p: &PrintState| saved_view(&p.follow.jobs[0], p, 0.0).virtual_speed;
         assert_eq!(card(&p).virtual_speed, Some(speed), "the virtual job keeps its speed while packaging");
         assert_eq!(saved_speed(&p), Some(speed), "the same job picked while packaging offers the same speed");
 
         // The send was queued on the link worker. The UI still has its previous idle report.
-        p.sending = None;
+        p.sending.clear();
         p.follow.jobs[0].state = JobState::Sent;
         p.follow.jobs[0].link_send = 1;
         let sent = card(&p);
@@ -635,7 +643,7 @@ mod tests {
         assert_eq!(saved_speed(&p), Some(speed), "a sent job in the list can control its busy virtual link");
         let other_report = p.target_printer().unwrap().clone();
         p.links.picked = PrinterChoice::Real("Other".into());
-        p.printers.set(&p.links.picked, other_report);
+        p.printers.set(&p.links.picked, 1, other_report);
         assert_eq!(saved_speed(&p), None, "a sent job for another destination cannot control this link");
         p.links.picked = PrinterChoice::Real("Sim".into());
         p.follow.jobs[0].state = JobState::Finished;
@@ -648,7 +656,9 @@ mod tests {
         assert_eq!(job_view(&state(&[IDLE], None), 0.0), None);
         // The package.
         let mut p = state(&[IDLE], None);
-        p.sending = Some("block".into());
+        let meta = jobs::JobMeta { id: "preparing".into(), name: "block".into(), ..Default::default() };
+        p.sending.push(Sending { job: meta.id.clone(), printer: p.links.picked.clone() });
+        p.follow.jobs.push(jobs::CommittedJob { meta: Arc::new(meta), ..Default::default() });
         let v = job_view(&p, 0.0).unwrap();
         assert!(v.phase.starts_with("Preparing the package") && v.cancel && !v.stop && v.detail == "block");
         // The upload.

@@ -17,9 +17,10 @@ use crate::writer::AiWriter;
 use makepad_midi_library::chip::zophar;
 use makepad_midi_library::import::{self, About, Options};
 use makepad_midi_library::{arranger, index, tools};
-use makepad_music_iter::gen::TurnMonitor;
+use makepad_music_iter::gen::{TurnMonitor, Writer};
 use makepad_strict_json::{self as json, Value as Json};
 use makepad_widgets::makepad_platform::file_dialogs::{FileDialog, FileDialogAction};
+use makepad_widgets::makepad_platform::thread::SubmitError;
 use makepad_widgets::*;
 use std::path::{Path, PathBuf};
 use makepad_score_live::PrepareControl;
@@ -161,6 +162,22 @@ struct Arranging {
     job: RequestJob<Result<(String, String), String>>,
     progress: Receiver<String>,
     monitor: TurnMonitor,
+}
+
+impl Arranging {
+    fn start(cx: &Cx, title: &str, control: PrepareControl, writer: impl Writer + 'static, monitor: TurnMonitor,
+        open: impl FnOnce() -> Result<(makepad_midi_library::arrangement::Arrangement, String), String> + Send + 'static,
+    ) -> Result<Self, SubmitError> {
+        let (say, progress) = channel();
+        let job = RequestJob::submit_in(cx, Class::Background, control, move |flag| async move {
+            let (arrangement, source) = open()?;
+            let arranged = arranger::arrange_async(&writer, &arrangement, &source, &flag, &|p| {
+                let _ = say.send(p.to_string());
+            }).await?;
+            Ok((arranged.similarity.line(), arranged.source))
+        })?;
+        Ok(Self { title: title.into(), job, progress, monitor })
+    }
 }
 
 /// A search of the online catalogue, or the picked game downloading.
@@ -327,8 +344,7 @@ impl SongLibrary {
             ui.modal(cx, ids!(song_library_panel)).close(cx);
         }
         if ui.button(cx, ids!(songs_stop)).clicked(actions) && self.arranging.is_some() {
-            self.arranging = None;
-            self.status = "Arranging stopped.".into();
+            self.stop_arranging();
             ui.label(cx, ids!(songs_status)).set_text(cx, &self.status);
             ui.button(cx, ids!(songs_stop)).set_visible(cx, false);
         }
@@ -442,21 +458,18 @@ impl SongLibrary {
         desk.music_open_failed(error);
     }
 
+    fn stop_arranging(&mut self) {
+        self.arranging = None;
+        self.status = "Arranging stopped.".into();
+    }
+
     fn start_arranging(&mut self, cx: &mut Cx, ui: &WidgetRef, entry: index::Entry) {
         self.arranging = None;
-        let (say, progress) = channel();
         let title = entry.label();
         let writer = AiWriter::default();
         let monitor = writer.monitor.clone();
-        let cancel = PrepareControl::default();
-        let job = match RequestJob::submit_in(cx, Class::Background, cancel, move |flag| async move {
-            let (arrangement, source) = open_entry(&entry)?;
-            let arranged = arranger::arrange(&writer, &arrangement, &source, &flag, &|p| {
-                let _ = say.send(p.to_string());
-            })?;
-            Ok((arranged.similarity.line(), arranged.source))
-        }) {
-            Ok(job) => job,
+        let arranging = match Arranging::start(cx, &title, PrepareControl::default(), writer, monitor, move || open_entry(&entry)) {
+            Ok(arranging) => arranging,
             Err(error) => {
                 self.status = format!("{title} was not arranged: {error}");
                 ui.label(cx, ids!(songs_status)).set_text(cx, &self.status);
@@ -465,7 +478,7 @@ impl SongLibrary {
             }
         };
         self.status = format!("Arranging {title}…");
-        self.arranging = Some(Arranging { title, job, progress, monitor });
+        self.arranging = Some(arranging);
         self.run(cx);
         ui.label(cx, ids!(songs_status)).set_text(cx, &self.status);
         ui.button(cx, ids!(songs_stop)).set_visible(cx, true);
@@ -619,5 +632,40 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert!(import_file(Path::new("/nowhere/x.txt")).is_err());
         assert!(!is_music_file(Path::new("notes.txt")));
+
+        // Stop after the scripted model replies, while Songs is checking that turn's score.
+        use makepad_widgets::makepad_platform::thread::frame_jobs_new_frame;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.use_closed_task_pool();
+        cx.use_inline_frame_jobs();
+        let pending_turn = || {
+            let word = PrepareControl::default();
+            let model_word = word.clone();
+            let writer = makepad_music_iter::gen::Scripted(move |_: &str, _: &[String]| {
+                assert!(!model_word.is_cancelled(), "Songs Stop must prevent the next model turn");
+                Ok("```splash\nuse mod.score.*\nvar sum = 0\nfor i in 0..1000000 { sum = sum + i }\nScore{}\n```".into())
+            });
+            let bytes = smf.clone();
+            let mut turn = Arranging::start(&cx, &title, word.clone(), writer, TurnMonitor::default(), move || {
+                let imported = import::import(&bytes, &About::default(), &Options::default())?;
+                Ok((imported.arrangement, imported.source))
+            }).unwrap();
+            frame_jobs_new_frame();
+            assert!(turn.job.try_take().is_none() && word.script_running(), "Songs must own the turn's suspended evaluation");
+            (turn, word)
+        };
+        let (turn, word) = pending_turn();
+        let mut songs = SongLibrary::default();
+        songs.arranging = Some(turn);
+        songs.stop_arranging();
+        assert!(songs.arranging.is_none() && word.is_cancelled() && !word.script_running(), "Songs Stop retires the job and releases its VM");
+
+        // Stop drops the handle. Retain a second one to inspect the arranger's reply to the same signal.
+        let (mut turn, word) = pending_turn();
+        word.cancel();
+        frame_jobs_new_frame();
+        assert!(matches!(turn.job.try_take(), Some(Ok(Err(why))) if why == "the arrangement was cancelled"),
+            "the next poll must answer cancelled");
+        assert!(!word.script_running(), "the cancelled reply must release the VM");
     }
 }

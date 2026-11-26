@@ -391,10 +391,14 @@ impl Shaders {
         }
     }
 
+    pub(super) fn has_source(&self, asset: &AssetRef) -> bool {
+        self.sources.contains_key(asset)
+    }
+
     /// Whether `item`'s effect still needs its library source.
     pub fn needs_source(&self, item: &Item) -> Option<AssetRef> {
         match &item.kind {
-            ItemKind::Shader { program: ShaderProgram::Effect(asset), .. } if !self.sources.contains_key(asset) => Some(asset.clone()),
+            ItemKind::Shader { program: ShaderProgram::Effect(asset), .. } if !self.has_source(asset) => Some(asset.clone()),
             _ => None,
         }
     }

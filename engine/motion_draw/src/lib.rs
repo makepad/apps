@@ -539,6 +539,14 @@ pub struct Drawn {
     pub exact: bool,
 }
 
+/// What the frame stall watch observes between checks.
+pub struct LoadProgress {
+    /// While work the frame needs is running, the stall clock stays at zero.
+    pub working: bool,
+    /// A change in this value restarts the stall clock. Repainting the same state leaves it alone.
+    pub mark: u64,
+}
+
 pub use scene3d::{SceneDoc, SceneLoad, SceneLoaded};
 
 /// The warm draw's blur (pixels): over the kit's blur per level, so it
@@ -720,6 +728,8 @@ pub struct MotionDraw {
     exact: bool,
     /// Why the last recording was not exact (for [`Self::debug_state`]).
     inexact: String,
+    /// Host resources the last recording still needed.
+    missing_at_record: Vec<Need>,
     /// Glyphs drawn so far, by face and pixel size (see `text::note_glyphs`).
     glyphs_seen: std::collections::HashSet<(u64, char)>,
     fresh_glyphs: bool,
@@ -844,7 +854,7 @@ impl MotionDraw {
             shaders: shader::Shaders::default(), widgets: widget::Widgets::default(), scenes: scene::Scenes::default(),
             draw2d: Default::default(), scenes3d: Default::default(), layer_targets: HashMap::new(), vectors: Default::default(), vector_open: false,
             prepared: HashMap::new(), static_cache: None, recorded: None, last: None, output: None, exact: false,
-            glyphs_seen: Default::default(), fresh_glyphs: false, fresh_why: "", kinds_seen: Default::default(), inexact: String::new(),
+            glyphs_seen: Default::default(), fresh_glyphs: false, fresh_why: "", kinds_seen: Default::default(), inexact: String::new(), missing_at_record: Vec::new(),
             kit: RenderKit::new(cx), backdrop: None, host_backdrop: None,
             frame_t: 0.0, fps: 60.0, camera: None, kit_errors: Vec::new(), warm: None, warm_drawn: false,
             hdr: false, locked: false, frames: None, graph: Default::default(), accum: Default::default(), accumulating: None, finished: None, inputs_pending: None, last_drawn: None,
@@ -1259,6 +1269,7 @@ impl MotionDraw {
         let missing = loaded.map_or_else(Vec::new, |f| self.missing(f));
         let exact = missing.is_empty() && (self.plain || self.ready()) && self.inputs_pending.is_none();
         self.inexact = if !missing.is_empty() { format!("missing {missing:?}") } else if let Some(why) = &self.inputs_pending { why.clone() } else if !exact { format!("not ready (shaders {}, scenes {})", self.shaders.ready(), self.scenes.ready()) } else { String::new() };
+        self.missing_at_record = missing;
         self.fresh_glyphs = false;
         // Targets this recording does not use go free; long-idle ones give
         // their texture back.
@@ -1681,6 +1692,36 @@ impl MotionDraw {
     /// again until this is false.
     pub fn environment_pending(&self) -> bool {
         self.scenes3d.environment_pending()
+    }
+
+    /// The work and progress of the current frame, for a host watching for a stall.
+    pub fn load_progress(&self, cx: &Cx) -> LoadProgress {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let effects_ready = self.shaders.ready();
+        let mut mark = DefaultHasher::new();
+        // Check which needs from the recording are still outstanding. This
+        // tracks waiting_for without evaluating or walking the document again.
+        for need in &self.missing_at_record {
+            let supplied = match need {
+                Need::Image(media) => self.images.contains_key(media),
+                Need::Svg(media) => self.svgs.contains_key(media),
+                Need::Model(media) => self.scenes.has(media),
+                Need::VideoFrame(path, _) | Need::EditFrame(path, _) => self.videos.contains_key(path),
+                Need::Effect(asset) => self.shaders.has_source(asset),
+            };
+            if !supplied {
+                need.hash(&mut mark);
+            }
+        }
+        effects_ready.hash(&mut mark);
+        self.scenes.ready().hash(&mut mark);
+        self.inexact.hash(&mut mark);
+        self.shutter_progress().hash(&mut mark);
+        self.scenes3d.hash_progress(&mut mark);
+        LoadProgress {
+            working: self.scenes3d.loading() || self.environment_pending() || !effects_ready || cx.draw_shaders_pending(),
+            mark: mark.finish(),
+        }
     }
 
     /// Draw each Scene3D layer's coverage id map with its frames from the

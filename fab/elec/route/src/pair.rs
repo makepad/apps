@@ -147,7 +147,7 @@ fn ends(track: &Track) -> impl Iterator<Item = (Anchor, P)> {
     last.into_iter().flat_map(move |seg| [(anchor(0, 0), start), (anchor(seg, OnTrack::ONE), end)])
 }
 
-fn terminal(board: &Board, anchor: Anchor) -> Option<(NetId, P, LayerSet)> {
+pub(crate) fn terminal(board: &Board, anchor: Anchor) -> Option<(NetId, P, LayerSet)> {
     match anchor {
         Anchor::Pad { placed, pad } => {
             let part = board.placed_item(placed)?;
@@ -1073,6 +1073,49 @@ mod tests {
         route.waypoints.clear();
         route.to = Endpoint::Anchor(a);
         assert_eq!(run(&board, &route).err().as_deref(), Some("the pair arrives swapped; it needs a layer change"));
+    }
+
+    #[test]
+    fn pair_gesture_follows_the_catalog_spine_and_truncates_both_legs() {
+        let (mut board, mut route) = fixture(None, [mm(0.2); 2], 0);
+        track(&mut board, NetId(2), mm(0.2), P::mm(14., 9.), P::mm(14., 17.));
+        let rules = Arc::new(resolve_rules(&board, None));
+        let Endpoint::Anchor(start) = route.from else { unreachable!() };
+        let mate_start = mate_anchor(&board, Pair::resolve(&board, &rules, route.net).unwrap(), start).unwrap();
+        let mate_start_at = board.anchor_pos(mate_start).unwrap();
+        let kind = GestureKind::RoutePair { mate: NetId(0), mate_start, mate_start_at };
+        let mut g = Gesture::new(kind, board.unit, board.generation, start, board.anchor_pos(start).unwrap(), LayerId::F_CU);
+        g.net = Some(route.net);
+        let conn = Arc::new(connect(&board, &[]));
+        let base = Base::new(Arc::new(board), rules, conn, Arc::default());
+        let world = RBase::build(&base.board);
+        let mut state = crate::head::GestureState::default();
+        route.layer = Some(g.layer);
+        for (i, end) in [P::mm(10., 10.), P::mm(12., 12.), P::mm(16., 12.)].into_iter().enumerate() {
+            g.push_trail(end, 0);
+            route.to = Endpoint::Point(end);
+            let expected = run(&base.board, &route).unwrap();
+            let sample = GestureSample { id: GestureId(7), seq: i as u64 + 1, gesture: g.clone() };
+            let p = crate::head::answer(&base, &world, &sample, &mut state, ProposalId(i as u32)).proposal().unwrap();
+            assert!(p.verified && p.last);
+            assert_eq!(p.ops, expected.ops());
+            assert_eq!(p.pair.as_ref(), Some(&expected.report));
+            assert_eq!(expected.report.blocked.is_some(), i == 2);
+            if let Some(block) = expected.report.blocked {
+                assert_eq!(block.source, BlockSource::Board);
+                for item in expected.p.iter().chain(&expected.n) {
+                    let Item::Track(t) = item else { panic!("expected a track") };
+                    assert_eq!(t.ends[1], Anchor::Free);
+                    assert!(t.path.end().x < mm(14.));
+                }
+            }
+            route.waypoints.push(end);
+        }
+        if let GestureKind::RoutePair { mate_start_at, .. } = &mut g.kind { mate_start_at.x += 1; }
+        let sample = GestureSample { id: GestureId(7), seq: 4, gesture: g };
+        let refused = crate::head::answer(&base, &world, &sample, &mut state, ProposalId(4)).proposal().unwrap();
+        assert!(refused.ops.is_empty() && !refused.verified);
+        assert!(matches!(crate::worker::gesture_event(&base, refused), crate::RouteEvent::Refused(r) if r.text.contains("changed")));
     }
 
     #[test]

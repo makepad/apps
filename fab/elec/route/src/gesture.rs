@@ -29,6 +29,8 @@ impl GestureId {
 pub enum GestureKind {
     /// Route a track from `Gesture::start` toward the cursor (the head, E6 3.1).
     Route,
+    /// Draw both legs from the two terminals held at press, following the cursor trail.
+    RoutePair { mate: NetId, mate_start: Anchor, mate_start_at: P },
     /// Drag segment `seg` of `track` (E6 3.3).
     DragSeg { track: ItemId, seg: u32 },
     /// Drag the vertex `vertex` of `track` (0 is the path's start).

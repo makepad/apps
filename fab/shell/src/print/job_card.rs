@@ -358,10 +358,13 @@ fn saved_view(job: &CommittedJob, p: &PrintState, now: f64) -> JobView {
     v.attention = matches!(job.state, JobState::Failed(_));
     v.start = job.state == JobState::Queued;
     v.remove = job.state == JobState::Queued;
-    if v.start {
-        v.virtual_speed = p.printer.as_deref()
-            .filter(|printer| p.job_destination_matches(m, printer))
-            .and_then(|printer| speed_before_start(p, printer));
+    if let Some(printer) = p.printer.as_deref().filter(|printer| p.job_destination_matches(m, printer)) {
+        v.virtual_speed = match job.state {
+            // Fab marks the job sent before the link worker publishes its first report.
+            JobState::Sent if printer.virtual_printer => Some(printer.virtual_speed),
+            JobState::Preparing | JobState::Queued => speed_before_start(p, printer),
+            _ => None,
+        };
     }
     let mut times = Vec::new();
     if !matches!(job.state, JobState::Queued | JobState::Preparing | JobState::EndedUnseen) {
@@ -542,10 +545,7 @@ mod tests {
         let speed = Speed::Times(60.0);
         let mut p = state(&[IDLE], None);
         p.links.picked = PrinterChoice::Real("Sim".into());
-        let printer = Arc::make_mut(p.printer.as_mut().unwrap());
-        printer.virtual_printer = true;
-        printer.virtual_speed = speed;
-        let meta = JobMeta { id: "block".into(), printer: Some("printer:Sim".into()), virtual_printer: true, ..Default::default() };
+        let meta = JobMeta { id: "block".into(), name: "block".into(), printer: Some("printer:Sim".into()), ..Default::default() };
         p.follow.picked = Some(meta.id.clone());
         p.follow.jobs.push(CommittedJob { meta: Arc::new(meta), state: JobState::Queued, ..Default::default() });
 
@@ -554,6 +554,11 @@ mod tests {
             assert!(queued.start, "the selected job is queued");
             (queued.virtual_speed, speed_before_start(p, p.printer.as_deref().unwrap()))
         };
+        assert_eq!(speeds(&p), (None, None), "a real link hides speed on both pre-start cards");
+        let printer = Arc::make_mut(p.printer.as_mut().unwrap());
+        printer.virtual_printer = true;
+        printer.virtual_speed = speed;
+        Arc::make_mut(&mut p.follow.jobs[0].meta).virtual_printer = true;
         assert_eq!(speeds(&p), (Some(speed), Some(speed)), "both cards show the idle virtual link's speed");
         p.links.picked = PrinterChoice::Real("Other".into());
         assert_eq!(speeds(&p), (None, Some(speed)), "a job queued for another destination has no speed row");
@@ -561,11 +566,44 @@ mod tests {
         Arc::make_mut(p.printer.as_mut().unwrap()).job = Some(JobStatus { name: "other".into(), file: "other.3mf".into(), stage: JobStage::Starting });
         assert_eq!(speeds(&p), (None, None), "a busy virtual link hides speed on both pre-start cards");
 
-        let printer = Arc::make_mut(p.printer.as_mut().unwrap());
-        printer.job = None;
-        printer.virtual_printer = false;
-        Arc::make_mut(&mut p.follow.jobs[0].meta).virtual_printer = false;
-        assert_eq!(speeds(&p), (None, None), "a real link hides speed on both pre-start cards");
+        Arc::make_mut(p.printer.as_mut().unwrap()).job = None;
+        p.follow.picked = None;
+        p.follow.jobs[0].state = JobState::Preparing;
+        p.sending = Some("block".into());
+        let card = |p: &PrintState| job_view(p, 0.0).unwrap();
+        let saved_speed = |p: &PrintState| saved_view(&p.follow.jobs[0], p, 0.0).virtual_speed;
+        assert_eq!(card(&p).virtual_speed, Some(speed), "the virtual job keeps its speed while packaging");
+        assert_eq!(saved_speed(&p), Some(speed), "the same job picked while packaging offers the same speed");
+
+        // The send was queued on the link worker. The UI still has its previous idle report.
+        p.sending = None;
+        p.follow.jobs[0].state = JobState::Sent;
+        p.follow.jobs[0].link_send = 1;
+        let sent = card(&p);
+        assert_eq!(sent.phase, "On its way to the printer");
+        assert_eq!(sent.virtual_speed, Some(speed), "the sent virtual job keeps its speed before the first printer report");
+
+        for (stage, gcode) in [
+            (JobStage::Starting, "IDLE"),
+            (JobStage::Accepted, "IDLE"),
+            (JobStage::Accepted, "PREPARE"),
+            (JobStage::Printing, "RUNNING"),
+        ] {
+            let printer = Arc::make_mut(p.printer.as_mut().unwrap());
+            printer.job_sends = 1;
+            printer.job = Some(JobStatus { name: "block".into(), file: "block.gcode.3mf".into(), stage: stage.clone() });
+            Arc::make_mut(&mut printer.state).gcode_state = Some(gcode.into());
+            let live = card(&p);
+            assert!(live.running, "the link is reporting {stage:?} / {gcode}");
+            assert_eq!(live.virtual_speed, Some(speed), "the virtual job keeps its speed at {stage:?} / {gcode}");
+        }
+
+        assert_eq!(saved_speed(&p), Some(speed), "a sent job in the list can control its busy virtual link");
+        p.links.picked = PrinterChoice::Real("Other".into());
+        assert_eq!(saved_speed(&p), None, "a sent job for another destination cannot control this link");
+        p.links.picked = PrinterChoice::Real("Sim".into());
+        p.follow.jobs[0].state = JobState::Finished;
+        assert_eq!(saved_speed(&p), None, "a finished job in the list cannot control this link");
     }
 
     #[test]

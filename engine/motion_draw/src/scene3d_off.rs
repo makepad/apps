@@ -29,6 +29,12 @@ impl Scenes3d {
         String::new()
     }
 
+    pub fn loading(&self) -> bool {
+        false
+    }
+
+    pub(super) fn hash_progress(&self, _mark: &mut impl std::hash::Hasher) {}
+
     pub fn painted(&self, _cx: &Cx) -> bool {
         true
     }

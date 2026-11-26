@@ -1332,6 +1332,11 @@ impl MotionDraw {
         } else {
             self.canvas(cx, rest, clear, None)
         };
+        // A sub-frame uses this answer before the shutter adds its texture.
+        if let Some(path) = self.scenes3d.waiting_document() {
+            self.inexact = format!("Scene3D {path} is loading");
+            return (texture, false, asked);
+        }
         (texture, exact, asked)
     }
 

@@ -167,7 +167,7 @@ const ARGS: &[(&str, &str)] = &[
     ("doc_patch", r#"{"path": "slides/guard_plate.splash", "edits": [{"old": "Text{text: \"Guard\" size: 48 at: vec2(40, 40) color: #ffffff}", "new": "Text{text: \"Guarded\" size: 48 at: vec2(40, 40) color: #ffffff}"}]}"#),
     ("doc_rename", r#"{"from": "slides/guard_plate.splash", "to": "slides/guarded_plate.splash"}"#),
     ("add_slide", r#"{"kind": "blank"}"#),
-    ("add_layer", r#"{"index": 0, "kind": "camera", "device": 0}"#),
+    ("add_layer", r#"{"index": 0, "kind": "camera", "device": "@test_pattern"}"#),
     ("set_slide", r#"{"index": 0, "target_seconds": 30}"#),
     ("set_deck_target", r#"{"seconds": 60}"#),
     ("doc_delete", r#"{"path": "slides/guarded_plate.splash"}"#),
@@ -356,6 +356,9 @@ fn config() -> TestConfig {
     }
     config.env.insert("MAKEPAD_MUTE".to_string(), "1".to_string());
     config.env.insert("MAKEPAD_AI_PROVIDER".to_string(), "none".to_string());
+    // No model command line on any box (ABSENT's cut_panel_make): an override that names no file
+    // stops the CLI lookup there, so a box with `claude` installed never runs it from this test.
+    config.env.insert("CLAUDE_CODE_PATH".to_string(), scratch.join("no-model-cli").display().to_string());
     // The installable fonts the cut cards' plates set text in (Archivo, Cormorant), as a person
     // who installed them has: the fresh home has none, and a plate naming one is an error.
     config.env.insert("MAKEPAD_FONTS_DIR".to_string(), concat!(env!("CARGO_MANIFEST_DIR"), "/../../../apps/engine/motion/tests/fonts").to_string());

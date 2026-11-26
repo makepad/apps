@@ -337,6 +337,28 @@ fn display_cases(b: &mut Batch) {
         }
     });
 
+    // The batch's first use of this generator preset takes the cold load path.
+    let preset = b.source("cold_scene_preset", r#"use mod.motion.*; use mod.scene;
+        Motion{size: vec2(64, 64) duration: 1.0 background: #000000 layers: [
+            Scene3D{name: "cold_preset" size: vec2(64, 64) environment: @hdri_three_point
+                camera: Camera{position: vec3(0, 0, 4) target: vec3(0, 0, 0) fov: 38}
+                children: [scene.Mesh{geometry: scene.SphereGeometry{radius: 0.6} material: scene.MeshBasicMaterial{color: #ff0000}}]}]}"#, "0", 64);
+    b.case("a scene's first preset bake", move |r, f| {
+        for (operation, count) in makepad_core_util::ui_thread::violations() {
+            if operation == "a generator preset's environment bake" {
+                f.push(format!("{operation} ran on the UI thread {count} time(s)"));
+            }
+        }
+        if r.files(preset).len() != 1 || !r.errors(preset).is_empty() {
+            f.push(format!("expected one rendered scene frame: {}", r.text(preset)));
+            return;
+        }
+        let center = r.image(preset, 0).at(0.5, 0.5);
+        if center[0] < 150 || center[1] > 100 || center[2] > 100 {
+            f.push(format!("the red sphere should cover the black backdrop at the center, got {center:?}"));
+        }
+    });
+
     // A point light by a mirror floor: the floor's reflection draws the
     // scene again from the mirrored camera, as a view of the scene's draw.
     // The sphere above the mirror is lit as without it, its image in the

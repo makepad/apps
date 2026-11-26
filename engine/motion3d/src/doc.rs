@@ -2,6 +2,7 @@
 //! into a [`SceneDef`] (building geometry, loading models, fonts, images and
 //! environments once), and keep the VM for the document's closures.
 
+use makepad_core_util::ui_thread::WorkerOnly;
 use makepad_script_compute_sched::kernel::KernelExt;
 use crate::anim::{Anim, ScriptEval};
 use makepad_render_material::ibl::{EnvMap, EnvPreset};
@@ -203,11 +204,30 @@ enum SceneVm {
     Doc(Arc<dyn SceneVmHost>),
 }
 
+thread_local! {
+    static SCENE_VM_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(debug_assertions)]
+struct SceneVmCall;
+
+#[cfg(debug_assertions)]
+impl Drop for SceneVmCall {
+    fn drop(&mut self) {
+        SCENE_VM_DEPTH.set(SCENE_VM_DEPTH.get() - 1);
+    }
+}
+
 impl SceneVm {
     /// Run `f` with the VM; `audio`: closures read `music(@m)` as these live
     /// levels (while `f` runs).
     fn with<R>(&mut self, audio: Option<AudioNow>, f: impl FnOnce(&mut ScriptVm) -> R) -> R {
         let run = move |vm: &mut ScriptVm| {
+            #[cfg(debug_assertions)]
+            let _call = {
+                SCENE_VM_DEPTH.set(SCENE_VM_DEPTH.get() + 1);
+                SceneVmCall
+            };
             if let Some(h) = crate::script::host_mut(vm) {
                 h.evaluating = audio.is_some();
                 if let Some(now) = audio {
@@ -442,6 +462,7 @@ impl Scene3dDoc {
     /// Read `object` (a `Scene3D{..}`) in `vm`; the shared half of the loads.
     fn read_from(mut vm: SceneVm, object: Option<ScriptObject>, o: ReadOptions) -> Result<Scene3dDoc, Vec<Diagnostic>> {
         let ReadOptions { source, resolver, bpm, origin_file, host_fields, line_offset, col_shift, shift, read_at_load } = o;
+        let mut cx = LoadCx { resolver, source, glbs: HashMap::new(), node_names: Vec::new(), models: Vec::new(), budget: Default::default(), hdri_site: None };
         // Reading runs document code too (builders, parametric functions):
         // bounded like the evaluation.
         let (result, report) = vm.with(None, |vm| vm.eval_bounded(&EvalLimits::DOC_LOAD, |vm| {
@@ -460,33 +481,44 @@ impl Scene3dDoc {
                 return Err(r.diagnostics);
             }
             let root = r.vm.bx.heap_mut().new_object_ref(obj);
-            let mut cx = LoadCx { resolver, source, glbs: HashMap::new(), node_names: Vec::new(), models: Vec::new(), budget: Default::default() };
             let def = parse_scene(&mut r, &mut cx, obj);
             let closures = std::mem::take(&mut r.closures);
-            Ok((def, r.diagnostics, closures, root, cx.models))
+            // Collect this parse's model messages before another scene uses the VM.
+            let said = crate::script::host(r.vm).map(|h| std::mem::take(&mut *h.model_messages.borrow_mut())).unwrap_or_default();
+            Ok((def, r.diagnostics, closures, root, said))
         }));
         if let Some(limit) = report.limit() {
+            vm.with(None, |_| drop(result));
             return Err(vec![script_error(&limit, line_offset, shift)]);
         }
-        let mut result = result?;
-        for d in &mut result.1 {
+        let (def, warnings, closures, root, said) = result?;
+        // The document owns its VM roots during map resolution, including on a
+        // failed file read or an unwind (its Drop releases them under the lock).
+        let mut doc = Scene3dDoc { def, warnings, vm, closures, _root: Some(root), eval_errors: Vec::new(), exact_t: None, audio: None, physics: None, models: std::mem::take(&mut cx.models), read_at_load };
+        if let Some(env) = &mut doc.def.environment {
+            match environment_map(&env.source, &mut cx) {
+                Ok(map) => {
+                    env.key = env_key(&env.source, &map);
+                    env.map = map;
+                }
+                Err(diagnostic) => doc.warnings.push(diagnostic),
+            }
+        }
+        for d in &mut doc.warnings {
             d.loc.line += shift;
         }
-        let (def, mut diagnostics, closures, root, models) = result;
-        // What the model builders said (an unknown option, a spec warning).
-        let said: Vec<String> = vm.with(None, |vm| crate::script::host(vm).map(|h| std::mem::take(&mut *h.model_messages.borrow_mut())).unwrap_or_default());
-        diagnostics.extend(said.into_iter().map(|m| Diagnostic::warning(Loc { line: 1, col: 1 }, "mod.model", m)));
-        if diagnostics.iter().any(|d| d.is_error()) {
-            return Err(diagnostics);
+        doc.warnings.extend(said.into_iter().map(|m| Diagnostic::warning(Loc { line: 1, col: 1 }, "mod.model", m)));
+        if doc.warnings.iter().any(|d| d.is_error()) {
+            return Err(std::mem::take(&mut doc.warnings));
         }
         // A standalone VM is frozen from here on: a frame's closures read the
         // document but cannot keep state in it, so frames are pure functions
         // of their arguments and can be evaluated in any order. (A Motion
         // document's VM was frozen as it loaded: the scene's closures are
         // among what it holds.)
-        if let SceneVm::Own(_) = &vm {
-            let roots: Vec<ScriptValue> = std::iter::once(root.as_object().into()).chain(closures.iter().map(|c| c.as_object().into())).collect();
-            vm.with(None, |vm| {
+        if let SceneVm::Own(_) = &doc.vm {
+            let roots: Vec<ScriptValue> = doc._root.iter().chain(&doc.closures).map(|r| r.as_object().into()).collect();
+            doc.vm.with(None, |vm| {
                 vm.freeze_document(&roots);
                 // What `memo()` kept while it loaded refers into this VM: it
                 // goes now, under the VM's lock (a worker loads, the UI thread
@@ -494,8 +526,8 @@ impl Scene3dDoc {
                 crate::script::memo_clear();
             });
         }
-        let physics = def.physics.clone().map(crate::physics::PhysicsRuntime::new);
-        Ok(Scene3dDoc { def, warnings: diagnostics, vm, closures, _root: Some(root), eval_errors: Vec::new(), exact_t: None, audio: None, physics, models, read_at_load })
+        doc.physics = doc.def.physics.clone().map(crate::physics::PhysicsRuntime::new);
+        Ok(doc)
     }
 
     /// Whether this document, loaded with `old` inputs, shows `new` by
@@ -668,6 +700,8 @@ pub(crate) struct LoadCx<'a> {
     /// Decoded bytes of this load, charged by the decoders before they
     /// allocate.
     budget: makepad_platform::resource_resolver::DecodeBudget,
+    /// Source of a file environment's diagnostic after the VM has been released.
+    hdri_site: Option<(Loc, String)>,
 }
 
 /// Number `node` and the nodes below it depth first, from `next`.
@@ -801,11 +835,7 @@ fn parse_scene(r: &mut Reader, cx: &mut LoadCx, obj: ScriptObject) -> SceneDef {
             background = Some(Anim::Const(lin(bg)));
         }
         if environment.is_none() {
-            if let Some(p) = env {
-                let map = Arc::new(EnvMap::procedural(&p, 512, 1.0, 0.0));
-                let source = EnvSource::Preset(p);
-                environment = Some(EnvironmentDef { key: env_key(&source, &map), source, map, intensity: Anim::Const([1.0]), rotation: Anim::Const([0.0]), background: false, blur: 0.5, background_intensity: Anim::Const([1.0]) });
-            }
+            environment = env.map(|p| pending_environment(EnvSource::Preset(p)));
         }
         if !contains_light(&root) {
             let v = r.vm.eval(ScriptMod::new("", "", &(format!("motion3d://look/{l:?}")), 0, 0, &(format!("{SCENE_PRELUDE}{rig}")), &[]));
@@ -828,8 +858,7 @@ fn parse_scene(r: &mut Reader, cx: &mut LoadCx, obj: ScriptObject) -> SceneDef {
         // studio environment and say so.
         let loc = r.loc(obj);
         r.warn(loc, "Scene3D", "no lights and no environment: using Environment{preset: @studio}", Some("add `environment: Environment{preset: @studio}` or lights: [DirectionalLight{...}]".into()));
-        let map = Arc::new(EnvMap::procedural(&EnvPreset::Studio, 512, 1.0, 0.0));
-        def.environment = Some(EnvironmentDef { source: EnvSource::Preset(EnvPreset::Studio), key: env_key(&EnvSource::Preset(EnvPreset::Studio), &map), map, intensity: Anim::Const([1.0]), rotation: Anim::Const([0.0]), background: false, blur: 0.5, background_intensity: Anim::Const([1.0]) });
+        def.environment = Some(pending_environment(EnvSource::Preset(EnvPreset::Studio)));
     }
     def
 }
@@ -851,7 +880,7 @@ fn env_key(source: &EnvSource, map: &EnvMap) -> u64 {
 /// looks (`@studio` .. `@gradient`, as always), else an HDRI generator
 /// preset by its Scene3D name (`@hdri_golden_hour`,
 /// `makepad_hdri_engine::PRESET_ENVIRONMENTS`). Nothing is made here: its
-/// map is [`named_environment`]'s.
+/// map is resolved by [`environment_map`] after parsing.
 fn environment_source(name: &str) -> Option<EnvSource> {
     if let Some(p) = EnvPreset::by_name(name) {
         return Some(EnvSource::Preset(p));
@@ -865,31 +894,38 @@ fn generator_preset(name: &str) -> Option<makepad_hdri_engine::HdriParams> {
     makepad_hdri_engine::presets::preset(name.strip_prefix(makepad_hdri_engine::HDRI_PREFIX)?)
 }
 
-/// The environment a Scene3D `@name` stands for ([`environment_source`]),
-/// with its map.
-fn named_environment(name: &str) -> Option<(EnvSource, Arc<EnvMap>)> {
-    let source = environment_source(name)?;
-    let map = match &source {
-        EnvSource::Preset(p) => Arc::new(EnvMap::procedural(p, 512, 1.0, 0.0)),
-        EnvSource::HdriPreset(name) => hdri_preset_map(name, &generator_preset(name)?),
-        EnvSource::Hdri(_) => unreachable!("a name never stands for a file"),
-    };
-    Some((source, map))
+/// The parser records the source. Only `read_from` sees this empty map.
+fn pending_environment(source: EnvSource) -> EnvironmentDef {
+    static EMPTY: std::sync::OnceLock<Arc<EnvMap>> = std::sync::OnceLock::new();
+    let map = EMPTY.get_or_init(|| Arc::new(EnvMap { width: 0, height: 0, data: Vec::new() })).clone();
+    EnvironmentDef { source, map, key: 0, intensity: Anim::Const([1.0]), rotation: Anim::Const([0.0]), background: false, blur: 0.5, background_intensity: Anim::Const([1.0]) }
+}
+
+fn environment_map(source: &EnvSource, cx: &mut LoadCx) -> Result<Arc<EnvMap>, Diagnostic> {
+    debug_assert!(SCENE_VM_DEPTH.get() == 0, "an environment map made under the document's VM lock");
+    match source {
+        EnvSource::Preset(preset) => Ok(Arc::new(EnvMap::procedural(preset, 512, 1.0, 0.0))),
+        EnvSource::HdriPreset(name) => Ok(hdri_preset_map(name, &generator_preset(name).expect("a resolved generator preset"))),
+        EnvSource::Hdri(media) => cx.resolver.load(media).and_then(|bytes| load_hdr_engine(&bytes, &mut cx.budget)).map(Arc::new).map_err(|e| {
+            let (loc, path) = cx.hdri_site.take().expect("a parsed HDRI file has a source location");
+            Diagnostic::error(loc, path, format!("the HDRI did not load: {e}")).hint("give a Radiance .hdr file (file(\"studio.hdr\") or asset(id, rev)), or use `preset: @studio`")
+        }),
+    }
 }
 
 /// A generator preset's map, baked once per process at
-/// `PROCEDURAL_HDRI_WIDTH`: a document loads again
-/// on every edit, and a bake takes up to half a second (a sky in release, one
-/// thread; a document loads on its caller's thread, so the rows run in a
-/// plain loop). The twelve presets hold at most 96 MiB. The whole map, key
+/// `PROCEDURAL_HDRI_WIDTH`: a document loads again on every edit and a
+/// weather preset can take minutes to bake. The whole map, key
 /// and all, as the generator exports it: Scene3D lights through its
 /// environment and its own lights and declares no `Environment.sun`, so the
 /// renderer lights with all of it, as it does a `.hdr`.
 fn hdri_preset_map(name: &'static str, params: &makepad_hdri_engine::HdriParams) -> Arc<EnvMap> {
     static BAKED: std::sync::Mutex<Option<HashMap<&'static str, Arc<EnvMap>>>> = std::sync::Mutex::new(None);
+    static PRESET_BAKE: WorkerOnly = WorkerOnly::new("a generator preset's environment bake");
     if let Some(map) = BAKED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|baked| baked.get(name)) {
         return map.clone();
     }
+    PRESET_BAKE.check();
     let (map, _key) = makepad_hdri_engine::envmap::bake_env_map(params, makepad_hdri_engine::PROCEDURAL_HDRI_WIDTH, |n, f| (0..n).for_each(f));
     // Two loads that baked at once keep the first map, so every document
     // hands the renderer the same one.
@@ -922,8 +958,8 @@ fn parse_environment(r: &mut Reader, cx: &mut LoadCx, v: ScriptValue, path: &str
     let Some(o) = v.as_object().filter(|_| r.kind(v).as_deref() == Some("environment")) else {
         // `environment: @studio` shorthand.
         if let Some(id) = v.as_id() {
-            if let Some((source, map)) = named_environment(&id.to_string()) {
-                return Some(EnvironmentDef { key: env_key(&source, &map), source, map, intensity: Anim::Const([1.0]), rotation: Anim::Const([0.0]), background: false, blur: 0.5, background_intensity: Anim::Const([1.0]) });
+            if let Some(source) = environment_source(&id.to_string()) {
+                return Some(pending_environment(source));
             }
         }
         let loc = v.as_object().map(|o| r.loc(o)).unwrap_or_default();
@@ -937,15 +973,9 @@ fn parse_environment(r: &mut Reader, cx: &mut LoadCx, v: ScriptValue, path: &str
     let blur = r.f32(o, path, "blur", 0.0).clamp(0.0, 1.0);
     let background_intensity = r.anim::<1>(o, path, "background_intensity", [1.0], Semantic::Plain);
     let hdri = r.media(o, path, "hdri").or_else(|| r.media(o, path, "src"));
-    let (source, map) = if let Some(m) = hdri {
-        match cx.resolver.load(&m).and_then(|b| load_hdr_engine(&b, &mut cx.budget)) {
-            Ok(map) => (EnvSource::Hdri(m), Arc::new(map)),
-            Err(e) => {
-                let loc = r.loc(o);
-                r.error(loc, &format!("{path}.hdri"), format!("the HDRI did not load: {e}"), Some("give a Radiance .hdr file (file(\"studio.hdr\") or asset(id, rev)), or use `preset: @studio`".into()));
-                return None;
-            }
-        }
+    let source = if let Some(m) = hdri {
+        cx.hdri_site = Some((r.loc(o), format!("{path}.hdri")));
+        EnvSource::Hdri(m)
     } else {
         let name = r.id(o, "preset").unwrap_or_else(|| "studio".into());
         if r.has(o, "top") || name == "gradient" {
@@ -954,21 +984,20 @@ fn parse_environment(r: &mut Reader, cx: &mut LoadCx, v: ScriptValue, path: &str
             let horizon = c(r, "horizon", [0.8, 0.8, 0.9, 1.0]);
             let bottom = c(r, "bottom", [0.1, 0.1, 0.1, 1.0]);
             let preset = EnvPreset::Gradient { top: [top[0], top[1], top[2]], horizon: [horizon[0], horizon[1], horizon[2]], bottom: [bottom[0], bottom[1], bottom[2]] };
-            let map = Arc::new(EnvMap::procedural(&preset, 512, 1.0, 0.0));
-            (EnvSource::Preset(preset), map)
+            EnvSource::Preset(preset)
         } else {
-            match named_environment(&name) {
+            match environment_source(&name) {
                 Some(found) => found,
                 None => {
                     let loc = r.loc(o);
                     let names: Vec<String> = makepad_render::PROCEDURAL_ENVIRONMENTS.iter().chain(makepad_hdri_engine::PRESET_ENVIRONMENTS).map(|n| format!("@{n}")).collect();
                     r.error(loc, &format!("{path}.preset"), format!("no environment preset `@{name}`"), Some(format!("one of {}", names.join(" "))));
-                    named_environment("studio").expect("studio is a look")
+                    EnvSource::Preset(EnvPreset::Studio)
                 }
             }
         }
     };
-    Some(EnvironmentDef { key: env_key(&source, &map), source, map, intensity, rotation, background, blur, background_intensity })
+    Some(EnvironmentDef { intensity, rotation, background, blur, background_intensity, ..pending_environment(source) })
 }
 
 fn parse_fog(r: &mut Reader, v: ScriptValue, path: &str) -> Option<FogDef> {

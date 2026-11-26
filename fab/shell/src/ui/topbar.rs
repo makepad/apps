@@ -866,8 +866,9 @@ mod tests {
                 }
             }
             if job {
-                let line = bar.widget(&cx, ids!(strip.pop.line));
-                let cancel = bar.widget(&cx, ids!(strip.pop.cancel));
+                // The pop's own line and cancel, not a job row's.
+                let pop = bar.widget(&cx, ids!(strip.pop));
+                let (line, cancel) = (pop.child(id!(line)), pop.child(id!(cancel)));
                 let line_rect = line.area().rect(&cx);
                 let cancel_rect = cancel.area().rect(&cx);
                 assert!(line_rect.size.x > 0.0 && right.pos.x + right.size.x <= line_rect.pos.x + 0.001,

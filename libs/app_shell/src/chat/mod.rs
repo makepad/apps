@@ -241,7 +241,8 @@ impl ChatDock {
     /// The panel, once the window has it.
     pub fn panel(&mut self, cx: &mut Cx, window: &WidgetRef) -> Option<WidgetRef> {
         if self.panel.is_none() {
-            let panel = window.widget(cx, ids!(ai_chat));
+            // By its splitter: every `Window` also holds an `ai_chat` slot.
+            let panel = window.widget(cx, ids!(chat_split.ai_chat));
             if panel.is_empty() {
                 return None;
             }

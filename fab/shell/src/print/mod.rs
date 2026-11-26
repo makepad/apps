@@ -1739,6 +1739,7 @@ pub struct VirtualControls {
 /// Labels for the link and reset menus, and any reason the last change was refused.
 #[derive(Default)]
 pub struct PrinterPicker {
+    pub disconnected: bool,
     pub choices: Vec<(PrinterChoice, String)>,
     pub picked: PrinterChoice,
     /// The selected menu label, shared by successive draws.
@@ -1755,6 +1756,8 @@ pub struct PrinterPicker {
 pub enum PrintAction {
     /// Switch which printer reports to this panel.
     LinkPrinter(PrinterChoice),
+    /// Choose a configured printer’s link mode.
+    PrinterMode(String, bool),
     MakeTwin(String),
     /// Change the feed paths of the linked virtual printer.
     VirtualLayout { kind: makepad_fab_settings::virtual_printer::Kind, heads: usize, trays: usize, tpu: bool },

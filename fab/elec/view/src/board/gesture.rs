@@ -125,7 +125,14 @@ fn copper(board: &Board, hit: &Hit, p: P, reach: Nm, active: LayerId) -> Press {
 pub(crate) fn snap_target(board: &Board, hits: &[Hit], g: &Gesture) -> Option<(Anchor, P, String)> {
     let net = g.net?;
     for hit in hits {
-        if hit.layer != g.layer || hit.net != Some(net) || !matches!(hit.tag.role, Role::Pad | Role::Via | Role::Track) {
+        if hit.layer != g.layer || !matches!(hit.tag.role, Role::Pad | Role::Via | Role::Track) {
+            continue;
+        }
+        let eligible = match g.kind {
+            GestureKind::RoutePair { mate, .. } => hit.tag.role == Role::Pad && (hit.net == Some(net) || hit.net == Some(mate)),
+            _ => hit.net == Some(net),
+        };
+        if !eligible {
             continue;
         }
         let target = match (hit.tag.role, board.locate(hit.tag.item)) {
@@ -149,7 +156,7 @@ pub(crate) fn snap_target(board: &Board, hits: &[Hit], g: &Gesture) -> Option<(A
             }
             _ => continue,
         };
-        if target.0 != g.start {
+        if target.0 != g.start && !matches!(g.kind, GestureKind::RoutePair { mate_start, .. } if target.0 == mate_start) {
             return Some(target);
         }
     }
@@ -194,6 +201,17 @@ impl Routing {
         Self { id: next_gesture_id(), g, seq: 0, answer: None, answered: None, target: None, ending: None, grip }
     }
 
+    pub(crate) fn pair(board: &Board, rules: &fab_elec_board::RuleMatrix, press: Press) -> Result<Option<Self>, String> {
+        use fab_elec_route::pair::{mate_anchor, Pair};
+        let Press::Route { start: start @ Anchor::Pad { .. }, at, net, layer } = press else { return Ok(None) };
+        let Some((mate, _)) = rules.partner(net) else { return Ok(None) };
+        let mate_start = mate_anchor(board, Pair::resolve(board, rules, net)?, start)?;
+        let mate_start_at = board.anchor_pos(mate_start).ok_or("the mate endpoint has moved")?;
+        let mut g = Gesture::new(GestureKind::RoutePair { mate, mate_start, mate_start_at }, board.unit, board.generation, start, at, layer);
+        g.net = Some(net);
+        Ok(Some(Self::new(g, P::ZERO)))
+    }
+
     pub(crate) fn tune(board: &Board, hit: (ItemId, OnTrack, usize), circuit: Arc<fab_elec_circuit::Circuit>) -> Option<Self> {
         let (track, at, from) = hit;
         let (ItemKind::Track, i) = board.locate(track)? else { return None };
@@ -236,7 +254,9 @@ impl Routing {
         }
         self.g.push_trail(p, tol);
         self.g.target = target.as_ref().map(|t| t.0);
-        self.g.cursor = target.as_ref().map_or(p, |t| t.1);
+        if !matches!(self.g.kind, GestureKind::RoutePair { .. }) {
+            self.g.cursor = target.as_ref().map_or(p, |t| t.1);
+        }
         self.target = target.map(|t| t.2);
         self.sample()
     }
@@ -269,7 +289,7 @@ impl Routing {
 
     /// Whether this gesture draws copper (snaps, keeps a trail, takes V, W and /), not drags it.
     pub(crate) fn draws(&self) -> bool {
-        matches!(self.g.kind, GestureKind::Route)
+        matches!(self.g.kind, GestureKind::Route | GestureKind::RoutePair { .. })
     }
 
     /// O(trail since the last leg + fixed leg geometry), copied by `Gesture::clone`.

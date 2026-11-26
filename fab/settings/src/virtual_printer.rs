@@ -2,7 +2,7 @@
 //! profile from that layout, or uses the catalogue machine that the printer stands in for.
 
 use crate::{family, machine::PLATES, profiles::RawPreset};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Write as _};
@@ -36,6 +36,8 @@ pub struct VirtualPrinter {
     pub name: String,
     pub title: String,
     pub source: Source,
+    /// Configured printer that owns this twin, in either mode.
+    pub configured_for: Option<String>,
     pub kind: Kind,
     pub heads: usize,
     pub slots: Vec<Slot>,
@@ -138,7 +140,7 @@ impl VirtualPrinter {
         let kind = match family.spools { family::Spools::Units => Kind::Nozzles, family::Spools::OnePerHead => Kind::Toolchanger };
         kind.check_heads(heads)?;
         let printer = Self {
-            name, title: format!("{preset} (virtual)"), kind, heads, slots: stock,
+            name, title: format!("{preset} (virtual)"), kind, heads, slots: stock, configured_for: None,
             source: Source::Twin { preset: preset.into(), model: model.into() },
         };
         Ok(printer.with_slots(kind, heads, places))
@@ -161,7 +163,7 @@ impl VirtualPrinter {
 
 pub fn presets() -> Vec<VirtualPrinter> {
     let printer = |name: &str, title: &str| VirtualPrinter {
-        name: name.into(), title: title.into(), source: Source::Generated, kind: Kind::Nozzles, heads: 1, slots: Vec::new(),
+        name: name.into(), title: title.into(), source: Source::Generated, configured_for: None, kind: Kind::Nozzles, heads: 1, slots: Vec::new(),
     };
     let mut printers: Vec<_> = [
         ("two-materials", "Two materials", Kind::Nozzles, 1, 2, false),
@@ -273,10 +275,12 @@ pub fn path() -> PathBuf { crate::home::user_home().join(".makepad/fab/virtual_p
 pub struct Saved {
     pub printers: Vec<VirtualPrinter>,
     pub picked: Option<String>,
+    /// Separate from the record so a missing twin still keeps its printer disconnected.
+    pub disconnected: BTreeSet<String>,
 }
 
 impl Default for Saved {
-    fn default() -> Self { Self { printers: presets(), picked: None } }
+    fn default() -> Self { Self { printers: presets(), picked: None, disconnected: BTreeSet::new() } }
 }
 
 fn valid_name(name: &str) -> bool {
@@ -298,16 +302,26 @@ fn tray_unit(label: &str) -> Result<Option<&str>, &'static str> {
     Ok(Some(letters))
 }
 
+pub fn valid_config(name: &str) -> bool {
+    !name.trim().is_empty() && !name.contains(['\t', '\r', '\n'])
+}
+
 impl Saved {
+    pub fn twin_for(&self, config: &str) -> Option<&VirtualPrinter> {
+        self.printers.iter().find(|p| p.configured_for.as_deref() == Some(config))
+    }
+
     pub fn to_text(&self) -> String {
         let mut text = String::new();
         if let Some(pick) = &self.picked { writeln!(text, "picked\t{pick}").unwrap(); }
+        for config in &self.disconnected { writeln!(text, "disconnected\t{config}").unwrap(); }
         for printer in &self.printers {
             let kind = match printer.kind { Kind::Nozzles => "nozzles", Kind::Toolchanger => "toolchanger" };
             writeln!(text, "printer\t{}\t{}\t{kind}\t{}", printer.name, printer.title, printer.heads).unwrap();
             if let Source::Twin { preset, model } = &printer.source {
                 writeln!(text, "twin\t{preset}\t{model}").unwrap();
             }
+            if let Some(config) = &printer.configured_for { writeln!(text, "configured\t{config}").unwrap(); }
             for slot in &printer.slots {
                 let path = match slot.path { SlotPath::Shared => "shared", SlotPath::Own => "own", SlotPath::Dedicated => "dedicated" };
                 let colour = slot.colour.map_or_else(|| "-".to_string(), |c| format!("{c:06X}"));
@@ -318,12 +332,15 @@ impl Saved {
     }
 
     pub fn parse(text: &str) -> Result<Self, String> {
-        let mut saved = Self { printers: Vec::new(), picked: None };
+        let mut saved = Self { printers: Vec::new(), picked: None, disconnected: BTreeSet::new() };
         let mut unit_heads = HashMap::new();
         let mut trays = std::collections::HashSet::new();
+        let mut configs = HashSet::new();
+        let mut titles = HashSet::new();
         let mut header = 0;
-        let check_slots = |p: &VirtualPrinter, line| {
-            if p.slots.is_empty() { Err(format!("line {line}: a printer needs at least one slot")) }
+        let mut check_slots = |p: &VirtualPrinter, line| {
+            if p.configured_for.is_none() && !titles.insert(p.title.clone()) { Err(format!("line {line}: duplicate printer title")) }
+            else if p.slots.is_empty() { Err(format!("line {line}: a printer needs at least one slot")) }
             else if p.kind == Kind::Toolchanger && p.slots.len() != p.heads { Err(format!("line {line}: each tool needs its own spool")) }
             else { Ok(()) }
         };
@@ -334,21 +351,33 @@ impl Saved {
                 ["picked", value] => {
                     if saved.picked.is_some() { return Err(bad("printer picked twice")); }
                     if !value.strip_prefix("virtual:").is_some_and(valid_name)
-                        && !value.strip_prefix("printer:").is_some_and(|name| !name.trim().is_empty()) {
+                        && !value.strip_prefix("printer:").is_some_and(valid_config) {
                         return Err(bad("expected virtual:<name> or printer:<name>"));
                     }
                     saved.picked = Some((*value).into());
                 }
+                ["disconnected", config] => {
+                    if !valid_config(config) || !saved.disconnected.insert((*config).into()) {
+                        return Err(bad("invalid or repeated disconnected printer"));
+                    }
+                }
+                ["configured", config] => {
+                    let p = saved.printers.last_mut().ok_or_else(|| bad("configured before twin"))?;
+                    if p.source == Source::Generated || p.configured_for.is_some() || !valid_config(config) || !configs.insert(*config) {
+                        return Err(bad("expected one configured printer per twin"));
+                    }
+                    p.configured_for = Some((*config).into());
+                }
                 ["printer", name, title, kind, heads] => {
                     if let Some(last) = saved.printers.last() { check_slots(last, header)?; }
                     if !valid_name(name) || title.trim().is_empty() { return Err(bad("invalid printer name or title")); }
-                    if saved.printers.iter().any(|p| p.name == *name || p.title == *title) { return Err(bad("duplicate printer name or title")); }
+                    if saved.printers.iter().any(|p| p.name == *name) { return Err(bad("duplicate printer name")); }
                     let kind = match *kind {
                         "nozzles" => Kind::Nozzles, "toolchanger" => Kind::Toolchanger, _ => return Err(bad("unknown printer kind")),
                     };
                     let heads = heads.parse().map_err(|_| bad("invalid head count"))?;
                     kind.check_heads(heads).map_err(bad)?;
-                    saved.printers.push(VirtualPrinter { name: (*name).into(), title: (*title).into(), source: Source::Generated, kind, heads, slots: Vec::new() });
+                    saved.printers.push(VirtualPrinter { name: (*name).into(), title: (*title).into(), source: Source::Generated, configured_for: None, kind, heads, slots: Vec::new() });
                     header = line_no;
                     unit_heads.clear();
                     trays.clear();
@@ -519,7 +548,22 @@ mod tests {
         assert_eq!(twin.slots[0].material, None);
         assert_eq!(twin.slots[1].material.as_deref(), Some("PLA"));
         assert!(builtin_presets(std::slice::from_ref(&twin)).iter().all(|p| p.kind != "machine"));
+        let mut configured = twin.clone();
+        configured.name = "configured-twin".into();
+        configured.configured_for = Some("Fixture".into());
+        saved.printers.push(configured.clone());
+        saved.disconnected.insert("Fixture".into());
         saved.printers.push(twin);
+        assert_eq!(Saved::parse(&saved.to_text()).unwrap(), saved);
+        saved.disconnected.clear();
+        assert_eq!(Saved::parse(&saved.to_text()).unwrap().twin_for("Fixture"), Some(&configured));
+        for name in ["", "a\tb", "a\rb", "a\nb"] {
+            assert!(!valid_config(name));
+            assert!(Saved::parse(&format!("disconnected\t{name}\n")).is_err());
+            assert!(Saved::parse(&saved.to_text().replace("configured\tFixture\n", &format!("configured\t{name}\n"))).is_err());
+        }
+        assert!(Saved::parse("disconnected\tFixture\ndisconnected\tFixture\n").is_err());
+        assert!(Saved::parse(&format!("{legacy}configured\tFixture\n")).is_err());
         save_to(&path, &saved).unwrap();
         saved.picked = Some("virtual:twin-1".into());
         save_to(&path, &saved).unwrap();

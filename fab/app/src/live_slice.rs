@@ -3924,8 +3924,9 @@ mod tests {
         use makepad_fab_slice::live::{Estimate, Streamed};
         let _hub = HUB_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let _cx = crate::cx_shared();
-        // Only a failure waits this long: on the pass path nothing waits on the clock.
-        const STUCK: std::time::Duration = std::time::Duration::from_secs(5);
+        // No wait here has a deadline. A deadlock like #3620's never returns: the runner's hang
+        // cut is its detector, and its stacks show each named thread at its gate or lock. A thread
+        // that ends without reaching its gate takes the gate down, so that wait fails at once.
         init_for_tests();
         // A live view is on and the engine off: the edits go the real way in, and no slice of
         // theirs fails or publishes in the middle of the test.
@@ -4013,7 +4014,8 @@ mod tests {
         let answered = |observed: &std::sync::mpsc::Receiver<(std::time::Instant, String, Option<Arc<PrintPreview>>, Option<Arc<LiveResult>>)>, live: bool| {
             let (mut sliced, mut published) = (0, !live);
             while sliced < 2 || !published {
-                let o = observed.recv_timeout(STUCK).unwrap_or_else(|_| panic!("{sliced} of the Print editor's 2 slices answered, the publication {}out", if published { "" } else { "not " }));
+                // (the observer's sender is the hub's: a missing answer hangs here, after `sliced` of 2)
+                let o = observed.recv().unwrap_or_else(|_| panic!("{sliced} of the Print editor's 2 slices answered, the publication {}out", if published { "" } else { "not " }));
                 sliced += (o.1 == "sliced false") as usize;
                 published |= o.1 == "live" && o.3.is_some();
             }
@@ -4036,13 +4038,17 @@ mod tests {
             preview(records_taker(1, None).expect("the view has a machine"));
         }).join().expect("every party once");
         let (finished, done) = std::sync::mpsc::channel::<(&'static str, bool)>();
-        let run = |name: &'static str, work: Box<dyn FnOnce() + Send>| {
+        // Each party on a thread named for it. One stopped at a gate that ends without reaching
+        // it (it panicked, or took another path) takes its gate down before it reports, so the
+        // round's wait for that gate fails at once and a later round's gate is never touched.
+        let run = |name: &'static str, gate: Option<&'static str>, work: Box<dyn FnOnce() + Send>| {
             let finished = finished.clone();
-            std::thread::spawn(move || {
+            std::thread::Builder::new().name(name.into()).spawn(move || {
                 gates::mark();
                 let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).is_ok();
+                if let Some(at) = gate { gates::disarm(at); }
                 let _ = finished.send((name, ok));
-            });
+            }).expect("a party's thread");
         };
         // Once here. The stress rig runs it FAB_GUARD_ROUNDS times, letting the two stopped ones
         // go on in either order.
@@ -4051,9 +4057,8 @@ mod tests {
         for round in 0..rounds {
             // The owner job the Print editor's answers started has parked the state: the
             // publication below takes it on its own thread.
-            let t = std::time::Instant::now();
+            // (follows the owner: it parks the state once its job ends)
             while hub().owner.inbox.lock().unwrap().state.is_none() {
-                assert!(t.elapsed() < STUCK, "round {round}: the live state's owner never parks it");
                 std::thread::yield_now();
             }
             while observed.try_recv().is_ok() {}
@@ -4062,37 +4067,41 @@ mod tests {
             let taker = records_taker(1, None).expect("the view has a machine");
             // The publisher, stopped owning the live state, before it reads the view.
             let (published, publishing) = gates::arm("publication");
-            run("the publication", Box::new(move || post_live(Msg::Part(contours()))));
-            published.recv_timeout(STUCK).unwrap_or_else(|_| panic!("round {round}: the publication starts"));
+            run("the publication", Some("publication"), Box::new(move || post_live(Msg::Part(contours()))));
+            published.recv().unwrap_or_else(|_| panic!("round {round}: the publication starts"));
             // The estimate preview, stopped once it has the view's colours, before the plate's objects.
             let (looked, looking) = gates::arm("estimate look");
-            run("the estimate preview", Box::new(move || preview(taker)));
-            looked.recv_timeout(STUCK).unwrap_or_else(|_| panic!("round {round}: the estimate preview looks at what it shows"));
+            run("the estimate preview", Some("estimate look"), Box::new(move || preview(taker)));
+            looked.recv().unwrap_or_else(|_| panic!("round {round}: the estimate preview looks at what it shows"));
             // The edit returns while both are stopped, and so do the Print editor's calls.
             let (input, edit, calls) = (input.clone(), job.clone(), job.clone());
-            run("the edit", Box::new(move || {
+            run("the edit", None, Box::new(move || {
                 set_input(&input, &edit, std::time::Instant::now());
             }));
-            match done.recv_timeout(STUCK) {
-                Ok(("the edit", true)) => {}
-                Ok(other) => panic!("round {round}: {other:?} ended first: only the edit can, the others are stopped"),
-                Err(_) => panic!("round {round}: the edit waits on a lock the estimate preview or the publisher holds (#3620: the preview held the view and waited for the live state, the publisher held the live state and waited for the view)"),
+            // #3620's property: the edit returns while both are stopped. If it waits on a lock the
+            // estimate preview or the publisher holds (in #3620 the preview held the view and waited
+            // for the live state, the publisher held the live state and waited for the view), this
+            // never returns and the hang cut's stacks show "the edit" where it waits.
+            match done.recv().expect("the test holds a sender") {
+                ("the edit", true) => {}
+                other => panic!("round {round}: {other:?} ended first: only the edit can, the others are stopped"),
             }
             {
                 let _closed = ViewClosed::new();
                 let print_calls = print_calls.clone();
-                run("the Print editor's calls", Box::new(move || print_calls(&calls)));
-                match done.recv_timeout(STUCK) {
-                    Ok(("the Print editor's calls", true)) => {}
-                    Ok(other) => panic!("round {round}: {other:?} ended before the Print editor's calls: the others are stopped"),
-                    Err(_) => panic!("round {round}: a superseded or cancelled Print editor slice waits for the publisher (its answer let the preview go, which took the live state the publisher held)"),
+                run("the Print editor's calls", None, Box::new(move || print_calls(&calls)));
+                // A superseded or cancelled Print editor slice must not wait for the publisher (its
+                // answer let the preview go, which took the live state the publisher held).
+                match done.recv().expect("the test holds a sender") {
+                    ("the Print editor's calls", true) => {}
+                    other => panic!("round {round}: {other:?} ended before the Print editor's calls: the others are stopped"),
                 }
             }
-            run("the UI's calls", Box::new(ui_calls.clone()));
-            match done.recv_timeout(STUCK) {
-                Ok(("the UI's calls", true)) => {}
-                Ok(other) => panic!("round {round}: {other:?} ended before the UI's calls: the others are stopped"),
-                Err(_) => panic!("round {round}: a call of the view or the UI waits for the stopped publisher or estimate preview"),
+            run("the UI's calls", None, Box::new(ui_calls.clone()));
+            // No call of the view or the UI may wait for the stopped publisher or estimate preview.
+            match done.recv().expect("the test holds a sender") {
+                ("the UI's calls", true) => {}
+                other => panic!("round {round}: {other:?} ended before the UI's calls: the others are stopped"),
             }
             // What came out while they were stopped is not theirs.
             while observed.try_recv().is_ok() {}
@@ -4109,8 +4118,9 @@ mod tests {
                 drop(publishing);
             }
             let mut ended = Vec::new();
+            // Once let on, the publication and the estimate preview must not wait on each other.
             for _ in 0..2 {
-                ended.push(done.recv_timeout(STUCK).unwrap_or_else(|_| panic!("round {round} (publication let on first: {publication_first}): the publication and the estimate preview wait on each other once let on: only {ended:?} finished")));
+                ended.push(done.recv().expect("the test holds a sender"));
             }
             assert!(ended.iter().all(|e| e.1), "round {round}: each finishes without a panic: {ended:?}");
             // The stopped publication came out, and the owner answered both slices after it.

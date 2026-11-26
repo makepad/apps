@@ -56,8 +56,6 @@ impl VideoCut {
         use makepad_strict_json::{obj, s};
         let empty = || Value::Obj(Vec::new());
         let mut chips = vec![suggestion("Make a video", "make_video", empty()), suggestion("Song video", "new_video", empty()), suggestion("New cut…", "new_cut", empty())];
-        #[cfg(any())]
-        chips.push(suggestion("Grab from the web…", "web_grab_start", empty()));
         let Some(session) = &self.session else { return chips };
         chips.push(suggestion("Render…", "render_cut", self.render_settings()));
         // What Stage wrote: show it, open it (both run at once).
@@ -84,18 +82,6 @@ impl VideoCut {
             ("duration", Value::F64(session.doc.duration)),
             ("bpm", Value::F64(session.doc.bpm)),
         ])));
-        #[cfg(any())]
-        {
-            if let Some(job) = self.web.live.first().map(|(_, job)| *job) {
-                chips.push(suggestion("Snapshot the stream", "web_stream_snapshot", obj(vec![("job", Value::Int(job as i64))])));
-            }
-            // Live streams on the timeline block a render: keep them as clips.
-            let mut jobs: Vec<u64> = self.stream_blockers().into_iter().map(|(_, job)| job).collect();
-            jobs.dedup();
-            for job in jobs {
-                chips.push(suggestion("Freeze the stream", "web_grab_cancel", obj(vec![("job", Value::Int(job as i64)), ("freeze", Value::Bool(true))])));
-            }
-        }
         if self.web_export_running() {
             chips.push(suggestion("Stop the web export", "export_web", obj(vec![("stop", Value::Bool(true))])));
         }

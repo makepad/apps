@@ -68,8 +68,6 @@ mod transitions;
 mod voice;
 /// WB1: the Web lane (grabs and streams).
 mod web_lane;
-#[cfg(any())]
-pub(crate) use web_lane::{WebJobRow, WebRequest};
 /// Web export (FB1): the saved cut as a film for the browser (the chat's `export_web` card).
 mod web_export_ui;
 mod written;

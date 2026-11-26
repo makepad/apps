@@ -1,8 +1,8 @@
 //! The library's Web lane (WB1): the grabs of YouTube and other page
 //! addresses (an in/out range optional) and live streams. They are asked for
 //! in the chat (the `web_grab_start` card, chip "Grab from the web…") or by
-//! pasting an address on the timeline; the grabs themselves run in
-//! `product::web_grabs`; this page only shows them:
+//! pasting an address on the timeline. The grabs themselves record through
+//! a browser root, which Story does not have yet; this page only shows them:
 //!
 //! - The lane lists the library's finished grabs (Video assets tagged
 //!   `web-grab`, ordinary store rows: they drag onto the timeline like any
@@ -17,13 +17,11 @@
 //!   chat says so and offers a chip to grab them ([`VideoCut::stream_blockers`]).
 
 use makepad_library_browser::list::{CardKind, ListRow};
-#[cfg(any())]
-use super::ops::{CutOp, Media, MediaKind};
 use super::{PageLane, VideoCut};
 use makepad_story_cut::{CutNodeKind, MediaRef};
 use makepad_widgets::*;
 
-/// A grab as this page shows it (filled in by `web_grabs`).
+/// A grab as this page shows it (filled in by the grabs).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WebJobRow {
     pub job: u64,
@@ -56,8 +54,6 @@ pub struct WebLane {
     pub requests: Vec<WebRequest>,
     /// This build has no browser: the lane says so.
     pub unavailable: Option<String>,
-    #[cfg(any())]
-    serial: u64,
     note: String,
 }
 
@@ -69,52 +65,6 @@ pub fn looks_like_url(text: &str) -> bool {
 }
 
 impl VideoCut {
-    #[cfg(any())]
-    /// The grabs' state, from `web_grabs` (only when it changed).
-    pub fn set_web_jobs(&mut self, serial: u64, jobs: Vec<WebJobRow>, live: Vec<(String, u64)>) {
-        if self.web.serial == serial {
-            return;
-        }
-        self.web.serial = serial;
-        // A grab that just finished is now a store row: ask the lane again.
-        // A grab that finished, or a stream's new snapshot, is a new store
-        // row: ask the lane again.
-        let finished = jobs.iter().any(|job| job.asset.is_some() && !self.web.jobs.iter().any(|old| old.job == job.job && old.asset == job.asset));
-        self.web.jobs = jobs;
-        self.web.live = live;
-        if self.lib.lane == Some(PageLane::Web) {
-            if finished {
-                self.query();
-            }
-            self.repaint_library = true;
-        }
-    }
-
-    #[cfg(any())]
-    /// A line for the Web bar (why a request was not started).
-    pub fn web_note(&mut self, note: String) {
-        self.web.note = note;
-        self.repaint_library = true;
-    }
-
-    #[cfg(any())]
-    /// What the page asked for since the last call.
-    pub fn take_web_requests(&mut self) -> Vec<WebRequest> {
-        std::mem::take(&mut self.web.requests)
-    }
-
-    #[cfg(any())]
-    /// A finished grab lands at `at` on the timeline (a URL was pasted there).
-    pub fn land_web_clip(&mut self, asset: (String, String), seconds: Option<f64>, at: f64, title: &str) {
-        if self.session.is_none() {
-            self.status = format!("Grabbed “{title}”: it is in the library (no cut is open)");
-            return;
-        }
-        self.status = format!("Grabbed “{title}”: added at the paste point");
-        let src = MediaRef::Asset(makepad_story_cut::AssetRef { id: asset.0, rev: asset.1 });
-        self.op(CutOp::Add { media: Media { kind: MediaKind::Video, src, seconds }, start: at, track: None });
-    }
-
     /// The grabs under way, as rows after the store's (they refuse drags).
     pub(super) fn web_rows(&self) -> Vec<ListRow> {
         if self.lib.lane != Some(PageLane::Web) {
@@ -208,35 +158,9 @@ impl VideoCut {
         let live = &self.web.live;
         clips.into_iter().filter_map(|(node, asset)| live.iter().find(|(id, _)| *id == asset).map(|(_, job)| (node, *job))).collect()
     }
-
-    #[cfg(any())]
-    /// A frozen stream's clips move from its live snapshot to its final
-    /// revision (one undoable step).
-    pub fn repoint_stream(&mut self, asset: &str, revision: &str) {
-        let Some(session) = &self.session else { return };
-        let mut text = session.source.clone();
-        let needle = format!("asset(\"{asset}\", \"");
-        let mut from = 0;
-        let mut changed = false;
-        while let Some(at) = text[from..].find(&needle).map(|at| at + from) {
-            let rev_start = at + needle.len();
-            let Some(rev_len) = text[rev_start..].find('"') else { break };
-            if &text[rev_start..rev_start + rev_len] != revision {
-                text.replace_range(rev_start..rev_start + rev_len, revision);
-                changed = true;
-            }
-            from = rev_start + revision.len();
-        }
-        if changed {
-            self.op(CutOp::Source { text });
-            self.status = "The stream is grabbed: its clips now show the frozen clip".into();
-        }
-    }
 }
 
-/// What the chat says while live streams block a render (the rule is
-/// `browser_media::grab::stream_block_reason`; kept here so a build
-/// without the browser says the same).
+/// What the chat says while live streams block a render.
 pub fn stream_reason(count: usize) -> String {
     match count {
         1 => "1 live web stream is on the timeline. Exports are locked-time: grab it into a clip first.".into(),

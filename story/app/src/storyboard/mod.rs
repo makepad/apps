@@ -261,11 +261,9 @@ struct Desk {
     pictures_given: usize,
     /// The page's timeline height before the board took more of it.
     split_before: Option<SplitterAlign>,
-    /// Web pages pasted as references, to grab (`item`, `url`), and the
-    /// grabs under way (`item`, job) (WB1's web grabs).
+    /// Web pages pasted as references, to grab (`item`, `url`) once Story
+    /// has web grabs; until then the queue is dropped.
     grab_queue: Vec<(String, String)>,
-    #[cfg(any())]
-    grabs: Vec<(String, u64)>,
     /// Pictures asked of the library: when, and how often (a store that
     /// was still starting is asked again).
     thumbs_asked: HashMap<String, (f64, u32)>,

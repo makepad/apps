@@ -10,9 +10,8 @@
 //! content packs (feature `packs`); without them Story draws on Motion
 //! alone.
 //!
-//! Web grabs (`web_grabs.rs`, the CUT page's Web source) are parked: they
-//! record through a browser root, which Stage has and Story does not yet.
-//! The code stays in the tree, out of the build (`cfg(any())`).
+//! The CUT page's Web lane has no grabs yet: they record through a
+//! browser root, which Story does not have.
 
 mod cut;
 /// The DECK page: decks of looping cuts.

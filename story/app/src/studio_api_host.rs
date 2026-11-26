@@ -450,10 +450,6 @@ enum Wait {
     /// A storyboard tool that waits (SB1: an update run, a look at the
     /// references), until its answer is in.
     Storyboard { request: u64 },
-    /// A web tool's worker answer (WB1: frames of a grab or a video).
-    /// Parked with the web grabs (`web_grabs.rs`): Story has no browser yet.
-    #[cfg(any())]
-    Web { request: u64, args: Json },
     /// A web export (FB1), until it is done.
     WebExport { id: u64 },
     /// Variants of the open graphic (VR1), until they are in, or a graphic
@@ -1211,18 +1207,6 @@ fn step_wait(app: &mut StoryApp, cx: &mut Cx, host: &mut Host, index: usize, now
                     None
                 }
             }
-        }
-        #[cfg(any())]
-        Wait::Web { request, args } => {
-            let (value, png) = match app.web_tool_reply(tool, *request, args)? {
-                Ok(answer) => answer,
-                Err(error) => return Some(Err(ToolError::failed(error))),
-            };
-            let mut out = ToolOutput::json(value);
-            if let Some(png) = png {
-                out = out.with_image(Image { png, label: format!("{tool}: contact sheet") });
-            }
-            Some(Ok(out))
         }
         Wait::Storyboard { request } => super::storyboard::tool_reply(*request),
         Wait::Variants(pending) => super::motion_edit::variants::tool_reply(&app.video_cut, pending).map(|answer| answer.map(ToolOutput::json).map_err(ToolError::refused)),
@@ -2234,21 +2218,6 @@ fn register(registry: &mut Registry<Handler>) {
             Ok(()) => done(Json::Obj(vec![("sent".into(), Json::Bool(true))])),
             Err(error) => fail(ToolError::refused(error)),
         });
-    }
-    // WB1's web grabs (`web_grabs.rs`): parked, Story has no browser yet.
-    #[cfg(any())]
-    {
-        let web: &[(&str, Handler)] = &[
-            ("web_grab_start", |ctx, args| web_tool(ctx, "web_grab_start", args)),
-            ("web_grab_status", |ctx, args| web_tool(ctx, "web_grab_status", args)),
-            ("web_grab_frames", |ctx, args| web_tool(ctx, "web_grab_frames", args)),
-            ("web_grab_cancel", |ctx, args| web_tool(ctx, "web_grab_cancel", args)),
-            ("web_frames", |ctx, args| web_tool(ctx, "web_frames", args)),
-            ("web_stream_snapshot", |ctx, args| web_tool(ctx, "web_stream_snapshot", args)),
-        ];
-        for (name, handler) in web {
-            registry.register(name, *handler);
-        }
     }
 }
 
@@ -4463,23 +4432,8 @@ fn remove_graphics(patcher: &Patcher, source: &str, ids: &[String]) -> Result<St
 
 // ------------------------------------------------------------ generative segments (G1)
 
-/// G1's tools: its own handler; `generate_add` and `generate_run` answer
-/// with a request whose result arrives on a later pump.
-/// WB1's web tools: answered at once, or (frames) when the worker is done.
-#[cfg(any())]
-fn web_tool(ctx: &mut Ctx, name: &str, args: &Json) -> Outcome {
-    match ctx.app.web_tool_call(ctx.cx, name, args) {
-        Ok(super::super::web_grabs::WebCall::Done(value)) => {
-            let page = (name == "web_grab_status" && flag(args, "page") == Some(true)).then(|| args.get("job").and_then(Json::as_u64)).flatten();
-            match page.and_then(|job| ctx.app.web_grab_page_png(job)) {
-                Some(png) => Outcome::Done(Ok(ToolOutput::json(value).with_image(Image { png, label: "the grab's tab now".into() }))),
-                None => done(value),
-            }
-        }
-        Ok(super::super::web_grabs::WebCall::Pending(request)) => Outcome::Wait(Wait::Web { request, args: args.clone() }),
-        Err(error) => fail(ToolError::refused(error)),
-    }
-}
+// G1's tools: its own handler; `generate_add` and `generate_run` answer
+// with a request whose result arrives on a later pump.
 
 /// The open graphic's palette published as a library module (`name`),
 /// for palette_apply on other scenes.

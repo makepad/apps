@@ -608,55 +608,8 @@ fn finish(desk: &mut Desk, app: &mut StoryApp, run: Run) {
     }
 }
 
-/// Pasted web pages: a video page is grabbed (WB1) and its reference
-/// becomes the grabbed video, with the page's title as its label.
-#[cfg(any())]
-fn pump_grabs(desk: &mut Desk, app: &mut StoryApp) {
-    use super::super::super::web_grabs::{parse_web_url, GrabRange, GrabState};
-    for (item, url) in std::mem::take(&mut desk.grab_queue) {
-        let Some(source) = parse_web_url(&url) else { continue };
-        if source.youtube.is_none() {
-            continue;
-        }
-        match app.start_web_grab(&url, GrabRange::WHOLE) {
-            Ok(job) => {
-                desk.grabs.push((item, job));
-                desk.status = "Grabbing the video from the page into the library…".into();
-            }
-            Err(error) => desk.status = format!("The page was not grabbed: {error}"),
-        }
-        desk.repaint = true;
-    }
-    let mut keep = Vec::new();
-    for (item, job) in std::mem::take(&mut desk.grabs) {
-        let Some(view) = app.web_grab_job(job) else { continue };
-        match (&view.state, &view.asset) {
-            (GrabState::Done, Some(asset)) => {
-                let mut fields = vec![
-                    ("media".to_string(), makepad_story_storyboard::edit::Value::Tag("video".into())),
-                    ("src".to_string(), makepad_story_storyboard::edit::Value::Asset(AssetRef { asset_id: asset.asset_id.to_string(), revision: asset.revision.to_string() })),
-                ];
-                if !view.title.is_empty() {
-                    fields.push(("label".to_string(), makepad_story_storyboard::edit::Value::Text(view.title.clone())));
-                }
-                if desk.board.as_ref().is_some_and(|board| board.item(&item).is_some()) {
-                    match desk.op(Op::Update { id: item.clone(), patch: makepad_story_storyboard::edit::Patch { fields } }) {
-                        Ok(_) => desk.status = format!("Grabbed {} into the library", if view.title.is_empty() { "the video" } else { view.title.as_str() }),
-                        Err(error) => desk.status = format!("The grabbed video was not set: {error}"),
-                    }
-                }
-                desk.repaint = true;
-            }
-            (state, _) if state.ended() => {
-                desk.status = format!("The page was not grabbed: {}", view.state.label());
-                desk.repaint = true;
-            }
-            _ => keep.push((item, job)),
-        }
-    }
-    desk.grabs = keep;
-}
-
+/// Pasted web pages wait for web grabs, which Story does not have yet:
+/// the queue is dropped.
 fn pump_grabs(desk: &mut Desk, _app: &mut StoryApp) {
     desk.grab_queue.clear();
 }

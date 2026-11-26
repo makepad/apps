@@ -284,6 +284,7 @@ impl Desk {
                 Ok(Ok(tracks)) => { desk.tracks = tracks; makepad_editor_panel::changed(); }
                 Ok(Err(LoadError::Problems(_))) => { desk.tracks.clear(); makepad_editor_panel::changed(); }
                 Ok(Err(LoadError::Cancelled)) => {}
+                Ok(Err(error @ LoadError::Unfinished { .. })) => makepad_widgets::log!("score tracks: {error}"),
                 Err(error) => log!("score tracks: {error}"),
             }
         }

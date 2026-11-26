@@ -46,9 +46,8 @@ pub struct Gpu {
 /// UNMASKED_VENDOR/RENDERER strings, not GL_VENDOR/RENDERER's masked names.
 /// NVIDIA and Apple use representative ANGLE renderers. AMD comes from an Edge capture.
 /// Mesa: Mozilla bug 1746306. D3D11 exposes 1024 uniform vectors.
-/// Mobile strings, limits and float targets: collected WebGL2 diagnostics at
-/// https://www.hxdkyh.icu/view-full?sampleId=auto-1784363910625 (Adreno) and
-/// https://www.hxdkyh.icu/view-full?sampleId=auto-1784711296827 (Mali).
+/// Mobile strings, limits and float targets (Adreno and Mali): WebGL2
+/// diagnostics collected from real devices.
 pub fn gpu(name: &str) -> Result<Gpu, String> {
     let (vendor, renderer, uniforms) = match name {
         "trace" => ("makepad-web-trace", "makepad-web-trace (recorded WebGL 2)", 1024),

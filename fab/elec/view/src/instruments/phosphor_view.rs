@@ -739,7 +739,21 @@ impl PhosphorView {
     pub fn set_twin_channel(&mut self, channel: Option<[f32; 4]>) { self.twin_channel = channel; }
     pub(super) fn set_twin_preview(&mut self, preview: bool) { self.twin_preview = preview; }
 
-    pub fn set_waterfall(&mut self, on: bool) { self.waterfall_on = on; }
+    pub fn set_waterfall(&mut self, on: bool) {
+        if self.waterfall_on && !on {
+            self.waterfall_pending = false;
+            if let Some(ring) = &mut self.waterfall {
+                ring.recorded = None;
+                ring.clear = true;
+            }
+        }
+        self.waterfall_on = on;
+    }
+
+    /// The pass that writes the waterfall's retained rows.
+    pub fn waterfall_pass(&self) -> Option<DrawPassId> {
+        self.waterfall.as_ref().map(|ring| ring.pass.draw_pass_id())
+    }
 
     /// While set, the raster keeps this logical size and the picture is stretched to the drawn rect
     /// (a display-only drag keeps its picture until the release lets the raster follow the rect).
@@ -754,6 +768,7 @@ impl PhosphorView {
 
     /// Draw the kept ring under the scope; newest row first, with the phosphor palette.
     pub fn draw_waterfall(&mut self, cx: &mut Cx2d, rect: Rect) {
+        if !self.waterfall_on { return; }
         let Some(ring) = &self.waterfall else { return };
         let vars = &mut self.draw_waterfall_grade.draw_vars;
         vars.set_texture(0, &ring.texture);
@@ -765,6 +780,7 @@ impl PhosphorView {
     }
 
     fn waterfall_row(&mut self, cx: &mut Cx2d) {
+        if !self.waterfall_on { return; }
         let Some(ring) = &mut self.waterfall else { return };
         if !ring.clear && unpainted(cx, &ring.pass, ring.recorded).is_some() { attach_unpainted(cx, &ring.pass); return; }
         if !ring.clear && !self.waterfall_pending { return; }
@@ -1344,7 +1360,8 @@ impl Widget for PhosphorView {
         vars.set_uniform(cx, id!(channel), &self.channel);
         self.draw_grade.draw_abs(cx, rect);
 
-        if (self.pending_hits || self.clear_pending || self.freeze_pending || self.twin.as_ref().is_some_and(|twin| twin.pending_hits || twin.clear_pending) || self.waterfall.as_ref().is_some_and(|ring| ring.clear)) && !cx.next_frame_is_pending(self.next_frame) {
+        let clear_waterfall = self.waterfall_on && self.waterfall.as_ref().is_some_and(|ring| ring.clear);
+        if (self.pending_hits || self.clear_pending || self.freeze_pending || self.twin.as_ref().is_some_and(|twin| twin.pending_hits || twin.clear_pending) || clear_waterfall) && !cx.next_frame_is_pending(self.next_frame) {
             self.next_frame = cx.new_next_frame();
         }
         DrawStep::done()

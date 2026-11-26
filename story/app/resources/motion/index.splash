@@ -3,8 +3,7 @@
 // Each file is a complete Motion document; `landscape` is 1920×1080 and
 // `portrait` 1080×1920 (the same design re-set for the Reels/TikTok/Shorts
 // safe area). Seed them into the library as AssetKind::Motion with the
-// document's own `tags` plus `category`. Notes on every piece:
-// local/agent_state/edits/design/MOTION-LIBRARY.md.
+// document's own `tags` plus `category`.
 [
     {name: "type_word_punch" category: @kinetic_type landscape: "type_word_punch.splash" portrait: "type_word_punch_9x16.splash"}
     {name: "type_letter_cascade" category: @kinetic_type landscape: "type_letter_cascade.splash" portrait: "type_letter_cascade_9x16.splash"}

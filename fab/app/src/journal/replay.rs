@@ -729,7 +729,7 @@ fn dispatch<'a>(tool: &'a str, args: &'a Value, reopened_head: Option<fab_model:
         "elec.capture.save" if !fields.iter().flatten().any(|(key, _)| key == "capture") => Unavailable("needs a live capture"),
         // These have app-owned handlers outside Cmd::Invoke.
         "elec.capture.save" => Unavailable("needs the app capture handler"),
-        "elec.req.add" | "elec.doc.read" | "elec.doc.list" =>
+        "elec.req.add" | "elec.doc.read" | "elec.doc.list" | "elec.step.propose" | "elec.step.list" =>
             Unavailable("needs the app document handler"),
         _ => Unavailable("not known to be replayable headless"),
     }

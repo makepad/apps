@@ -1,0 +1,58 @@
+//! Catalog actions for producing and inspecting held electronics proposals.
+use fab_elec_design::action::{ActionDef, FieldDef, FieldKind, Risk};
+
+pub const PROPOSE: ActionDef = ActionDef {
+    name: "elec.step.propose", label: "Propose a step", group: "Steps",
+    help: "Propose a stage's documents together. It appears in the person's Review strip and is checked on the pool. The reply comes when the check finishes. A refusal gives its reason. Only the person can accept it.",
+    returns: "id: int
+shown: int  the verified revision shown for review
+state: text  ready
+docs: [{..}]
+  doc: text
+  added: int
+  removed: int
+checks: {..}
+  counts: [{..}]
+    kind: text
+    severity: text
+    count: int
+  pending: bool",
+    fields: &[
+        FieldDef { name: "slot", kind: FieldKind::Text, required: true, default: "",
+            help: "The stage and scope, such as requirements or schematic:power. A new proposal replaces the pending one in this slot." },
+        FieldDef { name: "label", kind: FieldKind::Text, required: true, default: "",
+            help: "What the person reads in the Review strip." },
+        FieldDef { name: "edits", kind: FieldKind::Splash, required: true, default: "",
+            help: "An array of JSON objects with doc (project document name) and op (create, replace or remove). For create and replace include text, the whole new document. Omit text for remove." },
+    ],
+    inputs: &[], risk: Risk::Preview, keys: "",
+};
+
+pub const LIST: ActionDef = ActionDef {
+    name: "elec.step.list", label: "List proposals", group: "Steps",
+    help: "Read the held proposals in the Review strip, their authors, document changes and latest checks.",
+    returns: "proposals: [{..}]
+  id: int
+  shown: int
+  slot: text
+  label: text
+  author: {..}
+    kind: text  person, ai, agent, disk or peer
+    turn: int  for a local AI
+    call: int  for an AI or agent
+    label: text  for a peer
+  state: text  waiting, checking, ready, unchecked, out of date or not usable, with a reason for the last two
+  docs: [{..}]
+    doc: text
+    added: int
+    removed: int
+  checks: {..}  nil until available
+    counts: [{..}]
+      kind: text
+      severity: text
+      count: int
+    pending: bool",
+    fields: &[], inputs: &[], risk: Risk::Read, keys: "",
+};
+
+pub static ACTIONS: &[ActionDef] = &[PROPOSE, LIST];

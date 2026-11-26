@@ -37,6 +37,7 @@ use fab_elec_core::{BoardId, CompRef, FeatureRef, ItemId, Sel, Xform3, P};
 use fab_elec_design::{By, Design, DesignOp, FocusKind};
 use fab_elec_route::GestureKind;
 use fab_elec_host::{CircuitChange, Cmd, Docs, DocSet, Drained, Driver, Engine, Inbox, Outcome};
+use fab_elec_host::{step_actions, ProposalAuthor, ProposalChecks, ProposalDoc, ProposalState, ProposalView};
 use fab_elec_lang::BenchView;
 use fab_elec_mech::bridge::{board_inputs, CaseInputs, LazyBoards};
 use fab_elec_mech::scene::{moved_poses, scene_of, ElecScene};
@@ -1153,6 +1154,105 @@ struct ActionCall {
     text: Option<TextAsk>,
 }
 
+/// The action bridge separates array elements with whitespace. Read their Splash spans
+/// and decode each original JSON object so escapes and document bytes survive the bridge.
+fn step_set(args: &[(String, String)], docs: Option<&fab_elec_view::DocsView>) -> Result<(String, String, Vec<DocSet>), String> {
+    use makepad_strict_json::Value;
+    let arg = |name: &str| args.iter().find(|(k, _)| k == name).map(|(_, v)| v.trim())
+        .filter(|v| !v.is_empty()).ok_or_else(|| format!("{name} must not be empty"));
+    let (slot, label, edits) = (arg("slot")?, arg("label")?, arg("edits")?);
+    let array = makepad_script::syntax::parse_value(edits).map_err(|e| format!("edits: {e}"))?;
+    let items = array.items().filter(|rows| !rows.is_empty()).ok_or("edits needs a nonempty array of document edits")?;
+    let mut set = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        let row = makepad_strict_json::parse(item.text(edits).as_bytes()).map_err(|e| format!("edit {}: expected a JSON object: {e}", i + 1))?;
+        let Value::Obj(fields) = &row else { return Err(format!("edit {} needs a document edit object", i + 1)) };
+        if let Some((key, _)) = fields.iter().find(|(k, _)| !matches!(k.as_str(), "doc" | "op" | "text")) {
+            return Err(format!("edit {}: unknown field {key}", i + 1));
+        }
+        let string = |key: &str| row.get(key).and_then(Value::as_str).ok_or_else(|| format!("edit {} needs a string {key}", i + 1));
+        let name = string("doc")?;
+        let existing = || fab_elec_host::doc_actions::find_doc(docs.ok_or("the plate's electronics documents are not loaded")?, name);
+        set.push(match string("op")? {
+            "create" => {
+                fab_model::project::doc_file_name(name)?;
+                DocSet::Add { name: name.into(), text: string("text")?.into() }
+            }
+            "replace" => {
+                let doc = existing()?;
+                DocSet::Replace { name: doc.name.clone(), base_rev: doc.rev, text: string("text")?.into() }
+            }
+            "remove" => {
+                if row.get("text").is_some() { return Err(format!("remove {name} takes no text")); }
+                let doc = existing()?;
+                DocSet::Remove { name: doc.name.clone(), base_rev: doc.rev }
+            }
+            op => return Err(format!("edit {}: unknown op {op}; use create, replace or remove", i + 1)),
+        });
+    }
+    Ok((slot.into(), label.into(), set))
+}
+
+/// The Review strip's bounded line diff, counted per document on the read pool.
+fn proposal_fields(id: u64, shown: u64, state: &str, docs: &[ProposalDoc], checks: Option<&ProposalChecks>)
+    -> Vec<(&'static str, fab_ai::out::S)> {
+    use fab_ai::out;
+    use makepad_git::diff::{diff_lines_bounded, DiffOp};
+    let docs = out::arr(docs.iter().map(|doc| {
+        let (mut added, mut removed) = (0, 0);
+        match (doc.before.as_deref(), doc.after.as_deref()) {
+            (Some(before), Some(after)) => {
+                for op in diff_lines_bounded(before, after, &Default::default(), &|| false).ops {
+                    match op {
+                        DiffOp::Insert { len, .. } => added += len,
+                        DiffOp::Delete { len, .. } => removed += len,
+                        DiffOp::Equal { .. } => {}
+                    }
+                }
+            }
+            (None, Some(after)) => added = after.lines().count(),
+            (Some(before), None) => removed = before.lines().count(),
+            (None, None) => {}
+        }
+        out::obj(vec![("doc", out::s(&doc.name)), ("added", out::int(added)), ("removed", out::int(removed))])
+    }));
+    let checks = out::opt(checks.map(|checks| {
+        let counts = out::arr(checks.counts.iter().map(|((kind, severity), count)| {
+            let kind = match kind { fab_elec_circuit::CheckKind::Custom(name) => name.clone(), k => format!("{k:?}") };
+            let severity = match severity {
+                fab_elec_core::Severity::Error => "error",
+                fab_elec_core::Severity::Warning => "warning",
+                fab_elec_core::Severity::Info => "info",
+            };
+            out::obj(vec![("kind", out::s(kind)), ("severity", out::s(severity)), ("count", out::int(*count))])
+        }));
+        out::obj(vec![("counts", counts), ("pending", out::flag(checks.pending))])
+    }));
+    vec![("id", out::int(id)), ("shown", out::int(shown)), ("state", out::s(state)), ("docs", docs), ("checks", checks)]
+}
+
+fn listed_proposal(p: &ProposalView) -> fab_ai::out::S {
+    use fab_ai::out;
+    let state = match &p.state {
+        ProposalState::Unchecked => "unchecked".into(),
+        ProposalState::Checking if p.run.started().is_none() => "waiting".into(),
+        ProposalState::Checking => "checking".into(),
+        ProposalState::Ready => "ready".into(),
+        ProposalState::Stale(why) => format!("out of date: {why}"),
+        ProposalState::Refused(why) => format!("not usable: {why}"),
+    };
+    let author = match &p.by {
+        ProposalAuthor::Local(By::Person) => out::obj(vec![("kind", out::s("person"))]),
+        ProposalAuthor::Local(By::Ai { turn, call }) => out::obj(vec![("kind", out::s("ai")), ("turn", out::int(*turn)), ("call", out::int(*call))]),
+        ProposalAuthor::Local(By::Agent { call }) => out::obj(vec![("kind", out::s("agent")), ("call", out::int(*call))]),
+        ProposalAuthor::Local(By::Disk) => out::obj(vec![("kind", out::s("disk"))]),
+        ProposalAuthor::Peer { label } => out::obj(vec![("kind", out::s("peer")), ("label", out::s(label.as_ref()))]),
+    };
+    let mut fields = proposal_fields(p.id.0, p.shown, &state, &p.docs, p.checks.as_deref());
+    fields.extend([("slot", out::s(p.slot.as_ref())), ("label", out::s(p.label.as_ref())), ("author", author)]);
+    out::obj(fields)
+}
+
 /// A person's pending Add form is identified by the requirement name it is waiting to see.
 fn add_form<'a>(action: &str, by: By, args: &'a [(String, String)]) -> Option<&'a str> {
     if by != By::Person || action != "elec.req.add" { return None; }
@@ -1185,9 +1285,11 @@ pub(crate) struct Recipient {
 type Delivery = Option<Recipient>;
 fn reply(call: Delivery) -> Option<u64> { call.and_then(|r| r.reply) }
 
-#[derive(Clone, Copy)]
 enum EngineCaller {
     Chat(u64),
+    /// Keep the planned documents until the ticket answers, even if another press or
+    /// same-slot replacement removes the row in the same strand step as verification.
+    Proposal { slot: String, docs: BTreeMap<u64, Arc<Vec<ProposalDoc>>> },
     BoardEdit(u64),
     Tidy { bed: u64, unit: BoardId },
 }
@@ -2245,6 +2347,13 @@ impl ElecHost {
         let mut changed = self.driver.drain(cx, &mut |cx, tx, message| {
             match message {
                 Drained::Snapshot { snap, first } => {
+                    for call in &mut self.engine_calls {
+                        if let Some(EngineCaller::Proposal { slot, docs }) = &mut call.call {
+                            if let Some(view) = snap.proposals.iter().find(|p| p.slot.as_ref() == slot.as_str()) {
+                                docs.entry(view.id.0).or_insert_with(|| view.docs.clone());
+                            }
+                        }
+                    }
                     if first {
                         self.doc_load_rev = snap.docs.as_ref().and_then(|d| d.texts.first()).map_or(0, |d| d.rev);
                         log!("electronics: the engine's first snapshot {:.0} ms after the host started", (Cx::monotonic_now() - self.started) * 1e3);
@@ -3390,6 +3499,15 @@ impl ElecHost {
                 self.pool_read(cx, held.call, move || read(&docs, &held.args).map_err(|diag| diag.message));
                 continue;
             }
+            if next.name == step_actions::LIST.name {
+                let held = self.held_calls.pop_front().expect("a front call");
+                let proposals = snap.proposals.clone();
+                self.pool_read(cx, held.call, move || {
+                    use fab_ai::out;
+                    Ok(out::text(&out::obj(vec![("proposals", out::arr(proposals.iter().map(|p| listed_proposal(p))))])))
+                });
+                continue;
+            }
             if next.name == FLASH_ASK.name {
                 let held = self.held_calls.pop_front().expect("a front call");
                 let answer = self.flash_ask(cx, held.by);
@@ -3398,6 +3516,21 @@ impl ElecHost {
             }
             if !self.settled || self.outside.is_some() || self.driver.previewing() {
                 return;
+            }
+            if next.name == step_actions::PROPOSE.name {
+                let held = self.held_calls.pop_front().expect("a front call");
+                match step_set(&held.args, snap.docs.as_deref()) {
+                    Ok((slot, label, set)) => {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        let binding = self.bind_call(held.call);
+                        self.driver.propose(slot.clone(), label, set, held.by, tx);
+                        let call = Some(EngineCaller::Proposal { slot, docs: BTreeMap::new() });
+                        self.engine_calls.push(EngineCall { dest: held.call, binding, call, name: held.name, rx,
+                            text: None, scope: None, before: None, reqs: None });
+                    }
+                    Err(why) => self.answer(held.call, Err(why)),
+                }
+                continue;
             }
             // A tool edit's answer says what it did to the requirements: it starts from rows judged
             // on the latest commit, and from no other edit's.
@@ -3730,7 +3863,12 @@ impl ElecHost {
             };
             let EngineCall { dest, binding, call, name, text, scope, before, reqs, .. } = self.engine_calls.remove(at);
             if let Some((journal, ticket)) = binding { journal.unbind(ticket); }
+            let mut proposed_docs = None;
             let call = match call {
+                Some(EngineCaller::Proposal { mut docs, .. }) => {
+                    if let Ok(Outcome::Proposed { id, .. }) = &outcome { proposed_docs = docs.remove(&id.0); }
+                    dest
+                }
                 Some(EngineCaller::Chat(_)) => dest,
                 Some(EngineCaller::BoardEdit(tag)) => {
                     let refusal = match &outcome {
@@ -3875,7 +4013,12 @@ impl ElecHost {
                     None => self.answer(call, Err(refusal.text.clone())),
                 },
                 Ok(Outcome::Previewed { .. }) => self.answer(call, Err("the edit became a preview, which this path never asks for".into())),
-                Ok(Outcome::Proposed { id, shown, .. }) => self.answer(call, Ok(format!("{{state: @proposed id: {} shown: {shown}}}", id.0))),
+                Ok(Outcome::Proposed { id, shown, checks }) => {
+                    self.pool_read(cx, call, move || {
+                        let docs = proposed_docs.ok_or("the proposal's documents were not published")?;
+                        Ok(fab_ai::out::text(&fab_ai::out::obj(proposal_fields(id.0, shown, "ready", &docs, checks.as_deref()))))
+                    });
+                }
                 Ok(Outcome::Declined { id }) => self.answer(call, Ok(format!("{{state: @declined id: {}}}", id.0))),
                 Err(()) => self.answer(call, Err("the plate's electronics loaded again: nothing was applied".into())),
             }
@@ -6904,6 +7047,120 @@ bench("board", {circuit: "handheld"}, fn(b, c) {
             "one AI cue over the edited line: {cues:?}");
         let (ok, answer, _) = ai_text(&mut host, &mut cx, "ledctl.pcb.splash", 0, replace(&[("a", "b")]), 57);
         assert!(!ok && answer.contains("board document"), "a board's text stays the actions': {answer}");
+    }
+
+    #[test]
+    fn step_actions_report_verification_and_only_the_review_press_commits() {
+        use crate::journal::{self, Plate};
+        use makepad_script::syntax::{parse_value, Node};
+        use makepad_strict_json::{obj, s, Value};
+
+        fn field<'a>(row: &'a Node, name: &str) -> &'a Node {
+            &row.field(name).unwrap_or_else(|| panic!("the reply contains {name}")).value
+        }
+        fn answer(host: &mut ElecHost, cx: &mut Cx, id: u64, ok: bool) -> Node {
+            idle(host, cx, "proposal action");
+            let answers = host.take_answers();
+            let [(call, success, text)] = answers.as_slice() else { panic!("the action answers exactly once: {answers:?}") };
+            assert_eq!((*call, *success), (id, ok), "the originating call gets its actual verification or read result: {text}");
+            parse_value(text).expect("the tool answer is a Splash value")
+        }
+        let _cx = crate::cx_shared();
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        crate::chat::register_elec_actions();
+        let root = journal::test_dir();
+        let dir = root.join("journal");
+        let circuit = "probe.ckt.splash";
+        let before = "use mod.elec.*\nlet e = mod.elec\nlet gnd = e.net({name: \"GND\" kind: @ground})\n";
+        let docs = Arc::new([(circuit.into(), Arc::from(before))].into_iter().collect());
+        let plate = Plate::testing(&dir, "probe.fab.splash", &docs);
+        let mut host = ElecHost::open(&mut cx, Some(plate.clone()), 1, None, docs, Arc::default(), Arc::default(), Arc::default());
+        idle(&mut host, &mut cx, "load the circuit");
+        let journal_rows = || {
+            while plate.pending() != 0 { std::thread::yield_now(); }
+            journal::read_rows(&dir).expect("the written call and effect rows can be read")
+        };
+        let kind = |r: &Value, k: &str| r.get("kind").and_then(Value::as_str) == Some(k);
+        let ai = |call| By::Ai { turn: 7, call };
+        let propose = |host: &mut ElecHost, cx: &mut Cx, slot: &str, edits, id| {
+            let args = vec![("slot".into(), slot.into()), ("label".into(), "Probe stage".into()),
+                ("edits".into(), crate::splash_arg(&Value::Arr(edits)))];
+            host.run_action(cx, step_actions::PROPOSE.name, args, ai(id), Some(id));
+        };
+        let edit = |doc, op, text| obj(vec![("doc", s(doc)), ("op", s(op)), ("text", s(text))]);
+        let after = before.replace("GND", "Ground");
+        let brief = "brief.req.splash";
+        let requirements = "require(\"two layers\", board(\"probe\").layers, {max: 2})\n";
+        propose(&mut host, &mut cx, "schematic", vec![edit(brief, "create", requirements), edit(circuit, "replace", &after)], 1);
+        while host.driver.snap().unwrap().proposals.is_empty() {
+            host.event(&mut cx, &Event::Signal);
+            assert!(host.answers.is_empty(), "verification must publish the checking documents before answering the tool");
+            std::thread::yield_now();
+        }
+        let arriving = &host.driver.snap().unwrap().proposals[0];
+        let id = arriving.id;
+        assert!(arriving.state == ProposalState::Checking && arriving.docs.len() == 2 && arriving.checks.is_none()
+            && arriving.by == ProposalAuthor::Local(ai(1)), "the two-document AI proposal appears before its check is delivered");
+        assert!(host.take_answers().is_empty(), "the pending verification has no tool reply");
+        let ready = answer(&mut host, &mut cx, 1, true);
+        let listed = &host.driver.snap().unwrap().proposals[0];
+        assert!(field(&ready, "state").string() == Some("ready") && field(&ready, "id").number() == Some(id.0 as f64)
+            && field(&ready, "shown").number() == Some(listed.shown as f64), "the verified reply names the shown candidate");
+        let rows = field(&ready, "docs").items().unwrap();
+        for (doc, added, removed) in [(brief, 1., 0.), (circuit, 1., 1.)] {
+            let row = rows.iter().find(|row| field(row, "doc").string() == Some(doc)).expect("the reply counts each document");
+            assert_eq!((field(row, "added").number(), field(row, "removed").number()), (Some(added), Some(removed)),
+                "{doc} reports the planned lines added and removed");
+        }
+        let checks = listed.checks.as_ref().expect("the ready row has actual checks");
+        let reported = field(&ready, "checks");
+        let counts = field(reported, "counts").items().unwrap();
+        assert!(counts.len() == checks.counts.len() && counts.iter().map(|r| field(r, "count").number().unwrap() as usize).sum::<usize>()
+            == checks.counts.values().sum::<usize>() && field(reported, "pending").ident() == Some(if checks.pending { "true" } else { "false" }),
+            "the verified reply carries the check counts and their pending signal");
+
+        host.run_action(&mut cx, step_actions::LIST.name, vec![], ai(2), Some(2));
+        let list = answer(&mut host, &mut cx, 2, true);
+        let [row] = field(&list, "proposals").items().unwrap() else { panic!("the list has the one pending proposal") };
+        assert!(field(row, "id").number() == Some(id.0 as f64) && field(row, "state").string() == Some("ready")
+            && field(row, "slot").string() == Some("schematic") && field(row, "label").string() == Some("Probe stage")
+            && field(field(row, "author"), "kind").string() == Some("ai")
+            && field(field(row, "author"), "call").number() == Some(1.), "list describes the ready proposal and its original AI caller");
+        propose(&mut host, &mut cx, "firmware", vec![edit("probe.fw.splash", "create", "")], 3);
+        let refused = answer(&mut host, &mut cx, 3, false);
+        assert!(field(&refused, "error").string().unwrap().contains("firmware") && host.driver.snap().unwrap().proposals.len() == 1,
+            "the firmware planning refusal explains itself and creates no row");
+
+        let broken = before.replace("e.net", "unknown_device.net");
+        propose(&mut host, &mut cx, "other", vec![edit(circuit, "replace", &broken)], 4);
+        let refused = answer(&mut host, &mut cx, 4, false);
+        let reason = field(&refused, "error").string().unwrap();
+        host.run_action(&mut cx, step_actions::LIST.name, vec![], ai(5), Some(5));
+        let list = answer(&mut host, &mut cx, 5, true);
+        let unusable = field(&list, "proposals").items().unwrap().iter().find(|r| field(r, "slot").string() == Some("other")).unwrap();
+        assert!(!reason.is_empty() && field(unusable, "state").string() == Some(&format!("not usable: {reason}")),
+            "the unusable row preserves the verification mistake returned to the tool");
+
+        let rows = journal_rows();
+        assert!(host.undo_step().is_none() && rows.iter().all(|r| !kind(r, "effect")) && rows.iter().filter(|r| kind(r, "done")).count() == 5,
+            "propose and list finish their journal calls without a document effect or undo entry");
+        let shown = host.driver.snap().unwrap().proposals.iter().find(|p| p.id == id).unwrap().shown;
+        host.act(&mut cx, ViewAction::ProposalDecision { id, shown, accept: true });
+        idle(&mut host, &mut cx, "person accepts the stage");
+        let rows = journal_rows();
+        let effects: Vec<_> = rows.iter().filter(|r| kind(r, "effect")).collect();
+        let [effect] = effects.as_slice() else { panic!("the person's Accept records exactly one effect") };
+        let accept = rows.iter().find(|r| kind(r, "call") && r.get("action").and_then(Value::as_str) == Some("elec.step.accept"))
+            .expect("the Review press binds its own journal call");
+        assert!(host.undo_step().is_some() && effect.get("seq").and_then(Value::as_u64) == host.undo_step()
+            && effect.get("call") == accept.get("id") && effect.get("changes").and_then(Value::as_arr).unwrap().len() == 2,
+            "the single effect links both document edits and the undo step to the person's Accept");
+        host.undo(&mut cx);
+        idle(&mut host, &mut cx, "undo the whole stage");
+        assert!(host.undo_step().is_none(), "one undo exhausts the accepted stage's history");
+        drop(host);
+        while plate.pending() != 0 { std::thread::yield_now(); }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// A committed host removal reaches the saved plate, so reloading cannot resurrect the part.

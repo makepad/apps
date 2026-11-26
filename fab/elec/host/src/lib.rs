@@ -12,6 +12,7 @@ mod legal_plan;
 mod docs;
 mod driver;
 pub mod doc_actions;
+pub mod step_actions;
 pub mod edit_actions;
 pub mod model_actions;
 pub mod sheet_actions;

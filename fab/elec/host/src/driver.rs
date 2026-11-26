@@ -792,6 +792,17 @@ impl<X: Send + 'static> Driver<X> {
         self.kick();
     }
 
+    /// Queue a local document proposal and route its verification outcome to its caller.
+    /// O(label bytes) plus expected O(1) to retain the ticket until the check answers.
+    pub fn propose(&mut self, slot: String, label: String, set: Vec<DocSet>, by: By, reply: Sender<Outcome>) {
+        self.tickets += 1;
+        let ticket = Ticket(self.tickets);
+        self.replies.insert(ticket, reply);
+        self.tools.insert(ticket, label.clone());
+        self.push(Cmd::Propose { slot, label, set, by: crate::ProposalAuthor::Local(by), ticket });
+        self.kick();
+    }
+
     /// As [`Driver::text`], committed only once the changed documents evaluate with no new
     /// mistake (`Cmd::CheckedText`): a caller's change of a circuit, bench or part document.
     pub fn checked_text(&mut self, doc: DocId, base_rev: u64, edits: Vec<TextEdit>, label: String, by: By, reply: Sender<Outcome>) {
@@ -1454,14 +1465,8 @@ e.match_length([n,x], {tol: 0.02mm})
         let live = std::mem::take(&mut driver.rx);
         let (reply, proposed) = mpsc::channel();
         let ticket = driver.next_ticket();
-        driver.tickets += 1;
-        driver.replies.insert(ticket, reply);
-        driver.tools.insert(ticket, "Draft brief".into());
-        driver.push(Cmd::Propose {
-            slot: "brief".into(), label: "Draft brief".into(), by: crate::ProposalAuthor::Local(By::Person), ticket,
-            set: vec![DocSet::Add { name: "brief.req.splash".into(), text: "// draft".into() }],
-        });
-        driver.kick();
+        driver.propose("brief".into(), "Draft brief".into(),
+            vec![DocSet::Add { name: "brief.req.splash".into(), text: "// draft".into() }], By::Person, reply);
         let job = driver.job.take().expect("the proposal schedules a strand step");
         std::thread::spawn(move || job.join()).join().unwrap().expect("the proposal step queues its verification");
         let (reply, committed) = mpsc::channel();

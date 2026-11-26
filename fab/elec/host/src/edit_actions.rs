@@ -192,6 +192,7 @@ pub fn register_actions() {
     fab_elec_design::action::register(crate::board_actions::ACTIONS);
     fab_elec_design::action::register(crate::model_actions::ACTIONS);
     fab_elec_design::action::register(crate::doc_actions::ACTIONS);
+    fab_elec_design::action::register(crate::step_actions::ACTIONS);
     fab_elec_design::action::register(crate::sheet_actions::ACTIONS);
     fab_elec_design::action::register(crate::bench_actions::ACTIONS);
     fab_elec_design::action::register(crate::req_actions::ACTIONS);

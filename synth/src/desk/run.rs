@@ -65,7 +65,7 @@ impl<T> RequestJob<T> {
         start: impl FnOnce(PrepareControl) -> F + Send + 'static,
     ) -> Result<Self, SubmitError> where F: FnMut() -> Poll<T> + 'static, T: Send + 'static {
         let worker = control.clone();
-        let frame = cx.task_pool().submit_stepped_frame_job(Class::Visible, move || start(worker))?;
+        let frame = cx.task_pool().submit_stepped_frame_job(Class::Visible, move || { let mut step = start(worker); std::future::poll_fn(move |_| step()) })?;
         Ok(Self { frame, control: Some(control) })
     }
 

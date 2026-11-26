@@ -51,6 +51,7 @@ pub mod layers;
 pub mod math;
 mod load;
 pub mod model;
+pub mod plain;
 pub mod modules;
 #[cfg(feature = "scene3d")]
 mod kernel2d;
@@ -105,6 +106,7 @@ pub use features::{AudioFeatures, AudioSignal, FeatureCurve, FeaturePhone, Featu
 pub use frame::{Affine, CameraFrame, EffectFrame, EffectValue, Item, ItemKind, KineticFrame, LightFrame, Local, MaterialFrame, MotionFrame, NodeFrame, PlateFrame, TextUnit, WidgetValue};
 pub use load::{check_path_data, RESERVED_UNIFORMS};
 pub use model::*;
+pub use plain::{PlainDoc, PlainFrame};
 pub use resolve::uses_musical_time;
 pub use signals::{LiveSignals, SignalSource};
 pub use timing::{BeatGrid, Length, Onset, Section, TimeExpr, TimeRef, Timing};

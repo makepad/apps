@@ -547,21 +547,24 @@ fn compile(source: DocSource, params: &[(LiveId, InputValue)], context: Arc<Moti
         brief: String::new(),
         tags: Vec::new(),
         camera: None,
-        size: [1920.0, 1080.0],
-        duration: 1.0,
-        fps: 60.0,
-        bpm: 120.0,
-        background: None,
+        plain: crate::PlainDoc {
+            size: [1920.0, 1080.0],
+            duration: 1.0,
+            fps: 60.0,
+            bpm: 120.0,
+            background: None,
+            stops: Vec::new(),
+            inputs: Vec::new(),
+            input_values: Vec::new(),
+            layers: Vec::new(),
+            context,
+        },
         hdr: false,
         post: Vec::new(),
         motion_blur: None,
-        inputs: Vec::new(),
-        input_values: Vec::new(),
         structural: Vec::new(),
         own: Arc::new(Vec::new()),
-        layers: Vec::new(),
         warnings: Vec::new(),
-        context,
         has_functions: false,
         _literals: literals,
         run: Arc::new(crate::value::Run::new(vm.clone(), root, Vec::new(), Vec::new(), Vec::new())),
@@ -1408,7 +1411,7 @@ impl<'a, 'v> Reader<'a, 'v> {
     fn track<const N: usize>(&mut self, at: &At, field: &str, value: &Look) -> Option<Track<N>> {
         let obj = value.obj()?;
         let kind = value.anim().unwrap_or("").to_string();
-        let track = match kind.as_str() {
+        let (keys, repeat, before, after) = match kind.as_str() {
             "Tween" => {
                 let get = |name: &str| self.get(obj, name).unwrap_or(Look::Nil);
                 let (from_v, to_v, start, end, ease_v) = (get("from"), get("to"), get("start"), get("end"), get("ease"));
@@ -1427,7 +1430,8 @@ impl<'a, 'v> Reader<'a, 'v> {
                     }
                 }
                 let ease = self.ease(at, field, &ease_v);
-                Track { keys: vec![Key { t: start, v: from, ease: Ease::Linear, bez: None }, Key { t: end, v: to, ease, bez: None }], repeat: None, before: Extrap::Constant, after: Extrap::Constant }
+                let keys = vec![Key { t: start, v: from, ease: Ease::Linear, bez: None }, Key { t: end, v: to, ease, bez: None }];
+                (keys, None, Extrap::Constant, Extrap::Constant)
             }
             "Keys" => {
                 let Some(Look::Arr(mut points)) = self.get(obj, "points") else { return None };
@@ -1469,7 +1473,7 @@ impl<'a, 'v> Reader<'a, 'v> {
                     };
                     keys.push(Key { t, v, ease, bez });
                 }
-                Track { keys, repeat: None, before, after }
+                (keys, None, before, after)
             }
             "Sequence" => {
                 let Some(Look::Arr(steps)) = self.get(obj, "steps") else {
@@ -1506,20 +1510,23 @@ impl<'a, 'v> Reader<'a, 'v> {
                     }
                     elapsed += dur;
                     let ease = parts.get(2).map_or(Ease::Linear, |ease| self.ease(at, field, ease));
-                    // Keys hold the offset from the sequence's start; the
-                    // start (possibly a musical time) is added on resolve.
-                    let t = Time { expr: offset_expr(&start.expr, elapsed), value: 0.0 };
+                    // A sequence starting at a musical reference keeps that
+                    // reference and each step's offset until time resolution.
+                    let t = match offset_expr(&start.expr, elapsed) {
+                        TimeExpr::Seconds(s) => Time::seconds(s),
+                        expr => Time { expr, value: 0.0 },
+                    };
                     keys.push(Key { t, v, ease, bez: None });
                 }
                 if keys.is_empty() {
                     self.err(at, field, format!("`sequence()` has no steps"), None);
                     return None;
                 }
-                Track { keys, repeat: None, before: Extrap::Constant, after: Extrap::Constant }
+                (keys, None, Extrap::Constant, Extrap::Constant)
             }
             "Loop" => {
                 let inner = self.get(obj, "inner").unwrap_or(Look::Nil);
-                let mut track = self.track::<N>(at, field, &inner).or_else(|| {
+                let track = self.track::<N>(at, field, &inner).or_else(|| {
                     self.err(at, field, format!("`repeat(anim, …)` repeats a tween, keys or sequence, not {}", inner.kind()), None);
                     None
                 })?;
@@ -1548,8 +1555,7 @@ impl<'a, 'v> Reader<'a, 'v> {
                 };
                 // Without a period the loop is the keys' own length.
                 let period = period.unwrap_or(Dur { expr: Length::Seconds(-1.0), value: -1.0 });
-                track.repeat = Some(Repeat { period, mode, count });
-                track
+                (track.keys, Some(Repeat { period, mode, count }), track.before, track.after)
             }
             other => {
                 self.err(at, field, format!("`{other}` is not an animation; use tween, keys, sequence or repeat"), None);
@@ -1557,7 +1563,7 @@ impl<'a, 'v> Reader<'a, 'v> {
             }
         };
         // Plain seconds can be checked now.
-        if let Some(pair) = track.keys.windows(2).find(|pair| match (&pair[0].t.expr, &pair[1].t.expr) {
+        if let Some(pair) = keys.windows(2).find(|pair| match (&pair[0].t.expr, &pair[1].t.expr) {
             (TimeExpr::Seconds(a), TimeExpr::Seconds(b)) => b <= a,
             _ => false,
         }) {
@@ -1568,11 +1574,19 @@ impl<'a, 'v> Reader<'a, 'v> {
             self.err(at, field, format!("key times must increase: {} s comes after {} s", fmt_num(b), fmt_num(a)), Some("sort the keys by time; two keys at one time make a jump only with a tiny gap (0.001)"));
             return None;
         }
-        let last = track.keys.iter().filter_map(|key| match key.t.expr { TimeExpr::Seconds(s) => Some(s), _ => None }).fold(f64::MIN, f64::max);
+        let last = keys.iter().filter_map(|key| match key.t.expr { TimeExpr::Seconds(s) => Some(s), _ => None }).fold(f64::MIN, f64::max);
         if self.duration > 0.0 && last > self.duration + 1e-9 && at.path.matches('.').count() < 1 && !self.fields(at.obj).iter().any(|(k, _)| k == "span") {
             self.warn(at, field, format!("a key at {} s is after the document's end at {} s; it is never reached", fmt_num(last), fmt_num(self.duration)), None);
         }
-        Some(track)
+        // The resolver supplies local seconds for references and computes
+        // implicit periods from the resolved endpoints.
+        if keys.iter().any(|key| key.t.expr.is_musical())
+            || repeat.as_ref().is_some_and(|r| matches!(r.period.expr, Length::Beats(_)) || r.period.value <= 0.0)
+        {
+            return Some(Track { keys, repeat, before, after });
+        }
+        Track::new(keys, repeat, before, after)
+            .map_err(|message| self.err(at, field, message, None)).ok()
     }
 
     /// `svg: keys([t, "M…"], …)` or `svg: tween("M…", "M…", start, end,

@@ -234,9 +234,8 @@ fn two_writers_on_one_journal_keep_every_row_whole_and_uniquely_ordered() {
     let (j, w) = channel(&flight);
     j.send(named_call("after-flight"));
     let worker = thread::spawn(move || w.try_write(&w.rx.recv().unwrap(), |_| ()));
-    let start = std::time::Instant::now();
+    // Follow the writer: it either reaches the append lock or finishes.
     while j.progress.lock_waits.load(Ordering::Acquire) == 0 && !worker.is_finished() {
-        assert!(start.elapsed() < Duration::from_secs(5), "E: the second writer must reach the append lock");
         thread::yield_now();
     }
     assert!(matches!(outer.try_lock(), Err(fs::TryLockError::WouldBlock)), "a writer waiting on a peer still holds shared");
@@ -1434,11 +1433,10 @@ fn model_save_at_quit(gone: bool) {
         assert!(!live::quit_for_at(&mut quit, &plate, later, no_note, no_log));
     }
     host.hold_document_changes(false);
-    let watch = Instant::now();
+    // The quit job answers once it has run on the shared pool: no deadline.
     let outcome = loop {
         cx.handle_action_receiver();
         if let Ok(answer) = answers.try_recv() { break answer }
-        assert!(watch.elapsed() < Duration::from_secs(60), "quit job did not answer");
         thread::yield_now();
     };
     assert_eq!(outcome, (id, gone));

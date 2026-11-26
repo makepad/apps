@@ -714,6 +714,13 @@ mod tests {
             }
         }
 
+        // Submit in an occupied frame when the test needs the ready value before the UI consumes it.
+        fn reserve_frame(cx: &Cx, path: &str) {
+            frame_jobs_new_frame();
+            let mut turn = cx.task_pool().submit_frame_job(Class::Visible, || ()).unwrap();
+            assert!(matches!(turn.try_take(), Some(Ok(()))), "{path}: reserve the submission frame");
+        }
+
         fn admitted(path: &str, answer: Answer) -> u64 {
             match answer {
                 Answer::Later(id) => id,
@@ -852,9 +859,11 @@ mod tests {
         }
 
         let shaders = desk.loads.shaders.clone().unwrap();
-        let (played, tracks) = std::thread::spawn(move || {
+        let (played, tracks, applied_card) = std::thread::spawn(move || {
             let word = PrepareControl::default();
-            (crate::desk::tracker_model::played_parts(MUSIC, &word).unwrap(), crate::desk::vary::tracks_of(MUSIC, &shaders, &word).unwrap())
+            let part = makepad_score_live::vary::part_of_controlled(MUSIC, "line", &word).unwrap();
+            let applied_card = makepad_score_live::vary::apply(MUSIC, "line", &part, &word).unwrap();
+            (crate::desk::tracker_model::played_parts(MUSIC, &word).unwrap(), crate::desk::vary::tracks_of(MUSIC, &shaders, &word).unwrap(), applied_card)
         }).join().unwrap();
         // Install the two sources as applied revisions to exercise the derived readers themselves.
         for path in ["tracker", "tracks"] {
@@ -899,6 +908,105 @@ mod tests {
                 assert_eq!(desk.vary.tracks, tracks, "tracks: the applied revision produces the same tracks as the native reader");
             }
             guard(path);
+        }
+
+        // A key builds its own score from the instrument. The switch either solos
+        // the open score or plays the choice's phrase when the node is absent.
+        let route = makepad_score_live::audition::bus::route();
+        desk.preview_main = true;
+        desk.status.bpm = desk.doc.as_ref().unwrap().clock.bpm;
+        let choice = makepad_score_live::instruments::instruments_of(MUSIC, "Stepped").pop().unwrap();
+        let endless_code = "[1].map(fn(v) { loop {} })";
+        for path in ["key audition", "switch in place", "switch phrase"] {
+            for endless in [true, false] {
+                reserve_frame(&cx, path);
+                desk.source = MUSIC.into();
+                if path == "key audition" {
+                    if endless {
+                        desk.source = MUSIC.replace("\"fn voice() { gate }\"", endless_code);
+                    }
+                    desk.panel.key = Some(("lead".into(), 60.0));
+                } else {
+                    let mut choice = choice.clone();
+                    if endless { choice.fields = vec![("code".into(), endless_code.into())]; }
+                    let node = if path == "switch phrase" { "absent" } else { "lead" };
+                    // The choice has already rested for the picker's debounce interval.
+                    desk.audition = Some((choice.key(), Cx::time_now() - 1.0));
+                    desk.auditioned = None;
+                    desk.panel.preview = Some((node.into(), choice));
+                }
+                desk.pump_audition(&mut cx);
+                let (_, job) = desk.audition_job.as_mut().unwrap_or_else(|| panic!("{path}: submit the audition"));
+                let word = job.word().unwrap().clone();
+                if endless {
+                    for _ in 0..2 {
+                        frame_jobs_new_frame();
+                        assert!(job.try_take().is_none() && word.script_running(), "{path}: the audition yields on its own control");
+                    }
+                    if path == "key audition" { desk.revision += 1; } else { desk.panel.preview = None; }
+                    frame_jobs_new_frame();
+                    desk.pump_audition(&mut cx);
+                    assert!(desk.audition_job.is_none() && word.is_cancelled() && !word.script_running(),
+                        "{path}: changing revision or leaving the picker discards the suspended audition");
+                } else {
+                    let (_, clip) = finish(path, || job.try_take()).expect("the audition job must finish");
+                    let (left, right, _, _) = clip.unwrap_or_else(|e| panic!("{path}: {e}"));
+                    assert!(!left.is_empty() && left.len() == right.len(), "{path}: the next audition produces stereo PCM");
+                    desk.audition_job = None;
+                }
+                guard(path);
+            }
+        }
+        makepad_score_live::audition::bus::set_route(route);
+        desk.preview_main = false;
+
+        for path in ["score_generate", "score_vary_status", "score_vary"] {
+            let args = if path == "score_generate" {
+                json::obj(vec![("node", text("line")), ("generator", text("arp"))])
+            } else {
+                json::obj(vec![("voice", text("line")), ("action", text("apply"))])
+            };
+            for endless in [true, false] {
+                // Keep the authored loop for the generator's splice and the variation's rewrite.
+                desk.source = if endless { MUSIC.replace("Score{", "loop {}\nScore{") } else { MUSIC.into() };
+                let applied = desk.loads.applied.as_mut().unwrap();
+                applied.revision = desk.revision;
+                applied.source = desk.source.clone().into();
+                let id = admitted(path, desk.tool(&mut cx, &ui, path, &args));
+                let word = desk.reply_evaluation(id).unwrap().word;
+                let poll = |desk: &mut Desk, cx: &mut Cx| {
+                    match path {
+                        "score_generate" => desk.pump_generation(cx, &ui),
+                        "score_vary" => desk.pump_panel_actions(cx, &ui),
+                        _ => return poll_tool(desk, path, id),
+                    }
+                    desk.jobs.take(id).map(|result| PreparedTool::Reply(result.unwrap_or_else(|e| panic!("{path}: {e}"))))
+                };
+                if endless {
+                    for _ in 0..2 {
+                        frame_jobs_new_frame();
+                        assert!(poll(&mut desk, &mut cx).is_none() && word.script_running(), "{path}: the reply owns a suspended evaluation");
+                    }
+                    desk.cancel_reply(id, "stopped");
+                    frame_jobs_new_frame();
+                    assert_eq!(desk.jobs.take(id).unwrap().unwrap_err(), "stopped", "{path}: return the reply's stop");
+                    assert!(word.is_cancelled() && !word.script_running(), "{path}: stopping releases the VM");
+                } else if path == "score_vary" {
+                    reserve_frame(&cx, path);
+                    desk.pump_panel_actions(&mut cx, &ui);
+                    let rewrite = finish(path, || desk.vary.take_prepared_write(id));
+                    assert_eq!(rewrite, applied_card, "{path}: Apply prepares the same edit as the native reader");
+                } else {
+                    let PreparedTool::Reply(reply) = finish(path, || poll(&mut desk, &mut cx)) else { panic!("{path}: expected a reply") };
+                    if path == "score_generate" {
+                        assert_eq!(reply.get("written").and_then(Json::as_bool), Some(false), "Hear: preview the generated part");
+                        assert!(reply.get("edits").and_then(Json::as_str).is_some_and(|s| !s.is_empty()), "Hear: report the edits that played");
+                    } else {
+                        assert!(reply.get("live_notes").and_then(Json::as_str).is_some_and(|s| !s.is_empty()), "{path}: return the played part");
+                    }
+                }
+                guard(path);
+            }
         }
     }
 
@@ -1454,7 +1562,7 @@ impl Desk {
                             ("first_cycle", Json::Int(part.first as i64)), ("notes", text(part.text()))])
                     }).collect();
                     let live_part = if valid {
-                        match programs.evaluate_controlled(&played, &control) {
+                        match programs.evaluate(&played, &control).await {
                             Ok(loaded) => makepad_score_live::vary::part_from(loaded, &node).ok(),
                             Err(makepad_score_live::LoadError::Problems(_)) => None,
                             Err(cancelled) => return Err(cancelled.to_string()),

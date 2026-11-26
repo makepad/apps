@@ -341,7 +341,7 @@ impl LiveOwner for AudioOwner {
             .downcast_ref::<AudioContext>()
             .ok_or_else(|| PlanError::general("the audio owner was given another owner's context"))?;
         let base = request.base.as_ref().and_then(|base| base.layout.downcast_ref::<Layout>());
-        let (compiled, board) = compile_controlled(request.slice, request.generation.0, request.session.incarnation, context.format, base, &context.budget, Some(request.control.word()))?;
+        let (compiled, board) = compile_controlled(request.slice, request.generation.0, request.session.incarnation, context.format, base, &context.budget, Some(request.control))?;
         Ok(Box::new(PreparedAudio { schedule: compiled.schedule, layout: compiled.layout, board }))
     }
 }

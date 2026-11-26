@@ -552,7 +552,7 @@ mod tests {
             docs: Arc::new(vec![doc("brief.req.splash", None, Some("one\ntwo\n")),
                 doc("board.ckt.splash", Some("keep\nold\n"), Some("keep\nnew\n")),
                 doc("old.req.splash", Some("remove\n"), None)]),
-            run: Arc::default(), design: None, created: Arc::default(), checks: None,
+            run: Arc::default(), design: None, boards: Arc::default(), sheets: Arc::default(), created: Arc::default(), checks: None,
         };
         let unchecked = Row::of(&view);
         assert_eq!((&*unchecked.author, &*unchecked.state), ("Partner (peer)", "Text only, not checked"), "peer text names its origin and verification state");

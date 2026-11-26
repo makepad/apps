@@ -101,6 +101,58 @@ fn item_ids(board: &Board) -> Vec<ItemId> {
     (0..board.next_item).map(ItemId).filter(|id| board.item(*id).is_some()).collect()
 }
 
+// The probe fixture's power nets and resistor, reduced to one component.
+const PROBE_CIRCUIT: &str = r#"use mod.elec.*
+use mod.std.*
+let e = mod.elec
+let gnd = e.net({name: "GND" kind: @ground})
+let v33 = e.net({name: "3V3" kind: @power volts: 3.3V})
+let r = e.r(1kohm, v33, gnd, {package: "0402"})
+"#;
+
+#[test]
+fn document_set_plans_verify_before_install() {
+    use fab_elec_lang::{docs_verified, NO_CANCEL};
+
+    let mut before = fab_elec_lang::Sources::new();
+    let probe = before.add("probe.ckt.splash", PROBE_CIRCUIT).expect("the probe fixture is a circuit document");
+    let prev = evaluate(&before, &fab_elec_lang::std_libs()).expect("the one-resistor probe evaluates");
+    let (_, mut docs) = Docs::from_evaluated(before.clone(), prev.clone());
+    let view = docs.view().clone();
+    let circuit = &view.texts[0];
+    let replacement: Arc<str> = PROBE_CIRCUIT.replace("1kohm", "2kohm").into();
+    let requirement: Arc<str> = "require(\"two layers\", board(\"probe\").layers, {max: 2})\n".into();
+    let changes = |name: &str, text| [
+        DocSet::Add { name: name.into(), text },
+        DocSet::Replace { name: circuit.name.clone(), base_rev: circuit.rev, text: replacement.clone() },
+    ];
+    let set = changes("brief.req.splash", requirement.clone());
+    let revision = docs.revision();
+    let (planned, edit) = docs.plan_set(&set).expect("the document changes plan together");
+    assert_eq!(docs.sources(), &before, "planning preserves the installed documents and their texts");
+    assert_eq!(docs.revision(), revision, "planning preserves the document revisions");
+    assert_eq!(docs.view().texts, view.texts, "planning preserves each published text and revision");
+    let added = planned.find("brief.req.splash").expect("the new requirements document is present in the plan");
+    assert_eq!(planned.doc(added).unwrap().text, requirement, "the plan contains the full requirements text");
+    assert_eq!(planned.doc(probe).unwrap().text, replacement, "the plan contains the replaced circuit text");
+    let verified = docs_verified(planned, &prev.libs, &prev, edit, &NO_CANCEL)
+        .expect("the valid document set verifies");
+
+    // An unmatched board produces a project error note located only in the new document.
+    let unmatched = "unmatched.pcb.splash";
+    let invalid_set = changes(unmatched, "board(\"unmatched\")\n".into());
+    let (invalid, edit) = docs.plan_set(&invalid_set).expect("the unmatched board can be planned");
+    let board = invalid.find(unmatched).expect("the invalid plan includes the new board");
+    let error = docs_verified(invalid, &prev.libs, &prev, edit, &NO_CANCEL)
+        .expect_err("a new error in a created document refuses the plan");
+    assert!(error.diags().iter().any(|d| d.message.contains(unmatched)
+        && d.sel.iter().any(|s| matches!(s, Sel::Source { doc, .. } if *doc == board))),
+        "the refusal names and locates the created board: {error:?}");
+
+    docs.doc_set(&set).expect("the valid document set installs");
+    assert_eq!(docs.sources(), &verified.sources, "installation preserves every planned document and its exact bytes");
+}
+
 #[test]
 fn whole_documents_from_other_writers_are_atomic_and_undoable() {
     let (mut engine, mailbox, ..) = setup();
@@ -112,14 +164,7 @@ fn whole_documents_from_other_writers_are_atomic_and_undoable() {
         engine.docs().expect("documents remain").view().texts.iter()
             .find(|text| text.doc == doc).expect("the present document has a revision").rev
     };
-    // The probe fixture's power nets and resistor, reduced to one component.
-    let circuit: Arc<str> = r#"use mod.elec.*
-use mod.std.*
-let e = mod.elec
-let gnd = e.net({name: "GND" kind: @ground})
-let v33 = e.net({name: "3V3" kind: @power volts: 3.3V})
-let r = e.r(1kohm, v33, gnd, {package: "0402"})
-"#.into();
+    let circuit: Arc<str> = PROBE_CIRCUIT.into();
     let layout: Arc<str> = "board(\"probe\")\noutline([[[0mm, 0mm], [10mm, 0mm], [10mm, 10mm], [0mm, 10mm], [0mm, 0mm]]])\n".into();
     // Revisions count from the load's first one (each load starts above every earlier one).
     let first = rev(&engine, controller);

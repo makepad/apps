@@ -2205,7 +2205,7 @@ fn offset_expr(start: &TimeExpr, by: f64) -> TimeExpr {
 }
 
 /// Whether anything about a layer changes over its span.
-fn animated(layer: &Layer) -> bool {
+pub(crate) fn animated(layer: &Layer) -> bool {
     let t = &layer.transform;
     let mut any = t.at.is_animated() || t.x.is_animated() || t.y.is_animated() || t.scale.is_animated() || t.rotate.is_animated() || layer.opacity.is_animated()
         || layer.blur.is_animated() || layer.feather.is_animated() || t.along.as_ref().is_some_and(|a| a.progress.is_animated())

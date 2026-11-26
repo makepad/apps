@@ -1,17 +1,12 @@
-//! Motion data and its VM-free frame sampler.
-
-mod read;
-pub use read::{read, Source};
-pub mod subset;
+//! Layers and rendering context of a fully loaded Motion document.
 
 use crate::model::*;
 use crate::{LiveId, MotionFrame};
 use std::sync::Arc;
 
-/// The data half of a Motion document. A [`MotionDoc`] holds one and derefs
-/// to it. A reader of data can build and sample one without a VM.
+/// Layers and timing lowered by the full Motion loader, including scripted layer kinds.
 #[derive(Clone, Debug)]
-pub struct PlainDoc {
+pub struct LoadedLayers {
     /// Width and height in document units; a renderer draws it at any
     /// scale (the output's size over this).
     pub size: [f64; 2],
@@ -32,10 +27,10 @@ pub struct PlainDoc {
     pub context: Arc<MotionContext>,
 }
 
-/// A frame produced by [`PlainDoc::eval`] without calling a VM.
-pub struct PlainFrame(MotionFrame);
+/// A frame produced by [`LoadedLayers::eval`] without calling a VM.
+pub struct LoadedPlainFrame(MotionFrame);
 
-impl PlainFrame {
+impl LoadedPlainFrame {
     pub fn frame(&self) -> &MotionFrame {
         &self.0
     }
@@ -45,10 +40,10 @@ impl PlainFrame {
     }
 }
 
-impl PlainDoc {
+impl LoadedLayers {
     /// Sample the document at `t` seconds on its own clock.
-    pub fn eval(&self, t: f64) -> PlainFrame {
-        PlainFrame(crate::eval::eval_plain(self, t))
+    pub fn eval(&self, t: f64) -> LoadedPlainFrame {
+        LoadedPlainFrame(crate::eval::eval_plain(self, t))
     }
 
     /// The index of the declared input `id`: resolved once by a host, which

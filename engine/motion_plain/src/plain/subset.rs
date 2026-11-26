@@ -157,11 +157,11 @@ pub fn field(owner: &str, name: &str) -> Option<Class> {
 }
 
 /// Constructor position matters: e.g. `Rect{}` and `keys(...)`.
-pub(super) fn is_data_object(name: &str) -> bool {
+pub fn is_data_object(name: &str) -> bool {
     matches!(name, "Font" | "Motion") || layer(name) == Some(Admitted)
 }
 
-pub(super) fn is_data_call(name: &str) -> bool {
+pub fn is_data_call(name: &str) -> bool {
     matches!(name, "vec2" | "keys" | "tween" | "repeat" | "in" | "input")
 }
 

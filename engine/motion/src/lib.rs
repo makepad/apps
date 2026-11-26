@@ -51,7 +51,9 @@ pub mod layers;
 pub mod math;
 mod load;
 pub mod model;
-pub mod plain;
+mod loaded;
+pub use loaded::{LoadedLayers, LoadedPlainFrame};
+pub use makepad_motion_plain::plain;
 pub mod modules;
 #[cfg(feature = "scene3d")]
 mod kernel2d;
@@ -132,11 +134,6 @@ pub fn register_resources(vm: &mut makepad_script::ScriptVm) {
     }
 }
 
-/// The share of a document's width inside its side margins (6% each
-/// side): what `wrap: @safe` and `fit: @safe` mean, and the width
-/// `inspect` holds text to.
-pub const SAFE_WIDTH: f64 = 0.88;
-
-
+pub use makepad_motion_plain::SAFE_WIDTH;
 
 pub mod tree;

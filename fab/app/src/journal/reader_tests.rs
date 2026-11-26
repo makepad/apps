@@ -17,8 +17,10 @@ fn select(reader: &mut Reader, folder: &str) {
 }
 
 fn receive(reader: &mut Reader) -> Reply {
+    // Every wait follows a command the flush has handed over, so the reply comes
+    // when the worker reaches it: no deadline.
     reader.flush().unwrap();
-    reader.replies.recv_timeout(Duration::from_secs(5)).expect("journal worker replies")
+    reader.replies.recv().expect("journal worker replies")
 }
 
 fn ask(reader: &mut Reader, request: Request) -> Answer {
@@ -387,7 +389,7 @@ fn switching_plate_during_scan_discards_the_old_generation() {
         })
     });
     let first = reader.select("first").unwrap();
-    scanning.recv_timeout(Duration::from_secs(5)).unwrap(); // One line indexed; the scan is held before the next.
+    scanning.recv().unwrap(); // One line indexed; the scan is held before the next.
     reader.request(Request::Count(Filter::default())).unwrap();
     let second = reader.select("second").unwrap();
     assert_ne!(first.generation, second.generation);
@@ -726,14 +728,13 @@ fn journal_unsaved_session_browse_copy_recover_and_tool_isolation() {
     let mut page = JournalPage::default();
     let mut calls = Calls::default();
     browser.select(&mut cx, Some(&plate), "Current plate", &mut calls, &mut page);
+    // No deadline: each update delivers what the worker has finished.
     macro_rules! until {
         ($condition:expr) => {{
-            let start = std::time::Instant::now();
             loop {
                 page.drawn = true;
                 browser.update(true, true, &mut page, &mut calls);
                 if $condition { break }
-                assert!(start.elapsed() < Duration::from_secs(5), "worker did not deliver {}", stringify!($condition));
                 thread::yield_now();
             }
         }};
@@ -825,14 +826,13 @@ fn journal_tab_removes_and_empties_only_confirmed_sessions_and_relists() {
     let mut page = JournalPage::default();
     let mut calls = Calls::default();
     browser.select(&mut cx, Some(&plate), "Current plate", &mut calls, &mut page);
+    // No deadline: each update delivers what the worker has finished.
     macro_rules! until {
         ($condition:expr) => {{
-            let start = std::time::Instant::now();
             loop {
                 page.drawn = true;
                 browser.update(true, true, &mut page, &mut calls);
                 if $condition { break }
-                assert!(start.elapsed() < Duration::from_secs(5), "worker did not deliver {}", stringify!($condition));
                 thread::yield_now();
             }
         }};

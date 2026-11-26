@@ -1463,7 +1463,7 @@ impl Desk {
             if let Some((_, mut previous)) = self.audition_job.take() { previous.cancel(); }
             let control = makepad_score_live::PrepareControl::default();
             match run::RequestJob::submit(cx, control, move |control| async move {
-                let rendered = audition::render_key(&choice, &held, 48_000.0, &control);
+                let rendered = audition::render_key_async(&choice, &held, 48_000.0, &control).await;
                 (format!("key:{node}"), rendered.map(|(l, r, rate)| (l, r, rate, None)))
             }) {
                 Ok(job) => self.audition_job = Some((self.revision, job)),
@@ -1521,10 +1521,10 @@ impl Desk {
                 let (source, node, c) = (self.source.clone(), node.clone(), c.clone());
                 let control = makepad_score_live::PrepareControl::default();
                 match run::RequestJob::submit(cx, control, move |control| async move {
-                    let rendered = match audition::in_place(&source, &node, &c, ahead.map(|(song, _)| song), &control) {
-                        Ok(Some((candidate, start))) => audition::render_in_place(&candidate, start, seconds, 48_000.0, &control),
+                    let rendered = match audition::in_place_async(&source, &node, &c, ahead.map(|(song, _)| song), &control).await {
+                        Ok(Some((candidate, start))) => audition::render_in_place_async(&candidate, start, seconds, 48_000.0, &control).await,
                         Err(reason) => Err(reason),
-                        Ok(None) => audition::render_phrase(&c, 48_000.0, &control),
+                        Ok(None) => audition::render_phrase_async(&c, 48_000.0, &control).await,
                     };
                     (key, rendered.map(|(l, r, rate)| (l, r, rate, ahead.map(|(_, at)| at))))
                 }) {

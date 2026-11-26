@@ -433,7 +433,7 @@ struct KeptSlice {
     last: Option<Arc<Sliced>>,
 }
 
-/// Only the held link publishes its snapshot; replacing the link clears that snapshot.
+/// Hand a control to the selected worker only while its rendered destination still matches.
 pub(super) fn send_filament_control(
     state: &PrintState, dest: &ControlDestination, control: PrinterControl, send: impl FnOnce(fab_printer_link::Command),
 ) {
@@ -1869,7 +1869,7 @@ impl Printing {
         if self.linked_virtual(state).is_none() { self.link_printer(state, &PrinterChoice::None); }
     }
 
-    fn make_twin(&mut self, state: &mut PrintState, preset: &str) -> Option<PrinterChoice> {
+    fn make_twin(&mut self, state: &mut PrintState, source: &PrinterChoice, preset: &str) -> Option<PrinterChoice> {
         let template = self.catalog.as_ref()?.twins.get(preset)?;
         let saved = self.virtuals.as_mut()?;
         if let Some(existing) = saved.printers.iter().find(|p| p.configured_for.is_none() && p.source == template.printer.source) {
@@ -1877,8 +1877,8 @@ impl Printing {
         }
         let mut twin = template.printer.clone();
         twin.name = twin_name(saved);
-        if state.links.picked != PrinterChoice::None {
-            if let Some(text) = self.loadouts.get(&loadout_file(&state.links.picked)) { seed_retained(&mut twin, text); }
+        if *source != PrinterChoice::None {
+            if let Some(text) = self.loadouts.get(&loadout_file(source)) { seed_retained(&mut twin, text); }
         }
         let pick = PrinterChoice::Virtual(twin.name.clone());
         Arc::make_mut(saved).printers.push(twin);
@@ -1888,9 +1888,13 @@ impl Printing {
 
     /// The saved printer the card controls.
     fn linked_virtual(&self, state: &PrintState) -> Option<&VirtualPrinter> {
+        self.virtual_for(&state.links.picked)
+    }
+
+    fn virtual_for(&self, choice: &PrinterChoice) -> Option<&VirtualPrinter> {
         let saved = self.virtuals.as_ref()?;
-        if !self.linked(&state.links.picked).is_some_and(|entry| entry.virtual_mode) { return None; }
-        Self::virtual_record(saved, &state.links.picked).filter(|p| available_virtual(p, self.catalog.as_deref()))
+        if !self.linked(choice).is_some_and(|entry| entry.virtual_mode) { return None; }
+        Self::virtual_record(saved, choice).filter(|p| available_virtual(p, self.catalog.as_deref()))
     }
 
     fn virtual_record<'a>(saved: &'a Saved, id: &PrinterChoice) -> Option<&'a VirtualPrinter> {
@@ -1990,10 +1994,15 @@ impl Printing {
         self.fleet.iter().find(|entry| &entry.id == id)
     }
 
+    fn control_entry(&self, dest: &ControlDestination) -> Option<&Linked> {
+        let ControlDestination::Filament { choice, virtual_printer, epoch } = dest else { return None };
+        self.linked(choice).filter(|entry| entry.virtual_mode == *virtual_printer && entry.epoch == *epoch)
+    }
+
     fn install(&mut self, state: &mut PrintState, id: &PrinterChoice, link: fab_printer_link::PrinterLink, virtual_mode: bool) {
         self.fleet.retain(|entry| &entry.id != id);
-        state.printers.remove(id);
         self.installed_epoch += 1;
+        state.printers.install(id, self.installed_epoch);
         self.fleet.push(Linked { id: id.clone(), link, virtual_mode, epoch: self.installed_epoch, watched: None, background_profile: None });
     }
 
@@ -2097,11 +2106,15 @@ impl Printing {
     }
 
     /// Publish a slot or layout edit to the same report path as a physical printer.
-    fn update_virtual(&mut self, state: &mut PrintState, vp: VirtualPrinter, rebuild: bool) {
+    fn update_virtual(&mut self, state: &mut PrintState, choice: &PrinterChoice, vp: VirtualPrinter, rebuild: bool) {
         let Some(saved) = self.virtuals.as_mut() else { return };
-        let Some(stored) = Arc::make_mut(saved).printers.iter_mut().find(|p| p.name == vp.name) else { return };
+        let Some(stored) = Arc::make_mut(saved).printers.iter_mut().find(|p| match choice {
+            PrinterChoice::Virtual(name) => p.configured_for.is_none() && &p.name == name,
+            PrinterChoice::Real(name) => p.configured_for.as_ref() == Some(name),
+            PrinterChoice::None => false,
+        }) else { return };
         #[cfg(not(target_arch = "wasm32"))]
-        if let (Some(link), Some(setup)) = (self.fleet.iter().find(|entry| entry.id == state.links.picked).map(|entry| &entry.link), setup_of(&vp, self.catalog.as_deref())) { link.set_virtual(setup); }
+        if let (Some(link), Some(setup)) = (self.fleet.iter().find(|entry| &entry.id == choice).map(|entry| &entry.link), setup_of(&vp, self.catalog.as_deref())) { link.set_virtual(setup); }
         state.links.layout = (vp.source == VirtualSource::Generated).then(|| virtual_controls(&vp));
         state.links.note.clear();
         *stored = vp;
@@ -2252,8 +2265,14 @@ impl Printing {
                 Ok(false) => return false,
                 Err(why) => { state.links.note = why.into(); state.bump(); return false; }
             },
-            PrintAction::MakeTwin(preset) => {
-                let Some(pick) = self.make_twin(state, preset) else { return false };
+            PrintAction::EditTray(owner, ..) | PrintAction::VirtualLayout { owner, .. } |
+            PrintAction::ResetVirtual(owner, _) | PrintAction::MakeTwin(owner, _) if !owner.matches(state) => {
+                state.links.note = "The printer changed since this edit was opened. Nothing was changed.".into();
+                state.bump();
+                return false;
+            }
+            PrintAction::MakeTwin(owner, preset) => {
+                let Some(pick) = self.make_twin(state, &owner.choice, preset) else { return false };
                 return self.action(state, &PrintAction::LinkPrinter(pick), plate);
             }
             PrintAction::LinkPrinter(pick) => {
@@ -2268,22 +2287,22 @@ impl Printing {
                 }
                 if !changed { return false; }
             }
-            PrintAction::VirtualLayout { kind, heads, trays, tpu } => {
-                let Some(vp) = self.linked_virtual(state) else { return false };
+            PrintAction::VirtualLayout { owner, kind, heads, trays, tpu } => {
+                let Some(vp) = self.virtual_for(&owner.choice) else { return false };
                 match vp.layout(*kind, *heads, *trays, *tpu) {
-                    Ok(layout) => self.update_virtual(state, layout, true),
+                    Ok(layout) => self.update_virtual(state, &owner.choice, layout, true),
                     Err(why) => { state.links.note = why; state.bump(); return false; }
                 }
             }
-            PrintAction::ResetVirtual(name) => {
-                let Some(vp) = self.linked_virtual(state) else { return false };
+            PrintAction::ResetVirtual(owner, name) => {
+                let Some(vp) = self.virtual_for(&owner.choice) else { return false };
                 if vp.source != VirtualSource::Generated { return false; }
                 let Some(preset) = self.factory.iter().find(|p| &p.name == name) else { return false };
                 let layout = VirtualPrinter { name: vp.name.clone(), title: vp.title.clone(), ..preset.clone() };
-                self.update_virtual(state, layout, true);
+                self.update_virtual(state, &owner.choice, layout, true);
             }
-            PrintAction::EditTray(pos, edit) if self.linked_virtual(state).is_some() => {
-                let mut vp = self.linked_virtual(state).unwrap().clone();
+            PrintAction::EditTray(owner, pos, edit) if self.virtual_for(&owner.choice).is_some() => {
+                let mut vp = self.virtual_for(&owner.choice).unwrap().clone();
                 let label = pos.tray_text();
                 let Some(slot) = vp.slots.iter_mut().find(|s| s.head == pos.head && s.tray == label) else { return false };
                 match edit {
@@ -2294,10 +2313,10 @@ impl Printing {
                     }
                     colours::TrayEdit::Empty => { slot.material = None; slot.colour = None; }
                 }
-                self.update_virtual(state, vp, false);
+                self.update_virtual(state, &owner.choice, vp, false);
                 return false;
             }
-            PrintAction::EditTray(pos, edit) => {
+            PrintAction::EditTray(owner, pos, edit) => {
                 // A reporting printer's trays are its reports.
                 if state.colors.layout.live {
                     return false;
@@ -2306,17 +2325,21 @@ impl Printing {
                 if !colours::edit_tray(&mut l, *pos, edit) {
                     return false;
                 }
-                self.keep_loadout(&state.links.picked, l, None);
+                self.keep_loadout(&owner.choice, l, None);
             }
-            PrintAction::SetVirtualSpeed(speed) => {
-                if let Some(entry) = self.linked(&state.links.picked) { entry.link.set_virtual_speed(*speed); }
+            PrintAction::SetVirtualSpeed(dest, speed) => {
+                if let Some(entry) = self.control_entry(dest).filter(|entry| entry.virtual_mode && dest.matches(state)) {
+                    entry.link.set_virtual_speed(*speed);
+                } else {
+                    log!("fab: ignored a printer speed whose destination changed");
+                }
                 return false;
             }
             PrintAction::PrinterControl(dest, control) => {
-                if let Some(entry) = self.linked(&state.links.picked) {
+                if let Some(entry) = self.control_entry(dest) {
                     send_filament_control(state, dest, *control, |command| entry.link.send(command));
                 } else {
-                    log!("fab: ignored a printer control without a link");
+                    log!("fab: ignored a printer control whose destination changed");
                 }
                 return false;
             }
@@ -5832,9 +5855,10 @@ mod tests {
         state.links.picked = a.clone();
         printing.select_loadout(&state);
         let pos = printing.loadout.as_ref().unwrap().trays[0].pos;
-        let edit = |material: &str| PrintAction::EditTray(pos, colours::TrayEdit::Material(material.into()));
-        printing.action(&mut state, &edit("PETG"), None);
-        printing.action(&mut state, &edit("PLA"), None);
+        let edit = |owner, material: &str| PrintAction::EditTray(owner, pos, colours::TrayEdit::Material(material.into()));
+        let owner = EditOwner::shown(&state);
+        printing.action(&mut state, &edit(owner.clone(), "PETG"), None);
+        printing.action(&mut state, &edit(owner, "PLA"), None);
         let model = fab_model::FabModel::with_script("cube", "cube.cad.splash",
             "use mod.fab.*\nobject(mod.model.box({size: [1.2mm 0.2mm 1.2mm]}))");
         let mut evaluator = fab_model::eval::Evaluator::new(printing.machine().unwrap().clone());
@@ -5884,14 +5908,15 @@ mod tests {
             let parsed = colours::parse_loadout(loadout_model(expected).1, &printing.offline().heads).unwrap();
             assert_eq!(printing.loadout.as_ref(), Some(&parsed), "the restored trays must use the picked profile's heads");
             if pick == &b {
-                let twin = printing.make_twin(&mut state, second_family_profiles::MACHINE).unwrap();
+                let twin = printing.make_twin(&mut state, &b, second_family_profiles::MACHINE).unwrap();
                 let PrinterChoice::Virtual(name) = twin else { panic!("a standalone twin has a virtual id") };
                 let stock = &printing.virtuals.as_ref().unwrap().printers.iter().find(|p| p.name == name).unwrap().slots;
                 assert!(stock.iter().any(|s| s.head == 3 && s.material.as_deref() == Some("TPU")), "B's standalone twin must seed its fourth head from B");
             }
         }
         printing.link_printer(&mut state, &PrinterChoice::None);
-        printing.action(&mut state, &edit("PETG"), None);
+        let owner = EditOwner::shown(&state);
+        printing.action(&mut state, &edit(owner, "PETG"), None);
         drain();
         let saved = read_loadouts();
         assert!(saved[Path::new("trays.txt")].contains("\tPETG\t"), "hand editing with no printer must update trays.txt");
@@ -5964,6 +5989,166 @@ mod tests {
         let mut fleet = FleetRuntime { runtime, events };
         fleet.settle(printing, state, plate);
         fleet
+    }
+
+    #[test]
+    fn rendered_controls_only_reach_their_own_link() {
+        use fab::print::job_card::{confirm_speed, job_view};
+        use fab_printer_link::{Command, CommandState, PrinterLink, Speed};
+        use std::{fs, io::Write};
+
+        const CHILD: &str = "FAB_TEST_RENDERED_CONTROLS";
+        if std::env::var_os(CHILD).is_none() {
+            let home = std::env::temp_dir().join(format!("fab-controls-{}", std::process::id()));
+            fs::create_dir(&home).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "print::tests::rendered_controls_only_reach_their_own_link", "--nocapture"])
+                .env(CHILD, "1").env("MAKEPAD_TEST_HOME", &home).status().unwrap();
+            fs::remove_dir_all(home).unwrap();
+            assert!(status.success(), "the isolated rendered-control cases must pass");
+            return;
+        }
+        let home = PathBuf::from(std::env::var_os("MAKEPAD_TEST_HOME").unwrap());
+        let [a, b] = ["A", "B"].map(|n| PrinterChoice::Real(n.into()));
+        let mut printing = Printing { virtuals: Some(Arc::new(Saved::default())), ..Default::default() };
+        let mut state = PrintState::default();
+        let model = second_family_profiles::model();
+        for (choice, name) in [(&a, "a"), (&b, "b")] {
+            let file = home.join(name);
+            writeln!(fs::File::create(&file).unwrap(), "{}", r#"{"print_stats":{"state":"printing","filename":"block.gcode"}}"#).unwrap();
+            printing.install(&mut state, choice, PrinterLink::simulate_moonraker(file, &model), false);
+        }
+        let replacement = PrinterLink::simulate_moonraker(home.join("a"), &model);
+        let running = |s: &PrintState, id: &PrinterChoice| s.printer_of(id).is_some_and(|p| p.state.gcode_state.as_deref() == Some("RUNNING"));
+        let desktop = |s: &PrintState| {
+            let card = job_view(s, 0.0).expect("the desktop must draw the running job");
+            let dest = card.control_destination(s).expect("the desktop must draw filament controls");
+            let paused = card.pause.expect("the desktop must offer Pause or Resume");
+            dest.pause_or_resume(paused)
+        };
+        let wrist = |s: &PrintState| crate::xr::monitor_pause_press(s).expect("the wrist must draw a Pause or Resume");
+        assert!(printing.link_printer(&mut state, &a), "A must be picked");
+        wait_for("both simulators to report their running jobs", || {
+            printing.poll_printer(&mut state);
+            running(&state, &a) && running(&state, &b)
+        });
+
+        // Both presses survive in the UI while the link with the same name and mode is replaced.
+        let stale = [desktop(&state), wrist(&state)];
+        printing.install(&mut state, &a, replacement, false);
+        wait_for("the replacement A to report its running job", || {
+            printing.poll_printer(&mut state);
+            running(&state, &a)
+        });
+        let counts = |s: &PrintState| [&a, &b].map(|id| s.printer_of(id).unwrap().job_sends);
+        let sends = counts(&state);
+        for action in stale { printing.action(&mut state, &action, None); }
+
+        // CheckStorage is dequeued after the presses, but the HTTP requests can finish out of
+        // order. Drain them, then append a layer marker after every possible Pause notification.
+        let fence = |p: &mut Printing, s: &mut PrintState, ids: &[(&PrinterChoice, &str)], layer: u32| {
+            for (id, _) in ids { p.linked(id).unwrap().link.send(Command::CheckStorage); }
+            wait_for("each storage reply and all earlier control requests to finish", || {
+                p.poll_printer(s);
+                ids.iter().all(|(id, _)| s.printer_of(id).is_some_and(|report|
+                    matches!(report.command, Some(("check_storage", CommandState::Done)))
+                    && !report.state.details.iter().any(|(key, _)| key == "Waiting")))
+            });
+            for (_, file) in ids {
+                let mut out = fs::OpenOptions::new().append(true).open(home.join(file)).unwrap();
+                writeln!(out, "{{\"print_stats\":{{\"info\":{{\"current_layer\":{layer}}}}}}}").unwrap();
+            }
+            wait_for("the status stream after the storage replies", || {
+                p.poll_printer(s);
+                ids.iter().all(|(id, _)| s.printer_of(id).unwrap().state.layer == Some(layer))
+            });
+        };
+        fence(&mut printing, &mut state, &[(&a, "a"), (&b, "b")], 1);
+        assert!(running(&state, &a), "a desktop or XR Pause drawn for old A reached replacement A");
+        assert!(running(&state, &b), "a stale Pause on A reached B");
+        assert_eq!(counts(&state), sends, "stale controls must preserve both send counters");
+
+        // Each surface pauses and resumes B. A has its own later status after every press.
+        assert!(printing.link_printer(&mut state, &b), "B must be picked for its live controls");
+        for (round, draw) in [desktop as fn(&PrintState) -> PrintAction, wrist].into_iter().enumerate() {
+            for (i, (command, gcode)) in [("pause", "PAUSE"), ("resume", "RUNNING")].into_iter().enumerate() {
+                // Make the next storage reply distinguishable from the preceding one.
+                printing.linked(&a).unwrap().link.send(Command::ClearError);
+                wait_for("A to acknowledge its new command before the next press", || {
+                    printing.poll_printer(&mut state);
+                    matches!(state.printer_of(&a).unwrap().command, Some(("clean_print_error", CommandState::Failed(_))))
+                });
+                let action = draw(&state);
+                printing.action(&mut state, &action, None);
+                wait_for("B's live Pause or Resume reply and state", || {
+                    printing.poll_printer(&mut state);
+                    let report = state.printer_of(&b).unwrap();
+                    matches!(&report.command, Some((name, CommandState::Done)) if *name == command)
+                        && report.state.gcode_state.as_deref() == Some(gcode)
+                });
+                fence(&mut printing, &mut state, &[(&a, "a")], 2 + (2 * round + i) as u32);
+                assert!(running(&state, &a), "a live control drawn for B must leave A printing");
+            }
+        }
+
+        // The same two configured IDs now hold editable virtual stock. A queued row and an
+        // idle Print card both offer speed, so both cached presses can outlive the retarget.
+        for name in ["A", "B"] {
+            let saved = Arc::make_mut(printing.virtuals.as_mut().unwrap());
+            let mut twin = virtual_printer::presets().into_iter().find(|v| v.name == "two-materials").unwrap();
+            twin.name = format!("twin-{}", name.to_lowercase());
+            twin.configured_for = Some(name.into());
+            saved.printers.push(twin);
+            saved.disconnected.insert(name.into());
+        }
+        printing.ensure_link(&mut state, &b).unwrap();
+        assert!(printing.link_printer(&mut state, &a), "A must be selected in Virtual mode");
+        wait_for("both virtual workers to report their editable stock", || {
+            printing.poll_printer(&mut state);
+            [&a, &b].iter().all(|id| state.printer_of(id).is_some_and(|p| p.virtual_printer && p.state.trays().next().is_some()))
+        });
+        let id = "queued-a".to_string();
+        state.follow.jobs.push(CommittedJob { meta: Arc::new(JobMeta { id: id.clone(), printer: a.id(), virtual_printer: true, ..Default::default() }), state: JobState::Queued, ..Default::default() });
+        state.follow.picked = Some(id);
+        let card = job_view(&state, 0.0).expect("A's queued job must draw its card");
+        assert!(card.virtual_speed.is_some(), "A's queued card must offer speed");
+        let job_speed = PrintAction::SetVirtualSpeed(card.control_destination(&state).unwrap(), Speed::Times(10.0));
+        apply(&mut state, &PrintAction::AskPrint(true));
+        let (dest, _) = confirm_speed(&state).expect("A's Print card must offer speed");
+        let print_speed = PrintAction::SetVirtualSpeed(dest, Speed::Times(60.0));
+        let owner = EditOwner::shown(&state);
+        let stock = |p: &Printing, id: &PrinterChoice| p.virtual_for(id).unwrap().slots.clone();
+        let printer = printing.virtual_for(&a).unwrap();
+        let tray = &printer.slots[0];
+        let heads = virtual_heads(printer);
+        let pos = colours::Position::parse(&heads, &colours::head_word(&heads, tray.head), &tray.tray).unwrap();
+        let edit = PrintAction::EditTray(owner, pos, colours::TrayEdit::Material("changed-material".into()));
+        let stocks = [&a, &b].map(|id| stock(&printing, id));
+        let trays = |s: &PrintState| [&a, &b].map(|id| s.printer_of(id).unwrap().state.trays()
+            .map(|(side, t)| (side, t.clone())).collect::<Vec<_>>());
+        let before_trays = trays(&state);
+        let speeds = |s: &PrintState| [&a, &b].map(|id| s.printer_of(id).unwrap().virtual_speed);
+        let before = speeds(&state);
+        assert!(printing.link_printer(&mut state, &b), "B must be shown before A's old edits arrive");
+        for action in [job_speed, print_speed, edit] { printing.action(&mut state, &action, None); }
+        for id in [&a, &b] { printing.linked(id).unwrap().link.send(Command::CheckStorage); }
+        wait_for("both virtual workers to answer after A's stale edits", || {
+            printing.poll_printer(&mut state);
+            [&a, &b].iter().all(|id| state.printer_of(id).unwrap().storage_files.is_some())
+        });
+        assert_eq!(speeds(&state), before, "stale job-card and Print-card speeds must leave both printers' speeds unchanged");
+        assert_eq!([&a, &b].map(|id| stock(&printing, id)), stocks, "a stale tray edit must leave both printers' stock unchanged");
+        assert_eq!(trays(&state), before_trays, "both virtual reports must keep their original trays");
+        assert!(state.links.note.contains("printer changed"), "a stale tray edit must explain why it was refused");
+
+        apply(&mut state, &PrintAction::AskPrint(true));
+        let (current, _) = confirm_speed(&state).expect("B's current Print card must offer speed");
+        printing.action(&mut state, &PrintAction::SetVirtualSpeed(current, Speed::Times(60.0)), None);
+        wait_for("B's own virtual speed press to reach B", || {
+            printing.poll_printer(&mut state);
+            state.printer_of(&b).unwrap().virtual_speed == Speed::Times(60.0)
+        });
+        assert_eq!(speeds(&state), [before[0], Speed::Times(60.0)], "a live speed edit must change only the shown virtual printer");
     }
 
     #[test]
@@ -6666,7 +6851,8 @@ mod tests {
         let twin = printing.linked_virtual(&p).unwrap().clone();
         assert_eq!((&twin.slots[0].material, twin.slots[0].colour), (&loaded.slots[0].material, loaded.slots[0].colour));
         assert_eq!(setup_of(&twin, printing.catalog.as_deref()).unwrap().name, config);
-        let standalone = printing.make_twin(&mut p, &preset).unwrap();
+        let source = p.links.picked.clone();
+        let standalone = printing.make_twin(&mut p, &source, &preset).unwrap();
         assert_ne!(standalone, PrinterChoice::Virtual(twin.name.clone()));
         assert!(!p.links.choices.iter().any(|(c, _)| c == &PrinterChoice::Virtual(twin.name.clone())));
         assert!(!printing.link_printer(&mut p, &PrinterChoice::Virtual(twin.name.clone())));

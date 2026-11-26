@@ -3,14 +3,16 @@
 use super::*;
 use fab_elec_design::By;
 use fab_elec_host::{JournalStep, JournalEvent, Ticket};
-use makepad_widgets::makepad_platform::thread::{ThreadOptions, ThreadSpawner};
+use makepad_widgets::makepad_platform::thread::{Class, TaskPool, ThreadOptions, ThreadSpawner};
 use std::sync::{OnceLock, Weak};
+use std::time::Instant;
 
 struct Pipe {
     journal: Journal,
     writer: Mutex<Option<Writer>>,
     started: std::sync::atomic::AtomicBool,
     dir: PathBuf,
+    settings: Option<PathBuf>,
 }
 
 fn pipes() -> &'static Mutex<BTreeMap<PathBuf, Weak<Pipe>>> {
@@ -40,12 +42,14 @@ pub(super) fn durable_end(dir: &Path, file: &File) -> io::Result<u64> {
 impl Pipe {
     /// All openings of the same directory share its writer, even if a previously
     /// unnamed plate was adopted while an old engine still had a commit in flight.
-    fn open(dir: PathBuf) -> Arc<Self> {
+    fn open(dir: PathBuf, settings: Option<&Path>) -> Arc<Self> {
         let mut entries = pipes().lock().unwrap();
         if let Some(pipe) = entries.get(&dir).and_then(Weak::upgrade) { return pipe }
-        let (journal, writer) = Journal::channel(dir.clone(), Arc::default(), 1,
+        let (journal, mut writer) = Journal::channel(dir.clone(), Arc::default(), 1,
             Arc::new(|n| makepad_widgets::log!("journal: {} records queued", n)));
-        let pipe = Arc::new(Self { journal, writer: Mutex::new(Some(writer)), started: Default::default(), dir: dir.clone() });
+        let settings = settings.map(Path::to_owned);
+        writer.settings = settings.clone();
+        let pipe = Arc::new(Self { settings, journal, writer: Mutex::new(Some(writer)), started: Default::default(), dir: dir.clone() });
         entries.insert(dir, Arc::downgrade(&pipe));
         pipe
     }
@@ -55,15 +59,24 @@ impl Pipe {
         let owner = self.clone();
         match spawner.spawn_worker(ThreadOptions { name: Some("Fab plate journal".into()), ..Default::default() }, move || {
             let writer = owner.writer.lock().unwrap().take().unwrap();
+            // Also run for a recovery-only plate, which has no producers.
+            let prepare = || {
+                let mut log = |line| makepad_widgets::log!("{}", line);
+                if writer.progress.pending() != 0 { writer.prepare(&mut log).map(|_| ()) }
+                else { writer.recover_notes(&mut log) }
+            };
+            let mut prepared = prepare().is_ok();
             loop {
                 match writer.rx.recv_timeout(Duration::from_secs(1)) {
-                    Ok(first) => writer.batch(first),
+                    Ok(first) => { writer.batch(first); prepared = true; }
                     Err(_) => {
                         let mut entries = pipes().lock().unwrap();
                         if Arc::strong_count(&owner) == 1 {
                             entries.remove(&owner.dir);
                             break;
                         }
+                        drop(entries);
+                        if !prepared { prepared = prepare().is_ok(); }
                     }
                 }
             }
@@ -71,6 +84,19 @@ impl Pipe {
             Ok(task) => task.detach(),
             Err(_) => { self.started.store(false, Ordering::Release); }
         }
+    }
+}
+
+/// Discover unopened plates on the pool. Concurrent plate opens share the
+/// same writer through the pipe registry.
+pub(crate) fn recover_loss_notes(store: fab_ai::plates::PlateStore, spawner: ThreadSpawner, pool: &TaskPool) {
+    let discover = move || {
+        let settings = store.root.parent();
+        loss::discover(&store, settings, |dir| Pipe::open(dir, settings).start(&spawner));
+    };
+    match pool.submit_named(Class::Background, "Fab journal loss discovery", discover) {
+        Ok(task) => task.detach(),
+        Err(e) => makepad_widgets::log!("journal: loss note discovery could not be queued ({e:?})"),
     }
 }
 
@@ -136,7 +162,10 @@ impl Plate {
     }
 
     fn pipe(&self) -> &Arc<Pipe> {
-        self.opening.pipe.get_or_init(|| Pipe::open(self.opening.dir.clone().unwrap_or_else(|| self.store.dir(self.identity.id()).join("journal"))))
+        self.opening.pipe.get_or_init(|| {
+            let dir = self.opening.dir.clone().unwrap_or_else(|| self.store.dir(self.identity.id()).join("journal"));
+            Pipe::open(dir, self.store.root.parent())
+        })
     }
 
     pub(crate) fn retry_worker(&self) {
@@ -420,37 +449,109 @@ impl fab_elec_host::JournalSink for Electronics {
     }
 }
 
-/// The window keeps servicing events while either the model save or a writer is busy.
-/// Only a second request can abandon a writer reporting an actual I/O failure.
+#[derive(Default)]
+enum Save {
+    #[default]
+    Waiting,
+    Answered,
+    HostGone { since: Instant, reported: bool },
+}
+
+// Give the confirmed failure time on the caption even if there are no notes.
+// This is a presentation interval; a pending save has no deadline.
+const SHOW_FAILURE: Duration = Duration::from_secs(3);
+const HOST_GONE: &str = "Model host stopped. Last edits unsaved. Journal entries kept.";
+
 #[derive(Default)]
 pub(crate) struct Quit {
-    repeated: bool,
-    pub(crate) saved: bool,
+    repeats: u8,
+    save: Save,
+    asked: Option<Instant>,
+    shown_seconds: Option<u64>,
+    writing: Option<(Arc<[loss::Attempt]>, Receiver<()>)>,
     exited: bool,
 }
 
 impl Quit {
-    pub(crate) fn repeat(&mut self) { self.repeated = true; }
+    pub(crate) fn repeat(&mut self) { self.repeats = self.repeats.saturating_add(1); }
 
-    pub(crate) fn ready(&mut self) -> bool {
-        let writers: Vec<_> = pipes().lock().unwrap().iter().filter_map(|(path, weak)| {
-            weak.upgrade().map(|pipe| (path.clone(), pipe))
-        }).collect();
-        self.poll(writers.iter().map(|(p, pipe)| (p.as_path(), &*pipe.journal.progress)), |msg| makepad_widgets::log!("{}", msg))
+    pub(crate) fn begin(&mut self, now: Instant) { self.asked = Some(now); }
+
+    pub(crate) fn saving_line(&mut self, now: Instant) -> Option<String> {
+        if !matches!(self.save, Save::Waiting) { return None }
+        let seconds = now.saturating_duration_since(self.asked?).as_secs();
+        if self.shown_seconds == Some(seconds) { return None }
+        self.shown_seconds = Some(seconds);
+        Some(format!("Saving the plate… {seconds} s"))
     }
 
-    fn poll<'a>(&mut self, writers: impl Iterator<Item=(&'a Path, &'a Progress)>, log: impl FnOnce(String)) -> bool {
-        if self.exited { return false }
-        let mut failed = Vec::new();
-        for (dir, progress) in writers {
-            let pending = progress.pending.load(Ordering::Acquire);
-            if pending == 0 { continue }
-            if !self.repeated || !progress.write_error.load(Ordering::Acquire) { return false }
-            failed.push(format!("{} in {}", pending, dir.display()));
+    pub(crate) fn answered(&mut self) { self.save = Save::Answered; }
+
+    pub(crate) fn host_gone(&mut self, now: Instant) -> &'static str {
+        self.save = Save::HostGone { since: now, reported: false };
+        // Start the loss-note phase even if presses arrived during the save.
+        // A further press after the failure is visible can leave a stuck writer.
+        self.repeats = 1;
+        HOST_GONE
+    }
+
+    pub(crate) fn ready(&mut self, cx: &makepad_widgets::Cx, now: Instant) -> bool {
+        let writers = || pipes().lock().unwrap().values().filter_map(Weak::upgrade).collect();
+        self.poll(now, writers, |attempts, done| {
+            // The model's pool may itself have dropped the quit. This last
+            // file operation has an independent worker, just like each pipe.
+            let options = ThreadOptions { name: Some("Fab journal loss note".into()), ..Default::default() };
+            if let Ok(task) = cx.spawn_worker_with(options, move || {
+                for attempt in attempts.iter() { attempt.write(); }
+                let _ = done.send(());
+            }) { task.detach(); }
+        }, |msg| makepad_widgets::log!("{}", msg))
+    }
+
+    fn poll(&mut self, now: Instant, writers: impl FnOnce() -> Vec<Arc<Pipe>>, start: impl FnOnce(Arc<[loss::Attempt]>, mpsc::Sender<()>),
+        mut log: impl FnMut(String)) -> bool {
+        let gone = matches!(self.save, Save::HostGone { .. });
+        let waiting = matches!(self.save, Save::Waiting);
+        if self.exited || (waiting && (self.repeats != 1 || self.writing.is_some())) { return false }
+
+        let mut queued = false;
+        if self.writing.is_none() {
+            let writers = writers();
+            if !gone && self.repeats == 0 {
+                if writers.iter().any(|p| p.journal.progress.pending() != 0) { return false }
+            } else {
+                // Take one cut across writers. No file operation holds these locks.
+                let mut all: Vec<_> = writers.iter().map(|p| p.journal.progress.orders.lock().unwrap()).collect();
+                if !gone && self.repeats == 1 && writers.iter().zip(&all).any(|(p, orders)|
+                    !orders.outstanding.is_empty() && !p.journal.progress.write_error()) { return false }
+                let notes: Arc<[_]> = writers.iter().zip(&mut all).filter_map(|(p, orders)|
+                    loss::Note::cut(&p.dir, orders).map(|n| loss::Attempt::new(n, &p.dir, p.settings.as_deref()))).collect();
+                drop(all);
+                if gone || !notes.is_empty() {
+                    let (done, receipt) = mpsc::channel();
+                    self.writing = Some((notes.clone(), receipt));
+                    if !notes.is_empty() && (gone || self.repeats == 1) {
+                        start(notes, done);
+                        queued = true;
+                    }
+                }
+            }
         }
-        if !failed.is_empty() {
-            log(format!("journal: unwritten records: {}", failed.join(", ")));
-        } else if !self.saved { return false }
+        if waiting { return false }
+        if let Some((notes, done)) = &self.writing {
+            if let Save::HostGone { since, reported } = &mut self.save {
+                if !*reported {
+                    let count: u64 = notes.iter().map(loss::Attempt::count).sum();
+                    log(format!("journal: model host stopped before save; journals={}, outstanding={count}", notes.len()));
+                    *reported = true;
+                }
+                if self.repeats < 2 && now.saturating_duration_since(*since) < SHOW_FAILURE { return false }
+            }
+            if queued || (self.repeats < 2 && matches!(done.try_recv(), Err(mpsc::TryRecvError::Empty))) { return false }
+            if !gone {
+                log(format!("journal: unwritten records: {}", notes.iter().map(loss::Attempt::summary).collect::<Vec<_>>().join("; ")));
+            }
+        }
         self.exited = true;
         true
     }
@@ -477,9 +578,15 @@ impl Plate {
 }
 
 #[cfg(test)]
-pub(super) fn quit_for(quit: &mut Quit, plate: &Plate, log: impl FnOnce(String)) -> bool {
-    let pipe = plate.pipe();
-    quit.poll(std::iter::once((pipe.dir.as_path(), &*pipe.journal.progress)), log)
+pub(super) fn quit_for(quit: &mut Quit, plate: &Plate, start: impl FnOnce(Arc<[loss::Attempt]>, mpsc::Sender<()>),
+    log: impl FnMut(String)) -> bool {
+    quit_for_at(quit, plate, Instant::now(), start, log)
+}
+
+#[cfg(test)]
+pub(super) fn quit_for_at(quit: &mut Quit, plate: &Plate, now: Instant,
+    start: impl FnOnce(Arc<[loss::Attempt]>, mpsc::Sender<()>), log: impl FnMut(String)) -> bool {
+    quit.poll(now, || vec![plate.pipe().clone()], start, log)
 }
 
 #[cfg(test)]

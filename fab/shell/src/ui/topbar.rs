@@ -117,7 +117,13 @@ script_mod! {
 
         // Fit reads the trailing controls once. The chip ends just before them.
         fit := CaptionFit{
-            jobs_tip := FabTip{wrap_width: 360
+            jobs_tip := FabTip{wrap_width: 360 height: Fill flow: Right align: Align{y: 0.5}
+                // Quit owns the strip's line while the save waits, even when
+                // an unrelated job would normally be selected for this slot.
+                quit_line := Label{
+                    visible: false width: Fit height: Fit
+                    draw_text +: {color: fab.color_text text_style: theme.font_regular{font_size: fab.font_size_small}}
+                }
                 strip := mod.widgets.FabJobStrip{
                     max_chars: #(JOB_LINE_CHARS)
                     line_fit := JobLineFit{width: 0 height: 0}
@@ -406,12 +412,13 @@ impl Widget for FabCaptionFit {
         let jobs_tip = self.view.widget(cx, ids!(jobs_tip));
         cx.begin_turtle(Walk::fixed((right - bar.pos.x).max(0.0), bar.size.y),
             Layout { flow: Flow::right(), align: Align { x: 1.0, y: 0.5 }, ..Default::default() });
+        let quit_line = jobs_tip.child(id!(quit_line));
         jobs_tip.draw_all(cx, scope);
         let job_width = cx.turtle().used_width();
         cx.end_turtle();
         let job = strip.borrow::<JobStrip>().and_then(|s| s.shown_job());
         let version = (job, jobs::board().seq());
-        if self.tip_version != Some(version) {
+        if !quit_line.visible() && self.tip_version != Some(version) {
             let text = job.and_then(|id| jobs::board().get(id)).map_or_else(String::new, |j| j.line());
             jobs_tip.as_tip().set_text(&text);
             self.tip_version = Some(version);
@@ -427,7 +434,7 @@ impl Widget for FabCaptionFit {
             });
             name.walk.width = Size::Fit { min: None, max };
         }
-        let natural_job = line_fit.borrow::<FabJobLineFit>().unwrap().natural_width;
+        let natural_job = if !quit_line.visible() { line_fit.borrow::<FabJobLineFit>().unwrap().natural_width } else { job_width };
         let fold = caption_fold(room - natural_job, full, count, state_width, temp, icon);
         let (width, label) = if fold == CaptionFold::Full { (full, &space.full) } else { (count, &self.count) };
         tabs.fit(chip_end - width, fold >= CaptionFold::Icons);
@@ -669,6 +676,25 @@ fn set_requirement_counts(cx: &mut Cx, bar: &WidgetRef, met: usize, total: usize
     bar.tip(cx, ids!(chip_row.requirements_tip)).set_text(&format!("What the project requires: {met} of {total} met"));
 }
 
+/// Pin the save status in the caption's job slot. Clearing it restores
+/// the strip's ordinary job selection and tooltip.
+pub fn quit_status(cx: &mut Cx, bar: &WidgetRef, text: Option<&str>) {
+    let fit = bar.child(id!(fit));
+    let Some(mut fit) = fit.borrow_mut::<FabCaptionFit>() else { return };
+    let tip = fit.view.widget(cx, ids!(jobs_tip));
+    let line = tip.child(id!(quit_line));
+    line.set_visible(cx, text.is_some());
+    tip.child(id!(strip)).set_visible(cx, text.is_none());
+    if let Some(text) = text {
+        line.set_text(cx, text);
+        tip.as_tip().set_text(text);
+    } else {
+        fit.tip_version = None;
+    }
+    drop(fit);
+    bar.redraw(cx);
+}
+
 /// Bring the caption up to date with its model (before a draw).
 pub fn sync(cx: &mut Cx, bar: &WidgetRef, caption: &Caption) {
     bar.label(cx, ids!(left.title.doc_name)).set_text(cx, &caption.title);
@@ -738,6 +764,25 @@ mod tests {
         let pass = DrawPass::new(&mut cx);
         let mut list = DrawList2d::new(&mut cx);
         let overlay = makepad_widgets_core::makepad_draw::overlay::Overlay { draw_list: DrawList::new(&mut cx) };
+        let mut draw_caption = |cx: &mut Cx, width| {
+            let size = dvec2(width, 38.0);
+            pass.set_size(cx, size);
+            cx.redraw_all();
+            let event = std::mem::take(&mut cx.new_draw_event);
+            let mut draw = CxDraw::new(cx, &event);
+            let mut frame = Cx2d::new(&mut draw);
+            frame.text_runs = Some(Default::default());
+            frame.begin_pass(&pass, Some(1.0));
+            list.begin_always(&mut frame);
+            overlay.begin(&mut frame);
+            frame.begin_root_turtle(size, makepad_widgets_core::Layout::flow_down());
+            root.draw_all(&mut frame, &mut Scope::empty());
+            overlay.end(&mut frame);
+            frame.end_pass_sized_turtle();
+            list.end(&mut frame);
+            frame.end_pass(&pass);
+            frame.text_runs.take().unwrap()
+        };
         let failure = "method no_such_shape not found while rebuilding the enclosure and its mounting plate";
         let mut failed_job = None;
         let long_name = "ledctl enclosure";
@@ -762,27 +807,9 @@ mod tests {
                 id: WorkspaceId(99), title: if caption.design { "Design" } else { "Schematic" }.into(), ai: false,
             });
             sync(&mut cx, &bar, &caption);
-            let size = dvec2(width, 38.0);
-            pass.set_size(&mut cx, size);
-            cx.redraw_all();
-            let event = std::mem::take(&mut cx.new_draw_event);
-            {
-                let mut draw = CxDraw::new(&mut cx, &event);
-                let mut frame = Cx2d::new(&mut draw);
-                frame.text_runs = Some(Default::default());
-                frame.begin_pass(&pass, Some(1.0));
-                list.begin_always(&mut frame);
-                overlay.begin(&mut frame);
-                frame.begin_root_turtle(size, makepad_widgets_core::Layout::flow_down());
-                root.draw_all(&mut frame, &mut Scope::empty());
-                overlay.end(&mut frame);
-                frame.end_pass_sized_turtle();
-                list.end(&mut frame);
-                frame.end_pass(&pass);
-                let runs = frame.text_runs.take().unwrap();
-                let drawn_name = runs.runs.iter().find(|run| run.owner == name_uid).expect("document name was drawn");
-                assert_eq!(drawn_name.truncated, width == 640.0 && name == long_name, "{name} at {width}");
-            }
+            let runs = draw_caption(&mut cx, width);
+            let drawn_name = runs.runs.iter().find(|run| run.owner == name_uid).expect("document name was drawn");
+            assert_eq!(drawn_name.truncated, width == 640.0 && name == long_name, "{name} at {width}");
             let narrow = width == 640.0;
             assert_eq!(chip.text(), if narrow { "6/11" } else { "Requirements 6/11" });
             assert_eq!(bar.widget(&cx, ids!(doc_state)).visible(), !narrow);
@@ -848,6 +875,14 @@ mod tests {
                 let close = tabs.semantics_part_area(live_id!(fab_workspace_temp_close).0);
                 assert_eq!(close.is_empty(), narrow, "only the sparkle is drawn in the compact temporary tab");
             }
+        }
+        let line = bar.widget(&cx, ids!(jobs_tip.quit_line));
+        let line_id = line.widget_uid().0;
+        for text in [Some("Saving the plate… 4 s"), Some("Model host stopped. Last edits unsaved. Journal entries kept."), None] {
+            quit_status(&mut cx, &bar, text);
+            let runs = draw_caption(&mut cx, 1600.0);
+            assert_eq!(runs.runs.iter().any(|run| run.owner == line_id), text.is_some());
+            if let Some(text) = text { assert_eq!(line.text(), text); }
         }
     }
 

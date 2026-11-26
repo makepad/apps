@@ -62,7 +62,7 @@ fn apply_record(dir: &Path, files: &mut BTreeMap<String, Vec<u8>>, row: &Value, 
                 for change in array(row, "changes")? { apply(dir, files, change)?; }
             }
         }
-        "call" | "done" => {}
+        "call" | "done" | "lost" => {}
         _ => return Err(invalid()),
     }
     Ok(())
@@ -71,12 +71,14 @@ fn apply_record(dir: &Path, files: &mut BTreeMap<String, Vec<u8>>, row: &Value, 
 pub fn rebuild(journal_dir: &Path, upto: Option<u64>, into: &Path) -> io::Result<()> {
     let mut ordered = BTreeMap::new();
     let mut gaps = Vec::new();
+    let mut unwritten = Vec::new();
     let mut highest = 0;
     let file = File::open(journal_dir.join(LOG))?;
     let durable = live::durable_end(journal_dir, &file)?;
     let tail = scan(file.take(durable), reader::parse, |at, row| {
         if let Some((order, row)) = row.and_then(|r| Some((r.get("order")?.as_u64()?, r))) {
             highest = highest.max(order);
+            if let Some((from, to)) = loss::file_range(&row) { unwritten.push((at, from, to)); }
             if upto.is_none_or(|end| order <= end) { ordered.insert(order, (at, row)); }
         } else { gaps.push(at); }
     })?;
@@ -86,6 +88,15 @@ pub fn rebuild(journal_dir: &Path, upto: Option<u64>, into: &Path) -> io::Result
     let start = ordered.iter().rev().find(|(_, (_, row))| row.get("kind").and_then(Value::as_str) == Some("checkpoint"))
         .map(|(&order, _)| order).ok_or_else(invalid)?;
     let checkpoint_at = ordered[&start].0;
+    // A delayed low order may be lost before an already-durable requested row.
+    // Look at its marker even when the marker's own order is outside the request.
+    for (at, from, to) in unwritten {
+        let first = from.max(start);
+        let last = to.min(upto.unwrap_or(highest));
+        if first <= last && (ordered.range(first..=last).count() as u64) < last - first + 1 {
+            return Err(gap(at))
+        }
+    }
     // A torn marker was emitted at restart. Its entire disk prefix predates any
     // later checkpoint, even if a record in the current session is still outstanding.
     let recovered = ordered.range(..start).filter_map(|(_, (at, row))| torn_at(row, *at).map(|_| *at)).max();
@@ -93,7 +104,7 @@ pub fn rebuild(journal_dir: &Path, upto: Option<u64>, into: &Path) -> io::Result
     let mut expected = start;
     let mut missing = false;
     for (&order, (at, row)) in ordered.range(start..) {
-        if row.get("kind").and_then(Value::as_str) == Some("lost") {
+        if row.get("kind").and_then(Value::as_str) == Some("lost") && loss::file_range(row).is_none() {
             return Err(gap(row.get("at").and_then(Value::as_u64).unwrap_or(*at)))
         }
         through = through.max(*at);

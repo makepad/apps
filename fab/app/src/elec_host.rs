@@ -1409,6 +1409,8 @@ impl ElecHost {
     }
 
     pub(crate) fn open(cx: &mut Cx, journal: Option<crate::journal::Plate>, bed: u64, plate: Option<String>, docs: Arc<fab_model::Docs>, assets: Arc<fab_model::ElecAssets>, steps: Arc<AtomicU64>, logged: Arc<AtomicU64>) -> Self {
+        // A demo can get its journal through plate_open after this host has started.
+        cx.global::<fab_elec_view::snapshot::CapturePlannerGestures>();
         if let Some(plate) = &journal { plate.attach(&cx.thread_spawner()); }
         cx.global::<Tidying>().boards.clear();
         let mut host = ElecHost {
@@ -2944,6 +2946,22 @@ impl ElecHost {
     pub fn act(&mut self, cx: &mut Cx, action: ViewAction) {
         let taken = self.settled && self.outside.is_none();
         match &action {
+            ViewAction::Planned { call, action: inner } => {
+                let why = match inner.as_ref() {
+                    ViewAction::PlanRefused(why) => Some(why.as_str()),
+                    _ if !taken => Some("another document is going on the bed: the edit was not applied"),
+                    _ => None,
+                };
+                if let Some(why) = why {
+                    let dest = self.begin_call(None, By::Person, call.name, || crate::journal::arguments(&call.args));
+                    self.answer(dest, Err(why.to_owned()));
+                    if !taken {
+                        if let ViewAction::Land(tag) = inner.as_ref() { self.driver.refuse_landing(*tag, why); }
+                        self.drop_edit("an edit");
+                    }
+                    return
+                }
+            }
             ViewAction::Route { unit, nets, method, reroute } => {
                 let job = fab_elec_host::route_action(self.design().map(Arc::as_ref), *unit, nets, *method, *reroute);
                 return self.queue_board_job(cx, job);

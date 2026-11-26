@@ -12,6 +12,7 @@
 //! A snapshot hook releases the host's mirrors before the replaced snapshot is retired. Hosts
 //! with work between draining and kicking call those methods separately; otherwise use `event`.
 
+use crate::inbox::PlannerEdit;
 use crate::{circuits_named, gesture_sample, job_sample, Cmd, DocSet, Engine, Inbox, Job, Mailbox, Outcome, RouteStart, Sample, Step, TaskResult, Ticket, Written};
 use fab_elec_board::RuleMatrix;
 use fab_elec_core::{BoardId, CompId, ContentHash, DocId, ItemId, NetId};
@@ -946,6 +947,27 @@ impl<X: Send + 'static> Driver<X> {
     pub fn act(&mut self, action: ViewAction) -> Option<ViewAction> {
         let mut host_action = None;
         match action {
+            ViewAction::Planned { call, action } => {
+                let edit = match *action {
+                    ViewAction::Ops { ops, place, label } => {
+                        self.keep_job();
+                        let circuits = self.snap.as_ref().map_or_else(Vec::new, |s| circuits_named(&s.design, &ops));
+                        PlannerEdit::Direct { edit: fab_elec_design::Resolved { ops, place, label }, circuits }
+                    }
+                    ViewAction::Land(tag) => {
+                        let seq = self.take_landing(tag).map(|(seq, _)| seq);
+                        PlannerEdit::Release { seq, tag }
+                    }
+                    other => return self.act(other),
+                };
+                self.tickets += 1;
+                self.mailbox.push(Cmd::Planner { call, edit, ticket: Ticket(self.tickets) });
+            }
+            ViewAction::PlanRefused(_) => return None,
+            ViewAction::Land(tag) => {
+                if self.live_preview.is_some_and(|(_, actual)| actual == tag) { return self.act(ViewAction::CommitPreview); }
+                return None
+            }
             ViewAction::Gesture(sample) => {
                 let Some(router) = self.router() else { return None };
                 let new = !router.gesture.as_ref().is_some_and(|gesture| gesture.id == sample.id && !gesture.ended);
@@ -1064,6 +1086,19 @@ impl<X: Send + 'static> Driver<X> {
         self.send_deferred();
         self.kick();
         host_action
+    }
+
+    fn take_landing(&mut self, tag: u64) -> Option<(u64, u64)> {
+        self.live_preview.take_if(|(_, actual)| *actual == tag)
+            .or_else(|| self.ended_preview.take_if(|(_, actual)| *actual == tag))
+    }
+
+    /// Refuse only the sample released by this pane.
+    pub fn refuse_landing(&mut self, tag: u64, reason: &str) {
+        if let Some((seq, _)) = self.take_landing(tag) {
+            self.mailbox.push(Cmd::RefusePreview { seq, tag, reason: reason.into() });
+            self.kick();
+        }
     }
 
     /// Refuse the view's live sample instead of committing it (the host takes no edit now): the

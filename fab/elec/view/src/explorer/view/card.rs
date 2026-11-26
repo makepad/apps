@@ -114,6 +114,13 @@ fn reference_editable(cx: &Cx, part: CompRef, kind: RefKind) -> bool {
     }
 }
 
+pub(super) fn reference_field(board: BoardId, comp: &Component) -> ReferenceEdit {
+    ReferenceEdit {
+        part: CompRef { board, comp: comp.id }, path: comp.path.clone(),
+        reference: comp.refdes.clone(), kind: comp.ref_kind,
+    }
+}
+
 impl ExplorerView {
     /// The first selected part in pick order. O(1).
     pub(super) fn selected_node(&self) -> Option<u32> {
@@ -252,9 +259,7 @@ impl ExplorerView {
         let part = CompRef { board, comp: comp.id };
         if !self.card.as_ref().is_some_and(|card| card.reference_editable && card.text.reference == comp.refdes)
             || !reference_editable(cx, part, comp.ref_kind) { return; }
-        let edit = ReferenceEdit {
-            part, path: comp.path.clone(), reference: comp.refdes.clone(), kind: comp.ref_kind,
-        };
+        let edit = reference_field(board, comp);
         self.focus_name_field(cx, &edit.reference);
         self.name_edit = Some(NameEdit::Reference(edit));
     }
@@ -679,12 +684,17 @@ impl ExplorerView {
 
     /// Send one commit of `ops` as [`Self::send_card_edit`] does.
     pub(super) fn send_card_ops(&mut self, cx: &mut Cx, label: String, ops: Vec<DesignOp>) {
+        self.send_card_plan(cx, label, ops, None);
+    }
+
+    pub(super) fn send_card_plan(&mut self, cx: &mut Cx, label: String, ops: Vec<DesignOp>, call: Option<super::Invocation>) {
         if let Some(card) = &mut self.card {
             let seen = cx.get_global_ref::<ElecLive>().and_then(|live| live.snap.last_refusal.as_ref()).map_or(0, |r| r.seq);
             card.sent = Some((label.clone(), seen));
             card.note = None;
         }
-        cx.widget_action(self.uid, ViewAction::Ops { place: vec![], label, ops });
+        let action = ViewAction::Ops { place: vec![], label, ops };
+        super::Invocation::send(cx, self.uid, match call { Some(call) => call.attach(action), None => action });
     }
 
     /// This computer's choice of where it gets the card's KiCad model, the same call as

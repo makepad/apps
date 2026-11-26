@@ -281,9 +281,62 @@ pub fn run_bench<'a>(benches: &'a [fab_elec_lang::BenchView], choice: Option<&st
     (!matches!(bench.out.state, UnitState::Failed(_))).then_some(bench)
 }
 
+/// The catalog spelling of a gesture, captured while its input still names the target.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Invocation {
+    pub name: &'static str,
+    pub args: Vec<(String, String)>,
+}
+
+/// Standalone electronics canvases consume the original Ops and CommitPreview actions.
+#[derive(Default)]
+pub struct CapturePlannerGestures;
+
+impl Invocation {
+    pub fn new(name: &'static str, unit: &str, fields: impl IntoIterator<Item = (&'static str, String)>) -> Self {
+        let mut args = vec![("unit".into(), unit.to_owned())];
+        args.extend(fields.into_iter().map(|(k, v)| (k.to_owned(), v)));
+        Self { name, args }
+    }
+
+    pub fn send(cx: &mut makepad_widgets_core::Cx, uid: makepad_widgets_core::WidgetUid, action: ViewAction) {
+        use makepad_widgets_core::WidgetActionCxExt;
+        let action = match action {
+            ViewAction::Planned { action, .. } if !cx.has_global::<CapturePlannerGestures>() => match *action {
+                ViewAction::PlanRefused(_) => return,
+                ViewAction::Land(_) => ViewAction::CommitPreview,
+                action => action,
+            },
+            ViewAction::PlanRefused(_) => return,
+            action => action,
+        };
+        cx.widget_action(uid, action);
+    }
+
+    pub fn attach(self, action: ViewAction) -> ViewAction {
+        ViewAction::Planned { call: self, action: Box::new(action) }
+    }
+
+    /// Use the same spelling the resolver can actually map back to this component.
+    pub fn part(unit: &fab_elec_design::Unit, id: CompId) -> Option<&str> {
+        let comp = unit.circuit.comps.get(id.ix())?;
+        [comp.refdes.as_str(), comp.path.as_str()].into_iter().find(|name| {
+            !name.is_empty() && !name.contains(|c: char| c == ',' || c.is_whitespace() || c == '"')
+                && !(name.starts_with('[') && name.ends_with(']'))
+                && unit.circuit.comps.iter().find(|c| c.refdes == *name || c.path == *name).is_some_and(|c| c.id == id)
+        })
+    }
+}
+
 /// What a view emits; the host applies it (views never touch the model or the text).
 #[derive(Clone, PartialEq, Debug)]
 pub enum ViewAction {
+    /// Keep the original pane action for hosts that operate without a journal.
+    Planned { call: Invocation, action: Box<ViewAction> },
+    /// The planner answered the press locally. Nothing is submitted to the engine.
+    PlanRefused(String),
+    /// A released schematic wire names the exact preview it is committing.
+    Land(u64),
     /// Commit edits as one undo step.
     Ops { ops: Vec<DesignOp>, place: Vec<Place>, label: String },
     /// Show edits on a scratch copy (replacing any live preview); nothing is committed.

@@ -15,7 +15,8 @@ pub use makepad_audio_engine::schedule::{
 };
 use crate::board::{board, BoardReader, BoardWriter};
 use makepad_flow::live::plan::OwnerSlice;
-use std::sync::{Arc, atomic::AtomicU32};
+use makepad_flow::live::owner::PrepareControl;
+use std::sync::Arc;
 
 /// A deck node's ops: its span, controls and probes.
 pub struct DeckOp {
@@ -112,7 +113,7 @@ pub fn compile(slice: &OwnerSlice, generation: u64, incarnation: u64, format: u6
     compile_controlled(slice, generation, incarnation, format, base, budget, None)
 }
 
-pub(crate) fn compile_controlled(slice: &OwnerSlice, generation: u64, incarnation: u64, format: u64, base: Option<&Layout>, budget: &Arc<AudioBudget>, control: Option<&AtomicU32>) -> Result<(Compiled, BoardReader), PlanError> {
+pub(crate) fn compile_controlled(slice: &OwnerSlice, generation: u64, incarnation: u64, format: u64, base: Option<&Layout>, budget: &Arc<AudioBudget>, control: Option<&PrepareControl>) -> Result<(Compiled, BoardReader), PlanError> {
     let mut compiled = engine::compile_controlled::<Decks, Option<BoardWriter>>(slice, generation, incarnation, format, base, budget, control)?;
     let schedule = &mut compiled.schedule;
     let (writer, reader) = board(schedule.clocks.len(), schedule.probes.len(), schedule.decks.len());

@@ -543,6 +543,22 @@ impl Scenes3d {
         out
     }
 
+    pub fn loading(&self) -> bool {
+        !self.jobs.is_empty()
+    }
+
+    pub(super) fn hash_progress(&self, mark: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        for path in &self.drawn {
+            let Some(scene) = self.scenes.get(path) else { continue };
+            if let Some(layer) = &scene.borrow().layer {
+                path.hash(mark);
+                layer.renderer.sub_frames_recorded().hash(mark);
+                layer.models_changed().hash(mark);
+            }
+        }
+    }
+
     /// A scene the last frame drew waits for a model it places (building
     /// in Stage's model host).
     pub fn waiting_for_models(&self) -> bool {

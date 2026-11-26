@@ -30,7 +30,9 @@
 //!
 //! `frames` prints `frame <t> <rgba hash> <file>` per frame; equal hashes
 //! are equal pictures, and after the last one `draw calls <n>`, the calls
-//! that frame recorded. `--param` fills an input (numbers, `#rrggbb`,
+//! that frame recorded. `--stall` sets the seconds without progress before a
+//! frame fails (default 60). Time spent on background work the frame needs is
+//! excluded. `--param` fills an input (numbers, `#rrggbb`,
 //! `x,y` for a vec2, anything else is text). `--audio synthetic` gives the
 //! document a synthetic voice `vo` and music `m` (AudioFeatures::synthetic).
 //! `frames --plain` draws admitted presentations through the peer reader. The
@@ -108,7 +110,7 @@ struct Job {
     svgs: Vec<(Media, PathBuf)>,
     models: Vec<(Media, PathBuf)>,
     files: Vec<(Media, PathBuf)>,
-    /// Seconds one frame may take before the run gives up (`--stall`).
+    /// Seconds without progress before a frame fails (`--stall`).
     stall: f64,
     /// Draw as a preview does (`--realtime`): one sample per frame, no
     /// shutter; for measuring the preview.
@@ -161,7 +163,7 @@ fn live_set(text: &str, arg: &str) -> Result<(std::ops::Range<usize>, makepad_mo
 type GpuByPass = std::collections::HashMap<String, (f64, usize)>;
 
 fn usage() -> String {
-    "usage: makepad-motion check <doc.splash> | frames <doc.splash> --at t,t,... --out <dir> [--plain] [--width px] [--stall seconds per frame, 120] [--bounds (each item's selection box)] [--param name=value]... \
+    "usage: makepad-motion check <doc.splash> | frames <doc.splash> --at t,t,... --out <dir> [--plain] [--width px] [--stall seconds without progress, 60] [--bounds (each item's selection box)] [--param name=value]... \
      [--image id:rev=file]... [--svg id:rev=file]... [--model id:rev=file]... [--file id:rev=file]... [--module id:rev=file.splash]... [--audio synthetic [--voice \"text\"] [--wps 2.5] [--voice-start 0.5] [--bpm 120]] \
      | strip <doc.splash> --count n --out <file.png> [--width px] [same options] \
      | thumbnail <doc.splash> --out <file.png> [--width px] [--pick x,y]... [same options] \
@@ -186,10 +188,10 @@ static BATCH: std::sync::Mutex<Option<Batch>> = std::sync::Mutex::new(None);
 /// run in order, each with a renderer of its own. `check` gets their
 /// reports in that order and decides the run: its `Ok` text is printed and
 /// the process exits 0; its error fails it (exit 1), as a job's own error
-/// does. A job whose frame stalls (`--stall`) ends with an `error` line in
-/// its report instead, and the next job starts. Set before the app starts
-/// (`app_main!`'s `configure:`); the process's command line is then not
-/// read.
+/// does. A job whose frame makes no progress for `--stall` seconds ends
+/// with an `error` line in its report, and the next job starts. Set before
+/// the app starts (`app_main!`'s `configure:`); the process's command line
+/// is then not read.
 pub fn set_batch(jobs: Vec<Vec<String>>, check: impl FnOnce(&[String]) -> Result<String, String> + Send + 'static) {
     *BATCH.lock().unwrap_or_else(|e| e.into_inner()) = Some(Batch { jobs: jobs.into_iter().collect(), reports: Vec::new(), check: Some(Box::new(check)) });
 }
@@ -609,7 +611,7 @@ fn parse(argv: &[String]) -> Result<Job, String> {
     if let Some(problem) = problems.first() {
         return Err(format!("{problem} (pass it with --svg id:rev=file)"));
     }
-    let stall = value("--stall").map_or(Ok(120.0), |s| s.parse::<f64>().map_err(|_| format!("--stall: `{s}`")))?.max(1.0);
+    let stall = value("--stall").map_or(Ok(60.0), |s| s.parse::<f64>().map_err(|_| format!("--stall: `{s}`")))?.max(1.0);
     let realtime = argv.iter().any(|a| a == "--realtime");
     let bounds = argv.iter().any(|a| a == "--bounds");
     let pick = rest.windows(2).filter(|w| w[0] == "--pick").map(|w| {
@@ -696,6 +698,10 @@ pub struct MotionHost {
     frame_started: f64,
     #[rust]
     started: f64,
+    #[rust]
+    progress_at: f64,
+    #[rust]
+    progress_mark: u64,
     /// The frame's readback waits at the context's request limit: said once, and the per-frame
     /// stall does not count the wait.
     #[rust]
@@ -800,6 +806,7 @@ impl MotionHost {
         self.motion = Some(motion);
         self.job = Some(job);
         self.started = Cx::monotonic_now();
+        self.progress_at = self.started;
         self.next_frame = cx.new_next_frame();
     }
 
@@ -922,13 +929,17 @@ impl MotionHost {
         }
     }
 
-    fn check(&mut self, cx: &mut Cx) {
-        if std::env::var_os("MAKEPAD_MOTION_GPU").is_some() {
-            self.gpu_times(cx);
-        }
+    fn check_stall(&mut self, cx: &mut Cx) {
         let Some(job) = &self.job else { return };
-        // Per frame: a long run of frames is fine, one frame stuck is not.
-        if !self.readback_wait_logged && Cx::monotonic_now() - self.started > job.stall {
+        let now = Cx::monotonic_now();
+        if let Some(motion) = &self.motion {
+            let progress = motion.load_progress(cx);
+            if progress.working || progress.mark != self.progress_mark {
+                self.progress_at = now;
+                self.progress_mark = progress.mark;
+            }
+        }
+        if !self.readback_wait_logged && now - self.progress_at > job.stall {
             let t = job.times[self.index.min(job.times.len() - 1)];
             let waiting = self.motion.as_ref().map_or(Vec::new(), |m| {
                 if job.data.is_some() {
@@ -940,7 +951,7 @@ impl MotionHost {
                 }
             });
             let state = self.motion.as_ref().map_or(String::new(), |m| m.debug_state(cx));
-            let stalled = format!("{}: no frame at {} s after {} s (waiting for {waiting:?}; {state}); a frame that takes longer (many motion blur samples at a large size) can be given --stall <seconds>", job.path, job.times[self.index.min(job.times.len() - 1)], job.stall);
+            let stalled = format!("{}: no frame at {t} s: no progress for {} s (waiting for {waiting:?}; {state}); --stall <seconds> sets the time without progress", job.path, job.stall);
             if !in_batch() {
                 finish(Err(stalled));
             }
@@ -948,8 +959,14 @@ impl MotionHost {
             self.report.push(format!("error {stalled}"));
             self.index = job.times.len();
             self.done(cx);
-            return;
         }
+    }
+
+    fn check(&mut self, cx: &mut Cx) {
+        if std::env::var_os("MAKEPAD_MOTION_GPU").is_some() {
+            self.gpu_times(cx);
+        }
+        let Some(job) = &self.job else { return };
         if let Step::Pick(ticket) = self.step {
             match cx.take_pick(ticket) {
                 Some(Ok(image)) => {
@@ -958,15 +975,16 @@ impl MotionHost {
                     self.after_pick = true;
                     self.index -= 1;
                     self.started = Cx::monotonic_now();
+                    self.progress_at = self.started;
                     self.step = Step::Record;
                     return;
                 }
                 Some(Err(error)) => finish(Err(format!("pick: {error:?}"))),
-                None => return,
+                None => return self.check_stall(cx),
             }
         }
-        let Step::Read(Some(ticket)) = self.step else { return };
-        let Some(result) = cx.try_take_texture_readbacks_for(&[ticket]).into_iter().next() else { return };
+        let Step::Read(Some(ticket)) = self.step else { return self.check_stall(cx) };
+        let Some(result) = cx.try_take_texture_readbacks_for(&[ticket]).into_iter().next() else { return self.check_stall(cx) };
         let data = match result.data {
             Ok(data) => data,
             Err(error) => finish(Err(format!("readback: {error}"))),
@@ -996,6 +1014,7 @@ impl MotionHost {
         }
         self.index += 1;
         self.started = Cx::monotonic_now();
+        self.progress_at = self.started;
         self.step = Step::Record;
         self.live_step(cx);
         let Some(job) = &self.job else { return };
@@ -1007,6 +1026,7 @@ impl MotionHost {
                 if let Some(output) = self.motion.as_ref().and_then(|m| m.output().cloned()) {
                     self.step = Step::Pick(cx.request_pick(&output));
                     self.started = Cx::monotonic_now();
+                    self.progress_at = self.started;
                     self.pick_asked = self.started;
                     return;
                 }
@@ -1240,6 +1260,7 @@ impl Widget for MotionHost {
                         if matches!(job.output, Output::Bench) {
                             self.index += 1;
                             self.started = Cx::monotonic_now();
+                            self.progress_at = self.started;
                             self.step = Step::Record;
                             if self.index >= job.times.len() {
                                 self.done(cx);
@@ -1261,6 +1282,7 @@ impl Widget for MotionHost {
                     Ok(ticket) => {
                         if self.readback_wait_logged {
                             self.started = Cx::monotonic_now();
+                            self.progress_at = self.started;
                         }
                         self.readback_wait_logged = false;
                         self.step = Step::Read(Some(ticket));

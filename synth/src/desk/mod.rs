@@ -46,7 +46,7 @@ use makepad_edit_values::{apply_splices, normalize_splices, Edit};
 use makepad_editor_panel::EditorPanelWidgetRefExt;
 use makepad_score_live::model::ScoreDoc;
 use makepad_score_live::{source, LiveConfig, LiveScore, Status};
-use makepad_score_live::model::{LoadResult, RevisionLoad, RevisionLoads};
+use makepad_score_live::model::{LoadActivity, LoadProgress, LoadResult, RevisionLoad, RevisionLoads};
 use makepad_widgets::*;
 use makepad_widgets::value_input::ValueInputWidgetRefExt;
 use tabs::{PaneTabs, TabsAction};
@@ -310,8 +310,8 @@ pub struct Desk {
     load_pool: Option<TaskPool>,
     loads: RevisionLoads<FrameJob<LoadResult>>,
     loading: Option<RevisionLoad>,
-    initialising: bool,
-    executing_since: Option<f64>,
+    load_progress: LoadProgress,
+    shown_activity: Option<LoadActivity>,
     overruns: u64,
     /// While a melody variant auditions: the score with that part played
     /// instead, what the composer plays (the document stays as it is); any
@@ -414,13 +414,13 @@ pub struct Desk {
     side: Side,
 }
 
-/// How long an init runs before the status says so (a quick one never shows).
+/// Short evaluations and shader inits finish before their status appears.
 const INIT_STATUS_DELAY: f64 = 0.2;
 
 impl Default for Desk {
     fn default() -> Self {
         Desk {
-            engine: Engine::default(), live: None, module: None, source: String::new(), revision: 0, music_open_error: None, applied_title: String::new(), load_pool: None, loads: RevisionLoads::default(), loading: None, initialising: false, executing_since: None, overruns: 0, variant_live: None, variant_shaders: None, played: String::new(), retry_played: false,
+            engine: Engine::default(), live: None, module: None, source: String::new(), revision: 0, music_open_error: None, applied_title: String::new(), load_pool: None, loads: RevisionLoads::default(), loading: None, load_progress: LoadProgress::default(), shown_activity: None, overruns: 0, variant_live: None, variant_shaders: None, played: String::new(), retry_played: false,
             doc: None, status: Status::default(), typed: false, timer: Timer::default(), frame: NextFrame::default(), midi_stamp: 0, idle: Timer::default(),
             started: false, code_shown: 0, slot: audio::slot(), note_version: (0, 0), note_fields: Vec::new(), note_marks: Vec::new(), loops_shown: Vec::new(), folds: Folds::default(), menu: false, arrangement: transport::Arrangement::default(), arranged: 0, looping: None,
             bpm_written: None, bpm_shown: None, bpm_typed_at: f64::NEG_INFINITY, document: Document::default(), gesture: 0, panel: panel::ScorePanel::default(), vary: vary::VaryDesk::default(),
@@ -1146,15 +1146,18 @@ impl Desk {
     }
 
     fn update_audio_status(&mut self, cx: &mut Cx, ui: &WidgetRef) {
-        // Shown once an init has run for a moment, so a quick one never flashes.
-        let executing = self.loading.as_ref().is_some_and(RevisionLoad::executing) || self.slot.initialising();
-        let now = Cx::time_now();
-        let since = if executing { *self.executing_since.get_or_insert(now) } else { self.executing_since = None; now };
-        let initialising = now - since >= INIT_STATUS_DELAY;
-        if initialising != self.initialising {
-            self.initialising = initialising;
-            ui.widget(cx, ids!(score_init)).set_visible(cx, initialising);
-            ui.widget(cx, ids!(score_state)).set_visible(cx, !initialising);
+        let activity = self.load_progress.sample(self.loading.as_ref(), self.slot.initialising(), Cx::time_now(), INIT_STATUS_DELAY);
+        if activity != self.shown_activity {
+            self.shown_activity = activity;
+            let label = ui.label(cx, ids!(score_init));
+            if let Some(activity) = activity {
+                label.set_text(cx, match activity {
+                    LoadActivity::Evaluating => "Still evaluating…",
+                    LoadActivity::Initialising => "Still initialising…",
+                });
+            }
+            ui.widget(cx, ids!(score_init)).set_visible(cx, activity.is_some());
+            ui.widget(cx, ids!(score_state)).set_visible(cx, activity.is_none());
         }
         let overruns = makepad_widgets::makepad_platform::audio_deadline::audio_overruns();
         if overruns != self.overruns {

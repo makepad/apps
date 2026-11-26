@@ -26,6 +26,7 @@ pub mod bom_panel;
 pub mod board_controls;
 pub mod paint_panel;
 pub mod jobs_panel;
+pub mod journal_panel;
 pub mod perf_panel;
 pub mod area_notch;
 pub mod areas;
@@ -105,6 +106,7 @@ pub fn script_mod(vm: &mut ScriptVm) {
     board_controls::script_mod(vm);
     paint_panel::script_mod(vm);
     jobs_panel::script_mod(vm);
+    journal_panel::script_mod(vm);
     perf_panel::script_mod(vm);
     area_notch::script_mod(vm);
     shell::script_mod(vm);

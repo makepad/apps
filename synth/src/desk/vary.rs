@@ -141,7 +141,7 @@ pub struct VaryDesk {
     pub tracks: Vec<Track>,
     pub(super) tracks_rev: u64,
     requests: VecDeque<VariationRequest>,
-    tracks_job: Option<(u64, RequestJob<Result<Vec<Track>, LoadError>>)>,
+    pub(super) tracks_job: Option<(u64, RequestJob<Result<Vec<Track>, LoadError>>)>,
     /// The card the composer plays in place: (voice, card), and whether
     /// the audition started the song (it stops it again).
     pub live: Option<(String, usize)>,
@@ -197,8 +197,13 @@ impl VaryDesk {
 }
 
 /// The voices of a score as the tree shows them (cycle notes included).
-fn tracks_of(source: &str, shaders: &CompiledShaders, control: &PrepareControl) -> Result<Vec<Track>, LoadError> {
-    let loaded = shaders.evaluate_controlled(source, control)?;
+#[cfg(test)]
+pub(super) fn tracks_of(source: &str, shaders: &CompiledShaders, control: &PrepareControl) -> Result<Vec<Track>, LoadError> {
+    makepad_score_live::drive(tracks_of_async(source, shaders, control))
+}
+
+async fn tracks_of_async(source: &str, shaders: &CompiledShaders, control: &PrepareControl) -> Result<Vec<Track>, LoadError> {
+    let loaded = shaders.evaluate(source, control).await?;
     let doc = loaded.doc.clone();
     let cycles = makepad_score_live::render::cycle_notes_of(loaded);
     let bar = doc.beats_per_bar();
@@ -255,7 +260,7 @@ impl Desk {
         if desk.tracks_rev != revision && desk.tracks_job.is_none() {
             let Some(shaders) = self.loads.shaders.clone() else { return };
             let source = applied.source.clone();
-            match RequestJob::submit(cx, PrepareControl::default(), move |word| tracks_of(&source, &shaders, word)) {
+            match RequestJob::submit(cx, PrepareControl::default(), move |word| async move { tracks_of_async(&source, &shaders, &word).await }) {
                 Ok(job) => desk.tracks_job = Some((revision, job)),
                 Err(error) => log!("score tracks: {error}"),
             }
@@ -313,8 +318,8 @@ impl Desk {
                         let previous = voice.original.clone();
                         let cards = voice.cards.iter().map(|c| c.1.clone()).collect();
                         let (seed, region, requested_region) = (voice.seed, voice.region, request.region);
-                        RequestJob::submit(cx, request.word.clone(), move |control| {
-                            prepare_action(control, &source, &shaders, &node, action, previous, cards, seed, region, requested_region)
+                        RequestJob::submit(cx, request.word.clone(), move |control| async move {
+                            prepare_action(&control, &source, &shaders, &node, action, previous, cards, seed, region, requested_region)
                         }).map_err(|error| error.to_string())
                     }
                     _ => Err("the current score has not loaded".to_string()),

@@ -302,13 +302,25 @@ impl Walk<'_> {
     /// Reconstruct all files, or a single file for a diff, using exactly the same
     /// record ordering, damage boundaries and byte-range checks.
     pub(super) fn visit<'r>(&self, dir: &Path, only: Option<&str>, after: Option<u64>, files: &mut Files,
+        read: impl FnMut(u64) -> io::Result<Cow<'r, Value>>,
+        visit: impl FnMut(Step, &Value, &Files) -> io::Result<Option<Step>>) -> io::Result<Option<Step>>
+    {
+        self.visit_controlled(dir, only, after, files, read, visit, None)
+    }
+
+    fn visit_controlled<'r>(&self, dir: &Path, only: Option<&str>, after: Option<u64>, files: &mut Files,
         mut read: impl FnMut(u64) -> io::Result<Cow<'r, Value>>,
-        mut visit: impl FnMut(Step, &Value, &Files) -> io::Result<Option<Step>>) -> io::Result<Option<Step>>
+        mut visit: impl FnMut(Step, &Value, &Files) -> io::Result<Option<Step>>,
+        mut control: Option<&mut WalkProgress<'_>>) -> io::Result<Option<Step>>
     {
         let first = after.map_or(self.start, |n| n.saturating_add(1).max(self.start));
         if first > self.end { return Ok(self.gap.clone()) }
-        for (&order, &(at, kind)) in self.positions.records.range(first..=self.end) {
-            if self.gap.as_ref().is_some_and(|gap| gap.order <= order) { break }
+        let records = self.positions.records.range(first..=self.end)
+            .take_while(|(&order, _)| self.gap.as_ref().is_none_or(|gap| order < gap.order));
+        // Count the same iterator we walk, including linked results skipped below.
+        let total = if control.is_some() { records.clone().count() } else { 0 };
+        for (done, (&order, &(at, kind))) in records.enumerate() {
+            if let Some(check) = &mut control { check(done, total)?; }
             if kind == Kind::Done || (only.is_some() && kind == Kind::Call) { continue }
             let row = read(order)?;
             let row = row.as_ref();
@@ -339,6 +351,7 @@ impl Walk<'_> {
                 Err(e) => return Err(e),
             }
         }
+        if let Some(check) = control { check(total, total)?; }
         Ok(self.gap.clone())
     }
 }
@@ -960,7 +973,16 @@ impl Counts {
     }
 }
 
+/// Called before the first record, between records and after the last. Returning
+/// an error leaves the destination subject to the usual claimed-file cleanup.
+pub(crate) type WalkProgress<'a> = dyn FnMut(usize, usize) -> io::Result<()> + 'a;
+
 pub fn replay(request: Request<'_>, progress: &mut dyn FnMut(&Step)) -> io::Result<Report> {
+    replay_controlled(request, progress, None)
+}
+
+pub(crate) fn replay_controlled(request: Request<'_>, progress: &mut dyn FnMut(&Step),
+    control: Option<&mut WalkProgress<'_>>) -> io::Result<Report> {
     let archive = Archive::read(request.journal, request.upto)?;
     let walk = archive.positions.through(request.upto);
     // Check the whole selected opening, including files created by a later effect,
@@ -986,7 +1008,7 @@ pub fn replay(request: Request<'_>, progress: &mut dyn FnMut(&Step)) -> io::Resu
         steps.push(step_json(step));
         progress(step);
     };
-    let stopped = walk.visit(request.journal, None, None, &mut files, |n| archive.row(n), |mut step, row, files| {
+    let stopped = walk.visit_controlled(request.journal, None, None, &mut files, |n| archive.row(n), |mut step, row, files| {
         if step.kind == StepKind::Checkpoint {
             manifest_name = manifest(row, files);
         }
@@ -996,7 +1018,7 @@ pub fn replay(request: Request<'_>, progress: &mut dyn FnMut(&Step)) -> io::Resu
         }
         publish(&step);
         Ok(None)
-    })?;
+    }, control)?;
     if let Some(stop) = &stopped { publish(stop); }
     drop(calls);
     if stopped.is_some() { files.clear(); }

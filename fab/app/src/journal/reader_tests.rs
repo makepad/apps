@@ -552,11 +552,10 @@ fn unsaved_session_inventory_excludes_saved_live_and_nonliteral_folders() {
     fs::remove_dir_all(root).unwrap();
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn journal_source_opens_refuse_linked_blobs_logs_and_repairs() {
     use crate::journal::replay::{replay, Mode, Request};
-    use std::os::unix::fs::symlink;
     let root = test_dir();
     let folder = "working-a-b-c";
     let source = root.join(folder);
@@ -567,12 +566,34 @@ fn journal_source_opens_refuse_linked_blobs_logs_and_repairs() {
         assert!(result.is_err() || result.unwrap().stopped.is_some(), "{case}: State replay followed the link");
         assert!(!copy.join("piece.fab.splash").exists(), "{case}: replay produced a manifest from a link");
     };
+    #[cfg(windows)]
+    let junction_target = root.join("junction-target");
+    #[cfg(windows)]
+    fs::create_dir(&junction_target).unwrap();
+    let with_link = |target: &Path, path: &Path, check: &dyn Fn()| {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, path).unwrap();
+        #[cfg(windows)]
+        {
+            // File symlinks need administrator rights or developer mode, both unavailable
+            // on the test box. A junction is also a reparse point reported as a link.
+            let original = path.parent().unwrap().join(target);
+            let target = if original.is_dir() { &original } else { &junction_target };
+            let output = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"]).arg(path).arg(target).output().unwrap();
+            assert!(output.status.success(), "mklink /J failed for {}", path.display());
+            assert!(fs::symlink_metadata(path).unwrap().is_symlink(), "junction was not reported as a link at {}", path.display());
+        }
+        check();
+        #[cfg(unix)]
+        fs::remove_file(path).unwrap();
+        #[cfg(windows)]
+        fs::remove_dir(path).unwrap();
+    };
     let link_in_place = |path: &Path, check: &dyn Fn()| {
         let saved = dir.join("fixture-target");
         fs::rename(path, &saved).unwrap();
-        symlink(&saved, path).unwrap();
-        check();
-        fs::remove_file(path).unwrap();
+        with_link(&saved, path, check);
         fs::rename(saved, path).unwrap();
     };
     let bytes = fs::read(source.join("piece.fab.splash")).unwrap();
@@ -584,9 +605,10 @@ fn journal_source_opens_refuse_linked_blobs_logs_and_repairs() {
         rejects("linked-log");
     });
     fs::write(dir.join("valid-repair"), br#"{"kind":"lost","cause":"torn","at":0,"bytes":0,"order":2}"#).unwrap();
-    symlink("valid-repair", dir.join("torn.pending")).unwrap();
-    assert!(crate::journal::Repair::pending(&dir).is_err(), "linked torn.pending supplied a repair");
-    rejects("linked-repair");
+    with_link(Path::new("valid-repair"), &dir.join("torn.pending"), &|| {
+        assert!(crate::journal::Repair::pending(&dir).is_err(), "linked torn.pending supplied a repair");
+        rejects("linked-repair");
+    });
     fs::remove_dir_all(root).unwrap();
 }
 

@@ -1529,7 +1529,8 @@ impl FabShell {
         }
         let Some(tree) = &self.areas else { return };
         let bench = tree.showing(Editor::Bench).is_some();
-        let strip = body.widget(cx, ids!(controls));
+        // The tab's own header strip, its direct child: the recorder below it has `controls` too.
+        let strip = body.child(id!(controls));
         let Some(mut strip) = strip.borrow_mut::<ElecControlsStrip>() else { return };
         strip.set_hidden(cx, bench);
         let Some(area) = tree.showing(Editor::Transport) else { return };
@@ -1794,7 +1795,7 @@ impl FabShell {
         if let Some((tab, chip)) = pressed {
             self.open_area_menu(cx, tab, chip, workspaces);
         }
-        let strip = self.view.dock(cx, ids!(main.dock)).item(Editor::Transport.tab()).widget(cx, ids!(controls)).widget_uid();
+        let strip = self.view.dock(cx, ids!(main.dock)).item(Editor::Transport.tab()).child(id!(controls)).widget_uid();
         if let Some(ControlsStripAction::Pressed) = actions.find_widget_action(strip).map(|a| a.cast()) {
             self.show_panel(cx, Editor::BoardControls);
         }
@@ -2751,7 +2752,7 @@ mod tests {
         let dock = shell.view.dock(&cx, ids!(main.dock));
         let transport = dock.item(Editor::Transport.tab());
         assert!(transport.widget(&cx, ids!(recorder)).borrow::<fab_elec_view::live::transport::ElecTransport>().is_some()
-            && transport.widget(&cx, ids!(controls)).borrow::<ElecControlsStrip>().is_some(),
+            && transport.child(id!(controls)).borrow::<ElecControlsStrip>().is_some(),
             "the Transport editor holds the recorder under the controls header");
         assert!(dock.item(Editor::Circuit.tab()).widget(&cx, ids!(lib_open.library)).borrow::<fab_elec_view::library::LibraryPanel>().is_some(),
             "the Schematic's Library float holds the electronics library panel");

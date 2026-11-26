@@ -2,7 +2,7 @@
 #
 # `fab/` is Fab: the 3D modeler and slicer (design, mechanics, slicing and printing) and its
 # electronics suite (schematic, board, routing, simulation, firmware and the bench). The app is
-# `makepad-fab` (fab/app). `create/` is Makepad Create, where two people and their AIs finish
+# `makepad-fab` (fab/app). `create/` is Makepad Work, where two people and their AIs finish
 # Makepad Synth. `engine/` and `libs/` hold the shared crates Fab and other apps use: the HDRI and
 # atmosphere engine, the asset data model, the model scripts, the app shell, the explorer's motion
 # kit and the studio registry, and Story's engine (Motion, the asset stack, the VJ effects), which

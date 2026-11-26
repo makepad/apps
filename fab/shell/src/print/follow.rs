@@ -257,15 +257,40 @@ impl PrintState {
             && self.shown_printer().is_some_and(|s| s.virtual_printer)
     }
 
+    /// The current link for this saved row. Older rows require a single configured real printer.
+    pub fn queued_ticket(&self, meta: &jobs::JobMeta) -> Option<PrintTicket> {
+        match meta.printer.as_deref() {
+            Some(id) => {
+                let (kind, name) = id.split_once(':')?;
+                let printer = match kind {
+                    "printer" => PrinterChoice::Real(name.into()),
+                    "virtual" => PrinterChoice::Virtual(name.into()),
+                    _ => return None,
+                };
+                self.ticket_for(&printer)
+            }
+            None => self.ticket_for(self.follow.sole_real.as_ref()?),
+        }
+    }
+
     /// Legacy queued jobs can start only on the sole configured real printer.
     pub fn job_destination_matches(&self, meta: &jobs::JobMeta, report: &fab_printer_link::Snapshot) -> bool {
-        meta.for_report(&self.links.picked, report)
-            && (meta.printer.is_some() || self.follow.sole_real.as_ref() == Some(&self.links.picked))
+        self.job_destination_matches_for(&self.links.picked, meta, report)
+    }
+
+    pub fn job_destination_matches_for(&self, printer: &PrinterChoice, meta: &jobs::JobMeta, report: &fab_printer_link::Snapshot) -> bool {
+        meta.for_report(printer, report)
+            && (meta.printer.is_some() || self.follow.sole_real.as_ref() == Some(printer))
     }
 
     /// The printer has a job, or one is on its way to it: a new one waits in the queue.
     pub fn printer_busy(&self) -> bool {
-        self.target_printer().is_some_and(|p| p.state.busy() || p.job.as_ref().is_some_and(|j| j.stage.active()))
+        self.printer_busy_for(&self.links.picked)
+    }
+
+    pub fn printer_busy_for(&self, printer: &PrinterChoice) -> bool {
+        self.printers.entry(printer).is_some_and(|entry| entry.handed.is_some()
+            || entry.snapshot.state.busy() || entry.snapshot.job.as_ref().is_some_and(|j| j.stage.active()))
     }
 
     /// Monitor shows a job: the one the printer runs, or a committed one until its card is

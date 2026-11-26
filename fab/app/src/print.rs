@@ -152,7 +152,7 @@ pub enum PrintEvent {
     /// A job's preview, made from its package.
     JobPreview { id: String, result: Result<Arc<PrintPreview>, String> },
     /// A queued job's package, read back and checked against the installed profile for its start.
-    JobChecked { id: String, attempt: u64, epoch: u64, destination: PrinterChoice, options: fab_printer_link::PrintOptions, result: Result<fab_printer_link::safety::ValidatedJob, String> },
+    JobChecked { id: String, attempt: u64, ticket: PrintTicket, options: fab_printer_link::PrintOptions, result: Result<fab_printer_link::safety::ValidatedJob, String> },
 }
 
 /// How a printer package made for a send or an export ended.
@@ -172,7 +172,6 @@ pub enum Packaged {
 struct ToPrinter {
     /// The link the person confirmed before the package worker started.
     ticket: PrintTicket,
-    epoch: u64,
     /// The options confirmed when Start print was pressed.
     options: fab_printer_link::PrintOptions,
     meta: Arc<JobMeta>,
@@ -292,7 +291,7 @@ use std::collections::HashMap;
 
 const STALE_TICKET: &str = "The printer confirmation changed. Reopen Print before starting.";
 const STALE_PREVIEW: &str = "The slice changed since this Start button was shown. Review the new slice before starting.";
-const SWITCHED: &str = "The printer was switched while this job was being prepared.";
+const STALE_DISPATCH: &str = "The printer changed since you confirmed: nothing was sent.";
 const WRONG_DESTINATION: &str = "Link the printer and mode this job was prepared for before starting it.";
 const SIMULATED_PRINTER: &str = "Simulated printer";
 
@@ -348,7 +347,6 @@ pub struct Printing {
     installed_epoch: u64,
     polled_epoch: u64,
     published: usize,
-    epoch: u64,
     simulator: Option<std::path::PathBuf>,
     /// The profiles worker serializes saves, imports and catalogue rebuilds.
     profiles_worker: Option<ProfilesWorker>,
@@ -413,7 +411,7 @@ pub struct Printing {
     /// The plate's scripts by file, as the app has them: what Print commits with a job.
     pub plate_scripts: Arc<std::collections::BTreeMap<String, String>>,
     /// The queued job whose start is being checked.
-    starting: Option<(String, u64)>,
+    starting: Vec<(String, u64)>,
     /// Per job tool the heads it may print on, and per head the tools it has room for
     /// ([`colours::head_choices`]), from the last mapping.
     head_choices: (Vec<Vec<usize>>, Vec<usize>),
@@ -462,7 +460,6 @@ impl Default for Printing {
             installed_epoch: 0,
             polled_epoch: 0,
             published: 0,
-            epoch: 0,
             simulator: None,
             profiles_worker: None,
             virtuals: None,
@@ -497,7 +494,7 @@ impl Default for Printing {
             last_attempt: 0,
             test_packages: None,
             plate_scripts: Arc::default(),
-            starting: None,
+            starting: Vec::new(),
             head_choices: (Vec::new(), Vec::new()),
             reach: None,
         }
@@ -1183,7 +1180,6 @@ impl Printing {
     /// The app shuts down: the printer link closes, so a relaunch under `makepad run` does not
     /// wait for it (slice jobs run on the shared worker, which ends with the process).
     pub fn stop(&mut self) {
-        if !self.fleet.is_empty() { self.epoch += 1; }
         self.fleet.clear();
         self.pending_twins.clear();
         self.profiles_worker = None;
@@ -1564,8 +1560,8 @@ impl Printing {
                         if matches!(result, Packaged::Checked(_)) { remove_job_files(send.meta.id.clone()); }
                         return PrintOutcome::Unchanged;
                     }
-                    if send.epoch != self.epoch {
-                        state.print_blocked.set(&send.ticket.printer, Some(SWITCHED.into()));
+                    if self.dispatch_entry(state, &send.ticket).is_err() {
+                        state.print_blocked.set(&send.ticket.printer, Some(STALE_DISPATCH.into()));
                         if matches!(result, Packaged::Checked(_)) {
                             if let Some(job) = state.follow.job_of_mut(&send.meta.id) {
                                 job.state = JobState::Queued;
@@ -1584,7 +1580,7 @@ impl Printing {
                         if let Some(queued) = state.follow.job_of_mut(&send.meta.id) { queued.state = JobState::Queued; }
                         state.print_blocked.set(&send.ticket.printer, None);
                     }
-                    (Packaged::Checked(job), PackageFor::Printer(send)) => match self.send_job(state, send.epoch, &send.ticket.printer, job.clone(), &send.meta, send.options) {
+                    (Packaged::Checked(job), PackageFor::Printer(send)) => match self.send_job(state, &send.ticket, job.clone(), &send.meta, send.options) {
                         Ok(()) => {
                             log!("fab print: {} handed to the printer link", p.sliced.name);
                             state.print_blocked.set(&send.ticket.printer, None);
@@ -1646,25 +1642,26 @@ impl Printing {
                 fab::print::follow::printer_changed(state, Cx::time_now());
                 true
             }
-            PrintEvent::JobChecked { id, attempt, epoch, destination, options, result } => {
-                if !self.starting.as_ref().is_some_and(|(waiting, admitted)| waiting == id && admitted == attempt) {
+            PrintEvent::JobChecked { id, attempt, ticket, options, result } => {
+                let Some(at) = self.starting.iter().position(|(waiting, admitted)| waiting == id && admitted == attempt) else {
                     return PrintOutcome::Unchanged;
-                }
-                self.starting = None;
+                };
+                self.starting.remove(at);
                 state.take_sending(id);
                 let Some(meta) = state.follow.job_of(id).map(|j| j.meta.clone()) else { return PrintOutcome::Unchanged };
-                let sent = if *epoch != self.epoch { Err(SWITCHED.into()) } else {
-                    result.clone().and_then(|job| self.send_job(state, *epoch, destination, job, &meta, *options))
+                let sent = match result {
+                    Ok(job) => self.send_job(state, ticket, job.clone(), &meta, *options),
+                    Err(why) => Err(self.dispatch_entry(state, ticket).err().unwrap_or(why).to_owned()),
                 };
                 match sent {
                     Ok(()) => log!("fab print: queued job {} handed to the printer link", meta.name),
                     Err(why) => {
                         log!("fab print: queued job {} refused: {why}", meta.name);
-                        state.print_blocked.set(destination, Some(why));
+                        state.print_blocked.set(&ticket.printer, Some(why));
                         if let Some(job) = state.follow.job_of_mut(id) { job.state = JobState::Queued; }
                     }
                 }
-                return PrintOutcome::completion(state, destination);
+                return PrintOutcome::completion(state, &ticket.printer);
             }
         };
         if changed { PrintOutcome::Target } else { PrintOutcome::Unchanged }
@@ -1711,17 +1708,24 @@ impl Printing {
         }
     }
 
-    /// The job goes to the linked printer now, if the printer can take it. It's on its way then.
-    fn send_job(&self, state: &mut PrintState, epoch: u64, destination: &PrinterChoice, job: fab_printer_link::safety::ValidatedJob, meta: &JobMeta, options: fab_printer_link::PrintOptions) -> Result<(), String> {
-        if epoch != self.epoch || &state.links.picked != destination { return Err(SWITCHED.into()); }
-        let printer = self.linked(&state.links.picked).map(|entry| &entry.link).ok_or("No printer is linked.")?;
-        let snapshot = state.target_printer().ok_or("The printer has not reported yet.")?;
-        if !state.job_destination_matches(meta, snapshot) { return Err(WRONG_DESTINATION.into()); }
+    fn dispatch_entry(&self, state: &PrintState, ticket: &PrintTicket) -> Result<&Linked, &'static str> {
+        self.linked(&ticket.printer).filter(|entry| entry.virtual_mode == ticket.virtual_printer
+            && entry.epoch == ticket.epoch && state.printers.epoch_of(&ticket.printer) == Some(ticket.epoch))
+            .ok_or(STALE_DISPATCH)
+    }
+
+    /// Hand the admitted job to the incarnation whose report the person confirmed.
+    fn send_job(&self, state: &mut PrintState, ticket: &PrintTicket, job: fab_printer_link::safety::ValidatedJob, meta: &JobMeta, options: fab_printer_link::PrintOptions) -> Result<(), String> {
+        let entry = self.dispatch_entry(state, ticket)?;
+        let snapshot = state.printer_of(&ticket.printer).ok_or(STALE_DISPATCH)?;
+        if !state.job_destination_matches_for(&ticket.printer, meta, snapshot) { return Err(WRONG_DESTINATION.into()); }
+        if state.printers.handed(&ticket.printer).is_some() { return Err("A job is already on its way to the printer.".into()); }
         printer_can_start(snapshot, &options)?;
         trays_fit(snapshot, job.facts(), &meta.trays, &meta.used, &options)?;
         let link_send = snapshot.job_sends + 1;
         log!("fab print: {} goes to the printer link as its send {link_send}", meta.id);
-        printer.send(fab_printer_link::Command::Print(fab_printer_link::PrintJob { job, trays: meta.trays.clone(), used: meta.used.clone(), options }));
+        entry.link.send(fab_printer_link::Command::Print(fab_printer_link::PrintJob { job, trays: meta.trays.clone(), used: meta.used.clone(), options }));
+        state.printers.hand_to(&ticket.printer, meta.id.clone(), link_send);
         if let Some(sent) = state.follow.job_of_mut(&meta.id) {
             sent.state = JobState::Sent;
             sent.restored = false;
@@ -1733,38 +1737,40 @@ impl Printing {
 
     /// A person pressed Start on a queued job: its package is read back and checked against the
     /// installed profile on a worker, then it goes.
-    fn start_job(&mut self, state: &mut PrintState, id: &str) -> Result<(), String> {
+    fn start_job(&mut self, state: &mut PrintState, id: &str, ticket: &PrintTicket) -> Result<(), String> {
         if !fab_printer_link::printing_supported() { return Err(fab_printer_link::UNSUPPORTED_PRINTING.into()); }
-        if self.linked(&state.links.picked).is_none() { return Err("No printer is linked.".into()); }
-        if !state.sending.is_empty() { return Err("A job is being prepared for the printer.".into()); }
+        self.dispatch_entry(state, ticket)?;
+        if state.sending_for(&ticket.printer).is_some() { return Err("A job is being prepared for the printer.".into()); }
         let meta = state.follow.job_of(id).filter(|j| j.state == JobState::Queued).map(|j| j.meta.clone()).ok_or("This job isn't queued any more.")?;
         let options = fab_printer_link::PrintOptions { flow_calibration: meta.flow_calibration, timelapse: meta.timelapse, plate_clear: true };
-        let snapshot = state.target_printer().ok_or("The printer has not reported yet.")?;
-        if !state.job_destination_matches(&meta, snapshot) { return Err(WRONG_DESTINATION.into()); }
+        let snapshot = state.printer_of(&ticket.printer).ok_or("The printer has not reported yet.")?;
+        if !state.job_destination_matches_for(&ticket.printer, &meta, snapshot) { return Err(WRONG_DESTINATION.into()); }
+        if state.printers.handed(&ticket.printer).is_some() { return Err("A job is already on its way to the printer.".into()); }
         printer_can_start(snapshot, &options)?;
         if !same_printer(&snapshot.model, &meta.printer_model) {
             return Err(format!("This job is for a {}, the linked printer is a {}.", meta.printer_model, snapshot.model.trim()));
         }
         let catalog = self.catalog.clone().ok_or("Fab is still reading the installed profiles: press Start again in a moment.")?;
         log!("fab print: queued job {} started", meta.name);
-        state.sending.push(Sending { job: id.to_owned(), printer: state.links.picked.clone() });
-        let epoch = self.epoch;
+        state.sending.push(Sending { job: id.to_owned(), printer: ticket.printer.clone() });
+        let ticket = ticket.clone();
         let attempt = self.next_attempt();
-        self.starting = Some((id.to_string(), attempt));
-        let destination = state.links.picked.clone();
+        self.starting.push((id.to_string(), attempt));
         let now = Cx::time_now();
         if let Some(job) = state.follow.job_of_mut(id) {
             job.state = JobState::Preparing;
             job.sent_at = now;
         }
-        state.follow.picked = None;
-        state.follow.closed = false;
-        state.follow.on = true;
-        state.print_blocked.set(&state.links.picked, None);
+        if ticket.printer == state.links.picked {
+            state.follow.picked = None;
+            state.follow.closed = false;
+            state.follow.on = true;
+        }
+        state.print_blocked.set(&ticket.printer, None);
         let (id, dir) = (id.to_string(), jobs::jobs_dir());
         crate::live_slice::run_shown("fab job check", move || {
             let result = job_check(&catalog, &dir, &id, &meta);
-            Cx::post_action(PrintEvent::JobChecked { id, attempt, epoch, destination, options, result });
+            Cx::post_action(PrintEvent::JobChecked { id, attempt, ticket, options, result });
         });
         Ok(())
     }
@@ -1882,9 +1888,8 @@ impl Printing {
         if state.links.picked != pick { return Err("The selected printer changed."); }
         let saved = self.virtuals.as_deref().ok_or("Fab has not read the saved printer modes yet.")?;
         if saved.disconnected.contains(config) == disconnected { return Ok(false); }
-        let sending_here = state.sending_for(&pick).is_some();
-        if sending_here || self.packaging.iter().any(|p| matches!(&p.to, PackageFor::Printer(s) if s.ticket.printer == pick))
-            || self.starting.as_ref().is_some_and(|(id, _)| state.follow.job_of(id).is_some_and(|j| j.meta.for_printer(&pick))) {
+        // Sending covers active packages and queued rechecks. A cancelled package may still be unwinding.
+        if state.sending_for(&pick).is_some() || self.packaging.iter().any(|p| matches!(&p.to, PackageFor::Printer(s) if s.ticket.printer == pick)) {
             return Err("A job is being prepared for this printer. Wait before switching modes.");
         }
         if !virtual_printer::valid_config(config) { return Err("Invalid printer choice."); }
@@ -1999,7 +2004,6 @@ impl Printing {
                 return false;
             }
         }
-        self.epoch += 1;
         state.print_options.plate_clear = false;
         state.confirm_print = None;
         state.confirm_stop = None;
@@ -2092,11 +2096,11 @@ impl Printing {
                 log!("fab print: Print pressed, the slice is ready");
                 return false;
             }
-            PrintAction::StartJob(id) => {
-                let result = if state.follow.confirm_start.as_ref() == Some(id) { self.start_job(state, id) } else { Err(SWITCHED.into()) };
+            PrintAction::StartJob { id, ticket } => {
+                let result = if state.follow.confirm_start.as_ref() == Some(id) { self.start_job(state, id, ticket) } else { Err(STALE_DISPATCH.into()) };
                 if let Err(why) = result {
                     log!("fab print: queued job refused: {why}");
-                    state.print_blocked.set(&state.links.picked, Some(why));
+                    state.print_blocked.set(&ticket.printer, Some(why));
                 }
                 return false;
             }
@@ -2115,8 +2119,8 @@ impl Printing {
                         package.stop.store(true, Ordering::Relaxed);
                     }
                 }
-                if self.starting.as_ref().is_some_and(|(job, _)| job == id) {
-                    self.starting = None;
+                if let Some(at) = self.starting.iter().position(|(job, _)| job == id) {
+                    self.starting.remove(at);
                     if let Some(job) = state.follow.job_of_mut(id) { job.state = JobState::Queued; }
                 } else {
                     state.follow.jobs.retain(|job| job.meta.id != *id || job.state != JobState::Preparing);
@@ -2195,7 +2199,7 @@ impl Printing {
                         state.follow.picked = None;
                         state.follow.closed = false;
                         state.follow.on = true;
-                        self.package(sliced, PackageFor::Printer(ToPrinter { ticket: ticket.clone(), epoch: self.epoch, options: state.print_options, meta, scripts: self.plate_scripts.clone(), queue }), mechs.to_vec());
+                        self.package(sliced, PackageFor::Printer(ToPrinter { ticket: ticket.clone(), options: state.print_options, meta, scripts: self.plate_scripts.clone(), queue }), mechs.to_vec());
                         state.print_blocked.set(&state.links.picked, None);
                     }
                     Err(why) => {
@@ -2359,14 +2363,12 @@ impl Printing {
         }
     }
 
-    /// The confirmed Print may go: the shown, current slice, checked for the linked printer,
-    /// with each used job tool on a loaded tray. Asked when Start print is pressed and again
-    /// when its package is made.
+    /// Check the current plate for admission. Dispatch later checks this job's own report and trays.
     fn send_checks(&self, state: &PrintState, options: &fab_printer_link::PrintOptions) -> Result<&Arc<Sliced>, String> {
         if !fab_printer_link::printing_supported() { return Err(fab_printer_link::UNSUPPORTED_PRINTING.into()); }
         if let Some(why) = state.print_blocker() { return Err(why); }
         if self.linked(&state.links.picked).is_none() { return Err("No printer is linked.".into()); }
-        if !state.sending.is_empty() { return Err("A job is being prepared for the printer.".into()); }
+        if state.sending_for(&state.links.picked).is_some() { return Err("A job is being prepared for the printer.".into()); }
         let snapshot = state.target_printer().ok_or("The printer has not reported yet.")?;
         // A busy printer takes the job into the queue; what its start asks of the printer waits.
         let busy = state.printer_busy();
@@ -5950,6 +5952,7 @@ mod tests {
         let open = |s: &mut PrintState| {
             apply(s, &PrintAction::AskPrint(true));
             apply(s, &PrintAction::AcceptErrors(true));
+            apply(s, &PrintAction::SetPrintOption(PrintOption::PlateClear, true));
             let Some(PrintConfirm::Filament(ticket)) = &s.confirm_print else { panic!("the card must show its bound printer") };
             PrintAction::SendToPrinter { ticket: ticket.clone(), preview: s.preview.as_ref().unwrap().id }
         };
@@ -5971,6 +5974,87 @@ mod tests {
             crate::live_slice::set_print_setup(p.check_setup(s));
         };
 
+        let remember_plate = |p: &Printing, s: &PrintState, plate: &Evaluated| {
+            let rows = s.colors.rows.clone();
+            let materials = s.settings.materials.clone();
+            let unprinted = s.unprinted.clone();
+            let moves = s.head_moves.clone();
+            let revisions = crate::live_slice::revisions();
+            let key = crate::live_slice::slice_key(plate);
+            let gen = p.gen;
+            let status = s.status.clone();
+            assert!(s.settled && p.slice_job.is_none() && p.live_job.is_none(), "B must start settled with no slice or live job");
+            move |p: &Printing, s: &PrintState, plate: &Evaluated| {
+                assert_eq!(s.colors.rows, rows, "A's job must preserve B's mapping rows and positions");
+                assert_eq!(s.settings.materials, materials, "A's job must preserve B's materials");
+                assert_eq!(s.unprinted, unprinted, "A's job must preserve B's unprinted colours");
+                assert_eq!(s.head_moves, moves, "A's job must preserve B's head moves");
+                assert_eq!(crate::live_slice::revisions(), revisions, "A's job must preserve B's live revisions");
+                assert_eq!(crate::live_slice::slice_key(plate), key, "A's job must preserve B's plate and settings key");
+                assert_eq!(p.gen, gen, "A's job must preserve B's slice generation");
+                assert_eq!(s.status, status, "A's job must preserve B's slice status");
+                assert!(s.settled && p.slice_job.is_none() && p.live_job.is_none(), "B must stay settled without a slice or live job");
+            }
+        };
+        let starts = |file: &str| fs::read_to_string(fab_printer_link::sim::started_path(&home.join(file))).unwrap_or_default();
+        let last_start_is = |file: &str, job: &JobMeta| {
+            let filename = fab_printer_link::job::plain_file_name(&job.name);
+            starts(file).lines().last().is_some_and(|line| line.contains(&format!("FILENAME=\"{filename}\"")))
+        };
+        let report = |file: &str, text: &str| {
+            use std::io::Write;
+            writeln!(fs::OpenOptions::new().append(true).open(home.join(file)).unwrap(), "{text}").unwrap();
+        };
+        let stop_flag = |p: &Printing, id: &str| p.packaging.iter().find_map(|pack|
+            matches!(&pack.to, PackageFor::Printer(send) if send.meta.id == id).then(|| pack.stop.clone())).unwrap();
+
+        // Release both held packages in reverse order. Give each plate a distinct uploaded name.
+        let (a_job, a_done) = hold(&mut printing, &mut state, &mut runtime);
+        retarget(&mut printing, &mut state, &mut plate, &b);
+        plate.plate.parts[0].object = "second-plate".into();
+        runtime.settle(&mut printing, &mut state, &plate);
+        let (b_job, b_done) = hold(&mut printing, &mut state, &mut runtime);
+        assert_eq!(state.sending.len(), 2, "each printer must admit its own package");
+        let a_before = state.printer_of(&a).unwrap().job_sends;
+        let b_before = state.printer_of(&b).unwrap().job_sends;
+        assert_eq!(printing.event(&mut state, &b_done), PrintOutcome::Target, "B's completion must reach its target");
+        let before_a = remember_plate(&printing, &state, &plate);
+        assert_eq!(printing.event(&mut state, &a_done), PrintOutcome::JobRows, "A's background completion must redraw job rows only");
+        before_a(&printing, &state, &plate);
+        assert_eq!(state.print_blocked.get(&b), None, "B must have no refusal from A");
+        for id in [&a_job, &b_job] {
+            assert_eq!(state.follow.job_of(id).map(|j| &j.state), Some(&JobState::Sent), "both reverse-order packages must be handed to their confirmed printers");
+        }
+        assert_ne!(state.follow.job_of(&a_job).unwrap().meta.name, state.follow.job_of(&b_job).unwrap().meta.name, "the simulators must be able to distinguish the two package names");
+
+        // Withhold the UI poll of A's acknowledgement. Even a fast worker cannot close this test window.
+        retarget(&mut printing, &mut state, &mut plate, &a);
+        runtime.settle(&mut printing, &mut state, &plate);
+        assert_eq!(state.printer_of(&a).unwrap().job_sends, a_before, "A's stored report must still predate the hand-off");
+        assert!(state.printers.handed(&a).is_some(), "A must hold its unacknowledged hand-off");
+        let (quick, quick_done) = hold(&mut printing, &mut state, &mut runtime);
+        printing.event(&mut state, &quick_done);
+        assert_eq!(state.follow.job_of(&quick).map(|j| &j.state), Some(&JobState::Queued), "a quick second Start must queue behind A's hand-off");
+        printing.linked(&a).unwrap().link.send(Command::CheckStorage);
+        printing.linked(&b).unwrap().link.send(Command::CheckStorage);
+        wait_for("both ordered storage replies after the reverse hand-offs", || {
+            printing.poll_printer(&mut state);
+            state.printer_of(&a).unwrap().storage_files.is_some() && state.printer_of(&b).unwrap().storage_files.is_some()
+        });
+        assert_eq!(state.printer_of(&a).unwrap().job_sends, a_before + 1, "A must receive exactly its own reverse-order package");
+        assert_eq!(state.printer_of(&b).unwrap().job_sends, b_before + 1, "B must receive exactly its own job");
+        wait_for("the simulator starts to reach both report files", || !starts("a").is_empty() && !starts("b").is_empty());
+        assert!(last_start_is("a", &state.follow.job_of(&a_job).unwrap().meta), "A must start A's package");
+        assert!(last_start_is("b", &state.follow.job_of(&b_job).unwrap().meta), "B must start B's package");
+        assert!(state.printers.handed(&a).is_none() && state.printers.handed(&b).is_none(), "reports acknowledging both sends must release both reservations");
+        for file in ["a", "b"] { report(file, r#"{"print_stats":{"state":"complete"}}"#); }
+        wait_for("both completed printers to accept their next jobs", || {
+            printing.poll_printer(&mut state);
+            [&a, &b].iter().all(|id| state.printer_of(id).unwrap().state.gcode_state.as_deref() == Some("FINISH") && !state.printer_busy_for(id))
+        });
+
+        // Retire a link with a checked package held and a second confirmation still open.
+        let (queued, stale_package) = hold(&mut printing, &mut state, &mut runtime);
         let stale = open(&mut state);
         printing.retire_link(&mut state, &a, false);
         printing.install(&mut state, &a, replacement, false);
@@ -5978,6 +6062,11 @@ mod tests {
             printing.poll_printer(&mut state);
             ready(&state, &a)
         });
+        let stale_sends = state.printer_of(&a).unwrap().job_sends;
+        printing.event(&mut state, &stale_package);
+        assert_eq!(state.print_blocked.get(&a), Some(STALE_DISPATCH), "a package confirmed for a retired epoch must be refused");
+        assert!(jobs::read_package(&jobs::jobs_dir(), &queued).is_ok(), "a stale dispatch must retain its checked files");
+        assert_eq!(state.follow.job_of(&queued).unwrap().state, JobState::Queued, "the replaced link must retain its queued job");
         state.bind_print_ticket();
         assert!(printing.send_checks(&state, &state.print_options).is_ok(), "A's replacement must otherwise accept the settled slice");
         let before = printing.last_attempt;
@@ -5991,78 +6080,78 @@ mod tests {
         assert_eq!(state.print_blocked.get(&a), Some(STALE_PREVIEW), "a different preview must explain the stale slice");
         apply(&mut state, &PrintAction::AskPrint(false));
 
-        let (a_job, a_done) = hold(&mut printing, &mut state, &mut runtime);
-        let a_slice = printing.last.clone().unwrap();
+        let initial_a = state.printer_of(&a).unwrap().job_sends;
+        assert_eq!(initial_a, stale_sends, "releasing the stale package must preserve the new link's count");
+        fs::remove_file(fab_printer_link::sim::started_path(&home.join("a"))).unwrap();
+        let dir = jobs::jobs_dir();
+        let epoch = state.printers.epoch_of(&a);
+        let (spool, spool_done) = hold(&mut printing, &mut state, &mut runtime);
+        let sliced = printing.last.as_ref().unwrap();
+        let used_tray = sliced.trays[sliced.used[0]].expect("the admitted job must use a loaded tray");
+        let material_reported = |s: &PrintState, material: &str| s.printer_of(&a).unwrap().state.trays()
+            .any(|(_, t)| t.id == Some(used_tray) && t.material.as_deref() == Some(material) && t.present == Some(true));
+        report("a", "@head 0 1 PETG 1969D4FF");
+        wait_for("A's used head to report PETG", || { printing.poll_printer(&mut state); material_reported(&state, "PETG") });
+        let spool_sends = state.printer_of(&a).unwrap().job_sends;
+        assert_eq!(state.printers.epoch_of(&a), epoch, "a spool edit must leave A's incarnation intact");
+        printing.event(&mut state, &spool_done);
+        let refusal = state.print_blocked.get(&a).unwrap_or_default();
+        assert!(refusal.contains("PETG") && refusal.contains("PLA"), "the spool refusal must name the reported and required materials: {refusal}");
+        assert!(state.follow.job_of(&spool).is_none(), "a tray mismatch must discard the refused package");
+        runtime.next(|ev| matches!(ev, PrintEvent::JobFilesRemoved(id) if id == &spool));
+        report("a", "@head 0 1 PLA 1969D4FF");
+        wait_for("A's used head to report PLA again", || { printing.poll_printer(&mut state); material_reported(&state, "PLA") });
+
+        // Cancel B while A holds both a package and a genuine refusal. Keep that same A for the opposite cancel.
+        let (cancel_a, cancel_a_done) = hold(&mut printing, &mut state, &mut runtime);
+        let stop_a = stop_flag(&printing, &cancel_a);
+        printing.action(&mut state, &stale, None);
+        assert_eq!(state.print_blocked.get(&a), Some(STALE_TICKET), "A must own a real refused press before B cancels");
         retarget(&mut printing, &mut state, &mut plate, &b);
         runtime.settle(&mut printing, &mut state, &plate);
-        let rows = state.colors.rows.clone();
-        let materials = state.settings.materials.clone();
-        let unprinted = state.unprinted.clone();
-        let moves = state.head_moves.clone();
-        let revisions = crate::live_slice::revisions();
-        let key = crate::live_slice::slice_key(&plate);
-        let gen = printing.gen;
-        let status = state.status.clone();
-        assert_eq!(printing.event(&mut state, &a_done), PrintOutcome::JobRows,
-            "A's background completion must redraw job rows only");
-        assert_eq!(state.colors.rows, rows, "A's completion must preserve B's mapping rows and positions");
-        assert_eq!(state.settings.materials, materials, "A's completion must preserve B's materials");
-        assert_eq!(state.unprinted, unprinted, "A's completion must preserve B's unprinted colours");
-        assert_eq!(state.head_moves, moves, "A's completion must preserve B's head moves");
-        assert_eq!(crate::live_slice::revisions(), revisions, "A's completion must preserve B's live revisions");
-        assert_eq!(crate::live_slice::slice_key(&plate), key, "A's completion must preserve B's plate and settings key");
-        assert_eq!(printing.gen, gen, "A's completion must preserve B's slice generation");
-        assert_eq!(state.status, status, "A's completion must preserve B's slice status");
-        assert!(state.settled && printing.slice_job.is_none() && printing.live_job.is_none(), "B must stay settled without a slice or live job");
-        assert_eq!(state.print_blocked.get(&b), None, "B must have no refusal from A");
-        assert_eq!(state.print_blocked.get(&a), Some(SWITCHED), "A must own the switched refusal");
-        assert_eq!(state.follow.job_of(&a_job).unwrap().state, JobState::Queued, "A's switched package must remain queued");
-
-        let (b_job, b_done) = hold(&mut printing, &mut state, &mut runtime);
-        let mut sibling = (*state.follow.job_of(&a_job).unwrap().meta).clone();
-        sibling.id = JobMeta::new_id(&sibling.name, sibling.created);
-        let sibling = Arc::new(sibling);
-        let dir = jobs::jobs_dir();
-        let bytes = jobs::read_package(&dir, &a_job).unwrap();
-        jobs::commit(&dir, &sibling, &SavedState::default(), &bytes, &Default::default()).unwrap();
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let attempt = printing.next_attempt();
-        printing.packaging.push(Packaging { id: attempt, sliced: a_slice, stop: stop.clone(),
-            to: PackageFor::Printer(ToPrinter { ticket: state.ticket_for(&a).unwrap(), epoch: printing.epoch,
-                options: state.print_options, meta: sibling.clone(), scripts: Arc::default(), queue: false }) });
-        state.follow.jobs.push(CommittedJob { meta: sibling.clone(), ..Default::default() });
-        state.sending.push(Sending { job: sibling.id.clone(), printer: a.clone() });
-        printing.action(&mut state, &PrintAction::CancelSend(b_job.clone()), None);
-        assert!(!stop.load(Ordering::Relaxed), "cancelling B must leave A's sibling package running");
-        assert!(state.follow.job_of(&b_job).is_none() && state.sending_for(&b).is_none(), "B's cancelled row and admission must go");
-        assert_eq!(state.follow.job_of(&sibling.id).unwrap().state, JobState::Preparing, "A's sibling row must stay Preparing");
-        assert_eq!(state.sending_for(&a).unwrap().job, sibling.id, "A's sibling must keep its admission");
+        let (cancel_b, cancel_b_done) = hold(&mut printing, &mut state, &mut runtime);
+        printing.action(&mut state, &PrintAction::CancelSend(cancel_b.clone()), None);
+        assert!(!stop_a.load(Ordering::Relaxed), "cancelling B must leave A's sibling package running");
+        assert!(state.follow.job_of(&cancel_b).is_none() && state.sending_for(&b).is_none(), "B's cancelled row and admission must go");
+        assert_eq!(state.follow.job_of(&cancel_a).unwrap().state, JobState::Preparing, "A's sibling row must stay Preparing");
+        assert_eq!(state.sending_for(&a).unwrap().job, cancel_a, "A's sibling must keep its admission");
         assert_eq!(state.print_blocked.get(&b), Some("Cancelled: nothing went to the printer."), "B must own its cancellation");
-        assert_eq!(state.print_blocked.get(&a), Some(SWITCHED), "B's cancel must preserve A's refusal");
-        printing.event(&mut state, &b_done);
-        runtime.next(|ev| matches!(ev, PrintEvent::JobFilesRemoved(id) if id == &b_job));
-        assert!(!dir.join(&b_job).exists() && jobs::read_package(&dir, &sibling.id).unwrap() == bytes,
-            "only the cancelled package's files must go");
-        // Withdraw the injected sibling; A's original queued job will be restarted twice.
-        printing.action(&mut state, &PrintAction::CancelSend(sibling.id.clone()), None);
-        retarget(&mut printing, &mut state, &mut plate, &a);
+        assert_eq!(state.print_blocked.get(&a), Some(STALE_TICKET), "B's cancel must preserve A's refusal");
+        printing.event(&mut state, &cancel_b_done);
+        runtime.next(|ev| matches!(ev, PrintEvent::JobFilesRemoved(id) if id == &cancel_b));
+        assert!(!dir.join(&cancel_b).exists() && jobs::read_package(&dir, &cancel_a).is_ok(), "only the cancelled package's files must go");
 
+        let (survivor, survivor_done) = hold(&mut printing, &mut state, &mut runtime);
+        let cancelled_sends = state.printer_of(&a).unwrap().job_sends;
+        let b_before = state.printer_of(&b).unwrap().job_sends;
+        printing.action(&mut state, &PrintAction::CancelSend(cancel_a.clone()), None);
+        printing.event(&mut state, &cancel_a_done);
+        runtime.next(|ev| matches!(ev, PrintEvent::JobFilesRemoved(id) if id == &cancel_a));
+        printing.event(&mut state, &survivor_done);
+        assert_eq!(state.follow.job_of(&survivor).unwrap().state, JobState::Sent, "B's held package must go out after cancelling A");
+        wait_for("B to receive its surviving job", || { printing.poll_printer(&mut state); state.printer_of(&b).unwrap().job_sends > b_before });
+        assert!(state.follow.job_of(&cancel_a).is_none() && !dir.join(&cancel_a).exists(), "the cancelled A row and files must go");
+        // All negative dispatches on the replacement A precede the same ordered storage reply below.
         let start_queued = |p: &mut Printing, s: &mut PrintState| {
-            apply(s, &PrintAction::AskStartJob(Some(a_job.clone())));
-            let press = PrintAction::StartJob(a_job.clone());
+            apply(s, &PrintAction::PickJob(Some(queued.clone())));
+            apply(s, &PrintAction::AskStartJob(Some(queued.clone())));
+            let press = PrintAction::StartJob { id: queued.clone(), ticket: s.queued_ticket(&s.follow.shown().unwrap().meta).expect("the queued row must resolve its own printer") };
             p.action(s, &press, None);
             apply(s, &press);
-            p.starting.clone().expect("the queued job must have a live recheck")
+            p.starting.last().cloned().expect("the queued job must have a live recheck")
         };
+        let before_row_start = remember_plate(&printing, &state, &plate);
+        let b_sends = state.printer_of(&b).unwrap().job_sends;
         let first = start_queued(&mut printing, &mut state);
         let old = runtime.next(|ev| matches!(ev, PrintEvent::JobChecked { attempt, .. } if *attempt == first.1));
         assert!(matches!(&old, PrintEvent::JobChecked { result: Ok(_), .. }), "attempt one must have a checked package");
-        printing.action(&mut state, &PrintAction::CancelSend(a_job.clone()), None);
-        assert_eq!(state.follow.job_of(&a_job).unwrap().state, JobState::Queued, "cancelling a recheck must keep its queued row");
+        printing.action(&mut state, &PrintAction::CancelSend(queued.clone()), None);
+        assert_eq!(state.follow.job_of(&queued).unwrap().state, JobState::Queued, "cancelling a recheck must keep its queued row");
         let second = start_queued(&mut printing, &mut state);
         assert_ne!(first.1, second.1, "restarting the same job must allocate a new attempt");
         let current = runtime.next(|ev| matches!(ev, PrintEvent::JobChecked { attempt, .. } if *attempt == second.1));
         let sends = state.printer_of(&a).unwrap().job_sends;
+        assert_eq!(sends, initial_a, "no rejected or cancelled package may have reached A");
         assert!(state.printer_of(&a).unwrap().storage_files.is_none(), "A must still be waiting for its first storage listing");
         printing.event(&mut state, &old);
         // A same-link command behind any erroneous Print proves the worker processed the queue.
@@ -6071,17 +6160,24 @@ mod tests {
             printing.poll_printer(&mut state);
             state.printer_of(&a).unwrap().storage_files.is_some()
         });
-        assert_eq!(state.printer_of(&a).unwrap().job_sends, sends, "a cancelled recheck must never hand a job to the link");
-        assert_eq!(state.follow.job_of(&a_job).unwrap().state, JobState::Preparing, "the old recheck must leave the new row Preparing");
-        assert_eq!(printing.starting.as_ref(), Some(&second), "the old recheck must leave attempt two live");
-        assert_eq!(state.sending_for(&a).unwrap().job, a_job, "the old recheck must preserve attempt two's admission");
+        let observed = state.printer_of(&a).unwrap().job_sends;
+        assert_eq!(observed, stale_sends, "replacing A must send nothing to the new incarnation");
+        assert_eq!(observed, spool_sends, "a changed spool must receive no Print");
+        assert_eq!(observed, cancelled_sends, "cancelling A must send nothing on A's link");
+        assert_eq!(observed, sends, "a cancelled recheck must never hand a job to the link");
+        assert_eq!(state.follow.job_of(&queued).unwrap().state, JobState::Preparing, "the old recheck must leave the new row Preparing");
+        assert_eq!(printing.starting.last(), Some(&second), "the old recheck must leave attempt two live");
+        assert_eq!(state.sending_for(&a).unwrap().job, queued, "the old recheck must preserve attempt two's admission");
         assert_eq!(state.print_blocked.get(&a), None, "the old recheck must leave attempt two's refusal alone");
-        assert_eq!(printing.event(&mut state, &current), PrintOutcome::Target, "the live recheck must update its target");
-        assert_eq!(state.follow.job_of(&a_job).unwrap().state, JobState::Sent, "attempt two must hand off its checked job");
+        assert_eq!(printing.event(&mut state, &current), PrintOutcome::JobRows, "the queued A start from B must update only the rows");
+        assert_eq!(state.follow.job_of(&queued).unwrap().state, JobState::Sent, "attempt two must hand off its checked job");
+        before_row_start(&printing, &state, &plate);
         wait_for("A to receive attempt two", || {
             printing.poll_printer(&mut state);
-            state.printer_of(&a).unwrap().job_sends == sends + 1
+            state.printer_of(&a).unwrap().job_sends == sends + 1 && !starts("a").is_empty()
         });
+        assert!(last_start_is("a", &state.follow.job_of(&queued).unwrap().meta), "queued A must start its own file on A");
+        assert_eq!(state.printer_of(&b).unwrap().job_sends, b_sends, "queued A must send nothing to B");
     }
 
     #[test]
@@ -6286,7 +6382,6 @@ mod tests {
         assert!(twin.virtual_printer && twin.name == "B" && twin.model == four.model(), "B must report its own configured twin");
         assert_eq!(fab_printer_link::entry_counts(), counts, "startup must avoid all real network and credential boundaries");
 
-        let selected = printing.epoch;
         state.print_options.plate_clear = true;
         state.confirm_print = Some(PrintConfirm::AwaitingReport(state.links.picked.clone()));
         state.confirm_stop = ControlDestination::filament(&state);
@@ -6297,7 +6392,6 @@ mod tests {
         };
         pick(&mut printing, &mut state, &c);
         assert_eq!(epoch(&printing, &a), initial[0], "A stays in the fleet with its original epoch after picking C");
-        assert!(printing.epoch > selected, "retargeting must advance the selection epoch");
         assert!(state.confirm_print.is_none() && state.confirm_stop.is_none() && state.follow.confirm_start.is_none()
             && !state.print_options.plate_clear, "retargeting must clear A's confirmations and plate clearance");
         assert_eq!(state.follow.reporting_printer.as_ref(), Some(&c), "Monitor must immediately use C's stored report");
@@ -6636,10 +6730,10 @@ mod tests {
                 let modes = &mut Arc::make_mut(printing.virtuals.as_mut().unwrap()).disconnected;
                 if virtual_mode { modes.insert(SIMULATED_PRINTER.into()); } else { modes.clear(); }
                 assert!(printing.link_printer(p, &choice));
-                p.printers.set(&p.links.picked, 1, Arc::new(fab_printer_link::Snapshot { virtual_printer: virtual_mode, ..Default::default() }));
+                p.printers.set(&p.links.picked, printing.linked(&choice).unwrap().epoch, Arc::new(fab_printer_link::Snapshot { virtual_printer: virtual_mode, ..Default::default() }));
             };
             link(&mut printing, &mut p, was_virtual);
-            let epoch = printing.epoch;
+            let ticket = p.ticket_for(&choice).unwrap();
             let options = p.print_options;
             let meta = Arc::new(job_meta(&sliced, &choice, p.target_printer().map(Arc::as_ref), &options, Vec::new()));
             let id = meta.id.clone();
@@ -6649,23 +6743,24 @@ mod tests {
             p.confirm_stop = ControlDestination::filament(&p);
             p.print_options.plate_clear = true;
             p.follow.confirm_start = Some(id.clone());
-            let to = PackageFor::Printer(ToPrinter { ticket: p.ticket_for(&choice).unwrap(), epoch, options, meta: meta.clone(), scripts: Arc::default(), queue: false });
+            let to = PackageFor::Printer(ToPrinter { ticket: ticket.clone(), options, meta: meta.clone(), scripts: Arc::default(), queue: false });
             printing.packaging.push(Packaging { id: 1, sliced: sliced.clone(), to, stop: Arc::default() });
             link(&mut printing, &mut p, !was_virtual);
             assert!(p.confirm_print.is_none() && !p.print_options.plate_clear && p.confirm_stop.is_none() && p.follow.confirm_start.is_none());
             assert_eq!(printing.event(&mut p, &PrintEvent::Packaged { id: 1, result: Packaged::Checked(checked.clone()) }), PrintOutcome::Target);
-            assert_eq!(p.print_blocked.get(&choice), Some(SWITCHED));
+            assert_eq!(p.print_blocked.get(&choice), Some(STALE_DISPATCH));
             assert_eq!(p.follow.job_of(&id).unwrap().state, JobState::Queued);
-            assert_eq!(printing.start_job(&mut p, &id).unwrap_err(), WRONG_DESTINATION);
-            assert_eq!(printing.send_job(&mut p, printing.epoch, &choice, checked.clone(), &meta, options).unwrap_err(), WRONG_DESTINATION);
+            let other_mode = p.ticket_for(&choice).unwrap();
+            assert_eq!(printing.start_job(&mut p, &id, &other_mode).unwrap_err(), WRONG_DESTINATION);
+            assert_eq!(printing.send_job(&mut p, &other_mode, checked.clone(), &meta, options).unwrap_err(), WRONG_DESTINATION);
 
             p.print_blocked.set(&choice, None);
-            printing.starting = Some((id.clone(), 2));
+            printing.starting.push((id.clone(), 2));
             p.sending.push(Sending { job: id.clone(), printer: choice.clone() });
             link(&mut printing, &mut p, was_virtual);
-            assert_eq!(printing.send_job(&mut p, epoch, &choice, checked.clone(), &meta, options).unwrap_err(), SWITCHED);
-            assert_eq!(printing.event(&mut p, &PrintEvent::JobChecked { id: id.clone(), attempt: 2, epoch, destination: choice.clone(), options, result: Ok(checked.clone()) }), PrintOutcome::Target);
-            assert_eq!(p.print_blocked.get(&choice), Some(SWITCHED));
+            assert_eq!(printing.send_job(&mut p, &ticket, checked.clone(), &meta, options).unwrap_err(), STALE_DISPATCH);
+            assert_eq!(printing.event(&mut p, &PrintEvent::JobChecked { id: id.clone(), attempt: 2, ticket, options, result: Ok(checked.clone()) }), PrintOutcome::Target);
+            assert_eq!(p.print_blocked.get(&choice), Some(STALE_DISPATCH));
             let job = p.follow.job_of(&id).unwrap();
             assert_eq!((job.link_send, &job.state), (0, &JobState::Queued));
         }

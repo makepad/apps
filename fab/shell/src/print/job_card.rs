@@ -399,6 +399,8 @@ pub struct FabJobCard {
     pause: Option<bool>,
     #[rust]
     preparing: Option<String>,
+    #[rust]
+    queued_start: Option<PrintAction>,
     #[deref]
     view: View,
     #[rust]
@@ -413,6 +415,7 @@ impl FabJobCard {
             p.resin_job.as_ref().map(ControlDestination::resin).or_else(|| ControlDestination::filament(p))
         });
         self.preparing = job.as_ref().and_then(|j| j.cancel_job.clone());
+        self.queued_start = None;
         let Some(job) = job else { return };
         self.pause = job.pause;
         // the resin printer's link is plain TCP: everywhere
@@ -443,7 +446,16 @@ impl FabJobCard {
         v.button(cx, ids!(actions.start)).set_visible(cx, supported && job.start);
         v.button(cx, ids!(actions.remove)).set_visible(cx, job.remove);
         let asking = p.follow.confirm_start.is_some() && p.follow.confirm_start == p.follow.picked;
-        v.view(cx, ids!(start_confirm)).set_visible(cx, supported && job.start && asking);
+        let confirm = v.view(cx, ids!(start_confirm));
+        confirm.set_visible(cx, supported && job.start && asking);
+        if supported && job.start && asking {
+            self.queued_start = p.follow.shown().and_then(|row| Some(PrintAction::StartJob {
+                id: row.meta.id.clone(), ticket: p.queued_ticket(&row.meta)?,
+            }));
+            let ready = self.queued_start.is_some();
+            confirm.label(cx, ids!(question)).set_text(cx, if ready { "Is the plate clear? The job starts at once." } else { "Link the printer this job was prepared for before starting it." });
+            confirm.button(cx, ids!(buttons.go)).set_visible(cx, ready);
+        }
         let row = v.view(cx, ids!(virtual_row));
         sync_speed_row(cx, &row, job.virtual_speed);
         if job.running && self.tick.is_empty() {
@@ -501,7 +513,7 @@ impl Widget for FabJobCard {
             cx.action(PrintAction::AskStartJob(None));
         }
         if v.button(cx, ids!(start_confirm.buttons.go)).clicked(actions) {
-            if let Some(id) = picked() { cx.action(PrintAction::StartJob(id)); }
+            if let Some(press) = &self.queued_start { cx.action(press.clone()); }
         }
         if v.button(cx, ids!(actions.remove)).clicked(actions) {
             if let Some(id) = picked() { cx.action(PrintAction::RemoveJob(id)); }

@@ -926,7 +926,15 @@ fn hdri_preset_map(name: &'static str, params: &makepad_hdri_engine::HdriParams)
         return map.clone();
     }
     PRESET_BAKE.check();
-    let (map, _key) = makepad_hdri_engine::envmap::bake_env_map(params, makepad_hdri_engine::PROCEDURAL_HDRI_WIDTH, |n, f| (0..n).for_each(f));
+    // Spread over the pool whose worker loads the document (a scene's load
+    // job): a weather preset bakes for minutes on one core. Elsewhere (a
+    // test, a tool) the bake runs on the caller.
+    let pool = makepad_widgets::makepad_platform::thread::TaskPool::of_current_worker();
+    let spread = |n: usize, f: &(dyn Fn(usize) + Sync)| match &pool {
+        Some(pool) => pool.fan_out(n, f),
+        None => (0..n).for_each(f),
+    };
+    let (map, _key) = makepad_hdri_engine::envmap::bake_env_map(params, makepad_hdri_engine::PROCEDURAL_HDRI_WIDTH, spread);
     // Two loads that baked at once keep the first map, so every document
     // hands the renderer the same one.
     BAKED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).entry(name).or_insert_with(|| Arc::new(map)).clone()

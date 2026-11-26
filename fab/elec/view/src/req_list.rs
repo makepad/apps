@@ -43,6 +43,7 @@ script_mod! {
             header := Line{width: Fill height: Fill text: #(EMPTY) draw_text +: {text_style: theme.font_bold{font_size: 9}}}
             Tip{text: "Add a requirement" open_add := Press{text: "Add" a11y_name: "Add a requirement"}}
         }
+        req_brief_shown := Label{width: Fill height: Fit visible: false}
         form := View{
             width: Fill height: Fit flow: Down spacing: 3 visible: false
             Tip{text: "Choose what Fab measures" template := Pick{a11y: {label: "Measure template"}}}
@@ -134,7 +135,7 @@ pub struct AddRefused {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Template {
-    Board(&'static str), Checks(&'static str), Case, Bench, Expect, Print(&'static str),
+    Board(&'static str), Checks(&'static str), Case, Bench, Expect, Print(&'static str), Wish,
 }
 
 const TEMPLATES: &[(&str, Template)] = &[
@@ -144,6 +145,7 @@ const TEMPLATES: &[(&str, Template)] = &[
     ("Check warnings", Template::Checks("warnings")), ("Case fits", Template::Case),
     ("Bench passes", Template::Bench), ("Bench expectation", Template::Expect),
     ("Print time", Template::Print("time")), ("Filament mass", Template::Print("filament")),
+    ("Wish (not measured)", Template::Wish),
 ];
 
 impl Template {
@@ -153,6 +155,10 @@ impl Template {
         use makepad_widgets_core::makepad_script::syntax::write::quote;
         let board = || unit.map(quote).ok_or("Choose a board unit for this measure.");
         let measure = match self {
+            Self::Wish => {
+                if name.trim().is_empty() { return Err("Enter the wish in your words.".into()); }
+                return Ok(ReqAction::run("elec.req.wish", vec![("words".into(), name.trim().into())]));
+            }
             Self::Board(field) => format!("board({}).{field}", board()?),
             Self::Case => format!("case({}).fits", board()?),
             Self::Checks(field) => {
@@ -184,6 +190,7 @@ impl Template {
 #[derive(Clone, Default, PartialEq)]
 struct RowControls {
     name: String,
+    wish: bool,
     waived: bool,
     /// A met row has nothing to waive: it offers no Waive.
     passing: bool,
@@ -200,12 +207,12 @@ impl RowControls {
             _ => None,
         };
         Self {
-            name: row.name.clone(), waived: matches!(row.status, Status::Waived { .. }), passing: row.status == Status::Pass,
+            name: row.name.clone(), wish: false, waived: matches!(row.status, Status::Waived { .. }), passing: row.status == Status::Pass,
             proposed: row.proposed.clone(), measure,
         }
     }
 
-    fn offers_waive(&self) -> bool { !self.waived && !self.passing && self.proposed.is_none() }
+    fn offers_waive(&self) -> bool { !self.wish && !self.waived && !self.passing && self.proposed.is_none() }
 
     fn accept(&self) -> Option<ReqAction> {
         self.proposed.as_deref().map(|reason| self.waiver(reason))
@@ -229,13 +236,25 @@ impl RowControls {
 fn header(report: &Report) -> String {
     let (met, total) = report.met_count();
     let mut text = format!("{met} of {total} met");
-    for (n, status) in [(report.fail, "failing"), (report.unknown, "unknown"), (report.waived, "waived"), (report.proposed, "proposed")] {
+    for (n, status) in [(report.fail, "failing"), (report.unknown, "unknown"), (report.waived, "waived"), (report.proposed, "proposed"),
+        (report.wishes.len(), "not measured")] {
         if n > 0 {
             use std::fmt::Write;
             write!(text, ", {n} {status}").unwrap();
         }
     }
     text
+}
+
+fn brief_label(report: &Report) -> Option<String> {
+    report.brief.as_ref().map(|b| format!("Brief: {}", b.words))
+}
+
+fn wish_row(w: &fab_elec_req::WishRow, at: Option<&(Arc<str>, usize)>) -> (RowText, RowControls) {
+    let text = RowText { title: w.words.clone(), value: "Not measured".into(),
+        detail: at.map_or_else(String::new, |(doc, line)| format!("{doc}:{line}")),
+        accessible: format!("{}: Not measured", w.words), dot: Ink::Dim, value_ink: Ink::Dim };
+    (text, RowControls { name: w.words.clone(), wish: true, ..Default::default() })
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -314,6 +333,10 @@ fn focus(row: &Row, double: bool, violations: &[Violation], design: &Design) -> 
     Some(Focus { kind, sel, origin: FocusOrigin::Checks })
 }
 
+fn wish_focus(wish: &fab_elec_req::WishRow) -> Focus {
+    Focus { kind: FocusKind::SourceRange, sel: Sel::Source { doc: wish.doc, start: wish.span.start, end: wish.span.end }, origin: FocusOrigin::Checks }
+}
+
 #[derive(Script, ScriptHook, Widget)]
 struct ReqItem {
     #[deref] view: View,
@@ -353,6 +376,10 @@ impl Widget for ReqItem {
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        if self.controls.wish {
+            self.view.handle_event(cx, event, scope);
+            return;
+        }
         let menu = self.view.popover(cx, ids!(menu));
         let actions = cx.capture_actions(|cx| self.view.handle_event(cx, event, scope));
         let was_over = self.over;
@@ -419,12 +446,18 @@ pub struct ReqList {
     #[rust] shown: Option<Arc<ReqShown>>,
     #[rust] rows: Vec<(RowText, RowControls)>,
     #[rust] adding: bool,
-    #[rust] pending: Option<String>,
+    #[rust] pending: Option<PendingAdd>,
     #[rust] units: Vec<String>,
     #[rust] design: std::sync::Weak<Design>,
     #[rust] refresh_header: bool,
     /// The row whose detail tip is up, and whether it also highlights evidence in another view.
     #[rust] hovered: Option<(LiveId, bool)>,
+}
+
+struct PendingAdd {
+    words: String,
+    wish: bool,
+    previous: usize,
 }
 
 impl ScriptHook for ReqList {
@@ -492,6 +525,8 @@ impl ReqList {
         self.view.widget(cx, ids!(bench)).set_visible(cx, matches!(template, Some(Template::Bench | Template::Expect)));
         self.view.widget(cx, ids!(expect)).set_visible(cx, template == Some(Template::Expect));
         self.view.widget(cx, ids!(bound)).set_visible(cx, template.is_some_and(Template::has_bound));
+        self.view.text_input(cx, ids!(req_name)).set_empty_text(cx,
+            if template == Some(Template::Wish) { "The wish, in your words" } else { "Requirement name" }.into());
         let hint = match template {
             Some(Template::Board("size")) => "Maximum [width height], with length units",
             Some(Template::Print("time")) => "Maximum print time, with time unit",
@@ -512,7 +547,9 @@ impl ReqList {
         if self.pending.is_some() { return; }
         let Some(template) = self.template(cx) else { return self.set_refusal(cx, "Choose a measure."); };
         let name = self.view.text_input(cx, ids!(req_name)).text();
-        if self.rows.iter().any(|(_, r)| r.name == name.trim()) {
+        let wish = template == Template::Wish;
+        let previous = self.rows.iter().filter(|(_, r)| r.wish == wish && r.name == name.trim()).count();
+        if !wish && previous != 0 {
             return self.set_refusal(cx, "A requirement with this name already exists.");
         }
         let board = matches!(template, Template::Board(_) | Template::Case);
@@ -526,7 +563,7 @@ impl ReqList {
         let bound = self.view.text_input(cx, ids!(bound)).text();
         match template.add(&name, unit.map(String::as_str), family, &bench, &expect, &bound) {
             Ok(command) => {
-                self.pending = Some(name.trim().to_owned());
+                self.pending = Some(PendingAdd { words: name.trim().to_owned(), wish, previous });
                 self.set_refusal(cx, "");
                 cx.widget_action(self.widget_uid(), command);
             }
@@ -564,9 +601,9 @@ impl ReqList {
                     let controls = RowControls::new(row, |name| live.is_some_and(|live|
                         crate::snapshot::run_bench(&live.snap.benches, Some(name)).is_some_and(|b| b.out.name == name)));
                     (RowText::new(row, shown.at.get(i)), controls)
-                }).collect()
+                }).chain(shown.report.wishes.iter().enumerate().map(|(i, w)| wish_row(w, shown.wish_at.get(i)))).collect()
             });
-            if self.pending.as_ref().is_some_and(|name| self.rows.iter().any(|(_, row)| row.name == *name)) {
+            if self.pending.as_ref().is_some_and(|p| self.rows.iter().filter(|(_, r)| r.wish == p.wish && r.name == p.words).count() > p.previous) {
                 self.set_form(cx, false);
             }
             self.clear_hover(cx);
@@ -576,6 +613,13 @@ impl ReqList {
         self.refresh_header = false;
         let heading = self.shown.as_ref().map_or_else(|| EMPTY.to_owned(), |shown| header(&shown.report));
         self.view.label(cx, ids!(header)).set_text(cx, &heading);
+        let brief = self.view.label(cx, ids!(req_brief_shown));
+        let words = self.shown.as_ref().and_then(|shown| brief_label(&shown.report));
+        brief.set_visible(cx, words.is_some());
+        if let Some(words) = words {
+            brief.set_text(cx, &words);
+            brief.set_text_color(cx, self.color_text_dim);
+        }
         let mistakes = self.view.label(cx, ids!(mistakes));
         let notes = self.shown.as_ref().map_or(&[][..], |shown| shown.mistakes.as_slice());
         let count = notes.len();
@@ -597,7 +641,7 @@ impl Widget for ReqList {
         let actions = cx.capture_actions(|cx| self.view.handle_event(cx, event, scope));
         if let Event::Actions(sent) = event {
             for refusal in sent.iter().filter_map(|a| a.downcast_ref::<AddRefused>()) {
-                if self.pending.as_ref() == Some(&refusal.name) {
+                if self.pending.as_ref().is_some_and(|p| p.words == refusal.name) {
                     self.pending = None;
                     self.set_refusal(cx, &refusal.why);
                 }
@@ -629,16 +673,19 @@ impl Widget for ReqList {
             if matches!(input, Input::FingerHoverOut(_)) && self.hovered.is_some_and(|(old, _)| old == id) {
                 self.clear_hover(cx);
             }
-            let Some(row) = self.shown.as_ref().and_then(|s| s.report.rows.get(id.0 as usize)) else { continue };
+            let Some(shown) = &self.shown else { continue };
+            let i = id.0 as usize;
+            let Some((text, _)) = self.rows.get(i) else { continue };
+            let row = shown.report.rows.get(i);
             let Some(live) = cx.get_global_ref::<ElecLive>() else { continue };
             let violations = &live.snap.violations.value;
             let design = &live.snap.design;
             match input {
                 Input::FingerHoverIn(e) => {
-                    let sel = if row.focus == Evidence::Findings { evidence(row, violations, design) } else { None };
+                    let sel = row.filter(|r| r.focus == Evidence::Findings).and_then(|r| evidence(r, violations, design));
+                    let tip = TipRequest { wrap_width: 360.0, ..TipRequest::plain(text.detail.clone(), e.rect) };
                     self.clear_hover(cx);
                     self.hovered = Some((id, sel.is_some()));
-                    let tip = TipRequest { wrap_width: 360.0, ..TipRequest::plain(self.rows[id.0 as usize].0.detail.clone(), e.rect) };
                     cx.widget_action(self.widget_uid(), TipAction::HoverInWith(tip));
                     if sel.is_some() {
                         cx.widget_action(self.widget_uid(), ViewAction::Hover(sel));
@@ -646,7 +693,12 @@ impl Widget for ReqList {
                 }
                 Input::FingerDown(e) => {
                     if !e.is_primary_hit() { continue; }
-                    if let Some(focus) = focus(row, e.tap_count == 2, violations, design) {
+                    let target = match row {
+                        Some(r) => focus(r, e.tap_count == 2, violations, design),
+                        None if e.tap_count == 2 => shown.report.wishes.get(i - shown.report.rows.len()).map(wish_focus),
+                        None => None,
+                    };
+                    if let Some(focus) = target {
                         cx.widget_action(self.widget_uid(), ViewAction::Focus(focus));
                     }
                 }
@@ -676,7 +728,11 @@ impl Widget for ReqList {
                 let Some(item) = list.item(cx, LiveId(i as u64), id!(Row)) else { continue };
                 if let Some(mut row) = item.borrow_mut::<ReqItem>() {
                     if row.controls != *controls {
-                        if row.controls.name != controls.name { row.view.popover(cx, ids!(menu)).close(cx); }
+                        if row.controls.name != controls.name || row.controls.wish != controls.wish {
+                            row.view.popover(cx, ids!(menu)).close(cx);
+                            row.view.widget(cx, ids!(more)).set_visible(cx, false);
+                            row.over = false;
+                        }
                         row.controls = controls.clone();
                         row.edit_reason(cx, false);
                     }
@@ -722,7 +778,9 @@ require("two layers", board("ledctl").layers, {max: 2})
 require("under 40 g", print.filament, {max: 40g})
 require("starts up", bench("bringup"))
 waive("two layers", "prototype stackup")
-propose_waiver("DRC clean", "prototype run")"#;
+propose_waiver("DRC clean", "prototype run")
+wish("warm light")
+brief("Light the workbench")"#;
         let doc = DocId(3);
         let (req, mistakes) = read(doc, text);
         assert!(mistakes.is_empty(), "the example requirements must parse: {mistakes:?}");
@@ -744,9 +802,18 @@ propose_waiver("DRC clean", "prototype run")"#;
         let shown = ReqShown {
             report: judge(&[req], &facts),
             at: (1..=6).map(|line| (Arc::from("ledctl.req.splash"), line)).collect(),
+            wish_at: vec![(Arc::from("ledctl.req.splash"), 9)],
+            brief_at: Some((Arc::from("ledctl.req.splash"), 10)),
             mistakes: Vec::new(),
         };
-        assert_eq!(header(&shown.report), "2 of 6 met, 1 failing, 3 unknown, 1 waived, 1 proposed", "the header counts the proposal separately and the proposed failure still fails");
+        assert_eq!(header(&shown.report), "2 of 6 met, 1 failing, 3 unknown, 1 waived, 1 proposed, 1 not measured", "the header counts wishes outside met and the proposed failure still fails");
+        assert_eq!(brief_label(&shown.report).as_deref(), Some("Brief: Light the workbench"), "the label below the heading shows the brief");
+        let wish = &shown.report.wishes[0];
+        let (words, controls) = wish_row(wish, shown.wish_at.first());
+        assert!(words.title == "warm light" && words.value == "Not measured" && words.value_ink == Ink::Dim && words.detail == "ledctl.req.splash:9",
+            "the wish row shows the person's words, its unmeasured status and its source");
+        assert!(controls.wish && !controls.offers_waive() && controls.measure.is_none(), "a wish has no waiver or measurement controls");
+        assert_eq!(wish_focus(wish).sel, Sel::Source { doc, start: wish.span.start, end: wish.span.end }, "double clicking a wish focuses its own source range");
         assert_eq!(header(&Report::default()), "0 of 0 met", "the header omits zero status counts");
         let expected = [
             ("fits the case", "50 x 30 mm, max 60 x 40 mm", "board outline · ledctl.req.splash:1", Ink::Ok, Ink::Ok),
@@ -775,7 +842,10 @@ propose_waiver("DRC clean", "prototype run")"#;
             r#"case("ledctl").fits"#, r#"bench("bringup")"#, r#"bench("bringup").expect("power")"#,
             "print.time", "print.filament",
         ];
-        assert_eq!(TEMPLATES.len(), expressions.len(), "Add offers one template for every catalog measure form");
+        assert_eq!(TEMPLATES.len(), expressions.len() + 1, "Add offers every measure form and one unmeasured template");
+        assert_eq!(TEMPLATES.last(), Some(&("Wish (not measured)", Template::Wish)), "Wish is last in the Add form");
+        assert_eq!(Template::Wish.add(" warm light ", None, None, "", "", ""), Ok(catalog("elec.req.wish", &[("words", "warm light")])),
+            "the wish template submits only the words, without a measure or invented bound");
         for (&(label, template), expr) in TEMPLATES.iter().zip(expressions) {
             let limit = match template {
                 Template::Board("size") => "[50mm 30mm]", Template::Print("time") => "3h",

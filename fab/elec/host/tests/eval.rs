@@ -355,7 +355,8 @@ fn held_proposal_declined_replaced_or_stale_applies_nothing() {
 fn held_board_proposal_judges_the_whole_brief_and_binds_its_verdict() {
     use fab_elec_host::req_actions::{design_facts, report};
     use fab_elec_req::Status;
-    let brief = r#"require("fits the opening", board("probe").size, {max: [10mm 10mm]})
+    let brief = r#"brief("Build a probe that fits the opening")
+require("fits the opening", board("probe").size, {max: [10mm 10mm]})
 require("probe routing", board("probe").unrouted, {max: 100})
 require("shared routing", board("shared").unrouted, {max: 100})
 require("shared checks", checks(@drc, {unit: "shared"}).errors, {max: 100})
@@ -428,6 +429,19 @@ require("print mass", print.filament, {max: 40g})
     assert!(matches!(obsolete.outcomes.as_slice(), [(_, Outcome::Refused(r))] if r.text.contains("requirement results changed")),
         "Accept on the old revision explains the changed requirements");
     assert_eq!(engine.docs().unwrap().text(board).unwrap().as_ref(), layout("probe", 8), "the obsolete Accept leaves the committed board untouched");
+
+    let removal = |name: &str| Cmd::Propose { slot: "cleanup".into(), label: "Remove document".into(),
+        set: vec![DocSet::Remove { name: name.into(), base_rev: revision(&engine, engine.docs().unwrap().sources().find(name).unwrap()) }],
+        by: fab_elec_host::ProposalAuthor::Peer { label: "Partner".into() }, ticket: Ticket(2) };
+    let ordinary = removal("waivers.req.splash");
+    mail.push(removal("targets.req.splash"));
+    let refused = step(&mut engine, &mail);
+    assert!(matches!(refused.outcomes.as_slice(), [(_, Outcome::Refused(r))] if r.text.contains("targets.req.splash:1: the brief is the person's own words")),
+        "removing the brief's whole document is refused at the original brief before a peer proposal is held");
+    mail.push(ordinary);
+    let held = step(&mut engine, &mail);
+    assert!(matches!(held.outcomes.as_slice(), [(_, Outcome::Proposed { .. })]),
+        "a peer can still propose removing a requirements document without a brief");
 }
 
 #[test]

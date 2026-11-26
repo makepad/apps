@@ -27,7 +27,7 @@
 //! offered, and a host without a strip (the bench) keeps the keys.
 //! - `strip`: the card holding them all; a pointer press, hover or scroll over it is the strip's,
 //!   never the canvas's.
-//! - `t_select`, `t_route`, `t_via`, `t_zone`, `t_outline`, `t_keepout`, `t_cutout`, `t_measure`: the modes.
+//! - `t_select`, `t_route`, `t_tune`, `t_via`, `t_zone`, `t_outline`, `t_keepout`, `t_cutout`, `t_measure`: the modes.
 //! - `a_route_all`, `a_route_selected`, `a_clear_routes`, `a_method`: routing; `a_shove`, an
 //!   independent toggle (a radio button that turns off on a second click).
 //! - `a_rotate`, `a_flip`, `a_arrange`: the selection.
@@ -58,6 +58,8 @@ pub enum BoardTool {
     Select,
     /// Copper from a pad or a track's end.
     Route,
+    /// Refold a span of track toward its length match (T).
+    Tune,
     /// A via where the click lands, on the net of the copper there.
     Via,
     /// A copper zone's rectangle, dragged on the active copper layer.
@@ -78,9 +80,10 @@ impl BoardTool {
 /// The Board pane's armed tool.
 pub type Armed = crate::canvas::tools::Armed<BoardTool>;
 
-const MODES: [(&[LiveId], BoardTool); 8] = [
+const MODES: [(&[LiveId], BoardTool); 9] = [
     (ids!(t_select), BoardTool::Select),
     (ids!(t_route), BoardTool::Route),
+    (ids!(t_tune), BoardTool::Tune),
     (ids!(t_via), BoardTool::Via),
     (ids!(t_zone), BoardTool::Zone),
     (ids!(t_outline), BoardTool::Outline),

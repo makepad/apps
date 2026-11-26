@@ -40,8 +40,8 @@ pub enum GestureKind {
     /// Bring a part from the tray: the candidate's footprint and pad nets, placed at the cursor
     /// with its own `rot` and `side`. The answer is its nearest legal place (the ghost).
     Place(Arc<Placed>),
-    /// Adjust a tuning object (its corridor or amplitude).
-    Tune(ItemId),
+    /// Refold these track vertices. Branching is measured on the circuit held at press.
+    Tune { track: ItemId, from: usize, to: usize, circuit: Arc<fab_elec_circuit::Circuit> },
     /// Fan out the pads of a placed part.
     Fanout(ItemId),
 }

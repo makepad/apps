@@ -28,6 +28,7 @@ mod push;
 mod ride;
 mod shove;
 mod stretch;
+mod tune;
 pub mod via;
 
 use self::obstacles::{HullCache, WorldObstacles};
@@ -244,7 +245,7 @@ pub fn answer_counted(
     state.hulls.clear_added();
     let dragged = matches!(gesture.kind, GestureKind::DragSeg { .. } | GestureKind::DragCorner { .. });
     let stretched = matches!(gesture.kind, GestureKind::DragParts | GestureKind::DragVia(_));
-    if !matches!(gesture.kind, GestureKind::Route) && !dragged && !stretched {
+    if !matches!(gesture.kind, GestureKind::Route | GestureKind::Tune { .. }) && !dragged && !stretched {
         return (Answer::Refused(SampleCause::Unsupported, "only drawing copper and dragging tracks, parts and vias are answered yet"), 0);
     }
     // Drags push in either mode (`drag`, `stretch`); a route pushes in Shove (`push`).
@@ -256,6 +257,11 @@ pub fn answer_counted(
         || gesture.start != Anchor::Free && board.anchor_pos(gesture.start) != Some(gesture.start_at)
     {
         return (Answer::Refused(SampleCause::Invalid, "what you grabbed has moved"), 0);
+    }
+    if let GestureKind::Tune { track, from, to, circuit } = &gesture.kind {
+        let result = tune::answer(base, world, sample, id, *track, *from, *to, circuit, started);
+        state.newest = Some((board.generation, sample.seq));
+        return (Answer::Proposal(result), 0);
     }
     let mut queries = 0;
     if dragged || stretched {

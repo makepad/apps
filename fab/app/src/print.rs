@@ -1666,6 +1666,7 @@ impl Printing {
     }
 
     fn replace_link(&mut self, state: &mut PrintState, choice: &PrinterChoice, link: Option<fab_printer_link::PrinterLink>, virtual_mode: bool) {
+        state.camera.update_source(choice, false, None);
         if self.printer.is_some() || link.is_some() {
             self.epoch += 1;
             state.print_options.plate_clear = false;
@@ -2170,6 +2171,7 @@ impl Printing {
         if let Some(line) = fab::print::follow::layer_line(state, &snapshot, Cx::time_now()) {
             log!("fab printer: {line}");
         }
+        state.camera.update_source(&state.links.picked, !self.held_virtual, Some(&snapshot));
         state.printer = Some(snapshot);
         self.tell_printer_heads(state);
         fab::print::follow::printer_changed(state, Cx::time_now());

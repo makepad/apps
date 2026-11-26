@@ -49,6 +49,8 @@ use makepad_score_live::{source, LiveConfig, LiveScore, Status};
 use makepad_score_live::model::{LoadActivity, LoadProgress, LoadResult, RevisionLoad, RevisionLoads};
 use makepad_widgets::*;
 use makepad_widgets::value_input::ValueInputWidgetRefExt;
+use std::task::Poll;
+use std::time::Duration;
 use tabs::{PaneTabs, TabsAction};
 
 script_mod! {
@@ -1166,17 +1168,23 @@ impl Desk {
         }
     }
 
+    fn revision_steps(request: RevisionLoad, slice: Duration) -> impl FnMut() -> Poll<LoadResult> {
+        let revision = request.revision;
+        let mut step = request.steps(slice);
+        move || {
+            let result = step();
+            if matches!(result, Poll::Ready(LoadResult::Cancelled)) {
+                log!("score: load of revision {} cancelled", revision);
+            }
+            result
+        }
+    }
+
     fn start_load(&mut self) {
         let Some(pool) = &self.load_pool else { return };
         self.loads.start(|request| {
             let worker = request.clone();
-            match pool.submit_frame_job(Class::Visible, move || {
-                let result = worker.run();
-                if matches!(result, LoadResult::Cancelled) {
-                    log!("score: load of revision {} cancelled", worker.revision);
-                }
-                result
-            }) {
+            match pool.submit_stepped_frame_job(Class::Visible, move || Self::revision_steps(worker, makepad_score_live::EVAL_SLICE)) {
                 Ok(job) => { self.loading = Some(request); Some(job) }
                 Err(error) => { log!("score load: {error}"); None }
             }

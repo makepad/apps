@@ -296,6 +296,19 @@ fn extrusions_may_not_plough_through_the_layer() {
     // Ironing goes over the surface it irons.
     let iron = format!("; FEATURE: Ironing\nG1 X150 Y160 E{}\n", e(3.0));
     check(&file(&[], &start, &layer_then("X210 Y160", &iron))).unwrap();
+
+    // A thin wall turns gently alongside two steps in an earlier wall.
+    let bends = format!(
+        "G1 X170 Y156 E{four} F1200\nG1 X170 Y158 E{two}\nG1 X174 Y158 E{four}\nG1 X174 Y156 E{two}\n\
+         G1 X178 Y156 E{four}\nG1 X178 Y158 E{two}\nG1 X182 Y158 E{four}\nG1 X182 Y156 E{two}\n\
+         G1 X186 Y156 E{four}\nG1 X166 Y158.1 F30000\n; FEATURE: Inner wall\n\
+         G1 X178 Y158.15 E{twelve} F1200\nG1 X190 Y158.1 E{twelve}\n",
+        four = e(4.0), two = e(2.0), twelve = e(12.0_f64.hypot(0.05)),
+    );
+    check(&file(&[], &start, &layer_then("X166 Y156", &bends))).unwrap();
+    // Solid infill crosses three interior wall joints on the diagonal y = x - 20.
+    let diagonal = format!("; FEATURE: Internal solid infill\nG1 X194 Y174 E{} F1200\n", e(10.0_f64.hypot(10.0)));
+    refused(&file(&[], &start, &layer_then("X204 Y184", &diagonal)), "crossing");
 }
 
 fn zip(members: &[(&str, &[u8])]) -> Vec<u8> {

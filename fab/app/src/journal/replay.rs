@@ -20,7 +20,11 @@ fn file_name(row: &Value) -> io::Result<&str> {
     Ok(name)
 }
 fn blob(dir: &Path, hash: &str) -> io::Result<Vec<u8>> {
-    let bytes = fs::read(dir.join("blobs").join(hash))?;
+    let blobs = dir.join("blobs");
+    if !fs::symlink_metadata(&blobs)?.is_dir() { return Err(invalid()) }
+    let mut file = open_regular(&blobs.join(hash))?.ok_or(io::ErrorKind::NotFound)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
     if sha256_hex(&bytes) != hash { return Err(invalid()) }
     Ok(bytes)
 }
@@ -220,7 +224,7 @@ impl Archive {
     fn read(dir: &Path, upto: Option<u64>) -> io::Result<Self> {
         let mut positions = Positions::default();
         let mut rows = BTreeMap::new();
-        let file = File::open(dir.join(LOG))?;
+        let file = open_regular(&dir.join(LOG))?.ok_or(io::ErrorKind::NotFound)?;
         let durable = live::durable_end(dir, &file)?;
         let tail = scan(file.take(durable), reader::parse, |offset, row| {
             let Some((order, kind, row)) = row.and_then(|r| Some((r.get("order")?.as_u64()?,

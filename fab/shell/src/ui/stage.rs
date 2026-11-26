@@ -739,25 +739,7 @@ script_mod! {
                 flow: Right
                 padding: Inset{right: 12 bottom: 96}
                 Filler{}
-                pip := Float{
-                    width: 320
-                    height: 206
-                    flow: Overlay
-                    padding: 3
-                    cam_box := View{ width: Fill height: Fill camera := mod.widgets.FabPrinterCamera{} }
-                    pip_head := View{
-                        width: Fill height: Fit flow: Right padding: 4
-                        Filler{}
-                        show_bg: true
-                        draw_bg +: { color: #x00000000 }
-                        FabTip{ text: "Dock the camera as a panel"
-                            pip_dock := mod.widgets.FabIconButton{ a11y: {label: "Dock camera"} draw_bg +: { color: #x000000a0 } draw_icon +: { svg: crate_resource("self://resources/icons/maximize.svg") color: #xffffffd0 } }
-                        }
-                        FabTip{ text: "Hide the camera"
-                            pip_close := mod.widgets.FabIconButton{ a11y: {label: "Hide camera"} draw_bg +: { color: #x000000a0 } draw_icon +: { svg: crate_resource("self://resources/icons/close.svg") color: #xffffffd0 } }
-                        }
-                    }
-                }
+                pip := mod.widgets.FabCameraPip{}
             }
         }
         // Beside the primary tool rail, still in the pane's top-left corner.

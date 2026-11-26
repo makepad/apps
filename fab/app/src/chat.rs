@@ -311,8 +311,8 @@ mod tests {
 /// The panel and both tools project the same reader pages and linked details on the worker.
 pub(crate) mod journal {
     use super::{Answer, Calls, MAX_RESULT_BYTES};
-    use crate::journal::{reader::{Actor, Answer as Read, Browse, Filter, Key, Kind, Partner, Position, Reader}, Health, Plate};
-    use fab::ui::journal_panel::{JournalAction, JournalPage, JournalRow, RecordKey};
+    use crate::journal::{reader::{Actor, Answer as Read, Browse, DiffVersion, Filter, Key, Kind, Partner, Position, Reader}, Health, Plate};
+    use fab::ui::journal_panel::{JournalAction, JournalDiff, JournalDiffUpdate, JournalPage, JournalRow, RecordKey};
     use makepad_ai_services::wire::{Risk, ServiceManifest, ToolDef};
     use makepad_strict_json::{obj, s, Value};
     use makepad_widgets::{makepad_platform::thread::ThreadSpawner, Cx, ToUIReceiver};
@@ -332,6 +332,9 @@ pub(crate) mod journal {
         .with_tool(ToolDef::new("journal_read",
             "One record of this plate's journal and its linked call or result, including the arguments, the reply and which documents changed. For large records, pass the cursor back and concatenate the JSON text parts.",
             format!(r#"{{"type":"object","properties":{{"record":{key},"cursor":{{"type":"object","description":"Continuation returned with a JSON text part."}}}},"required":["record"],"additionalProperties":false}}"#), Risk::Read))
+        .with_tool(ToolDef::new("journal_copy",
+            "The records from `from` to `to` as a replayable script: one catalog call per line, source patches for direct edits, and comment lines for what can't be replayed. For long scripts, pass the cursor back and concatenate the parts.",
+            format!(r#"{{"type":"object","properties":{{"from":{key},"to":{key},"actor":{{"type":"string","enum":["all","person","ai","agent"]}},"kind":{{"type":"string","enum":["all","call","done","effect","history","reload","checkpoint","lost","diagnostic","other"]}},"cursor":{{"type":"object"}}}},"required":["from","to"],"additionalProperties":false}}"#), Risk::Read))
     }
 
     fn key(k: &Key) -> RecordKey {
@@ -401,6 +404,7 @@ pub(crate) mod journal {
     enum Tool {
         List(Filter, Option<Key>, usize),
         Read(Key, Option<Cursor>),
+        Copy { from: Key, to: Key, filter: Filter, scope: Value, cursor: Option<(usize, u64)> },
     }
     struct Cursor { offset: usize, joined: bool, end: u64 }
 
@@ -424,6 +428,21 @@ pub(crate) mod journal {
         fn parse(tool: &str, args: &Value, folder: &str) -> Result<Self, &'static str> {
             let Value::Obj(fields) = args else { return Err("Expected an argument object.") };
             let list = tool == "journal_list";
+            if tool == "journal_copy" {
+                if fields.iter().any(|(k, _)| !matches!(k.as_str(), "actor" | "kind" | "from" | "to" | "cursor")) { return Err("Unknown journal argument.") }
+                let from = parse_key(args.get("from").ok_or("Expected a from key.")?, folder)?;
+                let to = parse_key(args.get("to").ok_or("Expected a to key.")?, folder)?;
+                let filter = Filter { actor: choice(args.get("actor"), ACTORS)?, kind: choice(args.get("kind"), KINDS)? };
+                let scope = obj(vec![("from", key_json(&key(&from))), ("to", key_json(&key(&to))),
+                    ("actor", s(filter.actor.map_or("all", |a| name(ACTORS, &a)))), ("kind", s(filter.kind.map_or("all", |k| name(KINDS, &k))))]);
+                let cursor = args.get("cursor").map(|c| {
+                    if c.get("range") != Some(&scope) { return Err("Cursor belongs to another selection.") }
+                    let offset = c.get("offset").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).ok_or("Invalid cursor offset.")?;
+                    let end = c.get("end").and_then(Value::as_u64).ok_or("Invalid cursor.")?;
+                    Ok((offset, end))
+                }).transpose()?;
+                return Ok(Self::Copy { from, to, filter, scope, cursor })
+            }
             if fields.iter().any(|(k, _)| if list { !matches!(k.as_str(), "actor"|"kind"|"count"|"before") } else { !matches!(k.as_str(), "record"|"cursor") }) {
                 return Err("Unknown journal argument.")
             }
@@ -449,6 +468,16 @@ pub(crate) mod journal {
         fn run(self, browse: &mut Browse<'_>) -> Result<String, &'static str> {
             match self {
                 Self::List(filter, before, count) => list(browse, filter, before, count),
+                Self::Copy { from, to, filter, scope, cursor } => {
+                    let end = cursor.map_or_else(|| browse.complete_end(), |(_, end)| end);
+                    let text = browse.script(&from, &to, filter, end).map_err(|_| "Cannot copy this journal selection.")?;
+                    if cursor.is_none() {
+                        let whole = obj(vec![("script", s(&text))]).to_json();
+                        if whole.len() <= MAX_RESULT_BYTES { return Ok(whole) }
+                    }
+                    parts(&text, cursor.map_or(0, |(offset, _)| offset), |offset| obj(vec![
+                        ("range", scope.clone()), ("offset", Value::Int(offset as i64)), ("end", Value::Int(end as i64))]))
+                }
                 Self::Read(k, cursor) => {
                     let Read::Detail { record, partner } = browse.detail(k.clone()).map_err(|_| "Journal read failed.")? else { return Err("Record not found.") };
                     let current = browse.complete_end();
@@ -507,11 +536,14 @@ pub(crate) mod journal {
         if let Some(names) = documents { fields.push(("documents", Value::Arr(names.into_iter().map(s).collect()))); }
         let text = obj(fields).to_json();
         if cursor.is_none() && text.len() <= MAX_RESULT_BYTES { return Ok(text) }
-        let from = cursor.map_or(0, |c| c.offset);
+        parts(&text, cursor.map_or(0, |c| c.offset), |offset| obj(vec![("record", key_json(&key(k))),
+            ("offset", Value::Int(offset as i64)), ("joined", Value::Bool(joined)), ("end", Value::Int(journal_end as i64))]))
+    }
+
+    fn parts(text: &str, from: usize, continuation: impl Fn(usize) -> Value) -> Result<String, &'static str> {
         if from >= text.len() || !text.is_char_boundary(from) { return Err("Invalid cursor offset.") }
         let chunk = |end| {
-            let cursor = if end == text.len() { Value::Null } else { obj(vec![("record", key_json(&key(k))),
-                ("offset", Value::Int(end as i64)), ("joined", Value::Bool(joined)), ("end", Value::Int(journal_end as i64))]) };
+            let cursor = if end == text.len() { Value::Null } else { continuation(end) };
             obj(vec![("part", s(&text[from..end])), ("cursor", cursor)]).to_json()
         };
         let mut end = from.saturating_add(MAX_RESULT_BYTES).min(text.len());
@@ -555,7 +587,8 @@ pub(crate) mod journal {
     }
 
     enum Delivery {
-        Page { revision: u64, rows: Arc<[JournalRow]>, more: bool, detail: String },
+        Page { revision: u64, rows: Arc<[JournalRow]>, more: bool, detail: String, count: usize, end: u64, diff_version: Option<Arc<DiffVersion>>, diffs: Option<Vec<JournalDiffUpdate>> },
+        Clipboard(io::Result<String>),
         Tool(u64, Result<String, &'static str>),
         Failed(u64, io::ErrorKind),
     }
@@ -584,6 +617,10 @@ pub(crate) mod journal {
         shown: bool,
         dirty: bool,
         in_flight: bool,
+        selection_end: u64,
+        diff_version: Option<Arc<DiffVersion>>,
+        clipboard: Option<String>,
+        located: bool,
     }
 
     impl Browser {
@@ -593,7 +630,10 @@ pub(crate) mod journal {
 
         fn select_location(&mut self, cx: &mut Cx, location: Option<(&std::path::Path, &str)>, calls: &mut Calls, page: &mut JournalPage) {
             let old = self.location.as_ref().map(|l| (l.root.as_path(), l.folder.as_str()));
-            if location == old && (location.is_some() || !page.message.is_empty()) { return }
+            if self.located && location == old { return }
+            self.located = true;
+            self.clipboard = None;
+            self.diff_version = None;
             if old.map(|p| p.0) != location.map(|p| p.0) { self.reader = None; }
             self.location = location.map(|(root, folder)| Location { root: root.into(), folder: folder.into(), spawner: cx.thread_spawner() });
             for id in self.pending.drain() { finish(calls, id, Err("The plate changed.")); }
@@ -602,7 +642,7 @@ pub(crate) mod journal {
             self.in_flight = false;
             self.dirty = true;
             self.revision += 1;
-            *page = JournalPage { revision: page.revision + 1, navigation: page.navigation + 1, message: "No journal records.".into(), ..Default::default() };
+            page.reset();
             if self.active { self.follow_location(); }
             if self.active && self.location.is_some() && self.reader.is_none() {
                 page.message = "The journal reader could not start.".into();
@@ -648,23 +688,51 @@ pub(crate) mod journal {
         }
 
         pub fn action(&mut self, action: &JournalAction, page: &mut JournalPage) {
+            let previous = (page.selected.clone(), page.through.clone());
             match action {
+                JournalAction::Copy => {
+                    if let (Some(reader), Some(from)) = (&mut self.reader, &page.selected) {
+                        let to = reader_key(page.through.as_ref().unwrap_or(from));
+                        let from = reader_key(from);
+                        let filter = page_filter(page);
+                        let end = self.selection_end;
+                        let tx = self.deliveries.sender();
+                        if page.count > 0 && reader.query(move |browse| {
+                            let text = browse.and_then(|b| b.script(&from, &to, filter, end));
+                            let _ = tx.send(Delivery::Clipboard(text));
+                        }).is_err() { page.message = "The selected records could not be copied.".into(); page.revision += 1; }
+                    }
+                    return
+                }
                 JournalAction::Filter { actor, kind } => {
                     (page.actor, page.kind) = (*actor, *kind);
                     self.pages.clear();
                     page.selected = None;
+                    page.through = None;
                 }
                 JournalAction::Older if page.older => {
                     let Some(last) = page.rows.last() else { return };
                     self.pages.push(reader_key(&last.key));
-                    page.selected = None;
                 }
-                JournalAction::Newer if !self.pages.is_empty() => { self.pages.pop(); page.selected = None; }
-                JournalAction::Select(k) if page.rows.iter().any(|r| &r.key == k) => { page.selected = Some(k.clone()); }
+                JournalAction::Newer if !self.pages.is_empty() => { self.pages.pop(); }
+                JournalAction::Select(k) if page.rows.iter().any(|r| &r.key == k) => { page.selected = Some(k.clone()); page.through = None; }
+                JournalAction::Extend(k) if page.rows.iter().any(|r| &r.key == k) => {
+                    page.selected.get_or_insert_with(|| k.clone());
+                    page.through = Some(k.clone());
+                }
                 _ => return,
             }
-            if !matches!(action, JournalAction::Select(_)) { page.navigation += 1; }
-            page.detail.clear();
+            if matches!(action, JournalAction::Older | JournalAction::Newer | JournalAction::Filter { .. }) {
+                page.navigation += 1;
+                page.rows = Arc::default();
+                page.message.clear();
+            }
+            if (page.selected.as_ref(), page.through.as_ref()) != (previous.0.as_ref(), previous.1.as_ref()) {
+                page.count = 0;
+                page.set_diffs(Vec::new());
+                page.detail.clear();
+                self.diff_version = None;
+            }
             page.revision += 1;
             self.revision += 1;
             self.dirty = true;
@@ -674,30 +742,48 @@ pub(crate) mod journal {
             let Some(reader) = &mut self.reader else {
                 self.dirty = false;
                 if self.location.is_some() { page.message = "The journal reader could not start.".into(); page.revision += 1; }
+                else {
+                    self.in_flight = self.deliveries.sender().send(Delivery::Page { revision: self.revision,
+                        rows: Arc::default(), more: false, detail: String::new(), count: 0, end: 0, diff_version: None, diffs: None }).is_ok();
+                }
                 return
             };
             let tx = self.deliveries.sender();
             let revision = self.revision;
-            let filter = Filter { actor: page.actor.checked_sub(1).and_then(|i| ACTORS.get(i)).map(|p| p.1),
-                kind: page.kind.checked_sub(1).and_then(|i| KINDS.get(i)).map(|p| p.1) };
+            let filter = page_filter(page);
             let before = self.pages.last().cloned();
             let selected = page.selected.as_ref().map(reader_key);
+            let through = page.through.as_ref().map(reader_key);
+            let shown = self.diff_version.clone();
             let result = reader.query(move |browse| {
                 let result = browse.and_then(|mut browse| {
                     let (rows, next) = browse.page(filter, before, PAGE)?;
+                    let end = browse.complete_end();
+                    let mut count = 0;
+                    let mut diff_version = None;
+                    let mut diffs = Some(Vec::new());
                     let detail = if let Some(k) = selected {
-                        match browse.detail(k.clone())? {
-                            Read::Detail { record, partner } => {
-                                let mut detail = detail_text(&k, &record, &partner);
-                                if let Some(names) = documents(&browse, &record, browse.complete_end())? {
-                                    for name in names { let _ = write!(detail, "\nDocument: {name}"); }
+                        let positions = browse.range(&k, through.as_ref().unwrap_or(&k), filter, end)?;
+                        count = positions.len();
+                        if let [position] = positions.as_slice() {
+                            let k = Key { folder: k.folder, position: *position };
+                            match browse.detail(k.clone())? {
+                                Read::Detail { record, partner } => {
+                                    match browse.diffs(k.position, shown.as_ref()) {
+                                        Ok((version, update)) => { diff_version = Some(version); diffs = update; }
+                                        Err(_) => diffs = Some(vec![JournalDiffUpdate::Prepared(JournalDiff::note("Document diff unavailable.".into()))]),
+                                    }
+                                    let mut detail = detail_text(&k, &record, &partner);
+                                    if let Some(names) = documents(&browse, &record, browse.complete_end())? {
+                                        for name in names { let _ = write!(detail, "\nDocument: {name}"); }
+                                    }
+                                    detail
                                 }
-                                detail
+                                _ => "Record not found.".into(),
                             }
-                            _ => "Record not found.".into(),
-                        }
+                        } else { String::new() }
                     } else { String::new() };
-                    Ok(Delivery::Page { revision, rows: rows.iter().map(panel_row).collect(), more: next.is_some(), detail })
+                    Ok(Delivery::Page { revision, rows: rows.iter().map(panel_row).collect(), more: next.is_some(), detail, count, end, diff_version, diffs })
                 });
                 let _ = tx.send(result.unwrap_or_else(|e| Delivery::Failed(revision, e.kind())));
             });
@@ -705,6 +791,8 @@ pub(crate) mod journal {
             self.in_flight = result.is_ok();
             if result.is_err() { page.message = "Journal reader unavailable.".into(); page.revision += 1; }
         }
+
+        pub fn take_clipboard(&mut self) -> Option<String> { self.clipboard.take() }
 
         pub fn update(&mut self, shown: bool, signal: bool, page: &mut JournalPage, calls: &mut Calls) -> bool {
             let old_revision = page.revision;
@@ -736,11 +824,19 @@ pub(crate) mod journal {
                 while let Ok(reply) = self.deliveries.try_recv() {
                     match reply {
                         Delivery::Tool(id, answer) => { if self.pending.remove(&id) { finish(calls, id, answer); } }
-                        Delivery::Page { revision, rows, more, detail } => {
+                        Delivery::Clipboard(result) => match result {
+                            Ok(text) => self.clipboard = Some(text),
+                            Err(_) => { page.message = "The selected records could not be copied.".into(); page.revision += 1; }
+                        },
+                        Delivery::Page { revision, rows, more, detail, count, end, diff_version, diffs } => {
                             self.in_flight = false;
                             if revision != self.revision { continue }
                             page.rows = rows;
                             page.detail = detail;
+                            page.count = count;
+                            self.selection_end = end;
+                            self.diff_version = diff_version;
+                            if let Some(diffs) = diffs { page.set_diffs(diffs); }
                             page.older = more;
                             page.newer = !self.pages.is_empty();
                             page.message = if page.rows.is_empty() {
@@ -760,6 +856,11 @@ pub(crate) mod journal {
             if shown && self.active && self.dirty && !self.in_flight { self.refresh(page); }
             old_revision != page.revision && shown
         }
+    }
+
+    fn page_filter(page: &JournalPage) -> Filter {
+        Filter { actor: page.actor.checked_sub(1).and_then(|i| ACTORS.get(i)).map(|p| p.1),
+                kind: page.kind.checked_sub(1).and_then(|i| KINDS.get(i)).map(|p| p.1) }
     }
 
     fn finish(calls: &mut Calls, id: u64, result: Result<String, &'static str>) {
@@ -826,7 +927,7 @@ pub(crate) mod journal {
         fn journal_tab_and_tools_share_rows_links_filters_and_plate_selection() {
             let _guard = crate::cx_shared();
             let manifest = crate::chat::services().pop().unwrap();
-            for tool in ["journal_list", "journal_read"] {
+            for tool in ["journal_list", "journal_read", "journal_copy"] {
                 assert!(manifest.tool(tool).is_some_and(|t| t.risk == Risk::Read));
             }
             let mut f = Fixture::new();
@@ -961,5 +1062,235 @@ pub(crate) mod journal {
             }
             assert!(f.browser.reader.is_some() && !f.page.drawn, "read requests are served without opening the tab");
         }
+        #[test]
+        fn journal_filtered_range_copies_invocations_and_verified_changes_across_pages() {
+            use makepad_core_util::sha256::sha256_hex;
+            let _guard = crate::cx_shared();
+            let mut f = Fixture::new();
+            let append = |f: &Fixture, mut fields: Vec<(&str, Value)>, order: i64, kind: &str| {
+                fields.extend([("kind", s(kind)), ("order", Value::Int(order))]);
+                f.append("a", &obj(fields).to_json());
+            };
+            let blob = |bytes: &[u8]| {
+                let blobs = f.root.join("a/journal/blobs");
+                fs::create_dir_all(&blobs).unwrap();
+                let hash = sha256_hex(bytes);
+                fs::write(blobs.join(&hash), bytes).unwrap();
+                s(hash)
+            };
+            let initial = blob("é0\n".as_bytes());
+            let binary_before = blob(&[0, 1]);
+            let binary_after = blob(&[0, 2]);
+            append(&f, vec![("files", Value::Arr(vec![
+                obj(vec![("name", s("part.splash")), ("hash", initial)]),
+                obj(vec![("name", s("mesh.bin")), ("hash", binary_before.clone())])]))], 1, "checkpoint");
+            let args = obj(vec![("value", s("3"))]);
+            append(&f, vec![("id", Value::Int(2)), ("actor", obj(vec![("kind",s("ai"))])), ("action", s("fab.elec_edit")),
+                ("args", obj(vec![("action", s("elec.field.set")), ("args", args.clone())]))], 2, "call");
+            let change = |old: &str, new: &str| obj(vec![("name",s("part.splash")),
+                ("before",s(sha256_hex(format!("é{old}\n").as_bytes()))), ("after",s(sha256_hex(format!("é{new}\n").as_bytes()))),
+                ("blob",Value::Bool(false)), ("edits", Value::Arr(vec![obj(vec![("start",Value::Int(2)), ("end",Value::Int((2 + old.len()) as i64)), ("text",s(new))])]))]);
+            for (n, (old, new)) in [("0","1"),("1","2"),("2","3")].iter().enumerate() {
+                append(&f, vec![("call", Value::Int(2)), ("changes",Value::Arr(vec![change(old,new)]))], 3 + n as i64, "effect");
+            }
+            append(&f, vec![("id",Value::Int(2)),("outcome",s("ok"))], 6, "done");
+            append(&f, vec![("id",Value::Int(7)),("action",s("fab.place")),("args",obj(vec![]))], 7, "call");
+            append(&f, vec![("id",Value::Int(7)),("outcome",s("refused"))], 8, "done");
+            append(&f, vec![("changes",Value::Arr(vec![change("3","界")]))], 9, "effect");
+            f.append("origin", r#"{"kind":"call","order":2,"id":2,"ref":"foreign","action":"fab.import","args":{"new_plate":true}}"#);
+            append(&f, vec![("call",Value::Null),("call_journal",s("origin")),("call_ref",s("foreign")),("changes",Value::Arr(vec![change("界","4")]))], 10, "effect");
+            append(&f, vec![("changes",Value::Arr(vec![obj(vec![("name",s("mesh.bin")),("before",binary_before.clone()),
+                ("after",binary_after.clone()), ("blob",Value::Bool(true)),("edits",Value::Arr(vec![]))])]))], 11, "effect");
+            // A reserved order can reach disk after the panel has opened its diff.
+            for n in (12..=40).filter(|&n| n != 30) { append(&f, vec![("changes",Value::Arr(vec![]))], n, "history"); }
+            let ask = |from,to| obj(vec![("from",rec(from)),("to",rec(to))]);
+            f.select("a");
+            assert!(f.page.message.is_empty(), "wait for the first page before showing an empty state");
+            f.update_until(|f| f.page.rows.len() == PAGE);
+            let copy = f.tool("journal_copy", ask(2,6));
+            let line = copy.get("script").unwrap().as_str().unwrap();
+            let (name,json) = line.split_once(' ').unwrap();
+            assert_eq!(name, "elec.field.set");
+            assert!(parse(json) == args && line.lines().count() == 1, "call, three effects and result are one invocation");
+            assert!(f.tool("journal_copy", ask(8,7)).get("script").unwrap().as_str().unwrap().starts_with("# refused fab.place"));
+            let key_at = |f: &Fixture, order| f.page.rows.iter().find(|r| r.key.number == order && !r.key.damaged).unwrap().key.clone();
+            let anchor = key_at(&f,10);
+            f.browser.action(&JournalAction::Select(anchor.clone()), &mut f.page);
+            f.update_until(|f| f.page.count == 1);
+            let session = f.page.diff_session(0).expect("the selected text effect has an editor");
+            let version = f.browser.diff_version.clone().unwrap();
+            append(&f, vec![("changes", Value::Arr(vec![]))], 41, "history");
+            f.update_until(|f| f.page.rows.first().is_some_and(|r| r.key.number == 41));
+            assert!(Arc::ptr_eq(&version, f.browser.diff_version.as_ref().unwrap()), "an unrelated append skips diff preparation");
+            assert_eq!(f.page.diff_session(0), Some(session), "refresh must preserve the editor being scrolled");
+            let end = f.browser.selection_end;
+            append(&f, vec![("changes", Value::Arr(vec![]))], 30, "history");
+            f.update_until(|f| f.browser.selection_end > end);
+            assert_eq!(f.page.diff_session(0), Some(session), "rechecking a late unrelated record preserves the same editor");
+            f.browser.action(&JournalAction::Older, &mut f.page);
+            f.update_until(|f| f.page.newer && f.page.rows.last().unwrap().key.number == 1);
+            let other = key_at(&f,2);
+            f.browser.action(&JournalAction::Extend(other.clone()), &mut f.page);
+            f.update_until(|f| f.page.count == 9);
+            assert!(f.page.selected.as_ref() == Some(&anchor) && f.page.through.as_ref() == Some(&other));
+            f.browser.action(&JournalAction::Copy, &mut f.page);
+            f.update_until(|f| f.browser.clipboard.is_some());
+            let clipboard = f.browser.take_clipboard().unwrap();
+            let result = f.tool("journal_copy", ask(10,2));
+            assert!(result.get("script").unwrap().as_str() == Some(&clipboard), "the press and the tool copy exactly the same range");
+            let lines: Vec<_> = clipboard.lines().collect();
+            assert_eq!(lines.len(),4);
+            let mut bytes = "é3\n".as_bytes().to_vec();
+            for (line, expected) in lines[2..].iter().zip(["é界\n", "é4\n"]) {
+                let patch = parse(line.strip_prefix("patch ").expect("local direct and joined foreign effects must both be source patches"));
+                assert_eq!(patch.get("doc").and_then(Value::as_str),Some("part.splash"));
+                assert!(patch.get("before").and_then(Value::as_str) == Some(&sha256_hex(&bytes)));
+                let e = &patch.get("edits").unwrap().as_arr().unwrap()[0];
+                let start = e.get("start").unwrap().as_u64().unwrap() as usize;
+                let end = e.get("end").unwrap().as_u64().unwrap() as usize;
+                bytes.splice(start..end,e.get("text").unwrap().as_str().unwrap().bytes());
+                assert!(bytes == expected.as_bytes(), "the offsets must apply to the previous UTF-8 bytes");
+            }
+            let foreign = f.tool("journal_copy", ask(10,10));
+            assert!(foreign.get("script").and_then(Value::as_str) == Some(lines[3]));
+            let filtered = f.tool("journal_copy", obj(vec![("from",rec(2)),("to",rec(10)),("actor",s("ai")),("kind",s("done"))]));
+            assert!(filtered.get("script").and_then(Value::as_str) == Some(lines[0]));
+            let (tx,rx) = std::sync::mpsc::channel();
+            f.browser.reader.as_mut().unwrap().query(move |b| {
+                let b = b.unwrap();
+                let single = |order| {
+                    let (_, updates) = b.diffs(Position::Order(order), None).unwrap();
+                    let mut updates = updates.unwrap();
+                    assert_eq!(updates.len(), 1, "one changed document must produce one viewer");
+                    let JournalDiffUpdate::Prepared(diff) = updates.pop().unwrap() else { panic!("new selection needs a diff") };
+                    diff
+                };
+                let endpoints = |order| {
+                    let (document, _, _) = single(order).text.expect("expected a text diff");
+                    let rows = document.as_text().as_lines();
+                    (rows[document.metadata().old_to_row[0]].clone(), rows[document.metadata().new_to_row[0]].clone())
+                };
+                let binary = single(11);
+                let ok = [2,6].iter().all(|&order| endpoints(order) == ("é0".into(), "é3".into()))
+                    && endpoints(4) == ("é1".into(), "é2".into()) && endpoints(9) == ("é3".into(), "é界".into())
+                    && binary.text.is_none() && binary.label.contains("mesh.bin")
+                    && [binary_before,binary_after].iter().all(|v| binary.label.contains(v.as_str().unwrap()));
+                tx.send(ok).unwrap();
+            }).unwrap();
+            assert!(rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), "the prepared diff must preserve both revisions and binary hashes");
+
+            // Another linked effect adds a file that sorts first. Keep the
+            // existing document's editor as it moves into the second row.
+            let call_key = key_at(&f, 2);
+            f.browser.action(&JournalAction::Select(call_key), &mut f.page);
+            f.update_until(|f| f.page.diff_session(0).is_some());
+            let session = f.page.diff_session(0).unwrap();
+            let end = f.browser.selection_end;
+            append(&f, vec![("call", Value::Int(2)), ("changes", Value::Arr(vec![obj(vec![
+                ("name", s("assembly.splash")), ("before", Value::Null), ("after", s(sha256_hex("é0\n".as_bytes()))),
+                ("blob", Value::Bool(true))])]))], 42, "effect");
+            f.update_until(|f| f.browser.selection_end > end);
+            assert!(f.page.diff_session(0).is_none(), "a created file has an operation and hashes");
+            assert_eq!(f.page.diff_session(1), Some(session), "a new file in the same call preserves the unchanged editor");
+
+        }
+
+        #[test]
+        fn journal_copy_preserves_file_operations_and_rechecks_late_effects() {
+            use makepad_core_util::sha256::sha256_hex;
+            let _guard = crate::cx_shared();
+            let mut f = Fixture::new();
+            let name = "new.splash";
+            f.append("a", r#"{"order":1,"kind":"checkpoint","files":[]}"#);
+            let blobs = f.root.join("a/journal/blobs");
+            fs::create_dir_all(&blobs).unwrap();
+            let hash = |text: &str| s(sha256_hex(text.as_bytes()));
+            for text in ["first", "second", "late"] {
+                fs::write(blobs.join(sha256_hex(text.as_bytes())), text).unwrap();
+            }
+            let add = |f: &Fixture, order: i64, before: Value, after: Value| {
+                let change = obj(vec![("name", s(name)), ("before", before), ("after", after), ("blob", Value::Bool(true))]);
+                f.append("a", &obj(vec![("order",Value::Int(order)), ("kind",s("effect")), ("changes",Value::Arr(vec![change]))]).to_json());
+            };
+            add(&f, 2, Value::Null, hash("first"));
+            add(&f, 4, hash("first"), hash("second"));
+            add(&f, 5, hash("second"), Value::Null);
+            add(&f, 6, Value::Null, hash("missing"));
+            f.append("a", r#"{"order":7,"id":7,"kind":"call","action":"elec.place","args":[{"name":"board","value":"main"}]}"#);
+            f.append("a", r#"{"order":8,"id":7,"kind":"done","outcome":"ok"}"#);
+            f.append("a", r#"{"order":9,"id":9,"kind":"call","action":"fab.place","args":{}}"#);
+            f.append("a", r#"{"order":10,"id":9,"kind":"done","outcome":"cancelled"}"#);
+            f.append("a", r#"{"order":11,"kind":"effect","changes":"malformed"}"#);
+            f.select("a");
+            let args = |from,to| obj(vec![("from",rec(from)),("to",rec(to))]);
+            let result = f.tool("journal_copy", args(2,6));
+            let mut lines = result.get("script").unwrap().as_str().unwrap().lines();
+            let creation = parse(lines.next().unwrap().strip_prefix("patch ").unwrap());
+            assert!(creation.get("op") == Some(&s("create")) && creation.get("text") == Some(&s("first")));
+            assert!(lines.next().unwrap().starts_with("patch "));
+            let removal = parse(lines.next().unwrap().strip_prefix("patch ").unwrap());
+            assert!(removal.get("op") == Some(&s("remove")) && removal.get("before") == Some(&hash("second")));
+            assert!(lines.next().unwrap().starts_with("# Missing journal blob") && lines.next().is_none());
+
+            let result = f.tool("journal_copy", args(7,11));
+            let mut lines = result.get("script").unwrap().as_str().unwrap().lines();
+            let catalog = parse(lines.next().unwrap().strip_prefix("elec.place ").unwrap());
+            assert!(catalog.get("board") == Some(&s("main")), "a person's catalog arguments are named");
+            assert!(lines.next().unwrap().starts_with("# cancelled fab.place"));
+            assert!(lines.next().unwrap().starts_with("# Malformed record") && lines.next().is_none());
+
+            // The selected effect was valid even though an earlier order had not arrived.
+            // Once that order changes the same document, the old starting hash cannot match.
+            assert!(f.tool("journal_copy", args(4,4)).get("script").unwrap().as_str().unwrap().starts_with("patch "));
+            f.update_until(|f| f.page.rows.iter().any(|r| r.key.number == 4));
+            let selected = f.page.rows.iter().find(|r| r.key.number == 4).unwrap().key.clone();
+            f.browser.action(&JournalAction::Select(selected), &mut f.page);
+            f.update_until(|f| f.page.diff_session(0).is_some());
+            add(&f, 3, hash("first"), hash("late"));
+            f.update_until(|f| f.page.rows.iter().any(|r| r.key.number == 3));
+            assert!(f.page.diff_session(0).is_none(), "a newly invalid revision must replace the previously shown editor");
+            let stale = f.tool("journal_copy", args(4,4));
+            assert!(stale.get("script").unwrap().as_str().unwrap().starts_with("# Malformed record"),
+                "a late earlier edit must invalidate the previously verified revision");
+        }
+
+        #[test]
+        fn journal_copy_continuations_keep_the_range_and_its_first_outcomes() {
+            let _guard = crate::cx_shared();
+            let mut f = Fixture::new();
+            let args = obj(vec![("text", s("界\n\"".repeat(MAX_RESULT_BYTES / 3)))]);
+            f.append("a", &obj(vec![("kind",s("call")),("id",Value::Int(1)),("order",Value::Int(1)),("action",s("fab.script")),("args",args.clone())]).to_json());
+            f.append("a", r#"{"kind":"done","id":1,"order":2,"outcome":"ok"}"#);
+            f.append("a", r#"{"kind":"call","id":3,"order":3,"action":"fab.place","args":{}}"#);
+            f.append("a", r#"{"kind":"lost","order":5}"#);
+            f.append("a", "damaged");
+            f.select("a");
+            let endpoints = vec![("from",rec(1)),("to",rec(5))];
+            let mut params = endpoints.clone();
+            let mut script = String::new();
+            loop {
+                let reply = f.tool("journal_copy", obj(params));
+                script.push_str(reply.get("part").unwrap().as_str().unwrap());
+                let cursor = reply.get("cursor").unwrap();
+                if cursor.is_null() { break }
+                if script.len() == reply.get("part").unwrap().as_str().unwrap().len() {
+                    f.append("a", r#"{"kind":"done","id":3,"order":4,"outcome":"ok"}"#);
+                    let wrong = obj(vec![("from",rec(1)),("to",rec(3)),("cursor",cursor.clone())]);
+                    assert!(Tool::parse("journal_copy", &wrong, "a").is_err());
+                }
+                params = endpoints.clone();
+                params.push(("cursor",cursor.clone()));
+            }
+            let mut lines = script.lines();
+            assert!(parse(lines.next().unwrap().strip_prefix("fab.script ").unwrap()) == args);
+            assert!(lines.next().unwrap().contains("no recorded outcome"), "a continued script must keep the original outcome");
+            assert!(lines.next().unwrap().starts_with("# Lost") && lines.next().is_none());
+            let latest = f.tool("journal_copy",obj(vec![("from",rec(3)),("to",rec(4))]));
+            assert!(latest.get("script").unwrap().as_str().unwrap().starts_with("fab.place "));
+            let damaged = f.tool("journal_list",obj(vec![("kind",s("diagnostic"))]));
+            let key = damaged.get("rows").unwrap().as_arr().unwrap()[0].get("key").unwrap().clone();
+            assert!(f.tool("journal_copy",obj(vec![("from",key.clone()),("to",key)])).get("script").unwrap().as_str().unwrap().starts_with("# Damaged"));
+        }
+
     }
 }

@@ -1,5 +1,9 @@
 //! Read-only plate journal browsing. File offsets follow durable appends; page keys follow
 //! creation order. All file access, indexing and JSON decoding belong to the reader worker.
+#[path = "script.rs"]
+mod script;
+pub(crate) use script::DiffVersion;
+
 use super::{invalid, live, obj, s, torn_at, Value, LOG, RECORD_DEPTH};
 use makepad_widgets::makepad_platform::thread::{SpawnError, ThreadOptions, ThreadSpawner};
 use std::{
@@ -118,6 +122,8 @@ pub(super) struct Index {
     scanned: u64,
     partial: Vec<u8>,
     last_order: Option<Position>,
+    revisions: std::cell::RefCell<HashMap<String, script::CachedRevision>>,
+    verified_prefix: Arc<()>,
 }
 
 pub(super) fn header(line: &[u8]) -> io::Result<Value> {
@@ -147,7 +153,14 @@ impl Index {
         self.diagnostic(offset);
     }
 
+    fn invalidate_revisions(&mut self) {
+        self.revisions.get_mut().clear();
+        // Each displayed diff holds a reference to the prefix against which it was verified.
+        Arc::make_mut(&mut self.verified_prefix);
+    }
+
     fn diagnostic(&mut self, offset: u64) {
+        self.invalidate_revisions();
         self.entries.insert(Position::Diagnostic(offset), Entry { offset, kind: Kind::Diagnostic, own_actor: None, call: None });
     }
 
@@ -214,6 +227,11 @@ impl Index {
             },
             _ => None,
         };
+        // A late append can change a revision that the reader has already verified.
+        let watching = !self.revisions.get_mut().is_empty() || Arc::strong_count(&self.verified_prefix) > 1;
+        if watching && (kind == Kind::Checkpoint || self.entries.range(pos..Position::Diagnostic(0)).next().is_some()) {
+            self.invalidate_revisions();
+        }
         self.entries.insert(pos, Entry { offset, kind, own_actor, call: id });
         true
     }

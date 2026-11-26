@@ -1210,15 +1210,16 @@ pub fn post_kit_passes(vm: &mut ScriptVm, post: &PostFrame, reflect: Option<(f32
 
 /// Record `world` seen by `state` into an auxiliary pass of the frame (a
 /// reflection, the contact map, the id map), cleared to `clear`, as a
-/// child of `parent`. `scene_world`: the world is the scene's own with items
-/// taken out (the mirror, the frame behind glass), so it names the scene's
-/// environment and resolves it like the scene's draw, and sees what the
-/// scene sees; a map of its own (contact, ids) names none and leaves the
-/// scene's environment alone: resolved like the scene's, its default
-/// environment would drop what the scene's draw prepares on every
-/// recording, and the frame would wait for it for ever.
+/// child of `parent`. `view`: the world is the scene's own with items taken
+/// out (the mirror, the frame behind glass), a view of the scene
+/// (`draw_scene_view`), recorded after the scene's own draw: it sees what the
+/// scene sees, its environment and its sun cascades. A map of its own
+/// (contact, ids) is an aux draw: it names no environment and leaves the
+/// scene's alone (resolved like the scene's, its default environment would
+/// drop what the scene's draw prepares on every recording, and the frame
+/// would wait for it for ever), and binds no cascades.
 #[allow(clippy::too_many_arguments)]
-fn record_aux(cx: &mut Cx2d, renderer: &mut Renderer, d: &mut Draws, apass: &mut DrawPass, aroot: &mut DrawList2d, alist: &mut DrawList, color: &Texture, depth: &Texture, world: &scene::World, state: SceneState3D, clear: Vec4f, parent: DrawPassId, scene_world: bool) {
+fn record_aux(cx: &mut Cx2d, renderer: &mut Renderer, d: &mut Draws, apass: &mut DrawPass, aroot: &mut DrawList2d, alist: &mut DrawList, color: &Texture, depth: &Texture, world: &scene::World, state: SceneState3D, clear: Vec4f, parent: DrawPassId, view: bool) {
     apass.set_color_texture(cx.cx, color, DrawPassClearColor::ClearWith(clear));
     apass.set_depth_texture(cx.cx, depth, DrawPassClearDepth::ClearWith(1.0));
     cx.begin_pass(apass, Some(1.0));
@@ -1244,8 +1245,8 @@ fn record_aux(cx: &mut Cx2d, renderer: &mut Renderer, d: &mut Draws, apass: &mut
             view_model: None,
         };
         renderer.set_models(Vec::new());
-        if scene_world {
-            renderer.draw_scene_full(cx3d, alist, &mut draws, world, state, None, Some(&mut d.models));
+        if view {
+            renderer.draw_scene_view(cx3d, alist, &mut draws, world, state, Some(&mut d.models));
         } else {
             renderer.draw_scene_aux(cx3d, alist, &mut draws, world, state, Some(&mut d.models));
         }
@@ -1477,11 +1478,6 @@ pub struct SharedRenderer {
     /// The last frame's cascades were drawn (or it needs none).
     shadows_warm: bool,
     csm_frames: u32,
-    /// Recordings of this frame (since [`Self::new_frame`]) whose cascades
-    /// were whole, and whether its last recording drew the scene's world
-    /// before its own draw (a mirror, the frame behind glass).
-    frame_cascades: u32,
-    aux_world: bool,
     /// Whether the sub-frames of the frame in progress saw the environment
     /// alike (see [`SubframeEnvironment`]).
     sub_env: SubframeEnvironment,
@@ -1562,8 +1558,6 @@ impl SharedRenderer {
             shadow_mode: None,
             shadows_warm: false,
             csm_frames: 0,
-            frame_cascades: 0,
-            aux_world: false,
             sub_env: SubframeEnvironment::default(),
             ao_frame: None,
             ao_count: 0,
@@ -2081,7 +2075,6 @@ impl SharedRenderer {
     /// without it from its first, whatever was recorded before (a frame
     /// must not depend on what the renderer drew earlier).
     pub fn new_frame(&mut self) {
-        self.frame_cascades = 0;
         self.ao_frame = None;
         self.ao_count = 0;
         self.ao_frame_index = None;
@@ -2415,7 +2408,11 @@ impl SharedRenderer {
         // The planar reflection: the scene without its reflecting floors,
         // mirrored about the floor plane, into its own target (parented
         // under the scene pass, which samples it); every surface two-sided,
-        // as the mirror turns the winding.
+        // as the mirror turns the winding. Its target is made here and it is
+        // recorded after the scene's own draw, as a view of it: the frame's
+        // sun cascades are fitted in that draw. (Paint order is the pass
+        // tree's, not the order of recording.)
+        let mut views: Vec<(bool, scene::World, SceneState3D)> = Vec::new();
         let refl_floors: Vec<usize> = f.meshes.iter().enumerate().filter(|(_, m)| reflects(f, m)).map(|(i, _)| i).collect();
         self.refl_live = f.reflector.is_some() && !refl_floors.is_empty();
         if let (false, Some(r)) = (self.refl_live, &self.refl_pass) {
@@ -2453,12 +2450,11 @@ impl SharedRenderer {
                 projection: f.camera.proj,
                 viewport_rect: Rect { pos: dvec2(0.0, 0.0), size: dsize },
             };
-            let (p, root, list, rcolor, rdepth, _) = self.refl_pass.as_mut().unwrap();
-            record_aux(cx, &mut self.renderer, self.draws.as_mut().unwrap(), p, root, list, rcolor, rdepth, &rworld, rstate, vec4(clear[0], clear[1], clear[2], clear[3]), scene_id, true);
+            views.push((true, rworld, rstate));
         }
         // Glass: the frame without its glass surfaces, from the camera, into
         // its own target the glass programs sample (parented under the
-        // scene pass).
+        // scene pass), recorded after the scene's draw like the reflection.
         let glass_items: Vec<usize> = f.meshes.iter().enumerate().filter(|(_, m)| glass(&m.material)).map(|(i, _)| i).collect();
         if let (true, Some(r)) = (glass_items.is_empty(), &self.behind_pass) {
             release_targets(cx.cx, &[&r.3, &r.4]);
@@ -2482,14 +2478,12 @@ impl SharedRenderer {
                 !glass_items.contains(&(k - 1))
             });
             let bstate = SceneState3D { time: f.t as f64, camera_pos: v3(f.camera.position), view: f.camera.view, projection: f.camera.proj, viewport_rect: Rect { pos: dvec2(0.0, 0.0), size: dsize } };
-            let (p, root, list, bcolor, bdepth, _) = self.behind_pass.as_mut().unwrap();
-            record_aux(cx, &mut self.renderer, self.draws.as_mut().unwrap(), p, root, list, bcolor, bdepth, &bworld, bstate, vec4(clear[0], clear[1], clear[2], clear[3]), scene_id, true);
+            views.push((false, bworld, bstate));
             let behind = self.behind_pass.as_ref().unwrap().3.clone();
             for &i in &glass_items {
                 self.renderer.set_custom_material_texture(&makepad_render::splash_material_name(glass_program_id(&f.meshes[i].material)), Some(behind.clone()));
             }
         }
-        self.aux_world = self.refl_live || !glass_items.is_empty();
         let (scene_pass, root_list, scene_list, line_list) = self.scene_pass.as_mut().unwrap();
         scene_pass.set_color_texture(cx.cx, &color, DrawPassClearColor::ClearWith(vec4(clear[0], clear[1], clear[2], clear[3])));
         scene_pass.set_depth_texture(cx.cx, &depth, DrawPassClearDepth::ClearWith(1.0));
@@ -2537,12 +2531,7 @@ impl SharedRenderer {
             // when they drew a caster, or such a frame never warms.
             let casters = world.items.iter().any(|i| i.flags.contains(scene::ItemFlags::CAST_SHADOW));
             self.csm_frames = if st.csm_whole { self.csm_frames + 1 } else { 0 };
-            self.frame_cascades = if st.csm_whole { self.frame_cascades + 1 } else { 0 };
-            // A mirror or the frame behind glass draws the world before this
-            // draw, and its shadows are the cascades as the recording before
-            // left them: a new frame (a seek) is whole for it from its own
-            // second recording, not when the renderer has warmed.
-            self.shadows_warm = !(sun_shadow && casters) || (self.csm_frames >= 3 && (!self.aux_world || self.frame_cascades >= 2));
+            self.shadows_warm = !(sun_shadow && casters) || self.csm_frames >= 3;
         }
         if let Some(lr) = self.lines.as_mut() {
             line_list.begin_always(cx);
@@ -2564,13 +2553,18 @@ impl SharedRenderer {
         scene_list.set_view_transform(cx.cx, &Mat4f::identity());
         line_list.set_view_transform(cx.cx, &Mat4f::identity());
         cx.end_pass(scene_pass);
+        for (mirror, vworld, vstate) in views {
+            let target = if mirror { &mut self.refl_pass } else { &mut self.behind_pass };
+            let (p, root, list, vcolor, vdepth, _) = target.as_mut().unwrap();
+            record_aux(cx, &mut self.renderer, self.draws.as_mut().unwrap(), p, root, list, vcolor, vdepth, &vworld, vstate, vec4(clear[0], clear[1], clear[2], clear[3]), scene_id, true);
+        }
         // A pipeline still compiling drew nothing this recording (a
         // cascade's casters, an item): the frame settles only from two
         // recordings after every pipeline exists.
         if cx.cx.draw_shaders_pending() {
             self.ao_count = 0;
         }
-        scene_pass.draw_pass_id()
+        scene_id
     }
 
     /// Post for frame `center` on the linear image `hdr_in` (made by pass

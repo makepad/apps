@@ -338,16 +338,22 @@ fn display_cases(b: &mut Batch) {
     });
 
     // A point light by a mirror floor: the floor's reflection draws the
-    // scene again from the mirrored camera, and the sphere above it is lit
-    // as without the mirror. The camera looks at the sphere's centre; its
-    // lit side faces the light, up and to the right.
-    let lit = |reflectivity: &str| format!("use mod.motion.*; use mod.scene; Motion{{size: vec2(320, 180) duration: 1.0 background: #000000 layers: [
+    // scene again from the mirrored camera, as a view of the scene's draw.
+    // The sphere above the mirror is lit as without it, its image in the
+    // mirror is lit by the lamp too, and a plate under the lamp shades the
+    // floor below it as deeply with the mirror as without. The camera looks
+    // at the sphere's centre; its lit side faces the light, up and to the
+    // right.
+    let lit = |reflectivity: &str, intensity: &str| format!("use mod.motion.*; use mod.scene; Motion{{size: vec2(320, 180) duration: 1.0 background: #000000 layers: [
         Scene3D{{size: vec2(320, 180) background: #000000
             camera: Camera{{position: vec3(0, 1.2, 5) target: vec3(0, 0.8, 0) fov: 40}}
-            lights: [scene.AmbientLight{{intensity: 0.02}} scene.PointLight{{position: vec3(1.5, 1.8, 2) color: #ffffff intensity: 25 distance: 8}}]
+            lights: [scene.AmbientLight{{intensity: 0.02}} scene.PointLight{{position: vec3(1.5, 1.8, 2) color: #ffffff intensity: {intensity} distance: 8 cast_shadow: true}}]
             children: [scene.Mesh{{geometry: scene.SphereGeometry{{radius: 0.6}} position: vec3(0, 0.8, 0) material: scene.MeshStandardMaterial{{color: #c8c8c8 roughness: 0.5}}}}
+                scene.Mesh{{geometry: scene.BoxGeometry{{width: 0.4 height: 0.05 depth: 0.4}} position: vec3(1.5, 1.0, 2) material: scene.MeshStandardMaterial{{color: #c8c8c8 roughness: 0.5}}}}
                 scene.Ground{{y: 0 reflectivity: {reflectivity}}}]}}]}}");
-    let (mirrored, plain) = (b.source("lamp_mirror", &lit("0.6"), "0.5", 320), b.source("lamp_plain", &lit("0"), "0.5", 320));
+    // The mirror's 0.5 s is drawn first, then after a seek to 0.1 s.
+    let mirrored = b.source("lamp_mirror", &lit("0.6", "25"), "0.5,0.1,0.5", 320);
+    let (plain, unlit) = (b.source("lamp_plain", &lit("0", "25"), "0.5", 320), b.source("lamp_unlit", &lit("0.6", "0"), "0.5", 320));
     b.case("a point light by a mirror", move |r, f| {
         // the mean luminance of a 5x5 block round a fraction of the frame
         let lum = |img: &Image, fx: f32, fy: f32| {
@@ -355,13 +361,31 @@ fn display_cases(b: &mut Batch) {
             let px = |x: i32, y: i32| { let c = img.at((x as f32 + 0.5) / img.w as f32, (y as f32 + 0.5) / img.h as f32); 0.2126 * c[0] as f32 + 0.7152 * c[1] as f32 + 0.0722 * c[2] as f32 };
             (-2..=2).flat_map(|dy| (-2..=2).map(move |dx| (dx, dy))).map(|(dx, dy)| px(cx + dx, cy + dy)).sum::<f32>() / 25.0
         };
-        let (m, p) = (r.image(mirrored, 0), r.image(plain, 0));
+        let (m, p, u) = (r.image(mirrored, 0), r.image(plain, 0), r.image(unlit, 0));
         let (lit_plain, dark_plain, lit_mirror) = (lum(&p, 0.555, 0.435), lum(&p, 0.445, 0.565), lum(&m, 0.555, 0.435));
         if lit_plain < dark_plain + 40.0 {
             f.push(format!("the point light does not light the sphere's near side: {lit_plain:.0} vs {dark_plain:.0} on the far side"));
         }
         if (lit_mirror - lit_plain).abs() > 6.0 {
             f.push(format!("the mirror changes how the point light lights the sphere above it: {lit_mirror:.0} with the mirror, {lit_plain:.0} without"));
+        }
+        // the sphere's lower near side, lit by the lamp, in the mirror below it
+        let (image_lit, image_unlit) = (lum(&m, 0.55, 0.92), lum(&u, 0.55, 0.92));
+        if image_lit < image_unlit + 40.0 {
+            f.push(format!("the point light does not light the sphere's image in the mirror: {image_lit:.0}, and {image_unlit:.0} with the light off"));
+        }
+        // the floor in the plate's shadow, against the lit floor beside it
+        let depth = |img: &Image| 1.0 - lum(img, 0.83, 0.92) / lum(img, 0.67, 0.92).max(1.0);
+        let (depth_plain, depth_mirror) = (depth(&p), depth(&m));
+        if depth_plain < 0.75 {
+            f.push(format!("the plate casts no shadow from the point light: the floor below it is {:.0}% darker than beside it", depth_plain * 100.0));
+        }
+        if (depth_mirror - depth_plain).abs() > 0.1 {
+            f.push(format!("the mirror changes the plate's shadow: {:.0}% darker with the mirror, {:.0}% without", depth_mirror * 100.0, depth_plain * 100.0));
+        }
+        let frames = r.hashes(mirrored);
+        if frames.len() != 3 || frames[0] != frames[2] {
+            f.push(format!("0.5 s after a seek to 0.1 s is not 0.5 s drawn first: {frames:?}"));
         }
     });
 

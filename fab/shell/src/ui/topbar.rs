@@ -8,7 +8,9 @@
 //!
 //! Left: the cube, the app's menus (File, Edit, View, Help), the document's name and
 //! state and undo / redo, followed by the person's workspace tabs (Cmd+1-9) and the
-//! temporary layout's tab ([`crate::ui::workspace_tabs`]). Right: requirements, the job strip, the headset,
+//! temporary layout's tab ([`crate::ui::workspace_tabs`]). Right: requirements, the job strip, a
+//! reserved slot for the second-window icon (a plate also open in another Fab window; the slot is
+//! always there, so the icon coming and going never moves the tab row), the headset,
 //! the code toggle, the AI column and Print. The trailing controls draw first. One rect read
 //! drives every fold once the scrolling tabs reach their minimum. The chip shows its count,
 //! the document state hides, the workspace tabs show icons, and the menus share one button.
@@ -101,6 +103,17 @@ script_mod! {
                 spacing: control_gap
                 // Keep the normal gap between the job strip (drawn against this edge) and the icons.
                 View{width: 0 height: 0}
+                // Always this size, icon or not, so the tab row never moves when it comes and goes.
+                also_slot := View{width: 28 height: 26
+                    also_tip := FabTip{ text: "This plate is also open in another Fab window."
+                        also := mod.widgets.FabIcon{
+                            visible: false
+                            margin: Inset{left: 7 top: 5}
+                            a11y: {label: "This plate is also open in another Fab window"}
+                            draw_icon +: { color: fab.color_warning svg: crate_resource("self://resources/icons/duplicate.svg") }
+                        }
+                    }
+                }
                 // Always available: starts the XR server and pairs a device by its PIN.
                 xr_caption := mod.widgets.XrCaptionButton{app: "fab" margin: Inset{left: 0 right: 0}}
                 FabTip{ text: "The code beside the view (`)"
@@ -626,6 +639,8 @@ pub struct Caption {
     /// The shown one is Design's (its code toggle shows).
     pub design: bool,
     pub code: bool,
+    /// The plate is also open in another Fab window.
+    pub also_open: bool,
 }
 
 impl Caption {
@@ -645,6 +660,7 @@ impl Caption {
             }),
             design: state.ui.kind() == Workspace::Design,
             code: state.ui.code_shown(),
+            also_open: state.ui.also_open,
         }
     }
 }
@@ -699,6 +715,7 @@ pub fn quit_status(cx: &mut Cx, bar: &WidgetRef, text: Option<&str>) {
 pub fn sync(cx: &mut Cx, bar: &WidgetRef, caption: &Caption) {
     bar.label(cx, ids!(left.title.doc_name)).set_text(cx, &caption.title);
     bar.label(cx, ids!(left.title.doc_state)).set_text(cx, &caption.info);
+    bar.widget(cx, ids!(also)).set_visible(cx, caption.also_open);
     let space = bar.widget(cx, ids!(requirement_space));
     let chip = bar.widget(cx, ids!(requirements));
     if let Some(mut slot) = space.borrow_mut::<FabRequirementSpace>() {
@@ -875,6 +892,32 @@ mod tests {
                 let close = tabs.semantics_part_area(live_id!(fab_workspace_temp_close).0);
                 assert_eq!(close.is_empty(), narrow, "only the sparkle is drawn in the compact temporary tab");
             }
+            // The second-window icon has a reserved slot: nothing else in the caption changes
+            // when it comes and goes, so every text run keeps its owner, place and size.
+            let kept_tabs = caption.tabs.clone();
+            caption.tabs = (1..=4).map(|n| (WorkspaceId(n), format!("Workspace {n}"))).collect();
+            sync(&mut cx, &bar, &caption);
+            draw_caption(&mut cx, width);
+            let off_runs = draw_caption(&mut cx, width);
+            let places = |runs: &makepad_widgets_core::makepad_draw::cx_2d::TextRunSink| -> Vec<(u64, f64, f64, f64, f64, bool)> {
+                runs.runs.iter().map(|r| (r.owner, r.rect.pos.x, r.rect.pos.y, r.rect.size.x, r.rect.size.y, r.truncated)).collect()
+            };
+            let also = bar.widget(&cx, ids!(also));
+            let slot = bar.widget(&cx, ids!(also_slot));
+            let slot_off = slot.area().rect(&cx);
+            assert!(!also.visible() && slot_off.size.x == 28.0 && slot_off.size.y == 26.0, "{width}: the slot is reserved with the icon off ({slot_off:?})");
+            assert!(off_runs.runs.len() > 4, "{width}: the caption drew its text");
+            caption.also_open = true;
+            sync(&mut cx, &bar, &caption);
+            draw_caption(&mut cx, width);
+            let on_runs = draw_caption(&mut cx, width);
+            assert!(also.visible(), "{width}, job {job}: the icon shows while the plate is also open elsewhere");
+            assert_eq!(slot.area().rect(&cx), slot_off, "{width}, job {job}: the slot changed size or place with the icon on");
+            assert!(!also.area().rect(&cx).size.x.is_nan() && also.area().rect(&cx).size.x > 0.0, "{width}: the icon draws inside its slot");
+            assert_eq!(places(&on_runs), places(&off_runs), "{width}, temporary {temporary}, job {job}: a text run moved or changed when the icon came");
+            caption.tabs = kept_tabs;
+            caption.also_open = false;
+            sync(&mut cx, &bar, &caption);
         }
         let line = bar.widget(&cx, ids!(jobs_tip.quit_line));
         let line_id = line.widget_uid().0;

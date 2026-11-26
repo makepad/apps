@@ -1453,7 +1453,7 @@ impl Desk {
             "score_library" => {
                 self.frame = cx.new_next_frame();
                 self.jobs.submit_score_read(cx, "library", None, |control| async move {
-                    let scores = library::saved_scores(&control).map_err(|e| e.to_string())?;
+                    let scores = library::saved_scores(&control).await.map_err(|e| e.to_string())?;
                     let rows = scores.into_iter().map(|(title, path)| {
                         json::obj(vec![("title", text(title)), ("name", text(path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()))])
                     }).collect();
@@ -1465,7 +1465,7 @@ impl Desk {
                 let name = name.to_owned();
                 self.frame = cx.new_next_frame();
                 self.jobs.submit_score_read(cx, "edit", Some(self.revision), move |control| async move {
-                    let path = library::find(&name, &control).map_err(|e| e.to_string())?.ok_or_else(|| format!("no score `{name}` in the library"))?;
+                    let path = library::find(&name, &control).await.map_err(|e| e.to_string())?.ok_or_else(|| format!("no score `{name}` in the library"))?;
                     let (doc, source) = Document::open_file(&path)?;
                     Ok(PreparedTool::Open(doc, source))
                 })

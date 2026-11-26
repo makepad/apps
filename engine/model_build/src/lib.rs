@@ -327,7 +327,7 @@ fn impostor_ops(b: &makepad_render::impostor::ImpostorBake, distance: f64, mater
     let quad = Operation::Baked { object: "impostor-quad".into(), mesh: Arc::new(BakedMesh {
         positions: vec![[cx-r, cy+r, cz], [cx-r, cy-r, cz], [cx+r, cy-r, cz], [cx+r, cy+r, cz]],
         normals: vec![[0., 0., 1.]; 4], uvs: Some(vec![[-r,r], [-r,-r], [r,-r], [r,r]]),
-        indices: vec![0, 1, 2, 2, 3, 0], runs: vec![(material, 0..6)],
+        material_bytes: None, indices: vec![0, 1, 2, 2, 3, 0], runs: vec![(material, 0..6)],
     }) };
     quad.check(limits).map_err(|e| e.to_string())?;
     Ok(vec![

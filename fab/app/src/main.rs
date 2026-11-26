@@ -3433,8 +3433,9 @@ impl App {
     /// Quit once the plate's last edits are saved: the code panel's text not committed yet goes
     /// to the model first, then the model host answers once every edit queued is saved, without
     /// waiting for work that keeps nothing ([`model_host::ModelHost::quit`]), and its answer
-    /// quits. The caption's job strip shows a save it waits for; nothing waits on this thread.
-    /// A second request can leave records behind only after a journal write error.
+    /// quits. The caption times the save while this thread keeps handling events.
+    /// A repeated request can skip a stalled journal writer. Only the model's
+    /// answer or the loss of the unanswered request ends the save wait.
     fn quit(&mut self, cx: &mut Cx) {
         if self.quitting.is_some() {
             self.journal_quit.repeat();
@@ -3451,16 +3452,23 @@ impl App {
         let view = bed_plate(&self.status).map(|plate| (plate, self.plate_view(cx)));
         let Some(host) = &mut self.host else {
             self.quitting = Some(0);
-            self.journal_quit.saved = true;
+            self.journal_quit.answered();
             self.poll_quit(cx);
             return;
         };
+        self.journal_quit.begin(std::time::Instant::now());
         self.quitting = Some(host.quit(view));
+        self.poll_quit(cx);
         cx.redraw_all();
     }
 
     fn poll_quit(&mut self, cx: &mut Cx) {
-        if self.journal_quit.ready() { cx.quit(); }
+        let now = std::time::Instant::now();
+        if let Some(line) = self.journal_quit.saving_line(now) {
+            let bar = self.ui.widget(cx, ids!(caption));
+            fab::ui::topbar::quit_status(cx, &bar, Some(&line));
+        }
+        if self.journal_quit.ready(cx, now) { cx.quit(); }
         else { cx.new_next_frame(); }
     }
 
@@ -5738,10 +5746,17 @@ impl MatchEvent for App {
             if let Some(a) = action.downcast_ref::<HostAction>() {
                 match a {
                     HostAction::Ready => {}
-                    HostAction::Quit { id } => {
+                    HostAction::Quit { id } | HostAction::QuitHostGone { id } => {
                         if self.quitting == Some(*id) {
                             if let Some(host) = &mut self.host { host.cancel_unanswered(); }
-                            self.journal_quit.saved = true;
+                            let status = if matches!(a, HostAction::QuitHostGone { .. }) {
+                                Some(self.journal_quit.host_gone(std::time::Instant::now()))
+                            } else {
+                                self.journal_quit.answered();
+                                None
+                            };
+                            let bar = self.ui.widget(cx, ids!(caption));
+                            fab::ui::topbar::quit_status(cx, &bar, status);
                             self.poll_quit(cx);
                         }
                     }

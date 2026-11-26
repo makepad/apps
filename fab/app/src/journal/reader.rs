@@ -66,7 +66,7 @@ pub enum Answer {
 
 pub struct Reply { pub target: Target, pub answer: Answer }
 
-fn literal(folder: &str) -> bool {
+pub(super) fn literal(folder: &str) -> bool {
     !folder.contains(['/', '\\', ':', '\0']) &&
         matches!(Path::new(folder).components().next(), Some(Component::Normal(_)))
 }
@@ -124,7 +124,7 @@ pub(super) fn header(line: &[u8]) -> io::Result<Value> {
     use makepad_strict_json::{parse_picked, Pick, Step};
     parse_picked(line, RECORD_DEPTH, false, &|path| match path {
         [] | [Step::Key("actor")] => Pick::Open,
-        [Step::Key("order" | "kind" | "id" | "time_ms" | "ref" | "call" | "call_ref" | "call_journal" | "cause" | "at" | "bytes")]
+        [Step::Key("order" | "kind" | "id" | "time_ms" | "ref" | "call" | "call_ref" | "call_journal" | "cause" | "at" | "bytes" | "note")]
             | [Step::Key("actor"), Step::Key("kind")] => Pick::Keep,
         _ => Pick::Skip,
     }).map_err(|_| invalid())

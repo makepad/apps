@@ -1144,6 +1144,160 @@ fn prefix_unknown_loss_note_refuses_any_journal_field() {
 }
 
 #[test]
+fn absolute_loss_notes_never_recreate_a_deleted_adopted_plate() {
+    let root = temp();
+    let store = fab_ai::plates::PlateStore::under(&root, &root.join("projects"));
+    let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), store.home.clone());
+    session.store = Some(store.clone());
+    let id = session.working_id.id().to_owned();
+    let project = session.save(None).unwrap();
+    assert_eq!(session.plate.as_deref(), Some(id.as_str()), "Save must adopt the original working id");
+    let plate = store.dir(&id);
+    let dir = plate.join("journal");
+    let (journal, writer) = Journal::channel(dir.clone(), Arc::default(), 1, Arc::new(|_| ()));
+    journal.send(call());
+    assert!(writer.try_write(&writer.rx.recv().unwrap(), |_| ()));
+
+    journal.send(call());
+    cut_note(&journal, &dir, &root).write();
+    let fallback = root.join("journal-loss").join(&id);
+    fs::create_dir_all(&fallback).unwrap();
+    let primary = fs::read_dir(&plate).unwrap().map(Result::unwrap)
+        .find(|e| e.file_name().to_string_lossy().starts_with("loss-")).unwrap();
+    let early = fallback.join(primary.file_name());
+    fs::rename(primary.path(), &early).unwrap();
+    let bytes = fs::read(&early).unwrap();
+    assert_eq!(reader::parse(&bytes).unwrap().get("from").and_then(Value::as_u64), Some(at(1, 2)));
+    assert!(writer.try_write(&writer.rx.recv().unwrap(), |_| ()));
+    let log = fs::read(dir.join(LOG)).unwrap();
+    journal.reserve();
+    let late = cut_note(&journal, &dir, &root);
+    drop(writer); // Release the journal handles so Plate Delete can move it on Windows.
+    // A recovery queued before Delete may reach its first filesystem operation after it.
+    let mut queued = Vec::new();
+    loss::discover_for_recovery(&store, &mut |_| panic!("the saved plate exists"), |dir, create| queued.push((dir, create)));
+    assert_eq!(queued.iter().map(|(path, _)| path).collect::<Vec<_>>(), [&dir]);
+    let bin = root.join("bin");
+    fs::create_dir(&bin).unwrap();
+    store.delete(&id, &|path| fs::rename(path, bin.join(path.file_name().unwrap())).map_err(|e| e.to_string())).unwrap();
+    assert!(!plate.exists() && !project.exists());
+    let store_before = directory_bytes(&store.root); // Save also wrote the current-plate pointer.
+    late.write();
+    assert!(!plate.exists(), "writing the second note must leave the deleted plate absent");
+    let before = directory_bytes(&fallback);
+    assert_eq!(before.len(), 2, "the note cut from the saved writer must reach the fallback too");
+    assert_eq!(before.get(&early), Some(&bytes));
+    let late_bytes = before.iter().find(|(p, _)| **p != early).unwrap().1;
+    let late_note = reader::parse(late_bytes).unwrap();
+    assert_eq!(late_note.get("from").and_then(Value::as_u64), Some(at(1, 3)));
+    assert_eq!(late_note.get("plate").and_then(Value::as_str), Some(id.as_str()));
+
+    let mut lines = Vec::new();
+    for (dir, create) in queued {
+        recover_discovered_writer(&store, dir, create, &mut lines);
+    }
+    assert!(!plate.exists(), "a recovery queued before Delete must not recreate the adopted plate");
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].ends_with(&format!("{plate:?}")), "the skip names the missing folder");
+    loss::discover_for_recovery(&store, &mut |line| lines.push(line), |_, _| panic!("a missing saved plate must not wake a writer"));
+    assert_eq!(lines.len(), 1, "the next discovery must not log the same path again");
+    assert!(!plate.exists(), "discovery must leave the deleted plate absent");
+    assert_eq!(directory_bytes(&fallback), before, "both fallback notes must survive recovery byte for byte");
+    assert_eq!(directory_bytes(&store.root), store_before, "nothing else may be written to the store");
+    assert_eq!(fs::read(bin.join(&id).join("journal").join(LOG)).unwrap(), log);
+    fs::remove_dir_all(root).unwrap();
+}
+
+fn directory_bytes(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    fs::read_dir(dir).unwrap().map(|entry| {
+        let path = entry.unwrap().path();
+        let bytes = fs::read(&path).unwrap();
+        (path, bytes)
+    }).collect()
+}
+
+fn cut_note(journal: &Journal, dir: &Path, settings: &Path) -> loss::Attempt {
+    let notes = loss::Note::cut(dir, &mut journal.progress.orders.lock().unwrap()).unwrap();
+    loss::Attempt::new(notes, dir, Some(settings))
+}
+
+fn recover_discovered_writer(store: &fab_ai::plates::PlateStore, dir: PathBuf, create_plate: bool, lines: &mut Vec<String>) {
+    let (_, mut writer) = Journal::channel(dir, Arc::default(), 1, Arc::new(|_| ()));
+    writer.settings = store.root.parent().map(Path::to_owned);
+    writer.create_plate = create_plate;
+    writer.recover_notes(&mut |line| lines.push(line)).unwrap();
+}
+
+#[test]
+fn fallback_only_working_session_recovers_one_count_only_marker() {
+    let root = temp();
+    let store = fab_ai::plates::PlateStore::under(&root, &root.join("projects"));
+    let working = fab_ai::WorkingId::default();
+    let plate = store.dir(working.id());
+    let dir = plate.join("journal");
+    let (journal, _) = Journal::channel(dir.clone(), Arc::default(), 1, Arc::new(|_| ()));
+    journal.reserve();
+    journal.reserve();
+    let notes = loss::Note::cut(&dir, &mut journal.progress.orders.lock().unwrap()).unwrap();
+    loss::Attempt::new(notes, &dir, Some(&root)).write();
+    let fallback = root.join("journal-loss").join(working.id());
+    assert!(!plate.exists(), "the note itself must create only the fallback");
+    assert_eq!(fs::read_dir(&fallback).unwrap().count(), 1);
+    let mut lines = Vec::new();
+    loss::discover_for_recovery(&store, &mut |_| panic!("a working id can be recovered"), |dir, create| {
+        recover_discovered_writer(&store, dir, create, &mut lines);
+    });
+    assert!(lines.is_empty());
+    assert!(fs::read_dir(&fallback).unwrap().next().is_none(), "recovery must consume the fallback note");
+    loss::discover_for_recovery(&store, &mut |_| panic!("no note left"), |_, _| panic!("the note was already consumed"));
+    let rows = read_rows(&dir).unwrap();
+    assert_eq!(rows.len(), 1);
+    let marker = &rows[0];
+    assert_eq!(marker.get("kind").and_then(Value::as_str), Some("lost"));
+    assert_eq!(marker.get("cause").and_then(Value::as_str), Some("unwritten"));
+    assert_eq!(marker.get("count").and_then(Value::as_u64), Some(2));
+    assert_eq!(marker.get("prefix").and_then(Value::as_str), Some("unknown"));
+    assert_eq!(loss::file_range(marker), None, "the loss has no absolute order range");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn mixed_loss_notes_keep_a_missing_working_folder_absent() {
+    let root = temp();
+    let store = fab_ai::plates::PlateStore::under(&root, &root.join("projects"));
+    let working = fab_ai::WorkingId::default();
+    let plate = store.dir(working.id());
+    let dir = plate.join("journal");
+    let (journal, writer) = Journal::channel(dir.clone(), Arc::default(), 1, Arc::new(|_| ()));
+    journal.send(call());
+    assert!(writer.try_write(&writer.rx.recv().unwrap(), |_| ()));
+    journal.reserve();
+    let absolute = cut_note(&journal, &dir, &root);
+    drop(writer);
+    fs::rename(&plate, root.join("moved")).unwrap();
+
+    let (unprepared, _) = Journal::channel(dir.clone(), Arc::default(), 1, Arc::new(|_| ()));
+    unprepared.reserve();
+    cut_note(&unprepared, &dir, &root).write();
+    let mut queued = Vec::new();
+    loss::discover_for_recovery(&store, &mut |_| panic!("only a prefix-unknown note is present"), |dir, create| queued.push((dir, create)));
+    assert_eq!(queued, [(dir.clone(), true)]);
+    absolute.write(); // The earlier discovery's permission to create is now stale.
+    let fallback = root.join("journal-loss").join(working.id());
+    let before = directory_bytes(&fallback);
+    assert_eq!(before.len(), 2);
+    assert_eq!(before.values().filter(|bytes| reader::parse(bytes).unwrap().get("prefix").is_some()).count(), 1);
+
+    let mut lines = Vec::new();
+    loss::discover_for_recovery(&store, &mut |line| lines.push(line), |_, _| panic!("mixed notes must not wake a writer"));
+    for (dir, create) in queued { recover_discovered_writer(&store, dir, create, &mut lines); }
+    assert_eq!(lines.len(), 1, "discovery and the stale writer report the missing path only once");
+    assert!(!plate.exists(), "an absolute note must also veto creation at the writer");
+    assert_eq!(directory_bytes(&fallback), before, "both kinds of note must stay intact");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn malformed_loss_note_is_logged_once_and_the_plate_keeps_recording() {
     let root = temp();
     let plate = root.join("fixture");

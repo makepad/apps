@@ -662,10 +662,19 @@ impl Writer {
             require_same(&life.file, &plate.join(life.name))?;
             return Ok(true)
         }
-        if self.create_plate {
-            loss::ensure_dir(plate)?;
-        } else if !fs::symlink_metadata(plate)?.is_dir() {
-            return Err(invalid())
+        match fs::symlink_metadata(plate) {
+            Ok(meta) if meta.is_dir() => (),
+            Ok(_) => return Err(invalid()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // Another note may have arrived after discovery queued this writer.
+                if recovery && (!self.create_plate || !loss::may_create_missing(plate, self.settings.as_deref())) {
+                    loss::skipped(plate, log);
+                    return Ok(false)
+                }
+                if !self.create_plate { return Err(e) }
+                loss::ensure_dir(plate)?;
+            }
+            Err(e) => return Err(e),
         }
         let path = plate.join(LIFETIME);
         let saved = match fs::symlink_metadata(plate.join("plate")) {

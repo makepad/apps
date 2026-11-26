@@ -11,7 +11,7 @@ pub(crate) struct Session {
 }
 
 // WorkingId prints the clock, process id and serial with lower-case hex formatting.
-fn minted(folder: &str) -> Option<u128> {
+pub(in crate::journal) fn minted(folder: &str) -> Option<u128> {
     let mut parts = folder.strip_prefix("working-")?.split('-');
     let mut hex = || {
         let s = parts.next()?;

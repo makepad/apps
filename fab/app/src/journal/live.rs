@@ -168,7 +168,9 @@ impl Pipe {
 pub(crate) fn recover_loss_notes(store: fab_ai::plates::PlateStore, spawner: ThreadSpawner, pool: &TaskPool) {
     let discover = move || {
         let settings = store.root.parent();
-        loss::discover(&store, settings, |dir| Pipe::open(dir, settings, true).start(&spawner));
+        loss::discover_for_recovery(&store, &mut |line| makepad_widgets::log!("{}", line), |dir, create_plate| {
+            Pipe::open(dir, settings, create_plate).start(&spawner);
+        });
     };
     match pool.submit_named(Class::Background, "Fab journal loss discovery", discover) {
         Ok(task) => task.detach(),

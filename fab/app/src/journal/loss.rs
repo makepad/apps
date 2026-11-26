@@ -75,8 +75,10 @@ impl Note {
     }
 
     fn write(&self, dir: &Path) -> io::Result<()> {
-        if let Some(parent) = dir.parent() { ensure_dir(parent)?; }
-        ensure_dir(dir)?;
+        if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if !fs::symlink_metadata(parent)?.is_dir() { return Err(invalid()) }
+        }
+        if !fs::symlink_metadata(dir)?.is_dir() { return Err(invalid()) }
         let path = dir.join(self.file());
         let tmp = path.with_extension("tmp");
         let mut fields = self.fields(self.range);
@@ -95,7 +97,9 @@ impl Note {
     }
 
     fn read(path: &Path, plate: &str) -> io::Result<Self> {
-        let row = reader::parse(&fs::read(path)?)?;
+        let mut bytes = Vec::new();
+        open_regular(path)?.ok_or(io::ErrorKind::NotFound)?.read_to_end(&mut bytes)?;
+        let row = reader::parse(&bytes)?;
         let n = |k| row.get(k).and_then(Value::as_u64).ok_or_else(invalid);
         let id = row.get("note").and_then(Value::as_str).ok_or_else(invalid)?;
         let local = match row.get("prefix") {
@@ -164,6 +168,9 @@ impl Attempt {
         for (note, tried) in &self.notes {
             for (i, dir) in self.dirs.iter().enumerate() {
                 tried.store(i as u8 + 1, Ordering::Release);
+                // Only the settings fallback belongs to the note writer. Plate Delete
+                // may already have moved the primary destination.
+                if i != 0 && ensure_dir(dir).is_err() { continue }
                 if note.write(dir).is_ok() { break }
             }
         }
@@ -202,7 +209,7 @@ fn is_note(entry: &fs::DirEntry) -> bool {
 
 // Discovery and a later producer can open separate generations of the same
 // writer. A note left for inspection gets one diagnostic per process.
-fn skipped(path: &Path, log: &mut impl FnMut(String)) {
+pub(super) fn skipped(path: &Path, log: &mut impl FnMut(String)) {
     static WARNED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
     let first = WARNED.lock().unwrap().insert(path.to_owned());
     if first { log(format!("journal: skipping loss note at {path:?}")); }
@@ -225,6 +232,38 @@ pub(super) fn discover(store: &fab_ai::plates::PlateStore, settings: Option<&Pat
         }
     }
     for dir in plates { wake(dir); }
+}
+
+// A missing plate has notes only in the fallback. An absolute range means a writer
+// prepared in the old folder. An empty, unreadable or malformed set cannot authorize creation.
+pub(super) fn may_create_missing(plate: &Path, settings: Option<&Path>) -> bool {
+    let Some(id) = plate_id(plate).filter(|id| reader::sessions::minted(id).is_some()) else { return false };
+    let Some(fallback) = settings.map(|dir| dir.join(FALLBACK)) else { return false };
+    if !fs::symlink_metadata(&fallback).is_ok_and(|m| m.is_dir()) { return false }
+    let Ok(Some(files)) = entries(&fallback.join(id)) else { return false };
+    let mut found = false;
+    for file in files {
+        let Ok(file) = file else { return false };
+        if !is_note(&file) { continue }
+        if !Note::read(&file.path(), id).is_ok_and(|note| note.range.local) { return false }
+        found = true;
+    }
+    found
+}
+
+/// Recovery of an existing plate never needs permission to recreate its folder after Delete.
+pub(super) fn discover_for_recovery(store: &fab_ai::plates::PlateStore, log: &mut impl FnMut(String),
+    mut wake: impl FnMut(PathBuf, bool)) {
+    let settings = store.root.parent();
+    discover(store, settings, |dir| {
+        let Some(plate) = dir.parent() else { return };
+        let missing = fs::symlink_metadata(plate).is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+        if missing && !may_create_missing(plate, settings) {
+            skipped(plate, log);
+            return
+        }
+        wake(dir, missing);
+    });
 }
 
 #[derive(Default)]
@@ -272,10 +311,7 @@ impl Recovery {
             let Ok(file) = file else { skipped(dir, log); continue };
             if !is_note(&file) { continue }
             let path = file.path();
-            let result = file.file_type().and_then(|t| {
-                if t.is_file() { Note::read(&path, id) } else { Err(invalid()) }
-            });
-            let Ok(note) = result else { skipped(&path, log); continue };
+            let Ok(note) = Note::read(&path, id) else { skipped(&path, log); continue };
             if !note.foreign_to(current) {
                 if note.range.to >> LIFE_BITS >= LAST_LIFE {
                     skipped(&path, log);

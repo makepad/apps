@@ -392,8 +392,7 @@ pub(super) struct Snapshot {
 
 /// A fixed byte prefix sampled under the append lock. Only this writer owns
 /// the selected life. The scan and verified walk run after releasing the lock.
-pub(super) fn snapshot(dir: &Path, through: u64, end: u64, base: u64) -> io::Result<Snapshot> {
-    let Some(file) = open_regular(&dir.join(LOG))? else { return Ok(Snapshot { rows: 0, checkpoint: None }) };
+pub(super) fn snapshot(dir: &Path, file: impl Read, through: u64, end: u64, base: u64) -> io::Result<Snapshot> {
     let archive = Archive::read_prefix(file, end, Some(through), true)?;
     let walk = archive.positions.through(Some(through));
     let rows = archive.positions.records.range(walk.start..=through).count();

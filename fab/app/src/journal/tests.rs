@@ -1,6 +1,35 @@
 use super::*;
 use std::thread;
 
+// Hooks run only on the test's writer thread, at real filesystem operations.
+type Probe = Box<dyn FnMut(&'static str) -> io::Result<()>>;
+thread_local! { static PROBE: Cell<Option<Probe>> = const { Cell::new(None) }; }
+
+pub(super) fn probe(point: &'static str) -> io::Result<()> {
+    PROBE.with(|slot| {
+        let Some(mut hook) = slot.take() else { return Ok(()) };
+        let result = hook(point);
+        slot.set(Some(hook));
+        result
+    })
+}
+
+fn with_probe<T>(hook: impl FnMut(&'static str) -> io::Result<()> + 'static, run: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset { fn drop(&mut self) { PROBE.with(|slot| slot.set(None)); } }
+    let _reset = Reset;
+    PROBE.with(|slot| assert!(slot.replace(Some(Box::new(hook))).is_none()));
+    run()
+}
+
+pub(super) struct ReadingPrefix(pub File);
+impl Read for ReadingPrefix {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        probe("reading rollover prefix")?;
+        self.0.read(bytes)
+    }
+}
+
 pub(crate) fn temp() -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let path = std::env::temp_dir().join(format!("fab-journal-{}-{}-{}", std::process::id(), time_ms(), NEXT.fetch_add(1, Ordering::Relaxed)));
@@ -14,7 +43,8 @@ fn call() -> Record {
 
 #[test]
 fn two_producers_preserve_creation_order() {
-    let dir = temp();
+    let root = temp();
+    let dir = root.join("journal");
     let (journal, writer) = Journal::channel(dir.clone(), Arc::default(), 4, Arc::new(|_| {}));
     let worker = thread::spawn(move || writer.run());
     let threads: Vec<_> = (0..2).map(|_| {
@@ -29,7 +59,7 @@ fn two_producers_preserve_creation_order() {
     disk.sort_unstable();
     assert_eq!(disk, sent.into_iter().map(|n| at(1, n)).collect::<Vec<_>>());
     assert_eq!(disk, (1..=80).map(|n| at(1, n)).collect::<Vec<_>>());
-    fs::remove_dir_all(dir).unwrap();
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -195,6 +225,7 @@ fn two_writers_on_one_journal_keep_every_row_whole_and_uniquely_ordered() {
     // E. Model the interval between two writes of a single row on another handle.
     let flight = root.join("in-flight/journal");
     fs::create_dir_all(&flight).unwrap();
+    let outer = File::create(flight.parent().unwrap().join(LIFETIME)).unwrap();
     let lock = File::create(flight.join(LOCK)).unwrap();
     lock.lock().unwrap();
     let mut log = File::create(flight.join(LOG)).unwrap();
@@ -208,6 +239,9 @@ fn two_writers_on_one_journal_keep_every_row_whole_and_uniquely_ordered() {
         assert!(start.elapsed() < Duration::from_secs(5), "E: the second writer must reach the append lock");
         thread::yield_now();
     }
+    assert!(matches!(outer.try_lock(), Err(fs::TryLockError::WouldBlock)), "a writer waiting on a peer still holds shared");
+    assert!(!flight.parent().unwrap().join(UNLOCKED).exists());
+    drop(outer);
     check(j.progress.lock_waits.load(Ordering::Acquire) > 0, "E: the second writer must wait for the row in flight");
     check(fs::read(flight.join(LOG)).unwrap() == half, "E: the log must remain readable while the append lock is held");
     log.write_all(b"\"changes\":[],\"order\":1}\n").unwrap();
@@ -342,6 +376,7 @@ fn damaged_life_claim_recovers_from_the_log_and_replaces_the_file() {
         let dir = root.join(case).join("journal");
         fs::create_dir_all(&dir).unwrap();
         let life = dir.join("life");
+        File::create(dir.parent().unwrap().join(LIFETIME)).unwrap();
         fs::write(&life, "2").unwrap();
         let (seed, writer) = Journal::channel(dir.clone(), Arc::default(), 1, Arc::new(|_| ()));
         seed.send(Record::Reload(vec![]));
@@ -443,7 +478,10 @@ fn spent_torn_marker_after_peer_repair(prepared: bool) {
 
 #[test]
 fn exhausted_writer_lives_report_once_and_keep_the_row_pending() {
-    let dir = temp();
+    let root = temp();
+    let dir = root.join("journal");
+    fs::create_dir(&dir).unwrap();
+    File::create(root.join(LIFETIME)).unwrap();
     fs::write(dir.join("life"), LAST_LIFE.to_string()).unwrap();
     let (j, w) = Journal::channel(dir.clone(), Arc::default(), 1, Arc::new(|_| ()));
     j.send(call());
@@ -456,20 +494,24 @@ fn exhausted_writer_lives_report_once_and_keep_the_row_pending() {
     }
     assert_eq!(logs.len(), 1);
     assert!(logs[0].contains("this journal has no free writer lives"));
-    assert!(!dir.join(LOG).exists(), "exhaustion must not append a marker or row");
+    assert_eq!(fs::metadata(dir.join(LOG)).unwrap().len(), 0, "exhaustion must not append a marker or row");
     assert_eq!(fs::read_to_string(dir.join("life")).unwrap(), LAST_LIFE.to_string());
-    fs::remove_dir_all(dir).unwrap();
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
 fn rollback_truncates_a_failed_append_and_the_next_row_parses() {
-    let dir = temp();
+    let root = temp();
+    let dir = root.join("journal");
     let path = dir.join(LOG);
+    fs::create_dir(&dir).unwrap();
+    File::create(root.join(LIFETIME)).unwrap();
     fs::write(&path, b"{\"kind\":\"reload\",\"changes\":[],\"order\":1}\n").unwrap();
     let at = fs::metadata(&path).unwrap().len();
     // The writer's failed append leaves part of a row through its append-only handle.
-    OpenOptions::new().append(true).open(&path).unwrap().write_all(b"{\"kind\":\"rel").unwrap();
-    roll_back(&path, at).expect("the rollback must shorten the log on every platform");
+    let mut held = OpenOptions::new().append(true).read(true).open(&path).unwrap();
+    held.write_all(b"{\"kind\":\"rel").unwrap();
+    roll_back(&held, &path, at).expect("the rollback must shorten the log on every platform");
     assert_eq!(fs::metadata(&path).unwrap().len(), at, "the partial row must be gone");
     let (journal, writer) = Journal::channel(dir.clone(), Arc::default(), 1, Arc::new(|_| ()));
     journal.send(call());
@@ -479,7 +521,7 @@ fn rollback_truncates_a_failed_append_and_the_next_row_parses() {
     let rows = read_rows(&dir).unwrap();
     assert_eq!(rows.len(), 2, "the old row and the new one, with no torn marker");
     assert_eq!(rows[1].get("kind").and_then(Value::as_str), Some("call"));
-    fs::remove_dir_all(dir).unwrap();
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -495,7 +537,7 @@ fn append_failure_reports_only_path_and_kind_then_retries_the_same_record() {
     let saved = dir.join("saved");
     fs::rename(&path, &saved).unwrap();
     fs::create_dir(&path).unwrap();
-    let kind = OpenOptions::new().append(true).open(&path).unwrap_err().kind();
+    let kind = io::ErrorKind::InvalidData;
     plate.send(call());
     let row = writer.rx.recv().unwrap();
     let mut lines = Vec::new();
@@ -518,7 +560,8 @@ fn append_failure_reports_only_path_and_kind_then_retries_the_same_record() {
 
 #[test]
 fn held_writer_retains_overflow_without_waiting() {
-    let dir = temp();
+    let root = temp();
+    let dir = root.join("journal");
     let notices = Arc::new(AtomicU64::default());
     let log = notices.clone();
     let (journal, writer) = Journal::channel(dir.clone(), Arc::default(), 1,
@@ -532,7 +575,7 @@ fn held_writer_retains_overflow_without_waiting() {
     release.send(()).unwrap();
     worker.join().unwrap();
     assert_eq!(read_rows(&dir).unwrap().len(), 36);
-    fs::remove_dir_all(dir).unwrap();
+    fs::remove_dir_all(root).unwrap();
 }
 
 fn write_checkpoint(dir: &Path, loaded: fab_model::LoadedProject) {
@@ -1095,4 +1138,349 @@ pub(crate) fn calls_fixture(root: &Path, print: bool, corrupt: bool, reserved: b
     drop(journal);
     writer.run();
     dir
+}
+
+#[test]
+fn moved_plate_writer_never_appends_to_the_replacement_journal() {
+    use fab_ai::plates::{Origin, Plate as StoredPlate, PlateStore};
+
+    let root = temp();
+    let store = PlateStore::under(&root.join("settings"), &root.join("projects"));
+    let working = fab_ai::WorkingId::default();
+    let id = working.id();
+    let plate = store.dir(id);
+    let dir = plate.join("journal");
+    fs::create_dir_all(&plate).unwrap();
+    store.write(&StoredPlate { id: id.into(), name: "Fixture".into(), file: None,
+        saved: String::new(), edited: 0, modified: false, origin: Origin::Plate,
+        printer: String::new(), removed: false }).unwrap();
+
+    let channel = || Journal::channel(dir.clone(), Arc::default(), 1, Arc::new(|_| ()));
+    let (jb, b) = channel();
+    jb.send(call());
+    assert!(b.try_write(&b.rx.recv().unwrap(), |_| ()));
+    let original = fs::read(dir.join(LOG)).unwrap();
+    let (ja, mut a) = channel();
+    a.create_plate = false;
+    let trash = root.join("trash");
+    let moved = store.delete(id, &|path| fs::rename(path, &trash).map_err(|e| e.to_string()));
+    if cfg!(windows) {
+        assert!(moved.is_err(), "Windows must refuse the directory move with B's handles open");
+        assert!(store.read(id).is_some() && !trash.exists());
+        assert!(fs::read(dir.join(LOG)).unwrap() == original);
+        let outer = File::open(plate.join(LIFETIME)).unwrap();
+        assert!(matches!(outer.try_lock(), Err(fs::TryLockError::WouldBlock)));
+        drop((a, b, outer));
+        fs::rename(&plate, &trash).expect("the same directory can move after release");
+        fs::remove_dir_all(root).unwrap();
+        return
+    }
+    moved.unwrap();
+    ja.send(Record::History { undo: true, before: None, after: None, changes: vec![] });
+    let a1 = a.rx.recv().unwrap();
+    let wrote_without_parent = a.try_write(&a1, |_| ());
+    let paused_without_parent = matches!(ja.progress.health(), Health::Failing(_))
+        && ja.progress.pending() == 1 && !plate.exists();
+    if !wrote_without_parent {
+        fs::create_dir(&plate).unwrap();
+        assert!(a.try_write(&a1, |_| ()), "A must record once the registered parent returns");
+    }
+    drop(a);
+    let replacement = fs::read(dir.join(LOG)).unwrap();
+    let bytes: Arc<[u8]> = Arc::from(&b"fixture bytes"[..]);
+    let hash = sha256_hex(&bytes);
+    jb.send(Record::Reload(vec![Change::whole("part.splash".into(), None, Some(bytes))]));
+    let r2 = b.rx.recv().unwrap();
+    assert!(!b.try_write(&r2, |_| ()), "step 6: B wrote through the replacement path");
+    assert!(paused_without_parent, "step 4: the registered writer must wait for its parent");
+    assert!(matches!(jb.progress.health(), Health::Failing(_)), "B must report the move");
+    assert_eq!(jb.progress.pending(), 1, "B must retain its unwritten record");
+    assert!(fs::read(dir.join(LOG)).unwrap() == replacement, "the store log must keep just A's record");
+    assert!(fs::read(trash.join("journal").join(LOG)).unwrap() == original, "the moved log must keep just B's first record");
+    for journal in [&dir, &trash.join("journal")] {
+        assert!(!journal.join("blobs").join(&hash).exists(), "B must detect the move before writing its blob");
+    }
+    drop(b);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn rollover_yields_the_row_lock_to_note_recovery_then_checks_the_new_tail() {
+    let root = temp();
+    let dir = root.join("plate/journal");
+    let channel = || Journal::channel(dir.clone(), Arc::default(), 4, Arc::new(|_| ()));
+    let (j, mut writer) = channel();
+    writer.block_bits = 2;
+    let manifest = "fixture.fab.splash";
+    j.send(Record::Checkpoint {
+        manifest: Some(manifest.into()),
+        files: Arc::new([(manifest.into(), Arc::from(b"fixture".as_slice()))].into()),
+    });
+    j.send(Record::Reload(vec![]));
+    j.send(Record::Reload(vec![]));
+    for _ in 0..3 { assert!(writer.try_write(&writer.rx.try_recv().unwrap(), |_| ())); }
+
+    let (cut, _) = channel();
+    cut.reserve();
+    let notes = loss::Note::cut(&dir, &mut cut.progress.orders.lock().unwrap()).unwrap();
+    loss::Attempt::new(notes, &dir, None).write();
+    let mut interrupted = false;
+    j.send(call());
+    let committed = writer.try_write(&writer.rx.try_recv().unwrap(), |line| {
+        if line.contains("rollover replay started") {
+            // The callback runs after dropping the row lock and before the archive read.
+            let row_lock = OpenOptions::new().read(true).write(true).open(dir.join(LOCK)).unwrap();
+            row_lock.try_lock().expect("rollover replay must leave the append lock free");
+            row_lock.unlock().unwrap();
+            let (_, recovering) = channel();
+            recovering.recover_notes(&mut |_| ()).unwrap();
+            row_lock.try_lock().expect("recovery must release the append lock");
+            let mut file = OpenOptions::new().append(true).open(dir.join(LOG)).unwrap();
+            file.write_all(b"{").unwrap();
+            file.sync_data().unwrap();
+            interrupted = true;
+        }
+    });
+    assert!(interrupted && committed, "the original writer must resume after the recovery and partial peer row");
+    let mut causes = BTreeMap::new();
+    let mut orders = BTreeSet::new();
+    scan(File::open(dir.join(LOG)).unwrap(), reader::header, |_, row| {
+        if let Some(row) = row {
+            assert!(orders.insert(row.get("order").unwrap().as_u64().unwrap()), "each complete row needs its own order");
+            if let Some(cause) = row.get("cause").and_then(Value::as_str) { *causes.entry(cause.to_owned()).or_insert(0) += 1; }
+        }
+    }).unwrap();
+    assert_eq!(causes.get("unwritten"), Some(&1), "one loss note must produce one marker");
+    assert_eq!(causes.get("torn"), Some(&1), "the returning writer must repair the new tail");
+    assert!(orders.contains(&at(2, 1)) && orders.contains(&at(2, 2)), "the rollover base and triggering call must both be durable");
+    drop(writer);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_lock_error_marks_before_recording_and_retries_an_exclusive_holder() {
+    for existing in [false, true] {
+        for case in ["second succeeds", "second busy", "both fail", "marker fails"] {
+            let root = temp();
+            let dir = root.join("journal");
+            let path = root.join(LIFETIME);
+            let outer = File::create(&path).unwrap();
+            if existing { fs::create_dir(&dir).unwrap(); }
+            if case == "second busy" { outer.try_lock().unwrap(); }
+            let (j, w) = Journal::channel(dir.clone(), Arc::default(), 1, Arc::new(|_| ()));
+            j.send(call());
+            let row = w.rx.recv().unwrap();
+            let mut tries = 0;
+            let marker = root.join(UNLOCKED);
+            let observed = dir.clone();
+            let success = with_probe(move |point| {
+                if point == "shared try" {
+                    tries += 1;
+                    if tries == 2 {
+                        assert!(marker.is_file(), "the marker must precede the second try");
+                        assert_eq!(observed.exists(), existing, "prepare created the journal too early");
+                    }
+                    if tries == 1 || case == "both fail" { return Err(io::ErrorKind::Unsupported.into()) }
+                }
+                if point == "marker sync" && case == "marker fails" { return Err(io::ErrorKind::StorageFull.into()) }
+                Ok(())
+            }, || w.try_write(&row, |_| ()));
+            assert_eq!(success, matches!(case, "second succeeds" | "both fail"));
+            if !success {
+                assert!(!dir.join(LOG).exists() && j.progress.pending() == 1);
+                let expected = if case == "second busy" { io::ErrorKind::WouldBlock } else { io::ErrorKind::StorageFull };
+                assert_eq!(j.progress.health(), Health::Failing(expected.into()));
+                if case == "second busy" { outer.unlock().unwrap(); }
+                assert!(w.try_write(&row, |_| ()), "the queued record must land on retry");
+            }
+            assert!(root.join(UNLOCKED).is_file(), "uncertainty stays recorded");
+            assert_eq!(read_rows(&dir).unwrap().len(), 1);
+            assert_eq!(j.progress.pending(), 0);
+            if case == "both fail" { outer.try_lock().expect("this writer recorded unlocked"); }
+            else { assert!(matches!(outer.try_lock(), Err(fs::TryLockError::WouldBlock))); }
+            drop((w, outer));
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+}
+
+#[test]
+fn legacy_and_busy_unsaved_discovery_leave_the_loss_note_for_later() {
+    for legacy in [false, true] {
+        let root = temp();
+        let plate = root.join("working-1-2-3");
+        let dir = plate.join("journal");
+        fs::create_dir_all(&dir).unwrap();
+        let (j, recovering) = Journal::channel(dir.clone(), Arc::default(), 1, Arc::new(|_| ()));
+        j.reserve();
+        let notes = loss::Note::cut(&dir, &mut j.progress.orders.lock().unwrap()).unwrap();
+        loss::Attempt::new(notes, &dir, None).write();
+        let note = fs::read_dir(&plate).unwrap().map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|ext| ext == "json")).unwrap();
+        let bytes = fs::read(&note).unwrap();
+        let outer = if legacy { None } else {
+            let lock = File::create(plate.join(LIFETIME)).unwrap();
+            lock.try_lock().unwrap();
+            Some(lock)
+        };
+        let result = recovering.recover_notes(&mut |_| ());
+        if legacy { result.unwrap(); } else {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        }
+        assert!(fs::read(note).unwrap() == bytes, "the original note must survive discovery");
+        assert_eq!(plate.join(LIFETIME).exists(), !legacy, "discovery must not upgrade a legacy folder");
+        assert!(!plate.join(UNLOCKED).exists() && !dir.join(LOG).exists());
+        if legacy {
+            let (j, producer) = Journal::channel(dir.clone(), Arc::default(), 1, Arc::new(|_| ()));
+            j.send(Record::Checkpoint { manifest: None, files: Arc::default() });
+            assert!(producer.try_write(&producer.rx.recv().unwrap(), |_| ()));
+            drop(producer);
+            assert!(plate.join(UNLOCKED).is_file() && !plate.join(LIFETIME).exists());
+            let rows = read_rows(&dir).unwrap();
+            assert_eq!(rows.len(), 2, "the marker-only session retains its loss and opening");
+            rebuild(&dir, None, &root.join("copy")).expect("its opening is readable after the writer exits");
+        } else {
+            let (j, late) = Journal::channel(dir.clone(), Arc::default(), 1, Arc::new(|_| ()));
+            j.send(call());
+            let row = late.rx.recv().unwrap();
+            assert!(!late.try_write(&row, |_| ()));
+            assert!(!plate.join(UNLOCKED).exists() && !dir.join(LOCK).exists());
+            drop(outer);
+            assert!(late.try_write(&row, |_| ()));
+            assert_eq!(j.progress.pending(), 0);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn moved_folder_at_prepare_blob_repair_or_rollover_never_publishes_a_replacement_row() {
+    for point in ["acquired row lock", "validated log", "blob synced", "repair synced", "reading rollover prefix"] {
+        let root = temp();
+        let plate = root.join("plate");
+        let dir = plate.join("journal");
+        let moved = root.join("moved");
+        let (j, mut w) = Journal::channel(dir.clone(), Arc::default(), 4, Arc::new(|_| ()));
+        w.block_bits = 2;
+        let opening = || Record::Checkpoint { manifest: None, files: Arc::default() };
+        if matches!(point, "repair synced" | "reading rollover prefix") {
+            j.send(opening());
+            assert!(w.try_write(&w.rx.recv().unwrap(), |_| ()));
+            if point == "repair synced" {
+                OpenOptions::new().append(true).open(dir.join(LOG)).unwrap().write_all(b"{").unwrap();
+            } else {
+                for _ in 0..2 {
+                    j.send(Record::Reload(vec![]));
+                    assert!(w.try_write(&w.rx.recv().unwrap(), |_| ()));
+                }
+            }
+        }
+        let record = if point == "blob synced" {
+            Record::Reload(vec![Change::whole("part".into(), None, Some(Arc::from(b"source".as_slice())))])
+        } else { call() };
+        j.send(record);
+        let row = w.rx.recv().unwrap();
+        let visits = Arc::new(AtomicU64::new(0));
+        let visited = visits.clone();
+        // B has its own legitimate log, lifetime and row lock, ready to take the old name.
+        let fresh = root.join("replacement");
+        let (peer, other) = Journal::channel(fresh.join("journal"), Arc::default(), 1, Arc::new(|_| ()));
+        peer.send(opening());
+        assert!(other.try_write(&other.rx.recv().unwrap(), |_| ()));
+        let replacement = fs::read(fresh.join("journal").join(LOG)).unwrap();
+        drop(other);
+        let (src, dst) = (plate.clone(), moved.clone());
+        let mut messages = Vec::new();
+        let success = with_probe(move |at| {
+            if at != point || visited.fetch_add(1, Ordering::Relaxed) != 0 { return Ok(()) }
+            let outer = File::open(src.join(LIFETIME))?;
+            assert!(matches!(outer.try_lock(), Err(fs::TryLockError::WouldBlock)), "{point}: the shared lifetime ended early");
+            drop(outer);
+            let rename = fs::rename(&src, &dst);
+            if cfg!(windows) {
+                assert_eq!(rename.unwrap_err().kind(), io::ErrorKind::PermissionDenied, "{point}: Windows must pin the folder");
+            } else {
+                rename?;
+                fs::rename(&fresh, &src)?;
+            }
+            Ok(())
+        }, || w.try_write(&row, |message| messages.push(message)));
+        if point == "reading rollover prefix" {
+            assert!(messages.iter().any(|m| m.contains("ended (3 rows,") && m.ends_with("complete)")),
+                "replay must read the three-row prefix from the held file even when its path names B's one-row log");
+        }
+        assert!(visits.load(Ordering::Relaxed) > 0, "{point}: hook was not reached");
+        assert_eq!(peer.progress.pending(), 0);
+        if cfg!(windows) {
+            assert!(success && !moved.exists(), "{point}: a refused move must leave the original writer healthy");
+            assert_eq!(j.progress.pending(), 0);
+        } else {
+            assert!(!success && matches!(j.progress.health(), Health::Failing(_)), "{point}: a moved append must fail");
+            assert_eq!(j.progress.pending(), 1);
+            assert!(fs::read(dir.join(LOG)).unwrap() == replacement, "{point}: B's files must keep B's opening alone");
+            let old = moved.join("journal");
+            if point == "repair synced" {
+                assert!(old.join(REPAIR).exists(), "the repair intent must be retained after a move");
+            } else if point == "reading rollover prefix" {
+                assert_eq!(read_rows(&old).unwrap().len(), 3, "no rolled base or triggering row in the old log");
+                assert!(w.pending_bases.borrow()[0].snapshot.is_none(), "a moved replay must not be cached");
+            } else if old.join(LOG).exists() {
+                assert_eq!(fs::metadata(old.join(LOG)).unwrap().len(), 0, "{point}: no row in the moved file");
+            }
+        }
+        drop(w);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn lifetime_precedes_the_row_lock_and_outlives_a_failed_prepare() {
+    let root = temp();
+    let dir = root.join("journal");
+    let (j, w) = Journal::channel(dir.clone(), Arc::default(), 1, Arc::new(|_| ()));
+    j.send(call());
+    let row = w.rx.recv().unwrap();
+    let inside = root.clone();
+    let ok = with_probe(move |point| {
+        if point == "before row lock" {
+            assert!(!inside.join("journal").exists(), "the lifetime lock must be first");
+            let peer = File::open(inside.join(LIFETIME))?;
+            assert!(matches!(peer.try_lock(), Err(fs::TryLockError::WouldBlock)));
+            return Err(io::ErrorKind::Interrupted.into())
+        }
+        Ok(())
+    }, || w.try_write(&row, |_| ()));
+    assert!(!ok && j.progress.pending() == 1);
+    let peer = File::open(root.join(LIFETIME)).unwrap();
+    assert!(matches!(peer.try_lock(), Err(fs::TryLockError::WouldBlock)), "the retry interval must remain protected");
+    assert!(w.try_write(&row, |_| ()));
+    assert!(matches!(peer.try_lock(), Err(fs::TryLockError::WouldBlock)));
+    assert!(!root.join(UNLOCKED).exists());
+    drop(w);
+    peer.try_lock().expect("ending the writer life must release its lock");
+    drop(peer);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn rollback_cannot_truncate_a_different_log() {
+    let root = temp();
+    let original = root.join("original");
+    let other = root.join("replacement");
+    fs::write(&original, b"old partial").unwrap();
+    fs::write(&other, b"peer row").unwrap();
+    let held = OpenOptions::new().read(true).append(true).open(&original).unwrap();
+    assert_eq!(same_file(&held, &original).unwrap(), Some(true));
+    assert_eq!(same_file(&held, &other).unwrap(), Some(false));
+    let result = roll_back(&held, &other, 3);
+    if cfg!(windows) {
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData, "the separate write handle must be checked");
+        assert_eq!(fs::read(&original).unwrap(), b"old partial");
+    } else {
+        result.expect("Unix truncates through the held log");
+        assert_eq!(fs::read(&original).unwrap(), b"old");
+    }
+    assert_eq!(fs::read(other).unwrap(), b"peer row", "a rollback must never truncate the other log");
+    drop(held);
+    fs::remove_dir_all(root).unwrap();
 }

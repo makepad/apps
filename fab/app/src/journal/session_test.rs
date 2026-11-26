@@ -182,7 +182,7 @@ fn journal_links_a_ledctl_session_and_rebuilds_each_revision() {
     let (docs, _, _) = fab_model::project::load_elec(&replayed.join("ledctl.fab.splash")).unwrap();
     assert_eq!(docs, sources(&host));
     let names: BTreeSet<_> = fs::read_dir(&root).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
-    assert_eq!(names, ["after".into(),"before".into(),"calls".into(),"journal".into(),"presence".into()].into());
+    assert_eq!(names, ["after".into(),"before".into(),"calls".into(),"journal".into(),"journal.lock".into(),"presence".into()].into());
     fs::remove_dir_all(root).unwrap();
 }
 

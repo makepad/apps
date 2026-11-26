@@ -3,7 +3,7 @@
 use makepad_core_util::sha256::sha256_hex;
 use makepad_strict_json::{obj, s, Value};
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
@@ -34,6 +34,8 @@ type Count = Arc<dyn Fn(usize) + Send + Sync>;
 const LIFE_BITS: u32 = 40;
 const LAST_LIFE: u64 = (i64::MAX as u64) >> LIFE_BITS;
 const LIFE_MASK: u64 = (1 << LIFE_BITS) - 1;
+const LIFETIME: &str = "journal.lock";
+const UNLOCKED: &str = "journal.unlocked";
 const LOCK: &str = "records.lock";
 #[cfg(test)]
 pub(crate) fn at(life: u64, n: u64) -> u64 { (life << LIFE_BITS) + n }
@@ -73,6 +75,49 @@ pub(super) fn open_regular(path: &Path) -> io::Result<Option<File>> {
     #[cfg(not(unix))]
     let _ = before;
     Ok(Some(file))
+}
+
+#[cfg(windows)]
+fn file_id(file: &File) -> io::Result<(u32, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use makepad_windows_sys::Win32::{
+        Foundation::HANDLE, Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION},
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+        .map_err(|_| io::Error::last_os_error())?;
+    Ok((info.dwVolumeSerialNumber, (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow)))
+}
+
+fn same_file(file: &File, path: &Path) -> io::Result<Option<bool>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let named = fs::symlink_metadata(path)?;
+        let held = file.metadata()?;
+        Ok(Some(named.is_file() && (held.dev(), held.ino()) == (named.dev(), named.ino())))
+    }
+    #[cfg(windows)]
+    {
+        let named = open_regular(path)?.ok_or(io::ErrorKind::NotFound)?;
+        Ok(Some(file_id(file)? == file_id(&named)?))
+    }
+    // Fab journals run on Unix and Windows. Other targets have no file identity check.
+    #[cfg(not(any(unix, windows)))]
+    { let _ = (file, path); Ok(None) }
+}
+
+fn require_same(file: &File, path: &Path) -> io::Result<()> {
+    if same_file(file, path)? == Some(false) { return Err(invalid()) }
+    Ok(())
+}
+
+fn create_directory(path: &Path) -> io::Result<()> {
+    match fs::create_dir(path) {
+        Ok(()) => loss::sync_dir(path.parent().ok_or_else(invalid)?),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && fs::symlink_metadata(path)?.is_dir() => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 fn number(n: u64) -> Value { Value::Int(i64::try_from(n).expect("journal order fits in JSON")) }
@@ -182,6 +227,9 @@ fn put_blob(dir: &Path, hash: &str, bytes: &[u8]) -> io::Result<()> {
     let mut file = File::create(&tmp)?;
     file.write_all(bytes)?;
     file.sync_data()?;
+    #[cfg(test)]
+    tests::probe("blob synced")?;
+    require_same(&file, &tmp)?;
     fs::rename(tmp, path)
 }
 
@@ -307,7 +355,32 @@ impl Progress {
     }
 }
 
+struct Lifetime {
+    file: File,
+    name: &'static str,
+}
+
+struct Handles {
+    row: Arc<File>,
+    log: File,
+}
+
+struct RowLock {
+    file: Arc<File>,
+    locked: bool,
+}
+
+impl Drop for RowLock {
+    fn drop(&mut self) {
+        if self.locked { let _ = self.file.unlock(); }
+    }
+}
+
 struct Writer {
+    lifetime: RefCell<Option<Lifetime>>,
+    handles: OnceCell<Handles>,
+    create_plate: bool,
+    marker_pending: Cell<bool>,
     counter: Arc<AtomicU64>,
     block_bits: u32,
     life: Cell<Option<u64>>,
@@ -344,8 +417,15 @@ struct Rollover {
 
 /// Undo a failed append. On Windows an append-only handle cannot change the
 /// file's length, so the rollback opens its own write handle by path.
-fn roll_back(path: &Path, at: u64) -> io::Result<()> {
-    OpenOptions::new().write(true).open(path)?.set_len(at)
+fn roll_back(held: &File, path: &Path, at: u64) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        let write = OpenOptions::new().write(true).open(path)?;
+        if file_id(&write)? != file_id(held)? { return Err(invalid()) }
+        write.set_len(at)
+    }
+    #[cfg(not(windows))]
+    { let _ = path; held.set_len(at) }
 }
 
 /// Original byte range of a torn line, including one that lost only its newline.
@@ -393,7 +473,7 @@ impl Repair {
     fn finish(&self, writer: &Writer) -> io::Result<()> {
         #[cfg(unix)]
         File::open(&writer.dir)?.sync_all()?;
-        let mut file = OpenOptions::new().read(true).append(true).open(writer.dir.join(LOG))?;
+        let mut file = writer.log_file()?;
         let suffix = [b"\n", self.marker.as_slice(), b"\n"].concat();
         let present = file.metadata()?.len().checked_sub(self.end).ok_or_else(invalid)?.min(suffix.len() as u64) as usize;
         writer.progress.durable_end.store(self.end, Ordering::Release);
@@ -401,8 +481,12 @@ impl Repair {
         let mut existing = vec![0; present];
         file.read_exact(&mut existing)?;
         if existing != suffix[..present] { return Err(invalid()) }
+        writer.check_log()?;
         file.write_all(&suffix[present..])?;
         file.sync_data()?;
+        #[cfg(test)]
+        tests::probe("repair synced")?;
+        writer.check_log()?;
         fs::remove_file(writer.dir.join(REPAIR))?;
         writer.progress.durable_end.store(file.metadata()?.len(), Ordering::Release);
         Ok(())
@@ -442,6 +526,8 @@ impl Journal {
         let backlog = Arc::new(Mutex::new(Backlog { records: VecDeque::new(), reported: false }));
         let progress = Arc::new(Progress { orders: Mutex::default(), pending: 0.into(), write_error: false.into(), health: Mutex::new(Health::Ok), lock_waits: 0.into(), durable_end: u64::MAX.into() });
         (Self { counter: counter.clone(), progress: progress.clone(), sender: Arc::new(Sender { tx, backlog: backlog.clone(), count }) }, Writer { dir, rx, backlog, progress, settings: None, counter,
+            lifetime: RefCell::default(), handles: OnceCell::new(), create_plate: true,
+            marker_pending: Cell::new(false),
             block_bits: LIFE_BITS, life: Cell::new(None), warned_life: Cell::new(false), warned_lock: Cell::new(false),
             rollback_failed: Cell::new(None), warned_rollback: Cell::new(false), pending_bases: RefCell::default(), torn_local: Cell::new(None) })
     }
@@ -499,17 +585,93 @@ impl Writer {
         true
     }
 
-    fn append_lock(&self, log: &mut impl FnMut(String)) -> io::Result<File> {
-        let path = self.dir.join(LOCK);
-        let open = || OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path);
-        let file = match open() {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                loss::ensure_dir(&self.dir)?;
-                open()?
-            }
-            result => result?,
+    fn log_file(&self) -> io::Result<&File> {
+        self.handles.get().map(|h| &h.log).ok_or_else(invalid)
+    }
+
+    fn check_log(&self) -> io::Result<()> {
+        require_same(self.log_file()?, &self.dir.join(LOG))
+    }
+
+    fn mark_unlocked(&self, plate: &Path) -> io::Result<File> {
+        let path = plate.join(UNLOCKED);
+        let marker = OpenOptions::new().write(true).create(true).truncate(false).open(&path)?;
+        require_same(&marker, &path)?;
+        #[cfg(test)]
+        tests::probe("marker sync")?;
+        marker.sync_all()?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use makepad_windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+            OpenOptions::new().write(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0).open(plate)?.sync_all()?;
+        }
+        loss::sync_dir(plate)?;
+        Ok(marker)
+    }
+
+    fn lifetime(&self, plate: &Path, recovery: bool, log: &mut impl FnMut(String)) -> io::Result<bool> {
+        if let Some(life) = self.lifetime.borrow().as_ref() {
+            require_same(&life.file, &plate.join(life.name))?;
+            return Ok(true)
+        }
+        if self.create_plate {
+            loss::ensure_dir(plate)?;
+        } else if !fs::symlink_metadata(plate)?.is_dir() {
+            return Err(invalid())
+        }
+        let path = plate.join(LIFETIME);
+        let saved = match fs::symlink_metadata(plate.join("plate")) {
+            Ok(meta) => meta.is_file(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e),
         };
-        let locked = match file.try_lock() {
+        let legacy = !saved && self.dir.try_exists()?;
+        let shared = || -> io::Result<File> {
+            let file = OpenOptions::new().read(true).write(true).create(!legacy).truncate(false).open(&path)?;
+            #[cfg(test)]
+            tests::probe("shared try")?;
+            file.try_lock_shared().map_err(io::Error::from)?;
+            Ok(file)
+        };
+        let previous_marker = if self.marker_pending.get() {
+            let file = self.mark_unlocked(plate)?;
+            self.marker_pending.set(false);
+            Some(file)
+        } else { None };
+        let life = match shared() {
+            Ok(file) => Lifetime { file, name: LIFETIME },
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Err(e),
+            // The loss-note writer never writes unlocked into a plate-less folder.
+            Err(_) if recovery && !saved => return Ok(false),
+            Err(_) => {
+                // A plate-less unlocked write requires a durable marker before creating journal/.
+                let marker = match previous_marker {
+                    Some(file) => file,
+                    None => {
+                        self.marker_pending.set(true);
+                        let file = self.mark_unlocked(plate)?;
+                        self.marker_pending.set(false);
+                        file
+                    }
+                };
+                match shared() {
+                    Ok(file) => Lifetime { file, name: LIFETIME },
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Err(e),
+                    Err(_) => {
+                        log(format!("journal: recording without a lifetime lock at {}", path.display()));
+                        Lifetime { file: marker, name: UNLOCKED }
+                    }
+                }
+            }
+        };
+        require_same(&life.file, &plate.join(life.name))?;
+        self.lifetime.replace(Some(life));
+        Ok(true)
+    }
+
+    fn row_lock(&self, file: Arc<File>, log: &mut impl FnMut(String)) -> io::Result<RowLock> {
+        let result = match file.try_lock() {
             Ok(()) => Ok(()),
             Err(fs::TryLockError::WouldBlock) => {
                 self.progress.lock_waits.fetch_add(1, Ordering::Release);
@@ -517,12 +679,69 @@ impl Writer {
             }
             Err(fs::TryLockError::Error(e)) => Err(e),
         };
-        if let Err(e) = locked {
+        let locked = result.is_ok();
+        if let Err(e) = result {
+            self.mark_unlocked(self.dir.parent().ok_or_else(invalid)?)?;
             if !self.warned_lock.replace(true) {
-                log(format!("journal: {}: {:?}; recording without the append lock", path.display(), e.kind()));
+                log(format!("journal: {}: {:?}; recording without the append lock", self.dir.join(LOCK).display(), e.kind()));
             }
         }
-        Ok(file)
+        Ok(RowLock { file, locked })
+    }
+
+    fn enter(&self, recovery: bool, log: &mut impl FnMut(String)) -> io::Result<Option<RowLock>> {
+        let plate = self.dir.parent().ok_or_else(invalid)?;
+        if let Some(handles) = self.handles.get() {
+            let lock = self.row_lock(handles.row.clone(), log)?;
+            let decision = self.lifetime.borrow();
+            let decision = decision.as_ref().ok_or_else(invalid)?;
+            require_same(&decision.file, &plate.join(decision.name))?;
+            require_same(&lock.file, &self.dir.join(LOCK))?;
+            self.check_log()?;
+            return Ok(Some(lock))
+        }
+
+        if !self.lifetime(plate, recovery, log)? { return Ok(None) }
+        #[cfg(test)]
+        tests::probe("before row lock")?;
+        // Only prepare creates directories below <id>, one level at a time.
+        create_directory(&self.dir)?;
+        let row_path = self.dir.join(LOCK);
+        let row = Arc::new(OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&row_path)?);
+        let lock = self.row_lock(row.clone(), log)?;
+        #[cfg(test)]
+        tests::probe("acquired row lock")?;
+        let verify = || {
+            let life = self.lifetime.borrow();
+            let life = life.as_ref().ok_or_else(invalid)?;
+            require_same(&life.file, &plate.join(life.name))?;
+            require_same(&row, &row_path)
+        };
+        let prove = |result: io::Result<()>| {
+            if result.is_err() { self.lifetime.take(); }
+            result
+        };
+        let prepare = || {
+            prove(verify())?;
+            create_directory(&self.dir.join("blobs"))?;
+            let path = self.dir.join(LOG);
+            if let Ok(meta) = fs::symlink_metadata(&path) {
+                if !meta.is_file() { return Err(invalid()) }
+            }
+            let file = OpenOptions::new().read(true).append(true).create(true).open(&path)?;
+            prove(require_same(&file, &path))?;
+            #[cfg(test)]
+            tests::probe("validated log")?;
+            prove(verify().and_then(|_| require_same(&file, &path)))?;
+            Ok(file)
+        };
+        let file = prepare()?;
+        self.handles.set(Handles { row, log: file }).map_err(|_| invalid())?;
+        Ok(Some(lock))
+    }
+
+    fn append_lock(&self, log: &mut impl FnMut(String)) -> io::Result<RowLock> {
+        self.enter(false, log)?.ok_or_else(invalid)
     }
 
     fn claim(&self, highest: u64, log: &mut impl FnMut(String)) -> io::Result<u64> {
@@ -564,7 +783,8 @@ impl Writer {
 
     fn scan_log(&self, recovery: &mut loss::Recovery) -> io::Result<LogTail> {
         let mut state = LogTail::default();
-        let Some(file) = open_regular(&self.dir.join(LOG))? else { return Ok(state) };
+        let mut file = self.log_file()?;
+        file.rewind()?;
         state.end = file.metadata()?.len();
         state.fragment = scan(file, reader::header, |_, row| {
             if let Some((order, row)) = row.and_then(|r| Some((r.get("order")?.as_u64()?, r))) {
@@ -601,7 +821,7 @@ impl Writer {
                 _ => {}
             }
         }
-        let _lock = self.append_lock(log)?;
+        let Some(_lock) = self.enter(true, log)? else { return Ok(()) };
         self.prepare_locked(true, log).inspect_err(|e| self.report_failure(e, log)).map(|_| ())
     }
 
@@ -636,16 +856,11 @@ impl Writer {
     }
 
     fn tail_changed(&self) -> io::Result<bool> {
-        let path = self.dir.join(LOG);
-        let len = match fs::metadata(&path) {
-            Ok(m) => m.len(),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(e),
-        };
+        let mut file = self.log_file()?;
+        let len = file.metadata()?.len();
         if len == self.progress.durable_end.load(Ordering::Acquire) { return Ok(false) }
         if let Some(repair) = Repair::pending(&self.dir)? { repair.finish(self)?; return Ok(false) }
         if len == 0 { return Ok(false) }
-        let mut file = OpenOptions::new().read(true).append(true).open(path)?;
         file.seek(SeekFrom::End(-1))?;
         let mut last = [0];
         file.read_exact(&mut last)?;
@@ -654,18 +869,20 @@ impl Writer {
 
     /// Keep a claimed base across retries. Reacquire the append lock before
     /// publishing anything; another process can append or tear a row during replay.
-    fn rollover_base(&self, lock: &mut Option<File>, log: &mut impl FnMut(String)) -> io::Result<()> {
+    fn rollover_base(&self, lock: &mut Option<RowLock>, log: &mut impl FnMut(String)) -> io::Result<()> {
         let mut pending = self.pending_bases.borrow_mut();
         let Some(base) = pending.back_mut().filter(|b| b.snapshot.is_none()) else { return Ok(()) };
-        let end = match fs::metadata(self.dir.join(LOG)) {
-            Ok(m) => m.len(),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
-            Err(e) => return Err(e),
-        };
+        let mut prefix = self.log_file()?.try_clone()?;
+        let end = prefix.metadata()?.len();
+        prefix.rewind()?;
         drop(lock.take());
         let start = std::time::Instant::now();
         log(format!("journal: {}: rollover replay started through order {}", self.dir.display(), base.through));
-        let result = replay::snapshot(&self.dir, base.through, end, base.order);
+        // A clone shares its cursor with the held file. This worker is its only user
+        // during replay; every write uses append access, and every read seeks explicitly.
+        #[cfg(test)]
+        let mut prefix = tests::ReadingPrefix(prefix);
+        let result = replay::snapshot(&self.dir, &mut prefix, base.through, end, base.order);
         let rows = result.as_ref().map_or(0, |s| s.rows);
         let outcome = match &result {
             Ok(s) if s.checkpoint.is_none() => "gap, no base",
@@ -673,8 +890,8 @@ impl Writer {
             _ => "complete",
         };
         log(format!("journal: {}: rollover replay ended ({rows} rows, {} ms, {outcome})", self.dir.display(), start.elapsed().as_millis()));
-        base.snapshot = Some(result?);
         *lock = Some(self.append_lock(log)?);
+        base.snapshot = Some(result?);
         Ok(())
     }
 
@@ -703,7 +920,6 @@ impl Writer {
     fn append(&self, row: &Ordered, log: &mut impl FnMut(String)) -> io::Result<()> {
         let mut lock = Some(self.append_lock(log)?);
         self.prepare_locked(false, log)?;
-        fs::create_dir_all(self.dir.join("blobs"))?;
         // Another process may have completed our staged repair since the failed
         // append. Its order has already been spent, even if our row still needs a retry.
         if let Some(local) = self.torn_local.get() {
@@ -762,15 +978,17 @@ impl Writer {
 
     fn append_bytes(&self, bytes: &[u8]) -> io::Result<()> {
         let path = self.dir.join(LOG);
-        let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let mut file = self.log_file()?;
         let at = file.metadata()?.len();
         if self.progress.durable_end.load(Ordering::Relaxed) == u64::MAX {
             self.progress.durable_end.store(at, Ordering::Release);
         }
+        // A writer appends only to the log it opened. This final identity check is
+        // inside the row lock, immediately before the write, so Remove can freeze it.
+        require_same(file, &path)?;
         if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_data()) {
-            drop(file);
             // The caller still holds the append lock. The append's own error wins.
-            if let Err(rollback) = roll_back(&path, at) { self.rollback_failed.set(Some(rollback.kind())); }
+            if let Err(rollback) = roll_back(file, &path, at) { self.rollback_failed.set(Some(rollback.kind())); }
             return Err(e);
         }
         self.progress.durable_end.store(at + bytes.len() as u64, Ordering::Release);

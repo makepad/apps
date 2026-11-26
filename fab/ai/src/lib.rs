@@ -4211,7 +4211,7 @@ impl Session {
                     "place" => {
                         let Some(text) = str_arg(args, "edits") else { return Reply::err("missing 'edits': project statements") };
                         match project::changes(text) {
-                            Ok(c) if c.is_empty() => return Reply::err("no edits: place(\"vase\", at: [100mm 100mm]), params(\"vase\", {height: 80mm}), script(\"lid.cad.splash\"), remove(\"lid\")"),
+                            Ok(c) if c.is_empty() => return Reply::err("no edits: place(\"vase\", at: [100mm 100mm]), params(\"vase\", {height: 80mm}), script(\"lid.cad.splash\", name: \"lid_2\"), remove(\"lid_2\")"),
                             Ok(mut c) => {
                                 placements = match self.resolve_place_anchors(&mut c, cancelled) {
                                     Ok(written) => written,
